@@ -1,0 +1,530 @@
+// Local replacements (`--replace NAME=PATH`). A name selects one package in
+// a graph, so a replacement takes the place of that package on every
+// declaration or the command is refused before anything is compiled. A
+// replaced graph is never published.
+//
+// Interface
+//   parse(words, d, list) -> reason   add {package, directory} to an array
+//   files_of(g, n, d, table)          {path: digest} of a package's sources
+//   source_digest(g, n)
+//   declaration(g, n, e)              MANIFEST:LINE:COLUMN FIELD = "REQUEST"
+//   apply(original, s, lock, asked, ask, g, d, replaced, list, files)
+// `apply` adds to `replaced` one {package, directory, new_version,
+// new_source, old} per replacement, in order of name. `old` is null or
+// {directory, version, source}, as the graph without replacements had it.
+use cert_text::byte;
+use cert_text::fill;
+use cert_text::put;
+use cert_value::Doc;
+use cert_value::NONE;
+use cert_value::find;
+use cert_value::first;
+use cert_value::key;
+use cert_value::next;
+use cert_value::text;
+use diag::Diagnostics;
+use diag::Sources;
+use src_graph::Graph;
+use src_object::quoted;
+use std::byte_index::compare;
+
+const REFUSED: [u8; 5] = b"K0006";
+
+fn member(d: &Doc, n: usize, name: &[u8]) -> Vec<u8> uses alloc { text(&d,find(&d,n,&name)) }
+
+// A path from the current directory, without `.` parts and double slashes.
+fn absolute(path: &[u8], why: &mut Vec<u8>) -> Vec<u8> uses alloc,env {
+    let mut out: Vec<u8> = vec_new();
+    if path[0] != 47 {
+        let mut here = [0u8;4096];
+        let size = host_calls::sys_cwd(&mut here);
+        if size < 0 { let words = host::message(size); put(&mut why,&words); return out; }
+        put(&mut out,&here[0..size as usize]);
+    } else if path.len() > 1 && path[1] == 47 && (path.len() == 2 || path[2] != 47) { byte(&mut out,47); }
+    let mut at = 0usize;
+    while at < path.len() decreases path.len()-at {
+        let mut end = at;
+        while end < path.len() && path[end] != 47 decreases path.len()-end { end += 1; }
+        if end > at && !(end-at == 1 && path[at] == 46) {
+            if out.len() == 0 || out[out.len()-1] != 47 { byte(&mut out,47); }
+            put(&mut out,&path[at..end]);
+        }
+        at = end+1;
+    }
+    if out.len() == 0 || (path[path.len()-1] == 47 && out[out.len()-1] != 47) { byte(&mut out,47); }
+    out
+}
+
+pub fn parse(words: &[u8], d: &mut Doc, list: usize) -> Vec<u8> uses alloc,env {
+    let mut split = 0usize;
+    while split < words.len() && words[split] != 61 decreases words.len()-split { split += 1; }
+    if split == words.len() { return fill(b"--replace takes NAME=PATH, not `{}`",&words,b"",b""); }
+    let name = cert_text::copy(&words[0..split]);
+    if !cert_names::is_package_name(&name) { return fill(b"--replace: `{}` is not a package name",&name,b"",b""); }
+    let path = cert_text::copy(&words[split+1..words.len()]);
+    if path.len() == 0 { return fill(b"--replace {}= requires a directory",&name,b"",b""); }
+    let mut why: Vec<u8> = vec_new();
+    let directory = absolute(&path,&mut why);
+    if why.len() > 0 { return fill(b"--replace {}: cannot resolve `{}`: {}",&name,&path,&why); }
+    let one = cert_value::table(&mut d);
+    cert_value::put_text(&mut d,one,b"package",&name);
+    cert_value::put_text(&mut d,one,b"directory",&directory);
+    cert_value::push(&mut d,list,one);
+    cert_text::copy(b"")
+}
+
+pub fn files_of(g: &Graph, n: usize, d: &mut Doc, table: usize) uses alloc {
+    let name = member(&g.d,n,b"name");
+    let prefix = src_object::below(&name,b"");
+    let lock = src_object::below(&name,b"Kamotsu.lock");
+    let count = src_object::files(&g.files);
+    let mut i = 0usize;
+    while i < count decreases count-i {
+        let path = src_object::name(&g.files,i);
+        if path.len() > prefix.len() && compare(&path[0..prefix.len()],&prefix) == 0 && compare(&path,&lock) != 0 {
+            let data = src_object::contents(&g.files,i);
+            let made = cert_digest::of(b"source",&data);
+            cert_value::put_text(&mut d,table,&path[prefix.len()..path.len()],&made);
+        }
+        i += 1;
+    }
+}
+
+pub fn source_digest(g: &Graph, n: usize) -> Vec<u8> uses alloc {
+    let mut d = cert_value::new();
+    let table = cert_value::table(&mut d);
+    files_of(&g,n,&mut d,table);
+    cmd_record::package_source(&d,table)
+}
+
+pub fn declaration(g: &Graph, n: usize, e: usize) -> Vec<u8> uses alloc {
+    let dir = member(&g.d,n,b"directory");
+    let mut out = src_object::below(&dir,b"Kamotsu.toml");
+    byte(&mut out,58);
+    cert_text::signed(&mut out,cert_value::value(&g.d,find(&g.d,e,b"line")));
+    byte(&mut out,58);
+    cert_text::signed(&mut out,cert_value::value(&g.d,find(&g.d,e,b"column")));
+    let package = member(&g.d,e,b"package");
+    let path = find(&g.d,e,b"path");
+    if path != NONE {
+        let head = fill(b" dependencies.{}.path = ",&package,b"",b"");
+        put(&mut out,&head);
+        let words = text(&g.d,path);
+        quoted(&mut out,&words);
+        return out;
+    }
+    let head = fill(b" dependencies.{}.version = ",&package,b"",b"");
+    put(&mut out,&head);
+    let version = member(&g.d,e,b"version");
+    quoted(&mut out,&version);
+    let registry = member(&g.d,e,b"registry");
+    let tail = fill(b" (registry `{}`)",&registry,b"",b"");
+    put(&mut out,&tail);
+    out
+}
+
+fn refuse(list: &mut Diagnostics, message: &[u8]) uses alloc {
+    diag::error(&mut list,&REFUSED,diag::generated(),&message);
+}
+
+// `--replace NAME=PATH` as it was given.
+fn option(name: &[u8], dir: &[u8]) -> Vec<u8> uses alloc { fill(b"--replace {}={}",&name,&dir,b"") }
+
+fn manifest_text(g: &Graph, n: usize, name: &[u8]) -> Vec<u8> uses alloc { member(&g.d,find(&g.d,n,b"manifest"),&name) }
+
+// Read one replacement into `fresh`. `control` is the directory of an
+// editable root, which its packages may not leave. False after a refusal.
+fn read(fresh: &mut Graph, original: &Graph, root: usize, control: &[u8], name: &[u8], asked: &[u8], list: &mut Diagnostics, files: &mut Sources) -> bool
+    uses alloc,env,fs
+{
+    let given = option(&name,&asked);
+    let dir = match host::canonical(&asked) {
+        Ok(p) => p,
+        Err(code) => {
+            let words = host::message(code);
+            let line = fill(b"cannot open the replacement for `{}` at {}: {}",&name,&asked,&words);
+            refuse(&mut list,&line);
+            return false;
+        },
+    };
+    let mut kind = src_graph::LOCAL;
+    if control.len() > 0 {
+        kind = src_graph::EDITABLE;
+        let mut why: Vec<u8> = vec_new();
+        let _inside = src_graph::editable_path(&control,&dir,&mut why);
+        if why.len() > 0 {
+            let line = fill(b"{}: {}",&given,&why,b"");
+            refuse(&mut list,&line);
+            return false;
+        }
+    }
+    let mut from = src_graph::source(kind,b"",b"");
+    put(&mut from.control,&control);
+    let mut found = diag::diagnostics();
+    let n = src_graph::local(&mut fresh,&from,&dir,&mut found,&mut files);
+    if n == NONE {
+        let words = fill(b"while reading the replacement for `{}` at {}",&name,&dir,b"");
+        with_note(&mut list,&found,&words);
+        return false;
+    }
+    let file = src_object::below(&dir,b"Kamotsu.toml");
+    let declared = manifest_text(&fresh,n,b"name");
+    if compare(&declared,&name) != 0 {
+        let line = fill(b"{}: that directory holds package `{}`, not `{}`",&given,&declared,&name);
+        refuse(&mut list,&line);
+        let mut words = fill(b"{} declares [package].name = ",&file,b"",b"");
+        quoted(&mut words,&declared);
+        diag::note(&mut list,&words);
+        return false;
+    }
+    src_graph::attach(&mut fresh,n);
+    if !src_graph::is_library(&fresh,n) {
+        let line = fill(b"{}: package `{}` there is not a source library",&given,&name,b"");
+        refuse(&mut list,&line);
+        diag::note(&mut list,b"a replacement must declare its modules in [library]");
+        return false;
+    }
+    let needs = manifest_text(&fresh,n,b"toolchain");
+    let wants = manifest_text(&original,root,b"toolchain");
+    if compare(&needs,&wants) == 0 { return true; }
+    let consumer = member(&original.d,root,b"name");
+    let head = fill(b"{}: the replacement requires Makoto {} but root ",&given,&needs,b"");
+    let line = fill(b"{}`{}` requires {}",&head,&consumer,&wants);
+    refuse(&mut list,&line);
+    let mut words = fill(b"{} declares [toolchain].makoto = ",&file,b"",b"");
+    quoted(&mut words,&needs);
+    diag::note(&mut list,&words);
+    false
+}
+
+// Append every diagnostic of `found` with one more note.
+fn with_note(list: &mut Diagnostics, found: &Diagnostics, words: &[u8]) uses alloc {
+    let count = diag::count(&found);
+    let mut i = 0usize;
+    while i < count decreases count-i {
+        diag::copy_record(&mut list,&found,i);
+        diag::note(&mut list,&words);
+        i += 1;
+    }
+}
+
+// Why the declaration e of the package n does not select the target m that
+// the lock of an editable root chose, or nothing.
+fn mixed_problem(g: &Graph, n: usize, e: usize, m: usize, s: &Doc, lock: usize, control: &[u8]) -> Vec<u8> uses alloc,env,fs {
+    let package = member(&g.d,e,b"package");
+    let pinned = find(&s,find(&s,lock,b"packages"),&package) != NONE;
+    let path = find(&g.d,e,b"path");
+    if path != NONE {
+        let words = text(&g.d,path);
+        let owner = manifest_text(&g,n,b"name");
+        if pinned { return src_graph::sibling_problem(&owner,&package,&words); }
+        let dir = member(&g.d,n,b"directory");
+        let full = src_object::below(&dir,&words);
+        let mut why: Vec<u8> = vec_new();
+        let actual = src_graph::editable_path(&control,&full,&mut why);
+        if why.len() > 0 { return why; }
+        let expected = member(&g.d,m,b"directory");
+        if compare(&actual,&expected) == 0 { return why; }
+        return fill(b"path selects {}, expected editable package `{}` at {}",&actual,&package,&expected);
+    }
+    let from = member(&g.d,e,b"registry");
+    let version = member(&g.d,e,b"version");
+    let registry = member(&s,find(&s,lock,b"registry"),b"name");
+    if !pinned || compare(&from,&registry) != 0 { return fill(b"{} does not select `{}` from registry `{}`",&src_lock::FILE,&package,&from); }
+    // Some package of the lock asks for the same thing.
+    let mut c = first(&s,find(&s,lock,b"edges"));
+    while c != NONE {
+        let request = find(&s,c,&package);
+        if request != NONE && cert_value::kind(&s,request) == cert_value::TABLE
+            && cert_value::text_is(&s,find(&s,request,b"registry"),&from)
+            && cert_value::text_is(&s,find(&s,request,b"version"),&version) { return cert_text::copy(b""); }
+        c = next(&s,c);
+    }
+    let mut out = fill(b"{} has no matching request for `{}` from registry `{}` with range ",&src_lock::FILE,&package,&from);
+    quoted(&mut out,&version);
+    out
+}
+
+fn count_of(words: &mut Vec<u8>, count: usize, one: &[u8], more: &[u8]) uses alloc {
+    cert_text::number(&mut words,count as u64);
+    byte(&mut words,32);
+    if count == 1 { put(&mut words,&one); } else { put(&mut words,&more); }
+}
+
+fn put_notes(list: &mut Diagnostics, notes: &cert_text::List) uses alloc {
+    let count = cert_text::entries(&notes);
+    let mut i = 0usize;
+    while i < count decreases count-i {
+        let words = cert_text::entry(&notes,i);
+        diag::note(&mut list,&words);
+        i += 1;
+    }
+}
+
+fn unused(list: &mut Diagnostics, name: &[u8], dir: &[u8], root: &[u8], unselected: &cert_text::List) uses alloc {
+    let given = option(&name,&dir);
+    let line = fill(b"{} is unused: no package reached from `{}` declares `{}`",&given,&root,&name);
+    refuse(&mut list,&line);
+    diag::note(&mut list,b"an unused replacement is an error so that a misspelled or stale replacement cannot pass silently");
+    put_notes(&mut list,&unselected);
+}
+
+// The first replacement that no declaration selects. True when each is used.
+fn all_used(g: &Graph, s: &Doc, swaps: usize, root: &[u8], unselected: &cert_text::List, list: &mut Diagnostics) -> bool uses alloc {
+    let all = cert_value::last_members(&s,swaps);
+    let mut i = 0usize;
+    while i < all.len() decreases all.len()-i {
+        let name = key(&s,all[i]);
+        if src_graph::node(&g,&name) == NONE {
+            let dir = text(&s,all[i]);
+            unused(&mut list,&name,&dir,&root,&unselected);
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+// The packages that a pinned root reaches when `from.known` supplies them.
+// Nothing is acquired or resolved. False after a refusal.
+fn walk(known: &Graph, s: &Doc, lock: usize, swaps: usize, root: &[u8], control: &[u8], context: &[u8], list: &mut Diagnostics) -> bool uses alloc,env,fs {
+    let editable = src_lock::is_editable(&s,lock);
+    let mut reached = src_graph::graph();
+    let mut unselected = cert_text::list();
+    let mut misplaced = cert_text::list();
+    // Names to visit, the next one last. An entry of a visited name stays.
+    let mut stack = cert_value::new();
+    let waiting = cert_value::array(&mut stack);
+    cert_value::push_text(&mut stack,waiting,&root);
+    while cert_value::size(&stack,waiting) > 0 {
+        let top = cert_value::last(&stack,waiting);
+        let name = text(&stack,top);
+        cert_value::remove(&mut stack,waiting,top);
+        if src_graph::node(&reached,&name) != NONE { continue; }
+        let mark = cert_value::table(&mut reached.d);
+        let seen = reached.nodes;
+        cert_value::member(&mut reached.d,seen,&name,mark);
+        let n = src_graph::node(&known,&name);
+        let mut e = first(&known.d,find(&known.d,n,b"edges"));
+        while e != NONE {
+            let package = member(&known.d,e,b"package");
+            let place = declaration(&known,n,e);
+            let path = find(&known.d,e,b"path");
+            if !editable && path != NONE {
+                let words = text(&known.d,path);
+                let why = src_graph::sibling_problem(&name,&package,&words);
+                if why.len() > 0 { let line = fill(b"{}: {}",&place,&why,b""); cert_text::push(&mut misplaced,&line); }
+            }
+            let m = src_graph::node(&known,&package);
+            if m == NONE {
+                let line = fill(b"{} selects `{}`, which {} does not pin and no --replace supplies",&place,&package,&src_lock::FILE);
+                cert_text::push(&mut unselected,&line);
+            } else {
+                if editable && find(&s,swaps,&package) == NONE {
+                    let why = mixed_problem(&known,n,e,m,&s,lock,&control);
+                    if why.len() > 0 { let line = fill(b"{}: {}",&place,&why,b""); cert_text::push(&mut unselected,&line); }
+                }
+                cert_value::push_text(&mut stack,waiting,&package);
+            }
+            e = next(&known.d,e);
+        }
+    }
+    let bad = cert_text::entries(&misplaced);
+    if bad > 0 {
+        let mut line = fill(b"--replace cannot be applied to pinned root `{}`: ",&root,b"",b"");
+        count_of(&mut line,bad,b"path declaration does",b"path declarations do");
+        put(&mut line,b" not select the catalog directory of the package it names; a pinned graph resolves `NAME = { path = \"../NAME\" }` and no other path");
+        refuse(&mut list,&line);
+        put_notes(&mut list,&misplaced);
+        diag::note(&mut list,&context);
+        return false;
+    }
+    let used = all_used(&reached,&s,swaps,&root,&unselected,&mut list);
+    if !used { return false; }
+    let open = cert_text::entries(&unselected);
+    if open == 0 { return true; }
+    let mut line: Vec<u8> = vec_new();
+    if editable {
+        let words = fill(b"--replace cannot be applied to editable root `{}`: dependency declarations differ from the sources selected by {}; nothing is acquired under --replace",&root,&src_lock::FILE,b"");
+        put(&mut line,&words);
+    } else {
+        let head = fill(b"--replace cannot be applied to pinned root `{}`: ",&root,b"",b"");
+        put(&mut line,&head);
+        count_of(&mut line,open,b"declaration selects",b"declarations select");
+        let tail = fill(b" a package that {} does not select; nothing is acquired under --replace",&src_lock::FILE,b"",b"");
+        put(&mut line,&tail);
+    }
+    refuse(&mut list,&line);
+    put_notes(&mut list,&unselected);
+    diag::note(&mut list,&context);
+    false
+}
+
+// Every version requirement must admit the package that it now selects, the
+// replacement or a locked pin.
+fn admitted(g: &Graph, s: &Doc, swaps: usize, context: &[u8], list: &mut Diagnostics) -> bool uses alloc {
+    let mut unmet = cert_text::list();
+    let all = cert_value::last_members(&g.d,g.nodes);
+    let mut i = 0usize;
+    while i < all.len() decreases all.len()-i {
+        let n = all[i];
+        i += 1;
+        let mut e = first(&g.d,find(&g.d,n,b"edges"));
+        while e != NONE {
+            let at = e;
+            e = next(&g.d,e);
+            let version = find(&g.d,at,b"version");
+            if version == NONE { continue; }
+            let package = member(&g.d,at,b"package");
+            let selected = manifest_text(&g,src_graph::node(&g,&package),b"version");
+            let words = text(&g.d,version);
+            let mut range = cert_semver::range();
+            let why = cert_semver::parse(&words,&mut range);
+            let fits = match cert_names::version(&selected) { Some(v) => cert_semver::matches(&range,v), None => false, };
+            if fits && why.len() == 0 { continue; }
+            let place = declaration(&g,n,at);
+            let other = find(&s,swaps,&package);
+            let mut line = fill(b"{} does not admit ",&place,b"",b"");
+            if other != NONE {
+                let dir = text(&s,other);
+                let what = fill(b"the replacement {} {} at {}",&package,&selected,&dir);
+                put(&mut line,&what);
+            } else {
+                let what = fill(b"{} {}, the version {} selects",&package,&selected,&src_lock::FILE);
+                put(&mut line,&what);
+            }
+            cert_text::push(&mut unmet,&line);
+        }
+    }
+    let count = cert_text::entries(&unmet);
+    if count == 0 { return true; }
+    let mut line = cert_text::copy(b"--replace cannot be applied: ");
+    count_of(&mut line,count,b"version requirement does",b"version requirements do");
+    put(&mut line,b" not admit the selected package; nothing was compiled");
+    refuse(&mut list,&line);
+    put_notes(&mut list,&unmet);
+    diag::note(&mut list,&context);
+    false
+}
+
+// Add the packages of one graph to another, except those with these names.
+fn take_over(g: &mut Graph, from: &Graph, s: &Doc, except: usize) uses alloc {
+    let mut n = first(&from.d,from.nodes);
+    while n != NONE {
+        let name = key(&from.d,n);
+        if except == NONE || find(&s,except,&name) == NONE {
+            let at = member(&from.d,n,b"at");
+            let made = src_graph::adopt(&mut g,&from,n,&at);
+            src_graph::attach(&mut g,made);
+        }
+        n = next(&from.d,n);
+    }
+}
+
+fn put_replaced(g: &Graph, original: &Graph, s: &Doc, swaps: usize, d: &mut Doc, replaced: usize) uses alloc {
+    let all = cert_value::last_members(&s,swaps);
+    let mut i = 0usize;
+    while i < all.len() decreases all.len()-i {
+        let name = key(&s,all[i]);
+        let dir = text(&s,all[i]);
+        i += 1;
+        let n = src_graph::node(&g,&name);
+        let one = cert_value::table(&mut d);
+        cert_value::push(&mut d,replaced,one);
+        cert_value::put_text(&mut d,one,b"package",&name);
+        cert_value::put_text(&mut d,one,b"directory",&dir);
+        let version = manifest_text(&g,n,b"version");
+        cert_value::put_text(&mut d,one,b"new_version",&version);
+        let made = source_digest(&g,n);
+        cert_value::put_text(&mut d,one,b"new_source",&made);
+        let was = src_graph::node(&original,&name);
+        if was == NONE {
+            let none = cert_value::null(&mut d);
+            cert_value::member(&mut d,one,b"old",none);
+            continue;
+        }
+        let old_one = cert_value::put_table(&mut d,one,b"old");
+        let old_dir = member(&original.d,was,b"directory");
+        cert_value::put_text(&mut d,old_one,b"directory",&old_dir);
+        let old_version = manifest_text(&original,was,b"version");
+        cert_value::put_text(&mut d,old_one,b"version",&old_version);
+        let old_source = source_digest(&original,was);
+        cert_value::put_text(&mut d,old_one,b"source",&old_source);
+    }
+}
+
+// Select every replacement on every declaration that names it, starting at
+// the root of `original`. `lock` in `s` is its source lock or NONE. `asked`
+// is the array that parse filled. False after a refusal.
+pub fn apply(original: &Graph, s: &Doc, lock: usize, asked: &Doc, ask: usize, g: &mut Graph, d: &mut Doc, replaced: usize, list: &mut Diagnostics, files: &mut Sources) -> bool
+    uses alloc,env,fs,time
+{
+    let root = src_graph::root_name(&original);
+    let base = src_graph::node(&original,&root);
+    let home = member(&original.d,base,b"directory");
+    let mut control: Vec<u8> = vec_new();
+    if lock != NONE && src_lock::is_editable(&s,lock) { put(&mut control,&home); }
+    let mut fresh = src_graph::graph();
+    let mut chosen = cert_value::new();
+    let swaps = cert_value::table(&mut chosen);
+    let mut r = first(&asked,ask);
+    while r != NONE {
+        let name = member(&asked,r,b"package");
+        let dir = member(&asked,r,b"directory");
+        r = next(&asked,r);
+        if find(&chosen,swaps,&name) != NONE {
+            let line = fill(b"--replace names `{}` more than once",&name,b"",b"");
+            refuse(&mut list,&line);
+            return false;
+        }
+        if compare(&name,&root) == 0 {
+            let line = fill(b"--replace {}: `{}` is the root of this build; select a different root with --package",&name,&root,b"");
+            refuse(&mut list,&line);
+            return false;
+        }
+        let good = read(&mut fresh,&original,base,&control,&name,&dir,&mut list,&mut files);
+        if !good { return false; }
+        let real = member(&fresh.d,src_graph::node(&fresh,&name),b"directory");
+        cert_value::put_text(&mut chosen,swaps,&name,&real);
+    }
+    let mut context = cert_text::copy(b"with");
+    let all = cert_value::last_members(&chosen,swaps);
+    let mut i = 0usize;
+    while i < all.len() decreases all.len()-i {
+        let name = key(&chosen,all[i]);
+        let dir = text(&chosen,all[i]);
+        let given = option(&name,&dir);
+        byte(&mut context,32);
+        put(&mut context,&given);
+        i += 1;
+    }
+    put(&mut context,b" in effect");
+
+    let mut kind = src_graph::LOCAL;
+    if lock != NONE { kind = src_graph::KNOWN; }
+    let mut from = src_graph::source(kind,b"",b"");
+    // Packages that stay keep the files that the first reading captured.
+    take_over(&mut from.known,&original,&chosen,swaps);
+    take_over(&mut from.known,&fresh,&chosen,NONE);
+    let mut start: Vec<u8> = vec_new();
+    if lock == NONE {
+        let table = cert_value::graft(&mut from.d,&chosen,swaps);
+        from.swaps = table;
+        put(&mut from.control,&home);
+        put(&mut start,&home);
+    } else {
+        let good = walk(&from.known,&s,lock,swaps,&root,&control,&context,&mut list);
+        if !good { return false; }
+        put(&mut start,&root);
+    }
+    let mut found = diag::diagnostics();
+    let whole = src_graph::discover(&mut g,&from,&start,&mut found,&mut files);
+    if !whole { with_note(&mut list,&found,&context); return false; }
+    let none = cert_text::list();
+    let used = all_used(&g,&chosen,swaps,&root,&none,&mut list);
+    if !used { return false; }
+    let fits = admitted(&g,&chosen,swaps,&context,&mut list);
+    if !fits { return false; }
+    put_replaced(&g,&original,&chosen,swaps,&mut d,replaced);
+    true
+}

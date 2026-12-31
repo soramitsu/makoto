@@ -297,6 +297,20 @@ pub fn copied(c: &Core, ty: usize) -> bool {
     return false;
 }
 
+// The code of the option of a scalar.
+fn option_code(e: usize) -> usize {
+    if e == core::UNIT { return 41; }
+    if e == core::BOOL { return 42; }
+    if e == core::U8 { return 43; }
+    if e == core::U16 { return 67; }
+    if e == core::U32 { return 44; }
+    if e == core::U64 { return 45; }
+    if e == core::USIZE { return 46; }
+    if e == core::I32 { return 68; }
+    if e == core::I64 { return 58; }
+    return 0;
+}
+
 fn value_code(c: &Core, ty: usize) -> usize {
     let what = core::shape(&c, ty);
     if what == 0 { return scalar_code(ty); }
@@ -326,15 +340,7 @@ fn value_code(c: &Core, ty: usize) -> usize {
         return 0;
     }
     if what == core::OPTION {
-        if e == core::UNIT { return 41; }
-        if e == core::BOOL { return 42; }
-        if e == core::U8 { return 43; }
-        if e == core::U16 { return 67; }
-        if e == core::U32 { return 44; }
-        if e == core::U64 { return 45; }
-        if e == core::USIZE { return 46; }
-        if e == core::I32 { return 68; }
-        if e == core::I64 { return 58; }
+        if part == 0 { return option_code(e); }
         if part == core::STRUCT || part == core::ENUM { return 40000000 + named_code(&c, e); }
         if part == core::VEC {
             let item = core::element(&c, e);
@@ -421,7 +427,7 @@ fn defined(c: &Core, name: usize) -> usize {
 }
 
 // Enough steps for the deepest type that the seed accepts.
-const FUEL: usize = 40;
+pub const FUEL: usize = 40;
 
 // The type written at p, or zero.
 fn written(c: &mut Core, b: &Scope, s: &[u8], p: usize, fuel: usize) -> usize uses alloc {
@@ -456,6 +462,25 @@ fn written(c: &mut Core, b: &Scope, s: &[u8], p: usize, fuel: usize) -> usize us
 // The seed's limits on the nesting and the size of structs.
 const LEVELS: usize = 8;
 const CELLS: usize = 65536;
+
+// How deep structs are nested in a type, also in options and vectors.
+pub fn levels(c: &Core, ty: usize) -> usize {
+    let what = core::shape(&c, ty);
+    if what == core::OPTION || what == core::VEC { return levels(&c, core::element(&c, ty)); }
+    if what != core::STRUCT { return 0; }
+    let d = core::definition(&c, ty);
+    let count = core::member_count(&c, d);
+    let mut most: usize = 0;
+    let mut i: usize = 0;
+    while i < count
+        decreases count - i
+    {
+        let part = levels(&c, core::field_type(&c, d, i));
+        if part > most { most = part; }
+        i += 1;
+    }
+    return most + 1;
+}
 
 // The struct or enum whose name is at name, or zero. The first use of a
 // type adds it to Core, after the types of its fields.
@@ -552,7 +577,7 @@ fn define_struct(c: &mut Core, b: &Scope, s: &[u8], name: usize, public: bool, m
         i += 2;
     }
     let ty = core::intern(&mut c, core::STRUCT, d, NONE);
-    if ctext::levels(&c, ty) > LEVELS || cells(&c, ty) > CELLS { return 0; }
+    if levels(&c, ty) > LEVELS || cells(&c, ty) > CELLS { return 0; }
     return ty;
 }
 
@@ -560,13 +585,14 @@ fn define_struct(c: &mut Core, b: &Scope, s: &[u8], name: usize, public: bool, m
 fn holds(c: &Core, ty: usize, marked: bool) -> bool {
     let what = core::shape(&c, ty);
     if marked && !copied(&c, ty) { return false; }
-    if ty == core::UNIT { return false; }
+    if ty == core::UNIT || ty == core::I8 || ty == core::I16 { return false; }
     if what == 0 || what == core::ENUM || what == core::STRUCT { return true; }
     let e = core::element(&c, ty);
     if what == core::ARRAY { return !core::composite(e); }
     if what == core::OPTION { return !core::owned(&c, ty) && copied(&c, e); }
     if core::composite(e) { return core::shape(&c, e) == core::STRUCT && (!copied(&c, e) || plain(&c, e)); }
-    return e != core::U32;
+    // The seed takes a vector of u32 but then refuses most uses of it.
+    return e != core::U32 && value_code(&c, ty) != 0;
 }
 
 // Whether every field of a struct is a scalar.
@@ -603,6 +629,63 @@ fn cells(c: &Core, ty: usize) -> usize {
         i += 1;
     }
     return total;
+}
+
+// The type that the seed gives a number, or zero.
+pub fn type_of(c: &mut Core, b: &Scope, s: &[u8], number: usize) -> usize uses alloc {
+    let mut ty = core::BOOL;
+    while ty <= core::I64
+        decreases core::I64 + 1 - ty
+    {
+        if scalar_code(ty) == number { return ty; }
+        ty += 1;
+    }
+    if number >= 100 && number <= 16777316 { return define(&mut c, &b, &s, number - 100, FUEL); }
+    if number >= 20000100 && number <= 36777316 { return define(&mut c, &b, &s, number - 20000100, FUEL); }
+    if number >= 40000100 && number <= 76777316 {
+        let inner = type_of(&mut c, &b, &s, number - 40000000);
+        if inner == 0 { return 0; }
+        return core::intern(&mut c, core::OPTION, inner, NONE);
+    }
+    ty = core::UNIT;
+    while ty <= core::I64
+        decreases core::I64 + 1 - ty
+    {
+        if number != 0 && option_code(ty) == number { return core::intern(&mut c, core::OPTION, ty, NONE); }
+        ty += 1;
+    }
+    return 0;
+}
+
+// The declaration of the struct or enum that the seed finds for the name
+// at p, or NONE.
+pub fn found(b: &Scope, s: &[u8], p: usize) -> usize {
+    let number = symbols::type_code_in(&b.table, &s, p);
+    if number >= 100 && number <= 16777316 { return number - 100; }
+    if number >= 20000100 && number <= 36777316 { return number - 20000100; }
+    return NONE;
+}
+
+fn capital(s: &[u8], p: usize) -> bool { return lex::ch(&s, p) >= 65 && lex::ch(&s, p) <= 90; }
+
+// The name of the variant in the path of an enum value at p, or NONE.
+pub fn variant_at(s: &[u8], p: usize) -> usize {
+    let mut name = p;
+    if !capital(&s, p) {
+        name = member(&s, p);
+        if name == NONE || !capital(&s, name) { return NONE; }
+    }
+    return member(&s, name);
+}
+
+// The brace of the struct literal that starts at p, or NONE.
+pub fn literal_at(s: &[u8], p: usize) -> usize {
+    let open = after_path(&s, p);
+    if !ident(&s, p) || !at(&s, open, b"{") { return NONE; }
+    let q = member(&s, p);
+    if q == NONE && !capital(&s, p) { return NONE; }
+    if q != NONE && !capital(&s, q) { return NONE; }
+    return open;
 }
 
 // The type written at p for a value, or zero if it is not supported.

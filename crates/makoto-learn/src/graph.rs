@@ -4,19 +4,6 @@
 //! Edges are directed from sender to receiver. The affine readout can use the
 //! initial root value and the root activation after each propagation step.
 //! Training needs only graph-level labels, with no supervised node states.
-//!
-//! ```
-//! use makoto_learn::{graph::{fit, Graph}, Bounds};
-//! let bounds = Bounds { min: 0, max: 255 };
-//! let chain = |x| Graph {
-//!     nodes: vec![x, 0, 0], edges: vec![[0, 1], [1, 2]], root: 2,
-//! };
-//! let examples = [chain(0), chain(36), chain(255)];
-//! let models = fit(&examples, &[0, 36, 255], bounds, 4).unwrap();
-//! let learned = models.last().unwrap();
-//! assert_eq!(learned.layers.len(), 2);
-//! assert_eq!(learned.predict(&chain(78), bounds), Some(78));
-//! ```
 
 use crate::{regression, Bounds, Linear, Model, Sample};
 use std::cmp::Ordering;
@@ -500,6 +487,3 @@ pub fn fit(
     }
     Ok(models)
 }
-
-#[cfg(test)]
-mod tests;

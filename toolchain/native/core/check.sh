@@ -3,7 +3,8 @@
 # the checker of Core.
 #   sh check.sh SEED [OUTPUT_DIRECTORY]
 # JOBS limits the parallel cases (3 by default). GENERATED is the number
-# of generated programs (90 by default) and FIRST the first of them.
+# of generated programs of each kind (90 by default) and FIRST the first
+# of them.
 set -eu
 seed=${1:?expected a seed compiler}
 here=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
@@ -24,7 +25,7 @@ cases=$out/cases
 
 # The compiler goes first because it makes the shared runtime module.
 nice -n 10 sh "$here/build.sh" "$seed" "$out" main
-printf '%s\n' mutant fuzz | nice -n 10 xargs -P "$jobs" -n 1 sh "$here/build.sh" "$seed" "$out"
+printf '%s\n' mutant fuzz generate | nice -n 10 xargs -P "$jobs" -n 1 sh "$here/build.sh" "$seed" "$out"
 
 # Every construct at every type.
 while read -r type most least width kinds; do
@@ -42,10 +43,17 @@ i16 32767 32768 16 every signed
 i32 2147483647 2147483648 32 every wide signed
 i64 9223372036854775807 9223372036854775808 64 every wide signed
 TYPES
-cp "$tests/order.mkt" "$tests/names.mkt" "$tests/suffix.mkt" "$cases/same/"
+cp "$tests/order.mkt" "$tests/names.mkt" "$tests/suffix.mkt" "$tests"/same/*.mkt "$cases/same/"
+for file in "$here"/../tests/programs/*.mkt; do
+    cp "$file" "$cases/same/program.$(basename "$file")"
+done
+
+# Every operation on vectors, arrays, structs, options and enums at every
+# type. Both must accept or both refuse.
+sh "$tests/sweep.sh" "$tests/sweep.txt" "$cases/agree" "$cases/stricter"
 
 # One source a line, after its name. Two spaces stand for a newline.
-for kind in refused stricter fault; do
+for kind in same refused stricter fault; do
     while IFS='|' read -r name source; do
         printf '%s\n' "$source" | sed 's/  /\
 /g' > "$cases/$kind/$name.mkt"
@@ -64,7 +72,7 @@ while IFS='|' read -r number message; do
     cp "$tests/mutated.txt" "$cases/mutant/$number.$message"
 done < "$tests/mutants.txt"
 i=1000
-while [ "$i" -lt 1120 ]; do
+while [ "$i" -lt 1240 ]; do
     cp "$tests/mutated.txt" "$cases/mutant/$i.corrupt"
     i=$((i + 1))
 done
@@ -72,6 +80,10 @@ done
 i=$first
 while [ "$i" -lt $((first + generated)) ]; do
     echo "$i" | "$out/fuzz" > "$cases/agree/generated.$i.mkt"
+    for level in 1 2; do
+        echo "$i $level" | "$out/generate" > "$cases/agree/level$level.$i.mkt"
+        { echo "$i"; cat "$cases/agree/level$level.$i.mkt"; } | "$out/fuzz" > "$cases/agree/changed$level.$i.mkt"
+    done
     i=$((i + 1))
 done
 # The same number of corpus programs with a few tokens changed.

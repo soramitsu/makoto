@@ -1,0 +1,201 @@
+// The recursive sums of the program: the sum of a list of unsigned
+// 64-bit integers. On this domain the recursion is a finite sum. Outside it
+// the declared result is zero.
+use ob_unfold::Definitions;
+use np_defs::is_sum;
+use np_goal::Goal;
+use np_goal::PLAIN;
+use np_goal::add_binder;
+use np_goal::fail;
+use np_map::Table;
+use np_map::append;
+use np_map::get;
+use np_map::new_table;
+use np_map::set;
+use np_num::int_value;
+use np_num::lit;
+use np_term::F_LEN;
+use np_term::F_UPDATE;
+use np_term::applies;
+use np_term::is_op;
+use np_term::is_var;
+use np_term::left;
+use np_term::operands;
+use np_term::right;
+use ob_term::ADD;
+use ob_term::APP;
+use ob_term::BNOT;
+use ob_term::FORALL;
+use ob_term::IMP;
+use ob_term::INFIX;
+use ob_term::INT;
+use ob_term::INT_C;
+use ob_term::LIST;
+use ob_term::LT;
+use ob_term::NEG;
+use ob_term::NOT;
+use ob_term::SUB;
+use ob_term::Terms;
+use ob_term::and;
+use ob_term::arg;
+use ob_term::count;
+use ob_term::infix;
+use ob_term::kind;
+use ob_term::le;
+use ob_term::mk;
+use ob_term::push;
+use ob_term::seq_get;
+use ob_term::seq_len;
+use ob_term::var;
+
+const MAX_VISITS: usize = 8192;
+const MAX_SUMS: usize = 32;
+const WORD: i128 = 18446744073709551615;
+
+fn word(x: u64, t: &mut Terms) -> u64 uses alloc {
+    let zero = lit(0,&mut t);
+    let top = lit(WORD,&mut t);
+    let low = le(zero,x,&mut t);
+    let high = le(x,top,&mut t);
+    and(low,high,&mut t)
+}
+
+// The list of a premise that bounds every element, or zero. A fact about one
+// element or a weaker bound does not give the domain.
+fn domain_premise(a: u64, t: &mut Terms) -> u64 uses alloc {
+    if kind(&t,a) != FORALL { return 0; }
+    if kind(&t,arg(&t,a,1)) != INT_C { return 0; }
+    let b = arg(&t,a,0);
+    let body = arg(&t,a,2);
+    if !is_op(&t,body,IMP) { return 0; }
+    let lower = left(&t,body);
+    let rest = right(&t,body);
+    if !is_op(&t,rest,IMP) { return 0; }
+    let upper = left(&t,rest);
+    let bounds = right(&t,rest);
+    if !is_op(&t,upper,LT) { return 0; }
+    if !is_var(&t,left(&t,upper),b) || applies(&t,right(&t,upper),1) != F_LEN { return 0; }
+    let s = arg(&t,right(&t,upper),1);
+    let i = var(b,&mut t);
+    let zero = lit(0,&mut t);
+    let start = le(zero,i,&mut t);
+    let cell = seq_get(s,i,&mut t);
+    let range = word(cell,&mut t);
+    if lower == start && bounds == range { s } else { 0 }
+}
+
+struct Sums { domains: Table, values: Table, fresh: Vec<u64>, facts: Vec<u64>, visits: usize, failed: bool }
+
+fn visit(p: &mut Sums, depth: usize) -> bool {
+    p.visits += 1;
+    if p.visits > MAX_VISITS || depth > 128 { p.failed = true; }
+    !p.failed
+}
+
+// A condition under which every element is in the domain, or zero.
+fn domain(p: &mut Sums, s: u64, depth: usize, t: &mut Terms) -> u64 uses alloc {
+    if !visit(&mut p,depth) { return 0; }
+    if get(&p.domains,s) != 0 { return ob_term::yes(&mut t); }
+    if np_context::integers(s,&t) && count(&t,s)-1 <= 32 {
+        let mut parts: Vec<u64> = vec_new();
+        for i in 1usize..count(&t,s) {
+            let x = arg(&t,s,i);
+            let c = word(x,&mut t);
+            push(&mut parts,c);
+        }
+        return ob_term::conj(&parts,&mut t);
+    }
+    if applies(&t,s,3) != F_UPDATE { return 0; }
+    let base = arg(&t,s,1);
+    let v = arg(&t,s,3);
+    let d = domain(&mut p,base,depth+1,&mut t);
+    if d == 0 { return 0; }
+    let c = word(v,&mut t);
+    and(d,c,&mut t)
+}
+
+fn total(p: &mut Sums, s: u64, depth: usize, t: &mut Terms) -> u64 uses alloc {
+    if !visit(&mut p,depth) { return 0; }
+    let known = get(&p.values,s);
+    if known != 0 { return known; }
+    if np_context::integers(s,&t) && count(&t,s)-1 <= 32 {
+        let mut sum = 0i128;
+        let mut literal = true;
+        for i in 1usize..count(&t,s) {
+            if kind(&t,arg(&t,s,i)) != INT { literal = false; continue; }
+            let n = int_value(&t,arg(&t,s,i));
+            if !n.good || n.v < 0 || n.v > WORD { return lit(0,&mut t); }
+            sum += n.v;
+        }
+        if literal { return lit(sum,&mut t); }
+    }
+    if p.fresh.len() == MAX_SUMS { p.failed = true; return 0; }
+    let b = ob_term::binder(b"total",&mut t);
+    let whole = var(b,&mut t);
+    set(&mut p.values,s,whole);
+    push(&mut p.fresh,b);
+    if applies(&t,s,3) != F_UPDATE { return whole; }
+    let base = arg(&t,s,1);
+    let i = arg(&t,s,2);
+    let v = arg(&t,s,3);
+    let d = domain(&mut p,base,depth+1,&mut t);
+    if p.failed { return 0; }
+    if d == 0 { return whole; }
+    let before = total(&mut p,base,depth+1,&mut t);
+    if before == 0 { return 0; }
+    let cell = seq_get(base,i,&mut t);
+    let zero = lit(0,&mut t);
+    let low = le(zero,i,&mut t);
+    let size = seq_len(base,&mut t);
+    let high = ob_term::lt(i,size,&mut t);
+    let in_range = and(low,high,&mut t);
+    let without = infix(SUB,before,cell,&mut t);
+    let value = infix(ADD,without,v,&mut t);
+    let new_word = word(v,&mut t);
+    let guards = [d,new_word,in_range];
+    let guard = ob_term::conj(&guards,&mut t);
+    let same = ob_term::eq(whole,value,&mut t);
+    let fact = ob_term::imp(guard,same,&mut t);
+    push(&mut p.facts,fact);
+    whole
+}
+
+fn rewrite(p: &mut Sums, d: &Definitions, a: u64, depth: usize, t: &mut Terms) -> u64 uses alloc {
+    if !visit(&mut p,depth) { return 0; }
+    let k = kind(&t,a);
+    if k != APP && k != INFIX && k != NOT && k != BNOT && k != NEG { return a; }
+    let mut xs = operands(&t,a);
+    let from = if k == APP || k == INFIX { 1usize } else { 0usize };
+    for i in from..xs.len() {
+        let x = rewrite(&mut p,&d,xs[i],depth+1,&mut t);
+        if x == 0 { return 0; }
+        xs[i] = x;
+    }
+    if k == APP && xs.len() == 2 { if is_sum(&d,xs[0]) { return total(&mut p,xs[1],depth+1,&mut t); } }
+    mk(k,&xs,&mut t)
+}
+
+fn limit(g: &mut Goal, t: &mut Terms) -> bool uses alloc { fail(&mut g,b"native proof limit: guarded integer sums",&mut t) }
+
+pub fn normalize(g: &mut Goal, d: &Definitions, t: &mut Terms) -> bool uses alloc {
+    if !np_defs::any_sum(&d) { return true; }
+    let domains = new_table();
+    let values = new_table();
+    let mut p = Sums { domains: domains, values: values, fresh: vec_new(), facts: vec_new(), visits: 0, failed: false };
+    for i in 0usize..g.hyps.len() {
+        let s = domain_premise(g.hyps[i],&mut t);
+        if s != 0 { set(&mut p.domains,s,1); }
+    }
+    for i in 0usize..g.hyps.len() {
+        let x = rewrite(&mut p,&d,g.hyps[i],0,&mut t);
+        if x == 0 { return limit(&mut g,&mut t); }
+        g.hyps[i] = x;
+    }
+    let x = rewrite(&mut p,&d,g.claim,0,&mut t);
+    if x == 0 { return limit(&mut g,&mut t); }
+    g.claim = x;
+    let of = ob_term::leaf(INT_C,&mut t);
+    for i in 0usize..p.fresh.len() { add_binder(&mut g,p.fresh[i],of,PLAIN); }
+    append(&mut g.hyps,&p.facts);
+    true
+}

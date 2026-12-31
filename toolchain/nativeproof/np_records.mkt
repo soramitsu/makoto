@@ -1,0 +1,799 @@
+// Observe records, enums without payloads and options. A fresh field or tag
+// stands for that component of one outer value. Applications of
+// specification functions share a fresh result for an identical call, with
+// guarded congruence facts for calls whose small arguments differ.
+use np_context::DEAD;
+use ob_unfold::Definitions;
+use np_defs::arity;
+use np_defs::field_carrier;
+use np_defs::field_count;
+use np_defs::is_sum;
+use np_defs::result_carrier;
+use np_defs::variant_count;
+use np_defs::variant_index;
+use np_goal::Goal;
+use np_goal::PLAIN;
+use np_goal::add_binder;
+use np_goal::fail;
+use np_map::Table;
+use np_map::get;
+use np_map::new_table;
+use np_map::pair;
+use np_map::set;
+use np_num::lit;
+use np_term::F_CONCAT;
+use np_term::F_DECIDE;
+use np_term::F_GET;
+use np_term::F_ISSOME;
+use np_term::F_LEN;
+use np_term::F_PUSH;
+use np_term::F_REPLICATE;
+use np_term::F_SOME;
+use np_term::F_SUBRANGE;
+use np_term::F_TOBOOL;
+use np_term::F_UPDATE;
+use np_term::NO_SLOT;
+use np_term::applies;
+use np_term::choice;
+use np_term::is_op;
+use np_term::is_var;
+use np_term::left;
+use np_term::operands;
+use np_term::right;
+use np_term::slot;
+use ob_term::AND;
+use ob_term::APP;
+use ob_term::BFALSE;
+use ob_term::BNOT;
+use ob_term::BOOL_C;
+use ob_term::BTRUE;
+use ob_term::CDITE;
+use ob_term::CITE;
+use ob_term::CONST;
+use ob_term::CTOR;
+use ob_term::EQ;
+use ob_term::EXISTS;
+use ob_term::FALSE;
+use ob_term::FORALL;
+use ob_term::IFF;
+use ob_term::IMP;
+use ob_term::INFIX;
+use ob_term::INT;
+use ob_term::INT_C;
+use ob_term::ITE;
+use ob_term::LET;
+use ob_term::LIST;
+use ob_term::LIST_C;
+use ob_term::MATCH;
+use ob_term::MOD;
+use ob_term::NAMED_C;
+use ob_term::NAT;
+use ob_term::NE;
+use ob_term::NEG;
+use ob_term::NONE;
+use ob_term::NOT;
+use ob_term::OPTION_C;
+use ob_term::OR;
+use ob_term::PROJ;
+use ob_term::PROP_C;
+use ob_term::P_CTOR;
+use ob_term::P_NONE;
+use ob_term::P_SOME;
+use ob_term::P_WILD;
+use ob_term::SPECFN;
+use ob_term::STRUCT;
+use ob_term::TRUE;
+use ob_term::Terms;
+use ob_term::UNIT;
+use ob_term::UNIT_C;
+use ob_term::UPDATE;
+use ob_term::VAR;
+use ob_term::and;
+use ob_term::arg;
+use ob_term::count;
+use ob_term::eq;
+use ob_term::imp;
+use ob_term::infix;
+use ob_term::kind;
+use ob_term::leaf;
+use ob_term::mk;
+use ob_term::mk1;
+use ob_term::mk2;
+use ob_term::mk3;
+use ob_term::mk4;
+use ob_term::not;
+use ob_term::push;
+use ob_term::var;
+
+const LIMIT: [u8; 41] = b"native proof limit: datatype observations";
+const MAX_FRESH: usize = 160;
+const MAX_DEPTH: usize = 192;
+const MAX_VISITS: usize = 131072;
+
+struct Pass {
+    relational: bool,
+    keep_predicates: bool,
+    // From an identity to its carrier.
+    vars: Table,
+    locals: Table,
+    replacements: Table,
+    // Fresh variables: of a value and a field, of the tag of a value, and of
+    // the presence and the payload of an option.
+    fields: Table,
+    tags: Table,
+    present: Table,
+    payloads: Table,
+    calls: Table,
+    // Pairs of a call and its variable.
+    observed: Vec<u64>,
+    congruences: usize,
+    // Pairs of an identity and a carrier.
+    fresh: Vec<u64>,
+    facts: Vec<u64>,
+    work: usize,
+    // The second value of `parts` and of `payload_guard`.
+    tag: u64,
+    payload: u64,
+    premise: u64,
+    failed: bool,
+    why: u64,
+}
+
+fn stop(p: &mut Pass, text: &[u8], t: &mut Terms) -> u64 uses alloc {
+    if !p.failed { p.failed = true; p.why = ob_term::name(&text,&mut t); }
+    0
+}
+fn spend(p: &mut Pass, n: usize, t: &mut Terms) -> bool uses alloc {
+    if p.work < n { let no = stop(&mut p,&LIMIT,&mut t); return false; }
+    p.work -= n;
+    true
+}
+fn outer(p: &Pass, id: u64) -> bool { get(&p.vars,id) != 0 && get(&p.locals,id) == 0 }
+
+// A term that may be copied has no binder and only outer variables.
+fn small(p: &Pass, a: u64, budget: usize, t: &Terms) -> usize {
+    if budget == 0 { return DEAD; }
+    let k = kind(&t,a);
+    let mut rest = budget-1;
+    if k == VAR { return if outer(&p,arg(&t,a,0)) { rest } else { DEAD }; }
+    if k == CONST || k == SPECFN || k == CTOR || k == NONE || k == INT || k == NAT { return rest; }
+    if k == TRUE || k == FALSE || k == BTRUE || k == BFALSE || k == UNIT { return rest; }
+    if k != APP && k != INFIX && k != UPDATE && k != NOT && k != BNOT && k != NEG && k != PROJ && k != ITE && k != CITE && k != STRUCT && k != LIST { return DEAD; }
+    let n = count(&t,a);
+    let mut i = 0usize;
+    while slot(k,n,i) != NO_SLOT {
+        rest = small(&p,arg(&t,a,slot(k,n,i)),rest,&t);
+        if rest == DEAD { return DEAD; }
+        i += 1;
+    }
+    rest
+}
+
+// The term if it may be copied, and zero otherwise.
+fn copy(p: &mut Pass, a: u64, t: &mut Terms) -> u64 uses alloc {
+    let rest = small(&p,a,256,&t);
+    if rest == DEAD || !spend(&mut p,256-rest,&mut t) { return 0; }
+    a
+}
+
+fn sort_of_call(p: &Pass, d: &Definitions, a: u64, depth: usize, t: &mut Terms) -> u64 uses alloc {
+    let h = arg(&t,a,0);
+    let n = count(&t,a)-1;
+    if kind(&t,h) == SPECFN { return if arity(&d,h) == n { result_carrier(&d,h) } else { 0u64 }; }
+    let f = applies(&t,a,n);
+    if n == 1 {
+        if f == F_DECIDE || f == F_TOBOOL || f == F_ISSOME { return leaf(BOOL_C,&mut t); }
+        if f == F_LEN { return leaf(INT_C,&mut t); }
+        if f != F_SOME { return 0; }
+        let x = arg(&t,a,1);
+        let c = sort(&p,&d,x,depth+1,&mut t);
+        return if c == 0 { 0u64 } else { mk1(OPTION_C,c,&mut t) };
+    }
+    if n == 2 && f == F_REPLICATE {
+        if kind(&t,arg(&t,a,1)) != NAT { return 0; }
+        let x = arg(&t,a,2);
+        let c = sort(&p,&d,x,depth+1,&mut t);
+        return if c == 0 { 0u64 } else { mk1(LIST_C,c,&mut t) };
+    }
+    if (n == 3 && (f == F_UPDATE || f == F_SUBRANGE)) || (n == 2 && (f == F_PUSH || f == F_CONCAT || f == F_GET)) {
+        let s = arg(&t,a,1);
+        let c = sort(&p,&d,s,depth+1,&mut t);
+        if f != F_GET || c == 0 { return c; }
+        return if kind(&t,c) == LIST_C { arg(&t,c,0) } else { 0u64 };
+    }
+    0
+}
+
+// The carrier of a term, or zero.
+fn sort(p: &Pass, d: &Definitions, a: u64, depth: usize, t: &mut Terms) -> u64 uses alloc {
+    if depth > 32 { return 0; }
+    let k = kind(&t,a);
+    if k == VAR {
+        let c = get(&p.locals,arg(&t,a,0));
+        return if c != 0 { c } else { get(&p.vars,arg(&t,a,0)) };
+    }
+    if k == INT || k == NEG { return leaf(INT_C,&mut t); }
+    if k == BTRUE || k == BFALSE || k == BNOT { return leaf(BOOL_C,&mut t); }
+    if k == TRUE || k == FALSE || k == FORALL || k == EXISTS || k == NOT { return leaf(PROP_C,&mut t); }
+    if k == UNIT { return leaf(UNIT_C,&mut t); }
+    if k == INFIX {
+        let arithmetic = arg(&t,a,0) <= MOD;
+        return leaf(if arithmetic { INT_C } else { PROP_C },&mut t);
+    }
+    if k == CITE || k == CDITE { return arg(&t,a,0); }
+    if k == NONE { let c = arg(&t,a,0); return mk1(OPTION_C,c,&mut t); }
+    if k == LIST { let c = arg(&t,a,0); return mk1(LIST_C,c,&mut t); }
+    if k == APP { return sort_of_call(&p,&d,a,depth,&mut t); }
+    if k == CTOR {
+        let module = arg(&t,a,0);
+        let ty = arg(&t,a,1);
+        let c = mk2(NAMED_C,module,ty,&mut t);
+        return if variant_index(&d,c,arg(&t,a,2),&t) == np_defs::NONE { 0u64 } else { c };
+    }
+    if k == STRUCT {
+        let c = arg(&t,a,0);
+        let n = field_count(&d,c);
+        if n == np_defs::NONE || count(&t,a) != 2*n+1 { return 0; }
+        for i in 0usize..n { if arg(&t,a,2*i+1) != np_defs::field_name(&d,c,i) { return 0; } }
+        return c;
+    }
+    if k == PROJ || k == UPDATE {
+        let s = arg(&t,a,0);
+        let c = sort(&p,&d,s,depth+1,&mut t);
+        if c == 0 { return 0; }
+        let at = np_defs::field(&d,c,arg(&t,a,1));
+        if at == np_defs::NONE { return 0; }
+        return if k == PROJ { field_carrier(&d,c,at) } else { c };
+    }
+    if k == ITE {
+        let x = arg(&t,a,1);
+        let y = arg(&t,a,2);
+        let c = sort(&p,&d,x,depth+1,&mut t);
+        if c == 0 { return 0; }
+        let e = sort(&p,&d,y,depth+1,&mut t);
+        return if c == e { c } else { 0u64 };
+    }
+    0
+}
+
+// A new goal variable. Zero stands for a failure.
+fn fresh(p: &mut Pass, label: &[u8], c: u64, t: &mut Terms) -> u64 uses alloc {
+    if p.fresh.len()/2 >= MAX_FRESH { return stop(&mut p,&LIMIT,&mut t); }
+    let b = ob_term::binder(&label,&mut t);
+    if get(&p.vars,b) != 0 || get(&p.locals,b) != 0 { return stop(&mut p,b"fresh observation collides with an existing binder",&mut t); }
+    set(&mut p.vars,b,c);
+    push(&mut p.fresh,b);
+    push(&mut p.fresh,c);
+    var(b,&mut t)
+}
+
+// The field `f` of a value of the carrier `c`, or zero if it is not known.
+fn field(p: &mut Pass, d: &Definitions, s: u64, f: u64, c: u64, t: &mut Terms) -> u64 uses alloc {
+    let at = np_defs::field(&d,c,f);
+    if at == np_defs::NONE { return 0; }
+    let of = field_carrier(&d,c,at);
+    let k = kind(&t,s);
+    if k == VAR {
+        let id = arg(&t,s,0);
+        if get(&p.vars,id) != c || get(&p.locals,id) != 0 { return 0; }
+        let key = pair(id,f+1);
+        let known = get(&p.fields,key);
+        if known != 0 { return known; }
+        let v = fresh(&mut p,b"record_field",of,&mut t);
+        if v != 0 { set(&mut p.fields,key,v); }
+        return v;
+    }
+    if k == STRUCT {
+        let mut i = 1usize;
+        while i+1 < count(&t,s) {
+            if arg(&t,s,i) == f { return if small(&p,arg(&t,s,i+1),256,&t) == DEAD { 0u64 } else { arg(&t,s,i+1) }; }
+            i += 2;
+        }
+        return 0;
+    }
+    if choice(k) != NO_SLOT {
+        let from = choice(k);
+        let test = arg(&t,s,from);
+        let yes = arg(&t,s,from+1);
+        let no = arg(&t,s,from+2);
+        let guard = copy(&mut p,test,&mut t);
+        if guard == 0 { return 0; }
+        let x = field(&mut p,&d,yes,f,c,&mut t);
+        if p.failed { return 0; }
+        let y = field(&mut p,&d,no,f,c,&mut t);
+        if x == 0 || y == 0 { return 0; }
+        return mk4(CITE,of,guard,x,y,&mut t);
+    }
+    if k == UPDATE {
+        let base = arg(&t,s,0);
+        let v = arg(&t,s,2);
+        if arg(&t,s,1) == f { return copy(&mut p,v,&mut t); }
+        return field(&mut p,&d,base,f,c,&mut t);
+    }
+    0
+}
+
+// The number of the variant of an enum value, or zero.
+fn tag(p: &mut Pass, d: &Definitions, a: u64, c: u64, t: &mut Terms) -> u64 uses alloc {
+    let n = variant_count(&d,c);
+    if n == np_defs::NONE || n == 0 || n > 256 { return 0; }
+    if kind(&t,a) == CTOR {
+        if sort(&p,&d,a,0,&mut t) != c { return 0; }
+        let i = variant_index(&d,c,arg(&t,a,2),&t);
+        return lit(i as i128,&mut t);
+    }
+    if kind(&t,a) != VAR { return 0; }
+    let id = arg(&t,a,0);
+    if get(&p.vars,id) != c || get(&p.locals,id) != 0 { return 0; }
+    let known = get(&p.tags,id);
+    if known != 0 { return known; }
+    let integers = leaf(INT_C,&mut t);
+    let v = fresh(&mut p,b"enum_variant",integers,&mut t);
+    if v == 0 { return 0; }
+    let zero = lit(0,&mut t);
+    let size = lit(n as i128,&mut t);
+    let low = ob_term::le(zero,v,&mut t);
+    let high = ob_term::lt(v,size,&mut t);
+    let range = and(low,high,&mut t);
+    push(&mut p.facts,range);
+    set(&mut p.tags,id,v);
+    v
+}
+
+// The presence and the payload of an option in p.tag and p.payload. The
+// payload is zero if there is none.
+fn parts(p: &mut Pass, a: u64, element: u64, t: &mut Terms) -> bool uses alloc {
+    if kind(&t,a) == NONE {
+        if arg(&t,a,0) != element { return false; }
+        p.tag = leaf(FALSE,&mut t);
+        p.payload = 0;
+        return true;
+    }
+    if applies(&t,a,1) == F_SOME {
+        let x = arg(&t,a,1);
+        let v = copy(&mut p,x,&mut t);
+        if v == 0 { return false; }
+        p.tag = leaf(TRUE,&mut t);
+        p.payload = v;
+        return true;
+    }
+    if kind(&t,a) != VAR { return false; }
+    let id = arg(&t,a,0);
+    let c = mk1(OPTION_C,element,&mut t);
+    if get(&p.vars,id) != c || get(&p.locals,id) != 0 { return false; }
+    if get(&p.present,id) == 0 {
+        let prop = leaf(PROP_C,&mut t);
+        let x = fresh(&mut p,b"option_present",prop,&mut t);
+        if x == 0 { return false; }
+        let y = fresh(&mut p,b"option_element",element,&mut t);
+        if y == 0 { return false; }
+        set(&mut p.present,id,x);
+        set(&mut p.payloads,id,y);
+    }
+    p.tag = get(&p.present,id);
+    p.payload = get(&p.payloads,id);
+    true
+}
+
+fn equal_or_eq(p: &mut Pass, d: &Definitions, x: u64, y: u64, depth: usize, t: &mut Terms) -> u64 uses alloc {
+    let e = equal(&mut p,&d,x,y,depth,&mut t);
+    if e != 0 || p.failed { return e; }
+    eq(x,y,&mut t)
+}
+
+fn equal_cases(p: &mut Pass, d: &Definitions, case: u64, other: u64, depth: usize, t: &mut Terms) -> u64 uses alloc {
+    let from = choice(kind(&t,case));
+    if from == NO_SLOT { return 0; }
+    let test = arg(&t,case,from);
+    let yes = arg(&t,case,from+1);
+    let no = arg(&t,case,from+2);
+    let guard = copy(&mut p,test,&mut t);
+    if guard == 0 { return 0; }
+    let x = equal(&mut p,&d,yes,other,depth+1,&mut t);
+    if p.failed { return 0; }
+    let y = equal(&mut p,&d,no,other,depth+1,&mut t);
+    if x == 0 || y == 0 { return 0; }
+    cases(guard,x,y,&mut t)
+}
+
+// (g -> x) and (not g -> y)
+fn cases(guard: u64, x: u64, y: u64, t: &mut Terms) -> u64 uses alloc {
+    let first = imp(guard,x,&mut t);
+    let negated = not(guard,&mut t);
+    let second = imp(negated,y,&mut t);
+    and(first,second,&mut t)
+}
+
+// The equality of two values by their components, or zero.
+fn equal(p: &mut Pass, d: &Definitions, l: u64, r: u64, depth: usize, t: &mut Terms) -> u64 uses alloc {
+    if depth > 24 { return stop(&mut p,&LIMIT,&mut t); }
+    if !spend(&mut p,1,&mut t) { return 0; }
+    let c = sort(&p,&d,l,0,&mut t);
+    if c == 0 { return 0; }
+    if sort(&p,&d,r,0,&mut t) != c { return 0; }
+    if kind(&t,c) == NAMED_C || kind(&t,c) == OPTION_C {
+        let x = equal_cases(&mut p,&d,l,r,depth,&mut t);
+        if x != 0 || p.failed { return x; }
+        let y = equal_cases(&mut p,&d,r,l,depth,&mut t);
+        if y != 0 || p.failed { return y; }
+    }
+    let n = field_count(&d,c);
+    if n != np_defs::NONE {
+        if n > 64 { return 0; }
+        let mut all: Vec<u64> = vec_new();
+        for i in 0usize..n {
+            let f = np_defs::field_name(&d,c,i);
+            let x = field(&mut p,&d,l,f,c,&mut t);
+            if p.failed { return 0; }
+            let y = field(&mut p,&d,r,f,c,&mut t);
+            if x == 0 || y == 0 { return 0; }
+            let e = equal_or_eq(&mut p,&d,x,y,depth+1,&mut t);
+            if e == 0 { return 0; }
+            push(&mut all,e);
+        }
+        return ob_term::conj(&all,&mut t);
+    }
+    if variant_count(&d,c) != np_defs::NONE {
+        let x = tag(&mut p,&d,l,c,&mut t);
+        if p.failed { return 0; }
+        let y = tag(&mut p,&d,r,c,&mut t);
+        if p.failed { return 0; }
+        if x != 0 && y != 0 { return eq(x,y,&mut t); }
+    }
+    if kind(&t,c) != OPTION_C { return 0; }
+    let element = arg(&t,c,0);
+    if kind(&t,element) == INT_C { return 0; }
+    let first = parts(&mut p,l,element,&mut t);
+    if p.failed { return 0; }
+    let a = p.tag;
+    let x = p.payload;
+    let second = parts(&mut p,r,element,&mut t);
+    if p.failed || !first || !second { return 0; }
+    let b = p.tag;
+    let y = p.payload;
+    let same = infix(IFF,a,b,&mut t);
+    if x == 0 || y == 0 { return same; }
+    let e = equal_or_eq(&mut p,&d,x,y,depth+1,&mut t);
+    if e == 0 { return 0; }
+    let then = imp(a,e,&mut t);
+    and(same,then,&mut t)
+}
+
+fn application(p: &mut Pass, d: &Definitions, call: u64, of: u64, t: &mut Terms) -> u64 uses alloc {
+    let known = get(&p.calls,call);
+    if known != 0 { return known; }
+    let v = fresh(&mut p,b"spec_result",of,&mut t);
+    if v == 0 { return 0; }
+    let most = if p.relational { 4usize } else { 1usize };
+    let n = count(&t,call);
+    // Pairs of differing arguments, and for each related call the end of its
+    // pairs and its result.
+    let mut differences: Vec<u64> = vec_new();
+    let mut related: Vec<u64> = vec_new();
+    let mut i = p.observed.len();
+    while i > 0 {
+        i -= 2;
+        if p.congruences+related.len()/2 >= 24 || related.len()/2 >= 3 { break; }
+        let other = p.observed[i];
+        if arg(&t,other,0) != arg(&t,call,0) || count(&t,other) != n { continue; }
+        let mut found: Vec<u64> = vec_new();
+        let mut usable = true;
+        for j in 1usize..n {
+            let x = arg(&t,call,j);
+            let y = arg(&t,other,j);
+            if x == y { continue; }
+            if found.len()/2 >= most || small(&p,x,32,&t) == DEAD || small(&p,y,32,&t) == DEAD { usable = false; break; }
+            push(&mut found,x);
+            push(&mut found,y);
+        }
+        if !usable || found.len() == 0 { continue; }
+        np_map::append(&mut differences,&found);
+        push(&mut related,differences.len() as u64);
+        push(&mut related,p.observed[i+1]);
+    }
+    let mut at = 0usize;
+    let mut k = 0usize;
+    while k < related.len() {
+        let end = related[k] as usize;
+        let before = related[k+1];
+        k += 2;
+        let mut guards: Vec<u64> = vec_new();
+        while at < end {
+            let e = equal_or_eq(&mut p,&d,differences[at],differences[at+1],0,&mut t);
+            if e == 0 { return 0; }
+            push(&mut guards,e);
+            at += 2;
+        }
+        let guard = ob_term::conj(&guards,&mut t);
+        let mut same = 0u64;
+        if kind(&t,of) == PROP_C { same = infix(IFF,v,before,&mut t); } else { same = equal_or_eq(&mut p,&d,v,before,0,&mut t); }
+        if same == 0 { return 0; }
+        let fact = imp(guard,same,&mut t);
+        push(&mut p.facts,fact);
+        p.congruences += 1;
+    }
+    set(&mut p.calls,call,v);
+    push(&mut p.observed,call);
+    push(&mut p.observed,v);
+    v
+}
+
+fn some_of(t: &Terms, a: u64, b: u64) -> bool { applies(&t,a,1) == F_SOME && is_var(&t,arg(&t,a,1),b) }
+
+// For a fixed option o, (forall x, o = some x -> P x) holds exactly when o is
+// absent or P holds for its payload. The checked copy of the subject cannot
+// refer to x or to another local binder. p.premise receives the premise.
+fn payload_guard(p: &mut Pass, d: &Definitions, premise: u64, b: u64, c: u64, depth: usize, t: &mut Terms) -> bool uses alloc {
+    p.premise = premise;
+    if !is_op(&t,premise,EQ) { return false; }
+    let x = left(&t,premise);
+    let y = right(&t,premise);
+    let first = some_of(&t,y,b);
+    if !first && !some_of(&t,x,b) { return false; }
+    let s = rewrite(&mut p,&d,if first { x } else { y },false,depth,&mut t);
+    if s == 0 { return false; }
+    let changed = eq(if first { s } else { x },if first { y } else { s },&mut t);
+    p.premise = changed;
+    let option = mk1(OPTION_C,c,&mut t);
+    if sort(&p,&d,s,0,&mut t) != option || small(&p,s,128,&t) == DEAD { return false; }
+    parts(&mut p,s,c,&mut t)
+}
+
+fn enter(p: &mut Pass, b: u64, c: u64, t: &mut Terms) -> bool uses alloc {
+    if get(&p.vars,b) != 0 || get(&p.locals,b) != 0 { let no = stop(&mut p,b"colliding datatype binder",&mut t); return false; }
+    set(&mut p.locals,b,c);
+    true
+}
+
+fn arm(p: &mut Pass, d: &Definitions, pattern: u64, body: u64, c: u64, value: u64, prop: bool, depth: usize, t: &mut Terms) -> u64 uses alloc {
+    let b = np_term::pattern_binder(&t,pattern);
+    if b == 0 { return rewrite(&mut p,&d,body,prop,depth,&mut t); }
+    if !enter(&mut p,b,c,&mut t) { return 0; }
+    if value != 0 { set(&mut p.replacements,b,value); }
+    let x = rewrite(&mut p,&d,body,prop,depth,&mut t);
+    set(&mut p.locals,b,0);
+    set(&mut p.replacements,b,0);
+    x
+}
+
+fn forall_payload(p: &mut Pass, d: &Definitions, a: u64, depth: usize, t: &mut Terms) -> u64 uses alloc {
+    let b = arg(&t,a,0);
+    let c = arg(&t,a,1);
+    let premise = left(&t,arg(&t,a,2));
+    let consequence = right(&t,arg(&t,a,2));
+    if !enter(&mut p,b,c,&mut t) { return 0; }
+    let known = payload_guard(&mut p,&d,premise,b,c,depth,&mut t);
+    if p.failed { return 0; }
+    let tag = p.tag;
+    let payload = p.payload;
+    if known && payload == 0 && kind(&t,tag) == FALSE {
+        set(&mut p.locals,b,0);
+        return leaf(TRUE,&mut t);
+    }
+    if known && payload != 0 {
+        set(&mut p.replacements,b,payload);
+        let x = rewrite(&mut p,&d,consequence,true,depth,&mut t);
+        set(&mut p.replacements,b,0);
+        set(&mut p.locals,b,0);
+        if x == 0 || kind(&t,tag) == TRUE { return x; }
+        return imp(tag,x,&mut t);
+    }
+    let changed = p.premise;
+    let body = imp(changed,consequence,&mut t);
+    let x = rewrite(&mut p,&d,body,true,depth,&mut t);
+    set(&mut p.locals,b,0);
+    if x == 0 { return 0; }
+    mk3(FORALL,b,c,x,&mut t)
+}
+
+fn option_match(p: &mut Pass, d: &Definitions, a: u64, c: u64, prop: bool, depth: usize, t: &mut Terms) -> u64 uses alloc {
+    let mut xs = operands(&t,a);
+    if kind(&t,c) != INT_C {
+        // The operands of the two patterns.
+        let mut yes = 0usize;
+        let mut no = 0usize;
+        if xs.len() == 5 {
+            let x = kind(&t,xs[1]);
+            let y = kind(&t,xs[3]);
+            if x == P_SOME && (y == P_NONE || y == P_WILD) { yes = 1; no = 3; }
+            else if x == P_NONE && (y == P_SOME || y == P_WILD) { yes = 3; no = 1; }
+        }
+        let known = parts(&mut p,xs[0],c,&mut t);
+        if p.failed { return 0; }
+        if known && yes != 0 {
+            let tag = p.tag;
+            let value = p.payload;
+            if kind(&t,tag) == TRUE { return arm(&mut p,&d,xs[yes],xs[yes+1],c,value,prop,depth,&mut t); }
+            if kind(&t,tag) == FALSE { return arm(&mut p,&d,xs[no],xs[no+1],c,0,prop,depth,&mut t); }
+            let x = arm(&mut p,&d,xs[yes],xs[yes+1],c,value,prop,depth,&mut t);
+            if x == 0 { return 0; }
+            let y = arm(&mut p,&d,xs[no],xs[no+1],c,0,prop,depth,&mut t);
+            if y == 0 { return 0; }
+            if prop { return cases(tag,x,y,&mut t); }
+            return mk3(ITE,tag,x,y,&mut t);
+        }
+    }
+    let mut i = 1usize;
+    while i+1 < xs.len() {
+        let x = arm(&mut p,&d,xs[i],xs[i+1],c,0,prop,depth,&mut t);
+        if x == 0 { return 0; }
+        xs[i+1] = x;
+        i += 2;
+    }
+    mk(MATCH,&xs,&mut t)
+}
+
+// A match on an enum becomes a chain of tests of its tag. The arms must
+// cover every declared variant once. Otherwise the match stays.
+fn enum_match(p: &mut Pass, d: &Definitions, a: u64, c: u64, prop: bool, depth: usize, t: &mut Terms) -> u64 uses alloc {
+    let n = variant_count(&d,c);
+    if n == np_defs::NONE { return a; }
+    let subject = arg(&t,a,0);
+    let tested = tag(&mut p,&d,subject,c,&mut t);
+    if p.failed { return 0; }
+    if tested == 0 { return a; }
+    let xs = operands(&t,a);
+    let mut seen: Vec<u64> = vec_new();
+    let mut missing = n;
+    for i in 0usize..n { push(&mut seen,0); }
+    let mut i = 1usize;
+    while i+1 < xs.len() {
+        let q = xs[i];
+        if kind(&t,q) == P_CTOR {
+            if arg(&t,q,0) != arg(&t,c,0) || arg(&t,q,1) != arg(&t,c,1) { return a; }
+            let j = variant_index(&d,c,arg(&t,q,2),&t);
+            if j == np_defs::NONE { return a; }
+            if seen[j] == 1 { return a; }
+            seen[j] = 1;
+            missing -= 1;
+        } else if kind(&t,q) == P_WILD && i+2 == xs.len() { missing = 0; }
+        else { return a; }
+        i += 2;
+    }
+    if missing != 0 || xs.len() == 1 { return a; }
+    let mut rest = 0u64;
+    while i > 1 {
+        i -= 2;
+        let x = rewrite(&mut p,&d,xs[i+1],prop,depth,&mut t);
+        if x == 0 { return 0; }
+        if rest == 0 || kind(&t,xs[i]) == P_WILD { rest = x; continue; }
+        let j = variant_index(&d,c,arg(&t,xs[i],2),&t);
+        let number = lit(j as i128,&mut t);
+        let guard = eq(tested,number,&mut t);
+        let other = rest;
+        if prop { rest = cases(guard,x,other,&mut t); } else { rest = mk3(ITE,guard,x,other,&mut t); }
+    }
+    rest
+}
+
+fn call(p: &mut Pass, d: &Definitions, a: u64, depth: usize, t: &mut Terms) -> u64 uses alloc {
+    let mut xs = operands(&t,a);
+    let f = np_term::head(&t,a);
+    let logical = f == F_DECIDE || f == F_TOBOOL;
+    for i in 1usize..xs.len() {
+        let x = rewrite(&mut p,&d,xs[i],logical,depth,&mut t);
+        if x == 0 { return 0; }
+        xs[i] = x;
+    }
+    let b = mk(APP,&xs,&mut t);
+    if f == F_ISSOME && xs.len() == 2 {
+        let c = sort(&p,&d,xs[1],0,&mut t);
+        if c == 0 || kind(&t,c) != OPTION_C { return b; }
+        let element = arg(&t,c,0);
+        if kind(&t,element) == INT_C { return b; }
+        let known = parts(&mut p,xs[1],element,&mut t);
+        if p.failed { return 0; }
+        if known { let tag = p.tag; return ob_term::call1(b"decide",tag,&mut t); }
+        return b;
+    }
+    if kind(&t,xs[0]) != SPECFN || is_sum(&d,xs[0]) || arity(&d,xs[0]) != xs.len()-1 { return b; }
+    let of = result_carrier(&d,xs[0]);
+    if (p.keep_predicates && kind(&t,of) == PROP_C) || small(&p,b,128,&t) == DEAD { return b; }
+    application(&mut p,&d,b,of,&mut t)
+}
+
+fn rewrite(p: &mut Pass, d: &Definitions, a: u64, prop: bool, depth: usize, t: &mut Terms) -> u64 uses alloc {
+    if !spend(&mut p,1,&mut t) { return 0; }
+    if depth > MAX_DEPTH { return stop(&mut p,&LIMIT,&mut t); }
+    let next = depth+1;
+    let k = kind(&t,a);
+    if k == VAR {
+        let v = get(&p.replacements,arg(&t,a,0));
+        return if v != 0 { v } else { a };
+    }
+    if k == FORALL && kind(&t,arg(&t,a,1)) != INT_C && is_op(&t,arg(&t,a,2),IMP) { return forall_payload(&mut p,&d,a,next,&mut t); }
+    if k == APP { return call(&mut p,&d,a,next,&mut t); }
+    let mut xs = operands(&t,a);
+    if k == FORALL || k == EXISTS || k == LET {
+        let mut last = 2usize;
+        if k == LET {
+            let logical = kind(&t,xs[1]) == PROP_C;
+            let v = rewrite(&mut p,&d,xs[2],logical,next,&mut t);
+            if v == 0 { return 0; }
+            xs[2] = v;
+            last = 3;
+        }
+        if !enter(&mut p,xs[0],xs[1],&mut t) { return 0; }
+        let x = rewrite(&mut p,&d,xs[last],k != LET || prop,next,&mut t);
+        set(&mut p.locals,xs[0],0);
+        if x == 0 { return 0; }
+        xs[last] = x;
+        return mk(k,&xs,&mut t);
+    }
+    if k == MATCH {
+        let s = rewrite(&mut p,&d,xs[0],false,next,&mut t);
+        if s == 0 { return 0; }
+        xs[0] = s;
+        let b = mk(k,&xs,&mut t);
+        let c = sort(&p,&d,s,0,&mut t);
+        if c == 0 { return b; }
+        if kind(&t,c) == OPTION_C { let element = arg(&t,c,0); return option_match(&mut p,&d,b,element,prop,next,&mut t); }
+        return enum_match(&mut p,&d,b,c,prop,next,&mut t);
+    }
+    if k != INFIX && k != NOT && k != BNOT && k != NEG && k != ITE && k != CITE && k != STRUCT && k != UPDATE && k != PROJ && k != LIST { return a; }
+    let op = if k == INFIX { xs[0] } else { 0u64 };
+    let test = choice(k);
+    let mut i = 0usize;
+    while slot(k,xs.len(),i) != NO_SLOT {
+        let at = slot(k,xs.len(),i);
+        let mut logical = k == NOT;
+        if k == INFIX { logical = op == AND || op == OR || op == IMP || op == IFF; }
+        else if test != NO_SLOT { logical = at == test || prop; }
+        let x = rewrite(&mut p,&d,xs[at],logical,next,&mut t);
+        if x == 0 { return 0; }
+        xs[at] = x;
+        i += 1;
+    }
+    if k == INFIX && (op == EQ || op == NE) {
+        let e = equal(&mut p,&d,xs[1],xs[2],0,&mut t);
+        if p.failed { return 0; }
+        if e != 0 { return if op == NE { not(e,&mut t) } else { e }; }
+    }
+    if test != NO_SLOT && prop && p.relational {
+        let guard = copy(&mut p,xs[test],&mut t);
+        if p.failed { return 0; }
+        if guard != 0 { return cases(guard,xs[test+1],xs[test+2],&mut t); }
+    }
+    if k == PROJ {
+        let c = sort(&p,&d,xs[0],0,&mut t);
+        if c != 0 && kind(&t,xs[0]) == STRUCT {
+            let mut j = 1usize;
+            while j+1 < count(&t,xs[0]) {
+                if arg(&t,xs[0],j) == xs[1] { return arg(&t,xs[0],j+1); }
+                j += 2;
+            }
+        } else if c != 0 {
+            let v = field(&mut p,&d,xs[0],xs[1],c,&mut t);
+            if p.failed { return 0; }
+            if v != 0 { return v; }
+        }
+    }
+    mk(k,&xs,&mut t)
+}
+
+// `relational` allows more differing arguments and splits conditionals.
+// `keep_predicates` leaves the applications of predicates in place.
+pub fn normalize(g: &mut Goal, d: &Definitions, relational: bool, keep_predicates: bool, t: &mut Terms) -> bool uses alloc {
+    let vars = np_goal::carriers(&g);
+    let a = new_table();
+    let b = new_table();
+    let c = new_table();
+    let e = new_table();
+    let f = new_table();
+    let h = new_table();
+    let i = new_table();
+    let mut p = Pass { relational: relational, keep_predicates: keep_predicates, vars: vars, locals: a, replacements: b, fields: c, tags: e, present: f, payloads: h, calls: i, observed: vec_new(), congruences: 0, fresh: vec_new(), facts: vec_new(), work: MAX_VISITS, tag: 0, payload: 0, premise: 0, failed: false, why: 0 };
+    if np_goal::repeats_binder(&g) { return fail(&mut g,b"duplicate datatype binder",&mut t); }
+    for j in 0usize..g.hyps.len() {
+        let x = rewrite(&mut p,&d,g.hyps[j],true,0,&mut t);
+        if x == 0 { if g.why == 0 { g.why = p.why; } return false; }
+        g.hyps[j] = x;
+    }
+    let x = rewrite(&mut p,&d,g.claim,true,0,&mut t);
+    if x == 0 { if g.why == 0 { g.why = p.why; } return false; }
+    g.claim = x;
+    let mut j = 0usize;
+    while j < p.fresh.len() { add_binder(&mut g,p.fresh[j],p.fresh[j+1],PLAIN); j += 2; }
+    np_map::append(&mut g.hyps,&p.facts);
+    true
+}

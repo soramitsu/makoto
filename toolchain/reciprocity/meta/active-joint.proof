@@ -1,0 +1,375 @@
+; Project the graph tag through name(id).decl. The history alignment
+; records simultaneous pushes of fresh names. It makes no assumption
+; about the result of either name search.
+(type AjTag (-> MsWord BiI))
+(type AjEncode (-> MdName MsWord))
+(type AjPair (-> MdNames MjNames Prop))
+(def AjParallel (-> AjEncode AjTag AjPair)
+  (fn encode AjEncode tags AjTag N MdNames E MjNames
+    (Pi R AjPair (-> (R MdEmpty MjEmpty)
+      (Pi M MdNames F MjNames n MdName id MsWord role Prop stored Prop ty KT
+        (-> (R M F) (Not (MjSeen F (encode n))) (MaClass stored (tags id))
+            (R (MdNew M n id role) (MjPush F (encode n) id role stored ty))))
+      (R N E)))))
+(def AjSlot (-> AjEncode AjTag MjNames MdNames)
+  (fn encode AjEncode tags AjTag E MjNames n MdName id MsWord src Prop bit Prop
+    (Pi p Prop (-> (Pi stored Prop ty KT
+      (-> (MjProbe E (encode n) id src stored ty MdTrue) (MaClass stored (tags id)) p)) p))))
+(def AjReady (-> AjEncode AjTag AjPair)
+  (fn encode AjEncode tags AjTag N MdNames E MjNames
+    (Pi n MdName id MsWord src Prop bit Prop
+      (-> (N n id src bit) (AjSlot encode tags E n id src bit)))))
+(thm AjDifferent
+  (Pi E MjNames fresh MsWord n MsWord id MsWord src Prop stored Prop ty KT
+    (-> (Not (MjSeen E fresh)) (MjProbe E n id src stored ty MdTrue)
+        (Not (McWordEq fresh n))))
+  (fn E MjNames fresh MsWord n MsWord id MsWord src Prop stored Prop ty KT
+      unused (Not (MjSeen E fresh)) probe (MjProbe E n id src stored ty MdTrue)
+      eq (McWordEq fresh n)
+    (let present (MjPresent E n id src stored ty
+          (MjUsed E n id src stored ty MdTrue probe (fn f False f)))
+      (eq (fn k MsWord (Not (MjSeen E k))) unused present))))
+(thm AjGrow
+  (Pi encode AjEncode tags AjTag M MdNames F MjNames m MdName x MsWord
+      role Prop flag Prop old KT
+    (-> (AjReady encode tags M F) (Not (MjSeen F (encode m))) (MaClass flag (tags x))
+        (AjReady encode tags (MdNew M m x role) (MjPush F (encode m) x role flag old))))
+  (fn encode AjEncode tags AjTag M MdNames F MjNames m MdName x MsWord
+      role Prop flag Prop old KT ready (AjReady encode tags M F)
+      fresh (Not (MjSeen F (encode m))) cls (MaClass flag (tags x))
+      n MdName id MsWord src Prop bit Prop row (MdNew M m x role n id src bit)
+    (let E (MjPush F (encode m) x role flag old)
+    (let slot (AjSlot encode tags E)
+      (row (slot n id src bit)
+        (fn earlier (M n id src bit)
+          (ready n id src bit earlier (slot n id src bit)
+            (fn stored Prop ty KT probe (MjProbe F (encode n) id src stored ty MdTrue)
+                kind (MaClass stored (tags id))
+                p Prop give (Pi b Prop a KT
+                  (-> (MjProbe E (encode n) id src b a MdTrue) (MaClass b (tags id)) p))
+              (give stored ty
+                (fn R MjSearch empty (MjMiss R) top (MjTop R) skip (MjSkip R)
+                  (skip F (encode m) x role flag old (encode n) id src stored ty MdTrue
+                    (AjDifferent F (encode m) (encode n) id src stored ty fresh probe)
+                    (probe R empty top skip)))
+                kind))))
+        (fn same (Pi P MdNames (-> (P m x role (MdWrite role)) (P n id src bit)))
+          (same slot
+            (fn p Prop give (Pi b Prop a KT
+                (-> (MjProbe E (encode m) x role b a MdTrue) (MaClass b (tags x)) p))
+              (give flag old
+                (fn R MjSearch empty (MjMiss R) top (MjTop R) skip (MjSkip R)
+                  (top F (encode m) x role flag old))
+                cls)))))))))
+(thm AjNames
+  (Pi encode AjEncode tags AjTag N MdNames E MjNames
+    (-> (AjParallel encode tags N E) (AjReady encode tags N E)))
+  (fn encode AjEncode tags AjTag N MdNames E MjNames rows (AjParallel encode tags N E)
+    (rows (AjReady encode tags)
+      (fn n MdName id MsWord src Prop bit Prop absent False
+        (absent (AjSlot encode tags MjEmpty n id src bit)))
+      (AjGrow encode tags))))
+
+; Lookup uses the same active rows and exact slice as declaration.
+; The ghost bits are not a test of the graph tag. The concrete equality
+; to five is required independently.
+(thm AjLookup
+  (-> BiInj BiSep BiKeys (Pi A PlTable size BiI H PlStack N MdNames V PlStack
+      s ByteStream i BiI j BiI n MdName id MsWord src Prop bit Prop
+    (-> (PzPacked PlJointGlobal PlJointBind A size H N PaEmpty) (PlRows A size V)
+        (BiNat i) (BnSlice s i j n) (PlGlobal V s i j id src bit MdTrue)
+        (N n id src bit))))
+  (fn inj BiInj sep BiSep keys BiKeys A PlTable size BiI H PlStack N MdNames V PlStack
+      s ByteStream i BiI j BiI n MdName id MsWord src Prop bit Prop
+      packed (PzPacked PlJointGlobal PlJointBind A size H N PaEmpty) actual (PlRows A size V)
+      nat (BiNat i) slice (BnSlice s i j n) lookup (PlGlobal V s i j id src bit MdTrue)
+    (let G (PlGood H N PaEmpty) (let D (PzDepths PaEmpty)
+    (let good (left G D (right (PlRows A size H) (And G D)
+      (PzJointReady inj sep keys A size H N PaEmpty packed)))
+    (let found (PtUnique inj sep PlJointGlobal PlJointBind A size H N PaEmpty V packed actual
+          (fn T PlStack (PlGlobal T s i j id src bit MdTrue)) lookup)
+      (MnHit N n id src bit (right (PlAbsent PaEmpty n) (MnScan N n id src bit MdTrue)
+        (PlFallback H N PaEmpty s i j n id src bit MdTrue good nat slice found)))))))))
+(thm AjGate
+  (-> BiInj BiSep (Pi k BiI stored Prop
+    (-> (MaClass stored k) (BiEq k MaFive)
+        (MjGate False False MdTrue (MjMode MjRequest) MdTrue stored))))
+  (fn inj BiInj sep BiSep k BiI stored Prop cls (MaClass stored k) five (BiEq k MaFive)
+    (let yes (fn x MdTrue x) (let same (Iff MdTrue MdTrue)
+    (let eq (pair (-> MdTrue MdTrue) (-> MdTrue MdTrue) yes yes)
+    (let choice (Or MdTrue (Or False False)) (let back (-> MdTrue stored)
+      (pair same (And choice (And same back)) eq
+        (pair choice (And same back) (inl MdTrue (Or False False) (fn f False f))
+          (pair same back eq
+            (fn truth MdTrue
+              (right (-> (MaPlain k) (Not stored)) (-> (BiEq k MaFive) stored)
+                (MaDispatch inj sep stored k cls) five))))))))))))
+(thm AjOffset
+  (-> BiInj BiSep (Pi s ByteStream z BiI u BiI h BiI b BiI c BiI n MdName
+    (-> (BiNat z) (PqReadHeader s z u h b c n) (And (BiNat b) (BnSlice s b c n)))))
+  (fn inj BiInj sep BiSep s ByteStream z BiI u BiI h BiI b BiI c BiI n MdName
+      nat (BiNat z) header (PqReadHeader s z u h b c n)
+    (header (And (BiNat b) (BnSlice s b c n))
+      (fn i BiI j BiI k BiI skip (BlSkip s z u i) more (BiNe i z)
+          open (BlAccept s z i PfOpen j) command (BlWord s z j h k) tag (BnSlice s h k PfTag)
+          word (BlWord s z k b c) slice (BnSlice s b c n)
+        (pair (BiNat b) (BnSlice s b c n) (PtOffset inj sep s z k b c nat word) slice)))))
+
+; The request runs lookup, then the mutable parser and then the CST
+; allocation. graph::define appends a name and a declaration but no
+; term. W is the resulting term arena and the next request's input.
+; A and B are the packed cells, k and t the successive used counts.
+(type AjState (-> BiI PlTable BiI MsState MjResults))
+(def AjParse (-> ByteStream BiI PtRead PaNode PtTree)
+  (fn s ByteStream z BiI atom PtRead graph PaNode
+    (PtCall s z PlJointBind PkJointBuiltin atom (PnGraphCall graph))))
+(def AjStep (-> ByteStream BiI AjEncode AjTag MsDecode PtRead PaNode AjState Prop)
+  (fn s ByteStream z BiI encode AjEncode tags AjTag d MsDecode atom PtRead graph PaNode P AjState
+    (Pi u BiI h BiI b BiI c BiI e BiI v BiI n MdName T KsTable count Prop Q MjQueries
+        A PlTable k BiI S MsState V PlStack id MsWord src Prop bit Prop
+        a MsWord B PlTable t BiI U MsState x MsWord W MsState D KsTable
+      (-> (P u A k S T count Q)
+          (PqReadHeader s z u h b c n) (Not (PkJointBuiltin n))
+          (PlRows A k V) (PlGlobal V s (PfStart h b) (PfEnd b c) id src bit MdTrue)
+          (AjParse s z atom graph PfDepth PfMode c e A k S a B t U)
+          (BiEq (tags id) MaFive) (PzCst graph id U x W) (BlAccept s z e PfClose v)
+          (MaRecord T (MjSeal False MdTrue) (d W) a x D)
+          (P v B t W D (MjCount count MdTrue) (MjAlso Q (encode n) id (d W a)))))))
+(def AjLoop (-> ByteStream BiI BiI AjEncode AjTag MsDecode PtRead PaNode
+    PlTable BiI MsState KsTable Prop PlTable BiI MsState MjResults)
+  (fn s ByteStream low BiI z BiI encode AjEncode tags AjTag d MsDecode atom PtRead graph PaNode
+      A PlTable k BiI S MsState T KsTable count Prop B PlTable t BiI W MsState
+      D KsTable after Prop Q MjQueries
+    (Pi P AjState (-> (P low A k S T count MjNone) (AjStep s z encode tags d atom graph P)
+      (Pi g Prop (-> (Pi last BiI (-> (P last B t W D after Q) (BdStop s z last) g)) g))))))
+(def AjInv (-> PlTable BiI PjState AjState)
+  (fn C PlTable size BiI P PjState u BiI A PlTable k BiI S MsState T KsTable count Prop Q MjQueries
+    (PtFrame C size A k (P u T count Q))))
+(def AjReader (-> MsDecode PaRead PaNode PjReader)
+  (fn d MsDecode read PaRead graph PaNode
+    (PwJointSelect d read (PnGraphCall graph) (PzCst graph))))
+(def AjPacked (-> PlTable BiI PlStack MdNames Prop)
+  (fn A PlTable k BiI H PlStack N MdNames
+    (PzPacked PlJointGlobal PlJointBind A k H N PaEmpty)))
+(thm AjAdvance
+  (-> BiInj BiSep BiKeys
+    (Pi s ByteStream z BiI encode AjEncode tags AjTag d MsDecode atom PtRead graph PaNode
+        N MdNames E MjNames read PaRead H PlStack C PlTable size BiI P PjState
+      (-> (BiNat z) (AjReady encode tags N E) (AjPacked C size H N)
+          (PtCompatible PlJointGlobal PlJointBind atom N read)
+          (PjStep s z (AjReader d read graph) encode E P)
+          (AjStep s z encode tags d atom graph (AjInv C size P)))))
+  (fn inj BiInj sep BiSep keys BiKeys
+      s ByteStream z BiI encode AjEncode tags AjTag d MsDecode atom PtRead graph PaNode
+      N MdNames E MjNames read PaRead H PlStack C PlTable size BiI P PjState
+      nat (BiNat z) ready (AjReady encode tags N E) initial (AjPacked C size H N)
+      compatible (PtCompatible PlJointGlobal PlJointBind atom N read)
+      step (PjStep s z (AjReader d read graph) encode E P)
+      u BiI h BiI b BiI c BiI e BiI v BiI n MdName T KsTable count Prop Q MjQueries
+      A PlTable k BiI S MsState V PlStack id MsWord src Prop bit Prop
+      a MsWord B PlTable t BiI U MsState x MsWord W MsState D KsTable
+      prev (PtFrame C size A k (P u T count Q)) header (PqReadHeader s z u h b c n)
+      free (Not (PkJointBuiltin n)) rows (PlRows A k V) lookup (PlGlobal V s b c id src bit MdTrue)
+      parse (AjParse s z atom graph PfDepth PfMode c e A k S a B t U)
+      five (BiEq (tags id) MaFive) emit (PzCst graph id U x W) close (BlAccept s z e PfClose v)
+      define (MaRecord T (MjSeal False MdTrue) (d W) a x D)
+      p Prop give (-> (BiEq size t) (PlUpdates size C B)
+        (P v D (MjCount count MdTrue) (MjAlso Q (encode n) id (d W a))) p)
+    (prev p (fn current (BiEq size k) history (PlUpdates size C A) earlier (P u T count Q)
+      (let packed (current (fn i BiI (AjPacked A i H N))
+            (PtStale PlJointGlobal PlJointBind C size H N PaEmpty A initial history))
+        (AjOffset inj sep s z u h b c n nat header p (fn nb (BiNat b) slice (BnSlice s b c n)
+          (let found (AjLookup inj sep keys A k H N V s b c n id src bit packed rows nb slice lookup)
+          (let node (PnGraphCall graph) (let outer (PzCst graph)
+            (ready n id src bit found p (fn stored Prop old KT
+                probe (MjProbe E (encode n) id src stored old MdTrue) cls (MaClass stored (tags id))
+              (PtProject inj sep s z PlJointGlobal PlJointBind PkJointBuiltin atom node N read
+                  PfDepth PfMode c e A k S a B t U H PaEmpty nat compatible packed parse p
+                (fn restored (BiEq k t) edits (PlUpdates k A B)
+                    call (PrCall s z PkKey read node PfDepth PaEmpty PfMode c e S a U)
+                  (give (restored (BiEq size) current)
+                    (PtJoin size C A B history (BiSym size k current (fn i BiI (PlUpdates i A B)) edits))
+                    (step u h b c e v n n T count Q id src stored old MdTrue False False MdTrue
+                      d read node outer S a U x W D earlier header free slice probe
+                      (AjGate inj sep (tags id) stored cls five)
+                      (fn R PjReader chosen (R d read node outer) chosen)
+                      call emit close define))))))))))))))))
+
+; The cached globals count stays equal to used at every completed
+; request, even though nested binders may change inactive cells.
+(thm AjRun
+  (-> BiInj BiSep BiKeys
+    (Pi s ByteStream low BiI z BiI encode AjEncode tags AjTag d MsDecode atom PtRead graph PaNode
+        N MdNames E MjNames read PaRead H PlStack A PlTable k BiI S MsState T KsTable count Prop
+        B PlTable t BiI W MsState D KsTable after Prop Q MjQueries
+      (-> (BiNat z) (AjParallel encode tags N E) (AjPacked A k H N)
+          (PtCompatible PlJointGlobal PlJointBind atom N read)
+          (AjLoop s low z encode tags d atom graph A k S T count B t W D after Q)
+          (PjLoop s low z (AjReader d read graph) encode E T count D after Q))))
+  (fn inj BiInj sep BiSep keys BiKeys
+      s ByteStream low BiI z BiI encode AjEncode tags AjTag d MsDecode atom PtRead graph PaNode
+      N MdNames E MjNames read PaRead H PlStack A PlTable k BiI S MsState T KsTable count Prop
+      B PlTable t BiI W MsState D KsTable after Prop Q MjQueries
+      nat (BiNat z) same (AjParallel encode tags N E) initial (AjPacked A k H N)
+      compatible (PtCompatible PlJointGlobal PlJointBind atom N read)
+      run (AjLoop s low z encode tags d atom graph A k S T count B t W D after Q)
+      P PjState begin (P low T count MjNone) step (PjStep s z (AjReader d read graph) encode E P)
+      g Prop use (Pi last BiI (-> (P last D after Q) (BdStop s z last) g))
+    (run (AjInv A k P)
+      (fn p Prop give (-> (BiEq k k) (PlUpdates k A A) (P low T count MjNone) p)
+        (give (BiRefl k) (PtStay k A) begin))
+      (AjAdvance inj sep keys s z encode tags d atom graph N E read H A k P nat
+        (AjNames encode tags N E same) initial compatible step)
+      g (fn last BiI result (PtFrame A k B t (P last D after Q)) stop (BdStop s z last)
+        (result g (fn eq (BiEq k t) edits (PlUpdates k A B) proof (P last D after Q)
+          (use last proof stop)))))))
+
+; Library and proof sections retain MaSection. At the request boundary
+; require their name history to align with the initial active globals.
+; The graph, tables and cursors between requests are bound by AjLoop.
+(def AjSuffix (-> ByteStream BiI BiI BiI AjEncode AjTag MsDecode PtRead PaNode
+      MdNames KsTable MjNames KsTable MjQueries Prop)
+  (fn s ByteStream len BiI l BiI r BiI encode AjEncode tags AjTag d MsDecode atom PtRead graph PaNode
+      N MdNames imported KsTable E MjNames T KsTable Q MjQueries
+    (Pi p Prop (-> (Pi F MjNames first KsTable a Prop second KsTable b Prop c Prop
+        H PlStack A PlTable k BiI S MsState B PlTable t BiI W MsState
+      (-> (BfJoint s len l r)
+          (MaSection MjLibrary MjEmpty imported False F first a)
+          (MaSection MjProof F first a E second b)
+          (AjParallel encode tags N E) (AjPacked A k H N)
+          (AjLoop s (BiS r) len encode tags d atom graph A k S second b B t W T c Q)
+          (MjFinish c) p)) p))))
+(def AjGraph (-> ByteStream BiI BiI BiI AjEncode AjTag MsDecode RwMemory RwKey RwAddr MdNames
+      RwAddr ByteStream PhTable PeCounts RwAddr KsTable MjNames KsTable MjQueries Prop)
+  (fn s ByteStream len BiI l BiI r BiI encode AjEncode tags AjTag d MsDecode m RwMemory
+      key RwKey word RwAddr N MdNames sorts RwAddr pool ByteStream table PhTable arity PeCounts levels RwAddr
+    (AjSuffix s len l r encode tags d (PtGraph d m key word sorts pool table arity levels)
+      (PnGraph d m key word) N)))
+(thm AjProject
+  (-> BiInj BiSep BiKeys
+    (Pi s ByteStream len BiI l BiI r BiI encode AjEncode tags AjTag d MsDecode m RwMemory
+        key RwKey word RwAddr N MdNames sorts RwAddr pool ByteStream table PhTable arity PeCounts levels RwAddr
+        imported KsTable E MjNames T KsTable Q MjQueries
+      (-> (AjGraph s len l r encode tags d m key word N sorts pool table arity levels imported E T Q)
+          (PjSuffix s len l r (PeReader d m key word N sorts pool table arity levels)
+                    encode imported E (PzGlobalMap key word) T Q))))
+  (fn inj BiInj sep BiSep keys BiKeys
+      s ByteStream len BiI l BiI r BiI encode AjEncode tags AjTag d MsDecode m RwMemory
+      key RwKey word RwAddr N MdNames sorts RwAddr pool ByteStream table PhTable arity PeCounts levels RwAddr
+      imported KsTable E MjNames T KsTable Q MjQueries
+      run (AjGraph s len l r encode tags d m key word N sorts pool table arity levels imported E T Q)
+      p Prop give (Pi F MjNames first KsTable a Prop second KsTable b Prop c Prop
+        (-> (BfJoint s len l r)
+            (MaSection MjLibrary MjEmpty imported False F first a)
+            (MaSection MjProof F first a E second b)
+            (PjLoop s (BiS r) len (PeReader d m key word N sorts pool table arity levels) encode E second b T c Q)
+            (MjFinish c) p))
+    (let atom (PtGraph d m key word sorts pool table arity levels) (let graph (PnGraph d m key word)
+    (let read (PvGraphRead d m key word N sorts pool (PeExternal d m key word table arity sorts levels))
+      (run p (fn F MjNames first KsTable a Prop second KsTable b Prop c Prop
+          H PlStack A PlTable k BiI S MsState B PlTable t BiI W MsState
+          frame (BfJoint s len l r)
+          library (MaSection MjLibrary MjEmpty imported False F first a)
+          proof (MaSection MjProof F first a E second b)
+          same (AjParallel encode tags N E) packed (AjPacked A k H N)
+          loop (AjLoop s (BiS r) len encode tags d atom graph A k S second b B t W T c Q)
+          done (MjFinish c)
+        (let nat (left (BiNat len) (And (BiNat l) (BiNat r)) (BfJointNat s len l r frame))
+          (give F first a second b c frame library proof
+            (AjRun inj sep keys s (BiS r) len encode tags d atom graph N E read H
+              A k S second b B t W T c Q nat same packed
+              (PtGraphOk inj sep keys d m key word N sorts pool table arity levels) loop)
+            done)))))))))
+
+(thm AjArchive
+  (-> VTheory VInfinity VChoice BiInj BiSep BiKeys
+    (Pi h KH prim KsTable rows MaRows init Prop boundary Prop zero MaRange nine MaRange
+        ordinary MaRange special MaRange blocks BiI tag MaTag value MaTerms ty MaTerms n BiI
+        d MsDecode m RwMemory key RwKey word RwAddr N MdNames
+        sorts RwAddr pool ByteStream table PhTable arity PeCounts levels RwAddr
+        s ByteStream len BiI l BiI r BiI encode AjEncode tags AjTag
+        imported KsTable E MjNames T KsTable Q MjQueries
+      (-> (KHierarchy h) (mem VInfinite (KsType h))
+          (-> init boundary (MrValid h prim))
+          (MaFamilyValid h rows blocks zero ordinary)
+          (MaFamilyValid h rows blocks nine special)
+          (MaAccepted init boundary zero nine ordinary special blocks tag value ty
+                      (MaBase h prim rows blocks) n imported)
+          (PnCode key (word MaFour) KPi) (PnCode key (word MaFive) KLam)
+          (PnCode key (word PnLet) KLet) (PnCode key (word PnApp) KApp)
+          (PzIndices key word) (Pi id MsWord (PzInert (PzKey key word Pk3 id)))
+          (PzDictionary key word sorts PkJointFixed PkSortCodes)
+          (PeLayout key word) (PvPoolCode key word pool)
+          (AjGraph s len l r encode tags d m key word N sorts pool table arity levels imported E T Q)
+          (And (KtResult tag value ty (MaBase h prim rows blocks) n (PzGlobalMap key word) T Q)
+               (PjrClosed h (MaBase h prim rows blocks) E (PzGlobalMap key word) T Q
+                 (PjLocated s (BiS r) len
+                   (PeGrammar key word N sorts table arity levels) encode))))))
+  (fn th VTheory inf VInfinity choice VChoice inj BiInj sep BiSep keys BiKeys
+      h KH prim KsTable rows MaRows init Prop boundary Prop zero MaRange nine MaRange
+      ordinary MaRange special MaRange blocks BiI tag MaTag value MaTerms ty MaTerms n BiI
+      d MsDecode m RwMemory key RwKey word RwAddr N MdNames
+      sorts RwAddr pool ByteStream table PhTable arity PeCounts levels RwAddr
+      s ByteStream len BiI l BiI r BiI encode AjEncode tags AjTag
+      imported KsTable E MjNames T KsTable Q MjQueries
+      rank (KHierarchy h) big (mem VInfinite (KsType h))
+      primitive (-> init boundary (MrValid h prim))
+      plain (MaFamilyValid h rows blocks zero ordinary)
+      extra (MaFamilyValid h rows blocks nine special)
+      accepted (MaAccepted init boundary zero nine ordinary special blocks tag value ty
+                           (MaBase h prim rows blocks) n imported)
+      pi (PnCode key (word MaFour) KPi) lam (PnCode key (word MaFive) KLam)
+      local (PnCode key (word PnLet) KLet) app (PnCode key (word PnApp) KApp)
+      indices (PzIndices key word) inert (Pi id MsWord (PzInert (PzKey key word Pk3 id)))
+      dictionary (PzDictionary key word sorts PkJointFixed PkSortCodes)
+      path (PeLayout key word) codes (PvPoolCode key word pool)
+      run (AjGraph s len l r encode tags d m key word N sorts pool table arity levels imported E T Q)
+    (PeArchive th inf choice inj sep keys h prim rows init boundary zero nine ordinary special
+      blocks tag value ty n d m key word N sorts pool table arity levels s len l r encode imported E T Q
+      rank big primitive plain extra accepted pi lam local app indices inert dictionary path codes
+      (AjProject inj sep keys s len l r encode tags d m key word N sorts pool table arity levels
+        imported E T Q run))))
+
+; Keep restoration as an explicit conclusion as well as an induction
+; invariant. A later caller may inspect the actual final packed table.
+(def AjTrue PjState (fn i BiI T KsTable count Prop Q MjQueries MdTrue))
+(thm AjTrivial
+  (Pi s ByteStream z BiI F PjReader encode AjEncode E MjNames (PjStep s z F encode E AjTrue))
+  (fn s ByteStream z BiI F PjReader encode AjEncode E MjNames
+      u BiI h BiI b BiI c BiI e BiI v BiI n MdName m MdName
+      T KsTable count Prop Q MjQueries id MsWord src Prop tag Prop old KT found Prop
+      defn Prop sealed Prop check Prop d MsDecode read PaRead node PaNode outer PzOuterCall
+      S MsState a MsWord U MsState x MsWord W MsState B KsTable
+      prev MdTrue header (PqReadHeader s z u h b c n) free (Not (PkJointBuiltin n))
+      slice (BnSlice s (PfStart h b) (PfEnd b c) m) probe (MjProbe E (encode m) id src tag old found)
+      gate (MjGate defn sealed check (MjMode MjRequest) found tag)
+      member (F d read node outer) call (PrCall s z PkKey read node PfDepth PaEmpty PfMode c e S a U)
+      emit (outer id U x W) close (BlAccept s z e PfClose v)
+      row (MaRecord T (MjSeal sealed check) (d W) a x B) prev))
+(thm AjRestore
+  (-> BiInj BiSep BiKeys
+    (Pi s ByteStream low BiI z BiI encode AjEncode tags AjTag d MsDecode atom PtRead graph PaNode
+        N MdNames E MjNames read PaRead H PlStack A PlTable k BiI S MsState T KsTable count Prop
+        B PlTable t BiI W MsState D KsTable after Prop Q MjQueries
+      (-> (BiNat z) (AjParallel encode tags N E) (AjPacked A k H N)
+          (PtCompatible PlJointGlobal PlJointBind atom N read)
+          (AjLoop s low z encode tags d atom graph A k S T count B t W D after Q)
+          (PtFrame A k B t (AjPacked B t H N)))))
+  (fn inj BiInj sep BiSep keys BiKeys
+      s ByteStream low BiI z BiI encode AjEncode tags AjTag d MsDecode atom PtRead graph PaNode
+      N MdNames E MjNames read PaRead H PlStack A PlTable k BiI S MsState T KsTable count Prop
+      B PlTable t BiI W MsState D KsTable after Prop Q MjQueries
+      nat (BiNat z) same (AjParallel encode tags N E) initial (AjPacked A k H N)
+      compatible (PtCompatible PlJointGlobal PlJointBind atom N read)
+      run (AjLoop s low z encode tags d atom graph A k S T count B t W D after Q)
+      p Prop give (-> (BiEq k t) (PlUpdates k A B) (AjPacked B t H N) p)
+    (run (AjInv A k AjTrue)
+      (fn g Prop start (-> (BiEq k k) (PlUpdates k A A) MdTrue g)
+        (start (BiRefl k) (PtStay k A) (fn f False f)))
+      (AjAdvance inj sep keys s z encode tags d atom graph N E read H A k AjTrue nat
+        (AjNames encode tags N E same) initial compatible
+        (AjTrivial s z (AjReader d read graph) encode E))
+      p (fn last BiI result (PtFrame A k B t MdTrue) stop (BdStop s z last)
+        (result p (fn eq (BiEq k t) edits (PlUpdates k A B) done MdTrue
+          (give eq edits (eq (fn i BiI (AjPacked B i H N))
+            (PtStale PlJointGlobal PlJointBind A k H N PaEmpty B initial edits)))))))))

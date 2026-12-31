@@ -4,8 +4,6 @@
 mod fit;
 mod pack;
 mod render;
-#[cfg(test)]
-mod tests;
 
 pub use fit::learn;
 

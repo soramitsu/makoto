@@ -21,7 +21,6 @@ else
 fi
 JOBS=${JOBS:-2}
 export JOBS
-renice -n 10 $$ > /dev/null 2>&1 || true
 
 sh "$here/build.sh" "$work/runtime.o"
 sh "$here/build.sh" "$work/faults.o" "$here/tests/faults.c"

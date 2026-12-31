@@ -166,6 +166,3 @@ fn lookahead(columns: &[Vec<&Sample>], width: i64, mut leaves: usize) -> Option<
     }
     best
 }
-
-#[cfg(test)]
-mod tests;

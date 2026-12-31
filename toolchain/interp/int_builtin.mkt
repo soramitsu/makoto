@@ -107,10 +107,10 @@ const RESERVE_LIMIT: u64 = 4611686018427387904;
 
 const ENOENT: i128 = 2;
 const EINVAL: i128 = 22;
-const ENOBUFS: i128 = 55;
-const ETIMEDOUT: i128 = 60;
-pub const TIMED_OUT: u64 = 60;
-const ECANCELED: i128 = 89;
+// The three numbers that differ between systems.
+fn too_small(x: &Exec) -> i128 { if x.linux { 105 } else { 55 } }
+pub fn timed_out(x: &Exec) -> u64 { if x.linux { 110 } else { 60 } }
+fn cancelled(x: &Exec) -> i128 { if x.linux { 125 } else { 89 } }
 
 fn breach(x: &mut Exec, what: &[u8]) -> u64 uses alloc {
     let mut text: Vec<u8> = vec_new();
@@ -596,12 +596,12 @@ fn task_operation(x: &mut Exec, c: usize, op: u64) -> u64 uses alloc {
     if op == SYNCOP_TASKPARK {
         let deadline = word(&mut x,c,0);
         if x.stop != RUNNING { return STOPPED; }
-        if x.s.tasks[me+int_sched::CANCELLED] == 1 { return switch_with(&mut x,failure(ECANCELED)); }
+        if x.s.tasks[me+int_sched::CANCELLED] == 1 { let gone = failure(cancelled(&x)); return switch_with(&mut x,gone); }
         if x.s.tasks[me+int_sched::PERMIT] == 1 {
             x.s.tasks[me+int_sched::PERMIT] = 0;
             return switch_with(&mut x,int_heap::number(INTTY_I64,0));
         }
-        if deadline != int_sched::NEVER && deadline <= x.s.clock { return switch_with(&mut x,failure(ETIMEDOUT)); }
+        if deadline != int_sched::NEVER && deadline <= x.s.clock { let late = failure(timed_out(&x) as i128); return switch_with(&mut x,late); }
         return block_in(&mut x,int_sched::PARK,deadline);
     }
     if op == SYNCOP_TASKUNPARK {
@@ -622,7 +622,7 @@ fn task_operation(x: &mut Exec, c: usize, op: u64) -> u64 uses alloc {
         if k != int_sched::MISSING {
             x.s.tasks[k+int_sched::CANCELLED] = 1;
             let wait = x.s.tasks[k+int_sched::WAIT];
-            if wait == int_sched::PARK || wait == int_sched::SLEEP { int_sched::wake(&mut x.s,k,failure(ECANCELED)); }
+            if wait == int_sched::PARK || wait == int_sched::SLEEP { let gone = failure(cancelled(&x)); int_sched::wake(&mut x.s,k,gone); }
         }
         return unit(&mut x);
     }
@@ -761,7 +761,7 @@ fn host_operation(x: &mut Exec, p: &Image, c: usize, func: u64, op: u64) -> u64 
         let clock = x.s.clock;
         let deadline = if op == HOSTOP_SLEEPUNTIL { n } else if n > u64::MAX-clock { u64::MAX } else { clock+n };
         let me = int_sched::find(&x.s,x.s.current);
-        if x.s.tasks[me+int_sched::CANCELLED] == 1 { return switch_with(&mut x,int_heap::with_type(failure(ECANCELED),ty)); }
+        if x.s.tasks[me+int_sched::CANCELLED] == 1 { let gone = failure(cancelled(&x)); return switch_with(&mut x,int_heap::with_type(gone,ty)); }
         if deadline <= clock { return switch_with(&mut x,int_heap::number(ty,0)); }
         return block_in(&mut x,int_sched::SLEEP,deadline);
     }
@@ -789,7 +789,7 @@ fn answer(x: &mut Exec, c: usize, ty: u64, data: &[u8], whole: bool) -> u64 uses
     let v = value(&mut x,c,1);
     if v.t == 0 { return STOPPED; }
     let room: usize = if v.t & 31 == int_heap::ARRAY || v.t & 31 == int_heap::VECTOR { int_heap::len(&x.h,v.d) } else { 0 };
-    if whole && room < data.len() { return errno(&mut x,ty,ENOBUFS); }
+    if whole && room < data.len() { let code = too_small(&x); return errno(&mut x,ty,code); }
     let n = if data.len() < room { data.len() } else { room };
     if !fill(&mut x,c,1,&data[0..n]) { return STOPPED; }
     finish(&mut x,int_heap::number(ty,data.len() as u64))

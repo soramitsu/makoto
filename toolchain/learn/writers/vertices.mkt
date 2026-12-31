@@ -1,0 +1,175 @@
+// Only output rows are gated. Silent vertices still send messages.
+use std::bytes::append;
+use std::bytes::append_decimal;
+use blocks::failure;
+
+#[derive(Copy)]
+struct Output {
+    width: usize,
+    array: bool,
+    fallible: bool,
+    fixed: bool,
+    reserved: bool,
+    below: usize,
+    above: usize,
+}
+
+fn slots(rows: Output) -> usize {
+    if rows.array { return 1; }
+    rows.width
+}
+
+// With at most 4096 vertices and eight channels a row per vertex uses
+// at most 32768 slots. Repetition retains per-row allocation checks
+// even when the initial hint cannot be met.
+fn reserve(out: &mut Vec<u8>, net: &[u64], teacher: &[u8], rows: Output) -> bool uses alloc {
+    if !append(&mut out,b"let size = v0.len() * ") || !append_decimal(&mut out,slots(rows) as u64)
+        || !append(&mut out,b"usize;\nlet ready = vec_try_reserve(&mut out, size);\n") { return false; }
+    if !rows.reserved { return true; }
+    if !append(&mut out,b"if !ready") { return false; }
+    if rows.fixed { return failure(&mut out,rows.fallible); }
+    let shape = graph_writer::columns(&net);
+    graph_input::invalid(&mut out,&shape,&teacher,false,false,rows.fallible)
+}
+
+fn copies(out: &mut Vec<u8>, rows: Output, n: usize) -> bool uses alloc {
+    materialize::copies(&mut out,rows.width,rows.array,rows.fallible,rows.reserved,n,b"y")
+}
+
+// Counts at the two extreme byte values can differ only for cuts
+// in 1..255, so no signed literal needs narrowing.
+fn branch(out: &mut Vec<u8>, rule: &[u64], upper: bool) -> bool uses alloc {
+    if !append(&mut out,b"if v") || !append_decimal(&mut out,rule[0]) { return false; }
+    if upper {
+        if !append(&mut out,b"[vertex] >= ") { return false; }
+    } else if !append(&mut out,b"[vertex] < ") { return false; }
+    append_decimal(&mut out,rule[1]) && append(&mut out,b"u8 {\n")
+}
+
+fn emit(out: &mut Vec<u8>, net: &[u64], rule: &[u64], rows: Output, direct: bool)
+        -> bool uses alloc {
+    let filter = rows.below == 0 || rows.above == 0;
+    if !append(&mut out,b"let mut vertex = 0usize;\nwhile vertex < v0.len()\ninvariant vertex <= v0.len()\n")
+        || (rows.reserved && !append(&mut out,b"invariant size <= capacity(out)\n"))
+        || !append(&mut out,b"decreases v0.len() - vertex {\n")
+        || (filter && !branch(&mut out,&rule,rows.below == 0)) { return false; }
+    if direct {
+        if !propagation::read_columns(&mut out,rows.width) { return false; }
+    } else if !propagation::vertex(&mut out,&net) { return false; }
+    if filter {
+        if !copies(&mut out,rows,rows.below+rows.above) || !append(&mut out,b"}\n") { return false; }
+    } else if rows.below == rows.above {
+        if !copies(&mut out,rows,rows.below) { return false; }
+    } else if !branch(&mut out,&rule,false) || !copies(&mut out,rows,rows.below)
+        || !append(&mut out,b"} else {\n") || !copies(&mut out,rows,rows.above)
+        || !append(&mut out,b"}\n") { return false; }
+    append(&mut out,b"vertex += 1;\n}\n")
+}
+
+fn fill(out: &mut Vec<u8>, net: &[u64], rule: &[u64], rows: Output, direct: bool, cap: usize)
+        -> bool uses alloc {
+    if direct {
+        if !propagation::columns(&mut out,&net,cap) { return false; }
+    } else if !propagation::states(&mut out,&net,net[360] as usize,cap) { return false; }
+    if rows.fixed && direct && !rows.array && rows.width == 1 {
+        return append(&mut out,b"vec_extend_from_slice(&mut out, &col0[0..v0.len()]);\n");
+    }
+    emit(&mut out,&net,&rule,rows,direct)
+}
+
+fn generate(label: &[u8], net: &[u64], rule: &[u64], teacher: &[u8], array: bool,
+            fallible: bool, optimize: bool) -> Option<Vec<u8>> uses alloc {
+    if !network::valid_multi(&net) { return None; }
+    let shape = graph_writer::columns(&net);
+    let fixed = rule.len() == 0;
+    let mut scope = data::scope(true);
+    if !fixed {
+        let selected = data::gated(&rule,shape.fields)?;
+        scope = selected;
+    }
+    let below = data::copies(scope,0);
+    let above = data::copies(scope,u64::MAX);
+    let rows = Output { width: net[396] as usize, array: array, fallible: fallible, fixed: fixed,
+                        reserved: fixed || (optimize && below <= 1 && above <= 1),
+                        below: below, above: above };
+    let mut out: Vec<u8> = vec_new();
+    if !append(&mut out,b"fn ") || !append(&mut out,&label) || !append(&mut out,b"(")
+        || !graph_input::args(&mut out,&shape,false,false,true)
+        || !materialize::signature(&mut out,rows.width,array,fallible)
+        || !graph_input::guards(&mut out,&shape,&teacher,false,false,4096,fallible,None)
+        || !materialize::storage(&mut out,rows.width,array) { return None; }
+    if below+above != 0 {
+        let direct = optimize && propagation::byte_columns(&net);
+        if (fixed || optimize) && !reserve(&mut out,&net,&teacher,rows) { return None; }
+        if optimize && (!append(&mut out,b"if v0.len() <= 64 {\n")
+            || !fill(&mut out,&net,&rule,rows,direct,64)
+            || !append(&mut out,b"} else {\n")) { return None; }
+        if !fill(&mut out,&net,&rule,rows,direct,4096) || (optimize && !append(&mut out,b"}\n"))
+            || (fixed && (!append(&mut out,b"if out.len() != size") || !failure(&mut out,fallible))) {
+            return None;
+        }
+    }
+    if !materialize::finish(&mut out,fallible) { return None; }
+    Some(out)
+}
+
+// The all-input reference has an empty teacher and optimize=false.
+// The package caller checks the type and effects of any named fallback.
+pub fn write(label: &[u8], model: &[u64], teacher: &[u8], array: bool, fallible: bool,
+             optimize: bool) -> Option<Vec<u8>> uses alloc {
+    if !loops::item(&label) || (teacher.len() != 0 && (!loops::item(&teacher)
+        || std::bytes::equal(&label,&teacher))) { return None; }
+    let start = if model.len() == graph::WORDS { 4usize } else { 0usize };
+    generate(&label,&model[start..model.len()],&model[0..start],&teacher,array,fallible,optimize)
+}
+
+fn refused(label: &[u8], model: &[u64], teacher: &[u8]) -> bool uses alloc {
+    let code = write(&label,&model,&teacher,false,true,true);
+    match code { Some(_) => false, None => true, }
+}
+
+#[test]
+fn check_columns_names_and_counts_before_writing() uses alloc {
+    let mut m = [255u64;401];
+    assert encoder::graph(0,1,0,1,1,&mut m[4..401]);
+    m[0] = 0; m[1] = 5; m[2] = 4; m[3] = 0;
+    assert !refused(b"f",&m,b"teacher") && !refused(b"f",&m[4..401],b"");
+    assert refused(b"f",&m[0..0],b"") && refused(b"f",&m[0..400],b"");
+    assert refused(b"f();",&m,b"") && refused(b"f",&m,b"g()") && refused(b"f",&m,b"f");
+    assert refused(b"vec_push",&m,b"") && refused(b"f",&m,b"main");
+    m[0] = 1;
+    assert refused(b"f",&m,b"");
+    m[0] = 0; m[2] = 5;
+    assert refused(b"f",&m,b"");
+    m[2] = 0; m[3] = u64::MAX;
+    assert refused(b"f",&m,b"");
+    m[3] = 0; m[400] = 9;
+    assert refused(b"f",&m,b"");
+    m[400] = 1; m[361] = u64::MAX;
+    assert refused(b"f",&m,b"");
+    m[361] = 1; m[356] = 258;
+    assert refused(b"f",&m,b"");
+}
+
+fn filter_check() -> Option<()> uses alloc {
+    let mut m = [255u64;401];
+    if !encoder::graph(0,1,0,1,1,&mut m[4..401]) { return None; }
+    m[0] = 0; m[1] = 255; m[2] = 1; m[3] = 0;
+    let body = write(b"f",&m,b"teacher",false,true,true)?;
+    assert std::bytes::occurrences(&body,b"if !ready { return teacher(&v0, &src, &dst); }") == 1;
+    assert std::bytes::occurrences(&body,b"if v0[vertex] < 255u8") == 2;
+    let full = write(b"f",&m,b"",false,true,false)?;
+    assert std::bytes::occurrences(&full,b"if !vec_try_reserve(&mut out, 1usize) { return Err(AllocError); }") == 1;
+    let fixed = write(b"f",&m[4..401],b"",false,false,true)?;
+    assert std::bytes::occurrences(&fixed,b"vec_extend_from_slice") == 2;
+    m[1] = 0;
+    let silent = write(b"f",&m,b"",false,true,true)?;
+    assert std::bytes::occurrences(&silent,b"vec_try_reserve") == 0;
+    assert std::bytes::occurrences(&silent,b"dst[j] as usize") == 1;
+    Some(())
+}
+
+#[test]
+fn filter_allocation_and_silent_validation() uses alloc {
+    assert filter_check() == Some(());
+}

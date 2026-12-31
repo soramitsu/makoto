@@ -1,0 +1,174 @@
+// Build just the Core type table read by the output layout. Named
+// types carry table indices, distinct from their addresses in the image.
+use image::Image;
+use image::set;
+use core_types::ty_int;
+use core_types::ty_one;
+use core_types::ty_array;
+use core_ids::TY_VEC;
+use core_ids::TY_ENUM;
+use core_ids::TY_STRUCT;
+use core_ids::INTTY_U8;
+
+fn caller(p: &Image) -> u64 {
+    image::get(&p,p.root,core_ids::PROGRAM_PACKAGE)
+}
+
+fn refused(p: &Image, ty: u64, rooted: bool) -> bool {
+    match row_layout::read(&p,ty,rooted,caller(&p)) { Some(_) => false, None => true, }
+}
+
+fn owned(p: &Image, ty: u64, width: usize, array: bool, result_id: Option<u64>) {
+    match row_layout::read(&p,ty,false,caller(&p)) {
+        Some(rows) => {
+            assert rows.owned && rows.width == width && rows.array == array;
+            assert rows.result_type == result_id && rows.record == None && rows.capacity == None;
+        },
+        None => { assert false; },
+    }
+    assert refused(&p,ty,true);
+}
+
+fn vectors() -> Option<()> uses alloc {
+    let mut p = image::empty()?;
+    let user = image::intern(&mut p,b"main")?;
+    let root = image::block(&mut p,core_ids::PROGRAM_SIZE)?;
+    p.root = root as u64;
+    set(&mut p,root as u64,core_ids::PROGRAM_PACKAGE,user);
+    let byte = ty_int(&mut p,INTTY_U8);
+    let bytes = ty_one(&mut p,TY_VEC,byte);
+    owned(&p,bytes,1,false,None);
+    for n in 0usize..10 {
+        let row = ty_array(&mut p,byte,n as u64);
+        let vector = ty_one(&mut p,TY_VEC,row);
+        if n == 0 || n == 9 { assert refused(&p,vector,false); }
+        else { owned(&p,vector,n,true,None); }
+    }
+    let signed = ty_int(&mut p,core_ids::INTTY_I8);
+    let signed_row = ty_array(&mut p,signed,3);
+    let values = ty_one(&mut p,TY_VEC,signed);
+    let rows = ty_one(&mut p,TY_VEC,signed_row);
+    let nested = ty_one(&mut p,TY_VEC,bytes);
+    let slice = ty_one(&mut p,core_ids::TY_SLICE,byte);
+    assert refused(&p,values,false) && refused(&p,rows,false);
+    assert refused(&p,nested,false) && refused(&p,slice,false);
+    Some(())
+}
+
+#[test]
+fn owned_byte_and_array_rows_have_distinct_layouts() uses alloc {
+    assert vectors() == Some(());
+}
+
+// Mutate one cell at a time so every rejection has a single cause.
+fn reject_change(p: &mut Image, ty: u64, at: u64, field: usize, bad: u64) {
+    let saved = image::get(&p,at,field);
+    set(&mut p,at,field,bad);
+    assert refused(&p,ty,false);
+    set(&mut p,at,field,saved);
+}
+
+fn fallible() -> Option<()> uses alloc {
+    let mut p = image::empty()?;
+    let user = image::intern(&mut p,b"main")?;
+    let prelude = image::intern(&mut p,b"prelude")?;
+    let alloc = image::intern(&mut p,b"AllocError")?;
+    let result_label = image::intern(&mut p,b"Result<Vec<u8>,prelude::AllocError>")?;
+    let ok = image::intern(&mut p,b"Ok")?;
+    let err = image::intern(&mut p,b"Err")?;
+    let error_name = [prelude,alloc];
+    let name = image::node(&mut p,&error_name)?;
+    let error_fields = [1u64,0,0,name,0,0];
+    let error = image::node(&mut p,&error_fields)?;
+    let struct_def = [core_ids::TYPEDEF_STRUCT,error];
+    let def0 = image::node(&mut p,&struct_def)?;
+
+    let byte = ty_int(&mut p,INTTY_U8);
+    let bytes = ty_one(&mut p,TY_VEC,byte);
+    let allocation = ty_one(&mut p,TY_STRUCT,0);
+    let members = [bytes,allocation];
+    let success = image::list(&mut p,&members[0..1])?;
+    let failure = image::list(&mut p,&members[1..2])?;
+    let payloads = [success,failure];
+    let table = image::list(&mut p,&payloads)?;
+    let tags = [ok,err];
+    let variants = image::list(&mut p,&tags)?;
+    let result_name = [prelude,result_label];
+    let qname = image::node(&mut p,&result_name)?;
+    let body = [qname,core_ids::TYPEORIGIN_INSTANCE+1,table,0,variants];
+    let enumeration = image::node(&mut p,&body)?;
+    let enum_def = [core_ids::TYPEDEF_ENUM,enumeration];
+    let def1 = image::node(&mut p,&enum_def)?;
+    let types = [def0,def1];
+    let defs = image::list(&mut p,&types)?;
+    let root = image::block(&mut p,core_ids::PROGRAM_SIZE)?;
+    p.root = root as u64;
+    set(&mut p,root as u64,core_ids::PROGRAM_PACKAGE,user);
+    set(&mut p,root as u64,core_ids::PROGRAM_TYPES,defs);
+    let ty = ty_one(&mut p,TY_ENUM,1);
+    owned(&p,ty,1,false,Some(1u64));
+    let shape = row_layout::read(&p,ty,false,user)?;
+    assert row_layout::batch_limit(&shape) == 16;
+    let mut h = int_heap::heap();
+    let mut out: Vec<u8> = vec_new();
+    let tag = int_heap::VARIANT | (1u64 << 32);
+    let score = int_heap::number(INTTY_U8,42);
+    let single = int_heap::wrap_one(&mut h,int_heap::VECTOR,score);
+    h.cells[(single.d as usize)+int_heap::EXTRA] = 1;
+    let value = int_heap::wrap_one(&mut h,tag,single);
+    assert !row_layout::allocation_error(&shape,&h,value);
+    assert row_layout::rows(&shape,&h,value,Some(2usize),true,&mut out) == Some(1usize);
+    assert row_layout::fixed(&shape,&h,value,None,&mut out) == None;
+    int_heap::release(&mut h,value);
+    let empty = int_heap::wrap_one(&mut h,tag,int_heap::plain(int_heap::VECTOR));
+    assert !row_layout::allocation_error(&shape,&h,empty);
+    assert row_layout::rows(&shape,&h,empty,Some(1usize),true,&mut out) == Some(0usize);
+    int_heap::release(&mut h,empty);
+    let failed = int_heap::wrap_one(&mut h,tag,int_heap::plain(int_heap::STRUCT));
+    h.cells[(failed.d as usize)+int_heap::EXTRA] = 1;
+    assert row_layout::allocation_error(&shape,&h,failed);
+    let other = int_heap::V { t: int_heap::VARIANT, d: failed.d };
+    assert !row_layout::allocation_error(&shape,&h,other);
+    assert row_layout::rows(&shape,&h,failed,Some(1usize),true,&mut out) == None;
+    int_heap::release(&mut h,failed);
+    assert out.len() == 1 && out[0] == 42 && h.live == 0;
+    let row = ty_array(&mut p,byte,8);
+    let rows = ty_one(&mut p,TY_VEC,row);
+    set(&mut p,success,1,rows);
+    owned(&p,ty,8,true,Some(1u64));
+    set(&mut p,success,1,bytes);
+
+    let pair = image::list(&mut p,&members)?;
+    let field = [alloc,byte];
+    let field_id = image::node(&mut p,&field)?;
+    let fields = [field_id];
+    let nonempty = image::list(&mut p,&fields)?;
+    reject_change(&mut p,ty,enumeration,core_ids::ENUMDEF_ORIGIN,0);
+    reject_change(&mut p,ty,enumeration,core_ids::ENUMDEF_ORIGIN,core_ids::TYPEORIGIN_TUPLE+1);
+    reject_change(&mut p,ty,qname,core_ids::QNAME_MODULE,user);
+    reject_change(&mut p,ty,variants,0,1);
+    reject_change(&mut p,ty,variants,1,err);
+    reject_change(&mut p,ty,variants,2,ok);
+    reject_change(&mut p,ty,name,core_ids::QNAME_MODULE,user);
+    reject_change(&mut p,ty,name,core_ids::QNAME_NAME,err);
+    reject_change(&mut p,ty,error,core_ids::STRUCTDEF_FIELDS,nonempty);
+    reject_change(&mut p,ty,table,0,1);
+    reject_change(&mut p,ty,table,1,0);
+    reject_change(&mut p,ty,table,1,pair);
+    reject_change(&mut p,ty,table,2,0);
+    reject_change(&mut p,ty,table,2,pair);
+    reject_change(&mut p,ty,success,1,byte);
+    reject_change(&mut p,ty,failure,1,byte);
+    // A valid index of the wrong kind and an out-of-range index.
+    reject_change(&mut p,ty,allocation,1,1);
+    reject_change(&mut p,ty,allocation,1,2);
+    reject_change(&mut p,ty,ty,1,0);
+    reject_change(&mut p,ty,ty,1,2);
+    owned(&p,ty,1,false,Some(1u64));
+    Some(())
+}
+
+#[test]
+fn only_prelude_results_carry_the_allocation_failure() uses alloc {
+    assert fallible() == Some(());
+}

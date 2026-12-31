@@ -1,0 +1,208 @@
+// Shared parts of the native build recipes: refusals, digests of files,
+// running tools and reading their dependency reports.
+//
+// Interface
+//   fail(list, code, words)            report a refusal, returns false
+//   tool_digest(path)                  the digest of a file, or nothing
+//   checked(c, code, words, list)      run a tool that must succeed
+//   header_paths(report)               the files a compiler read
+//   stage(parent, list)                a new private build directory
+//   write(path, data, words, list)     write a new file in a stage
+//   relative(path, root)               the part of a path below a directory
+use cert_text::List;
+use cert_text::byte;
+use cert_text::fill;
+use cert_text::put;
+use cert_value::Doc;
+use diag::Diagnostics;
+use host::Command;
+use host::Output;
+use std::byte_index::compare;
+
+// The selected tools or their SDK cannot supply the recipe.
+pub const ENV: [u8; 5] = b"C0710";
+// A build file could not be created, read or published.
+pub const IO: [u8; 5] = b"C0711";
+// A tool failed, or a build input differs from the recipe.
+pub const BUILD: [u8; 5] = b"C0712";
+// The linked imports are missing, malformed or outside the permitted set.
+pub const CLOSURE: [u8; 5] = b"C0713";
+// Host effects need a runtime component that is not available.
+pub const NO_RUNTIME: [u8; 5] = b"C0721";
+
+const LARGEST_OUTPUT: usize = 67108864;
+pub const DEPTH: usize = 64;
+
+pub fn is(a: &[u8], b: &[u8]) -> bool { compare(&a,&b) == 0 }
+
+pub fn starts(s: &[u8], part: &[u8]) -> bool { std::bytes::starts_with(&s,&part) }
+
+pub fn ends(s: &[u8], part: &[u8]) -> bool { std::bytes::ends_with(&s,&part) }
+
+pub fn fail(list: &mut Diagnostics, code: &[u8], words: &[u8]) -> bool uses alloc {
+    diag::error(&mut list,&code,diag::generated(),&words);
+    false
+}
+
+// The text of a member, or nothing without one.
+pub fn member(d: &Doc, table: usize, name: &[u8]) -> Vec<u8> uses alloc {
+    cert_value::text(&d,cert_value::find(&d,table,&name))
+}
+
+pub fn text_digest(data: &[u8]) -> Vec<u8> uses alloc { cert_digest::of(b"tool",&data) }
+
+fn hash(h: i64, state: &mut std::sha256::Stream) -> bool uses fs {
+    let mut part = [0u8;32768];
+    let mut size = os_read(h,&mut part,0,32768);
+    while size > 0 {
+        let more = std::sha256::update(&mut state,&part[0..size as usize]);
+        if !more { return false; }
+        size = os_read(h,&mut part,0,32768);
+    }
+    size == 0
+}
+
+// Nothing for a file that cannot be read.
+pub fn tool_digest(path: &[u8]) -> Vec<u8> uses alloc,fs {
+    let mut out: Vec<u8> = vec_new();
+    let h = os_open(&path,path.len(),0);
+    if h < 0 { return out; }
+    let mut state = std::sha256::stream();
+    let tagged = std::sha256::update(&mut state,b"makoto.tool.v1\0");
+    let whole = hash(h,&mut state);
+    let closed = os_close(h);
+    if !tagged || !whole || closed < 0 { return out; }
+    match std::sha256::finalize(&state) { Some(hex) => { put(&mut out,b"sha256:"); put(&mut out,&hex); }, None => {}, }
+    out
+}
+
+// `exit status: 1` or `signal: 9 (SIGKILL)`.
+fn put_status(out: &mut Vec<u8>, status: i64) uses alloc {
+    if status < 256 { put(&mut out,b"exit status: "); cert_text::signed(&mut out,status); return; }
+    let signal = (status-256) as usize;
+    put(&mut out,b"signal: ");
+    cert_text::number(&mut out,signal as u64);
+    // The numbers that every system shares.
+    let name = cert_text::word(b"- SIGHUP SIGINT SIGQUIT SIGILL SIGTRAP SIGABRT - SIGFPE SIGKILL - SIGSEGV - SIGPIPE SIGALRM SIGTERM",signal);
+    if name.len() > 1 { let words = fill(b" ({})",&name,b"",b""); put(&mut out,&words); }
+}
+
+pub fn either(x: bool, a: &[u8], b: &[u8]) -> Vec<u8> uses alloc { if x { return cert_text::copy(&a); } cert_text::copy(&b) }
+
+pub fn trimmed(s: &[u8]) -> Vec<u8> uses alloc {
+    let text = cert_text::lossy(&s);
+    let out = match std::unicode::trim(&text) { Some(t) => t, None => { return cert_text::copy(b""); }, };
+    out
+}
+
+pub fn run(c: &Command) -> Output uses alloc,env,fs,time { host::run(&c,b"",host::FOREVER,LARGEST_OUTPUT) }
+
+// The status of the output is 0 only when the tool succeeded.
+pub fn checked(c: &Command, code: &[u8], words: &[u8], list: &mut Diagnostics) -> Output uses alloc,env,fs,time {
+    let done = run(&c);
+    if done.status == 0 { return done; }
+    fail(&mut list,&code,&words);
+    if done.status > 0 {
+        let mut note: Vec<u8> = vec_new();
+        put_status(&mut note,done.status);
+        byte(&mut note,10);
+        let printed = trimmed(&done.err);
+        put(&mut note,&printed);
+        diag::note(&mut list,&note);
+    }
+    done
+}
+
+// A path without repeated slashes and inner `.` components.
+fn plain(path: &[u8]) -> Vec<u8> uses alloc {
+    let mut out: Vec<u8> = vec_new();
+    let mut i = 0usize;
+    while i < path.len() decreases path.len()-i {
+        let after = out.len() > 0 && out[out.len()-1] == 47;
+        if after && path[i] == 47 { i += 1; continue; }
+        if after && path[i] == 46 && (i+1 == path.len() || path[i+1] == 47) { i += 1; continue; }
+        byte(&mut out,path[i]);
+        i += 1;
+    }
+    out
+}
+
+pub struct Paths { pub good: bool, pub list: List }
+
+fn no_paths() -> Paths uses alloc { Paths { good: false, list: cert_text::list() } }
+
+// The files of the one Make rule that a compiler writes. The permitted files
+// have names without spaces, so quoting, several rules or another form is
+// refused: none can add an input unseen.
+pub fn header_paths(report: &[u8]) -> Paths uses alloc {
+    let bad = cert_json::utf8_problem(&report);
+    if bad.len() > 0 { return no_paths(); }
+    let mut end = report.len();
+    while end > 0 && (report[end-1] == 32 || (report[end-1] >= 9 && report[end-1] <= 13)) decreases end { end -= 1; }
+    if !starts(&report[0..end],b"program.o:") { return no_paths(); }
+    let mut out = Paths { good: true, list: cert_text::list() };
+    let mut name: Vec<u8> = vec_new();
+    let mut i = 10usize;
+    while i <= end decreases end+1-i {
+        // A continued line.
+        let joined = i+1 < end && report[i] == 92 && report[i+1] == 10;
+        if joined { i += 2; continue; }
+        let b = if i == end { 32u8 } else { report[i] };
+        if b == 92 || b == 58 || b == 10 || b == 13 || b == 36 || b == 35 { return no_paths(); }
+        if b == 32 || b == 9 || b == 12 {
+            if name.len() > 0 { let whole = plain(&name); cert_text::push(&mut out.list,&whole); }
+            name = vec_new();
+        } else { byte(&mut name,b); }
+        i += 1;
+    }
+    out
+}
+
+// The part of `path` below `root`, or nothing.
+pub fn relative(path: &[u8], root: &[u8]) -> Vec<u8> uses alloc {
+    if path.len() <= root.len()+1 || !starts(&path,&root) || path[root.len()] != 47 { return cert_text::copy(b""); }
+    cert_text::copy(&path[root.len()+1..path.len()])
+}
+
+// Whether every component of a relative path is a plain name.
+pub fn normal(path: &[u8]) -> bool { std::path::is_normal_relative(&path) }
+
+pub fn parent(path: &[u8]) -> Vec<u8> uses alloc {
+    let mut end = path.len();
+    while end > 0 && path[end-1] != 47 decreases end { end -= 1; }
+    if end > 1 { end -= 1; }
+    cert_text::copy(&path[0..end])
+}
+
+// A private directory below the final destination, so that one rename
+// publishes the result. An older stage is never used again. Nothing when it
+// could not be made.
+pub fn stage(parent: &[u8], list: &mut Diagnostics) -> Vec<u8> uses alloc,env,fs {
+    let made = host::create_directories(&parent);
+    if made < 0 { fail(&mut list,&IO,b"could not create artifact directory"); return cert_text::copy(b""); }
+    let path = match host::work_directory(&parent,b".makoto-stage-") {
+        Ok(p) => p,
+        Err(_) => { fail(&mut list,&IO,b"could not create private native build stage"); return cert_text::copy(b""); },
+    };
+    path
+}
+
+pub fn unstage(path: &[u8]) uses alloc,fs { let _gone = host::remove_tree(&path,DEPTH); }
+
+// Write a new file and the directories it needs.
+pub fn write(path: &[u8], data: &[u8], words: &[u8], list: &mut Diagnostics) -> bool uses alloc,fs {
+    let directory = parent(&path);
+    let made = host::create_directories(&directory);
+    if made < 0 || host::write_new(&path,&data,0o666) < 0 { return fail(&mut list,&IO,&words); }
+    true
+}
+
+pub struct Bytes { pub good: bool, pub data: Vec<u8> }
+
+pub fn read(path: &[u8], words: &[u8], list: &mut Diagnostics) -> Bytes uses alloc,fs {
+    let data = match std::fs::read(&path,2147483648) {
+        Ok(all) => all,
+        Err(_) => { fail(&mut list,&IO,&words); return Bytes { good: false, data: vec_new() }; },
+    };
+    Bytes { good: true, data: data }
+}

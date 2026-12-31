@@ -1,0 +1,105 @@
+// Tests of the signature checks of rel_review. The vectors are those of
+// RFC 8032 section 7.1 and, for points of mixed order, number 7 of C2SP CCTV
+// ed25519vectors (libraries/ed25519_dalek/conformance has its license).
+
+use cert_expect::text;
+use cert_expect::that;
+
+fn main() { }
+
+// KEY SIGNATURE MESSAGE ANSWER, all but the answer in hexadecimal digits.
+const VECTORS: [u8; 1615] = b"d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a e5564300c360ac729086e2cc806e828a84877f1eb8e5d974d873e065224901555fb8821590a33bacc61e39701cf9b46bd25bf5f0595bbe24655141438e7a100b - 1\n3d4017c3e843895a92b70aa74d1b7ebc9c982ccf2ec4968cc0cd55f12af4660c 92a009a9f0d4cab8720e820b5f642540a2b27b5416503f8fb3762223ebdb69da085ac1e43e15996e458f3613d0f11d8c387b2eaeb4302aeeb00d291612bb0c00 72 1\nfc51cd8e6218a1a38da47ed00230f0580816ed13ba3303ac5deb911548908025 6291d657deec24024827e69c3abe01a30ce548a284743a445e3680d7db5ac3ac18ff9b538d16f290ae67f760984dc6594a7c15e9716ed28dc027beceea1ec40a af82 1\n10eb7c3acfb2bed3e0d6ab89bf5a3d6afddd1176ce4812e38d9fd485058fdb1f 36684ea91032ba5b1dbab2d02f4debc74c3327f2b3802e2e4d371aa42b12b56bbbfd00bd9c259d8d222d15e67a3d8228585050dbb9b9585be20d8fadc721da03 65643235353139766563746f7273 1\nd75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a e5564300c360ac729086e2cc806e828a84877f1eb8e5d974d873e065224901555fb8821590a33bacc61e39701cf9b46bd25bf5f0595bbe24655141438e7a100b 00 0\n3d4017c3e843895a92b70aa74d1b7ebc9c982ccf2ec4968cc0cd55f12af4660c e5564300c360ac729086e2cc806e828a84877f1eb8e5d974d873e065224901555fb8821590a33bacc61e39701cf9b46bd25bf5f0595bbe24655141438e7a100b - 0\nd75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a e4564300c360ac729086e2cc806e828a84877f1eb8e5d974d873e065224901555fb8821590a33bacc61e39701cf9b46bd25bf5f0595bbe24655141438e7a100b - 0\nd75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a e5564300c360ac729086e2cc806e828a84877f1eb8e5d974d873e065224901555eb8821590a33bacc61e39701cf9b46bd25bf5f0595bbe24655141438e7a100b - 0";
+
+// The order of the group, in little-endian bytes.
+const ORDER: [u8; 64] = b"edd3f55c1a631258d69cf7a2def9de1400000000000000000000000000000010";
+
+fn digit(c: u8) -> u8 { if c < 58 { c-48 } else { c-87 } }
+
+fn bytes_of(s: &[u8]) -> Vec<u8> uses alloc {
+    let mut out: Vec<u8> = vec_new();
+    let mut i = 0usize;
+    while i+1 < s.len() { cert_text::byte(&mut out,digit(s[i])*16+digit(s[i+1])); i += 2; }
+    out
+}
+
+fn field(row: &[u8], i: usize) -> Vec<u8> uses alloc {
+    let digits = cert_text::word(&row,i);
+    bytes_of(&digits)
+}
+
+fn checks(row: &[u8], raise: bool) -> bool uses alloc {
+    let a = field(&row,0);
+    let s = field(&row,1);
+    let m = field(&row,2);
+    let mut public = [0u8; 32];
+    let mut signed = [0u8; 64];
+    for i in 0usize..32 { public[i] = a[i]; }
+    for i in 0usize..64 { signed[i] = s[i]; }
+    if raise {
+        // The same scalar plus the order has the same product.
+        let order = bytes_of(&ORDER);
+        let mut carry = 0u32;
+        for i in 0usize..32 {
+            let sum = signed[32+i] as u32+order[i] as u32+carry;
+            signed[32+i] = (sum & 255) as u8;
+            carry = sum >> 8;
+        }
+    }
+    ed25519_dalek::verify_strict(&public,&signed,&m)
+}
+
+#[test]
+fn published_signatures() uses alloc, io {
+    for i in 0usize..8 {
+        let row = cert_text::line(&VECTORS,i);
+        let answer = cert_text::word(&row,3);
+        that(checks(&row,false) == (answer[0] == 49));
+    }
+}
+
+#[test]
+fn a_scalar_above_the_order_is_refused() uses alloc, io {
+    for i in 0usize..3 {
+        let row = cert_text::line(&VECTORS,i);
+        that(!checks(&row,true));
+    }
+}
+
+fn answer(name: &[u8]) -> Vec<u8> uses alloc {
+    let mut list = diag::diagnostics();
+    let mut out = [0u8; 32];
+    let good = rel_review::key(&name,&mut out,&mut list);
+    if good { return cert_text::copy(b"good"); }
+    let mut shown: Vec<u8> = vec_new();
+    diag::put_message(&mut shown,&list,0);
+    shown
+}
+
+const WEAK: [u8; 909] = b"0000000000000000000000000000000000000000000000000000000000000000 0100000000000000000000000000000000000000000000000000000000000000 ecffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f edffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f eeffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f 26e8958fc2b227b045c3f489f2ef98f0d5dfac05d3c63339b13802886d53fc05 c7176a703d4dd84fba3c0b760d10670f2a2053fa2c39ccc64ec7fd7792ac037a 0000000000000000000000000000000000000000000000000000000000000080 0100000000000000000000000000000000000000000000000000000000000080 ecffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff edffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff eeffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff 26e8958fc2b227b045c3f489f2ef98f0d5dfac05d3c63339b13802886d53fc85 c7176a703d4dd84fba3c0b760d10670f2a2053fa2c39ccc64ec7fd7792ac03fa";
+
+#[test]
+fn reviewer_identities() uses alloc, io {
+    let form = b"expected a reviewer identity ed25519:<64 lowercase hexadecimal digits>";
+    for i in 0usize..4 {
+        let row = cert_text::line(&VECTORS,i);
+        let digits = cert_text::word(&row,0);
+        let name = cert_text::fill(b"ed25519:{}",&digits,b"",b"");
+        let good = answer(&name);
+        text(&good,b"good");
+        let bare = answer(&digits);
+        text(&bare,&form);
+        let short = answer(&name[0..71]);
+        text(&short,&form);
+    }
+    for i in 0usize..14 {
+        let digits = cert_text::word(&WEAK,i);
+        let name = cert_text::fill(b"ed25519:{}",&digits,b"",b"");
+        let got = answer(&name);
+        text(&got,b"invalid weak reviewer public key");
+    }
+    // No point has the y coordinate 2.
+    let none = answer(b"ed25519:0200000000000000000000000000000000000000000000000000000000000000");
+    text(&none,&form);
+    let upper = answer(b"ed25519:D75A980182B10AB7D54BFED3C964073A0EE172F3DAA62325AF021A68F707511A");
+    text(&upper,&form);
+}

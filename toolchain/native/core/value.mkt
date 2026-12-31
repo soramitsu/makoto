@@ -54,6 +54,19 @@ pub fn copy(c: &mut Core, l: usize) -> usize uses alloc {
     return core::add_operand(&mut c, core::COPY, l as u64, NONE);
 }
 
+// An operand for the whole value of the local l. One that is not Copy moves.
+pub fn take(c: &mut Core, b: &Scope, l: usize) -> usize uses alloc {
+    if items::copied(&c, core::local_type(&c, b.owner, l)) { return copy(&mut c, l); }
+    return core::add_operand(&mut c, core::MOVE, l as u64, NONE);
+}
+
+// Whether C releases a local of this type at the end of its scope. It also
+// calls the function that releases a struct without storage, unless the
+// source marks the struct as Copy.
+pub fn frees(c: &Core, ty: usize) -> bool {
+    return core::owned(&c, ty) || (core::shape(&c, ty) == core::STRUCT && !items::copied(&c, ty));
+}
+
 pub fn bind(c: &mut Core, y: &mut Layout, b: &mut Scope, s: &[u8], l: usize, operand: usize, first: usize, limit: usize) -> usize uses alloc {
     let x = add(&mut c, &mut y, &mut b, &s, core::LET, first, limit);
     core::set_dst(&mut c, x, l);
@@ -246,6 +259,7 @@ pub fn expr(c: &mut Core, y: &mut Layout, b: &mut Scope, s: &[u8], first: usize,
     if fuel == 0 { return refuse(&mut b, first, scope::DEPTH); }
     let depth = fuel - 1;
     if at(&s, first, b"if") { return choice(&mut c, &mut y, &mut b, &s, first, limit, want, depth); }
+    if at(&s, first, b"[") { return list(&mut c, &mut y, &mut b, &s, first, limit, want, depth); }
     let rest = next(&s, first);
     if rest == limit { return lone(&mut c, &mut y, &mut b, &s, first, limit, want); }
     let op = pivot(&s, first, limit);
@@ -295,7 +309,14 @@ pub fn expr(c: &mut Core, y: &mut Layout, b: &mut Scope, s: &[u8], first: usize,
         }
         return constant(&mut c, &mut y, &mut b, &s, first, limit, want, NONE);
     }
+    if at(&s, first, b"Some") && at(&s, rest, b"(") {
+        return some(&mut c, &mut y, &mut b, &s, first, limit, want, false, depth);
+    }
     if !ident(&s, first) { return refuse(&mut b, first, scope::SYNTAX); }
+    let member = items::variant_at(&s, first);
+    if member != NONE { return variant(&mut c, &mut y, &mut b, &s, first, member, limit, want, depth); }
+    let open = items::literal_at(&s, first);
+    if open < limit { return literal(&mut c, &mut y, &mut b, &s, first, open, limit, want, depth); }
     let post = items::after_path(&s, first);
     if post == limit {
         let decl = items::find_constant(&mut b, &s, first);
@@ -317,6 +338,11 @@ fn lone(c: &mut Core, y: &mut Layout, b: &mut Scope, s: &[u8], first: usize, lim
     let mut operand = NONE;
     if at(&s, first, b"true") { operand = core::add_operand(&mut c, core::CONST_BOOL, 1, NONE); }
     else if at(&s, first, b"false") { operand = core::add_operand(&mut c, core::CONST_BOOL, 0, NONE); }
+    else if at(&s, first, b"None") {
+        if want == 0 || core::shape(&c, want) != core::OPTION { return refuse(&mut b, first, scope::ANNOTATE); }
+        let _ = nothing(&mut c, &mut y, &mut b, &s, want, first, limit);
+        return want;
+    }
     else {
         if !ident(&s, first) { return refuse(&mut b, first, scope::SYNTAX); }
         let source = find_local(&b, &s, first);
@@ -332,6 +358,211 @@ fn lone(c: &mut Core, y: &mut Layout, b: &mut Scope, s: &[u8], first: usize, lim
     if want != 0 && ty != want { return refuse(&mut b, first, scope::MISMATCH); }
     let _ = hold(&mut c, &mut y, &mut b, &s, ty, operand, first, limit);
     return ty;
+}
+
+// Bind a new temporary to an option without a value.
+pub fn nothing(c: &mut Core, y: &mut Layout, b: &mut Scope, s: &[u8], ty: usize, first: usize, limit: usize) -> usize uses alloc {
+    let l = temporary(&mut c, &mut y, &b, &s, ty, first, limit);
+    let x = add(&mut c, &mut y, &mut b, &s, core::LET, first, limit);
+    core::set_dst(&mut c, x, l);
+    core::set_rvalue(&mut c, x, core::NEW_NONE);
+    b.value = l;
+    b.loose = 0;
+    return x;
+}
+
+// Some with its value in parentheses. Only the result of a function can
+// take a value that is not Copy.
+pub fn some(c: &mut Core, y: &mut Layout, b: &mut Scope, s: &[u8], first: usize, limit: usize, want: usize, gives: bool, depth: usize) -> usize uses alloc {
+    let open = next(&s, first);
+    let close = shut(&b, &s, open);
+    if next(&s, close) != limit { return refuse(&mut b, first, scope::SYNTAX); }
+    if want == 0 || core::shape(&c, want) != core::OPTION { return refuse(&mut b, first, scope::ANNOTATE); }
+    let e = core::element(&c, want);
+    let inner = next(&s, open);
+    let mut operand = NONE;
+    if e == core::UNIT {
+        if !at(&s, inner, b"(") || !at(&s, next(&s, inner), b")") || next(&s, next(&s, inner)) != close { return refuse(&mut b, inner, scope::MISMATCH); }
+        operand = core::add_operand(&mut c, core::CONST_UNIT, 0, NONE);
+    } else {
+        let mut done: usize = 1;
+        if !items::copied(&c, e) {
+            if !gives { return refuse(&mut b, inner, scope::OWNED); }
+            let i = movable(&c, &mut b, &s, inner, close, e);
+            if b.why != 0 { return 0; }
+            if i != NONE {
+                operand = take(&mut c, &b, scope::name_local(&b, i));
+                scope::set_gone(&mut b, i, true);
+                done = 2;
+            } else if core::owned(&c, e) && items::literal_at(&s, inner) == NONE { return refuse(&mut b, inner, scope::OWNED); }
+        }
+        if done == 1 {
+            if expr(&mut c, &mut y, &mut b, &s, inner, close, e, depth) == 0 { return 0; }
+            operand = take(&mut c, &b, b.value);
+        }
+    }
+    let l = temporary(&mut c, &mut y, &b, &s, want, first, limit);
+    let x = add(&mut c, &mut y, &mut b, &s, core::LET, first, limit);
+    core::set_dst(&mut c, x, l);
+    core::set_value(&mut c, x, core::NEW_SOME, NONE, false, operand, NONE);
+    b.value = l;
+    b.loose = 0;
+    return want;
+}
+
+// A value of an enum. member is the name of its variant.
+fn variant(c: &mut Core, y: &mut Layout, b: &mut Scope, s: &[u8], first: usize, member: usize, limit: usize, want: usize, depth: usize) -> usize uses alloc {
+    let ty = items::value_type(&mut c, &b, &s, first);
+    if ty == 0 || core::shape(&c, ty) != core::ENUM { return refuse(&mut b, first, scope::UNKNOWN); }
+    if want != 0 && want != ty { return refuse(&mut b, first, scope::MISMATCH); }
+    let d = core::definition(&c, ty);
+    let v = variant_index(&c, &s, ty, member);
+    if v == NONE { return refuse(&mut b, member, scope::UNKNOWN); }
+    let count = core::payload_count(&c, d, v);
+    let mut list: Vec<u64> = vec_new();
+    let mut parts: Vec<u64> = vec_new();
+    let mut q = next(&s, member);
+    if count == 0 && q != limit { return refuse(&mut b, q, scope::COUNT); }
+    if count != 0 {
+        let close = shut(&b, &s, q);
+        if !at(&s, q, b"(") || next(&s, close) != limit { return refuse(&mut b, member, scope::COUNT); }
+        q = next(&s, q);
+        let mut i: usize = 0;
+        while q < close
+            decreases close - q
+        {
+            let last = argument_end(&b, &s, q, close);
+            if i >= count { return refuse(&mut b, q, scope::COUNT); }
+            let part = core::payload_type(&c, d, v, i);
+            if !argument(&mut c, &mut y, &mut b, &s, part, core::VALUE, q, last, depth, &mut list, &mut parts) { return 0; }
+            i += 1;
+            let mut step = last;
+            if last < close { step = next(&s, last); }
+            if step <= q { return refuse(&mut b, q, scope::SYNTAX); }
+            q = step;
+        }
+        if i != count { return refuse(&mut b, member, scope::COUNT); }
+    }
+    let l = temporary(&mut c, &mut y, &b, &s, ty, first, limit);
+    let x = add(&mut c, &mut y, &mut b, &s, core::LET, first, limit);
+    core::set_dst(&mut c, x, l);
+    core::set_rvalue(&mut c, x, core::NEW_VARIANT);
+    core::set_variant(&mut c, x, v);
+    pass_all(&mut c, &mut y, x, NONE, &list, &parts);
+    b.value = l;
+    b.loose = 0;
+    return ty;
+}
+
+// The number of the variant of an enum named at p, or NONE.
+pub fn variant_index(c: &Core, s: &[u8], ty: usize, p: usize) -> usize {
+    let n = symbols::variant(&s, 20000100 + core::def_name_first(&c, core::definition(&c, ty)), p);
+    if n == 0 { return NONE; }
+    return n - 1;
+}
+
+// The visible name that [first, stop) consists of, if its local can give
+// up a value of type ty, or NONE. A refusal is left in b.
+fn movable(c: &Core, b: &mut Scope, s: &[u8], first: usize, stop: usize, ty: usize) -> usize {
+    if next(&s, first) != stop || !ident(&s, first) { return NONE; }
+    let i = scope::find_name(&b, &s, first);
+    if i == NONE { return NONE; }
+    let l = scope::name_local(&b, i);
+    let own = core::local_type(&c, b.owner, l);
+    let reference = l < core::param_count(&c, b.owner) && core::param_mode(&c, b.owner, l) != core::VALUE;
+    if own != ty { let _ = refuse(&mut b, first, scope::MISMATCH); }
+    else if scope::name_gone(&b, i) || scope::name_lent(&b, i) || reference { let _ = refuse(&mut b, first, scope::OWNED); }
+    return i;
+}
+
+// The value [first, stop) of type ty, which may be the name of a local
+// that gives it up.
+pub fn given(c: &mut Core, y: &mut Layout, b: &mut Scope, s: &[u8], first: usize, stop: usize, ty: usize, depth: usize) -> bool uses alloc {
+    if !items::copied(&c, ty) {
+        let i = movable(&c, &mut b, &s, first, stop, ty);
+        if b.why != 0 { return false; }
+        if i != NONE {
+            let operand = take(&mut c, &b, scope::name_local(&b, i));
+            let _ = hold(&mut c, &mut y, &mut b, &s, ty, operand, first, stop);
+            scope::set_gone(&mut b, i, true);
+            return true;
+        }
+    }
+    return expr(&mut c, &mut y, &mut b, &s, first, stop, ty, depth) != 0;
+}
+
+// A struct with its fields in braces from open. C stores each one as soon
+// as it has its value.
+fn literal(c: &mut Core, y: &mut Layout, b: &mut Scope, s: &[u8], first: usize, open: usize, limit: usize, want: usize, depth: usize) -> usize uses alloc {
+    let close = shut(&b, &s, open);
+    if next(&s, close) != limit { return refuse(&mut b, first, scope::SYNTAX); }
+    let ty = items::value_type(&mut c, &b, &s, first);
+    if ty == 0 || core::shape(&c, ty) != core::STRUCT { return refuse(&mut b, first, scope::TYPE); }
+    if want != 0 && want != ty { return refuse(&mut b, first, scope::MISMATCH); }
+    let d = core::definition(&c, ty);
+    let count = core::member_count(&c, d);
+    let l = temporary(&mut c, &mut y, &b, &s, ty, first, limit);
+    mark(&mut y, &b, layout::BEGINS, l);
+    let mut list: Vec<u64> = vec_new();
+    let mut parts: Vec<u64> = vec_new();
+    let mut i: usize = 0;
+    while i < count
+        decreases count - i
+    {
+        push(&mut list, NONE);
+        push(&mut list, core::BY_VALUE);
+        push(&mut parts, NONE);
+        i += 1;
+    }
+    let mut made: usize = 0;
+    let mut p = next(&s, open);
+    while p < close
+        decreases close - p
+    {
+        let stop = argument_end(&b, &s, p, close);
+        let sign = next(&s, p);
+        let field = typing::field_index(&c, &b, &s, ty, p);
+        if field == NONE { return refuse(&mut b, p, scope::UNKNOWN); }
+        if parts[field] != NONE as u64 { return refuse(&mut b, p, scope::TWICE); }
+        if !at(&s, sign, b":") { return refuse(&mut b, sign, scope::SYNTAX); }
+        let init = next(&s, sign);
+        let part = core::field_type(&c, d, field);
+        if !field_value(&mut c, &mut y, &mut b, &s, init, stop, part, depth) { return 0; }
+        list[field * 2] = take(&mut c, &b, b.value) as u64;
+        let k = layout::add_loan(&mut y, NONE, NONE);
+        mark(&mut y, &b, layout::FILLS, k);
+        parts[field] = k as u64;
+        made += 1;
+        let mut step = stop;
+        if stop < close { step = next(&s, stop); }
+        if step <= p { return refuse(&mut b, p, scope::SYNTAX); }
+        p = step;
+    }
+    if made != count { return refuse(&mut b, first, scope::COUNT); }
+    let x = add(&mut c, &mut y, &mut b, &s, core::LET, first, limit);
+    core::set_dst(&mut c, x, l);
+    core::set_rvalue(&mut c, x, core::NEW_STRUCT);
+    pass_all(&mut c, &mut y, x, NONE, &list, &parts);
+    layout::set_form(&mut y, x, layout::LISTED);
+    b.value = l;
+    b.loose = 0;
+    return ty;
+}
+
+// The value of a field. The seed takes a vector only from vec_new or a
+// name, and lets any function call vec_new there.
+fn field_value(c: &mut Core, y: &mut Layout, b: &mut Scope, s: &[u8], init: usize, stop: usize, ty: usize, depth: usize) -> bool uses alloc {
+    if !at(&s, init, b"if") && items::literal_at(&s, init) >= stop && boundary(&s, init, stop) < stop { return refuse(&mut b, init, scope::SYNTAX) != 0; }
+    if core::shape(&c, ty) == core::VEC {
+        let open = next(&s, init);
+        if at(&s, init, b"vec_new") && at(&s, open, b"(") && next(&s, next(&s, open)) == stop {
+            let list: Vec<u64> = vec_new();
+            finish_call(&mut c, &mut y, &mut b, &s, core::VEC_NEW, ty, init, stop, &list, &list);
+            return true;
+        }
+        if open != stop || core::element(&c, ty) == core::BOOL { return refuse(&mut b, init, scope::OWNED) != 0; }
+    }
+    return given(&mut c, &mut y, &mut b, &s, init, stop, ty, depth);
 }
 
 fn unary(c: &mut Core, y: &mut Layout, b: &mut Scope, s: &[u8], op: usize, ty: usize, first: usize, limit: usize) -> usize uses alloc {
@@ -419,7 +650,7 @@ fn long(c: &mut Core, y: &mut Layout, b: &mut Scope, s: &[u8], l: usize, first: 
 
 // Bind the result of a conditional to the value just computed.
 pub fn join(c: &mut Core, y: &mut Layout, b: &mut Scope, s: &[u8], l: usize, first: usize, limit: usize) uses alloc {
-    let operand = copy(&mut c, b.value);
+    let operand = take(&mut c, &b, b.value);
     let x = bind(&mut c, &mut y, &mut b, &s, l, operand, first, limit);
     layout::set_form(&mut y, x, layout::JOIN);
 }
@@ -508,20 +739,27 @@ fn arithmetic(c: &mut Core, y: &mut Layout, b: &mut Scope, s: &[u8], first: usiz
 
 // Places.
 
-// Whether C reads an element of this type with a function that also checks
-// the index. It checks the others beforehand.
-fn checked_read(ty: usize) -> bool { return unsigned(ty); }
+// How C checks the index of the last element in a place, as a form of the
+// statement. A function reads the elements of vectors and most of the
+// others, and checks the index itself.
+fn check_form(c: &Core, place: usize, ty: usize, reads: bool) -> usize {
+    let e = core::element(&c, ty);
+    let part = core::shape(&c, ty) == core::ARRAY && core::step_count(&c, place) != 0;
+    if part { return if reads { layout::PLAIN } else { layout::STORES }; }
+    if reads && (core::shape(&c, ty) == core::VEC || unsigned(e)) { return layout::INSIDE; }
+    return layout::PLAIN;
+}
 
 // Check the operand in the local l as an index into the place p, and
 // return a new place for that element.
-fn element_at(c: &mut Core, y: &mut Layout, b: &mut Scope, s: &[u8], p: usize, l: usize, inside: bool, first: usize, limit: usize) -> usize uses alloc {
+pub fn element_at(c: &mut Core, y: &mut Layout, b: &mut Scope, s: &[u8], p: usize, l: usize, form: usize, first: usize, limit: usize) -> usize uses alloc {
     let operand = copy(&mut c, l);
     let t = named_like(&mut c, &mut y, &b, l);
     let x = add(&mut c, &mut y, &mut b, &s, core::BOUNDS, first, limit);
     core::set_dst(&mut c, x, t);
     core::set_lhs(&mut c, x, operand);
     core::set_place(&mut c, x, p);
-    if inside { layout::set_form(&mut y, x, layout::INSIDE); }
+    layout::set_form(&mut y, x, form);
     let q = again(&mut c, p);
     core::add_step(&mut c, core::INDEX, t, NONE);
     return q;
@@ -557,6 +795,7 @@ pub fn locate(c: &mut Core, y: &mut Layout, b: &mut Scope, s: &[u8], first: usiz
     if !ident(&s, first) { return refuse(&mut b, first, scope::SYNTAX); }
     let l = find_local(&b, &s, first);
     if l == NONE { return refuse(&mut b, first, scope::UNKNOWN); }
+    if scope::name_gone(&b, scope::find_name(&b, &s, first)) { return refuse(&mut b, first, scope::OWNED); }
     let mut ty = core::local_type(&c, b.owner, l);
     let mut place = core::add_place(&mut c, l);
     let mut p = next(&s, first);
@@ -571,7 +810,7 @@ pub fn locate(c: &mut Core, y: &mut Layout, b: &mut Scope, s: &[u8], first: usiz
                 b.part = p;
                 return ty;
             }
-            let i = typing::field_index(&c, &s, ty, q);
+            let i = typing::field_index(&c, &b, &s, ty, q);
             if i == NONE { return refuse(&mut b, q, scope::UNKNOWN); }
             place = again(&mut c, place);
             core::add_step(&mut c, core::FIELD, i, NONE);
@@ -590,9 +829,10 @@ pub fn locate(c: &mut Core, y: &mut Layout, b: &mut Scope, s: &[u8], first: usiz
             if sep != close { return refuse(&mut b, p, scope::SYNTAX); }
             if expr(&mut c, &mut y, &mut b, &s, q, close, core::USIZE, depth) == 0 { return 0; }
             let index = b.value;
+            let form = check_form(&c, place, ty, reads);
             ty = core::element(&c, ty);
-            let inside = reads && next(&s, close) == limit && checked_read(ty);
-            place = element_at(&mut c, &mut y, &mut b, &s, place, index, inside, first, next(&s, close));
+            if core::composite(ty) { return refuse(&mut b, p, scope::TYPE); }
+            place = element_at(&mut c, &mut y, &mut b, &s, place, index, form, first, next(&s, close));
             p = next(&s, close);
         } else { return refuse(&mut b, p, scope::SYNTAX); }
         if p <= prior { return refuse(&mut b, prior, scope::SYNTAX); }
@@ -679,11 +919,21 @@ pub fn writable(c: &Core, b: &Scope, place: usize) -> bool {
     return core::local_mutable(&c, b.owner, l) && !scope::counts(&b, l);
 }
 
+// The elements of a vector that the seed lends as a slice.
+fn sliced(e: usize) -> bool { return e == core::U8 || e == core::U64 || e == core::USIZE; }
+
 // Whether a reference to a value of type own can fill a parameter of type
 // ty. Elements of an array or vector can be lent as a slice.
 fn lends(c: &Core, own: usize, ty: usize) -> bool {
     if own == ty { return true; }
-    return core::shape(&c, ty) == core::SLICE && typing::indexed(&c, own) && core::element(&c, own) == core::element(&c, ty);
+    if core::shape(&c, ty) != core::SLICE || !typing::indexed(&c, own) || core::element(&c, own) != core::element(&c, ty) { return false; }
+    return core::shape(&c, own) != core::VEC || sliced(core::element(&c, own));
+}
+
+// Whether the seed lends a field of this type.
+fn lent_part(c: &Core, ty: usize) -> bool {
+    if !core::composite(ty) { return false; }
+    return core::shape(&c, ty) != core::ARRAY || core::element(&c, ty) != core::I64;
 }
 
 // Lend the place in the argument [p, stop) to a parameter of type ty.
@@ -704,9 +954,14 @@ fn lend(c: &mut Core, y: &mut Layout, b: &mut Scope, s: &[u8], ty: usize, mode: 
     let part = b.part;
     if !lends(&c, own, ty) { return refuse(&mut b, p, scope::MISMATCH) != 0; }
     if exclusive && !writable(&c, &b, place) { return refuse(&mut b, p, scope::FIXED) != 0; }
+    if core::step_count(&c, place) != 0 && !lent_part(&c, own) { return refuse(&mut b, p, scope::LOAN) != 0; }
     if part != stop {
         let close = shut(&b, &s, part);
         if !at(&s, part, b"[") || next(&s, close) != stop || core::shape(&c, ty) != core::SLICE { return refuse(&mut b, part, scope::LOAN) != 0; }
+        // The seed has no mutable range of the words in a field.
+        if exclusive && core::shape(&c, own) == core::VEC && core::step_count(&c, place) != 0 && core::element(&c, own) != core::U8 {
+            return refuse(&mut b, part, scope::LOAN) != 0;
+        }
         place = span_of(&mut c, &mut y, &mut b, &s, place, ty, part, close, p, stop, depth);
         if place == NONE { return false; }
     }
@@ -751,7 +1006,7 @@ fn argument(c: &mut Core, y: &mut Layout, b: &mut Scope, s: &[u8], ty: usize, mo
         return lend(&mut c, &mut y, &mut b, &s, ty, mode, p, stop, depth, &mut list, &mut parts);
     }
     // The seed takes a conditional as a whole argument or in parentheses.
-    if !at(&s, p, b"if") && boundary(&s, p, stop) < stop { return refuse(&mut b, p, scope::SYNTAX) != 0; }
+    if !at(&s, p, b"if") && items::literal_at(&s, p) >= stop && boundary(&s, p, stop) < stop { return refuse(&mut b, p, scope::SYNTAX) != 0; }
     if core::composite(ty) && !items::copied(&c, ty) { return refuse(&mut b, p, scope::OWNED) != 0; }
     if expr(&mut c, &mut y, &mut b, &s, p, stop, ty, depth) == 0 { return false; }
     let operand = copy(&mut c, b.value);
@@ -835,7 +1090,9 @@ fn vector_call(c: &mut Core, y: &mut Layout, b: &mut Scope, s: &[u8], f: usize, 
     if f == core::VEC_NEW {
         if next(&s, open) != close { return refuse(&mut b, open, scope::COUNT); }
         if want == 0 || core::shape(&c, want) != core::VEC { return refuse(&mut b, first, scope::ANNOTATE); }
-        if effects_of(&b, f, core::element(&c, want)) & !b.effects[b.owner] != 0 { return refuse(&mut b, first, scope::EFFECT); }
+        // The seed lets a let of a Vec<u64> do without the effect.
+        let free = core::element(&c, want) == core::U64 && at(&s, b.tokens[scope::token_at(&b, first) - 1] as usize, b"=");
+        if !free && effects_of(&b, f, core::element(&c, want)) & !b.effects[b.owner] != 0 { return refuse(&mut b, first, scope::EFFECT); }
         finish_call(&mut c, &mut y, &mut b, &s, f, want, first, limit, &list, &parts);
         return want;
     }
@@ -844,6 +1101,7 @@ fn vector_call(c: &mut Core, y: &mut Layout, b: &mut Scope, s: &[u8], f: usize, 
     let vector = typing::lent_vector(&mut c, &mut b, &s, p, p, DEEP);
     if vector == 0 { return refuse(&mut b, p, scope::LOAN); }
     let item = core::element(&c, vector);
+    if core::composite(item) || (f == core::VEC_EXTEND_FROM_SLICE && !sliced(item)) { return refuse(&mut b, p, scope::TYPE); }
     let sep = argument_end(&b, &s, p, close);
     let q = next(&s, sep);
     let stop = argument_end(&b, &s, q, close);
@@ -866,6 +1124,19 @@ fn vector_call(c: &mut Core, y: &mut Layout, b: &mut Scope, s: &[u8], f: usize, 
     return ret;
 }
 
+// Whether [p, stop) is one or more names of fields, each after a dot.
+fn field_path(s: &[u8], p: usize, stop: usize) -> bool {
+    let mut q = p;
+    while q < stop
+        decreases stop - q
+    {
+        let after = next(&s, next(&s, q));
+        if !at(&s, q, b".") || !ident(&s, next(&s, q)) || after <= q { return false; }
+        q = after;
+    }
+    return p < stop && q == stop;
+}
+
 // The type the seed gives to a conditional without an expected type.
 fn arm_type(c: &mut Core, b: &mut Scope, s: &[u8], p: usize, stop: usize) -> usize uses alloc {
     let after = next(&s, p);
@@ -880,6 +1151,9 @@ fn arm_type(c: &mut Core, b: &mut Scope, s: &[u8], p: usize, stop: usize) -> usi
         if l != NONE { return core::local_type(&c, b.owner, l); }
         let ty = literal_type(&s, p);
         if digit(ch(&s, p)) && ty != scope::OPEN { return ty; }
+    }
+    if l != NONE && field_path(&s, after, stop) {
+        return typing::place_type(&mut c, &mut b, &s, p, p, stop, DEEP);
     }
     let post = items::after_path(&s, p);
     if ident(&s, p) && at(&s, post, b"(") && next(&s, shut(&b, &s, post)) == stop {
@@ -910,7 +1184,7 @@ fn choice(c: &mut Core, y: &mut Layout, b: &mut Scope, s: &[u8], first: usize, l
     if ty == 0 { ty = arm_type(&mut c, &mut b, &s, next(&s, brace), close); }
     if ty == 0 && at(&s, other, b"{") { ty = arm_type(&mut c, &mut b, &s, no, last); }
     if ty == 0 { return refuse(&mut b, first, scope::SUFFIX); }
-    if ty == core::UNIT || small(ty) || core::composite(ty) { return refuse(&mut b, first, scope::OPERATOR); }
+    if ty == core::UNIT || small(ty) || core::shape(&c, ty) == core::ARRAY || !items::copied(&c, ty) { return refuse(&mut b, first, scope::OPERATOR); }
     if expr(&mut c, &mut y, &mut b, &s, cond, brace, core::BOOL, depth) == 0 { return 0; }
     let test = copy(&mut c, b.value);
     let l = temporary(&mut c, &mut y, &b, &s, ty, first, limit);
@@ -995,6 +1269,11 @@ pub fn declared_type(c: &mut Core, b: &mut Scope, s: &[u8], name: usize, init: u
     let mut own = natural(&mut c, &mut b, &s, init, init, stop, DEEP);
     if own == 0 { own = core::I32; }
     let seen = scan::infer(&b.table, &s, b.name, name, 128);
+    if at(&s, init, b"match") {
+        own = items::type_of(&mut c, &b, &s, seen);
+        if own == 0 { return refuse(&mut b, name, scope::ANNOTATE); }
+        return own;
+    }
     if seen == 0 || own == core::UNIT || seen != items::code(&c, own, core::VALUE) || inference(&b, &s, init, stop) > CHAIN {
         return refuse(&mut b, name, scope::ANNOTATE);
     }
@@ -1038,7 +1317,7 @@ pub fn declare(c: &mut Core, y: &mut Layout, b: &mut Scope, s: &[u8], p: usize, 
     let mut l = b.value;
     if fresh(&c, &b, l) { core::set_source(&mut c, b.owner, l, mutable, name, end(&s, name), shadow); }
     else {
-        let operand = copy(&mut c, l);
+        let operand = take(&mut c, &b, l);
         l = source_local(&mut c, &mut y, &b, &s, name, ty, mutable, shadow);
         let _ = bind(&mut c, &mut y, &mut b, &s, l, operand, p, next(&s, stop));
     }
@@ -1073,47 +1352,61 @@ pub fn shadows(c: &Core, b: &Scope, s: &[u8], name: usize) -> usize {
     return count;
 }
 
-// A let whose initializer [init, stop) makes an array.
+// A let whose initializer [init, stop) lists the elements of an array.
 pub fn array(c: &mut Core, y: &mut Layout, b: &mut Scope, s: &[u8], p: usize, name: usize, init: usize, stop: usize, ty: usize, mutable: bool, brace: usize) -> bool uses alloc {
+    let item = core::element(&c, ty);
+    let earlier = shadows(&c, &b, &s, name);
+    let l = source_local(&mut c, &mut y, &b, &s, name, ty, mutable, earlier);
+    // C writes these in place and copies the others from a list.
+    let mut plain = item == core::U8 || item == core::U16 || item == core::U32 || item == core::U64;
+    let start = next(&s, init);
+    let sep = boundary(&s, start, shut(&b, &s, init));
+    if at(&s, sep, b";") && next(&s, start) != sep { plain = false; }
+    if !plain { layout::set_name(&mut y.names, core::local_row(&c, b.owner, l), init, stop); }
+    if !elements(&mut c, &mut y, &mut b, &s, l, p, next(&s, stop), init, stop, ty, plain, DEEP) { return false; }
+    introduce(&mut b, &s, name, stop, l, brace);
+    return true;
+}
+
+// An array written as a list in any other place.
+fn list(c: &mut Core, y: &mut Layout, b: &mut Scope, s: &[u8], first: usize, limit: usize, want: usize, depth: usize) -> usize uses alloc {
+    if want == 0 || core::shape(&c, want) != core::ARRAY { return refuse(&mut b, first, scope::MISMATCH); }
+    let l = temporary(&mut c, &mut y, &b, &s, want, first, limit);
+    if !elements(&mut c, &mut y, &mut b, &s, l, first, limit, first, limit, want, false, depth) { return 0; }
+    b.value = l;
+    b.loose = 0;
+    return want;
+}
+
+// Bind the local l to the array [init, stop) of type ty, in a statement
+// with the span [p, end).
+fn elements(c: &mut Core, y: &mut Layout, b: &mut Scope, s: &[u8], l: usize, p: usize, end: usize, init: usize, stop: usize, ty: usize, plain: bool, depth: usize) -> bool uses alloc {
     let close = shut(&b, &s, init);
     if !at(&s, init, b"[") || next(&s, close) != stop { return refuse(&mut b, init, scope::SYNTAX) != 0; }
     let item = core::element(&c, ty);
     let count = core::array_length(&c, ty);
-    if count > 65535 { return refuse(&mut b, init, scope::RANGE) != 0; }
+    if count > 65535 || core::composite(item) { return refuse(&mut b, init, scope::RANGE) != 0; }
     let start = next(&s, init);
     let sep = boundary(&s, start, close);
-    let earlier = shadows(&c, &b, &s, name);
-    let plain = item == core::U8 || item == core::U16 || item == core::U32 || item == core::U64;
+    if !plain { mark(&mut y, &b, layout::BEGINS, l); }
     if at(&s, sep, b";") && start < sep {
         let size = next(&s, sep);
         let mut bound = next(&s, size) == close;
         if !bound && at(&s, next(&s, size), b"::") { bound = next(&s, next(&s, next(&s, size))) == close; }
         if !bound || typing::extent(&mut b, &s, size) != count { return refuse(&mut b, size, scope::RANGE) != 0; }
-        let l = source_local(&mut c, &mut y, &b, &s, name, ty, mutable, earlier);
-        let simple = plain && next(&s, start) == sep;
-        if !simple {
-            layout::set_name(&mut y.names, core::local_row(&c, b.owner, l), init, stop);
-            mark(&mut y, &b, layout::BEGINS, l);
-        }
-        if expr(&mut c, &mut y, &mut b, &s, start, sep, item, DEEP) == 0 { return false; }
+        if expr(&mut c, &mut y, &mut b, &s, start, sep, item, depth) == 0 { return false; }
         let literal = core::block_last(&c, b.block);
         let operand = copy(&mut c, b.value);
-        let x = add(&mut c, &mut y, &mut b, &s, core::LET, p, next(&s, stop));
+        let x = add(&mut c, &mut y, &mut b, &s, core::LET, p, end);
         core::set_dst(&mut c, x, l);
         core::set_value(&mut c, x, core::REPEAT, NONE, false, operand, NONE);
-        if !simple { layout::set_form(&mut y, x, layout::LISTED); }
+        if !plain { layout::set_form(&mut y, x, layout::LISTED); }
         else if digit(ch(&s, start)) {
             // C writes the number itself.
             layout::set_form(&mut y, literal, layout::SILENT);
             layout::set_result(&mut y, x, literal);
         }
-        introduce(&mut b, &s, name, stop, l, brace);
         return true;
-    }
-    let l = source_local(&mut c, &mut y, &b, &s, name, ty, mutable, earlier);
-    if !plain {
-        layout::set_name(&mut y.names, core::local_row(&c, b.owner, l), init, stop);
-        mark(&mut y, &b, layout::BEGINS, l);
     }
     let mut list: Vec<u64> = vec_new();
     let mut parts: Vec<u64> = vec_new();
@@ -1124,7 +1417,7 @@ pub fn array(c: &mut Core, y: &mut Layout, b: &mut Scope, s: &[u8], p: usize, na
     {
         let last = argument_end(&b, &s, q, close);
         if !at(&s, q, b"if") && boundary(&s, q, last) < last { return refuse(&mut b, q, scope::SYNTAX) != 0; }
-        if expr(&mut c, &mut y, &mut b, &s, q, last, item, DEEP) == 0 { return false; }
+        if expr(&mut c, &mut y, &mut b, &s, q, last, item, depth) == 0 { return false; }
         let operand = copy(&mut c, b.value);
         push(&mut list, operand);
         push(&mut list, core::BY_VALUE);
@@ -1141,11 +1434,10 @@ pub fn array(c: &mut Core, y: &mut Layout, b: &mut Scope, s: &[u8], p: usize, na
         q = step;
     }
     if made != count { return refuse(&mut b, init, scope::COUNT) != 0; }
-    let x = add(&mut c, &mut y, &mut b, &s, core::LET, p, next(&s, stop));
+    let x = add(&mut c, &mut y, &mut b, &s, core::LET, p, end);
     core::set_dst(&mut c, x, l);
     core::set_rvalue(&mut c, x, core::NEW_ARRAY);
     pass_all(&mut c, &mut y, x, NONE, &list, &parts);
     if !plain { layout::set_form(&mut y, x, layout::LISTED); }
-    introduce(&mut b, &s, name, stop, l, brace);
     return true;
 }

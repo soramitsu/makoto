@@ -1,0 +1,100 @@
+// Introduce the universal quantifiers and implications of a claim. The
+// identity of a quantifier becomes the arbitrary new variable. A premise can
+// hold a copy of the opened quantifier. The copy gets a new identity, so
+// nothing learned about the variable applies inside it.
+use np_goal::BIND;
+use np_goal::Goal;
+use np_goal::PLAIN;
+use np_goal::add_binder;
+use np_goal::fail;
+use np_goal::separate_identities;
+use np_map::Table;
+use np_map::get;
+use np_map::new_table;
+use np_map::set;
+use np_term::NO_SLOT;
+use np_term::cover;
+use np_term::is_op;
+use np_term::left;
+use np_term::right;
+use np_term::slot;
+use ob_term::FORALL;
+use ob_term::IMP;
+use ob_term::Terms;
+use ob_term::VAR;
+use ob_term::arg;
+use ob_term::count;
+use ob_term::kind;
+use ob_term::push;
+
+const MAX_INTRODUCTIONS: usize = 128;
+const MAX_BINDERS: usize = 4096;
+const MAX_HYPOTHESES: usize = 128;
+
+// Whether every variable is bound in the scope or inside the term.
+fn closed(a: u64, scope: &mut Table, t: &Terms) -> bool uses alloc {
+    let k = kind(&t,a);
+    if k == VAR { return get(&scope,arg(&t,a,0)) != 0; }
+    let n = count(&t,a);
+    let mut i = 0usize;
+    while slot(k,n,i) != NO_SLOT {
+        let at = slot(k,n,i);
+        i += 1;
+        let b = cover(&t,a,at);
+        if b == 0 { if !closed(arg(&t,a,at),&mut scope,&t) { return false; } continue; }
+        let outer = get(&scope,b);
+        set(&mut scope,b,1);
+        let ok = closed(arg(&t,a,at),&mut scope,&t);
+        set(&mut scope,b,outer);
+        if !ok { return false; }
+    }
+    true
+}
+
+fn loose(g: &mut Goal, t: &mut Terms) -> bool uses alloc { fail(&mut g,b"unbound variable in native proof goal",&mut t) }
+
+fn open_with(g: &mut Goal, most: usize, t: &mut Terms) -> bool uses alloc {
+    let before = g.binders.len();
+    let mut steps = 0usize;
+    let mut universal = false;
+    let mut claim = g.claim;
+    while kind(&t,claim) == FORALL || is_op(&t,claim,IMP) {
+        if kind(&t,claim) == FORALL { universal = true; claim = arg(&t,claim,2); } else { claim = right(&t,claim); }
+        if steps >= MAX_INTRODUCTIONS { return fail(&mut g,b"native proof limit: universal or implication introductions",&mut t); }
+        steps += 1;
+    }
+    if steps == 0 { return true; }
+    if before/BIND > MAX_BINDERS || g.hyps.len() > most { return fail(&mut g,b"native proof limit: binder declarations or hypotheses",&mut t); }
+    let mut scope = new_table();
+    if universal {
+        for i in 0usize..before/BIND {
+            if get(&scope,g.binders[BIND*i]) != 0 { return fail(&mut g,b"duplicate native proof binder",&mut t); }
+            set(&mut scope,g.binders[BIND*i],1);
+        }
+        for i in 0usize..g.hyps.len() { if !closed(g.hyps[i],&mut scope,&t) { return loose(&mut g,&mut t); } }
+    }
+    claim = g.claim;
+    for i in 0usize..steps {
+        if kind(&t,claim) == FORALL {
+            if g.binders.len()/BIND >= MAX_BINDERS { return fail(&mut g,b"native proof limit: binder declarations",&mut t); }
+            let b = arg(&t,claim,0);
+            if get(&scope,b) != 0 { return fail(&mut g,b"universal binder collides with an active native proof binder",&mut t); }
+            set(&mut scope,b,1);
+            add_binder(&mut g,b,arg(&t,claim,1),PLAIN);
+            claim = arg(&t,claim,2);
+            continue;
+        }
+        if g.hyps.len() >= most { return fail(&mut g,b"native proof limit: hypotheses after implication introduction",&mut t); }
+        let premise = left(&t,claim);
+        if universal && !closed(premise,&mut scope,&t) { return loose(&mut g,&mut t); }
+        push(&mut g.hyps,premise);
+        claim = right(&t,claim);
+    }
+    g.claim = claim;
+    if g.binders.len() > before { separate_identities(&mut g,&mut t); }
+    true
+}
+
+pub fn open(g: &mut Goal, t: &mut Terms) -> bool uses alloc { open_with(&mut g,MAX_HYPOTHESES,&mut t) }
+// A frame proof drops irrelevant premises later.
+pub fn open_frames(g: &mut Goal, t: &mut Terms) -> bool uses alloc { open_with(&mut g,4096,&mut t) }

@@ -79,6 +79,33 @@ fn keep(out: &mut Vec<usize>, state: &[usize]) uses alloc {
     for i in 0usize..WIDTH { vec_push(&mut out, state[i]); }
 }
 
+// Whether some marking of a set keeps exactly half of its outer edge halves.
+// Every contact pairs a kept half with a missing one, and in a periodic
+// tiling every half has a contact, so no other marking can have one.
+pub fn balanced(state: &[usize], n: usize) -> bool {
+    let mut weight = [0i64; 128];
+    for i in 0usize..12*n {
+        if state[i] == NOTHING { continue; }
+        weight[state[i]/2] += if state[i]%2 == 0 { 1i64 } else { 0i64-1 };
+    }
+    // Sums that some choice of sides reaches, shifted by 128.
+    let mut sums = [0usize; 257];
+    sums[128] = 1;
+    for g in 0usize..128 {
+        let size = if weight[g] < 0 { 0-weight[g] } else { weight[g] };
+        let w = size as usize;
+        if w == 0 { continue; }
+        let mut next = [0usize; 257];
+        for x in 0usize..257 {
+            if sums[x] == 0 { continue; }
+            next[x+w] = 1;
+            next[x-w] = 1;
+        }
+        for x in 0usize..257 { sums[x] = next[x]; }
+    }
+    sums[128] == 1
+}
+
 pub fn explore(t: &mut Sift, f: &mut marked::Field, given: &[usize]) uses alloc {
     if t.nodes >= t.budget { t.missed += 1; return; }
     t.nodes += 1;
@@ -113,7 +140,8 @@ pub fn explore(t: &mut Sift, f: &mut marked::Field, given: &[usize]) uses alloc 
     let mut tiles = false;
     let mut c = marked::cycles(&f, t.lattice);
     // Without a patch in hand, a few copies are enough to learn from.
-    let most = if settled || outcome == corona::REACHED || t.copies < FEW { t.copies } else { FEW };
+    let most = if !balanced(&state, n) { 0usize }
+               else if settled || outcome == corona::REACHED || t.copies < FEW { t.copies } else { FEW };
     for copies in 1usize..most+1 {
         if cycle::find(&mut c, copies) { tiles = true; break; }
     }

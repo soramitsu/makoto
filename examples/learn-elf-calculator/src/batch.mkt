@@ -141,6 +141,9 @@ pub const STRIDE: usize = 17;
 pub const SPAN: usize = 18;
 pub const BRIDGE: usize = 19;
 pub const FOREST: usize = 20;
+pub const ORBIT: usize = 21;
+pub const SCOUT: usize = 22;
+pub const PIVOT: usize = 23;
 
 fn process(data: &[u8], answer: &[u8], mode: usize, verify: bool, strategy: usize,
            out: &mut Vec<u8>) -> Option<usize> uses alloc {
@@ -173,7 +176,13 @@ fn process(data: &[u8], answer: &[u8], mode: usize, verify: bool, strategy: usiz
             // Keep the verified binary incumbent unless another setting
             // beats it. Only the exact missing-target bound can stop early.
             let mut cost = 0usize;
-            if strategy == BRIDGE || strategy == FOREST {
+            if strategy == PIVOT {
+                cost = forest::pivot(&start[0..p.n],&targets[0..p.m],p.limit,&mut raw)?;
+            } else if strategy == SCOUT {
+                cost = forest::compare(&start[0..p.n],&targets[0..p.m],p.limit,&mut raw)?;
+            } else if strategy == ORBIT {
+                cost = forest::orbit(&start[0..p.n],&targets[0..p.m],p.limit,&mut raw)?;
+            } else if strategy == BRIDGE || strategy == FOREST {
                 let budget = if strategy == BRIDGE { 1usize } else { 4usize };
                 cost = forest::solve(&start[0..p.n],&targets[0..p.m],p.limit,budget,&mut raw)?;
             } else if strategy == STRIDE || strategy == SPAN {
@@ -236,7 +245,7 @@ pub fn solve(data: &[u8], out: &mut Vec<u8>, mode: usize) -> Option<usize> uses 
 }
 
 pub fn generate(data: &[u8], out: &mut Vec<u8>, mode: usize, strategy: usize) -> Option<usize> uses alloc {
-    if strategy > FOREST { return None; }
+    if strategy > PIVOT { return None; }
     let total = process(&data,b"",mode,false,strategy,&mut out)?;
     let replayed = check(&data,&out,mode)?;
     if replayed != total { return None; }
@@ -248,6 +257,9 @@ pub fn generate(data: &[u8], out: &mut Vec<u8>, mode: usize, strategy: usize) ->
 pub fn budget(data: &[u8], out: &mut Vec<u8>, policy: usize) -> Option<usize> uses io, alloc {
     let mut puzzles = [0u64;1001];
     let mut layout = Layout { width: 2, order: [0u8;8] };
+    if policy > 14 { return None; }
+    let mut points: Vec<u64> = vec_new();
+    let mut savings: Vec<u64> = vec_new();
     let count = index(&data,true,EXAMPLES,&mut puzzles,&mut layout)?;
     if count == 0 || !add(&mut out,b"id,program\n") { return None; }
     let mut start = [0u64;48];
@@ -258,12 +270,16 @@ pub fn budget(data: &[u8], out: &mut Vec<u8>, policy: usize) -> Option<usize> us
         if puzzles[k] == 0 { continue; }
         let p = parse(&data,puzzles[k] as usize,&layout,&mut start,&mut targets)?;
         let mut trace = [0usize;28];
-        let cost = forest::assess(&start[0..p.n],&targets[0..p.m],p.limit,policy,k,&mut trace,&mut raw)?;
+        let cost = if policy >= 7 {
+            forest::refine(&start[0..p.n],&targets[0..p.m],p.limit,policy,k,&mut points,&mut savings,&mut trace,&mut raw)?
+        } else {
+            forest::assess(&start[0..p.n],&targets[0..p.m],p.limit,policy,k,&mut trace,&mut raw)?
+        };
         let text = wire::cell(&raw[0..4*cost])?;
         if !add(&mut out,&data[p.from..p.to]) || !add(&mut out,b",") ||
            !add(&mut out,&text) || !add(&mut out,b"\n") { return None; }
-        if policy == 6 {
-            for i in 0usize..trace[0] {
+        if policy >= 6 && trace[0] > 0 {
+            for i in 0usize..8 {
                 print_str("probe,"); print_uint(k as u64); print_str(","); print_uint((i+1) as u64);
                 for j in 0usize..3 { print_str(","); print_uint(trace[4+3*i+j] as u64); }
                 print_str("\n");
@@ -284,8 +300,8 @@ fn toy_round_trip_and_private_id_boundaries() uses alloc {
     let mut out: Vec<u8> = vec_new();
     assert solve(&data,&mut out,EXAMPLES) == Some(4usize);
     let mut alternative: Vec<u8> = vec_new();
-    assert generate(&data,&mut alternative,EXAMPLES,FOREST+1) == None;
-    for style in BRIDGE..FOREST+1 {
+    assert generate(&data,&mut alternative,EXAMPLES,PIVOT+1) == None;
+    for style in BRIDGE..PIVOT+1 {
         let mut tree_answer: Vec<u8> = vec_new();
         assert generate(&data,&mut tree_answer,EXAMPLES,style) == Some(4usize);
         assert check(&data,&tree_answer,EXAMPLES) == Some(4usize);

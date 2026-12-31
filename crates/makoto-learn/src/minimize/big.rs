@@ -21,7 +21,7 @@ mod solve;
 mod tests;
 mod wander;
 
-pub use pool::{minimize_pool, Candidates, IndexGuide};
+pub use pool::{Candidates, IndexGuide};
 
 use line::{Knot, Line};
 

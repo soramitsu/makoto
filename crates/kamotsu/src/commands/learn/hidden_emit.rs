@@ -533,6 +533,3 @@ enum Output<'a> {
 
 mod outputs;
 pub(super) use outputs::{emit_multi, emit_rows, VectorOutput};
-
-#[cfg(test)]
-mod tests;

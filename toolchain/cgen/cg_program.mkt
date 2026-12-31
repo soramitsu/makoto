@@ -31,9 +31,12 @@ use core_ids::FUNC_RET;
 use core_ids::FUNC_SPAN;
 use core_ids::HEAPOP_ENVLOOKUP;
 use core_ids::HEAPOP_VECENVCOPY;
+use core_ids::HOSTOP_ARG;
+use core_ids::HOSTOP_ENVGET;
 use core_ids::HOSTOP_WIPE;
 use core_ids::INTRINSIC_HEAP;
 use core_ids::INTRINSIC_HOST;
+use core_ids::INTRINSIC_SYNC;
 use core_ids::INTTY_U8;
 use core_ids::PARAMMODE_REF;
 use core_ids::PARAMMODE_REFMUT;
@@ -41,18 +44,22 @@ use core_ids::PROGRAM_ENTRY;
 use core_ids::PROGRAM_FILES;
 use core_ids::QNAME_MODULE;
 use core_ids::QNAME_NAME;
-use core_ids::STMTKIND_WHILE;
+use core_ids::SYNCOP_TASKPARK;
 use core_ids::TY_UNIT;
 
 // The [runtime] table of the manifest, compiled into the generated main.
 pub struct Runtime { pub workers: u64, pub stack: u64, pub handles: u64 }
 
-fn signature(p: &Image, u: &mut Unit, f: u64, name: u64, memos: usize, inline: bool, clears: bool) -> Option<u64> uses alloc {
+fn signature(p: &Image, u: &mut Unit, f: u64, name: u64, memos: usize, routed: bool, inline: bool, clears: bool) -> Option<u64> uses alloc {
     let answer = cg_abi::result_type(&p,&mut u,f)?;
     let mut list = cg_abi::parameters(&p,&mut u,f,false)?;
     for i in 0usize..memos {
         let memo = named(&mut u.t,b"mk_predicate_cache *cache",i as u64);
         list = if list == 0 { memo } else { f2(&mut u.t,b"#, #",list,memo) };
+    }
+    if routed {
+        let state = lit(&mut u.t,b"mk_pending_copy *pending");
+        list = if list == 0 { state } else { f2(&mut u.t,b"#, #",list,state) };
     }
     let params = if list == 0 { lit(&mut u.t,b"void") } else { list };
     // A function that clears registers keeps its own returns: it is never
@@ -230,21 +237,23 @@ fn known(p: &Image, u: &mut Unit) -> Option<()> uses alloc {
         text(&mut u,b"return mk_prefix;");
         end(&mut u);
     }
-    let r = cg_crc::recognize(&p,u.cur.f);
-    if !r.ok { return Some(()); }
+    let sum = 4*u.cur.index as usize;
+    if u.sums[sum] == 0 { return Some(()); }
     u.crc64 = true;
-    let data = num(&mut u.t,r.data);
-    let start = num(&mut u.t,r.start);
-    let stop = num(&mut u.t,r.end);
+    let data = num(&mut u.t,u.sums[sum+1]);
+    let start = num(&mut u.t,u.sums[sum+2]);
+    let stop = num(&mut u.t,u.sums[sum+3]);
     let none = f2(&mut u.t,b"if (v# >= v#) return UINT64_C(0);",start,stop);
     line(&mut u,none);
     let span = f4(&mut u.t,b"v#->data + v#, v# - v#",data,start,stop,start);
-    let fast = f3(&mut u.t,b"if (v# <= v#->len) return mk_crc64_xz(#);",stop,data,span);
+    let read = cg_text::either(&mut u.t,u.cur.route == cg_route::LOAN,b"mk_consume_copy(pending, ",b"mk_crc64_xz(");
+    let fast = f4(&mut u.t,b"if (v# <= v#->len) return ##);",stop,data,read,span);
     line(&mut u,fast);
+    if u.cur.route != cg_route::NONE { cg_route::drain(&mut u); }
     Some(())
 }
 
-fn function(p: &Image, u: &mut Unit, index: u64) -> Option<bool> uses alloc {
+fn function(p: &Image, u: &mut Unit, index: u64, route: &cg_route::Route) -> Option<bool> uses alloc {
     let f = cg_core::func(&p,index);
     let count = cg_core::local_count(&p,f);
     u.cur.f = f;
@@ -261,15 +270,19 @@ fn function(p: &Image, u: &mut Unit, index: u64) -> Option<bool> uses alloc {
     let services = u.profile_02 && cg_profile::func_02(&p,&mut u.ty,f);
     u.cur.plain = !services;
     let inline = u.release && get(&p,f,FUNC_CLEAR_REGISTERS) != 1
-        && (get(&p,f,FUNC_INLINE_ALWAYS) == 1 || cg_hints::is_inline(&u.hints,index));
-    u.cur.inferred = cg_hints::loop_site(&u.hints,index);
-    let name = named(&mut u.t,b"mk_fn",index);
+        && (get(&p,f,FUNC_INLINE_ALWAYS) == 1 || cg_memo::is_inline(&u.hints,index));
+    u.cur.inferred = cg_memo::loop_site(&u.hints,index);
+    u.cur.route = route.kind;
+    u.cur.route_dst = route.dst;
+    u.cur.route_src = route.src;
+    let routed = route.kind != cg_route::NONE;
+    let name = if routed { cg_route::name(&mut u,index,&route) } else { named(&mut u.t,b"mk_fn",index) };
     let clears = get(&p,f,FUNC_CLEAR_REGISTERS) == 1;
-    let head = signature(&p,&mut u,f,name,0,inline,clears)?;
+    let head = signature(&p,&mut u,f,name,0,routed,inline,clears)?;
     declare(&mut u,head);
     begin(&mut u,head);
     let memos = cg_memo::count(&u.reuse,index);
-    let projected = cg_hints::is_projected(&u.hints,index);
+    let projected = !routed && cg_memo::is_projected(&u.hints,index);
     if memos != 0 || projected {
         // The ordinary entry starts with empty memos. A caller that uses one
         // element of the result inlines the body.
@@ -283,13 +296,14 @@ fn function(p: &Image, u: &mut Unit, index: u64) -> Option<bool> uses alloc {
             list = if list == 0 { memo } else { f2(&mut u.t,b"#, #",list,memo) };
         }
         let inner = if projected { named(&mut u.t,b"mk_project_fn",index) } else { named(&mut u.t,b"mk_reuse_fn",index) };
-        let body_head = signature(&p,&mut u,f,inner,memos,inline || projected,false)?;
+        let body_head = signature(&p,&mut u,f,inner,memos,false,inline || projected,false)?;
         declare(&mut u,body_head);
         let forward = f2(&mut u.t,b"return #(#);",inner,list);
         line(&mut u,forward);
         end(&mut u);
         begin(&mut u,body_head);
     }
+    if routed { text(&mut u,b"(void)pending;"); }
     // A slice loan never rebinds its pointer or length. Its own descriptor
     // keeps a byte store from appearing to change them.
     for i in 0usize..cg_core::param_count(&p,f) {
@@ -308,7 +322,7 @@ fn function(p: &Image, u: &mut Unit, index: u64) -> Option<bool> uses alloc {
     }
     if !cg_core::has_body(&p,f) { bad(&mut u,b"missing function body"); return None; }
     let body = cg_core::body(&p,f);
-    if u.library && u.release && memos == 0 && !projected {
+    if u.library && u.release && memos == 0 && !projected && !routed {
         let exact = cg_exact::replace(&p,&mut u,services);
         if exact { end(&mut u); return Some(false); }
     }
@@ -376,17 +390,33 @@ fn returns_unit(p: &Image, u: &mut Unit, id: u64) -> bool uses alloc {
 
 // The entry of a program under the host runtime. It runs as the root task,
 // or directly without the thread effect.
-fn runtime_main(p: &Image, u: &mut Unit, threads: bool, r: &Runtime) -> Option<()> uses alloc {
+fn runtime_main(p: &Image, u: &mut Unit, threads: bool, environment: bool, r: &Runtime) -> Option<()> uses alloc {
     let id = entry_function(&p,&mut u)?;
+    let suite = u.cases.len() != 0;
+    if suite { text(&mut u,b"static size_t mk_selected_case;"); }
     begin_text(&mut u,b"static void mk_entry(void *ret)");
     inventory(&p,&mut u);
     let unit = returns_unit(&p,&mut u,id);
-    if unit {
+    if suite {
+        cg_suite::arms(&mut u,true);
+        text(&mut u,b"*(uint8_t *)ret = 0;");
+    } else if unit {
         one(&mut u,b"(void)mk_fn#();",id);
         text(&mut u,b"*(uint8_t *)ret = 0;");
     } else { one(&mut u,b"*(uint8_t *)ret = mk_fn#();",id); }
     end(&mut u);
     begin_text(&mut u,b"int main(int argc, char **argv)");
+    if suite {
+        // The test launcher starts with an empty environment except for the
+        // options of a sanitizer, which has read them before main. Only macOS
+        // runs suites with sanitizers.
+        if environment && !u.test_process && u.platform == cg_unit::MACOS {
+            text(&mut u,b"extern int unsetenv(const char *);");
+            text(&mut u,b"if (unsetenv(\"ASAN_OPTIONS\") || unsetenv(\"TSAN_OPTIONS\")) return 2;");
+        }
+        cg_suite::selection(&mut u);
+        cg_suite::selected(&mut u);
+    }
     text(&mut u,b"uint8_t status = 0;");
     one(&mut u,b"mk_rt_set_max_handles(UINT32_C(#));",r.handles);
     let start = cg_text::either(&mut u.t,threads,b"mk_rt_main",b"mk_rt_main_single");
@@ -402,12 +432,15 @@ fn runtime_main(p: &Image, u: &mut Unit, threads: bool, r: &Runtime) -> Option<(
 fn plain_main(p: &Image, u: &mut Unit, host: bool) -> Option<()> uses alloc {
     let id = entry_function(&p,&mut u)?;
     if u.owned_stdin { begin_text(&mut u,b"static int mk_run_with_stdin(void)"); }
-    else if host { begin_text(&mut u,b"int main(int argc, char **argv)"); }
+    else if host || u.cases.len() != 0 { begin_text(&mut u,b"int main(int argc, char **argv)"); }
     else { begin_text(&mut u,b"int main(void)"); }
     if host { text(&mut u,b"mk_os_init(argc, argv);"); }
     inventory(&p,&mut u);
     let unit = returns_unit(&p,&mut u,id);
-    if unit {
+    if u.cases.len() != 0 {
+        cg_suite::selection(&mut u);
+        cg_suite::arms(&mut u,false);
+    } else if unit {
         one(&mut u,b"(void)mk_fn#();",id);
         text(&mut u,b"return 0;");
     } else { one(&mut u,b"return (int)mk_fn#();",id); }
@@ -555,7 +588,6 @@ fn unit_text(p: &Image, u: &mut Unit, runtime: &Runtime, modules: &[u64], big: b
         let services = u.profile_02 && cg_profile::func_02(&p,&mut u.ty,cg_core::func(&p,i as u64));
         if !services { cg_const::bind_tables(&p,&mut u,i as u64); }
     }
-    if !u.profile_02 { copies(&p,&mut u)?; }
     // Host operations in the order of their ordinals.
     let mut wanted = [0u8;HOST_COUNT];
     let env_copy = uses_operation(&p,INTRINSIC_HEAP,HEAPOP_VECENVCOPY);
@@ -568,6 +600,17 @@ fn unit_text(p: &Image, u: &mut Unit, runtime: &Runtime, modules: &[u64], big: b
             put(&mut u.declarations,b"static int64_t mk_os_wipe(volatile uint8_t *data, uint64_t len) {\n    for (uint64_t i = 0; i < len; ++i) data[i] = 0;\n    return 0;\n}\n");
         } else { wanted[op as usize] = 1; host = true; }
     }
+    // A world matters only to a program that asks for something in it. Windows
+    // on ARM adds a variable even to an empty environment. That is no input
+    // of the interpreter, and neither is the harness index, so a suite there
+    // always reads tables.
+    let environment = env_copy || wanted[HOSTOP_ENVGET as usize] == 1;
+    let mut asks = env_copy || uses_operation(&p,INTRINSIC_SYNC,SYNCOP_TASKPARK);
+    for op in 0usize..HOST_COUNT { if wanted[op] == 1 && cg_suite::supplied(op as u64) { asks = true; } }
+    u.test_world = u.world_given && asks;
+    u.test_process = u.test_world
+        || (u.platform == cg_unit::WINDOWS && u.cases.len() != 0 && !u.release && (environment || wanted[HOSTOP_ARG as usize] == 1));
+    if u.test_process { put(&mut u.declarations,&u.world); }
     if env_copy { put(&mut u.declarations,b"extern int64_t mk_vec_env_copy(uint8_t *, uint64_t, uint64_t *);\n"); }
     if uses_operation(&p,INTRINSIC_HEAP,HEAPOP_ENVLOOKUP) { cg_files::add(&mut u.declarations,b"env_lookup.h"); }
     let threads = u.profile_02 && cg_profile::uses_thread(&p);
@@ -582,24 +625,38 @@ fn unit_text(p: &Image, u: &mut Unit, runtime: &Runtime, modules: &[u64], big: b
         u.reuse = cg_reuse::analyze(&p);
         if u.reuse.slots.len() != 0 { put(&mut u.declarations,b"typedef struct { uint8_t ready, value; } mk_predicate_cache;\n"); }
     }
+    if !u.profile_02 { cg_route::analyze(&p,&mut u); }
     if !u.profile_02 && u.release { u.hints = cg_hints::analyze(&p,&mut u.ty,&u.reuse); }
-    // Library callers and host operations may share stdin.
-    u.standalone = !u.library && !host && !hosted;
+    // Library callers, host operations and test harnesses may share stdin.
+    u.standalone = !u.library && !host && !hosted && u.cases.len() == 0;
     let mut grouped = false;
     for i in 0usize..cg_core::fn_count(&p) {
         if cg_core::intrinsic(&p,cg_core::func(&p,i as u64)) != 0 { continue; }
-        let shared = function(&p,&mut u,i as u64)?;
+        let ordinary = cg_route::Route { kind: cg_route::NONE, dst: 0, src: 0 };
+        let shared = function(&p,&mut u,i as u64,&ordinary)?;
         if shared { grouped = true; }
+    }
+    // Specialized bodies can request further ones.
+    let mut row = cg_route::next(&mut u);
+    while row != 0 {
+        let r = cg_route::wanted(&u,row);
+        let id = cg_route::wanted_function(&u,row);
+        let shared = function(&p,&mut u,id,&r)?;
+        if shared { grouped = true; }
+        row = cg_route::next(&mut u);
     }
     u.span = 0;
     if u.library {
         if host { unsupported(&mut u,b"native library using a process-initialized host runtime"); return None; }
         cg_abi::exports(&p,&mut u,&modules,big)?;
-    } else { if hosted { runtime_main(&p,&mut u,threads,&runtime)?; } else { plain_main(&p,&mut u,host)?; } }
+    } else { if hosted { runtime_main(&p,&mut u,threads,environment,&runtime)?; } else { plain_main(&p,&mut u,host)?; } }
 
     let mut fixed: Vec<u8> = vec_new();
     if u.utf8 { cg_files::add(&mut fixed,b"utf8.c"); put(&mut fixed,b"\n"); }
-    if u.crc64 { cg_files::add(&mut fixed,b"crc64.c"); }
+    if u.crc64 {
+        cg_files::add(&mut fixed,b"crc64.c");
+        if u.done.len() != 0 { cg_files::add(&mut fixed,b"copy_crc.c"); }
+    }
     if u.crc16 { cg_files::add(&mut fixed,b"crc16.c"); }
     if u.sha256 {
         cg_files::add(&mut fixed,b"sha256.c");
@@ -623,7 +680,7 @@ fn unit_text(p: &Image, u: &mut Unit, runtime: &Runtime, modules: &[u64], big: b
         if threads || u.library { put(&mut fixed,b"#define MK_BIG_SHARED 1\n"); }
         cg_files::add(&mut fixed,b"bigint.h");
     }
-    if u.layout.atomics { cg_files::add(&mut fixed,b"atomic_prelude"); }
+    if u.layout.atomics || u.test_process { cg_files::add(&mut fixed,b"atomic_prelude"); }
     for i in 0usize..cg_core::fn_count(&p) {
         let f = cg_core::func(&p,i as u64);
         if get(&p,f,FUNC_CLEAR_REGISTERS) == 1 && cg_core::has_body(&p,f) { cg_files::add(&mut fixed,b"clear_registers_guard"); break; }
@@ -664,38 +721,14 @@ fn unit_text(p: &Image, u: &mut Unit, runtime: &Runtime, modules: &[u64], big: b
     Some(())
 }
 
-// A checksum can finish a byte copy that another function starts. That pass
-// is not translated yet, so refuse a program that has both.
-fn copies(p: &Image, u: &mut Unit) -> Option<()> uses alloc {
-    let mut sums = false;
-    for i in 0usize..cg_core::fn_count(&p) {
-        let r = cg_crc::recognize(&p,cg_core::func(&p,i as u64));
-        if r.ok { sums = true; }
-    }
-    if !sums { return Some(()); }
-    for i in 0usize..cg_core::fn_count(&p) {
-        let f = cg_core::func(&p,i as u64);
-        if !cg_core::has_body(&p,f) { continue; }
-        u.cur.f = f;
-        cg_unit::zeros(&mut u.cur.tables,cg_core::local_count(&p,f));
-        let flat = cg_walk::flatten(&p,cg_core::body(&p,f));
-        for k in 0usize..flat.stmt.len() {
-            let s = flat.stmt[k];
-            if cg_core::kind(&p,s) != STMTKIND_WHILE { continue; }
-            let plan = cg_plan::analyze(&p,&mut u,s);
-            if plan.ok && plan.action == cg_plan::COPY && plan.dest[0] == INTTY_U8 {
-                u.span = cg_core::span(&p,s);
-                unsupported(&mut u,b"a byte copy in a program with a CRC-64 checksum");
-                return None;
-            }
-        }
-    }
-    Some(())
-}
-
 // Append the C text of a program. False leaves the failure in the unit.
 pub fn translate(p: &Image, u: &mut Unit, runtime: &Runtime, out: &mut Vec<u8>) -> bool uses alloc {
     if get(&p,p.root,PROGRAM_ENTRY) == 0 { unsupported(&mut u,b"library packages"); return false; }
+    if (u.cases.len() != 0 && u.release) || (u.world_given && u.cases.len() == 0) {
+        bad(&mut u,b"a test world requires a checked suite");
+        return false;
+    }
+    if !cg_suite::check(&p,&mut u) { return false; }
     let none = [0u64;1];
     match unit_text(&p,&mut u,&runtime,&none[0..0],false,&mut out) { Some(_) => true, None => false, }
 }

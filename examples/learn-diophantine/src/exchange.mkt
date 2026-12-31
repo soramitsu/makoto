@@ -1,0 +1,319 @@
+// A 19-pair proposal misses exactly two of an original six. Any
+// replacement giving at least twenty pairs meets five of the originals.
+// Multiple exchanges are tested by joining proposals on common triples.
+const LIMIT: usize = 32;
+
+pub fn read(params: &mut Vec<BigInt>, archive: &mut Vec<BigInt>) -> Option<usize> uses alloc,io {
+    let mut index=quartic::empty();
+    for group in 0usize..2 {
+        let n=if group==0 {934usize} else {1871usize};
+        let mut last=0BigInt;
+        let mut pair=0BigInt;
+        for i in 0usize..n {
+            let id=cascade::number(44)?;
+            let j=cascade::number(44)?;
+            let source=cascade::number(44)?;
+            let t=cascade::read(10)?;
+            if id!=(i+1) as BigInt || source<1 || source>972 || source<last { return None; }
+            if source==last && j<=pair { return None; }
+            if (group==0 && j!=0) || (group==1 && (j<1 || j>3)) { return None; }
+            last=source; pair=j;
+            let mut six: Vec<BigInt> = vec_new();
+            if !wedges::piezas(t,&mut six) || !quartic::record(&mut index,&mut archive,&six) { return None; }
+            arrivals::insert(&mut params,t);
+        }
+    }
+    if cascade::byte()!=256 || params.len()!=5610 { return None; }
+    Some(params.len()/2)
+}
+
+fn degree(six: &[BigInt], x: interpolate::Ratio) -> usize {
+    let mut k=0usize;
+    for i in 0usize..6 {
+        if sixths::edge(sixths::get(&six,i),x) { k+=1; }
+    }
+    k
+}
+
+fn direct(six: &[BigInt], cap: usize, data: &mut [usize], pool: &mut Vec<BigInt>, counts: &mut [usize]) uses alloc {
+    for omit in 0usize..6 {
+        let mut five: Vec<BigInt> = vec_new();
+        for j in 0usize..6 {
+            if j!=omit { arrivals::insert(&mut five,sixths::get(&six,j)); }
+        }
+        let mut hits: Vec<BigInt> = vec_new();
+        powers::bounded(&five,cap,&mut data,&mut hits,&mut counts[0..4]);
+        let dropped=sixths::get(&six,omit);
+        assert arrivals::same(&hits,dropped)==(triangles::height(dropped)<=cap as BigInt);
+        for j in 0usize..hits.len()/2 {
+            let x=sixths::get(&hits,j);
+            if arrivals::same(&six,x) { counts[4]+=1; continue; }
+            assert degree(&six,x)>=5;
+            arrivals::insert(&mut pool,x);
+            counts[5]+=1;
+        }
+    }
+}
+
+// The four matches of c come first, then c and the two misses.
+fn partition(six: &[BigInt], c: interpolate::Ratio, path: &mut Vec<BigInt>) uses alloc {
+    let mut misses: Vec<BigInt> = vec_new();
+    for i in 0usize..6 {
+        let x=sixths::get(&six,i);
+        if sixths::edge(x,c) { arrivals::insert(&mut path,x); }
+        else { arrivals::insert(&mut misses,x); }
+    }
+    assert path.len()==8 && misses.len()==4;
+    arrivals::insert(&mut path,c);
+    for i in 0usize..2 { arrivals::insert(&mut path,sixths::get(&misses,i)); }
+    assert path.len()==14;
+}
+
+// Try regular extensions on A+c and signed intersections using both
+// misses. The four anchors in A meet c and both misses separately.
+fn proposals(path: &[BigInt], prior: &[BigInt], vals: &mut Vec<BigInt>, tags: &mut [usize], counts: &mut [usize]) uses alloc {
+    let c=sixths::get(&path,4);
+    let u=sixths::get(&path,5);
+    let v=sixths::get(&path,6);
+    let zero=interpolate::Ratio { n:0,d:1 };
+    for route in 0usize..5 {
+        let mut temp: Vec<BigInt> = vec_new();
+        if route<3 { sixths::propose(&path[0..10],5-route,&mut temp); }
+        if route==3 {
+            wedges::interpolate_pair(&path[0..8],c,u,v,&path,&mut temp);
+            wedges::interpolate_pair(&path[0..8],c,u,zero,&path,&mut temp);
+            wedges::interpolate_pair(&path[0..8],c,v,zero,&path,&mut temp);
+        }
+        if route==4 {
+            for omit in 0usize..4 {
+                let mut tri: Vec<BigInt> = vec_new();
+                for j in 0usize..4 {
+                    if j!=omit { arrivals::insert(&mut tri,sixths::get(&path,j)); }
+                }
+                wedges::interpolate_pair(&tri,c,u,v,&path,&mut temp);
+            }
+        }
+        for i in 0usize..temp.len()/2 {
+            let x=sixths::get(&temp,i);
+            if arrivals::same(&prior,x) || arrivals::same(&path,x) || arrivals::same(&vals,x) { continue; }
+            tags[vals.len()/2]=if route<3 {5-route} else {7-route};
+            arrivals::insert(&mut vals,x);
+            counts[route]+=1;
+        }
+    }
+    // Two roots per subset of sizes 3,4,5, plus seven interpolations.
+    assert vals.len()/2<=60;
+}
+
+fn branch(six: &[BigInt], prior: &[BigInt], c: interpolate::Ratio, pool: &mut Vec<BigInt>, rng: &mut [u64], bench: &mut [usize], stats: &mut [usize]) uses alloc {
+    let mut path: Vec<BigInt> = vec_new();
+    partition(&six,c,&mut path);
+    let mut vals: Vec<BigInt> = vec_new();
+    let mut tags=[0usize;60];
+    proposals(&path,&prior,&mut vals,&mut tags,&mut stats[0..5]);
+    let mut labels=[0usize;120];
+    for i in 0usize..vals.len()/2 {
+        let x=sixths::get(&vals,i);
+        let mut a=0usize;
+        for j in 0usize..4 { if sixths::edge(x,sixths::get(&path,j)) { a+=1; } }
+        let mut total=a;
+        let mut common=a;
+        if sixths::edge(x,c) { common+=1; }
+        for j in 0usize..2 {
+            labels[60*j+i]=common;
+            if sixths::edge(x,sixths::get(&path,5+j)) {
+                labels[60*j+i]+=1; total+=1;
+            }
+        }
+        stats[5+total]+=1;
+        if total>=3 { arrivals::insert(&mut pool,x); }
+    }
+    for j in 0usize..2 {
+        let mut kept: Vec<BigInt> = vec_new();
+        for h in 0usize..5 { arrivals::insert(&mut kept,sixths::get(&path,h)); }
+        arrivals::insert(&mut kept,sixths::get(&path,5+j));
+        ratios::compare(&kept,&vals,&tags,&labels[60*j..60*j+60],&mut rng,&mut bench);
+    }
+}
+
+// Within the common neighbors of an original triple, find a complete
+// edge with two further common neighbors. Those last two give either
+// a four-clique or a four-clique minus one edge.
+fn join(id: usize, pool: &[BigInt], counts: &mut [usize], emit: bool) uses alloc,io {
+    let n=pool.len()/2;
+    let mut graph: Vec<usize> = vec_new();
+    let mut stats=[0usize;3];
+    arrivals::links(&pool,&mut graph,&mut stats);
+    counts[0]+=n; counts[1]+=stats[0]; counts[2]+=stats[2];
+    let mut sets: Vec<BigInt> = vec_new();
+    let mut index=quartic::empty();
+    for a in 2usize..6 {
+        for b in 1usize..a {
+            for c in 0usize..b {
+                let mut ids: Vec<usize> = vec_new();
+                assert vec_try_reserve(&mut ids,n);
+                for i in 0usize..n {
+                    if graph[n*a+i]+graph[n*b+i]+graph[n*c+i]==3 { vec_push(&mut ids,i); }
+                }
+                for i in 1usize..ids.len() {
+                    let x=ids[i];
+                    for j in 0usize..i {
+                        let y=ids[j];
+                        if graph[x*n+y]==0 { continue; }
+                        let mut linked: Vec<usize> = vec_new();
+                        assert vec_try_reserve(&mut linked,ids.len());
+                        for k in 0usize..ids.len() {
+                            let z=ids[k];
+                            if graph[x*n+z]+graph[y*n+z]!=2 { continue; }
+                            counts[3]+=1;
+                            for t in 0usize..linked.len() {
+                                let w=linked[t];
+                                let mut row: Vec<BigInt> = vec_new();
+                                arrivals::triple(&pool,a,b,c,&mut row);
+                                arrivals::insert(&mut row,sixths::get(&pool,x));
+                                arrivals::insert(&mut row,sixths::get(&pool,y));
+                                arrivals::insert(&mut row,sixths::get(&pool,z));
+                                let last=sixths::get(&pool,w);
+                                arrivals::insert(&mut row,last);
+                                assert row.len()==14;
+                                if !quartic::record(&mut index,&mut sets,&row) { continue; }
+                                let extra=graph[z*n+w];
+                                assert sixths::audit(&row[0..12],last)==20+extra;
+                                counts[4+extra]+=1;
+                                if emit { wedges::output(id,&row[0..12],last); }
+                            }
+                            vec_push(&mut linked,z);
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn study(params: &[BigInt], archive: &[BigInt]) uses alloc,io {
+    let mut used=[false;2805];
+    let mut direct_stats=[0usize;6];
+    let mut graph=[0usize;6];
+    let mut stats=[0usize;12];
+    let mut bench=[0usize;21];
+    let mut rng=[42u64];
+    let mut data=[0usize;45100];
+    let mut baseline=[0usize;3];
+    print_str("# case,rank,input_index,parameter,regular,nineteen,vertices,edges");println();
+    for h in 0usize..LIMIT {
+        let mut top=params.len()/2;
+        for i in 0usize..params.len()/2 {
+            if used[i] { continue; }
+            if top==params.len()/2 || params[2*i]<params[2*top] { top=i; }
+        }
+        used[top]=true;
+        let mut six: Vec<BigInt> = vec_new();
+        for j in 0usize..6 { arrivals::insert(&mut six,sixths::get(&archive,6*top+j)); }
+        assert sixths::audit(&six[0..10],sixths::get(&six,5))==15;
+        let mut pool: Vec<BigInt> = vec_new();
+        let mut prior: Vec<BigInt> = vec_new();
+        for j in 0usize..6 { arrivals::insert(&mut pool,sixths::get(&six,j)); }
+        for j in 3usize..6 { sixths::propose(&six,j,&mut prior); }
+        let mut centers: Vec<BigInt> = vec_new();
+        for j in 0usize..prior.len()/2 {
+            let x=sixths::get(&prior,j);
+            let k=degree(&six,x);
+            if k>=3 { arrivals::insert(&mut pool,x); }
+            if k==4 { arrivals::insert(&mut centers,x); }
+            if k>=5 { baseline[2]+=1; }
+        }
+        baseline[0]+=prior.len()/2;
+        baseline[1]+=centers.len()/2;
+        direct(&six,100000000,&mut data,&mut pool,&mut direct_stats);
+        for j in 0usize..centers.len()/2 {
+            branch(&six,&prior,sixths::get(&centers,j),&mut pool,&mut rng,&mut bench,&mut stats);
+        }
+        let edges=graph[2];
+        join(h+1,&pool,&mut graph,true);
+        print_str("case,");print_uint((h+1) as u64);print_str(",");print_uint((top+1) as u64);print_str(",");
+        sixths::show(sixths::get(&params,top));print_str(",");print_uint((prior.len()/2) as u64);
+        print_str(",");print_uint((centers.len()/2) as u64);print_str(",");print_uint((pool.len()/2) as u64);
+        print_str(",");print_uint((graph[2]-edges) as u64);println();
+    }
+    print_str("# baseline,regular,nineteen,twenty_plus");println();
+    print_str("baseline,");triangles::show(&baseline);
+    print_str("# direct,classes,probes,primitive,hits,restored,other");println();
+    print_str("direct,");triangles::show(&direct_stats);
+    print_str("# generated,p6,p5,p4,quartic,cubic,original_edges_0_to_6");println();
+    print_str("generated,");triangles::show(&stats);
+    print_str("# graph,vertices,pairs,edges,oriented_triangles,twenty,perfect");println();
+    print_str("graph,");triangles::show(&graph);
+    print_str("# rank,policy,pools,edges,at_least_18,at_least_19,at_least_20");println();
+    for i in 0usize..5 {
+        print_str("rank,");
+        if i==0 {print_str("learn,");}
+        if i==1 {print_str("shuffle,");}
+        if i==2 {print_str("height,");}
+        if i==3 {print_str("width,");}
+        if i==4 {print_str("square,");}
+        print_uint(bench[0] as u64);print_str(",");triangles::show(&bench[1+4*i..5+4*i]);
+    }
+}
+
+pub fn run() -> u8 uses io,alloc {
+    let mut params: Vec<BigInt> = vec_new();
+    let mut archive: Vec<BigInt> = vec_new();
+    match read(&mut params,&mut archive) {
+        Some(n)=>{ study(&params,&archive); 0 }
+        None=>{ eprint_bytes(b"invalid exchange rows\n"); 1 }
+    }
+}
+
+#[test]
+fn hidden_twenty_and_missing_vertex() uses alloc,io {
+    let mut row: Vec<BigInt> = vec_new();
+    triangles::reference(24,&mut row);
+    let mut full=[0usize;6];
+    join(1,&row,&mut full,false);
+    assert full[0]==7 && full[2]==20 && full[4]==1 && full[5]==0;
+    let mut reduced=[0usize;6];
+    join(1,&row[0..12],&mut reduced,false);
+    assert reduced[0]==6 && reduced[2]==15 && reduced[4]==0 && reduced[5]==0;
+    let mut hits: Vec<BigInt> = vec_new();
+    let mut stats=[0usize;6];
+    let mut data=[0usize;45100];
+    direct(&row[0..12],2000000,&mut data,&mut hits,&mut stats);
+    assert stats[4]==6 && stats[5]>=1;
+    assert arrivals::same(&hits,sixths::get(&row,6));
+    let y=sixths::get(&row,6);
+    assert degree(&row[0..12],y)==5 && sixths::audit(&row[0..12],y)==20;
+    let changed=interpolate::Ratio { n:y.n+1,d:y.d };
+    assert degree(&row[0..12],changed)<5 && !arrivals::same(&hits,changed);
+}
+
+#[test]
+fn exchange_partition_and_fresh_candidates() uses alloc {
+    let mut six: Vec<BigInt> = vec_new();
+    assert wedges::piezas(interpolate::Ratio { n:19,d:11 },&mut six);
+    let mut prior: Vec<BigInt> = vec_new();
+    for j in 3usize..6 { sixths::propose(&six,j,&mut prior); }
+    let mut checked=false;
+    for i in 0usize..prior.len()/2 {
+        let c=sixths::get(&prior,i);
+        if degree(&six,c)!=4 { continue; }
+        assert sixths::audit(&six,c)==19;
+        let mut path: Vec<BigInt> = vec_new();
+        partition(&six,c,&mut path);
+        assert sixths::audit(&path[0..8],c)==10;
+        assert sixths::audit(&path[0..10],sixths::get(&path,5))==14;
+        assert sixths::audit(&path[0..10],sixths::get(&path,6))==14;
+        let mut vals: Vec<BigInt> = vec_new();
+        let mut widths=[0usize;60];
+        let mut counts=[0usize;5];
+        proposals(&path,&prior,&mut vals,&mut widths,&mut counts);
+        assert vals.len()>=6 && counts[3]+counts[4]>0;
+        for j in 0usize..vals.len()/2 {
+            let x=sixths::get(&vals,j);
+            assert !arrivals::same(&prior,x) && !arrivals::same(&path,x);
+            assert sixths::audit(&six,x)==15+degree(&six,x);
+        }
+        checked=true;break;
+    }
+    assert checked;
+}

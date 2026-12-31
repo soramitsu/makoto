@@ -40,12 +40,20 @@ is attained. For vertices with at least seven core neighbors the
 six extremal constructions. These local results need no cut assumption.
 At order 19 the [side A reduction](NINETEEN-A.md) leaves critical
 subgraphs of orders 11,16 and 17 after deleting a prescribed nonedge.
-If deleting a vertex p incident to a prescribed nonedge leaves a
-[triangle-free complement](RAINBOW19.md), every missing edge of
-that prescribed set meets p. The other set must coincide or
-differ by p alone. In the [unequal case](UNEQUAL19.md), each set
-has exactly one missing edge, and all independent triples share
-the same two vertices.
+Under the seven cut hypotheses, A must have [at least four
+independent triples](FOUR-A.md), two sharing a pair. At least
+one triple [survives deletion of any one vertex](ALL19.md).
+The proof starts at a [prescribed missing edge](RAINBOW19.md),
+excludes [unequal sets](PAIRS19.md) and [six remaining forms](EQUAL19.md),
+then applies a [separate enumeration](all19/expected.txt) to
+arbitrary deletions. If every two triples meet, there must be
+[at least six](WINGS.md) without an independent four and
+[at least sixteen](MATCH-FIFTEEN.md) with one. The [four-clique
+argument](FOUR-K.md) and [bipartite check](four-k/main.mkt) first
+give fifteen. The [equality reduction](FIFTEEN-A.md) leads to two
+exclusions, one by hand and one by [enumeration](CYCLE15.md).
+The [draft for sixteen](SIXTEEN-NOTES.md) takes the next step.
+These proposed deductions need outside review.
 On side B, removal of any absent required vertex would have to
 leave [at least four independent triples](FOUR-TRIPLES.md), with
 [two sharing a pair](MORE-TRIPLES.md). This uses the [zero-triple enumeration](RUNS19.md)

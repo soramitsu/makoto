@@ -367,3 +367,23 @@ fn single_values_reuse_shared_fields_and_refuse_cycles() uses alloc {
     match shared_values() { Some(_) => {}, None => { assert false; }, }
     match cyclic_values() { Some(_) => {}, None => { assert false; }, }
 }
+
+// The decoder drops a payload table without fields, so only a program built
+// in memory can hold one. The front end must not leave it there.
+fn bare_payloads_body() -> Option<()> uses alloc {
+    let mut p = with_types(b"{\"Enum\":{\"name\":{\"module\":\"m\",\"name\":\"Light\"},\"span\":{\"file\":4294967295,\"hi\":0,\"lo\":0},\"variants\":[\"Red\",\"Green\"]}}")?;
+    let mut v = val_types::start(&p);
+    val_types::type_table(&p,&mut v);
+    assert val_diag::clean(&v);
+    let none: [u64; 2] = [0,0];
+    let table = image::list(&mut p,&none)?;
+    let def = image::payload(&p,core_types::type_def(&p,0));
+    image::set(&mut p,def,core_ids::ENUMDEF_PAYLOADS,table);
+    let mut w = val_types::start(&p);
+    val_types::type_table(&p,&mut w);
+    let text = val_diag::render(&p,&w);
+    assert std::bytes::equal(&text,b"error[E0901]: internal compiler error: ill-formed Core: enum m::Light: `payloads` must be empty when no variant has fields\n");
+    Some(())
+}
+#[test]
+fn bare_payloads() uses alloc { match bare_payloads_body() { Some(_) => {}, None => { assert false; }, } }

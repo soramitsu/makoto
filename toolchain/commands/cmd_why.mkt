@@ -1,0 +1,402 @@
+// `why PACKAGE [--all-paths]`: how a package is reached from the root, and
+// the declarations on the way.
+//
+// The number of paths can grow exponentially with the graph, so counts are
+// decimal texts and a long complete list is written while it is found.
+use cert_text::fill;
+use cert_text::put;
+use cert_value::Doc;
+use cert_value::NONE;
+use cert_value::find;
+use cert_value::first;
+use cert_value::next;
+use cmd_graph::Loaded;
+use cmd_graph::member;
+use cmd_report::Reporter;
+use std::byte_index::compare;
+
+const UNKNOWN: [u8; 5] = b"K0005";
+// How many paths are shown without --all-paths.
+const SAMPLE: usize = 4;
+// Longer complete lists are written one path at a time.
+const STREAM_ABOVE: usize = 128;
+
+// The sum of two decimal numbers.
+fn sum(a: &[u8], b: &[u8]) -> Vec<u8> uses alloc {
+    let mut back: Vec<u8> = vec_new();
+    let mut i = a.len();
+    let mut j = b.len();
+    let mut carry = 0u8;
+    while i > 0 || j > 0 || carry > 0 decreases i+j+carry as usize {
+        let mut digit = carry;
+        if i > 0 { i -= 1; digit += a[i]-48; }
+        if j > 0 { j -= 1; digit += b[j]-48; }
+        carry = digit/10;
+        cert_text::byte(&mut back,48+digit%10);
+    }
+    let mut out: Vec<u8> = vec_new();
+    let mut k = back.len();
+    while k > 0 decreases k { k -= 1; cert_text::byte(&mut out,back[k]); }
+    if out.len() == 0 { cert_text::byte(&mut out,48); }
+    out
+}
+
+// Compare a decimal number with another one.
+fn order(a: &[u8], b: &[u8]) -> i32 {
+    if a.len() != b.len() { return if a.len() < b.len() { -1i32 } else { 1i32 }; }
+    compare(&a,&b)
+}
+
+fn exceeds(count: &[u8], limit: usize) -> bool uses alloc {
+    let mut words: Vec<u8> = vec_new();
+    cert_text::number(&mut words,limit as u64);
+    order(&count,&words) > 0
+}
+
+// {name: how many paths lead from it to the target}.
+fn counts(t: &Loaded, target: &[u8], c: &mut Doc, table: usize) uses alloc {
+    let mut at = first(&t.g.d,t.g.order);
+    while at != NONE {
+        let name = cert_value::text(&t.g.d,at);
+        at = next(&t.g.d,at);
+        if compare(&name,&target) == 0 { cert_value::put_text(&mut c,table,&name,b"1"); continue; }
+        let mut total = cert_value::new();
+        let holder = cert_value::table(&mut total);
+        cert_value::put_text(&mut total,holder,b"n",b"0");
+        let mut e = first(&t.g.d,find(&t.g.d,src_graph::node(&t.g,&name),b"edges"));
+        while e != NONE {
+            let to = member(&t.g.d,e,b"package");
+            let known = find(&c,table,&to);
+            if known != NONE {
+                let more = cert_value::text(&c,known);
+                let so_far = member(&total,holder,b"n");
+                let made = sum(&so_far,&more);
+                let node = cert_value::string(&mut total,&made);
+                cert_value::set(&mut total,holder,b"n",node);
+            }
+            e = next(&t.g.d,e);
+        }
+        let words = member(&total,holder,b"n");
+        cert_value::put_text(&mut c,table,&name,&words);
+    }
+}
+
+fn leads(c: &Doc, table: usize, name: &[u8]) -> bool {
+    let n = find(&c,table,&name);
+    n != NONE && !cert_value::text_is(&c,n,b"0")
+}
+
+// A depth-first walk over all paths in the order of declarations. After
+// each step the first `size` packages of `path` are the next one.
+struct Walk { path: Vec<usize>, edges: Vec<usize>, depth: usize, size: usize, started: bool }
+
+fn set(cells: &mut [usize], at: usize, value: usize) { cells[at] = value; }
+
+fn enter(t: &Loaded, w: &mut Walk, n: usize) uses alloc {
+    let edge = first(&t.g.d,find(&t.g.d,n,b"edges"));
+    if w.depth < w.edges.len() { set(&mut w.edges,w.depth,edge); } else { cert_text::cell(&mut w.edges,edge); }
+    w.depth += 1;
+}
+
+fn place(w: &mut Walk, n: usize) uses alloc {
+    if w.depth < w.path.len() { set(&mut w.path,w.depth,n); } else { cert_text::cell(&mut w.path,n); }
+}
+
+fn walk() -> Walk uses alloc { Walk { path: vec_new(), edges: vec_new(), depth: 0, size: 0, started: false } }
+
+fn step(t: &Loaded, c: &Doc, table: usize, target: usize, w: &mut Walk) -> bool uses alloc {
+    if !w.started {
+        w.started = true;
+        let name = src_graph::root_name(&t.g);
+        let root = src_graph::node(&t.g,&name);
+        place(&mut w,root);
+        if root == target { w.size = 1; return true; }
+        enter(&t,&mut w,root);
+    }
+    while w.depth > 0 {
+        let e = w.edges[w.depth-1];
+        if e == NONE { w.depth -= 1; continue; }
+        set(&mut w.edges,w.depth-1,next(&t.g.d,e));
+        let to = member(&t.g.d,e,b"package");
+        if !leads(&c,table,&to) { continue; }
+        let n = src_graph::node(&t.g,&to);
+        place(&mut w,n);
+        if n == target { w.size = w.depth+1; return true; }
+        enter(&t,&mut w,n);
+    }
+    false
+}
+
+// Paths one after another, each after its length.
+struct Paths { cells: Vec<usize>, count: usize }
+
+fn keep(p: &mut Paths, path: &[usize]) uses alloc {
+    cert_text::cell(&mut p.cells,path.len());
+    for i in 0usize..path.len() { cert_text::cell(&mut p.cells,path[i]); }
+    p.count += 1;
+}
+
+fn holds(p: &Paths, path: &[usize]) -> bool {
+    let mut at = 0usize;
+    while at < p.cells.len() decreases p.cells.len()-at {
+        let size = p.cells[at];
+        let mut same = size == path.len();
+        let mut i = 0usize;
+        while i < path.len() && same decreases path.len()-i { same = p.cells[at+1+i] == path[i]; i += 1; }
+        if same { return true; }
+        at += size+1;
+    }
+    false
+}
+
+// A few paths that differ in the package before the target, shortest first,
+// and then others in the order of declarations.
+fn sample(t: &Loaded, c: &Doc, table: usize, target: usize, p: &mut Paths) uses alloc {
+    let name = src_graph::root_name(&t.g);
+    // Packages in the order they are met, each with the one before it.
+    let mut queue: Vec<usize> = vec_new();
+    cert_text::cell(&mut queue,src_graph::node(&t.g,&name));
+    cert_text::cell(&mut queue,NONE);
+    let mut at = 0usize;
+    while at < queue.len() decreases queue.len()-at {
+        let n = queue[at];
+        let me = at;
+        at += 2;
+        if n == target { continue; }
+        let mut e = first(&t.g.d,find(&t.g.d,n,b"edges"));
+        while e != NONE {
+            let to = member(&t.g.d,e,b"package");
+            e = next(&t.g.d,e);
+            let m = src_graph::node(&t.g,&to);
+            if m == target {
+                let mut back: Vec<usize> = vec_new();
+                cert_text::cell(&mut back,target);
+                let mut from = me;
+                while from != NONE { cert_text::cell(&mut back,queue[from]); from = queue[from+1]; }
+                let mut path: Vec<usize> = vec_new();
+                let mut i = back.len();
+                while i > 0 decreases i { i -= 1; cert_text::cell(&mut path,back[i]); }
+                keep(&mut p,&path);
+                if p.count == SAMPLE { return; }
+            } else if leads(&c,table,&to) {
+                let mut met = false;
+                let mut i = 0usize;
+                while i < queue.len() && !met decreases queue.len()-i { met = queue[i] == m; i += 2; }
+                if !met { cert_text::cell(&mut queue,m); cert_text::cell(&mut queue,me); }
+            }
+        }
+    }
+    let mut w = walk();
+    while p.count < SAMPLE {
+        let more = step(&t,&c,table,target,&mut w);
+        if !more { return; }
+        let size = w.size;
+        if !holds(&p,&w.path[0..size]) { keep(&mut p,&w.path[0..size]); }
+    }
+}
+
+// The path as text, with the replaced packages on it.
+fn put_path(out: &mut Vec<u8>, t: &Loaded, path: &[usize]) uses alloc {
+    put(&mut out,b"  ");
+    let mut marked: Vec<u8> = vec_new();
+    for i in 0usize..path.len() {
+        let name = member(&t.g.d,path[i],b"name");
+        if i > 0 { put(&mut out,b" \xe2\x86\x92 "); }
+        put(&mut out,&name);
+        if cmd_graph::is_replaced(&t,&name) {
+            if marked.len() > 0 { put(&mut marked,b", "); }
+            put(&mut marked,&name);
+        }
+    }
+    if marked.len() > 0 {
+        let words = fill(b"  [replaced: {}]",&marked,b"",b"");
+        put(&mut out,&words);
+    }
+    cert_text::byte(&mut out,10);
+}
+
+fn put_names(t: &Loaded, path: &[usize], d: &mut Doc) -> usize uses alloc {
+    let list = cert_value::array(&mut d);
+    for i in 0usize..path.len() {
+        let name = member(&t.g.d,path[i],b"name");
+        cert_value::push_text(&mut d,list,&name);
+    }
+    list
+}
+
+// Whether a kept path goes over this pair of packages.
+fn is_shown(p: &Paths, from: usize, to: usize) -> bool {
+    let mut at = 0usize;
+    while at < p.cells.len() decreases p.cells.len()-at {
+        let size = p.cells[at];
+        let mut i = 1usize;
+        while i < size decreases size-i {
+            if p.cells[at+i] == from && p.cells[at+i+1] == to { return true; }
+            i += 1;
+        }
+        at += size+1;
+    }
+    false
+}
+
+// The declarations to report, in order of the packages that make them.
+fn edges(t: &Loaded, c: &Doc, table: usize, target: usize, p: &Paths, whole: bool, d: &mut Doc, list: usize) uses alloc {
+    let mut known = cert_value::new();
+    let digests = cert_value::table(&mut known);
+    let all = cert_value::last_members(&t.g.d,t.g.nodes);
+    let mut i = 0usize;
+    while i < all.len() decreases all.len()-i {
+        let n = all[i];
+        i += 1;
+        let from = member(&t.g.d,n,b"name");
+        if n == target || !leads(&c,table,&from) { continue; }
+        let mut e = first(&t.g.d,find(&t.g.d,n,b"edges"));
+        while e != NONE {
+            let at = e;
+            e = next(&t.g.d,e);
+            let to = member(&t.g.d,at,b"package");
+            let m = src_graph::node(&t.g,&to);
+            if !leads(&c,table,&to) || !(whole || is_shown(&p,n,m)) { continue; }
+            if find(&known,digests,&to) == NONE {
+                let made = cmd_replace::source_digest(&t.g,m);
+                cert_value::put_text(&mut known,digests,&to,&made);
+            }
+            let source = member(&known,digests,&to);
+            let row = cmd_graph::edge(&t,n,at,&source,&mut d);
+            cert_value::push(&mut d,list,row);
+        }
+    }
+}
+
+// Write every path as it is found.
+fn stream(r: &Reporter, t: &Loaded, c: &Doc, table: usize, target: usize, root: &[u8], name: &[u8]) uses alloc,io {
+    let mut w = walk();
+    let mut more = step(&t,&c,table,target,&mut w);
+    while more {
+        let size = w.size;
+        if r.json {
+            let mut d = cert_value::new();
+            let top = cert_value::table(&mut d);
+            cert_value::put_text(&mut d,top,b"root",&root);
+            cert_value::put_text(&mut d,top,b"package",&name);
+            let path = put_names(&t,&w.path[0..size],&mut d);
+            cert_value::member(&mut d,top,b"path",path);
+            cmd_report::record(&r,b"why-path",&mut d,top);
+        } else {
+            let mut out: Vec<u8> = vec_new();
+            put_path(&mut out,&t,&w.path[0..size]);
+            cmd_report::text(&r,&out);
+        }
+        more = step(&t,&c,table,target,&mut w);
+    }
+}
+
+fn show(r: &Reporter, t: &Loaded, p: &Paths, name: &[u8], root: &[u8], source: &[u8], count: &[u8], cut: bool) uses alloc,io {
+    let target = src_graph::node(&t.g,&name);
+    let version = cmd_graph::version(&t,target);
+    let dir = member(&t.g.d,target,b"directory");
+    let mut out = fill(b"{} {}  {}\n",&name,&version,&dir);
+    let mut noun: Vec<u8> = vec_new();
+    put(&mut noun,b"path");
+    if count.len() != 1 || count[0] != 49 { put(&mut noun,b"s"); }
+    let head = fill(b"Source snapshot  {}\n{} {} from ",&source,&count,&noun);
+    put(&mut out,&head);
+    put(&mut out,&root);
+    cert_text::byte(&mut out,10);
+    let pin = if cmd_graph::is_replaced(&t,&name) { NONE } else { cmd_graph::pin(&t,&name) };
+    if pin != NONE {
+        let url = member(&t.d,pin,b"url");
+        let revision = member(&t.d,pin,b"revision");
+        let sha256 = member(&t.d,pin,b"sha256");
+        let git = fill(b"  git  {} at {}\n  tracked files  sha256:{}\n",&url,&revision,&sha256);
+        put(&mut out,&git);
+    }
+    let mut at = 0usize;
+    while at < p.cells.len() decreases p.cells.len()-at {
+        let size = p.cells[at];
+        put_path(&mut out,&t,&p.cells[at+1..at+1+size]);
+        at += size+1;
+    }
+    if cut {
+        put(&mut out,b"Showing ");
+        cert_text::number(&mut out,p.count as u64);
+        put(&mut out,b" paths. Use --all-paths for the complete list.\n");
+    }
+    cmd_report::text(&r,&out);
+}
+
+// Explain why the package is in the graph of `t`.
+pub fn run(r: &mut Reporter, t: &Loaded, name: &[u8], whole: bool) -> i32 uses alloc,io {
+    let root = src_graph::root_name(&t.g);
+    let target = src_graph::node(&t.g,&name);
+    if target == NONE {
+        let words = fill(b"package `{}` is absent from the dependency graph of `{}`",&name,&root,b"");
+        cmd_report::refuse(&mut r,&UNKNOWN,&words);
+        return 1;
+    }
+    let source = cmd_replace::source_digest(&t.g,target);
+    let mut c = cert_value::new();
+    let table = cert_value::table(&mut c);
+    counts(&t,&name,&mut c,table);
+    let count = member(&c,table,&root);
+    let long = whole && exceeds(&count,STREAM_ABOVE);
+    let mut p = Paths { cells: vec_new(), count: 0 };
+    if !whole { sample(&t,&c,table,target,&mut p); }
+    else if !long {
+        let mut w = walk();
+        let mut more = step(&t,&c,table,target,&mut w);
+        while more {
+            let size = w.size;
+            keep(&mut p,&w.path[0..size]);
+            more = step(&t,&c,table,target,&mut w);
+        }
+    }
+    let cut = !whole && exceeds(&count,p.count);
+    let mut d = cert_value::new();
+    let rows = cert_value::array(&mut d);
+    edges(&t,&c,table,target,&p,whole || r.json,&mut d,rows);
+    if r.json {
+        let top = cert_value::table(&mut d);
+        cert_value::put_text(&mut d,top,b"root",&root);
+        cert_value::put_text(&mut d,top,b"package",&name);
+        let version = cmd_graph::version(&t,target);
+        cert_value::put_text(&mut d,top,b"version",&version);
+        let dir = member(&t.g.d,target,b"directory");
+        cert_value::put_text(&mut d,top,b"directory",&dir);
+        cert_value::put_text(&mut d,top,b"source_digest",&source);
+        let changed = cmd_graph::is_replaced(&t,&name);
+        let pin = if changed { NONE } else { cmd_graph::pin(&t,&name) };
+        cmd_graph::put_pin(&t,pin,&mut d,top,b"pin");
+        cert_value::put_flag(&mut d,top,b"replaced",changed);
+        let list = cert_value::put_array(&mut d,top,b"replacements");
+        cmd_graph::replacements(&r,&t,&mut d,list);
+        // JSON integers are signed 64-bit here. A larger count is a text.
+        if order(&count,b"9223372036854775807") <= 0 {
+            let mut value = 0i64;
+            for i in 0usize..count.len() { value = value*10+(count[i]-48) as i64; }
+            cert_value::put_integer(&mut d,top,b"path_count",value);
+        } else { cert_value::put_text(&mut d,top,b"path_count",&count); }
+        let paths = cert_value::put_array(&mut d,top,b"paths");
+        let mut at = 0usize;
+        while at < p.cells.len() decreases p.cells.len()-at {
+            let size = p.cells[at];
+            let path = put_names(&t,&p.cells[at+1..at+1+size],&mut d);
+            cert_value::push(&mut d,paths,path);
+            at += size+1;
+        }
+        cert_value::put_flag(&mut d,top,b"truncated",cut);
+        cert_value::put_flag(&mut d,top,b"streamed",long);
+        cert_value::member(&mut d,top,b"edges",rows);
+        cmd_report::record(&r,b"why",&mut d,top);
+    } else { show(&r,&t,&p,&name,&root,&source,&count,cut); }
+    if long { stream(&r,&t,&c,table,target,&root,&name); }
+    if r.json { return 0; }
+    if cert_value::size(&d,rows) > 0 {
+        cmd_report::text(&r,b"\nDeclaring edges\n");
+        let mut row = first(&d,rows);
+        while row != NONE { cmd_graph::show_edge(&r,&d,row); row = next(&d,row); }
+    }
+    let none = cert_value::array(&mut d);
+    cmd_graph::replacements(&r,&t,&mut d,none);
+    0
+}

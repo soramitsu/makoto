@@ -1,0 +1,314 @@
+// The layouts, imports and symbols that a Windows release accepts.
+use rc_base::is;
+use rc_pe::ARM64;
+use rc_pe::PLAIN;
+use rc_pe::PROVIDER;
+use rc_pe::SERVICES;
+use rc_pe::X86_64;
+
+const OPTIONAL: usize = 88;
+const IMPORTS: usize = 1024;
+
+const LIBRARIES: [u8; 84] = b"KERNEL32.dll CreateThread\nntdll.dll NtOpenFile\nWS2_32.dll inet_pton\nWS2_32.dll send\n";
+
+fn zeros(size: usize) -> Vec<u8> uses alloc {
+    let mut out: Vec<u8> = vec_new();
+    for _i in 0usize..size { cert_text::byte(&mut out,0); }
+    out
+}
+
+fn set(image: &mut [u8], at: usize, value: u64, size: usize) {
+    let mut left = value;
+    for i in 0usize..size { image[at+i] = (left & 255) as u8; left = left >> 8; }
+}
+
+fn write(image: &mut [u8], at: usize, words: &[u8]) {
+    for i in 0usize..words.len() { image[at+i] = words[i]; }
+}
+
+fn section(b: &mut [u8], at: usize, start: u64, raw: u64, flags: u64) {
+    set(&mut b,at+8,128,4);
+    set(&mut b,at+12,start,4);
+    set(&mut b,at+16,512,4);
+    set(&mut b,at+20,raw,4);
+    set(&mut b,at+36,flags,4);
+}
+
+// A program with one section of code and one with an import of ExitProcess.
+fn image(machine: usize) -> Vec<u8> uses alloc {
+    let mut b = zeros(1536);
+    write(&mut b,0,b"MZ");
+    set(&mut b,60,64,4);
+    write(&mut b,64,b"PE");
+    set(&mut b,68,machine as u64,2);
+    set(&mut b,70,2,2);
+    set(&mut b,84,240,2);
+    set(&mut b,86,0x22,2);
+    set(&mut b,OPTIONAL,0x20b,2);
+    set(&mut b,OPTIONAL+16,0x1000,4);
+    set(&mut b,OPTIONAL+32,4096,4);
+    set(&mut b,OPTIONAL+36,512,4);
+    set(&mut b,OPTIONAL+56,12288,4);
+    set(&mut b,OPTIONAL+60,512,4);
+    set(&mut b,OPTIONAL+68,3,2);
+    set(&mut b,OPTIONAL+70,0x8160,2);
+    set(&mut b,OPTIONAL+108,16,4);
+    set(&mut b,OPTIONAL+120,0x2000,4);
+    set(&mut b,OPTIONAL+124,40,4);
+    set(&mut b,OPTIONAL+208,0x2040,4);
+    set(&mut b,OPTIONAL+212,16,4);
+    section(&mut b,328,0x1000,512,0x60000020);
+    section(&mut b,368,0x2000,1024,0x40000040);
+    set(&mut b,IMPORTS,0x2030,4);
+    set(&mut b,IMPORTS+12,0x2050,4);
+    set(&mut b,IMPORTS+16,0x2040,4);
+    set(&mut b,IMPORTS+0x30,0x2060,4);
+    set(&mut b,IMPORTS+0x40,0x2060,4);
+    write(&mut b,IMPORTS+0x50,b"KERNEL32.dll");
+    write(&mut b,IMPORTS+0x62,b"ExitProcess");
+    b
+}
+
+fn says(b: &[u8], machine: usize, kind: usize, expected: &[u8]) -> bool uses alloc {
+    let imports = rc_base::either(kind == PLAIN,b"",&LIBRARIES);
+    let words = rc_pe::program(&b,machine,kind,&imports);
+    is(&words,&expected)
+}
+
+fn good(b: &[u8], machine: usize, kind: usize) -> bool uses alloc { says(&b,machine,kind,b"") }
+
+#[test]
+fn the_load_configuration_belongs_to_the_provider() uses alloc {
+    for m in 0usize..2 {
+        let machine = if m == 0 { ARM64 } else { X86_64 };
+        let mut b = image(machine);
+        set(&mut b,368+8,512,4);
+        set(&mut b,OPTIONAL+192,0x2080,4);
+        set(&mut b,OPTIONAL+196,0x140,4);
+        set(&mut b,IMPORTS+0x80,0x140,4);
+        assert good(&b,machine,PROVIDER);
+        assert !good(&b,machine,SERVICES);
+        assert !good(&b,machine,PLAIN);
+        set(&mut b,IMPORTS+0x80,0x130,4);
+        assert !good(&b,machine,PROVIDER);
+        set(&mut b,IMPORTS+0x80,0x140,4);
+        set(&mut b,OPTIONAL+192,0x1000,4);
+        assert !good(&b,machine,PROVIDER);
+    }
+}
+
+#[test]
+fn the_loader_policy_holds_for_each_machine() uses alloc {
+    // A timestamp, an entry in data, writable code, overlapping sections, an
+    // unmapped and a different lookup table, another library and function.
+    let places = [72usize,104,364,380,1024,1088,1104,1122];
+    let values = [1u64,0x2000,0xe0000020,0x1000,0xffffffff,0x2062,0,0];
+    for m in 0usize..2 {
+        let machine = if m == 0 { ARM64 } else { X86_64 };
+        let clean = image(machine);
+        assert good(&clean,machine,PLAIN);
+        for end in 0usize..clean.len() { assert !good(&clean[0..end],machine,PLAIN); }
+        for k in 0usize..8 {
+            let mut b = image(machine);
+            set(&mut b,places[k],values[k],4);
+            assert !good(&b,machine,PLAIN);
+        }
+        let mut ordinal = image(machine);
+        set(&mut ordinal,IMPORTS+0x37,0x80,1);
+        set(&mut ordinal,IMPORTS+0x47,0x80,1);
+        assert says(&ordinal,machine,PLAIN,b"ordinal or invalid PE import");
+    }
+    let arm = image(ARM64);
+    assert !good(&arm,X86_64,PLAIN);
+}
+
+fn changed(at: usize, value: u64, expected: &[u8]) -> bool uses alloc {
+    let mut b = image(X86_64);
+    set(&mut b,at,value,4);
+    says(&b,X86_64,PLAIN,&expected)
+}
+
+#[test]
+fn imports_consume_the_whole_address_table() uses alloc {
+    let bound = b"bound, forwarded, or noncontiguous PE import descriptor";
+    assert changed(OPTIONAL+124,19,b"empty PE imports");
+    assert changed(IMPORTS+20,0x2030,b"invalid PE import descriptor terminator");
+    assert changed(IMPORTS+4,1,&bound);
+    assert changed(IMPORTS+8,1,&bound);
+    assert changed(IMPORTS+16,0x2048,&bound);
+    assert changed(OPTIONAL+212,24,b"unexpected entries in PE import address table");
+    // The bytes after the end of a section in memory do not end a table.
+    let mut b = image(X86_64);
+    set(&mut b,IMPORTS,0x2078,4);
+    set(&mut b,IMPORTS+0x78,0x2060,4);
+    assert says(&b,X86_64,PLAIN,b"unterminated PE import table");
+}
+
+#[test]
+fn directories_need_bytes_outside_code() uses alloc {
+    let mut none = image(ARM64);
+    set(&mut none,OPTIONAL+120,0,8);
+    set(&mut none,OPTIONAL+208,0,8);
+    assert good(&none,ARM64,PLAIN);
+    let mut code = image(ARM64);
+    set(&mut code,OPTIONAL+120,0x1000,4);
+    assert says(&code,ARM64,PLAIN,b"PE loader directory in executable section");
+    // Imports that load on first use are not supported.
+    let mut delay = image(ARM64);
+    set(&mut delay,OPTIONAL+216,0x2060,4);
+    set(&mut delay,OPTIONAL+220,32,4);
+    assert says(&delay,ARM64,PLAIN,b"unsupported PE data directory");
+    // A section without bytes in the file loads, but holds no imports.
+    let mut b = image(ARM64);
+    set(&mut b,70,3,2);
+    set(&mut b,OPTIONAL+56,0x4000,4);
+    write(&mut b,408,b".bss");
+    set(&mut b,416,512,4);
+    set(&mut b,420,0x3000,4);
+    set(&mut b,444,0xc0000080,4);
+    assert good(&b,ARM64,PLAIN);
+    set(&mut b,OPTIONAL+120,0x3004,4);
+    assert says(&b,ARM64,PLAIN,b"PE RVA refers to zero-fill");
+}
+
+#[test]
+fn memory_and_file_extents_are_separate() uses alloc {
+    let mut wrapped = image(ARM64);
+    set(&mut wrapped,368+12,0xfffff000,4);
+    set(&mut wrapped,368+8,0x2000,4);
+    assert says(&wrapped,ARM64,PLAIN,b"PE virtual section wraps");
+    let mut overlapping = image(ARM64);
+    set(&mut overlapping,368+20,512,4);
+    assert says(&overlapping,ARM64,PLAIN,b"overlapping or unaligned PE file sections");
+}
+
+// Another library or function than the one image() imports.
+fn imported(dll: &[u8], name: &[u8], kind: usize) -> Vec<u8> uses alloc {
+    let mut b = image(X86_64);
+    set(&mut b,IMPORTS+0x50,0,8);
+    set(&mut b,IMPORTS+0x58,0,8);
+    set(&mut b,IMPORTS+0x62,0,8);
+    set(&mut b,IMPORTS+0x6a,0,8);
+    write(&mut b,IMPORTS+0x50,&dll);
+    write(&mut b,IMPORTS+0x62,&name);
+    let imports = rc_base::either(kind == PLAIN,b"",&LIBRARIES);
+    rc_pe::program(&b,X86_64,kind,&imports)
+}
+
+#[test]
+fn each_kind_has_its_own_imports() uses alloc {
+    let refused = b"unsupported Windows DLL or imported symbol";
+    let a = imported(b"kernel32.DLL",b"CreateThread",SERVICES);
+    assert a.len() == 0;
+    let b = imported(b"KERNEL32.dll",b"CreateThread",PLAIN);
+    assert is(&b,&refused);
+    let c = imported(b"other.dll",b"CreateThread",SERVICES);
+    assert is(&c,&refused);
+    let d = imported(b"NTDLL.dll",b"NtOpenFile",SERVICES);
+    assert d.len() == 0;
+    let e = imported(b"KERNEL32.dll",b"NtOpenFile",SERVICES);
+    assert is(&e,&refused);
+    let f = imported(b"ntdll.dll",b"NtOpenFile",PLAIN);
+    assert is(&f,b"unsupported Windows DLL");
+    let g = imported(b"ws2_32.dll",b"inet_pton",PROVIDER);
+    assert g.len() == 0;
+    let h = imported(b"ws2_32.dll",b"inet_pto",PROVIDER);
+    assert is(&h,&refused);
+}
+
+// A compiled unit that imports fwrite.
+fn unit(machine: usize, size: usize) -> Vec<u8> uses alloc {
+    let mut b = zeros(size);
+    set(&mut b,0,machine as u64,2);
+    set(&mut b,2,1,2);
+    set(&mut b,8,60,4);
+    set(&mut b,12,1,4);
+    write(&mut b,20,b".text");
+    write(&mut b,60,b"fwrite");
+    set(&mut b,76,2,1);
+    set(&mut b,78,18,4);
+    b
+}
+
+fn unit_says(b: &[u8], machine: usize, kind: usize, expected: &[u8]) -> bool uses alloc {
+    let words = rc_pe::object(&b,machine,kind);
+    is(&words,&expected)
+}
+
+#[test]
+fn unit_symbols_and_directives_are_checked() uses alloc {
+    let outside = b"generated COFF object references an unsupported external symbol";
+    let directives = b"generated COFF object contains linker directives";
+    for m in 0usize..2 {
+        let machine = if m == 0 { ARM64 } else { X86_64 };
+        let mut b = unit(machine,96);
+        assert unit_says(&b,machine,PLAIN,b"");
+        write(&mut b,60,b"WinExec");
+        assert unit_says(&b,machine,PLAIN,&outside);
+        set(&mut b,60,0,8);
+        set(&mut b,64,4,4);
+        write(&mut b,82,b"__chkstk");
+        assert unit_says(&b,machine,PLAIN,b"");
+        write(&mut b,20,b".drectve");
+        assert unit_says(&b,machine,PLAIN,&directives);
+    }
+    let whole = unit(ARM64,96);
+    for end in 0usize..96 { assert !unit_says(&whole[0..end],ARM64,PLAIN,b""); }
+}
+
+#[test]
+fn long_section_names_cannot_hide_directives() uses alloc {
+    let mut b = unit(ARM64,96);
+    set(&mut b,20,0,8);
+    write(&mut b,20,b"/4");
+    write(&mut b,82,b".text$run");
+    assert unit_says(&b,ARM64,PLAIN,b"");
+    write(&mut b,82,b".drectve\0");
+    assert unit_says(&b,ARM64,PLAIN,b"generated COFF object contains linker directives");
+    write(&mut b,21,b"x");
+    assert unit_says(&b,ARM64,PLAIN,b"invalid COFF section name");
+}
+
+#[test]
+fn auxiliary_records_are_skipped() uses alloc {
+    let mut short = unit(X86_64,96);
+    set(&mut short,60,0,8);
+    write(&mut short,60,b".text");
+    set(&mut short,72,1,2);
+    set(&mut short,76,3,1);
+    set(&mut short,77,1,1);
+    assert unit_says(&short,X86_64,PLAIN,b"truncated COFF auxiliary symbol records");
+    let mut b = unit(X86_64,118);
+    set(&mut b,60,0,8);
+    write(&mut b,60,b".text");
+    set(&mut b,72,1,2);
+    set(&mut b,76,3,1);
+    set(&mut b,77,1,1);
+    set(&mut b,12,3,4);
+    set(&mut b,78,0,8);
+    write(&mut b,96,b"fwrite");
+    set(&mut b,112,2,1);
+    set(&mut b,114,4,4);
+    assert unit_says(&b,X86_64,PLAIN,b"");
+    write(&mut b,96,b"WinExec");
+    assert unit_says(&b,X86_64,PLAIN,b"generated COFF object references an unsupported external symbol");
+}
+
+fn named(name: &[u8], kind: usize) -> bool uses alloc {
+    let mut b = unit(X86_64,160);
+    set(&mut b,60,0,8);
+    set(&mut b,64,4,4);
+    set(&mut b,78,82,4);
+    write(&mut b,82,&name);
+    unit_says(&b,X86_64,kind,b"")
+}
+
+#[test]
+fn each_kind_has_its_own_symbols() uses alloc {
+    assert named(b"mk_os_open",SERVICES) && !named(b"mk_os_open",PLAIN);
+    assert named(b"mk_os_tls_client",PROVIDER) && !named(b"mk_os_tls_client",SERVICES);
+    assert named(b"mk_os_tls_server_no_client_auth",PROVIDER);
+    assert named(b"mk_os_bls_sign",PROVIDER) && !named(b"mk_os_bls_sign",SERVICES);
+    assert named(b"mk_win_fputs",PROVIDER) && !named(b"mk_win_system",PROVIDER);
+    assert !named(b"SSL_connect",PROVIDER) && !named(b"CreateThread",SERVICES);
+}

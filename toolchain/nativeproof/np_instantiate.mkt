@@ -1,0 +1,495 @@
+// Instances of universal premises over the integers. An instance keeps the
+// whole body with its range guard. Which instances are taken is a choice.
+// Each of them follows from its premise.
+use np_goal::BIND;
+use np_goal::Goal;
+use np_goal::fail;
+use np_goal::outer_of;
+use np_goal::outer_table;
+use np_map::Table;
+use np_map::contains;
+use np_map::get;
+use np_map::pop;
+use np_term::F_DECIDE;
+use np_term::F_GET;
+use np_term::F_TOBOOL;
+use np_term::F_UPDATE;
+use np_term::NO_SLOT;
+use np_term::applies;
+use np_term::choice;
+use np_term::head;
+use np_term::is_op;
+use np_term::is_var;
+use np_term::left;
+use np_term::operands;
+use np_term::right;
+use np_term::slot;
+use ob_term::AND;
+use ob_term::APP;
+use ob_term::BFALSE;
+use ob_term::BNOT;
+use ob_term::BTRUE;
+use ob_term::CONST;
+use ob_term::CTOR;
+use ob_term::EQ;
+use ob_term::FALSE;
+use ob_term::FORALL;
+use ob_term::GE;
+use ob_term::GT;
+use ob_term::IFF;
+use ob_term::IMP;
+use ob_term::INFIX;
+use ob_term::INT;
+use ob_term::INT_C;
+use ob_term::LE;
+use ob_term::LIST_C;
+use ob_term::LT;
+use ob_term::MOD;
+use ob_term::NAT;
+use ob_term::NE;
+use ob_term::NEG;
+use ob_term::NONE;
+use ob_term::NOT;
+use ob_term::PROJ;
+use ob_term::SPECFN;
+use ob_term::TRUE;
+use ob_term::Terms;
+use ob_term::UNIT;
+use ob_term::VAR;
+use ob_term::arg;
+use ob_term::count;
+use ob_term::imp;
+use ob_term::kind;
+use ob_term::mk;
+use ob_term::push;
+use ob_term::var;
+
+const MAX_CANDIDATES: usize = 8;
+const MAX_INSTANCES: usize = 16;
+const MAX_HYPS: usize = 128;
+const MAX_VISITS: usize = 4096;
+const MAX_DEPTH: usize = 128;
+
+const LIMIT: u64 = 1;
+const UNBOUND: u64 = 2;
+// Work that is left, and the reason of a failure.
+pub struct Work { left: usize, stopped: u64 }
+
+pub fn work_of(n: usize) -> Work { Work { left: n, stopped: 0 } }
+pub fn new_work() -> Work { work_of(MAX_VISITS) }
+pub fn work_left(w: &Work) -> usize { w.left }
+pub fn stopped(w: &Work) -> bool { w.stopped != 0 }
+
+fn visit(w: &mut Work, depth: usize) -> bool {
+    if w.left == 0 || depth > MAX_DEPTH { if w.stopped == 0 { w.stopped = LIMIT; } return false; }
+    w.left -= 1;
+    true
+}
+pub fn refuse(g: &mut Goal, w: &Work, t: &mut Terms) -> bool uses alloc {
+    if w.stopped == UNBOUND { return fail(&mut g,b"unbound variable in universal premise",&mut t); }
+    fail(&mut g,b"native proof limit: universal instantiation traversal",&mut t)
+}
+
+fn small_index(a: u64, integers: &Table, budget: usize, t: &Terms) -> usize {
+    if budget == 0 { return np_context::DEAD; }
+    let k = kind(&t,a);
+    if k == VAR { return if get(&integers,arg(&t,a,0)) != 0 { budget-1 } else { np_context::DEAD }; }
+    if k == INT { return if np_num::int_value(&t,a).good { budget-1 } else { np_context::DEAD }; }
+    if k == NEG { return small_index(arg(&t,a,0),&integers,budget-1,&t); }
+    if k != INFIX || arg(&t,a,0) > MOD { return np_context::DEAD; }
+    let rest = small_index(left(&t,a),&integers,budget-1,&t);
+    if rest == np_context::DEAD { return rest; }
+    small_index(right(&t,a),&integers,rest,&t)
+}
+// Whether a term is a small integer expression over the given variables.
+pub fn integer_index(a: u64, integers: &Table, t: &Terms) -> bool { small_index(a,&integers,32,&t) != np_context::DEAD }
+
+fn record(list: &mut Vec<u64>, a: u64) uses alloc {
+    if list.len() < MAX_CANDIDATES && !contains(&list,a) { push(&mut list,a); }
+}
+
+// Collect the read indices of a claim, and apart from them its other
+// integer atoms. Terms with a local scope are left alone.
+fn collect(a: u64, integers: &Table, at_index: bool, depth: usize, w: &mut Work, indices: &mut Vec<u64>, ordinary: &mut Vec<u64>, t: &Terms) -> bool uses alloc {
+    if !visit(&mut w,depth) { return false; }
+    if at_index && integer_index(a,&integers,&t) { record(&mut indices,a); return true; }
+    let k = kind(&t,a);
+    let mut atom = false;
+    if k == VAR { atom = get(&integers,arg(&t,a,0)) != 0; }
+    else if k == INT { atom = np_num::int_value(&t,a).good; }
+    if atom {
+        if at_index { record(&mut indices,a); } else { record(&mut ordinary,a); }
+        return true;
+    }
+    if k != NEG && k != NOT && k != BNOT && k != INFIX && k != APP { return true; }
+    let from = if k == INFIX || k == APP { 1usize } else { 0usize };
+    let f = head(&t,a);
+    let indexed = f == F_GET || f == F_UPDATE;
+    for i in from..count(&t,a) {
+        if !collect(arg(&t,a,i),&integers,at_index || (indexed && i == 2),depth+1,&mut w,&mut indices,&mut ordinary,&t) { return false; }
+    }
+    true
+}
+
+// At most two variables and their values.
+#[derive(Copy)]
+pub struct Values { pub first: u64, pub x: u64, pub second: u64, pub y: u64 }
+pub fn one(first: u64, x: u64) -> Values { Values { first: first, x: x, second: 0, y: 0 } }
+
+// Put the values in place of the variables of a template without binders.
+// Zero is no template, or a failure that `w` records.
+pub fn instance(a: u64, v: Values, outer: &Table, depth: usize, w: &mut Work, t: &mut Terms) -> u64 uses alloc {
+    if !visit(&mut w,depth) { return 0; }
+    let k = kind(&t,a);
+    if k == VAR {
+        let id = arg(&t,a,0);
+        if id == v.first { return v.x; }
+        if id == v.second { return v.y; }
+        if get(&outer,id) != 0 { return a; }
+        w.stopped = UNBOUND;
+        return 0;
+    }
+    if k == INT || k == NAT || k == TRUE || k == FALSE || k == BTRUE || k == BFALSE || k == CONST || k == SPECFN || k == CTOR || k == UNIT || k == NONE { return a; }
+    let all = choice(k) != NO_SLOT;
+    if k != INFIX && k != NOT && k != BNOT && k != NEG && k != APP && k != PROJ && !all { return 0; }
+    let mut xs = operands(&t,a);
+    let mut complete = true;
+    let mut i = 0usize;
+    while slot(k,xs.len(),i) != NO_SLOT {
+        let at = slot(k,xs.len(),i);
+        let x = instance(xs[at],v,&outer,depth+1,&mut w,&mut t);
+        // The three parts of a conditional are all visited.
+        if x == 0 { if w.stopped != 0 || !all { return 0; } complete = false; } else { xs[at] = x; }
+        i += 1;
+    }
+    if !complete { return 0; }
+    mk(k,&xs,&mut t)
+}
+
+fn is_read(a: u64, t: &Terms) -> bool { applies(&t,a,2) == F_GET }
+// The end of a chain of implications, or zero if it is too long.
+pub fn consequent(a: u64, t: &Terms) -> u64 {
+    let mut x = a;
+    for i in 0usize..MAX_DEPTH {
+        if !is_op(&t,x,IMP) { return x; }
+        x = right(&t,x);
+    }
+    0
+}
+// Whether a formula compares two reads.
+fn relates_reads(a: u64, t: &Terms) -> bool {
+    let c = consequent(a,&t);
+    if c == 0 { return false; }
+    is_op(&t,c,EQ) && is_read(left(&t,c),&t) && is_read(right(&t,c),&t)
+}
+
+// The read of a bound, and whether the bound is an upper one.
+#[derive(Copy)]
+struct Bound { read: u64, upper: bool }
+fn read_bound(a: u64, t: &Terms) -> Bound {
+    let none = Bound { read: 0, upper: false };
+    if a == 0 { return none; }
+    if kind(&t,a) != INFIX { return none; }
+    let op = arg(&t,a,0);
+    if op != LE && op != LT && op != GE && op != GT { return none; }
+    let upper = op == LE || op == LT;
+    if is_read(left(&t,a),&t) { return Bound { read: left(&t,a), upper: upper }; }
+    if is_read(right(&t,a),&t) { return Bound { read: right(&t,a), upper: !upper }; }
+    none
+}
+
+fn observed_indices(a: u64, sequence: u64, integers: &Table, found: &mut Vec<u64>, depth: usize, w: &mut Work, t: &Terms) -> bool uses alloc {
+    if !visit(&mut w,depth) { return false; }
+    if found.len() == MAX_CANDIDATES || kind(&t,a) != INFIX { return true; }
+    let op = arg(&t,a,0);
+    if op == AND {
+        if !observed_indices(left(&t,a),sequence,&integers,&mut found,depth+1,&mut w,&t) { return false; }
+        return observed_indices(right(&t,a),sequence,&integers,&mut found,depth+1,&mut w,&t);
+    }
+    if op < EQ || op > GE { return true; }
+    for i in 1usize..3 {
+        let x = arg(&t,a,i);
+        if !is_read(x,&t) { continue; }
+        if arg(&t,x,1) == sequence && integer_index(arg(&t,x,2),&integers,&t) { record(&mut found,arg(&t,x,2)); }
+    }
+    true
+}
+
+// A premise (forall i, A i -> forall j, B i j) at two outer integer terms.
+// The guards before the second variable stay. B ends in an order between the
+// reads of one sequence at i and at j. Zero is no such premise, or a failure.
+fn ordered_instance(body: u64, first: u64, sequence: u64, x: u64, y: u64, outer: &Table, w: &mut Work, clash: &mut Vec<u64>, t: &mut Terms) -> u64 uses alloc {
+    let mut tail = body;
+    let mut guards: Vec<u64> = vec_new();
+    while is_op(&t,tail,IMP) {
+        if !visit(&mut w,guards.len()) { return 0; }
+        push(&mut guards,left(&t,tail));
+        tail = right(&t,tail);
+    }
+    if kind(&t,tail) != FORALL { return 0; }
+    if kind(&t,arg(&t,tail,1)) != INT_C { return 0; }
+    let second = arg(&t,tail,0);
+    let predicate = arg(&t,tail,2);
+    if first == second || get(&outer,first) != 0 || get(&outer,second) != 0 { push(&mut clash,1); return 0; }
+    let c = consequent(predicate,&t);
+    if c == 0 { return 0; }
+    if !is_op(&t,c,LE) && !is_op(&t,c,LT) { return 0; }
+    let l = left(&t,c);
+    let r = right(&t,c);
+    if !is_read(l,&t) || !is_read(r,&t) { return 0; }
+    if arg(&t,l,1) != sequence || !is_var(&t,arg(&t,l,2),first) || arg(&t,r,1) != sequence || !is_var(&t,arg(&t,r,2),second) { return 0; }
+    let v = Values { first: first, x: x, second: second, y: y };
+    let mut out = instance(predicate,v,&outer,0,&mut w,&mut t);
+    if out == 0 { return 0; }
+    while guards.len() > 0 {
+        let guard = pop(&mut guards);
+        let changed = instance(guard,one(first,x),&outer,0,&mut w,&mut t);
+        if changed == 0 { return 0; }
+        let body_so_far = out;
+        out = imp(changed,body_so_far,&mut t);
+    }
+    out
+}
+
+fn is_universal(h: u64, t: &Terms) -> bool { kind(&t,h) == FORALL && kind(&t,arg(&t,h,1)) == INT_C }
+fn has_integer(g: &Goal, id: u64, t: &Terms) -> bool {
+    for i in 0usize..g.binders.len()/BIND { if g.binders[BIND*i] == id && kind(&t,g.binders[BIND*i+1]) == INT_C { return true; } }
+    false
+}
+
+// Take the pointwise equalities of lists at an index where they may differ.
+pub fn at_list_differences(g: &mut Goal, indices: &[u64], t: &mut Terms) -> bool uses alloc {
+    let n = g.hyps.len();
+    if indices.len() == 0 || n >= MAX_HYPS { return true; }
+    let outer = outer_table(&g);
+    let mut w = new_work();
+    let most = if MAX_HYPS-n < MAX_INSTANCES { MAX_HYPS-n } else { MAX_INSTANCES };
+    let mut taken = 0usize;
+    for i in 0usize..indices.len() {
+        if i == MAX_CANDIDATES || taken >= most { break; }
+        if !has_integer(&g,indices[i],&t) { return fail(&mut g,b"invalid sequence difference index",&mut t); }
+        let x = var(indices[i],&mut t);
+        for j in 0usize..n {
+            let h = g.hyps[j];
+            if !is_universal(h,&t) { continue; }
+            let b = arg(&t,h,0);
+            let body = arg(&t,h,2);
+            if !relates_reads(body,&t) || get(&outer,b) != 0 { continue; }
+            let a = instance(body,one(b,x),&outer,0,&mut w,&mut t);
+            if w.stopped != 0 { return refuse(&mut g,&w,&mut t); }
+            if a == 0 { continue; }
+            push(&mut g.hyps,a);
+            taken += 1;
+            if taken >= most { break; }
+        }
+    }
+    true
+}
+
+pub fn extend(g: &mut Goal, t: &mut Terms) -> bool uses alloc {
+    let n = g.hyps.len();
+    if g.binders.len()/BIND > 4096 || n > MAX_HYPS { return fail(&mut g,b"native proof limit: universal instantiation context",&mut t); }
+    let mut any = false;
+    let mut pointwise = false;
+    for i in 0usize..n {
+        let h = g.hyps[i];
+        if !is_universal(h,&t) { continue; }
+        any = true;
+        if relates_reads(arg(&t,h,2),&t) { pointwise = true; }
+    }
+    if !any { return true; }
+    let outer = outer_table(&g);
+    if np_goal::repeats_binder(&g) { return fail(&mut g,b"duplicate outer binder in universal instantiation",&mut t); }
+    let integers = outer_of(&g,&t,INT_C);
+    let mut indices: Vec<u64> = vec_new();
+    let mut ordinary: Vec<u64> = vec_new();
+    let mut w = new_work();
+    let ok = collect(g.claim,&integers,false,0,&mut w,&mut indices,&mut ordinary,&t);
+    if !ok { return refuse(&mut g,&w,&mut t); }
+    // An instance at every bound as well would add a guarded disjunction
+    // for each of them.
+    let candidates = if indices.len() == 0 { ordinary.len() } else { indices.len() };
+    let frame = pointwise && relates_reads(g.claim,&t);
+    let most = if MAX_HYPS-n < MAX_INSTANCES { MAX_HYPS-n } else { MAX_INSTANCES };
+    // New premises go to the end of the list of premises. The rules read the
+    // first n of them only.
+    for i in 0usize..candidates {
+        let x = if indices.len() == 0 { ordinary[i] } else { indices[i] };
+        for j in 0usize..n {
+            if g.hyps.len()-n == most { break; }
+            let h = g.hyps[j];
+            if !is_universal(h,&t) { continue; }
+            let b = arg(&t,h,0);
+            let body = arg(&t,h,2);
+            if frame && !relates_reads(body,&t) { continue; }
+            if get(&outer,b) != 0 { return fail(&mut g,b"universal premise binder collides with an outer binder",&mut t); }
+            let a = instance(body,one(b,x),&outer,0,&mut w,&mut t);
+            if w.stopped != 0 { return refuse(&mut g,&w,&mut t); }
+            if a != 0 && !contains(&g.hyps,a) { push(&mut g.hyps,a); }
+        }
+    }
+    let bound = read_bound(g.claim,&t);
+    if bound.read == 0 { return true; }
+    let sequence = arg(&t,bound.read,1);
+    let index = arg(&t,bound.read,2);
+    if kind(&t,sequence) != VAR || !integer_index(index,&integers,&t) { return true; }
+    let mut integer_list = false;
+    for i in 0usize..g.binders.len()/BIND {
+        let of = g.binders[BIND*i+1];
+        if g.binders[BIND*i] != arg(&t,sequence,0) || kind(&t,of) != LIST_C { continue; }
+        if kind(&t,arg(&t,of,0)) == INT_C { integer_list = true; }
+    }
+    if !integer_list { return true; }
+    let mut found: Vec<u64> = vec_new();
+    for j in 0usize..n {
+        if !observed_indices(g.hyps[j],sequence,&integers,&mut found,0,&mut w,&t) { return refuse(&mut g,&w,&mut t); }
+    }
+    let mut clash: Vec<u64> = vec_new();
+    for i in 0usize..found.len() {
+        let other = found[i];
+        if other == index { continue; }
+        let x = if bound.upper { index } else { other };
+        let y = if bound.upper { other } else { index };
+        for j in 0usize..n {
+            if g.hyps.len()-n >= most { break; }
+            let h = g.hyps[j];
+            if !is_universal(h,&t) { continue; }
+            let b = arg(&t,h,0);
+            let body = arg(&t,h,2);
+            let a = ordered_instance(body,b,sequence,x,y,&outer,&mut w,&mut clash,&mut t);
+            if clash.len() > 0 { return fail(&mut g,b"universal premise binder collides with an active binder",&mut t); }
+            if w.stopped != 0 { return refuse(&mut g,&w,&mut t); }
+            if a != 0 && !contains(&g.hyps,a) { push(&mut g.hyps,a); }
+        }
+    }
+    true
+}
+
+fn later(list: &[u64], from: usize, a: u64) -> bool {
+    for i in from..list.len() { if list[i] == a { return true; } }
+    false
+}
+
+// Take a universal over the elements of a list, which an implication has
+// opened, at the reads of that list in the branch conditions. Answer 0 for a
+// failure, 1 for no new premise and 2 otherwise.
+pub fn branch_reads(g: &mut Goal, before: usize, t: &mut Terms) -> u64 uses alloc {
+    let n = g.hyps.len();
+    if n <= before || n > 512 { return 1; }
+    let mut pending: Vec<u64> = vec_new();
+    for i in before..n { push(&mut pending,g.hyps[i]); }
+    let outer = outer_table(&g);
+    let integers = outer_of(&g,&t,INT_C);
+    let mut w = new_work();
+    while pending.len() > 0 && g.hyps.len()-n < MAX_CANDIDATES {
+        let a = pop(&mut pending);
+        if !visit(&mut w,0) { let no = refuse(&mut g,&w,&mut t); return 0; }
+        if is_op(&t,a,AND) { push(&mut pending,right(&t,a)); push(&mut pending,left(&t,a)); continue; }
+        if !is_universal(a,&t) { continue; }
+        let b = arg(&t,a,0);
+        let body = arg(&t,a,2);
+        let pattern = read_bound(consequent(body,&t),&t);
+        if pattern.read == 0 { continue; }
+        let list = arg(&t,pattern.read,1);
+        if !is_var(&t,arg(&t,pattern.read,2),b) { continue; }
+        let mut i = before;
+        while i > 0 {
+            i -= 1;
+            if !visit(&mut w,0) { let no = refuse(&mut g,&w,&mut t); return 0; }
+            let mut condition = g.hyps[i];
+            if is_op(&t,condition,EQ) {
+                let r = kind(&t,right(&t,condition));
+                if r == BTRUE || r == BFALSE {
+                    let l = left(&t,condition);
+                    let f = applies(&t,l,1);
+                    if f != F_DECIDE && f != F_TOBOOL { continue; }
+                    condition = arg(&t,l,1);
+                }
+            }
+            let seen = read_bound(condition,&t);
+            if seen.read == 0 { continue; }
+            let index = arg(&t,seen.read,2);
+            if arg(&t,seen.read,1) != list || !integer_index(index,&integers,&t) { continue; }
+            let fact = instance(body,one(b,index),&outer,0,&mut w,&mut t);
+            if w.stopped != 0 { let no = refuse(&mut g,&w,&mut t); return 0; }
+            if fact != 0 && !later(&g.hyps,n,fact) { push(&mut g.hyps,fact); }
+            if g.hyps.len()-n >= MAX_CANDIDATES { break; }
+        }
+    }
+    if g.hyps.len() > n { 2 } else { 1 }
+}
+
+// A universal over start <= i < end implies its first instance, and it holds
+// if the interval is empty.
+pub fn bounded_endpoints(g: &mut Goal, t: &mut Terms) -> bool uses alloc {
+    if g.hyps.len() > 384 || g.binders.len()/BIND > 4096 { return true; }
+    let outer = outer_table(&g);
+    let integers = outer_of(&g,&t,INT_C);
+    let mut pending = np_goal::duplicate(&g.hyps);
+    push(&mut pending,g.claim);
+    let mut w = new_work();
+    let mut seen: Vec<u64> = vec_new();
+    while pending.len() > 0 {
+        let a = pop(&mut pending);
+        if seen.len()*2 >= MAX_INSTANCES || w.left < 256 { break; }
+        if !visit(&mut w,0) { return refuse(&mut g,&w,&mut t); }
+        if is_op(&t,a,IFF) || is_op(&t,a,AND) || is_op(&t,a,IMP) { push(&mut pending,left(&t,a)); push(&mut pending,right(&t,a)); continue; }
+        if !is_universal(a,&t) { continue; }
+        let b = arg(&t,a,0);
+        let body = arg(&t,a,2);
+        if !is_op(&t,body,IMP) { continue; }
+        let range = left(&t,body);
+        if !is_op(&t,range,AND) { continue; }
+        let lo = left(&t,range);
+        let hi = right(&t,range);
+        if !is_op(&t,lo,LE) || !is_op(&t,hi,LT) { continue; }
+        let start = left(&t,lo);
+        let end = right(&t,hi);
+        if get(&outer,b) != 0 || !is_var(&t,right(&t,lo),b) || !is_var(&t,left(&t,hi),b) { continue; }
+        if !integer_index(start,&integers,&t) || !integer_index(end,&integers,&t) || contains(&seen,a) { continue; }
+        let first = instance(body,one(b,start),&outer,0,&mut w,&mut t);
+        if w.stopped != 0 { return refuse(&mut g,&w,&mut t); }
+        if first == 0 { continue; }
+        push(&mut seen,a);
+        let p = imp(a,first,&mut t);
+        push(&mut g.hyps,p);
+        let empty = ob_term::le(end,start,&mut t);
+        let q = imp(empty,a,&mut t);
+        push(&mut g.hyps,q);
+    }
+    true
+}
+
+// Take the pointwise equalities of the list that the claim reads at an index.
+pub fn point_observation(g: &mut Goal, index: u64, t: &mut Terms) -> bool uses alloc {
+    let n = g.hyps.len();
+    if n > 384 || !has_integer(&g,index,&t) || !is_op(&t,g.claim,EQ) { return true; }
+    let mut read = left(&t,g.claim);
+    if !is_read(read,&t) { read = right(&t,g.claim); }
+    if !is_read(read,&t) { return true; }
+    let list = arg(&t,read,1);
+    let outer = outer_table(&g);
+    let mut w = new_work();
+    let x = var(index,&mut t);
+    for j in 0usize..n {
+        let h = g.hyps[j];
+        if !is_universal(h,&t) { continue; }
+        let b = arg(&t,h,0);
+        let body = arg(&t,h,2);
+        let c = consequent(body,&t);
+        if c == 0 { continue; }
+        if !is_op(&t,c,EQ) { continue; }
+        let mut observed = false;
+        for i in 1usize..3 {
+            let r = arg(&t,c,i);
+            if !is_read(r,&t) { continue; }
+            if arg(&t,r,1) == list && is_var(&t,arg(&t,r,2),b) { observed = true; }
+        }
+        if !observed { continue; }
+        let a = instance(body,one(b,x),&outer,0,&mut w,&mut t);
+        if w.stopped != 0 { return refuse(&mut g,&w,&mut t); }
+        if a != 0 { push(&mut g.hyps,a); }
+        if g.hyps.len()-n == 8 { break; }
+    }
+    true
+}

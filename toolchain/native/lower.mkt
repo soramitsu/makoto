@@ -301,7 +301,11 @@ fn runtime(o: &mut Lower, d: usize, name: &[u8]) uses alloc {
 // A new register with a constant.
 fn known(o: &mut Lower, ty: usize, value: usize) -> usize uses alloc {
     let r = fresh(&mut o, ty);
-    emit(&mut o, b"const", r, value, NONE);
+    // The value can be the number that stands for no operand.
+    put(&mut o, b"const");
+    field(&mut o, r);
+    field(&mut o, value);
+    put(&mut o, b"\n");
     return r;
 }
 
@@ -902,12 +906,14 @@ fn call(o: &mut Lower, c: &Core, s: &[u8], f: usize, x: usize) uses alloc {
     while i < count && o.why == 0
         decreases count - i
     {
-        if used + 2 > ARGUMENTS { let _ = stop(&mut o, PARAMETERS); return; }
-        if core::param_mode(&c, g, i) == core::VALUE {
+        let value = core::param_mode(&c, g, i) == core::VALUE;
+        let sliced = !value && core::shape(&c, core::param_type(&c, g, i)) == core::SLICE;
+        let more: usize = if sliced { 2 } else { 1 };
+        if used + more > ARGUMENTS { let _ = stop(&mut o, PARAMETERS); return; }
+        if value {
             list[used] = pass(&mut o, &c, f, core::arg(&c, x, i)) as u64;
             used += 1;
         } else {
-            let sliced = core::shape(&c, core::param_type(&c, g, i)) == core::SLICE;
             let loan = lend(&mut o, &c, &s, f, x, i, sliced);
             list[used] = loan.first as u64;
             used += 1;

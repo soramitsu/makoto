@@ -915,7 +915,7 @@ search.
 
 The [current results](../toolchain/learn/induction/multiple.txt) include
 the later refinements to the [one-bit sweep](../toolchain/learn/induction/bit_sweep.mkt).
-On the same 512 teachers it used 509,485 calls and 149,201 bits. Full
+On the same 512 teachers it used 509,112 calls and 148,828 bits. Full
 feedback reproduced the 584,046 calls above. Both policies passed all
 2,643,456 checks. The current parity replay of seed 2049 used 1,173 calls
 and 1,036 bits. The earlier tables retain their original build results.
@@ -4508,33 +4508,6 @@ measure agreement on the tested inputs.
 
 ### Recovering eleven hidden pairs
 
-<<<<<<< HEAD
-The [Makoto study](../toolchain/learn/induction/multiple.mkt) replays the
-archived teachers with the current search schedule. It advances each
-coordinate stream across both widths before selecting a focused panel.
-The eleven teachers missed by build `8081edca` now pass in both modes.
-The `--eighteen-eleven` replay used 71,562 calls and 66,193 bits for
-parity and 12,587 calls and 37,890 orderings for full feedback.
-
-| Panels | Checks per policy | Parity exact | Parity calls | Full feedback exact | Full feedback calls |
-| --- | ---: | ---: | ---: | ---: | ---: |
-| Paired and held through the eighteenth validation | 302,553,984 | 58,624/58,624 | 87,929,280 | 58,624/58,624 | 66,810,031 |
-| Nineteenth holdout and validation | 14,532,864 | 2,813/2,816 | 4,227,670 | 2,816/2,816 | 3,207,901 |
-
-Each of the three parity misses in `--nineteen-holdout` left two
-incorrect predictions. They occurred at 64-bit seeds 130023 and
-131079 and 32-bit seed 131024. All three used four isolated guards.
-The [per-suite results](../toolchain/learn/induction/archive.txt)
-retain the failures. These checks measure agreement on the panels.
-They do not qualify source proofs or releases.
-
-The table counts each panel once. It excludes the 111 focused replays
-and the separate wide, multiple and fresh controls. Adding back the
-99,283, 36,505 and 584,046 full-feedback calls for those controls
-recovers the [earlier 67,529,865-call total](#query-costs-across-59264-panels)
-through the eighteenth validation. The historical parity figures above
-describe the earlier search.
-=======
 The [one-bit search](../crates/makoto-learn/src/induction/bit.rs)
 recovered all eleven teachers missed by build `8081edca`. On each
 teacher, two comparisons changed between adjacent probes, so the
@@ -5444,7 +5417,40 @@ obligations and zero assumptions.
 Locked rebuilds reproduced the executable, Ofuda and lock bytes.
 Verification covers the declared contracts. Accuracy measures
 agreement on the tested inputs.
->>>>>>> origin/master
+
+### Replaying the archived panels in Makoto
+
+The [Makoto study](../toolchain/learn/induction/multiple.mkt) replays the
+archived teachers with the current search schedule. It advances each
+coordinate stream across both widths before selecting a focused panel.
+All 80 sweeps, the wide controls and the 544 generated teachers
+reproduced the combined totals above.
+
+| Measure | 70,528 panels |
+| --- | ---: |
+| Exact with parity | 70,521 |
+| Parity calls | 103,326,208 |
+| Exact with full feedback | 70,528 |
+| Full feedback calls | 80,362,333 |
+| Comparison orderings | 238,488,006 |
+
+The three misses from `--nineteen-holdout`, the three from the
+twentieth sets and the six from the twenty-first all pass in both
+modes. The parity costs below use the current schedule. The sections
+introducing `--nineteen-three` and `--twenty-three` measured earlier
+schedules, so their parity totals differ. Feedback costs agree with
+all three sections.
+
+| Replay | Parity calls | Parity bits | Feedback calls | Orderings |
+| --- | ---: | ---: | ---: | ---: |
+| `--nineteen-three` | 21,912 | 21,496 | 3,985 | 16,588 |
+| `--twenty-three` | 31,950 | 30,704 | 3,305 | 10,385 |
+| `--twenty-one-six` | 38,734 | 37,897 | 8,807 | 36,779 |
+
+Seven teachers in the twenty-second sets remain unresolved with
+parity. The [per-suite results](../toolchain/learn/induction/archive.txt)
+retain these failures. These checks measure agreement on the panels.
+They do not qualify source proofs or releases.
 
 ### Native comparison with and without known IDs
 
@@ -5737,8 +5743,8 @@ sh toolchain/learn/induction/labels-check.sh target/toolchain/makoto-seed > labe
 sh toolchain/learn/induction/multiple-check.sh target/toolchain/makoto-seed
 ```
 
-The last check includes five representative sweeps. To check all 71
-sweeps and compare the 111 focused replays with their parent panels,
+The last check includes five representative sweeps. To check all 80
+sweeps and compare the 123 focused replays with their parent panels,
 append `--archive` after the seed path. The full check runs four
 independent processes. See the [expected counts and CSV checksums](../toolchain/learn/induction/archive.txt).
 
@@ -5923,35 +5929,33 @@ Use `--seventeen-five` in either driver for the five misses on those
 sets. Pass `--previous /path/to/ecfebf23/kamotsu` to the CLI to compare
 the previous sweep. The Makoto driver accepts `--eighteen-holdout` and
 `--eighteen-validation` for two more sets of 1,408 teachers each.
-They use bases 123000 and 126000 and the same six layouts. Replay their
-eleven historical misses with `--eighteen-eleven`. Use `--nineteen-holdout`
-and `--nineteen-validation` to run the final sets at 129000 and 132000.
-
-Generate all 71 CSV files with the Makoto executable built above.
+They use bases 123000 and 126000 and the same six layouts.
 
 Use `--eighteen-eleven` in either driver for the eleven misses on
 those sets. Add `--previous /path/to/8081edca/kamotsu` to compare
-the two CLI versions. The Rust example accepts `--nineteen-holdout`
+the two CLI versions. The Makoto driver accepts `--nineteen-holdout`
 and `--nineteen-validation` for two further sets of 1,408 teachers
 using bases 129000 and 132000 and the same six layouts.
 
 Use `--nineteen-three` in either driver for the three misses on
 those sets. Add `--previous /path/to/14fb2769/kamotsu` to compare
-the two CLI versions. The Rust example accepts `--twenty-holdout`
+the two CLI versions. The Makoto driver accepts `--twenty-holdout`
 and `--twenty-validation` for two further sets of 1,408 teachers
 using bases 135000 and 138000 and the same six layouts.
 
 Use `--twenty-three` in either driver for the three misses on
 those sets. Add `--previous /path/to/40f83d47/kamotsu` to compare
-the two CLI versions. The Rust example accepts `--twenty-one-holdout`
+the two CLI versions. The Makoto driver accepts `--twenty-one-holdout`
 and `--twenty-one-validation` for two further sets of 1,408 teachers
 using bases 141000 and 144000 and the same six layouts.
 
 Use `--twenty-one-six` in either driver for the six misses on
 those sets. Add `--previous /path/to/a4e4f17a/kamotsu` for the
-CLI comparison. The Rust example accepts `--twenty-two-holdout`
+CLI comparison. The Makoto driver accepts `--twenty-two-holdout`
 and `--twenty-two-validation` for two further sets of 1,408
 teachers using bases 147000 and 150000 and the same six layouts.
+
+Generate all 80 CSV files with the Makoto executable built above.
 
 ```sh
 for suite in paired held cancellations stress stress-held close-pairs two \
@@ -5970,14 +5974,10 @@ for suite in paired held cancellations stress stress-held close-pairs two \
              sixteen-holdout sixteen-validation sixteen-five \
              seventeen-holdout seventeen-validation seventeen-five \
              eighteen-holdout eighteen-validation eighteen-eleven \
-<<<<<<< HEAD
-             nineteen-holdout nineteen-validation
-=======
              nineteen-holdout nineteen-validation nineteen-three \
              twenty-holdout twenty-validation twenty-three \
              twenty-one-holdout twenty-one-validation twenty-one-six \
              twenty-two-holdout twenty-two-validation
->>>>>>> origin/master
 do
   target/multiple-study "--$suite" > "$suite.csv"
 done

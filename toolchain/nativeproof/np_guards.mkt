@@ -1,0 +1,234 @@
+// Boolean assignments and the guards of control flow. Each clause follows
+// from one premise. If a clause fails for a value of a variable, the
+// variable has the other value.
+use np_goal::BIND;
+use np_goal::Goal;
+use np_map::Table;
+use np_map::get;
+use np_map::new_table;
+use np_map::set;
+use np_term::constant;
+use np_term::is_op;
+use np_term::left;
+use np_term::right;
+use ob_term::AND;
+use ob_term::APP;
+use ob_term::BFALSE;
+use ob_term::BNOT;
+use ob_term::BOOL_C;
+use ob_term::BTRUE;
+use ob_term::EQ;
+use ob_term::FALSE;
+use ob_term::IFF;
+use ob_term::IMP;
+use ob_term::INFIX;
+use ob_term::NE;
+use ob_term::NOT;
+use ob_term::PROP_C;
+use ob_term::TRUE;
+use ob_term::Terms;
+use ob_term::VAR;
+use ob_term::arg;
+use ob_term::infix;
+use ob_term::kind;
+use ob_term::leaf;
+use ob_term::not;
+use ob_term::push;
+
+// A literal is 0 for false, 1 for true, and 2n+2 or 2n+3 for the statement
+// that variable n is false or true. The lowest bit negates it.
+const NO_LITERAL: u64 = 18446744073709551615;
+const MAX_CLAUSES: usize = 1024;
+const MAX_VARIABLES: u64 = 192;
+const MAX_VISITS: usize = 262144;
+
+fn negated(l: u64) -> u64 { if l%2 == 0 { l+1 } else { l-1 } }
+
+struct Facts {
+    // Positions plus one of the variables.
+    ids: Table,
+    // The literals of clause i end at ends[i].
+    cells: Vec<u64>,
+    ends: Vec<u64>,
+    guards: Vec<u64>,
+}
+
+fn literal(ids: &Table, a: u64, depth: usize, t: &Terms) -> u64 {
+    if depth > 12 { return NO_LITERAL; }
+    let k = kind(&t,a);
+    if k == TRUE || k == BTRUE { return 1; }
+    if k == FALSE || k == BFALSE { return 0; }
+    if k == VAR {
+        let at = get(&ids,arg(&t,a,0));
+        return if at == 0 { NO_LITERAL } else { 2*at+1 };
+    }
+    if k == NOT || k == BNOT {
+        let l = literal(&ids,arg(&t,a,0),depth+1,&t);
+        return if l == NO_LITERAL { l } else { negated(l) };
+    }
+    if k != INFIX { return NO_LITERAL; }
+    let op = arg(&t,a,0);
+    if op != EQ && op != IFF && op != NE { return NO_LITERAL; }
+    for side in 1usize..3 {
+        let c = literal(&ids,arg(&t,a,3-side),depth+1,&t);
+        if c > 1 { continue; }
+        let l = literal(&ids,arg(&t,a,side),depth+1,&t);
+        if l == NO_LITERAL { return l; }
+        return if (c == 1) == (op != NE) { l } else { negated(l) };
+    }
+    NO_LITERAL
+}
+
+// Add the clause that the guards imply one of two literals.
+fn clause(f: &mut Facts, a: u64, b: u64) uses alloc {
+    if f.ends.len() >= MAX_CLAUSES { return; }
+    let from = f.cells.len();
+    let n = f.guards.len();
+    for i in 0usize..n+2 {
+        let mut l = a;
+        if i < n { l = negated(f.guards[i]); } else if i == n+1 { l = b; }
+        let mut closed = l == 1;
+        let mut known = l == 0;
+        for j in from..f.cells.len() {
+            if f.cells[j] == negated(l) { closed = true; }
+            if f.cells[j] == l { known = true; }
+        }
+        if closed {
+            // The clause holds always.
+            while f.cells.len() > from { let gone = np_map::pop(&mut f.cells); }
+            return;
+        }
+        if !known { push(&mut f.cells,l); }
+    }
+    let end = f.cells.len() as u64;
+    push(&mut f.ends,end);
+}
+
+fn collect(f: &mut Facts, a: u64, depth: usize, t: &Terms) uses alloc {
+    if depth > 24 || f.ends.len() >= MAX_CLAUSES { return; }
+    let l = literal(&f.ids,a,0,&t);
+    if l != NO_LITERAL { clause(&mut f,l,l); return; }
+    if kind(&t,a) != INFIX { return; }
+    let op = arg(&t,a,0);
+    if op == AND {
+        collect(&mut f,left(&t,a),depth+1,&t);
+        collect(&mut f,right(&t,a),depth+1,&t);
+    } else if op == IMP {
+        let g = literal(&f.ids,left(&t,a),0,&t);
+        if g == NO_LITERAL { return; }
+        push(&mut f.guards,g);
+        collect(&mut f,right(&t,a),depth+1,&t);
+        let gone = np_map::pop(&mut f.guards);
+    } else if op == EQ || op == IFF || op == NE {
+        let x = literal(&f.ids,left(&t,a),0,&t);
+        let mut y = literal(&f.ids,right(&t,a),0,&t);
+        if x == NO_LITERAL || y == NO_LITERAL { return; }
+        if op == NE { y = negated(y); }
+        clause(&mut f,negated(x),y);
+        clause(&mut f,x,negated(y));
+    }
+}
+
+// The value of a literal: 0 for unknown, 1 for false and 2 for true.
+fn value(l: u64, state: &[u64]) -> u64 {
+    if l == NO_LITERAL { return 0; }
+    if l < 2 { return l+1; }
+    let v = state[((l-2)/2) as usize];
+    if v == 0 { return 0; }
+    if (v == 2) == (l%2 == 1) { 2 } else { 1 }
+}
+
+// Assign what the clauses force. False when a clause fails.
+fn settle(f: &Facts, state: &mut Vec<u64>, budget: &mut usize) -> bool {
+    let mut change = true;
+    while change {
+        change = false;
+        let mut from = 0usize;
+        for i in 0usize..f.ends.len() {
+            if budget == 0 { return true; }
+            budget -= 1;
+            let to = f.ends[i] as usize;
+            let mut open = NO_LITERAL;
+            let mut done = false;
+            let mut j = from;
+            from = to;
+            while j < to && !done {
+                let l = f.cells[j];
+                let v = value(l,&state);
+                if v == 2 || (v == 0 && open != NO_LITERAL) { done = true; }
+                else if v == 0 { open = l; }
+                j += 1;
+            }
+            if done { continue; }
+            if open == NO_LITERAL { return false; }
+            state[((open-2)/2) as usize] = open%2+1;
+            change = true;
+        }
+    }
+    true
+}
+
+fn is_flag(a: u64, t: &Terms) -> bool {
+    if kind(&t,a) != APP { return false; }
+    let f = constant(&t,arg(&t,a,0));
+    f == np_term::F_DECIDE || f == np_term::F_TOBOOL
+}
+
+// A premise with the known guards resolved.
+fn resolved(f: &Facts, state: &[u64], a: u64, t: &mut Terms) -> u64 uses alloc {
+    let mut h = a;
+    while is_op(&t,h,IMP) {
+        let v = value(literal(&f.ids,left(&t,h),0,&t),&state);
+        if v == 0 { break; }
+        if v == 1 { h = leaf(TRUE,&mut t); break; }
+        h = right(&t,h);
+    }
+    if is_op(&t,h,IFF) {
+        let x = left(&t,h);
+        let y = right(&t,h);
+        let v = value(literal(&f.ids,x,0,&t),&state);
+        let u = value(literal(&f.ids,y,0,&t),&state);
+        if v != 0 { h = if v == 2 { y } else { not(y,&mut t) }; }
+        else if u != 0 { h = if u == 2 { x } else { not(x,&mut t) }; }
+    }
+    // Keep the assigned value and show a comparison in the order that the
+    // substitution of assignments expects.
+    if is_op(&t,h,EQ) && is_flag(right(&t,h),&t) {
+        let v = value(literal(&f.ids,left(&t,h),0,&t),&state);
+        let y = right(&t,h);
+        if v != 0 { let b = leaf(if v == 2 { BTRUE } else { BFALSE },&mut t); h = infix(EQ,b,y,&mut t); }
+    }
+    h
+}
+
+fn contradiction(g: &mut Goal, t: &mut Terms) uses alloc { let no = leaf(FALSE,&mut t); push(&mut g.hyps,no); }
+
+pub fn simplify(g: &mut Goal, t: &mut Terms) uses alloc {
+    let mut ids = new_table();
+    let mut n = 0u64;
+    for i in 0usize..g.binders.len()/BIND {
+        let c = kind(&t,g.binders[BIND*i+1]);
+        if (c == BOOL_C || c == PROP_C) && n < MAX_VARIABLES { n += 1; set(&mut ids,g.binders[BIND*i],n); }
+    }
+    let mut f = Facts { ids: ids, cells: vec_new(), ends: vec_new(), guards: vec_new() };
+    for i in 0usize..g.hyps.len() { collect(&mut f,g.hyps[i],0,&t); }
+    let mut state: Vec<u64> = vec_new();
+    for i in 0u64..n { push(&mut state,0); }
+    let mut budget = MAX_VISITS;
+    if !settle(&f,&mut state,&mut budget) { contradiction(&mut g,&mut t); return; }
+    let mut i = n as usize;
+    while i > 0 && budget > 0 {
+        i -= 1;
+        if state[i] != 0 { continue; }
+        let mut v = 2u64;
+        while v > 0 {
+            let mut tested = np_goal::duplicate(&state);
+            tested[i] = v;
+            if settle(&f,&mut tested,&mut budget) { v -= 1; continue; }
+            state[i] = 3-v;
+            if !settle(&f,&mut state,&mut budget) { contradiction(&mut g,&mut t); return; }
+            break;
+        }
+    }
+    for j in 0usize..g.hyps.len() { let h = resolved(&f,&state,g.hyps[j],&mut t); g.hyps[j] = h; }
+}

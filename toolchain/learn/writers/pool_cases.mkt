@@ -18,10 +18,15 @@ fn model(m: &mut [u64], depth: usize) {
     m[at+143] = 256; m[at+144] = 256; m[at+146] = 254;
 }
 
-fn compare(label: &[u8]) uses io {
-    print_str("expect_pool(");
+fn compare(label: &[u8], local: &[u8]) uses io {
+    print_str("let ");
+    print_bytes(&local);
+    print_str(": Vec<u8> = match ");
     print_bytes(&label);
-    print_str("(&v0,&v1,&src,&dst,&e0,&e1),&expected);\n");
+    print_str("(&v0,&v1,&src,&dst,&e0,&e1) { Ok(v) => v, Err(_) => { assert false; return; }, };\n");
+    print_str("expect_pool(&");
+    print_bytes(&local);
+    print_str(",&expected);\n");
 }
 
 fn replay(name: &[u8], net: &[u64], g: &[u64], fused: bool) -> Option<()> uses alloc, io {
@@ -53,9 +58,26 @@ fn replay(name: &[u8], net: &[u64], g: &[u64], fused: bool) -> Option<()> uses a
         if j == 0 { print_str("u8"); }
     }
     print_str("];\n");
-    compare(&ordinary);
-    compare(&name);
+    compare(&ordinary,b"baseline");
+    compare(&name,b"candidate");
     print_str("}\n");
+    Some(())
+}
+
+fn learned() -> Option<()> uses alloc, io {
+    let mut inputs: Vec<u64> = vec_new();
+    let mut labels: Vec<u8> = vec_new();
+    let starts = [6u8,0,3,5,2];
+    let counts = [0usize,5,2,7,12];
+    for i in 0usize..counts.len() {
+        cases::append(cases::PULSE,1,starts[i],0,counts[i],&mut inputs,&mut labels);
+    }
+    let net = stream::fit_graph(&inputs,&labels,&counts,1,0,1,1,1,&counts)?;
+    if net[0] != count::HORIZON { return None; }
+    let fast = direct::graph(b"pulse",&net,b"",true,false,true,true)?;
+    let full = direct::graph(b"pulse_reference",&net,b"",true,false,true,false)?;
+    print_bytes(&fast);
+    print_bytes(&full);
     Some(())
 }
 
@@ -64,8 +86,7 @@ pub fn run() -> Option<()> uses alloc, io {
     model(&mut net,1);
     let g = [3u64,5,0,0,0x0309,0x0511,0x0106,65536,0x0401,65536,0x0108,
              131073,0x1205,2,0x0203,0,0x0505];
-    print_str("fn expect_pool(output: Result<Vec<u8>, AllocError>, expected: &[u8]) uses alloc {\n");
-    print_str("let values: Vec<u8> = match output { Ok(v) => v, Err(_) => { assert false; return; }, };\n");
+    print_str("fn expect_pool(values: &[u8], expected: &[u8]) {\n");
     print_str("assert values.len() == expected.len();\nfor i in 0usize..expected.len() { assert values[i] == expected[i]; }\n}\n");
     replay(b"pooled",&net,&g,true)?;
     model(&mut net,2);
@@ -77,6 +98,9 @@ pub fn run() -> Option<()> uses alloc, io {
     model(&mut net,8);
     net[3+64+36*7] = 254;
     net[3+96+36*7] = 278;
-    replay(b"pooled_signed",&net,&g,false)?;
-    Some(())
+    // On a ring the signed last layer subtracts two different states.
+    // One difference is negative even after adding the bias.
+    let ring = [3u64,3,0,0,0x033d,0x0501,0x0106,65536,0,131073,0,2,0];
+    replay(b"pooled_signed",&net,&ring,false)?;
+    learned()
 }

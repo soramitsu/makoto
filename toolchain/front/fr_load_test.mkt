@@ -65,9 +65,20 @@ fn invalid_text_body() -> Option<bool> uses alloc {
     add(&mut input, b"src/main.mkt", b"fn main() {}\n// \xe3\x81");
     let mut e = fr_state::env(false)?;
     let loaded = load(&mut e, &input, b"");
+    // Such a file is no module, so the package has no root either.
+    assert !loaded && diag::count(&e.diags) == 2;
+    assert diag::has_code(&e.diags, 0, b"E0001") && diag::has_code(&e.diags, 1, b"E0302");
+    let place = diag::place(&e.diags, 0);
+    assert place.lo == 16 && place.hi == 17;
+
+    let mut input = diag::sources();
+    add(&mut input, b"src/a.mkt", b"\x80fn f() {}");
+    add(&mut input, b"src/main.mkt", b"mod a; fn main() {}");
+    let mut e = fr_state::env(false)?;
+    let loaded = load(&mut e, &input, b"");
     assert !loaded && diag::count(&e.diags) == 1 && diag::has_code(&e.diags, 0, b"E0001");
     let place = diag::place(&e.diags, 0);
-    Some(place.lo == 16 && place.hi == 17)
+    Some(place.file == 0 && place.lo == 0 && place.hi == 1)
 }
 #[test]
 fn invalid_utf8_is_refused() uses alloc { assert passed(invalid_text_body()); }
@@ -85,10 +96,10 @@ fn linked_body() -> Option<bool> uses alloc {
     let loaded = load(&mut e, &input, b"a\nmain\nz\na\n");
     assert loaded && diag::count(&e.diags) == 0 && e.mods.len() == 3;
     assert named(&e, 0, b"main") && named(&e, 1, b"z") && named(&e, 2, b"a");
-    // By role: src/a.mkt is file 2, its specification 0 and its proofs 1.
-    assert fr_state::module_file(&e, 2, syn_ast::ROLE_IMPL) == 3;
-    assert fr_state::module_file(&e, 2, syn_ast::ROLE_SPEC) == 1;
+    // Files are numbered by path: src/a.mkt, src/a.proof.mkt, src/a.spec.mkt.
+    assert fr_state::module_file(&e, 2, syn_ast::ROLE_IMPL) == 1;
     assert fr_state::module_file(&e, 2, syn_ast::ROLE_PROOF) == 2;
+    assert fr_state::module_file(&e, 2, syn_ast::ROLE_SPEC) == 3;
     let declared = fr_state::h_span(&e, e.mods[1], fr_state::MOD_DECL);
     let linked = fr_state::h_span(&e, e.mods[2], fr_state::MOD_DECL);
     Some(declared.file == 3 && diag::is_generated(linked))

@@ -1,0 +1,153 @@
+// Compute expected bytes on the packed graph before compiling the
+// generated predictors with ordinary slice arguments.
+fn call(label: &[u8], local: &[u8], fields: usize, edges: usize) uses io {
+    print_str("let ");
+    print_bytes(&local);
+    print_str(" = ");
+    print_bytes(&label);
+    print_str("(&v0");
+    if fields == 2 { print_str(",&v1"); }
+    print_str(",&src,&dst");
+    if edges == 1 { print_str(",&e0"); }
+    print_str(");\n");
+}
+
+fn predict(g: &[u64], model: &[u64]) -> Option<Vec<u8>> uses alloc {
+    if model.len() == graph::WORDS { return graph::predict(&g,&model); }
+    network::predict_multi(&g,&model,true)
+}
+
+fn replay(label: &[u8], model: &[u64], g: &[u64]) -> Option<()> uses alloc, io {
+    let mut reference = std::bytes::copy(&label)?;
+    if !std::bytes::append(&mut reference,b"_reference") { return None; }
+    let full = vertices::write(&reference,&model,b"",false,false,false)?;
+    let fast = vertices::write(&label,&model,b"",false,false,true)?;
+    let expected = predict(&g,&model)?;
+    let base = if model.len() == graph::WORDS { 4usize } else { 0usize };
+    let fields = model[base+357] as usize;
+    let edges = model[base+358] as usize;
+    let n = g[0] as usize;
+    let m = g[1] as usize;
+    if fields > 2 || edges > 1 || m == 0 { return None; }
+    print_bytes(&full);
+    print_bytes(&fast);
+    print_str("#[test]\nfn replay_");
+    print_bytes(&label);
+    print_str("() uses alloc {\n");
+    graph_cases::column(b"v0",&g,4,1,n,0,false);
+    if fields == 2 { graph_cases::column(b"v1",&g,4,1,n,8,false); }
+    graph_cases::column(b"src",&g,4+n,2,m,0,true);
+    graph_cases::column(b"dst",&g,4+n,2,m,16,true);
+    if edges == 1 { graph_cases::column(b"e0",&g,5+n,2,m,0,false); }
+    call(&reference,b"a",fields,edges);
+    call(&label,b"b",fields,edges);
+    print_str("assert a.len() == ");
+    print_uint(expected.len() as u64);
+    print_str(" && b.len() == a.len();\n");
+    if expected.len() > 0 {
+        print_str("let expected = [");
+        for i in 0usize..expected.len() {
+            if i != 0 { print_str(","); }
+            print_uint(expected[i] as u64);
+            if i == 0 { print_str("u8"); }
+        }
+        print_str("];\nfor i in 0usize..expected.len() { assert a[i] == expected[i] && b[i] == expected[i]; }\n");
+    }
+    print_str("}\n");
+    Some(())
+}
+
+// A sender contributes its reading even when the gate drops its row.
+fn learned() -> Option<()> uses alloc, io {
+    let pairs = [2u64,1,0,0, 1,4, 65536,0,
+                 2,1,0,0, 3,5, 65536,0,
+                 2,1,0,0, 8,6, 65536,0];
+    let mut lengths = [0usize;3];
+    let labels = labels::training(&mut lengths)?;
+    let expected = [3u8,0,8];
+    if !std::bytes::equal(&labels,&expected) { return None; }
+    if lengths[0] != 0 || lengths[1] != 1 || lengths[2] != 2 { return None; }
+    let model = graph::fit(&pairs,&labels,&lengths,1,0,1,1,1)?;
+    let held = [2u64,1,0,0, 2,12, 65536,0];
+    let out = graph::predict(&held,&model)?;
+    if model[0] != 0 || model[1] != 5 || model[2] != 0 || model[3] != 1
+        || out.len() != 1 || out[0] != 2 { return None; }
+    replay(b"silent_sender",&model,&held)?;
+    replay(b"at_threshold",&model,&pairs[8..16])?;
+    replay(b"all_silent",&model,&pairs[0..8])?;
+    replay(b"every_sender",&model[4..graph::WORDS],&held)
+}
+
+fn signed() -> Option<()> uses alloc, io {
+    let mut model = [255u64;401];
+    model[0] = 0; model[1] = 12; model[2] = 4; model[3] = 1;
+    if !encoder::graph(0,2,1,2,1,&mut model[4..401]) { return None; }
+    // Edge offsets have opposite signs. The second hop mixes both
+    // channels, then a third head reads the biased difference.
+    model[4+32] = 256; model[4+40] = 254;
+    model[4+360] = 2;
+    model[4+116] = 256; model[4+117] = 254; model[4+121] = 256;
+    model[4+366] = 254; model[4+367] = 256; model[4+370] = 274;
+    model[4+396] = 3;
+    let g = [3u64,4,0,0, 0x170b,0x080c,0x04fc, 65536,4, 65536,7, 131073,12, 2,9];
+    replay(b"mixed_rows",&model,&g)?;
+    model[1] = 0x8000000000000000;
+    replay(b"minimum_cut",&model,&g)?;
+    model[1] = 0x7fffffffffffffff;
+    replay(b"maximum_cut",&model,&g)?;
+    // The direct path must still clip each signed message before
+    // summing, and keep the two passes in separate buffers.
+    if !encoder::graph(7,2,1,2,2,&mut model[4..401]) { return None; }
+    model[4+32] = 256; model[4+40] = 254;
+    model[1] = 12; model[2] = 2; model[3] = 0;
+    replay(b"two_sums",&model,&g)?;
+    model[2] = 0;
+    replay(b"no_rows",&model,&g)
+}
+
+fn incoming(model: &mut [u64]) -> bool {
+    model[0] = 1; model[1] = 10; model[2] = 0; model[3] = 3;
+    encoder::graph(0,2,0,2,1,&mut model[4..401])
+}
+
+pub fn run() -> Option<()> uses alloc, io {
+    learned()?;
+    signed()?;
+    let mut model = [255u64;401];
+    if !incoming(&mut model) { return None; }
+    let fast = vertices::write(b"repeat_fast",&model,b"",false,true,true)?;
+    let full = vertices::write(b"repeat_full",&model,b"",false,true,false)?;
+    let named = vertices::write(b"repeat_named",&model,b"teacher_rows",false,false,true)?;
+    let fixed = vertices::write(b"fixed_fast",&model[4..401],b"",false,false,true)?;
+    print_bytes(&fast);
+    print_bytes(&full);
+    print_bytes(&named);
+    print_bytes(&fixed);
+    Some(())
+}
+
+pub fn typed() -> Option<()> uses alloc, io {
+    let mut model = [255u64;401];
+    if !incoming(&mut model) { return None; }
+    for i in 1usize..9 {
+        model[400] = i as u64;
+        model[4+network::head(i-1)+4] = 255+(i as u64);
+        let mut label = std::bytes::copy(b"vertex_array")?;
+        if !std::bytes::append_decimal(&mut label,i as u64) { return None; }
+        let body = vertices::write(&label,&model,b"",true,i == 8,true)?;
+        print_bytes(&body);
+    }
+    Some(())
+}
+
+pub fn records() -> Option<()> uses alloc, io {
+    let rule = [1u64,10,0,3];
+    let graph = length_record::emission(&rule,2,true)?;
+    let low = [15u64,i64::MIN as% u64,4,0];
+    let tree = length_record::emission(&low,16,false)?;
+    print_bytes(&graph);
+    println();
+    print_bytes(&tree);
+    println();
+    Some(())
+}

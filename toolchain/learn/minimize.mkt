@@ -182,3 +182,81 @@ fn all_points_once() uses alloc {
     assert !next(&mut m, &spans, &points, &costs, &mut out);
     assert m.best == 1 && m.high == 10;
 }
+
+#[test]
+fn predictions_at_full_width_targets() uses alloc {
+    let centers = [1u128, (1u128 << 75)+13, (1u128 << 127)-1, u128::MAX-61];
+    let mut spans: Vec<u128> = vec_new();
+    assert vec_try_reserve(&mut spans,1);
+    vec_push(&mut spans,u128::MAX);
+    for i in 0usize..centers.len() {
+        let mut m = new(&spans);
+        let mut points: Vec<u128> = vec_new();
+        let mut costs: Vec<u128> = vec_new();
+        let mut out = [0u64;2];
+        assert vec_try_reserve(&mut points,8) && vec_try_reserve(&mut costs,8);
+        for j in 0usize..8 {
+            assert next(&mut m,&spans,&points,&costs,&mut out);
+            let x = point::get(&out,0);
+            let y = history::gap(x,centers[i]);
+            vec_push(&mut points,x);
+            vec_push(&mut costs,y);
+            if stop(y,j+1,8,Some(0u128)) == 1 { break; }
+        }
+        assert points.len() == 4 && points[3] == centers[i] && costs[3] == 0;
+        assert history::predict(&spans,&points,&costs,&points[3..4]) == Some(0u128);
+        assert history::predict(&spans,&points,&costs,&points[0..2]) == None;
+    }
+}
+
+// Adjacent coordinates determine an integer cost close to u128::MAX.
+// Conversion to binary64 before remembering the cost would lose it.
+fn wide_cost(row: &[u128]) -> u128 {
+    let mut cost = u128::MAX;
+    for j in 1usize..row.len() {
+        let mut bits = row[j-1] ^ row[j];
+        while bits != 0 {
+            bits = bits & (bits-1);
+            cost -= 1;
+        }
+    }
+    cost
+}
+
+#[test]
+fn predictions_recover_wide_and_old_measurements() uses alloc {
+    let widths = [17usize,65,96,1];
+    let pattern = [0u128,1,2,0,7,u128::MAX-1,0,u128::MAX];
+    for k in 0usize..widths.len() {
+        let d = widths[k];
+        let budget = if d == 1 { 150usize } else { 37usize };
+        let mut spans: Vec<u128> = vec_new();
+        assert vec_try_reserve(&mut spans,d);
+        for j in 0usize..d {
+            let span = if k == 0 { u128::MAX } else if k == 1 { 1u128 }
+                else if k == 2 { pattern[j%8] } else { 1000u128 };
+            vec_push(&mut spans,span);
+        }
+        let mut m = new(&spans);
+        let mut points: Vec<u128> = vec_new();
+        let mut costs: Vec<u128> = vec_new();
+        let mut out = [0u64;192];
+        assert vec_try_reserve(&mut points,budget*d) && vec_try_reserve(&mut costs,budget);
+        for i in 0usize..budget {
+            assert next(&mut m,&spans,&points,&costs,&mut out[0..2*d]);
+            for j in 0usize..d {
+                let x = point::get(&out,j);
+                assert x <= spans[j];
+                vec_push(&mut points,x);
+            }
+            let y = if d == 1 { points[i]+1 } else { wide_cost(&points[i*d..i*d+d]) };
+            vec_push(&mut costs,y);
+        }
+        // Wait for the complete history. The first 86 measurements of
+        // the long run have now left the solver's proposal window.
+        for i in 0usize..budget {
+            let estimate = history::predict(&spans,&points,&costs,&points[i*d..i*d+d]);
+            assert estimate == Some(costs[i]);
+        }
+    }
+}

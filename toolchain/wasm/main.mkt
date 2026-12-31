@@ -50,12 +50,29 @@ fn fields(d: &Doc, table: usize, key: &[u8]) -> Files uses alloc {
     out
 }
 
-fn generate(root: &[u8], digest: bool, check: bool) -> u8 uses alloc,env,fs,io {
+fn generate(path: &[u8], digest: bool, check: bool) -> u8 uses alloc,env,fs,io {
+    // The package itself can be named by a link. Nothing in it can be one.
+    let root = match host::canonical(&path) {
+        Ok(p) => p,
+        Err(e) => { let why = host::message(e); return refuse(&why); },
+    };
+    let held = wasm_files::lock(&root,!digest && !check);
+    if held < 0 {
+        let mut out = text(b"cannot lock package directory: ");
+        let why = host::message(held);
+        put_bytes(&mut out,&why);
+        return refuse(&out);
+    }
     // A package with a source lock takes its generator from the package
     // graph, which is not part of this program.
     let lock = wasm_files::read_at(&root,b"Kamotsu.sources.lock");
+    if lock.problem.len() == 0 { return refuse(b"the package has a source lock"); }
     let absent = host::message(-2);
-    if !equal(&lock.problem,&absent) { return refuse(b"the package has a source lock"); }
+    if !equal(&lock.problem,&absent) {
+        let mut out = text(b"cannot read Kamotsu.sources.lock: ");
+        put_bytes(&mut out,&lock.problem);
+        return refuse(&out);
+    }
     let source = wasm_files::read_at(&root,b"Kamotsu.toml");
     if source.problem.len() > 0 {
         let mut out = text(b"cannot read Kamotsu.toml: ");
@@ -244,4 +261,21 @@ fn undone() -> Option<()> uses alloc,env,fs {
 #[test]
 fn a_failed_rename_is_undone() uses alloc,env,fs {
     match undone() { Some(_) => {}, None => { assert false; }, }
+}
+
+fn alone() -> Option<()> uses alloc,env,fs {
+    if host::create_directories(b"locked") != 0 { return None; }
+    let reader = wasm_files::lock(b"locked",false);
+    let other = wasm_files::lock(b"locked",false);
+    if reader < 0 || other < 0 || host_calls::sys_lock(b"locked",false) >= 0 { return None; }
+    if os_close(reader) != 0 || os_close(other) != 0 { return None; }
+    let writer = wasm_files::lock(b"locked",true);
+    if writer < 0 || host_calls::sys_share(b"locked",false) >= 0 { return None; }
+    if os_close(writer) != 0 || wasm_files::lock(b"locked/nothing",true) != -2 { return None; }
+    Some(())
+}
+
+#[test]
+fn a_writer_has_the_package_alone() uses alloc,env,fs {
+    match alone() { Some(_) => {}, None => { assert false; }, }
 }

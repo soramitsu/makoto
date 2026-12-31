@@ -1,6 +1,7 @@
 # Shared by build.sh, link.sh and verify.sh. They set here, and they start
 # themselves again without the variables and functions of the caller. The
-# tools come from the selected Xcode.
+# argument --clean marks the second start. A shell option cannot, because
+# SHELLOPTS sets options. The tools come from the selected Xcode.
 
 # The target of the recipe cc-macos-arm64/1 in kotowari/05-toolchain.md.
 target=14.0

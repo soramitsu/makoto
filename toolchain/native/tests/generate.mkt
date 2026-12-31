@@ -383,9 +383,10 @@ fn element(g: &mut Gen, q: usize) uses io {
 fn part(g: &mut Gen, q: usize, writes: bool) uses io {
     name(&g, q);
     let mut what = pick(&mut g, 10);
-    // The seed takes no length of a vector as the start of a range that is
-    // lent for writing.
-    if writes && what > 6 && what < 9 { what = 6; }
+    // The seed lends a range of a sequence for writing if the length is only
+    // used as its end, and lends no range of a field with 64-bit elements.
+    if writes && seq(&g, q, 6) != 0 { what = 0; }
+    if writes && what > 5 && what < 9 { what = 5; }
     if what < 5 { return; }
     print_str("[");
     if seq(&g, q, 1) == ARRAY {
@@ -447,6 +448,10 @@ fn record(g: &mut Gen, kind: usize, depth: usize) uses io {
         let written = call(&mut g, f, depth);
         if written { return; }
     }
+    // A call in one argument could lend a struct that another one reads,
+    // which the seed refuses.
+    let calls = g.calls;
+    g.calls = 0;
     print_str("mk");
     print_uint(kind as u64);
     print_str("(");
@@ -465,6 +470,7 @@ fn record(g: &mut Gen, kind: usize, depth: usize) uses io {
         record(&mut g, 0, 0);
     }
     print_str(")");
+    g.calls = calls;
 }
 
 fn atom(g: &mut Gen, ty: usize) uses io {
@@ -1388,6 +1394,8 @@ fn examine(g: &mut Gen, depth: usize) -> bool uses io {
 
 fn variants(g: &mut Gen, depth: usize) -> bool uses io {
     print_str("match me(");
+    let calls = g.calls;
+    g.calls = 0;
     expr(&mut g, 4, 1);
     let mut i: usize = 0;
     while i < 4
@@ -1399,6 +1407,7 @@ fn variants(g: &mut Gen, depth: usize) -> bool uses io {
         i += 1;
     }
     print_str(") {\nE::A => ");
+    g.calls = calls;
     let mut open = body(&mut g, depth, 2);
     let count = g.count;
     if g.count + 2 < VARS {

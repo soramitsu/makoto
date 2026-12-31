@@ -1,0 +1,58 @@
+// The files that `kamotsu` carries: the standard library, the C sources of
+// the host runtime and the proof library. recipe/archive.sh writes them
+// one after another, each as a line `PATH SIZE` and that many bytes.
+//
+// The member `inventory.json` is a canonical JSON array of [path, SHA-256]
+// for every file that the tool was built from. Its digest identifies the
+// toolchain.
+use cert_text::byte;
+use cert_text::put;
+use src_object::Object;
+use std::byte_index::compare;
+
+pub const INVENTORY: [u8; 14] = b"inventory.json";
+
+// Every carried file. `problem` says why the archive cannot be used.
+pub fn load(problem: &mut Vec<u8>) -> Object uses alloc,env {
+    let mut all: Vec<u8> = vec_new();
+    let mut part = [0u8;32768];
+    let mut size = host_calls::sys_embedded(0,&mut part);
+    while size > 0 {
+        put(&mut all,&part[0..size as usize]);
+        size = host_calls::sys_embedded(all.len() as u64,&mut part);
+    }
+    let mut out = src_object::empty();
+    if size < 0 || all.len() == 0 { put(&mut problem,b"this program was built without its carried files"); return out; }
+    let mut at = 0usize;
+    while at < all.len() decreases all.len()-at {
+        let start = at;
+        while at < all.len() && all[at] != 10 decreases all.len()-at { at += 1; }
+        let line = cert_text::copy(&all[start..at]);
+        let name = cert_text::word(&line,0);
+        let words = cert_text::word(&line,1);
+        let count = match cert_names::parse_decimal(&words) { Some(n) => n as usize, None => all.len(), };
+        if at == all.len() || name.len() == 0 || count > all.len()-at-1 {
+            put(&mut problem,b"the carried files of this program are damaged");
+            return src_object::empty();
+        }
+        at += 1;
+        src_object::add(&mut out,&name,&all[at..at+count],false);
+        at += count;
+    }
+    out
+}
+
+pub fn file(o: &Object, name: &[u8]) -> Vec<u8> uses alloc {
+    match src_object::find(&o,&name) { Some(i) => src_object::contents(&o,i), None => cert_text::copy(b""), }
+}
+
+pub fn build_digest(o: &Object) -> Vec<u8> uses alloc {
+    let words = file(&o,&INVENTORY);
+    cert_digest::of(b"tool",&words)
+}
+
+// Whether a carried path is a file of the standard library, and its name.
+pub fn standard(path: &[u8]) -> Vec<u8> uses alloc {
+    if path.len() > 4 && compare(&path[0..4],b"std/") == 0 { return cert_text::copy(&path[4..path.len()]); }
+    cert_text::copy(b"")
+}

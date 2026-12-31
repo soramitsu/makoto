@@ -1,0 +1,122 @@
+// Replace a call that occurs outside of every local scope by its body, or
+// split on a condition that occurs there. The matcher never enters a scope,
+// so a new term has the scope of the old one.
+use np_cases::children;
+use np_cases::plain;
+use np_compute::Rules;
+use np_goal::Goal;
+use np_goal::copy_goal;
+use np_goal::fail;
+use np_map::append;
+use np_map::get;
+use np_map::new_table;
+use np_map::pop;
+use np_map::set;
+use np_term::NO_SLOT;
+use np_term::choice;
+use np_term::is_op;
+use np_term::left;
+use np_term::operands;
+use np_term::slot;
+use ob_induction::Goals;
+use ob_induction::add_goal;
+use ob_term::APP;
+use ob_term::FALSE;
+use ob_term::IMP;
+use ob_term::SPECFN;
+use ob_term::TRUE;
+use ob_term::Terms;
+use ob_term::arg;
+use ob_term::kind;
+use ob_term::leaf;
+use ob_term::mk;
+use ob_term::not;
+use ob_term::push;
+
+const MOST: usize = 96;
+
+// The calls of a goal, or its conditions, in the order that numbers them.
+pub fn collect(g: &Goal, calls: bool, t: &Terms) -> Vec<u64> uses alloc {
+    let mut todo = np_goal::duplicate(&g.hyps);
+    push(&mut todo,g.claim);
+    let mut seen = new_table();
+    let mut out: Vec<u64> = vec_new();
+    let mut budget = 12000usize;
+    while todo.len() > 0 && budget > 0 && out.len() < MOST {
+        let a = pop(&mut todo);
+        budget -= 1;
+        let k = kind(&t,a);
+        let mut found = 0u64;
+        if calls { if k == APP { if kind(&t,arg(&t,a,0)) == SPECFN { found = a; } } }
+        else if choice(k) != NO_SLOT { found = arg(&t,a,choice(k)); }
+        else if is_op(&t,a,IMP) { found = left(&t,a); }
+        if found != 0 && kind(&t,found) != TRUE && kind(&t,found) != FALSE && get(&seen,found) == 0 {
+            set(&mut seen,found,1);
+            push(&mut out,found);
+        }
+        // The next term is the last one of the stack.
+        let parts = children(a,&t);
+        let mut i = parts.len();
+        while i > 0 { i -= 1; push(&mut todo,parts[i]); }
+    }
+    out
+}
+
+// 0 when a limit is reached.
+fn replace(a: u64, from: u64, to: u64, depth: usize, fuel: &mut usize, t: &mut Terms) -> u64 uses alloc {
+    if depth > 128 || fuel == 0 { return 0; }
+    fuel -= 1;
+    if a == from { return to; }
+    let k = kind(&t,a);
+    if !plain(k) { return a; }
+    let mut xs = operands(&t,a);
+    // The head of a call stays.
+    let mut i = if k == APP { 1usize } else { 0usize };
+    while slot(k,xs.len(),i) != NO_SLOT {
+        let at = slot(k,xs.len(),i);
+        let x = replace(xs[at],from,to,depth+1,&mut fuel,&mut t);
+        if x == 0 { return 0; }
+        xs[at] = x;
+        i += 1;
+    }
+    mk(k,&xs,&mut t)
+}
+
+fn substitute(g: &mut Goal, from: u64, to: u64, t: &mut Terms) -> bool uses alloc {
+    let mut fuel = 65536usize;
+    let claim = replace(g.claim,from,to,0,&mut fuel,&mut t);
+    if claim == 0 { return fail(&mut g,b"native proof limit: derivation tree",&mut t); }
+    g.claim = claim;
+    for i in 0usize..g.hyps.len() {
+        let h = replace(g.hyps[i],from,to,0,&mut fuel,&mut t);
+        if h == 0 { return fail(&mut g,b"native proof limit: derivation tree",&mut t); }
+        g.hyps[i] = h;
+    }
+    true
+}
+
+pub fn call(r: &Rules, g: &mut Goal, index: u64, t: &mut Terms) -> bool uses alloc {
+    let all = collect(&g,true,&t);
+    if index >= all.len() as u64 { return fail(&mut g,b"unobserved proof term",&mut t); }
+    let a = all[index as usize];
+    let outer = np_goal::outer_table(&g);
+    let body = ob_copy::observed_body(&r.d.bodies,a,&outer,&mut t);
+    if body == 0 { return fail(&mut g,b"ineligible observed declaration",&mut t); }
+    substitute(&mut g,a,body,&mut t)
+}
+
+// Append the case where the condition holds and the one where it does not.
+// Both keep it as a premise.
+pub fn condition(g: &mut Goal, index: u64, out: &mut Goals, t: &mut Terms) -> bool uses alloc {
+    let all = collect(&g,false,&t);
+    if index >= all.len() as u64 { return fail(&mut g,b"unobserved proof term",&mut t); }
+    let a = all[index as usize];
+    for side in 0usize..2 {
+        let mut part = copy_goal(&g);
+        let value = leaf(if side == 0 { TRUE } else { FALSE },&mut t);
+        if !substitute(&mut part,a,value,&mut t) { g.why = part.why; return false; }
+        if side == 0 { push(&mut part.hyps,a); } else { push(&mut part.hyps,not(a,&mut t)); }
+        add_goal(&mut out,&part);
+    }
+    true
+}

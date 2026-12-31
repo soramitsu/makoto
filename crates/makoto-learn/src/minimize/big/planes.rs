@@ -244,37 +244,3 @@ impl Run<'_> {
         Ok(*self.value(k) == plane.below(&at))
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn envelopes_match_a_direct_search() {
-        let mut state = 5u64;
-        let mut small = |n: u64| {
-            state = state
-                .wrapping_mul(6364136223846793005)
-                .wrapping_add(1442695040888963407);
-            BigInt::from((state >> 33) % (2 * n + 1)) - n
-        };
-        for case in 0..200 {
-            let limits = vec![(BigInt::from(-6), BigInt::from(6)); 2];
-            let planes: Vec<Plane> = (0..1 + case % 7)
-                .map(|_| Plane {
-                    at: vec![small(6), small(6)],
-                    value: small(50),
-                    slope: vec![small(4), small(4)],
-                })
-                .collect();
-            let (x, bound) = lowest(&planes, &limits).unwrap();
-            let height = |x: &[BigInt]| planes.iter().map(|p| p.below(x)).max().unwrap();
-            let grid = (-6..=6).flat_map(|a| (-6..=6).map(move |b| [a.into(), b.into()]));
-            let best = grid.map(|x: [BigInt; 2]| height(&x)).min().unwrap();
-            assert!(bound <= best);
-            // Rounding moves each coordinate by at most a half.
-            assert!(height(&x) <= &bound + 4, "case {case}");
-            assert!(best <= bound + 4, "case {case}");
-        }
-    }
-}

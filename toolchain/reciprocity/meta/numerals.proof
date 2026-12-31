@@ -1,0 +1,399 @@
+; Peano recurrence. Starting at a, apply step exactly n times.
+; Addition uses a successor step. Multiplication by ten starts
+; at zero and adds ten per iteration. No arithmetic oracle.
+(type PdUnary (-> BiI BiI))
+(def PdIter (-> PdUnary BiI BiI BiI Prop)
+  (fn step PdUnary a BiI n BiI z BiI (Pi P (-> BiI BiI Prop)
+    (-> (P BiZ a) (Pi i BiI y BiI (-> (P i y) (P (BiS i) (step y)))) (P n z)))))
+(thm PdBase (Pi step PdUnary a BiI (PdIter step a BiZ a))
+  (fn step PdUnary a BiI P (-> BiI BiI Prop) base (P BiZ a)
+      next (Pi i BiI y BiI (-> (P i y) (P (BiS i) (step y)))) base))
+(thm PdNext
+  (Pi step PdUnary a BiI i BiI y BiI
+    (-> (PdIter step a i y) (PdIter step a (BiS i) (step y))))
+  (fn step PdUnary a BiI i BiI y BiI prev (PdIter step a i y)
+      P (-> BiI BiI Prop) base (P BiZ a) next (Pi k BiI x BiI (-> (P k x) (P (BiS k) (step x))))
+    (next i y (prev P base next))))
+(thm PdTotal
+  (Pi step PdUnary a BiI n BiI (-> (BiNat n)
+    (Pi p Prop (-> (Pi z BiI (-> (PdIter step a n z) p)) p))))
+  (fn step PdUnary a BiI n BiI nat (BiNat n)
+    (let F (fn i BiI (Pi p Prop (-> (Pi z BiI (-> (PdIter step a i z) p)) p)))
+      (nat F
+        (fn p Prop use (Pi z BiI (-> (PdIter step a BiZ z) p)) (use a (PdBase step a)))
+        (fn i BiI rec (F i) p Prop use (Pi z BiI (-> (PdIter step a (BiS i) z) p))
+          (rec p (fn y BiI prev (PdIter step a i y)
+            (use (step y) (PdNext step a i y prev)))))))))
+(def PdPlus (-> BiI BiI BiI Prop) (PdIter BiS))
+(def PdScale (-> BiI BiI Prop) (PdIter BnTen BiZ))
+(def PdAscii PdUnary (fn d BiI (BlP8 (BlP8 (BlP8 (BlP8 (BlP8 (BlP8 d))))))))
+(def PdByte (-> BiI Prop) (fn b BiI (And (BiLe Pk48 b) (BiLe b Pk57))))
+(def PdGate (-> BiI BiI Prop)
+  (fn b BiI n BiI (And (PdByte b) (And (BiLe n Pk9) (Or (BiNe b Pk48) (BiLe n Pk1))))))
+(thm PdSmallGuards (Pi b BiI n BiI (-> (PdSmallGate b n) (PdGate b n)))
+  (fn b BiI n BiI gate (PdSmallGate b n) gate))
+(thm PdJointGuards (Pi b BiI n BiI (-> (PdJointGate b n) (PdGate b n)))
+  (fn b BiI n BiI gate (PdJointGate b n) gate))
+(thm PdCancel8
+  (-> BiInj (Pi i BiI j BiI (-> (BiLe (BlP8 i) (BlP8 j)) (BiLe i j))))
+  (fn inj BiInj i BiI j BiI h (BiLe (BlP8 i) (BlP8 j))
+    (let a (fn x BiI (BiS (BiS x))) (let b (fn x BiI (a (a x)))
+    (let down2 (fn x BiI y BiI q (BiLe (a x) (a y))
+      (BiDown inj x y (BiDown inj (BiS x) (BiS y) q)))
+    (let down4 (fn x BiI y BiI q (BiLe (b x) (b y))
+      (down2 x y (down2 (a x) (a y) q)))
+      (down4 i j (down4 (b i) (b j) h))))))))
+(thm PdDigitBound
+  (-> BiInj (Pi b BiI d BiI (-> (PdSmallByte b) (BiEq b (PdOffset d)) (BiLe d Pk9))))
+  (fn inj BiInj b BiI d BiI digit (PdSmallByte b) sub (BiEq b (PdOffset d))
+    (let drop (PdCancel8 inj)
+    (let a (fn x BiI (BlP8 (BlP8 x)))
+    (let drop2 (fn x BiI y BiI h (BiLe (a x) (a y)) (drop x y (drop (BlP8 x) (BlP8 y) h)))
+      (drop2 d Pk9 (drop2 (a d) (a Pk9) (drop2 (a (a d)) (a (a Pk9))
+        (sub (fn x BiI (BiLe x Pk57)) (right (BiLe Pk48 b) (BiLe b Pk57) digit))))))))))
+(thm PdSubtract
+  (Pi b BiI (-> (BiLe Pk48 b)
+    (Pi p Prop (-> (Pi d BiI (-> (BiNat d) (BiEq b (PdAscii d)) p)) p))))
+  (fn b BiI ge (BiLe Pk48 b)
+    (let F (fn x BiI (Pi p Prop (-> (Pi d BiI (-> (BiNat d) (BiEq x (PdAscii d)) p)) p)))
+      (ge F
+        (fn p Prop use (Pi d BiI (-> (BiNat d) (BiEq Pk48 (PdAscii d)) p))
+          (use BiZ (BiSelf BiZ) (BiRefl Pk48)))
+        (fn x BiI prev (F x) p Prop use (Pi d BiI (-> (BiNat d) (BiEq (BiS x) (PdAscii d)) p))
+          (prev p (fn d BiI nat (BiNat d) eq (BiEq x (PdAscii d))
+            (use (BiS d) (BiNext BiZ d nat) (BiSuccEq x (PdAscii d) eq)))))))))
+; The independent spelling relation appends digit d as byte 48+d,
+; increments length, and assigns the accumulated value v*10+d.
+(type PdSpec (-> MdName BiI BiI Prop))
+(def PdDigits PdSpec
+  (fn n MdName len BiI value BiI (Pi P PdSpec
+    (-> (P BnNil BiZ BiZ)
+      (Pi a MdName i BiI v BiI d BiI m BiI y BiI
+        (-> (P a i v) (BiNat d) (BiLe d Pk9) (PdScale v m) (PdPlus m d y)
+          (P (BnPut a (PdAscii d)) (BiS i) y)))
+      (P n len value)))))
+(thm PdEmpty (PdDigits BnNil BiZ BiZ)
+  (fn P PdSpec base (P BnNil BiZ BiZ)
+    add (Pi a MdName i BiI v BiI d BiI m BiI y BiI
+      (-> (P a i v) (BiNat d) (BiLe d Pk9) (PdScale v m) (PdPlus m d y)
+        (P (BnPut a (PdAscii d)) (BiS i) y))) base))
+(thm PdAppend
+  (Pi a MdName i BiI v BiI d BiI m BiI y BiI
+    (-> (PdDigits a i v) (BiNat d) (BiLe d Pk9) (PdScale v m) (PdPlus m d y)
+      (PdDigits (BnPut a (PdAscii d)) (BiS i) y)))
+  (fn a MdName i BiI v BiI d BiI m BiI y BiI prev (PdDigits a i v)
+      nat (BiNat d) bound (BiLe d Pk9) mul (PdScale v m) sum (PdPlus m d y)
+      P PdSpec base (P BnNil BiZ BiZ)
+      add (Pi b MdName j BiI w BiI e BiI u BiI z BiI
+        (-> (P b j w) (BiNat e) (BiLe e Pk9) (PdScale w u) (PdPlus u e z)
+          (P (BnPut b (PdAscii e)) (BiS j) z)))
+    (add a i v d m y (prev P base add) nat bound mul sum)))
+
+; Success of the small reader's decimal loop. The subtraction result
+; is a natural d with offset+d equal to the byte. The accumulator
+; update uses the projected multiplier, followed by ordinary addition.
+(type PdState (-> BiI BiI BiI Prop))
+(def PdStep (-> ByteStream PdState Prop)
+  (fn s ByteStream R PdState
+    (Pi k BiI len BiI v BiI d BiI m BiI y BiI
+      (-> (R k len v) (PdSmallByte (s k)) (BiNat d) (BiEq (s k) (PdOffset d))
+          (PdIter PdStride BiZ v m) (PdPlus m d y) (R (BiS k) (BiS len) y)))))
+(def PdScan (-> ByteStream BiI PdState)
+  (fn s ByteStream i BiI j BiI len BiI v BiI
+    (Pi R PdState (-> (R i BiZ BiZ) (PdStep s R) (R j len v)))))
+(thm PdStart
+  (Pi s ByteStream i BiI (PdScan s i i BiZ BiZ))
+  (fn s ByteStream i BiI R PdState init (R i BiZ BiZ) next (PdStep s R) init))
+(thm PdAdvance
+  (Pi s ByteStream i BiI (PdStep s (PdScan s i)))
+  (fn s ByteStream i BiI k BiI len BiI v BiI d BiI m BiI y BiI
+      prev (PdScan s i k len v) check (PdSmallByte (s k)) nat (BiNat d)
+      sub (BiEq (s k) (PdOffset d)) mul (PdIter PdStride BiZ v m) sum (PdPlus m d y)
+      R PdState init (R i BiZ BiZ) next (PdStep s R)
+    (next k len v d m y (prev R init next) check nat sub mul sum)))
+
+; Keep the original first byte as well as the current slice. The
+; canonical zero test takes its operand from exactly this position.
+(def PdInitial (-> ByteStream BiI BiI MdName BiI Prop)
+  (fn s ByteStream i BiI k BiI n MdName len BiI
+    (Or (And (BiEq k i) (BiSame n BnNil))
+        (And (BiLt BiZ len) (PkStarts n (s i))))))
+(thm PdInitialPush
+  (Pi s ByteStream i BiI k BiI n MdName len BiI
+    (-> (BiNat len) (PdInitial s i k n len) (PdInitial s i (BiS k) (BnPut n (s k)) (BiS len))))
+  (fn s ByteStream i BiI k BiI n MdName len BiI nl (BiNat len) h (PdInitial s i k n len)
+    (let G (And (BiLt BiZ (BiS len)) (PkStarts (BnPut n (s k)) (s i)))
+      (inr (And (BiEq (BiS k) i) (BiSame (BnPut n (s k)) BnNil)) G
+        (h G
+          (fn empty (And (BiEq k i) (BiSame n BnNil))
+            (empty G
+              (fn same (BiEq k i) nil (BiSame n BnNil)
+                (pair (BiLt BiZ (BiS len)) (PkStarts (BnPut n (s k)) (s i))
+                  (BiUp BiZ len nl)
+                  (fn P (-> MdName Prop) init (P (BnPut BnNil (s i)))
+                      step (Pi x MdName c BiI (-> (P x) (P (BnPut x c))))
+                    (BiRev n BnNil nil (fn y MdName (P (BnPut y (s k))))
+                      (BiSym k i same (fn j BiI (P (BnPut BnNil (s j)))) init)))))))
+          (fn prev (And (BiLt BiZ len) (PkStarts n (s i)))
+            (prev G (fn nonempty (BiLt BiZ len) first (PkStarts n (s i))
+              (pair (BiLt BiZ (BiS len)) (PkStarts (BnPut n (s k)) (s i))
+                (BiNext Pk1 len nonempty)
+                (fn P (-> MdName Prop) init (P (BnPut BnNil (s i)))
+                    step (Pi x MdName c BiI (-> (P x) (P (BnPut x c))))
+                  (step n (s k) (first P init step))))))))))))
+(def PdEvidence (-> ByteStream BiI PdState)
+  (fn s ByteStream i BiI j BiI len BiI v BiI (Pi p Prop (-> (Pi n MdName
+    (-> (BnSlice s i j n) (BiNat len) (PdInitial s i j n len) (PdDigits n len v) p)) p))))
+(thm PdScanSound
+  (-> BiInj (Pi s ByteStream i BiI j BiI len BiI v BiI
+    (-> (PdScan s i j len v) (PdEvidence s i j len v))))
+  (fn inj BiInj s ByteStream i BiI j BiI len BiI v BiI scan (PdScan s i j len v)
+    (scan (PdEvidence s i)
+      (fn p Prop use (Pi n MdName
+          (-> (BnSlice s i i n) (BiNat BiZ) (PdInitial s i i n BiZ) (PdDigits n BiZ BiZ) p))
+        (use BnNil (BnStart s i) (BiSelf BiZ)
+          (inl (And (BiEq i i) (BiSame BnNil BnNil))
+            (And (BiLt BiZ BiZ) (PkStarts BnNil (s i)))
+            (pair (BiEq i i) (BiSame BnNil BnNil) (BiRefl i) (BiId BnNil))) PdEmpty))
+      (fn k BiI l BiI x BiI d BiI m BiI y BiI prev (PdEvidence s i k l x)
+          check (PdSmallByte (s k)) nat (BiNat d) sub (BiEq (s k) (PdOffset d))
+          mul (PdIter PdStride BiZ x m) sum (PdPlus m d y)
+          p Prop use (Pi n MdName (-> (BnSlice s i (BiS k) n) (BiNat (BiS l))
+            (PdInitial s i (BiS k) n (BiS l)) (PdDigits n (BiS l) y) p))
+        (prev p (fn n MdName slice (BnSlice s i k n) nl (BiNat l)
+            first (PdInitial s i k n l) exact (PdDigits n l x)
+          (use (BnPut n (s k)) (BnPush s i k n slice) (BiNext BiZ l nl)
+            (PdInitialPush s i k n l nl first)
+            (BiSym (s k) (PdOffset d) sub (fn b BiI (PdDigits (BnPut n b) (BiS l) y))
+              (PdAppend n l x d m y exact nat (PdDigitBound inj (s k) d check sub) mul sum)))))))))
+(def PdCanonical (-> MdName BiI Prop)
+  (fn n MdName value BiI (Pi p Prop
+    (-> (Pi len BiI first BiI (-> (BiLt BiZ len) (PkStarts n first)
+      (PdGate first len) (PdDigits n len value) p)) p))))
+(thm PdCanonicalValue
+  (-> BiInj BiSep (Pi s ByteStream i BiI j BiI n MdName len BiI v BiI
+    (-> (BiNat i) (BiLt i j) (BnSlice s i j n) (PdGate (s i) len)
+        (PdScan s i j len v) (PdCanonical n v))))
+  (fn inj BiInj sep BiSep s ByteStream i BiI j BiI n MdName len BiI v BiI
+      ni (BiNat i) nonempty (BiLt i j) slice (BnSlice s i j n)
+      guard (PdGate (s i) len) scan (PdScan s i j len v)
+    (PdScanSound inj s i j len v scan (PdCanonical n v)
+      (fn name MdName bytes (BnSlice s i j name) nl (BiNat len)
+          first (PdInitial s i j name len) val (PdDigits name len v)
+        (BnUnique inj sep s i j name n ni bytes slice (fn m MdName (PdCanonical m v))
+          (fn p Prop use (Pi l BiI b BiI (-> (BiLt BiZ l) (PkStarts name b)
+              (PdGate b l) (PdDigits name l v) p))
+            (first p
+              (fn empty (And (BiEq j i) (BiSame name BnNil))
+                (BiStrict inj sep i ni
+                  (left (BiEq j i) (BiSame name BnNil) empty (BiLt i) nonempty) p))
+              (fn start (And (BiLt BiZ len) (PkStarts name (s i)))
+                (use len (s i) (left (BiLt BiZ len) (PkStarts name (s i)) start)
+                  (right (BiLt BiZ len) (PkStarts name (s i)) start) guard val)))))))))
+
+; A successful NUM copy appends each checked byte. Recover one
+; common accumulator by constructing subtraction, multiplication
+; and addition witnesses, then advance both scans at that value.
+(thm PdNextNat (Pi x BiI (-> (BiNat x) (BiNat (BiS x)))) (BiNext BiZ))
+(thm PdTenNat (Pi x BiI (-> (BiNat x) (BiNat (BnTen x))))
+  (fn x BiI nx (BiNat x)
+    (let twice (fn i BiI h (BiNat i) (PdNextNat (BiS i) (PdNextNat i h)))
+    (let four (fn i BiI h (BiNat i) (twice (BiS (BiS i)) (twice i h)))
+      (twice (BlP8 x) (four (BiS (BiS (BiS (BiS x)))) (four x nx)))))))
+(thm PdIterNat
+  (Pi f PdUnary a BiI n BiI x BiI
+    (-> (BiNat a) (Pi i BiI (-> (BiNat i) (BiNat (f i)))) (PdIter f a n x) (BiNat x)))
+  (fn f PdUnary a BiI n BiI x BiI na (BiNat a)
+      closed (Pi i BiI (-> (BiNat i) (BiNat (f i)))) run (PdIter f a n x)
+    (run (fn j BiI y BiI (BiNat y)) na (fn j BiI y BiI (closed y)))))
+(def PdCopy (-> ByteStream BiI BiI ByteStream BiI BiI BiI Prop)
+  (fn s ByteStream i BiI j BiI g ByteStream a BiI b BiI len BiI
+    (Pi R PdState (-> (R i a BiZ)
+      (Pi k BiI u BiI l BiI (-> (R k u l) (PdJointByte (s k)) (BiEq (s k) (g u))
+        (R (BiS k) (BiS u) (BiS l)))) (R j b len)))))
+(def PdCommon (-> ByteStream BiI ByteStream BiI PdState)
+  (fn s ByteStream i BiI g ByteStream a BiI j BiI b BiI len BiI
+    (Pi p Prop (-> (Pi v BiI
+      (-> (BiNat v) (PdScan s i j len v) (PdScan g a b len v) p)) p))))
+(thm PdCopySound
+  (Pi s ByteStream i BiI j BiI g ByteStream a BiI b BiI len BiI
+    (-> (PdCopy s i j g a b len) (PdCommon s i g a j b len)))
+  (fn s ByteStream i BiI j BiI g ByteStream a BiI b BiI len BiI
+      copy (PdCopy s i j g a b len)
+    (copy (PdCommon s i g a)
+      (fn p Prop use (Pi v BiI (-> (BiNat v) (PdScan s i i BiZ v) (PdScan g a a BiZ v) p))
+        (use BiZ (BiSelf BiZ) (PdStart s i) (PdStart g a)))
+      (fn k BiI u BiI l BiI prior (PdCommon s i g a k u l)
+          checked (PdJointByte (s k)) byte (BiEq (s k) (g u))
+          p Prop use (Pi v BiI (-> (BiNat v)
+            (PdScan s i (BiS k) (BiS l) v) (PdScan g a (BiS u) (BiS l) v) p))
+        (prior p (fn v BiI nv (BiNat v) leftRun (PdScan s i k l v) rightRun (PdScan g a u l v)
+          (PdSubtract (s k) (left (BiLe Pk48 (s k)) (BiLe (s k) Pk57) checked) p
+            (fn d BiI nd (BiNat d) delta (BiEq (s k) (PdAscii d))
+              (PdTotal BnTen BiZ v nv p (fn m BiI mul (PdScale v m)
+                (PdTotal BiS m d nd p (fn y BiI sum (PdPlus m d y)
+                  (use y
+                    (PdIterNat BiS m d y (PdIterNat BnTen BiZ v m (BiSelf BiZ) PdTenNat mul) PdNextNat sum)
+                    (PdAdvance s i k l v d m y leftRun checked nd delta mul sum)
+                    (PdAdvance g a u l v d m y rightRun (byte PdSmallByte checked) nd
+                      (byte (fn c BiI (BiEq c (PdOffset d))) delta) mul sum))))))))))))))
+
+; Bridge from the raw payload to the von Neumann numeral in the
+; independent typing signature. Zero and successor determine all
+; valid payloads. The emitter contract makes no mention of spelling.
+(def PdOrdinal (-> BiI V Prop)
+  (fn i BiI x V (Pi P (-> BiI V Prop) (-> (P BiZ VEmpty)
+    (Pi j BiI y V (-> (P j y) (P (BiS j) (VNext y)))) (P i x)))))
+(def PdCode (-> BiI KT Prop)
+  (fn i BiI e KT (Pi p Prop (-> (Pi x V (-> (PdOrdinal i x) (McSame (KsLiteral x) e) p)) p))))
+(def PdNumber PkGlobals
+  (fn n MdName e KT (Pi p Prop (-> (Pi v BiI (-> (PdCanonical n v) (PdCode v e) p)) p))))
+(thm PdOrdinalNat
+  (Pi i BiI x V (-> (PdOrdinal i x) (VNOrd x)))
+  (fn i BiI x V ordinal (PdOrdinal i x) P (-> V Prop) h (VNClosed P)
+    (h (P x) (fn zero (P VEmpty) next (Pi y V (-> (P y) (P (VNext y))))
+      (ordinal (fn j BiI v V (P v)) zero (fn j BiI next))))))
+(thm PdNumberType
+  (Pi U V n MdName e KT (-> (PdNumber n e) (KsLookup (MbSmall U) e MbNat)))
+  (fn U V n MdName e KT number (PdNumber n e) R KSig rows (MbSmall U R)
+    (number (R e MbNat)
+      (fn i BiI canonical (PdCanonical n i) code (PdCode i e)
+        (code (R e MbNat)
+          (fn x V value (PdOrdinal i x) same (McSame (KsLiteral x) e)
+            (same (fn t KT (R t MbNat))
+              (right (MbPrimitives U R) (MbNumbers U R) rows (R (KsLiteral x) MbNat)
+                (fn ty (R MbNat MbType)
+                    lit (Pi v V (-> (VNOrd v) (R (KsLiteral v) MbNat)))
+                    succ (R (KsLiteral VSucc) (KPi MbNat MbNat))
+                    ind (R (KsLiteral (VNRec VProp)) (RcSyntax UvZero))
+                    rec (R (KsLiteral (VNRec U)) (RcSyntax (UvSucc UvZero)))
+                  (lit x (PdOrdinalNat i x value)))))))))))
+
+; The small scanner returns node(LIT,v,0). The graph callback is
+; the complete byte append and node(NUM,start,len) operation. It
+; refers to the graph bytes at the stored starting offset. An
+; implementation must keep earlier decoded handles stable and
+; return a live node with the indicated raw numeral.
+(def PdLiteralOk (-> MsDecode PkEmit Prop)
+  (fn d MsDecode node PkEmit (Pi v BiI s MsState x MsWord t MsState
+    (-> (node Pk5 v s x t) (PaDone d s x t (PdCode v))))))
+(type PdGraph (-> ByteStream BiI BiI MsState MsWord MsState Prop))
+(def PdGraphOk (-> MsDecode PdGraph Prop)
+  (fn d MsDecode graph PdGraph (Pi g ByteStream a BiI b BiI len BiI v BiI s MsState x MsWord t MsState
+    (-> (graph g a len s x t) (PdScan g a b len v) (PaDone d s x t (PdCode v))))))
+(def PdSmallRead (-> PkEmit PaRead)
+  (fn node PkEmit L PaCtx n MdName s MsState x MsWord t MsState
+    (Pi p Prop (-> (Pi src ByteStream i BiI j BiI len BiI v BiI
+      (-> (BiNat i) (BiLt i j) (BnSlice src i j n)
+          (PdSmallGate (src i) len) (PdScan src i j len v) (node Pk5 v s x t) p)) p))))
+(def PdJointRead (-> PdGraph PaRead)
+  (fn graph PdGraph L PaCtx n MdName s MsState x MsWord t MsState
+    (Pi p Prop (-> (Pi src ByteStream i BiI j BiI len BiI g ByteStream a BiI b BiI
+      (-> (BiNat i) (BiLt i j) (BnSlice src i j n)
+          (PdJointGate (src i) len) (PdCopy src i j g a b len) (graph g a len s x t) p)) p))))
+(thm PdReturn
+  (Pi d MsDecode n MdName s MsState x MsWord t MsState v BiI
+    (-> (PdCanonical n v) (PaDone d s x t (PdCode v)) (PaDone d s x t (PdNumber n))))
+  (fn d MsDecode n MdName s MsState x MsWord t MsState v BiI
+      canonical (PdCanonical n v) done (PaDone d s x t (PdCode v))
+    (PaMap d s x t (PdCode v) (PdNumber n) done
+      (fn e KT value (PdCode v e)
+          p Prop use (Pi y BiI (-> (PdCanonical n y) (PdCode y e) p))
+        (use v canonical value)))))
+(thm PdSmallOk
+  (-> BiInj BiSep (Pi d MsDecode node PkEmit
+    (-> (PdLiteralOk d node) (PaLeafOk d (PdSmallRead node) (PkUnbound PdNumber)))))
+  (fn inj BiInj sep BiSep d MsDecode node PkEmit coherent (PdLiteralOk d node)
+      L PaCtx n MdName s MsState x MsWord t MsState run (PdSmallRead node L n s x t)
+    (run (PaDone d s x t (PdNumber n))
+      (fn src ByteStream i BiI j BiI len BiI v BiI ni (BiNat i) ne (BiLt i j)
+          slice (BnSlice src i j n) gate (PdSmallGate (src i) len)
+          scan (PdScan src i j len v) emit (node Pk5 v s x t)
+        (PdReturn d n s x t v
+          (PdCanonicalValue inj sep src i j n len v ni ne slice (PdSmallGuards (src i) len gate) scan)
+          (coherent v s x t emit))))))
+(thm PdJointOk
+  (-> BiInj BiSep (Pi d MsDecode graph PdGraph
+    (-> (PdGraphOk d graph) (PaLeafOk d (PdJointRead graph) (PkUnbound PdNumber)))))
+  (fn inj BiInj sep BiSep d MsDecode graph PdGraph coherent (PdGraphOk d graph)
+      L PaCtx n MdName s MsState x MsWord t MsState run (PdJointRead graph L n s x t)
+    (let G (PaDone d s x t (PdNumber n))
+      (run G (fn src ByteStream i BiI j BiI len BiI g ByteStream a BiI b BiI
+          ni (BiNat i) ne (BiLt i j) slice (BnSlice src i j n) gate (PdJointGate (src i) len)
+          copy (PdCopy src i j g a b len) emit (graph g a len s x t)
+        (PdCopySound src i j g a b len copy G
+          (fn v BiI nv (BiNat v) scan (PdScan src i j len v) actual (PdScan g a b len v)
+            (PdReturn d n s x t v
+              (PdCanonicalValue inj sep src i j n len v ni ne slice (PdJointGuards (src i) len gate) scan)
+              (coherent g a b len v s x t emit actual)))))))))
+(thm PdSmallAtoms
+  (-> BiInj BiSep (Pi d MsDecode U V fixed PkEmit lit PkEmit lookup PaRead globals PkGlobals
+    (-> (PkEmitOk d fixed (PkCodesAt U)) (PdLiteralOk d lit)
+        (PaLeafOk d lookup (PkLookup globals))
+        (PaLeafOk d (PkSmallRead fixed (PdSmallRead lit) lookup) (PkSmallLeaf U PdNumber globals)))))
+  (fn inj BiInj sep BiSep d MsDecode U V fixed PkEmit lit PkEmit lookup PaRead globals PkGlobals
+      tags (PkEmitOk d fixed (PkCodesAt U)) coherent (PdLiteralOk d lit)
+    (PkSmallOk d U fixed (PdSmallRead lit) lookup PdNumber globals tags
+      (PdSmallOk inj sep d lit coherent))))
+(thm PdJointAtoms
+  (-> BiInj BiSep (Pi d MsDecode fixed PkEmit ext PaRead graph PdGraph lookup PaRead
+      paths PkGlobals globals PkGlobals
+    (-> (PkEmitOk d fixed PkSortCodes) (PaLeafOk d ext (PkUnbound paths))
+        (PdGraphOk d graph) (PaLeafOk d lookup (PkLookup globals))
+        (PaLeafOk d (PkJointRead fixed ext (PdJointRead graph) lookup)
+          (PkJointLeaf paths PdNumber globals)))))
+  (fn inj BiInj sep BiSep d MsDecode fixed PkEmit ext PaRead graph PdGraph lookup PaRead
+      paths PkGlobals globals PkGlobals tags (PkEmitOk d fixed PkSortCodes)
+      refs (PaLeafOk d ext (PkUnbound paths)) coherent (PdGraphOk d graph)
+    (PkJointOk d fixed ext (PdJointRead graph) lookup paths PdNumber globals tags refs
+      (PdJointOk inj sep d graph coherent))))
+
+; Refuse excess length and leading zero directly at the guard.
+(thm PdSingleZero
+  (Pi n BiI (-> (PdGate Pk48 n) (BiLe n Pk1)))
+  (fn n BiI g (PdGate Pk48 n)
+    (let A (BiNe Pk48 Pk48) (let B (BiLe n Pk1)
+      (right (BiLe n Pk9) (Or A B)
+        (right (PdByte Pk48) (And (BiLe n Pk9) (Or A B)) g)
+        B (fn ne A (ne (BiRefl Pk48) B)) (fn yes B yes))))))
+(thm PdNoLeadingZero
+  (-> BiInj BiSep (Pi n BiI (-> (BiLt Pk1 n) (Not (PdGate Pk48 n)))))
+  (fn inj BiInj sep BiSep n BiI long (BiLt Pk1 n) pass (PdGate Pk48 n)
+    (BiStrict inj sep Pk1 (PdNextNat BiZ (BiSelf BiZ))
+      (BiTrans Pk2 n Pk1 long (PdSingleZero n pass)))))
+(thm PdLeEight
+  (Pi a BiI (BiLe a (BlP8 a)))
+  (fn a BiI
+    (let step (BiNext a)
+      (step (BiS (BiS (BiS (BiS (BiS (BiS (BiS a)))))))
+       (step (BiS (BiS (BiS (BiS (BiS (BiS a))))))
+        (step (BiS (BiS (BiS (BiS (BiS a)))))
+         (step (BiS (BiS (BiS (BiS a))))
+          (step (BiS (BiS (BiS a)))
+           (step (BiS (BiS a))
+            (step (BiS a) (step a (BiSelf a))))))))))))
+(thm PdNoLong
+  (-> BiInj BiSep (Pi b BiI n BiI (-> (BiLt Pk9 n) (Not (PdGate b n)))))
+  (fn inj BiInj sep BiSep b BiI n BiI long (BiLt Pk9 n) pass (PdGate b n)
+    (let tail (Or (BiNe b Pk48) (BiLe n Pk1))
+      (BiStrict inj sep Pk9 (PdNextNat Pk8 (PdLeEight BiZ))
+        (BiTrans Pk10 n Pk9 long
+          (left (BiLe n Pk9) tail
+            (right (PdByte b) (And (BiLe n Pk9) tail) pass)))))))
+; A nontrivial instance of the source loop. The first iteration
+; increments zero, the second multiplies that result by ten.
+(thm PdScanTen
+  (Pi s ByteStream i BiI (-> (BiEq (s i) Pk49) (BiEq (s (BiS i)) Pk48)
+    (PdScan s i (BiS (BiS i)) Pk2 Pk10)))
+  (fn s ByteStream i BiI one (BiEq (s i) Pk49) zero (BiEq (s (BiS i)) Pk48)
+    (let nz (BiSelf BiZ) (let unit (PdNextNat BiZ nz)
+    (let lower (BiNext Pk48 Pk48 (BiSelf Pk48)) (let upper (PdLeEight Pk49)
+    (let first (BiSym (s i) Pk49 one PdByte (pair (BiLe Pk48 Pk49) (BiLe Pk49 Pk57) lower upper))
+    (let second (BiSym (s (BiS i)) Pk48 zero PdByte
+        (pair (BiLe Pk48 Pk48) (BiLe Pk48 Pk57)
+          (BiSelf Pk48) (BiTrans Pk48 Pk49 Pk57 lower upper)))
+      (PdAdvance s i (BiS i) Pk1 Pk1 BiZ Pk10 Pk10
+        (PdAdvance s i i BiZ BiZ Pk1 BiZ Pk1
+          (PdStart s i) first unit one (PdBase BnTen BiZ)
+          (PdNext BiS BiZ BiZ BiZ (PdBase BiS BiZ)))
+        second nz zero (PdNext BnTen BiZ BiZ BiZ (PdBase BnTen BiZ)) (PdBase BiS Pk10))))))))))

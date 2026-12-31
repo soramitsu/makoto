@@ -1,0 +1,778 @@
+// Recursive definitions that a proof may unfold by their equation.
+//
+// A definition is admitted when its recursion ends for a reason that is
+// visible twice: in the source expression and in the emitted declaration.
+// Both are walked on their own, with their own guards and their own count of
+// recursive calls. Two forms are admitted: the sum of a list of u64 values
+// over its last element, and a measure m whose natural value (m + 1).toNat
+// falls at every call. No proof and no other definition takes part.
+use std::bytes::equal;
+use core_ids::BINDER_ID;
+use core_ids::BINDER_RANGE;
+use core_ids::CLAUSE_PROP;
+use core_ids::INTTY_U64;
+use core_ids::LOCALDECL_TY;
+use core_ids::PROGRAM_SPEC_FNS;
+use core_ids::QUANTIFIER_0;
+use core_ids::QUANTIFIER_1;
+use core_ids::SPECBINARY_0;
+use core_ids::SPECBINARY_1;
+use core_ids::SPECBINARY_2;
+use core_ids::SPECBINOP_ADD;
+use core_ids::SPECBINOP_EQ;
+use core_ids::SPECBINOP_SUB;
+use core_ids::SPECBITS_1;
+use core_ids::SPECCALL_0;
+use core_ids::SPECCALL_1;
+use core_ids::SPECFIELD_0;
+use core_ids::SPECFN_BODY;
+use core_ids::SPECFN_DECREASES;
+use core_ids::SPECFN_LOCALS;
+use core_ids::SPECFN_PARAMS;
+use core_ids::SPECFN_RECURSIVE;
+use core_ids::SPECFN_REQUIRES;
+use core_ids::SPECFN_RET;
+use core_ids::SPECFN_SPAN;
+use core_ids::SPECKIND_ARRAY;
+use core_ids::SPECKIND_BIGBITS;
+use core_ids::SPECKIND_BINARY;
+use core_ids::SPECKIND_BOOL;
+use core_ids::SPECKIND_BOUND;
+use core_ids::SPECKIND_CALL;
+use core_ids::SPECKIND_CAPACITY;
+use core_ids::SPECKIND_COERCE;
+use core_ids::SPECKIND_EXISTS;
+use core_ids::SPECKIND_FIELD;
+use core_ids::SPECKIND_FORALL;
+use core_ids::SPECKIND_IF;
+use core_ids::SPECKIND_INT;
+use core_ids::SPECKIND_LET;
+use core_ids::SPECKIND_LIFT;
+use core_ids::SPECKIND_LOCAL;
+use core_ids::SPECKIND_MACHINE;
+use core_ids::SPECKIND_MAPDOM;
+use core_ids::SPECKIND_MAPGET;
+use core_ids::SPECKIND_MAPINSERT;
+use core_ids::SPECKIND_MAPREMOVE;
+use core_ids::SPECKIND_MATCH;
+use core_ids::SPECKIND_NEG;
+use core_ids::SPECKIND_NOT;
+use core_ids::SPECKIND_OLD;
+use core_ids::SPECKIND_REPEAT;
+use core_ids::SPECKIND_SEQCONCAT;
+use core_ids::SPECKIND_SEQINDEX;
+use core_ids::SPECKIND_SEQLEN;
+use core_ids::SPECKIND_SEQLIT;
+use core_ids::SPECKIND_SEQPUSH;
+use core_ids::SPECKIND_SEQSUBRANGE;
+use core_ids::SPECKIND_SEQUPDATE;
+use core_ids::SPECKIND_SETCONTAINS;
+use core_ids::SPECKIND_SETINSERT;
+use core_ids::SPECKIND_SETLEN;
+use core_ids::SPECKIND_SETREMOVE;
+use core_ids::SPECKIND_SOME;
+use core_ids::SPECKIND_STRUCT;
+use core_ids::SPECKIND_TAG;
+use core_ids::SPECKIND_VARIANT;
+use core_ids::SPECKIND_VIEW;
+use core_ids::SPECLET_0;
+use core_ids::SPECLET_1;
+use core_ids::SPECLET_2;
+use core_ids::SPECMACHINE_2;
+use core_ids::SPECPAIR_0;
+use core_ids::SPECPAIR_1;
+use core_ids::SPECREPEAT_0;
+use core_ids::SPECSTRUCT_1;
+use core_ids::SPECTRIPLE_0;
+use core_ids::SPECTRIPLE_1;
+use core_ids::SPECTRIPLE_2;
+use core_ids::SPECVARIANT_2;
+use core_ids::SPEC_KIND;
+use core_ids::SPEC_TY;
+use core_ids::TY_MATHINT;
+use core_ids::TY_SEQ;
+use image::Image;
+use image::get;
+use image::item;
+use image::len;
+use image::payload;
+use image::tag;
+use np_map::Table;
+use ob_render::new_env;
+use ob_render::spec_fn_term;
+use ob_term::ADD;
+use ob_term::AND;
+use ob_term::APP;
+use ob_term::CDITE;
+use ob_term::CITE;
+use ob_term::DITE;
+use ob_term::DIV;
+use ob_term::EQ;
+use ob_term::EXISTS;
+use ob_term::FORALL;
+use ob_term::GE;
+use ob_term::GT;
+use ob_term::HOLE;
+use ob_term::INFIX;
+use ob_term::INT;
+use ob_term::INT_C;
+use ob_term::ITE;
+use ob_term::LE;
+use ob_term::LET;
+use ob_term::LIST_C;
+use ob_term::LT;
+use ob_term::NE;
+use ob_term::NEG;
+use ob_term::NOT;
+use ob_term::SPECFN;
+use ob_term::SUB;
+use ob_term::Terms;
+use ob_term::VAR;
+use ob_term::app;
+use ob_term::arg;
+use ob_term::binder;
+use ob_term::call3;
+use ob_term::children;
+use ob_term::cst;
+use ob_term::infix;
+use ob_term::kind;
+use ob_term::leaf;
+use ob_term::mk1;
+use ob_term::mk3;
+use ob_term::mk4;
+use ob_term::name;
+use ob_term::no;
+use ob_term::not;
+use ob_term::num;
+use ob_term::push;
+use ob_term::seq_get;
+use ob_term::seq_len;
+use ob_term::t1;
+use ob_term::t2;
+use ob_term::var;
+use ob_term::yes;
+use ob_world::World;
+use ob_world::shape;
+
+// For each spec function whether it is the guarded sum, and why it is not a
+// countdown: 0 for a countdown, 1 for a function that is not recursive, else
+// the reason as a name plus 2.
+pub struct Schemas { pub sums: Vec<u64>, pub why: Vec<u64> }
+
+const MAX_DEPTH: usize = 128;
+const MAX_NODES: usize = 32768;
+const NO_MEASURE: u64 = 0;
+const SCALAR: u64 = 1;
+const INTERVAL: u64 = 2;
+const LENGTH: u64 = 3;
+
+// The measure of a definition: its form and the positions of its parameters.
+// An interval has the upper end first.
+#[derive(Copy)]
+struct Measure { form: u64, a: usize, b: usize }
+
+fn kind_of(p: &Image, e: u64) -> u64 { tag(&p,get(&p,e,SPEC_KIND)) }
+fn body_of(p: &Image, e: u64) -> u64 { payload(&p,get(&p,e,SPEC_KIND)) }
+fn math(p: &Image, ty: u64) -> bool { tag(&p,ty) == TY_MATHINT }
+
+fn is_length(p: &Image, e: u64, s: u64) -> bool {
+    if kind_of(&p,e) != SPECKIND_SEQLEN { return false; }
+    let a = body_of(&p,e);
+    kind_of(&p,a) == SPECKIND_LOCAL && body_of(&p,a) == s
+}
+fn is_numeral(p: &Image, e: u64, n: &[u8]) -> bool {
+    if kind_of(&p,e) != SPECKIND_INT { return false; }
+    let i = body_of(&p,e) as usize;
+    equal(&p.bytes[p.starts[i]..p.starts[i+1]],&n)
+}
+fn is_last(p: &Image, e: u64, s: u64) -> bool {
+    if kind_of(&p,e) != SPECKIND_BINARY { return false; }
+    let v = body_of(&p,e);
+    get(&p,v,SPECBINARY_0) == SPECBINOP_SUB && is_length(&p,get(&p,v,SPECBINARY_1),s) && is_numeral(&p,get(&p,v,SPECBINARY_2),b"1")
+}
+
+// `if len(s) == 0 { 0 } else { own(s[0..len(s) - 1]) + (s[len(s) - 1] as int) }`.
+// The exact form also excludes calls in erased expressions.
+fn sum_source(p: &Image, e: u64, s: u64, own: u64) -> bool {
+    if kind_of(&p,e) != SPECKIND_IF { return false; }
+    let v = body_of(&p,e);
+    let test = get(&p,v,SPECTRIPLE_0);
+    let more = get(&p,v,SPECTRIPLE_2);
+    if kind_of(&p,test) != SPECKIND_BINARY || kind_of(&p,more) != SPECKIND_BINARY { return false; }
+    let q = body_of(&p,test);
+    let plus = body_of(&p,more);
+    if get(&p,q,SPECBINARY_0) != SPECBINOP_EQ || get(&p,plus,SPECBINARY_0) != SPECBINOP_ADD { return false; }
+    let call = get(&p,plus,SPECBINARY_1);
+    let lifted = get(&p,plus,SPECBINARY_2);
+    if kind_of(&p,call) != SPECKIND_CALL || kind_of(&p,lifted) != SPECKIND_LIFT { return false; }
+    let args = get(&p,body_of(&p,call),SPECCALL_1);
+    if get(&p,body_of(&p,call),SPECCALL_0) != own || len(&p,args) != 1 { return false; }
+    let part = item(&p,args,0);
+    let element = body_of(&p,lifted);
+    if kind_of(&p,part) != SPECKIND_SEQSUBRANGE || kind_of(&p,element) != SPECKIND_SEQINDEX { return false; }
+    let r = body_of(&p,part);
+    let x = body_of(&p,element);
+    let from = get(&p,r,SPECTRIPLE_0);
+    let base = get(&p,x,SPECPAIR_0);
+    is_length(&p,get(&p,q,SPECBINARY_1),s) && is_numeral(&p,get(&p,q,SPECBINARY_2),b"0")
+        && is_numeral(&p,get(&p,v,SPECTRIPLE_1),b"0")
+        && kind_of(&p,from) == SPECKIND_LOCAL && body_of(&p,from) == s
+        && is_numeral(&p,get(&p,r,SPECTRIPLE_1),b"0") && is_last(&p,get(&p,r,SPECTRIPLE_2),s)
+        && kind_of(&p,base) == SPECKIND_LOCAL && body_of(&p,base) == s
+        && is_last(&p,get(&p,x,SPECPAIR_1),s)
+}
+
+// The emitted equation of the sum with its guard and its default.
+fn sum_equation(d: u64, own: u64, s: u64, t: &mut Terms) -> bool uses alloc {
+    if kind(&t,d) != CDITE || kind(&t,arg(&t,d,0)) != INT_C { return false; }
+    let guard = arg(&t,d,2);
+    let body = arg(&t,d,3);
+    if kind(&t,guard) != FORALL || kind(&t,arg(&t,guard,1)) != INT_C || kind(&t,body) != DITE { return false; }
+    let arg_part = arg(&t,guard,0);
+    let i = var(arg_part,&mut t);
+    let bounded = t2(b"(-> (<= 0 $0) (-> (< $0 (Makoto.Seq.len $1)) (& (<= 0 (Makoto.Seq.get $1 $0)) (<= (Makoto.Seq.get $1 $0) 18446744073709551615))))",i,s,&mut t);
+    let test = t1(b"(= (Makoto.Seq.len $0) 0)",s,&mut t);
+    let step = t2(b"(+ ($0 (Makoto.Seq.subrange $1 0 (- (Makoto.Seq.len $1) 1))) (Makoto.Seq.get $1 (- (Makoto.Seq.len $1) 1)))",own,s,&mut t);
+    let zero = num(0,&mut t);
+    arg(&t,guard,2) == bounded && arg(&t,d,4) == zero && arg(&t,body,1) == test && arg(&t,body,2) == zero && arg(&t,body,3) == step
+}
+
+fn is_sum(w: &mut World, f: u64, id: u64) -> Option<bool> uses alloc {
+    let ps = get(&w.p,f,SPECFN_PARAMS);
+    let steps = get(&w.p,f,SPECFN_DECREASES);
+    let locals = get(&w.p,f,SPECFN_LOCALS);
+    if get(&w.p,f,SPECFN_RECURSIVE) == 0 || len(&w.p,get(&w.p,f,SPECFN_REQUIRES)) > 0 || !math(&w.p,get(&w.p,f,SPECFN_RET)) { return Some(false); }
+    if len(&w.p,ps) != 1 || len(&w.p,steps) != 1 { return Some(false); }
+    let s = item(&w.p,ps,0);
+    if s >= len(&w.p,locals) as u64 { return Some(false); }
+    let ty = get(&w.p,item(&w.p,locals,s as usize),LOCALDECL_TY);
+    if tag(&w.p,ty) != TY_SEQ || !core_types::is_int(&w.p,payload(&w.p,ty),INTTY_U64) { return Some(false); }
+    if !is_length(&w.p,item(&w.p,steps,0),s) || !sum_source(&w.p,get(&w.p,f,SPECFN_BODY),s,id) { return Some(false); }
+    let mut env = new_env();
+    let mut params: Vec<u64> = vec_new();
+    let d = ob_spec::definition(&mut w,f,&mut env,&mut params)?;
+    if kind(&w.t,params[1]) != LIST_C || kind(&w.t,arg(&w.t,params[1],0)) != INT_C || kind(&w.t,d.a) != INT_C { return Some(false); }
+    let list = var(params[0],&mut w.t);
+    let expected = t1(b"(. (+ (Makoto.Seq.len $0) 1) toNat)",list,&mut w.t);
+    let specfn_span = get(&w.p,f,SPECFN_SPAN);
+    let own = spec_fn_term(&mut w,id,specfn_span)?;
+    let parts = ob_spec::components(&mut w,f,&mut env)?;
+    if parts.len() != 1 || parts[0] != expected { return Some(false); }
+    Some(sum_equation(d.b,own,list,&mut w.t))
+}
+
+// ---- The source as a term ---------------------------------------------------------
+
+// Every operand is kept even when its operation has no meaning for the
+// measure, so no call escapes the walk.
+struct Reading { params: Table, bound: Table, left: usize, why: u64 }
+
+fn cannot(r: &mut Reading, message: &[u8], t: &mut Terms) uses alloc { if r.why == 0 { r.why = name(&message,&mut t); } }
+
+fn opaque(xs: &[u64], t: &mut Terms) -> u64 uses alloc {
+    let head = cst(b"core-opaque",&mut t);
+    app(head,&xs,&mut t)
+}
+
+fn read_list(w: &mut World, r: &mut Reading, list: u64, depth: usize, out: &mut Vec<u64>) -> Option<()> uses alloc {
+    for i in 0usize..len(&w.p,list) { let entry = item(&w.p,list,i); let x = read_spec(&mut w,&mut r,entry,depth)?; push(&mut out,x); }
+    Some(())
+}
+
+fn read_spec(w: &mut World, r: &mut Reading, e: u64, depth: usize) -> Option<u64> uses alloc {
+    if depth > MAX_DEPTH || r.left == 0 { cannot(&mut r,b"countdown traversal limit",&mut w.t); return None; }
+    r.left -= 1;
+    let d = depth+1;
+    let k = kind_of(&w.p,e);
+    let v = body_of(&w.p,e);
+    let mut xs: Vec<u64> = vec_new();
+    if k == SPECKIND_LOCAL {
+        let b = np_map::get(&r.params,v+1);
+        if b == 0 { cannot(&mut r,b"unexpected nonparameter local in countdown",&mut w.t); return None; }
+        return Some(var(b-1,&mut w.t));
+    }
+    if k == SPECKIND_BOUND {
+        let b = np_map::get(&r.bound,v+1);
+        if b == 0 { cannot(&mut r,b"unbound countdown value",&mut w.t); return None; }
+        return Some(var(b-1,&mut w.t));
+    }
+    if k == SPECKIND_INT {
+        let i = v as usize;
+        let n = np_num::text_value(&w.p.bytes[w.p.starts[i]..w.p.starts[i+1]]);
+        if n.good { return Some(np_num::lit(n.v,&mut w.t)); }
+        return Some(opaque(&xs,&mut w.t));
+    }
+    if k == SPECKIND_BOOL { if v == 1 { return Some(yes(&mut w.t)); } return Some(no(&mut w.t)); }
+    if k == SPECKIND_LIFT || k == SPECKIND_COERCE || k == SPECKIND_VIEW { return read_spec(&mut w,&mut r,v,d); }
+    if k == SPECKIND_NOT { let a = read_spec(&mut w,&mut r,v,d)?; return Some(not(a,&mut w.t)); }
+    if k == SPECKIND_NEG { let a = read_spec(&mut w,&mut r,v,d)?; return Some(mk1(NEG,a,&mut w.t)); }
+    if k == SPECKIND_BINARY {
+        // The operators of Core and of terms have the same order.
+        let specbinary_1 = get(&w.p,v,SPECBINARY_1);
+        let a = read_spec(&mut w,&mut r,specbinary_1,d)?;
+        let specbinary_2 = get(&w.p,v,SPECBINARY_2);
+        let b = read_spec(&mut w,&mut r,specbinary_2,d)?;
+        let specbinary_0 = get(&w.p,v,SPECBINARY_0);
+        return Some(infix(specbinary_0,a,b,&mut w.t));
+    }
+    if k == SPECKIND_IF || k == SPECKIND_SEQSUBRANGE || k == SPECKIND_SEQUPDATE || k == SPECKIND_MAPINSERT {
+        let spectriple_0 = get(&w.p,v,SPECTRIPLE_0);
+        let a = read_spec(&mut w,&mut r,spectriple_0,d)?;
+        let spectriple_1 = get(&w.p,v,SPECTRIPLE_1);
+        let b = read_spec(&mut w,&mut r,spectriple_1,d)?;
+        let spectriple_2 = get(&w.p,v,SPECTRIPLE_2);
+        let c = read_spec(&mut w,&mut r,spectriple_2,d)?;
+        if k == SPECKIND_IF { return Some(mk3(ITE,a,b,c,&mut w.t)); }
+        if k == SPECKIND_SEQSUBRANGE { return Some(call3(b"Makoto.Seq.subrange",a,b,c,&mut w.t)); }
+        push(&mut xs,a);
+        push(&mut xs,b);
+        push(&mut xs,c);
+        return Some(opaque(&xs,&mut w.t));
+    }
+    if k == SPECKIND_LET {
+        let b = get(&w.p,v,SPECLET_0);
+        if get(&w.p,b,BINDER_RANGE) != 0 { cannot(&mut r,b"unsupported ranged let in countdown",&mut w.t); return None; }
+        let speclet_1 = get(&w.p,v,SPECLET_1);
+        let value = read_spec(&mut w,&mut r,speclet_1,d)?;
+        let id = get(&w.p,b,BINDER_ID)+1;
+        if np_map::get(&r.bound,id) != 0 { cannot(&mut r,b"colliding countdown binder",&mut w.t); return None; }
+        let own = binder(b"let",&mut w.t);
+        np_map::set(&mut r.bound,id,own+1);
+        let speclet_2 = get(&w.p,v,SPECLET_2);
+        let body = read_spec(&mut w,&mut r,speclet_2,d)?;
+        np_map::set(&mut r.bound,id,0);
+        let c = leaf(INT_C,&mut w.t);
+        return Some(mk4(LET,own,c,value,body,&mut w.t));
+    }
+    if k == SPECKIND_CALL {
+        let id = get(&w.p,v,SPECCALL_0);
+        if id >= len(&w.p,get(&w.p,w.p.root,PROGRAM_SPEC_FNS)) as u64 { cannot(&mut r,b"unknown countdown callee",&mut w.t); return None; }
+        let speccall_1 = get(&w.p,v,SPECCALL_1);
+        read_list(&mut w,&mut r,speccall_1,d,&mut xs)?;
+        let head = spec_fn_term(&mut w,id,0)?;
+        return Some(app(head,&xs,&mut w.t));
+    }
+    if k == SPECKIND_SEQLEN { let a = read_spec(&mut w,&mut r,v,d)?; return Some(seq_len(a,&mut w.t)); }
+    if k == SPECKIND_SEQINDEX || k == SPECKIND_SEQPUSH || k == SPECKIND_SEQCONCAT || k == SPECKIND_MAPREMOVE
+        || k == SPECKIND_MAPGET || k == SPECKIND_SETINSERT || k == SPECKIND_SETREMOVE || k == SPECKIND_SETCONTAINS {
+        let specpair_0 = get(&w.p,v,SPECPAIR_0);
+        let a = read_spec(&mut w,&mut r,specpair_0,d)?;
+        let specpair_1 = get(&w.p,v,SPECPAIR_1);
+        let b = read_spec(&mut w,&mut r,specpair_1,d)?;
+        if k == SPECKIND_SEQINDEX { return Some(seq_get(a,b,&mut w.t)); }
+        push(&mut xs,a);
+        push(&mut xs,b);
+        return Some(opaque(&xs,&mut w.t));
+    }
+    if k == SPECKIND_FORALL || k == SPECKIND_EXISTS {
+        let bs = get(&w.p,v,QUANTIFIER_0);
+        if len(&w.p,bs) > 128 { cannot(&mut r,b"countdown traversal limit",&mut w.t); return None; }
+        for i in 0usize..len(&w.p,bs) {
+            let b = item(&w.p,bs,i);
+            let limits = get(&w.p,b,BINDER_RANGE);
+            if limits != 0 {
+                let specpair_0_2 = get(&w.p,limits-1,SPECPAIR_0);
+                let lo = read_spec(&mut w,&mut r,specpair_0_2,d)?;
+                push(&mut xs,lo);
+                let specpair_1_2 = get(&w.p,limits-1,SPECPAIR_1);
+                let hi = read_spec(&mut w,&mut r,specpair_1_2,d)?;
+                push(&mut xs,hi);
+            }
+            let id = get(&w.p,b,BINDER_ID)+1;
+            if np_map::get(&r.bound,id) != 0 { cannot(&mut r,b"colliding countdown binder",&mut w.t); return None; }
+            let own = binder(b"quantified",&mut w.t);
+            np_map::set(&mut r.bound,id,own+1);
+        }
+        let quantifier_1 = get(&w.p,v,QUANTIFIER_1);
+        let body = read_spec(&mut w,&mut r,quantifier_1,d)?;
+        push(&mut xs,body);
+        for i in 0usize..len(&w.p,bs) { np_map::set(&mut r.bound,get(&w.p,item(&w.p,bs,i),BINDER_ID)+1,0); }
+        // No fact under a quantifier counts as a guard.
+        return Some(opaque(&xs,&mut w.t));
+    }
+    if k == SPECKIND_MATCH { cannot(&mut r,b"unsupported pattern in countdown source",&mut w.t); return None; }
+    let mut one = 0u64;
+    let mut many = 0u64;
+    if k == SPECKIND_OLD || k == SPECKIND_SOME || k == SPECKIND_MAPDOM || k == SPECKIND_SETLEN { one = v; }
+    else if k == SPECKIND_FIELD { one = get(&w.p,v,SPECFIELD_0); }
+    else if k == SPECKIND_REPEAT { one = get(&w.p,v,SPECREPEAT_0); }
+    else if k == SPECKIND_SEQLIT || k == SPECKIND_ARRAY { many = v; }
+    else if k == SPECKIND_STRUCT { many = get(&w.p,v,SPECSTRUCT_1); }
+    else if k == SPECKIND_MACHINE { many = get(&w.p,v,SPECMACHINE_2); }
+    else if k == SPECKIND_BIGBITS { many = get(&w.p,v,SPECBITS_1); }
+    else if k == SPECKIND_TAG || k == SPECKIND_CAPACITY || (k == SPECKIND_VARIANT && len(&w.p,get(&w.p,v,SPECVARIANT_2)) > 0) {
+        cannot(&mut r,b"unsupported operation in countdown source",&mut w.t);
+        return None;
+    }
+    if one != 0 { let a = read_spec(&mut w,&mut r,one,d)?; push(&mut xs,a); }
+    if many != 0 { read_list(&mut w,&mut r,many,d,&mut xs)?; }
+    Some(opaque(&xs,&mut w.t))
+}
+
+// ---- The walk over calls ----------------------------------------------------------
+
+// Values are terms over the parameters and over fresh variables for
+// everything the walk does not follow. Equal values have equal addresses.
+struct Descent {
+    own: u64,
+    form: u64,
+    a: usize,
+    b: usize,
+    params: Vec<u64>,
+    env: Table,
+    // Operator and two values each.
+    facts: Vec<u64>,
+    left: usize,
+    calls: u64,
+    why: u64,
+}
+
+fn new_descent(own: u64, m: Measure, ids: &[u64], t: &mut Terms) -> Descent uses alloc {
+    let mut x = Descent { own: own, form: m.form, a: m.a, b: m.b, params: vec_new(), env: np_map::new_table(), facts: vec_new(), left: MAX_NODES, calls: 0, why: 0 };
+    for i in 0usize..ids.len() {
+        let v = var(ids[i],&mut t);
+        push(&mut x.params,v);
+        np_map::set(&mut x.env,ids[i],v);
+    }
+    x
+}
+fn deny(x: &mut Descent, message: &[u8], t: &mut Terms) uses alloc { if x.why == 0 { x.why = name(&message,&mut t); } }
+fn unknown(t: &mut Terms) -> u64 uses alloc { let b = binder(b"unknown",&mut t); var(b,&mut t) }
+
+fn spend(x: &mut Descent, depth: usize, t: &mut Terms) -> Option<()> uses alloc {
+    if depth > MAX_DEPTH || x.left == 0 { deny(&mut x,b"countdown traversal limit",&mut t); return None; }
+    x.left -= 1;
+    Some(())
+}
+
+fn assume_value(x: &mut Descent, k: u64, truth: bool, depth: usize, t: &mut Terms) -> Option<()> uses alloc {
+    spend(&mut x,depth,&mut t)?;
+    if kind(&t,k) == NOT { let arg_part = arg(&t,k,0); return assume_value(&mut x,arg_part,!truth,depth+1,&mut t); }
+    if kind(&t,k) != INFIX { return Some(()); }
+    let op = arg(&t,k,0);
+    let a = arg(&t,k,1);
+    let b = arg(&t,k,2);
+    if op == AND && truth {
+        assume_value(&mut x,a,true,depth+1,&mut t)?;
+        return assume_value(&mut x,b,true,depth+1,&mut t);
+    }
+    let mut kept = 0u64;
+    let mut l = a;
+    let mut r = b;
+    if (op == LE && truth) || (op == GT && !truth) { kept = LE; }
+    else if (op == LT && truth) || (op == GE && !truth) { kept = LT; }
+    else if (op == GE && truth) || (op == LT && !truth) { kept = LE; l = b; r = a; }
+    else if (op == GT && truth) || (op == LE && !truth) { kept = LT; l = b; r = a; }
+    else if (op == EQ && truth) || (op == NE && !truth) { kept = EQ; }
+    else if (op == NE && truth) || (op == EQ && !truth) { kept = NE; }
+    else { return Some(()); }
+    if x.facts.len() >= 768 { deny(&mut x,b"countdown traversal limit",&mut t); return None; }
+    push(&mut x.facts,kept);
+    push(&mut x.facts,l);
+    push(&mut x.facts,r);
+    Some(())
+}
+
+// Only numerals bound a value from below, or the length of a list, which is
+// not negative. A nonzero fact raises 0 to 1.
+fn at_least(x: &Descent, k: u64, n: i128, t: &Terms) -> bool {
+    let own = np_num::int_value(&t,k);
+    if own.good { return own.v >= n; }
+    let mut known = np_term::applies(&t,k,1) == np_term::F_LEN;
+    let mut lo = 0i128;
+    let mut nonzero = false;
+    let mut i = 0usize;
+    while i < x.facts.len() {
+        let op = x.facts[i];
+        let l = x.facts[i+1];
+        let r = x.facts[i+2];
+        i += 3;
+        let mut other = 0u64;
+        if r == k { other = l; } else if l == k && (op == EQ || op == NE) { other = r; } else { continue; }
+        let c = np_num::int_value(&t,other);
+        if !c.good { continue; }
+        let mut bound = c.v;
+        if op == NE { if c.v == 0 { nonzero = true; } continue; }
+        if op == LT { let next = np_num::add(c.v,1); if next.good { bound = next.v; } }
+        if !known || bound > lo { lo = bound; }
+        known = true;
+    }
+    known && (lo >= n || (nonzero && lo == 0 && n == 1))
+}
+
+fn ordered(x: &Descent, l: u64, h: u64) -> bool {
+    let mut i = 0usize;
+    while i < x.facts.len() {
+        let op = x.facts[i];
+        let a = x.facts[i+1];
+        let b = x.facts[i+2];
+        if (op == LE || op == LT || op == EQ) && a == l && b == h { return true; }
+        if op == EQ && a == h && b == l { return true; }
+        i += 3;
+    }
+    false
+}
+
+// Whether `next` is `goal` moved by nonnegative steps of which one is
+// positive: 2 for yes, 1 for no.
+fn moved(x: &mut Descent, next: u64, goal: u64, op: u64, t: &mut Terms) -> Option<u64> uses alloc {
+    let mut strict = false;
+    let mut at = next;
+    for step in 0usize..128 {
+        if at == goal { return Some(if strict { 2u64 } else { 1u64 }); }
+        if kind(&t,at) != INFIX || arg(&t,at,0) != op || !at_least(&x,arg(&t,at,2),0,&t) { return Some(1); }
+        if at_least(&x,arg(&t,at,2),1,&t) { strict = true; }
+        at = arg(&t,at,1);
+    }
+    deny(&mut x,b"countdown traversal limit",&mut t);
+    None
+}
+
+fn descends(x: &mut Descent, args: &[u64], t: &mut Terms) -> Option<()> uses alloc {
+    if args.len() != x.params.len() { deny(&mut x,b"recursive integer argument does not strictly decrease",&mut t); return None; }
+    if x.form == SCALAR {
+        let m = x.params[x.a];
+        let v = args[x.a];
+        let mut fits = false;
+        let mut floor = 0i128;
+        if kind(&t,v) == INFIX && arg(&t,v,1) == m {
+            let c = np_num::int_value(&t,arg(&t,v,2));
+            // For m > 0 and d >= 2, 0 <= m / d < m. The quotient of zero is
+            // zero again, so a nonnegative m is not enough.
+            if arg(&t,v,0) == DIV { fits = c.good && c.v >= 2; floor = 1; }
+            else if arg(&t,v,0) == SUB { fits = c.good && c.v > 0; }
+        }
+        if !fits { deny(&mut x,b"recursive integer argument does not strictly decrease",&mut t); return None; }
+        if !at_least(&x,m,floor,&t) { deny(&mut x,b"recursive call lacks the required lower bound for its measure",&mut t); return None; }
+        return Some(());
+    }
+    if x.form == INTERVAL {
+        let hi = x.params[x.a];
+        let lo = x.params[x.b];
+        let new_hi = args[x.a];
+        let new_lo = args[x.b];
+        let mut shrinks = false;
+        if new_lo == lo { let r = moved(&mut x,new_hi,hi,SUB,&mut t)?; shrinks = r == 2; }
+        if !shrinks && new_hi == hi { let r = moved(&mut x,new_lo,lo,ADD,&mut t)?; shrinks = r == 2; }
+        if !shrinks { deny(&mut x,b"interval endpoints do not strictly shrink",&mut t); return None; }
+        let m = infix(SUB,hi,lo,&mut t);
+        if !ordered(&x,lo,hi) && !at_least(&x,m,0,&t) { deny(&mut x,b"original interval has no proven nonnegative length",&mut t); return None; }
+        return Some(());
+    }
+    let s = x.params[x.a];
+    let v = args[x.a];
+    let size = seq_len(s,&mut t);
+    let mut shorter = np_term::applies(&t,v,3) == np_term::F_SUBRANGE && arg(&t,v,1) == s && np_num::is_int(&t,arg(&t,v,2),0);
+    if shorter { let arg_part = arg(&t,v,3); let r = moved(&mut x,arg_part,size,SUB,&mut t)?; shorter = r == 2; }
+    if !shorter { deny(&mut x,b"recursive sequence is not a shorter prefix",&mut t); return None; }
+    // A prefix of a nonempty list is shorter even when its end is negative.
+    if !at_least(&x,size,1,&t) { deny(&mut x,b"prefix recursion has no nonempty-list guard",&mut t); return None; }
+    Some(())
+}
+
+fn scoped(x: &mut Descent, guard: u64, truth: bool, a: u64, depth: usize, t: &mut Terms) -> Option<()> uses alloc {
+    let mark = x.facts.len();
+    assume_value(&mut x,guard,truth,depth,&mut t)?;
+    let k = walk(&mut x,a,depth,&mut t)?;
+    while x.facts.len() > mark { let gone = np_map::pop(&mut x.facts); }
+    Some(())
+}
+
+fn walk(x: &mut Descent, a: u64, depth: usize, t: &mut Terms) -> Option<u64> uses alloc {
+    spend(&mut x,depth,&mut t)?;
+    let d = depth+1;
+    let k = kind(&t,a);
+    if k == VAR {
+        let v = np_map::get(&x.env,arg(&t,a,0));
+        return Some(if v != 0 { v } else { a });
+    }
+    if k == INT { if np_num::int_value(&t,a).good { return Some(a); } return Some(unknown(&mut t)); }
+    if k == NOT { let arg_part = arg(&t,a,0); let v = walk(&mut x,arg_part,d,&mut t)?; return Some(not(v,&mut t)); }
+    if k == INFIX {
+        let arg_part_2 = arg(&t,a,1);
+        let l = walk(&mut x,arg_part_2,d,&mut t)?;
+        let arg_part_3 = arg(&t,a,2);
+        let r = walk(&mut x,arg_part_3,d,&mut t)?;
+        let arg_part_4 = arg(&t,a,0);
+        return Some(infix(arg_part_4,l,r,&mut t));
+    }
+    if k == ITE || k == DITE || k == CITE || k == CDITE {
+        let mut at = 0usize;
+        if k == DITE || k == CITE { at = 1; }
+        if k == CDITE { at = 2; }
+        let arg_part_5 = arg(&t,a,at);
+        let guard = walk(&mut x,arg_part_5,d,&mut t)?;
+        let arg_part_6 = arg(&t,a,at+1);
+        scoped(&mut x,guard,true,arg_part_6,d,&mut t)?;
+        let arg_part_7 = arg(&t,a,at+2);
+        scoped(&mut x,guard,false,arg_part_7,d,&mut t)?;
+        return Some(unknown(&mut t));
+    }
+    if k == LET {
+        let arg_part_8 = arg(&t,a,2);
+        let v = walk(&mut x,arg_part_8,d,&mut t)?;
+        let b = arg(&t,a,0);
+        if np_map::get(&x.env,b) != 0 { deny(&mut x,b"colliding countdown let binder",&mut t); return None; }
+        np_map::set(&mut x.env,b,v);
+        let arg_part_9 = arg(&t,a,3);
+        let r = walk(&mut x,arg_part_9,d,&mut t)?;
+        np_map::set(&mut x.env,b,0);
+        return Some(r);
+    }
+    if k == APP {
+        let mut keys: Vec<u64> = vec_new();
+        for i in 1usize..count(&t,a) { let arg_part_10 = arg(&t,a,i); let v = walk(&mut x,arg_part_10,d,&mut t)?; push(&mut keys,v); }
+        let head = arg(&t,a,0);
+        if kind(&t,head) == SPECFN {
+            if head != x.own { return Some(app(head,&keys,&mut t)); }
+            descends(&mut x,&keys,&mut t)?;
+            x.calls += 1;
+            return Some(unknown(&mut t));
+        }
+        let c = np_term::constant(&t,head);
+        if (c == np_term::F_LEN && keys.len() == 1) || (c == np_term::F_GET && keys.len() == 2) || (c == np_term::F_SUBRANGE && keys.len() == 3) {
+            return Some(app(head,&keys,&mut t));
+        }
+        let v = walk(&mut x,head,d,&mut t)?;
+        return Some(unknown(&mut t));
+    }
+    if k == SPECFN && a == x.own { deny(&mut x,b"unapplied recursive function in declaration",&mut t); return None; }
+    if k == HOLE { deny(&mut x,b"unresolved term hole in countdown declaration",&mut t); return None; }
+    if (k == FORALL || k == EXISTS) && np_map::get(&x.env,arg(&t,a,0)) != 0 { deny(&mut x,b"colliding countdown quantifier",&mut t); return None; }
+    let mut xs: Vec<u64> = vec_new();
+    children(&t,a,&mut xs);
+    for i in 0usize..xs.len() { let v = walk(&mut x,xs[i],d,&mut t)?; }
+    Some(unknown(&mut t))
+}
+
+// ---- Admission --------------------------------------------------------------------
+
+fn position(p: &Image, f: u64, e: u64, list: bool) -> Option<usize> {
+    if kind_of(&p,e) != SPECKIND_LOCAL { return None; }
+    let id = body_of(&p,e);
+    let locals = get(&p,f,SPECFN_LOCALS);
+    if id >= len(&p,locals) as u64 { return None; }
+    let k = tag(&p,get(&p,item(&p,locals,id as usize),LOCALDECL_TY));
+    if (list && k != TY_SEQ) || (!list && k != TY_MATHINT) { return None; }
+    let ps = get(&p,f,SPECFN_PARAMS);
+    for i in 0usize..len(&p,ps) { if item(&p,ps,i) == id { return Some(i); } }
+    None
+}
+
+fn measured(p: &Image, f: u64) -> Option<Measure> {
+    let steps = get(&p,f,SPECFN_DECREASES);
+    if len(&p,steps) != 1 { return None; }
+    let m = item(&p,steps,0);
+    if !math(&p,get(&p,m,SPEC_TY)) { return None; }
+    let k = kind_of(&p,m);
+    if k == SPECKIND_LOCAL { let i = position(&p,f,m,false)?; return Some(Measure { form: SCALAR, a: i, b: 0 }); }
+    if k == SPECKIND_SEQLEN { let i = position(&p,f,body_of(&p,m),true)?; return Some(Measure { form: LENGTH, a: i, b: 0 }); }
+    if k != SPECKIND_BINARY || get(&p,body_of(&p,m),SPECBINARY_0) != SPECBINOP_SUB { return None; }
+    let hi = position(&p,f,get(&p,body_of(&p,m),SPECBINARY_1),false)?;
+    let lo = position(&p,f,get(&p,body_of(&p,m),SPECBINARY_2),false)?;
+    if hi == lo { return None; }
+    Some(Measure { form: INTERVAL, a: hi, b: lo })
+}
+
+// Walk the source. Returns its number of recursive calls.
+fn source_calls(w: &mut World, f: u64, own: u64, m: Measure, why: &mut Vec<u64>) -> Option<u64> uses alloc {
+    let ps = get(&w.p,f,SPECFN_PARAMS);
+    let mut r = Reading { params: np_map::new_table(), bound: np_map::new_table(), left: MAX_NODES, why: 0 };
+    let mut ids: Vec<u64> = vec_new();
+    for i in 0usize..len(&w.p,ps) {
+        let b = binder(b"parameter",&mut w.t);
+        push(&mut ids,b);
+        np_map::set(&mut r.params,item(&w.p,ps,i)+1,b+1);
+    }
+    let mut x = new_descent(own,m,&ids,&mut w.t);
+    let mut done = false;
+    match source_walk(&mut w,f,&mut r,&mut x) { Some(_) => { done = true; }, None => {}, }
+    if !done { if r.why != 0 { push(&mut why,r.why); } else { push(&mut why,x.why); } return None; }
+    Some(x.calls)
+}
+fn source_walk(w: &mut World, f: u64, r: &mut Reading, x: &mut Descent) -> Option<()> uses alloc {
+    let needs = get(&w.p,f,SPECFN_REQUIRES);
+    let mut guards: Vec<u64> = vec_new();
+    let mut held: Vec<u64> = vec_new();
+    for i in 0usize..len(&w.p,needs) { let clause_prop = get(&w.p,item(&w.p,needs,i),CLAUSE_PROP); let g = read_spec(&mut w,&mut r,clause_prop,0)?; push(&mut guards,g); }
+    for i in 0usize..guards.len() { let v = walk(&mut x,guards[i],0,&mut w.t)?; push(&mut held,v); }
+    if x.calls != 0 { deny(&mut x,b"recursive call in countdown requires",&mut w.t); return None; }
+    for i in 0usize..held.len() { assume_value(&mut x,held[i],true,0,&mut w.t)?; }
+    let specfn_body = get(&w.p,f,SPECFN_BODY);
+    let body = read_spec(&mut w,&mut r,specfn_body,0)?;
+    let v = walk(&mut x,body,0,&mut w.t)?;
+    Some(())
+}
+
+fn reason(why: &mut Vec<u64>, message: &[u8], t: &mut Terms) uses alloc { push(&mut why,name(&message,&mut t)); }
+
+// The reason why a recursive function is no countdown goes to `why`.
+fn assess(w: &mut World, f: u64, id: u64, why: &mut Vec<u64>) -> Option<()> uses alloc {
+    let mut m = Measure { form: NO_MEASURE, a: 0, b: 0 };
+    match measured(&w.p,f) { Some(x) => { m = x; }, None => {}, }
+    let steps = get(&w.p,f,SPECFN_DECREASES);
+    let span = get(&w.p,f,SPECFN_SPAN);
+    let mut env = new_env();
+    let mut params: Vec<u64> = vec_new();
+    if m.form == NO_MEASURE {
+        if len(&w.p,steps) == 1 && kind_of(&w.p,item(&w.p,steps,0)) == SPECKIND_CALL {
+            let d = ob_spec::definition(&mut w,f,&mut env,&mut params)?;
+            let parts = ob_spec::components(&mut w,f,&mut env)?;
+            let l = ob_linked::recognize(&mut w,id,&params,d,&parts)?;
+            if l.found { return Some(()); }
+        }
+        reason(&mut why,b"unsupported recursive measure",&mut w.t);
+        return Some(());
+    }
+    if len(&w.p,get(&w.p,f,SPECFN_PARAMS)) > 128 { reason(&mut why,b"countdown traversal limit",&mut w.t); return Some(()); }
+    let own = spec_fn_term(&mut w,id,span)?;
+    let mut raw = 0u64;
+    let mut known = false;
+    match source_calls(&mut w,f,own,m,&mut why) { Some(n) => { raw = n; known = true; }, None => {}, }
+    if !known { return Some(()); }
+    let d = ob_spec::definition(&mut w,f,&mut env,&mut params)?;
+    let mut ids: Vec<u64> = vec_new();
+    let mut i = 0usize;
+    while i < params.len() { push(&mut ids,params[i]); i += 3; }
+    let a = var(ids[m.a],&mut w.t);
+    let mut value = a;
+    let mut fits = kind(&w.t,params[3*m.a+1]) == INT_C;
+    if m.form == LENGTH { fits = kind(&w.t,params[3*m.a+1]) == LIST_C; value = seq_len(a,&mut w.t); }
+    if m.form == INTERVAL {
+        if kind(&w.t,params[3*m.b+1]) != INT_C { fits = false; }
+        let b = var(ids[m.b],&mut w.t);
+        value = infix(SUB,a,b,&mut w.t);
+    }
+    if !fits { reason(&mut why,b"unsupported recursive measure",&mut w.t); return Some(()); }
+    let expected = t1(b"(. (+ $0 1) toNat)",value,&mut w.t);
+    let parts = ob_spec::components(&mut w,f,&mut env)?;
+    if parts.len() != 1 || parts[0] != expected { reason(&mut why,b"unsupported recursive measure",&mut w.t); return Some(()); }
+    let mut x = new_descent(own,m,&ids,&mut w.t);
+    let mut done = false;
+    match walk(&mut x,d.b,0,&mut w.t) { Some(_) => { done = true; }, None => {}, }
+    if !done { push(&mut why,x.why); return Some(()); }
+    if raw == 0 || raw != x.calls { reason(&mut why,b"original and emitted recursive call sites disagree",&mut w.t); }
+    Some(())
+}
+
+pub fn schemas(w: &mut World) -> Option<Schemas> uses alloc {
+    let mut out = Schemas { sums: vec_new(), why: vec_new() };
+    let mut seen = np_map::new_table();
+    let fns = get(&w.p,w.p.root,PROGRAM_SPEC_FNS);
+    for i in 0usize..len(&w.p,fns) {
+        let f = item(&w.p,fns,i);
+        let span = get(&w.p,f,SPECFN_SPAN);
+        let own = spec_fn_term(&mut w,i as u64,span)?;
+        if np_map::get(&seen,own) != 0 { shape(&mut w,span,b"duplicate specification function name"); return None; }
+        np_map::set(&mut seen,own,1);
+        let sum = is_sum(&mut w,f,i as u64)?;
+        push(&mut out.sums,if sum { 1u64 } else { 0u64 });
+        if get(&w.p,f,SPECFN_RECURSIVE) == 0 { push(&mut out.why,1); continue; }
+        let mut why: Vec<u64> = vec_new();
+        assess(&mut w,f,i as u64,&mut why)?;
+        if why.len() > 0 { push(&mut out.why,why[0]+2); } else { push(&mut out.why,0); }
+    }
+    Some(out)
+}
+
+pub fn is_admitted(s: &Schemas, id: usize) -> bool { s.sums[id] == 1 || s.why[id] == 0 }

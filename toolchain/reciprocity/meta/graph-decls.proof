@@ -1,0 +1,170 @@
+; The two declaration segments of the joint reader append graph rows
+; immediately. The graph result is the allocated name ID. It is reused
+; in the packed table and both name histories. The raw trace contains
+; no intermediate signatures, tag oracle, or typing derivations.
+(type GdState (-> BiI JwMem BiI JwMem BiI PlTable BiI MsState MdNames MjNames Prop Prop))
+(def GdStep (-> ByteStream BiI AjEncode RwAddr BiI MsDecode MsState PtRead PaNode GdState Prop)
+  (fn s ByteStream z BiI encode AjEncode word RwAddr cap BiI d MsDecode Y MsState
+      atom PtRead graph PaNode P GdState
+    (Pi u BiI v BiI A JwMem n BiI D JwMem r BiI C PlTable size BiI S MsState
+        N MdNames H MjNames count Prop L PlTable used BiI W MsState
+        b BiI c BiI name MdName role Prop a MsWord x MsWord B JwMem E JwMem
+      (-> (P u A n D r C size S N H count)
+          (JpRaw s z atom graph u v C size S L used W b c name role a x)
+          (JgWrite word cap A n D r B E (MjSeal role False) a x)
+          (JgPayload d W Y a x)
+          (P v B (BiS n) E (BiS r)
+            (JpInstall L used s b c x (JwId word n r) role) (JyNext used) W
+            (MdNew N name (JwId word n r) role)
+            (MjPush H (encode name) (JwId word n r) role (MjSeal role False) (d W a))
+            (MjCount count False))))))
+(def GdLoop (-> ByteStream BiI BiI AjEncode JwIndex RwAddr BiI MsDecode MsState PtRead PaNode
+     JwMem BiI JwMem BiI PlTable BiI MsState MdNames MjNames Prop
+     JwMem BiI JwMem BiI PlTable BiI MsState MdNames MjNames Prop Prop)
+  (fn s ByteStream low BiI z BiI encode AjEncode idx JwIndex word RwAddr cap BiI d MsDecode Y MsState
+      atom PtRead graph PaNode I JwMem i BiI K JwMem j BiI C PlTable size BiI W MsState
+      N MdNames E MjNames count Prop F JwMem nf BiI G JwMem rf BiI L PlTable used BiI Z MsState
+      M MdNames H MjNames after Prop
+    (Pi P GdState (-> (P low I i K j C size W N E count)
+      (GdStep s z encode word cap d Y atom graph P)
+      (Pi p Prop (-> (Pi last BiI (-> (P last F nf G rf L used Z M H after)
+        (BdStop s z last) p)) p))))))
+
+; Delay the signature argument until an archive walk supplies it. This
+; claim describes the prefix before the last trivia scan.
+(def GdClaim (-> ByteStream BiI BiI AjEncode JwIndex MsDecode PtRead PaNode
+     PlTable BiI MsState MdNames MjNames Prop BiI PlTable BiI MsState MdNames MjNames Prop GfClaim)
+  (fn s ByteStream low BiI z BiI encode AjEncode idx JwIndex d MsDecode atom PtRead graph PaNode
+      C PlTable size BiI W MsState N MdNames E MjNames count Prop
+      u BiI L PlTable used BiI Z MsState M MdNames H MjNames after Prop
+      names JwMem decl JwMem T KsTable U KsTable
+    (Pi P JpState (-> (P low C size W N E T count)
+      (JpStep s z encode (JgTags idx names decl) d atom graph P) (P u L used Z M H U after)))))
+(def GdTrack (-> ByteStream BiI BiI AjEncode JwIndex RwAddr MsDecode MsState PtRead PaNode
+     JwMem BiI JwMem BiI PlTable BiI MsState MdNames MjNames Prop GdState)
+  (fn s ByteStream low BiI z BiI encode AjEncode idx JwIndex word RwAddr d MsDecode Y MsState
+      atom PtRead graph PaNode I JwMem i BiI K JwMem j BiI C PlTable size BiI W MsState
+      N MdNames E MjNames count Prop u BiI A JwMem n BiI D JwMem r BiI
+      L PlTable used BiI Z MsState M MdNames H MjNames after Prop
+    (GfTrack word idx d Y I i K j A n D r
+      (GdClaim s low z encode idx d atom graph C size W N E count u L used Z M H after))))
+(thm GdAdvance
+  (-> BiInj BiSep (Pi s ByteStream low BiI z BiI encode AjEncode idx JwIndex word RwAddr cap BiI
+      d MsDecode Y MsState atom PtRead graph PaNode I JwMem i BiI K JwMem j BiI
+      C PlTable size BiI W MsState N MdNames E MjNames count Prop
+    (-> (BiNat j) (JgRoom word idx cap) (McDecode d Y)
+        (GdStep s z encode word cap d Y atom graph
+          (GdTrack s low z encode idx word d Y atom graph I i K j C size W N E count)))))
+  (fn inj BiInj sep BiSep s ByteStream low BiI z BiI encode AjEncode idx JwIndex word RwAddr cap BiI
+      d MsDecode Y MsState atom PtRead graph PaNode I JwMem i BiI K JwMem j BiI
+      C PlTable size BiI W MsState N MdNames E MjNames count Prop
+      nj (BiNat j) room (JgRoom word idx cap) dec (McDecode d Y)
+      u BiI v BiI A JwMem n BiI D JwMem r BiI R PlTable k BiI S MsState
+      M MdNames H MjNames p Prop L PlTable used BiI Z MsState
+      b BiI c BiI name MdName role Prop a MsWord x MsWord B JwMem O JwMem
+      prev (GdTrack s low z encode idx word d Y atom graph I i K j C size W N E count u A n D r R k S M H p)
+      raw (JpRaw s z atom graph u v R k S L used Z b c name role a x)
+      write (JgWrite word cap A n D r B O (MjSeal role False) a x)
+      payload (JgPayload d Z Y a x)
+    (let claim (GdClaim s low z encode idx d atom graph C size W N E count)
+    (let id (JwId word n r)
+    (let flag (MjSeal role False)
+      (GfAdvance inj sep word idx d Y I i K j A n D r B O cap flag a x Z
+        (claim u R k S M H p)
+        (claim v (JpInstall L used s b c x id role) (JyNext used) Z
+          (MdNew M name id role) (MjPush H (encode name) id role flag (d Z a)) (MjCount p False))
+        nj room dec prev write payload
+        (fn names JwMem decl JwMem T KsTable V KsTable U KsTable
+            layout (JgLayout word idx A n r) keep (JgCarry A n D r names decl)
+            before (claim u R k S M H p names decl T V)
+            record (JpRecord V flag (d Z) a x U (JgTags idx names decl id))
+            P JpState start (P low C size W N E T count)
+            step (JpStep s z encode (JgTags idx names decl) d atom graph P)
+          (step u v R k S M H V p L used Z b c name role a x id U
+            (before P start step) raw record))))))))
+(thm GdProject
+  (-> BiInj BiSep (Pi s ByteStream low BiI z BiI encode AjEncode idx JwIndex word RwAddr cap BiI
+      d MsDecode Y MsState atom PtRead graph PaNode I JwMem i BiI K JwMem j BiI
+      C PlTable size BiI W MsState N MdNames E MjNames count Prop
+      F JwMem nf BiI G JwMem rf BiI L PlTable used BiI Z MsState M MdNames H MjNames after Prop
+    (-> (JgRoom word idx cap) (McDecode d Y) (JgLayout word idx I i j)
+        (GdLoop s low z encode idx word cap d Y atom graph I i K j C size W N E count
+          F nf G rf L used Z M H after)
+        (GfTrack word idx d Y I i K j F nf G rf
+          (fn names JwMem decl JwMem T KsTable U KsTable
+            (JpLoop s low z encode (JgTags idx names decl) d atom graph
+              C size W N E T count L used Z M H U after))))))
+  (fn inj BiInj sep BiSep s ByteStream low BiI z BiI encode AjEncode idx JwIndex word RwAddr cap BiI
+      d MsDecode Y MsState atom PtRead graph PaNode I JwMem i BiI K JwMem j BiI
+      C PlTable size BiI W MsState N MdNames E MjNames count Prop
+      F JwMem nf BiI G JwMem rf BiI L PlTable used BiI Z MsState M MdNames H MjNames after Prop
+      room (JgRoom word idx cap) dec (McDecode d Y) layout (JgLayout word idx I i j)
+      loop (GdLoop s low z encode idx word cap d Y atom graph I i K j C size W N E count
+        F nf G rf L used Z M H after)
+    (let claim (GdClaim s low z encode idx d atom graph C size W N E count)
+    (let inv (GdTrack s low z encode idx word d Y atom graph I i K j C size W N E count)
+    (let result (fn names JwMem decl JwMem T KsTable U KsTable
+          (JpLoop s low z encode (JgTags idx names decl) d atom graph C size W N E T count L used Z M H U after))
+    (let out (GfTrack word idx d Y I i K j F nf G rf result)
+      (layout out (fn ni (BiNat i) nj (BiNat j) pos (BiLt BiZ j) names0 (JwRange word idx i)
+          rows0 (JwRange word idx j) links (JgLinks idx I i j)
+        (loop inv
+          (GfStart inj sep word idx d Y I i K j (claim low C size W N E count) layout
+            (fn names JwMem decl JwMem T KsTable P JpState start (P low C size W N E T count)
+                step (JpStep s z encode (JgTags idx names decl) d atom graph P)
+              start))
+          (GdAdvance inj sep s low z encode idx word cap d Y atom graph I i K j C size W N E count nj room dec)
+          out (fn last BiI run (inv last F nf G rf L used Z M H after) stop (BdStop s z last)
+            (GfMap word idx d Y I i K j F nf G rf (claim last L used Z M H after) result run
+              (fn names JwMem decl JwMem T KsTable U KsTable
+                  before (claim last L used Z M H after names decl T U)
+                  P JpState start (P low C size W N E T count)
+                  step (JpStep s z encode (JgTags idx names decl) d atom graph P)
+                  g Prop give (Pi u BiI (-> (P u L used Z M H U after) (BdStop s z u) g))
+                (give last (before P start step) stop)))))))))))))
+
+; The two constant tag IDs used by JgRoom need no separate width
+; assumption when the guard's cutoff is the reflected decimal literal.
+(thm GdTen
+  (Pi n BiI (-> (BiNat n) (BiLe MaFive (BnTen n))))
+  (fn n BiI nat (BiNat n)
+    (let next (BiNext MaFive)
+      (nat (fn k BiI (BiLe MaFive (BnTen k)))
+        (next Pk9 (next Pk8 (next Pk7 (next Pk6 (next MaFive (BiSelf MaFive))))))
+        (fn k BiI (next (BnTen k)))))))
+(thm GdScale
+  (-> BiInj BiSep (Pi i BiI y BiI
+    (-> (PdScale i y) (BiLt BiZ i) (BiLe MaFive y))))
+  (fn inj BiInj sep BiSep i BiI y BiI run (PdScale i y)
+    (let Q (fn k BiI z BiI (-> (BiLt BiZ k) (BiLe MaFive z)))
+      (right (BiNat y) (Q i y)
+        (run (fn k BiI z BiI (And (BiNat z) (Q k z)))
+          (pair (BiNat BiZ) (Q BiZ BiZ) (BiSelf BiZ)
+            (fn h (BiLt BiZ BiZ) (BiStrict inj sep BiZ (BiSelf BiZ) h (BiLe MaFive BiZ))))
+          (fn k BiI z BiI ih (And (BiNat z) (Q k z))
+            (let nat (left (BiNat z) (Q k z) ih)
+              (pair (BiNat (BnTen z)) (Q (BiS k) (BnTen z)) (PdTenNat z nat)
+                (fn pos (BiLt BiZ (BiS k)) (GdTen z nat))))))))))
+(thm GdCutoff
+  (-> BiInj BiSep (Pi cap BiI (-> (JwCeiling cap) (BiLe MaFive cap))))
+  (fn inj BiInj sep BiSep cap BiI exact (JwCeiling cap)
+    (let one (BiNext MaOne MaOne (BiSelf MaOne))
+    (let five (BiNext MaOne MaFour (BiNext MaOne MaThree (BiNext MaOne Pk2 one)))
+    (let pos (fn i BiI le (BiLe MaFive i) (BiTrans MaOne MaFive i five le))
+    (let step (GdScale inj sep)
+      (exact (BiLe MaFive cap) (fn a BiI b BiI c BiI d BiI e BiI
+          da (PdScale Pk2 a) db (PdScale a b) dc (PdScale b c)
+          dd (PdScale c d) de (PdScale d e) df (PdScale e cap)
+        (step e cap df (pos e (step d e de (pos d (step c d dd (pos c
+          (step b c dc (pos b (step a b db (pos a (step Pk2 a da one)))))))))))))))))))
+(thm GdRoom
+  (-> BiInj BiSep (Pi word RwAddr idx JwIndex cap BiI
+    (-> (JwCeiling cap) (JwWidth word idx cap) (JgRoom word idx cap))))
+  (fn inj BiInj sep BiSep word RwAddr idx JwIndex cap BiI exact (JwCeiling cap)
+      width (JwWidth word idx cap)
+    (let hi (GdCutoff inj sep cap exact)
+    (let le (BiNext MaThree MaFour (BiNext MaThree MaThree (BiSelf MaThree)))
+    (let lo (BiTrans MaThree MaFive cap le hi)
+      (pair (JwWidth word idx cap) (And (JwFits word idx MaThree) (JwFits word idx MaFive)) width
+        (pair (JwFits word idx MaThree) (JwFits word idx MaFive)
+          (width MaThree lo) (width MaFive hi))))))))

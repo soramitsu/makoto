@@ -241,7 +241,7 @@ A register is used only where it is initialized on every path from block 0.
 Memory has no such check. A load, store, `zero` or `copy` outside the
 storage it was given an address of is an error of the producer, and no
 reader can see it. The entry function has no parameters and returns `void`
-or `u8`. A function has at most 64 parameters.
+or `u8`. A function has at most 64 parameters. A slice takes two of them and a struct result one.
 
 **How values use Flow.** This is what `lower.mkt` does. The backend does not
 depend on it.
@@ -326,6 +326,9 @@ message:
 | One frame, counted with 8 bytes for every register | below 2 GiB |
 | A position | below 2^32 |
 | Blocks of one function times its registers, in groups of 64 | 2^31 |
+| Functions, data items and globals together | 16777202 |
+| Machine code | below 2 GiB |
+| The object | below 4 GiB |
 | The Flow text | 512 MiB |
 
 If the backend itself runs out of memory, that is an assertion fault of the
@@ -388,8 +391,12 @@ objects are right.
 
 The version of the SDK is in the load commands of the executable. After a
 change of Xcode, `verify.sh` refuses older executables, and they have to be
-linked again. No variable or function of the caller's environment reaches
-the scripts, except `TMPDIR`.
+linked again.
+
+The scripts start again without the caller's variables and functions, except
+`TMPDIR`. If somebody else controls the environment, start them with
+`/bin/sh -p`: `SHELLOPTS=noexec` makes a plain `sh` return 0 without running
+any script.
 
 ## Acceptance
 

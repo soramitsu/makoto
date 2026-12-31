@@ -1,0 +1,166 @@
+// The translations. Each is sufficient on its own to establish the goal that
+// the verifier selected. Evidence chooses one of them, never the goal.
+use np_cert::BOUNDS;
+use np_cert::COMPUTED;
+use np_cert::CONCRETE_ENCODINGS;
+use np_cert::CONGRUENCE;
+use np_cert::CONTEXTUAL;
+use np_cert::DIRECT;
+use np_cert::EXPANDED;
+use np_cert::FOCUSED;
+use np_cert::GROUNDED;
+use np_cert::PREDICATE_FACTS;
+use np_cert::RECURSIVE_CORE;
+use np_cert::RELATIONAL;
+use np_cert::SLICED;
+use np_cert::SPARSE;
+use np_cert::THIN;
+use np_compute::Rules;
+use np_compute::compute;
+use np_goal::Goal;
+use np_goal::fail;
+use np_goal::single_scope;
+use np_lower::lower;
+use np_rows::Branches;
+use np_rows::refuse;
+use np_rows::refuse_with;
+use np_rows::settled;
+use ob_term::FORALL;
+use ob_term::TRUE;
+use ob_term::Terms;
+use ob_term::kind;
+
+const REFUSED: u64 = 0;
+const PROVED: u64 = 1;
+const LEFT: u64 = 2;
+
+fn step(ok: bool) -> u64 { if ok { LEFT } else { REFUSED } }
+
+// The rules of the contextual and the focused translation before the
+// arithmetic. Every rule keeps the goal or makes it harder.
+fn reduce(r: &Rules, focused: bool, g: &mut Goal, t: &mut Terms) -> u64 uses alloc {
+    if !np_context::ground_list_claim(&mut g,&mut t) { return REFUSED; }
+    if !np_closed::simplify(&mut g,&mut t) { return REFUSED; }
+    if !np_records::normalize(&mut g,&r.d,false,false,&mut t) { return REFUSED; }
+    if !np_open::open(&mut g,&mut t) { return REFUSED; }
+    if focused {
+        if !np_context::simplify(&mut g,&mut t) { return REFUSED; }
+        if !np_premises::focus(&mut g,&mut t) { return REFUSED; }
+    }
+    if !np_instantiate::extend(&mut g,&mut t) { return REFUSED; }
+    if !np_context::simplify(&mut g,&mut t) { return REFUSED; }
+    if !np_options::simplify(&mut g,&mut t) { return REFUSED; }
+    if !np_context::simplify(&mut g,&mut t) { return REFUSED; }
+    if !np_closed::simplify(&mut g,&mut t) { return REFUSED; }
+    if focused { if !np_premises::focus(&mut g,&mut t) { return REFUSED; } }
+    let opens_index = kind(&t,g.claim) == FORALL;
+    if !np_open::open(&mut g,&mut t) { return REFUSED; }
+    if opens_index { if !np_instantiate::extend(&mut g,&mut t) { return REFUSED; } }
+    if np_ranges::establish(&g,&t) { return PROVED; }
+    if !np_division::normalize(&mut g,&mut t) { return REFUSED; }
+    np_context::apply_implications(&mut g,&t);
+    if !np_sums::normalize(&mut g,&r.d,&mut t) { return REFUSED; }
+    if !np_prefixes::normalize(&mut g,&mut t) { return REFUSED; }
+    if !np_lists::normalize(&mut g,&mut t) { return REFUSED; }
+    if !np_reads::normalize(&mut g,false,&mut t) { return REFUSED; }
+    if !np_packed::normalize(&mut g,&mut t) { return REFUSED; }
+    if !np_truncation::normalize(&mut g,&mut t) { return REFUSED; }
+    step(np_conditionals::normalize(&mut g,&mut t))
+}
+
+fn expand(r: &Rules, code: u64, g: &mut Goal, t: &mut Terms) -> u64 uses alloc {
+    let focused = code == FOCUSED;
+    if focused && g.hyps.len() > 128 { if !np_premises::focus(&mut g,&mut t) { return REFUSED; } }
+    if !ob_unfold::unfold(&r.d,&mut g,&mut t) { return REFUSED; }
+    if code == EXPANDED { if !np_open::open(&mut g,&mut t) { return REFUSED; } }
+    else {
+        let state = reduce(&r,focused,&mut g,&mut t);
+        if state != LEFT { return state; }
+    }
+    if !np_division::normalize(&mut g,&mut t) { return REFUSED; }
+    if !np_words::normalize(&mut g,&mut t) { return REFUSED; }
+    if focused { if !np_premises::focus(&mut g,&mut t) { return REFUSED; } }
+    LEFT
+}
+
+// The translations that change the goal first and then use the rules of the
+// focused one, unless the changed goal already follows.
+fn prepare(r: &Rules, code: u64, g: &mut Goal, t: &mut Terms) -> u64 uses alloc {
+    if code == SLICED {
+        let before = g.hyps.len();
+        if !np_premises::slice(&mut g,&mut t) { return REFUSED; }
+        if g.hyps.len() == before { fail(&mut g,b"single context component",&mut t); return REFUSED; }
+        if !np_predicates::expose(&r.d,&mut g,&mut t) { return REFUSED; }
+        let changed = ob_context::evaluate_context(&r.d,&mut g,&mut t);
+        if kind(&t,g.claim) == TRUE { return PROVED; }
+        return if np_congruence::ordered(&g,&mut t) { PROVED } else { LEFT };
+    }
+    if code == PREDICATE_FACTS {
+        if !np_predicates::ground(&r.d,&mut g,&mut t) { return REFUSED; }
+        if kind(&t,g.claim) == TRUE { return PROVED; }
+        return if np_congruence::establish(&g,&mut t) { PROVED } else { LEFT };
+    }
+    if code == CONCRETE_ENCODINGS {
+        if !ob_context::evaluate_encodings(&r.d,&mut g,&mut t) { fail(&mut g,b"no concrete encoding evidence",&mut t); return REFUSED; }
+        return if kind(&t,g.claim) == TRUE { PROVED } else { LEFT };
+    }
+    if code == GROUNDED {
+        if !ob_context::evaluate_context(&r.d,&mut g,&mut t) { fail(&mut g,b"no concrete values in the context",&mut t); return REFUSED; }
+        return if kind(&t,g.claim) == TRUE { PROVED } else { LEFT };
+    }
+    if code == RELATIONAL {
+        if !np_relational::relational(&r,&mut g,&mut t) { return REFUSED; }
+        return if np_congruence::establish(&g,&mut t) { PROVED } else { LEFT };
+    }
+    if code == RECURSIVE_CORE {
+        // The proposition stays as it is and admits either guarded branch of
+        // the recursive calls in the premises.
+        if !np_context::simplify(&mut g,&mut t) { return REFUSED; }
+        if !ob_equations::core_recursive_equations(&r.d,&mut g,&mut t) { return REFUSED; }
+        if np_congruence::establish(&g,&mut t) { return PROVED; }
+        return if np_congruence::ordered(&g,&mut t) { PROVED } else { LEFT };
+    }
+    if code == SPARSE || code == THIN {
+        if !np_context::simplify(&mut g,&mut t) { return REFUSED; }
+        let most = if code == THIN { 4usize } else { 14usize };
+        return step(np_premises::select(&mut g,most,most,&mut t));
+    }
+    fail(&mut g,b"this checker has no rules for the translation",&mut t);
+    REFUSED
+}
+
+// Add the branches of the goal under a translation. The goal may be changed.
+// A translation without rules here is refused, so its obligation stays open.
+pub fn matrices(r: &Rules, code: u64, g: &mut Goal, out: &mut Branches, t: &mut Terms) -> bool uses alloc {
+    if !single_scope(&mut g,&mut t) { return refuse_with(&mut out,g.why); }
+    if code == DIRECT { return lower(&g,&mut out,&mut t); }
+    if code == BOUNDS {
+        if np_ranges::establish(&g,&t) { return settled(&mut out); }
+        return refuse(&mut out,b"integer bounds do not entail the claim",&mut t);
+    }
+    if code == CONGRUENCE {
+        if np_congruence::establish(&g,&mut t) { return settled(&mut out); }
+        return refuse(&mut out,b"first-order congruence does not entail the claim",&mut t);
+    }
+    if code == COMPUTED {
+        compute(&r,&mut g,&mut t);
+        if kind(&t,g.claim) == TRUE {
+            let none: Vec<u64> = vec_new();
+            g.hyps = none;
+            return lower(&g,&mut out,&mut t);
+        }
+    }
+    let mut then = code;
+    if code == COMPUTED { then = FOCUSED; }
+    else if code != EXPANDED && code != CONTEXTUAL && code != FOCUSED {
+        let first = prepare(&r,code,&mut g,&mut t);
+        if first == PROVED { return settled(&mut out); }
+        if first == REFUSED { return refuse_with(&mut out,g.why); }
+        then = FOCUSED;
+    }
+    if then != code { if !single_scope(&mut g,&mut t) { return refuse_with(&mut out,g.why); } }
+    let state = expand(&r,then,&mut g,&mut t);
+    if state == PROVED { return settled(&mut out); }
+    if state == REFUSED { return refuse_with(&mut out,g.why); }
+    lower(&g,&mut out,&mut t)
+}

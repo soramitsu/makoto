@@ -1,0 +1,109 @@
+// Project the successful name and declaration comparisons from graph::define
+// and its mandatory push_decl. Keep both thresholds in a common scale
+// with a symbolic million digit and an independently projected successor.
+mod prooflex;
+use prooflex::Scan;
+use prooflex::matches;
+use prooflex::token;
+use prooflex::skip;
+
+fn locate(s: &[u8], pat: &[u8]) -> Option<usize> {
+    let mut p = Scan { at: 0 };
+    let mut depth = 0usize;
+    let mut site = 0usize;
+    while p.at < s.len() {
+        skip(&s,&mut p);
+        if p.at == s.len() { break; }
+        if depth == 0 && matches(&s,&mut p,&pat) {
+            if site != 0 { return None; }
+            site = p.at;
+        } else {
+            let i = token(&s,&mut p)?;
+            if s[i] == 123 { depth += 1; }
+            if s[i] == 125 {
+                if depth == 0 { return None; }
+                depth -= 1;
+            }
+        }
+    }
+    if site == 0 || depth != 0 { return None; }
+    Some(site)
+}
+struct Limit { digit: u8, strict: bool, plus: bool }
+fn gate(s: &[u8], p: &mut Scan) -> Option<Limit> {
+    let strict = matches(&s,&mut p,b">=");
+    if !strict && !matches(&s,&mut p,b">") { return None; }
+    let i = token(&s,&mut p)?;
+    if p.at-i != 7 || s[i] < 49 || s[i] > 57 { return None; }
+    for k in 1usize..6 {
+        if s[i+k] != 48 { return None; }
+    }
+    if s[i+6] != 48 && s[i+6] != 49 { return None; }
+    Some(Limit { digit: s[i]-48, strict: strict, plus: s[i+6] == 49 })
+}
+fn compare(g: &Limit) uses io {
+    print_str("(-> BiI BiI Prop) (fn cap BiI n BiI (");
+    if g.strict { print_str("BiLt n "); } else { print_str("BiLe n "); }
+    if g.plus { print_str("(BiS cap)"); } else { print_str("cap"); }
+    print_str(")))\n");
+}
+fn read(s: &[u8]) -> Option<()> uses io {
+    let start = locate(&s,b"fn names")?; let mut p = Scan { at: start };
+    if !matches(&s,&mut p,b"(g:&Graph)->usize{g.names.len()/6}") { return None; }
+    p.at = locate(&s,b"fn decls")?;
+    if !matches(&s,&mut p,b"(g:&Graph)->usize{g.decls.len()/25}") { return None; }
+    p.at = locate(&s,b"fn push_decl")?;
+    if !matches(&s,&mut p,b"(g:&mut Graph,d:&Decl)->Option<()> uses alloc{if decls(&g)") { return None; }
+    let decls = gate(&s,&mut p)?;
+    if !matches(&s,&mut p,b"||!vec_try_reserve(&mut g.decls,25){return None;}") { return None; }
+    p.at = locate(&s,b"fn define")?;
+    if !matches(&s,&mut p,b"(g:&mut Graph,s:&[u8],ty:usize,body:usize,sealed:bool)->Option<usize> uses alloc{")
+        || !matches(&s,&mut p,b"let id=names(&g);let start=g.bytes.len();if id") { return None; }
+    let names = gate(&s,&mut p)?;
+    if names.digit != decls.digit
+        || !matches(&s,&mut p,b"||ty>=terms(&g)||body>=terms(&g)||!vec_try_reserve(&mut g.bytes,s.len()+1){return None;}")
+        || !matches(&s,&mut p,b"vec_push(&mut g.bytes,36u8);for i in 0usize..s.len(){vec_push(&mut g.bytes,s[i]);}")
+        || !matches(&s,&mut p,b"let label=Name{parent:0,start:start,len:s.len()+1,decl:decls(&g),num:false,link:0};")
+        || !matches(&s,&mut p,b"push_name(&mut g,&label)?;let mut d=blank(if sealed{5usize}else{3usize},0);")
+        || !matches(&s,&mut p,b"d.name=id;d.ty=ty;d.value=body;push_decl(&mut g,&d)?;Some(id)}") { return None; }
+    print_str("(def JwCeiling (-> BiI Prop)\n");
+    print_str("  (fn cap BiI (Pi p Prop (-> (Pi a BiI b BiI c BiI d BiI e BiI\n");
+    print_str("    (-> (PdScale Pk"); print_uint(names.digit as u64);
+    print_str(" a) (PdScale a b) (PdScale b c) (PdScale c d) (PdScale d e) (PdScale e cap) p)) p))))\n");
+    print_str("(def JwNameGate "); compare(&names);
+    print_str("(def JwDeclGate "); compare(&decls);
+    Some(())
+}
+fn main() -> u8 uses io, alloc {
+    let mut s: Vec<u8> = vec_new();
+    while true {
+        match read_byte() {
+            None => { break; },
+            Some(c) => {
+                if s.len() == 1048576 || !vec_try_reserve(&mut s,1) { return 1; }
+                vec_push(&mut s,c);
+            },
+        }
+    }
+    match read(&s) {
+        None => { 1 },
+        Some(_) => { 0 },
+    }
+}
+
+#[test]
+fn unique() {
+    assert locate(b"fn names() {} fn names() {}",b"fn names") == None;
+    assert locate(b"fn body() {fn names() {}}",b"fn names") == None;
+}
+#[test]
+fn numeric() {
+    let mut p = Scan { at: 0 };
+    assert gate(b">= 2000001",&mut p) != None;
+    p.at = 0;
+    assert gate(b"> 2000000u64",&mut p) == None;
+    p.at = 0;
+    assert gate(b"== 2000000",&mut p) == None;
+    p.at = 0;
+    assert gate(b"> 2000100",&mut p) == None;
+}

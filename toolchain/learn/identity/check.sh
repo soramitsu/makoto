@@ -46,7 +46,8 @@ hash() {
 }
 for kind in seed checked; do
     tool=$tmp/identity-$kind
-    sh "$here/build.sh" "$tools/makoto-$kind" "$tool"
+    sh "$here/build.sh" "$tools/makoto-$kind" "$tool" "$tmp/tests-$kind"
+    "$tmp/tests-$kind"
     sh "$here/lower/build.sh" "$tools/makoto-$kind" "$tmp/lower-$kind"
     sh "$here/lower/check.sh" "$tools" "$tmp/lower-$kind"
     sh "$here/literal-check.sh" "$tool" "$norito" "$tmp"
@@ -74,6 +75,8 @@ for kind in seed checked; do
     reject digest "$norito" 0
     reject digest "$norito" 4294967296
     reject digest "$norito" 44 extra
+    reject vector-model "$norito" 4294967296
+    reject vector-digest "$norito" 44 extra
     for name in exact preview; do
         "$tmp/lower-$kind" tone "$name" < "$tmp/in" > "$tmp/$name"
         "$tool" measure "$tmp/$name" 0 > "$tmp/$name.count"
@@ -127,6 +130,7 @@ for kind in seed checked; do
     reject measure "$tmp/branch" 0
     jq '.fns[0].body[0].kind.If.then_block[0].kind.Call.callee.Fn = 7' "$tmp/branch" > "$tmp/dangling"
     reject model "$tmp/dangling" 0
+    reject vector-model "$tmp/dangling" 0
     jq '.fns[0].body[0].kind.Call.callee.Fn = 0' "$tmp/preview" > "$tmp/loop"
     "$tool" model "$tmp/loop" 0 > "$tmp/back-edge"
     jq -e '(.fns|length)==1 and .fns[0].body[0].kind.Call.callee.Fn == 0' "$tmp/back-edge" >/dev/null
@@ -139,6 +143,7 @@ for kind in seed checked; do
     do
         jq "$edit" "$tmp/preview" > "$tmp/bad"
         reject digest "$tmp/bad" 0
+        reject vector-digest "$tmp/bad" 0
     done
     sed 's/"test":false/"test":true,"test":false/' "$tmp/exact" > "$tmp/duplicate"
     reject model "$tmp/duplicate" 0

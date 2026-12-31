@@ -1,0 +1,80 @@
+// The conjunctive parts of a goal, always in the same order. A certificate
+// chooses a translation for each part and has to prove all of them.
+use np_compute::Rules;
+use np_compute::compute;
+use np_goal::Goal;
+use np_goal::fail;
+use np_map::pop;
+use np_term::choice;
+use np_term::is_op;
+use np_term::left;
+use np_term::right;
+use ob_induction::Goals;
+use ob_induction::add_goal;
+use ob_induction::goal_at;
+use ob_induction::new_goals;
+use ob_term::AND;
+use ob_term::CITE;
+use ob_term::ITE;
+use ob_term::PROP_C;
+use ob_term::Terms;
+use ob_term::arg;
+use ob_term::imp;
+use ob_term::kind;
+use ob_term::not;
+use ob_term::push;
+
+// Whether a term is a conditional between propositions.
+pub fn decided(a: u64, t: &Terms) -> bool {
+    let k = kind(&t,a);
+    k == ITE || (k == CITE && kind(&t,arg(&t,a,0)) == PROP_C)
+}
+
+// Put a goal with another claim on a stack of goals.
+pub fn stack(all: &mut Goals, todo: &mut Vec<u64>, g: &Goal) uses alloc {
+    push(&mut todo,all.starts.len() as u64);
+    add_goal(&mut all,&g);
+}
+
+// Append the parts of a goal. The goal changes and keeps the reason of a
+// refusal.
+pub fn components(r: &Rules, g: &mut Goal, out: &mut Goals, t: &mut Terms) -> bool uses alloc {
+    compute(&r,&mut g,&mut t);
+    // A context that is too large to unfold stays as it is.
+    let why = g.why;
+    if !ob_unfold::unfold(&r.d,&mut g,&mut t) { g.why = why; }
+    if !np_context::simplify(&mut g,&mut t) { return false; }
+    let mut all = new_goals();
+    let mut todo: Vec<u64> = vec_new();
+    stack(&mut all,&mut todo,&g);
+    let mut visits = 0usize;
+    let mut leaves = 0usize;
+    while todo.len() > 0 {
+        let at = pop(&mut todo) as usize;
+        visits += 1;
+        if visits > 128 || leaves+todo.len() > 64 { return fail(&mut g,b"native proof limit: conjunctive subgoals",&mut t); }
+        let mut p = goal_at(&all,at);
+        if !np_open::open(&mut p,&mut t) { g.why = p.why; return false; }
+        let claim = p.claim;
+        if is_op(&t,claim,AND) {
+            p.claim = right(&t,claim);
+            stack(&mut all,&mut todo,&p);
+            p.claim = left(&t,claim);
+            stack(&mut all,&mut todo,&p);
+        } else if decided(claim,&t) {
+            let from = choice(kind(&t,claim));
+            let c = arg(&t,claim,from);
+            let a = arg(&t,claim,from+1);
+            let b = arg(&t,claim,from+2);
+            let otherwise = not(c,&mut t);
+            p.claim = imp(otherwise,b,&mut t);
+            stack(&mut all,&mut todo,&p);
+            p.claim = imp(c,a,&mut t);
+            stack(&mut all,&mut todo,&p);
+        } else {
+            leaves += 1;
+            add_goal(&mut out,&p);
+        }
+    }
+    true
+}

@@ -1,0 +1,249 @@
+// Project successful external references. The joint side supplies the
+// separators, levels and constant row. The graph side supplies the
+// comparisons on a bucket candidate. Hash collisions may add candidates
+// but cannot remove any of the comparisons on the returned name.
+mod prooflex;
+use prooflex::Scan;
+use prooflex::matches;
+use prooflex::same;
+use prooflex::skip;
+use prooflex::token;
+
+struct Sites { joint: bool, entry: usize, emit: usize, name: usize, terms: usize, decl: usize }
+fn locate(s: &[u8]) -> Option<Sites> {
+    let mut p = Scan { at: 0 };
+    let mut depth = 0usize;
+    let mut a = Sites { joint: false, entry: 0, emit: 0, name: 0, terms: 0, decl: 0 };
+    let mut cst = false;
+    while p.at < s.len() {
+        skip(&s,&mut p);
+        if p.at == s.len() { break; }
+        if depth == 0 && matches(&s,&mut p,b"fn") {
+            let i = token(&s,&mut p)?;
+            if same(&s[i..p.at],b"external") || same(&s[i..p.at],b"imported") {
+                if a.entry != 0 { return None; }
+                a.joint = same(&s[i..p.at],b"external");
+                a.entry = p.at;
+            } else if same(&s[i..p.at],b"emit") {
+                if a.emit != 0 { return None; }
+                a.emit = p.at;
+            } else if same(&s[i..p.at],b"name") {
+                if a.name != 0 { return None; }
+                a.name = p.at;
+            } else if same(&s[i..p.at],b"terms") {
+                if a.terms != 0 { return None; }
+                a.terms = p.at;
+            } else if same(&s[i..p.at],b"decl") {
+                if a.decl != 0 { return None; }
+                a.decl = p.at;
+            }
+        } else if depth == 0 && matches(&s,&mut p,b"const CST") {
+            if cst || !matches(&s,&mut p,b":usize=3;") { return None; }
+            cst = true;
+        } else {
+            let i = token(&s,&mut p)?;
+            if s[i] == 123 { depth += 1; }
+            if s[i] == 125 {
+                if depth == 0 { return None; }
+                depth -= 1;
+            }
+        }
+    }
+    if depth != 0 || a.entry == 0 { return None; }
+    if a.joint {
+        if !cst || a.emit == 0 { return None; }
+    } else if a.name == 0 || a.terms == 0 || a.decl == 0 { return None; }
+    Some(a)
+}
+fn number(s: &[u8], p: &mut Scan, suffix: bool) -> Option<usize> {
+    let i = token(&s,&mut p)?;
+    let mut end = p.at;
+    if suffix {
+        if end-i < 6 || !same(&s[end-5..end],b"usize") { return None; }
+        end -= 5;
+    }
+    if end-i > 3 || (s[i] == 48 && end-i != 1) { return None; }
+    let mut v = 0usize;
+    for j in i..end {
+        if s[j] < 48 || s[j] > 57 { return None; }
+        v = v*10 + (s[j] as usize)-48;
+    }
+    if v > 255 { return None; }
+    Some(v)
+}
+fn numeral(v: usize) uses io {
+    for i in 0usize..v/8 { print_str("(BlP8 "); }
+    for i in 0usize..v%8 { print_str("(BiS "); }
+    print_str("BiZ");
+    for i in 0usize..(v/8+v%8) { print_str(")"); }
+    print_str(")\n");
+}
+// Compose the arguments at the call with all four physical writes.
+fn field(s: &[u8], p: &mut Scan, call: bool) -> Option<usize> {
+    if call {
+        if matches(&s,&mut p,b"CST") { return Some(0usize); }
+        if matches(&s,&mut p,b"parent") { return Some(1usize); }
+        if matches(&s,&mut p,b"first") { return Some(2usize); }
+        if matches(&s,&mut p,b"n") { return Some(3usize); }
+    } else {
+        if matches(&s,&mut p,b"tag") { return Some(0usize); }
+        if matches(&s,&mut p,b"x") { return Some(1usize); }
+        if matches(&s,&mut p,b"y") { return Some(2usize); }
+        if matches(&s,&mut p,b"z") { return Some(3usize); }
+    }
+    if matches(&s,&mut p,b"0") { return Some(4usize); }
+    None
+}
+fn joint(s: &[u8], a: &Sites) -> Option<()> uses io {
+    let mut p = Scan { at: a.entry };
+    if !matches(&s,&mut p,b"(g:&mut Graph,p:&Reader,s:&[u8])->Option<usize> uses alloc{let mut parent=0usize;let mut at=") { return None; }
+    let offset = number(&s,&mut p,true)?;
+    if !matches(&s,&mut p,b";while true{let start=at;while at<s.len()&&s[at]!=") { return None; }
+    let dot = number(&s,&mut p,false)?;
+    if !matches(&s,&mut p,b"&&s[at]!=") { return None; }
+    let colon = number(&s,&mut p,false)?;
+    if !matches(&s,&mut p,b"{at+=1;}let next=graph::imported(&g,parent,&s[start..at])?;parent=next;")
+        || !matches(&s,&mut p,b"if at==s.len()||s[at]==") { return None; }
+    let stop = number(&s,&mut p,false)?;
+    if stop != colon || !matches(&s,&mut p,b"{break;}at+=1;}let d=graph::name(&g,parent).decl;if d") { return None; }
+    let declared = pick(&s,&mut p,b"==",b"!=")?;
+    if !matches(&s,&mut p,b"0{return None;}")
+        || !matches(&s,&mut p,b"let first=g.levels.len();while at<s.len(){at+=1;if at==s.len()||s[at]<") { return None; }
+    let min = number(&s,&mut p,false)?;
+    if !matches(&s,&mut p,b"||s[at]>") { return None; }
+    let max = number(&s,&mut p,false)?;
+    if !matches(&s,&mut p,b"||g.levels.len()-first>=") { return None; }
+    let limit = number(&s,&mut p,false)?;
+    if !matches(&s,&mut p,b"||!vec_try_reserve(&mut g.levels,1){return None;}vec_push(&mut g.levels,p.sorts[(s[at]-") { return None; }
+    let base = number(&s,&mut p,false)?;
+    if !matches(&s,&mut p,b")as usize]);at+=1;if at<s.len()&&s[at]!=") { return None; }
+    let comma = number(&s,&mut p,false)?;
+    if !matches(&s,&mut p,b"{return None;}}let n=g.levels.len()-first;if graph::decl(&g,d).count") { return None; }
+    let count = pick(&s,&mut p,b"!=",b"==")?;
+    if !matches(&s,&mut p,b"n{return None;}emit(&mut g") { return None; }
+    let mut args = [4usize;5];
+    for i in 0usize..4 {
+        if !matches(&s,&mut p,b",") { return None; }
+        let f = field(&s,&mut p,true)?;
+        args[i] = f;
+    }
+    if !matches(&s,&mut p,b")}") { return None; }
+    p.at = a.emit;
+    if !matches(&s,&mut p,b"(g:&mut Graph,tag:usize,x:usize,y:usize,z:usize)->Option<usize> uses alloc{")
+        || !matches(&s,&mut p,b"let at=graph::terms(&g);if at>=40000000||!vec_try_reserve(&mut g.terms,4){return None;}") { return None; }
+    let mut fields = [0usize;4];
+    for i in 0usize..4 {
+        if !matches(&s,&mut p,b"vec_push(&mut g.terms,") { return None; }
+        let f = field(&s,&mut p,false)?;
+        fields[i] = args[f];
+        if !matches(&s,&mut p,b");") { return None; }
+    }
+    if !matches(&s,&mut p,b"Some(at)}") { return None; }
+    print_str("(def PxDot BiI "); numeral(dot);
+    print_str("(def PxColon BiI "); numeral(colon);
+    print_str("(def PxNext BiI "); numeral(comma);
+    print_str("(def PxMin BiI "); numeral(min);
+    print_str("(def PxMax BiI "); numeral(max);
+    print_str("(def PxBase BiI "); numeral(base);
+    print_str("(def PxLimit BiI "); numeral(limit);
+    print_str("(def PxOffset BiI "); numeral(offset);
+    print_str("(def PxRoot MsWord McZero)\n");
+    print_str("(def PxDecl (-> MsWord Prop) (fn d MsWord ");
+    if declared { print_str("(Not (McWordEq d McZero))"); } else { print_str("(McWordEq d McZero)"); }
+    print_str("))\n(def PxCount (-> BiI BiI Prop) (fn stored BiI n BiI ");
+    if count { print_str("(BiEq stored n)"); } else { print_str("(BiNe stored n)"); }
+    print_str("))\n");
+    print_str("(def PxCst (-> MsWord MsWord MsWord MsWord RwRow)\n");
+    print_str("  (fn tag MsWord parent MsWord first MsWord n MsWord f RwSlot\n    (f");
+    for i in 0usize..4 {
+        if fields[i] == 0 { print_str(" tag"); }
+        else if fields[i] == 1 { print_str(" parent"); }
+        else if fields[i] == 2 { print_str(" first"); }
+        else if fields[i] == 3 { print_str(" n"); }
+        else { print_str(" McZero"); }
+    }
+    print_str(" McZero McZero McZero McZero McZero McZero McZero)))\n");
+    Some(())
+}
+fn pick(s: &[u8], p: &mut Scan, x: &[u8], y: &[u8]) -> Option<bool> {
+    if matches(&s,&mut p,&x) { return Some(true); }
+    if matches(&s,&mut p,&y) { return Some(false); }
+    None
+}
+fn graph(s: &[u8], a: &Sites) -> Option<()> uses io {
+    let mut p = Scan { at: a.terms };
+    if !matches(&s,&mut p,b"(g:&Graph)->usize{g.terms.len()/4}") { return None; }
+    p.at = a.decl;
+    if !matches(&s,&mut p,b"(g:&Graph,id:usize)->Decl{let i=id*25;Decl{tag:g.decls[i],name:g.decls[i+1],")
+        || !matches(&s,&mut p,b"first:g.decls[i+2],count:g.decls[i+3],") { return None; }
+    p.at = a.name;
+    if !matches(&s,&mut p,b"(g:&Graph,id:usize)->Name{let i=id*6;Name{parent:g.names[i],start:g.names[i+1],")
+        || !matches(&s,&mut p,b"len:g.names[i+2],decl:g.names[i+3],num:g.names[i+4]==1,link:g.names[i+5]}}") { return None; }
+    p.at = a.entry;
+    if !matches(&s,&mut p,b"(g:&Graph,parent:usize,s:&[u8])->Option<usize>{if s.len()") { return None; }
+    let empty = pick(&s,&mut p,b"==",b"!=")?;
+    if !matches(&s,&mut p,b"0{return None;}let mut h=parent;for i in 0usize..s.len(){h=(h*257+(s[i]as usize))%BUCKETS;}")
+        || !matches(&s,&mut p,b"let mut id=g.buckets[h];while id") { return None; }
+    let live = pick(&s,&mut p,b"!=",b"==")?;
+    if !matches(&s,&mut p,b"0{let a=name(&g,id);if") { return None; }
+    let not_num = matches(&s,&mut p,b"!");
+    if !matches(&s,&mut p,b"a.num&&") { return None; }
+    let left = pick(&s,&mut p,b"a.parent",b"parent")?;
+    let eq = pick(&s,&mut p,b"==",b"!=")?;
+    let right = pick(&s,&mut p,b"a.parent",b"parent")?;
+    if !matches(&s,&mut p,b"&&a.len==s.len(){let mut ok=true;for i in 0usize..s.len(){if") { return None; }
+    let x = pick(&s,&mut p,b"g.bytes[a.start+i]",b"s[i]")?;
+    let agree = pick(&s,&mut p,b"!=",b"==")?;
+    let y = pick(&s,&mut p,b"g.bytes[a.start+i]",b"s[i]")?;
+    if !matches(&s,&mut p,b"{ok=false;}}if ok{return Some(id);}}id=a.link;}None}") { return None; }
+    print_str("(def PxNum (-> Prop Prop) (fn isNum Prop ");
+    if not_num { print_str("(Not isNum)"); } else { print_str("isNum"); }
+    print_str("))\n(def PxParent (-> MsWord MsWord Prop) (fn parent MsWord stored MsWord ");
+    if !eq { print_str("(Not "); }
+    print_str("(McWordEq ");
+    if left { print_str("stored "); } else { print_str("parent "); }
+    if right { print_str("stored)"); } else { print_str("parent)"); }
+    if !eq { print_str(")"); }
+    print_str("))\n(def PxEqual (-> BiI BiI Prop) (fn x BiI y BiI ");
+    if agree { print_str("(BiEq "); } else { print_str("(BiNe "); }
+    if x { print_str("x "); } else { print_str("y "); }
+    if y { print_str("x)))\n"); } else { print_str("y)))\n"); }
+    print_str("(def PxNonempty (-> BiI Prop) (fn len BiI ");
+    if empty { print_str("(BiNe len BiZ)"); } else { print_str("(BiEq len BiZ)"); }
+    print_str("))\n(def PxLive (-> MsWord Prop) (fn id MsWord ");
+    if live { print_str("(Not (McWordEq id McZero))"); } else { print_str("(McWordEq id McZero)"); }
+    print_str("))\n");
+    Some(())
+}
+fn main() -> u8 uses alloc, io {
+    let mut s: Vec<u8> = vec_new();
+    while true {
+        match read_byte() {
+            None => { break; },
+            Some(c) => {
+                if s.len() == 1048576 || !vec_try_reserve(&mut s,1) { return 1; }
+                vec_push(&mut s,c);
+            },
+        }
+    }
+    match locate(&s) {
+        None => { 1 },
+        Some(a) => {
+            let ok = if a.joint { joint(&s,&a) } else { graph(&s,&a) };
+            if ok == None { return 1; }
+            0
+        },
+    }
+}
+#[test]
+fn exact_fields() {
+    let mut p = Scan { at: 0 };
+    let s = b"first n z y 1usize 257";
+    assert field(&s,&mut p,true) == Some(2usize);
+    assert field(&s,&mut p,true) == Some(3usize);
+    assert field(&s,&mut p,false) == Some(3usize);
+    assert field(&s,&mut p,false) == Some(2usize);
+    assert number(&s,&mut p,true) == Some(1usize);
+    assert number(&s,&mut p,false) == None;
+    assert locate(b"fn external(){} fn imported(){}") == None;
+}

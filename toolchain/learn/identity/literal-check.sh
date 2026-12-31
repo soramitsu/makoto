@@ -17,6 +17,20 @@ jq -c '
              .locals=[$refs[]|{ty:$c[.].ty,ghost:false}])
     ]}' "$norito" > "$dir/core"
 "$tool" model "$dir/core" 0 > "$dir/model"
+# On a pure closure, only the format changes. This also checks that the
+# vector projection renumbers constant loans and nested types identically.
+jq -cSj '.format = "makoto.vector-model.v1"' "$dir/model" > "$dir/vector.expected"
+"$tool" vector-model "$dir/core" 0 > "$dir/vector"
+cmp "$dir/vector.expected" "$dir/vector"
+{
+    printf 'makoto.core.v1\000'
+    cat "$dir/vector.expected"
+} > "$dir/domain"
+if command -v sha256sum >/dev/null 2>&1; then pin=$(sha256sum < "$dir/domain")
+else pin=$(shasum -a 256 < "$dir/domain")
+fi
+"$tool" vector-digest "$dir/core" 0 > "$dir/pin"
+printf 'sha256:%s\n' "${pin%% *}" | cmp - "$dir/pin"
 jq -e '
     [.fns[0].body[0].kind.Call.args[].Const] == [0,1,0] and
     (.consts|length)==2 and (.types|length)==2 and
@@ -54,13 +68,34 @@ jq -e '.consts[0].value.kind.Struct[1][0].kind.Variant[2][0].kind.Some.kind ==
     {Bool:false}' "$dir/arm" >/dev/null
 
 refuse() {
-    rc=0
-    "$tool" model "$dir/bad" 0 > "$dir/out" 2> "$dir/err" || rc=$?
-    if [ "$rc" -ne 1 ] || [ -s "$dir/out" ] || [ ! -s "$dir/err" ]; then
-        echo "failed to reject $1 cleanly" >&2
-        exit 1
-    fi
+    for mode in model vector-digest; do
+        rc=0
+        "$tool" "$mode" "$dir/bad" 0 > "$dir/out" 2> "$dir/err" || rc=$?
+        if [ "$rc" -ne 1 ] || [ -s "$dir/out" ] || [ ! -s "$dir/err" ]; then
+            echo "$mode failed to reject $1 cleanly" >&2
+            exit 1
+        fi
+    done
 }
+
+# An allocating intrinsic must retain both fields. Project a standalone
+# definition to avoid introducing a call with the wrong signature.
+cat > "$dir/reserve" <<'EOF'
+{"fns":[{"test":false,"ret":"Bool","body":null,"intrinsic":{"Heap":"VecTryReserve"},
+"effects":["Alloc"],"params":[{"local":0,"mode":"RefMut"},{"local":1,"mode":"Value"}],
+"locals":[{"ghost":false,"ty":{"Vec":{"Int":"U8"}}},{"ghost":false,"ty":{"Int":"Usize"}}]}],
+"consts":[],"types":[]}
+EOF
+jq -cSj '.format = "makoto.vector-model.v1" | .fns[0] |=
+    (del(.test) | .body = [] | .locals |= map(.ty))' "$dir/reserve" > "$dir/heap.expected"
+"$tool" vector-model "$dir/reserve" 0 > "$dir/heap"
+cmp "$dir/heap.expected" "$dir/heap"
+for edit in '.fns[0].effects += ["Io"]' '.fns[0].intrinsic.Heap = "VecEnvCopy"' \
+    '.fns[0].body = []' '.fns[0].test = true'
+do
+    jq "$edit" "$dir/reserve" > "$dir/bad"
+    refuse "$edit"
+done
 
 for edit in \
     '.fns[0].body[0].kind.Call.args[1].Const = 99' \

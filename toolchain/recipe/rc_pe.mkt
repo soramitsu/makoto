@@ -1,0 +1,382 @@
+// What the Windows loader and linker would do with an image, and what a
+// compiled unit imports. The release recipe builds the image again and
+// compares every byte.
+//
+// Interface
+//   object(data, machine, kind)            imports of a relocatable object
+//   program(data, machine, kind, imports)  the layout and imports of a program
+// Both answer with what is wrong, or nothing. `kind` is PLAIN, SERVICES or
+// PROVIDER. `imports` lists what the kind may import beside the console
+// functions, one `LIBRARY NAME` a line.
+use rc_base::is;
+use rc_base::starts;
+
+pub const ARM64: usize = 0xaa64;
+pub const X86_64: usize = 0x8664;
+
+pub const PLAIN: usize = 0;
+// With the embedded host runtime, and also with the static provider.
+pub const SERVICES: usize = 1;
+pub const PROVIDER: usize = 2;
+
+const SECTION: usize = 40;
+const SYMBOL: usize = 18;
+// The optional header and where its data directories start.
+const OPTIONAL: usize = 240;
+const DIRECTORIES: usize = 112;
+const LOAD_CONFIG: u64 = 0x140;
+
+const BOUNDS: [u8; 34] = b"PE/COFF record exceeds file bounds";
+const KERNEL: [u8; 12] = b"kernel32.dll";
+const EXTERNALS: [u8; 107] = b"exit stdin stdout stderr memcpy memmove memset memcmp calloc free fwrite fflush fputs fgetc ferror __chkstk";
+const CONSOLE: [u8; 106] = b"ExitProcess GetCommandLineW GetStdHandle WriteFile ReadFile GetLastError GetProcessHeap HeapAlloc HeapFree";
+// The C interface of the embedded services. A program never imports system
+// functions directly.
+const SERVICE_NAMES: [u8; 812] = b"mk_os_init mk_vec_env_copy mk_print_bytes mk_eprint_bytes mk_rt_main mk_rt_main_single mk_rt_set_max_handles mk_heap_alloc mk_heap_realloc mk_heap_free mk_rt_spawn mk_rt_join mk_rt_detach mk_rt_cancel mk_rt_yield mk_rt_park mk_rt_unpark mk_rt_current mk_rt_task_id mk_rt_workers mk_rt_lock mk_rt_unlock mk_os_arg mk_os_env_get mk_os_harden_process mk_os_signal_wait mk_os_open mk_os_read mk_os_read_at mk_os_write mk_os_sync mk_os_close mk_os_tempfile mk_os_mkdir mk_os_link mk_os_unlink mk_os_dir_next mk_os_file_snapshot mk_os_file_stat mk_os_path_stat mk_os_steady_ms mk_os_steady_ns mk_os_unix_seconds mk_os_unix_ms mk_os_sleep_ms mk_os_sleep_until mk_os_random mk_os_connect mk_os_listen mk_os_local_port mk_os_accept mk_os_recv mk_os_send mk_os_shutdown mk_os_net_close mk_os_tcp_nodelay mk_os_unix_connect";
+const PROVIDER_NAMES: [u8; 510] = b"mk_os_tls_connect mk_os_tls_verified mk_os_tls_client mk_os_tls_server mk_os_tls_server_no_client_auth mk_os_tls_peer_der mk_os_tls_alpn mk_os_x25519_public mk_os_x25519_shared mk_os_mlkem768_public mk_os_mlkem768_decap mk_os_mldsa65_verify mk_os_chacha_seal mk_os_chacha_open mk_os_argon2id mk_os_bls_sign mk_win_exit mk_win_stdin mk_win_stdout mk_win_stderr mk_win_fwrite mk_win_fputs mk_win_fflush mk_win_fgetc mk_win_ferror mk_win_calloc mk_win_free mk_win_memcpy mk_win_memmove mk_win_memset mk_win_memcmp";
+
+fn why(words: &[u8]) -> Vec<u8> uses alloc { cert_text::copy(&words) }
+
+fn bounds() -> Vec<u8> uses alloc { cert_text::copy(&BOUNDS) }
+
+// Whether `size` bytes at an offset lie inside the first `end` bytes.
+fn inside(end: usize, offset: u64, size: u64) -> bool {
+    let all = end as u64;
+    offset <= all && size <= all-offset
+}
+
+// A little-endian number of `size` bytes. The caller checked the bounds.
+fn field(data: &[u8], at: usize, size: usize) -> u64 {
+    let mut value = 0u64;
+    let mut i = size;
+    while i > 0 decreases i { i -= 1; value = (value << 8) | data[at+i] as u64; }
+    value
+}
+
+// The first zero byte from `from`, or `end`.
+fn name_end(data: &[u8], from: usize, end: usize) -> usize {
+    let mut i = from;
+    while i < end && data[i] != 0 decreases end-i { i += 1; }
+    i
+}
+
+fn is_machine(data: &[u8], header: usize, machine: usize) -> bool {
+    let known = machine == ARM64 || machine == X86_64;
+    known && field(&data,header,2) == machine as u64
+}
+
+// Whether the sections of a header fit at `start`. The answer says what is
+// wrong.
+fn table_problem(data: &[u8], header: usize, start: usize) -> Vec<u8> uses alloc {
+    let count = field(&data,header+2,2);
+    if count == 0 { return why(b"empty PE/COFF section table"); }
+    if !inside(data.len(),start as u64,count*SECTION as u64) { return bounds(); }
+    vec_new()
+}
+
+fn external(name: &[u8], kind: usize) -> bool {
+    match cert_text::word_index(&EXTERNALS,&name) { Some(_) => { return true; }, None => {}, }
+    if kind == PLAIN { return false; }
+    match cert_text::word_index(&SERVICE_NAMES,&name) { Some(_) => { return true; }, None => {}, }
+    if kind != PROVIDER { return false; }
+    match cert_text::word_index(&PROVIDER_NAMES,&name) { Some(_) => true, None => false, }
+}
+
+// The offset in a long section name, `/` and decimal digits, or -1.
+fn long_name(data: &[u8], from: usize, end: usize) -> i64 {
+    let mut i = from;
+    if i < end && data[i] == 43 { i += 1; }
+    if i == end { return -1; }
+    let mut value = 0i64;
+    while i < end decreases end-i {
+        if !cert_text::is_digit(data[i]) { return -1; }
+        value = value*10+(data[i]-48) as i64;
+        i += 1;
+    }
+    value
+}
+
+pub fn object(data: &[u8], machine: usize, kind: usize) -> Vec<u8> uses alloc {
+    if data.len() < 20 { return bounds(); }
+    if !is_machine(&data,0,machine) { return why(b"PE/COFF machine differs from selected target"); }
+    if field(&data,16,2) != 0 || field(&data,18,2) & 2 != 0 { return why(b"expected a relocatable COFF object"); }
+    let table = table_problem(&data,0,20);
+    if table.len() > 0 { return table; }
+    let sections = field(&data,2,2) as usize;
+    let symbols = field(&data,8,4) as usize;
+    let count = field(&data,12,4) as usize;
+    if symbols < 20+sections*SECTION || count == 0 { return why(b"missing COFF symbol table"); }
+    if !inside(data.len(),symbols as u64,(count*SYMBOL) as u64) { return bounds(); }
+    // The string table starts with its own size.
+    let strings = symbols+count*SYMBOL;
+    if !inside(data.len(),strings as u64,4) { return bounds(); }
+    let length = field(&data,strings,4);
+    if !inside(data.len(),strings as u64,length) { return bounds(); }
+    let last = strings+length as usize;
+    for k in 0usize..sections {
+        let at = 20+k*SECTION;
+        let mut from = at;
+        let mut end = name_end(&data,at,at+8);
+        if end > at && data[at] == 47 {
+            let offset = long_name(&data,at+1,end);
+            if offset < 0 { return why(b"invalid COFF section name"); }
+            if offset as u64 > length { return why(b"invalid string table offset"); }
+            from = strings+offset as usize;
+            end = name_end(&data,from,last);
+            if end == last { return why(b"unterminated PE/COFF name"); }
+        }
+        if is(&data[from..end],b".drectve") { return why(b"generated COFF object contains linker directives"); }
+    }
+    let mut i = 0usize;
+    while i < count decreases count-i {
+        let at = symbols+i*SYMBOL;
+        let more = data[at+17] as usize+1;
+        if more > count-i { return why(b"truncated COFF auxiliary symbol records"); }
+        i += more;
+        // A symbol with a section is defined here.
+        if field(&data,at+12,2) != 0 { continue; }
+        let mut from = at;
+        let mut end = name_end(&data,at,at+8);
+        if field(&data,at,4) == 0 {
+            let offset = field(&data,at+4,4);
+            if offset > length { return why(b"invalid string table offset"); }
+            from = strings+offset as usize;
+            end = name_end(&data,from,last);
+            if end == last { return why(b"unterminated PE/COFF name"); }
+        }
+        if data[at+16] != 2 || data[at+17] != 0 || !external(&data[from..end],kind) {
+            return why(b"generated COFF object references an unsupported external symbol");
+        }
+    }
+    vec_new()
+}
+
+// Loaded sections, five numbers each: the address and size in memory, the
+// place and size in the file, and 1 for code.
+const ROW: usize = 5;
+
+const FOUND: usize = 0;
+const EMPTY: usize = 1;
+const OUTSIDE: usize = 2;
+
+// Follow an address only into initialized bytes of one section. `range`
+// receives the part of the file from there to the end of the section.
+fn follow(rows: &[usize], address: u64, range: &mut [usize]) -> usize {
+    let mut k = 0usize;
+    while k+ROW <= rows.len() decreases rows.len()-k {
+        let start = rows[k] as u64;
+        let size = rows[k+1] as u64;
+        if address >= start && address-start < size {
+            let within = address-start;
+            let raw = rows[k+3] as u64;
+            let active = if raw < size { raw } else { size };
+            if within > active { return EMPTY; }
+            range[0] = rows[k+2]+within as usize;
+            range[1] = rows[k+2]+active as usize;
+            return FOUND;
+        }
+        k += ROW;
+    }
+    OUTSIDE
+}
+
+fn lost(code: usize) -> Vec<u8> uses alloc {
+    if code == EMPTY { return why(b"PE RVA refers to zero-fill"); }
+    why(b"PE RVA outside loaded sections")
+}
+
+fn is_zero(data: &[u8], from: usize, size: usize) -> bool {
+    for i in from..from+size { if data[i] != 0 { return false; } }
+    true
+}
+
+fn lower(b: u8) -> u8 { if b >= 65 && b <= 90 { b+32 } else { b } }
+
+fn same_library(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() { return false; }
+    for i in 0usize..a.len() { if lower(a[i]) != lower(b[i]) { return false; } }
+    true
+}
+
+// Whether a line of `imports` names this function of this library.
+fn listed(imports: &[u8], library: &[u8], name: &[u8]) -> bool {
+    let mut i = 0usize;
+    while i < imports.len() decreases imports.len()-i {
+        let start = i;
+        while i < imports.len() && imports[i] != 10 decreases imports.len()-i { i += 1; }
+        let mut space = start;
+        while space < i && imports[space] != 32 decreases i-space { space += 1; }
+        if space < i && same_library(&imports[start..space],&library) && is(&imports[space+1..i],&name) { return true; }
+        i += 1;
+    }
+    false
+}
+
+// Read the imports of one library, whose descriptor is at `row`. `slots`
+// holds what is left of the address table: its place, its end and its
+// address in memory.
+fn library(data: &[u8], rows: &[usize], row: usize, kind: usize, imports: &[u8], slots: &mut [usize]) -> Vec<u8> uses alloc {
+    if field(&data,row+4,4) != 0 || field(&data,row+8,4) != 0 || field(&data,row+16,4) != slots[2] as u64 {
+        return why(b"bound, forwarded, or noncontiguous PE import descriptor");
+    }
+    let mut dll = [0usize;2];
+    let named = follow(&rows,field(&data,row+12,4),&mut dll);
+    if named != FOUND { return lost(named); }
+    let dll_end = name_end(&data,dll[0],dll[1]);
+    if dll_end == dll[1] { return why(b"unterminated PE/COFF name"); }
+    let console = same_library(&data[dll[0]..dll_end],&KERNEL);
+    if kind == PLAIN && !console { return why(b"unsupported Windows DLL"); }
+    let mut lookup = [0usize;2];
+    let found = follow(&rows,field(&data,row,4),&mut lookup);
+    if found != FOUND { return lost(found); }
+    let mut at = lookup[0];
+    if lookup[1]-at >= 8 && is_zero(&data,at,8) { return why(b"empty PE import descriptor"); }
+    while true {
+        if lookup[1]-at < 8 { return why(b"unterminated PE import table"); }
+        if slots[1]-slots[0] < 8 { return bounds(); }
+        let thunk = field(&data,at,8);
+        if field(&data,slots[0],8) != thunk { return why(b"PE import address and lookup tables differ"); }
+        at += 8;
+        slots[0] = slots[0]+8;
+        if slots[2] as u64+8 > 4294967295 { return why(b"PE import address overflow"); }
+        slots[2] = slots[2]+8;
+        if thunk == 0 { break; }
+        if thunk > 4294967295 { return why(b"ordinal or invalid PE import"); }
+        let mut hint = [0usize;2];
+        let there = follow(&rows,thunk,&mut hint);
+        if there != FOUND { return lost(there); }
+        // Two bytes of a hint precede the name.
+        if hint[1]-hint[0] < 2 { return why(b"invalid string table offset"); }
+        let from = hint[0]+2;
+        let end = name_end(&data,from,hint[1]);
+        if end == hint[1] { return why(b"unterminated PE/COFF name"); }
+        let mut allowed = false;
+        if console { match cert_text::word_index(&CONSOLE,&data[from..end]) { Some(_) => { allowed = true; }, None => {}, } }
+        if !allowed && kind != PLAIN { allowed = listed(&imports,&data[dll[0]..dll_end],&data[from..end]); }
+        if !allowed { return why(b"unsupported Windows DLL or imported symbol"); }
+    }
+    vec_new()
+}
+
+fn import_problem(data: &[u8], optional: usize, rows: &[usize], kind: usize, imports: &[u8]) -> Vec<u8> uses alloc {
+    let directories = optional+DIRECTORIES;
+    let base = field(&data,directories+8,4);
+    let size = field(&data,directories+12,4);
+    let table = field(&data,directories+96,4);
+    let table_size = field(&data,directories+100,4);
+    if base == 0 && size == 0 && table == 0 && table_size == 0 { return vec_new(); }
+    let mut range = [0usize;2];
+    let found = follow(&rows,base,&mut range);
+    if found != FOUND { return lost(found); }
+    if size > (range[1]-range[0]) as u64 { return bounds(); }
+    let mut slots = [0usize;3];
+    let there = follow(&rows,table,&mut slots);
+    if there != FOUND { return lost(there); }
+    if table_size > (slots[1]-slots[0]) as u64 { return bounds(); }
+    slots[1] = slots[0]+table_size as usize;
+    slots[2] = table as usize;
+    let count = size as usize/20;
+    if count == 0 { return why(b"empty PE imports"); }
+    if size % 20 != 0 || !is_zero(&data,range[0]+(count-1)*20,20) { return why(b"invalid PE import descriptor terminator"); }
+    for k in 0usize..count-1 {
+        let problem = library(&data,&rows,range[0]+k*20,kind,&imports,&mut slots);
+        if problem.len() > 0 { return problem; }
+    }
+    if slots[0] != slots[1] { return why(b"unexpected entries in PE import address table"); }
+    vec_new()
+}
+
+fn directory_problem(data: &[u8], optional: usize, rows: &[usize], kind: usize) -> Vec<u8> uses alloc {
+    for index in 0usize..16 {
+        let at = optional+DIRECTORIES+index*8;
+        let address = field(&data,at,4);
+        let size = field(&data,at+4,4);
+        if address == 0 && size == 0 { continue; }
+        let mut range = [0usize;2];
+        let found = follow(&rows,address,&mut range);
+        let mut known = index == 1 || index == 3 || index == 5 || index == 12;
+        // The load configuration of the static C library names its own size.
+        if kind == PROVIDER && index == 10 && size == LOAD_CONFIG {
+            if found != FOUND { return lost(found); }
+            if range[1]-range[0] < 4 { return bounds(); }
+            known = field(&data,range[0],4) == size;
+        }
+        if !known || size == 0 { return why(b"unsupported PE data directory"); }
+        let mut k = 0usize;
+        while k+ROW <= rows.len() decreases rows.len()-k {
+            let start = rows[k] as u64;
+            if rows[k+4] == 1 && address >= start && address-start < rows[k+1] as u64 { return why(b"PE loader directory in executable section"); }
+            k += ROW;
+        }
+        if found != FOUND { return lost(found); }
+        if size > (range[1]-range[0]) as u64 { return bounds(); }
+    }
+    vec_new()
+}
+
+pub fn program(data: &[u8], machine: usize, kind: usize, imports: &[u8]) -> Vec<u8> uses alloc {
+    if !starts(&data,b"MZ") { return why(b"expected a DOS signature before PE header"); }
+    if data.len() < 64 { return bounds(); }
+    let place = field(&data,60,4);
+    if place >= 64 && !inside(data.len(),place,4) { return bounds(); }
+    let nt = place as usize;
+    if nt < 64 || field(&data,nt,4) != 0x4550 { return why(b"missing PE signature"); }
+    let header = nt+4;
+    if !inside(data.len(),header as u64,20) { return bounds(); }
+    if !is_machine(&data,header,machine) { return why(b"PE/COFF machine differs from selected target"); }
+    if field(&data,header+4,4) != 0 || field(&data,header+18,2) & 0x2002 != 2 || field(&data,header+16,2) != OPTIONAL as u64 {
+        return why(b"expected deterministic PE32+ executable header");
+    }
+    let optional = nt+24;
+    if !inside(data.len(),optional as u64,OPTIONAL as u64) { return bounds(); }
+    let console = field(&data,optional,2) == 0x20b && field(&data,optional+68,2) == 3 && field(&data,optional+70,2) & 0x140 == 0x140;
+    if !console || field(&data,optional+32,4) != 4096 || field(&data,optional+36,4) != 512 || field(&data,optional+108,4) != 16 {
+        return why(b"expected an ASLR and NX compatible PE32+ console image");
+    }
+    let first = optional+OPTIONAL;
+    let table = table_problem(&data,header,first);
+    if table.len() > 0 { return table; }
+    let count = field(&data,header+2,2) as usize;
+    let head = field(&data,optional+60,4) as usize;
+    if head < first+count*SECTION || head > data.len() || head % 512 != 0 { return why(b"incorrect PE header extent"); }
+    let mut rows: Vec<usize> = vec_new();
+    let mut last_file = head;
+    let mut last_memory = head as u64;
+    let entry = field(&data,optional+16,4);
+    let mut entered = false;
+    for k in 0usize..count {
+        let at = first+k*SECTION;
+        let size = field(&data,at+8,4);
+        let start = field(&data,at+12,4);
+        let raw = field(&data,at+16,4);
+        let offset = field(&data,at+20,4) as usize;
+        let flags = field(&data,at+36,4);
+        let runs = flags & 0x20000000 != 0;
+        let writable = flags & 0x80000000 != 0;
+        let laid = start % 4096 == 0 && start >= last_memory && raw % 512 == 0 && size != 0;
+        if flags & 0x40000000 == 0 || (runs && writable) || !laid { return why(b"invalid PE section layout or permissions"); }
+        let extent = if raw > size { raw } else { size };
+        last_memory = start+extent;
+        if last_memory > 4294967295 { return why(b"PE virtual section wraps"); }
+        let mut from = 0usize;
+        if raw != 0 {
+            if offset % 512 != 0 || offset < last_file { return why(b"overlapping or unaligned PE file sections"); }
+            if !inside(data.len(),offset as u64,raw) { return bounds(); }
+            from = offset;
+            last_file = offset+raw as usize;
+        }
+        if runs && entry >= start && entry-start < size && entry-start < raw { entered = true; }
+        cert_text::cell(&mut rows,start as usize);
+        cert_text::cell(&mut rows,size as usize);
+        cert_text::cell(&mut rows,from);
+        cert_text::cell(&mut rows,raw as usize);
+        cert_text::cell(&mut rows,if runs { 1 } else { 0 });
+    }
+    let whole = (last_memory+4095)/4096*4096;
+    if last_file != data.len() || whole != field(&data,optional+56,4) || !entered || (machine == ARM64 && entry % 4 != 0) {
+        return why(b"inconsistent PE image size or entry point");
+    }
+    let problem = directory_problem(&data,optional,&rows,kind);
+    if problem.len() > 0 { return problem; }
+    import_problem(&data,optional,&rows,kind,&imports)
+}

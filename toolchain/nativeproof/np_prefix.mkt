@@ -1,0 +1,99 @@
+// Look for an inconsistent prefix before another Boolean gate is split.
+// A detected cycle only emits that prefix as an ordinary branch, whose rows
+// the arithmetic checker still has to refute.
+use np_num::add;
+use np_num::high;
+use np_num::join;
+use np_num::low;
+use ob_term::push;
+
+// Four words per formula: whether it is an edge, its ends and the position
+// of its cost in `costs`.
+pub const EDGE: usize = 3;
+pub struct Differences { pub ends: Vec<u64>, pub costs: Vec<u64> }
+
+pub fn no_differences() -> Differences uses alloc {
+    let d = Differences { ends: vec_new(), costs: vec_new() };
+    d
+}
+pub fn no_edge(d: &mut Differences) uses alloc {
+    for i in 0usize..EDGE { push(&mut d.ends,0); }
+    push(&mut d.costs,0);
+    push(&mut d.costs,0);
+}
+
+// Add the row cells[from..from + 2 * width]. Only a constant and at most one
+// coefficient of each sign, both units, make an edge.
+pub fn add_row(d: &mut Differences, cells: &[u64], from: usize, width: usize) uses alloc {
+    let mut source = 0usize;
+    let mut target = 0usize;
+    let mut good = true;
+    for i in 1usize..width {
+        let c = join(cells[from+2*i],cells[from+2*i+1]);
+        if c == 0 { continue; }
+        if c == 1 && source == 0 { source = i; }
+        else if c == -1 && target == 0 { target = i; }
+        else { good = false; }
+    }
+    if !good { no_edge(&mut d); return; }
+    push(&mut d.ends,1);
+    push(&mut d.ends,source as u64);
+    push(&mut d.ends,target as u64);
+    push(&mut d.costs,cells[from]);
+    push(&mut d.costs,cells[from+1]);
+}
+
+#[derive(Copy)]
+pub struct Probe { pub found: bool, pub budget: usize }
+
+// `rows` holds a formula and a sign for each row of the prefix.
+pub fn conflicts(d: &Differences, rows: &[u64], budget: usize) -> Probe uses alloc {
+    let count = rows.len()/2;
+    if count < 3 || budget < count { return Probe { found: false, budget: budget }; }
+    let mut from: Vec<u64> = vec_new();
+    let mut to: Vec<u64> = vec_new();
+    let mut costs: Vec<u64> = vec_new();
+    let mut largest = 0u64;
+    for r in 0usize..count {
+        let f = rows[2*r] as usize;
+        if d.ends[EDGE*f] == 0 { continue; }
+        let mut a = d.ends[EDGE*f+1];
+        let mut b = d.ends[EDGE*f+2];
+        let mut c = join(d.costs[2*f],d.costs[2*f+1]);
+        if rows[2*r+1] == 0 {
+            let x = a;
+            a = b;
+            b = x;
+            c = -1 -% c;
+        }
+        push(&mut from,a);
+        push(&mut to,b);
+        push(&mut costs,low(c));
+        push(&mut costs,high(c));
+        if a > largest { largest = a; }
+        if b > largest { largest = b; }
+    }
+    if from.len() == 0 { return Probe { found: false, budget: budget }; }
+    let mut dist: Vec<u64> = vec_new();
+    for i in 0u64..2*(largest+1) { push(&mut dist,0); }
+    let mut left = budget;
+    for round in 0u64..largest+1 {
+        if left < from.len() { return Probe { found: false, budget: left }; }
+        left -= from.len();
+        let mut changed = false;
+        for e in 0usize..from.len() {
+            let a = from[e] as usize;
+            let b = to[e] as usize;
+            let bound = add(join(dist[2*a],dist[2*a+1]),join(costs[2*e],costs[2*e+1]));
+            if !bound.good { return Probe { found: false, budget: left }; }
+            if bound.v < join(dist[2*b],dist[2*b+1]) {
+                dist[2*b] = low(bound.v);
+                dist[2*b+1] = high(bound.v);
+                changed = true;
+            }
+        }
+        if !changed { return Probe { found: false, budget: left }; }
+        if round == largest { return Probe { found: true, budget: left }; }
+    }
+    Probe { found: false, budget: left }
+}

@@ -145,9 +145,10 @@ fn finish(s: &Stages, layouts: &Models, values: &[i64], y: &[u64], features: usi
     model::push(&mut out, &one);
 }
 
-// Up to two, four and eight trees of one depth, taken from one path. The
-// errors never grow, so the sums of any rows stay below 2^54.
-pub fn fit(x: &[u64], y: &[u64], features: usize, depth: usize, out: &mut Models) uses alloc {
+// Take a snapshot at each requested budget. The errors never grow, so
+// the sums of any rows stay below 2^54.
+fn path(x: &[u64], y: &[u64], features: usize, depth: usize, limits: &[usize], out: &mut Models) uses alloc {
+    assert depth == 1 || depth == 2;
     let rows = y.len();
     let mut errors: Vec<u64> = vec_new();
     assert vec_try_reserve(&mut errors, rows);
@@ -158,8 +159,9 @@ pub fn fit(x: &[u64], y: &[u64], features: usize, depth: usize, out: &mut Models
     let mut s = Stages { rows: rows, count: 0, leaf: leaf, sizes: sizes };
     let mut values = [0i64; 32];
     let mut stopped = false;
-    for step in 1usize..4 {
-        let limit = 1usize << (step as u32);
+    for step in 0usize..limits.len() {
+        let limit = limits[step];
+        assert limit <= TREES && (step == 0 || limits[step - 1] <= limit);
         while !stopped && s.count < limit {
             stopped = !stage(&mut s, &mut layouts, &x, &errors, features, depth);
             if !stopped { stopped = !settle(&s, &mut values, &mut errors); }
@@ -168,8 +170,39 @@ pub fn fit(x: &[u64], y: &[u64], features: usize, depth: usize, out: &mut Models
     }
 }
 
+pub fn fit(x: &[u64], y: &[u64], features: usize, depth: usize, out: &mut Models) uses alloc {
+    let limits = [2usize, 4, 8];
+    path(&x, &y, features, depth, &limits, &mut out);
+}
+
 #[test]
 fn half_steps_stay_and_unused_leaves_do_not_move() {
     assert nearest(32, 64) == 0 && nearest(33, 64) == 1 && nearest(-32, 64) == 0 && nearest(-33, 64) == -1;
     assert nearest(5, 0) == 0 && nearest(3, 2) == 1 && nearest(-3, 1) == -3;
+}
+
+// A later refit can revise a contrast but must never rewrite either
+// earlier snapshot. Use the even half of the six-bit cube for training.
+#[test]
+fn half_steps_survive_later_refits() uses alloc {
+    let mut x = [0u64; 192];
+    let mut y = [0u64; 32];
+    for i in 0usize..32 {
+        let mut sum = 0u64;
+        for j in 0usize..5 {
+            let bit = ((i >> (j as u32)) & 1) as u64;
+            x[6*i+j] = bit;
+            sum += bit;
+        }
+        x[6*i+5] = sum % 2;
+        y[i] = sum + sum % 2;
+    }
+    let mut full = model::empty();
+    fit(&x, &y, 6, 1, &mut full);
+    let mut prefix = model::empty();
+    let limits = [2usize, 4];
+    path(&x, &y, 6, 1, &limits, &mut prefix);
+    assert model::count(&full) == 3 && model::count(&prefix) == 2;
+    assert full.ends[0] == prefix.ends[0] && full.ends[1] == prefix.ends[1];
+    assert model::same(&full.cells[0..full.ends[1]], &prefix.cells);
 }

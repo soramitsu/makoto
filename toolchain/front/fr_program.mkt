@@ -1,0 +1,789 @@
+// The whole check of a package after loading: the order of the passes and
+// the final Core program (kotowari/03, 5 and 6).
+//
+// `check` returns whether the package is accepted. Then the root of the
+// image is the program. Otherwise the diagnostics hold at least one error.
+use fr_state::Env;
+use fr_state::cell;
+use fr_state::core_list;
+use fr_state::err;
+use fr_state::fail;
+use fr_state::h;
+use fr_state::h_core;
+use fr_state::item;
+use fr_state::len;
+use fr_state::say;
+use fr_state::say_core;
+use fr_state::word;
+
+// The lowered items. A table row of fr_state below `next_..` is done.
+struct Parts {
+    specs: Vec<u64>,
+    lemmas: Vec<u64>,
+    fns: Vec<u64>,
+    examples: Vec<u64>,
+    next_spec: usize,
+    next_lemma: usize,
+    next_fn: usize,
+    ok: bool,
+}
+fn parts() -> Parts {
+    Parts { specs: vec_new(), lemmas: vec_new(), fns: vec_new(), examples: vec_new(), next_spec: 0, next_lemma: 0, next_fn: 0, ok: true }
+}
+
+fn flag(x: bool) -> u64 { if x { 1 } else { 0 } }
+fn node(e: &Env, n: usize, field: usize) -> usize { syn_ast::get(&e.tree, n, field) }
+
+// ---- The order of the passes -----------------------------------------------
+
+// A rule of fr_sema that needs a predicate is repeated after its lowering.
+fn types(e: &mut Env) uses alloc {
+    let mut i = 0usize;
+    while i < e.types.len() {
+        let from = fr_state::attempt(&e);
+        let mut done = fr_sema::force_type(&mut e, i, diag::generated());
+        while fr_spec::relieve(&mut e, from) { done = fr_sema::force_type(&mut e, i, diag::generated()); }
+        i += 1;
+    }
+    fr_sema::check_struct_recursion(&mut e);
+    fr_sema::check_derive_copy(&mut e);
+}
+fn has_predicate(e: &Env, t: usize) -> bool {
+    let row = e.types[t];
+    let form = h(&e, row, fr_state::TYPE_FORM);
+    let n = h(&e, h(&e, row, fr_state::TYPE_SRC), fr_state::SRC_ITEM);
+    form == fr_state::FORM_INVARIANT || (form == fr_state::FORM_ALIAS && node(&e, n, syn_ast::ALIAS_WHERE) != 0)
+}
+fn signatures(e: &mut Env) uses alloc {
+    let mut i = 0usize;
+    while i < e.fns.len() { let sig = fr_spec::fn_sig(&mut e, i); i += 1; }
+    fr_checks::coercions(&mut e);
+    i = 0;
+    while i < e.specs.len() { if !fr_state::spec_template(&e, i) { let sig = fr_spec::spec_sig(&mut e, i); } i += 1; }
+    i = 0;
+    while i < e.lemmas.len() { if !fr_state::lemma_template(&e, i) { let sig = fr_spec::lemma_sig(&mut e, i); } i += 1; }
+}
+
+// Contracts and proofs can ask for more instances, which join the end of the
+// tables. Each row is lowered exactly once.
+fn logic(e: &mut Env, p: &mut Parts) uses alloc {
+    while p.next_spec < e.specs.len() || p.next_lemma < e.lemmas.len() {
+        while p.next_spec < e.specs.len() {
+            let i = p.next_spec;
+            p.next_spec = i + 1;
+            if fr_state::spec_template(&e, i) { continue; }
+            match fr_items::spec_function(&mut e, i) { Some(f) => { word(&mut p.specs, f); }, None => { p.ok = false; }, }
+        }
+        while p.next_lemma < e.lemmas.len() {
+            let i = p.next_lemma;
+            p.next_lemma = i + 1;
+            if fr_state::lemma_template(&e, i) { continue; }
+            match fr_items::lemma_item(&mut e, i) { Some(l) => { word(&mut p.lemmas, l); }, None => { p.ok = false; }, }
+        }
+    }
+}
+fn functions(e: &mut Env, p: &mut Parts) uses alloc {
+    while p.next_fn < e.fns.len() {
+        let i = p.next_fn;
+        p.next_fn = i + 1;
+        if fr_state::fn_template(&e, i) { continue; }
+        match fr_items::function(&mut e, i) {
+            Some(done) => {
+                let before = diag::error_count(&e.diags);
+                let locals = fr_core::at(&e, done.item, core_ids::FUNC_LOCALS);
+                let count = fr_core::size(&e, fr_core::at(&e, done.item, core_ids::FUNC_PARAMS));
+                let body = fr_core::at(&e, done.item, core_ids::FUNC_BODY) - 1;
+                fr_init::check(&mut e, locals, count, body);
+                if diag::error_count(&e.diags) != before { p.ok = false; }
+                cell(&mut e.order, i);
+                word(&mut p.fns, done.item);
+                cell(&mut e.charged, done.charged);
+            },
+            None => { p.ok = false; },
+        }
+    }
+}
+
+// Check and lower every item. The entry point plus one, or 0.
+fn elaborate(e: &mut Env, p: &mut Parts) -> u64 uses alloc {
+    fr_declare::names(&mut e);
+    types(&mut e);
+    let mut i = 0usize;
+    while i < e.types.len() {
+        if has_predicate(&e, i) { match fr_spec::force_pred(&mut e, i) { Some(_) => {}, None => { p.ok = false; }, } }
+        i += 1;
+    }
+    if !fr_sema::check_const_functions(&mut e) { p.ok = false; }
+    i = 0;
+    while i < e.consts.len() { let done = fr_spec::force_const(&mut e, i, diag::generated()); i += 1; }
+    signatures(&mut e);
+    logic(&mut e, &mut p);
+    functions(&mut e, &mut p);
+    i = 0;
+    while i < e.examples.len() {
+        match fr_items::example_item(&mut e, i) { Some(x) => { word(&mut p.examples, x); }, None => { p.ok = false; }, }
+        i += 1;
+    }
+    functions(&mut e, &mut p);
+    logic(&mut e, &mut p);
+    let entry = fr_checks::entry(&mut e);
+    // Every rule that waits for a predicate must have been repeated.
+    if fr_state::wanted(&mut e) != 0 { return 0; }
+    if !p.ok || diag::error_count(&e.diags) != 0 { return 0; }
+    if !e.generic {
+        let fns = core_list(&mut e, &p.fns);
+        let specs = core_list(&mut e, &p.specs);
+        let lemmas = core_list(&mut e, &p.lemmas);
+        fr_checks::calls(&mut e, fns, specs, lemmas);
+    }
+    fr_checks::modules(&mut e);
+    if diag::error_count(&e.diags) != 0 { return 0; }
+    entry
+}
+
+// ---- Types -----------------------------------------------------------------
+
+fn field_defs(e: &mut Env, fields: usize) -> u64 uses alloc {
+    let mut out: Vec<u64> = vec_new();
+    let mut i = 0usize;
+    while i < len(&e, fields) {
+        let f = item(&e, fields, i);
+        let the_name = h(&e, f, fr_state::FI_NAME);
+        let name = fr_state::string(&mut e, the_name);
+        let the_ty = h_core(&e, f, fr_state::FI_TY);
+        let one = fr_core::pair(&mut e, name, the_ty);
+        word(&mut out, one);
+        i += 1;
+    }
+    core_list(&mut e, &out)
+}
+fn struct_def(e: &mut Env, copy: bool, fields: u64, linear: bool, name: u64, origin: u64, place: u64) -> u64 uses alloc {
+    let row = [flag(copy), fields, flag(linear), name, origin, place];
+    let s = fr_state::node(&mut e, &row);
+    fr_core::pick(&mut e, core_ids::TYPEDEF_STRUCT, s)
+}
+fn starts(text: &[u8], head: &[u8]) -> bool {
+    if text.len() < head.len() { return false; }
+    let mut i = 0usize;
+    while i < head.len() { if text[i] != head[i] { return false; } i += 1; }
+    true
+}
+// The variants with their payload types. An enum without payloads has no
+// list of them.
+fn enum_def(e: &mut Env, id: u64, name: u64, origin: u64, place: u64) -> u64 uses alloc {
+    let rows = fr_sema::enum_variants(&mut e, id);
+    let mut names: Vec<u64> = vec_new();
+    let mut payloads: Vec<u64> = vec_new();
+    let mut loaded = false;
+    let mut i = 0usize;
+    while i < len(&e, rows) {
+        let v = item(&e, rows, i);
+        i += 1;
+        let the_name = h(&e, v, fr_state::VI_NAME);
+        let called = fr_state::string(&mut e, the_name);
+        word(&mut names, called);
+        let fields = h(&e, v, fr_state::VI_FIELDS);
+        let mut types: Vec<u64> = vec_new();
+        let mut j = 0usize;
+        while j < len(&e, fields) { word(&mut types, h_core(&e, item(&e, fields, j), fr_state::FI_TY)); loaded = true; j += 1; }
+        let list = core_list(&mut e, &types);
+        word(&mut payloads, list);
+    }
+    let all = if loaded { core_list(&mut e, &payloads) } else { 0 };
+    let variants = core_list(&mut e, &names);
+    let row = [name, origin, all, place, variants];
+    let d = fr_state::node(&mut e, &row);
+    fr_core::pick(&mut e, core_ids::TYPEDEF_ENUM, d)
+}
+fn source_type(e: &mut Env, id: u64) -> u64 uses alloc {
+    let row = e.types[e.core_types[id as usize]];
+    let src = h(&e, row, fr_state::TYPE_SRC);
+    let n = h(&e, src, fr_state::SRC_ITEM);
+    let called = h(&e, row, fr_state::TYPE_NAME);
+    let module = fr_state::module_name(&e, h(&e, src, fr_state::SRC_MODULE));
+    let name = fr_state::core_name(&mut e, module, called);
+    let value = syn_ast::span(&e.tree, n);
+    let place = fr_state::core_span(&mut e, value);
+    let form = h(&e, row, fr_state::TYPE_FORM);
+    if form == fr_state::FORM_STRUCT {
+        let origin = if node(&e, n, syn_ast::ITEM_GENERICS) != 0 { core_ids::TYPEORIGIN_INSTANCE + 1 } else { 0 };
+        let rows = fr_sema::struct_fields(&mut e, id);
+        let fields = field_defs(&mut e, rows);
+        let copy = fr_sema::struct_is_copy(&e, id);
+        let linear = fr_state::has_attr(&e, n, b"linear");
+        return struct_def(&mut e, copy, fields, linear, name, origin, place);
+    }
+    if form == fr_state::FORM_ENUM {
+        let origin = if starts(&e.tree.texts[called], b"{fn#") { core_ids::TYPEORIGIN_FNTYPE + 1 } else { 0 };
+        return enum_def(&mut e, id, name, origin, place);
+    }
+    let base = fr_sema::refine_base(&mut e, id);
+    let fields = [base, name, h_core(&e, row, fr_state::TYPE_PRED), place];
+    let d = fr_state::node(&mut e, &fields);
+    fr_core::pick(&mut e, core_ids::TYPEDEF_REFINE, d)
+}
+// A type without a source item. Its name is set when the program exists.
+fn synthetic_type(e: &mut Env, k: usize) -> u64 uses alloc {
+    let id = (e.core_types.len() + k) as u64;
+    let kind = h(&e, e.synth[k], fr_state::SYNTH_KIND);
+    let module = fr_state::text(&mut e, b"prelude");
+    let empty = fr_state::text(&mut e, b"");
+    let name = fr_state::core_name(&mut e, module, empty);
+    let place = fr_state::core_span(&mut e, diag::generated());
+    if kind == fr_state::SYNTH_ALLOC_ERROR { return struct_def(&mut e, true, 0, false, name, 0, place); }
+    if kind == fr_state::SYNTH_RESULT { return enum_def(&mut e, id, name, core_ids::TYPEORIGIN_INSTANCE + 1, place); }
+    let rows = fr_sema::struct_fields(&mut e, id);
+    let fields = field_defs(&mut e, rows);
+    let copy = fr_sema::struct_is_copy(&e, id);
+    struct_def(&mut e, copy, fields, false, name, core_ids::TYPEORIGIN_TUPLE + 1, place)
+}
+
+// ---- Constants -------------------------------------------------------------
+
+fn const_def(e: &mut Env, name: u64, public: bool, place: u64, ty: u64, value: u64) -> u64 uses alloc {
+    let row = [name, flag(public), place, ty, value];
+    fr_state::node(&mut e, &row)
+}
+fn constants(e: &mut Env) -> u64 uses alloc {
+    let mut out: Vec<u64> = vec_new();
+    let mut i = 0usize;
+    while i < e.consts.len() {
+        let row = e.consts[i];
+        let src = h(&e, row, fr_state::CONST_SRC);
+        let n = h(&e, src, fr_state::SRC_ITEM);
+        let ty = h_core(&e, row, fr_state::CONST_TY);
+        let at_value = syn_ast::span(&e.tree, node(&e, n, syn_ast::CONST_VALUE));
+        let the_value = h(&e, row, fr_state::CONST_VALUE);
+        let value = fr_sema::literal_tree(&mut e, the_value, ty, at_value);
+        let module = fr_state::module_name(&e, h(&e, src, fr_state::SRC_MODULE));
+        let the_name = h(&e, row, fr_state::CONST_NAME);
+        let name = fr_state::core_name(&mut e, module, the_name);
+        let value = syn_ast::span(&e.tree, n);
+        let place = fr_state::core_span(&mut e, value);
+        let public = fr_state::item_pub(&e, n);
+        let d = const_def(&mut e, name, public, place, ty, value);
+        word(&mut out, d);
+        i += 1;
+    }
+    // String literals that are lent follow (kotowari/03, 6.2).
+    i = 0;
+    while i < e.literals.len() {
+        let bytes = e.literals[i];
+        let byte = fr_state::ty1(&mut e, core_ids::TY_INT, core_ids::INTTY_U8);
+        let length = e.tree.texts[bytes].len() as u64;
+        let ty = fr_state::ty_array(&mut e, byte, length);
+        let v = fr_sema::byte_array(&mut e, bytes);
+        let value = fr_sema::literal_tree(&mut e, v as usize, ty, diag::generated());
+        let mut text: Vec<u8> = vec_new();
+        fr_state::put(&mut text, b"{str#");
+        fr_state::put_number(&mut text, i);
+        fr_state::put(&mut text, b"}");
+        let id = fr_state::text(&mut e, &text);
+        let module = fr_state::module_name(&e, 0);
+        let name = fr_state::core_name(&mut e, module, id);
+        let place = fr_state::core_span(&mut e, diag::generated());
+        let d = const_def(&mut e, name, false, place, ty, value);
+        word(&mut out, d);
+        i += 1;
+    }
+    core_list(&mut e, &out)
+}
+
+// ---- Names -----------------------------------------------------------------
+
+fn rename(e: &mut Env, name: u64, to: usize) uses alloc {
+    let s = fr_state::string(&mut e, to);
+    image::set(&mut e.img, name, core_ids::QNAME_NAME, s);
+}
+fn name_synthetic(e: &mut Env, k: usize) uses alloc {
+    let s = e.synth[k];
+    let id = (e.core_types.len() + k) as u64;
+    let kind = h(&e, s, fr_state::SYNTH_KIND);
+    let mut out: Vec<u8> = vec_new();
+    if kind == fr_state::SYNTH_ALLOC_ERROR { fr_state::put(&mut out, b"AllocError"); }
+    if kind == fr_state::SYNTH_TUPLE {
+        let ty = fr_state::ty1(&mut e, core_ids::TY_STRUCT, id);
+        core_types::canonical_type(&e.img, ty, &mut out);
+    }
+    if kind == fr_state::SYNTH_RESULT {
+        let types = h(&e, s, fr_state::SYNTH_TYPES);
+        let args = [item(&e, types, 0) as u64, item(&e, types, 1) as u64];
+        core_types::instance_name(&e.img, b"Result", &args, &mut out);
+    }
+    let name = core_types::type_name(&e.img, id);
+    let to = fr_state::text(&mut e, &out);
+    rename(&mut e, name, to);
+}
+// The names of generic records, tuples and Result types are the canonical
+// texts of their parts, so an element is named before a type that has it.
+fn name_types(e: &mut Env) uses alloc {
+    let mut next = 0usize;
+    let mut i = 0usize;
+    while i < e.record_order.len() {
+        let t = e.types[e.record_order[i]];
+        while next < e.record_order[i + 1] { name_synthetic(&mut e, next); next += 1; }
+        i += 2;
+        let the_name = h(&e, t, fr_state::TYPE_NAME);
+        let the_args = h(&e, t, fr_state::TYPE_ARGS);
+        let to = fr_final::instance_text(&mut e, the_name, the_args);
+        let name = core_types::type_name(&e.img, h_core(&e, t, fr_state::TYPE_CORE) - 1);
+        rename(&mut e, name, to);
+        fr_state::set(&mut e, t, fr_state::TYPE_NAME, to);
+    }
+    while next < e.synth.len() { name_synthetic(&mut e, next); next += 1; }
+}
+// The name of an item in a list of the program.
+fn name_at(e: &Env, list: usize, i: u64, field: usize) -> u64 {
+    fr_core::at(&e, fr_core::item(&e, fr_core::at(&e, e.img.root, list), i as usize), field)
+}
+// Members of impl blocks are named after their type and trait.
+fn name_members(e: &mut Env) uses alloc {
+    let mut at = fr_state::next(&e, fr_state::MAP_VIEW, 0);
+    while at != 0 {
+        let i = fr_state::value(&e, at);
+        let row = e.specs[i];
+        let the_impl = h(&e, h(&e, row, fr_state::LOGIC_SRC), fr_state::SRC_IMPL);
+        let the_name = h(&e, row, fr_state::LOGIC_NAME);
+        let to = fr_sema::member_name(&mut e, the_impl, the_name);
+        let name = name_at(&e, core_ids::PROGRAM_SPEC_FNS, fr_state::spec_id(&e, i), core_ids::SPECFN_NAME);
+        rename(&mut e, name, to);
+        at = fr_state::next(&e, fr_state::MAP_VIEW, at);
+    }
+    let mut i = 0usize;
+    while i < e.specs.len() {
+        let row = e.specs[i];
+        let member = h(&e, row, fr_state::LOGIC_MEMBER);
+        if member != 0 {
+            let the_impl = h(&e, h(&e, member, fr_state::MEMBER_CTX), fr_state::SRC_IMPL);
+            let the_name = h(&e, row, fr_state::LOGIC_NAME);
+            let to = fr_sema::member_name(&mut e, the_impl, the_name);
+            let name = name_at(&e, core_ids::PROGRAM_SPEC_FNS, fr_state::spec_id(&e, i), core_ids::SPECFN_NAME);
+            rename(&mut e, name, to);
+        }
+        i += 1;
+    }
+    i = 0;
+    while i < e.lemmas.len() {
+        let row = e.lemmas[i];
+        let member = h(&e, row, fr_state::LOGIC_MEMBER);
+        if member != 0 {
+            let the_impl = h(&e, h(&e, member, fr_state::MEMBER_CTX), fr_state::SRC_IMPL);
+            let the_name = h(&e, row, fr_state::LOGIC_NAME);
+            let to = fr_sema::member_name(&mut e, the_impl, the_name);
+            let name = name_at(&e, core_ids::PROGRAM_LEMMAS, fr_state::lemma_id(&e, i), core_ids::LEMMA_NAME);
+            rename(&mut e, name, to);
+        }
+        i += 1;
+    }
+    i = 0;
+    while i < e.order.len() {
+        let row = e.fns[e.order[i]];
+        let imp = h(&e, row, fr_state::FN_BLOCK);
+        if imp != 0 && h(&e, e.impls[imp - 1], fr_state::IMPL_STATE) == fr_state::DONE {
+            let to = method_text(&mut e, row, imp);
+            let name = name_at(&e, core_ids::PROGRAM_FNS, fr_state::fn_id(i), core_ids::FUNC_NAME);
+            rename(&mut e, name, to);
+        }
+        i += 1;
+    }
+}
+fn method_text(e: &mut Env, row: usize, imp: usize) -> usize uses alloc {
+    let word_of = h(&e, row, fr_state::FN_NAME);
+    if h(&e, row, fr_state::FN_MEMBER) != 0 { return fr_sema::member_name(&mut e, imp, word_of); }
+    let mut of: Vec<u8> = vec_new();
+    core_types::canonical_type(&e.img, h_core(&e, e.impls[imp - 1], fr_state::IMPL_SELF), &mut of);
+    let mut method: Vec<u8> = vec_new();
+    fr_state::put_text(&mut method, &e.tree, word_of);
+    let mut out: Vec<u8> = vec_new();
+    core_types::inherent_method_name(&of, &method, &mut out);
+    fr_state::text(&mut e, &out)
+}
+
+// ---- The program -----------------------------------------------------------
+
+fn files(e: &mut Env) -> u64 uses alloc {
+    let mut out: Vec<u64> = vec_new();
+    let mut i = 0usize;
+    while i < diag::source_count(&e.src) {
+        let mut path: Vec<u8> = vec_new();
+        fr_state::put(&mut path, &e.src.paths[i]);
+        let id = fr_state::text(&mut e, &path);
+        let s = fr_state::string(&mut e, id);
+        word(&mut out, s);
+        i += 1;
+    }
+    core_list(&mut e, &out)
+}
+fn assemble(e: &mut Env, p: &mut Parts, package: &[u8], entry: u64) -> bool uses alloc {
+    let mut types: Vec<u64> = vec_new();
+    let mut i = 0usize;
+    while i < e.core_types.len() { let d = source_type(&mut e, i as u64); word(&mut types, d); i += 1; }
+    i = 0;
+    while i < e.synth.len() { let d = synthetic_type(&mut e, i); word(&mut types, d); i += 1; }
+    let mut out: [u64; 9] = [0u64; 9];
+    out[core_ids::PROGRAM_CONSTS] = constants(&mut e);
+    out[core_ids::PROGRAM_ENTRY] = entry;
+    out[core_ids::PROGRAM_EXAMPLES] = core_list(&mut e, &p.examples);
+    out[core_ids::PROGRAM_FILES] = files(&mut e);
+    let mut fns: Vec<u64> = vec_new();
+    i = 0;
+    while (i as u64) < fr_state::FIRST_USER_FN {
+        match fr_records::plain(&mut e, fr_state::intrinsic(i as u64, 0)) { Some(f) => { word(&mut fns, f); }, None => { return false; }, }
+        i += 1;
+    }
+    i = 0;
+    while i < p.fns.len() { word(&mut fns, p.fns[i]); i += 1; }
+    out[core_ids::PROGRAM_FNS] = core_list(&mut e, &fns);
+    out[core_ids::PROGRAM_LEMMAS] = core_list(&mut e, &p.lemmas);
+    let name = fr_state::text(&mut e, &package);
+    out[core_ids::PROGRAM_PACKAGE] = fr_state::string(&mut e, name);
+    out[core_ids::PROGRAM_SPEC_FNS] = core_list(&mut e, &p.specs);
+    out[core_ids::PROGRAM_TYPES] = core_list(&mut e, &types);
+    let program = fr_state::node(&mut e, &out);
+    e.img.root = program;
+    name_types(&mut e);
+    name_members(&mut e);
+    if !complete(&mut e, &mut p) { return false; }
+    if e.v02 {
+        if refined(&e) { refinements(&mut e); }
+        if diag::error_count(&e.diags) != 0 { return false; }
+        if invariants(&e) && !fr_bodies::check_component_contracts(&mut e) { return false; }
+        if !fr_bodies::insert_drops(&mut e) { return false; }
+    }
+    diag::error_count(&e.diags) == 0
+}
+
+// The items of a list from `from` on and before `to`.
+fn between(e: &mut Env, list: u64, from: usize, to: usize) -> u64 uses alloc {
+    let mut out: Vec<u64> = vec_new();
+    let mut i = from;
+    while i < to { word(&mut out, fr_core::item(&e, list, i)); i += 1; }
+    core_list(&mut e, &out)
+}
+fn extend(e: &mut Env, field: usize, more: &[u64]) uses alloc {
+    if more.len() == 0 { return; }
+    let list = fr_core::at(&e, e.img.root, field);
+    let mut out: Vec<u64> = vec_new();
+    let mut i = 0usize;
+    while i < fr_core::size(&e, list) { word(&mut out, fr_core::item(&e, list, i)); i += 1; }
+    i = 0;
+    while i < more.len() { word(&mut out, more[i]); i += 1; }
+    let all = core_list(&mut e, &out);
+    let root = e.img.root;
+    image::set(&mut e.img, root, field, all);
+}
+
+// Give every item its final place and number and add the records of the
+// built-in operations that are used. With instances the graph of calls is
+// complete only now.
+fn complete(e: &mut Env, p: &mut Parts) -> bool uses alloc {
+    if !e.generic && e.optional.len() == 0 { return true; }
+    let mut m = fr_final::finalize(&mut e);
+    let first = fr_state::fn_id(p.fns.len());
+    let next = m.specs.len() as u64;
+    let mut fns: Vec<u64> = vec_new();
+    let mut specs: Vec<u64> = vec_new();
+    let text = mem_replace(&mut e.contracts, vec_new());
+    if !fr_intrinsics::records(&mut e, &text, first, next, &mut m.extra, &mut fns, &mut specs) { return false; }
+    let mut i = 0usize;
+    while i < specs.len() { word(&mut m.specs, next + i as u64); i += 1; }
+    extend(&mut e, core_ids::PROGRAM_FNS, &fns);
+    extend(&mut e, core_ids::PROGRAM_SPEC_FNS, &specs);
+    if !fr_final::relocate_items(&mut e, &m) { return false; }
+    if !e.generic { return true; }
+    let all = fr_core::at(&e, e.img.root, core_ids::PROGRAM_FNS);
+    let from = fr_state::FIRST_USER_FN as usize;
+    let own = between(&mut e, all, from, from + p.fns.len());
+    let logic_fns = fr_core::at(&e, e.img.root, core_ids::PROGRAM_SPEC_FNS);
+    let lemmas = fr_core::at(&e, e.img.root, core_ids::PROGRAM_LEMMAS);
+    fr_checks::calls(&mut e, own, logic_fns, lemmas);
+    diag::error_count(&e.diags) == 0
+}
+
+// ---- Predicates that need each other ---------------------------------------
+
+fn refined(e: &Env) -> bool {
+    let types = fr_core::at(&e, e.img.root, core_ids::PROGRAM_TYPES);
+    let mut i = 0usize;
+    while i < fr_core::size(&e, types) { if fr_core::variant(&e, fr_core::item(&e, types, i)) == core_ids::TYPEDEF_REFINE { return true; } i += 1; }
+    false
+}
+fn invariants(e: &Env) -> bool {
+    let mut i = 0usize;
+    while i < e.types.len() { if h(&e, e.types[i], fr_state::TYPE_FORM) == fr_state::FORM_INVARIANT { return true; } i += 1; }
+    false
+}
+fn points_to(g: &val_types::Graph, i: usize) -> bool {
+    let mut k = g.starts[i];
+    while k < g.starts[i + 1] { if g.edges[k] == i { return true; } k += 1; }
+    false
+}
+fn copied(g: &val_types::Graph) -> fr_flow::Graph uses alloc {
+    let mut out = fr_flow::graph();
+    let mut i = 0usize;
+    while i + 1 < g.starts.len() {
+        fr_flow::begin(&mut out);
+        let mut k = g.starts[i];
+        while k < g.starts[i + 1] { fr_flow::edge(&mut out, g.edges[k]); k += 1; }
+        i += 1;
+    }
+    out
+}
+fn say_item(e: &mut Env, name: u64) uses alloc {
+    let mut out: Vec<u8> = vec_new();
+    core_types::put_name(&e.img, name, &mut out);
+    say(&mut e, &out);
+}
+fn refine_at(e: &Env, i: usize, field: usize) -> u64 {
+    let d = fr_core::item(&e, fr_core::at(&e, e.img.root, core_ids::PROGRAM_TYPES), i);
+    fr_core::at(&e, fr_core::content(&e, d), field)
+}
+fn spec_at(e: &Env, i: usize, field: usize) -> u64 {
+    fr_core::at(&e, fr_core::item(&e, fr_core::at(&e, e.img.root, core_ids::PROGRAM_SPEC_FNS), i), field)
+}
+
+// A parameter, a result or a type between them can call a specification
+// function through its predicate. Such a call has no place where a measure
+// could decrease, so no cycle may contain one.
+fn refinements(e: &mut Env) uses alloc {
+    let predicates = val_graph::predicate_dependencies(&e.img);
+    let mut some = false;
+    let mut i = 0usize;
+    while i + 1 < predicates.starts.len() {
+        if predicates.starts[i + 1] > predicates.starts[i] { some = true; }
+        if points_to(&predicates, i) {
+            let pred = refine_at(&e, i, core_ids::REFINEDEF_PRED);
+            let name = refine_at(&e, i, core_ids::REFINEDEF_NAME);
+            say(&mut e, b"the refinement predicate of `");
+            say_item(&mut e, name);
+            say(&mut e, b"` depends on itself");
+            let place = fr_core::term_place(&e, pred);
+            fail(&mut e, fr_codes::TYPE_CYCLE, place);
+        }
+        i += 1;
+    }
+    if some {
+        let g = copied(&predicates);
+        let all = fr_flow::cycles(&g);
+        let mut at = 0usize;
+        while at < all.len() {
+            say(&mut e, b"cyclic refinement predicates for ");
+            let mut k = 0usize;
+            while k < all[at] {
+                if k > 0 { say(&mut e, b", "); }
+                let name = refine_at(&e, all[at + 1 + k], core_ids::REFINEDEF_NAME);
+                say_item(&mut e, name);
+                k += 1;
+            }
+            let pred = refine_at(&e, all[at + 1], core_ids::REFINEDEF_PRED);
+            let place = fr_core::term_place(&e, pred);
+            fail(&mut e, fr_codes::TYPE_CYCLE, place);
+            at += 1 + all[at];
+        }
+    }
+    let mut v = val_types::start(&e.img);
+    let needs = val_graph::spec_dependencies(&e.img, &mut v);
+    i = 0;
+    while i + 1 < needs.starts.len() {
+        if points_to(&needs, i) {
+            let name = spec_at(&e, i, core_ids::SPECFN_NAME);
+            say(&mut e, b"spec function `");
+            say_item(&mut e, name);
+            say(&mut e, b"` depends on itself through a refinement predicate");
+            let place = fr_core::place_of(&e, spec_at(&e, i, core_ids::SPECFN_SPAN));
+            fail(&mut e, fr_codes::BAD_SPEC_RECURSION, place);
+        }
+        i += 1;
+    }
+    let g = copied(&needs);
+    let all = fr_flow::cycles(&g);
+    let mut at = 0usize;
+    while at < all.len() {
+        say(&mut e, b"a refinement predicate creates a dependency cycle between spec functions ");
+        let mut k = 0usize;
+        while k < all[at] {
+            if k > 0 { say(&mut e, b", "); }
+            let name = spec_at(&e, all[at + 1 + k], core_ids::SPECFN_NAME);
+            say_item(&mut e, name);
+            k += 1;
+        }
+        let place = fr_core::place_of(&e, spec_at(&e, all[at + 1], core_ids::SPECFN_SPAN));
+        fail(&mut e, fr_codes::BAD_SPEC_RECURSION, place);
+        at += 1 + all[at];
+    }
+}
+
+// ---- Validation ------------------------------------------------------------
+
+// The position after the first `needle` in `text`, or 0.
+fn after(text: &[u8], needle: &[u8]) -> usize {
+    let mut i = 0usize;
+    while i + needle.len() <= text.len() {
+        let mut k = 0usize;
+        while k < needle.len() && text[i + k] == needle[k] { k += 1; }
+        if k == needle.len() { return i + k; }
+        i += 1;
+    }
+    0
+}
+// The validator refuses a use of a place when an earlier check of it may no
+// longer hold. The source names the place and decides what runs before the
+// use, so this refusal is about the source. Return where the name of the
+// place starts in the message, or 0 for any other refusal.
+fn lapsed(code: u64, text: &[u8], cut_off: bool) -> usize {
+    if code == 916 || code == 921 {
+        let at = after(&text, b": the length of `");
+        if at != 0 && after(&text[at..text.len()], b"` may have changed since ") != 0 { return at; }
+    }
+    if code == 920 && !cut_off {
+        let at = after(&text, b": no `VariantCheck` of `");
+        let tail = b"(or the place was written since)";
+        if at != 0 && at + tail.len() <= text.len() && after(&text[text.len() - tail.len()..text.len()], &tail) != 0 { return at; }
+    }
+    0
+}
+fn message(v: &val_diag::Check, i: usize) -> Vec<u8> uses alloc {
+    let mut out: Vec<u8> = vec_new();
+    fr_state::put(&mut out, &v.text[v.diags[i + 2] as usize..v.diags[i + 3] as usize]);
+    out
+}
+fn place_of(e: &Env, v: &val_diag::Check, i: usize) -> diag::Span {
+    let at_span = v.diags[i + 1];
+    if val_diag::is_dummy(&e.img, at_span) { diag::generated() } else { fr_core::place_of(&e, at_span) }
+}
+
+// Report the refusals as errors of the source when all of them are.
+fn all_lapsed(e: &mut Env, v: &val_diag::Check) -> bool uses alloc {
+    let mut i = 0usize;
+    while i < v.diags.len() {
+        let text = message(&v, i);
+        if lapsed(v.diags[i], &text, v.diags[i + 4] == 1) == 0 { return false; }
+        i += 5;
+    }
+    // Each message once for a place, as first and last byte and span.
+    let mut said: Vec<u8> = vec_new();
+    let mut rows: Vec<usize> = vec_new();
+    i = 0;
+    while i < v.diags.len() {
+        let text = message(&v, i);
+        let place = place_of(&e, &v, i);
+        let from = lapsed(v.diags[i], &text, v.diags[i + 4] == 1);
+        i += 5;
+        let mut end = from;
+        while end < text.len() && text[end] != 35 && text[end] != 46 && text[end] != 91 && text[end] != 96 { end += 1; }
+        if text[from] == 37 { end = from; }
+        let mut again = false;
+        let mut k = 0usize;
+        while k < rows.len() {
+            if rows[k + 2] == place.file && rows[k + 3] == place.lo && rows[k + 4] == place.hi
+                && std::byte_index::compare(&said[rows[k]..rows[k + 1]], &text[from..end]) == 0 { again = true; }
+            k += 5;
+        }
+        if again { continue; }
+        cell(&mut rows, said.len());
+        fr_state::put(&mut said, &text[from..end]);
+        cell(&mut rows, said.len());
+        cell(&mut rows, place.file);
+        cell(&mut rows, place.lo);
+        cell(&mut rows, place.hi);
+        // A temporary has no name in the source.
+        if end == from { say(&mut e, b"this place"); }
+        else {
+            say(&mut e, b"the part of `");
+            say(&mut e, &text[from..end]);
+            say(&mut e, b"` used here");
+        }
+        say(&mut e, b" may have been replaced or removed after it was checked and before this use (ch. 01 \xc2\xa76.2)");
+        fail(&mut e, fr_codes::CHECK_LAPSED, place);
+        fr_state::note(&mut e, b"compute the new value into a local first, or index or match again after the change");
+    }
+    true
+}
+
+// The front end must produce well-formed Core. Report what is not.
+fn validate(e: &mut Env) -> bool uses alloc {
+    let mode = if e.v02 { val_items::EFFECTS_02 } else { val_items::PLAIN };
+    let mut v = val_types::start(&e.img);
+    val_items::validate(&e.img, &mut v, mode);
+    if v.diags.len() == 0 { return true; }
+    if all_lapsed(&mut e, &v) { return false; }
+    let mut i = 0usize;
+    while i < v.diags.len() {
+        say(&mut e, b"internal compiler error: the front end produced ill-formed Core (E0");
+        fr_state::say_num(&mut e, v.diags[i] as usize);
+        say(&mut e, b"): internal compiler error: ill-formed Core: ");
+        say(&mut e, &v.text[v.diags[i + 2] as usize..v.diags[i + 3] as usize]);
+        if v.diags[i + 4] == 1 { say(&mut e, b"\xe2\x80\xa6"); }
+        let place = place_of(&e, &v, i);
+        fail(&mut e, fr_codes::INTERNAL, place);
+        i += 5;
+    }
+    false
+}
+
+// `#[err_only_on_alloc_failure]` is a property of the trace, so it needs the
+// bodies of the callees. It is checked on validated Core, apart from the
+// postconditions.
+fn allocation_errors(e: &mut Env) -> bool uses alloc {
+    let before = diag::error_count(&e.diags);
+    let mut i = 0usize;
+    while i < e.order.len() {
+        let id = fr_state::fn_id(i);
+        let d = h(&e, e.fns[e.order[i]], fr_state::FN_DECL);
+        i += 1;
+        if d == 0 { continue; }
+        let mark = fr_state::attr(&e, h(&e, d, fr_state::SRC_ITEM), b"err_only_on_alloc_failure");
+        if mark == 0 { continue; }
+        let place = syn_ast::span(&e.tree, mark);
+        let f = fr_core::item(&e, fr_core::at(&e, e.img.root, core_ids::PROGRAM_FNS), id as usize);
+        if !fails_to_allocate(&e, fr_core::at(&e, f, core_ids::FUNC_RET)) {
+            err(&mut e, fr_codes::UNJUSTIFIED_ALLOC_ERROR, place, b"`#[err_only_on_alloc_failure]` requires a `Result<T, AllocError>` return type");
+            continue;
+        }
+        if fr_bodies::always_ok(&mut e, id) { continue; }
+        say(&mut e, b"cannot establish that `");
+        let name = fr_core::at(&e, f, core_ids::FUNC_NAME);
+        say_item(&mut e, name);
+        say(&mut e, b"` returns `Ok` when all reservations succeed");
+        fail(&mut e, fr_codes::UNJUSTIFIED_ALLOC_ERROR, place);
+    }
+    diag::error_count(&e.diags) == before
+}
+// Whether the type is a Result whose error is AllocError.
+fn fails_to_allocate(e: &Env, ty: u64) -> bool {
+    let parts = fr_state::result_parts(&e, ty);
+    if parts == 0 { return false; }
+    let error = item(&e, parts, 1) as u64;
+    if fr_state::tag(&e, error) != core_ids::TY_STRUCT { return false; }
+    let k = fr_state::synth_of(&e, fr_state::part(&e, error));
+    k != 0 && h(&e, k, fr_state::SYNTH_KIND) == fr_state::SYNTH_ALLOC_ERROR
+}
+
+fn whole(e: &mut Env, package: &[u8]) -> bool uses alloc {
+    let mut p = parts();
+    let entry = elaborate(&mut e, &mut p);
+    if entry == 0 { return false; }
+    assemble(&mut e, &mut p, &package, entry) && validate(&mut e) && allocation_errors(&mut e)
+}
+
+// Check a loaded package. `contracts` is the text of
+// std/intrinsics.spec.mkt that the program carries, never a file of the
+// package or of its dependencies.
+pub fn check(e: &mut Env, package: &[u8], contracts: &[u8]) -> bool uses alloc {
+    fr_state::put(&mut e.contracts, &contracts);
+    let good = whole(&mut e, &package);
+    if good && diag::error_count(&e.diags) == 0 { return true; }
+    // A refusal always has an error. If a rule failed without one, say so.
+    if diag::error_count(&e.diags) == 0 {
+        e.quiet = 0;
+        err(&mut e, fr_codes::INTERNAL, diag::generated(), b"internal compiler error: an item could not be checked, but no error was reported for it");
+    }
+    false
+}
+
+// The canonical JSON of the program at the root of the image.
+pub fn core_json(e: &Env) -> Option<Vec<u8>> uses alloc {
+    let s = image::schema()?;
+    let ty = wire::named(&s, b"Program")?;
+    image::encode(&s, ty, &e.img, e.img.root)
+}

@@ -1110,3 +1110,74 @@ pub fn print_expression(out: &mut Vec<u8>, a: &Ast, src: &[u8], n: usize, spans:
     let end = write_flat(&mut out, &o, 0);
     assert end == o.cells.len();
 }
+
+// ---- Tests of the layout ---------------------------------------------------
+
+#[test]
+fn a_list_breaks_when_its_bytes_do_not_fit() uses alloc {
+    let mut wide: Vec<u8> = vec_new();
+    for i in 0usize..48 { put(&mut wide, b"\xc3\xa9"); }
+    // 100 bytes fit, although they are 52 characters.
+    let mut o = Out { cells: vec_new(), bytes: vec_new(), open: vec_new(), spans: false };
+    bare_list(&mut o, b"x");
+    plain(&mut o, &wide);
+    close(&mut o);
+    let mut want: Vec<u8> = vec_new();
+    put(&mut want, b"(x ");
+    put(&mut want, &wide);
+    put(&mut want, b")");
+    assert laid_out(&o, &want);
+    // Inside another list they do not.
+    let mut p = Out { cells: vec_new(), bytes: vec_new(), open: vec_new(), spans: false };
+    bare_list(&mut p, b"root");
+    bare_list(&mut p, b"x");
+    plain(&mut p, &wide);
+    close(&mut p);
+    close(&mut p);
+    let mut nested: Vec<u8> = vec_new();
+    put(&mut nested, b"(root\n  (x\n    ");
+    put(&mut nested, &wide);
+    put(&mut nested, b"))");
+    assert laid_out(&p, &nested);
+    // One byte more is too many.
+    put(&mut wide, b"a");
+    let mut q = Out { cells: vec_new(), bytes: vec_new(), open: vec_new(), spans: false };
+    bare_list(&mut q, b"x");
+    plain(&mut q, &wide);
+    close(&mut q);
+    let mut broken: Vec<u8> = vec_new();
+    put(&mut broken, b"(x\n  ");
+    put(&mut broken, &wide);
+    put(&mut broken, b")");
+    assert laid_out(&q, &broken);
+}
+
+#[test]
+fn a_list_of_one_or_no_child_never_breaks() uses alloc {
+    let mut long: Vec<u8> = vec_new();
+    for i in 0usize..120 { put(&mut long, b"a"); }
+    let mut o = Out { cells: vec_new(), bytes: vec_new(), open: vec_new(), spans: false };
+    bare_list(&mut o, &long);
+    close(&mut o);
+    let mut want: Vec<u8> = vec_new();
+    put(&mut want, b"(");
+    put(&mut want, &long);
+    put(&mut want, b")");
+    assert laid_out(&o, &want);
+    let mut none = Out { cells: vec_new(), bytes: vec_new(), open: vec_new(), spans: false };
+    open(&mut none);
+    close(&mut none);
+    assert laid_out(&none, b"()");
+}
+
+fn laid_out(o: &Out, want: &[u8]) -> bool uses alloc {
+    let mut out: Vec<u8> = vec_new();
+    let end = write_indented(&mut out, &o, 0, 0);
+    if end != o.cells.len() || out.len() != want.len() { return false; }
+    let mut i = 0usize;
+    while i < out.len() {
+        if out[i] != want[i] { return false; }
+        i += 1;
+    }
+    true
+}

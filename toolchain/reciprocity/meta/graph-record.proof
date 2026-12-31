@@ -1,0 +1,129 @@
+; Recover the fields from the arrays after all later appends.
+; Name lookup and the archive pass will use these same arrays.
+(thm JgLast
+  (Pi x MsWord y MsWord z MsWord (-> (McWordEq x y) (McWordEq x z) (McWordEq y z)))
+  (fn x MsWord y MsWord z MsWord xy (McWordEq x y) xz (McWordEq x z)
+    (xy (fn v MsWord (McWordEq v z)) xz)))
+(thm JgDecode
+  (Pi word RwAddr idx JwIndex x MsWord i BiI
+    (-> (McWordEq x (word i)) (JwFits word idx i) (BiEq (idx x) i)))
+  (fn word RwAddr idx JwIndex x MsWord i BiI eq (McWordEq x (word i)) fit (JwFits word idx i)
+    (eq (fn v MsWord (-> (BiEq (idx v) i) (BiEq (idx x) i))) (fn p (BiEq (idx x) i) p) fit)))
+(def JgSeen (-> JwIndex JwMem JwMem MsWord BiI BiI MsWord MsWord Prop)
+  (fn idx JwIndex F JwMem G JwMem id MsWord r BiI k BiI a MsWord x MsWord
+    (Pi g Prop (-> (-> (BiEq (idx (JwLink F (idx id))) r) (McWordEq (JwName G r) id)
+        (BiEq (JgTag idx G r) k) (McWordEq (JwTy G r) a) (McWordEq (JwVal G r) x) g) g))))
+(thm JgExact
+  (-> BiInj BiSep (Pi word RwAddr idx JwIndex A JwMem n BiI D JwMem r BiI B JwMem E JwMem
+      k BiI a MsWord x MsWord F JwMem G JwMem
+    (-> (BiNat n) (BiNat r) (JwFits word idx n) (JwFits word idx r) (JwFits word idx k)
+        (JwAppend word A n D r k a x B E) (JgCarry B (BiS n) E (BiS r) F G)
+        (JgSeen idx F G (JwId word n r) r k a x))))
+  (fn inj BiInj sep BiSep word RwAddr idx JwIndex A JwMem n BiI D JwMem r BiI B JwMem E JwMem
+      k BiI a MsWord x MsWord F JwMem G JwMem nn (BiNat n) nr (BiNat r)
+      fnm (JwFits word idx n) fd (JwFits word idx r) fk (JwFits word idx k)
+      push (JwAppend word A n D r k a x B E) tail (JgCarry B (BiS n) E (BiS r) F G)
+      g Prop give (-> (BiEq (idx (JwLink F (idx (JwId word n r)))) r) (McWordEq (JwName G r) (JwId word n r))
+        (BiEq (JgTag idx G r) k) (McWordEq (JwTy G r) a) (McWordEq (JwVal G r) x) g)
+    (JwReadback inj sep word A n D r k a x B E nn nr push g
+      (fn oldA (JwKeep A n B) oldD (JwKeep D r E)
+          link (McWordEq (JwLink B n) (word r)) code (McWordEq (JwTag E r) (word k))
+          name (McWordEq (JwName E r) (word n)) ty (McWordEq (JwTy E r) a) val (McWordEq (JwVal E r) x)
+        (tail g (fn keep (JwKeep B (BiS n) F) later (JwKeep E (BiS r) G)
+          (let addr (BiSelf (BiS n)) (let row (BiSelf (BiS r))
+            (give
+              (BiSym (idx (word n)) n fnm (fn i BiI (BiEq (idx (JwLink F i)) r))
+                (JgDecode word idx (JwLink F n) r
+                  (JgLast (JwLink B n) (JwLink F n) (word r) (JwKeepLink B (BiS n) F n keep addr) link) fd))
+              (JgLast (JwName E r) (JwName G r) (word n) (JwKeepName E (BiS r) G r later row) name)
+              (JgDecode word idx (JwTag G r) k
+                (JgLast (JwTag E r) (JwTag G r) (word k) (JwKeepTag E (BiS r) G r later row) code) fk)
+              (JgLast (JwTy E r) (JwTy G r) a (JwKeepTy E (BiS r) G r later row) ty)
+              (JgLast (JwVal E r) (JwVal G r) x (JwKeepVal E (BiS r) G r later row) val))))))))))
+
+; The archive uses one decoder at the end of translation. A returned
+; handle from an earlier command must still refer to the same term.
+(def JgPayload (-> MsDecode MsState MsState MsWord MsWord Prop)
+  (fn d MsDecode W MsState Y MsState a MsWord x MsWord
+    (Pi g Prop (-> (-> (PnReach d W) (McLive W a) (McLive W x) (McPrefix W Y) g) g))))
+(def JgCheck (-> JwIndex JwMem MjMap BiI KsTable KsTable Prop)
+  (fn idx JwIndex G JwMem map MjMap r BiI T KsTable U KsTable
+    (let tag (JgTag idx G) (let val (JgValues map G) (let ty (JgTypes map G)
+    (And (MaCall tag val ty r T) (MaUpdate tag val ty r T U)))))))
+(thm JgPayloadOk
+  (Pi d MsDecode W MsState Y MsState a MsWord x MsWord b MsWord y MsWord
+    (-> (McDecode d Y) (JgPayload d W Y a x) (MjEmit a x b y)
+        (And (MsUnchanged d b W Y) (MsUnchanged d y W Y))))
+  (fn d MsDecode W MsState Y MsState a MsWord x MsWord b MsWord y MsWord
+      final (McDecode d Y) payload (JgPayload d W Y a x) send (MjEmit a x b y)
+    (let goal (And (MsUnchanged d b W Y) (MsUnchanged d y W Y))
+      (payload goal (fn ready (PnReach d W) ty (McLive W a) body (McLive W x) prefix (McPrefix W Y)
+        (let stable (right (McDecode d W) (McStable d W) (PnStable d W ready) Y prefix final)
+          (send goal (fn ab (McWordEq a b) xy (McWordEq x y)
+            (pair (MsUnchanged d b W Y) (MsUnchanged d y W Y)
+              (stable b (ab (McLive W) ty)) (stable y (xy (McLive W) body)))))))))))
+(thm JgStored
+  (Pi idx JwIndex F JwMem G JwMem id MsWord r BiI k BiI a MsWord x MsWord
+      d MsDecode W MsState Y MsState T KsTable U KsTable
+    (-> (JgSeen idx F G id r k a x)
+        (MsUnchanged d a W Y) (MsUnchanged d x W Y)
+        (JgCheck idx G (d Y) r T U)
+        (JpStored (JgTags idx F G id) (MaStored T (d W) U) k a x)))
+  (fn idx JwIndex F JwMem G JwMem id MsWord r BiI k BiI a MsWord x MsWord
+      d MsDecode W MsState Y MsState T KsTable U KsTable
+      seen (JgSeen idx F G id r k a x)
+      sameA (MsUnchanged d a W Y) sameX (MsUnchanged d x W Y)
+      run (JgCheck idx G (d Y) r T U)
+    (let eq (BiEq (JgTags idx F G id) k)
+    (let action (fn b KT v KT (And (MaAction k v b T) (MaAdvance k v b T U)))
+    (let stored (MaStored T (d W) U k a x)
+      (seen (And eq stored) (fn link (BiEq (idx (JwLink F (idx id))) r) ident (McWordEq (JwName G r) id)
+          tag (BiEq (JgTag idx G r) k) ann (McWordEq (JwTy G r) a) val (McWordEq (JwVal G r) x)
+        (pair eq stored
+          (BiSym (idx (JwLink F (idx id))) r link (fn j BiI (BiEq (JgTag idx G j) k)) tag)
+          (sameA (fn b KT (action b (d W x)))
+            (sameX (action (d Y a))
+              (ann (fn b MsWord (action (d Y b) (d Y x)))
+                (val (fn v MsWord (action (d Y (JwTy G r)) (d Y v)))
+                  (tag (fn j BiI (MaStored T (d Y) U j (JwTy G r) (JwVal G r))) run)))))))))))))
+(thm JgRead
+  (-> BiInj BiSep (Pi word RwAddr idx JwIndex A JwMem n BiI D JwMem r BiI B JwMem E JwMem
+      cap BiI flag Prop a MsWord x MsWord F JwMem G JwMem d MsDecode W MsState Y MsState
+      T KsTable U KsTable
+    (-> (JgRoom word idx cap) (JgLayout word idx A n r)
+        (JgWrite word cap A n D r B E flag a x)
+        (JgCarry B (BiS n) E (BiS r) F G)
+        (McDecode d Y) (JgPayload d W Y a x) (JgCheck idx G (d Y) r T U)
+        (JpRecord T flag (d W) a x U (JgTags idx F G (JwId word n r))))))
+  (fn inj BiInj sep BiSep word RwAddr idx JwIndex A JwMem n BiI D JwMem r BiI B JwMem E JwMem
+      cap BiI flag Prop a MsWord x MsWord F JwMem G JwMem d MsDecode W MsState Y MsState T KsTable U KsTable
+      room (JgRoom word idx cap) layout (JgLayout word idx A n r)
+      write (JgWrite word cap A n D r B E flag a x)
+      tail (JgCarry B (BiS n) E (BiS r) F G)
+      dec (McDecode d Y) payload (JgPayload d W Y a x) run (JgCheck idx G (d Y) r T U)
+    (let id (JwId word n r) (let record (JpStored (JgTags idx F G id) (MaStored T (d W) U))
+    (let put (JgPush word A n D r B E)
+    (fn g Prop give (Pi b MsWord y MsWord (-> (MjEmit a x b y) (MaDefine flag b y record) g))
+      (room g (fn width (JwWidth word idx cap) codes (And (JwFits word idx MaThree) (JwFits word idx MaFive))
+      (layout g (fn nn (BiNat n) nr (BiNat r) pos (BiLt BiZ r) names (JwRange word idx n)
+        decls (JwRange word idx r) links (JgLinks idx A n r)
+      (write g (fn b MsWord y MsWord ng (JwNameGate cap n) dg (JwDeclGate cap r)
+                    emit (MjEmit a x b y) assign (MaDefine flag b y put)
+      (JgPayloadOk d W Y a x b y dec payload emit g
+        (fn sa (MsUnchanged d b W Y) sx (MsUnchanged d y W Y)
+          (let fnm (JwNameFit word idx cap n width ng)
+          (let fd (JwDeclFit inj word idx cap r width dg)
+          (let hit (fn k BiI fit (JwFits word idx k) push (put k b y)
+            (JgStored idx F G id r k b y d W Y T U
+              (JgExact inj sep word idx A n D r B E k b y F G nn nr fnm fd fit
+                (JgPushRows inj sep word A n D r B E k b y nn nr push) tail) sa sx run))
+          (let yes (And flag (record MaFive b y)) (let no (And (Not flag) (record MaThree b y))
+            (give b y emit (MaFields flag b y put assign (Or yes no)
+              (fn seal (And flag (put MaFive b y))
+                (inl yes no (pair flag (record MaFive b y) (left flag (put MaFive b y) seal)
+                  (hit MaFive (right (JwFits word idx MaThree) (JwFits word idx MaFive) codes)
+                       (right flag (put MaFive b y) seal)))))
+              (fn def (And (Not flag) (put MaThree b y))
+                (inr yes no (pair (Not flag) (record MaThree b y) (left (Not flag) (put MaThree b y) def)
+                  (hit MaThree (left (JwFits word idx MaThree) (JwFits word idx MaFive) codes)
+                       (right (Not flag) (put MaThree b y) def))))))))))))))))))))))))))

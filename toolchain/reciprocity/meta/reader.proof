@@ -28,3 +28,69 @@
       (-> (PaKind k F) (McLive s x) (McLive s y) (node k x y s z t)
         (And (PaExt d s t) (And (McLive t z)
           (McSame (d t z) (F (d s x) (d s y)))))))))
+
+; A successful parse must keep all earlier handles live and preserve
+; their decodings, even when evaluating the next sibling allocates.
+(def PaDone (-> MsDecode MsState MsWord MsState MfResult Prop)
+  (fn d MsDecode s MsState x MsWord t MsState P MfResult
+    (And (PaExt d s t) (And (McLive t x) (P (d t x))))))
+(thm PaSelf
+  (Pi d MsDecode s MsState (PaExt d s s))
+  (fn d MsDecode s MsState x MsWord live (McLive s x)
+    (pair (McLive s x) (McSame (d s x) (d s x)) live
+      (fn P MfResult yes (P (d s x)) yes))))
+(thm PaChain
+  (Pi d MsDecode s MsState t MsState u MsState
+    (-> (PaExt d s t) (PaExt d t u) (PaExt d s u)))
+  (fn d MsDecode s MsState t MsState u MsState one (PaExt d s t) two (PaExt d t u)
+      x MsWord live (McLive s x)
+    (let G (And (McLive u x) (McSame (d u x) (d s x)))
+      (one x live G (fn inT (McLive t x) a (McSame (d t x) (d s x))
+        (two x inT G (fn inU (McLive u x) b (McSame (d u x) (d t x))
+          (pair (McLive u x) (McSame (d u x) (d s x)) inU (a (McSame (d u x)) b)))))))))
+(thm PaMap
+  (Pi d MsDecode s MsState x MsWord t MsState P MfResult Q MfResult
+    (-> (PaDone d s x t P) (Pi e KT (-> (P e) (Q e))) (PaDone d s x t Q)))
+  (fn d MsDecode s MsState x MsWord t MsState P MfResult Q MfResult
+      run (PaDone d s x t P) next (Pi e KT (-> (P e) (Q e)))
+    (run (PaDone d s x t Q) (fn ext (PaExt d s t) out (And (McLive t x) (P (d t x)))
+      (pair (PaExt d s t) (And (McLive t x) (Q (d t x))) ext
+        (pair (McLive t x) (Q (d t x))
+          (left (McLive t x) (P (d t x)) out)
+          (next (d t x) (right (McLive t x) (P (d t x)) out))))))))
+(thm PaThen
+  (Pi d MsDecode s MsState x MsWord t MsState y MsWord u MsState P MfResult Q MfResult
+    (-> (PaDone d s x t P) (-> (McLive t x) (P (d t x)) (PaDone d t y u Q))
+        (PaDone d s y u Q)))
+  (fn d MsDecode s MsState x MsWord t MsState y MsWord u MsState P MfResult Q MfResult
+      one (PaDone d s x t P) two (-> (McLive t x) (P (d t x)) (PaDone d t y u Q))
+    (let G (PaDone d s y u Q)
+      (one G (fn a (PaExt d s t) result (And (McLive t x) (P (d t x)))
+        (result (PaDone d t y u Q) two G
+          (fn b (PaExt d t u) out (And (McLive u y) (Q (d u y)))
+            (pair (PaExt d s u) (And (McLive u y) (Q (d u y))) (PaChain d s t u a b) out))))))))
+(thm PaBinary
+  (Pi d MsDecode node PaNode k BiI F PaCtor s MsState x MsWord t MsState y MsWord u MsState
+      z MsWord v MsState P MfResult Q MfResult G MfResult
+    (-> (PaNodeOk d node) (PaKind k F) (PaDone d s x t P) (PaDone d t y u Q)
+        (node k x y u z v) (Pi a KT b KT (-> (P a) (Q b) (G (F a b))))
+        (PaDone d s z v G)))
+  (fn d MsDecode node PaNode k BiI F PaCtor s MsState x MsWord t MsState y MsWord u MsState
+      z MsWord v MsState P MfResult Q MfResult G MfResult
+      ok (PaNodeOk d node) tag (PaKind k F) first (PaDone d s x t P) second (PaDone d t y u Q)
+      make (node k x y u z v) rule (Pi a KT b KT (-> (P a) (Q b) (G (F a b))))
+    (PaThen d s x t z v P G first
+      (fn live (McLive t x) a (P (d t x))
+        (PaThen d t y u z v Q G second
+          (fn alive (McLive u y) b (Q (d u y))
+            (let L (And (McLive u y) (Q (d u y)))
+            (let leftChild (left (PaExt d t u) L second x live)
+              (leftChild (PaDone d u z v G)
+                (fn kept (McLive u x) eq (McSame (d u x) (d t x))
+                  (let term (F (d u x) (d u y))
+                    (PaMap d u z v (fn q KT (McSame q term)) G
+                      (ok k F x y u z v tag kept alive make)
+                      (fn r KT same (McSame r term)
+                        (McReverse r term same G
+                          (rule (d u x) (d u y)
+                            (McReverse (d u x) (d t x) eq P a) b)))))))))))))))

@@ -1,0 +1,168 @@
+// Replay the generated postorder loops on raw payloads and child links.
+// An empty success and a refusal have different meanings for silent trees.
+fn tree_bytes(actual: &[u8], expected: &[u8]) {
+    assert actual.len() == expected.len();
+    for i in 0usize..expected.len() { assert actual[i] == expected[i]; }
+}
+
+fn checked_nodes(input: &[u64], expected: &[u8], full: bool) -> bool uses alloc {
+    if full {
+        let v: Vec<u8> = match node_full(&input) {
+            Ok(bytes) => bytes,
+            Err(_) => { return false; },
+        };
+        tree_bytes(&v,&expected);
+    } else {
+        let v: Vec<u8> = match node_fast(&input) {
+            Ok(bytes) => bytes,
+            Err(_) => { return false; },
+        };
+        tree_bytes(&v,&expected);
+    }
+    true
+}
+
+fn node_rows(input: &[u64], fixed: &[u8], copies: &[u8]) uses alloc {
+    let all = node_fixed(&input);
+    tree_bytes(&all,&fixed);
+    let fast = checked_nodes(&input,&copies,false);
+    let full = checked_nodes(&input,&copies,true);
+    assert fast && full;
+}
+
+fn reject_nodes(input: &[u64]) uses alloc {
+    let all = node_fixed(&input);
+    assert all.len() == 0;
+    let fast = checked_nodes(&input,&all,false);
+    let full = checked_nodes(&input,&all,true);
+    assert !fast && !full;
+}
+
+fn silent_success(input: &[u64]) -> bool uses alloc {
+    let rows: Vec<u8> = match silent_tree(&input) {
+        Ok(v) => v,
+        Err(_) => { return false; },
+    };
+    assert rows.len() == 0;
+    true
+}
+
+#[test]
+fn constant_zero_still_checks_every_record() uses alloc {
+    let nil = u64::MAX;
+    let mut input = [1u64,2,nil,nil, 3,4,0,nil];
+    let pass = silent_success(&input);
+    assert pass;
+    input[7] = 0;
+    let shared = silent_success(&input);
+    assert !shared;
+    input[7] = nil;
+    input[1] = 4294967296;
+    let invalid = silent_success(&input);
+    assert !invalid;
+}
+
+#[test]
+fn silent_parent_preserves_both_channels() uses alloc {
+    // The left parent is silent at -8 even though its second state is
+    // 22. Both its clipped 255 and its 22 contribute to the final row.
+    let nil = u64::MAX;
+    let cut = (-7i64) as% u64;
+    let input = [200u64,30,nil,nil, 80,(-8i64) as% u64,0,nil,
+                 13,260,nil,nil, (-20i64) as% u64,cut,nil,2,
+                 (-51i64) as% u64,cut,1,3];
+    let all = [200u8,30, 255,22, 13,255, 0,248, 204,255];
+    let copies = [200u8,30,200,30,200,30, 13,255,13,255,13,255,
+                  0,248,0,248,0,248, 204,255,204,255,204,255];
+    node_rows(&input,&all,&copies);
+}
+
+#[test]
+fn silent_nodes_still_require_valid_fields_and_ordered_children() uses alloc {
+    let nil = u64::MAX;
+    let low = (-2147483648i64) as% u64;
+    let high = 4294967295u64;
+    let mut input = [high,low,nil,nil, low,low,nil,nil, 0,low,0,1];
+    let all = [255u8,0,0,0,255,0];
+    node_rows(&input,&all,&all[0..0]);
+    reject_nodes(&input[0..0]);
+    reject_nodes(&input[0..11]);
+    reject_nodes(&input[0..8]);
+    input[0] = high+1;
+    reject_nodes(&input);
+    input[0] = high;
+    input[9] = low-1;
+    reject_nodes(&input);
+    input[9] = low;
+    input[10] = 1;
+    reject_nodes(&input);
+    input[11] = 0;
+    reject_nodes(&input);
+    input[10] = 0;
+    input[11] = 1;
+    input[2] = 2;
+    reject_nodes(&input);
+}
+
+fn checked_chain(input: &[u64], expected: &[u8], full: bool) -> bool uses alloc {
+    if full {
+        let v: Vec<u8> = match chain_full(&input) {
+            Ok(bytes) => bytes,
+            Err(_) => { return false; },
+        };
+        tree_bytes(&v,&expected);
+    } else {
+        let v: Vec<u8> = match chain_fast(&input) {
+            Ok(bytes) => bytes,
+            Err(_) => { return false; },
+        };
+        tree_bytes(&v,&expected);
+    }
+    true
+}
+
+fn chain_rows(input: &[u64], expected: &[u8], valid: bool) uses alloc {
+    let fast = checked_chain(&input,&expected,false);
+    let full = checked_chain(&input,&expected,true);
+    assert fast == valid && full == valid;
+}
+
+#[test]
+fn chain_checks_the_raw_cut_and_immediate_predecessor() uses alloc {
+    let mut input = [0u64,u64::MAX, 1,0, 0,1, 2,2];
+    let rows = [1u8,1,1,1,3,3,3,3];
+    chain_rows(&input,&rows,true);
+    chain_rows(&input[0..2],&rows[0..0],true);
+    chain_rows(&input[0..0],&rows[0..0],false);
+    chain_rows(&input[0..7],&rows[0..0],false);
+    input[7] = 1;
+    chain_rows(&input,&rows[0..0],false);
+    input[7] = 2;
+    input[1] = 0;
+    chain_rows(&input,&rows[0..0],false);
+}
+
+#[test]
+fn deep_chain_updates_silent_states_between_emissions() uses alloc {
+    // Alternate +2 with a silent -1. Each pair raises the next emitted
+    // value by one until it reaches 255, then every pair emits 255.
+    let depth = 262144usize;
+    let mut input: Vec<u64> = vec_new();
+    let mut rows: Vec<u8> = vec_new();
+    let words = vec_try_reserve(&mut input,2*depth);
+    let bytes = vec_try_reserve(&mut rows,2*depth);
+    assert words && bytes;
+    for i in 0usize..depth {
+        let child = if i == 0 { u64::MAX } else { (i-1) as u64 };
+        let value = if i%2 == 0 { 2u64 } else { (-1i64) as% u64 };
+        vec_push(&mut input,value);
+        vec_push(&mut input,child);
+        if i%2 == 0 {
+            let byte = if i/2+2 < 255 { (i/2+2) as u8 } else { 255u8 };
+            for j in 0usize..4 { vec_push(&mut rows,byte); }
+        }
+    }
+    chain_rows(&input,&rows,true);
+    input[2*depth-1] = u64::MAX;
+    chain_rows(&input,&rows[0..0],false);
+}

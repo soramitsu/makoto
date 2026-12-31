@@ -70,6 +70,56 @@ pub fn entry(e: &mut Env) -> u64 uses alloc {
     fr_state::fn_id(f) + 1
 }
 
+// ---- Functions as values ---------------------------------------------------
+
+fn sig_named(e: &Env, m: usize, name: usize) -> usize {
+    let d = fr_env::lookup(&e, m, name);
+    if d == 0 || fr_state::def_kind(d) != fr_state::DEF_FN { return 0; }
+    let row = e.fns[fr_state::def_index(d)];
+    if h(&e, row, fr_state::FN_STATE) == fr_state::DONE { h(&e, row, fr_state::FN_SIG) } else { 0 }
+}
+// The parameters of the target after its captures are those of the function
+// type, exactly. The dispatch function has a receiver before them.
+fn same_signature(e: &Env, dispatch: usize, target: usize, captures: usize) -> bool {
+    let a = h(&e, target, fr_state::SIG_PARAMS);
+    let b = h(&e, dispatch, fr_state::SIG_PARAMS);
+    if fr_state::len(&e, a) < captures || fr_state::len(&e, a) - captures + 1 != fr_state::len(&e, b) { return false; }
+    let mut i = 1usize;
+    while i < fr_state::len(&e, b) {
+        let x = fr_state::item(&e, a, captures + i - 1);
+        let y = fr_state::item(&e, b, i);
+        if h(&e, x, fr_state::PI_TY) != h(&e, y, fr_state::PI_TY) || h(&e, x, fr_state::PI_MODE) != h(&e, y, fr_state::PI_MODE)
+            || h(&e, x, fr_state::PI_UTF8) != h(&e, y, fr_state::PI_UTF8) { return false; }
+        i += 1;
+    }
+    let allowed = h(&e, dispatch, fr_state::SIG_EFFECTS);
+    h(&e, target, fr_state::SIG_RET) == h(&e, dispatch, fr_state::SIG_RET) && h(&e, target, fr_state::SIG_EFFECTS) | allowed == allowed
+}
+// Check every use of a function as a value, after the signatures.
+pub fn coercions(e: &mut Env) uses alloc {
+    let mut i = 0usize;
+    while i < e.coercions.len() {
+        let ident = e.coercions[i + 1];
+        let place = syn_ast::span(&e.tree, ident);
+        let mut m = 0usize;
+        while m < e.mods.len() && !holds(&e, m, place.file) { m += 1; }
+        if m < e.mods.len() {
+            let dispatch = sig_named(&e, m, e.coercions[i]);
+            let target = sig_named(&e, m, syn_ast::name(&e.tree, ident));
+            if dispatch == 0 || target == 0 { err(&mut e, fr_codes::FN_COERCION_MISMATCH, place, b"cannot resolve a concrete function for this coercion"); }
+            else if !same_signature(&e, dispatch, target, e.coercions[i + 2]) {
+                err(&mut e, fr_codes::FN_COERCION_MISMATCH, place, b"the signature or effects do not match the function type");
+            }
+        }
+        i += 3;
+    }
+}
+fn holds(e: &Env, m: usize, file: usize) -> bool {
+    let mut role = 0usize;
+    while role < 3 { if fr_state::module_file(&e, m, role) == file + 1 { return true; } role += 1; }
+    false
+}
+
 // ---- Modules ---------------------------------------------------------------
 
 pub fn modules(e: &mut Env) uses alloc {
@@ -129,10 +179,13 @@ fn say_name(e: &mut Env, record: u64, name: usize) uses alloc {
 // Report the cycles of a graph over the records of `list`, whose names and
 // spans are the given fields.
 fn no_cycles(e: &mut Env, g: &Graph, list: u64, name: usize, span: usize, what: &[u8]) uses alloc {
+    // Only functions can call through a function value.
+    let functions = what[0] == 102;
     let found = fr_flow::cycles(&g);
     let mut i = 0usize;
     while i < found.len() {
         let last = i + found[i];
+        if functions && value_cycle(&mut e, list, &found[i + 1..last + 1]) { i = last + 1; continue; }
         say(&mut e, b"not supported in 0.1: mutual recursion (");
         say(&mut e, &what);
         say(&mut e, b" call cycle through ");
@@ -182,9 +235,51 @@ fn partial_calls(e: &mut Env, fns: u64, caller: u64, block: u64) uses alloc {
     }
 }
 
-// A call through a function value that forms a cycle has an error of its own,
-// FN_VALUE_CYCLE. Function values are refused so far.
-//
+// Whether a function chooses among the targets of a function type:
+// `{fn#<16 hexadecimal digits>}::call` (kotowari/01, 8.7).
+fn dispatches(e: &Env, f: u64) -> bool {
+    let s = at(&e, at(&e, f, core_ids::FUNC_NAME), core_ids::QNAME_NAME) as usize;
+    let from = e.img.starts[s];
+    let head = b"{fn#";
+    let tail = b"}::call";
+    if e.img.starts[s + 1] - from != head.len() + 16 + tail.len() { return false; }
+    let mut i = 0usize;
+    while i < head.len() { if e.img.bytes[from + i] != head[i] { return false; } i += 1; }
+    i = 0;
+    while i < 16 {
+        let c = e.img.bytes[from + head.len() + i];
+        if !((c >= 48 && c <= 57) || (c >= 97 && c <= 102)) { return false; }
+        i += 1;
+    }
+    i = 0;
+    while i < tail.len() { if e.img.bytes[from + head.len() + 16 + i] != tail[i] { return false; } i += 1; }
+    true
+}
+// A cycle through a call of a function value has an error of its own at each
+// such call. Returns whether a member of the cycle is a dispatch function.
+fn value_cycle(e: &mut Env, fns: u64, members: &[usize]) -> bool uses alloc {
+    let mut k = 0usize;
+    while k < members.len() && !dispatches(&e, item(&e, fns, members[k])) { k += 1; }
+    if k == members.len() { return false; }
+    let target = fr_state::FIRST_USER_FN + members[k] as u64;
+    let mut i = 0usize;
+    while i < members.len() {
+        let mut calls: Vec<u64> = vec_new(); // callee, span
+        let block = at(&e, item(&e, fns, members[i]), core_ids::FUNC_BODY);
+        if block != 0 { fr_calls::sites(&e, block - 1, &mut calls); }
+        let mut j = 0usize;
+        while j < calls.len() {
+            if calls[j] == target {
+                let place = place_of(&e, calls[j + 1]);
+                err(&mut e, fr_codes::FN_VALUE_CYCLE, place, b"a call through a function value forms a recursive cycle");
+            }
+            j += 2;
+        }
+        i += 1;
+    }
+    true
+}
+
 // Check the call graphs of the lowered functions, specification functions and
 // lemmas, lists of the image. `fns` has the functions of the package only,
 // the first with number FIRST_USER_FN.

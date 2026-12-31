@@ -18,7 +18,7 @@ pub fn signature(out: &mut Vec<u8>, channels: usize, array: bool, fallible: bool
 }
 
 
-fn finish(out: &mut Vec<u8>, fallible: bool) -> bool uses alloc {
+pub fn finish(out: &mut Vec<u8>, fallible: bool) -> bool uses alloc {
     if fallible { return append(&mut out,b"Ok(out)\n}\n"); }
     append(&mut out,b"out\n}\n")
 }
@@ -43,19 +43,39 @@ pub fn advance(out: &mut Vec<u8>, model: &[u64]) -> bool uses alloc {
     true
 }
 
-fn push(out: &mut Vec<u8>, channels: usize, array: bool) -> bool uses alloc {
+pub fn push(out: &mut Vec<u8>, channels: usize, array: bool, prefix: &[u8]) -> bool uses alloc {
     if array && !append(&mut out,b"vec_push(&mut out, [") { return false; }
     for c in 0usize..channels {
         if array {
             if c > 0 && !append(&mut out,b", ") { return false; }
         } else if !append(&mut out,b"vec_push(&mut out, ") { return false; }
-        if !append(&mut out,b"r") || !append_decimal(&mut out,c as u64)
+        if !append(&mut out,&prefix) || !append_decimal(&mut out,c as u64)
             || (!array && !append(&mut out,b");\n")) { return false; }
     }
     !array || append(&mut out,b"]);\n")
 }
 
-fn storage(out: &mut Vec<u8>, channels: usize, array: bool) -> bool uses alloc {
+// Unroll a bounded number of copies, checking space for a whole
+// row immediately before appending its channels in order.
+pub fn copies(out: &mut Vec<u8>, channels: usize, array: bool, fallible: bool, reserved: bool,
+              n: usize, prefix: &[u8]) -> bool uses alloc {
+    if n > 4 || channels == 0 || channels > 8 { return false; }
+    let slots = if array { 1usize } else { channels };
+    for i in 0usize..n {
+        if reserved {
+            if !append(&mut out,b"if out.len() > size || size - out.len() < ")
+                || !append_decimal(&mut out,slots as u64)
+                || !append(&mut out,b"usize") { return false; }
+        } else if !append(&mut out,b"if !vec_try_reserve(&mut out, ")
+            || !append_decimal(&mut out,slots as u64)
+            || !append(&mut out,b"usize)") { return false; }
+        if !failure(&mut out,fallible)
+            || !push(&mut out,channels,array,&prefix) { return false; }
+    }
+    true
+}
+
+pub fn storage(out: &mut Vec<u8>, channels: usize, array: bool) -> bool uses alloc {
     append(&mut out,b"let mut out: ") && vector(&mut out,channels,array)
         && append(&mut out,b" = vec_new();\n")
 }
@@ -70,7 +90,7 @@ pub fn incremental(out: &mut Vec<u8>, model: &[u64], test: &[u8], array: bool,
         || !append(&mut out,b"let mut k = 0usize;\nwhile k < limit\ninvariant k <= limit\ndecreases limit - k {\nlet halt = ")
         || !append(&mut out,&test) || !append(&mut out,b";\nif halt { break; }\nlet ready = vec_try_reserve(&mut out, ")
         || !append_decimal(&mut out,slots as u64) || !append(&mut out,b"usize);\nif !ready")
-        || !failure(&mut out,fallible) || !push(&mut out,channels,array)
+        || !failure(&mut out,fallible) || !push(&mut out,channels,array,b"r")
         || !advance(&mut out,&model) || !append(&mut out,b"k += 1;\n}\nif out.len()") { return false; }
     if slots > 1 && (!append(&mut out,b" / ") || !append_decimal(&mut out,slots as u64)
         || !append(&mut out,b"usize")) { return false; }
@@ -103,7 +123,7 @@ fn fill(out: &mut Vec<u8>, model: &[u64], array: bool, fallible: bool, optimize:
         || !append_decimal(&mut out,slots as u64) || !append(&mut out,b"usize")
         || !failure(&mut out,fallible) { return false; }
     if direct && !affine::indexed(&mut out,&model,positional) { return false; }
-    push(&mut out,channels,array) && (direct || advance(&mut out,&model))
+    push(&mut out,channels,array,b"r") && (direct || advance(&mut out,&model))
         && append(&mut out,b"k += 1;\n}\n")
 }
 

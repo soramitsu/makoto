@@ -1,0 +1,415 @@
+// Equality at fifteen. On eight vertices R, let H be the induced
+// triangle-free graph. Rows are M-neighborhoods of members of R.
+fn bit(i:usize)->usize {1usize << (i as u32)}
+fn size(m:usize)->usize {
+    let mut x=m;
+    let mut c=0usize;
+    while x!=0 {x=x&(x-1);c+=1;}
+    c
+}
+fn free(h:&[usize],s:usize)->bool {
+    for i in 0usize..8 {
+        if (s&bit(i))!=0 && (h[i]&s)!=0 {return false;}
+    }
+    true
+}
+fn pos(b:usize)->usize {
+    let mut t=b;let mut j=0usize;
+    if t>=65536 {t=t>>16u32;j=16;}
+    if t>=256 {t=t>>8u32;j+=8;}
+    if t>=16 {t=t>>4u32;j+=4;}
+    if t>=4 {t=t>>2u32;j+=2;}
+    if t>=2 {j+=1;}
+    j
+}
+
+fn has_cycle(h:&[usize],rows:&[usize])->bool {
+    for i in 0usize..8 {
+        for j in i+1..8 {
+            if (h[i]&bit(j))!=0 {
+                for k in 0usize..8 {
+                    if (rows[i]&rows[k])!=0 && (rows[j]&rows[k])!=0 {return true;}
+                }
+            }
+        }
+    }
+    false
+}
+fn possible(rows:&[usize],cost:&[usize],s:usize)->bool {
+    if s==0 {return true;}
+    let mut ok=0usize;
+    for i in 0usize..8 {
+        if cost[i]>0 && size(rows[i])<=5 {ok=ok|bit(i);}
+    }
+    if size(ok)<s {return false;}
+    let mut a=ok;
+    while a!=0 {
+        if size(a)==s {
+            let mut join=0usize;
+            for i in 0usize..8 {if (a&bit(i))!=0 {join=join|rows[i];}}
+            if size(join)<=5 {return true;}
+        }
+        a=(a-1)&ok;
+    }
+    false
+}
+// Hall tests on the cut from R to M. Remove one row and one column,
+// or two rows and two columns. ns holds the union of each row subset.
+fn single(ns:&[usize],sz:&[usize],r:usize)->usize {
+    let all=255^bit(r);
+    let mut a=all;let mut keep=255usize;
+    while a!=0 {
+        let n=ns[a];
+        if sz[n]<sz[a] {return 0;}
+        if sz[n]==sz[a] {keep=keep&(255^n);}
+        a=(a-1)&all;
+    }
+    keep
+}
+fn pairs(ns:&[usize],sz:&[usize],r:usize,t:usize,ok:&mut [usize])->usize {
+    let all=255^(bit(r)|bit(t));
+    let mut a=all;let mut keep=255usize;
+    for m in 0usize..8 {ok[m]=255^bit(m);}
+    while a!=0 {
+        let n=ns[a];
+        if sz[n]<sz[a] {for m in 0usize..8 {ok[m]=0;} return 0;}
+        if sz[n]==sz[a] {keep=keep&(255^n);}
+        if sz[n]==sz[a]+1 {
+            let mut b=n;
+            while b!=0 {let v=b&(b-1);let j=pos(v^b);b=v;ok[j]=ok[j]&(255^n);}
+        }
+        a=(a-1)&all;
+    }
+    let mut both=0usize;
+    for m in 0usize..8 {
+        ok[m]=if (keep&bit(m))==0 {0usize} else {ok[m]&keep};
+        both=both|ok[m];
+    }
+    both
+}
+fn independent(d:&[usize],s:usize,k:usize)->bool {
+    if k==0 {return true;}
+    let mut t=s;
+    while size(t)>=k {
+        let a=t^(t&(t-1)); t=t^a;
+        if independent(&d,t&(524287^d[pos(a)]),k-1) {return true;}
+    }
+    false
+}
+
+// Exact perfect matchings on F. Memo keys are the unpaired vertices.
+fn perfect(d:&[usize],mask:usize,memo:&mut [u8])->bool {
+    if mask==0 {return true;}
+    if memo[mask-1]!=0 {return memo[mask-1]==2;}
+    let t=mask&(mask-1);
+    let mut choices=d[pos(mask^t)]&t;
+    while choices!=0 {
+        let left=choices&(choices-1);
+        if perfect(&d,t^(choices^left),&mut memo) {memo[mask-1]=2;return true;}
+        choices=left;
+    }
+    memo[mask-1]=1;false
+}
+fn link(d:&mut [usize],i:usize,j:usize) {
+    d[i]=d[i]|bit(j);d[j]=d[j]|bit(i);
+}
+fn score(base:&[usize],marks:&[usize],s:usize,memo:&mut [u8],out:&mut [usize]) {
+    out[100+s]+=1;
+    let mut d=[0usize;19];let mut live=[0usize;19];
+    for i in 0usize..16 {
+        d[i]=base[i];
+        for k in 0usize..3 {if (marks[i]&bit(k))!=0 {link(&mut d,i,16+k);}}
+    }
+    for i in 16usize..19 {
+        for j in i+1..19 {link(&mut d,i,j);link(&mut live,i,j);}
+        if size(d[i])>11 {return;}
+    }
+    // F has no independent nine. Test an extra label with eight others.
+    for i in 16usize..19 {
+        if independent(&d,65535^(65535&d[i]),8) {return;}
+    }
+    out[110+s]+=1;
+    // There is an eight-edge matching, or this reduction fails.
+    assert perfect(&base,65535,&mut memo);
+    // Enumerate all ways to expose two vertices that can absorb C.
+    let mut slots=[0usize;121];let mut n=1usize;
+    for i in 0usize..16 {
+        for j in i+1..16 {
+            let q=bit(i)|bit(j);
+            if (marks[i]|marks[j])==7 && perfect(&base,65535^q,&mut memo) {
+                slots[n]=q;n+=1;
+                for k in 0usize..3 {
+                    if (marks[i]&bit(k))!=0 {link(&mut live,i,16+k);}
+                    if (marks[j]&bit(k))!=0 {link(&mut live,j,16+k);}
+                }
+            }
+        }
+    }
+    for i in 0usize..8 {
+        for j in i+1..16 {
+            if (base[i]&bit(j))==0 {continue;}
+            let edge=bit(i)|bit(j);
+            for z in 0usize..n {
+                let q=slots[z];
+                if (edge&q)==0 && perfect(&base,65535^(edge|q),&mut memo) {
+                    link(&mut live,i,j);break;
+                }
+            }
+        }
+    }
+    let mut missing=false;
+    for i in 0usize..19 {
+        for j in i+1..19 {
+            if (d[i]&bit(j))==0 || (live[i]&bit(j))!=0 {continue;}
+            if !missing {out[120+s]+=1;missing=true;}
+            let left=524287^(live[i]|live[j]|bit(i)|bit(j));
+            if independent(&live,left,6) {out[130+s]+=1;return;}
+        }
+    }
+}
+fn labels(base:&[usize],rows:&[usize],full:usize,singles:usize,s:usize,i:usize,
+          k:usize,a:&mut [usize],memo:&mut [u8],out:&mut [usize]) {
+    if i<8 {
+        if (full&bit(i))!=0 {
+            a[i+8]=7;
+            labels(&base,&rows,full,singles,s,i+1,k,&mut a,&mut memo,&mut out);
+        } else {
+            for x in 0usize..3 {
+                if x>k {break;}
+                a[i+8]=7^bit(x);
+                let next=if x==k {k+1} else {k};
+                labels(&base,&rows,full,singles,s,i+1,next,&mut a,&mut memo,&mut out);
+            }
+        }
+        return;
+    }
+    for r in 0usize..8 {
+        a[r]=0;
+        if (singles&bit(r))!=0 {
+            let mut mark=7usize;
+            for j in 0usize..8 {if (rows[r]&bit(j))!=0 {mark=mark&(7^a[8+j]);}}
+            if size(mark)!=1 {return;}
+            a[r]=mark;
+            for j in 0usize..r {if (base[r]&bit(j))!=0 && a[j]==mark {return;}}
+        }
+    }
+    score(&base,&a,s,&mut memo,&mut out);
+}
+fn finish(h:&[usize],rows:&[usize],full:usize,ok:usize,s:usize,out:&mut [usize]) {
+    let mut d=[0usize;16];
+    for r in 0usize..8 {
+        d[r]=h[r];
+        for j in 0usize..8 {if (rows[r]&bit(j))!=0 {link(&mut d,r,8+j);}}
+    }
+    let mut a=[0usize;16];let mut memo=[0u8;65535];
+    let mut sub=ok;
+    while true {
+        if size(sub)==s {labels(&d,&rows,full,sub,s,0,0,&mut a,&mut memo,&mut out);}
+        if sub==0 {break;}
+        sub=(sub-1)&ok;
+    }
+}
+fn screen(h:&[usize],rows:&[usize],cost:&[usize],s:usize,out:&mut [usize]) {
+    let mut ns=[0usize;256];let mut sz=[0usize;256];
+    for a in 1usize..256 {
+        let v=a&(a-1);sz[a]=sz[v]+1;ns[a]=ns[v]|rows[pos(v^a)];
+    }
+    let mut one=[0usize;8];let mut loose=[0usize;8];
+    let mut pm=false;let mut flexible=true;
+    for i in 0usize..8 {
+        one[i]=single(&ns,&sz,i);
+        if (one[i]&rows[i])!=0 {pm=true;}
+        loose[i]=rows[i]&(255^one[i]);
+        if one[i]!=255 {flexible=false;}
+    }
+    if pm {out[50+s]+=1;} else {out[140+s]+=1;return;}
+    if flexible {out[60+s]+=1;}
+    let mut dual=[0usize;8];let mut need=[0usize;128];let mut n=0usize;
+    let mut fix=[0usize;64];
+    for i in 0usize..8 {
+        for j in i+1..8 {
+            let edge=(h[i]&bit(j))!=0;
+            if !edge && loose[i]==0 && loose[j]==0 {continue;}
+            let mut ok=[0usize;8];
+            let both=pairs(&ns,&sz,i,j,&mut ok);
+            if edge {
+                need[n]=both;n+=1;
+                for k in 0usize..8 {dual[k]=dual[k]|ok[k];}
+            }
+            for k in 0usize..8 {
+                if (loose[i]&bit(k))!=0 {fix[i*8+k]=fix[i*8+k]|ok[k];}
+                if (loose[j]&bit(k))!=0 {fix[j*8+k]=fix[j*8+k]|ok[k];}
+            }
+        }
+    }
+    for i in 0usize..8 {
+        for j in 0usize..8 {
+            if (loose[i]&bit(j))!=0 {need[n]=fix[i*8+j];n+=1;}
+        }
+    }
+    for i in 0usize..8 {need[n]=dual[i];n+=1;}
+    let mut survives=false;
+    for f in 1usize..256 {
+        if sz[f]!=3 {continue;}
+        let mut c=0usize;let mut allowed=0usize;
+        for i in 0usize..8 {if (rows[i]&f)==0 && cost[i]>0 {c+=1;allowed=allowed|bit(i);}}
+        if c<s {continue;}
+        out[70+s]+=1;
+        let mut safe=true;
+        for i in 0usize..n {if (need[i]&f)==0 {safe=false;break;}}
+        if safe {continue;}
+        survives=true;out[80+s]+=1;finish(&h,&rows,f,allowed,s,&mut out);
+    }
+    if survives {out[90+s]+=1;}
+}
+fn check(h:&[usize],rows:&[usize],cost:&[usize],s:usize,out:&mut [usize]) {
+    out[10+s]+=1;
+    if !possible(&rows,&cost,s) {return;}
+    out[20+s]+=1;
+    if has_cycle(&h,&rows) {out[30+s]+=1;}
+    for mask in 1usize..256 {
+        if free(&h,mask) {
+            let mut seen=0usize;
+            for i in 0usize..8 {if (mask&bit(i))!=0 {seen=seen|rows[i];}}
+            if size(seen)<size(mask) {return;}
+        }
+    }
+    out[40+s]+=1;screen(&h,&rows,&cost,s,&mut out);
+}
+fn extend(h:&[usize],rows:&mut [usize],cost:&mut [usize],n:usize,loss:usize,
+          cells:usize,out:&mut [usize]) {
+    if loss>17 {return;}
+    if n==8 {
+        if loss>=12 {check(&h,&rows,&cost,loss-12,&mut out);}
+        return;
+    }
+    let mut forb=0usize;
+    let mut floor=0usize;
+    for i in 0usize..n {
+        if (h[n]&bit(i))!=0 {forb=forb|rows[i];}
+        if h[n]==h[i] && rows[i]>floor {floor=rows[i];}
+    }
+    let max=8-size(h[n]);
+    let free=255^forb;
+    let mut m=free;
+    while m>0 && m>=floor {
+        let l=size(m);
+        // Cells of interchangeable M vertices are contiguous. Within
+        // a cell each new row takes a prefix, with low bits first.
+        if l<=max && loss+max-l<=17 && (m&(255^((m*2)|cells)))==0 {
+            rows[n]=m;cost[n]=max-l;
+            let cuts=cells|((m*2)&(255^m));
+            extend(&h,&mut rows,&mut cost,n+1,loss+max-l,cuts,&mut out);
+        }
+        m=(m-1)&free;
+    }
+}
+fn complete(h:&[usize],e:usize,out:&mut [usize]) {
+    if e==0 {return;}
+    out[0]+=1;
+    let mut alpha=0usize;
+    for i in 1usize..256 {
+        if free(&h,i) && size(i)>alpha {alpha=size(i);}
+    }
+    if 8*alpha+e<47 {return;}
+    out[1]+=1;
+    let mut rows=[0usize;8];let mut cost=[0usize;8];
+    extend(&h,&mut rows,&mut cost,0,e,1,&mut out);
+}
+// Earlier rows partition future vertices by their previous adjacency
+// vectors. Within each cell place neighbors of the new vertex first.
+// At each step choose a vertex of maximum degree in the first cell.
+fn enumerate(h:&mut [usize],i:usize,e:usize,out:&mut [usize]) {
+    if i==8 {complete(&h,e,&mut out);return;}
+    let mut cap=8usize;
+    for j in 0usize..i {
+        if (h[i]&(bit(j)-1))==(h[j]&(bit(j)-1)) && size(h[j])<cap {cap=size(h[j]);}
+    }
+    for mask in 0usize..bit(7-i) {
+        let add=mask*bit(i+1);
+        let extra=size(mask);
+        if extra+size(h[i])>cap || e+extra>12 {continue;}
+        let mut ok=true;
+        for j in i+1..8 {
+            if (add&bit(j))==0 {continue;}
+            if (h[i]&h[j])!=0 || (j>i+1 && h[j]==h[j-1] && (add&bit(j-1))==0) {ok=false;break;}
+        }
+        if !ok {continue;}
+        h[i]=h[i]|add;
+        for j in i+1..8 {if (add&bit(j))!=0 {h[j]=h[j]|bit(i);}}
+        enumerate(&mut h,i+1,e+extra,&mut out);
+        for j in i+1..8 {if (add&bit(j))!=0 {h[j]=h[j]^bit(i);}}
+        h[i]=h[i]^add;
+    }
+}
+fn main()->u8 uses io {
+    let mut h=[0usize;8];let mut out=[0usize;256];
+    enumerate(&mut h,0,0,&mut out);
+    print_str("# H nonempty feasible");println();
+    print_uint(out[0] as u64);print_str(" ");print_uint(out[1] as u64);println();
+    print_str("# s lists possible cycle alpha perfect flexible triples slow graphs labels admissible missing open no_matching");println();
+    for i in 0usize..6 {
+        print_uint(i as u64);
+        for j in 1usize..15 {print_str(" ");print_uint(out[10*j+i] as u64);}
+        println();
+        assert out[40+i]==out[50+i] && out[140+i]==0;
+        assert out[120+i]==0 && out[130+i]==0;
+    }
+    0
+}
+
+// Compare all 64 single and 784 double deletions with a recursive
+// partition into edges, including Hall failures.
+fn compare(rows:&[usize],expected:bool) {
+    let mut d=[0usize;16];let mut memo=[0u8;65535];
+    let mut ns=[0usize;256];let mut sz=[0usize;256];
+    for a in 1usize..256 {
+        let v=a&(a-1);sz[a]=sz[v]+1;ns[a]=ns[v]|rows[pos(v^a)];
+    }
+    for i in 0usize..8 {
+        for j in 0usize..8 {if (rows[i]&bit(j))!=0 {link(&mut d,i,8+j);}}
+    }
+    assert perfect(&d,65535,&mut memo)==expected;
+    for i in 0usize..8 {
+        let one=single(&ns,&sz,i);
+        for k in 0usize..8 {
+            let left=65535^(bit(i)|bit(k+8));
+            assert ((one&bit(k))!=0)==perfect(&d,left,&mut memo);
+        }
+        for j in i+1..8 {
+            let mut ok=[0usize;8];
+            let both=pairs(&ns,&sz,i,j,&mut ok);
+            for k in 0usize..8 {
+                assert ((both&bit(k))!=0)==(ok[k]!=0);
+                for l in k+1..8 {
+                    let left=65535^(bit(i)|bit(j)|bit(k+8)|bit(l+8));
+                    assert ((ok[k]&bit(l))!=0)==perfect(&d,left,&mut memo);
+                    assert ((ok[k]&bit(l))!=0)==((ok[l]&bit(k))!=0);
+                }
+            }
+        }
+    }
+}
+#[test]
+fn matching_controls() {
+    let a=[1usize,2,4,8,16,32,64,128];
+    let b=[3usize,3,3,252,252,252,252,252];
+    let c=[7usize,26,56,73,41,200,161,254];
+    let e=[127usize,128,191,191,191,191,191,191];
+    compare(&a,true);compare(&b,false);compare(&c,true);compare(&e,true);
+    for i in 0usize..19 {assert pos(bit(i))==i;}
+}
+#[test]
+fn filtered_and_exhaustive() {
+    let h=[2usize,1,0,0,0,0,0,0];let r=[127usize,128,191,191,191,191,191,191];
+    let cost=[0usize,6,1,1,1,1,1,1];
+    let mut out=[0usize;256];
+    check(&h,&r,&cost,1,&mut out);
+    assert out[31]==1 && out[51]==1 && out[71]>0 && out[81]>0;
+    assert out[101]>out[111] && out[111]>0 && out[121]==0 && out[131]==0;
+    let zero=[0usize;8];
+    assert !has_cycle(&zero,&r) && !possible(&r,&cost,2);
+    let bad=[3usize,3,3,252,252,252,252,252];
+    screen(&zero,&bad,&zero,0,&mut out);
+    assert out[140]==1 && out[70]==0;
+}

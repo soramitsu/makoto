@@ -1,0 +1,345 @@
+// Exact evaluation of closed scalar terms and of integer quantifiers with
+// explicit bounds. Unknown expressions stay as they are.
+use np_goal::Goal;
+use np_goal::fail;
+use np_map::Table;
+use np_map::get;
+use np_map::new_table;
+use np_map::set;
+use np_num::int_value;
+use np_num::lit;
+use np_num::some;
+use np_term::F_DECIDE;
+use np_term::F_GET;
+use np_term::F_LEN;
+use np_term::F_TOBOOL;
+use np_term::NO_SLOT;
+use np_term::applies;
+use np_term::choice;
+use np_term::is_op;
+use np_term::is_var;
+use np_term::left;
+use np_term::operands;
+use np_term::right;
+use np_term::slot;
+use ob_term::ADD;
+use ob_term::AND;
+use ob_term::APP;
+use ob_term::BFALSE;
+use ob_term::BNOT;
+use ob_term::BOOL_C;
+use ob_term::BTRUE;
+use ob_term::CITE;
+use ob_term::DIV;
+use ob_term::EQ;
+use ob_term::FALSE;
+use ob_term::FORALL;
+use ob_term::GE;
+use ob_term::GT;
+use ob_term::IFF;
+use ob_term::IMP;
+use ob_term::INFIX;
+use ob_term::INT;
+use ob_term::INT_C;
+use ob_term::LE;
+use ob_term::LET;
+use ob_term::LIST;
+use ob_term::LT;
+use ob_term::MOD;
+use ob_term::MUL;
+use ob_term::NE;
+use ob_term::NEG;
+use ob_term::NOT;
+use ob_term::OR;
+use ob_term::PROP_C;
+use ob_term::SUB;
+use ob_term::TRUE;
+use ob_term::Terms;
+use ob_term::UNIT;
+use ob_term::UNIT_C;
+use ob_term::VAR;
+use ob_term::arg;
+use ob_term::count;
+use ob_term::kind;
+use ob_term::mk;
+use ob_term::push;
+
+const MAX_VISITS: usize = 131072;
+const MAX_DEPTH: usize = 192;
+const MAX_RANGE: u128 = 256;
+
+// A value has a kind and a number. Truth values are 0 and 1.
+const UNKNOWN: u64 = 0;
+const NUMBER: u64 = 1;
+const BOOLEAN: u64 = 2;
+const PROPOSITION: u64 = 3;
+const NOTHING: u64 = 4;
+// The work limit is reached.
+const SPENT: u64 = 5;
+#[derive(Copy)]
+struct Value { kind: u64, v: i128 }
+
+struct Evaluation {
+    left: usize,
+    // Identity to position in `values` plus one: a kind and two words.
+    bound: Table,
+    values: Vec<u64>,
+}
+
+fn unknown() -> Value { Value { kind: UNKNOWN, v: 0 } }
+fn truth(k: u64, v: bool) -> Value { Value { kind: k, v: if v { 1i128 } else { 0i128 } } }
+fn open(v: Value) -> bool { v.kind == UNKNOWN || v.kind == SPENT }
+
+fn has_type(v: Value, c: u64, t: &Terms) -> bool {
+    let k = kind(&t,c);
+    if v.kind == NUMBER { return k == INT_C; }
+    if v.kind == BOOLEAN { return k == BOOL_C; }
+    if v.kind == PROPOSITION { return k == PROP_C; }
+    v.kind == NOTHING && k == UNIT_C
+}
+
+fn binary(op: u64, x: Value, y: Value) -> Value {
+    if x.kind != y.kind { return unknown(); }
+    let a = x.v;
+    let b = y.v;
+    if x.kind == NUMBER {
+        if op <= MOD {
+            let mut r = np_num::none();
+            if op == ADD { r = np_num::add(a,b); }
+            else if op == SUB { r = np_num::sub(a,b); }
+            else if op == MUL { r = np_num::mul(a,b); }
+            else if b == 0 { r = some(if op == DIV { 0i128 } else { a }); }
+            else if op == DIV { r = np_num::div(a,b); }
+            else if a != np_num::MIN || b != -1 { r = some(np_num::rem(a,b)); }
+            if !r.good { return unknown(); }
+            return Value { kind: NUMBER, v: r.v };
+        }
+        if op == LT { return truth(PROPOSITION,a < b); }
+        if op == LE { return truth(PROPOSITION,a <= b); }
+        if op == GT { return truth(PROPOSITION,a > b); }
+        if op == GE { return truth(PROPOSITION,a >= b); }
+        if op == EQ { return truth(PROPOSITION,a == b); }
+        if op == NE { return truth(PROPOSITION,a != b); }
+        return unknown();
+    }
+    if x.kind == PROPOSITION {
+        if op == AND { return truth(PROPOSITION,a == 1 && b == 1); }
+        if op == OR { return truth(PROPOSITION,a == 1 || b == 1); }
+        if op == IMP { return truth(PROPOSITION,a == 0 || b == 1); }
+        if op == IFF { return truth(PROPOSITION,a == b); }
+        return unknown();
+    }
+    if op == EQ { return truth(PROPOSITION,a == b); }
+    if op == NE { return truth(PROPOSITION,a != b); }
+    unknown()
+}
+
+// The two implications that bound this variable, in either of the two forms
+// of the generator: `parts` receives the ends and the predicate.
+fn range_body(body: u64, id: u64, t: &Terms, parts: &mut [u64;3]) -> bool {
+    if !is_op(&t,body,IMP) { return false; }
+    let guard = left(&t,body);
+    let tail = right(&t,body);
+    let mut lower = guard;
+    let mut upper = 0u64;
+    let mut predicate = tail;
+    if is_op(&t,guard,AND) { lower = left(&t,guard); upper = right(&t,guard); }
+    else if is_op(&t,tail,IMP) { upper = left(&t,tail); predicate = right(&t,tail); }
+    else { return false; }
+    if !is_op(&t,lower,LE) || !is_op(&t,upper,LT) { return false; }
+    if !is_var(&t,right(&t,lower),id) || !is_var(&t,left(&t,upper),id) { return false; }
+    parts[0] = left(&t,lower);
+    parts[1] = right(&t,upper);
+    parts[2] = predicate;
+    true
+}
+
+fn bind(e: &mut Evaluation, id: u64, v: Value) uses alloc {
+    push(&mut e.values,v.kind);
+    push(&mut e.values,np_num::low(v.v));
+    push(&mut e.values,np_num::high(v.v));
+    set(&mut e.bound,id,(e.values.len()/3) as u64);
+}
+fn unbind(e: &mut Evaluation, id: u64) uses alloc {
+    set(&mut e.bound,id,0);
+    for i in 0usize..3 { let gone = np_map::pop(&mut e.values); }
+}
+
+// `forall lo <= i < hi` with at most MAX_RANGE values. Outside the range the
+// guard is false. Every instance must evaluate.
+fn quantified(e: &mut Evaluation, a: u64, depth: usize, t: &Terms) -> Value uses alloc {
+    let id = arg(&t,a,0);
+    if kind(&t,arg(&t,a,1)) != INT_C || get(&e.bound,id) != 0 { return unknown(); }
+    let mut parts = [0u64;3];
+    if !range_body(arg(&t,a,2),id,&t,&mut parts) { return unknown(); }
+    let lo = eval(&mut e,parts[0],depth,&t);
+    if lo.kind == SPENT { return lo; }
+    let hi = eval(&mut e,parts[1],depth,&t);
+    if hi.kind == SPENT { return hi; }
+    if lo.kind != NUMBER || hi.kind != NUMBER { return unknown(); }
+    if hi.v <= lo.v { return truth(PROPOSITION,true); }
+    if ((hi.v -% lo.v) as% u128) > MAX_RANGE { return unknown(); }
+    let mut i = lo.v;
+    while i < hi.v {
+        bind(&mut e,id,Value { kind: NUMBER, v: i });
+        let v = eval(&mut e,parts[2],depth,&t);
+        unbind(&mut e,id);
+        if v.kind == SPENT { return v; }
+        if v.kind != PROPOSITION { return unknown(); }
+        if v.v == 0 { return truth(PROPOSITION,false); }
+        i += 1;
+    }
+    truth(PROPOSITION,true)
+}
+
+fn lists(e: &mut Evaluation, op: u64, x: u64, y: u64, depth: usize, t: &Terms) -> Value uses alloc {
+    let c = arg(&t,x,0);
+    if c != arg(&t,y,0) || (op != EQ && op != NE) { return unknown(); }
+    let mut equal = count(&t,x) == count(&t,y);
+    if equal {
+        for i in 1usize..count(&t,x) {
+            let a = eval(&mut e,arg(&t,x,i),depth,&t);
+            if a.kind == SPENT { return a; }
+            let b = eval(&mut e,arg(&t,y,i),depth,&t);
+            if b.kind == SPENT { return b; }
+            if !has_type(a,c,&t) || !has_type(b,c,&t) { return unknown(); }
+            if a.v != b.v { equal = false; }
+        }
+    }
+    truth(PROPOSITION,equal == (op == EQ))
+}
+
+fn application(e: &mut Evaluation, a: u64, depth: usize, t: &Terms) -> Value uses alloc {
+    let f = applies(&t,a,1);
+    if f == F_DECIDE || f == F_TOBOOL {
+        let v = eval(&mut e,arg(&t,a,1),depth,&t);
+        if v.kind == SPENT { return v; }
+        if v.kind != PROPOSITION { return unknown(); }
+        return Value { kind: BOOLEAN, v: v.v };
+    }
+    if f == F_LEN && kind(&t,arg(&t,a,1)) == LIST { return Value { kind: NUMBER, v: (count(&t,arg(&t,a,1))-1) as i128 }; }
+    if applies(&t,a,2) != F_GET || kind(&t,arg(&t,a,1)) != LIST { return unknown(); }
+    let list = arg(&t,a,1);
+    let c = arg(&t,list,0);
+    let i = eval(&mut e,arg(&t,a,2),depth,&t);
+    if i.kind == SPENT { return i; }
+    if i.kind != NUMBER { return unknown(); }
+    let size = (count(&t,list)-1) as i128;
+    if i.v >= 0 && i.v < size {
+        let v = eval(&mut e,arg(&t,list,(i.v as usize)+1),depth,&t);
+        if v.kind == SPENT || has_type(v,c,&t) { return v; }
+        return unknown();
+    }
+    // The pinned prelude gives the default of the carrier outside the list.
+    if kind(&t,c) == INT_C { return Value { kind: NUMBER, v: 0 }; }
+    if kind(&t,c) == BOOL_C { return truth(BOOLEAN,false); }
+    if kind(&t,c) == UNIT_C { return truth(NOTHING,false); }
+    unknown()
+}
+
+fn eval(e: &mut Evaluation, a: u64, depth: usize, t: &Terms) -> Value uses alloc {
+    if e.left == 0 || depth > MAX_DEPTH { return Value { kind: SPENT, v: 0 }; }
+    e.left -= 1;
+    let child = depth+1;
+    let k = kind(&t,a);
+    if k == INT { let n = int_value(&t,a); return Value { kind: if n.good { NUMBER } else { UNKNOWN }, v: n.v }; }
+    if k == TRUE || k == FALSE { return truth(PROPOSITION,k == TRUE); }
+    if k == BTRUE || k == BFALSE { return truth(BOOLEAN,k == BTRUE); }
+    if k == UNIT { return truth(NOTHING,false); }
+    if k == VAR {
+        let b = get(&e.bound,arg(&t,a,0));
+        if b == 0 { return unknown(); }
+        let at = 3*((b-1) as usize);
+        return Value { kind: e.values[at], v: np_num::join(e.values[at+1],e.values[at+2]) };
+    }
+    if k == NEG || k == BNOT || k == NOT {
+        let v = eval(&mut e,arg(&t,a,0),child,&t);
+        if v.kind == SPENT { return v; }
+        if k == NEG {
+            if v.kind != NUMBER { return unknown(); }
+            let n = np_num::neg(v.v);
+            return Value { kind: if n.good { NUMBER } else { UNKNOWN }, v: n.v };
+        }
+        if v.kind != (if k == NOT { PROPOSITION } else { BOOLEAN }) { return unknown(); }
+        return truth(v.kind,v.v == 0);
+    }
+    if k == INFIX {
+        let op = arg(&t,a,0);
+        let x = left(&t,a);
+        let y = right(&t,a);
+        if kind(&t,x) == LIST && kind(&t,y) == LIST { return lists(&mut e,op,x,y,child,&t); }
+        let v = eval(&mut e,x,child,&t);
+        if open(v) { return v; }
+        // Here one operand decides the proposition.
+        if v.kind == PROPOSITION {
+            if v.v == 0 && op == AND { return v; }
+            if (v.v == 1 && op == OR) || (v.v == 0 && op == IMP) { return truth(PROPOSITION,true); }
+        }
+        let w = eval(&mut e,y,child,&t);
+        if open(w) { return w; }
+        return binary(op,v,w);
+    }
+    if k == APP { return application(&mut e,a,child,&t); }
+    let at = choice(k);
+    if at != NO_SLOT {
+        let c = eval(&mut e,arg(&t,a,at),child,&t);
+        if c.kind == SPENT { return c; }
+        if c.kind != PROPOSITION { return unknown(); }
+        let v = eval(&mut e,arg(&t,a,if c.v == 1 { at+1 } else { at+2 }),child,&t);
+        if k == CITE && !open(v) && !has_type(v,arg(&t,a,0),&t) { return unknown(); }
+        return v;
+    }
+    if k == LET {
+        let v = eval(&mut e,arg(&t,a,2),child,&t);
+        if open(v) { return v; }
+        let id = arg(&t,a,0);
+        if !has_type(v,arg(&t,a,1),&t) || get(&e.bound,id) != 0 { return unknown(); }
+        bind(&mut e,id,v);
+        let r = eval(&mut e,arg(&t,a,3),child,&t);
+        unbind(&mut e,id);
+        return r;
+    }
+    if k == FORALL { return quantified(&mut e,a,child,&t); }
+    unknown()
+}
+
+fn term_of(v: Value, t: &mut Terms) -> u64 uses alloc {
+    if v.kind == NUMBER { return lit(v.v,&mut t); }
+    if v.kind == BOOLEAN { return ob_term::leaf(if v.v == 1 { BTRUE } else { BFALSE },&mut t); }
+    if v.kind == PROPOSITION { return ob_term::leaf(if v.v == 1 { TRUE } else { FALSE },&mut t); }
+    ob_term::leaf(UNIT,&mut t)
+}
+
+// Evaluate a whole subterm first. If it is open, still reduce its closed
+// parts, without an assumption about the rest.
+fn rewrite(e: &mut Evaluation, a: u64, depth: usize, t: &mut Terms) -> u64 uses alloc {
+    let v = eval(&mut e,a,depth,&t);
+    if v.kind == SPENT { return 0; }
+    if v.kind != UNKNOWN { return term_of(v,&mut t); }
+    let k = kind(&t,a);
+    let mut xs = operands(&t,a);
+    let mut i = if k == APP { 1usize } else { 0usize };
+    if slot(k,xs.len(),i) == NO_SLOT { return a; }
+    while slot(k,xs.len(),i) != NO_SLOT {
+        let at = slot(k,xs.len(),i);
+        let x = rewrite(&mut e,xs[at],depth+1,&mut t);
+        if x == 0 { return 0; }
+        xs[at] = x;
+        i += 1;
+    }
+    mk(k,&xs,&mut t)
+}
+
+pub fn simplify(g: &mut Goal, t: &mut Terms) -> bool uses alloc {
+    let bound = new_table();
+    let mut e = Evaluation { left: MAX_VISITS, bound: bound, values: vec_new() };
+    let claim = rewrite(&mut e,g.claim,0,&mut t);
+    if claim == 0 { return fail(&mut g,b"native proof limit: closed expression evaluation",&mut t); }
+    g.claim = claim;
+    for i in 0usize..g.hyps.len() {
+        let x = rewrite(&mut e,g.hyps[i],0,&mut t);
+        if x == 0 { return fail(&mut g,b"native proof limit: closed expression evaluation",&mut t); }
+        g.hyps[i] = x;
+    }
+    true
+}

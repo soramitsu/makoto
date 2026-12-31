@@ -1,0 +1,32 @@
+// Keep the calls of specification functions as functions of their
+// arguments. Option matches are resolved before each call with known
+// arguments gets a variable for its result.
+use np_compute::Rules;
+use np_compute::compute;
+use np_goal::Goal;
+use np_goal::copy_goal;
+use np_goal::replace_goal;
+use ob_term::Terms;
+
+fn context(r: &Rules, g: &mut Goal, t: &mut Terms) -> bool uses alloc {
+    let mut why = 0u64;
+    let body = ob_unfold::unfold_head(&r.d,g.claim,&mut why,&mut t);
+    if why != 0 { if g.why == 0 { g.why = why; } return false; }
+    if body != 0 { g.claim = body; }
+    if !np_context::simplify(&mut g,&mut t) { return false; }
+    // The option rule takes at most 128 premises.
+    if g.hyps.len() > 128 { if !np_premises::focus(&mut g,&mut t) { return false; } }
+    if !np_options::simplify(&mut g,&mut t) { return false; }
+    compute(&r,&mut g,&mut t);
+    np_records::normalize(&mut g,&r.d,true,false,&mut t)
+}
+
+pub fn relational(r: &Rules, g: &mut Goal, t: &mut Terms) -> bool uses alloc {
+    let mut whole = copy_goal(&g);
+    if context(&r,&mut whole,&mut t) { replace_goal(&mut g,&whole); return true; }
+    if g.hyps.len() <= 24 { if g.why == 0 { g.why = whole.why; } return false; }
+    // Old premises may use up the limits of the pass without bearing on
+    // the claim.
+    if !np_premises::select(&mut g,24,24,&mut t) { return false; }
+    context(&r,&mut g,&mut t)
+}

@@ -31,10 +31,9 @@
 //   runtime              null, or {max_handles, task_stack_kib, workers} of
 //                        a 0.2 binary that needs the runtime
 //   components           {digest, id} by id: the measured runtime inputs
-//   examples             {callee, example, positive} in source order. callee
-//                        is an index into the functions of Core
 //
-// The canonical Core text is a separate input, because it can be large.
+// The canonical Core text is a separate input. It also has the entry point,
+// the functions and the examples that a certificate records.
 
 use cert_text::line;
 use cert_text::word;
@@ -48,17 +47,16 @@ use cert_value::next;
 // NAME KIND, where a kind is a list of letters: n null, s text, d digest,
 // f flag, i integer, t table, a list, w a list of texts without repetition in
 // ascending order.
-const FIELDS: [u8; 0] = b"capabilities t\ncomponents a\ncontracts a\ndependencies a\nexamples a\nfiles a\ninterfaces a\nkind s\nlanguage s\nname s\npolicy t\nproof_profile ns\nruntime nt\nsource_lock nt\ntraits ndt\ntree d\nunsealed a\nversion s";
-const CAPABILITIES: [u8; 0] = b"granted w\nreachable w\nused w";
-const DEPENDENCY: [u8; 0] = b"capabilities t\nmodules w\nname s\npolicy t\ntree d";
-const INTERFACE: [u8; 0] = b"digest d\nmodule s";
-const CONTRACT: [u8; 0] = b"function s\nsealed f";
-const FILE: [u8; 0] = b"digest d\npath s\nrole s";
-const COMPONENT: [u8; 0] = b"digest d\nid s";
-const EXAMPLE: [u8; 0] = b"callee i\nexample s\npositive f";
-const RUNTIME: [u8; 0] = b"max_handles i\ntask_stack_kib i\nworkers i";
-const LOCK: [u8; 0] = b"digest d\neditable f";
-const UNRESOLVED: [u8; 0] = b"unresolved s";
+const FIELDS: [u8; 191] = b"capabilities t\ncomponents a\ncontracts a\ndependencies a\nfiles a\ninterfaces a\nkind s\nlanguage s\nname s\npolicy t\nproof_profile ns\nruntime nt\nsource_lock nt\ntraits ndt\ntree d\nunsealed a\nversion s";
+const CAPABILITIES: [u8; 28] = b"granted w\nreachable w\nused w";
+const DEPENDENCY: [u8; 47] = b"capabilities t\nmodules w\nname s\npolicy t\ntree d";
+const INTERFACE: [u8; 17] = b"digest d\nmodule s";
+const CONTRACT: [u8; 19] = b"function s\nsealed f";
+const FILE: [u8; 22] = b"digest d\npath s\nrole s";
+const COMPONENT: [u8; 13] = b"digest d\nid s";
+const RUNTIME: [u8; 40] = b"max_handles i\ntask_stack_kib i\nworkers i";
+const LOCK: [u8; 19] = b"digest d\neditable f";
+const UNRESOLVED: [u8; 12] = b"unresolved s";
 
 fn ascending(k: &Doc, list: usize) -> bool {
     let mut n = first(&k,list);
@@ -87,7 +85,9 @@ fn fits(k: &Doc, n: usize, letter: u8) -> bool uses alloc {
 }
 
 fn say(problem: &mut Vec<u8>, place: &[u8], name: &[u8]) uses alloc {
-    if problem.len() == 0 { *problem = cert_text::fill(b"the package input is malformed at `{}{}`",&place,&name,b""); }
+    if problem.len() > 0 { return; }
+    let words = cert_text::fill(b"the package input is malformed at `{}{}`",&place,&name,b"");
+    cert_text::put(&mut problem,&words);
 }
 
 /// Whether a table has exactly the fields of a shape.
@@ -143,7 +143,6 @@ pub fn check(k: &Doc, p: usize, problem: &mut Vec<u8>) -> bool uses alloc {
     if !rows(&k,find(&k,p,b"contracts"),&CONTRACT,b"",b"contracts.",&mut problem) { return false; }
     if !rows(&k,find(&k,p,b"files"),&FILE,b"path",b"files.",&mut problem) { return false; }
     if !rows(&k,find(&k,p,b"components"),&COMPONENT,b"id",b"components.",&mut problem) { return false; }
-    if !rows(&k,find(&k,p,b"examples"),&EXAMPLE,b"",b"examples.",&mut problem) { return false; }
     let names = cert_value::children(&k,find(&k,p,b"unsealed"));
     for i in 0usize..names.len() { if kind(&k,names[i]) != cert_value::STRING { say(&mut problem,b"",b"unsealed"); return false; } }
     let runtime = find(&k,p,b"runtime");

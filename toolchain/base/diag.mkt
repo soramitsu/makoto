@@ -433,12 +433,23 @@ fn same_record(list: &Diagnostics, a: usize, b: usize) -> bool {
     true
 }
 
-fn merge(list: &Diagnostics, from: &[usize], to: &mut Vec<usize>, lo: usize, mid: usize, hi: usize) uses alloc {
+// The same with ties decided by the message when `messages` is set.
+fn order_of(list: &Diagnostics, a: usize, b: usize, messages: bool) -> usize {
+    let order = compare(&list, a, b);
+    if order != 1 || !messages { return order; }
+    let x = a * ITEM_CELLS + MESSAGE;
+    let y = b * ITEM_CELLS + MESSAGE;
+    compare_text(&list, list.items[x], list.items[x + 1], list.items[y], list.items[y + 1])
+}
+
+fn merge(list: &Diagnostics, messages: bool, from: &[usize], to: &mut Vec<usize>, lo: usize, mid: usize, hi: usize)
+    uses alloc
+{
     let mut a = lo;
     let mut b = mid;
     while a < mid || b < hi {
         let mut left = b >= hi;
-        if !left && a < mid { left = compare(&list, from[a], from[b]) != 2; }
+        if !left && a < mid { left = order_of(&list, from[a], from[b], messages) != 2; }
         if left {
             cell(&mut to, from[a]);
             a += 1;
@@ -465,6 +476,15 @@ fn adopt(list: &mut Diagnostics, from: &mut Diagnostics) uses alloc {
 // drop a record that repeats the one before it in full. The parser reports a
 // file this way, so that recovery order does not show.
 pub fn sort(list: &mut Diagnostics) uses alloc {
+    arrange(&mut list, false);
+}
+
+// The same with ties ordered by message, as the linter reports.
+pub fn sort_with_messages(list: &mut Diagnostics) uses alloc {
+    arrange(&mut list, true);
+}
+
+fn arrange(list: &mut Diagnostics, messages: bool) uses alloc {
     let total = count(&list);
     let mut order: Vec<usize> = vec_new();
     let mut i = 0usize;
@@ -479,7 +499,7 @@ pub fn sort(list: &mut Diagnostics) uses alloc {
         while lo < total {
             let mid = if total - lo > run { lo + run } else { total };
             let hi = if total - mid > run { mid + run } else { total };
-            merge(&list, &order, &mut next, lo, mid, hi);
+            merge(&list, messages, &order, &mut next, lo, mid, hi);
             lo = hi;
         }
         order = next;

@@ -1,6 +1,4 @@
-use super::pool::Distance;
 use super::*;
-use std::cmp::Ordering;
 use std::collections::BTreeSet;
 
 fn pow2(bits: usize) -> BigInt {
@@ -110,24 +108,6 @@ fn finite_products_exhaust_exactly_even_with_ties() {
 }
 
 #[test]
-fn pool_keeps_indices_even_when_features_collide() {
-    let big = pow2(2000);
-    let rows = vec![
-        vec![-&big],
-        vec![-&big],
-        vec![&big - 1u8],
-        vec![big.clone()],
-    ];
-    let run = minimize_pool(&rows, 10, None, None, |i| Ok(&big + [2, 0, 1, 3][i])).unwrap();
-    assert_eq!(run.stop, Stop::Exhausted);
-    assert_eq!(run.observations.len(), 4);
-    let indices: BTreeSet<_> = run.observations.iter().map(|o| o.index).collect();
-    assert_eq!(indices.len(), 4);
-    assert_eq!(run.observations[run.best].index, Some(1));
-    assert_eq!(run.observations[run.best].value, big);
-}
-
-#[test]
 fn invalid_domains_and_failed_measurements_abort() {
     assert!(minimize(&[], 2, None, None, |_| unreachable!()).is_err());
     assert!(minimize(&[(None, None)], 0, None, None, |_| unreachable!()).is_err());
@@ -139,7 +119,6 @@ fn invalid_domains_and_failed_measurements_abort() {
         |_| unreachable!()
     )
     .is_err());
-    assert!(minimize_pool(&[vec![], vec![2.into()]], 2, None, None, |_| unreachable!()).is_err());
     let err = minimize(&[(None, None)], 2, None, None, |_| Err("failed".into())).unwrap_err();
     assert_eq!(err, "failed");
 }
@@ -188,35 +167,6 @@ fn open_queries_can_leave_flat_coordinate_slices() {
     assert_eq!(winner.stop, Stop::Target);
     assert_eq!(&winner.observations[..3], run(3).observations);
     assert_eq!(winner.observations[winner.best].input, [1.into(), 1.into()]);
-}
-
-#[test]
-fn mixed_width_pool_compares_normalized_distances_exactly() {
-    let high = pow2(131072);
-    let rows = vec![
-        vec![0.into(), 0.into()],
-        vec![high.clone(), 0.into()],
-        vec![&high + 1u8, 0.into()],
-        vec![0.into(), 1.into()],
-    ];
-    let run = minimize_pool(&rows, 5, None, None, |_| Ok(0.into())).unwrap();
-    let indices: Vec<_> = run.observations.iter().map(|o| o.index.unwrap()).collect();
-    assert_eq!(indices, [0, 2, 3, 1]);
-    let tiny = Distance {
-        delta: 1.into(),
-        scale: u64::MAX,
-    };
-    let half = Distance {
-        delta: 1.into(),
-        scale: 1,
-    };
-    let wide = Distance {
-        delta: high,
-        scale: 131073,
-    };
-    assert_eq!(tiny.compare(&half), Ordering::Less);
-    assert_eq!(wide.compare(&half), Ordering::Equal);
-    assert_eq!(half.compare(&wide), Ordering::Equal);
 }
 
 type Seen = BTreeSet<Vec<BigInt>>;
@@ -566,22 +516,6 @@ fn guides_suggest_but_never_decide() {
         assert!(n <= 2 * alone + 8, "{n} and {alone}");
         assert!(guidance.unwrap().proposals <= n / 2 + 1);
     }
-}
-
-#[test]
-fn a_single_feature_guides_the_choice_of_candidates() {
-    let rows: Vec<Vec<BigInt>> = (0..3000u64)
-        .map(|i| vec![(BigInt::from(mix(i)) << 400) + i])
-        .collect();
-    let center = &rows[1234][0];
-    let mut seen = BTreeSet::new();
-    let run = minimize_pool(&rows, 12, Some(&BigInt::zero()), None, |i| {
-        assert!(seen.insert(i));
-        Ok((&rows[i][0] - center).abs())
-    })
-    .unwrap();
-    assert_eq!(run.stop, Stop::Target);
-    assert_eq!(run.observations[run.best].index, Some(1234));
 }
 
 #[test]

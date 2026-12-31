@@ -315,27 +315,160 @@ m_i64 HOST_REALPATH(m_slice path, m_bytes out) {
     return n;
 }
 
-m_i64 HOST_STAT(m_slice path, m_bool follow, m_bytes out) {
-    char name[4096];
-    int rc = tool_path(name, path);
-    if (rc) return rc;
+static m_i64 stat_words(const struct stat *st, m_bytes out) {
     if (out.len < 80) return -ENOBUFS;
-    struct stat st;
-    if (follow ? stat(name, &st) : lstat(name, &st)) return -errno;
 #if defined(__APPLE__)
-    struct timespec m = st.st_mtimespec, c = st.st_ctimespec;
+    struct timespec m = st->st_mtimespec, c = st->st_ctimespec;
 #else
-    struct timespec m = st.st_mtim, c = st.st_ctim;
+    struct timespec m = st->st_mtim, c = st->st_ctim;
 #endif
-    uint64_t words[10] = {st.st_mode, st.st_uid, st.st_gid, (uint64_t)st.st_dev, st.st_ino, st.st_nlink,
-        (uint64_t)st.st_size, (uint64_t)m.tv_sec, (uint64_t)m.tv_nsec, (uint64_t)c.tv_sec};
+    uint64_t words[10] = {st->st_mode, st->st_uid, st->st_gid, (uint64_t)st->st_dev, st->st_ino, st->st_nlink,
+        (uint64_t)st->st_size, (uint64_t)m.tv_sec, (uint64_t)m.tv_nsec, (uint64_t)c.tv_sec};
     for (int i = 0; i < 80; i++) out.data[i] = (m_u8)(words[i / 8] >> (i % 8 * 8));
     return 80;
 }
 
+m_i64 HOST_STAT(m_slice path, m_bool follow, m_bytes out) {
+    char name[4096];
+    struct stat st;
+    int rc = tool_path(name, path);
+    if (rc) return rc;
+    if (follow ? stat(name, &st) : lstat(name, &st)) return -errno;
+    return stat_words(&st, out);
+}
+
+// Give an open descriptor a handle, or close it.
+static m_i64 keep_descriptor(int i, int fd, int writes) {
+    FILE *file = fdopen(fd, writes ? "wb" : "rb");
+    if (!file) {
+        int error = errno;
+        close(fd);
+        slot_state[i] = SLOT_FREE;
+        return -error;
+    }
+    streams[i] = file;
+    stream_mode[i] = (m_u8)writes;
+    return publish_handle(i);
+}
+
+// The descriptor of a parent directory and one checked component.
+static int inside(m_i64 parent, m_slice text, char name[4096]) {
+    int i = handle_slot(parent);
+    if (!i || !streams[i]) return -EBADF;
+    int rc = tool_path(name, text);
+    if (rc) return rc;
+    if (!*name || strchr(name, '/') || !strcmp(name, ".") || !strcmp(name, "..")) return -EINVAL;
+    return fileno(streams[i]);
+}
+
+m_i64 HOST_FOLDER(m_i64 parent, m_slice path, m_bool create) {
+    char name[4096];
+    int flags = O_RDONLY | O_DIRECTORY | O_CLOEXEC, dir = AT_FDCWD;
+    if (parent == -1) {
+        int rc = tool_path(name, path);
+        if (rc) return rc;
+    } else {
+        if ((dir = inside(parent, path, name)) < 0) return dir;
+        flags |= O_NOFOLLOW;
+    }
+    int i = reserve_handle();
+    if (!i) return -EMFILE;
+    int fd = openat(dir, name, flags);
+    if (fd < 0 && errno == ENOENT && create && (!mkdirat(dir, name, 0777) || errno == EEXIST)) fd = openat(dir, name, flags);
+    if (fd >= 0) return keep_descriptor(i, fd, 0);
+    int error = errno;
+    slot_state[i] = SLOT_FREE;
+    return -error;
+}
+
+m_i64 HOST_OPEN_IN(m_i64 parent, m_slice text, m_u32 how, m_u32 mode) {
+    char name[4096];
+    int dir = inside(parent, text, name);
+    if (dir < 0) return dir;
+    if (how > 2) return -EINVAL;
+    int i = reserve_handle();
+    if (!i) return -EMFILE;
+    int flags = (how ? O_WRONLY : O_RDONLY) | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC | O_NOCTTY;
+    int fd = openat(dir, name, how == 1 ? flags | O_CREAT | O_EXCL : how ? flags | O_CREAT : flags, (mode_t)(mode & 0777));
+    // Of two programs that create a lock at once, macOS can refuse one.
+    if (fd < 0 && how == 2 && errno == ENOENT) fd = openat(dir, name, flags);
+    struct stat st;
+    int error = fd < 0 || fstat(fd, &st) ? errno : S_ISREG(st.st_mode) && (how != 2 || st.st_nlink == 1) ? 0 : EINVAL;
+    while (!error && how == 2 && flock(fd, LOCK_EX))
+        if (errno != EINTR) error = errno;
+    if (!error) return keep_descriptor(i, fd, how != 0);
+    if (fd >= 0) close(fd);
+    slot_state[i] = SLOT_FREE;
+    return -error;
+}
+
+m_i64 HOST_RENAME_IN(m_i64 parent, m_slice src, m_slice dst) {
+    char a[4096], b[4096];
+    int dir = inside(parent, src, a);
+    if (dir < 0 || (dir = inside(parent, dst, b)) < 0) return dir;
+    return renameat(dir, a, dir, b) ? -errno : 0;
+}
+
+m_i64 HOST_UNLINK_IN(m_i64 parent, m_slice text) {
+    char name[4096];
+    int dir = inside(parent, text, name);
+    return dir < 0 ? dir : unlinkat(dir, name, 0) ? -errno : 0;
+}
+
+m_i64 HOST_STAT_IN(m_i64 parent, m_slice text, m_bytes out) {
+    char name[4096];
+    struct stat st;
+    int dir = inside(parent, text, name);
+    if (dir < 0) return dir;
+    return fstatat(dir, name, &st, AT_SYMLINK_NOFOLLOW) ? -errno : stat_words(&st, out);
+}
+
+m_i64 HOST_MKDIR_IN(m_i64 parent, m_slice text, m_u32 mode) {
+    char name[4096];
+    int dir = inside(parent, text, name);
+    return dir < 0 ? dir : mkdirat(dir, name, (mode_t)(mode & 0777)) ? -errno : 0;
+}
+
+m_i64 HOST_RMDIR_IN(m_i64 parent, m_slice text) {
+    char name[4096];
+    int dir = inside(parent, text, name);
+    return dir < 0 ? dir : unlinkat(dir, name, AT_REMOVEDIR) ? -errno : 0;
+}
+
+m_i64 HOST_MOVE_IN(m_i64 from, m_slice src, m_i64 to, m_slice dst) {
+    char a[4096], b[4096];
+    int old = inside(from, src, a), new = inside(to, dst, b);
+    return old < 0 ? old : new < 0 ? new : renameat(old, a, new, b) ? -errno : 0;
+}
+
+m_i64 HOST_LINK_IN(m_i64 from, m_slice src, m_i64 to, m_slice dst) {
+    char a[4096], b[4096];
+    int old = inside(from, src, a), new = inside(to, dst, b);
+    return old < 0 ? old : new < 0 ? new : linkat(old, a, new, b, 0) ? -errno : 0;
+}
+
+static m_i64 hold_open(m_i64 h, int kind) {
+    int i = handle_slot(h);
+    if (!i || !streams[i]) return -EBADF;
+    while (flock(fileno(streams[i]), kind))
+        if (errno != EINTR) return -errno;
+    return 0;
+}
+
+m_i64 HOST_HOLD(m_i64 h, m_bool wait) { return hold_open(h, LOCK_EX | (wait ? 0 : LOCK_NB)); }
+
+m_i64 HOST_HOLD_SHARED(m_i64 h, m_bool wait) { return hold_open(h, LOCK_SH | (wait ? 0 : LOCK_NB)); }
+
 m_i64 HOST_CWD(m_bytes out) {
     char text[4096];
     return getcwd(text, sizeof text) ? tool_copy(out, text, strlen(text)) : -errno;
+}
+
+m_i64 HOST_ENV(m_slice name, m_bytes out) {
+    char key[4096];
+    int rc = tool_path(key, name);
+    const char *value = rc ? NULL : getenv(key);
+    return rc ? rc : value ? tool_copy(out, value, strlen(value)) : -ENOENT;
 }
 
 m_i64 HOST_PROCESS_ID(void) { return getpid(); }

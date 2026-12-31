@@ -1,0 +1,157 @@
+; Prefixes of the two vectors evolve together. A name row may point
+; at the sentinel declaration. Its target must already be in range.
+(def JgLinks (-> JwIndex JwMem BiI BiI Prop)
+  (fn idx JwIndex A JwMem n BiI r BiI (Pi i BiI
+    (-> (BiLt i n) (BiLt (idx (JwLink A i)) r)))))
+(def JgLayout (-> RwAddr JwIndex JwMem BiI BiI Prop)
+  (fn word RwAddr idx JwIndex A JwMem n BiI r BiI
+    (Pi g Prop (-> (-> (BiNat n) (BiNat r) (BiLt BiZ r)
+      (JwRange word idx n) (JwRange word idx r) (JgLinks idx A n r) g) g))))
+(def JgCarry (-> JwMem BiI JwMem BiI JwMem JwMem Prop)
+  (fn A JwMem n BiI D JwMem r BiI F JwMem G JwMem (And (JwKeep A n F) (JwKeep D r G))))
+(def JgTag (-> JwIndex JwMem MaTag)
+  (fn idx JwIndex D JwMem i BiI (idx (JwTag D i))))
+(def JgTags (-> JwIndex JwMem JwMem AjTag)
+  (fn idx JwIndex A JwMem D JwMem id MsWord (JgTag idx D (idx (JwLink A (idx id))))))
+(def JgTypes (-> MjMap JwMem MaTerms)
+  (fn map MjMap D JwMem i BiI (map (JwTy D i))))
+(def JgValues (-> MjMap JwMem MaTerms)
+  (fn map MjMap D JwMem i BiI (map (JwVal D i))))
+
+(thm JgSelf
+  (Pi A JwMem n BiI D JwMem r BiI (JgCarry A n D r A D))
+  (fn A JwMem n BiI D JwMem r BiI
+    (pair (JwKeep A n A) (JwKeep D r D)
+      (fn i BiI lt (BiLt i n) j BiI (RwId (A i j)))
+      (fn i BiI lt (BiLt i r) j BiI (RwId (D i j))))))
+(thm JgTrans
+  (Pi A JwMem n BiI B JwMem m BiI F JwMem
+    (-> (BiLe n m) (JwKeep A n B) (JwKeep B m F) (JwKeep A n F)))
+  (fn A JwMem n BiI B JwMem m BiI F JwMem
+      le (BiLe n m) first (JwKeep A n B) second (JwKeep B m F)
+      i BiI lt (BiLt i n) j BiI
+    (RwTrans (A i j) (B i j) (F i j) (first i lt j)
+      (second i (BiTrans (BiS i) n m lt le) j))))
+(thm JgChain
+  (Pi A JwMem n BiI D JwMem r BiI B JwMem m BiI E JwMem t BiI F JwMem G JwMem
+    (-> (BiLe n m) (BiLe r t) (JgCarry A n D r B E) (JgCarry B m E t F G) (JgCarry A n D r F G)))
+  (fn A JwMem n BiI D JwMem r BiI B JwMem m BiI E JwMem t BiI F JwMem G JwMem
+      le (BiLe n m) lt (BiLe r t) prev (JgCarry A n D r B E) tail (JgCarry B m E t F G)
+    (pair (JwKeep A n F) (JwKeep D r G)
+      (JgTrans A n B m F le (left (JwKeep A n B) (JwKeep D r E) prev)
+                             (left (JwKeep B m F) (JwKeep E t G) tail))
+      (JgTrans D r E t G lt (right (JwKeep A n B) (JwKeep D r E) prev)
+                             (right (JwKeep B m F) (JwKeep E t G) tail)))))
+(thm JgRetain
+  (Pi idx JwIndex A JwMem n BiI D JwMem r BiI F JwMem G JwMem id MsWord
+    (-> (JgLinks idx A n r) (JgCarry A n D r F G) (BiLt (idx id) n)
+        (BiEq (JgTags idx A D id) (JgTags idx F G id))))
+  (fn idx JwIndex A JwMem n BiI D JwMem r BiI F JwMem G JwMem id MsWord
+      links (JgLinks idx A n r) keep (JgCarry A n D r F G) live (BiLt (idx id) n)
+    (let i (idx id) (let j (idx (JwLink A i))
+      (JwKeepLink A n F i (left (JwKeep A n F) (JwKeep D r G) keep) live
+        (fn link MsWord (BiEq (JgTags idx A D id) (JgTag idx G (idx link))))
+        (JwKeepTag D r G j (right (JwKeep A n F) (JwKeep D r G) keep) (links i live)
+          (fn tag MsWord (BiEq (JgTag idx D j) (idx tag))) (BiRefl (JgTag idx D j))))))))
+
+(thm JgBound
+  (-> BiInj (Pi word RwAddr idx JwIndex A JwMem n BiI r BiI B JwMem
+    (-> (JgLinks idx A n r) (JwKeep A n B) (McWordEq (JwLink B n) (word r)) (JwFits word idx r)
+        (JgLinks idx B (BiS n) (BiS r)))))
+  (fn inj BiInj word RwAddr idx JwIndex A JwMem n BiI r BiI B JwMem
+      old (JgLinks idx A n r) keep (JwKeep A n B) new (McWordEq (JwLink B n) (word r))
+      fit (JwFits word idx r) i BiI live (BiLt i (BiS n))
+    (let valid (fn j BiI (BiLt (idx (JwLink B j)) (BiS r)))
+      (RwSplit i n (BiDown inj i n live) (valid i)
+        (fn eq (BiEq i n)
+          (BiSym i n eq valid
+            (new (fn link MsWord (-> (BiLt (idx link) (BiS r)) (valid n)))
+              (fn p (valid n) p)
+              (BiSym (idx (word r)) r fit (fn j BiI (BiLt j (BiS r))) (BiSelf (BiS r))))))
+        (fn lt (BiLt i n)
+          (JwKeepLink A n B i keep lt (fn link MsWord (BiLt (idx link) (BiS r)))
+            (BiNext (BiS (idx (JwLink A i))) r (old i lt))))))))
+
+; The shared projection MaDefine determines the tag and the two term
+; fields before the vector writes. The successful branch tests both
+; limits at the counts before the pushes.
+(def JgRoom (-> RwAddr JwIndex BiI Prop)
+  (fn word RwAddr idx JwIndex cap BiI
+    (And (JwWidth word idx cap) (And (JwFits word idx MaThree) (JwFits word idx MaFive)))))
+(def JgPush (-> RwAddr JwMem BiI JwMem BiI JwMem JwMem MaObserver)
+  (fn word RwAddr A JwMem n BiI D JwMem r BiI B JwMem E JwMem k BiI a MsWord x MsWord
+    (Pi p Prop (-> (Pi u JfAddr v JfAddr
+      (-> (JfStride u JwNameWidth) (JfStride v JwDeclWidth)
+          (JfAppend u v word A n D r k a x B E) p)) p))))
+; Each successful definition comes with the two contiguous word runs.
+; Both the growth and replay arguments use the row view derived here.
+(thm JgPushRows
+  (-> BiInj BiSep (Pi word RwAddr A JwMem n BiI D JwMem r BiI B JwMem E JwMem
+      k BiI a MsWord x MsWord
+    (-> (BiNat n) (BiNat r) (JgPush word A n D r B E k a x)
+        (JwAppend word A n D r k a x B E))))
+  (fn inj BiInj sep BiSep word RwAddr A JwMem n BiI D JwMem r BiI B JwMem E JwMem
+      k BiI a MsWord x MsWord nn (BiNat n) nr (BiNat r) push (JgPush word A n D r B E k a x)
+    (push (JwAppend word A n D r k a x B E)
+      (fn u JfAddr v JfAddr names (JfStride u JwNameWidth) decls (JfStride v JwDeclWidth)
+          run (JfAppend u v word A n D r k a x B E)
+        (JfRefine inj sep u v word A n D r k a x B E names decls nn nr run)))))
+(def JgWrite (-> RwAddr BiI JwMem BiI JwMem BiI JwMem JwMem Prop MsWord MsWord Prop)
+  (fn word RwAddr cap BiI A JwMem n BiI D JwMem r BiI B JwMem E JwMem flag Prop a MsWord x MsWord
+    (Pi g Prop (-> (Pi y MsWord v MsWord
+      (-> (JwNameGate cap n) (JwDeclGate cap r) (MjEmit a x y v)
+          (MaDefine flag y v (JgPush word A n D r B E)) g)) g))))
+(def JgStep (-> RwAddr JwIndex JwMem BiI JwMem BiI JwMem JwMem Prop)
+  (fn word RwAddr idx JwIndex A JwMem n BiI D JwMem r BiI B JwMem E JwMem
+    (Pi g Prop (-> (-> (JgCarry A n D r B E) (JgLayout word idx B (BiS n) (BiS r))
+      (Not (RwBefore word n (JwId word n r))) (Not (RwBefore word r (JwLink B n))) g) g))))
+(thm JgGrow
+  (-> BiInj BiSep (Pi word RwAddr idx JwIndex A JwMem n BiI D JwMem r BiI B JwMem E JwMem
+      k BiI a MsWord x MsWord
+    (-> (JgLayout word idx A n r) (JwFits word idx n) (JwFits word idx r)
+        (JwAppend word A n D r k a x B E) (JgStep word idx A n D r B E))))
+  (fn inj BiInj sep BiSep word RwAddr idx JwIndex A JwMem n BiI D JwMem r BiI B JwMem E JwMem
+      k BiI a MsWord x MsWord layout (JgLayout word idx A n r)
+      fnm (JwFits word idx n) fd (JwFits word idx r) push (JwAppend word A n D r k a x B E)
+      g Prop give (-> (JgCarry A n D r B E) (JgLayout word idx B (BiS n) (BiS r))
+          (Not (RwBefore word n (JwId word n r))) (Not (RwBefore word r (JwLink B n))) g)
+    (layout g (fn nn (BiNat n) nr (BiNat r) pos (BiLt BiZ r) names (JwRange word idx n)
+        decls (JwRange word idx r) links (JgLinks idx A n r)
+      (JwReadback inj sep word A n D r k a x B E nn nr push g
+        (fn oldA (JwKeep A n B) oldD (JwKeep D r E)
+          link (McWordEq (JwLink B n) (word r)) code (McWordEq (JwTag E r) (word k))
+          name (McWordEq (JwName E r) (word n)) ty (McWordEq (JwTy E r) a) val (McWordEq (JwVal E r) x)
+          (give (pair (JwKeep A n B) (JwKeep D r E) oldA oldD)
+            (fn p Prop out (-> (BiNat (BiS n)) (BiNat (BiS r)) (BiLt BiZ (BiS r))
+                  (JwRange word idx (BiS n)) (JwRange word idx (BiS r)) (JgLinks idx B (BiS n) (BiS r)) p)
+              (out (BiNext BiZ n nn) (BiNext BiZ r nr) (BiNext (BiS BiZ) r pos)
+                (JwExtend inj word idx n names fnm) (JwExtend inj word idx r decls fd)
+                (JgBound inj word idx A n r B links oldA link fd)))
+            (JwFresh inj sep word idx n nn names fnm)
+            (fn before (RwBefore word r (JwLink B n))
+              (JwFresh inj sep word idx r nr decls fd (link (RwBefore word r) before))))))))))
+(thm JgForward
+  (-> BiInj BiSep (Pi word RwAddr idx JwIndex A JwMem n BiI D JwMem r BiI B JwMem E JwMem
+      cap BiI flag Prop a MsWord x MsWord
+    (-> (JgRoom word idx cap) (JgLayout word idx A n r) (JgWrite word cap A n D r B E flag a x)
+        (JgStep word idx A n D r B E))))
+  (fn inj BiInj sep BiSep word RwAddr idx JwIndex A JwMem n BiI D JwMem r BiI B JwMem E JwMem
+      cap BiI flag Prop a MsWord x MsWord room (JgRoom word idx cap)
+      layout (JgLayout word idx A n r) write (JgWrite word cap A n D r B E flag a x)
+    (let width (left (JwWidth word idx cap) (And (JwFits word idx MaThree) (JwFits word idx MaFive)) room)
+    (let goal (JgStep word idx A n D r B E) (let put (JgPush word A n D r B E)
+      (layout goal (fn nn (BiNat n) nr (BiNat r) pos (BiLt BiZ r) names (JwRange word idx n)
+        decls (JwRange word idx r) links (JgLinks idx A n r)
+      (write goal (fn y MsWord v MsWord ng (JwNameGate cap n) dg (JwDeclGate cap r)
+                        emit (MjEmit a x y v) assign (MaDefine flag y v put)
+        (let fits (JwNameFit word idx cap n width ng)
+        (let fitd (JwDeclFit inj word idx cap r width dg)
+          (MaFields flag y v put assign goal
+            (fn seal (And flag (put MaFive y v))
+              (JgGrow inj sep word idx A n D r B E MaFive y v layout fits fitd
+                (JgPushRows inj sep word A n D r B E MaFive y v nn nr
+                  (right flag (put MaFive y v) seal))))
+            (fn def (And (Not flag) (put MaThree y v))
+              (JgGrow inj sep word idx A n D r B E MaThree y v layout fits fitd
+                (JgPushRows inj sep word A n D r B E MaThree y v nn nr
+                  (right (Not flag) (put MaThree y v) def))))))))))))))))

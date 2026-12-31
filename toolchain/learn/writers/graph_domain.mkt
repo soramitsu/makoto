@@ -1,0 +1,198 @@
+// Graph equivalence enumerates nonempty graphs, including disconnected
+// vertices, self loops, parallel edges and both orders of every edge pair.
+// Each feature column and each endpoint varies independently.
+const MAX_CASES: usize = 65536;
+
+// An absent step parameter contributes one choice, with no extra digit.
+pub fn block_count(nodes: usize, edges: usize, n: usize, m: usize,
+                   radix: usize, step_count: usize) -> Option<usize> {
+    if nodes == 0 || nodes > 8 || edges > 8 || n == 0 || n > 16 || m > 16
+        || radix == 0 || radix > 256 || step_count > MAX_CASES { return None; }
+    let mut size = if step_count == 0 { 1usize } else { step_count };
+    for i in 0usize..n*nodes+m*edges {
+        if size > MAX_CASES/radix { return None; }
+        size *= radix;
+    }
+    for i in 0usize..2*m {
+        if size > MAX_CASES/n { return None; }
+        size *= n;
+    }
+    Some(size)
+}
+
+fn distinct(values: &[u8]) -> bool {
+    let mut seen = [0u8;256];
+    for i in 0usize..values.len() {
+        let k = values[i] as usize;
+        if seen[k] != 0 { return false; }
+        seen[k] = 1;
+    }
+    true
+}
+
+// Count the whole domain before allocating a graph. The signature reader
+// checks that steps are present exactly when there is a count parameter.
+pub fn count(nodes: usize, edges: usize, max_nodes: usize, max_edges: usize,
+             values: &[u8], steps: &[u64]) -> Option<usize> uses alloc {
+    if max_nodes == 0 || max_nodes > 16 || max_edges > 16 || !distinct(&values) { return None; }
+    let mut total = 0usize;
+    for n in 1usize..max_nodes+1 {
+        for m in 0usize..max_edges+1 {
+            let size = block_count(nodes,edges,n,m,values.len(),steps.len())?;
+            if size > MAX_CASES-total { return None; }
+            total += size;
+        }
+    }
+    if steps.len() > 1 {
+        // Preserve the caller's rank order, including the full u64 range.
+        let mut copy: Vec<u64> = vec_new();
+        if !vec_try_reserve(&mut copy,steps.len()) { return None; }
+        for i in 0usize..steps.len() { vec_push(&mut copy,steps[i]); }
+        if std::statistics::distinct_u64(&mut copy) != steps.len() { return None; }
+    }
+    Some(total)
+}
+
+// The caller has removed the low step digit, if any. Consume the rest
+// in signature order, packing column digits directly into the vertex
+// and edge words used by hidden_graph/data.mkt. Root and label stay zero.
+pub fn graph(nodes: usize, edges: usize, n: usize, m: usize, values: &[u8],
+             rank: usize) -> Option<Vec<u64>> uses alloc {
+    let radix = values.len();
+    let size = block_count(nodes,edges,n,m,radix,0)?;
+    if rank >= size || !distinct(&values) { return None; }
+    let mut g: Vec<u64> = vec_new();
+    if !vec_try_reserve(&mut g,4+n+2*m) { return None; }
+    vec_push(&mut g,n as u64);
+    vec_push(&mut g,m as u64);
+    for i in 0usize..2+n+2*m { vec_push(&mut g,0u64); }
+    let mut r = rank;
+    for col in 0usize..nodes {
+        for i in 0usize..n {
+            g[4+i] |= (values[r%radix] as u64) << ((8*col) as u32);
+            r /= radix;
+        }
+    }
+    for col in 0usize..2 {
+        for i in 0usize..m {
+            g[4+n+2*i] |= ((r%n) as u64) << ((16*col) as u32);
+            r /= n;
+        }
+    }
+    for col in 0usize..edges {
+        for i in 0usize..m {
+            g[5+n+2*i] |= (values[r%radix] as u64) << ((8*col) as u32);
+            r /= radix;
+        }
+    }
+    if r != 0 { return None; }
+    Some(g)
+}
+
+// Build the Cartesian product by rows using literal packed endpoints.
+// Independently reconstruct the signature rank for each assignment.
+fn pairs() -> Option<()> uses alloc {
+    let values = [244u8,7];
+    let words = [0xf4f4u64,0xf407,0x07f4,0x0707];
+    let arcs = [0u64,1,65536,65537];
+    let mut seen = [0u8;1024];
+    for a in 0usize..4 {
+        for b in 0usize..4 {
+            let vertices = a%2+2*(b%2)+4*(a/2)+8*(b/2);
+            for x in 0usize..4 {
+                for y in 0usize..4 {
+                    let endpoints = x%2+2*(y%2)+4*(x/2)+8*(y/2);
+                    for f in 0usize..4 {
+                        let rank = vertices+16*endpoints+256*f;
+                        assert seen[rank] == 0;
+                        seen[rank] = 1;
+                        let g = graph(2,1,2,2,&values,rank)?;
+                        assert g.len() == 10 && g[0] == 2 && g[1] == 2 && g[2] == 0 && g[3] == 0;
+                        assert g[4] == words[a] && g[5] == words[b];
+                        assert g[6] == arcs[x] && g[8] == arcs[y];
+                        assert g[7] == values[f%2] as u64 && g[9] == values[f/2] as u64;
+                    }
+                }
+            }
+        }
+    }
+    for i in 0usize..seen.len() { assert seen[i] == 1; }
+    Some(())
+}
+
+#[test]
+fn ordered_edges_and_step_multiplicity() uses alloc {
+    let values = [244u8,7];
+    let steps = [17u64,0,u64::MAX];
+    assert block_count(2,1,2,2,2,0) == Some(1024usize);
+    assert block_count(2,1,2,2,2,3) == Some(3072usize);
+    // Single-vertex blocks have 4, 8 and 16 cases. With two vertices
+    // there are 16, 128 and 1024 cases, before the three step choices.
+    assert count(2,1,2,2,&values,&steps[0..0]) == Some(1196usize);
+    assert count(2,1,2,2,&values,&steps) == Some(3588usize);
+    assert steps[0] == 17 && steps[1] == 0 && steps[2] == u64::MAX;
+    assert pairs() == Some(());
+}
+
+fn extremes() -> Option<()> uses alloc {
+    let values = [255u8,0];
+    let steps = [0u64;1];
+    let g = graph(8,8,1,1,&values,0)?;
+    assert g.len() == 7 && g[4] == u64::MAX && g[5] == 0 && g[6] == u64::MAX;
+    let last = graph(8,8,1,1,&values,65535)?;
+    assert last[4] == 0 && last[5] == 0 && last[6] == 0;
+    let empty = graph(1,0,1,0,&values,0)?;
+    assert empty.len() == 5 && empty[4] == 255;
+    let mut all = [0u8;256];
+    for i in 0usize..256 { all[i] = i as u8; }
+    assert count(2,0,1,0,&all,&steps) == Some(65536usize);
+    assert count(8,8,1,1,&values,&steps) == None;
+    assert count(8,8,1,16,&values[0..1],&steps) == Some(17usize);
+    assert count(8,8,16,0,&values[0..1],&steps) == Some(16usize);
+    Some(())
+}
+
+#[test]
+fn all_channels_and_domain_boundaries() uses alloc {
+    assert extremes() == Some(());
+}
+
+#[test]
+fn full_step_domain_keeps_the_callers_order() uses alloc {
+    let single = [255u8;1];
+    let mut steps: Vec<u64> = vec_new();
+    assert vec_try_reserve(&mut steps,65537);
+    for i in 0usize..65536 { vec_push(&mut steps,u64::MAX-(i as u64)); }
+    assert count(1,0,1,0,&single,&steps) == Some(65536usize);
+    assert steps[0] == u64::MAX && steps[65535] == u64::MAX-65535;
+    vec_push(&mut steps,0u64);
+    assert count(1,0,1,0,&single,&steps) == None;
+    steps[65535] = u64::MAX;
+    assert count(1,0,1,0,&single,&steps[0..65536]) == None;
+}
+
+fn words(nodes: usize, edges: usize, n: usize, m: usize,
+         values: &[u8], rank: usize) -> Option<usize> uses alloc {
+    let g = graph(nodes,edges,n,m,&values,rank)?;
+    Some(g.len())
+}
+
+#[test]
+fn refuse_invalid_and_oversized_domains_before_execution() uses alloc {
+    let values = [1u8,2,1];
+    let steps = [u64::MAX,0,u64::MAX];
+    assert count(1,0,1,0,&values,&steps[0..1]) == None;
+    assert count(1,0,1,0,&values[0..2],&steps) == None;
+    assert count(1,0,1,0,&values[0..0],&steps[0..0]) == None;
+    assert count(1,0,0,0,&values[0..1],&steps[0..0]) == None;
+    assert count(1,0,17,0,&values[0..1],&steps[0..0]) == None;
+    assert count(1,0,1,17,&values[0..1],&steps[0..0]) == None;
+    assert block_count(0,0,1,0,1,0) == None && block_count(9,0,1,0,1,0) == None;
+    assert block_count(1,9,1,0,1,0) == None && block_count(1,0,1,0,257,0) == None;
+    assert block_count(1,0,1,0,1,usize::MAX) == None;
+    assert block_count(8,8,16,16,256,0) == None;
+    assert block_count(1,0,16,16,1,0) == None;
+    assert words(1,0,1,0,&values,0) == None;
+    assert words(2,1,2,2,&values[0..2],1024) == None;
+    assert words(1,0,usize::MAX,0,&values[0..1],0) == None;
+}

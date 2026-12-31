@@ -57,6 +57,14 @@ pub fn check(out: &mut Vec<u8>, fields: usize, links: usize, fallible: bool) -> 
 // The caller supplies the validated model and a closed dependency mask.
 pub fn traverse(out: &mut Vec<u8>, fields: usize, links: usize, fallible: bool,
                 model: &[u64], live: usize) -> bool uses alloc {
+    begin(&mut out,fields,links,fallible,&model,live,false)
+        && end(&mut out,links,fallible,live)
+}
+
+// Node readouts go between begin and end. At that point all links
+// are valid and the hidden bytes are ready, even for silent children.
+pub fn begin(out: &mut Vec<u8>, fields: usize, links: usize, fallible: bool,
+             model: &[u64], live: usize, reserved: bool) -> bool uses alloc {
     if fields == 0 || fields > 16 || links == 0 || links > 2 { return false; }
     if !append(&mut out,b"let stride = ") || !append_decimal(&mut out,(fields+links) as u64)
         || !append(&mut out,b"usize;\nlet rows = input.len() / stride;\n") { return false; }
@@ -66,6 +74,7 @@ pub fn traverse(out: &mut Vec<u8>, fields: usize, links: usize, fallible: bool,
     }
     if links == 2 && live != 0 && !append(&mut out,b"let mut saved: Vec<u64> = vec_new();\n") { return false; }
     if !append(&mut out,b"let mut i = 0usize;\nwhile i < rows\ninvariant i <= rows\n")
+        || (reserved && !append(&mut out,b"invariant size <= capacity(out)\n"))
         || (links == 2 && !append(&mut out,b"invariant top <= pending.len()\n"))
         || (links == 2 && live != 0 && !append(&mut out,b"invariant pending.len() == saved.len()\n"))
         || !append(&mut out,b"decreases rows - i {\nlet start = i * stride;\nlet first_link = start + ")
@@ -80,6 +89,10 @@ pub fn traverse(out: &mut Vec<u8>, fields: usize, links: usize, fallible: bool,
         }
     } else if !children(&mut out,live != 0,fallible) { return false; }
     if live != 0 && (!fold_math::states(&mut out,&model,live) || !pack(&mut out,live)) { return false; }
+    true
+}
+
+pub fn end(out: &mut Vec<u8>, links: usize, fallible: bool, live: usize) -> bool uses alloc {
     if links == 2 && !push(&mut out,live != 0,fallible) { return false; }
     append(&mut out,b"i += 1;\n}\n")
 }

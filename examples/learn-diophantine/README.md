@@ -2481,5 +2481,355 @@ also check the root ratio for 1,3,8,120 against the small-integer
 formula, reject a repeated member, and recover a withheld member
 of an earlier 20-pair control.
 
-A next experiment is to try the other ratios of the three roots,
-deduplicating against the full 934 and the earlier comparison set.
+## Trying the two remaining root ratios
+
+The [ratio study](src/ratios.mkt) revisits each of the 972 outside
+occurrences using the same ordered triple a,b,c and fourth x. Take
+the nonnegative square roots of 1+ax, 1+bx and 1+cx. For each
+of the root pairs ab, ac, bc, divide the larger by the smaller,
+recording a pole or equality as undefined. Keep the pair positions
+even if two ratios agree. Reconstruct the first minimum-height
+ratio in that order and compare it with the original selection.
+For example, with 1,3,8 and fourth 120 the roots are 11,19,31.
+The earlier selection was 19/11. This run tries 31/11 and 31/19.
+
+Before testing any remaining pair, build a single index with all
+2,857 older sextuples and the 934 additional sextuples from the
+[first ratio study](#using-root-ratios-as-parameters). The entries
+are reduced fractions. Index collisions are resolved by comparing
+the complete six-element sets under both global signs. The same
+comparison also removes repeats among the remaining ratios. This
+measures coverage relative to those local searches. The Piezas
+family is published and these searches do not establish priority.
+
+All 1,944 remaining root pairs were defined and produced valid
+sextuples. They represented 1,900 distinct sets, 29 already in
+the comparison index. That leaves **1,871 additional sextuples**.
+The first occurrences came from ab in 674 cases, ac in 732 and
+bc in 465. The index now holds 5,662 distinct sextuples.
+
+For each additional sextuple, check all 15 pairs independently
+of the formula. Then use the same [extension search](src/wedges.mkt)
+through reduced height 10¹⁰, repeating the overlapping range through
+10⁷ with the prime-only method for result numbers 1, 51, 101 and so
+on. The prime-only method shares exact arithmetic and strip traversal
+with the prime-power method.
+
+The bounded search visited 3,717,739 classes and made 1,695,427
+nonzero probes with no primitive survivor. The 38 overlapping checks
+also found no seventh entry. Across all three ratios this excludes
+seventh entries through height 10¹⁰ for 2,805 additional sextuples.
+That statement covers only these 934 and 1,871 sets and does not
+extend to all members of the Piezas family.
+
+### Ranking prospective seventh entries
+
+On every additional sextuple, apply the regular equations on all
+five-, four- and three-subsets, retaining every distinct nonzero
+proposal outside the sextuple. Attribute a proposal to the largest
+subset size that generated it. Each policy chooses three distinct
+proposals from the same shuffle, using initial seed 42. A query
+reveals the number of new compatible edges out of six. The exhaustive
+search supplies the labels separately. Feature work is uncharged.
+
+Makoto Learn receives the bit lengths of the numerator and denominator,
+the sign, the generating subset size and a count of passed square
+tests modulo 251. Its loss is the number of missing edges. For an
+anchor n/d and proposal r/s the modular test accepts when
+(ds+nr)ds is a square modulo 251, including zero. This condition
+is necessary but can overestimate the score. The other policies are
+shuffle, lowest height, largest generating subset and most modular
+passes. Break ties on the last two by lower height, then all remaining
+ties by shuffle. A score of 19 still misses two pairs.
+
+The exhaustive run tested 102,905 regular seventh proposals. Of
+these, 18,710 scored 15, 52,388 scored 18 and 31,807 scored 19.
+None scored 20 or 21. On the shared budget of 5,613 queries,
+height recovered the most 19-pair results. The widest-subset
+policy selected only proposals with zero new edges. A root of
+the regular sixth equation still has to pass the individual
+square tests.
+
+| Policy | Compatible new edges | Queries scoring 19 |
+| --- | ---: | ---: |
+| Makoto Learn | 11,864 | 1,472 |
+| Shuffle | 15,649 | 1,762 |
+| Height | 19,614 | 2,775 |
+| Widest subset | 0 | 0 |
+| Square modulo 251 | 18,412 | 2,701 |
+
+### Reproducing the remaining-ratio search
+
+Use the same `wedges-input.csv` and study binary as in
+[the preceding replay](#replay-and-independent-square-checks).
+In each `new` record the third field identifies the pair as
+1 for ab, 2 for ac or 3 for bc. The fourth field numbers the
+outside occurrence from one in file order. Fields six through
+eleven give the sextuple in Piezas formula order.
+
+```sh
+set -eu
+"$work/search" --ratios < "$dir/wedges-input.csv" > "$dir/ratios.txt"
+grep '^new,' "$dir/ratios.txt" | cut -d, -f6-11 | sed 's/^/+,/' > "$dir/ratio-sixes.csv"
+"$dir/six-check" < "$dir/ratio-sixes.csv" > "$dir/ratio-roots.csv"
+tail -1 "$dir/ratio-roots.csv"
+shasum -a 256 "$dir/ratios.txt" "$dir/ratio-roots.csv"
+```
+
+The report SHA-256 is
+`b85b350ca2fa91838ab9a1518b649ee76387c276e5d4d239f85300b757c03871`.
+The standalone integer checker recovered all 28,065 square roots in
+both ordinary and sanitized runs. The output SHA-256 is
+`8d09d3e4345ca9443c331870cb1bc51817af8df72a5383b03339b6736c688c87`.
+Require a successful checker exit and final `sixes=1871`. A separate
+comparison of the reconstructed 934 sextuples with the six fraction
+columns from the earlier report matched byte for byte in the
+original order. Tests cover a zero root, a tied minimum, a reversed
+and negated sextuple, two distinct sixths and a known 20-pair example.
+Truncation, a changed numerator, an unreduced value, a repeated
+occurrence and corrupted fan or quartic sextuples all returned
+status 1 with no output on stdout. An extra argument returned 2.
+
+## Exchanging members of 19-pair sets
+
+The [exchange study](src/exchange.mkt) starts from the 934 and
+1,871 additional Piezas sextuples above. Read their parameter rows
+in that order and reconstruct all 2,805 sextuples. Check nonzero
+distinct entries, all 15 pairs and uniqueness up to permutation
+and global sign. Take the 32 smallest reduced parameter heights
+with input order breaking ties. This favors small rational parameters
+and is a sample of the published family. The input digest binds the
+parameters and labels to the earlier reports.
+
+### Which single replacements can work
+
+Let S be a valid sextuple and c a proposed seventh entry giving
+19 pairs. Then c meets exactly four members A of S. Write u,v for
+the other two. Both failed pairs are incident to c.
+
+* Removing a member of A leaves two failed pairs, so the best possible
+  score after a replacement is still 19.
+* Removing u or v leaves one failed pair. To reach 20 the replacement
+  must meet all six retained entries, including five originals.
+* Replacing c instead reaches 20 or better whenever the new value
+  meets at least five originals. A perfect score requires replacing
+  c and meeting all six.
+
+Thus, for any new value outside the original seven, a single move can
+reach at least 20 **if and only if** it meets at least five members of
+S. Searching all six five-subsets of S suffices for every such c. Use
+[the prime-power method](src/powers.mkt) to exhaust those extensions
+through inclusive reduced height 10⁸. Record recovery of the deleted
+member separately and require it whenever it lies inside the box.
+
+### Linking proposals
+
+For each S generate the original regular fourth, fifth and sixth
+proposals on every applicable subset. Keep every 19-pair c as a
+starting point. Apply the regular equations again to every applicable
+subset of A together with c. For extra candidates, interpolate the
+product of the four linear factors for A at the triples (c,u,v),
+(c,u,0) and (c,v,0). For each three-subset of A, interpolate the
+corresponding cubic product at (c,u,v). Try all four relative signs
+in each case, using the [remaining root](src/triangles.mkt) when
+defined. Check each edge explicitly. Exclude zero, the original
+entries and proposals, and repeats within the current branch.
+Branches can overlap.
+
+For each S form one graph containing S and all original, direct
+and new proposals meeting at least three originals. For every triple
+of S search the common neighbors of the triple. An adjacent pair
+with two more common neighbors gives a seven-set with at least 20
+pairs. The last edge distinguishes 20 from 21. This test finds every
+such set in the graph that retains at least four originals. Indeed
+at most one original can be incident to the sole missing edge, so
+three fully compatible originals remain. A four-clique missing at
+most one edge always has an edge between two vertices adjacent
+to both others. With just three originals the search requires
+all three to meet every other member. It misses sets using fewer
+originals. Deduplicate seven-sets within each graph under permutation
+and simultaneous negation.
+
+### Exchange results
+
+The selected parameters ran from 25/16 through 69/38 in height
+order. Each original six produced 55 proposals, 17 scoring 19.
+Across **544 starting cases**, the bounded searches on 192
+five-subsets visited 302,416 classes and 185,376 nonzero probes
+with no primitive survivors. Subject to the direct search, this
+excludes a single replacement reaching 20 or 21 with reduced
+height at most 10⁸. The other six entries need no extra height
+restriction. The bound applies only to the selected starting cases.
+
+| New proposal source | Occurrences |
+| --- | ---: |
+| Regular sixth | 544 |
+| Regular fifth | 2,176 |
+| Regular fourth | 6,528 |
+| Four-anchor interpolation | 4,096 |
+| Three-anchor interpolation | 6,272 |
+
+Of 19,616 new proposal occurrences, 4,640 met none of S, 6,528 met
+two and 8,448 met three. None met four or more originals. The
+32 local graphs each had 199 vertices and 683 edges. The graph
+check found no 20- or 21-pair set. Its 1,920 triangle visits came
+entirely from the original sextuples. For each six, choosing any
+of its 20 triples leaves a triangle of common neighbors, counted
+once for each of the triangle's three edges.
+
+### Equal-query checks
+
+For each starting case and each choice of u or v to remove, the six
+retained entries already have 14 compatible pairs. A query scores one
+of the new proposals on its six remaining edges. Run the same five
+[ranking methods](#ranking-prospective-seventh-entries) with fresh
+initial seed 42 and three distinct proposals per method per pool.
+Width means the number of generating anchors. Assign the first source
+in the preceding table when methods overlap. Each policy saw only
+its queried scores. Features and the exhaustive label calculation
+are outside the query budget.
+
+| Policy | Compatible new edges | Queries scoring at least 18 |
+| --- | ---: | ---: |
+| Makoto Learn | 5,752 | 301 |
+| Shuffle | 7,885 | 391 |
+| Height | 8,616 | 0 |
+| Width | 8 | 2 |
+| Square modulo 251 | 8,071 | 163 |
+
+Across 3,264 queries per policy in 1,088 pools, shuffle recovered
+the most 18-pair cases. No policy reached 19 in this comparison.
+The two deletion directions share proposals, so these counts describe
+the fixed inputs and do not measure generalization.
+
+### Joining all signs across starting sets
+
+The [second run](exchange/union.patch) pools all original sextuples,
+their regular proposals and all 19,616 additional occurrences without
+a minimum edge requirement. It skips the direct pass, which supplied
+no candidate. Deduplicate by exact reduced magnitude and include both
+signs. This removes the local search's restrictions on retained
+originals, at the cost of a larger graph.
+
+The [signed graph search](src/pooled.mkt) visited 318,836,736 pair
+orbits, of which 56,612 passed the modular screen. The resulting
+graph had 35,712 signed vertices, 82,880 edges, 6,080 five-cliques
+and 64 six-cliques. No five-clique had two distinct common neighbors.
+Consequently **no seven-set in this pool scored 20 or 21**, even
+allowing any number of exchanges and mixing different starting sets.
+Larger parameter samples and candidates beyond this pool remain open.
+
+### Reproducing the exchange study
+
+Use the [same build](#reproduce) with `dir` pointing to a private
+directory containing the earlier wedge and ratio reports. Each
+`case` row gives selection rank, one-based index in the combined
+input, the parameter and the graph counts. A `set` row can be sent
+to [the separate integer checker](#replaying-integer-witnesses) by
+taking columns 4 through 12.
+
+```sh
+set -eu
+umask 077
+{
+    grep '^new,' "$dir/wedges.txt"
+    grep '^new,' "$dir/ratios.txt"
+} | cut -d, -f2-5 > "$dir/exchange-input.csv"
+shasum -a 256 "$dir/exchange-input.csv"
+"$work/search" --exchange < "$dir/exchange-input.csv" > "$dir/exchange.txt"
+shasum -a 256 "$dir/exchange.txt"
+```
+
+The recorded input SHA-256 is
+`eb7fdffbfb8fafbb8717013b2312e8514d596490463add104336d9451fc1ec4f`.
+On reference row 24 the graph check recovered exactly one 20-pair
+seven-set and none after deletion of its final member. The five-subset
+search restored that member at height 2,000,000 and rejected a changed
+numerator. A separate test checks the two failed pairs, candidate
+exclusions and edge labels against the reduced-fraction audit. Missing
+or extra rows, a repeated sextuple, an invalid family member, an
+unreduced parameter and incorrect pair or row IDs returned status 1
+without output on stdout. An extra command argument returned 2.
+
+The ordinary report SHA-256 is
+`4b9c76bccbcc6bb2b6f77e8ff34d228a945bbaac10d2d2d8b070d7bc7b5cf041`.
+The ordinary and sanitized study tests agreed byte for byte. The
+two full searches used ordinary builds.
+
+To repeat the unrestricted signed join, apply the alternate Makoto
+source to a temporary copy. The following commands use the checkout's
+`toolchain` directory or the earlier `selfhost` layout of the pinned
+bundle. Use the same input and seed in both builds.
+
+```sh
+set -eu
+umask 077
+tools=toolchain
+if test ! -d "$tools"; then tools=selfhost; fi
+export MAKOTO_SEED="${MAKOTO_SEED:-$PWD/target/$tools/makoto-seed}"
+tmp=$(mktemp -d)
+mkdir "$tmp/examples"
+cp -R "$tools" std "$tmp/"
+cp -R examples/learn-prizes examples/learn-diophantine "$tmp/examples/"
+(cd "$tmp" && patch -p0 < examples/learn-diophantine/exchange/union.patch)
+sh "$tmp/examples/learn-prizes/build.sh" diophantine "$tmp/union"
+"$tmp/union" --exchange < "$dir/exchange-input.csv" > "$dir/union.txt"
+cmp examples/learn-diophantine/exchange/union.txt "$dir/union.txt"
+```
+
+The [union report](exchange/union.txt) SHA-256 is
+`56b97d37d653ad512187ecb76c02544921f44596376c9f88a4142e83bdfba3c3`.
+One next test is to prioritize starting sextuples whose proposal
+graphs differ from the repeated 199-vertex, 683-edge pattern,
+then compare the resulting five-clique neighborhoods.
+
+## A signed graph on the complete local catalog
+
+The [catalog study](src/catalog.mkt) joins all 5,662 stored sextuples,
+including the 2,805 additions from root ratios. The earlier
+[exchange pool](#joining-all-signs-across-starting-sets) used proposals
+from 32 starting cases. This study takes every catalog member and
+its negative without adding the proposal families. The two studies use different candidate sets.
+
+Reconstruct the earlier 2,857 rows from the fourteen signed records
+of the five-clique search, 2,209 quartic records and 698 earlier
+examples, suppressing duplicate six-sets under permutation and
+simultaneous negation. Reconstruct the next two groups from the same
+[parameters](#exchanging-members-of-19-pair-sets) as the exchange
+study. Insert positive magnitudes in encounter order. Use an index
+on the sum of absolute numerator and denominator modulo 65,537.
+Check every equality in full, including collisions. The signed graph
+contains two vertices per magnitude. Build its edges once, then use
+induced subgraphs ending at the four successive boundaries. No
+value appearing only in a later group can participate in an earlier
+scan. The controls deliberately overlap the earlier inputs.
+
+For the [pooled graph](src/pooled.mkt), an edge at x,y means
+1+xy is a rational square. Screen the integer product test modulo
+16 primes. Every surviving pair gets the exact integer square test.
+Simultaneous negation lets one test represent both sign orientations.
+The 70,000-vertex limit and the sentinel in the sign convention
+cover even the undeduplicated bound 2(5,662·6+27·7) = 68,322.
+
+### Counting all candidates with at least 20 pairs
+
+A seven-set with one failed pair leaves a unique five-clique after
+deleting the failed endpoints. Both endpoints are common neighbors.
+For a seven-clique, require the two extra vertices to have greater
+indices than the five. A seven-set always contains an unpaired
+magnitude, so count just the orientation where the least unpaired
+magnitude has positive sign. The five- and six-clique columns
+include both signs. The 20 column identifies simultaneous negations.
+
+| Input through | Signed vertices | Fives | Sixes | 20 | 21 |
+|---|---:|---:|---:|---:|---:|
+| Earlier 2,857 | 34,242 | 34,280 | 5,714 | 3 | 0 |
+| First 934 additions | 45,450 | 45,488 | 7,582 | 3 | 0 |
+| Remaining 1,871 additions | 67,902 | 67,940 | 11,324 | 3 | 0 |
+| All 27 reference rows included | 68,190 | 68,420 | 11,412 | 27 | 0 |
+
+On the final graph the search visited 1,162,469,025 pair orbits,
+retained 129,609 through the modular filters and found 175,214
+signed edges. All 27 sets with score 20 matched the published
+references. Their presence in the last row is a positive control.
+The three earlier matches also occur among those references.

@@ -1,0 +1,159 @@
+// Compact declarations. Lookup uses the original word. Project the
+// installed range separately from the operands of add_name and read
+// its count update after both append and overwrite have been checked.
+mod prooflex;
+use prooflex::Scan;
+use prooflex::matches;
+use prooflex::skip;
+use prooflex::token;
+
+struct Sites { decl: usize, add: usize }
+fn locate(s: &[u8]) -> Option<Sites> {
+    let mut p = Scan { at: 0 };
+    let mut depth = 0usize;
+    let mut a = Sites { decl: 0, add: 0 };
+    while p.at < s.len() {
+        skip(&s,&mut p);
+        if p.at == s.len() { break; }
+        if depth == 0 && matches(&s,&mut p,b"fn declaration") {
+            if a.decl != 0 { return None; }
+            a.decl = p.at;
+        } else if depth == 0 && matches(&s,&mut p,b"fn add_name") {
+            if a.add != 0 { return None; }
+            a.add = p.at;
+        } else {
+            let i = token(&s,&mut p)?;
+            if s[i] == 123 { depth += 1; }
+            if s[i] == 125 {
+                if depth == 0 { return None; }
+                depth -= 1;
+            }
+        }
+    }
+    if depth != 0 || a.decl == 0 || a.add == 0 { return None; }
+    Some(a)
+}
+fn pick(s: &[u8], p: &mut Scan, x: &[u8], y: &[u8]) -> Option<bool> {
+    if matches(&s,&mut p,&x) { return Some(true); }
+    if matches(&s,&mut p,&y) { return Some(false); }
+    None
+}
+fn increment(s: &[u8], at: usize) -> Option<bool> {
+    let mut p = Scan { at: at };
+    if !matches(&s,&mut p,b"(p:&mut Reader,start:usize,end:usize,t:usize,theorem:bool)->Option<()> uses alloc{")
+        || !matches(&s,&mut p,b"if p.used>=200000{return None;}let i=4*p.used;let flag=if theorem{1usize}else{0usize};")
+        || !matches(&s,&mut p,b"if i==p.names.len(){if !vec_try_reserve(&mut p.names,4){return None;}")
+        || !matches(&s,&mut p,b"vec_push(&mut p.names,start);vec_push(&mut p.names,end);")
+        || !matches(&s,&mut p,b"vec_push(&mut p.names,t);vec_push(&mut p.names,flag);")
+        || !matches(&s,&mut p,b"}else{p.names[i]=start;p.names[i+1]=end;p.names[i+2]=t;p.names[i+3]=flag;}p.used+=") { return None; }
+    let next = pick(&s,&mut p,b"1",b"0")?;
+    if !matches(&s,&mut p,b";Some(())}") { return None; }
+    Some(next)
+}
+struct Call { mode: bool, depth: bool }
+fn call(s: &[u8], p: &mut Scan) -> Option<Call> {
+    if !matches(&s,&mut p,b"parse(&s,&mut p,&mut a,") { return None; }
+    let mode = pick(&s,&mut p,b"0,",b"1,")?;
+    let depth = pick(&s,&mut p,b"0)?;",b"1)?;")?;
+    Some(Call { mode: mode, depth: depth })
+}
+struct Decl {
+    defn: bool, seal: bool, open: bool, close: bool, lo: bool, hi: bool,
+    ty_mode: bool, ty_depth: bool, body_mode: bool, body_depth: bool, opaque: bool, next: bool,
+}
+fn read(s: &[u8]) -> Option<Decl> {
+    let sites = locate(&s)?;
+    let mut p = Scan { at: sites.decl };
+    let next = increment(&s,sites.add)?;
+    if !matches(&s,&mut p,b"(s:&[u8],p:&mut Reader,a:&mut Arena)->Option<()> uses alloc{if !accept(&s,&mut p,") { return None; }
+    let open = pick(&s,&mut p,b"40",b"41")?;
+    if !matches(&s,&mut p,b"){return None;}let pos=word(&s,&mut p)?;let sealed=same(&s[pos..p.cursor],") { return None; }
+    let seal = pick(&s,&mut p,b"b\"def\"",b"b\"thm\"")?;
+    if !matches(&s,&mut p,b");let check=same(&s[pos..p.cursor],b\"check\");")
+        || !matches(&s,&mut p,b"if !check&&!sealed&&!same(&s[pos..p.cursor],") { return None; }
+    let defn = pick(&s,&mut p,b"b\"def\"",b"b\"thm\"")?;
+    if !matches(&s,&mut p,b"){return None;}let start=word(&s,&mut p)?;let end=p.cursor;p.offset=start;p.limit=end;")
+        || !matches(&s,&mut p,b"if builtin(&s[start..end]){return None;}let id=lookup(&s,&p,&s[start..end]);")
+        || !matches(&s,&mut p,b"if(id!=p.used)!=check{return None;}let ty=") { return None; }
+    let ty = call(&s,&mut p)?;
+    if !matches(&s,&mut p,b"let tyty=synth(&mut a,ty,0)?;let level=sort_of(&mut a,tyty)?;")
+        || !matches(&s,&mut p,b"if(sealed||check)&&level!=0{return None;}let mut value=0usize;if check{")
+        || !matches(&s,&mut p,b"if p.names[4*id+3]!=1{return None;}value=p.names[4*id+2];")
+        || !matches(&s,&mut p,b"if tag(&a,value)!=SEALED{return None;}}else{let body=") { return None; }
+    let body = call(&s,&mut p)?;
+    if !matches(&s,&mut p,b"value=body;}if !accept(&s,&mut p,") { return None; }
+    let close = pick(&s,&mut p,b"40",b"41")?;
+    if !matches(&s,&mut p,b")||p.used!=p.globals{return None;}")
+        || !matches(&s,&mut p,b"if a.data[ty+4]!=0||a.data[value+4]!=0{return None;}check(&mut a,value,ty)?;")
+        || !matches(&s,&mut p,b"if check{p.checks+=1;return Some(());}if sealed{let opaque=fresh(&mut a,SEALED,ty)?;") { return None; }
+    let opaque = pick(&s,&mut p,b"value=opaque;",b"value=value;")?;
+    if !matches(&s,&mut p,b"p.proofs+=1;}add_name(&mut p,") { return None; }
+    let lo = pick(&s,&mut p,b"start,",b"end,")?;
+    let hi = pick(&s,&mut p,b"start,",b"end,")?;
+    if !matches(&s,&mut p,b"value,sealed)?;p.globals+=1;p.declarations+=1;Some(())}") { return None; }
+    Some(Decl { defn: defn, seal: seal, open: open, close: close, lo: lo, hi: hi,
+        ty_mode: ty.mode, ty_depth: ty.depth, body_mode: body.mode, body_depth: body.depth, opaque: opaque, next: next })
+}
+fn tag(defn: bool) uses io {
+    if defn { print_str(" MdName BnDef)\n"); } else { print_str(" MdName BnThm)\n"); }
+}
+fn delimiter(open: bool) uses io {
+    if open { print_str(" BiI BlOpen)\n"); } else { print_str(" BiI BlClose)\n"); }
+}
+fn endpoint(first: bool) uses io {
+    print_str(" (-> BiI BiI BiI) (fn start BiI end BiI ");
+    if first { print_str("start"); } else { print_str("end"); }
+    print_str("))\n");
+}
+fn offset(zero: bool) uses io {
+    if zero { print_str(" BiI BiZ)\n"); } else { print_str(" BiI (BiS BiZ))\n"); }
+}
+fn emit(c: &Decl) uses io {
+    print_str("(def PyDef"); tag(c.defn);
+    print_str("(def PySeal"); tag(c.seal);
+    print_str("(def PyOpen"); delimiter(c.open);
+    print_str("(def PyClose"); delimiter(c.close);
+    print_str("(def PyLo"); endpoint(c.lo);
+    print_str("(def PyHi"); endpoint(c.hi);
+    print_str("(def PyDepth"); offset(c.ty_depth);
+    print_str("(def PyMode"); offset(c.ty_mode);
+    print_str("(def PyBodyDepth"); offset(c.body_depth);
+    print_str("(def PyBodyMode"); offset(c.body_mode);
+    print_str("(def PyValue (-> MsWord MsWord MsWord) (fn body MsWord opaque MsWord ");
+    if c.opaque { print_str("opaque"); } else { print_str("body"); }
+    print_str("))\n(def PyNext (-> BiI BiI) (fn size BiI ");
+    if c.next { print_str("(BiS size)"); } else { print_str("size"); }
+    print_str("))\n");
+}
+fn main() -> u8 uses alloc, io {
+    let mut s: Vec<u8> = vec_new();
+    while true {
+        match read_byte() {
+            None => { break; },
+            Some(c) => {
+                if s.len() == 1048576 || !vec_try_reserve(&mut s,1) { return 1; }
+                vec_push(&mut s,c);
+            },
+        }
+    }
+    match read(&s) {
+        None => { 1 },
+        Some(c) => { emit(&c); 0 },
+    }
+}
+#[test]
+fn calls() {
+    let mut p = Scan { at: 0 };
+    let s = b"parse(&s,&mut p,&mut a,0,1)?; parse(&s,&mut p,&mut a,1,0)?;";
+    match call(&s,&mut p) {
+        Some(c) => { assert c.mode && !c.depth; },
+        None => { assert false; },
+    }
+    match call(&s,&mut p) {
+        Some(c) => { assert !c.mode && c.depth; },
+        None => { assert false; },
+    }
+    p.at = 0;
+    assert call(b"parse(&s,&mut p,&mut a,0,1);",&mut p) == None;
+    assert locate(b"fn declaration(){} fn add_name(){} fn declaration(){}") == None;
+}

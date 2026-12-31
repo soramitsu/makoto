@@ -40,13 +40,33 @@ trap 'rm -rf "$tmp"' EXIT
 trap 'exit 1' HUP INT TERM
 mkdir "$tmp/src"
 
-# The package resolver gives standard modules these names.
+# The package resolver gives standard modules these names. Only paths are
+# renamed: the text of a string literal and a comment stay as written.
+rename_std() {
+    LC_ALL=C awk '
+        !index($0, "std::") { print; next }
+        {
+            out = ""; quoted = 0; n = length($0); i = 1
+            while (i <= n) {
+                c = substr($0, i, 1)
+                if (quoted) {
+                    if (c == "\\") { out = out substr($0, i, 2); i += 2; continue }
+                    if (c == "\"") quoted = 0
+                } else if (c == "\"") quoted = 1
+                else if (c == "\047" && substr($0, i, 3) == "\047\"\047") { out = out substr($0, i, 3); i += 3; continue }
+                else if (substr($0, i, 2) == "//") { out = out substr($0, i); break }
+                else if (substr($0, i, 5) == "std::") { out = out "__std_"; i += 5; continue }
+                out = out c; i++
+            }
+            print out
+        }' "$1"
+}
 copy_module() {
     case "$2" in ''|main|*[!a-zA-Z_0-9]*) echo "build-tool.sh: bad module name $2" >&2; exit 2 ;; esac
     if [ ! -f "$1.mkt" ]; then echo "build-tool.sh: missing $1.mkt" >&2; exit 2; fi
     if [ -e "$tmp/src/$2.mkt" ]; then echo "build-tool.sh: two modules named $2" >&2; exit 2; fi
     for ext in .mkt .spec.mkt .proof.mkt; do
-        if [ -f "$1$ext" ]; then sed 's/std::/__std_/g' "$1$ext" > "$tmp/src/$2$ext"; fi
+        if [ -f "$1$ext" ]; then rename_std "$1$ext" > "$tmp/src/$2$ext"; fi
     done
     echo "mod $2;" >> "$tmp/src/main.mkt"
     names="$names $2"
@@ -59,7 +79,7 @@ if [ -n "$host" ]; then
     copy_module "$root/toolchain/host/host" host
 fi
 for path do copy_module "$path" "${path##*/}"; done
-sed 's/std::/__std_/g' "$main" >> "$tmp/src/main.mkt"
+rename_std "$main" >> "$tmp/src/main.mkt"
 # Every module name passed the check in copy_module.
 sh "$root/toolchain/input.sh" "$tmp/src" $names > "$tmp/in"
 "$compiler" < "$tmp/in" > "$tmp/program.c"

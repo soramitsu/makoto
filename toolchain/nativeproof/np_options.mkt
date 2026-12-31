@@ -1,0 +1,438 @@
+// Replace integer options by a tag and a payload. An arbitrary option gets a
+// fresh pair. Its payload has no meaning when the tag is false, and neither
+// equality nor a match uses it then.
+use np_goal::BIND;
+use np_goal::Goal;
+use np_goal::PLAIN;
+use np_goal::add_binder;
+use np_goal::fail;
+use np_map::Table;
+use np_map::get;
+use np_map::new_table;
+use np_map::set;
+use np_term::F_DECIDE;
+use np_term::F_ISSOME;
+use np_term::F_SOME;
+use np_term::F_TDIV;
+use np_term::F_TMOD;
+use np_term::F_TOBOOL;
+use np_term::NO_SLOT;
+use np_term::applies;
+use np_term::choice;
+use np_term::constant;
+use np_term::cover;
+use np_term::is_op;
+use np_term::is_var;
+use np_term::left;
+use np_term::operands;
+use np_term::right;
+use np_term::slot;
+use ob_term::AND;
+use ob_term::APP;
+use ob_term::BFALSE;
+use ob_term::BOOL_C;
+use ob_term::BTRUE;
+use ob_term::CDITE;
+use ob_term::DITE;
+use ob_term::EQ;
+use ob_term::EXISTS;
+use ob_term::FORALL;
+use ob_term::IFF;
+use ob_term::IMP;
+use ob_term::INFIX;
+use ob_term::INT;
+use ob_term::INT_C;
+use ob_term::ITE;
+use ob_term::LET;
+use ob_term::MATCH;
+use ob_term::MOD;
+use ob_term::NE;
+use ob_term::NEG;
+use ob_term::NONE;
+use ob_term::NOT;
+use ob_term::OPTION_C;
+use ob_term::OR;
+use ob_term::PROP_C;
+use ob_term::P_NONE;
+use ob_term::P_SOME;
+use ob_term::P_WILD;
+use ob_term::Terms;
+use ob_term::VAR;
+use ob_term::and;
+use ob_term::arg;
+use ob_term::eq;
+use ob_term::imp;
+use ob_term::kind;
+use ob_term::leaf;
+use ob_term::mk;
+use ob_term::mk3;
+use ob_term::not;
+use ob_term::push;
+use ob_term::var;
+
+const MAX_VISITS: usize = 65536;
+const MAX_DEPTH: usize = 128;
+const MAX_PAIRS: usize = 32;
+const MAX_PAYLOAD: usize = 32;
+const LIMIT: [u8; 41] = b"native proof limit: option simplification";
+
+struct Options {
+    // Identities in scope, and those of integers and of outer options.
+    active: Table,
+    integers: Table,
+    options: Table,
+    // Tags and payloads of the options that a premise determines and of the
+    // others.
+    known_tag: Table,
+    known_value: Table,
+    pair_tag: Table,
+    pair_value: Table,
+    pairs: usize,
+    replacements: Table,
+    // Identities of tag and payload in turn.
+    fresh: Vec<u64>,
+    left: usize,
+    budget: usize,
+    // The answer of `parts`.
+    tag: u64,
+    value: u64,
+    failed: bool,
+    why: u64,
+}
+
+fn stop(o: &mut Options, text: &[u8], t: &mut Terms) -> bool uses alloc {
+    if !o.failed { o.failed = true; o.why = ob_term::name(&text,&mut t); }
+    false
+}
+fn spend(o: &mut Options, n: usize, t: &mut Terms) -> bool uses alloc {
+    if o.left < n { return stop(&mut o,&LIMIT,&mut t); }
+    o.left -= n;
+    true
+}
+
+// (the tag is true) as a proposition.
+fn is_true(tag: u64, t: &mut Terms) -> u64 uses alloc {
+    if kind(&t,tag) == BFALSE { return ob_term::no(&mut t); }
+    if kind(&t,tag) == BTRUE { return ob_term::yes(&mut t); }
+    let one = leaf(BTRUE,&mut t);
+    eq(tag,one,&mut t)
+}
+
+fn equality(tag: u64, value: u64, other: u64, payload: u64, t: &mut Terms) -> u64 uses alloc {
+    let x = kind(&t,tag);
+    let y = kind(&t,other);
+    if x == BFALSE { let e = is_true(other,&mut t); return not(e,&mut t); }
+    if y == BFALSE { let e = is_true(tag,&mut t); return not(e,&mut t); }
+    let same = eq(value,payload,&mut t);
+    if x == BTRUE && y == BTRUE { return same; }
+    if x == BTRUE { let e = is_true(other,&mut t); return and(e,same,&mut t); }
+    if y == BTRUE { let e = is_true(tag,&mut t); return and(e,same,&mut t); }
+    let tags = eq(tag,other,&mut t);
+    let present = is_true(tag,&mut t);
+    let then = imp(present,same,&mut t);
+    and(tags,then,&mut t)
+}
+
+// Only small integer expressions over known variables are copied.
+fn integer(o: &mut Options, a: u64, t: &Terms) -> bool {
+    if o.budget == 0 { return false; }
+    o.budget -= 1;
+    let k = kind(&t,a);
+    if k == INT { return np_num::int_value(&t,a).good; }
+    if k == VAR { return get(&o.integers,arg(&t,a,0)) != 0; }
+    if k == NEG { return integer(&mut o,arg(&t,a,0),&t); }
+    let f = applies(&t,a,2);
+    if (k != INFIX || arg(&t,a,0) > MOD) && f != F_TDIV && f != F_TMOD { return false; }
+    let ok = integer(&mut o,left(&t,a),&t);
+    if !ok { return false; }
+    integer(&mut o,right(&t,a),&t)
+}
+
+fn literal(o: &mut Options, a: u64, t: &mut Terms) -> bool uses alloc {
+    if kind(&t,a) == NONE {
+        if kind(&t,arg(&t,a,0)) != INT_C { return false; }
+        o.tag = leaf(BFALSE,&mut t);
+        o.value = np_num::lit(0,&mut t);
+        return true;
+    }
+    if applies(&t,a,1) != F_SOME { return false; }
+    o.budget = MAX_PAYLOAD;
+    let x = arg(&t,a,1);
+    let ok = integer(&mut o,x,&t);
+    let used = MAX_PAYLOAD-o.budget;
+    if !spend(&mut o,used,&mut t) || !ok { return false; }
+    o.tag = leaf(BTRUE,&mut t);
+    o.value = x;
+    true
+}
+
+// The tag and the payload of an option in o.tag and o.value.
+fn parts(o: &mut Options, a: u64, t: &mut Terms) -> bool uses alloc {
+    if kind(&t,a) != VAR { return literal(&mut o,a,&mut t); }
+    let id = arg(&t,a,0);
+    if get(&o.options,id) == 0 { return false; }
+    if get(&o.known_tag,id) != 0 {
+        o.tag = get(&o.known_tag,id);
+        o.value = get(&o.known_value,id);
+        return true;
+    }
+    if get(&o.pair_tag,id) == 0 {
+        if o.pairs >= MAX_PAIRS { return stop(&mut o,&LIMIT,&mut t); }
+        o.pairs += 1;
+        let tag = ob_term::binder(b"present",&mut t);
+        let payload = ob_term::binder(b"payload",&mut t);
+        if get(&o.active,tag) != 0 || get(&o.active,payload) != 0 { return stop(&mut o,b"fresh option variable collides with an active binder",&mut t); }
+        set(&mut o.active,tag,1);
+        set(&mut o.active,payload,1);
+        set(&mut o.integers,payload,1);
+        push(&mut o.fresh,tag);
+        push(&mut o.fresh,payload);
+        let x = var(tag,&mut t);
+        let y = var(payload,&mut t);
+        set(&mut o.pair_tag,id,x);
+        set(&mut o.pair_value,id,y);
+    }
+    o.tag = get(&o.pair_tag,id);
+    o.value = get(&o.pair_value,id);
+    true
+}
+
+fn enter(o: &mut Options, id: u64, is_int: bool, t: &mut Terms) -> bool uses alloc {
+    if get(&o.active,id) != 0 { return stop(&mut o,b"option simplification encountered a colliding binder identity",&mut t); }
+    set(&mut o.active,id,1);
+    if is_int { set(&mut o.integers,id,1); }
+    true
+}
+fn leave(o: &mut Options, id: u64) uses alloc {
+    set(&mut o.active,id,0);
+    set(&mut o.integers,id,0);
+    set(&mut o.replacements,id,0);
+}
+
+// Rewrite an arm with the payload in place of its variable.
+fn branch(o: &mut Options, pattern: u64, body: u64, value: u64, prop: bool, depth: usize, t: &mut Terms) -> u64 uses alloc {
+    let b = np_term::pattern_binder(&t,pattern);
+    if b == 0 { return rewrite(&mut o,body,prop,depth,&mut t); }
+    if !enter(&mut o,b,true,&mut t) { return 0; }
+    set(&mut o.replacements,b,value);
+    let x = rewrite(&mut o,body,prop,depth,&mut t);
+    leave(&mut o,b);
+    x
+}
+
+// The condition (o = some x) of a quantified payload x. The option is read
+// before x is in scope, so it cannot depend on x.
+fn payload_guard(o: &mut Options, premise: u64, b: u64, depth: usize, t: &mut Terms) -> bool uses alloc {
+    if !is_op(&t,premise,EQ) { return false; }
+    let x = left(&t,premise);
+    let y = right(&t,premise);
+    let mut subject = 0u64;
+    if applies(&t,y,1) == F_SOME && is_var(&t,arg(&t,y,1),b) { subject = x; }
+    else if applies(&t,x,1) == F_SOME && is_var(&t,arg(&t,x,1),b) { subject = y; }
+    else { return false; }
+    if !parts(&mut o,subject,&mut t) { return false; }
+    let tag = o.tag;
+    let before = o.value;
+    let value = rewrite(&mut o,before,false,depth+1,&mut t);
+    if value == 0 { return false; }
+    o.tag = tag;
+    o.value = value;
+    true
+}
+
+fn quantified_payload(o: &mut Options, a: u64, depth: usize, t: &mut Terms) -> u64 uses alloc {
+    let mut xs = operands(&t,a);
+    let b = xs[0];
+    let premise = left(&t,xs[2]);
+    let consequence = right(&t,xs[2]);
+    if get(&o.active,b) != 0 { let no = stop(&mut o,b"quantified option payload collides with an active binder",&mut t); return 0; }
+    let known = payload_guard(&mut o,premise,b,depth,&mut t);
+    if o.failed { return 0; }
+    let tag = o.tag;
+    let value = o.value;
+    if known && kind(&t,tag) == BFALSE { return ob_term::yes(&mut t); }
+    if !enter(&mut o,b,true,&mut t) { return 0; }
+    if known { set(&mut o.replacements,b,value); }
+    let x = rewrite(&mut o,if known { consequence } else { xs[2] },true,depth+1,&mut t);
+    leave(&mut o,b);
+    if x == 0 { return 0; }
+    if known {
+        if kind(&t,tag) == BTRUE { return x; }
+        let present = is_true(tag,&mut t);
+        return imp(present,x,&mut t);
+    }
+    xs[2] = x;
+    mk(FORALL,&xs,&mut t)
+}
+
+fn cases(o: &mut Options, a: u64, prop: bool, depth: usize, t: &mut Terms) -> u64 uses alloc {
+    let mut xs = operands(&t,a);
+    let next = depth+1;
+    let s = rewrite(&mut o,xs[0],false,next,&mut t);
+    if s == 0 { return 0; }
+    xs[0] = s;
+    let known = parts(&mut o,s,&mut t);
+    if o.failed { return 0; }
+    // The operands of the two patterns. A final wildcard is the complement
+    // of the first constructor.
+    let mut yes = 0usize;
+    let mut no = 0usize;
+    if xs.len() == 5 {
+        let x = kind(&t,xs[1]);
+        let y = kind(&t,xs[3]);
+        if x == P_SOME && (y == P_NONE || y == P_WILD) { yes = 1; no = 3; }
+        else if x == P_NONE && (y == P_SOME || y == P_WILD) { yes = 3; no = 1; }
+    }
+    if known && yes != 0 {
+        let tag = o.tag;
+        let value = o.value;
+        if kind(&t,tag) == BTRUE { return branch(&mut o,xs[yes],xs[yes+1],value,prop,next,&mut t); }
+        if kind(&t,tag) == BFALSE { return branch(&mut o,xs[no],xs[no+1],value,prop,next,&mut t); }
+        let x = branch(&mut o,xs[yes],xs[yes+1],value,prop,next,&mut t);
+        if x == 0 { return 0; }
+        let y = branch(&mut o,xs[no],xs[no+1],value,prop,next,&mut t);
+        if y == 0 { return 0; }
+        let present = is_true(tag,&mut t);
+        if !prop { return mk3(ITE,present,x,y,&mut t); }
+        let first = imp(present,x,&mut t);
+        let absent = not(present,&mut t);
+        let second = imp(absent,y,&mut t);
+        return and(first,second,&mut t);
+    }
+    let mut i = 1usize;
+    while i+1 < xs.len() {
+        let b = np_term::pattern_binder(&t,xs[i]);
+        if b != 0 { if !enter(&mut o,b,false,&mut t) { return 0; } }
+        let x = rewrite(&mut o,xs[i+1],prop,next,&mut t);
+        if x == 0 { return 0; }
+        if b != 0 { leave(&mut o,b); }
+        xs[i+1] = x;
+        i += 2;
+    }
+    mk(MATCH,&xs,&mut t)
+}
+
+fn rewrite(o: &mut Options, a: u64, prop: bool, depth: usize, t: &mut Terms) -> u64 uses alloc {
+    if depth > MAX_DEPTH { let no = stop(&mut o,&LIMIT,&mut t); return 0; }
+    if !spend(&mut o,1,&mut t) { return 0; }
+    let next = depth+1;
+    let k = kind(&t,a);
+    if k == VAR {
+        let v = get(&o.replacements,arg(&t,a,0));
+        if v == 0 { return a; }
+        if !spend(&mut o,MAX_PAYLOAD,&mut t) { return 0; }
+        return v;
+    }
+    if k == MATCH { return cases(&mut o,a,prop,depth,&mut t); }
+    if k == FORALL && kind(&t,arg(&t,a,1)) == INT_C && is_op(&t,arg(&t,a,2),IMP) { return quantified_payload(&mut o,a,depth,&mut t); }
+    let mut xs = operands(&t,a);
+    if slot(k,xs.len(),0) == NO_SLOT { return a; }
+    let op = if k == INFIX { xs[0] } else { 0u64 };
+    let f = if k == APP { constant(&t,xs[0]) } else { 0u64 };
+    let mut test = choice(k);
+    if k == DITE { test = 1; }
+    if k == CDITE { test = 2; }
+    // One binder covers the last one or two subterms.
+    let mut inside = 0u64;
+    let mut i = 0usize;
+    while slot(k,xs.len(),i) != NO_SLOT {
+        let at = slot(k,xs.len(),i);
+        let b = cover(&t,a,at);
+        if b != 0 && inside == 0 {
+            let is_int = (k == FORALL || k == EXISTS || k == LET) && kind(&t,xs[1]) == INT_C;
+            if !enter(&mut o,b,is_int,&mut t) { return 0; }
+            inside = b;
+        }
+        let mut logical = false;
+        if k == INFIX { logical = op == AND || op == OR || op == IMP || op == IFF; }
+        else if k == NOT || k == FORALL || k == EXISTS { logical = true; }
+        else if k == APP { logical = i > 0 && (f == F_DECIDE || f == F_TOBOOL); }
+        else if k == LET { logical = if at == 3 { prop } else { kind(&t,xs[1]) == PROP_C }; }
+        else if test != NO_SLOT { logical = at == test || prop; }
+        let x = rewrite(&mut o,xs[at],logical,next,&mut t);
+        if x == 0 { return 0; }
+        xs[at] = x;
+        i += 1;
+    }
+    if inside != 0 { leave(&mut o,inside); }
+    if k == INFIX && (op == EQ || op == NE) {
+        let first = parts(&mut o,xs[1],&mut t);
+        let tag = o.tag;
+        let value = o.value;
+        if o.failed { return 0; }
+        let second = parts(&mut o,xs[2],&mut t);
+        if o.failed { return 0; }
+        if first && second {
+            let other = o.tag;
+            let payload = o.value;
+            let e = equality(tag,value,other,payload,&mut t);
+            return if op == EQ { e } else { not(e,&mut t) };
+        }
+    }
+    if f == F_ISSOME && xs.len() == 2 {
+        let known = parts(&mut o,xs[1],&mut t);
+        if o.failed { return 0; }
+        if known { return o.tag; }
+    }
+    mk(k,&xs,&mut t)
+}
+
+// The outer option that a premise makes equal to a literal, or zero.
+fn fact(o: &mut Options, a: u64, t: &mut Terms) -> u64 uses alloc {
+    if !is_op(&t,a,EQ) { return 0; }
+    for i in 0usize..2 {
+        let x = if i == 0 { left(&t,a) } else { right(&t,a) };
+        let y = if i == 0 { right(&t,a) } else { left(&t,a) };
+        if kind(&t,x) != VAR { continue; }
+        let id = arg(&t,x,0);
+        if get(&o.options,id) == 0 { continue; }
+        if literal(&mut o,y,&mut t) { return id; }
+        if o.failed { return 0; }
+    }
+    0
+}
+
+fn refuse(g: &mut Goal, o: &Options) -> bool { if g.why == 0 { g.why = o.why; } false }
+
+pub fn simplify(g: &mut Goal, t: &mut Terms) -> bool uses alloc {
+    if g.binders.len()/BIND > 4096 || g.hyps.len() > 128 { return fail(&mut g,&LIMIT,&mut t); }
+    let a = new_table();
+    let b = new_table();
+    let c = new_table();
+    let d = new_table();
+    let e = new_table();
+    let f = new_table();
+    let h = new_table();
+    let r = new_table();
+    let mut o = Options { active: a, integers: b, options: c, known_tag: d, known_value: e, pair_tag: f, pair_value: h, pairs: 0, replacements: r, fresh: vec_new(), left: MAX_VISITS, budget: 0, tag: 0, value: 0, failed: false, why: 0 };
+    for i in 0usize..g.binders.len()/BIND {
+        let id = g.binders[BIND*i];
+        let of = g.binders[BIND*i+1];
+        let is_int = kind(&t,of) == INT_C;
+        if !enter(&mut o,id,is_int,&mut t) { return refuse(&mut g,&o); }
+        if kind(&t,of) == OPTION_C { if kind(&t,arg(&t,of,0)) == INT_C { set(&mut o.options,id,1); } }
+    }
+    for i in 0usize..g.hyps.len() {
+        let id = fact(&mut o,g.hyps[i],&mut t);
+        if o.failed { return refuse(&mut g,&o); }
+        let tag = o.tag;
+        let value = o.value;
+        let x = rewrite(&mut o,g.hyps[i],true,0,&mut t);
+        if x == 0 { return refuse(&mut g,&o); }
+        g.hyps[i] = x;
+        if id != 0 { if get(&o.known_tag,id) == 0 { set(&mut o.known_tag,id,tag); set(&mut o.known_value,id,value); } }
+    }
+    let x = rewrite(&mut o,g.claim,true,0,&mut t);
+    if x == 0 { return refuse(&mut g,&o); }
+    g.claim = x;
+    if g.binders.len()/BIND+o.fresh.len() > 4096 { return fail(&mut g,&LIMIT,&mut t); }
+    let integers = leaf(INT_C,&mut t);
+    let booleans = leaf(BOOL_C,&mut t);
+    let mut i = 0usize;
+    while i < o.fresh.len() {
+        add_binder(&mut g,o.fresh[i],booleans,PLAIN);
+        add_binder(&mut g,o.fresh[i+1],integers,PLAIN);
+        i += 2;
+    }
+    true
+}

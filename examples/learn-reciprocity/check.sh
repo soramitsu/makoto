@@ -62,7 +62,9 @@ case "$mode" in
         build_program meta "$tmp/meta-src" "$kernel/meta.mkt"
         cp "$kernel/prooflex.mkt" "$tmp/meta-src/"
         for reader in reflect telescopes recursor evaluate jointread reductions rows \
-            frameread lexread spellread parseread archiveread graphread; do
+            frameread lexread spellread parseread archiveread graphread \
+            scoperead atomread noderead digitsread requestread pathread stateread declread jdeclread moderead \
+            storeread limitread entryread appendread; do
             build_program "$reader" "$tmp/meta-src" "$kernel/$reader.mkt" prooflex
         done
         sh "$here/meta-test.sh" "$tmp" "$kernel/meta"

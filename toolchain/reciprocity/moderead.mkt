@@ -1,0 +1,219 @@
+// Source projection for the successful paths of kernel.mkt::run.
+// The slot selectors stand for counts 0, 1 and 2. A third marker is
+// refused. Test booleans in the generated logic mean condition holds.
+mod prooflex;
+use prooflex::Scan;
+use prooflex::matches;
+use prooflex::token;
+use prooflex::skip;
+
+fn locate(s: &[u8]) -> Option<usize> {
+    let mut p = Scan { at: 0 };
+    let mut depth = 0usize;
+    let mut site = 0usize;
+    while p.at < s.len() {
+        skip(&s,&mut p);
+        if p.at == s.len() { break; }
+        if depth == 0 && matches(&s,&mut p,b"fn run") {
+            if site != 0 { return None; }
+            site = p.at;
+        } else {
+            let i = token(&s,&mut p)?;
+            if s[i] == 123 { depth += 1; }
+            if s[i] == 125 {
+                if depth == 0 { return None; }
+                depth -= 1;
+            }
+        }
+    }
+    if site == 0 || depth != 0 { return None; }
+    Some(site)
+}
+fn pick(s: &[u8], p: &mut Scan, yes: &[u8], no: &[u8]) -> Option<bool> {
+    if matches(&s,&mut p,&yes) { return Some(true); }
+    if matches(&s,&mut p,&no) { return Some(false); }
+    None
+}
+struct Markers {
+    full: bool, equal: bool, zero: bool, enabled: bool, index: bool, required: bool,
+}
+fn markers(s: &[u8], p: &mut Scan) -> Option<Markers> {
+    if !matches(&s,&mut p,b"(s:&[u8],cert:bool)->u8 uses io,alloc{let mut stops=[0usize;3];")
+        || !matches(&s,&mut p,b"for j in 0usize..3{stops[j]=") { return None; }
+    let full = pick(&s,&mut p,b"s.len()",b"0")?;
+    if !matches(&s,&mut p,b";}let mut markers=0usize;for i in 0usize..s.len(){if s[i]") { return None; }
+    let equal = pick(&s,&mut p,b"==",b"!=")?;
+    let zero = pick(&s,&mut p,b"0",b"1")?;
+    if !matches(&s,&mut p,b"{if") { return None; }
+    let enabled = pick(&s,&mut p,b"!cert",b"cert")?;
+    if !matches(&s,&mut p,b"||markers>=2{return 1;}stops[markers]=") { return None; }
+    if !matches(&s,&mut p,b"i") { return None; }
+    let index = !matches(&s,&mut p,b"+1");
+    if !matches(&s,&mut p,b";markers+=1;}}if") { return None; }
+    let required = pick(&s,&mut p,b"cert",b"!cert")?;
+    if !matches(&s,&mut p,b"&&markers!=2{return 1;}") { return None; }
+    Some(Markers { full: full, equal: equal, zero: zero, enabled: enabled, index: index, required: required })
+}
+struct Start {
+    cursor: bool, used: bool, globals: bool, declarations: bool, proofs: bool, checks: bool, first: bool,
+}
+fn init(s: &[u8], p: &mut Scan) -> Option<Start> {
+    if !matches(&s,&mut p,b"let mut a=Arena{data:vec_new(),buckets:vec_new(),rules:vec_new(),fresh:0,")
+        || !matches(&s,&mut p,b"budget:200000000,want:0,got:0,site:0};")
+        || !matches(&s,&mut p,b"if initialize(&mut a)==None||primitives(&mut a)==None{return 1;}")
+        || !matches(&s,&mut p,b"let mut p=Reader{cursor:") { return None; }
+    let cursor = pick(&s,&mut p,b"0",b"1")?;
+    if !matches(&s,&mut p,b",names:vec_new(),used:") { return None; }
+    let used = pick(&s,&mut p,b"0",b"1")?;
+    if !matches(&s,&mut p,b",globals:") { return None; }
+    let globals = pick(&s,&mut p,b"0",b"1")?;
+    if !matches(&s,&mut p,b",declarations:") { return None; }
+    let declarations = pick(&s,&mut p,b"0",b"1")?;
+    if !matches(&s,&mut p,b",proofs:") { return None; }
+    let proofs = pick(&s,&mut p,b"0",b"1")?;
+    if !matches(&s,&mut p,b",checks:") { return None; }
+    let checks = pick(&s,&mut p,b"0",b"1")?;
+    if !matches(&s,&mut p,b",offset:0,limit:0};let mut segment=") { return None; }
+    let first = pick(&s,&mut p,b"0usize",b"1usize")?;
+    if !matches(&s,&mut p,b";") { return None; }
+    Some(Start { cursor: cursor, used: used, globals: globals, declarations: declarations,
+        proofs: proofs, checks: checks, first: first })
+}
+
+// An error branch must end in refusal. Keep its entire recognized
+// shape to prevent an earlier successful return from going unnoticed.
+fn refused(s: &[u8], p: &mut Scan) -> bool {
+    matches(&s,&mut p,b"if declaration(&s[0..stop],&mut p,&mut a)==None{")
+        && matches(&s,&mut p,b"let mut line=1usize;for i in 0usize..p.cursor{if s[i]==10{line+=1;}}")
+        && matches(&s,&mut p,b"eprint_bytes(b\"open dependent obligation \");eprint_bytes(&s[p.offset..p.limit]);")
+        && matches(&s,&mut p,b"eprint_bytes(b\" at line \");decimal(line);eprint_bytes(b\" after \");decimal(a.data.len()/STRIDE);")
+        && matches(&s,&mut p,b"eprint_bytes(b\" nodes\\n\");")
+        && matches(&s,&mut p,b"if a.site!=0{eprint_bytes(b\"application \");describe(&s,&p,&a,a.site,10);eprint_bytes(b\"\\n\");}")
+        && matches(&s,&mut p,b"if a.want!=0{eprint_bytes(b\"expected \");describe(&s,&p,&a,a.want,10);eprint_bytes(b\"\\n\");}")
+        && matches(&s,&mut p,b"if a.got!=0{eprint_bytes(b\"inferred \");describe(&s,&p,&a,a.got,10);eprint_bytes(b\"\\n\");}")
+        && matches(&s,&mut p,b"return 1;}")
+}
+struct Route {
+    done: bool, last: bool, next: bool, step: bool, cert: bool, third: bool, grew: bool,
+    wantProof: bool, required: bool, wantCheck: bool,
+}
+fn control(s: &[u8], p: &mut Scan) -> Option<Route> {
+    if !matches(&s,&mut p,b"while true{let stop=stops[segment];skip(&s[0..stop],&mut p);if p.cursor") { return None; }
+    let done = pick(&s,&mut p,b"==",b"!=")?;
+    if !matches(&s,&mut p,b"stop{if segment") { return None; }
+    let last = pick(&s,&mut p,b"==",b"!=")?;
+    if !matches(&s,&mut p,b"markers{break;}segment+=") { return None; }
+    let next = pick(&s,&mut p,b"1",b"0")?;
+    if !matches(&s,&mut p,b";p.cursor+=") { return None; }
+    let step = pick(&s,&mut p,b"1",b"0")?;
+    if !matches(&s,&mut p,b";continue;}let checks=p.checks;") || !refused(&s,&mut p)
+        || !matches(&s,&mut p,b"if") { return None; }
+    let cert = pick(&s,&mut p,b"cert",b"!cert")?;
+    if !matches(&s,&mut p,b"&&(segment==") { return None; }
+    let third = pick(&s,&mut p,b"2",b"1")?;
+    if !matches(&s,&mut p,b")!=(p.checks") { return None; }
+    let grew = pick(&s,&mut p,b">",b"==")?;
+    if !matches(&s,&mut p,b"checks){return 1;}}if") { return None; }
+    let wantProof = pick(&s,&mut p,b"p.proofs",b"p.checks")?;
+    if !matches(&s,&mut p,b"==0||(") { return None; }
+    let required = pick(&s,&mut p,b"cert",b"!cert")?;
+    if !matches(&s,&mut p,b"&&") { return None; }
+    let wantCheck = pick(&s,&mut p,b"p.checks",b"p.proofs")?;
+    if !matches(&s,&mut p,b"==0){return 1;}")
+        || !matches(&s,&mut p,b"print_str(\"makoto-dependent/1: \");print_uint(p.proofs as u64);")
+        || !matches(&s,&mut p,b"print_str(\" theorems, \");print_uint((p.declarations-p.proofs)as u64);")
+        || !matches(&s,&mut p,b"print_str(\" definitions, \");print_uint(p.checks as u64);")
+        || !matches(&s,&mut p,b"print_str(\" checked conclusions\\n\");0}") { return None; }
+    Some(Route { done: done, last: last, next: next, step: step, cert: cert, third: third,
+        grew: grew, wantProof: wantProof, required: required, wantCheck: wantCheck })
+}
+fn read(s: &[u8]) -> Option<()> uses io {
+    let start_at = locate(&s)?;
+    let mut p = Scan { at: start_at };
+    let scan = markers(&s,&mut p)?;
+    let start = init(&s,&mut p)?;
+    let body = control(&s,&mut p)?;
+    emit(&scan,&start,&body);
+    Some(())
+}
+
+fn value(zero: bool) uses io {
+    if zero { print_str("BiZ"); } else { print_str("(BiS BiZ)"); }
+}
+fn flag(zero: bool) uses io {
+    if zero { print_str("False"); } else { print_str("MdTrue"); }
+}
+fn test(cert: bool) uses io {
+    if cert { print_str("cert"); } else { print_str("(Not cert)"); }
+}
+fn cmp(equal: bool) uses io {
+    if equal { print_str("BiEq"); } else { print_str("BiNe"); }
+}
+fn next(step: bool) uses io {
+    if step { print_str("(BiS i)"); } else { print_str("i"); }
+}
+fn emit(scan: &Markers, start: &Start, body: &Route) uses io {
+    print_str("(def PyCursor BiI "); value(start.cursor); print_str(")\n");
+    print_str("(def PyUsed BiI "); value(start.used); print_str(")\n");
+    print_str("(def PyGlobals BiI "); value(start.globals); print_str(")\n");
+    print_str("(def PyDeclarations BiI "); value(start.declarations); print_str(")\n");
+    print_str("(def PyProofs Prop "); flag(start.proofs); print_str(")\n");
+    print_str("(def PyChecks Prop "); flag(start.checks); print_str(")\n");
+    print_str("(def PySegment BiI "); value(start.first); print_str(")\n");
+    print_str("(def PyStop (-> BiI BiI) (fn len BiI ");
+    if scan.full { print_str("len"); } else { print_str("BiZ"); }
+    print_str("))\n(def PyByte (-> BiI Prop) (fn byte BiI (");
+    cmp(scan.equal); print_str(" byte "); value(scan.zero);
+    print_str(")))\n(def PyOther (-> BiI Prop) (fn byte BiI (");
+    cmp(!scan.equal); print_str(" byte "); value(scan.zero);
+    print_str(")))\n(def PyMark (-> Prop Prop) (fn cert Prop "); test(scan.enabled);
+    print_str("))\n(def PyPosition (-> BiI BiI) (fn i BiI "); next(!scan.index);
+    print_str("))\n(def PyDone (-> Prop MjSlot Prop) (fn cert Prop count MjSlot (-> ");
+    test(scan.required); print_str(" (count False False MdTrue))))\n");
+    print_str("(def PyAdvanceCursor (-> BiI BiI) (fn i BiI "); next(body.step);
+    print_str("))\n(def PyAdvanceSegment (-> BiI BiI) (fn i BiI "); next(body.next);
+    print_str("))\n(def PyBreak (-> BiI BiI Prop) (fn i BiI stop BiI (");
+    cmp(body.done); print_str(" i stop)))\n");
+    print_str("(def PyLast (-> BiI BiI Prop) (fn segment BiI markers BiI (");
+    cmp(body.last); print_str(" segment markers)))\n");
+    print_str("(def PyRoute (-> Prop MjSlot Prop Prop) (fn cert Prop k MjSlot grew Prop (-> ");
+    test(body.cert); print_str(" (Iff ");
+    if body.third { print_str("(k False False MdTrue) "); }
+    else { print_str("(k False MdTrue False) "); }
+    if body.grew { print_str("grew"); } else { print_str("(Not grew)"); }
+    print_str("))))\n(def PyExit (-> Prop Prop Prop Prop) (fn cert Prop proofs Prop checks Prop (And ");
+    if body.wantProof { print_str("proofs"); } else { print_str("checks"); }
+    print_str(" (-> "); test(body.required);
+    if body.wantCheck { print_str(" checks"); } else { print_str(" proofs"); }
+    print_str("))))\n");
+}
+fn main() -> u8 uses io, alloc {
+    let mut s: Vec<u8> = vec_new();
+    while true {
+        match read_byte() {
+            None => { break; },
+            Some(c) => {
+                if s.len() == 1048576 || !vec_try_reserve(&mut s,1) { return 1; }
+                vec_push(&mut s,c);
+            },
+        }
+    }
+    match read(&s) {
+        None => { 1 },
+        Some(_) => { 0 },
+    }
+}
+
+#[test]
+fn run_only() uses io {
+    assert locate(b"fn run() {} fn run() {}") == None;
+    assert locate(b"fn run() {") == None;
+    assert locate(b"fn other() {fn run() {}}") == None;
+    assert locate(b"// fn run() {}\nfn run() {}") != None;
+    assert read(b"fn run(s:&[u8],cert:bool)->u8 uses io,alloc{0}") == None;
+}
+#[test]
+fn marker_guard() {
+    let mut p = Scan { at: 0 };
+    assert markers(b"(s:&[u8],cert:bool)->u8 uses io,alloc{let mut stops=[0usize;3];for j in 0usize..3{stops[j]=s.len();}let mut markers=0usize;for i in 0usize..s.len(){if s[i]==0{if !cert||markers>=3{return 1;}stops[markers]=i;markers+=1;}}if cert&&markers!=2{return 1;}",&mut p) == None;
+}

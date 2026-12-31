@@ -1311,7 +1311,7 @@ object.
 
 On 14 December 2026 Lean 4.30.0 and leanchecker accepted 39 freshly
 built modules. Each proof starts only after both checks have passed for
-every import. The [offline archive reader](room.sh) compares
+every import. The [offline archive reader](room_archive.sh) compares
 the recorded proof inventory, regenerated Lean inputs and dependencies,
 rebuilds, boundary checks, Linux transcripts and paired measurements.
 It requires the retained archive. Use the commands below for a new build.
@@ -1369,7 +1369,7 @@ The fifth release is an opt-in change to the two maintenance paths. The
 [release check](goal_transitions/README.md) regenerates all four source files from
 the frozen original, validates the source and evidence inventories, then
 performs a native replay and locked build with an isolated cache. The
-[comparison](grouped.sh) can also be run offline on the retained
+[comparison](grouped_archive.sh) can also be run offline on the retained
 data. It does not execute any archived code.
 
 ### From Core to the accepted prefix
@@ -2226,10 +2226,18 @@ executables or service as a whole.
 ### Independent execution and replay
 
 The [local probe](capture_probe.sh) compiles the exact generated C
-source, checks the object identity and builds a [Rust observer](capture_probe.rs)
-with the pinned toolchain. The [Makoto reference](capture_rows/src/model.mkt)
-supplies the source and compiler identities and independently generates
-the observer's expected stream. Its 576 edge cases include both receipt kinds,
+source, checks the object identity and links the
+[Makoto driver](../../../crates/makoto-cgen/benchmarks/reconciliation/README.md#reproduce-locally).
+The archived report came from a Rust observer that is retired. The
+report still names its digest and toolchain. A fresh run must reproduce
+50,033,644 of the 50,036,761 stream bytes. The rest are three lines on the
+physical layout of Rust receipts and 63 lists of Rust vector capacities.
+The driver parses them and makes no claim about them. A fresh run writes
+a [short record](measured_sources.sh) with the digests of the archived
+report, the driver sources, the kernel object and the stream. The
+[Makoto reference](capture_rows/src/model.mkt) supplies the source and
+compiler identities and independently generates the observer's expected
+stream. Its 576 edge cases include both receipt kinds,
 absent options, all assessment-coordinate mismatch combinations and
 64-bit boundaries. Five pass, and 72, 249 and 250 produce codes 1, 2
 and 3. The probe checks 61 growth checkpoints and all 50 million
@@ -2238,7 +2246,7 @@ class it tests zero-based indices 65,534, 65,535, 65,536 and 999,999.
 The local accepted counts are 65,534, 0, 1 and 16,974. Retrying from
 the refused row accepts zero and leaves the seven totals unchanged.
 
-The separate defect check calls the Rust self-check on payment 0 and
+The separate defect check applies the receipt rules to payment 0 and
 maintenance receipt 48. Each of the 26 edits is tested with all seven
 opening balances nonzero. The outcomes are 7 conservation errors, 9
 maintenance errors and 10 payment errors. A second attempt gives the
@@ -2259,9 +2267,8 @@ column slices and each payload digest. An [independent packer](capture_rows/pack
 constructs the batches from the physical columns. Changing the first
 live kind byte must fail. The [probe reader](capture_rows/src/probe.mkt)
 checks the original five input digests. With `--report` it reads the
-sources in place and checks the local observer identity. With `--output`
-it copies the checked bytes to a private build directory for the
-original linked execution. The name in the retained CaptureRetail Lean
+sources in place. With `--output` it copies the checked bytes to a private
+directory and compiles only `kernel.c`. The name in the retained CaptureRetail Lean
 comment refers to the historical observer host.
 The fixture exercises
 the reader with sample image metadata and one targeted word in the
@@ -2271,7 +2278,8 @@ all regenerated sources, five input files and the inherited objects.
 Set `v` to the extracted `7f2d9dfc-delta-capture`. The offline readers
 execute no retained programs. Use a trusted checkout. The fresh proof
 build needs Lean 4.30.0, `leanchecker` and LLVM. The fresh probe needs
-the pinned Apple ARM64 clang and rustc. Use new output paths.
+the pinned Apple ARM64 clang and the self-hosted toolchain. Use new output
+paths.
 
 ```sh
 audit=formal/native/reconciliation
@@ -2289,7 +2297,7 @@ bash "$audit/lifetime_controls.sh" --stage capture --archive "$v" --rebuilt fres
 
 The build checks 98 modules with 376 dependency reports. Every one
 of the earlier 239 proof files must match. The final comparison
-checks all 300 proof files and the fresh probe report byte for byte.
+checks all 300 proof files byte for byte and the record of the fresh probe.
 The final test command also runs Lean on [seven changed sources](proof_series/capture.json)
 and checks which proofs fail. Supply only a trusted local rebuild for
 these imports.
@@ -2501,23 +2509,23 @@ run="$v/seeded/capture/stack/caller/arm/validation/delta-run"
 python3.12 -OB "$audit/lifetime_archive.py" --stage projection --archive "$v"
 python3.12 -OB "$bench/projection_stats_test.py"
 python3.12 -OB "$bench/projection_cases.py" --run "$run" --study "$v/study"
-python3.12 -OB "$bench/projection.py" --run "$run" --observe fresh-observation.json
+bash "$audit/boundary_probe.sh" --run "$run" --output fresh-observed
 PYTHON=python3.12 bash "$audit/projection_verify.sh" --archive "$v/seeded" \
   --lean-bin "$LEAN_BIN" --output fresh-projection --jobs 4
 bash "$audit/lifetime_controls.sh" --stage projection --archive "$v" \
   --rebuilt fresh-projection --lean-bin "$LEAN_BIN"
 python3.12 -OB "$audit/lifetime_archive.py" --stage projection --archive "$v" \
-  --rebuilt fresh-projection --observed fresh-observation.json
+  --rebuilt fresh-projection --observed fresh-observed
 ```
 
 The combined build checks 122 modules and 462 dependency reports.
 The qualification compares all 374 proof files, including 349 from
 the earlier generator. Five proof changes fail at the intended theorem.
-Six altered Rust callers give the predicted wrong answers or read counts.
 The fresh execution compares 50 million column bytes and 262 ledger
-cases, with 229 refusals retried. It checks allocation failure at each
-of eight reservations, a maximum-length caller rejected on its first
-row and the unchanged seven totals on the million-row run. Run the
+cases, with 229 refusals retried. The
+[driver test](../../../crates/makoto-cgen/benchmarks/reconciliation/driver/test.sh)
+also runs six altered callers, which give the predicted wrong answers or
+read counts, and refuses each of the eight reservations. Run the
 [paired benchmark](../../../crates/makoto-cgen/benchmarks/reconciliation/projection.md#reproduction)
 separately for new timings. Native source replay still uses `carry_run.sh --variant delta`
 with the matching trusted tools and the validation directory above.
@@ -2601,8 +2609,8 @@ import or fixup metadata and ten change observation data or inventory.
 Four targeted Lean mutations break the release order, refusal branch,
 full-refusal check and producer sequence.
 
-The separate [instrumented process](boundary_alloc.rs) returns a null
-pointer on a chosen Rust request. Its
+The separate [instrumented process](../../../crates/makoto-cgen/benchmarks/reconciliation/driver/observer.c)
+returns a null pointer on a chosen request of the bounded Makoto caller. An
 [independent calculator](boundary_words/src/allocation.mkt)
 predicts the exact request sizes, alignment, release counts, totals
 and read-ahead. The observer checks pointer identity and order before
@@ -2615,10 +2623,12 @@ do not measure allocator metadata or resident memory.
 ### Reproduction
 
 Set `v` to the extracted `7f2d9dfc-delta-boundary` directory. Use a
-trusted checkout, the pinned Apple ARM64 tools, Lean 4.30.0 with
+trusted checkout, the pinned Apple ARM64 clang, Lean 4.30.0 with
 `leanchecker`, LLVM and fresh output paths. The offline readers
 never run retained binaries. The proof build uses local sources and
-the new relink as data.
+the retained relink as data. The archived executable contains a retired
+Rust caller, so this checkout cannot link that image again. A fresh
+`boundary_probe.sh` run reproduces its observations with the Makoto caller.
 
 ```sh
 audit=formal/native/reconciliation
@@ -2633,7 +2643,7 @@ bash "$audit/boundary_image.sh" --image "$v/observed/project" --controls
 python3.12 -OB "$audit/lifetime_archive.py" --stage boundary --archive "$v"
 python3.12 -OB "$audit/lifetime_archive.py" --stage boundary --archive "$v" --controls
 bash "$audit/boundary_probe.sh" --run "$base/delta-run" --output fresh-observed
-PYTHON=python3.12 bash "$audit/projection_verify.sh" --stage boundary --archive "$prior" --image fresh-observed/project \
+PYTHON=python3.12 bash "$audit/projection_verify.sh" --stage boundary --archive "$prior" --image "$v/observed/project" \
   --lean-bin "$LEAN_BIN" --output fresh-proof --jobs 4
 bash "$audit/lifetime_controls.sh" --stage boundary --archive "$v" \
   --rebuilt fresh-proof --lean-bin "$LEAN_BIN"
@@ -2642,9 +2652,8 @@ python3.12 -OB "$audit/lifetime_archive.py" --stage boundary --archive "$v" \
 bash "$audit/carry_run.sh" --variant delta --archive "$base" --tools "$TOOLS" --output native-replay.json
 ```
 
-The [native source preparer](projection_inputs/README.md) keeps the
-original checked Rust loop separate from the optimized variant. It
-also generates the eight reservation failures. The standalone
+The [source reader](projection_inputs/README.md) keeps the
+original checked loop separate from the optimized variant. The standalone
 `boundary_words/test.sh` reconstructs the 52 requests,
 the output bytes and the complete allocation report using the five
 build identities in the reservation fixture. To run only the fresh
@@ -2796,15 +2805,16 @@ retained code and proof objects as data.
 ```sh
 audit=formal/native/reconciliation
 prior="$v/boundary"
+image="$prior/observed/project"
 base="$prior/projection/seeded/capture/stack/caller/arm/validation"
 sh "$audit/refill_words/test.sh"
 python3.12 -OB "$audit/lifetime_archive.py" --stage refill --archive "$v"
 python3.12 -OB "$audit/lifetime_archive.py" --stage refill --archive "$v" --controls
 bash "$audit/boundary_probe.sh" --run "$base/delta-run" --output fresh-observed
-bash "$audit/refill_image.sh" --image fresh-observed/project --controls
-bash "$audit/refill_probe.sh" --image fresh-observed/project \
+bash "$audit/refill_image.sh" --image "$image" --controls
+bash "$audit/refill_probe.sh" --image "$image" \
   --output fresh-replay.json --controls
-PYTHON=python3.12 bash "$audit/projection_verify.sh" --stage refill --archive "$prior" --image fresh-observed/project \
+PYTHON=python3.12 bash "$audit/projection_verify.sh" --stage refill --archive "$prior" --image "$image" \
   --lean-bin "$LEAN_BIN" --output fresh-proof --jobs 4
 bash "$audit/lifetime_controls.sh" --stage refill --archive "$v" \
   --rebuilt fresh-proof --lean-bin "$LEAN_BIN"
@@ -2968,17 +2978,18 @@ as data and rebuild proof objects locally.
 ```sh
 audit=formal/native/reconciliation
 prior="$v/refill"
+image="$prior/boundary/observed/project"
 base="$prior/boundary/projection/seeded/capture/stack/caller/arm/validation"
 sh "$audit/refill_words/test.sh"
 python3.12 -OB "$audit/lifetime_archive.py" --stage push --archive "$v"
 python3.12 -OB "$audit/lifetime_archive.py" --stage push --archive "$v" --controls
 bash "$audit/boundary_probe.sh" --run "$base/delta-run" --output fresh-observed
-bash "$audit/refill_probe.sh" --image fresh-observed/project \
+bash "$audit/refill_probe.sh" --image "$image" \
   --output fresh-generator.json --controls
-bash "$audit/push_image.sh" --image fresh-observed/project --controls
-bash "$audit/push_probe.sh" --image fresh-observed/project \
+bash "$audit/push_image.sh" --image "$image" --controls
+bash "$audit/push_probe.sh" --image "$image" \
   --output fresh-push.json --refill fresh-generator.json --controls
-PYTHON=python3.12 bash "$audit/projection_verify.sh" --stage push --archive "$prior" --image fresh-observed/project \
+PYTHON=python3.12 bash "$audit/projection_verify.sh" --stage push --archive "$prior" --image "$image" \
   --lean-bin "$LEAN_BIN" --output fresh-proof --jobs 4
 bash "$audit/lifetime_controls.sh" --stage push --archive "$v" \
   --rebuilt fresh-proof --lean-bin "$LEAN_BIN"
@@ -3100,18 +3111,19 @@ stop at transfers to external handlers.
 
 ### Compiled observation
 
-The [ARM64 harness](bridge_probe.rs) uses a private 768-byte caller
-frame and synthetic alternating rows. All 352 calls enter the Rust
-adapter. It rejects 13 invalid ranges or shapes with code 7 before
-calling the kernel. The other 339 calls reach the Makoto object.
+The archived ARM64 harness used a private 768-byte caller
+frame and synthetic alternating rows. All 352 calls entered the measured
+Rust adapter. It rejected 13 invalid ranges or shapes with code 7 before
+calling the kernel. The other 339 calls reached the Makoto object. The
+[driver's observer](../../../crates/makoto-cgen/benchmarks/reconciliation/driver/observer.c)
+repeats the same 352 cases with a 768-byte frame of its own.
 The [case generator](bridge_calls/src/model.mkt) predicts the complete
 input and output streams, including the returned ledger after each
 retry or split.
-The [launcher](bridge_probe.sh) checks all 57 observer words,
-77 adapter words and 354 kernel words before executing a fresh
-build. It resolves each BL before masking
-its displacement for comparisons between links. Text addresses
-may differ between links. The complete column storage is initialized
+The [launcher](bridge_probe.sh) checks the 77 adapter words and
+354 kernel words of the measured executable. It resolves each BL before
+masking its displacement. The report also keeps the digest of the 57
+archived observer words. The complete column storage is initialized
 for observation, including spare capacity. The harness reads the
 caller frame after return and avoids the dead callee frames.
 
@@ -3156,18 +3168,19 @@ Treat the retained programs and proof objects as data.
 ```sh
 audit=formal/native/reconciliation
 prior="$v/push"
+image="$prior/refill/boundary/observed/project"
 base="$prior/refill/boundary/projection/seeded/capture/stack/caller/arm/validation"
 sh "$audit/bridge_calls/test.sh"
 python3.12 -OB "$audit/lifetime_archive.py" --stage bridge --archive "$v"
 python3.12 -OB "$audit/lifetime_archive.py" --stage bridge --archive "$v" --controls
 bash "$audit/boundary_probe.sh" --run "$base/delta-run" --output fresh-observed
-bash "$audit/refill_probe.sh" --image fresh-observed/project \
+bash "$audit/refill_probe.sh" --image "$image" \
   --output fresh-generator.json --controls
-bash "$audit/push_probe.sh" --image fresh-observed/project \
+bash "$audit/push_probe.sh" --image "$image" \
   --output fresh-push.json --refill fresh-generator.json --controls
-bash "$audit/bridge_image.sh" --image fresh-observed/project --controls
+bash "$audit/bridge_image.sh" --image "$image" --controls
 bash "$audit/bridge_probe.sh" --run "$base/delta-run" --output fresh-bridge.json --controls
-PYTHON=python3.12 bash "$audit/projection_verify.sh" --stage bridge --archive "$prior" --image fresh-observed/project \
+PYTHON=python3.12 bash "$audit/projection_verify.sh" --stage bridge --archive "$prior" --image "$image" \
   --lean-bin "$LEAN_BIN" --output fresh-proof --jobs 4
 bash "$audit/lifetime_controls.sh" --stage bridge --archive "$v" \
   --rebuilt fresh-proof --lean-bin "$LEAN_BIN" --jobs 3
@@ -3296,8 +3309,10 @@ words. This check compares all 1,024 traces and the summary and requires
 the expected diagnostics for 48 execution changes. The archive checks
 below also inspect the loader metadata, Lean literals and caller code.
 
-The [Rust observer](lifetime_probe.rs) has a different, 226-word
-destructor because it instruments deallocation. It checks actual
+The archived Rust observer had a different, 226-word
+destructor because it instrumented deallocation. The
+[driver's observer](../../../crates/makoto-cgen/benchmarks/reconciliation/driver/observer.c)
+repeats its requests on the Makoto columns. It checks actual
 pointer identity, byte count, alignment and order for all 256
 masks with empty, full, mixed, cleared and refilled columns. In
 another 16 synthetic batch runs it arms the observer in the last
@@ -3326,20 +3341,21 @@ images and proof objects as data. The rebuild runs Lean and
 ```sh
 audit=formal/native/reconciliation
 prior="$v/bridge"
+image="$prior/push/refill/boundary/observed/project"
 base="$prior/push/refill/boundary/projection/seeded/capture/stack/caller/arm/validation"
 python3.12 -OB "$audit/lifetime_archive.py" --archive "$v"
 sh "$audit/lifetime_events/test.sh"
 bash "$audit/lifetime_probe.sh" --archive "$v"
 bash "$audit/boundary_probe.sh" --run "$base/delta-run" --output fresh-observed
-bash "$audit/refill_probe.sh" --image fresh-observed/project \
+bash "$audit/refill_probe.sh" --image "$image" \
   --output fresh-generator.json --controls
-bash "$audit/push_probe.sh" --image fresh-observed/project \
+bash "$audit/push_probe.sh" --image "$image" \
   --output fresh-push.json --refill fresh-generator.json --controls
-bash "$audit/bridge_image.sh" --image fresh-observed/project --controls
+bash "$audit/bridge_image.sh" --image "$image" --controls
 bash "$audit/bridge_probe.sh" --run "$base/delta-run" --output fresh-bridge.json --controls
-bash "$audit/lifetime_image.sh" --image fresh-observed/project --controls
+bash "$audit/lifetime_image.sh" --image "$image" --controls
 bash "$audit/lifetime_probe.sh" --run "$base/delta-run" --output fresh-drops.json --controls
-PYTHON=python3.12 bash "$audit/projection_verify.sh" --stage lifetime --archive "$prior" --image fresh-observed/project \
+PYTHON=python3.12 bash "$audit/projection_verify.sh" --stage lifetime --archive "$prior" --image "$image" \
   --lean-bin "$LEAN_BIN" --output fresh-proof --jobs 4
 bash "$audit/lifetime_controls.sh" --archive "$v" \
   --rebuilt fresh-proof --lean-bin "$LEAN_BIN" --jobs 3
@@ -3476,8 +3492,8 @@ bash "$audit/reservation_replay.sh" --observed "$obs" --controls \
 bash "$audit/reservation_replay.sh" --observed "$obs" --tests
 ```
 
-Add `--fresh fresh-observed` to the replay command for the
-[relinked comparison](#reproducing-the-destruction-checks). It
+Add `--fresh DIR` to the replay command to compare a second retained
+relink. It
 checks the same instruction ranges in both images and identical
 allocation reports. Image hashes can differ outside those ranges.
 The separate compiled probe uses variable widths. At equal
@@ -3585,8 +3601,8 @@ sources as text and compares their word lists and addresses with the
 seven pinned reservation ranges. It exercises the image and report
 controls. The archive commands additionally check the actual linked
 image, the lifetime proof inventory and the host's rebuild guards.
-Use new output paths. For a fresh relink, replace the `obs` assignment
-below with `obs=fresh-observed`.
+Use new output paths. For a second retained relink, change the `obs`
+assignment below.
 
 ```sh
 audit=formal/native/reconciliation

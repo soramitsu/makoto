@@ -1,0 +1,729 @@
+// Harae (祓), the linter (kotowari/05-toolchain.md section 9 and
+// kotowari/02-specification.md section 10.4). A finding never changes what is
+// proved or built.
+//
+//   lint::lint(&core, &files, deny_division, &mut list);
+//
+// `core` is a checked program in an image and `files` holds the texts of the
+// program's `files`, in that order. Every file is read, those of linked
+// packages too. The findings are appended to `list`, sorted by file,
+// position, code and message. All are warnings.
+//
+//   H0001  a contradictory `requires`, reported only with a proof: a clause
+//          `false`, a clause `p && !p`, or two clauses `p` and `!p`
+//   H0002  a public function without `ensures`. The clauses that a refined
+//          type expands to do not count.
+//   H0003  a use of `assume` or `axiom`
+//   H0004  a variable or parameter that nothing reads, unless its name
+//          starts with `_`
+//   H0005  a declared effect that no call has
+//   H0006  a public function without a positive example, or without a
+//          negative one although it has more than one possible outcome
+//   H0007  only with `deny_division`: a division or remainder that runs
+use core_ids::ARG_MUT;
+use core_ids::ARG_SHARED;
+use core_ids::ARG_VALUE;
+use core_ids::BINDER_RANGE;
+use core_ids::BINOP_DIV;
+use core_ids::BINOP_REM;
+use core_ids::CLAUSEORIGIN_REFINEMENT;
+use core_ids::CLAUSE_ORIGIN;
+use core_ids::CLAUSE_PROP;
+use core_ids::CLAUSE_SPAN;
+use core_ids::EXAMPLE_CALLEE;
+use core_ids::EXAMPLE_POSITIVE;
+use core_ids::FUNC_BODY;
+use core_ids::FUNC_DECREASES;
+use core_ids::FUNC_EFFECTS;
+use core_ids::FUNC_ENSURES;
+use core_ids::FUNC_INTRINSIC;
+use core_ids::FUNC_LOCALS;
+use core_ids::FUNC_NAME;
+use core_ids::FUNC_PARAMS;
+use core_ids::FUNC_PUBLIC;
+use core_ids::FUNC_REQUIRES;
+use core_ids::FUNC_SPAN;
+use core_ids::FUNC_TEST;
+use core_ids::GHOSTASSERT_PROP;
+use core_ids::GHOSTASSUME_PROP;
+use core_ids::GHOSTBY_PROP;
+use core_ids::GHOSTCALL_ARGS;
+use core_ids::GHOSTFORALL_BINDERS;
+use core_ids::GHOSTFORALL_GUARD;
+use core_ids::GHOSTFORALL_PROP;
+use core_ids::GHOSTIF_COND;
+use core_ids::GHOSTKIND_ASSERT;
+use core_ids::GHOSTKIND_ASSERTBY;
+use core_ids::GHOSTKIND_ASSERTFORALL;
+use core_ids::GHOSTKIND_ASSUME;
+use core_ids::GHOSTKIND_IF;
+use core_ids::GHOSTKIND_LEMMACALL;
+use core_ids::GHOSTKIND_LET;
+use core_ids::GHOSTKIND_MATCH;
+use core_ids::GHOSTLET_VALUE;
+use core_ids::GHOSTMATCH_SCRUTINEE;
+use core_ids::LEMMA_NAME;
+use core_ids::LEMMA_REQUIRES;
+use core_ids::LEMMA_SPAN;
+use core_ids::LOCALDECL_ORIGIN;
+use core_ids::LOCALDECL_SPAN;
+use core_ids::LOCALORIGIN_SOURCE;
+use core_ids::OPERAND_COPY;
+use core_ids::OPERAND_MOVE;
+use core_ids::PARAMMODE_REFMUT;
+use core_ids::PARAM_LOCAL;
+use core_ids::PARAM_MODE;
+use core_ids::PLACE_LOCAL;
+use core_ids::PLACE_PROJ;
+use core_ids::PROGRAM_EXAMPLES;
+use core_ids::PROGRAM_FNS;
+use core_ids::PROGRAM_LEMMAS;
+use core_ids::PROGRAM_SPEC_FNS;
+use core_ids::PROJRANGE_0;
+use core_ids::PROJRANGE_1;
+use core_ids::PROJ_INDEX;
+use core_ids::PROJ_RANGE;
+use core_ids::RVALUE_ARRAY;
+use core_ids::RVALUE_BINARY;
+use core_ids::RVALUE_CAST;
+use core_ids::RVALUE_COERCE;
+use core_ids::RVALUE_LEN;
+use core_ids::RVALUE_LOAD;
+use core_ids::RVALUE_REPEAT;
+use core_ids::RVALUE_SOME;
+use core_ids::RVALUE_STRUCT;
+use core_ids::RVALUE_TAG;
+use core_ids::RVALUE_UNARY;
+use core_ids::RVALUE_UNBOX;
+use core_ids::RVALUE_UNPACK;
+use core_ids::RVALUE_USE;
+use core_ids::RVALUE_VARIANT;
+use core_ids::RVBINARY_LHS;
+use core_ids::RVBINARY_OP;
+use core_ids::RVBINARY_RHS;
+use core_ids::RVCAST_ARG;
+use core_ids::RVREPEAT_ELEM;
+use core_ids::RVSTRUCT_FIELDS;
+use core_ids::RVUNARY_ARG;
+use core_ids::RVVARIANT_FIELDS;
+use core_ids::SOURCEORIGIN_NAME;
+use core_ids::SPAN_FILE;
+use core_ids::SPAN_HI;
+use core_ids::SPAN_LO;
+use core_ids::SPECBINARY_0;
+use core_ids::SPECBINARY_1;
+use core_ids::SPECBINARY_2;
+use core_ids::SPECBINOP_AND;
+use core_ids::SPECFN_NAME;
+use core_ids::SPECFN_REQUIRES;
+use core_ids::SPECFN_SPAN;
+use core_ids::SPECKIND_BINARY;
+use core_ids::SPECKIND_BOOL;
+use core_ids::SPECKIND_LOCAL;
+use core_ids::SPECKIND_NOT;
+use core_ids::SPECPAIR_0;
+use core_ids::SPECPAIR_1;
+use core_ids::SPEC_KIND;
+use core_ids::STMTASSIGN_PLACE;
+use core_ids::STMTASSIGN_SRC;
+use core_ids::STMTBOUNDSCHECK_INDEX;
+use core_ids::STMTBOUNDSCHECK_PLACE;
+use core_ids::STMTCALL_ARGS;
+use core_ids::STMTCALL_CALLEE;
+use core_ids::STMTCALL_GHOST_ARGS;
+use core_ids::STMTDROP_PLACE;
+use core_ids::STMTIF_COND;
+use core_ids::STMTKIND_ASSIGN;
+use core_ids::STMTKIND_BOUNDSCHECK;
+use core_ids::STMTKIND_CALL;
+use core_ids::STMTKIND_DROP;
+use core_ids::STMTKIND_GHOST;
+use core_ids::STMTKIND_IF;
+use core_ids::STMTKIND_LET;
+use core_ids::STMTKIND_RANGECHECK;
+use core_ids::STMTKIND_RETURN;
+use core_ids::STMTKIND_SPAWN;
+use core_ids::STMTKIND_SWITCH;
+use core_ids::STMTKIND_VARIANTCHECK;
+use core_ids::STMTKIND_WHILE;
+use core_ids::STMTKIND_WITHLOCK;
+use core_ids::STMTLET_RV;
+use core_ids::STMTRANGECHECK_HI;
+use core_ids::STMTRANGECHECK_LO;
+use core_ids::STMTRANGECHECK_PLACE;
+use core_ids::STMTRETURN_VALUE;
+use core_ids::STMTSPAWN_ARGS;
+use core_ids::STMTSWITCH_SCRUTINEE;
+use core_ids::STMTVARIANTCHECK_PLACE;
+use core_ids::STMTWHILE_COND;
+use core_ids::STMTWHILE_DECREASES;
+use core_ids::STMTWHILE_INVARIANTS;
+use core_ids::STMTWITHLOCK_ARGS;
+use core_ids::STMTWITHLOCK_MUTEX;
+use core_ids::STMT_KIND;
+use core_ids::STMT_SPAN;
+use core_types::append;
+use core_types::put;
+use core_types::put_name;
+use core_types::put_text;
+use diag::Diagnostics;
+use diag::Sources;
+use diag::Span;
+use image::Image;
+use image::get;
+use image::item;
+use image::len;
+use image::payload;
+use image::tag;
+use wire::Layout;
+use wire::Type;
+
+fn warn(list: &mut Diagnostics, code: &[u8], at: Span, message: &[u8], note: &[u8]) uses alloc {
+    diag::warning(&mut list,&code,at,&message);
+    diag::note(&mut list,&note);
+}
+
+fn place(p: &Image, span: u64) -> Span {
+    diag::span(get(&p,span,SPAN_FILE) as usize,get(&p,span,SPAN_LO) as usize,get(&p,span,SPAN_HI) as usize)
+}
+
+// ---- H0003 -----------------------------------------------------------------
+
+fn mentions(text: &[u8], word: &[u8]) -> bool {
+    let mut i = 0usize;
+    while i + word.len() <= text.len() {
+        let mut k = 0usize;
+        while k < word.len() && text[i + k] == word[k] { k += 1; }
+        if k == word.len() { return true; }
+        i += 1;
+    }
+    false
+}
+
+fn assumptions(text: &[u8], file: usize, list: &mut Diagnostics) uses alloc {
+    // Most files have neither word. The lexer tells the keywords from
+    // comments, strings and longer names.
+    if !mentions(&text,b"assume") && !mentions(&text,b"axiom") { return; }
+    let mut tree = syn_ast::ast();
+    let mut ignored = diag::diagnostics();
+    let tokens = syn_lex::lex(&mut tree,&mut ignored,&text,file);
+    for i in 0usize..syn_lex::count(&tokens) {
+        let kind = syn_lex::kind(&tokens,i);
+        if kind != syn_lex::KW_ASSUME && kind != syn_lex::KW_AXIOM { continue; }
+        let at = diag::span(file,syn_lex::lo(&tokens,i),syn_lex::hi(&tokens,i));
+        let note = b"`kamotsu prove` accepts it, but every release refuses a non-empty ledger, used or not";
+        if kind == syn_lex::KW_ASSUME {
+            warn(&mut list,b"H0003",at,b"`assume` statement: an entry of the assumption ledger",&note);
+        } else {
+            warn(&mut list,b"H0003",at,b"`axiom` item: an entry of the assumption ledger",&note);
+        }
+    }
+}
+
+// ---- H0001 -----------------------------------------------------------------
+
+// What `flatten` does with a type of the schema, by rule identity: 1 for a
+// choice without payloads, which is one number, 2 for a span and 0 otherwise.
+fn forms(s: &Layout) -> Option<Vec<u8>> uses alloc {
+    let mut out = image::plain_choices(&s)?;
+    let span = wire::named(&s,b"Span")?;
+    out[span.id] = 2;
+    Some(out)
+}
+
+// Append a value as a sequence of numbers without its spans. Two values of
+// one type are equal up to spans exactly when their sequences are equal.
+fn flatten(s: &Layout, form: &[u8], ty: Type, p: &Image, v: u64, out: &mut Vec<u64>, fuel: usize)
+    uses alloc
+    decreases fuel
+{
+    assert fuel > 0;
+    let r = s.rules[ty.id];
+    let inner = Type { id: ty.id, wrappers: ty.wrappers >> 2 };
+    if (ty.wrappers & 3) == wire::OPTIONAL {
+        if v == 0 { append(&mut out,0); return; }
+        append(&mut out,1);
+        flatten(&s,&form,inner,&p,v-1,&mut out,fuel-1);
+        return;
+    }
+    if (ty.wrappers & 3) == wire::LIST {
+        append(&mut out,len(&p,v) as u64);
+        for i in 0usize..len(&p,v) { flatten(&s,&form,inner,&p,item(&p,v,i),&mut out,fuel-1); }
+        return;
+    }
+    if r.form == wire::CHOICE && form[ty.id] == 0 {
+        append(&mut out,tag(&p,v));
+        let slot = s.slots[r.first+tag(&p,v) as usize];
+        if slot.id != 0 { flatten(&s,&form,wire::child(slot),&p,payload(&p,v),&mut out,fuel-1); }
+        return;
+    }
+    if r.form != wire::RECORD && r.form != wire::TUPLE { append(&mut out,v); return; }
+    for i in r.first..r.end {
+        let slot = s.slots[i];
+        if form[slot.id] != 2 { flatten(&s,&form,wire::child(slot),&p,get(&p,v,i-r.first),&mut out,fuel-1); }
+    }
+}
+
+fn spec_cells(s: &Layout, form: &[u8], p: &Image, e: u64) -> Vec<u64> uses alloc {
+    let mut out: Vec<u64> = vec_new();
+    let found = wire::named(&s,b"Spec");
+    match found {
+        Some(ty) => { flatten(&s,&form,ty,&p,e,&mut out,8192); },
+        None => { assert false; },
+    }
+    out
+}
+
+fn same_cells(a: &[u64], b: &[u64]) -> bool {
+    if a.len() != b.len() { return false; }
+    let mut i = 0usize;
+    while i < a.len() { if a[i] != b[i] { return false; } i += 1; }
+    true
+}
+
+// The operand of a negation, or zero.
+fn negated(p: &Image, e: u64) -> u64 {
+    let kind = get(&p,e,SPEC_KIND);
+    if tag(&p,kind) == SPECKIND_NOT { payload(&p,kind) } else { 0 }
+}
+
+fn is_negation(s: &Layout, form: &[u8], p: &Image, e: u64, of: u64) -> bool uses alloc {
+    let operand = negated(&p,e);
+    if operand == 0 { return false; }
+    let a = spec_cells(&s,&form,&p,operand);
+    let b = spec_cells(&s,&form,&p,of);
+    same_cells(&a,&b)
+}
+
+// Distinct expressions, numbered from zero in the order they appear.
+struct Classes { cells: Vec<u64>, starts: Vec<usize>, buckets: Vec<usize> }
+
+fn classes(most: usize) -> Classes uses alloc {
+    let mut c = Classes { cells: vec_new(), starts: vec_new(), buckets: vec_new() };
+    core_types::append_index(&mut c.starts,0);
+    for i in 0usize..2*most+1 { core_types::append_index(&mut c.buckets,0); }
+    c
+}
+
+fn class_of(c: &mut Classes, seq: &[u64]) -> usize uses alloc {
+    let mut h = 2166136261u64;
+    for i in 0usize..seq.len() { h = ((h ^ (seq[i] & 4294967295)) * 16777619) & 4294967295; }
+    let size = c.buckets.len();
+    let mut at = (h % (size as u64)) as usize;
+    while c.buckets[at] != 0 {
+        let k = c.buckets[at]-1;
+        if same_cells(&c.cells[c.starts[k]..c.starts[k+1]],&seq) { return k; }
+        at = if at+1 == size { 0usize } else { at+1 };
+    }
+    let k = c.starts.len()-1;
+    c.buckets[at] = k+1;
+    for i in 0usize..seq.len() { append(&mut c.cells,seq[i]); }
+    let end = c.cells.len();
+    core_types::append_index(&mut c.starts,end);
+    k
+}
+
+fn contradiction(p: &Image, name: u64, clause: u64, whole: u64, why: &[u8], list: &mut Diagnostics) uses alloc {
+    let mut at = place(&p,get(&p,clause,CLAUSE_SPAN));
+    if diag::is_generated(at) { at = place(&p,whole); }
+    let mut text: Vec<u8> = vec_new();
+    put(&mut text,b"the precondition of `");
+    put_name(&p,name,&mut text);
+    put(&mut text,b"` is contradictory: ");
+    put(&mut text,&why);
+    warn(&mut list,b"H0001",at,&text,b"no call can satisfy it, so every postcondition holds vacuously");
+}
+
+// `whole` is the span of the item, for clauses without one.
+fn contradictory(s: &Layout, form: &[u8], p: &Image, name: u64, clauses: u64, whole: u64, list: &mut Diagnostics) uses alloc {
+    let count = len(&p,clauses);
+    let mut negations = false;
+    for i in 0usize..count {
+        let clause = item(&p,clauses,i);
+        let prop = get(&p,clause,CLAUSE_PROP);
+        let kind = get(&p,prop,SPEC_KIND);
+        if tag(&p,kind) == SPECKIND_NOT { negations = true; }
+        if tag(&p,kind) == SPECKIND_BOOL && payload(&p,kind) == 0 {
+            contradiction(&p,name,clause,whole,b"a clause is `false`",&mut list);
+        }
+        if tag(&p,kind) != SPECKIND_BINARY { continue; }
+        let parts = payload(&p,kind);
+        if get(&p,parts,SPECBINARY_0) != SPECBINOP_AND { continue; }
+        let a = get(&p,parts,SPECBINARY_1);
+        let b = get(&p,parts,SPECBINARY_2);
+        if is_negation(&s,&form,&p,b,a) || is_negation(&s,&form,&p,a,b) {
+            contradiction(&p,name,clause,whole,b"a clause has the form `p && !p`",&mut list);
+        }
+    }
+    if count < 2 || !negations { return; }
+    // Of each pair `p` and `!p` the later clause is reported, whichever it
+    // is. A clause has at most two classes, its own and its operand's.
+    let mut known = classes(2*count);
+    let mut stated: Vec<u8> = vec_new();
+    let mut denied: Vec<u8> = vec_new();
+    for i in 0usize..2*count { core_types::append_byte(&mut stated,0); core_types::append_byte(&mut denied,0); }
+    for i in 0usize..count {
+        let clause = item(&p,clauses,i);
+        let prop = get(&p,clause,CLAUSE_PROP);
+        let cells = spec_cells(&s,&form,&p,prop);
+        let own = class_of(&mut known,&cells);
+        let mut conflict = denied[own] == 1;
+        let operand = negated(&p,prop);
+        if operand != 0 {
+            let inside = spec_cells(&s,&form,&p,operand);
+            let other = class_of(&mut known,&inside);
+            if stated[other] == 1 { conflict = true; }
+            denied[other] = 1;
+        }
+        stated[own] = 1;
+        if conflict { contradiction(&p,name,clause,whole,b"one clause is the negation of another",&mut list); }
+    }
+}
+
+// ---- H0004 -----------------------------------------------------------------
+
+// What is known of each local, as bits.
+const READ: u8 = 1;
+const PARAMETER: u8 = 2;
+const EXCLUSIVE: u8 = 4;
+
+struct Uses { locals: Vec<u8> }
+
+fn read(u: &mut Uses, local: u64) {
+    if local < u.locals.len() as u64 { u.locals[local as usize] = u.locals[local as usize] | READ; }
+}
+
+fn read_spec(p: &Image, e: u64, u: &mut Uses) uses alloc {
+    let mut nodes: Vec<u64> = vec_new();
+    append(&mut nodes,e);
+    let mut i = 0usize;
+    while i < nodes.len() {
+        let kind = get(&p,nodes[i],SPEC_KIND);
+        if tag(&p,kind) == SPECKIND_LOCAL { read(&mut u,payload(&p,kind)); }
+        else {
+            let node = nodes[i];
+            core_types::spec_children(&p,node,&mut nodes);
+        }
+        i += 1;
+    }
+}
+
+fn read_specs(p: &Image, list: u64, u: &mut Uses) uses alloc {
+    for i in 0usize..len(&p,list) { read_spec(&p,item(&p,list,i),&mut u); }
+}
+
+fn read_clauses(p: &Image, list: u64, u: &mut Uses) uses alloc {
+    for i in 0usize..len(&p,list) { read_spec(&p,get(&p,item(&p,list,i),CLAUSE_PROP),&mut u); }
+}
+
+fn read_place(p: &Image, at: u64, u: &mut Uses) {
+    read(&mut u,get(&p,at,PLACE_LOCAL));
+    let steps = get(&p,at,PLACE_PROJ);
+    for i in 0usize..len(&p,steps) {
+        let step = item(&p,steps,i);
+        if tag(&p,step) == PROJ_INDEX { read(&mut u,payload(&p,step)); }
+        if tag(&p,step) == PROJ_RANGE {
+            read(&mut u,get(&p,payload(&p,step),PROJRANGE_0));
+            read(&mut u,get(&p,payload(&p,step),PROJRANGE_1));
+        }
+    }
+}
+
+fn read_operand(p: &Image, at: u64, u: &mut Uses) {
+    if tag(&p,at) == OPERAND_COPY || tag(&p,at) == OPERAND_MOVE { read(&mut u,payload(&p,at)); }
+}
+
+fn read_operands(p: &Image, list: u64, u: &mut Uses) {
+    for i in 0usize..len(&p,list) { read_operand(&p,item(&p,list,i),&mut u); }
+}
+
+fn read_args(p: &Image, list: u64, u: &mut Uses) {
+    for i in 0usize..len(&p,list) {
+        let arg = item(&p,list,i);
+        let k = tag(&p,arg);
+        if k == ARG_VALUE { read_operand(&p,payload(&p,arg),&mut u); }
+        if k == ARG_SHARED || k == ARG_MUT { read_place(&p,payload(&p,arg),&mut u); }
+    }
+}
+
+fn read_rvalue(p: &Image, rv: u64, u: &mut Uses) {
+    let k = tag(&p,rv);
+    let d = payload(&p,rv);
+    if k == RVALUE_USE || k == RVALUE_COERCE || k == RVALUE_SOME || k == RVALUE_UNBOX || k == RVALUE_UNPACK {
+        read_operand(&p,d,&mut u);
+    }
+    if k == RVALUE_UNARY { read_operand(&p,get(&p,d,RVUNARY_ARG),&mut u); }
+    if k == RVALUE_CAST { read_operand(&p,get(&p,d,RVCAST_ARG),&mut u); }
+    if k == RVALUE_BINARY {
+        read_operand(&p,get(&p,d,RVBINARY_LHS),&mut u);
+        read_operand(&p,get(&p,d,RVBINARY_RHS),&mut u);
+    }
+    if k == RVALUE_LOAD || k == RVALUE_LEN || k == RVALUE_TAG { read_place(&p,d,&mut u); }
+    if k == RVALUE_STRUCT { read_operands(&p,get(&p,d,RVSTRUCT_FIELDS),&mut u); }
+    if k == RVALUE_VARIANT { read_operands(&p,get(&p,d,RVVARIANT_FIELDS),&mut u); }
+    if k == RVALUE_ARRAY { read_operands(&p,d,&mut u); }
+    if k == RVALUE_REPEAT { read_operand(&p,get(&p,d,RVREPEAT_ELEM),&mut u); }
+}
+
+fn read_ghost(p: &Image, kind: u64, u: &mut Uses) uses alloc {
+    let k = tag(&p,kind);
+    let d = payload(&p,kind);
+    if k == GHOSTKIND_ASSERT { read_spec(&p,get(&p,d,GHOSTASSERT_PROP),&mut u); }
+    if k == GHOSTKIND_ASSUME { read_spec(&p,get(&p,d,GHOSTASSUME_PROP),&mut u); }
+    if k == GHOSTKIND_ASSERTBY { read_spec(&p,get(&p,d,GHOSTBY_PROP),&mut u); }
+    if k == GHOSTKIND_ASSERTFORALL {
+        let binders = get(&p,d,GHOSTFORALL_BINDERS);
+        for i in 0usize..len(&p,binders) {
+            let range = get(&p,item(&p,binders,i),BINDER_RANGE);
+            if range == 0 { continue; }
+            read_spec(&p,get(&p,range-1,SPECPAIR_0),&mut u);
+            read_spec(&p,get(&p,range-1,SPECPAIR_1),&mut u);
+        }
+        let guard = get(&p,d,GHOSTFORALL_GUARD);
+        if guard != 0 { read_spec(&p,guard-1,&mut u); }
+        read_spec(&p,get(&p,d,GHOSTFORALL_PROP),&mut u);
+    }
+    if k == GHOSTKIND_LET { read_spec(&p,get(&p,d,GHOSTLET_VALUE),&mut u); }
+    if k == GHOSTKIND_LEMMACALL { read_specs(&p,get(&p,d,GHOSTCALL_ARGS),&mut u); }
+    if k == GHOSTKIND_IF { read_spec(&p,get(&p,d,GHOSTIF_COND),&mut u); }
+    if k == GHOSTKIND_MATCH { read_spec(&p,get(&p,d,GHOSTMATCH_SCRUTINEE),&mut u); }
+}
+
+// The statements inside are visited on their own.
+fn read_statement(p: &Image, stmt: u64, u: &mut Uses) uses alloc {
+    let kind = get(&p,stmt,STMT_KIND);
+    let k = tag(&p,kind);
+    let d = payload(&p,kind);
+    if k == STMTKIND_LET { read_rvalue(&p,get(&p,d,STMTLET_RV),&mut u); }
+    if k == STMTKIND_BOUNDSCHECK {
+        read_operand(&p,get(&p,d,STMTBOUNDSCHECK_INDEX),&mut u);
+        read_place(&p,get(&p,d,STMTBOUNDSCHECK_PLACE),&mut u);
+    }
+    if k == STMTKIND_ASSIGN {
+        // Storing into a part keeps the rest of the root. Storing the whole
+        // counts only for a parameter whose caller sees the value.
+        let target = get(&p,d,STMTASSIGN_PLACE);
+        let root = get(&p,target,PLACE_LOCAL);
+        if len(&p,get(&p,target,PLACE_PROJ)) > 0 { read_place(&p,target,&mut u); }
+        else if root < u.locals.len() as u64 && (u.locals[root as usize] & EXCLUSIVE) != 0 { read(&mut u,root); }
+        read_operand(&p,get(&p,d,STMTASSIGN_SRC),&mut u);
+    }
+    if k == STMTKIND_CALL {
+        read_args(&p,get(&p,d,STMTCALL_ARGS),&mut u);
+        read_specs(&p,get(&p,d,STMTCALL_GHOST_ARGS),&mut u);
+    }
+    if k == STMTKIND_IF { read_operand(&p,get(&p,d,STMTIF_COND),&mut u); }
+    if k == STMTKIND_SWITCH { read_operand(&p,get(&p,d,STMTSWITCH_SCRUTINEE),&mut u); }
+    if k == STMTKIND_WHILE {
+        read_operand(&p,get(&p,d,STMTWHILE_COND),&mut u);
+        read_clauses(&p,get(&p,d,STMTWHILE_INVARIANTS),&mut u);
+        read_specs(&p,get(&p,d,STMTWHILE_DECREASES),&mut u);
+    }
+    if k == STMTKIND_RETURN {
+        let value = get(&p,d,STMTRETURN_VALUE);
+        if value != 0 { read_operand(&p,value-1,&mut u); }
+    }
+    if k == STMTKIND_GHOST {
+        let mut steps: Vec<u64> = vec_new();
+        core_types::ghost_kinds(&p,d,&mut steps);
+        for i in 0usize..steps.len() { read_ghost(&p,steps[i],&mut u); }
+    }
+    if k == STMTKIND_VARIANTCHECK { read_place(&p,get(&p,d,STMTVARIANTCHECK_PLACE),&mut u); }
+    if k == STMTKIND_DROP { read_place(&p,get(&p,d,STMTDROP_PLACE),&mut u); }
+    if k == STMTKIND_RANGECHECK {
+        read_place(&p,get(&p,d,STMTRANGECHECK_PLACE),&mut u);
+        read_operand(&p,get(&p,d,STMTRANGECHECK_LO),&mut u);
+        read_operand(&p,get(&p,d,STMTRANGECHECK_HI),&mut u);
+    }
+    if k == STMTKIND_SPAWN { read_operands(&p,get(&p,d,STMTSPAWN_ARGS),&mut u); }
+    if k == STMTKIND_WITHLOCK {
+        read_place(&p,get(&p,d,STMTWITHLOCK_MUTEX),&mut u);
+        read_args(&p,get(&p,d,STMTWITHLOCK_ARGS),&mut u);
+    }
+}
+
+fn unused(p: &Image, func: u64, body: &[u64], list: &mut Diagnostics) uses alloc {
+    let locals = get(&p,func,FUNC_LOCALS);
+    let mut u = Uses { locals: vec_new() };
+    for i in 0usize..len(&p,locals) { core_types::append_byte(&mut u.locals,0); }
+    let params = get(&p,func,FUNC_PARAMS);
+    for i in 0usize..len(&p,params) {
+        let param = item(&p,params,i);
+        let local = get(&p,param,PARAM_LOCAL);
+        if local >= u.locals.len() as u64 { continue; }
+        let exclusive = get(&p,param,PARAM_MODE) == PARAMMODE_REFMUT;
+        u.locals[local as usize] = if exclusive { PARAMETER | EXCLUSIVE } else { PARAMETER };
+    }
+    read_clauses(&p,get(&p,func,FUNC_REQUIRES),&mut u);
+    read_clauses(&p,get(&p,func,FUNC_ENSURES),&mut u);
+    read_specs(&p,get(&p,func,FUNC_DECREASES),&mut u);
+    for i in 0usize..body.len() { read_statement(&p,body[i],&mut u); }
+    for i in 0usize..len(&p,locals) {
+        let local = item(&p,locals,i);
+        let origin = get(&p,local,LOCALDECL_ORIGIN);
+        if tag(&p,origin) != LOCALORIGIN_SOURCE || (u.locals[i] & READ) != 0 { continue; }
+        let mut name: Vec<u8> = vec_new();
+        put_text(&p,get(&p,payload(&p,origin),SOURCEORIGIN_NAME),&mut name);
+        if name.len() > 0 && name[0] == 95 { continue; }
+        let mut text: Vec<u8> = vec_new();
+        if (u.locals[i] & PARAMETER) != 0 { put(&mut text,b"unused parameter `"); }
+        else { put(&mut text,b"unused variable `"); }
+        put(&mut text,&name);
+        put(&mut text,b"` in `");
+        put_name(&p,get(&p,func,FUNC_NAME),&mut text);
+        put(&mut text,b"`");
+        let mut note: Vec<u8> = vec_new();
+        put(&mut note,b"if this is intentional, name it `_");
+        put(&mut note,&name);
+        put(&mut note,b"`");
+        warn(&mut list,b"H0004",place(&p,get(&p,local,LOCALDECL_SPAN)),&text,&note);
+    }
+}
+
+// ---- H0005 -----------------------------------------------------------------
+
+// The effects of the calls in a body, as a set of core_types.
+fn charged(p: &Image, body: &[u64]) -> u64 {
+    let fns = get(&p,p.root,PROGRAM_FNS);
+    let mut set = 0u64;
+    for i in 0usize..body.len() {
+        let kind = get(&p,body[i],STMT_KIND);
+        if tag(&p,kind) != STMTKIND_CALL { continue; }
+        let callee = payload(&p,get(&p,payload(&p,kind),STMTCALL_CALLEE));
+        if callee < len(&p,fns) as u64 {
+            set = set | core_types::effect_set(&p,get(&p,item(&p,fns,callee as usize),FUNC_EFFECTS));
+        }
+    }
+    set
+}
+
+fn wide_uses(p: &Image, func: u64, body: &[u64], list: &mut Diagnostics) uses alloc {
+    let effects = get(&p,func,FUNC_EFFECTS);
+    if len(&p,effects) == 0 { return; }
+    let set = charged(&p,&body);
+    for i in 0usize..len(&p,effects) {
+        let effect = item(&p,effects,i);
+        if (set & core_types::effect_bit(effect)) != 0 { continue; }
+        let mut text: Vec<u8> = vec_new();
+        put(&mut text,b"`");
+        put_name(&p,get(&p,func,FUNC_NAME),&mut text);
+        put(&mut text,b"` declares `uses ");
+        core_types::effect_name(effect,&mut text);
+        put(&mut text,b"`, but none of its calls has that effect");
+        warn(&mut list,b"H0005",place(&p,get(&p,func,FUNC_SPAN)),&text,
+            b"a narrower `uses` clause lets callers and the audit see that it performs no such effect");
+    }
+}
+
+// ---- H0007 -----------------------------------------------------------------
+
+// Every operation that runs is the value of a `let` in Core. This finds the
+// operators only. It does not show that anything takes constant time.
+fn runtime_division(p: &Image, func: u64, body: &[u64], list: &mut Diagnostics) uses alloc {
+    for i in 0usize..body.len() {
+        let kind = get(&p,body[i],STMT_KIND);
+        if tag(&p,kind) != STMTKIND_LET { continue; }
+        let rv = get(&p,payload(&p,kind),STMTLET_RV);
+        if tag(&p,rv) != RVALUE_BINARY { continue; }
+        let op = get(&p,payload(&p,rv),RVBINARY_OP);
+        if op != BINOP_DIV && op != BINOP_REM { continue; }
+        let mut text: Vec<u8> = vec_new();
+        if op == BINOP_DIV { put(&mut text,b"executable `/` in `"); }
+        else { put(&mut text,b"executable `%` in `"); }
+        put_name(&p,get(&p,func,FUNC_NAME),&mut text);
+        put(&mut text,b"` is forbidden by --deny-division");
+        warn(&mut list,b"H0007",place(&p,get(&p,body[i],STMT_SPAN)),&text,
+            b"division and remainder can take different amounts of time for different operands");
+    }
+}
+
+// ---- H0002 and H0006 -------------------------------------------------------
+
+fn public_finding(p: &Image, func: u64, code: &[u8], lacks: &[u8], note: &[u8], list: &mut Diagnostics) uses alloc {
+    let mut text: Vec<u8> = vec_new();
+    put(&mut text,b"public function `");
+    put_name(&p,get(&p,func,FUNC_NAME),&mut text);
+    put(&mut text,b"` has no ");
+    put(&mut text,&lacks);
+    warn(&mut list,&code,place(&p,get(&p,func,FUNC_SPAN)),&text,&note);
+}
+
+fn unstated(p: &Image, func: u64, list: &mut Diagnostics) uses alloc {
+    let stated = get(&p,func,FUNC_ENSURES);
+    for i in 0usize..len(&p,stated) {
+        if get(&p,item(&p,stated,i),CLAUSE_ORIGIN) != CLAUSEORIGIN_REFINEMENT { return; }
+    }
+    public_finding(&p,func,b"H0002",b"`ensures` clause",
+        b"its callers can rely on nothing about its result or its `&mut` referents",&mut list);
+}
+
+// Bit 1 for a positive example of each function and bit 2 for a negative one.
+fn polarities(p: &Image) -> Vec<u8> uses alloc {
+    let mut seen: Vec<u8> = vec_new();
+    for i in 0usize..len(&p,get(&p,p.root,PROGRAM_FNS)) { core_types::append_byte(&mut seen,0); }
+    let examples = get(&p,p.root,PROGRAM_EXAMPLES);
+    for i in 0usize..len(&p,examples) {
+        let row = item(&p,examples,i);
+        let callee = get(&p,row,EXAMPLE_CALLEE);
+        if callee >= seen.len() as u64 { continue; }
+        let bit = if get(&p,row,EXAMPLE_POSITIVE) == 1 { 1u8 } else { 2u8 };
+        seen[callee as usize] = seen[callee as usize] | bit;
+    }
+    seen
+}
+
+// ---- The program -----------------------------------------------------------
+
+fn function(s: &Layout, form: &[u8], p: &Image, func: u64, deny_division: bool, list: &mut Diagnostics) uses alloc {
+    let mut body: Vec<u64> = vec_new();
+    let block = get(&p,func,FUNC_BODY);
+    if block != 0 { core_types::statements(&p,block-1,&mut body); }
+    contradictory(&s,&form,&p,get(&p,func,FUNC_NAME),get(&p,func,FUNC_REQUIRES),get(&p,func,FUNC_SPAN),&mut list);
+    unused(&p,func,&body,&mut list);
+    wide_uses(&p,func,&body,&mut list);
+    if deny_division { runtime_division(&p,func,&body,&mut list); }
+}
+
+fn run(p: &Image, files: &Sources, deny_division: bool, list: &mut Diagnostics) -> Option<()> uses alloc {
+    let s = image::schema()?;
+    let form = forms(&s)?;
+    let mut found = diag::diagnostics();
+    for i in 0usize..diag::source_count(&files) { assumptions(&files.texts[i],i,&mut found); }
+    let seen = polarities(&p);
+    let mut outcomes = core_types::outcomes(&p);
+    let fns = get(&p,p.root,PROGRAM_FNS);
+    for i in 0usize..len(&p,fns) {
+        let func = item(&p,fns,i);
+        if get(&p,func,FUNC_INTRINSIC) != 0 { continue; }
+        function(&s,&form,&p,func,deny_division,&mut found);
+        if get(&p,func,FUNC_PUBLIC) == 0 || get(&p,func,FUNC_TEST) == 1 { continue; }
+        unstated(&p,func,&mut found);
+        if (seen[i] & 1) == 0 {
+            public_finding(&p,func,b"H0006",b"positive example",
+                b"the strict policy requires at least one `example f(\xe2\x80\xa6) == \xe2\x80\xa6;`",&mut found);
+        }
+        if (seen[i] & 2) == 0 && !core_types::single_outcome(&p,&mut outcomes,func) {
+            public_finding(&p,func,b"H0006",b"negative example",
+                b"the strict policy requires at least one `example f(\xe2\x80\xa6) != \xe2\x80\xa6;` showing an outcome the contract forbids",
+                &mut found);
+        }
+    }
+    let lemmas = get(&p,p.root,PROGRAM_LEMMAS);
+    for i in 0usize..len(&p,lemmas) {
+        let l = item(&p,lemmas,i);
+        contradictory(&s,&form,&p,get(&p,l,LEMMA_NAME),get(&p,l,LEMMA_REQUIRES),get(&p,l,LEMMA_SPAN),&mut found);
+    }
+    let spec_fns = get(&p,p.root,PROGRAM_SPEC_FNS);
+    for i in 0usize..len(&p,spec_fns) {
+        let f = item(&p,spec_fns,i);
+        contradictory(&s,&form,&p,get(&p,f,SPECFN_NAME),get(&p,f,SPECFN_REQUIRES),get(&p,f,SPECFN_SPAN),&mut found);
+    }
+    diag::sort_with_messages(&mut found);
+    diag::extend(&mut list,&found);
+    Some(())
+}
+
+pub fn lint(p: &Image, files: &Sources, deny_division: bool, list: &mut Diagnostics) uses alloc {
+    // Only memory can be missing here: the schema itself is fixed.
+    match run(&p,&files,deny_division,&mut list) { Some(_) => {}, None => { assert false; }, }
+}

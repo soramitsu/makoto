@@ -1,0 +1,263 @@
+// Read a checked teacher's return value while its interpreter heap is
+// live. Copy only the active labels, leaving earlier examples intact
+// if a field, row or padding byte is invalid.
+use int_heap::Heap;
+use int_heap::V;
+use int_heap::at;
+use int_heap::len;
+use int_heap::kind;
+use core_ids::INTTY_U8;
+
+pub struct Rows {
+    pub width: usize,
+    pub array: bool,
+    pub result_type: Option<u64>,
+}
+
+fn unpack(h: &Heap, value: V, result_type: Option<u64>) -> Option<V> {
+    let v = match result_type {
+        Some(id) => {
+            if kind(value) != int_heap::VARIANT || value.t >> 32 != id
+                || len(&h,value.d) != 1 || h.cells[(value.d as usize)+int_heap::EXTRA] != 0 {
+                return None;
+            }
+            at(&h,value.d,0)
+        },
+        None => value,
+    };
+    if kind(v) != int_heap::VECTOR
+        || len(&h,v.d) as u64 > h.cells[(v.d as usize)+int_heap::EXTRA] { return None; }
+    Some(v)
+}
+
+fn byte(v: V) -> bool {
+    v.t == (int_heap::INT | (INTTY_U8 << 8)) && v.d <= 255
+}
+
+fn discard(out: &mut Vec<u8>, start: usize) -> Option<usize> {
+    while out.len() > start {
+        let last = out.len()-1;
+        let gone = vec_remove(&mut out,last);
+    }
+    None
+}
+
+// No node count means a sequence with its own stopping rule. Aligned
+// output has one row per node, learned output has up to four per node.
+pub fn rows(h: &Heap, value: V, shape: &Rows, nodes: Option<usize>, learned: bool,
+            out: &mut Vec<u8>) -> Option<usize> uses alloc {
+    let width = shape.width;
+    if width == 0 || width > 8 || (!shape.array && width != 1) { return None; }
+    let v = unpack(&h,value,shape.result_type)?;
+    let n = len(&h,v.d);
+    match nodes {
+        Some(count) => {
+            if learned {
+                if count > usize::MAX/4 || n > 4*count { return None; }
+            } else if n != count { return None; }
+        },
+        None => { if learned { return None; } },
+    }
+    let start = out.len();
+    if n > (usize::MAX-start)/width || !vec_try_reserve(&mut out,n*width) { return None; }
+    for i in 0usize..n {
+        let row = at(&h,v.d,i);
+        if shape.array && (kind(row) != int_heap::ARRAY || len(&h,row.d) != width) {
+            return discard(&mut out,start);
+        }
+        for j in 0usize..width {
+            let x = if shape.array { at(&h,row.d,j) } else { row };
+            if !byte(x) { return discard(&mut out,start); }
+            vec_push(&mut out,x.d as u8);
+        }
+    }
+    Some(n)
+}
+
+// A root is a single row of bytes. Per-vertex records instead contain
+// one padded array per field, which the fitter reads in vertex order.
+pub fn fixed(h: &Heap, value: V, record: Option<u64>, width: usize,
+             capacity: Option<usize>, vertices: Option<V>, out: &mut Vec<u8>) -> Option<usize> uses alloc {
+    if width == 0 || width > 8 { return None; }
+    match record {
+        Some(id) => {
+            if kind(value) != int_heap::STRUCT || value.t >> 32 != id || len(&h,value.d) != width {
+                return None;
+            }
+        },
+        None => {
+            if kind(value) != int_heap::ARRAY { return None; }
+            if capacity == None {
+                if len(&h,value.d) != width { return None; }
+            } else if width != 1 { return None; }
+        },
+    }
+    let active = match vertices {
+        Some(column) => {
+            if capacity == None || kind(column) != int_heap::ARRAY { return None; }
+            len(&h,column.d)
+        },
+        None => { if capacity != None { return None; } 1usize },
+    };
+    let cap = match capacity { Some(n) => n, None => 1usize, };
+    if cap == 0 || cap > 4096 || active > cap { return None; }
+    let mut columns = [0u64;8];
+    if capacity != None {
+        for j in 0usize..width {
+            let field = if record == None { value } else { at(&h,value.d,j) };
+            if kind(field) != int_heap::ARRAY || len(&h,field.d) != cap { return None; }
+            columns[j] = field.d;
+        }
+    }
+    let start = out.len();
+    if !vec_try_reserve(&mut out,active*width) { return None; }
+    for i in 0usize..cap {
+        for j in 0usize..width {
+            let x = if capacity == None { at(&h,value.d,j) } else { at(&h,columns[j],i) };
+            if !byte(x) || (i >= active && x.d != 0) { return discard(&mut out,start); }
+            if i < active { vec_push(&mut out,x.d as u8); }
+        }
+    }
+    Some(active)
+}
+
+fn bytes(h: &mut Heap, tag: u64, xs: &[u8]) -> V uses alloc {
+    if xs.len() == 0 { return int_heap::plain(tag); }
+    let d = int_heap::block(&mut h,2*xs.len(),xs.len() as u64);
+    if tag == int_heap::VECTOR { h.cells[(d as usize)+int_heap::EXTRA] = xs.len() as u64; }
+    for i in 0usize..xs.len() {
+        int_heap::set(&mut h,d,i,int_heap::number(INTTY_U8,xs[i] as u64));
+    }
+    V { t: tag, d: d }
+}
+
+// The three teacher returns for the filtering example.
+pub fn training(lengths: &mut [usize]) -> Option<Vec<u8>> uses alloc {
+    if lengths.len() != 3 { return None; }
+    let mut h = int_heap::heap();
+    let shape = Rows { width: 1, array: false, result_type: None };
+    let mut out: Vec<u8> = vec_new();
+    let one = [3u8];
+    let two = [0u8,8];
+    for i in 0usize..3 {
+        let v = if i == 0 { int_heap::plain(int_heap::VECTOR) }
+            else if i == 1 { bytes(&mut h,int_heap::VECTOR,&one) }
+            else { bytes(&mut h,int_heap::VECTOR,&two) };
+        let n = rows(&h,v,&shape,Some(2usize),true,&mut out);
+        int_heap::release(&mut h,v);
+        let count = n?;
+        lengths[i] = count;
+    }
+    Some(out)
+}
+
+#[test]
+fn sequence_labels_can_cross_byte_boundaries() uses alloc {
+    let mut h = int_heap::heap();
+    let shape = Rows { width: 1, array: false, result_type: None };
+    let data = [8u8;256];
+    let mut out: Vec<u8> = vec_new();
+    let first = bytes(&mut h,int_heap::VECTOR,&data[0..255]);
+    let second = bytes(&mut h,int_heap::VECTOR,&data);
+    assert rows(&h,first,&shape,None,false,&mut out) == Some(255usize);
+    assert std::bytes::equal(&out,&data[0..255]);
+    assert rows(&h,second,&shape,None,false,&mut out) == Some(256usize);
+    assert rows(&h,first,&shape,Some(1usize),true,&mut out) == None;
+    assert rows(&h,int_heap::plain(int_heap::VECTOR),&shape,None,false,&mut out) == Some(0usize);
+    assert out.len() == 511 && std::bytes::equal(&out[255..511],&data);
+    int_heap::release(&mut h,first);
+    int_heap::release(&mut h,second);
+    assert h.live == 0;
+}
+
+fn pair(h: &mut Heap, tag: u64, a: V, b: V) -> V uses alloc {
+    let d = int_heap::block(&mut h,4,2);
+    int_heap::set(&mut h,d,0,a);
+    int_heap::set(&mut h,d,1,b);
+    V { t: tag, d: d }
+}
+
+#[test]
+fn fallible_predictions_require_success_and_exact_row_shape() uses alloc {
+    let mut h = int_heap::heap();
+    let shape = Rows { width: 2, array: true, result_type: Some(2u64) };
+    let tag = int_heap::VARIANT | (2u64 << 32);
+    let expected = [4u8,7,8,10];
+    let a = bytes(&mut h,int_heap::ARRAY,&expected[0..2]);
+    let b = bytes(&mut h,int_heap::ARRAY,&expected[2..4]);
+    let v = pair(&mut h,int_heap::VECTOR,a,b);
+    let cap = (v.d as usize)+int_heap::EXTRA;
+    h.cells[cap] = 8;
+    let ok = int_heap::wrap_one(&mut h,tag,v);
+    let mut out: Vec<u8> = vec_new();
+    assert rows(&h,ok,&shape,Some(2usize),false,&mut out) == Some(2usize);
+    for n in 0usize..4 {
+        if n != 2 { assert rows(&h,ok,&shape,Some(n),false,&mut out) == None; }
+    }
+    h.cells[cap] = 1;
+    assert rows(&h,ok,&shape,Some(2usize),false,&mut out) == None;
+    h.cells[cap] = 8;
+    h.cells[(ok.d as usize)+int_heap::EXTRA] = 1;
+    assert rows(&h,ok,&shape,Some(2usize),false,&mut out) == None;
+    h.cells[(ok.d as usize)+int_heap::EXTRA] = 0;
+    let wrong = V { t: int_heap::VARIANT | (3u64 << 32), d: ok.d };
+    assert rows(&h,wrong,&shape,Some(2usize),false,&mut out) == None;
+    int_heap::set(&mut h,b.d,1,int_heap::number(core_ids::INTTY_U16,10));
+    assert rows(&h,ok,&shape,Some(2usize),false,&mut out) == None;
+    int_heap::release(&mut h,ok);
+    for i in 0usize..2 {
+        let row = if i == 0 { int_heap::number(INTTY_U8,8) }
+            else { bytes(&mut h,int_heap::ARRAY,&expected[2..3]) };
+        let single = int_heap::wrap_one(&mut h,int_heap::VECTOR,row);
+        h.cells[(single.d as usize)+int_heap::EXTRA] = 8;
+        let bad = int_heap::wrap_one(&mut h,tag,single);
+        assert rows(&h,bad,&shape,Some(1usize),false,&mut out) == None;
+        int_heap::release(&mut h,bad);
+    }
+    let empty = int_heap::wrap_one(&mut h,tag,int_heap::plain(int_heap::VECTOR));
+    assert rows(&h,empty,&shape,Some(0usize),false,&mut out) == Some(0usize);
+    int_heap::release(&mut h,empty);
+    assert std::bytes::equal(&out,&expected) && h.live == 0;
+}
+
+#[test]
+fn only_active_vertices_become_training_rows() uses alloc {
+    let mut h = int_heap::heap();
+    let mut out: Vec<u8> = vec_new();
+    let expected = [7u8,8,12,9,33,22];
+    assert std::bytes::append(&mut out,&expected[0..2]);
+    let first = [12u8,33,0];
+    let inputs = [4u8,5];
+    let vertices = bytes(&mut h,int_heap::ARRAY,&inputs);
+    let mut second = [9u8,22,0,0];
+    let sizes = [3usize,2,4,3];
+    for i in 0usize..4 {
+        if i == 3 { second[2] = 4; }
+        let a = bytes(&mut h,int_heap::ARRAY,&first);
+        let b = bytes(&mut h,int_heap::ARRAY,&second[0..sizes[i]]);
+        let value = pair(&mut h,int_heap::STRUCT,a,b);
+        let n = fixed(&h,value,Some(0u64),2,Some(3usize),Some(vertices),&mut out);
+        if i == 0 { assert n == Some(2usize); } else { assert n == None; }
+        assert std::bytes::equal(&out,&expected);
+        int_heap::release(&mut h,value);
+    }
+    int_heap::release(&mut h,vertices);
+    assert h.live == 0;
+}
+
+#[test]
+fn rooted_records_keep_field_order_and_type_identity() uses alloc {
+    let mut h = int_heap::heap();
+    let mut out: Vec<u8> = vec_new();
+    let expected = [10u8,3];
+    let tag = int_heap::STRUCT | (1u64 << 32);
+    let v = pair(&mut h,tag,int_heap::number(INTTY_U8,10),int_heap::number(INTTY_U8,3));
+    assert fixed(&h,v,Some(1u64),2,None,None,&mut out) == Some(1usize);
+    let other = V { t: int_heap::STRUCT | (2u64 << 32), d: v.d };
+    assert fixed(&h,other,Some(1u64),2,None,None,&mut out) == None;
+    let array = V { t: int_heap::ARRAY, d: v.d };
+    assert fixed(&h,array,Some(1u64),2,None,None,&mut out) == None;
+    assert std::bytes::equal(&out,&expected);
+    int_heap::release(&mut h,v);
+    assert h.live == 0;
+}

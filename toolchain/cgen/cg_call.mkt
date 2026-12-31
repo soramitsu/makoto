@@ -6,6 +6,7 @@ use image::item;
 use image::len;
 use image::tag;
 use image::payload;
+use cg_suite::supplied;
 use cg_unit::Unit;
 use cg_unit::bad;
 use cg_unit::unsupported;
@@ -56,6 +57,8 @@ use core_ids::HEAPOP_VECREVERSE;
 use core_ids::HEAPOP_VECSWAPREMOVE;
 use core_ids::HEAPOP_VECTRUNCATE;
 use core_ids::HEAPOP_VECTRYRESERVE;
+use core_ids::HOSTOP_ARG;
+use core_ids::HOSTOP_ENVGET;
 use core_ids::INTRINSIC_EPRINTBYTES;
 use core_ids::INTRINSIC_HEAP;
 use core_ids::INTRINSIC_HOST;
@@ -250,6 +253,12 @@ fn constant(p: &Image, u: &mut Unit, value: u64, ty: u64, out: &mut Vec<u8>, fue
         let from = out.len();
         constant(&p,&mut u,get(&p,payload(&p,term),SPECREPEAT_0),inner,&mut out,fuel-1)?;
         let to = out.len();
+        // A short repeat can stand for a large text. Reserve it once.
+        let size = to-from+2;
+        let more = (n-1) as usize;
+        let mut fits = more == 0 || size <= 4611686018427387904/more;
+        if fits { fits = vec_try_reserve(&mut out,size*more+4); }
+        if !fits { unsupported(&mut u,b"constant initializer too large for C emission"); return None; }
         for i in 1u64..n { copy_range(&mut out,from,to); }
         put(&mut out,b" } }");
         return Some(());
@@ -496,7 +505,8 @@ fn host(p: &Image, u: &mut Unit, op: u64, target: u64, args: u64) -> Option<()> 
     core_types::host_name(op,&mut word);
     let name = lit(&mut u.t,&word);
     let left = if target != 0 { f1(&mut u.t,b"# = (uint64_t)",target) } else { lit(&mut u.t,b"(void)") };
-    let s = f3(&mut u.t,b"#mk_#(#);",left,name,list);
+    let test = if op == HOSTOP_ARG || op == HOSTOP_ENVGET { u.test_process } else { u.test_world && supplied(op) };
+    let s = if test { f3(&mut u.t,b"#mk_test_#(#);",left,name,list) } else { f3(&mut u.t,b"#mk_#(#);",left,name,list) };
     line(&mut u,s);
     Some(())
 }
@@ -717,7 +727,8 @@ fn heap(p: &Image, u: &mut Unit, op: u64, f: u64, args: u64, g: &Goal) -> Option
     let ret = cg_types::at(&mut u.ty,&p,get(&p,f,FUNC_RET));
     if op == HEAPOP_VECENVCOPY {
         let v = loan_text(&p,&mut u,args,0)?;
-        let s = f3(&mut u.t,b"mk_vec_env_copy((#).ptr, (#).cap, &(#).len)",v,v,v);
+        let s = if u.test_process { f3(&mut u.t,b"mk_test_vec_env_copy((#).ptr, (#).cap, &(#).len)",v,v,v) }
+            else { f3(&mut u.t,b"mk_vec_env_copy((#).ptr, (#).cap, &(#).len)",v,v,v) };
         assign(&mut u,&g,s);
         return Some(());
     }
@@ -894,7 +905,7 @@ fn sync(p: &Image, u: &mut Unit, op: u64, f: u64, args: u64, g: &Goal) -> Option
         if !cg_text::is(&u.t,adapter,b"0") { u.extra.heap = true; }
         two(&mut u,b"mk_rt_detach(#, #);",x,adapter);
     } else if op == SYNCOP_TASKPARK {
-        let s = f1(&mut u.t,b"(uint64_t)mk_rt_park(#)",x);
+        let s = if u.test_world { f1(&mut u.t,b"(uint64_t)mk_test_rt_park(#)",x) } else { f1(&mut u.t,b"(uint64_t)mk_rt_park(#)",x) };
         assign(&mut u,&g,s);
     } else if op == SYNCOP_TASKUNPARK { one(&mut u,b"mk_rt_unpark(#);",x); }
     else if op == SYNCOP_MUTEXINTOINNER {
@@ -1066,9 +1077,18 @@ pub fn call(p: &Image, u: &mut Unit, dst: u64, id: u64, args: u64, site: u64) ->
     let memo = if row == 0 { 0 } else { cg_memo::cached(&u.reuse,row) };
     let shared = forwarded(&mut u,row,&mut list);
     let n = num(&mut u.t,id);
-    let projected = cg_hints::is_direct(&u.hints,u.cur.index,site);
-    let value = if projected { f2(&mut u.t,b"mk_project_fn#(#)",n,list) }
-        else { if shared { f2(&mut u.t,b"mk_reuse_fn#(#)",n,list) } else { f2(&mut u.t,b"mk_fn#(#)",n,list) } };
+    let projected = cg_memo::is_direct(&u.hints,u.cur.index,site);
+    let passed = cg_route::Route { kind: u.cur.pass, dst: u.cur.pass_dst, src: u.cur.pass_src };
+    if passed.kind != cg_route::NONE {
+        cg_route::request(&mut u,id,&passed);
+        let state = cg_text::either(&mut u.t,u.cur.pass_own,b"&pair",b"pending");
+        list = join(&mut u,list,state);
+    }
+    let routed = if passed.kind == cg_route::NONE { 0 } else { cg_route::name(&mut u,id,&passed) };
+    u.cur.pass = cg_route::NONE;
+    let value = if routed != 0 { f2(&mut u.t,b"#(#)",routed,list) }
+        else { if projected { f2(&mut u.t,b"mk_project_fn#(#)",n,list) }
+        else { if shared { f2(&mut u.t,b"mk_reuse_fn#(#)",n,list) } else { f2(&mut u.t,b"mk_fn#(#)",n,list) } } };
     let target = if target_id == 0 { 0 } else { text_of(&p,&mut u,target_id-1)? };
     if memo != 0 {
         let i = num(&mut u.t,memo-1);

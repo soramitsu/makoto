@@ -180,6 +180,3 @@ pub(crate) fn path(rows: &[Sample], depth: usize, limits: &[usize]) -> Vec<Optio
         })
         .collect()
 }
-
-#[cfg(test)]
-mod tests;

@@ -1,0 +1,423 @@
+// Plan approval. An approved digest binds the portable source plan to the
+// identity of every external tool that the command may run. A tool that the
+// command never runs is an explicit null, and a required identity that
+// cannot be measured satisfies no digest.
+//
+// Interface
+//   gate(r, f, i, o, ...)       compare the plan of an operation that is
+//                               about to run. Nothing was built before it
+//   inspect(r, f, i, ...)       `plan --expect-plan`: which commands of the
+//                               plan the digest approves
+// Both report every changed input against a record of the approved plan:
+// the one in --plan-file, or the one in this root's build history.
+use cert_text::byte;
+use cert_text::fill;
+use cert_text::put;
+use cert_value::Doc;
+use cert_value::NONE;
+use cert_value::find;
+use cert_value::first;
+use cert_value::next;
+use cmd_flags::Flags;
+use cmd_inputs::Inputs;
+use cmd_report::Reporter;
+use cmd_tools::Tools;
+use rc_base::is;
+use rc_base::member;
+use src_object::Object;
+
+const SHOWN: usize = 20;
+
+// Which operations run the native tools: a build only for a program.
+pub const NEVER: usize = 0;
+pub const PROGRAM: usize = 1;
+pub const ALWAYS: usize = 2;
+
+pub struct Operation { pub command: Vec<u8>, pub release: bool, pub asked: usize, pub locked: bool, pub native: usize }
+
+pub fn operation(command: &[u8], asked: usize, locked: bool) -> Operation uses alloc {
+    let mut native = NEVER;
+    if is(&command,b"build") || is(&command,b"build --release") { native = PROGRAM; }
+    if is(&command,b"test --native") { native = ALWAYS; }
+    let words = cert_text::copy(&command);
+    Operation { command: words, release: is(&command,b"build --release"), asked: asked, locked: locked, native: native }
+}
+
+pub fn runs_native(o: &Operation, library: bool) -> bool { o.native == ALWAYS || (o.native == PROGRAM && !library) }
+
+fn runs_lean(asked: usize, i: &Inputs) -> bool {
+    if asked == cmd_inputs::ANY { i.profile == cmd_inputs::LEAN } else { asked == cmd_inputs::LEAN }
+}
+
+// A refusal with one note on each line of `notes`.
+fn refuse(r: &mut Reporter, message: &[u8], notes: &[u8]) uses alloc,io {
+    let mut list = diag::diagnostics();
+    let nowhere = diag::generated();
+    diag::error(&mut list,&rc_kept::NOT_APPROVED,nowhere,&message);
+    let mut start = 0usize;
+    for i in 0usize..notes.len() {
+        if notes[i] != 10 { continue; }
+        diag::note(&mut list,&notes[start..i]);
+        start = i+1;
+    }
+    let files = diag::sources();
+    cmd_report::diagnostics(&mut r,&list,&files);
+}
+
+fn note(notes: &mut Vec<u8>, words: &[u8]) uses alloc { put(&mut notes,&words); byte(&mut notes,10); }
+
+// A record of the approved plan in `d`. `from` is where it was found.
+struct Approved { good: bool, d: Doc, at: usize, from: Vec<u8> }
+
+// A regular file, or nothing with what went wrong in `problem`.
+fn read_input(path: &[u8], problem: &mut Vec<u8>) -> Vec<u8> uses alloc,env,fs {
+    let kind = match host::look(&path,true) { Ok(f) => f.kind, Err(code) => { let words = host::message(code); put(&mut problem,&words); return vec_new(); }, };
+    if kind != host::REGULAR { put(&mut problem,b"expected a regular file"); return vec_new(); }
+    let data = match std::fs::read(&path,1073741824) { Ok(bytes) => bytes, Err(code) => { let words = host::message(code); put(&mut problem,&words); return vec_new(); }, };
+    data
+}
+
+fn unknown(good: bool) -> Approved uses alloc {
+    let d = cert_value::new();
+    Approved { good: good, d: d, at: NONE, from: vec_new() }
+}
+
+// The record in --plan-file must itself have the approved digest. It names
+// changed inputs only after that. Not good after a refusal.
+fn supplied(r: &mut Reporter, f: &Flags, expected: &[u8]) -> Approved uses alloc,env,fs,io {
+    if !cmd_flags::has(&f,b"plan_file") { return unknown(true); }
+    let path = cmd_flags::value(&f,b"plan_file");
+    let mut out = unknown(true);
+    let mut problem: Vec<u8> = vec_new();
+    let source = read_input(&path,&mut problem);
+    if problem.len() == 0 { out.at = cmd_record::parse(&source,&mut out.d,&mut problem); }
+    if problem.len() > 0 {
+        let words = fill(b"cannot use plan record {}: {}",&path,&problem,b"");
+        refuse(&mut r,&words,b"");
+        return unknown(false);
+    }
+    let actual = cmd_record::approval_digest(&out.d,out.at);
+    if !is(&actual,&expected) {
+        let words = fill(b"{} is not the approved plan: its recomputed approval digest is {}, not {}",&path,&actual,&expected);
+        refuse(&mut r,&words,b"the record's own values determine its digest; an edited or outdated record cannot claim the approved digest\n");
+        return unknown(false);
+    }
+    put(&mut out.from,b"plan-file");
+    out
+}
+
+// Look for the approved plan in the build history when no file names it.
+fn recorded(a: &mut Approved, root: &[u8], expected: &[u8]) uses alloc,env,fs {
+    if a.at != NONE { return; }
+    a.at = cmd_history::approved_plan(&root,&expected,&mut a.d);
+    if a.at != NONE { put(&mut a.from,b"build-history"); }
+}
+
+fn put_value(out: &mut Vec<u8>, d: &Doc, n: usize) uses alloc {
+    if n == NONE || cert_value::kind(&d,n) == cert_value::NULL { put(&mut out,b"absent"); return; }
+    let words = cert_value::text(&d,n);
+    put(&mut out,&words);
+}
+
+// A note for each changed input, the first affected step first.
+fn change_notes(notes: &mut Vec<u8>, c: &Doc, list: usize, from: &[u8], emit: &[u8]) uses alloc {
+    let mut count = 0usize;
+    let mut n = first(&c,list);
+    while n != NONE {
+        if count < SHOWN {
+            let input = member(&c,n,b"input");
+            let mut line = fill(b"{}: ",&input,b"",b"");
+            put_value(&mut line,&c,find(&c,n,b"old"));
+            put(&mut line,b" \xe2\x86\x92 ");
+            put_value(&mut line,&c,find(&c,n,b"new"));
+            let step = member(&c,n,b"first_affected_step");
+            let tail = fill(b" (first affects {})",&step,b"",b"");
+            put(&mut line,&tail);
+            note(&mut notes,&line);
+        }
+        count += 1;
+        n = next(&c,n);
+    }
+    if count > SHOWN {
+        let mut line: Vec<u8> = vec_new();
+        cert_text::number(&mut line,(count-SHOWN) as u64);
+        put(&mut line,b" more changed inputs are listed in the plan-approval record");
+        note(&mut notes,&line);
+    }
+    if is(&from,b"plan-file") { note(&mut notes,b"changes are relative to the supplied plan record"); }
+    else if from.len() > 0 { note(&mut notes,b"changes are relative to the approved plan recorded in this root's build history"); }
+    else {
+        let line = fill(b"no record of the approved plan is available here to name the changed inputs; write one with `{}` and supply it with --plan-file",&emit,b"",b"");
+        note(&mut notes,&line);
+    }
+}
+
+fn put_optional(d: &mut Doc, t: usize, name: &[u8], words: &[u8]) uses alloc {
+    if words.len() > 0 { cert_value::put_text(&mut d,t,&name,&words); return; }
+    let none = cert_value::null(&mut d);
+    cert_value::member(&mut d,t,&name,none);
+}
+
+// The members of the message plan-approval that both callers give.
+fn report(d: &mut Doc, f: &Flags, root: &[u8], command: &[u8], source: &[u8], a: &Approved, c: &Doc, list: usize) -> usize uses alloc {
+    let t = cert_value::table(&mut d);
+    let expected = cmd_flags::value(&f,b"expected");
+    let path = cmd_flags::value(&f,b"plan_file");
+    // `changes` and `compared_with` are given only with a comparison.
+    cert_value::put_text(&mut d,t,b"root",&root);
+    cert_value::put_text(&mut d,t,b"command",&command);
+    cert_value::put_text(&mut d,t,b"expected",&expected);
+    cert_value::put_text(&mut d,t,b"source_plan_digest",&source);
+    put_optional(&mut d,t,b"plan_file",&path);
+    put_optional(&mut d,t,b"compared_with",&a.from);
+    if list == NONE { cert_value::put_array(&mut d,t,b"changes"); }
+    else { let rows = cert_value::graft(&mut d,&c,list); cert_value::member(&mut d,t,b"changes",rows); }
+    t
+}
+
+// The class of a list that has this command, or NONE.
+fn class_with(d: &Doc, list: usize, command: &[u8]) -> usize {
+    let mut c = first(&d,list);
+    while c != NONE && !cert_value::has_text(&d,find(&d,c,b"commands"),&command) { c = next(&d,c); }
+    c
+}
+
+pub fn commands(d: &Doc, class: usize) -> Vec<u8> uses alloc { cmd_inputs::joined(&d,find(&d,class,b"commands"),b", ") }
+
+fn command_line(f: &Flags, release: bool, locked: bool, asked: usize, measure: bool) -> Vec<u8> uses alloc {
+    cmd_inputs::plan_command(release,locked,asked,&f.d,f.ask,measure)
+}
+
+// Name another operation of this root that the digest approves. Identities
+// that the command does not need are measured only now, when it is refused.
+fn hint(f: &Flags, i: &Inputs, o: &Operation, expected: &[u8], t: &mut Tools, carried: &Object) -> Vec<u8> uses alloc,env,fs,time {
+    let line = command_line(&f,o.release,o.locked,o.asked,true);
+    let mut k = 0usize;
+    while k < 3 decreases 3-k {
+        // This operation, then the build, or both kinds of release.
+        let mut release = o.release;
+        let mut asked = o.asked;
+        let mut locked = o.locked;
+        if k > 0 { release = !o.release; asked = cmd_inputs::ANY; locked = k == 2; }
+        k += 1;
+        if locked && !release && k == 3 { continue; }
+        let mut d = cert_value::new();
+        let base = cmd_inputs::record(&i,release,asked,locked,&mut d);
+        let list = cert_value::array(&mut d);
+        cmd_inputs::classes(release,i.library,runs_lean(asked,&i),&mut d,list);
+        let mut c = first(&d,list);
+        while c != NONE {
+            let at = c;
+            c = next(&d,c);
+            let mut full = cert_value::new();
+            let mut missing: Vec<u8> = vec_new();
+            let made = cmd_tools::complete(&mut t,&d,base,cert_value::is_true(&d,find(&d,at,b"native")),cert_value::is_true(&d,find(&d,at,b"kernel")),&carried,&mut full,&mut missing);
+            if made == NONE { continue; }
+            let digest = cmd_record::approval_digest(&full,made);
+            if !is(&digest,&expected) { continue; }
+            let shown = commands(&d,at);
+            let mut own = cert_value::new();
+            let rows = cert_value::array(&mut own);
+            cmd_inputs::classes(o.release,i.library,runs_lean(o.asked,&i),&mut own,rows);
+            let mine = class_with(&own,rows,&o.command);
+            let mut required = cert_text::copy(b"");
+            if mine == NONE { put(&mut required,&o.command); } else { let words = commands(&own,mine); put(&mut required,&words); }
+            let mut out = fill(b"{} is the approval digest of `{}` for this root; ",&expected,&shown,b"");
+            let tail = fill(b"`{}` is approved only by the digest printed for `{}` by `{}`",&o.command,&required,&line);
+            put(&mut out,&tail);
+            return out;
+        }
+    }
+    cert_text::copy(b"")
+}
+
+// What an approved command may read, for its history and its builds.
+pub struct Gate { pub good: bool, pub d: Doc, pub record: usize }
+
+fn stopped() -> Gate uses alloc { let d = cert_value::new(); Gate { good: false, d: d, record: NONE } }
+
+// The message of a finished gate.
+fn show_gate(r: &Reporter, f: &Flags, i: &Inputs, o: &Operation, source: &[u8], actual: &[u8], a: &Approved, c: &Doc, list: usize, t: &Tools) uses alloc,io {
+    if !r.json { return; }
+    let expected = cmd_flags::value(&f,b"expected");
+    let mut d = cert_value::new();
+    let row = report(&mut d,&f,&i.root,&o.command,&source,&a,&c,list);
+    let uses_native = runs_native(&o,i.library);
+    let uses_kernel = runs_lean(o.asked,&i);
+    put_optional(&mut d,row,b"actual",&actual);
+    cert_value::put_flag(&mut d,row,b"native_required",uses_native);
+    cert_value::put_flag(&mut d,row,b"kernel_required",uses_kernel);
+    cert_value::put_flag(&mut d,row,b"matched",is(&actual,&expected));
+    cert_value::put_flag(&mut d,row,b"complete",actual.len() > 0);
+    let missing = cert_value::put_array(&mut d,row,b"unmeasured");
+    if actual.len() == 0 {
+        if uses_native && t.native == cmd_tools::FAILED { cert_value::push_text(&mut d,missing,&cmd_tools::COMPILER); }
+        if uses_native && t.host == cmd_tools::FAILED { cert_value::push_text(&mut d,missing,&cmd_tools::HOST_INPUTS); }
+        if uses_kernel && t.kernel == cmd_tools::FAILED { cert_value::push_text(&mut d,missing,&cmd_tools::LEAN_KERNEL); }
+    }
+    cmd_report::record(&r,b"plan-approval",&mut d,row);
+}
+
+// Refuse the command unless its plan is the approved one. A refusal comes
+// before any generator, prover or compiler has run.
+pub fn gate(r: &mut Reporter, f: &Flags, root: &[u8], i: &Inputs, o: &Operation, t: &mut Tools, carried: &Object) -> Gate uses alloc,env,fs,io,time {
+    let expected = cmd_flags::value(&f,b"expected");
+    let mut a = supplied(&mut r,&f,&expected);
+    if !a.good { return stopped(); }
+    let mut d = cert_value::new();
+    let base = cmd_inputs::record(&i,o.release,o.asked,o.locked,&mut d);
+    let source = cmd_record::plan_digest(&d,base);
+    let uses_native = runs_native(&o,i.library);
+    let uses_kernel = runs_lean(o.asked,&i);
+    let mut full = cert_value::new();
+    let mut missing: Vec<u8> = vec_new();
+    let made = cmd_tools::complete(&mut t,&d,base,uses_native,uses_kernel,&carried,&mut full,&mut missing);
+    let none = cert_value::new();
+    let nothing = unknown(true);
+    if made == NONE {
+        let mut why = diag::diagnostics();
+        cmd_tools::reasons(&t,uses_native,uses_kernel,&mut why);
+        let files = diag::sources();
+        cmd_report::diagnostics(&mut r,&why,&files);
+        let words = fill(b"the plan of `{}` is incomplete: the identity of the {} cannot be measured on this host, so it cannot satisfy --expect-plan; nothing was built",&o.command,&missing,b"");
+        refuse(&mut r,&words,b"a required tool identity is never replaced by null\n");
+        show_gate(&r,&f,&i,&o,&source,b"",&nothing,&none,NONE,&t);
+        return stopped();
+    }
+    let actual = cmd_record::approval_digest(&full,made);
+    if is(&actual,&expected) {
+        let mut binds = 0u64;
+        if uses_native && cmd_tools::binds_host(&d,base,t.needs) { binds = cmd_tools::bound(&d,base,t.needs); }
+        rc_kept::seal(&mut t.k,o.release,binds);
+        let words = fill(b"approval digest {} matches --expect-plan",&actual,b"",b"");
+        cmd_report::status(&r,b"Kamotsu",&words);
+        show_gate(&r,&f,&i,&o,&source,&actual,&nothing,&none,NONE,&t);
+        return Gate { good: true, d: full, record: made };
+    }
+    recorded(&mut a,&root,&expected);
+    let mut c = cert_value::new();
+    let mut list = NONE;
+    if a.at != NONE { let found = cmd_record::changes(&a.d,a.at,&full,made); list = cert_value::graft(&mut c,&found,0); }
+    let mut notes: Vec<u8> = vec_new();
+    if is(&expected,&source) {
+        let line = command_line(&f,o.release,o.locked,o.asked,true);
+        let words = fill(b"{} is the source plan digest of this operation; --expect-plan takes the approval digest printed by `{}`",&expected,&line,b"");
+        note(&mut notes,&words);
+    } else {
+        let words = hint(&f,&i,&o,&expected,&mut t,&carried);
+        if words.len() > 0 { note(&mut notes,&words); }
+    }
+    let mut own = cert_value::new();
+    let rows = cert_value::array(&mut own);
+    cmd_inputs::classes(o.release,i.library,uses_kernel,&mut own,rows);
+    let mine = class_with(&own,rows,&o.command);
+    let mut class = cert_text::copy(b"");
+    if mine == NONE { put(&mut class,b"build"); } else { let name = cert_value::text(&own,first(&own,find(&own,mine,b"names"))); put(&mut class,&name); }
+    let line = command_line(&f,o.release,o.locked,o.asked,false);
+    let emit = fill(b"{} --emit FILE --for {}",&line,&class,b"");
+    change_notes(&mut notes,&c,list,&a.from,&emit);
+    let words = fill(b"`{}` refused before building: its approval digest is {}, but --expect-plan approved {}",&o.command,&actual,&expected);
+    refuse(&mut r,&words,&notes);
+    show_gate(&r,&f,&i,&o,&source,&actual,&a,&c,list,&t);
+    stopped()
+}
+
+// `classes` is a list in `d` whose members also hold `record`, a node of
+// `full`, or -1 and `missing`. `base` is the record without tools.
+pub fn inspect(r: &mut Reporter, f: &Flags, root: &[u8], i: &Inputs, release: bool, locked: bool, asked: usize, d: &Doc, base: usize, classes: usize, full: &Doc) -> bool uses alloc,env,fs,io {
+    let expected = cmd_flags::value(&f,b"expected");
+    let mut a = supplied(&mut r,&f,&expected);
+    if !a.good { return false; }
+    let source = cmd_record::plan_digest(&d,base);
+    let mut matched = NONE;
+    let mut whole = true;
+    let mut c = first(&d,classes);
+    while c != NONE {
+        let at = cert_value::value(&d,find(&d,c,b"record"));
+        if at < 0 { whole = false; }
+        else if matched == NONE {
+            let digest = cmd_record::approval_digest(&full,at as usize);
+            if is(&digest,&expected) { matched = c; }
+        }
+        c = next(&d,c);
+    }
+    let mut changed = cert_value::new();
+    let mut list = NONE;
+    if matched == NONE {
+        recorded(&mut a,&root,&expected);
+        if a.at != NONE {
+            let found = nearest(&a,&d,base,classes,&full);
+            list = cert_value::graft(&mut changed,&found,0);
+        }
+    }
+    if matched != NONE {
+        let shown = commands(&d,matched);
+        let words = fill(b"{} is the approval digest of `{}` for this plan",&expected,&shown,b"");
+        cmd_report::status(&r,b"Kamotsu",&words);
+    } else {
+        let mut notes: Vec<u8> = vec_new();
+        if is(&expected,&source) { let words = fill(b"{} is the source plan digest; --expect-plan takes an approval digest",&expected,b"",b""); note(&mut notes,&words); }
+        c = first(&d,classes);
+        while c != NONE {
+            if cert_value::value(&d,find(&d,c,b"record")) < 0 {
+                let shown = commands(&d,c);
+                let missing = member(&d,c,b"missing");
+                let words = fill(b"the approval digest of `{}` is unavailable: the identity of the {} cannot be measured",&shown,&missing,b"");
+                note(&mut notes,&words);
+            }
+            c = next(&d,c);
+        }
+        let line = command_line(&f,release,locked,asked,false);
+        let emit = fill(b"{} --emit FILE --for CLASS",&line,b"",b"");
+        change_notes(&mut notes,&changed,list,&a.from,&emit);
+        let words = fill(b"{} is not an approval digest of this plan of `{}`",&expected,&i.root,b"");
+        refuse(&mut r,&words,&notes);
+    }
+    if r.json {
+        let mut out = cert_value::new();
+        let nothing = unknown(true);
+        let row = if matched == NONE { report(&mut out,&f,&i.root,b"plan",&source,&a,&changed,list) }
+            else { report(&mut out,&f,&i.root,b"plan",&source,&nothing,&changed,NONE) };
+        cert_value::put_flag(&mut out,row,b"matched",matched != NONE);
+        cert_value::put_flag(&mut out,row,b"complete",whole);
+        if matched == NONE { let none = cert_value::null(&mut out); cert_value::member(&mut out,row,b"approves",none); }
+        else { let copy = cert_value::graft(&mut out,&d,find(&d,matched,b"commands")); cert_value::member(&mut out,row,b"approves",copy); }
+        let rows = cert_value::put_array(&mut out,row,b"unmeasured");
+        c = first(&d,classes);
+        while c != NONE {
+            if cert_value::value(&d,find(&d,c,b"record")) < 0 {
+                let one = cert_value::table(&mut out);
+                cert_value::push(&mut out,rows,one);
+                let copy = cert_value::graft(&mut out,&d,find(&d,c,b"commands"));
+                cert_value::member(&mut out,one,b"commands",copy);
+                let missing = member(&d,c,b"missing");
+                cert_value::put_text(&mut out,one,b"identities",&missing);
+            }
+            c = next(&d,c);
+        }
+        cmd_report::record(&r,b"plan-approval",&mut out,row);
+    }
+    matched != NONE
+}
+
+fn has_tool(d: &Doc, r: usize, name: &[u8]) -> bool { cert_value::kind(&d,find(&d,r,&name)) == cert_value::TABLE }
+
+// The changes since the approved record, in the class whose tools it names,
+// else in the first measured class, else in the source plan.
+fn nearest(a: &Approved, d: &Doc, base: usize, classes: usize, full: &Doc) -> Doc uses alloc {
+    let mut any = NONE;
+    let mut c = first(&d,classes);
+    while c != NONE {
+        let at = cert_value::value(&d,find(&d,c,b"record"));
+        if at >= 0 {
+            if any == NONE { any = at as usize; }
+            if cert_value::is_true(&d,find(&d,c,b"native")) == has_tool(&a.d,a.at,b"native")
+                && cert_value::is_true(&d,find(&d,c,b"kernel")) == has_tool(&a.d,a.at,b"kernel") {
+                return cmd_record::changes(&a.d,a.at,&full,at as usize);
+            }
+        }
+        c = next(&d,c);
+    }
+    if any != NONE { return cmd_record::changes(&a.d,a.at,&full,any); }
+    cmd_record::changes(&a.d,a.at,&d,base)
+}

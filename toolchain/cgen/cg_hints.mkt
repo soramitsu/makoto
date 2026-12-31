@@ -8,6 +8,9 @@ use image::len;
 use image::tag;
 use image::payload;
 use cg_types::Types;
+use cg_memo::Hints;
+use cg_unit::push;
+use cg_unit::zeros;
 use core_ids::ARG_MUT;
 use core_ids::ARG_VALUE;
 use core_ids::ARRAYTY_0;
@@ -53,35 +56,6 @@ use core_ids::STMTSWITCH_ARMS;
 use core_ids::TY_ARRAY;
 use core_ids::TY_INT;
 use core_ids::TY_STRUCT;
-
-fn push(list: &mut Vec<u64>, v: u64) uses alloc {
-    let ok = vec_try_reserve(&mut list,1);
-    assert ok;
-    vec_push(&mut list,v);
-}
-fn zeros(list: &mut Vec<u64>, n: usize) uses alloc {
-    cg_text::cut(&mut list,0);
-    for _i in 0usize..n { push(&mut list,0); }
-}
-
-pub struct Hints {
-    // Per function: the site plus one of its counting loop, and flags.
-    pub site: Vec<u64>,
-    pub inline: Vec<u64>,
-    pub projected: Vec<u64>,
-    // Pairs of a caller and a call site that use the inlined producer.
-    pub direct: Vec<u64>,
-}
-pub fn none() -> Hints uses alloc { Hints { site: vec_new(), inline: vec_new(), projected: vec_new(), direct: vec_new() } }
-
-pub fn is_inline(h: &Hints, id: u64) -> bool { h.inline.len() != 0 && h.inline[id as usize] == 1 }
-pub fn is_projected(h: &Hints, id: u64) -> bool { h.projected.len() != 0 && h.projected[id as usize] == 1 }
-pub fn loop_site(h: &Hints, id: u64) -> u64 { if h.site.len() == 0 { 0 } else { h.site[id as usize] } }
-pub fn is_direct(h: &Hints, caller: u64, site: u64) -> bool {
-    let mut i = 0usize;
-    while i < h.direct.len() { if h.direct[i] == caller && h.direct[i+1] == site { return true; } i += 2; }
-    false
-}
 
 fn empty(p: &Image, f: u64, field: usize) -> bool { len(&p,get(&p,f,field)) == 0 }
 fn callee_of(p: &Image, s: u64) -> u64 { payload(&p,get(&p,cg_core::part(&p,s),STMTCALL_CALLEE)) }
@@ -550,7 +524,7 @@ fn projections(p: &Image, ts: &mut Types, memo: &cg_memo::Reuse, h: &mut Hints) 
 }
 
 pub fn analyze(p: &Image, ts: &mut Types, memo: &cg_memo::Reuse) -> Hints uses alloc {
-    let mut h = none();
+    let mut h = cg_memo::no_hints();
     let count = cg_core::fn_count(&p);
     zeros(&mut h.site,count);
     zeros(&mut h.inline,count);

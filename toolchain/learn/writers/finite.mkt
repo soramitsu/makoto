@@ -1,0 +1,207 @@
+// Finite graph and tree replay for two entries in a checked Core image.
+// Validate the complete domain and count it before the first invocation.
+// The package driver remains responsible for source and program identity.
+use std::json_object::take;
+use std::json_value::unsigned;
+use std::json_value::string;
+use std::json::element;
+use std::bytes::equal;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use image::Image;
+use paired::Stats;
+
+pub struct Domain {
+    tree: bool,
+    nodes: usize,
+    edges: usize,
+    values: Vec<i64>,
+    steps: Vec<u64>,
+    pub all: bool,
+}
+
+pub fn domain(input: &[u8]) -> Option<Domain> uses alloc {
+    if input.len() > 65536 { return None; }
+    let doc = std::json_text::compact(&input)?;
+    let mut keys = std::json_object::cursor(&doc,0)?;
+    let kind = take(&mut keys,b"kind")?;
+    let name = string(&doc,kind)?;
+    let tree = equal(&name,b"tree");
+    if !tree && !equal(&name,b"graph") { return None; }
+    let max_nodes = take(&mut keys,b"max_nodes")?;
+    let n = unsigned(&doc,max_nodes)?;
+    if n == 0 || n > 16 { return None; }
+    let mut m = 0u64;
+    if !tree {
+        let max_edges = take(&mut keys,b"max_edges")?;
+        m = unsigned(&doc,max_edges)?;
+        if m > 16 { return None; }
+    }
+    let at = take(&mut keys,b"values")?;
+    if doc[at] != 91 || doc[at+1] == 93 { return None; }
+    let mut values: Vec<i64> = vec_new();
+    let mut pos = at+1;
+    while doc[pos] != 93 {
+        if values.len() == 256 || !vec_try_reserve(&mut values,1) { return None; }
+        let item = element(&doc,pos)?;
+        let v = std::json_value::signed(&doc,pos)?;
+        if (!tree && (v < 0 || v > 255)) || (v == 0 && doc[pos] == 45) { return None; }
+        vec_push(&mut values,v);
+        pos = item.next;
+    }
+    let mut steps: Vec<u64> = vec_new();
+    match take(&mut keys,b"steps") {
+        Some(start) => {
+            if doc[start] != 91 || doc[start+1] == 93 { return None; }
+            pos = start+1;
+            while doc[pos] != 93 {
+                let item = element(&doc,pos)?;
+                let k = unsigned(&doc,pos)?;
+                if !vec_try_reserve(&mut steps,1) { return None; }
+                vec_push(&mut steps,k);
+                pos = item.next;
+            }
+        },
+        None => {},
+    }
+    let mut all = false;
+    match take(&mut keys,b"allocation") {
+        Some(index) => {
+            let mode = string(&doc,index)?;
+            all = equal(&mode,b"all");
+            if !all && !equal(&mode,b"success") { return None; }
+        },
+        None => {},
+    }
+    if keys.keys.len() != 0 { return None; }
+    Some(Domain { tree: tree, nodes: n as usize, edges: m as usize, values: values, steps: steps, all: all })
+}
+
+// Serialize the parsed plan, so spelling, whitespace and an explicit
+// default allocation mode have no effect on the report.
+pub fn describe(out: &mut std::byte_writer::Writer, d: &Domain) uses alloc {
+    if d.tree {
+        put(&mut out,b"{\"kind\":\"tree\"");
+    } else {
+        put(&mut out,b"{\"kind\":\"graph\",\"max_edges\":");
+        number(&mut out,d.edges as u64);
+    }
+    put(&mut out,b",\"max_nodes\":");
+    number(&mut out,d.nodes as u64);
+    put(&mut out,b",\"values\":[");
+    for i in 0usize..d.values.len() {
+        if i != 0 { put(&mut out,b","); }
+        std::byte_writer::integer(&mut out,d.values[i]);
+    }
+    put(&mut out,b"]");
+    if d.steps.len() != 0 {
+        put(&mut out,b",\"steps\":[");
+        for i in 0usize..d.steps.len() {
+            if i != 0 { put(&mut out,b","); }
+            number(&mut out,d.steps[i]);
+        }
+        put(&mut out,b"]");
+    }
+    if d.all { put(&mut out,b",\"allocation\":\"all\""); }
+    put(&mut out,b"}");
+}
+
+// Step count is the low digit of the domain rank. It does not affect
+// the input columns, so the references remain valid across those calls.
+fn run(x: &mut int_state::Exec, p: &Image, pair: paired::Pair, args: &mut [u64], d: &Domain,
+       before: Stats) -> Option<Stats> uses alloc, io {
+    if d.steps.len() == 0 { return paired::compare(&mut x,&p,pair,&args,before); }
+    let last = args.len()-1;
+    let mut total = before;
+    for i in 0usize..d.steps.len() {
+        args[last] = d.steps[i];
+        let updated = paired::compare(&mut x,&p,pair,&args,total)?;
+        total = updated;
+    }
+    Some(total)
+}
+
+fn first(d: &Domain) -> Option<u64> {
+    if d.steps.len() == 0 { return None; }
+    Some(d.steps[0])
+}
+
+fn graphs(p: &Image, pair: paired::Pair, c: graph_args::Channels, d: &Domain)
+    -> Option<Stats> uses alloc, io {
+    if c.rooted || c.steps != (d.steps.len() != 0) { return None; }
+    let mut values: Vec<u8> = vec_new();
+    if !vec_try_reserve(&mut values,d.values.len()) { return None; }
+    for i in 0usize..d.values.len() { vec_push(&mut values,d.values[i] as u8); }
+    let count = graph_domain::count(c.nodes,c.edges,d.nodes,d.edges,&values,&d.steps)?;
+    let mut x = observe::session(&p)?;
+    let mut totals = paired::start();
+    for n in 1usize..d.nodes+1 {
+        for m in 0usize..d.edges+1 {
+            let size = graph_domain::block_count(c.nodes,c.edges,n,m,values.len(),0)?;
+            for rank in 0usize..size {
+                let g = graph_domain::graph(c.nodes,c.edges,n,m,&values,rank)?;
+                let mut args = graph_args::arguments(&mut x.h,c,&g,first(&d))?;
+                let answer = run(&mut x,&p,pair,&mut args,&d,totals);
+                graph_args::release(&mut x.h,&args);
+                match answer { Some(stats) => { totals = stats; }, None => { return None; }, }
+            }
+        }
+    }
+    if totals.inputs == 0 || totals.inputs != count { return None; }
+    Some(totals)
+}
+
+fn trees(p: &Image, pair: paired::Pair, t: tree_input::Tree, d: &Domain)
+    -> Option<Stats> uses alloc, io {
+    // The bootstrap compiler borrows signed slices from a local array.
+    let mut values = [0i64;256];
+    for i in 0usize..d.values.len() { values[i] = d.values[i]; }
+    let plan = tree_domain::plan(&p,t,d.nodes,&values[0..d.values.len()],&d.steps)?;
+    let mut x = observe::session(&p)?;
+    let mut totals = paired::start();
+    for n in 1usize..d.nodes+1 {
+        for rank in 0usize..plan.sizes[n] {
+            let nodes = tree_domain::tree(&p,t,&plan,n,&values[0..d.values.len()],rank)?;
+            let mut args = tree_input::arguments(&mut x.h,&p,t,&nodes,first(&d))?;
+            let answer = run(&mut x,&p,pair,&mut args,&d,totals);
+            tree_input::release(&mut x.h,&args);
+            match answer { Some(stats) => { totals = stats; }, None => { return None; }, }
+        }
+    }
+    if totals.inputs == 0 || totals.inputs != plan.total { return None; }
+    Some(totals)
+}
+
+pub fn replay(p: &Image, teacher: usize, candidate: usize, input: &[u8])
+    -> Option<Stats> uses alloc, io {
+    let d = domain(&input)?;
+    evaluate(&p,teacher,candidate,&d)
+}
+
+pub fn evaluate(p: &Image, teacher: usize, candidate: usize, d: &Domain)
+    -> Option<Stats> uses alloc, io {
+    let pair = paired::pair(&p,teacher,candidate,d.all)?;
+    if d.tree {
+        let t = tree_input::read(&p,teacher)?;
+        return trees(&p,pair,t,&d);
+    }
+    let c = graph_args::read(&p,teacher)?;
+    graphs(&p,pair,c,&d)
+}
+
+fn rejected(input: &[u8]) -> bool uses alloc {
+    match domain(&input) { Some(_) => false, None => true, }
+}
+
+#[test]
+fn refuse_ambiguous_or_incomplete_domains() uses alloc {
+    assert rejected(b"{\"kind\":\"tree\",\"max_nodes\":1,\"values\":[1],\"steps\":null}");
+    assert rejected(b"{\"kind\":\"tree\",\"max_nodes\":1,\"values\":[1],\"steps\":[]}");
+    assert rejected(b"{\"kind\":\"tree\",\"max_nodes\":1,\"values\":[1],\"allocation\":\"always\"}");
+    assert rejected(b"{\"kind\":\"tree\",\"max_nodes\":1,\"values\":[1],\"max_edges\":0}");
+    assert rejected(b"{\"kind\":\"tree\",\"max_nodes\":1,\"values\":[1],\"k\\u0069nd\":\"tree\"}");
+    assert rejected(b"{\"kind\":\"graph\",\"max_nodes\":1,\"values\":[0]}");
+    assert rejected(b"{\"kind\":\"graph\",\"max_nodes\":1,\"values\":[256],\"max_edges\":1}");
+    assert rejected(b"{\"kind\":\"graph\",\"max_nodes\":1,\"values\":[-1],\"max_edges\":1}");
+    assert rejected(b"{\"kind\":\"graph\",\"max_nodes\":1,\"values\":[],\"max_edges\":1}");
+}

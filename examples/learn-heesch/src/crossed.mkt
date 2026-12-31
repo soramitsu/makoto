@@ -241,6 +241,14 @@ fn sorted_out(key: u128, n: usize, family: usize, depth: usize) -> usize uses al
         for i in 0usize..sift::WIDTH { state[i] = t.out[c*sift::WIDTH+i]; }
         sift::choose(&state, n, 5, &mut marks);
         assert sift::inside(&state, n, &marks);
+        // The balance test against every member of the set.
+        let groups = sift::choose(&state, n, 0, &mut marks);
+        let mut even = false;
+        for pick in 0usize..(1usize << (groups as u32)) {
+            sift::choose(&state, n, pick, &mut marks);
+            if edges::excess(&marks, n) == 0 { even = true; }
+        }
+        assert sift::balanced(&state, n) == even;
     }
     hits
 }
@@ -304,4 +312,127 @@ fn block_sizes() uses alloc {
         let shape = realize::plain(&one, scale);
         assert shape.len() == 2*sizes[scale];
     }
+}
+
+// The study of large shapes against the older one for small shapes.
+#[test]
+fn plain_studies_agree_with_the_survey() uses alloc {
+    let shapes = larger::complete(7);
+    let mut kinds = [0usize; 3];
+    let mut equal = 0usize;
+    let mut hard = 0usize;
+    for i in 0usize..shapes.len()/2 {
+        let key = point::get(&shapes, i);
+        // Few shapes have a finite corona number, so take the ones without
+        // an easy tiling first and only some of the others.
+        if hard == 14 || !hex::hole_free(key, 7) { continue; }
+        if survey::tiling(key, 7, 1, 2) == 0 { hard += 1; } else if i % 41 != 0 { continue; }
+        let cells = list(key, 7);
+        let v = survey::classify(key, 7, 3000);
+        let r = plain::study(&cells, 1, survey::LARGEST, 3);
+        kinds[v.kind] += 1;
+        if v.kind == survey::TILES { assert r.copies != 0 && !r.refuted; }
+        if v.kind == survey::EXACT {
+            // The study may stop at a limit, but never above the exact value.
+            assert r.copies == 0 && r.coronas <= v.coronas;
+            if r.outcome == corona::EXHAUSTED { assert r.coronas == v.coronas; equal += 1; }
+            if r.refuted { assert v.loose <= r.coronas; }
+        }
+        // A damaged copy may never share the stored form.
+        let mut all: Vec<usize> = vec_new();
+        let mut ends: Vec<usize> = vec_new();
+        plain::store(&mut all, &mut ends, &cells);
+        assert plain::stored(&all, &ends, &cells) && !plain::stored(&all, &ends, &cells[0..12]);
+    }
+    assert kinds[survey::TILES] > 0 && kinds[survey::EXACT] > 0 && equal > 0;
+}
+
+#[test]
+fn listed_tiles_replay() uses io, alloc {
+    let mut f = marked::new();
+    let mut finds = matching::none();
+    matching::cover(2, edges::PAIRS, 1, 4, 5000, &mut f, &mut finds, false);
+    let all = matching::count(&finds);
+    assert all > 0;
+    for ranked in 0usize..2 {
+        let mut rng = [5u64];
+        matching::order(3, edges::PAIRS, ranked == 1, 300, &mut rng, &mut f, &mut finds, false);
+    }
+    let end = matching::count(&finds);
+    assert end > all;
+    // The same seed and limits give the same list again.
+    let mut again = matching::none();
+    for ranked in 0usize..2 {
+        let mut rng = [5u64];
+        matching::order(3, edges::PAIRS, ranked == 1, 300, &mut rng, &mut f, &mut again, false);
+    }
+    assert matching::count(&again) == end-all;
+    for i in 0usize..edges::ROW*(end-all) { assert again.marks[i] == finds.marks[edges::ROW*all+i]; }
+    let mut marks = [0usize; 60];
+    for i in 0usize..end {
+        let key = point::get(&finds.keys, i);
+        let n = finds.cells[i];
+        for e in 0usize..6*n { marks[e] = finds.marks[edges::ROW*i+e]; }
+        let r = edges::probe(&mut f, key, n, &marks, finds.family[i], 5000, 3);
+        assert r.depth > 0 && (r.depth >= finds.depth[i] || r.depth == 3);
+        let tile = marked::described(key, n, &marks);
+        assert edges::tiling(&f, &tile, true, 1, 4, 300).copies == 0;
+        for j in 0usize..i {
+            if i >= all || point::get(&finds.keys, j) != key { continue; }
+            let mut other = [0usize; 60];
+            for e in 0usize..6*n { other[e] = finds.marks[edges::ROW*j+e]; }
+            assert marked::canonical(key, n, &marks) != marked::canonical(key, n, &other);
+        }
+    }
+}
+
+#[test]
+fn sampled_shapes_are_allowed() uses alloc {
+    let mut rng = [3u64];
+    let mut again = [3u64];
+    let mut changed = 0usize;
+    for i in 0usize..10 {
+        let shape = sample::grown(18+i, &mut rng);
+        let next = sample::moved(&shape, &mut rng);
+        let first = sample::grown(18+i, &mut again);
+        let second = sample::moved(&first, &mut again);
+        assert wide::same(&shape, &first) && wide::same(&next, &second);
+        assert shape.len() == 36+2*i && next.len() == shape.len();
+        assert wide::allowed(&shape) && wide::allowed(&next);
+        if !wide::same(&shape, &next) { changed += 1; }
+        // The reported depth is checked, and the block of the same size tiles.
+        let r = sample::trial(&shape, 100);
+        assert r.depth <= matching::CAP && (r.depth > 0 || r.copies == 0);
+        let even_block = block(6+i%2, 18);
+        let even = sample::trial(&even_block, 100);
+        assert even.depth > 0 && even.copies != 0;
+    }
+    assert changed > 0;
+}
+
+// This tile passes every corona test, and its smallest period has twelve
+// copies. A shorter period search would have left it as a false lead.
+#[test]
+fn a_long_period_is_found_and_converts() uses alloc {
+    let mut marks = [0usize; 60];
+    let given = [4usize, 3, 2, 2, 2, 2, 2, 2, 3, 4, 2, 3];
+    for i in 0usize..12 { marks[i] = given[i]; }
+    let tile = marked::described(0x0100, 2, &marks);
+    let mut f = marked::new();
+    marked::load(&mut f, 0x0100, 2, &marks, 12);
+    assert marked::run(&mut f, &tile, true, 4, 2000) == corona::REACHED;
+    let mut c = marked::cycles(&f, 3000);
+    for copies in 1usize..6 { assert !cycle::find(&mut c, copies) && c.cut == 0; }
+    assert cycle::find(&mut c, 12);
+    let place = cycle::tiles(&c);
+    let cells = marked::repeated(&f, &place);
+    assert cells.len() == 12*16 && check::matched_periodic(&tile, true, &cells, c.a, c.b, c.d);
+    // The same tiling with plain blocks of 25 cells, on a grid five times
+    // as coarse.
+    let shape = realize::plain(&tile, realize::LARGE);
+    let mut blocks = realize::patch(&cells, 2, realize::LARGE);
+    assert shape.len() == 100 && wide::allowed(&shape);
+    assert check::covered_periodic(&shape, &blocks, 5*c.a, 5*c.b, 5*c.d);
+    blocks[0] += 1;
+    assert !check::covered_periodic(&shape, &blocks, 5*c.a, 5*c.b, 5*c.d);
 }

@@ -1,0 +1,98 @@
+; A parser returning in a larger byte buffer cannot improve the
+; representation of an arbitrary cursor. Use the actual word bounds
+; to prove that the offset written to a name record is a numeral.
+(def PtBelow (-> BiI Prop)
+  (fn z BiI (Pi i BiI (-> (BiLe i z) (BiNat i)))))
+(thm PtNatural
+  (-> BiInj BiSep (Pi z BiI (-> (BiNat z) (PtBelow z))))
+  (fn inj BiInj sep BiSep z BiI nat (BiNat z)
+    (nat PtBelow
+      (fn i BiI le (BiLe i BiZ)
+        (BiSym i BiZ (BiZeroOnly sep i le) BiNat (BiSelf BiZ)))
+      (fn k BiI ih (PtBelow k) i BiI le (BiLe i (BiS k))
+        (MtSplit i (BiS k) le (BiNat i)
+          (fn eq (BiEq i (BiS k))
+            (BiSym i (BiS k) eq BiNat (BiNext BiZ k (ih k (BiSelf k)))))
+          (fn lt (BiLt i (BiS k)) (ih i (BiDown inj i k lt))))))))
+(thm PtOffset
+  (-> BiInj BiSep (Pi s ByteStream z BiI i BiI a BiI b BiI
+    (-> (BiNat z) (BlWord s z i a b) (BiNat a))))
+  (fn inj BiInj sep BiSep s ByteStream z BiI i BiI a BiI b BiI nat (BiNat z) token (BlWord s z i a b)
+    (BlWordBounds inj sep s z i a b token (BiNat a)
+      (fn le (BiLe i a) bounds (And (BiLt a b) (BiLe b z))
+        (bounds (BiNat a) (fn ab (BiLt a b) bz (BiLe b z)
+          (PtNatural inj sep z nat a (BiTrans a b z (BbWeak a b ab) bz))))))))
+
+; A pass is proved from a mutable run, never supplied as a trace rule.
+; It quantifies over every interpretation of the current active rows.
+; Even a term with no names must restore used and preserve all rows
+; below used. Writes in inactive slots may survive.
+(type PtFact (-> PaCtx Prop))
+(def PtFrame (-> PlTable BiI PlTable BiI Prop Prop)
+  (fn A PlTable u BiI B PlTable v BiI P Prop
+    (Pi p Prop (-> (-> (BiEq u v) (PlUpdates u A B) P p) p))))
+(def PtPass (-> PzGlobal PzBind MdNames PlTable BiI PlTable BiI PtFact Prop)
+  (fn decl PzGlobal bind PzBind N MdNames A PlTable u BiI B PlTable v BiI P PtFact
+    (Pi T PlStack L PaCtx (-> (PzPacked decl bind A u T N L)
+      (PtFrame A u B v (P L))))))
+(thm PtMap
+  (Pi decl PzGlobal bind PzBind N MdNames A PlTable u BiI B PlTable v BiI P PtFact Q PtFact
+    (-> (PtPass decl bind N A u B v P) (Pi L PaCtx (-> (P L) (Q L)))
+        (PtPass decl bind N A u B v Q)))
+  (fn decl PzGlobal bind PzBind N MdNames A PlTable u BiI B PlTable v BiI P PtFact Q PtFact
+      run (PtPass decl bind N A u B v P) map (Pi L PaCtx (-> (P L) (Q L)))
+      T PlStack L PaCtx active (PzPacked decl bind A u T N L)
+      p Prop give (-> (BiEq u v) (PlUpdates u A B) (Q L) p)
+    (run T L active p (fn eq (BiEq u v) edits (PlUpdates u A B) f (P L)
+      (give eq edits (map L f))))))
+
+(thm PtThen
+  (Pi decl PzGlobal bind PzBind N MdNames A PlTable u BiI B PlTable v BiI C PlTable w BiI
+      P PtFact Q PtFact R PtFact
+    (-> (PtPass decl bind N A u B v P) (PtPass decl bind N B v C w Q)
+        (Pi L PaCtx (-> (P L) (Q L) (R L))) (PtPass decl bind N A u C w R)))
+  (fn decl PzGlobal bind PzBind N MdNames A PlTable u BiI B PlTable v BiI C PlTable w BiI
+      P PtFact Q PtFact R PtFact first (PtPass decl bind N A u B v P) second (PtPass decl bind N B v C w Q)
+      pairwise (Pi L PaCtx (-> (P L) (Q L) (R L)))
+      T PlStack L PaCtx active (PzPacked decl bind A u T N L)
+      p Prop give (-> (BiEq u w) (PlUpdates u A C) (R L) p)
+    (first T L active p (fn uv (BiEq u v) ab (PlUpdates u A B) one (P L)
+      (let again (uv (fn size BiI (PzPacked decl bind B size T N L))
+                        (PtStale decl bind A u T N L B active ab))
+        (second T L again p (fn vw (BiEq v w) bc (PlUpdates v B C) two (Q L)
+          (give (vw (BiEq u) uv)
+            (PtJoin u A B C ab (BiSym u v uv (fn size BiI (PlUpdates size B C)) bc))
+            (pairwise L one two)))))))))
+
+; The pop observes the count returned by the body. A predecessor
+; exists for a successful decrement. Its equality with the saved
+; outer count follows from the body's induction hypothesis.
+(def PtDrop (-> (-> BiI BiI) BiI BiI Prop)
+  (fn pop (-> BiI BiI) w BiI v BiI (Pi g Prop
+    (-> (Pi k BiI (-> (BiEq (BiS k) w) (BiEq (pop k) v) g)) g))))
+(thm PtCancel
+  (-> BiInj (Pi u BiI w BiI v BiI (-> (BiEq (BiS u) w)
+      (PtDrop (fn x BiI x) w v) (BiEq u v))))
+  (fn inj BiInj u BiI w BiI v BiI eq (BiEq (BiS u) w)
+      pop (PtDrop (fn x BiI x) w v)
+    (pop (BiEq u v) (fn k BiI kw (BiEq (BiS k) w) kv (BiEq k v)
+      (let uk (inj u k (BiSym (BiS k) w kw (BiEq (BiS u)) eq))
+        (kv (BiEq u) uk))))))
+(thm PtUnder
+  (-> BiInj (Pi decl PzGlobal bind PzBind N MdNames A PlTable u BiI B PlTable w BiI v BiI
+      s ByteStream a BiI b BiI n MdName P PtFact
+    (-> (BiNat a) (BnSlice s a b n)
+        (PtPass decl bind N (PlWrite A u (bind s a b)) (BiS u) B w P)
+        (PtDrop (fn x BiI x) w v)
+        (PtPass decl bind N A u B v (fn L PaCtx (P (PaPush L n)))))))
+  (fn inj BiInj decl PzGlobal bind PzBind N MdNames A PlTable u BiI B PlTable w BiI v BiI
+      s ByteStream a BiI b BiI n MdName P PtFact nat (BiNat a) slice (BnSlice s a b n)
+      body (PtPass decl bind N (PlWrite A u (bind s a b)) (BiS u) B w P)
+      pop (PtDrop (fn x BiI x) w v)
+      T PlStack L PaCtx active (PzPacked decl bind A u T N L)
+      p Prop give (-> (BiEq u v) (PlUpdates u A B) (P (PaPush L n)) p)
+    (let c (bind s a b)
+      (body (c T) (PaPush L n)
+        (PtPush decl bind A u T N L s a b n active nat slice)
+        p (fn eq (BiEq (BiS u) w) edit (PlUpdates (BiS u) (PlWrite A u c) B)
+          (give (PtCancel inj u w v eq pop) (PtPop u A c B edit)))))))

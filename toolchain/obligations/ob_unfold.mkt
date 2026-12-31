@@ -1,0 +1,356 @@
+// Bounded unfolding of small definitions that are not recursive. The goals
+// and the definitions both come from the checked Core program.
+use core_ids::PROGRAM_SPEC_FNS;
+use core_ids::SPECFN_RECURSIVE;
+use core_ids::SPECFN_SPAN;
+use image::get;
+use image::item;
+use np_goal::Goal;
+use np_goal::fresh_like;
+use np_map::Table;
+use np_term::F_MAP_EMPTY;
+use np_term::F_SET_EMPTY;
+use np_term::NO_SLOT;
+use np_term::binder_of;
+use np_term::constant;
+use np_term::cover;
+use np_term::is_op;
+use np_term::left;
+use np_term::operands;
+use np_term::pattern_binder;
+use np_term::right;
+use np_term::slot;
+use ob_alpha::same_under;
+use ob_bodies::Bodies;
+use ob_render::new_env;
+use ob_render::spec_fn_term;
+use ob_schemas::Schemas;
+use ob_term::AND;
+use ob_term::APP;
+use ob_term::CDITE;
+use ob_term::DITE;
+use ob_term::EQ;
+use ob_term::EXISTS;
+use ob_term::FORALL;
+use ob_term::HOLE;
+use ob_term::IMP;
+use ob_term::LET;
+use ob_term::MAP_C;
+use ob_term::MATCH;
+use ob_term::NAMED_C;
+use ob_term::OPTION_C;
+use ob_term::P_NONE;
+use ob_term::P_SOME;
+use ob_term::SPECFN;
+use ob_term::TYPE;
+use ob_term::Terms;
+use ob_term::VAR;
+use ob_term::arg;
+use ob_term::call1;
+use ob_term::count;
+use ob_term::kind;
+use ob_term::mk1;
+use ob_term::mk3;
+use ob_term::mk;
+use ob_term::name;
+use ob_term::push;
+use ob_term::t2;
+use ob_term::var;
+use ob_world::World;
+
+pub struct Definitions {
+    pub bodies: Bodies,
+    pub schemas: Schemas,
+    // The spec functions that `unfold` replaces, as their terms.
+    small: Table,
+    // The position plus one of a spec function under its term.
+    places: Table,
+}
+
+const MAX_BODY_NODES: usize = 128;
+const MAX_BODY_DEPTH: usize = 32;
+const MAX_CALLS: usize = 12;
+const MAX_DEPTH: usize = 256;
+const MAX_NODES: usize = 65536;
+
+// Whether every variable of a small body is a parameter or bound inside.
+fn eligible(a: u64, scope: &mut Vec<u64>, depth: usize, room: &mut usize, t: &Terms) -> bool uses alloc {
+    if room == 0 || depth > MAX_BODY_DEPTH { return false; }
+    room -= 1;
+    let k = kind(&t,a);
+    if k == VAR { return np_map::contains(&scope,arg(&t,a,0)); }
+    if k == TYPE || k == HOLE || k == DITE || k == CDITE { return false; }
+    if k == APP {
+        // Only the empty map and the empty set carry type arguments.
+        let f = constant(&t,arg(&t,a,0));
+        let size = count(&t,a);
+        if (f == F_MAP_EMPTY && size == 3 && kind(&t,arg(&t,a,1)) == TYPE && kind(&t,arg(&t,a,2)) == TYPE)
+            || (f == F_SET_EMPTY && size == 2 && kind(&t,arg(&t,a,1)) == TYPE) { return true; }
+    }
+    let binder = binder_of(&t,a);
+    if binder != 0 && np_map::contains(&scope,binder) { return false; }
+    let n = count(&t,a);
+    let mut i = 0usize;
+    while slot(k,n,i) != NO_SLOT {
+        let at = slot(k,n,i);
+        i += 1;
+        let id = cover(&t,a,at);
+        if id != 0 && np_map::contains(&scope,id) { return false; }
+        if id != 0 { push(&mut scope,id); }
+        let ok = eligible(arg(&t,a,at),&mut scope,depth+1,&mut room,&t);
+        if id != 0 { let gone = np_map::pop(&mut scope); }
+        if !ok { return false; }
+    }
+    true
+}
+
+pub fn definitions(w: &mut World) -> Option<Definitions> uses alloc {
+    let order = ob_defs::spec_order(&mut w)?;
+    let types = ob_datatypes::datatypes(&mut w)?;
+    let schemas = ob_schemas::schemas(&mut w)?;
+    let bodies = ob_bodies::new_bodies(types);
+    let mut d = Definitions { bodies: bodies, schemas: schemas, small: np_map::new_table(), places: np_map::new_table() };
+    let fns = get(&w.p,w.p.root,PROGRAM_SPEC_FNS);
+    for i in 0usize..len(&w.p,fns) {
+        let f = item(&w.p,fns,i);
+        let own = spec_fn_term(&mut w,i as u64,get(&w.p,f,SPECFN_SPAN))?;
+        np_map::set(&mut d.places,own,(i as u64)+1);
+        let recursive = get(&w.p,f,SPECFN_RECURSIVE) != 0;
+        if recursive && !ob_schemas::is_admitted(&d.schemas,i) { continue; }
+        let mut env = new_env();
+        let mut params: Vec<u64> = vec_new();
+        let def = ob_spec::definition(&mut w,f,&mut env,&mut params)?;
+        ob_bodies::insert(&mut d.bodies,own,&params,def.a,def.b);
+        if recursive || params.len() > 96 { continue; }
+        let mut scope: Vec<u64> = vec_new();
+        let mut k = 0usize;
+        while k < params.len() { push(&mut scope,params[k]); k += 3; }
+        let mut room = MAX_BODY_NODES;
+        if eligible(def.b,&mut scope,0,&mut room,&w.t) { np_map::set(&mut d.small,own,1); }
+    }
+    Some(d)
+}
+
+// Why a recursive function has no equation, as a string identity, or 0.
+pub fn recursive_refusal(d: &Definitions, f: u64, t: &mut Terms) -> u64 uses alloc {
+    let i = np_map::get(&d.places,f);
+    if i != 0 {
+        let at = (i-1) as usize;
+        if ob_schemas::is_admitted(&d.schemas,at) { return 0; }
+        if d.schemas.why[at] > 1 { return d.schemas.why[at]-2; }
+    }
+    name(b"recursive declaration is outside the admitted schemas",&mut t)
+}
+// The row of an admitted recursive or any other function, or 0.
+pub fn recursive_body(d: &Definitions, f: u64) -> u64 {
+    let i = np_map::get(&d.places,f);
+    if i == 0 || !ob_schemas::is_admitted(&d.schemas,(i-1) as usize) { return 0; }
+    ob_bodies::body(&d.bodies,f)
+}
+pub fn is_countdown(d: &Definitions, f: u64) -> bool {
+    let i = np_map::get(&d.places,f);
+    i != 0 && d.schemas.why[(i-1) as usize] == 0
+}
+pub fn is_guarded_sum(d: &Definitions, f: u64) -> bool {
+    let i = np_map::get(&d.places,f);
+    i != 0 && d.schemas.sums[(i-1) as usize] == 1
+}
+
+// ---- Expansion --------------------------------------------------------------------
+
+struct Expander {
+    left_over: usize,
+    calls: bool,
+    // Pairs of a binder and its term, from `base` on in the current body.
+    env: Vec<u64>,
+    base: usize,
+    why: u64,
+}
+
+fn stop(x: &mut Expander, message: &[u8], t: &mut Terms) -> u64 uses alloc {
+    if x.why == 0 { x.why = name(&message,&mut t); }
+    0
+}
+
+fn value_of(x: &Expander, id: u64) -> u64 {
+    let mut i = x.env.len();
+    while i > x.base { i -= 2; if x.env[i] == id { return x.env[i+1]; } }
+    0
+}
+
+fn visit_under(x: &mut Expander, d: &Definitions, a: u64, id: u64, value: u64, depth: usize, calls: usize, t: &mut Terms) -> u64 uses alloc {
+    push(&mut x.env,id);
+    push(&mut x.env,value);
+    let out = visit(&mut x,&d,a,depth,calls,true,&mut t);
+    let e2 = np_map::pop(&mut x.env);
+    let e1 = np_map::pop(&mut x.env);
+    out
+}
+
+// Copy every node, so the limit counts repeated arguments.
+fn visit(x: &mut Expander, d: &Definitions, a: u64, depth: usize, calls: usize, expand: bool, t: &mut Terms) -> u64 uses alloc {
+    if x.left_over == 0 || depth > MAX_DEPTH { return stop(&mut x,b"native proof limit: specification unfolding",&mut t); }
+    x.left_over -= 1;
+    let next = depth+1;
+    let k = kind(&t,a);
+    let base = x.base;
+    let mark = x.env.len();
+    if k == VAR {
+        let v = value_of(&x,arg(&t,a,0));
+        if v == 0 { return a; }
+        // The argument is already in the scope of the caller.
+        x.base = mark;
+        let out = visit(&mut x,&d,v,next,calls,false,&mut t);
+        x.base = base;
+        return out;
+    }
+    let mut xs = operands(&t,a);
+    if k == APP && expand && x.calls && np_map::get(&d.small,xs[0]) != 0 {
+        let row = ob_bodies::body(&d.bodies,xs[0]);
+        if ob_bodies::arity(&d.bodies,row) != xs.len()-1 { return stop(&mut x,b"invalid specification function arity",&mut t); }
+        if calls >= MAX_CALLS { return stop(&mut x,b"native proof limit: specification unfolding",&mut t); }
+        for i in 1usize..xs.len() {
+            let v = visit(&mut x,&d,xs[i],next,calls,true,&mut t);
+            if v == 0 { return 0; }
+            xs[i] = v;
+        }
+        for i in 1usize..xs.len() { push(&mut x.env,ob_bodies::param(&d.bodies,row,i-1)); push(&mut x.env,xs[i]); }
+        x.base = mark;
+        let out = visit(&mut x,&d,ob_bodies::body_term(&d.bodies,row),next,calls+1,true,&mut t);
+        x.base = base;
+        while x.env.len() > mark { let gone = np_map::pop(&mut x.env); }
+        return out;
+    }
+    if calls > 0 && expand {
+        if k == LET {
+            let v = visit(&mut x,&d,xs[2],next,calls,true,&mut t);
+            if v == 0 { return 0; }
+            return visit_under(&mut x,&d,xs[3],xs[0],v,next,calls,&mut t);
+        }
+        if k == FORALL || k == EXISTS {
+            let own = fresh_like(xs[0],&mut t);
+            let v = var(own,&mut t);
+            let inner = visit_under(&mut x,&d,xs[2],xs[0],v,next,calls,&mut t);
+            if inner == 0 { return 0; }
+            return mk3(k,own,xs[1],inner,&mut t);
+        }
+        if k == MATCH {
+            xs[0] = visit(&mut x,&d,xs[0],next,calls,true,&mut t);
+            if xs[0] == 0 { return 0; }
+            let mut i = 1usize;
+            while i < xs.len() {
+                let id = pattern_binder(&t,xs[i]);
+                if id != 0 {
+                    let own = fresh_like(id,&mut t);
+                    let v = var(own,&mut t);
+                    xs[i] = mk1(P_SOME,own+1,&mut t);
+                    xs[i+1] = visit_under(&mut x,&d,xs[i+1],id,v,next,calls,&mut t);
+                } else { xs[i+1] = visit(&mut x,&d,xs[i+1],next,calls,true,&mut t); }
+                if xs[i+1] == 0 { return 0; }
+                i += 2;
+            }
+            return mk(k,&xs,&mut t);
+        }
+    }
+    let mut i = 0usize;
+    while slot(k,xs.len(),i) != NO_SLOT {
+        let at = slot(k,xs.len(),i);
+        xs[at] = visit(&mut x,&d,xs[at],next,calls,expand,&mut t);
+        if xs[at] == 0 { return 0; }
+        i += 1;
+    }
+    if i == 0 { return a; }
+    mk(k,&xs,&mut t)
+}
+
+fn new_expander(calls: bool) -> Expander uses alloc {
+    let x = Expander { left_over: MAX_NODES, calls: calls, env: vec_new(), base: 0, why: 0 };
+    x
+}
+
+// Replace only the outermost call. Returns 0 when `a` is no small call, and
+// sets `why` when it is refused.
+pub fn unfold_head(d: &Definitions, a: u64, why: &mut u64, t: &mut Terms) -> u64 uses alloc {
+    if kind(&t,a) != APP || np_map::get(&d.small,arg(&t,a,0)) == 0 { return 0; }
+    let row = ob_bodies::body(&d.bodies,arg(&t,a,0));
+    let mut x = new_expander(false);
+    if ob_bodies::arity(&d.bodies,row) != count(&t,a)-1 { why = name(b"invalid specification function arity",&mut t); return 0; }
+    for i in 1usize..count(&t,a) { push(&mut x.env,ob_bodies::param(&d.bodies,row,i-1)); push(&mut x.env,arg(&t,a,i)); }
+    let out = visit(&mut x,&d,ob_bodies::body_term(&d.bodies,row),0,1,true,&mut t);
+    why = x.why;
+    out
+}
+
+// Replace every call of a small definition by its body. Other calls stay.
+// Refused goals keep their terms and get a reason.
+pub fn unfold(d: &Definitions, g: &mut Goal, t: &mut Terms) -> bool uses alloc {
+    if g.binders.len()/np_goal::BIND > 4096 || g.hyps.len() > 128 { return np_goal::fail(&mut g,b"native proof limit: binder declarations or hypotheses",&mut t); }
+    let mut x = new_expander(true);
+    let mut hyps: Vec<u64> = vec_new();
+    for i in 0usize..g.hyps.len() {
+        let h = visit(&mut x,&d,g.hyps[i],0,0,true,&mut t);
+        if h == 0 { if g.why == 0 { g.why = x.why; } return false; }
+        push(&mut hyps,h);
+    }
+    let claim = visit(&mut x,&d,g.claim,0,0,true,&mut t);
+    if claim == 0 { if g.why == 0 { g.why = x.why; } return false; }
+    for i in 0usize..hyps.len() { g.hyps[i] = hyps[i]; }
+    g.claim = claim;
+    true
+}
+
+// ---- One step of a fold over a linked record --------------------------------------
+
+// Whether the goal is exactly the equation of an admitted fold at `some n`
+// with its domain hypotheses. On `some n` the premise about the history is
+// the guard of its record, and no recursive call of the result is reduced.
+pub fn fold_step(d: &Definitions, g: &Goal, t: &mut Terms) -> bool uses alloc {
+    if g.binders.len() != 2*np_goal::BIND || g.hyps.len() != 2 || !is_op(&t,g.claim,EQ) { return false; }
+    let m = g.binders[0];
+    let mc = g.binders[1];
+    let n = g.binders[np_goal::BIND];
+    let nc = g.binders[np_goal::BIND+1];
+    let call = left(&t,g.claim);
+    if m == n || kind(&t,mc) != MAP_C || kind(&t,nc) != NAMED_C || kind(&t,call) != APP { return false; }
+    let own = arg(&t,call,0);
+    if kind(&t,own) != SPECFN || count(&t,call) != 3 { return false; }
+    let vm = var(m,&mut t);
+    let vn = var(n,&mut t);
+    let present = call1(b"some",vn,&mut t);
+    if arg(&t,call,1) != vm || arg(&t,call,2) != present { return false; }
+    let row = recursive_body(&d,own);
+    if row == 0 || ob_bodies::arity(&d.bodies,row) != 2 { return false; }
+    let acc = ob_bodies::param(&d.bodies,row,0);
+    let ty = ob_bodies::param_carrier(&d.bodies,row,0);
+    let history = ob_bodies::param(&d.bodies,row,1);
+    let option = ob_bodies::param_carrier(&d.bodies,row,1);
+    let def = ob_bodies::body_term(&d.bodies,row);
+    if kind(&t,def) != CDITE || ty != mc || arg(&t,def,0) != ty || ob_bodies::result_carrier(&d.bodies,row) != ty { return false; }
+    if kind(&t,option) != OPTION_C || arg(&t,option,0) != nc { return false; }
+    let domain = arg(&t,def,2);
+    if !is_op(&t,domain,AND) || kind(&t,right(&t,domain)) != FORALL { return false; }
+    let premise = right(&t,domain);
+    let w = arg(&t,premise,0);
+    if arg(&t,premise,1) != nc || !is_op(&t,arg(&t,premise,2),IMP) { return false; }
+    let vh = var(history,&mut t);
+    let vw = var(w,&mut t);
+    let tagged = t2(b"(= $0 (some $1))",vh,vw,&mut t);
+    if left(&t,arg(&t,premise,2)) != tagged { return false; }
+    let bound = arg(&t,def,3);
+    if kind(&t,bound) != LET || kind(&t,arg(&t,bound,3)) != MATCH || count(&t,arg(&t,bound,3)) != 5 { return false; }
+    let cases = arg(&t,bound,3);
+    let b = pattern_binder(&t,arg(&t,cases,3));
+    let step = arg(&t,cases,4);
+    if kind(&t,arg(&t,cases,1)) != P_NONE || b == 0 { return false; }
+    let ids = [acc, history, arg(&t,def,1), w, arg(&t,bound,0), b];
+    for i in 0usize..6 { for j in 0usize..i { if ids[i] == ids[j] { return false; } } }
+    let local = var(arg(&t,bound,0),&mut t);
+    if arg(&t,bound,1) != option || arg(&t,bound,2) != vh || arg(&t,cases,0) != local { return false; }
+    if kind(&t,step) != APP || arg(&t,step,0) != own { return false; }
+    // The step cannot mention the guard or the history bound by the `let`.
+    let one = [acc, m];
+    let guard = [acc, m, w, n];
+    let next = [acc, m, b, n];
+    same_under(left(&t,domain),g.hyps[0],&one,&t) && same_under(right(&t,arg(&t,premise,2)),g.hyps[1],&guard,&t)
+        && same_under(step,right(&t,g.claim),&next,&t)
+}

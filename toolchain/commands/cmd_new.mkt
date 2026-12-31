@@ -1,0 +1,51 @@
+// `kamotsu new NAME`: a binary package with a private entry point. It can be
+// built, tested and released with `--unreviewed`. A signed release needs a
+// public function with a sealed specification.
+use cert_text::fill;
+use cert_text::put;
+use cmd_report::Reporter;
+
+// The version of this toolchain and the proof profile of a new package.
+pub const VERSION: [u8; 5] = b"0.1.0";
+pub const PROFILE: [u8; 15] = b"makoto-linear/3";
+const MAIN: [u8; 72] = b"fn main()\n    uses io\n{\n    print_str(\"hello, world\");\n    println();\n}\n";
+
+fn manifest(name: &[u8]) -> Vec<u8> uses alloc {
+    let mut out = fill(b"[package]\nname = \"{}\"\nversion = \"0.1.0\"\nedition = \"2027\"\n\n[toolchain]\nmakoto = \"{}\"\nproof_profile = \"{}\"\n",&name,&VERSION,&PROFILE);
+    put(&mut out,b"\n[verification]\nmemory_safety = \"required\"\narithmetic_safety = \"required\"\nfunctional_correctness = \"required\"\nconcurrency_safety = \"required\"\n");
+    put(&mut out,b"verified_dependencies = true\nverified_codegen = false\nallow_unproven_assumptions = false\n\n[capabilities]\nio = true\n");
+    out
+}
+
+fn write(path: &[u8], data: &[u8]) -> i64 uses alloc,env,fs { host::write_new(&path,&data,438) }
+
+pub fn run(r: &mut Reporter, root: &[u8], name: &[u8]) -> i32 uses alloc,env,fs,io {
+    if !cert_names::is_package_name(&name) {
+        let shown = cert_text::lossy(&name);
+        let words = fill(b"`{}` is not a package name (an ASCII letter, then letters, digits, `_` or `-`)",&shown,b"",b"");
+        cmd_report::refuse(&mut r,b"K0004",&words);
+        return 1;
+    }
+    let dir = src_object::below(&root,&name);
+    if host::present(&dir) {
+        let words = fill(b"`{}` already exists",&dir,b"",b"");
+        cmd_report::refuse(&mut r,b"K0004",&words);
+        return 1;
+    }
+    let sources = src_object::below(&dir,b"src");
+    let main = src_object::below(&sources,b"main.mkt");
+    let file = src_object::below(&dir,b"Kamotsu.toml");
+    let text = manifest(&name);
+    let mut rc = host::create_directories(&sources);
+    if rc >= 0 { rc = write(&file,&text); }
+    if rc >= 0 { rc = write(&main,&MAIN); }
+    if rc < 0 {
+        let why = host::message(rc);
+        let words = fill(b"cannot create the package: {}",&why,b"",b"");
+        cmd_report::refuse(&mut r,b"K0002",&words);
+        return 1;
+    }
+    let words = fill(b"created binary package `{}` in {}",&name,&dir,b"");
+    cmd_report::status(&r,b"Kamotsu",&words);
+    0
+}

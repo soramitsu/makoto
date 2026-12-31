@@ -25,7 +25,7 @@ case $study in
     predicate) entry="$here/predicate/study.mkt" ;;
     function) entry="$here/function/study.mkt" ;;
     generalize) entry="$here/function/generalize.mkt" ;;
-    writers) entry="$here/writers/study.mkt"; standard=bytes ;;
+    writers) entry="$here/writers/study.mkt"; standard='bytes decimal' ;;
     tree_budget) entry="$here/trees/study.mkt"; standard=binary64 ;;
     boosted) entry="$here/boosted/study.mkt"; standard=binary64 ;;
     induction_ranking) entry="$here/induction/study.mkt" ;;
@@ -51,11 +51,15 @@ modules=$(sed -n 's/^mod \([a-z_]*\);$/\1/p' "$tmp/main.mkt")
 for name in $modules; do
     case $study:$name in
         writers:lex) cp "$root/toolchain/src/lex.mkt" "$tmp/"; continue ;;
+        writers:int_big|writers:int_heap) cp "$root/toolchain/interp/$name.mkt" "$tmp/"; continue ;;
+        writers:core_ids) cp "$root/toolchain/image/core_ids.mkt" "$tmp/"; continue ;;
+        writers:vertices|writers:vertex_cases|writers:labels)
+            cp "$here/writers/$name.mkt" "$tmp/"; continue ;;
         writers:graph_math|writers:graph_input|writers:graph_plan|writers:propagation|writers:graph_writer)
             cp "$here/writers/$name.mkt" "$tmp/"; continue ;;
         writers:graph_cases|writers:graph_records|writers:pool_cases)
             cp "$here/writers/$name.mkt" "$tmp/"; continue ;;
-        writers:fold_plan|writers:fold_math|writers:fold_writer|writers:fold_cases)
+        writers:fold_plan|writers:fold_math|writers:fold_writer|writers:fold_cases|writers:node_rows|writers:tree_cases)
             cp "$here/writers/$name.mkt" "$tmp/"; continue ;;
         writers:counts|writers:subtrees|writers:length_record|writers:count_cases|writers:postorder|writers:direct)
             cp "$here/writers/$name.mkt" "$tmp/"; continue ;;
@@ -78,7 +82,7 @@ for name in $modules; do
         forest|root_tests|train) cp "$here/hidden_fold/$name.mkt" "$tmp/" ;;
         gate|graph|graph_tests|tree) cp "$here/length/$name.mkt" "$tmp/" ;;
         heap) cp "$here/extrema/heap.mkt" "$tmp/" ;;
-        affine|attributes|beam|scalar|fold) cp "$here/structured/$name.mkt" "$tmp/" ;;
+        affine|attributes|attribute_checks|beam|scalar|scalar_checks|fold) cp "$here/structured/$name.mkt" "$tmp/" ;;
         program|ordering|deadline|expressions|rules|full|function|workloads|function_tests|trajectory_tests|holdouts|bench)
             cp "$here/function/$name.mkt" "$tmp/" ;;
         decision|split|observations|feedback|predicate|classify|predicate_tests|coverage)

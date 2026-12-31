@@ -65,4 +65,5 @@ once for every error and takes most of the time.
   with values in registers.
 - `copy` of blocks that overlap in part is an error of the producer. It is
   not detected.
-- Objects of 2 GiB and more are refused, but no test makes one.
+- No test reaches the limits of 2 GiB of machine code and 4 GiB for the
+  object.

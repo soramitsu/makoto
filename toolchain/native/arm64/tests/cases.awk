@@ -169,12 +169,18 @@ function calls(    n, i, k, r, t, types, count, list, order) {
         line("castw 2 0\ncastw 3 1\ncall 4 " r (i % 2 ? " 2 3 2 3 2 3 2 3 2 3 2 3" : " 3 2 3 2 3 2 3 2 3 2 3 2") "\ncastw 5 4\nret 5")
         write("case_pick_" i, 2, "u64", "u64 u64 i16 i16 i16 u64", "-")
     }
-    # The home of a value from a block that is later in the text.
-    line("castw 2 0\njump 3")
+    # A value from a block that is later in the text than the block that
+    # runs between. That block must not have a home in common with it.
+    line("jump 3")
     line("block 1\naddw 3 0 1\nrt - print_uint 3\naddw 4 0 0\nrt - print_uint 3\nrt - print_uint 4\njump 2")
     line("block 2\nret 2")
-    line("block 3\nmulw 2 2 1\njump 1")
+    line("block 3\nmulw 2 0 1\njump 1")
     write("case_later", 2, "u64", "u64 u64 u64 u64 u64", "-")
+    # A parameter that becomes a constant later still has its first value
+    # before that, also in a block where the machine registers are lost.
+    line("addw 2 0 1\nrt - print_uint 2\naddw 2 2 0\njump 1")
+    line("block 1\nmulw 2 2 0\nconst 0 7\nrt - println\naddw 2 2 0\nret 2")
+    write("case_constant_parameter", 2, "u64", "u64 u64 u64", "-")
 }
 
 function fault(types, text) {

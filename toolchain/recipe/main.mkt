@@ -1,0 +1,135 @@
+// A command for each step of a native build, for recipe/check.sh.
+//   native-recipe units NEEDS TARGET        the units by number
+//   native-recipe screen < FILE.c           0 when a build would accept it
+//   native-recipe provider DIRECTORY TARGET < QUALIFIED
+//   native-recipe measure KIND NEEDS        the recipe and its inputs
+//   native-recipe build KIND NEEDS OUT < FILE.c
+//   native-recipe elf MACHINE < PROGRAM     what a Linux release refuses
+// KIND is plain, checked, address, thread or release. NEEDS is a sum of
+// 1 runtime, 2 TLS, 4 cryptography and 8 BLS signing. The program carries the
+// files of recipe/archive.sh.
+use cert_text::put;
+use cert_value::Doc;
+use cert_value::NONE;
+use cert_value::find;
+use diag::Diagnostics;
+use rc_base::is;
+use src_object::Object;
+
+fn argument(i: usize) -> Vec<u8> uses alloc,env {
+    let mut words = [0u8;4096];
+    let n = os_arg(i,&mut words);
+    if n <= 0 { return cert_text::copy(b""); }
+    cert_text::copy(&words[0..n as usize])
+}
+
+fn number(i: usize) -> u64 uses alloc,env {
+    let words = argument(i);
+    match cert_names::parse_decimal(&words) { Some(n) => n as u64, None => 0, }
+}
+
+fn input() -> Vec<u8> uses alloc,io {
+    let mut out: Vec<u8> = vec_new();
+    let mut more = true;
+    while more { match read_byte() { Some(b) => { cert_text::byte(&mut out,b); }, None => { more = false; }, } }
+    out
+}
+
+fn finish(list: &Diagnostics, good: bool) uses alloc,env,io {
+    if good { return; }
+    let mut out: Vec<u8> = vec_new();
+    let files = diag::sources();
+    diag::render_all(&mut out,&list,&files);
+    print_bytes(&out);
+    let _end = host_calls::sys_exit(1);
+}
+
+fn print_node(d: &Doc, n: usize) uses alloc,io {
+    let text = cert_value::canonical(&d,n);
+    print_bytes(&text);
+    println();
+}
+
+fn show(all: &[usize], target: usize) uses alloc,io {
+    for i in 0usize..all.len() { let name = rc_units::name(all[i],target); print_bytes(&name); print_bytes(b";"); }
+    println();
+}
+
+fn units() uses alloc,env,io {
+    let needs = number(2);
+    let target = number(3) as usize;
+    let used = rc_units::compiled(needs,target);
+    show(&used,target);
+    let all = rc_units::reachable(needs,target);
+    show(&all,target);
+}
+
+// MACHINE is the ELF number of the processor.
+fn inspect() uses alloc,env,io {
+    let image = input();
+    let words = rc_elf::program(&image,number(2) as usize);
+    if words.len() == 0 { return; }
+    print_bytes(&words);
+    println();
+    let _end = host_calls::sys_exit(1);
+}
+
+struct Ready { good: bool, d: Doc, r: usize, h: usize }
+
+// Measure what a kind of build with these needs reads.
+fn ready(kind: &[u8], needs: u64, carried: &Object, list: &mut Diagnostics) -> Ready uses alloc,env,fs,time {
+    let mut d = cert_value::new();
+    let target = rc_target::native();
+    let r = rc_native::measure(&mut d,&carried,&mut list);
+    let mut h = NONE;
+    let mut good = r != NONE;
+    if good && needs != 0 {
+        h = rc_host::empty(&mut d);
+        let release = is(&kind,b"release");
+        if release && rc_host::within_provider(needs) { good = rc_provider::measure(&mut d,h,&carried,&mut list); }
+        good = good && rc_host::extend(&mut d,h,needs,&mut list) && rc_native::inventory(&mut d,r,h,needs,&carried,&mut list);
+        if good { h = rc_host::restricted(&mut d,h,needs,target); }
+        if good && release { good = rc_native::attach(&mut d,r,h,&carried,&mut list); h = NONE; }
+    }
+    Ready { good: good, d: d, r: r, h: h }
+}
+
+fn main() uses alloc,env,fs,io,time {
+    let command = argument(1);
+    let mut list = diag::diagnostics();
+    if is(&command,b"units") { units(); return; }
+    if is(&command,b"screen") { let text = input(); let good = rc_screen::check(&text,&mut list); finish(&list,good); return; }
+    if is(&command,b"elf") { inspect(); return; }
+    let mut problem: Vec<u8> = vec_new();
+    let carried = rc_archive::load(&mut problem);
+    if problem.len() > 0 { print_bytes(&problem); println(); let _end = host_calls::sys_exit(1); }
+    let kind = argument(2);
+    let needs = number(3);
+    if is(&command,b"provider") {
+        let mut d = cert_value::new();
+        let h = rc_host::empty(&mut d);
+        let qualified = input();
+        let good = rc_provider::measure_at(&mut d,h,&kind,needs as usize,&qualified,&carried,&mut list);
+        if good { print_node(&d,h); }
+        finish(&list,good);
+        return;
+    }
+    let m = ready(&kind,needs,&carried,&mut list);
+    if !m.good { finish(&list,false); return; }
+    if is(&command,b"measure") {
+        print_node(&m.d,m.r);
+        if m.h != NONE {
+            print_node(&m.d,m.h);
+            let headers = rc_host::runtime_headers(&m.d,m.h,rc_target::native());
+            print_bytes(&headers);
+            println();
+        }
+        return;
+    }
+    let source = input();
+    let out = argument(4);
+    let sanitizer = if is(&kind,b"address") { rc_macos::ADDRESS } else if is(&kind,b"thread") { rc_macos::THREAD } else { rc_macos::NO_SANITIZER };
+    let made = rc_native::build(&m.d,m.r,m.h,needs,true,&source,&carried,&out,sanitizer,&mut list);
+    if made.good { print_bytes(&made.path); println(); print_bytes(&made.digest); println(); print_bytes(&made.generated_c); println(); }
+    finish(&list,made.good);
+}

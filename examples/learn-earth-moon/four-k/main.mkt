@@ -1,0 +1,195 @@
+// In the bipartite case I and H have 8 and 7 vertices. Their masks
+// give contacts in K. Generate contacts, not entire adjacency matrices.
+fn size(mask:usize)->usize {
+    let mut r=0usize;let mut x=mask;
+    while x!=0 {x=x&(x-1);r+=1;}
+    r
+}
+fn bit(i:usize)->usize {1usize<<(i as u32)}
+fn excess(m:usize)->usize {
+    if m==0 {return 0;}
+    size(m)-1
+}
+fn allowed(a:&[usize],n:usize,m:usize)->bool {
+    if size(m)<2 {return true;}
+    for j in 0usize..n {
+        if size(a[j])>=2 && (m|a[j])==15 {return false;}
+    }
+    true
+}
+// Keep at least one labeling in each orbit. A smaller sorted list
+// has more copies of the first mask with unequal multiplicities.
+fn ordered(a:&[usize])->bool {
+    let mut counts=[0usize;16];
+    for i in 0usize..8 {counts[a[i]]+=1;}
+    for j in 0usize..3 {
+        let s=bit(j);let t=bit(j+1);
+        for m in 1usize..15 {
+            if (m&(s|t))==s {
+                let other=(m^s)|t;
+                if counts[m]<counts[other] {return false;}
+                if counts[m]>counts[other] {break;}
+            }
+        }
+    }
+    true
+}
+// Can one H row and two I columns absorb K? If v is a column
+// index, require it among the two exposed columns.
+fn cover(a:&[usize],row:usize,v:usize)->bool {
+    for i in 0usize..8 {
+        if v==8 || v==i {
+            for j in 0usize..8 {
+                if j!=i && (row|a[i]|a[j])==15 {return true;}
+            }
+        }
+    }
+    false
+}
+// Isolated column v. Every row can be left out with v and any
+// second column. Track usable contacts on either side separately.
+fn isolated(a:&[usize],v:usize)->bool {
+    let mut left=0usize;let mut right=0usize;
+    let mut rows=0usize;let mut cols=0usize;
+    let mut unsupported=0usize;
+    for i in 0usize..8 {
+        if i!=v {
+            left=left|a[i];
+            let mut found=false;
+            for h in 8usize..15 {
+                if (a[i]|a[h]|a[v])==15 {
+                    rows=rows|a[h];cols=cols|a[i];found=true;
+                }
+            }
+            if !found {unsupported=unsupported|a[i];}
+        }
+    }
+    for h in 8usize..15 {
+        right=right|a[h];
+        if !cover(&a,a[h],v) {unsupported=unsupported|a[h];}
+    }
+    if (right|a[v])!=15 {return false;}
+    // For k in v, S must take one entire side of seven. For any
+    // other label retain even a single unsupported contact.
+    (left&a[v]&(15^cols))!=0 || (right&a[v]&(15^rows))!=0 || (unsupported&(15^a[v]))!=0
+}
+// Allow any isolated or degree-one column whose forced extra misses
+// fit the budget. The other unforced misses need not be realizable.
+fn evaluate(a:&[usize],slack:usize,e:usize,out:&mut [usize]) {
+    let p=e*8;
+    out[p]+=1;
+    let mut have=0usize;let mut once=0usize;let mut twice=0usize;
+    let mut supported=[false;15];
+    for h in 8usize..15 {
+        have=have|a[h];
+        if a[h]!=0 && cover(&a,a[h],8) {
+            supported[h]=true;
+            twice=twice|(once&a[h]);once=once|a[h];
+        }
+    }
+    if have!=once {out[p+1]+=1;}
+    for v in 0usize..8 {
+        let mut free=0usize;
+        for h in 8usize..15 {if (a[v]&a[h])==0 {free+=1;}}
+        if free<=slack {
+            out[p+2]+=1;
+            if isolated(&a,v) {out[p+3]+=1;}
+        }
+        if free>=1 && free<=slack+1 {
+            for h in 8usize..15 {
+                if (a[v]&a[h])==0 {
+                    out[p+4]+=1;
+                    let mut live=once;
+                    if supported[h] {live=(live&(15^a[h]))|twice;}
+                    let mut others=0usize;
+                    for j in 8usize..15 {if j!=h {others=others|a[j];}}
+                    // S uses v and the other six rows, or all seven rows.
+                    if (others&(15^a[v])&(15^live))!=0 {out[p+6]+=1;}
+                    if cover(&a,a[h],v) {live=live|a[h];}
+                    if live!=have {out[p+5]+=1;}
+                }
+            }
+        }
+    }
+}
+// need starts at four plus the number of empty columns. Add the
+// surplus forced by intersections of contact masks as rows arrive.
+fn rows(a:&mut [usize],n:usize,start:usize,e:usize,need:usize,out:&mut [usize]) {
+    if need>8 || e+2*(15-n)<need {return;}
+    if n==15 {evaluate(&a,e-need,e,&mut out);return;}
+    for m in start..15 {
+        let next=e+excess(m);
+        if next<=8 && allowed(&a,n,m) {
+            let mut count=0usize;
+            for j in 0usize..8 {if (a[j]&m)!=0 {count+=1;}}
+            if m!=0 {assert count>=1;count-=1;}
+            a[n]=m;
+            rows(&mut a,n+1,m,next,need+count,&mut out);
+        }
+    }
+}
+fn columns(a:&mut [usize],n:usize,start:usize,e:usize,need:usize,seen:usize,reduce:bool,out:&mut [usize]) {
+    if need>8 || e>8 {return;}
+    if n==8 {
+        if seen==15 && (!reduce || ordered(&a)) {rows(&mut a,8,0,e,need,&mut out);}
+        return;
+    }
+    for m in start..15 {
+        if allowed(&a,n,m) {
+            a[n]=m;
+            let mut next=need;
+            if m==0 {next+=1;}
+            columns(&mut a,n+1,m,e+excess(m),next,seen|m,reduce,&mut out);
+        }
+    }
+}
+fn main()->u8 uses io {
+    let mut a=[0usize;15];let mut out=[0usize;72];
+    columns(&mut a,0,0,0,4,0,true,&mut out);
+    print_str("# excess placements open isolated open degree_one open_seven open_six");println();
+    for i in 4usize..9 {
+        print_uint(i as u64);
+        for j in 0usize..7 {
+            print_str(" ");print_uint(out[i*8+j] as u64);
+        }
+        println();
+    }
+    0
+}
+#[test]
+fn cover_controls() {
+    let a=[1usize,2,4,8,6,8,8,8,1,2,4,8,0,0,0];
+    assert cover(&a,1,8) && cover(&a,1,4);
+    assert !cover(&a,1,0) && !cover(&a,8,3);
+    assert !allowed(&a,8,9) && allowed(&a,8,5);
+    let b=[1usize,2,4,8,1,1,1,1,1,2,4,8,1,1,1];
+    assert isolated(&b,0);
+    let c=[7usize,2,4,8,1,1,1,1,1,2,4,8,1,1,1];
+    assert !isolated(&c,0);
+}
+#[test]
+fn permutation_and_budget() {
+    let mut a=[1usize,1,1,1,1,1,2,12,0,0,0,0,0,0,0];
+    assert ordered(&a);
+    a[0]=8;a[1]=8;a[2]=8;a[3]=8;
+    assert !ordered(&a);
+    let mut out=[0usize;72];
+    rows(&mut a,15,0,6,7,&mut out);
+    assert out[48]==0;
+    rows(&mut a,15,0,6,6,&mut out);
+    assert out[48]==1;
+}
+
+#[test]
+fn all_label_orders() {
+    let mut a=[0usize;15];let mut out=[0usize;72];
+    columns(&mut a,0,0,0,4,0,false,&mut out);
+    let total=[24242usize,43436,54480,51164,44908];
+    let zero=[3004usize,8748,15902,20350,20940];
+    let one=[3300usize,12758,25576,31524,26988];
+    for i in 0usize..5 {
+        let p=(i+4)*8;
+        assert out[p]==total[i] && out[p+2]==zero[i] && out[p+4]==one[i];
+        assert out[p+1]==0 && out[p+3]==0 && out[p+5]==0 && out[p+6]==0;
+    }
+}

@@ -65,9 +65,11 @@ The stages are numbered N1 to N8 to keep them apart from the assurance stages S0
 
 The first Makoto program compiled without C comes at N2. The compiler itself comes at N5.
 
-### N1. Typed Core and identical C (scalar subset built)
+### N1. Typed Core and identical C (built for the whole compiler, data types in progress)
 
-Still open: the canonical JSON writer with its comparison to `makotoc emit-core`, and everything outside the scalar subset.
+The builder and the C emitter cover the 14 modules of `toolchain/src`. The C that they write for it is the pinned snapshot, byte for byte. Structs, enums with payloads, general options and vectors, `for`, `match` and `?` are being added for the native tools. The canonical JSON writer is being built in `toolchain/native/json`.
+
+A program that the seed refuses is refused here too. That needs its own tests, because a builder on typed data accepts more by nature than a translator of text. A sweep over 19 operations and 10 element types found 17 combinations that the builder took and the seed does not.
 
 - **Entry.** The contract settles what byte identity means for facts that Core does not hold. The seed names temporaries after source offsets, copies parenthesised values and chooses its runtime text by scanning tokens (`emit.mkt:427-432`, `compiler.mkt:5083-5099`).
 - **Deliver.** The Core data model, a builder from source, a C emitter, and a writer for the canonical JSON of chapter 03 §5.
@@ -80,18 +82,20 @@ Still open: the canonical JSON writer with its comparison to `makotoc emit-core`
 
 Every fault carries a class and a source position. The runtime ignores both, because the seed prints one message for all faults. A test runtime prints them, and `tests/classes.sh` checks 20 kinds of fault.
 
-Loops with `decreases` run with the same check as the seed's C. It needed no new Flow instruction. A measure that could need more than 1024 bits is refused. The Core builder still refuses measures with division, conditionals, `as int` or a cast of a sum. Of about 6,900 `decreases` clauses in this repository that use only variables and literals, 21 have one of these forms or list two measures. Clauses with `len()`, fields or calls come with N3.
+Loops and recursive functions with `decreases` run with the same check as the seed's C. It needed no new Flow instruction. A measure that could need more than 1024 bits is refused. So are measures with division, conditionals, `as int` or a cast of a sum. Of about 6,900 `decreases` clauses in this repository that use only variables and literals, 21 have one of these forms or list two measures.
 
-The generated code is simple: every value lives on the stack. On this Mac a recursive function ran about 3 times slower than the seed's C at `-O2`, and a loop of shifts and exclusive ors about 10 times slower. Both were at least as fast as that C at `-O0`. These are two small programs, the best of five runs each, on a loaded machine.
-
-The check of a measure `n - i` raised a loop of 100 million short rounds from 0.93 to 0.99 seconds of processor time. The same loop with `n * 3 - i`, a product of 64-bit values, took 2.6 seconds. The seed's C at `-O2` took 0.14 seconds or less for all of them.
+Within a block, values stay in machine registers. Between blocks and across calls they are in the frame. There is no other optimization. On this Mac a loop of Collatz steps took about twice the processor time of the seed's C at `-O2`, and the whole compiler 2.7 times as much (N5). A first version kept every value on the stack and was 3 to 10 times slower than that C.
 
 - **Entry.** A fixed Flow 1 text format, including the site and class of each fault, and a fixed C prototype for every shim function.
 - **Deliver.** A Flow reader and validator, an ARM64 encoder, a Mach-O object writer, the shim, and the lowering from Core.
 - **Test.** Each corpus program gives the same standard output, standard error and status as the seed's build. Operations the seed refuses are checked against `01-language.md` §6.1 at the edges of every type. An independent disassembler must read back every instruction form as intended. Malformed Flow is refused. Dropping an overflow check, swapping the targets of a branch, or zero-extending a signed value must each fail a case.
 - **Can remove.** Nothing. For scalar programs the C compiler no longer sees user code. It still builds the shim.
 
-### N3. Memory and data
+### N3. Memory and data (first half built)
+
+Flow 2 has slots, addresses, loads, stores and bounds checks, arguments on the stack, and a class and position for each fault. The [contract](../../toolchain/native/CONTRACT.md) holds the one layout for slices, arrays, vectors and options that both back ends use. Large frames touch every page in order. The largest frame in the compiler has 590,160 bytes, of which 589,824 are arrays in its source.
+
+One detail of the layout comes from the seed. A vector of any scalar other than `u8` keeps each element in eight bytes, also a `Vec<u32>` or `Vec<bool>`. The native code does the same, because the requested sizes are compared with those of the C build.
 
 - **Entry.** N1 and N2 pass. Layouts are written down once, in Makoto, for both back ends. Chapter 05 §11.6 gives the production layouts (`05-toolchain.md:2768-2781`).
 - **Deliver, first half: what the compiler uses.** Slices, fixed arrays, `Vec<u8>`, the `Option<u8>` returned by `read_byte`, bounds checks, `eprint_*`, stack-passed arguments and stack probes. The compiler has 84 functions with more than eight parameters, the longest with 16 (`statements.mkt:5366`), and a 128 KiB local array (`compiler.mkt:5138`). Its source in `toolchain/src` defines no `struct` or `enum` and spawns no task.
@@ -99,7 +103,9 @@ The check of a measure `n - i` raised a loop of 100 million short rounds from 0.
 - **Test.** The feature suites that `bootstrap.sh:93-110` already runs against a compiler given as an argument. For every type that crosses into C, sizes and field offsets are asserted by the C compiler. An index at the length, an empty slice, a failed allocation and an early return that must release storage are each covered. Unbounded recursion and an oversized frame must stop on the guard page and corrupt nothing (`E-STACK`, `00-charter.md:177`). Allocations are counted, and none may be left over.
 - **Can remove.** Per program, the generated C for supported code. The C path stays available.
 
-### N4. The runtime
+### N4. The runtime (built for what the compiler and the native tools use)
+
+The native build links one object, made from `runtime/runtime.c`. It holds the entry with its 256 MiB stack, the streams, reallocation and the fault message. Arithmetic, conversions, vectors and slices are instructions or Flow. Its imports have to equal a list of names, and an object that imports anything else does not link.
 
 The seed prints its runtime as C text. The parts differ in how far they can move.
 
@@ -124,7 +130,13 @@ The seed prints its runtime as C text. The parts differ in how far they can move
 
 The compiler build I inspected on this Mac imports 20 symbols, all from `libSystem`, and no pthread or OpenSSL function. The first test of N5 therefore needs only the first five rows of the table, and of those only what the compiler calls.
 
-### N5. The compiler compiles itself
+### N5. The compiler compiles itself (snapshot reproduced)
+
+The natively built compiler, given the source of revision `1ba4be0f`, writes the pinned snapshot: 8,814,932 bytes with the digest `fa461581`. That is the source the pin belongs to. For the current source in `toolchain/src` it writes the same 8,855,285 bytes as the C build. `sh toolchain/native/self.sh snapshot NATIVE` repeats the comparison. It stops at the first byte that differs.
+
+The snapshot took 40 seconds of processor time natively and 15 seconds with the C build at `-O2`, both on a loaded machine. That is fast enough for the tests, so nothing was optimized.
+
+At this commit the pin does not belong to the current source: `428ffe0e` changed `toolchain/src` without a new snapshot. The script therefore fails on the checkout as it is. With the C build as a third argument it says so, and whether the two builds agree. `TOOLCHAIN` selects the copy that the pin belongs to.
 
 Two programs matter here. The existing compiler in `toolchain/src` needs only the first half of N3. The native tools need more: the ARM64 back end uses `struct`, `Option`, `Vec<usize>` and `for`.
 
@@ -139,7 +151,9 @@ Two programs matter here. The existing compiler in `toolchain/src` needs only th
 
 The first test changes neither the compiler nor its snapshot, so it can run as soon as the first half of N3 works. Keep it permanently. It makes a C build and a native build of one large program agree on its complete output. When the native files join the compiler package, the snapshot changes once, through the documented process.
 
-### N6. Linking and signing on macOS
+### N6. Linking and signing on macOS (built, under review)
+
+`runtime/link.sh` writes the digests of both objects into the executable, and `runtime/verify.sh` links again and compares every byte.
 
 Recommendation: keep the system linker. An existing compiler build links `/usr/lib/libSystem.B.dylib` and carries an ad-hoc signature written by the linker, and the recipe already counts that signature as part of the artifact (`05-toolchain.md:2439-2440`). A linker of our own would have to write the load commands, the imports from `libSystem` and that signature.
 

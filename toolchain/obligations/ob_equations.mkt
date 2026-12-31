@@ -1,0 +1,905 @@
+// One layer of the equations of recursive functions at the calls of a goal.
+//
+// Every call gets a new variable, which stands for its value. The body of
+// the function at the arguments of the call gives guarded equations for
+// that variable, with the domain test and both defaults. Calls inside a body
+// are never unfolded themselves.
+use np_goal::BIND;
+use np_goal::Goal;
+use np_map::Table;
+use np_term::F_DECIDE;
+use np_term::F_TOBOOL;
+use np_term::NO_SLOT;
+use np_term::applies;
+use np_term::binder_of;
+use np_term::choice;
+use np_term::conditional;
+use np_term::is_op;
+use np_term::left;
+use np_term::operands;
+use np_term::right;
+use np_term::slot;
+use ob_copy::Fuel;
+use ob_copy::MAX_TERM;
+use ob_copy::applied_body;
+use ob_copy::exhausted;
+use ob_copy::instantiate;
+use ob_copy::new_copier;
+use ob_copy::refuse;
+use ob_copy::same_formula;
+use ob_copy::same_within;
+use ob_copy::small;
+use ob_copy::visit;
+use ob_term::ADD;
+use ob_term::AND;
+use ob_term::APP;
+use ob_term::BFALSE;
+use ob_term::BTRUE;
+use ob_term::CONST;
+use ob_term::EQ;
+use ob_term::EXISTS;
+use ob_term::FALSE;
+use ob_term::FORALL;
+use ob_term::GE;
+use ob_term::GT;
+use ob_term::IFF;
+use ob_term::INFIX;
+use ob_term::INT;
+use ob_term::INT_C;
+use ob_term::LE;
+use ob_term::LET;
+use ob_term::LIST;
+use ob_term::LIST_C;
+use ob_term::LT;
+use ob_term::MATCH;
+use ob_term::MOD;
+use ob_term::MUL;
+use ob_term::NAMED_C;
+use ob_term::NE;
+use ob_term::NEG;
+use ob_term::NOT;
+use ob_term::PROJ;
+use ob_term::PROP_C;
+use ob_term::SPECFN;
+use ob_term::STRUCT;
+use ob_term::SUB;
+use ob_term::TRUE;
+use ob_term::Terms;
+use ob_term::VAR;
+use ob_term::arg;
+use ob_term::binder;
+use ob_term::conj;
+use ob_term::count;
+use ob_term::disj;
+use ob_term::eq;
+use ob_term::imp;
+use ob_term::infix;
+use ob_term::kind;
+use ob_term::mk;
+use ob_term::no;
+use ob_term::not;
+use ob_term::num;
+use ob_term::proj;
+use ob_term::push;
+use ob_term::seq_get;
+use ob_term::seq_len;
+use ob_term::var;
+use ob_term::yes;
+use ob_unfold::Definitions;
+use ob_unfold::recursive_body;
+
+pub const MAX_OBSERVATIONS: usize = 32;
+pub const MAX_VISITS: usize = 65536;
+const MAX_FACTS: usize = 128;
+
+pub struct Pass {
+    // One function to observe instead of the recursive ones, or 0, and
+    // whether the recursive ones count as well.
+    selected: u64,
+    also_recursive: bool,
+    reduce_mods: bool,
+    pub outer: Table,
+    integers: Table,
+    values: Table,
+    // Pairs of a call and its variable: those of the goal, and all.
+    pub observed: Vec<u64>,
+    pub registry: Vec<u64>,
+    congruent: Vec<u64>,
+    rebuilt: Vec<u64>,
+    // Pairs of a new variable and its carrier.
+    pub fresh: Vec<u64>,
+    pub facts: Vec<u64>,
+    pub known: Vec<u64>,
+    pub f: Fuel,
+}
+
+// ---- Rewriting --------------------------------------------------------------------
+
+fn is_numeral(a: u64, t: &Terms) -> bool { kind(&t,a) == INT }
+
+// Reduction by a fixed positive modulus preserves sums, differences and
+// products, so an inner reduction by the same modulus is redundant.
+fn cancel_mod(a: u64, t: &mut Terms) -> u64 uses alloc {
+    if !is_op(&t,a,MOD) || !is_numeral(right(&t,a),&t) { return a; }
+    let d = right(&t,a);
+    let zero = num(0,&mut t);
+    if ob_big::compare(d,zero,&t) != 2 { return a; }
+    let inner = left(&t,a);
+    if !is_op(&t,inner,ADD) && !is_op(&t,inner,SUB) && !is_op(&t,inner,MUL) { return a; }
+    let mut x = left(&t,inner);
+    let mut y = right(&t,inner);
+    if is_op(&t,x,MOD) && right(&t,x) == d { x = left(&t,x); }
+    if is_op(&t,y,MOD) && right(&t,y) == d { y = left(&t,y); }
+    let arg_part = arg(&t,inner,0);
+    let next = infix(arg_part,x,y,&mut t);
+    infix(MOD,next,d,&mut t)
+}
+
+// Cancel shifts by integer numerals. A numeral of the carrier Nat is not
+// touched, since its subtraction is truncated.
+fn cancel_shift(a: u64, t: &mut Terms) -> u64 uses alloc {
+    if kind(&t,a) != INFIX { return a; }
+    let op = arg(&t,a,0);
+    let inner = left(&t,a);
+    let delta = right(&t,a);
+    if op == SUB && is_numeral(inner,&t) && is_op(&t,delta,ADD) && is_numeral(right(&t,delta),&t) {
+        let right_part = right(&t,delta);
+        let c = ob_big::arithmetic(SUB,inner,right_part,&mut t);
+        let left_part = left(&t,delta);
+        return infix(SUB,c,left_part,&mut t);
+    }
+    if !is_numeral(delta,&t) || kind(&t,inner) != INFIX { return a; }
+    let other = arg(&t,inner,0);
+    let value = left(&t,inner);
+    let last = right(&t,inner);
+    if (op == EQ || op == NE) && (other == ADD || other == SUB) && is_numeral(last,&t) {
+        let limit = ob_big::arithmetic(if other == ADD { SUB } else { ADD },delta,last,&mut t);
+        return infix(op,value,limit,&mut t);
+    }
+    if ((op == ADD && other == SUB) || (op == SUB && other == ADD)) && last == delta { return value; }
+    if other != ADD || kind(&t,last) != INFIX { return a; }
+    // (x + (y - k)) + k = x + y, and the same with both signs exchanged.
+    let back = arg(&t,last,0);
+    if ((op == ADD && back == SUB) || (op == SUB && back == ADD)) && right(&t,last) == delta { let left_part_2 = left(&t,last); return infix(ADD,value,left_part_2,&mut t); }
+    a
+}
+
+fn observable(p: &Pass, d: &Definitions, f: u64) -> u64 {
+    if p.selected == f { return ob_bodies::body(&d.bodies,f); }
+    if p.selected == 0 || p.also_recursive { return recursive_body(&d,f); }
+    0
+}
+
+// Replace the calls in `a`. Returns 0 with a reason when a limit is reached.
+fn rewrite(p: &mut Pass, d: &Definitions, a: u64, original: bool, depth: usize, t: &mut Terms) -> u64 uses alloc {
+    if !visit(&mut p.f,depth,&mut t) { return 0; }
+    let k = kind(&t,a);
+    if k == MATCH { return a; }
+    let mut xs = operands(&t,a);
+    let mut i = if k == APP { 1usize } else { 0usize };
+    while slot(k,xs.len(),i) != NO_SLOT {
+        let at = slot(k,xs.len(),i);
+        xs[at] = rewrite(&mut p,&d,xs[at],original,depth+1,&mut t);
+        if xs[at] == 0 { return 0; }
+        i += 1;
+    }
+    if i == 0 { return a; }
+    let mut out = mk(k,&xs,&mut t);
+    if k == INFIX {
+        out = cancel_shift(out,&mut t);
+        if p.reduce_mods { out = cancel_mod(out,&mut t); }
+        if is_op(&t,out,ADD) && is_op(&t,right(&t,out),SUB) {
+            // x + (y - x) = y on integer variables of the goal.
+            let x = left(&t,out);
+            let y = left(&t,right(&t,out));
+            if kind(&t,x) == VAR && kind(&t,y) == VAR && right(&t,right(&t,out)) == x
+                && np_map::get(&p.integers,arg(&t,x,0)) != 0 && np_map::get(&p.integers,arg(&t,y,0)) != 0 { return y; }
+        }
+        return out;
+    }
+    if k != APP || kind(&t,xs[0]) != SPECFN { return out; }
+    let row = observable(&p,&d,xs[0]);
+    if row == 0 { return out; }
+    if ob_bodies::arity(&d.bodies,row) != xs.len()-1 { return refuse(&mut p.f,b"wrong arity for recursive equation",&mut t); }
+    let known = np_map::get(&p.values,out);
+    if known != 0 { return known; }
+    if p.registry.len()/2 >= MAX_OBSERVATIONS || !small(out,&p.outer,MAX_TERM,&t) { return out; }
+    let id = binder(b"rec",&mut t);
+    let v = var(id,&mut t);
+    np_map::set(&mut p.outer,id,1);
+    push(&mut p.fresh,id);
+    push(&mut p.fresh,ob_bodies::result_carrier(&d.bodies,row));
+    np_map::set(&mut p.values,out,v);
+    push(&mut p.registry,out);
+    push(&mut p.registry,v);
+    if original { push(&mut p.observed,out); push(&mut p.observed,v); }
+    v
+}
+
+// ---- Facts ------------------------------------------------------------------------
+
+fn decided(a: u64, t: &Terms) -> bool { let f = applies(&t,a,1); f == F_DECIDE || f == F_TOBOOL }
+
+// Add the conjuncts of a formula to the known facts.
+pub fn learn(known: &mut Vec<u64>, f: &mut Fuel, a: u64, depth: usize, t: &mut Terms) -> bool uses alloc {
+    if !visit(&mut f,depth,&mut t) { return false; }
+    if is_op(&t,a,AND) { let left_part = left(&t,a); if !learn(&mut known,&mut f,left_part,depth+1,&mut t) { return false; } let right_part = right(&t,a); return learn(&mut known,&mut f,right_part,depth+1,&mut t); }
+    if known.len() >= 128 || !same_within(a,a,MAX_TERM,&t) { return true; }
+    push(&mut known,a);
+    if known.len() > 126 || !is_op(&t,a,EQ) || !decided(left(&t,a),&t) { return true; }
+    let value = kind(&t,right(&t,a));
+    if value != BTRUE && value != BFALSE { return true; }
+    let positive = value == BTRUE;
+    let q = arg(&t,left(&t,a),1);
+    push(&mut known,if positive { q } else { not(q,&mut t) });
+    if kind(&t,q) != INFIX { return true; }
+    let op = arg(&t,q,0);
+    let mut dual = 0u64;
+    if op == LT { dual = GE; }
+    if op == LE { dual = GT; }
+    if op == GE { dual = LT; }
+    if op == GT { dual = LE; }
+    if dual == 0 { return true; }
+    let left_part_2 = left(&t,q);
+    let right_part_2 = right(&t,q);
+    let other = infix(dual,left_part_2,right_part_2,&mut t);
+    push(&mut known,if positive { not(other,&mut t) } else { other });
+    true
+}
+
+// Simplify a guard by the known facts. Returns 0 when a limit is reached.
+pub fn simplify(known: &[u64], f: &mut Fuel, a: u64, depth: usize, t: &mut Terms) -> u64 uses alloc {
+    if !visit(&mut f,depth,&mut t) { return 0; }
+    for i in 0usize..known.len() {
+        let q = known[i];
+        if same_within(a,q,MAX_TERM,&t) { return yes(&mut t); }
+        if kind(&t,q) == NOT && same_within(a,arg(&t,q,0),MAX_TERM,&t) { return no(&mut t); }
+    }
+    if kind(&t,a) == NOT {
+        let arg_part = arg(&t,a,0);
+        let x = simplify(&known,&mut f,arg_part,depth+1,&mut t);
+        if x == 0 { return 0; }
+        if kind(&t,x) == TRUE { return no(&mut t); }
+        if kind(&t,x) == FALSE { return yes(&mut t); }
+        return not(x,&mut t);
+    }
+    if kind(&t,a) != INFIX { return a; }
+    if is_op(&t,a,AND) {
+        let left_part = left(&t,a);
+        let x = simplify(&known,&mut f,left_part,depth+1,&mut t);
+        if x == 0 { return 0; }
+        let right_part = right(&t,a);
+        let y = simplify(&known,&mut f,right_part,depth+1,&mut t);
+        if y == 0 { return 0; }
+        if kind(&t,x) == FALSE || kind(&t,y) == FALSE { return no(&mut t); }
+        let both = [x, y];
+        return conj(&both,&mut t);
+    }
+    if !is_numeral(left(&t,a),&t) || !is_numeral(right(&t,a),&t) { return a; }
+    let r = ob_big::relation(arg(&t,a,0),left(&t,a),right(&t,a),&t);
+    if r == 0 { return a; }
+    if r == 2 { yes(&mut t) } else { no(&mut t) }
+}
+
+// Equality from the known equations and congruence. 2 for equal, 1 for
+// unknown, 0 when a limit is reached.
+fn equal(p: &mut Pass, a: u64, b: u64, depth: usize, t: &mut Terms) -> u64 uses alloc {
+    if !visit(&mut p.f,depth,&mut t) { return 0; }
+    if a == b { return 2; }
+    if depth >= 32 { return 1; }
+    for i in 0usize..p.known.len() {
+        let q = p.known[i];
+        if is_op(&t,q,EQ) && ((left(&t,q) == a && right(&t,q) == b) || (left(&t,q) == b && right(&t,q) == a)) { return 2; }
+    }
+    let k = kind(&t,a);
+    let n = count(&t,a);
+    if k != kind(&t,b) || n != count(&t,b) || (k != APP && k != INFIX && k != PROJ) { return 1; }
+    // The function, the operator or the field must be the same.
+    if k == PROJ { return if arg(&t,a,1) == arg(&t,b,1) { let arg_part = arg(&t,a,0); let arg_part_2 = arg(&t,b,0); equal(&mut p,arg_part,arg_part_2,depth+1,&mut t) } else { 1 }; }
+    if arg(&t,a,0) != arg(&t,b,0) { return 1; }
+    for i in 1usize..n {
+        let arg_part_3 = arg(&t,a,i);
+        let arg_part_4 = arg(&t,b,i);
+        let r = equal(&mut p,arg_part_3,arg_part_4,depth+1,&mut t);
+        if r != 2 { return r; }
+    }
+    2
+}
+
+fn is_integer(p: &Pass, a: u64, t: &Terms) -> bool { is_numeral(a,&t) || (kind(&t,a) == VAR && np_map::get(&p.integers,arg(&t,a,0)) != 0) }
+
+pub fn related(c: u64, a: u64, b: u64, t: &mut Terms) -> u64 uses alloc { let part = if kind(&t,c) == PROP_C { IFF } else { EQ }; infix(part,a,b,&mut t) }
+
+fn congruences(p: &mut Pass, d: &Definitions, t: &mut Terms) -> bool uses alloc {
+    for i in 0usize..p.known.len() {
+        let h = p.known[i];
+        if !is_op(&t,h,LE) || !is_integer(&p,left(&t,h),&t) || !is_integer(&p,right(&t,h),&t) { continue; }
+        // a <= b and not a < b give a = b.
+        let left_part = left(&t,h);
+        let right_part = right(&t,h);
+        let strict = infix(LT,left_part,right_part,&mut t);
+        let mut closed = false;
+        for j in 0usize..p.known.len() {
+            let q = p.known[j];
+            if kind(&t,q) == NOT && arg(&t,q,0) == strict { closed = true; }
+            if is_op(&t,q,EQ) && kind(&t,right(&t,q)) == BFALSE && decided(left(&t,q),&t) && arg(&t,left(&t,q),1) == strict { closed = true; }
+        }
+        if closed && p.facts.len() < MAX_FACTS { let left_part_2 = left(&t,h); let right_part_2 = right(&t,h); push(&mut p.facts,eq(left_part_2,right_part_2,&mut t)); }
+    }
+    let mut i = 0usize;
+    while i < p.registry.len() {
+        let x = p.registry[i];
+        let row = ob_bodies::body(&d.bodies,arg(&t,x,0));
+        if row == 0 { let failed = refuse(&mut p.f,b"missing congruence signature",&mut t); return false; }
+        let mut j = 0usize;
+        while j < i {
+            if !visit(&mut p.f,0,&mut t) { return false; }
+            if p.facts.len() >= MAX_FACTS { return true; }
+            let y = p.registry[j];
+            j += 2;
+            if arg(&t,x,0) != arg(&t,y,0) { continue; }
+            let mut needed: Vec<u64> = vec_new();
+            let mut fits = true;
+            for k in 1usize..count(&t,x) {
+                if arg(&t,x,k) == arg(&t,y,k) { continue; }
+                if needed.len() >= 2 { fits = false; break; }
+                let arg_part = arg(&t,x,k);
+                let arg_part_2 = arg(&t,y,k);
+                push(&mut needed,related(ob_bodies::param_carrier(&d.bodies,row,k-1),arg_part,arg_part_2,&mut t));
+            }
+            if !fits { continue; }
+            let claim = related(ob_bodies::result_carrier(&d.bodies,row),p.registry[i+1],p.registry[j-1],&mut t);
+            let guard = conj(&needed,&mut t);
+            push(&mut p.facts,imp(guard,claim,&mut t));
+        }
+        i += 2;
+    }
+    true
+}
+
+fn literal_cells(p: &mut Pass, t: &mut Terms) uses alloc {
+    for i in 0usize..p.known.len() {
+        let h = p.known[i];
+        if !is_op(&t,h,EQ) { continue; }
+        for side in 0usize..2 {
+            let list = arg(&t,h,1+side);
+            let value = arg(&t,h,2-side);
+            if kind(&t,list) != LIST || kind(&t,arg(&t,list,0)) != INT_C || count(&t,list) > 33 { continue; }
+            let mut found = false;
+            let mut k = 1usize;
+            while k < p.registry.len() { if p.registry[k] == value { found = true; } k += 2; }
+            if !found { continue; }
+            for c in 1usize..count(&t,list) {
+                if p.facts.len() >= MAX_FACTS { return; }
+                let at = num((c-1) as u64,&mut t);
+                let read = seq_get(value,at,&mut t);
+                let arg_part = arg(&t,list,c);
+                push(&mut p.facts,eq(read,arg_part,&mut t));
+            }
+        }
+    }
+}
+
+// ---- Branches ---------------------------------------------------------------------
+
+// The field names of a record literal are those of its declaration.
+fn declared(d: &Definitions, a: u64, t: &Terms) -> bool {
+    let fields = ob_datatypes::record(&d.bodies.types,arg(&t,a,0));
+    let n = (count(&t,a)-1)/2;
+    if fields == 0 || n > 32 || ob_datatypes::size(&d.bodies.types,fields) != n { return false; }
+    for i in 0usize..n { if arg(&t,a,2*i+1) != ob_datatypes::at(&d.bodies.types,fields,2*i) { return false; } }
+    true
+}
+fn same_fields(a: u64, b: u64, t: &Terms) -> bool {
+    let n = count(&t,a);
+    if n != count(&t,b) || n < 3 || n > 65 || arg(&t,a,0) != arg(&t,b,0) { return false; }
+    let mut i = 1usize;
+    while i < n { if arg(&t,a,i) != arg(&t,b,i) { return false; } i += 2; }
+    true
+}
+fn is_integers(a: u64, t: &Terms) -> bool { kind(&t,a) == LIST && kind(&t,arg(&t,a,0)) == INT_C }
+
+// Conditions under which a return value `term` equals the other side of
+// the claim. They go to `congruent` or, for a value taken apart, to
+// `rebuilt`. Returns false when a limit is reached.
+fn compared(p: &mut Pass, d: &Definitions, guard: u64, sort: u64, term: u64, other: u64, t: &mut Terms) -> bool uses alloc {
+    let mut conditions: Vec<u64> = vec_new();
+    let mut parts: Vec<u64> = vec_new();
+    let mut pairs: Vec<u64> = vec_new();
+    push(&mut conditions,guard);
+    let ok = kind(&t,other);
+    let tk = kind(&t,term);
+    if ok == STRUCT && tk != STRUCT && sort == arg(&t,other,0) && small(term,&p.outer,MAX_TERM,&t) && declared(&d,other,&t) {
+        let mut i = 1usize;
+        while i < count(&t,other) { let arg_part = arg(&t,other,i); push(&mut parts,proj(term,arg_part,&mut t)); i += 2; }
+    }
+    if is_integers(other,&t) && tk != LIST && count(&t,other) <= 33 && small(term,&p.outer,MAX_TERM,&t)
+        && kind(&t,sort) == LIST_C && kind(&t,arg(&t,sort,0)) == INT_C {
+        // The length and every cell in range determine the list.
+        let size = seq_len(term,&mut t);
+        let part = (count(&t,other)-1) as u64;
+        let n = num(part,&mut t);
+        push(&mut conditions,eq(size,n,&mut t));
+        for i in 1usize..count(&t,other) {
+            let at = num((i-1) as u64,&mut t);
+            push(&mut parts,seq_get(term,at,&mut t));
+        }
+    }
+    if ok == APP && tk == APP && arg(&t,other,0) == arg(&t,term,0) && count(&t,other) == count(&t,term) && count(&t,other) > 1 && count(&t,other) <= 9 {
+        for i in 1usize..count(&t,other) { push(&mut pairs,arg(&t,other,i)); push(&mut pairs,arg(&t,term,i)); }
+    } else if ok == STRUCT && tk == STRUCT && same_fields(other,term,&t) {
+        let mut i = 2usize;
+        while i < count(&t,other) { push(&mut pairs,arg(&t,other,i)); push(&mut pairs,arg(&t,term,i)); i += 2; }
+    } else if ok == STRUCT && parts.len() > 0 {
+        for i in 0usize..parts.len() { push(&mut pairs,arg(&t,other,2*i+2)); push(&mut pairs,parts[i]); }
+    } else if is_integers(other,&t) && is_integers(term,&t) && count(&t,other) == count(&t,term) && count(&t,other) <= 33 {
+        for i in 1usize..count(&t,other) { push(&mut pairs,arg(&t,other,i)); push(&mut pairs,arg(&t,term,i)); }
+    } else if is_integers(other,&t) && parts.len() > 0 {
+        for i in 0usize..parts.len() { push(&mut pairs,arg(&t,other,i+1)); push(&mut pairs,parts[i]); }
+    }
+    if pairs.len() == 0 { return true; }
+    let mut i = 0usize;
+    while i < pairs.len() {
+        let r = equal(&mut p,pairs[i],pairs[i+1],0,&mut t);
+        if r == 0 { return false; }
+        if r == 1 {
+            let claim = eq(pairs[i],pairs[i+1],&mut t);
+            let c = simplify(&p.known,&mut p.f,claim,0,&mut t);
+            if c == 0 { return false; }
+            push(&mut conditions,c);
+        }
+        i += 2;
+    }
+    let all = conj(&conditions,&mut t);
+    if parts.len() == 0 { push(&mut p.congruent,all); } else { push(&mut p.rebuilt,all); }
+    true
+}
+
+// What the branches of one call have in common.
+#[derive(Copy)]
+struct Target { value: u64, sort: u64, claim: u64 }
+
+fn branches(p: &mut Pass, d: &Definitions, g: Target, term: u64, path: &mut Vec<u64>, enough: &mut Vec<u64>, depth: usize, t: &mut Terms) -> bool uses alloc {
+    if !visit(&mut p.f,depth,&mut t) { return false; }
+    let at = choice(kind(&t,term));
+    if at != NO_SLOT {
+        let arg_part = arg(&t,term,at);
+        let c = simplify(&p.known,&mut p.f,arg_part,0,&mut t);
+        if c == 0 { return false; }
+        if kind(&t,c) == TRUE { let arg_part_2 = arg(&t,term,at+1); return branches(&mut p,&d,g,arg_part_2,&mut path,&mut enough,depth+1,&mut t); }
+        if kind(&t,c) == FALSE { let arg_part_3 = arg(&t,term,at+2); return branches(&mut p,&d,g,arg_part_3,&mut path,&mut enough,depth+1,&mut t); }
+        if path.len() >= 8 { let failed = exhausted(&mut p.f,&mut t); return false; }
+        push(&mut path,c);
+        let arg_part_4 = arg(&t,term,at+1);
+        if !branches(&mut p,&d,g,arg_part_4,&mut path,&mut enough,depth+1,&mut t) { return false; }
+        let first = np_map::pop(&mut path);
+        push(&mut path,not(c,&mut t));
+        let arg_part_5 = arg(&t,term,at+2);
+        if !branches(&mut p,&d,g,arg_part_5,&mut path,&mut enough,depth+1,&mut t) { return false; }
+        let second = np_map::pop(&mut path);
+        return true;
+    }
+    if p.facts.len() >= MAX_FACTS { let failed = exhausted(&mut p.f,&mut t); return false; }
+    let guard = conj(&path,&mut t);
+    let relation = related(g.sort,g.value,term,&mut t);
+    if is_op(&t,g.claim,EQ) || is_op(&t,g.claim,IFF) {
+        let l = left(&t,g.claim);
+        let r = right(&t,g.claim);
+        if (l == g.value && r == term) || (r == g.value && l == term) { push(&mut enough,guard); }
+        else if l == g.value || r == g.value {
+            if !compared(&mut p,&d,guard,g.sort,term,if l == g.value { r } else { l },&mut t) { return false; }
+        }
+    }
+    push(&mut p.facts,if kind(&t,guard) == TRUE { relation } else { imp(guard,relation,&mut t) });
+    true
+}
+
+// A body that is too large to copy as a whole can still give the equations
+// of single branches, each below all of its conditions.
+fn partial_copy(p: &mut Pass, env: &[u64], blocked: &[u64], a: u64, t: &mut Terms) -> u64 uses alloc {
+    let mut c = new_copier(&env,&blocked);
+    let out = instantiate(&mut c,&mut p.f,&p.outer,a,0,&mut t);
+    if out == 0 { p.f.why = 0; }
+    out
+}
+fn piecewise(p: &mut Pass, d: &Definitions, g: Target, a: u64, env: &mut Vec<u64>, blocked: &mut Vec<u64>, path: &mut Vec<u64>, enough: &mut Vec<u64>, depth: usize, t: &mut Terms) -> bool uses alloc {
+    if !visit(&mut p.f,depth,&mut t) { return false; }
+    if path.len() >= 8 { return true; }
+    let k = kind(&t,a);
+    if k == LET {
+        let id = arg(&t,a,0);
+        if p.fresh.len()/2 >= 128 || p.facts.len() >= MAX_FACTS || has_key(&env,id) { return true; }
+        let arg_part = arg(&t,a,2);
+        let mut value = partial_copy(&mut p,&env,&blocked,arg_part,&mut t);
+        if value == 0 { return true; }
+        value = rewrite(&mut p,&d,value,false,0,&mut t);
+        if value == 0 { return false; }
+        let own = binder(b"recLet",&mut t);
+        let v = var(own,&mut t);
+        np_map::set(&mut p.outer,own,1);
+        push(&mut p.fresh,own);
+        push(&mut p.fresh,arg(&t,a,1));
+        let arg_part_2 = arg(&t,a,1);
+        push(&mut p.facts,related(arg_part_2,v,value,&mut t));
+        push(&mut env,id);
+        push(&mut env,v);
+        let arg_part_3 = arg(&t,a,3);
+        let ok = piecewise(&mut p,&d,g,arg_part_3,&mut env,&mut blocked,&mut path,&mut enough,depth+1,&mut t);
+        let e2 = np_map::pop(&mut env);
+        let e1 = np_map::pop(&mut env);
+        return ok;
+    }
+    let at = conditional(k);
+    if at == NO_SLOT {
+        let mut value = partial_copy(&mut p,&env,&blocked,a,&mut t);
+        if value == 0 { return true; }
+        value = rewrite(&mut p,&d,value,false,0,&mut t);
+        return value != 0 && branches(&mut p,&d,g,value,&mut path,&mut enough,0,&mut t);
+    }
+    let arg_part_4 = arg(&t,a,at);
+    let mut c = partial_copy(&mut p,&env,&blocked,arg_part_4,&mut t);
+    if c == 0 { return true; }
+    c = rewrite(&mut p,&d,c,false,0,&mut t);
+    if c == 0 { return false; }
+    let guard = simplify(&p.known,&mut p.f,c,0,&mut t);
+    if guard == 0 { return false; }
+    let witness = binder_of(&t,a);
+    if witness != 0 {
+        if has_key(&env,witness) || np_map::contains(&blocked,witness) { let failed = exhausted(&mut p.f,&mut t); return false; }
+        push(&mut blocked,witness);
+    }
+    for side in 1usize..3 {
+        let test = if side == 1 { guard } else { not(guard,&mut t) };
+        let condition = simplify(&p.known,&mut p.f,test,0,&mut t);
+        if condition == 0 { return false; }
+        if kind(&t,condition) == FALSE { continue; }
+        let added = kind(&t,condition) != TRUE;
+        if added { push(&mut path,condition); }
+        let arg_part_5 = arg(&t,a,at+side);
+        if !piecewise(&mut p,&d,g,arg_part_5,&mut env,&mut blocked,&mut path,&mut enough,depth+1,&mut t) { return false; }
+        if added { let gone = np_map::pop(&mut path); }
+    }
+    if witness != 0 { let gone = np_map::pop(&mut blocked); }
+    true
+}
+fn has_key(env: &[u64], id: u64) -> bool {
+    let mut i = 0usize;
+    while i < env.len() { if env[i] == id { return true; } i += 2; }
+    false
+}
+
+// ---- Passes over a goal -----------------------------------------------------------
+
+pub fn new_pass(g: &Goal, selected: u64, also_recursive: bool, reduce_mods: bool, t: &Terms) -> Pass uses alloc {
+    let f = ob_copy::new_fuel(MAX_VISITS);
+    let mut p = Pass {
+        selected: selected, also_recursive: also_recursive, reduce_mods: reduce_mods, outer: np_map::new_table(), integers: np_map::new_table(),
+        values: np_map::new_table(), observed: vec_new(), registry: vec_new(), congruent: vec_new(), rebuilt: vec_new(), fresh: vec_new(),
+        facts: vec_new(), known: vec_new(), f: f,
+    };
+    let mut i = 0usize;
+    while i < g.binders.len() {
+        np_map::set(&mut p.outer,g.binders[i],1);
+        if kind(&t,g.binders[i+1]) == INT_C { np_map::set(&mut p.integers,g.binders[i],1); }
+        i += BIND;
+    }
+    p
+}
+
+// Replace the calls of the goal and collect its facts.
+pub fn observe(p: &mut Pass, d: &Definitions, g: &mut Goal, t: &mut Terms) -> bool uses alloc {
+    if g.binders.len()/BIND > 4096 || g.hyps.len() > 256 { let failed = exhausted(&mut p.f,&mut t); return false; }
+    let claim = rewrite(&mut p,&d,g.claim,true,0,&mut t);
+    if claim == 0 { return false; }
+    g.claim = claim;
+    for i in 0usize..g.hyps.len() {
+        let h = rewrite(&mut p,&d,g.hyps[i],true,0,&mut t);
+        if h == 0 || !learn(&mut p.known,&mut p.f,h,0,&mut t) { return false; }
+        g.hyps[i] = h;
+    }
+    true
+}
+
+fn extend(p: &Pass, g: &mut Goal) uses alloc {
+    let mut i = 0usize;
+    while i < p.fresh.len() { np_goal::add_binder(&mut g,p.fresh[i],p.fresh[i+1],np_goal::PLAIN); i += 2; }
+    np_map::append(&mut g.hyps,&p.facts);
+}
+
+fn finish(p: &mut Pass, d: &Definitions, g: &mut Goal, t: &mut Terms) -> bool uses alloc {
+    if !congruences(&mut p,&d,&mut t) { return false; }
+    literal_cells(&mut p,&mut t);
+    extend(&p,&mut g);
+    true
+}
+
+// A function with an equation that is not an admitted recursive one.
+fn plain_row(d: &Definitions, a: u64, t: &Terms) -> u64 {
+    if kind(&t,a) != APP || kind(&t,arg(&t,a,0)) != SPECFN || recursive_body(&d,arg(&t,a,0)) != 0 { return 0; }
+    ob_bodies::body(&d.bodies,arg(&t,a,0))
+}
+pub fn actuals(a: u64, t: &Terms) -> Vec<u64> uses alloc {
+    let mut xs: Vec<u64> = vec_new();
+    for i in 1usize..count(&t,a) { push(&mut xs,arg(&t,a,i)); }
+    xs
+}
+fn body_at(d: &Definitions, a: u64, row: u64, outer: &Table, limit: usize, t: &mut Terms) -> u64 uses alloc {
+    let xs = actuals(a,&t);
+    applied_body(&d.bodies,row,&xs,&outer,limit,&mut t)
+}
+
+// The goals below are changed in place. The answer is 0 when a rule does
+// not apply, 1 when it does, and 2 for a refusal with its reason in `why`.
+
+// Take apart a list or a record that a small function returns.
+fn constructor_result(d: &Definitions, g: &mut Goal, t: &mut Terms) -> u64 uses alloc {
+    if !is_op(&t,g.claim,EQ) { return 0; }
+    let p0 = new_pass(&g,0,false,true,&t);
+    for side in 0usize..2 {
+        let a = arg(&t,g.claim,2-side);
+        let other = arg(&t,g.claim,1+side);
+        let row = plain_row(&d,a,&t);
+        if row == 0 { continue; }
+        let c = ob_bodies::result_carrier(&d.bodies,row);
+        if (kind(&t,c) != NAMED_C && kind(&t,c) != LIST_C) || !small(a,&p0.outer,128,&t) || !small(other,&p0.outer,64,&t) { continue; }
+        let value = body_at(&d,a,row,&p0.outer,8192,&mut t);
+        if value == 0 { continue; }
+        let mut conditions: Vec<u64> = vec_new();
+        if is_integers(value,&t) && count(&t,value) <= 33 && kind(&t,c) == LIST_C && kind(&t,arg(&t,c,0)) == INT_C {
+            let size = seq_len(other,&mut t);
+            let part = (count(&t,value)-1) as u64;
+            let n = num(part,&mut t);
+            push(&mut conditions,eq(size,n,&mut t));
+            for i in 1usize..count(&t,value) {
+                let at = num((i-1) as u64,&mut t);
+                let cell = seq_get(other,at,&mut t);
+                let arg_part = arg(&t,value,i);
+                push(&mut conditions,eq(cell,arg_part,&mut t));
+            }
+        } else if kind(&t,value) == STRUCT && arg(&t,value,0) == c && declared(&d,value,&t) {
+            let mut i = 1usize;
+            while i < count(&t,value) {
+                let arg_part_2 = arg(&t,value,i);
+                let field = proj(other,arg_part_2,&mut t);
+                let arg_part_3 = arg(&t,value,i+1);
+                push(&mut conditions,eq(field,arg_part_3,&mut t));
+                i += 2;
+            }
+        } else { continue; }
+        g.claim = conj(&conditions,&mut t);
+        let mut p = new_pass(&g,0,false,true,&t);
+        if !observe(&mut p,&d,&mut g,&mut t) || !finish(&mut p,&d,&mut g,&mut t) { g.why = p.f.why; return 2; }
+        return 1;
+    }
+    0
+}
+
+fn names_in(a: u64, out: &mut Vec<u64>, room: &mut usize, t: &Terms) uses alloc {
+    if room == 0 || out.len() >= 8 { return; }
+    room -= 1;
+    let k = kind(&t,a);
+    if k == APP {
+        if kind(&t,arg(&t,a,0)) == SPECFN && !np_map::contains(&out,arg(&t,a,0)) { push(&mut out,arg(&t,a,0)); }
+        for i in 1usize..count(&t,a) { names_in(arg(&t,a,i),&mut out,&mut room,&t); }
+    }
+    if k == INFIX { names_in(left(&t,a),&mut out,&mut room,&t); names_in(right(&t,a),&mut out,&mut room,&t); }
+    if k == NOT || k == NEG { names_in(arg(&t,a,0),&mut out,&mut room,&t); }
+}
+
+fn computed_argument(a: u64, t: &Terms) -> bool {
+    if kind(&t,a) != APP || kind(&t,arg(&t,a,0)) != SPECFN { return false; }
+    for i in 1usize..count(&t,a) { let x = arg(&t,a,i); if kind(&t,x) == APP && kind(&t,arg(&t,x,0)) == CONST { return true; } }
+    false
+}
+
+// Equations of small functions that a Boolean recurrence mentions. Their
+// recursive calls stay without interpretation here.
+fn helper_equations(d: &Definitions, before: &Goal, g: &mut Goal, generated: &[u64], t: &mut Terms) uses alloc {
+    let claim = before.claim;
+    let equivalence = is_op(&t,claim,IFF);
+    let ranged = equivalence && is_op(&t,right(&t,claim),AND) && kind(&t,left(&t,right(&t,claim))) == FORALL;
+    let mut wanted = ranged;
+    if equivalence {
+        let l = left(&t,claim);
+        let r = right(&t,claim);
+        if kind(&t,l) == APP && kind(&t,r) == APP && arg(&t,l,0) == arg(&t,r,0) && kind(&t,arg(&t,l,0)) == SPECFN { wanted = true; }
+    }
+    for i in 0usize..before.hyps.len() {
+        let h = before.hyps[i];
+        if i < 256 && is_op(&t,h,IFF) && (computed_argument(left(&t,h),&t) || computed_argument(right(&t,h),&t)) { wanted = true; }
+    }
+    if !wanted || !is_op(&t,g.claim,IFF) { return; }
+    let mut names: Vec<u64> = vec_new();
+    let mut room = 8192usize;
+    let mut i = g.hyps.len();
+    while i > 0 && g.hyps.len()-i < 256 { i -= 1; names_in(g.hyps[i],&mut names,&mut room,&t); }
+    let mut rows_left = 16usize;
+    for n in 0usize..names.len() {
+        let f = names[n];
+        if np_map::contains(&generated,f) || recursive_body(&d,f) != 0 { continue; }
+        let row = ob_bodies::body(&d.bodies,f);
+        if row == 0 { continue; }
+        let c = ob_bodies::result_carrier(&d.bodies,row);
+        if kind(&t,c) != INT_C && !(ranged && kind(&t,c) == PROP_C) { continue; }
+        let mut next = np_goal::copy_goal(&g);
+        let mut p = new_pass(&next,f,false,false,&t);
+        if !observe(&mut p,&d,&mut next,&mut t) { continue; }
+        let mut facts: Vec<u64> = vec_new();
+        let mut k = 0usize;
+        while k < p.observed.len() && rows_left > 0 {
+            let xs = actuals(p.observed[k],&t);
+            let mut pairs: Vec<u64> = vec_new();
+            for j in 0usize..xs.len() { push(&mut pairs,ob_bodies::param(&d.bodies,row,j)); push(&mut pairs,xs[j]); }
+            let none: Vec<u64> = vec_new();
+            let mut copier = new_copier(&pairs,&none);
+            let value = instantiate(&mut copier,&mut p.f,&p.outer,ob_bodies::body_term(&d.bodies,row),0,&mut t);
+            if value == 0 { p.f.why = 0; }
+            if value != 0 && small(value,&p.outer,192,&t) { push(&mut facts,related(c,p.observed[k+1],value,&mut t)); rows_left -= 1; }
+            k += 2;
+        }
+        if facts.len() == 0 { continue; }
+        while p.facts.len() > 0 { let gone = np_map::pop(&mut p.facts); }
+        extend(&p,&mut next);
+        np_map::append(&mut next.hyps,&facts);
+        np_goal::replace_goal(&mut g,&next);
+    }
+}
+
+fn direct_call(d: &Definitions, claim: u64, t: &Terms) -> u64 {
+    if !is_op(&t,claim,EQ) && !is_op(&t,claim,IFF) { return 0; }
+    if plain_row(&d,right(&t,claim),&t) != 0 { return arg(&t,right(&t,claim),0); }
+    if plain_row(&d,left(&t,claim),&t) != 0 { return arg(&t,left(&t,claim),0); }
+    0
+}
+
+fn equations(d: &Definitions, g: &mut Goal, helpers: bool, t: &mut Terms) -> u64 uses alloc {
+    let before = np_goal::copy_goal(&g);
+    let r = constructor_result(&d,&mut g,&mut t);
+    if r != 0 { return r; }
+    // One function that is not recursive and that the claim compares is
+    // unfolded the same way. All others stay as they are.
+    let direct = direct_call(&d,g.claim,&t);
+    let mut p = new_pass(&g,direct,true,false,&t);
+    if !observe(&mut p,&d,&mut g,&mut t) { g.why = p.f.why; return 2; }
+    if p.observed.len() == 0 { g.why = refuse_name(b"no observed recursive application",&mut t); return 2; }
+    let mut enough: Vec<u64> = vec_new();
+    let mut predicate = 0u64;
+    let mut generated: Vec<u64> = vec_new();
+    let shown = np_goal::duplicate(&p.observed);
+    let mut i = 0usize;
+    while i < shown.len() {
+        let f = arg(&t,shown[i],0);
+        let value = shown[i+1];
+        let row = ob_bodies::body(&d.bodies,f);
+        if !np_map::contains(&generated,f) { push(&mut generated,f); }
+        let xs = actuals(shown[i],&t);
+        i += 2;
+        let mut env: Vec<u64> = vec_new();
+        for j in 0usize..xs.len() { push(&mut env,ob_bodies::param(&d.bodies,row,j)); push(&mut env,xs[j]); }
+        let mut blocked: Vec<u64> = vec_new();
+        let mut path: Vec<u64> = vec_new();
+        let target = Target { value: value, sort: ob_bodies::result_carrier(&d.bodies,row), claim: g.claim };
+        let mut term = partial_copy(&mut p,&env,&blocked,ob_bodies::body_term(&d.bodies,row),&mut t);
+        if term == 0 {
+            if !piecewise(&mut p,&d,target,ob_bodies::body_term(&d.bodies,row),&mut env,&mut blocked,&mut path,&mut enough,0,&mut t) { g.why = p.f.why; return 2; }
+            continue;
+        }
+        term = rewrite(&mut p,&d,term,false,0,&mut t);
+        if term == 0 { g.why = p.f.why; return 2; }
+        if f == p.selected && kind(&t,target.sort) == PROP_C && is_op(&t,g.claim,IFF) && kind(&t,left(&t,g.claim)) == TRUE && right(&t,g.claim) == value { predicate = term; }
+        if !branches(&mut p,&d,target,term,&mut path,&mut enough,0,&mut t) { g.why = p.f.why; return 2; }
+    }
+    // Each guard alone implies the claim, so their disjunction is enough.
+    if predicate != 0 { g.claim = predicate; }
+    else if enough.len() > 0 { g.claim = disj(&enough,&mut t); }
+    else if p.congruent.len() > 0 { g.claim = disj(&p.congruent,&mut t); }
+    else if p.rebuilt.len() > 0 { g.claim = disj(&p.rebuilt,&mut t); }
+    if !finish(&mut p,&d,&mut g,&mut t) { g.why = p.f.why; return 2; }
+    if helpers { helper_equations(&d,&before,&mut g,&generated,&mut t); }
+    1
+}
+fn refuse_name(message: &[u8], t: &mut Terms) -> u64 uses alloc { ob_term::name(&message,&mut t) }
+
+// A refused goal keeps its terms and gets a reason.
+fn attempt(d: &Definitions, g: &mut Goal, helpers: bool, t: &mut Terms) -> bool uses alloc {
+    let mut next = np_goal::copy_goal(&g);
+    if equations(&d,&mut next,helpers,&mut t) != 1 { if g.why == 0 { g.why = next.why; } return false; }
+    np_goal::replace_goal(&mut g,&next);
+    true
+}
+pub fn recursive_equations(d: &Definitions, g: &mut Goal, t: &mut Terms) -> bool uses alloc { attempt(&d,&mut g,true,&mut t) }
+// The same without the equations of further small functions.
+pub fn core_recursive_equations(d: &Definitions, g: &mut Goal, t: &mut Terms) -> bool uses alloc { attempt(&d,&mut g,false,&mut t) }
+
+// ---- Single steps -----------------------------------------------------------------
+
+fn within_limits(g: &Goal) -> bool { g.binders.len()/BIND <= 4096 && g.hyps.len() <= 384 }
+
+// Replace a claimed predicate that is not recursive by its body.
+pub fn outer_predicate(d: &Definitions, g: &mut Goal, t: &mut Terms) -> bool uses alloc {
+    let row = plain_row(&d,g.claim,&t);
+    if row == 0 || !within_limits(&g) || count(&t,g.claim) > 33 || kind(&t,ob_bodies::result_carrier(&d.bodies,row)) != PROP_C { return false; }
+    let outer = np_goal::outer_table(&g);
+    if !small(g.claim,&outer,128,&t) { return false; }
+    let claim = body_at(&d,g.claim,row,&outer,4096,&mut t);
+    if claim == 0 { return false; }
+    g.claim = claim;
+    true
+}
+
+// Expand one side of a claimed equation that is a call.
+pub fn outer_equation(d: &Definitions, g: &mut Goal, t: &mut Terms) -> bool uses alloc {
+    if !is_op(&t,g.claim,EQ) || !within_limits(&g) { return false; }
+    let outer = np_goal::outer_table(&g);
+    for side in 0usize..2 {
+        let a = arg(&t,g.claim,2-side);
+        let row = plain_row(&d,a,&t);
+        if row == 0 || !small(a,&outer,128,&t) { continue; }
+        let value = body_at(&d,a,row,&outer,8192,&mut t);
+        if value == 0 { continue; }
+        let arg_part = arg(&t,g.claim,1+side);
+        g.claim = eq(arg_part,value,&mut t);
+        return true;
+    }
+    false
+}
+
+fn identity_pairs(g: &Goal, t: &mut Terms) -> Vec<u64> uses alloc {
+    let mut pairs: Vec<u64> = vec_new();
+    let mut i = 0usize;
+    while i < g.binders.len() { push(&mut pairs,g.binders[i]); push(&mut pairs,var(g.binders[i],&mut t)); i += BIND; }
+    pairs
+}
+
+// A claim that also defines a predicate in a hypothesis gets identities of
+// its own. Returns the copy, or 0.
+pub fn separate_predicate_claim(g: &Goal, t: &mut Terms) -> u64 uses alloc {
+    let mut defined = false;
+    for i in 0usize..g.hyps.len() { if is_op(&t,g.hyps[i],IFF) && right(&t,g.hyps[i]) == g.claim { defined = true; } }
+    let outer = np_goal::outer_table(&g);
+    if !defined { return 0; }
+    for i in 0usize..g.binders.len()/BIND { if np_map::get(&outer,g.binders[BIND*i]) != (i as u64)+1 { return 0; } }
+    let pairs = identity_pairs(&g,&mut t);
+    let none: Vec<u64> = vec_new();
+    let mut c = new_copier(&pairs,&none);
+    let mut f = ob_copy::new_fuel(4096);
+    let out = instantiate(&mut c,&mut f,&outer,g.claim,0,&mut t);
+    if out == 0 || out == g.claim || !same_formula(g.claim,out,&t) { return 0; }
+    out
+}
+
+// The body of a quantifier at a goal variable of the same carrier.
+pub fn instantiate_scoped(g: &Goal, id: u64, c: u64, a: u64, x: u64, f: &mut Fuel, t: &mut Terms) -> u64 uses alloc {
+    let mut found = false;
+    let mut i = 0usize;
+    while i < g.binders.len() { if g.binders[i] == x && g.binders[i+1] == c { found = true; } i += BIND; }
+    if !found { return refuse(&mut f,b"specialization variable outside its carrier scope",&mut t); }
+    let outer = np_goal::outer_table(&g);
+    if np_map::get(&outer,id) != 0 { return refuse(&mut f,b"local binder collides with outer scope",&mut t); }
+    let mut pairs = identity_pairs(&g,&mut t);
+    push(&mut pairs,id);
+    push(&mut pairs,var(x,&mut t));
+    let none: Vec<u64> = vec_new();
+    let mut copier = new_copier(&pairs,&none);
+    instantiate(&mut copier,&mut f,&outer,a,0,&mut t)
+}
+
+// Replace an existential hypothesis by its body at a new variable.
+pub fn open_existential(g: &mut Goal, index: usize, t: &mut Terms) -> bool uses alloc {
+    if index >= g.hyps.len() { return np_goal::fail(&mut g,b"invalid existential premise",&mut t); }
+    let h = g.hyps[index];
+    if kind(&t,h) != EXISTS { return np_goal::fail(&mut g,b"expected a positive existential premise",&mut t); }
+    let arg_part = arg(&t,h,0);
+    let own = np_goal::fresh_like(arg_part,&mut t);
+    let mut part = np_goal::copy_goal(&g);
+    np_goal::add_binder(&mut part,own,arg(&t,h,1),np_goal::WITNESS);
+    let mut f = ob_copy::new_fuel(8192);
+    let arg_part_2 = arg(&t,h,0);
+    let arg_part_3 = arg(&t,h,1);
+    let arg_part_4 = arg(&t,h,2);
+    let inner = instantiate_scoped(&part,arg_part_2,arg_part_3,arg_part_4,own,&mut f,&mut t);
+    if inner == 0 { if g.why == 0 { g.why = f.why; } return false; }
+    np_goal::add_binder(&mut g,own,arg(&t,h,1),np_goal::WITNESS);
+    g.hyps[index] = inner;
+    true
+}

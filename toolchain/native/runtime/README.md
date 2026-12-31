@@ -59,8 +59,8 @@ the SHA-256 of both objects into the section `__TEXT,__objects`.
 
 `verify.sh` links the objects again and compares every byte. Status 0 means
 that the executable is exactly what this linker makes from these two objects.
-Any other byte in the executable or in either object is refused. For most
-changed relocations the code already differs. For some only the digests do.
+Any other byte in the executable or in either object is refused. Most changed
+relocations do not link or change the code. For some only the digests differ.
 
 It does not establish that
 
@@ -74,9 +74,24 @@ It does not establish that
   After an update `verify.sh` refuses older executables.
 
 Trusted are the C compiler, the linker, the SDK, the shell and the system
-tools that the scripts call. The scripts start again without the caller's
-variables and functions, so only the selected Xcode and the files count.
-`TMPDIR` is the exception, and it decides only where temporary files are.
+tools that the scripts call.
+
+## The caller's environment
+
+`build.sh`, `link.sh` and `verify.sh` start again without the caller's
+variables and functions, so an exported function, `PATH`, `PERL5OPT` or
+`SDKROOT` changes nothing. `TMPDIR` is kept, and it decides only where
+temporary files are. The first argument `--clean` marks the second start.
+Whoever passes it by hand skips the restart. That gives them nothing new,
+because the one who writes the command line can also run another script. A
+file with this name needs `./` in front.
+
+The restart is the first command of a script, so it cannot help if the shell
+does not get that far. With `SHELLOPTS=noexec` or `SHELLOPTS=onecmd`, `sh`
+runs no command of any script and returns 0. If somebody else controls the
+environment, start the scripts with `/bin/sh -p`, which ignores `SHELLOPTS`
+and exported functions. Do not start them with `bash`, which runs the file
+in `BASH_ENV` first.
 
 ## Tests
 

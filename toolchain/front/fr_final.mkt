@@ -1,0 +1,319 @@
+// The last step of a program: names of instances, the order of the tables
+// and the final number of every item (kotowari/03, 6.1). Lowering numbers an
+// instance when it is first requested. In the finished program an instance
+// stands at the place of its template, and the instances of one template are
+// ordered by name.
+use fr_state::Env;
+use fr_state::cell;
+use fr_state::core_list;
+use fr_state::h;
+use fr_state::item;
+use fr_state::len;
+use fr_state::word;
+use wire::Layout;
+
+// The new number of each function row, optional record, specification
+// function and lemma, by the number that lowering used.
+pub struct Moves { pub fns: Vec<u64>, pub extra: Vec<u64>, pub specs: Vec<u64>, pub lemmas: Vec<u64> }
+pub fn moves() -> Moves { Moves { fns: vec_new(), extra: vec_new(), specs: vec_new(), lemmas: vec_new() } }
+
+// No item has this number, so the validator refuses a program that keeps it.
+const NOWHERE: u64 = 4294967295;
+
+pub fn moved_fn(e: &Env, m: &Moves, id: u64) -> u64 {
+    if id < fr_state::FIRST_USER_FN { return id; }
+    if e.generic {
+        let down = (fr_state::LAST_ID - id) as usize;
+        if down < m.extra.len() { return m.extra[down]; }
+    }
+    let k = (id - fr_state::FIRST_USER_FN) as usize;
+    if k < m.fns.len() { return m.fns[k]; }
+    if !e.generic && k - m.fns.len() < m.extra.len() { return m.extra[k - m.fns.len()]; }
+    NOWHERE
+}
+fn moved(ids: &[u64], id: u64) -> u64 { if id < ids.len() as u64 { ids[id as usize] } else { NOWHERE } }
+
+// ---- Names -----------------------------------------------------------------
+
+// `name<A,B>` for the arguments of an instance.
+pub fn instance_text(e: &mut Env, name: usize, bindings: usize) -> usize uses alloc {
+    let mut out: Vec<u8> = vec_new();
+    fr_state::put_text(&mut out, &e.tree, name);
+    let mut i = 0usize;
+    while i < len(&e, bindings) {
+        let b = item(&e, bindings, i);
+        if i == 0 { fr_state::put(&mut out, b"<"); } else { fr_state::put(&mut out, b","); }
+        if h(&e, b, fr_state::BIND_LENGTH) != 0 { fr_state::put_number(&mut out, h(&e, b, fr_state::BIND_VALUE)); }
+        else { core_types::canonical_type(&e.img, fr_state::h_core(&e, b, fr_state::BIND_VALUE), &mut out); }
+        i += 1;
+    }
+    if i > 0 { fr_state::put(&mut out, b">"); }
+    fr_state::text(&mut e, &out)
+}
+
+// The name record of item `i` of a list of the image.
+fn name_of(e: &Env, items: u64, i: usize, field: usize) -> u64 { fr_core::at(&e, fr_core::item(&e, items, i), field) }
+fn program_list(e: &Env, field: usize) -> u64 { fr_core::at(&e, e.img.root, field) }
+fn rename(e: &mut Env, items: u64, i: usize, field: usize, to: usize) uses alloc {
+    let s = fr_state::string(&mut e, to);
+    let name = name_of(&e, items, i, field);
+    image::set(&mut e.img, name, core_ids::QNAME_NAME, s);
+}
+
+// Core positions of the function rows, NOWHERE for a template.
+fn positions(e: &Env) -> Vec<u64> uses alloc {
+    let mut out: Vec<u64> = vec_new();
+    let mut i = 0usize;
+    while i < e.fns.len() { word(&mut out, NOWHERE); i += 1; }
+    i = 0;
+    while i < e.order.len() { out[e.order[i]] = i as u64; i += 1; }
+    out
+}
+
+fn name_instances(e: &mut Env) uses alloc {
+    let places = positions(&e);
+    let fns = program_list(&e, core_ids::PROGRAM_FNS);
+    let specs = program_list(&e, core_ids::PROGRAM_SPEC_FNS);
+    let lemmas = program_list(&e, core_ids::PROGRAM_LEMMAS);
+    let mut i = 0usize;
+    while i < e.instances.len() {
+        let inst = e.instances[i];
+        i += 1;
+        let source = h(&e, inst, fr_state::INST_SOURCE);
+        let row = h(&e, inst, fr_state::INST_RECORD);
+        let args = h(&e, inst, fr_state::INST_ARGS);
+        let k = fr_state::def_kind(source);
+        let short = fr_state::def_name(&e, source);
+        let to = instance_text(&mut e, short, args);
+        if k == fr_state::DEF_FN {
+            let at = e.fns[row];
+            fr_state::set(&mut e, at, fr_state::FN_NAME, to);
+            let position = places[row];
+            if position != NOWHERE { rename(&mut e, fns, fr_state::fn_id(position as usize) as usize, core_ids::FUNC_NAME, to); }
+        }
+        if k == fr_state::DEF_SPEC {
+            let at = fr_state::spec_id(&e, row) as usize;
+            rename(&mut e, specs, at, core_ids::SPECFN_NAME, to);
+        }
+        if k == fr_state::DEF_LEMMA {
+            let at = fr_state::lemma_id(&e, row) as usize;
+            rename(&mut e, lemmas, at, core_ids::LEMMA_NAME, to);
+        }
+    }
+}
+
+// ---- Order -----------------------------------------------------------------
+
+// Positions ordered by origin, then by the text of the name. The input is
+// almost sorted, so each one is inserted from the end.
+fn sorted(e: &Env, origins: &[usize], names: &[u64]) -> Vec<usize> uses alloc {
+    let mut out: Vec<usize> = vec_new();
+    let mut i = 0usize;
+    while i < origins.len() {
+        cell(&mut out, i);
+        let mut at = i;
+        while at > 0 {
+            let p = out[at - 1];
+            if origins[p] < origins[i] { break; }
+            if origins[p] == origins[i] && image::compare_strings(&e.img, names[p], names[i]) <= 0 { break; }
+            out[at] = p;
+            at -= 1;
+        }
+        out[at] = i;
+        i += 1;
+    }
+    out
+}
+// The list `items` from `from` on in the order of `origins`, and in `ids`
+// the new place of each old one.
+fn reorder(e: &mut Env, items: u64, from: usize, field: usize, origins: &[usize], ids: &mut Vec<u64>) -> Vec<usize> uses alloc {
+    let mut names: Vec<u64> = vec_new();
+    let mut i = 0usize;
+    while i < origins.len() {
+        word(&mut names, fr_core::at(&e, name_of(&e, items, from + i, field), core_ids::QNAME_NAME));
+        word(&mut ids, 0);
+        i += 1;
+    }
+    let order = sorted(&e, &origins, &names);
+    let mut list: Vec<u64> = vec_new();
+    i = 0;
+    while i < order.len() { word(&mut list, fr_core::item(&e, items, from + order[i])); ids[order[i]] = i as u64; i += 1; }
+    i = 0;
+    while i < list.len() {
+        let at = items + 1 + (from + i) as u64;
+        e.img.cells[at as usize] = list[i];
+        i += 1;
+    }
+    order
+}
+
+// The row of the template of an instance, or the row itself.
+fn origin(e: &Env, row: usize, src: usize) -> usize {
+    let instance = h(&e, src, fr_state::SRC_INSTANCE);
+    if instance == 0 { return row; }
+    fr_state::def_index(h(&e, e.instances[instance - 1], fr_state::INST_SOURCE))
+}
+
+// Order functions, specification functions and lemmas and note their moves.
+// The effects in `e.charged` keep the order of the functions.
+fn order_items(e: &mut Env, m: &mut Moves) uses alloc {
+    let mut from: Vec<usize> = vec_new();
+    let mut i = 0usize;
+    while i < e.specs.len() {
+        if !fr_state::spec_template(&e, i) { cell(&mut from, origin(&e, i, h(&e, e.specs[i], fr_state::LOGIC_SRC))); }
+        i += 1;
+    }
+    let specs = program_list(&e, core_ids::PROGRAM_SPEC_FNS);
+    let done = reorder(&mut e, specs, 0, core_ids::SPECFN_NAME, &from, &mut m.specs);
+    fr_state::cut(&mut from, 0);
+    i = 0;
+    while i < e.lemmas.len() {
+        if !fr_state::lemma_template(&e, i) { cell(&mut from, origin(&e, i, h(&e, e.lemmas[i], fr_state::LOGIC_SRC))); }
+        i += 1;
+    }
+    let lemmas = program_list(&e, core_ids::PROGRAM_LEMMAS);
+    let same = reorder(&mut e, lemmas, 0, core_ids::LEMMA_NAME, &from, &mut m.lemmas);
+    fr_state::cut(&mut from, 0);
+    i = 0;
+    while i < e.order.len() {
+        let row = e.order[i];
+        let src = fr_state::head(&e, row);
+        cell(&mut from, origin(&e, row, src));
+        i += 1;
+    }
+    let mut places: Vec<u64> = vec_new();
+    let fns = program_list(&e, core_ids::PROGRAM_FNS);
+    let order = reorder(&mut e, fns, fr_state::FIRST_USER_FN as usize, core_ids::FUNC_NAME, &from, &mut places);
+    i = 0;
+    while i < e.fns.len() { word(&mut m.fns, NOWHERE); i += 1; }
+    let mut rows: Vec<usize> = vec_new();
+    let mut effects: Vec<usize> = vec_new();
+    i = 0;
+    while i < order.len() {
+        let row = e.order[order[i]];
+        m.fns[row] = fr_state::fn_id(i);
+        cell(&mut rows, row);
+        cell(&mut effects, e.charged[order[i]]);
+        i += 1;
+    }
+    i = 0;
+    while i < rows.len() { e.order[i] = rows[i]; e.charged[i] = effects[i]; i += 1; }
+}
+
+// ---- References ------------------------------------------------------------
+
+struct Rules {
+    program: usize, sample: usize, callee: usize, task: usize, lock: usize,
+    call: usize, hint: usize, law: usize,
+}
+fn rule(s: &Layout, name: &[u8]) -> usize { match wire::named(&s, &name) { Some(t) => t.id, None => 0, } }
+fn rules(s: &Layout) -> Rules {
+    Rules {
+        program: rule(&s, b"Program"), sample: rule(&s, b"Example"), callee: rule(&s, b"Callee"),
+        task: rule(&s, b"StmtSpawn"), lock: rule(&s, b"StmtWithLock"), call: rule(&s, b"SpecCall"),
+        hint: rule(&s, b"Hint"), law: rule(&s, b"GhostCall"),
+    }
+}
+fn change(e: &mut Env, at: u64, to: u64) { e.img.cells[at as usize] = to; }
+
+// Rewrite the numbers of items that the block at `v` of rule `id` holds.
+fn renumber(e: &mut Env, r: &Rules, m: &Moves, id: usize, v: u64) {
+    if id == r.callee { let to = moved_fn(&e, &m, fr_core::content(&e, v)); change(&mut e, v + 1, to); }
+    if id == r.program {
+        let at = v + core_ids::PROGRAM_ENTRY as u64;
+        let entry = e.img.cells[at as usize];
+        if entry != 0 { let to = moved_fn(&e, &m, entry - 1); change(&mut e, at, to + 1); }
+    }
+    if id == r.sample { one_fn(&mut e, &m, v + core_ids::EXAMPLE_CALLEE as u64); }
+    if id == r.task { one_fn(&mut e, &m, v + core_ids::STMTSPAWN_CALLEE as u64); }
+    if id == r.lock { one_fn(&mut e, &m, v + core_ids::STMTWITHLOCK_CALLEE as u64); }
+    if id == r.call { let to = moved(&m.specs, fr_core::at(&e, v, core_ids::SPECCALL_0)); change(&mut e, v + core_ids::SPECCALL_0 as u64, to); }
+    if id == r.law { let to = moved(&m.lemmas, fr_core::at(&e, v, core_ids::GHOSTCALL_LEMMA)); change(&mut e, v + core_ids::GHOSTCALL_LEMMA as u64, to); }
+    if id == r.hint && fr_core::variant(&e, v) == core_ids::HINT_UNFOLD {
+        let list = fr_core::content(&e, v);
+        let mut i = 0usize;
+        while i < fr_core::size(&e, list) {
+            let to = moved(&m.specs, fr_core::item(&e, list, i));
+            change(&mut e, list + 1 + i as u64, to);
+            i += 1;
+        }
+    }
+}
+fn one_fn(e: &mut Env, m: &Moves, at: u64) { let to = moved_fn(&e, &m, e.img.cells[at as usize]); change(&mut e, at, to); }
+
+fn push(stack: &mut Vec<u64>, id: usize, wrappers: usize, v: u64) uses alloc {
+    word(&mut stack, id as u64);
+    word(&mut stack, wrappers as u64);
+    word(&mut stack, v);
+}
+
+// Visit every block of the program once, by the schema, and rewrite the
+// numbers in it. Blocks can be shared, so the visited ones are marked.
+fn relocate(e: &mut Env, m: &Moves) -> bool uses alloc {
+    let s = match image::schema() { Some(s) => s, None => { return false; }, };
+    let plain = match image::plain_choices(&s) { Some(p) => p, None => { return false; }, };
+    let r = rules(&s);
+    if r.program == 0 || r.sample == 0 || r.callee == 0 || r.task == 0 || r.lock == 0 || r.call == 0 || r.hint == 0 || r.law == 0 { return false; }
+    // One bit for each cell.
+    let mut seen: Vec<u64> = vec_new();
+    let words = e.img.cells.len() / 64 + 1;
+    if !vec_try_reserve(&mut seen, words) { return false; }
+    while seen.len() < words { vec_push(&mut seen, 0u64); }
+    let mut stack: Vec<u64> = vec_new();
+    let top = wire::root(&s);
+    push(&mut stack, top.id, top.wrappers, e.img.root);
+    while stack.len() > 0 {
+        let n = stack.len();
+        let id = stack[n - 3] as usize;
+        let wrappers = stack[n - 2] as usize;
+        let v = stack[n - 1];
+        fr_state::cut_words(&mut stack, n - 3);
+        if v == 0 { continue; }
+        if (wrappers & 3) == wire::OPTIONAL { push(&mut stack, id, wrappers >> 2u32, v - 1); continue; }
+        let shape = s.rules[id];
+        let list = (wrappers & 3) == wire::LIST;
+        if !list {
+            if shape.form != wire::RECORD && shape.form != wire::TUPLE && shape.form != wire::CHOICE { continue; }
+            if shape.form == wire::CHOICE && plain[id] == 1 { continue; }
+        }
+        let one = 1u64;
+        let bit = one << ((v % 64) as u32);
+        let at = (v / 64) as usize;
+        if (seen[at] & bit) != 0 { continue; }
+        seen[at] = seen[at] | bit;
+        if list {
+            // A list of numbers has nothing to visit.
+            let form = shape.form;
+            if form == wire::NUMBER || form == wire::BOOLEAN || form == wire::STRING { continue; }
+            let count = fr_core::size(&e, v);
+            let mut i = 0usize;
+            while i < count { push(&mut stack, id, wrappers >> 2u32, fr_core::item(&e, v, i)); i += 1; }
+            continue;
+        }
+        renumber(&mut e, &r, &m, id, v);
+        if shape.form == wire::CHOICE {
+            let k = fr_core::variant(&e, v) as usize;
+            let t = wire::child(s.slots[shape.first + k]);
+            if t.id != 0 { push(&mut stack, t.id, t.wrappers, fr_core::content(&e, v)); }
+            continue;
+        }
+        let mut i = shape.first;
+        while i < shape.end {
+            let t = wire::child(s.slots[i]);
+            push(&mut stack, t.id, t.wrappers, fr_core::at(&e, v, i - shape.first));
+            i += 1;
+        }
+    }
+    true
+}
+
+// Put instances in their final places and order the tables. `extra` of the
+// result is still empty: the records of built-in operations follow the
+// functions, and `relocate_items` rewrites every number afterwards.
+pub fn finalize(e: &mut Env) -> Moves uses alloc {
+    let mut m = moves();
+    if e.generic { name_instances(&mut e); }
+    order_items(&mut e, &mut m);
+    m
+}
+pub fn relocate_items(e: &mut Env, m: &Moves) -> bool uses alloc { relocate(&mut e, &m) }

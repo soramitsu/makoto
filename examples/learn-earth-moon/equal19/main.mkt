@@ -1,0 +1,314 @@
+// Triangle-free D on 18 vertices with independence number at most eight.
+// Choose a vertex v of degree eight. Its neighborhood I is independent.
+// H consists of the other nine vertices. Store the rows of the I-H cut
+// in order of decreasing size. Each is an independent set of H.
+fn bit(i:usize)->usize {1usize << (i as u32)}
+fn size(m:usize)->usize {
+    let mut x=m;
+    let mut c=0usize;
+    while x!=0 {x=x&(x-1);c+=1;}
+    c
+}
+fn free(h:&[usize],s:usize)->bool {
+    for i in 0usize..9 {
+        if (s&bit(i))!=0 && (h[i]&s)!=0 {return false;}
+    }
+    true
+}
+// Test only size-18 vertex masks. Vertex bits start at zero.
+fn pos(b:usize)->usize {
+    let mut t=b;let mut j=0usize;
+    if t>=65536 {t=t>>16u32;j=16;}
+    if t>=256 {t=t>>8u32;j+=8;}
+    if t>=16 {t=t>>4u32;j+=4;}
+    if t>=4 {t=t>>2u32;j+=2;}
+    if t>=2 {j+=1;}
+    j
+}
+fn independent(d:&[usize],s:usize,k:usize)->bool {
+    if k==0 {return true;}
+    let mut t=s;
+    while size(t)>=k {
+        let a=t^(t&(t-1)); t=t^a;
+        if independent(&d,t&(262143^d[pos(a)]),k-1) {return true;}
+    }
+    false
+}
+// List K8s of A-p once for each representation of D. No cap may
+// silently truncate the list. Store the mask and its degree sum in D.
+fn eights(d:&[usize],p:usize,chosen:usize,left:usize,total:usize,cl:&mut [usize]) {
+    if left==0 {
+        assert cl[0]+1<cl.len();
+        cl[0]+=1;cl[cl[0]]=chosen|(total<<18u32);return;
+    }
+    let mut t=p;
+    while size(t)>=left {
+        let v=t^(t&(t-1));t=t^v;
+        let n=d[pos(v)];
+        eights(&d,t&(262143^n),chosen|v,left-1,total+size(n),&mut cl);
+    }
+}
+
+// The loss of cross edges incident to T is at most four times the
+// number of contacts in T. A score >=64 forces a K9 by contraction.
+fn strongest(c:usize,y:usize,cl:&[usize])->usize {
+    let mut best=0usize;
+    for j in 1usize..cl[0]+1 {
+        let mask=cl[j]&262143;
+        let hits=size(c&mask);
+        let total=(cl[j]>>18u32)+size(y&mask);
+        if total>best+4*hits {best=total-4*hits;}
+    }
+    best
+}
+// Group the residual cases by the sizes around a blow-up of C5
+// in the complement. Verify every edge and nonedge, including those
+// to p, before incrementing a group counter.
+fn shape(d:&[usize],c:usize,y:usize)->usize {
+    if size(c)!=7 {return 0;}
+    let q=c&y;
+    if q==0 {return 0;}
+    let mut unique=0usize;
+    for i in 0usize..18 {
+        if (y&bit(i))!=0 && (c&bit(i))==0 && (d[i]&c)==0 {unique=unique|bit(i);}
+    }
+    if size(unique)!=1 {return 0;}
+    let z=(c^q)|unique;
+    let r=y^(q|unique);
+    let nq=d[pos(q^(q&(q-1)))];
+    let v=nq&d[pos(unique)];
+    let f=nq^v;
+    let parts=[q,v,z,r,f];
+    let mut covered=0usize;
+    for j in 0usize..5 {
+        let t=parts[j];
+        if t==0 || (t&covered)!=0 || size(t)>8 {return 0;}
+        covered=covered|t;
+        for i in 0usize..18 {
+            if (t&bit(i))!=0 && d[i]!=(parts[(j+1)%5]|parts[(j+4)%5]) {return 0;}
+        }
+    }
+    if covered!=262143 {return 0;}
+    1000*size(q)+100*size(v)+10*size(r)+size(f)
+}
+fn contacts(d:&[usize],opts:usize,c:usize,left:usize,y:usize,cl:&[usize],out:&mut [usize],e:usize) {
+    if left==0 {
+        let k=size(y&c);
+        if k==0 || (e==64 && k!=1) {return;}
+        let i=100*(e-63)+10*k;
+        let score=strongest(c,y,&cl);
+        if score<64 {
+            let code=shape(&d,c,y);
+            assert code>0 && code+600<out.len();
+            out[600+code]+=1;
+        }
+        out[i]+=1;
+        if score>=64 {out[i+1]+=1;}
+        if score>=66 {out[i+2]+=1;}
+        if out[i+3]==0 || score<out[i+3] {out[i+3]=score;}
+        if score>out[i+4] {out[i+4]=score;}
+        return;
+    }
+    let mut t=opts;
+    while size(t)>=left {
+        let v=t^(t&(t-1));t=t^v;
+        contacts(&d,t&(262143^d[pos(v)]),c|v,left-1,y,&cl,&mut out,e);
+    }
+}
+fn palette(d:&[usize],y:usize,cl:&[usize],out:&mut [usize],e:usize) {
+    let mut marked=0usize;
+    for i in 0usize..18 {
+        if (y&bit(i))!=0 && (y&d[i])!=0 {marked=marked|bit(i);}
+    }
+    let iso=y^marked;
+    if marked==0 || iso==0 || independent(&d,262143^y,8) {return;}
+    contacts(&d,262143^marked,0,7,y,&cl,&mut out,e);
+}
+// Fix an isolate in Y. Equal open neighborhoods are interchangeable,
+// so an initial segment of each group suffices. Different choices
+// of the fixed isolate can count the same Y.
+fn add_y(d:&[usize],prior:&[usize],y:usize,p:usize,left:usize,
+         cache:&[usize],out:&mut [usize],e:usize) {
+    if left==0 {palette(&d,y,&cache,&mut out,e);return;}
+    let mut t=p;
+    while size(t)>=left {
+        let a=t^(t&(t-1));t=t^a;
+        if (prior[pos(a)]&y)!=prior[pos(a)] {continue;}
+        add_y(&d,&prior,y|a,t,left-1,&cache,&mut out,e);
+    }
+}
+fn palettes(d:&[usize],e:usize,out:&mut [usize]) {
+    let mut prior=[0usize;18];
+    let mut cache=[0usize;1024];
+    eights(&d,262143,0,8,0,&mut cache);
+    assert cache[0]>0;
+    for i in 0usize..18 {
+        for j in 0usize..i {if d[i]==d[j] {prior[i]=prior[i]|bit(j);}}
+    }
+    for i in 0usize..18 {
+        if prior[i]!=0 {continue;}
+        add_y(&d,&prior,bit(i),262143^(d[i]|bit(i)),73-e,&cache,&mut out,e);
+    }
+}
+// Use the degree-eight generator from runs19. Bits 0..7 encode I,
+// bits 8..16 encode H and bit 17 is the distinguished vertex.
+fn look(h:&[usize],rows:&[usize],e:usize,out:&mut [usize]) {
+    let mut d=[0usize;18];
+    for i in 0usize..9 {d[i+8]=h[i]*256;}
+    for i in 0usize..8 {
+        d[i]=rows[7-i]*256|bit(17);
+        d[17]=d[17]|bit(i);
+        for j in 0usize..9 {if (rows[7-i]&bit(j))!=0 {d[j+8]=d[j+8]|bit(i);}}
+    }
+    assert e<=68;
+    palettes(&d,e,&mut out);
+}
+fn rowsearch(h:&[usize],sets:&[usize],used:&mut [usize],rows:&mut [usize],
+             pos:usize,start:usize,remain:usize,out:&mut [usize]) {
+    if pos==8 {
+        // Alpha test for an independent subset of H plus vertices of I.
+        for i in 0usize..sets.len() {
+            let m=sets[i];
+            let needed=size(m);
+            let mut adjacent=0usize;
+            for j in 0usize..8 {if (m&rows[j])!=0 {adjacent+=1;}}
+            if adjacent<needed {return;}
+        }
+        let mut e=0usize;
+        for i in 0usize..9 {e+=size(h[i]);}
+        e=e/2+8;
+        for j in 0usize..8 {e+=size(rows[j]);}
+        out[e]+=1;look(&h,&rows,e,&mut out);
+        return;
+    }
+    let mut cap=0usize;
+    for i in 0usize..9 {
+        let left=8-size(h[i])-used[i];
+        cap+=if left<8-pos {left} else {8-pos};
+    }
+    if cap<remain {return;}
+    for j in start..sets.len() {
+        let s=sets[j];
+        let count=size(s);
+        if count*(8-pos)<remain {break;}
+        let mut ok=true;
+        for i in 0usize..9 {
+            if (s&bit(i))!=0 && used[i]+size(h[i])>=8 {ok=false;break;}
+        }
+        if !ok {continue;}
+        rows[pos]=s;
+        for i in 0usize..9 {if (s&bit(i))!=0 {used[i]+=1;}}
+        rowsearch(&h,&sets,&mut used,&mut rows,pos+1,j,if remain<count {0usize} else {remain-count},&mut out);
+        for i in 0usize..9 {if (s&bit(i))!=0 {used[i]-=1;}}
+    }
+}
+fn complete(h:&[usize],e:usize,bound:usize,out:&mut [usize]) {
+    out[0]+=1;
+    let mut sets=[0usize;512];
+    let mut n=0usize;
+    for i in 0usize..512 {
+        if free(&h,i) {
+            if size(i)>7 {return;}
+            let mut j=n;
+            while j>0 && size(sets[j-1])<size(i) {sets[j]=sets[j-1];j-=1;}
+            sets[j]=i;n+=1;
+        }
+    }
+    if 8+e+8*size(sets[0])<bound {return;}
+    out[1]+=1;
+    let mut used=[0usize;9];
+    let mut rows=[0usize;8];
+    rowsearch(&h,&sets[0..n],&mut used,&mut rows,0,0,bound-8-e,&mut out);
+}
+// Earlier rows partition future vertices by their previous adjacency
+// vectors. Within each cell place neighbors of the new vertex first.
+// At each step choose a vertex of maximum degree in the first cell.
+fn enumerate(h:&mut [usize],i:usize,e:usize,bound:usize,out:&mut [usize]) {
+    if i==9 {complete(&h,e,bound,&mut out);return;}
+    let mut cap=8usize;
+    for j in 0usize..i {
+        if (h[i]&(bit(j)-1))==(h[j]&(bit(j)-1)) && size(h[j])<cap {cap=size(h[j]);}
+    }
+    for mask in 0usize..bit(8-i) {
+        let add=mask*bit(i+1);
+        let extra=size(mask);
+        if extra+size(h[i])>cap || e+extra>80-bound {continue;}
+        let mut ok=true;
+        for j in i+1..9 {
+            if (add&bit(j))==0 {continue;}
+            if (h[i]&h[j])!=0 || (j>i+1 && h[j]==h[j-1] && (add&bit(j-1))==0) {ok=false;break;}
+        }
+        if !ok {continue;}
+        h[i]=h[i]|add;
+        for j in i+1..9 {if (add&bit(j))!=0 {h[j]=h[j]|bit(i);}}
+        enumerate(&mut h,i+1,e+extra,bound,&mut out);
+        for j in i+1..9 {if (add&bit(j))!=0 {h[j]=h[j]^bit(i);}}
+        h[i]=h[i]^add;
+    }
+}
+fn main()->u8 uses io {
+    let mut h=[0usize;9];
+    let mut out=[0usize;10000];
+    enumerate(&mut h,0,0,64,&mut out);
+    assert out[0]==6780 && out[1]==978;
+    assert out[64]==202630 && out[65]==25718 && out[66]==2660;
+    assert out[67]==198 && out[68]==9;
+    print_str("# H ");print_uint(out[0] as u64);print_str(" ");print_uint(out[1] as u64);println();
+    print_str("# degree leaves placements score64 score66 minimum maximum");println();
+    for e in 64usize..69 {
+        print_str("# generated ");print_uint(e as u64);print_str(" ");print_uint(out[e] as u64);println();
+        for k in 1usize..8 {
+            let i=100*(e-63)+10*k;
+            if out[i]==0 {continue;}
+            print_uint((e-56) as u64);print_str(" ");print_uint(k as u64);
+            for j in 0usize..5 {print_str(" ");print_uint(out[i+j] as u64);}
+            println();
+        }
+    }
+    print_str("# Q V Z R F representations");println();
+    for code in 1usize..9000 {
+        if out[600+code]==0 {continue;}
+        print_uint((code/1000) as u64);print_str(" ");print_uint((code/100%10) as u64);
+        print_str(" ");print_uint((8-code/1000) as u64);print_str(" ");print_uint((code/10%10) as u64);
+        print_str(" ");print_uint((code%10) as u64);print_str(" ");print_uint(out[600+code] as u64);println();
+    }
+    0
+}
+
+#[test]
+fn residual_cycle_and_damage() {
+    let blocks=[7usize,24,992,31744,229376];
+    let mut d=[0usize;18];
+    for k in 0usize..5 {
+        for i in 0usize..18 {
+            if (bit(i)&blocks[k])!=0 {d[i]=blocks[(k+1)%5]|blocks[(k+4)%5];}
+        }
+    }
+    let c=967usize;
+    let y=31783usize;
+    assert shape(&d,c,y)==3253;
+    assert shape(&d,c,y^bit(5))==0;
+    let mut all=[0usize;1024];
+    eights(&d,262143,0,8,0,&mut all);
+    assert all[0]==3 && strongest(c,y,&all)==51;
+    assert !independent(&d,262143,9) && independent(&d,262143,8);
+    d[0]=d[0]^bit(3);d[3]=d[3]^bit(0);
+    assert shape(&d,c,y)==0;
+}
+
+#[test]
+fn threshold_and_contact_cost() {
+    let mut cl=[1usize,255|(60usize<<18u32)];
+    assert strongest(0,7,&cl)==63;
+    assert strongest(0,15,&cl)==64;
+    assert strongest(1,15,&cl)==60;
+    cl[1]=255|(64usize<<18u32);
+    assert strongest(1,15,&cl)==64;
+    let mut d=[0usize;18];
+    let mut out=[0usize;1024];
+    eights(&d,255,0,8,0,&mut out);
+    assert out[0]==1 && out[1]==255;
+    d[0]=2;d[1]=1;out[0]=0;
+    eights(&d,255,0,8,0,&mut out);
+    assert out[0]==0;
+}

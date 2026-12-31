@@ -658,6 +658,25 @@ fn wf_elements(w: &mut World, el: u64, e: u64, size: u64, depth: u64, span: u64,
     Some(quant_guarded(&mut w,b,c,&guards,body))
 }
 
+// The fields of the record `e`. A link says that its record is well formed.
+pub fn link_fields(w: &mut World, links: Links, id: u64, s: u64, e: u64, depth: u64, span: u64, fuel: usize) -> Option<u64> uses alloc decreases fuel {
+    if fuel == 0 { return None; }
+    let fields = get(&w.p,s,STRUCTDEF_FIELDS);
+    let mut parts: Vec<u64> = vec_new();
+    for i in 0usize..len(&w.p,fields) {
+        let label = field_name(&mut w,id,i,span)?;
+        let field = proj(e,label,&mut w.t);
+        let ft = get(&w.p,item(&w.p,fields,i),FIELDDEF_TY);
+        let mut part = 0u64;
+        if is_link(links,i) {
+            let el = payload(&w.p,ft);
+            part = linked_wf(&mut w,links,el,field,depth,span,fuel-1)?;
+        } else { part = wf(&mut w,ft,field,depth,span,fuel-1)?; }
+        push(&mut parts,part);
+    }
+    Some(conj(&parts,&mut w.t))
+}
+
 pub fn wf(w: &mut World, ty: u64, e: u64, depth: u64, span: u64, fuel: usize) -> Option<u64> uses alloc decreases fuel {
     if fuel == 0 { return None; }
     let k = tag(&w.p,ty);
@@ -771,18 +790,9 @@ pub fn wf(w: &mut World, ty: u64, e: u64, depth: u64, span: u64, fuel: usize) ->
     } else {
         let links = links_of(&mut w,v)?;
         let s = struct_def(&mut w,v,span)?;
-        let fields = get(&w.p,s,STRUCTDEF_FIELDS);
-        for i in 0usize..len(&w.p,fields) {
-            let label = field_name(&mut w,v,i,span)?;
-            let field = proj(e,label,&mut w.t);
-            let ft = get(&w.p,item(&w.p,fields,i),FIELDDEF_TY);
-            let mut part = 0u64;
-            if is_link(links,i) {
-                let el = payload(&w.p,ft);
-                part = linked_wf(&mut w,links,el,field,depth,span,fuel-1)?;
-            } else { part = wf(&mut w,ft,field,depth,span,fuel-1)?; }
-            push(&mut parts,part);
-        }
+        let body = link_fields(&mut w,links,v,s,e,depth,span,fuel-1)?;
+        expanded(&mut w);
+        return Some(body);
     }
     expanded(&mut w);
     Some(conj(&parts,&mut w.t))

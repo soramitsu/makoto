@@ -1,0 +1,222 @@
+; Both sections use the same mutable commands. The only change at the
+; separator is the cursor and its bound. T and N are ghost indices for
+; the declaration rules. They are fixed at the start and updated by the
+; steps. No packed history, section proof or derivation of syntax is a
+; command premise.
+(type PyState (-> BiI PlTable BiI MsState KsTable MdNames Prop Prop))
+(def PyDefine (-> ByteStream BiI MsDecode PyCodec PaNode PyState Prop)
+  (fn s ByteStream z BiI d MsDecode atom PyCodec node PaNode P PyState
+    (Pi u BiI v BiI A PlTable size BiI S MsState C PlTable used BiI w MsState n MdName b BiI c BiI
+        a MsWord x MsWord U MsState V MsState T KsTable N MdNames p Prop t MsState
+      (-> (P u A size S T N p)
+          (PyRaw s z atom (PnArenaCall node) PyDef u v A size S C used w n b c a x U V)
+          (PyType (KsLookup T) d a U V) (MdCall (KsLookup T) d x a w t)
+          (P v (PyInstall C used s b c x False) (PyNext used) t
+            (KsInsert T (d w x) (d w a)) (MdNew N n x False) p)))))
+(def PyTheorem (-> ByteStream BiI MsDecode PyCodec PaNode PyState Prop)
+  (fn s ByteStream z BiI d MsDecode atom PyCodec node PaNode P PyState
+    (Pi u BiI v BiI A PlTable size BiI S MsState C PlTable used BiI w MsState n MdName b BiI c BiI
+        a MsWord x MsWord U MsState V MsState T KsTable N MdNames p Prop t MsState ty KT
+        id MsWord opaque MsWord out MsState
+      (-> (P u A size S T N p)
+          (PyRaw s z atom (PnArenaCall node) PySeal u v A size S C used w n b c a x U V)
+          (PyProbe (KsLookup T) d a U V (PyZero ty)) (MdCall (KsLookup T) d x a w t)
+          (node (BiS Pk11) id a t opaque out) (McFresh t out opaque)
+          (P v (PyInstall C used s b c (PyValue x opaque) MdTrue) (PyNext used) out
+            (KsInsert T (KsLiteral VEmpty) (d w a)) (MdNew N n opaque MdTrue) MdTrue)))))
+
+(def PySection (-> ByteStream BiI MsDecode PyCodec PaNode BiI PlTable BiI MsState KsTable MdNames Prop
+                   PlTable BiI MsState KsTable MdNames Prop Prop)
+  (fn s ByteStream z BiI d MsDecode atom PyCodec node PaNode low BiI A PlTable size BiI S MsState
+      T KsTable N MdNames p Prop B PlTable used BiI U MsState D KsTable M MdNames q Prop
+    (Pi P PyState (-> (P low A size S T N p) (PyDefine s z d atom node P) (PyTheorem s z d atom node P)
+      (Pi g Prop (-> (Pi last BiI (-> (P last B used U D M q) (BdStop s z last) g)) g))))))
+(def PyTrack (-> ByteStream BiI BdReturn MjSlot BiI MtInv BiI KsTable MdNames Prop Prop)
+  (fn s ByteStream z BiI R BdReturn k MjSlot low BiI start MtInv u BiI T KsTable N MdNames p Prop
+    (Pi P BcState (-> (MtImplies start (P low))
+      (BcDef k (BdDefine s z R) P) (BcSeal k (BdSeal s z R) P)
+      (BcAsk k (BdCheck s z R) P) (P u T N p BiZ MtNil)))))
+(def PyHold (-> ByteStream BiI BdReturn MjSlot BiI MtInv PyState)
+  (fn s ByteStream z BiI R BdReturn k MjSlot low BiI start MtInv
+      u BiI A PlTable size BiI S MsState T KsTable N MdNames p Prop
+    (And (PyHistory A size N) (PyTrack s z R k low start u T N p))))
+(def PyEarly (-> MjSlot Prop) (fn k MjSlot (Not (k False False MdTrue))))
+(thm PyGate
+  (-> BiInj BiSep (Pi k MjSlot (-> (PyEarly k) (MtGate k (BiLt BiZ BiZ)))))
+  (fn inj BiInj sep BiSep k MjSlot early (PyEarly k)
+    (let f (k False False MdTrue) (let g (BiLt BiZ BiZ)
+      (pair (-> f g) (-> g f) (fn x f (early x g))
+        (fn y g (BiStrict inj sep BiZ (BiSelf BiZ) y f)))))))
+
+(thm PyDefineStep
+  (-> BiInj BiSep BiKeys (Pi s ByteStream z BiI d MsDecode atom PyCodec node PaNode k MjSlot low BiI start MtInv
+    (-> (BiNat z) (PyEarly k)
+        (PyDefine s z d atom node (PyHold s z (PyReturn s atom (PnArenaCall node)) k low start)))))
+  (fn inj BiInj sep BiSep keys BiKeys s ByteStream z BiI d MsDecode atom PyCodec node PaNode
+      k MjSlot low BiI start MtInv nz (BiNat z) early (PyEarly k)
+    (let parse (PnArenaCall node) (let R (PyReturn s atom parse) (let hold (PyHold s z R k low start)
+    (fn u BiI v BiI A PlTable size BiI S MsState C PlTable used BiI w MsState n MdName b BiI c BiI
+        a MsWord x MsWord U MsState V MsState T KsTable N MdNames p Prop t MsState
+        prev (hold u A size S T N p)
+        run (PyRaw s z atom parse PyDef u v A size S C used w n b c a x U V)
+        level (PyType (KsLookup T) d a U V) check (MdCall (KsLookup T) d x a w t)
+      (let seen (PyTrack s z R k low start u T N p)
+      (let rows (PyHistory (PyInstall C used s b c x False) (PyNext used) (MdNew N n x False))
+      (let next (PyTrack s z R k low start v (KsInsert T (d w x) (d w a)) (MdNew N n x False) p)
+        (PyRead inj sep keys s z atom parse PyDef u v A size S C used w n b c a x U V N
+          nz (left (PyHistory A size N) seen prev) run
+          (And rows next) (fn form (PyForm s z atom parse PyDef u v n a x) unused (MnFree N n)
+              install (Pi value MsWord role Prop
+                (PyHistory (PyInstall C used s b c value role) (PyNext used) (MdNew N n value role)))
+            (pair rows next (install x False)
+              (fn P BcState begin (MtImplies start (P low))
+                  defstep (BcDef k (BdDefine s z R) P) seal (BcSeal k (BdSeal s z R) P)
+                  ask (BcAsk k (BdCheck s z R) P)
+                (defstep u v T N p BiZ MtNil n d x a w t
+                  (right (PyHistory A size N) seen prev P begin defstep seal ask)
+                  form unused check (PyGate inj sep k early)))))))))))))))
+
+(thm PyTheoremStep
+  (-> BiInj BiSep BiKeys (Pi s ByteStream z BiI d MsDecode atom PyCodec node PaNode k MjSlot low BiI start MtInv
+    (-> (BiNat z) (PyEarly k) (PyBuild d atom node)
+        (PyTheorem s z d atom node (PyHold s z (PyReturn s atom (PnArenaCall node)) k low start)))))
+  (fn inj BiInj sep BiSep keys BiKeys s ByteStream z BiI d MsDecode atom PyCodec node PaNode
+      k MjSlot low BiI start MtInv nz (BiNat z) early (PyEarly k) build (PyBuild d atom node)
+    (let parse (PnArenaCall node) (let R (PyReturn s atom parse) (let hold (PyHold s z R k low start)
+    (fn u BiI v BiI A PlTable size BiI S MsState C PlTable used BiI w MsState n MdName b BiI c BiI
+        a MsWord x MsWord U MsState V MsState T KsTable N MdNames p Prop t MsState ty KT id MsWord opaque MsWord out MsState
+        prev (hold u A size S T N p)
+        run (PyRaw s z atom parse PySeal u v A size S C used w n b c a x U V)
+        level (PyProbe (KsLookup T) d a U V (PyZero ty)) check (MdCall (KsLookup T) d x a w t)
+        alloc (node (BiS Pk11) id a t opaque out) fresh (McFresh t out opaque)
+      (let seen (PyTrack s z R k low start u T N p)
+      (let rows (PyHistory (PyInstall C used s b c opaque MdTrue) (PyNext used) (MdNew N n opaque MdTrue))
+      (let next (PyTrack s z R k low start v (KsInsert T (KsLiteral VEmpty) (d w a)) (MdNew N n opaque MdTrue) MdTrue)
+        (PyRead inj sep keys s z atom parse PySeal u v A size S C used w n b c a x U V N
+          nz (left (PyHistory A size N) seen prev) run
+          (And rows next) (fn form (PyForm s z atom parse PySeal u v n a x) unused (MnFree N n)
+              install (Pi value MsWord role Prop
+                (PyHistory (PyInstall C used s b c value role) (PyNext used) (MdNew N n value role)))
+            (pair rows next (install opaque MdTrue)
+              (fn P BcState begin (MtImplies start (P low))
+                  defstep (BcDef k (BdDefine s z R) P) seal (BcSeal k (BdSeal s z R) P)
+                  ask (BcAsk k (BdCheck s z R) P)
+                (seal u v T N p BiZ MtNil n d x a opaque U w t ty
+                  (right (PyHistory A size N) seen prev P begin defstep seal ask)
+                  form unused (left (MmProp (KsLookup T) d a U w ty)
+                    (And (MmReach (KsLookup T) KNil d w) (McLive w x))
+                    (PyBodySort (KsLookup T) d a U V x w ty level
+                      (PyBodyRun inj s z d atom node u v A size S C used w n b c a x U V N
+                        nz build (left (PyHistory A size N) seen prev) run)))
+                  check (PyGate inj sep k early)))))))))))))))
+
+(def PyBoundary (-> MtInv PlTable BiI KsTable MdNames Prop Prop)
+  (fn done MtInv A PlTable size BiI T KsTable N MdNames p Prop
+    (And (PyHistory A size N) (done T N p BiZ MtNil))))
+(thm PyStart
+  (Pi A PlTable T KsTable (PyBoundary (MtInitial T) A BiZ T MdEmpty False))
+  (fn A PlTable T KsTable
+    (pair (PyHistory A BiZ MdEmpty) (MtInitial T T MdEmpty False BiZ MtNil)
+      (fn g Prop give (Pi H PlStack (-> (PzPacked PlSmallGlobal PlSmallBind A BiZ H MdEmpty PaEmpty) g))
+        (give PlEmpty (PtStart PlSmallGlobal PlSmallBind A)))
+      (fn P MtInv init (P T MdEmpty False BiZ MtNil) init))))
+(thm PyStage
+  (-> BiInj BiSep BiKeys (Pi s ByteStream z BiI d MsDecode atom PyCodec node PaNode k MjSlot
+      low BiI start MtInv A PlTable size BiI S MsState T KsTable N MdNames p Prop
+      B PlTable used BiI U MsState D KsTable M MdNames q Prop
+    (-> (BiNat z) (PyEarly k) (PyBuild d atom node) (PyBoundary start A size T N p)
+        (PySection s z d atom node low A size S T N p B used U D M q)
+        (PyBoundary (BdSection s (PyReturn s atom (PnArenaCall node)) k low z start) B used D M q))))
+  (fn inj BiInj sep BiSep keys BiKeys s ByteStream z BiI d MsDecode atom PyCodec node PaNode k MjSlot
+      low BiI start MtInv A PlTable size BiI S MsState T KsTable N MdNames p Prop
+      B PlTable used BiI U MsState D KsTable M MdNames q Prop nz (BiNat z) early (PyEarly k) build (PyBuild d atom node)
+      before (PyBoundary start A size T N p) run (PySection s z d atom node low A size S T N p B used U D M q)
+    (let R (PyReturn s atom (PnArenaCall node)) (let section (BdSection s R k low z start)
+    (let hold (PyHold s z R k low start) (let track (PyTrack s z R k low start)
+    (run hold
+      (pair (PyHistory A size N) (track low T N p)
+        (left (PyHistory A size N) (start T N p BiZ MtNil) before)
+        (fn P BcState begin (MtImplies start (P low))
+            defstep (BcDef k (BdDefine s z R) P) seal (BcSeal k (BdSeal s z R) P)
+            ask (BcAsk k (BdCheck s z R) P)
+          (begin T N p BiZ MtNil (right (PyHistory A size N) (start T N p BiZ MtNil) before))))
+      (PyDefineStep inj sep keys s z d atom node k low start nz early)
+      (PyTheoremStep inj sep keys s z d atom node k low start nz early build)
+      (PyBoundary section B used D M q)
+      (fn last BiI post (hold last B used U D M q) stop (BdStop s z last)
+        (pair (PyHistory B used M) (section D M q BiZ MtNil)
+          (left (PyHistory B used M) (track last D M q) post)
+          (fn P BcState begin (MtImplies start (P low))
+              defstep (BcDef k (BdDefine s z R) P) seal (BcSeal k (BdSeal s z R) P)
+              ask (BcAsk k (BdCheck s z R) P)
+              g Prop give (Pi u BiI (-> (P u D M q BiZ MtNil) (BdStop s z u) g))
+            (give last (right (PyHistory B used M) (track last D M q) post P begin defstep seal ask) stop)))))))))))
+
+(thm PyPrefix
+  (-> BiInj BiSep BiKeys (Pi s ByteStream len BiI l BiI r BiI d MsDecode atom PyCodec node PaNode first KsTable
+      A PlTable S MsState B PlTable j BiI U MsState D KsTable M MdNames q Prop
+      C PlTable size BiI V MsState T KsTable N MdNames p Prop
+    (-> (BfSmall s len l r) (PyBuild d atom node)
+        (PySection s l d atom node BiZ A BiZ S first MdEmpty False B j U D M q)
+        (PySection s r d atom node (BiS l) B j U D M q C size V T N p)
+        (PyBoundary (BdPrefix s (PyReturn s atom (PnArenaCall node)) l r first) C size T N p))))
+  (fn inj BiInj sep BiSep keys BiKeys s ByteStream len BiI l BiI r BiI d MsDecode atom PyCodec node PaNode
+      first KsTable A PlTable S MsState B PlTable j BiI U MsState D KsTable M MdNames q Prop
+      C PlTable size BiI V MsState T KsTable N MdNames p Prop
+      frame (BfSmall s len l r) build (PyBuild d atom node)
+      lib (PySection s l d atom node BiZ A BiZ S first MdEmpty False B j U D M q)
+      proofs (PySection s r d atom node (BiS l) B j U D M q C size V T N p)
+    (let nat (right (BiNat len) (And (BiNat l) (BiNat r)) (BfSmallNat s len l r frame))
+    (let R (PyReturn s atom (PnArenaCall node))
+      (PyStage inj sep keys s r d atom node MjProof (BiS l)
+        (BdSection s R MjLibrary BiZ l (MtInitial first))
+        B j U D M q C size V T N p (right (BiNat l) (BiNat r) nat) (fn e False e) build
+        (PyStage inj sep keys s l d atom node MjLibrary BiZ (MtInitial first)
+          A BiZ S first MdEmpty False B j U D M q (left (BiNat l) (BiNat r) nat) (fn e False e) build
+          (PyStart A first) lib) proofs)))))
+
+; The state upon entering the request segment also determines the
+; decoding of globals reused throughout that segment. Each earlier
+; term uses its own entry state.
+(def PyRun (-> MsDecode RwMemory RwKey RwFlag RwAddr ByteStream BiI BiI BiI MsState MsState
+               KsTable KsTable MdNames BiI MtLog Prop)
+  (fn d MsDecode m RwMemory key RwKey flag RwFlag word RwAddr
+      s ByteStream len BiI l BiI r BiI S MsState base MsState first KsTable T KsTable N MdNames count BiI Q MtLog
+    (let atom (PtCompact d m key flag word) (let node (PnArena d m key flag word)
+      (Pi g Prop (-> (Pi A PlTable B PlTable j BiI U MsState D KsTable M MdNames q Prop
+        C PlTable size BiI p Prop last BiI E PlTable used BiI W MsState markers MjSlot
+        (-> (PyDispatch MdTrue s len markers l r)
+            (PySection s l d atom node PyCursor A PyUsed S first MdEmpty PyProofs B j U D M q)
+            (PySection s r d atom node (PyAdvanceCursor l) B j U D M q C size base T N p)
+            (PtRequests s len d (atom base) (PnArenaCall node) T (PyAdvanceCursor r) C size base BiZ MtNil last E used W count Q)
+            (BdStop s len last) (PyExit MdTrue p (BiLt BiZ count)) g)) g))))))
+(thm PyProject
+  (-> BiInj BiSep BiKeys (Pi d MsDecode m RwMemory key RwKey flag RwFlag word RwAddr
+      s ByteStream len BiI l BiI r BiI S MsState base MsState first KsTable T KsTable N MdNames count BiI Q MtLog
+    (-> (PyBuild d (PtCompact d m key flag word) (PnArena d m key flag word))
+        (PyRun d m key flag word s len l r S base first T N count Q)
+        (PtCompactRun d m key flag word base s len l r
+          (PyReturn s (PtCompact d m key flag word) (PnArenaCall (PnArena d m key flag word))) first T N count Q))))
+  (fn inj BiInj sep BiSep keys BiKeys d MsDecode m RwMemory key RwKey flag RwFlag word RwAddr
+      s ByteStream len BiI l BiI r BiI S MsState base MsState first KsTable T KsTable N MdNames count BiI Q MtLog
+      build (PyBuild d (PtCompact d m key flag word) (PnArena d m key flag word))
+      run (PyRun d m key flag word s len l r S base first T N count Q)
+    (let atom (PtCompact d m key flag word) (let node (PnArena d m key flag word)
+    (let R (PyReturn s atom (PnArenaCall node)) (let init (BdPrefix s R l r first)
+    (fn g Prop give (Pi old Prop i BiI log MtLog table PlTable k BiI G PlStack last BiI B PlTable used BiI U MsState
+        (-> (BfSmall s len l r) (init T N old i log) (PzPacked PlSmallGlobal PlSmallBind table k G N PaEmpty)
+            (PtRequests s len d (atom base) (PnArenaCall node) T (BiS r) table k base i log last B used U count Q)
+            (BdStop s len last) (MtExit old (BiLt BiZ count)) g))
+      (run g (fn A PlTable B PlTable j BiI U MsState D KsTable M MdNames q Prop
+        C PlTable size BiI p Prop last BiI E PlTable used BiI W MsState markers MjSlot
+        scan (PyDispatch MdTrue s len markers l r)
+        lib (PySection s l d atom node BiZ A BiZ S first MdEmpty False B j U D M q)
+        proof (PySection s r d atom node (BiS l) B j U D M q C size base T N p)
+        loop (PtRequests s len d (atom base) (PnArenaCall node) T (BiS r) C size base BiZ MtNil last E used W count Q)
+        end (BdStop s len last) exit (PyExit MdTrue p (BiLt BiZ count))
+        (let frame (PyFrameCert s len markers l r scan)
+        (let entry (PyPrefix inj sep keys s len l r d atom node first A S B j U D M q C size base T N p frame build lib proof)
+        (let pre (init T N p BiZ MtNil) (let rows (PyHistory C size N)
+          (left rows pre entry g (fn G PlStack packed (PzPacked PlSmallGlobal PlSmallBind C size G N PaEmpty)
+            (give p BiZ MtNil C size G last E used W frame (right rows pre entry) packed loop end
+              (PyExitCert p (BiLt BiZ count) exit)))))))))))))))))

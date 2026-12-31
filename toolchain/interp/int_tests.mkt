@@ -1,0 +1,193 @@
+// Tests of values that no request of int_facts can write down: storage that
+// is shared or not, and values that do not have the shape of their type.
+use image::Image;
+use image::get;
+use image::item;
+use core_types::put;
+use int_heap::V;
+use int_heap::Heap;
+
+fn sevens(h: &mut Heap) -> V uses alloc {
+    let mut v = V { t: int_heap::ARRAY, d: int_heap::block(&mut h,8,0) };
+    for i in 0u64..4 { v = int_heap::push(&mut h,v,int_heap::number(core_ids::INTTY_U8,7)); }
+    v
+}
+
+#[test]
+fn an_array_without_other_owners_is_changed_in_place() uses alloc {
+    let mut h = int_heap::heap();
+    let v = sevens(&mut h);
+    let same = int_heap::own(&mut h,v);
+    assert same.d == v.d;
+    // An owner that has gone does not count.
+    int_heap::retain(&mut h,v);
+    int_heap::release(&mut h,v);
+    let again = int_heap::own(&mut h,v);
+    assert again.d == v.d;
+    int_heap::release(&mut h,v);
+    assert h.live == 0;
+}
+
+#[test]
+fn a_change_does_not_reach_an_earlier_snapshot() uses alloc {
+    let mut h = int_heap::heap();
+    let snapshot = sevens(&mut h);
+    int_heap::retain(&mut h,snapshot);
+    let v = int_heap::own(&mut h,snapshot);
+    assert v.d != snapshot.d;
+    int_heap::replace(&mut h,v.d,0,int_heap::number(core_ids::INTTY_U8,9));
+    for i in 0usize..4 {
+        let before = int_heap::at(&h,snapshot.d,i);
+        let now = int_heap::at(&h,v.d,i);
+        assert before.d == 7;
+        assert now.d == (if i == 0 { 9u64 } else { 7u64 });
+    }
+    int_heap::release(&mut h,v);
+    int_heap::release(&mut h,snapshot);
+    assert h.live == 0;
+}
+
+// A program with an enum Color of two variants, a struct Pair of a Color and
+// a Boolean, and a function whose locals have the types that the tests need.
+fn put_local(out: &mut Vec<u8>, ty: &[u8], first: bool) uses alloc {
+    if !first { put(&mut out,b","); }
+    put(&mut out,b"{\"ghost\":false,\"mutable\":false,\"origin\":{\"Source\":{\"name\":\"x\",\"shadow\":0}},\"span\":{\"file\":0,\"hi\":0,\"lo\":0},\"ty\":");
+    put(&mut out,&ty);
+    put(&mut out,b"}");
+}
+
+const UNIT: usize = 0;
+const MAYBE: usize = 1;
+const TWO: usize = 2;
+const MANY: usize = 3;
+const PAIR: usize = 4;
+const NOT_AN_ENUM: usize = 5;
+const ONE: usize = 6;
+const BYTE: usize = 7;
+const WORDS: usize = 8;
+
+fn shapes() -> Option<Image> uses alloc {
+    let mut t: Vec<u8> = vec_new();
+    put(&mut t,b"{\"consts\":[],\"entry\":null,\"examples\":[],\"files\":[\"src/main.mkt\"],\"fns\":[{\"body\":null,\"decreases\":[],\"effects\":[],\"ensures\":[],\"intrinsic\":null,\"locals\":[");
+    put_local(&mut t,b"\"Unit\"",true);
+    put_local(&mut t,b"{\"Option\":{\"Struct\":1}}",false);
+    put_local(&mut t,b"{\"Array\":[{\"Int\":\"U8\"},2]}",false);
+    put_local(&mut t,b"{\"Slice\":{\"Int\":\"U8\"}}",false);
+    put_local(&mut t,b"{\"Struct\":1}",false);
+    put_local(&mut t,b"{\"Enum\":1}",false);
+    put_local(&mut t,b"{\"Array\":[{\"Int\":\"U8\"},1]}",false);
+    put_local(&mut t,b"{\"Int\":\"U8\"}",false);
+    put_local(&mut t,b"{\"Array\":[{\"Int\":\"U32\"},1]}",false);
+    put(&mut t,b"],\"name\":{\"module\":\"main\",\"name\":\"shapes\"},\"params\":[{\"local\":7,\"mode\":\"Value\"},{\"local\":8,\"mode\":\"Value\"}],\"public\":false,\"requires\":[],\"ret\":\"Unit\",\"span\":{\"file\":0,\"hi\":0,\"lo\":0},\"test\":false}],");
+    put(&mut t,b"\"lemmas\":[],\"package\":\"shapes\",\"spec_fns\":[],\"types\":[{\"Enum\":{\"name\":{\"module\":\"main\",\"name\":\"Color\"},\"span\":{\"file\":0,\"hi\":0,\"lo\":0},\"variants\":[\"Red\",\"Green\"]}},");
+    put(&mut t,b"{\"Struct\":{\"copy\":true,\"fields\":[{\"name\":\"color\",\"ty\":{\"Enum\":0}},{\"name\":\"enabled\",\"ty\":\"Bool\"}],\"name\":{\"module\":\"main\",\"name\":\"Pair\"},\"span\":{\"file\":0,\"hi\":0,\"lo\":0}}}]}");
+    let s = image::schema()?;
+    let ty = wire::named(&s,b"Program")?;
+    image::decode(&s,ty,&t)
+}
+
+fn type_of(p: &Image, k: usize) -> u64 {
+    let f = item(&p,get(&p,p.root,core_ids::PROGRAM_FNS),0);
+    get(&p,item(&p,get(&p,f,core_ids::FUNC_LOCALS),k),core_ids::LOCALDECL_TY)
+}
+
+fn color(id: u64, variant: u64) -> V { V { t: int_heap::ENUM | (id << 32), d: variant } }
+
+fn record(h: &mut Heap, variant: u64, fields: usize) -> V uses alloc {
+    let d = int_heap::block(&mut h,4,fields as u64);
+    if fields == 2 {
+        int_heap::set(&mut h,d,0,color(0,variant));
+        int_heap::set(&mut h,d,1,int_heap::boolean(true));
+    }
+    V { t: int_heap::STRUCT | (1u64 << 32), d: d }
+}
+
+fn bytes(h: &mut Heap) -> V uses alloc {
+    let mut v = V { t: int_heap::ARRAY, d: int_heap::block(&mut h,4,0) };
+    v = int_heap::push(&mut h,v,int_heap::number(core_ids::INTTY_U8,0));
+    int_heap::push(&mut h,v,int_heap::number(core_ids::INTTY_U8,255))
+}
+
+// Both the shape of an executable value and the validity of a value of the
+// specification.
+fn check(p: &Image, x: &mut int_state::Exec, v: V, k: usize, good: bool) uses alloc {
+    let ty = type_of(&p,k);
+    assert int_run::fits(&x.h,&p,v,ty) == good;
+    int_eval::fresh(&mut x.e,false);
+    int_eval::state(&mut x.e,0,0,int_eval::NO_STATE,0);
+    let r = int_eval::well_formed(&mut x.e,&mut x.h,&p,v,ty);
+    assert r.t & 31 == int_heap::BOOL;
+    assert r.d == (if good { 1u64 } else { 0u64 });
+    int_heap::release(&mut x.h,v);
+}
+
+fn shape_cases() -> Option<bool> uses alloc {
+    let p = shapes()?;
+    let mut x = int_state::exec(&p);
+    let unit = int_heap::plain(int_heap::UNIT);
+    check(&p,&mut x,unit,UNIT,true);
+    let inner = record(&mut x.h,1,2);
+    let some = int_heap::wrap_one(&mut x.h,int_heap::SOME,inner);
+    check(&p,&mut x,some,MAYBE,true);
+    check(&p,&mut x,int_heap::plain(int_heap::NONE),MAYBE,true);
+    let two = bytes(&mut x.h);
+    check(&p,&mut x,two,TWO,true);
+    let many = bytes(&mut x.h);
+    check(&p,&mut x,many,MANY,true);
+
+    let odd = int_heap::wrap_one(&mut x.h,int_heap::SOME,unit);
+    check(&p,&mut x,odd,MAYBE,false);
+    let bare = record(&mut x.h,0,0);
+    check(&p,&mut x,bare,PAIR,false);
+    let blue = record(&mut x.h,2,2);
+    check(&p,&mut x,blue,PAIR,false);
+    check(&p,&mut x,color(0,0),NOT_AN_ENUM,false);
+    let long = bytes(&mut x.h);
+    check(&p,&mut x,long,ONE,false);
+    check(&p,&mut x,int_heap::number(core_ids::INTTY_U8,256),BYTE,false);
+    assert x.h.live == 0;
+    Some(true)
+}
+
+#[test]
+fn values_fit_only_at_the_declared_shape() uses alloc {
+    let done = match shape_cases() { Some(b) => b, None => false, };
+    assert done;
+}
+
+fn refused(p: &Image, x: &mut int_state::Exec, a: V, b: V) -> bool uses alloc {
+    let mut args: Vec<u64> = vec_new();
+    let none: Vec<u64> = vec_new();
+    let mut message: Vec<u8> = vec_new();
+    let ok = vec_try_reserve(&mut args,4);
+    assert ok;
+    vec_push(&mut args,a.t);
+    vec_push(&mut args,a.d);
+    vec_push(&mut args,b.t);
+    vec_push(&mut args,b.d);
+    let frame = int_run::prepare(&mut x,&p,0,&args,&none,&mut message);
+    int_heap::release(&mut x.h,a);
+    int_heap::release(&mut x.h,b);
+    frame == 0 && message.len() > 0
+}
+
+fn argument_cases() -> Option<bool> uses alloc {
+    let p = shapes()?;
+    let mut x = int_state::exec(&p);
+    let byte = int_heap::number(core_ids::INTTY_U8,1);
+    let wide = int_heap::number(core_ids::INTTY_U32,1);
+    let word = int_heap::wrap_one(&mut x.h,int_heap::ARRAY,wide);
+    int_heap::retain(&mut x.h,word);
+    let fine = !refused(&p,&mut x,byte,word);
+    int_state::reset(&mut x);
+    // A number of another type, and a Boolean where a number belongs.
+    let other = refused(&p,&mut x,wide,word);
+    let flag = int_heap::wrap_one(&mut x.h,int_heap::ARRAY,int_heap::boolean(true));
+    Some(fine && other && refused(&p,&mut x,byte,flag))
+}
+
+#[test]
+fn arguments_of_another_type_are_refused_before_the_call() uses alloc {
+    let done = match argument_cases() { Some(b) => b, None => false, };
+    assert done;
+}

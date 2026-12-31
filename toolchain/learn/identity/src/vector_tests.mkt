@@ -1,0 +1,91 @@
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::finish;
+use std::bytes::equal;
+
+// Projection fixtures supply just the executable fields. The entry is
+// function 2. Its dead arm reaches function 0 and its vector names type 1.
+fn fixture(operation: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let mut w = writer();
+    put(&mut w,b"{\"consts\":[],\"types\":[{\"Enum\":{\"variants\":[]}},");
+    put(&mut w,b"{\"Struct\":{\"copy\":true,\"fields\":[{\"name\":\"b\",\"ty\":{\"Int\":\"U8\"}}]}}],\"fns\":[");
+    put(&mut w,b"{\"test\":false,\"ret\":\"Unit\",\"locals\":[{\"ghost\":false,\"ty\":{\"Vec\":{\"Struct\":1}}}],");
+    put(&mut w,b"\"params\":[{\"mode\":\"RefMut\",\"local\":0}],");
+    put(&mut w,&operation);
+    put(&mut w,b"},{\"test\":true,\"effects\":[\"Io\"]},");
+    put(&mut w,b"{\"test\":false,\"effects\":[\"Alloc\"],\"intrinsic\":null,\"ret\":\"Unit\",");
+    put(&mut w,b"\"locals\":[{\"ghost\":true,\"ty\":\"MathInt\"},{\"ghost\":false,\"ty\":{\"Vec\":{\"Struct\":1}}}],");
+    put(&mut w,b"\"params\":[{\"mode\":\"Ghost\",\"local\":0},{\"mode\":\"RefMut\",\"local\":1}],");
+    put(&mut w,b"\"body\":[{\"site\":8,\"kind\":{\"If\":{\"cond\":{\"Const\":{\"Bool\":false}},");
+    put(&mut w,b"\"else_block\":[],\"then_block\":[{\"kind\":{\"Call\":{\"callee\":{\"Fn\":0},");
+    put(&mut w,b"\"args\":[{\"Mut\":{\"local\":1,\"proj\":[]}}],\"dst\":null,\"ghost_args\":[]}}}]}}},");
+    put(&mut w,b"{\"kind\":{\"Return\":{\"value\":null}}}]}]}");
+    finish(w)
+}
+
+fn compare() -> Option<()> uses alloc {
+    let d = fixture(b"\"body\":null,\"effects\":[],\"intrinsic\":{\"Heap\":\"VecReverse\"}")?;
+    let mut g = graph::tables(&d)?;
+    let actual = graph::vector_model(&d,2,&mut g)?;
+    let mut w = writer();
+    put(&mut w,b"{\"consts\":[],\"fns\":[{\"body\":[{\"kind\":{\"If\":{\"cond\":{\"Const\":{\"Bool\":false}},");
+    put(&mut w,b"\"else_block\":[],\"then_block\":[{\"kind\":{\"Call\":{\"args\":[{\"Mut\":{\"local\":0,\"proj\":[]}}],");
+    put(&mut w,b"\"callee\":{\"Fn\":1},\"dst\":null,\"ghost_args\":[]}},\"site\":0,\"span\":{\"file\":4294967295,\"hi\":0,\"lo\":0}}]}},");
+    put(&mut w,b"\"site\":0,\"span\":{\"file\":4294967295,\"hi\":0,\"lo\":0}},{\"kind\":{\"Return\":{\"value\":null}},");
+    put(&mut w,b"\"site\":0,\"span\":{\"file\":4294967295,\"hi\":0,\"lo\":0}}],\"effects\":[\"Alloc\"],");
+    put(&mut w,b"\"locals\":[{\"Vec\":{\"Struct\":0}}],\"params\":[{\"local\":0,\"mode\":\"RefMut\"}],\"ret\":\"Unit\"},");
+    put(&mut w,b"{\"body\":[],\"intrinsic\":{\"Heap\":\"VecReverse\"},\"locals\":[{\"Vec\":{\"Struct\":0}}],");
+    put(&mut w,b"\"params\":[{\"local\":0,\"mode\":\"RefMut\"}],\"ret\":\"Unit\"}],\"format\":\"makoto.vector-model.v1\",");
+    put(&mut w,b"\"types\":[{\"Struct\":{\"copy\":true,\"fields\":[{\"name\":\"b\",\"ty\":{\"Int\":\"U8\"}}],\"linear\":false}}]}");
+    let expected = finish(w)?;
+    assert equal(&actual,&expected);
+    // Independently hashed with shasum over the Core domain, NUL and JSON.
+    let pin = graph::digest(&actual)?;
+    assert equal(&pin,b"f7ff290f77097b7e4889e62abf599686499f0eff1a5faa81f5ba243368333839");
+    // Neither an allocating caller nor its effect-free intrinsic is pure.
+    for i in 0usize..3 {
+        let plain = graph::model(&d,i,false,&mut g);
+        match plain {
+            Some(_) => { return None; },
+            None => {},
+        }
+    }
+    let again = graph::vector_model(&d,2,&mut g)?;
+    assert equal(&actual,&again);
+    Some(())
+}
+
+#[test]
+fn canonical_vector_closure() uses alloc {
+    assert compare() == Some(());
+}
+
+// Vary only the intrinsic or its effect. Core checks the signatures
+// separately before the executable projection.
+fn eligible(fields: &[u8]) -> Option<bool> uses alloc {
+    let d = fixture(&fields)?;
+    let mut g = graph::tables(&d)?;
+    let model = graph::vector_model(&d,2,&mut g);
+    match model {
+        Some(_) => Some(true),
+        None => Some(false),
+    }
+}
+
+#[test]
+fn vector_operations_in_an_untaken_arm() uses alloc {
+    assert eligible(b"\"body\":null,\"effects\":[],\"intrinsic\":{\"Heap\":\"VecNew\"}") == Some(true);
+    assert eligible(b"\"body\":null,\"effects\":[\"Alloc\"],\"intrinsic\":{\"Heap\":\"VecTryReserve\"}") == Some(true);
+    assert eligible(b"\"body\":null,\"effects\":[],\"intrinsic\":{\"Heap\":\"VecPush\"}") == Some(true);
+    assert eligible(b"\"body\":null,\"effects\":[],\"intrinsic\":{\"Heap\":\"VecExtendFromSlice\"}") == Some(true);
+    assert eligible(b"\"body\":null,\"effects\":[],\"intrinsic\":{\"Heap\":\"VecCapacity\"}") == Some(true);
+    assert eligible(b"\"body\":null,\"effects\":[],\"intrinsic\":{\"Heap\":\"VecTruncate\"}") == Some(true);
+    assert eligible(b"\"body\":null,\"effects\":[],\"intrinsic\":{\"Heap\":\"VecPop\"}") == Some(true);
+    assert eligible(b"\"body\":null,\"effects\":[],\"intrinsic\":{\"Heap\":\"VecEnvCopy\"}") == Some(false);
+    assert eligible(b"\"body\":null,\"effects\":[],\"intrinsic\":{\"Heap\":\"VecInsert\"}") == Some(false);
+    assert eligible(b"\"body\":null,\"effects\":[],\"intrinsic\":\"ReadByte\"") == Some(false);
+    assert eligible(b"\"body\":null,\"effects\":[\"Alloc\",\"Io\"],\"intrinsic\":{\"Heap\":\"VecNew\"}") == Some(false);
+    assert eligible(b"\"body\":[],\"effects\":[],\"intrinsic\":{\"Heap\":\"VecNew\"}") == Some(false);
+    assert eligible(b"\"body\":null,\"effects\":[],\"intrinsic\":null") == Some(false);
+    assert eligible(b"\"body\":[],\"effects\":[],\"intrinsic\":null,\"partial\":true") == Some(false);
+}

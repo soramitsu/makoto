@@ -8,7 +8,7 @@ export LC_ALL=C
 set -C
 awk '
     BEGIN {
-        names = "spawn wait stop rewind rename rmdir mkdir create lock share chmod symlink readlink realpath stat cwd process_id exit system processors terminal message embedded"
+        names = "spawn wait stop rewind rename rmdir mkdir create lock share chmod symlink readlink realpath stat folder open_in rename_in unlink_in stat_in mkdir_in rmdir_in move_in link_in hold hold_shared cwd env process_id exit system processors terminal message embedded"
         sig["spawn"] = "(m_slice v_request, m_i64 v_input, m_i64 v_output, m_i64 v_errors) {"
         sig["wait"] = "(m_i64 v_pid, m_u64 v_timeout_ms) {"
         sig["stop"] = "(m_i64 v_pid) {"
@@ -21,7 +21,17 @@ awk '
         sig["symlink"] = "(m_slice v_target, m_slice v_path) {"
         sig["readlink"] = sig["realpath"] = "(m_slice v_path, m_bytes v_out) {"
         sig["stat"] = "(m_slice v_path, m_bool v_follow, m_bytes v_out) {"
+        sig["folder"] = "(m_i64 v_parent, m_slice v_name, m_bool v_create) {"
+        sig["open_in"] = "(m_i64 v_parent, m_slice v_name, m_u32 v_how, m_u32 v_mode) {"
+        sig["rename_in"] = "(m_i64 v_parent, m_slice v_src, m_slice v_dst) {"
+        sig["unlink_in"] = "(m_i64 v_parent, m_slice v_name) {"
+        sig["stat_in"] = "(m_i64 v_parent, m_slice v_name, m_bytes v_out) {"
+        sig["mkdir_in"] = "(m_i64 v_parent, m_slice v_name, m_u32 v_mode) {"
+        sig["rmdir_in"] = "(m_i64 v_parent, m_slice v_name) {"
+        sig["move_in"] = sig["link_in"] = "(m_i64 v_from, m_slice v_src, m_i64 v_to, m_slice v_dst) {"
+        sig["hold"] = sig["hold_shared"] = "(m_i64 v_h, m_bool v_wait) {"
         sig["cwd"] = "(m_bytes v_out) {"
+        sig["env"] = "(m_slice v_name, m_bytes v_out) {"
         sig["process_id"] = sig["processors"] = "(void) {"
         sig["exit"] = "(m_i32 v_status) {"
         sig["system"] = "(m_u32 v_field, m_bytes v_out) {"

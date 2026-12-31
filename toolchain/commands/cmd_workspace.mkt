@@ -1,0 +1,118 @@
+// A workspace file selects ordinary build roots. Each one keeps its own
+// dependency graph, manifest, proof profile, lock and output directory.
+//
+//   select(root, requested, d, problem) -> list   [{member, directory}] in
+//                            the order of the file, or NONE with the reason
+//   show(r, ...)             the lines before and after the command of one
+use cert_text::List;
+use cert_text::fill;
+use cert_text::put;
+use cert_value::Doc;
+use cert_value::NONE;
+use cert_value::find;
+use cert_value::first;
+use cert_value::next;
+use cmd_report::Reporter;
+use rc_base::member;
+use src_object::quote;
+
+const FILE: [u8; 22] = b"Kamotsu.workspace.toml";
+const SCHEMA: [u8; 51] = b"Descriptor workspace:Workspace\nWorkspace members:[s";
+
+fn say(problem: &mut Vec<u8>, words: &[u8], a: &[u8], b: &[u8], c: &[u8]) -> usize uses alloc {
+    let line = fill(&words,&a,&b,&c);
+    put(&mut problem,&line);
+    NONE
+}
+
+fn is_file(dir: &[u8], name: &[u8]) -> bool uses alloc,fs {
+    let path = src_object::below(&dir,&name);
+    match host::look(&path,true) { Ok(f) => f.kind == host::REGULAR, Err(_) => false, }
+}
+
+// Every membership and selection is checked before a command has effects.
+pub fn select(root: &[u8], requested: &List, d: &mut Doc, problem: &mut Vec<u8>) -> usize uses alloc,env,fs {
+    let path = src_object::below(&root,&FILE);
+    let source = match std::fs::read(&path,16777216) {
+        Ok(data) => data,
+        Err(code) => { let words = host::message(code); return say(&mut problem,b"cannot read {}: {}",&path,&words,b""); },
+    };
+    let text = cert_json::utf8_problem(&source);
+    if text.len() > 0 { return say(&mut problem,b"cannot read {}: stream did not contain valid UTF-8",&path,b"",b""); }
+    let mut file = cert_value::new();
+    let mut why: Vec<u8> = vec_new();
+    let made = src_strict::read(&source,&SCHEMA,&mut file,&mut why);
+    if made == NONE { return say(&mut problem,b"invalid {}: {}",&path,&why,b""); }
+    let members = find(&file,find(&file,made,b"workspace"),b"members");
+    if cert_value::size(&file,members) == 0 { return say(&mut problem,b"{} declares no workspace members",&path,b"",b""); }
+    // The members of each table are names that were seen.
+    let mut seen = cert_value::new();
+    let wanted = cert_value::table(&mut seen);
+    let declared = cert_value::table(&mut seen);
+    let folders = cert_value::table(&mut seen);
+    let count = cert_text::entries(&requested);
+    for i in 0usize..count {
+        let name = cert_text::entry(&requested,i);
+        if find(&seen,wanted,&name) != NONE { return say(&mut problem,b"a workspace member was selected more than once",b"",b"",b""); }
+        cert_value::put_flag(&mut seen,wanted,&name,true);
+    }
+    let out = cert_value::array(&mut d);
+    let mut c = first(&file,members);
+    while c != NONE {
+        let name = cert_value::text(&file,c);
+        let shown = quote(&name);
+        c = next(&file,c);
+        if name.len() == 0 || name[0] == 47 { return say(&mut problem,b"workspace member {} must be a relative directory path in {}",&shown,&path,b""); }
+        if find(&seen,declared,&name) != NONE { return say(&mut problem,b"workspace member {} is declared twice in {}",&shown,&path,b""); }
+        cert_value::put_flag(&mut seen,declared,&name,true);
+        // A partial checkout may lack roots that are not selected.
+        if count > 0 && find(&seen,wanted,&name) == NONE { continue; }
+        let place = src_object::below(&root,&name);
+        let dir = match host::canonical(&place) {
+            Ok(p) => p,
+            Err(code) => { let words = host::message(code); return say(&mut problem,b"cannot open workspace member {}: {}",&shown,&words,b""); },
+        };
+        if !is_file(&dir,b"Kamotsu.toml") && !is_file(&dir,&src_lock::FILE) {
+            return say(&mut problem,b"workspace member {} has neither Kamotsu.toml nor {} in {}",&shown,&src_lock::FILE,&dir);
+        }
+        if find(&seen,folders,&dir) != NONE { return say(&mut problem,b"workspace member {} repeats directory {}",&shown,&dir,b""); }
+        cert_value::put_flag(&mut seen,folders,&dir,true);
+        let row = cert_value::table(&mut d);
+        cert_value::push(&mut d,out,row);
+        cert_value::put_text(&mut d,row,b"member",&name);
+        cert_value::put_text(&mut d,row,b"directory",&dir);
+    }
+    // The first missing name in the order of names.
+    let all = cert_value::members(&seen,wanted);
+    for i in 0usize..all.len() {
+        let name = cert_value::key(&seen,all[i]);
+        if find(&seen,declared,&name) != NONE { continue; }
+        let shown = quote(&name);
+        return say(&mut problem,b"workspace member {} is absent from {}",&shown,&path,b"");
+    }
+    out
+}
+
+// `status` is -1 before the command of a member and its exit status after.
+pub fn show(r: &Reporter, d: &Doc, row: usize, status: i64) uses alloc,io {
+    let name = member(&d,row,b"member");
+    let dir = member(&d,row,b"directory");
+    if r.json {
+        let mut out = cert_value::new();
+        let t = cert_value::table(&mut out);
+        cert_value::put_text(&mut out,t,b"member",&name);
+        cert_value::put_text(&mut out,t,b"root",&dir);
+        if status < 0 { cert_value::put_text(&mut out,t,b"phase",b"start"); }
+        else {
+            cert_value::put_text(&mut out,t,b"phase",b"finish");
+            cert_value::put_integer(&mut out,t,b"exit_code",status);
+        }
+        cmd_report::record(&r,b"workspace-member",&mut out,t);
+        return;
+    }
+    if status == 0 { return; }
+    let mut words = fill(b"member {}",&name,b"",b"");
+    if status < 0 { let place = fill(b" ({})",&dir,b"",b""); put(&mut words,&place); }
+    else { put(&mut words,b" exited with status "); cert_text::signed(&mut words,status); }
+    cmd_report::status(&r,b"Workspace",&words);
+}

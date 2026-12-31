@@ -1,0 +1,906 @@
+; The operations that transform goals, moved from crates/ukehi/tests/unfold.rs,
+; recursive_equations.rs, sum.rs and descent.rs. A case is a program in the
+; notation of toolchain/validate/val_asm.mkt. Its obligations are the goals.
+; After the line -- come the expectations. OP is one of
+;   same unfold fold head equations core_equations outer outer_equation
+;   compute context encodings induction
+; `head` opens the call on the left side of the claim. The goals of
+; `induction` are numbered from 1, and K is left out for the others.
+;   after OP ID K TEXT        the statement after the operation
+;   has, lacks OP ID K TEXT   the statement contains the text or not
+;   like OP ID K OTHER        the statement is the one of another obligation
+;   stays OP ID K             the goal is unchanged
+;   fails OP ID TEXT          the operation refuses with this message
+;   goals OP ID N             the number of goals
+;   proves, disproves, open, unproved OP ID K   the claim is True, False, neither
+;                             or not True
+;   image NAME LO..HI A B...  the interval of the results for the bounds A B
+;                             of each argument, or none
+;   shape NAME LIST FROM TO   the positions of the arguments of a fold, or none
+;   sums NAME...              the functions with the shape of a list sum
+;   countdowns NAME...        the functions whose recursion is admitted
+;   defs TEXT                 the definitions contain the text
+; The other lines give a number to each variable of the goal, a list being
+; its length. Groups are separated by |, and 0* is zero for each variable.
+;   true, false OP ID K V...  the hypotheses hold and the claim is as said
+;   meets OP ID K V...        the hypotheses hold
+;   holds OP ID K V...        a hypothesis is false or the claim is true
+;   refuted, unrefuted OP ID V...  some goal, or no goal, is false
+== shared bodies expand at calls and keep the scope of the caller
+(package unfold)
+(spec model::difference ((x int) (y int)) int (requires (> x 0)) (is (- x y)))
+(spec model::negative ((a int) (b int)) bool (is (< (model::difference b a) 0)))
+(lemma model::closed () (ensures (== (model::difference -2 5) -7)) (proof))
+(lemma model::closed_body () (ensures (== (- -2 5) -7)) (proof))
+(lemma model::nested () (ensures (forall ((x$0 int)) (forall ((x$1 int)) (model::negative x$0 x$1)))) (proof))
+(lemma model::nested_body () (ensures (forall ((x$0 int)) (forall ((x$1 int)) (< (- x$1 x$0) 0)))) (proof))
+--
+defs def m_model.sf_difference (x0_x : Int) (x0_y : Int) : Int :=\n  x0_x - x0_y
+like unfold model::closed#d.lemma.1 model::closed_body#d.lemma.1
+like unfold model::nested#d.lemma.1 model::nested_body#d.lemma.1
+
+== a recursive call stays closed
+(package ledger)
+(spec ledger::sum ((s (Seq u64))) int rec (decreases (len s))
+  (is (ite (== (len s) 0) 0 (+ (ledger::sum (sub s 0 (- (len s) 1))) (lift (at s (- (len s) 1)))))))
+(lemma ledger::l ((s (Seq u64))) (ensures (== (ledger::sum s) 0)) (proof))
+--
+stays unfold ledger::l#d.lemma.1
+
+== nested doubling exhausts the budget
+(package unfold)
+(spec model::sum ((x int)) int (is (+ x x)))
+(lemma model::l () (ensures (== (model::sum (model::sum (model::sum (model::sum (model::sum (model::sum (model::sum (model::sum (model::sum (model::sum (model::sum (model::sum (model::sum (model::sum (model::sum (model::sum (model::sum (model::sum 1)))))))))))))))))) 0)) (proof))
+--
+fails unfold model::l#d.lemma.1 native proof limit: specification unfolding
+
+== one call opens and the calls inside it stay
+(package shallow)
+(spec model::positive ((n int)) bool (is (> n 0)))
+(spec model::option_test ((o (Option u8))) bool
+  (is (match o ((some (x$0 u8)) (exists ((x$1 int)) (and (== (lift x$0) x$1) (model::positive x$1)))) (none (== 0 1)))))
+(lemma model::l ((x (Option u8))) (ensures (model::option_test x)) (proof))
+(lemma model::body ((x (Option u8))) (ensures (match x ((some (x$0 u8)) (exists ((x$1 int)) (and (== (lift x$0) x$1) (model::positive x$1)))) (none (== 0 1)))) (proof))
+--
+like head model::l#d.lemma.1 model::body#d.lemma.1
+has head model::l#d.lemma.1 sf_positive
+
+== an opened let keeps the value of the caller
+(package let_model)
+(spec model::project ((a int)) int (is (where (a$0 int) (+ a 3) (where (a$1 int) (- a$0 1) (- a$0 a$1)))))
+(lemma model::l ((a int)) (ensures (== (model::project a) 0)) (proof))
+(lemma model::body ((a int)) (ensures (== (- (+ a 3) (- (+ a 3) 1)) 0)) (proof))
+--
+like head model::l#d.lemma.1 model::body#d.lemma.1
+
+== one layer of a countdown that ends in 9
+(package rec)
+(spec test::f ((n int)) int rec (requires (>= n 0)) (decreases n)
+  (is (ite (== n 0) 9 (+ 1 (test::f (- n 1))))))
+(lemma test::is0 ((n int)) (ensures (== (test::f n) 0)) (proof))
+(lemma test::is9 ((n int)) (ensures (== (test::f n) 9)) (proof))
+(lemma test::is13 ((n int)) (ensures (== (test::f n) 13)) (proof))
+(lemma test::is55 ((n int)) (ensures (== (test::f n) 55)) (proof))
+--
+false equations test::is0#d.lemma.1 0 9 0 | 1 10 9 | 2 11 10 | 3 12 11 | 4 13 12 | 5 14 13 | 6 15 14 | 7 16 15 | 8 17 16 | 9 18 17
+true equations test::is0#d.lemma.1 -7 0 0 | -6 0 0 | -5 0 0 | -4 0 0 | -3 0 0 | -2 0 0 | -1 0 0
+false equations test::is9#d.lemma.1 -7 0 0 | -6 0 0 | -5 0 0 | -4 0 0 | -3 0 0 | -2 0 0 | -1 0 0 | 1 10 9 | 2 11 10 | 3 12 11 | 4 13 12 | 5 14 13 | 6 15 14 | 7 16 15 | 8 17 16 | 9 18 17
+true equations test::is9#d.lemma.1 0 9 0
+false equations test::is13#d.lemma.1 -7 0 0 | -6 0 0 | -5 0 0 | -4 0 0 | -3 0 0 | -2 0 0 | -1 0 0 | 0 9 0 | 1 10 9 | 2 11 10 | 3 12 11 | 5 14 13 | 6 15 14 | 7 16 15 | 8 17 16 | 9 18 17
+meets equations test::is13#d.lemma.1 4 13 12
+false equations test::is55#d.lemma.1 -7 0 0 | -6 0 0 | -5 0 0 | -4 0 0 | -3 0 0 | -2 0 0 | -1 0 0 | 0 9 0 | 1 10 9 | 2 11 10 | 3 12 11 | 4 13 12 | 5 14 13 | 6 15 14 | 7 16 15 | 8 17 16 | 9 18 17
+
+== one layer of a countdown that ends in 13
+(package rec)
+(spec test::f ((n int)) int rec (requires (>= n 0)) (decreases n)
+  (is (ite (== n 0) 13 (+ 1 (test::f (- n 1))))))
+(lemma test::is0 ((n int)) (ensures (== (test::f n) 0)) (proof))
+(lemma test::is9 ((n int)) (ensures (== (test::f n) 9)) (proof))
+(lemma test::is13 ((n int)) (ensures (== (test::f n) 13)) (proof))
+(lemma test::is55 ((n int)) (ensures (== (test::f n) 55)) (proof))
+--
+false equations test::is0#d.lemma.1 0 13 0 | 1 14 13 | 2 15 14 | 3 16 15 | 4 17 16 | 5 18 17 | 6 19 18 | 7 20 19 | 8 21 20 | 9 22 21
+true equations test::is0#d.lemma.1 -7 0 0 | -6 0 0 | -5 0 0 | -4 0 0 | -3 0 0 | -2 0 0 | -1 0 0
+false equations test::is9#d.lemma.1 -7 0 0 | -6 0 0 | -5 0 0 | -4 0 0 | -3 0 0 | -2 0 0 | -1 0 0 | 0 13 0 | 1 14 13 | 2 15 14 | 3 16 15 | 4 17 16 | 5 18 17 | 6 19 18 | 7 20 19 | 8 21 20 | 9 22 21
+false equations test::is13#d.lemma.1 -7 0 0 | -6 0 0 | -5 0 0 | -4 0 0 | -3 0 0 | -2 0 0 | -1 0 0 | 1 14 13 | 2 15 14 | 3 16 15 | 4 17 16 | 5 18 17 | 6 19 18 | 7 20 19 | 8 21 20 | 9 22 21
+true equations test::is13#d.lemma.1 0 13 0
+false equations test::is55#d.lemma.1 -7 0 0 | -6 0 0 | -5 0 0 | -4 0 0 | -3 0 0 | -2 0 0 | -1 0 0 | 0 13 0 | 1 14 13 | 2 15 14 | 3 16 15 | 4 17 16 | 5 18 17 | 6 19 18 | 7 20 19 | 8 21 20 | 9 22 21
+
+== equal calls share a result and a bound variable stays in its scope
+(package rec)
+(spec test::f ((n int)) int rec (requires (>= n 0)) (decreases n)
+  (is (ite (== n 0) 5 (+ 1 (test::f (- n 1))))))
+(lemma test::step ((n int)) (ensures (== (test::f n) (+ 1 (test::f (- n 1))))) (proof))
+(lemma test::bound ((n int)) (ensures (forall ((n$0 int)) (== (test::f n$0) 5))) (proof))
+--
+false equations test::step#d.lemma.1 -2 0 0 0 | -1 0 0 0 | 0 5 0 0
+true equations test::step#d.lemma.1 1 6 5 0 | 2 7 6 5 | 3 8 7 6
+fails equations test::bound#d.lemma.1 
+
+== induction over a step of 1
+(package arrays)
+(spec test::g ((n int)) (Array u8 3) rec (requires (>= n 0)) (decreases n) (is (ite (== n 0) (array u8 0u8 0u8 0u8) (test::g (- n 1)))))
+(spec test::f ((n int)) (Array u8 3) rec (requires (>= n 0)) (decreases n)
+  (is (ite (== n 0) (array u8 0u8 0u8 0u8) (update (test::f (- n 1)) 0 0u8))))
+(lemma test::size ((n int)) (ensures (== (len (test::f n)) 3)) (proof))
+(lemma test::absurd ((n int)) (requires false) (ensures (== (len (test::f n)) 3)) (proof))
+--
+goals induction test::size#d.lemma.1 3
+holds induction test::size#d.lemma.1 1 0 0
+holds induction test::size#d.lemma.1 2 1 0 0
+false induction test::size#d.lemma.1 3 -1 0
+holds induction test::absurd#d.lemma.1 2 1 0 0
+holds induction test::size#d.lemma.1 2 -3 0 0 | -3 0 1 | -3 0 2 | -3 0 3 | -3 0 4 | -3 1 0 | -3 1 1 | -3 1 2 | -3 1 3 | -3 1 4 | -3 2 0 | -3 2 1 | -3 2 2 | -3 2 3 | -3 2 4 | -3 3 0 | -3 3 1 | -3 3 2 | -3 3 3 | -3 3 4 | -3 4 0 | -3 4 1 | -3 4 2 | -3 4 3 | -3 4 4
+holds induction test::size#d.lemma.1 2 -2 0 0 | -2 0 1 | -2 0 2 | -2 0 3 | -2 0 4 | -2 1 0 | -2 1 1 | -2 1 2 | -2 1 3 | -2 1 4 | -2 2 0 | -2 2 1 | -2 2 2 | -2 2 3 | -2 2 4 | -2 3 0 | -2 3 1 | -2 3 2 | -2 3 3 | -2 3 4 | -2 4 0 | -2 4 1 | -2 4 2 | -2 4 3 | -2 4 4
+holds induction test::size#d.lemma.1 2 -1 0 0 | -1 0 1 | -1 0 2 | -1 0 3 | -1 0 4 | -1 1 0 | -1 1 1 | -1 1 2 | -1 1 3 | -1 1 4 | -1 2 0 | -1 2 1 | -1 2 2 | -1 2 3 | -1 2 4 | -1 3 0 | -1 3 1 | -1 3 2 | -1 3 3 | -1 3 4 | -1 4 0 | -1 4 1 | -1 4 2 | -1 4 3 | -1 4 4
+holds induction test::size#d.lemma.1 2 0 0 0 | 0 0 1 | 0 0 2 | 0 0 3 | 0 0 4 | 0 1 0 | 0 1 1 | 0 1 2 | 0 1 3 | 0 1 4 | 0 2 0 | 0 2 1 | 0 2 2 | 0 2 3 | 0 2 4 | 0 3 0 | 0 3 1 | 0 3 2 | 0 3 3 | 0 3 4 | 0 4 0 | 0 4 1 | 0 4 2 | 0 4 3 | 0 4 4
+holds induction test::size#d.lemma.1 2 1 0 0 | 1 0 1 | 1 0 2 | 1 0 3 | 1 0 4 | 1 1 0 | 1 1 1 | 1 1 2 | 1 1 3 | 1 1 4 | 1 2 0 | 1 2 1 | 1 2 2 | 1 2 3 | 1 2 4 | 1 3 0 | 1 3 1 | 1 3 2 | 1 3 3 | 1 3 4 | 1 4 0 | 1 4 1 | 1 4 2 | 1 4 3 | 1 4 4
+holds induction test::size#d.lemma.1 2 2 0 0 | 2 0 1 | 2 0 2 | 2 0 3 | 2 0 4 | 2 1 0 | 2 1 1 | 2 1 2 | 2 1 3 | 2 1 4 | 2 2 0 | 2 2 1 | 2 2 2 | 2 2 3 | 2 2 4 | 2 3 0 | 2 3 1 | 2 3 2 | 2 3 3 | 2 3 4 | 2 4 0 | 2 4 1 | 2 4 2 | 2 4 3 | 2 4 4
+holds induction test::size#d.lemma.1 2 3 0 0 | 3 0 1 | 3 0 2 | 3 0 3 | 3 0 4 | 3 1 0 | 3 1 1 | 3 1 2 | 3 1 3 | 3 1 4 | 3 2 0 | 3 2 1 | 3 2 2 | 3 2 3 | 3 2 4 | 3 3 0 | 3 3 1 | 3 3 2 | 3 3 3 | 3 3 4 | 3 4 0 | 3 4 1 | 3 4 2 | 3 4 3 | 3 4 4
+holds induction test::size#d.lemma.1 2 4 0 0 | 4 0 1 | 4 0 2 | 4 0 3 | 4 0 4 | 4 1 0 | 4 1 1 | 4 1 2 | 4 1 3 | 4 1 4 | 4 2 0 | 4 2 1 | 4 2 2 | 4 2 3 | 4 2 4 | 4 3 0 | 4 3 1 | 4 3 2 | 4 3 3 | 4 3 4 | 4 4 0 | 4 4 1 | 4 4 2 | 4 4 3 | 4 4 4
+holds induction test::size#d.lemma.1 2 5 0 0 | 5 0 1 | 5 0 2 | 5 0 3 | 5 0 4 | 5 1 0 | 5 1 1 | 5 1 2 | 5 1 3 | 5 1 4 | 5 2 0 | 5 2 1 | 5 2 2 | 5 2 3 | 5 2 4 | 5 3 0 | 5 3 1 | 5 3 2 | 5 3 3 | 5 3 4 | 5 4 0 | 5 4 1 | 5 4 2 | 5 4 3 | 5 4 4
+
+== induction over a step of 2
+(package arrays)
+(spec test::g ((n int)) (Array u8 3) rec (requires (>= n 0)) (decreases n) (is (ite (== n 0) (array u8 0u8 0u8 0u8) (test::g (- n 1)))))
+(spec test::f ((n int)) (Array u8 3) rec (requires (>= n 0)) (decreases n)
+  (is (ite (== n 0) (array u8 0u8 0u8 0u8) (update (test::f (- n 2)) 0 0u8))))
+(lemma test::size ((n int)) (ensures (== (len (test::f n)) 3)) (proof))
+(lemma test::absurd ((n int)) (requires false) (ensures (== (len (test::f n)) 3)) (proof))
+--
+goals induction test::size#d.lemma.1 3
+holds induction test::size#d.lemma.1 1 0 0
+false induction test::size#d.lemma.1 2 1 0 0
+false induction test::size#d.lemma.1 3 -1 0
+false induction test::absurd#d.lemma.1 2 1 0 0
+
+== induction over a step of 1 with a call outside the domain
+(package arrays)
+(spec test::g ((n int)) (Array u8 3) rec (requires (>= n 0)) (decreases n) (is (ite (== n 0) (array u8 0u8 0u8 0u8) (test::g (- n 1)))))
+(spec test::f ((n int)) (Array u8 3) rec (requires (>= n 0)) (decreases n)
+  (is (ite (== n 0) (test::g -1) (update (test::f (- n 1)) 0 0u8))))
+(lemma test::size ((n int)) (ensures (== (len (test::f n)) 3)) (proof))
+(lemma test::absurd ((n int)) (requires false) (ensures (== (len (test::f n)) 3)) (proof))
+--
+goals induction test::size#d.lemma.1 3
+false induction test::size#d.lemma.1 1 0 0
+holds induction test::size#d.lemma.1 2 1 0 0
+false induction test::size#d.lemma.1 3 -1 0
+holds induction test::absurd#d.lemma.1 2 1 0 0
+
+== an element needs the domain of a step of 1
+(package arrays)
+(spec test::g ((n int)) (Array u8 3) rec (requires (>= n 0)) (decreases n) (is (ite (== n 0) (array u8 0u8 0u8 0u8) (test::g (- n 1)))))
+(spec test::f ((n int)) (Array u8 3) rec (requires (>= n 0)) (decreases n)
+  (is (ite (== n 0) (array u8 0u8 0u8 0u8) (update (test::f (- n 1)) 0 0u8))))
+(lemma test::l ((n int)) (ensures (forall ((n$0 int)) (ite (== n$0 0) (<= 0 (lift (at (test::f n) n$0))) true))) (proof))
+--
+unrefuted induction test::l#d.lemma.1 1
+
+== an element needs the domain of a step of 2
+(package arrays)
+(spec test::g ((n int)) (Array u8 3) rec (requires (>= n 0)) (decreases n) (is (ite (== n 0) (array u8 0u8 0u8 0u8) (test::g (- n 1)))))
+(spec test::f ((n int)) (Array u8 3) rec (requires (>= n 0)) (decreases n)
+  (is (ite (== n 0) (array u8 0u8 0u8 0u8) (update (test::f (- n 2)) 0 0u8))))
+(lemma test::l ((n int)) (ensures (forall ((n$0 int)) (ite (== n$0 0) (<= 0 (lift (at (test::f n) n$0))) true))) (proof))
+--
+refuted induction test::l#d.lemma.1 1
+
+== a function that was checked before needs its domain again
+(package arrays)
+(spec test::g ((n int)) (Array u8 3) rec (requires (>= n 0)) (decreases n) (is (ite (== n 0) (array u8 0u8 0u8 0u8) (test::g (- n 1)))))
+(spec test::f ((n int)) (Array u8 3) rec (requires (>= n 0)) (decreases n)
+  (is (ite (== n 0) (test::g -1) (update (test::f (- n 1)) 0 0u8))))
+(lemma test::l ((n int)) (ensures (and (== (len (test::f n)) 3) (forall ((i$0 int)) (<= 0 (lift (at (test::f n) i$0)))))) (proof))
+--
+refuted induction test::l#d.lemma.1 0*
+
+== a function that only passes a list on must prove its length
+(package supplier)
+(spec test::f ((a (Array u8 3))) (Array u8 3) (is a))
+(lemma test::l ((a (Array u8 3))) (requires false) (ensures (and (== (len (test::f a)) 3) (<= 0 (lift (at (test::f a) 0))))) (proof))
+--
+false induction test::l#d.lemma.1 1 0
+
+== two calls are equal for equal arguments
+(package rec)
+(spec test::f ((n int)) int rec (requires (>= n 0)) (decreases n)
+  (is (ite (== n 0) 4 (+ 1 (test::f (- n 1))))))
+(lemma test::l ((x int) (y int)) (ensures (== (test::f x) (test::f y))) (proof))
+--
+true equations test::l#d.lemma.1 -2 -2 0 0 0 0 | -2 -1 0 0 0 0 | -1 -2 0 0 0 0 | -1 -1 0 0 0 0 | 0 0 4 4 0 0 | 1 1 5 5 4 4 | 2 2 6 6 5 5
+false equations test::l#d.lemma.1 -2 0 0 4 0 0 | -2 1 0 5 0 4 | -2 2 0 6 0 5 | -1 0 0 4 0 0 | -1 1 0 5 0 4 | -1 2 0 6 0 5 | 0 -2 4 0 0 0 | 0 -1 4 0 0 0 | 0 1 4 5 0 4 | 0 2 4 6 0 5 | 1 -2 5 0 4 0 | 1 -1 5 0 4 0 | 1 0 5 4 4 0 | 1 2 5 6 4 5 | 2 -2 6 0 5 0 | 2 -1 6 0 5 0 | 2 0 6 4 5 0 | 2 1 6 5 5 4
+
+== an opened predicate keeps the calls inside it and their order
+(package outer)
+(spec test::read ((offset int) (value int)) int (is (- offset value)))
+(spec test::valid ((x int) (y int)) bool (is (== (test::read y x) 1)))
+(lemma test::l ((x int) (y int)) (requires (== x 4)) (ensures (test::valid x y)) (proof))
+(lemma test::body ((x int) (y int)) (requires (== x 4)) (ensures (== (test::read y x) 1)) (proof))
+(lemma test::other ((x int) (y int)) (requires (== x 4)) (ensures (== (test::read x y) 1)) (proof))
+--
+like outer test::l#d.lemma.1 test::body#d.lemma.1
+fails outer test::other#d.lemma.1 
+
+== a list sum
+(package ledger)
+(spec ledger::sum ((s (Seq u64))) int rec (decreases (len s))
+  (is (ite (== (len s) 0) 0 (+ (ledger::sum (sub s 0 (- (len s) 1))) (lift (at s (- (len s) 1)))))))
+--
+sums ledger::sum
+
+== a renamed list sum
+(package ledger)
+(spec ledger::all_balances ((s (Seq u64))) int rec (decreases (len s))
+  (is (ite (== (len s) 0) 0 (+ (ledger::all_balances (sub s 0 (- (len s) 1))) (lift (at s (- (len s) 1)))))))
+--
+sums ledger::all_balances
+
+== a sum that calls itself on the same list
+(package ledger)
+(spec ledger::sum ((s (Seq u64))) int rec (decreases (len s))
+  (is (ite (== (len s) 0) 0 (+ (ledger::sum s) (lift (at s (- (len s) 1)))))))
+--
+sums 
+
+== a sum of the whole prefix
+(package ledger)
+(spec ledger::sum ((s (Seq u64))) int rec (decreases (len s))
+  (is (ite (== (len s) 0) 0 (+ (ledger::sum (sub s 0 (len s))) (lift (at s (- (len s) 1)))))))
+--
+sums 
+
+== a constant measure
+(package ledger)
+(spec ledger::sum ((s (Seq u64))) int rec (decreases 1)
+  (is (ite (== (len s) 0) 0 (+ (ledger::sum (sub s 0 (- (len s) 1))) (lift (at s (- (len s) 1)))))))
+--
+sums 
+
+== a second measure
+(package ledger)
+(spec ledger::sum ((s (Seq u64))) int rec (decreases (len s) 0)
+  (is (ite (== (len s) 0) 0 (+ (ledger::sum (sub s 0 (- (len s) 1))) (lift (at s (- (len s) 1)))))))
+--
+sums 
+
+== a test for a nonempty list
+(package ledger)
+(spec ledger::sum ((s (Seq u64))) int rec (decreases (len s))
+  (is (ite (!= (len s) 0) 0 (+ (ledger::sum (sub s 0 (- (len s) 1))) (lift (at s (- (len s) 1)))))))
+--
+sums 
+
+== another value of the empty list
+(package ledger)
+(spec ledger::sum ((s (Seq u64))) int rec (decreases (len s))
+  (is (ite (== (len s) 0) 1 (+ (ledger::sum (sub s 0 (- (len s) 1))) (lift (at s (- (len s) 1)))))))
+--
+sums 
+
+== a product
+(package ledger)
+(spec ledger::sum ((s (Seq u64))) int rec (decreases (len s))
+  (is (ite (== (len s) 0) 0 (* (ledger::sum (sub s 0 (- (len s) 1))) (lift (at s (- (len s) 1)))))))
+--
+sums 
+
+== two calls
+(package ledger)
+(spec ledger::sum ((s (Seq u64))) int rec (decreases (len s))
+  (is (ite (== (len s) 0) 0 (+ (ledger::sum (sub s 0 (- (len s) 1))) (ledger::sum (sub s 0 (- (len s) 1)))))))
+--
+sums 
+
+== the first element
+(package ledger)
+(spec ledger::sum ((s (Seq u64))) int rec (decreases (len s))
+  (is (ite (== (len s) 0) 0 (+ (ledger::sum (sub s 0 (- (len s) 1))) (lift (at s 0))))))
+--
+sums 
+
+== a sum with a requirement
+(package ledger)
+(spec ledger::sum ((s (Seq u64))) int rec (requires true) (decreases (len s))
+  (is (ite (== (len s) 0) 0 (+ (ledger::sum (sub s 0 (- (len s) 1))) (lift (at s (- (len s) 1)))))))
+--
+sums 
+
+== signed elements
+(package ledger)
+(spec ledger::sum ((s (Seq i64))) int rec (decreases (len s))
+  (is (ite (== (len s) 0) 0 (+ (ledger::sum (sub s 0 (- (len s) 1))) (lift (at s (- (len s) 1)))))))
+--
+sums 
+
+== an interval with the step 1 at the end
+(package descent)
+(spec model::recursive ((x0 int) (x1 int)) int rec (requires (<= x0 x1)) (decreases (- x1 x0))
+  (is (ite (== x0 x1) 0 (model::recursive x0 (- x1 1)))))
+--
+countdowns model::recursive
+
+== an interval with the step 8 at the start
+(package descent)
+(spec model::recursive ((x0 int) (x1 int)) int rec (requires (<= x0 x1)) (decreases (- x1 x0))
+  (is (ite (== x0 x1) 0 (model::recursive (+ x0 8) x1))))
+--
+countdowns model::recursive
+
+== an interval with the step 0 at the end
+(package descent)
+(spec model::recursive ((x0 int) (x1 int)) int rec (requires (<= x0 x1)) (decreases (- x1 x0))
+  (is (ite (== x0 x1) 0 (model::recursive x0 (- x1 0)))))
+--
+countdowns 
+
+== an interval with the step -1 at the start
+(package descent)
+(spec model::recursive ((x0 int) (x1 int)) int rec (requires (<= x0 x1)) (decreases (- x1 x0))
+  (is (ite (== x0 x1) 0 (model::recursive (+ x0 -1) x1))))
+--
+countdowns 
+
+== an interval with the step 1 at the start without an order
+(package descent)
+(spec model::recursive ((x0 int) (x1 int)) int rec (decreases (- x1 x0))
+  (is (ite (== x0 x1) 0 (model::recursive (+ x0 1) x1))))
+--
+countdowns 
+
+== an interval with the step 1 at the start and a moving end
+(package descent)
+(spec model::recursive ((x0 int) (x1 int)) int rec (requires (<= x0 x1)) (decreases (- x1 x0))
+  (is (ite (== x0 x1) 0 (model::recursive (+ x0 1) (+ x1 2)))))
+--
+countdowns 
+
+== a variable step
+(package descent)
+(spec model::recursive ((x0 int) (x1 int) (x2 int) (x3 int)) int rec (requires (<= x0 x1)) (decreases (- x1 x0))
+  (is (ite (< x2 0) 0 (where (stop$0 int) (+ (+ x0 1) x2) (model::recursive stop$0 x1 x2 x3)))))
+--
+countdowns model::recursive
+
+== a variable step with a fact about another variable
+(package descent)
+(spec model::recursive ((x0 int) (x1 int) (x2 int) (x3 int)) int rec (requires (<= x0 x1)) (decreases (- x1 x0))
+  (is (ite (< x3 0) 0 (where (stop$0 int) (+ (+ x0 1) x2) (model::recursive stop$0 x1 x2 x3)))))
+--
+countdowns 
+
+== a variable step in the wrong branch
+(package descent)
+(spec model::recursive ((x0 int) (x1 int) (x2 int) (x3 int)) int rec (requires (<= x0 x1)) (decreases (- x1 x0))
+  (is (ite (< x2 0) (where (stop$0 int) (+ (+ x0 1) x2) (model::recursive stop$0 x1 x2 x3)) 0)))
+--
+countdowns 
+
+== a quotient by 2 from 1 on
+(package descent)
+(spec model::recursive ((x0 int)) int rec (decreases x0)
+  (is (ite (< x0 1) 0 (model::recursive (/ x0 2)))))
+--
+countdowns model::recursive
+
+== a quotient by 128 from 128 on
+(package descent)
+(spec model::recursive ((x0 int)) int rec (decreases x0)
+  (is (ite (< x0 128) 0 (model::recursive (/ x0 128)))))
+--
+countdowns model::recursive
+
+== a quotient by 1 from 1 on
+(package descent)
+(spec model::recursive ((x0 int)) int rec (decreases x0)
+  (is (ite (< x0 1) 0 (model::recursive (/ x0 1)))))
+--
+countdowns 
+
+== a quotient by 0 from 1 on
+(package descent)
+(spec model::recursive ((x0 int)) int rec (decreases x0)
+  (is (ite (< x0 1) 0 (model::recursive (/ x0 0)))))
+--
+countdowns 
+
+== a quotient by -2 from 1 on
+(package descent)
+(spec model::recursive ((x0 int)) int rec (decreases x0)
+  (is (ite (< x0 1) 0 (model::recursive (/ x0 -2)))))
+--
+countdowns 
+
+== a quotient by 2 from 0 on
+(package descent)
+(spec model::recursive ((x0 int)) int rec (decreases x0)
+  (is (ite (< x0 0) 0 (model::recursive (/ x0 2)))))
+--
+countdowns 
+
+== a named step of 1
+(package descent)
+(spec model::recursive ((x0 int)) int rec (requires (>= x0 0)) (decreases x0)
+  (is (where (last$0 int) (- x0 1) (model::recursive last$0))))
+--
+countdowns model::recursive
+
+== a named step of 0
+(package descent)
+(spec model::recursive ((x0 int)) int rec (requires (>= x0 0)) (decreases x0)
+  (is (where (last$0 int) (- x0 0) (model::recursive last$0))))
+--
+countdowns 
+
+== a named step of -1
+(package descent)
+(spec model::recursive ((x0 int)) int rec (requires (>= x0 0)) (decreases x0)
+  (is (where (last$0 int) (- x0 -1) (model::recursive last$0))))
+--
+countdowns 
+
+== a prefix that is 1 shorter
+(package descent)
+(spec model::recursive ((x0 (Seq u8)) (x1 (Seq u8))) int rec (decreases (len x0))
+  (is (ite (== (len x0) 0) 0 (where (last$0 int) (- (len x0) 1) (model::recursive (sub x0 0 last$0) x1)))))
+--
+countdowns model::recursive
+
+== a prefix that is 3 shorter
+(package descent)
+(spec model::recursive ((x0 (Seq u8)) (x1 (Seq u8))) int rec (decreases (len x0))
+  (is (ite (== (len x0) 0) 0 (where (last$0 int) (- (len x0) 3) (model::recursive (sub x0 0 last$0) x1)))))
+--
+countdowns model::recursive
+
+== a prefix that is 1 shorter of a list that may be empty
+(package descent)
+(spec model::recursive ((x0 (Seq u8)) (x1 (Seq u8))) int rec (decreases (len x0))
+  (is (where (last$0 int) (- (len x0) 1) (model::recursive (sub x0 0 last$0) x1))))
+--
+countdowns 
+
+== a prefix that is 0 shorter
+(package descent)
+(spec model::recursive ((x0 (Seq u8)) (x1 (Seq u8))) int rec (decreases (len x0))
+  (is (ite (== (len x0) 0) 0 (where (last$0 int) (- (len x0) 0) (model::recursive (sub x0 0 last$0) x1)))))
+--
+countdowns 
+
+== a prefix that is -1 shorter
+(package descent)
+(spec model::recursive ((x0 (Seq u8)) (x1 (Seq u8))) int rec (decreases (len x0))
+  (is (ite (== (len x0) 0) 0 (where (last$0 int) (- (len x0) -1) (model::recursive (sub x0 0 last$0) x1)))))
+--
+countdowns 
+
+== a prefix that is 1 shorter of another list
+(package descent)
+(spec model::recursive ((x0 (Seq u8)) (x1 (Seq u8))) int rec (decreases (len x0))
+  (is (ite (== (len x0) 0) 0 (where (last$0 int) (- (len x0) 1) (model::recursive (sub x1 0 last$0) x1)))))
+--
+countdowns 
+
+== a large nested update is not rebuilt
+(package t)
+(lemma m::l0 ((value int)) (requires (== value 7)) (ensures (== (len (update (repeat (repeat 0 4096) 2046) 0 (update (repeat 0 4096) 1 value))) 2046)) (proof))
+(lemma m::l1 ((value int)) (requires (== value 7)) (ensures (== (len (update (repeat (repeat 0 4096) 2047) 0 (update (repeat 0 4096) 1 value))) 2047)) (proof))
+--
+proves context m::l0#d.lemma.1
+open context m::l1#d.lemma.1
+
+== the first arm that fits decides
+(package t)
+(lemma m::l0 ((o (Option int)) (b int)) (requires (== o (some 5))) (requires (match o ((some (c$0 int)) true) (_ (== b 3)))) (ensures (== b 3)) (proof))
+(lemma m::l1 ((o (Option int)) (b int)) (requires (== o (some 5))) (requires (match o ((some (c$0 int)) (== b 3)) (_ true))) (ensures (== b 3)) (proof))
+--
+unproved context m::l0#d.lemma.1
+unproved encodings m::l0#d.lemma.1
+proves context m::l1#d.lemma.1
+proves encodings m::l1#d.lemma.1
+
+== known elements determine a slice of exactly these
+(package t)
+(lemma m::l0 ((xs (Seq int))) (requires (== (len xs) 4)) (requires (== (at xs 1) 7)) (requires (== (at xs 2) 8)) (ensures (== (sub xs 1 3) (seq int 7 8))) (proof))
+(lemma m::l1 ((xs (Seq int))) (requires (== (len xs) 4)) (requires (== (at xs 1) 7)) (requires (== (at xs 2) 8)) (ensures (== (sub xs 1 3) (seq int 8 7))) (proof))
+(lemma m::l2 ((xs (Seq int))) (requires (== (len xs) 4)) (requires (== (at xs 1) 7)) (requires (== (at xs 2) 8)) (ensures (== (sub xs 0 3) (seq int 0 7 8))) (proof))
+(lemma m::l3 ((xs (Seq int))) (requires (== (len xs) 4)) (requires (== (at xs 1) 7)) (requires (== (at xs 2) 8)) (ensures (== (sub xs 3 1) (empty (Seq int)))) (proof))
+(lemma m::l4 ((xs (Seq int))) (requires (== (len xs) 4)) (requires (== (at xs 1) 7)) (requires (== (at xs 2) 8)) (ensures (== (sub xs 8 12) (empty (Seq int)))) (proof))
+--
+proves encodings m::l0#d.lemma.1
+unproved encodings m::l1#d.lemma.1
+unproved encodings m::l2#d.lemma.1
+proves encodings m::l3#d.lemma.1
+proves encodings m::l4#d.lemma.1
+
+== the length of a slice and one element need no other
+(package t)
+(lemma m::l0 ((xs (Seq int))) (requires (== (len xs) 5)) (requires (== (at xs 3) 44)) (ensures (== (len (sub xs 2 10)) 3)) (proof))
+(lemma m::l1 ((xs (Seq int))) (requires (== (len xs) 5)) (requires (== (at xs 3) 44)) (ensures (== (len (sub xs 2 10)) 8)) (proof))
+(lemma m::l2 ((xs (Seq int))) (requires (== (len xs) 5)) (requires (== (at xs 3) 44)) (ensures (== (at (sub xs 2 10) 1) 44)) (proof))
+(lemma m::l3 ((xs (Seq int))) (requires (== (len xs) 5)) (requires (== (at xs 3) 44)) (ensures (== (at (sub xs 2 10) 0) 44)) (proof))
+--
+proves encodings m::l0#d.lemma.1
+unproved encodings m::l1#d.lemma.1
+proves encodings m::l2#d.lemma.1
+unproved encodings m::l3#d.lemma.1
+
+== a refused disjunction refuses both sides
+(package t)
+(lemma m::l0 ((a bool) (b bool)) (requires (not (ite (== a true) true (== b true)))) (ensures (not (== a true))) (proof))
+(lemma m::l1 ((a bool) (b bool)) (requires (not (ite (== a true) true (== b true)))) (ensures (not (== b true))) (proof))
+(lemma m::l2 ((a bool) (b bool)) (requires (not (ite (== a true) true (== b true)))) (ensures (== a true)) (proof))
+(lemma m::l3 ((a bool) (b bool)) (requires (ite (== a true) true (== b true))) (ensures (== a true)) (proof))
+--
+proves encodings m::l0#d.lemma.1
+proves encodings m::l1#d.lemma.1
+unproved encodings m::l2#d.lemma.1
+unproved encodings m::l3#d.lemma.1
+
+== a refused test gives the contents that it asks for
+(package t)
+(lemma m::l0 ((out (Seq int))) (requires (== (len out) 1)) (requires (=> (not (== (at out 0) 78)) false)) (ensures (== (at out 0) 78)) (proof))
+(lemma m::l1 ((out (Seq int))) (requires (== (len out) 1)) (requires (=> (not (== (at out 0) 78)) true)) (ensures (== (at out 0) 78)) (proof))
+--
+proves encodings m::l0#d.lemma.1
+unproved encodings m::l1#d.lemma.1
+
+== a guarded element does not determine a list
+(package t)
+(lemma m::l0 ((xs (Seq int)) (x int)) (requires (== (len xs) 2)) (requires (=> (== x 9) (== (at xs 1) 7))) (requires (== (at xs 0) 7)) (ensures (== xs (seq int 7 7))) (proof))
+(lemma m::l1 ((xs (Seq int)) (x int)) (requires (== (len xs) 2)) (requires (=> (== x 9) (== (at xs 1) 7))) (requires (== (at xs 0) 7)) (requires (forall ((x$0 int)) (=> (and (<= 0 x$0) (< x$0 2)) (== (at xs x$0) 7)))) (ensures (== xs (seq int 7 7))) (proof))
+(lemma m::l2 ((xs (Seq int)) (x int)) (requires (== (len xs) 2)) (requires (=> (== x 9) (== (at xs 1) 7))) (requires (== (at xs 0) 7)) (requires (== (at xs 1) 4)) (ensures (== xs (seq int 7 7))) (proof))
+--
+unproved compute m::l0#d.lemma.1
+proves compute m::l1#d.lemma.1
+disproves compute m::l2#d.lemma.1
+
+== a test with a false default holds
+(package t)
+(lemma m::l0 ((byte int)) (requires (ite (== byte 7) true false)) (ensures (== byte 7)) (proof))
+(lemma m::l1 ((byte int)) (requires (ite (== byte 7) true true)) (ensures (== byte 7)) (proof))
+--
+proves compute m::l0#d.lemma.1
+unproved compute m::l1#d.lemma.1
+
+== digits need the range of a byte
+(package t)
+(lemma m::l0 ((xs (Seq int)) (ys (Seq int))) (requires (== (len xs) 2)) (requires (== xs ys)) (requires (== (+ (at xs 0) (* 256 (at xs 1))) 33059)) (ensures (== ys (seq int 35 129))) (proof))
+(lemma m::l1 ((xs (Seq int)) (ys (Seq int))) (requires (== (len xs) 2)) (requires (== xs ys)) (requires (== (+ (at xs 0) (* 256 (at xs 1))) 33059)) (requires (forall ((i$0 int)) (=> (and (<= 0 i$0) (< i$0 (len ys))) (and (<= 0 (at ys i$0)) (<= (at ys i$0) 255))))) (ensures (== ys (seq int 35 129))) (proof))
+--
+unproved compute m::l0#d.lemma.1
+proves compute m::l1#d.lemma.1
+
+== sequences outside their range
+(package t)
+(lemma m::l0 () (ensures (== (len (sub (seq int 7 8 9) -5 2)) 2)) (proof))
+(lemma m::l1 () (ensures (== (len (sub (seq int 7 8 9) 2 1)) 0)) (proof))
+(lemma m::l2 () (ensures (== (len (sub (seq int 7 8 9) 3 5)) 0)) (proof))
+(lemma m::l3 () (ensures (== (len (sub (seq int 7 8 9) 1 9)) 2)) (proof))
+(lemma m::l4 () (ensures (== (at (seq int 7 8 9) -1) 0)) (proof))
+(lemma m::l5 () (ensures (== (update (seq int 7 8 9) 3 20) (seq int 7 8 9))) (proof))
+(lemma m::l6 () (ensures (== (/ -5 2) -3)) (proof))
+--
+proves compute m::l0#d.lemma.1
+proves compute m::l1#d.lemma.1
+proves compute m::l2#d.lemma.1
+proves compute m::l3#d.lemma.1
+proves compute m::l4#d.lemma.1
+proves compute m::l5#d.lemma.1
+proves compute m::l6#d.lemma.1
+
+== a guarded function has its default outside the domain
+(package t)
+(spec m::f ((x int)) int rec (requires (>= x 0)) (decreases x) (is (ite (== x 0) 5 (+ 1 (m::f (- x 1))))))
+(lemma m::l0 () (ensures (== (m::f -1) 0)) (proof))
+(lemma m::l1 () (ensures (== (m::f 0) 5)) (proof))
+(lemma m::l2 () (ensures (== (m::f 3) 8)) (proof))
+--
+proves compute m::l0#d.lemma.1
+proves compute m::l1#d.lemma.1
+proves compute m::l2#d.lemma.1
+
+== only a fact without a condition fixes a variable
+(package t)
+(lemma m::l0 ((v int)) (requires (=> false (== v 11))) (ensures (== v 11)) (proof))
+(lemma m::l1 ((v int)) (requires (=> false (== v 11))) (requires (== v 9)) (ensures (== v 11)) (proof))
+(lemma m::l2 () (ensures (forall ((v$0 int)) (=> (and (<= 4 v$0) (< v$0 5)) (== v$0 4)))) (proof))
+(lemma m::l3 () (ensures (forall ((v$0 int)) (=> (and (<= 4 v$0) (< v$0 6)) (== v$0 4)))) (proof))
+--
+unproved compute m::l0#d.lemma.1
+disproves compute m::l1#d.lemma.1
+proves compute m::l2#d.lemma.1
+disproves compute m::l3#d.lemma.1
+
+== the interval of a function holds each of its values
+(package observations)
+(spec main::distance ((x int)) int (is (where (m$0 int) (ite (< x 0) (neg x) x) (ite (<= m$0 4) m$0 4))))
+(spec main::gap ((x int)) int (is (ite (<= x -3) (neg x) (ite (>= x 2) x 0))))
+(spec main::scale ((x int)) int (is (* x 2)))
+(spec main::buckets ((n int)) int rec (requires (>= n 0)) (decreases n) (is (ite (< n 4) 1 (+ 1 (main::buckets (/ n 4))))))
+(lemma main::l0 () (ensures (and (== (main::distance -7) 4) (and (== (main::distance -6) 4) (and (== (main::distance -5) 4) (and (== (main::distance -4) 4) (and (== (main::distance -3) 3) (and (== (main::distance -2) 2) (and (== (main::distance -1) 1) (and (== (main::distance 0) 0) (and (== (main::distance 1) 1) (and (== (main::distance 2) 2) (and (== (main::distance 3) 3) (and (== (main::distance 4) 4) (and (== (main::distance 5) 4) (and (== (main::distance 6) 4) (and (== (main::distance 7) 4) (== (main::distance 8) 4))))))))))))))))) (proof))
+(lemma main::l1 () (ensures (and (== (main::distance -3) 3) (== (main::distance -2) 2))) (proof))
+(lemma main::l2 () (ensures (and (== (main::gap -5) 5) (and (== (main::gap -4) 4) (and (== (main::gap -3) 3) (and (== (main::gap -2) 0) (and (== (main::gap -1) 0) (and (== (main::gap 0) 0) (and (== (main::gap 1) 0) (and (== (main::gap 2) 2) (== (main::gap 3) 3)))))))))) (proof))
+(lemma main::l3 () (ensures (and (== (main::gap -2) 0) (and (== (main::gap -1) 0) (and (== (main::gap 0) 0) (== (main::gap 1) 0))))) (proof))
+(lemma main::l4 () (ensures (and (== (main::buckets 1) 1) (and (== (main::buckets 2) 1) (and (== (main::buckets 3) 1) (and (== (main::buckets 4) 2) (and (== (main::buckets 5) 2) (and (== (main::buckets 6) 2) (and (== (main::buckets 7) 2) (and (== (main::buckets 8) 2) (and (== (main::buckets 9) 2) (and (== (main::buckets 10) 2) (and (== (main::buckets 11) 2) (and (== (main::buckets 12) 2) (and (== (main::buckets 13) 2) (and (== (main::buckets 14) 2) (and (== (main::buckets 15) 2) (and (== (main::buckets 16) 3) (and (== (main::buckets 17) 3) (and (== (main::buckets 18) 3) (and (== (main::buckets 19) 3) (and (== (main::buckets 20) 3) (and (== (main::buckets 21) 3) (and (== (main::buckets 22) 3) (and (== (main::buckets 23) 3) (and (== (main::buckets 24) 3) (and (== (main::buckets 25) 3) (and (== (main::buckets 26) 3) (and (== (main::buckets 27) 3) (and (== (main::buckets 28) 3) (and (== (main::buckets 29) 3) (and (== (main::buckets 30) 3) (and (== (main::buckets 31) 3) (and (== (main::buckets 32) 3) (and (== (main::buckets 33) 3) (and (== (main::buckets 34) 3) (and (== (main::buckets 35) 3) (and (== (main::buckets 36) 3) (and (== (main::buckets 37) 3) (and (== (main::buckets 38) 3) (and (== (main::buckets 39) 3) (and (== (main::buckets 40) 3) (and (== (main::buckets 41) 3) (and (== (main::buckets 42) 3) (and (== (main::buckets 43) 3) (and (== (main::buckets 44) 3) (and (== (main::buckets 45) 3) (and (== (main::buckets 46) 3) (and (== (main::buckets 47) 3) (and (== (main::buckets 48) 3) (and (== (main::buckets 49) 3) (and (== (main::buckets 50) 3) (and (== (main::buckets 51) 3) (and (== (main::buckets 52) 3) (and (== (main::buckets 53) 3) (and (== (main::buckets 54) 3) (and (== (main::buckets 55) 3) (and (== (main::buckets 56) 3) (and (== (main::buckets 57) 3) (and (== (main::buckets 58) 3) (and (== (main::buckets 59) 3) (and (== (main::buckets 60) 3) (and (== (main::buckets 61) 3) (and (== (main::buckets 62) 3) (== (main::buckets 63) 3)))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))) (proof))
+(lemma main::l5 () (ensures (== (main::buckets -1) 0)) (proof))
+--
+image main::distance 0..8 -7 8
+proves compute main::l0#d.lemma.1
+image main::distance 2..3 -3 -2
+proves compute main::l1#d.lemma.1
+image main::gap 0..5 -5 3
+proves compute main::l2#d.lemma.1
+image main::gap 0..0 -2 1
+proves compute main::l3#d.lemma.1
+image main::buckets 1..3 1 63
+proves compute main::l4#d.lemma.1
+image main::buckets 0..0 -1 -1
+proves compute main::l5#d.lemma.1
+image main::scale none 0 max
+image main::distance none min -1
+
+== a fold reads each element of its range
+(package observations)
+(spec main::fold ((s (Seq u8)) (first int) (last int)) int rec (requires (and (<= 0 first) (and (<= first last) (<= last (len s))))) (decreases (- last first))
+  (is (ite (== first last) 0 (+ (lift (at s (- last 1))) (main::fold s first (- last 1))))))
+--
+shape main::fold 0 1 2
+
+== a fold that reads outside its range
+(package observations)
+(spec main::fold ((s (Seq u8)) (first int) (last int)) int rec (requires (and (<= 0 first) (and (<= first last) (<= last (len s))))) (decreases (- last first))
+  (is (ite (== first last) 0 (+ (lift (at s 0)) (main::fold s first (- last 1))))))
+--
+shape main::fold none
+
+== a slice of a repeated element
+(package observations)
+(enum main::Mode Empty Full)
+(struct main::Cell copy (mode main::Mode) (bytes (Array u8 2)))
+(lemma m::l0 () (ensures (== (len (sub (repeat 19 2) -3 1)) 1)) (proof))
+(lemma m::l1 () (ensures (== (at (sub (repeat 19 2) -3 1) -1) 0)) (proof))
+(lemma m::l2 () (ensures (== (at (sub (repeat 19 2) -3 1) 0) 19)) (proof))
+(lemma m::l3 () (ensures (== (at (sub (repeat 19 2) -3 1) 1) 0)) (proof))
+(lemma m::l4 () (ensures (== (len (sub (repeat 19 2) 1 0)) 0)) (proof))
+(lemma m::l5 () (ensures (== (at (sub (repeat 19 2) 1 0) -1) 0)) (proof))
+(lemma m::l6 () (ensures (== (at (sub (repeat 19 2) 1 0) 0) 0)) (proof))
+(lemma m::l7 () (ensures (== (at (sub (repeat 19 2) 1 0) 0) 0)) (proof))
+(lemma m::l8 () (ensures (== (len (sub (repeat 19 2) 0 3)) 2)) (proof))
+(lemma m::l9 () (ensures (== (at (sub (repeat 19 2) 0 3) -1) 0)) (proof))
+(lemma m::l10 () (ensures (== (at (sub (repeat 19 2) 0 3) 0) 19)) (proof))
+(lemma m::l11 () (ensures (== (at (sub (repeat 19 2) 0 3) 2) 0)) (proof))
+(lemma m::l12 () (ensures (== (len (sub (repeat 19 65535) -3 1)) 1)) (proof))
+(lemma m::l13 () (ensures (== (at (sub (repeat 19 65535) -3 1) -1) 0)) (proof))
+(lemma m::l14 () (ensures (== (at (sub (repeat 19 65535) -3 1) 0) 19)) (proof))
+(lemma m::l15 () (ensures (== (at (sub (repeat 19 65535) -3 1) 1) 0)) (proof))
+(lemma m::l16 () (ensures (== (len (sub (repeat 19 65535) 1 0)) 0)) (proof))
+(lemma m::l17 () (ensures (== (at (sub (repeat 19 65535) 1 0) -1) 0)) (proof))
+(lemma m::l18 () (ensures (== (at (sub (repeat 19 65535) 1 0) 0) 0)) (proof))
+(lemma m::l19 () (ensures (== (at (sub (repeat 19 65535) 1 0) 0) 0)) (proof))
+(lemma m::l20 () (ensures (== (len (sub (repeat 19 65535) 0 65536)) 65535)) (proof))
+(lemma m::l21 () (ensures (== (at (sub (repeat 19 65535) 0 65536) -1) 0)) (proof))
+(lemma m::l22 () (ensures (== (at (sub (repeat 19 65535) 0 65536) 0) 19)) (proof))
+(lemma m::l23 () (ensures (== (at (sub (repeat 19 65535) 0 65536) 65535) 0)) (proof))
+--
+proves compute m::l0#d.lemma.1
+proves compute m::l1#d.lemma.1
+proves compute m::l2#d.lemma.1
+proves compute m::l3#d.lemma.1
+proves compute m::l4#d.lemma.1
+proves compute m::l5#d.lemma.1
+proves compute m::l6#d.lemma.1
+proves compute m::l7#d.lemma.1
+proves compute m::l8#d.lemma.1
+proves compute m::l9#d.lemma.1
+proves compute m::l10#d.lemma.1
+proves compute m::l11#d.lemma.1
+proves compute m::l12#d.lemma.1
+proves compute m::l13#d.lemma.1
+proves compute m::l14#d.lemma.1
+proves compute m::l15#d.lemma.1
+proves compute m::l16#d.lemma.1
+proves compute m::l17#d.lemma.1
+proves compute m::l18#d.lemma.1
+proves compute m::l19#d.lemma.1
+proves compute m::l20#d.lemma.1
+proves compute m::l21#d.lemma.1
+proves compute m::l22#d.lemma.1
+proves compute m::l23#d.lemma.1
+
+== closed machine words
+(package observations)
+(spec main::mix ((x u8) (y u8)) u8 (is (machine BitXor u8 (machine SubWrap u8 (machine MulWrap u8 (machine AddWrap u8 x y) 3u8) y) (machine BitAnd u8 (machine BitNot u8 x) y))))
+(spec main::shift ((x i8)) i8 (is (machine BitOr i8 (machine Shr i8 x 2u32) (machine Shl i8 x 3u32))))
+(spec main::has ((s (Seq u8)) (n int)) bool (is (exists ((i$0 int)) (and (and (<= 0 i$0) (< i$0 (len s))) (== (lift (at s i$0)) n)))))
+(lemma m::l0 () (ensures (== (main::mix 0u8 0u8) 0u8)) (proof))
+(lemma m::l1 () (ensures (== (main::mix 0u8 1u8) 3u8)) (proof))
+(lemma m::l2 () (ensures (== (main::mix 0u8 63u8) 65u8)) (proof))
+(lemma m::l3 () (ensures (== (main::mix 0u8 127u8) 129u8)) (proof))
+(lemma m::l4 () (ensures (== (main::mix 0u8 128u8) 128u8)) (proof))
+(lemma m::l5 () (ensures (== (main::mix 0u8 254u8) 2u8)) (proof))
+(lemma m::l6 () (ensures (== (main::mix 0u8 255u8) 1u8)) (proof))
+(lemma m::l7 () (ensures (== (main::mix 1u8 0u8) 3u8)) (proof))
+(lemma m::l8 () (ensures (== (main::mix 1u8 1u8) 5u8)) (proof))
+(lemma m::l9 () (ensures (== (main::mix 1u8 63u8) 191u8)) (proof))
+(lemma m::l10 () (ensures (== (main::mix 1u8 127u8) 127u8)) (proof))
+(lemma m::l11 () (ensures (== (main::mix 1u8 128u8) 131u8)) (proof))
+(lemma m::l12 () (ensures (== (main::mix 1u8 254u8) 1u8)) (proof))
+(lemma m::l13 () (ensures (== (main::mix 1u8 255u8) 255u8)) (proof))
+(lemma m::l14 () (ensures (== (main::mix 63u8 0u8) 189u8)) (proof))
+(lemma m::l15 () (ensures (== (main::mix 63u8 1u8) 191u8)) (proof))
+(lemma m::l16 () (ensures (== (main::mix 63u8 63u8) 59u8)) (proof))
+(lemma m::l17 () (ensures (== (main::mix 63u8 127u8) 251u8)) (proof))
+(lemma m::l18 () (ensures (== (main::mix 63u8 128u8) 61u8)) (proof))
+(lemma m::l19 () (ensures (== (main::mix 63u8 254u8) 121u8)) (proof))
+(lemma m::l20 () (ensures (== (main::mix 63u8 255u8) 123u8)) (proof))
+(lemma m::l21 () (ensures (== (main::mix 127u8 0u8) 125u8)) (proof))
+(lemma m::l22 () (ensures (== (main::mix 127u8 1u8) 127u8)) (proof))
+(lemma m::l23 () (ensures (== (main::mix 127u8 63u8) 251u8)) (proof))
+(lemma m::l24 () (ensures (== (main::mix 127u8 127u8) 123u8)) (proof))
+(lemma m::l25 () (ensures (== (main::mix 127u8 128u8) 253u8)) (proof))
+(lemma m::l26 () (ensures (== (main::mix 127u8 254u8) 249u8)) (proof))
+(lemma m::l27 () (ensures (== (main::mix 127u8 255u8) 251u8)) (proof))
+(lemma m::l28 () (ensures (== (main::mix 128u8 0u8) 128u8)) (proof))
+(lemma m::l29 () (ensures (== (main::mix 128u8 1u8) 131u8)) (proof))
+(lemma m::l30 () (ensures (== (main::mix 128u8 63u8) 193u8)) (proof))
+(lemma m::l31 () (ensures (== (main::mix 128u8 127u8) 1u8)) (proof))
+(lemma m::l32 () (ensures (== (main::mix 128u8 128u8) 128u8)) (proof))
+(lemma m::l33 () (ensures (== (main::mix 128u8 254u8) 2u8)) (proof))
+(lemma m::l34 () (ensures (== (main::mix 128u8 255u8) 1u8)) (proof))
+(lemma m::l35 () (ensures (== (main::mix 254u8 0u8) 250u8)) (proof))
+(lemma m::l36 () (ensures (== (main::mix 254u8 1u8) 253u8)) (proof))
+(lemma m::l37 () (ensures (== (main::mix 254u8 63u8) 121u8)) (proof))
+(lemma m::l38 () (ensures (== (main::mix 254u8 127u8) 249u8)) (proof))
+(lemma m::l39 () (ensures (== (main::mix 254u8 128u8) 250u8)) (proof))
+(lemma m::l40 () (ensures (== (main::mix 254u8 254u8) 246u8)) (proof))
+(lemma m::l41 () (ensures (== (main::mix 254u8 255u8) 249u8)) (proof))
+(lemma m::l42 () (ensures (== (main::mix 255u8 0u8) 253u8)) (proof))
+(lemma m::l43 () (ensures (== (main::mix 255u8 1u8) 255u8)) (proof))
+(lemma m::l44 () (ensures (== (main::mix 255u8 63u8) 123u8)) (proof))
+(lemma m::l45 () (ensures (== (main::mix 255u8 127u8) 251u8)) (proof))
+(lemma m::l46 () (ensures (== (main::mix 255u8 128u8) 253u8)) (proof))
+(lemma m::l47 () (ensures (== (main::mix 255u8 254u8) 249u8)) (proof))
+(lemma m::l48 () (ensures (== (main::mix 255u8 255u8) 251u8)) (proof))
+(lemma m::l49 () (ensures (== (main::shift 0i8) 0i8)) (proof))
+(lemma m::l50 () (ensures (== (main::shift 1i8) 8i8)) (proof))
+(lemma m::l51 () (ensures (== (main::shift 63i8) -1i8)) (proof))
+(lemma m::l52 () (ensures (== (main::shift 127i8) -1i8)) (proof))
+(lemma m::l53 () (ensures (== (main::shift -128i8) -32i8)) (proof))
+(lemma m::l54 () (ensures (== (main::shift -2i8) -1i8)) (proof))
+(lemma m::l55 () (ensures (== (main::shift -1i8) -1i8)) (proof))
+(lemma m::l56 () (ensures (main::has (seq u8 0u8 1u8 63u8 127u8 128u8 254u8 255u8) 0)) (proof))
+(lemma m::l57 () (ensures (main::has (seq u8 0u8 1u8 63u8 127u8 128u8 254u8 255u8) 1)) (proof))
+(lemma m::l58 () (ensures (main::has (seq u8 0u8 1u8 63u8 127u8 128u8 254u8 255u8) 63)) (proof))
+(lemma m::l59 () (ensures (main::has (seq u8 0u8 1u8 63u8 127u8 128u8 254u8 255u8) 127)) (proof))
+(lemma m::l60 () (ensures (main::has (seq u8 0u8 1u8 63u8 127u8 128u8 254u8 255u8) 128)) (proof))
+(lemma m::l61 () (ensures (main::has (seq u8 0u8 1u8 63u8 127u8 128u8 254u8 255u8) 254)) (proof))
+(lemma m::l62 () (ensures (main::has (seq u8 0u8 1u8 63u8 127u8 128u8 254u8 255u8) 255)) (proof))
+(lemma m::l63 () (ensures (main::has (seq u8 127u8 128u8 254u8 255u8) 0)) (proof))
+(lemma m::l64 () (ensures (main::has (seq u8 127u8 128u8 254u8 255u8) 1)) (proof))
+(lemma m::l65 () (ensures (main::has (seq u8 127u8 128u8 254u8 255u8) 63)) (proof))
+(lemma m::l66 () (ensures (main::has (seq u8 127u8 128u8 254u8 255u8) 127)) (proof))
+(lemma m::l67 () (ensures (main::has (seq u8 127u8 128u8 254u8 255u8) 128)) (proof))
+(lemma m::l68 () (ensures (main::has (seq u8 127u8 128u8 254u8 255u8) 254)) (proof))
+(lemma m::l69 () (ensures (main::has (seq u8 127u8 128u8 254u8 255u8) 255)) (proof))
+(lemma m::l70 () (ensures (main::has (empty (Seq u8)) 0)) (proof))
+(lemma m::l71 () (ensures (main::has (empty (Seq u8)) 1)) (proof))
+(lemma m::l72 () (ensures (main::has (empty (Seq u8)) 63)) (proof))
+(lemma m::l73 () (ensures (main::has (empty (Seq u8)) 127)) (proof))
+(lemma m::l74 () (ensures (main::has (empty (Seq u8)) 128)) (proof))
+(lemma m::l75 () (ensures (main::has (empty (Seq u8)) 254)) (proof))
+(lemma m::l76 () (ensures (main::has (empty (Seq u8)) 255)) (proof))
+--
+proves compute m::l0#d.lemma.1
+proves compute m::l1#d.lemma.1
+proves compute m::l2#d.lemma.1
+proves compute m::l3#d.lemma.1
+proves compute m::l4#d.lemma.1
+proves compute m::l5#d.lemma.1
+proves compute m::l6#d.lemma.1
+proves compute m::l7#d.lemma.1
+proves compute m::l8#d.lemma.1
+proves compute m::l9#d.lemma.1
+proves compute m::l10#d.lemma.1
+proves compute m::l11#d.lemma.1
+proves compute m::l12#d.lemma.1
+proves compute m::l13#d.lemma.1
+proves compute m::l14#d.lemma.1
+proves compute m::l15#d.lemma.1
+proves compute m::l16#d.lemma.1
+proves compute m::l17#d.lemma.1
+proves compute m::l18#d.lemma.1
+proves compute m::l19#d.lemma.1
+proves compute m::l20#d.lemma.1
+proves compute m::l21#d.lemma.1
+proves compute m::l22#d.lemma.1
+proves compute m::l23#d.lemma.1
+proves compute m::l24#d.lemma.1
+proves compute m::l25#d.lemma.1
+proves compute m::l26#d.lemma.1
+proves compute m::l27#d.lemma.1
+proves compute m::l28#d.lemma.1
+proves compute m::l29#d.lemma.1
+proves compute m::l30#d.lemma.1
+proves compute m::l31#d.lemma.1
+proves compute m::l32#d.lemma.1
+proves compute m::l33#d.lemma.1
+proves compute m::l34#d.lemma.1
+proves compute m::l35#d.lemma.1
+proves compute m::l36#d.lemma.1
+proves compute m::l37#d.lemma.1
+proves compute m::l38#d.lemma.1
+proves compute m::l39#d.lemma.1
+proves compute m::l40#d.lemma.1
+proves compute m::l41#d.lemma.1
+proves compute m::l42#d.lemma.1
+proves compute m::l43#d.lemma.1
+proves compute m::l44#d.lemma.1
+proves compute m::l45#d.lemma.1
+proves compute m::l46#d.lemma.1
+proves compute m::l47#d.lemma.1
+proves compute m::l48#d.lemma.1
+proves compute m::l49#d.lemma.1
+proves compute m::l50#d.lemma.1
+proves compute m::l51#d.lemma.1
+proves compute m::l52#d.lemma.1
+proves compute m::l53#d.lemma.1
+proves compute m::l54#d.lemma.1
+proves compute m::l55#d.lemma.1
+proves compute m::l56#d.lemma.1
+proves compute m::l57#d.lemma.1
+proves compute m::l58#d.lemma.1
+proves compute m::l59#d.lemma.1
+proves compute m::l60#d.lemma.1
+proves compute m::l61#d.lemma.1
+proves compute m::l62#d.lemma.1
+disproves compute m::l63#d.lemma.1
+disproves compute m::l64#d.lemma.1
+disproves compute m::l65#d.lemma.1
+proves compute m::l66#d.lemma.1
+proves compute m::l67#d.lemma.1
+proves compute m::l68#d.lemma.1
+proves compute m::l69#d.lemma.1
+disproves compute m::l70#d.lemma.1
+disproves compute m::l71#d.lemma.1
+disproves compute m::l72#d.lemma.1
+disproves compute m::l73#d.lemma.1
+disproves compute m::l74#d.lemma.1
+disproves compute m::l75#d.lemma.1
+disproves compute m::l76#d.lemma.1
+
+== changes of a long repeated list
+(package t)
+(lemma m::l0 () (ensures (== (update (update (repeat 7 4294967295) 4294967294 2) 1 11) (update (update (update (repeat 7 4294967295) 1 5) 1 11) 4294967294 2))) (proof))
+(lemma m::l1 () (ensures (== (update (update (repeat 7 4294967295) 4294967294 2) 1 11) (repeat 7 4294967295))) (proof))
+(lemma m::l2 () (ensures (== (len (update (update (repeat 7 4294967295) 4294967294 2) 1 11)) 4294967295)) (proof))
+(lemma m::l3 () (ensures (== (update (update (update (repeat 7 4294967295) 4294967294 2) 1 11) -1 8) (update (update (repeat 7 4294967295) 4294967294 2) 1 11))) (proof))
+(lemma m::l4 () (ensures (== (at (update (update (repeat 7 4294967295) 4294967294 2) 1 11) -1) 0)) (proof))
+(lemma m::l5 () (ensures (== (update (update (update (repeat 7 4294967295) 4294967294 2) 1 11) 4294967295 8) (update (update (repeat 7 4294967295) 4294967294 2) 1 11))) (proof))
+(lemma m::l6 () (ensures (== (at (update (update (repeat 7 4294967295) 4294967294 2) 1 11) 4294967295) 0)) (proof))
+(lemma m::l7 () (ensures (== (sub (update (update (repeat 7 4294967295) 4294967294 2) 1 11) -3 2) (seq int 7 11))) (proof))
+(lemma m::l8 () (ensures (== (sub (update (update (repeat 7 4294967295) 4294967294 2) 1 11) 4294967293 4294967296) (seq int 7 2))) (proof))
+(lemma m::l9 () (ensures (== (sub (update (update (repeat 7 4294967295) 4294967294 2) 1 11) 4294967295 2) (empty (Seq int)))) (proof))
+--
+proves compute m::l0#d.lemma.1
+disproves compute m::l1#d.lemma.1
+proves compute m::l2#d.lemma.1
+proves compute m::l3#d.lemma.1
+proves compute m::l4#d.lemma.1
+proves compute m::l5#d.lemma.1
+proves compute m::l6#d.lemma.1
+proves compute m::l7#d.lemma.1
+proves compute m::l8#d.lemma.1
+proves compute m::l9#d.lemma.1
+
+== too many changes leave the claim open
+(package t)
+(lemma m::l0 () (ensures (== (at (update (update (update (update (update (update (update (update (update (update (update (update (update (update (update (update (update (update (update (update (update (update (update (update (update (update (update (update (update (update (update (update (update (update (update (update (update (update (update (update (update (update (update (update (update (update (update (update (update (update (update (update (update (update (update (update (update (update (update (update (update (update (update (update (repeat 0 65535) 0 1) 1 2) 2 3) 3 4) 4 5) 5 6) 6 7) 7 8) 8 9) 9 10) 10 11) 11 12) 12 13) 13 14) 14 15) 15 16) 16 17) 17 18) 18 19) 19 20) 20 21) 21 22) 22 23) 23 24) 24 25) 25 26) 26 27) 27 28) 28 29) 29 30) 30 31) 31 32) 32 33) 33 34) 34 35) 35 36) 36 37) 37 38) 38 39) 39 40) 40 41) 41 42) 42 43) 43 44) 44 45) 45 46) 46 47) 47 48) 48 49) 49 50) 50 51) 51 52) 52 53) 53 54) 54 55) 55 56) 56 57) 57 58) 58 59) 59 60) 60 61) 61 62) 62 63) 63 64) 63) 64)) (proof))
+(lemma m::l1 () (ensures (== (at (update (update (update (update (update (update (update (update (update (update (update (update (update (update (update (update (update (update (update (update (update (update (update (update (update (update (update (update (update (update (update (update (update (update (update (update (update (update (update (update (update (update (update (update (update (update (update (update (update (update (update (update (update (update (update (update (update (update (update (update (update (update (update (update (update (repeat 0 65535) 0 1) 1 2) 2 3) 3 4) 4 5) 5 6) 6 7) 7 8) 8 9) 9 10) 10 11) 11 12) 12 13) 13 14) 14 15) 15 16) 16 17) 17 18) 18 19) 19 20) 20 21) 21 22) 22 23) 23 24) 24 25) 25 26) 26 27) 27 28) 28 29) 29 30) 30 31) 31 32) 32 33) 33 34) 34 35) 35 36) 36 37) 37 38) 38 39) 39 40) 40 41) 41 42) 42 43) 43 44) 44 45) 45 46) 46 47) 47 48) 48 49) 49 50) 50 51) 51 52) 52 53) 53 54) 54 55) 55 56) 56 57) 57 58) 58 59) 59 60) 60 61) 61 62) 62 63) 63 64) 63 9) 63) 9)) (proof))
+(lemma m::l2 () (ensures (== (at (update (update (update (update (update (update (update (update (update (update (update (update (update (update (update (update (update (update (update (update (update (update (update (update (update (update (update (update (update (update (update (update (update (update (update (update (update (update (update (update (update (update (update (update (update (update (update (update (update (update (update (update (update (update (update (update (update (update (update (update (update (update (update (update (update (update (repeat 0 65535) 0 1) 1 2) 2 3) 3 4) 4 5) 5 6) 6 7) 7 8) 8 9) 9 10) 10 11) 11 12) 12 13) 13 14) 14 15) 15 16) 16 17) 17 18) 18 19) 19 20) 20 21) 21 22) 22 23) 23 24) 24 25) 25 26) 26 27) 27 28) 28 29) 29 30) 30 31) 31 32) 32 33) 33 34) 34 35) 35 36) 36 37) 37 38) 38 39) 39 40) 40 41) 41 42) 42 43) 43 44) 44 45) 45 46) 46 47) 47 48) 48 49) 49 50) 50 51) 51 52) 52 53) 53 54) 54 55) 55 56) 56 57) 57 58) 58 59) 59 60) 60 61) 61 62) 62 63) 63 64) 20 0) 64 1) 63) 64)) (proof))
+(lemma m::l3 () (ensures (== (at (update (update (update (update (update (update (update (update (update (update (update (update (update (update (update (update (update (update (update (update (update (update (update (update (update (update (update (update (update (update (update (update (update (update (update (update (update (update (update (update (update (update (update (update (update (update (update (update (update (update (update (update (update (update (update (update (update (update (update (update (update (update (update (update (update (repeat 0 65535) 0 1) 1 2) 2 3) 3 4) 4 5) 5 6) 6 7) 7 8) 8 9) 9 10) 10 11) 11 12) 12 13) 13 14) 14 15) 15 16) 16 17) 17 18) 18 19) 19 20) 20 21) 21 22) 22 23) 23 24) 24 25) 25 26) 26 27) 27 28) 28 29) 29 30) 30 31) 31 32) 32 33) 33 34) 34 35) 35 36) 36 37) 37 38) 38 39) 39 40) 40 41) 41 42) 42 43) 43 44) 44 45) 45 46) 46 47) 47 48) 48 49) 49 50) 50 51) 51 52) 52 53) 53 54) 54 55) 55 56) 56 57) 57 58) 58 59) 59 60) 60 61) 61 62) 62 63) 63 64) 64 1) 64) 0)) (proof))
+--
+proves compute m::l0#d.lemma.1
+proves compute m::l1#d.lemma.1
+proves compute m::l2#d.lemma.1
+open compute m::l3#d.lemma.1

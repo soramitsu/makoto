@@ -1,0 +1,81 @@
+// Standalone row predictions over one packed postorder tree. A gate
+// sees the original signed payload, never the clipped hidden state.
+use std::bytes::append;
+use std::bytes::append_decimal;
+
+fn branch(out: &mut Vec<u8>, rule: &[u64], upper: bool) -> bool uses alloc {
+    if !append(&mut out,b"if (input[start + ") || !append_decimal(&mut out,rule[0])
+        || !append(&mut out,b"usize] as% i64)") { return false; }
+    if upper {
+        if !append(&mut out,b" >= ") { return false; }
+    } else if !append(&mut out,b" < ") { return false; }
+    length_record::integer(&mut out,rule[1] as% i64) && append(&mut out,b"i64 {\n")
+}
+
+// The fixed layout needs exactly one row per node. Check the byte size
+// before computing the reservation in destination elements.
+fn reserve(out: &mut Vec<u8>, net: &[u64], array: bool, fallible: bool) -> bool uses alloc {
+    let slots = if array { 1u64 } else { net[143] };
+    append(&mut out,b"let count = input.len() / ") && append_decimal(&mut out,net[140]+net[141])
+        && append(&mut out,b"usize;\nif count > (usize::MAX / 2) / ")
+        && append_decimal(&mut out,net[143]) && append(&mut out,b"usize")
+        && blocks::failure(&mut out,fallible)
+        && append(&mut out,b"let size = count * ") && append_decimal(&mut out,slots)
+        && append(&mut out,b"usize;\nif !vec_try_reserve(&mut out, size)")
+        && blocks::failure(&mut out,fallible)
+}
+
+fn emit(out: &mut Vec<u8>, net: &[u64], rule: &[u64], array: bool, fallible: bool,
+        below: usize, above: usize) -> bool uses alloc {
+    let width = net[143] as usize;
+    if below == 0 && above == 0 { return true; }
+    let filter = below == 0 || above == 0;
+    if filter && !branch(&mut out,&rule,below == 0) { return false; }
+    if !fold_math::outputs(&mut out,&net) { return false; }
+    if filter {
+        return materialize::copies(&mut out,width,array,fallible,false,below+above,b"x")
+            && append(&mut out,b"}\n");
+    }
+    if below == above {
+        return materialize::copies(&mut out,width,array,fallible,rule.len() == 0,below,b"x");
+    }
+    branch(&mut out,&rule,false)
+        && materialize::copies(&mut out,width,array,fallible,false,below,b"x")
+        && append(&mut out,b"} else {\n")
+        && materialize::copies(&mut out,width,array,fallible,false,above,b"x")
+        && append(&mut out,b"}\n")
+}
+
+fn generate(label: &[u8], net: &[u64], rule: &[u64], array: bool, fallible: bool, optimize: bool)
+        -> Option<Vec<u8>> uses alloc {
+    let needed = fold_plan::live(&net)?;
+    let fields = net[140] as usize;
+    let links = net[141] as usize;
+    let fixed = rule.len() == 0;
+    if !fixed && !gate::valid(&rule,fields) { return None; }
+    // A cut outside the accepted input domain is a constant decision.
+    let below = if fixed { 1usize } else { gate::count(&rule,-2147483648i64) };
+    let above = if fixed { 1usize } else { gate::count(&rule,4294967295i64) };
+    let mut live = (1usize << (net[142] as u32))-1;
+    if optimize {
+        live = if below+above == 0 { 0usize } else { needed };
+    }
+    let mut out: Vec<u8> = vec_new();
+    if !fold_writer::header(&mut out,&label,&net,array,fallible)
+        || !materialize::storage(&mut out,net[143] as usize,array)
+        || (fixed && !reserve(&mut out,&net,array,fallible))
+        || !postorder::begin(&mut out,fields,links,fallible,&net,live,fixed)
+        || !emit(&mut out,&net,&rule,array,fallible,below,above)
+        || !postorder::end(&mut out,links,fallible,live)
+        || (fixed && (!append(&mut out,b"if out.len() != size") || !blocks::failure(&mut out,fallible)))
+        || !materialize::finish(&mut out,fallible) { return None; }
+    Some(out)
+}
+
+// The ordinary forest network has 144 words. tree::fit prefixes that
+// network with the four words of its learned emission rule.
+pub fn write(label: &[u8], model: &[u64], array: bool, fallible: bool, optimize: bool)
+        -> Option<Vec<u8>> uses alloc {
+    let start = if model.len() == 148 { 4usize } else { 0usize };
+    generate(&label,&model[start..model.len()],&model[0..start],array,fallible,optimize)
+}

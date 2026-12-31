@@ -1,0 +1,133 @@
+// What one run measured. A tool or library file is measured at most once,
+// so a command that compared an approved plan builds with exactly what that
+// plan bound. After approval nothing more is measured.
+//
+// On macOS a checked build links the installed OpenSSL and a release links
+// the static provider. These are two measurements, and neither is ever used
+// for the other. On Linux both kinds of build share one.
+//
+// Interface
+//   recipe(k, list)                  the plain recipe, or NONE
+//   libraries(k, release, needs...)  the host runtime for exactly `needs`
+//   planned(k, services, needs...)   a recipe with its runtime, in its own Doc
+//   seal(k, release, needs)          allow only what an approved plan binds
+use cert_value::Doc;
+use cert_value::NONE;
+use cert_value::find;
+use diag::Diagnostics;
+use rc_base::fail;
+use src_object::Object;
+
+// Tools or libraries that cannot be measured are no verdict on a program.
+pub const UNAVAILABLE: [u8; 5] = b"K0102";
+pub const NOT_APPROVED: [u8; 5] = b"K0007";
+
+pub struct Kept {
+    pub d: Doc,
+    pub base: usize,
+    // Host runtime measurements of checked builds and of releases.
+    pub checked: usize, pub release: usize,
+    pub sealed: bool
+}
+
+pub fn kept() -> Kept uses alloc {
+    let mut d = cert_value::new();
+    let checked = rc_host::empty(&mut d);
+    let release = rc_host::empty(&mut d);
+    Kept { d: d, base: NONE, checked: checked, release: release, sealed: false }
+}
+
+fn apart() -> bool uses env { rc_target::native() == rc_target::MACOS_ARM64 }
+
+fn table(k: &Kept, release: bool) -> usize uses env { if release && apart() { k.release } else { k.checked } }
+
+fn set(k: &mut Kept, release: bool, h: usize) uses env { if release && apart() { k.release = h; } else { k.checked = h; } }
+
+// A failed measurement is not kept.
+pub fn recipe(k: &mut Kept, carried: &Object, list: &mut Diagnostics) -> usize uses alloc,env,fs,time {
+    if k.base != NONE { return k.base; }
+    let target = rc_target::native();
+    if target == rc_target::UNKNOWN {
+        fail(&mut list,&UNAVAILABLE,b"this host has no native release recipe");
+        return NONE;
+    }
+    let mut why = diag::diagnostics();
+    let r = rc_native::measure(&mut k.d,&carried,&mut why);
+    if r == NONE {
+        let id = rc_target::recipe(rc_target::PLAIN);
+        let words = cert_text::fill(b"cannot load the native tool environment for recipe {}",&id,b"",b"");
+        fail(&mut list,&UNAVAILABLE,&words);
+        diag::extend(&mut list,&why);
+        return NONE;
+    }
+    k.base = r;
+    r
+}
+
+fn unapproved(list: &mut Diagnostics) -> usize uses alloc {
+    fail(&mut list,&NOT_APPROVED,b"the checked native build needs a host library or a header of the host runtime that the approved plan did not bind; nothing was linked");
+    NONE
+}
+
+// Measure the static provider when it can serve `needs`.
+fn provide(k: &mut Kept, release: bool, needs: u64, carried: &Object, list: &mut Diagnostics) -> bool uses alloc,env,fs {
+    if k.sealed || !rc_host::within_provider(needs) { return true; }
+    let h = table(&k,release);
+    if rc_host::covers(rc_host::needs(&k.d,h),needs) { return true; }
+    rc_provider::measure(&mut k.d,h,&carried,&mut list)
+}
+
+// Exactly what `needs` requires, so that the identity of one root does not
+// depend on the roots planned before it. NONE with the reasons in `list`.
+pub fn libraries(k: &mut Kept, release: bool, needs: u64, carried: &Object, list: &mut Diagnostics) -> usize uses alloc,env,fs,time {
+    let target = rc_target::native();
+    let mut why = diag::diagnostics();
+    if release || rc_target::is_linux(target) {
+        if !provide(&mut k,release,needs,&carried,&mut list) { return NONE; }
+    }
+    let h = table(&k,release);
+    let mut part = rc_host::restricted(&mut k.d,h,needs,target);
+    if part != NONE && rc_host::binds_runtime(&k.d,part,target) { return part; }
+    if k.sealed { return unapproved(&mut list); }
+    let mut good = rc_host::extend(&mut k.d,h,needs,&mut why);
+    if good {
+        let r = recipe(&mut k,&carried,&mut why);
+        good = r != NONE && rc_native::inventory(&mut k.d,r,h,needs,&carried,&mut why);
+    }
+    if good { return rc_host::restricted(&mut k.d,h,needs,target); }
+    fail(&mut list,&UNAVAILABLE,b"a host library or the host runtime of the checked native build cannot be measured on this host");
+    diag::note(&mut list,b"this is an infrastructure condition, not a verdict on the program");
+    diag::extend(&mut list,&why);
+    NONE
+}
+
+pub struct Planned { pub good: bool, pub d: Doc, pub r: usize, pub h: usize }
+
+// The recipe of a planned build. `services` adds the host runtime of a
+// release to its identity. A checked build gets its runtime beside it.
+pub fn planned(k: &mut Kept, services: bool, release: bool, needs: u64, carried: &Object, list: &mut Diagnostics) -> Planned uses alloc,env,fs,time {
+    let mut d = cert_value::new();
+    let base = recipe(&mut k,&carried,&mut list);
+    if base == NONE { return Planned { good: false, d: d, r: NONE, h: NONE }; }
+    let r = cert_value::graft(&mut d,&k.d,base);
+    if needs == 0 || (release && !services) { return Planned { good: true, d: d, r: r, h: NONE }; }
+    let part = libraries(&mut k,release,needs,&carried,&mut list);
+    if part == NONE { return Planned { good: false, d: d, r: r, h: NONE }; }
+    let h = cert_value::graft(&mut d,&k.d,part);
+    let mut good = true;
+    if services { good = rc_native::attach(&mut d,r,h,&carried,&mut list); }
+    Planned { good: good, d: d, r: r, h: h }
+}
+
+// The builds that follow use only what the approved record binds: `bound`
+// is 0 for a record without host inputs. The other kind of build gets
+// nothing.
+pub fn seal(k: &mut Kept, release: bool, bound: u64) uses alloc,env {
+    let target = rc_target::native();
+    let h = table(&k,release);
+    let mut part = rc_host::restricted(&mut k.d,h,bound,target);
+    if part == NONE { part = rc_host::empty(&mut k.d); }
+    set(&mut k,release,part);
+    if apart() { let none = rc_host::empty(&mut k.d); set(&mut k,!release,none); }
+    k.sealed = true;
+}

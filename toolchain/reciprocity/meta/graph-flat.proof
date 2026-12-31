@@ -1,0 +1,341 @@
+; In flat storage the word offset of (i,j) is i * w + j. Give its
+; Peano recurrence, including the coincidence of one row's end and
+; the next row's start. No injectivity of this function is assumed.
+(type JfAddr (-> BiI BiI BiI))
+(def JfCols (-> JfAddr Prop)
+  (fn at JfAddr (Pi i BiI j BiI (BiEq (at i (BiS j)) (BiS (at i j))))))
+(def JfRows (-> JfAddr BiI Prop)
+  (fn at JfAddr w BiI (Pi i BiI (BiEq (at i w) (at (BiS i) BiZ)))))
+(def JfStride (-> JfAddr BiI Prop)
+  (fn at JfAddr w BiI (Pi p Prop (-> (-> (BiNat w) (BiEq BiZ (at BiZ BiZ))
+      (JfCols at) (JfRows at w) p) p))))
+(thm JfWithin
+  (Pi at JfAddr i BiI a BiI b BiI
+    (-> (JfCols at) (BiLe a b) (BiLe (at i a) (at i b))))
+  (fn at JfAddr i BiI a BiI b BiI col (JfCols at) le (BiLe a b)
+    (le (fn j BiI (BiLe (at i a) (at i j))) (BiSelf (at i a))
+      (fn j BiI h (BiLe (at i a) (at i j))
+        (BiSym (at i (BiS j)) (BiS (at i j)) (col i j) (BiLe (at i a))
+          (BiNext (at i a) (at i j) h))))))
+(thm JfColumn
+  (Pi at JfAddr i BiI a BiI b BiI
+    (-> (JfCols at) (BiLt a b) (BiLt (at i a) (at i b))))
+  (fn at JfAddr i BiI a BiI b BiI col (JfCols at) lt (BiLt a b)
+    (col i a (fn t BiI (BiLe t (at i b))) (JfWithin at i (BiS a) b col lt))))
+(thm JfBases
+  (Pi at JfAddr w BiI i BiI n BiI
+    (-> (JfStride at w) (BiLe i n) (BiLe (at i BiZ) (at n BiZ))))
+  (fn at JfAddr w BiI i BiI n BiI stride (JfStride at w) le (BiLe i n)
+    (stride (BiLe (at i BiZ) (at n BiZ))
+      (fn nw (BiNat w) init (BiEq BiZ (at BiZ BiZ)) col (JfCols at) row (JfRows at w)
+        (le (fn m BiI (BiLe (at i BiZ) (at m BiZ))) (BiSelf (at i BiZ))
+          (fn m BiI prev (BiLe (at i BiZ) (at m BiZ))
+            (row m (BiLe (at i BiZ))
+              (BiTrans (at i BiZ) (at m BiZ) (at m w) prev (JfWithin at m BiZ w col nw)))))))))
+(thm JfNat
+  (Pi at JfAddr w BiI n BiI i BiI
+    (-> (JfStride at w) (BiNat n) (BiNat i) (BiNat (at n i))))
+  (fn at JfAddr w BiI n BiI i BiI stride (JfStride at w) nn (BiNat n) ni (BiNat i)
+    (stride (BiNat (at n i))
+      (fn nw (BiNat w) init (BiEq BiZ (at BiZ BiZ)) col (JfCols at) row (JfRows at w)
+        (BiTrans BiZ (at n BiZ) (at n i)
+          (BiTrans BiZ (at BiZ BiZ) (at n BiZ)
+            (init BiNat (BiSelf BiZ)) (JfBases at w BiZ n stride nn))
+          (JfWithin at n BiZ i col ni))))))
+(thm JfEarlier
+  (Pi at JfAddr w BiI m BiI j BiI n BiI i BiI
+    (-> (JfStride at w) (BiLt m n) (BiLt j w) (BiNat i) (BiLt (at m j) (at n i))))
+  (fn at JfAddr w BiI m BiI j BiI n BiI i BiI stride (JfStride at w)
+      lt (BiLt m n) small (BiLt j w) ni (BiNat i)
+    (stride (BiLt (at m j) (at n i))
+      (fn nw (BiNat w) init (BiEq BiZ (at BiZ BiZ)) col (JfCols at) row (JfRows at w)
+        (BiTrans (BiS (at m j)) (at (BiS m) BiZ) (at n i)
+          (row m (BiLt (at m j)) (JfColumn at m j w col small))
+          (BiTrans (at (BiS m) BiZ) (at n BiZ) (at n i)
+            (JfBases at w (BiS m) n stride lt) (JfWithin at n BiZ i col ni)))))))
+
+; Trichotomy only for indices reached by iteration from zero.
+(def JfOrder (-> BiI BiI Prop)
+  (fn i BiI j BiI (Or (BiLe i j) (BiLt j i))))
+(thm JfCases
+  (Pi i BiI j BiI (-> (BiNat i) (BiNat j)
+    (Pi p Prop (-> (-> (BiEq i j) p) (-> (BiLt i j) p) (-> (BiLt j i) p) p))))
+  (fn i BiI j BiI ni (BiNat i) nj (BiNat j) p Prop same (-> (BiEq i j) p)
+      small (-> (BiLt i j) p) large (-> (BiLt j i) p)
+    (ni (fn k BiI (JfOrder k j))
+      (inl (BiNat j) (BiLt j BiZ) nj)
+      (fn k BiI prev (JfOrder k j)
+        (let L (BiLe (BiS k) j) (let R (BiLt j (BiS k))
+          (prev (Or L R)
+            (fn le (BiLe k j)
+              (MtSplit k j le (Or L R)
+                (fn eq (BiEq k j) (inr L R (BiUp j k (BiSym k j eq (BiLe j) (BiSelf j)))))
+                (inl L R)))
+            (fn gt (BiLt j k) (inr L R (BiNext (BiS j) k gt)))))))
+      p (fn le (BiLe i j) (MtSplit i j le p same small)) large)))
+(thm JfSeparate
+  (-> BiInj BiSep (Pi at JfAddr w BiI m BiI j BiI n BiI i BiI
+    (-> (JfStride at w) (BiNat m) (BiNat j) (BiLt j w)
+        (BiNat n) (BiNat i) (BiLt i w) (JwApart m n j i) (BiNe (at m j) (at n i)))))
+  (fn inj BiInj sep BiSep at JfAddr w BiI m BiI j BiI n BiI i BiI
+      stride (JfStride at w) nm (BiNat m) nj (BiNat j) sj (BiLt j w)
+      nn (BiNat n) ni (BiNat i) si (BiLt i w) apart (JwApart m n j i) eq (BiEq (at m j) (at n i))
+    (let u (at m j) (let v (at n i)
+    (let low (fn h (BiLt u v) (BiDifferent inj sep u v (JfNat at w n i stride nn ni) h eq))
+    (let high (fn h (BiLt v u) (BiDifferent inj sep v u (JfNat at w m j stride nm nj) h (BiSym u v eq)))
+      (JfCases m n nm nn False
+        (fn rows (BiEq m n)
+          (stride False (fn nw (BiNat w) init (BiEq BiZ (at BiZ BiZ)) col (JfCols at) row (JfRows at w)
+            (JfCases j i nj ni False
+              (fn cols (BiEq j i) (apart False (fn d (BiNe m n) (d rows)) (fn d (BiNe j i) (d cols))))
+              (fn lt (BiLt j i)
+                (low (rows (fn t BiI (BiLt u (at t i))) (JfColumn at m j i col lt))))
+              (fn gt (BiLt i j)
+                (high (rows (fn t BiI (BiLt (at t i) u)) (JfColumn at m i j col gt))))))))
+        (fn lt (BiLt m n) (low (JfEarlier at w m j n i stride lt sj ni)))
+        (fn gt (BiLt n m) (high (JfEarlier at w n i m j stride gt si nj))))))))))
+
+; Outside valid (row,offset) pairs the total row view has virtual zero
+; slots. The flat vector is totalized too, so a push affects one slot,
+; including when the vector implementation reallocates physical storage.
+(def JfValid (-> BiI BiI BiI Prop)
+  (fn w BiI m BiI j BiI (Pi p Prop (-> (-> (BiNat m) (BiNat j) (BiLt j w) p) p))))
+(def JfView (-> JfAddr BiI JwMem RwAddr Prop)
+  (fn at JfAddr w BiI A JwMem F RwAddr (Pi m BiI j BiI
+    (And (-> (JfValid w m j) (McWordEq (A m j) (F (at m j))))
+         (Or (JfValid w m j) (McWordEq (A m j) McZero))))))
+(def JfPush (-> RwAddr BiI MsWord RwAddr Prop)
+  (fn F RwAddr pos BiI x MsWord G RwAddr
+    (And (McWordEq (G pos) x)
+      (Pi u BiI (-> (BiNe u pos) (McWordEq (F u) (G u)))))))
+(thm JfGet
+  (Pi at JfAddr w BiI A JwMem F RwAddr m BiI j BiI
+    (-> (JfView at w A F) (JfValid w m j) (McWordEq (A m j) (F (at m j)))))
+  (fn at JfAddr w BiI A JwMem F RwAddr m BiI j BiI view (JfView at w A F)
+    (left (-> (JfValid w m j) (McWordEq (A m j) (F (at m j))))
+          (Or (JfValid w m j) (McWordEq (A m j) McZero)) (view m j))))
+(thm JfMask
+  (Pi at JfAddr w BiI A JwMem F RwAddr m BiI j BiI
+    (-> (JfView at w A F) (Or (JfValid w m j) (McWordEq (A m j) McZero))))
+  (fn at JfAddr w BiI A JwMem F RwAddr m BiI j BiI view (JfView at w A F)
+    (right (-> (JfValid w m j) (McWordEq (A m j) (F (at m j))))
+           (Or (JfValid w m j) (McWordEq (A m j) McZero)) (view m j))))
+(thm JfFrame
+  (Pi at JfAddr w BiI A JwMem B JwMem F RwAddr G RwAddr m BiI j BiI
+    (-> (JfView at w A F) (JfView at w B G)
+        (-> (JfValid w m j) (McWordEq (F (at m j)) (G (at m j))))
+        (McWordEq (A m j) (B m j))))
+  (fn at JfAddr w BiI A JwMem B JwMem F RwAddr G RwAddr m BiI j BiI
+      src (JfView at w A F) dst (JfView at w B G)
+      fixed (-> (JfValid w m j) (McWordEq (F (at m j)) (G (at m j))))
+    (let a (A m j) (let b (B m j) (let u (at m j)
+    (let active (fn valid (JfValid w m j)
+      (RwTrans a (F u) b (JfGet at w A F m j src valid)
+        (RwTrans (F u) (G u) b (fixed valid)
+          (McBack b (G u) (JfGet at w B G m j dst valid)))))
+      (JfMask at w A F m j src (McWordEq a b) active
+        (fn z (McWordEq a McZero)
+          (JfMask at w B G m j dst (McWordEq a b) active
+            (fn q (McWordEq b McZero) (RwTrans a McZero b z (McBack b McZero q))))))))))))
+(thm JfWrite
+  (-> BiInj BiSep (Pi at JfAddr w BiI A JwMem F RwAddr n BiI i BiI x MsWord B JwMem G RwAddr
+    (-> (JfStride at w) (JfValid w n i) (JfView at w A F) (JfView at w B G)
+        (JfPush F (at n i) x G) (JwWrite A n i x B))))
+  (fn inj BiInj sep BiSep at JfAddr w BiI A JwMem F RwAddr n BiI i BiI x MsWord B JwMem G RwAddr
+      stride (JfStride at w) valid (JfValid w n i)
+      src (JfView at w A F) dst (JfView at w B G) push (JfPush F (at n i) x G)
+    (let pos (at n i) (let goal (JwWrite A n i x B)
+      (push goal (fn hit (McWordEq (G pos) x)
+          prev (Pi u BiI (-> (BiNe u pos) (McWordEq (F u) (G u))))
+        (pair (McWordEq (B n i) x) (Pi m BiI j BiI (-> (JwApart m n j i) (McWordEq (A m j) (B m j))))
+          (RwTrans (B n i) (G pos) x (JfGet at w B G n i dst valid) hit)
+          (fn m BiI j BiI apart (JwApart m n j i)
+            (JfFrame at w A B F G m j src dst
+              (fn older (JfValid w m j)
+                (let u (at m j)
+                  (prev u (older (BiNe u pos)
+                    (fn nm (BiNat m) nj (BiNat j) sj (BiLt j w)
+                      (valid (BiNe u pos)
+                        (fn nn (BiNat n) ni (BiNat i) si (BiLt i w)
+                          (JfSeparate inj sep at w m j n i stride nm nj sj nn ni si apart)))))))))))))))))
+
+; A flat run increments the vector length by one at each word.
+; Intermediate views only relate flat slots to row selectors, without
+; assuming preservation, field values or a computed row/offset pair.
+(type JfRun (-> JfAddr BiI BiI RwAddr JwMem RwAddr Prop))
+(def JfDone (-> MsWord JfRun)
+  (fn x MsWord at JfAddr w BiI pos BiI F RwAddr B JwMem G RwAddr
+    (And (JfPush F pos x G) (JfView at w B G))))
+(def JfAdd (-> MsWord JfRun JfRun)
+  (fn x MsWord R JfRun at JfAddr w BiI pos BiI F RwAddr B JwMem G RwAddr
+    (Pi p Prop (-> (Pi C JwMem H RwAddr
+      (-> (JfPush F pos x H) (JfView at w C H) (R at w (BiS pos) H B G) p)) p))))
+(def JfSpec (-> JfRun JwSeq PdUnary Prop)
+  (fn R JfRun S JwSeq end PdUnary
+    (Pi at JfAddr w BiI n BiI i BiI A JwMem F RwAddr B JwMem G RwAddr
+      (-> (JfStride at w) (BiNat n) (BiNat i) (BiEq (end i) w)
+          (JfView at w A F) (R at w (at n i) F B G)
+          (And (BiLt i w) (S n i A B))))))
+(thm JfOffset
+  (Pi w BiI n BiI i BiI (-> (BiNat n) (BiNat i) (BiLt i w) (JfValid w n i)))
+  (fn w BiI n BiI i BiI nn (BiNat n) ni (BiNat i) small (BiLt i w)
+      p Prop use (-> (BiNat n) (BiNat i) (BiLt i w) p) (use nn ni small)))
+(thm JfDoneOk
+  (-> BiInj BiSep (Pi x MsWord (JfSpec (JfDone x) (JwEnd x) BiS)))
+  (fn inj BiInj sep BiSep x MsWord at JfAddr w BiI n BiI i BiI A JwMem F RwAddr B JwMem G RwAddr
+      stride (JfStride at w) nn (BiNat n) ni (BiNat i) end (BiEq (BiS i) w)
+      src (JfView at w A F) last (JfDone x at w (at n i) F B G)
+    (let small (end (BiLt i) (BiSelf (BiS i)))
+      (last (And (BiLt i w) (JwEnd x n i A B))
+        (fn put (JfPush F (at n i) x G) dst (JfView at w B G)
+          (pair (BiLt i w) (JwEnd x n i A B) small
+            (JfWrite inj sep at w A F n i x B G stride (JfOffset w n i nn ni small) src dst put)))))))
+(def JfLonger (-> PdUnary PdUnary) (fn end PdUnary i BiI (end (BiS i))))
+(thm JfAddOk
+  (-> BiInj BiSep (Pi x MsWord R JfRun S JwSeq end PdUnary
+    (-> (JfSpec R S end) (JfSpec (JfAdd x R) (JwPut x S) (JfLonger end)))))
+  (fn inj BiInj sep BiSep x MsWord R JfRun S JwSeq end PdUnary ih (JfSpec R S end)
+      at JfAddr w BiI n BiI i BiI A JwMem F RwAddr B JwMem G RwAddr
+      stride (JfStride at w) nn (BiNat n) ni (BiNat i) len (BiEq (end (BiS i)) w)
+      src (JfView at w A F) run (JfAdd x R at w (at n i) F B G)
+    (let goal (And (BiLt i w) (JwPut x S n i A B))
+      (run goal (fn C JwMem H RwAddr push (JfPush F (at n i) x H)
+          mid (JfView at w C H) rest (R at w (BiS (at n i)) H B G)
+        (stride goal (fn nw (BiNat w) init (BiEq BiZ (at BiZ BiZ)) col (JfCols at) row (JfRows at w)
+          (ih at w n (BiS i) C H B G stride nn (BiNext BiZ i ni) len mid
+            (BiSym (at n (BiS i)) (BiS (at n i)) (col n i) (fn p BiI (R at w p H B G)) rest)
+            goal (fn next (BiLt (BiS i) w) tail (S n (BiS i) C B)
+              (let small (BlBefore (BiS i) w next)
+                (pair (BiLt i w) (JwPut x S n i A B) small
+                  (fn p Prop use (Pi Y JwMem (-> (JwWrite A n i x Y) (S n (BiS i) Y B) p))
+                    (use C (JfWrite inj sep at w A F n i x C H stride
+                             (JfOffset w n i nn ni small) src mid push) tail)))))))))))))
+(def JfAdd5 (-> MsWord MsWord MsWord MsWord MsWord JfRun JfRun)
+  (fn a MsWord b MsWord c MsWord d MsWord e MsWord R JfRun
+    (JfAdd a (JfAdd b (JfAdd c (JfAdd d (JfAdd e R)))))))
+(def JfNext5 (-> PdUnary PdUnary)
+  (fn end PdUnary i BiI (end (BiS (BiS (BiS (BiS (BiS i))))))))
+(thm JfFive
+  (-> BiInj BiSep (Pi a MsWord b MsWord c MsWord d MsWord e MsWord R JfRun S JwSeq end PdUnary
+    (-> (JfSpec R S end) (JfSpec (JfAdd5 a b c d e R) (JwPut5 a b c d e S) (JfNext5 end)))))
+  (fn inj BiInj sep BiSep a MsWord b MsWord c MsWord d MsWord e MsWord R JfRun S JwSeq end PdUnary
+      plan (JfSpec R S end)
+    (let add (JfAddOk inj sep)
+    (let Re (JfAdd e R) (let Se (JwPut e S) (let ne (JfLonger end)
+    (let Rd (JfAdd d Re) (let Sd (JwPut d Se) (let nd (JfLonger ne)
+    (let Rc (JfAdd c Rd) (let Sc (JwPut c Sd) (let nc (JfLonger nd)
+    (let Rb (JfAdd b Rc) (let Sb (JwPut b Sc) (let nb (JfLonger nc)
+      (add a Rb Sb nb (add b Rc Sc nc (add c Rd Sd nd
+        (add d Re Se ne (add e R S end plan))))))))))))))))))))
+(def JfPad (-> JfRun JfRun)
+  (fn R JfRun (JfAdd5 McZero McZero McZero McZero McZero (JfAdd McZero R))))
+(def JfNext6 (-> PdUnary PdUnary) (fn end PdUnary (JfNext5 (JfLonger end))))
+(thm JfPadOk
+  (-> BiInj BiSep (Pi R JfRun S JwSeq end PdUnary
+    (-> (JfSpec R S end) (JfSpec (JfPad R) (JwPad S) (JfNext6 end)))))
+  (fn inj BiInj sep BiSep R JfRun S JwSeq end PdUnary plan (JfSpec R S end)
+    (JfFive inj sep McZero McZero McZero McZero McZero (JfAdd McZero R) (JwPut McZero S) (JfLonger end)
+      (JfAddOk inj sep McZero R S end plan))))
+(def JfBlank JfRun (JfPad (JfPad (JfPad (JfDone McZero)))))
+(def JfNext19 PdUnary (JfNext6 (JfNext6 (JfNext6 BiS))))
+(thm JfBlankOk
+  (-> BiInj BiSep (JfSpec JfBlank JwBlank JfNext19))
+  (fn inj BiInj sep BiSep
+    (let pad (JfPadOk inj sep) (let R (JfDone McZero) (let S (JwEnd McZero)
+      (pad (JfPad (JfPad R)) (JwPad (JwPad S)) (JfNext6 (JfNext6 BiS))
+        (pad (JfPad R) (JwPad S) (JfNext6 BiS) (pad R S BiS (JfDoneOk inj sep McZero)))))))))
+
+; The flat length at each row boundary agrees with adding the number
+; of pushed words to the previous length. Check all reflected strides
+; against independent numeral constants before instantiating the runs.
+(thm JfDistance
+  (Pi at JfAddr n BiI j BiI
+    (-> (JfCols at) (BiNat j) (PdPlus (at n BiZ) j (at n j))))
+  (fn at JfAddr n BiI j BiI col (JfCols at) nat (BiNat j)
+    (let base (at n BiZ)
+      (nat (fn i BiI (PdPlus base i (at n i))) (PdBase BiS base)
+        (fn i BiI prev (PdPlus base i (at n i))
+          (BiSym (at n (BiS i)) (BiS (at n i)) (col n i) (PdPlus base (BiS i))
+            (PdNext BiS base i (at n i) prev)))))))
+(thm JfAdvance
+  (Pi at JfAddr w BiI n BiI
+    (-> (JfStride at w) (PdPlus (at n BiZ) w (at (BiS n) BiZ))))
+  (fn at JfAddr w BiI n BiI stride (JfStride at w)
+    (stride (PdPlus (at n BiZ) w (at (BiS n) BiZ))
+      (fn nw (BiNat w) init (BiEq BiZ (at BiZ BiZ)) col (JfCols at) row (JfRows at w)
+        (row n (PdPlus (at n BiZ) w) (JfDistance at n w col nw))))))
+(def Jf25 BiI (BnTen (BnTen Pk5)))
+(thm JfWidths
+  (Pi p Prop (-> (-> (BiEq JwNameWidth Pk6) (BiEq JwReadNameWidth Pk6)
+    (BiEq JwReserveNameWidth Pk6) (BiEq JwPushNameWidth Pk6)
+    (BiEq JwDeclWidth Jf25) (BiEq JwReadDeclWidth Jf25)
+    (BiEq JwReserveDeclWidth Jf25) (BiEq JwPushDeclWidth Jf25) p) p))
+  (fn p Prop use (-> (BiEq JwNameWidth Pk6) (BiEq JwReadNameWidth Pk6)
+      (BiEq JwReserveNameWidth Pk6) (BiEq JwPushNameWidth Pk6)
+      (BiEq JwDeclWidth Jf25) (BiEq JwReadDeclWidth Jf25)
+      (BiEq JwReserveDeclWidth Jf25) (BiEq JwPushDeclWidth Jf25) p)
+    (let name (BiRefl Pk6) (let decl (BiRefl Jf25)
+      (use name name name name decl decl decl decl)))))
+(def JfRecord (-> JfAddr BiI BiI JwMem JwMem JfRun Prop)
+  (fn at JfAddr w BiI n BiI A JwMem B JwMem R JfRun
+    (Pi p Prop (-> (Pi F RwAddr G RwAddr
+      (-> (JfView at w A F) (R at w (at n BiZ) F B G) p)) p))))
+(thm JfProject
+  (Pi at JfAddr w BiI n BiI A JwMem B JwMem R JfRun S JwSeq end PdUnary
+    (-> (JfStride at w) (BiNat n) (JfSpec R S end) (BiEq (end BiZ) w)
+        (JfRecord at w n A B R) (S n BiZ A B)))
+  (fn at JfAddr w BiI n BiI A JwMem B JwMem R JfRun S JwSeq end PdUnary
+      stride (JfStride at w) nn (BiNat n) plan (JfSpec R S end) size (BiEq (end BiZ) w)
+      run (JfRecord at w n A B R)
+    (let done (S n BiZ A B)
+      (run done (fn F RwAddr G RwAddr src (JfView at w A F) pushes (R at w (at n BiZ) F B G)
+        (right (BiLt BiZ w) done (plan at w n BiZ A F B G stride nn (BiSelf BiZ) size src pushes)))))))
+(def JfName (-> RwAddr BiI MsWord MsWord JfRun)
+  (fn word RwAddr r BiI start MsWord len MsWord
+    (JfAdd5 McZero start len (word r) McZero (JfDone McZero))))
+(def JfDecl (-> RwAddr BiI BiI MsWord MsWord JfRun)
+  (fn word RwAddr n BiI k BiI a MsWord x MsWord
+    (JfAdd5 (word k) (word n) McZero McZero a (JfAdd x JfBlank))))
+(def JfAppend (-> JfAddr JfAddr RwAddr JwMem BiI JwMem BiI BiI MsWord MsWord JwMem JwMem Prop)
+  (fn u JfAddr v JfAddr word RwAddr A JwMem n BiI D JwMem r BiI k BiI a MsWord x MsWord B JwMem E JwMem
+    (Pi p Prop (-> (Pi start MsWord len MsWord
+      (-> (JfRecord u JwReadNameWidth n A B (JfName word r start len))
+          (JfRecord v JwReadDeclWidth r D E (JfDecl word n k a x)) p)) p))))
+(thm JfRefine
+  (-> BiInj BiSep (Pi u JfAddr v JfAddr word RwAddr A JwMem n BiI D JwMem r BiI k BiI
+      a MsWord x MsWord B JwMem E JwMem
+    (-> (JfStride u JwNameWidth) (JfStride v JwDeclWidth) (BiNat n) (BiNat r)
+        (JfAppend u v word A n D r k a x B E) (JwAppend word A n D r k a x B E))))
+  (fn inj BiInj sep BiSep u JfAddr v JfAddr word RwAddr A JwMem n BiI D JwMem r BiI k BiI
+      a MsWord x MsWord B JwMem E JwMem
+      names (JfStride u JwNameWidth) decls (JfStride v JwDeclWidth) nn (BiNat n) nr (BiNat r)
+      run (JfAppend u v word A n D r k a x B E)
+      p Prop use (Pi start MsWord len MsWord
+        (-> (JwNameWrite word n r start len A B) (JwDeclWrite word n r k a x D E) p))
+    (run p (fn start MsWord len MsWord
+        label (JfRecord u JwReadNameWidth n A B (JfName word r start len))
+        body (JfRecord v JwReadDeclWidth r D E (JfDecl word n k a x))
+      (use start len
+        (JfProject u JwNameWidth n A B (JfName word r start len)
+          (JwPut5 McZero start len (word r) McZero (JwEnd McZero)) (JfNext5 BiS) names nn
+          (JfFive inj sep McZero start len (word r) McZero (JfDone McZero) (JwEnd McZero) BiS
+            (JfDoneOk inj sep McZero))
+          (BiRefl JwPushNameWidth) label)
+        (JfProject v JwDeclWidth r D E (JfDecl word n k a x)
+          (JwPut5 (word k) (word n) McZero McZero a (JwPut x JwBlank))
+          (JfNext6 JfNext19) decls nr
+          (JfFive inj sep (word k) (word n) McZero McZero a
+            (JfAdd x JfBlank) (JwPut x JwBlank) (JfLonger JfNext19)
+            (JfAddOk inj sep x JfBlank JwBlank JfNext19 (JfBlankOk inj sep)))
+          (BiRefl JwPushDeclWidth) body))))))
+(thm JfReadback
+  (-> BiInj BiSep (Pi u JfAddr v JfAddr word RwAddr A JwMem n BiI D JwMem r BiI k BiI
+      a MsWord x MsWord B JwMem E JwMem
+    (-> (JfStride u JwNameWidth) (JfStride v JwDeclWidth) (BiNat n) (BiNat r)
+        (JfAppend u v word A n D r k a x B E) (JwResult word A n D r k a x B E))))
+  (fn inj BiInj sep BiSep u JfAddr v JfAddr word RwAddr A JwMem n BiI D JwMem r BiI k BiI
+      a MsWord x MsWord B JwMem E JwMem
+      names (JfStride u JwNameWidth) decls (JfStride v JwDeclWidth) nn (BiNat n) nr (BiNat r)
+      run (JfAppend u v word A n D r k a x B E)
+    (JwReadback inj sep word A n D r k a x B E nn nr
+      (JfRefine inj sep u v word A n D r k a x B E names decls nn nr run))))

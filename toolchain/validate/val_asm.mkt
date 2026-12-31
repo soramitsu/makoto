@@ -218,7 +218,11 @@ pub fn parse(source: &[u8]) -> Option<Asm> uses alloc {
             if i >= end { return None; }
             i += 1;
         } else {
-            while i < end && a.text[i] != 32 && a.text[i] != 10 && a.text[i] != 40 && a.text[i] != 41 { i += 1; }
+            // The unit type inside a name, as in task_detach<()>, is no list.
+            while i < end && a.text[i] != 32 && a.text[i] != 10 && a.text[i] != 41 {
+                if a.text[i] == 40 { if a.text[i-1] != 60 || i+1 >= end || a.text[i+1] != 41 { break; } i += 1; }
+                i += 1;
+            }
         }
         append_index(&mut a.to,i);
     }
@@ -436,6 +440,7 @@ fn digits_end(a: &Asm, n: usize) -> usize {
 //          (min u8) (max u8) (lit 01 T) (machine OP u8 e*) (field e K T)
 //          (empty T) (seq T e*) (none T) (array T e*) (repeat e K)
 //          (struct T e*) (variant T K e*) (match e (PATTERN e)*)
+//          (bits OP T e*) (node KIND T e*) for a kind without a word here
 //          (where BINDER value e) (forall (BINDER*) e) (exists (BINDER*) e)
 //          (FUNCTION e*)
 fn expr(a: &mut Asm, n: usize, given: usize, form: usize, fuel: usize) -> usize uses alloc
@@ -487,7 +492,7 @@ fn expr(a: &mut Asm, n: usize, given: usize, form: usize, fuel: usize) -> usize 
         if is(&a,h,b"v") { w(&mut a,b"{\"Variant\":"); raw(&mut a,one); w(&mut a,b"}"); return 0; }
         let payload = is(&a,h,b"some");
         if !payload && !is(&a,h,b"bind") { fail(&mut a,n); return 0; }
-        either(&mut a,payload,b"{\"Some\":",b"{\"Bind\":{\"binds\":[");
+        either(&mut a,payload,b"{\"Some\":",b"{\"Bind\":{\"binders\":[");
         let first = if payload { one } else { two };
         let mut c = first;
         while c != 0 && c < end {
@@ -540,7 +545,7 @@ fn expr(a: &mut Asm, n: usize, given: usize, form: usize, fuel: usize) -> usize 
         let unary = word(&a,h,b"old lift not neg view len some tag cap coerce");
         let binary = word(&a,h,b"+ - * / % == != < <= > >= && || ==> <==> at push concat");
         let ternary = word(&a,h,b"update sub ite");
-        let rest = word(&a,h,b"seq array struct variant machine");
+        let rest = word(&a,h,b"seq array struct variant machine bits node");
         if unary != NONE {
             w(&mut a,b"{");
             quoted(&mut a,b"Old Lift Not Neg View SeqLen Some Tag Capacity Coerce",unary);
@@ -669,6 +674,20 @@ fn expr(a: &mut Asm, n: usize, given: usize, form: usize, fuel: usize) -> usize 
                 close = 2;
                 node = two;
                 c = three;
+            } else if rest == 5 {
+                w(&mut a,b"{\"BigBits\":[");
+                text(&mut a,one);
+                w(&mut a,b",[");
+                close = 2;
+                node = two;
+                c = three;
+            } else if rest == 6 {
+                close = if size == 3 { 0 } else if size == 4 { 3 } else { 1 };
+                if close != 0 { w(&mut a,b"{"); }
+                text(&mut a,one);
+                if close == 3 { w(&mut a,b":"); } else if close == 1 { w(&mut a,b":["); }
+                node = two;
+                c = three;
             } else {
                 w(&mut a,b"{\"Call\":[");
                 index(&mut a,h,b"spec");
@@ -683,7 +702,9 @@ fn expr(a: &mut Asm, n: usize, given: usize, form: usize, fuel: usize) -> usize 
                 let _t = expr(&mut a,c,0,EXPR,fuel-1);
                 c = a.next[c];
             }
-            either(&mut a,close == 2,b"]]}",b"]}");
+            if close == 2 { w(&mut a,b"]"); }
+            if close == 1 || close == 2 { w(&mut a,b"]"); }
+            if close != 0 { w(&mut a,b"}"); }
         }
     }
     w(&mut a,b",\"span\":");

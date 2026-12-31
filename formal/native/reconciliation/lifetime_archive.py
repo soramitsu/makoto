@@ -141,7 +141,8 @@ def repeated(fresh, raw, what):
     """Read the record of a Makoto driver run that repeated a retained report.
 
     The probe writes it only after the driver reproduced the transcript behind
-    that report with the pinned kernel object.
+    that report with the pinned kernel object. For the capture stage that
+    excludes the layout and capacity numbers of the retired Rust caller.
     """
     fields = ("archived_report_sha256", "driver_sha256", "kernel_object_sha256", "transcript_sha256")
     record = json.loads(fresh.read_bytes())

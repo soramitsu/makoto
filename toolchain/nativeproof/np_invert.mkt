@@ -1,0 +1,344 @@
+// Facts that follow from true contracts and from guarded values that a
+// comparison restricts to one branch, and the cases of a joined result.
+use np_cases::children;
+use np_cases::propagate;
+use np_cases::simplify;
+use np_cases::tidy;
+use np_compute::Rules;
+use np_compute::compute;
+use np_defs::variant_count;
+use np_goal::BIND;
+use np_goal::Goal;
+use np_goal::copy_goal;
+use np_goal::fail;
+use np_goal::replace_goal;
+use np_map::append;
+use np_map::contains;
+use np_map::get;
+use np_map::new_table;
+use np_map::pop;
+use np_map::set;
+use np_split::carrier_at;
+use np_split::place;
+use np_steps::joined_flag;
+use np_steps::joined_option;
+use np_steps::split_at;
+use np_term::F_ISSOME;
+use np_term::NO_SLOT;
+use np_term::applies;
+use np_term::choice;
+use np_term::is_op;
+use np_term::left;
+use np_term::right;
+use ob_induction::Goals;
+use ob_induction::add_goal;
+use ob_induction::goal_at;
+use ob_induction::new_goals;
+use ob_term::AND;
+use ob_term::APP;
+use ob_term::BFALSE;
+use ob_term::BOOL_C;
+use ob_term::BTRUE;
+use ob_term::CTOR;
+use ob_term::EQ;
+use ob_term::FALSE;
+use ob_term::GE;
+use ob_term::GT;
+use ob_term::INFIX;
+use ob_term::INT;
+use ob_term::LE;
+use ob_term::LT;
+use ob_term::MATCH;
+use ob_term::NE;
+use ob_term::NOT;
+use ob_term::OPTION_C;
+use ob_term::SPECFN;
+use ob_term::TRUE;
+use ob_term::Terms;
+use ob_term::VAR;
+use ob_term::arg;
+use ob_term::eq;
+use ob_term::infix;
+use ob_term::kind;
+use ob_term::mk1;
+use ob_term::not;
+use ob_term::push;
+
+const UNDECIDED: u64 = 0;
+const NO: u64 = 1;
+const YES: u64 = 2;
+
+fn comparison(op: u64, a: u64, b: u64, t: &Terms) -> u64 {
+    if kind(&t,a) != INT || kind(&t,b) != INT { return UNDECIDED; }
+    let less = np_num::less(&t,a,b);
+    let mut yes = false;
+    if op == EQ { yes = a == b; }
+    else if op == NE { yes = a != b; }
+    else if op == LT { yes = less; }
+    else if op == LE { yes = less || a == b; }
+    else if op == GT { yes = !less && a != b; }
+    else if op == GE { yes = !less; }
+    else { return UNDECIDED; }
+    if yes { YES } else { NO }
+}
+
+fn signed(yes: bool, a: u64, t: &mut Terms) -> u64 uses alloc { if yes { a } else { not(a,&mut t) } }
+
+fn is_call(a: u64, t: &Terms) -> bool { kind(&t,a) == APP && kind(&t,arg(&t,a,0)) == SPECFN }
+
+fn consequences(r: &Rules, g: &Goal, a: u64, t: &mut Terms) -> Vec<u64> uses alloc {
+    let outer = np_goal::outer_table(&g);
+    let mut out: Vec<u64> = vec_new();
+    let positive = kind(&t,a) != NOT;
+    let subject = if positive { a } else { arg(&t,a,0) };
+    if is_call(subject,&t) {
+        let mut why = 0u64;
+        let body = ob_unfold::unfold_head(&r.d,subject,&mut why,&mut t);
+        if body != 0 && why == 0 { push(&mut out,signed(positive,body,&mut t)); }
+    }
+    let at = choice(kind(&t,subject));
+    if at != NO_SLOT {
+        let p = arg(&t,subject,at);
+        let x = arg(&t,subject,at+1);
+        let y = arg(&t,subject,at+2);
+        // The branch that the statement excludes.
+        let excluded = if positive { FALSE } else { TRUE };
+        if kind(&t,y) == excluded { push(&mut out,p); push(&mut out,signed(positive,x,&mut t)); }
+        if kind(&t,x) == excluded { push(&mut out,not(p,&mut t)); push(&mut out,signed(positive,y,&mut t)); }
+    }
+    if kind(&t,subject) != INFIX { return out; }
+    let op = arg(&t,subject,0);
+    if op != EQ && op != NE && op != LT && op != LE && op != GT && op != GE { return out; }
+    for side in 1usize..3 {
+        let value = arg(&t,subject,side);
+        let bound = arg(&t,subject,3-side);
+        if kind(&t,bound) != INT { continue; }
+        let mut body = value;
+        if is_call(value,&t) { body = ob_copy::observed_body(&r.d.bodies,value,&outer,&mut t); if body == 0 { continue; } }
+        let from = choice(kind(&t,body));
+        if from == NO_SLOT { continue; }
+        let p = arg(&t,body,from);
+        for branch in 1usize..3 {
+            let chosen = arg(&t,body,from+branch);
+            let rejected = arg(&t,body,from+3-branch);
+            let holds = if side == 1 { comparison(op,rejected,bound,&t) } else { comparison(op,bound,rejected,&t) };
+            if holds != (if positive { NO } else { YES }) { continue; }
+            push(&mut out,signed(branch == 1,p,&mut t));
+            push(&mut out,eq(value,chosen,&mut t));
+            let narrowed = if side == 1 { infix(op,chosen,bound,&mut t) } else { infix(op,bound,chosen,&mut t) };
+            push(&mut out,signed(positive,narrowed,&mut t));
+        }
+    }
+    out
+}
+
+pub fn prepare(r: &Rules, g: &mut Goal, t: &mut Terms) -> bool uses alloc { prepare_with(&r,&mut g,false,&mut t) }
+
+fn prepare_with(r: &Rules, g: &mut Goal, witnesses: bool, t: &mut Terms) -> bool uses alloc {
+    if !np_open::open_frames(&mut g,&mut t) { return false; }
+    np_guards::simplify(&mut g,&mut t);
+    if !tidy(&mut g,&mut t) { return false; }
+    if !propagate(&mut g,&mut t) { return false; }
+    if !np_logic::refutation(&mut g,&mut t) { return false; }
+    let mut seen = new_table();
+    let mut added = 0usize;
+    for round in 0usize..8 {
+        let mut next: Vec<u64> = vec_new();
+        for i in 0usize..g.hyps.len() {
+            let h = g.hyps[i];
+            if get(&seen,h) != 0 { continue; }
+            set(&mut seen,h,1);
+            let mut laws = consequences(&r,&g,h,&mut t);
+            if witnesses { let more = np_logic::counterexamples(&g,h,&mut t); append(&mut laws,&more); }
+            for j in 0usize..laws.len() { if get(&seen,laws[j]) == 0 && !contains(&next,laws[j]) { push(&mut next,laws[j]); } }
+            if next.len()+added > 256 { return fail(&mut g,b"native proof limit: inverted contracts",&mut t); }
+        }
+        if next.len() == 0 { break; }
+        added += next.len();
+        append(&mut g.hyps,&next);
+        if !tidy(&mut g,&mut t) { return false; }
+        compute(&r,&mut g,&mut t);
+        if !np_logic::refutation(&mut g,&mut t) { return false; }
+        let why = g.why;
+        if !np_codec::strengthen(&r.d,&mut g,&mut t) { g.why = why; }
+    }
+    if added == 0 { return fail(&mut g,b"no invertible contract or guarded value",&mut t); }
+    true
+}
+
+// At most two finite variables that a condition compares with a constructor.
+fn controls(r: &Rules, g: &Goal, t: &Terms) -> Vec<u64> uses alloc {
+    let mut todo = np_goal::duplicate(&g.hyps);
+    let mut seen = new_table();
+    let mut budget = 30000usize;
+    while todo.len() > 0 && budget > 0 {
+        let a = pop(&mut todo);
+        budget -= 1;
+        let at = choice(kind(&t,a));
+        if at != NO_SLOT {
+            let c = arg(&t,a,at);
+            if is_op(&t,c,EQ) || is_op(&t,c,NE) {
+                for side in 1usize..3 {
+                    let k = kind(&t,arg(&t,c,3-side));
+                    if (k == BTRUE || k == BFALSE || k == CTOR) && kind(&t,arg(&t,c,side)) == VAR { set(&mut seen,arg(&t,arg(&t,c,side),0),1); }
+                }
+            }
+        }
+        let parts = children(a,&t);
+        append(&mut todo,&parts);
+    }
+    let mut out: Vec<u64> = vec_new();
+    for i in 0usize..g.binders.len()/BIND {
+        if out.len() == 2 || i > 65535 { break; }
+        if get(&seen,g.binders[BIND*i]) == 0 { continue; }
+        let c = carrier_at(&g,i);
+        if kind(&t,c) == BOOL_C || variant_count(&r.d,c) != np_defs::NONE { push(&mut out,i as u64); }
+    }
+    out
+}
+
+fn split_controls(r: &Rules, g: &mut Goal, out: &mut Goals, t: &mut Terms) -> bool uses alloc {
+    let ids = controls(&r,&g,&t);
+    // The goals of the last split start at `from`.
+    let mut all = new_goals();
+    add_goal(&mut all,&g);
+    let mut from = 0usize;
+    for i in 0usize..ids.len() {
+        let to = all.starts.len();
+        for k in from..to {
+            let mut p = goal_at(&all,k);
+            if !split_at(&r,&mut p,ids[i] as usize,&mut all,&mut t) { g.why = p.why; return false; }
+            if all.starts.len()-to > 16 { return fail(&mut g,b"native proof limit: contract control variants",&mut t); }
+        }
+        from = to;
+    }
+    for k in from..all.starts.len() {
+        let mut p = goal_at(&all,k);
+        np_guards::simplify(&mut p,&mut t);
+        let mut ok = tidy(&mut p,&mut t);
+        if ok { ok = np_context::simplify(&mut p,&mut t); }
+        if !ok { g.why = p.why; return false; }
+        compute(&r,&mut p,&mut t);
+        np_context::apply_implications(&mut p,&t);
+        add_goal(&mut out,&p);
+    }
+    true
+}
+
+pub fn split_goals(r: &Rules, g: &mut Goal, out: &mut Goals, t: &mut Terms) -> bool uses alloc {
+    if !prepare(&r,&mut g,&mut t) { return false; }
+    split_controls(&r,&mut g,&mut out,&mut t)
+}
+
+// The options that a premise states to be absent, as equations.
+fn absent(g: &Goal, t: &mut Terms) -> Vec<u64> uses alloc {
+    let mut out: Vec<u64> = vec_new();
+    for i in 0usize..g.hyps.len() {
+        let h = g.hyps[i];
+        let equal = is_op(&t,h,EQ);
+        if !equal && !is_op(&t,h,NE) { continue; }
+        for side in 1usize..3 {
+            if kind(&t,arg(&t,h,3-side)) != (if equal { BFALSE } else { BTRUE }) { continue; }
+            let test = arg(&t,h,side);
+            if applies(&t,test,1) != F_ISSOME { continue; }
+            let x = arg(&t,test,1);
+            if kind(&t,x) != VAR { continue; }
+            let at = place(&g,arg(&t,x,0));
+            if at == np_defs::NONE { continue; }
+            let c = carrier_at(&g,at);
+            if kind(&t,c) != OPTION_C { continue; }
+            let own = arg(&t,c,0);
+            let none = mk1(ob_term::NONE,own,&mut t);
+            push(&mut out,eq(x,none,&mut t));
+        }
+    }
+    out
+}
+
+// The conjuncts of the claim, with the bodies of at most two nested calls.
+fn claim_parts(r: &Rules, g: &Goal, t: &mut Terms) -> Vec<u64> uses alloc {
+    let outer = np_goal::outer_table(&g);
+    let mut todo: Vec<u64> = vec_new();
+    let mut out: Vec<u64> = vec_new();
+    push(&mut todo,g.claim);
+    push(&mut todo,0);
+    while todo.len() > 0 {
+        let depth = pop(&mut todo);
+        let a = pop(&mut todo);
+        if is_op(&t,a,AND) && todo.len()/2+out.len() < 24 {
+            push(&mut todo,right(&t,a));
+            push(&mut todo,depth);
+            push(&mut todo,left(&t,a));
+            push(&mut todo,depth);
+            continue;
+        }
+        let mut body = 0u64;
+        if kind(&t,a) == APP && depth < 2 { body = ob_copy::observed_body(&r.d.bodies,a,&outer,&mut t); }
+        if body == 0 { push(&mut out,a); continue; }
+        push(&mut todo,body);
+        push(&mut todo,depth+1);
+    }
+    out
+}
+
+// The variable to split so that the matched result becomes known, or NONE.
+fn join(g: &Goal, t: &Terms) -> usize uses alloc {
+    let id = joined_option(&g,&t);
+    if id != 0 { return place(&g,id); }
+    let flag = joined_flag(&g,&t);
+    if flag != np_defs::NONE { return flag; }
+    if kind(&t,g.claim) != MATCH { return np_defs::NONE; }
+    let s = arg(&t,g.claim,0);
+    if kind(&t,s) != VAR { return np_defs::NONE; }
+    let at = place(&g,arg(&t,s,0));
+    if at == np_defs::NONE { return at; }
+    if kind(&t,carrier_at(&g,at)) == OPTION_C { at } else { np_defs::NONE }
+}
+
+pub fn contract_goals(r: &Rules, g: &mut Goal, out: &mut Goals, t: &mut Terms) -> bool uses alloc {
+    let known = absent(&g,&mut t);
+    if !simplify(&mut g,&known,&mut t) { return false; }
+    let mut why = 0u64;
+    let body = ob_unfold::unfold_head(&r.d,g.claim,&mut why,&mut t);
+    if why != 0 { if g.why == 0 { g.why = why; } return false; }
+    if body != 0 { g.claim = body; }
+    let mut all = new_goals();
+    add_goal(&mut all,&g);
+    let mut from = 0usize;
+    for round in 0usize..2 {
+        let to = all.starts.len();
+        let mut split = false;
+        for k in from..to {
+            let mut p = goal_at(&all,k);
+            let mut ok = np_context::simplify(&mut p,&mut t);
+            if ok {
+                let at = join(&p,&t);
+                if at == np_defs::NONE || at > 65535 { add_goal(&mut all,&p); }
+                else { split = true; ok = split_at(&r,&mut p,at,&mut all,&mut t); }
+            }
+            if !ok { g.why = p.why; return false; }
+        }
+        from = to;
+        if !split { break; }
+    }
+    let before = out.starts.len();
+    for k in from..all.starts.len() {
+        let p = goal_at(&all,k);
+        let claims = claim_parts(&r,&p,&mut t);
+        for j in 0usize..claims.len() {
+            let mut part = copy_goal(&p);
+            part.claim = claims[j];
+            if !tidy(&mut part,&mut t) { g.why = part.why; return false; }
+            let mut done = kind(&t,part.claim) == TRUE;
+            for i in 0usize..part.hyps.len() { if kind(&t,part.hyps[i]) == FALSE { done = true; } }
+            if done { add_goal(&mut out,&part); }
+            else {
+                let mut refined = copy_goal(&part);
+                if prepare_with(&r,&mut refined,true,&mut t) { replace_goal(&mut part,&refined); }
+                if !split_controls(&r,&mut part,&mut out,&mut t) { g.why = part.why; return false; }
+            }
+            if out.starts.len()-before > 128 { return fail(&mut g,b"native proof limit: joined contract variants",&mut t); }
+        }
+    }
+    true
+}

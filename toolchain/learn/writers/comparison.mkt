@@ -1,0 +1,95 @@
+// A finite comparison of two checked executable closures. The package
+// verifier still has to establish which source produced this Core image.
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use std::byte_writer::finish;
+use std::bytes::equal;
+use image::Image;
+use image::get;
+
+fn resolve(p: &Image, wanted: &[u8]) -> Option<usize> uses alloc {
+    let functions = get(&p,p.root,core_ids::PROGRAM_FNS);
+    let count = image::len(&p,functions);
+    let mut found = count;
+    for i in 0usize..count {
+        let f = image::item(&p,functions,i);
+        let mut name: Vec<u8> = vec_new();
+        core_types::put_name(&p,get(&p,f,core_ids::FUNC_NAME),&mut name);
+        if equal(&name,&wanted) {
+            if found != count { return None; }
+            found = i;
+        }
+    }
+    if found == count { return None; }
+    Some(found)
+}
+
+fn identity(doc: &[u8], id: usize, table: &mut ids::Graph) -> Option<[u8;64]> uses alloc {
+    let model = graph::vector_model(&doc,id,&mut table)?;
+    graph::digest(&model)
+}
+
+fn report(d: &finite::Domain, stats: paired::Stats, width: usize, a: &[u8], b: &[u8])
+    -> Option<Vec<u8>> uses alloc {
+    if width == 0 || stats.rows > u64::MAX/(width as u64) { return None; }
+    let mut out = writer();
+    if d.all {
+        put(&mut out,b"{\"method\":\"exhaustive-allocations-v1\",\"allocation\":\"all\"");
+        put(&mut out,b",\"scope\":\"equal returned rows or allocation errors for every shared allocation outcome stream on the finite domain\"");
+        put(&mut out,b",\"observations\":\"returned-values-excluding-capacity\",\"paths\":");
+        number(&mut out,stats.paths);
+        put(&mut out,b",\"multiple_failure_paths\":");
+        number(&mut out,stats.multiple);
+        put(&mut out,b",\"max_queries\":");
+        number(&mut out,stats.max_queries);
+        put(&mut out,b",\"allocation_errors\":");
+        number(&mut out,stats.errors);
+    } else {
+        put(&mut out,b"{\"method\":\"exhaustive-interpreter-v1\"");
+        put(&mut out,b",\"scope\":\"returned row count, order and contents on the declared finite domain\"");
+        put(&mut out,b",\"allocation\":\"no injected failures, successful results only, capacity ignored\"");
+    }
+    put(&mut out,b",\"status\":\"proved\",\"domain\":");
+    finite::describe(&mut out,&d);
+    put(&mut out,b",\"teacher_digest\":\"");
+    put(&mut out,&a);
+    put(&mut out,b"\",\"candidate_digest\":\"");
+    put(&mut out,&b);
+    put(&mut out,b"\",\"teacher_steps\":");
+    number(&mut out,stats.teacher_steps);
+    put(&mut out,b",\"candidate_steps\":");
+    number(&mut out,stats.candidate_steps);
+    put(&mut out,b",\"inputs\":");
+    number(&mut out,stats.inputs as u64);
+    put(&mut out,b",\"output_rows\":");
+    number(&mut out,stats.rows);
+    put(&mut out,b",\"coordinates\":");
+    number(&mut out,stats.rows*(width as u64));
+    put(&mut out,b"}");
+    let raw = finish(out)?;
+    std::json_order::sorted_utf8(&raw)
+}
+
+pub fn compare(input: &[u8], teacher: &[u8], candidate: &[u8], domain: &[u8])
+    -> Option<Vec<u8>> uses alloc, io {
+    let d = finite::domain(&domain)?;
+    let s = image::schema()?;
+    let ty = wire::named(&s,b"Program")?;
+    let doc = std::json_text::compact(&input)?;
+    let p = image::decode(&s,ty,&doc)?;
+    let canonical = image::encode(&s,ty,&p,p.root)?;
+    if !equal(&canonical,&doc) { return None; }
+    let mut message: Vec<u8> = vec_new();
+    if !int_admit::admitted(&p,&mut message) { return None; }
+    let left = resolve(&p,&teacher)?;
+    let right = resolve(&p,&candidate)?;
+    if left == right { return None; }
+    let shape = row_layout::teacher(&p,left,false,false)?;
+    if !shape.owned { return None; }
+    let mut table = graph::tables(&canonical)?;
+    let a = identity(&canonical,left,&mut table)?;
+    let b = identity(&canonical,right,&mut table)?;
+    let stats = finite::evaluate(&p,left,right,&d)?;
+    report(&d,stats,shape.width,&a,&b)
+}

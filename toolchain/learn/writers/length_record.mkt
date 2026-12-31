@@ -11,10 +11,23 @@ fn source(out: &mut Vec<u8>, kind: u64) -> bool uses alloc {
     append(&mut out,b"feature-sum")
 }
 
-// Count validation excludes i64::MIN. Decoder parameters are in -255..255.
-fn integer(out: &mut Vec<u8>, value: i64) -> bool uses alloc {
-    if value < 0 { return append(&mut out,b"-") && append_decimal(&mut out,(-value) as u64); }
+// A learned threshold can be i64::MIN. Take its magnitude in u64.
+pub fn integer(out: &mut Vec<u8>, value: i64) -> bool uses alloc {
+    if value < 0 { return append(&mut out,b"-") && append_decimal(&mut out,(-(value+1) as u64)+1); }
     append_decimal(&mut out,value as u64)
+}
+
+// These fields describe how many rows a graph vertex or tree node
+// emits. Keep the signed threshold even for a constant byte decision.
+pub fn emission(rule: &[u64], fields: usize, graph: bool) -> Option<Vec<u8>> uses alloc {
+    if fields > 16 || (graph && fields > 8) || !gate::valid(&rule,fields) { return None; }
+    let mut out: Vec<u8> = vec_new();
+    if !append(&mut out,b"{\"emission\":{\"above\":") || !append_decimal(&mut out,rule[3])
+        || !append(&mut out,b",\"below\":") || !append_decimal(&mut out,rule[2])
+        || !append(&mut out,b",\"feature\":") || !append_decimal(&mut out,rule[0])
+        || !append(&mut out,b",\"threshold\":") || !integer(&mut out,rule[1] as% i64)
+        || !append(&mut out,b"},\"output_length\":\"learned\"}") { return None; }
+    Some(out)
 }
 
 fn length(out: &mut Vec<u8>, rule: &[u64], fields: usize, graph: bool) -> bool uses alloc {

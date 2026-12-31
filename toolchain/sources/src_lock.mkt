@@ -379,15 +379,13 @@ fn put_header(out: &mut Vec<u8>, table: &[u8], name: &[u8], inner: &[u8]) uses a
 
 fn put_edges(out: &mut Vec<u8>, d: &Doc, e: usize, inline: bool) uses alloc {
     let from = key(&d,e);
-    let mut plain = inline || cert_value::size(&d,e) == 0;
-    let mut r = first(&d,e);
-    while r != NONE {
-        if cert_value::kind(&d,r) == cert_value::STRING { plain = true; }
-        r = next(&d,r);
-    }
+    // Every table is written in the order of its names.
+    let all = cert_value::members(&d,e);
+    let mut plain = inline || all.len() == 0;
+    for i in 0usize..all.len() { if cert_value::kind(&d,all[i]) == cert_value::STRING { plain = true; } }
     if plain { put_header(&mut out,b"edges",&from,b""); }
-    r = first(&d,e);
-    while r != NONE {
+    for i in 0usize..all.len() {
+        let r = all[i];
         let target = key(&d,r);
         if cert_value::kind(&d,r) == cert_value::STRING {
             let words = text(&d,r);
@@ -405,19 +403,17 @@ fn put_edges(out: &mut Vec<u8>, d: &Doc, e: usize, inline: bool) uses alloc {
             src_toml::put_text(&mut out,&version);
             put(&mut out,b" }\n");
         }
-        r = next(&d,r);
     }
     if inline { return; }
     // Values precede the tables of the same package.
-    r = first(&d,e);
-    while r != NONE {
+    for i in 0usize..all.len() {
+        let r = all[i];
         if cert_value::kind(&d,r) == cert_value::TABLE {
             let target = key(&d,r);
             put_header(&mut out,b"edges",&from,&target);
             put_string(&mut out,&d,r,b"registry");
             put_string(&mut out,&d,r,b"version");
         }
-        r = next(&d,r);
     }
 }
 
@@ -428,16 +424,15 @@ fn put_registry(out: &mut Vec<u8>, d: &Doc, selection: usize) uses alloc {
     let range = find(&d,selection,b"root_requirement");
     if range != NONE && !cert_value::text_is(&d,range,b"") { put_string(&mut out,&d,selection,b"root_requirement"); }
     put(&mut out,b"\n[registry.versions]\n");
-    let versions = find(&d,selection,b"versions");
-    let mut v = first(&d,versions);
-    while v != NONE {
+    let all = cert_value::members(&d,find(&d,selection,b"versions"));
+    for i in 0usize..all.len() {
+        let v = all[i];
         let name = key(&d,v);
         let version = text(&d,v);
         src_toml::put_key(&mut out,&name);
         put(&mut out,b" = ");
         src_toml::put_text(&mut out,&version);
         byte(&mut out,10);
-        v = next(&d,v);
     }
 }
 
@@ -460,18 +455,18 @@ pub fn bytes(d: &Doc, lock: usize) -> Vec<u8> uses alloc {
         }
         put(&mut out,b"]\n");
     }
-    let mut p = first(&d,find(&d,lock,b"packages"));
-    if p == NONE { put(&mut out,b"\n[packages]\n"); }
-    while p != NONE {
+    let packages = cert_value::members(&d,find(&d,lock,b"packages"));
+    if packages.len() == 0 { put(&mut out,b"\n[packages]\n"); }
+    for i in 0usize..packages.len() {
+        let p = packages[i];
         let name = key(&d,p);
         put_header(&mut out,b"packages",&name,b"");
         put_string(&mut out,&d,p,b"url");
         put_string(&mut out,&d,p,b"revision");
         put_string(&mut out,&d,p,b"sha256");
-        p = next(&d,p);
     }
-    let mut e = first(&d,find(&d,lock,b"edges"));
-    while e != NONE { put_edges(&mut out,&d,e,is_editable(&d,lock)); e = next(&d,e); }
+    let edges = cert_value::members(&d,find(&d,lock,b"edges"));
+    for i in 0usize..edges.len() { put_edges(&mut out,&d,edges[i],is_editable(&d,lock)); }
     let selection = find(&d,lock,b"registry");
     if selection != NONE { put_registry(&mut out,&d,selection); }
     out

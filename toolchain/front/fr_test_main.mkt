@@ -1,9 +1,17 @@
-// Run the stored cases of the front end: fr_test_main FILE [print]
+// Run the stored cases of the front end: fr_test_main FILE [print | core]
 //
 // A case is a line `# NAME 0.1` or `# NAME 0.2`, its source files, each
 // after a line `== PATH`, and after a line `--` the diagnostics that are
-// expected, one JSON object on each line. `print` writes what this front end
-// reports instead of comparing it.
+// expected, one JSON object on each line. For an accepted package a line
+// `core sha256:DIGEST` of its canonical Core follows. A line `== std NAME`
+// links that module of the repository's std/. The package is named `a`.
+//
+// With the word `references` after the version, the references that are
+// written in the source are expected instead of the digest (fr_facts). With
+// `effects` it is the effects of the functions and of the program.
+//
+// `print` writes what this front end reports instead of comparing it. `core`
+// does the same and writes the canonical Core itself.
 use fr_state::Env;
 use diag::Diagnostics;
 use std::file_args::path_argument;
@@ -40,45 +48,117 @@ fn report(e: &Env, out: &mut Vec<u8>) uses alloc {
     }
 }
 
-fn check(input: &diag::Sources, v02: bool, out: &mut Vec<u8>) -> Option<()> uses alloc {
-    let mut e = fr_state::env(v02)?;
-    let names = fr_load::Names { linked: vec_new(), std: vec_new(), legacy: vec_new() };
-    if fr_load::load(&mut e, &input, &names) {
-        fr_declare::names(&mut e);
-        fr_declare::types(&mut e);
-        fr_declare::signatures(&mut e);
-        let entry = fr_checks::entry(&mut e);
-        if diag::error_count(&e.diags) == 0 { fr_checks::modules(&mut e); }
+// Add one file of a standard module. False when there is none.
+fn standard_file(input: &mut diag::Sources, name: &[u8], tail: &[u8]) -> bool uses alloc, fs {
+    let mut from: Vec<u8> = vec_new();
+    fr_state::put(&mut from, b"std/");
+    fr_state::put(&mut from, &name);
+    fr_state::put(&mut from, &tail);
+    let data = match std::file_snapshot::read(&from, 1048576) { Ok(data) => data, Err(_) => { return false; }, };
+    let mut path: Vec<u8> = vec_new();
+    fr_state::put(&mut path, b"src/");
+    fr_state::put(&mut path, &name);
+    fr_state::put(&mut path, &tail);
+    let f = diag::add_source(&mut input, &path, &data);
+    true
+}
+
+fn put_effects(out: &mut Vec<u8>, title: &[u8], set: u64) uses alloc {
+    fr_state::put(&mut out, &title);
+    let mut k = 0u64;
+    while k < 8 {
+        if set & core_types::effect_bit(k) != 0 { fr_state::put(&mut out, b" "); core_types::effect_name(k, &mut out); }
+        k += 1;
     }
+    fr_state::put(&mut out, b"\n");
+}
+fn effects(e: &Env, std: &[u8], out: &mut Vec<u8>) uses alloc {
+    let facts = fr_facts::effects(&e, &std);
+    let fns = fr_core::at(&e, e.img.root, core_ids::PROGRAM_FNS);
+    let mut i = 0usize;
+    while i < facts.listed.len() {
+        let f = fr_core::item(&e, fns, facts.listed[i] as usize);
+        core_types::put_name(&e.img, fr_core::at(&e, f, core_ids::FUNC_NAME), &mut out);
+        put_effects(&mut out, b" uses", facts.listed[i + 1]);
+        put_effects(&mut out, b"  calls use", facts.listed[i + 2]);
+        i += 3;
+    }
+    put_effects(&mut out, b"used", facts.used);
+    put_effects(&mut out, b"reachable", facts.reachable);
+}
+
+// What is written for an accepted case.
+const SHOW_DIGEST: u8 = 0;
+const SHOW_CORE: u8 = 1;
+const SHOW_REFERENCES: u8 = 2;
+const SHOW_EFFECTS: u8 = 3;
+
+fn check(input: &diag::Sources, std: &[u8], contracts: &[u8], v02: bool, show: u8, out: &mut Vec<u8>) -> Option<()> uses alloc {
+    let mut e = fr_state::env(v02)?;
+    let mut linked: Vec<u8> = vec_new();
+    fr_state::put(&mut linked, &std);
+    let mut standard: Vec<u8> = vec_new();
+    fr_state::put(&mut standard, &std);
+    let names = fr_load::Names { linked: linked, std: standard, legacy: vec_new() };
+    let accepted = fr_load::load(&mut e, &input, &names) && fr_program::check(&mut e, b"a", &contracts);
     report(&e, &mut out);
+    if accepted {
+        if show == SHOW_REFERENCES { fr_facts::list_references(&mut e, &mut out); return Some(()); }
+        if show == SHOW_EFFECTS { effects(&e, &std, &mut out); return Some(()); }
+        let json = fr_program::core_json(&e)?;
+        if show == SHOW_CORE { fr_state::put(&mut out, &json); }
+        else {
+            let digest = image::core_digest(&json)?;
+            fr_state::put(&mut out, b"core sha256:");
+            fr_state::put(&mut out, &digest);
+        }
+        fr_state::put(&mut out, b"\n");
+    }
     Some(())
 }
 
 fn run() -> Option<bool> uses alloc, env, fs, io {
     let path = path_argument(1)?;
-    let mut mode = [0u8; 1];
+    let mut mode = [0u8; 4];
     let printing = os_arg(2, &mut mode) != -2;
+    let whole = printing && mode[0] == 99;
     let t = match std::file_snapshot::read(&path, 16777216) { Ok(data) => data, Err(_) => { return None; }, };
+    let contracts = match std::file_snapshot::read(b"std/intrinsics.spec.mkt", 1048576) { Ok(data) => data, Err(_) => { return None; }, };
     let mut i = 0usize;
     let mut good = true;
     let mut cases = 0i64;
     while i < t.len() {
         if !begins(&t, i, b"# ") { return None; }
         let title = line_end(&t, i);
-        let v02 = t[title - 1] == 50;
+        // The version is the word after the name.
+        let mut at = i + 2;
+        while at < title && t[at] != 32 { at += 1; }
+        if !begins(&t, at, b" 0.1") && !begins(&t, at, b" 0.2") { return None; }
+        let v02 = t[at + 3] == 50;
+        let mut show = SHOW_DIGEST;
+        if whole { show = SHOW_CORE; }
+        if begins(&t, at + 4, b" references") { show = SHOW_REFERENCES; }
+        else if begins(&t, at + 4, b" effects") { show = SHOW_EFFECTS; }
+        else if title != at + 4 { return None; }
         let mut input = diag::sources();
+        let mut standard: Vec<u8> = vec_new();
         let head = i;
         i = next_mark(&t, title + 1);
         while begins(&t, i, b"== ") {
             let end = line_end(&t, i);
             let next = next_mark(&t, end + 1);
-            let f = diag::add_source(&mut input, &t[i + 3..end], &t[end + 1..next]);
+            if begins(&t, i, b"== std ") {
+                let known = standard_file(&mut input, &t[i + 7..end], b".mkt");
+                if !known { return None; }
+                let companion = standard_file(&mut input, &t[i + 7..end], b".spec.mkt");
+                fr_state::put(&mut standard, &t[i + 7..end + 1]);
+            } else { let f = diag::add_source(&mut input, &t[i + 3..end], &t[end + 1..next]); }
             i = next;
         }
         if !begins(&t, i, b"--\n") { return None; }
         let next = next_mark(&t, i + 3);
         let mut said: Vec<u8> = vec_new();
-        check(&input, v02, &mut said)?;
+        check(&input, &standard, &contracts, v02, show, &mut said)?;
         cases += 1;
         let same = std::byte_index::compare(&said, &t[i + 3..next]) == 0;
         if printing { print_bytes(&t[head..i + 3]); print_bytes(&said); }

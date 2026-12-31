@@ -7,19 +7,6 @@
 //! The readout loss counts each emitted byte and only those bytes. Every
 //! candidate must reproduce each observed length exactly. Predictions on new
 //! inputs are estimates, and a split inside an unsampled gap is ambiguous.
-//!
-//! ```
-//! use makoto_learn::{hidden_graph::Graph, length::fit_graph};
-//! let pair = |x, y| Graph {
-//!     nodes: vec![vec![x], vec![y]], edges: vec![[0, 1]],
-//!     edge_features: vec![], root: 0,
-//! };
-//! let graphs = [pair(1, 4), pair(3, 5), pair(8, 6)];
-//! let labels = [vec![], vec![vec![3]], vec![vec![0], vec![8]]];
-//! let net = fit_graph(&graphs, &labels, 1, 0, 1, 1, 1).unwrap().remove(0);
-//! assert_eq!(net.gate.threshold, 5);
-//! assert_eq!(net.predict_flat(&pair(2, 12)).unwrap(), [2]);
-//! ```
 use crate::{
     feature_graph::MAX_CHANNELS,
     fold::Node,

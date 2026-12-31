@@ -1,0 +1,676 @@
+// What an update changes, as the record that its reviewer approves by digest
+// and as text.
+//
+// Interface
+//   sides()                       two empty selections
+//   changes(a, i, b, j, d, list)  {package, old, new} for each member that
+//                                 differs between two tables
+//   proposal(t, names, d)         the review of the packages in a table
+//   targets(t, names, d, list)    what became of the named packages
+//   show(r, d, review, passed, applied)
+use cert_names::Version;
+use cert_text::byte;
+use cert_text::fill;
+use cert_text::put;
+use cert_value::Doc;
+use cert_value::NONE;
+use cert_value::find;
+use cert_value::first;
+use cert_value::key;
+use cert_value::next;
+use cert_value::text;
+use cmd_report::Reporter;
+use src_graph::Graph;
+use src_object::quoted;
+use std::byte_index::compare;
+
+// The starting lock and the proposed one, the pinned packages of each, and
+// the releases that the selection passed over.
+pub struct Sides {
+    pub was: Doc, pub start: usize, pub before: Graph,
+    pub now: Doc, pub end: usize, pub after: Graph,
+    pub passed: Doc
+}
+
+pub fn sides() -> Sides uses alloc {
+    let was = cert_value::new();
+    let now = cert_value::new();
+    let passed = cert_value::new();
+    let before = src_graph::graph();
+    let after = src_graph::graph();
+    Sides { was: was, start: NONE, before: before, now: now, end: NONE, after: after, passed: passed }
+}
+
+fn member(d: &Doc, n: usize, name: &[u8]) -> Vec<u8> uses alloc { text(&d,find(&d,n,&name)) }
+
+fn is(words: &[u8], other: &[u8]) -> bool { compare(&words,&other) == 0 }
+
+// Add the names of a table to a set.
+pub fn put_names(a: &Doc, i: usize, d: &mut Doc, set: usize) uses alloc {
+    let mut p = NONE;
+    if i != NONE { p = first(&a,i); }
+    while p != NONE {
+        let name = key(&a,p);
+        if find(&d,set,&name) == NONE { cert_value::put_flag(&mut d,set,&name,true); }
+        p = next(&a,p);
+    }
+}
+
+// Every package that a lock selects, pinned or editable.
+pub fn selected(a: &Doc, lock: usize, d: &mut Doc, set: usize) uses alloc {
+    put_names(&a,find(&a,lock,b"packages"),&mut d,set);
+    let list = find(&a,lock,b"editable");
+    let mut p = NONE;
+    if list != NONE { p = first(&a,list); }
+    while p != NONE {
+        let name = text(&a,p);
+        if find(&d,set,&name) == NONE { cert_value::put_flag(&mut d,set,&name,true); }
+        p = next(&a,p);
+    }
+}
+
+// A member with a copy of a value, or null when there is none.
+pub fn put_copy(d: &mut Doc, row: usize, name: &[u8], a: &Doc, n: usize) uses alloc {
+    let mut made = NONE;
+    if n == NONE { made = cert_value::null(&mut d); } else { made = cert_value::graft(&mut d,&a,n); }
+    cert_value::member(&mut d,row,&name,made);
+}
+
+fn differ(a: &Doc, i: usize, b: &Doc, j: usize) -> bool uses alloc {
+    if i == NONE || j == NONE { return i != j; }
+    !cert_value::same(&a,i,&b,j)
+}
+
+pub fn changes(a: &Doc, i: usize, b: &Doc, j: usize, d: &mut Doc, list: usize) uses alloc {
+    let mut w = cert_value::new();
+    let set = cert_value::table(&mut w);
+    put_names(&a,i,&mut w,set);
+    put_names(&b,j,&mut w,set);
+    let all = cert_value::members(&w,set);
+    let mut k = 0usize;
+    while k < all.len() decreases all.len()-k {
+        let name = key(&w,all[k]);
+        let x = find(&a,i,&name);
+        let y = find(&b,j,&name);
+        k += 1;
+        if !differ(&a,x,&b,y) { continue; }
+        let row = cert_value::table(&mut d);
+        cert_value::push(&mut d,list,row);
+        cert_value::put_text(&mut d,row,b"package",&name);
+        put_copy(&mut d,row,b"old",&a,x);
+        put_copy(&mut d,row,b"new",&b,y);
+    }
+}
+
+// Changed declarations one by one, as {from, to, old, new}.
+fn edges(t: &Sides, d: &mut Doc, list: usize) uses alloc {
+    let a = find(&t.was,t.start,b"edges");
+    let b = find(&t.now,t.end,b"edges");
+    let mut w = cert_value::new();
+    let set = cert_value::table(&mut w);
+    put_names(&t.was,a,&mut w,set);
+    put_names(&t.now,b,&mut w,set);
+    let all = cert_value::members(&w,set);
+    let mut k = 0usize;
+    while k < all.len() decreases all.len()-k {
+        let parent = key(&w,all[k]);
+        k += 1;
+        let mut found = cert_value::new();
+        let rows = cert_value::array(&mut found);
+        changes(&t.was,find(&t.was,a,&parent),&t.now,find(&t.now,b,&parent),&mut found,rows);
+        let mut p = first(&found,rows);
+        while p != NONE {
+            let row = cert_value::table(&mut d);
+            cert_value::push(&mut d,list,row);
+            cert_value::put_text(&mut d,row,b"from",&parent);
+            let package = member(&found,p,b"package");
+            cert_value::put_text(&mut d,row,b"to",&package);
+            put_copy(&mut d,row,b"old",&found,find(&found,p,b"old"));
+            put_copy(&mut d,row,b"new",&found,find(&found,p,b"new"));
+            p = next(&found,p);
+        }
+    }
+}
+
+// The version of a pinned package, as the registry selected it or else as
+// its manifest declares it.
+pub fn version(d: &Doc, lock: usize, g: &Graph, name: &[u8]) -> Vec<u8> uses alloc {
+    let registry = find(&d,lock,b"registry");
+    if registry != NONE { return text(&d,find(&d,find(&d,registry,b"versions"),&name)); }
+    member(&g.d,find(&g.d,src_graph::node(&g,&name),b"manifest"),b"version")
+}
+
+fn parts(words: &[u8]) -> Version {
+    match cert_names::version(&words) { Some(v) => v, None => Version { major: 0, minor: 0, patch: 0 }, }
+}
+
+// The releases passed over that are newer than a version, newest first.
+fn newer(passed: &Doc, name: &[u8], current: Version) -> Vec<usize> uses alloc {
+    let mut found: Vec<usize> = vec_new();
+    let mut p = NONE;
+    if cert_value::count(&passed) > 0 { p = first(&passed,0); }
+    while p != NONE {
+        let own = src_index::version_of(&passed,p);
+        if cert_value::text_is(&passed,find(&passed,p,b"name"),&name) && src_index::order(own,current) == 2 {
+            let mut at = found.len();
+            cert_text::cell(&mut found,p);
+            // Equal versions keep their order.
+            while at > 0 && src_index::order(src_index::version_of(&passed,found[at-1]),own) == 0 decreases at {
+                found[at] = found[at-1];
+                at -= 1;
+            }
+            found[at] = p;
+        }
+        p = next(&passed,p);
+    }
+    found
+}
+
+fn endpoint(d: &mut Doc, row: usize, name: &[u8], words: &[u8], a: &Doc, pin: usize) uses alloc {
+    let one = cert_value::put_table(&mut d,row,&name);
+    cert_value::put_text(&mut d,one,b"version",&words);
+    put_copy(&mut d,one,b"pin",&a,pin);
+}
+
+fn target(t: &Sides, name: &[u8], d: &mut Doc, list: usize) uses alloc {
+    let from = version(&t.was,t.start,&t.before,&name);
+    let to = version(&t.now,t.end,&t.after,&name);
+    let a = find(&t.was,find(&t.was,t.start,b"packages"),&name);
+    let b = find(&t.now,find(&t.now,t.end,b"packages"),&name);
+    let moved = differ(&t.was,a,&t.now,b);
+    let row = cert_value::table(&mut d);
+    cert_value::push(&mut d,list,row);
+    cert_value::put_text(&mut d,row,b"package",&name);
+    if moved { cert_value::put_text(&mut d,row,b"outcome",b"moved"); } else { cert_value::put_text(&mut d,row,b"outcome",b"kept"); }
+    endpoint(&mut d,row,b"old",&from,&t.was,a);
+    endpoint(&mut d,row,b"new",&to,&t.now,b);
+    let rest = newer(&t.passed,&name,parts(&to));
+    let entries = cert_value::put_array(&mut d,row,b"not_taken");
+    let mut i = 0usize;
+    while i < rest.len() decreases rest.len()-i {
+        let one = cert_value::table(&mut d);
+        cert_value::push(&mut d,entries,one);
+        let other = member(&t.passed,rest[i],b"version");
+        let kind = src_solve::kind_label(&t.passed,rest[i]);
+        let reason = member(&t.passed,rest[i],b"reason");
+        cert_value::put_text(&mut d,one,b"version",&other);
+        cert_value::put_text(&mut d,one,b"kind",&kind);
+        cert_value::put_text(&mut d,one,b"reason",&reason);
+        put_copy(&mut d,one,b"held",&t.passed,find(&t.passed,rest[i],b"held"));
+        i += 1;
+    }
+    if moved { return; }
+    if find(&t.was,t.start,b"registry") == NONE { cert_value::put_text(&mut d,row,b"reason",b"the catalog proposes the locked pin"); }
+    else if rest.len() == 0 { cert_value::put_text(&mut d,row,b"reason",b"the supplied index has no newer release"); }
+    else { cert_value::put_text(&mut d,row,b"reason",b"no newer release is admissible"); }
+}
+
+pub fn targets(t: &Sides, names: &Doc, table: usize, d: &mut Doc, list: usize) uses alloc {
+    let all = cert_value::members(&names,table);
+    let mut i = 0usize;
+    while i < all.len() decreases all.len()-i {
+        let name = key(&names,all[i]);
+        target(&t,&name,&mut d,list);
+        i += 1;
+    }
+}
+
+const SOURCES: usize = 0;
+const POLICIES: usize = 1;
+
+// One value for each pinned package: its source digest, its policy or the
+// capabilities that it grants.
+fn values(g: &Graph, a: &Doc, lock: usize, which: usize, d: &mut Doc) -> usize uses alloc {
+    let made = cert_value::table(&mut d);
+    let mut p = first(&a,find(&a,lock,b"packages"));
+    while p != NONE {
+        let name = key(&a,p);
+        let n = src_graph::node(&g,&name);
+        if which == SOURCES {
+            let digest = cmd_replace::source_digest(&g,n);
+            cert_value::put_text(&mut d,made,&name,&digest);
+        } else if which == POLICIES {
+            put_copy(&mut d,made,&name,&g.d,find(&g.d,n,b"policy"));
+        } else {
+            put_copy(&mut d,made,&name,&g.d,find(&g.d,find(&g.d,n,b"manifest"),b"capabilities"));
+        }
+        p = next(&a,p);
+    }
+    made
+}
+
+fn compared(t: &Sides, which: usize, d: &mut Doc, review: usize, name: &[u8]) uses alloc {
+    let mut a = cert_value::new();
+    let i = values(&t.before,&t.was,t.start,which,&mut a);
+    let mut b = cert_value::new();
+    let j = values(&t.after,&t.now,t.end,which,&mut b);
+    let list = cert_value::put_array(&mut d,review,&name);
+    changes(&a,i,&b,j,&mut d,list);
+}
+
+fn put_missing(w: &Doc, a: usize, b: usize, d: &mut Doc, review: usize, name: &[u8]) uses alloc {
+    let list = cert_value::put_array(&mut d,review,&name);
+    let all = cert_value::members(&w,a);
+    let mut i = 0usize;
+    while i < all.len() decreases all.len()-i {
+        let package = key(&w,all[i]);
+        if find(&w,b,&package) == NONE { cert_value::push_text(&mut d,list,&package); }
+        i += 1;
+    }
+}
+
+// What a registry selection adds to a review.
+fn registries(t: &Sides, a: usize, b: usize, d: &mut Doc, review: usize) uses alloc {
+    let name = member(&t.now,b,b"name");
+    cert_value::put_text(&mut d,review,b"registry",&name);
+    let starting = member(&t.was,a,b"index_digest");
+    cert_value::put_text(&mut d,review,b"starting_index",&starting);
+    let proposed = member(&t.now,b,b"index_digest");
+    cert_value::put_text(&mut d,review,b"proposed_index",&proposed);
+    let versions = cert_value::put_array(&mut d,review,b"versions");
+    changes(&t.was,find(&t.was,a,b"versions"),&t.now,find(&t.now,b,b"versions"),&mut d,versions);
+    let mut c = first(&d,versions);
+    while c != NONE {
+        let from = find(&d,c,b"old");
+        let to = find(&d,c,b"new");
+        if cert_value::kind(&d,from) == cert_value::STRING && cert_value::kind(&d,to) == cert_value::STRING {
+            let old_words = text(&d,from);
+            let new_words = text(&d,to);
+            if src_index::order(parts(&new_words),parts(&old_words)) == 0 { cert_value::put_flag(&mut d,c,b"downgrade",true); }
+        }
+        c = next(&d,c);
+    }
+    let bypassed = cert_value::put_array(&mut d,review,b"bypassed");
+    let excluded = cert_value::put_array(&mut d,review,b"excluded");
+    let mut p = NONE;
+    if cert_value::count(&t.passed) > 0 { p = first(&t.passed,0); }
+    while p != NONE {
+        let kind = cert_value::value(&t.passed,find(&t.passed,p,b"kind"));
+        if kind == src_solve::BYPASSED || kind == src_solve::EXCLUDED {
+            let row = cert_value::table(&mut d);
+            if kind == src_solve::BYPASSED { cert_value::push(&mut d,bypassed,row); } else { cert_value::push(&mut d,excluded,row); }
+            put_copy(&mut d,row,b"name",&t.passed,find(&t.passed,p,b"name"));
+            put_copy(&mut d,row,b"version",&t.passed,find(&t.passed,p,b"version"));
+            put_copy(&mut d,row,b"reason",&t.passed,find(&t.passed,p,b"reason"));
+            if kind == src_solve::EXCLUDED { put_copy(&mut d,row,b"held",&t.passed,find(&t.passed,p,b"held")); }
+        }
+        p = next(&t.passed,p);
+    }
+}
+
+pub fn proposal(t: &Sides, names: &Doc, table: usize, d: &mut Doc) -> usize uses alloc {
+    let made = cert_value::table(&mut d);
+    let asked = cert_value::put_array(&mut d,made,b"packages");
+    let all = cert_value::members(&names,table);
+    let mut i = 0usize;
+    while i < all.len() decreases all.len()-i {
+        let name = key(&names,all[i]);
+        cert_value::push_text(&mut d,asked,&name);
+        i += 1;
+    }
+    let root = src_lock::root(&t.was,t.start);
+    cert_value::put_text(&mut d,made,b"root",&root);
+    let roots = cert_value::put_array(&mut d,made,b"affected_roots");
+    cert_value::push_text(&mut d,roots,&root);
+    let starting = src_lock::digest(&t.was,t.start);
+    let proposed = src_lock::digest(&t.now,t.end);
+    cert_value::put_text(&mut d,made,b"starting_lock",&starting);
+    cert_value::put_text(&mut d,made,b"proposed_lock",&proposed);
+    let a = src_lock::bytes(&t.was,t.start);
+    let b = src_lock::bytes(&t.now,t.end);
+    cert_value::put_flag(&mut d,made,b"unchanged",is(&a,&b));
+    let rows = cert_value::put_array(&mut d,made,b"targets");
+    targets(&t,&names,table,&mut d,rows);
+    // A package that moves between a pin and an editable directory stays
+    // selected.
+    let mut w = cert_value::new();
+    let first_set = cert_value::table(&mut w);
+    let second_set = cert_value::table(&mut w);
+    selected(&t.was,t.start,&mut w,first_set);
+    selected(&t.now,t.end,&mut w,second_set);
+    put_missing(&w,second_set,first_set,&mut d,made,b"introduced");
+    put_missing(&w,first_set,second_set,&mut d,made,b"dropped");
+    let pins = cert_value::put_array(&mut d,made,b"pins");
+    changes(&t.was,find(&t.was,t.start,b"packages"),&t.now,find(&t.now,t.end,b"packages"),&mut d,pins);
+    let moves = cert_value::put_array(&mut d,made,b"edges");
+    edges(&t,&mut d,moves);
+    compared(&t,SOURCES,&mut d,made,b"source_snapshots");
+    compared(&t,POLICIES,&mut d,made,b"policies");
+    compared(&t,2,&mut d,made,b"capabilities");
+    cert_value::put_text(&mut d,made,b"proof_impact",b"pending");
+    let from = find(&t.was,t.start,b"registry");
+    let to = find(&t.now,t.end,b"registry");
+    if from != NONE && to != NONE { registries(&t,from,to,&mut d,made); }
+    made
+}
+
+// The text of a value, or nothing when it is no text.
+fn words_of(d: &Doc, n: usize) -> Vec<u8> uses alloc {
+    if n == NONE || cert_value::kind(&d,n) != cert_value::STRING { return cert_text::copy(b""); }
+    text(&d,n)
+}
+
+fn part(d: &Doc, n: usize, name: &[u8]) -> Vec<u8> uses alloc { words_of(&d,find(&d,n,&name)) }
+
+fn say(r: &Reporter, template: &[u8], a: &[u8], b: &[u8], c: &[u8]) uses alloc,io {
+    let words = fill(&template,&a,&b,&c);
+    cmd_report::text(&r,&words);
+}
+
+fn start(d: &Doc, n: usize, name: &[u8]) -> usize {
+    let list = find(&d,n,&name);
+    if list == NONE || cert_value::kind(&d,list) != cert_value::ARRAY { return NONE; }
+    first(&d,list)
+}
+
+// `:LINE:COLUMN` of a declaration that is still in its manifest.
+fn put_location(out: &mut Vec<u8>, d: &Doc, n: usize) uses alloc {
+    let line = find(&d,n,b"line");
+    let column = find(&d,n,b"column");
+    if line == NONE || column == NONE || cert_value::kind(&d,line) != cert_value::INTEGER { return; }
+    byte(&mut out,58);
+    cert_text::signed(&mut out,cert_value::value(&d,line));
+    byte(&mut out,58);
+    cert_text::signed(&mut out,cert_value::value(&d,column));
+}
+
+// A recorded source request as its manifest spells it.
+fn put_request(out: &mut Vec<u8>, d: &Doc, n: usize) uses alloc {
+    if n != NONE && cert_value::kind(&d,n) == cert_value::STRING {
+        let path = text(&d,n);
+        put(&mut out,b"path ");
+        quoted(&mut out,&path);
+    } else if n != NONE && cert_value::kind(&d,n) == cert_value::TABLE {
+        put(&mut out,b"version ");
+        cert_value::put_canonical(&mut out,&d,find(&d,n,b"version"));
+        put(&mut out,b" from registry ");
+        cert_value::put_canonical(&mut out,&d,find(&d,n,b"registry"));
+    } else { put(&mut out,b"absent"); }
+}
+
+// ` [dependencies.NAME]  REQUEST → REQUEST` and the end of the line.
+fn put_requests(out: &mut Vec<u8>, d: &Doc, n: usize, name: &[u8]) uses alloc {
+    put_location(&mut out,&d,n);
+    let head = fill(b" [dependencies.{}]  ",&name,b"",b"");
+    put(&mut out,&head);
+    put_request(&mut out,&d,find(&d,n,b"old"));
+    put(&mut out,&ARROW);
+    put_request(&mut out,&d,find(&d,n,b"new"));
+    byte(&mut out,10);
+}
+
+pub const ARROW: [u8; 5] = b" \xe2\x86\x92 ";
+
+fn show_declarations(r: &Reporter, d: &Doc, review: usize) uses alloc,io {
+    let t = find(&d,review,b"declarations");
+    if t == NONE { return; }
+    let mut c = start(&d,t,b"requests");
+    while c != NONE {
+        let package = part(&d,c,b"package");
+        let manifest = part(&d,c,b"manifest");
+        let dependency = part(&d,c,b"dependency");
+        let mut out = fill(b"Declaration {} {}",&package,&manifest,b"");
+        put_requests(&mut out,&d,c,&dependency);
+        cmd_report::text(&r,&out);
+        c = next(&d,c);
+    }
+    c = start(&d,t,b"added");
+    while c != NONE {
+        let package = part(&d,c,b"package");
+        let manifest = part(&d,c,b"manifest");
+        say(&r,b"Editable package added {} {}\n",&package,&manifest,b"");
+        c = next(&d,c);
+    }
+    c = start(&d,t,b"removed");
+    while c != NONE {
+        let package = words_of(&d,c);
+        say(&r,b"Editable package removed {}\n",&package,b"",b"");
+        c = next(&d,c);
+    }
+}
+
+fn show_outcome(r: &Reporter, d: &Doc, c: usize, title: &[u8]) uses alloc,io {
+    let name = part(&d,c,b"package");
+    let from = part(&d,find(&d,c,b"old"),b"version");
+    let to = part(&d,find(&d,c,b"new"),b"version");
+    let outcome = part(&d,c,b"outcome");
+    let moved = is(&outcome,b"moved");
+    let mut out = fill(b"{} {}  ",&title,&name,b"");
+    if moved && is(&from,&to) {
+        let tail = fill(b"moved to another pin of {}\n",&to,b"",b"");
+        put(&mut out,&tail);
+    } else if moved {
+        let tail = fill(b"moved {}{}{}\n",&from,&ARROW,&to);
+        put(&mut out,&tail);
+    } else {
+        let reason = part(&d,c,b"reason");
+        let tail = fill(b"kept {}: {}\n",&from,&reason,b"");
+        put(&mut out,&tail);
+    }
+    cmd_report::text(&r,&out);
+    let mut p = start(&d,c,b"causes");
+    while p != NONE {
+        let package = part(&d,p,b"package");
+        let manifest = part(&d,p,b"manifest");
+        let mut cause = fill(b"  by {} {}",&package,&manifest,b"");
+        put_requests(&mut cause,&d,p,&name);
+        cmd_report::text(&r,&cause);
+        p = next(&d,p);
+    }
+    p = start(&d,c,b"not_taken");
+    while p != NONE {
+        let version_ = part(&d,p,b"version");
+        let kind = part(&d,p,b"kind");
+        let reason = part(&d,p,b"reason");
+        let mut line = fill(b"  {}@{} not taken ({}): ",&name,&version_,&kind);
+        put(&mut line,&reason);
+        byte(&mut line,10);
+        cmd_report::text(&r,&line);
+        let mut h = start(&d,p,b"held");
+        while h != NONE {
+            let package = part(&d,h,b"package");
+            let held = part(&d,h,b"version");
+            say(&r,b"    held {}@{} would have to move\n",&package,&held,b"");
+            h = next(&d,h);
+        }
+        p = next(&d,p);
+    }
+}
+
+fn show_passed(r: &Reporter, passed: &Doc, kind: i64, title: &[u8]) uses alloc,io {
+    let mut p = NONE;
+    if cert_value::count(&passed) > 0 { p = first(&passed,0); }
+    while p != NONE {
+        if cert_value::value(&passed,find(&passed,p,b"kind")) == kind {
+            let name = part(&passed,p,b"name");
+            let version_ = part(&passed,p,b"version");
+            let reason = part(&passed,p,b"reason");
+            let mut line = fill(b"{} {}@{}: ",&title,&name,&version_);
+            put(&mut line,&reason);
+            byte(&mut line,10);
+            cmd_report::text(&r,&line);
+        }
+        p = next(&passed,p);
+    }
+}
+
+fn show_findings(r: &Reporter, d: &Doc, review: usize) uses alloc,io {
+    let t = find(&d,review,b"registry_findings");
+    if t == NONE { return; }
+    let all = cert_value::members(&d,t);
+    let mut i = 0usize;
+    while i < all.len() decreases all.len()-i {
+        let side = key(&d,all[i]);
+        let mut f = first(&d,all[i]);
+        while f != NONE {
+            let mut out = fill(b"{} selection: ",&side,b"",b"");
+            src_index::put_finding(&mut out,&d,f);
+            byte(&mut out,10);
+            cmd_report::text(&r,&out);
+            f = next(&d,f);
+        }
+        i += 1;
+    }
+}
+
+const FIELDS: [u8; 60] = b"versions pins edges source_snapshots policies capabilities x";
+const TITLES: [u8; 63] = b"Version\nPin\nDependency\nPackage sources\nPolicy\nCapabilities\nlast";
+
+fn show_changes(r: &Reporter, d: &Doc, review: usize) uses alloc,io {
+    let mut i = 0usize;
+    while i < 6 decreases 6-i {
+        let field = cert_text::word(&FIELDS,i);
+        let title = cert_text::line(&TITLES,i);
+        let mut c = start(&d,review,&field);
+        while c != NONE {
+            let mut out = cert_text::copy(&title);
+            byte(&mut out,32);
+            if i == 2 {
+                let from = part(&d,c,b"from");
+                let to = part(&d,c,b"to");
+                put(&mut out,&from);
+                put(&mut out,&ARROW);
+                put(&mut out,&to);
+            } else {
+                let package = part(&d,c,b"package");
+                put(&mut out,&package);
+            }
+            put(&mut out,b"  ");
+            cert_value::put_canonical(&mut out,&d,find(&d,c,b"old"));
+            put(&mut out,&ARROW);
+            cert_value::put_canonical(&mut out,&d,find(&d,c,b"new"));
+            if cert_value::is_true(&d,find(&d,c,b"downgrade")) { put(&mut out,b" (downgrade)"); }
+            byte(&mut out,10);
+            cmd_report::text(&r,&out);
+            c = next(&d,c);
+        }
+        i += 1;
+    }
+}
+
+fn show_editable(r: &Reporter, d: &Doc, review: usize) uses alloc,io {
+    let mut c = start(&d,review,b"editable");
+    while c != NONE {
+        let package = part(&d,c,b"package");
+        let manifest = part(&d,c,b"manifest");
+        let policy = part(&d,c,b"policy");
+        let mut out = fill(b"Editable {} {}  capabilities ",&package,&manifest,b"");
+        cert_value::put_canonical(&mut out,&d,find(&d,c,b"capabilities"));
+        let tail = fill(b"  policy {}\n",&policy,b"",b"");
+        put(&mut out,&tail);
+        cmd_report::text(&r,&out);
+        c = next(&d,c);
+    }
+}
+
+// A label in the words of the reference.
+pub fn spoken(label: &[u8]) -> Vec<u8> uses alloc {
+    if is(&label,b"certified_compatible") { return cert_text::copy(b"certified compatible"); }
+    if is(&label,b"certified_incompatible") { return cert_text::copy(b"certified incompatible"); }
+    cert_text::copy(b"unchecked")
+}
+
+fn put_part(out: &mut Vec<u8>, d: &Doc, n: usize, name: &[u8], absent: &[u8]) uses alloc {
+    let words = part(&d,n,&name);
+    if words.len() > 0 { put(&mut out,&words); } else { put(&mut out,&absent); }
+}
+
+fn show_compatibility(r: &Reporter, d: &Doc, review: usize) uses alloc,io {
+    let mut c = start(&d,review,b"compatibility");
+    while c != NONE {
+        let package = part(&d,c,b"package");
+        let mut out = fill(b"Compatibility {} ",&package,b"",b"");
+        put_part(&mut out,&d,c,b"old_version",b"editable");
+        put(&mut out,&ARROW);
+        put_part(&mut out,&d,c,b"new_version",b"editable");
+        put(&mut out,b"  ");
+        let label = part(&d,c,b"label");
+        let shown = spoken(&label);
+        put(&mut out,&shown);
+        if is(&shown,b"unchecked") {
+            put(&mut out,b": ");
+            put_part(&mut out,&d,c,b"reason",b"no reason given");
+        } else {
+            put(&mut out,b" by certificate ");
+            put_part(&mut out,&d,c,b"certificate",b"unknown");
+        }
+        put(&mut out,b"\n  closures ");
+        put_part(&mut out,&d,c,b"from",b"unavailable");
+        put(&mut out,&ARROW);
+        put_part(&mut out,&d,c,b"to",b"unavailable");
+        byte(&mut out,10);
+        cmd_report::text(&r,&out);
+        c = next(&d,c);
+    }
+    if !cert_value::is_true(&d,find(&d,review,b"require_certified")) { return; }
+    if cert_value::is_true(&d,find(&d,review,b"apply_allowed")) {
+        cmd_report::text(&r,b"Update policy requires certified compatibility: every changed package is certified compatible.\n");
+    } else {
+        cmd_report::text(&r,b"Update policy requires certified compatibility: --apply is refused until every changed package is certified compatible.\n");
+    }
+}
+
+fn show_head(r: &Reporter, d: &Doc, review: usize, applied: bool) uses alloc,io {
+    let root = part(&d,review,b"root");
+    let names = cmd_inputs::joined(&d,find(&d,review,b"packages"),b", ");
+    let mut out: Vec<u8> = vec_new();
+    if applied { put(&mut out,b"Applied update"); } else { put(&mut out,b"Preview update"); }
+    if names.len() > 0 {
+        put(&mut out,b" of ");
+        put(&mut out,&names);
+    }
+    let tail = fill(b" for {}\n",&root,b"",b"");
+    put(&mut out,&tail);
+    cmd_report::text(&r,&out);
+    let a = part(&d,review,b"starting_lock");
+    let b = part(&d,review,b"proposed_lock");
+    say(&r,b"Starting lock {}\nProposed lock {}\n",&a,&b,b"");
+    if find(&d,review,b"proposed_index") != NONE {
+        let from = part(&d,review,b"starting_index");
+        let to = part(&d,review,b"proposed_index");
+        say(&r,b"Starting index {}\nProposed index {}\n",&from,&to,b"");
+    }
+    if !cert_value::is_true(&d,find(&d,review,b"unchanged")) { return; }
+    if applied { cmd_report::text(&r,b"Nothing changed: the proposed lock equals the starting lock.\n"); }
+    else { cmd_report::text(&r,b"Nothing would change: the proposed lock equals the starting lock.\n"); }
+}
+
+fn show_names(r: &Reporter, d: &Doc, review: usize, field: &[u8], title: &[u8]) uses alloc,io {
+    let mut c = start(&d,review,&field);
+    while c != NONE {
+        let name = words_of(&d,c);
+        say(&r,b"{} {}\n",&title,&name,b"");
+        c = next(&d,c);
+    }
+}
+
+pub fn show(r: &Reporter, d: &Doc, review: usize, passed: &Doc, applied: bool) uses alloc,io {
+    show_head(&r,&d,review,applied);
+    show_declarations(&r,&d,review);
+    let mut c = start(&d,review,b"forced");
+    while c != NONE { show_outcome(&r,&d,c,b"Forced"); c = next(&d,c); }
+    c = start(&d,review,b"targets");
+    while c != NONE { show_outcome(&r,&d,c,b"Target"); c = next(&d,c); }
+    show_passed(&r,&passed,src_solve::BYPASSED,b"bypassed");
+    show_passed(&r,&passed,src_solve::EXCLUDED,b"excluded");
+    show_findings(&r,&d,review);
+    show_names(&r,&d,review,b"introduced",b"Introduced");
+    show_names(&r,&d,review,b"dropped",b"Dropped");
+    c = start(&d,review,b"transitions");
+    while c != NONE {
+        let package = part(&d,c,b"package");
+        let from = part(&d,c,b"old");
+        let to = part(&d,c,b"new");
+        let mut out = fill(b"Transition {}  {}",&package,&from,b"");
+        put(&mut out,&ARROW);
+        put(&mut out,&to);
+        byte(&mut out,10);
+        cmd_report::text(&r,&out);
+        c = next(&d,c);
+    }
+    show_changes(&r,&d,review);
+    show_editable(&r,&d,review);
+    show_compatibility(&r,&d,review);
+    let digest = part(&d,review,b"proposal_digest");
+    say(&r,b"Proof impact pending goal regeneration.\nProposal {}\n",&digest,b"",b"");
+}

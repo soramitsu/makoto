@@ -1,0 +1,141 @@
+// Scalar root fits. Labels are part of the training header, but each
+// held-out graph has a blank label.
+use search::WORDS;
+
+fn pair(a: u64, b: u64) -> u64 { a+256*b }
+
+// Two features at the sender, one edge to the root. The training
+// labels include the negative difference clipped to zero.
+fn one_hop() -> Option<u8> uses alloc {
+    let rows = [2u64,1,1,0, pair(0,0),0,65536,0,
+                2,1,1,7, pair(7,0),0,65536,0,
+                2,1,1,8, pair(11,3),0,65536,0,
+                2,1,1,0, pair(1,9),0,65536,0];
+    let fitted = search::fit(&rows,2,0,1,2)?;
+    if fitted.len() != WORDS { return None; }
+    let held = [2u64,1,1,0,pair(42,9),0,65536,0];
+    network::predict(&held,&fitted)
+}
+
+#[test]
+fn one_hop_difference_at_an_unseen_root() uses alloc {
+    assert one_hop() == Some(33u8);
+}
+
+fn chain(source: u64, first: u64, last: u64, label: u64) -> [u64;11] {
+    [3u64,2,2,label,source,pair(1,2),pair(4,2),65536,first,131073,last]
+}
+
+fn difference(model: &[u64]) {
+    assert model.len() == WORDS;
+    assert model[357] == 2 && model[358] == 2 && model[359] == 2 && model[360] == 2;
+    // Identity projections and incoming matrices, no local state or bias.
+    for i in 0usize..2 {
+        for j in 0usize..2 {
+            let weight = if i == j { 256u64 } else { 255u64 };
+            assert model[8*i+j] == weight && model[32+8*i+j] == weight;
+            for k in 0usize..2 {
+                let layer = 64+36*k;
+                assert model[layer+4*i+j] == 255;
+                assert model[layer+16+4*i+j] == weight;
+            }
+        }
+        assert model[96+i] == 255 && model[132+i] == 255;
+    }
+    assert model[352] == 256 && model[353] == 254 && model[356] == 255;
+}
+
+fn clipped_fit() -> Option<()> uses alloc {
+    let sources = [0u64,pair(3,1),3,pair(0,10),pair(1,12),pair(250,130),pair(230,110),pair(17,230)];
+    let first = [0u64,0,0,5,3,pair(30,10),pair(30,10),pair(100,10)];
+    let last = [0u64,0,0,0,10,pair(15,15),pair(15,15),pair(13,105)];
+    let labels = [0u64,2,3,0,2,100,120,0];
+    let mut rows = [0u64;88];
+    for i in 0usize..8 {
+        let g = chain(sources[i],first[i],last[i],labels[i]);
+        for j in 0usize..11 { rows[11*i+j] = g[j]; }
+    }
+    let models = search::fit(&rows,2,2,8,2)?;
+    assert models.len() == 2*WORDS;
+    difference(&models[WORDS..models.len()]);
+    let limited = search::fit(&rows,2,2,2,2)?;
+    assert limited.len() == models.len();
+    for i in 0usize..models.len() { assert models[i] == limited[i]; }
+    for i in 0usize..8 {
+        let at = 11*i;
+        assert network::predict(&rows[at..at+11],&models[WORDS..models.len()]) == Some(labels[i] as u8);
+    }
+    // The intermediate difference is negative, but the final one is positive.
+    let unseen = chain(pair(4,40),pair(1,7),pair(60,12),0);
+    assert network::predict(&unseen,&models[WORDS..models.len()]) == Some(6u8);
+    for width in 3usize..5 {
+        let wide = search::fit(&rows,2,2,2,width)?;
+        assert wide.len() == 2*WORDS && wide[WORDS+359] == width as u64;
+        assert network::predict(&unseen,&wide[WORDS..wide.len()]) == Some(6u8);
+    }
+    Some(())
+}
+
+#[test]
+fn fits_two_independently_clipped_channels_from_root_labels() uses alloc {
+    assert clipped_fit() == Some(());
+}
+
+fn signed_fit() -> Option<()> uses alloc {
+    // One self-loop per vertex. Channel zero occupies the low byte.
+    let vertices = [0u64,1,0x100,0x10000,0x1000000,0x0402030f,0x0301ff00,0x02ff070d];
+    let labels = [13u64,14,12,15,11,21,0,255];
+    let mut rows = [0u64;56];
+    for i in 0usize..8 {
+        let g = [1u64,1,0,labels[i],vertices[i],0,0];
+        for j in 0usize..7 { rows[7*i+j] = g[j]; }
+    }
+    let model = search::fit(&rows,4,0,1,4)?;
+    assert model.len() == WORDS && model[359] == 4;
+    // Coefficients [1,-1,2,-2] and bias 13, all offset by 255.
+    let expected = [256u64,254,257,253,268];
+    for i in 0usize..5 { assert model[352+i] == expected[i]; }
+    let unseen = [1u64,1,0,0,0x010c0204,0,0];
+    assert network::predict(&unseen,&model) == Some(37u8);
+    Some(())
+}
+
+#[test]
+fn all_four_channels_contribute_to_the_learned_signed_readout() uses alloc {
+    assert signed_fit() == Some(());
+}
+
+fn delayed_fit() -> Option<()> uses alloc {
+    // Only vertices 0..8 can reach the root. The other 1015 have
+    // self-loops and must not affect the learned path lengths.
+    let mut g = [0u64;3074];
+    g[0] = 1024; g[1] = 1023; g[2] = 8;
+    for i in 0usize..8 {
+        g[1028+2*i] = (i as u64)+65536*((i+1) as u64);
+    }
+    for i in 9usize..1024 { g[1028+2*(i-1)] = (i as u64)*65537; }
+    let x = [0u64,12,12,0,1,200];
+    let y = [0u64,0,4,5,1,250];
+    let labels = [0u64,12,16,5,2,255];
+    let mut rows: Vec<u64> = vec_new();
+    assert vec_try_reserve(&mut rows,6*g.len());
+    for i in 0usize..6 {
+        g[3] = labels[i]; g[4] = x[i]; g[5] = y[i];
+        for j in 0usize..g.len() { vec_push(&mut rows,g[j]); }
+    }
+    let models = search::fit(&rows,1,0,8,2)?;
+    assert models.len() == 8*WORDS;
+    let at = 7*WORDS;
+    assert models[at+359] == 2 && models[at+360] == 8;
+    assert models[at+352] == 256 && models[at+353] == 256;
+    // Layer six delays the first channel locally in the second channel.
+    assert models[at+64+36*5+4] == 256;
+    g[3] = 0; g[4] = 19; g[5] = 71;
+    assert network::predict(&g,&models[at..models.len()]) == Some(90u8);
+    Some(())
+}
+
+#[test]
+fn eight_hops_recover_both_distances_from_one_scalar_channel() uses alloc {
+    assert delayed_fit() == Some(());
+}

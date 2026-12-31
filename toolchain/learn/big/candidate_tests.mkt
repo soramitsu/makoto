@@ -271,6 +271,56 @@ fn invalid_shapes_and_stale_responses_do_not_publish_rows() uses alloc {
 }
 
 #[test]
+fn unguided_pool_uses_original_indices_and_exact_costs() uses alloc {
+    let big = 1BigInt << 2000;
+    let mut rows: Vec<BigInt> = vec_new();
+    let mut ids: Vec<usize> = vec_new();
+    let mut costs: Vec<BigInt> = vec_new();
+    assert vec_try_reserve(&mut rows,4);
+    vec_push(&mut rows,-big);
+    vec_push(&mut rows,-big);
+    vec_push(&mut rows,big-1);
+    vec_push(&mut rows,big);
+    let offsets = [2u64,0,1,3];
+    let mut c = candidates::new(&rows,1,10,None,None);
+    for j in 0usize..4 {
+        let i = match candidates::next(&mut c,&rows,&ids,&costs) {
+            Some(k) => k, None => 4usize,
+        };
+        assert i < 4;
+        for k in 0usize..j { assert ids[k] != i; }
+        assert candidates::record(&mut c,&mut ids,&mut costs,i,Some(big+(offsets[i] as BigInt)));
+    }
+    assert c.stop == run::EXHAUSTED && c.calls == 4;
+    assert ids[c.best] == 1 && costs[c.best] == big;
+}
+
+#[test]
+fn unguided_pool_stops_at_the_measured_target() uses alloc {
+    let mut rows: Vec<BigInt> = vec_new();
+    let mut ids: Vec<usize> = vec_new();
+    let mut costs: Vec<BigInt> = vec_new();
+    assert vec_try_reserve(&mut rows,3000);
+    for i in 0usize..3000 {
+        vec_push(&mut rows,((mix(i as u64) as BigInt) << 400)+(i as BigInt));
+    }
+    let mut c = candidates::new(&rows,1,12,Some(0BigInt),None);
+    for j in 0usize..12 {
+        let i = match candidates::next(&mut c,&rows,&ids,&costs) {
+            Some(k) => k, None => 3000usize,
+        };
+        assert i < 3000;
+        for k in 0usize..j { assert ids[k] != i; }
+        let diff = rows[i]-rows[1234];
+        let cost = if diff < 0 { -diff } else { diff };
+        assert candidates::record(&mut c,&mut ids,&mut costs,i,Some(cost));
+        if c.stop != run::ACTIVE { break; }
+    }
+    assert c.stop == run::TARGET && c.calls <= 12;
+    assert ids[c.best] == 1234 && costs[c.best] == 0;
+}
+
+#[test]
 fn last_measurement_reports_the_strongest_stop() uses alloc {
     let mut rows: Vec<BigInt> = vec_new();
     assert vec_try_reserve(&mut rows,1);

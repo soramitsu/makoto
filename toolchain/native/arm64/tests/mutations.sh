@@ -67,7 +67,7 @@ all() {
     mutant shift-bound generate.mkt 'fault_if(&mut w, encode::HS, 0, flow::SHIFT);' 'fault_if(&mut w, encode::HI, 0, flow::SHIFT);' sweep:shl_ '^shl_u8.*chapter 01 101'
     mutant shift-loss generate.mkt 'put(&mut w, encode::shift_right(17, 16, count, signed(t)));' 'put(&mut w, encode::shift_right(17, 16, count, false));' sweep:shl_ '^shl_i64_by'
     mutant high-product generate.mkt 'encode::SMULH' 'encode::UMULH' sweep:mul_ '^mul_i64.*got'
-    mutant cast-sign generate.mkt '(from == U64 && signed(to))' '(from == flow::VOID)' sweep:cast_ '^cast_u64_i64.*got 0 .*chapter 01 101'
+    mutant cast-sign generate.mkt '(from == U64 && signed(to))' '(from == flow::VOID)' sweep:cast_ '^cast_u64_i8.*got 0 .*chapter 01 101'
     mutant cast-range generate.mkt 'if width(to) < 64 { fits(&mut w, n, to); }' 'if width(to) < 32 { fits(&mut w, n, to); }' sweep:cast_ '^cast_[a-z0-9]*_[iu]32.*got 0 .*chapter 01 101'
     mutant extension generate.mkt 'if width(t) < 64 { put(&mut w, encode::extend(d, d,' 'if width(t) < 32 { put(&mut w, encode::extend(d, d,' sweep:addw_ '^addw_[iu]32'
     mutant narrow-sign encode.mkt 'if signed { size + 4 }' 'if signed { size }' sweep:add_ '^add_i8.*got'
@@ -84,13 +84,13 @@ all() {
     # A register that is written twice must not count as a constant, and a
     # parameter has been written once.
     mutant always-twice generate.mkt '&& writes[r] == 1 {' '&& writes[r] >= 1 {' random "$result|$fault|status|refused"
-    mutant always-parameter generate.mkt '..b.parameters { writes[r] = 1; }' '..b.parameters { writes[r] = 0; }' random "$result|$fault|status|refused"
+    mutant always-parameter generate.mkt '..b.parameters { writes[r] = 1; }' '..b.parameters { writes[r] = 0; }' calls "$result"
     # A shared home while the value that was there is still needed.
     mutant shared-carried generate.mkt 'if w.free.len() > 0 && w.carried[r] == 0 {' 'if w.free.len() > 0 {' calls "$result"
     mutant shared-free generate.mkt 'if h == NONE || w.carried[r] == 1 { return; }' 'if h == NONE { return; }' random "$result|$fault|status"
     # Calls.
     mutant stack-parameter generate.mkt '16 + 8 * (r - 8)' '8 * (r - 8)' calls "$result|status"
-    mutant stack-argument generate.mkt 'x, SP, 8 * (i - 8));' 'x, SP, 8 * (i - 7));' calls "$result"
+    mutant stack-argument generate.mkt 'x, SP, 8 * (i - 8));' 'x, SP, 8 * (i - 7));' calls "$result|status"
     mutant outgoing check.mkt '(b.most_arguments - 7) / 2 * 16' '(b.most_arguments - 8) / 2 * 16' calls "$result|status"
     mutant permutation generate.mkt 'if i < 8 && held < FIRST && held != i &&' 'if i < 8 && held < FIRST && held > i &&' calls "$result"
     mutant returned generate.mkt 'if held != ABSENT && held != 0 {' 'if held != ABSENT && held >= FIRST {' calls "$result|status"
@@ -119,8 +119,8 @@ all() {
     mutant relocation object.mkt '0x4c000000' '0x5c000000' encodings 'PAGOF12'
     mutant import object.mkt 'if n == 5 { flow::push_bytes(&mut strings, b"_mk_print_bytes\0"); }' 'if n == 5 { flow::push_bytes(&mut strings, b"_mk_eprint_bytes\0"); }' encodings 'print_bytes'
     # The validator.
-    mutant initialization check.mkt 'if line != NONE {' 'if false {' refusals 'expected arm64: line 10: register used before it is initialized, got ok'
-    mutant join check.mkt 'missing[to] = missing[to] | out;' 'missing[to] = out;' refusals 'expected arm64: line [0-9]*: register used before it is initialized, got (ok|arm64: line)|program'
+    mutant initialization check.mkt 'if line != NONE {' 'if false {' refusals 'expected arm64: line [0-9]*: register used before it is initialized, got ok'
+    mutant join check.mkt 'missing[to] = missing[to] | out;' 'missing[to] = out;' refusals 'expected arm64: line 18: register used before it is initialized, got arm64: line 19'
     mutant groups check.mkt 'let group = number / 64;' 'let group = number / 65;' refusals 'expected arm64|stopped'
     mutant frame-limit check.mkt 'const FRAME: usize = 0x7fffffff;' 'const FRAME: usize = 0x8000000f;' refusals 'one frame is exceeded, got ok'
     mutant call-types check.mkt 'if p.passed[from + k] != p.parameters[first + k] {' 'if false {' refusals 'argument of the wrong type, got ok'
@@ -131,7 +131,7 @@ all() {
     mutant missing-at flow.mkt 'if faults(code) { position(&s, &b)?; }' '' refusals 'needs an at before it in its block, got ok'
     mutant class-none flow.mkt 'if c == NONE || c == 0 {' 'if c == NONE {' refusals 'unknown fault class, got'
     mutant offset-range flow.mkt 'const MOST: usize = 0x7fffffff;' 'const MOST: usize = 0x80000000;' refusals 'expected arm64: .*(range|exceeded), got'
-    mutant trailing flow.mkt 'if s.at != text.len() {' 'if false {' refusals 'text after end, got ok'
+    mutant trailing flow.mkt 'if s.at != text.len() {' 'if false {' refusals 'expected arm64: line 4: text after end, got'
     mutant arguments flow.mkt 'if count > PARAMETERS {' 'if count > PARAMETERS + 1 {' refusals 'more than 64 arguments, got'
 }
 job=0 pids=

@@ -1,0 +1,295 @@
+// Resolve the borrowed recursive record in a checked Core image. The
+// learner uses postorder indices. The interpreter receives Option<Box<T>>
+// fields in declaration order, even when links and payloads interleave.
+use image::Image;
+use image::get;
+use image::item;
+use image::len;
+use image::tag;
+use image::payload;
+use int_heap::Heap;
+use int_heap::V;
+use core_types::ty_child;
+use observe::ALIGNED;
+use observe::LEARNED;
+use observe::SEQUENCE;
+
+#[derive(Copy)]
+pub struct Tree {
+    pub fields: usize,
+    pub links: usize,
+    pub steps: bool,
+    pub output: row_layout::Layout,
+    pub id: u64,
+    pub members: u64,
+}
+
+pub fn field(p: &Image, members: u64, i: usize) -> u64 {
+    get(&p,item(&p,members,i),core_ids::FIELDDEF_TY)
+}
+
+pub fn read(p: &Image, index: usize) -> Option<Tree> {
+    let output = row_layout::teacher(&p,index,false,true)?;
+    let f = item(&p,get(&p,p.root,core_ids::PROGRAM_FNS),index);
+    if get(&p,f,core_ids::FUNC_INTRINSIC) != 0 { return None; }
+    let effects = core_types::effect_set(&p,get(&p,f,core_ids::FUNC_EFFECTS));
+    if effects != 0 && effects != core_types::effect_bit(core_ids::EFFECT_ALLOC) { return None; }
+    let params = get(&p,f,core_ids::FUNC_PARAMS);
+    let locals = get(&p,f,core_ids::FUNC_LOCALS);
+    let n = len(&p,params);
+    if n == 0 || n > 2 || n > len(&p,locals) { return None; }
+    let first = item(&p,params,0);
+    if get(&p,first,core_ids::PARAM_LOCAL) != 0
+        || get(&p,first,core_ids::PARAM_MODE) != core_ids::PARAMMODE_REF { return None; }
+    if n == 2 {
+        let last = item(&p,params,1);
+        let ty = get(&p,item(&p,locals,1),core_ids::LOCALDECL_TY);
+        if !output.owned || get(&p,last,core_ids::PARAM_LOCAL) != 1
+            || get(&p,last,core_ids::PARAM_MODE) != core_ids::PARAMMODE_VALUE
+            || !core_types::is_int(&p,ty,core_ids::INTTY_USIZE) { return None; }
+    }
+    let root = get(&p,item(&p,locals,0),core_ids::LOCALDECL_TY);
+    if tag(&p,root) != core_ids::TY_STRUCT { return None; }
+    let id = payload(&p,root);
+    if id >= core_types::type_count(&p) as u64 { return None; }
+    let def = core_types::type_def(&p,id);
+    if tag(&p,def) != core_ids::TYPEDEF_STRUCT { return None; }
+    let members = get(&p,payload(&p,def),core_ids::STRUCTDEF_FIELDS);
+    let mut links = 0usize;
+    for i in 0usize..len(&p,members) {
+        let ty = field(&p,members,i);
+        let kind = tag(&p,ty);
+        if kind == core_ids::TY_BOOL { continue; }
+        if kind == core_ids::TY_INT && core_types::int_bits(payload(&p,ty)) <= 32 { continue; }
+        if kind != core_ids::TY_OPTION { return None; }
+        let boxed = ty_child(&p,ty);
+        if tag(&p,boxed) != core_ids::TY_BOX { return None; }
+        let child = ty_child(&p,boxed);
+        if tag(&p,child) != core_ids::TY_STRUCT || payload(&p,child) != id { return None; }
+        links += 1;
+    }
+    let fields = len(&p,members)-links;
+    if fields == 0 || fields > 16 || links == 0 || links > 2 { return None; }
+    Some(Tree { fields: fields, links: links, steps: n == 2, output: output, id: id, members: members })
+}
+
+pub fn fits(p: &Image, ty: u64, value: i64) -> bool {
+    if tag(&p,ty) == core_ids::TY_BOOL { return value == 0 || value == 1; }
+    let k = payload(&p,ty);
+    if tag(&p,ty) != core_ids::TY_INT || core_types::int_bits(k) > 32 { return false; }
+    (value as i128) >= core_types::int_min(k) && (value as i128) <= (core_types::int_max(k) as i128)
+}
+
+// Check that the postorder data describes a single tree. Reading the
+// links backwards must consume exactly the pending child subtrees.
+fn valid(p: &Image, t: Tree, nodes: &[u64]) -> bool uses alloc {
+    let stride = t.fields+t.links;
+    if nodes.len() == 0 || nodes.len()%stride != 0 || nodes.len()/stride > 8192 { return false; }
+    let mut pending: Vec<usize> = vec_new();
+    if !vec_try_reserve(&mut pending,nodes.len()/stride) { return false; }
+    for i in 0usize..nodes.len()/stride {
+        let mut pos = i*stride;
+        for j in 0usize..stride {
+            let ty = field(&p,t.members,j);
+            if tag(&p,ty) != core_ids::TY_OPTION {
+                if !fits(&p,ty,nodes[pos] as% i64) { return false; }
+                pos += 1;
+            }
+        }
+        for j in 0usize..t.links {
+            let child = nodes[(i+1)*stride-1-j];
+            if child != u64::MAX {
+                let n = pending.len();
+                if n == 0 || vec_remove(&mut pending,n-1) as u64 != child { return false; }
+            }
+        }
+        vec_push(&mut pending,i);
+    }
+    pending.len() == 1
+}
+
+// Each node except the root transfers ownership to exactly one parent.
+// Keep the descendant addresses borrowed for fixed-output subtree queries.
+fn build(h: &mut Heap, p: &Image, t: Tree, nodes: &[u64], base: usize) -> Option<Vec<V>> uses alloc {
+    let stride = t.fields+t.links;
+    let mut records: Vec<V> = vec_new();
+    if !vec_try_reserve(&mut records,nodes.len()/stride) { return None; }
+    for i in 0usize..nodes.len()/stride {
+        let mut pos = i*stride;
+        let mut link = pos+t.fields;
+        let d = int_heap::block(&mut h,2*stride,stride as u64);
+        for j in 0usize..stride {
+            let ty = field(&p,t.members,j);
+            let mut v = int_heap::plain(int_heap::NONE);
+            if tag(&p,ty) == core_ids::TY_OPTION {
+                let child = nodes[link];
+                link += 1;
+                if child != u64::MAX {
+                    let boxed = int_heap::wrap_one(&mut h,int_heap::BOXED,records[(child as usize)-base]);
+                    v = int_heap::wrap_one(&mut h,int_heap::SOME,boxed);
+                }
+            } else {
+                if tag(&p,ty) == core_ids::TY_BOOL { v = int_heap::boolean(nodes[pos] != 0); }
+                else { v = int_heap::integer(&mut h,payload(&p,ty),(nodes[pos] as% i64) as i128); }
+                pos += 1;
+            }
+            int_heap::set(&mut h,d,j,v);
+        }
+        vec_push(&mut records,V { t: int_heap::STRUCT | (t.id << 32), d: d });
+    }
+    Some(records)
+}
+
+// Replays supply one tree with local child indices and keep the returned
+// arguments alive across executions. Release them once after the last run.
+pub fn arguments(h: &mut Heap, p: &Image, t: Tree, nodes: &[u64], steps: Option<u64>)
+    -> Option<Vec<u64>> uses alloc {
+    if t.steps != (steps != None) || !valid(&p,t,&nodes) { return None; }
+    let mut args: Vec<u64> = vec_new();
+    if !vec_try_reserve(&mut args,4) { return None; }
+    let records = build(&mut h,&p,t,&nodes,0)?;
+    let root = records[records.len()-1];
+    vec_push(&mut args,root.t);
+    vec_push(&mut args,root.d);
+    match steps {
+        Some(n) => {
+            let limit = int_heap::number(core_ids::INTTY_USIZE,n);
+            vec_push(&mut args,limit.t);
+            vec_push(&mut args,limit.d);
+        },
+        None => {},
+    }
+    Some(args)
+}
+
+pub fn release(h: &mut Heap, args: &[u64]) uses alloc {
+    int_heap::release(&mut h,V { t: args[0], d: args[1] });
+}
+
+// The forest uses global node ordinals, as expected by hidden_fold and
+// the gate fitter. The roots delimit the original training examples.
+// Only collect() fills labels and lengths. Lengths count rows, not bytes.
+pub struct Forest {
+    pub nodes: Vec<u64>,
+    pub roots: Vec<usize>,
+    pub steps: Vec<u64>,
+    pub labels: Vec<u8>,
+    pub lengths: Vec<usize>,
+    visits: usize,
+}
+
+fn visit(p: &Image, t: Tree, doc: &[u8], pos: usize, depth: usize, forest: &mut Forest)
+    -> Option<usize> uses alloc
+    decreases depth
+{
+    let stride = t.fields+t.links;
+    let start = forest.nodes.len()/stride;
+    if depth == 0 || start >= 8192 { return None; }
+    let obj = std::json_object::index(&doc,pos)?;
+    if obj.keys.len() != stride { return None; }
+    let mut row = [u64::MAX;18];
+    let mut scalar = 0usize;
+    let mut link = t.fields;
+    for j in 0usize..stride {
+        let name = get(&p,item(&p,t.members,j),core_ids::FIELDDEF_NAME) as usize;
+        let at = std::json_object::get(&obj,&p.bytes[p.starts[name]..p.starts[name+1]])?;
+        let ty = field(&p,t.members,j);
+        if tag(&p,ty) == core_ids::TY_OPTION {
+            if !std::json::is_value(&doc,at,b"null") {
+                let child = visit(&p,t,&doc,at,depth-1,&mut forest)?;
+                row[link] = child as u64;
+            }
+            link += 1;
+        } else {
+            if tag(&p,ty) == core_ids::TY_BOOL {
+                let flag = std::json_value::boolean(&doc,at)?;
+                row[scalar] = if flag { 1u64 } else { 0u64 };
+            } else {
+                let value = std::json_value::signed(&doc,at)?;
+                if !fits(&p,ty,value) { return None; }
+                row[scalar] = value as% u64;
+            }
+            scalar += 1;
+        }
+    }
+    let id = forest.nodes.len()/stride;
+    if !t.output.owned { forest.visits += id+1-start; }
+    if id >= 8192 || forest.visits > 131072 || !vec_try_reserve(&mut forest.nodes,stride) { return None; }
+    for j in 0usize..stride { vec_push(&mut forest.nodes,row[j]); }
+    Some(id)
+}
+
+pub fn decode(p: &Image, t: Tree, data: &[u8]) -> Option<Forest> uses alloc {
+    if data.len() > 16777216 { return None; }
+    let doc = std::json_text::compact(&data)?;
+    if doc.len() < 2 || doc[0] != 91 { return None; }
+    let mut forest = Forest { nodes: vec_new(), roots: vec_new(), steps: vec_new(),
+                              labels: vec_new(), lengths: vec_new(), visits: 0 };
+    let mut i = 1usize;
+    while i < doc.len() && doc[i] != 93 {
+        if forest.roots.len() >= 4096 || !vec_try_reserve(&mut forest.roots,1) { return None; }
+        let entry = std::json::element(&doc,i)?;
+        let mut pos = i;
+        // Preserve the package reader's 127 nested containers, including
+        // the top-level array and the optional tree/steps envelope.
+        let mut depth = 126usize;
+        if t.steps {
+            let obj = std::json_object::index(&doc,i)?;
+            if obj.keys.len() != 2 || !vec_try_reserve(&mut forest.steps,1) { return None; }
+            pos = std::json_object::get(&obj,b"tree")?;
+            let where_steps = std::json_object::get(&obj,b"steps")?;
+            let steps = std::json_value::unsigned(&doc,where_steps)?;
+            vec_push(&mut forest.steps,steps);
+            depth -= 1;
+        }
+        let root = visit(&p,t,&doc,pos,depth,&mut forest)?;
+        vec_push(&mut forest.roots,root);
+        i = entry.next;
+    }
+    if i+1 != doc.len() || forest.roots.len() < 2 { return None; }
+    Some(forest)
+}
+
+fn query(x: &mut int_state::Exec, p: &Image, index: usize, t: Tree, root: V, steps: u64,
+         count: usize, mode: u64, out: &mut Vec<u8>) -> Option<usize> uses alloc, io {
+    let limit = int_heap::number(core_ids::INTTY_USIZE,steps);
+    let args = [root.t,root.d,limit.t,limit.d];
+    let size = if t.steps { 4usize } else { 2usize };
+    if !observe::run(&mut x,&p,index,&args[0..size]) { return None; }
+    if !t.output.owned { return row_layout::fixed(&t.output,&x.h,x.returned,None,&mut out); }
+    let expected = if mode == SEQUENCE { None } else { Some(count) };
+    row_layout::rows(&t.output,&x.h,x.returned,expected,mode == LEARNED,&mut out)
+}
+
+// A fixed teacher labels every subtree. An owned result labels the
+// entire tree in one call, with the row count checked per input. Return
+// no batch on failure and release the tree after any interpreter outcome.
+pub fn collect(x: &mut int_state::Exec, p: &Image, index: usize, data: &[u8], mode: u64)
+    -> Option<Forest> uses alloc, io {
+    if !x.check || x.live || x.alloc_mode != int_state::NEVER_FAILS || mode > SEQUENCE { return None; }
+    let t = read(&p,index)?;
+    if (!t.output.owned && mode != ALIGNED) || (t.steps && mode != SEQUENCE) { return None; }
+    let mut forest = decode(&p,t,&data)?;
+    let stride = t.fields+t.links;
+    if !vec_try_reserve(&mut forest.lengths,forest.roots.len()) { return None; }
+    let mut base = 0usize;
+    for i in 0usize..forest.roots.len() {
+        let end = forest.roots[i]+1;
+        let records = build(&mut x.h,&p,t,&forest.nodes[base*stride..end*stride],base)?;
+        let last = records.len()-1;
+        let start = if t.output.owned { last } else { 0usize };
+        let steps = if t.steps { forest.steps[i] } else { 0u64 };
+        let mut n = 0usize;
+        let mut ok = true;
+        for j in start..records.len() {
+            let rows = query(&mut x,&p,index,t,records[j],steps,records.len(),mode,&mut forest.labels);
+            match rows { Some(count) => { n += count; }, None => { ok = false; break; }, }
+        }
+        int_state::reset(&mut x);
+        int_heap::release(&mut x.h,records[last]);
+        if !ok { return None; }
+        vec_push(&mut forest.lengths,n);
+        base = end;
+    }
+    Some(forest)
+}

@@ -1,0 +1,526 @@
+// Publication: every unit test of the original, on real directories below the
+// working directory. The bytes 1, 2 and 3 stand for the releases.
+use cert_text::copy;
+use cert_text::fill;
+use cert_expect::contains;
+use cert_expect::text;
+use cert_expect::that;
+use rel_publish::Refusal;
+
+fn main() {}
+
+fn at(dir: &[u8], name: &[u8]) -> Vec<u8> uses alloc { fill(b"{}/{}",&dir,&name,b"") }
+
+fn hex(n: u8) -> Vec<u8> uses alloc {
+    let one = [n];
+    let whole = cert_digest::of(b"ofuda",&one);
+    copy(&whole[7..71])
+}
+
+fn directory(path: &[u8]) uses fs { that(host::create_directories(&path) == 0); }
+
+fn write(path: &[u8], bytes: &[u8]) uses fs {
+    if host::present(&path) { that(os_unlink(&path,path.len()) == 0); }
+    that(host::write_new(&path,&bytes,0o666) == 0);
+}
+
+fn mark(path: &[u8], n: u8, times: usize) uses alloc, fs {
+    let mut bytes: Vec<u8> = vec_new();
+    for i in 0usize..times { cert_text::byte(&mut bytes,n); }
+    write(&path,&bytes);
+}
+
+fn read(path: &[u8]) -> Vec<u8> uses alloc, fs {
+    // The public link is followed.
+    let whole = match host::canonical(&path) { Ok(p) => p, Err(e) => { that(false); return vec_new(); }, };
+    let bytes = match std::file_snapshot::read(&whole,1048576) { Ok(b) => b, Err(e) => { that(false); return vec_new(); }, };
+    bytes
+}
+
+fn holds(dir: &[u8], name: &[u8], bytes: &[u8]) uses alloc, fs, io {
+    let path = at(&dir,&name);
+    let got = read(&path);
+    text(&got,&bytes);
+}
+
+// sys_lock opens files and directories for reading, which chmod needs.
+fn mode(path: &[u8], bits: u32) uses fs {
+    let h = host_calls::sys_lock(&path,false);
+    that(h > 0);
+    that(host_calls::sys_chmod(h,bits) == 0);
+    that(os_close(h) == 0);
+}
+
+fn mode_of(path: &[u8]) -> u64 uses fs {
+    match host::look(&path,true) { Ok(f) => f.mode, Err(e) => { that(false); 0 }, }
+}
+
+fn either(dir: &[u8], i: usize) -> Vec<u8> uses alloc {
+    if i == 0 { return at(&dir,b"p.ofuda"); }
+    at(&dir,b"p.evidence")
+}
+
+fn remove(path: &[u8]) uses alloc, fs { that(host::remove_tree(&path,9) == 0); }
+
+fn is_there(dir: &[u8], name: &[u8]) -> bool uses alloc, fs { let p = at(&dir,&name); host::present(&p) }
+
+fn scratch(name: &[u8]) -> Vec<u8> uses alloc, fs {
+    let own = fill(b"publish-{}",&name,b"",b"");
+    if host::present(&own) { remove(&own); }
+    directory(&own);
+    let whole = match host::canonical(&own) { Ok(p) => p, Err(e) => { that(false); return vec_new(); }, };
+    whole
+}
+
+fn staged(target: &[u8], n: u8) -> Vec<u8> uses alloc, fs {
+    let mut digit: Vec<u8> = vec_new();
+    cert_text::number(&mut digit,n as u64);
+    let s = fill(b"{}/kamotsu/staging/s{}/out",&target,&digit,b"");
+    let e = at(&s,b"p.evidence");
+    directory(&e);
+    let p = at(&s,b"p");
+    mark(&p,n,1);
+    let o = at(&s,b"p.ofuda");
+    mark(&o,n,2);
+    let w = at(&e,b"witness");
+    mark(&w,n,3);
+    s
+}
+
+// Publish release n of the stage and return its generation.
+fn good(target: &[u8], stage: &[u8], n: u8) -> Vec<u8> uses alloc, env, fs, io {
+    let mut r = rel_publish::refusal_record();
+    let name = hex(n);
+    let done = rel_publish::publish(&target,&stage,&name,&mut r);
+    if !done { let words = rel_publish::refusal(&r); text(&words,b""); }
+    let wanted = fill(b"{}/releases/{}",&target,&name,b"");
+    text(&r.place,&wanted);
+    copy(&r.place)
+}
+
+fn bad(target: &[u8], stage: &[u8], n: u8, r: &mut Refusal) -> Vec<u8> uses alloc, env, fs {
+    let name = hex(n);
+    that(!rel_publish::publish(&target,&stage,&name,&mut r));
+    rel_publish::refusal(&r)
+}
+
+fn count(dir: &[u8]) -> usize uses alloc, fs {
+    let names = match std::directory::names(&dir,4096) { Ok(l) => l, Err(e) => { return 999999; }, };
+    names.len()
+}
+
+fn shell(script: &[u8], a: &[u8]) uses alloc, env, fs, time {
+    let mut c = host::command(b"/bin/sh");
+    host::arg(&mut c,b"-c");
+    host::arg(&mut c,&script);
+    host::arg(&mut c,b"sh");
+    host::arg(&mut c,&a);
+    let done = host::run(&c,b"",60000,65536);
+    that(done.status == 0);
+}
+
+// Everything that a directory holds: kinds, modes, inodes, links and bytes.
+fn snapshot(dir: &[u8]) -> Vec<u8> uses alloc, env, fs, time {
+    let mut c = host::command(b"/bin/sh");
+    host::arg(&mut c,b"-c");
+    host::arg(&mut c,b"cd \"$1\" && ls -laiR . | sed '/^total/d' && find . -type f -exec cksum {} + | sort");
+    host::arg(&mut c,b"sh");
+    host::arg(&mut c,&dir);
+    let done = host::run(&c,b"",60000,1048576);
+    that(done.status == 0);
+    copy(&done.out)
+}
+
+#[test]
+fn a_release_keeps_the_preceding_generation_and_reuses_the_current_one() uses alloc, env, fs, io {
+    let t = scratch(b"swap");
+    let one = staged(&t,1);
+    let first = good(&t,&one,1);
+    let link = at(&t,b"release");
+    match host::look(&link,false) { Ok(f) => { that(f.kind == host::LINK); }, Err(e) => { that(false); }, }
+    let missing = at(&t,b"kamotsu/staging/missing");
+    let mut r = rel_publish::refusal_record();
+    let words = bad(&t,&missing,2,&mut r);
+    contains(&words,b"No such file or directory");
+    holds(&t,b"release/p",b"\x01");
+
+    let two = staged(&t,2);
+    let second = good(&t,&two,2);
+    holds(&t,b"release/p.ofuda",b"\x02\x02");
+    holds(&first,b"p.ofuda",b"\x01\x01");
+    let own = at(&second,b"p");
+    let before = match host::look(&own,false) { Ok(f) => f.inode, Err(e) => 0, };
+    let again = staged(&t,2);
+    let same = good(&t,&again,2);
+    let after = match host::look(&own,false) { Ok(f) => f.inode, Err(e) => 1, };
+    that(before == after);
+    that(!host::present(&again));
+    holds(&first,b"p",b"\x01");
+    let store = at(&t,b"releases");
+    that(count(&store) == 2);
+
+    // A link of before may be absolute and name the store by another path.
+    let alias = at(&t,b"release-store");
+    that(host_calls::sys_symlink(&store,&alias) == 0);
+    that(os_unlink(&link,link.len()) == 0);
+    let name = hex(2);
+    let other = at(&alias,&name);
+    that(host_calls::sys_symlink(&other,&link) == 0);
+    let readme = at(&store,b"README");
+    write(&readme,b"keep");
+    let extra = at(&store,b"inspection");
+    directory(&extra);
+    let three = staged(&t,3);
+    let third = good(&t,&three,3);
+    that(!host::present(&first));
+    holds(&second,b"p",b"\x02");
+    holds(&t,b"release/p",b"\x03");
+    holds(&store,b"README",b"keep");
+    that(host::present(&extra) && count(&store) == 4);
+}
+
+// An existing generation that differs from the stage is refused and stays,
+// as does every other one and the link.
+fn refuses(t: &[u8], dest: &[u8], n: u8, path: &[u8], what: usize) uses alloc, env, fs, io, time {
+    let store = at(&t,b"releases");
+    let before = snapshot(&store);
+    let stage = staged(&t,n);
+    let mut r = rel_publish::refusal_record();
+    let words = bad(&t,&stage,n,&mut r);
+    text(&r.place,&dest);
+    text(&r.path,&path);
+    that(r.difference == what);
+    contains(&words,&dest);
+    contains(&words,b"remove that directory and release again");
+    let place = fill(b"first differing path: {})",&path,b"",b"");
+    contains(&words,&place);
+    if what == rel_publish::CONTENT { contains(&words,b"does not hold the bytes its name certifies"); }
+    else { contains(&words,b"does not have the permissions a release publishes"); }
+    that(!host::present(&stage));
+    let after = snapshot(&store);
+    text(&after,&before);
+}
+
+fn recovers(t: &[u8], dir: &[u8], path: &[u8], what: usize) uses alloc, env, fs, io, time {
+    refuses(&t,&dir,1,&path,what);
+    remove(&dir);
+    let stage = staged(&t,1);
+    let made = good(&t,&stage,1);
+    text(&made,&dir);
+    holds(&dir,b"p",b"\x01");
+    holds(&dir,b"p.ofuda",b"\x01\x01");
+    holds(&dir,b"p.evidence/witness",b"\x01\x01\x01");
+    let store = at(&t,b"releases");
+    that(count(&store) == 2 && count(&dir) == 3);
+}
+
+#[test]
+fn a_generation_that_differs_stays_until_the_operator_removes_it() uses alloc, env, fs, io, time {
+    let t = scratch(b"damaged");
+    let two = staged(&t,2);
+    let previous = good(&t,&two,2);
+    let one = staged(&t,1);
+    let dir = good(&t,&one,1);
+    let p = at(&dir,b"p");
+    let z = at(&dir,b"z");
+    let extra = at(&dir,b"extra");
+    write(&p,b"\x00");
+    recovers(&t,&dir,b"p",rel_publish::CONTENT);
+    let witness = at(&dir,b"p.evidence/witness");
+    remove(&witness);
+    recovers(&t,&dir,b"p.evidence/witness",rel_publish::CONTENT);
+    write(&extra,b"");
+    recovers(&t,&dir,b"extra",rel_publish::CONTENT);
+    write(&z,b"");
+    recovers(&t,&dir,b"z",rel_publish::CONTENT);
+    let certificate = at(&dir,b"p.ofuda");
+    remove(&certificate);
+    recovers(&t,&dir,b"p.ofuda",rel_publish::CONTENT);
+    directory(&extra);
+    write(&z,b"");
+    recovers(&t,&dir,b"extra",rel_publish::CONTENT);
+    mode(&p,0o654);
+    recovers(&t,&dir,b"p",rel_publish::PERMISSIONS);
+    remove(&p);
+    directory(&p);
+    recovers(&t,&dir,b"p",rel_publish::CONTENT);
+    let outside = at(&t,b"outside");
+    that(host_calls::sys_rename(&p,&outside,true) == 0);
+    that(host_calls::sys_symlink(&outside,&p) == 0);
+    recovers(&t,&dir,b"p",rel_publish::CONTENT);
+    holds(&t,b"outside",b"\x01");
+
+    let elsewhere = at(&t,b"outside-tree");
+    that(host_calls::sys_rename(&dir,&elsewhere,true) == 0);
+    let marker = at(&elsewhere,b"marker");
+    write(&marker,b"keep");
+    let before = snapshot(&elsewhere);
+    that(host_calls::sys_symlink(&elsewhere,&dir) == 0);
+    recovers(&t,&dir,b".",rel_publish::CONTENT);
+    let after = snapshot(&elsewhere);
+    text(&after,&before);
+
+    let before_it = at(&previous,b"p");
+    write(&before_it,b"\x00");
+    refuses(&t,&previous,2,b"p",rel_publish::CONTENT);
+    remove(&previous);
+    let fresh = staged(&t,2);
+    let made = good(&t,&fresh,2);
+    text(&made,&previous);
+    holds(&t,b"release/p",b"\x02");
+}
+
+fn set_all(stage: &[u8], dirs: u32, files: u32, programs: u32) uses alloc, fs {
+    let a = at(&stage,b"p"); mode(&a,programs);
+    let b = at(&stage,b"p.sources/tool"); mode(&b,programs);
+    let c = at(&stage,b"p.ofuda"); mode(&c,files);
+    let d = at(&stage,b"p.evidence/witness"); mode(&d,files);
+    let e = at(&stage,b"p.evidence"); mode(&e,dirs);
+    let f = at(&stage,b"p.sources"); mode(&f,dirs);
+    mode(&stage,dirs);
+}
+
+fn with_tool(t: &[u8]) -> Vec<u8> uses alloc, fs {
+    let stage = staged(&t,1);
+    let sources = at(&stage,b"p.sources");
+    directory(&sources);
+    let tool = at(&sources,b"tool");
+    write(&tool,b"\x07");
+    stage
+}
+
+fn has_modes(dir: &[u8]) uses alloc, fs {
+    that(mode_of(&dir) == 0o755);
+    let a = at(&dir,b"p"); that(mode_of(&a) == 0o755);
+    let b = at(&dir,b"p.sources/tool"); that(mode_of(&b) == 0o755);
+    let c = at(&dir,b"p.ofuda"); that(mode_of(&c) == 0o644);
+    let d = at(&dir,b"p.evidence/witness"); that(mode_of(&d) == 0o644);
+    let e = at(&dir,b"p.evidence"); that(mode_of(&e) == 0o755);
+    let f = at(&dir,b"p.sources"); that(mode_of(&f) == 0o755);
+}
+
+// The modes that staging leaves under the umasks 022, 077 and 002, and one
+// arbitrary set.
+#[test]
+fn a_generation_has_the_same_modes_whatever_the_umask_was() uses alloc, env, fs, io {
+    let dirs = [0o755u32,0o700,0o775,0o711];
+    let files = [0o644u32,0o600,0o664,0o640];
+    let programs = [0o755u32,0o700,0o775,0o710];
+    for i in 0usize..4 {
+        let t = scratch(b"modes");
+        let stage = with_tool(&t);
+        set_all(&stage,dirs[i],files[i],programs[i]);
+        let dir = good(&t,&stage,1);
+        has_modes(&dir);
+        // Other modes in a new stage make no other generation.
+        let again = with_tool(&t);
+        let p = at(&again,b"p");
+        mode(&p,0o700);
+        let tool = at(&again,b"p.sources/tool");
+        mode(&tool,0o700);
+        let same = good(&t,&again,1);
+        has_modes(&dir);
+    }
+}
+
+#[test]
+fn a_generation_with_other_modes_is_reused_or_refused_but_never_rewritten() uses alloc, env, fs, io, time {
+    let t = scratch(b"legacy-modes");
+    let one = staged(&t,1);
+    let dir = good(&t,&one,1);
+    // Files without group and other access have the same execute bits.
+    let p = at(&dir,b"p"); mode(&p,0o600);
+    let o = at(&dir,b"p.ofuda"); mode(&o,0o600);
+    let w = at(&dir,b"p.evidence/witness"); mode(&w,0o600);
+    let two = staged(&t,1);
+    let same = good(&t,&two,1);
+    that(mode_of(&p) == 0o600 && mode_of(&o) == 0o600 && mode_of(&w) == 0o600);
+    let e = at(&dir,b"p.evidence");
+    mode(&e,0o700);
+    refuses(&t,&dir,1,b"p.evidence",rel_publish::PERMISSIONS);
+    mode(&e,0o755);
+    mode(&dir,0o700);
+    refuses(&t,&dir,1,b".",rel_publish::PERMISSIONS);
+    remove(&dir);
+    let three = staged(&t,1);
+    let made = good(&t,&three,1);
+    that(mode_of(&dir) == 0o755 && mode_of(&e) == 0o755 && mode_of(&p) == 0o644 && mode_of(&w) == 0o644);
+}
+
+#[test]
+fn a_staged_file_with_another_name_is_refused_before_its_mode_changes() uses alloc, env, fs, io {
+    let t = scratch(b"linked-stage");
+    let stage = staged(&t,1);
+    let outside = at(&t,b"outside");
+    let o = at(&stage,b"p.ofuda");
+    remove(&o);
+    write(&outside,b"\x01\x01");
+    mode(&outside,0o600);
+    that(os_link(&outside,outside.len(),&o,o.len()) == 0);
+    let mut r = rel_publish::refusal_record();
+    let words = bad(&t,&stage,1,&mut r);
+    contains(&words,b"p.ofuda has another hard link");
+    that(mode_of(&outside) == 0o600 && !is_there(&t,b"release"));
+    let store = at(&t,b"releases");
+    that(count(&store) == 0);
+}
+
+// The original changes the tree that its descriptor names, and this one
+// compares the tree with the recorded identity. Neither changes another tree.
+#[test]
+fn a_link_in_the_place_of_an_entry_never_carries_a_mode_out_of_the_stage() uses alloc, env, fs, io {
+    for i in 0usize..2 {
+        let t = scratch(b"swapped-entry");
+        let stage = staged(&t,1);
+        let outside = at(&t,b"outside");
+        directory(&outside);
+        let private = at(&outside,b"witness");
+        write(&private,b"\x09");
+        mode(&private,0o600);
+        mode(&outside,0o700);
+        mode(&stage,0o700);
+        let place = either(&stage,i);
+        remove(&place);
+        if i == 0 { that(host_calls::sys_symlink(&private,&place) == 0); } else { that(host_calls::sys_symlink(&outside,&place) == 0); }
+        let mut r = rel_publish::refusal_record();
+        let words = bad(&t,&stage,1,&mut r);
+        contains(&words,b"unexpected file type in staged generation at p.");
+        that(mode_of(&outside) == 0o700 && mode_of(&private) == 0o600 && mode_of(&stage) == 0o700);
+        that(!is_there(&t,b"release"));
+    }
+}
+
+#[test]
+fn a_stage_that_was_replaced_stops_before_any_mode_changes() uses alloc, env, fs, io {
+    let t = scratch(b"redirected-stage");
+    let path = staged(&t,1);
+    mode(&path,0o700);
+    let mut problem: Vec<u8> = vec_new();
+    let from = rel_publish::stage(&path,&mut problem);
+    let moved = at(&t,b"moved");
+    that(host_calls::sys_rename(&path,&moved,true) == 0);
+    directory(&path);
+    let private = at(&path,b"private");
+    write(&private,b"\x09");
+    mode(&private,0o600);
+    mode(&path,0o700);
+    let mut s = rel_publish::session(&t,&from);
+    that(!rel_publish::begin(&mut s,&from,&mut problem));
+    rel_publish::finish(&mut s);
+    contains(&problem,b"was replaced while the release was prepared");
+    that(mode_of(&path) == 0o700 && mode_of(&private) == 0o600 && mode_of(&moved) == 0o700);
+    that(!is_there(&t,b"release"));
+}
+
+#[test]
+fn a_directory_with_many_entries_is_published() uses alloc, env, fs, io {
+    let t = scratch(b"wide-stage");
+    let stage = staged(&t,1);
+    // More entries than a process may have open files.
+    for i in 0usize..1500 {
+        let mut name = at(&stage,b"p.evidence/object-");
+        cert_text::number(&mut name,i as u64);
+        let bits = if i == 7 { 0o600u32 } else { 0o666u32 };
+        that(host::write_new(&name,b"\x01",bits) == 0);
+    }
+    let dir = good(&t,&stage,1);
+    let one = at(&dir,b"p.evidence/object-7");
+    let last = at(&dir,b"p.evidence/object-1499");
+    that(mode_of(&one) == 0o644 && mode_of(&last) == 0o644);
+}
+
+// Bytes that cannot be read are unknown and no difference.
+#[test]
+fn an_unreadable_generation_is_an_error_of_access() uses alloc, env, fs, io {
+    let t = scratch(b"unreadable");
+    let one = staged(&t,1);
+    let dir = good(&t,&one,1);
+    for i in 0usize..2 {
+        let place = either(&dir,i);
+        let was = mode_of(&place) as u32;
+        let h = host_calls::sys_lock(&place,false);
+        that(h > 0 && host_calls::sys_chmod(h,0) == 0);
+        let stage = staged(&t,1);
+        let mut r = rel_publish::refusal_record();
+        let words = bad(&t,&stage,1,&mut r);
+        that(host_calls::sys_chmod(h,was) == 0 && os_close(h) == 0);
+        that(r.difference == rel_publish::NOTHING);
+        contains(&words,b"cannot compare staged release: ");
+        contains(&words,&place);
+        contains(&words,b"Permission denied");
+    }
+}
+
+#[test]
+fn a_published_tree_cannot_be_discarded_as_a_stage() uses alloc, env, fs, io, time {
+    let t = scratch(b"overlapping");
+    let one = staged(&t,1);
+    let dir = good(&t,&one,1);
+    let store = at(&t,b"releases");
+    let alias = at(&t,b"alias");
+    that(host_calls::sys_symlink(&store,&alias) == 0);
+    let name = hex(1);
+    let through = fill(b"{}/{}/p.evidence",&alias,&name,b"");
+    let before = snapshot(&store);
+    for i in 0usize..4 {
+        let mut path = copy(b"");
+        if i == 0 { cert_text::put(&mut path,&dir); }
+        if i == 1 { cert_text::put(&mut path,&through); }
+        if i == 2 { cert_text::put(&mut path,&store); }
+        if i == 3 { cert_text::put(&mut path,&t); }
+        let mut r = rel_publish::refusal_record();
+        let words = bad(&t,&path,1,&mut r);
+        contains(&words,b"overlaps release store");
+    }
+    let after = snapshot(&store);
+    text(&after,&before);
+}
+
+#[test]
+fn messages_keep_the_bytes_of_a_path() uses alloc, io {
+    let mut codes: Vec<u8> = vec_new();
+    let words = rel_publish::shown(b"dir/\xff",&mut codes);
+    text(&words,b"dir/\\xff");
+    text(&codes,b"6469722fff");
+    let mut none: Vec<u8> = vec_new();
+    let plain = rel_publish::shown(b"dir/\\xff",&mut none);
+    text(&plain,b"dir/\\xff");
+    let kanji = b"\xe8\xa8\xbc\xe6\x8b\xa0";
+    let kept = rel_publish::shown(&kanji,&mut none);
+    text(&kept,&kanji);
+    that(none.len() == 0);
+}
+
+#[test]
+fn an_older_release_directory_moves_into_the_store() uses alloc, env, fs, io {
+    let t = scratch(b"legacy");
+    let before_it = at(&t,b"release");
+    directory(&before_it);
+    let file = at(&before_it,b"old");
+    write(&file,b"x");
+    let three = staged(&t,3);
+    let dir = good(&t,&three,3);
+    holds(&t,b"release/p",b"\x03");
+    let mut aside = at(&t,b"releases/previous-");
+    cert_text::number(&mut aside,host_calls::sys_process_id() as u64);
+    holds(&aside,b"old",b"x");
+}
+
+// A stage with an entry that arrives after the modes were set is refused by
+// its mode. The check is made on the inventory that is published.
+#[test]
+fn an_entry_that_came_late_keeps_its_mode_and_is_refused() uses alloc, env, fs, io {
+    let t = scratch(b"late-entry");
+    let path = staged(&t,1);
+    let mut problem: Vec<u8> = vec_new();
+    let from = rel_publish::stage(&path,&mut problem);
+    let mut s = rel_publish::session(&t,&from);
+    that(rel_publish::begin(&mut s,&from,&mut problem));
+    that(rel_publish::current(&s,&from,&mut problem));
+    let late = at(&path,b"late");
+    write(&late,b"\x03");
+    mode(&late,0o600);
+    that(!rel_publish::current(&s,&from,&mut problem));
+    rel_publish::finish(&mut s);
+    contains(&problem,b"late does not have its published mode");
+}

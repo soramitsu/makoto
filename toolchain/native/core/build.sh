@@ -1,7 +1,8 @@
 #!/bin/sh
 # Compile the Core programs with a seed compiler.
 #   sh build.sh SEED OUTPUT_DIRECTORY [PROGRAM...]
-# PROGRAM is main (the compiler, the default) or a root in tests/.
+# PROGRAM is main (the compiler, the default), a root in tests/ or one in
+# ../tests/. OPTIMIZE selects another level than -O1 for the C.
 # The modules of toolchain/src are framed unchanged beside those here.
 # None of them translates statements or expressions.
 set -eu
@@ -61,7 +62,8 @@ frame() {
 for program do
     root=$here/$program.mkt
     [ -f "$root" ] || root=$here/tests/$program.mkt
+    [ -f "$root" ] || root=$here/../tests/$program.mkt
     frame "$root" > "$out/$program.framed"
     "$seed" < "$out/$program.framed" > "$out/$program.c"
-    cc -std=c11 -O1 -o "$out/$program" "$out/$program.c"
+    cc -std=c11 "${OPTIMIZE:--O1}" -o "$out/$program" "$out/$program.c"
 done

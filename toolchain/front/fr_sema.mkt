@@ -78,6 +78,17 @@ pub fn suffix_ty(e: &mut Env, code: usize) -> u64 uses alloc {
     ty1(&mut e, core_ids::TY_INT, int_width(code))
 }
 pub fn int_ty(e: &mut Env, width: u64) -> u64 uses alloc { ty1(&mut e, core_ids::TY_INT, width) }
+// The INTTY_ number of the machine integer of a name plus one, or 0.
+pub fn named_width(e: &Env, word: usize) -> u64 uses alloc {
+    let mut w = core_ids::INTTY_U8;
+    while w <= core_ids::INTTY_I128 {
+        let mut t: Vec<u8> = vec_new();
+        core_types::int_name(w, &mut t);
+        if is(&e, word, &t) { return w + 1; }
+        w += 1;
+    }
+    0
+}
 
 // `value` is the text id of the canonical decimal.
 #[derive(Copy)]
@@ -90,12 +101,7 @@ pub fn integer_literal(e: &mut Env, lit: usize, negative: bool, hint: u64, place
     let digits = node(&e, lit, syn_ast::INT_VALUE);
     let minus = negative && !is(&e, digits, b"0");
     let mut value = digits;
-    if minus {
-        let mut words: Vec<u8> = vec_new();
-        fr_state::put(&mut words, b"-");
-        fr_state::put_text(&mut words, &e.tree, digits);
-        value = text(&mut e, &words);
-    }
+    if minus { value = negated(&mut e, digits); }
     let suffix = node(&e, lit, syn_ast::INT_SUFFIX);
     let mut ty = 0u64;
     if suffix != 0 { ty = suffix_ty(&mut e, suffix); }
@@ -647,6 +653,9 @@ pub fn struct_is_copy(e: &Env, id: u64) -> bool {
     k == fr_state::SYNTH_ALLOC_ERROR || (k == fr_state::SYNTH_TUPLE && all_copy(&e, h(&e, s, fr_state::SYNTH_TYPES)))
 }
 fn is_fn_enum(e: &Env, t: usize) -> bool { starts(&e.tree, h(&e, e.types[t], fr_state::TYPE_NAME)) }
+// Whether an enum type or a name was made for a function type.
+pub fn is_fn_enum_ty(e: &Env, ty: u64) -> bool { let u = user_type(&e, part(&e, ty)); u != 0 && is_fn_enum(&e, u - 1) }
+pub fn is_fn_name(e: &Env, word: usize) -> bool { starts(&e.tree, word) }
 fn starts(tree: &syn_ast::Ast, word: usize) -> bool { fn_text(&tree.texts[word]) }
 fn fn_text(t: &[u8]) -> bool { t.len() >= 4 && t[0] == 123 && t[1] == 102 && t[2] == 110 && t[3] == 35 }
 pub fn enum_is_copy(e: &Env, id: u64) -> bool {
@@ -1006,8 +1015,8 @@ fn needs_copy(e: &Env, p: usize) -> bool {
 fn generic_params(e: &Env, g: usize) -> usize { if g == 0 { 0 } else { node(&e, g, syn_ast::GENERICS_PARAMS) } }
 
 // The BINDING record that replaces a one-word path at `cx`, or 0.
-fn substitution(e: &Env, cx: Ctx, path: usize) -> usize {
-    let word = word_of(&e, path);
+fn substitution(e: &Env, cx: Ctx, path: usize) -> usize { word_argument(&e, cx, word_of(&e, path)) }
+pub fn word_argument(e: &Env, cx: Ctx, word: usize) -> usize {
     if word == 0 { return 0; }
     let mut bindings = 0usize;
     if cx.record != 0 {
@@ -1025,7 +1034,7 @@ fn substitution(e: &Env, cx: Ctx, path: usize) -> usize {
     }
     0
 }
-fn argument_type(e: &mut Env, b: usize, place: Span) -> Option<u64> uses alloc {
+pub fn argument_type(e: &mut Env, b: usize, place: Span) -> Option<u64> uses alloc {
     if h(&e, b, fr_state::BIND_LENGTH) == 0 { return Some(h_core(&e, b, fr_state::BIND_VALUE)); }
     err(&mut e, fr_codes::NOT_A_TYPE, place, b"an array length is not a type");
     None
@@ -1123,8 +1132,7 @@ fn check_bindings(e: &mut Env, source: usize, g: usize, bindings: usize, place: 
             say(&mut e, b"`");
             say_ty(&mut e, ty);
             say(&mut e, b"` does not implement `");
-            let of_name = fr_state::def_name(&e, def(fr_state::DEF_TRAIT, t));
-            say_text(&mut e, of_name);
+            fr_state::say_def(&mut e, def(fr_state::DEF_TRAIT, t));
             say(&mut e, b"`");
             fail(&mut e, fr_codes::UNSATISFIED_BOUND, place);
             return false;
@@ -1930,8 +1938,7 @@ pub fn check_supertraits(e: &mut Env) uses alloc {
             i += 1;
             if find(&e, fr_state::MAP_IMPL, r, parent, 0) != 0 { continue; }
             say(&mut e, b"the type must also implement `");
-            let of_name = fr_state::def_name(&e, def(fr_state::DEF_TRAIT, parent));
-            say_text(&mut e, of_name);
+            fr_state::say_def(&mut e, def(fr_state::DEF_TRAIT, parent));
             say(&mut e, b"`");
             fail(&mut e, fr_codes::UNSATISFIED_BOUND, place);
         }
@@ -1968,7 +1975,8 @@ fn member(e: &mut Env, t: usize, cx: Ctx, decl: usize) -> usize uses alloc {
 // Add to the list of a map entry.
 fn attach(e: &mut Env, space: usize, r: usize, word: usize, value: usize) uses alloc {
     let known = find(&e, space, r, word, 0);
-    let more = fr_state::append(&mut e, if known == 0 { 0 } else { known - 1 }, value);
+    let old_list = if known == 0 { 0usize } else { known - 1 };
+    let more = fr_state::append(&mut e, old_list, value);
     enter(&mut e, space, r, word, 0, more);
 }
 fn provide(e: &mut Env, r: usize, word: usize, f: usize, m: usize) uses alloc {
@@ -2345,7 +2353,8 @@ fn taken(e: &mut Env, cx: Ctx, p: usize) -> Option<Taken> uses alloc {
 
 fn is_str_loan(e: &Env, t: usize) -> bool { kind(&e, t) == syn_ast::TY_REF && kind(&e, node(&e, t, syn_ast::TY_ELEMENT)) == syn_ast::TY_STR }
 
-fn fn_head(e: &mut Env, cx: Ctx, f: usize) -> Option<usize> uses alloc {
+// The signature record of a function item, not yet public or a test.
+pub fn fn_head(e: &mut Env, cx: Ctx, f: usize) -> Option<usize> uses alloc {
     let mut out: Vec<usize> = vec_new();
     let mut seen: Vec<usize> = vec_new();
     let mut ok = true;
@@ -2464,7 +2473,7 @@ pub fn force_fn_sig(e: &mut Env, f: usize) -> Option<usize> uses alloc {
 }
 
 // Parameters of a spec function or lemma, after those already in `out`.
-fn logic_params(e: &mut Env, cx: Ctx, params: usize, what: &[u8], out: &mut Vec<usize>) -> bool uses alloc {
+pub fn logic_params(e: &mut Env, cx: Ctx, params: usize, what: &[u8], out: &mut Vec<usize>) -> bool uses alloc {
     let mut seen: Vec<usize> = vec_new();
     let mut ok = true;
     let mut i = 0usize;
@@ -2544,46 +2553,2106 @@ pub fn force_lemma_sig(e: &mut Env, i: usize) -> Option<usize> uses alloc {
     end_sig(&mut e, row, fr_state::LOGIC_STATE, r)
 }
 
-// ---- Constants -------------------------------------------------------------
+// ---- Operators -------------------------------------------------------------
 
-// An array length, 0 to 65535. Constant evaluation is not ported yet: only a
-// literal and a generic length are accepted, and everything else is refused.
-pub fn eval_array_len(e: &mut Env, cx: Ctx, x: usize) -> Option<u64> uses alloc {
+// The text of an OP_ number for messages.
+pub fn say_op(e: &mut Env, op: usize) uses alloc {
+    let texts = b"   <==>==>|| && == != <  <= >  >= |  ^  &  << >> <<%+  -  +% -% *  /  %  *% ";
+    assert op >= syn_ast::OP_IFF && op <= syn_ast::OP_MUL_WRAP;
+    if op == syn_ast::OP_IFF { say(&mut e, b"<==>"); return; }
+    let mut i = op * 3 + 1;
+    let stop = i + 3;
+    while i < stop && texts[i] != 32 { say(&mut e, &texts[i..i + 1]); i += 1; }
+}
+fn wraps(op: usize) -> bool { op == syn_ast::OP_ADD_WRAP || op == syn_ast::OP_SUB_WRAP || op == syn_ast::OP_MUL_WRAP || op == syn_ast::OP_SHL_WRAP }
+// Whether an arithmetic operator is defined on a type without refinements.
+pub fn arithmetic_operand(e: &Env, ty: u64, op: usize) -> bool { fr_state::is_int(&e, ty) || (fr_state::is_big(&e, ty) && !wraps(op)) }
+pub fn say_operator_note(e: &mut Env, ty: u64, op: usize) uses alloc {
+    if fr_state::is_big(&e, ty) && wraps(op) { say(&mut e, b" (a wrapping operator needs a machine width)"); }
+}
+
+// ---- Patterns of 0.1 and of constants ---------------------------------------
+
+// A resolved pattern is a record [kind, content] made by `closed`.
+pub const PAT_ANY: usize = 0;
+pub const PAT_NOTHING: usize = 1; // `None`
+pub const PAT_SOMETHING: usize = 2; // the IDENT that it binds, or 0
+pub const PAT_CASE: usize = 3; // variant index
+pub const PAT_NUMBER: usize = 4; // text id of the canonical decimal
+pub const PAT_TRUTH: usize = 5; // 0 or 1
+
+// The text id of the value of a PAT_INT.
+pub fn pattern_int(e: &mut Env, p: usize) -> usize uses alloc {
+    let digits = node(&e, node(&e, p, syn_ast::PAT_INT_LITERAL), syn_ast::INT_VALUE);
+    if node(&e, p, syn_ast::PAT_INT_NEGATIVE) == 0 { return digits; }
+    negated(&mut e, digits)
+}
+fn negated(e: &mut Env, digits: usize) -> usize uses alloc {
+    if is(&e, digits, b"0") { return digits; }
+    let mut words: Vec<u8> = vec_new();
+    fr_state::put(&mut words, b"-");
+    fr_state::put_text(&mut words, &e.tree, digits);
+    text(&mut e, &words)
+}
+fn is_negative(e: &Env, value: usize) -> bool { first_byte(&e.tree, value) == 45 }
+fn first_byte(tree: &syn_ast::Ast, id: usize) -> u8 { head_byte(&tree.texts[id]) }
+fn head_byte(t: &[u8]) -> u8 { if t.len() == 0 { 0 } else { t[0] } }
+
+// The end of a message about a pattern that is not one of the scrutinee type.
+fn misfit(e: &mut Env, scrut: u64, place: Span) uses alloc {
+    say(&mut e, b" does not fit a scrutinee of type `");
+    say_ty(&mut e, scrut);
+    say(&mut e, b"`");
+    fail(&mut e, fr_codes::BAD_PATTERN, place);
+}
+// A pattern of 0.2 where only those of 0.1 are known.
+fn late_pattern(e: &mut Env, p: usize, words: &[u8]) uses alloc {
+    let place = span(&e, p);
+    let k = kind(&e, p);
+    if k == syn_ast::PAT_TUPLE_STRUCT || k == syn_ast::PAT_STRUCT { fr_state::beyond(&mut e, fr_codes::ENUM_PAYLOADS, place); return; }
+    if k == syn_ast::PAT_TUPLE { fr_state::beyond(&mut e, fr_codes::TUPLES, place); return; }
+    say(&mut e, b"not supported in 0.1: ");
+    say(&mut e, &words);
+    fail(&mut e, fr_codes::BAD_PATTERN, place);
+}
+fn resolve_case(e: &mut Env, cx: Ctx, id: u64, scrut: u64, p: usize) -> Option<usize> uses alloc {
+    let owner = node(&e, p, syn_ast::PAT_VARIANT_ENUM);
+    let word = name(&e, owner);
+    let place = span(&e, owner);
+    let d = fr_env::resolve_word(&mut e, cx, owner, place)?;
+    if def_kind(d) != fr_state::DEF_TYPE {
+        say(&mut e, b"`");
+        say_text(&mut e, word);
+        say(&mut e, b"` is not an enum");
+        fail(&mut e, fr_codes::WRONG_KIND, place);
+        return None;
+    }
+    let t = type_of(&mut e, def_index(d), place)?;
+    if tag(&e, t) != core_ids::TY_ENUM || part(&e, t) != id {
+        let whole = span(&e, p);
+        say(&mut e, b"a variant of `");
+        say_text(&mut e, word);
+        say(&mut e, b"`");
+        misfit(&mut e, scrut, whole);
+        return None;
+    }
+    let the_name = node(&e, p, syn_ast::PAT_VARIANT_NAME);
+    let i = variant_named(&mut e, id, owner, the_name)?;
+    Some(fr_state::closed(&mut e, PAT_CASE, i))
+}
+// The index of a variant by its IDENT, where `owner` is the IDENT of the enum.
+fn variant_named(e: &mut Env, id: u64, owner: usize, ident: usize) -> Option<usize> uses alloc {
+    let word = name(&e, ident);
+    let rows = enum_variants(&mut e, id);
+    let i = index_named(&e, rows, word);
+    if i != 0 { return Some(i - 1); }
+    if waiting(&e) { return None; }
+    let place = span(&e, ident);
+    let of = name(&e, owner);
+    say(&mut e, b"enum `");
+    say_text(&mut e, of);
+    say(&mut e, b"` has no variant `");
+    say_text(&mut e, word);
+    say(&mut e, b"`");
+    fail(&mut e, fr_codes::UNKNOWN_MEMBER, place);
+    None
+}
+fn resolve_number(e: &mut Env, bare: u64, scrut: u64, p: usize) -> Option<usize> uses alloc {
+    let place = span(&e, p);
+    let suffix = node(&e, node(&e, p, syn_ast::PAT_INT_LITERAL), syn_ast::INT_SUFFIX);
+    if suffix != 0 {
+        let own = suffix_ty(&mut e, suffix);
+        if own != bare {
+            say(&mut e, b"a `");
+            say_ty(&mut e, own);
+            say(&mut e, b"` literal");
+            misfit(&mut e, scrut, place);
+            return None;
+        }
+    }
+    let value = pattern_int(&mut e, p);
+    let t = tag(&e, bare);
+    let natural = t == core_ids::TY_MATHNAT || t == core_ids::TY_BIGUINT;
+    let mut fits = !natural || !is_negative(&e, value);
+    let mut shown = scrut;
+    if t == core_ids::TY_INT { fits = in_width(&e.tree, part(&e, bare), value); shown = bare; }
+    if !fits {
+        say(&mut e, b"pattern `");
+        say_text(&mut e, value);
+        say(&mut e, b"` is out of the range of `");
+        say_ty(&mut e, shown);
+        say(&mut e, b"`");
+        fail(&mut e, fr_codes::LITERAL_RANGE, place);
+        return None;
+    }
+    Some(fr_state::closed(&mut e, PAT_NUMBER, value))
+}
+fn resolve_pattern(e: &mut Env, cx: Ctx, bare: u64, scrut: u64, p: usize) -> Option<usize> uses alloc {
+    let k = kind(&e, p);
+    let t = tag(&e, bare);
+    let place = span(&e, p);
+    if k == syn_ast::PAT_WILDCARD { return Some(fr_state::closed(&mut e, PAT_ANY, 0)); }
+    if k == syn_ast::PAT_SOME {
+        if t != core_ids::TY_OPTION { say(&mut e, b"`Some(..)`"); misfit(&mut e, scrut, place); return None; }
+        let inner = node(&e, p, syn_ast::PAT_SOME_PAYLOAD);
+        if kind(&e, inner) == syn_ast::PAT_WILDCARD { return Some(fr_state::closed(&mut e, PAT_SOMETHING, 0)); }
+        let word = some_name(&e, p);
+        if word == 0 { late_pattern(&mut e, inner, b"nested patterns"); return None; }
+        return Some(fr_state::closed(&mut e, PAT_SOMETHING, word));
+    }
+    if k == syn_ast::PAT_NONE {
+        if t != core_ids::TY_OPTION { say(&mut e, b"`None`"); misfit(&mut e, scrut, place); return None; }
+        return Some(fr_state::closed(&mut e, PAT_NOTHING, 0));
+    }
+    if k == syn_ast::PAT_BOOL {
+        if t != core_ids::TY_BOOL { say(&mut e, b"a Boolean literal"); misfit(&mut e, scrut, place); return None; }
+        let truth = node(&e, p, syn_ast::PAT_BOOL_VALUE);
+        return Some(fr_state::closed(&mut e, PAT_TRUTH, truth));
+    }
+    if k == syn_ast::PAT_VARIANT {
+        if t != core_ids::TY_ENUM { say(&mut e, b"an enum variant"); misfit(&mut e, scrut, place); return None; }
+        let inner = part(&e, bare);
+        return resolve_case(&mut e, cx, inner, scrut, p);
+    }
+    if k == syn_ast::PAT_INT {
+        if t == core_ids::TY_OPTION || t == core_ids::TY_BOOL || t == core_ids::TY_ENUM { say(&mut e, b"an integer literal"); misfit(&mut e, scrut, place); return None; }
+        return resolve_number(&mut e, bare, scrut, p);
+    }
+    if k == syn_ast::PAT_BINDING { late_pattern(&mut e, p, b"binding patterns"); return None; }
+    if k == syn_ast::PAT_OR { late_pattern(&mut e, p, b"or-patterns"); return None; }
+    late_pattern(&mut e, p, b"range patterns");
+    None
+}
+// The IDENT that a PAT_SOME binds with a plain name, or 0.
+fn some_name(e: &Env, p: usize) -> usize {
+    let inner = node(&e, p, syn_ast::PAT_SOME_PAYLOAD);
+    if kind(&e, inner) == syn_ast::IDENT { inner } else { 0 }
+}
+
+// Resolve and check the patterns of one `match` of 0.1 on a value of type
+// `scrut`. The result is a list in the order of the arms.
+pub fn check_patterns(e: &mut Env, cx: Ctx, scrut: u64, pats: &[usize], place: Span) -> Option<usize> uses alloc {
+    if waiting(&e) { return None; }
+    let bare = strip(&mut e, scrut);
+    let t = tag(&e, bare);
+    // The number of values, 0 when no list of arms can name them all.
+    let mut size = 0usize;
+    let mut good = t == core_ids::TY_MATHINT || t == core_ids::TY_MATHNAT || fr_state::is_big(&e, bare);
+    let mut empty = false;
+    if t == core_ids::TY_OPTION || t == core_ids::TY_BOOL { good = true; size = 2; }
+    if t == core_ids::TY_ENUM {
+        good = true;
+        let inner = part(&e, bare);
+        let rows = enum_variants(&mut e, inner);
+        size = len(&e, rows);
+        empty = size == 0;
+    }
+    if t == core_ids::TY_INT { good = true; if core_types::int_bits(part(&e, bare)) <= 16 { size = 1usize << core_types::int_bits(part(&e, bare)); } }
+    if waiting(&e) { return None; }
+    if !good {
+        say(&mut e, b"cannot `match` on a value of type `");
+        say_ty(&mut e, bare);
+        say(&mut e, b"` (only `Option`, enums, integers and Booleans)");
+        fail(&mut e, fr_codes::BAD_PATTERN, place);
+        return None;
+    }
+    if pats.len() == 0 { err(&mut e, fr_codes::NON_EXHAUSTIVE, place, b"a `match` needs at least one arm"); return None; }
+    let mut out: Vec<usize> = vec_new();
+    let mut i = 0usize;
+    while i < pats.len() {
+        match resolve_pattern(&mut e, cx, bare, scrut, pats[i]) { Some(r) => { cell(&mut out, r); }, None => {}, }
+        i += 1;
+    }
+    if out.len() != pats.len() { return None; }
+    let mut seen = 0usize;
+    i = 0;
+    while i < out.len() {
+        let at = span(&e, pats[i]);
+        if (size != 0 || empty) && seen >= size { err(&mut e, fr_codes::BAD_PATTERN, at, b"unreachable arm: the earlier arms already cover every value"); return None; }
+        i += 1;
+        if h(&e, out[i - 1], 0) == PAT_ANY {
+            if i != out.len() { err(&mut e, fr_codes::BAD_PATTERN, at, b"`_` is allowed only as the final arm"); return None; }
+            continue;
+        }
+        if repeated(&e, &out, i - 1) { err(&mut e, fr_codes::BAD_PATTERN, at, b"this arm repeats an earlier pattern (unreachable arm)"); return None; }
+        seen += 1;
+    }
+    let open = h(&e, out[out.len() - 1], 0) != PAT_ANY && !((size != 0 || empty) && seen >= size);
+    if open {
+        say(&mut e, b"non-exhaustive `match` on a value of type `");
+        say_ty(&mut e, scrut);
+        say(&mut e, b"`: add the missing arms or a final `_` arm");
+        fail(&mut e, fr_codes::NON_EXHAUSTIVE, place);
+        return None;
+    }
+    Some(list(&mut e, &out))
+}
+fn repeated(e: &Env, pats: &[usize], i: usize) -> bool {
+    let k = h(&e, pats[i], 0);
+    let mut j = 0usize;
+    while j < i {
+        // The name that `Some` binds makes no difference.
+        if h(&e, pats[j], 0) == k && (k == PAT_SOMETHING || h(&e, pats[j], 1) == h(&e, pats[i], 1)) { return true; }
+        j += 1;
+    }
+    false
+}
+
+// ---- Closed values ---------------------------------------------------------
+
+// Constants and array lengths are evaluated here with the executable meaning
+// of every operator (kotowari/01, 3.2 and kotowari/03, 1, rule 9). A constant
+// raises no proof obligation, so nothing later finds what is missed here:
+// every refinement that a value enters is decided on the value.
+
+fn unknown(e: &mut Env) -> usize uses alloc { fr_state::closed(&mut e, fr_state::CV_UNKNOWN, 0) }
+fn truth(e: &mut Env, b: bool) -> usize uses alloc { if b { fr_state::closed(&mut e, fr_state::CV_BOOL, 1) } else { fr_state::closed(&mut e, fr_state::CV_BOOL, 0) } }
+fn whole(e: &mut Env, n: BigInt) -> usize uses alloc { let id = fr_big::keep(&mut e, n); fr_state::closed(&mut e, fr_state::CV_INT, id) }
+fn shape_of(e: &Env, v: usize) -> usize { h(&e, v, 0) }
+fn inside(e: &Env, v: usize) -> usize { h(&e, v, 1) }
+fn number_in(e: &Env, v: usize) -> BigInt { fr_big::value(&e, inside(&e, v)) }
+// A decimal as an index, or 2^40 when it is negative or larger.
+fn position(e: &Env, id: usize) -> usize { position_text(&e.tree, id) }
+fn position_text(tree: &syn_ast::Ast, id: usize) -> usize { position_of(&tree.texts[id]) }
+fn position_of(t: &[u8]) -> usize {
+    let mut n = 0usize;
+    let mut i = 0usize;
+    while i < t.len() {
+        if t[i] == 45 || n > 1099511627776 { return 1099511627776; }
+        n = n * 10 + (t[i] - 48) as usize;
+        i += 1;
+    }
+    if n > 1099511627776 { 1099511627776 } else { n }
+}
+fn byte_values(e: &mut Env, id: usize) -> usize uses alloc {
+    let bytes = copy_text(&e.tree, id);
+    let mut out: Vec<usize> = vec_new();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let digits = fr_state::number(&mut e, bytes[i] as usize);
+        let v = fr_state::closed(&mut e, fr_state::CV_INT, digits);
+        cell(&mut out, v);
+        i += 1;
+    }
+    let all = list(&mut e, &out);
+    fr_state::closed(&mut e, fr_state::CV_ARRAY, all)
+}
+fn copy_text(tree: &syn_ast::Ast, id: usize) -> Vec<u8> uses alloc { let mut out: Vec<u8> = vec_new(); fr_state::put_text(&mut out, &tree, id); out }
+pub fn byte_array(e: &mut Env, id: usize) -> u64 uses alloc {
+    let n = text_len(&e.tree, id) as u64;
+    let byte = int_ty(&mut e, core_ids::INTTY_U8);
+    fr_state::ty_array(&mut e, byte, n)
+}
+fn text_len(tree: &syn_ast::Ast, id: usize) -> usize { tree.texts[id].len() }
+
+// The type of a use of a constant of declared type `ty`: scalar leaves of
+// arrays and options, and a scalar itself, without their refinements.
+pub fn erase_leaves(e: &mut Env, ty: u64) -> u64 uses alloc {
+    let t = tag(&e, ty);
+    if t == core_ids::TY_REFINED && is_scalar(&e, ty) { return strip(&mut e, ty); }
+    if t == core_ids::TY_ARRAY { let n = part2(&e, ty); let own = part(&e, ty); let inner = erase_leaves(&mut e, own); return fr_state::ty_array(&mut e, inner, n); }
+    if t == core_ids::TY_OPTION { let own = part(&e, ty); let inner = erase_leaves(&mut e, own); return ty1(&mut e, t, inner); }
+    ty
+}
+
+// The refinements that a value moving from one type to another of the same
+// base has to satisfy, from the base outwards. `nat` counts as one.
+pub fn missing_refinements(e: &mut Env, from: u64, to: u64) -> Vec<u64> uses alloc {
+    let have = refinement_chain(&mut e, from);
+    let need = refinement_chain(&mut e, to);
+    let mut out: Vec<u64> = vec_new();
+    let mut i = need.len();
+    while i > 0 {
+        i -= 1;
+        let t = tag(&e, need[i]);
+        let mut known = t != core_ids::TY_REFINED && t != core_ids::TY_MATHNAT;
+        let mut j = 0usize;
+        while j < have.len() { if have[j] == need[i] { known = true; } j += 1; }
+        if !known { fr_state::word(&mut out, need[i]); }
+    }
+    out
+}
+
+// The lowered predicate of a refinement, or 0. When it is not lowered yet the
+// evaluation waits, see `want`. A cycle is found by the lowering.
+fn predicate(e: &mut Env, id: u64) -> u64 uses alloc {
+    if waiting(&e) { return 0; }
+    let u = user_type(&e, id);
+    if u == 0 { return 0; }
+    let state = h(&e, e.types[u - 1], fr_state::TYPE_PRED_STATE);
+    if state == fr_state::DONE { return h_core(&e, e.types[u - 1], fr_state::TYPE_PRED); }
+    if state != fr_state::FAILED { fr_state::want(&mut e, u - 1); }
+    0
+}
+
+// Decide the refinements that a closed value has to satisfy.
+fn check_const_refinement(e: &mut Env, v: usize, from: u64, to: u64, place: Span) -> bool uses alloc {
+    if waiting(&e) { return false; }
+    let missing = missing_refinements(&mut e, from, to);
+    let mut i = 0usize;
+    while i < missing.len() {
+        let r = missing[i];
+        i += 1;
+        if tag(&e, r) != core_ids::TY_REFINED { continue; }
+        let id = part(&e, r);
+        let pred = predicate(&mut e, id);
+        if pred == 0 { return false; }
+        let mut s = Closed { bound: vec_new(), base: 0, own: v + 1, known: false, active: vec_new(), why: vec_new() };
+        cell(&mut s.active, id as usize);
+        let r = closed_value(&mut e, &mut s, pred);
+        if waiting(&e) { return false; }
+        let value = match r { Some(x) => x, None => 0, };
+        if value != 0 && shape_of(&e, value) == fr_state::CV_BOOL && inside(&e, value) != 0 { continue; }
+        if value != 0 {
+            say(&mut e, b"this constant value does not satisfy the refinement predicate of `");
+            fr_state::say_type_name(&mut e, id);
+            say(&mut e, b"` (constants are checked at compile time)");
+        } else {
+            say(&mut e, b"the refinement predicate of `");
+            fr_state::say_type_name(&mut e, id);
+            say(&mut e, b"` cannot be decided for this constant value: ");
+            say(&mut e, &s.why);
+        }
+        fail(&mut e, fr_codes::CONST_REFINEMENT, place);
+        return false;
+    }
+    true
+}
+// The same for every scalar leaf of a value whose leaves have no refinement.
+fn check_leaves(e: &mut Env, v: usize, ty: u64, place: Span) -> bool uses alloc {
+    let t = tag(&e, ty);
+    if t == core_ids::TY_REFINED { let bare = strip(&mut e, ty); return check_const_refinement(&mut e, v, bare, ty, place); }
+    if t == core_ids::TY_OPTION && shape_of(&e, v) == fr_state::CV_SOME { let content = inside(&e, v); let inner = part(&e, ty); return check_leaves(&mut e, content, inner, place); }
+    if t != core_ids::TY_ARRAY || shape_of(&e, v) != fr_state::CV_ARRAY { return true; }
+    let all = inside(&e, v);
+    let inner = part(&e, ty);
+    let mut i = 0usize;
+    while i < len(&e, all) {
+        let one = item(&e, all, i);
+        if !check_leaves(&mut e, one, inner, place) { return false; }
+        i += 1;
+    }
+    true
+}
+
+// A constant value as a literal term of Core: scalar leaves at their base
+// types under a coercion, arrays always element by element.
+pub fn literal_tree(e: &mut Env, v: usize, ty: u64, place: Span) -> u64 uses alloc {
+    let t = tag(&e, ty);
+    let k = shape_of(&e, v);
+    if t == core_ids::TY_REFINED {
+        let bare = strip(&mut e, ty);
+        let inner = literal_tree(&mut e, v, bare, place);
+        return fr_core::term(&mut e, core_ids::SPECKIND_COERCE, inner, ty, place);
+    }
+    if t == core_ids::TY_BOOL { let value = k == fr_state::CV_BOOL && inside(&e, v) != 0; return fr_core::bool_term(&mut e, value, ty, place); }
+    if t == core_ids::TY_INT || fr_state::is_big(&e, ty) {
+        let mut digits = inside(&e, v);
+        if k != fr_state::CV_INT { digits = text(&mut e, b"0"); }
+        return fr_core::int_term(&mut e, digits, ty, place);
+    }
+    if t == core_ids::TY_ENUM {
+        let mut index = 0u64;
+        if k == fr_state::CV_VARIANT { index = inside(&e, v) as u64; }
+        let inner = part(&e, ty);
+        return fr_core::term3(&mut e, core_ids::SPECKIND_VARIANT, inner, index, 0, ty, place);
+    }
+    if t == core_ids::TY_OPTION {
+        if k != fr_state::CV_SOME { return fr_core::term(&mut e, core_ids::SPECKIND_NONE, 0, ty, place); }
+        let value = inside(&e, v);
+        let own = part(&e, ty);
+        let inner = literal_tree(&mut e, value, own, place);
+        return fr_core::term(&mut e, core_ids::SPECKIND_SOME, inner, ty, place);
+    }
+    if t == core_ids::TY_ARRAY {
+        let mut out: Vec<u64> = vec_new();
+        if k == fr_state::CV_ARRAY { let content = inside(&e, v); let inner = part(&e, ty); literal_items(&mut e, &mut out, content, inner, 0, place); }
+        let items = fr_state::core_list(&mut e, &out);
+        return fr_core::term(&mut e, core_ids::SPECKIND_ARRAY, items, ty, place);
+    }
+    if t == core_ids::TY_STRUCT {
+        let mut out: Vec<u64> = vec_new();
+        let inner = part(&e, ty);
+        let fields = struct_fields(&mut e, inner);
+        if k == fr_state::CV_STRUCT { let content = inside(&e, v); literal_items(&mut e, &mut out, content, 0, fields, place); }
+        let items = fr_state::core_list(&mut e, &out);
+        let inner = part(&e, ty);
+        return fr_core::term2(&mut e, core_ids::SPECKIND_STRUCT, inner, items, ty, place);
+    }
+    let unit = ty0(&mut e, core_ids::TY_UNIT);
+    fr_core::term(&mut e, core_ids::SPECKIND_UNIT, 0, unit, place)
+}
+// The elements of a list of values, all of type `ty` or with the types of an
+// FI list.
+fn literal_items(e: &mut Env, out: &mut Vec<u64>, all: usize, ty: u64, fields: usize, place: Span) uses alloc {
+    let mut i = 0usize;
+    while i < len(&e, all) && (ty != 0 || i < len(&e, fields)) {
+        let mut own = ty;
+        if ty == 0 { own = h_core(&e, item(&e, fields, i), fr_state::FI_TY); }
+        let one2 = item(&e, all, i);
+        let one = literal_tree(&mut e, one2, own, place);
+        fr_state::word(&mut out, one);
+        i += 1;
+    }
+}
+
+// ---- Closed evaluation of predicates ---------------------------------------
+
+// `bound` has rows of a binder id and its value, those of the running
+// predicate from `base` on. `own` is the value of `self` plus one.
+struct Closed { bound: Vec<usize>, base: usize, own: usize, known: bool, active: Vec<usize>, why: Vec<u8> }
+
+fn because(s: &mut Closed, words: &[u8]) -> Option<usize> uses alloc { fr_state::cut_text(&mut s.why, 0); fr_state::put(&mut s.why, &words); None }
+fn has_unknown(e: &Env, v: usize) -> bool {
+    let k = shape_of(&e, v);
+    if k == fr_state::CV_SOME { return has_unknown(&e, inside(&e, v)); }
+    if k != fr_state::CV_STRUCT && k != fr_state::CV_ARRAY { return k == fr_state::CV_UNKNOWN; }
+    let mut i = 0usize;
+    while i < len(&e, inside(&e, v)) {
+        if has_unknown(&e, item(&e, inside(&e, v), i)) { return true; }
+        i += 1;
+    }
+    false
+}
+// The decimal, the truth or the elements of a term.
+fn closed_int(e: &mut Env, s: &mut Closed, x: u64) -> Option<usize> uses alloc {
+    let v = closed_value(&mut e, &mut s, x)?;
+    if shape_of(&e, v) == fr_state::CV_INT { Some(inside(&e, v)) } else { because(&mut s, b"not an integer") }
+}
+fn closed_bool(e: &mut Env, s: &mut Closed, x: u64) -> Option<bool> uses alloc {
+    let v = closed_value(&mut e, &mut s, x)?;
+    if shape_of(&e, v) == fr_state::CV_BOOL { return Some(inside(&e, v) != 0); }
+    let no = because(&mut s, b"not a Boolean");
+    None
+}
+fn closed_seq(e: &mut Env, s: &mut Closed, x: u64) -> Option<usize> uses alloc {
+    let v = closed_value(&mut e, &mut s, x)?;
+    if shape_of(&e, v) == fr_state::CV_ARRAY { Some(inside(&e, v)) } else { because(&mut s, b"not a sequence") }
+}
+fn some_int(e: &mut Env, n: BigInt) -> Option<usize> uses alloc { Some(whole(&mut e, n)) }
+fn some_bool(e: &mut Env, b: bool) -> Option<usize> uses alloc { Some(truth(&mut e, b)) }
+fn some_array(e: &mut Env, items: &[usize]) -> Option<usize> uses alloc { let all = list(&mut e, &items); Some(fr_state::closed(&mut e, fr_state::CV_ARRAY, all)) }
+fn take_items(e: &Env, out: &mut Vec<usize>, all: usize, lo: usize, hi: usize) uses alloc {
+    let mut i = lo;
+    while i < hi { cell(&mut out, item(&e, all, i)); i += 1; }
+}
+fn closed_all(e: &mut Env, s: &mut Closed, terms: u64, out: &mut Vec<usize>) -> bool uses alloc {
+    let mut i = 0usize;
+    while i < fr_core::size(&e, terms) {
+        let one = fr_core::item(&e, terms, i);
+        match closed_value(&mut e, &mut s, one) { Some(v) => { cell(&mut out, v); }, None => { return false; }, }
+        i += 1;
+    }
+    true
+}
+fn string_id(e: &mut Env, s: u64) -> usize uses alloc { let t = string_copy(&e.img, s as usize); text(&mut e, &t) }
+fn string_copy(img: &image::Image, s: usize) -> Vec<u8> uses alloc {
+    let mut out: Vec<u8> = vec_new();
+    fr_state::put(&mut out, &img.bytes[img.starts[s]..img.starts[s + 1]]);
+    out
+}
+
+// The value of a term of a predicate, or None with the reason in `s.why`.
+fn closed_value(e: &mut Env, s: &mut Closed, x: u64) -> Option<usize> uses alloc {
+    let k = fr_core::term_kind(&e, x);
+    let c = fr_core::term_body(&e, x);
+    if k == core_ids::SPECKIND_BINARY { return closed_binary(&mut e, &mut s, c); }
+    if k == core_ids::SPECKIND_SELFVALUE {
+        if s.own == 0 { return because(&mut s, b"`self` outside a refinement"); }
+        if !s.known && has_unknown(&e, s.own - 1) { return because(&mut s, b"unknown value"); }
+        s.known = true;
+        return Some(s.own - 1);
+    }
+    if k == core_ids::SPECKIND_BOUND {
+        let mut i = s.bound.len();
+        while i > s.base { i -= 2; if s.bound[i] as u64 == c { return Some(s.bound[i + 1]); } }
+        return because(&mut s, b"unbound variable");
+    }
+    if k == core_ids::SPECKIND_INT { let id = string_id(&mut e, c); return Some(fr_state::closed(&mut e, fr_state::CV_INT, id)); }
+    if k == core_ids::SPECKIND_BOOL { return some_bool(&mut e, c != 0); }
+    if k == core_ids::SPECKIND_UNIT { return Some(fr_state::closed(&mut e, fr_state::CV_UNIT, 0)); }
+    if k == core_ids::SPECKIND_INTMIN { return some_int(&mut e, fr_big::least(c)); }
+    if k == core_ids::SPECKIND_INTMAX { return some_int(&mut e, fr_big::greatest(c)); }
+    if k == core_ids::SPECKIND_LIFT || k == core_ids::SPECKIND_VIEW { return closed_value(&mut e, &mut s, c); }
+    if k == core_ids::SPECKIND_COERCE { let value = fr_core::term_ty(&e, x); return closed_coerce(&mut e, &mut s, c, value); }
+    if k == core_ids::SPECKIND_NOT { let b = closed_bool(&mut e, &mut s, c)?; return some_bool(&mut e, !b); }
+    if k == core_ids::SPECKIND_NEG { let id = closed_int(&mut e, &mut s, c)?; let amount = -fr_big::value(&e, id); return some_int(&mut e, amount); }
+    if k == core_ids::SPECKIND_BIGBITS { return closed_bits(&mut e, &mut s, c); }
+    if k == core_ids::SPECKIND_MACHINE { return closed_machine(&mut e, &mut s, c); }
+    if k == core_ids::SPECKIND_FIELD {
+        let value = fr_core::at(&e, c, 0);
+        let v = closed_value(&mut e, &mut s, value)?;
+        if shape_of(&e, v) != fr_state::CV_STRUCT { return because(&mut s, b"field of a non-struct"); }
+        let i = fr_core::at(&e, c, 1) as usize;
+        if i >= len(&e, inside(&e, v)) { return because(&mut s, b"bad field"); }
+        return Some(item(&e, inside(&e, v), i));
+    }
+    if k >= core_ids::SPECKIND_SEQLEN && k <= core_ids::SPECKIND_SEQPUSH || k == core_ids::SPECKIND_SEQCONCAT { return closed_sequence(&mut e, &mut s, k, c); }
+    if k == core_ids::SPECKIND_SEQEMPTY { let none: Vec<usize> = vec_new(); return some_array(&mut e, &none); }
+    if k == core_ids::SPECKIND_SEQLIT || k == core_ids::SPECKIND_ARRAY {
+        let mut out: Vec<usize> = vec_new();
+        if !closed_all(&mut e, &mut s, c, &mut out) { return None; }
+        return some_array(&mut e, &out);
+    }
+    if k == core_ids::SPECKIND_REPEAT {
+        let value = fr_core::at(&e, c, 0);
+        let v = closed_value(&mut e, &mut s, value)?;
+        let value = fr_core::at(&e, c, 1) as usize;
+        return repeat_value(&mut e, v, value);
+    }
+    if k == core_ids::SPECKIND_IF {
+        let value = fr_core::at(&e, c, 0);
+        let b = closed_bool(&mut e, &mut s, value)?;
+        let branch = if b { fr_core::at(&e, c, 1) } else { fr_core::at(&e, c, 2) };
+        return closed_value(&mut e, &mut s, branch);
+    }
+    if k == core_ids::SPECKIND_MATCH { return closed_match(&mut e, &mut s, c); }
+    if k == core_ids::SPECKIND_LET {
+        let value = fr_core::at(&e, c, 1);
+        let v = closed_value(&mut e, &mut s, value)?;
+        let id = fr_core::at(&e, fr_core::at(&e, c, 0), core_ids::BINDER_ID) as usize;
+        cell(&mut s.bound, id);
+        cell(&mut s.bound, v);
+        let value = fr_core::at(&e, c, 2);
+        return closed_value(&mut e, &mut s, value);
+    }
+    if k == core_ids::SPECKIND_STRUCT {
+        let mut out: Vec<usize> = vec_new();
+        let sub = fr_core::at(&e, c, 1);
+        if !closed_all(&mut e, &mut s, sub, &mut out) { return None; }
+        let all = list(&mut e, &out);
+        return Some(fr_state::closed(&mut e, fr_state::CV_STRUCT, all));
+    }
+    if k == core_ids::SPECKIND_SOME { let v = closed_value(&mut e, &mut s, c)?; return Some(fr_state::closed(&mut e, fr_state::CV_SOME, v)); }
+    if k == core_ids::SPECKIND_NONE { return Some(fr_state::closed(&mut e, fr_state::CV_NONE, 0)); }
+    if k == core_ids::SPECKIND_VARIANT && fr_core::size(&e, fr_core::at(&e, c, 2)) == 0 {
+        let index = fr_core::at(&e, c, 1) as usize;
+        return Some(fr_state::closed(&mut e, fr_state::CV_VARIANT, index));
+    }
+    if k == core_ids::SPECKIND_LOCAL || k == core_ids::SPECKIND_RESULT || k == core_ids::SPECKIND_OLD { return because(&mut s, b"not a closed expression"); }
+    if k == core_ids::SPECKIND_CALL { return because(&mut s, b"a call"); }
+    if k == core_ids::SPECKIND_FORALL || k == core_ids::SPECKIND_EXISTS { return because(&mut s, b"a quantifier"); }
+    because(&mut s, b"a 0.2 specification term: not supported in 0.1")
+}
+fn repeat_value(e: &mut Env, v: usize, n: usize) -> Option<usize> uses alloc {
+    let mut out: Vec<usize> = vec_new();
+    let mut i = 0usize;
+    while i < n { cell(&mut out, v); i += 1; }
+    some_array(&mut e, &out)
+}
+
+// A coercion checks the refinements that the value enters.
+fn closed_coerce(e: &mut Env, s: &mut Closed, x: u64, to: u64) -> Option<usize> uses alloc {
+    let v = closed_value(&mut e, &mut s, x)?;
+    let value = fr_core::term_ty(&e, x);
+    let missing = missing_refinements(&mut e, value, to);
+    let mut i = 0usize;
+    while i < missing.len() {
+        let r = missing[i];
+        i += 1;
+        if tag(&e, r) == core_ids::TY_MATHNAT {
+            if shape_of(&e, v) == fr_state::CV_INT && is_negative(&e, inside(&e, v)) { return because(&mut s, b"a negative value coerced to `nat`"); }
+            continue;
+        }
+        let id = part(&e, r);
+        let pred = predicate(&mut e, id);
+        if pred == 0 { return because(&mut s, b"ill-formed refinement"); }
+        if listed(&s.active, 1, id as usize) {
+            let no = because(&mut s, b"a cyclic refinement of `");
+            fr_state::put_type_name(&e, &mut s.why, id);
+            fr_state::put(&mut s.why, b"`");
+            return None;
+        }
+        let depth = s.active.len();
+        cell(&mut s.active, id as usize);
+        let own = s.own;
+        let known = s.known;
+        let base = s.base;
+        let top = s.bound.len();
+        s.own = v + 1;
+        s.known = true;
+        s.base = top;
+        let r = closed_bool(&mut e, &mut s, pred);
+        s.own = own;
+        s.known = known;
+        s.base = base;
+        fr_state::cut(&mut s.bound, top);
+        fr_state::cut(&mut s.active, depth);
+        if !r? {
+            let no = because(&mut s, b"a value that violates `");
+            fr_state::put_type_name(&e, &mut s.why, id);
+            fr_state::put(&mut s.why, b"` is coerced to it");
+            return None;
+        }
+    }
+    Some(v)
+}
+
+fn closed_binary(e: &mut Env, s: &mut Closed, c: u64) -> Option<usize> uses alloc {
+    let op = fr_core::at(&e, c, 0);
+    let a = fr_core::at(&e, c, 1);
+    let b = fr_core::at(&e, c, 2);
+    if op == core_ids::SPECBINOP_AND || op == core_ids::SPECBINOP_OR || op == core_ids::SPECBINOP_IMPLIES {
+        let x = closed_bool(&mut e, &mut s, a)?;
+        // Only `true && b`, `false || b` and `true ==> b` reach the second.
+        if x == (op == core_ids::SPECBINOP_OR) { return some_bool(&mut e, op != core_ids::SPECBINOP_AND); }
+        let y = closed_bool(&mut e, &mut s, b)?;
+        return some_bool(&mut e, y);
+    }
+    if op == core_ids::SPECBINOP_IFF {
+        let x = closed_bool(&mut e, &mut s, a)?;
+        let y = closed_bool(&mut e, &mut s, b)?;
+        return some_bool(&mut e, x == y);
+    }
+    if op == core_ids::SPECBINOP_EQ || op == core_ids::SPECBINOP_NE {
+        let x = closed_value(&mut e, &mut s, a)?;
+        let y = closed_value(&mut e, &mut s, b)?;
+        let same = fr_state::same_closed(&e, x, y);
+        return some_bool(&mut e, same == (op == core_ids::SPECBINOP_EQ));
+    }
+    let i = closed_int(&mut e, &mut s, a)?;
+    let j = closed_int(&mut e, &mut s, b)?;
+    let x = fr_big::value(&e, i);
+    let y = fr_big::value(&e, j);
+    if op == core_ids::SPECBINOP_ADD { return some_int(&mut e, x + y); }
+    if op == core_ids::SPECBINOP_SUB { return some_int(&mut e, x - y); }
+    if op == core_ids::SPECBINOP_MUL { return some_int(&mut e, x * y); }
+    if op == core_ids::SPECBINOP_DIV || op == core_ids::SPECBINOP_MOD {
+        if y == 0 { return because(&mut s, b"division by zero"); }
+        return if op == core_ids::SPECBINOP_DIV { some_int(&mut e, fr_big::euclid_div(x, y)) } else { some_int(&mut e, fr_big::euclid_mod(x, y)) };
+    }
+    if op == core_ids::SPECBINOP_LT { return some_bool(&mut e, x < y); }
+    if op == core_ids::SPECBINOP_LE { return some_bool(&mut e, x <= y); }
+    if op == core_ids::SPECBINOP_GT { return some_bool(&mut e, x > y); }
+    some_bool(&mut e, x >= y)
+}
+
+// One short expression such as `1 << 4_000_000_000` could fill the memory of
+// the compiler. The limit holds for evaluation at compile time only.
+const MAX_SHIFT_BITS: u64 = 67108864;
+fn closed_bits(e: &mut Env, s: &mut Closed, c: u64) -> Option<usize> uses alloc {
+    let op = fr_core::at(&e, c, 0);
+    let mut xs: Vec<usize> = vec_new();
+    let sub = fr_core::at(&e, c, 1);
+    if !closed_ints(&mut e, &mut s, sub, &mut xs) { return None; }
+    if xs.len() == 0 { return because(&mut s, b"bitwise operation without operands"); }
+    let a = fr_big::value(&e, xs[0]);
+    if op == core_ids::MACHINEOP_BITNOT { return some_int(&mut e, -a - 1); }
+    let two = xs.len() > 1;
+    let mut b: BigInt = 0;
+    if two { b = fr_big::value(&e, xs[1]); }
+    if op == core_ids::MACHINEOP_SHL && (!two || b < 0 || b > MAX_SHIFT_BITS as BigInt || fr_big::bit_length(a) + b as u64 > MAX_SHIFT_BITS) {
+        return because(&mut s, b"a shift result too large to evaluate at compile time");
+    }
+    if two && op == core_ids::MACHINEOP_BITAND { return some_int(&mut e, a & b); }
+    if two && op == core_ids::MACHINEOP_BITOR { return some_int(&mut e, a | b); }
+    if two && op == core_ids::MACHINEOP_BITXOR { return some_int(&mut e, a ^ b); }
+    if two && op == core_ids::MACHINEOP_SHL { return some_int(&mut e, a << b as u32); }
+    if two && op == core_ids::MACHINEOP_SHR && b >= 0 && b < 4294967296 { return some_int(&mut e, a >> b as u32); }
+    because(&mut s, b"invalid arbitrary-precision bitwise operation")
+}
+fn closed_ints(e: &mut Env, s: &mut Closed, terms: u64, out: &mut Vec<usize>) -> bool uses alloc {
+    let mut i = 0usize;
+    while i < fr_core::size(&e, terms) {
+        let one = fr_core::item(&e, terms, i);
+        match closed_int(&mut e, &mut s, one) { Some(v) => { cell(&mut out, v); }, None => { return false; }, }
+        i += 1;
+    }
+    true
+}
+fn closed_machine(e: &mut Env, s: &mut Closed, c: u64) -> Option<usize> uses alloc {
+    let op = fr_core::at(&e, c, 0);
+    let w = fr_core::at(&e, c, 1);
+    let mut xs: Vec<usize> = vec_new();
+    let sub = fr_core::at(&e, c, 2);
+    if !closed_ints(&mut e, &mut s, sub, &mut xs) { return None; }
+    let a = fr_big::value(&e, xs[0]);
+    if op == core_ids::MACHINEOP_CAST {
+        if !fr_big::fits(w, a) { return because(&mut s, b"specification cast out of range"); }
+        return some_int(&mut e, a);
+    }
+    if op == core_ids::MACHINEOP_CASTWRAP { return some_int(&mut e, fr_big::wrap(w, a)); }
+    if op == core_ids::MACHINEOP_BITNOT { return some_int(&mut e, fr_big::bit_not(w, a)); }
+    let own = source_op(op);
+    let b = fr_big::value(&e, xs[1]);
+    let why = fr_big::fault(own, w, a, b);
+    if why != fr_big::FINE { let no = because(&mut s, b""); fr_big::put_fault(&mut s.why, why); return None; }
+    some_int(&mut e, fr_big::apply(own, w, a, b))
+}
+
+// The operator of the source that computes a machine operation of Core.
+fn source_op(op: u64) -> usize {
+    if op == core_ids::MACHINEOP_BITAND { return syn_ast::OP_BIT_AND; }
+    if op == core_ids::MACHINEOP_BITOR { return syn_ast::OP_BIT_OR; }
+    if op == core_ids::MACHINEOP_BITXOR { return syn_ast::OP_BIT_XOR; }
+    if op == core_ids::MACHINEOP_SHL { return syn_ast::OP_SHL; }
+    if op == core_ids::MACHINEOP_SHLWRAP { return syn_ast::OP_SHL_WRAP; }
+    if op == core_ids::MACHINEOP_SHR { return syn_ast::OP_SHR; }
+    if op == core_ids::MACHINEOP_ADDWRAP { return syn_ast::OP_ADD_WRAP; }
+    if op == core_ids::MACHINEOP_SUBWRAP { return syn_ast::OP_SUB_WRAP; }
+    syn_ast::OP_MUL_WRAP
+}
+
+fn closed_sequence(e: &mut Env, s: &mut Closed, k: u64, c: u64) -> Option<usize> uses alloc {
+    if k == core_ids::SPECKIND_SEQLEN {
+        let all = closed_seq(&mut e, &mut s, c)?;
+        let n = len(&e, all);
+        return some_int(&mut e, n as BigInt);
+    }
+    let value = fr_core::at(&e, c, 0);
+    let all = closed_seq(&mut e, &mut s, value)?;
+    let n = len(&e, all);
+    let second = fr_core::at(&e, c, 1);
+    let mut out: Vec<usize> = vec_new();
+    if k == core_ids::SPECKIND_SEQPUSH {
+        let v = closed_value(&mut e, &mut s, second)?;
+        take_items(&e, &mut out, all, 0, n);
+        cell(&mut out, v);
+        return some_array(&mut e, &out);
+    }
+    if k == core_ids::SPECKIND_SEQCONCAT {
+        let more = closed_seq(&mut e, &mut s, second)?;
+        take_items(&e, &mut out, all, 0, n);
+        take_items(&e, &mut out, more, 0, len(&e, more));
+        return some_array(&mut e, &out);
+    }
+    let first = closed_int(&mut e, &mut s, second)?;
+    let i = position(&e, first);
+    if k == core_ids::SPECKIND_SEQINDEX {
+        if i >= n { return because(&mut s, b"sequence index out of range"); }
+        return Some(item(&e, all, i));
+    }
+    if k == core_ids::SPECKIND_SEQUPDATE {
+        let value = fr_core::at(&e, c, 2);
+        let v = closed_value(&mut e, &mut s, value)?;
+        if i >= n { return because(&mut s, b"sequence update out of range"); }
+        take_items(&e, &mut out, all, 0, i);
+        cell(&mut out, v);
+        take_items(&e, &mut out, all, i + 1, n);
+        return some_array(&mut e, &out);
+    }
+    let value = fr_core::at(&e, c, 2);
+    let last = closed_int(&mut e, &mut s, value)?;
+    let j = position(&e, last);
+    if i > j || j > n { return because(&mut s, b"subrange out of range"); }
+    take_items(&e, &mut out, all, i, j);
+    some_array(&mut e, &out)
+}
+
+fn closed_match(e: &mut Env, s: &mut Closed, c: u64) -> Option<usize> uses alloc {
+    let value = fr_core::at(&e, c, 0);
+    let v = closed_value(&mut e, &mut s, value)?;
+    let shape = shape_of(&e, v);
+    let arms = fr_core::at(&e, c, 1);
+    let mut i = 0usize;
+    while i < fr_core::size(&e, arms) {
+        let arm = fr_core::item(&e, arms, i);
+        i += 1;
+        let p = fr_core::at(&e, arm, core_ids::SPECARM_PATTERN);
+        let k = fr_core::variant(&e, p);
+        let own = fr_core::content(&e, p);
+        let mut hit = k == core_ids::SPECPATTERN_WILDCARD || (k == core_ids::SPECPATTERN_NONE && shape == fr_state::CV_NONE);
+        if k == core_ids::SPECPATTERN_SOME && shape == fr_state::CV_SOME {
+            hit = true;
+            if own != 0 {
+                let id = fr_core::at(&e, own - 1, core_ids::BINDER_ID) as usize;
+                cell(&mut s.bound, id);
+                cell(&mut s.bound, inside(&e, v));
+            }
+        }
+        if (k == core_ids::SPECPATTERN_VARIANT && shape == fr_state::CV_VARIANT) || (k == core_ids::SPECPATTERN_BOOL && shape == fr_state::CV_BOOL) { hit = own == inside(&e, v) as u64; }
+        if k == core_ids::SPECPATTERN_INT && shape == fr_state::CV_INT { hit = string_id(&mut e, own) == inside(&e, v); }
+        if hit { let body = fr_core::at(&e, arm, core_ids::SPECARM_BODY); return closed_value(&mut e, &mut s, body); }
+    }
+    because(&mut s, b"no match arm applies")
+}
+
+// ---- Evaluation of constant expressions ------------------------------------
+
+#[derive(Copy)]
+pub struct Val { pub ty: u64, pub v: usize }
+fn val(ty: u64, v: usize) -> Val { Val { ty: ty, v: v } }
+
+// One evaluation. `dry` is positive in code that does not run: its types are
+// checked, but neither domains nor refinements. `locals` has the variables of
+// the constant functions being evaluated, those of the running one from
+// `base` on. `left` limits the steps of functions.
+struct Eval { cx: Ctx, dry: usize, base: usize, locals: Vec<usize>, function: bool, left: usize }
+const LOCAL_NAME: usize = 0;
+const LOCAL_TY: usize = 1;
+const LOCAL_VALUE: usize = 2;
+const LOCAL_MUTABLE: usize = 3;
+// 1 when the elements of the array belong to this variable alone, so that a
+// write can change them in place.
+const LOCAL_OWNED: usize = 4;
+const LOCAL_CELLS: usize = 5;
+const MAX_STEPS: usize = 1000000;
+const MAX_CONST_CALLS: usize = 32;
+
+fn evaluation(cx: Ctx) -> Eval uses alloc { Eval { cx: cx, dry: 0, base: 0, locals: vec_new(), function: false, left: MAX_STEPS } }
+
+fn step(e: &mut Env, c: &mut Eval, place: Span) -> bool uses alloc {
+    if c.left == 0 { err(&mut e, fr_codes::CONST_DOMAIN, place, b"constant function evaluation exceeded its step limit"); return false; }
+    c.left -= 1;
+    true
+}
+// The value of an operation outside its domain: an error, or unknown in code
+// that does not run.
+fn domain(e: &mut Env, dry: usize, place: Span, words: &[u8]) -> Option<usize> uses alloc {
+    if dry > 0 { return Some(unknown(&mut e)); }
+    say(&mut e, b"constant evaluation fails: ");
+    say(&mut e, &words);
+    fail(&mut e, fr_codes::CONST_DOMAIN, place);
+    None
+}
+// The end of a message that names a type.
+fn fail_ty(e: &mut Env, code: usize, place: Span, ty: u64, words: &[u8]) -> Option<Val> uses alloc {
+    say_ty(&mut e, ty);
+    say(&mut e, &words);
+    fail(&mut e, code, place);
+    None
+}
+
+// The row of a local variable plus one, or 0.
+fn local(e: &Env, c: &Eval, path: usize) -> usize {
+    if !c.function { return 0; }
+    let word = word_of(&e, path);
+    if word == 0 { return 0; }
+    let mut r = c.locals.len();
+    while r > c.base {
+        r -= LOCAL_CELLS;
+        if c.locals[r + LOCAL_NAME] == word { return r + 1; }
+    }
+    0
+}
+fn bind(rows: &mut Vec<usize>, word: usize, ty: u64, v: usize, mutable: bool) uses alloc {
+    cell(&mut rows, word);
+    cell(&mut rows, ty as usize);
+    cell(&mut rows, v);
+    if mutable { cell(&mut rows, 1); } else { cell(&mut rows, 0); }
+    cell(&mut rows, 0);
+}
+
+fn eval_at(e: &mut Env, c: &mut Eval, x: usize, ty: u64) -> Option<usize> uses alloc {
+    let r = eval(&mut e, &mut c, x, ty)?;
+    let place = span(&e, x);
+    coerce(&mut e, c.dry, r, ty, place)
+}
+fn coerce(e: &mut Env, dry: usize, r: Val, to: u64, place: Span) -> Option<usize> uses alloc {
+    if r.ty == to { return Some(r.v); }
+    if is_scalar(&e, r.ty) && is_scalar(&e, to) {
+        let have = strip(&mut e, r.ty);
+        if have == strip(&mut e, to) {
+            if dry == 0 && shape_of(&e, r.v) != fr_state::CV_UNKNOWN && !check_const_refinement(&mut e, r.v, r.ty, to, place) { return None; }
+            return Some(r.v);
+        }
+    }
+    say(&mut e, b"mismatched types: expected `");
+    say_ty(&mut e, to);
+    say(&mut e, b"`, found `");
+    let no = fail_ty(&mut e, fr_codes::TYPE_MISMATCH, place, r.ty, b"`");
+    None
+}
+
+// The type that an expression has whatever its context is, or 0.
+fn synth(e: &mut Env, c: &Eval, x: usize) -> u64 uses alloc {
+    if waiting(&e) { return 0; }
+    let k = kind(&e, x);
+    if k == syn_ast::BYTE_STR { let bytes = node(&e, x, syn_ast::STR_BYTES); return byte_array(&mut e, bytes); }
+    if k == syn_ast::INT { let s = node(&e, x, syn_ast::INT_SUFFIX); return if s == 0 { 0 } else { suffix_ty(&mut e, s) }; }
+    if k == syn_ast::BOOL { return ty0(&mut e, core_ids::TY_BOOL); }
+    if k == syn_ast::UNIT { return ty0(&mut e, core_ids::TY_UNIT); }
+    if k == syn_ast::PAREN || k == syn_ast::UNARY { let operand = node(&e, x, syn_ast::OPERAND); return synth(&mut e, &c, operand); }
+    if k == syn_ast::INT_BOUND { let w = int_width(node(&e, x, syn_ast::INT_BOUND_TYPE)); return int_ty(&mut e, w); }
+    if k == syn_ast::LEN { return int_ty(&mut e, core_ids::INTTY_USIZE); }
+    if k == syn_ast::CAST { let the_type = node(&e, x, syn_ast::CAST_TYPE); let r = resolve_type(&mut e, c.cx, the_type); return or_none(r); }
+    if k == syn_ast::BINARY {
+        let op = node(&e, x, syn_ast::BINARY_OP);
+        if op == syn_ast::OP_IFF || op == syn_ast::OP_IMPLIES { return synth_operands(&mut e, &c, x); }
+        if op <= syn_ast::OP_GE { return ty0(&mut e, core_ids::TY_BOOL); }
+        if op == syn_ast::OP_SHL || op == syn_ast::OP_SHR || op == syn_ast::OP_SHL_WRAP { let left = node(&e, x, syn_ast::BINARY_LEFT); return synth(&mut e, &c, left); }
+        return synth_operands(&mut e, &c, x);
+    }
+    if k == syn_ast::CALL { return call_type(&mut e, c.cx, x); }
+    if k == syn_ast::PATH { return synth_path(&mut e, &c, x); }
+    if k == syn_ast::FIELD {
+        let base = node(&e, x, syn_ast::BASE);
+        let t = synth(&mut e, &c, base);
+        if t == 0 { return 0; }
+        let bare = strip(&mut e, t);
+        if tag(&e, bare) != core_ids::TY_STRUCT { return 0; }
+        let inner = part(&e, bare);
+        let fields = struct_fields(&mut e, inner);
+        let i = index_named(&e, fields, name(&e, node(&e, x, syn_ast::FIELD_NAME)));
+        return if i == 0 { 0 } else { h_core(&e, item(&e, fields, i - 1), fr_state::FI_TY) };
+    }
+    if k == syn_ast::INDEX {
+        let base = node(&e, x, syn_ast::BASE);
+        let t = synth(&mut e, &c, base);
+        return if t != 0 && tag(&e, t) == core_ids::TY_ARRAY { part(&e, t) } else { 0 };
+    }
+    if k == syn_ast::STRUCT_LIT {
+        let path = node(&e, x, syn_ast::STRUCT_LIT_PATH);
+        let d = match fr_env::resolve(&mut e, c.cx, path) { Some(d) => d, None => 0, };
+        if def_kind(d) != fr_state::DEF_TYPE { return 0; }
+        let place = span(&e, path);
+        let r = type_of(&mut e, def_index(d), place);
+        return or_none(r);
+    }
+    if k == syn_ast::SOME { let operand = node(&e, x, syn_ast::OPERAND); let t = synth(&mut e, &c, operand); return if t == 0 { 0 } else { ty1(&mut e, core_ids::TY_OPTION, t) }; }
+    if k == syn_ast::ARRAY {
+        let all = node(&e, x, syn_ast::ARRAY_ELEMENTS);
+        let t = synth_first(&mut e, &c, all);
+        return if t == 0 { 0 } else { let n = count(&e, all) as u64; fr_state::ty_array(&mut e, t, n) };
+    }
+    if k == syn_ast::IF {
+        let then = node(&e, x, syn_ast::IF_THEN);
+        let t = synth_tail(&mut e, &c, then);
+        let other = node(&e, x, syn_ast::IF_ELSE);
+        if t != 0 || other == 0 || kind(&e, other) != syn_ast::BLOCK { return t; }
+        return synth_tail(&mut e, &c, other);
+    }
+    if k == syn_ast::BLOCK && count(&e, node(&e, x, syn_ast::BLOCK_STATEMENTS)) == 0 { return synth_tail(&mut e, &c, x); }
+    0
+}
+fn or_none(r: Option<u64>) -> u64 { match r { Some(t) => t, None => 0, } }
+fn synth_tail(e: &mut Env, c: &Eval, block: usize) -> u64 uses alloc {
+    let tail = node(&e, block, syn_ast::BLOCK_TAIL);
+    if tail == 0 { 0 } else { synth(&mut e, &c, tail) }
+}
+fn synth_first(e: &mut Env, c: &Eval, all: usize) -> u64 uses alloc {
+    let mut i = 0usize;
+    while i < count(&e, all) {
+        let one = child(&e, all, i);
+        let t = synth(&mut e, &c, one);
+        if t != 0 { return t; }
+        i += 1;
+    }
+    0
+}
+// The type of one of the operands, the left one first, without refinements.
+fn synth_operands(e: &mut Env, c: &Eval, x: usize) -> u64 uses alloc {
+    let t = synth_either(&mut e, &c, x);
+    if t == 0 { 0 } else { strip(&mut e, t) }
+}
+fn synth_either(e: &mut Env, c: &Eval, x: usize) -> u64 uses alloc {
+    let left = node(&e, x, syn_ast::BINARY_LEFT);
+    let t = synth(&mut e, &c, left);
+    if t != 0 { return t; }
+    let right = node(&e, x, syn_ast::BINARY_RIGHT);
+    synth(&mut e, &c, right)
+}
+fn synth_path(e: &mut Env, c: &Eval, x: usize) -> u64 uses alloc {
+    let l = local(&e, &c, x);
+    if l != 0 { return c.locals[l - 1 + LOCAL_TY] as u64; }
+    if length_argument(&e, c.cx, x) != 0 { return int_ty(&mut e, core_ids::INTTY_USIZE); }
+    e.quiet += 1;
+    let r = const_path(&mut e, c.cx, x);
+    e.quiet -= 1;
+    match r {
+        Some(found) => {
+            if found.ty != 0 { return found.ty; }
+            let row = e.consts[found.v];
+            let mut t = h_core(&e, row, fr_state::CONST_TY);
+            if h(&e, row, fr_state::CONST_TY_STATE) != fr_state::DONE {
+                let src = h(&e, row, fr_state::CONST_SRC);
+                let written = node(&e, h(&e, src, fr_state::SRC_ITEM), syn_ast::CONST_TYPE);
+                let home_cx = fr_state::src_ctx(&e, src);
+                let own = resolve_type(&mut e, home_cx, written);
+                t = or_none(own);
+            }
+            return if t == 0 { 0 } else { erase_leaves(&mut e, t) };
+        },
+        None => { return 0; },
+    }
+}
+
+// What a path means in a constant expression: a variant with its enum type,
+// or the index of a constant with type 0.
+fn const_path(e: &mut Env, cx: Ctx, x: usize) -> Option<Val> uses alloc {
+    let prefix = node(&e, x, syn_ast::PATH_PREFIX);
+    if prefix != 0 {
+        let word = name(&e, prefix);
+        let place = span(&e, prefix);
+        if fr_env::module_of(&e, word) == 0 {
+            let d = fr_env::resolve_word(&mut e, cx, prefix, place)?;
+            let mut t = 0u64;
+            if def_kind(d) == fr_state::DEF_TYPE { t = type_of(&mut e, def_index(d), place)?; }
+            if t != 0 && tag(&e, t) == core_ids::TY_ENUM {
+                let inner = part(&e, t);
+                let the_name = node(&e, x, syn_ast::PATH_NAME);
+                let i = variant_named(&mut e, inner, prefix, the_name)?;
+                return Some(val(t, i));
+            }
+            say(&mut e, b"`");
+            if t != 0 { say_text(&mut e, word); } else { say_def(&mut e, d); }
+            say(&mut e, b"` is not an enum");
+            fail(&mut e, fr_codes::WRONG_KIND, place);
+            return None;
+        }
+        if def_kind(fr_env::lookup(&e, cx.module, word)) == fr_state::DEF_TYPE {
+            say(&mut e, b"`");
+            say_text(&mut e, word);
+            say(&mut e, b"` names both a module and a type in scope");
+            fail(&mut e, fr_codes::AMBIGUOUS_PATH, place);
+            return None;
+        }
+    }
+    let d = fr_env::resolve(&mut e, cx, x)?;
+    if def_kind(d) == fr_state::DEF_CONST { return Some(val(0, def_index(d))); }
+    let place = span(&e, x);
+    say(&mut e, b"`");
+    say_def(&mut e, d);
+    say(&mut e, b"` cannot be used in a constant expression (only constants, literals and enum variants)");
+    fail(&mut e, fr_codes::NOT_CONSTANT, place);
+    None
+}
+
+fn eval(e: &mut Env, c: &mut Eval, x: usize, hint: u64) -> Option<Val> uses alloc {
     if waiting(&e) { return None; }
     let place = span(&e, x);
-    if kind(&e, x) == syn_ast::PATH {
-        let n = length_argument(&e, cx, x);
-        if n != 0 { return Some((n - 1) as u64); }
+    if c.function && !step(&mut e, &mut c, place) { return None; }
+    let k = kind(&e, x);
+    if k == syn_ast::INT { return eval_int(&mut e, x, false, hint, place); }
+    if k == syn_ast::PATH { return eval_path(&mut e, &mut c, x, hint, place); }
+    if k == syn_ast::BINARY { return eval_binary(&mut e, &mut c, x, hint, place); }
+    if k == syn_ast::PAREN { let operand = node(&e, x, syn_ast::OPERAND); return eval(&mut e, &mut c, operand, hint); }
+    if k == syn_ast::INDEX { return eval_index(&mut e, &mut c, x, place); }
+    if k == syn_ast::BOOL { let t = ty0(&mut e, core_ids::TY_BOOL); let value = node(&e, x, syn_ast::BOOL_VALUE) != 0; let v = truth(&mut e, value); return Some(val(t, v)); }
+    if k == syn_ast::UNIT { return Some(unit_val(&mut e)); }
+    if k == syn_ast::INT_BOUND {
+        let w = int_width(node(&e, x, syn_ast::INT_BOUND_TYPE));
+        let t = int_ty(&mut e, w);
+        let n = if node(&e, x, syn_ast::INT_BOUND_MAX) != 0 { fr_big::greatest(w) } else { fr_big::least(w) };
+        let v = whole(&mut e, n);
+        return Some(val(t, v));
     }
-    if kind(&e, x) != syn_ast::INT {
-        err(&mut e, fr_codes::INTERNAL, place, b"internal compiler error: constant evaluation is not ported yet");
+    if k == syn_ast::UNARY { return if node(&e, x, syn_ast::UNARY_NOT) == 0 { eval_negation(&mut e, &mut c, x, hint, place) } else { eval_not(&mut e, &mut c, x, hint, place) }; }
+    if k == syn_ast::CAST { return eval_cast(&mut e, &mut c, x, place); }
+    if k == syn_ast::ARRAY { return eval_array(&mut e, &mut c, x, hint, place); }
+    if k == syn_ast::REPEAT { return eval_repeat(&mut e, &mut c, x, hint); }
+    if k == syn_ast::STRUCT_LIT { return eval_struct(&mut e, &mut c, x, place); }
+    if k == syn_ast::SOME { return eval_some(&mut e, &mut c, x, hint); }
+    if k == syn_ast::NONE {
+        if hint != 0 && tag(&e, hint) == core_ids::TY_OPTION { let v = fr_state::closed(&mut e, fr_state::CV_NONE, 0); return Some(val(hint, v)); }
+        err(&mut e, fr_codes::CANNOT_INFER, place, b"cannot infer the type of `None`");
         return None;
     }
-    let hint = int_ty(&mut e, core_ids::INTTY_USIZE);
-    let lit = integer_literal(&mut e, x, false, hint, place, false)?;
-    if lit.ty != hint {
-        err(&mut e, fr_codes::INTERNAL, place, b"internal compiler error: constant evaluation is not ported yet");
+    if k == syn_ast::FIELD { return eval_field(&mut e, &mut c, x); }
+    if k == syn_ast::LEN {
+        let operand = node(&e, x, syn_ast::OPERAND);
+        let r = eval_base(&mut e, &mut c, operand)?;
+        if tag(&e, r.ty) != core_ids::TY_ARRAY { say(&mut e, b"`len()` of a value of type `"); return fail_ty(&mut e, fr_codes::BAD_PROJECTION, place, r.ty, b"`"); }
+        let t = int_ty(&mut e, core_ids::INTTY_USIZE);
+        let value = part2(&e, r.ty) as BigInt;
+        let v = whole(&mut e, value);
+        return Some(val(t, v));
+    }
+    if k == syn_ast::IF { return eval_if(&mut e, &mut c, x, hint, place); }
+    if k == syn_ast::MATCH { return eval_match(&mut e, &mut c, x, hint, place); }
+    if k == syn_ast::BLOCK {
+        if c.function { return const_block(&mut e, &mut c, x, hint); }
+        let all = node(&e, x, syn_ast::BLOCK_STATEMENTS);
+        if count(&e, all) != 0 {
+            let first = span(&e, child(&e, all, 0));
+            err(&mut e, fr_codes::NOT_CONSTANT, first, b"a constant expression cannot contain statements");
+            return None;
+        }
+        let tail = node(&e, x, syn_ast::BLOCK_TAIL);
+        return if tail == 0 { Some(unit_val(&mut e)) } else { eval(&mut e, &mut c, tail, hint) };
+    }
+    if k == syn_ast::UNREACHABLE {
+        let v = domain(&mut e, c.dry, place, b"`unreachable` is evaluated")?;
+        let t = if hint == 0 { ty0(&mut e, core_ids::TY_UNIT) } else { hint };
+        return Some(val(t, v));
+    }
+    if k == syn_ast::CALL { return eval_call(&mut e, &mut c, x, place); }
+    if k == syn_ast::BYTE_STR { let id = node(&e, x, syn_ast::STR_BYTES); let t = byte_array(&mut e, id); let v = byte_values(&mut e, id); return Some(val(t, v)); }
+    if k == syn_ast::STR { err(&mut e, fr_codes::NOT_CONSTANT, place, b"not supported in 0.1: strings as values"); return None; }
+    err(&mut e, fr_codes::NOT_CONSTANT, place, b"this construct is not allowed in a constant expression");
+    None
+}
+fn unit_val(e: &mut Env) -> Val uses alloc { let t = ty0(&mut e, core_ids::TY_UNIT); let v = fr_state::closed(&mut e, fr_state::CV_UNIT, 0); val(t, v) }
+fn eval_int(e: &mut Env, lit: usize, negative: bool, hint: u64, place: Span) -> Option<Val> uses alloc {
+    let l = integer_literal(&mut e, lit, negative, hint, place, false)?;
+    let v = fr_state::closed(&mut e, fr_state::CV_INT, l.value);
+    Some(val(l.ty, v))
+}
+
+// An array that is only read. This keeps a local variable the one owner of
+// its elements.
+fn eval_base(e: &mut Env, c: &mut Eval, x: usize) -> Option<Val> uses alloc {
+    let l = if kind(&e, x) == syn_ast::PATH { local(&e, &c, x) } else { 0 };
+    if l == 0 { return eval(&mut e, &mut c, x, 0); }
+    let place = span(&e, x);
+    if !step(&mut e, &mut c, place) { return None; }
+    Some(val(c.locals[l - 1 + LOCAL_TY] as u64, c.locals[l - 1 + LOCAL_VALUE]))
+}
+fn eval_path(e: &mut Env, c: &mut Eval, x: usize, hint: u64, place: Span) -> Option<Val> uses alloc {
+    let l = local(&e, &c, x);
+    if l != 0 {
+        c.locals[l - 1 + LOCAL_OWNED] = 0;
+        return Some(val(c.locals[l - 1 + LOCAL_TY] as u64, c.locals[l - 1 + LOCAL_VALUE]));
+    }
+    let n = length_argument(&e, c.cx, x);
+    if n != 0 { let t = int_ty(&mut e, core_ids::INTTY_USIZE); let v = whole(&mut e, (n - 1) as BigInt); return Some(val(t, v)); }
+    let found = const_path(&mut e, c.cx, x)?;
+    if found.ty != 0 { let v = fr_state::closed(&mut e, fr_state::CV_VARIANT, found.v); return Some(val(found.ty, v)); }
+    if !force_const(&mut e, found.v, place) { return None; }
+    let declared = h_core(&e, e.consts[found.v], fr_state::CONST_TY);
+    let v = h(&e, e.consts[found.v], fr_state::CONST_VALUE);
+    // An aggregate takes the expected type when only the refinements of its
+    // leaves differ. They are decided on the value.
+    let natural = erase_leaves(&mut e, declared);
+    if hint != 0 && !is_scalar(&e, hint) && erase_leaves(&mut e, hint) == natural {
+        if c.dry == 0 && !check_leaves(&mut e, v, hint, place) { return None; }
+        return Some(val(hint, v));
+    }
+    if waiting(&e) { None } else { Some(val(natural, v)) }
+}
+
+fn eval_negation(e: &mut Env, c: &mut Eval, x: usize, hint: u64, place: Span) -> Option<Val> uses alloc {
+    let inner = node(&e, x, syn_ast::OPERAND);
+    if kind(&e, inner) == syn_ast::INT { return eval_int(&mut e, inner, true, hint, place); }
+    let r = eval(&mut e, &mut c, inner, hint)?;
+    let bare = strip(&mut e, r.ty);
+    let known = shape_of(&e, r.v) == fr_state::CV_INT;
+    if tag(&e, bare) == core_ids::TY_BIGINT {
+        let mut v = 0usize;
+        if known { let value = -number_in(&e, r.v); v = whole(&mut e, value); } else { v = unknown(&mut e); }
+        return Some(val(bare, v));
+    }
+    if tag(&e, bare) != core_ids::TY_INT { say(&mut e, b"cannot negate a value of type `"); return fail_ty(&mut e, fr_codes::BAD_OPERANDS, place, r.ty, b"`"); }
+    let w = part(&e, bare);
+    if !core_types::int_signed(w) { say(&mut e, b"unary `-` is defined on signed types only, not `"); return fail_ty(&mut e, fr_codes::BAD_OPERANDS, place, bare, b"`"); }
+    if !known { let v = unknown(&mut e); return Some(val(bare, v)); }
+    let n = -number_in(&e, r.v);
+    if fr_big::fits(w, n) { let v = whole(&mut e, n); return Some(val(bare, v)); }
+    let v = domain(&mut e, c.dry, place, b"negation overflow")?;
+    Some(val(bare, v))
+}
+fn eval_not(e: &mut Env, c: &mut Eval, x: usize, hint: u64, place: Span) -> Option<Val> uses alloc {
+    let operand = node(&e, x, syn_ast::OPERAND);
+    let r = eval(&mut e, &mut c, operand, hint)?;
+    let bare = strip(&mut e, r.ty);
+    let t = tag(&e, bare);
+    if t != core_ids::TY_BOOL && t != core_ids::TY_INT && t != core_ids::TY_BIGINT {
+        say(&mut e, b"cannot apply `!` to a value of type `");
+        return fail_ty(&mut e, fr_codes::BAD_OPERANDS, place, r.ty, b"`");
+    }
+    let k = shape_of(&e, r.v);
+    let mut v = 0usize;
+    if t == core_ids::TY_BOOL && k == fr_state::CV_BOOL { let content = inside(&e, r.v) == 0; v = truth(&mut e, content); }
+    if t == core_ids::TY_INT && k == fr_state::CV_INT { let value = fr_big::bit_not(part(&e, bare), number_in(&e, r.v)); v = whole(&mut e, value); }
+    if t == core_ids::TY_BIGINT && k == fr_state::CV_INT { let value = -number_in(&e, r.v) - 1; v = whole(&mut e, value); }
+    if v == 0 { v = unknown(&mut e); }
+    Some(val(bare, v))
+}
+fn eval_cast(e: &mut Env, c: &mut Eval, x: usize, place: Span) -> Option<Val> uses alloc {
+    let written = node(&e, x, syn_ast::CAST_TYPE);
+    let to = resolve_type(&mut e, c.cx, written)?;
+    let wide = fr_state::is_big(&e, to);
+    if !wide && !fr_state::is_int(&e, to) {
+        let at = span(&e, written);
+        err(&mut e, fr_codes::BAD_CAST, at, b"casts are integer-to-integer only");
         return None;
     }
-    let n = small(&e.tree, lit.value);
+    let inner = node(&e, x, syn_ast::CAST_EXPR);
+    let wanted = if wide { to } else { 0 };
+    let r = eval(&mut e, &mut c, inner, wanted)?;
+    let bare = strip(&mut e, r.ty);
+    if !fr_state::is_int(&e, bare) && !fr_state::is_big(&e, bare) {
+        let at = span(&e, inner);
+        say(&mut e, b"casts are integer-to-integer only; the operand has type `");
+        return fail_ty(&mut e, fr_codes::BAD_CAST, at, r.ty, b"`");
+    }
+    let wrapping = node(&e, x, syn_ast::CAST_WRAP) != 0;
+    if wrapping && (wide || fr_state::is_big(&e, bare)) { err(&mut e, fr_codes::BAD_CAST, place, b"wrapping casts require machine integers"); return None; }
+    if shape_of(&e, r.v) != fr_state::CV_INT { let v = unknown(&mut e); return Some(val(to, v)); }
+    let n = number_in(&e, r.v);
+    let mut v = r.v;
+    if wrapping { let value = fr_big::wrap(part(&e, to), n); v = whole(&mut e, value); }
+    if !wrapping && !wide && !fr_big::fits(part(&e, to), n) {
+        if c.dry == 0 {
+            say(&mut e, b"constant evaluation fails: value ");
+            let value = inside(&e, r.v);
+            say_text(&mut e, value);
+            say(&mut e, b" is out of the range of `");
+            return fail_ty(&mut e, fr_codes::CONST_DOMAIN, place, to, b"`");
+        }
+        v = unknown(&mut e);
+    }
+    if tag(&e, to) == core_ids::TY_BIGUINT && n < 0 { v = domain(&mut e, c.dry, place, b"negative value converted to BigUint")?; }
+    Some(val(to, v))
+}
+
+fn eval_items(e: &mut Env, c: &mut Eval, all: usize, ty: u64, out: &mut Vec<usize>) -> bool uses alloc {
+    let mut i = 0usize;
+    while i < count(&e, all) {
+        let one = child(&e, all, i);
+        match eval_at(&mut e, &mut c, one, ty) { Some(v) => { cell(&mut out, v); }, None => { return false; }, }
+        i += 1;
+    }
+    true
+}
+// The element type of an expected array or option type, or 0.
+fn hint_part(e: &Env, hint: u64, wanted: u64) -> u64 { if hint != 0 && tag(&e, hint) == wanted { part(&e, hint) } else { 0 } }
+fn eval_array(e: &mut Env, c: &mut Eval, x: usize, hint: u64, place: Span) -> Option<Val> uses alloc {
+    let all = node(&e, x, syn_ast::ARRAY_ELEMENTS);
+    let n = count(&e, all);
+    let mut element = hint_part(&e, hint, core_ids::TY_ARRAY);
+    if element == 0 { element = synth_first(&mut e, &c, all); }
+    if waiting(&e) { return None; }
+    if element == 0 && n == 0 { err(&mut e, fr_codes::CANNOT_INFER, place, b"cannot infer the element type of an empty array"); return None; }
+    if element == 0 { element = int_ty(&mut e, core_ids::INTTY_I32); }
     if n > 65535 {
-        say(&mut e, b"array length ");
-        say_text(&mut e, lit.value);
-        say(&mut e, b" exceeds 65535");
+        say(&mut e, b"an array literal of ");
+        say_num(&mut e, n);
+        say(&mut e, b" elements; arrays have at most 65535");
         fail(&mut e, fr_codes::BAD_ARRAY_LENGTH, place);
         return None;
     }
-    Some(n)
+    let mut out: Vec<usize> = vec_new();
+    if !eval_items(&mut e, &mut c, all, element, &mut out) { return None; }
+    let t = fr_state::ty_array(&mut e, element, n as u64);
+    let v = some_array(&mut e, &out)?;
+    Some(val(t, v))
 }
-// The value of a canonical decimal, 65536 when it is larger.
-fn small(tree: &syn_ast::Ast, id: usize) -> u64 { small_text(&tree.texts[id]) }
-fn small_text(t: &[u8]) -> u64 {
-    let mut n = 0u64;
+fn eval_repeat(e: &mut Env, c: &mut Eval, x: usize, hint: u64) -> Option<Val> uses alloc {
+    let one = node(&e, x, syn_ast::REPEAT_ELEMENT);
+    let mut element = hint_part(&e, hint, core_ids::TY_ARRAY);
+    if element == 0 { element = synth(&mut e, &c, one); }
+    let r = eval_typed(&mut e, &mut c, one, element)?;
+    let the_len = node(&e, x, syn_ast::REPEAT_LEN);
+    let n = eval_array_len(&mut e, c.cx, the_len)?;
+    let t = fr_state::ty_array(&mut e, r.ty, n);
+    let v = repeat_value(&mut e, r.v, n as usize)?;
+    Some(val(t, v))
+}
+// At a type, or at its own type when that is not known.
+fn eval_typed(e: &mut Env, c: &mut Eval, x: usize, ty: u64) -> Option<Val> uses alloc {
+    if ty == 0 { return eval(&mut e, &mut c, x, 0); }
+    let v = eval_at(&mut e, &mut c, x, ty)?;
+    Some(val(ty, v))
+}
+fn eval_some(e: &mut Env, c: &mut Eval, x: usize, hint: u64) -> Option<Val> uses alloc {
+    let inner = node(&e, x, syn_ast::OPERAND);
+    let mut payload = hint_part(&e, hint, core_ids::TY_OPTION);
+    if payload == 0 { payload = synth(&mut e, &c, inner); }
+    let r = eval_typed(&mut e, &mut c, inner, payload)?;
+    if !is_option_payload(&e, r.ty) {
+        let at = span(&e, inner);
+        say(&mut e, b"the payload of `Option` must be an executable Copy type, not `");
+        return fail_ty(&mut e, fr_codes::BAD_TYPE_POSITION, at, r.ty, b"`");
+    }
+    let t = ty1(&mut e, core_ids::TY_OPTION, r.ty);
+    let v = fr_state::closed(&mut e, fr_state::CV_SOME, r.v);
+    Some(val(t, v))
+}
+
+fn eval_struct(e: &mut Env, c: &mut Eval, x: usize, place: Span) -> Option<Val> uses alloc {
+    let path = node(&e, x, syn_ast::STRUCT_LIT_PATH);
+    let at = span(&e, path);
+    let d = fr_env::resolve(&mut e, c.cx, path)?;
+    let mut t = 0u64;
+    if def_kind(d) == fr_state::DEF_TYPE { t = type_of(&mut e, def_index(d), at)?; }
+    let mut bare = t;
+    if t != 0 { bare = strip(&mut e, t); }
+    if t == 0 || tag(&e, bare) != core_ids::TY_STRUCT {
+        say(&mut e, b"`");
+        if t == 0 { say_def(&mut e, d); } else { say_ty(&mut e, t); }
+        say(&mut e, b"` is not a struct");
+        fail(&mut e, fr_codes::WRONG_KIND, at);
+        return None;
+    }
+    let id = part(&e, bare);
+    let fields = struct_fields(&mut e, id);
+    if waiting(&e) { return None; }
+    let own = type_module(&e, id) == c.cx.module + 1;
+    let given = node(&e, x, syn_ast::STRUCT_LIT_FIELDS);
+    let mut out: Vec<usize> = vec_new();
     let mut i = 0usize;
-    while i < t.len() {
-        n = n * 10 + (t[i] - 48) as u64;
-        if n > 65535 { return 65536; }
+    while i < len(&e, fields) { cell(&mut out, 0); i += 1; }
+    i = 0;
+    while i < count(&e, given) {
+        let f = child(&e, given, i);
+        i += 1;
+        let ident = node(&e, f, syn_ast::FIELD_INIT_NAME);
+        let word = name(&e, ident);
+        let where_given = span(&e, ident);
+        let k = index_named(&e, fields, word);
+        if k == 0 { no_field(&mut e, id, word, fr_codes::BAD_STRUCT_LITERAL, where_given); return None; }
+        if out[k - 1] != 0 {
+            say(&mut e, b"field `");
+            say_text(&mut e, word);
+            say(&mut e, b"` is given twice");
+            fail(&mut e, fr_codes::BAD_STRUCT_LITERAL, where_given);
+            return None;
+        }
+        if !own && h(&e, item(&e, fields, k - 1), fr_state::FI_PUBLIC) == 0 { private_field(&mut e, id, word, where_given); return None; }
+        let value = node(&e, f, syn_ast::FIELD_INIT_VALUE);
+        let the_ty = h_core(&e, item(&e, fields, k - 1), fr_state::FI_TY);
+        let v = eval_at(&mut e, &mut c, value, the_ty)?;
+        out[k - 1] = v;
+    }
+    i = 0;
+    while i < out.len() {
+        if out[i] == 0 {
+            say(&mut e, b"missing field `");
+            let the_name = h(&e, item(&e, fields, i), fr_state::FI_NAME);
+            say_text(&mut e, the_name);
+            say(&mut e, b"`");
+            fail(&mut e, fr_codes::BAD_STRUCT_LITERAL, place);
+            return None;
+        }
         i += 1;
     }
-    n
+    let all = list(&mut e, &out);
+    let v = fr_state::closed(&mut e, fr_state::CV_STRUCT, all);
+    if c.dry == 0 && tag(&e, t) == core_ids::TY_REFINED && !check_const_refinement(&mut e, v, bare, t, place) { return None; }
+    Some(val(t, v))
+}
+pub fn no_field(e: &mut Env, id: u64, word: usize, code: usize, place: Span) uses alloc {
+    say(&mut e, b"struct `");
+    fr_state::say_type_name(&mut e, id);
+    say(&mut e, b"` has no field `");
+    say_text(&mut e, word);
+    say(&mut e, b"`");
+    fail(&mut e, code, place);
+}
+pub fn private_field(e: &mut Env, id: u64, word: usize, place: Span) uses alloc {
+    say(&mut e, b"field `");
+    say_text(&mut e, word);
+    say(&mut e, b"` of `");
+    fr_state::say_type_name(&mut e, id);
+    say(&mut e, b"` is private to its module");
+    fail(&mut e, fr_codes::PRIVATE_FIELD, place);
+}
+fn eval_field(e: &mut Env, c: &mut Eval, x: usize) -> Option<Val> uses alloc {
+    let base = node(&e, x, syn_ast::BASE);
+    let r = eval(&mut e, &mut c, base, 0)?;
+    let ident = node(&e, x, syn_ast::FIELD_NAME);
+    let word = name(&e, ident);
+    let place = span(&e, ident);
+    let bare = strip(&mut e, r.ty);
+    if tag(&e, bare) != core_ids::TY_STRUCT {
+        say(&mut e, b"no field `");
+        say_text(&mut e, word);
+        say(&mut e, b"` on a value of type `");
+        return fail_ty(&mut e, fr_codes::BAD_PROJECTION, place, r.ty, b"`");
+    }
+    let id = part(&e, bare);
+    let fields = struct_fields(&mut e, id);
+    if waiting(&e) { return None; }
+    let k = index_named(&e, fields, word);
+    if k == 0 { no_field(&mut e, id, word, fr_codes::UNKNOWN_MEMBER, place); return None; }
+    let row = item(&e, fields, k - 1);
+    if type_module(&e, id) != c.cx.module + 1 && h(&e, row, fr_state::FI_PUBLIC) == 0 { private_field(&mut e, id, word, place); return None; }
+    let ty = h_core(&e, row, fr_state::FI_TY);
+    if shape_of(&e, r.v) == fr_state::CV_STRUCT { return Some(val(ty, item(&e, inside(&e, r.v), k - 1))); }
+    let v = unknown(&mut e);
+    Some(val(ty, v))
+}
+fn eval_index(e: &mut Env, c: &mut Eval, x: usize, place: Span) -> Option<Val> uses alloc {
+    let base = node(&e, x, syn_ast::BASE);
+    let r = eval_base(&mut e, &mut c, base)?;
+    if tag(&e, r.ty) != core_ids::TY_ARRAY { say(&mut e, b"cannot index a value of type `"); return fail_ty(&mut e, fr_codes::BAD_PROJECTION, place, r.ty, b"`"); }
+    let element = part(&e, r.ty);
+    let size = int_ty(&mut e, core_ids::INTTY_USIZE);
+    let value = node(&e, x, syn_ast::INDEX_VALUE);
+    let at = eval_at(&mut e, &mut c, value, size)?;
+    if shape_of(&e, r.v) != fr_state::CV_ARRAY || shape_of(&e, at) != fr_state::CV_INT { let v = unknown(&mut e); return Some(val(element, v)); }
+    let all = inside(&e, r.v);
+    let i = position(&e, inside(&e, at));
+    if i < len(&e, all) { return Some(val(element, item(&e, all, i))); }
+    if c.dry > 0 { let v = unknown(&mut e); return Some(val(element, v)); }
+    say(&mut e, b"constant evaluation fails: index ");
+    let value = inside(&e, at);
+    say_text(&mut e, value);
+    say(&mut e, b" is out of bounds for length ");
+    let value = len(&e, all);
+    say_num(&mut e, value);
+    fail(&mut e, fr_codes::CONST_DOMAIN, place);
+    None
+}
+
+// Evaluate code that runs only when `taken` holds.
+fn eval_branch(e: &mut Env, c: &mut Eval, x: usize, ty: u64, taken: bool) -> Option<usize> uses alloc {
+    if taken { return eval_at(&mut e, &mut c, x, ty); }
+    c.dry += 1;
+    let r = eval_at(&mut e, &mut c, x, ty);
+    c.dry -= 1;
+    r
+}
+fn eval_if(e: &mut Env, c: &mut Eval, x: usize, hint: u64, place: Span) -> Option<Val> uses alloc {
+    let boolean = ty0(&mut e, core_ids::TY_BOOL);
+    let cond2 = node(&e, x, syn_ast::IF_COND);
+    let cond = eval_at(&mut e, &mut c, cond2, boolean)?;
+    let known = shape_of(&e, cond) == fr_state::CV_BOOL;
+    let yes = known && inside(&e, cond) != 0;
+    let then_block = node(&e, x, syn_ast::IF_THEN);
+    let other = node(&e, x, syn_ast::IF_ELSE);
+    if other == 0 {
+        if !c.function { err(&mut e, fr_codes::UNIT_EXPECTED, place, b"an `if` without `else` has no value in a constant expression"); return None; }
+        let unit = ty0(&mut e, core_ids::TY_UNIT);
+        if !yes { c.dry += 1; }
+        let r = const_block(&mut e, &mut c, then_block, unit);
+        if !yes { c.dry -= 1; }
+        let done = match r { Some(v) => v, None => { return None; }, };
+        let at = span(&e, then_block);
+        let v = coerce(&mut e, c.dry, done, unit, at)?;
+        return Some(unit_val(&mut e));
+    }
+    let mut ty = hint;
+    if ty == 0 { ty = synth(&mut e, &c, then_block); }
+    if ty == 0 { ty = synth(&mut e, &c, other); }
+    if ty == 0 { ty = int_ty(&mut e, core_ids::INTTY_I32); }
+    let a = eval_branch(&mut e, &mut c, then_block, ty, yes);
+    let b = eval_branch(&mut e, &mut c, other, ty, known && !yes);
+    let first = match a { Some(v) => v, None => { return None; }, };
+    let second = match b { Some(v) => v, None => { return None; }, };
+    if yes { return Some(val(ty, first)); }
+    if known { return Some(val(ty, second)); }
+    let v = unknown(&mut e);
+    Some(val(ty, v))
+}
+
+// Whether a pattern of a checked `match` matches a closed value.
+fn const_matches(e: &Env, pat: usize, v: usize) -> bool {
+    let k = h(&e, pat, 0);
+    let own = h(&e, pat, 1);
+    let shape = shape_of(&e, v);
+    if k == PAT_ANY { return true; }
+    if k == PAT_SOMETHING { return shape == fr_state::CV_SOME; }
+    if k == PAT_NOTHING { return shape == fr_state::CV_NONE; }
+    if k == PAT_TRUTH { return shape == fr_state::CV_BOOL && (inside(&e, v) != 0) == (own != 0); }
+    if k == PAT_NUMBER { return shape == fr_state::CV_INT && inside(&e, v) == own; }
+    shape == fr_state::CV_VARIANT && inside(&e, v) == own
+}
+fn eval_match(e: &mut Env, c: &mut Eval, x: usize, hint: u64, place: Span) -> Option<Val> uses alloc {
+    let value = node(&e, x, syn_ast::MATCH_VALUE);
+    let s = eval(&mut e, &mut c, value, 0)?;
+    let arms = node(&e, x, syn_ast::MATCH_ARMS);
+    let n = count(&e, arms);
+    let mut pats: Vec<usize> = vec_new();
+    let mut i = 0usize;
+    while i < n { cell(&mut pats, node(&e, child(&e, arms, i), syn_ast::ARM_PATTERN)); i += 1; }
+    let checked = check_patterns(&mut e, c.cx, s.ty, &pats, place)?;
+    let mut ty = hint;
+    i = 0;
+    while i < n && ty == 0 { let body = node(&e, child(&e, arms, i), syn_ast::ARM_BODY); ty = synth(&mut e, &c, body); i += 1; }
+    if ty == 0 { ty = int_ty(&mut e, core_ids::INTTY_I32); }
+    let mut chosen = n;
+    if shape_of(&e, s.v) != fr_state::CV_UNKNOWN {
+        i = n;
+        while i > 0 { i -= 1; if const_matches(&e, item(&e, checked, i), s.v) { chosen = i; } }
+    }
+    let mut found = 0usize;
+    let mut failed = false;
+    i = 0;
+    while i < n {
+        let arm = child(&e, arms, i);
+        i += 1;
+        let pat = item(&e, checked, i - 1);
+        if h(&e, pat, 0) == PAT_SOMETHING && h(&e, pat, 1) != 0 {
+            let at = span(&e, h(&e, pat, 1));
+            err(&mut e, fr_codes::NOT_CONSTANT, at, b"a constant expression cannot bind a variable");
+            failed = true;
+            continue;
+        }
+        let body = node(&e, arm, syn_ast::ARM_BODY);
+        let r = eval_branch(&mut e, &mut c, body, ty, chosen == i - 1);
+        match r { Some(v) => { if chosen == i - 1 { found = v; } }, None => { failed = true; }, }
+    }
+    if failed { return None; }
+    if found == 0 { found = unknown(&mut e); }
+    Some(val(ty, found))
+}
+
+fn eval_binary(e: &mut Env, c: &mut Eval, x: usize, hint: u64, place: Span) -> Option<Val> uses alloc {
+    let op = node(&e, x, syn_ast::BINARY_OP);
+    let left = node(&e, x, syn_ast::BINARY_LEFT);
+    let right = node(&e, x, syn_ast::BINARY_RIGHT);
+    if op == syn_ast::OP_AND || op == syn_ast::OP_OR {
+        let boolean = ty0(&mut e, core_ids::TY_BOOL);
+        let a = eval_at(&mut e, &mut c, left, boolean)?;
+        let known = shape_of(&e, a) == fr_state::CV_BOOL;
+        let runs = known && (inside(&e, a) != 0) == (op == syn_ast::OP_AND);
+        let b = eval_branch(&mut e, &mut c, right, boolean, runs)?;
+        return Some(val(boolean, if runs { b } else { a }));
+    }
+    if op == syn_ast::OP_IMPLIES || op == syn_ast::OP_IFF {
+        say(&mut e, b"`");
+        say_op(&mut e, op);
+        say(&mut e, b"` exists only in specifications");
+        fail(&mut e, fr_codes::SPEC_IN_EXEC, place);
+        return None;
+    }
+    if op <= syn_ast::OP_GE { return eval_comparison(&mut e, &mut c, x, op, place); }
+    let mut t = 0u64;
+    let shift = op == syn_ast::OP_SHL || op == syn_ast::OP_SHR || op == syn_ast::OP_SHL_WRAP;
+    if shift { t = synth(&mut e, &c, left); } else { t = synth_operands(&mut e, &c, x); }
+    if t == 0 && hint != 0 { let bare = strip(&mut e, hint); if arithmetic_operand(&e, bare, op) { t = bare; } }
+    if t == 0 { t = int_ty(&mut e, core_ids::INTTY_I32); }
+    let a = eval(&mut e, &mut c, left, t)?;
+    let base = strip(&mut e, a.ty);
+    if shift {
+        if !arithmetic_operand(&e, base, op) {
+            say(&mut e, b"cannot shift a value of type `");
+            return fail_operand(&mut e, a.ty, base, op, place);
+        }
+        let amount = int_ty(&mut e, core_ids::INTTY_U32);
+        let b = eval_at(&mut e, &mut c, right, amount)?;
+        return int_op(&mut e, c.dry, op, base, a.v, b, place);
+    }
+    let b = eval(&mut e, &mut c, right, base)?;
+    let other = strip(&mut e, b.ty);
+    if !arithmetic_operand(&e, base, op) {
+        say(&mut e, b"operator `");
+        say_op(&mut e, op);
+        say(&mut e, b"` is not defined on operands of type `");
+        return fail_operand(&mut e, a.ty, base, op, place);
+    }
+    if other != base {
+        say(&mut e, b"operands of `");
+        say_op(&mut e, op);
+        say(&mut e, b"` have different types `");
+        say_ty(&mut e, a.ty);
+        say(&mut e, b"` and `");
+        return fail_ty(&mut e, fr_codes::BAD_OPERANDS, place, b.ty, b"` (there are no implicit conversions)");
+    }
+    int_op(&mut e, c.dry, op, base, a.v, b.v, place)
+}
+fn fail_operand(e: &mut Env, ty: u64, base: u64, op: usize, place: Span) -> Option<Val> uses alloc {
+    say_ty(&mut e, ty);
+    say(&mut e, b"`");
+    say_operator_note(&mut e, base, op);
+    fail(&mut e, fr_codes::BAD_OPERANDS, place);
+    None
+}
+fn eval_comparison(e: &mut Env, c: &mut Eval, x: usize, op: usize, place: Span) -> Option<Val> uses alloc {
+    let mut t = synth_either(&mut e, &c, x);
+    if t == 0 { t = int_ty(&mut e, core_ids::INTTY_I32); }
+    let left = node(&e, x, syn_ast::BINARY_LEFT);
+    let a = eval(&mut e, &mut c, left, t)?;
+    let right = node(&e, x, syn_ast::BINARY_RIGHT);
+    let b = eval(&mut e, &mut c, right, a.ty)?;
+    let base = strip(&mut e, a.ty);
+    let other = strip(&mut e, b.ty);
+    let same = if is_scalar(&e, a.ty) && is_scalar(&e, b.ty) { base == other } else { a.ty == b.ty };
+    if !same {
+        say(&mut e, b"cannot compare `");
+        say_ty(&mut e, a.ty);
+        say(&mut e, b"` with `");
+        return fail_ty(&mut e, fr_codes::BAD_OPERANDS, place, b.ty, b"`");
+    }
+    let ordered = op != syn_ast::OP_EQ && op != syn_ast::OP_NE;
+    if ordered && !fr_state::is_int(&e, base) && !fr_state::is_big(&e, base) {
+        say(&mut e, b"ordered comparison of non-integers (`");
+        return fail_ty(&mut e, fr_codes::BAD_OPERANDS, place, a.ty, b"`)");
+    }
+    if !ordered && !is_copy(&e, a.ty) {
+        say(&mut e, b"`==` requires a Copy type, not `");
+        return fail_ty(&mut e, fr_codes::EQ_NOT_COPY, place, a.ty, b"`");
+    }
+    let boolean = ty0(&mut e, core_ids::TY_BOOL);
+    let j = shape_of(&e, a.v);
+    let k = shape_of(&e, b.v);
+    if j == fr_state::CV_UNKNOWN || k == fr_state::CV_UNKNOWN || (ordered && (j != fr_state::CV_INT || k != fr_state::CV_INT)) {
+        let v = unknown(&mut e);
+        return Some(val(boolean, v));
+    }
+    let mut holds = false;
+    if ordered {
+        let m = number_in(&e, a.v);
+        let n = number_in(&e, b.v);
+        if op == syn_ast::OP_LT { holds = m < n; }
+        if op == syn_ast::OP_LE { holds = m <= n; }
+        if op == syn_ast::OP_GT { holds = m > n; }
+        if op == syn_ast::OP_GE { holds = m >= n; }
+    } else {
+        holds = fr_state::same_closed(&e, a.v, b.v) == (op == syn_ast::OP_EQ);
+    }
+    let v = truth(&mut e, holds);
+    Some(val(boolean, v))
+}
+// An arithmetic operator on two values of a type without refinements.
+fn int_op(e: &mut Env, dry: usize, op: usize, ty: u64, a: usize, b: usize, place: Span) -> Option<Val> uses alloc {
+    if shape_of(&e, a) != fr_state::CV_INT || shape_of(&e, b) != fr_state::CV_INT { let v = unknown(&mut e); return Some(val(ty, v)); }
+    let x = number_in(&e, a);
+    let y = number_in(&e, b);
+    if fr_state::is_int(&e, ty) {
+        let w = part(&e, ty);
+        let why = fr_big::fault(op, w, x, y);
+        if why == fr_big::FINE { let v = whole(&mut e, fr_big::apply(op, w, x, y)); return Some(val(ty, v)); }
+        let mut words: Vec<u8> = vec_new();
+        fr_big::put_fault(&mut words, why);
+        let v = domain(&mut e, dry, place, &words)?;
+        return Some(val(ty, v));
+    }
+    let mut v = 0usize;
+    if op == syn_ast::OP_ADD { v = whole(&mut e, x + y); }
+    if op == syn_ast::OP_SUB { if tag(&e, ty) == core_ids::TY_BIGUINT && x < y { v = domain(&mut e, dry, place, b"BigUint subtraction underflow")?; } else { v = whole(&mut e, x - y); } }
+    if op == syn_ast::OP_MUL { v = whole(&mut e, x * y); }
+    if op == syn_ast::OP_DIV || op == syn_ast::OP_REM {
+        if y == 0 { v = domain(&mut e, dry, place, b"division by zero")?; } else if op == syn_ast::OP_DIV { v = whole(&mut e, x / y); } else { v = whole(&mut e, x - x / y * y); }
+    }
+    if op == syn_ast::OP_BIT_AND { v = whole(&mut e, x & y); }
+    if op == syn_ast::OP_BIT_OR { v = whole(&mut e, x | y); }
+    if op == syn_ast::OP_BIT_XOR { v = whole(&mut e, x ^ y); }
+    if op == syn_ast::OP_SHR { v = whole(&mut e, x >> y as u32); }
+    if op == syn_ast::OP_SHL {
+        if x != 0 && fr_big::bit_length(x) + y as u64 > MAX_SHIFT_BITS { v = domain(&mut e, dry, place, b"a shift result too large to evaluate at compile time")?; } else { v = whole(&mut e, x << y as u32); }
+    }
+    assert v != 0;
+    Some(val(ty, v))
+}
+
+// ---- Constant functions ----------------------------------------------------
+
+// A call runs only in the evaluation of a constant. Nothing of it enters the
+// program.
+
+fn enter_call(e: &mut Env, f: usize, place: Span) -> bool uses alloc {
+    if e.const_stack.len() >= MAX_CONST_CALLS || listed(&e.const_stack, 1, f) {
+        err(&mut e, fr_codes::TYPE_CYCLE, place, b"recursive or too deeply nested const fn call");
+        return false;
+    }
+    cell(&mut e.const_stack, f);
+    true
+}
+fn leave_call(e: &mut Env) uses alloc { let n = e.const_stack.len(); fr_state::cut(&mut e.const_stack, n - 1); }
+
+// The type of a parameter, a result or a variable of a constant function.
+fn value_ty(e: &mut Env, cx: Ctx, t: usize) -> Option<u64> uses alloc {
+    let place = span(&e, t);
+    let ty = resolve_type(&mut e, cx, t)?;
+    if !check_formation(&mut e, ty, POS_EXEC, place) { return None; }
+    let k = tag(&e, ty);
+    if k == core_ids::TY_UNIT || k == core_ids::TY_BOOL || k == core_ids::TY_INT || fr_state::is_big(&e, ty) || k == core_ids::TY_ARRAY
+        || k == core_ids::TY_STRUCT || k == core_ids::TY_ENUM || k == core_ids::TY_REFINED || k == core_ids::TY_OPTION { return Some(ty); }
+    err(&mut e, fr_codes::NOT_CONSTANT, place, b"a const fn requires a constant value type");
+    None
+}
+fn result_type(e: &mut Env, f: usize) -> Option<u64> uses alloc {
+    let src = e.const_fns[f];
+    let ret = node(&e, h(&e, src, fr_state::SRC_ITEM), syn_ast::FN_RET);
+    if ret == 0 { return Some(ty0(&mut e, core_ids::TY_UNIT)); }
+    let home_cx = fr_state::src_ctx(&e, src);
+    value_ty(&mut e, home_cx, ret)
+}
+fn call_type(e: &mut Env, cx: Ctx, x: usize) -> u64 uses alloc {
+    e.quiet += 1;
+    let callee = node(&e, x, syn_ast::CALL_CALLEE);
+    let place = span(&e, callee);
+    let d = match fr_env::resolve(&mut e, cx, callee) { Some(d) => d, None => 0, };
+    let mut ty = 0u64;
+    if def_kind(d) == fr_state::DEF_CONST_FN && enter_call(&mut e, def_index(d), place) {
+        let r = result_type(&mut e, def_index(d));
+        ty = or_none(r);
+        leave_call(&mut e);
+    }
+    e.quiet -= 1;
+    ty
+}
+fn eval_call(e: &mut Env, c: &mut Eval, x: usize, place: Span) -> Option<Val> uses alloc {
+    let callee = node(&e, x, syn_ast::CALL_CALLEE);
+    if !e.v02 || node(&e, x, syn_ast::CALL_GENERICS) != 0 || local(&e, &c, callee) != 0 {
+        err(&mut e, fr_codes::NOT_CONSTANT, place, b"calls are not allowed in constant expressions unless they name a const fn in 0.2");
+        return None;
+    }
+    let d = fr_env::resolve(&mut e, c.cx, callee)?;
+    if def_kind(d) != fr_state::DEF_CONST_FN { err(&mut e, fr_codes::NOT_CONSTANT, place, b"only a const fn can be called in a constant expression"); return None; }
+    invoke(&mut e, &mut c, def_index(d), x, place)
+}
+
+// Whether every constant function has a well typed body, also when no
+// constant calls it.
+pub fn check_const_functions(e: &mut Env) -> bool uses alloc {
+    let mut f = 0usize;
+    while f < e.const_fns.len() {
+        let src = e.const_fns[f];
+        let mut c = evaluation(fr_state::src_ctx(&e, src));
+        c.dry = 1;
+        let place = name_place(&e, h(&e, src, fr_state::SRC_ITEM));
+        match invoke(&mut e, &mut c, f, 0, place) { Some(_) => {}, None => { return false; }, }
+        f += 1;
+    }
+    true
+}
+
+// Evaluate the arguments of the CALL node `call` in the caller, then the body
+// in the defining module with its own variables. 0 checks a definition.
+fn invoke(e: &mut Env, c: &mut Eval, f: usize, call: usize, place: Span) -> Option<Val> uses alloc {
+    let src = e.const_fns[f];
+    let item = h(&e, src, fr_state::SRC_ITEM);
+    let params = node(&e, item, syn_ast::FN_PARAMS);
+    let n = count(&e, params);
+    let mut args = 0usize;
+    if call != 0 {
+        args = node(&e, call, syn_ast::CALL_ARGS);
+        if count(&e, args) != n {
+            say(&mut e, b"const fn '");
+            let word = item_name(&e, item);
+            say_text(&mut e, word);
+            say(&mut e, b"' expects ");
+            say_num(&mut e, n);
+            say(&mut e, b" arguments");
+            fail(&mut e, fr_codes::BAD_ARGUMENTS, place);
+            return None;
+        }
+    }
+    let mut rows: Vec<usize> = vec_new();
+    let mut i = 0usize;
+    while i < n {
+        let p = child(&e, params, i);
+        let mut arg = 0usize;
+        if call != 0 { arg = child(&e, args, i); }
+        if !const_param(&mut e, &mut c, &mut rows, f, p, arg, place) { return None; }
+        i += 1;
+    }
+    if !enter_call(&mut e, f, place) { return None; }
+    let outer = c.function;
+    let caller = c.cx;
+    let base = c.base;
+    let top = c.locals.len();
+    c.function = true;
+    c.cx = fr_state::src_ctx(&e, src);
+    c.base = top;
+    i = 0;
+    while i < rows.len() { cell(&mut c.locals, rows[i]); i += 1; }
+    let body = node(&e, item, syn_ast::FN_BODY);
+    let r = const_body(&mut e, &mut c, f, body);
+    fr_state::cut(&mut c.locals, top);
+    c.base = base;
+    c.cx = caller;
+    c.function = outer;
+    leave_call(&mut e);
+    r
+}
+fn const_body(e: &mut Env, c: &mut Eval, f: usize, body: usize) -> Option<Val> uses alloc {
+    let ty = result_type(&mut e, f)?;
+    if body == 0 { return None; }
+    let r = const_block(&mut e, &mut c, body, ty)?;
+    let place = span(&e, body);
+    let v = coerce(&mut e, c.dry, r, ty, place)?;
+    Some(val(ty, v))
+}
+// Add the row of parameter `p` with the value of its ARG, or an unknown value.
+fn const_param(e: &mut Env, c: &mut Eval, rows: &mut Vec<usize>, f: usize, p: usize, arg: usize, place: Span) -> bool uses alloc {
+    let word = name(&e, node(&e, p, syn_ast::PARAM_NAME));
+    let own = span(&e, p);
+    if listed(&rows, LOCAL_CELLS, word) { err(&mut e, fr_codes::DUPLICATE_DEFINITION, own, b"duplicate const fn parameter"); return false; }
+    let mut written = node(&e, p, syn_ast::PARAM_TYPE);
+    let form = kind(&e, written);
+    let slice = form == syn_ast::TY_SLICE;
+    let borrow = slice || form == syn_ast::TY_REF;
+    if borrow {
+        if node(&e, written, syn_ast::TY_MUTABLE) != 0 { err(&mut e, fr_codes::NOT_CONSTANT, own, b"a const fn cannot change its arguments"); return false; }
+        written = node(&e, written, syn_ast::TY_ELEMENT);
+    }
+    if !enter_call(&mut e, f, place) { return false; }
+    let home_cx = fr_state::src_ctx(&e, e.const_fns[f]);
+    let r = value_ty(&mut e, home_cx, written);
+    leave_call(&mut e);
+    let mut ty = or_none(r);
+    if ty == 0 { return false; }
+    let mut v = 0usize;
+    if arg == 0 {
+        if slice { ty = fr_state::ty_array(&mut e, ty, 0); }
+        v = unknown(&mut e);
+        bind(&mut rows, word, ty, v, false);
+        return true;
+    }
+    let at = span(&e, arg);
+    let mark = node(&e, arg, syn_ast::ARG_BORROW);
+    if mark == syn_ast::BORROW_MUT || (!borrow && mark != syn_ast::BORROW_NONE) { err(&mut e, fr_codes::BAD_ARGUMENTS, at, b"unexpected borrow in a const fn call"); return false; }
+    let x = node(&e, arg, syn_ast::ARG_EXPR);
+    if slice {
+        // The parameter gives an element type, and the argument the length.
+        let k = kind(&e, x);
+        let mut hint = 0u64;
+        if k == syn_ast::ARRAY || k == syn_ast::REPEAT { hint = fr_state::ty_array(&mut e, ty, 0); }
+        match eval(&mut e, &mut c, x, hint) { Some(got) => { v = got.v; hint = got.ty; }, None => { return false; }, }
+        if tag(&e, hint) != core_ids::TY_ARRAY || part(&e, hint) != ty { err(&mut e, fr_codes::TYPE_MISMATCH, at, b"expected an array matching the const fn slice parameter"); return false; }
+        ty = hint;
+    } else {
+        match eval_at(&mut e, &mut c, x, ty) { Some(got) => { v = got; }, None => { return false; }, }
+    }
+    bind(&mut rows, word, ty, v, false);
+    true
+}
+
+fn const_block(e: &mut Env, c: &mut Eval, block: usize, hint: u64) -> Option<Val> uses alloc {
+    let start = c.locals.len();
+    let r = const_statements(&mut e, &mut c, block, hint);
+    fr_state::cut(&mut c.locals, start);
+    r
+}
+fn const_statements(e: &mut Env, c: &mut Eval, block: usize, hint: u64) -> Option<Val> uses alloc {
+    let all = node(&e, block, syn_ast::BLOCK_STATEMENTS);
+    let mut i = 0usize;
+    while i < count(&e, all) {
+        let one = child(&e, all, i);
+        if !const_statement(&mut e, &mut c, one) { return None; }
+        i += 1;
+    }
+    let tail = node(&e, block, syn_ast::BLOCK_TAIL);
+    if tail == 0 { Some(unit_val(&mut e)) } else { eval(&mut e, &mut c, tail, hint) }
+}
+fn const_statement(e: &mut Env, c: &mut Eval, s: usize) -> bool uses alloc {
+    let place = span(&e, s);
+    if !step(&mut e, &mut c, place) { return false; }
+    let k = kind(&e, s);
+    if k == syn_ast::LET {
+        let written = node(&e, s, syn_ast::LET_TYPE);
+        let mut ty = 0u64;
+        if written != 0 { let r = value_ty(&mut e, c.cx, written); ty = or_none(r); if ty == 0 { return false; } }
+        let word = name(&e, node(&e, s, syn_ast::LET_NAME));
+        let mutable = node(&e, s, syn_ast::LET_MUT) != 0;
+        let the_value = node(&e, s, syn_ast::LET_VALUE);
+        match eval_typed(&mut e, &mut c, the_value, ty) { Some(r) => { bind(&mut c.locals, word, r.ty, r.v, mutable); return true; }, None => { return false; }, }
+    }
+    if k == syn_ast::ASSIGN { return write_local(&mut e, &mut c, s); }
+    if k == syn_ast::EXPR_STATEMENT {
+        let x = node(&e, s, syn_ast::EXPR_STATEMENT_EXPR);
+        let unit = ty0(&mut e, core_ids::TY_UNIT);
+        let at = span(&e, x);
+        let bare = node(&e, s, syn_ast::EXPR_STATEMENT_SEMI) == 0;
+        let wanted_ty = if bare { unit } else { 0u64 };
+        let r = eval(&mut e, &mut c, x, wanted_ty);
+        match r {
+            Some(done) => {
+                if !bare { return true; }
+                match coerce(&mut e, c.dry, done, unit, at) { Some(_) => { return true; }, None => { return false; }, }
+            },
+            None => { return false; },
+        }
+    }
+    if k == syn_ast::FOR { return const_loop(&mut e, &mut c, s, place); }
+    err(&mut e, fr_codes::NOT_CONSTANT, place, b"a const fn supports local bindings, assignments, expressions and bounded for loops. Finish with a tail expression");
+    false
+}
+
+fn const_loop(e: &mut Env, c: &mut Eval, f: usize, place: Span) -> bool uses alloc {
+    let range = node(&e, f, syn_ast::FOR_ITER);
+    if kind(&e, range) != syn_ast::RANGE_ITER { err(&mut e, fr_codes::NOT_CONSTANT, place, b"a const fn loop needs an integer range"); return false; }
+    let pat = node(&e, f, syn_ast::FOR_PATTERN);
+    if node(&e, f, syn_ast::LOOP_LABEL) != 0 || count(&e, node(&e, f, syn_ast::LOOP_CLAUSES)) != 0 || kind(&e, pat) == syn_ast::FOR_NAMES {
+        err(&mut e, fr_codes::NOT_CONSTANT, place, b"expected a simple const fn loop like 'for i in 0..n'");
+        return false;
+    }
+    let lo = node(&e, range, syn_ast::RANGE_ITER_LO);
+    let hi = node(&e, range, syn_ast::RANGE_ITER_HI);
+    let mut ty = synth(&mut e, &c, lo);
+    if ty == 0 { ty = synth(&mut e, &c, hi); }
+    if ty == 0 { ty = int_ty(&mut e, core_ids::INTTY_USIZE); }
+    if waiting(&e) { return false; }
+    if !fr_state::is_int(&e, ty) { err(&mut e, fr_codes::BAD_OPERANDS, place, b"a constant range needs integer bounds"); return false; }
+    let mut first = 0usize;
+    let mut last = 0usize;
+    match eval_at(&mut e, &mut c, lo, ty) { Some(v) => { first = v; }, None => { return false; }, }
+    match eval_at(&mut e, &mut c, hi, ty) { Some(v) => { last = v; }, None => { return false; }, }
+    let word = if kind(&e, pat) == syn_ast::IDENT { name(&e, pat) } else { 0 };
+    let body = node(&e, f, syn_ast::LOOP_BODY);
+    if c.dry == 0 && shape_of(&e, first) == fr_state::CV_INT && shape_of(&e, last) == fr_state::CV_INT {
+        let mut i = number_in(&e, first);
+        let mut stop = number_in(&e, last);
+        if node(&e, range, syn_ast::RANGE_ITER_INCLUSIVE) != 0 { stop = stop + 1; }
+        if i < stop {
+            while i < stop {
+                let v = whole(&mut e, i);
+                if !const_visit(&mut e, &mut c, body, word, ty, v, place) { return false; }
+                i = i + 1;
+            }
+            return true;
+        }
+    }
+    c.dry += 1;
+    let v = unknown(&mut e);
+    let ok = const_visit(&mut e, &mut c, body, word, ty, v, place);
+    c.dry -= 1;
+    ok
+}
+fn const_visit(e: &mut Env, c: &mut Eval, body: usize, word: usize, ty: u64, v: usize, place: Span) -> bool uses alloc {
+    if !step(&mut e, &mut c, place) { return false; }
+    let top = c.locals.len();
+    if word != 0 { bind(&mut c.locals, word, ty, v, false); }
+    let unit = ty0(&mut e, core_ids::TY_UNIT);
+    let r = const_block(&mut e, &mut c, body, unit);
+    fr_state::cut(&mut c.locals, top);
+    let mut found = 0u64;
+    match r { Some(done) => { found = done.ty; }, None => { return false; }, }
+    if found == unit { return true; }
+    let at = span(&e, body);
+    err(&mut e, fr_codes::UNIT_EXPECTED, at, b"a const fn loop body must return unit");
+    false
+}
+
+fn write_local(e: &mut Env, c: &mut Eval, s: usize) -> bool uses alloc {
+    let target = node(&e, s, syn_ast::ASSIGN_PLACE);
+    let mut root = target;
+    let mut index = 0usize;
+    if kind(&e, target) == syn_ast::INDEX { root = node(&e, target, syn_ast::BASE); index = node(&e, target, syn_ast::INDEX_VALUE); }
+    let mut r = 0usize;
+    if kind(&e, root) == syn_ast::PATH { r = local(&e, &c, root); }
+    if r == 0 || c.locals[r - 1 + LOCAL_MUTABLE] == 0 {
+        let at = span(&e, root);
+        err(&mut e, fr_codes::NOT_CONSTANT, at, b"only a mutable local or its array elements may change in a const fn");
+        return false;
+    }
+    r -= 1;
+    let mut ty = c.locals[r + LOCAL_TY] as u64;
+    let mut i = 0usize;
+    if index != 0 {
+        let at = span(&e, index);
+        if tag(&e, ty) != core_ids::TY_ARRAY { err(&mut e, fr_codes::BAD_PROJECTION, at, b"expected a local array"); return false; }
+        let n = part2(&e, ty) as usize;
+        ty = part(&e, ty);
+        let size = int_ty(&mut e, core_ids::INTTY_USIZE);
+        let mut v = 0usize;
+        match eval_at(&mut e, &mut c, index, size) { Some(x) => { v = x; }, None => { return false; }, }
+        if c.dry == 0 && shape_of(&e, v) == fr_state::CV_INT {
+            i = position(&e, inside(&e, v));
+            if i >= n {
+                say(&mut e, b"constant array index ");
+                let value = inside(&e, v);
+                say_text(&mut e, value);
+                say(&mut e, b" is out of bounds for length ");
+                say_num(&mut e, n);
+                fail(&mut e, fr_codes::CONST_DOMAIN, at);
+                return false;
+            }
+        }
+    }
+    let op = node(&e, s, syn_ast::ASSIGN_OP);
+    let given = node(&e, s, syn_ast::ASSIGN_VALUE);
+    let mut v = 0usize;
+    if op == 0 {
+        match eval_at(&mut e, &mut c, given, ty) { Some(x) => { v = x; }, None => { return false; }, }
+    } else {
+        let place = syn_ast::span_field(&e.tree, s, syn_ast::ASSIGN_AT);
+        let base = strip(&mut e, ty);
+        if !arithmetic_operand(&e, base, op) {
+            say(&mut e, b"expected a mutable integer for compound assignment");
+            say_operator_note(&mut e, base, op);
+            fail(&mut e, fr_codes::BAD_OPERANDS, place);
+            return false;
+        }
+        // Read before the right side runs, which cannot write.
+        let mut left = 0usize;
+        if c.dry > 0 { left = unknown(&mut e); } else {
+            left = c.locals[r + LOCAL_VALUE];
+            if index != 0 && shape_of(&e, left) == fr_state::CV_ARRAY { left = item(&e, inside(&e, left), i); }
+        }
+        let wanted = if op == syn_ast::OP_SHL || op == syn_ast::OP_SHR { int_ty(&mut e, core_ids::INTTY_U32) } else { base };
+        match const_update(&mut e, &mut c, op, base, left, given, wanted, ty, place) { Some(x) => { v = x; }, None => { return false; }, }
+    }
+    if c.dry > 0 { return true; }
+    if index == 0 { c.locals[r + LOCAL_VALUE] = v; c.locals[r + LOCAL_OWNED] = 0; return true; }
+    let old_value = c.locals[r + LOCAL_VALUE];
+    if shape_of(&e, old_value) != fr_state::CV_ARRAY { return false; }
+    let mut all = inside(&e, old_value);
+    if c.locals[r + LOCAL_OWNED] == 0 {
+        let mut copy: Vec<usize> = vec_new();
+        take_items(&e, &mut copy, all, 0, len(&e, all));
+        all = list(&mut e, &copy);
+        let fresh = fr_state::closed(&mut e, fr_state::CV_ARRAY, all);
+        c.locals[r + LOCAL_VALUE] = fresh;
+        c.locals[r + LOCAL_OWNED] = 1;
+    }
+    set(&mut e, all, i + 1, v);
+    true
+}
+fn const_update(e: &mut Env, c: &mut Eval, op: usize, base: u64, left: usize, given: usize, wanted: u64, ty: u64, place: Span) -> Option<usize> uses alloc {
+    let right = eval_at(&mut e, &mut c, given, wanted)?;
+    let r = int_op(&mut e, c.dry, op, base, left, right, place)?;
+    coerce(&mut e, c.dry, r, ty, place)
+}
+
+// ---- Constants and lengths -------------------------------------------------
+
+// Compute the type and the value of a constant, once. `place` is its use.
+pub fn force_const(e: &mut Env, k: usize, place: Span) -> bool uses alloc {
+    if waiting(&e) { return false; }
+    let row = e.consts[k];
+    let state = h(&e, row, fr_state::CONST_STATE);
+    if state == fr_state::DONE || state == fr_state::FAILED { return state == fr_state::DONE; }
+    let src = h(&e, row, fr_state::CONST_SRC);
+    if state == fr_state::BUSY {
+        say(&mut e, b"the value of constant `");
+        let the_name = h(&e, row, fr_state::CONST_NAME);
+        say_text(&mut e, the_name);
+        say(&mut e, b"` depends on itself");
+        fail(&mut e, fr_codes::TYPE_CYCLE, place);
+        let here = span(&e, h(&e, src, fr_state::SRC_ITEM));
+        fr_state::label(&mut e, here, b"defined here");
+        if e.quiet == 0 { set(&mut e, row, fr_state::CONST_STATE, fr_state::FAILED); }
+        return false;
+    }
+    set(&mut e, row, fr_state::CONST_STATE, fr_state::BUSY);
+    let home_cx = fr_state::src_ctx(&e, src);
+    let the_item = h(&e, src, fr_state::SRC_ITEM);
+    let r = const_item(&mut e, home_cx, the_item);
+    if h(&e, row, fr_state::CONST_STATE) == fr_state::FAILED { return false; }
+    let mut ok = false;
+    match r {
+        Some(done) => {
+            set(&mut e, row, fr_state::CONST_TY, done.ty as usize);
+            set(&mut e, row, fr_state::CONST_TY_STATE, fr_state::DONE);
+            set(&mut e, row, fr_state::CONST_VALUE, done.v);
+            ok = true;
+        },
+        None => {},
+    }
+    fr_state::settle(&mut e, row, fr_state::CONST_STATE, ok);
+    ok
+}
+fn const_item(e: &mut Env, cx: Ctx, n: usize) -> Option<Val> uses alloc {
+    let written = node(&e, n, syn_ast::CONST_TYPE);
+    let x = node(&e, n, syn_ast::CONST_VALUE);
+    if e.v02 && kind(&e, written) == syn_ast::TY_STR {
+        let at = span(&e, x);
+        if kind(&e, x) != syn_ast::STR { err(&mut e, fr_codes::NOT_CONSTANT, at, b"a str constant requires a string literal"); return None; }
+        let id = node(&e, x, syn_ast::STR_BYTES);
+        if !fr_load::is_utf8(&e.tree, id) { err(&mut e, fr_codes::NOT_CONSTANT, at, b"a str constant must be valid UTF-8"); return None; }
+        let t = byte_array(&mut e, id);
+        let v = byte_values(&mut e, id);
+        return Some(val(t, v));
+    }
+    let ty = resolve_type(&mut e, cx, written)?;
+    let place = span(&e, written);
+    if !check_formation(&mut e, ty, POS_EXEC, place) { return None; }
+    let mut c = evaluation(cx);
+    let v = eval_at(&mut e, &mut c, x, ty)?;
+    Some(val(ty, v))
+}
+
+fn eval_size(e: &mut Env, cx: Ctx, x: usize) -> Option<usize> uses alloc {
+    if waiting(&e) { return None; }
+    let mut c = evaluation(cx);
+    let size = int_ty(&mut e, core_ids::INTTY_USIZE);
+    let v = eval_at(&mut e, &mut c, x, size)?;
+    if shape_of(&e, v) == fr_state::CV_INT { Some(inside(&e, v)) } else { None }
+}
+// An array length: a constant expression of type `usize` up to 65535.
+pub fn eval_array_len(e: &mut Env, cx: Ctx, x: usize) -> Option<u64> uses alloc {
+    let n = eval_size(&mut e, cx, x)?;
+    if position(&e, n) <= 65535 { return Some(position(&e, n) as u64); }
+    let place = span(&e, x);
+    say(&mut e, b"array length ");
+    say_text(&mut e, n);
+    say(&mut e, b" exceeds 65535");
+    fail(&mut e, fr_codes::BAD_ARRAY_LENGTH, place);
+    None
+}
+// The size of a buffer for the time of a call, in bytes.
+const MAX_SCRATCH_BYTES: usize = 67108864;
+pub fn eval_scratch_capacity(e: &mut Env, cx: Ctx, x: usize) -> Option<u64> uses alloc {
+    let n = eval_size(&mut e, cx, x)?;
+    let size = position(&e, n);
+    if size > 0 && size <= MAX_SCRATCH_BYTES { return Some(size as u64); }
+    let place = span(&e, x);
+    err(&mut e, fr_codes::BAD_ARGUMENTS, place, b"scratch capacity must be a constant usize in 1..=67108864");
+    None
 }

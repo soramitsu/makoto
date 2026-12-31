@@ -1,0 +1,145 @@
+// The C units of the host runtime, which of them a program needs, and the
+// digests of the runtime's own sources.
+//
+// A unit is a small number. Its name says the source and the definitions it
+// is compiled with, and identifies it in a measurement.
+use cert_text::List;
+use cert_text::byte;
+use cert_text::put;
+use cert_value::Doc;
+use src_object::Object;
+
+pub const HOST: usize = 0;
+pub const HOST_OPENSSL: usize = 1;
+pub const NET: usize = 2;
+pub const NET_TLS: usize = 3;
+pub const SCHEDULER: usize = 4;
+pub const SWITCH: usize = 5;
+pub const ALLOCATOR: usize = 6;
+pub const CRYPTO: usize = 7;
+pub const CRYPTO_BLS: usize = 8;
+const SOURCES: [u8; 101] = b"host.c host.c host_net.c host_net.c rt_sched.c rt_switch_arm64.S static.c host_crypto.c host_crypto.c";
+const OBJECTS: [u8; 98] = b"host.o host.o host_net.o host_net.o rt_sched.o rt_switch.o allocator.o host_crypto.o host_crypto.o";
+const DEFINES: [u8; 36] = b"- MK_OPENSSL - MK_TLS - - - - MK_BLS";
+const INCLUDES: [u8; 41] = b"\nopenssl\n\nopenssl\n\n\n\nopenssl\nopenssl blst";
+const RUNTIME_HEADERS: [u8; 22] = b"rt_abi.h rt_internal.h";
+// The allocator of static Linux programs, by the names its source includes.
+const ALLOCATOR_FILES: [u8; 328] = b"alloc-aligned.c alloc-override.c alloc-posix.c alloc.c arena-meta.c arena.c bitmap.c bitmap.h free.c heap.c init.c libc.c mimalloc.h mimalloc/atomic.h mimalloc/bits.h mimalloc/internal.h mimalloc/prim.h mimalloc/track.h mimalloc/types.h options.c os.c page-map.c page-queue.c page.c prim/prim.c prim/unix/prim.c random.c stats.c";
+
+pub fn source(unit: usize, target: usize) -> Vec<u8> uses alloc {
+    if unit == SWITCH && target == rc_target::LINUX_X86_64 { return cert_text::copy(b"rt_switch_x86_64.S"); }
+    cert_text::word(&SOURCES,unit)
+}
+
+pub fn object(unit: usize) -> Vec<u8> uses alloc { cert_text::word(&OBJECTS,unit) }
+
+// The definition a unit is compiled with, or nothing.
+pub fn define(unit: usize) -> Vec<u8> uses alloc {
+    let word = cert_text::word(&DEFINES,unit);
+    if word.len() == 1 { cert_text::copy(b"") } else { word }
+}
+
+pub fn name(unit: usize, target: usize) -> Vec<u8> uses alloc {
+    let mut out = source(unit,target);
+    let word = define(unit);
+    if word.len() > 0 { put(&mut out,b" -D"); put(&mut out,&word); }
+    out
+}
+
+// The libraries whose headers a unit reads, separated by spaces.
+pub fn includes(unit: usize) -> Vec<u8> uses alloc { cert_text::line(&INCLUDES,unit) }
+
+// The runtime's own headers beside a unit's source, separated by spaces.
+pub fn headers(unit: usize, target: usize) -> Vec<u8> uses alloc {
+    if unit == SWITCH { return cert_text::copy(b""); }
+    if unit == ALLOCATOR { return cert_text::copy(&ALLOCATOR_FILES); }
+    let mut out = cert_text::copy(&RUNTIME_HEADERS);
+    if rc_target::is_linux(target) { put(&mut out,b" mimalloc.h"); }
+    out
+}
+
+// The text of a runtime source by the name it is staged under.
+pub fn text(carried: &Object, name: &[u8]) -> Vec<u8> uses alloc {
+    if rc_base::is(&name,b"host.c") { return rc_archive::file(&carried,b"runtime/host_io.c"); }
+    let own = cert_text::fill(b"runtime/{}",&name,b"",b"");
+    let found = rc_archive::file(&carried,&own);
+    if found.len() > 0 { return found; }
+    let other = cert_text::fill(b"mimalloc/{}",&name,b"",b"");
+    rc_archive::file(&carried,&other)
+}
+
+fn has(needs: u64, bit: u64) -> bool { needs & bit != 0 }
+
+// The units of a program with exactly these needs, in link order.
+pub fn compiled(needs: u64, target: usize) -> Vec<usize> uses alloc {
+    let mut out: Vec<usize> = vec_new();
+    if !has(needs,rc_target::RUNTIME) { return out; }
+    let tls = has(needs,rc_target::TLS);
+    let crypto = has(needs,rc_target::CRYPTO);
+    cert_text::cell(&mut out,if tls || crypto { HOST_OPENSSL } else { HOST });
+    cert_text::cell(&mut out,if tls { NET_TLS } else { NET });
+    cert_text::cell(&mut out,SCHEDULER);
+    cert_text::cell(&mut out,SWITCH);
+    if rc_target::is_linux(target) { cert_text::cell(&mut out,ALLOCATOR); }
+    if crypto { cert_text::cell(&mut out,if has(needs,rc_target::BLS) { CRYPTO_BLS } else { CRYPTO }); }
+    out
+}
+
+// The units of any program whose needs lie within these, by name. A plan
+// reads needs from source text and can name more than the program uses.
+pub fn reachable(needs: u64, target: usize) -> Vec<usize> uses alloc {
+    let mut named = cert_text::list();
+    let mut units: Vec<usize> = vec_new();
+    if has(needs,rc_target::RUNTIME) {
+        let tls = has(needs,rc_target::TLS);
+        let crypto = has(needs,rc_target::CRYPTO);
+        for unit in 0usize..9 {
+            let wanted = if unit == HOST_OPENSSL { tls || crypto } else if unit == NET_TLS { tls }
+                else if unit == ALLOCATOR { rc_target::is_linux(target) } else if unit == CRYPTO { crypto }
+                else if unit == CRYPTO_BLS { has(needs,rc_target::BLS) } else { true };
+            if wanted { let words = name(unit,target); cert_text::push(&mut named,&words); cert_text::cell(&mut units,unit); }
+        }
+    }
+    let order = cert_text::order(&named);
+    let mut out: Vec<usize> = vec_new();
+    for i in 0usize..order.len() { cert_text::cell(&mut out,units[order[i]]); }
+    out
+}
+
+// Append `NAME DIGEST` for each of some runtime files.
+fn put_files(out: &mut Vec<u8>, carried: &Object, names: &[u8]) uses alloc {
+    let mut i = 0usize;
+    while true {
+        let name = cert_text::word(&names,i);
+        if name.len() == 0 { return; }
+        let words = text(&carried,&name);
+        let made = rc_base::text_digest(&words);
+        put(&mut out,&name);
+        byte(&mut out,32);
+        put(&mut out,&made);
+        byte(&mut out,10);
+        i += 1;
+    }
+}
+
+fn component(d: &mut Doc, table: usize, carried: &Object, id: &[u8], names: &[u8]) uses alloc {
+    let mut text = cert_text::fill(b"makoto.runtime-component.v1\n{}\n",&id,b"",b"");
+    put_files(&mut text,&carried,&names);
+    let made = rc_base::text_digest(&text);
+    cert_value::put_text(&mut d,table,&id,&made);
+}
+
+// The runtime's own sources as components of a release, id to digest.
+pub fn components(d: &mut Doc, table: usize, carried: &Object, target: usize) uses alloc {
+    if target == rc_target::LINUX_X86_64 { component(&mut d,table,&carried,b"context-switch-x86_64/1",b"rt_switch_x86_64.S"); }
+    else { component(&mut d,table,&carried,b"context-switch-arm64/1",b"rt_switch_arm64.S"); }
+    let mut own = headers(HOST,target);
+    put(&mut own,b" host_io.c host_net.c host_crypto.c");
+    component(&mut d,table,&carried,b"host-runtime/2",&own);
+    component(&mut d,table,&carried,b"scheduler/1",b"rt_sched.c");
+    if rc_target::is_linux(target) {
+        let mut files = headers(ALLOCATOR,target);
+        put(&mut files,b" static.c");
+        component(&mut d,table,&carried,b"mimalloc/3.0.1",&files);
+    }
+}

@@ -7,6 +7,10 @@
 # that allocate run again with an allocation that fails. The C written from
 # Core is that of the seed, if TOOLS has the Core compiler. FILE.input is
 # the standard input, if it exists.
+# Native code releases what a match takes out of an option at the end of the
+# arm, and the seed's C at the end of the scope. So another order of the
+# releases alone is accepted, and the line for the case says so. heap.c
+# overwrites released memory, so a use after an early release still shows.
 # generated: the same, but a program that the seed refuses is left out.
 # refused: the file starts with the expected reason, which may be empty.
 # REFERENCES keeps the seed's executables for another set of tools.
@@ -31,6 +35,14 @@ signal() { [ "$1" -gt 128 ] && [ "$1" -lt 160 ]; }
 # A refusal has status 1, one line on standard error and no output.
 refusal() { [ "$1" -eq 1 ] && [ ! -s "$work/flow" ] && [ "$(wc -l < "$work/flow.err")" -eq 1 ] && grep -q '^native: byte [0-9]*: .' "$work/flow.err"; }
 
+# The same allocations one by one, and the same blocks released in any order.
+reordered() {
+    for file in want got; do
+        { grep -v '^give' "$work/$file.heap"; grep '^give' "$work/$file.heap" | sort; } > "$work/$file.sorted"
+    done
+    cmp -s "$work/want.sorted" "$work/got.sorted" && order=', released in another order'
+}
+
 # same FAIL: both programs do the same.
 same() {
     want=0 got=0
@@ -38,7 +50,7 @@ same() {
     limited "$work/native" got "$1" || got=$?
     [ "$want" -eq "$got" ] || { echo "status $got instead of $want$(blame "$1")"; return 1; }
     for part in '' .err .heap; do
-        cmp -s "$work/want$part" "$work/got$part" || { echo "different ${part:-output}$(blame "$1"): $(cmp "$work/want$part" "$work/got$part" 2>&1 | sed 's,/[^ ]*/,,g')"; return 1; }
+        cmp -s "$work/want$part" "$work/got$part" || { [ "$part" = .heap ] && reordered; } || { echo "different ${part:-output}$(blame "$1"): $(cmp "$work/want$part" "$work/got$part" 2>&1 | sed 's,/[^ ]*/,,g')"; return 1; }
     done
     ! signal "$got" || { echo "status $got"; return 1; }
 }
@@ -49,7 +61,8 @@ blame() {
     sh "$here/flowc.sh" "$work/flow" "$work/second" "$here/../runtime/runtime.c" -O1 "$tools/heap.o" 2> /dev/null || { echo ' (Flow does not translate to C)'; return; }
     other=0
     limited "$work/second" other "$1" || other=$?
-    if [ "$other" -eq "$want" ] && cmp -s "$work/want" "$work/other" && cmp -s "$work/want.err" "$work/other.err" && cmp -s "$work/want.heap" "$work/other.heap"; then echo ' (by the backend)'; else echo ' (by the lowering)'; fi
+    for file in want other; do sort "$work/$file.heap" > "$work/$file.sorted"; done
+    if [ "$other" -eq "$want" ] && cmp -s "$work/want" "$work/other" && cmp -s "$work/want.err" "$work/other.err" && cmp -s "$work/want.sorted" "$work/other.sorted"; then echo ' (by the backend)'; else echo ' (by the lowering)'; fi
 }
 
 check() {
@@ -62,7 +75,7 @@ check() {
         [ -z "$reason" ] || grep -q ": $reason\$" "$work/flow.err" || { echo "another reason: $(cat "$work/flow.err")"; return 1; }
         return 0
     fi
-    input=/dev/null
+    input=/dev/null order=
     [ ! -f "$file.input" ] || input=$file.input
     if [ "$kind" = generated ] && ! "$seed" < "$file" > /dev/null 2>&1; then verb=skip; return 0; fi
     status=0
@@ -90,7 +103,7 @@ check() {
     for fail in $(awk -v n="$count" 'BEGIN { for (i = 1; i <= n && i <= 4; i++) print i; if (n > 5) print int(n / 2) + 2; if (n > 4) print n }' | sort -un); do
         same "$fail" || return 1
     done
-    echo "$summary, $count allocations"
+    echo "$summary, $count allocations$order"
 }
 
 for file do

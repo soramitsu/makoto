@@ -1,0 +1,242 @@
+// What the sources of a package graph may need of the host runtime. A plan
+// is approved before the front end runs, so this is decided from the text.
+//
+// A program that uses a host operation has its fixed name as an identifier
+// in one of its modules. The answer can name a library that the compiled
+// program does not link, for example for an unused function, and never
+// misses one that it does.
+//
+// Interface
+//   of_graph(g, carried) -> bits    of all packages and the library modules
+//                                   that they import
+//   carried_modules(g, carried)     the names of those library files
+//   put_names(out, bits)            the kinds of operations, for people
+use cert_text::List;
+use cert_value::NONE;
+use cert_value::find;
+use rc_target::BLS;
+use rc_target::CRYPTO;
+use rc_target::RUNTIME;
+use rc_target::TLS;
+use src_graph::Graph;
+use src_object::Object;
+use std::byte_index::compare;
+
+
+fn is(a: &[u8], b: &[u8]) -> bool { compare(&a,&b) == 0 }
+
+// What one operation needs. Wiping memory needs nothing.
+pub fn of_operation(k: u64) -> u64 uses alloc {
+    if k == core_ids::HOSTOP_WIPE { return 0; }
+    let mut out = RUNTIME;
+    let mut name: Vec<u8> = vec_new();
+    core_types::host_name(k,&mut name);
+    if name.len() > 7 && is(&name[0..7],b"os_tls_") { out = out | TLS; }
+    if core_types::host_crypto(k) { out = out | CRYPTO; }
+    if k == core_ids::HOSTOP_BLSSIGN { out = out | BLS; }
+    out
+}
+
+// What an identifier needs. `services` admits the names of language 0.2.
+fn of_name(name: &[u8], services: bool) -> u64 uses alloc {
+    if services && is(&name,b"vec_env_copy") { return RUNTIME; }
+    if name.len() < 4 || !is(&name[0..3],b"os_") { return 0; }
+    let last = if services { core_ids::HOSTOP_STEADYNS } else { core_ids::HOSTOP_ENVGET-1 };
+    let mut k = 0u64;
+    while k <= last decreases last+1-k {
+        let mut known: Vec<u8> = vec_new();
+        core_types::host_name(k,&mut known);
+        if is(&known,&name) { return of_operation(k); }
+        k += 1;
+    }
+    0
+}
+
+fn in_word(b: u8) -> bool { cert_text::is_letter(b) || cert_text::is_digit(b) || b == 95 }
+
+// The tokens of a source. `good` is false for text that is not valid.
+struct Lexed { tokens: syn_lex::Tokens, good: bool }
+
+fn lexed(source: &[u8]) -> Lexed uses alloc {
+    let mut a = syn_ast::ast();
+    let mut found = diag::diagnostics();
+    let tokens = syn_lex::lex(&mut a,&mut found,&source,0);
+    Lexed { tokens: tokens, good: diag::error_count(&found) == 0 }
+}
+
+pub fn of_source(source: &[u8], services: bool) -> u64 uses alloc {
+    let mut raw = 0u64;
+    let mut at = 0usize;
+    while at < source.len() decreases source.len()-at {
+        let start = at;
+        while at < source.len() && in_word(source[at]) decreases source.len()-at { at += 1; }
+        if at > start { raw = raw | of_name(&source[start..at],services); } else { at += 1; }
+    }
+    if raw == 0 { return 0; }
+    let text = cert_json::utf8_problem(&source);
+    if text.len() > 0 { return raw; }
+    // Set comments and literals aside.
+    let l = lexed(&source);
+    if !l.good { return raw; }
+    let mut out = 0u64;
+    let count = syn_lex::count(&l.tokens);
+    let mut i = 0usize;
+    while i < count decreases count-i {
+        if syn_lex::kind(&l.tokens,i) == syn_lex::NAME {
+            out = out | of_name(&source[syn_lex::lo(&l.tokens,i)..syn_lex::hi(&l.tokens,i)],services);
+        }
+        i += 1;
+    }
+    out
+}
+
+fn holds(names: &List, name: &[u8]) -> bool {
+    let count = cert_text::entries(&names);
+    let mut i = 0usize;
+    while i < count decreases count-i {
+        if cert_text::compare_entry(&names,i,&name) == 0 { return true; }
+        i += 1;
+    }
+    false
+}
+
+fn note(names: &mut List, name: &[u8]) uses alloc {
+    if !holds(&names,&name) { cert_text::push(&mut names,&name); }
+}
+
+fn token_is(t: &syn_lex::Tokens, source: &[u8], i: usize, name: &[u8]) -> bool {
+    i < syn_lex::count(&t) && syn_lex::kind(&t,i) == syn_lex::NAME
+        && is(&source[syn_lex::lo(&t,i)..syn_lex::hi(&t,i)],&name)
+}
+
+fn kind_at(t: &syn_lex::Tokens, i: usize) -> usize { if i < syn_lex::count(&t) { syn_lex::kind(&t,i) } else { syn_lex::EOF } }
+
+// Add the library modules that a source imports.
+fn imports(source: &[u8], names: &mut List) uses alloc {
+    let text = cert_json::utf8_problem(&source);
+    if text.len() > 0 { return; }
+    if !cert_text::has(&source,b"std") && !cert_text::has(&source,b"derive") { return; }
+    let l = lexed(&source);
+    let count = syn_lex::count(&l.tokens);
+    let mut i = 0usize;
+    while i < count decreases count-i {
+        // Derived comparison and copying use the module cmp.
+        if kind_at(&l.tokens,i) == syn_lex::P_HASH && kind_at(&l.tokens,i+1) == syn_lex::P_LBRACKET
+            && token_is(&l.tokens,&source,i+2,b"derive") && kind_at(&l.tokens,i+3) == syn_lex::P_LPAREN {
+            let mut j = i+4;
+            while j < count && kind_at(&l.tokens,j) != syn_lex::P_RPAREN decreases count-j {
+                if token_is(&l.tokens,&source,j,b"Eq") || token_is(&l.tokens,&source,j,b"Clone") { note(&mut names,b"cmp"); }
+                j += 1;
+            }
+        }
+        if token_is(&l.tokens,&source,i,b"std") && kind_at(&l.tokens,i+1) == syn_lex::P_COLON_COLON {
+            let mut j = i+2;
+            // `use std::{cmp, task};` selects two modules.
+            let group = kind_at(&l.tokens,j) == syn_lex::P_LBRACE;
+            if group { j += 1; }
+            let mut more = true;
+            while more && j < count decreases count-j {
+                let k = kind_at(&l.tokens,j);
+                if k == syn_lex::NAME { note(&mut names,&source[syn_lex::lo(&l.tokens,j)..syn_lex::hi(&l.tokens,j)]); }
+                more = group && (k == syn_lex::NAME || k == syn_lex::P_COMMA);
+                j += 1;
+            }
+        }
+        i += 1;
+    }
+}
+
+// The name of a file up to its first dot.
+fn module_of(name: &[u8]) -> Vec<u8> uses alloc {
+    let mut end = 0usize;
+    while end < name.len() && name[end] != 46 decreases name.len()-end { end += 1; }
+    cert_text::copy(&name[0..end])
+}
+
+fn is_02(g: &Graph, n: usize) -> bool {
+    cert_value::text_is(&g.d,find(&g.d,find(&g.d,n,b"manifest"),b"language"),b"0.2.0")
+}
+
+// The module sources of a package, as positions in g.files.
+fn modules(g: &Graph, n: usize) -> Vec<usize> uses alloc {
+    let mut out: Vec<usize> = vec_new();
+    let name = cert_value::text(&g.d,find(&g.d,n,b"name"));
+    let mut p = cert_value::first(&g.d,find(&g.d,n,b"paths"));
+    while p != NONE {
+        let path = cert_value::text(&g.d,p);
+        p = cert_value::next(&g.d,p);
+        if path.len() < 8 || !is(&path[0..4],b"src/") || !is(&path[path.len()-4..path.len()],b".mkt") { continue; }
+        let full = src_object::below(&name,&path);
+        match src_object::find(&g.files,&full) { Some(i) => { cert_text::cell(&mut out,i); }, None => {}, }
+    }
+    out
+}
+
+pub fn carried_modules(g: &Graph, carried: &Object) -> List uses alloc {
+    let mut names = cert_text::list();
+    let mut n = cert_value::first(&g.d,g.nodes);
+    while n != NONE {
+        if is_02(&g,n) {
+            let rows = modules(&g,n);
+            for i in 0usize..rows.len() { let source = src_object::contents(&g.files,rows[i]); imports(&source,&mut names); }
+        }
+        n = cert_value::next(&g.d,n);
+    }
+    // `names` grows while the imports of its modules are added.
+    let count = src_object::files(&carried);
+    let mut at = 0usize;
+    while at < cert_text::entries(&names) {
+        let module = cert_text::entry(&names,at);
+        at += 1;
+        if is(&module,b"intrinsics") { continue; }
+        for i in 0usize..count {
+            let path = src_object::name(&carried,i);
+            let file = rc_archive::standard(&path);
+            let own = module_of(&file);
+            if own.len() > 0 && is(&own,&module) { let source = src_object::contents(&carried,i); imports(&source,&mut names); }
+        }
+    }
+    let mut out = cert_text::list();
+    for i in 0usize..count {
+        let path = src_object::name(&carried,i);
+        let file = rc_archive::standard(&path);
+        let own = module_of(&file);
+        if own.len() > 0 && !is(&own,b"intrinsics") && holds(&names,&own) { cert_text::push(&mut out,&path); }
+    }
+    out
+}
+
+pub fn of_graph(g: &Graph, carried: &Object) -> u64 uses alloc {
+    let mut out = 0u64;
+    let library = carried_modules(&g,&carried);
+    for i in 0usize..cert_text::entries(&library) {
+        let path = cert_text::entry(&library,i);
+        let source = rc_archive::file(&carried,&path);
+        out = out | of_source(&source,true);
+    }
+    let mut n = cert_value::first(&g.d,g.nodes);
+    while n != NONE {
+        let services = is_02(&g,n);
+        let rows = modules(&g,n);
+        for i in 0usize..rows.len() { let source = src_object::contents(&g.files,rows[i]); out = out | of_source(&source,services); }
+        // A package that may start tasks starts through the runtime.
+        if cert_manifest::has_capability(&g.d,find(&g.d,n,b"manifest"),b"thread") { out = out | RUNTIME; }
+        n = cert_value::next(&g.d,n);
+    }
+    out
+}
+
+pub fn put_names(out: &mut Vec<u8>, bits: u64) uses alloc {
+    let kinds = cert_text::copy(b"operating system\nTLS\ncryptography\nBLS signing");
+    let mut i = 0usize;
+    let mut any = false;
+    while i < 4 decreases 4-i {
+        if (bits >> i as u32) & 1 == 1 {
+            if any { cert_text::put(&mut out,b", "); }
+            let name = cert_text::line(&kinds,i);
+            cert_text::put(&mut out,&name);
+            any = true;
+        }
+        i += 1;
+    }
+}

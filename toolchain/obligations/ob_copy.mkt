@@ -1,0 +1,282 @@
+// Instantiation of a definition at small arguments of a goal. Quantifiers
+// and patterns get new identities. A `let` is replaced by its value, and a
+// conditional with a proof witness by a plain one when neither branch
+// mentions the witness.
+use np_goal::fresh_like;
+use np_map::Table;
+use np_term::NO_SLOT;
+use np_term::choice;
+use np_term::conditional;
+use np_term::operands;
+use np_term::pattern_binder;
+use np_term::slot;
+use ob_bodies::Bodies;
+use ob_term::APP;
+use ob_term::BFALSE;
+use ob_term::BNOT;
+use ob_term::BTRUE;
+use ob_term::CDITE;
+use ob_term::CITE;
+use ob_term::CONST;
+use ob_term::CTOR;
+use ob_term::DITE;
+use ob_term::EXISTS;
+use ob_term::FALSE;
+use ob_term::FORALL;
+use ob_term::HOLE;
+use ob_term::INFIX;
+use ob_term::INT;
+use ob_term::ITE;
+use ob_term::LET;
+use ob_term::LIST;
+use ob_term::MATCH;
+use ob_term::NAT;
+use ob_term::NEG;
+use ob_term::NONE;
+use ob_term::NOT;
+use ob_term::PROJ;
+use ob_term::PROP_C;
+use ob_term::P_SOME;
+use ob_term::SPECFN;
+use ob_term::STRUCT;
+use ob_term::TRUE;
+use ob_term::Terms;
+use ob_term::UNIT;
+use ob_term::UPDATE;
+use ob_term::VAR;
+use ob_term::arg;
+use ob_term::conj;
+use ob_term::count;
+use ob_term::imp;
+use ob_term::kind;
+use ob_term::mk1;
+use ob_term::mk3;
+use ob_term::mk;
+use ob_term::name;
+use ob_term::push;
+use ob_term::var;
+
+pub struct Fuel { pub left_over: usize, pub why: u64 }
+
+pub const MAX_TERM: usize = 128;
+
+pub fn new_fuel(n: usize) -> Fuel { Fuel { left_over: n, why: 0 } }
+pub fn refuse(f: &mut Fuel, message: &[u8], t: &mut Terms) -> u64 uses alloc {
+    if f.why == 0 { f.why = name(&message,&mut t); }
+    0
+}
+pub fn exhausted(f: &mut Fuel, t: &mut Terms) -> u64 uses alloc { refuse(&mut f,b"native proof limit: one-layer recursive equations",&mut t) }
+pub fn visit(f: &mut Fuel, depth: usize, t: &mut Terms) -> bool uses alloc {
+    if depth > 128 || f.left_over == 0 { let failed = exhausted(&mut f,&mut t); return false; }
+    f.left_over -= 1;
+    true
+}
+
+// A term without binders over the given variables, of bounded size.
+pub fn small_in(a: u64, outer: &Table, locals: &[u64], room: &mut usize, t: &Terms) -> bool {
+    if room == 0 { return false; }
+    room -= 1;
+    let k = kind(&t,a);
+    if k == VAR { let id = arg(&t,a,0); return np_map::get(&outer,id) != 0 || np_map::contains(&locals,id); }
+    if k == INT || k == NAT || k == CONST || k == TRUE || k == FALSE || k == BTRUE || k == BFALSE || k == UNIT
+        || k == CTOR || k == SPECFN || k == NONE { return true; }
+    let plain = k == NOT || k == BNOT || k == NEG || k == PROJ || k == INFIX || k == UPDATE || k == APP || k == LIST
+        || k == ITE || k == CITE || k == STRUCT;
+    if !plain { return false; }
+    let n = count(&t,a);
+    let mut i = 0usize;
+    while slot(k,n,i) != NO_SLOT {
+        if !small_in(arg(&t,a,slot(k,n,i)),&outer,&locals,&mut room,&t) { return false; }
+        i += 1;
+    }
+    true
+}
+pub fn small(a: u64, outer: &Table, limit: usize, t: &Terms) -> bool uses alloc {
+    let mut room = limit;
+    let none: Vec<u64> = vec_new();
+    small_in(a,&outer,&none,&mut room,&t)
+}
+
+fn bound_at(scope: &[u64], side: usize, id: u64) -> usize {
+    let mut i = scope.len();
+    while i > 0 { i -= 2; if scope[i+side] == id { return i+1; } }
+    0
+}
+
+// Equality up to the bound identities of universal statements. Other
+// binders and large terms are never equal, not even to themselves.
+pub fn same_in(a: u64, b: u64, scope: &mut Vec<u64>, room: &mut usize, t: &Terms) -> bool uses alloc {
+    if room == 0 { return false; }
+    room -= 1;
+    let k = kind(&t,a);
+    if k != kind(&t,b) { return false; }
+    if k == INT || k == NAT || k == CONST || k == SPECFN { return a == b; }
+    if k == TRUE || k == FALSE || k == BTRUE || k == BFALSE { return true; }
+    if k == VAR {
+        let x = bound_at(&scope,0,arg(&t,a,0));
+        let y = bound_at(&scope,1,arg(&t,b,0));
+        if x == 0 && y == 0 { return a == b; }
+        return x != 0 && y != 0 && scope[x-1] == scope[y-1] && scope[x] == scope[y];
+    }
+    if k == FORALL {
+        if arg(&t,a,1) != arg(&t,b,1) { return false; }
+        push(&mut scope,arg(&t,a,0));
+        push(&mut scope,arg(&t,b,0));
+        let ok = same_in(arg(&t,a,2),arg(&t,b,2),&mut scope,&mut room,&t);
+        let y = np_map::pop(&mut scope);
+        let x = np_map::pop(&mut scope);
+        return ok;
+    }
+    if k != INFIX && k != APP && k != STRUCT && k != LIST && k != ITE && k != PROJ && k != NOT && k != NEG { return false; }
+    let n = count(&t,a);
+    if count(&t,b) != n { return false; }
+    let mut next = 0usize;
+    for at in 0usize..n {
+        if slot(k,n,next) == at { next += 1; if !same_in(arg(&t,a,at),arg(&t,b,at),&mut scope,&mut room,&t) { return false; } }
+        else if arg(&t,a,at) != arg(&t,b,at) { return false; }
+    }
+    true
+}
+pub fn same_within(a: u64, b: u64, limit: usize, t: &Terms) -> bool uses alloc {
+    let mut scope: Vec<u64> = vec_new();
+    let mut room = limit;
+    same_in(a,b,&mut scope,&mut room,&t)
+}
+pub fn same_formula(a: u64, b: u64, t: &Terms) -> bool uses alloc { same_within(a,b,1024,&t) }
+
+pub struct Copier {
+    // From a bound identity to its term.
+    env: Table,
+    // The new identities of the quantifiers around the current place.
+    locals: Vec<u64>,
+    // Proof witnesses, which a copied term may not mention.
+    forbidden: Vec<u64>,
+}
+
+// `pairs` has an identity and a term for each entry.
+pub fn new_copier(pairs: &[u64], forbidden: &[u64]) -> Copier uses alloc {
+    let mut c = Copier { env: np_map::new_table(), locals: vec_new(), forbidden: vec_new() };
+    let mut i = 0usize;
+    while i < pairs.len() { np_map::set(&mut c.env,pairs[i],pairs[i+1]); i += 2; }
+    np_map::append(&mut c.forbidden,&forbidden);
+    c
+}
+
+fn under(c: &mut Copier, f: &mut Fuel, outer: &Table, id: u64, own: u64, a: u64, depth: usize, message: &[u8], t: &mut Terms) -> u64 uses alloc {
+    if np_map::get(&c.env,id) != 0 { return refuse(&mut f,&message,&mut t); }
+    let v = var(own,&mut t);
+    np_map::set(&mut c.env,id,v);
+    push(&mut c.locals,own);
+    let out = instantiate(&mut c,&mut f,&outer,a,depth,&mut t);
+    let gone = np_map::pop(&mut c.locals);
+    np_map::set(&mut c.env,id,0);
+    out
+}
+
+fn copied(c: &mut Copier, f: &mut Fuel, outer: &Table, a: u64, depth: usize, t: &mut Terms) -> u64 uses alloc {
+    let k = kind(&t,a);
+    let next = depth+1;
+    if k == VAR {
+        let id = arg(&t,a,0);
+        if np_map::contains(&c.forbidden,id) { return refuse(&mut f,b"dependent proof witness in recursive equation",&mut t); }
+        let v = np_map::get(&c.env,id);
+        if v == 0 { return refuse(&mut f,b"unbound variable in recursive definition",&mut t); }
+        let mut room = MAX_TERM;
+        if !small_in(v,&outer,&c.locals,&mut room,&t) || f.left_over < MAX_TERM-room { return exhausted(&mut f,&mut t); }
+        f.left_over -= MAX_TERM-room;
+        return v;
+    }
+    if k == HOLE { return refuse(&mut f,b"unsupported hole in recursive equation",&mut t); }
+    let mut xs = operands(&t,a);
+    if k == LET {
+        let v = instantiate(&mut c,&mut f,&outer,xs[2],next,&mut t);
+        if v == 0 { return 0; }
+        if np_map::get(&c.env,xs[0]) != 0 { return refuse(&mut f,b"colliding recursive equation let",&mut t); }
+        np_map::set(&mut c.env,xs[0],v);
+        let out = instantiate(&mut c,&mut f,&outer,xs[3],next,&mut t);
+        np_map::set(&mut c.env,xs[0],0);
+        return out;
+    }
+    if k == FORALL || k == EXISTS {
+        let own = fresh_like(xs[0],&mut t);
+        let inner = under(&mut c,&mut f,&outer,xs[0],own,xs[2],next,b"colliding quantified variable",&mut t);
+        if inner == 0 { return 0; }
+        return mk3(k,own,xs[1],inner,&mut t);
+    }
+    if k == DITE || k == CDITE {
+        let at = conditional(k);
+        let test = instantiate(&mut c,&mut f,&outer,xs[at],next,&mut t);
+        if test == 0 { return 0; }
+        let witness = xs[at-1];
+        if np_map::get(&c.env,witness) != 0 || np_map::contains(&c.forbidden,witness) { return refuse(&mut f,b"colliding conditional witness",&mut t); }
+        push(&mut c.forbidden,witness);
+        let x = instantiate(&mut c,&mut f,&outer,xs[at+1],next,&mut t);
+        if x == 0 { return 0; }
+        let y = instantiate(&mut c,&mut f,&outer,xs[at+2],next,&mut t);
+        if y == 0 { return 0; }
+        let gone = np_map::pop(&mut c.forbidden);
+        return mk3(ITE,test,x,y,&mut t);
+    }
+    if k == MATCH {
+        xs[0] = instantiate(&mut c,&mut f,&outer,xs[0],next,&mut t);
+        if xs[0] == 0 { return 0; }
+        let mut i = 1usize;
+        while i < xs.len() {
+            let id = pattern_binder(&t,xs[i]);
+            if id != 0 {
+                let own = fresh_like(id,&mut t);
+                xs[i] = mk1(P_SOME,own+1,&mut t);
+                xs[i+1] = under(&mut c,&mut f,&outer,id,own,xs[i+1],next,b"colliding option pattern in definition",&mut t);
+            } else { xs[i+1] = instantiate(&mut c,&mut f,&outer,xs[i+1],next,&mut t); }
+            if xs[i+1] == 0 { return 0; }
+            i += 2;
+        }
+        return mk(MATCH,&xs,&mut t);
+    }
+    let mut i = 0usize;
+    while slot(k,xs.len(),i) != NO_SLOT {
+        let at = slot(k,xs.len(),i);
+        xs[at] = instantiate(&mut c,&mut f,&outer,xs[at],next,&mut t);
+        if xs[at] == 0 { return 0; }
+        i += 1;
+    }
+    if i == 0 { return a; }
+    mk(k,&xs,&mut t)
+}
+
+// The copy of `a`, or 0 with a reason in `f`.
+pub fn instantiate(c: &mut Copier, f: &mut Fuel, outer: &Table, a: u64, depth: usize, t: &mut Terms) -> u64 uses alloc {
+    if !visit(&mut f,depth,&mut t) { return 0; }
+    let out = copied(&mut c,&mut f,&outer,a,depth,&mut t);
+    if out == 0 || c.locals.len() == 0 { return out; }
+    // Below a quantifier a chain of comparisons is a conditional between
+    // propositions. Give it the form of a guarded statement.
+    let k = kind(&t,out);
+    if k != ITE && k != CITE { return out; }
+    if k == CITE && kind(&t,arg(&t,out,0)) != PROP_C { return out; }
+    let at = choice(k);
+    let test = arg(&t,out,at);
+    let then = arg(&t,out,at+1);
+    let other = kind(&t,arg(&t,out,at+2));
+    if other == TRUE { return imp(test,then,&mut t); }
+    if other == FALSE { let both = [test, then]; return conj(&both,&mut t); }
+    out
+}
+
+// The body of a function at small arguments, or 0.
+pub fn applied_body(b: &Bodies, row: u64, args: &[u64], outer: &Table, limit: usize, t: &mut Terms) -> u64 uses alloc {
+    if row == 0 || ob_bodies::arity(&b,row) != args.len() { return 0; }
+    let mut pairs: Vec<u64> = vec_new();
+    for i in 0usize..args.len() { push(&mut pairs,ob_bodies::param(&b,row,i)); push(&mut pairs,args[i]); }
+    let none: Vec<u64> = vec_new();
+    let mut c = new_copier(&pairs,&none);
+    let mut f = new_fuel(limit);
+    instantiate(&mut c,&mut f,&outer,ob_bodies::body_term(&b,row),0,&mut t)
+}
+// The same for a call in a goal, which stays when an argument is large.
+pub fn observed_body(b: &Bodies, a: u64, outer: &Table, t: &mut Terms) -> u64 uses alloc {
+    if kind(&t,a) != APP || kind(&t,arg(&t,a,0)) != SPECFN { return 0; }
+    let xs = operands(&t,a);
+    for i in 1usize..xs.len() { if !small(xs[i],&outer,MAX_TERM,&t) { return 0; } }
+    applied_body(&b,ob_bodies::body(&b,xs[0]),&xs[1..xs.len()],&outer,4096,&mut t)
+}

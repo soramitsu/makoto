@@ -2,13 +2,19 @@
 //   core-emit-c FILE [--release] [--tune portable|arm64|metal]
 //       [--library|--header|--library-json|--kernels] [--module NAME]...
 //       [--workers N] [--stack-kib N] [--handles N]
-// The input must be validated Core. This program does not check its types.
+//       [--case FUNCTION]... [--platform macos|linux|windows] [--world FILE]
+// Ill-formed Core is refused before anything is written.
 //
 // A library output needs the modules of the manifest's [library] table, one
 // --module each. The three counts are the manifest's [runtime] table.
 // --kernels adds the device helpers to --library-json --release.
 // --tune selects instruction scheduling for a release and is portable by
 // default. The drivers pass arm64 for a release on an ARM64 host.
+//
+// --case makes a test suite that runs the harness whose position its only
+// argument gives. FUNCTION is an index in the program, and --platform names
+// where the suite runs. --world gives the arguments, environment, clock
+// readings and random bytes of kotowari/05-toolchain.md section 11.3.
 use std::file_args::path_argument;
 use std::bytes::equal;
 
@@ -27,6 +33,9 @@ struct Options {
     workers: u64,
     stack: u64,
     handles: u64,
+    cases: Vec<u64>,
+    platform: u64,
+    world: Vec<u8>,
 }
 
 fn number(i: usize) -> Option<u64> uses env,alloc {
@@ -52,7 +61,8 @@ fn select(o: &mut Options, mode: u64) -> bool {
 }
 
 fn options() -> Option<Options> uses env,alloc {
-    let mut o = Options { release: false, tune: 9, mode: PROGRAM, modules: vec_new(), workers: 0, stack: 256, handles: 65536 };
+    let mut o = Options { release: false, tune: 9, mode: PROGRAM, modules: vec_new(), workers: 0, stack: 256, handles: 65536,
+        cases: vec_new(), platform: 0, world: vec_new() };
     let mut i = 2usize;
     let mut valid = true;
     while valid && present(i) {
@@ -80,9 +90,25 @@ fn options() -> Option<Options> uses env,alloc {
         } else if equal(&word,b"--workers") { let n = number(i)?; o.workers = n; }
         else if equal(&word,b"--stack-kib") { let n = number(i)?; o.stack = n; }
         else if equal(&word,b"--handles") { let n = number(i)?; o.handles = n; }
-        else { return None; }
+        else if equal(&word,b"--case") { let n = number(i)?; cg_unit::push(&mut o.cases,n); }
+        else if equal(&word,b"--platform") {
+            let name = path_argument(i)?;
+            if o.platform != 0 { return None; }
+            if equal(&name,b"macos") { o.platform = cg_unit::MACOS; }
+            else if equal(&name,b"linux") { o.platform = cg_unit::LINUX; }
+            else if equal(&name,b"windows") { o.platform = cg_unit::WINDOWS; }
+            else { return None; }
+        } else if equal(&word,b"--world") {
+            if o.world.len() != 0 { return None; }
+            let name = path_argument(i)?;
+            if name.len() == 0 { return None; }
+            cg_text::put(&mut o.world,&name);
+        } else { return None; }
         i += 1;
     }
+    // A suite is a development build of a program.
+    let suite = o.cases.len() != 0;
+    if suite != (o.platform != 0) || (o.world.len() != 0 && !suite) || (suite && (o.release || o.mode != PROGRAM)) { return None; }
     // A header has no execution mode, and the kernels belong to a release.
     if !valid || (o.tune != 9 && !o.release) || (o.mode == HEADER && o.release) || (o.mode == KERNELS && !o.release) { return None; }
     if (o.mode == PROGRAM) != (o.modules.len() == 0) { return None; }
@@ -118,12 +144,18 @@ fn modules(p: &mut image::Image, names: &[u8]) -> Option<Vec<u64>> uses alloc {
     Some(out)
 }
 
-fn emit(p: &image::Image, o: &Options, known: &[u64], chosen: &[u64], out: &mut Vec<u8>) -> bool uses alloc,io {
+fn emit(p: &image::Image, o: &Options, w: &int_world::World, known: &[u64], chosen: &[u64], out: &mut Vec<u8>) -> bool uses alloc,io {
     let runtime = cg_program::Runtime { workers: o.workers, stack: o.stack, handles: o.handles };
     let mut u = cg_unit::unit(&p,o.release,o.mode != PROGRAM);
     u.tune = o.tune;
     for i in 0usize..known.len() { cg_unit::push(&mut u.known,known[i]); }
     if o.mode == PROGRAM {
+        if o.cases.len() != 0 {
+            u.platform = o.platform;
+            u.world_given = o.world.len() != 0;
+            for i in 0usize..o.cases.len() { cg_unit::push(&mut u.cases,o.cases[i]); }
+            cg_suite::tables(&w,o.platform,&mut u.world);
+        }
         let done = cg_program::translate(&p,&mut u,&runtime,&mut out);
         if !done { refuse(&p,&u); }
         return done;
@@ -151,6 +183,18 @@ fn emit(p: &image::Image, o: &Options, known: &[u64], chosen: &[u64], out: &mut 
     true
 }
 
+// Whether the program is well formed. Prints what is wrong with it.
+fn well_formed(p: &image::Image) -> bool uses alloc,io {
+    let mut checks = val_types::start(&p);
+    val_items::validate(&p,&mut checks,val_items::PLAIN);
+    if val_diag::clean(&checks) { return true; }
+    let text = val_diag::render(&p,&checks);
+    eprint_bytes(&text);
+    if cg_text::contains(&text,b"error[E0901]") { eprint_bytes(b"note: this type in this position is not supported in 0.1\n"); }
+    if cg_text::contains(&text,b"error[E0910]") { eprint_bytes(b"note: this call structure is not supported in 0.1\n"); }
+    false
+}
+
 fn run() -> Option<u8> uses alloc,env,fs,io {
     let path = path_argument(1)?;
     let o = options()?;
@@ -158,10 +202,24 @@ fn run() -> Option<u8> uses alloc,env,fs,io {
     let s = image::schema()?;
     let ty = wire::named(&s,b"Program")?;
     let mut p = image::decode(&s,ty,&input)?;
+    // A package without an entry point has no program to emit.
+    if (o.mode != PROGRAM || image::get(&p,p.root,core_ids::PROGRAM_ENTRY) != 0) && !well_formed(&p) { return Some(1); }
+    let mut w = int_world::world();
+    if o.world.len() != 0 {
+        let answers = match std::file_snapshot::read(&o.world,16777216) { Ok(data) => data, Err(_) => { return None; }, };
+        let mut message: Vec<u8> = vec_new();
+        let fine = int_world::parse(&answers,&mut w,&mut message);
+        if !fine {
+            eprint_bytes(b"error: ");
+            eprint_bytes(&message);
+            eprint_bytes(b"\n");
+            return Some(1);
+        }
+    }
     let known = cg_known::recognize(&mut p,&s);
     let chosen = modules(&mut p,&o.modules)?;
     let mut out: Vec<u8> = vec_new();
-    let done = emit(&p,&o,&known,&chosen,&mut out);
+    let done = emit(&p,&o,&w,&known,&chosen,&mut out);
     if !done { return Some(1); }
     print_bytes(&out);
     Some(0)

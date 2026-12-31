@@ -12,8 +12,9 @@
 //   (...                 a line that starts with ( or a space adds to the program
 //   each X a b c         repeat the case with {X} replaced by a, then b, then c
 //   with X TEXT          replace {X} by the rest of the line
-//   | CODE TEXT | NEW    repeat the case for each such line with {ROW} replaced
-//                        by NEW and the line `expect partial CODE TEXT` added
+//   | MODE CODE TEXT | NEW
+//                        repeat the case for each such line with {ROW} replaced
+//                        by NEW and the line `expect MODE CODE TEXT` added
 //   - OLD                OLD must occur once in the program and is replaced by
 //   + NEW                the following + lines, or removed
 //   at PLACE             the lines after `;[PLACE` and before `;]PLACE` are
@@ -27,7 +28,10 @@
 //   count MODE N [TEXT]      there are exactly N diagnostics [containing TEXT]
 //   every MODE CODE TEXT     all diagnostics have this code and contain TEXT
 //   print TEXT           the listing contains TEXT
-//   line TEXT            a line of the listing is TEXT, apart from its indent
+//   statement TEXT       a line of the listing is TEXT, apart from its indent, and
+//                        some statement printed by itself is TEXT
+//   row A ~ B ~ C        a line starts with A and contains B and C
+//   names                the listing contains the name of every function
 //   omits TEXT           the listing does not contain TEXT
 //   summaries            each If, Switch and While prints on one line in a message
 //   kinds N +WORD -WORD  type N has or lacks copy, drop, linear or handle
@@ -183,6 +187,53 @@ fn has_line(listing: &[u8], text: &[u8]) -> bool {
         while at < end && listing[at] == 32 { at += 1; }
         if equal(&listing[at..end],&text) { return true; }
         at = end+1;
+    }
+    false
+}
+
+// Whether a line starts with the first part of a text and contains the others.
+fn has_row(listing: &[u8], text: &[u8]) -> bool {
+    let mut at = 0usize;
+    while at < listing.len() {
+        let end = line_end(&listing,at);
+        while at < end && listing[at] == 32 { at += 1; }
+        let mut part = 0usize;
+        let mut good = true;
+        while part < text.len() {
+            let bar = seek(&text,part,b" ~ ");
+            let to = if bar == NONE { text.len() } else { bar };
+            if part == 0 && !starts(&listing,at,&text[0usize..to]) { good = false; }
+            if !holds(&listing[at..end],&text[part..to]) { good = false; }
+            part = to+3;
+        }
+        if good { return true; }
+        at = end+1;
+    }
+    false
+}
+
+fn names(p: &Image, listing: &[u8]) -> bool uses alloc {
+    let fns = get(&p,p.root,core_ids::PROGRAM_FNS);
+    for i in 0usize..len(&p,fns) {
+        let mut name: Vec<u8> = vec_new();
+        core_types::put_name(&p,get(&p,item(&p,fns,i),core_ids::FUNC_NAME),&mut name);
+        if !holds(&listing,&name) { return false; }
+    }
+    true
+}
+
+// Whether some statement printed by itself is this text.
+fn alone(p: &Image, text: &[u8]) -> bool uses alloc {
+    let fns = get(&p,p.root,core_ids::PROGRAM_FNS);
+    for i in 0usize..len(&p,fns) {
+        let f = item(&p,fns,i);
+        let body = get(&p,f,core_ids::FUNC_BODY);
+        if body == 0 { continue; }
+        for j in 0usize..len(&p,body-1) {
+            let mut row: Vec<u8> = vec_new();
+            val_print::put_stmt(&p,get(&p,f,core_ids::FUNC_LOCALS),item(&p,body-1,j),&mut row);
+            if equal(&row,&text) { return true; }
+        }
     }
     false
 }
@@ -358,6 +409,14 @@ fn assembled(text: &[u8]) -> Option<Vec<u8>> uses alloc {
     Some(out)
 }
 
+// bytes::equal states an invariant over all earlier bytes, and a build from
+// the seed checks it in every step. This is for the texts of large programs.
+fn same(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() { return false; }
+    for i in 0usize..a.len() { if a[i] != b[i] { return false; } }
+    true
+}
+
 // One case after its {X} are replaced, and its base program.
 fn one(s: &wire::Layout, ty: wire::Type, base: &[u8], c: &[u8], tally: &mut Tally) -> Option<()> uses alloc, io {
     tally.cases += 1;
@@ -368,14 +427,19 @@ fn one(s: &wire::Layout, ty: wire::Type, base: &[u8], c: &[u8], tally: &mut Tall
     let json = change(&core,&c,0,true,&mut tally,64)?;
     let mut p = image::decode(&s,ty,&json)?;
     let back = image::encode(&s,ty,&p,p.root)?;
-    if !equal(&back,&json) { report(&mut tally,&title,b"the JSON does not survive a round trip",b""); }
+    if !same(&back,&json) { report(&mut tally,&title,b"the JSON does not survive a round trip",b""); }
     let mut listing: Vec<u8> = vec_new();
     let mut at = 0usize;
     while at < c.len() {
         let end = line_end(&c,at);
         let line = cut(&c,at,end);
-        let shows = starts(&line,0,b"print ") || starts(&line,0,b"line ") || starts(&line,0,b"omits ") || equal(&line,b"summaries");
-        if shows && listing.len() == 0 { let printed = val_print::print_program(&p); put(&mut listing,&printed); }
+        let shows = starts(&line,0,b"print ") || starts(&line,0,b"statement ") || starts(&line,0,b"row ") || starts(&line,0,b"omits ")
+            || equal(&line,b"summaries") || equal(&line,b"names");
+        if shows && listing.len() == 0 {
+            let printed = val_print::print_program(&p);
+            put(&mut listing,&printed);
+            if holds(&listing,b"\x00") { report(&mut tally,&title,b"a NUL byte in the listing",b""); }
+        }
         let text_at = rest(&line,1);
         if starts(&line,0,b"expect ") || starts(&line,0,b"nth ") || starts(&line,0,b"count ") || starts(&line,0,b"every ") {
             tally.checks += 1;
@@ -384,8 +448,10 @@ fn one(s: &wire::Layout, ty: wire::Type, base: &[u8], c: &[u8], tally: &mut Tall
         } else if shows {
             tally.checks += 1;
             let good = if starts(&line,0,b"print ") { holds(&listing,&line[text_at..line.len()]) }
-                else if starts(&line,0,b"line ") { has_line(&listing,&line[text_at..line.len()]) }
+                else if starts(&line,0,b"statement ") { has_line(&listing,&line[text_at..line.len()]) && alone(&p,&line[text_at..line.len()]) }
+                else if starts(&line,0,b"row ") { has_row(&listing,&line[text_at..line.len()]) }
                 else if starts(&line,0,b"omits ") { !holds(&listing,&line[text_at..line.len()]) }
+                else if equal(&line,b"names") { names(&p,&listing) }
                 else { summaries(&p,&listing) };
             if !good { report(&mut tally,&title,&line,&listing); }
         } else if starts(&line,0,b"kinds ") {
@@ -426,8 +492,9 @@ fn rows(s: &wire::Layout, ty: wire::Type, base: &[u8], c: &[u8], tally: &mut Tal
             assert bar != NONE;
             let program = replace_all(&base,b"{ROW}",&line[bar+3..line.len()]);
             let mut one: Vec<u8> = vec_new();
-            put(&mut one,&common);
-            put(&mut one,b"expect partial ");
+            let mine = replace_all(&common,b"{ROW}",&line[bar+3..line.len()]);
+            put(&mut one,&mine);
+            put(&mut one,b"expect ");
             put(&mut one,&line[2usize..bar]);
             run_case(&s,ty,&program,&one,&mut tally);
         }

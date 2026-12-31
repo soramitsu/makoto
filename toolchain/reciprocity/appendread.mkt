@@ -1,0 +1,153 @@
+// Project the complete outer control flow of joint::append. The source
+// reader for the marker scan supplies BfJoint. The finite for range is
+// expanded here, keeping the loop body as a higher-order argument.
+mod prooflex;
+use prooflex::Scan;
+use prooflex::matches;
+use prooflex::token;
+use prooflex::skip;
+
+fn locate(s: &[u8]) -> Option<usize> {
+    let mut p = Scan { at: 0 };
+    let mut depth = 0usize;
+    let mut site = 0usize;
+    while p.at < s.len() {
+        skip(&s,&mut p);
+        if p.at == s.len() { break; }
+        if depth == 0 && matches(&s,&mut p,b"pub fn append") {
+            if site != 0 { return None; }
+            site = p.at;
+        } else {
+            let i = token(&s,&mut p)?;
+            if s[i] == 123 { depth += 1; }
+            if s[i] == 125 {
+                if depth == 0 { return None; }
+                depth -= 1;
+            }
+        }
+    }
+    if site == 0 || depth != 0 { return None; }
+    Some(site)
+}
+fn pick(s: &[u8], p: &mut Scan, a: &[u8], b: &[u8]) -> Option<bool> {
+    if matches(&s,&mut p,&a) { return Some(true); }
+    if matches(&s,&mut p,&b) { return Some(false); }
+    None
+}
+
+struct Start { full: bool, cursor: bool, used: bool, globals: bool, checks: bool }
+fn initial(s: &[u8], p: &mut Scan) -> Option<Start> {
+    if !matches(&s,&mut p,b"(g:&mut Graph,l:&mut Levels)->Option<usize> uses alloc,io{")
+        || !matches(&s,&mut p,b"let mut buf:Vec<u8>=vec_new();let mut stops=[0usize;3];let mut n=0usize;")
+        || !matches(&s,&mut p,b"while true{match read_byte(){Some(c)=>{")
+        || !matches(&s,&mut p,b"if buf.len()>=33554432||!vec_try_reserve(&mut buf,1){return None;}")
+        || !matches(&s,&mut p,b"if c==0{if n>=2{return None;}stops[n]=buf.len();n+=1;}")
+        || !matches(&s,&mut p,b"vec_push(&mut buf,c);},None=>{break;},}}if n!=2{return None;}stops[2]=") {
+        return None;
+    }
+    let full = pick(&s,&mut p,b"buf.len()",b"0")?;
+    if !matches(&s,&mut p,b";let mut p=Reader{cursor:") { return None; }
+    let cursor = pick(&s,&mut p,b"0",b"1")?;
+    if !matches(&s,&mut p,b",names:vec_new(),used:") { return None; }
+    let used = pick(&s,&mut p,b"0",b"1")?;
+    if !matches(&s,&mut p,b",globals:") { return None; }
+    let globals = pick(&s,&mut p,b"0",b"1")?;
+    if !matches(&s,&mut p,b",checks:") { return None; }
+    let checks = pick(&s,&mut p,b"0",b"1")?;
+    if !matches(&s,&mut p,b",offset:0,limit:0,sorts:[0usize;4]};")
+        || !matches(&s,&mut p,b"for k in 1usize..4{let s=universe::successor(&mut l,p.sorts[k-1])?;p.sorts[k]=s;}") {
+        return None;
+    }
+    Some(Start { full: full, cursor: cursor, used: used, globals: globals, checks: checks })
+}
+
+struct Loops { first: bool, last: bool, eq: bool, third: bool, next: bool, positive: bool }
+fn loops(s: &[u8], p: &mut Scan) -> Option<Loops> {
+    if !matches(&s,&mut p,b"for k in") { return None; }
+    let first = pick(&s,&mut p,b"0usize",b"1usize")?;
+    if !matches(&s,&mut p,b"..") { return None; }
+    let last = pick(&s,&mut p,b"3",b"2")?;
+    if !matches(&s,&mut p,b"{let stop=stops[k];while true{skip(&buf[0..stop],&mut p);if p.cursor") { return None; }
+    let eq = pick(&s,&mut p,b"==",b"!=")?;
+    if !matches(&s,&mut p,b"stop{break;}if declaration(&buf[0..stop],&mut p,&mut g,k==") { return None; }
+    let third = pick(&s,&mut p,b"2",b"1")?;
+    if !matches(&s,&mut p,b")==None{if k==2{eprint_bytes(b\"Missing or invalid required conclusion \");}")
+        || !matches(&s,&mut p,b"else{eprint_bytes(b\"Invalid source declaration \");}")
+        || !matches(&s,&mut p,b"eprint_bytes(&buf[p.offset..p.limit]);eprint_bytes(b\"\\n\");return None;}}p.cursor+=") {
+        return None;
+    }
+    let next = pick(&s,&mut p,b"1",b"0")?;
+    if !matches(&s,&mut p,b";}if p.checks") { return None; }
+    let positive = pick(&s,&mut p,b"==",b"!=")?;
+    if !matches(&s,&mut p,b"0{return None;}Some(p.checks)}") { return None; }
+    Some(Loops { first: first, last: last, eq: eq, third: third, next: next, positive: positive })
+}
+fn number(zero: bool) uses io {
+    if zero { print_str("BiZ"); } else { print_str("(BiS BiZ)"); }
+}
+fn emit(a: &Start, b: &Loops) uses io {
+    print_str("(type JaState (-> BiI JwMem BiI JwMem BiI PlTable BiI MsState BiI Prop))\n");
+    print_str("(type JaBody (-> MjSlot BiI JaState JaState))\n");
+    print_str("(def JaCursor BiI "); number(a.cursor); print_str(")\n");
+    print_str("(def JaUsed BiI "); number(a.used); print_str(")\n");
+    print_str("(def JaGlobals BiI "); number(a.globals); print_str(")\n");
+    print_str("(def JaChecks BiI "); number(a.checks); print_str(")\n");
+    print_str("(def JaMode (-> MjSlot Prop) (fn k MjSlot ");
+    if b.third { print_str("(k False False MdTrue)"); } else { print_str("(k False MdTrue False)"); }
+    print_str("))\n(def JaBreak (-> BiI BiI Prop) ");
+    if b.eq { print_str("BiEq"); } else { print_str("BiNe"); }
+    print_str(")\n(def JaAdvance (-> BiI BiI) (fn i BiI ");
+    if b.next { print_str("(BiS i)"); } else { print_str("i"); }
+    print_str("))\n(def JaExit (-> BiI Prop) (fn n BiI (");
+    if b.positive { print_str("BiNe"); } else { print_str("BiEq"); }
+    print_str(" n BiZ)))\n");
+    print_str("(def JaFor (-> BiI BiI BiI JaBody JaState JaState)\n");
+    print_str("  (fn l BiI r BiI len BiI body JaBody done JaState\n    ");
+    if b.first { print_str("(body MjLibrary l "); }
+    print_str("(body MjProof r ");
+    if b.last {
+        print_str("(body MjRequest ");
+        if a.full { print_str("len"); } else { print_str("BiZ"); }
+        print_str(" done)");
+    } else { print_str("done"); }
+    if b.first { print_str(")"); }
+    print_str(")))\n");
+}
+fn read(s: &[u8]) -> Option<()> uses io {
+    let start = locate(&s)?;
+    let mut p = Scan { at: start };
+    let a = initial(&s,&mut p)?;
+    let b = loops(&s,&mut p)?;
+    emit(&a,&b);
+    Some(())
+}
+fn main() -> u8 uses io, alloc {
+    let mut s: Vec<u8> = vec_new();
+    while true {
+        match read_byte() {
+            None => { break; },
+            Some(c) => {
+                if s.len() == 1048576 || !vec_try_reserve(&mut s,1) { return 1; }
+                vec_push(&mut s,c);
+            },
+        }
+    }
+    match read(&s) {
+        None => { 1 },
+        Some(_) => { 0 },
+    }
+}
+
+#[test]
+fn unique_append() uses io {
+    assert locate(b"pub fn append(){} pub fn append(){}") == None;
+    assert locate(b"pub fn append(){") == None;
+    assert locate(b"fn other(){pub fn append(){}}") == None;
+    assert locate(b"// pub fn append() {}\npub fn append(){}") != None;
+    assert read(b"pub fn append(){Some(0)}") == None;
+}
+#[test]
+fn unknown_range() {
+    let mut p = Scan { at: 0 };
+    assert loops(b"for k in 0usize..4{",&mut p)==None;
+}

@@ -50,6 +50,9 @@ The noisy product grid accounted for 411 of the 633 saved instructions.
 
 [Stride](#reusing-a-repeated-step) saved 367 instructions relative to Mix on a
 held-out set of twenty synthetic puzzles enriched for additive sequences.
+On 56 new synthetic puzzles, [Scout](#choosing-a-graph-before-generating-programs)
+matched the shorter of Orbit and Finish on every puzzle. All 14 instructions
+saved over Orbit came from one puzzle.
 
 ## Reproduce
 
@@ -1788,6 +1791,185 @@ Each `probe` record in Finish gives the example number, one-based
 probe, raw cost, bounded rewrite cost and polished cost. A failed
 construction receives 4,097. No audit flag accepts scored IDs.
 All results here are synthetic.
+
+## Learning which programs to rewrite
+
+In a new [private synthetic batch](validation/refine.mkt), changing
+the edges of the graph saved 709 instructions. Predicting which
+second program to rewrite changed four choices and saved zero.
+These comparisons use all 48 puzzles, including the twelve that
+used Scatter in every arm. The solver, comparisons and input digest
+were fixed before inspecting the puzzles.
+
+The six sizes are 40, 56, 76, 84, 100 and 116 targets. Each occurs
+once in each of eight families, with varying initial banks and
+limits. The families use separated runs, wrapped progressions,
+additive cubes with holes, scaled copies with noise, quadratic
+pairs, mixed products and pairs, products alone and unstructured
+values. The final two serve as controls. The 3,776 distinct targets
+are separate from the previous ordering and competing-gap batches.
+
+**Rewrite selection.** On eligible puzzles, each of the first five
+arms runs the same eight settings through a bounded rewrite. Finish
+applies the final rewrite to all. Once refines just the shortest,
+breaking ties by setting. Two, Draw and Predict make one more choice.
+Two takes the next shortest. Draw samples another setting with a
+fixed seed derived from the ID. [Predict](src/finalists.mkt) uses
+Makoto Learn on the savings of settings already selected, including
+the first selection on the current puzzle. It subtracts the nearest
+observed saving, capped at six, from each remaining length. Its
+features are bounded length, first rewrite saving, multiplication
+and division counts, number of components and setting parity. The
+scales are 500, 16, 160, 60, 64 and 3. Graphs exceeding the respective
+1,024 and 2,048 node limits retain their previous program.
+
+**Multiplicative edges.** [Orbit](src/forest.mkt) supplements up
+to 32 differences with up to 24 frequent reduced ratios. A ratio
+must occur at least three times and have numerator at most 64.
+At most four operands stay pinned. A nonintegral step divides
+exactly before multiplying, including when reversing the direction.
+It costs two instructions per hop. Integer ratios and differences
+cost one. Edges cost at most four. Orbit rewrites all eight
+candidates and Orbit-Two takes the two shortest.
+
+| Arm | Final rewrites on forests | Instructions | Wall seconds |
+|---|---:|---:|---:|
+| Finish | 288 | 16,249 | 30.33 |
+| Once | 36 | 16,292 | 15.54 |
+| Two | 72 | 16,277 | 18.08 |
+| Draw | 72 | 16,280 | 14.97 |
+| Predict | 72 | 16,277 | 16.04 |
+| Orbit | 288 | 15,540 | 14.15 |
+| Orbit-Two | 72 | 15,546 | 15.17 |
+
+These are single sequential timings on a shared host with a
+900-second ceiling per arm. The arms differ in work. Orbit beat
+Finish on the six scaled-copy puzzles and tied on 42. Those six
+used **integer** multipliers. Orbit-Two lost six instructions on
+three puzzles combined. Predict tied Two on all 48. The separate
+[trace checker](validation/trace.mkt) checks 2,352 probe and row
+records, including agreement of selected costs with the full runs.
+It can only check feasibility of the second prediction because the
+trace omits operation counts. A separate rebuild reproduced the full
+Predict and Orbit logs and program files byte for byte.
+
+### Fractional ratios and near misses
+
+A [second generator](validation/fraction.mkt) tested the unchanged
+solver on 24 puzzles with 1,248 distinct targets. Each family has
+six rates, 3/2, 5/4, 11/7, 17/5, 43/29 and 64/63. The families
+contain exact scaled pairs, geometric chains of length four,
+pairs with one perturbed image and pairs with both images perturbed.
+The last family has no reduced ratio with numerator at most 64.
+It tests whether near matches introduce spurious edges.
+
+| Arm | Instructions | Wall seconds |
+|---|---:|---:|
+| Finish | 6,968 | 1.83 |
+| Orbit | 6,156 | 1.43 |
+| Orbit-Two | 6,159 | 1.17 |
+
+Orbit won 14, tied six and lost four to Finish. All six controls
+tied. All four losses occurred on geometric chains. The two-choice
+variant tied Orbit except for a three-instruction regression on
+puzzle 20. **After seeing the results**, using the existing
+[two-file selector](validation/choose.mkt) to take the shorter
+verified program from Finish and Orbit gave 6,099. It pays for
+both searches. These 24 examples supplied the training data for
+the [limited second search](#which-puzzles-merit-a-second-search).
+
+### Reproducing the two batches
+
+Run `sh examples/learn-prizes/check.sh elf-calculator` from the
+repository root with the self-hosted compiler. The extended run
+generates both inputs, runs each arm, checks the traces and rejects
+a changed trace and truncated outputs. Inspect `refine-summary.txt`
+and `fraction-rows.tsv` (Finish, Orbit, Orbit-Two in ID order).
+For one file use `--example-orbit INPUT OUTPUT` followed by
+`--check-example INPUT OUTPUT`. The prior edition also replayed
+all seven and three program files and the extra selected file.
+Neither batch uses official puzzles or establishes eligibility.
+
+## Which puzzles merit a second search?
+
+The [next batch](validation/quarter.mkt) contained 64 puzzles with
+4,320 distinct targets across eight families. We fixed the input
+digest, solver, rankings and comparisons before inspecting the puzzles.
+All strategies shared one Orbit run on all 64. Each picked **16**
+puzzles before seeing any Finish results on this batch, then ran
+Finish on those 16. We kept the shorter verified program, preferring
+Orbit on ties.
+
+The [selector](validation/budget.mkt) used Makoto Learn to predict
+the saving from Finish, with losses recorded as zero. Its nearest
+neighbor came from the 24 fractional puzzles. Features measured
+ratio frequencies, chain density, denominator, program length and
+division count per target, target count and maximum digit count.
+Chains ranked by the percentage of targets with both a predecessor
+and a successor under the most frequent noninteger ratio. Only
+reduced ratios with numerator at most 64 and at least three pairs
+qualified. Learn broke ties by Chains. All final ties favored lower IDs.
+
+| Ranking | Puzzles improved | Total instructions | Seconds for 16 Finish searches |
+|---|---:|---:|---:|
+| Learn | 2 | 24,155 | 1.48 |
+| Chains | 2 | 24,155 | 1.51 |
+| Longest Orbit program | 0 | 24,258 | 6.46 |
+| Shuffle, seed 914173 | 3 | 24,086 | 2.50 |
+
+Orbit alone used 24,258 instructions in 6.33 seconds. These single
+timings on a shared host show that matching search counts left
+substantial differences in elapsed time. Learn and Chains selected
+exactly the same 16 puzzles. One random draw beat both.
+
+Running Finish on **all** 64 took 10.42 seconds and 26,751
+instructions. Taking the shorter result on each puzzle after both
+full searches gave 23,863. All eight wins over Orbit came from a
+single family where four additive offsets compete with a ratio
+linking two centers. The ratio can displace useful offsets from the
+four reserved registers.
+
+## Choosing a graph before generating programs
+
+[Scout](src/forest.mkt) uses that observation to choose between the
+additive and mixed forests. It sums ten minus the cost of each edge
+and takes the larger estimate, favoring the mixed forest on ties.
+It can spend extra time building graphs but runs just one sweep of
+up to eight probes on the chosen forest. If neither graph qualifies,
+it uses Scatter.
+
+The 64 puzzles above are now development data. Scout matched the
+two-search total of 23,863 there. On the earlier fractional puzzles
+it matched Orbit at 6,156, missing the 6,099 available from running
+both searches. The graph estimate can miss real program savings.
+
+We froze Scout and the comparisons before inspecting the [next 56
+puzzles](validation/contest.mkt) or their generator. They contain
+3,624 distinct targets. Six families combine offsets, integer scales
+and fractional ratios. The remaining 14 puzzles include seven with
+translations alone and seven with no repeated difference.
+
+| Solver | Instructions | Wall seconds |
+|---|---:|---:|
+| Orbit | 16,772 | 5.39 |
+| Finish | 19,253 | 5.52 |
+| Scout | 16,758 | 5.17 |
+
+Scout's output matched the file obtained by choosing the shorter
+verified program from both full runs, byte for byte. It tied Orbit
+on 55 puzzles. Only `example_0006`, with quadratic roots and
+perturbed translated values, improved from 339 to 325. A single
+win and one timing per solver give little evidence of a general
+advantage. The previous solver also replayed all three files.
+
+The extended `sh examples/learn-prizes/check.sh elf-calculator` run
+uses `quarter-*` for the selection experiment and `contest-*` for
+the new Scout comparison. For a local example file, run
+`--example-scout INPUT OUTPUT` then `--check-example INPUT OUTPUT`.
+Use `--audit-scout` for a trace. The corresponding modes for
+authorized practice and scored files are `--practice-scout` and
+`--solve-scout`. Both experiments used private synthetic puzzles.
+No leaderboard score or prize eligibility follows from these totals.
 
 ## How it works
 

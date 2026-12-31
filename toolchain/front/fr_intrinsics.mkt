@@ -1,0 +1,827 @@
+// The contracts of the built-in operations of 0.2 (kotowari/03, 6.2) and
+// their records at the end of a program.
+//
+// The contracts are written in std/intrinsics.spec.mkt. That text is part of
+// the trusted base: the program that uses this module must carry it and must
+// never take it from a package. The clauses are read in a small closed
+// language in which no function of a package can occur.
+use diag::Span;
+use fr_body::Body;
+use fr_core::at;
+use fr_core::size;
+use fr_state::Env;
+use fr_state::core_list;
+use fr_state::fail;
+use fr_state::h;
+use fr_state::say;
+use fr_state::say_text;
+use fr_state::ty0;
+use fr_state::ty1;
+use fr_state::word;
+use syn_ast::Ast;
+use syn_parse::Parser;
+
+fn node(e: &Env, n: usize, field: usize) -> usize { syn_ast::get(&e.tree, n, field) }
+fn child(e: &Env, list: usize, i: usize) -> usize { syn_ast::item(&e.tree, list, i) }
+fn count(e: &Env, list: usize) -> usize { syn_ast::len(&e.tree, list) }
+fn kind(e: &Env, n: usize) -> usize { syn_ast::kind(&e.tree, n) }
+fn name(e: &Env, ident: usize) -> usize { syn_ast::name(&e.tree, ident) }
+
+// ---- Declarations ----------------------------------------------------------
+
+const CRYPTO: usize = 8;
+// The operations whose result is a function of the input, and the names of
+// these functions.
+fn crypto_op(k: usize) -> u64 {
+    if k == 0 { return core_ids::HOSTOP_X25519PUBLIC; }
+    if k == 1 { return core_ids::HOSTOP_X25519SHARED; }
+    if k == 2 { return core_ids::HOSTOP_MLKEM768PUBLIC; }
+    if k == 3 { return core_ids::HOSTOP_MLKEM768DECAP; }
+    if k == 4 { return core_ids::HOSTOP_CHACHASEAL; }
+    if k == 5 { return core_ids::HOSTOP_CHACHAOPEN; }
+    if k == 6 { return core_ids::HOSTOP_ARGON2ID; }
+    core_ids::HOSTOP_BLSSIGN
+}
+// The row of an operation plus one, or 0.
+fn crypto_row(op: u64) -> usize {
+    let mut k = 0usize;
+    while k < CRYPTO { if crypto_op(k) == op { return k + 1; } k += 1; }
+    0
+}
+fn symbol_name(k: usize, out: &mut Vec<u8>) uses alloc {
+    core_types::put_word(b"x25519_public_of x25519_shared_of mlkem768_public_of mlkem768_decap_of chacha_seal_of chacha_open_of argon2id_of bls_sign_of", k as u64, &mut out);
+}
+fn is_word(e: &Env, id: usize, k: usize) -> bool uses alloc {
+    let mut out: Vec<u8> = vec_new();
+    symbol_name(k, &mut out);
+    syn_ast::text_is(&e.tree, id, &out)
+}
+
+fn is_width(e: &Env, t: usize, width: usize) -> bool { kind(&e, t) == syn_ast::TY_INT && node(&e, t, syn_ast::TY_INT_TYPE) == width }
+fn is_byte_seq(e: &Env, t: usize) -> bool { kind(&e, t) == syn_ast::TY_SEQ && is_width(&e, node(&e, t, syn_ast::TY_ELEMENT), syn_ast::U8) }
+
+// The letters of the parameters of a host operation: R `&[u8]`,
+// M `&mut [u8]`, W usize, D u32.
+fn letters(op: u64) -> Vec<u8> uses alloc {
+    let mut out: Vec<u8> = vec_new();
+    core_types::host_params(op, &mut out);
+    out
+}
+const SHARED: u8 = 82;
+const BUFFER: u8 = 77;
+const COUNT: u8 = 87;
+const SMALL: u8 = 68;
+
+// The row of the operation that a specification function stands for plus one,
+// or 0 when it is not exactly the expected declaration.
+fn symbol(e: &Env, n: usize) -> usize uses alloc {
+    let word_of = name(&e, node(&e, n, syn_ast::ITEM_NAME));
+    let mut k = 0usize;
+    while k < CRYPTO && !is_word(&e, word_of, k) { k += 1; }
+    if k == CRYPTO { return 0; }
+    if node(&e, n, syn_ast::FN_BODY) != 0 || node(&e, n, syn_ast::ITEM_GENERICS) != 0 || node(&e, n, syn_ast::FN_SELF) != 0 { return 0; }
+    if count(&e, node(&e, n, syn_ast::FN_CLAUSES)) != 0 || !is_byte_seq(&e, node(&e, n, syn_ast::FN_RET)) { return 0; }
+    let inputs = letters(crypto_op(k));
+    let params = node(&e, n, syn_ast::FN_PARAMS);
+    if inputs.len() == 0 || inputs[inputs.len() - 1] != BUFFER || count(&e, params) != inputs.len() - 1 { return 0; }
+    let mut i = 0usize;
+    while i < count(&e, params) {
+        let p = child(&e, params, i);
+        let t = node(&e, p, syn_ast::PARAM_TYPE);
+        let mut same = false;
+        if inputs[i] == SHARED { same = is_byte_seq(&e, t); }
+        if inputs[i] == COUNT { same = is_width(&e, t, syn_ast::USIZE); }
+        if inputs[i] == SMALL { same = is_width(&e, t, syn_ast::U32); }
+        if !same || node(&e, p, syn_ast::PARAM_GHOST) != 0 { return 0; }
+        i += 1;
+    }
+    k + 1
+}
+
+fn refuse(e: &mut Env) uses alloc { fail(&mut e, fr_codes::INTERNAL, diag::generated()); }
+// The declaration of an operation by the text id of its name, or 0.
+fn find(e: &Env, table: &[usize], word_of: usize) -> usize {
+    let mut i = 0usize;
+    while i < table.len() {
+        if name(&e, node(&e, table[i], syn_ast::ITEM_NAME)) == word_of { return table[i]; }
+        i += 1;
+    }
+    0
+}
+fn host_word(e: &mut Env, op: u64) -> usize uses alloc {
+    let mut out: Vec<u8> = vec_new();
+    core_types::host_name(op, &mut out);
+    fr_state::text(&mut e, &out)
+}
+
+fn take(tree: &mut Ast) -> Ast uses alloc { let all = mem_replace(&mut tree, syn_ast::ast()); all }
+
+// Read the declarations. The table has the functions in their order. None
+// after an error.
+pub fn declarations(e: &mut Env, text: &[u8]) -> Option<Vec<usize>> uses alloc {
+    let mut p = syn_parse::parser();
+    p.tree = take(&mut e.tree);
+    let nowhere = diag::generated();
+    let root = syn_parse::parse(&mut p, &text, nowhere.file, syn_ast::ROLE_SPEC);
+    e.tree = take(&mut p.tree);
+    if diag::error_count(&p.diags) != 0 {
+        say(&mut e, b"invalid embedded intrinsic declarations");
+        refuse(&mut e);
+        return None;
+    }
+    let mut table: Vec<usize> = vec_new();
+    let mut symbols = [false; 8];
+    let items = node(&e, root, syn_ast::FILE_ITEMS);
+    let mut i = 0usize;
+    while i < count(&e, items) {
+        let n = child(&e, items, i);
+        i += 1;
+        let k = kind(&e, n);
+        let plain = count(&e, node(&e, n, syn_ast::ITEM_ATTRS)) == 0 && node(&e, n, syn_ast::ITEM_PUB) != 0;
+        if k == syn_ast::SPEC_FN_ITEM {
+            let row = symbol(&e, n);
+            if row == 0 || !plain || symbols[row - 1] {
+                say(&mut e, b"unexpected intrinsic spec function declaration");
+                refuse(&mut e);
+                return None;
+            }
+            symbols[row - 1] = true;
+            continue;
+        }
+        if k != syn_ast::FN_ITEM {
+            say(&mut e, b"expected an intrinsic function declaration");
+            refuse(&mut e);
+            return None;
+        }
+        let word_of = name(&e, node(&e, n, syn_ast::ITEM_NAME));
+        if !plain || node(&e, n, syn_ast::FN_BODY) != 0 || node(&e, n, syn_ast::FN_PARTIAL) != 0 || node(&e, n, syn_ast::FN_SELF) != 0 {
+            say(&mut e, b"invalid intrinsic declaration: ");
+            say_text(&mut e, word_of);
+            refuse(&mut e);
+            return None;
+        }
+        if find(&e, &table, word_of) != 0 {
+            say(&mut e, b"duplicate embedded intrinsic declaration");
+            refuse(&mut e);
+            return None;
+        }
+        fr_state::cell(&mut table, n);
+    }
+    let mut row = 0usize;
+    while row < CRYPTO {
+        let word_of = host_word(&mut e, crypto_op(row));
+        if symbols[row] != (find(&e, &table, word_of) != 0) {
+            say_text(&mut e, word_of);
+            say(&mut e, b" and its symbol must be declared together");
+            refuse(&mut e);
+            return None;
+        }
+        row += 1;
+    }
+    Some(table)
+}
+
+// ---- Signatures ------------------------------------------------------------
+
+// The type parameter of a declaration and its value. `name` is a text id
+// plus one, or 0 for none.
+#[derive(Copy)]
+struct Given { name: usize, ty: u64 }
+
+// A written type without names of the package, or 0.
+fn value_type(e: &mut Env, t: usize, g: Given) -> u64 uses alloc {
+    let k = kind(&e, t);
+    if k == syn_ast::TY_BOOL { return ty0(&mut e, core_ids::TY_BOOL); }
+    if k == syn_ast::TY_UNIT { return ty0(&mut e, core_ids::TY_UNIT); }
+    if k == syn_ast::TY_INT {
+        let width = fr_sema::int_width(node(&e, t, syn_ast::TY_INT_TYPE));
+        return fr_sema::int_ty(&mut e, width);
+    }
+    if k == syn_ast::PATH {
+        if node(&e, t, syn_ast::PATH_PREFIX) == 0 && name(&e, node(&e, t, syn_ast::PATH_NAME)) + 1 == g.name { return g.ty; }
+        return 0;
+    }
+    if k == syn_ast::TY_OPTION {
+        let of = node(&e, t, syn_ast::TY_ELEMENT);
+        let inner = value_type(&mut e, of, g);
+        if inner == 0 { return 0; }
+        return ty1(&mut e, core_ids::TY_OPTION, inner);
+    }
+    if k == syn_ast::TY_INSTANCE {
+        let path = node(&e, t, syn_ast::TY_INSTANCE_PATH);
+        let args = node(&e, node(&e, t, syn_ast::TY_INSTANCE_ARGS), syn_ast::GENERIC_ARGS_LIST);
+        if node(&e, path, syn_ast::PATH_PREFIX) != 0 || count(&e, args) != 1 { return 0; }
+        let of = child(&e, args, 0);
+        if !syn_ast::is_type(kind(&e, of)) { return 0; }
+        let owner = fr_sema::owner_tag(&e, name(&e, node(&e, path, syn_ast::PATH_NAME)));
+        let inner = value_type(&mut e, of, g);
+        if inner == 0 || owner == 0 { return 0; }
+        return ty1(&mut e, owner, inner);
+    }
+    0
+}
+
+fn local_ty(e: &Env, rec: u64, l: u64) -> u64 { at(&e, fr_core::item(&e, at(&e, rec, core_ids::FUNC_LOCALS), l as usize), core_ids::LOCALDECL_TY) }
+fn param(e: &Env, rec: u64, i: usize) -> u64 { fr_core::item(&e, at(&e, rec, core_ids::FUNC_PARAMS), i) }
+
+// Whether the bounds of the type parameter are those of the operation.
+fn bounds_fit(e: &Env, bounds: usize, copied: bool) -> bool {
+    if !copied { return count(&e, bounds) == 0; }
+    if count(&e, bounds) != 1 { return false; }
+    let one = child(&e, bounds, 0);
+    if kind(&e, one) != syn_ast::TRAIT_REF || node(&e, one, syn_ast::TRAIT_REF_ARGS) != 0 { return false; }
+    let path = node(&e, one, syn_ast::TRAIT_REF_PATH);
+    node(&e, path, syn_ast::PATH_PREFIX) == 0 && syn_ast::text_is(&e.tree, name(&e, node(&e, path, syn_ast::PATH_NAME)), b"Copy")
+}
+
+// Whether the declaration has the head of the record `rec`, at the type
+// argument `arg` or 0.
+fn signature(e: &mut Env, d: usize, arg: u64, copied: bool, rec: u64) -> bool uses alloc {
+    let mut g = Given { name: 0, ty: arg };
+    let generics = node(&e, d, syn_ast::ITEM_GENERICS);
+    if (generics != 0) != (arg != 0) { return false; }
+    if generics != 0 {
+        let formals = node(&e, generics, syn_ast::GENERICS_PARAMS);
+        if count(&e, formals) != 1 { return false; }
+        let one = child(&e, formals, 0);
+        if kind(&e, one) != syn_ast::TYPE_PARAM || !bounds_fit(&e, node(&e, one, syn_ast::TYPE_PARAM_BOUNDS), copied) { return false; }
+        g = Given { name: name(&e, node(&e, one, syn_ast::TYPE_PARAM_NAME)) + 1, ty: arg };
+    }
+    let written = node(&e, d, syn_ast::FN_RET);
+    let ret = if written == 0 { ty0(&mut e, core_ids::TY_UNIT) } else { value_type(&mut e, written, g) };
+    let params = node(&e, d, syn_ast::FN_PARAMS);
+    if ret == 0 || ret != at(&e, rec, core_ids::FUNC_RET) || count(&e, params) != size(&e, at(&e, rec, core_ids::FUNC_PARAMS)) { return false; }
+    let mut i = 0usize;
+    while i < count(&e, params) {
+        let p = child(&e, params, i);
+        let formal = param(&e, rec, i);
+        i += 1;
+        let t = node(&e, p, syn_ast::PARAM_TYPE);
+        let k = kind(&e, t);
+        let mut mode = core_ids::PARAMMODE_VALUE;
+        let mut of = t;
+        if k == syn_ast::TY_REF || k == syn_ast::TY_SLICE {
+            of = node(&e, t, syn_ast::TY_ELEMENT);
+            mode = if node(&e, t, syn_ast::TY_MUTABLE) != 0 { core_ids::PARAMMODE_REFMUT } else { core_ids::PARAMMODE_REF };
+        }
+        let mut ty = value_type(&mut e, of, g);
+        if ty != 0 && k == syn_ast::TY_SLICE { ty = ty1(&mut e, core_ids::TY_SLICE, ty); }
+        if ty == 0 || node(&e, p, syn_ast::PARAM_GHOST) != 0 || mode != at(&e, formal, core_ids::PARAM_MODE) { return false; }
+        if ty != local_ty(&e, rec, at(&e, formal, core_ids::PARAM_LOCAL)) { return false; }
+    }
+    let clauses = node(&e, d, syn_ast::FN_CLAUSES);
+    let mut effects = 0u64;
+    i = 0;
+    while i < count(&e, clauses) {
+        let one = child(&e, clauses, i);
+        i += 1;
+        if kind(&e, one) != syn_ast::USES { continue; }
+        let names = node(&e, one, syn_ast::CLAUSE_LIST);
+        let mut j = 0usize;
+        while j < count(&e, names) {
+            let bit = fr_state::effect_bit(&e.tree, name(&e, child(&e, names, j))) as u64;
+            j += 1;
+            // An effect that is written twice differs from the record too.
+            if bit == 0 || (effects & bit) != 0 { return false; }
+            effects = effects | bit;
+        }
+    }
+    effects == core_types::effect_set(&e.img, at(&e, rec, core_ids::FUNC_EFFECTS))
+}
+
+// ---- Terms -----------------------------------------------------------------
+
+fn math(e: &mut Env) -> u64 uses alloc { ty0(&mut e, core_ids::TY_MATHINT) }
+fn boolean(e: &mut Env) -> u64 uses alloc { ty0(&mut e, core_ids::TY_BOOL) }
+fn wide(e: &mut Env) -> u64 uses alloc { fr_sema::int_ty(&mut e, core_ids::INTTY_I64) }
+fn byte_seq(e: &mut Env) -> u64 uses alloc {
+    let byte = fr_sema::int_ty(&mut e, core_ids::INTTY_U8);
+    ty1(&mut e, core_ids::TY_SEQ, byte)
+}
+fn number(e: &mut Env, digits: &[u8], ty: u64) -> u64 uses alloc {
+    let id = fr_state::text(&mut e, &digits);
+    fr_core::int_term(&mut e, id, ty, diag::generated())
+}
+fn int_of(e: &mut Env, digits: &[u8]) -> u64 uses alloc { let ty = math(&mut e); number(&mut e, &digits, ty) }
+fn zero(e: &mut Env) -> u64 uses alloc { int_of(&mut e, b"0") }
+fn local(e: &mut Env, rec: u64, l: u64) -> u64 uses alloc {
+    let ty = local_ty(&e, rec, l);
+    fr_core::term(&mut e, core_ids::SPECKIND_LOCAL, l, ty, diag::generated())
+}
+fn one_of(e: &mut Env, kind_of: u64, x: u64, ty: u64) -> u64 uses alloc { fr_core::term(&mut e, kind_of, x, ty, diag::generated()) }
+fn lift(e: &mut Env, x: u64) -> u64 uses alloc { let ty = math(&mut e); one_of(&mut e, core_ids::SPECKIND_LIFT, x, ty) }
+fn view(e: &mut Env, x: u64) -> u64 uses alloc { let ty = byte_seq(&mut e); one_of(&mut e, core_ids::SPECKIND_VIEW, x, ty) }
+fn length(e: &mut Env, x: u64) -> u64 uses alloc { let ty = math(&mut e); one_of(&mut e, core_ids::SPECKIND_SEQLEN, x, ty) }
+fn outcome(e: &mut Env) -> u64 uses alloc { let ty = wide(&mut e); one_of(&mut e, core_ids::SPECKIND_RESULT, 0, ty) }
+fn math_op(e: &mut Env, op: u64, a: u64, b: u64) -> u64 uses alloc { let ty = math(&mut e); fr_core::binary(&mut e, op, a, b, ty, diag::generated()) }
+fn claim(e: &mut Env, op: u64, a: u64, b: u64) -> u64 uses alloc { let ty = boolean(&mut e); fr_core::binary(&mut e, op, a, b, ty, diag::generated()) }
+fn both(e: &mut Env, a: u64, b: u64) -> u64 uses alloc { claim(&mut e, core_ids::SPECBINOP_AND, a, b) }
+fn at_most(e: &mut Env, a: u64, b: u64) -> u64 uses alloc { claim(&mut e, core_ids::SPECBINOP_LE, a, b) }
+fn equal(e: &mut Env, a: u64, b: u64) -> u64 uses alloc { claim(&mut e, core_ids::SPECBINOP_EQ, a, b) }
+fn part(e: &mut Env, s: u64, lo: u64, hi: u64) -> u64 uses alloc {
+    let ty = byte_seq(&mut e);
+    fr_core::term3(&mut e, core_ids::SPECKIND_SEQSUBRANGE, s, lo, hi, ty, diag::generated())
+}
+
+fn allowed(k: u64) -> bool {
+    if k <= core_ids::SPECKIND_BOUND || k == core_ids::SPECKIND_RESULT || k == core_ids::SPECKIND_UNIT { return true; }
+    if k == core_ids::SPECKIND_INT || k == core_ids::SPECKIND_BOOL || k == core_ids::SPECKIND_SEQEMPTY || k == core_ids::SPECKIND_MATCH { return true; }
+    if k == core_ids::SPECKIND_OLD || k == core_ids::SPECKIND_VIEW || k == core_ids::SPECKIND_LIFT || k == core_ids::SPECKIND_NOT { return true; }
+    if k == core_ids::SPECKIND_NEG || k == core_ids::SPECKIND_CAPACITY || k == core_ids::SPECKIND_SEQLEN || k == core_ids::SPECKIND_BINARY { return true; }
+    if k == core_ids::SPECKIND_SEQPUSH || k == core_ids::SPECKIND_SEQCONCAT || k == core_ids::SPECKIND_SEQINDEX { return true; }
+    k == core_ids::SPECKIND_SEQUPDATE || k == core_ids::SPECKIND_SEQSUBRANGE
+}
+// Whether a match takes an option apart into a bound value and nothing.
+fn option_match(e: &Env, t: u64) -> bool {
+    let body = fr_core::term_body(&e, t);
+    let scrutinee = at(&e, body, core_ids::SPECMATCH_0);
+    if fr_state::tag(&e, fr_core::term_ty(&e, scrutinee)) != core_ids::TY_OPTION { return false; }
+    let arms = at(&e, body, core_ids::SPECMATCH_1);
+    let mut i = 0usize;
+    while i < size(&e, arms) {
+        let pattern = at(&e, fr_core::item(&e, arms, i), core_ids::SPECARM_PATTERN);
+        i += 1;
+        let k = fr_core::variant(&e, pattern);
+        if k == core_ids::SPECPATTERN_NONE { continue; }
+        if k != core_ids::SPECPATTERN_SOME { return false; }
+        let binder = fr_core::content(&e, pattern);
+        if binder == 0 || at(&e, binder - 1, core_ids::BINDER_RANGE) != 0 { return false; }
+    }
+    true
+}
+// Whether a clause stays in the closed language. Its positions in the
+// embedded text are erased.
+fn normalize(e: &mut Env, t: u64) -> bool uses alloc {
+    let mut nodes: Vec<u64> = vec_new();
+    core_types::spec_nodes(&e.img, t, &mut nodes);
+    let mut i = 0usize;
+    while i < nodes.len() {
+        let n = nodes[i];
+        i += 1;
+        let k = fr_core::term_kind(&e, n);
+        if !allowed(k) { return false; }
+        if k == core_ids::SPECKIND_MATCH && !option_match(&e, n) { return false; }
+        let nowhere = fr_state::core_span(&mut e, diag::generated());
+        image::set(&mut e.img, n, core_ids::SPEC_SPAN, nowhere);
+    }
+    true
+}
+
+// What `writes buf[a..b]` promises (H3). A valid window keeps the length and
+// the bytes outside, also after a short read. An invalid one keeps the whole
+// buffer and the operation fails.
+fn window(e: &mut Env, rec: u64, buf: u64, a: u64, b: u64) -> u64 uses alloc {
+    let own = local(&mut e, rec, buf);
+    let ty = local_ty(&e, rec, buf);
+    let out = view(&mut e, own);
+    let entry = one_of(&mut e, core_ids::SPECKIND_OLD, own, ty);
+    let before = view(&mut e, entry);
+    let nothing = zero(&mut e);
+    let len_out = length(&mut e, out);
+    let len_before = length(&mut e, before);
+    let low = at_most(&mut e, nothing, a);
+    let order = at_most(&mut e, a, b);
+    let inside = both(&mut e, low, order);
+    let high = at_most(&mut e, b, len_before);
+    let valid = both(&mut e, inside, high);
+    let same_length = equal(&mut e, len_out, len_before);
+    let head_out = part(&mut e, out, nothing, a);
+    let head_before = part(&mut e, before, nothing, a);
+    let prefix = equal(&mut e, head_out, head_before);
+    let tail_out = part(&mut e, out, b, len_out);
+    let tail_before = part(&mut e, before, b, len_before);
+    let suffix = equal(&mut e, tail_out, tail_before);
+    let kept = both(&mut e, same_length, prefix);
+    let good = both(&mut e, kept, suffix);
+    let status = outcome(&mut e);
+    let lifted = lift(&mut e, status);
+    let failed = claim(&mut e, core_ids::SPECBINOP_LT, lifted, nothing);
+    let untouched = equal(&mut e, out, before);
+    let bad = both(&mut e, untouched, failed);
+    let truth = boolean(&mut e);
+    fr_core::term3(&mut e, core_ids::SPECKIND_IF, valid, good, bad, truth, diag::generated())
+}
+
+// ---- Contracts -------------------------------------------------------------
+
+struct Clauses { pre: Vec<u64>, post: Vec<u64> }
+
+fn say_record(e: &mut Env, rec: u64) uses alloc {
+    say(&mut e, b"@builtin::");
+    let id = at(&e, at(&e, rec, core_ids::FUNC_NAME), core_ids::QNAME_NAME);
+    core_types::put_text(&e.img, id, &mut e.text);
+}
+fn failed(e: &mut Env, what: &[u8], rec: u64) -> bool uses alloc {
+    say(&mut e, &what);
+    say_record(&mut e, rec);
+    false
+}
+fn add(e: &mut Env, list: &mut Vec<u64>, prop: u64) uses alloc {
+    let c = fr_core::clause(&mut e, core_ids::CLAUSEORIGIN_INTRINSIC, prop, diag::generated());
+    word(&mut list, c);
+}
+
+// The position of a parameter of the declaration plus one, or 0.
+fn position(e: &Env, d: usize, word_of: usize) -> usize {
+    let params = node(&e, d, syn_ast::FN_PARAMS);
+    let mut i = 0usize;
+    while i < count(&e, params) {
+        if name(&e, node(&e, child(&e, params, i), syn_ast::PARAM_NAME)) == word_of { return i + 1; }
+        i += 1;
+    }
+    0
+}
+fn window_clause(e: &mut Env, b: &mut Body, d: usize, c: usize, rec: u64, host: bool) -> u64 uses alloc {
+    let word_of = name(&e, node(&e, c, syn_ast::WRITES_BUFFER));
+    let i = position(&e, d, word_of);
+    if i == 0 || !host { return 0; }
+    let p = param(&e, rec, i - 1);
+    let buf = at(&e, p, core_ids::PARAM_LOCAL);
+    let byte = fr_sema::int_ty(&mut e, core_ids::INTTY_U8);
+    let slice = ty1(&mut e, core_ids::TY_SLICE, byte);
+    if at(&e, p, core_ids::PARAM_MODE) != core_ids::PARAMMODE_REFMUT || local_ty(&e, rec, buf) != slice { return 0; }
+    let m = fr_spec::without_calls(fr_spec::mode_params());
+    let lo = node(&e, c, syn_ast::WRITES_LO);
+    let hi = node(&e, c, syn_ast::WRITES_HI);
+    let low = match fr_spec::spec_int(&mut e, &mut b, lo, m) { Some(t) => t, None => { return 0; }, };
+    let high = match fr_spec::spec_int(&mut e, &mut b, hi, m) { Some(t) => t, None => { return 0; }, };
+    if !normalize(&mut e, low) || !normalize(&mut e, high) { return 0; }
+    window(&mut e, rec, buf, low, high)
+}
+
+// Lower the clauses of a declaration, without the last one when `short`. On
+// failure the reason is the text of the next message.
+fn lower(e: &mut Env, op: usize, arg: u64, d: usize, rec: u64, short: bool, out: &mut Clauses) -> bool uses alloc {
+    let host = fr_state::intrinsic_kind(op) == core_ids::INTRINSIC_HOST;
+    let heap = fr_state::intrinsic_kind(op) == core_ids::INTRINSIC_HEAP;
+    let copied = heap && fr_state::intrinsic_op(op) == core_ids::HEAPOP_VECEXTENDFROMSLICE;
+    if !signature(&mut e, d, arg, copied, rec) { return failed(&mut e, b"intrinsic contract signature differs from schema: ", rec); }
+    let src = fr_state::head(&e, 0);
+    let mut cx = fr_state::src_ctx(&e, src);
+    cx.role = syn_ast::ROLE_SPEC;
+    cx.instance = 0;
+    let mut b = fr_body::body(cx, fr_body::KIND_FN);
+    b.ret = at(&e, rec, core_ids::FUNC_RET);
+    b.effects = core_types::effect_set(&e.img, at(&e, rec, core_ids::FUNC_EFFECTS)) as usize;
+    let params = node(&e, d, syn_ast::FN_PARAMS);
+    let mut i = 0usize;
+    while i < count(&e, params) {
+        let word_of = name(&e, node(&e, child(&e, params, i), syn_ast::PARAM_NAME));
+        if fr_body::lookup(&b, word_of) != 0 {
+            say(&mut e, b"duplicate intrinsic parameter: ");
+            say_text(&mut e, word_of);
+            return false;
+        }
+        let p = param(&e, rec, i);
+        let ty = local_ty(&e, rec, at(&e, p, core_ids::PARAM_LOCAL));
+        let l = fr_body::add_param(&mut b, word_of, ty, at(&e, p, core_ids::PARAM_MODE) as usize, diag::generated());
+        i += 1;
+    }
+    let clauses = node(&e, d, syn_ast::FN_CLAUSES);
+    let end = if short { count(&e, clauses) - 1 } else { count(&e, clauses) };
+    i = 0;
+    while i < end {
+        let c = child(&e, clauses, i);
+        i += 1;
+        let k = kind(&e, c);
+        if k == syn_ast::USES { continue; }
+        if k == syn_ast::WRITES {
+            let prop = window_clause(&mut e, &mut b, d, c, rec, host);
+            if prop == 0 { return failed(&mut e, b"invalid writes window in ", rec); }
+            add(&mut e, &mut out.post, prop);
+            continue;
+        }
+        if k == syn_ast::REQUIRES && host { say(&mut e, b"a host operation may not have a requires clause (H1)"); return false; }
+        if k != syn_ast::REQUIRES && k != syn_ast::ENSURES { return failed(&mut e, b"unsupported intrinsic clause in ", rec); }
+        let mut m = fr_spec::mode_params();
+        if k == syn_ast::ENSURES { m = if heap { fr_spec::mode_heap(fr_state::intrinsic_op(op)) } else { fr_spec::mode_ensures() }; }
+        let x = node(&e, c, syn_ast::CLAUSE_EXPR);
+        let closed = fr_spec::without_calls(m);
+        let prop = match fr_spec::spec_bool(&mut e, &mut b, x, closed) { Some(t) => t, None => 0, };
+        if prop == 0 { return failed(&mut e, b"invalid intrinsic clause in ", rec); }
+        if !normalize(&mut e, prop) { return failed(&mut e, b"unsupported intrinsic expression in ", rec); }
+        if k == syn_ast::REQUIRES { add(&mut e, &mut out.pre, prop); } else { add(&mut e, &mut out.post, prop); }
+    }
+    if out.post.len() == 0 { return failed(&mut e, b"no contract in ", rec); }
+    true
+}
+
+// Report a contract that cannot be used, with the reason in the text of the
+// next message. The positions of the embedded text are never shown.
+fn unusable(e: &mut Env, op: usize) uses alloc {
+    if fr_state::intrinsic_kind(op) != core_ids::INTRINSIC_HOST { refuse(&mut e); return; }
+    let mut out: Vec<u8> = vec_new();
+    fr_state::put(&mut out, b"host record `");
+    core_types::host_name(fr_state::intrinsic_op(op), &mut out);
+    fr_state::put(&mut out, b"`: ");
+    let reason = mem_replace(&mut e.text, vec_new());
+    fr_state::put(&mut out, &reason);
+    diag::error(&mut e.diags, b"U0008", diag::generated(), &out);
+}
+
+// Lower quietly: errors in the embedded text become one message.
+fn contract(e: &mut Env, op: usize, arg: u64, d: usize, rec: u64, short: bool, out: &mut Clauses) -> bool uses alloc {
+    e.quiet += 1;
+    let done = lower(&mut e, op, arg, d, rec, short, &mut out);
+    e.quiet -= 1;
+    if !done { unusable(&mut e, op); }
+    done
+}
+
+fn finish(e: &mut Env, rec: u64, c: &Clauses) uses alloc {
+    let before = core_list(&mut e, &c.pre);
+    let after = core_list(&mut e, &c.post);
+    image::set(&mut e.img, rec, core_ids::FUNC_REQUIRES, before);
+    image::set(&mut e.img, rec, core_ids::FUNC_ENSURES, after);
+}
+
+// ---- Operations that are functions of their input --------------------------
+
+// The arguments of a plain call of `word_of`, or 0. No argument is lent.
+fn call(e: &Env, x: usize, word_of: &[u8]) -> usize {
+    if kind(&e, x) != syn_ast::CALL || node(&e, x, syn_ast::CALL_GENERICS) != 0 { return 0; }
+    let callee = node(&e, x, syn_ast::CALL_CALLEE);
+    if node(&e, callee, syn_ast::PATH_PREFIX) != 0 || !syn_ast::text_is(&e.tree, name(&e, node(&e, callee, syn_ast::PATH_NAME)), &word_of) { return 0; }
+    let args = node(&e, x, syn_ast::CALL_ARGS);
+    let mut i = 0usize;
+    while i < count(&e, args) {
+        if node(&e, child(&e, args, i), syn_ast::ARG_BORROW) != syn_ast::BORROW_NONE { return 0; }
+        i += 1;
+    }
+    args
+}
+fn arg_of(e: &Env, args: usize, i: usize) -> usize { node(&e, child(&e, args, i), syn_ast::ARG_EXPR) }
+fn named(e: &Env, x: usize, word_of: usize) -> bool {
+    kind(&e, x) == syn_ast::PATH && node(&e, x, syn_ast::PATH_PREFIX) == 0 && name(&e, node(&e, x, syn_ast::PATH_NAME)) == word_of
+}
+fn viewed(e: &Env, x: usize, word_of: usize) -> bool { kind(&e, x) == syn_ast::VIEW && named(&e, node(&e, x, syn_ast::OPERAND), word_of) }
+fn is_op(e: &Env, x: usize, op: usize) -> bool { kind(&e, x) == syn_ast::BINARY && node(&e, x, syn_ast::BINARY_OP) == op }
+
+// Whether each input of the function is the parameter in its place. A count
+// limits the bytes just before it.
+fn inputs_fit(e: &Env, args: usize, params: usize, row: &[u8]) -> bool {
+    let mut i = 0usize;
+    while i < count(&e, args) {
+        let x = arg_of(&e, args, i);
+        let word_of = name(&e, node(&e, child(&e, params, i), syn_ast::PARAM_NAME));
+        let mut valid = false;
+        if row[i] == SHARED && row[i + 1] == COUNT {
+            let inner = call(&e, x, b"prefix");
+            if inner == 0 || count(&e, inner) != 2 { return false; }
+            let next = name(&e, node(&e, child(&e, params, i + 1), syn_ast::PARAM_NAME));
+            valid = viewed(&e, arg_of(&e, inner, 0), word_of) && named(&e, arg_of(&e, inner, 1), next);
+        } else if row[i] == SHARED {
+            valid = viewed(&e, x, word_of);
+        } else if row[i] == COUNT || row[i] == SMALL {
+            valid = named(&e, x, word_of);
+        }
+        if !valid { return false; }
+        i += 1;
+    }
+    true
+}
+// `ensures RANGE writes out[..] ensures result >= 0 ==> written(out) == f(..)`
+fn shape(e: &Env, k: usize, d: usize, row: &[u8]) -> bool uses alloc {
+    let params = node(&e, d, syn_ast::FN_PARAMS);
+    let clauses = node(&e, d, syn_ast::FN_CLAUSES);
+    if count(&e, params) != row.len() || count(&e, clauses) != 3 { return false; }
+    let last = name(&e, node(&e, child(&e, params, row.len() - 1), syn_ast::PARAM_NAME));
+    let second = child(&e, clauses, 1);
+    let third = child(&e, clauses, 2);
+    if kind(&e, child(&e, clauses, 0)) != syn_ast::ENSURES || kind(&e, second) != syn_ast::WRITES || kind(&e, third) != syn_ast::ENSURES { return false; }
+    if name(&e, node(&e, second, syn_ast::WRITES_BUFFER)) != last { return false; }
+    let x = node(&e, third, syn_ast::CLAUSE_EXPR);
+    if !is_op(&e, x, syn_ast::OP_IMPLIES) { return false; }
+    let when = node(&e, x, syn_ast::BINARY_LEFT);
+    let then = node(&e, x, syn_ast::BINARY_RIGHT);
+    if !is_op(&e, when, syn_ast::OP_GE) || !is_op(&e, then, syn_ast::OP_EQ) { return false; }
+    if kind(&e, node(&e, when, syn_ast::BINARY_LEFT)) != syn_ast::RESULT { return false; }
+    let nothing = node(&e, when, syn_ast::BINARY_RIGHT);
+    if kind(&e, nothing) != syn_ast::INT || node(&e, nothing, syn_ast::INT_SUFFIX) != 0 || !syn_ast::text_is(&e.tree, node(&e, nothing, syn_ast::INT_VALUE), b"0") { return false; }
+    let written = call(&e, node(&e, then, syn_ast::BINARY_LEFT), b"written");
+    if written == 0 || count(&e, written) != 1 || !named(&e, arg_of(&e, written, 0), last) { return false; }
+    let mut own: Vec<u8> = vec_new();
+    symbol_name(k, &mut own);
+    let args = call(&e, node(&e, then, syn_ast::BINARY_RIGHT), &own);
+    args != 0 && count(&e, args) == row.len() - 1 && inputs_fit(&e, args, params, &row)
+}
+
+fn same_term(e: &Env, a: u64, b: u64) -> bool uses alloc {
+    let s = match image::schema() { Some(s) => s, None => { return false; }, };
+    let ty = match wire::named(&s, b"Spec") { Some(t) => t, None => { return false; }, };
+    let x = match image::encode(&s, ty, &e.img, a) { Some(t) => t, None => { return false; }, };
+    let y = match image::encode(&s, ty, &e.img, b) { Some(t) => t, None => { return false; }, };
+    std::byte_index::compare(&x, &y) == 0
+}
+
+// The number of bytes that a successful call writes, or 0 when it depends on
+// the length of the message.
+fn fixed_size(op: u64, out: &mut Vec<u8>) uses alloc {
+    if op == core_ids::HOSTOP_CHACHASEAL || op == core_ids::HOSTOP_CHACHAOPEN { return; }
+    if op == core_ids::HOSTOP_MLKEM768PUBLIC { fr_state::put(&mut out, b"1184"); return; }
+    if op == core_ids::HOSTOP_BLSSIGN { fr_state::put(&mut out, b"96"); return; }
+    fr_state::put(&mut out, b"32");
+}
+
+// The module of the generated input functions: a name that no module of the
+// program has.
+fn private_module(e: &mut Env) -> usize uses alloc {
+    let mut out: Vec<u8> = vec_new();
+    fr_state::put(&mut out, b"__makoto_intrinsics");
+    let mut found = true;
+    while found {
+        found = false;
+        let mut m = 0usize;
+        while m < e.mods.len() {
+            if syn_ast::text_is(&e.tree, fr_state::module_name(&e, m), &out) { found = true; }
+            m += 1;
+        }
+        if found { fr_state::put(&mut out, b"_"); }
+    }
+    fr_state::text(&mut e, &out)
+}
+
+// Core represents such an operation by a call that carries its input. The
+// function has no meaning: only its arguments are read.
+fn projection(e: &mut Env, d: usize, op: u64, args: &[u64], id: u64, first: Span) -> u64 uses alloc {
+    let module = private_module(&mut e);
+    let mut out: Vec<u8> = vec_new();
+    core_types::host_name(op, &mut out);
+    let mut short: Vec<u8> = vec_new();
+    fr_state::put(&mut short, &out[3..out.len()]);
+    fr_state::put(&mut short, b"_input");
+    let own = fr_state::text(&mut e, &short);
+    let params = node(&e, d, syn_ast::FN_PARAMS);
+    let src = fr_state::head(&e, 0);
+    let cx = fr_state::src_ctx(&e, src);
+    let mut b = fr_body::body(cx, fr_body::KIND_SPEC);
+    let mut places: Vec<u64> = vec_new();
+    let mut i = 0usize;
+    while i < args.len() {
+        let word_of = if op == core_ids::HOSTOP_X25519PUBLIC { fr_state::text(&mut e, b"key") } else { name(&e, node(&e, child(&e, params, i), syn_ast::PARAM_NAME)) };
+        let l = fr_body::add_param(&mut b, word_of, fr_core::term_ty(&e, args[i]), core_ids::PARAMMODE_VALUE as usize, diag::generated());
+        word(&mut places, l);
+        i += 1;
+    }
+    let ty = fr_core::term_ty(&e, args[0]);
+    let mut row: [u64; 11] = [0u64; 11];
+    row[core_ids::SPECFN_BODY] = one_of(&mut e, core_ids::SPECKIND_LOCAL, 0, ty);
+    row[core_ids::SPECFN_LOCALS] = fr_body::local_list(&mut e, &b);
+    row[core_ids::SPECFN_NAME] = fr_state::core_name(&mut e, module, own);
+    row[core_ids::SPECFN_PARAMS] = core_list(&mut e, &places);
+    row[core_ids::SPECFN_RET] = byte_seq(&mut e);
+    row[core_ids::SPECFN_SPAN] = fr_state::core_span(&mut e, first);
+    fr_state::node(&mut e, &row)
+}
+
+fn invalid_window(e: &mut Env, op: u64) -> bool uses alloc {
+    let mut out: Vec<u8> = vec_new();
+    fr_state::put(&mut out, b"invalid ");
+    core_types::host_name(op, &mut out);
+    fr_state::put(&mut out, b" success window or determinism clause");
+    diag::error(&mut e.diags, b"U0008", diag::generated(), &out);
+    false
+}
+
+// The contract of such an operation: its status, its window and that the
+// bytes written on success are a function of the input. `id` is the number
+// of the input function, which joins `specs`.
+fn crypto(e: &mut Env, op: usize, d: usize, rec: u64, id: u64, first: Span, specs: &mut Vec<u64>) -> bool uses alloc {
+    let host = fr_state::intrinsic_op(op);
+    let row = letters(host);
+    if !shape(&e, crypto_row(host) - 1, d, &row) { return invalid_window(&mut e, host); }
+    let mut c = Clauses { pre: vec_new(), post: vec_new() };
+    if !contract(&mut e, op, 0, d, rec, true, &mut c) { return false; }
+    let inputs = row.len() - 1;
+    let mut digits: Vec<u8> = vec_new();
+    fixed_size(host, &mut digits);
+    let status = outcome(&mut e);
+    let lifted = lift(&mut e, status);
+    let mut end = 0u64;
+    let mut success = 0u64;
+    if digits.len() == 0 {
+        let last = local(&mut e, rec, (inputs - 1) as u64);
+        let n = lift(&mut e, last);
+        let tag_size = int_of(&mut e, b"16");
+        let change = if host == core_ids::HOSTOP_CHACHASEAL { core_ids::SPECBINOP_ADD } else { core_ids::SPECBINOP_SUB };
+        end = math_op(&mut e, change, n, tag_size);
+        success = equal(&mut e, lifted, end);
+    } else {
+        end = int_of(&mut e, &digits);
+        let ty = wide(&mut e);
+        let same = number(&mut e, &digits, ty);
+        success = equal(&mut e, status, same);
+    }
+    let least = int_of(&mut e, b"-4095");
+    let most = int_of(&mut e, b"-1");
+    let above = at_most(&mut e, least, lifted);
+    let below = at_most(&mut e, lifted, most);
+    let error_code = both(&mut e, above, below);
+    let range = claim(&mut e, core_ids::SPECBINOP_OR, error_code, success);
+    let nothing = zero(&mut e);
+    let expected = window(&mut e, rec, inputs as u64, nothing, end);
+    if c.post.len() != 2 { return invalid_window(&mut e, host); }
+    let first_prop = at(&e, c.post[0], core_ids::CLAUSE_PROP);
+    let second_prop = at(&e, c.post[1], core_ids::CLAUSE_PROP);
+    if !same_term(&e, first_prop, range) || !same_term(&e, second_prop, expected) { return invalid_window(&mut e, host); }
+    let mut args: Vec<u64> = vec_new();
+    let mut i = 0usize;
+    while i < inputs {
+        let own = local(&mut e, rec, i as u64);
+        let mut input = own;
+        if row[i] == SHARED { input = view(&mut e, own); }
+        if row[i] == SHARED && row[i + 1] == COUNT {
+            let next = local(&mut e, rec, i as u64 + 1);
+            let n = lift(&mut e, next);
+            input = part(&mut e, input, nothing, n);
+        }
+        word(&mut args, input);
+        i += 1;
+    }
+    let made = projection(&mut e, d, host, &args, id, first);
+    word(&mut specs, made);
+    let buffer = local(&mut e, rec, inputs as u64);
+    let shown = view(&mut e, buffer);
+    let written = part(&mut e, shown, nothing, end);
+    let list = core_list(&mut e, &args);
+    let of = byte_seq(&mut e);
+    let derived = fr_core::term2(&mut e, core_ids::SPECKIND_CALL, id, list, of, diag::generated());
+    let ok = claim(&mut e, core_ids::SPECBINOP_GE, lifted, nothing);
+    let same = equal(&mut e, written, derived);
+    let last = claim(&mut e, core_ids::SPECBINOP_IMPLIES, ok, same);
+    add(&mut e, &mut c.post, last);
+    finish(&mut e, rec, &c);
+    true
+}
+
+// ---- Records ---------------------------------------------------------------
+
+// The records of the built-in operations that the program uses, ordered by
+// name, and the input functions that their contracts need. `extra` gets the
+// number of each record, `first` that of the first one and `next` that of
+// the first new specification function. `text` holds the declarations.
+pub fn records(e: &mut Env, text: &[u8], first: u64, next: u64, extra: &mut Vec<u64>, fns: &mut Vec<u64>, specs: &mut Vec<u64>) -> bool uses alloc {
+    if e.optional.len() == 0 { return true; }
+    let mut made: Vec<u64> = vec_new();
+    let mut k = 0usize;
+    if !e.v02 {
+        while k < e.optional.len() {
+            let op = h(&e, e.optional[k], fr_state::OPT_OP);
+            match fr_records::plain(&mut e, op) { Some(f) => { word(&mut fns, f); }, None => { return false; }, }
+            word(&mut extra, first + k as u64);
+            k += 1;
+        }
+        return true;
+    }
+    let table = match declarations(&mut e, &text) { Some(t) => t, None => { return false; }, };
+    while k < e.optional.len() {
+        let row = e.optional[k];
+        let op = h(&e, row, fr_state::OPT_OP);
+        let args = h(&e, row, fr_state::OPT_ARGS);
+        let arg = if fr_state::len(&e, args) == 0 { 0 } else { fr_state::item(&e, args, 0) as u64 };
+        let place = fr_state::h_span(&e, row, fr_state::OPT_SPAN);
+        k += 1;
+        let own = fr_state::intrinsic_value(&mut e, op);
+        let effects = core_types::intrinsic_effects(&e.img, own) as usize;
+        let rec = match fr_records::record(&mut e, op, arg, effects) {
+            Some(r) => r,
+            None => { say(&mut e, b"invalid instance of a built-in operation"); refuse(&mut e); return false; },
+        };
+        word(&mut made, rec);
+        let mut short: Vec<u8> = vec_new();
+        core_types::intrinsic_name(&e.img, own, &mut short);
+        let word_of = fr_state::text(&mut e, &short);
+        let d = find(&e, &table, word_of);
+        if d == 0 { continue; }
+        if fr_state::intrinsic_kind(op) == core_ids::INTRINSIC_HOST && crypto_row(fr_state::intrinsic_op(op)) != 0 {
+            let id = next + specs.len() as u64;
+            if !crypto(&mut e, op, d, rec, id, place, &mut specs) { return false; }
+            continue;
+        }
+        let mut c = Clauses { pre: vec_new(), post: vec_new() };
+        if !contract(&mut e, op, arg, d, rec, false, &mut c) { return false; }
+        finish(&mut e, rec, &c);
+    }
+    let mut order: Vec<usize> = vec_new();
+    k = 0;
+    while k < made.len() {
+        word(&mut extra, 0);
+        fr_state::cell(&mut order, k);
+        let mut i = k;
+        while i > 0 && name_before(&e, made[k], made[order[i - 1]]) { order[i] = order[i - 1]; i -= 1; }
+        order[i] = k;
+        k += 1;
+    }
+    k = 0;
+    while k < order.len() {
+        word(&mut fns, made[order[k]]);
+        extra[order[k]] = first + k as u64;
+        k += 1;
+    }
+    true
+}
+fn name_before(e: &Env, a: u64, b: u64) -> bool {
+    let x = at(&e, at(&e, a, core_ids::FUNC_NAME), core_ids::QNAME_NAME);
+    let y = at(&e, at(&e, b, core_ids::FUNC_NAME), core_ids::QNAME_NAME);
+    image::compare_strings(&e.img, x, y) < 0
+}

@@ -7,6 +7,7 @@
 //   policy ROLE FILE             the record and digest of a Kotowari.toml.
 //                                ROLE is package, package-01 or verifier
 //   package-policy DIRECTORY     those of a package and its manifest
+//   updates FILE                 whether [updates] demands certified packages
 //   verdict OFUDA FACTS [POLICY] the floor, then the verifier policy or the
 //                                strict one. FACTS is a JSON table with
 //                                outside, rebuild and signed
@@ -17,7 +18,8 @@
 //   inventory DIRECTORY [MODULE ...]
 //                                the inventory for these `mod` declarations
 //   compare FIRST SECOND [PARTS] differences of two certificates
-// `--json` in front gives diagnostics as JSON objects, one on each line.
+// `--json` in front gives diagnostics as JSON objects, one on each line. The
+// exit status is 0 on success and 1 after a refusal.
 use cert_text::byte;
 use cert_text::put;
 use cert_value::NONE;
@@ -37,7 +39,12 @@ fn main() uses alloc, env, fs, io {
     let ok = run(&mut r,&mut out);
     print_bytes(&out);
     if diag::count(&r.list) > 0 { show(&r); }
-    assert ok;
+    if !ok { leave(); }
+}
+
+fn leave() uses env, io {
+    let rc = host_calls::sys_exit(1);
+    assert rc == 0;
 }
 
 fn show(r: &Report) uses alloc, io {
@@ -57,14 +64,14 @@ fn word(i: usize) -> Vec<u8> uses alloc, env {
     text
 }
 
-fn unreadable(path: &[u8], e: i64) uses alloc, io {
+fn unreadable(path: &[u8], e: i64) uses alloc, env, io {
     let mut out = cert_text::copy(b"cannot read `");
     put(&mut out,&path);
     put(&mut out,b"`: ");
     cert_files::put_error(&mut out,e);
     byte(&mut out,10);
     eprint_bytes(&out);
-    assert false;
+    leave();
 }
 
 fn input(r: &Report, k: usize) -> Vec<u8> uses alloc, env, fs, io {
@@ -77,7 +84,7 @@ fn input(r: &Report, k: usize) -> Vec<u8> uses alloc, env, fs, io {
 }
 
 // One number for each command below.
-const COMMANDS: [u8; 105] = b"manifest lock ofuda digest policy package-policy verdict evidence copy-evidence sources inventory compare";
+const COMMANDS: [u8; 113] = b"manifest lock ofuda digest policy package-policy verdict evidence copy-evidence sources inventory compare updates";
 
 fn run(r: &mut Report, out: &mut Vec<u8>) -> bool uses alloc, env, fs, io {
     let command = word(r.first);
@@ -94,6 +101,7 @@ fn run(r: &mut Report, out: &mut Vec<u8>) -> bool uses alloc, env, fs, io {
     if k == 9 { return sources(&mut r,&mut out); }
     if k == 10 { return inventory(&mut r,&mut out); }
     if k == 11 { return compare(&mut r,&mut out); }
+    if k == 12 { return updates(&mut r,&mut out); }
     eprint_bytes(b"usage: COMMAND ARGUMENTS. The commands are ");
     eprint_bytes(&COMMANDS);
     eprint_bytes(b"\n");
@@ -146,6 +154,25 @@ fn package_policy(r: &mut Report, out: &mut Vec<u8>) -> bool uses alloc, env, fs
     }
     let p = cert_policy::package(&mut d,&m,model,own);
     put_policy(&mut out,&d,p);
+    true
+}
+
+fn updates(r: &mut Report, out: &mut Vec<u8>) -> bool uses alloc, env, fs, io {
+    let bytes = input(&r,1);
+    let file = diag::add_source(&mut r.files,b"Kotowari.toml",&bytes);
+    match cert_policy::updates(&bytes,file,&mut r.list) {
+        Some(u) => {
+            if u.require_certified { put(&mut out,b"certified"); } else { put(&mut out,b"any"); }
+            if u.declared {
+                put(&mut out,b" ");
+                cert_text::number(&mut out,u.lo as u64);
+                put(&mut out,b"..");
+                cert_text::number(&mut out,u.hi as u64);
+            }
+            byte(&mut out,10);
+        },
+        None => { return false; },
+    }
     true
 }
 

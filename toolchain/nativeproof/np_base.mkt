@@ -1,0 +1,66 @@
+// The digest that binds evidence to one list of goals: the build of the
+// checker, the prelude, the definitions and every goal of the package.
+use ob_goals::digest_of;
+use ob_goals::goal_digest;
+use ob_goals::goal_statement;
+use ob_goals::quoted;
+use ob_items::OB;
+use ob_items::OB_ID;
+use ob_items::Obligations;
+use ob_report::Seal;
+use ob_term::cat;
+use ob_term::push;
+use ob_world::World;
+use ob_world::name_text;
+
+pub const DIGEST: usize = 71;
+
+pub struct Bindings {
+    // The identities of the goals. Identity i ends at ends[i].
+    pub ids: Vec<u8>,
+    pub ends: Vec<u64>,
+    // The goal digests, DIGEST bytes each.
+    pub goals: Vec<u8>,
+    pub base: Vec<u8>,
+}
+
+fn put_digest(out: &mut Vec<u8>, hex: &[u8]) uses alloc { cat(&mut out,b"sha256:"); cat(&mut out,&hex); }
+
+pub fn id_of(b: &Bindings, i: usize) -> Vec<u8> uses alloc {
+    let from = if i == 0 { 0usize } else { b.ends[i-1] as usize };
+    ob_term::copy(&b.ids[from..b.ends[i] as usize])
+}
+pub fn goal_of(b: &Bindings, i: usize) -> Vec<u8> uses alloc { ob_term::copy(&b.goals[DIGEST*i..DIGEST*(i+1)]) }
+
+// `kernel` is the digest of the build that the evidence names, as 64
+// hexadecimal digits. A goal that cannot be printed gives None.
+pub fn bindings(w: &mut World, o: &Obligations, c: &Seal, kernel: &[u8]) -> Option<Bindings> uses alloc {
+    let mut b = Bindings { ids: vec_new(), ends: vec_new(), goals: vec_new(), base: vec_new() };
+    let rules = w.rules;
+    let mut record: Vec<u8> = vec_new();
+    cat(&mut record,b"{\"definitions\":\"");
+    put_digest(&mut record,&c.definitions);
+    cat(&mut record,b"\",\"goals\":[");
+    for k in 0usize..o.list.len()/OB {
+        let text = goal_statement(&mut w,&o,k)?;
+        let digest = goal_digest(rules,&c.prelude,&c.definitions,&text)?;
+        let id = name_text(&w,o.list[OB*k+OB_ID]);
+        if k > 0 { cat(&mut record,b","); }
+        cat(&mut record,b"[");
+        quoted(&mut record,&id);
+        cat(&mut record,b",\"");
+        put_digest(&mut record,&digest);
+        cat(&mut record,b"\"]");
+        cat(&mut b.ids,&id);
+        push(&mut b.ends,b.ids.len() as u64);
+        put_digest(&mut b.goals,&digest);
+    }
+    cat(&mut record,b"],\"kernel\":\"");
+    put_digest(&mut record,&kernel);
+    cat(&mut record,b"\",\"prelude\":\"");
+    put_digest(&mut record,&c.prelude);
+    cat(&mut record,b"\",\"support\":[]}");
+    let base = digest_of(b"base",&record)?;
+    put_digest(&mut b.base,&base);
+    Some(b)
+}

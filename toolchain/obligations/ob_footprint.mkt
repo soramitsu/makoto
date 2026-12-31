@@ -1,0 +1,733 @@
+// The cells of an integer list that determine the result of a pure call.
+//
+// Two interpretations give the list the same length and every other input
+// the same value. A result is shared only when every operation that can
+// look at the list is accounted for, with the domain test and the default
+// branch of every recursive function.
+use np_num::Num;
+use np_term::F_GET;
+use np_term::F_LEN;
+use np_term::NO_SLOT;
+use np_term::applies;
+use np_term::binder_of;
+use np_term::conditional;
+use np_term::is_op;
+use np_term::is_var;
+use np_term::left;
+use np_term::right;
+use ob_bodies::Bodies;
+use ob_ground::element_guard;
+use ob_ground::int_of;
+use ob_ground::number;
+use ob_term::ADD;
+use ob_term::AND;
+use ob_term::APP;
+use ob_term::BFALSE;
+use ob_term::BNOT;
+use ob_term::BOOL_C;
+use ob_term::BTRUE;
+use ob_term::CONST;
+use ob_term::CTOR;
+use ob_term::EQ;
+use ob_term::FALSE;
+use ob_term::FORALL;
+use ob_term::GE;
+use ob_term::GT;
+use ob_term::IFF;
+use ob_term::IMP;
+use ob_term::INFIX;
+use ob_term::INT;
+use ob_term::INT_C;
+use ob_term::LE;
+use ob_term::LET;
+use ob_term::LIST_C;
+use ob_term::LT;
+use ob_term::MUL;
+use ob_term::NAT;
+use ob_term::NE;
+use ob_term::NEG;
+use ob_term::NOT;
+use ob_term::OR;
+use ob_term::PROJ;
+use ob_term::PROP_C;
+use ob_term::SPECFN;
+use ob_term::SUB;
+use ob_term::TRUE;
+use ob_term::Terms;
+use ob_term::UNIT;
+use ob_term::VAR;
+use ob_term::app;
+use ob_term::arg;
+use ob_term::conj;
+use ob_term::count;
+use ob_term::eq;
+use ob_term::infix;
+use ob_term::kind;
+use ob_term::leaf;
+use ob_term::not;
+use ob_term::push;
+use ob_term::seq_get;
+use ob_term::seq_len;
+use ob_term::t1;
+use ob_term::t2;
+use ob_term::t3;
+use ob_term::tm;
+use ob_term::var;
+use ob_unfold::Definitions;
+use ob_unfold::recursive_body;
+
+pub struct Footprint {
+    pub good: bool,
+    // Positions in ascending order, as evaluated integers.
+    pub indices: Vec<u64>,
+    // Pairs of inclusive element bounds. Whether all elements of the list
+    // satisfy them must agree for the two lists.
+    pub ranges: Vec<u64>,
+}
+fn no_footprint() -> Footprint uses alloc { let f = Footprint { good: false, indices: vec_new(), ranges: vec_new() }; f }
+
+// Insert one entry of `n` integers unless it is present. The order is that
+// of the integers.
+fn insert(all: &mut Vec<u64>, entry: &[u64], t: &Terms) uses alloc {
+    let n = entry.len();
+    let mut at = 0usize;
+    while at < all.len() {
+        let mut order = 0u64;
+        for i in 0usize..n {
+            if order != 0 { continue; }
+            let x = int_of(all[at+i],&t);
+            let y = int_of(entry[i],&t);
+            if x < y { order = 1; }
+            if x > y { order = 2; }
+        }
+        if order == 0 { return; }
+        if order == 2 { break; }
+        at += n;
+    }
+    let tail = np_goal::duplicate(&all[at..all.len()]);
+    while all.len() > at { let gone = np_map::pop(&mut all); }
+    np_map::append(&mut all,&entry);
+    np_map::append(&mut all,&tail);
+}
+
+// The list of a full element range, or 0. Its bounds go to `ranges`.
+fn element_range(a: u64, ranges: &mut Vec<u64>, t: &mut Terms) -> u64 uses alloc {
+    let g = element_guard(a,&t);
+    if g.list == 0 || g.fixed { return 0; }
+    let entry = [number(g.lo,&mut t), number(g.hi,&mut t)];
+    insert(&mut ranges,&entry,&t);
+    g.list
+}
+fn ranged_list(a: u64, t: &Terms) -> u64 {
+    let g = element_guard(a,&t);
+    if g.fixed { 0 } else { g.list }
+}
+fn integer(a: u64, t: &Terms) -> bool { np_num::int_value(&t,a).good }
+
+// ---- Calls with one different list ------------------------------------------------
+
+const REFUSED: u64 = 0;
+// The only value that can differ.
+const INPUT: u64 = 1;
+// Equal in both, without a known value.
+const SHARED: u64 = 2;
+const NOWHERE: u64 = 3;
+const EVERYWHERE: u64 = 4;
+// An evaluated integer is its address after these.
+const KNOWN: u64 = 8;
+
+struct Reads { out: Footprint, left_over: usize, calls: usize }
+
+fn known(n: Num, t: &mut Terms) -> u64 uses alloc { if n.good { number(n.v,&mut t)+KNOWN } else { SHARED } }
+fn verdict(v: bool) -> u64 { if v { EVERYWHERE } else { NOWHERE } }
+
+fn seen(env: &[u64], id: u64) -> u64 {
+    let mut i = 0usize;
+    while i < env.len() { if env[i] == id { return env[i+1]; } i += 2; }
+    REFUSED
+}
+
+fn enter(r: &mut Reads, b: &Bodies, f: u64, xs: &[u64], depth: usize, t: &mut Terms) -> u64 uses alloc {
+    r.calls += 1;
+    if r.calls > 64 || depth > 160 { return REFUSED; }
+    let row = ob_bodies::body(&b,f);
+    if row == 0 || ob_bodies::arity(&b,row) != xs.len() { return REFUSED; }
+    let mut env: Vec<u64> = vec_new();
+    for i in 0usize..xs.len() { push(&mut env,ob_bodies::param(&b,row,i)); push(&mut env,xs[i]); }
+    trace(&mut r,&b,ob_bodies::body_term(&b,row),&mut env,depth+1,&mut t)
+}
+
+fn combined(op: u64, x: u64, y: u64, t: &mut Terms) -> u64 uses alloc {
+    if x >= KNOWN && y >= KNOWN {
+        let p = int_of(x-KNOWN,&t);
+        let q = int_of(y-KNOWN,&t);
+        if op == ADD { return known(np_num::add(p,q),&mut t); }
+        if op == SUB { return known(np_num::sub(p,q),&mut t); }
+        if op == MUL { return known(np_num::mul(p,q),&mut t); }
+        if op == EQ { return verdict(p == q); }
+        if op == NE { return verdict(p != q); }
+        if op == LT { return verdict(p < q); }
+        if op == LE { return verdict(p <= q); }
+        if op == GT { return verdict(p > q); }
+        if op == GE { return verdict(p >= q); }
+        return SHARED;
+    }
+    if x < NOWHERE || y < NOWHERE || x > EVERYWHERE || y > EVERYWHERE { return SHARED; }
+    let p = x == EVERYWHERE;
+    let q = y == EVERYWHERE;
+    if op == AND { return verdict(p && q); }
+    if op == OR { return verdict(p || q); }
+    if op == IMP { return verdict(!p || q); }
+    if op == IFF || op == EQ { return verdict(p == q); }
+    SHARED
+}
+
+fn all_cells(r: &mut Reads, b: &Bodies, a: u64, env: &mut Vec<u64>, depth: usize, t: &mut Terms) -> u64 uses alloc {
+    let id = arg(&t,a,0);
+    if kind(&t,arg(&t,a,1)) != INT_C || seen(&env,id) != REFUSED { return REFUSED; }
+    let g = element_guard(a,&t);
+    if g.list != 0 && !g.fixed {
+        let v = trace(&mut r,&b,g.list,&mut env,depth,&mut t);
+        if v == REFUSED { return v; }
+        if v == INPUT {
+            let list = element_range(a,&mut r.out.ranges,&mut t);
+            if r.out.ranges.len() > 8 { return REFUSED; }
+        }
+        return SHARED;
+    }
+    let p = arg(&t,a,2);
+    if !is_op(&t,p,IMP) || !is_op(&t,left(&t,p),AND) { return REFUSED; }
+    let low = left(&t,left(&t,p));
+    let high = right(&t,left(&t,p));
+    if !is_op(&t,low,LE) || !is_op(&t,high,LT) || !is_var(&t,right(&t,low),id) || !is_var(&t,left(&t,high),id) { return REFUSED; }
+    let left_part = left(&t,low);
+    let lower = trace(&mut r,&b,left_part,&mut env,depth,&mut t);
+    if lower == REFUSED { return REFUSED; }
+    let right_part = right(&t,high);
+    let upper = trace(&mut r,&b,right_part,&mut env,depth,&mut t);
+    if lower < KNOWN || upper < KNOWN { return REFUSED; }
+    let lo = int_of(lower-KNOWN,&t);
+    let hi = int_of(upper-KNOWN,&t);
+    if hi <= lo { return EVERYWHERE; }
+    let size = np_num::sub(hi,lo);
+    if !size.good || size.v > 32 { return REFUSED; }
+    let mark = env.len();
+    push(&mut env,id);
+    push(&mut env,SHARED);
+    for i in 0u64..size.v as u64 {
+        env[mark+1] = number(lo+(i as i128),&mut t)+KNOWN;
+        let right_part_2 = right(&t,p);
+        let v = trace(&mut r,&b,right_part_2,&mut env,depth,&mut t);
+        if v == REFUSED || v == INPUT { return REFUSED; }
+    }
+    let e2 = np_map::pop(&mut env);
+    let e1 = np_map::pop(&mut env);
+    SHARED
+}
+
+fn trace(r: &mut Reads, b: &Bodies, a: u64, env: &mut Vec<u64>, depth: usize, t: &mut Terms) -> u64 uses alloc {
+    if r.left_over == 0 { return REFUSED; }
+    r.left_over -= 1;
+    if depth > 160 { return REFUSED; }
+    let n = depth+1;
+    let k = kind(&t,a);
+    if k == VAR { return seen(&env,arg(&t,a,0)); }
+    if k == INT { let int_value_part = np_num::int_value(&t,a); return known(int_value_part,&mut t); }
+    if k == NAT || k == UNIT || k == CTOR || k == CONST { return SHARED; }
+    if k == TRUE || k == BTRUE { return EVERYWHERE; }
+    if k == FALSE || k == BFALSE { return NOWHERE; }
+    if k == NEG || k == NOT || k == BNOT {
+        let arg_part = arg(&t,a,0);
+        let v = trace(&mut r,&b,arg_part,&mut env,n,&mut t);
+        if v == REFUSED || v == INPUT { return REFUSED; }
+        if k == NEG { return if v >= KNOWN { let neg_part = np_num::neg(int_of(v-KNOWN,&t)); known(neg_part,&mut t) } else { SHARED }; }
+        return if v == NOWHERE || v == EVERYWHERE { NOWHERE+EVERYWHERE-v } else { SHARED };
+    }
+    if k == INFIX {
+        let left_part = left(&t,a);
+        let x = trace(&mut r,&b,left_part,&mut env,n,&mut t);
+        if x == REFUSED || x == INPUT { return REFUSED; }
+        let right_part = right(&t,a);
+        let y = trace(&mut r,&b,right_part,&mut env,n,&mut t);
+        if y == REFUSED || y == INPUT { return REFUSED; }
+        let arg_part_2 = arg(&t,a,0);
+        return combined(arg_part_2,x,y,&mut t);
+    }
+    if k == APP {
+        let f = arg(&t,a,0);
+        if kind(&t,f) != CONST && kind(&t,f) != SPECFN { return REFUSED; }
+        let mut xs: Vec<u64> = vec_new();
+        for i in 1usize..count(&t,a) {
+            let arg_part_3 = arg(&t,a,i);
+            let v = trace(&mut r,&b,arg_part_3,&mut env,n,&mut t);
+            if v == REFUSED { return v; }
+            push(&mut xs,v);
+        }
+        if !np_map::contains(&xs,INPUT) { return SHARED; }
+        if applies(&t,a,1) == F_LEN { return SHARED; }
+        if applies(&t,a,2) == F_GET && xs[0] == INPUT && xs[1] >= KNOWN {
+            let entry = [xs[1]-KNOWN];
+            insert(&mut r.out.indices,&entry,&t);
+            return if r.out.indices.len() <= 64 { SHARED } else { REFUSED };
+        }
+        return if kind(&t,f) == SPECFN { enter(&mut r,&b,f,&xs,n,&mut t) } else { REFUSED };
+    }
+    let at = conditional(k);
+    if at != NO_SLOT {
+        if binder_of(&t,a) != 0 && seen(&env,binder_of(&t,a)) != REFUSED { return REFUSED; }
+        let arg_part_4 = arg(&t,a,at);
+        let c = trace(&mut r,&b,arg_part_4,&mut env,n,&mut t);
+        if c == EVERYWHERE { let arg_part_5 = arg(&t,a,at+1); return trace(&mut r,&b,arg_part_5,&mut env,n,&mut t); }
+        if c == NOWHERE { let arg_part_6 = arg(&t,a,at+2); return trace(&mut r,&b,arg_part_6,&mut env,n,&mut t); }
+        if c != SHARED { return REFUSED; }
+        let arg_part_7 = arg(&t,a,at+1);
+        let x = trace(&mut r,&b,arg_part_7,&mut env,n,&mut t);
+        if x == REFUSED { return x; }
+        let arg_part_8 = arg(&t,a,at+2);
+        let y = trace(&mut r,&b,arg_part_8,&mut env,n,&mut t);
+        if y == REFUSED || x == y { return y; }
+        return if x == INPUT || y == INPUT { REFUSED } else { SHARED };
+    }
+    if k == LET {
+        let arg_part_9 = arg(&t,a,2);
+        let v = trace(&mut r,&b,arg_part_9,&mut env,n,&mut t);
+        if v == REFUSED || seen(&env,arg(&t,a,0)) != REFUSED { return REFUSED; }
+        push(&mut env,arg(&t,a,0));
+        push(&mut env,v);
+        let arg_part_10 = arg(&t,a,3);
+        let out = trace(&mut r,&b,arg_part_10,&mut env,n,&mut t);
+        let e2 = np_map::pop(&mut env);
+        let e1 = np_map::pop(&mut env);
+        return out;
+    }
+    if k == FORALL { return all_cells(&mut r,&b,a,&mut env,n,&mut t); }
+    REFUSED
+}
+
+fn integers(c: u64, t: &Terms) -> bool { kind(&t,c) == LIST_C && kind(&t,arg(&t,c,0)) == INT_C }
+
+// The cells of argument `position` that a call reads. The caller knows that
+// the other arguments are the same in both calls.
+pub fn list_footprint(d: &Definitions, call: u64, position: usize, t: &mut Terms) -> Footprint uses alloc {
+    let f = arg(&t,call,0);
+    let row = ob_bodies::body(&d.bodies,f);
+    let n = count(&t,call)-1;
+    if row == 0 || n > 16 || ob_bodies::arity(&d.bodies,row) != n || position >= n || !integers(ob_bodies::param_carrier(&d.bodies,row,position),&t) { return no_footprint(); }
+    let mut xs: Vec<u64> = vec_new();
+    for i in 0usize..n {
+        let v = np_num::int_value(&t,arg(&t,call,i+1));
+        push(&mut xs,if i == position { INPUT } else { known(v,&mut t) });
+    }
+    let start = no_footprint();
+    let mut r = Reads { out: start, left_over: 8192, calls: 0 };
+    let v = enter(&mut r,&d.bodies,f,&xs,0,&mut t);
+    let ok = v != REFUSED && v != INPUT;
+    let indices = np_goal::duplicate(&r.out.indices);
+    let ranges = np_goal::duplicate(&r.out.ranges);
+    let out = Footprint { good: ok, indices: indices, ranges: ranges };
+    out
+}
+
+// ---- Folds from the end -----------------------------------------------------------
+
+// A fold that recurses from the exclusive end toward a fixed start reads
+// only the cells between them.
+pub struct Fold { pub good: bool, pub list: usize, pub start: usize, pub end: usize, pub ranges: Vec<u64>, pub shifted: bool }
+
+struct Walk { f: u64, row: u64, list: u64, first: u64, end: u64, last: u64, left_over: usize, ranges: Vec<u64>, recursed: bool }
+
+fn is_param(b: &Bodies, row: u64, id: u64) -> bool {
+    for i in 0usize..ob_bodies::arity(&b,row) { if ob_bodies::param(&b,row,i) == id { return true; } }
+    false
+}
+fn is_atom(k: u64) -> bool { k == INT || k == NAT || k == TRUE || k == FALSE || k == BTRUE || k == BFALSE || k == CONST || k == CTOR || k == UNIT }
+
+fn fold_same(w: &mut Walk, b: &Bodies, a: u64, step: bool, depth: usize, t: &mut Terms) -> bool uses alloc {
+    if depth > 64 || w.left_over == 0 { return false; }
+    w.left_over -= 1;
+    let k = kind(&t,a);
+    if k == VAR { return a != w.list && is_param(&b,w.row,arg(&t,a,0)); }
+    if is_atom(k) { return true; }
+    if k == FORALL {
+        if is_param(&b,w.row,arg(&t,a,0)) || ranged_list(a,&t) != w.list { return false; }
+        let list = element_range(a,&mut w.ranges,&mut t);
+        return w.ranges.len() <= 8;
+    }
+    if k == APP && arg(&t,a,0) == w.f {
+        let n = ob_bodies::arity(&b,w.row);
+        if !step || count(&t,a) != n+1 || arg(&t,a,n) != w.last { return false; }
+        for i in 1usize..n { if kind(&t,arg(&t,a,i)) != VAR || arg(&t,arg(&t,a,i),0) != ob_bodies::param(&b,w.row,i-1) { return false; } }
+        w.recursed = true;
+        return true;
+    }
+    if k == APP {
+        if applies(&t,a,1) == F_LEN && arg(&t,a,1) == w.list { return true; }
+        if applies(&t,a,2) == F_GET && arg(&t,a,1) == w.list { return step && arg(&t,a,2) == w.last; }
+        let h = kind(&t,arg(&t,a,0));
+        if h != CONST && h != SPECFN { return false; }
+        for i in 1usize..count(&t,a) { let arg_part = arg(&t,a,i); if !fold_same(&mut w,&b,arg_part,step,depth+1,&mut t) { return false; } }
+        return true;
+    }
+    if k == NEG || k == NOT || k == BNOT { let arg_part_2 = arg(&t,a,0); return fold_same(&mut w,&b,arg_part_2,step,depth+1,&mut t); }
+    if k == INFIX { let arg_part_3 = arg(&t,a,1); if !fold_same(&mut w,&b,arg_part_3,step,depth+1,&mut t) { return false; } let arg_part_4 = arg(&t,a,2); return fold_same(&mut w,&b,arg_part_4,step,depth+1,&mut t); }
+    let at = conditional(k);
+    if at == NO_SLOT || (binder_of(&t,a) != 0 && is_param(&b,w.row,binder_of(&t,a))) { return false; }
+    let c = arg(&t,a,at);
+    let at_start = is_op(&t,c,EQ) && ((left(&t,c) == w.end && right(&t,c) == w.first) || (right(&t,c) == w.end && left(&t,c) == w.first));
+    if !fold_same(&mut w,&b,c,step,depth+1,&mut t) { return false; }
+    let yes_part = arg(&t,a,at+1);
+    if !fold_same(&mut w,&b,yes_part,step && !at_start,depth+1,&mut t) { return false; }
+    let no_part = arg(&t,a,at+2);
+    fold_same(&mut w,&b,no_part,step || at_start,depth+1,&mut t)
+}
+
+// Neither the start value nor the step depends on an absolute position.
+fn is_shifted(w: &Walk, b: &Bodies, t: &mut Terms) -> bool uses alloc {
+    let root = ob_bodies::body_term(&b,w.row);
+    let outer = conditional(kind(&t,root));
+    if outer == NO_SLOT { return false; }
+    let inner = arg(&t,root,outer+1);
+    let at = conditional(kind(&t,inner));
+    if at == NO_SLOT || ob_bodies::arity(&b,w.row) != 3 || arg(&t,inner,at) != eq(w.end,w.first,&mut t) || kind(&t,arg(&t,inner,at+1)) != INT { return false; }
+    let bounds = [t1(b"(<= 0 $0)",w.first,&mut t), t2(b"(<= $0 $1)",w.first,w.end,&mut t), t2(b"(<= $0 (Makoto.Seq.len $1))",w.end,w.list,&mut t)];
+    let mut parts: Vec<u64> = vec_new();
+    push(&mut parts,arg(&t,root,outer));
+    while parts.len() > 0 {
+        let p = np_map::pop(&mut parts);
+        if is_op(&t,p,AND) { push(&mut parts,left(&t,p)); push(&mut parts,right(&t,p)); }
+        else if ranged_list(p,&t) != w.list && !np_map::contains(&bounds,p) { return false; }
+    }
+    let step = arg(&t,inner,at+2);
+    if kind(&t,step) != APP || kind(&t,arg(&t,step,0)) != SPECFN || arg(&t,step,0) == w.f || count(&t,step) != 3 { return false; }
+    let xs = [w.list, w.first, w.last];
+    let prior = app(w.f,&xs,&mut t);
+    let read = seq_get(w.list,w.last,&mut t);
+    arg(&t,step,1) == prior && arg(&t,step,2) == read
+}
+
+// For lists of equal length in the element ranges, equal other arguments
+// and 0 <= start <= end <= len, equal cells from start up to end give equal
+// results, by induction on end - start.
+pub fn fold_footprint(d: &Definitions, f: u64, t: &mut Terms) -> Fold uses alloc {
+    let row = recursive_body(&d,f);
+    let mut out = Fold { good: false, list: 0, start: 0, end: 0, ranges: vec_new(), shifted: false };
+    if row == 0 || kind(&t,ob_bodies::result_carrier(&d.bodies,row)) != INT_C { return out; }
+    let n = ob_bodies::arity(&d.bodies,row);
+    if n != 3 && n != 4 { return out; }
+    let at = n-3;
+    for i in 0usize..n {
+        let c = ob_bodies::param_carrier(&d.bodies,row,i);
+        if i == at { if !integers(c,&t) { return out; } } else if kind(&t,c) != INT_C { return out; }
+    }
+    let list = var(ob_bodies::param(&d.bodies,row,at),&mut t);
+    let first = var(ob_bodies::param(&d.bodies,row,at+1),&mut t);
+    let end = var(ob_bodies::param(&d.bodies,row,at+2),&mut t);
+    let last = t1(b"(- $0 1)",end,&mut t);
+    let mut w = Walk { f: f, row: row, list: list, first: first, end: end, last: last, left_over: 768, ranges: vec_new(), recursed: false };
+    if !fold_same(&mut w,&d.bodies,ob_bodies::body_term(&d.bodies,row),false,0,&mut t) || !w.recursed { return out; }
+    out.good = true;
+    out.list = at;
+    out.start = at+1;
+    out.end = at+2;
+    out.shifted = is_shifted(&w,&d.bodies,&mut t);
+    np_map::append(&mut out.ranges,&w.ranges);
+    out
+}
+
+// The literal start of a predicate over (list, end) that gives one required
+// value to all cells from the start up to the end.
+pub fn uniform_read_window(d: &Definitions, f: u64, t: &mut Terms) -> Num uses alloc {
+    let none = np_num::none();
+    let row = ob_bodies::body(&d.bodies,f);
+    if row == 0 || ob_bodies::arity(&d.bodies,row) != 2 || !integers(ob_bodies::param_carrier(&d.bodies,row,0),&t)
+        || kind(&t,ob_bodies::param_carrier(&d.bodies,row,1)) != INT_C || kind(&t,ob_bodies::result_carrier(&d.bodies,row)) != PROP_C { return none; }
+    let list = var(ob_bodies::param(&d.bodies,row,0),&mut t);
+    let end = var(ob_bodies::param(&d.bodies,row,1),&mut t);
+    let root = ob_bodies::body_term(&d.bodies,row);
+    if !is_op(&t,root,AND) { return none; }
+    let all = right(&t,root);
+    if kind(&t,all) != FORALL || kind(&t,arg(&t,all,1)) != INT_C || is_param(&d.bodies,row,arg(&t,all,0)) { return none; }
+    let p = arg(&t,all,2);
+    if !is_op(&t,p,IMP) || !is_op(&t,left(&t,p),AND) || !is_op(&t,left(&t,left(&t,p)),LE) || !is_op(&t,right(&t,p),EQ) { return none; }
+    let start = left(&t,left(&t,left(&t,p)));
+    let first = np_num::int_value(&t,start);
+    if !first.good || !integer(right(&t,right(&t,p)),&t) { return none; }
+    let arg_part = arg(&t,all,0);
+    let j = var(arg_part,&mut t);
+    let xs = [start, j, end, list, right(&t,right(&t,p))];
+    let window = tm(b"(-> (& (<= $0 $1) (< $1 $2)) (= (Makoto.Seq.get $3 $1) $4))",&xs,&mut t);
+    let limits = tm(b"(& (<= $0 $2) (<= $2 (Makoto.Seq.len $3)))",&xs,&mut t);
+    if p != window || left(&t,root) != limits { return none; }
+    first
+}
+
+// ---- Codecs that read one byte in each step ---------------------------------------
+
+// The radix r of a function W with W(v) = 1 for v < r and 1 + W(v / r)
+// otherwise.
+fn groups(d: &Definitions, f: u64, t: &mut Terms) -> Num uses alloc {
+    let none = np_num::none();
+    let row = recursive_body(&d,f);
+    if row == 0 || ob_bodies::arity(&d.bodies,row) != 1 || kind(&t,ob_bodies::param_carrier(&d.bodies,row,0)) != INT_C
+        || kind(&t,ob_bodies::result_carrier(&d.bodies,row)) != INT_C { return none; }
+    let v = var(ob_bodies::param(&d.bodies,row,0),&mut t);
+    let root = ob_bodies::body_term(&d.bodies,row);
+    let at = conditional(kind(&t,root));
+    if at == NO_SLOT || arg(&t,root,at) != t1(b"(>= $0 0)",v,&mut t) || !np_num::is_int(&t,arg(&t,root,at+2),0) { return none; }
+    let inner = arg(&t,root,at+1);
+    let k = conditional(kind(&t,inner));
+    if k == NO_SLOT || !is_op(&t,arg(&t,inner,k),LT) { return none; }
+    let radix = right(&t,arg(&t,inner,k));
+    let r = np_num::int_value(&t,radix);
+    if !r.good || r.v < 2 || left(&t,arg(&t,inner,k)) != v || !np_num::is_int(&t,arg(&t,inner,k+1),1) { return none; }
+    let xs = [t2(b"(/ $0 $1)",v,radix,&mut t)];
+    let child = app(f,&xs,&mut t);
+    if arg(&t,inner,k+2) != t1(b"(+ 1 $0)",child,&mut t) { return none; }
+    r
+}
+
+// One arm of the induction: the terms that the two lists must not reach
+// except through the listed observations.
+struct Arm { f: u64, list: u64, at: u64, value: u64, group: bool, split: u64, next: u64, step: bool, left_over: usize, ranges: Vec<u64>, locals: Vec<u64> }
+
+fn is_formal(m: &Arm, id: u64, t: &Terms) -> bool { arg(&t,m.list,0) == id || arg(&t,m.at,0) == id || arg(&t,m.value,0) == id }
+
+fn arm_same(m: &mut Arm, a: u64, depth: usize, t: &mut Terms) -> bool uses alloc {
+    if depth > 64 || m.left_over == 0 { return false; }
+    m.left_over -= 1;
+    let n = depth+1;
+    let k = kind(&t,a);
+    if k == VAR { return a == m.at || a == m.value || np_map::contains(&m.locals,arg(&t,a,0)); }
+    if is_atom(k) { return true; }
+    if k == NOT || k == BNOT || k == NEG || k == PROJ { let arg_part = arg(&t,a,0); return arm_same(&mut m,arg_part,n,&mut t); }
+    if k == INFIX { let arg_part_2 = arg(&t,a,1); if !arm_same(&mut m,arg_part_2,n,&mut t) { return false; } let arg_part_3 = arg(&t,a,2); return arm_same(&mut m,arg_part_3,n,&mut t); }
+    if k == APP {
+        if applies(&t,a,1) == F_LEN && arg(&t,a,1) == m.list { return true; }
+        if applies(&t,a,2) == F_GET && arg(&t,a,1) == m.list && arg(&t,a,2) == m.at { return m.step || m.group; }
+        if arg(&t,a,0) == m.f { return m.step && a == m.next; }
+        let h = kind(&t,arg(&t,a,0));
+        if h != CONST && h != SPECFN { return false; }
+        for i in 1usize..count(&t,a) { let arg_part_4 = arg(&t,a,i); if !arm_same(&mut m,arg_part_4,n,&mut t) { return false; } }
+        return true;
+    }
+    if k == FORALL {
+        if ranged_list(a,&t) != m.list { return false; }
+        let list = element_range(a,&mut m.ranges,&mut t);
+        return m.ranges.len() <= 8;
+    }
+    if k == LET {
+        let id = arg(&t,a,0);
+        let bound = arg(&t,a,2);
+        if is_formal(&m,id,&t) || !arm_same(&mut m,bound,n,&mut t) || np_map::contains(&m.locals,id) { return false; }
+        push(&mut m.locals,id);
+        let arg_part_6 = arg(&t,a,3);
+        let ok = arm_same(&mut m,arg_part_6,n,&mut t);
+        let gone = np_map::pop(&mut m.locals);
+        return ok;
+    }
+    let at = conditional(k);
+    if at == NO_SLOT { return false; }
+    // The proof binder is never shared data.
+    let id = binder_of(&t,a);
+    if id != 0 && (is_formal(&m,id,&t) || np_map::contains(&m.locals,id)) { return false; }
+    if arg(&t,a,at) == m.split { let arg_part_7 = arg(&t,a,if m.step { at+2 } else { at+1 }); return arm_same(&mut m,arg_part_7,n,&mut t); }
+    for i in at..at+3 { let arg_part_8 = arg(&t,a,i); if !arm_same(&mut m,arg_part_8,n,&mut t) { return false; } }
+    true
+}
+
+// Whether a recursion over (list, at, value) reads one cell in each step.
+// `radix` is 0 for a fixed width.
+fn coverage(d: &Definitions, f: u64, radix: i128, result_kind: u64, ranges: &mut Vec<u64>, t: &mut Terms) -> bool uses alloc {
+    let row = recursive_body(&d,f);
+    if row == 0 || !takes_list(&d,row,&t) || kind(&t,ob_bodies::result_carrier(&d.bodies,row)) != result_kind { return false; }
+    let list = var(ob_bodies::param(&d.bodies,row,0),&mut t);
+    let at = var(ob_bodies::param(&d.bodies,row,1),&mut t);
+    let value = var(ob_bodies::param(&d.bodies,row,2),&mut t);
+    let group = radix != 0;
+    let r = np_num::lit(radix,&mut t);
+    let split = if group { t2(b"(< $0 $1)",value,r,&mut t) } else { t1(b"(= $0 0)",value,&mut t) };
+    let xs = [list, t1(b"(+ $0 1)",at,&mut t), if group { t2(b"(/ $0 $1)",value,r,&mut t) } else { t1(b"(- $0 1)",value,&mut t) }];
+    let next = app(f,&xs,&mut t);
+    for side in 0usize..2 {
+        let mut m = Arm { f: f, list: list, at: at, value: value, group: group, split: split, next: next, step: side == 1, left_over: 1024, ranges: vec_new(), locals: vec_new() };
+        if !arm_same(&mut m,ob_bodies::body_term(&d.bodies,row),0,&mut t) { return false; }
+        let mut i = 0usize;
+        while i < m.ranges.len() { insert(&mut ranges,&m.ranges[i..i+2],&t); i += 2; }
+    }
+    true
+}
+fn takes_list(d: &Definitions, row: u64, t: &Terms) -> bool {
+    ob_bodies::arity(&d.bodies,row) == 3 && integers(ob_bodies::param_carrier(&d.bodies,row,0),&t)
+        && kind(&t,ob_bodies::param_carrier(&d.bodies,row,1)) == INT_C && kind(&t,ob_bodies::param_carrier(&d.bodies,row,2)) == INT_C
+}
+
+// The guard of a wrapper can use the length of the list but no element.
+fn unaffected(a: u64, list: u64, room: &mut usize, t: &Terms) -> bool {
+    if room == 0 { return false; }
+    room -= 1;
+    if applies(&t,a,1) == F_LEN && arg(&t,a,1) == list { return true; }
+    let k = kind(&t,a);
+    if k == VAR { return a != list; }
+    if k == INFIX { return unaffected(arg(&t,a,1),list,&mut room,&t) && unaffected(arg(&t,a,2),list,&mut room,&t); }
+    if k == NOT || k == NEG { return unaffected(arg(&t,a,0),list,&mut room,&t); }
+    k == INT || k == TRUE || k == FALSE || k == BTRUE || k == BFALSE
+}
+
+// A fixed-width recursion over (list, at, width) reads only the cells from
+// `at` up to `at + width`, when the length and the element ranges agree.
+pub fn fixed_width_ranges(d: &Definitions, f: u64, ranges: &mut Vec<u64>, t: &mut Terms) -> bool uses alloc { coverage(&d,f,0,INT_C,&mut ranges,&mut t) }
+
+// A true call of a wrapper over (list, at, end, mode, value) stays true for
+// another list with the same length, the same cells from `at` up to `end`
+// and the same element ranges, for 0 <= at <= end <= len and value >= 0.
+// Returns the predicate for the compact mode, or 0.
+fn wrapped(d: &Definitions, f: u64, ranges: &mut Vec<u64>, t: &mut Terms) -> u64 uses alloc {
+    let row = ob_bodies::body(&d.bodies,f);
+    if row == 0 || ob_bodies::arity(&d.bodies,row) != 5 || !integers(ob_bodies::param_carrier(&d.bodies,row,0),&t)
+        || kind(&t,ob_bodies::result_carrier(&d.bodies,row)) != PROP_C { return 0; }
+    let mut formal = [0u64; 5];
+    for i in 0usize..5 {
+        let want = if i == 3 { BOOL_C } else { INT_C };
+        if i > 0 && kind(&t,ob_bodies::param_carrier(&d.bodies,row,i)) != want { return 0; }
+        formal[i] = var(ob_bodies::param(&d.bodies,row,i),&mut t);
+    }
+    let root = ob_bodies::body_term(&d.bodies,row);
+    let mut room = 256usize;
+    if !is_op(&t,root,AND) || !unaffected(left(&t,root),formal[0],&mut room,&t) { return 0; }
+    let arms = right(&t,root);
+    if !is_op(&t,arms,AND) || !is_op(&t,left(&t,arms),IMP) || !is_op(&t,right(&t,arms),IMP) { return 0; }
+    let flag = leaf(BTRUE,&mut t);
+    let compact = eq(formal[3],flag,&mut t);
+    if left(&t,left(&t,arms)) != compact || left(&t,right(&t,arms)) != not(compact,&mut t) { return 0; }
+    // end = at + W(value) and the predicate at (list, at, value).
+    let one = right(&t,left(&t,arms));
+    if !is_op(&t,one,AND) || kind(&t,right(&t,one)) != APP || kind(&t,arg(&t,right(&t,one),0)) != SPECFN { return 0; }
+    let width = ends_at(left(&t,one),formal[2],formal[1],&t);
+    if width == 0 || kind(&t,width) != APP || count(&t,width) != 2 || arg(&t,width,1) != formal[4] { return 0; }
+    let arg_part = arg(&t,width,0);
+    let radix = groups(&d,arg_part,&mut t);
+    let codec = arg(&t,right(&t,one),0);
+    let xs = [formal[0], formal[1], formal[4]];
+    if !radix.good || right(&t,one) != app(codec,&xs,&mut t) || !coverage(&d,codec,radix.v,PROP_C,&mut ranges,&mut t) { return 0; }
+    // end = at + n and fold(list, at, n) = value.
+    let two = right(&t,right(&t,arms));
+    if !is_op(&t,two,AND) || !is_op(&t,right(&t,two),EQ) || right(&t,right(&t,two)) != formal[4] { return 0; }
+    let fixed = ends_at(left(&t,two),formal[2],formal[1],&t);
+    if fixed == 0 || !integer(fixed,&t) || np_num::int_value(&t,fixed).v < 0 { return 0; }
+    let read = left(&t,right(&t,two));
+    if kind(&t,read) != APP || kind(&t,arg(&t,read,0)) != SPECFN { return 0; }
+    let ys = [formal[0], formal[1], fixed];
+    let fold = arg(&t,read,0);
+    let wanted = app(fold,&ys,&mut t);
+    if read != wanted || !coverage(&d,fold,0,INT_C,&mut ranges,&mut t) { return 0; }
+    codec
+}
+// The n of end = at + n, or 0.
+fn ends_at(a: u64, end: u64, at: u64, t: &Terms) -> u64 {
+    if !is_op(&t,a,EQ) || left(&t,a) != end || !is_op(&t,right(&t,a),ADD) || left(&t,right(&t,a)) != at { return 0; }
+    right(&t,right(&t,a))
+}
+pub fn encoded_prefix_ranges(d: &Definitions, f: u64, ranges: &mut Vec<u64>, t: &mut Terms) -> bool uses alloc { wrapped(&d,f,&mut ranges,&mut t) != 0 }
+
+// The bounds check `let a = 0; let b = at; let c = len s; a <= b && b < c`
+// without its lets, or 0.
+fn range_check(a: u64, params: &[u64], env: &mut Vec<u64>, room: &mut usize, t: &mut Terms) -> u64 uses alloc {
+    if room == 0 { return 0; }
+    room -= 1;
+    let k = kind(&t,a);
+    if k == VAR {
+        let id = arg(&t,a,0);
+        let v = seen(&env,id);
+        if v != 0 { return v; }
+        return if np_map::contains(&params,id) { a } else { 0 };
+    }
+    if k == INT || k == FALSE { return a; }
+    if k == INFIX {
+        let op = arg(&t,a,0);
+        if op != LE && op != LT && op != AND { return 0; }
+        let arg_part = arg(&t,a,1);
+        let x = range_check(arg_part,&params,&mut env,&mut room,&mut t);
+        if x == 0 { return 0; }
+        let arg_part_2 = arg(&t,a,2);
+        let y = range_check(arg_part_2,&params,&mut env,&mut room,&mut t);
+        return if y == 0 { 0 } else { infix(op,x,y,&mut t) };
+    }
+    if applies(&t,a,1) == F_LEN {
+        let arg_part_3 = arg(&t,a,1);
+        let x = range_check(arg_part_3,&params,&mut env,&mut room,&mut t);
+        return if x == 0 { 0 } else { seq_len(x,&mut t) };
+    }
+    let id = binder_of(&t,a);
+    if id != 0 && (np_map::contains(&params,id) || seen(&env,id) != 0) { return 0; }
+    if k == LET {
+        if kind(&t,arg(&t,a,1)) != INT_C { return 0; }
+        let arg_part_4 = arg(&t,a,2);
+        let x = range_check(arg_part_4,&params,&mut env,&mut room,&mut t);
+        if x == 0 { return 0; }
+        push(&mut env,id);
+        push(&mut env,x);
+        let arg_part_5 = arg(&t,a,3);
+        let out = range_check(arg_part_5,&params,&mut env,&mut room,&mut t);
+        let e2 = np_map::pop(&mut env);
+        let e1 = np_map::pop(&mut env);
+        return out;
+    }
+    let at = conditional(k);
+    if at == NO_SLOT || kind(&t,arg(&t,a,at+2)) != FALSE { return 0; }
+    let arg_part_6 = arg(&t,a,at);
+    let x = range_check(arg_part_6,&params,&mut env,&mut room,&mut t);
+    if x == 0 { return 0; }
+    let arg_part_7 = arg(&t,a,at+1);
+    let y = range_check(arg_part_7,&params,&mut env,&mut room,&mut t);
+    if y == 0 { return 0; }
+    let parts = [x, y];
+    conj(&parts,&mut t)
+}
+
+// The radix of an exact canonical byte encoding: a true call at (list, at,
+// value) reads the low digit and, below the continuation mark, recurses on
+// value / radix.
+pub fn radix_codec_radix(d: &Definitions, f: u64, t: &mut Terms) -> Num uses alloc {
+    let none = np_num::none();
+    let row = recursive_body(&d,f);
+    if row == 0 || !takes_list(&d,row,&t) || kind(&t,ob_bodies::result_carrier(&d.bodies,row)) != PROP_C { return none; }
+    let ids = [ob_bodies::param(&d.bodies,row,0), ob_bodies::param(&d.bodies,row,1), ob_bodies::param(&d.bodies,row,2)];
+    let s = var(ids[0],&mut t);
+    let at = var(ids[1],&mut t);
+    let v = var(ids[2],&mut t);
+    let root = ob_bodies::body_term(&d.bodies,row);
+    let c0 = conditional(kind(&t,root));
+    if c0 == NO_SLOT || kind(&t,arg(&t,root,c0+2)) != FALSE { return none; }
+    let guard = arg(&t,root,c0);
+    if !is_op(&t,guard,AND) || ranged_list(left(&t,guard),&t) != s || right(&t,guard) != t1(b"(>= $0 0)",v,&mut t) { return none; }
+    let body = arg(&t,root,c0+1);
+    let c1 = conditional(kind(&t,body));
+    if c1 == NO_SLOT || kind(&t,arg(&t,body,c1+2)) != FALSE { return none; }
+    let mut env: Vec<u64> = vec_new();
+    let mut room = 64usize;
+    let arg_part = arg(&t,body,c1);
+    let bounds = range_check(arg_part,&ids,&mut env,&mut room,&mut t);
+    if bounds == 0 || bounds != t2(b"(& (<= 0 $0) (< $0 (Makoto.Seq.len $1)))",at,s,&mut t) { return none; }
+    let step = arg(&t,body,c1+1);
+    let c2 = conditional(kind(&t,step));
+    if c2 == NO_SLOT || !is_op(&t,arg(&t,step,c2),LT) { return none; }
+    let radix = right(&t,arg(&t,step,c2));
+    let r = np_num::int_value(&t,radix);
+    let cell = seq_get(s,at,&mut t);
+    if !r.good || r.v < 2 || left(&t,arg(&t,step,c2)) != v || arg(&t,step,c2+1) != eq(cell,v,&mut t) { return none; }
+    let more = arg(&t,step,c2+2);
+    let c3 = conditional(kind(&t,more));
+    if c3 == NO_SLOT || kind(&t,arg(&t,more,c3+2)) != FALSE { return none; }
+    let digit = t3(b"(= $0 (+ $1 (% $2 $1)))",cell,radix,v,&mut t);
+    let xs = [s, t1(b"(+ $0 1)",at,&mut t), t2(b"(/ $0 $1)",v,radix,&mut t)];
+    if arg(&t,more,c3) != digit || arg(&t,more,c3+1) != app(f,&xs,&mut t) { return none; }
+    r
+}
+
+// The compact predicate that a checked wrapper selects, or 0.
+pub fn prefix_codec(d: &Definitions, f: u64, t: &mut Terms) -> u64 uses alloc {
+    let mut ranges: Vec<u64> = vec_new();
+    let codec = wrapped(&d,f,&mut ranges,&mut t);
+    if codec == 0 || !radix_codec_radix(&d,codec,&mut t).good { return 0; }
+    codec
+}

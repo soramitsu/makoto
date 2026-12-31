@@ -77,8 +77,9 @@ fn name_type(c: &mut Core, b: &mut Scope, s: &[u8], root: usize, p: usize, fuel:
     return items::constant_type(&s, decl);
 }
 
-// The index of the field of a struct named at p, or NONE.
-pub fn field_index(c: &Core, s: &[u8], ty: usize, p: usize) -> usize {
+// The index of the field of a struct named at p, or NONE. Only the module
+// of a struct sees the fields that are not public.
+pub fn field_index(c: &Core, b: &Scope, s: &[u8], ty: usize, p: usize) -> usize {
     if core::shape(&c, ty) != core::STRUCT { return NONE; }
     let d = core::definition(&c, ty);
     let count = core::member_count(&c, d);
@@ -86,7 +87,12 @@ pub fn field_index(c: &Core, s: &[u8], ty: usize, p: usize) -> usize {
     while i < count
         decreases count - i
     {
-        if same_token(&s, core::member_name_first(&c, d, i), p) { return i; }
+        let name = core::member_name_first(&c, d, i);
+        if same_token(&s, name, p) {
+            let k = scope::token_at(&b, name);
+            if at(&s, b.tokens[k - 1] as usize, b"pub") || symbols::same_module(&b.table, &s, p, name) { return i; }
+            return NONE;
+        }
         i += 1;
     }
     return NONE;
@@ -116,7 +122,7 @@ pub fn place_type(c: &mut Core, b: &mut Scope, s: &[u8], root: usize, first: usi
             ty = core::USIZE;
             p = next(&s, next(&s, next(&s, q)));
         } else if at(&s, p, b".") {
-            let i = field_index(&c, &s, ty, q);
+            let i = field_index(&c, &b, &s, ty, q);
             if i == NONE { return 0; }
             ty = core::field_type(&c, core::definition(&c, ty), i);
             p = next(&s, q);
@@ -195,6 +201,11 @@ pub fn natural(c: &mut Core, b: &mut Scope, s: &[u8], root: usize, first: usize,
         if ch(&s, first) == 98 && ch(&s, first + 1) == 34 { return items::BYTES; }
         return name_type(&mut c, &mut b, &s, root, first, depth);
     }
+    if at(&s, rest, b"?") && next(&s, rest) == limit {
+        let ty = name_type(&mut c, &mut b, &s, root, first, depth);
+        if ty == 0 || core::shape(&c, ty) != core::OPTION { return 0; }
+        return core::element(&c, ty);
+    }
     let op = pivot(&s, first, limit);
     if op == first { return 0; }
     if op < limit {
@@ -215,8 +226,19 @@ pub fn natural(c: &mut Core, b: &mut Scope, s: &[u8], root: usize, first: usize,
         if next(&s, close) != limit { return 0; }
         return array_type(&mut c, &mut b, &s, root, first, close, depth);
     }
+    if at(&s, first, b"Some") && at(&s, rest, b"(") {
+        let inner = next(&s, rest);
+        let close = shut(&b, &s, rest);
+        let mut e = core::UNIT;
+        if !at(&s, inner, b"(") || !at(&s, next(&s, inner), b")") { e = natural(&mut c, &mut b, &s, root, inner, close, depth); }
+        if e == 0 { return 0; }
+        return core::intern(&mut c, core::OPTION, e, NONE);
+    }
+    // A bound of an integer type, such as u8::MAX.
+    if at(&s, rest, b"::") && type_at(&s, first) != 0 { return type_at(&s, first); }
     if !ident(&s, first) { return 0; }
     let post = items::after_path(&s, first);
+    if items::variant_at(&s, first) != NONE || items::literal_at(&s, first) < limit { return items::value_type(&mut c, &b, &s, first); }
     if at(&s, post, b"(") {
         let mut ty: usize = 0;
         let f = items::find_func(&c, &mut b, &s, first);
@@ -234,7 +256,6 @@ pub fn natural(c: &mut Core, b: &mut Scope, s: &[u8], root: usize, first: usize,
         return 0;
     }
     if at(&s, rest, b"::") {
-        if type_at(&s, first) != 0 { return type_at(&s, first); }
         if post != limit { return 0; }
         let decl = items::find_constant(&mut b, &s, first);
         if decl == NONE { return 0; }

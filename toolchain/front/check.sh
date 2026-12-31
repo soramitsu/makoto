@@ -6,6 +6,8 @@
 # cases.txt holds the diagnostics that the Rust front end of revision
 # 48cecfbf printed for each case. The form of the file is described in
 # fr_test_main.mkt.
+# cases_items.txt holds cases in the same form that need the items pass. They
+# are not run until it exists.
 set -eu
 root=$(CDPATH='' cd "$(dirname "$0")/../.." && pwd -P)
 cd "$root"

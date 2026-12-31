@@ -48,16 +48,29 @@ has removed copies and folded constants. `wasm_fuel` repeats that
 translation, so a module runs out of fuel at the same place. It only
 decides amounts. The interpreter runs the validated module itself.
 
-These modules are refused although wasmi 0.40.0 accepts them:
+These are refused although wasmi 0.40.0 accepts the module. In the first
+two cases it crashes or never ends:
 
-- `return_call` and `return_call_indirect` to a host function. wasmi reads
-  the wrong frame there.
-- Functions so long that a conditional branch spans more than 32,767
-  instructions of wasmi, where wasmi stops the process or loops for ever.
+- A tail call to a host function.
+- A conditional branch over more than 32,767 of wasmi's instructions, back
+  to a loop or after `and`, `or` or `xor` with a small constant.
 - `memory.grow` by more than 65,536 pages, and `table.grow` without enough
-  fuel, stop the generator. In wasmi they return -1.
-- A run that repeats 2,500,000,000 instructions that cost no fuel, or holds
-  8,388,608 values at once.
+  fuel. In wasmi they return -1, here they stop the generator like every
+  other failed growth.
+- A run of more than 2,500,000,000 instructions, or one that holds 8,388,608
+  values at once. wasmi takes no fuel for instructions that it removes.
+
+## Files
+
+A file and every directory above it, up to the package, must not be a link.
+Outputs are staged in `src/.kamotsu-generate-PID-N` and renamed into place,
+and a failure puts the old files back. `generate` holds the same lock on the
+package directory as the former host.
+
+The former host also worked relative to open directories and flushed new
+files to disk. [toolchain/host](../host/host_calls.mkt) has no calls for
+these. A directory that another program replaces during a run is only
+noticed because each file is looked at again after it was read.
 
 ## Tests
 

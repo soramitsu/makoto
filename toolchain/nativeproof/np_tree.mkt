@@ -1,0 +1,220 @@
+// Replay of a derivation tree in preorder. The steps only select rules and
+// translations of leaves. Every premise, variable and conclusion comes from
+// the goal at hand, and every leaf adds its branches for the arithmetic.
+use np_cases::normalize;
+use np_cert::BY;
+use np_cert::CALL;
+use np_cert::CODEC;
+use np_cert::CONDITION;
+use np_cert::CONTRACTS;
+use np_cert::EXISTS_VALUE;
+use np_cert::GUARDS;
+use np_cert::INTRO;
+use np_cert::INVERT;
+use np_cert::LEFT;
+use np_cert::PREMISE;
+use np_cert::RECORDS;
+use np_cert::RECURRENCE;
+use np_cert::REFUTE;
+use np_cert::RIGHT;
+use np_cert::SPECIALIZE;
+use np_cert::SPLIT;
+use np_cert::STEP;
+use np_cert::WITNESS_VAR;
+use np_compute::Rules;
+use np_goal::BIND;
+use np_goal::Goal;
+use np_goal::copy_goal;
+use np_goal::fail;
+use np_goal::single_scope;
+use np_map::pop;
+use np_rows::Branches;
+use np_rows::branch_count;
+use np_rows::refuse;
+use np_rows::refuse_with;
+use np_sequent::decided;
+use np_term::choice;
+use np_term::is_op;
+use np_term::left;
+use np_term::right;
+use ob_induction::Goals;
+use ob_induction::add_goal;
+use ob_induction::goal_at;
+use ob_induction::new_goals;
+use ob_term::AND;
+use ob_term::EXISTS;
+use ob_term::FALSE;
+use ob_term::IFF;
+use ob_term::INT_C;
+use ob_term::NOT;
+use ob_term::OR;
+use ob_term::Terms;
+use ob_term::arg;
+use ob_term::imp;
+use ob_term::kind;
+use ob_term::leaf;
+use ob_term::not;
+use ob_term::push;
+
+const MAX_STEPS: usize = 128;
+const MAX_DEPTH: u64 = 12;
+
+fn limit(g: &mut Goal, t: &mut Terms) -> bool uses alloc { fail(&mut g,b"native proof limit: derivation tree",&mut t) }
+
+fn with_claim(out: &mut Goals, g: &Goal, claim: u64) uses alloc {
+    let mut p = copy_goal(&g);
+    p.claim = claim;
+    add_goal(&mut out,&p);
+}
+
+// Open the claim, or take its connective apart.
+fn intro(g: &mut Goal, out: &mut Goals, t: &mut Terms) -> bool uses alloc {
+    let before = g.claim;
+    if !np_open::open_frames(&mut g,&mut t) { return false; }
+    let a = g.claim;
+    if is_op(&t,a,AND) { with_claim(&mut out,&g,left(&t,a)); with_claim(&mut out,&g,right(&t,a)); return true; }
+    if is_op(&t,a,IFF) {
+        let x = left(&t,a);
+        let y = right(&t,a);
+        let there = imp(x,y,&mut t);
+        let back = imp(y,x,&mut t);
+        with_claim(&mut out,&g,there);
+        with_claim(&mut out,&g,back);
+        return true;
+    }
+    if kind(&t,a) == NOT {
+        let x = arg(&t,a,0);
+        let no = leaf(FALSE,&mut t);
+        let claim = imp(x,no,&mut t);
+        with_claim(&mut out,&g,claim);
+        return true;
+    }
+    if decided(a,&t) {
+        let at = choice(kind(&t,a));
+        let c = arg(&t,a,at);
+        let x = arg(&t,a,at+1);
+        let y = arg(&t,a,at+2);
+        let first = imp(c,x,&mut t);
+        let otherwise = not(c,&mut t);
+        let second = imp(otherwise,y,&mut t);
+        with_claim(&mut out,&g,first);
+        with_claim(&mut out,&g,second);
+        return true;
+    }
+    if a == before { return fail(&mut g,b"no right introduction",&mut t); }
+    add_goal(&mut out,&g);
+    true
+}
+
+// Take the premise at a position apart.
+fn premise(g: &mut Goal, index: u64, out: &mut Goals, t: &mut Terms) -> bool uses alloc {
+    if index >= g.hyps.len() as u64 { return fail(&mut g,b"invalid premise index",&mut t); }
+    let i = index as usize;
+    let h = g.hyps[i];
+    if kind(&t,h) == EXISTS { if !ob_equations::open_existential(&mut g,i,&mut t) { return false; } }
+    else if is_op(&t,h,OR) { g.hyps[i] = left(&t,h); add_goal(&mut out,&g); g.hyps[i] = right(&t,h); }
+    else if is_op(&t,h,AND) { g.hyps[i] = left(&t,h); push(&mut g.hyps,right(&t,h)); }
+    else { return fail(&mut g,b"expected an existential, disjunctive or conjunctive premise",&mut t); }
+    add_goal(&mut out,&g);
+    true
+}
+
+// Prove an existential claim at a variable of the goal.
+fn witness_variable(g: &mut Goal, i: u64, t: &mut Terms) -> bool uses alloc {
+    if i >= (g.binders.len()/BIND) as u64 || kind(&t,g.claim) != EXISTS { return limit(&mut g,&mut t); }
+    let mut why = 0u64;
+    let claim = np_logic::instantiated(&g,g.claim,g.binders[BIND*(i as usize)],&mut why,&mut t);
+    if claim == 0 { if g.why == 0 { g.why = why; } return false; }
+    g.claim = claim;
+    true
+}
+// Prove it at a literal, given modulo 2^64.
+fn witness_literal(g: &mut Goal, v: u64, t: &mut Terms) -> bool uses alloc {
+    if kind(&t,g.claim) != EXISTS { return fail(&mut g,b"expected an integer existential",&mut t); }
+    if kind(&t,arg(&t,g.claim,1)) != INT_C { return fail(&mut g,b"expected an integer existential",&mut t); }
+    let mut n = v as i128;
+    if v >= 9223372036854775808 { n = n-18446744073709551616; }
+    let x = np_num::lit(n,&mut t);
+    let outer = np_goal::outer_table(&g);
+    let mut w = np_instantiate::work_of(8192);
+    let b = arg(&t,g.claim,0);
+    let body = arg(&t,g.claim,2);
+    let claim = np_instantiate::instance(body,np_instantiate::one(b,x),&outer,0,&mut w,&mut t);
+    if claim == 0 { return limit(&mut g,&mut t); }
+    g.claim = claim;
+    true
+}
+
+// Append the goals that a step leaves, before their simplification.
+fn apply(r: &Rules, code: u64, x: u64, y: u64, g: &mut Goal, out: &mut Goals, t: &mut Terms) -> bool uses alloc {
+    if code == INTRO { return intro(&mut g,&mut out,&mut t); }
+    if code == PREMISE { return premise(&mut g,x,&mut out,&mut t); }
+    if code == CONDITION { return np_observed::condition(&mut g,x,&mut out,&mut t); }
+    let mut ok = true;
+    if code == GUARDS { np_guards::simplify(&mut g,&mut t); }
+    else if code == CALL { ok = np_observed::call(&r,&mut g,x,&mut t); }
+    else if code == INVERT { ok = np_invert::prepare(&r,&mut g,&mut t); }
+    else if code == REFUTE { ok = np_logic::refutation(&mut g,&mut t); }
+    else if code == SPECIALIZE { ok = np_logic::specialize(&mut g,x,y,&mut t); }
+    else if code == WITNESS_VAR { ok = witness_variable(&mut g,x,&mut t); }
+    else if code == EXISTS_VALUE { ok = witness_literal(&mut g,x,&mut t); }
+    else if code == CODEC { ok = np_codec::strengthen(&r.d,&mut g,&mut t); }
+    else if code == CONTRACTS { ok = np_predicates::expose(&r.d,&mut g,&mut t); }
+    else if code == RECURRENCE { ok = ob_equations::recursive_equations(&r.d,&mut g,&mut t); }
+    else if code == RECORDS { ok = np_relational::relational(&r,&mut g,&mut t); }
+    else if code == LEFT || code == RIGHT {
+        if !is_op(&t,g.claim,OR) { return fail(&mut g,b"expected a disjunctive conclusion",&mut t); }
+        g.claim = if code == LEFT { left(&t,g.claim) } else { right(&t,g.claim) };
+    } else { return fail(&mut g,b"unknown proof step",&mut t); }
+    if ok { add_goal(&mut out,&g); }
+    ok
+}
+
+// Append the simplified goals that a step leaves.
+fn expand(r: &Rules, code: u64, x: u64, y: u64, g: &mut Goal, out: &mut Goals, t: &mut Terms) -> bool uses alloc {
+    if !single_scope(&mut g,&mut t) { return false; }
+    if code == SPLIT { return np_steps::split_at(&r,&mut g,x as usize,&mut out,&mut t); }
+    let mut parts = new_goals();
+    if !apply(&r,code,x,y,&mut g,&mut parts,&mut t) { return false; }
+    for i in 0usize..parts.starts.len() {
+        let mut p = goal_at(&parts,i);
+        if !normalize(&mut p,&mut t) { g.why = p.why; return false; }
+        add_goal(&mut out,&p);
+    }
+    true
+}
+
+// Add the branches of all leaves. `most` is the number of weight vectors.
+pub fn replay(r: &Rules, g: &mut Goal, steps: &[u64], most: usize, out: &mut Branches, t: &mut Terms) -> bool uses alloc {
+    let n = steps.len()/STEP;
+    if n == 0 || n > MAX_STEPS { return refuse(&mut out,b"native proof limit: derivation tree",&mut t); }
+    if steps[0] != GUARDS { if !normalize(&mut g,&mut t) { return refuse_with(&mut out,g.why); } }
+    let mut all = new_goals();
+    let mut todo: Vec<u64> = vec_new();
+    let mut depths: Vec<u64> = vec_new();
+    np_sequent::stack(&mut all,&mut todo,&g);
+    push(&mut depths,0);
+    for i in 0usize..n {
+        let code = steps[STEP*i];
+        let x = steps[STEP*i+1];
+        if todo.len() == 0 { return refuse(&mut out,b"trailing native derivation step",&mut t); }
+        let depth = pop(&mut depths);
+        let at = pop(&mut todo) as usize;
+        let mut p = goal_at(&all,at);
+        if depth > MAX_DEPTH { return refuse(&mut out,b"native proof limit: derivation tree",&mut t); }
+        if code == BY {
+            if !np_translate::matrices(&r,x,&mut p,&mut out,&mut t) { return false; }
+            if branch_count(&out) > most { return refuse(&mut out,b"derivation witnesses missing",&mut t); }
+            continue;
+        }
+        let from = all.starts.len();
+        if !expand(&r,code,x,steps[STEP*i+2],&mut p,&mut all,&mut t) { return refuse_with(&mut out,p.why); }
+        let made = all.starts.len()-from;
+        if made == 0 || todo.len()+made > MAX_STEPS { return refuse(&mut out,b"native proof limit: derivation tree",&mut t); }
+        // The first goal is the next one.
+        let mut j = made;
+        while j > 0 { j -= 1; push(&mut todo,(from+j) as u64); push(&mut depths,depth+1); }
+    }
+    if todo.len() > 0 { return refuse(&mut out,b"incomplete native derivation tree",&mut t); }
+    true
+}

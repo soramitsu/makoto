@@ -1,0 +1,664 @@
+// Release of a package (kotowari/05-toolchain.md sections 2 and 4 to 7). A
+// caller that has the front end, the proof checker and the backend calls, in
+// order, with its own work between the steps:
+//
+//   let mut r = rel_release::release(json, locked);
+//   building(r, k, p)
+//   approve(r, k, p, path, reviews, files)
+//                                    signed reviews, the operator's policy at
+//                                    path when not empty, and the demands
+//                                    that no build of this stage can meet
+//   goals(r, g, goals, files)        the assumption ledger must be empty
+//   identify(r, t, tool, g, goals, name, files)
+//                                    the toolchain of the lock. name is the
+//                                    proof profile that rel_profile selected
+//   locked(r, k, p, g, goals, w, plans, lock, files)
+//                                    warns of stale scripts. With --locked,
+//                                    the committed lock must be the one that
+//                                    is regenerated, before any proof starts
+//   attempting(r, count, jobs)       the replay base is ready
+//   attempted(r, id, q, outcome, cached)
+//                                    one goal is finished
+//   proved(r, k, p, s, core, g, goals, w, plans, q, outcomes, lock, path, files)
+//                                    every goal must be proved and pass the
+//                                    policy for contracts. Without --locked,
+//                                    writes the lock at path
+//   built(r, size, n, native, reproduced)
+//                                    the status lines of the backend
+//   certify(r, k, p, s, core, t, tool, g, goals, q, outcomes, bytes, n,
+//           native, measured, reproduced, b, files)
+//                                    the certificate, the floor and the
+//                                    policies. b holds the accepted evidence
+//   staged(r, out, k, p, bytes, b, stage)
+//                                    writes the generation into the new
+//                                    private directory out, which stage, made
+//                                    by rel_publish::nowhere, then names
+//   ready(r, target, stage)          locks the store and fixes the modes
+//   publish(r, k, p, root, target, problem, s, core)
+//                                    installs it. problem says why the
+//                                    sources of a pinned release are bad
+//
+// Each returns false when the release ends there, after it said why. Then
+// status(r) is the exit status: 1, or 3 when a tool or this machine failed.
+// refuse(r, list, files) and failed(r, code, words) report failures of the
+// caller's own steps, and close(r) ends every release, also after a failure:
+// it gives up the lock of the store.
+//
+// The inputs are those of rel_assemble and rel_profile. In addition:
+//   plans     a list of w with one table {proof, stale} for each goal. proof
+//             is the entry of the lock when the goal is proved, `portfolio/N`
+//             or the digest of a committed script. stale says that the script
+//             was written for another goal
+//   lock      the committed Kamotsu.lock, with there = false without a file.
+//             requested says that the user named another profile than the lock
+//             or the manifest select
+//   measured  the digest that the backend took of the program, empty for a
+//             library, whose bytes are its canonical Core
+//   bytes, reproduced
+//             the first of two independent builds, and whether the second had
+//             the same bytes (rel_artifact::programs). For a library, whether
+//             reading and checking the package again gave the same sources,
+//             the same source lock and the same Core
+//   problem   for a certificate of format 2, the caller writes NAME.sources
+//             into out after `staged`, and checks it after `ready` against
+//             the lock that the certificate binds
+//
+// A release never writes a source file. Only the lock, target/releases and
+// target/release change.
+
+use cert_evidence::Bundle;
+use cert_text::List;
+use cert_text::copy;
+use cert_text::fill;
+use cert_text::put;
+use cert_value::Doc;
+use cert_value::NONE;
+use cert_value::at;
+use cert_value::find;
+use cert_value::first;
+use cert_value::next;
+use cert_value::text;
+use diag::Diagnostics;
+use diag::Sources;
+use rel_core::Core;
+use rel_log::Log;
+
+const PLAN: [u8; 15] = b"proof s\nstale f";
+const STALE: [u8; 143] = b"the script for `{}` is stale; it is retried against the regenerated goal (a release never rewrites sources; `kamotsu prove` updates the header)";
+
+pub struct Committed { pub bytes: Vec<u8>, pub there: bool, pub requested: bool }
+
+// v holds the operator's policy or NONE, id the toolchain record and d the
+// certificate, whose canonical text is in text.
+pub struct Release {
+    pub log: Log,
+    pub locked: bool,
+    end: i32,
+    v: Doc,
+    policy: usize,
+    signed: List,
+    id: Doc,
+    identity: usize,
+    base: Vec<u8>,
+    d: Doc,
+    root: usize,
+    pub text: Vec<u8>,
+    pub digest: Vec<u8>,
+    objects: usize,
+    store: rel_publish::Session,
+}
+
+pub fn release(json: bool, locked: bool) -> Release uses alloc {
+    let log = rel_log::log(json);
+    let v = cert_value::new();
+    let signed = cert_text::list();
+    let id = cert_value::new();
+    let d = cert_value::new();
+    let store = rel_publish::empty();
+    Release { log: log, locked: locked, end: 1, v: v, policy: NONE, signed: signed, id: id, identity: NONE, base: vec_new(), d: d, root: NONE,
+        text: vec_new(), digest: vec_new(), objects: 0, store: store }
+}
+
+pub fn status(r: &Release) -> i32 { r.end }
+pub fn close(r: &mut Release) uses fs { rel_publish::finish(&mut r.store); }
+
+fn say(r: &mut Release, component: &[u8], words: &[u8]) uses alloc { rel_log::status(&mut r.log,&component,&words); }
+
+pub fn refuse(r: &mut Release, list: &Diagnostics, files: &Sources) uses alloc { rel_log::diagnostics(&mut r.log,&list,&files); }
+
+pub fn failed(r: &mut Release, code: &[u8], words: &[u8]) uses alloc {
+    let mut list = diag::diagnostics();
+    diag::error(&mut list,&code,diag::generated(),&words);
+    let none = diag::sources();
+    refuse(&mut r,&list,&none);
+}
+
+fn decimal(n: usize) -> Vec<u8> uses alloc {
+    let mut out: Vec<u8> = vec_new();
+    cert_text::number(&mut out,n as u64);
+    out
+}
+
+fn same(a: &[u8], b: &[u8]) -> bool { std::byte_index::compare(&a,&b) == 0 }
+fn named(k: &Doc, p: usize) -> Vec<u8> uses alloc { text(&k,find(&k,p,b"name")) }
+fn profile(r: &Release) -> Vec<u8> uses alloc { text(&r.id,find(&r.id,r.identity,b"saniwa_profile")) }
+
+pub fn building(r: &mut Release, k: &Doc, p: usize) uses alloc {
+    let name = named(&k,p);
+    let version = text(&k,find(&k,p,b"version"));
+    let mut words = fill(b"building {} {} (release",&name,&version,b"");
+    if r.locked { put(&mut words,b", locked"); }
+    put(&mut words,b")");
+    say(&mut r,b"Kamotsu",&words);
+}
+
+fn put_reasons(list: &mut Diagnostics, reasons: &cert_verdict::Reasons, prefix: &[u8]) uses alloc {
+    for i in 0usize..cert_verdict::count(&reasons) { cert_verdict::report(&reasons,i,&prefix,&mut list); }
+}
+
+pub fn approve(r: &mut Release, k: &Doc, p: usize, path: &[u8], reviews: &rel_review::Request, files: &Sources) -> bool uses alloc, env, fs {
+    let mut list = diag::diagnostics();
+    if path.len() > 0 {
+        let mut own = diag::sources();
+        let made = rel_verify::read_policy(&path,&mut r.v,&mut own,&mut list);
+        r.policy = made;
+        if made == NONE { refuse(&mut r,&list,&own); return false; }
+    }
+    if !rel_review::verify(&k,p,&r.v,r.policy,&reviews,&mut r.signed,&mut list,&mut r.log) { refuse(&mut r,&list,&files); return false; }
+    let mut own = cert_verdict::reasons();
+    cert_verdict::refusals(&k,find(&k,p,b"policy"),&mut own);
+    if r.policy != NONE { cert_verdict::refusals(&r.v,r.policy,&mut own); }
+    put_reasons(&mut list,&own,b"");
+    let mut n = first(&k,find(&k,p,b"dependencies"));
+    while n != NONE {
+        let mut other = cert_verdict::reasons();
+        cert_verdict::refusals(&k,find(&k,n,b"policy"),&mut other);
+        let name = named(&k,n);
+        let prefix = fill(b"dependency `{}`: ",&name,b"",b"");
+        put_reasons(&mut list,&other,&prefix);
+        n = next(&k,n);
+    }
+    if diag::count(&list) == 0 { return true; }
+    refuse(&mut r,&list,&files);
+    failed(&mut r,b"K0303",b"release refused: the package policy demands what no stage S0 build can provide");
+    false
+}
+
+fn goal_count(g: &Doc, goals: usize) -> usize { cert_value::size(&g,find(&g,goals,b"obligations")) }
+
+pub fn goals(r: &mut Release, g: &Doc, goals: usize, files: &Sources) -> bool uses alloc {
+    let n = decimal(goal_count(&g,goals));
+    let definitions = text(&g,find(&g,goals,b"definitions"));
+    let words = fill(b"generated {} obligations and their goals (definitions {})",&n,&definitions,b"");
+    say(&mut r,b"Ukehi",&words);
+    let mut list = diag::diagnostics();
+    if rel_admit::ledger(&g,goals,&mut list) { return true; }
+    refuse(&mut r,&list,&files);
+    let m = decimal(cert_value::size(&g,find(&g,goals,b"ledger")));
+    let why = fill(b"release refused: the assumption ledger has {} entries; a release requires it to be empty, used or not",&m,b"",b"");
+    failed(&mut r,b"K0302",&why);
+    false
+}
+
+pub fn identify(r: &mut Release, t: &Doc, tool: usize, g: &Doc, goals: usize, name: &[u8], files: &Sources) -> bool uses alloc {
+    let mut list = diag::diagnostics();
+    let made = rel_profile::identity(&t,tool,&name,&mut r.id,&mut list);
+    r.identity = made;
+    if made == NONE { refuse(&mut r,&list,&files); r.end = 3; return false; }
+    let base = rel_profile::base(&r.id,made,&t,tool,&g,goals);
+    put(&mut r.base,&base);
+    true
+}
+
+/// The plans as an input: one for each goal.
+pub fn check_plans(w: &Doc, plans: usize, g: &Doc, goals: usize, problem: &mut Vec<u8>) -> bool uses alloc {
+    if cert_value::kind(&w,plans) != cert_value::ARRAY || cert_value::size(&w,plans) != goal_count(&g,goals) {
+        put(&mut problem,b"the producer planned a different number of proofs than the compiler generated goals");
+        return false;
+    }
+    let mut n = first(&w,plans);
+    while n != NONE {
+        if !rel_package::shaped(&w,n,&PLAN,b"plans.",&mut problem) { return false; }
+        let method = text(&w,find(&w,n,b"proof"));
+        if !cert_lock::is_proof(&method) { put(&mut problem,b"the package input is malformed at `plans.proof`"); return false; }
+        n = next(&w,n);
+    }
+    true
+}
+
+// The lock with the identity of this toolchain and the trees of the linked
+// packages. Entries are added by the caller.
+fn new_lock(r: &Release, k: &Doc, p: usize, d: &mut Doc) -> usize uses alloc {
+    let root = cert_value::table(&mut d);
+    cert_value::put_integer(&mut d,root,b"lock",1);
+    let id = cert_value::graft(&mut d,&r.id,r.identity);
+    cert_value::member(&mut d,root,b"toolchain",id);
+    let trees = cert_value::put_table(&mut d,root,b"dependencies");
+    let mut n = first(&k,find(&k,p,b"dependencies"));
+    while n != NONE {
+        let name = named(&k,n);
+        let tree = text(&k,find(&k,n,b"tree"));
+        cert_value::put_text(&mut d,trees,&name,&tree);
+        n = next(&k,n);
+    }
+    let entries = cert_value::put_array(&mut d,root,b"obligation");
+    root
+}
+
+fn put_entry(d: &mut Doc, entries: usize, id: &[u8], goal: &[u8], method: &[u8]) uses alloc {
+    let row = cert_value::table(&mut d);
+    cert_value::put_text(&mut d,row,b"id",&id);
+    cert_value::put_text(&mut d,row,b"goal",&goal);
+    if method.len() > 0 { cert_value::put_text(&mut d,row,b"proof",&method); }
+    cert_value::push(&mut d,entries,row);
+}
+
+// The lock that a build records when every attempt is accepted.
+fn intended(r: &Release, k: &Doc, p: usize, g: &Doc, goals: usize, w: &Doc, plans: usize, d: &mut Doc, list: &mut Diagnostics) -> usize uses alloc {
+    let root = new_lock(&r,&k,p,&mut d);
+    let entries = find(&d,root,b"obligation");
+    let mut goal = first(&g,find(&g,goals,b"obligations"));
+    let mut plan = first(&w,plans);
+    while goal != NONE && plan != NONE {
+        let id = text(&g,find(&g,goal,b"id"));
+        let digest = text(&g,find(&g,goal,b"goal"));
+        let method = text(&w,find(&w,plan,b"proof"));
+        put_entry(&mut d,entries,&id,&digest,&method);
+        goal = next(&g,goal);
+        plan = next(&w,plan);
+    }
+    let good = cert_lock::arrange(&mut d,root,&mut list);
+    if good { root } else { NONE }
+}
+
+// The lock is no source text of the package, so its reports have no place.
+fn read_lock(lock: &Committed, list: &mut Diagnostics, d: &mut Doc) -> usize uses alloc {
+    let words = cert_text::lossy(&lock.bytes);
+    let nowhere = diag::generated();
+    cert_lock::read(&words,nowhere.file,&mut list,&mut d)
+}
+
+fn compare_lock(r: &mut Release, k: &Doc, p: usize, g: &Doc, goals: usize, w: &Doc, plans: usize, lock: &Committed, files: &Sources) -> bool uses alloc {
+    if !lock.there {
+        failed(&mut r,b"K0305",b"release refused: --locked, but the package has no Kamotsu.lock (run `kamotsu prove`)");
+        return false;
+    }
+    let mut a = cert_value::new();
+    let mut list = diag::diagnostics();
+    let old_lock = read_lock(&lock,&mut list,&mut a);
+    if old_lock == NONE {
+        refuse(&mut r,&list,&files);
+        failed(&mut r,b"K0305",b"release refused: Kamotsu.lock cannot be read (--locked)");
+        return false;
+    }
+    let mut b = cert_value::new();
+    let new = intended(&r,&k,p,&g,goals,&w,plans,&mut b,&mut list);
+    if new == NONE { refuse(&mut r,&list,&files); return false; }
+    cert_lock::check_locked(&a,old_lock,&b,new,&mut list);
+    if diag::count(&list) > 0 {
+        refuse(&mut r,&list,&files);
+        let n = decimal(diag::count(&list));
+        let words = fill(b"release refused: Kamotsu.lock is out of date ({} differences); --locked never rewrites it",&n,b"",b"");
+        failed(&mut r,b"K0305",&words);
+        return false;
+    }
+    say(&mut r,b"Kamotsu",b"Kamotsu.lock matches the regenerated goal list, goal digests and proofs");
+    true
+}
+
+pub fn locked(r: &mut Release, k: &Doc, p: usize, g: &Doc, goals: usize, w: &Doc, plans: usize, lock: &Committed, files: &Sources) -> bool uses alloc {
+    let mut list = diag::diagnostics();
+    let mut goal = first(&g,find(&g,goals,b"obligations"));
+    let mut plan = first(&w,plans);
+    while goal != NONE && plan != NONE {
+        if cert_value::is_true(&w,find(&w,plan,b"stale")) {
+            let id = text(&g,find(&g,goal,b"id"));
+            let words = fill(&STALE,&id,b"",b"");
+            diag::warning(&mut list,b"K0204",diag::generated(),&words);
+        }
+        goal = next(&g,goal);
+        plan = next(&w,plan);
+    }
+    refuse(&mut r,&list,&files);
+    if !r.locked { return true; }
+    compare_lock(&mut r,&k,p,&g,goals,&w,plans,&lock,&files)
+}
+
+pub fn attempting(r: &mut Release, count: usize, jobs: usize) uses alloc {
+    let name = profile(&r);
+    let ready = fill(b"prepared {} replay base {}",&name,&r.base,b"");
+    say(&mut r,b"Saniwa",&ready);
+    let n = decimal(count);
+    let m = decimal(jobs);
+    let words = fill(b"producing evidence for {} goals ({} at a time)",&n,&m,b"");
+    say(&mut r,b"Producer",&words);
+}
+
+pub fn attempted(r: &mut Release, id: &[u8], q: &Doc, outcome: usize, cached: bool) uses alloc {
+    if !rel_assemble::accepted(&q,outcome) {
+        let reason = text(&q,find(&q,outcome,b"reason"));
+        let code = text(&q,find(&q,outcome,b"code"));
+        let words = fill(b"no accepted evidence for {}: {} [{}]",&id,&reason,&code);
+        say(&mut r,b"Saniwa",&words);
+        return;
+    }
+    let mut axioms: Vec<u8> = vec_new();
+    let mut n = first(&q,find(&q,outcome,b"axioms"));
+    while n != NONE {
+        if axioms.len() > 0 { put(&mut axioms,b", "); }
+        let one = text(&q,n);
+        put(&mut axioms,&one);
+        n = next(&q,n);
+    }
+    if axioms.len() == 0 { put(&mut axioms,b"none"); }
+    let mut words = fill(b"accepted {}",&id,b"",b"");
+    if cached { put(&mut words,b" (cached evidence, replayed)"); }
+    let rest = fill(b" (axioms: {})",&axioms,b"",b"");
+    put(&mut words,&rest);
+    say(&mut r,b"Saniwa",&words);
+}
+
+// The entries of a finished run. A goal whose attempt did not finish on this
+// machine keeps the proof that the same toolchain recorded for it: that it is
+// inconclusive now says nothing about the goal.
+fn put_entries(d: &mut Doc, entries: usize, g: &Doc, goals: usize, w: &Doc, plans: usize, q: &Doc, outcomes: usize, a: &Doc, previous: usize) uses alloc {
+    let mut goal = first(&g,find(&g,goals,b"obligations"));
+    let mut plan = first(&w,plans);
+    let mut n = first(&q,outcomes);
+    while goal != NONE && plan != NONE && n != NONE {
+        let id = text(&g,find(&g,goal,b"id"));
+        let digest = text(&g,find(&g,goal,b"goal"));
+        let mut method: Vec<u8> = vec_new();
+        if rel_assemble::accepted(&q,n) {
+            let own = text(&w,find(&w,plan,b"proof"));
+            put(&mut method,&own);
+        } else if previous != NONE && rel_assemble::inconclusive(&q,n) {
+            let entry = cert_lock::entry(&a,previous,&id);
+            if entry != NONE && cert_value::text_is(&a,find(&a,entry,b"goal"),&digest) && find(&a,entry,b"proof") != NONE {
+                let kept = text(&a,find(&a,entry,b"proof"));
+                put(&mut method,&kept);
+            }
+        }
+        put_entry(&mut d,entries,&id,&digest,&method);
+        goal = next(&g,goal);
+        plan = next(&w,plan);
+        n = next(&q,n);
+    }
+}
+
+fn write_lock(r: &mut Release, k: &Doc, p: usize, g: &Doc, goals: usize, w: &Doc, plans: usize, q: &Doc, outcomes: usize, a: &Doc, previous: usize, path: &[u8], files: &Sources) -> bool
+uses alloc, env, fs {
+    let mut d = cert_value::new();
+    let root = new_lock(&r,&k,p,&mut d);
+    let entries = find(&d,root,b"obligation");
+    let mut kept = previous;
+    if previous != NONE && !cert_value::same(&a,find(&a,previous,b"toolchain"),&r.id,r.identity) { kept = NONE; }
+    put_entries(&mut d,entries,&g,goals,&w,plans,&q,outcomes,&a,kept);
+    let mut list = diag::diagnostics();
+    if !cert_lock::arrange(&mut d,root,&mut list) { refuse(&mut r,&list,&files); return false; }
+    let mut out: Vec<u8> = vec_new();
+    cert_lock::write(&mut out,&d,root);
+    let rc = host::publish(&path,&out);
+    if rc < 0 {
+        let why = host::message(rc);
+        let words = fill(b"cannot write Kamotsu.lock: {}",&why,b"",b"");
+        failed(&mut r,b"K0002",&words);
+        return false;
+    }
+    let n = decimal(goal_count(&g,goals));
+    let words = fill(b"wrote Kamotsu.lock ({} entries)",&n,b"",b"");
+    say(&mut r,b"Kamotsu",&words);
+    true
+}
+
+// The rules for contracts and examples, with every goal proved.
+fn passes_specification(r: &mut Release, k: &Doc, p: usize, s: &[u8], core: &Core, g: &Doc, goals: usize, files: &Sources) -> bool uses alloc {
+    let mut e = cert_value::new();
+    let examples = rel_assemble::examples(&s,&core,&g,goals,true,&mut e);
+    let mut ids = cert_text::list();
+    let mut n = first(&g,find(&g,goals,b"obligations"));
+    while n != NONE {
+        let id = text(&g,find(&g,n,b"id"));
+        cert_text::push(&mut ids,&id);
+        n = next(&g,n);
+    }
+    let order = cert_text::order(&ids);
+    let mut sorted = cert_text::list();
+    for i in 0usize..order.len() {
+        let id = cert_text::entry(&ids,order[i]);
+        cert_text::push(&mut sorted,&id);
+    }
+    let mut reasons = cert_verdict::reasons();
+    rel_assemble::specification(&k,p,&e,examples,&sorted,&mut reasons);
+    if cert_verdict::count(&reasons) == 0 { return true; }
+    let mut list = diag::diagnostics();
+    put_reasons(&mut list,&reasons,b"");
+    refuse(&mut r,&list,&files);
+    failed(&mut r,b"K0303",b"release refused: the source specification policy did not pass");
+    false
+}
+
+pub fn proved(r: &mut Release, k: &Doc, p: usize, s: &[u8], core: &Core, g: &Doc, goals: usize, w: &Doc, plans: usize, q: &Doc, outcomes: usize, lock: &Committed, path: &[u8], files: &Sources) -> bool
+uses alloc, env, fs {
+    let mut open_goals = diag::diagnostics();
+    let left = rel_admit::admit(&g,goals,&q,outcomes,&mut open_goals);
+    let good = diag::count(&open_goals) == 0;
+    if good && !passes_specification(&mut r,&k,p,&s,&core,&g,goals,&files) { return false; }
+    // Only an unsuccessful attempt can keep an older proof, and it also keeps
+    // the whole lock of another profile, whose goals may differ.
+    let mut a = cert_value::new();
+    let mut previous = NONE;
+    let mut migrating = false;
+    if !good && !r.locked {
+        let mut unread = diag::diagnostics();
+        if lock.there { previous = read_lock(&lock,&mut unread,&mut a); }
+        migrating = lock.requested;
+        let name = profile(&r);
+        if previous != NONE && !cert_value::text_is(&a,at(&a,previous,b"toolchain.saniwa_profile"),&name) { migrating = true; }
+    }
+    if !r.locked && !migrating && !write_lock(&mut r,&k,p,&g,goals,&w,plans,&q,outcomes,&a,previous,&path,&files) { return false; }
+    let all = decimal(goal_count(&g,goals));
+    if good {
+        let name = profile(&r);
+        let words = fill(b"{} replay accepted evidence for all {} goals",&name,&all,b"");
+        say(&mut r,b"Saniwa",&words);
+        return true;
+    }
+    refuse(&mut r,&open_goals,&files);
+    let count = decimal(left.count);
+    let words = fill(b"release refused: {} of {} obligations are not proved",&count,&all,b"");
+    let mut list = diag::diagnostics();
+    diag::error(&mut list,b"K0301",diag::generated(),&words);
+    if left.inconclusive > 0 {
+        let some = decimal(left.inconclusive);
+        let note = fill(b"{} of them are inconclusive: the host ran out before their attempts finished, which says nothing about their goals",&some,b"",b"");
+        diag::note(&mut list,&note);
+    }
+    refuse(&mut r,&list,&files);
+    r.end = rel_admit::status(left);
+    false
+}
+
+pub fn built(r: &mut Release, size: usize, n: &Doc, native: usize, reproduced: bool) uses alloc {
+    say(&mut r,b"Makotoc",b"native code generated (trusted back end, stage S0)");
+    let bytes = decimal(size);
+    let id = text(&n,at(&n,native,b"recipe.id"));
+    let digest = text(&n,at(&n,native,b"recipe.digest"));
+    let mut words = fill(b"built {} bytes under recipe {} ({}); a second build ",&bytes,&id,&digest);
+    if reproduced { put(&mut words,b"reproduced"); } else { put(&mut words,b"did NOT reproduce"); }
+    put(&mut words,b" the bytes");
+    say(&mut r,b"cc",&words);
+}
+
+pub fn certify(r: &mut Release, k: &Doc, p: usize, s: &[u8], core: &Core, t: &Doc, tool: usize, g: &Doc, goals: usize, q: &Doc, outcomes: usize, bytes: &[u8], n: &Doc, native: usize, measured: &[u8], reproduced: bool, b: &Bundle, files: &Sources) -> bool
+uses alloc {
+    let name = profile(&r);
+    let mut list = diag::diagnostics();
+    let root = rel_assemble::source(&k,p,&s,&core,&t,tool,&g,goals,&name,&mut r.d,&mut list);
+    r.root = root;
+    if root == NONE { refuse(&mut r,&list,&files); return false; }
+    rel_assemble::replay(&mut r.d,root,&q,outcomes);
+    rel_assemble::rebuild(&mut r.d,root,&bytes,&n,native,reproduced);
+    if measured.len() > 0 && !cert_value::text_is(&r.d,at(&r.d,root,b"artifact.digest"),&measured) {
+        failed(&mut r,b"K0104",b"the native artifact changed after the backend measured it");
+        return false;
+    }
+    let mut f = cert_value::new();
+    let facts = if reproduced { rel_assemble::facts(&k,p,b"reproduced",&r.signed,&mut f) } else { rel_assemble::facts(&k,p,b"differed",&r.signed,&mut f) };
+    if r.policy != NONE {
+        let mut outside = cert_verdict::reasons();
+        cert_verdict::evaluate(&r.v,r.policy,&r.d,root,&f,facts,&mut outside);
+        if cert_verdict::count(&outside) > 0 {
+            put_reasons(&mut list,&outside,b"");
+            refuse(&mut r,&list,&files);
+            failed(&mut r,b"K0303",b"release refused by the external verifier policy");
+            return false;
+        }
+    }
+    let mut floor = cert_verdict::reasons();
+    cert_verdict::floor(&r.d,root,&f,facts,&mut floor);
+    let mut own = cert_verdict::reasons();
+    rel_assemble::verdict(&k,p,&r.d,root,&f,facts,&mut own);
+    let policy = cert_policy::digest(&k,find(&k,p,b"policy"));
+    rel_assemble::policy(&mut r.d,root,&policy,cert_verdict::count(&own) == 0);
+    if cert_verdict::count(&floor)+cert_verdict::count(&own) > 0 {
+        put_reasons(&mut list,&floor,b"");
+        put_reasons(&mut list,&own,b"");
+        refuse(&mut r,&list,&files);
+        if reproduced { failed(&mut r,b"K0303",b"release refused by the bootstrap floor or the package policy"); }
+        else { failed(&mut r,b"K0304",b"release refused by the bootstrap floor or the package policy"); }
+        return false;
+    }
+    let words = fill(b"bootstrap floor and package policy {} pass",&policy,b"",b"");
+    say(&mut r,b"Kotowari",&words);
+    write_text(&mut r,&b,&files)
+}
+
+// The canonical text must read back as the certificate that was assembled.
+fn write_text(r: &mut Release, b: &Bundle, files: &Sources) -> bool uses alloc {
+    let mut list = diag::diagnostics();
+    if !cert_ofuda::write(&r.d,r.root,&mut list,&mut r.text) {
+        diag::note(&mut list,b"the certificate could not be written; this is a toolchain defect");
+        refuse(&mut r,&list,&files);
+        return false;
+    }
+    let mut back = cert_value::new();
+    let again = cert_ofuda::read(&r.text,&mut list,&mut back);
+    if again == NONE || !cert_value::same(&back,again,&r.d,r.root) {
+        failed(&mut r,b"K0104",b"the written Ofuda does not read back equal");
+        return false;
+    }
+    let digest = cert_ofuda::digest(&r.text);
+    put(&mut r.digest,&digest);
+    r.objects = cert_evidence::count(&b);
+    cert_evidence::check(&b,&r.d,r.root,&mut list);
+    refuse(&mut r,&list,&files);
+    diag::count(&list) == 0
+}
+
+fn not_staged(r: &mut Release, why: &[u8]) -> bool uses alloc {
+    let words = fill(b"release not published: staging failed: {}",&why,b"",b"");
+    failed(&mut r,b"K0306",&words);
+    false
+}
+
+pub fn staged(r: &mut Release, out: &[u8], k: &Doc, p: usize, bytes: &[u8], b: &Bundle, stage: &mut rel_publish::Stage) -> bool uses alloc, env, fs {
+    let name = named(&k,p);
+    // Private until the publisher gives every entry its published mode.
+    let mut rc = host_calls::sys_mkdir(&out,0o700);
+    if rc < 0 { let why = host::message(rc); return not_staged(&mut r,&why); }
+    let mut problem: Vec<u8> = vec_new();
+    let made = rel_publish::stage(&out,&mut problem);
+    if problem.len() > 0 { return not_staged(&mut r,&problem); }
+    stage.device = made.device;
+    stage.inode = made.inode;
+    put(&mut stage.path,&out);
+    let program = fill(b"{}/{}",&out,&name,b"");
+    let certificate = fill(b"{}/{}.ofuda",&out,&name,b"");
+    rc = if rel_package::is_library(&k,p) { host::write_new(&program,&bytes,0o666) } else { host::write_mode(&program,&bytes,0o755) };
+    if rc == 0 { rc = host::write_new(&certificate,&r.text,0o666); }
+    if rc < 0 { let why = host::message(rc); return not_staged(&mut r,&why); }
+    let evidence = fill(b"{}/{}.evidence",&out,&name,b"");
+    let mut list = diag::diagnostics();
+    if cert_evidence::write(&b,&evidence,&mut list) { return true; }
+    let why = cert_report::message(&list,0);
+    not_staged(&mut r,&why)
+}
+
+pub fn ready(r: &mut Release, target: &[u8], stage: &rel_publish::Stage) -> bool uses alloc, env, fs {
+    let mut problem: Vec<u8> = vec_new();
+    rel_publish::aim(&mut r.store,&target,&stage);
+    if rel_publish::begin(&mut r.store,&stage,&mut problem) { return true; }
+    failed(&mut r,b"K0306",&problem);
+    false
+}
+
+fn divergent(r: &mut Release, name: &[u8], refusal: &rel_publish::Refusal) uses alloc {
+    let mut d = cert_value::new();
+    let n = cert_value::table(&mut d);
+    let mut hex: Vec<u8> = vec_new();
+    let path = rel_publish::shown(&refusal.path,&mut hex);
+    cert_value::put_text(&mut d,n,b"package",&name);
+    cert_value::put_text(&mut d,n,b"ofuda",&r.digest);
+    cert_value::put_text(&mut d,n,b"generation",&refusal.place);
+    cert_value::put_text(&mut d,n,b"path",&path);
+    if refusal.difference == rel_publish::CONTENT { cert_value::put_text(&mut d,n,b"difference",b"content"); }
+    else { cert_value::put_text(&mut d,n,b"difference",b"permissions"); }
+    if hex.len() > 0 { cert_value::put_text(&mut d,n,b"path_hex",&hex); }
+    rel_log::record(&mut r.log,b"release-divergent",&d,n);
+}
+
+pub fn publish(r: &mut Release, k: &Doc, p: usize, control: &[u8], target: &[u8], problem: &[u8], s: &[u8], core: &Core) -> bool uses alloc, env, fs {
+    if problem.len() > 0 { failed(&mut r,b"K0306",&problem); return false; }
+    let name = named(&k,p);
+    let mut refusal = rel_publish::refusal_record();
+    let done = rel_publish::install(&r.store,&r.digest[7..71],&mut refusal);
+    rel_publish::finish(&mut r.store);
+    if !done {
+        if refusal.difference != rel_publish::NOTHING { divergent(&mut r,&name,&refusal); }
+        let words = rel_publish::refusal(&refusal);
+        failed(&mut r,b"K0306",&words);
+        return false;
+    }
+    let link = fill(b"{}/release",&target,b"",b"");
+    let n = decimal(r.objects);
+    let mut words = fill(b"wrote {}/{}.ofuda ({})",&link,&name,&r.digest);
+    let rest = fill(b" and the evidence bundle ({} objects)",&n,b"",b"");
+    put(&mut words,&rest);
+    say(&mut r,b"Ofuda",&words);
+    let mode = cert_ofuda::mode(&r.d,r.root);
+    let mut lock: Vec<u8> = vec_new();
+    if mode != cert_ofuda::EDITABLE {
+        let bound = text(&r.d,at(&r.d,r.root,b"sources.lock"));
+        put(&mut lock,&bound);
+    }
+    if mode == cert_ofuda::PINNED {
+        let line = fill(b"version 2 binds source lock {}; {}.sources ships the pinned sources",&lock,&name,b"");
+        say(&mut r,b"Ofuda",&line);
+    }
+    if mode == cert_ofuda::EDITABLE_REGISTRY {
+        let line = fill(b"version 3 binds source lock {}; verify it in place in {}, with its Kamotsu.sources.lock and objects/",&lock,&control,b"");
+        say(&mut r,b"Ofuda",&line);
+    }
+    let artifact = text(&r.d,at(&r.d,r.root,b"artifact.digest"));
+    let kind = text(&r.d,at(&r.d,r.root,b"codegen.evidence_kind"));
+    let mut line = fill(b"published release {}/{} ({})",&link,&name,&artifact);
+    let more = fill(b" from generation {}; stage S0, back-end evidence {}",&refusal.place,&kind,b"");
+    put(&mut line,&more);
+    say(&mut r,b"Kamotsu",&line);
+    rel_assure::assurance(&r.d,r.root,&s,&core,&mut r.log);
+    let mut d = cert_value::new();
+    let t = cert_value::table(&mut d);
+    cert_value::put_flag(&mut d,t,b"reviewed",cert_text::entries(&r.signed) > 0);
+    cert_value::put_text(&mut d,t,b"package",&name);
+    cert_value::put_text(&mut d,t,b"ofuda",&r.digest);
+    cert_value::put_text(&mut d,t,b"artifact",&artifact);
+    cert_value::put_integer(&mut d,t,b"obligations",cert_value::size(&r.d,find(&r.d,r.root,b"obligations")) as i64);
+    cert_value::put_text(&mut d,t,b"dir",&refusal.place);
+    cert_value::put_text(&mut d,t,b"link",&link);
+    cert_value::put_text(&mut d,t,b"generation",&refusal.place);
+    if lock.len() > 0 { cert_value::put_text(&mut d,t,b"source_lock",&lock); }
+    rel_log::record(&mut r.log,b"release",&d,t);
+    r.end = 0;
+    true
+}

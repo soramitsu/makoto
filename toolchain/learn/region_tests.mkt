@@ -83,6 +83,21 @@ fn away_from_center(x: &[u128], span: u128) -> bool {
     true
 }
 
+struct Objective { calls: usize, fail_at: usize, accepted: usize }
+
+fn measure(obj: &mut Objective, x: &[u128], span: u128, goal: Goal) -> Option<u128> {
+    obj.calls += 1;
+    if obj.calls == obj.fail_at { return None; }
+    Some(evaluate(&x, span, goal))
+}
+
+// A failed measurement must propagate without publishing either half of the row.
+fn record(obj: &mut Objective, x: &[u128], span: u128, goal: Goal) -> Option<u128> {
+    let cost = measure(&mut obj, &x, span, goal)?;
+    obj.accepted += 1;
+    Some(cost)
+}
+
 // No proposal is told the budget or ceiling. Compare fresh runs to all
 // coordinates and costs of the first run, including the first tied win.
 fn check_box(spans: &[u128], goal: Goal, limit: usize) uses alloc {
@@ -111,6 +126,11 @@ fn check_box(spans: &[u128], goal: Goal, limit: usize) uses alloc {
         let mut high = 0u128;
         let mut tried = [false; 16];
         let mut away = false;
+        let fail_at = if goal == Goal::Finite { pass } else { 0usize };
+        let mut obj = Objective { calls: 0, fail_at: fail_at, accepted: 0 };
+        let mut failed = false;
+        let mut ceiling: Option<u128> = None;
+        if replay && pass == 9 { ceiling = Some(values[hit]); }
         for i in 0usize..budget {
             let fresh = minimize::next(&mut m, &spans, &points, &costs, &mut out);
             if i != 0 { assert m.best == best && m.high == high; }
@@ -125,33 +145,45 @@ fn check_box(spans: &[u128], goal: Goal, limit: usize) uses alloc {
                 assert at <= spans[j];
                 if i == 0 { assert at == spans[j]/2 + spans[j]%2; }
                 if i == 1 { assert at == 0; }
-                if pass > 0 { assert at == reference[start+j]; }
-            }
-            // Do not append a cost on failure. The solver must refuse to advance.
-            if goal == Goal::Finite && pass == i+1 {
-                assert !minimize::next(&mut m, &spans, &points, &costs, &mut out);
-                break;
-            }
-            for j in 0usize..n {
-                let at = point::get(&out, j);
-                vec_push(&mut points, at);
                 if pass == 0 { vec_push(&mut reference, at); }
+                else { assert at == reference[start+j]; }
             }
+            let mut cost = 0u128;
+            match record(&mut obj, &reference[start..start+n], spans[0], goal) {
+                Some(y) => { cost = y; },
+                None => {
+                    failed = true;
+                    assert !minimize::next(&mut m, &spans, &points, &costs, &mut out);
+                    break;
+                },
+            }
+            for j in 0usize..n { vec_push(&mut points, reference[start+j]); }
+            vec_push(&mut costs, cost);
             if pass == 0 { assert distinct(&points, n, start); }
             if goal == Goal::Small && i > 2 {
                 let j = changed_axis(&points, n, start, best);
                 tried[j] = true;
             }
             if goal == Goal::Barrier && i > 2 && away_from_center(&points[start..start+n], spans[0]) { away = true; }
-            let cost = evaluate(&points[start..start+n], spans[0], goal);
             if pass == 0 { vec_push(&mut values, cost); } else { assert values[i] == cost; }
-            vec_push(&mut costs, cost);
             if cost < costs[best] { best = i; }
             if cost > high { high = cost; }
-            if goal == Goal::Basin && cost <= costs[0]/10 { break; }
-            if goal == Goal::Valley && cost <= costs[0]/100 { break; }
-            if replay && pass == 9 && cost <= values[hit] { break; }
+            if i == 0 && goal == Goal::Basin { ceiling = Some(cost/10); }
+            if i == 0 && goal == Goal::Valley { ceiling = Some(cost/100); }
+            let target = (goal == Goal::Basin && cost <= costs[0]/10)
+                || (goal == Goal::Valley && cost <= costs[0]/100)
+                || (replay && pass == 9 && cost <= values[hit]);
+            let reason = minimize::stop(cost, obj.calls, budget, ceiling);
+            let expected = if target { 1usize } else if cost == 0 { 2usize }
+                else if i+1 == budget { 3usize } else { 0usize };
+            assert reason == expected;
+            if reason != 0 { break; }
         }
+        assert failed == (fail_at != 0);
+        if failed { assert obj.calls == fail_at; }
+        else { assert obj.calls == costs.len(); }
+        assert obj.accepted == costs.len();
+        assert points.len() == costs.len()*n;
         if costs.len() > 0 { assert schedule::winner(&costs) == best; }
         if pass == 0 { hit = best; }
         if goal == Goal::Basin { assert costs[best] <= costs[0]/10; }

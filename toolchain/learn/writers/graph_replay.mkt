@@ -23,3 +23,58 @@ fn records_preserve_the_signed_heads_and_zero_padding() {
     let oversized = at_nodes(&too_many,&too_many,&src,&dst);
     assert oversized.supply[1] == 0 && oversized.demand[2] == 0 && oversized.balance[0] == 0;
 }
+
+fn pulse_check(values: &[u8], src: &[u32], dst: &[u32], steps: usize, full: bool)
+               -> Option<usize> uses alloc {
+    if full {
+        let bytes: Vec<u8> = match pulse_reference(&values,&src,&dst,steps) {
+            Ok(v) => v,
+            Err(_) => { return None; },
+        };
+        check_pulses(&bytes,steps);
+    } else {
+        let bytes: Vec<u8> = match pulse(&values,&src,&dst,steps) {
+            Ok(v) => v,
+            Err(_) => { return None; },
+        };
+        check_pulses(&bytes,steps);
+    }
+    Some(steps)
+}
+
+fn check_pulses(bytes: &[u8], n: usize) {
+    assert bytes.len() == n;
+    for i in 0usize..n {
+        let expected = if i%2 == 0 { 255u8 } else { 0u8 };
+        assert bytes[i] == expected;
+    }
+}
+
+#[test]
+fn saturation_preserves_endpoint_checks_even_at_zero_horizon() uses alloc {
+    let values = [170u8];
+    let mut endpoints = [0u32;4096];
+    for mode in 0usize..2 {
+        let full = mode == 0;
+        endpoints[4095] = 0;
+        let long = pulse_check(&values,&endpoints[0..2],&endpoints[0..2],65537,full);
+        assert long == Some(65537usize);
+        let limit = pulse_check(&values,&endpoints,&endpoints,3,full);
+        assert limit == Some(3usize);
+        endpoints[4095] = 1;
+        let invalid = pulse_check(&values,&endpoints,&endpoints,0,full);
+        assert invalid == None;
+    }
+}
+
+#[test]
+fn no_edges_preserve_the_requested_row_count() uses alloc {
+    let v = [12u8,7];
+    let src = [0u32];
+    let out: Vec<u8> = match pooled(&v,&v,&src[0..0],&src[0..0],&v[0..0],&v[0..0]) {
+        Ok(bytes) => bytes,
+        Err(_) => { assert false; return; },
+    };
+    let expected = [0u8,0,1,0];
+    expect_pool(&out,&expected);
+}

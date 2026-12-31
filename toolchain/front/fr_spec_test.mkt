@@ -1,0 +1,119 @@
+// Clauses inside bodies and the predicates of refined types, lowered without
+// the passes above this module. The expected Core and codes are what the Rust
+// front end (revision 48cecfbf) printed for the same source. Whole programs
+// are in cases_spec.txt.
+use fr_body::Body;
+use fr_state::Env;
+use fr_state::text;
+
+fn passed(r: Option<bool>) -> bool { match r { Some(ok) => ok, None => false, } }
+fn node(e: &Env, n: usize, field: usize) -> usize { syn_ast::get(&e.tree, n, field) }
+
+fn load(e: &mut Env, source: &[u8]) -> bool uses alloc {
+    let mut input = diag::sources();
+    let f = diag::add_source(&mut input, b"src/main.mkt", &source);
+    let names = fr_load::Names { linked: vec_new(), std: vec_new(), legacy: vec_new() };
+    if !fr_load::load(&mut e, &input, &names) { return false; }
+    fr_declare::names(&mut e);
+    diag::error_count(&e.diags) == 0
+}
+fn is_json(e: &Env, called: &[u8], id: u64, expected: &[u8]) -> Option<bool> uses alloc {
+    let s = image::schema()?;
+    let ty = wire::named(&s, &called)?;
+    let out = image::encode(&s, ty, &e.img, id)?;
+    Some(std::byte_index::compare(&out, &expected) == 0)
+}
+// A body that holds the parameters of a function.
+fn opened(e: &mut Env, f: usize) -> Body uses alloc {
+    let cx = fr_state::ctx(0, syn_ast::ROLE_IMPL);
+    let mut b = fr_body::body(cx, fr_body::KIND_FN);
+    let mut params = 0usize;
+    match fr_spec::fn_sig(&mut e, f) { Some(sig) => { params = fr_state::h(&e, sig, fr_state::SIG_PARAMS); }, None => {}, }
+    let mut i = 0usize;
+    while i < fr_state::len(&e, params) {
+        let p = fr_state::item(&e, params, i);
+        let ty = fr_state::h_core(&e, p, fr_state::PI_TY);
+        let l = fr_body::add_param(&mut b, fr_state::h(&e, p, fr_state::PI_NAME), ty, core_ids::PARAMMODE_VALUE as usize, diag::generated());
+        i += 1;
+    }
+    b
+}
+// Statement i of function f.
+fn step(e: &Env, f: usize, i: usize) -> usize {
+    let block = node(&e, fr_state::head_item(&e, f), syn_ast::FN_BODY);
+    syn_ast::item(&e.tree, node(&e, block, syn_ast::BLOCK_STATEMENTS), i)
+}
+
+// Functions 1 and 2 are the second and third of the source.
+fn loop_body() -> Option<bool> uses alloc {
+    let mut e = fr_state::env(false)?;
+    assert load(&mut e, b"fn main() {}\nfn given(ghost x: int, y: u8, ghost s: Seq<int>) {}\nfn count(n: u8, a: [u8; 3]) requires n < 9 {\n    let mut i: u8 = 0;\n    while i < n\n        invariant i <= n\n        invariant forall |k in 0..a.len()| a[k] >= 0\n        decreases n - i\n    { given(i + 1, 3, [1, 2]); i = i + 1; }\n}\n");
+    let mut b = opened(&mut e, 2);
+    let i = text(&mut e, b"i");
+    let byte = fr_state::ty1(&mut e, core_ids::TY_INT, core_ids::INTTY_U8);
+    let l = fr_body::add_local(&mut b, i, byte, false, true, diag::generated());
+    fr_body::bind_local(&mut b, i, l);
+    let round = step(&e, 2, 1);
+    let clauses = node(&e, round, syn_ast::LOOP_CLAUSES);
+    let c = fr_spec::loop_clauses(&mut e, &mut b, clauses);
+    assert c.ok && c.measured && fr_core::size(&e, c.invariants) == 2 && fr_core::size(&e, c.measures) == 1;
+    let first = is_json(&e, b"Clause", fr_core::item(&e, c.invariants, 0), b"{\"origin\":\"Inline\",\"prop\":{\"kind\":{\"Binary\":[\"Le\",{\"kind\":{\"Lift\":{\"kind\":{\"Local\":2},\"span\":{\"file\":0,\"hi\":168,\"lo\":167},\"ty\":{\"Int\":\"U8\"}}},\"span\":{\"file\":0,\"hi\":173,\"lo\":167},\"ty\":\"MathInt\"},{\"kind\":{\"Lift\":{\"kind\":{\"Local\":0},\"span\":{\"file\":0,\"hi\":173,\"lo\":172},\"ty\":{\"Int\":\"U8\"}}},\"span\":{\"file\":0,\"hi\":173,\"lo\":167},\"ty\":\"MathInt\"}]},\"span\":{\"file\":0,\"hi\":173,\"lo\":167},\"ty\":\"Bool\"},\"span\":{\"file\":0,\"hi\":173,\"lo\":157}}")?;
+    let second = is_json(&e, b"Clause", fr_core::item(&e, c.invariants, 1), b"{\"origin\":\"Inline\",\"prop\":{\"kind\":{\"Forall\":[[{\"id\":0,\"name\":\"k\",\"range\":[{\"kind\":{\"Int\":\"0\"},\"span\":{\"file\":0,\"hi\":206,\"lo\":205},\"ty\":\"MathInt\"},{\"kind\":{\"SeqLen\":{\"kind\":{\"View\":{\"kind\":{\"Local\":1},\"span\":{\"file\":0,\"hi\":209,\"lo\":208},\"ty\":{\"Array\":[{\"Int\":\"U8\"},3]}}},\"span\":{\"file\":0,\"hi\":209,\"lo\":208},\"ty\":{\"Seq\":{\"Int\":\"U8\"}}}},\"span\":{\"file\":0,\"hi\":215,\"lo\":208},\"ty\":\"MathInt\"}],\"ty\":\"MathInt\"}],{\"kind\":{\"Binary\":[\"Ge\",{\"kind\":{\"Lift\":{\"kind\":{\"SeqIndex\":[{\"kind\":{\"View\":{\"kind\":{\"Local\":1},\"span\":{\"file\":0,\"hi\":218,\"lo\":217},\"ty\":{\"Array\":[{\"Int\":\"U8\"},3]}}},\"span\":{\"file\":0,\"hi\":218,\"lo\":217},\"ty\":{\"Seq\":{\"Int\":\"U8\"}}},{\"kind\":{\"Bound\":0},\"span\":{\"file\":0,\"hi\":220,\"lo\":219},\"ty\":\"MathInt\"}]},\"span\":{\"file\":0,\"hi\":221,\"lo\":217},\"ty\":{\"Int\":\"U8\"}}},\"span\":{\"file\":0,\"hi\":226,\"lo\":217},\"ty\":\"MathInt\"},{\"kind\":{\"Int\":\"0\"},\"span\":{\"file\":0,\"hi\":226,\"lo\":225},\"ty\":\"MathInt\"}]},\"span\":{\"file\":0,\"hi\":226,\"lo\":217},\"ty\":\"Bool\"}]},\"span\":{\"file\":0,\"hi\":226,\"lo\":192},\"ty\":\"Bool\"},\"span\":{\"file\":0,\"hi\":226,\"lo\":182}}")?;
+    let measure = is_json(&e, b"Spec", fr_core::item(&e, c.measures, 0), b"{\"kind\":{\"Binary\":[\"Sub\",{\"kind\":{\"Lift\":{\"kind\":{\"Local\":0},\"span\":{\"file\":0,\"hi\":246,\"lo\":245},\"ty\":{\"Int\":\"U8\"}}},\"span\":{\"file\":0,\"hi\":246,\"lo\":245},\"ty\":\"MathInt\"},{\"kind\":{\"Lift\":{\"kind\":{\"Local\":2},\"span\":{\"file\":0,\"hi\":250,\"lo\":249},\"ty\":{\"Int\":\"U8\"}}},\"span\":{\"file\":0,\"hi\":250,\"lo\":249},\"ty\":\"MathInt\"}]},\"span\":{\"file\":0,\"hi\":250,\"lo\":245},\"ty\":\"MathInt\"}")?;
+    assert first && second && measure;
+
+    // `given(i + 1, 3, [1, 2])` reads the variable only for the proof.
+    let inner = node(&e, round, syn_ast::LOOP_BODY);
+    let call = node(&e, syn_ast::item(&e.tree, node(&e, inner, syn_ast::BLOCK_STATEMENTS), 0), syn_ast::EXPR_STATEMENT_EXPR);
+    let args = node(&e, call, syn_ast::CALL_ARGS);
+    let number = fr_state::ty0(&mut e, core_ids::TY_MATHINT);
+    let list = fr_state::ty1(&mut e, core_ids::TY_SEQ, number);
+    let from = fr_body::log_len(&b);
+    let a = syn_ast::item(&e.tree, args, 0);
+    let one = fr_spec::ghost_argument(&mut e, &mut b, a, number)?;
+    let c = syn_ast::item(&e.tree, args, 2);
+    let two = fr_spec::ghost_argument(&mut e, &mut b, c, list)?;
+    assert fr_body::log_len(&b) == from + 1 && fr_body::log_kind(&b, from) == fr_body::ACC_GHOST;
+    let next = is_json(&e, b"Spec", one, b"{\"kind\":{\"Binary\":[\"Add\",{\"kind\":{\"Lift\":{\"kind\":{\"Local\":2},\"span\":{\"file\":0,\"hi\":264,\"lo\":263},\"ty\":{\"Int\":\"U8\"}}},\"span\":{\"file\":0,\"hi\":264,\"lo\":263},\"ty\":\"MathInt\"},{\"kind\":{\"Int\":\"1\"},\"span\":{\"file\":0,\"hi\":268,\"lo\":267},\"ty\":\"MathInt\"}]},\"span\":{\"file\":0,\"hi\":268,\"lo\":263},\"ty\":\"MathInt\"}")?;
+    let listed = is_json(&e, b"Spec", two, b"{\"kind\":{\"SeqLit\":[{\"kind\":{\"Int\":\"1\"},\"span\":{\"file\":0,\"hi\":275,\"lo\":274},\"ty\":\"MathInt\"},{\"kind\":{\"Int\":\"2\"},\"span\":{\"file\":0,\"hi\":278,\"lo\":277},\"ty\":\"MathInt\"}]},\"span\":{\"file\":0,\"hi\":279,\"lo\":273},\"ty\":{\"Seq\":\"MathInt\"}}")?;
+    Some(next && listed && diag::count(&e.diags) == 0)
+}
+#[test]
+fn loop_clauses_and_ghost_arguments_are_the_expected_core() uses alloc { assert passed(loop_body()); }
+
+// Both invariants and the measure of a loop are reported.
+fn wrong_loop_body() -> Option<bool> uses alloc {
+    let mut e = fr_state::env(false)?;
+    assert load(&mut e, b"fn main() {}\nfn count(n: u8) { while n < 3 invariant n invariant n == true decreases n == 3 { } }\n");
+    let mut b = opened(&mut e, 1);
+    let round = step(&e, 1, 0);
+    let clauses = node(&e, round, syn_ast::LOOP_CLAUSES);
+    let c = fr_spec::loop_clauses(&mut e, &mut b, clauses);
+    assert !c.ok && c.measured && diag::count(&e.diags) == 3;
+    Some(diag::has_code(&e.diags, 0, b"E0500") && diag::has_code(&e.diags, 1, b"E0503") && diag::has_code(&e.diags, 2, b"E0503"))
+}
+#[test]
+fn every_wrong_loop_clause_is_reported() uses alloc { assert passed(wrong_loop_body()); }
+
+// A constant needs the predicate of its type. The rule below this module asks
+// for it, and the one here lowers it and repeats the rule. The predicate needs
+// another constant on the way.
+fn wanted_body() -> Option<bool> uses alloc {
+    let mut e = fr_state::env(false)?;
+    assert load(&mut e, b"fn main() {}\ntype Small = u8 where self < LIMIT;\nconst LIMIT: u8 = 10;\nconst A: Small = 7;\nconst B: Small = 10;\n");
+    let place = diag::generated();
+    let early = fr_sema::force_const(&mut e, 1, place);
+    assert !early && fr_state::waiting(&e) && diag::count(&e.diags) == 0;
+    let t = fr_state::wanted(&mut e);
+    assert t != 0;
+    let done = fr_spec::force_const(&mut e, 1, place);
+    assert done && !fr_state::waiting(&e) && diag::count(&e.diags) == 0;
+    // Now the predicate is there, and the rule itself is enough.
+    let again = fr_sema::force_const(&mut e, 1, place);
+    let wrong = fr_spec::force_const(&mut e, 2, place);
+    assert again && !wrong && !fr_state::waiting(&e);
+    let twice = fr_spec::force_const(&mut e, 2, place);
+    Some(!twice && diag::count(&e.diags) == 1 && diag::has_code(&e.diags, 0, b"E0472"))
+}
+#[test]
+fn a_wanted_predicate_is_lowered_once() uses alloc { assert passed(wanted_body()); }

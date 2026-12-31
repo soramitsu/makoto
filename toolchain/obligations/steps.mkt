@@ -1,0 +1,460 @@
+// Run a case file about the operations that transform goals. The goals are
+// the obligations of the program. toolchain/obligations/cases/steps.cases
+// describes its form.
+use std::bytes::equal;
+use std::file_args::path_argument;
+use core_ids::PROGRAM_SPEC_FNS;
+use core_ids::SPECFN_SPAN;
+use image::get;
+use image::item;
+use image::len;
+use np_goal::BIND;
+use np_goal::Goal;
+use np_goal::PLAIN;
+use np_goal::add_binder;
+use np_goal::new_goal;
+use np_term::F_LEN;
+use np_term::F_REPLICATE;
+use np_term::F_UPDATE;
+use np_term::constant;
+use ob_case::Case;
+use ob_case::Tally;
+use ob_case::after_word;
+use ob_case::all_ids;
+use ob_case::assembled;
+use ob_case::begins;
+use ob_case::case_at;
+use ob_case::finish;
+use ob_case::first_case;
+use ob_case::holds;
+use ob_case::index_of;
+use ob_case::line_end;
+use ob_case::next_line;
+use ob_case::number;
+use ob_case::read_file;
+use ob_case::unescaped;
+use ob_case::word_stop;
+use ob_case::wrong;
+use ob_goals::oldest_first;
+use ob_induction::Goals;
+use ob_induction::Properties;
+use ob_items::OB;
+use ob_items::OB_BINDERS;
+use ob_items::OB_CLAIM;
+use ob_items::OB_FACTS;
+use ob_items::Obligations;
+use ob_term::ADD;
+use ob_term::AND;
+use ob_term::APP;
+use ob_term::EQ;
+use ob_term::FALSE;
+use ob_term::GE;
+use ob_term::GT;
+use ob_term::IFF;
+use ob_term::IMP;
+use ob_term::INFIX;
+use ob_term::LE;
+use ob_term::LIST;
+use ob_term::LT;
+use ob_term::NE;
+use ob_term::NOT;
+use ob_term::OR;
+use ob_term::SPECFN;
+use ob_term::SUB;
+use ob_term::TRUE;
+use ob_term::VAR;
+use ob_term::arg;
+use ob_term::cat;
+use ob_term::cat_number;
+use ob_term::count;
+use ob_term::kind;
+use ob_term::push;
+use ob_unfold::Definitions;
+use ob_world::World;
+use ob_world::name_text;
+
+// The value of a term when each variable is a number and a list stands for
+// its length. The lists of these cases contain only zeros.
+// Each value is two words.
+struct Model { ids: Vec<u64>, values: Vec<u64>, bad: bool }
+
+fn truth_of(v: bool) -> i128 { if v { return 1; } 0 }
+
+fn value_of(m: &mut Model, a: u64, w: &World, fuel: usize) -> i128 uses alloc decreases fuel {
+    if fuel == 0 { m.bad = true; return 0; }
+    let k = kind(&w.t,a);
+    if k == TRUE { return 1; }
+    if k == FALSE { return 0; }
+    if k == LIST { return (count(&w.t,a) as i128)-1; }
+    if k == VAR {
+        let mut i = m.ids.len();
+        while i > 0 { i -= 1; if m.ids[i] == arg(&w.t,a,0) { return np_num::join(m.values[2*i],m.values[2*i+1]); } }
+        m.bad = true;
+        return 0;
+    }
+    let n = np_num::value(&w.t,a);
+    if n.good { return n.v; }
+    if k == NOT { let x = value_of(&mut m,arg(&w.t,a,0),&w,fuel-1); return truth_of(x == 0); }
+    if k == APP {
+        let head = arg(&w.t,a,0);
+        let f = constant(&w.t,head);
+        if f == F_LEN || f == F_UPDATE || f == F_REPLICATE { return value_of(&mut m,arg(&w.t,a,1),&w,fuel-1); }
+        // The function `g` of a case has the length 3 on its domain.
+        if kind(&w.t,head) == SPECFN && name_is(&w,arg(&w.t,head,1),b"g") {
+            let x = value_of(&mut m,arg(&w.t,a,1),&w,fuel-1);
+            return if x < 0 { 0i128 } else { 3i128 };
+        }
+        m.bad = true;
+        return 0;
+    }
+    if k != INFIX { m.bad = true; return 0; }
+    let op = arg(&w.t,a,0);
+    let x = value_of(&mut m,arg(&w.t,a,1),&w,fuel-1);
+    if op == AND && x == 0 { return 0; }
+    let y = value_of(&mut m,arg(&w.t,a,2),&w,fuel-1);
+    if op == EQ || op == IFF { return truth_of(x == y); }
+    if op == NE { return truth_of(x != y); }
+    if op == LE { return truth_of(x <= y); }
+    if op == GE { return truth_of(x >= y); }
+    if op == LT { return truth_of(x < y); }
+    if op == GT { return truth_of(x > y); }
+    if op == AND { return truth_of(y != 0); }
+    if op == OR { return truth_of(x != 0 || y != 0); }
+    if op == IMP { return truth_of(x == 0 || y != 0); }
+    if op == ADD { return x+y; }
+    if op == SUB { return x-y; }
+    m.bad = true;
+    0
+}
+fn name_is(w: &World, id: u64, text: &[u8]) -> bool uses alloc {
+    let own = name_text(&w,id);
+    std::bytes::equal(&own,&text)
+}
+
+fn signed(t: &[u8]) -> i128 {
+    let n = number(&t) as i128;
+    if t.len() > 0 && t[0] == 45 { return -n; }
+    n
+}
+
+// The state of a goal for the values in t[at..end]: 0 when a hypothesis is
+// false, 1 when the claim is false, 2 when it is true and 3 when a term has
+// no value or the number of values is wrong. `0*` is zero for each variable.
+fn verdict(g: &Goal, t: &[u8], at: usize, end: usize, w: &World) -> u64 uses alloc {
+    let mut m = Model { ids: vec_new(), values: vec_new(), bad: false };
+    let size = g.binders.len()/BIND;
+    let zeros = begins(&t,at,b"0*");
+    let mut from = at;
+    while from < end || (zeros && m.values.len() < 2*size) {
+        let mut v = 0i128;
+        if !zeros {
+            let stop = word_stop(&t,from,end);
+            v = signed(&t[from..stop]);
+            from = after_word(&t,from,end);
+        } else { from = end; }
+        push(&mut m.values,np_num::low(v));
+        push(&mut m.values,np_num::high(v));
+    }
+    if m.values.len() != 2*size { return 3; }
+    for i in 0usize..size { push(&mut m.ids,g.binders[BIND*i]); }
+    let mut holds_all = true;
+    for i in 0usize..g.hyps.len() { let v = value_of(&mut m,g.hyps[i],&w,256); if v == 0 { holds_all = false; } }
+    if m.bad { return 3; }
+    if !holds_all { return 0; }
+    let v = value_of(&mut m,g.claim,&w,256);
+    if m.bad { return 3; }
+    if v == 0 { 1 } else { 2 }
+}
+
+// Compare the state for each group of values with the word of an
+// expectation. The groups are separated by `|`.
+fn states(word: &[u8], g: &Goal, t: &[u8], at: usize, end: usize, w: &World, found: &mut Vec<u8>) -> bool uses alloc {
+    let mut from = at;
+    while from < end {
+        let mut stop = from;
+        while stop < end && t[stop] != 124 { stop += 1; }
+        let last = if stop < end { stop-1 } else { end };
+        let state = verdict(&g,&t,from,last,&w);
+        let mut fits = false;
+        if equal(&word,b"true") { fits = state == 2; }
+        if equal(&word,b"false") { fits = state == 1; }
+        if equal(&word,b"meets") { fits = state == 1 || state == 2; }
+        if equal(&word,b"holds") { fits = state == 0 || state == 2; }
+        if !fits {
+            cat(&mut found,b"\n  state ");
+            cat_number(&mut found,state);
+            cat(&mut found,b" at ");
+            cat(&mut found,&t[from..last]);
+            return false;
+        }
+        from = if stop < end { stop+2 } else { end };
+    }
+    true
+}
+
+// The goal of obligation `k` for the operations.
+fn goal_of(w: &World, o: &Obligations, k: usize) -> Goal uses alloc {
+    let at = OB*k;
+    let bs = oldest_first(&w,o.list[at+OB_BINDERS]);
+    let hs = oldest_first(&w,o.list[at+OB_FACTS]);
+    let mut g = new_goal(o.list[at+OB_CLAIM]);
+    for i in 0usize..bs.len() { let c = bs[i] as usize; add_binder(&mut g,w.heap[c+1],w.heap[c+2],PLAIN); }
+    for i in 0usize..hs.len() { push(&mut g.hyps,w.heap[(hs[i] as usize)+1]); }
+    g
+}
+fn printed(g: &Goal, w: &World, out: &mut Vec<u8>) uses alloc {
+    let mut binders: Vec<u64> = vec_new();
+    for i in 0usize..g.binders.len()/BIND { push(&mut binders,g.binders[BIND*i]); push(&mut binders,g.binders[BIND*i+1]); }
+    let text = ob_term::statement(&binders,&g.hyps,g.claim,&w.t);
+    match text { Some(s) => { cat(&mut out,&s); }, None => { cat(&mut out,b"a goal that cannot be printed"); }, }
+}
+
+// Apply one operation. False when it refuses the goal. The induction rule
+// leaves its goals in `all`.
+fn apply(op: &[u8], d: &Definitions, q: &Properties, g: &mut Goal, all: &mut Goals, w: &mut World) -> Option<bool> uses alloc {
+    if equal(&op,b"same") { return Some(true); }
+    if equal(&op,b"unfold") { return Some(ob_unfold::unfold(&d,&mut g,&mut w.t)); }
+    if equal(&op,b"fold") { return Some(ob_unfold::fold_step(&d,&g,&mut w.t)); }
+    if equal(&op,b"equations") { return Some(ob_equations::recursive_equations(&d,&mut g,&mut w.t)); }
+    if equal(&op,b"core_equations") { return Some(ob_equations::core_recursive_equations(&d,&mut g,&mut w.t)); }
+    if equal(&op,b"outer") { return Some(ob_equations::outer_predicate(&d,&mut g,&mut w.t)); }
+    if equal(&op,b"outer_equation") { return Some(ob_equations::outer_equation(&d,&mut g,&mut w.t)); }
+    if equal(&op,b"compute") { ob_ground::reduce(&d.bodies,&mut g,&mut w.t); return Some(true); }
+    if equal(&op,b"context") { return Some(ob_context::evaluate_context(&d,&mut g,&mut w.t)); }
+    if equal(&op,b"encodings") { return Some(ob_context::evaluate_encodings(&d,&mut g,&mut w.t)); }
+    if equal(&op,b"head") {
+        // The left side of an equality, or the whole claim.
+        let whole = g.claim;
+        let equation = kind(&w.t,whole) == INFIX && arg(&w.t,whole,0) == EQ;
+        let mut call = whole;
+        if equation { call = arg(&w.t,whole,1); }
+        let mut why = 0u64;
+        let body = ob_unfold::unfold_head(&d,call,&mut why,&mut w.t);
+        g.why = why;
+        if body == 0 { return Some(false); }
+        g.claim = body;
+        if equation { let right = arg(&w.t,whole,2); g.claim = ob_term::eq(body,right,&mut w.t); }
+        return Some(true);
+    }
+    if equal(&op,b"induction") {
+        let mut why = 0u64;
+        let made = ob_induction::recursive_induction_goals(&d,&q,&g,&mut why,&mut w.t);
+        g.why = why;
+        for i in 0usize..made.starts.len() { let part = ob_induction::goal_at(&made,i); ob_induction::add_goal(&mut all,&part); }
+        return Some(made.starts.len() > 0);
+    }
+    None
+}
+
+// The names of the functions of one kind, such as `m::f`.
+fn listed(sums: bool, d: &Definitions, w: &mut World, out: &mut Vec<u8>) -> Option<()> uses alloc {
+    let fns = get(&w.p,w.p.root,PROGRAM_SPEC_FNS);
+    for i in 0usize..len(&w.p,fns) {
+        let f = item(&w.p,fns,i);
+        let specfn_span = get(&w.p,f,SPECFN_SPAN);
+        let own = ob_render::spec_fn_term(&mut w,i as u64,specfn_span)?;
+        let yes = if sums { ob_unfold::is_guarded_sum(&d,own) } else { ob_unfold::is_countdown(&d,own) };
+        if !yes { continue; }
+        if out.len() > 0 { cat(&mut out,b" "); }
+        let module = name_text(&w,arg(&w.t,own,0));
+        let text = name_text(&w,arg(&w.t,own,1));
+        cat(&mut out,&module);
+        cat(&mut out,b"::");
+        cat(&mut out,&text);
+    }
+    Some(())
+}
+
+// The specification function `m::f` as a term.
+fn function_named(text: &[u8], w: &mut World) -> Option<u64> uses alloc {
+    let fns = get(&w.p,w.p.root,PROGRAM_SPEC_FNS);
+    for i in 0usize..len(&w.p,fns) {
+        let f = item(&w.p,fns,i);
+        let specfn_span = get(&w.p,f,SPECFN_SPAN);
+        let own = ob_render::spec_fn_term(&mut w,i as u64,specfn_span)?;
+        let mut full = name_text(&w,arg(&w.t,own,0));
+        let last = name_text(&w,arg(&w.t,own,1));
+        cat(&mut full,b"::");
+        cat(&mut full,&last);
+        if equal(&full,&text) { return Some(own); }
+    }
+    None
+}
+fn cat_signed(out: &mut Vec<u8>, v: i128) uses alloc {
+    if v < 0 { cat(&mut out,b"-"); }
+    cat_number(&mut out,(if v < 0 { -v } else { v }) as u64);
+}
+// The interval of the values of `f` for bounds on each argument, `LO..HI`,
+// or `none`. The words `min` and `max` are the ends of i128.
+fn image_of(t: &[u8], at: usize, end: usize, f: u64, d: &Definitions, w: &mut World, found: &mut Vec<u8>) uses alloc {
+    let mut bounds: Vec<u64> = vec_new();
+    let mut from = at;
+    while from < end {
+        let stop = word_stop(&t,from,end);
+        let mut v = signed(&t[from..stop]);
+        if equal(&t[from..stop],b"min") { v = np_num::MIN; }
+        if equal(&t[from..stop],b"max") { v = np_num::MAX; }
+        push(&mut bounds,np_num::low(v));
+        push(&mut bounds,np_num::high(v));
+        from = after_word(&t,from,end);
+    }
+    let out = ob_interval::integer_image(&d.bodies,f,&bounds,&mut w.t);
+    if !out.good { cat(&mut found,b"none"); return; }
+    cat_signed(&mut found,out.lo);
+    cat(&mut found,b"..");
+    cat_signed(&mut found,out.hi);
+}
+// The positions of the list, the start and the end of a fold, or `none`.
+fn shape_of(f: u64, d: &Definitions, w: &mut World, found: &mut Vec<u8>) uses alloc {
+    let fold = ob_footprint::fold_footprint(&d,f,&mut w.t);
+    if !fold.good { cat(&mut found,b"none"); return; }
+    cat_number(&mut found,fold.list as u64);
+    cat(&mut found,b" ");
+    cat_number(&mut found,fold.start as u64);
+    cat(&mut found,b" ");
+    cat_number(&mut found,fold.end as u64);
+}
+
+// One expectation. False when it does not hold.
+fn check(w: &mut World, o: &Obligations, d: &Definitions, q: &Properties, t: &[u8], at: usize, end: usize, found: &mut Vec<u8>) -> Option<bool> uses alloc {
+    let first = after_word(&t,at,end);
+    let own = word_stop(&t,at,end);
+    if equal(&t[at..own],b"sums") || equal(&t[at..own],b"countdowns") {
+        listed(equal(&t[at..own],b"sums"),&d,&mut w,&mut found)?;
+        return Some(equal(&found,&t[first..end]));
+    }
+    if equal(&t[at..own],b"defs") {
+        let defs = ob_defs::defs_text(&mut w)?;
+        let want = unescaped(&t[first..end]);
+        cat(&mut found,&defs);
+        return Some(holds(&defs,&want));
+    }
+    let second = after_word(&t,first,end);
+    let third = after_word(&t,second,end);
+    if equal(&t[at..own],b"image") || equal(&t[at..own],b"shape") {
+        let f = function_named(&t[first..word_stop(&t,first,end)],&mut w)?;
+        if equal(&t[at..own],b"image") { image_of(&t,third,end,f,&d,&mut w,&mut found); }
+        else { shape_of(f,&d,&mut w,&mut found); }
+        return Some(equal(&found,&t[second..if equal(&t[at..own],b"image") { third-1 } else { end }]));
+    }
+    let k = index_of(&w,&o,&t[second..word_stop(&t,second,end)]);
+    if k == o.list.len()/OB {
+        cat(&mut found,b"no such obligation among ");
+        let ids = all_ids(&w,&o);
+        cat(&mut found,&ids);
+        return Some(false);
+    }
+    let mut g = goal_of(&w,&o,k);
+    let before = np_goal::copy_goal(&g);
+    let mut all = ob_induction::new_goals();
+    let done = apply(&t[first..word_stop(&t,first,end)],&d,&q,&mut g,&mut all,&mut w)?;
+    let why = name_text(&w,g.why);
+    if equal(&t[at..own],b"fails") {
+        if done { printed(&g,&w,&mut found); return Some(false); }
+        cat(&mut found,&why);
+        return Some(holds(&why,&t[third..end]));
+    }
+    if !done { cat(&mut found,b"refused: "); cat(&mut found,&why); return Some(false); }
+    if equal(&t[at..own],b"refuted") || equal(&t[at..own],b"unrefuted") {
+        // Whether some goal is false for the values.
+        let mut seen = false;
+        for i in 0usize..all.starts.len() {
+            let part = ob_induction::goal_at(&all,i);
+            if verdict(&part,&t,third,end,&w) == 1 { seen = true; printed(&part,&w,&mut found); }
+        }
+        return Some(seen == equal(&t[at..own],b"refuted"));
+    }
+    if equal(&t[at..own],b"goals") {
+        cat_number(&mut found,all.starts.len() as u64);
+        return Some(equal(&found,&t[third..end]));
+    }
+    // An operation with several goals is followed by the number of one.
+    let mut rest = third;
+    if all.starts.len() > 0 {
+        let i = number(&t[third..word_stop(&t,third,end)]) as usize;
+        if i == 0 || i > all.starts.len() { cat_number(&mut found,all.starts.len() as u64); cat(&mut found,b" goals"); return Some(false); }
+        let part = ob_induction::goal_at(&all,i-1);
+        np_goal::replace_goal(&mut g,&part);
+        rest = after_word(&t,third,end);
+    }
+    printed(&g,&w,&mut found);
+    if equal(&t[at..own],b"after") {
+        let want = unescaped(&t[rest..end]);
+        return Some(equal(&found,&want));
+    }
+    if equal(&t[at..own],b"proves") { return Some(kind(&w.t,g.claim) == TRUE); }
+    if equal(&t[at..own],b"disproves") { return Some(kind(&w.t,g.claim) == FALSE); }
+    if equal(&t[at..own],b"open") { return Some(kind(&w.t,g.claim) != TRUE && kind(&w.t,g.claim) != FALSE); }
+    if equal(&t[at..own],b"unproved") { return Some(kind(&w.t,g.claim) != TRUE); }
+    if equal(&t[at..own],b"like") {
+        // The statement of another obligation.
+        let j = index_of(&w,&o,&t[rest..end]);
+        if j == o.list.len()/OB { cat(&mut found,b"\n  the other goal does not exist"); return Some(false); }
+        let other = goal_of(&w,&o,j);
+        let mut want: Vec<u8> = vec_new();
+        printed(&other,&w,&mut want);
+        let same = equal(&found,&want);
+        if !same { cat(&mut found,b"\n  instead of "); cat(&mut found,&want); }
+        return Some(same);
+    }
+    if equal(&t[at..own],b"has") { let want = unescaped(&t[rest..end]); return Some(holds(&found,&want)); }
+    if equal(&t[at..own],b"lacks") { let want = unescaped(&t[rest..end]); return Some(!holds(&found,&want)); }
+    if equal(&t[at..own],b"stays") { return Some(g.claim == before.claim && equal_cells(&g.hyps,&before.hyps) && equal_cells(&g.binders,&before.binders)); }
+    Some(states(&t[at..own],&g,&t,rest,end,&w,&mut found))
+}
+fn equal_cells(a: &[u64], b: &[u64]) -> bool {
+    if a.len() != b.len() { return false; }
+    for i in 0usize..a.len() { if a[i] != b[i] { return false; } }
+    true
+}
+
+fn run_case(t: &[u8], c: &Case, core: &[u8], n: &mut Tally) -> Option<()> uses alloc,io {
+    let mut w = ob_world::load(&core,2)?;
+    let o = ob_items::enumerate(&mut w)?;
+    let d = ob_unfold::definitions(&mut w)?;
+    let q = ob_induction::properties(&mut w,&d)?;
+    let mut at = c.wants;
+    while at < c.end {
+        let end = line_end(&t,at);
+        if end == at || begins(&t,at,b"; ") { at = next_line(&t,at); continue; }
+        n.checks += 1;
+        let mut found: Vec<u8> = vec_new();
+        let mut fits = false;
+        match check(&mut w,&o,&d,&q,&t,at,end,&mut found) { Some(yes) => { fits = yes; }, None => { cat(&mut found,b"an error"); }, }
+        if !fits { wrong(&c,&t,at,end,&found,&mut n); }
+        at = next_line(&t,at);
+    }
+    Some(())
+}
+
+fn one(t: &[u8], c: &Case, from: usize, to: usize, n: &mut Tally) -> Option<()> uses alloc,io {
+    let core = assembled(&t[from..to])?;
+    run_case(&t,&c,&core,&mut n)
+}
+
+fn run() -> Option<()> uses alloc,env,fs,io {
+    let path = path_argument(1)?;
+    let t = read_file(&path)?;
+    let mut n = Tally { cases: 0, checks: 0, failed: 0 };
+    let mut at = first_case(&t);
+    let mut from = 0usize;
+    let mut to = 0usize;
+    while at < t.len() {
+        let c = case_at(&t,at);
+        n.cases += 1;
+        if c.stop > c.program { from = c.program; to = c.stop; }
+        let mut done = false;
+        match one(&t,&c,from,to,&mut n) { Some(_) => { done = true; }, None => {}, }
+        if !done { wrong(&c,&t,c.title,line_end(&t,c.title),b"a program that could not be read",&mut n); }
+        at = c.end;
+    }
+    if !finish(&n) { return None; }
+    Some(())
+}
+
+fn main() uses alloc,env,fs,io {
+    match run() {
+        Some(_) => {},
+        None => { eprint_bytes(b"steps: failed\n"); assert false; },
+    }
+}

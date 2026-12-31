@@ -426,17 +426,27 @@ fn conditions(p: &Image, u: &mut Unit, q: &mut Pool, b: &Bound, g: &mut Guards) 
     Some(())
 }
 
-// `covered` lists the sites that another guard already proves.
+// `covered` lists the sites that another guard already proves. None means
+// that the unit has failed.
 pub fn analyze(p: &Image, u: &mut Unit, s: u64, covered: &[u64]) -> Option<Checks> uses alloc {
+    let found = inspect(&p,&mut u,s,&covered);
+    match found { Some(c) => { return Some(c); }, None => {}, }
+    if u.code_number != 0 { return None; }
+    let none = no_checks();
+    Some(none)
+}
+
+// None also stands for a loop that the analysis does not support.
+fn inspect(p: &Image, u: &mut Unit, s: u64, covered: &[u64]) -> Option<Checks> uses alloc {
     let mut q = cg_sym::pool(&p,u.cur.f);
     let mut w = Walk { list: vec_new(), statements: 0 };
     let mut start: Vec<u64> = vec_new();
     cg_sym::fresh(&q,&mut start,0,true);
     let n = cg_sym::stride(&q);
-    let tested = match walk(&p,&mut q,&mut w,&start,cg_core::head(&p,s),64) { Some(list) => list, None => { return Some(no_checks()); }, };
+    let tested = walk(&p,&mut q,&mut w,&start,cg_core::head(&p,s),64)?;
     let mut entries: Vec<u64> = vec_new();
     for j in 0usize..tested.len()/n { follow(&p,&mut q,&tested,j*n,cg_core::cond(&p,s),true,&mut entries); }
-    if entries.len() == 0 { return Some(no_checks()); }
+    if entries.len() == 0 { return None; }
     // The tests that every entry into the body passes.
     let known = cg_sym::sequence(&q,entries[cg_sym::FACTS]);
     let mut limits: Vec<u64> = vec_new();
@@ -445,7 +455,7 @@ pub fn analyze(p: &Image, u: &mut Unit, s: u64, covered: &[u64]) -> Option<Check
         for j in 1usize..entries.len()/n { if !cg_sym::has_limit(&q,entries[j*n+cg_sym::FACTS],known[i]) { everywhere = false; } }
         if everywhere { push(&mut limits,known[i]); }
     }
-    let ends = match walk(&p,&mut q,&mut w,&entries,cg_core::loop_body(&p,s),64) { Some(list) => list, None => { return Some(no_checks()); }, };
+    let ends = walk(&p,&mut q,&mut w,&entries,cg_core::loop_body(&p,s),64)?;
     // c < end with a step of at most one and a fixed end counts the
     // iterations that advance c.
     let mut counters: Vec<u64> = vec_new();

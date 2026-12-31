@@ -1,0 +1,482 @@
+// The limits and refusals of ln_evidence. The first object is the published
+// proof of `True` whose digest crates/saniwa recorded. The rest are built
+// here, byte for byte, as another tool could write them.
+use cert_text::byte;
+use cert_text::copy;
+use cert_text::number;
+use cert_text::put;
+use ln_evidence::decode;
+use std::byte_index::compare;
+
+const BASE: [u8; 71] = b"sha256:0000000000000000000000000000000000000000000000000000000000000000";
+const GOAL: [u8; 71] = b"sha256:1111111111111111111111111111111111111111111111111111111111111111";
+const ID: [u8; 22] = b"main::main#s0.assert.1";
+const TRUE: [u8; 9] = b"[\"c\",2,[]";
+const EXPRESSIONS: [u8; 12] = b"[[\"c\",2,[]]]";
+const NAMES: [u8; 38] = b"[[\"a\"],[\"s\",0,\"True\"],[\"s\",1,\"intro\"]]";
+
+// An object from its declarations, expressions, universes and names.
+fn wire(id: &[u8], decls: &[u8], exprs: &[u8], levels: &[u8], names: &[u8], root: usize) -> Vec<u8> uses alloc {
+    let mut out = copy(b"{\"base\":\"");
+    put(&mut out,&BASE);
+    put(&mut out,b"\",\"decls\":");
+    put(&mut out,&decls);
+    put(&mut out,b",\"evidence\":1,\"exprs\":");
+    put(&mut out,&exprs);
+    put(&mut out,b",\"goal\":{\"digest\":\"");
+    put(&mut out,&GOAL);
+    put(&mut out,b"\",\"id\":\"");
+    put(&mut out,&id);
+    put(&mut out,b"\"},\"levels\":");
+    put(&mut out,&levels);
+    put(&mut out,b",\"names\":");
+    put(&mut out,&names);
+    put(&mut out,b",\"profile\":\"saniwa/0.1\",\"proof\":");
+    number(&mut out,root as u64);
+    byte(&mut out,125);
+    out
+}
+
+fn golden() -> Vec<u8> uses alloc { wire(&ID,b"[]",&EXPRESSIONS,b"[]",&NAMES,0) }
+
+fn good(text: &[u8]) -> bool uses alloc { let why = decode(&text); why.len() == 0 }
+
+fn refused(text: &[u8], code: &[u8]) -> bool uses alloc {
+    let why = decode(&text);
+    why.len() > 6 && compare(&why[0..5],&code) == 0
+}
+
+// The first object with one part of its text replaced.
+fn replaced(part: &[u8], by: &[u8]) -> Vec<u8> uses alloc {
+    let text = golden();
+    let mut at = 0usize;
+    while compare(&text[at..at+part.len()],&part) != 0 { at += 1; }
+    let mut out = copy(&text[0..at]);
+    put(&mut out,&by);
+    put(&mut out,&text[at+part.len()..text.len()]);
+    out
+}
+
+fn bound(base: &[u8], id: &[u8], goal: &[u8], text: &[u8], expected: &[u8]) -> bool uses alloc {
+    let why = ln_evidence::check(&text,&base,&id,&goal);
+    compare(&why,&expected) == 0
+}
+
+#[test]
+fn the_published_object_binds_its_base_and_goal() uses alloc {
+    let text = golden();
+    let digest = cert_digest::of(b"evidence",&text);
+    assert compare(&digest,b"sha256:b1334559fb3d1de1b48194d9458a1f2a9e1a41f60b09b0f55c16e6f69660ac1c") == 0;
+    let other = b"sha256:2222222222222222222222222222222222222222222222222222222222222222";
+    assert good(&text);
+    assert bound(&BASE,&ID,&GOAL,&text,b"");
+    assert bound(&other,&ID,&GOAL,&text,b"W0103 evidence base digest differs from the generated base");
+    assert bound(&BASE,b"main::main#s1.assert.1",&GOAL,&text,b"W0103 evidence goal differs from the selected goal");
+    assert bound(&BASE,&ID,&other,&text,b"W0103 evidence goal differs from the selected goal");
+    // The binding is checked before the references.
+    let loose = replaced(&TRUE,b"[\"b\",0");
+    assert refused(&loose,b"W0102");
+    assert bound(&other,&ID,&GOAL,&loose,b"W0103 evidence base digest differs from the generated base");
+    // An escape in the identifier stands for its character.
+    let odd = wire(b"a\\n\\u001b\\\"",b"[]",&EXPRESSIONS,b"[]",&NAMES,0);
+    assert bound(&BASE,b"a\n\x1b\"",&GOAL,&odd,b"");
+}
+
+#[test]
+fn another_version_profile_or_number_is_malformed() uses alloc {
+    let a = replaced(b"\"evidence\":1",b"\"evidence\":2");
+    let b = replaced(b"saniwa/0.1",b"saniwa/0.2");
+    let c = replaced(&BASE,b"sha256:AAA");
+    let d = replaced(b"\"proof\":0",b"\"proof\":-1");
+    assert refused(&a,b"W0100") && refused(&b,b"W0100") && refused(&c,b"W0100") && refused(&d,b"W0100");
+}
+
+fn malformed(part: &[u8], by: &[u8]) -> bool uses alloc { let text = replaced(&part,&by); refused(&text,b"W0100") }
+
+#[test]
+fn only_canonical_bytes_are_read() uses alloc {
+    assert malformed(b"\"proof\":0}",b"\"proof\":0}\n");
+    assert malformed(b"\"proof\":0}",b"\"proof\":0}{}");
+    assert malformed(b"{\"base\"",b" {\"base\"");
+    assert malformed(b"{\"base\"",b"\xef\xbb\xbf{\"base\"");
+    assert malformed(&TRUE,b"[\"j\",0,9223372036854775808,0");
+    assert malformed(b"\"proof\":0",b"\"proof\":0,\"proof\":0");
+    assert malformed(b"\"proof\":0",b"\"proof\":00");
+    assert malformed(b"\"proof\":0",b"\"proof\":0.0");
+    assert malformed(b"\"proof\":0",b"\"proof\":-0");
+    assert malformed(b"\"base\":",b"\"base\" :");
+    assert malformed(b"\"decls\":[]",b"\"decls\":{}");
+    assert malformed(b"True",b"Tr\\u0075e");
+    assert malformed(b"True",b"\\u000a");
+    assert malformed(b"True",b"\\u001A");
+    assert malformed(b"True",b"\\/");
+    assert malformed(b"True",b"\\ud800");
+    assert malformed(b"True",b"\x00");
+    assert malformed(b"{\"base\"",b"\xff\"base\"");
+}
+
+#[test]
+fn every_character_has_one_spelling() uses alloc {
+    let mut names = copy(b"[[\"a\"],[\"s\",0,\"");
+    put(&mut names,b"\\u0000\\u0001\\u0002\\u0003\\u0004\\u0005\\u0006\\u0007\\b\\t\\n\\u000b\\f\\r\\u000e\\u000f");
+    put(&mut names,b"\\u0010\\u0011\\u0012\\u0013\\u0014\\u0015\\u0016\\u0017\\u0018\\u0019\\u001a\\u001b\\u001c\\u001d\\u001e\\u001f");
+    put(&mut names,b"\\\"\\\\\xc3\xa9l\xc3\xa8ve/\xf0\x9f\x98\xbc\"],[\"s\",1,\"intro\"]]");
+    let text = wire(&ID,b"[]",&EXPRESSIONS,b"[]",&names,0);
+    assert good(&text);
+}
+
+fn declaration(row: &[u8]) -> bool uses alloc {
+    let mut rows = copy(b"[");
+    put(&mut rows,&row);
+    byte(&mut rows,93);
+    let text = wire(&ID,&rows,&EXPRESSIONS,b"[]",&NAMES,0);
+    refused(&text,b"W0100")
+}
+
+fn expression(row: &[u8]) -> bool uses alloc {
+    let mut rows = copy(b"[[\"c\",2,[]],");
+    put(&mut rows,&row);
+    byte(&mut rows,93);
+    let text = wire(&ID,b"[]",&rows,b"[]",&NAMES,0);
+    refused(&text,b"W0100")
+}
+
+#[test]
+fn nothing_extends_the_language_of_terms() uses alloc {
+    assert declaration(b"{\"k\":\"axiom\",\"lp\":[],\"ty\":0,\"val\":0}");
+    assert declaration(b"{\"k\":\"opaque\",\"lp\":[],\"ty\":0,\"val\":0}");
+    assert declaration(b"{\"k\":\"partial\",\"lp\":[],\"ty\":0,\"val\":0}");
+    assert declaration(b"{\"k\":\"def\",\"lp\":[],\"ty\":0,\"val\":0}");
+    assert declaration(b"{\"hint\":[\"a\"],\"k\":\"def\",\"lp\":[],\"safety\":\"unsafe\",\"ty\":0,\"val\":0}");
+    assert declaration(b"{\"hint\":[\"x\"],\"k\":\"def\",\"lp\":[],\"ty\":0,\"val\":0}");
+    assert declaration(b"{\"hint\":[\"r\",4294967296],\"k\":\"def\",\"lp\":[],\"ty\":0,\"val\":0}");
+    assert declaration(b"{\"k\":\"thm\",\"lp\":[],\"name\":\"True.intro\",\"ty\":0,\"val\":0}");
+    assert expression(b"[\"f\",0]");
+    assert expression(b"[\"m\",0]");
+    assert expression(b"[\"metadata\",0]");
+    assert expression(b"[\"n\",\"01\"]");
+    assert expression(b"[\"n\",\"\"]");
+    assert expression(b"[\"n\",\"\xef\xbc\x91\xef\xbc\x92\"]");
+    assert expression(b"[\"c\",1,[],0]");
+    assert expression(b"[\"a\",0]");
+    let a = wire(&ID,b"[]",&EXPRESSIONS,b"[[\"v\",0]]",&NAMES,0);
+    let b = wire(&ID,b"[]",&EXPRESSIONS,b"[]",b"[[\"a\"],[\"n\",0,4294967296]]",0);
+    assert refused(&a,b"W0100") && refused(&b,b"W0100");
+    let c = replaced(b"\"main::main#s0.assert.1\"}",b"\"main::main#s0.assert.1\",\"statement\":\"True\"}");
+    let d = replaced(b"{\"base\"",b"{\"autorun\":\"macro\",\"base\"");
+    assert refused(&c,b"W0100") && refused(&d,b"W0100");
+}
+
+fn loose(decls: &[u8], exprs: &[u8], levels: &[u8], names: &[u8], root: usize) -> bool uses alloc {
+    let text = wire(&ID,&decls,&exprs,&levels,&names,root);
+    refused(&text,b"W0102")
+}
+
+#[test]
+fn references_go_back_and_every_entry_is_used() uses alloc {
+    assert loose(b"[]",b"[[\"a\",0,0]]",b"[]",&NAMES,0);
+    assert loose(b"[]",b"[[\"a\",1,1],[\"c\",2,[]]]",b"[]",&NAMES,0);
+    assert loose(b"[]",&EXPRESSIONS,b"[]",b"[[\"a\"],[\"s\",2,\"True\"],[\"s\",0,\"intro\"]]",0);
+    assert loose(b"[]",&EXPRESSIONS,b"[]",b"[[\"a\"],[\"a\"],[\"s\",0,\"intro\"]]",0);
+    assert loose(b"[]",&EXPRESSIONS,b"[]",b"[]",0);
+    assert loose(b"[]",&EXPRESSIONS,b"[[\"s\",0]]",&NAMES,0);
+    assert loose(b"[]",&EXPRESSIONS,b"[[\"z\"]]",&NAMES,0);
+    assert loose(b"[]",b"[[\"c\",2,[]],[\"n\",\"0\"]]",b"[]",&NAMES,0);
+    assert loose(b"[]",b"[[\"b\",0]]",b"[]",&NAMES,0);
+    assert loose(b"[]",b"[[\"u\",1]]",b"[]",&NAMES,0);
+    assert loose(b"[]",b"[[\"c\",8,[]]]",b"[]",&NAMES,0);
+    assert loose(b"[]",b"[[\"x\",0,[]]]",b"[]",&NAMES,0);
+    assert loose(b"[{\"k\":\"thm\",\"lp\":[],\"ty\":0,\"val\":0}]",&EXPRESSIONS,b"[]",&NAMES,0);
+    assert loose(b"[]",&EXPRESSIONS,b"[]",&NAMES,1);
+    assert loose(b"[]",&EXPRESSIONS,b"[]",b"[[\"a\"],[\"s\",0,\"True\"],[\"s\",1,\"intro\"],[\"s\",0,\"unused\"]]",0);
+    // A declaration that uses itself, and one that uses a later one.
+    let chain = b"[[\"c\",2,[]],[\"x\",0,[]],[\"x\",1,[]]]";
+    assert loose(b"[{\"k\":\"thm\",\"lp\":[],\"ty\":0,\"val\":1},{\"k\":\"thm\",\"lp\":[],\"ty\":0,\"val\":0}]",&chain,b"[]",&NAMES,1);
+    assert loose(b"[{\"k\":\"thm\",\"lp\":[],\"ty\":0,\"val\":2},{\"k\":\"thm\",\"lp\":[],\"ty\":0,\"val\":0}]",&chain,b"[]",&NAMES,1);
+}
+
+#[test]
+fn a_binder_closes_only_its_body() uses alloc {
+    let a = wire(&ID,b"[]",b"[[\"c\",2,[]],[\"b\",0],[\"l\",0,0,1]]",b"[]",&NAMES,2);
+    assert good(&a);
+    assert loose(b"[]",b"[[\"c\",2,[]],[\"b\",0],[\"l\",0,0,1],[\"a\",2,1]]",b"[]",&NAMES,3);
+    // The value of a definition and the type of a binder are outside it.
+    assert loose(b"[]",b"[[\"c\",2,[]],[\"b\",0],[\"l\",0,0,1],[\"z\",0,0,1,1]]",b"[]",&NAMES,3);
+    assert loose(b"[]",b"[[\"c\",2,[]],[\"b\",0],[\"l\",0,0,1],[\"p\",0,1,0]]",b"[]",&NAMES,3);
+    // A declaration starts without binders, also when a body names it.
+    let below = b"[[\"c\",2,[]],[\"b\",0],[\"x\",0,[]],[\"l\",0,0,2]]";
+    assert loose(b"[{\"k\":\"thm\",\"lp\":[],\"ty\":1,\"val\":0}]",&below,b"[]",&NAMES,3);
+    assert loose(b"[{\"k\":\"thm\",\"lp\":[],\"ty\":0,\"val\":1}]",&below,b"[]",&NAMES,3);
+}
+
+#[test]
+fn universe_parameters_are_compared_by_name() uses alloc {
+    // Entries 1 and 2 spell one name.
+    let names = b"[[\"a\"],[\"s\",0,\"u\"],[\"s\",0,\"u\"]]";
+    let levels = b"[[\"p\",2],[\"s\",0],[\"i\",0,1],[\"m\",2,0]]";
+    let exprs = b"[[\"u\",3],[\"x\",0,[]]]";
+    let one = b"[{\"k\":\"thm\",\"lp\":[1],\"ty\":0,\"val\":0}]";
+    let text = wire(&ID,&one,&exprs,&levels,&names,1);
+    assert good(&text);
+    assert loose(b"[{\"k\":\"thm\",\"lp\":[1,2],\"ty\":0,\"val\":0}]",&exprs,&levels,&names,1);
+    assert loose(b"[{\"k\":\"thm\",\"lp\":[],\"ty\":0,\"val\":0}]",&exprs,&levels,&names,1);
+    assert loose(&one,b"[[\"u\",3],[\"x\",0,[3]]]",&levels,&names,1);
+    assert loose(b"[{\"k\":\"thm\",\"lp\":[1],\"ty\":0,\"val\":0},{\"k\":\"thm\",\"lp\":[],\"ty\":0,\"val\":1}]",
+        b"[[\"u\",3],[\"x\",0,[]],[\"x\",1,[]]]",&levels,&names,2);
+    // Equal numbers below different names stay apart.
+    let apart = b"[[\"a\"],[\"s\",0,\"u\"],[\"s\",0,\"v\"],[\"n\",1,7],[\"n\",2,7],[\"n\",1,7]]";
+    let both = b"[[\"p\",5],[\"p\",4],[\"m\",0,1]]";
+    let used = b"[[\"u\",2],[\"x\",0,[]]]";
+    let two = wire(&ID,b"[{\"k\":\"thm\",\"lp\":[3,4],\"ty\":0,\"val\":0}]",&used,&both,&apart,1);
+    assert good(&two);
+    assert loose(b"[{\"k\":\"thm\",\"lp\":[3],\"ty\":0,\"val\":0}]",&used,&both,&apart,1);
+}
+
+#[test]
+fn hints_literals_and_projections() uses alloc {
+    let names = b"[[\"a\"],[\"s\",0,\"True\"],[\"s\",1,\"intro\"],[\"n\",2,4294967295]]";
+    let exprs = b"[[\"c\",2,[]],[\"t\",\"\xe8\xa8\xbc\\n\"],[\"n\",\"0\"],[\"j\",3,9223372036854775807,1],[\"z\",0,0,2,3],[\"p\",1,0,0],[\"x\",0,[]],[\"x\",1,[]],[\"x\",2,[0]]]";
+    let decls = b"[{\"hint\":[\"o\"],\"k\":\"def\",\"lp\":[],\"ty\":5,\"val\":4},{\"hint\":[\"a\"],\"k\":\"def\",\"lp\":[],\"ty\":5,\"val\":6},{\"hint\":[\"r\",4294967295],\"k\":\"def\",\"lp\":[],\"ty\":5,\"val\":7}]";
+    let text = wire(&ID,&decls,&exprs,b"[[\"z\"]]",&names,8);
+    assert good(&text);
+}
+
+fn repeated(part: &[u8], count: usize) -> Vec<u8> uses alloc {
+    let mut out: Vec<u8> = vec_new();
+    for _i in 0usize..count { put(&mut out,&part); }
+    out
+}
+
+fn literal(kind: &[u8], part: &[u8], count: usize) -> Vec<u8> uses alloc {
+    let body = repeated(&part,count);
+    let mut exprs = copy(b"[[\"c\",2,[]],[\"");
+    put(&mut exprs,&kind);
+    put(&mut exprs,b"\",\"");
+    put(&mut exprs,&body);
+    put(&mut exprs,b"\"],[\"a\",0,1]]");
+    wire(&ID,b"[]",&exprs,b"[]",&NAMES,2)
+}
+
+fn named(count: usize, more: &[u8]) -> Vec<u8> uses alloc {
+    let body = repeated(b"\xc3\xa9",count);
+    let mut names = copy(b"[[\"a\"],[\"s\",0,\"");
+    put(&mut names,&body);
+    put(&mut names,&more);
+    put(&mut names,b"\"],[\"s\",1,\"intro\"]]");
+    wire(&ID,b"[]",&EXPRESSIONS,b"[]",&names,0)
+}
+
+// Limits count the bytes of the text, not of its spelling.
+#[test]
+fn texts_have_their_published_limits() uses alloc {
+    let a = named(512,b"");
+    let b = named(512,b"0");
+    assert good(&a) && refused(&b,b"W0101");
+    let c = literal(b"t",b"\\u0000",65536);
+    let d = literal(b"t",b"\\u0000",65537);
+    assert good(&c) && refused(&d,b"W0101");
+    let e = literal(b"n",b"7",4096);
+    let f = literal(b"n",b"7",4097);
+    assert good(&e) && refused(&f,b"W0101");
+}
+
+fn numbers(from: usize, count: usize, step: usize) -> Vec<u8> uses alloc {
+    let mut out: Vec<u8> = vec_new();
+    for i in 0usize..count {
+        if i > 0 { byte(&mut out,44); }
+        number(&mut out,(from+i*step) as u64);
+    }
+    out
+}
+
+fn applied(count: usize) -> Vec<u8> uses alloc {
+    let list = numbers(0,count,0);
+    let mut exprs = copy(b"[[\"c\",2,[");
+    put(&mut exprs,&list);
+    put(&mut exprs,b"]]]");
+    wire(&ID,b"[]",&exprs,b"[[\"z\"]]",&NAMES,0)
+}
+
+fn parameters(count: usize) -> Vec<u8> uses alloc {
+    let mut names = copy(&NAMES[0..NAMES.len()-1]);
+    for i in 0usize..count { put(&mut names,b",[\"n\",0,"); number(&mut names,i as u64); byte(&mut names,93); }
+    byte(&mut names,93);
+    let list = numbers(3,count,1);
+    let mut decls = copy(b"[{\"k\":\"thm\",\"lp\":[");
+    put(&mut decls,&list);
+    put(&mut decls,b"],\"ty\":0,\"val\":0}]");
+    wire(&ID,&decls,b"[[\"c\",2,[]],[\"x\",0,[]]]",b"[]",&names,1)
+}
+
+#[test]
+fn at_most_32_universes() uses alloc {
+    let a = applied(32);
+    let b = applied(33);
+    assert good(&a) && refused(&b,b"W0101");
+    let c = parameters(32);
+    let d = parameters(33);
+    assert good(&c) && refused(&d,b"W0101");
+}
+
+// Expressions that use `count` parameters which only a declaration of as
+// many could bind.
+fn used(count: usize) -> Vec<u8> uses alloc {
+    let mut names = copy(&NAMES[0..NAMES.len()-1]);
+    let mut levels = copy(b"[");
+    let mut exprs = copy(b"[");
+    for i in 0usize..count {
+        put(&mut names,b",[\"n\",0,"); number(&mut names,i as u64); byte(&mut names,93);
+        if i > 0 { byte(&mut levels,44); byte(&mut exprs,44); }
+        put(&mut levels,b"[\"p\","); number(&mut levels,(count+2-i) as u64); byte(&mut levels,93);
+        put(&mut exprs,b"[\"u\","); number(&mut exprs,i as u64); byte(&mut exprs,93);
+    }
+    byte(&mut names,93);
+    byte(&mut levels,93);
+    for i in 1usize..count {
+        let before = if i == 1 { 0usize } else { count+i-2 };
+        put(&mut exprs,b",[\"a\","); number(&mut exprs,before as u64); byte(&mut exprs,44); number(&mut exprs,i as u64); byte(&mut exprs,93);
+    }
+    put(&mut exprs,b",[\"c\",2,[]],[\"x\",0,[]]]");
+    let list = numbers(3,if count > 32 { 32 } else { count },1);
+    let mut decls = copy(b"[{\"k\":\"thm\",\"lp\":[");
+    put(&mut decls,&list);
+    put(&mut decls,b"],\"ty\":");
+    number(&mut decls,(2*count-1) as u64);
+    put(&mut decls,b",\"val\":");
+    number(&mut decls,(2*count-2) as u64);
+    put(&mut decls,b"}]");
+    wire(&ID,&decls,&exprs,&levels,&names,2*count)
+}
+
+#[test]
+fn a_term_uses_no_more_than_a_root_can_bind() uses alloc {
+    let a = used(32);
+    assert good(&a);
+    let b = used(33);
+    let why = decode(&b);
+    assert compare(&why,b"W0102 a term uses more universe parameters than a root can bind") == 0;
+}
+
+fn deep(count: usize, binder: bool) -> Vec<u8> uses alloc {
+    let mut exprs = copy(b"[[\"c\",2,[]]");
+    for i in 0usize..count {
+        if binder { put(&mut exprs,b",[\"l\",0,0,"); } else { put(&mut exprs,b",[\"a\","); number(&mut exprs,i as u64); byte(&mut exprs,44); }
+        number(&mut exprs,i as u64);
+        byte(&mut exprs,93);
+    }
+    byte(&mut exprs,93);
+    wire(&ID,b"[]",&exprs,b"[]",&NAMES,count)
+}
+
+#[test]
+fn depth_has_its_published_limits() uses alloc {
+    let a = deep(4096,true);
+    let b = deep(4097,true);
+    assert good(&a) && refused(&b,b"W0101");
+    let c = deep(16383,false);
+    let d = deep(16384,false);
+    assert good(&c) && refused(&d,b"W0101");
+}
+
+fn many_names(count: usize) -> Vec<u8> uses alloc {
+    let mut names = copy(b"[[\"a\"]");
+    for i in 1usize..count { put(&mut names,b",[\"n\","); number(&mut names,(i-1) as u64); put(&mut names,b",0]"); }
+    byte(&mut names,93);
+    let mut exprs = copy(b"[[\"c\",");
+    number(&mut exprs,(count-1) as u64);
+    put(&mut exprs,b",[]]]");
+    wire(&ID,b"[]",&exprs,b"[]",&names,0)
+}
+
+fn many_levels(count: usize) -> Vec<u8> uses alloc {
+    let mut levels = copy(b"[[\"z\"]");
+    for i in 1usize..count { put(&mut levels,b",[\"s\","); number(&mut levels,(i-1) as u64); byte(&mut levels,93); }
+    byte(&mut levels,93);
+    let mut exprs = copy(b"[[\"c\",2,[");
+    number(&mut exprs,(count-1) as u64);
+    put(&mut exprs,b"]]]");
+    wire(&ID,b"[]",&exprs,&levels,&NAMES,0)
+}
+
+fn many_declarations(count: usize) -> Vec<u8> uses alloc {
+    let mut decls = copy(b"[");
+    let mut exprs = copy(b"[[\"c\",2,[]]");
+    for i in 0usize..count {
+        if i > 0 { byte(&mut decls,44); }
+        put(&mut decls,b"{\"k\":\"thm\",\"lp\":[],\"ty\":0,\"val\":"); number(&mut decls,i as u64); byte(&mut decls,125);
+        put(&mut exprs,b",[\"x\","); number(&mut exprs,i as u64); put(&mut exprs,b",[]]");
+    }
+    byte(&mut decls,93);
+    byte(&mut exprs,93);
+    wire(&ID,&decls,&exprs,b"[]",&NAMES,count)
+}
+
+#[test]
+fn tables_have_their_published_limits() uses alloc {
+    let a = many_names(262144);
+    let b = many_names(262145);
+    assert good(&a) && refused(&b,b"W0101");
+    let c = many_levels(262144);
+    let d = many_levels(262145);
+    assert good(&c) && refused(&d,b"W0101");
+    let e = many_declarations(16384);
+    let f = many_declarations(16385);
+    assert good(&e) && refused(&f,b"W0101");
+}
+
+// A balanced tree and one projection make 2^21 entries that are all used.
+fn many_expressions(more: bool) -> Vec<u8> uses alloc {
+    let mut exprs = copy(b"[");
+    for i in 0usize..1048576 { if i > 0 { byte(&mut exprs,44); } put(&mut exprs,b"[\"c\",2,[]]"); }
+    for i in 0usize..1048575 {
+        put(&mut exprs,b",[\"a\","); number(&mut exprs,(2*i) as u64); byte(&mut exprs,44); number(&mut exprs,(2*i+1) as u64); byte(&mut exprs,93);
+    }
+    put(&mut exprs,b",[\"j\",1,0,2097150]");
+    if more { put(&mut exprs,b",[\"c\",2,[]]"); }
+    byte(&mut exprs,93);
+    wire(&ID,b"[]",&exprs,b"[]",&NAMES,2097151)
+}
+
+#[test]
+fn an_object_has_its_published_limits() uses alloc {
+    let a = many_expressions(false);
+    assert good(&a);
+    let b = many_expressions(true);
+    assert refused(&b,b"W0101");
+    let text = golden();
+    let id = repeated(b"a",ln_evidence::LARGEST-text.len()+ID.len());
+    let whole = wire(&id,b"[]",&EXPRESSIONS,b"[]",&NAMES,0);
+    assert whole.len() == ln_evidence::LARGEST;
+    assert good(&whole);
+    let mut over = copy(&whole);
+    byte(&mut over,32);
+    assert refused(&over,b"W0101");
+}
+
+// Many universe names that are all different, and as many that are equal.
+#[test]
+fn equal_and_different_names_in_one_large_table() uses alloc {
+    let mut names = copy(b"[[\"a\"],[\"s\",0,\"True\"],[\"s\",1,\"intro\"]");
+    let mut exprs = copy(b"[[\"c\",2,[]]");
+    for i in 0usize..4000 {
+        put(&mut names,b",[\"n\",0,");
+        number(&mut names,((i*7919)%2000) as u64);
+        byte(&mut names,93);
+        put(&mut exprs,b",[\"l\",");
+        number(&mut exprs,(i+3) as u64);
+        put(&mut exprs,b",0,");
+        number(&mut exprs,i as u64);
+        byte(&mut exprs,93);
+    }
+    byte(&mut names,93);
+    byte(&mut exprs,93);
+    // Rows 3 and 2003 have one name, and rows 3 and 4 do not.
+    let levels = b"[[\"p\",2003],[\"p\",3],[\"m\",0,1]]";
+    let mut all = copy(&exprs[0..exprs.len()-1]);
+    put(&mut all,b",[\"u\",2],[\"x\",0,[]],[\"a\",4000,4002]]");
+    let text = wire(&ID,b"[{\"k\":\"thm\",\"lp\":[3],\"ty\":4001,\"val\":4001}]",&all,&levels,&names,4003);
+    assert good(&text);
+    let other = wire(&ID,b"[{\"k\":\"thm\",\"lp\":[4],\"ty\":4001,\"val\":4001}]",&all,&levels,&names,4003);
+    let why = decode(&other);
+    assert compare(&why,b"W0102 unbound universe parameter at declaration or proof root") == 0;
+}

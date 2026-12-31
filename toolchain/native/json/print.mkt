@@ -121,6 +121,10 @@ fn form(g: &mut Page, d: &Core, ty: usize) uses alloc {
         put(&mut g, b",");
         count(&mut g, core::array_length(&d, ty));
         put(&mut g, b"]}");
+    } else if what == core::STRUCT || what == core::ENUM {
+        if what == core::STRUCT { put(&mut g, b"{\"Struct\":"); } else { put(&mut g, b"{\"Enum\":"); }
+        count(&mut g, kinds::rank(&d, core::definition(&d, ty)));
+        put(&mut g, b"}");
     } else if what == core::SLICE || what == core::OPTION {
         if what == core::SLICE { put(&mut g, b"{\"Slice\":"); } else { put(&mut g, b"{\"Option\":"); }
         form(&mut g, &d, core::element(&d, ty));
@@ -130,14 +134,6 @@ fn form(g: &mut Page, d: &Core, ty: usize) uses alloc {
         width(&mut g, ty);
         put(&mut g, b"}");
     }
-}
-
-// Whether this module can write a type.
-fn known(d: &Core, ty: usize) -> bool {
-    if !core::composite(ty) { return true; }
-    let what = core::shape(&d, ty);
-    if what == core::ARRAY || what == core::SLICE || what == core::OPTION { return known(&d, core::element(&d, ty)); }
-    return false;
 }
 
 // Operands and places.
@@ -158,8 +154,8 @@ fn text(g: &mut Page, s: &[u8], first: usize, limit: usize) uses alloc {
 
 fn operand(g: &mut Page, d: &Core, s: &[u8], o: usize) uses alloc {
     let what = core::operand_kind(&d, o);
-    if what == core::COPY {
-        put(&mut g, b"{\"Copy\":");
+    if what == core::COPY || what == core::MOVE {
+        if what == core::COPY { put(&mut g, b"{\"Copy\":"); } else { put(&mut g, b"{\"Move\":"); }
         count(&mut g, core::operand_local(&d, o));
         put(&mut g, b"}");
         return;
@@ -247,10 +243,21 @@ fn elements(g: &mut Page, d: &Core, s: &[u8], x: usize) uses alloc {
     put(&mut g, b"]");
 }
 
+// The number of the type of the value that x makes.
+fn made(g: &mut Page, d: &Core, x: usize) uses alloc {
+    let ty = core::local_type(&d, g.f, core::dst(&d, x));
+    count(&mut g, kinds::rank(&d, core::definition(&d, ty)));
+    put(&mut g, b"}");
+}
+
 fn computed(g: &mut Page, d: &Core, s: &[u8], x: usize) uses alloc {
     let what = core::rvalue(&d, x);
-    if what == core::USE {
-        put(&mut g, b"{\"Use\":");
+    if what == core::NEW_NONE {
+        put(&mut g, b"\"None\"");
+        return;
+    }
+    if what == core::USE || what == core::NEW_SOME {
+        if what == core::USE { put(&mut g, b"{\"Use\":"); } else { put(&mut g, b"{\"Some\":"); }
         operand(&mut g, &d, &s, core::lhs(&d, x));
     } else if what == core::UNARY {
         put(&mut g, b"{\"Unary\":{\"arg\":");
@@ -281,6 +288,16 @@ fn computed(g: &mut Page, d: &Core, s: &[u8], x: usize) uses alloc {
     } else if what == core::NEW_ARRAY {
         put(&mut g, b"{\"Array\":");
         elements(&mut g, &d, &s, x);
+    } else if what == core::NEW_STRUCT {
+        put(&mut g, b"{\"Struct\":{\"fields\":");
+        elements(&mut g, &d, &s, x);
+        put(&mut g, b",\"ty\":");
+        made(&mut g, &d, x);
+    } else if what == core::NEW_VARIANT {
+        put(&mut g, b"{\"Variant\":{\"index\":");
+        count(&mut g, core::rhs(&d, x));
+        put(&mut g, b",\"ty\":");
+        made(&mut g, &d, x);
     } else {
         let ty = core::local_type(&d, g.f, core::dst(&d, x));
         put(&mut g, b"{\"Repeat\":{\"elem\":");
@@ -303,15 +320,26 @@ fn view(g: &mut Page, d: &Core, e: usize) uses alloc {
     put(&mut g, b"}}");
 }
 
+// An integer, or a bound of its type.
+fn whole(g: &mut Page, d: &Core, e: usize) uses alloc {
+    if core::spec_c(&d, e) != NONE {
+        if core::spec_c(&d, e) == canon::GREATEST { put(&mut g, b"{\"IntMax\":"); } else { put(&mut g, b"{\"IntMin\":"); }
+        width(&mut g, core::spec_type(&d, e));
+        return;
+    }
+    put(&mut g, b"{\"Int\":\"");
+    if core::spec_b(&d, e) == canon::NEGATIVE { put(&mut g, b"-"); }
+    digits(&mut g, core::spec_value(&d, e));
+    put(&mut g, b"\"");
+}
+
 fn term_kind(g: &mut Page, d: &Core, e: usize) uses alloc {
     let what = core::spec_kind(&d, e);
     if what == core::SPEC_LOCAL {
         put(&mut g, b"{\"Local\":");
         count(&mut g, core::spec_a(&d, e));
     } else if what == core::SPEC_INT {
-        put(&mut g, b"{\"Int\":\"");
-        digits(&mut g, core::spec_value(&d, e));
-        put(&mut g, b"\"");
+        whole(&mut g, &d, e);
     } else if what == core::SPEC_BOOL {
         put(&mut g, b"{\"Bool\":");
         truth(&mut g, core::spec_value(&d, e) == 1);
@@ -321,6 +349,15 @@ fn term_kind(g: &mut Page, d: &Core, e: usize) uses alloc {
     } else if what == core::SPEC_LIFT {
         put(&mut g, b"{\"Lift\":");
         term(&mut g, &d, core::spec_a(&d, e));
+    } else if what == core::SPEC_NOT || what == core::SPEC_NEG {
+        if what == core::SPEC_NOT { put(&mut g, b"{\"Not\":"); } else { put(&mut g, b"{\"Neg\":"); }
+        term(&mut g, &d, core::spec_a(&d, e));
+    } else if what == core::SPEC_FIELD {
+        put(&mut g, b"{\"Field\":[");
+        term(&mut g, &d, core::spec_a(&d, e));
+        put(&mut g, b",");
+        count(&mut g, core::spec_member(&d, e));
+        put(&mut g, b"]");
     } else if what == core::SPEC_LEN {
         put(&mut g, b"{\"SeqLen\":");
         view(&mut g, &d, core::spec_a(&d, e));
@@ -382,6 +419,11 @@ fn measure(g: &mut Page, d: &Core, e: usize) uses alloc {
     put(&mut g, b"]");
 }
 
+// A local, or null.
+fn local(g: &mut Page, l: usize) uses alloc {
+    if l == NONE { put(&mut g, b"null"); } else { count(&mut g, l); }
+}
+
 // Statements.
 // The five console functions come first, then those of the source, and
 // then read_byte.
@@ -414,15 +456,39 @@ fn call(g: &mut Page, d: &Core, s: &[u8], x: usize) uses alloc {
     put(&mut g, b"],\"callee\":{\"Fn\":");
     callee(&mut g, core::callee(&d, x));
     put(&mut g, b"},\"dst\":");
-    if core::dst(&d, x) == NONE { put(&mut g, b"null"); } else { count(&mut g, core::dst(&d, x)); }
+    local(&mut g, core::dst(&d, x));
     put(&mut g, b",\"ghost_args\":[]}}");
 }
 
-fn pattern(g: &mut Page, d: &Core, r: usize) uses alloc {
-    if core::pattern_value(&d, r) == 0 { put(&mut g, b"\"None\""); }
+// The type of the operand of a match.
+fn subject(g: &Page, d: &Core, x: usize) -> usize {
+    let o = core::scrutinee(&d, x);
+    let what = core::operand_kind(&d, o);
+    if what == core::CONST_BOOL { return core::BOOL; }
+    if what == core::CONST_INT { return core::operand_int(&d, o); }
+    return core::local_type(&d, g.f, core::operand_local(&d, o));
+}
+
+fn pattern(g: &mut Page, d: &Core, r: usize, ty: usize) uses alloc {
+    let what = core::pattern(&d, r);
+    let value = core::pattern_value(&d, r);
+    if what == core::PAT_ANY { put(&mut g, b"\"Wildcard\""); }
+    else if what == core::PAT_BOOL {
+        put(&mut g, b"{\"Bool\":");
+        truth(&mut g, value == 1);
+        put(&mut g, b"}");
+    } else if what == core::PAT_INT {
+        put(&mut g, b"{\"Int\":\"");
+        quantity(&mut g, value, ty);
+        put(&mut g, b"\"}");
+    } else if core::shape(&d, ty) == core::ENUM {
+        put(&mut g, b"{\"Variant\":");
+        digits(&mut g, value);
+        put(&mut g, b"}");
+    } else if value == 0 { put(&mut g, b"\"None\""); }
     else {
         put(&mut g, b"{\"Some\":");
-        count(&mut g, core::bind(&d, r, 0));
+        local(&mut g, core::bind(&d, r, 0));
         put(&mut g, b"}");
     }
 }
@@ -430,6 +496,7 @@ fn pattern(g: &mut Page, d: &Core, r: usize) uses alloc {
 fn select(g: &mut Page, d: &Core, s: &[u8], x: usize) uses alloc {
     let first = core::arms_first(&d, x);
     let total = core::arms_count(&d, x);
+    let ty = subject(&g, &d, x);
     put(&mut g, b"{\"Switch\":{\"arms\":[");
     let mut i: usize = 0;
     while i < total
@@ -439,7 +506,7 @@ fn select(g: &mut Page, d: &Core, s: &[u8], x: usize) uses alloc {
         put(&mut g, b"{\"body\":");
         block(&mut g, &d, &s, core::arm_block(&d, first + i));
         put(&mut g, b",\"pattern\":");
-        pattern(&mut g, &d, first + i);
+        pattern(&mut g, &d, first + i, ty);
         put(&mut g, b"}");
         i += 1;
     }
@@ -725,24 +792,62 @@ fn find_reader(g: &mut Page, d: &Core) {
     }
 }
 
-// Whether every type of a program can be written.
-pub fn writable(d: &Core) -> bool {
-    let total = core::func_count(&d);
-    let mut f: usize = core::INTRINSICS;
-    while f < total
-        decreases total - f
+// The definitions of structs and enums.
+fn members(g: &mut Page, d: &Core, s: &[u8], k: usize) uses alloc {
+    let total = core::member_count(&d, k);
+    let fields = core::def_kind(&d, k) == core::STRUCT;
+    put(&mut g, b"[");
+    let mut i: usize = 0;
+    while i < total
+        decreases total - i
     {
-        if !known(&d, core::func_ret(&d, f)) { return false; }
-        let mut l = core::local_count(&d, f);
-        while l > 0
-            decreases l
-        {
-            l -= 1;
-            if !known(&d, core::local_type(&d, f, l)) { return false; }
+        if i > 0 { put(&mut g, b","); }
+        if fields { put(&mut g, b"{\"name\":"); }
+        put(&mut g, b"\"");
+        put(&mut g, &s[core::member_name_first(&d, k, i)..core::member_name_limit(&d, k, i)]);
+        put(&mut g, b"\"");
+        if fields {
+            put(&mut g, b",\"ty\":");
+            form(&mut g, &d, core::field_type(&d, k, i));
+            put(&mut g, b"}");
         }
-        f += 1;
+        i += 1;
     }
-    return true;
+    put(&mut g, b"]");
+}
+
+fn define(g: &mut Page, d: &Core, b: &Scope, s: &[u8], k: usize) uses alloc {
+    let name = core::def_name_first(&d, k);
+    let fields = core::def_kind(&d, k) == core::STRUCT;
+    if fields {
+        put(&mut g, b"{\"Struct\":{\"copy\":");
+        truth(&mut g, core::def_copy(&d, k));
+        put(&mut g, b",\"fields\":");
+        members(&mut g, &d, &s, k);
+        put(&mut g, b",\"name\":");
+    } else { put(&mut g, b"{\"Enum\":{\"name\":"); }
+    title(&mut g, &s, name, core::def_name_limit(&d, k));
+    put(&mut g, b",\"span\":");
+    span(&mut g, kinds::start(&b, &s, name), scope::shut(&b, &s, next(&s, name)) + 1);
+    if !fields {
+        put(&mut g, b",\"variants\":");
+        members(&mut g, &d, &s, k);
+    }
+    put(&mut g, b"}}");
+}
+
+fn definitions(g: &mut Page, d: &Core, b: &Scope, s: &[u8]) uses alloc {
+    let total = core::def_count(&d);
+    put(&mut g, b"[");
+    let mut n: usize = 0;
+    while n < total
+        decreases total - n
+    {
+        if n > 0 { put(&mut g, b","); }
+        define(&mut g, &d, &b, &s, kinds::ranked(&d, n));
+        n += 1;
+    }
+    put(&mut g, b"]");
 }
 
 // Append the text of the program d to g.out, without a line end.
@@ -772,5 +877,7 @@ pub fn program(g: &mut Page, d: &Core, b: &Scope, s: &[u8], package: &[u8]) uses
     }
     put(&mut g, b"],\"lemmas\":[],\"package\":\"");
     put(&mut g, &package);
-    put(&mut g, b"\",\"spec_fns\":[],\"types\":[]}");
+    put(&mut g, b"\",\"spec_fns\":[],\"types\":");
+    definitions(&mut g, &d, &b, &s);
+    put(&mut g, b"}");
 }

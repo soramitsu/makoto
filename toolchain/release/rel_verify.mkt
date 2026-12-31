@@ -1,0 +1,547 @@
+// Independent verification of a release (kotowari/05-toolchain.md section
+// 6.3), in the source tree of the package and on one snapshot of it. A caller
+// that has the front end, the proof checker and the backend calls, in order:
+//
+//   let mut c = rel_verify::check(json);
+//   policy(c, path)                  the verifier's policy, or the strict one
+//                                    when path is empty. A bad policy stops
+//                                    before anything else is read
+//   decode(c, path)                  step 1, the certificate
+//   select(c, expected, local)       step 2, which sources it binds. Nothing
+//                                    may be compiled when this refuses. After
+//                                    it, mode(c) says where the sources are:
+//                                      EDITABLE, EDITABLE_REGISTRY: the tree
+//                                      in the invocation directory
+//                                      PINNED: STEM.sources beside the
+//                                      certificate with the lock bound(c)
+//   inventoried(c, count, tree)      the sources that were read
+//   profile(c)                       the proof profile to generate goals for
+//   regenerated(c, k, p, s, core, t, tool, g, goals, files)
+//                                    steps 3 and 4: the certificate of these
+//                                    sources against the presented one
+//   evidence(c, path, limit, bundle) step 5, the evidence that was selected.
+//                                    evidence_of(c, bundle, i) is the object
+//                                    for goal i, or nothing
+//   replayed(c, g, goals, r, outcomes, files)
+//                                    the verdicts of the proof checker
+//   policies(c, k, p, reviews, g, goals, r, outcomes, files)
+//                                    step 6, everything but the native checks
+//   pending(c)                       instead of the next, when the backend is
+//                                    not here: exit status 4, no acceptance
+//   rebuilt(c, k, p, s, core, bytes, n, native, measured, path)
+//                                    steps 7 and 8
+//
+// read_policy(path, v, files, list) reads a verifier policy for a release too,
+// and beside(path, suffix) names a companion of a certificate.
+//
+// Each returns false when verification ends there, after it said why. Before
+// a later step, the caller reports its own failures with
+//   refuse(c, step, list, files)     each report refuses at this step
+//   inconclusive(c, list, files)     a tool or this machine failed: no verdict
+// and status(c) is the exit status: 0 accepted, 1 refused, 3 no verdict, 4
+// only the proofs were checked. c.log has the lines to print, and the caller
+// flushes it when it likes.
+//
+// The inputs are those of rel_assemble and rel_profile, all regenerated here
+// and never taken from the certificate or its publisher. In addition:
+//   local     the source lock of the invocation directory. file is its path,
+//             digest its identity or empty without a lock, editable whether
+//             it has format 3, and problem why it could not be read. For a
+//             pinned certificate the lock must also fit its directory
+//             (src_control::read), otherwise src_control::read_at decides
+//   expected  the digest of a source lock that the caller demands, or empty
+//   bytes     the canonical Core of a library, or the program that the
+//             backend built. measured is the digest that the backend took of
+//             it, empty for a library
+//   files     the source texts of the places in goals
+
+use cert_evidence::Bundle;
+use cert_text::List;
+use cert_text::copy;
+use cert_text::fill;
+use cert_text::put;
+use cert_value::Doc;
+use cert_value::NONE;
+use cert_value::at;
+use cert_value::find;
+use cert_value::first;
+use cert_value::next;
+use cert_value::text;
+use cert_verdict::Reasons;
+use diag::Diagnostics;
+use diag::Sources;
+use rel_core::Core;
+use rel_log::Log;
+
+pub const ACCEPTED: i32 = 0;
+pub const REFUSED: i32 = 1;
+pub const NO_VERDICT: i32 = 3;
+pub const PROOFS_ONLY: i32 = 4;
+
+const LIMIT: usize = 1073741824;
+/// The longest evidence object of each profile.
+pub const LINEAR_EVIDENCE: usize = 1048576;
+pub const LEAN_EVIDENCE: usize = 134217728;
+
+pub struct Local { pub file: Vec<u8>, pub digest: Vec<u8>, pub editable: bool, pub problem: Vec<u8> }
+
+// v holds the verifier policy, o the presented certificate and d the one
+// that is made here. step is the first that refused, or 0.
+pub struct Check {
+    pub log: Log,
+    pub step: usize,
+    pub count: usize,
+    end: i32,
+    v: Doc,
+    policy: usize,
+    o: Doc,
+    presented: usize,
+    digest: Vec<u8>,
+    d: Doc,
+    root: usize,
+    signed: List,
+}
+
+pub fn check(json: bool) -> Check uses alloc {
+    let log = rel_log::log(json);
+    let v = cert_value::new();
+    let o = cert_value::new();
+    let d = cert_value::new();
+    let signed = cert_text::list();
+    Check { log: log, step: 0, count: 0, end: NO_VERDICT, v: v, policy: NONE, o: o, presented: NONE, digest: vec_new(), d: d, root: NONE, signed: signed }
+}
+
+pub fn status(c: &Check) -> i32 { if c.step > 0 { REFUSED } else { c.end } }
+pub fn mode(c: &Check) -> i64 { cert_ofuda::mode(&c.o,c.presented) }
+pub fn bound(c: &Check) -> Vec<u8> uses alloc {
+    if mode(&c) == cert_ofuda::EDITABLE { return vec_new(); }
+    text(&c.o,at(&c.o,c.presented,b"sources.lock"))
+}
+
+fn say(c: &mut Check, component: &[u8], words: &[u8]) uses alloc { rel_log::status(&mut c.log,&component,&words); }
+
+pub fn refuse(c: &mut Check, step: usize, list: &Diagnostics, files: &Sources) uses alloc {
+    for i in 0usize..diag::count(&list) {
+        let mut one = diag::diagnostics();
+        diag::copy_record(&mut one,&list,i);
+        let mut words = copy(b"refused at verification step ");
+        cert_text::number(&mut words,step as u64);
+        diag::note(&mut one,&words);
+        rel_log::diagnostic(&mut c.log,&one,0,&files);
+        c.count += 1;
+        if c.step == 0 { c.step = step; }
+    }
+}
+
+pub fn inconclusive(c: &mut Check, list: &Diagnostics, files: &Sources) uses alloc {
+    rel_log::diagnostics(&mut c.log,&list,&files);
+    c.end = NO_VERDICT;
+}
+
+// A refusal without a place in a source text.
+fn refuse_words(c: &mut Check, step: usize, code: &[u8], words: &[u8]) uses alloc {
+    let mut list = diag::diagnostics();
+    diag::error(&mut list,&code,diag::generated(),&words);
+    let none = diag::sources();
+    refuse(&mut c,step,&list,&none);
+}
+
+fn refuse_plain(c: &mut Check, step: usize, list: &Diagnostics) uses alloc {
+    let none = diag::sources();
+    refuse(&mut c,step,&list,&none);
+}
+
+/// Read a verifier policy file into v. NONE after a report.
+pub fn read_policy(path: &[u8], v: &mut Doc, files: &mut Sources, list: &mut Diagnostics) -> usize uses alloc, env, fs {
+    let mut problem: Vec<u8> = vec_new();
+    let bytes = rel_artifact::given(&path,LIMIT,&mut problem);
+    if problem.len() == 0 {
+        let bad = cert_json::utf8_problem(&bytes);
+        put(&mut problem,&bad);
+    }
+    if problem.len() > 0 {
+        let words = fill(b"cannot read the verifier policy {}: {}",&path,&problem,b"");
+        diag::error(&mut list,b"K0002",diag::generated(),&words);
+        return NONE;
+    }
+    let file = diag::add_source(&mut files,&path,&bytes);
+    cert_policy::read(&bytes,file,cert_policy::VERIFIER,true,&mut list,&mut v)
+}
+
+pub fn policy(c: &mut Check, path: &[u8]) -> bool uses alloc, env, fs {
+    if path.len() == 0 {
+        c.policy = cert_policy::strict(&mut c.v);
+        return true;
+    }
+    let mut files = diag::sources();
+    let mut list = diag::diagnostics();
+    let made = read_policy(&path,&mut c.v,&mut files,&mut list);
+    c.policy = made;
+    refuse(&mut c,6,&list,&files);
+    made != NONE
+}
+
+pub fn decode(c: &mut Check, path: &[u8]) -> bool uses alloc, env, fs {
+    let mut problem: Vec<u8> = vec_new();
+    let bytes = rel_artifact::given(&path,LIMIT,&mut problem);
+    if problem.len() > 0 {
+        let words = fill(b"cannot read {}: {}",&path,&problem,b"");
+        refuse_words(&mut c,1,b"K0002",&words);
+        return false;
+    }
+    let mut list = diag::diagnostics();
+    let made = cert_ofuda::read(&bytes,&mut list,&mut c.o);
+    c.presented = made;
+    if made == NONE { refuse_plain(&mut c,1,&list); return false; }
+    let digest = cert_ofuda::digest(&bytes);
+    put(&mut c.digest,&digest);
+    let words = fill(b"decoded {} strictly ({})",&path,&digest,b"");
+    say(&mut c,b"Ofuda",&words);
+    true
+}
+
+fn same(a: &[u8], b: &[u8]) -> bool { std::byte_index::compare(&a,&b) == 0 }
+
+// Why the sources are not the ones that the certificate binds, or nothing.
+fn unselected(c: &Check, expected: &[u8], local: &Local) -> Vec<u8> uses alloc {
+    let lock = bound(&c);
+    let none = local.digest.len() == 0;
+    if mode(&c) == cert_ofuda::EDITABLE {
+        if expected.len() > 0 { return copy(b"the certificate does not bind the expected source lock"); }
+        if local.problem.len() > 0 { return fill(b"{}; a version 1 certificate binds no source lock",&local.problem,b"",b""); }
+        if none { return vec_new(); }
+        return fill(b"the project selects source lock {} ({}), which a version 1 certificate does not bind; verify it in an editable tree without a source lock",&local.digest,&local.file,b"");
+    }
+    if mode(&c) == cert_ofuda::PINNED {
+        if expected.len() > 0 && !same(&expected,&lock) { return copy(b"the certificate does not bind the expected source lock"); }
+        if local.problem.len() > 0 { return copy(&local.problem); }
+        // A pinned project also demands the pins of its own reviewer.
+        if none || same(&local.digest,&lock) { return vec_new(); }
+        return fill(b"the project selects source lock {}, but the certificate binds {}",&local.digest,&lock,b"");
+    }
+    if expected.len() > 0 && !same(&expected,&lock) {
+        return fill(b"the certificate binds source lock {}, but --expect-source-lock requires {}",&lock,&expected,b"");
+    }
+    if local.problem.len() > 0 { return fill(b"{}; the certificate binds source lock {}",&local.problem,&lock,b""); }
+    if none { return fill(b"{} does not exist; a version 3 certificate is verified in place, in the editable root whose source lock {} it binds",&local.file,&lock,b""); }
+    if !local.editable {
+        return fill(b"{} is the format 1 or 2 lock {} of a fully pinned root, but a version 3 certificate binds the format 3 lock {} of an editable root",&local.file,&local.digest,&lock);
+    }
+    if same(&local.digest,&lock) { return vec_new(); }
+    fill(b"the project selects source lock {} ({}), but the certificate binds {}; verify it in a checkout with that lock and its objects",&local.digest,&local.file,&lock)
+}
+
+pub fn select(c: &mut Check, expected: &[u8], local: &Local) -> bool uses alloc {
+    let words = unselected(&c,&expected,&local);
+    if words.len() > 0 { refuse_words(&mut c,2,b"K0003",&words); return false; }
+    if mode(&c) == cert_ofuda::EDITABLE_REGISTRY {
+        let lock = bound(&c);
+        let line = fill(b"{} is the certificate's source lock {}; loading the editable root in place",&local.file,&lock,b"");
+        say(&mut c,b"Kamotsu",&line);
+    }
+    true
+}
+
+pub fn inventoried(c: &mut Check, count: usize, tree: &[u8]) uses alloc {
+    let mut n: Vec<u8> = vec_new();
+    cert_text::number(&mut n,count as u64);
+    let words = fill(b"inventoried {} sources by the verifier's own rules (tree {})",&n,&tree,b"");
+    say(&mut c,b"Kamotsu",&words);
+}
+
+/// The profile of the certificate, or nothing when this toolchain has no such
+/// checker.
+pub fn profile(c: &mut Check) -> Vec<u8> uses alloc {
+    let name = text(&c.o,at(&c.o,c.presented,b"toolchain.saniwa_profile"));
+    if rel_profile::named(&name) != rel_profile::UNKNOWN { return name; }
+    let words = fill(b"unsupported replay profile `{}`",&name,b"",b"");
+    refuse_words(&mut c,4,&cert_codes::FIELD_DIFFERS,&words);
+    vec_new()
+}
+
+// The differences in one part of the certificate. note says more about each.
+fn differences(c: &mut Check, part: &[u8], step: usize) -> usize uses alloc {
+    let found = cert_compare::compare(&c.d,c.root,&c.o,c.presented,&part);
+    for i in 0usize..cert_compare::count(&found) {
+        let mut list = diag::diagnostics();
+        cert_compare::report(&found,i,&mut list);
+        if step == 7 {
+            diag::note(&mut list,b"[K0404]");
+            let field = cert_compare::field(&found,i);
+            if starts(&field,b"codegen.recipe") || starts(&field,b"codegen.tools") {
+                diag::note(&mut list,b"steps 1\xe2\x80\x936 passed (source-proof replay), but the recipe or native tools this verifier selects do not match the recorded identities, so the native checks cannot be completed here");
+            }
+        }
+        refuse_plain(&mut c,step,&list);
+    }
+    cert_compare::count(&found)
+}
+
+fn starts(s: &[u8], prefix: &[u8]) -> bool { s.len() >= prefix.len() && std::bytes::equal(&s[0..prefix.len()],&prefix) }
+
+pub fn regenerated(c: &mut Check, k: &Doc, p: usize, s: &[u8], core: &Core, t: &Doc, tool: usize, g: &Doc, goals: usize, files: &Sources) -> bool uses alloc {
+    let shown = text(&c.o,at(&c.o,c.presented,b"toolchain.saniwa_profile"));
+    let closed = cert_value::is_true(&g,find(&g,goals,b"closed_tests"));
+    let name = rel_profile::name(&k,p,rel_profile::named(&shown),closed);
+    let mut list = diag::diagnostics();
+    let made = rel_assemble::source(&k,p,&s,&core,&t,tool,&g,goals,&name,&mut c.d,&mut list);
+    c.root = made;
+    if made == NONE {
+        // Without the kernel of the profile there is no verdict.
+        if diag::count(&list) > 0 && diag::has_code(&list,0,b"K0101") { inconclusive(&mut c,&list,&files); }
+        else { refuse(&mut c,3,&list,&files); }
+        return false;
+    }
+    let digest = text(&c.d,find(&c.d,made,b"core"));
+    let definitions = text(&c.d,find(&c.d,made,b"definitions"));
+    let mut n: Vec<u8> = vec_new();
+    cert_text::number(&mut n,cert_value::size(&g,find(&g,goals,b"obligations")) as u64);
+    let words = fill(b"regenerated Core {} from the sources; Ukehi regenerated {} goals (definitions {})",&digest,&n,&definitions);
+    say(&mut c,b"Makotoc",&words);
+    let found = differences(&mut c,b"S",4);
+    if found > 0 {
+        let mut m: Vec<u8> = vec_new();
+        cert_text::number(&mut m,found as u64);
+        let line = fill(b"refused: {} source, goal or toolchain fields differ from what was regenerated",&m,b"",b"");
+        say(&mut c,b"Kamotsu",&line);
+        return false;
+    }
+    say(&mut c,b"Kamotsu",b"every regenerated source, goal and toolchain field equals the certificate's (none missing, none extra)");
+    true
+}
+
+/// `DIR/STEM.evidence` or another companion of `DIR/STEM.ofuda`.
+pub fn beside(path: &[u8], suffix: &[u8]) -> Vec<u8> uses alloc {
+    let mut end = path.len();
+    let mut i = path.len();
+    while i > 0 && path[i-1] != 47 {
+        i -= 1;
+        // The name `.ofuda` has no suffix.
+        if path[i] == 46 && end == path.len() && i > 0 && path[i-1] != 47 { end = i; }
+    }
+    let mut out = copy(&path[0..end]);
+    put(&mut out,&suffix);
+    out
+}
+
+pub fn evidence(c: &mut Check, path: &[u8], limit: usize, b: &mut Bundle) -> bool uses alloc, fs {
+    let dir = beside(&path,b".evidence");
+    let mut list = diag::diagnostics();
+    let good = cert_evidence::read_selected(&dir,&c.o,c.presented,limit,&mut b,&mut list);
+    refuse_plain(&mut c,5,&list);
+    good
+}
+
+pub fn evidence_of(c: &Check, b: &Bundle, i: usize) -> Vec<u8> uses alloc {
+    let row = cert_value::nth(&c.o,find(&c.o,c.presented,b"obligations"),i);
+    let evidence = find(&c.o,row,b"evidence");
+    if evidence == NONE || cert_value::kind(&c.o,evidence) != cert_value::STRING { return vec_new(); }
+    let digest = text(&c.o,evidence);
+    match cert_evidence::find(&b,&digest) { Some(j) => cert_evidence::object(&b,j), None => vec_new(), }
+}
+
+// How many goals of the certificate name evidence.
+fn selected(c: &Check) -> u64 {
+    let mut n = first(&c.o,find(&c.o,c.presented,b"obligations"));
+    let mut count = 0u64;
+    while n != NONE {
+        let evidence = find(&c.o,n,b"evidence");
+        if evidence != NONE && cert_value::kind(&c.o,evidence) == cert_value::STRING { count += 1; }
+        n = next(&c.o,n);
+    }
+    count
+}
+
+pub fn replayed(c: &mut Check, g: &Doc, goals: usize, r: &Doc, outcomes: usize, files: &Sources) -> bool uses alloc {
+    let name = text(&c.d,at(&c.d,c.root,b"toolchain.saniwa_profile"));
+    let base = text(&c.d,find(&c.d,c.root,b"base"));
+    let ready = fill(b"prepared the regenerated {} replay base {}",&name,&base,b"");
+    say(&mut c,b"Saniwa",&ready);
+    let mut good = 0u64;
+    let mut left = 0usize;
+    let mut goal = first(&g,find(&g,goals,b"obligations"));
+    let mut n = first(&r,outcomes);
+    while goal != NONE && n != NONE {
+        if rel_assemble::accepted(&r,n) { good += 1; }
+        else if cert_value::kind(&r,n) == cert_value::TABLE {
+            let id = text(&g,find(&g,goal,b"id"));
+            let message = text(&r,find(&r,n,b"message"));
+            let code = text(&r,find(&r,n,b"code"));
+            let why = fill(b"{} [{}]",&message,&code,b"");
+            let place = rel_assemble::place_of(&g,goal);
+            let mut list = diag::diagnostics();
+            if rel_assemble::inconclusive(&r,n) {
+                // The machine gave out, which says nothing about the evidence.
+                left += 1;
+                let words = fill(b"replay of the selected evidence for `{}` was inconclusive",&id,b"",b"");
+                diag::error(&mut list,b"K0402",place,&words);
+                diag::note(&mut list,&why);
+                diag::note(&mut list,b"an infrastructure condition, not a verdict on the evidence");
+                rel_log::diagnostics(&mut c.log,&list,&files);
+            } else {
+                let reason = text(&r,find(&r,n,b"reason"));
+                let words = fill(b"{} did not accept the selected evidence for `{}`: {}",&name,&id,&reason);
+                diag::error(&mut list,b"K0402",place,&words);
+                diag::note(&mut list,&why);
+                refuse(&mut c,5,&list,&files);
+            }
+        }
+        goal = next(&g,goal);
+        n = next(&r,n);
+    }
+    let mut a: Vec<u8> = vec_new();
+    cert_text::number(&mut a,selected(&c));
+    let mut b: Vec<u8> = vec_new();
+    cert_text::number(&mut b,good);
+    let line = fill(b"replayed {} selected evidence objects with no cache and no search: {} accepted",&a,&b,b"");
+    say(&mut c,b"Saniwa",&line);
+    if c.count == 0 && left > 0 { c.end = NO_VERDICT; return false; }
+    rel_assemble::replay(&mut c.d,c.root,&r,outcomes);
+    let found = differences(&mut c,b"R",5);
+    c.step == 0
+}
+
+// The floor, the policy of the package and that of the verifier, in order.
+fn judge(c: &Check, k: &Doc, p: usize, o: &Doc, root: usize, rebuild: &[u8], out: &mut Reasons) -> usize uses alloc {
+    let mut f = cert_value::new();
+    let facts = rel_assemble::facts(&k,p,&rebuild,&c.signed,&mut f);
+    cert_verdict::floor(&o,root,&f,facts,&mut out);
+    let mut own = cert_verdict::reasons();
+    rel_assemble::verdict(&k,p,&o,root,&f,facts,&mut own);
+    for i in 0usize..cert_verdict::count(&own) { cert_verdict::add(&mut out,&own,i,b""); }
+    cert_verdict::evaluate(&c.v,c.policy,&o,root,&f,facts,&mut out);
+    cert_verdict::count(&own)
+}
+
+fn refuse_reason(c: &mut Check, step: usize, reasons: &Reasons, i: usize) uses alloc {
+    let mut list = diag::diagnostics();
+    cert_verdict::report(&reasons,i,b"",&mut list);
+    refuse_plain(&mut c,step,&list);
+}
+
+pub fn policies(c: &mut Check, k: &Doc, p: usize, reviews: &rel_review::Request, g: &Doc, goals: usize, r: &Doc, outcomes: usize, files: &Sources) -> bool
+uses alloc, env, fs {
+    let own = cert_policy::digest(&k,find(&k,p,b"policy"));
+    let recorded = text(&c.o,at(&c.o,c.presented,b"package_policy.digest"));
+    if !same(&own,&recorded) {
+        let mut list = diag::diagnostics();
+        diag::error(&mut list,&cert_codes::FIELD_DIFFERS,diag::generated(),b"Ofuda field `package_policy.digest` differs from the recomputed package policy");
+        let one = fill(b"regenerated: {}",&own,b"",b"");
+        diag::note(&mut list,&one);
+        let two = fill(b"presented:   {}",&recorded,b"",b"");
+        diag::note(&mut list,&two);
+        refuse_plain(&mut c,6,&list);
+    }
+    let mut refusal = diag::diagnostics();
+    if !rel_review::verify(&k,p,&c.v,c.policy,&reviews,&mut c.signed,&mut refusal,&mut c.log) {
+        refuse_plain(&mut c,6,&refusal);
+        return false;
+    }
+    // The native fields are not made yet. Judge the presented ones beside
+    // everything that was regenerated.
+    let mut view = cert_value::new();
+    let root = cert_value::graft(&mut view,&c.d,c.root);
+    let codegen = cert_value::graft(&mut view,&c.o,find(&c.o,c.presented,b"codegen"));
+    cert_value::set(&mut view,root,b"codegen",codegen);
+    let artifact = cert_value::graft(&mut view,&c.o,find(&c.o,c.presented,b"artifact"));
+    cert_value::set(&mut view,root,b"artifact",artifact);
+    let mut reasons = cert_verdict::reasons();
+    let failed = judge(&c,&k,p,&view,root,b"pending",&mut reasons);
+    for i in 0usize..cert_verdict::count(&reasons) {
+        let code = cert_verdict::code(&reasons,i);
+        if !same(&code,&cert_codes::REBUILD_PENDING) { refuse_reason(&mut c,6,&reasons,i); }
+    }
+    if c.count > 0 { return false; }
+    say(&mut c,b"Kotowari",b"bootstrap floor, package policy and verifier policy pass their source-checkable predicates");
+    let mut open = diag::diagnostics();
+    if rel_admit::ledger(&g,goals,&mut open) { let left = rel_admit::admit(&g,goals,&r,outcomes,&mut open); }
+    refuse(&mut c,6,&open,&files);
+    c.step == 0
+}
+
+fn record(c: &mut Check, d: &Doc, n: usize) uses alloc { rel_log::record(&mut c.log,b"verify",&d,n); }
+
+pub fn pending(c: &mut Check) uses alloc {
+    if c.step > 0 { return; }
+    say(&mut c,b"Kamotsu",b"source-proof replay passed: the native tool environment is unavailable, so the native checks are pending; this is not an acceptance");
+    let mut d = cert_value::new();
+    let n = cert_value::table(&mut d);
+    cert_value::put_text(&mut d,n,b"outcome",b"source-proof replay passed");
+    cert_value::put_text(&mut d,n,b"ofuda",&c.digest);
+    record(&mut c,&d,n);
+    c.end = PROOFS_ONLY;
+}
+
+// Whether the presented file has the rebuilt bytes.
+fn presented_bytes(c: &mut Check, path: &[u8], bytes: &[u8]) -> bool uses alloc, env, fs {
+    let mut problem: Vec<u8> = vec_new();
+    let note = rel_artifact::difference(&path,&bytes,&mut problem);
+    if problem.len() > 0 {
+        let words = fill(b"cannot read the presented artifact {}: {}",&path,&problem,b"");
+        refuse_words(&mut c,7,b"K0405",&words);
+        return false;
+    }
+    if note.len() == 0 { return true; }
+    let mut list = diag::diagnostics();
+    diag::error(&mut list,b"K0403",diag::generated(),b"the rebuilt artifact differs from the presented artifact");
+    diag::note(&mut list,&note);
+    refuse_plain(&mut c,7,&list);
+    false
+}
+
+pub fn rebuilt(c: &mut Check, k: &Doc, p: usize, s: &[u8], core: &Core, bytes: &[u8], n: &Doc, native: usize, measured: &[u8], path: &[u8]) -> bool
+uses alloc, env, fs {
+    if c.step > 0 { return false; }
+    rel_assemble::rebuild(&mut c.d,c.root,&bytes,&n,native,false);
+    let made = text(&c.d,at(&c.d,c.root,b"artifact.digest"));
+    if measured.len() > 0 && !same(&measured,&made) {
+        refuse_words(&mut c,7,b"K0403",b"the native artifact changed after the backend measured it");
+        return false;
+    }
+    let recorded = text(&c.o,at(&c.o,c.presented,b"artifact.digest"));
+    let equal = presented_bytes(&mut c,&path,&bytes);
+    let good = equal && same(&made,&recorded);
+    rel_assemble::reproduced(&mut c.d,c.root,good);
+    let native_fields = differences(&mut c,b"N",7);
+    if good {
+        if measured.len() > 0 { say(&mut c,b"Makotoc",b"native code generated (trusted back end, stage S0); the rebuild reproduced the recorded and the presented artifact byte for byte"); }
+        else { say(&mut c,b"Makotoc",b"canonical library Core regenerated; the rebuild reproduced the recorded and the presented artifact byte for byte"); }
+    }
+    let mut reasons = cert_verdict::reasons();
+    let failed = if good { judge(&c,&k,p,&c.d,c.root,b"reproduced",&mut reasons) } else { judge(&c,&k,p,&c.d,c.root,b"differed",&mut reasons) };
+    for i in 0usize..cert_verdict::count(&reasons) { refuse_reason(&mut c,8,&reasons,i); }
+    let own = cert_policy::digest(&k,find(&k,p,b"policy"));
+    rel_assemble::policy(&mut c.d,c.root,&own,failed == 0);
+    let policy_fields = differences(&mut c,b"P",8);
+    conclude(&mut c,&s,&core,&recorded);
+    c.step == 0
+}
+
+fn conclude(c: &mut Check, s: &[u8], core: &Core, artifact: &[u8]) uses alloc {
+    let mut d = cert_value::new();
+    let n = cert_value::table(&mut d);
+    if c.step > 0 {
+        let mut count: Vec<u8> = vec_new();
+        cert_text::number(&mut count,c.count as u64);
+        let words = fill(b"refused ({} reasons)",&count,b"",b"");
+        say(&mut c,b"Kamotsu",&words);
+        cert_value::put_text(&mut d,n,b"outcome",b"refused");
+        cert_value::put_integer(&mut d,n,b"reasons",c.count as i64);
+        record(&mut c,&d,n);
+        return;
+    }
+    rel_assure::assurance(&c.d,c.root,&s,&core,&mut c.log);
+    let policy = cert_policy::digest(&c.v,c.policy);
+    let name = text(&c.d,at(&c.d,c.root,b"toolchain.saniwa_profile"));
+    let mut words = fill(b"accepted: Ofuda {}, artifact {}, policy {}",&c.digest,&artifact,&policy);
+    let rest = fill(b" \xe2\x80\x94 every regenerated field matched, {} accepted every goal, and all three policies passed (stage S0; see the Ofuda for the trusted base and assumptions)",&name,b"",b"");
+    put(&mut words,&rest);
+    say(&mut c,b"Kotowari",&words);
+    cert_value::put_text(&mut d,n,b"outcome",b"accepted");
+    cert_value::put_flag(&mut d,n,b"reviewed",cert_text::entries(&c.signed) > 0);
+    cert_value::put_text(&mut d,n,b"ofuda",&c.digest);
+    cert_value::put_text(&mut d,n,b"artifact",&artifact);
+    cert_value::put_text(&mut d,n,b"policy",&policy);
+    record(&mut c,&d,n);
+    c.end = ACCEPTED;
+}

@@ -1,0 +1,265 @@
+// The inputs of a root's plan, taken from its package graph before linking,
+// and the plan records and command classes made from them.
+//
+// Display paths, selected siblings, file times and cache results never enter
+// a plan.
+use cert_text::fill;
+use cert_text::put;
+use cert_value::Doc;
+use cert_value::NONE;
+use cert_value::find;
+use cert_value::first;
+use cert_value::next;
+use cmd_graph::Loaded;
+use rc_base::member;
+use src_object::Object;
+use std::byte_index::compare;
+
+// Producers of proofs.
+pub const LINEAR: usize = 0;
+pub const LEAN: usize = 1;
+// No profile was asked for on the command line.
+pub const ANY: usize = 2;
+
+pub struct Inputs {
+    // The members `packages` and `replaced` of a plan record, and `sources`,
+    // the source digest of every package by name.
+    pub d: Doc, pub packages: usize, pub replaced: usize, pub sources: usize,
+    pub root: Vec<u8>,
+    pub profile: usize, pub origin: Vec<u8>,
+    // The root opted in to closed test assertions.
+    pub closed: bool,
+    pub language: Vec<u8>, pub library: bool,
+    // The root starts through the host runtime (a manifest table).
+    pub runtime: bool,
+    // What the sources may need of the host, as cmd_needs says.
+    pub needs: u64,
+    // Digests of Kamotsu.lock and the source lock, empty without one.
+    pub proofs: Vec<u8>, pub lock: Vec<u8>,
+    pub toolchain: Vec<u8>
+}
+
+fn is(a: &[u8], b: &[u8]) -> bool { compare(&a,&b) == 0 }
+
+// The producer that a profile name selects. Older native names select the
+// current native producer.
+pub fn named(name: &[u8]) -> usize {
+    if is(&name,b"saniwa/0.1") { return LEAN; }
+    if name.len() == 15 && is(&name[0..14],b"makoto-linear/") && name[14] >= 49 && name[14] <= 53 { return LINEAR; }
+    ANY
+}
+
+pub fn profile_name(i: &Inputs, profile: usize) -> Vec<u8> uses alloc {
+    if profile == LEAN { return cert_text::copy(b"saniwa/0.1"); }
+    if i.closed { return cert_text::copy(b"makoto-linear/5"); }
+    if is(&i.language,b"0.2.0") { return cert_text::copy(b"makoto-linear/4"); }
+    cert_text::copy(b"makoto-linear/3")
+}
+
+// The profile that the root's Kamotsu.lock names, or nothing when the lock
+// is absent or cannot be read.
+fn locked_profile(lock: &[u8]) -> Vec<u8> uses alloc {
+    let mut list = diag::diagnostics();
+    let mut d = cert_value::new();
+    let text = cert_text::lossy(&lock);
+    let r = cert_lock::read(&text,0,&mut list,&mut d);
+    if r == NONE || diag::error_count(&list) > 0 { return cert_text::copy(b""); }
+    member(&d,find(&d,r,b"toolchain"),b"saniwa_profile")
+}
+
+fn choose(i: &mut Inputs, wanted: &[u8], locked: &[u8]) uses alloc {
+    let mine = named(&wanted);
+    let held = named(&locked);
+    if held != ANY { i.profile = held; put(&mut i.origin,b"Kamotsu.lock"); }
+    else if mine != ANY { i.profile = mine; put(&mut i.origin,b"Kamotsu.toml"); }
+    else { put(&mut i.origin,b"default"); }
+    // A lock with a recognized older profile keeps the goals it was made for.
+    i.closed = is(&wanted,b"makoto-linear/5") && is(&i.language,b"0.2.0")
+        && (held == ANY || is(&locked,b"makoto-linear/5"));
+}
+
+fn add_package(i: &mut Inputs, t: &Loaded, n: usize) uses alloc {
+    let row = cert_value::table(&mut i.d);
+    let list = i.packages;
+    cert_value::push(&mut i.d,list,row);
+    let name = member(&t.g.d,n,b"name");
+    cert_value::put_text(&mut i.d,row,b"name",&name);
+    let files = cert_value::put_table(&mut i.d,row,b"files");
+    cmd_replace::files_of(&t.g,n,&mut i.d,files);
+    let policy = cert_policy::digest(&t.g.d,find(&t.g.d,n,b"policy"));
+    cert_value::put_text(&mut i.d,row,b"policy",&policy);
+    let edges = cert_value::put_array(&mut i.d,row,b"edges");
+    // The edges in the order of the packages they select.
+    let mut order = cert_value::new();
+    let asked = cert_value::table(&mut order);
+    src_graph::put_requests(&t.g,n,&mut order,asked);
+    let all = cert_value::members(&order,asked);
+    for k in 0usize..all.len() {
+        let pair = cert_value::array(&mut i.d);
+        let to = cert_value::key(&order,all[k]);
+        cert_value::push_text(&mut i.d,pair,&to);
+        let request = cert_value::graft(&mut i.d,&order,all[k]);
+        cert_value::push(&mut i.d,pair,request);
+        cert_value::push(&mut i.d,edges,pair);
+    }
+    let made = cmd_record::package_source(&i.d,files);
+    let sources = i.sources;
+    cert_value::put_text(&mut i.d,sources,&name,&made);
+}
+
+pub fn inputs(t: &Loaded, carried: &Object) -> Inputs uses alloc {
+    let mut d = cert_value::new();
+    let packages = cert_value::array(&mut d);
+    let replaced = cert_value::array(&mut d);
+    let sources = cert_value::table(&mut d);
+    let root = src_graph::root_name(&t.g);
+    let n = src_graph::node(&t.g,&root);
+    let manifest = find(&t.g.d,n,b"manifest");
+    let language = member(&t.g.d,manifest,b"language");
+    let toolchain = rc_archive::build_digest(&carried);
+    let mut i = Inputs { d: d, packages: packages, replaced: replaced, sources: sources, root: root,
+        profile: LINEAR, origin: vec_new(), closed: false, language: language,
+        library: src_graph::is_library(&t.g,n), runtime: false, needs: cmd_needs::of_graph(&t.g,&carried),
+        proofs: vec_new(), lock: vec_new(), toolchain: toolchain };
+    let name = cert_text::copy(&i.root);
+    let path = src_object::below(&name,b"Kamotsu.lock");
+    let mut locked: Vec<u8> = vec_new();
+    match src_object::find(&t.g.files,&path) {
+        Some(at) => {
+            let bytes = src_object::contents(&t.g.files,at);
+            let made = cert_digest::of(b"source",&bytes);
+            put(&mut i.proofs,&made);
+            let held = locked_profile(&bytes);
+            put(&mut locked,&held);
+        },
+        None => {},
+    }
+    let mut wanted: Vec<u8> = vec_new();
+    let own = find(&t.g.d,manifest,b"proof_profile");
+    if own != NONE && cert_value::kind(&t.g.d,own) == cert_value::STRING { let words = cert_value::text(&t.g.d,own); put(&mut wanted,&words); }
+    choose(&mut i,&wanted,&locked);
+    let mut scratch = cert_value::new();
+    let copy = cert_value::graft(&mut scratch,&t.g.d,manifest);
+    i.runtime = cert_manifest::runtime(&mut scratch,copy) != NONE;
+    if t.lock != NONE { let made = src_lock::digest(&t.d,t.lock); put(&mut i.lock,&made); }
+    let all = cert_value::last_members(&t.g.d,t.g.nodes);
+    for k in 0usize..all.len() { add_package(&mut i,&t,all[k]); }
+    let mut c = first(&t.r,t.replaced);
+    while c != NONE {
+        let row = cert_value::table(&mut i.d);
+        let list = i.replaced;
+        cert_value::push(&mut i.d,list,row);
+        let package = member(&t.r,c,b"package");
+        cert_value::put_text(&mut i.d,row,b"package",&package);
+        let was = find(&t.r,c,b"old");
+        if cert_value::kind(&t.r,was) == cert_value::TABLE {
+            let source = member(&t.r,was,b"source");
+            cert_value::put_text(&mut i.d,row,b"displaced",&source);
+        } else { let none = cert_value::null(&mut i.d); cert_value::member(&mut i.d,row,b"displaced",none); }
+        let fresh = member(&t.r,c,b"new_source");
+        cert_value::put_text(&mut i.d,row,b"replacement",&fresh);
+        c = next(&t.r,c);
+    }
+    i
+}
+
+fn put_optional(d: &mut Doc, table: usize, name: &[u8], words: &[u8]) uses alloc {
+    if words.len() > 0 { cert_value::put_text(&mut d,table,&name,&words); return; }
+    let none = cert_value::null(&mut d);
+    cert_value::member(&mut d,table,&name,none);
+}
+
+// The record of the source plan, without tools. A locked release also binds
+// the lock bytes that it enforces.
+pub fn record(i: &Inputs, release: bool, asked: usize, locked: bool, d: &mut Doc) -> usize uses alloc,env {
+    let r = cert_value::table(&mut d);
+    cert_value::put_text(&mut d,r,b"schema",&cmd_record::SCHEMA);
+    cert_value::put_text(&mut d,r,b"root",&i.root);
+    if release { cert_value::put_text(&mut d,r,b"operation",b"release"); } else { cert_value::put_text(&mut d,r,b"operation",b"build"); }
+    let profile = profile_name(&i,if asked == ANY { i.profile } else { asked });
+    cert_value::put_text(&mut d,r,b"profile",&profile);
+    cert_value::put_text(&mut d,r,b"toolchain",&i.toolchain);
+    if i.library { put_optional(&mut d,r,b"recipe",b""); } else {
+        let list = cert_value::put_array(&mut d,r,b"recipe");
+        let bound = release && i.runtime;
+        let provider = bound && i.needs & (rc_target::TLS | rc_target::CRYPTO) != 0;
+        let services = bound && i.needs == rc_target::RUNTIME;
+        let id = rc_target::recipe(if provider { rc_target::PROVIDER } else if services { rc_target::SERVICES } else { rc_target::PLAIN });
+        cert_value::push_text(&mut d,list,&id);
+        let target = rc_target::name();
+        cert_value::push_text(&mut d,list,&target);
+    }
+    cert_value::put_flag(&mut d,r,b"locked",locked);
+    if locked { put_optional(&mut d,r,b"lock_input",&i.proofs); } else { put_optional(&mut d,r,b"lock_input",b""); }
+    put_optional(&mut d,r,b"source_lock",&i.lock);
+    let replaced = cert_value::graft(&mut d,&i.d,i.replaced);
+    cert_value::member(&mut d,r,b"replaced",replaced);
+    let packages = cert_value::graft(&mut d,&i.d,i.packages);
+    cert_value::member(&mut d,r,b"packages",packages);
+    put_optional(&mut d,r,b"native",b"");
+    put_optional(&mut d,r,b"kernel",b"");
+    r
+}
+
+// Add the command classes of a planned operation to an array. Commands with
+// the same tools share a class: {names, commands, native, kernel}.
+pub fn classes(release: bool, library: bool, lean: bool, d: &mut Doc, list: usize) uses alloc {
+    let rows = rc_base::either(release,b"release=build --release=binary",b"check=check=no\ncheck=run=no\ncheck=test=no\nbuild=build=binary\ntest-native=test --native=yes");
+    let count = if release { 1usize } else { 5usize };
+    let mut k = 0usize;
+    while k < count decreases count-k {
+        let row = cert_text::line(&rows,k);
+        k += 1;
+        let mut a = 0usize;
+        while row[a] != 61 decreases row.len()-a { a += 1; }
+        let mut b = a+1;
+        while row[b] != 61 decreases row.len()-b { b += 1; }
+        let kind = cert_text::copy(&row[b+1..row.len()]);
+        let native = is(&kind,b"yes") || (is(&kind,b"binary") && !library);
+        let mut c = first(&d,list);
+        while c != NONE && cert_value::is_true(&d,find(&d,c,b"native")) != native { c = next(&d,c); }
+        if c == NONE {
+            c = cert_value::table(&mut d);
+            cert_value::push(&mut d,list,c);
+            cert_value::put_array(&mut d,c,b"names");
+            cert_value::put_array(&mut d,c,b"commands");
+            cert_value::put_flag(&mut d,c,b"native",native);
+            cert_value::put_flag(&mut d,c,b"kernel",lean);
+        }
+        let names = find(&d,c,b"names");
+        if !cert_value::has_text(&d,names,&row[0..a]) { cert_value::push_text(&mut d,names,&row[0..a]); }
+        let commands = find(&d,c,b"commands");
+        cert_value::push_text(&mut d,commands,&row[a+1..b]);
+    }
+}
+
+pub fn joined(d: &Doc, list: usize, part: &[u8]) -> Vec<u8> uses alloc {
+    let mut out: Vec<u8> = vec_new();
+    let mut c = first(&d,list);
+    while c != NONE {
+        if c != first(&d,list) { put(&mut out,&part); }
+        let words = cert_value::text(&d,c);
+        put(&mut out,&words);
+        c = next(&d,c);
+    }
+    out
+}
+
+// The `kamotsu plan` command that prints the approval digests of an operation.
+pub fn plan_command(release: bool, locked: bool, asked: usize, replaced: &Doc, list: usize, measure: bool) -> Vec<u8> uses alloc {
+    let mut out = cert_text::copy(b"kamotsu plan");
+    if release { put(&mut out,b" --release"); }
+    if locked { put(&mut out,b" --locked"); }
+    if asked == LINEAR { put(&mut out,b" --native-proofs"); }
+    if asked == LEAN { put(&mut out,b" --lean-proofs"); }
+    let mut c = first(&replaced,list);
+    while c != NONE {
+        let name = member(&replaced,c,b"package");
+        let dir = member(&replaced,c,b"directory");
+        let words = fill(b" --replace {}={}",&name,&dir,b"");
+        put(&mut out,&words);
+        c = next(&replaced,c);
+    }
+    if measure { put(&mut out,b" --resolve-tools"); }
+    out
+}

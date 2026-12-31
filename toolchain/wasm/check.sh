@@ -157,8 +157,12 @@ ln -s "$tmp/tools" "$p/tools"
 rmdir "$p/input.txt"
 cp "$tmp/source" "$p/input.txt"
 refuses 'cannot read tools/copy.wasm: ' generate "$p"
-ln -s "$tmp/package" "$tmp/linked"
-refuses 'cannot read Kamotsu.toml: ' generate "$tmp/linked"
+# The package itself can be named by a link.
+package "$tmp/whole" "$fixture" input.txt "$input_pin" '"src/out.mkt"'
+ln -s "$tmp/whole" "$tmp/linked"
+says 'reproduced 1 generated sources, updated 1' generate "$tmp/linked"
+same "$tmp/whole/src/out.mkt" "$tmp/source" "the output is not the input"
+refuses 'No such file or directory' generate "$tmp/nothing"
 
 # A directory in the place of an output is found before anything changes.
 p=$tmp/directory
@@ -211,7 +215,8 @@ refuses 'not a WebAssembly 1 module' check "$tmp/two.wasm"
 mkdir "$tmp/run"
 "$tool" run "$fixture" "$tmp/package" "$tmp/run" src/out.mkt input.txt > "$tmp/out"
 same "$tmp/run/src/out.mkt" "$tmp/source" "run wrote something else"
-grep -qx "fuel @FUEL@" "$tmp/out" || fail "the fixture took $(head -n 1 "$tmp/out")"
+# cases.txt has the exact amounts of fuel.
+grep -qx "fuel [1-9][0-9]*" "$tmp/out" || fail "run did not print the fuel"
 status=0
 "$tool" generate 2> /dev/null || status=$?
 [ "$status" = 2 ] || fail "missing arguments were accepted"

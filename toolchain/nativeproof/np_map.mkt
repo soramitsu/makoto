@@ -1,0 +1,125 @@
+// A map from nonzero words to nonzero words. Absent keys read as zero and
+// storing zero removes a key. Keys are term addresses, binder identities or
+// their combinations. Iteration order is the order of insertion, so nothing
+// may depend on it where the reference uses an ordered set.
+use ob_term::push;
+
+pub struct Table { keys: Vec<u64>, vals: Vec<u64>, count: usize }
+
+fn zeros(n: usize) -> Vec<u64> uses alloc {
+    let mut v: Vec<u64> = vec_new();
+    let ok = vec_try_reserve(&mut v,n);
+    assert ok;
+    for i in 0usize..n { vec_push(&mut v,0); }
+    v
+}
+
+pub fn new_table() -> Table uses alloc {
+    let k = zeros(16);
+    let v = zeros(16);
+    let m = Table { keys: k, vals: v, count: 0 };
+    m
+}
+
+fn first(key: u64, size: usize) -> usize {
+    let h = (key ^ (key >> 29)) *% 11400714819323198485;
+    ((h >> 20) % (size as u64)) as usize
+}
+
+pub fn is_empty(m: &Table) -> bool { m.count == 0 }
+
+pub fn get(m: &Table, key: u64) -> u64 {
+    let size = m.keys.len();
+    let mut at = first(key,size);
+    while m.keys[at] != 0 {
+        if m.keys[at] == key { return m.vals[at]; }
+        at = if at+1 == size { 0usize } else { at+1 };
+    }
+    0
+}
+
+fn grow(m: &mut Table) uses alloc {
+    let size = m.keys.len()*2;
+    let mut k = zeros(size);
+    let mut v = zeros(size);
+    for i in 0usize..m.keys.len() {
+        if m.keys[i] == 0 { continue; }
+        let mut at = first(m.keys[i],size);
+        while k[at] != 0 { at = if at+1 == size { 0usize } else { at+1 }; }
+        k[at] = m.keys[i];
+        v[at] = m.vals[i];
+    }
+    m.keys = k;
+    m.vals = v;
+}
+
+pub fn set(m: &mut Table, key: u64, value: u64) uses alloc {
+    assert key != 0;
+    if (m.count+1)*2 > m.keys.len() { grow(&mut m); }
+    let size = m.keys.len();
+    let mut at = first(key,size);
+    while m.keys[at] != 0 && m.keys[at] != key { at = if at+1 == size { 0usize } else { at+1 }; }
+    if m.keys[at] == 0 { m.keys[at] = key; m.count += 1; }
+    m.vals[at] = value;
+}
+
+// A key for a pair. Both parts are arena addresses or small numbers.
+pub fn pair(a: u64, b: u64) -> u64 {
+    assert a < 4294967296 && b < 4294967296;
+    (a << 32) | b
+}
+
+// Remove the last element of a stack.
+pub fn pop(v: &mut Vec<u64>) -> u64 {
+    let last = v.len()-1;
+    vec_remove(&mut v,last)
+}
+
+pub fn contains(v: &[u64], x: u64) -> bool {
+    for i in 0usize..v.len() { if v[i] == x { return true; } }
+    false
+}
+
+// Heap sort in ascending order.
+fn sift(v: &mut Vec<u64>, from: usize, end: usize) {
+    let mut i = from;
+    while 2*i+1 < end {
+        let mut c = 2*i+1;
+        if c+1 < end && v[c+1] > v[c] { c += 1; }
+        if v[i] >= v[c] { return; }
+        let x = v[i];
+        v[i] = v[c];
+        v[c] = x;
+        i = c;
+    }
+}
+pub fn sort(v: &mut Vec<u64>) {
+    let n = v.len();
+    let mut i = n/2;
+    while i > 0 { i -= 1; sift(&mut v,i,n); }
+    let mut end = n;
+    while end > 1 {
+        end -= 1;
+        let x = v[0];
+        v[0] = v[end];
+        v[end] = x;
+        sift(&mut v,0,end);
+    }
+}
+
+pub fn append(to: &mut Vec<u64>, from: &[u64]) uses alloc { for i in 0usize..from.len() { push(&mut to,from[i]); } }
+
+#[test]
+fn table_test() uses alloc {
+    let mut m = new_table();
+    for i in 1u64..200 { set(&mut m,i*i,i); }
+    for i in 1u64..200 { assert get(&m,i*i) == i; }
+    assert get(&m,3) == 0;
+    set(&mut m,9,0);
+    assert get(&m,9) == 0 && get(&m,16) == 4;
+    let mut v: Vec<u64> = vec_new();
+    for i in 0u64..50 { push(&mut v,(i*37)%50); }
+    sort(&mut v);
+    for i in 0usize..50 { assert v[i] == i as u64; }
+    assert pop(&mut v) == 49 && v.len() == 49 && contains(&v,48) && !contains(&v,49);
+}

@@ -1297,58 +1297,41 @@ nearest-neighbor updates take O(BPD) work and the feature table takes
 O(PD) space in addition to the actual data. A large pool with a cheap
 objective can be faster to scan directly.
 
-## Reuse from Rust
+## Reuse the Makoto solvers
 
-For arbitrary precision, `makoto_learn::minimize::big::minimize` takes
-inclusive pairs of optional `num_bigint::BigInt` endpoints. Use `None`
-for each open side. Both this function and `big::minimize_pool` take
-an optional target and an optional output type minimum. The winning
-measurement is `&run.observations[run.best]`. To continue from earlier
-measurements or add a guide, fill in `big::Search` or `big::Candidates`
-and call `run`.
+For machine integers, encode coordinates and costs as unsigned offsets
+from their type minima. Each span is an inclusive maximum. A full-width
+axis has span `u128::MAX`. Keep the measurements in order, with one
+flat row of coordinates per cost.
 
-```rust
-use makoto_learn::minimize::big::Search;
-use num_bigint::BigInt;
+Start with [`minimize::new`](../toolchain/learn/minimize.mkt) and request
+one point at a time with `minimize::next`. Read coordinate `j` from the
+output buffer with [`point::get`](../toolchain/learn/point.mkt). Append the
+point and its measured cost together. Check `minimize::stop` before the
+next request. The [full-width example](../toolchain/learn/minimize.mkt)
+recovers four hidden shifts, including one at `u128::MAX - 61`.
 
-let center = BigInt::from(7) << 4000;
-let search = Search {
-    bounds: &[(None, None)],
-    budget: 16,
-    ..Search::default()
-};
-let run = search
-    .run(|x| {
-        let d: BigInt = &x[0] - &center;
-        Ok(&d * &d - 5)
-    })
-    .unwrap();
-assert_eq!(run.observations[run.best].input[0], center);
+Use [`history::predict`](../toolchain/learn/history.mkt) to estimate the
+cost of another point. It searches the entire history. Equal distances
+favor the earliest measurement. Empty or mismatched inputs give `None`.
+An estimate never counts as an evaluation.
+
+```makoto
+let estimate = history::predict(&spans,&points,&costs,&query);
 ```
 
-The machine-integer API takes a deterministic callback. Encode the input
-and output as ordered offsets with lower bound zero. For signed data, do
-the conversion in widened or unsigned arithmetic. The endpoint vector
-contains inclusive maxima. A callback can capture other read-only data.
+For a fixed list of candidates, [`pool::next`](../toolchain/learn/pool.mkt)
+returns the original row index. Measure the object at that index even if
+another row has identical features. Use `pool::predict` with the original
+feature table and the costs in measurement order.
 
-```rust
-use makoto_learn::minimize::minimize;
-
-let center = (1u128 << 127) + 123_456_789;
-let run = minimize(&[u128::MAX], 16, Some(10), |x| {
-    Ok(x[0].abs_diff(center))
-}).unwrap();
-assert!(run.value <= 10);
-assert_eq!(run.input[0].abs_diff(center), run.value);
-let estimate = run.model.predict(&[center + 50]);
-assert!(estimate.is_some());
-```
-
-`predict` returns a nearest-neighbor estimate. `observations()` retains the
-measured pairs in order. For structured data, pass feature rows to
-`minimize_pool` and evaluate the original object by its supplied index.
-The callback API relies on the caller for determinism and validity.
-The CLI separately enforces Makoto's compiler checks.
+Arbitrary-precision searches use signed values in their original units.
+The [box solver](#checking-resumed-box-searches) supports open endpoints.
+For an [exact candidate search](#checking-candidate-searches) without
+a guide or prior measurements, call `candidates::new` and go straight to
+`candidates::next`. The [tests](../toolchain/learn/big/candidate_tests.mkt)
+show how to record each response, check the stop reason and recover the
+winning row index.
 
 ## Integer widths and difficult objectives
 

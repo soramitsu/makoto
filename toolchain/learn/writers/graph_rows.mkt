@@ -1,0 +1,174 @@
+// Read the package's --inputs array into the hidden graph fitter's
+// packed representation. Keep steps separate from the edge channels.
+use std::json::element;
+use std::json_value::unsigned;
+use std::bytes::equal;
+use graph_args::Channels;
+
+pub struct Table {
+    pub graphs: Vec<u64>,
+    pub offsets: Vec<usize>,
+    pub steps: Vec<u64>,
+    nodes: usize,
+    edges: usize,
+    rooted: bool,
+}
+
+pub struct Labels {
+    pub bytes: Vec<u8>,
+    pub counts: Vec<usize>,
+}
+
+fn size(doc: &[u8], at: usize) -> Option<usize> {
+    if at >= doc.len() || doc[at] != 91 { return None; }
+    let n = std::json::count(&doc,at)?;
+    if n > 4096 { return None; }
+    Some(n)
+}
+
+fn feature(doc: &[u8], at: usize, width: usize, flat: bool) -> Option<u64> {
+    if flat {
+        let byte = unsigned(&doc,at)?;
+        if byte > 255 { return None; }
+        return Some(byte);
+    }
+    if doc[at] != 91 { return None; }
+    let mut pos = at+1;
+    let mut word = 0u64;
+    for i in 0usize..width {
+        let x = element(&doc,pos)?;
+        let byte = unsigned(&doc,pos)?;
+        if byte > 255 { return None; }
+        word |= byte << ((8*i) as u32);
+        pos = x.next;
+    }
+    if doc[pos] != 93 { return None; }
+    Some(word)
+}
+
+fn decode(doc: &[u8], at: usize, c: Channels, remaining: usize,
+          table: &mut Table) -> Option<usize> uses alloc {
+    if doc[at] != 123 { return None; }
+    let mut nodes = 0usize;
+    let mut edges = 0usize;
+    let mut features = 0usize;
+    let mut root = 0usize;
+    let mut steps = 0usize;
+    let mut pos = at+1;
+    while doc[pos] != 125 {
+        let m = std::json::member(&doc,pos)?;
+        if m.value-m.key > 81 { return None; }
+        let name = std::json_value::string(&doc,m.key)?;
+        if nodes == 0 && equal(&name,b"nodes") { nodes = m.value; }
+        else if edges == 0 && equal(&name,b"edges") { edges = m.value; }
+        else if features == 0 && equal(&name,b"edge_features") { features = m.value; }
+        else if root == 0 && equal(&name,b"root") { root = m.value; }
+        else if steps == 0 && equal(&name,b"steps") { steps = m.value; }
+        else { return None; }
+        pos = m.next;
+    }
+    if (root != 0) != c.rooted || (steps != 0) != c.steps || (features != 0) != (c.edges > 0) {
+        return None;
+    }
+    let n = size(&doc,nodes)?;
+    let m = size(&doc,edges)?;
+    if n == 0 || (features != 0 && size(&doc,features) != Some(m)) { return None; }
+    match c.output.capacity { Some(cap) => { if n > cap { return None; } }, None => {}, }
+    let cost = c.nodes*n+(2+c.edges)*m;
+    if cost > remaining || !vec_try_reserve(&mut table.graphs,4+n+2*m) { return None; }
+    let mut vertex = 0u64;
+    if c.rooted {
+        vertex = unsigned(&doc,root)?;
+        if vertex >= n as u64 { return None; }
+    }
+    if c.steps {
+        let k = unsigned(&doc,steps)?;
+        vec_push(&mut table.steps,k);
+    }
+    vec_push(&mut table.graphs,n as u64);
+    vec_push(&mut table.graphs,m as u64);
+    vec_push(&mut table.graphs,vertex);
+    vec_push(&mut table.graphs,0u64);
+    let flat = c.nodes == 1 && c.edges == 0 && doc[nodes+1] != 91;
+    pos = nodes+1;
+    for i in 0usize..n {
+        let row = element(&doc,pos)?;
+        let word = feature(&doc,pos,c.nodes,flat)?;
+        vec_push(&mut table.graphs,word);
+        pos = row.next;
+    }
+    pos = edges+1;
+    let mut attr = features+1;
+    for i in 0usize..m {
+        if doc[pos] != 91 { return None; }
+        let pair = element(&doc,pos)?;
+        let a = element(&doc,pos+1)?;
+        let b = element(&doc,a.next)?;
+        if b.next+1 != pair.limit { return None; }
+        let from = unsigned(&doc,a.start)?;
+        let to = unsigned(&doc,b.start)?;
+        if from >= n as u64 || to >= n as u64 { return None; }
+        let mut word = 0u64;
+        if features != 0 {
+            let row = element(&doc,attr)?;
+            word = feature(&doc,attr,c.edges,false)?;
+            attr = row.next;
+        }
+        vec_push(&mut table.graphs,from+(to << 16));
+        vec_push(&mut table.graphs,word);
+        pos = pair.next;
+    }
+    Some(remaining-cost)
+}
+
+pub fn read(input: &[u8], c: Channels) -> Option<Table> uses alloc {
+    if input.len() > 16777216 || c.nodes == 0 || c.nodes > 8 || c.edges > 8 { return None; }
+    let doc = std::json_text::compact(&input)?;
+    let n = size(&doc,0)?;
+    if n < 2 { return None; }
+    let mut table = Table { graphs: vec_new(), offsets: vec_new(), steps: vec_new(),
+                            nodes: c.nodes, edges: c.edges, rooted: c.rooted };
+    if !vec_try_reserve(&mut table.offsets,n+1) || (c.steps && !vec_try_reserve(&mut table.steps,n)) {
+        return None;
+    }
+    let mut remaining = 262144usize;
+    let mut pos = 1usize;
+    vec_push(&mut table.offsets,0usize);
+    for i in 0usize..n {
+        let row = element(&doc,pos)?;
+        remaining = decode(&doc,pos,c,remaining,&mut table)?;
+        let end = table.graphs.len();
+        vec_push(&mut table.offsets,end);
+        pos = row.next;
+    }
+    Some(table)
+}
+
+// No partially labelled table escapes on contract failure, bad padding
+// or a row count inconsistent with the teacher's output mode.
+pub fn collect(x: &mut int_state::Exec, p: &image::Image, index: usize,
+               table: &Table, mode: u64) -> Option<Labels> uses alloc, io {
+    let c = graph_args::read(&p,index)?;
+    if c.nodes != table.nodes || c.edges != table.edges || c.rooted != table.rooted
+        || (c.steps && mode != observe::SEQUENCE) { return None; }
+    if table.offsets.len() < 3 || table.offsets.len() > 4097 || table.offsets[0] != 0 { return None; }
+    let n = table.offsets.len()-1;
+    if table.steps.len() != (if c.steps { n } else { 0usize }) || table.offsets[n] != table.graphs.len() {
+        return None;
+    }
+    let mut out = Labels { bytes: vec_new(), counts: vec_new() };
+    if !vec_try_reserve(&mut out.counts,n) { return None; }
+    for i in 0usize..n {
+        let start = table.offsets[i];
+        let end = table.offsets[i+1];
+        if start >= end || end > table.graphs.len() { return None; }
+        let mut steps: Option<u64> = None;
+        if c.steps { steps = Some(table.steps[i]); }
+        let args = graph_args::arguments(&mut x.h,c,&table.graphs[start..end],steps)?;
+        let count = observe::graph(&mut x,&p,index,&args,c.rooted,mode,&mut out.bytes);
+        int_state::reset(&mut x);
+        graph_args::release(&mut x.h,&args);
+        match count { Some(k) => { vec_push(&mut out.counts,k); }, None => { return None; }, }
+    }
+    Some(out)
+}

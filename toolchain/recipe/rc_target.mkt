@@ -1,0 +1,65 @@
+// The native targets and the names of their build recipes.
+//
+// A recipe name has a version for each kind of program: /1 has no host
+// runtime, /2 has the embedded runtime and no library, /3 adds the static
+// OpenSSL provider. Windows targets are listed for the records that name
+// them. This toolchain does not run there yet.
+use std::byte_index::compare;
+
+pub const MACOS_ARM64: usize = 0;
+pub const LINUX_ARM64: usize = 1;
+pub const LINUX_X86_64: usize = 2;
+pub const WINDOWS_ARM64: usize = 3;
+pub const WINDOWS_X86_64: usize = 4;
+pub const UNKNOWN: usize = 5;
+const NAMES: [u8; 117] = b"arm64-apple-macos aarch64-unknown-linux-musl x86_64-unknown-linux-musl aarch64-pc-windows-msvc x86_64-pc-windows-msvc";
+const RECIPES: [u8; 90] = b"cc-macos-arm64 cc-linux-arm64-musl cc-linux-x86_64-musl cc-windows-arm64 cc-windows-x86_64";
+
+// What a program may need of the host: the runtime itself, and TLS,
+// cryptography and BLS signing over it. A set of needs is a sum.
+pub const RUNTIME: u64 = 1;
+pub const TLS: u64 = 2;
+pub const CRYPTO: u64 = 4;
+pub const BLS: u64 = 8;
+
+pub const PLAIN: usize = 1;
+pub const SERVICES: usize = 2;
+pub const PROVIDER: usize = 3;
+
+// The target of the host that runs this program, or UNKNOWN.
+pub fn native() -> usize uses env {
+    let mut system = [0u8;64];
+    let mut machine = [0u8;64];
+    let a = host_calls::sys_system(0,&mut system);
+    let b = host_calls::sys_system(2,&mut machine);
+    if a <= 0 || b <= 0 { return UNKNOWN; }
+    let arm = compare(&machine[0..b as usize],b"arm64") == 0 || compare(&machine[0..b as usize],b"aarch64") == 0;
+    let intel = compare(&machine[0..b as usize],b"x86_64") == 0;
+    if compare(&system[0..a as usize],b"Darwin") == 0 && arm { return MACOS_ARM64; }
+    if compare(&system[0..a as usize],b"Linux") == 0 {
+        if arm { return LINUX_ARM64; }
+        if intel { return LINUX_X86_64; }
+    }
+    UNKNOWN
+}
+
+// Other hosts can still check source proofs and name the default recipe.
+fn shown() -> usize uses env { let t = native(); if t == UNKNOWN { MACOS_ARM64 } else { t } }
+
+pub fn name_of(target: usize) -> Vec<u8> uses alloc { cert_text::word(&NAMES,target) }
+
+pub fn name() -> Vec<u8> uses alloc,env { name_of(shown()) }
+
+// The recipe name of this host for a kind of program. A host without a
+// target has only the plain one.
+pub fn recipe(kind: usize) -> Vec<u8> uses alloc,env {
+    let mut out = cert_text::word(&RECIPES,shown());
+    let version = if native() == UNKNOWN { PLAIN } else { kind };
+    cert_text::byte(&mut out,47);
+    cert_text::byte(&mut out,48+version as u8);
+    out
+}
+
+pub fn is_kind(id: &[u8], kind: usize) -> bool { id.len() > 2 && id[id.len()-2] == 47 && id[id.len()-1] == 48+kind as u8 }
+
+pub fn is_linux(target: usize) -> bool { target == LINUX_ARM64 || target == LINUX_X86_64 }

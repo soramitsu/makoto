@@ -1,0 +1,252 @@
+# arms 0.2
+== src/main.mkt
+type Op = fn(x: u8) -> u8 ensures result > 0;
+fn one(x: u8) -> u8 ensures result == 1 { 1 }
+fn ident(x: u8) -> u8 { x }
+fn main() -> u8 {
+    let a: Op = one;
+    let b: Op = ident;
+    let c: Op = ident;
+    b(17)
+}
+--
+core sha256:a45702d2b266e37f5232eb300ada51dc4f36ca403a81039166693fd2caada750
+# closures 0.2
+== src/main.mkt
+type Op = fn(x: u8) -> u8;
+fn main() -> u8 {
+    let a: Op = move |x: u8| -> u8 requires x > 0 ensures result <= x { x - 1 };
+    let offset: u8 = 5;
+    let b: Op = move |x| x + offset;
+    let first: u8 = b(10);
+    let second: u8 = b(first);
+    a(second)
+}
+--
+core sha256:738b552e7299c3e395335098afaddc8439c4e001d8a2ded54b23e4e3adb2fb12
+# unnamed 0.2
+== src/main.mkt
+type Op = fn(u8, &[u8]) -> u8;
+fn count(n: u8, data: &[u8]) -> u8 { n }
+fn main() -> u8 {
+    let mkDispatchArg1: u8 = 3;
+    let f: Op = count;
+    f(mkDispatchArg1, b"ab")
+}
+--
+core sha256:d195d99874feb461416f854e492617e4e4b31a3f016d7176689bc8903e6f1a94
+# callbacks 0.2
+== src/main.mkt
+use std::task;
+fn step(n: u32) -> u32 uses thread { n }
+fn bump(m: &Mutex<u32>, amount: u32) -> u32 uses thread {
+    m.with_lock(|v: &mut u32| -> u32 { v = amount; amount })
+}
+fn peek(m: &Mutex<u32>) -> u32 uses thread {
+    let extra: u32 = 7;
+    let got: u32 = m.with_lock(|v: &mut u32| { v + 0 });
+    if got > 3 { return m.with_lock(|v: &mut u32| extra); }
+    m.with_lock(move |v: &mut u32| { v = extra; v })
+}
+fn start(n: u32) uses alloc, thread {
+    match task::spawn(move || step(n)) { Ok(h) => { task_detach(h); }, Err(_) => {}, }
+}
+fn main() {}
+--
+core sha256:b8995ecf36833d96585e24d4a43f8da82c22b1d26d534baf9bc378854c1a609c
+# cycle 0.2
+== src/main.mkt
+type Op = fn(n: u8) -> u8;
+fn f(n: u8) -> u8 { let h: Op = g; h(n) }
+fn g(n: u8) -> u8 { f(n) }
+fn main() { let x: u8 = f(1); }
+--
+{"code":"E0740","kind":"diagnostic","labels":[],"location":{"column":36,"end_column":40,"end_line":2,"file":"src/main.mkt","line":2},"message":"a call through a function value forms a recursive cycle","notes":[],"schema":"makoto.kamotsu.message.v0","severity":"error"}
+# partial 0.2
+== src/main.mkt
+type Op = fn(n: u8) -> u8;
+partial fn spin(n: u8) -> u8 { n }
+fn main() { let h: Op = spin; let x: u8 = h(1); }
+--
+{"code":"E0738","kind":"diagnostic","labels":[],"location":{"column":25,"end_column":29,"end_line":3,"file":"src/main.mkt","line":3},"message":"total function `main::{fn#2994e030ae434783}::call` calls partial function `main::spin`","notes":[],"schema":"makoto.kamotsu.message.v0","severity":"error"}
+# moved 0.2
+== src/main.mkt
+type Op = fn(x: u8) -> u8;
+fn ident(x: u8) -> u8 { x }
+fn apply(f: Op, x: u8) -> u8 { f(x) }
+fn main() -> u8 {
+    let h: Op = ident;
+    let first: u8 = apply(h, 8);
+    h(first)
+}
+--
+{"code":"E0650","kind":"diagnostic","labels":[],"location":{"column":5,"end_column":13,"end_line":7,"file":"src/main.mkt","line":7},"message":"use of `h`, which was moved on some path to here and not assigned again","notes":[],"schema":"makoto.kamotsu.message.v0","severity":"error"}
+# escaping 0.2
+== src/main.mkt
+type Op = fn(u8) -> u8;
+fn main() { let h: Op = |x| x; }
+--
+{"code":"E0207","kind":"diagnostic","labels":[],"location":{"column":11,"end_column":23,"end_line":1,"file":"src/main.mkt","line":1},"message":"not yet supported by this 0.2 front end: closures and function types","notes":[],"schema":"makoto.kamotsu.message.v0","severity":"error"}
+{"code":"E0207","kind":"diagnostic","labels":[],"location":{"column":25,"end_column":30,"end_line":2,"file":"src/main.mkt","line":2},"message":"not yet supported by this 0.2 front end: closures and function types","notes":[],"schema":"makoto.kamotsu.message.v0","severity":"error"}
+{"code":"E0527","kind":"diagnostic","labels":[],"location":{"column":25,"end_column":30,"end_line":2,"file":"src/main.mkt","line":2},"message":"a stored closure must own its captures; use `move`","notes":[],"schema":"makoto.kamotsu.message.v0","severity":"error"}
+# closure-type 0.2
+== src/main.mkt
+type Op = fn(u8) -> u8;
+fn main() { let h: Op = move |x: u32| -> u32 { x }; }
+--
+{"code":"E0500","kind":"diagnostic","labels":[],"location":{"column":14,"end_column":16,"end_line":1,"file":"src/main.mkt","line":1},"message":"mismatched types: expected `u32`, found `u8`","notes":[],"schema":"makoto.kamotsu.message.v0","severity":"error"}
+{"code":"E0526","kind":"diagnostic","labels":[],"location":{"column":25,"end_column":51,"end_line":2,"file":"src/main.mkt","line":2},"message":"the signature or effects do not match the function type","notes":[],"schema":"makoto.kamotsu.message.v0","severity":"error"}
+# effects 0.2
+== src/main.mkt
+type Op = fn(u8) -> u8;
+fn f(x: u8) -> u8 uses io { x }
+fn main() { let h: Op = f; }
+--
+{"code":"E0526","kind":"diagnostic","labels":[],"location":{"column":25,"end_column":26,"end_line":3,"file":"src/main.mkt","line":3},"message":"the signature or effects do not match the function type","notes":[],"schema":"makoto.kamotsu.message.v0","severity":"error"}
+{"code":"E0700","kind":"diagnostic","labels":[],"location":{"column":25,"end_column":26,"end_line":3,"file":"src/main.mkt","line":3},"message":"`f` uses `io`, which this function does not declare (add `uses io`)","notes":[],"schema":"makoto.kamotsu.message.v0","severity":"error"}
+# hidden-variant 0.2
+== src/main.mkt
+type Op = fn(u8) -> u8;
+fn f(x: u8) -> u8 { x }
+fn main() { let h: Op = f; let g: Op = Op::Target0; }
+--
+{"code":"E0338","kind":"diagnostic","labels":[],"location":{"column":44,"end_column":51,"end_line":3,"file":"src/main.mkt","line":3},"message":"a function type has no source-visible variants","notes":[],"schema":"makoto.kamotsu.message.v0","severity":"error"}
+# arity 0.2
+== src/main.mkt
+type Op = fn(u8) -> u8;
+fn main() { let h: Op = move |x, y| x; }
+--
+{"code":"E0207","kind":"diagnostic","labels":[],"location":{"column":11,"end_column":23,"end_line":1,"file":"src/main.mkt","line":1},"message":"not yet supported by this 0.2 front end: closures and function types","notes":[],"schema":"makoto.kamotsu.message.v0","severity":"error"}
+{"code":"E0207","kind":"diagnostic","labels":[],"location":{"column":25,"end_column":38,"end_line":2,"file":"src/main.mkt","line":2},"message":"not yet supported by this 0.2 front end: closures and function types","notes":[],"schema":"makoto.kamotsu.message.v0","severity":"error"}
+{"code":"E0526","kind":"diagnostic","labels":[],"location":{"column":25,"end_column":38,"end_line":2,"file":"src/main.mkt","line":2},"message":"closure arity differs from the function type","notes":[],"schema":"makoto.kamotsu.message.v0","severity":"error"}
+# spawn-borrow 0.2
+== src/main.mkt
+fn main() uses alloc, thread { let n: u8 = 1; let t = std::task::spawn(|| -> u8 { n }); }
+--
+{"code":"E0703","kind":"diagnostic","labels":[],"location":{"column":55,"end_column":87,"end_line":1,"file":"src/main.mkt","line":1},"message":"a spawned callback must own its captures","notes":[],"schema":"makoto.kamotsu.message.v0","severity":"error"}
+{"code":"E0207","kind":"diagnostic","labels":[],"location":{"column":72,"end_column":86,"end_line":1,"file":"src/main.mkt","line":1},"message":"not yet supported by this 0.2 front end: closures and function types","notes":[],"schema":"makoto.kamotsu.message.v0","severity":"error"}
+# spawn-reference 0.2
+== src/main.mkt
+fn go(n: &u8) uses alloc, thread { let t = std::task::spawn(move || -> u8 { n }); }
+fn main() {}
+--
+{"code":"E0703","kind":"diagnostic","labels":[],"location":{"column":44,"end_column":81,"end_line":1,"file":"src/main.mkt","line":1},"message":"a spawned callback cannot capture a reference parameter","notes":[],"schema":"makoto.kamotsu.message.v0","severity":"error"}
+{"code":"E0207","kind":"diagnostic","labels":[],"location":{"column":61,"end_column":80,"end_line":1,"file":"src/main.mkt","line":1},"message":"not yet supported by this 0.2 front end: closures and function types","notes":[],"schema":"makoto.kamotsu.message.v0","severity":"error"}
+# unknown-type 0.2
+== src/main.mkt
+type Op = fn(u8) -> u8;
+fn main() { let n = 3u8; let h: Op = move |x| x + n; }
+--
+{"code":"E0207","kind":"diagnostic","labels":[],"location":{"column":11,"end_column":23,"end_line":1,"file":"src/main.mkt","line":1},"message":"not yet supported by this 0.2 front end: closures and function types","notes":[],"schema":"makoto.kamotsu.message.v0","severity":"error"}
+{"code":"E0207","kind":"diagnostic","labels":[],"location":{"column":38,"end_column":52,"end_line":2,"file":"src/main.mkt","line":2},"message":"not yet supported by this 0.2 front end: closures and function types","notes":[],"schema":"makoto.kamotsu.message.v0","severity":"error"}
+# captured-loan 0.2
+== src/main.mkt
+type Op = fn(u8) -> u8;
+fn go(n: &u8) { let h: Op = move |x| x + n; }
+fn main() {}
+--
+{"code":"E0207","kind":"diagnostic","labels":[],"location":{"column":11,"end_column":23,"end_line":1,"file":"src/main.mkt","line":1},"message":"not yet supported by this 0.2 front end: closures and function types","notes":[],"schema":"makoto.kamotsu.message.v0","severity":"error"}
+{"code":"E0207","kind":"diagnostic","labels":[],"location":{"column":29,"end_column":43,"end_line":2,"file":"src/main.mkt","line":2},"message":"not yet supported by this 0.2 front end: closures and function types","notes":[],"schema":"makoto.kamotsu.message.v0","severity":"error"}
+# public 0.2
+== src/main.mkt
+pub type Op = fn(u8) -> u8;
+fn f(x: u8) -> u8 { x }
+fn main() { let h: Op = f; }
+--
+{"code":"E0207","kind":"diagnostic","labels":[],"location":{"column":15,"end_column":27,"end_line":1,"file":"src/main.mkt","line":1},"message":"not yet supported by this 0.2 front end: closures and function types","notes":[],"schema":"makoto.kamotsu.message.v0","severity":"error"}
+# after-pattern 0.2
+== src/main.mkt
+type Op = fn(u8) -> u8;
+fn f(x: u8) -> u8 { x }
+fn main() { let (a, b) = (1u8, 2u8); let h: Op = f; let x: u8 = h(a); }
+--
+{"code":"E0207","kind":"diagnostic","labels":[],"location":{"column":11,"end_column":23,"end_line":1,"file":"src/main.mkt","line":1},"message":"not yet supported by this 0.2 front end: closures and function types","notes":[],"schema":"makoto.kamotsu.message.v0","severity":"error"}
+# in-block 0.2
+== src/main.mkt
+type Op = fn(u8) -> u8;
+fn f(x: u8) -> u8 { x }
+fn main() { if true { let h: Op = f; } }
+--
+{"code":"E0207","kind":"diagnostic","labels":[],"location":{"column":11,"end_column":23,"end_line":1,"file":"src/main.mkt","line":1},"message":"not yet supported by this 0.2 front end: closures and function types","notes":[],"schema":"makoto.kamotsu.message.v0","severity":"error"}
+# captured-match 0.2
+== src/main.mkt
+type Op = fn(u8) -> u8;
+fn main() { let n: u8 = 3; let h: Op = move |x| match n { 0 => x, _ => n, }; }
+--
+{"code":"E0207","kind":"diagnostic","labels":[],"location":{"column":11,"end_column":23,"end_line":1,"file":"src/main.mkt","line":1},"message":"not yet supported by this 0.2 front end: closures and function types","notes":[],"schema":"makoto.kamotsu.message.v0","severity":"error"}
+{"code":"E0207","kind":"diagnostic","labels":[],"location":{"column":40,"end_column":76,"end_line":2,"file":"src/main.mkt","line":2},"message":"not yet supported by this 0.2 front end: closures and function types","notes":[],"schema":"makoto.kamotsu.message.v0","severity":"error"}
+# loans-and-effects 0.2
+== src/main.mkt
+type Fill = partial fn(first: &mut [u32; 4], Option<bool>) uses io;
+partial fn fill(v: &mut [u32; 4], b: Option<bool>) uses io { print_uint(v[0] as u64); }
+partial fn main() uses io {
+    let f: Fill = fill;
+    let mut a: [u32; 4] = [1, 2, 3, 4];
+    f(&mut a, None);
+}
+--
+core sha256:49ff19f3f0c9de42330528990514ec66539d2c3ae8f7a660c3a352faee12deb5
+# two-families 0.2
+== src/main.mkt
+type Op = fn(x: u8) -> u8;
+type Test = fn(x: u8) -> bool;
+fn low(x: u8) -> bool { x < 9 }
+fn main() -> u8 {
+    let n: u8 = 4;
+    let limit: u8 = 7;
+    let f: Op = move |x| if x < n { limit } else { n };
+    let t: Test = low;
+    let g: Op = move |x| -> u8 { let n = x; let y: u8 = limit; if y > n { y } else { n } };
+    if t(n) { f(1) } else { g(2) }
+}
+--
+core sha256:59618f00ee386859de5f3b832edff2195d810e3fda8b9c92e0bd76f88bed5bd0
+# nested-callbacks 0.2
+== src/main.mkt
+fn twice(a: &Mutex<u32>, b: &Mutex<u32>) -> u32 uses thread {
+    let mut i: u32 = 0;
+    let mut last: u32 = 0;
+    while i < 2 decreases 2 - i {
+        let step: u32 = i;
+        last = 0;
+        a.with_lock(|v: &mut u32| { v = step; });
+        i += 1;
+    }
+    { let k: u32 = last; if k == 0 { b.with_lock(|v: &mut u32| k) } else { b.with_lock(|v: &mut u32| -> u32 { v = k; k }) } }
+}
+fn main() {}
+--
+core sha256:16ce8bf082f23e33194b9eb7ef08131ac83b732e042632e26da664b5b5368087
+# lock-effect 0.2
+== src/main.mkt
+fn shout(m: &Mutex<u32>) uses io, thread { m.with_lock(|v: &mut u32| { println(); }); }
+fn main() {}
+--
+{"code":"E0702","kind":"diagnostic","labels":[],"location":{"column":44,"end_column":85,"end_line":1,"file":"src/main.mkt","line":1},"message":"a lock callback may only allocate, but `println` uses `io`","notes":[],"schema":"makoto.kamotsu.message.v0","severity":"error"}
+# lock-captures-loan 0.2
+== src/main.mkt
+fn both(m: &Mutex<u32>, n: &u32) -> u32 uses thread { m.with_lock(|v: &mut u32| -> u32 { n }) }
+fn main() {}
+--
+{"code":"E0207","kind":"diagnostic","labels":[],"location":{"column":67,"end_column":93,"end_line":1,"file":"src/main.mkt","line":1},"message":"not yet supported by this 0.2 front end: closures and function types","notes":[],"schema":"makoto.kamotsu.message.v0","severity":"error"}
+# lock-by-value 0.2
+== src/main.mkt
+fn both(m: &Mutex<u32>) uses thread { m.with_lock(|v: u32| { }); }
+fn main() {}
+--
+{"code":"E0207","kind":"diagnostic","labels":[],"location":{"column":51,"end_column":63,"end_line":1,"file":"src/main.mkt","line":1},"message":"not yet supported by this 0.2 front end: closures and function types","notes":[],"schema":"makoto.kamotsu.message.v0","severity":"error"}
+# reserved-name 0.2
+== src/main.mkt
+type Op = fn(u8) -> u8;
+fn f(x: u8) -> u8 { x }
+fn main() -> u8 { let mkDispatchArg0: u8 = 1; let mkDispatchArg2: u8 = 2; let h: Op = f; h(mkDispatchArg0) }
+--
+core sha256:81e3ed427c22490f696d4331193fbc6dd1d6b820ec7b5e1be54f2d2cddb24fc1
+# duplicate-alias 0.2
+== src/main.mkt
+type Op = fn(u8) -> u8;
+type Op = fn(u16) -> u16;
+fn f(x: u8) -> u8 { x }
+fn main() { let h: Op = f; }
+--
+{"code":"E0207","kind":"diagnostic","labels":[],"location":{"column":11,"end_column":25,"end_line":2,"file":"src/main.mkt","line":2},"message":"not yet supported by this 0.2 front end: closures and function types","notes":[],"schema":"makoto.kamotsu.message.v0","severity":"error"}

@@ -5,6 +5,33 @@ const SMALL: u64 = 0x3d719799812dea11; // 1e-12
 const PERFECT: u64 = 0x3ddb7cdfd9d7bdbb; // 1e-10
 const FRACTION: u64 = 0x3eb0c6f7a0b5ed8d; // 1e-6
 
+#[derive(Copy)]
+pub struct Bounds {
+    pub low: i64,
+    pub high: i64,
+}
+
+pub fn byte_bounds() -> Bounds { Bounds { low: 0, high: 255 } }
+
+pub fn valid(bounds: Bounds) -> bool {
+    bounds.low >= i32::MIN as i64 && bounds.high <= u32::MAX as i64 && bounds.low <= bounds.high
+}
+
+// Label sums use at most 48 magnitude bits, even with 65536 rows.
+fn signed(x: i64) -> u64 {
+    if x < 0 { return real::neg(real::mag((-x) as u128)); }
+    real::mag(x as u128)
+}
+
+// Signed labels use the same bit representation as model weights.
+// The seed can borrow a slice from a Vec<u64>.
+fn widen(y: &[u8]) -> Option<Vec<u64>> uses alloc {
+    let mut labels: Vec<u64> = vec_new();
+    if y.len() > 65536 || !vec_try_reserve(&mut labels,y.len()) { return None; }
+    for i in 0usize..y.len() { vec_push(&mut labels,y[i] as u64); }
+    Some(labels)
+}
+
 fn dot(data: &[u64], a: usize, b: usize, n: usize) -> u64 {
     let mut sum = 0u64;
     for i in 0usize..n {
@@ -29,15 +56,22 @@ fn subtract(data: &mut Vec<u64>, a: usize, b: usize, n: usize, factor: u64) {
 // Header [rows, rank, squared loss], then the residual and each
 // orthonormal column. Skip dependent columns but retain the original
 // feature indices for back substitution and integer scoring.
-fn basis(x: &[u8], y: &[u8], dim: usize, slots: &mut [usize],
+fn basis(x: &[u8], y: &[u64], dim: usize, bounds: Bounds, slots: &mut [usize],
          r: &mut [u64], coefficients: &mut [u64]) -> Option<Vec<u64>> uses alloc {
     let n = y.len();
-    if dim == 0 || dim > 9 || n == 0 || n > 65536 || x.len() != n*dim { return None; }
+    if !valid(bounds) || dim == 0 || dim > 9 || n == 0 || n > 65536 || x.len() != n*dim { return None; }
+    let mut total = 0i64;
+    for i in 0usize..n {
+        let label = y[i] as% i64;
+        if label < bounds.low || label > bounds.high { return None; }
+        total += label;
+    }
     let length = 3+n*(dim+1);
     let mut data: Vec<u64> = vec_new();
     if !vec_try_reserve(&mut data,length) { return None; }
     for i in 0usize..length { vec_push(&mut data,0u64); }
-    center(&y,0,1,&mut data,3,n);
+    let mean = real::div(signed(total),real::f(n));
+    for i in 0usize..n { data[3+i] = real::sub(signed(y[i] as% i64),mean); }
     let mut rank = 0usize;
     for axis in 0usize..dim {
         let start = 3+n*(rank+1);
@@ -73,10 +107,16 @@ fn basis(x: &[u8], y: &[u8], dim: usize, slots: &mut [usize],
 
 // A perfect prefix needs no additional graph layer.
 pub fn prepare(x: &[u8], y: &[u8], dim: usize) -> Option<Vec<u64>> uses alloc {
+    let labels = widen(&y)?;
+    prepare_labels(&x,&labels,dim)
+}
+
+pub fn prepare_labels(x: &[u8], y: &[u64], dim: usize) -> Option<Vec<u64>> uses alloc {
     let mut slots = [0usize;9];
     let mut r = [0u64;81];
     let mut coefficients = [0u64;9];
-    let data = basis(&x,&y,dim,&mut slots,&mut r,&mut coefficients)?;
+    let bounds = Bounds { low: i32::MIN as i64, high: u32::MAX as i64 };
+    let data = basis(&x,&y,dim,bounds,&mut slots,&mut r,&mut coefficients)?;
     if real::lt(data[2],real::mul(PERFECT,real::f(y.len()))) { return None; }
     Some(data)
 }
@@ -89,10 +129,11 @@ pub fn incremental_loss(prepared: &[u64], column: &[u8]) -> Option<u64> {
         || (prepared.len()-3)%n != 0 || prepared[0] != n as u64 || prepared[1] > 9 { return None; }
     let rank = prepared[1] as usize;
     // Centering and orthogonal projection cannot increase the norm.
-    // For <= 2^16 byte labels its square is below 2^32. Guard the
+    // For <= 2^16 labels spanning < 2^33 the squared norm is below
+    // 2^82, and each residual is smaller than 2^41. Guard the
     // cache before arithmetic, including infinities and NaNs.
     let loss = prepared[2];
-    if prepared.len() < 3+n*(rank+1) || loss < PERFECT || loss >= 0x41f0000000000000 {
+    if prepared.len() < 3+n*(rank+1) || loss < PERFECT || loss >= 0x4510000000000000 {
         return None;
     }
     let mut total = 0usize;
@@ -106,7 +147,10 @@ pub fn incremental_loss(prepared: &[u64], column: &[u8]) -> Option<u64> {
         scale = real::add(scale,real::mul(d,d));
         for j in 0usize..(rank+1) {
             let value = prepared[3+n*j+i];
-            if real::abs(value) >= 0x40f0000000000000 { return None; }
+            // Only the first column is a residual. The other columns
+            // have unit norm, with room for floating-point rounding.
+            let limit = if j == 0 { 0x4280000000000000u64 } else { 0x4000000000000000u64 };
+            if real::abs(value) >= limit { return None; }
             if x != 0 { dots[j] = real::add(dots[j],real::mul(x,value)); }
         }
     }
@@ -131,21 +175,26 @@ fn solve(r: &[u64], rhs: &mut [u64], rank: usize) {
     }
 }
 
-// Project the centered sign of the labels once. For y > 0 the midpoint
-// of the numerator interval giving y after division is d*y + (d-1)/2.
-fn correction(y: &[u8], data: &[u64], r: &[u64], delta: &mut [u64], rank: usize) {
+fn sign(y: i64) -> i64 {
+    if y < 0 { return -1; }
+    if y > 0 { return 1; }
+    0
+}
+
+// Truncation toward zero shifts the numerator interval's midpoint by
+// sign(y) * (d-1)/2. Project the centered sign column once per fit.
+fn correction(y: &[u64], data: &[u64], r: &[u64], delta: &mut [u64], rank: usize) {
     let n = y.len();
-    let mut positives = 0usize;
-    for i in 0usize..n { if y[i] != 0 { positives += 1; } }
-    if positives == n || positives == 0 { return; }
-    let mean = real::frac(positives,n);
-    let above = real::sub(real::f(1),mean);
-    let below = real::neg(mean);
+    let mut total = 0i64;
+    for i in 0usize..n { total += sign(y[i] as% i64); }
+    if total == n as i64 || total == -(n as i64) { return; }
+    let mean = real::div(signed(total),real::f(n));
+    let shifts = [real::sub(signed(-1),mean),real::neg(mean),real::sub(real::f(1),mean)];
     for j in 0usize..rank {
         let mut sum = 0u64;
         for i in 0usize..n {
-            let sign = if y[i] == 0 { below } else { above };
-            sum = real::add(sum,real::mul(data[3+n*(j+1)+i],sign));
+            let offset = shifts[(sign(y[i] as% i64)+1) as usize];
+            sum = real::add(sum,real::mul(data[3+n*(j+1)+i],offset));
         }
         delta[j] = sum;
     }
@@ -218,13 +267,16 @@ fn in_range(x: i128) -> bool {
 
 // Intersect the admissible biases, dropping one bound at each clipping
 // endpoint. If there is no intersection, balance the worst misses.
-fn bias(x: &[u8], y: &[u8], dim: usize, weights: &[u64], d: i128) -> Option<i64> {
+fn bias(x: &[u8], y: &[u64], dim: usize, weights: &[u64], d: i128, bounds: Bounds) -> Option<i64> {
     let mut lo = i128::MIN;
     let mut hi = i128::MAX;
     for i in 0usize..y.len() {
-        let b = (y[i] as i128)*d - sum(&x,i*dim,&weights,dim);
-        if y[i] > 0 && b > lo { lo = b; }
-        if y[i] < 255 && b+d-1 < hi { hi = b+d-1; }
+        let label = y[i] as% i64;
+        let b = (label as i128)*d - sum(&x,i*dim,&weights,dim);
+        let first = if label > 0 { b } else { b-d+1 };
+        let last = if label < 0 { b } else { b+d-1 };
+        if label > bounds.low && first > lo { lo = first; }
+        if label < bounds.high && last < hi { hi = last; }
     }
     let mut b = 0i128;
     if lo > hi { b = (lo+hi)/2; }
@@ -234,30 +286,40 @@ fn bias(x: &[u8], y: &[u8], dim: usize, weights: &[u64], d: i128) -> Option<i64>
     Some(b as i64)
 }
 
-fn clip(value: i128) -> u8 {
-    if value <= 0 { return 0; }
-    if value >= 255 { return 255; }
-    value as u8
+fn clip(value: i128, bounds: Bounds) -> i64 {
+    if value <= bounds.low as i128 { return bounds.low; }
+    if value >= bounds.high as i128 { return bounds.high; }
+    value as i64
 }
 
-// Maximum absolute error first, then total absolute error (< 2^24).
-fn score(x: &[u8], y: &[u8], dim: usize, weights: &[u64], b: i128, d: i128) -> u64 {
+// Rank first by peak error, then by total. A single difference can
+// exceed u32::MAX, but all 65536 together still fit in 49 bits.
+fn score(x: &[u8], y: &[u64], dim: usize, weights: &[u64], b: i128, d: i128,
+         bounds: Bounds) -> u128 {
     let mut worst = 0u64;
     let mut total = 0u64;
     for i in 0usize..y.len() {
-        let pred = clip((sum(&x,i*dim,&weights,dim)+b)/d);
-        let error = if pred > y[i] { pred-y[i] } else { y[i]-pred };
+        let pred = clip((sum(&x,i*dim,&weights,dim)+b)/d,bounds);
+        let label = y[i] as% i64;
+        let error = if pred > label { pred-label } else { label-pred };
         if error as u64 > worst { worst = error as u64; }
         total += error as u64;
     }
-    (worst << 32) | total
+    ((worst as u128) << 64) | (total as u128)
 }
 
 pub fn fit(x: &[u8], y: &[u8], dim: usize) -> Option<Vec<u64>> uses alloc {
+    let labels = widen(&y)?;
+    let bounds = byte_bounds();
+    let model = bounded(&x,&labels,dim,bounds)?;
+    Some(model)
+}
+
+pub fn bounded(x: &[u8], y: &[u64], dim: usize, bounds: Bounds) -> Option<Vec<u64>> uses alloc {
     let mut slots = [0usize;9];
     let mut r = [0u64;81];
     let mut weights = [0u64;9];
-    let data = basis(&x,&y,dim,&mut slots,&mut r,&mut weights)?;
+    let data = basis(&x,&y,dim,bounds,&mut slots,&mut r,&mut weights)?;
     let rank = data[1] as usize;
     solve(&r,&mut weights,rank);
     let mut delta = [0u64;9];
@@ -269,7 +331,7 @@ pub fn fit(x: &[u8], y: &[u8], dim: usize) -> Option<Vec<u64>> uses alloc {
     let mut best: Vec<u64> = vec_new();
     if !vec_try_reserve(&mut best,dim+2) { return None; }
     for j in 0usize..(dim+2) { vec_push(&mut best,0u64); }
-    let mut loss = u64::MAX;
+    let mut loss = u128::MAX;
     let mut proposed = [0u64;9];
     for i in 0usize..size {
         let d = scales[i];
@@ -280,10 +342,10 @@ pub fn fit(x: &[u8], y: &[u8], dim: usize) -> Option<Vec<u64>> uses alloc {
             let b = real::div(real::mul(delta[j],extra),real::f(2));
             proposed[slots[j]] = rounded(real::add(a,b));
         }
-        match bias(&x,&y,dim,&proposed,d as i128) {
+        match bias(&x,&y,dim,&proposed,d as i128,bounds) {
             None => {},
             Some(b) => {
-                let cost = score(&x,&y,dim,&proposed,b as i128,d as i128);
+                let cost = score(&x,&y,dim,&proposed,b as i128,d as i128,bounds);
                 if cost < loss {
                     loss = cost;
                     for j in 0usize..dim { best[j] = proposed[j]; }
@@ -294,15 +356,21 @@ pub fn fit(x: &[u8], y: &[u8], dim: usize) -> Option<Vec<u64>> uses alloc {
         }
         if loss == 0 { break; }
     }
-    if loss == u64::MAX { return None; }
+    if loss == u128::MAX { return None; }
     Some(best)
 }
 
 // Match checked signed 64-bit prediction, including intermediate
 // products and partial sums even when the final value would fit.
 pub fn predict(x: &[u8], model: &[u64]) -> Option<u8> {
+    let bounds = byte_bounds();
+    let value = readout(&x,&model,bounds)?;
+    Some(value as u8)
+}
+
+pub fn readout(x: &[u8], model: &[u64], bounds: Bounds) -> Option<i64> {
     let dim = x.len();
-    if dim == 0 || dim > 9 || model.len() != dim+2 { return None; }
+    if !valid(bounds) || dim == 0 || dim > 9 || model.len() != dim+2 { return None; }
     let d = model[dim+1];
     if d == 0 || d > i64::MAX as u64 { return None; }
     let mut s = (model[dim] as% i64) as i128;
@@ -312,7 +380,7 @@ pub fn predict(x: &[u8], model: &[u64]) -> Option<u8> {
         s += term;
         if !in_range(s) { return None; }
     }
-    Some(clip(s/(d as i128)))
+    Some(clip(s/(d as i128),bounds))
 }
 
 fn redundant() -> Option<()> uses alloc {
@@ -433,4 +501,34 @@ fn checked_integer_prediction() uses alloc {
     assert predict(&x[1..2],&model) == Some(0u8);
     assert rounded(real::neg(real::mag(1u128 << 63))) == i64::MIN as% u64;
     assert rounded(real::mag(1u128 << 63)) == i64::MAX as u64;
+}
+
+fn crossing_zero() -> Option<()> uses alloc {
+    let bounds = Bounds { low: -32768, high: 32767 };
+    let mut x = [0u8;1250];
+    let mut y = [0u64;625];
+    let divisors = [1i64,3,17];
+    for k in 0usize..3 {
+        for i in 0usize..625 {
+            let a = (i/25) as i64;
+            let b = (i%25) as i64;
+            x[2*i] = a as u8;
+            x[2*i+1] = b as u8;
+            y[i] = ((3*a+5*b-89)/divisors[k]) as% u64;
+        }
+        let model = bounded(&x,&y,2,bounds)?;
+        for a in 0usize..64 {
+            for b in 0usize..64 {
+                let row = [a as u8,b as u8];
+                let expected = (((3*a+5*b) as i64)-89)/divisors[k];
+                assert readout(&row,&model,bounds) == Some(expected);
+            }
+        }
+    }
+    Some(())
+}
+
+#[test]
+fn signed_integer_division_truncates_toward_zero() uses alloc {
+    assert crossing_zero() == Some(());
 }

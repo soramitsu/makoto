@@ -1,6 +1,6 @@
 // Break Core on purpose. The first line of standard input is a number
-// and the rest is mutated.txt. Mutations 1 to 49 break a rule that the
-// checker must notice. From 50 on Core stays well formed but means
+// and the rest is mutated.txt. Mutations 1 to 99 break a rule that the
+// checker must notice. From 100 on Core stays well formed but means
 // something else, so the C must differ from the seed's, or the emitter
 // must find that the layout does not fit. Number 0 changes nothing. From
 // 1000 on one word of a table is overwritten at random. The checker may
@@ -8,10 +8,15 @@
 mod core;
 mod layout;
 mod scope;
+mod items;
 mod typing;
+mod value;
+mod clause;
 mod build;
 mod wellformed;
 mod magnitudes;
+mod ctext;
+mod cdecl;
 mod cemit;
 mod scan;
 mod modules;
@@ -25,19 +30,71 @@ use core::Core;
 use core::NONE;
 use layout::Layout;
 
-// Field positions of the tables in core.mkt.
+// The widths of the tables in core.mkt.
 const STMT: usize = 14;
-const FUNC: usize = 15;
+const FUNC: usize = 20;
+const LOCAL: usize = 5;
+const PROJECTION: usize = 3;
+const PLACE: usize = 3;
+const ARG: usize = 2;
+const ARM: usize = 5;
+const DEF: usize = 6;
+const MEMBER: usize = 4;
+const OPERAND: usize = 3;
+const CLAUSE: usize = 4;
+const PARAM: usize = 4;
+const SPEC: usize = 7;
+const TYPE: usize = 3;
 
-// The first statement of a kind at or after x whose operator is op, or
-// any operator if op is NONE.
-fn find(c: &Core, x: usize, kind: usize, op: usize) -> usize {
-    let count = core::stmt_count(&c);
-    let mut i = x;
+// The functions of mutated.txt in order.
+const WORK: usize = 13;
+const VIEW: usize = 16;
+const STORE: usize = 17;
+const IDLE: usize = 18;
+const CHANGE: usize = 20;
+const RENEW: usize = 21;
+const MAKE: usize = 22;
+const PICK: usize = 23;
+const TRY: usize = 24;
+const SCAN: usize = 25;
+const COUNT: usize = 26;
+const MAIN: usize = 27;
+
+// The statement with the given number, from zero, among those of a kind in
+// the function f. detail is an operator of a binary operation, or NONE.
+fn seek(c: &Core, f: usize, kind: usize, detail: usize, number: usize) -> usize {
+    let first = core::stmt_base(&c, f);
+    let count = core::site_count(&c, f);
+    let mut left = number;
+    let mut i: usize = 0;
     while i < count
         decreases count - i
     {
-        if core::kind(&c, i) == kind && (op == NONE || (core::rvalue(&c, i) == core::BINARY && core::op(&c, i) == op)) { return i; }
+        let x = first + i;
+        if core::kind(&c, x) == kind && (detail == NONE || (core::rvalue(&c, x) == core::BINARY && core::op(&c, x) == detail)) {
+            if left == 0 { return x; }
+            left -= 1;
+        }
+        i += 1;
+    }
+    assert false;
+    return 0;
+}
+
+// Likewise for a let with an rvalue of this kind.
+fn made(c: &Core, f: usize, what: usize, number: usize) -> usize {
+    let first = core::stmt_base(&c, f);
+    let count = core::site_count(&c, f);
+    let mut left = number;
+    let mut i: usize = 0;
+    while i < count
+        decreases count - i
+    {
+        let x = first + i;
+        if core::kind(&c, x) == core::LET && core::rvalue(&c, x) == what {
+            if left == 0 { return x; }
+            left -= 1;
+        }
         i += 1;
     }
     assert false;
@@ -58,14 +115,28 @@ fn find_operand(c: &Core, kind: usize) -> usize {
     return 0;
 }
 
+// Make the statement x a call that does nothing.
+fn idle(c: &mut Core, x: usize) {
+    let row = x * STMT;
+    c.stmts[row] = core::CALL as u64;
+    c.stmts[row + 5] = NONE as u64;
+    c.stmts[row + 7] = 0;
+    c.stmts[row + 8] = 0;
+    c.stmts[row + 13] = IDLE as u64;
+}
+
+// The rows of the projection i of a place, and of argument i of a call.
+fn projection(c: &Core, p: usize, i: usize) -> usize { (c.places[p * PLACE + 1] as usize + i) * PROJECTION }
+fn passed(c: &Core, x: usize, i: usize) -> usize { (core::arg_row(&c, x) + i) * ARG }
+
 fn structural(c: &mut Core, n: usize) uses alloc {
-    let first = find(&c, 0, core::LET, NONE);
-    let branch = find(&c, 0, core::IF, NONE);
-    let repeat = find(&c, 0, core::WHILE, NONE);
-    let give = find(&c, 0, core::RETURN, NONE);
-    let add = find(&c, 0, core::LET, core::ADD);
-    let call = find(&c, 0, core::CALL, NONE);
-    let f = core::INTRINSICS;
+    let f = WORK;
+    let first = seek(&c, f, core::LET, NONE, 0);
+    let branch = seek(&c, f, core::IF, NONE, 0);
+    let repeat = seek(&c, f, core::WHILE, NONE, 0);
+    let give = seek(&c, f, core::RETURN, NONE, 0);
+    let add = seek(&c, f, core::LET, core::ADD, 0);
+    let call = seek(&c, f, core::CALL, NONE, 0);
     if n == 1 {
         let l = core::dst(&c, first);
         core::set_type(&mut c, f, l, core::U16);
@@ -79,7 +150,7 @@ fn structural(c: &mut Core, n: usize) uses alloc {
         core::set_dst(&mut c, first + 1, l);
     } else if n == 4 {
         // The assigned local becomes a parameter.
-        let x = find(&c, 0, core::ASSIGN, NONE);
+        let x = seek(&c, f, core::ASSIGN, NONE, 0);
         core::set_dst(&mut c, x, 0);
     } else if n == 5 {
         let o = find_operand(&c, core::CONST_INT);
@@ -89,7 +160,10 @@ fn structural(c: &mut Core, n: usize) uses alloc {
         // The function that is called does not declare the effect.
         c.stmts[call * STMT + 13] = core::PRINTLN as u64;
     }
-    else if n == 8 { c.stmts[first * STMT] = core::RETURN as u64; }
+    else if n == 8 {
+        let x = seek(&c, f, core::LET, core::SHL, 0);
+        c.stmts[x * STMT] = core::RETURN as u64;
+    }
     else if n == 9 { core::set_lhs(&mut c, give, NONE); }
     else if n == 10 { c.stmts[add * STMT + 1] += 1; }
     else if n == 11 { c.params[0] = core::U64 as u64; }
@@ -100,13 +174,13 @@ fn structural(c: &mut Core, n: usize) uses alloc {
         let a = core::then_block(&c, branch);
         core::set_blocks(&mut c, branch, a, a);
     } else if n == 16 {
-        let e = core::measure(&c, repeat);
-        let a = core::spec_a(&c, core::spec_a(&c, e));
-        core::set_measure(&mut c, repeat, a);
+        // A measure that is a condition.
+        let e = core::clause_spec(&c, core::invariants_first(&c, repeat));
+        core::set_measure(&mut c, repeat, e);
     } else if n == 17 {
         // One arm no longer binds the result.
         let x = core::block_last(&c, core::else_block(&c, branch));
-        let o = core::add_operand(&mut c, core::CONST_BOOL, 1, NONE);
+        let o = core::cond(&c, branch);
         let a = core::add_block(&mut c);
         let b = core::add_block(&mut c);
         c.stmts[x * STMT] = core::IF as u64;
@@ -120,17 +194,17 @@ fn structural(c: &mut Core, n: usize) uses alloc {
         c.blocks[body * 2 + 1] = (last - 1) as u64;
     } else if n == 19 {
         // A shift count of the wrong type.
-        let x = find(&c, 0, core::LET, core::SHL);
+        let x = seek(&c, f, core::LET, core::SHL, 0);
         let lhs = core::lhs(&c, x);
         core::set_value(&mut c, x, core::BINARY, core::SHL, false, lhs, lhs);
     } else if n == 20 {
-        let x = find(&c, 0, core::LET, core::LT);
+        let x = seek(&c, f, core::LET, core::LT, 0);
         let lhs = core::lhs(&c, x);
         let rhs = core::rhs(&c, x);
         core::set_value(&mut c, x, core::BINARY, 99, false, lhs, rhs);
     } else if n == 21 {
         // Return a value of another type.
-        let o = core::add_operand(&mut c, core::CONST_BOOL, 1, NONE);
+        let o = core::cond(&c, branch);
         core::set_lhs(&mut c, give, o);
     } else if n == 22 { c.funcs[f * FUNC + 9] += 100000; }
     else if n == 23 { core::set_lhs(&mut c, branch, NONE); }
@@ -140,49 +214,275 @@ fn structural(c: &mut Core, n: usize) uses alloc {
     } else if n == 25 { c.stmts[call * STMT + 8] = 100000; }
     else if n == 26 || n == 27 {
         // Read a local that only one arm or only the loop has bound.
-        let x = find(&c, 0, core::LET, core::SHL);
+        let x = seek(&c, f, core::LET, core::SHL, 0);
         let mut inner = add;
-        if n == 27 { inner = find(&c, 0, core::LET, core::SUB); }
+        if n == 27 { inner = seek(&c, f, core::LET, core::SUB, 0); }
         let l = core::dst(&c, inner) as u64;
         let o = core::add_operand(&mut c, core::COPY, l, NONE);
         core::set_lhs(&mut c, x, o);
     } else if n == 28 || n == 29 {
         // Bind such a local again.
-        let x = find(&c, 0, core::LET, core::SHL);
+        let x = seek(&c, f, core::LET, core::SHL, 0);
         let mut inner = add;
-        if n == 29 { inner = find(&c, 0, core::LET, core::SUB); }
+        if n == 29 { inner = seek(&c, f, core::LET, core::SUB, 0); }
         let l = core::dst(&c, inner);
         core::set_dst(&mut c, x, l);
+    }
+    if n >= 30 { compound(&mut c, n); }
+    if n >= 59 { further(&mut c, n); }
+}
+
+// Mutations of places, loans, storage, switches, clauses and types.
+fn compound(c: &mut Core, n: usize) uses alloc {
+    if n == 30 {
+        // The index is not the local that was checked.
+        let at = projection(&c, core::place(&c, made(&c, VIEW, core::LOAD, 0)), 0);
+        c.projections[at + 1] = 2;
+    } else if n == 31 {
+        // The check was made for another place.
+        let other = core::place(&c, seek(&c, STORE, core::BOUNDS, NONE, 1));
+        let x = seek(&c, STORE, core::BOUNDS, NONE, 0);
+        core::set_place(&mut c, x, other);
+    } else if n == 32 {
+        let place = core::arg(&c, seek(&c, VIEW, core::CALL, NONE, 0), 0);
+        let at = projection(&c, place, 0);
+        let low = c.projections[at + 1];
+        let high = c.projections[at + 2];
+        c.projections[at + 1] = high;
+        c.projections[at + 2] = low;
+    } else if n == 33 || n == 34 {
+        let at = passed(&c, seek(&c, VIEW, core::CALL, NONE, 0), 0);
+        c.args[at + 1] = if n == 33 { 2 } else { 0 };
+    } else if n == 35 {
+        // Lend one array twice.
+        let x = seek(&c, TRY, core::CALL, NONE, 1);
+        let one = c.args[passed(&c, x, 0)];
+        let at = passed(&c, x, 1);
+        c.args[at] = one;
+    } else if n == 36 {
+        // Store through a shared reference.
+        let p = core::place(&c, seek(&c, CHANGE, core::ASSIGN, NONE, 0));
+        c.places[p * PLACE] = 1;
+        let x = seek(&c, CHANGE, core::ASSIGN, NONE, 0);
+        core::set_dst(&mut c, x, 1);
+    } else if n == 37 {
+        // The call may change the vector whose index was checked.
+        let x = seek(&c, CHANGE, core::CALL, NONE, 1);
+        let vector = core::place(&c, seek(&c, CHANGE, core::BOUNDS, NONE, 0));
+        let at = passed(&c, x, 0);
+        c.args[at] = vector as u64;
+    } else if n == 38 {
+        let x = seek(&c, MAKE, core::DROP, NONE, 0);
+        idle(&mut c, x);
+    } else if n == 39 {
+        // Release what moves away later.
+        let place = core::place(&c, seek(&c, MAKE, core::DROP, NONE, 0));
+        let x = seek(&c, MAKE, core::CALL, NONE, 3);
+        c.stmts[x * STMT] = core::DROP as u64;
+        core::set_place(&mut c, x, place);
+    } else if n == 40 || n == 41 {
+        // Copy a vector, or move a number.
+        let x = made(&c, MAKE, core::NEW_STRUCT, 0);
+        let o = core::arg(&c, x, if n == 40 { 1 } else { 0 });
+        c.operands[o * OPERAND] = if n == 40 { 1 } else { 5 };
+    } else if n == 42 {
+        let x = seek(&c, PICK, core::SWITCH, NONE, 0);
+        c.stmts[x * STMT + 8] = 2;
+    } else if n == 43 {
+        let r = core::arms_first(&c, seek(&c, PICK, core::SWITCH, NONE, 1));
+        c.arms[r * ARM + 1] = 1;
+    } else if n == 44 {
+        // The value of the option is lost.
+        let r = core::arms_first(&c, seek(&c, TRY, core::SWITCH, NONE, 0));
+        core::set_bind(&mut c, r + 1, 0, NONE);
+    } else if n == 45 {
+        let x = seek(&c, TRY, core::BREAK, NONE, 0);
+        core::set_depth(&mut c, x, 1);
+    } else if n == 46 || n == 47 {
+        // A condition that is a number, or that reads a later local.
+        let e = core::clause_spec(&c, core::requires_first(&c, WORK));
+        if n == 46 {
+            let part = core::spec_a(&c, e);
+            c.clauses[core::requires_first(&c, WORK) * CLAUSE] = part as u64;
+        } else {
+            let part = core::spec_a(&c, core::spec_a(&c, e));
+            c.specs[part * SPEC + 2] = 5;
+        }
+    } else if n == 48 {
+        let x = seek(&c, VIEW, core::ASSERT, NONE, 0);
+        core::set_claim(&mut c, x, NONE);
+    } else if n == 49 || n == 50 {
+        // A struct that holds itself, or more fields than there are.
+        let own = core::param_type(&c, RENEW, 0);
+        let d = core::definition(&c, own);
+        if n == 49 { c.members[c.defs[d * DEF + 3] as usize * MEMBER + 2] = own as u64; }
+        else { c.defs[d * DEF + 4] = 100000; }
+    } else if n == 51 {
+        // A constant as an operand of an operation.
+        let o = core::add_operand(&mut c, core::CONST_INT, 1, core::U8);
+        let x = seek(&c, WORK, core::LET, core::ADD, 0);
+        core::set_lhs(&mut c, x, o);
+    } else if n == 52 {
+        let at = projection(&c, core::place(&c, seek(&c, CHANGE, core::ASSIGN, NONE, 0)), 0);
+        c.projections[at + 1] = 7;
+    } else if n == 53 {
+        let r = core::arms_first(&c, seek(&c, PICK, core::SWITCH, NONE, 0));
+        let own = core::arm_block(&c, r);
+        c.arms[(r + 1) * ARM + 4] = own as u64;
+    } else if n == 54 {
+        let l = core::dst(&c, made(&c, MAKE, core::NEW_STRUCT, 0));
+        core::set_type(&mut c, MAKE, l, 5000);
+    } else if n == 55 {
+        // A variant with a payload that it does not have.
+        let x = made(&c, MAIN, core::NEW_VARIANT, 0);
+        core::set_variant(&mut c, x, 0);
+    } else if n == 56 {
+        let x = made(&c, MAKE, core::NEW_STRUCT, 0);
+        c.stmts[x * STMT + 8] = 1;
+    } else if n == 57 {
+        // The result of a function before the call.
+        let after = core::clause_spec(&c, core::ensures_first(&c, WORK));
+        c.clauses[core::requires_first(&c, WORK) * CLAUSE] = after as u64;
+    } else if n == 58 {
+        // Overwrite a struct without a release of the old one.
+        let x = seek(&c, RENEW, core::DROP, NONE, 0);
+        idle(&mut c, x);
+    }
+}
+
+// The row of projection i of the place in a statement.
+fn step_of(c: &Core, x: usize, i: usize) -> usize { projection(&c, core::place(&c, x), i) }
+
+fn further(c: &mut Core, n: usize) uses alloc {
+    if n == 59 {
+        // Lend an immutable local for writing.
+        let place = core::arg(&c, seek(&c, MAKE, core::CALL, NONE, 1), 0);
+        let row = core::local_row(&c, MAKE, core::root(&c, place));
+        c.locals[row * LOCAL + 1] = 0;
+    } else if n == 60 {
+        // A check from before the loop.
+        let index = core::dst(&c, seek(&c, SCAN, core::BOUNDS, NONE, 0));
+        let at = step_of(&c, made(&c, SCAN, core::LOAD, 1), 0);
+        c.projections[at + 1] = index as u64;
+    } else if n == 61 {
+        // A check that only one arm has made.
+        let index = core::dst(&c, seek(&c, SCAN, core::BOUNDS, NONE, 2));
+        let at = step_of(&c, made(&c, SCAN, core::LOAD, 3), 0);
+        c.projections[at + 1] = index as u64;
+    } else if n == 62 {
+        // Release the old value twice.
+        let x = seek(&c, RENEW, core::ASSIGN, NONE, 0);
+        let place = core::place(&c, seek(&c, RENEW, core::DROP, NONE, 0));
+        c.stmts[x * STMT] = core::DROP as u64;
+        core::set_place(&mut c, x, place);
+    } else if n == 63 {
+        // Release a vector in one arm only.
+        let place = core::place(&c, seek(&c, MAKE, core::DROP, NONE, 0));
+        let x = seek(&c, MAKE, core::CALL, NONE, 2);
+        c.stmts[x * STMT] = core::DROP as u64;
+        core::set_place(&mut c, x, place);
+    } else if n == 64 {
+        // Load a vector from a field.
+        let x = made(&c, TRY, core::LOAD, 0);
+        let own = core::local_type(&c, MAKE, core::root(&c, core::place(&c, seek(&c, MAKE, core::DROP, NONE, 0))));
+        let l = core::dst(&c, x);
+        let at = step_of(&c, x, 0);
+        c.projections[at + 1] = 1;
+        core::set_type(&mut c, TRY, l, own);
+    } else if n == 65 {
+        // Release a number.
+        let p = core::place(&c, seek(&c, MAKE, core::DROP, NONE, 0));
+        c.places[p * PLACE] = 0;
+    } else if n == 66 {
+        // Load a range.
+        let place = core::arg(&c, seek(&c, VIEW, core::CALL, NONE, 0), 0);
+        let x = made(&c, VIEW, core::LOAD, 0);
+        core::set_place(&mut c, x, place);
+    } else if n == 67 {
+        let r = core::arms_first(&c, seek(&c, PICK, core::SWITCH, NONE, 1));
+        c.arms[r * ARM + 3] = 1;
+    } else if n == 68 {
+        // An arm for the rest before the others.
+        let r = core::arms_first(&c, seek(&c, PICK, core::SWITCH, NONE, 0));
+        c.arms[r * ARM] = core::PAT_ANY as u64;
+    } else if n == 69 {
+        let r = core::arms_first(&c, seek(&c, PICK, core::SWITCH, NONE, 0));
+        c.arms[r * ARM + 1] = 4294967296;
+    } else if n == 70 {
+        let x = made(&c, TRY, core::NEW_ARRAY, 0);
+        c.stmts[x * STMT + 8] = 1;
+    } else if n == 71 {
+        // The length of an element.
+        let x = made(&c, VIEW, core::LOAD, 0);
+        core::set_rvalue(&mut c, x, core::LEN);
+    } else if n == 72 {
+        let o = core::add_operand(&mut c, core::COPY, 2, NONE);
+        let x = seek(&c, STORE, core::BOUNDS, NONE, 0);
+        core::set_lhs(&mut c, x, o);
+    } else if n == 73 {
+        // An invariant about the result.
+        let after = core::clause_spec(&c, core::ensures_first(&c, WORK));
+        let x = seek(&c, WORK, core::WHILE, NONE, 0);
+        c.clauses[core::invariants_first(&c, x) * CLAUSE] = after as u64;
+    } else if n == 74 {
+        // Exchange the patterns of None and Some.
+        let r = core::arms_first(&c, seek(&c, TRY, core::SWITCH, NONE, 0));
+        c.arms[r * ARM + 1] = 1;
+        c.arms[(r + 1) * ARM + 1] = 0;
+    } else if n == 75 {
+        // The measure of a function reads a local of its body.
+        let e = core::func_measure(&c, COUNT);
+        let inner = core::spec_a(&c, e);
+        c.specs[inner * SPEC + 2] = 2;
+    } else if n == 76 {
+        // The measure of a function is a condition.
+        let e = core::clause_spec(&c, core::requires_first(&c, WORK));
+        core::set_func_measure(&mut c, COUNT, e);
+    } else if n == 77 {
+        // Move the vector twice.
+        let x = made(&c, MAKE, core::NEW_STRUCT, 0);
+        let o = core::arg(&c, x, 1) as u64;
+        let l = c.operands[o as usize * OPERAND + 1];
+        let moved = core::add_operand(&mut c, core::MOVE, l, NONE);
+        let y = seek(&c, MAKE, core::CALL, NONE, 3);
+        c.stmts[y * STMT] = core::LET as u64;
+        c.stmts[y * STMT + 6] = core::USE as u64;
+        core::set_lhs(&mut c, y, moved);
+        let own = core::local_type(&c, MAKE, l as usize);
+        let start = core::func_first(&c, MAKE);
+        let fresh = core::add_local(&mut c, MAKE, own, false, start, start + 1, NONE);
+        core::set_dst(&mut c, y, fresh);
     }
 }
 
 fn meaning(c: &mut Core, y: &mut Layout, n: usize) uses alloc {
-    if n == 50 || n == 51 || n == 52 {
+    let f = WORK;
+    if n == 100 || n == 101 || n == 102 {
         let mut from = core::ADD;
         let mut to = core::SUB;
-        if n == 51 {
+        if n == 101 {
             from = core::LT;
             to = core::LE;
         }
-        let x = find(&c, 0, core::LET, from);
+        let x = seek(&c, f, core::LET, from, 0);
         let mut lhs = core::lhs(&c, x);
         let mut rhs = core::rhs(&c, x);
-        if n == 52 {
+        if n == 102 {
             to = from;
             lhs = core::rhs(&c, x);
             rhs = core::lhs(&c, x);
         }
         core::set_value(&mut c, x, core::BINARY, to, false, lhs, rhs);
-    } else if n == 53 {
+    } else if n == 103 {
         let o = find_operand(&c, core::CONST_INT);
         let value = core::operand_value(&c, o) + 1;
         let ty = core::operand_int(&c, o);
         core::set_operand(&mut c, o, value, ty);
-    } else if n == 54 {
+    } else if n == 104 {
         // Call the function after the intended one.
-        let x = find(&c, 0, core::CALL, NONE);
+        let x = seek(&c, f, core::CALL, NONE, 0);
         c.stmts[x * STMT + 13] += 1;
-    } else if n == 55 {
+    } else if n == 105 {
         let count = core::stmt_count(&c);
         let mut x: usize = 0;
         while x < count
@@ -191,55 +491,182 @@ fn meaning(c: &mut Core, y: &mut Layout, n: usize) uses alloc {
             if core::rvalue(&c, x) == core::CAST { c.stmts[x * STMT + 8] = 1; }
             x += 1;
         }
-    } else if n == 56 {
-        let x = find(&c, 0, core::WHILE, NONE);
+    } else if n == 106 {
+        let x = seek(&c, f, core::WHILE, NONE, 0);
         core::set_measure(&mut c, x, NONE);
-    } else if n == 57 {
+    } else if n == 107 {
         // The names in C are no part of Core.
-        let l = core::dst(&c, find(&c, 0, core::LET, NONE));
-        let row = core::local_row(&c, core::INTRINSICS, l);
+        let l = core::dst(&c, seek(&c, f, core::LET, NONE, 0));
+        let row = core::local_row(&c, f, l);
         y.names[row * 5 + 1] += 1;
     }
-    else if n == 58 { y.math = false; }
-    else if n == 59 {
+    else if n == 108 { y.math = false; }
+    else if n == 109 {
         // The layout says && but the arm for false gives true.
         let o = find_operand(&c, core::CONST_BOOL);
         core::set_operand(&mut c, o, 1, NONE);
-    } else if n == 60 {
+    } else if n == 110 {
         // An assignment that stores something else than the operation.
-        let x = find(&c, 0, core::LET, core::MUL);
+        let x = seek(&c, f, core::LET, core::MUL, 0);
         let store = core::next(&c, x);
         let lhs = core::lhs(&c, x);
         core::set_lhs(&mut c, store, lhs);
     }
+    if n >= 111 { shifted(&mut c, n); }
 }
 
-fn change(v: &mut Vec<u64>, seed: u64) {
+// Changes of meaning in places, switches and clauses.
+fn shifted(c: &mut Core, n: usize) uses alloc {
+    if n == 111 {
+        // Exchange the first two literals of a match.
+        let r = core::arms_first(&c, seek(&c, PICK, core::SWITCH, NONE, 0));
+        c.arms[r * ARM + 1] = 1;
+        c.arms[(r + 1) * ARM + 1] = 0;
+    } else if n == 112 { core::set_requires(&mut c, WORK, 0, 0); }
+    else if n == 113 { core::set_ensures(&mut c, WORK, 0, 0); }
+    else if n == 114 {
+        let x = seek(&c, WORK, core::WHILE, NONE, 0);
+        core::set_rows(&mut c, x, 0, 0);
+    } else if n == 115 {
+        // Lend the two arrays the other way around.
+        let x = seek(&c, TRY, core::CALL, NONE, 1);
+        let one = c.args[passed(&c, x, 0)];
+        let two = c.args[passed(&c, x, 1)];
+        let left = passed(&c, x, 0);
+        let right = passed(&c, x, 1);
+        c.args[left] = two;
+        c.args[right] = one;
+    } else if n == 116 {
+        // Return another local of the same type.
+        let o = core::value(&c, seek(&c, WORK, core::RETURN, NONE, 0));
+        c.operands[o * OPERAND + 1] = 0;
+    } else if n == 117 {
+        let x = made(&c, TRY, core::NEW_ARRAY, 0);
+        let one = c.args[passed(&c, x, 0)];
+        let two = c.args[passed(&c, x, 1)];
+        let left = passed(&c, x, 0);
+        let right = passed(&c, x, 1);
+        c.args[left] = two;
+        c.args[right] = one;
+    }
+    if n >= 118 { chosen(&mut c, n); }
+}
+
+// Another field, variant, exit, clause or function with the same types.
+fn chosen(c: &mut Core, n: usize) uses alloc {
+    if n == 118 {
+        let x = seek(&c, TRY, core::BREAK, NONE, 0);
+        c.stmts[x * STMT] = core::CONTINUE as u64;
+    } else if n == 119 {
+        let at = projection(&c, core::place(&c, made(&c, TRY, core::LOAD, 0)), 0);
+        c.projections[at + 1] = 2;
+    } else if n == 120 {
+        let x = made(&c, MAIN, core::NEW_VARIANT, 0);
+        core::set_variant(&mut c, x, 2);
+    } else if n == 121 {
+        // The variants of two arms with the same payload.
+        let r = core::arms_first(&c, seek(&c, PICK, core::SWITCH, NONE, 1));
+        c.arms[(r + 1) * ARM + 1] = 2;
+        c.arms[(r + 2) * ARM + 1] = 1;
+    } else if n == 122 {
+        // Require 8 < k for k < 8.
+        let e = core::clause_spec(&c, core::requires_first(&c, WORK));
+        let left = core::spec_a(&c, e);
+        let right = core::spec_b(&c, e);
+        c.specs[e * SPEC + 2] = right as u64;
+        c.specs[e * SPEC + 3] = left as u64;
+    } else if n == 123 { core::set_func_measure(&mut c, COUNT, NONE); }
+    else if n == 124 {
+        // Measure the other parameter.
+        let inner = core::spec_a(&c, core::func_measure(&c, COUNT));
+        c.specs[inner * SPEC + 2] = 1;
+    } else if n == 125 {
+        let at = projection(&c, core::place(&c, seek(&c, CHANGE, core::ASSIGN, NONE, 0)), 0);
+        c.projections[at + 1] = 2;
+    } else if n == 126 {
+        // Exchange the numbers that initialize two fields.
+        let x = made(&c, MAKE, core::NEW_STRUCT, 0);
+        let left = passed(&c, x, 0);
+        let right = passed(&c, x, 2);
+        let one = c.args[left];
+        let two = c.args[right];
+        c.args[left] = two;
+        c.args[right] = one;
+    } else if n == 127 {
+        // The payloads of two arms, in each other's names.
+        let r = core::arms_first(&c, seek(&c, PICK, core::SWITCH, NONE, 1));
+        let one = core::arm_block(&c, r + 1);
+        let two = core::arm_block(&c, r + 2);
+        let a = core::bind(&c, r + 1, 0);
+        let b = core::bind(&c, r + 2, 0);
+        c.arms[(r + 1) * ARM + 4] = two as u64;
+        c.arms[(r + 2) * ARM + 4] = one as u64;
+        core::set_bind(&mut c, r + 1, 0, b);
+        core::set_bind(&mut c, r + 2, 0, a);
+    } else if n == 128 {
+        let r = core::requires_first(&c, WORK);
+        c.clauses[r * CLAUSE + 1] = core::COMPANION as u64;
+    } else if n == 129 {
+        // Store into the other element.
+        let o = core::add_operand(&mut c, core::CONST_INT, 0, core::USIZE);
+        let x = seek(&c, STORE, core::LET, NONE, 0);
+        core::set_lhs(&mut c, x, o);
+    }
+}
+
+fn write(value: u64) uses io {
+    if value >= 10 { write(value / 10); }
+    let digits: [u8; 10] = [48, 49, 50, 51, 52, 53, 54, 55, 56, 57];
+    let digit = (value % 10) as usize;
+    eprint_bytes(&digits[digit..digit + 1]);
+}
+
+// Change a word of a table with this width, and say which.
+fn change(v: &mut Vec<u64>, width: usize, seed: u64) uses io {
     if v.len() == 0 { return; }
     let i = ((seed >> 20u32) % (v.len() as u64)) as usize;
     let what = seed % 7;
     let small = (seed >> 9u32) % 40;
+    let before = v[i];
     if what == 0 { v[i] = NONE as u64; }
     else if what == 1 { v[i] = v[i] +% 1; }
     else if what == 2 { v[i] = v[i] -% 1; }
     else if what == 3 { v[i] = small * 1000003; }
     else { v[i] = small; }
+    eprint_bytes(b"row ");
+    write((i / width) as u64);
+    eprint_bytes(b" field ");
+    write((i % width) as u64);
+    eprint_bytes(b" from ");
+    write(before);
+    eprint_bytes(b" to ");
+    write(v[i]);
+    eprint_bytes(b"\n");
 }
 
-fn corrupt(c: &mut Core, n: usize) {
+fn corrupt(c: &mut Core, n: usize) uses io {
     let mut x = (n as u64) *% 11400714819323198485u64;
     x = x ^ (x >> 29u32);
     x = x *% 13787848793156543929u64;
     x = x ^ (x >> 32u32);
-    let table = n % 12;
-    if table == 0 { change(&mut c.funcs, x); }
-    else if table == 1 { change(&mut c.params, x); }
-    else if table == 2 { change(&mut c.locals, x); }
-    else if table == 3 { change(&mut c.blocks, x); }
-    else if table == 4 { change(&mut c.operands, x); }
-    else if table == 5 { change(&mut c.args, x); }
-    else if table == 6 { change(&mut c.specs, x); }
-    else { change(&mut c.stmts, x); }
+    let table = n % 24;
+    if table == 0 { change(&mut c.funcs, FUNC, x); }
+    else if table == 1 { change(&mut c.params, PARAM, x); }
+    else if table == 2 { change(&mut c.locals, LOCAL, x); }
+    else if table == 3 { change(&mut c.blocks, 2, x); }
+    else if table == 4 { change(&mut c.operands, OPERAND, x); }
+    else if table == 5 { change(&mut c.args, ARG, x); }
+    else if table == 6 { change(&mut c.specs, SPEC, x); }
+    else if table == 7 { change(&mut c.types, TYPE, x); }
+    else if table == 8 { change(&mut c.defs, DEF, x); }
+    else if table == 9 { change(&mut c.members, MEMBER, x); }
+    else if table == 10 { change(&mut c.payloads, 1, x); }
+    else if table == 11 { change(&mut c.places, PLACE, x); }
+    else if table == 12 { change(&mut c.projections, PROJECTION, x); }
+    else if table == 13 { change(&mut c.arms, ARM, x); }
+    else if table == 14 { change(&mut c.binds, 1, x); }
+    else if table == 15 { change(&mut c.clauses, CLAUSE, x); }
+    else { change(&mut c.stmts, STMT, x); }
 }
 
 fn main() -> u8 uses io, alloc {
@@ -257,19 +684,20 @@ fn main() -> u8 uses io, alloc {
                     if byte >= 48 && byte <= 57 { n = n * 10 + (byte - 48) as usize; }
                     else { header = false; }
                 } else {
-                    assert vec_try_reserve(&mut source, 1);
+                    let ready = vec_try_reserve(&mut source, 1);
+                    assert ready;
                     vec_push(&mut source, byte);
                 }
             }
-            None => { left = 0; }
+            None => { break; }
         }
     }
     let mut c = core::empty();
     let mut y = layout::blank();
     let mut b = scope::open_scope(&source);
     if !build::program(&mut c, &mut y, &mut b, &source) { return 9; }
-    if n > 0 && n < 50 { structural(&mut c, n); }
-    if n >= 50 && n < 1000 { meaning(&mut c, &mut y, n); }
+    if n > 0 && n < 100 { structural(&mut c, n); }
+    if n >= 100 && n < 1000 { meaning(&mut c, &mut y, n); }
     if n >= 1000 { corrupt(&mut c, n); }
     let fault = wellformed::check(&c, source.len());
     if fault != 0 {

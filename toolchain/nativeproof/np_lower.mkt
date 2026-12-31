@@ -1,0 +1,668 @@
+// Translate a counterexample to a goal into systems of integer inequalities.
+// The goal follows if every system has a contradiction. Printed names and
+// source labels take no part in the translation.
+use np_expand::CONJUNCTION;
+use np_expand::CONSTANT;
+use np_expand::Cuts;
+use np_expand::DISJUNCTION;
+use np_expand::EQUIVALENCE;
+use np_expand::FORMULA;
+use np_expand::Formulas;
+use np_expand::INEQUALITY;
+use np_expand::NEGATION;
+use np_expand::expand;
+use np_goal::BIND;
+use np_goal::Goal;
+use np_map::Table;
+use np_map::get;
+use np_map::set;
+use np_num::Num;
+use np_num::high;
+use np_num::int_value;
+use np_num::join;
+use np_num::low;
+use np_num::magnitude;
+use np_rows::BRANCH;
+use np_rows::Branches;
+use np_rows::add_cell;
+use np_rows::no_branches;
+use np_rows::open_branch;
+use np_rows::refuse;
+use np_term::F_BAND;
+use np_term::F_BOR;
+use np_term::F_BXOR;
+use np_term::F_CONCAT;
+use np_term::F_DECIDE;
+use np_term::F_ISSOME;
+use np_term::F_LEN;
+use np_term::F_POW2;
+use np_term::F_PUSH;
+use np_term::F_SOME;
+use np_term::F_TDIV;
+use np_term::F_TMOD;
+use np_term::F_TOBOOL;
+use np_term::F_UPDATE;
+use np_term::head;
+use ob_term::ADD;
+use ob_term::AND;
+use ob_term::APP;
+use ob_term::BFALSE;
+use ob_term::BNOT;
+use ob_term::BOOL_C;
+use ob_term::BTRUE;
+use ob_term::CDITE;
+use ob_term::CONST;
+use ob_term::CTOR;
+use ob_term::DIV;
+use ob_term::EQ;
+use ob_term::EXISTS;
+use ob_term::FALSE;
+use ob_term::FORALL;
+use ob_term::GE;
+use ob_term::GT;
+use ob_term::IFF;
+use ob_term::IMP;
+use ob_term::INFIX;
+use ob_term::INT;
+use ob_term::INT_C;
+use ob_term::ITE;
+use ob_term::LE;
+use ob_term::LET;
+use ob_term::LIST;
+use ob_term::LIST_C;
+use ob_term::LT;
+use ob_term::MAP_C;
+use ob_term::MATCH;
+use ob_term::MOD;
+use ob_term::MUL;
+use ob_term::NAMED_C;
+use ob_term::NE;
+use ob_term::NEG;
+use ob_term::NONE;
+use ob_term::NOT;
+use ob_term::OPTION_C;
+use ob_term::OR;
+use ob_term::PROJ;
+use ob_term::PROP_C;
+use ob_term::SET_C;
+use ob_term::SPECFN;
+use ob_term::STRUCT;
+use ob_term::SUB;
+use ob_term::TRUE;
+use ob_term::Terms;
+use ob_term::UNIT_C;
+use ob_term::UPDATE;
+use ob_term::VAR;
+use ob_term::VECTOR_C;
+use ob_term::arg;
+use ob_term::count;
+use ob_term::kind;
+use ob_term::name;
+use ob_term::push;
+
+const MAX_BINDERS: usize = 4096;
+const MAX_VARS: usize = 64;
+const MAX_HYPS: usize = 128;
+const MAX_TERMS: usize = 4096;
+const MAX_DEPTH: usize = 128;
+
+// The value of a term. `a` is a row of an integer, a formula of a Boolean or
+// a proposition, or the row of the length of a sequence, whose element
+// carrier is `b`. NOTHING reports a refusal in the state.
+const NOTHING: u64 = 0;
+const INTEGER: u64 = 1;
+const BOOLEAN: u64 = 2;
+const PROPOSITION: u64 = 3;
+const SEQUENCE: u64 = 4;
+#[derive(Copy)]
+struct Value { kind: u64, a: u64, b: u64 }
+
+struct Lower {
+    f: Formulas,
+    // Formulas by a hash of their content, with chains through `next`.
+    heads: Table,
+    next: Vec<u64>,
+    bound: Table,
+    // The value of a `let` variable: an index into `values`, plus one.
+    locals: Table,
+    // Three words for each value of `locals` and of a goal variable.
+    values: Vec<u64>,
+    // The dense column of a goal variable by its position, or zero, and its
+    // value. Each list has its own length column.
+    columns: Vec<u64>,
+    held: Vec<u64>,
+    used: usize,
+    lengths: Vec<u64>,
+    terms: usize,
+    // A refusal: its message, and whether it only omits a premise.
+    why: u64,
+    omits: bool,
+}
+
+fn no_value() -> Value { Value { kind: NOTHING, a: 0, b: 0 } }
+fn invalid(s: &mut Lower, message: &[u8], t: &mut Terms) -> Value uses alloc {
+    s.why = name(&message,&mut t);
+    s.omits = false;
+    no_value()
+}
+fn unsupported(s: &mut Lower, message: &[u8], t: &mut Terms) -> Value uses alloc {
+    s.why = name(&message,&mut t);
+    s.omits = true;
+    no_value()
+}
+fn ill_sorted(s: &mut Lower, t: &mut Terms) -> Value uses alloc {
+    invalid(&mut s,b"invalid operand or carrier in the native integer proof fragment",&mut t)
+}
+fn overflow(s: &mut Lower, t: &mut Terms) -> Value uses alloc {
+    invalid(&mut s,b"integer coefficient outside the native proof range",&mut t)
+}
+
+fn unsupported_application(s: &mut Lower, a: u64, t: &mut Terms) -> Value uses alloc {
+    let f = arg(&t,a,0);
+    if kind(&t,f) == SPECFN { return unsupported(&mut s,b"unsupported specification function call",&mut t); }
+    if kind(&t,f) == CONST {
+        let k = head(&t,a);
+        let id = arg(&t,f,0) as usize;
+        let text = ob_term::copy(&t.names.bytes[t.names.starts[id]..t.names.starts[id+1]]);
+        if std::bytes::starts_with(&text,b"Makoto.Seq.") || std::bytes::starts_with(&text,b"List.") {
+            return unsupported(&mut s,b"unsupported sequence operation or literal",&mut t);
+        }
+        if k == F_SOME || k == F_ISSOME { return unsupported(&mut s,b"unsupported option operation or literal",&mut t); }
+        if k == F_TDIV || k == F_TMOD { return unsupported(&mut s,b"unsupported integer division or remainder",&mut t); }
+        if k == F_BAND || k == F_BOR || k == F_BXOR || k == F_POW2 { return unsupported(&mut s,b"unsupported bit operation or shift",&mut t); }
+    }
+    unsupported(&mut s,b"unsupported logic function application",&mut t)
+}
+
+// Rows.
+fn new_row(s: &mut Lower, constant: i128) -> u64 uses alloc {
+    let width = s.f.width;
+    let row = s.f.cells.len()/(2*width);
+    push(&mut s.f.cells,low(constant));
+    push(&mut s.f.cells,high(constant));
+    for i in 1usize..width { push(&mut s.f.cells,0); push(&mut s.f.cells,0); }
+    row as u64
+}
+fn at(s: &Lower, row: u64, i: usize) -> i128 {
+    let k = 2*((row as usize)*s.f.width+i);
+    join(s.f.cells[k],s.f.cells[k+1])
+}
+fn put(s: &mut Lower, row: u64, i: usize, v: i128) {
+    let k = 2*((row as usize)*s.f.width+i);
+    s.f.cells[k] = low(v);
+    s.f.cells[k+1] = high(v);
+}
+fn is_constant(s: &Lower, row: u64) -> bool {
+    for i in 1usize..s.f.width { if at(&s,row,i) != 0 { return false; } }
+    true
+}
+const ROW_ADD: u64 = 0;
+const ROW_SUB: u64 = 1;
+const NO_ROW: u64 = 18446744073709551615;
+fn combine(s: &mut Lower, a: u64, b: u64, op: u64) -> u64 uses alloc {
+    let row = new_row(&mut s,0);
+    for i in 0usize..s.f.width {
+        let x = at(&s,a,i);
+        let y = at(&s,b,i);
+        let r = if op == ROW_ADD { np_num::add(x,y) } else { np_num::sub(x,y) };
+        if !r.good { return NO_ROW; }
+        put(&mut s,row,i,r.v);
+    }
+    row
+}
+fn scale(s: &mut Lower, a: u64, n: i128) -> u64 uses alloc {
+    let row = new_row(&mut s,0);
+    for i in 0usize..s.f.width {
+        let r = np_num::mul(at(&s,a,i),n);
+        if !r.good { return NO_ROW; }
+        put(&mut s,row,i,r.v);
+    }
+    row
+}
+
+// If the variable part is a multiple g * k, then c + g * k >= 0 exactly when
+// floor(c / g) + k >= 0, since k is an integer.
+fn reduce_row(s: &mut Lower, row: u64) {
+    let mut divisor = 0u128;
+    for i in 1usize..s.f.width {
+        let mut next = magnitude(at(&s,row,i));
+        while next != 0 {
+            let r = divisor % next;
+            divisor = next;
+            next = r;
+        }
+        if divisor == 1 { return; }
+    }
+    if divisor == 0 { return; }
+    if divisor > 170141183460469231731687303715884105727u128 {
+        // The divisor is 2^127. Every coefficient, including the constant,
+        // has the quotient 0 or -1 under floor division by it.
+        for i in 0usize..s.f.width { let v = if at(&s,row,i) < 0 { -1i128 } else { 0i128 }; put(&mut s,row,i,v); }
+        return;
+    }
+    let d = divisor as% i128;
+    for i in 0usize..s.f.width {
+        // The variable coefficients are exact multiples.
+        let q = np_num::div(at(&s,row,i),d);
+        put(&mut s,row,i,q.v);
+    }
+}
+
+// Formulas.
+fn formula_kind(s: &Lower, id: u64) -> u64 { s.f.list[FORMULA*(id as usize)] }
+fn operand(s: &Lower, id: u64, i: usize) -> u64 { s.f.list[FORMULA*(id as usize)+i] }
+
+fn hash(s: &Lower, k: u64, a: u64, b: u64) -> u64 {
+    let mut h = 1469598103934665603u64 ^ k;
+    if k == INEQUALITY {
+        for i in 0usize..2*s.f.width {
+            h = (h ^ s.f.cells[2*(a as usize)*s.f.width+i]) *% 1099511628211;
+            h = h ^ (h >> 31);
+        }
+    } else {
+        h = (h ^ a) *% 1099511628211;
+        h = ((h ^ (h >> 31)) ^ b) *% 1099511628211;
+        h = h ^ (h >> 31);
+    }
+    h | 1
+}
+fn same_formula(s: &Lower, id: u64, k: u64, a: u64, b: u64) -> bool {
+    if formula_kind(&s,id) != k { return false; }
+    let x = operand(&s,id,1);
+    if k != INEQUALITY { return x == a && operand(&s,id,2) == b; }
+    for i in 0usize..2*s.f.width { if s.f.cells[2*(x as usize)*s.f.width+i] != s.f.cells[2*(a as usize)*s.f.width+i] { return false; } }
+    true
+}
+// Equal formulas share an identity, so expansion can discard a case that
+// holds both signs of one inequality.
+fn intern(s: &mut Lower, k: u64, a: u64, b: u64) -> u64 uses alloc {
+    let h = hash(&s,k,a,b);
+    let mut id = get(&s.heads,h);
+    while id != 0 {
+        if same_formula(&s,id-1,k,a,b) { return id-1; }
+        id = s.next[(id-1) as usize];
+    }
+    let new = (s.f.list.len()/FORMULA) as u64;
+    push(&mut s.f.list,k);
+    push(&mut s.f.list,a);
+    push(&mut s.f.list,b);
+    push(&mut s.next,get(&s.heads,h));
+    set(&mut s.heads,h,new+1);
+    new
+}
+fn truth(s: &mut Lower, v: bool) -> u64 uses alloc { intern(&mut s,CONSTANT,if v { 1u64 } else { 0u64 },0) }
+
+fn negate(s: &mut Lower, a: u64) -> u64 uses alloc {
+    let k = formula_kind(&s,a);
+    if k == CONSTANT { let v = operand(&s,a,1) == 0; return truth(&mut s,v); }
+    if k == NEGATION { return operand(&s,a,1); }
+    intern(&mut s,NEGATION,a,0)
+}
+// Boolean arm tests are written as equalities with true or false. Keep one
+// identity for a test across joins, so that p or not p causes no split.
+fn gate(s: &mut Lower, k: u64, a: u64, b: u64) -> u64 uses alloc {
+    let equal = k == EQUIVALENCE;
+    let decisive = k == DISJUNCTION;
+    if a == b { if equal { return truth(&mut s,true); } return a; }
+    let ka = formula_kind(&s,a);
+    let kb = formula_kind(&s,b);
+    if (ka == NEGATION && operand(&s,a,1) == b) || (kb == NEGATION && operand(&s,b,1) == a) { return truth(&mut s,decisive); }
+    if ka == CONSTANT || kb == CONSTANT {
+        let value = if ka == CONSTANT { operand(&s,a,1) == 1 } else { operand(&s,b,1) == 1 };
+        let other = if ka == CONSTANT { b } else { a };
+        if !value && equal { return negate(&mut s,other); }
+        if equal || value != decisive { return other; }
+        return truth(&mut s,value);
+    }
+    intern(&mut s,k,a,b)
+}
+// The formula row >= 0. The row is used up.
+fn nonnegative(s: &mut Lower, row: u64) -> u64 uses alloc {
+    if is_constant(&s,row) { let v = at(&s,row,0) >= 0; return truth(&mut s,v); }
+    reduce_row(&mut s,row);
+    intern(&mut s,INEQUALITY,row,0)
+}
+fn copy_row(s: &mut Lower, a: u64) -> u64 uses alloc {
+    let row = new_row(&mut s,0);
+    for i in 0usize..s.f.width { let v = at(&s,a,i); put(&mut s,row,i,v); }
+    row
+}
+
+fn keep(s: &mut Lower, v: Value) -> u64 uses alloc {
+    push(&mut s.values,v.kind);
+    push(&mut s.values,v.a);
+    push(&mut s.values,v.b);
+    (s.values.len()/3) as u64
+}
+fn kept(s: &Lower, i: u64) -> Value {
+    let k = 3*((i-1) as usize);
+    Value { kind: s.values[k], a: s.values[k+1], b: s.values[k+2] }
+}
+
+fn variable(s: &mut Lower, g: &Goal, id: u64, t: &mut Terms) -> Value uses alloc {
+    let l = get(&s.locals,id);
+    if l != 0 { return kept(&s,l); }
+    let b = get(&s.bound,id);
+    if b == 0 { return invalid(&mut s,b"unbound variable in native proof goal",&mut t); }
+    let position = (b-1) as usize;
+    let c = g.binders[BIND*position+1];
+    let k = kind(&t,c);
+    if k == OPTION_C { return unsupported(&mut s,b"unsupported option value",&mut t); }
+    if k == VECTOR_C { return unsupported(&mut s,b"unsupported vector value",&mut t); }
+    if k == MAP_C || k == SET_C { return unsupported(&mut s,b"unsupported mathematical collection",&mut t); }
+    if k == NAMED_C { return unsupported(&mut s,b"unsupported record or enum value",&mut t); }
+    if k == UNIT_C { return unsupported(&mut s,b"unsupported unit value",&mut t); }
+    if s.columns[position] != 0 { return kept(&s,s.held[position]); }
+    if s.used >= MAX_VARS { return invalid(&mut s,b"native proof limit: referenced variables",&mut t); }
+    let column = s.used+1;
+    let row = new_row(&mut s,0);
+    put(&mut s,row,column,1);
+    let mut v = Value { kind: INTEGER, a: row, b: 0 };
+    if k == BOOL_C || k == PROP_C {
+        let e = nonnegative(&mut s,row);
+        let sort = if k == BOOL_C { BOOLEAN } else { PROPOSITION };
+        v = Value { kind: sort, a: e, b: 0 };
+    } else if k == LIST_C {
+        // Every actual list has a length, which is not negative.
+        let own = copy_row(&mut s,row);
+        let fact = nonnegative(&mut s,own);
+        push(&mut s.lengths,fact);
+        v = Value { kind: SEQUENCE, a: row, b: arg(&t,c,0) };
+    } else if k != INT_C { return ill_sorted(&mut s,&mut t); }
+    s.used = column;
+    s.columns[position] = column as u64;
+    let h = keep(&mut s,v);
+    s.held[position] = h;
+    v
+}
+
+fn visit(s: &mut Lower, depth: usize, t: &mut Terms) -> bool uses alloc {
+    s.terms += 1;
+    if s.terms > MAX_TERMS || depth > MAX_DEPTH {
+        let v = invalid(&mut s,b"native proof limit: term count or depth",&mut t);
+        return false;
+    }
+    true
+}
+
+fn truth_value(k: u64, a: u64) -> Value { Value { kind: k, a: a, b: 0 } }
+
+fn compare(s: &mut Lower, op: u64, a: u64, b: u64, t: &mut Terms) -> Value uses alloc {
+    if op == EQ || op == NE {
+        let d = combine(&mut s,a,b,ROW_SUB);
+        if d == NO_ROW { return overflow(&mut s,&mut t); }
+        let n = scale(&mut s,d,-1);
+        if n == NO_ROW { return overflow(&mut s,&mut t); }
+        let ge = nonnegative(&mut s,d);
+        let le = nonnegative(&mut s,n);
+        let mut e = gate(&mut s,CONJUNCTION,ge,le);
+        if op == NE { e = negate(&mut s,e); }
+        return truth_value(PROPOSITION,e);
+    }
+    let d = if op == LE || op == GT { combine(&mut s,b,a,ROW_SUB) } else { combine(&mut s,a,b,ROW_SUB) };
+    if d == NO_ROW { return overflow(&mut s,&mut t); }
+    let mut e = nonnegative(&mut s,d);
+    if op == GT || op == LT { e = negate(&mut s,e); }
+    truth_value(PROPOSITION,e)
+}
+
+fn integers(s: &mut Lower, op: u64, a: u64, b: u64, t: &mut Terms) -> Value uses alloc {
+    if op >= EQ && op <= GE { return compare(&mut s,op,a,b,&mut t); }
+    let mut row = NO_ROW;
+    if op == ADD { row = combine(&mut s,a,b,ROW_ADD); }
+    else if op == SUB { row = combine(&mut s,a,b,ROW_SUB); }
+    else if op == MUL && is_constant(&s,a) { let n = at(&s,a,0); row = scale(&mut s,b,n); }
+    else if op == MUL && is_constant(&s,b) { let n = at(&s,b,0); row = scale(&mut s,a,n); }
+    else if op == MUL { return unsupported(&mut s,b"unsupported nonlinear integer product",&mut t); }
+    else if op == DIV || op == MOD { return unsupported(&mut s,b"unsupported integer division or remainder",&mut t); }
+    else { return ill_sorted(&mut s,&mut t); }
+    if row == NO_ROW { return overflow(&mut s,&mut t); }
+    Value { kind: INTEGER, a: row, b: 0 }
+}
+
+fn binary(s: &mut Lower, op: u64, a: Value, b: Value, t: &mut Terms) -> Value uses alloc {
+    if a.kind != b.kind { return ill_sorted(&mut s,&mut t); }
+    if a.kind == INTEGER { return integers(&mut s,op,a.a,b.a,&mut t); }
+    if a.kind == SEQUENCE {
+        if a.b == b.b && (op == EQ || op == NE) { return unsupported(&mut s,b"unsupported sequence content equality",&mut t); }
+        return ill_sorted(&mut s,&mut t);
+    }
+    if a.kind == BOOLEAN {
+        if op != EQ && op != NE { return ill_sorted(&mut s,&mut t); }
+        let mut e = gate(&mut s,EQUIVALENCE,a.a,b.a);
+        if op == NE { e = negate(&mut s,e); }
+        return truth_value(PROPOSITION,e);
+    }
+    let mut e = 0u64;
+    if op == AND { e = gate(&mut s,CONJUNCTION,a.a,b.a); }
+    else if op == OR { e = gate(&mut s,DISJUNCTION,a.a,b.a); }
+    else if op == IFF { e = gate(&mut s,EQUIVALENCE,a.a,b.a); }
+    else if op == IMP { let n = negate(&mut s,a.a); e = gate(&mut s,DISJUNCTION,n,b.a); }
+    else { return ill_sorted(&mut s,&mut t); }
+    truth_value(PROPOSITION,e)
+}
+
+// A subterm that must have one kind of value.
+fn sorted(s: &mut Lower, g: &Goal, a: u64, depth: usize, k: u64, t: &mut Terms) -> Value uses alloc {
+    let v = term(&mut s,&g,a,depth,&mut t);
+    if v.kind == NOTHING || v.kind == k { return v; }
+    ill_sorted(&mut s,&mut t)
+}
+
+// The same for operand `i` of a term, and with any kind.
+fn part(s: &mut Lower, g: &Goal, a: u64, i: usize, depth: usize, k: u64, t: &mut Terms) -> Value uses alloc {
+    let x = arg(&t,a,i);
+    sorted(&mut s,&g,x,depth,k,&mut t)
+}
+fn operand_value(s: &mut Lower, g: &Goal, a: u64, i: usize, depth: usize, t: &mut Terms) -> Value uses alloc {
+    let x = arg(&t,a,i);
+    term(&mut s,&g,x,depth,&mut t)
+}
+
+// Every index and every value preserves the length of an update, including
+// an index out of range. A push appends one element.
+fn sequence(s: &mut Lower, g: &Goal, a: u64, f: u64, depth: usize, t: &mut Terms) -> Value uses alloc {
+    let n = count(&t,a)-1;
+    if f == F_LEN && n == 1 {
+        let v = part(&mut s,&g,a,1,depth,SEQUENCE,&mut t);
+        if v.kind == NOTHING { return v; }
+        return Value { kind: INTEGER, a: v.a, b: 0 };
+    }
+    if f == F_UPDATE && n == 3 { return part(&mut s,&g,a,1,depth,SEQUENCE,&mut t); }
+    if f == F_PUSH && n == 2 {
+        let v = part(&mut s,&g,a,1,depth,SEQUENCE,&mut t);
+        if v.kind == NOTHING { return v; }
+        let next = np_num::add(at(&s,v.a,0),1);
+        if !next.good { return overflow(&mut s,&mut t); }
+        let row = copy_row(&mut s,v.a);
+        put(&mut s,row,0,next.v);
+        return Value { kind: SEQUENCE, a: row, b: v.b };
+    }
+    if f == F_CONCAT && n == 2 {
+        let v = part(&mut s,&g,a,1,depth,SEQUENCE,&mut t);
+        if v.kind == NOTHING { return v; }
+        let w = part(&mut s,&g,a,2,depth,SEQUENCE,&mut t);
+        if w.kind == NOTHING { return w; }
+        if v.b != w.b { return ill_sorted(&mut s,&mut t); }
+        let row = combine(&mut s,v.a,w.a,ROW_ADD);
+        if row == NO_ROW { return overflow(&mut s,&mut t); }
+        return Value { kind: SEQUENCE, a: row, b: v.b };
+    }
+    ill_sorted(&mut s,&mut t)
+}
+
+fn has_carrier(v: Value, c: u64, t: &Terms) -> bool {
+    let k = kind(&t,c);
+    if v.kind == INTEGER { return k == INT_C; }
+    if v.kind == BOOLEAN { return k == BOOL_C; }
+    if v.kind == PROPOSITION { return k == PROP_C; }
+    v.kind == SEQUENCE && k == LIST_C && arg(&t,c,0) == v.b
+}
+
+fn term(s: &mut Lower, g: &Goal, a: u64, depth: usize, t: &mut Terms) -> Value uses alloc {
+    if !visit(&mut s,depth,&mut t) { return no_value(); }
+    let child = depth+1;
+    let k = kind(&t,a);
+    if k == VAR { let id = arg(&t,a,0); return variable(&mut s,&g,id,&mut t); }
+    if k == INT {
+        let n = int_value(&t,a);
+        if !n.good { return overflow(&mut s,&mut t); }
+        let row = new_row(&mut s,n.v);
+        return Value { kind: INTEGER, a: row, b: 0 };
+    }
+    if k == TRUE || k == FALSE { let e = truth(&mut s,k == TRUE); return truth_value(PROPOSITION,e); }
+    if k == BTRUE || k == BFALSE { let e = truth(&mut s,k == BTRUE); return truth_value(BOOLEAN,e); }
+    if k == NOT || k == BNOT {
+        let want = if k == NOT { PROPOSITION } else { BOOLEAN };
+        let v = part(&mut s,&g,a,0,child,want,&mut t);
+        if v.kind == NOTHING { return v; }
+        let e = negate(&mut s,v.a);
+        return truth_value(want,e);
+    }
+    if k == NEG {
+        let v = part(&mut s,&g,a,0,child,INTEGER,&mut t);
+        if v.kind == NOTHING { return v; }
+        let row = scale(&mut s,v.a,-1);
+        if row == NO_ROW { return overflow(&mut s,&mut t); }
+        return Value { kind: INTEGER, a: row, b: 0 };
+    }
+    if k == INFIX {
+        let x = operand_value(&mut s,&g,a,1,child,&mut t);
+        if x.kind == NOTHING { return x; }
+        let y = operand_value(&mut s,&g,a,2,child,&mut t);
+        if y.kind == NOTHING { return y; }
+        let op = arg(&t,a,0);
+        return binary(&mut s,op,x,y,&mut t);
+    }
+    if k == APP {
+        let f = head(&t,a);
+        if (f == F_DECIDE || f == F_TOBOOL) && count(&t,a) == 2 {
+            let v = part(&mut s,&g,a,1,child,PROPOSITION,&mut t);
+            if v.kind == NOTHING { return v; }
+            return truth_value(BOOLEAN,v.a);
+        }
+        if f == F_LEN || f == F_UPDATE || f == F_PUSH || f == F_CONCAT { return sequence(&mut s,&g,a,f,child,&mut t); }
+        return unsupported_application(&mut s,a,&mut t);
+    }
+    if k == LET {
+        let v = operand_value(&mut s,&g,a,2,child,&mut t);
+        if v.kind == NOTHING { return v; }
+        let id = arg(&t,a,0);
+        if !has_carrier(v,arg(&t,a,1),&t) || get(&s.locals,id) != 0 || get(&s.bound,id) != 0 { return ill_sorted(&mut s,&mut t); }
+        let h = keep(&mut s,v);
+        set(&mut s.locals,id,h);
+        let r = operand_value(&mut s,&g,a,3,child,&mut t);
+        set(&mut s.locals,id,0);
+        return r;
+    }
+    if k == LIST {
+        let row = new_row(&mut s,(count(&t,a)-1) as i128);
+        return Value { kind: SEQUENCE, a: row, b: arg(&t,a,0) };
+    }
+    if k == FORALL || k == EXISTS { return unsupported(&mut s,b"unsupported nested quantifier",&mut t); }
+    if k >= ITE && k <= CDITE { return unsupported(&mut s,b"unsupported conditional expression",&mut t); }
+    if k == MATCH { return unsupported(&mut s,b"unsupported pattern match",&mut t); }
+    if k == SPECFN { return unsupported(&mut s,b"unsupported specification function call",&mut t); }
+    if k == NONE { return unsupported(&mut s,b"unsupported option operation or literal",&mut t); }
+    if k == CTOR || k == PROJ || k == STRUCT || k == UPDATE { return unsupported(&mut s,b"unsupported record or enum expression",&mut t); }
+    unsupported(&mut s,b"unsupported logic term",&mut t)
+}
+
+// Equality of sequences implies equality of their lengths, and only in this
+// direction. The length is taken from a whole positive premise, never inside
+// a negation, an implication or a conclusion.
+fn hypothesis(s: &mut Lower, g: &Goal, a: u64, t: &mut Terms) -> Value uses alloc {
+    if kind(&t,a) != INFIX || arg(&t,a,0) != EQ { return sorted(&mut s,&g,a,0,PROPOSITION,&mut t); }
+    if !visit(&mut s,0,&mut t) { return no_value(); }
+    let x = operand_value(&mut s,&g,a,1,1,&mut t);
+    if x.kind == NOTHING { return x; }
+    let y = operand_value(&mut s,&g,a,2,1,&mut t);
+    if y.kind == NOTHING { return y; }
+    if x.kind == SEQUENCE && y.kind == SEQUENCE {
+        if x.b != y.b { return ill_sorted(&mut s,&mut t); }
+        return integers(&mut s,EQ,x.a,y.a,&mut t);
+    }
+    binary(&mut s,EQ,x,y,&mut t)
+}
+
+fn translate(g: &Goal, cuts: &mut Cuts, out: &mut Branches, t: &mut Terms) -> bool uses alloc {
+    let binders = g.binders.len()/BIND;
+    if binders > MAX_BINDERS || g.hyps.len() > MAX_HYPS {
+        return refuse(&mut out,b"native proof limit: binder declarations or hypotheses",&mut t);
+    }
+    let width = if binders < MAX_VARS { binders+1 } else { MAX_VARS+1 };
+    let f = Formulas { list: vec_new(), cells: vec_new(), width: width };
+    let heads = np_map::new_table();
+    let bound = np_map::new_table();
+    let locals = np_map::new_table();
+    let mut s = Lower { f: f, heads: heads, next: vec_new(), bound: bound, locals: locals, values: vec_new(), columns: vec_new(), held: vec_new(), used: 0, lengths: vec_new(), terms: 0, why: 0, omits: false };
+    for i in 0usize..binders {
+        let id = g.binders[BIND*i];
+        if get(&s.bound,id) != 0 { return refuse(&mut out,b"duplicate native proof binder",&mut t); }
+        set(&mut s.bound,id,(i as u64)+1);
+        push(&mut s.columns,0);
+        push(&mut s.held,0);
+    }
+    // The conclusion must translate in full. Dropping a whole unsupported
+    // premise widens the possible counterexamples, so refuting every case
+    // still suffices. A limit or an overflow refuses the goal.
+    let claim = sorted(&mut s,&g,g.claim,0,PROPOSITION,&mut t);
+    if claim.kind == NOTHING { return np_rows::refuse_with(&mut out,s.why); }
+    let mut facts: Vec<u64> = vec_new();
+    for i in 0usize..g.hyps.len() {
+        let v = hypothesis(&mut s,&g,g.hyps[i],&mut t);
+        if v.kind == PROPOSITION { push(&mut facts,v.a); continue; }
+        if !s.omits { return np_rows::refuse_with(&mut out,s.why); }
+        if out.note == 0 { out.note = s.why; }
+    }
+    let mut pending: Vec<u64> = vec_new();
+    let mut i = facts.len();
+    while i > 0 { i -= 1; push(&mut pending,facts[i]); push(&mut pending,1); }
+    for j in 0usize..s.lengths.len() { push(&mut pending,s.lengths[j]); push(&mut pending,1); }
+    push(&mut pending,claim.a);
+    push(&mut pending,0);
+    // Drop the unused columns and keep the others in the order of the
+    // binders, which does not depend on the choice of identities.
+    let mut wide = no_branches();
+    if !expand(&s.f,&pending,&mut cuts,&mut wide,&mut t) { return np_rows::refuse_with(&mut out,wide.why); }
+    let mut order: Vec<u64> = vec_new();
+    push(&mut order,0);
+    for j in 0usize..binders { if s.columns[j] != 0 { push(&mut order,s.columns[j]); } }
+    let total = np_rows::branch_count(&wide);
+    if total == 0 {
+        // A propositionally impossible counterexample still goes through
+        // the arithmetic checker.
+        open_branch(&mut out,1,order.len());
+        add_cell(&mut out,-1);
+        for j in 1usize..order.len() { add_cell(&mut out,0); }
+    }
+    for j in 0usize..total {
+        let rows = wide.list[BRANCH*j+1] as usize;
+        open_branch(&mut out,rows,order.len());
+        for r in 0usize..rows {
+            for c in 0usize..order.len() { let v = np_rows::cell(&wide,j,r,order[c] as usize); add_cell(&mut out,v); }
+        }
+    }
+    true
+}
+
+// The branches of a goal are added to `out`. The columns after the constant
+// are exactly the goal variables that a lowered term mentions, in the order
+// of the binders. A rule on products relies on this.
+pub fn lower(g: &Goal, out: &mut Branches, t: &mut Terms) -> bool uses alloc {
+    let mut cuts = Cuts { at: vec_new(), used: 0 };
+    translate(&g,&mut cuts,&mut out,&mut t)
+}
+
+// The same with a prefix emitted at each selected split. A selection must be
+// strictly increasing and every split in it must be reached.
+pub fn lower_cuts(g: &Goal, selected: &[u64], out: &mut Branches, t: &mut Terms) -> bool uses alloc {
+    let mut bad = selected.len() > np_expand::MAX_BRANCHES;
+    for i in 1usize..selected.len() { if selected[i-1] >= selected[i] { bad = true; } }
+    if bad { return refuse(&mut out,b"invalid native prefix selections",&mut t); }
+    let at = np_goal::duplicate(&selected);
+    let mut cuts = Cuts { at: at, used: 0 };
+    if !translate(&g,&mut cuts,&mut out,&mut t) { return false; }
+    if cuts.used < cuts.at.len() { return refuse(&mut out,b"native prefix selection was not reached",&mut t); }
+    true
+}

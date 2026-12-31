@@ -465,6 +465,10 @@ body "line 17: $use" 'bool u8' 'const 0 1' 'jump 1' 'block 1' 'branch 0 2 3' 'bl
 body "line 12: $use" 'bool u8' 'const 0 1' 'jump 2' 'block 1' 'move 1 1' 'jump 3' 'block 2' 'branch 0 3 4' 'block 3' 'branch 0 1 4' 'block 4' 'ret -'
 body "line 19: $use" 'bool u8' 'const 0 1' 'branch 0 1 2' 'block 1' 'jump 3' 'block 2' 'const 1 1' 'jump 3' 'block 3' 'jump 4' 'block 4' 'move 1 1' 'ret -'
 body "line 19: $use" 'bool u8' 'const 0 1' 'branch 0 2 1' 'block 1' 'jump 3' 'block 2' 'const 1 1' 'jump 3' 'block 3' 'jump 4' 'block 4' 'move 1 1' 'ret -'
+# Each arm leaves out another register. After them both may be missing.
+for uses in 'move 1 1,move 2 2' 'move 2 2,move 1 1'; do
+    body "line 18: $use" 'bool u8 u8' 'const 0 1' 'branch 0 1 2' 'block 1' 'const 1 1' 'jump 3' 'block 2' 'const 2 1' 'jump 3' 'block 3' "${uses%,*}" "${uses#*,}" 'ret -'
+done
 # Registers of different groups of 64. The first line counts, not the
 # first register. Block 1 needs all of them, and block 2 writes none.
 awk -v missing=63 'BEGIN {
@@ -494,15 +498,6 @@ body '' 'bool u8' 'const 0 1' 'const 1 1' 'jump 1' 'block 1' 'move 1 1' 'branch 
 body '' 'bool u8' 'ret -' 'block 1' 'move 1 1' 'branch 0 1 2' 'block 2' 'move 1 1' 'jump 1'
 text '' 'flow 2' 'func 0 F_0 0 void' 'regs -' 'slots -' 'block 0' 'ret -' endfunc 'func 1 F_0 8 u8' 'regs u8 u8 u8 u8 u8 u8 u8 u8' 'slots -' \
     'block 0' 'ret 7' endfunc 'func 2 _ 0 u8' 'regs u8' 'slots -' 'block 0' 'const 0 0' 'ret 0' endfunc 'entry 2' end
-
-# A limit of the initialization check: every block uses and may miss
-# every register.
-awk 'BEGIN { printf "flow 2\nfunc 0 f 0 void\nregs"; for (i = 0; i < 320000; i++) printf " u8"
-    print "\nslots -\nblock 0\njump 1\nblock 1"
-    for (i = 0; i < 320000; i++) print "move " i " " i
-    for (i = 1; i < 430000; i++) { print "jump " i + 1; print "block " i + 1 }
-    print "ret -\nendfunc\nentry 0\nend" }' |
-    check 'line 2: the limit on blocks times registers of one function is exceeded'
 
 exec 3>&- 4>&-
 ./checker < programs 2> got || echo "the checker stopped with status $?"
@@ -556,6 +551,18 @@ if [ "${LARGE:-1}" = 1 ]; then
         for (i = 0; i < 5000000; i++) print "rem 0 0 0"
         printf "ret -\nblock 2\njump 1\n" tail }' > far.flow
     refuses 'line 2: a branch does not reach its target' < far.flow
+    # A limit of the initialization check: every block uses and may miss
+    # every register.
+    awk 'BEGIN { printf "flow 2\nfunc 0 f 0 void\nregs"; for (i = 0; i < 320000; i++) printf " u8"
+        print "\nslots -\nblock 0\njump 1\nblock 1"
+        for (i = 0; i < 320000; i++) print "move " i " " i
+        for (i = 1; i < 430000; i++) { print "jump " i + 1; print "block " i + 1 }
+        print "ret -\nendfunc\nentry 0\nend" }' |
+        refuses 'line 2: the limit on blocks times registers of one function is exceeded'
+    # One symbol more than a relocation can name.
+    awk 'BEGIN { print "flow 2"; for (i = 0; i < 16777202; i++) print "global " i " 1"
+        print "func 0 f 0 void\nregs -\nslots -\nblock 0\nret -\nendfunc\nentry 0\nend" }' |
+        refuses 'line 16777210: the limit of 16777202 functions, data items and globals is exceeded'
     # The input has a limit, which this file exceeds by one byte.
     { head -c 536870912 /dev/zero; printf x; } | refuses 'line 1: the limit of 512 MiB for the input is exceeded'
 fi

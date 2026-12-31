@@ -2,6 +2,7 @@
 # The outcomes follow from the WebAssembly 2.0 specification and from the
 # limits in crates/kamotsu/src/generator/wasm.rs. Every one was compared with
 # kamotsu from revision 48cecfbf, which ran the same module on wasmi 0.40.0.
+# The outcomes agree, except where a comment says that wasmi fails.
 
 let magic = 00 "asm" 01 00 00 00
 let void = 60 00 00
@@ -438,6 +439,7 @@ case an export name of 100000 bytes | size 1 | without memory 07 ( 03 ("memory")
 case an export name of 100001 bytes | fails invalid generator Wasm: | without memory 07 ( 03 ("memory") 02 00 ("generate") 00 02 ( [100001 "a" ] ) 00 02 ) code{ done } paths
 case a module of 8 MiB | size 1 | program{ done } 00 ( ("") [8388469 00 ] )
 case a module of more than 8 MiB | fails generator exceeds the Wasm module size limit | program{ done } 00 ( ("") [8388470 00 ] )
+# On disk a file of more than 32 MiB is refused before this limit.
 case an input of 32 MiB | writes 00 00 00 02 | i32{ read{ 41 00 41 00 } } | 33554432
 case an input of more than 32 MiB | fails generator exceeds the input size limit | program{ done } | 33554433
 let large = without 05 ( 01 00 %400 ) exports code{ @ } paths
@@ -448,11 +450,74 @@ case 64 MiB of file operations | size 16777205 | large{ [4 write{ 41 00 41 %+167
 case more than 64 MiB of file operations | fails generator exceeded its file IO budget | large{ [3 write{ 41 00 41 %+16777205 } ] write{ 41 00 41 %+16777206 } }
 case the name alone exceeds the budget | fails generator exceeded its file IO budget | large{ [4 write{ 41 00 41 %+16777205 } ] read{ 41 00 41 00 } 1a }
 
-# Fuel, in the units of wasmi 0.40.0. Each pair has the same code, then a
-# loop and some single units that end on 50,000,000, and then one unit more.
-# Function 3 is the loop. Function 4 has 2000 locals and is in the table.
+# Fuel, in the units of wasmi 0.40.0. Each pair has the same code, then calls
+# and some single units that end on 50,000,000, and then one unit more.
+# Function 3 calls function 6 as often as its argument says. That one is
+# expensive because its frame has 30,000 registers, for a branch that never
+# runs. Function 4 has 2000 locals and is in the table.
+let expensive = ( 00 20 00 04 40 [30000 41 00 28 02 00 ] [30000 1a ] 0b 0b )
 let measured = magic
   01 ( 05 void host 60 01 7f 00 60 05 [5 7f ] 04 [4 7f ] 60 05 [5 7f ] 05 [5 7f ] )
-  imports 03 ( 04 00 02 00 03 ) 04 ( 01 70 01 01 64 ) memory exports 09 ( 01 00 41 00 0b 01 04 )
-  0a ( 04 ( 01 02 7f done @ 0b ) ( 00 03 40 20 00 41 01 6b 22 00 0d 00 0b 0b ) ( 01 %2000 7f 20 00 1a 0b ) ( 00 20 04 20 03 20 02 20 01 0b ) ) paths
+  imports 03 ( 05 00 02 00 03 02 ) 04 ( 01 70 01 01 64 ) memory exports 09 ( 01 00 41 00 0b 01 04 )
+  0a ( 05 ( 01 02 7f done @ 0b ) ( 00 03 40 41 00 10 06 20 00 41 01 6b 22 00 0d 00 0b 0b ) ( 01 %2000 7f 20 00 1a 0b )
+    ( 00 20 04 20 03 20 02 20 01 0b ) expensive ) paths
 let unit = 41 00 28 02 00 1a
+case fuel for plain loops | writes "s"
+  | measured{ 41 %+13315 10 03 [2169 unit ] }
+case fuel for plain loops, one more | fails generator stopped: all fuel consumed by WebAssembly
+  | measured{ 41 %+13315 10 03 [2170 unit ] }
+case fuel for bulk memory | writes "s"
+  | measured{ [3 41 %+4096 41 07 41 %+60000 fc 0b 00 ] 41 %+4096 41 %+9000 41 %+5000 fc 0a 00 00 41 01 40 00 1a 41 %+13314 10 03 [2006 unit ] }
+case fuel for bulk memory, one more | fails generator stopped: all fuel consumed by WebAssembly
+  | measured{ [3 41 %+4096 41 07 41 %+60000 fc 0b 00 ] 41 %+4096 41 %+9000 41 %+5000 fc 0a 00 00 41 01 40 00 1a 41 %+13314 10 03 [2007 unit ] }
+case fuel for copies of results | writes "s"
+  | measured{ 41 01 41 02 41 03 41 04 41 05 02 04 20 00 0d 00 0b [5 1a ] 20 00 20 00 20 00 20 00 41 05 10 05 [4 1a ] 41 %+13315 10 03 [2162 unit ] }
+case fuel for copies of results, one more | fails generator stopped: all fuel consumed by WebAssembly
+  | measured{ 41 01 41 02 41 03 41 04 41 05 02 04 20 00 0d 00 0b [5 1a ] 20 00 20 00 20 00 20 00 41 05 10 05 [4 1a ] 41 %+13315 10 03 [2163 unit ] }
+case fuel for comparisons that join a branch | writes "s"
+  | measured{ 41 05 21 00 03 40 20 00 41 01 6b 22 00 45 45 0d 00 0b 03 40 20 00 41 03 6a 22 00 41 07 71 0d 00 0b 02 40 20 00 41 28 4d 0d 00 00 0b 41 %+13315 10 03 [2127 unit ] }
+case fuel for comparisons that join a branch, one more | fails generator stopped: all fuel consumed by WebAssembly
+  | measured{ 41 05 21 00 03 40 20 00 41 01 6b 22 00 45 45 0d 00 0b 03 40 20 00 41 03 6a 22 00 41 07 71 0d 00 0b 02 40 20 00 41 28 4d 0d 00 00 0b 41 %+13315 10 03 [2128 unit ] }
+case fuel for saved locals | writes "s"
+  | measured{ 20 00 20 01 41 09 21 00 02 40 41 08 21 00 20 00 41 03 4a 0d 00 41 01 21 01 0b 20 01 6a 6a 21 00 41 %+13315 10 03 [2160 unit ] }
+case fuel for saved locals, one more | fails generator stopped: all fuel consumed by WebAssembly
+  | measured{ 20 00 20 01 41 09 21 00 02 40 41 08 21 00 20 00 41 03 4a 0d 00 41 01 21 01 0b 20 01 6a 6a 21 00 41 %+13315 10 03 [2161 unit ] }
+case fuel for both branches | writes "s"
+  | measured{ 41 03 21 00 03 40 20 00 41 01 71 04 7f 20 01 41 05 6a 05 20 01 41 07 6c 41 01 6a 0b 21 01 20 00 41 01 6b 22 00 0d 00 0b 41 %+13315 10 03 [2146 unit ] }
+case fuel for both branches, one more | fails generator stopped: all fuel consumed by WebAssembly
+  | measured{ 41 03 21 00 03 40 20 00 41 01 71 04 7f 20 01 41 05 6a 05 20 01 41 07 6c 41 01 6a 0b 21 01 20 00 41 01 6b 22 00 0d 00 0b 41 %+13315 10 03 [2147 unit ] }
+case fuel for br_table | writes "s"
+  | measured{ 41 04 21 00 03 40 02 40 02 40 02 40 20 00 0e 03 00 01 02 01 0b 20 01 41 02 6a 21 01 0b 20 01 41 03 73 21 01 0b 20 00 41 01 6b 22 00 0d 00 0b 02 7f 41 09 20 00 0e 02 00 00 00 0b 21 01 41 %+13315 10 03 [2145 unit ] }
+case fuel for br_table, one more | fails generator stopped: all fuel consumed by WebAssembly
+  | measured{ 41 04 21 00 03 40 02 40 02 40 02 40 20 00 0e 03 00 01 02 01 0b 20 01 41 02 6a 21 01 0b 20 01 41 03 73 21 01 0b 20 00 41 01 6b 22 00 0d 00 0b 02 7f 41 09 20 00 0e 02 00 00 00 0b 21 01 41 %+13315 10 03 [2146 unit ] }
+case fuel for constants in registers | writes "s"
+  | measured{ 20 00 41 %+1000000 6a 41 %+2000000 6a 41 %+3000000 73 41 %+4000000 6a 41 %+5000000 6c 41 %+6000000 6a 41 %+7000000 6a 41 %+8000000 6a 41 %+9000000 6a 21 00 41 %+13315 10 03 [2158 unit ] }
+case fuel for constants in registers, one more | fails generator stopped: all fuel consumed by WebAssembly
+  | measured{ 20 00 41 %+1000000 6a 41 %+2000000 6a 41 %+3000000 73 41 %+4000000 6a 41 %+5000000 6c 41 %+6000000 6a 41 %+7000000 6a 41 %+8000000 6a 41 %+9000000 6a 21 00 41 %+13315 10 03 [2159 unit ] }
+case fuel for many locals | writes "s"
+  | measured{ 10 04 41 %+13315 10 03 [1916 unit ] }
+case fuel for many locals, one more | fails generator stopped: all fuel consumed by WebAssembly
+  | measured{ 10 04 41 %+13315 10 03 [1917 unit ] }
+case fuel for tables | writes "s"
+  | measured{ d0 70 41 28 fc 0f 00 1a 41 01 d0 70 41 28 fc 11 00 41 01 41 00 41 1f fc 0e 00 00 41 00 11 00 00 41 %+13315 10 03 [1900 unit ] }
+case fuel for tables, one more | fails generator stopped: all fuel consumed by WebAssembly
+  | measured{ d0 70 41 28 fc 0f 00 1a 41 01 d0 70 41 28 fc 11 00 41 01 41 00 41 1f fc 0e 00 00 41 00 11 00 00 41 %+13315 10 03 [1901 unit ] }
+case fuel for calls of the host | writes "s"
+  | measured{ 41 0b 41 09 41 %+256 41 %+4096 10 00 1a [3 write{ 41 00 41 05 } ] done 41 %+13315 10 03 [2163 unit ] }
+case fuel for calls of the host, one more | fails generator stopped: all fuel consumed by WebAssembly
+  | measured{ 41 0b 41 09 41 %+256 41 %+4096 10 00 1a [3 write{ 41 00 41 05 } ] done 41 %+13315 10 03 [2164 unit ] }
+case fuel for select and constant conditions | writes "s"
+  | measured{ 41 01 04 40 20 00 41 05 6a 21 00 05 20 00 21 01 0b 41 00 04 40 41 05 21 01 05 20 00 20 01 20 00 1b 21 01 0b 20 00 20 01 41 00 1b 21 00 41 05 41 06 20 01 1b 21 00 41 %+13315 10 03 [2165 unit ] }
+case fuel for select and constant conditions, one more | fails generator stopped: all fuel consumed by WebAssembly
+  | measured{ 41 01 04 40 20 00 41 05 6a 21 00 05 20 00 21 01 0b 41 00 04 40 41 05 21 01 05 20 00 20 01 20 00 1b 21 01 0b 20 00 20 01 41 00 1b 21 00 41 05 41 06 20 01 1b 21 00 41 %+13315 10 03 [2166 unit ] }
+
+# Conditional branches over 33,000 instructions. For the last two wasmi stops
+# with a panic or repeats the branch for ever, so they are refused. It also
+# crashes in a tail call to the host.
+let far = [33000 unit ]
+case a distant branch ahead | writes "s" | measured{ 20 01 41 07 49 04 40 far 0b }
+case a distant branch after and | writes "s" | measured{ 20 01 20 00 71 04 40 far 0b }
+case a distant branch back | fails function is too long for a conditional branch | measured{ 41 05 21 00 03 40 far 20 00 41 01 6b 22 00 0d 00 0b }
+case a distant branch after and with a constant | fails function is too long for a conditional branch | measured{ 20 01 41 07 71 04 40 far 0b }
+case a tail call to the host | fails tail call to a host function | magic 01 ( 03 void host 60 00 01 7f ) imports 03 ( 02 00 02 ) memory exports
+  0a ( 02 body{ 10 03 1a } body{ 41 00 41 0b 41 00 41 01 12 01 } ) paths

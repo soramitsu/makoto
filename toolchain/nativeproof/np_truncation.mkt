@@ -1,0 +1,353 @@
+// Division that truncates, by its linear consequences. Each valuation
+// extends by the actual quotient, remainder and product. Only the product of
+// a quotient and its own divisor gets a name.
+use np_goal::Goal;
+use np_goal::PLAIN;
+use np_goal::add_binder;
+use np_goal::fail;
+use np_goal::outer_of;
+use np_map::Table;
+use np_map::append;
+use np_map::get;
+use np_map::set;
+use np_num::Num;
+use np_num::int_value;
+use np_num::is_int;
+use np_num::lit;
+use np_num::magnitude;
+use np_term::F_TDIV;
+use np_term::F_TMOD;
+use np_term::applies;
+use np_term::choice;
+use np_term::is_op;
+use np_term::left;
+use np_term::operands;
+use np_term::right;
+use ob_term::ADD;
+use ob_term::APP;
+use ob_term::BNOT;
+use ob_term::CITE;
+use ob_term::DIV;
+use ob_term::GE;
+use ob_term::GT;
+use ob_term::IMP;
+use ob_term::INFIX;
+use ob_term::INT;
+use ob_term::INT_C;
+use ob_term::ITE;
+use ob_term::LE;
+use ob_term::LT;
+use ob_term::MUL;
+use ob_term::NEG;
+use ob_term::NOT;
+use ob_term::SUB;
+use ob_term::Terms;
+use ob_term::VAR;
+use ob_term::and;
+use ob_term::arg;
+use ob_term::eq;
+use ob_term::imp;
+use ob_term::infix;
+use ob_term::kind;
+use ob_term::le;
+use ob_term::lt;
+use ob_term::mk;
+use ob_term::mk1;
+use ob_term::push;
+use ob_term::var;
+
+const MAX_PAIRS: usize = 16;
+const MAX_VISITS: usize = 32768;
+const MAX_DEPTH: usize = 128;
+
+// A pair holds the dividend, the divisor, the quotient, the remainder, the
+// product, and 1 if the decomposition is in use.
+const PAIR: usize = 6;
+struct Truncation { integers: Table, pairs: Vec<u64>, fresh: Vec<u64>, left: usize, failed: bool }
+
+fn visit(p: &mut Truncation, depth: usize) -> bool {
+    if depth > MAX_DEPTH || p.left == 0 { p.failed = true; return false; }
+    p.left -= 1;
+    true
+}
+
+fn operand(p: &Truncation, a: u64, budget: usize, t: &Terms) -> usize {
+    if budget == 0 { return np_context::DEAD; }
+    let k = kind(&t,a);
+    if k == VAR { return if get(&p.integers,arg(&t,a,0)) != 0 { budget-1 } else { np_context::DEAD }; }
+    if k == INT { return if int_value(&t,a).good { budget-1 } else { np_context::DEAD }; }
+    if k == NEG { return operand(&p,arg(&t,a,0),budget-1,&t); }
+    if k != INFIX || arg(&t,a,0) > MUL { return np_context::DEAD; }
+    if arg(&t,a,0) == MUL && kind(&t,left(&t,a)) != INT && kind(&t,right(&t,a)) != INT { return np_context::DEAD; }
+    let rest = operand(&p,left(&t,a),budget-1,&t);
+    if rest == np_context::DEAD { return rest; }
+    operand(&p,right(&t,a),rest,&t)
+}
+fn small(p: &Truncation, a: u64, t: &Terms) -> bool { operand(&p,a,32,&t) != np_context::DEAD }
+
+// The conditional that rounds the quotient of x by y towards zero:
+// if x >= 0 then x div y else -((-x) div y). It gives x div y, or zero.
+fn quotient_conditional(p: &Truncation, a: u64, t: &Terms) -> u64 {
+    let k = kind(&t,a);
+    if k != ITE && k != CITE { return 0; }
+    if k == CITE { if kind(&t,arg(&t,a,0)) != INT_C { return 0; } }
+    let from = choice(k);
+    let c = arg(&t,a,from);
+    let yes = arg(&t,a,from+1);
+    let no = arg(&t,a,from+2);
+    if !is_op(&t,c,GE) || !is_op(&t,yes,DIV) || kind(&t,no) != NEG { return 0; }
+    let other = arg(&t,no,0);
+    if !is_op(&t,other,DIV) { return 0; }
+    if kind(&t,left(&t,other)) != NEG || !is_int(&t,right(&t,c),0) { return 0; }
+    let x = left(&t,yes);
+    let y = right(&t,yes);
+    if !small(&p,x,&t) || !small(&p,y,&t) { return 0; }
+    if left(&t,c) == x && arg(&t,left(&t,other),0) == x && right(&t,other) == y { yes } else { 0 }
+}
+
+fn fresh(p: &mut Truncation, label: &[u8], t: &mut Terms) -> u64 uses alloc {
+    let b = ob_term::binder(&label,&mut t);
+    set(&mut p.integers,b,1);
+    push(&mut p.fresh,b);
+    var(b,&mut t)
+}
+
+fn constant(a: i128, b: i128, remainder: bool) -> Num {
+    if b == 0 { return np_num::some(if remainder { a } else { 0i128 }); }
+    let q = magnitude(a)/magnitude(b);
+    let r = magnitude(a)%magnitude(b);
+    // The remainder has the sign of the dividend.
+    if remainder { let m = r as% i128; return np_num::some(if a < 0 { 0i128 -% m } else { m }); }
+    let m = q as% i128;
+    if (a < 0) != (b < 0) { return np_num::some(0i128 -% m); }
+    if m < 0 { return np_num::none(); }
+    np_num::some(m)
+}
+
+// The quotient or the remainder of x and y, or zero if they are too large.
+fn observation(p: &mut Truncation, x: u64, y: u64, remainder: bool, t: &mut Terms) -> u64 uses alloc {
+    if !small(&p,x,&t) || !small(&p,y,&t) { return 0; }
+    if kind(&t,x) == INT && kind(&t,y) == INT {
+        let a = int_value(&t,x);
+        let b = int_value(&t,y);
+        let v = constant(a.v,b.v,remainder);
+        if !v.good { p.failed = true; return 0; }
+        return lit(v.v,&mut t);
+    }
+    let mut i = 0usize;
+    while i < p.pairs.len() {
+        if p.pairs[i] == x && p.pairs[i+1] == y { break; }
+        i += PAIR;
+    }
+    if i == p.pairs.len() {
+        if i/PAIR >= MAX_PAIRS { p.failed = true; return 0; }
+        let q = fresh(&mut p,b"tquot",&mut t);
+        let r = fresh(&mut p,b"trem",&mut t);
+        let m = fresh(&mut p,b"tprod",&mut t);
+        push(&mut p.pairs,x);
+        push(&mut p.pairs,y);
+        push(&mut p.pairs,q);
+        push(&mut p.pairs,r);
+        push(&mut p.pairs,m);
+        push(&mut p.pairs,0);
+    }
+    if !remainder { return p.pairs[i+2]; }
+    p.pairs[i+5] = 1;
+    p.pairs[i+3]
+}
+
+// A product or a difference that a pair names, or the term itself.
+fn named(p: &mut Truncation, a: u64, t: &Terms) -> u64 {
+    if !is_op(&t,a,MUL) && !is_op(&t,a,SUB) { return a; }
+    let x = left(&t,a);
+    let y = right(&t,a);
+    let product = is_op(&t,a,MUL);
+    let mut i = 0usize;
+    while i < p.pairs.len() {
+        let divisor = p.pairs[i+1];
+        let q = p.pairs[i+2];
+        if product && ((q == x && divisor == y) || (q == y && divisor == x)) { p.pairs[i+5] = 1; return p.pairs[i+4]; }
+        if !product && p.pairs[i] == x && p.pairs[i+4] == y { p.pairs[i+5] = 1; return p.pairs[i+3]; }
+        i += PAIR;
+    }
+    a
+}
+
+// The first and the last operand that the rules visit.
+fn from_operand(k: u64) -> usize {
+    if k == APP || k == INFIX || k == CITE { return 1; }
+    0
+}
+fn visited(k: u64) -> bool { k == APP || k == INFIX || k == NOT || k == NEG || k == BNOT || k == ITE || k == CITE }
+
+fn rewrite(p: &mut Truncation, a: u64, depth: usize, t: &mut Terms) -> u64 uses alloc {
+    if !visit(&mut p,depth) { return 0; }
+    let whole = quotient_conditional(&p,a,&t);
+    if whole != 0 {
+        let x = left(&t,whole);
+        let y = right(&t,whole);
+        let q = observation(&mut p,x,y,false,&mut t);
+        if q != 0 || p.failed { return q; }
+    }
+    let k = kind(&t,a);
+    if !visited(k) { return a; }
+    let mut xs = operands(&t,a);
+    for i in from_operand(k)..xs.len() {
+        let x = rewrite(&mut p,xs[i],depth+1,&mut t);
+        if x == 0 { return 0; }
+        xs[i] = x;
+    }
+    let b = mk(k,&xs,&mut t);
+    if k == INFIX { return named(&mut p,b,&t); }
+    let f = applies(&t,b,2);
+    if f != F_TDIV && f != F_TMOD { return b; }
+    let v = observation(&mut p,xs[1],xs[2],f == F_TMOD,&mut t);
+    if p.failed { return 0; }
+    if v != 0 { v } else { b }
+}
+
+fn laws(p: &Truncation, i: usize, out: &mut Vec<u64>, t: &mut Terms) uses alloc {
+    let x = p.pairs[i];
+    let y = p.pairs[i+1];
+    let q = p.pairs[i+2];
+    let r = p.pairs[i+3];
+    let m = p.pairs[i+4];
+    let zero = lit(0,&mut t);
+    let mut zero_case: Vec<u64> = vec_new();
+    let no_quotient = eq(q,zero,&mut t);
+    push(&mut zero_case,no_quotient);
+    if p.pairs[i+5] == 1 {
+        let sum = infix(ADD,m,r,&mut t);
+        let whole = eq(x,sum,&mut t);
+        push(&mut out,whole);
+        let no_product = eq(m,zero,&mut t);
+        push(&mut zero_case,no_product);
+        if kind(&t,y) == INT {
+            let product = infix(MUL,q,y,&mut t);
+            let same = eq(m,product,&mut t);
+            push(&mut out,same);
+        }
+        let negative = mk1(NEG,y,&mut t);
+        let a = lt(zero,y,&mut t);
+        let b = lt(negative,r,&mut t);
+        let c = lt(r,y,&mut t);
+        let d = and(b,c,&mut t);
+        let first = imp(a,d,&mut t);
+        push(&mut out,first);
+        let e = lt(y,zero,&mut t);
+        let f = lt(y,r,&mut t);
+        let g = lt(r,negative,&mut t);
+        let h = and(f,g,&mut t);
+        let second = imp(e,h,&mut t);
+        push(&mut out,second);
+        let u = le(zero,x,&mut t);
+        let v = le(zero,r,&mut t);
+        let third = imp(u,v,&mut t);
+        push(&mut out,third);
+        let w = le(x,zero,&mut t);
+        let z = le(r,zero,&mut t);
+        let fourth = imp(w,z,&mut t);
+        push(&mut out,fourth);
+    }
+    let by_zero = eq(y,zero,&mut t);
+    let nothing = ob_term::conj(&zero_case,&mut t);
+    let last = imp(by_zero,nothing,&mut t);
+    push(&mut out,last);
+}
+
+// Whether a premise gives the sign of x. Nothing is read from below a
+// disjunction or from a negated conjunction.
+fn establishes_sign(a: u64, x: u64, nonnegative: bool, t: &Terms) -> bool {
+    let positive = kind(&t,a) != NOT;
+    let test = if positive { a } else { arg(&t,a,0) };
+    if kind(&t,test) != INFIX { return false; }
+    let op = arg(&t,test,0);
+    if op != GE && op != GT && op != LE && op != LT { return false; }
+    let order = (op == GE || op == GT) == positive;
+    let l = left(&t,test);
+    let r = right(&t,test);
+    (l == x && is_int(&t,r,0) && order == nonnegative) || (is_int(&t,l,0) && r == x && order != nonnegative)
+}
+// The pairs whose dividend has a known sign, as bits.
+fn learn(p: &Truncation, a: u64, before: u64, nonnegative: bool, t: &Terms) -> u64 {
+    let mut out = before;
+    let mut bit = 1u64;
+    let mut i = 0usize;
+    while i < p.pairs.len() {
+        if establishes_sign(a,p.pairs[i],nonnegative,&t) { out = out | bit; }
+        bit = bit *% 2;
+        i += PAIR;
+    }
+    out
+}
+
+// Under a sign of x, x div y and (-x) div y are the quotient or its negation.
+fn under_signs(p: &mut Truncation, a: u64, nonneg: u64, nonpos: u64, depth: usize, t: &mut Terms) -> u64 uses alloc {
+    if !visit(&mut p,depth) { return 0; }
+    if is_op(&t,a,DIV) {
+        let n = left(&t,a);
+        let mut bit = 1u64;
+        let mut i = 0usize;
+        while i < p.pairs.len() {
+            if p.pairs[i+1] == right(&t,a) {
+                let x = p.pairs[i];
+                let q = p.pairs[i+2];
+                if x == n && (nonneg & bit) != 0 { return q; }
+                if kind(&t,n) == NEG && (nonpos & bit) != 0 { if arg(&t,n,0) == x { return mk1(NEG,q,&mut t); } }
+            }
+            bit = bit *% 2;
+            i += PAIR;
+        }
+    }
+    let k = kind(&t,a);
+    if !visited(k) { return a; }
+    let mut xs = operands(&t,a);
+    let mut up = nonneg;
+    let mut down = nonpos;
+    for i in from_operand(k)..xs.len() {
+        let x = under_signs(&mut p,xs[i],up,down,depth+1,&mut t);
+        if x == 0 { return 0; }
+        xs[i] = x;
+        // The premise of an implication holds in its conclusion only.
+        if k == INFIX && xs[0] == IMP && i == 1 {
+            up = learn(&p,x,up,true,&t);
+            down = learn(&p,x,down,false,&t);
+        }
+    }
+    mk(k,&xs,&mut t)
+}
+
+fn limit(g: &mut Goal, t: &mut Terms) -> bool uses alloc { fail(&mut g,b"native proof limit: truncating division",&mut t) }
+
+pub fn normalize(g: &mut Goal, t: &mut Terms) -> bool uses alloc {
+    let integers = outer_of(&g,&t,INT_C);
+    let mut p = Truncation { integers: integers, pairs: vec_new(), fresh: vec_new(), left: MAX_VISITS, failed: false };
+    for i in 0usize..g.hyps.len() {
+        let x = rewrite(&mut p,g.hyps[i],0,&mut t);
+        if x == 0 { return limit(&mut g,&mut t); }
+        g.hyps[i] = x;
+    }
+    let x = rewrite(&mut p,g.claim,0,&mut t);
+    if x == 0 { return limit(&mut g,&mut t); }
+    g.claim = x;
+    if p.pairs.len() == 0 { return true; }
+    let mut nonneg = 0u64;
+    let mut nonpos = 0u64;
+    for i in 0usize..g.hyps.len() {
+        nonneg = learn(&p,g.hyps[i],nonneg,true,&t);
+        nonpos = learn(&p,g.hyps[i],nonpos,false,&t);
+    }
+    for i in 0usize..g.hyps.len() {
+        let y = under_signs(&mut p,g.hyps[i],nonneg,nonpos,0,&mut t);
+        if y == 0 { return limit(&mut g,&mut t); }
+        g.hyps[i] = y;
+    }
+    let z = under_signs(&mut p,g.claim,nonneg,nonpos,0,&mut t);
+    if z == 0 { return limit(&mut g,&mut t); }
+    g.claim = z;
+    let mut j = 0usize;
+    while j < p.pairs.len() { laws(&p,j,&mut g.hyps,&mut t); j += PAIR; }
+    let of = ob_term::leaf(INT_C,&mut t);
+    for i in 0usize..p.fresh.len() { add_binder(&mut g,p.fresh[i],of,PLAIN); }
+    true
+}

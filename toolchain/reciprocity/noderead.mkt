@@ -1,0 +1,163 @@
+// Read both tag dictionaries. parseread.mkt reflects parser operands
+// and rows.mkt reflects compact lookup and storage. Compose the
+// physical node arguments with the four writes in joint.mkt::emit.
+mod prooflex;
+use prooflex::Scan;
+use prooflex::matches;
+use prooflex::same;
+use prooflex::token;
+use prooflex::skip;
+
+struct Plan {
+    joint: bool, pi: usize, lam: usize, app: usize, local: usize,
+    fields: [usize;4],
+}
+fn locate(s: &[u8], name: &[u8]) -> Option<usize> {
+    let mut p = Scan { at: 0 };
+    let mut depth = 0usize;
+    let mut found = 0usize;
+    while p.at < s.len() {
+        skip(&s,&mut p);
+        if p.at == s.len() { break; }
+        if depth == 0 && matches(&s,&mut p,b"fn") {
+            let i = token(&s,&mut p)?;
+            if same(&s[i..p.at],&name) {
+                if found != 0 { return None; }
+                found = p.at;
+            }
+        } else {
+            let i = token(&s,&mut p)?;
+            if s[i] == 123 { depth += 1; }
+            if s[i] == 125 {
+                if depth == 0 { return None; }
+                depth -= 1;
+            }
+        }
+    }
+    if depth != 0 || found == 0 { return None; }
+    Some(found)
+}
+fn number(s: &[u8], p: &mut Scan) -> Option<usize> {
+    let i = token(&s,&mut p)?;
+    if p.at-i > 2 || s[i] == 48 { return None; }
+    let mut n = 0usize;
+    for j in i..p.at {
+        if s[j] < 48 || s[j] > 57 { return None; }
+        n = n*10 + ((s[j]-48) as usize);
+    }
+    if n > 20 || !matches(&s,&mut p,b";") { return None; }
+    Some(n)
+}
+fn field(s: &[u8], p: &mut Scan, call: bool) -> Option<usize> {
+    if call && matches(&s,&mut p,b"k") { return Some(0usize); }
+    if !call && matches(&s,&mut p,b"tag") { return Some(0usize); }
+    if matches(&s,&mut p,b"x") { return Some(1usize); }
+    if matches(&s,&mut p,b"y") { return Some(2usize); }
+    if !call && matches(&s,&mut p,b"z") { return Some(3usize); }
+    if matches(&s,&mut p,b"0") { return Some(4usize); }
+    None
+}
+fn graph(s: &[u8], c: &mut Plan) -> Option<()> {
+    let pos = locate(&s,b"node")?; let mut p = Scan { at: pos };
+    if !matches(&s,&mut p,b"(g:&mut Graph,k:usize,x:usize,y:usize)->Option<usize> uses alloc {emit(&mut g") { return None; }
+    let mut args = [4usize;5];
+    for i in 0usize..4 {
+        if !matches(&s,&mut p,b",") { return None; }
+        let a = field(&s,&mut p,true)?;
+        args[i] = a;
+    }
+    if !matches(&s,&mut p,b")}") { return None; }
+    p.at = locate(&s,b"emit")?;
+    if !matches(&s,&mut p,b"(g:&mut Graph,tag:usize,x:usize,y:usize,z:usize)->Option<usize> uses alloc {")
+        || !matches(&s,&mut p,b"let at=graph::terms(&g);if at>=40000000|| !vec_try_reserve(&mut g.terms,4){return None;}") { return None; }
+    for i in 0usize..4 {
+        if !matches(&s,&mut p,b"vec_push(&mut g.terms,") { return None; }
+        let f = field(&s,&mut p,false)?;
+        c.fields[i] = args[f];
+        if !matches(&s,&mut p,b");") { return None; }
+    }
+    if !matches(&s,&mut p,b"Some(at)}") { return None; }
+    Some(())
+}
+fn load(s: &[u8], c: &mut Plan) -> Option<()> {
+    let mut p = Scan { at: 0 };
+    let joint = matches(&s,&mut p,b"use graph::Graph;use universe::Levels;");
+    if joint {
+        if !matches(&s,&mut p,b"const SORT:usize=1;const VAR:usize=2;const CST:usize=3;") { return None; }
+    } else if !matches(&s,&mut p,b"const SORT:usize=1;const BOUND:usize=2;const LOCAL:usize=3;")
+        || !matches(&s,&mut p,b"const NAT:usize=4;const LIT:usize=5;const SUCC:usize=6;const REC:usize=7;") { return None; }
+    if !matches(&s,&mut p,b"const PI:usize=") { return None; }
+    let pi = number(&s,&mut p)?;
+    if !matches(&s,&mut p,b"const LAM:usize=") { return None; }
+    let lam = number(&s,&mut p)?;
+    if !matches(&s,&mut p,b"const APP:usize=") { return None; }
+    let app = number(&s,&mut p)?;
+    if joint && !matches(&s,&mut p,b"const NUM:usize=9;") { return None; }
+    if !matches(&s,&mut p,b"const LET:usize=") { return None; }
+    let local = number(&s,&mut p)?;
+    c.joint = joint; c.pi = pi; c.lam = lam; c.app = app; c.local = local;
+    if joint { graph(&s,&mut c)?; }
+    else {
+        p.at = locate(&s,b"node")?;
+        if !matches(&s,&mut p,b"(a:&mut Arena,k:usize,x:usize,y:usize)->Option<usize> uses alloc {") { return None; }
+    }
+    Some(())
+}
+fn emit_case(n: usize) uses io {
+    print_str("      (-> (call ");
+    for j in 0usize..n { print_str("(BiS "); }
+    print_str("BiZ");
+    for j in 0usize..n { print_str(")"); }
+    print_str(" x y s z t) (P ");
+}
+fn emit(c: &Plan) uses io {
+    if c.joint {
+        print_str("(def PnGraphRow (-> MsWord MsWord MsWord RwRow)\n");
+        print_str("  (fn k MsWord x MsWord y MsWord f RwSlot (f");
+        for i in 0usize..4 {
+            let a = c.fields[i];
+            if a == 0 { print_str(" k"); }
+            else if a == 1 { print_str(" x"); }
+            else if a == 2 { print_str(" y"); }
+            else { print_str(" McZero"); }
+        }
+        print_str(" McZero McZero McZero McZero McZero McZero McZero)))\n");
+        print_str("(def PnGraphCall (-> PaNode PaNode)\n");
+    } else { print_str("(def PnArenaCall (-> PaNode PaNode)\n"); }
+    print_str("  (fn call PaNode k BiI x MsWord y MsWord s MsState z MsWord t MsState\n");
+    print_str("    (Pi P (-> BiI Prop) (->\n");
+    emit_case(c.pi); print_str("BpPi))\n");
+    emit_case(c.lam); print_str("BpLam))\n");
+    emit_case(c.local); print_str("BpLet))\n");
+    emit_case(c.app); print_str("PaApp))\n");
+    print_str("      (P k)))))\n");
+}
+fn main() -> u8 uses io, alloc {
+    let mut s: Vec<u8> = vec_new();
+    while true {
+        match read_byte() {
+            None => { break; },
+            Some(c) => {
+                if s.len() == 1048576 || !vec_try_reserve(&mut s,1) { return 1; }
+                vec_push(&mut s,c);
+            },
+        }
+    }
+    let mut c = Plan { joint: false, pi: 0, lam: 0, app: 0, local: 0, fields: [0usize;4] };
+    if load(&s,&mut c) == None { return 1; }
+    emit(&c);
+    0
+}
+
+#[test]
+fn fields_and_constants() {
+    let mut p = Scan { at: 0 };
+    let s = b"17; x y z k bad";
+    assert number(&s,&mut p) == Some(17usize);
+    assert field(&s,&mut p,true) == Some(1usize);
+    assert field(&s,&mut p,true) == Some(2usize);
+    assert field(&s,&mut p,false) == Some(3usize);
+    assert field(&s,&mut p,true) == Some(0usize);
+    assert field(&s,&mut p,false) == None;
+    assert locate(b"fn node(){} fn node(){}",b"node") == None;
+}

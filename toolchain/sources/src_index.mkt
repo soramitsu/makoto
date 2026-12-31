@@ -461,3 +461,47 @@ pub fn put_change(out: &mut Vec<u8>, d: &Doc, change: usize) uses alloc {
     let now = find(&d,change,b"new");
     if cert_value::kind(&d,now) == cert_value::NULL { put(&mut out,b"absent"); } else { put_release(&mut out,&d,now); }
 }
+
+// What an index says now against the releases that a lock selected, as
+// [{package, version, unknown, yanked, advisory}].
+pub fn findings(d: &Doc, index: usize, l: &Doc, lock: usize, out: &mut Doc) -> usize uses alloc {
+    let list = cert_value::array(&mut out);
+    let all = cert_value::members(&l,find(&l,find(&l,lock,b"registry"),b"versions"));
+    let pins = find(&l,lock,b"packages");
+    let mut i = 0usize;
+    while i < all.len() decreases all.len()-i {
+        let name = key(&l,all[i]);
+        let version = text(&l,all[i]);
+        i += 1;
+        let mut r = record(&d,index,&name,&version);
+        let pin = find(&l,pins,&name);
+        if r != NONE && (pin == NONE || !same_pin(&d,find(&d,r,b"pin"),&l,pin)) { r = NONE; }
+        let mut advisory = NONE;
+        if r != NONE { advisory = find(&d,r,b"advisory"); }
+        if r != NONE && !yanked(&d,r) && advisory == NONE { continue; }
+        let row = cert_value::table(&mut out);
+        cert_value::push(&mut out,list,row);
+        cert_value::put_text(&mut out,row,b"package",&name);
+        cert_value::put_text(&mut out,row,b"version",&version);
+        cert_value::put_flag(&mut out,row,b"unknown",r == NONE);
+        cert_value::put_flag(&mut out,row,b"yanked",r != NONE && yanked(&d,r));
+        let mut words = NONE;
+        if advisory == NONE { words = cert_value::null(&mut out); } else { words = cert_value::graft(&mut out,&d,advisory); }
+        cert_value::member(&mut out,row,b"advisory",words);
+    }
+    list
+}
+
+pub fn put_finding(out: &mut Vec<u8>, d: &Doc, f: usize) uses alloc {
+    let name = text(&d,find(&d,f,b"package"));
+    let version = text(&d,find(&d,f,b"version"));
+    let head = fill(b"{}@{}",&name,&version,b"");
+    put(&mut out,&head);
+    if cert_value::is_true(&d,find(&d,f,b"unknown")) { put(&mut out,b" unknown to this registry"); }
+    if cert_value::is_true(&d,find(&d,f,b"yanked")) { put(&mut out,b" yanked"); }
+    let advisory = find(&d,f,b"advisory");
+    if advisory == NONE || cert_value::kind(&d,advisory) != cert_value::STRING { return; }
+    let words = text(&d,advisory);
+    put(&mut out,b" advisory: ");
+    src_object::quoted(&mut out,&words);
+}

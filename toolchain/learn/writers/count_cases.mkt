@@ -170,11 +170,13 @@ pub fn run() -> Option<()> uses alloc, io {
     emit_graph(&g)?;
     emit_tree(&t)?;
     let fast = direct::graph(b"from_graph",&g,b"",false,false,true,true)?;
+    let reference = direct::graph(b"from_graph_reference",&g,b"",false,false,true,false)?;
     let slow = direct::graph(b"from_graph_slow",&g,b"teacher",false,false,false,false)?;
     let forest = direct::postorder_tree(b"from_nodes",&t,false,true)?;
     print_str("fn teacher(v0: &[u8], src: &[u32], dst: &[u32]) -> Vec<u8> uses alloc {\n");
     print_str("let mut out: Vec<u8> = vec_new();\nif !vec_try_reserve(&mut out,1) { return vec_new(); }\nvec_push(&mut out,211u8);\nout\n}\n");
     print_bytes(&fast);
+    print_bytes(&reference);
     print_bytes(&slow);
     print_bytes(&forest);
     columns(&mut g)?;
@@ -275,29 +277,29 @@ fn refused(model: &[u64]) -> bool uses alloc {
     match src { Some(_) => false, None => true, }
 }
 
-fn shortcut(model: &[u64], teacher: &[u8], optimize: bool) -> bool uses alloc {
-    let src = direct::graph(b"sample",&model,&teacher,false,false,true,optimize);
-    match src { Some(code) => std::bytes::occurrences(&code,b"let mut x0 = ") == 0, None => false, }
+fn shortcut(model: &[u64], teacher: &[u8], optimize: bool) -> Option<bool> uses alloc {
+    let code = direct::graph(b"sample",&model,&teacher,false,false,true,optimize)?;
+    Some(std::bytes::occurrences(&code,b"let mut x0 = ") == 0)
 }
 
 fn eligibility() -> Option<()> uses alloc {
     let mut g = graph()?;
     let start = g.len()-decoder::WORDS;
-    assert shortcut(&g,b"",true) && shortcut(&g,b"teacher",false);
-    assert !shortcut(&g,b"",false) && !shortcut(&g,b"teacher()",true);
-    assert !shortcut(&g,b"sample",true) && !shortcut(&g,b"sample_count",true);
+    assert shortcut(&g,b"",true) == Some(true) && shortcut(&g,b"teacher",false) == Some(true);
+    assert shortcut(&g,b"",false) == Some(false) && shortcut(&g,b"teacher()",true) == None;
+    assert shortcut(&g,b"sample",true) == None && shortcut(&g,b"sample_count",true) == None;
     g[start+16] = 256;
-    assert !shortcut(&g,b"",true);
+    assert shortcut(&g,b"",true) == Some(false);
     g[start+16] = 255;
     g[start+129] = 256;
-    assert !shortcut(&g,b"",true);
+    assert shortcut(&g,b"",true) == Some(false);
     g[start+129] = 255;
     g[start+29] = 256;
-    assert !shortcut(&g,b"",true);
+    assert shortcut(&g,b"",true) == Some(false);
     g[start+29] = 254;
-    assert shortcut(&g,b"",true);
+    assert shortcut(&g,b"",true) == Some(true);
     g[0] = count::HORIZON;
-    assert !shortcut(&g,b"",true);
+    assert shortcut(&g,b"",true) == None;
     Some(())
 }
 

@@ -79,10 +79,194 @@ fn options() -> Options uses alloc,env,io {
     o
 }
 
-fn dispatch(r: &mut Reporter, root: &[u8], command: &[u8], args: &cert_text::List) -> i32 uses alloc,env,fs,io,time {
-    if is(&command,b"fetch") || is(&command,b"bundle") || is(&command,b"registry") {
-        return cmd_sources::run(&mut r,&root,&command,&args);
+fn usage(message: &[u8]) -> i32 uses alloc,io { cmd_help::usage(&message); 2 }
+
+fn why(r: &mut Reporter, root: &[u8], f: &cmd_flags::Flags) -> i32 uses alloc,env,fs,io,time {
+    let count = cert_text::entries(&f.rest);
+    if count == 2 && cert_text::compare_entry(&f.rest,0,b"--rebuild") == 0 {
+        let step = cert_text::entry(&f.rest,1);
+        if step.len() == 0 || step[0] != 45 { return cmd_history::why(&mut r,&root,&step); }
     }
+    let mut name: Vec<u8> = vec_new();
+    let mut whole = false;
+    let mut i = 0usize;
+    while i < count && count <= 2 decreases count-i {
+        let words = cert_text::entry(&f.rest,i);
+        if is(&words,b"--all-paths") && !whole { whole = true; }
+        else if words.len() > 0 && words[0] != 45 && name.len() == 0 { put(&mut name,&words); }
+        i += 1;
+    }
+    let words_used = if whole { 2usize } else { 1usize };
+    if name.len() == 0 || count != words_used { return usage(b"`kamotsu why` takes <package> [--all-paths] or --rebuild <step>"); }
+    let mut t = cmd_graph::loaded();
+    let mut list = diag::diagnostics();
+    let mut files = diag::sources();
+    let good = cmd_graph::load(&root,&f.d,f.ask,&mut t,&mut list,&mut files);
+    if !good { cmd_report::diagnostics(&mut r,&list,&files); return cmd_graph::status_of(&list); }
+    cmd_why::run(&mut r,&t,&name,whole)
+}
+
+// The options of `plan` and `build`.
+struct Build { plan: cmd_plan::Options, workspace: bool, members: cert_text::List, remarks: bool, problem: Vec<u8> }
+
+fn build_options(command: &[u8], args: &cert_text::List) -> Build uses alloc {
+    let members = cert_text::list();
+    let plan = cmd_plan::Options { release: false, locked: false, asked: cmd_inputs::ANY };
+    let mut b = Build { plan: plan, workspace: false, members: members, remarks: false, problem: vec_new() };
+    let count = cert_text::entries(&args);
+    let mut i = 0usize;
+    while i < count && b.problem.len() == 0 decreases count-i {
+        let arg = cert_text::entry(&args,i);
+        i += 1;
+        if is(&arg,b"--release") { b.plan.release = true; }
+        else if is(&arg,b"--locked") { b.plan.locked = true; }
+        else if is(&arg,b"--workspace") { b.workspace = true; }
+        else if is(&arg,b"--explain-performance") && is(&command,b"build") && !b.remarks { b.remarks = true; }
+        else if is(&arg,b"--member") {
+            let mut name: Vec<u8> = vec_new();
+            if i < count { let words = cert_text::entry(&args,i); put(&mut name,&words); }
+            i += 1;
+            if name.len() == 0 || name[0] == 45 { put(&mut b.problem,b"--member takes a declared workspace member path"); }
+            cert_text::push(&mut b.members,&name);
+        }
+        else if is(&arg,b"--native-proofs") || is(&arg,b"--lean-proofs") {
+            if b.plan.asked != cmd_inputs::ANY { put(&mut b.problem,b"select a single proof profile"); }
+            b.plan.asked = cmd_inputs::LINEAR;
+            if is(&arg,b"--lean-proofs") { b.plan.asked = cmd_inputs::LEAN; }
+        }
+        else { let words = cert_text::fill(b"unexpected `{}` for `kamotsu {}`",&arg,&command,b""); put(&mut b.problem,&words); }
+    }
+    if b.problem.len() > 0 { return b; }
+    if !b.plan.release && (b.plan.locked || b.plan.asked != cmd_inputs::ANY) { put(&mut b.problem,b"proof profiles and --locked require --release"); }
+    else if !b.workspace && cert_text::entries(&b.members) > 0 { put(&mut b.problem,b"--member requires --workspace"); }
+    b
+}
+
+fn plan(r: &mut Reporter, root: &[u8], command: &[u8], f: &cmd_flags::Flags) -> i32 uses alloc,env,fs,io,time {
+    let b = build_options(&command,&f.rest);
+    if b.problem.len() > 0 { return usage(&b.problem); }
+    let mut problem: Vec<u8> = vec_new();
+    let carried = rc_archive::load(&mut problem);
+    if problem.len() > 0 { cmd_report::refuse(&mut r,b"K0002",&problem); return 1; }
+    if !b.workspace { return cmd_plan::run(&mut r,&root,&f,&b.plan,&carried); }
+    let mut d = cert_value::new();
+    let list = cmd_workspace::select(&root,&b.members,&mut d,&mut problem);
+    if list == cert_value::NONE { cmd_report::refuse(&mut r,b"K0003",&problem); return 1; }
+    // The members run in the order of the file. One that fails does not stop
+    // the others, and the first failure is the status of all. No member
+    // inherits replacements or an approved plan, which name one root.
+    let own = cmd_flags::flags();
+    let mut status = 0i32;
+    let mut c = cert_value::first(&d,list);
+    while c != cert_value::NONE {
+        let dir = cert_value::text(&d,cert_value::find(&d,c,b"directory"));
+        cmd_workspace::show(&r,&d,c,-1);
+        let one = cmd_plan::run(&mut r,&dir,&own,&b.plan,&carried);
+        cmd_workspace::show(&r,&d,c,one as i64);
+        if status == 0 { status = one; }
+        c = cert_value::next(&d,c);
+    }
+    status
+}
+
+// Refuse a 0.2 package that asks for a 0.1 proof profile before any step
+// writes something. Every other fault of its manifest is left to the
+// command.
+fn old_profile(r: &mut Reporter, root: &[u8]) -> bool uses alloc,env,fs,io {
+    let path = src_object::below(&root,b"Kamotsu.toml");
+    let text = match std::fs::read(&path,16777216) { Ok(data) => data, Err(_) => { return false; }, };
+    let wrong = cert_json::utf8_problem(&text);
+    if wrong.len() > 0 || !cert_manifest::is_02(&text) { return false; }
+    let mut files = diag::sources();
+    let file = diag::add_source(&mut files,b"Kamotsu.toml",&text);
+    let mut all = diag::diagnostics();
+    let mut d = cert_value::new();
+    let _made = cert_manifest::read(&text,file,&mut all,&mut d);
+    let mut found = diag::diagnostics();
+    for i in 0usize..diag::count(&all) { if diag::has_code(&all,i,b"O0920") { diag::copy_record(&mut found,&all,i); } }
+    if diag::count(&found) == 0 { return false; }
+    cmd_report::diagnostics(&mut r,&found,&files);
+    true
+}
+
+// A code of the package tool is explained without loading a package.
+fn explain(r: &mut Reporter, args: &cert_text::List) -> i32 uses alloc,io {
+    if cert_text::entries(&args) != 1 { return usage(b"`kamotsu explain` takes one obligation id"); }
+    let id = cert_text::entry(&args,0);
+    let words = cmd_codes::code(&id);
+    if words.len() == 0 {
+        let message = cert_text::fill(b"`{}` has no explanation here, and obligations are not explained by this tool yet",&id,b"",b"");
+        cmd_report::refuse(&mut r,b"K0602",&message);
+        return 1;
+    }
+    cmd_report::text(&r,&words);
+    if r.json {
+        let mut d = cert_value::new();
+        let t = cert_value::table(&mut d);
+        cert_value::put_text(&mut d,t,b"id",&id);
+        cert_value::put_text(&mut d,t,b"explanation",&words);
+        cmd_report::record(&r,b"explain",&mut d,t);
+    }
+    0
+}
+
+// Say what is wrong with the arguments of a command that takes `allowed` and
+// nothing else. Empty when nothing is.
+fn only(command: &[u8], args: &cert_text::List, allowed: &[u8]) -> Vec<u8> uses alloc {
+    let count = cert_text::entries(&args);
+    let mut other = false;
+    let mut i = 0usize;
+    while i < count decreases count-i {
+        let arg = cert_text::entry(&args,i);
+        if !is(&arg,&allowed) {
+            if arg.len() > 1 && arg[0] == 45 && arg[1] == 45 { return cert_text::fill(b"unknown option `{}` for `kamotsu {}`",&arg,&command,b""); }
+            other = true;
+        }
+        i += 1;
+    }
+    if other { return cert_text::fill(b"`kamotsu {}` takes only {}",&command,&allowed,b""); }
+    vec_new()
+}
+
+fn dispatch(r: &mut Reporter, root: &[u8], command: &[u8], args: &cert_text::List) -> i32 uses alloc,env,fs,io,time {
+    let mut f = cmd_flags::flags();
+    let message = cmd_flags::separate(&mut f,&command,&args);
+    if message.len() > 0 { return usage(&message); }
+    let refusal = cmd_flags::publishes(&f,&command);
+    if refusal.len() > 0 { eprint_bytes(&refusal); return 2; }
+    let conflict = cmd_flags::check(&f,&command);
+    if conflict.len() > 0 { return usage(&conflict); }
+    if is(&command,b"fetch") || is(&command,b"bundle") || is(&command,b"registry") {
+        return cmd_sources::run(&mut r,&root,&command,&f.rest);
+    }
+    if is(&command,b"update") { return cmd_update::run(&mut r,&root,&f.rest); }
+    if is(&command,b"new") {
+        if cert_text::entries(&f.rest) != 1 { return usage(b"`kamotsu new` takes exactly one package name"); }
+        let name = cert_text::entry(&f.rest,0);
+        return cmd_new::run(&mut r,&root,&name);
+    }
+    if is(&command,b"fmt") {
+        let wrong = only(&command,&f.rest,b"--check");
+        if wrong.len() > 0 { return usage(&wrong); }
+        return cmd_fmt::run(&mut r,&root,cert_text::entries(&f.rest) > 0);
+    }
+    if is(&command,b"generate") {
+        let count = cert_text::entries(&f.rest);
+        let mut mode = if count == 0 { cmd_generate::WRITE } else { 9usize };
+        if count == 1 {
+            let arg = cert_text::entry(&f.rest,0);
+            if is(&arg,b"--check") { mode = cmd_generate::CHECK; }
+            if is(&arg,b"--inputs-digest") { mode = cmd_generate::DIGEST; }
+        }
+        if mode == 9 { return usage(b"generate accepts --check or --inputs-digest"); }
+        return cmd_generate::run(&mut r,&root,mode);
+    }
+    if is(&command,b"explain") { return explain(&mut r,&f.rest); }
+    if is(&command,b"plan") {
+        if old_profile(&mut r,&root) { return 1; }
+        return plan(&mut r,&root,&command,&f);
+    }
+    if is(&command,b"why") { return why(&mut r,&root,&f); }
     let words = cert_text::fill(b"unknown command `{}`",&command,b"",b"");
     cmd_help::usage(&words);
     2

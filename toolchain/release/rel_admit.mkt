@@ -1,0 +1,131 @@
+// Which goals a release or an independent verification may count as proved
+// (kotowari/04-verification.md section 1.2): each has accepted evidence, uses
+// no assumption and only admitted axioms, and the assumption ledger is empty.
+//
+// Interface
+//   ledger(g, goals, list) -> bool     whether it is empty. A report for each
+//                                      assumption otherwise
+//   admit(g, goals, r, outcomes, list) -> Open
+//                                      how many goals are not proved, with a
+//                                      report for each
+//   status(open)                       the exit status of a failed command:
+//                                      3 when nothing but the time or memory
+//                                      of this machine was missing, else 1
+//
+// g, goals, r and outcomes are the inputs that rel_assemble defines, after
+// its checks of their shape.
+
+use cert_text::fill;
+use cert_text::word;
+use cert_value::Doc;
+use cert_value::NONE;
+use cert_value::find;
+use cert_value::first;
+use cert_value::next;
+use cert_value::text;
+use diag::Diagnostics;
+
+#[derive(Copy)]
+pub struct Open { pub count: usize, pub inconclusive: usize }
+
+pub fn ledger(g: &Doc, goals: usize, list: &mut Diagnostics) -> bool uses alloc {
+    let mut n = first(&g,find(&g,goals,b"ledger"));
+    let clean = n == NONE;
+    while n != NONE {
+        let kind = text(&g,find(&g,n,b"kind"));
+        let id = text(&g,find(&g,n,b"id"));
+        let statement = text(&g,find(&g,n,b"statement"));
+        let words = fill(b"assumption ledger: {} `{}`: {}",&kind,&id,&statement);
+        let place = rel_assemble::place_of(&g,n);
+        diag::error(&mut list,b"K0203",place,&words);
+        n = next(&g,n);
+    }
+    clean
+}
+
+fn joined(d: &Doc, list: usize) -> Vec<u8> uses alloc {
+    let mut out: Vec<u8> = vec_new();
+    let mut n = first(&d,list);
+    while n != NONE {
+        if out.len() > 0 { cert_text::put(&mut out,b", "); }
+        let one = text(&d,n);
+        cert_text::put(&mut out,&one);
+        n = next(&d,n);
+    }
+    out
+}
+
+fn report_open(g: &Doc, goal: usize, r: &Doc, outcome: usize, list: &mut Diagnostics) uses alloc {
+    let id = text(&g,find(&g,goal,b"id"));
+    let class = word(&cert_names::CLASSES,cert_names::id_class(&id));
+    let place = rel_assemble::place_of(&g,goal);
+    if rel_assemble::accepted(&r,outcome) {
+        let words = fill(b"obligation `{}` ({}) is assumed: it is conditional on the assumption ledger",&id,&class,b"");
+        diag::error(&mut list,b"K0202",place,&words);
+        let ids = joined(&g,find(&g,goal,b"depends_on"));
+        let note = fill(b"conditional on: {}",&ids,b"",b"");
+        diag::note(&mut list,&note);
+        return;
+    }
+    let states = text(&g,find(&g,goal,b"description"));
+    let words = fill(b"open obligation `{}` ({}): {}",&id,&class,&states);
+    diag::error(&mut list,b"K0201",place,&words);
+    if cert_value::kind(&r,outcome) != cert_value::TABLE {
+        diag::note(&mut list,b"reason: no_evidence \xe2\x80\x94 not attempted");
+        return;
+    }
+    let reason = text(&r,find(&r,outcome,b"reason"));
+    let message = text(&r,find(&r,outcome,b"message"));
+    let code = text(&r,find(&r,outcome,b"code"));
+    let why = fill(b"reason: {} \xe2\x80\x94 {} [{}]",&reason,&message,&code);
+    diag::note(&mut list,&why);
+    if rel_assemble::inconclusive(&r,outcome) {
+        diag::note(&mut list,b"inconclusive: the attempt did not finish on this host; that says nothing about the goal and is not recorded as a failed proof. Try again, e.g. with fewer parallel producers (KAMOTSU_JOBS) or on a less loaded host");
+    }
+    if diag::is_generated(place) {
+        let item = fill(b"in `{}`",&id[0..cert_names::id_item(&id)],b"",b"");
+        diag::note(&mut list,&item);
+    }
+}
+
+fn other_axioms(g: &Doc, goal: usize, r: &Doc, outcome: usize, list: &mut Diagnostics) -> bool uses alloc {
+    let mut extra: Vec<u8> = vec_new();
+    let mut n = first(&r,find(&r,outcome,b"axioms"));
+    while n != NONE {
+        let name = text(&r,n);
+        match cert_text::word_index(&cert_verdict::ADMITTED_AXIOMS,&name) {
+            Some(_) => {},
+            None => {
+                if extra.len() > 0 { cert_text::put(&mut extra,b", "); }
+                cert_text::put(&mut extra,&name);
+            },
+        }
+        n = next(&r,n);
+    }
+    if extra.len() == 0 { return false; }
+    let id = text(&g,find(&g,goal,b"id"));
+    let words = fill(b"proof of `{}` uses unadmitted axioms: {}",&id,&extra,b"");
+    let place = rel_assemble::place_of(&g,goal);
+    diag::error(&mut list,b"K0201",place,&words);
+    true
+}
+
+pub fn admit(g: &Doc, goals: usize, r: &Doc, outcomes: usize, list: &mut Diagnostics) -> Open uses alloc {
+    let mut count = 0usize;
+    let mut left = 0usize;
+    let mut goal = first(&g,find(&g,goals,b"obligations"));
+    let mut n = first(&r,outcomes);
+    while goal != NONE && n != NONE {
+        let free = cert_value::size(&g,find(&g,goal,b"depends_on")) == 0;
+        if !rel_assemble::accepted(&r,n) || !free {
+            count += 1;
+            if rel_assemble::inconclusive(&r,n) { left += 1; }
+            report_open(&g,goal,&r,n,&mut list);
+        } else if other_axioms(&g,goal,&r,n,&mut list) { count += 1; }
+        goal = next(&g,goal);
+        n = next(&r,n);
+    }
+    Open { count: count, inconclusive: left }
+}
+
+pub fn status(open: Open) -> i32 { if open.count != 0 && open.inconclusive == open.count { 3 } else { 1 } }

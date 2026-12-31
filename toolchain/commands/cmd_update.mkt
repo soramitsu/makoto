@@ -1,0 +1,896 @@
+// kamotsu update: move named packages of a source lock to other releases,
+// after a review. `--preview` prints a proposal with its digest, and
+// `--apply DIGEST` installs exactly that proposal.
+//
+// Only the named packages may move, and in an editable root also every pin
+// that a changed manifest no longer admits. All others keep their pins.
+//
+// A row says what a replayed certificate establishes for a changed package.
+// Certificates cannot be replayed here yet, so every row is `unchecked`, and
+// a root that requires certified compatibility refuses to apply the update.
+use cert_text::byte;
+use cert_text::fill;
+use cert_text::put;
+use cert_value::Doc;
+use cert_value::NONE;
+use cert_value::find;
+use cert_value::first;
+use cert_value::key;
+use cert_value::next;
+use cert_value::text;
+use cmd_report::Reporter;
+use cmd_review::Sides;
+use cmd_sources::Request;
+use diag::Diagnostics;
+use diag::Sources;
+use src_graph::Graph;
+use std::byte_index::compare;
+
+const TAG: [u8; 23] = b"makoto.source-update.v3";
+const CERTIFICATES: [u8; 24] = b"target/kamotsu/compat/v1";
+const SOURCE: [u8; 5] = b"K0003";
+const NOT_CERTIFIED: [u8; 5] = b"K0012";
+const MOST_ENTRIES: usize = 4096;
+const MOST_CERTIFICATES: usize = 16;
+
+// Why an update stopped: a reason, or diagnostics with their places.
+struct Stop { problem: Vec<u8>, list: Diagnostics, files: Sources }
+
+fn member(d: &Doc, n: usize, name: &[u8]) -> Vec<u8> uses alloc {
+    let m = find(&d,n,&name);
+    if m == NONE { return cert_text::copy(b""); }
+    text(&d,m)
+}
+
+fn is(words: &[u8], other: &[u8]) -> bool { compare(&words,&other) == 0 }
+
+fn say(problem: &mut Vec<u8>, template: &[u8], a: &[u8], b: &[u8], c: &[u8]) uses alloc {
+    if problem.len() != 0 { return; }
+    let words = fill(&template,&a,&b,&c);
+    put(&mut problem,&words);
+}
+
+// The path of a package's manifest from the directory of the editable root,
+// so that a proposal does not depend on where the project is.
+fn manifest_path(base: &[u8], dir: &[u8]) -> Vec<u8> uses alloc {
+    let mut i = 0usize;
+    let mut common = 0usize;
+    while i < base.len() && i < dir.len() && base[i] == dir[i] decreases base.len()-i {
+        if base[i] == 47 { common = i; }
+        i += 1;
+    }
+    if (i == base.len() || base[i] == 47) && (i == dir.len() || dir[i] == 47) { common = i; }
+    let mut out: Vec<u8> = vec_new();
+    let mut k = common;
+    while k < base.len() decreases base.len()-k {
+        if base[k] == 47 && k+1 < base.len() { put(&mut out,b"../"); }
+        k += 1;
+    }
+    if common+1 < dir.len() {
+        put(&mut out,&dir[common+1..dir.len()]);
+        byte(&mut out,47);
+    }
+    put(&mut out,b"Kamotsu.toml");
+    out
+}
+
+fn path_of(g: &Graph, n: usize, base: &[u8]) -> Vec<u8> uses alloc {
+    let dir = member(&g.d,n,b"directory");
+    manifest_path(&base,&dir)
+}
+
+fn edge_to(g: &Graph, n: usize, package: &[u8]) -> usize {
+    let mut e = first(&g.d,find(&g.d,n,b"edges"));
+    while e != NONE {
+        if cert_value::text_is(&g.d,find(&g.d,e,b"package"),&package) { return e; }
+        e = next(&g.d,e);
+    }
+    NONE
+}
+
+// {package, manifest, line, column} of an edge, for a declaration.
+fn put_place(d: &mut Doc, row: usize, g: &Graph, n: usize, e: usize, base: &[u8]) uses alloc {
+    let name = member(&g.d,n,b"name");
+    let manifest = path_of(&g,n,&base);
+    cert_value::put_text(&mut d,row,b"package",&name);
+    cert_value::put_text(&mut d,row,b"manifest",&manifest);
+    let mut line = NONE;
+    let mut column = NONE;
+    if e != NONE { line = find(&g.d,e,b"line"); column = find(&g.d,e,b"column"); }
+    cmd_review::put_copy(&mut d,row,b"line",&g.d,line);
+    cmd_review::put_copy(&mut d,row,b"column",&g.d,column);
+}
+
+// The source requests on disk that differ from the starting lock, and the
+// editable packages that joined or left, as {requests, added, removed}.
+fn declarations(was: &Doc, start: usize, g: &Graph, base: &[u8], d: &mut Doc) -> usize uses alloc {
+    let made = cert_value::table(&mut d);
+    let requests = cert_value::put_array(&mut d,made,b"requests");
+    let added = cert_value::put_array(&mut d,made,b"added");
+    let removed = cert_value::put_array(&mut d,made,b"removed");
+    let editable = find(&was,start,b"editable");
+    let nodes = cert_value::members(&g.d,g.nodes);
+    let mut i = 0usize;
+    while i < nodes.len() decreases nodes.len()-i {
+        let n = nodes[i];
+        i += 1;
+        let name = key(&g.d,n);
+        let mut recorded = NONE;
+        if cert_value::has_text(&was,editable,&name) { recorded = find(&was,find(&was,start,b"edges"),&name); }
+        else {
+            let row = cert_value::table(&mut d);
+            cert_value::push(&mut d,added,row);
+            let manifest = path_of(&g,n,&base);
+            cert_value::put_text(&mut d,row,b"package",&name);
+            cert_value::put_text(&mut d,row,b"manifest",&manifest);
+        }
+        let mut w = cert_value::new();
+        let current = cert_value::table(&mut w);
+        src_graph::put_requests(&g,n,&mut w,current);
+        let mut found = cert_value::new();
+        let rows = cert_value::array(&mut found);
+        cmd_review::changes(&was,recorded,&w,current,&mut found,rows);
+        let mut c = first(&found,rows);
+        while c != NONE {
+            let package = member(&found,c,b"package");
+            let row = cert_value::table(&mut d);
+            cert_value::push(&mut d,requests,row);
+            put_place(&mut d,row,&g,n,edge_to(&g,n,&package),&base);
+            cert_value::put_text(&mut d,row,b"dependency",&package);
+            cmd_review::put_copy(&mut d,row,b"old",&found,find(&found,c,b"old"));
+            cmd_review::put_copy(&mut d,row,b"new",&found,find(&found,c,b"new"));
+            c = next(&found,c);
+        }
+    }
+    let mut p = first(&was,editable);
+    while p != NONE {
+        let name = text(&was,p);
+        if src_graph::node(&g,&name) == NONE { cert_value::push_text(&mut d,removed,&name); }
+        p = next(&was,p);
+    }
+    made
+}
+
+fn admits(range: &[u8], version: &[u8]) -> bool uses alloc {
+    let mut r = cert_semver::range();
+    let why = cert_semver::parse(&range,&mut r);
+    if why.len() > 0 { return false; }
+    match cert_names::version(&version) { Some(v) => cert_semver::matches(&r,v), None => false, }
+}
+
+// Each starting pin that a request of an editable package no longer admits,
+// with every such request, as {name: [cause]}.
+fn forced(was: &Doc, start: usize, g: &Graph, base: &[u8], d: &mut Doc) -> usize uses alloc {
+    let made = cert_value::table(&mut d);
+    let selection = find(&was,start,b"registry");
+    let versions = find(&was,selection,b"versions");
+    let editable = find(&was,start,b"editable");
+    let nodes = cert_value::members(&g.d,g.nodes);
+    let mut i = 0usize;
+    while i < nodes.len() decreases nodes.len()-i {
+        let n = nodes[i];
+        i += 1;
+        let name = key(&g.d,n);
+        let mut recorded = NONE;
+        if cert_value::has_text(&was,editable,&name) { recorded = find(&was,find(&was,start,b"edges"),&name); }
+        let mut w = cert_value::new();
+        let current = cert_value::table(&mut w);
+        src_graph::put_requests(&g,n,&mut w,current);
+        let mut e = first(&g.d,find(&g.d,n,b"edges"));
+        while e != NONE {
+            let edge = e;
+            e = next(&g.d,e);
+            if find(&g.d,edge,b"path") != NONE { continue; }
+            let package = member(&g.d,edge,b"package");
+            let held = find(&was,versions,&package);
+            // Another registry or an editable target refuses the resolution.
+            if held == NONE || src_graph::node(&g,&package) != NONE { continue; }
+            if cert_value::compare_text(&g.d,find(&g.d,edge,b"registry"),&was,find(&was,selection,b"name")) != 0 { continue; }
+            let range = member(&g.d,edge,b"version");
+            let version = text(&was,held);
+            if admits(&range,&version) { continue; }
+            let mut causes = find(&d,made,&package);
+            if causes == NONE { causes = cert_value::put_array(&mut d,made,&package); }
+            let row = cert_value::table(&mut d);
+            cert_value::push(&mut d,causes,row);
+            put_place(&mut d,row,&g,n,edge,&base);
+            cmd_review::put_copy(&mut d,row,b"old",&was,find(&was,recorded,&package));
+            cmd_review::put_copy(&mut d,row,b"new",&w,find(&w,current,&package));
+        }
+    }
+    made
+}
+
+// What a search is asked for: the operator's pins and the names that may
+// move.
+fn wants(q: &Request, names: &Doc, table: usize, d: &mut Doc) -> usize uses alloc {
+    let made = src_fetch::request(&mut d);
+    let pins = find(&d,made,b"pins");
+    let mut p = first(&q.d,find(&q.d,q.at,b"pins"));
+    while p != NONE {
+        let name = key(&q.d,p);
+        let version = text(&q.d,p);
+        cert_value::put_text(&mut d,pins,&name,&version);
+        p = next(&q.d,p);
+    }
+    let moving = find(&d,made,b"update");
+    let all = cert_value::members(&names,table);
+    let mut i = 0usize;
+    while i < all.len() decreases all.len()-i {
+        let name = key(&names,all[i]);
+        cert_value::put_text(&mut d,moving,&name,b"");
+        i += 1;
+    }
+    made
+}
+
+// Select releases for the names of a table. An editable root gives its
+// graph, whose packages hold no pins.
+fn resolve(q: &Request, t: &mut Sides, m: &Doc, at: usize, names: &Doc, table: usize, g: &Graph, editable: bool, store: &[u8], folder: &[u8], problem: &mut Vec<u8>)
+    uses alloc,env,fs,time
+{
+    let mut request = cert_value::new();
+    let asked = wants(&q,&names,table,&mut request);
+    if editable { src_fetch::put_editable(&g,&mut request,asked); }
+    let mut locked = cert_value::new();
+    let held = src_fetch::starting(&t.was,t.start,&mut locked);
+    if editable {
+        let pins = cert_value::children(&locked,held);
+        let mut i = 0usize;
+        while i < pins.len() decreases pins.len()-i {
+            let name = key(&locked,pins[i]);
+            if src_graph::node(&g,&name) != NONE { cert_value::remove(&mut locked,held,pins[i]); }
+            i += 1;
+        }
+    }
+    let mut index = cert_value::new();
+    let top = cert_value::graft(&mut index,&m,at);
+    let root = src_lock::root(&t.was,t.start);
+    let mut range: Vec<u8> = vec_new();
+    let mut reviewed: Vec<u8> = vec_new();
+    let mut kind = src_solve::ROOT_RANGE;
+    if editable {
+        kind = src_solve::EDITABLE_UPDATE;
+        let digest = member(&q.d,q.at,b"apply");
+        put(&mut reviewed,&digest);
+    } else {
+        let words = member(&t.was,find(&t.was,t.start,b"registry"),b"root_requirement");
+        put(&mut range,&words);
+    }
+    let objects = cert_text::copy(&store);
+    let checkouts = cert_text::copy(&folder);
+    let task = src_solve::Task { index: index, at: top, locked: locked, held: held, request: request, wants: asked, root: root, range: range,
+        kind: kind, bounds: false, store: objects, folder: checkouts, online: q.online, reviewed: reviewed };
+    if editable { t.end = src_fetch::resolve_editable(&task,&g,&mut t.now,&mut t.passed,&mut problem); }
+    else { t.end = src_fetch::resolve_registry(&task,&mut t.now,&mut t.passed,&mut problem); }
+}
+
+// Get an object of the starting lock that the store lacks. A directory may
+// have a reviewed lock before it has the objects.
+fn restore(q: &Request, name: &[u8], pin: &src_object::Pin, store: &[u8], folder: &[u8], problem: &mut Vec<u8>) uses alloc,env,fs,time {
+    let object = src_object::below(&store,&pin.sha256);
+    if host::present(&object) { return; }
+    let checkout = src_object::below(&folder,&name);
+    let _object = src_git::fetch(&store,&name,&pin,&checkout,q.online,&mut problem);
+}
+
+fn starting_graph(q: &Request, t: &mut Sides, control: &[u8], store: &[u8], folder: &[u8], problem: &mut Vec<u8>) uses alloc,env,fs,time {
+    let mut p = first(&t.was,find(&t.was,t.start,b"packages"));
+    while p != NONE {
+        let name = key(&t.was,p);
+        let pin = src_lock::pin(&t.was,p);
+        restore(&q,&name,&pin,&store,&folder,&mut problem);
+        if problem.len() > 0 { return; }
+        p = next(&t.was,p);
+    }
+    let _good = src_control::check(&t.was,t.start,&store,&control,&mut t.before,&mut problem);
+}
+
+fn dropped(problem: &mut Vec<u8>, name: &[u8], root: &[u8]) uses alloc {
+    let head = fill(b"update target `{}` is not reached by the proposed source graph of `{}`: no selected manifest declares it\n",&name,&root,b"");
+    let tail = fill(b"  update without naming `{}`; the proposal then lists it as dropped",&name,b"",b"");
+    put(&mut problem,&head);
+    put(&mut problem,&tail);
+}
+
+// Take the pins of the named packages from a catalog, and those of packages
+// that they newly require. Every other pin stays.
+fn from_catalog(q: &Request, t: &mut Sides, m: &Doc, at: usize, store: &[u8], folder: &[u8], problem: &mut Vec<u8>) uses alloc,env,fs,time {
+    let names = find(&q.d,q.at,b"packages");
+    let mut p = first(&q.d,names);
+    while p != NONE {
+        let name = key(&q.d,p);
+        if find(&m,at,&name) == NONE { say(&mut problem,b"no proposed pin for `{}` in {}",&name,&q.path,b""); return; }
+        p = next(&q.d,p);
+    }
+    let mut from = src_graph::source(src_graph::CATALOG,&store,&folder);
+    from.online = q.online;
+    let held = cert_value::graft(&mut from.d,&t.was,find(&t.was,t.start,b"packages"));
+    let pins = cert_value::table(&mut from.d);
+    from.held = held;
+    from.pins = pins;
+    let mut c = first(&t.was,find(&t.was,t.start,b"packages"));
+    while c != NONE {
+        let name = key(&t.was,c);
+        if find(&q.d,names,&name) == NONE { cmd_review::put_copy(&mut from.d,pins,&name,&t.was,c); }
+        c = next(&t.was,c);
+    }
+    c = first(&m,at);
+    while c != NONE {
+        let name = key(&m,c);
+        if find(&from.d,pins,&name) == NONE { cmd_review::put_copy(&mut from.d,pins,&name,&m,c); }
+        c = next(&m,c);
+    }
+    let root = src_lock::root(&t.was,t.start);
+    t.end = src_fetch::pinned(&from,&root,&mut t.now,&mut problem);
+    if t.end == NONE { return; }
+    let all = cert_value::members(&q.d,names);
+    let mut i = 0usize;
+    while i < all.len() decreases all.len()-i {
+        let name = key(&q.d,all[i]);
+        if find(&t.now,find(&t.now,t.end,b"packages"),&name) == NONE { dropped(&mut problem,&name,&root); return; }
+        i += 1;
+    }
+}
+
+// One side of a changed package: the identity and version of its closure,
+// or why it has none.
+struct Endpoint { good: bool, id: Vec<u8>, version: Vec<u8>, reason: Vec<u8> }
+
+fn frozen(g: &Graph, name: &[u8]) -> Endpoint uses alloc {
+    let mut w = cert_value::new();
+    let names = cert_value::table(&mut w);
+    cmd_frozen::reached(&g,&name,&mut w,names);
+    let mut d = cert_value::new();
+    let closure = cmd_frozen::record(&g,&name,&w,names,&mut d);
+    let id = cmd_frozen::id(&d,closure);
+    let version = member(&d,closure,b"version");
+    let reason = cert_text::copy(b"");
+    Endpoint { good: true, id: id, version: version, reason: reason }
+}
+
+fn unavailable(words: &[u8]) -> Endpoint uses alloc {
+    let id = cert_text::copy(b"");
+    let version = cert_text::copy(b"");
+    let reason = cert_text::copy(&words);
+    Endpoint { good: false, id: id, version: version, reason: reason }
+}
+
+fn pinned_side(d: &Doc, lock: usize, store: &[u8], name: &[u8], side: &[u8]) -> Endpoint uses alloc,env,fs,time {
+    let mut g = src_graph::graph();
+    let mut why: Vec<u8> = vec_new();
+    let good = cmd_frozen::project(&d,lock,&store,&name,&mut g,&mut why);
+    if good { return frozen(&g,&name); }
+    let words = fill(b"cannot freeze the {} closure of {}: {}",&side,&name,&why);
+    unavailable(&words)
+}
+
+// What the certificates for a pair of closures establish: `unchecked`, for
+// the returned reason.
+fn label(from: &[u8], to: &[u8], certificates: &[u8]) -> Vec<u8> uses alloc,fs {
+    let outer = src_object::below(&certificates,&from[7..from.len()]);
+    let dir = src_object::below(&outer,&to[7..to.len()]);
+    let names = match std::directory::names(&dir,1048576) {
+        Ok(list) => list,
+        Err(code) => {
+            if code == -2 { return cert_text::copy(b"no certificate"); }
+            return cert_text::copy(b"cannot read certificate directory");
+        },
+    };
+    if names.len() > MOST_ENTRIES { return cert_text::copy(b"too many directory entries"); }
+    let mut count = 0usize;
+    let mut i = 0usize;
+    while i < names.len() decreases names.len()-i {
+        if src_object::hex_id(&names[i],64) { count += 1; }
+        i += 1;
+    }
+    if count == 0 { return cert_text::copy(b"no certificate"); }
+    if count > MOST_CERTIFICATES { return cert_text::copy(b"too many certificates"); }
+    cert_text::copy(b"certificates cannot be replayed by this version")
+}
+
+fn put_words(d: &mut Doc, row: usize, name: &[u8], words: &[u8]) uses alloc {
+    if words.len() > 0 { cert_value::put_text(&mut d,row,&name,&words); return; }
+    let none = cert_value::null(&mut d);
+    cert_value::member(&mut d,row,&name,none);
+}
+
+fn registry_version(d: &Doc, lock: usize, name: &[u8]) -> Vec<u8> uses alloc {
+    member(&d,find(&d,find(&d,lock,b"registry"),b"versions"),&name)
+}
+
+// Whether the pin or version of a package that both sides select changes,
+// or it moves between a pin and an editable directory.
+fn is_changed(t: &Sides, name: &[u8]) -> bool uses alloc {
+    let a = find(&t.was,find(&t.was,t.start,b"packages"),&name);
+    let b = find(&t.now,find(&t.now,t.end,b"packages"),&name);
+    if a == NONE && b == NONE { return false; }
+    if a == NONE || b == NONE { return true; }
+    if !cert_value::same(&t.was,a,&t.now,b) { return true; }
+    let from = registry_version(&t.was,t.start,&name);
+    let to = registry_version(&t.now,t.end,&name);
+    !is(&from,&to)
+}
+
+fn compatibility(t: &Sides, store: &[u8], editable: bool, certificates: &[u8], d: &mut Doc, list: usize) uses alloc,env,fs,time {
+    let mut w = cert_value::new();
+    let a = cert_value::table(&mut w);
+    let b = cert_value::table(&mut w);
+    cmd_review::selected(&t.was,t.start,&mut w,a);
+    cmd_review::selected(&t.now,t.end,&mut w,b);
+    let all = cert_value::members(&w,a);
+    let mut i = 0usize;
+    while i < all.len() decreases all.len()-i {
+        let name = key(&w,all[i]);
+        i += 1;
+        if find(&w,b,&name) == NONE || !is_changed(&t,&name) { continue; }
+        row(&t,&name,&store,editable,&certificates,&mut d,list);
+    }
+}
+
+fn first_side(t: &Sides, name: &[u8], store: &[u8]) -> Endpoint uses alloc,env,fs,time {
+    if find(&t.was,find(&t.was,t.start,b"packages"),&name) != NONE { return pinned_side(&t.was,t.start,&store,&name,b"starting"); }
+    let words = fill(b"{} was editable, and {} records no snapshot of its earlier sources",&name,&src_lock::FILE,b"");
+    unavailable(&words)
+}
+
+fn second_side(t: &Sides, name: &[u8], store: &[u8], editable: bool) -> Endpoint uses alloc,env,fs,time {
+    if find(&t.now,find(&t.now,t.end,b"packages"),&name) != NONE { return pinned_side(&t.now,t.end,&store,&name,b"proposed"); }
+    if editable && src_graph::node(&t.after,&name) != NONE { return frozen(&t.after,&name); }
+    let words = fill(b"{} is not in the proposed graph",&name,b"",b"");
+    unavailable(&words)
+}
+
+fn row(t: &Sides, name: &[u8], store: &[u8], editable: bool, certificates: &[u8], d: &mut Doc, list: usize) uses alloc,env,fs,time {
+    let from = first_side(&t,&name,&store);
+    let to = second_side(&t,&name,&store,editable);
+    let mut reason: Vec<u8> = vec_new();
+    if !from.good { put(&mut reason,&from.reason); }
+    else if !to.good { put(&mut reason,&to.reason); }
+    else { let words = label(&from.id,&to.id,&certificates); put(&mut reason,&words); }
+    let one = cert_value::table(&mut d);
+    cert_value::push(&mut d,list,one);
+    cert_value::put_text(&mut d,one,b"package",&name);
+    let a = registry_version(&t.was,t.start,&name);
+    if a.len() > 0 { cert_value::put_text(&mut d,one,b"old_version",&a); } else { put_words(&mut d,one,b"old_version",&from.version); }
+    let b = registry_version(&t.now,t.end,&name);
+    if b.len() > 0 { cert_value::put_text(&mut d,one,b"new_version",&b); } else { put_words(&mut d,one,b"new_version",&to.version); }
+    put_words(&mut d,one,b"from",&from.id);
+    put_words(&mut d,one,b"to",&to.id);
+    cert_value::put_text(&mut d,one,b"label",b"unchecked");
+    put_words(&mut d,one,b"certificate",b"");
+    cert_value::put_text(&mut d,one,b"reason",&reason);
+}
+
+// `[updates] require_certified` of the consuming root: whether it applies,
+// where it is declared, and which release declares it when the root moves
+// (1 the starting one, 2 the proposed one).
+#[derive(Copy)]
+struct Demand { good: bool, required: bool, side: usize, file: usize, lo: usize, hi: usize }
+
+const RELEASES: [u8; 17] = b"starting proposed";
+
+fn demand(g: &Graph, root: &[u8], side: usize, s: &mut Stop) -> Demand uses alloc {
+    let mut found = Demand { good: true, required: false, side: side, file: 0, lo: 0, hi: 0 };
+    let path = src_object::below(&root,b"Kotowari.toml");
+    let row = match src_object::find(&g.files,&path) { Some(i) => i, None => { return found; }, };
+    let words = src_object::contents(&g.files,row);
+    let file = diag::add_source(&mut s.files,b"Kotowari.toml",&words);
+    let mut list = diag::diagnostics();
+    match cert_policy::updates(&words,file,&mut list) {
+        Some(u) => {
+            found.required = u.require_certified;
+            found.file = file;
+            if u.declared { found.lo = u.lo; found.hi = u.hi; }
+            return found;
+        },
+        None => {},
+    }
+    found.good = false;
+    let count = diag::count(&list);
+    let mut i = 0usize;
+    while i < count decreases count-i {
+        diag::copy_record(&mut s.list,&list,i);
+        if side > 0 {
+            let release = cert_text::word(&RELEASES,side-1);
+            let line = fill(b"in the {} release of the root `{}`",&release,&root,b"");
+            diag::note(&mut s.list,&line);
+        }
+        i += 1;
+    }
+    found
+}
+
+// When a pinned root moves, a requirement of either release applies.
+fn demanded(t: &Sides, editable: bool, s: &mut Stop) -> Demand uses alloc {
+    let root = src_lock::root(&t.was,t.start);
+    if editable { return demand(&t.after,&root,0,&mut s); }
+    let next_root = src_lock::root(&t.now,t.end);
+    let a = find(&t.was,find(&t.was,t.start,b"packages"),&root);
+    let b = find(&t.now,find(&t.now,t.end,b"packages"),&next_root);
+    if cert_value::same(&t.was,a,&t.now,b) { return demand(&t.before,&root,0,&mut s); }
+    let one = demand(&t.before,&root,1,&mut s);
+    if !one.good { return one; }
+    let two = demand(&t.after,&next_root,2,&mut s);
+    if !two.good || !one.required { return two; }
+    one
+}
+
+// Refuse each row that the policy does not admit, at the declaration.
+fn refusals(d: &Doc, review: usize, u: Demand, s: &mut Stop) uses alloc {
+    let place = diag::span(u.file,u.lo,u.hi);
+    let root = member(&d,review,b"root");
+    let mut c = first(&d,find(&d,review,b"compatibility"));
+    while c != NONE {
+        let one = c;
+        c = next(&d,c);
+        let label_ = member(&d,one,b"label");
+        if is(&label_,b"certified_compatible") { continue; }
+        let package = member(&d,one,b"package");
+        let shown = cmd_review::spoken(&label_);
+        let line = fill(b"update requires certified compatibility for {}: {}",&package,&shown,b"");
+        diag::error(&mut s.list,&NOT_CERTIFIED,place,&line);
+        let mut sides = cert_text::copy(b"closures ");
+        put_side(&mut sides,&d,find(&d,one,b"from"));
+        put(&mut sides,&cmd_review::ARROW);
+        put_side(&mut sides,&d,find(&d,one,b"to"));
+        diag::note(&mut s.list,&sides);
+        let reason = member(&d,one,b"reason");
+        if reason.len() > 0 { diag::note(&mut s.list,&reason); }
+        if u.side > 0 {
+            let release = cert_text::word(&RELEASES,u.side-1);
+            let words = fill(b"declared by the {} release of the root `{}`; when the root moves, either endpoint's requirement applies",&release,&root,b"");
+            diag::note(&mut s.list,&words);
+        }
+        diag::note(&mut s.list,b"the consuming root's Kotowari.toml sets [updates] require_certified = true; nothing was installed");
+    }
+}
+
+fn put_side(out: &mut Vec<u8>, d: &Doc, n: usize) uses alloc {
+    if cert_value::kind(&d,n) != cert_value::STRING { put(&mut out,b"unavailable"); return; }
+    let words = text(&d,n);
+    put(&mut out,&words);
+}
+
+fn proposal_digest(d: &Doc, review: usize) -> Vec<u8> uses alloc {
+    let mut w = cert_value::new();
+    let pair = cert_value::array(&mut w);
+    cert_value::push_text(&mut w,pair,&TAG);
+    let copy = cert_value::graft(&mut w,&d,review);
+    cert_value::push(&mut w,pair,copy);
+    let words = cert_value::canonical(&w,pair);
+    cert_digest::of(b"source",&words)
+}
+
+// Whether the policy admits every row.
+fn is_admitted(d: &Doc, review: usize, u: Demand) -> bool uses alloc {
+    if !u.required { return true; }
+    let mut c = first(&d,find(&d,review,b"compatibility"));
+    while c != NONE {
+        if !cert_value::text_is(&d,find(&d,c,b"label"),b"certified_compatible") { return false; }
+        c = next(&d,c);
+    }
+    true
+}
+
+// Complete the review, identify it, and install the lock when `--apply`
+// names that digest and the policy admits it.
+fn conclude(r: &Reporter, control: &[u8], q: &Request, t: &Sides, m: &Doc, at: usize, d: &mut Doc, review: usize, u: Demand, s: &mut Stop)
+    uses alloc,env,fs,io
+{
+    let allowed = is_admitted(&d,review,u);
+    cert_value::put_flag(&mut d,review,b"require_certified",u.required);
+    cert_value::put_flag(&mut d,review,b"apply_allowed",allowed);
+    if q.file == cmd_sources::INDEX {
+        let covered = cert_value::put_table(&mut d,review,b"registry_coverage");
+        cmd_sources::coverage(&q,&t.was,t.start,&mut d,covered);
+        let pins = find(&q.d,q.at,b"pins");
+        if cert_value::size(&q.d,pins) > 0 { cmd_review::put_copy(&mut d,review,b"operator_pins",&q.d,pins); }
+        let findings = cert_value::put_table(&mut d,review,b"registry_findings");
+        let before = src_index::findings(&m,at,&t.was,t.start,&mut d);
+        cert_value::member(&mut d,findings,b"old",before);
+        let after = src_index::findings(&m,at,&t.now,t.end,&mut d);
+        cert_value::member(&mut d,findings,b"proposed",after);
+    }
+    let id = proposal_digest(&d,review);
+    let applied = find(&q.d,q.at,b"apply") != NONE;
+    if applied {
+        let expected = member(&q.d,q.at,b"apply");
+        if !is(&expected,&id) {
+            say(&mut s.problem,b"update proposal differs from reviewed digest {}; current proposal is {}; run --preview again",&expected,&id,b"");
+            return;
+        }
+        if !allowed { refusals(&d,review,u,&mut s); return; }
+        let installed = src_control::install(&control,&t.was,t.start,&t.now,t.end,&mut s.problem);
+        if !installed { return; }
+    }
+    cert_value::put_text(&mut d,review,b"proposal_digest",&id);
+    cert_value::put_flag(&mut d,review,b"applied",applied);
+    if r.json { cmd_report::record(&r,b"update",&mut d,review); }
+    else { cmd_review::show(&r,&d,review,&t.passed,applied); }
+}
+
+fn finish(r: &Reporter, control: &[u8], q: &Request, t: &Sides, m: &Doc, at: usize, editable: bool, d: &mut Doc, review: usize, s: &mut Stop)
+    uses alloc,env,fs,io,time
+{
+    let mut certificates = member(&q.d,q.at,b"cert_dir");
+    if certificates.len() == 0 {
+        let usual = src_object::below(&control,&CERTIFICATES);
+        put(&mut certificates,&usual);
+    }
+    let store = src_graph::store(&control);
+    let rows = cert_value::put_array(&mut d,review,b"compatibility");
+    compatibility(&t,&store,editable,&certificates,&mut d,rows);
+    let u = demanded(&t,editable,&mut s);
+    if u.good { conclude(&r,&control,&q,&t,&m,at,&mut d,review,u,&mut s); }
+}
+
+// Update a pinned root.
+fn pinned(r: &Reporter, control: &[u8], q: &Request, t: &mut Sides, s: &mut Stop) uses alloc,env,fs,io,time {
+    let names = find(&q.d,q.at,b"packages");
+    if cert_value::size(&q.d,names) == 0 { say(&mut s.problem,b"name at least one package of the source lock to update",b"",b"",b""); return; }
+    let inside = is_inside(&q,&t,&mut s.problem);
+    if !inside { return; }
+    let mut m = cert_value::new();
+    let at = cmd_sources::snapshot(&r,&q,&t.was,t.start,&mut m,&mut s.problem);
+    if at == NONE { return; }
+    let store = src_graph::store(&control);
+    let folder = src_fetch::parent(&q.path);
+    if q.file == cmd_sources::INDEX {
+        // A refused selection needs no comparison, so the starting packages
+        // are read only after it.
+        let none = src_graph::graph();
+        resolve(&q,&mut t,&m,at,&q.d,names,&none,false,&store,&folder,&mut s.problem);
+        if t.end == NONE { return; }
+        starting_graph(&q,&mut t,&control,&store,&folder,&mut s.problem);
+        if s.problem.len() > 0 { return; }
+    } else {
+        starting_graph(&q,&mut t,&control,&store,&folder,&mut s.problem);
+        if s.problem.len() > 0 { return; }
+        from_catalog(&q,&mut t,&m,at,&store,&folder,&mut s.problem);
+        if s.problem.len() > 0 { return; }
+    }
+    let good = src_control::check(&t.now,t.end,&store,&control,&mut t.after,&mut s.problem);
+    if !good { return; }
+    let mut d = cert_value::new();
+    let review = cmd_review::proposal(&t,&q.d,names,&mut d);
+    finish(&r,&control,&q,&t,&m,at,false,&mut d,review,&mut s);
+}
+
+// Every named package must be pinned by the starting lock.
+fn is_inside(q: &Request, t: &Sides, problem: &mut Vec<u8>) -> bool uses alloc {
+    let root = src_lock::root(&t.was,t.start);
+    let all = cert_value::members(&q.d,find(&q.d,q.at,b"packages"));
+    let mut i = 0usize;
+    while i < all.len() decreases all.len()-i {
+        let name = key(&q.d,all[i]);
+        i += 1;
+        let list = find(&t.was,t.start,b"editable");
+        if list != NONE && cert_value::has_text(&t.was,list,&name) {
+            say(&mut problem,b"package `{}` is editable in {}: its sources are read in place and it has no pin to update",&name,&src_lock::FILE,b"");
+            return false;
+        }
+        if find(&t.was,find(&t.was,t.start,b"packages"),&name) == NONE {
+            say(&mut problem,b"package `{}` is outside the source closure of `{}`",&name,&root,b"");
+            return false;
+        }
+    }
+    true
+}
+
+// Read the pinned packages of the starting lock from its objects. No
+// editable directory is opened, so one that moved does not matter.
+fn starting_pins(q: &Request, t: &mut Sides, store: &[u8], folder: &[u8], problem: &mut Vec<u8>) uses alloc,env,fs,time {
+    let mut from = src_graph::source(src_graph::LOCKED,&store,b"");
+    let held = cert_value::graft(&mut from.d,&t.was,t.start);
+    from.lock = held;
+    from.pins = find(&from.d,held,b"packages");
+    from.registry = find(&from.d,held,b"registry");
+    let reviewed = member(&q.d,q.at,b"apply");
+    let mut p = first(&t.was,find(&t.was,t.start,b"packages"));
+    while p != NONE {
+        let name = key(&t.was,p);
+        let pin = src_lock::pin(&t.was,p);
+        let object = src_object::below(&store,&pin.sha256);
+        if reviewed.len() > 0 && !host::present(&object) {
+            let head = fill(b"cannot apply reviewed proposal {}: {} at {}",&reviewed,&name,&pin.revision);
+            put(&mut problem,&head);
+            put(&mut problem,b" is not in the object store, so the inputs differ from its preview; run --preview again");
+            return;
+        }
+        if reviewed.len() == 0 && !host::present(&object) {
+            let ready = src_graph::ensure_store(&store,&mut problem);
+            if !ready { return; }
+            restore(&q,&name,&pin,&store,&folder,&mut problem);
+            if problem.len() > 0 { return; }
+        }
+        let good = src_graph::read_pin(&mut t.before,&from,&name,&mut problem);
+        if !good { return; }
+        p = next(&t.was,p);
+    }
+}
+
+// Names that moved between a pin and an editable directory.
+fn transitions(t: &Sides, d: &mut Doc, list: usize) uses alloc {
+    let mut w = cert_value::new();
+    let set = cert_value::table(&mut w);
+    cmd_review::selected(&t.was,t.start,&mut w,set);
+    let all = cert_value::members(&w,set);
+    let a = find(&t.was,t.start,b"packages");
+    let b = find(&t.now,t.end,b"packages");
+    let mut i = 0usize;
+    while i < all.len() decreases all.len()-i {
+        let name = key(&w,all[i]);
+        i += 1;
+        let pinned_before = find(&t.was,a,&name) != NONE;
+        let pinned_after = find(&t.now,b,&name) != NONE;
+        let editable_after = cert_value::has_text(&t.now,find(&t.now,t.end,b"editable"),&name);
+        if pinned_before == pinned_after || (pinned_before && !editable_after) { continue; }
+        let row = cert_value::table(&mut d);
+        cert_value::push(&mut d,list,row);
+        cert_value::put_text(&mut d,row,b"package",&name);
+        if pinned_before {
+            cert_value::put_text(&mut d,row,b"old",b"registry");
+            cert_value::put_text(&mut d,row,b"new",b"editable");
+        } else {
+            cert_value::put_text(&mut d,row,b"old",b"editable");
+            cert_value::put_text(&mut d,row,b"new",b"registry");
+        }
+    }
+}
+
+// {package, manifest, capabilities, policy} of each editable package.
+fn editables(t: &Sides, base: &[u8], d: &mut Doc, list: usize) uses alloc {
+    let mut p = first(&t.now,find(&t.now,t.end,b"editable"));
+    while p != NONE {
+        let name = text(&t.now,p);
+        let n = src_graph::node(&t.after,&name);
+        let row = cert_value::table(&mut d);
+        cert_value::push(&mut d,list,row);
+        cert_value::put_text(&mut d,row,b"package",&name);
+        let manifest = path_of(&t.after,n,&base);
+        cert_value::put_text(&mut d,row,b"manifest",&manifest);
+        cmd_review::put_copy(&mut d,row,b"capabilities",&t.after.d,find(&t.after.d,find(&t.after.d,n,b"manifest"),b"capabilities"));
+        let policy = cert_policy::digest(&t.after.d,find(&t.after.d,n,b"policy"));
+        cert_value::put_text(&mut d,row,b"policy",&policy);
+        p = next(&t.now,p);
+    }
+}
+
+// Whether the packages on disk still belong to this lock and name no target.
+fn is_same_root(q: &Request, t: &Sides, g: &Graph, base: &[u8], problem: &mut Vec<u8>) -> bool uses alloc {
+    let root = src_graph::root_name(&g);
+    let held = src_lock::root(&t.was,t.start);
+    if !is(&root,&held) {
+        let manifest = src_object::below(&base,b"Kamotsu.toml");
+        let head = fill(b"{} declares package `{}` but {} selects root ",&manifest,&root,&src_lock::FILE);
+        let tail = fill(b"`{}`; another root needs a fresh selection: remove {} and run `kamotsu fetch --index FILE --expect-index DIGEST`",&held,&src_lock::FILE,b"");
+        put(&mut problem,&head);
+        put(&mut problem,&tail);
+        return false;
+    }
+    let all = cert_value::members(&q.d,find(&q.d,q.at,b"packages"));
+    let mut i = 0usize;
+    while i < all.len() decreases all.len()-i {
+        let name = key(&q.d,all[i]);
+        i += 1;
+        let n = src_graph::node(&g,&name);
+        if n == NONE { continue; }
+        let dir = member(&g.d,n,b"directory");
+        let manifest = src_object::below(&dir,b"Kamotsu.toml");
+        say(&mut problem,b"update target `{}` is editable at {}; update without naming `{}`, and the proposal reports its transition",&name,&manifest,&name);
+        return false;
+    }
+    true
+}
+
+fn is_reconciled(d: &Doc, t: usize) -> bool {
+    cert_value::size(&d,find(&d,t,b"requests")) == 0 && cert_value::size(&d,find(&d,t,b"added")) == 0 && cert_value::size(&d,find(&d,t,b"removed")) == 0
+}
+
+// The outcomes of the pins that had to move, each with its causes.
+fn put_forced(t: &Sides, w: &Doc, causes: usize, d: &mut Doc, review: usize) uses alloc {
+    let list = cert_value::put_array(&mut d,review,b"forced");
+    cmd_review::targets(&t,&w,causes,&mut d,list);
+    let mut c = first(&d,list);
+    while c != NONE {
+        let name = member(&d,c,b"package");
+        cmd_review::put_copy(&mut d,c,b"causes",&w,find(&w,causes,&name));
+        c = next(&d,c);
+    }
+}
+
+// Update an editable root: bring its lock back in step with its manifests
+// and move the named packages.
+fn editable_root(r: &Reporter, control: &[u8], q: &Request, t: &mut Sides, s: &mut Stop) uses alloc,env,fs,io,time {
+    if q.file != cmd_sources::INDEX {
+        say(&mut s.problem,b"{} format 3 is a registry selection; update the editable root with --index FILE",&src_lock::FILE,b"",b"");
+        return;
+    }
+    let inside = is_inside(&q,&t,&mut s.problem);
+    if !inside { return; }
+    let store = src_graph::store(&control);
+    let folder = src_fetch::parent(&q.path);
+    let mut from = src_graph::source(src_graph::MIXED,&store,b"");
+    let captured = src_control::editable(&control,&t.was,NONE,true,&mut from.known,&mut s.list,&mut s.files);
+    if !captured { return; }
+    let root = src_graph::root_name(&from.known);
+    let base = member(&from.known.d,src_graph::node(&from.known,&root),b"directory");
+    let same = is_same_root(&q,&t,&from.known,&base,&mut s.problem);
+    if !same { return; }
+    let mut w = cert_value::new();
+    let changed = declarations(&t.was,t.start,&from.known,&base,&mut w);
+    let names = find(&q.d,q.at,b"packages");
+    if cert_value::size(&q.d,names) == 0 && is_reconciled(&w,changed) {
+        say(&mut s.problem,b"the source requests of the editable closure match {}, so there is nothing to reconcile\n  name the packages to move: `kamotsu update NAME... --index FILE --preview`",&src_lock::FILE,b"",b"");
+        return;
+    }
+    let mut m = cert_value::new();
+    let at = cmd_sources::snapshot(&r,&q,&t.was,t.start,&mut m,&mut s.problem);
+    if at == NONE { return; }
+    let causes = forced(&t.was,t.start,&from.known,&base,&mut w);
+    let moving = cert_value::table(&mut w);
+    cmd_review::put_names(&q.d,names,&mut w,moving);
+    let all = cert_value::members(&w,causes);
+    let mut i = 0usize;
+    while i < all.len() decreases all.len()-i {
+        let name = key(&w,all[i]);
+        if find(&w,moving,&name) == NONE { cert_value::put_flag(&mut w,moving,&name,true); }
+        i += 1;
+    }
+    resolve(&q,&mut t,&m,at,&w,moving,&from.known,true,&store,&folder,&mut s.problem);
+    if t.end == NONE { return; }
+    starting_pins(&q,&mut t,&store,&folder,&mut s.problem);
+    if s.problem.len() > 0 { return; }
+    let whole = src_control::complete(&t.now,t.end,&store,&mut from,&mut t.after,&mut s.list,&mut s.files);
+    if !whole { return; }
+    let mut d = cert_value::new();
+    let review = cmd_review::proposal(&t,&q.d,names,&mut d);
+    put_forced(&t,&w,causes,&mut d,review);
+    cmd_review::put_copy(&mut d,review,b"declarations",&w,changed);
+    let moves = cert_value::put_array(&mut d,review,b"transitions");
+    transitions(&t,&mut d,moves);
+    let local = cert_value::put_array(&mut d,review,b"editable");
+    editables(&t,&base,&mut d,local);
+    finish(&r,&control,&q,&t,&m,at,true,&mut d,review,&mut s);
+}
+
+fn update(r: &Reporter, control: &[u8], q: &Request, s: &mut Stop) uses alloc,env,fs,io,time {
+    let mut t = cmd_review::sides();
+    t.start = src_control::read(&control,&mut t.was,&mut s.problem);
+    if s.problem.len() > 0 { return; }
+    if t.start == NONE { say(&mut s.problem,b"no {} for {}; run fetch first",&src_lock::FILE,&control,b""); return; }
+    if src_lock::is_editable(&t.was,t.start) { editable_root(&r,&control,&q,&mut t,&mut s); }
+    else { pinned(&r,&control,&q,&mut t,&mut s); }
+}
+
+fn has_editable_lock(control: &[u8]) -> bool uses alloc,env,fs {
+    let mut d = cert_value::new();
+    let mut why: Vec<u8> = vec_new();
+    let lock = src_control::read(&control,&mut d,&mut why);
+    lock != NONE && src_lock::is_editable(&d,lock)
+}
+
+// Run the command with the arguments after its name.
+pub fn run(r: &mut Reporter, control: &[u8], args: &cert_text::List) -> i32 uses alloc,env,fs,io,time {
+    let mut q = cmd_sources::empty_request();
+    let why = cmd_sources::arguments(&mut q,b"update",&args);
+    if why.len() > 0 { cmd_help::usage(&why); return cmd_sources::USAGE; }
+    let editable = has_editable_lock(&control);
+    let named = cert_value::size(&q.d,find(&q.d,q.at,b"packages")) > 0;
+    let applied = find(&q.d,q.at,b"apply") != NONE;
+    if !(named || editable) || q.file == 0 || q.preview == applied {
+        if editable { cmd_help::usage(b"update of an editable root takes optional packages, --index <file> and exactly one of --preview or --apply <digest>"); }
+        else { cmd_help::usage(b"update takes one or more packages, a catalog or index, and exactly one of --preview or --apply <digest>"); }
+        return cmd_sources::USAGE;
+    }
+    let problem: Vec<u8> = vec_new();
+    let list = diag::diagnostics();
+    let files = diag::sources();
+    let mut s = Stop { problem: problem, list: list, files: files };
+    update(&r,&control,&q,&mut s);
+    if diag::count(&s.list) > 0 { cmd_report::diagnostics(&mut r,&s.list,&s.files); return cmd_sources::FAILURE; }
+    if s.problem.len() == 0 { return cmd_sources::SUCCESS; }
+    cmd_report::refuse(&mut r,&SOURCE,&s.problem);
+    cmd_sources::FAILURE
+}

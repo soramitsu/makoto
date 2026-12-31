@@ -463,10 +463,25 @@ fn an_error_limit_needs_fewer_comparisons() uses alloc {
     search::run(&x, &y, &b, &c, &mut s, &mut trials, &mut kept);
     let best = s.ranked[0];
     assert trials[best].family == search::ERROR_TREE && trials[best].capacity == 1 && trials[best].most == 1;
-    assert trials[0].most == 2;
+    assert trials[0].family == search::TREE && trials[0].most == 2;
     let tree = [8i64, 1, 1, 3, 0, 1, 0, 4];
     let wanted = model::listed(&tree);
-    assert model::same(&wanted, &kept.cells[model::first(&kept, best)..kept.ends[best]]);
+    let at = trials[best].model;
+    assert model::same(&wanted, &kept.cells[model::first(&kept, at)..kept.ends[at]]);
+    let plan = write::plan(&wanted, &b);
+    assert plan.fits && plan.cost == 3;
+    let emitted = written(&kept.cells[model::first(&kept, at)..kept.ends[at]], &b);
+    match emitted {
+        Some(text) => {
+            assert std::bytes::equal(&text, b"\n    let mut vt = 4i64;\n    if x0 <= 3i64 {\n        vt = 1i64;\n    }");
+        },
+        None => { assert false; },
+    }
+    for i in 0usize..256 {
+        let row = [i as u64];
+        let expected = if i <= 3 { 1i64 } else { 4i64 };
+        assert model::predict(&wanted, &row, 0, 255) == Some(expected);
+    }
 }
 
 fn leaves(m: &[u64]) -> usize {
@@ -670,6 +685,19 @@ fn products_of_two_inputs_need_depth_two() uses alloc {
     boosted::fit(&x, &y, 6, 2, &mut out);
     assert !fits(&out, 0, &x, &y, 6) && fits(&out, 1, &x, &y, 6) && equal(&out, 1, &out, 2);
     assert cell(&out, 1, 2) == 3 && cell(&out, 1, 3) == 6;
+    // Each depth-two tree has one or two split children. A leaf
+    // occupies two cells, a split between leaves occupies six.
+    let mut at = model::first(&out, 1) + model::START;
+    for i in 0usize..3 {
+        assert out.cells[at] != 0;
+        let right = model::skip(&out.cells, at + 2);
+        let end = model::skip(&out.cells, right);
+        let a = right - (at + 2);
+        let b = end - right;
+        assert (a == 2 || a == 6) && (b == 2 || b == 6) && (a == 6 || b == 6);
+        at = end;
+    }
+    assert at == out.ends[1];
 }
 
 #[test]

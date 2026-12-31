@@ -81,8 +81,10 @@ for kind in run refused generated; do
 done > "$work/log"
 grep '^FAIL' "$work/log" || :
 awk '$1 == "ok" { n[$2]++; if ($2 != "refused") { faults += $7 == "101,"; bytes += $4; many += $8; if ($8) heaps++ } }
+    /released in another order$/ { orders++ }
     $1 == "skip" { skipped++ }
     END { printf "%d programs agree, %d of them stop with a fault and %d allocate, %d bytes of output, %d allocations\n", n["run"] + n["generated"], faults, heaps, bytes, many
+        printf "%d of them release the same blocks in another order\n", orders
         printf "%d refusals as expected, %d generated programs left out because the seed refuses them\n", n["refused"], skipped
         exit skipped * 20 > n["generated"] }' "$work/log"
 if grep -q '^FAIL' "$work/log" || [ "$(grep -c '^ok\|^skip' "$work/log")" -ne "$expected" ]; then

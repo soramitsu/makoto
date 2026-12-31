@@ -1,0 +1,104 @@
+// Scalar labels occupy the fourth header word. Node features take one
+// word per vertex and edge features follow each endpoint pair.
+fn fitted(g: &[u64], fields: usize) -> Option<usize> uses alloc {
+    let models = search::fit(&g,fields,2,2,2)?;
+    Some(models.len())
+}
+
+fn reject_graph(g: &[u64], m: &[u64]) uses alloc {
+    assert !data::valid(&g,2,2);
+    assert network::predict(&g,&m) == None;
+    assert fitted(&g,2) == None;
+}
+
+#[test]
+fn graph_prediction_and_fit_check_the_same_packed_records() uses alloc {
+    let mut m = [255u64;361];
+    m[357] = 2; m[358] = 2; m[359] = 2; m[360] = 2;
+    m[0] = 256; m[9] = 256; m[32] = 256; m[41] = 256;
+    m[80] = 256; m[85] = 256; m[116] = 256; m[121] = 256;
+    m[352] = 256; m[353] = 254;
+    let mut g = [3u64,2,2,1,0x0103,0x0201,0x0204,65536,0x0100,131073,0];
+    assert network::predict(&g,&m) == Some(1u8);
+    assert fitted(&g,2) != None && fitted(&g,9) == None;
+    let empty = [0u64;4];
+    reject_graph(&empty,&m);
+    reject_graph(&g[0..10],&m);
+    // Root, negative label, stray feature bytes, source and destination.
+    let slots = [2usize,3,6,8,7,9];
+    let invalid = [3u64,u64::MAX,65536,65536,65539,196609];
+    for i in 0usize..slots.len() {
+        let j = slots[i];
+        let old_value = g[j];
+        g[j] = invalid[i];
+        reject_graph(&g,&m);
+        g[j] = old_value;
+    }
+    // Each slice contains exactly the number of vertices it declares.
+    let mut large = [0u64;4101];
+    large[0] = 4096;
+    assert network::predict(&large[0..4100],&m) == Some(0u8);
+    large[0] = 4097;
+    reject_graph(&large,&m);
+}
+
+#[test]
+fn active_columns_and_late_layer_biases_are_checked() {
+    let g = [1u64,0,0,0,7];
+    let mut m = [255u64;361];
+    m[357] = 2; m[358] = 2; m[359] = 2; m[360] = 2;
+    // Both coefficient extremes and both bias extremes are legal.
+    m[1] = 253; m[33] = 257; m[69] = 253; m[121] = 257;
+    m[132] = 0; m[133] = 510; m[353] = 256;
+    assert network::predict(&g,&m) == Some(255u8);
+    // The stored values include the offset 255. An original bias of
+    // -256 therefore appears as the bit pattern of -1.
+    let slots = [1usize,33,69,121,132,353,359,360];
+    let bad_edge = (-2147483393i64) as% u64;
+    let invalid = [252u64,bad_edge,258,258,u64::MAX,2147483902,5,0];
+    for i in 0usize..slots.len() {
+        let j = slots[i];
+        let old_value = m[j];
+        m[j] = invalid[i];
+        assert !network::valid(&m) && network::predict(&g,&m) == None;
+        m[j] = old_value;
+    }
+}
+
+fn trained_heads(g: &[u64], labels: &[u8], outputs: usize) -> Option<usize> uses alloc {
+    let models = search::fit_multi(&g,&labels,2,2,1,1,outputs,true)?;
+    Some(models.len())
+}
+
+fn prediction(g: &[u64], m: &[u64]) -> Option<usize> uses alloc {
+    let bytes = network::predict_multi(&g,&m,true)?;
+    Some(bytes.len())
+}
+
+fn check_heads() -> Option<()> uses alloc {
+    let g = [3u64,2,2,0,0x0201,0x0201,0x0204,65536,0x0302,131073,0x0403];
+    // A flat table declares one width. A fourth byte cannot be absorbed
+    // as a wider last row when three vertices each require one byte.
+    let ragged = [1u8,1,2,3];
+    let wide = [1u8;27];
+    assert trained_heads(&g,&ragged[0..0],1) == None;
+    assert trained_heads(&g,&ragged,1) == None;
+    assert trained_heads(&g,&wide,9) == None;
+    let labels = [1u8;8];
+    let mut model = search::fit_multi(&g,&labels,2,2,1,1,8,false)?;
+    let root = network::predict_multi(&g,&model,false)?;
+    assert root.len() == 8;
+    for i in 0usize..8 { assert root[i] == 1; }
+    assert prediction(&g,&model) == Some(24usize);
+    // Each head has a fixed bias slot. The last bias is missing only
+    // if the record itself is short. Also corrupt the live final weight.
+    assert prediction(&g,&model[0..395]) == None;
+    model[391] = 258;
+    assert !network::valid_multi(&model) && prediction(&g,&model) == None;
+    Some(())
+}
+
+#[test]
+fn all_vertex_labels_and_fitted_final_head_must_be_complete() uses alloc {
+    assert check_heads() == Some(());
+}

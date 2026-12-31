@@ -17,27 +17,39 @@ The [independent Makoto checker](../toolchain/reciprocity/meta.mkt)
 checks higher-order natural deduction without the theorem archive or
 Lean. The [soundness ledger](../toolchain/reciprocity/metatheory.md)
 describes the assumptions, source translations and open work.
-The [typing refinement](../toolchain/reciprocity/meta/refinement.goal)
-derives declarative typing from modeled calls and locates each logged
-small-kernel request in the final byte section. The
-[archive typing proof](../toolchain/reciprocity/meta/archive-typing.goal)
-covers ordinary and sealed bodies and joint requests, with weakening
-to the final signature. Semantic validity additionally requires a
-model of the starting signature. The first open implementation step
-is to show that each production parse returns a handle decoding to the
-syntax at its byte range, including binders and restored name scopes.
-The storage, recursive call and inductive block obligations remain open
-for the full implementation theorem.
+[PtProject](../toolchain/reciprocity/meta/parser-state.goal) and
+[PtRestored](../toolchain/reciprocity/meta/active-results.goal) thread
+the modeled name array through nested calls, including binder pushes,
+pops and lookahead. [PySound](../toolchain/reciprocity/meta/prefix-sound.goal)
+uses an empty name history at entry, derives the two declaration sections
+and checks the source intervals, typing and validity of logged requests.
+[PoPlainSound](../toolchain/reciprocity/meta/plain-sound.goal) covers
+interleaved declarations and checks. It proves existence of an installed
+theorem even when no checks occur. [JpArchive](../toolchain/reciprocity/meta/joint-prefix.goal)
+aligns the two modeled name histories and composes the three joint
+loops with archive replay under the graph and archive assumptions.
+
+The first open step is constructing these traces from the production
+readers. Relate array writes and newest-first lookup on the actual
+three- and four-word rows to the functional updates. Prove initialization,
+the handle and decoder invariants and agreement of name encodings with
+the imported graph. The recursive checks, cache transitions, archive
+primitives and indexed family obligations also require implementation
+proofs before acceptance alone can imply soundness.
 
 ```sh
 PATH=/usr/bin:/bin sh examples/learn-reciprocity/check.sh metatheory
 SANITIZE=1 PATH=/usr/bin:/bin sh examples/learn-reciprocity/check.sh metatheory
+PATH=/usr/bin:/bin sh examples/learn-reciprocity/check.sh dependent
+PATH=/usr/bin:/bin sh examples/learn-reciprocity/check.sh
 ```
 
-Normal and sanitizer runs each replayed 1,305 theorems with 484
-required conclusions and rejected 176 invalid inputs. These counts
-measure the size of the independent checker suite. Executable path
-coverage remains an open proof obligation.
+Normal and sanitizer replay each checked 1,697 theorems with 813
+required conclusions and rejected 293 invalid inputs. The separate
+dependent tests rejected 68 invalid certificates and six invalid
+plain streams. They accepted interleaved checks and declarations.
+These counts measure suite size. Executable path coverage remains
+an open proof obligation.
 
 ## Standalone prime root counts
 

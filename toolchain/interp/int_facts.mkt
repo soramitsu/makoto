@@ -1,0 +1,741 @@
+// Facts about runs, for tests: a script of requests about one program and
+// one answer for each. Every request is printed after `> `, then what
+// happened. Values are written as in int_cases, and vectors, boxes, shared,
+// missing and unknown values also have a form here.
+//
+//   set NAME VALUE            steps depth output workspace records spec-steps
+//                             spec-depth seed; check and orders take on or off
+//   set alloc never|at N,..|seed N
+//   world JSON                the inputs of clock, random and environment
+//   inputs                    what is known about them
+//   call FUNCTION ARGS [GHOSTS]
+//   nested FUNCTION DEPTH LEAF [FUEL]
+//                             a call with a chain of borrowed nodes, too deep
+//                             to be written as text
+//   entry                     the entry point, without its preconditions
+//   test FUNCTION             a #[test] function
+//   example K                 the obligations and the run of an example
+//   constants
+//   clause FUNCTION K ENTRY [FINAL [RESULT]]
+//                             the value of a postcondition. ENTRY is - when
+//                             there is no entry state.
+//   same FUNCTION I J         whether two postconditions are equal but for
+//                             their places in the source
+//   candidate FUNCTION K ENTRY [FINAL [RESULT]]
+//   normalize FUNCTION
+//   model FUNCTION            the digest of its contract model
+//   cases                     the check of all contract cases and models
+//   states FUNCTION SITE:LOCAL,.. ..
+//                             states of a closed test under those contracts
+//   validate                  whether the program is well-formed Core. The other
+//                             requests do not ask.
+//   stride FUNCTION           the size of an array element of its result type
+//   well-formed FUNCTION VALUE
+//                             whether a value of the type of its first parameter
+//                             has the type of its second one
+//   spans                     executable spans and whether they were reached
+use image::Image;
+use image::get;
+use image::len;
+use image::item;
+use core_types::put;
+use core_types::put_name;
+use int_heap::Heap;
+use int_heap::V;
+use int_heap::put_word;
+use int_state::Exec;
+
+pub fn is(a: &[u8], b: &[u8]) -> bool { std::byte_index::compare(&a,&b) == 0 }
+
+fn say(out: &mut Vec<u8>, word: &[u8], n: u64) uses alloc {
+    put(&mut out,&word);
+    put_word(&mut out,n);
+}
+
+// ---- Requests ----------------------------------------------------------------------------
+
+// The end of the word that starts at `at`. A word in quotes or brackets may
+// hold spaces nowhere, so a space always ends it.
+fn word_end(line: &[u8], at: usize) -> usize {
+    let mut end = at;
+    while end < line.len() && line[end] != 32 { end += 1; }
+    end
+}
+
+// Word k of a line, empty when there is none.
+fn word(line: &[u8], k: usize, out: &mut Vec<u8>) uses alloc {
+    let mut at = 0usize;
+    for i in 0usize..k {
+        at = word_end(&line,at);
+        if at < line.len() { at += 1; }
+    }
+    let end = word_end(&line,at);
+    put(&mut out,&line[at..end]);
+}
+
+pub const NO_FUNCTION: u64 = 18446744073709551615;
+
+// The number of the function `module::item`.
+pub fn function(p: &Image, name: &[u8]) -> u64 uses alloc {
+    let fns = get(&p,p.root,core_ids::PROGRAM_FNS);
+    for i in 0usize..len(&p,fns) {
+        let mut have: Vec<u8> = vec_new();
+        int_state::item_name(&p,item(&p,fns,i),&mut have);
+        if is(&have,&name) { return i as u64; }
+    }
+    NO_FUNCTION
+}
+
+fn number(s: &[u8]) -> u64 {
+    match std::decimal::parse_u64(&s) { Some(n) => n, None => 18446744073709551615, }
+}
+
+// ---- Values --------------------------------------------------------------------------------
+
+fn put_value(h: &mut Heap, v: V, out: &mut Vec<u8>) uses alloc {
+    if v.t & 31 == int_heap::EMPTY { put(&mut out,b"_"); return; }
+    if int_eval::is_failure(v) {
+        if int_eval::is_unknown(v) { put(&mut out,b"unknown: "); } else { put(&mut out,b"ill-defined: "); }
+        int_heap::put_text(&h,v.d,&mut out);
+        return;
+    }
+    let mut text: Vec<u8> = vec_new();
+    if int_cases::put_wide(&mut h,v,&mut text) { put(&mut out,&text); return; }
+    int_eval::describe(&mut h,v,&mut out,200);
+}
+
+// The parameters of a function that are ghost, or those that are not.
+fn parameter_types(p: &Image, f: u64, hidden: bool, all: bool, out: &mut Vec<u64>) uses alloc {
+    let params = get(&p,f,core_ids::FUNC_PARAMS);
+    let locals = get(&p,f,core_ids::FUNC_LOCALS);
+    for i in 0usize..len(&p,params) {
+        if !all && (get(&p,item(&p,params,i),core_ids::PARAM_MODE) == core_ids::PARAMMODE_GHOST) != hidden { continue; }
+        let t = get(&p,item(&p,locals,i),core_ids::LOCALDECL_TY);
+        let ok = vec_try_reserve(&mut out,1);
+        assert ok;
+        vec_push(&mut out,t);
+    }
+}
+
+// Two cells for each element of a block.
+fn cells_of(h: &Heap, v: V, out: &mut Vec<u64>) uses alloc {
+    let n = 2*int_heap::len(&h,v.d);
+    int_heap::grow(&mut out,n);
+    for i in 0usize..n { out[i] = h.cells[(v.d as usize)+int_heap::HEAD+i]; }
+}
+
+// ---- Runs -----------------------------------------------------------------------------------
+
+fn put_records(x: &Exec, p: &Image, list: &Vec<u64>, kind: &[u8], out: &mut Vec<u8>) uses alloc {
+    let mut k = 0usize;
+    while k < list.len() {
+        put(&mut out,&kind);
+        if list[k+int_state::R_CHECKED] != 0 { int_run::put_check(&p,&list[k..k+int_state::RECORD],&mut out); }
+        else {
+            put_name(&p,list[k+int_state::R_ITEM],&mut out);
+            say(&mut out,b"#s",list[k+int_state::R_SITE]);
+        }
+        if list[k+int_state::R_REASON] != 0 { put(&mut out,b": "); int_heap::put_text(&x.h,list[k+int_state::R_REASON],&mut out); }
+        put(&mut out,b"\n");
+        k += int_state::RECORD;
+    }
+}
+
+fn hex(out: &mut Vec<u8>, digit: u8) uses alloc {
+    let text = [if digit < 10 { digit+48 } else { digit+87 }];
+    put(&mut out,&text);
+}
+
+// Bytes in quotes, with \n, \", \\ and \xNN for whatever is not printable.
+fn put_quoted(out: &mut Vec<u8>, name: &[u8], bytes: &[u8]) uses alloc {
+    if bytes.len() == 0 { return; }
+    put(&mut out,&name);
+    put(&mut out,b"\"");
+    for i in 0usize..bytes.len() {
+        let b = bytes[i];
+        if b == 10 { put(&mut out,b"\\n"); }
+        else if b == 34 || b == 92 { put(&mut out,b"\\"); put(&mut out,&bytes[i..i+1]); }
+        else if b >= 32 && b < 127 { put(&mut out,&bytes[i..i+1]); }
+        else {
+            put(&mut out,b"\\x");
+            hex(&mut out,b >> 4);
+            hex(&mut out,b & 15);
+        }
+    }
+    put(&mut out,b"\"\n");
+}
+
+// A counter has a line unless it is zero.
+fn counter(out: &mut Vec<u8>, name: &[u8], n: u64) uses alloc {
+    if n != 0 { say(&mut out,&name,n); put(&mut out,b"\n"); }
+}
+
+fn put_run(x: &mut Exec, p: &Image, returned: bool, out: &mut Vec<u8>) uses alloc {
+    if returned {
+        put(&mut out,b"returned ");
+        let v = x.returned;
+        put_value(&mut x.h,v,&mut out);
+    }
+    else if x.stop == int_state::FAULTED { put(&mut out,b"fault "); int_run::put_fault(&x,&p,&mut out); }
+    else if x.stop == int_state::INCONCLUSIVE { put(&mut out,b"inconclusive "); put(&mut out,&x.stop_text); }
+    else if int_show::is_broken(&x) { int_show::put_internal(&x,&mut out); }
+    else { int_run::put_limit(&x,&mut out); }
+    put(&mut out,b"\n");
+    counter(&mut out,b"steps ",x.steps);
+    counter(&mut out,b"allocations ",x.allocations);
+    counter(&mut out,b"spawned ",x.s.spawned);
+    counter(&mut out,b"held ",x.held);
+    counter(&mut out,b"failed ",x.failed);
+    counter(&mut out,b"unknown ",x.unknown);
+    counter(&mut out,b"undefined ",x.ill_defined);
+    counter(&mut out,b"unexplored ",x.unexplored);
+    counter(&mut out,b"dropped ",x.dropped);
+    put_records(&x,&p,&x.violations,b"violation ",&mut out);
+    put_records(&x,&p,&x.undecided,b"undecided ",&mut out);
+    put_records(&x,&p,&x.domain,b"ill-defined ",&mut out);
+    put_records(&x,&p,&x.conformance,b"nonconforming ",&mut out);
+    put_quoted(&mut out,b"output ",&x.out);
+    put_quoted(&mut out,b"errors ",&x.err);
+    if x.comparing {
+        put(&mut out,b"orders");
+        for i in 0usize..x.orders.len() {
+            if x.orders[i] == 0 { put(&mut out,b" <"); } else if x.orders[i] == 1 { put(&mut out,b" ="); } else { put(&mut out,b" >"); }
+        }
+        put(&mut out,b"\n");
+    }
+}
+
+// A chain of `depth` nodes whose fields are a number and two optional boxed
+// children, with the innermost number `leaf` and children on alternating
+// sides, or of nodes with a vector of children, where `leaf` is the capacity
+// that the vector around the innermost node claims.
+fn chain(h: &mut Heap, p: &Image, ty: u64, depth: u64, leaf: u64) -> V uses alloc {
+    let id = image::payload(&p,ty);
+    let node = int_heap::STRUCT | (id << 32);
+    let fields = int_types::struct_fields(&p,id);
+    let first = int_types::field_type(&p,fields,0);
+    let mut all = V { t: 0, d: 0 };
+    if image::tag(&p,first) == core_ids::TY_VEC {
+        let bare = V { t: int_heap::VECTOR, d: int_heap::block(&mut h,0,0) };
+        all = int_heap::wrap_one(&mut h,node,bare);
+        for i in 0u64..depth {
+            all = int_heap::wrap_one(&mut h,int_heap::VECTOR,all);
+            h.cells[(all.d as usize)+int_heap::EXTRA] = if i == 0 { leaf } else { 1u64 };
+            all = int_heap::wrap_one(&mut h,node,all);
+        }
+        return all;
+    }
+    let kind = image::payload(&p,first);
+    for i in 0u64..depth {
+        let none = int_heap::plain(int_heap::NONE);
+        let mut child = none;
+        if i > 0 {
+            child = int_heap::wrap_one(&mut h,int_heap::BOXED,all);
+            child = int_heap::wrap_one(&mut h,int_heap::SOME,child);
+        }
+        all = int_heap::wrap_one(&mut h,node,int_heap::number(kind,if i == 0 { leaf } else { 0u64 }));
+        all = int_heap::push(&mut h,all,if i%2 == 0 { child } else { none });
+        all = int_heap::push(&mut h,all,if i%2 == 0 { none } else { child });
+    }
+    all
+}
+
+// The model, cases and projected states of int_contract.
+fn contracts(x: &mut Exec, p: &Image, line: &[u8], out: &mut Vec<u8>) uses alloc, io {
+    let mut name: Vec<u8> = vec_new();
+    word(&line,1,&mut name);
+    let mut fid = NO_FUNCTION;
+    if name.len() > 0 {
+        fid = function(&p,&name);
+        if fid == NO_FUNCTION { put(&mut out,b"error no function\n"); return; }
+    }
+    if line[0] == 109 {
+        match int_model::digest(&p,fid) { Some(d) => { put(&mut out,&d); }, None => { put(&mut out,b"none"); }, }
+        put(&mut out,b"\n");
+        return;
+    }
+    let t = int_contract::check(&mut x,&p);
+    if t.message.len() > 0 {
+        put(&mut out,&t.message);
+        say(&mut out,b" at ",get(&p,t.span,core_ids::SPAN_LO));
+        say(&mut out,b"..",get(&p,t.span,core_ids::SPAN_HI));
+        put(&mut out,b"\n");
+        defaults(&mut x);
+        return;
+    }
+    if fid == NO_FUNCTION { put(&mut out,b"checked\n"); defaults(&mut x); return; }
+    // The rows of the request: a site, a number of locals and the locals.
+    let mut wanted: Vec<u64> = vec_new();
+    let mut k = 2usize;
+    while true {
+        let mut one: Vec<u8> = vec_new();
+        word(&line,k,&mut one);
+        if one.len() == 0 { break; }
+        let mut colon = 0usize;
+        while colon < one.len() && one[colon] != 58 { colon += 1; }
+        let mut locals: Vec<u64> = vec_new();
+        if colon < one.len() { positions(&mut locals,&one[colon+1..one.len()]); }
+        let row = wanted.len();
+        int_heap::grow(&mut wanted,row+2+locals.len());
+        wanted[row] = number(&one[0..colon]);
+        wanted[row+1] = locals.len() as u64;
+        for i in 0usize..locals.len() { wanted[row+2+i] = locals[i]; }
+        while wanted.len() > row+2+locals.len() { let spare = vec_remove(&mut wanted,row+2+locals.len()); }
+        k += 1;
+    }
+    let s = int_contract::project(&mut x,&p,&t,fid,&wanted);
+    if !s.known { put(&mut out,b"none\n"); }
+    else if s.modeled { put(&mut out,b"states from models\n"); }
+    else { put(&mut out,b"states from cases\n"); }
+    let mut r = 0usize;
+    while r < s.rows.len() {
+        say(&mut out,b"at ",s.rows[r]);
+        let n = s.rows[r+1] as usize;
+        r += 2;
+        for i in 0usize..n {
+            say(&mut out,b" ",s.rows[r]);
+            put(&mut out,b"=");
+            put_value(&mut x.h,V { t: s.rows[r+1], d: s.rows[r+2] },&mut out);
+            r += 3;
+        }
+        put(&mut out,b"\n");
+    }
+    int_contract::release(&mut x,&s);
+    defaults(&mut x);
+}
+
+fn call(x: &mut Exec, p: &Image, line: &[u8], out: &mut Vec<u8>) uses alloc, io {
+    let mut name: Vec<u8> = vec_new();
+    word(&line,1,&mut name);
+    let fid = function(&p,&name);
+    if fid == NO_FUNCTION { put(&mut out,b"error no function\n"); return; }
+    let f = item(&p,get(&p,p.root,core_ids::PROGRAM_FNS),fid as usize);
+    let mut text: Vec<u8> = vec_new();
+    let mut ghosts: Vec<u8> = vec_new();
+    word(&line,2,&mut text);
+    // The words after a nested call are its leaf and fuel.
+    if line[0] != 110 { word(&line,3,&mut ghosts); }
+    if ghosts.len() == 0 { put(&mut ghosts,b"()"); }
+    let mut types: Vec<u64> = vec_new();
+    let mut ghost_types: Vec<u64> = vec_new();
+    parameter_types(&p,f,false,false,&mut types);
+    parameter_types(&p,f,true,false,&mut ghost_types);
+    int_state::reset(&mut x);
+    let mut args = int_heap::plain(int_heap::EMPTY);
+    if line[0] == 110 {
+        let mut leaf: Vec<u8> = vec_new();
+        let mut fuel: Vec<u8> = vec_new();
+        word(&line,3,&mut leaf);
+        word(&line,4,&mut fuel);
+        let v = chain(&mut x.h,&p,types[0],number(&text),number(&leaf));
+        args = int_heap::push(&mut x.h,int_heap::plain(int_heap::ARRAY),v);
+        if fuel.len() > 0 { args = int_heap::push(&mut x.h,args,int_heap::number(core_ids::INTTY_U64,number(&fuel))); }
+    }
+    else { args = int_cases::decode_wide(&mut x.h,&p,&types,&text); }
+    let more = int_cases::decode_wide(&mut x.h,&p,&ghost_types,&ghosts);
+    if args.t == int_heap::EMPTY || more.t == int_heap::EMPTY { put(&mut out,b"error arguments not understood\n"); return; }
+    let mut a: Vec<u64> = vec_new();
+    let mut g: Vec<u64> = vec_new();
+    cells_of(&x.h,args,&mut a);
+    cells_of(&x.h,more,&mut g);
+    let mut message: Vec<u8> = vec_new();
+    let frame = int_run::prepare(&mut x,&p,fid,&a,&g,&mut message);
+    if frame == 0 { put(&mut out,b"error "); put(&mut out,&message); put(&mut out,b"\n"); }
+    else {
+        let returned = int_run::call(&mut x,&p,frame,true);
+        put_run(&mut x,&p,returned,&mut out);
+        let params = get(&p,f,core_ids::FUNC_PARAMS);
+        for k in 0usize..len(&p,params) {
+            if !returned || get(&p,item(&p,params,k),core_ids::PARAM_MODE) != core_ids::PARAMMODE_REFMUT { continue; }
+            say(&mut out,b"parameter ",k as u64);
+            put(&mut out,b" ");
+            let v = int_run::referent(&x,&p,k);
+            put_value(&mut x.h,v,&mut out);
+            put(&mut out,b"\n");
+        }
+    }
+    int_heap::release(&mut x.h,args);
+    int_heap::release(&mut x.h,more);
+}
+
+fn entry(x: &mut Exec, p: &Image, out: &mut Vec<u8>) uses alloc, io {
+    let e = get(&p,p.root,core_ids::PROGRAM_ENTRY);
+    if e == 0 { put(&mut out,b"error the program has no entry point\n"); return; }
+    int_state::reset(&mut x);
+    let frame = int_state::new_frame(&mut x,&p,e-1);
+    let returned = int_run::call(&mut x,&p,frame,false);
+    put_run(&mut x,&p,returned,&mut out);
+    if returned { say(&mut out,b"exit ",int_run::exit_status(&x)); put(&mut out,b"\n"); }
+}
+
+// A #[test] function, run as `core-run test` does.
+fn test(x: &mut Exec, p: &Image, line: &[u8], out: &mut Vec<u8>) uses alloc, io {
+    let mut name: Vec<u8> = vec_new();
+    word(&line,1,&mut name);
+    let fid = function(&p,&name);
+    if fid == NO_FUNCTION { put(&mut out,b"error no function\n"); return; }
+    if get(&p,item(&p,get(&p,p.root,core_ids::PROGRAM_FNS),fid as usize),core_ids::FUNC_TEST) == 0 { put(&mut out,b"error not a test\n"); return; }
+    int_state::reset(&mut x);
+    let frame = int_state::new_frame(&mut x,&p,fid);
+    let returned = int_run::call(&mut x,&p,frame,false);
+    put_run(&mut x,&p,returned,&mut out);
+}
+
+// The obligations of a companion example, then its run.
+fn companion(x: &mut Exec, p: &Image, line: &[u8], out: &mut Vec<u8>) uses alloc, io {
+    let mut place: Vec<u8> = vec_new();
+    word(&line,1,&mut place);
+    let i = number(&place);
+    if i >= len(&p,get(&p,p.root,core_ids::PROGRAM_EXAMPLES)) as u64 { put(&mut out,b"error no example\n"); return; }
+    int_state::reset(&mut x);
+    let e = int_run::run_example(&mut x,&p,i as usize);
+    let mut k = 0usize;
+    let mut at = 0usize;
+    while k < e.checks.len() {
+        let end = e.checks[k+2] as usize;
+        let verdict = e.checks[k+1];
+        if verdict == int_state::HOLDS { put(&mut out,b"check holds"); }
+        else if verdict == int_state::FAILS { put(&mut out,b"check fails"); }
+        else {
+            if verdict == int_state::UNDECIDED { put(&mut out,b"check unknown "); } else { put(&mut out,b"check ill-defined "); }
+            put(&mut out,&e.text[at..end]);
+        }
+        put(&mut out,b"\n");
+        at = end;
+        k += 3;
+    }
+    if e.ran { let returned = x.stop == int_state::RUNNING; put_run(&mut x,&p,returned,&mut out); }
+    if e.compared { if e.matches { put(&mut out,b"matches yes\n"); } else { put(&mut out,b"matches no\n"); } }
+    if e.differs != 0 {
+        if e.differs == 1 { put(&mut out,b"differs result "); } else { say(&mut out,b"differs ",e.differs-2); put(&mut out,b" "); }
+        put_value(&mut x.h,e.stated,&mut out);
+        put(&mut out,b" ");
+        put_value(&mut x.h,e.observed,&mut out);
+        put(&mut out,b"\n");
+    }
+    int_run::release_example(&mut x,&e);
+}
+
+fn put_constants(p: &Image, list: &Vec<u64>, kind: &[u8], text: &[u8], out: &mut Vec<u8>) uses alloc {
+    let mut k = 0usize;
+    let mut at = 0usize;
+    while k < list.len() {
+        put(&mut out,&kind);
+        put_name(&p,list[k],&mut out);
+        put(&mut out,b": ");
+        let end = list[k+2] as usize;
+        put(&mut out,&text[at..end]);
+        put(&mut out,b"\n");
+        at = end;
+        k += 3;
+    }
+}
+
+fn constants(x: &mut Exec, p: &Image, out: &mut Vec<u8>) uses alloc {
+    int_state::reset(&mut x);
+    let c = int_run::check_constants(&mut x,&p);
+    say(&mut out,b"predicates ",c.predicates);
+    put(&mut out,b"\n");
+    put_constants(&p,&c.bad,b"inconsistent ",&c.text,&mut out);
+    put_constants(&p,&c.undecided,b"undecided ",&c.reasons,&mut out);
+}
+
+// ---- Clauses ----------------------------------------------------------------------------------
+
+// The value of a postcondition for proposed tuples of parameters. `_` leaves
+// a slot out: of the entry, or of the final values where the entry stands.
+fn clause(x: &mut Exec, p: &Image, line: &[u8], out: &mut Vec<u8>) uses alloc {
+    let mut first: Vec<u8> = vec_new();
+    let mut name: Vec<u8> = vec_new();
+    let mut place: Vec<u8> = vec_new();
+    let mut before: Vec<u8> = vec_new();
+    let mut after: Vec<u8> = vec_new();
+    let mut answer: Vec<u8> = vec_new();
+    word(&line,0,&mut first);
+    word(&line,1,&mut name);
+    word(&line,2,&mut place);
+    word(&line,3,&mut before);
+    word(&line,4,&mut after);
+    word(&line,5,&mut answer);
+    let bounded = is(&first,b"candidate");
+    let fid = function(&p,&name);
+    if fid == NO_FUNCTION { put(&mut out,b"error no function\n"); return; }
+    let f = item(&p,get(&p,p.root,core_ids::PROGRAM_FNS),fid as usize);
+    let clauses = get(&p,f,core_ids::FUNC_ENSURES);
+    let k = number(&place);
+    if k >= len(&p,clauses) as u64 { put(&mut out,b"error no clause\n"); return; }
+    let mut types: Vec<u64> = vec_new();
+    parameter_types(&p,f,false,true,&mut types);
+    int_state::reset(&mut x);
+    let stateless = is(&before,b"-");
+    let mut entry = int_heap::plain(int_heap::EMPTY);
+    if stateless { entry = int_cases::decode_wide(&mut x.h,&p,&types,&after); }
+    else { entry = int_cases::decode_wide(&mut x.h,&p,&types,&before); }
+    let mut last = entry;
+    if after.len() == 0 { int_heap::retain(&mut x.h,last); } else { last = int_cases::decode_wide(&mut x.h,&p,&types,&after); }
+    let mut value = int_heap::plain(int_heap::EMPTY);
+    let mut good = entry.t != int_heap::EMPTY && last.t != int_heap::EMPTY;
+    if good && answer.len() > 0 {
+        let ret = [get(&p,f,core_ids::FUNC_RET)];
+        value = int_cases::one_wide(&mut x.h,&p,ret[0],&answer);
+        good = value.t != int_heap::EMPTY;
+    }
+    if !good { put(&mut out,b"error values not understood\n"); return; }
+    let prop = get(&p,item(&p,clauses,k as usize),core_ids::CLAUSE_PROP);
+    if bounded {
+        let v = int_candidate::evaluate(&mut x,&p,prop,entry,last,value);
+        put(&mut out,b"value ");
+        if v.t == int_heap::EMPTY { put(&mut out,b"none"); } else { put_value(&mut x.h,v,&mut out); }
+        int_heap::release(&mut x.h,v);
+    } else {
+        int_candidate::state(&mut x,entry,last,value);
+        let kept = x.e.before;
+        if stateless { x.e.before = int_eval::NO_STATE; }
+        let v = int_eval::evaluate(&mut x.e,&mut x.h,&p,prop);
+        x.e.before = kept;
+        put(&mut out,b"value ");
+        put_value(&mut x.h,v,&mut out);
+        say(&mut out,b"\nspec-steps ",x.e.steps);
+        int_heap::release(&mut x.h,v);
+        int_candidate::finish(&mut x);
+    }
+    put(&mut out,b"\n");
+    int_heap::release(&mut x.h,entry);
+    int_heap::release(&mut x.h,last);
+    int_heap::release(&mut x.h,value);
+}
+
+fn same(p: &Image, line: &[u8], out: &mut Vec<u8>) uses alloc {
+    let mut name: Vec<u8> = vec_new();
+    let mut first: Vec<u8> = vec_new();
+    let mut second: Vec<u8> = vec_new();
+    word(&line,1,&mut name);
+    word(&line,2,&mut first);
+    word(&line,3,&mut second);
+    let fid = function(&p,&name);
+    if fid == NO_FUNCTION { put(&mut out,b"error no function\n"); return; }
+    let clauses = get(&p,item(&p,get(&p,p.root,core_ids::PROGRAM_FNS),fid as usize),core_ids::FUNC_ENSURES);
+    let i = number(&first);
+    let j = number(&second);
+    if i >= len(&p,clauses) as u64 || j >= len(&p,clauses) as u64 { put(&mut out,b"error no clause\n"); return; }
+    let a = get(&p,item(&p,clauses,i as usize),core_ids::CLAUSE_PROP);
+    let b = get(&p,item(&p,clauses,j as usize),core_ids::CLAUSE_PROP);
+    if int_eval::same_expression(&p,a,b) { put(&mut out,b"value true\n"); } else { put(&mut out,b"value false\n"); }
+}
+
+fn normalize(x: &mut Exec, p: &Image, line: &[u8], out: &mut Vec<u8>) uses alloc, io {
+    let mut name: Vec<u8> = vec_new();
+    word(&line,1,&mut name);
+    let fid = function(&p,&name);
+    if fid == NO_FUNCTION { put(&mut out,b"error no function\n"); return; }
+    let mut sites: Vec<u64> = vec_new();
+    if !int_normal::closed_assertions(&p,fid,&mut sites) { put(&mut out,b"not a closed test\n"); return; }
+    put(&mut out,b"sites");
+    for i in 0usize..sites.len() { say(&mut out,b" ",sites[i]); }
+    put(&mut out,b"\n");
+    // `set steps` and `set spec-steps` can only lower the bounds.
+    let steps = if x.max_steps < int_normal::MAX_STEPS && x.max_steps != 10000000 { x.max_steps } else { int_normal::MAX_STEPS };
+    let deep = if x.e.max_steps < int_normal::MAX_SPEC_STEPS { x.e.max_steps } else { int_normal::MAX_SPEC_STEPS };
+    int_normal::bounds(&mut x,steps,deep);
+    if int_normal::reduce(&mut x,&p,fid) {
+        say(&mut out,b"reduced steps ",x.steps);
+        put(&mut out,b" visits");
+        for i in 0usize..sites.len() {
+            let s = sites[i] as usize;
+            if s < x.visits.len() && x.visits[s] > 0 { say(&mut out,b" ",sites[i]); say(&mut out,b":",x.visits[s]); }
+        }
+    } else { put(&mut out,b"open"); }
+    put(&mut out,b"\n");
+    defaults(&mut x);
+}
+
+fn spans(x: &Exec, p: &Image, out: &mut Vec<u8>) uses alloc {
+    let rows = int_cover::spans(&x,&p);
+    let mut k = 0usize;
+    while k+4 <= rows.len() {
+        say(&mut out,b"span ",rows[k]);
+        say(&mut out,b":",rows[k+1]);
+        say(&mut out,b"-",rows[k+2]);
+        if rows[k+3] != 0 { put(&mut out,b" reached\n"); } else { put(&mut out,b" missed\n"); }
+        k += 4;
+    }
+}
+
+// ---- Settings -----------------------------------------------------------------------------------
+
+pub fn defaults(x: &mut Exec) {
+    x.max_steps = 10000000;
+    x.max_call_depth = 2000;
+    x.max_output = 67108864;
+    x.max_workspace = 2097152;
+    x.max_records = 1000;
+    x.explicit_depth = false;
+    x.check = true;
+    x.live = false;
+    x.sched_seed = 0;
+    x.alloc_mode = int_state::NEVER_FAILS;
+    x.comparing = false;
+    x.e.max_steps = 2000000;
+    x.e.max_depth = 1000;
+}
+
+fn positions(list: &mut Vec<u64>, s: &[u8]) uses alloc {
+    int_heap::drain(&mut list);
+    let mut at = 0usize;
+    while at < s.len() {
+        let mut end = at;
+        while end < s.len() && s[end] != 44 { end += 1; }
+        let ok = vec_try_reserve(&mut list,1);
+        assert ok;
+        vec_push(&mut list,number(&s[at..end]));
+        at = end+1;
+    }
+}
+
+fn set(x: &mut Exec, p: &Image, line: &[u8]) -> bool uses alloc {
+    let mut name: Vec<u8> = vec_new();
+    let mut value: Vec<u8> = vec_new();
+    let mut more: Vec<u8> = vec_new();
+    word(&line,1,&mut name);
+    word(&line,2,&mut value);
+    word(&line,3,&mut more);
+    if is(&name,b"alloc") {
+        if is(&value,b"never") { x.alloc_mode = int_state::NEVER_FAILS; return true; }
+        if is(&value,b"seed") { x.alloc_mode = int_state::FAILS_BY_SEED; x.alloc_number = number(&more); return true; }
+        if !is(&value,b"at") { return false; }
+        x.alloc_mode = int_state::FAILS_AT_THESE;
+        positions(&mut x.alloc_positions,&more);
+        return true;
+    }
+    if is(&name,b"defaults") {
+        defaults(&mut x);
+        let nothing = int_world::world();
+        int_world::copy(&nothing,&mut x.w);
+        x.covering = false;
+        int_heap::drain(&mut x.covered);
+        return true;
+    }
+    let on = is(&value,b"on");
+    if is(&name,b"check") { x.check = on; return on || is(&value,b"off"); }
+    if is(&name,b"orders") { x.comparing = on; return on || is(&value,b"off"); }
+    if is(&name,b"cover") { if on { int_cover::start(&mut x,&p); } return on; }
+    if value.len() == 0 { return false; }
+    let n = number(&value);
+    if is(&name,b"steps") { x.max_steps = n; return true; }
+    // A limit set by hand also applies to structural recursion.
+    if is(&name,b"depth") { x.max_call_depth = n; x.explicit_depth = true; return true; }
+    if is(&name,b"output") { x.max_output = n; return true; }
+    if is(&name,b"workspace") { x.max_workspace = n; return true; }
+    if is(&name,b"records") { x.max_records = n; return true; }
+    if is(&name,b"spec-steps") { x.e.max_steps = n; return true; }
+    if is(&name,b"spec-depth") { x.e.max_depth = n; return true; }
+    if is(&name,b"seed") { x.sched_seed = n; return true; }
+    false
+}
+
+fn world(x: &mut Exec, text: &[u8], out: &mut Vec<u8>) uses alloc {
+    let mut message: Vec<u8> = vec_new();
+    let mut w = int_world::world();
+    if int_world::parse(&text,&mut w,&mut message) { int_world::copy(&w,&mut x.w); return; }
+    put(&mut out,b"error ");
+    put(&mut out,&message);
+    put(&mut out,b"\n");
+}
+
+fn inputs(w: &int_world::World, out: &mut Vec<u8>) uses alloc {
+    let mut k = 0usize;
+    while k < w.env.len() {
+        put_quoted(&mut out,b"name ",&w.bytes[w.env[k] as usize..w.env[k+1] as usize]);
+        put_quoted(&mut out,b"value ",&w.bytes[w.env[k+1] as usize..w.env[k+2] as usize]);
+        k += 3;
+    }
+    k = 0;
+    while k < w.args.len() {
+        put_quoted(&mut out,b"argument ",&w.bytes[w.args[k] as usize..w.args[k+1] as usize]);
+        k += 2;
+    }
+    for i in 0usize..w.steady.len() { say(&mut out,b"steady ",w.steady[i]); put(&mut out,b"\n"); }
+    for i in 0usize..w.unix.len() {
+        let n = w.unix[i];
+        if n >> 63 == 1 { say(&mut out,b"unix -",0u64 -% n); } else { say(&mut out,b"unix ",n); }
+        put(&mut out,b"\n");
+    }
+    put_quoted(&mut out,b"random ",&w.random);
+}
+
+// Questions about types.
+fn types(x: &mut Exec, p: &Image, line: &[u8], out: &mut Vec<u8>) uses alloc {
+    let mut name: Vec<u8> = vec_new();
+    let mut text: Vec<u8> = vec_new();
+    word(&line,1,&mut name);
+    word(&line,2,&mut text);
+    let fid = function(&p,&name);
+    if fid == NO_FUNCTION { put(&mut out,b"error no function\n"); return; }
+    let f = item(&p,get(&p,p.root,core_ids::PROGRAM_FNS),fid as usize);
+    if text.len() == 0 {
+        let n = int_builtin::stride(&p,get(&p,f,core_ids::FUNC_RET));
+        if n == 0 { put(&mut out,b"stride none"); } else { say(&mut out,b"stride ",n); }
+        put(&mut out,b"\n");
+        return;
+    }
+    let mut kinds: Vec<u64> = vec_new();
+    parameter_types(&p,f,false,true,&mut kinds);
+    if kinds.len() != 2 { put(&mut out,b"error two parameters are needed\n"); return; }
+    let v = int_cases::one_wide(&mut x.h,&p,kinds[0],&text);
+    if v.t == int_heap::EMPTY { put(&mut out,b"error value not understood\n"); return; }
+    int_eval::fresh(&mut x.e,false);
+    int_eval::state(&mut x.e,0,0,int_eval::NO_STATE,0);
+    let r = int_eval::well_formed(&mut x.e,&mut x.h,&p,v,kinds[1]);
+    put(&mut out,b"value ");
+    put_value(&mut x.h,r,&mut out);
+    put(&mut out,b"\n");
+    int_heap::release(&mut x.h,r);
+    int_heap::release(&mut x.h,v);
+}
+
+// ---- Scripts ----------------------------------------------------------------------------------------
+
+pub fn answer(x: &mut Exec, p: &Image, line: &[u8], out: &mut Vec<u8>) uses alloc, io {
+    let mut first: Vec<u8> = vec_new();
+    word(&line,0,&mut first);
+    if is(&first,b"set") { if !set(&mut x,&p,&line) { put(&mut out,b"error unknown setting\n"); } }
+    else if is(&first,b"world") { let from = if line.len() < 6 { line.len() } else { 6 }; world(&mut x,&line[from..line.len()],&mut out); }
+    else if is(&first,b"call") || is(&first,b"nested") { call(&mut x,&p,&line,&mut out); }
+    else if is(&first,b"entry") { entry(&mut x,&p,&mut out); }
+    else if is(&first,b"test") { test(&mut x,&p,&line,&mut out); }
+    else if is(&first,b"example") { companion(&mut x,&p,&line,&mut out); }
+    else if is(&first,b"constants") { constants(&mut x,&p,&mut out); }
+    else if is(&first,b"clause") || is(&first,b"candidate") { clause(&mut x,&p,&line,&mut out); }
+    else if is(&first,b"same") { same(&p,&line,&mut out); }
+    else if is(&first,b"normalize") { normalize(&mut x,&p,&line,&mut out); }
+    else if is(&first,b"model") || is(&first,b"cases") || is(&first,b"states") { contracts(&mut x,&p,&line,&mut out); }
+    else if is(&first,b"validate") {
+        let mut message: Vec<u8> = vec_new();
+        if int_admit::admitted(&p,&mut message) { put(&mut out,b"valid\n"); } else { put_quoted(&mut out,b"refused ",&message); }
+    }
+    else if is(&first,b"stride") || is(&first,b"well-formed") { types(&mut x,&p,&line,&mut out); }
+    else if is(&first,b"inputs") { inputs(&x.w,&mut out); }
+    else if is(&first,b"spans") { spans(&x,&p,&mut out); }
+    else { put(&mut out,b"error unknown request\n"); }
+}
+
+fn step(x: &mut Exec, p: &Image, line: &[u8]) uses alloc, io {
+    if line.len() == 0 { return; }
+    let mut out: Vec<u8> = vec_new();
+    put(&mut out,b"> ");
+    put(&mut out,&line);
+    put(&mut out,b"\n");
+    answer(&mut x,&p,&line,&mut out);
+    print_bytes(&out);
+}
+
+// Answer the lines of a script.
+pub fn script(x: &mut Exec, p: &Image, text: &[u8]) uses alloc, io {
+    let mut at = 0usize;
+    while at < text.len() {
+        let mut end = at;
+        while end < text.len() && text[end] != 10 { end += 1; }
+        step(&mut x,&p,&text[at..end]);
+        at = end+1;
+    }
+}

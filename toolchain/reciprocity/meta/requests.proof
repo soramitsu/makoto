@@ -1,0 +1,271 @@
+; The proposition handle returned by parse remains the same term
+; throughout sort inference, head normalization and the path up to
+; the final call to check. The two endpoints are different states.
+(thm PqStable
+  (Pi D KSig d MsDecode a MsWord S MsState W MsState ty KT
+    (-> (MmProp D d a S W ty) (McSame (d S a) (d W a))))
+  (fn D KSig d MsDecode a MsWord S MsState W MsState ty KT prop (MmProp D d a S W ty)
+    (let G (McSame (d S a) (d W a))
+      (prop G (fn b MsWord z MsWord U MsState V MsState start (MmReach D KNil d S)
+          infer (MmInfer D KNil d a S b U) head (MmHead D KNil d b U z V)
+          level (McSame (d V z) (KSort UvZero)) next (MmPath D KNil d V W)
+          link (McSame (d U b) ty)
+        (infer G (fn live (McLive S a) first (MmPath D KNil d S U) lb (McLive U b)
+            icall (MxOpen (MmBasis D) KNil d U McI a b)
+          (head G (fn prior (McLive U b) second (MmPath D KNil d U V) lz (McLive V z)
+              hcall (MxOpen (MmBasis D) KNil d V McW b z)
+            (MmAdvance D KNil d S W a start
+              (fn P McInv begin (P S) step (MxInductive (MmBasis D) KNil d P)
+                (next P (second P (first P begin step) step) step)) live))))))))))
+(def PqParsed (-> ByteStream BiI PaLeaf BiI BiI KT Prop)
+  (fn s ByteStream z BiI A PaLeaf (PsSyntax s z PkKey A BiZ PaEmpty BiZ)))
+(thm PqParse
+  (Pi s ByteStream z BiI A PaLeaf read PaRead node PaNode D KSig d MsDecode
+      i BiI j BiI S MsState a MsWord T MsState W MsState ty KT
+    (-> (PvReader d node read A)
+        (PrCall s z PkKey read node BiZ PaEmpty BiZ i j S a T)
+        (MmProp D d a T W ty)
+        (And (BpParse s z i j) (PqParsed s z A i j (d W a)))))
+  (fn s ByteStream z BiI A PaLeaf read PaRead node PaNode D KSig d MsDecode
+      i BiI j BiI S MsState a MsWord T MsState W MsState ty KT
+      verified (PvReader d node read A)
+      call (PrCall s z PkKey read node BiZ PaEmpty BiZ i j S a T) prop (MmProp D d a T W ty)
+    (let done (verified s z BiZ PaEmpty BiZ i j S a T call)
+    (let claim (PqParsed s z A i j (d T a))
+    (let syntax (right (McLive T a) claim (right (PaExt d S T) (And (McLive T a) claim) done))
+      (pair (BpParse s z i j) (PqParsed s z A i j (d W a))
+        (PsCursor s z PkKey A PkTag BiZ PaEmpty BiZ i j (d T a) syntax)
+        (PqStable D d a T W ty prop (PqParsed s z A i j) syntax)))))))
+
+; The command starts at u, the name occupies [b,c), and v is the
+; cursor just after ')'. The parse call starts at c and ends at e.
+(def PqReadHeader (-> ByteStream BiI BiI BiI BiI BiI MdName Prop)
+  (fn s ByteStream z BiI u BiI h BiI b BiI c BiI n MdName
+    (Pi p Prop (-> (Pi i BiI j BiI k BiI
+      (-> (BlSkip s z u i) (BiNe i z) (BlAccept s z i PfOpen j)
+          (BlWord s z j h k) (BnSlice s h k PfTag)
+          (BlWord s z k b c) (BnSlice s b c n) p)) p))))
+(def PqHeader (-> ByteStream BiI BiI BiI BiI MdName Prop)
+  (fn s ByteStream z BiI u BiI b BiI c BiI n MdName
+    (Pi p Prop (-> (Pi i BiI j BiI h BiI k BiI
+      (-> (BlSkip s z u i) (BiNe i z) (BlAccept s z i BlOpen j)
+          (BlWord s z j h k) (BnSlice s h k BnCheck)
+          (BlWord s z k b c) (BnSlice s b c n) p)) p))))
+(thm PqRead
+  (Pi s ByteStream z BiI u BiI h BiI b BiI c BiI n MdName
+    (-> (PqReadHeader s z u h b c n) (PqHeader s z u b c n)))
+  (fn s ByteStream z BiI u BiI h BiI b BiI c BiI n MdName
+      read (PqReadHeader s z u h b c n)
+      p Prop give (Pi i BiI j BiI f BiI k BiI
+        (-> (BlSkip s z u i) (BiNe i z) (BlAccept s z i BlOpen j)
+            (BlWord s z j f k) (BnSlice s f k BnCheck)
+            (BlWord s z k b c) (BnSlice s b c n) p))
+    (read p (fn i BiI j BiI k BiI (give i j h k)))))
+(def PqPlace (-> ByteStream BiI BiI PaLeaf MdName KT Prop)
+  (fn s ByteStream low BiI z BiI A PaLeaf n MdName x KT
+    (Pi p Prop (-> (Pi u BiI b BiI c BiI e BiI v BiI
+      (-> (BiLe low u) (PqHeader s z u b c n) (BiLt u b) (BiLt b c) (BiLt c e)
+          (PqParsed s z A c e x) (BlAccept s z e BlClose v) (BiLt e v) (BiLe v z) p)) p))))
+(def PqSpan (-> ByteStream BiI BiI BiI MdName Prop)
+  (fn s ByteStream u BiI b BiI c BiI n MdName
+    (And (BiLt u b) (And (BiLt b c) (BnSlice s b c n)))))
+(thm PqName
+  (-> BiInj BiSep (Pi s ByteStream z BiI u BiI b BiI c BiI n MdName
+    (-> (PqHeader s z u b c n) (PqSpan s u b c n))))
+  (fn inj BiInj sep BiSep s ByteStream z BiI u BiI b BiI c BiI n MdName
+      header (PqHeader s z u b c n)
+    (header (PqSpan s u b c n)
+      (fn i BiI j BiI h BiI k BiI skip (BlSkip s z u i) ne (BiNe i z) open (BlAccept s z i BlOpen j)
+          tag (BlWord s z j h k) key (BnSlice s h k BnCheck) name (BlWord s z k b c) bytes (BnSlice s b c n)
+        (BlWordBounds inj sep s z k b c name (PqSpan s u b c n)
+          (fn le (BiLe k b) bound (And (BiLt b c) (BiLe c z))
+            (pair (BiLt u b) (And (BiLt b c) (BnSlice s b c n))
+              (BiTrans (BiS u) k b (BdStart inj sep s z u i j h k skip open tag) le)
+              (pair (BiLt b c) (BnSlice s b c n) (left (BiLt b c) (BiLe c z) bound) bytes))))))))
+
+; Storage hypotheses are separate from calls made by the reader.
+(type PqReader (-> MsDecode PaRead PaNode Prop))
+(def PqImplements (-> PqReader PaLeaf Prop)
+  (fn F PqReader A PaLeaf (Pi d MsDecode read PaRead node PaNode
+    (-> (F d read node) (PvReader d node read A)))))
+(def PqStep (-> ByteStream BiI PqReader BcState Prop)
+  (fn s ByteStream z BiI F PqReader P BcState
+    (Pi u BiI h BiI b BiI c BiI e BiI v BiI T KsTable N MdNames p Prop i BiI Q MtLog n MdName r Prop
+        d MsDecode x MsWord a MsWord w MsState t MsState bit Prop S MsState U MsState ty KT
+        L PlStack table PlTable size BiI read PaRead node PaNode
+      (-> (P u T N p i Q) (PqReadHeader s z u h b c n) (Not (PkSmallBuiltin n))
+          (PzPacked PlSmallGlobal PlSmallBind table size L N PaEmpty)
+          (PlGlobal L s (PfStart h b) (PfEnd b c) x r bit MdTrue) (F d read node)
+          (PrCall s z PkKey read node PfDepth PaEmpty PfMode c e S a U)
+          (MmProp (KsLookup T) d a U w ty) (MdSelect bit)
+          (BlAccept s z e PfClose v) (MdCall (KsLookup T) d x a w t)
+          (MtGate MjRequest (BiLt i (BiS i)))
+          (P v T N p (BiS i) (MtAdd Q i n r d x a w t))))))
+(def PqLoop (-> ByteStream BiI BiI PqReader MtInv MtInv)
+  (fn s ByteStream low BiI z BiI F PqReader start MtInv T KsTable N MdNames p Prop i BiI Q MtLog
+    (Pi P BcState (-> (MtImplies start (P low)) (PqStep s z F P)
+      (Pi g Prop (-> (Pi last BiI (-> (P last T N p i Q) (BdStop s z last) g)) g))))))
+(def PqRun (-> ByteStream BiI BiI BiI BdReturn PqReader KsTable KsTable MdNames BiI MtLog Prop)
+  (fn s ByteStream len BiI l BiI r BiI R BdReturn F PqReader base KsTable T KsTable N MdNames i BiI Q MtLog
+    (Pi g Prop (-> (Pi p Prop (-> (BfSmall s len l r)
+      (PqLoop s (BiS r) len F (BdPrefix s R l r base) T N p i Q)
+      (MtExit p (BiLt BiZ i)) g)) g))))
+(def PqAll (-> ByteStream BiI BiI PaLeaf MtLog Prop)
+  (fn s ByteStream low BiI z BiI A PaLeaf Q MtLog
+    (Pi i BiI n MdName r Prop d MsDecode x MsWord a MsWord w MsState t MsState
+      (-> (Q i n r d x a w t) (PqPlace s low z A n (d w a))))))
+(thm PqAppend
+  (Pi s ByteStream low BiI z BiI A PaLeaf Q MtLog i BiI n MdName r Prop d MsDecode
+      x MsWord a MsWord w MsState t MsState
+    (-> (PqAll s low z A Q) (PqPlace s low z A n (d w a))
+        (PqAll s low z A (MtAdd Q i n r d x a w t))))
+  (fn s ByteStream low BiI z BiI A PaLeaf Q MtLog i BiI n MdName r Prop d MsDecode
+      x MsWord a MsWord w MsState t MsState old (PqAll s low z A Q)
+      new (PqPlace s low z A n (d w a)) j BiI m MdName h Prop k MsDecode
+      y MsWord b MsWord v MsState u MsState row (MtAdd Q i n r d x a w t j m h k y b v u)
+    (row (PqPlace s low z A m (k v b)) (old j m h k y b v u)
+      (fn eq (Pi P MtLog (-> (P i n r d x a w t) (P j m h k y b v u)))
+        (eq (fn l BiI q MdName f Prop c MsDecode o MsWord g MsWord W MsState U MsState
+          (PqPlace s low z A q (c W g))) new)))))
+(def PqInv (-> ByteStream BiI BiI PaLeaf KsTable BcState)
+  (fn s ByteStream low BiI z BiI A PaLeaf base KsTable u BiI T KsTable N MdNames p Prop i BiI Q MtLog
+    (And (BiLe low u)
+      (And (MtStage MjRequest (MtEvidence base) T N p i Q) (PqAll s low z A Q)))))
+(thm PqBegin
+  (-> BiInj BiSep (Pi s ByteStream len BiI l BiI r BiI R BdReturn A PaLeaf base KsTable
+    (MtImplies (BdPrefix s R l r base) (PqInv s (BiS r) len A base (BiS r)))))
+  (fn inj BiInj sep BiSep s ByteStream len BiI l BiI r BiI R BdReturn A PaLeaf base KsTable
+      T KsTable N MdNames p Prop i BiI Q MtLog prior (BdPrefix s R l r base T N p i Q)
+    (let H (fn n MdName a MsWord False) (let B (MtEvidence base) (let low (BiS r)
+    (let G (MtStage MjRequest B T N p i Q) (let all (PqAll s low len A Q)
+      (BdBefore inj sep s R l r base H T N p i Q prior (PqInv s low len A base low T N p i Q)
+        (fn nat (BiNat i) empty (BcAll H Q) trace (B T N p i Q)
+          (pair (BiLe low low) (And G all) (BiSelf low)
+            (pair G all (BcStart MjRequest B T N p i Q trace)
+              (fn j BiI n MdName f Prop d MsDecode x MsWord a MsWord w MsState t MsState
+                  row (Q j n f d x a w t)
+                (empty j n f d x a w t row (PqPlace s low len A n (d w a)))))))))))))))
+(thm PqPacked
+  (-> BiInj BiSep BiKeys (Pi table PlTable size BiI L PlStack N MdNames
+    (-> (PzPacked PlSmallGlobal PlSmallBind table size L N PaEmpty) (PlGood L N PaEmpty))))
+  (fn inj BiInj sep BiSep keys BiKeys table PlTable size BiI L PlStack N MdNames
+      hist (PzPacked PlSmallGlobal PlSmallBind table size L N PaEmpty)
+    (let G (PlGood L N PaEmpty) (let D (PzDepths PaEmpty)
+      (left G D (right (PlRows table size L) (And G D)
+        (PzSmallReady inj sep keys table size L N PaEmpty hist)))))))
+(thm PqAdvance
+  (-> BiInj BiSep BiKeys (Pi s ByteStream low BiI z BiI F PqReader A PaLeaf base KsTable
+    (-> (BiNat low) (PqImplements F A) (PqStep s z F (PqInv s low z A base)))))
+  (fn inj BiInj sep BiSep keys BiKeys s ByteStream low BiI z BiI F PqReader A PaLeaf base KsTable
+      nat (BiNat low) impl (PqImplements F A)
+      u BiI h BiI b BiI c BiI e BiI v BiI T KsTable N MdNames p Prop i BiI Q MtLog n MdName r Prop
+      d MsDecode x MsWord a MsWord w MsState t MsState bit Prop S MsState U MsState ty KT
+      L PlStack table PlTable size BiI read PaRead node PaNode
+      prev (PqInv s low z A base u T N p i Q) raw (PqReadHeader s z u h b c n) fresh (Not (PkSmallBuiltin n))
+      hist (PzPacked PlSmallGlobal PlSmallBind table size L N PaEmpty) found (PlGlobal L s b c x r bit MdTrue) reader (F d read node)
+      call (PrCall s z PkKey read node BiZ PaEmpty BiZ c e S a U)
+      prop (MmProp (KsLookup T) d a U w ty) flag (MdSelect bit)
+      close (BlAccept s z e BlClose v) body (MdCall (KsLookup T) d x a w t)
+      gate (MtGate MjRequest (BiLt i (BiS i)))
+    (let header (PqRead s z u h b c n raw)
+    (let B (MtEvidence base) (let trace (MtStage MjRequest B T N p i Q)
+    (let all (PqAll s low z A Q) (let next (MtAdd Q i n r d x a w t)
+    (let seq (MtStage MjRequest B T N p (BiS i) next) (let rows (PqAll s low z A next)
+    (let G (And (BiLe low v) (And seq rows))
+      (prev G (fn le (BiLe low u) prior (And trace all)
+        (PqName inj sep s z u b c n header G (fn ub (BiLt u b) name (And (BiLt b c) (BnSlice s b c n))
+          (name G (fn bc (BiLt b c) slice (BnSlice s b c n)
+            (let lb (BbWeak low b (BiEarlier low u b le ub))
+            (let scan (PlFallback L N PaEmpty s b c n x r bit MdTrue (PqPacked inj sep keys table size L N hist) (BiTrans BiZ low b nat lb) slice found)
+            (let hit (right (PlAbsent PaEmpty n) (MnScan N n x r bit MdTrue) scan)
+              (let verified (impl d read node reader)
+                (PqParse s z A read node (KsLookup T) d c e S a U w ty verified call prop G
+                  (fn cursor (BpParse s z c e) syntax (PqParsed s z A c e (d w a))
+                    (let ce (left (BiLt c e) (BiLe e z) (BpBounds inj sep s z c e cursor))
+                      (BlAcceptBounds inj sep s z e BlClose v close G (fn ev (BiLt e v) bound (BiLe v z)
+                        (pair (BiLe low v) (And seq rows)
+                          (BiTrans low b v lb (BbWeak b v (BbAdvance b c v bc (BbAdvance c e v ce ev))))
+                          (pair seq rows
+                            (BcLog MjRequest B (BbGrew MjRequest i gate) T N p i Q n r d x a w t bit U ty
+                              (left trace all prior) hit flag prop body)
+                            (PqAppend s low z A Q i n r d x a w t (right trace all prior)
+                              (fn g Prop give (Pi j BiI k BiI f BiI h BiI l BiI
+                                  (-> (BiLe low j) (PqHeader s z j k f n) (BiLt j k) (BiLt k f) (BiLt f h)
+                                      (PqParsed s z A f h (d w a)) (BlAccept s z h BlClose l) (BiLt h l) (BiLe l z) g))
+                                (give u b c e v le header ub bc ce syntax close ev bound))))))))))))))))))))))))))))))
+
+(def PqResult (-> ByteStream BiI BiI BiI PaLeaf KsTable KsTable MdNames BiI MtLog Prop)
+  (fn s ByteStream len BiI l BiI r BiI A PaLeaf base KsTable T KsTable N MdNames i BiI Q MtLog
+    (And (BfExact s len l r)
+      (And (MtCert base T N i Q) (PqAll s (BiS r) len A Q)))))
+(thm PqCertificate
+  (-> BiInj BiSep BiKeys (Pi s ByteStream len BiI l BiI r BiI R BdReturn F PqReader A PaLeaf
+      base KsTable T KsTable N MdNames i BiI Q MtLog
+    (-> (PqImplements F A) (PqRun s len l r R F base T N i Q)
+        (PqResult s len l r A base T N i Q))))
+  (fn inj BiInj sep BiSep keys BiKeys s ByteStream len BiI l BiI r BiI R BdReturn F PqReader A PaLeaf
+      base KsTable T KsTable N MdNames i BiI Q MtLog
+      impl (PqImplements F A) run (PqRun s len l r R F base T N i Q)
+    (let G (PqResult s len l r A base T N i Q) (let low (BiS r)
+    (let C (MtCert base T N i Q) (let rows (PqAll s low len A Q)
+    (let P (PqInv s low len A base) (let stage (MtStage MjRequest (MtEvidence base) T N)
+      (run G (fn p Prop frame (BfSmall s len l r)
+          loop (PqLoop s low len F (BdPrefix s R l r base) T N p i Q)
+          exit (MtExit p (BiLt BiZ i))
+        (let nat (BiNext BiZ r (right (BiNat l) (BiNat r)
+          (right (BiNat len) (And (BiNat l) (BiNat r)) (BfSmallNat s len l r frame))))
+          (loop P (PqBegin inj sep s len l r R A base) (PqAdvance inj sep keys s low len F A base nat impl)
+            G (fn last BiI final (P last T N p i Q) stop (BdStop s len last)
+              (right (BiLe low last) (And (stage p i Q) rows) final G
+                (fn trace (stage p i Q) all rows
+                  (pair (BfExact s len l r) (And C rows) (BfSmallExact inj sep s len l r frame)
+                    (pair C rows
+                      (fn g Prop give (Pi q Prop (-> (stage q i Q) (MtExit q (BiLt BiZ i)) g))
+                        (give p trace exit)) all)))))))))))))))))
+(thm PqNonempty
+  (-> BiInj BiSep BiKeys (Pi s ByteStream len BiI l BiI r BiI R BdReturn F PqReader A PaLeaf
+      base KsTable T KsTable N MdNames i BiI Q MtLog
+    (-> (PqImplements F A) (PqRun s len l r R F base T N i Q)
+      (And (MtAt Q BiZ) (And (MtRange Q i) (MtFunctional Q))))))
+  (fn inj BiInj sep BiSep keys BiKeys s ByteStream len BiI l BiI r BiI R BdReturn F PqReader A PaLeaf
+      base KsTable T KsTable N MdNames i BiI Q MtLog
+      impl (PqImplements F A) run (PqRun s len l r R F base T N i Q)
+    (let rows (PqAll s (BiS r) len A Q) (let C (MtCert base T N i Q)
+    (let cert (left C rows (right (BfExact s len l r) (And C rows)
+          (PqCertificate inj sep keys s len l r R F A base T N i Q impl run)))
+    (let out (And (MtRange Q i) (MtFunctional Q))
+      (pair (MtAt Q BiZ) out
+        (left (MtAt Q BiZ) (And (MdPrefix base T N) (And (MtRange Q i) (MtAll T N Q)))
+          (MtReplay inj sep base T N i Q cert))
+        (right (BiNat i) out (MtOrderCert inj sep base T N i Q cert)))))))))
+
+; Interpret the independent typing derivation of the same proposition
+; which the source grammar assigned to the bytes of this request.
+(thm PqSound
+  (-> VTheory VInfinity BiInj BiSep BiKeys (Pi h KH (-> (KHierarchy h) (mem VInfinite (KsType h))
+    (Pi s ByteStream len BiI l BiI r BiI R BdReturn F PqReader A PaLeaf
+        T KsTable N MdNames count BiI Q MtLog
+      (-> (PqImplements F A) (PqRun s len l r R F (MbSmall (KsType h)) T N count Q)
+        (Pi i BiI n MdName role Prop d MsDecode x MsWord a MsWord w MsState t MsState
+          (-> (Q i n role d x a w t)
+            (And (PqPlace s (BiS r) len A n (d w a))
+              (And (KxJudgment (KsLookup T) (d w x) (d w a)) (MtClaim h (d w x) (d w a)))))))))))
+  (fn th VTheory inf VInfinity inj BiInj sep BiSep keys BiKeys h KH rank (KHierarchy h)
+      bound (mem VInfinite (KsType h)) s ByteStream len BiI l BiI r BiI R BdReturn F PqReader A PaLeaf
+      T KsTable N MdNames count BiI Q MtLog impl (PqImplements F A)
+      run (PqRun s len l r R F (MbSmall (KsType h)) T N count Q)
+      i BiI n MdName role Prop d MsDecode x MsWord a MsWord w MsState t MsState row (Q i n role d x a w t)
+    (let base (MbSmall (KsType h)) (let C (MtCert base T N count Q)
+    (let rows (PqAll s (BiS r) len A Q) (let origin (PqPlace s (BiS r) len A n (d w a))
+    (let J (KxJudgment (KsLookup T) (d w x) (d w a)) (let M (MtClaim h (d w x) (d w a))
+      (right (BfExact s len l r) (And C rows)
+        (PqCertificate inj sep keys s len l r R F A base T N count Q impl run)
+        (And origin (And J M)) (fn cert C all rows
+          (pair origin (And J M) (all i n role d x a w t row)
+            (MtLookup inj sep base T N count Q cert i n role d x a w t row (And J M)
+              (fn prefix (MdPrefix base T N) request (MdRequest T N n role d x a w t)
+                (let proof (KxRequest T N n role d x a w t request)
+                (let replay (left (MmReplay base T) (MdWell N) (MdPrefixOk base T N prefix))
+                (let ok (MrTables th inj sep keys h rank base T
+                    (MbSmallValid th inf h rank bound) (MmTables base T replay))
+                  (pair J M proof (KxInterpret th inj sep keys h T (d w x) (d w a) rank ok proof))))))))))))))))))

@@ -136,8 +136,8 @@ pub fn root(out: &mut Vec<u8>, net: &[u64]) -> bool uses alloc {
 // Nonnegative messages can bypass the final scatter exactly when the
 // last layer is an unbiased sum. Clipping per destination and then
 // clipping the total gives the same byte as clipping the total once.
-fn direct(net: &[u64]) -> bool {
-    let at = 64+36*((net[360] as usize)-1);
+fn direct(net: &[u64], layer: usize) -> bool {
+    let at = 64+36*layer;
     let width = net[359] as usize;
     for c in 0usize..width {
         if net[at+32+c] != 255 { return false; }
@@ -149,11 +149,51 @@ fn direct(net: &[u64]) -> bool {
     true
 }
 
+// A byte accumulator suffices for an unbiased identity sum. Each
+// message has already been clipped, even with signed edge weights.
+fn accumulate(out: &mut Vec<u8>, width: usize, prefix: &[u8], index: &[u8]) -> bool uses alloc {
+    for c in 0usize..width {
+        if !append(&mut out,b"let ") || !name(&mut out,b"pooled",c) || !append(&mut out,b" = (")
+            || !name(&mut out,&prefix,c) || !append(&mut out,&index) || !append(&mut out,b" as u16) + (")
+            || !name(&mut out,b"msg",c) || !append(&mut out,b" as u16);\n")
+            || !name(&mut out,&prefix,c) || !append(&mut out,&index) || !append(&mut out,b" = if ")
+            || !name(&mut out,b"pooled",c) || !append(&mut out,b" > 255 { 255u8 } else { ")
+            || !name(&mut out,b"pooled",c) || !append(&mut out,b" as u8 };\n") { return false; }
+    }
+    append(&mut out,b"}\n")
+}
+
+fn distribute(out: &mut Vec<u8>, net: &[u64], cap: usize, prefix: &[u8], raw: bool) -> bool uses alloc {
+    let width = net[359] as usize;
+    arrays(&mut out,width,&prefix,b"u8",cap)
+        && append(&mut out,b"for edge in 0usize..src.len() {\nlet receiver = dst[edge] as usize;\n")
+        && sender(&mut out,&net,raw)
+        && accumulate(&mut out,width,&prefix,b"[receiver]")
+}
+
+pub fn byte_columns(net: &[u64]) -> bool {
+    encoder::graph_valid(&net) && direct(&net,(net[360] as usize)-1)
+}
+
+// Keep a separate buffer at each step so parallel edges and cycles
+// always see the preceding state. Call only after byte_columns.
+pub fn columns(out: &mut Vec<u8>, net: &[u64], cap: usize) -> bool uses alloc {
+    let last = (net[360] as usize)-1;
+    if last == 1 && direct(&net,0) {
+        if !distribute(&mut out,&net,cap,b"state",true) { return false; }
+    } else if last > 0 && !states(&mut out,&net,last,cap) { return false; }
+    distribute(&mut out,&net,cap,b"col",last == 0)
+}
+
+pub fn read_columns(out: &mut Vec<u8>, width: usize) -> bool uses alloc {
+    load(&mut out,width,b"col",b"vertex",b"y")
+}
+
 pub fn pool(out: &mut Vec<u8>, net: &[u64], optimize: bool) -> bool uses alloc {
     if !encoder::graph_valid(&net) { return false; }
     let width = net[359] as usize;
-    let fused = optimize && direct(&net);
     let depth = net[360] as usize;
+    let fused = optimize && direct(&net,depth-1);
     let layers = if fused { depth-1 } else { depth };
     if layers > 0 && !states(&mut out,&net,layers,4096) { return false; }
     for c in 0usize..width {
@@ -165,13 +205,5 @@ pub fn pool(out: &mut Vec<u8>, net: &[u64], optimize: bool) -> bool uses alloc {
             || !sender(&mut out,&net,layers == 0) { return false; }
     } else if !append(&mut out,b"for vertex in 0usize..v0.len() {\n")
         || !load(&mut out,width,b"state",b"vertex",b"msg") { return false; }
-    for c in 0usize..width {
-        if !append(&mut out,b"let ") || !name(&mut out,b"pooled",c) || !append(&mut out,b" = (")
-            || !name(&mut out,b"x",c) || !append(&mut out,b" as u16) + (")
-            || !name(&mut out,b"msg",c) || !append(&mut out,b" as u16);\n")
-            || !name(&mut out,b"x",c) || !append(&mut out,b" = if ")
-            || !name(&mut out,b"pooled",c) || !append(&mut out,b" > 255 { 255u8 } else { ")
-            || !name(&mut out,b"pooled",c) || !append(&mut out,b" as u8 };\n") { return false; }
-    }
-    append(&mut out,b"}\n")
+    accumulate(&mut out,width,b"x",b"")
 }

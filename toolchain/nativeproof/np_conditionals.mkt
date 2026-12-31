@@ -1,0 +1,127 @@
+// Name the value of an integer conditional. Only conditionals outside of any
+// binder or arm are lifted.
+use np_goal::Goal;
+use np_goal::PLAIN;
+use np_goal::add_binder;
+use np_goal::fail;
+use np_goal::outer_of;
+use np_map::Table;
+use np_map::append;
+use np_map::get;
+use np_map::new_table;
+use np_map::set;
+use np_term::F_LEN;
+use np_term::F_TDIV;
+use np_term::F_TMOD;
+use np_term::choice;
+use np_term::head;
+use np_term::operands;
+use ob_term::APP;
+use ob_term::BNOT;
+use ob_term::CITE;
+use ob_term::INFIX;
+use ob_term::INT;
+use ob_term::INT_C;
+use ob_term::ITE;
+use ob_term::MOD;
+use ob_term::NEG;
+use ob_term::NOT;
+use ob_term::Terms;
+use ob_term::VAR;
+use ob_term::and;
+use ob_term::arg;
+use ob_term::eq;
+use ob_term::kind;
+use ob_term::mk;
+use ob_term::not;
+use ob_term::push;
+use ob_term::var;
+
+const MAX_VISITS: usize = 8192;
+const MAX_RESULTS: usize = 32;
+
+struct Conditionals {
+    integers: Table,
+    values: Table,
+    fresh: Vec<u64>,
+    facts: Vec<u64>,
+    visits: usize,
+    // Whether the last term is an integer.
+    integer: bool,
+}
+
+fn value(p: &mut Conditionals, a: u64, t: &mut Terms) -> u64 uses alloc {
+    let known = get(&p.values,a);
+    if known != 0 { return known; }
+    if p.fresh.len() == MAX_RESULTS { return 0; }
+    let from = choice(kind(&t,a));
+    let c = arg(&t,a,from);
+    let yes = arg(&t,a,from+1);
+    let no = arg(&t,a,from+2);
+    let b = ob_term::binder(b"choice",&mut t);
+    let v = var(b,&mut t);
+    set(&mut p.integers,b,1);
+    push(&mut p.fresh,b);
+    let x = eq(v,yes,&mut t);
+    let first = and(c,x,&mut t);
+    let negated = not(c,&mut t);
+    let y = eq(v,no,&mut t);
+    let second = and(negated,y,&mut t);
+    let parts = [first,second];
+    let fact = ob_term::disj(&parts,&mut t);
+    push(&mut p.facts,fact);
+    set(&mut p.values,a,v);
+    v
+}
+
+fn rewrite(p: &mut Conditionals, a: u64, depth: usize, t: &mut Terms) -> u64 uses alloc {
+    p.visits += 1;
+    if p.visits > MAX_VISITS || depth > 128 { return 0; }
+    let k = kind(&t,a);
+    p.integer = false;
+    if k == VAR { p.integer = get(&p.integers,arg(&t,a,0)) != 0; return a; }
+    if k == INT { p.integer = true; return a; }
+    if k == CITE { if kind(&t,arg(&t,a,0)) != INT_C { return a; } }
+    if k != NEG && k != NOT && k != BNOT && k != INFIX && k != APP && k != ITE && k != CITE { return a; }
+    let mut xs = operands(&t,a);
+    let from = if k == INFIX || k == APP || k == CITE { 1usize } else { 0usize };
+    let last = xs.len()-1;
+    let mut both = true;
+    for i in from..xs.len() {
+        let x = rewrite(&mut p,xs[i],depth+1,&mut t);
+        if x == 0 { return 0; }
+        xs[i] = x;
+        // The last two operands are those of an operator and the branches.
+        if i+1 >= last && !p.integer { both = false; }
+    }
+    let b = mk(k,&xs,&mut t);
+    if k == ITE || k == CITE {
+        p.integer = both;
+        if !both { return b; }
+        return value(&mut p,b,&mut t);
+    }
+    if k == INFIX { p.integer = both && xs[0] <= MOD; }
+    else if k == APP { let f = head(&t,b); p.integer = f == F_LEN || f == F_TDIV || f == F_TMOD; }
+    else if k != NEG { p.integer = false; }
+    b
+}
+
+fn limit(g: &mut Goal, t: &mut Terms) -> bool uses alloc { fail(&mut g,b"native proof limit: integer conditional",&mut t) }
+
+pub fn normalize(g: &mut Goal, t: &mut Terms) -> bool uses alloc {
+    let integers = outer_of(&g,&t,INT_C);
+    let values = new_table();
+    let mut p = Conditionals { integers: integers, values: values, fresh: vec_new(), facts: vec_new(), visits: 0, integer: false };
+    for i in 0usize..g.hyps.len() {
+        let x = rewrite(&mut p,g.hyps[i],0,&mut t);
+        if x == 0 { return limit(&mut g,&mut t); }
+        g.hyps[i] = x;
+    }
+    let x = rewrite(&mut p,g.claim,0,&mut t);
+    if x == 0 { return limit(&mut g,&mut t); }
+    g.claim = x;
+    append(&mut g.hyps,&p.facts);
+    let of = ob_term::leaf(INT_C,&mut t);
+    for i in 0usize..p.fresh.len() { add_binder(&mut g,p.fresh[i],of,PLAIN); }
+    true
+}

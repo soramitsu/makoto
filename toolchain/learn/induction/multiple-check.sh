@@ -87,7 +87,7 @@ diff -u "$here/multiple.txt" "$tmp/report"
 
 # Replay every historical option on request. The default CI selection
 # covers both field orders, two and four guards, all four unbinned
-# families, a cross-suite filter and a held-out parity miss.
+# families, a cross-suite filter and two held-out parity misses.
 summary() {
     file="$tmp/archive/$suite.csv"
     set -- $(cksum < "$file")
@@ -111,7 +111,7 @@ case ${2:-} in
         workers=4
         ;;
     '')
-        awk '$1 ~ /^(paired|held|cancellations|eighteen-eleven|nineteen-holdout)$/' \
+        awk '$1 ~ /^(paired|held|cancellations|eighteen-eleven|twenty-two-holdout)$/' \
             "$here/archive.txt" > "$tmp/expected"
         test "$(wc -l < "$tmp/expected")" -eq 5
         workers=1

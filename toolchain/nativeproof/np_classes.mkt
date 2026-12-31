@@ -1,0 +1,285 @@
+// Expressions as nodes over earlier nodes, and classes of equal nodes. A
+// binder is opaque. Its body is an expression with explicit outer arguments,
+// so an equality of an outer term never captures a local variable.
+use np_context::DEAD;
+use np_map::Table;
+use np_map::append;
+use np_map::get;
+use np_map::new_table;
+use np_map::set;
+use np_term::NO_SLOT;
+use np_term::choice;
+use np_term::operands;
+use np_term::slot;
+use ob_term::APP;
+use ob_term::BFALSE;
+use ob_term::BNOT;
+use ob_term::BTRUE;
+use ob_term::CDITE;
+use ob_term::CITE;
+use ob_term::DITE;
+use ob_term::EXISTS;
+use ob_term::FALSE;
+use ob_term::FORALL;
+use ob_term::HOLE;
+use ob_term::INFIX;
+use ob_term::ITE;
+use ob_term::LET;
+use ob_term::LIST;
+use ob_term::MATCH;
+use ob_term::NEG;
+use ob_term::NOT;
+use ob_term::PROJ;
+use ob_term::P_SOME;
+use ob_term::STRUCT;
+use ob_term::TRUE;
+use ob_term::Terms;
+use ob_term::UPDATE;
+use ob_term::VAR;
+use ob_term::arg;
+use ob_term::count;
+use ob_term::kind;
+use ob_term::mk;
+use ob_term::mk1;
+use ob_term::mk2;
+use ob_term::push;
+
+pub const MAX_NODES: usize = 4096;
+const FUEL: usize = 32768;
+
+// The first four nodes.
+pub const YES: usize = 0;
+pub const NO: usize = 1;
+pub const ONE: usize = 2;
+pub const ZERO: usize = 3;
+pub const NO_NODE: usize = 18446744073709551615;
+
+// The kinds of nodes. Operators, negations, applications, conditionals,
+// projections, records, updates and lists have the kind of their term.
+pub const ATOM: u64 = 200;
+pub const CLOSURE: u64 = 201;
+// Kinds of the keys that identify a head and a node.
+const HEAD: u64 = 202;
+const NODE: u64 = 203;
+// The variables of the bodies of closures. No binder has such an identity.
+const LOCAL: u64 = 1099511627776;
+
+pub struct Arena {
+    pub heads: Vec<u64>,
+    // The term of an atom or a closure, the operator, the field name, or the
+    // element carrier. A record has its term, which spells the names.
+    pub data: Vec<u64>,
+    // An identity of the head with its data.
+    pub shapes: Vec<u64>,
+    pub kids: Vec<u64>,
+    // Node i has the subterms from starts[i] to starts[i+1].
+    pub starts: Vec<u64>,
+    known: Table,
+    fuel: usize,
+}
+
+pub fn node_count(a: &Arena) -> usize { a.heads.len() }
+pub fn kid(a: &Arena, i: usize, k: usize) -> usize { a.kids[(a.starts[i] as usize)+k] as usize }
+pub fn kid_count(a: &Arena, i: usize) -> usize { (a.starts[i+1]-a.starts[i]) as usize }
+
+fn insert(a: &mut Arena, head: u64, data: u64, shape: u64, kids: &[u64], t: &mut Terms) -> usize uses alloc {
+    let mut cells: Vec<u64> = vec_new();
+    push(&mut cells,shape);
+    append(&mut cells,&kids);
+    let key = mk(NODE,&cells,&mut t);
+    let known = get(&a.known,key);
+    if known != 0 { return (known-1) as usize; }
+    let id = a.heads.len();
+    if id >= MAX_NODES { return NO_NODE; }
+    push(&mut a.heads,head);
+    push(&mut a.data,data);
+    push(&mut a.shapes,shape);
+    append(&mut a.kids,&kids);
+    let end = a.kids.len() as u64;
+    push(&mut a.starts,end);
+    set(&mut a.known,key,(id as u64)+1);
+    id
+}
+
+// The names and the carrier of a record literal as one identity.
+fn record_shape(a: u64, t: &mut Terms) -> u64 uses alloc {
+    let mut cells: Vec<u64> = vec_new();
+    push(&mut cells,STRUCT);
+    push(&mut cells,arg(&t,a,0));
+    let mut i = 1usize;
+    while i < count(&t,a) { push(&mut cells,arg(&t,a,i)); i += 2; }
+    mk(HEAD,&cells,&mut t)
+}
+
+fn atom(a: &mut Arena, x: u64, t: &mut Terms) -> usize uses alloc {
+    let shape = mk2(HEAD,ATOM,x,&mut t);
+    let none: Vec<u64> = vec_new();
+    insert(&mut a,ATOM,x,shape,&none,&mut t)
+}
+
+// The node of a term, or NO_NODE at a limit.
+pub fn parse(a: &mut Arena, x: u64, depth: usize, t: &mut Terms) -> usize uses alloc {
+    if depth > 128 || a.fuel == 0 { return NO_NODE; }
+    a.fuel -= 1;
+    let k = kind(&t,x);
+    if k == FORALL || k == EXISTS || k == LET || k == MATCH {
+        let id = closure(&mut a,x,depth,&mut t);
+        if id != DEAD-1 { return id; }
+        return atom(&mut a,x,&mut t);
+    }
+    let compound = k == INFIX || k == NOT || k == BNOT || k == NEG || k == ITE || k == CITE || k == APP || k == PROJ || k == STRUCT || k == UPDATE || k == LIST;
+    if !compound { return atom(&mut a,x,&mut t); }
+    let mut kids: Vec<u64> = vec_new();
+    let n = count(&t,x);
+    let mut i = 0usize;
+    while slot(k,n,i) != NO_SLOT {
+        let y = arg(&t,x,slot(k,n,i));
+        let id = parse(&mut a,y,depth+1,&mut t);
+        if id == NO_NODE { return id; }
+        push(&mut kids,id as u64);
+        i += 1;
+    }
+    // Both forms of a conditional have one head.
+    let head = if k == CITE { ITE } else { k };
+    let mut data = 0u64;
+    if k == INFIX || k == LIST { data = arg(&t,x,0); }
+    else if k == PROJ || k == UPDATE { data = arg(&t,x,1); }
+    let mut shape = 0u64;
+    if k == STRUCT { shape = record_shape(x,&mut t); data = x; }
+    else { let cells = [head,data]; shape = mk(HEAD,&cells,&mut t); }
+    insert(&mut a,head,data,shape,&kids,&mut t)
+}
+
+pub fn new_arena(t: &mut Terms) -> Arena uses alloc {
+    let known = new_table();
+    let mut a = Arena { heads: vec_new(), data: vec_new(), shapes: vec_new(), kids: vec_new(), starts: vec_new(), known: known, fuel: FUEL };
+    push(&mut a.starts,0);
+    let kinds = [TRUE,FALSE,BTRUE,BFALSE];
+    for i in 0usize..4 {
+        let x = ob_term::leaf(kinds[i],&mut t);
+        let id = parse(&mut a,x,0,&mut t);
+    }
+    a
+}
+
+struct Closure {
+    // From a local variable to its number plus one.
+    locals: Table,
+    active: u64,
+    captures: Vec<u64>,
+    steps: usize,
+}
+
+// Whether a term has no binder and no local variable.
+fn independent(a: u64, locals: &Table, budget: usize, t: &Terms) -> usize {
+    if budget == 0 { return DEAD; }
+    let k = kind(&t,a);
+    if k == VAR { return if get(&locals,arg(&t,a,0)) == 0 { budget-1 } else { DEAD }; }
+    if k == FORALL || k == EXISTS || k == LET || k == DITE || k == CDITE || k == MATCH || k == HOLE { return DEAD; }
+    let mut rest = budget-1;
+    let n = count(&t,a);
+    let mut i = 0usize;
+    while slot(k,n,i) != NO_SLOT {
+        rest = independent(arg(&t,a,slot(k,n,i)),&locals,rest,&t);
+        if rest == DEAD { return rest; }
+        i += 1;
+    }
+    rest
+}
+
+// The body of a binder with a numbered variable. Zero is a failure.
+fn body(c: &mut Closure, a: &mut Arena, b: u64, x: u64, depth: usize, t: &mut Terms) -> u64 uses alloc {
+    if get(&c.locals,b) != 0 { return 0; }
+    c.active += 1;
+    set(&mut c.locals,b,c.active);
+    let y = form(&mut c,&mut a,x,depth+1,&mut t);
+    set(&mut c.locals,b,0);
+    c.active -= 1;
+    y
+}
+
+// The expression with numbers for its local variables and its outer
+// arguments. Zero is a failure.
+fn form(c: &mut Closure, a: &mut Arena, x: u64, depth: usize, t: &mut Terms) -> u64 uses alloc {
+    if c.steps == 0 { return 0; }
+    c.steps -= 1;
+    if depth > 96 { return 0; }
+    if independent(x,&c.locals,96,&t) != DEAD {
+        if c.captures.len() >= 128 { return 0; }
+        let id = parse(&mut a,x,depth+1,&mut t);
+        if id == NO_NODE { return 0; }
+        push(&mut c.captures,id as u64);
+        let number = LOCAL+2*(c.captures.len() as u64)-1;
+        return mk1(VAR,number,&mut t);
+    }
+    let k = kind(&t,x);
+    if k == VAR {
+        let v = get(&c.locals,arg(&t,x,0));
+        return if v == 0 { 0u64 } else { mk1(VAR,LOCAL+2*(v-1),&mut t) };
+    }
+    let mut xs = operands(&t,x);
+    if slot(k,xs.len(),0) == NO_SLOT || k == DITE || k == CDITE { return 0; }
+    let mut i = 0usize;
+    while slot(k,xs.len(),i) != NO_SLOT {
+        let at = slot(k,xs.len(),i);
+        let b = np_term::cover(&t,x,at);
+        i += 1;
+        let mut y = 0u64;
+        if b == 0 { y = form(&mut c,&mut a,xs[at],depth+1,&mut t); }
+        else {
+            let number = LOCAL+2*c.active;
+            y = body(&mut c,&mut a,b,xs[at],depth,&mut t);
+            if k == MATCH { let p = mk1(P_SOME,number+1,&mut t); xs[at-1] = p; } else { xs[0] = number; }
+        }
+        if y == 0 { return 0; }
+        xs[at] = y;
+    }
+    mk(k,&xs,&mut t)
+}
+
+// The node of a term with a binder, NO_NODE at the limit of nodes, or
+// DEAD-1 if the term has no such form.
+fn closure(a: &mut Arena, x: u64, depth: usize, t: &mut Terms) -> usize uses alloc {
+    let locals = new_table();
+    let mut c = Closure { locals: locals, active: 0, captures: vec_new(), steps: 2048 };
+    let y = form(&mut c,&mut a,x,depth,&mut t);
+    if y == 0 { return DEAD-1; }
+    let shape = mk2(HEAD,CLOSURE,y,&mut t);
+    insert(&mut a,CLOSURE,y,shape,&c.captures,&mut t)
+}
+
+// Each node points to an earlier node of its class.
+pub struct Classes { pub parent: Vec<u64>, pub changed: bool }
+
+pub fn new_classes(n: usize) -> Classes uses alloc {
+    let mut c = Classes { parent: vec_new(), changed: false };
+    for i in 0usize..n { push(&mut c.parent,i as u64); }
+    c
+}
+pub fn copy_classes(c: &Classes) -> Classes uses alloc {
+    let v = np_goal::duplicate(&c.parent);
+    let d = Classes { parent: v, changed: c.changed };
+    d
+}
+pub fn root(c: &mut Classes, x: usize) -> usize {
+    let mut at = x;
+    while c.parent[at] != at as u64 {
+        let up = c.parent[c.parent[at] as usize];
+        c.parent[at] = up;
+        at = up as usize;
+    }
+    at
+}
+pub fn merge(c: &mut Classes, x: usize, y: usize) {
+    let a = root(&mut c,x);
+    let b = root(&mut c,y);
+    if a == b { return; }
+    if a < b { c.parent[b] = a as u64; } else { c.parent[a] = b as u64; }
+    c.changed = true;
+}
+// The truth value of a node: YES, NO or NO_NODE.
+pub fn truth(c: &mut Classes, x: usize) -> usize {
+    let r = root(&mut c,x);
+    if r <= NO { r } else { NO_NODE }
+}
+pub fn assign(c: &mut Classes, x: usize, value: bool) { merge(&mut c,x,if value { YES } else { NO }); }

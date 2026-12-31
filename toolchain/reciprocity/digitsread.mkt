@@ -1,0 +1,126 @@
+// The enclosing atom dispatch and branch priority are checked by
+// atomread. Project all operands in the decimal arms independently.
+mod prooflex;
+use prooflex::Scan;
+use prooflex::matches;
+use prooflex::skip;
+use prooflex::token;
+
+struct Digits { small: bool, values: [usize;9] }
+fn number(s: &[u8], p: &mut Scan) -> Option<usize> {
+    let i = token(&s,&mut p)?;
+    if p.at-i > 2 || (p.at-i == 2 && s[i] == 48) { return None; }
+    let mut n = 0usize;
+    for j in i..p.at {
+        if s[j] < 48 || s[j] > 57 { return None; }
+        n = n*10+(s[j] as usize)-48;
+    }
+    Some(n)
+}
+fn operand(s: &[u8], p: &mut Scan, d: &mut Digits, slot: usize, prefix: &[u8]) -> Option<()> {
+    if !matches(&s,&mut p,&prefix) { return None; }
+    let n = number(&s,&mut p)?;
+    d.values[slot] = n;
+    Some(())
+}
+fn project(s: &[u8], p: &mut Scan, d: &mut Digits) -> Option<()> {
+    operand(&s,&mut p,&mut d,0,b"if name[0]>=")?;
+    operand(&s,&mut p,&mut d,1,b"&&name[0]<=")?;
+    operand(&s,&mut p,&mut d,2,b"{if name.len()>")?;
+    operand(&s,&mut p,&mut d,3,b"||(name[0]==")?;
+    operand(&s,&mut p,&mut d,4,b"&&name.len()>")?;
+    if d.small {
+        if !matches(&s,&mut p,b"){return None;}let mut v=0usize;") { return None; }
+    } else if !matches(&s,&mut p,b")||!vec_try_reserve(&mut a.bytes,name.len()){return None;}let start=a.bytes.len();") { return None; }
+    operand(&s,&mut p,&mut d,5,b"for i in 0usize..name.len(){if name[i]<")?;
+    operand(&s,&mut p,&mut d,6,b"||name[i]>")?;
+    if d.small {
+        operand(&s,&mut p,&mut d,7,b"{return None;}v=v*")?;
+        operand(&s,&mut p,&mut d,8,b"+((name[i]-")?;
+        if !matches(&s,&mut p,b")as usize);}return node(&mut a,LIT,v,0);}") { return None; }
+    } else if !matches(&s,&mut p,b"{return None;}vec_push(&mut a.bytes,name[i]);}return node(&mut a,NUM,start,name.len());}") { return None; }
+    Some(())
+}
+fn parse(s: &[u8], d: &mut Digits) -> Option<()> {
+    let mut p = Scan { at: 0 };
+    let mut depth = 0usize;
+    let mut inside = false;
+    let mut found = false;
+    let mut branch = false;
+    while p.at < s.len() {
+        skip(&s,&mut p);
+        if p.at == s.len() { break; }
+        if depth == 0 && matches(&s,&mut p,b"fn atom") {
+            if found || !matches(&s,&mut p,b"(s:&[u8],p:&Reader,a:&mut") { return None; }
+            found = true;
+            inside = true;
+            d.small = matches(&s,&mut p,b"Arena");
+            if !d.small && !matches(&s,&mut p,b"Graph") { return None; }
+            if !matches(&s,&mut p,b",name:&[u8])->Option<usize> uses alloc{") { return None; }
+            depth = 1;
+        } else {
+            let mut q = Scan { at: p.at };
+            if inside && depth == 1 && matches(&s,&mut q,b"if name[0]>=") {
+                if branch { return None; }
+                project(&s,&mut p,&mut d)?;
+                branch = true;
+            } else {
+                let i = token(&s,&mut p)?;
+                if s[i] == 123 { depth += 1; }
+                if s[i] == 125 {
+                    if depth == 0 { return None; }
+                    depth -= 1;
+                    if depth == 0 { inside = false; }
+                }
+            }
+        }
+    }
+    if !branch || depth != 0 { return None; }
+    Some(())
+}
+fn numeral(n: usize, zero: bool) uses io {
+    for i in 0usize..(n/10) { print_str("(BnTen "); }
+    for i in 0usize..(n%10) { print_str("(BiS "); }
+    if zero { print_str("BiZ"); } else { print_str("x"); }
+    for i in 0usize..((n/10)+(n%10)) { print_str(")"); }
+}
+fn emit(d: &Digits) uses io {
+    if d.small { print_str("(def PdSmallGate "); } else { print_str("(def PdJointGate "); }
+    print_str("(-> BiI BiI Prop) (fn b BiI n BiI (And (And (BiLe ");
+    numeral(d.values[0],true); print_str(" b) (BiLe b "); numeral(d.values[1],true);
+    print_str(")) (And (BiLe n "); numeral(d.values[2],true);
+    print_str(") (Or (BiNe b "); numeral(d.values[3],true);
+    print_str(") (BiLe n "); numeral(d.values[4],true); print_str("))))))\n");
+    if d.small { print_str("(def PdSmallByte "); } else { print_str("(def PdJointByte "); }
+    print_str("(-> BiI Prop) (fn b BiI (And (BiLe "); numeral(d.values[5],true);
+    print_str(" b) (BiLe b "); numeral(d.values[6],true); print_str("))))\n");
+    if d.small {
+        print_str("(def PdStride (-> BiI BiI) (fn x BiI "); numeral(d.values[7],false); print_str("))\n");
+        print_str("(def PdOffset (-> BiI BiI) (fn x BiI "); numeral(d.values[8],false); print_str("))\n");
+    }
+}
+fn main() -> u8 uses io, alloc {
+    let mut s: Vec<u8> = vec_new();
+    while true {
+        match read_byte() {
+            None => { break; },
+            Some(c) => {
+                if s.len() == 1048576 || !vec_try_reserve(&mut s,1) { return 1; }
+                vec_push(&mut s,c);
+            },
+        }
+    }
+    let mut d = Digits { small: false, values: [0usize;9] };
+    if parse(&s,&mut d) == None { return 1; }
+    emit(&d);
+    0
+}
+#[test]
+fn decimal_operand() {
+    let mut p = Scan { at: 0 };
+    assert number(b"48",&mut p) == Some(48usize);
+    p.at = 0;
+    assert number(b"01",&mut p) == None;
+    p.at = 0;
+    assert number(b"9u",&mut p) == None;
+}

@@ -1,0 +1,47 @@
+// The Core records of built-in operations (kotowari/03, 5 and 6.2).
+use fr_state::Env;
+use fr_state::core_list;
+use fr_state::word;
+
+// The record of an operation at a type argument, or 0 for none. `op` is the
+// number of fr_state::intrinsic and `effects` a set. The name is that of the
+// operation, with its argument when there is one. None when the argument
+// does not fit.
+pub fn record(e: &mut Env, op: usize, arg: u64, effects: usize) -> Option<u64> uses alloc {
+    let own = fr_state::intrinsic_value(&mut e, op);
+    let sig = core_types::signature(&mut e.img, own, arg)?;
+    let place = fr_state::core_span(&mut e, diag::generated());
+    let mut locals: Vec<u64> = vec_new();
+    let mut params: Vec<u64> = vec_new();
+    let mut i = 0usize;
+    while i < sig.types.len() {
+        let source = fr_core::pair(&mut e, sig.names[i], 0);
+        let origin = fr_core::pick(&mut e, core_ids::LOCALORIGIN_SOURCE, source);
+        let ty = fr_state::share(&mut e, sig.types[i]);
+        let fields = [0u64, 0u64, origin, place, ty];
+        let l = fr_state::node(&mut e, &fields);
+        word(&mut locals, l);
+        let p = fr_core::pair(&mut e, i as u64, sig.modes[i]);
+        word(&mut params, p);
+        i += 1;
+    }
+    let mut source: Vec<u8> = vec_new();
+    core_types::intrinsic_name(&e.img, own, &mut source);
+    let mut name: Vec<u8> = vec_new();
+    let args = [arg];
+    if arg == 0 { fr_state::put(&mut name, &source); } else { core_types::instance_name(&e.img, &source, &args, &mut name); }
+    let module = fr_state::text(&mut e, b"@builtin");
+    let word_of = fr_state::text(&mut e, &name);
+    let mut out: [u64; 18] = [0u64; 18];
+    out[core_ids::FUNC_EFFECTS] = fr_items::effect_list(&mut e, effects);
+    out[core_ids::FUNC_INTRINSIC] = own + 1;
+    out[core_ids::FUNC_LOCALS] = core_list(&mut e, &locals);
+    out[core_ids::FUNC_NAME] = fr_state::core_name(&mut e, module, word_of);
+    out[core_ids::FUNC_PARAMS] = core_list(&mut e, &params);
+    out[core_ids::FUNC_PUBLIC] = 1;
+    out[core_ids::FUNC_RET] = fr_state::share(&mut e, sig.ret);
+    out[core_ids::FUNC_SPAN] = place;
+    Some(fr_state::node(&mut e, &out))
+}
+// The record that the 0.1 profile uses, charged to `io`.
+pub fn plain(e: &mut Env, op: usize) -> Option<u64> uses alloc { record(&mut e, op, 0, core_types::effect_bit(core_ids::EFFECT_IO) as usize) }

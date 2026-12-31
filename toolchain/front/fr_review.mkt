@@ -1,0 +1,1114 @@
+// What a reviewer of a package must see besides its specification files:
+// whether the contract of each public function is declared in one, and a
+// digest of the public trait implementations with the logical definitions
+// they use (kotowari/01, 8.5).
+//
+// The digest is over normalized declarations. They have no table numbers, no
+// source positions and no spellings of bound names, so it changes only when a
+// meaning changes. It is computed from the finished program.
+use fr_state::Env;
+use fr_state::cell;
+use fr_state::def;
+use fr_state::h;
+use fr_state::item;
+use fr_state::len;
+use fr_state::word;
+use image::Image;
+
+// ---- Framed terms ----------------------------------------------------------
+
+// A term is its tag and its children, each with a length before it, so that
+// different terms have different bytes. `names` has the module and the name,
+// as string numbers, of every declaration the term mentions.
+struct Norm { out: Vec<u8>, names: Vec<u64>, scope: Vec<u64> }
+fn norm() -> Norm { Norm { out: vec_new(), names: vec_new(), scope: vec_new() } }
+
+fn frame(out: &mut Vec<u8>, n: usize) uses alloc {
+    let mut bytes = [0u8; 8];
+    let mut left = n;
+    let mut i = 8usize;
+    while i > 0 { i -= 1; bytes[i] = (left % 256) as u8; left = left / 256; }
+    fr_state::put(&mut out, &bytes);
+}
+fn open(out: &mut Vec<u8>, name: &[u8], children: usize) uses alloc {
+    frame(&mut out, name.len());
+    fr_state::put(&mut out, &name);
+    frame(&mut out, children);
+}
+fn atom(out: &mut Vec<u8>, name: &[u8]) uses alloc { open(&mut out, &name, 0); }
+fn truth(out: &mut Vec<u8>, x: bool) uses alloc { if x { atom(&mut out, b"true"); } else { atom(&mut out, b"false"); } }
+fn number(out: &mut Vec<u8>, n: u64) uses alloc {
+    let mut digits: Vec<u8> = vec_new();
+    core_types::put_number(n, &mut digits);
+    atom(&mut out, &digits);
+}
+// A term whose tag is a string of the program.
+fn string(p: &Image, out: &mut Vec<u8>, s: u64, children: usize) uses alloc {
+    let k = s as usize;
+    open(&mut out, &p.bytes[p.starts[k]..p.starts[k + 1]], children);
+}
+fn name_of(p: &Image, out: &mut Vec<u8>, module: u64, name: u64, children: usize) uses alloc {
+    let mut full: Vec<u8> = vec_new();
+    core_types::put_text(&p, module, &mut full);
+    fr_state::put(&mut full, b"::");
+    core_types::put_text(&p, name, &mut full);
+    open(&mut out, &full, children);
+}
+fn mention(n: &mut Norm, module: u64, name: u64) uses alloc { word(&mut n.names, module); word(&mut n.names, name); }
+fn known_as(p: &Image, n: &mut Norm, q: u64) uses alloc {
+    let module = image::get(&p, q, core_ids::QNAME_MODULE);
+    let name = image::get(&p, q, core_ids::QNAME_NAME);
+    mention(&mut n, module, name);
+    name_of(&p, &mut n.out, module, name, 0);
+}
+
+// The digest of a term under the domain of definitions.
+fn digest(kind: &[u8], term: &[u8]) -> Option<[u8; 64]> {
+    let mut hash = std::sha256::stream();
+    let zero = [0u8];
+    if !std::sha256::update(&mut hash, b"makoto.definitions.v1") || !std::sha256::update(&mut hash, &zero)
+        || !std::sha256::update(&mut hash, &kind) || !std::sha256::update(&mut hash, &zero)
+        || !std::sha256::update(&mut hash, &term) { return None; }
+    std::sha256::finalize(&hash)
+}
+
+// ---- Types and terms -------------------------------------------------------
+
+fn one_part(p: &Image, n: &mut Norm, name: &[u8], t: u64) uses alloc {
+    open(&mut n.out, &name, 1);
+    ty_term(&p, &mut n, image::payload(&p, t));
+}
+fn int_word(out: &mut Vec<u8>, k: u64) uses alloc {
+    let mut name: Vec<u8> = vec_new();
+    core_types::int_name(k, &mut name);
+    atom(&mut out, &name);
+}
+fn ty_term(p: &Image, n: &mut Norm, t: u64) uses alloc {
+    let k = image::tag(&p, t);
+    if k == core_ids::TY_UNIT { atom(&mut n.out, b"unit"); return; }
+    if k == core_ids::TY_BOOL { atom(&mut n.out, b"bool"); return; }
+    if k == core_ids::TY_INT { int_word(&mut n.out, image::payload(&p, t)); return; }
+    if k == core_ids::TY_BIGINT { atom(&mut n.out, b"BigInt"); return; }
+    if k == core_ids::TY_BIGUINT { atom(&mut n.out, b"BigUint"); return; }
+    if k == core_ids::TY_MATHINT { atom(&mut n.out, b"int"); return; }
+    if k == core_ids::TY_MATHNAT { atom(&mut n.out, b"nat"); return; }
+    if k == core_ids::TY_STRUCT || k == core_ids::TY_ENUM || k == core_ids::TY_REFINED {
+        if k == core_ids::TY_STRUCT { open(&mut n.out, b"struct", 1); }
+        else if k == core_ids::TY_ENUM { open(&mut n.out, b"enum", 1); }
+        else { open(&mut n.out, b"refinement", 1); }
+        known_as(&p, &mut n, core_types::type_name(&p, image::payload(&p, t)));
+        return;
+    }
+    if k == core_ids::TY_ARRAY {
+        let v = image::payload(&p, t);
+        open(&mut n.out, b"array", 2);
+        ty_term(&p, &mut n, image::get(&p, v, 0));
+        number(&mut n.out, image::get(&p, v, 1));
+        return;
+    }
+    if k == core_ids::TY_MATHMAP {
+        let v = image::payload(&p, t);
+        open(&mut n.out, b"map", 2);
+        ty_term(&p, &mut n, image::get(&p, v, 0));
+        ty_term(&p, &mut n, image::get(&p, v, 1));
+        return;
+    }
+    if k == core_ids::TY_SLICE { one_part(&p, &mut n, b"slice", t); return; }
+    if k == core_ids::TY_SEQ { one_part(&p, &mut n, b"seq", t); return; }
+    if k == core_ids::TY_OPTION { one_part(&p, &mut n, b"option", t); return; }
+    if k == core_ids::TY_BOX { one_part(&p, &mut n, b"box", t); return; }
+    if k == core_ids::TY_VEC { one_part(&p, &mut n, b"vec", t); return; }
+    if k == core_ids::TY_SHARED { one_part(&p, &mut n, b"shared", t); return; }
+    if k == core_ids::TY_MUTEX { one_part(&p, &mut n, b"mutex", t); return; }
+    if k == core_ids::TY_ATOMIC { one_part(&p, &mut n, b"atomic", t); return; }
+    if k == core_ids::TY_TASK { one_part(&p, &mut n, b"task", t); return; }
+    assert k == core_ids::TY_MATHSET;
+    one_part(&p, &mut n, b"mathset", t);
+}
+
+fn terms(p: &Image, n: &mut Norm, name: &[u8], list: u64) uses alloc {
+    open(&mut n.out, &name, image::len(&p, list));
+    let mut i = 0usize;
+    while i < image::len(&p, list) { term(&p, &mut n, image::item(&p, list, i)); i += 1; }
+}
+fn clauses(p: &Image, n: &mut Norm, list: u64) uses alloc {
+    open(&mut n.out, b"clauses", image::len(&p, list));
+    let mut i = 0usize;
+    while i < image::len(&p, list) { term(&p, &mut n, image::get(&p, image::item(&p, list, i), core_ids::CLAUSE_PROP)); i += 1; }
+}
+// The scope is counted in binders, so the numbers of the lowering do not
+// matter.
+fn binder(p: &Image, n: &mut Norm, b: u64) uses alloc {
+    open(&mut n.out, b"binder", 2);
+    ty_term(&p, &mut n, image::get(&p, b, core_ids::BINDER_TY));
+    let range = image::get(&p, b, core_ids::BINDER_RANGE);
+    if range == 0 { open(&mut n.out, b"range", 0); }
+    else {
+        open(&mut n.out, b"range", 2);
+        term(&p, &mut n, image::get(&p, range - 1, 0));
+        term(&p, &mut n, image::get(&p, range - 1, 1));
+    }
+    word(&mut n.scope, image::get(&p, b, core_ids::BINDER_ID));
+}
+fn bound(n: &mut Norm, id: u64) uses alloc {
+    let mut i = n.scope.len();
+    while i > 0 && n.scope[i - 1] != id { i -= 1; }
+    assert i > 0;
+    open(&mut n.out, b"bound", 1);
+    number(&mut n.out, i as u64 - 1);
+}
+// The definition of the struct or enum below the refinements of a type.
+fn nominal(p: &Image, t: u64) -> u64 { image::payload(&p, core_types::type_def(&p, image::payload(&p, core_types::base(&p, t)))) }
+fn variant_word(p: &Image, out: &mut Vec<u8>, def_of: u64, v: u64) uses alloc {
+    string(&p, &mut out, image::item(&p, image::get(&p, def_of, core_ids::ENUMDEF_VARIANTS), v as usize), 0);
+}
+
+fn arm(p: &Image, n: &mut Norm, on: u64, a: u64) uses alloc {
+    let depth = n.scope.len();
+    open(&mut n.out, b"arm", 2);
+    let pattern = image::get(&p, a, core_ids::SPECARM_PATTERN);
+    let k = image::tag(&p, pattern);
+    let v = image::payload(&p, pattern);
+    if k == core_ids::SPECPATTERN_SOME {
+        if v == 0 { open(&mut n.out, b"some", 0); } else { open(&mut n.out, b"some", 1); binder(&p, &mut n, v - 1); }
+    } else if k == core_ids::SPECPATTERN_NONE { atom(&mut n.out, b"none"); }
+    else if k == core_ids::SPECPATTERN_VARIANT { open(&mut n.out, b"variant", 1); variant_word(&p, &mut n.out, nominal(&p, on), v); }
+    else if k == core_ids::SPECPATTERN_INT { open(&mut n.out, b"int", 1); string(&p, &mut n.out, v, 0); }
+    else if k == core_ids::SPECPATTERN_BOOL { open(&mut n.out, b"bool", 1); truth(&mut n.out, v != 0); }
+    else if k == core_ids::SPECPATTERN_WILDCARD { atom(&mut n.out, b"_"); }
+    else {
+        assert k == core_ids::SPECPATTERN_BIND;
+        let slots = image::get(&p, v, core_ids::SPECBIND_BINDERS);
+        open(&mut n.out, b"bind", image::len(&p, slots) + 1);
+        variant_word(&p, &mut n.out, nominal(&p, on), image::get(&p, v, core_ids::SPECBIND_VARIANT));
+        let mut i = 0usize;
+        while i < image::len(&p, slots) {
+            let b = image::item(&p, slots, i);
+            if b == 0 { atom(&mut n.out, b"_"); } else { binder(&p, &mut n, b - 1); }
+            i += 1;
+        }
+    }
+    term(&p, &mut n, image::get(&p, a, core_ids::SPECARM_BODY));
+    fr_state::cut_words(&mut n.scope, depth);
+}
+
+// The positions of the fields of a struct, by name.
+fn by_name(p: &Image, fields: u64) -> Vec<usize> uses alloc {
+    let mut out: Vec<usize> = vec_new();
+    let mut i = 0usize;
+    while i < image::len(&p, fields) {
+        cell(&mut out, i);
+        let mut k = i;
+        while k > 0 && image::compare_strings(&p, field_name(&p, fields, out[k - 1]), field_name(&p, fields, out[k])) > 0 {
+            let x = out[k];
+            out[k] = out[k - 1];
+            out[k - 1] = x;
+            k -= 1;
+        }
+        i += 1;
+    }
+    out
+}
+fn field_name(p: &Image, fields: u64, i: usize) -> u64 { image::get(&p, image::item(&p, fields, i), core_ids::FIELDDEF_NAME) }
+
+fn machine_word(out: &mut Vec<u8>, op: u64) uses alloc {
+    let mut name: Vec<u8> = vec_new();
+    core_types::put_word(b"Cast CastWrap BitAnd BitOr BitXor BitNot Shl ShlWrap Shr AddWrap SubWrap MulWrap", op, &mut name);
+    atom(&mut out, &name);
+}
+fn unary(p: &Image, n: &mut Norm, name: &[u8], v: u64) uses alloc { open(&mut n.out, &name, 1); term(&p, &mut n, v); }
+fn fields_of(p: &Image, n: &mut Norm, name: &[u8], v: u64, count: usize) uses alloc {
+    open(&mut n.out, &name, count);
+    let mut i = 0usize;
+    while i < count { term(&p, &mut n, image::get(&p, v, i)); i += 1; }
+}
+
+fn term(p: &Image, n: &mut Norm, t: u64) uses alloc {
+    open(&mut n.out, b"typed", 2);
+    ty_term(&p, &mut n, image::get(&p, t, core_ids::SPEC_TY));
+    let kind = image::get(&p, t, core_ids::SPEC_KIND);
+    let k = image::tag(&p, kind);
+    let v = image::payload(&p, kind);
+    // The kinds with only terms inside.
+    if k == core_ids::SPECKIND_OLD { unary(&p, &mut n, b"old", v); return; }
+    if k == core_ids::SPECKIND_LIFT { unary(&p, &mut n, b"lift", v); return; }
+    if k == core_ids::SPECKIND_COERCE { unary(&p, &mut n, b"coerce", v); return; }
+    if k == core_ids::SPECKIND_NOT { unary(&p, &mut n, b"not", v); return; }
+    if k == core_ids::SPECKIND_NEG { unary(&p, &mut n, b"neg", v); return; }
+    if k == core_ids::SPECKIND_VIEW { unary(&p, &mut n, b"view", v); return; }
+    if k == core_ids::SPECKIND_SEQLEN { unary(&p, &mut n, b"len", v); return; }
+    if k == core_ids::SPECKIND_SOME { unary(&p, &mut n, b"some", v); return; }
+    if k == core_ids::SPECKIND_MAPDOM { unary(&p, &mut n, b"map-dom", v); return; }
+    if k == core_ids::SPECKIND_SETLEN { unary(&p, &mut n, b"set-len", v); return; }
+    if k == core_ids::SPECKIND_TAG { unary(&p, &mut n, b"tag", v); return; }
+    if k == core_ids::SPECKIND_CAPACITY { unary(&p, &mut n, b"capacity", v); return; }
+    if k == core_ids::SPECKIND_SEQINDEX { fields_of(&p, &mut n, b"index", v, 2); return; }
+    if k == core_ids::SPECKIND_SEQPUSH { fields_of(&p, &mut n, b"push", v, 2); return; }
+    if k == core_ids::SPECKIND_SEQCONCAT { fields_of(&p, &mut n, b"concat", v, 2); return; }
+    if k == core_ids::SPECKIND_SEQUPDATE { fields_of(&p, &mut n, b"update", v, 3); return; }
+    if k == core_ids::SPECKIND_SEQSUBRANGE { fields_of(&p, &mut n, b"subrange", v, 3); return; }
+    if k == core_ids::SPECKIND_IF { fields_of(&p, &mut n, b"if", v, 3); return; }
+    if k == core_ids::SPECKIND_MAPINSERT { fields_of(&p, &mut n, b"map-insert", v, 3); return; }
+    if k == core_ids::SPECKIND_MAPREMOVE { fields_of(&p, &mut n, b"map-remove", v, 2); return; }
+    if k == core_ids::SPECKIND_MAPGET { fields_of(&p, &mut n, b"map-get", v, 2); return; }
+    if k == core_ids::SPECKIND_SETINSERT { fields_of(&p, &mut n, b"set-insert", v, 2); return; }
+    if k == core_ids::SPECKIND_SETREMOVE { fields_of(&p, &mut n, b"set-remove", v, 2); return; }
+    if k == core_ids::SPECKIND_SETCONTAINS { fields_of(&p, &mut n, b"set-contains", v, 2); return; }
+    if k == core_ids::SPECKIND_SEQLIT { terms(&p, &mut n, b"seq", v); return; }
+    if k == core_ids::SPECKIND_ARRAY { terms(&p, &mut n, b"array", v); return; }
+    leaf(&p, &mut n, k, v);
+}
+fn leaf(p: &Image, n: &mut Norm, k: u64, v: u64) uses alloc {
+    if k == core_ids::SPECKIND_LOCAL { open(&mut n.out, b"param", 1); number(&mut n.out, v); return; }
+    if k == core_ids::SPECKIND_BOUND { bound(&mut n, v); return; }
+    if k == core_ids::SPECKIND_SELFVALUE { atom(&mut n.out, b"self"); return; }
+    if k == core_ids::SPECKIND_RESULT { atom(&mut n.out, b"result"); return; }
+    if k == core_ids::SPECKIND_INT { open(&mut n.out, b"int", 1); string(&p, &mut n.out, v, 0); return; }
+    if k == core_ids::SPECKIND_BOOL { open(&mut n.out, b"bool", 1); truth(&mut n.out, v != 0); return; }
+    if k == core_ids::SPECKIND_UNIT { atom(&mut n.out, b"unit"); return; }
+    if k == core_ids::SPECKIND_INTMIN { open(&mut n.out, b"min", 1); int_word(&mut n.out, v); return; }
+    if k == core_ids::SPECKIND_INTMAX { open(&mut n.out, b"max", 1); int_word(&mut n.out, v); return; }
+    if k == core_ids::SPECKIND_SEQEMPTY { atom(&mut n.out, b"empty"); return; }
+    if k == core_ids::SPECKIND_NONE { atom(&mut n.out, b"none"); return; }
+    if k == core_ids::SPECKIND_MAPEMPTY { atom(&mut n.out, b"map-empty"); return; }
+    if k == core_ids::SPECKIND_SETEMPTY { atom(&mut n.out, b"set-empty"); return; }
+    compound(&p, &mut n, k, v);
+}
+fn compound(p: &Image, n: &mut Norm, k: u64, v: u64) uses alloc {
+    if k == core_ids::SPECKIND_BINARY {
+        open(&mut n.out, b"binary", 3);
+        let mut name: Vec<u8> = vec_new();
+        core_types::put_word(b"Add Sub Mul Div Mod Eq Ne Lt Le Gt Ge And Or Implies Iff", image::get(&p, v, core_ids::SPECBINARY_0), &mut name);
+        atom(&mut n.out, &name);
+        term(&p, &mut n, image::get(&p, v, core_ids::SPECBINARY_1));
+        term(&p, &mut n, image::get(&p, v, core_ids::SPECBINARY_2));
+        return;
+    }
+    if k == core_ids::SPECKIND_MACHINE {
+        open(&mut n.out, b"machine", 3);
+        machine_word(&mut n.out, image::get(&p, v, core_ids::SPECMACHINE_0));
+        int_word(&mut n.out, image::get(&p, v, core_ids::SPECMACHINE_1));
+        terms(&p, &mut n, b"args", image::get(&p, v, core_ids::SPECMACHINE_2));
+        return;
+    }
+    if k == core_ids::SPECKIND_BIGBITS {
+        open(&mut n.out, b"bigbits", 2);
+        machine_word(&mut n.out, image::get(&p, v, 0));
+        terms(&p, &mut n, b"args", image::get(&p, v, 1));
+        return;
+    }
+    if k == core_ids::SPECKIND_FIELD {
+        // Only the lookup of the field sees through an owner. The term keeps
+        // the receiver as it is written.
+        let of = image::get(&p, v, core_ids::SPECFIELD_0);
+        let owner = nominal(&p, core_types::spec_field_base(&p, image::get(&p, of, core_ids::SPEC_TY)));
+        open(&mut n.out, b"field", 2);
+        term(&p, &mut n, of);
+        string(&p, &mut n.out, field_name(&p, image::get(&p, owner, core_ids::STRUCTDEF_FIELDS), image::get(&p, v, core_ids::SPECFIELD_1) as usize), 0);
+        return;
+    }
+    if k == core_ids::SPECKIND_CALL {
+        let f = image::item(&p, image::get(&p, p.root, core_ids::PROGRAM_SPEC_FNS), image::get(&p, v, core_ids::SPECCALL_0) as usize);
+        open(&mut n.out, b"call", 2);
+        known_as(&p, &mut n, image::get(&p, f, core_ids::SPECFN_NAME));
+        terms(&p, &mut n, b"args", image::get(&p, v, core_ids::SPECCALL_1));
+        return;
+    }
+    if k == core_ids::SPECKIND_MATCH {
+        let of = image::get(&p, v, core_ids::SPECMATCH_0);
+        let arms = image::get(&p, v, core_ids::SPECMATCH_1);
+        open(&mut n.out, b"match", image::len(&p, arms) + 1);
+        term(&p, &mut n, of);
+        let mut i = 0usize;
+        while i < image::len(&p, arms) { arm(&p, &mut n, image::get(&p, of, core_ids::SPEC_TY), image::item(&p, arms, i)); i += 1; }
+        return;
+    }
+    if k == core_ids::SPECKIND_LET {
+        let depth = n.scope.len();
+        open(&mut n.out, b"let", 3);
+        term(&p, &mut n, image::get(&p, v, core_ids::SPECLET_1));
+        binder(&p, &mut n, image::get(&p, v, core_ids::SPECLET_0));
+        term(&p, &mut n, image::get(&p, v, core_ids::SPECLET_2));
+        fr_state::cut_words(&mut n.scope, depth);
+        return;
+    }
+    if k == core_ids::SPECKIND_FORALL || k == core_ids::SPECKIND_EXISTS {
+        let depth = n.scope.len();
+        let binders = image::get(&p, v, core_ids::QUANTIFIER_0);
+        if k == core_ids::SPECKIND_FORALL { open(&mut n.out, b"forall", 2); } else { open(&mut n.out, b"exists", 2); }
+        open(&mut n.out, b"binders", image::len(&p, binders));
+        let mut i = 0usize;
+        while i < image::len(&p, binders) { binder(&p, &mut n, image::item(&p, binders, i)); i += 1; }
+        term(&p, &mut n, image::get(&p, v, core_ids::QUANTIFIER_1));
+        fr_state::cut_words(&mut n.scope, depth);
+        return;
+    }
+    if k == core_ids::SPECKIND_STRUCT {
+        let fields = image::get(&p, image::payload(&p, core_types::type_def(&p, image::get(&p, v, core_ids::SPECSTRUCT_0))), core_ids::STRUCTDEF_FIELDS);
+        let given = image::get(&p, v, core_ids::SPECSTRUCT_1);
+        let order = by_name(&p, fields);
+        open(&mut n.out, b"struct", order.len());
+        let mut i = 0usize;
+        while i < order.len() {
+            string(&p, &mut n.out, field_name(&p, fields, order[i]), 1);
+            term(&p, &mut n, image::item(&p, given, order[i]));
+            i += 1;
+        }
+        return;
+    }
+    if k == core_ids::SPECKIND_REPEAT {
+        open(&mut n.out, b"repeat", 2);
+        term(&p, &mut n, image::get(&p, v, core_ids::SPECREPEAT_0));
+        number(&mut n.out, image::get(&p, v, core_ids::SPECREPEAT_1));
+        return;
+    }
+    assert k == core_ids::SPECKIND_VARIANT;
+    let payload = image::get(&p, v, core_ids::SPECVARIANT_2);
+    let of = image::payload(&p, core_types::type_def(&p, image::get(&p, v, core_ids::SPECVARIANT_0)));
+    if image::len(&p, payload) == 0 { open(&mut n.out, b"variant", 1); } else { open(&mut n.out, b"variant", 2); }
+    variant_word(&p, &mut n.out, of, image::get(&p, v, core_ids::SPECVARIANT_1));
+    if image::len(&p, payload) != 0 { terms(&p, &mut n, b"payload", payload); }
+}
+
+// A closed value of a constant.
+fn value(p: &Image, out: &mut Vec<u8>, t: u64) uses alloc {
+    let kind = image::get(&p, t, core_ids::SPEC_KIND);
+    let k = image::tag(&p, kind);
+    let v = image::payload(&p, kind);
+    if k == core_ids::SPECKIND_UNIT { atom(&mut out, b"unit"); return; }
+    if k == core_ids::SPECKIND_BOOL { open(&mut out, b"bool", 1); truth(&mut out, v != 0); return; }
+    if k == core_ids::SPECKIND_INT { open(&mut out, b"integer", 1); string(&p, &mut out, v, 0); return; }
+    if k == core_ids::SPECKIND_SOME { open(&mut out, b"some", 1); value(&p, &mut out, v); return; }
+    if k == core_ids::SPECKIND_NONE { atom(&mut out, b"none"); return; }
+    if k == core_ids::SPECKIND_COERCE { value(&p, &mut out, v); return; }
+    if k == core_ids::SPECKIND_ARRAY { open(&mut out, b"array", image::len(&p, v)); values(&p, &mut out, v); return; }
+    if k == core_ids::SPECKIND_STRUCT {
+        let of = image::payload(&p, core_types::type_def(&p, image::get(&p, v, core_ids::SPECSTRUCT_0)));
+        let fields = image::get(&p, of, core_ids::STRUCTDEF_FIELDS);
+        let given = image::get(&p, v, core_ids::SPECSTRUCT_1);
+        let order = by_name(&p, fields);
+        let q = image::get(&p, of, core_ids::STRUCTDEF_NAME);
+        open(&mut out, b"struct", 2);
+        name_of(&p, &mut out, image::get(&p, q, core_ids::QNAME_MODULE), image::get(&p, q, core_ids::QNAME_NAME), 0);
+        open(&mut out, b"fields", order.len());
+        let mut i = 0usize;
+        while i < order.len() {
+            string(&p, &mut out, field_name(&p, fields, order[i]), 1);
+            value(&p, &mut out, image::item(&p, given, order[i]));
+            i += 1;
+        }
+        return;
+    }
+    assert k == core_ids::SPECKIND_VARIANT;
+    let of = image::payload(&p, core_types::type_def(&p, image::get(&p, v, core_ids::SPECVARIANT_0)));
+    let payload = image::get(&p, v, core_ids::SPECVARIANT_2);
+    let q = image::get(&p, of, core_ids::ENUMDEF_NAME);
+    open(&mut out, b"variant", 2 + image::len(&p, payload));
+    name_of(&p, &mut out, image::get(&p, q, core_ids::QNAME_MODULE), image::get(&p, q, core_ids::QNAME_NAME), 0);
+    variant_word(&p, &mut out, of, image::get(&p, v, core_ids::SPECVARIANT_1));
+    values(&p, &mut out, payload);
+}
+fn values(p: &Image, out: &mut Vec<u8>, list: u64) uses alloc {
+    let mut i = 0usize;
+    while i < image::len(&p, list) { value(&p, &mut out, image::item(&p, list, i)); i += 1; }
+}
+
+// ---- Declarations ----------------------------------------------------------
+
+// A normalized declaration: module and name as string numbers, the digest,
+// and the declarations it mentions, a part of `mentions`.
+struct Table { names: Vec<u64>, digests: Vec<u8>, starts: Vec<usize>, mentions: Vec<u64>, good: bool }
+
+fn before(p: &Image, a: u64, b: u64, c: u64, d: u64) -> bool {
+    let first = image::compare_strings(&p, a, c);
+    first < 0 || (first == 0 && image::compare_strings(&p, b, d) < 0)
+}
+
+// The first terms of a declaration: its kind and three facts about it.
+fn head(n: &mut Norm, kind: &[u8], public: bool, sealed: bool, entry: bool) uses alloc {
+    open(&mut n.out, &kind, 4);
+    truth(&mut n.out, public);
+    truth(&mut n.out, sealed);
+    truth(&mut n.out, entry);
+}
+fn begin(kind: &[u8], public: bool, sealed: bool, entry: bool) -> Norm uses alloc {
+    let mut n = norm();
+    head(&mut n, &kind, public, sealed, entry);
+    n
+}
+fn declare(t: &mut Table, module: u64, name: u64, n: &Norm) uses alloc {
+    word(&mut t.names, module);
+    word(&mut t.names, name);
+    match digest(b"typed-declaration-v1", &n.out) { Some(d) => { fr_state::put(&mut t.digests, &d); }, None => { t.good = false; }, }
+    let mut i = 0usize;
+    while i < n.names.len() { word(&mut t.mentions, n.names[i]); i += 1; }
+    cell(&mut t.starts, t.mentions.len());
+}
+fn declare_as(p: &Image, t: &mut Table, q: u64, n: &Norm) uses alloc {
+    declare(&mut t, image::get(&p, q, core_ids::QNAME_MODULE), image::get(&p, q, core_ids::QNAME_NAME), &n);
+}
+
+fn core_string(e: &mut Env, id: usize) -> u64 uses alloc { fr_state::string(&mut e, id) }
+fn user_types(e: &mut Env, t: &mut Table) uses alloc {
+    // A public alias names a private record, which then has an outside
+    // constructor when its fields are public.
+    let mut aliased: Vec<u64> = vec_new();
+    let mut i = 0usize;
+    while i < e.types.len() {
+        let row = e.types[i];
+        if h(&e, row, fr_state::TYPE_CORE) == 0 && visible(&e, i) {
+            let to = fr_state::h_core(&e, row, fr_state::TYPE_BODY);
+            let k = fr_state::tag(&e, to);
+            if k == core_ids::TY_STRUCT || k == core_ids::TY_ENUM || k == core_ids::TY_REFINED { word(&mut aliased, fr_state::part(&e, to)); }
+        }
+        i += 1;
+    }
+    i = 0;
+    while i < e.types.len() {
+        let row = e.types[i];
+        let public = visible(&e, i);
+        let src = h(&e, row, fr_state::TYPE_SRC);
+        let sealed = h(&e, src, fr_state::SRC_ROLE) == syn_ast::ROLE_SPEC;
+        let core = h(&e, row, fr_state::TYPE_CORE);
+        i += 1;
+        if core == 0 {
+            let mut n = begin(b"alias", public, sealed, false);
+            ty_term(&e.img, &mut n, fr_state::h_core(&e, row, fr_state::TYPE_BODY));
+            let module_text = fr_state::module_name(&e, h(&e, src, fr_state::SRC_MODULE));
+            let module = core_string(&mut e, module_text);
+            let name_text = h(&e, row, fr_state::TYPE_NAME);
+            let name = core_string(&mut e, name_text);
+            declare(&mut t, module, name, &n);
+            continue;
+        }
+        let id = core as u64 - 1;
+        let k = h(&e, row, fr_state::TYPE_KIND);
+        let body = h(&e, row, fr_state::TYPE_BODY);
+        if k == fr_state::RES_FIELDS {
+            let mut n = begin(b"struct", public, sealed, false);
+            struct_term(&e, &mut n, id, body, public || holds(&aliased, id));
+            declare_as(&e.img, &mut t, core_types::type_name(&e.img, id), &n);
+        } else if k == fr_state::RES_VARIANTS {
+            let mut n = begin(b"enum", public, sealed, false);
+            enum_term(&e, &mut n, id, body);
+            declare_as(&e.img, &mut t, core_types::type_name(&e.img, id), &n);
+        } else {
+            let mut n = begin(b"refinement", public, sealed, false);
+            let of = image::payload(&e.img, core_types::type_def(&e.img, id));
+            open(&mut n.out, b"refinement", 2);
+            ty_term(&e.img, &mut n, image::get(&e.img, of, core_ids::REFINEDEF_BASE));
+            term(&e.img, &mut n, image::get(&e.img, of, core_ids::REFINEDEF_PRED));
+            declare_as(&e.img, &mut t, core_types::type_name(&e.img, id), &n);
+        }
+    }
+    let mut k = 0usize;
+    while k < e.synth.len() {
+        let id = (e.core_types.len() + k) as u64;
+        k += 1;
+        let of = core_types::type_def(&e.img, id);
+        if image::tag(&e.img, of) == core_ids::TYPEDEF_STRUCT {
+            let mut n = begin(b"struct", false, true, false);
+            struct_term(&e, &mut n, id, 0, true);
+            declare_as(&e.img, &mut t, core_types::type_name(&e.img, id), &n);
+        } else {
+            let mut n = begin(b"enum", false, true, false);
+            enum_term(&e, &mut n, id, 0);
+            declare_as(&e.img, &mut t, core_types::type_name(&e.img, id), &n);
+        }
+    }
+}
+fn holds(list: &[u64], x: u64) -> bool {
+    let mut i = 0usize;
+    while i < list.len() { if list[i] == x { return true; } i += 1; }
+    false
+}
+fn visible(e: &Env, i: usize) -> bool { !fr_state::hidden_fields(&e, i) && fr_state::def_public(&e, def(fr_state::DEF_TYPE, i)) }
+
+// `infos` is the list of FI records of a source type, or 0 for a type of the
+// language, whose fields are public.
+fn struct_term(e: &Env, n: &mut Norm, id: u64, infos: usize, nameable: bool) uses alloc {
+    let of = image::payload(&e.img, core_types::type_def(&e.img, id));
+    let fields = image::get(&e.img, of, core_ids::STRUCTDEF_FIELDS);
+    let mut constructible = nameable;
+    let mut i = 0usize;
+    while i < len(&e, infos) {
+        if h(&e, item(&e, infos, i), fr_state::FI_PUBLIC) == 0 { constructible = false; }
+        i += 1;
+    }
+    if image::get(&e.img, of, core_ids::STRUCTDEF_LINEAR) != 0 { open(&mut n.out, b"linear-struct", 3); } else { open(&mut n.out, b"struct", 3); }
+    truth(&mut n.out, constructible);
+    truth(&mut n.out, image::get(&e.img, of, core_ids::STRUCTDEF_COPY) != 0);
+    let order = by_name(&e.img, fields);
+    open(&mut n.out, b"fields", order.len());
+    i = 0;
+    while i < order.len() {
+        let k = order[i];
+        string(&e.img, &mut n.out, field_name(&e.img, fields, k), 2);
+        truth(&mut n.out, infos == 0 || h(&e, item(&e, infos, k), fr_state::FI_PUBLIC) != 0);
+        ty_term(&e.img, &mut n, image::get(&e.img, image::item(&e.img, fields, k), core_ids::FIELDDEF_TY));
+        i += 1;
+    }
+}
+// The variants by name. `infos` is the list of VI records, or 0.
+fn enum_term(e: &Env, n: &mut Norm, id: u64, infos: usize) uses alloc {
+    let of = image::payload(&e.img, core_types::type_def(&e.img, id));
+    let names = image::get(&e.img, of, core_ids::ENUMDEF_VARIANTS);
+    let count = image::len(&e.img, names);
+    if fr_sema::enum_is_copy(&e, id) { open(&mut n.out, b"enum", count); } else { open(&mut n.out, b"affine-enum", count); }
+    let mut order: Vec<usize> = vec_new();
+    let mut i = 0usize;
+    while i < count {
+        cell(&mut order, i);
+        let mut k = i;
+        while k > 0 && image::compare_strings(&e.img, image::item(&e.img, names, order[k - 1]), image::item(&e.img, names, order[k])) > 0 {
+            let x = order[k];
+            order[k] = order[k - 1];
+            order[k - 1] = x;
+            k -= 1;
+        }
+        i += 1;
+    }
+    i = 0;
+    while i < count {
+        let k = order[i];
+        i += 1;
+        let types = core_types::payload_list(&e.img, of, k as u64);
+        let parts = if types == 0 { 0usize } else { image::len(&e.img, types) };
+        let shape = if infos == 0 { fr_state::SHAPE_TUPLE } else { h(&e, item(&e, infos, k), fr_state::VI_SHAPE) };
+        if shape == fr_state::SHAPE_UNIT { string(&e.img, &mut n.out, image::item(&e.img, names, k), 0); continue; }
+        string(&e.img, &mut n.out, image::item(&e.img, names, k), 1);
+        if shape == fr_state::SHAPE_TUPLE { open(&mut n.out, b"tuple", parts); } else { open(&mut n.out, b"named", parts); }
+        let mut j = 0usize;
+        while j < parts {
+            let mut word_of: Vec<u8> = vec_new();
+            if infos == 0 { core_types::put_number(j as u64, &mut word_of); }
+            else { fr_state::put_text(&mut word_of, &e.tree, h(&e, item(&e, h(&e, item(&e, infos, k), fr_state::VI_FIELDS), j), fr_state::FI_NAME)); }
+            open(&mut n.out, &word_of, 1);
+            ty_term(&e.img, &mut n, image::item(&e.img, types, j));
+            j += 1;
+        }
+    }
+}
+
+fn user_constants(e: &Env, t: &mut Table) uses alloc {
+    let all = image::get(&e.img, e.img.root, core_ids::PROGRAM_CONSTS);
+    let mut i = 0usize;
+    while i < e.consts.len() {
+        let c = image::item(&e.img, all, i);
+        let mut n = begin(b"constant", image::get(&e.img, c, core_ids::CONSTDEF_PUBLIC) != 0, fr_state::spec_defined(&e, def(fr_state::DEF_CONST, i)), false);
+        open(&mut n.out, b"const", 2);
+        ty_term(&e.img, &mut n, image::get(&e.img, c, core_ids::CONSTDEF_TY));
+        value(&e.img, &mut n.out, image::get(&e.img, c, core_ids::CONSTDEF_VALUE));
+        declare_as(&e.img, &mut t, image::get(&e.img, c, core_ids::CONSTDEF_NAME), &n);
+        i += 1;
+    }
+}
+
+// ---- Functions, specification functions and lemmas -------------------------
+
+fn mode_word(out: &mut Vec<u8>, mode: u64) uses alloc {
+    if mode == core_ids::PARAMMODE_VALUE { open(&mut out, b"value", 1); }
+    else if mode == core_ids::PARAMMODE_REF { open(&mut out, b"shared", 1); }
+    else if mode == core_ids::PARAMMODE_REFMUT { open(&mut out, b"mutable", 1); }
+    else { open(&mut out, b"ghost", 1); }
+}
+fn local_ty(p: &Image, locals: u64, id: u64) -> u64 { image::get(&p, image::item(&p, locals, id as usize), core_ids::LOCALDECL_TY) }
+fn effect_terms(p: &Image, out: &mut Vec<u8>, list: u64) uses alloc {
+    let count = if list == 0 { 0usize } else { image::len(&p, list) };
+    open(&mut out, b"effects", count);
+    let mut i = 0usize;
+    while i < count {
+        let mut name: Vec<u8> = vec_new();
+        core_types::effect_name(image::item(&p, list, i), &mut name);
+        atom(&mut out, &name);
+        i += 1;
+    }
+}
+
+// The members of a type that a list of cases or a model depends on, in the
+// order of their declarations: [module, name, struct or enum body, tag]..
+fn layout(p: &Image, f: u64, model: bool) -> Vec<u64> uses alloc {
+    let mut out: Vec<u64> = vec_new();
+    let mut pending: Vec<u64> = vec_new();
+    let params = image::get(&p, f, core_ids::FUNC_PARAMS);
+    let locals = image::get(&p, f, core_ids::FUNC_LOCALS);
+    let mut i = 0usize;
+    while i < image::len(&p, params) { word(&mut pending, local_ty(&p, locals, image::get(&p, image::item(&p, params, i), core_ids::PARAM_LOCAL))); i += 1; }
+    word(&mut pending, image::get(&p, f, core_ids::FUNC_RET));
+    while pending.len() > 0 {
+        let count = pending.len() - 1;
+        let ty = core_types::base(&p, pending[count]);
+        fr_state::cut_words(&mut pending, count);
+        let k = image::tag(&p, ty);
+        if k == core_ids::TY_ARRAY { word(&mut pending, image::get(&p, image::payload(&p, ty), 0)); continue; }
+        if k == core_ids::TY_OPTION || k == core_ids::TY_SLICE || (model && (k == core_ids::TY_BOX || k == core_ids::TY_VEC || k == core_ids::TY_SHARED)) {
+            word(&mut pending, image::payload(&p, ty));
+            continue;
+        }
+        if k != core_ids::TY_STRUCT && k != core_ids::TY_ENUM { continue; }
+        let of = core_types::type_def(&p, image::payload(&p, ty));
+        let body = image::payload(&p, of);
+        let q = core_types::def_name(&p, of);
+        let module = image::get(&p, q, core_ids::QNAME_MODULE);
+        let name = image::get(&p, q, core_ids::QNAME_NAME);
+        let mut known = false;
+        i = 0;
+        while i < out.len() { if out[i] == module && out[i + 1] == name { known = true; } i += 4; }
+        if known { continue; }
+        word(&mut out, module);
+        word(&mut out, name);
+        word(&mut out, body);
+        word(&mut out, k);
+        if k == core_ids::TY_STRUCT {
+            let fields = image::get(&p, body, core_ids::STRUCTDEF_FIELDS);
+            i = 0;
+            while i < image::len(&p, fields) { word(&mut pending, image::get(&p, image::item(&p, fields, i), core_ids::FIELDDEF_TY)); i += 1; }
+            continue;
+        }
+        let variants = image::len(&p, image::get(&p, body, core_ids::ENUMDEF_VARIANTS));
+        i = 0;
+        while i < variants {
+            let types = core_types::payload_list(&p, body, i as u64);
+            i += 1;
+            if types == 0 { continue; }
+            let mut j = 0usize;
+            while j < image::len(&p, types) { word(&mut pending, image::item(&p, types, j)); j += 1; }
+        }
+    }
+    out
+}
+fn swap4(rows: &mut Vec<u64>, a: usize, b: usize) {
+    let mut k = 0usize;
+    while k < 4 { let x = rows[a + k]; rows[a + k] = rows[b + k]; rows[b + k] = x; k += 1; }
+}
+fn layout_terms(p: &Image, out: &mut Vec<u8>, f: u64, model: bool) uses alloc {
+    let mut rows = layout(&p, f, model);
+    let mut i = 0usize;
+    while i < rows.len() {
+        let mut k = i;
+        while k > 0 && before(&p, rows[k], rows[k + 1], rows[k - 4], rows[k - 3]) { swap4(&mut rows, k, k - 4); k -= 4; }
+        i += 4;
+    }
+    open(&mut out, b"layout", rows.len() / 4);
+    i = 0;
+    while i < rows.len() {
+        let body = rows[i + 2];
+        let whole = rows[i + 3] == core_ids::TY_STRUCT;
+        let members = if whole { image::get(&p, body, core_ids::STRUCTDEF_FIELDS) } else { image::get(&p, body, core_ids::ENUMDEF_VARIANTS) };
+        name_of(&p, &mut out, rows[i], rows[i + 1], image::len(&p, members));
+        let mut j = 0usize;
+        while j < image::len(&p, members) {
+            let word_of = if whole { field_name(&p, members, j) } else { image::item(&p, members, j) };
+            string(&p, &mut out, word_of, 0);
+            j += 1;
+        }
+        i += 4;
+    }
+}
+fn is_model(p: &Image, s: u64) -> bool {
+    let k = s as usize;
+    let from = p.starts[k];
+    let head = b"model:";
+    if p.starts[k + 1] - from < head.len() { return false; }
+    let mut i = 0usize;
+    while i < head.len() { if p.bytes[from + i] != head[i] { return false; } i += 1; }
+    true
+}
+fn guarantee(p: &Image, n: &mut Norm, f: u64) uses alloc {
+    let cases = image::get(&p, f, core_ids::FUNC_CONTRACT_CASES);
+    let post = image::get(&p, f, core_ids::FUNC_ENSURES);
+    if image::len(&p, cases) == 0 { clauses(&p, &mut n, post); return; }
+    // The cases as a set. A model is the only member of its list.
+    let mut set: Vec<u64> = vec_new();
+    let mut i = 0usize;
+    while i < image::len(&p, cases) {
+        let s = image::item(&p, cases, i);
+        i += 1;
+        if holds(&set, s) { continue; }
+        word(&mut set, s);
+        let mut k = set.len() - 1;
+        while k > 0 && image::compare_strings(&p, set[k - 1], set[k]) > 0 {
+            let x = set[k];
+            set[k] = set[k - 1];
+            set[k - 1] = x;
+            k -= 1;
+        }
+    }
+    if is_model(&p, set[0]) {
+        open(&mut n.out, b"model-contract", 3);
+        clauses(&p, &mut n, post);
+        let k = set[0] as usize;
+        atom(&mut n.out, &p.bytes[p.starts[k] + 6..p.starts[k + 1]]);
+    } else {
+        open(&mut n.out, b"case-contract", 3);
+        clauses(&p, &mut n, post);
+        open(&mut n.out, b"equations", set.len());
+        i = 0;
+        while i < set.len() { string(&p, &mut n.out, set[i], 0); i += 1; }
+    }
+    layout_terms(&p, &mut n.out, f, image::len(&p, cases) == 1 && is_model(&p, image::item(&p, cases, 0)));
+}
+fn function_term(p: &Image, n: &mut Norm, f: u64, checked: bool) uses alloc {
+    if image::get(&p, f, core_ids::FUNC_PARTIAL) != 0 { open(&mut n.out, b"partial-callable", 8); }
+    else if checked { open(&mut n.out, b"alloc-checked-callable", 8); }
+    else { open(&mut n.out, b"callable", 8); }
+    let params = image::get(&p, f, core_ids::FUNC_PARAMS);
+    let locals = image::get(&p, f, core_ids::FUNC_LOCALS);
+    open(&mut n.out, b"params", image::len(&p, params));
+    let mut i = 0usize;
+    while i < image::len(&p, params) {
+        let x = image::item(&p, params, i);
+        mode_word(&mut n.out, image::get(&p, x, core_ids::PARAM_MODE));
+        ty_term(&p, &mut n, local_ty(&p, locals, image::get(&p, x, core_ids::PARAM_LOCAL)));
+        i += 1;
+    }
+    ty_term(&p, &mut n, image::get(&p, f, core_ids::FUNC_RET));
+    clauses(&p, &mut n, image::get(&p, f, core_ids::FUNC_REQUIRES));
+    guarantee(&p, &mut n, f);
+    terms(&p, &mut n, b"decreases", image::get(&p, f, core_ids::FUNC_DECREASES));
+    effect_terms(&p, &mut n.out, image::get(&p, f, core_ids::FUNC_EFFECTS));
+    truth(&mut n.out, image::get(&p, f, core_ids::FUNC_TEST) != 0);
+    open(&mut n.out, b"body", 0);
+}
+fn logic_params(p: &Image, n: &mut Norm, params: u64, locals: u64) uses alloc {
+    open(&mut n.out, b"callable", 8);
+    open(&mut n.out, b"params", image::len(&p, params));
+    let mut i = 0usize;
+    while i < image::len(&p, params) {
+        mode_word(&mut n.out, core_ids::PARAMMODE_VALUE);
+        ty_term(&p, &mut n, local_ty(&p, locals, image::item(&p, params, i)));
+        i += 1;
+    }
+}
+fn callables(e: &Env, t: &mut Table) uses alloc {
+    let root = e.img.root;
+    let entry = image::get(&e.img, root, core_ids::PROGRAM_ENTRY);
+    let fns = image::get(&e.img, root, core_ids::PROGRAM_FNS);
+    let mut i = 0usize;
+    while i < e.order.len() {
+        let row = e.order[i];
+        let id = fr_state::fn_id(i);
+        let f = image::item(&e.img, fns, id as usize);
+        let mut n = begin(b"fn", image::get(&e.img, f, core_ids::FUNC_PUBLIC) != 0, fr_state::spec_defined(&e, def(fr_state::DEF_FN, row)), entry == id + 1);
+        let d = h(&e, e.fns[row], fr_state::FN_DECL);
+        function_term(&e.img, &mut n, f, d != 0 && fr_state::has_attr(&e, h(&e, d, fr_state::SRC_ITEM), b"err_only_on_alloc_failure"));
+        declare_as(&e.img, &mut t, image::get(&e.img, f, core_ids::FUNC_NAME), &n);
+        i += 1;
+    }
+    let specs = image::get(&e.img, root, core_ids::PROGRAM_SPEC_FNS);
+    i = 0;
+    while i < image::len(&e.img, specs) {
+        let f = image::item(&e.img, specs, i);
+        let mut n = begin(b"spec_fn", image::get(&e.img, f, core_ids::SPECFN_PUBLIC) != 0, image::get(&e.img, f, core_ids::SPECFN_SEALED) != 0, false);
+        logic_params(&e.img, &mut n, image::get(&e.img, f, core_ids::SPECFN_PARAMS), image::get(&e.img, f, core_ids::SPECFN_LOCALS));
+        ty_term(&e.img, &mut n, image::get(&e.img, f, core_ids::SPECFN_RET));
+        clauses(&e.img, &mut n, image::get(&e.img, f, core_ids::SPECFN_REQUIRES));
+        open(&mut n.out, b"clauses", 0);
+        terms(&e.img, &mut n, b"decreases", image::get(&e.img, f, core_ids::SPECFN_DECREASES));
+        effect_terms(&e.img, &mut n.out, 0);
+        truth(&mut n.out, false);
+        open(&mut n.out, b"body", 1);
+        term(&e.img, &mut n, image::get(&e.img, f, core_ids::SPECFN_BODY));
+        declare_as(&e.img, &mut t, image::get(&e.img, f, core_ids::SPECFN_NAME), &n);
+        i += 1;
+    }
+    lemma_terms(&e, &mut t);
+}
+fn lemma_terms(e: &Env, t: &mut Table) uses alloc {
+    let lemmas = image::get(&e.img, e.img.root, core_ids::PROGRAM_LEMMAS);
+    let mut i = 0usize;
+    while i < image::len(&e.img, lemmas) {
+        let l = image::item(&e.img, lemmas, i);
+        let public = image::get(&e.img, l, core_ids::LEMMA_PUBLIC) != 0;
+        let sealed = fr_state::spec_defined(&e, def(fr_state::DEF_LEMMA, i));
+        let mut n = norm();
+        if image::get(&e.img, l, core_ids::LEMMA_BODY) == 0 { head(&mut n, b"axiom", public, sealed, false); } else { head(&mut n, b"lemma", public, sealed, false); }
+        logic_params(&e.img, &mut n, image::get(&e.img, l, core_ids::LEMMA_PARAMS), image::get(&e.img, l, core_ids::LEMMA_LOCALS));
+        atom(&mut n.out, b"unit");
+        clauses(&e.img, &mut n, image::get(&e.img, l, core_ids::LEMMA_REQUIRES));
+        clauses(&e.img, &mut n, image::get(&e.img, l, core_ids::LEMMA_ENSURES));
+        terms(&e.img, &mut n, b"decreases", image::get(&e.img, l, core_ids::LEMMA_DECREASES));
+        effect_terms(&e.img, &mut n.out, 0);
+        truth(&mut n.out, false);
+        open(&mut n.out, b"body", 0);
+        declare_as(&e.img, &mut t, image::get(&e.img, l, core_ids::LEMMA_NAME), &n);
+        i += 1;
+    }
+}
+
+// ---- Contracts in specification files --------------------------------------
+
+// The written clauses of a list as one term. The clauses that a refined type
+// of a parameter or the result adds are not written.
+fn written(p: &Image, list: u64) -> Vec<u8> uses alloc {
+    let mut n = norm();
+    let mut i = 0usize;
+    while i < image::len(&p, list) {
+        let c = image::item(&p, list, i);
+        if image::get(&p, c, core_ids::CLAUSE_ORIGIN) != core_ids::CLAUSEORIGIN_REFINEMENT { term(&p, &mut n, image::get(&p, c, core_ids::CLAUSE_PROP)); }
+        i += 1;
+    }
+    n.out
+}
+fn same_clauses(p: &Image, a: u64, b: u64) -> bool uses alloc {
+    let x = written(&p, a);
+    let y = written(&p, b);
+    std::byte_index::compare(&x, &y) == 0
+}
+fn only_declared(p: &Image, list: u64) -> bool {
+    let mut i = 0usize;
+    while i < image::len(&p, list) {
+        let origin = image::get(&p, image::item(&p, list, i), core_ids::CLAUSE_ORIGIN);
+        if origin != core_ids::CLAUSEORIGIN_SPECFILE && origin != core_ids::CLAUSEORIGIN_REFINEMENT { return false; }
+        i += 1;
+    }
+    true
+}
+// Whether the contract of a function is declared in a specification file:
+// its own, or that of the trait whose method it is when its own clauses only
+// repeat that contract.
+fn declared(e: &Env, row: usize, f: u64) -> bool uses alloc {
+    if h(&e, e.fns[row], fr_state::FN_DECL) != 0 { return true; }
+    let m = h(&e, e.fns[row], fr_state::FN_MEMBER);
+    if f == 0 || m == 0 || !fr_state::spec_defined(&e, def(fr_state::DEF_TRAIT, h(&e, m, fr_state::MEMBER_TRAIT))) { return false; }
+    let pre = image::get(&e.img, f, core_ids::FUNC_REQUIRES);
+    let post = image::get(&e.img, f, core_ids::FUNC_ENSURES);
+    let law = image::get(&e.img, f, core_ids::FUNC_TRAIT_CONTRACT);
+    if law == 0 { return only_declared(&e.img, pre) && only_declared(&e.img, post); }
+    same_clauses(&e.img, pre, image::get(&e.img, law - 1, core_ids::TRAITCONTRACT_REQUIRES))
+        && same_clauses(&e.img, post, image::get(&e.img, law - 1, core_ids::TRAITCONTRACT_ENSURES))
+}
+fn is_test(e: &Env, row: usize) -> bool {
+    let at = e.fns[row];
+    h(&e, at, fr_state::FN_STATE) == fr_state::DONE && h(&e, h(&e, at, fr_state::FN_SIG), fr_state::SIG_TEST) != 0
+}
+
+// Each public function of the source that is not a test, with 1 when its
+// contract is declared in a specification file. A template is listed too,
+// also when this build needs no instance of it.
+pub fn public_functions(e: &Env) -> Vec<usize> uses alloc {
+    let mut lowered: Vec<u64> = vec_new();
+    let mut i = 0usize;
+    while i < e.fns.len() { word(&mut lowered, 0); i += 1; }
+    let fns = image::get(&e.img, e.img.root, core_ids::PROGRAM_FNS);
+    i = 0;
+    while i < e.order.len() { lowered[e.order[i]] = image::item(&e.img, fns, fr_state::fn_id(i) as usize); i += 1; }
+    let mut out: Vec<usize> = vec_new();
+    i = 0;
+    while i < e.fn_count {
+        if fr_state::def_public(&e, def(fr_state::DEF_FN, i)) && !is_test(&e, i) {
+            cell(&mut out, i);
+            let sealed = if declared(&e, i, lowered[i]) { 1usize } else { 0usize };
+            cell(&mut out, sealed);
+        }
+        i += 1;
+    }
+    out
+}
+
+// The positions in `e.order` of the public functions that are not tests and
+// have no contract in a specification file.
+pub fn undeclared(e: &Env) -> Vec<usize> uses alloc {
+    let fns = image::get(&e.img, e.img.root, core_ids::PROGRAM_FNS);
+    let mut out: Vec<usize> = vec_new();
+    let mut i = 0usize;
+    while i < e.order.len() {
+        let row = e.order[i];
+        let sig = h(&e, e.fns[row], fr_state::FN_SIG);
+        let known = h(&e, e.fns[row], fr_state::FN_STATE) == fr_state::DONE;
+        if known && h(&e, sig, fr_state::SIG_PUBLIC) != 0 && h(&e, sig, fr_state::SIG_TEST) == 0
+            && !declared(&e, row, image::item(&e.img, fns, fr_state::fn_id(i) as usize)) { cell(&mut out, i); }
+        i += 1;
+    }
+    out
+}
+
+// ---- Trait implementations -------------------------------------------------
+
+pub const REVIEW_NONE: usize = 0; // no public trait is implemented
+pub const REVIEW_DIGEST: usize = 1;
+// A definition that has no declaration in the program, `missing`, prevents
+// the review.
+pub const REVIEW_MISSING: usize = 2;
+pub struct Review { pub state: usize, pub digest: [u8; 64], pub missing: Vec<u8> }
+
+// The rows of 2 or 3 string numbers of a set, ascending.
+fn row_order(p: &Image, rows: &[u64], width: usize, a: usize, b: usize) -> i32 {
+    let mut k = 0usize;
+    while k < width {
+        let c = image::compare_strings(&p, rows[a + k], rows[b + k]);
+        if c != 0 { return c; }
+        k += 1;
+    }
+    0
+}
+fn insert_row(p: &Image, rows: &mut Vec<u64>, width: usize, fresh: &[u64]) uses alloc {
+    let from = rows.len();
+    let mut i = 0usize;
+    while i < width { word(&mut rows, fresh[i]); i += 1; }
+    let mut k = from;
+    while k > 0 {
+        let c = row_order(&p, &rows, width, k - width, k);
+        if c == 0 {
+            // Known already: move the copy back to the end and drop it.
+            while k < from { swap_rows(&mut rows, width, k, k + width); k += width; }
+            fr_state::cut_words(&mut rows, from);
+            return;
+        }
+        if c < 0 { return; }
+        swap_rows(&mut rows, width, k - width, k);
+        k -= width;
+    }
+}
+fn swap_rows(rows: &mut Vec<u64>, width: usize, a: usize, b: usize) {
+    let mut k = 0usize;
+    while k < width { let x = rows[a + k]; rows[a + k] = rows[b + k]; rows[b + k] = x; k += 1; }
+}
+
+fn member(e: &mut Env, pending: &mut Vec<u64>, d: usize, m: usize) uses alloc {
+    if m == 0 || !fr_state::def_public(&e, d) { return; }
+    let cx = fr_state::src_ctx(&e, h(&e, m, fr_state::MEMBER_CTX));
+    let own = fr_state::def_name(&e, d);
+    let full = fr_sema::member_name(&mut e, cx.imp, own);
+    let name = core_string(&mut e, full);
+    let module_text = fr_state::module_name(&e, fr_state::def_module(&e, d));
+    let module = core_string(&mut e, module_text);
+    let row = [module, name];
+    insert_row(&e.img, &mut pending, 2, &row);
+}
+fn find_row(p: &Image, t: &Table, order: &[usize], module: u64, name: u64) -> usize {
+    let mut lo = 0usize;
+    let mut hi = order.len();
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2;
+        let k = order[mid] * 2;
+        if before(&p, t.names[k], t.names[k + 1], module, name) { lo = mid + 1; } else { hi = mid; }
+    }
+    if lo < order.len() && t.names[order[lo] * 2] == module && t.names[order[lo] * 2 + 1] == name { return order[lo] + 1; }
+    0
+}
+fn table_order(p: &Image, t: &Table) -> Vec<usize> uses alloc {
+    // Merge sort, because a program can have many declarations.
+    let n = t.names.len() / 2;
+    let mut a: Vec<usize> = vec_new();
+    let mut b: Vec<usize> = vec_new();
+    let mut i = 0usize;
+    while i < n { cell(&mut a, i); cell(&mut b, 0); i += 1; }
+    let mut width = 1usize;
+    while width < n {
+        i = 0;
+        while i < n {
+            let mid = if i + width < n { i + width } else { n };
+            let end = if mid + width < n { mid + width } else { n };
+            let mut x = i;
+            let mut y = mid;
+            let mut k = i;
+            while k < end {
+                let left = y >= end || (x < mid && !before(&p, t.names[a[y] * 2], t.names[a[y] * 2 + 1], t.names[a[x] * 2], t.names[a[x] * 2 + 1]));
+                if left { b[k] = a[x]; x += 1; } else { b[k] = a[y]; y += 1; }
+                k += 1;
+            }
+            i = end;
+        }
+        i = 0;
+        while i < n { a[i] = b[i]; i += 1; }
+        width = width * 2;
+    }
+    a
+}
+
+// The public trait implementations with every logical definition that they
+// reach. A call of a template names the instance, and a constant counts by
+// its value. Bodies and proofs have no part in it. None when there is no
+// memory.
+pub fn trait_review(e: &mut Env) -> Option<Review> uses alloc {
+    let mut out = Review { state: REVIEW_NONE, digest: [0u8; 64], missing: vec_new() };
+    let mut pending: Vec<u64> = vec_new();
+    let mut instances: Vec<u64> = vec_new();
+    let mut i = 0usize;
+    while i < e.impls.len() {
+        let row = e.impls[i];
+        let t = h(&e, row, fr_state::IMPL_OF);
+        i += 1;
+        if t == 0 || !fr_state::def_public(&e, def(fr_state::DEF_TRAIT, t - 1)) { continue; }
+        let of = fr_state::h_core(&e, row, fr_state::IMPL_SELF);
+        let mut n = norm();
+        ty_term(&e.img, &mut n, of);
+        let mut k = 0usize;
+        while k < n.names.len() { let pair = [n.names[k], n.names[k + 1]]; insert_row(&e.img, &mut pending, 2, &pair); k += 2; }
+        let mut canonical: Vec<u8> = vec_new();
+        core_types::canonical_type(&e.img, of, &mut canonical);
+        let ty_id = fr_state::text(&mut e, &canonical);
+        let ty_word = core_string(&mut e, ty_id);
+        let module_text = fr_state::module_name(&e, h(&e, h(&e, row, fr_state::IMPL_SRC), fr_state::SRC_MODULE));
+        let module = core_string(&mut e, module_text);
+        let trait_text = fr_state::def_name(&e, def(fr_state::DEF_TRAIT, t - 1));
+        let name = core_string(&mut e, trait_text);
+        let line = [module, name, ty_word];
+        insert_row(&e.img, &mut instances, 3, &line);
+    }
+    if instances.len() == 0 { return Some(out); }
+    i = 0;
+    while i < e.fns.len() { let m = h(&e, e.fns[i], fr_state::FN_MEMBER); member(&mut e, &mut pending, def(fr_state::DEF_FN, i), m); i += 1; }
+    i = 0;
+    while i < e.specs.len() { let m = h(&e, e.specs[i], fr_state::LOGIC_MEMBER); member(&mut e, &mut pending, def(fr_state::DEF_SPEC, i), m); i += 1; }
+    i = 0;
+    while i < e.lemmas.len() { let m = h(&e, e.lemmas[i], fr_state::LOGIC_MEMBER); member(&mut e, &mut pending, def(fr_state::DEF_LEMMA, i), m); i += 1; }
+
+    let mut t = Table { names: vec_new(), digests: vec_new(), starts: vec_new(), mentions: vec_new(), good: true };
+    cell(&mut t.starts, 0);
+    user_types(&mut e, &mut t);
+    user_constants(&e, &mut t);
+    callables(&e, &mut t);
+    if !t.good { return None; }
+    let order = table_order(&e.img, &t);
+    // The definitions that are reached, taken in the order of their names.
+    let mut reached: Vec<usize> = vec_new();
+    i = 0;
+    while i < order.len() { cell(&mut reached, 0); i += 1; }
+    let mut count = 0usize;
+    while pending.len() > 0 {
+        let module = pending[0];
+        let name = pending[1];
+        let first = vec_remove(&mut pending, 0);
+        let second = vec_remove(&mut pending, 0);
+        let k = find_row(&e.img, &t, &order, module, name);
+        if k == 0 {
+            out.state = REVIEW_MISSING;
+            core_types::put_text(&e.img, module, &mut out.missing);
+            fr_state::put(&mut out.missing, b"::");
+            core_types::put_text(&e.img, name, &mut out.missing);
+            return Some(out);
+        }
+        if reached[k - 1] != 0 { continue; }
+        reached[k - 1] = 1;
+        count += 1;
+        let mut j = t.starts[k - 1];
+        while j < t.starts[k] { let pair = [t.mentions[j], t.mentions[j + 1]]; insert_row(&e.img, &mut pending, 2, &pair); j += 2; }
+    }
+    let mut bytes: Vec<u8> = vec_new();
+    open(&mut bytes, b"implementations", instances.len() / 3 + count);
+    i = 0;
+    while i < instances.len() {
+        open(&mut bytes, b"impl", 3);
+        string(&e.img, &mut bytes, instances[i], 0);
+        string(&e.img, &mut bytes, instances[i + 1], 0);
+        string(&e.img, &mut bytes, instances[i + 2], 0);
+        i += 3;
+    }
+    i = 0;
+    while i < order.len() {
+        let k = order[i];
+        i += 1;
+        if reached[k] == 0 { continue; }
+        open(&mut bytes, b"definition", 2);
+        name_of(&e.img, &mut bytes, t.names[k * 2], t.names[k * 2 + 1], 0);
+        let mut shown: Vec<u8> = vec_new();
+        fr_state::put(&mut shown, b"sha256:");
+        fr_state::put(&mut shown, &t.digests[k * 64..k * 64 + 64]);
+        atom(&mut bytes, &shown);
+    }
+    out.digest = digest(b"typed-trait-implementations-v1", &bytes)?;
+    out.state = REVIEW_DIGEST;
+    Some(out)
+}

@@ -33,7 +33,7 @@ pub const CONSTANT: usize = 24;
 pub fn explain(fault: usize) uses io {
     if fault == INDEX { eprint_bytes(b"reference to a missing record"); }
     else if fault == SHAPE { eprint_bytes(b"malformed record or shared block"); }
-    else if fault == SPAN { eprint_bytes(b"span outside its function"); }
+    else if fault == SPAN { eprint_bytes(b"span outside the source or its function"); }
     else if fault == TYPE { eprint_bytes(b"operand of the wrong type"); }
     else if fault == RANGE { eprint_bytes(b"constant out of range"); }
     else if fault == ARGUMENTS { eprint_bytes(b"wrong arguments or result of a call"); }
@@ -251,6 +251,28 @@ fn members(c: &Core, d: usize, before: usize) -> bool {
             }
         }
         i += 1;
+    }
+    return true;
+}
+
+// Whether the names of all definitions and members are parts of the source.
+fn named(c: &Core, size: usize) -> bool {
+    let count = core::def_count(&c);
+    let mut d: usize = 0;
+    while d < count
+        decreases count - d
+    {
+        if core::def_name_first(&c, d) >= core::def_name_limit(&c, d) || core::def_name_limit(&c, d) > size { return false; }
+        let last = core::member_count(&c, d);
+        let mut i: usize = 0;
+        while i < last
+            decreases last - i
+        {
+            let limit = core::member_name_limit(&c, d, i);
+            if core::member_name_first(&c, d, i) >= limit || limit > size { return false; }
+            i += 1;
+        }
+        d += 1;
     }
     return true;
 }
@@ -848,6 +870,9 @@ fn clauses(c: &Core, k: &mut Check, f: usize, first: usize, count: usize, mode: 
         let origin = core::clause_origin(&c, r);
         if origin != core::INLINE && origin != core::COMPANION { return fail(&mut k, CLAUSE); }
         if core::clause_first(&c, r) >= core::clause_limit(&c, r) || core::clause_limit(&c, r) > size { return fail(&mut k, SPAN); }
+        // Only a clause of the companion stands outside the function.
+        let within = core::clause_first(&c, r) >= core::func_first(&c, f) && core::clause_limit(&c, r) <= core::func_limit(&c, f);
+        if within != (origin == core::INLINE) { return fail(&mut k, CLAUSE); }
         let ty = term(&c, &mut k, f, core::clause_spec(&c, r), core::spec_count(&c), mode, 512);
         if ty == 0 { return false; }
         if ty != core::BOOL { return fail(&mut k, CLAUSE); }
@@ -1100,8 +1125,14 @@ fn keep(then: &mut Vec<u64>, k: &Check) {
     }
 }
 
-// Keep the state in one of the tables of the open loops.
+// Keep the state in one of the tables of the open loops. An outer loop may
+// not have its rows yet.
 fn save(table: &mut Vec<u64>, state: &[u64], base: usize) uses alloc {
+    while table.len() < base
+        decreases base - table.len()
+    {
+        core::push(&mut table, 0);
+    }
     let mut l: usize = 0;
     while l < state.len()
         decreases state.len() - l
@@ -1370,6 +1401,7 @@ pub fn check(c: &Core, size: usize) -> usize uses alloc {
     let count = core::func_count(&c);
     if !core::tables_exist(&c) { return SHAPE; }
     if !types(&c) { return DEFINITION; }
+    if !named(&c, size) { return SPAN; }
     if count <= core::INTRINSICS { return ENTRY; }
     let mut f: usize = 0;
     while f < core::INTRINSICS

@@ -1,0 +1,282 @@
+; Cases for the proof rules, moved from the tests in ranges.rs, instances.rs, congruence.rs,
+; congruence/closure.rs and congruence/order.rs of crates/kamotsu/src/native_proof.
+; A case starts with == and a title, then a program in the notation of
+; toolchain/validate/val_asm.mkt, then these lines after a line --. A case
+; without a program uses the one before it. Terms are written as described in
+; toolchain/nativeproof/np_text.mkt.
+;   var x CARRIER         a variable of the goal
+;   free x CARRIER        a variable that the goal does not declare
+;   def NAME TERM         a name for a term
+;   hyp TERM              one more hypothesis
+;   no-hyp                drop the last hypothesis
+;   claim TERM            the claim; the goal starts again without any rule
+;   again                 start again
+;   run RULE...           apply rules, none of which refuses the goal
+;   refused RULE TEXT     the rule refuses the goal, and the reason holds TEXT
+;   settled RULE yes|no   whether a rule proves the goal alone
+;   proves yes|no         whether every branch of the arithmetic has weights
+;   proves refused        the arithmetic refuses the goal
+;   lowering TEXT         the arithmetic refuses the goal for this reason
+;   model N... yes|no     whether the values of the columns are a counterexample
+;   cuts N... yes|no      the same as proves, with selected prefixes
+;   by TRANSLATION ...    yes, no or refused TEXT for a whole translation
+;   branches N hyps N vars N changed unchanged claims T has T lacks T
+== an unsigned intersection respects an operand that is not negative
+(package p)
+--
+free byte Int
+def m (Makoto.band #8 false byte 127)
+hyp (! (!= byte 1))
+claim (<= m 1)
+settled ranges yes
+no-hyp
+hyp (! (= byte 1))
+claim (<= m 1)
+settled ranges no
+no-hyp
+hyp True
+claim (<= m 127)
+settled ranges yes
+no-hyp
+hyp (= byte -1)
+claim (<= m 126)
+settled ranges no
+no-hyp
+
+== bounds keep negative factors and total reads
+--
+free x Int
+free y Int
+def s (List.replicate #2 7)
+hyp (& (& (<= -9 x) (<= x 3)) (& (<= -2 y) (<= y 6)))
+claim (<= -54 (* x y))
+settled ranges yes
+no-hyp
+hyp (& (& (<= -9 x) (<= x 3)) (& (<= -2 y) (<= y 6)))
+claim (< -54 (* x y))
+settled ranges no
+no-hyp
+hyp (<= x 1)
+claim (<= 0 (get s x))
+settled ranges yes
+no-hyp
+hyp (<= x 1)
+claim (= (get s x) 7)
+settled ranges no
+no-hyp
+hyp (& (<= 0 x) (< x 2))
+claim (= (get s x) 7)
+settled ranges yes
+no-hyp
+
+== an update keeps the length and a read sees either value
+--
+free s (List Int)
+free i Int
+free j Int
+def u (Makoto.Seq.update s i 7)
+def n (get u j)
+hyp (& (= (len s) 6) (= (get s j) -3))
+claim (= (len u) 6)
+settled ranges yes
+no-hyp
+hyp (& (= (len s) 6) (= (get s j) -3))
+claim (& (<= -3 n) (<= n 7))
+settled ranges yes
+no-hyp
+hyp (& (= (len s) 6) (= (get s j) -3))
+claim (= n 7)
+settled ranges no
+no-hyp
+hyp (& (= (len s) 6) (= (get s j) -3))
+claim (<= n 6)
+settled ranges no
+no-hyp
+hyp True
+claim (= (get (Makoto.Seq.update (list Int 4) 1 90) 1) 90)
+settled ranges no
+no-hyp
+
+== a bounded universal read respects its list, index, end and default
+--
+free s (List Int)
+free s$2 (List Int)
+free i$2 Int
+def j i$2
+hyp (all i Int (-> (<= 0 i) (-> (< i (len s)) (& (<= 2 (get s i)) (<= (get s i) 8)))))
+claim (<= (get s j) 8)
+settled ranges yes
+no-hyp
+hyp (all i Int (-> (<= 0 i) (-> (< i (len s)) (& (<= 2 (get s i)) (<= (get s i) 8)))))
+claim (<= 2 (get s j))
+settled ranges no
+no-hyp
+hyp (& (all i Int (-> (<= 0 i) (-> (< i (len s)) (& (<= 2 (get s i)) (<= (get s i) 8))))) (& (<= 0 j) (< j (len s))))
+claim (<= 2 (get s j))
+settled ranges yes
+no-hyp
+hyp (& (all i Int (-> (<= 0 i) (-> (< i 3) (& (<= 2 (get s i)) (<= (get s$2 i) 8))))) (= j 2))
+claim (<= (get s j) 8)
+settled ranges no
+no-hyp
+hyp (& (all i Int (-> (<= 0 i) (-> (< i 3) (& (<= 2 (get s i)) (<= (get s j) 8))))) (= j 2))
+claim (<= (get s j) 8)
+settled ranges no
+no-hyp
+hyp (& (all i Int (-> (<= 0 i) (-> (< i 1) (& (<= 2 (get s i)) (<= (get s i) 8))))) (= j 2))
+claim (<= (get s j) 8)
+settled ranges no
+no-hyp
+hyp (all i Int (-> (<= 0 i) (-> (< i 4) (& (<= 2 (get s i)) (<= (get s i) 8)))))
+claim (<= (get s j) 8)
+settled ranges no
+no-hyp
+hyp (& (all i Int (-> (<= 0 i) (-> (< i 4) (& (<= 2 (get s i)) (<= (get s i) 8))))) (<= (len s) 4))
+claim (<= (get s j) 8)
+settled ranges yes
+no-hyp
+
+== aliases of lists and records keep ranges in both arms
+--
+free which Int
+free r (T tests R)
+def p (. r field)
+hyp (= r (rec (T tests R) field (if (= which 1) (list Int 3 3) (list Int 7 7))))
+claim (= (len p) 2)
+settled ranges yes
+no-hyp
+hyp (= r (rec (T tests R) field (if (= which 1) (list Int 3 3) (list Int 7 7))))
+claim (<= (get p 0) 7)
+settled ranges yes
+no-hyp
+hyp (= r (rec (T tests R) field (if (= which 1) (list Int 3 3) (list Int 7 7))))
+claim (= (get p 0) 3)
+settled ranges no
+no-hyp
+hyp (-> False (= r (rec (T tests R) field (if (= which 1) (list Int 3 3) (list Int 7 7)))))
+claim (<= (get p 0) 7)
+settled ranges no
+no-hyp
+
+== overflow and guarded premises never strengthen a bound
+--
+free x Int
+free y Int
+hyp (-> (= x 2) (<= y 9))
+claim (<= y 9)
+settled ranges no
+no-hyp
+hyp (<= x 1)
+claim (<= (+ x 170141183460469231731687303715884105727) 170141183460469231731687303715884105727)
+settled ranges no
+no-hyp
+hyp True
+claim (<= (+ x 170141183460469231731687303715884105727) 170141183460469231731687303715884105727)
+settled ranges no
+no-hyp
+hyp True
+claim (<= -128 (Makoto.bor #8 true x y))
+settled ranges yes
+no-hyp
+hyp True
+claim (<= 0 (Makoto.bor #8 true x y))
+settled ranges no
+no-hyp
+
+== bounds outside a quantified range respect the total read default
+--
+var xs (List Int)
+var k Int
+hyp (= (len xs) 4)
+hyp (all j Int (-> (<= 0 j) (-> (< j 4) (& (<= 0 (get xs j)) (<= (get xs j) 255)))))
+claim (<= 0 (get xs k))
+run instances
+has (& (<= 0 (get xs k)) (<= (get xs k) 255))
+no-hyp
+hyp (all j Int (-> (<= 0 j) (-> (< j 2) (& (<= 0 (get xs j)) (<= (get xs j) 255)))))
+claim (<= 0 (get xs k))
+run instances
+lacks (& (<= 0 (get xs k)) (<= (get xs k) 255))
+no-hyp
+hyp (all j Int (-> (<= 0 j) (-> (< j 4) (& (<= 7 (get xs j)) (<= (get xs j) 255)))))
+claim (<= 7 (get xs k))
+run instances
+lacks (& (<= 7 (get xs k)) (<= (get xs k) 255))
+no-hyp
+
+== equality flows through applications under the actual guard
+--
+free a Int
+free a$2 Int
+def b a$2
+hyp (-> (= a 3) (= a b))
+hyp (= a 3)
+claim (= (f a) (f b))
+settled congruence yes
+no-hyp
+no-hyp
+hyp (-> (= a 3) (= a b))
+claim (= (f a) (f b))
+settled congruence no
+no-hyp
+
+== impossible values and both sides of a conditional
+--
+free x Int
+def y (if (= x 0) 3 4)
+hyp (-> (= x 0) (= y 3))
+hyp (-> (! (= x 0)) (= y 4))
+claim (| (= y 3) (= y 4))
+settled congruence yes
+no-hyp
+no-hyp
+hyp (! (= x 0))
+claim (= y 4)
+settled congruence yes
+no-hyp
+hyp (= x 0)
+claim (= y 4)
+settled congruence no
+no-hyp
+claim (& (= x 3) (= x 4))
+settled congruence no
+
+== predicates with equal outer arguments are equal
+--
+free a Int
+free b Int
+hyp (= a b)
+hyp (all x Int (<= x a))
+claim (all x$2 Int (<= x$2 b))
+settled congruence yes
+claim (all x$2 Int (<= b x$2))
+settled congruence no
+claim (all x$2 Int (= x$2 0))
+settled congruence no
+
+== equality at distance zero keeps strict integer ends
+--
+free x Int
+free y Int
+hyp (< x (+ y 1))
+hyp (<= y x)
+claim (= (f x) (f y))
+settled ordered yes
+no-hyp
+no-hyp
+hyp (<= x (+ y 1))
+hyp (<= y x)
+claim (= (f x) (f y))
+settled ordered no
+no-hyp
+no-hyp
+hyp (<= x (+ y 1))
+hyp (<= y x)
+hyp (= x 170141183460469231731687303715884105727)
+hyp (= y 170141183460469231731687303715884105726)
+claim (= (f x) (f y))
+settled ordered no
+no-hyp
+no-hyp
+no-hyp
+no-hyp

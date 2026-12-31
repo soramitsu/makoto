@@ -40,6 +40,7 @@ use core_ids::BINOP_SHR;
 use core_ids::BINOP_SUB;
 use core_ids::BINOP_SUBWRAP;
 use core_ids::INTTY_U32;
+use core_ids::INTTY_U8;
 use core_ids::INTTY_USIZE;
 use core_ids::PARAMMODE_REF;
 use core_ids::PARAMMODE_REFMUT;
@@ -665,4 +666,53 @@ pub fn prelude(u: &Unit, out: &mut Vec<u8>) uses alloc {
     if u.kernel_shifts { cg_text::put(&mut out,b"static inline uint64_t mk_i_shr(uint64_t, uint64_t, unsigned, int);\n"); }
     let mut at = 0usize;
     while at < u.kernels.len() { cg_text::puts(&mut out,&u.t,u.kernels[at+2]); at += 3; }
+}
+
+// ---- Copies with a checksum ------------------------------------------------
+
+pub fn is_byte_copy(plan: &Plan) -> bool {
+    plan.ok && !plan.descending && plan.action == COPY && plan.dest[ELEMENT] == INTTY_U8 && plan.sources.len() == STREAM
+}
+pub fn output(plan: &Plan) -> u64 { plan.dest[PLACE] }
+pub fn input(plan: &Plan) -> u64 { plan.sources[PLACE] }
+
+// Defer the copy. It only advances after the bounds of the ordinary bulk
+// copy. On an overlap the directional loop stays authoritative.
+pub fn hold_copy(u: &mut Unit, plan: &Plan) -> u64 uses alloc {
+    let cursor = named(&mut u.t,b"v",plan.index);
+    let to = pointer(&mut u,&plan.dest,0,cursor);
+    let from = pointer(&mut u,&plan.sources,0,cursor);
+    let held = f5(&mut u.t,b"if (# && mk_hold_copy(pending, #, #, # - #))",plan.guard,to,from,plan.limit,cursor);
+    f3(&mut u.t,b"# # = #;",held,cursor,plan.limit)
+}
+
+// A descending byte copy inside the tracked slice can move a deferred
+// suffix. Returns 0 for another loop.
+pub fn shift_pending(u: &mut Unit, plan: &Plan, dst: u64) -> u64 uses alloc {
+    if !plan.ok || plan.sources.len() != STREAM || plan.action != BACK_COPY || plan.dest[ELEMENT] != INTTY_U8
+        || plan.dest[PLACE] != dst || plan.sources[PLACE] != dst { return 0; }
+    let cursor = named(&mut u.t,b"v",plan.index);
+    let to = pointer(&mut u,&plan.dest,0,plan.limit);
+    let from = pointer(&mut u,&plan.sources,0,plan.limit);
+    let test = f5(&mut u.t,b"if (# && mk_shift_pending(pending, #, #, # - #))",plan.guard,to,from,cursor,plan.limit);
+    f3(&mut u.t,b"# # = #; else mk_commit_copy(pending);",test,cursor,plan.limit)
+}
+
+// The condition that copies and sums at once, or 0. The checksum has to read
+// exactly the source bytes. The helper checks for a shifted overlap before
+// it starts either operation.
+pub fn checksum_copy(u: &mut Unit, plan: &Plan, data: u64, start: u64, end: u64, target: u64) -> u64 uses alloc {
+    if !is_byte_copy(&plan) || plan.sources[PLACE] != data || plan.sources[OFFSET] != 0 { return 0; }
+    let cursor = named(&mut u.t,b"v",plan.index);
+    let mut guard = plan.guard;
+    if !cg_text::same(&u.t,cursor,start) { guard = f3(&mut u.t,b"# && # == #",guard,cursor,start); }
+    if !cg_text::same(&u.t,plan.limit,end) { guard = f3(&mut u.t,b"# && # == #",guard,plan.limit,end); }
+    let to = pointer(&mut u,&plan.dest,0,cursor);
+    let from = pointer(&mut u,&plan.sources,0,cursor);
+    let n = num(&mut u.t,target);
+    f6(&mut u.t,b"# && mk_crc64_try_copy(#, #, # - #, &v#)",guard,to,from,plan.limit,cursor,n)
+}
+pub fn advance(u: &mut Unit, plan: &Plan) -> u64 uses alloc {
+    let cursor = named(&mut u.t,b"v",plan.index);
+    f2(&mut u.t,b"# = #;",cursor,plan.limit)
 }

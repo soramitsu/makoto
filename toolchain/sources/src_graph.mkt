@@ -59,7 +59,10 @@ pub struct Source {
     pub known: Graph,
     // {name: directory} in `d` that a LOCAL source selects whatever a
     // declaration says, or NONE.
-    pub swaps: usize
+    pub swaps: usize,
+    // The {name: pin} in `d` of the lock that a CATALOG source updates, or
+    // NONE. What it pins may come from the store.
+    pub held: usize
 }
 
 // A source of one kind, whose selection is still empty.
@@ -70,7 +73,7 @@ pub fn source(kind: usize, store: &[u8], folder: &[u8]) -> Source uses alloc {
     let d = cert_value::new();
     let none = graph();
     Source { kind: kind, d: d, pins: NONE, registry: NONE, store: objects, folder: checkouts, online: false,
-        control: nowhere, lock: NONE, generate: false, known: none }
+        control: nowhere, lock: NONE, generate: false, known: none, swaps: NONE, held: NONE }
 }
 
 // Answers of the operating system.
@@ -451,15 +454,15 @@ fn metadata(g: &mut Graph, n: usize, source: &[u8], policy: &[u8], ruled: bool, 
         m = cert_manifest::read(&source,place_id,&mut list,&mut g.d);
         if m != NONE { let _runs = cert_manifest::check_toolchain(&g.d,m,place_id,b"0.1.0",&mut list); }
     }
-    let mut p = cert_value::new();
+    let mut w = cert_value::new();
     let mut own = NONE;
     if ruled {
         let good = decoded(b"Kotowari.toml",&policy,&mut id,&mut list,&mut files);
-        if good { own = cert_policy::read(&policy,id[0],cert_policy::PACKAGE,cert_manifest::is_02(&source),&mut list,&mut p); }
+        if good { own = cert_policy::read(&policy,id[0],cert_policy::PACKAGE,cert_manifest::is_02(&source),&mut list,&mut w); }
     }
     if m == NONE || diag::count(&list) > before { return false; }
-    let rules = cert_policy::package(&mut p,&g.d,m,own);
-    let kept = cert_value::graft(&mut g.d,&p,rules);
+    let rules = cert_policy::package(&mut w,&g.d,m,own);
+    let kept = cert_value::graft(&mut g.d,&w,rules);
     cert_value::member(&mut g.d,n,b"manifest",m);
     cert_value::member(&mut g.d,n,b"policy",kept);
     let edges = cert_value::put_array(&mut g.d,n,b"edges");
@@ -786,6 +789,20 @@ fn as_locked(g: &Graph, s: &Source, n: usize, name: &[u8], problem: &mut Vec<u8>
     false
 }
 
+// Get a package that a catalog names.
+fn acquired(g: &mut Graph, s: &Source, name: &[u8], pin: &src_object::Pin, problem: &mut Vec<u8>) -> usize uses alloc,env,fs,time {
+    let checkout = src_object::below(&s.folder,&name);
+    let before = find(&s.d,s.held,&name);
+    if before != NONE && cert_value::same(&s.d,before,&s.d,find(&s.d,s.pins,&name)) {
+        let kept = src_git::fetch(&s.store,&name,&pin,&checkout,s.online,&mut problem);
+        if !kept.good { return NONE; }
+        return from_object(&mut g,&name,&kept,&mut problem);
+    }
+    let o = src_git::fetch_new(&s.store,&name,&pin,&checkout,s.online,&mut problem);
+    if !o.good { return NONE; }
+    from_object(&mut g,&name,&o,&mut problem)
+}
+
 // Read one package by its name in the catalog or lock.
 fn pinned(g: &mut Graph, s: &Source, name: &[u8], problem: &mut Vec<u8>) -> usize uses alloc,env,fs,time {
     let entry = find(&s.d,s.pins,&name);
@@ -793,7 +810,8 @@ fn pinned(g: &mut Graph, s: &Source, name: &[u8], problem: &mut Vec<u8>) -> usiz
         let words = fill(b"Kamotsu.sources.lock has no pin for `{}`",&name,b"",b"");
         if s.kind == CATALOG {
             let other = fill(b"catalog lacks required package `{}`",&name,b"",b"");
-            put(&mut problem,&other);
+            let added = fill(b"catalog lacks newly required dependency `{}`",&name,b"",b"");
+            if s.held == NONE { put(&mut problem,&other); } else { put(&mut problem,&added); }
         } else if s.kind == SELECTED {
             let other = fill(b"no selected version of `{}`",&name,b"",b"");
             put(&mut problem,&other);
@@ -803,10 +821,7 @@ fn pinned(g: &mut Graph, s: &Source, name: &[u8], problem: &mut Vec<u8>) -> usiz
     let pin = src_lock::pin(&s.d,entry);
     let mut n = NONE;
     if s.kind == CATALOG {
-        let checkout = src_object::below(&s.folder,&name);
-        let o = src_git::fetch_new(&s.store,&name,&pin,&checkout,s.online,&mut problem);
-        if !o.good { return NONE; }
-        n = from_object(&mut g,&name,&o,&mut problem);
+        n = acquired(&mut g,&s,&name,&pin,&mut problem);
     } else {
         let o = src_object::load(&s.store,&name,&pin,&mut problem);
         if !o.good { return NONE; }
@@ -834,6 +849,15 @@ fn pinned(g: &mut Graph, s: &Source, name: &[u8], problem: &mut Vec<u8>) -> usiz
     let words = fill(b"registry selected {} {} but its pinned Kamotsu.toml declares {}",&name,&version,&declared);
     put(&mut problem,&words);
     NONE
+}
+
+// Read one package of a lock into the graph without following what it
+// declares, and check it against the lock.
+pub fn read_pin(g: &mut Graph, s: &Source, name: &[u8], problem: &mut Vec<u8>) -> bool uses alloc,env,fs,time {
+    let n = pinned(&mut g,&s,&name,&mut problem);
+    if n == NONE { return false; }
+    attach(&mut g,n);
+    as_locked(&g,&s,n,&name,&mut problem)
 }
 
 fn at_directory(g: &Graph, dir: &[u8]) -> usize {

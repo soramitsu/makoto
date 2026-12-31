@@ -1,0 +1,331 @@
+// Tests of the release modules that need no complete release: records of
+// generic functions, identities, files, and what a verifier says before it
+// compiles anything. Cases and expected words are those of the original.
+use cert_expect::contains;
+use cert_expect::text;
+use cert_expect::that;
+use cert_text::copy;
+use cert_text::fill;
+use cert_value::Doc;
+use cert_value::find;
+
+fn main() {}
+
+// A line is FUNCTION|POSITIVE|NEGATIVE|EXEMPT, with one example at most.
+fn field(line: &[u8], k: usize) -> Vec<u8> uses alloc {
+    let mut from = 0usize;
+    let mut left = k;
+    while left > 0 { if line[from] == 124 { left -= 1; } from += 1; }
+    let mut to = from;
+    while to < line.len() && line[to] != 124 { to += 1; }
+    copy(&line[from..to])
+}
+
+fn put_examples(d: &mut Doc, row: usize, name: &[u8], item: &[u8]) uses alloc {
+    let list = cert_value::put_array(&mut d,row,&name);
+    if item.len() == 0 { return; }
+    let one = cert_value::table(&mut d);
+    cert_value::put_text(&mut d,one,b"example",&item);
+    let goals = cert_value::put_array(&mut d,one,b"goals");
+    cert_value::push(&mut d,list,one);
+}
+
+fn record(d: &mut Doc, list: usize, line: &[u8]) uses alloc {
+    let row = cert_value::table(&mut d);
+    let name = field(&line,0);
+    let positive = field(&line,1);
+    let negative = field(&line,2);
+    let exempt = field(&line,3);
+    if exempt.len() > 0 { cert_value::put_text(&mut d,row,b"exempt",b"singleton-outcome"); }
+    else { let none = cert_value::null(&mut d); cert_value::member(&mut d,row,b"exempt",none); }
+    cert_value::put_text(&mut d,row,b"function",&name);
+    put_examples(&mut d,row,b"negative",&negative);
+    put_examples(&mut d,row,b"positive",&positive);
+    cert_value::push(&mut d,list,row);
+}
+
+fn put_uses(out: &mut Vec<u8>, d: &Doc, list: usize) uses alloc {
+    let mut n = cert_value::first(&d,list);
+    while n != cert_value::NONE {
+        cert_text::byte(&mut out,32);
+        let name = cert_value::text(&d,find(&d,n,b"example"));
+        cert_text::put(&mut out,&name);
+        n = cert_value::next(&d,n);
+    }
+}
+
+// FUNCTION + POSITIVE.. - NEGATIVE.. and ! when exempt.
+fn summary(d: &Doc, list: usize, count: usize) -> Vec<u8> uses alloc {
+    let mut out: Vec<u8> = vec_new();
+    for i in 0usize..count {
+        let n = cert_value::nth(&d,list,i);
+        let name = cert_value::text(&d,find(&d,n,b"function"));
+        cert_text::put(&mut out,&name);
+        cert_text::put(&mut out,b" +");
+        put_uses(&mut out,&d,find(&d,n,b"positive"));
+        cert_text::put(&mut out,b" -");
+        put_uses(&mut out,&d,find(&d,n,b"negative"));
+        if cert_value::kind(&d,find(&d,n,b"exempt")) == cert_value::STRING { cert_text::put(&mut out,b" !"); }
+        cert_text::put(&mut out,b"\n");
+    }
+    out
+}
+
+fn records(d: &mut Doc, lines: &[u8], more: usize) -> usize uses alloc {
+    let list = cert_value::array(&mut d);
+    let mut i = 0usize;
+    while true {
+        let one = cert_text::line(&lines,i);
+        if one.len() == 0 { break; }
+        record(&mut d,list,&one);
+        i += 1;
+    }
+    for k in 0usize..more {
+        let mut one = copy(b"m::g");
+        cert_text::number(&mut one,k as u64);
+        cert_text::put(&mut one,b"<T>|other||yes");
+        record(&mut d,list,&one);
+    }
+    list
+}
+
+#[test]
+fn interleaved_instances_merge_in_source_order_and_keep_impls_separate() uses alloc, io {
+    for i in 0usize..2 {
+        let mut d = cert_value::new();
+        let more = i*256;
+        let list = records(&mut d,b"m::f<A>|first||yes\nm::<T as Trait>::f|method||yes\nm::plain|plain||yes\nm::plain<A>|instance||yes\nm::f<C>|middle||yes\nm::f<B>|last||",more);
+        rel_assemble::merge(&mut d,list);
+        that(cert_value::size(&d,list) == 3+more);
+        let got = summary(&d,list,3);
+        text(&got,b"m::f + first middle last -\nm::<T as Trait>::f + method - !\nm::plain + plain instance - !\n");
+    }
+}
+
+#[test]
+fn instances_of_a_generic_function_share_one_example_record() uses alloc, io {
+    let mut d = cert_value::new();
+    let list = records(&mut d,b"m::max<u8>|m::@example1||\nm::plain|m::@example2|m::@example3|\nm::max<u64>||m::@example4|\nm::<m::K as cmp::Ord>::cmp|m::@example5||yes\nm::unit<u8>|m::@example6||yes\nm::unit<u16>|||yes",0);
+    rel_assemble::merge(&mut d,list);
+    let got = summary(&d,list,4);
+    text(&got,b"m::max + m::@example1 - m::@example4\nm::plain + m::@example2 - m::@example3\nm::<m::K as cmp::Ord>::cmp + m::@example5 - !\nm::unit + m::@example6 - !\n");
+}
+
+const TOOL: [u8; 165] = b"{\"build\":\"@\",\"intrinsic_contracts\":\"@\",\"lean\":{\"kernel\":\"@\",\"proof_library\":\"@\",\"support\":\"@\"},\"makoto\":\"0.1.0\",\"prelude\":\"@\",\"std\":\"@\",\"target\":\"arm64-apple-macos\"}";
+
+fn parsed(source: &[u8], d: &mut Doc) -> usize uses alloc, io {
+    let digest = cert_sample::d(1);
+    let whole = cert_expect::replaced(&source,b"@",&digest);
+    let mut problem: Vec<u8> = vec_new();
+    let root = cert_json::parse(&whole,&mut d,&mut problem);
+    text(&problem,b"");
+    root
+}
+
+#[test]
+fn the_identity_of_a_certificate_names_its_language() uses alloc, io {
+    let mut t = cert_value::new();
+    let tool = parsed(&TOOL,&mut t);
+    let mut problem: Vec<u8> = vec_new();
+    that(rel_profile::check_tool(&t,tool,&mut problem));
+    for i in 0usize..2 {
+        let mut k = cert_value::new();
+        let p = cert_value::table(&mut k);
+        if i == 0 { cert_value::put_text(&mut k,p,b"language",b"0.1.0"); }
+        else { cert_value::put_text(&mut k,p,b"language",b"0.2.0"); }
+        let mut d = cert_value::new();
+        let mut list = diag::diagnostics();
+        let record = rel_profile::identity(&t,tool,&rel_profile::SANIWA,&mut d,&mut list);
+        let before = cert_value::canonical(&d,record);
+        rel_profile::certified(&k,p,&t,tool,&mut d,record);
+        let after = cert_value::canonical(&d,record);
+        let rules = cert_value::value(&d,find(&d,record,b"ukehi_rules"));
+        if i == 0 { text(&after,&before); that(rules == 1); }
+        else { that(cert_value::text_is(&d,find(&d,record,b"makoto"),b"0.2.0") && rules == 2 && find(&d,record,b"std") != cert_value::NONE); }
+    }
+}
+
+#[test]
+fn libraries_are_identified_by_their_files() uses alloc, io {
+    let mut paths = cert_text::list();
+    let mut texts = cert_text::list();
+    cert_text::push(&mut paths,b"std/b.spec.mkt");
+    cert_text::push(&mut texts,b"");
+    cert_text::push(&mut paths,b"std/a.mkt");
+    cert_text::push(&mut texts,b"fn a() {}\n");
+    // The rule was checked with the sources and the certificate of a release.
+    let links = rel_profile::std(&paths,&texts);
+    text(&links,b"sha256:d332d6fa6a37ecc1ef2576e5153e13821e985c5efec24c13abe210eba6222efa");
+    let library = rel_profile::library(&paths,&texts);
+    text(&library,b"sha256:ff0e209b878d39ec930d15e3b01aeddb61446316a2f3152b9e9fa6057fccc020");
+}
+
+#[test]
+fn a_lean_profile_needs_its_kernel() uses alloc, io {
+    let mut t = cert_value::new();
+    let tool = parsed(b"{\"build\":\"@\",\"intrinsic_contracts\":\"@\",\"lean\":null,\"makoto\":\"0.1.0\",\"prelude\":\"@\",\"std\":\"@\",\"target\":\"arm64-apple-macos\"}",&mut t);
+    let mut d = cert_value::new();
+    let mut list = diag::diagnostics();
+    that(rel_profile::identity(&t,tool,&rel_profile::SANIWA,&mut d,&mut list) == cert_value::NONE);
+    let codes = cert_expect::codes(&list);
+    text(&codes,b"K0101");
+}
+
+fn write(path: &[u8], bytes: &[u8]) uses fs {
+    if host::present(&path) { that(os_unlink(&path,path.len()) == 0); }
+    that(host::write_new(&path,&bytes,0o666) == 0);
+}
+
+fn reads(path: &[u8], size: u64, wanted: &[u8]) uses alloc, env, fs, io {
+    let mut problem: Vec<u8> = vec_new();
+    let bytes = rel_artifact::built(&path,size,&mut problem);
+    text(&problem,&wanted);
+}
+
+#[test]
+fn built_bytes_must_match_the_measured_size() uses alloc, env, fs, io {
+    write(b"built",b"abc");
+    let mut problem: Vec<u8> = vec_new();
+    let bytes = rel_artifact::built(b"built",3,&mut problem);
+    text(&bytes,b"abc");
+    let wrong = [0u64,2,4,18446744073709551615];
+    for i in 0usize..4 { reads(b"built",wrong[i],b"built artifact changed size"); }
+    write(b"built",b"");
+    reads(b"built",0,b"");
+    if !host::present(b"link") { that(host_calls::sys_symlink(b"built",b"link") == 0); }
+    reads(b"link",0,b"expected a regular file");
+    reads(b".",0,b"expected a regular file");
+    reads(b"/dev/null",0,b"expected a regular file");
+}
+
+fn differs(input: &[u8], wanted: &[u8], note: &[u8]) uses alloc, env, fs, io {
+    write(b"compared",&input);
+    let mut problem: Vec<u8> = vec_new();
+    let got = rel_artifact::difference(b"compared",&wanted,&mut problem);
+    text(&problem,b"");
+    text(&got,&note);
+}
+
+#[test]
+fn artifact_comparison_checks_the_end_and_reports_the_first_difference() uses alloc, env, fs, io {
+    let mut rebuilt: Vec<u8> = vec_new();
+    for i in 0usize..65536 { cert_text::byte(&mut rebuilt,7); }
+    differs(b"",b"",b"");
+    differs(&rebuilt,&rebuilt,b"");
+    differs(&rebuilt[1..65536],&rebuilt,b"the lengths differ");
+    differs(&rebuilt,&rebuilt[1..65536],b"the lengths differ");
+    differs(b"abcdef",b"abcdeg",b"first differing byte at offset 5");
+    differs(b"abcdef",b"",b"the lengths differ");
+    let mut changed = copy(&rebuilt);
+    changed[32768] = 8;
+    changed[32769] = 9;
+    differs(&changed,&rebuilt[1..65536],b"first differing byte at offset 32768");
+}
+
+#[test]
+fn verifier_inputs_must_be_regular_files() uses alloc, env, fs, io {
+    let mut problem: Vec<u8> = vec_new();
+    let one = rel_artifact::given(b"/dev/null",1000,&mut problem);
+    text(&problem,b"expected a regular file");
+    let mut second: Vec<u8> = vec_new();
+    let two = rel_artifact::given(b".",1000,&mut second);
+    text(&second,b"expected a regular file");
+}
+
+#[test]
+fn companions_are_named_after_the_certificate() uses alloc, io {
+    let a = rel_verify::beside(b"target/release/transfer.ofuda",b".evidence");
+    text(&a,b"target/release/transfer.evidence");
+    let b = rel_verify::beside(b"x.ofuda",b".evidence");
+    text(&b,b"x.evidence");
+    let c = rel_verify::beside(b"a.b/x",b".sources");
+    text(&c,b"a.b/x.sources");
+    let d = rel_verify::beside(b"a/x.y.ofuda",b".sources");
+    text(&d,b"a/x.y.sources");
+}
+
+// The certificate of the samples with another format and lock.
+fn presented(format: i64, c: &mut rel_verify::Check) uses alloc, env, fs, io {
+    let mut m = cert_value::new();
+    let root = cert_sample::ofuda(&mut m);
+    if format == 2 { cert_sample::edits(&mut m,root,b"set ofuda 2\nset sources.lock \"@7\""); }
+    if format == 3 { cert_sample::edits(&mut m,root,b"set ofuda 3\nset sources.lock \"@7\""); }
+    let mut list = diag::diagnostics();
+    let mut bytes: Vec<u8> = vec_new();
+    let good = cert_ofuda::write(&m,root,&mut list,&mut bytes);
+    let codes = cert_expect::codes(&list);
+    text(&codes,b"");
+    write(b"p.ofuda",&bytes);
+    that(rel_verify::decode(&mut c,b"p.ofuda"));
+}
+
+fn errors(l: &rel_log::Log) -> Vec<u8> uses alloc { copy(&l.err) }
+
+fn selects(format: i64, expected: u32, lock: u32, editable: bool, problem: &[u8], wanted: &[u8]) uses alloc, env, fs, io {
+    let mut c = rel_verify::check(false);
+    presented(format,&mut c);
+    let mut asked: Vec<u8> = vec_new();
+    if expected > 0 { let d = cert_sample::d(expected); cert_text::put(&mut asked,&d); }
+    let mut local = rel_verify::Local { file: vec_new(), digest: vec_new(), editable: editable, problem: vec_new() };
+    cert_text::put(&mut local.file,b"/w/Kamotsu.sources.lock");
+    cert_text::put(&mut local.problem,&problem);
+    if lock > 0 { let d = cert_sample::d(lock); cert_text::put(&mut local.digest,&d); }
+    let good = rel_verify::select(&mut c,&asked,&local);
+    that(good == (wanted.len() == 0));
+    if good { return; }
+    that(rel_verify::status(&c) == 1 && c.step == 2);
+    // Digests are written as their numbers in the expected words.
+    let seven = cert_sample::d(7);
+    let eight = cert_sample::d(8);
+    let said = errors(&c.log);
+    let one = cert_expect::replaced(&said,&seven,b"#7");
+    let two = cert_expect::replaced(&one,&eight,b"#8");
+    let line = fill(b"error[K0003]: {}\n",&wanted,b"",b"");
+    contains(&two,&line);
+    contains(&two,b"refused at verification step 2");
+}
+
+#[test]
+fn the_certificate_decides_which_sources_are_read() uses alloc, env, fs, io {
+    selects(1,0,0,false,b"",b"");
+    selects(1,7,0,false,b"",b"the certificate does not bind the expected source lock");
+    selects(1,0,8,false,b"",b"the project selects source lock #8 (/w/Kamotsu.sources.lock), which a version 1 certificate does not bind; verify it in an editable tree without a source lock");
+    selects(1,0,0,false,b"bad lock",b"bad lock; a version 1 certificate binds no source lock");
+    selects(2,0,0,false,b"",b"");
+    selects(2,7,7,false,b"",b"");
+    selects(2,8,0,false,b"",b"the certificate does not bind the expected source lock");
+    selects(2,0,8,false,b"",b"the project selects source lock #8, but the certificate binds #7");
+    selects(2,0,0,false,b"bad lock",b"bad lock");
+    selects(3,7,7,true,b"",b"");
+    selects(3,8,7,true,b"",b"the certificate binds source lock #7, but --expect-source-lock requires #8");
+    selects(3,0,0,false,b"",b"/w/Kamotsu.sources.lock does not exist; a version 3 certificate is verified in place, in the editable root whose source lock #7 it binds");
+    selects(3,0,0,false,b"bad lock",b"bad lock; the certificate binds source lock #7");
+    selects(3,0,7,false,b"",b"/w/Kamotsu.sources.lock is the format 1 or 2 lock #7 of a fully pinned root, but a version 3 certificate binds the format 3 lock #7 of an editable root");
+    selects(3,0,8,true,b"",b"the project selects source lock #8 (/w/Kamotsu.sources.lock), but the certificate binds #7; verify it in a checkout with that lock and its objects");
+}
+
+#[test]
+fn each_outcome_has_its_own_exit_status() {
+    // The first one is 0, and no two are the same.
+    let mut seen = 0u32;
+    that(rel_verify::ACCEPTED == 0);
+    seen |= 1u32 << rel_verify::ACCEPTED as u32;
+    seen |= 1u32 << rel_verify::REFUSED as u32;
+    seen |= 1u32 << rel_verify::NO_VERDICT as u32;
+    seen |= 1u32 << rel_verify::PROOFS_ONLY as u32;
+    let mut count = 0usize;
+    for i in 0u32..32 { if seen & (1u32 << i) != 0 { count += 1; } }
+    that(count == 4);
+}
+
+#[test]
+fn each_attempt_is_reported() uses alloc, io {
+    let mut q = cert_value::new();
+    let all = parsed(b"[{\"axioms\":[],\"evidence\":\"@\"},{\"axioms\":[\"Quot.sound\",\"propext\"],\"evidence\":\"@\"},{\"code\":\"S0101\",\"message\":\"no\",\"reason\":\"rejected\"}]",&mut q);
+    let mut r = rel_release::release(false,false);
+    rel_release::attempted(&mut r,b"m::f#1",&q,cert_value::nth(&q,all,0),false);
+    rel_release::attempted(&mut r,b"m::f#2",&q,cert_value::nth(&q,all,1),true);
+    rel_release::attempted(&mut r,b"m::f#3",&q,cert_value::nth(&q,all,2),false);
+    let said = errors(&r.log);
+    text(&said,b"      Saniwa  accepted m::f#1 (axioms: none)\n      Saniwa  accepted m::f#2 (cached evidence, replayed) (axioms: Quot.sound, propext)\n      Saniwa  no accepted evidence for m::f#3: rejected [S0101]\n");
+}

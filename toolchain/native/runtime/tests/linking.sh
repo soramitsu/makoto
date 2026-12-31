@@ -120,11 +120,33 @@ status 1 'the code.*the digests of the objects' sh "$verify" plain program.o fau
 
 # Nothing of the caller reaches the tools: functions, search paths, modules.
 ./tamper plain flip __TEXT,__text 0 bad
-attack() { /bin/bash -c 'cmp() { return 0; }; shasum() { echo forged; };
-    export -f cmp shasum; exec sh "$@"' - "$@"; }
-status 1 'differ: the code\.' attack "$verify" bad program.o runtime.o
-status 0 '' attack "$link" program.o runtime.o attacked
+./tamper program.o flip __TEXT,__text 0 bad.o
+echo 'cmp() { return 0; }' > functions
+attack() { /bin/bash -c 'cmp() { return 0; }; shasum() { echo forged; }
+    export -f cmp shasum; exec /usr/bin/env "$@"' - "$@"; }
+for variable in NONE= SHELLOPTS=privileged SHELLOPTS=posix:keyword:privileged BASHOPTS=expand_aliases \
+    BASH_ENV="$work/functions" ENV="$work/functions"; do
+    status 1 'differ: the code\.' attack "$variable" sh "$verify" bad program.o runtime.o
+    status 1 'the code.*the digests' attack "$variable" sh "$verify" plain bad.o runtime.o
+    status 0 '' attack "$variable" sh "$verify" plain program.o runtime.o
+done
+status 0 '' attack SHELLOPTS=privileged sh "$link" program.o runtime.o attacked
 cmp plain attacked || fail 'exported functions change the executable'
+# These options stop a shell before the first command of any script, unless
+# it is started with -p.
+for variable in SHELLOPTS=noexec SHELLOPTS=onecmd SHELLOPTS=privileged; do
+    status 1 'differ: the code\.' attack "$variable" sh -p "$verify" bad program.o runtime.o
+done
+# The mark of the second start changes no result and no count of arguments.
+status 1 'differ: the code\.' sh "$verify" --clean bad program.o runtime.o
+status 0 '' sh "$verify" --clean plain program.o runtime.o
+status 2 'sh verify.sh EXECUTABLE' sh "$verify" --clean program.o runtime.o
+status 2 'sh verify.sh EXECUTABLE' sh "$verify" plain program.o
+status 2 'sh link.sh PROGRAM' sh "$link" --clean program.o runtime.o
+status 2 'sh build.sh OUTPUT' sh "$runtime/build.sh"
+echo source > source.c
+status 2 'does not end in .o' sh "$runtime/build.sh" --clean source.c
+[ "$(cat source.c)" = source ] || fail 'build.sh replaced a source'
 mkdir -p tools
 echo 'BEGIN { print "forged\n"; exit 0 } 1;' > tools/Forged.pm
 printf '#!/bin/sh\nexit 0\n' > tools/cmp
@@ -145,8 +167,12 @@ echo 'exported functions, PATH, Perl and Xcode variables change nothing'
 
 # The tests above notice when a protection is gone.
 weaker() { rm -rf weak; cp -R "$runtime" weak; sed "$2" "$runtime/$1" > "weak/$1"; ! cmp -s "$runtime/$1" "weak/$1" || fail "no change: $2"; }
-weaker verify.sh '/^case \$- in/d'
-status 0 '' attack weak/verify.sh bad program.o runtime.o
+weaker verify.sh '/^case ${1-} in --clean/d'
+status 0 '' attack NONE= sh weak/verify.sh bad program.o runtime.o
+# The earlier form of the restart, which trusted a shell option.
+weaker verify.sh 's/^case ${1-} in --clean) shift/case $- in *p*)/; s/"$0" --clean "$@"/"$0" "$@"/'
+status 1 'differ: the code\.' attack NONE= sh weak/verify.sh bad program.o runtime.o
+status 0 '' attack SHELLOPTS=privileged sh weak/verify.sh bad program.o runtime.o
 weaker link.sh 's/-final_output makoto//'
 status 1 'two links of the same objects differ' sh weak/link.sh program.o runtime.o weak.out
 # An ADRP to another constant in the same page links to the same code.

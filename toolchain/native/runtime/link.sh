@@ -6,7 +6,7 @@
 # and no other external symbol. The system linker runs twice, in different
 # directories and with different names. Unless both results are identical,
 # nothing is written. A refusal leaves an earlier OUTPUT as it was.
-case $- in *p*) ;; *) exec /usr/bin/env -i TMPDIR="${TMPDIR:-/tmp}" /bin/sh -p -- "$0" "$@" ;; esac
+case ${1-} in --clean) shift ;; *) exec /usr/bin/env -i TMPDIR="${TMPDIR:-/tmp}" /bin/sh -p -- "$0" --clean "$@" ;; esac
 set -eu
 PATH=/usr/bin:/bin:/usr/sbin:/sbin LC_ALL=C
 export PATH LC_ALL

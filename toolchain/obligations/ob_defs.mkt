@@ -166,14 +166,13 @@ pub fn ready_order(w: &mut World, rows: &Rows, what: &[u8]) -> Option<Vec<u64>> 
     let mut pending: Vec<usize> = vec_new();
     let ok = vec_try_reserve(&mut placed,n) && vec_try_reserve(&mut pending,n);
     assert ok;
-    let mut users: Vec<Vec<u64>> = vec_new();
-    let more = vec_try_reserve(&mut users,n);
+    // The users of index d are users[from[d]..from[d + 1]], in ascending order.
+    let mut from: Vec<usize> = vec_new();
+    let mut users: Vec<usize> = vec_new();
+    let more = vec_try_reserve(&mut from,n+2) && vec_try_reserve(&mut users,rows.flat.len());
     assert more;
-    for i in 0usize..n {
-        vec_push(&mut placed,false);
-        vec_push(&mut pending,0usize);
-        vec_push(&mut users,vec_new());
-    }
+    for i in 0usize..n { vec_push(&mut placed,false); vec_push(&mut pending,0usize); }
+    for i in 0usize..n+2 { vec_push(&mut from,0usize); }
     for i in 0usize..n {
         for k in rows.starts[i]..rows.starts[i+1] {
             let d = rows.flat[k];
@@ -186,8 +185,18 @@ pub fn ready_order(w: &mut World, rows: &Rows, what: &[u8]) -> Option<Vec<u64>> 
                 fail(&mut w,b"U0004",0,&m);
                 return None;
             }
-            push(&mut users[d as usize],i as u64);
+            from[(d as usize)+2] += 1;
             pending[i] += 1;
+        }
+    }
+    for d in 2usize..n+2 { from[d] += from[d-1]; }
+    for i in 0usize..from[n+1] { vec_push(&mut users,0usize); }
+    for i in 0usize..n {
+        for k in rows.starts[i]..rows.starts[i+1] {
+            let d = rows.flat[k] as usize;
+            if d == i { continue; }
+            users[from[d+1]] = i;
+            from[d+1] += 1;
         }
     }
     // Every index below `low` is placed or waits for a larger one.
@@ -205,8 +214,8 @@ pub fn ready_order(w: &mut World, rows: &Rows, what: &[u8]) -> Option<Vec<u64>> 
         let i = low;
         placed[i] = true;
         push(&mut order,i as u64);
-        for k in 0usize..users[i].len() {
-            let u = users[i][k] as usize;
+        for k in from[i]..from[i+1] {
+            let u = users[k];
             pending[u] -= 1;
             if pending[u] == 0 && u < low { low = u; }
         }

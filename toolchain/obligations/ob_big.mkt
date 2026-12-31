@@ -1,0 +1,399 @@
+// Integers of any size as signed decimal texts, for numerals that do not fit
+// 128 bits. Inside, a magnitude has limbs below 10^9, the lowest first.
+use std::bytes::equal;
+use core_ids::EXAMPLEARG_BEFORE;
+use core_ids::EXAMPLE_ARGS;
+use core_ids::EXAMPLE_NAME;
+use core_ids::EXAMPLE_OUTCOME;
+use core_ids::EXAMPLE_SPAN;
+use core_ids::PROGRAM_EXAMPLES;
+use core_ids::SPEC_TY;
+use core_types::is_big;
+use image::get;
+use image::item;
+use np_goal::Goal;
+use np_map::Table;
+use ob_items::EXAMPLE_ITEM;
+use ob_items::OB;
+use ob_items::OB_BINDERS;
+use ob_items::OB_CLAIM;
+use ob_items::OB_CLASS;
+use ob_items::OB_FACTS;
+use ob_items::OB_ID;
+use ob_items::OB_ITEM;
+use ob_items::Obligations;
+use ob_items::example_name;
+use ob_class::EXAMPLE_CLASS;
+use ob_term::ADD;
+use ob_term::CITE;
+use ob_term::DIV;
+use ob_term::EQ;
+use ob_term::FALSE;
+use ob_term::GE;
+use ob_term::GT;
+use ob_term::INFIX;
+use ob_term::INT;
+use ob_term::ITE;
+use ob_term::LE;
+use ob_term::LT;
+use ob_term::MOD;
+use ob_term::MUL;
+use ob_term::NE;
+use ob_term::NEG;
+use ob_term::NOT;
+use ob_term::SUB;
+use ob_term::TRUE;
+use ob_term::Terms;
+use ob_term::arg;
+use ob_term::cat;
+use ob_term::cat_number;
+use ob_term::infix;
+use ob_term::int_text;
+use ob_term::kind;
+use ob_term::leaf;
+use ob_term::mk1;
+use ob_term::push;
+use ob_world::World;
+use ob_world::name_text;
+
+struct Big { neg: bool, limbs: Vec<u64> }
+
+const BASE: u64 = 1000000000;
+
+fn trim(v: &mut Vec<u64>) { while v.len() > 0 && v[v.len()-1] == 0 { let gone = np_map::pop(&mut v); } }
+fn make(neg: bool, limbs: Vec<u64>) -> Big uses alloc {
+    let sign = neg && limbs.len() > 0;
+    let b = Big { neg: sign, limbs: limbs };
+    b
+}
+
+fn read(s: &[u8]) -> Big uses alloc {
+    let neg = s.len() > 0 && s[0] == 45;
+    let from = if neg { 1usize } else { 0usize };
+    let mut limbs: Vec<u64> = vec_new();
+    let mut end = s.len();
+    while end > from {
+        let start = if end-from > 9 { end-9 } else { from };
+        let mut x = 0u64;
+        for i in start..end { x = x*10+(s[i] as u64)-48; }
+        push(&mut limbs,x);
+        end = start;
+    }
+    trim(&mut limbs);
+    make(neg,limbs)
+}
+
+fn write(b: &Big) -> Vec<u8> uses alloc {
+    let mut out: Vec<u8> = vec_new();
+    let n = b.limbs.len();
+    if n == 0 { cat(&mut out,b"0"); return out; }
+    if b.neg { cat(&mut out,b"-"); }
+    cat_number(&mut out,b.limbs[n-1]);
+    let mut i = n-1;
+    while i > 0 {
+        i -= 1;
+        let mut pad = BASE/10;
+        while pad > 1 && b.limbs[i] < pad { cat(&mut out,b"0"); pad /= 10; }
+        cat_number(&mut out,b.limbs[i]);
+    }
+    out
+}
+
+// 0 for smaller, 1 for equal, 2 for larger.
+fn order(a: &[u64], b: &[u64]) -> u64 {
+    if a.len() != b.len() { return if a.len() < b.len() { 0 } else { 2 }; }
+    let mut i = a.len();
+    while i > 0 { i -= 1; if a[i] != b[i] { return if a[i] < b[i] { 0 } else { 2 }; } }
+    1
+}
+
+fn plus(a: &[u64], b: &[u64]) -> Vec<u64> uses alloc {
+    let mut out: Vec<u64> = vec_new();
+    let n = if a.len() > b.len() { a.len() } else { b.len() };
+    let mut carry = 0u64;
+    for i in 0usize..n+1 {
+        let mut x = carry;
+        if i < a.len() { x += a[i]; }
+        if i < b.len() { x += b[i]; }
+        push(&mut out,x % BASE);
+        carry = x/BASE;
+    }
+    trim(&mut out);
+    out
+}
+// The first magnitude is not the smaller one.
+fn minus(a: &[u64], b: &[u64]) -> Vec<u64> uses alloc {
+    let mut out: Vec<u64> = vec_new();
+    let mut borrow = 0u64;
+    for i in 0usize..a.len() {
+        let mut y = borrow;
+        if i < b.len() { y += b[i]; }
+        if a[i] >= y { push(&mut out,a[i]-y); borrow = 0; } else { push(&mut out,a[i]+BASE-y); borrow = 1; }
+    }
+    assert borrow == 0;
+    trim(&mut out);
+    out
+}
+fn times(a: &[u64], b: &[u64]) -> Vec<u64> uses alloc {
+    let mut out: Vec<u64> = vec_new();
+    for i in 0usize..a.len()+b.len() { push(&mut out,0); }
+    for i in 0usize..a.len() {
+        let mut carry = 0u64;
+        for j in 0usize..b.len() {
+            let x = a[i]*b[j]+out[i+j]+carry;
+            out[i+j] = x % BASE;
+            carry = x/BASE;
+        }
+        out[i+b.len()] = carry;
+    }
+    trim(&mut out);
+    out
+}
+fn scaled(a: &[u64], m: u64) -> Vec<u64> uses alloc { let xs = [m]; times(&a,&xs) }
+
+// The quotient. The remainder stays in `r`, which holds the dividend.
+fn divide(r: &mut Vec<u64>, b: &[u64]) -> Vec<u64> uses alloc {
+    let n = b.len();
+    let mut q: Vec<u64> = vec_new();
+    if n == 0 || order(&r,&b) == 0 { return q; }
+    if n == 1 {
+        let mut rest = 0u64;
+        for k in 0usize..r.len() { push(&mut q,0); }
+        let mut i = r.len();
+        while i > 0 {
+            i -= 1;
+            let x = rest*BASE+r[i];
+            q[i] = x/b[0];
+            rest = x % b[0];
+            r[i] = 0;
+        }
+        r[0] = rest;
+        trim(&mut r);
+        trim(&mut q);
+        return q;
+    }
+    // Scale both so that the top limb of the divisor is at least BASE / 2.
+    let m = BASE/(b[n-1]+1);
+    let mut u = scaled(&r,m);
+    let v = scaled(&b,m);
+    while u.len() <= r.len() { push(&mut u,0); }
+    let steps = u.len()-n;
+    for k in 0usize..steps { push(&mut q,0); }
+    let mut j = steps;
+    while j > 0 {
+        j -= 1;
+        let head = u[j+n]*BASE+u[j+n-1];
+        let mut guess = head/v[n-1];
+        let mut rest = head % v[n-1];
+        while rest < BASE && (guess >= BASE || guess*v[n-2] > rest*BASE+u[j+n-2]) { guess -= 1; rest += v[n-1]; }
+        let mut borrow = 0u64;
+        let mut carry = 0u64;
+        for i in 0usize..n+1 {
+            let mut x = carry;
+            if i < n { x += guess*v[i]; }
+            carry = x/BASE;
+            let y = x % BASE+borrow;
+            if u[j+i] >= y { u[j+i] -= y; borrow = 0; } else { u[j+i] = u[j+i]+BASE-y; borrow = 1; }
+        }
+        if borrow != 0 {
+            guess -= 1;
+            let mut c = 0u64;
+            for i in 0usize..n+1 {
+                let mut x = u[j+i]+c;
+                if i < n { x += v[i]; }
+                u[j+i] = x % BASE;
+                c = x/BASE;
+            }
+        }
+        q[j] = guess;
+    }
+    while r.len() > 0 { let gone = np_map::pop(&mut r); }
+    let mut rest = 0u64;
+    for k in 0usize..n { push(&mut r,0); }
+    let mut i = n;
+    while i > 0 { i -= 1; let x = rest*BASE+u[i]; r[i] = x/m; rest = x % m; }
+    trim(&mut r);
+    trim(&mut q);
+    q
+}
+
+// ---- Numerals ---------------------------------------------------------------------
+
+fn numeral_of(a: u64, t: &Terms) -> Big uses alloc {
+    let id = arg(&t,a,0) as usize;
+    read(&t.names.bytes[t.names.starts[id]..t.names.starts[id+1]])
+}
+fn literal(b: &Big, t: &mut Terms) -> u64 uses alloc { let s = write(&b); int_text(&s,&mut t) }
+
+fn signed_sum(x: &Big, y: &Big, flip: bool, t: &mut Terms) -> u64 uses alloc {
+    let other = y.neg != flip;
+    if x.neg == other { let r = make(x.neg,plus(&x.limbs,&y.limbs)); return literal(&r,&mut t); }
+    if order(&x.limbs,&y.limbs) == 0 { let r = make(other,minus(&y.limbs,&x.limbs)); return literal(&r,&mut t); }
+    let r = make(x.neg,minus(&x.limbs,&y.limbs));
+    literal(&r,&mut t)
+}
+
+// The numeral of a sum, difference, product, or Euclidean quotient or
+// remainder of two integer numerals. The divisor is not zero.
+pub fn arithmetic(op: u64, a: u64, b: u64, t: &mut Terms) -> u64 uses alloc {
+    let x = numeral_of(a,&t);
+    let y = numeral_of(b,&t);
+    if op == ADD { return signed_sum(&x,&y,false,&mut t); }
+    if op == SUB { return signed_sum(&x,&y,true,&mut t); }
+    if op == MUL { let r = make(x.neg != y.neg,times(&x.limbs,&y.limbs)); return literal(&r,&mut t); }
+    assert (op == DIV || op == MOD) && y.limbs.len() > 0;
+    let mut rest = np_goal::duplicate(&x.limbs);
+    let mut q = divide(&mut rest,&y.limbs);
+    if x.neg && rest.len() > 0 {
+        let one = [1u64];
+        q = plus(&q,&one);
+        rest = minus(&y.limbs,&rest);
+    }
+    if op == MOD { let r = make(false,rest); return literal(&r,&mut t); }
+    let r = make(x.neg != y.neg,q);
+    literal(&r,&mut t)
+}
+pub fn negated(a: u64, t: &mut Terms) -> u64 uses alloc {
+    let mut x = numeral_of(a,&t);
+    x.neg = !x.neg && x.limbs.len() > 0;
+    literal(&x,&mut t)
+}
+// 0 for smaller, 1 for equal, 2 for larger.
+pub fn compare(a: u64, b: u64, t: &Terms) -> u64 uses alloc {
+    if a == b { return 1; }
+    let x = numeral_of(a,&t);
+    let y = numeral_of(b,&t);
+    if x.neg != y.neg { return if x.neg { 0 } else { 2 }; }
+    if x.neg { return order(&y.limbs,&x.limbs); }
+    order(&x.limbs,&y.limbs)
+}
+pub fn is_zero(a: u64, t: &Terms) -> bool uses alloc { let x = numeral_of(a,&t); x.limbs.len() == 0 }
+
+// The truth of a comparison: 1 for false, 2 for true, 0 for another operator.
+pub fn relation(op: u64, a: u64, b: u64, t: &Terms) -> u64 uses alloc {
+    if op < EQ || op > GE { return 0; }
+    let o = compare(a,b,&t);
+    let mut yes = o == 1;
+    if op == NE { yes = o != 1; }
+    if op == LT { yes = o == 0; }
+    if op == LE { yes = o != 2; }
+    if op == GT { yes = o == 2; }
+    if op == GE { yes = o != 0; }
+    if yes { 2 } else { 1 }
+}
+
+// ---- Closed examples with big integers --------------------------------------------
+
+// The claims of closed examples with an argument or an outcome of type
+// BigInt or BigUint. A term alone does not show that its integers are big.
+pub fn big_claims(w: &mut World, o: &Obligations) -> Option<Table> uses alloc {
+    let mut out = np_map::new_table();
+    let examples = get(&w.p,w.p.root,PROGRAM_EXAMPLES);
+    for i in 0usize..len(&w.p,examples) {
+        let x = item(&w.p,examples,i);
+        if !has_big(&w,x) { continue; }
+        let label = get(&w.p,x,EXAMPLE_NAME);
+        let example_span = get(&w.p,x,EXAMPLE_SPAN);
+        let named = example_name(&mut w,label,example_span)?;
+        let mut own = name_text(&w,named);
+        cat(&mut own,b"#");
+        for k in 0usize..o.list.len()/OB {
+            let at = OB*k;
+            if o.list[at+OB_ITEM] != EXAMPLE_ITEM || o.list[at+OB_CLASS] != EXAMPLE_CLASS || o.list[at+OB_BINDERS] != 0 || o.list[at+OB_FACTS] != 0 { continue; }
+            let id = name_text(&w,o.list[at+OB_ID]);
+            if id.len() > own.len() && equal(&id[0..own.len()],&own) { np_map::set(&mut out,o.list[at+OB_CLAIM],1); }
+        }
+    }
+    Some(out)
+}
+fn has_big(w: &World, x: u64) -> bool {
+    let args = get(&w.p,x,EXAMPLE_ARGS);
+    for i in 0usize..len(&w.p,args) {
+        let before = get(&w.p,item(&w.p,args,i),EXAMPLEARG_BEFORE);
+        if is_big(&w.p,get(&w.p,before,SPEC_TY)) { return true; }
+    }
+    let outcome = get(&w.p,x,EXAMPLE_OUTCOME);
+    outcome != 0 && is_big(&w.p,get(&w.p,outcome-1,SPEC_TY))
+}
+
+fn too_large(a: u64, t: &Terms) -> bool uses alloc {
+    let x = numeral_of(a,&t);
+    let mut magnitude = make(false,np_goal::duplicate(&x.limbs));
+    if magnitude.limbs.len() < 2192 { return false; }
+    let power_digits = ob_world::power_text(65536);
+    let limit = read(&power_digits);
+    order(&magnitude.limbs,&limit.limbs) != 0
+}
+
+// Compute the scalar subterms. Connectives are left to the evaluator.
+// Returns 0 for a term outside this form.
+fn fold(a: u64, depth: usize, room: &mut usize, t: &mut Terms) -> u64 uses alloc {
+    if depth >= 128 || room == 0 { return 0; }
+    room -= 1;
+    let k = kind(&t,a);
+    let mut out = a;
+    if k == INT || k == TRUE || k == FALSE { out = a; }
+    else if k == NOT || k == NEG {
+        let arg_part = arg(&t,a,0);
+        let x = fold(arg_part,depth+1,&mut room,&mut t);
+        if x == 0 || (k == NEG && kind(&t,x) != INT) { return 0; }
+        if k == NOT { return mk1(NOT,x,&mut t); }
+        out = negated(x,&mut t);
+    } else if k == INFIX {
+        let op = arg(&t,a,0);
+        let arg_part_2 = arg(&t,a,1);
+        let x = fold(arg_part_2,depth+1,&mut room,&mut t);
+        if x == 0 { return 0; }
+        let arg_part_3 = arg(&t,a,2);
+        let y = fold(arg_part_3,depth+1,&mut room,&mut t);
+        if y == 0 { return 0; }
+        if kind(&t,x) != INT || kind(&t,y) != INT { return infix(op,x,y,&mut t); }
+        let r = relation(op,x,y,&t);
+        if r != 0 { return leaf(if r == 2 { TRUE } else { FALSE },&mut t); }
+        if op > MOD || ((op == DIV || op == MOD) && is_zero(y,&t)) { return 0; }
+        out = arithmetic(op,x,y,&mut t);
+    } else if k == ITE || k == CITE {
+        let at = np_term::choice(k);
+        let arg_part_4 = arg(&t,a,at);
+        let c = fold(arg_part_4,depth+1,&mut room,&mut t);
+        if c == 0 || (kind(&t,c) != TRUE && kind(&t,c) != FALSE) { return 0; }
+        let arg_part_5 = arg(&t,a,if kind(&t,c) == TRUE { at+1 } else { at+2 });
+        out = fold(arg_part_5,depth+1,&mut room,&mut t);
+        if out == 0 { return 0; }
+    } else { return 0; }
+    if kind(&t,out) == INT && too_large(out,&t) { return 0; }
+    out
+}
+
+pub fn fold_example(claims: &Table, g: &mut Goal, t: &mut Terms) uses alloc {
+    if g.binders.len() > 0 || g.hyps.len() > 0 || np_map::get(&claims,g.claim) == 0 { return; }
+    let mut room = 4096usize;
+    let next = fold(g.claim,0,&mut room,&mut t);
+    if next != 0 { g.claim = next; }
+}
+
+fn check(op: u64, a: &[u8], b: &[u8], want: &[u8], t: &mut Terms) uses alloc {
+    let x = int_text(&a,&mut t);
+    let y = int_text(&b,&mut t);
+    let z = int_text(&want,&mut t);
+    let r = arithmetic(op,x,y,&mut t);
+    assert r == z;
+}
+fn big_cases() -> Option<()> uses alloc {
+    let mut t = ob_term::new_terms()?;
+    check(ADD,b"999999999",b"1",b"1000000000",&mut t);
+    check(SUB,b"-1000000000000000000",b"-1",b"-999999999999999999",&mut t);
+    check(SUB,b"5",b"5",b"0",&mut t);
+    check(MUL,b"-340282366920938463463374607431768211456",b"340282366920938463463374607431768211456",b"-115792089237316195423570985008687907853269984665640564039457584007913129639936",&mut t);
+    check(DIV,b"115792089237316195423570985008687907853269984665640564039457584007913129639936",b"340282366920938463463374607431768211456",b"340282366920938463463374607431768211456",&mut t);
+    check(MOD,b"115792089237316195423570985008687907853269984665640564039457584007913129639935",b"340282366920938463463374607431768211456",b"340282366920938463463374607431768211455",&mut t);
+    check(DIV,b"-7",b"3",b"-3",&mut t);
+    check(MOD,b"-7",b"3",b"2",&mut t);
+    check(DIV,b"-7",b"-3",b"3",&mut t);
+    check(MOD,b"-7",b"-3",b"2",&mut t);
+    check(DIV,b"1000000000000000000000000000",b"999999999999999999",b"1000000000",&mut t);
+    check(MOD,b"1000000000000000000000000000",b"999999999999999999",b"1000000000",&mut t);
+    Some(())
+}
+#[test]
+fn big_test() uses alloc { match big_cases() { Some(_) => {}, None => { assert false; }, } }

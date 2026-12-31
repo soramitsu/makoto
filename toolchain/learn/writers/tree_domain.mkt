@@ -1,0 +1,290 @@
+// One rank per ordered tree and payload assignment. sizes[0] is the
+// single absent link. Only total includes the trailing step choices.
+use image::Image;
+use tree_input::Tree;
+use tree_input::field;
+use core_types::put;
+
+const MAX_CASES: usize = 65536;
+
+pub struct Plan {
+    pub total: usize,
+    pub sizes: [usize;17],
+    members: u64,
+    fields: usize,
+    links: usize,
+    steps: bool,
+    radix: usize,
+    values: [i64;256],
+}
+
+fn payload(p: &Image, t: Tree, values: &[i64]) -> Option<usize> {
+    if t.fields == 0 || t.fields > 16 || t.links == 0 || t.links > 2
+        || image::len(&p,t.members) != t.fields+t.links { return None; }
+    let mut count = 1usize;
+    let mut fields = 0usize;
+    for i in 0usize..t.fields+t.links {
+        let ty = field(&p,t.members,i);
+        let kind = image::tag(&p,ty);
+        if kind == core_ids::TY_OPTION { continue; }
+        fields += 1;
+        if kind == core_ids::TY_BOOL { count *= 2; }
+        else if kind == core_ids::TY_INT && core_types::int_bits(image::payload(&p,ty)) <= 32 {
+            for j in 0usize..values.len() {
+                if !tree_input::fits(&p,ty,values[j]) { return None; }
+            }
+            count *= values.len();
+        } else { return None; }
+        if count > MAX_CASES { return None; }
+    }
+    if fields != t.fields { return None; }
+    Some(count)
+}
+
+pub fn plan(p: &Image, t: Tree, max_nodes: usize, values: &[i64], steps: &[u64])
+    -> Option<Plan> uses alloc {
+    if max_nodes == 0 || max_nodes > 16 || values.len() == 0 || values.len() > 256
+        || t.steps != (steps.len() != 0) || steps.len() > MAX_CASES { return None; }
+    let mut table = [0i64;256];
+    for i in 0usize..values.len() {
+        for j in 0usize..i { if table[j] == values[i] { return None; } }
+        table[i] = values[i];
+    }
+    let choices = payload(&p,t,&values)?;
+    let repeats = if t.steps { steps.len() } else { 1usize };
+    let mut sizes = [0usize;17];
+    sizes[0] = 1;
+    let mut total = 0usize;
+    for n in 1usize..max_nodes+1 {
+        let mut children = sizes[n-1];
+        if t.links == 2 {
+            children = 0;
+            for left in 0usize..n {
+                let right = n-1-left;
+                if sizes[left] > (MAX_CASES-children)/sizes[right] { return None; }
+                children += sizes[left]*sizes[right];
+            }
+        }
+        if choices > (MAX_CASES-total)/repeats/children { return None; }
+        sizes[n] = choices*children;
+        total += sizes[n]*repeats;
+    }
+    if steps.len() > 1 {
+        let mut copy: Vec<u64> = vec_new();
+        if !vec_try_reserve(&mut copy,steps.len()) { return None; }
+        for i in 0usize..steps.len() { vec_push(&mut copy,steps[i]); }
+        if std::statistics::distinct_u64(&mut copy) != steps.len() { return None; }
+    }
+    Some(Plan { total: total, sizes: sizes, members: t.members, fields: t.fields,
+                links: t.links, steps: t.steps, radix: values.len(), values: table })
+}
+
+// Consume the root payload first in declaration order. The output slots
+// are already in postorder, so a child's final slot is its local index.
+fn expand(p: &Image, t: Tree, plan: &Plan, n: usize, base: usize, rank: usize, out: &mut [u64])
+    -> bool
+    decreases n
+{
+    if n == 0 { return rank == 0; }
+    if rank >= plan.sizes[n] { return false; }
+    let stride = t.fields+t.links;
+    let mut pos = (base+n-1)*stride;
+    let mut r = rank;
+    for i in 0usize..stride {
+        let ty = field(&p,t.members,i);
+        let kind = image::tag(&p,ty);
+        if kind == core_ids::TY_OPTION { continue; }
+        if kind == core_ids::TY_BOOL {
+            out[pos] = (r%2) as u64;
+            r /= 2;
+        } else {
+            out[pos] = plan.values[r%plan.radix] as% u64;
+            r /= plan.radix;
+        }
+        pos += 1;
+    }
+    if t.links == 1 {
+        if n > 1 { out[pos] = (base+n-2) as u64; }
+        return expand(&p,t,&plan,n-1,base,r,&mut out);
+    }
+    // Splits are ordered by left subtree size. Within a split, the
+    // left rank varies fastest and the right rank is its quotient.
+    for left in 0usize..n {
+        let right = n-1-left;
+        let width = plan.sizes[left];
+        if width == 0 || plan.sizes[right] > MAX_CASES/width { return false; }
+        let block = width*plan.sizes[right];
+        if r < block {
+            if left != 0 { out[pos] = (base+left-1) as u64; }
+            if right != 0 { out[pos+1] = (base+n-2) as u64; }
+            if !expand(&p,t,&plan,left,base,r%width,&mut out) { return false; }
+            return expand(&p,t,&plan,right,base+left,r/width,&mut out);
+        }
+        r -= block;
+    }
+    false
+}
+
+// The caller removes the step digit before looking up a tree.
+pub fn tree(p: &Image, t: Tree, plan: &Plan, n: usize, values: &[i64], rank: usize)
+    -> Option<Vec<u64>> uses alloc {
+    if n == 0 || n > 16 || rank >= plan.sizes[n] || plan.sizes[n] > MAX_CASES
+        || t.members != plan.members || t.fields != plan.fields || t.links != plan.links
+        || t.steps != plan.steps || values.len() != plan.radix { return None; }
+    for i in 0usize..values.len() { if values[i] != plan.values[i] { return None; } }
+    let size = n*(t.fields+t.links);
+    let mut out: Vec<u64> = vec_new();
+    if !vec_try_reserve(&mut out,size) { return None; }
+    for i in 0usize..size { vec_push(&mut out,u64::MAX); }
+    if !expand(&p,t,&plan,n,0,rank,&mut out) { return None; }
+    Some(out)
+}
+
+fn fixture() -> Option<Image> uses alloc {
+    let mut src: Vec<u8> = vec_new();
+    put(&mut src,b"(bare)(package study)");
+    put(&mut src,b"(struct model::Chain (tail (Option (Box model::Chain))) (value u8))");
+    put(&mut src,b"(struct model::Fork (left (Option (Box model::Fork))) (flag bool) (right (Option (Box model::Fork))) (x i8))");
+    put(&mut src,b"(struct model::Bits (bit bool) (next (Option (Box model::Bits))))");
+    put(&mut src,b"(fn model::chain ((a & model::Chain) (steps usize)) (Vec u8)");
+    put(&mut src,b" (var v (Vec u8)) (do (call v @builtin::vec_new<u8> ()) (return (move v))))");
+    put(&mut src,b"(fn model::fork ((a & model::Fork)) (Vec u8)");
+    put(&mut src,b" (var v (Vec u8)) (do (call v @builtin::vec_new<u8> ()) (return (move v))))");
+    put(&mut src,b"(fn model::bits ((a & model::Bits)) (Vec u8)");
+    put(&mut src,b" (var v (Vec u8)) (do (call v @builtin::vec_new<u8> ()) (return (move v))))");
+    put(&mut src,b"(fn @builtin::vec_new<u8> () (Vec u8) pub (op Heap VecNew))");
+    let mut a = val_asm::parse(&src)?;
+    if !val_asm::assemble(&mut a) { return None; }
+    let schema = image::schema()?;
+    let ty = wire::named(&schema,b"Program")?;
+    let p = image::decode(&schema,ty,&a.out)?;
+    let bytes = image::encode(&schema,ty,&p,p.root)?;
+    if !std::bytes::equal(&bytes,&a.out) { return None; }
+    Some(p)
+}
+
+fn chains() -> Option<()> uses alloc {
+    let p = fixture()?;
+    let t = tree_input::read(&p,0)?;
+    let values = [255i64,0,99];
+    let steps = [u64::MAX,0];
+    let d = plan(&p,t,3,&values,&steps)?;
+    assert d.total == 78 && d.sizes[0] == 1 && d.sizes[1] == 3 && d.sizes[2] == 9 && d.sizes[3] == 27;
+    let mut h = int_heap::heap();
+    for leaf in 0usize..3 {
+        for middle in 0usize..3 {
+            for root in 0usize..3 {
+                let rank = 9*leaf+3*middle+root;
+                let v = tree(&p,t,&d,3,&values,rank)?;
+                assert v.len() == 6 && v[1] == u64::MAX && v[3] == 0 && v[5] == 1;
+                assert v[0] == values[leaf] as u64 && v[2] == values[middle] as u64 && v[4] == values[root] as u64;
+                for i in 0usize..steps.len() {
+                    let args = tree_input::arguments(&mut h,&p,t,&v,Some(steps[i]))?;
+                    assert args.len() == 4 && args[3] == steps[i];
+                    tree_input::release(&mut h,&args);
+                    assert h.live == 0;
+                }
+            }
+        }
+    }
+    let full = plan(&p,t,16,&values[0..1],&steps)?;
+    let deepest = tree(&p,t,&full,16,&values[0..1],0)?;
+    assert full.total == 32 && deepest.len() == 32 && deepest[31] == 14;
+    Some(())
+}
+
+#[test]
+fn unary_ranks_exclude_the_step_digit() uses alloc {
+    assert chains() == Some(());
+}
+
+// Five shapes of three ordered nodes. The first row is always a leaf.
+// The table gives the two links of the middle and root rows, respectively.
+fn forks() -> Option<()> uses alloc {
+    let p = fixture()?;
+    let t = tree_input::read(&p,1)?;
+    let values = [-128i64,127];
+    let steps = [0u64;1];
+    let d = plan(&p,t,5,&values,&steps[0..0])?;
+    assert d.sizes[1] == 4 && d.sizes[2] == 32 && d.sizes[3] == 320;
+    assert d.sizes[4] == 3584 && d.sizes[5] == 43008 && d.total == 46948;
+    let nil = u64::MAX;
+    let links = [nil,0,nil,1, 0,nil,nil,1, nil,nil,0,1, nil,0,1,nil, 0,nil,1,nil];
+    let mut h = int_heap::heap();
+    for shape in 0usize..5 {
+        for a in 0usize..4 {
+            for b in 0usize..4 {
+                for root in 0usize..4 {
+                    let rank = shape*64+root+4*a+16*b;
+                    let v = tree(&p,t,&d,3,&values,rank)?;
+                    assert v.len() == 12 && v[2] == nil && v[3] == nil;
+                    for i in 0usize..4 { assert v[6+(i/2)*4+i%2] == links[4*shape+i]; }
+                    let mut order = [b,a,root];
+                    if shape == 2 { order[0] = a; order[1] = b; }
+                    for i in 0usize..3 {
+                        assert v[4*i] == (order[i]%2) as u64;
+                        assert v[4*i+1] == values[order[i]/2] as% u64;
+                    }
+                    let args = tree_input::arguments(&mut h,&p,t,&v,None)?;
+                    tree_input::release(&mut h,&args);
+                    assert h.live == 0;
+                }
+            }
+        }
+    }
+    Some(())
+}
+
+#[test]
+fn every_binary_shape_and_interleaved_payload() uses alloc {
+    assert forks() == Some(());
+}
+
+fn count(p: &Image, t: Tree, n: usize, values: &[i64], steps: &[u64]) -> Option<usize> uses alloc {
+    let d = plan(&p,t,n,&values,&steps)?;
+    Some(d.total)
+}
+
+fn length(p: &Image, t: Tree, d: &Plan, n: usize, values: &[i64], rank: usize) -> Option<usize> uses alloc {
+    let v = tree(&p,t,&d,n,&values,rank)?;
+    Some(v.len())
+}
+
+fn boundaries() -> Option<()> uses alloc {
+    let p = fixture()?;
+    let chain = tree_input::read(&p,0)?;
+    let fork = tree_input::read(&p,1)?;
+    let bits = tree_input::read(&p,2)?;
+    let values = [0i64,1,0,128,-1,256,-129];
+    let steps = [u64::MAX,0,u64::MAX];
+    assert count(&p,chain,0,&values[0..1],&steps[0..1]) == None;
+    assert count(&p,chain,17,&values[0..1],&steps[0..1]) == None;
+    assert count(&p,chain,2,&values[0..0],&steps[0..1]) == None;
+    assert count(&p,chain,2,&values[0..3],&steps[0..1]) == None;
+    assert count(&p,chain,2,&values[0..2],&steps) == None;
+    assert count(&p,chain,2,&values[0..1],&steps[0..0]) == None;
+    assert count(&p,fork,2,&values[0..1],&steps[0..1]) == None;
+    assert count(&p,chain,1,&values[4..5],&steps[0..1]) == None;
+    assert count(&p,chain,1,&values[5..6],&steps[0..1]) == None;
+    assert count(&p,fork,1,&values[3..4],&steps[0..0]) == None;
+    assert count(&p,fork,1,&values[6..7],&steps[0..0]) == None;
+    assert count(&p,fork,6,&values[0..2],&steps[0..0]) == None;
+    // Boolean fields always have two choices, including when the list
+    // of integer values has one entry outside the range of every field.
+    let d = plan(&p,bits,15,&values[6..7],&steps[0..0])?;
+    assert d.total == 65534 && d.sizes[15] == 32768 && d.sizes[16] == 0;
+    assert count(&p,bits,16,&values[6..7],&steps[0..0]) == None;
+    assert length(&p,bits,&d,15,&values[6..7],32767) == Some(30usize);
+    assert length(&p,bits,&d,15,&values[6..7],32768) == None;
+    assert length(&p,bits,&d,16,&values[6..7],0) == None;
+    assert length(&p,bits,&d,0,&values[6..7],0) == None;
+    assert length(&p,bits,&d,usize::MAX,&values[6..7],0) == None;
+    assert length(&p,bits,&d,1,&values[0..1],0) == None;
+    assert length(&p,fork,&d,1,&values[6..7],0) == None;
+    Some(())
+}
+
+#[test]
+fn refuse_malformed_domains_and_out_of_block_ranks() uses alloc {
+    assert boundaries() == Some(());
+}

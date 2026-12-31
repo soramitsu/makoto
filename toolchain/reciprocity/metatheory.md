@@ -1,11 +1,13 @@
 # Soundness of native dependent replay
 
-**The implementation proof is open.** For the modeled small certificate
-loop, archive and joint paths, the independent checker now derives typing
-judgments and proves their semantic validity under the stated assumptions.
-The missing implication is from successful production execution on the
-original bytes to those models. In particular, a term's byte range does
-not determine how its arena handle decodes.
+**The implementation proof is open.** The independent checker derives
+typing and semantic validity from traces of the small kernel in plain
+and certificate modes, the archive and the joint reader. The reader
+traces now carry an active name table from the empty state through
+parsing, declarations and requests. Each request is tied to a source
+interval. The missing implication is from successful production
+execution on the original bytes to traces satisfying the stated
+representation and checking assumptions.
 
 ## Replay
 
@@ -14,6 +16,7 @@ From the repository root, with the system C11 compiler available, run
 ```sh
 PATH=/usr/bin:/bin sh examples/learn-reciprocity/check.sh metatheory
 SANITIZE=1 PATH=/usr/bin:/bin sh examples/learn-reciprocity/check.sh metatheory
+PATH=/usr/bin:/bin sh examples/learn-reciprocity/check.sh dependent
 ```
 
 [The driver](../../examples/learn-reciprocity/check.sh) uses a Makoto
@@ -28,10 +31,12 @@ obligation.
 ### Verification record
 
 Normal replay and replay under AddressSanitizer and UndefinedBehaviorSanitizer
-each checked 1,305 theorems and 484 required conclusions. The suite
-rejected 176 invalid inputs, including changed source operands, altered
-mathematical rules, malformed frames and invalid proof terms. The number
-of theorems gives no measure of production path coverage.
+each checked 1,697 theorems and 813 required conclusions. Each rejected
+293 invalid inputs, including changed source operands, altered
+mathematical rules, malformed frames and invalid proof terms. The reader
+tests include changing the active count, cursor restoration, the stored
+theorem handle, the graph index, the sort field and the phase gate.
+The theorem count gives no measure of production path coverage.
 
 Both runs used frozen source copies, Apple Clang 21.0.0 on ARM64 and
 the same Makoto seed built from the pinned C11 snapshot. Its decompressed
@@ -43,23 +48,103 @@ and verifies every derivation.
 
 The separate [dependent tests](../../examples/learn-reciprocity/kernel-test.sh)
 accepted the closed identity twice in one request section and rejected
-68 invalid certificates. These include a false first or last request,
-a query in either earlier section and naming a definition as a theorem.
+68 invalid certificates. The plain-mode tests accepted a theorem with
+no requests and an interleaved stream with three checks. They rejected
+six invalid streams, including a forward reference and an alias of a
+sealed handle registered as a definition.
 
 ## Where to start reviewing
 
 | Path | Main checked conclusion | Input still required |
 | --- | --- | --- |
-| Small certificate | [KxSelected and KxCertificate](meta/refinement.goal) locate the name and type in the request section and derive typing and membership for every logged request. [MtCertificate](meta/certificates.goal) traces its handle to a checked theorem. | [BdRun](meta/sections.proof) on an indexed byte stream, including a parse return relation, lookup, projected sort and body calls and history updates. |
+| Small, plain | [PoPlainSound](meta/plain-sound.goal) proves validity of the final table, existence of a checked theorem and validity of checks at their command-time signatures. [PoEvery](meta/installed.goal) recovers the checked bodies for selectable names. | [PoRun](meta/plain-loop.proof), a reachable starting arena and compact layout and decoding laws. A stream may have no check commands. |
+| Small, certificate | [PySound](meta/prefix-sound.goal) derives a nonempty functional log, source intervals, typing and membership for every request. [MtCertificate](meta/certificates.goal) gives a separate provenance result for the underlying certificate relation. | [PyRun](meta/prefix-loop.proof), the same initial arena and representation premises, including traces of inference, head reduction and checking. |
 | Archive | [KtBodies](meta/archive-typing.goal) types every ordinary and theorem body. [MaSound](meta/archive.goal) derives validity of the final table and excludes a closed derivation of falsehood. | `MaLoop` for typing. Semantic validity also requires initialization, boundary and family checks, and proofs that these checks justify the extra rows in the starting signature. |
-| Joint | [KtAccepted and KtRequested](meta/archive-typing.goal) derive typing for the imported bodies, requested constants, propositions and sealed proofs. [MaJoint](meta/archive.goal) derives semantic validity and excludes an absurd request. | `MaAccepted` with the archive premises above and `MaSuffix` for the three translated sections. The latter includes name probes, graph writes, calls on those rows and a map from identifiers to terms. |
+| Joint | [JpArchive](meta/joint-prefix.goal) combines archive typing with the three reader loops. [PjrReadback and PjrNoFalse](meta/joint-requests.goal) recover the source bytes, prior check, typing and membership and exclude an absurd request. | `MaAccepted` and the archive premises above, [JpGraph](meta/joint-prefix.proof), `JpCode` and layout laws. The trace includes the graph records and successful checks on those rows. |
 
 These statements quantify over successful traces. The independent
 checker does not execute the production kernels. For example,
-[BdNonempty](meta/sections.goal) proves that the trace log includes
+[PqNonempty](meta/requests.goal) proves that the trace log includes
 ordinal zero and that the ordinals below the final count select unique
 rows. It still takes a trace. A proof that the executable constructs
 such a log must also account for the actual storage behind each row.
+
+### From the name array to the declaration history
+
+[PtCall](meta/parser-state.proof) indexes a recursive parse by both
+endpoints of the cursor, active count, name table and arena. A binder
+may overwrite a stale row. Popping it need only restore the count.
+[PtCursorFrame and PtRestored](meta/active-results.goal) prove cursor
+progress and preservation of earlier rows. [PtUnique](meta/active.goal)
+identifies the stack reconstructed from a packed prefix with the one
+used by a lookup. [PtProject](meta/parser-state.goal) then derives the
+context-indexed parse by following nested writes, pops and lookahead.
+
+For a compact declaration, [PyRead](meta/prefix.goal) derives name
+freshness from the failed lookup. It threads the table through parsing
+the type and the body, then proves that installing the new entry
+extends the history. [PyBodyRun](meta/prefix-body.goal) derives the
+body allocation path, including blank memo slots on new rows.
+[PySortProp](meta/decl-sort.goal) transports the result of the sort
+probe through that allocation. These results use modeled inference and
+head calls, the sort decoder and the layout conditions on row operations.
+
+In certificate mode [PyPrefix and PyProject](meta/prefix-loop.goal)
+derive the library and proof sections, their parse return relation
+and the packed history at the request boundary. [PyReady](meta/prefix-sound.goal)
+uses [PyReach](meta/prefix-memory.goal) for both sections to derive
+arena reachability at that boundary. In plain mode a check may precede
+a later definition. [PoProject](meta/plain-loop.goal) retains the
+signature at each observation. [PoSound](meta/plain-check.goal)
+interprets that check, and [PoVerify](meta/installed.goal) uses
+weakening to type a previously checked proof in the final signature.
+`PoVerified` is existential. It exhibits an earlier check at a fresh
+name and a proposition still in the signature. For a selected handle
+`PoPublished` also gives `MnCut`, which identifies its insertion.
+The proof does not recover that declaration's byte span or prove that
+the opaque row in the production arena stores exactly that type.
+
+### How the request proofs connect
+
+For a command `(check name type)`, the source grammar describes the
+term between the end of the name and the closing parenthesis. It has
+no arena handles. [PrResult](meta/parse-values.goal) proves by induction
+on recursive parse calls that the returned handle is live, decodes
+to a term of that grammar and preserves earlier live decodings. This
+also covers the loop that builds a left-associated application one
+argument at a time. [PsCursor](meta/grammar-cursor.goal) projects that
+derivation to the earlier cursor proof, which supplies the bounds.
+
+* In the small kernel, [PqStable](meta/requests.goal) preserves the
+  type handle through inference and head reduction. `PqAdvance` uses
+  the name slice to search the packed history and appends the body and
+  type handles with their decoder and check state. `PqSound` applies
+  the independent typing rules and their interpretation to this row.
+  No arbitrary parse return relation is supplied for a request.
+* The joint reader first emits the proposition, then allocates
+  `CST(id,0)` for the selected declaration. [PjLink](meta/joint-step.goal)
+  preserves the earlier proposition and identifies the new body.
+  `PjOrigin` carries this pair through the loop to the archive row
+  relation. [PjrArchive](meta/joint-requests.goal) combines those rows
+  with an imported prefix. The log is nonempty, and each query has
+  both a check at an earlier signature and a judgment at the final one.
+  The joint log represents query triples, so equal triples can coincide.
+  [JpProject](meta/joint-prefix.goal) constructs both section traces
+  and aligns the parser history `N` with the joint declaration history
+  `E`. [AjProject](meta/active-joint.goal) uses that alignment for the
+  request loop. `JpCode` requires distinct identifiers for distinct
+  active global spellings. This is a condition on the encoding of names,
+  separate from the IDs returned by `graph::define`. The proof still
+  needs fresh IDs, preservation of old rows and evidence that each
+  `name(id).decl` selects the corresponding stored row.
+
+These are one-way implications. They allow successful traces that
+omit some refusal conditions, including resource limits and reserved
+binder checks. The proofs assume the layout and decoder relations for
+the represented data, including tag meanings, index constructors,
+primitive dictionaries and numeric payloads. The imported name table,
+pool and arity observations are parameters. Connecting those views
+to a single initialized graph across calls is still required.
 
 ### From calls to typing
 
@@ -170,6 +255,14 @@ does not assert that they have a model.
 | [BiInj, BiSep, BiKeys](meta/binders.proof) | Injective successor distinct from zero and separation of row constructors and payloads. These are conditions on mathematical indices and trees. A bounded arena needs a separate correspondence proof. |
 | [Level premises](meta/levels.goal) | Freeness of the index representation, order conditions, coverage of comparison regions and well-formed assignments as specified in each statement. |
 
+`MsWord` is an abstract sort. For example, [PzIndices](meta/resolution.proof)
+specifies the interpretation of every natural de Bruijn index by a
+zero case and a successor equation. Interpreting that operation by
+wrapping machine arithmetic would eventually repeat an index. A
+concrete refinement must bound the indices used in successful executions
+and show that each encoding agrees with the mathematical one on that
+range. The proof makes no claim about the word size of the host.
+
 [Function traces](meta/trace.proof) encode a section by the pairs
 `(x,y)` with `x ∈ A` and `y ∈ f(x)`. Application takes a fiber. A
 proposition is a subset of the singleton containing the empty set.
@@ -217,18 +310,51 @@ is still open. These local lemmas do not assert that a complete
   and the two byte comparisons. [Spelling](meta/spelling.goal) uses a
   structural tree of bytes and proves both directions of comparison
   against that representation. No hash is used as name equality.
-* [parseread.mkt](parseread.mkt) projects the small reader's recursive
-  cursor changes. [BpCallBounds](meta/parse.goal) proves strict progress
-  and the upper bound at all modes and depths. This includes restoring
-  lookahead and scanning a nonempty sequence of arguments. The projection
-  allows any of the supported keyword tags in the keyword branch and
-  omits built-in rejection, allocation and term construction.
-  [The cursor induction](meta/cursors.goal) tracks a lower bound and
-  converts the post-call counter comparisons to phase permissions.
-  [BdCertificate](meta/sections.goal) combines the three sections.
-  `BdLocated` exposes the `check` token, name, type parse interval,
-  returned handle and closing parenthesis within the final section.
-  The return relation `R` is an input to this theorem.
+* [parseread.mkt](parseread.mkt) translates both readers' cursor
+  changes and constructor operands. The normalized projections must
+  agree. [BpCallBounds](meta/parse.goal) proves progress and bounds
+  for every mode and depth. [requestread.mkt](requestread.mkt) recovers
+  the command delimiters, lookup offsets, initial mode and depth.
+  [stateread.mkt](stateread.mkt) checks the binder and arrow writes,
+  active count updates, recursive depth and cursor restoration. Its
+  two source projections must agree. The proofs use the emitted
+  operands in the six [parser rules](meta/parser-state.proof).
+* [declread.mkt](declread.mkt) and [jdeclread.mkt](jdeclread.mkt)
+  project the declaration tags, delimiters, parse arguments, installed
+  handles and name ranges. The compact reader stores the opaque handle
+  for a theorem. The joint reader stores the index from the graph.
+  [moderead.mkt](moderead.mkt) projects selected operations in
+  `kernel.mkt::run`. [PyPlainExact and PyCertExact](meta/modes.goal)
+  derive the absence of NULs in plain mode and exactly two ordered
+  markers in certificate mode. The driver checks changes to the
+  initial counts, segment advances, phase gate and exit tests.
+  `PyRun` still describes two declaration loops followed by requests.
+  The individual guard and cursor lemmas do not establish that every
+  successful execution decomposes into those loops.
+* [scoperead.mkt](scoperead.mkt) reads the three- and four-word name
+  layouts. [Scope](meta/scope.goal) and [resolution](meta/resolution.goal)
+  cover newest-first lookup, de Bruijn indices, anonymous domains and
+  restoring the active prefix after nested writes. [atomread.mkt](atomread.mkt)
+  projects keyword, built-in and sort tables. [digitsread.mkt](digitsread.mkt)
+  supplies the decimal guards and operations. [Numeral proofs](meta/numerals.goal)
+  establish the nine-digit limit, leading-zero check and agreement
+  between the input scan and the copy in the graph byte pool.
+* [noderead.mkt](noderead.mkt) recovers tag selection and graph fields.
+  [Constructor proofs](meta/construct.goal) cover compact arena reuse,
+  fresh rows and graph appends. [The reader instantiations](meta/instantiation.goal)
+  lift those results to the full recursive parse, including literal
+  values in compact rows and offset-length pairs in the graph.
+* [pathread.mkt](pathread.mkt) translates selected operations in
+  `external`, `emit` and `imported`. [PhSound](meta/imports.goal)
+  allows an arbitrary initial bucket. A hit must match a nonempty
+  string component byte for byte under the indicated parent. The
+  stored link is followed on a miss. [PuSound](meta/path-levels.goal)
+  handles the optional colon, comma separators, digits 0 through 3,
+  the 31-argument bound and final sort handles at the supplied offset.
+  [PeOk](meta/external.goal) joins the dotted path, nonzero declaration
+  ID, matching observed arity and four graph fields to the decoded leaf.
+  The retained identifier and level vector still require a correspondence proof to
+  the imported declaration and its universe substitution.
 * [archiveread.mkt](archiveread.mkt) reads the archive declaration
   loop, block loop, tag dispatch, level-zero test and check operands.
   [MaCoverage and MaFamilies](meta/archive.goal) account for the indices
@@ -306,17 +432,16 @@ is still open. These local lemmas do not assert that a complete
 
 ## Open implementation obligations
 
-1. Derive the successful reader traces from the input and program
-   states. Prove that the cursor projection and the handle returned by
-   `parse` describe the same syntax, including mode selection by spelling,
-   binder scope, shadowing and restoration of the active name prefix.
-   Connect the packed lookup rows and their byte comparisons to
-   `MnScan`. Include the plain small-kernel mode, imported syntax,
-   universe tables and [joint translator](joint.mkt). Prove counter
-   bounds, continuity of states, graph and arena initialization,
-   storage projections, freshness, cache updates and resets. In
-   particular, show how the appended joint graph and the subsequent
-   archive loop describe the very same rows in the same order.
+1. Construct `PoRun`, `PyRun` and `JpGraph` from successful executions.
+   Account for `main`, command-line selection, input buffering and the
+   control flow that chooses each trace constructor. Connect actual
+   three- and four-word arrays to the functional table updates and
+   lookup folds. Derive the decoder equations, word bounds, initialized
+   arena, fresh identifiers and concrete cache updates and resets.
+   In particular, relate the graph name pool, imported universe tables
+   and declaration indices to the joint reader, and show how the
+   [joint translator](joint.mkt) and archive loop describe the same
+   rows in the same order.
 2. Construct a finite derivation from every successful [small](kernel.mkt)
    and [archive](terms.mkt) call. Account for all return paths, including
    reductions on well-typed arguments, fresh-local comparison, binder

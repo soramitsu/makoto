@@ -1,0 +1,177 @@
+// Turn a goal into a refutation: the negated claim is a premise and every
+// premise is taken apart. A witness of an existential premise is a new
+// variable of the goal.
+use np_goal::BIND;
+use np_goal::Goal;
+use np_goal::WITNESS;
+use np_goal::fail;
+use np_map::pop;
+use np_term::choice;
+use np_term::is_op;
+use np_term::left;
+use np_term::right;
+use ob_term::AND;
+use ob_term::EXISTS;
+use ob_term::FALSE;
+use ob_term::FORALL;
+use ob_term::IMP;
+use ob_term::NOT;
+use ob_term::OR;
+use ob_term::TRUE;
+use ob_term::Terms;
+use ob_term::and;
+use ob_term::arg;
+use ob_term::imp;
+use ob_term::kind;
+use ob_term::leaf;
+use ob_term::mk3;
+use ob_term::not;
+use ob_term::push;
+
+const MAX_WORK: usize = 4096;
+const MAX_SIZE: usize = 4096;
+const COPY_FUEL: usize = 8192;
+
+// The body of a quantifier at a goal variable, or 0 with a reason.
+pub fn instantiated(g: &Goal, quantifier: u64, x: u64, why: &mut u64, t: &mut Terms) -> u64 uses alloc {
+    let b = arg(&t,quantifier,0);
+    let c = arg(&t,quantifier,1);
+    let body = arg(&t,quantifier,2);
+    let mut f = ob_copy::new_fuel(COPY_FUEL);
+    let out = ob_equations::instantiate_scoped(&g,b,c,body,x,&mut f,&mut t);
+    why = f.why;
+    out
+}
+
+fn limit(g: &mut Goal, t: &mut Terms) -> bool uses alloc { fail(&mut g,b"native proof limit: positive premise normalization",&mut t) }
+
+pub fn refutation(g: &mut Goal, t: &mut Terms) -> bool uses alloc {
+    if kind(&t,g.claim) != FALSE {
+        let no = not(g.claim,&mut t);
+        push(&mut g.hyps,no);
+        g.claim = leaf(FALSE,&mut t);
+    }
+    // The next premise is the last one of the stack.
+    let mut todo: Vec<u64> = vec_new();
+    let mut i = g.hyps.len();
+    while i > 0 { i -= 1; push(&mut todo,g.hyps[i]); }
+    let none: Vec<u64> = vec_new();
+    g.hyps = none;
+    let mut work = MAX_WORK;
+    while todo.len() > 0 {
+        let h = pop(&mut todo);
+        if work == 0 { return limit(&mut g,&mut t); }
+        work -= 1;
+        if g.binders.len()/BIND > MAX_SIZE || todo.len()+g.hyps.len() > MAX_SIZE { return limit(&mut g,&mut t); }
+        let k = kind(&t,h);
+        if k == TRUE { continue; }
+        if is_op(&t,h,AND) { push(&mut todo,right(&t,h)); push(&mut todo,left(&t,h)); continue; }
+        if k == EXISTS {
+            let at = g.hyps.len();
+            let why = g.why;
+            push(&mut g.hyps,h);
+            // A premise that cannot be opened stays closed.
+            if ob_equations::open_existential(&mut g,at,&mut t) { let inner = pop(&mut g.hyps); push(&mut todo,inner); }
+            else { g.why = why; }
+            continue;
+        }
+        if k != NOT { push(&mut g.hyps,h); continue; }
+        let x = arg(&t,h,0);
+        let l = kind(&t,x);
+        if l == FALSE { continue; }
+        if l == NOT { push(&mut todo,arg(&t,x,0)); continue; }
+        if is_op(&t,x,OR) || is_op(&t,x,IMP) {
+            let a = left(&t,x);
+            let b = right(&t,x);
+            push(&mut todo,not(b,&mut t));
+            if is_op(&t,x,IMP) { push(&mut todo,a); } else { push(&mut todo,not(a,&mut t)); }
+            continue;
+        }
+        if l == FORALL || l == EXISTS {
+            let b = arg(&t,x,0);
+            let c = arg(&t,x,1);
+            let body = arg(&t,x,2);
+            let no = not(body,&mut t);
+            push(&mut todo,mk3(if l == FORALL { EXISTS } else { FORALL },b,c,no,&mut t));
+            continue;
+        }
+        push(&mut g.hyps,h);
+    }
+    true
+}
+
+// Add a universal premise at a goal variable. The whole statement stays,
+// so a bounded one keeps its range as a guard.
+pub fn specialize(g: &mut Goal, premise: u64, variable: u64, t: &mut Terms) -> bool uses alloc {
+    let h = premise as usize;
+    let v = variable as usize;
+    if v >= g.binders.len()/BIND || h >= g.hyps.len() { return limit(&mut g,&mut t); }
+    let a = g.hyps[h];
+    if kind(&t,a) != FORALL { return limit(&mut g,&mut t); }
+    if arg(&t,a,1) != g.binders[BIND*v+1] { return fail(&mut g,b"specialization carrier mismatch",&mut t); }
+    let mut why = 0u64;
+    let mut x = instantiated(&g,a,g.binders[BIND*v],&mut why,&mut t);
+    if x == 0 { if g.why == 0 { g.why = why; } return false; }
+    if kind(&t,x) == NOT {
+        let p = arg(&t,x,0);
+        if is_op(&t,p,AND) {
+            let guard = left(&t,p);
+            let body = right(&t,p);
+            let no = not(body,&mut t);
+            x = imp(guard,no,&mut t);
+        }
+    }
+    if np_map::contains(&g.hyps,x) { return limit(&mut g,&mut t); }
+    push(&mut g.hyps,x);
+    true
+}
+
+// A conjunction with one existential part at a goal variable, or 0.
+fn instance(g: &Goal, a: u64, x: u64, depth: usize, t: &mut Terms) -> u64 uses alloc {
+    if depth > 12 { return 0; }
+    let k = kind(&t,a);
+    if k == EXISTS { let mut why = 0u64; return instantiated(&g,a,x,&mut why,&mut t); }
+    if is_op(&t,a,AND) {
+        let l = left(&t,a);
+        let r = right(&t,a);
+        let p = instance(&g,r,x,depth+1,&mut t);
+        if p != 0 { return and(l,p,&mut t); }
+        let q = instance(&g,l,x,depth+1,&mut t);
+        return if q == 0 { 0u64 } else { and(q,r,&mut t) };
+    }
+    let at = choice(k);
+    if at == np_term::NO_SLOT { return 0; }
+    if kind(&t,arg(&t,a,at+2)) != FALSE { return 0; }
+    let guard = arg(&t,a,at);
+    let yes = arg(&t,a,at+1);
+    let p = instance(&g,yes,x,depth+1,&mut t);
+    if p == 0 { return 0; }
+    and(guard,p,&mut t)
+}
+
+// The instances of a refuted existential at the witnesses of the goal. The
+// guards around it stay, also when the range is known elsewhere.
+pub fn counterexamples(g: &Goal, a: u64, t: &mut Terms) -> Vec<u64> uses alloc {
+    let mut out: Vec<u64> = vec_new();
+    let mut seen = 0usize;
+    let mut i = 0usize;
+    while i < g.binders.len() && seen < 8 {
+        let x = g.binders[i];
+        let origin = g.binders[i+2];
+        i += BIND;
+        if origin != WITNESS { continue; }
+        seen += 1;
+        let k = kind(&t,a);
+        if k == NOT {
+            let inner = arg(&t,a,0);
+            let p = instance(&g,inner,x,0,&mut t);
+            if p != 0 { let no = not(p,&mut t); push(&mut out,no); }
+        } else if k == FORALL {
+            if kind(&t,arg(&t,a,2)) != NOT { continue; }
+            let mut why = 0u64;
+            let p = instantiated(&g,a,x,&mut why,&mut t);
+            if p != 0 { push(&mut out,p); }
+        }
+    }
+    out
+}

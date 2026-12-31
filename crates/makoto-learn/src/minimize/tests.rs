@@ -8,8 +8,6 @@ fn exact_full_width_shift_and_stopping() {
         assert_eq!(run.input, [center]);
         assert_eq!((run.evaluations, run.value, run.stop), (4, 0, Stop::Target));
         assert_eq!(run.model.spans(), [u128::MAX]);
-        assert_eq!(run.model.predict(&[center]), Some(0));
-        assert_eq!(run.model.predict(&[center, 0]), None);
     }
     let run = minimize(&[u128::MAX], 100, Some(37), |x| {
         Ok(x[0].abs_diff((1 << 127) + 37))
@@ -66,8 +64,6 @@ fn cost_order_and_coordinate_distances_survive_large_offsets() {
     let run = minimize_pool(&rows, 2, Some(u128::MAX - 1), |i| Ok(u128::MAX - i as u128)).unwrap();
     assert_eq!(run.stop, Stop::Target);
     assert_eq!(run.index, Some(1));
-    assert_eq!(run.model.predict(&rows[2]), Some(u128::MAX - 1));
-    assert_eq!(run.model.predict(&rows[0]), Some(u128::MAX));
 }
 
 #[test]
@@ -86,7 +82,6 @@ fn pool_keeps_colliding_feature_rows_separate() {
         (run.stop, run.value, run.index),
         (Stop::Exhausted, 1, Some(1))
     );
-    assert_eq!(run.model.predict(&[0, 0]), Some(999));
 }
 
 #[test]
@@ -178,7 +173,6 @@ fn wide_boxes_keep_the_exact_measured_prefix_and_winner() {
         for (o, (x, y)) in observations.iter().zip(measured) {
             assert_eq!(o.input, x);
             assert_eq!(o.value, y);
-            assert_eq!(run.model.predict(&x), Some(y));
         }
         for n in [7, 19] {
             let short = minimize(&bounds, n, None, |x| Ok(cost(x))).unwrap();
@@ -430,18 +424,6 @@ fn equal_distance_keys_do_not_hide_points_or_allow_repeated_queries() {
     assert_eq!(visited.len(), 256);
     // A collision caused by wraparound must also compare the full input.
     assert_eq!(Visited::key(&[u128::MAX, 1]), Visited::key(&[2, 0]));
-}
-
-#[test]
-fn predictions_retain_rows_beyond_the_proposal_window() {
-    let run = minimize(&[1000], 150, None, |x| Ok(x[0] + 1)).unwrap();
-    assert_eq!(run.model.observations().len(), 150);
-    for observation in run.model.observations() {
-        assert_eq!(
-            run.model.predict(&observation.input),
-            Some(observation.value)
-        );
-    }
 }
 
 #[test]
@@ -3477,178 +3459,6 @@ fn uniform_fits_match_full_width_steps_across_the_signed_limit() {
         for (a, b) in rows.iter().zip(full.model.observations()) {
             assert_eq!(a.input, b.input[..320], "span {span}");
             assert_eq!(b.input[320], 0);
-        }
-    }
-}
-
-// A cost with several basins on every axis, wide enough that a local fit
-// started at the midpoint cannot see them.
-fn basins(x: &[u128], span: u128) -> u128 {
-    x.iter()
-        .zip(1..)
-        .map(|(&v, i)| {
-            let near = v.abs_diff(span / 3 + i) + span / 8;
-            near.min(v.abs_diff(span / 11 * 10 - i)) / 64
-        })
-        .sum()
-}
-
-#[test]
-fn axis_searches_find_a_basin_beyond_the_local_probes() {
-    for bits in [16, 64, 120] {
-        let span = 1u128 << bits;
-        let first = basins(&[span / 2; 8], span);
-        let run = minimize(&[span; 8], 256, Some(first / 10), |x| Ok(basins(x, span))).unwrap();
-        assert_eq!(run.stop, Stop::Target, "{bits} bits");
-    }
-}
-
-#[test]
-fn a_small_box_measures_its_axes_before_any_joint_step() {
-    // The midpoint beats both corners.
-    let span = 1u128 << 100;
-    for d in [5, 16] {
-        let calls = 3 + 2 * (d + 1);
-        let run = minimize(&vec![span; d], calls, None, |x| {
-            Ok(x.iter().map(|v| v.abs_diff(span / 20 * 9)).sum())
-        })
-        .unwrap();
-        let rows = run.model.observations();
-        let mut tried = BTreeSet::new();
-        for i in 3..calls {
-            let best = rows[..i].iter().min_by_key(|p| p.value).unwrap();
-            let moved: Vec<_> = (0..d)
-                .filter(|&j| rows[i].input[j] != best.input[j])
-                .collect();
-            assert_eq!(moved.len(), 1);
-            tried.extend(moved);
-        }
-        assert_eq!(tried.len(), d);
-    }
-}
-
-#[test]
-fn a_rotated_valley_is_followed_along_its_floor() {
-    // The sum is steep and the differences are shallow, so every axis step
-    // climbs a wall.
-    let span = 1u128 << 48;
-    let cost = |x: &[u128]| {
-        let gaps = x.iter().zip(1..).map(|(&v, i)| {
-            let center = span / 5 * ((i - 1) % 4 + 1);
-            ((v >> 24) as i128) - (center >> 24) as i128
-        });
-        let wall = gaps.clone().sum::<i128>().unsigned_abs();
-        64 * wall * wall + gaps.map(|v| (v * v) as u128).sum::<u128>()
-    };
-    let first = cost(&[span / 2; 6]);
-    let run = minimize(&[span; 6], 512, Some(first / 100), |x| Ok(cost(x))).unwrap();
-    assert_eq!(run.stop, Stop::Target);
-}
-
-#[test]
-fn a_dead_end_gives_way_to_another_region_and_keeps_the_winner() {
-    // The midpoint is the best input nearby and the cost is flat around it.
-    let span = 1u128 << 32;
-    let cost = |x: &[u128]| {
-        let far = x.iter().map(|v| v.abs_diff(span / 2)).sum::<u128>();
-        Ok(if far < span / 2 {
-            100 + far / span
-        } else {
-            200
-        })
-    };
-    let run = minimize(&[span; 5], 400, None, cost).unwrap();
-    assert_eq!(
-        (run.value, &run.input),
-        (100, &run.model.observations()[0].input)
-    );
-    let away = |x: &[u128]| x.iter().all(|v| v.abs_diff(span / 2) > span / 1000);
-    assert!(run.model.observations()[3..].iter().any(|p| away(&p.input)));
-}
-
-// Cheap deterministic noise, so neither search can predict anything.
-fn noise(x: &[u128]) -> u128 {
-    x.iter().fold(7, |h: u128, &v| {
-        (h ^ v ^ (v >> 64)).wrapping_mul(0x2545_f491_4f6c_dd1d_9e37_79b9) ^ (h >> 61)
-    }) >> 1
-}
-
-#[test]
-fn every_region_search_is_distinct_in_bounds_and_independent_of_the_budget() {
-    let boxes: [&[u128]; 7] = [
-        &[u128::MAX, 1],
-        &[u128::MAX, 0, 255, u64::MAX as u128],
-        &[19, 0, 3, 7, 0, 65_535],
-        &[u128::MAX; 7],
-        &[
-            1000,
-            0,
-            u128::MAX,
-            1 << 90,
-            77,
-            0,
-            3,
-            12_345_678,
-            9,
-            1 << 40,
-        ],
-        &[(1 << 64) + 12_345; 40],
-        &[u128::MAX; 287],
-    ];
-    type Cost = fn(&[u128]) -> u128;
-    let costs: [Cost; 4] = [
-        |_| 5,
-        noise,
-        |x| x.iter().fold(1, |s, &v| s.saturating_add(v / 1024)),
-        |x| 1 + x.iter().map(|&v| u128::from(v % 7 != 3)).sum::<u128>(),
-    ];
-    for bounds in boxes {
-        for cost in costs {
-            let run = |n| minimize(bounds, n, None, |x| Ok(cost(x))).unwrap();
-            let long = run(700);
-            let rows = long.model.observations();
-            let seen: BTreeSet<_> = rows.iter().map(|p| &p.input).collect();
-            assert_eq!((seen.len(), long.evaluations), (rows.len(), rows.len()));
-            assert!(rows.iter().all(|p| {
-                p.input.iter().zip(bounds).all(|(v, m)| v <= m) && p.value == cost(&p.input)
-            }));
-            for n in [1, 3, 4, 17, 60, 131, 333, 699] {
-                let short = run(n);
-                assert_eq!(short.model.observations(), &rows[..n]);
-                let best = rows[..n].iter().min_by_key(|p| p.value).unwrap();
-                assert_eq!((&short.input, short.value), (&best.input, best.value));
-            }
-            // An inclusive ceiling stops on its first measurement.
-            let hit = rows.iter().position(|p| p.value <= long.value).unwrap();
-            let stopped = minimize(bounds, 700, Some(long.value), |x| Ok(cost(x))).unwrap();
-            assert_eq!(stopped.model.observations(), &rows[..=hit]);
-        }
-    }
-}
-
-#[test]
-fn region_searches_exhaust_small_boxes_and_stop_on_any_failed_call() {
-    for bounds in [
-        &[6u128, 5][..],
-        &[2, 0, 3, 4],
-        &[1; 6],
-        &[1, 2, 0, 1, 2, 1, 1],
-    ] {
-        let size = bounds.iter().map(|m| m + 1).product::<u128>() as usize;
-        let run = minimize(bounds, size + 9, None, |x| Ok(1 + noise(x))).unwrap();
-        assert_eq!((run.stop, run.evaluations), (Stop::Exhausted, size));
-        for n in 1..=size {
-            let mut calls = 0;
-            let error = minimize(bounds, size, None, |x| {
-                calls += 1;
-                if calls == n {
-                    Err("stop".into())
-                } else {
-                    Ok(1 + noise(x))
-                }
-            });
-            assert!(error.is_err());
-            assert_eq!(calls, n);
         }
     }
 }

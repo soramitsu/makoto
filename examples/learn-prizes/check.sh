@@ -35,6 +35,75 @@ cp "$here/build.sh" "$here/check.sh" "$run/"
     uname -sm
 } > "$run/environment"
 # Independent single-file enumerations and certificate generators.
+shift_check() (
+    set -eu
+    sed -n '/^    let keys = \[$/,/^    \];/p' "$root/examples/learn-ramsey/src/shift.mkt" |
+        sed -n 's/^        \([0-9][0-9]*\)\(u64\)\{0,1\},*$/\1/p' > shift-keys.txt
+    grep '^1,' "$root/examples/learn-ramsey/catalog/result.txt" | cut -d, -f3 > catalog-keys.txt
+    test "$(wc -l < shift-keys.txt)" -eq 48
+    cmp shift-keys.txt catalog-keys.txt
+    if ./study --shift extra > shift-refused.log 2>&1; then exit 1; fi
+    grep -q 'usage: ramsey' shift-refused.log
+)
+ratio_check() (
+    set -eu
+    grep '^new,' ratios.txt | cut -d, -f6-11 | sed 's/^/+,/' > ratio-sixes.csv
+    ./six.study < ratio-sixes.csv > ratio-roots.csv
+    grep -qx 'sixes=1871' ratio-roots.csv
+    sed '1s/^+,23495464335964468277709257\//+,23495464335964468277709258\//' ratio-sixes.csv > ratio-bad.csv
+    if ./six.study < ratio-bad.csv > ratio-bad.log 2>&1; then exit 1; fi
+    grep -qx 'invalid six' ratio-bad.log
+    if ./study --ratios < wedges-short.csv > ratios-short.log 2>&1; then exit 1; fi
+    grep -qx 'invalid ratio rows' ratios-short.log
+)
+exchange_check() (
+    set -eu
+    {
+        grep '^new,' wedges.txt
+        grep '^new,' ratios.txt
+    } | cut -d, -f2-5 > exchange-input.csv
+    test "$(wc -l < exchange-input.csv)" -eq 2805
+    ./study --exchange < exchange-input.csv > exchange.txt
+    grep -qx 'baseline,1760,544,0' exchange.txt
+    grep -qx 'direct,302416,185376,0,0,0,0' exchange.txt
+    grep -qx 'graph,6368,630432,21856,1920,0,0' exchange.txt
+    sed '$d' exchange-input.csv > exchange-short.csv
+    if ./study --exchange < exchange-short.csv > exchange-short.log 2>&1; then exit 1; fi
+    grep -qx 'invalid exchange rows' exchange-short.log
+)
+catalog_check() (
+    set -eu
+    { tail -n 2223 wedges-input.csv; cat exchange-input.csv; } > catalog-input.csv
+    test "$(shasum -a 256 < catalog-input.csv | cut -d' ' -f1)" = 5ac5dec7e10e921007628549be406ed7beb4f82224c6cc108e1db47c35c7acba
+    ./study --catalog < catalog-input.csv > catalog.txt
+    grep -qx 'scan,3,67902,67940,11324,3,0,3' catalog.txt
+    grep -qx 'scan,4,68190,68420,11412,27,0,27' catalog.txt
+    grep -qx 'recover,4,11412,5706,5662,44' catalog.txt
+    test "$(shasum -a 256 < catalog.txt | cut -d' ' -f1)" = 8be427aab17885801adc285827d070cdda2340369dbb33f5d963b6d1da302133
+    sed '1s/^six,1,/six,2,/' catalog-input.csv > catalog-index.csv
+    if ./study --catalog < catalog-index.csv > catalog-index.log 2>&1; then exit 1; fi
+    grep -qx 'invalid catalog rows' catalog-index.log
+    grep '^extra,' catalog.txt | sed 's/^extra,/+,/' > catalog-sixes.csv
+    ./six.study < catalog-sixes.csv > catalog-roots.csv
+    grep -qx 'sixes=44' catalog-roots.csv
+    src=$root/examples/learn-diophantine/pair-check/main.mkt
+    sh "$root/toolchain/maintainer/reference-input.sh" "$src" "$d/pair-src" -- > pair.input
+    "$MAKOTO_SEED" < pair.input > pair.c
+    set -- -std=c11 -O2 -fwrapv -fno-strict-aliasing -Werror=return-type -Werror=incompatible-pointer-types
+    if [ "${SANITIZE:-0}" = 1 ]; then
+        set -- "$@" -fsanitize=address,undefined -fno-sanitize-recover=all
+    fi
+    "${CC:-cc}" "$@" -DMAKOTO_TEST pair.c -o pair.tests
+    ./pair.tests
+    "${CC:-cc}" "$@" pair.c -o pair.study
+    grep '^set,' catalog.txt | cut -d, -f4-12 > catalog-claims.csv
+    ./pair.study --issue < catalog-claims.csv > catalog-proofs.csv
+    cut -d, -f1-9 catalog-proofs.csv | cmp - catalog-claims.csv
+    ./pair.study --check < catalog-proofs.csv > catalog-checked.txt
+    grep -qx 'rows=27 perfect=0' catalog-checked.txt
+    rm pair.c pair.tests pair.study "$d/pair-src/main.mkt"
+    rmdir "$d/pair-src"
+)
 wedge_check() (
     set -eu
     src=$root/examples/learn-diophantine/validation/check-six.mkt
@@ -56,6 +125,10 @@ wedge_check() (
     sed '$d' wedges-input.csv > wedges-short.csv
     if ./study --wedges < wedges-short.csv > wedges-short.log 2>&1; then exit 1; fi
     grep -qx 'invalid wedge rows' wedges-short.log
+    ./study --ratios < wedges-input.csv > ratios.txt
+    ratio_check
+    exchange_check
+    catalog_check
     rm six.c six.tests six.study "$d/six-src/main.mkt"
     rmdir "$d/six-src"
 )
@@ -77,7 +150,7 @@ moon_check() (
     "${CC:-cc}" "$@" "$label.c" -o "$label.study"
     "./$label.study" > "$label.txt"
     rm "$label.c" "$label.tests" "$label.study"
-    if [ "$label" = heptagon ] || [ "$label" = octagon ] || [ "$label" = separate ] || [ "$label" = fifteen ] || [ "$label" = split-a ] || [ "$label" = triangles1 ] || [ "$label" = triangles2 ] || [ "$label" = split18 ] || [ "$label" = middle18 ] || [ "$label" = core12 ] || [ "$label" = core11pair ] || [ "$label" = bipyramid ] || [ "$label" = runs19 ] || [ "$label" = nineteen-a ] || [ "$label" = rainbow19 ]; then
+    if [ "$label" = heptagon ] || [ "$label" = octagon ] || [ "$label" = separate ] || [ "$label" = fifteen ] || [ "$label" = split-a ] || [ "$label" = triangles1 ] || [ "$label" = triangles2 ] || [ "$label" = split18 ] || [ "$label" = middle18 ] || [ "$label" = core12 ] || [ "$label" = core11pair ] || [ "$label" = bipyramid ] || [ "$label" = runs19 ] || [ "$label" = nineteen-a ] || [ "$label" = rainbow19 ] || [ "$label" = unequal19 ] || [ "$label" = equal19 ] || [ "$label" = all19 ] || [ "$label" = four-k ] || [ "$label" = cycle15 ]; then
         cmp "$src/expected.txt" "$label.txt"
     elif [ "$label" = twelve ]; then
         grep -q ' survivors=0$' "$label.txt"
@@ -254,6 +327,236 @@ elf_finish() (
         cmp "$batch-finish.txt" "$batch-finish-replay.txt"
     done
 )
+elf_fraction() (
+    set -eu
+    src=$root/examples/learn-elf-calculator/validation/fraction.mkt
+    "$MAKOTO_SEED" < "$src" > fraction.c
+    set -- -std=c11 -O2 -fwrapv -fno-strict-aliasing -Werror=return-type
+    if [ "${SANITIZE:-0}" = 1 ]; then
+        set -- "$@" -fsanitize=address,undefined -fno-sanitize-recover=all
+    fi
+    "${CC:-cc}" "$@" -DMAKOTO_TEST fraction.c -o fraction.tests
+    ./fraction.tests
+    "${CC:-cc}" "$@" fraction.c -o fraction.gen
+    ./fraction.gen > fraction-input.csv
+    rm fraction.c fraction.tests fraction.gen
+    for arm in finish orbit orbit-two; do
+        set -- ./study "--audit-$arm" fraction-input.csv "fraction-$arm.csv"
+        if command -v timeout >/dev/null; then set -- timeout 900 "$@"; fi
+        if [ -x /usr/bin/time ]; then set -- /usr/bin/time -p "$@"; fi
+        "$@" > "fraction-$arm.log" 2> "fraction-$arm.time"
+        tail -1 "fraction-$arm.log" > "fraction-$arm.txt"
+        ./study --check-example fraction-input.csv "fraction-$arm.csv" > "fraction-$arm-replay.txt"
+        cmp "fraction-$arm.txt" "fraction-$arm-replay.txt"
+    done
+    ./choose.study fraction-input.csv fraction-finish.csv fraction-orbit.csv fraction-pair.csv > fraction-pair.txt
+    ./study --check-example fraction-input.csv fraction-pair.csv > fraction-pair-replay.txt
+    cmp fraction-pair.txt fraction-pair-replay.txt
+    for arm in finish orbit orbit-two; do
+        grep '^row,' "fraction-$arm.log" | cut -d, -f7 > "fraction-$arm-rows.txt"
+    done
+    paste fraction-finish-rows.txt fraction-orbit-rows.txt fraction-orbit-two-rows.txt > fraction-rows.tsv
+    sed '$d' fraction-orbit.csv > fraction-short.csv
+    if ./study --check-example fraction-input.csv fraction-short.csv > fraction-refused.log 2>&1; then exit 1; fi
+    grep -q 'invalid batch' fraction-refused.log
+)
+elf_audit_batch() (
+    set -eu
+    batch=$1
+    arm=$2
+    prefix=$batch-$arm
+    answer=$prefix
+    if [ "$#" = 3 ]; then
+        prefix=$batch-$3
+        batch=$prefix
+        answer=$prefix-second
+    fi
+    set -- ./study "--audit-$arm" "$batch-input.csv" "$answer.csv"
+    if command -v timeout >/dev/null; then set -- timeout 900 "$@"; fi
+    if [ -x /usr/bin/time ]; then set -- /usr/bin/time -p "$@"; fi
+    "$@" > "$prefix.log" 2> "$prefix.time"
+    if [ "$answer" = "$prefix" ]; then
+        tail -1 "$prefix.log" > "$prefix.txt"
+        ./study --check-example "$batch-input.csv" "$answer.csv" > "$prefix-replay.txt"
+        cmp "$prefix.txt" "$prefix-replay.txt"
+    else
+        ./study --check-example "$batch-input.csv" "$answer.csv" > "$prefix-part.txt"
+        tail -1 "$prefix.log" | cmp - "$prefix-part.txt"
+    fi
+)
+elf_quarter() (
+    set -eu
+    src=$root/examples/learn-elf-calculator
+    set -- -std=c11 -O2 -fwrapv -fno-strict-aliasing -Werror=return-type -Werror=incompatible-pointer-types
+    if [ "${SANITIZE:-0}" = 1 ]; then
+        set -- "$@" -fsanitize=address,undefined -fno-sanitize-recover=all
+    fi
+    for batch in quarter contest reserve fresh; do
+        "$MAKOTO_SEED" < "$src/validation/$batch.mkt" > "$batch.c"
+        "${CC:-cc}" "$@" -DMAKOTO_TEST "$batch.c" -o "$batch.tests"
+        "./$batch.tests"
+        "${CC:-cc}" "$@" "$batch.c" -o "$batch.gen"
+        "./$batch.gen" > "$batch-input.csv"
+        rm "$batch.c" "$batch.tests" "$batch.gen"
+    done
+    mkdir budget-src
+    cp "$src/validation/budget.mkt" budget-src/main.mkt
+    cp "$src/src/wire.mkt" "$src/src/replay.mkt" budget-src/
+    for module in real point history; do
+        cp "$root/toolchain/learn/$module.mkt" budget-src/
+    done
+    sh "$root/toolchain/maintainer/reference-input.sh" budget-src/main.mkt budget-src/frame \
+        binary64 bytes csv decimal fs -- real point history replay wire > budget.input
+    "$MAKOTO_SEED" < budget.input > budget.c
+    "${CC:-cc}" "$@" -DMAKOTO_TEST budget.c -o budget.tests
+    ./budget.tests
+    "${CC:-cc}" "$@" budget.c -o budget.study
+    rm -r budget-src
+    rm budget.c budget.tests
+
+    # Fix all four subsets before generating any Finish programs on these rows.
+    elf_audit_batch quarter orbit
+    for arm in learn chains length shuffle; do
+        ./budget.study "$arm" fraction-input.csv fraction-orbit.csv fraction-finish.csv \
+            quarter-input.csv quarter-orbit.csv "quarter-$arm-input.csv" > "quarter-$arm-base.txt"
+        cmp quarter-orbit.txt "quarter-$arm-base.txt"
+        test "$(wc -l < "quarter-$arm-input.csv")" -eq 17
+    done
+    for arm in learn chains length shuffle; do
+        elf_audit_batch quarter finish "$arm"
+        ./budget.study "$arm" fraction-input.csv fraction-orbit.csv fraction-finish.csv \
+            quarter-input.csv quarter-orbit.csv "quarter-$arm-second.csv" "quarter-$arm.csv" > "quarter-$arm.txt"
+        ./study --check-example quarter-input.csv "quarter-$arm.csv" > "quarter-$arm-replay.txt"
+        cmp "quarter-$arm.txt" "quarter-$arm-replay.txt"
+    done
+    elf_audit_batch quarter finish
+    for arm in learn chains length shuffle; do
+        cut -d, -f1 "quarter-$arm-input.csv" | sed 's/$/,/' > selected-ids.txt
+        grep -Ff selected-ids.txt quarter-finish.csv | cmp - "quarter-$arm-second.csv"
+    done
+    rm selected-ids.txt
+    sed '$d' quarter-learn-second.csv > quarter-short.csv
+    for trial in short shuffle-second finish; do
+        if ./budget.study learn fraction-input.csv fraction-orbit.csv fraction-finish.csv \
+            quarter-input.csv quarter-orbit.csv "quarter-$trial.csv" quarter-invalid.csv \
+            > "quarter-$trial-refused.log" 2>&1; then exit 1; fi
+        test ! -e quarter-invalid.csv
+        grep -qx 'budget: invalid inputs or destination unavailable' "quarter-$trial-refused.log"
+    done
+
+    elf_audit_batch contest orbit
+    elf_audit_batch contest finish
+    for batch in quarter contest; do
+        ./choose.study "$batch-input.csv" "$batch-orbit.csv" "$batch-finish.csv" "$batch-pair.csv" > "$batch-pair.txt"
+        ./study --check-example "$batch-input.csv" "$batch-pair.csv" > "$batch-pair-replay.txt"
+        cmp "$batch-pair.txt" "$batch-pair-replay.txt"
+    done
+    for batch in contest fraction quarter; do
+        elf_audit_batch "$batch" scout
+    done
+    for arm in orbit finish scout; do
+        grep '^row,' "contest-$arm.log" | cut -d, -f7 > "contest-$arm-rows.txt"
+    done
+    ./study --example-scout contest-input.csv contest-production.csv > contest-production.txt
+    cmp contest-scout.csv contest-production.csv
+    cmp contest-scout.txt contest-production.txt
+)
+elf_reserve() (
+    set -eu
+    for batch in fraction quarter contest refine; do
+        elf_audit_batch "$batch" pivot
+    done
+    for arm in scout orbit pivot; do
+        elf_audit_batch reserve "$arm"
+        elf_audit_batch fresh "$arm"
+    done
+    ./study --example-pivot reserve-input.csv reserve-production.csv > reserve-production.txt
+    cmp reserve-pivot.csv reserve-production.csv
+    cmp reserve-pivot.txt reserve-production.txt
+
+    # Fix all 19 subsets before requesting a Finish result on this batch.
+    policies='learn chains length shuffle00 shuffle01 shuffle02 shuffle03 shuffle04 shuffle05 shuffle06 shuffle07 shuffle08 shuffle09 shuffle10 shuffle11 shuffle12 shuffle13 shuffle14 shuffle15'
+    set -- fraction-input.csv fraction-scout.csv fraction-finish.csv reserve-input.csv reserve-scout.csv
+    for arm in $policies; do
+        ./budget.study "$arm" "$@" "reserve-$arm-input.csv" > "reserve-$arm-base.txt"
+        cmp reserve-scout.txt "reserve-$arm-base.txt"
+        test "$(wc -l < "reserve-$arm-input.csv")" -eq 21
+    done
+    shasum -a 256 reserve-*-input.csv > reserve-picks.sha256
+    elf_audit_batch reserve finish
+    shasum -a 256 -c reserve-picks.sha256 > reserve-picks.checked
+    for arm in $policies; do
+        cut -d, -f1 "reserve-$arm-input.csv" | sed 's/$/,/' > selected-ids.txt
+        grep -Ff selected-ids.txt reserve-finish.csv > "reserve-$arm-second.csv"
+        test "$(wc -l < "reserve-$arm-second.csv")" -eq 21
+        ./budget.study "$arm" "$@" "reserve-$arm-second.csv" "reserve-$arm.csv" > "reserve-$arm.txt"
+        ./study --check-example reserve-input.csv "reserve-$arm.csv" > "reserve-$arm-replay.txt"
+        cmp "reserve-$arm.txt" "reserve-$arm-replay.txt"
+    done
+    rm selected-ids.txt
+    ./study --audit-finish reserve-learn-input.csv reserve-learn-check.csv > reserve-learn-check.log
+    cmp reserve-learn-second.csv reserve-learn-check.csv
+    ./choose.study reserve-input.csv reserve-scout.csv reserve-finish.csv reserve-pair.csv > reserve-pair.txt
+    ./study --check-example reserve-input.csv reserve-pair.csv > reserve-pair-replay.txt
+    cmp reserve-pair.txt reserve-pair-replay.txt
+    sed '$d' reserve-learn-second.csv > reserve-short.csv
+    for trial in short shuffle00-second finish; do
+        if ./budget.study learn "$@" "reserve-$trial.csv" reserve-invalid.csv > "reserve-$trial-refused.log" 2>&1; then exit 1; fi
+        test ! -e reserve-invalid.csv
+        grep -qx 'budget: invalid inputs or destination unavailable' "reserve-$trial-refused.log"
+    done
+)
+elf_trace() (
+    set -eu
+    src=$root/examples/learn-elf-calculator/validation/trace.mkt
+    "$MAKOTO_SEED" < "$src" > trace.c
+    set -- -std=c11 -O2 -fwrapv -fno-strict-aliasing -Werror=return-type
+    if [ "${SANITIZE:-0}" = 1 ]; then
+        set -- "$@" -fsanitize=address,undefined -fno-sanitize-recover=all
+    fi
+    "${CC:-cc}" "$@" -DMAKOTO_TEST trace.c -o trace.tests
+    ./trace.tests
+    "${CC:-cc}" "$@" trace.c -o trace.study
+    for arm in finish once two draw predict orbit orbit-two; do
+        grep -E '^(row|probe),' "refine-$arm.log"
+    done > refine-traces.txt
+    ./trace.study < refine-traces.txt > refine-summary.txt
+    for mutation in '$d' '1s/400/399/'; do
+        sed "$mutation" refine-traces.txt > changed-trace.txt
+        if ./trace.study < changed-trace.txt > trace-refused.log 2>&1; then exit 1; fi
+        grep -qx 'Invalid or incomplete refine trace' trace-refused.log
+    done
+    rm changed-trace.txt trace.c trace.tests trace.study
+)
+elf_refine() (
+    set -eu
+    src=$root/examples/learn-elf-calculator/validation/refine.mkt
+    "$MAKOTO_SEED" < "$src" > refine.c
+    set -- -std=c11 -O2 -fwrapv -fno-strict-aliasing -Werror=return-type
+    if [ "${SANITIZE:-0}" = 1 ]; then
+        set -- "$@" -fsanitize=address,undefined -fno-sanitize-recover=all
+    fi
+    "${CC:-cc}" "$@" -DMAKOTO_TEST refine.c -o refine.tests
+    ./refine.tests
+    "${CC:-cc}" "$@" refine.c -o refine.gen
+    ./refine.gen > refine-input.csv
+    rm refine.c refine.tests refine.gen
+    for arm in finish once two draw predict orbit orbit-two; do
+        set -- ./study "--audit-$arm" refine-input.csv "refine-$arm.csv"
+        if command -v timeout >/dev/null; then set -- timeout 900 "$@"; fi
+        if [ -x /usr/bin/time ]; then set -- /usr/bin/time -p "$@"; fi
+        "$@" > "refine-$arm.log" 2> "refine-$arm.time"
+        tail -1 "refine-$arm.log" > "refine-$arm.txt"
+        ./study --check-example refine-input.csv "refine-$arm.csv" > "refine-$arm-replay.txt"
+        cmp "refine-$arm.txt" "refine-$arm-replay.txt"
+    done
+    ./study --example-orbit refine-input.csv refine-production.csv > refine-production.txt
+    cmp refine-orbit.csv refine-production.csv
+    cmp refine-orbit.txt refine-production.txt
+    sed '$d' refine-orbit.csv > refine-short.csv
+    if ./study --check-example refine-input.csv refine-short.csv > refine-refused.log 2>&1; then exit 1; fi
+    grep -q 'invalid batch' refine-refused.log
+)
 elf_choose() (
     set -eu
     src=$root/examples/learn-elf-calculator
@@ -281,6 +584,12 @@ elf_choose() (
     elf_rivals
     elf_order
     elf_finish
+    elf_refine
+    elf_trace
+    elf_fraction
+    elf_quarter
+    elf_reserve
+    rm budget.study
     rm choose.c choose.tests choose.study
     rm -r selector
 )
@@ -364,6 +673,11 @@ study() (
                 moon_check core11pair
                 moon_check nineteen-a
                 moon_check rainbow19
+                moon_check unequal19
+                moon_check equal19
+                moon_check all19
+                moon_check four-k
+                moon_check cycle15
                 moon_check runs19
                 moon_check bipyramid
                 bipyramid_check
@@ -378,7 +692,9 @@ study() (
                 "$d/study" --pairs > pairs.txt
                 "$d/study" --diverse > diverse.txt
                 "$d/study" --fresh > fresh.txt
-                cmp "$root/examples/learn-ramsey/fresh.csv" fresh.txt ;;
+                cmp "$root/examples/learn-ramsey/fresh.csv" fresh.txt
+                "$d/study" --shift > shift.txt
+                shift_check ;;
             no-three)
                 "$d/study" --row-pairs > row-pairs.txt ;;
             rule30)

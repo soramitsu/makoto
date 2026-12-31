@@ -9,11 +9,15 @@ with `--measure-core`.
 
 ```sh
 work=$(mktemp -d)
-sh toolchain/learn/identity/build.sh target/toolchain/makoto-seed "$work/identity"
+sh toolchain/learn/identity/build.sh target/toolchain/makoto-seed "$work/identity" "$work/tests"
+"$work/tests"
 core=crates/makoto-core/tests/golden/norito.core.json
 "$work/identity" digest "$core" 44
 "$work/identity" model "$core" 44 > "$work/encoder-start.json"
+"$work/identity" vector-model "$core" 44 > "$work/vector-start.json"
+"$work/identity" vector-digest "$core" 44
 "$work/identity" measure "$core" 154
+sh toolchain/learn/identity/literal-check.sh "$work/identity" "$core" "$work"
 ```
 
 Supply an already validated Core program and the zero-based function
@@ -29,6 +33,15 @@ to compare several roots with reviewed definitions.
   normalizes locations.
 * `digest` prints the SHA-256 pin for those bytes with the Core domain
   prefix. A change to a reachable type or callee can change the pin.
+* `vector-model` writes canonical `makoto.vector-model.v1` bytes.
+  `vector-digest` prints the corresponding Core pin. Even a pure function
+  has a separate vector pin because the format is part of the bytes.
+  The projection retains declared `Alloc` effects and the exact heap
+  operations `VecNew`, `VecTryReserve`, `VecPush`, `VecExtendFromSlice`,
+  `VecCapacity`, `VecTruncate`, `VecReverse` and `VecPop`. It refuses any
+  other intrinsic or effect anywhere in the reachable closure, including
+  untaken branches. The pure commands still reject allocation and all
+  intrinsics.
 * `review IMAGE [DIRECTORY]` takes one qualified name per input line and
   prints sorted name and digest pairs separated by tabs. Supply an existing
   directory to save each model under its digest.

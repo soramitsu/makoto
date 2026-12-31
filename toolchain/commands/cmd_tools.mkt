@@ -1,0 +1,196 @@
+// The identities of the tools that a planned command runs, each measured at
+// most once in a run. A command that compared an approved plan builds with
+// what these calls measured.
+//
+// Interface
+//   tools(needs)                 nothing is measured yet
+//   native(t, ...), host(t, ...), kernel(t)
+//   binds_host(d, r, needs)      whether a record binds the host runtime
+//   bound(d, r, needs)           which needs its native identity binds
+//   complete(t, base, r, ...)    a copy of a record with its tools, or NONE
+//                                with the names of what is missing
+use cert_text::put;
+use cert_value::Doc;
+use cert_value::NONE;
+use cert_value::find;
+use cert_value::first;
+use diag::Diagnostics;
+use rc_base::member;
+use rc_kept::Kept;
+use src_object::Object;
+
+pub const UNMEASURED: usize = 0;
+pub const MEASURED: usize = 1;
+pub const FAILED: usize = 2;
+
+pub const COMPILER: [u8; 49] = b"native compiler, linker, SDK and import inspector";
+pub const HOST_INPUTS: [u8; 67] = b"host libraries and host runtime headers of the checked native build";
+pub const LEAN_KERNEL: [u8; 11] = b"Lean kernel";
+
+pub struct Tools {
+    pub k: Kept, pub needs: u64,
+    // The state of each identity and why it could not be measured.
+    pub native: usize, pub native_why: Diagnostics,
+    pub host: usize, pub host_why: Diagnostics,
+    pub kernel: usize, pub kernel_why: Diagnostics,
+    // The measured recipe, host runtime and kernel {name, version, build}.
+    pub d: Doc, pub recipe: usize, pub runtime: usize, pub lean: usize
+}
+
+pub fn tools(needs: u64) -> Tools uses alloc {
+    let k = rc_kept::kept();
+    let a = diag::diagnostics();
+    let b = diag::diagnostics();
+    let c = diag::diagnostics();
+    let d = cert_value::new();
+    Tools { k: k, needs: needs, native: UNMEASURED, native_why: a, host: UNMEASURED, host_why: b,
+        kernel: UNMEASURED, kernel_why: c, d: d, recipe: NONE, runtime: NONE, lean: NONE }
+}
+
+fn is_kind(d: &Doc, r: usize, kind: usize) -> bool uses alloc {
+    let made = find(&d,r,b"recipe");
+    if cert_value::kind(&d,made) != cert_value::ARRAY { return false; }
+    let id = cert_value::text(&d,first(&d,made));
+    rc_target::is_kind(&id,kind)
+}
+
+fn is_provider(d: &Doc, r: usize) -> bool uses alloc { is_kind(&d,r,rc_target::PROVIDER) }
+
+pub fn is_services(d: &Doc, r: usize) -> bool uses alloc { is_provider(&d,r) || is_kind(&d,r,rc_target::SERVICES) }
+
+pub fn is_release(d: &Doc, r: usize) -> bool { cert_value::text_is(&d,find(&d,r,b"operation"),b"release") }
+
+// The words of a source can name BLS signing that the program never calls,
+// and the static provider has none.
+pub fn bound(d: &Doc, r: usize, needs: u64) -> u64 uses alloc {
+    if is_provider(&d,r) && needs & rc_target::BLS != 0 { return needs-rc_target::BLS; }
+    needs
+}
+
+// A checked build can link installed archives. A release binds the runtime
+// only through its services recipe.
+pub fn binds_host(d: &Doc, r: usize, needs: u64) -> bool uses alloc {
+    needs != 0 && (!is_release(&d,r) || is_services(&d,r))
+}
+
+pub fn native(t: &mut Tools, base: &Doc, r: usize, carried: &Object) uses alloc,env,fs,time {
+    if t.native != UNMEASURED { return; }
+    let needs = bound(&base,r,t.needs);
+    let services = is_services(&base,r);
+    let made = rc_kept::planned(&mut t.k,services,true,needs,&carried,&mut t.native_why);
+    if !made.good { t.native = FAILED; return; }
+    let copy = cert_value::graft(&mut t.d,&made.d,made.r);
+    t.recipe = copy;
+    t.native = MEASURED;
+}
+
+pub fn host(t: &mut Tools, base: &Doc, r: usize, carried: &Object) uses alloc,env,fs,time {
+    if t.host != UNMEASURED { return; }
+    let needs = bound(&base,r,t.needs);
+    let release = is_release(&base,r);
+    let h = rc_kept::libraries(&mut t.k,release,needs,&carried,&mut t.host_why);
+    if h == NONE { t.host = FAILED; return; }
+    let digest = rc_host::runtime_headers(&t.k.d,h,rc_target::native());
+    if digest.len() == 0 {
+        rc_base::fail(&mut t.host_why,&rc_kept::UNAVAILABLE,b"the headers of the host runtime of the checked native build were not inventoried");
+        t.host = FAILED;
+        return;
+    }
+    let copy = cert_value::graft(&mut t.d,&t.k.d,h);
+    cert_value::put_text(&mut t.d,copy,b"runtime_headers",&digest);
+    t.runtime = copy;
+    t.host = MEASURED;
+}
+
+pub fn kernel(t: &mut Tools) uses alloc {
+    if t.kernel != UNMEASURED { return; }
+    // Saniwa's driver is not written in Makoto yet, so no Lean kernel is run.
+    rc_base::fail(&mut t.kernel_why,b"K0101",b"the pinned kernel toolchain (Lean 4.30.0 and Saniwa's replay tools) is not available on this host");
+    diag::note(&mut t.kernel_why,b"this is an infrastructure condition, not a verdict on the program");
+    diag::note(&mut t.kernel_why,b"this toolchain replays the makoto-linear profiles; replay of saniwa/0.1 is not part of it yet");
+    t.kernel = FAILED;
+}
+
+// The member `native` of a plan record.
+pub fn put_native(t: &Tools, with_host: bool, d: &mut Doc, r: usize) uses alloc {
+    let row = cert_value::table(&mut d);
+    let recipe = member(&t.d,t.recipe,b"digest");
+    cert_value::put_text(&mut d,row,b"recipe",&recipe);
+    let parts = find(&t.d,t.recipe,b"tools");
+    for i in 0usize..3 {
+        let name = cert_text::word(b"compiler linker sdk",i);
+        let own = cert_text::word(b"cc linker sdk",i);
+        let made = member(&t.d,find(&t.d,parts,&own),b"digest");
+        cert_value::put_text(&mut d,row,&name,&made);
+    }
+    let inspector = member(&t.d,t.recipe,b"inspector");
+    cert_value::put_text(&mut d,row,b"inspector",&inspector);
+    if with_host { put_host(&t,&mut d,row); }
+    cert_value::set(&mut d,r,b"native",row);
+}
+
+fn put_host(t: &Tools, d: &mut Doc, row: usize) uses alloc {
+    let digest = member(&t.d,t.runtime,b"runtime_headers");
+    cert_value::put_text(&mut d,row,b"host_runtime",&digest);
+    let all = cert_value::members(&t.d,find(&t.d,t.runtime,b"libraries"));
+    if all.len() == 0 { return; }
+    let list = cert_value::put_array(&mut d,row,b"host_libraries");
+    for i in 0usize..all.len() {
+        let one = cert_value::table(&mut d);
+        cert_value::push(&mut d,list,one);
+        let name = cert_value::key(&t.d,all[i]);
+        let headers = member(&t.d,all[i],b"headers");
+        cert_value::put_text(&mut d,one,b"name",&name);
+        cert_value::put_text(&mut d,one,b"headers",&headers);
+        let archives = cert_value::graft(&mut d,&t.d,find(&t.d,all[i],b"archives"));
+        cert_value::member(&mut d,one,b"libraries",archives);
+    }
+}
+
+fn add(missing: &mut Vec<u8>, words: &[u8]) uses alloc {
+    if missing.len() > 0 { put(&mut missing,b" and "); }
+    put(&mut missing,&words);
+}
+
+// A required identity that cannot be measured leaves the plan incomplete.
+// It is never replaced by null.
+pub fn complete(t: &mut Tools, base: &Doc, r: usize, runs_native: bool, runs_kernel: bool, carried: &Object, d: &mut Doc, missing: &mut Vec<u8>) -> usize uses alloc,env,fs,time {
+    let out = cert_value::graft(&mut d,&base,r);
+    if runs_native {
+        native(&mut t,&base,r,&carried);
+        if t.native == FAILED { add(&mut missing,&COMPILER); }
+        let with_host = binds_host(&base,r,t.needs);
+        if with_host {
+            host(&mut t,&base,r,&carried);
+            if t.host == FAILED { add(&mut missing,&HOST_INPUTS); }
+        }
+        if missing.len() == 0 { put_native(&t,with_host,&mut d,out); }
+    }
+    if runs_kernel {
+        kernel(&mut t);
+        if t.kernel == FAILED { add(&mut missing,&LEAN_KERNEL); }
+        else { let copy = cert_value::graft(&mut d,&t.d,t.lean); cert_value::set(&mut d,out,b"kernel",copy); }
+    }
+    if missing.len() > 0 { return NONE; }
+    out
+}
+
+// The reasons behind the missing identities of a class.
+pub fn reasons(t: &Tools, runs_native: bool, runs_kernel: bool, list: &mut Diagnostics) uses alloc {
+    if runs_native && t.native == FAILED { diag::extend(&mut list,&t.native_why); }
+    if runs_native && t.host == FAILED { diag::extend(&mut list,&t.host_why); }
+    if runs_kernel && t.kernel == FAILED { diag::extend(&mut list,&t.kernel_why); }
+}
+
+// The messages of some diagnostics on one line.
+pub fn messages(list: &Diagnostics) -> Vec<u8> uses alloc {
+    let mut out: Vec<u8> = vec_new();
+    let count = diag::count(&list);
+    let mut i = 0usize;
+    while i < count decreases count-i {
+        if i > 0 { put(&mut out,b"; "); }
+        diag::put_message(&mut out,&list,i);
+        i += 1;
+    }
+    out
+}

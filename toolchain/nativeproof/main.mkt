@@ -1,0 +1,109 @@
+// Replay native evidence against the obligations of a Core program.
+//
+//   native-proof [--rules=1|2] [--list] EVIDENCE CORE
+//
+// The first line of EVIDENCE holds the digest of the build that the evidence
+// names, as 64 hexadecimal digits. Each further line holds the evidence of
+// one obligation, in the order of the obligations. The answer is a line for
+// each refusal, or for each obligation with --list, and a line of totals.
+// The program aborts after its answer unless every obligation has accepted
+// evidence.
+use np_kernel::ACCEPTED;
+use np_kernel::INCONCLUSIVE;
+use ob_items::OB;
+use ob_term::cat;
+use ob_term::cat_number;
+use std::bytes::equal;
+use std::file_args::path_argument;
+
+struct Options { rules: u64, list: bool, evidence: Vec<u8>, core: Vec<u8> }
+
+fn options() -> Option<Options> uses alloc,env {
+    let mut o = Options { rules: 1, list: false, evidence: vec_new(), core: vec_new() };
+    for i in 1usize..5 {
+        let a = path_argument(i)?;
+        if equal(&a,b"--rules=1") { o.rules = 1; continue; }
+        if equal(&a,b"--rules=2") { o.rules = 2; continue; }
+        if equal(&a,b"--list") { o.list = true; continue; }
+        if a[0] == 45 { return None; }
+        if o.evidence.len() == 0 { cat(&mut o.evidence,&a); continue; }
+        let mut tail = [0u8;1];
+        if os_arg(i+1,&mut tail) != -2 { return None; }
+        cat(&mut o.core,&a);
+        return Some(o);
+    }
+    None
+}
+
+fn read_file(path: &[u8]) -> Option<Vec<u8>> uses alloc,fs {
+    let data = match std::file_snapshot::read(&path,268435456) {
+        Ok(found) => found,
+        Err(_) => { return None; },
+    };
+    Some(data)
+}
+
+// The end of the line that starts at `from`.
+fn line_end(s: &[u8], from: usize) -> usize {
+    let mut i = from;
+    while i < s.len() && s[i] != 10 { i += 1; }
+    i
+}
+
+// The number of refused obligations.
+fn replay(evidence: &[u8], core: &[u8], o: &Options, out: &mut Vec<u8>) -> Option<u64> uses alloc {
+    let mut w = ob_world::load(&core,o.rules)?;
+    let obligations = ob_items::enumerate(&mut w)?;
+    let text = ob_defs::defs_text(&mut w)?;
+    let seal = ob_report::seal(&text)?;
+    let mut at = line_end(&evidence,0);
+    if at != 64 { return None; }
+    let r = np_compute::rules(&mut w,&obligations)?;
+    let bound = np_base::bindings(&mut w,&obligations,&seal,&evidence[0..64])?;
+    let n = obligations.list.len()/OB;
+    let mut refused = 0u64;
+    let mut unclear = 0u64;
+    for i in 0usize..n {
+        let from = if at < evidence.len() { at+1 } else { at };
+        at = line_end(&evidence,from);
+        let mut why: Vec<u8> = vec_new();
+        let v = np_check::check(&mut w,&r,&obligations,&bound,i,&evidence[from..at],&mut why);
+        if v == INCONCLUSIVE { unclear += 1; }
+        if v != ACCEPTED { refused += 1; }
+        if v == ACCEPTED && !o.list { continue; }
+        let id = np_base::id_of(&bound,i);
+        if v == ACCEPTED { cat(&mut out,b"accepted "); } else { cat(&mut out,b"refused  "); }
+        cat(&mut out,&id);
+        if why.len() > 0 { cat(&mut out,b": "); cat(&mut out,&why); }
+        cat(&mut out,b"\n");
+    }
+    // Evidence without an obligation is an error, never ignored.
+    if at+1 < evidence.len() { return None; }
+    cat_number(&mut out,n as u64);
+    cat(&mut out,b" obligations, ");
+    cat_number(&mut out,(n as u64)-refused);
+    cat(&mut out,b" accepted, ");
+    cat_number(&mut out,refused);
+    cat(&mut out,b" refused, ");
+    cat_number(&mut out,unclear);
+    cat(&mut out,b" of them without a verdict\n");
+    Some(refused)
+}
+
+fn run(out: &mut Vec<u8>) -> Option<u64> uses alloc,env,fs {
+    let o = options()?;
+    let evidence = read_file(&o.evidence)?;
+    let core = read_file(&o.core)?;
+    replay(&evidence,&core,&o,&mut out)
+}
+
+fn main() uses alloc,env,fs,io {
+    let mut out: Vec<u8> = vec_new();
+    let mut complete = false;
+    match run(&mut out) {
+        Some(refused) => { complete = refused == 0; },
+        None => { cat(&mut out,b"native-proof: the arguments, the program or the evidence are not valid\n"); },
+    }
+    print_bytes(&out);
+    assert complete;
+}

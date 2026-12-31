@@ -79,12 +79,6 @@ impl Surrogate {
         &self.observations
     }
 
-    /// Estimate the output offset for another point of the same dimension.
-    /// Ties (including identical feature rows) prefer the earlier observation.
-    pub fn predict(&self, input: &[u128]) -> Option<u128> {
-        (input.len() == self.spans.len()).then(|| self.nearest(input).value)
-    }
-
     fn distance(&self, a: &[u128], b: &[u128]) -> f64 {
         let mut sum = 0.;
         for ((x, y), span) in a.iter().zip(b).zip(&self.spans) {
@@ -94,12 +88,6 @@ impl Surrogate {
         sum / a.len() as f64
     }
 
-    fn nearest(&self, input: &[u128]) -> Neighbor {
-        self.nearest_in(input, self.observations.iter())
-    }
-
-    // Only proposal generation uses a window. Predictions still see every
-    // observation. Include the incumbent exactly once even if it's older.
     fn recent(&self, best: usize) -> impl Iterator<Item = &Observation> {
         const WINDOW: usize = 64;
         let start = self.observations.len().saturating_sub(WINDOW);

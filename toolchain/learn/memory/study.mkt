@@ -42,6 +42,20 @@ fn parameters(m: &Model, b: &fixtures::Batch) -> Option<bool> uses alloc, io {
     Some(true)
 }
 
+fn mask_expression(kind: usize, m: &Model) -> Option<Vec<u8>> uses alloc {
+    let ends = [0usize,1,2,3,4];
+    let text = if kind == oracle::GUARD { render::expression(&m, b"axbc", &ends)? }
+               else { render::expression(&m, b"bxac", &ends)? };
+    assert equal(&text, b"if c { (a & (!b)) } else { a }");
+    Some(text)
+}
+
+fn assert_unpacked(m: &Model) uses alloc {
+    let ends = [0usize,1];
+    let packed = pack::expression(&m, b"x", &ends);
+    match packed { Some(_) => { assert false; }, None => {}, }
+}
+
 fn emit(kind: usize, m: &Model) -> Option<bool> uses io, alloc {
     if kind == oracle::TWELVE {
         // The memory fits, but expanding all sixteen tables would exceed
@@ -57,11 +71,7 @@ fn emit(kind: usize, m: &Model) -> Option<bool> uses io, alloc {
         print_bytes(&expr);
         print_str(" }\n");
     } else if kind == oracle::GUARD || kind == oracle::REVERSED {
-        let mut names = [97u8,120,98,99];
-        if kind == oracle::REVERSED { names[0] = 98; names[2] = 97; }
-        let ends = [0usize,1,2,3,4];
-        let expr = render::expression(&m, &names, &ends)?;
-        assert equal(&expr, b"if c { (a & (!b)) } else { a }");
+        let expr = mask_expression(kind, &m)?;
         if kind == oracle::GUARD { print_str("fn guard"); } else { print_str("fn reverse"); }
         print_str("(a: u32, b: u32, c: bool) -> u32 { ");
         print_bytes(&expr);
@@ -69,13 +79,7 @@ fn emit(kind: usize, m: &Model) -> Option<bool> uses io, alloc {
     } else if kind == oracle::QUADRATIC || kind == oracle::THRESHOLD || kind == oracle::HIDDEN
             || kind == oracle::INVERT || kind == oracle::LARGE_OFFSET {
         let ends = [0usize,1];
-        if kind == oracle::THRESHOLD || kind == oracle::HIDDEN {
-            let packed = pack::expression(&m, b"x", &ends);
-            match packed {
-                Some(_) => { assert false; },
-                None => {},
-            }
-        }
+        if kind == oracle::THRESHOLD || kind == oracle::HIDDEN { assert_unpacked(&m); }
         if kind == oracle::HIDDEN {
             let field = [0usize,12];
             let expr = render::body(&m, b"memory_page_", &field)?;
@@ -96,13 +100,18 @@ fn emit(kind: usize, m: &Model) -> Option<bool> uses io, alloc {
     Some(true)
 }
 
+fn fit(t: &mut oracle::Teacher, b: &fixtures::Batch) -> Option<Model> uses alloc {
+    let mut info = memory::report();
+    let m = memory::learn(&b.x, &b.widths, &b.y, b.output, &mut t, &mut info)?;
+    assert info.status == cache::OK && info.calls == t.calls && m.queries == t.calls;
+    Some(m)
+}
+
 fn study(kind: usize, mode: usize) -> Option<bool> uses io, alloc {
     let mut t = oracle::make(kind);
     t.capture = mode == CALLS;
     let mut b = fixtures::training(kind, &t);
-    let mut info = memory::report();
-    let m = memory::learn(&b.x, &b.widths, &b.y, b.output, &mut t, &mut info)?;
-    assert info.status == cache::OK && info.calls == t.calls && m.queries == t.calls;
+    let m = fit(&mut t, &b)?;
     if kind == oracle::TWELVE {
         assert m.axes.len() == 12;
         for i in 0usize..12 { assert m.axes[i].column == i && m.axes[i].width == 1; }
@@ -147,6 +156,106 @@ fn study(kind: usize, mode: usize) -> Option<bool> uses io, alloc {
         println();
     }
     Some(true)
+}
+
+// Replay all training rows through the public predictor, independently
+// of the learner's internal checks against the intervention tape.
+fn trained(t: &mut oracle::Teacher, b: &fixtures::Batch) -> Option<Model> uses alloc {
+    let m = fit(&mut t, &b)?;
+    let n = b.widths.len();
+    for i in 0usize..b.y.len() {
+        assert model::predict(&m, &b.x[i*n..(i+1)*n]) == Some(b.y[i]);
+    }
+    Some(m)
+}
+
+fn unary(kind: usize) -> Option<Model> uses alloc {
+    let mut t = oracle::make(kind);
+    let b = fixtures::training(kind, &t);
+    trained(&mut t, &b)
+}
+
+#[test]
+fn accepts_an_irregular_non_positional_cut() uses alloc {
+    let fitted = unary(oracle::THRESHOLD);
+    match fitted {
+        Some(m) => {
+            let root = m.blocks[m.root];
+            assert root.kind == model::SPLIT && root.cut == 1000003;
+            let x = [1000002u64,1000003];
+            assert model::predict(&m, &x[0..1]) == Some(0u64);
+            assert model::predict(&m, &x[1..2]) == Some(901u64);
+            assert_unpacked(&m);
+        },
+        None => { assert false; },
+    }
+}
+
+#[test]
+fn arbitrary_memory_including_unseen_entries() uses alloc {
+    let fitted = unary(oracle::QUADRATIC);
+    match fitted {
+        Some(m) => {
+            let root = m.blocks[m.root];
+            assert root.kind == model::TABLE && root.length == 256;
+            for i in 0usize..256 {
+                let x = i as u64;
+                let row = [x];
+                assert model::predict(&m, &row) == Some((x*x + 109*x + 67)%251);
+            }
+            let outside = [256u64];
+            assert model::predict(&m, &outside) == None;
+        },
+        None => { assert false; },
+    }
+}
+
+fn hidden_entry() -> Option<()> uses alloc {
+    let m = unary(oracle::HIDDEN)?;
+    let x = [197u64];
+    assert model::predict(&m, &x) == Some(4u64);
+    assert_unpacked(&m);
+    let ends = [0usize,1];
+    let text = render::expression(&m, b"x", &ends)?;
+    assert std::bytes::starts_with(&text, b"[");
+    Some(())
+}
+
+#[test]
+fn identical_endpoints_do_not_justify_word_packing() uses alloc {
+    assert hidden_entry() == Some(());
+}
+
+fn both_orders() -> Option<()> uses alloc {
+    let kinds = [oracle::GUARD,oracle::REVERSED];
+    let mut state = [0u64];
+    let mut row = [0u64;4];
+    for i in 0usize..2 {
+        let kind = kinds[i];
+        let mut t = oracle::make(kind);
+        let b = fixtures::training(kind, &t);
+        assert b.y.len() == 256 && b.widths.len() == 4;
+        let m = trained(&mut t, &b)?;
+        assert m.axes.len() == 3 && m.reused > 0;
+        // Both fits start with the same 256 observations. Continue the
+        // first validation stream where it stopped for the reverse mask.
+        if i == 0 { state[0] = b.state[0]; }
+        else { assert state[0] == b.state[0]; }
+        let a = 2*i;
+        let bcol = 2-a;
+        for j in 0usize..1024 {
+            fixtures::input(kind, j, &mut state, &mut row);
+            let y = if row[3] != 0 { row[a] & !row[bcol] } else { row[a] };
+            assert model::predict(&m, &row) == Some(y);
+        }
+        let expr = mask_expression(kind, &m)?;
+    }
+    Some(())
+}
+
+#[test]
+fn translated_blocks_recover_a_guarded_mask_in_both_orders() uses alloc {
+    assert both_orders() == Some(());
 }
 
 fn usage() -> u8 uses io {

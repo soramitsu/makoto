@@ -50,7 +50,7 @@ struct Command {
     steps: bool,
     file: Vec<u8>,
     coverage: Vec<u8>,
-    // Source directories, each ended by a zero byte.
+    // Source directories, each ended by a zero byte, or the script.
     sources: Vec<u8>,
     options: Options,
 }
@@ -171,13 +171,13 @@ fn error(r: &mut Report, p: &Image, s: &Sources, code: &[u8], span: u64, text: &
 }
 
 fn run(x: &mut Exec, p: &Image, s: &Sources, r: &mut Report, steps: bool) -> u8 uses alloc, io {
-    let entry = get(&p,p.root,PROGRAM_ENTRY);
-    if entry == 0 { error(&mut r,&p,&s,&int_show::INTERPRETER,0,b"the program has no entry point"); return FAILURE; }
     let mut text: Vec<u8> = vec_new();
     put(&mut text,b"running ");
     put_text(&p,get(&p,p.root,PROGRAM_PACKAGE),&mut text);
     put(&mut text,b"::main");
     int_report::status(&mut r,b"Interpreter",&text);
+    let entry = get(&p,p.root,PROGRAM_ENTRY);
+    if entry == 0 { error(&mut r,&p,&s,&int_show::INTERPRETER,0,b"the program has no entry point"); return FAILURE; }
     int_report::flush(&mut r);
     x.live = true;
     int_state::reset(&mut x);
@@ -410,12 +410,21 @@ fn test(x: &mut Exec, p: &Image, s: &Sources, r: &mut Report, coverage: &[u8]) -
     0
 }
 
-fn work(c: &Command) -> Option<u8> uses alloc, fs, io {
+fn work(c: &Command) -> Option<u8> uses alloc, env, fs, io {
     let p = load(&c.file)?;
     let s = load_sources(&p,&c.sources);
     let mut r = int_report::report(c.json,!c.test);
     show_options(&mut r,&c.options);
+    let mut ill: Vec<u8> = vec_new();
+    if !int_admit::admitted(&p,&mut ill) {
+        error(&mut r,&p,&s,&int_show::INTERPRETER,0,&ill);
+        int_report::flush(&mut r);
+        return Some(FAILURE);
+    }
     let mut x = int_state::exec(&p);
+    // The system's own number for a buffer that is too small tells which it is.
+    let mut tail = [0u8;1];
+    x.linux = os_arg(0,&mut tail) == -105;
     int_options::apply(&c.options,&mut x);
     let status = if c.test { test(&mut x,&p,&s,&mut r,&c.coverage) } else { run(&mut x,&p,&s,&mut r,c.steps) };
     int_report::flush(&mut r);

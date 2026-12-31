@@ -50,6 +50,9 @@
 //   fail(&mut e, fr_codes::UNKNOWN_NAME, place);
 //   label(&mut e, first, b"first defined here");
 //
+// build-tool.sh renames `std::` in the whole source, texts included. Write
+// b"std:\x3a" in a message.
+//
 // PROBES. `e.quiet += 1` drops all errors until `e.quiet -= 1`. A rule that
 // failed while `quiet` was set is computed again later (`settle`).
 //
@@ -324,6 +327,11 @@ pub struct Env {
     pub optional: Vec<usize>,
     // Text ids of the string literals lent as constants, by first use.
     pub literals: Vec<usize>,
+    // Three cells for each function used as a value (fr_fnvalues): the name of
+    // the dispatch function, the IDENT of the target and its captures.
+    pub coercions: Vec<usize>,
+    // The declarations of the built-in operations, see fr_intrinsics.
+    pub contracts: Vec<u8>,
 
     // Instances. `generic` is set when the package has a template.
     pub generic: bool,
@@ -334,6 +342,7 @@ pub struct Env {
     pub spec_templates: Vec<usize>, // ascending
     pub lemma_templates: Vec<usize>,
     pub order: Vec<usize>, // Core position of a user function to `fns`
+    pub charged: Vec<usize>, // and to the set of effects of its calls
     // The arguments of a probe: the context has instance `instances.len()`.
     pub probe: usize,
     pub active_records: usize,
@@ -385,9 +394,9 @@ pub fn env(v02: bool) -> Option<Env> uses alloc {
         heap: vec_new(), mods: vec_new(), files: vec_new(), fns: vec_new(), specs: vec_new(), lemmas: vec_new(),
         types: vec_new(), core_types: vec_new(), synth: vec_new(), consts: vec_new(), const_fns: vec_new(),
         const_stack: vec_new(), examples: vec_new(), impls: vec_new(), traits: vec_new(), optional: vec_new(),
-        literals: vec_new(),
+        literals: vec_new(), coercions: vec_new(), contracts: vec_new(),
         generic: false, instances: vec_new(), fn_count: 0, spec_count: 0, lemma_count: 0,
-        spec_templates: vec_new(), lemma_templates: vec_new(), order: vec_new(), probe: 0, active_records: 0,
+        spec_templates: vec_new(), lemma_templates: vec_new(), order: vec_new(), charged: vec_new(), probe: 0, active_records: 0,
         record_order: vec_new(),
         map: vec_new(), slots: vec_new(), strings: vec_new(),
     };
@@ -644,6 +653,11 @@ fn put_part(out: &mut Vec<u8>, bytes: &[u8], lo: usize, hi: usize) uses alloc {
     if lo <= hi && hi <= bytes.len() { put(&mut out, &bytes[lo..hi]); }
 }
 pub fn say_num(e: &mut Env, n: usize) uses alloc { put_number(&mut e.text, n); }
+pub fn say_type_name(e: &mut Env, id: u64) uses alloc {
+    let mut t: Vec<u8> = vec_new();
+    put_type_name(&e, &mut t, id);
+    put(&mut e.text, &t);
+}
 pub fn say_ty(e: &mut Env, ty: u64) uses alloc {
     let mut t: Vec<u8> = vec_new();
     put_ty(&e, &mut t, ty);
@@ -1037,7 +1051,7 @@ pub fn same_closed(e: &Env, a: usize, b: usize) -> bool {
 
 // Five output intrinsics come before the functions of the package.
 pub const FIRST_USER_FN: u64 = 5;
-const LAST_ID: u64 = 4294967295;
+pub const LAST_ID: u64 = 4294967295;
 pub fn fn_id(f: usize) -> u64 { FIRST_USER_FN + f as u64 }
 
 // An intrinsic as one number: the ordinal and, for a host, heap or sync

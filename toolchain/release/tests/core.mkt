@@ -1,0 +1,166 @@
+// What certificates take from Core: the unit tests of
+// crates/kamotsu/src/certify.rs that check whole programs. They read the
+// documents of core/ in the current directory.
+use cert_expect::contains;
+use cert_expect::text;
+use cert_expect::that;
+use cert_value::Doc;
+use cert_value::find;
+use rel_core::Core;
+
+fn main() {}
+
+fn read(path: &[u8]) -> Vec<u8> uses alloc, fs {
+    let bytes = match std::file_snapshot::read(&path,1048576) { Ok(v) => v, Err(e) => { that(false); return vec_new(); }, };
+    bytes
+}
+
+fn opened(s: &[u8], c: &mut Core) uses alloc { that(rel_core::open(&s,&mut c)); }
+
+// The names of functions, one a line.
+fn names(s: &[u8], c: &Core, library: bool) -> Vec<u8> uses alloc {
+    let rows = rel_core::reachable(&s,&c,library);
+    let mut out: Vec<u8> = vec_new();
+    for i in 0usize..rows.len() {
+        // In the order of the program, which is that of `partial`.
+        if i > 0 { that(rows[i-1] < rows[i]); }
+        let name = rel_core::name(&s,&c,rows[i]);
+        cert_text::put(&mut out,&name);
+        cert_text::byte(&mut out,10);
+    }
+    out
+}
+
+fn lacks(s: &[u8], part: &[u8]) uses alloc, io {
+    let without = cert_expect::replaced(&s,&part,b"");
+    text(&without,&s);
+}
+
+fn function(s: &[u8], c: &Core, name: &[u8]) -> usize uses alloc {
+    for i in 0usize..rel_core::functions(&c) {
+        let own = rel_core::own_name(&s,&c,i);
+        if std::bytes::equal(&own,&name) { return i; }
+    }
+    that(false);
+    0
+}
+
+#[test]
+fn reachability_follows_calls_from_the_entry_point_or_the_public_functions() uses alloc, fs, io {
+    let s = read(b"reach.json");
+    let mut c = rel_core::empty();
+    opened(&s,&mut c);
+    let binary = names(&s,&c,false);
+    contains(&binary,b"main::main\n");
+    contains(&binary,b"m::shown\n");
+    contains(&binary,b"m::helper\n");
+    contains(&binary,b"::print_int\n");
+    lacks(&binary,b"m::unused\n");
+    lacks(&binary,b"::println\n");
+    // The roots of a library are its public functions.
+    let library = names(&s,&c,true);
+    contains(&library,b"m::unused\n");
+    contains(&library,b"::println\n");
+}
+
+#[test]
+fn one_variant_enums_are_singletons_only_with_singleton_payloads() uses alloc, fs, io {
+    let s = read(b"single.json");
+    let mut c = rel_core::empty();
+    opened(&s,&mut c);
+    let mut known = rel_core::singletons(&c);
+    let a = function(&s,&c,b"flag");
+    let b = function(&s,&c,b"token");
+    let v = function(&s,&c,b"value");
+    let r = function(&s,&c,b"replace_value");
+    that(rel_core::is_singleton(&s,&c,&mut known,a));
+    that(rel_core::is_singleton(&s,&c,&mut known,b));
+    that(!rel_core::is_singleton(&s,&c,&mut known,v));
+    that(!rel_core::is_singleton(&s,&c,&mut known,r));
+}
+
+// The positions of the empty requires list and of the span of one function.
+fn after(s: &[u8], from: usize, part: &[u8]) -> usize {
+    let mut i = from;
+    while i+part.len() <= s.len() {
+        let mut k = 0usize;
+        while k < part.len() && s[i+k] == part[k] { k += 1; }
+        if k == part.len() { return i+k; }
+        i += 1;
+    }
+    that(false);
+    0
+}
+
+fn contract_of(s: &[u8], name: &[u8]) -> Vec<u8> uses alloc {
+    let mut c = rel_core::empty();
+    opened(&s,&mut c);
+    let i = function(&s,&c,&name);
+    rel_core::contract(&s,&c,i)
+}
+
+#[test]
+fn intrinsic_contracts_ignore_spans_and_follow_clauses() uses alloc, fs, io {
+    let s = read(b"reach.json");
+    let empty = cert_digest::of(b"intrinsic_contract",b"{\"ensures\":[],\"requires\":[]}");
+    let print = contract_of(&s,b"print_int");
+    text(&print,&empty);
+    // A clause in the list of print_int, then the same clause elsewhere.
+    let from = after(&s,0,b"\"PrintInt\"");
+    let at = after(&s,from,b"\"requires\":[");
+    that(s[at] == 93);
+    let mut one = cert_text::copy(&s[0..at]);
+    let mut two = cert_text::copy(&s[0..at]);
+    cert_text::put(&mut one,b"{\"origin\":\"Intrinsic\",\"prop\":true,\"span\":{\"file\":0,\"hi\":9,\"lo\":2}}");
+    cert_text::put(&mut two,b"{\"origin\":\"Intrinsic\",\"prop\":true,\"span\":{\"file\":4294967295,\"hi\":0,\"lo\":0}}");
+    cert_text::put(&mut one,&s[at..s.len()]);
+    cert_text::put(&mut two,&s[at..s.len()]);
+    let first = contract_of(&one,b"print_int");
+    let second = contract_of(&two,b"print_int");
+    that(!std::bytes::equal(&first,&empty));
+    text(&second,&first);
+    let wanted = cert_digest::of(b"intrinsic_contract",b"{\"ensures\":[],\"requires\":[{\"origin\":\"Intrinsic\",\"prop\":true}]}");
+    text(&first,&wanted);
+}
+
+fn listed(d: &Doc, row: usize, name: &[u8]) -> Vec<u8> uses alloc {
+    let mut out: Vec<u8> = vec_new();
+    let mut n = cert_value::first(&d,find(&d,row,&name));
+    while n != cert_value::NONE {
+        let label = cert_value::text(&d,find(&d,n,b"example"));
+        cert_text::put(&mut out,&label);
+        cert_text::byte(&mut out,58);
+        let mut goal = cert_value::first(&d,find(&d,n,b"goals"));
+        while goal != cert_value::NONE {
+            let id = cert_value::text(&d,goal);
+            cert_text::byte(&mut out,32);
+            cert_text::put(&mut out,&id);
+            goal = cert_value::next(&d,goal);
+        }
+        cert_text::byte(&mut out,10);
+        n = cert_value::next(&d,n);
+    }
+    out
+}
+
+#[test]
+fn transfer_examples_retain_polarity_and_goal_order() uses alloc, fs, io {
+    let s = read(b"transfer.json");
+    let mut c = rel_core::empty();
+    opened(&s,&mut c);
+    let words = read(b"goals.json");
+    let mut g = cert_value::new();
+    let mut problem: Vec<u8> = vec_new();
+    let goals = cert_json::parse(&words,&mut g,&mut problem);
+    text(&problem,b"");
+    that(rel_assemble::check_goals(&g,goals,&mut problem));
+    let mut d = cert_value::new();
+    let list = rel_assemble::examples(&s,&c,&g,goals,false,&mut d);
+    let mut row = cert_value::first(&d,list);
+    while row != cert_value::NONE && !cert_value::text_is(&d,find(&d,row,b"function"),b"bank::transfer") { row = cert_value::next(&d,row); }
+    that(row != cert_value::NONE);
+    let good = listed(&d,row,b"positive");
+    text(&good,b"bank::@example1: bank::@example1#d.example.1 bank::@example1#d.example.2\nbank::@example2: bank::@example2#d.example.1 bank::@example2#d.example.2\n");
+    let bad = listed(&d,row,b"negative");
+    text(&bad,b"bank::@example3: bank::@example3#d.example.1 bank::@example3#d.example.2\nbank::@example4: bank::@example4#d.example.1 bank::@example4#d.example.2\n");
+}

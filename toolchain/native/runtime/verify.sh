@@ -8,7 +8,7 @@
 # The load commands hold the version of the SDK, and the linker decides the
 # rest. So with another Xcode this script refuses an older executable, and
 # only a new link with the same objects gives one that it accepts.
-case $- in *p*) ;; *) exec /usr/bin/env -i TMPDIR="${TMPDIR:-/tmp}" /bin/sh -p -- "$0" "$@" ;; esac
+case ${1-} in --clean) shift ;; *) exec /usr/bin/env -i TMPDIR="${TMPDIR:-/tmp}" /bin/sh -p -- "$0" --clean "$@" ;; esac
 set -eu
 PATH=/usr/bin:/bin:/usr/sbin:/sbin LC_ALL=C
 export PATH LC_ALL
@@ -26,7 +26,7 @@ trap 'rm -rf "$tmp"' EXIT
 trap 'exit 1' HUP INT TERM
 
 cp "$1" "$tmp/given"
-/bin/sh -p -- "$here/link.sh" "$2" "$3" "$tmp/linked"
+/bin/sh -p -- "$here/link.sh" --clean "$2" "$3" "$tmp/linked"
 ! cmp -s "$tmp/given" "$tmp/linked" || exit 0
 
 # Name the parts from the layout of the new link. The given file may have

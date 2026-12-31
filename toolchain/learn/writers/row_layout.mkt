@@ -1,0 +1,168 @@
+// Resolve the return type in a checked Core image before reading a
+// teacher value. Definition numbers also identify records and Result
+// variants on the interpreter heap.
+use image::Image;
+use image::get;
+use image::item;
+use image::len;
+use image::tag;
+use image::payload;
+use image::is_text;
+use core_types::ty_child;
+use core_types::ty_ordinal;
+use core_types::is_int;
+use core_ids::INTTY_U8;
+use core_ids::QNAME_MODULE;
+use core_ids::TY_VEC;
+use core_ids::TY_STRUCT;
+use core_ids::TY_ENUM;
+use core_ids::TY_ARRAY;
+
+#[derive(Copy)]
+pub struct Layout {
+    pub width: usize,
+    pub owned: bool,
+    pub array: bool,
+    pub result_type: Option<u64>,
+    pub record: Option<u64>,
+    pub capacity: Option<usize>,
+}
+
+fn definition(p: &Image, id: u64, kind: u64) -> Option<u64> {
+    if id >= core_types::type_count(&p) as u64 { return None; }
+    let def = core_types::type_def(&p,id);
+    if tag(&p,def) != kind { return None; }
+    Some(payload(&p,def))
+}
+
+fn error_type(p: &Image, ty: u64) -> bool {
+    if tag(&p,ty) != TY_STRUCT { return false; }
+    let body = match definition(&p,ty_ordinal(&p,ty),core_ids::TYPEDEF_STRUCT) {
+        Some(d) => d, None => { return false; },
+    };
+    let name = get(&p,body,core_ids::STRUCTDEF_NAME);
+    is_text(&p,get(&p,name,QNAME_MODULE),b"prelude")
+        && is_text(&p,get(&p,name,core_ids::QNAME_NAME),b"AllocError")
+        && len(&p,get(&p,body,core_ids::STRUCTDEF_FIELDS)) == 0
+}
+
+// The instance's generated name depends on its type arguments. Check
+// origin, module, the two variant names and both payloads instead.
+fn success_type(p: &Image, id: u64) -> Option<u64> {
+    let body = definition(&p,id,core_ids::TYPEDEF_ENUM)?;
+    let name = get(&p,body,core_ids::ENUMDEF_NAME);
+    let variants = get(&p,body,core_ids::ENUMDEF_VARIANTS);
+    if get(&p,body,core_ids::ENUMDEF_ORIGIN) != core_ids::TYPEORIGIN_INSTANCE+1
+        || !is_text(&p,get(&p,name,QNAME_MODULE),b"prelude")
+        || len(&p,variants) != 2 || !is_text(&p,item(&p,variants,0),b"Ok")
+        || !is_text(&p,item(&p,variants,1),b"Err")
+        || len(&p,get(&p,body,core_ids::ENUMDEF_PAYLOADS)) != 2 { return None; }
+    let ok = core_types::payload_list(&p,body,0);
+    let err = core_types::payload_list(&p,body,1);
+    if len(&p,ok) != 1 || len(&p,err) != 1 || !error_type(&p,item(&p,err,0)) { return None; }
+    Some(item(&p,ok,0))
+}
+
+fn array_size(p: &Image, ty: u64, bound: u64) -> Option<usize> {
+    if tag(&p,ty) != TY_ARRAY || !is_int(&p,ty_child(&p,ty),INTTY_U8) { return None; }
+    let n = ty_ordinal(&p,ty);
+    if n == 0 || n > bound { return None; }
+    Some(n as usize)
+}
+
+fn vector(p: &Image, ty: u64) -> Option<Layout> {
+    let mut rid: Option<u64> = None;
+    let mut vec = ty;
+    if tag(&p,ty) == TY_ENUM {
+        let id = ty_ordinal(&p,ty);
+        vec = success_type(&p,id)?;
+        rid = Some(id);
+    }
+    if tag(&p,vec) != TY_VEC { return None; }
+    let row = ty_child(&p,vec);
+    let array = !is_int(&p,row,INTTY_U8);
+    let mut width = 1usize;
+    if array { width = array_size(&p,row,8)?; }
+    Some(Layout { width: width, owned: true, array: array, result_type: rid,
+                  record: None, capacity: None })
+}
+
+fn record_layout(p: &Image, id: u64, rooted: bool, module_id: u64) -> Option<Layout> {
+    let body = definition(&p,id,core_ids::TYPEDEF_STRUCT)?;
+    let name = get(&p,body,core_ids::STRUCTDEF_NAME);
+    let fields = get(&p,body,core_ids::STRUCTDEF_FIELDS);
+    let width = len(&p,fields);
+    if width == 0 || width > 8 || get(&p,name,QNAME_MODULE) != module_id
+        || get(&p,body,core_ids::STRUCTDEF_COPY) != 1 || get(&p,body,core_ids::STRUCTDEF_LINEAR) != 0
+        || get(&p,body,core_ids::STRUCTDEF_ORIGIN) != 0 { return None; }
+    let mut cap: Option<usize> = None;
+    for j in 0usize..width {
+        let field = get(&p,item(&p,fields,j),core_ids::FIELDDEF_TY);
+        if rooted {
+            if !is_int(&p,field,INTTY_U8) { return None; }
+        } else {
+            let n = array_size(&p,field,4096)?;
+            if j != 0 && cap != Some(n) { return None; }
+            cap = Some(n);
+        }
+    }
+    Some(Layout { width: width, owned: false, array: false, result_type: None,
+                  record: Some(id), capacity: cap })
+}
+
+pub fn read(p: &Image, ty: u64, rooted: bool, module_id: u64) -> Option<Layout> {
+    if ty == 0 || ty >= p.cells.len() as u64 { return None; }
+    let kind = tag(&p,ty);
+    if !rooted && (kind == TY_VEC || kind == TY_ENUM) { return vector(&p,ty); }
+    if kind == TY_STRUCT { return record_layout(&p,ty_ordinal(&p,ty),rooted,module_id); }
+    let bound = if rooted { 8u64 } else { 4096u64 };
+    let n = array_size(&p,ty,bound)?;
+    let width = if rooted { n } else { 1usize };
+    let cap = if rooted { None } else { Some(n) };
+    Some(Layout { width: width, owned: false, array: false, result_type: None,
+                  record: None, capacity: cap })
+}
+
+// For a tree only an owned vector denotes node rows. Graphs disambiguate
+// the very same fixed array type by the presence of a root argument.
+pub fn teacher(p: &Image, index: usize, rooted: bool, tree: bool) -> Option<Layout> {
+    if p.root == 0 { return None; }
+    let funcs = get(&p,p.root,core_ids::PROGRAM_FNS);
+    if index >= len(&p,funcs) { return None; }
+    let f = item(&p,funcs,index);
+    let ty = get(&p,f,core_ids::FUNC_RET);
+    let name = get(&p,f,core_ids::FUNC_NAME);
+    let root = if tree { tag(&p,ty) != TY_VEC && tag(&p,ty) != TY_ENUM } else { rooted };
+    read(&p,ty,root,get(&p,name,QNAME_MODULE))
+}
+
+pub fn batch_limit(shape: &Layout) -> usize {
+    let n = match shape.capacity {
+        Some(bound) => bound, None => if shape.owned { 4096usize } else { 1usize },
+    };
+    if n == 0 || n > 4096 || shape.width == 0 || shape.width > 8 { return 0; }
+    let limit = 65536/(n*shape.width);
+    if limit < 64 { return limit; }
+    64
+}
+
+pub fn fixed(shape: &Layout, h: &int_heap::Heap, value: int_heap::V, vertices: Option<int_heap::V>,
+             out: &mut Vec<u8>) -> Option<usize> uses alloc {
+    if shape.owned { return None; }
+    labels::fixed(&h,value,shape.record,shape.width,shape.capacity,vertices,&mut out)
+}
+
+// An empty successful vector differs from an allocation failure. The
+// checked result declaration fixes the single error payload to AllocError.
+pub fn allocation_error(shape: &Layout, h: &int_heap::Heap, value: int_heap::V) -> bool {
+    shape.owned && int_heap::kind(value) == int_heap::VARIANT
+        && shape.result_type == Some(value.t >> 32)
+        && int_heap::len(&h,value.d) == 1 && h.cells[(value.d as usize)+int_heap::EXTRA] == 1
+}
+
+pub fn rows(shape: &Layout, h: &int_heap::Heap, value: int_heap::V, nodes: Option<usize>,
+            learned: bool, out: &mut Vec<u8>) -> Option<usize> uses alloc {
+    if !shape.owned { return None; }
+    let row = labels::Rows { width: shape.width, array: shape.array, result_type: shape.result_type };
+    labels::rows(&h,value,&row,nodes,learned,&mut out)
+}

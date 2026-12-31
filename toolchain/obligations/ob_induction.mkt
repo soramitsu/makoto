@@ -1,0 +1,728 @@
+// Result properties of functions by well-founded induction.
+//
+// The property is the well-formedness of the result. It is used only when
+// every step of its proof and the strengthened goal of the caller are
+// proved. A step starts from arbitrary arguments in the declared domain. A
+// smaller call gives the property only at its place on the current path and
+// under its own domain.
+use core_ids::ARRAYTY_1;
+use core_ids::PROGRAM_SPEC_FNS;
+use core_ids::SPECFN_RECURSIVE;
+use core_ids::SPECFN_RET;
+use core_ids::SPECFN_SPAN;
+use core_ids::TY_ARRAY;
+use core_ids::TY_BIGUINT;
+use core_ids::TY_INT;
+use core_ids::TY_MATHNAT;
+use core_ids::TY_STRUCT;
+use image::get;
+use image::item;
+use image::payload;
+use image::tag;
+use np_goal::BIND;
+use np_goal::Goal;
+use np_map::Table;
+use np_term::F_GET;
+use np_term::F_LEN;
+use np_term::F_UPDATE;
+use np_term::NO_SLOT;
+use np_term::applies;
+use np_term::choice;
+use np_term::conditional;
+use np_term::head;
+use np_term::operands;
+use np_term::slot;
+use ob_copy::Fuel;
+use ob_copy::MAX_TERM;
+use ob_copy::exhausted;
+use ob_copy::instantiate;
+use ob_copy::new_copier;
+use ob_copy::observed_body;
+use ob_copy::refuse;
+use ob_copy::same_formula;
+use ob_copy::small;
+use ob_copy::visit;
+use ob_equations::MAX_OBSERVATIONS;
+use ob_equations::MAX_VISITS;
+use ob_equations::Pass;
+use ob_equations::actuals;
+use ob_equations::learn;
+use ob_equations::new_pass;
+use ob_equations::observe;
+use ob_equations::related;
+use ob_equations::simplify;
+use ob_render::FUEL;
+use ob_render::spec_fn_term;
+use ob_render::wf;
+use ob_term::APP;
+use ob_term::BNOT;
+use ob_term::CDITE;
+use ob_term::CITE;
+use ob_term::DITE;
+use ob_term::EXISTS;
+use ob_term::FALSE;
+use ob_term::FORALL;
+use ob_term::INFIX;
+use ob_term::ITE;
+use ob_term::LET;
+use ob_term::LIST;
+use ob_term::MOD;
+use ob_term::NEG;
+use ob_term::NOT;
+use ob_term::PROJ;
+use ob_term::SPECFN;
+use ob_term::STRUCT;
+use ob_term::Terms;
+use ob_term::UPDATE;
+use ob_term::VAR;
+use ob_term::arg;
+use ob_term::binder;
+use ob_term::count;
+use ob_term::decidable;
+use ob_term::eq;
+use ob_term::imp;
+use ob_term::is_true;
+use ob_term::kind;
+use ob_term::mk;
+use ob_term::no;
+use ob_term::not;
+use ob_term::num;
+use ob_term::push;
+use ob_term::seq_len;
+use ob_term::var;
+use ob_term::yes;
+use ob_unfold::Definitions;
+use ob_unfold::recursive_body;
+use ob_world::World;
+
+// Spec function: whether it is recursive, the binder of the result, the
+// short property and the whole one.
+pub struct Properties { rows: Table, cells: Vec<u64> }
+
+// Goals one after the other: the number of binder words, the binders, the
+// number of hypotheses, the hypotheses and the claim.
+pub struct Goals { pub starts: Vec<usize>, cells: Vec<u64> }
+
+const MAX_LEAVES: usize = 16;
+const MAX_GOALS: usize = 60;
+
+pub fn new_goals() -> Goals uses alloc { let g = Goals { starts: vec_new(), cells: vec_new() }; g }
+pub fn add_goal(out: &mut Goals, g: &Goal) uses alloc {
+    let ok = vec_try_reserve(&mut out.starts,1);
+    assert ok;
+    let part = out.cells.len();
+    vec_push(&mut out.starts,part);
+    push(&mut out.cells,g.binders.len() as u64);
+    np_map::append(&mut out.cells,&g.binders);
+    push(&mut out.cells,g.hyps.len() as u64);
+    np_map::append(&mut out.cells,&g.hyps);
+    push(&mut out.cells,g.claim);
+}
+pub fn goal_at(all: &Goals, i: usize) -> Goal uses alloc {
+    let at = all.starts[i];
+    let n = all.cells[at] as usize;
+    let h = at+1+n;
+    let m = all.cells[h] as usize;
+    let mut g = np_goal::new_goal(all.cells[h+1+m]);
+    np_map::append(&mut g.binders,&all.cells[at+1..h]);
+    np_map::append(&mut g.hyps,&all.cells[h+1..h+1+m]);
+    g
+}
+
+pub fn properties(w: &mut World, d: &Definitions) -> Option<Properties> uses alloc {
+    let mut out = Properties { rows: np_map::new_table(), cells: vec_new() };
+    push(&mut out.cells,0);
+    let fns = get(&w.p,w.p.root,PROGRAM_SPEC_FNS);
+    for i in 0usize..len(&w.p,fns) {
+        let f = item(&w.p,fns,i);
+        let ret = get(&w.p,f,SPECFN_RET);
+        let k = tag(&w.p,ret);
+        let recursive = get(&w.p,f,SPECFN_RECURSIVE) != 0;
+        if (recursive && !ob_schemas::is_admitted(&d.schemas,i)) || (k != TY_ARRAY && k != TY_INT && k != TY_BIGUINT && k != TY_MATHNAT && k != TY_STRUCT) { continue; }
+        let span = get(&w.p,f,SPECFN_SPAN);
+        let id = binder(b"recResult",&mut w.t);
+        let v = var(id,&mut w.t);
+        let full = wf(&mut w,ret,v,0,span,FUEL)?;
+        if is_true(&w.t,full) { continue; }
+        let mut short = full;
+        if k == TY_ARRAY {
+            // The length is one part of the property of an array.
+            let size = seq_len(v,&mut w.t);
+            let arrayty_1 = get(&w.p,payload(&w.p,ret),ARRAYTY_1);
+            let n = num(arrayty_1,&mut w.t);
+            short = eq(size,n,&mut w.t);
+        }
+        let own = spec_fn_term(&mut w,i as u64,span)?;
+        let part = out.cells.len() as u64;
+        np_map::set(&mut out.rows,own,part);
+        push(&mut out.cells,if recursive { 1 } else { 0 });
+        push(&mut out.cells,id);
+        push(&mut out.cells,short);
+        push(&mut out.cells,full);
+    }
+    Some(out)
+}
+fn property_row(q: &Properties, f: u64) -> u64 { np_map::get(&q.rows,f) }
+fn is_recursive(q: &Properties, row: u64) -> bool { q.cells[row as usize] == 1 }
+
+// ---- Search in terms --------------------------------------------------------------
+
+const EXACT: u64 = 0;
+const LETS: u64 = 1;
+const POINTWISE: u64 = 2;
+const WRAPPER: u64 = 3;
+const RECURSIVE: u64 = 4;
+const CONDITION: u64 = 5;
+
+fn function_of(a: u64, t: &Terms) -> u64 {
+    if kind(&t,a) != APP || kind(&t,arg(&t,a,0)) != SPECFN { return 0; }
+    arg(&t,a,0)
+}
+// The condition of a plain conditional, or 0.
+fn condition(a: u64, t: &Terms) -> u64 { let at = choice(kind(&t,a)); if at == NO_SLOT { 0 } else { arg(&t,a,at) } }
+
+fn found(d: &Definitions, q: &Properties, what: u64, value: u64, outer: &Table, a: u64, t: &Terms) -> bool uses alloc {
+    if what == EXACT { return a == value; }
+    if what == LETS { return kind(&t,a) == LET; }
+    if what == POINTWISE { return kind(&t,a) == FORALL || head(&t,a) == F_GET; }
+    if what == CONDITION { let c = condition(a,&t); return c != 0 && small(c,&outer,MAX_TERM,&t); }
+    let f = function_of(a,&t);
+    if f == 0 { return false; }
+    if what == RECURSIVE { return recursive_body(&d,f) != 0; }
+    let row = property_row(&q,f);
+    row != 0 && !is_recursive(&q,row)
+}
+
+// Whether a term is searched below its head.
+fn searched(k: u64) -> bool {
+    k == INFIX || k == UPDATE || k == ITE || k == CITE || k == FORALL || k == EXISTS || k == PROJ || k == NOT || k == NEG
+        || k == BNOT || k == STRUCT || k == APP || k == LIST
+}
+
+// The first match in order, 0 when there is none, and None at a limit.
+fn inspect(d: &Definitions, q: &Properties, what: u64, value: u64, outer: &Table, f: &mut Fuel, a: u64, depth: usize, t: &mut Terms) -> Option<u64> uses alloc {
+    if !visit(&mut f,depth,&mut t) { return None; }
+    if found(&d,&q,what,value,&outer,a,&t) { return Some(a); }
+    let k = kind(&t,a);
+    if !searched(k) { return Some(0); }
+    let n = count(&t,a);
+    let mut i = if k == APP { 1usize } else { 0usize };
+    while slot(k,n,i) != NO_SLOT {
+        let x = arg(&t,a,slot(k,n,i));
+        let r = inspect(&d,&q,what,value,&outer,&mut f,x,depth+1,&mut t)?;
+        if r != 0 { return Some(r); }
+        i += 1;
+    }
+    Some(0)
+}
+
+// Replace conditionals on `c` by the branch for its truth.
+fn specialize(a: u64, c: u64, truth: bool, f: &mut Fuel, depth: usize, t: &mut Terms) -> u64 uses alloc {
+    if !visit(&mut f,depth,&mut t) { return 0; }
+    let k = kind(&t,a);
+    if !searched(k) { return a; }
+    if condition(a,&t) == c {
+        let at = choice(k);
+        let next = arg(&t,a,if truth { at+1 } else { at+2 });
+        return specialize(next,c,truth,&mut f,depth+1,&mut t);
+    }
+    let mut xs = operands(&t,a);
+    let mut i = if k == APP { 1usize } else { 0usize };
+    while slot(k,xs.len(),i) != NO_SLOT {
+        let at = slot(k,xs.len(),i);
+        xs[at] = specialize(xs[at],c,truth,&mut f,depth+1,&mut t);
+        if xs[at] == 0 { return 0; }
+        i += 1;
+    }
+    mk(k,&xs,&mut t)
+}
+
+// ---- Steps ------------------------------------------------------------------------
+
+// The property of one function: the function and its row, whether it is
+// recursive, its domain or 0, the binder and the property of the result.
+#[derive(Copy)]
+struct Schema { f: u64, row: u64, recursive: bool, domain: u64, id: u64, claim: u64, prove_domains: bool }
+
+fn limit(f: &mut Fuel, t: &mut Terms) -> bool uses alloc { let none = refuse(&mut f,b"native proof limit: recursive induction",&mut t); false }
+
+fn at_values(a: u64, pairs: &[u64], outer: &Table, f: &mut Fuel, t: &mut Terms) -> u64 uses alloc {
+    let none: Vec<u64> = vec_new();
+    let mut c = new_copier(&pairs,&none);
+    instantiate(&mut c,&mut f,&outer,a,0,&mut t)
+}
+
+fn domain_at(d: &Definitions, s: Schema, xs: &[u64], outer: &Table, f: &mut Fuel, t: &mut Terms) -> u64 uses alloc {
+    if xs.len() != ob_bodies::arity(&d.bodies,s.row) { return refuse(&mut f,b"recursive induction arity mismatch",&mut t); }
+    if s.domain == 0 { if !visit(&mut f,0,&mut t) { return 0; } return yes(&mut t); }
+    let mut pairs: Vec<u64> = vec_new();
+    for i in 0usize..xs.len() { push(&mut pairs,ob_bodies::param(&d.bodies,s.row,i)); push(&mut pairs,xs[i]); }
+    at_values(s.domain,&pairs,&outer,&mut f,&mut t)
+}
+fn property_at(s: Schema, v: u64, outer: &Table, f: &mut Fuel, t: &mut Terms) -> u64 uses alloc {
+    let pairs = [s.id, v];
+    at_values(s.claim,&pairs,&outer,&mut f,&mut t)
+}
+
+fn new_variable(g: &mut Goal, id: u64, c: u64, t: &mut Terms) -> u64 uses alloc {
+    np_goal::add_binder(&mut g,id,c,np_goal::PLAIN);
+    var(id,&mut t)
+}
+
+// The state of one path. It only grows, so a branch is undone by its sizes.
+struct Path { g: Goal, env: Vec<u64>, saved: Vec<u64> }
+
+fn saved_value(p: &Path, call: u64) -> u64 {
+    let mut i = 0usize;
+    while i < p.saved.len() { if p.saved[i] == call { return p.saved[i+1]; } i += 2; }
+    0
+}
+
+// Replace the smaller calls in the data of the current path by variables
+// with the property. A call under a condition or a binder stays: its
+// property would not hold on the whole path. Returns 0 at a limit.
+fn smaller(d: &Definitions, s: Schema, a: u64, p: &mut Path, out: &mut Goals, first: usize, f: &mut Fuel, depth: usize, t: &mut Terms) -> u64 uses alloc {
+    if !visit(&mut f,depth,&mut t) { return 0; }
+    if p.g.hyps.len() > 128 || p.g.binders.len()/BIND > 128 { let no = limit(&mut f,&mut t); return 0; }
+    let k = kind(&t,a);
+    let arithmetic = k == INFIX && arg(&t,a,0) <= MOD;
+    if !arithmetic && k != APP && k != UPDATE && k != PROJ && k != NEG && k != LIST && k != STRUCT { return a; }
+    let mut xs = operands(&t,a);
+    let mut i = if k == APP { 1usize } else { 0usize };
+    while slot(k,xs.len(),i) != NO_SLOT {
+        let at = slot(k,xs.len(),i);
+        xs[at] = smaller(&d,s,xs[at],&mut p,&mut out,first,&mut f,depth+1,&mut t);
+        if xs[at] == 0 { return 0; }
+        i += 1;
+    }
+    let call = mk(k,&xs,&mut t);
+    if k != APP || xs[0] != s.f { return call; }
+    if !s.recursive { return refuse(&mut f,b"self call in a nonrecursive result theorem",&mut t); }
+    let known_value = saved_value(&p,call);
+    if known_value != 0 { return known_value; }
+    if p.saved.len()/2 >= MAX_OBSERVATIONS { let no = limit(&mut f,&mut t); return 0; }
+    let outer = np_goal::outer_table(&p.g);
+    if !small(call,&outer,MAX_TERM,&t) { return call; }
+    let raw = domain_at(&d,s,&xs[1..xs.len()],&outer,&mut f,&mut t);
+    if raw == 0 { return 0; }
+    let mut known: Vec<u64> = vec_new();
+    for h in 0usize..p.g.hyps.len() { if !learn(&mut known,&mut f,p.g.hyps[h],0,&mut t) { return 0; } }
+    let guard = simplify(&known,&mut f,raw,0,&mut t);
+    if guard == 0 { return 0; }
+    if s.prove_domains && !is_true(&t,guard) {
+        if out.starts.len()-first >= MAX_LEAVES { let no = limit(&mut f,&mut t); return 0; }
+        let claim = p.g.claim;
+        p.g.claim = guard;
+        add_goal(&mut out,&p.g);
+        p.g.claim = claim;
+    }
+    let id = binder(b"smaller",&mut t);
+    let v = new_variable(&mut p.g,id,ob_bodies::result_carrier(&d.bodies,s.row),&mut t);
+    let scope = np_goal::outer_table(&p.g);
+    let q = property_at(s,v,&scope,&mut f,&mut t);
+    if q == 0 { return 0; }
+    push(&mut p.g.hyps,if s.prove_domains || is_true(&t,guard) { q } else { imp(guard,q,&mut t) });
+    push(&mut p.saved,call);
+    push(&mut p.saved,v);
+    v
+}
+
+fn cut(p: &mut Path, binders: usize, hyps: usize, env: usize, saved: usize) {
+    while p.g.binders.len() > binders { let a = np_map::pop(&mut p.g.binders); }
+    while p.g.hyps.len() > hyps { let b = np_map::pop(&mut p.g.hyps); }
+    while p.env.len() > env { let c = np_map::pop(&mut p.env); }
+    while p.saved.len() > saved { let e = np_map::pop(&mut p.saved); }
+}
+
+fn value_on(d: &Definitions, s: Schema, a: u64, p: &mut Path, out: &mut Goals, first: usize, f: &mut Fuel, t: &mut Terms) -> u64 uses alloc {
+    let outer = np_goal::outer_table(&p.g);
+    let v = at_values(a,&p.env,&outer,&mut f,&mut t);
+    if v == 0 { return 0; }
+    smaller(&d,s,v,&mut p,&mut out,first,&mut f,0,&mut t)
+}
+
+// One goal for each return path of a body, after the goals of `first`.
+fn steps(d: &Definitions, s: Schema, a: u64, p: &mut Path, out: &mut Goals, first: usize, f: &mut Fuel, depth: usize, t: &mut Terms) -> bool uses alloc {
+    if !visit(&mut f,depth,&mut t) { return false; }
+    if depth > 48 || out.starts.len()-first >= MAX_LEAVES || p.g.hyps.len() > 128 || p.g.binders.len()/BIND > 128 { return limit(&mut f,&mut t); }
+    let k = kind(&t,a);
+    if k == LET {
+        let arg_part = arg(&t,a,2);
+        let v = value_on(&d,s,arg_part,&mut p,&mut out,first,&mut f,&mut t);
+        if v == 0 { return false; }
+        let arg_part_2 = arg(&t,a,0);
+        let id = np_goal::fresh_like(arg_part_2,&mut t);
+        let arg_part_3 = arg(&t,a,1);
+        let x = new_variable(&mut p.g,id,arg_part_3,&mut t);
+        let arg_part_4 = arg(&t,a,1);
+        push(&mut p.g.hyps,related(arg_part_4,x,v,&mut t));
+        let mut i = 0usize;
+        while i < p.env.len() {
+            if p.env[i] == arg(&t,a,0) { let none = refuse(&mut f,b"duplicate induction local",&mut t); return false; }
+            i += 2;
+        }
+        push(&mut p.env,arg(&t,a,0));
+        push(&mut p.env,x);
+        let arg_part_5 = arg(&t,a,3);
+        return steps(&d,s,arg_part_5,&mut p,&mut out,first,&mut f,depth+1,&mut t);
+    }
+    let at = conditional(k);
+    if at != NO_SLOT {
+        // The proof binder of a conditional is not in scope, so a branch
+        // that uses it is refused.
+        let outer = np_goal::outer_table(&p.g);
+        let arg_part_6 = arg(&t,a,at);
+        let guard = at_values(arg_part_6,&p.env,&outer,&mut f,&mut t);
+        if guard == 0 { return false; }
+        let n1 = p.g.binders.len();
+        let n2 = p.g.hyps.len();
+        let n3 = p.env.len();
+        let n4 = p.saved.len();
+        push(&mut p.g.hyps,guard);
+        let arg_part_7 = arg(&t,a,at+1);
+        if !steps(&d,s,arg_part_7,&mut p,&mut out,first,&mut f,depth+1,&mut t) { return false; }
+        cut(&mut p,n1,n2,n3,n4);
+        push(&mut p.g.hyps,not(guard,&mut t));
+        let arg_part_8 = arg(&t,a,at+2);
+        return steps(&d,s,arg_part_8,&mut p,&mut out,first,&mut f,depth+1,&mut t);
+    }
+    let v = value_on(&d,s,a,&mut p,&mut out,first,&mut f,&mut t);
+    if v == 0 { return false; }
+    let mut result_value = v;
+    let mut scope = np_goal::outer_table(&p.g);
+    if !s.prove_domains || !small(v,&scope,MAX_TERM,&t) {
+        let c = ob_bodies::result_carrier(&d.bodies,s.row);
+        let id = binder(b"result",&mut t);
+        result_value = new_variable(&mut p.g,id,c,&mut t);
+        push(&mut p.g.hyps,related(c,result_value,v,&mut t));
+        np_map::set(&mut scope,id,1);
+    }
+    let claim = property_at(s,result_value,&scope,&mut f,&mut t);
+    if claim == 0 { return false; }
+    let before = p.g.claim;
+    p.g.claim = claim;
+    add_goal(&mut out,&p.g);
+    p.g.claim = before;
+    true
+}
+
+fn prove(d: &Definitions, s: Schema, a: u64, out: &mut Goals, f: &mut Fuel, t: &mut Terms) -> bool uses alloc {
+    let start = np_goal::new_goal(no(&mut t));
+    let mut p = Path { g: start, env: vec_new(), saved: vec_new() };
+    for i in 0usize..ob_bodies::arity(&d.bodies,s.row) {
+        let id = binder(b"parameter",&mut t);
+        let v = new_variable(&mut p.g,id,ob_bodies::param_carrier(&d.bodies,s.row,i),&mut t);
+        push(&mut p.env,ob_bodies::param(&d.bodies,s.row,i));
+        push(&mut p.env,v);
+    }
+    let outer = np_goal::outer_table(&p.g);
+    let mut domain = s.domain;
+    if domain == 0 { domain = yes(&mut t); }
+    let h = at_values(domain,&p.env,&outer,&mut f,&mut t);
+    if h == 0 { return false; }
+    push(&mut p.g.hyps,h);
+    steps(&d,s,a,&mut p,&mut out,0,&mut f,0,&mut t)
+}
+
+// ---- Use of a property ------------------------------------------------------------
+
+// Give the values of observed calls their property. A domain that is still
+// open becomes a goal of its own or a premise.
+fn apply(d: &Definitions, q: &Properties, s: Schema, p: &mut Pass, g: &mut Goal, observed: &[u64], out: &mut Goals, t: &mut Terms) -> bool uses alloc {
+    let mut i = 0usize;
+    while i < observed.len() {
+        let call = observed[i];
+        let value = observed[i+1];
+        i += 2;
+        if arg(&t,call,0) != s.f { continue; }
+        let xs = actuals(call,&t);
+        let raw = domain_at(&d,s,&xs,&p.outer,&mut p.f,&mut t);
+        if raw == 0 { return false; }
+        let guard = simplify(&p.known,&mut p.f,raw,0,&mut t);
+        if guard == 0 { return false; }
+        let claim = property_at(s,value,&p.outer,&mut p.f,&mut t);
+        if claim == 0 { return false; }
+        let mut mentioned = false;
+        match inspect(&d,&q,EXACT,value,&p.outer,&mut p.f,g.claim,0,&mut t) { Some(v) => { mentioned = v != 0; }, None => { return false; }, }
+        if s.prove_domains && mentioned && !is_true(&t,guard) {
+            if out.starts.len() >= MAX_GOALS { return limit(&mut p.f,&mut t); }
+            let before = g.claim;
+            g.claim = guard;
+            add_goal(&mut out,&g);
+            g.claim = before;
+            push(&mut g.hyps,claim);
+        } else if kind(&t,guard) != FALSE { push(&mut g.hyps,if is_true(&t,guard) { claim } else { imp(guard,claim,&mut t) }); }
+    }
+    true
+}
+
+// Use the property of an earlier function at its calls in a goal.
+fn earlier(d: &Definitions, q: &Properties, s: Schema, g: &mut Goal, out: &mut Goals, f: &mut Fuel, t: &mut Terms) -> bool uses alloc {
+    let mut p = new_pass(&g,s.f,false,false,&t);
+    if !observe(&mut p,&d,&mut g,&mut t) { if f.why == 0 { f.why = p.f.why; } return false; }
+    let used = MAX_VISITS-p.f.left_over;
+    if used > f.left_over { return limit(&mut f,&mut t); }
+    p.f.left_over = f.left_over-used;
+    let mut i = 0usize;
+    while i < p.fresh.len() { np_goal::add_binder(&mut g,p.fresh[i],p.fresh[i+1],np_goal::PLAIN); i += 2; }
+    let observed = np_goal::duplicate(&p.observed);
+    let ok = apply(&d,&q,s,&mut p,&mut g,&observed,&mut out,&mut t);
+    f.left_over = p.f.left_over;
+    if !ok && f.why == 0 { f.why = p.f.why; }
+    ok
+}
+
+// ---- Selection of properties. It proves nothing by itself. ------------------------
+
+fn add_name(out: &mut Vec<u64>, f: u64) uses alloc { if !np_map::contains(&out,f) { push(&mut out,f); } }
+
+// The functions that supply a list which `len` or `get` reads.
+fn arrays(a: u64, out: &mut Vec<u64>, f: &mut Fuel, depth: usize, t: &mut Terms) -> bool uses alloc {
+    if !visit(&mut f,depth,&mut t) { return false; }
+    let k = kind(&t,a);
+    if k == APP {
+        let h = head(&t,a);
+        if (h != F_LEN && h != F_GET) || count(&t,a) < 2 { return true; }
+        let mut env: Vec<u64> = vec_new();
+        let arg_part = arg(&t,a,1);
+        return returns(arg_part,&mut env,&mut out,&mut f,depth+1,&mut t);
+    }
+    if k == INFIX {
+        let arg_part_2 = arg(&t,a,1);
+        if !arrays(arg_part_2,&mut out,&mut f,depth+1,&mut t) { return false; }
+        let arg_part_3 = arg(&t,a,2);
+        return arrays(arg_part_3,&mut out,&mut f,depth+1,&mut t);
+    }
+    if k == FORALL { let arg_part_4 = arg(&t,a,2); return arrays(arg_part_4,&mut out,&mut f,depth+1,&mut t); }
+    if k == NOT { let arg_part_5 = arg(&t,a,0); return arrays(arg_part_5,&mut out,&mut f,depth+1,&mut t); }
+    true
+}
+
+// The functions whose results a value can contain.
+fn returns(a: u64, env: &mut Vec<u64>, out: &mut Vec<u64>, f: &mut Fuel, depth: usize, t: &mut Terms) -> bool uses alloc {
+    if !visit(&mut f,depth,&mut t) { return false; }
+    let k = kind(&t,a);
+    let mut i = 0usize;
+    if k == VAR || k == LET {
+        let id = arg(&t,a,0);
+        let mut value = 0u64;
+        while i < env.len() { if env[i] == id { value = env[i+1]; } i += 2; }
+        if k == VAR { return value == 0 || returns(value,&mut env,&mut out,&mut f,depth+1,&mut t); }
+        if value != 0 { let none = exhausted(&mut f,&mut t); return false; }
+        push(&mut env,id);
+        push(&mut env,arg(&t,a,2));
+        let arg_part = arg(&t,a,3);
+        let ok = returns(arg_part,&mut env,&mut out,&mut f,depth+1,&mut t);
+        let e2 = np_map::pop(&mut env);
+        let e1 = np_map::pop(&mut env);
+        return ok;
+    }
+    let mut next: Vec<u64> = vec_new();
+    let at = conditional(k);
+    if at != NO_SLOT { push(&mut next,arg(&t,a,at+1)); push(&mut next,arg(&t,a,at+2)); }
+    if k == PROJ { push(&mut next,arg(&t,a,0)); }
+    if k == LIST { for j in 1usize..count(&t,a) { push(&mut next,arg(&t,a,j)); } }
+    if k == STRUCT { i = 2; while i < count(&t,a) { push(&mut next,arg(&t,a,i)); i += 2; } }
+    if k == APP {
+        if kind(&t,arg(&t,a,0)) == SPECFN { add_name(&mut out,arg(&t,a,0)); }
+        if applies(&t,a,3) == F_UPDATE { push(&mut next,arg(&t,a,1)); push(&mut next,arg(&t,a,3)); }
+        if applies(&t,a,2) == F_GET { push(&mut next,arg(&t,a,1)); }
+    }
+    for j in 0usize..next.len() { if !returns(next[j],&mut env,&mut out,&mut f,depth+1,&mut t) { return false; } }
+    true
+}
+
+// Place the functions that `key` depends on before it.
+fn order(d: &Definitions, q: &Properties, key: u64, done: &mut Vec<u64>, visiting: &mut Vec<u64>, f: &mut Fuel, t: &mut Terms) -> bool uses alloc {
+    if np_map::contains(&done,key) { return true; }
+    if done.len()+visiting.len() >= 6 || np_map::contains(&visiting,key) { let none = exhausted(&mut f,&mut t); return false; }
+    let row = ob_bodies::body(&d.bodies,key);
+    if row == 0 { let none = refuse(&mut f,b"missing result-property declaration",&mut t); return false; }
+    let mut names: Vec<u64> = vec_new();
+    let mut env: Vec<u64> = vec_new();
+    if !returns(ob_bodies::body_term(&d.bodies,row),&mut env,&mut names,&mut f,0,&mut t) { return false; }
+    push(&mut visiting,key);
+    for i in 0usize..names.len() {
+        if names[i] == key {
+            if recursive_body(&d,key) == 0 { let none = refuse(&mut f,b"cycle in nonrecursive result property",&mut t); return false; }
+            continue;
+        }
+        if property_row(&q,names[i]) != 0 && !order(&d,&q,names[i],&mut done,&mut visiting,&mut f,&mut t) { return false; }
+    }
+    let gone = np_map::pop(&mut visiting);
+    push(&mut done,key);
+    true
+}
+
+// ---- The goals of a caller --------------------------------------------------------
+
+// A claim about the result of a small record function that is not recursive
+// becomes the claim about its body. Its domains are proved later.
+fn wrapped_result(d: &Definitions, q: &Properties, g: &Goal, t: &mut Terms) -> Option<u64> uses alloc {
+    let mut f = ob_copy::new_fuel(32768);
+    let outer = np_goal::outer_table(&g);
+    let target = inspect(&d,&q,WRAPPER,0,&outer,&mut f,g.claim,0,&mut t)?;
+    if target == 0 { return None; }
+    let row = property_row(&q,function_of(target,&t)) as usize;
+    let mut pairs = [q.cells[row+1], target];
+    let expected = at_values(q.cells[row+3],&pairs,&outer,&mut f,&mut t);
+    if expected == 0 || !same_formula(g.claim,expected,&t) { return None; }
+    let value = observed_body(&d.bodies,target,&outer,&mut t);
+    if value == 0 { return None; }
+    let inner = inspect(&d,&q,RECURSIVE,0,&outer,&mut f,value,0,&mut t)?;
+    if inner == 0 { return None; }
+    pairs[1] = value;
+    let claim = at_values(q.cells[row+3],&pairs,&outer,&mut f,&mut t);
+    if claim == 0 { return None; }
+    Some(claim)
+}
+
+fn select(d: &Definitions, q: &Properties, claim: u64, observed: &[u64], pointwise: bool, keys: &mut Vec<u64>, f: &mut Fuel, t: &mut Terms) -> bool uses alloc {
+    let mut visiting: Vec<u64> = vec_new();
+    if pointwise {
+        let mut suppliers: Vec<u64> = vec_new();
+        if !arrays(claim,&mut suppliers,&mut f,0,&mut t) { return false; }
+        // The domain of a call can need the property of its arguments.
+        let mut i = 0usize;
+        while i < observed.len() {
+            for j in 1usize..count(&t,observed[i]) { let own = function_of(arg(&t,observed[i],j),&t); if own != 0 { add_name(&mut suppliers,own); } }
+            i += 2;
+        }
+        for k in 0usize..suppliers.len() {
+            let row = property_row(&q,suppliers[k]);
+            if row != 0 && !is_recursive(&q,row) && !order(&d,&q,suppliers[k],&mut keys,&mut visiting,&mut f,&mut t) { return false; }
+        }
+    }
+    let mut i = 0usize;
+    while i < observed.len() {
+        let own = arg(&t,observed[i],0);
+        i += 2;
+        if property_row(&q,own) == 0 { continue; }
+        if !pointwise { push(&mut keys,own); break; }
+        if !order(&d,&q,own,&mut keys,&mut visiting,&mut f,&mut t) { return false; }
+    }
+    if keys.len() == 0 { let none = refuse(&mut f,b"no eligible recursive result property",&mut t); return false; }
+    true
+}
+
+fn schema_of(d: &Definitions, q: &Properties, own: u64, pointwise: bool, inner: &mut u64, f: &mut Fuel, t: &mut Terms) -> Option<Schema> uses alloc {
+    let at = property_row(&q,own) as usize;
+    let row = ob_bodies::body(&d.bodies,own);
+    if row == 0 { let none = refuse(&mut f,b"missing declaration",&mut t); return None; }
+    let recursive = q.cells[at] == 1;
+    let mut domain = 0u64;
+    inner = ob_bodies::body_term(&d.bodies,row);
+    if recursive {
+        if recursive_body(&d,own) == 0 { let none = refuse(&mut f,b"unadmitted induction declaration",&mut t); return None; }
+        let k = kind(&t,inner);
+        if k != DITE && k != CDITE { let none = refuse(&mut f,b"missing canonical recursion domain",&mut t); return None; }
+        let slot_of = conditional(k);
+        domain = arg(&t,inner,slot_of);
+        inner = arg(&t,inner,slot_of+1);
+    }
+    let claim = q.cells[at+(if pointwise { 3usize } else { 2usize })];
+    Some(Schema { f: own, row: row, recursive: recursive, domain: domain, id: q.cells[at+1], claim: claim, prove_domains: !decidable(&t,claim,FUEL) })
+}
+
+fn schema_at(all: &[u64], i: usize) -> Schema {
+    Schema { f: all[7*i], row: all[7*i+1], recursive: all[7*i+2] == 1, domain: all[7*i+3], id: all[7*i+4], claim: all[7*i+5], prove_domains: all[7*i+6] == 1 }
+}
+fn keep_schema(all: &mut Vec<u64>, s: Schema) uses alloc {
+    let xs = [s.f, s.row, if s.recursive { 1u64 } else { 0u64 }, s.domain, s.id, s.claim, if s.prove_domains { 1u64 } else { 0u64 }];
+    np_map::append(&mut all,&xs);
+}
+
+// The property of an array in a claim can sit below its scoped lets.
+// Remove them when the copy is small enough, else keep the claim.
+fn open_lets(p: &mut Pass, d: &Definitions, q: &Properties, g: &mut Goal, t: &mut Terms) -> bool uses alloc {
+    let mut lets = 0u64;
+    match inspect(&d,&q,LETS,0,&p.outer,&mut p.f,g.claim,0,&mut t) { Some(v) => { lets = v; }, None => { return false; }, }
+    if lets == 0 { return true; }
+    let mut pairs: Vec<u64> = vec_new();
+    let mut i = 0usize;
+    while i < g.binders.len() { push(&mut pairs,g.binders[i]); push(&mut pairs,var(g.binders[i],&mut t)); i += BIND; }
+    i = 0;
+    while i < p.fresh.len() { push(&mut pairs,p.fresh[i]); push(&mut pairs,var(p.fresh[i],&mut t)); i += 2; }
+    let available = if p.f.left_over < 16384 { p.f.left_over } else { 16384usize };
+    let mut own = ob_copy::new_fuel(available);
+    let claim = at_values(g.claim,&pairs,&p.outer,&mut own,&mut t);
+    p.f.left_over -= available-own.left_over;
+    if claim != 0 { g.claim = claim; }
+    true
+}
+
+fn collect(d: &Definitions, q: &Properties, p: &mut Pass, g: &mut Goal, out: &mut Goals, t: &mut Terms) -> bool uses alloc {
+    let claim = wrapped_result(&d,&q,&g,&mut t);
+    match claim { Some(v) => { g.claim = v; }, None => {}, }
+    if !observe(&mut p,&d,&mut g,&mut t) || !open_lets(&mut p,&d,&q,&mut g,&mut t) { return false; }
+    let observed = np_goal::duplicate(&p.observed);
+    let mut pointwise = false;
+    match inspect(&d,&q,POINTWISE,0,&p.outer,&mut p.f,g.claim,0,&mut t) { Some(v) => { pointwise = v != 0; }, None => { return false; }, }
+    let mut keys: Vec<u64> = vec_new();
+    if !select(&d,&q,g.claim,&observed,pointwise,&mut keys,&mut p.f,&mut t) { return false; }
+    let mut schemas: Vec<u64> = vec_new();
+    for i in 0usize..keys.len() {
+        let mut inner = 0u64;
+        let s = schema_at_key(&d,&q,keys[i],pointwise,&mut inner,&mut p.f,&mut t);
+        if s.f == 0 { return false; }
+        let mut own = new_goals();
+        if !prove(&d,s,inner,&mut own,&mut p.f,&mut t) { return false; }
+        for k in 0usize..own.starts.len() {
+            let mut part = goal_at(&own,k);
+            for j in 0usize..schemas.len()/7 { if !earlier(&d,&q,schema_at(&schemas,j),&mut part,&mut out,&mut p.f,&mut t) { return false; } }
+            if out.starts.len() >= MAX_GOALS { return limit(&mut p.f,&mut t); }
+            add_goal(&mut out,&part);
+        }
+        // Only now that all its steps are goals can later ones use it.
+        keep_schema(&mut schemas,s);
+    }
+    let mut i = 0usize;
+    while i < p.fresh.len() { np_goal::add_binder(&mut g,p.fresh[i],p.fresh[i+1],np_goal::PLAIN); i += 2; }
+    // Split on one small condition of the claim that mentions no bound
+    // variable. Both cases stay, even when one looks impossible.
+    let mut c = 0u64;
+    match inspect(&d,&q,CONDITION,0,&p.outer,&mut p.f,g.claim,0,&mut t) { Some(v) => { if v != 0 { c = condition(v,&t); } }, None => { return false; }, }
+    for side in 0usize..2 {
+        if c == 0 && side == 1 { break; }
+        let mut caller = np_goal::copy_goal(&g);
+        if c != 0 {
+            caller.claim = specialize(g.claim,c,side == 0,&mut p.f,0,&mut t);
+            if caller.claim == 0 { return false; }
+            push(&mut caller.hyps,if side == 0 { c } else { not(c,&mut t) });
+        }
+        for j in 0usize..schemas.len()/7 {
+            let s = schema_at(&schemas,j);
+            let mut domains = new_goals();
+            if !apply(&d,&q,s,&mut p,&mut caller,&observed,&mut domains,&mut t) { return false; }
+            for k in 0usize..domains.starts.len() {
+                // The properties of the functions that are not recursive are
+                // goals already, but a domain still needs its own proof.
+                let mut part = goal_at(&domains,k);
+                for h in 0usize..schemas.len()/7 {
+                    let prior = schema_at(&schemas,h);
+                    if !prior.recursive && !earlier(&d,&q,prior,&mut part,&mut out,&mut p.f,&mut t) { return false; }
+                }
+                if out.starts.len() >= MAX_GOALS { return limit(&mut p.f,&mut t); }
+                add_goal(&mut out,&part);
+            }
+            if recursive_body(&d,s.f) == 0 && !earlier(&d,&q,s,&mut caller,&mut out,&mut p.f,&mut t) { return false; }
+        }
+        add_goal(&mut out,&caller);
+    }
+    true
+}
+// The same as `schema_of` with a zero function for a refusal.
+fn schema_at_key(d: &Definitions, q: &Properties, own: u64, pointwise: bool, inner: &mut u64, f: &mut Fuel, t: &mut Terms) -> Schema uses alloc {
+    match schema_of(&d,&q,own,pointwise,&mut inner,&mut f,&mut t) { Some(s) => s, None => Schema { f: 0, row: 0, recursive: false, domain: 0, id: 0, claim: 0, prove_domains: false }, }
+}
+
+// The goals whose proofs together prove `goal`. On a refusal the list is
+// empty and `why` has the reason.
+pub fn recursive_induction_goals(d: &Definitions, q: &Properties, goal: &Goal, why: &mut u64, t: &mut Terms) -> Goals uses alloc {
+    let mut out = new_goals();
+    let mut g = np_goal::copy_goal(&goal);
+    let mut p = new_pass(&goal,0,false,false,&t);
+    if collect(&d,&q,&mut p,&mut g,&mut out,&mut t) { return out; }
+    why = p.f.why;
+    new_goals()
+}

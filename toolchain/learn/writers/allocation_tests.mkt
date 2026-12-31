@@ -1,0 +1,209 @@
+// The success path needs one allocation. After a refusal the teacher
+// retries once. Only a second failure produces Err(AllocError).
+use core_types::put;
+use image::Image;
+
+fn entry(src: &mut Vec<u8>, name: &[u8], mode: usize, tree: bool) uses alloc {
+    put(&mut src,b"(fn model::");
+    put(&mut src,&name);
+    if tree { put(&mut src,b" ((node & model::List) (steps usize)) prelude::Rows"); }
+    else { put(&mut src,b" ((nodes & (Slice u8)) (src & (Slice u32)) (dst & (Slice u32)) (steps usize)) prelude::Rows"); }
+    put(&mut src,b" (uses Alloc)");
+    if mode == 6 { put(&mut src,b" (requires true)"); }
+    if mode == 8 { put(&mut src,b" (ensures false)"); }
+    put(&mut src,b" (mut v (Vec u8)) (mut ok bool) (temp err prelude::AllocError) (temp out prelude::Rows)");
+    put(&mut src,b" (do (call v @builtin::vec_new<u8> ())");
+    if mode == 1 {
+        put(&mut src,b" (call ok @builtin::vec_try_reserve<u8> ((&mut v) 20usize))");
+    } else {
+        put(&mut src,b" (call ok @builtin::vec_try_reserve<u8> ((&mut v) 1usize))");
+    }
+    if mode != 2 {
+        put(&mut src,b" (if ok () ((call ok @builtin::vec_try_reserve<u8> ((&mut v) 1usize))))");
+    }
+    put(&mut src,b" (if ok (");
+    if mode == 3 { put(&mut src,b"(call _ @builtin::vec_push<u8> ((&mut v) 23u8))"); }
+    else { put(&mut src,b"(call _ @builtin::vec_push<u8> ((&mut v) 42u8))"); }
+    if mode == 5 { put(&mut src,b" (call ok @builtin::vec_try_reserve<u8> ((&mut v) 3usize))"); }
+    put(&mut src,b" (let out (variant prelude::Rows 0 (move v)))) (");
+    if mode == 4 { put(&mut src,b"(let out (variant prelude::Rows 0 (move v)))"); }
+    else {
+        if mode != 7 { put(&mut src,b"(drop v) "); }
+        put(&mut src,b"(let err (struct prelude::AllocError)) (let out (variant prelude::Rows 1 err))");
+    }
+    put(&mut src,b")) (return (move out))))");
+}
+
+fn fixture() -> Option<Image> uses alloc {
+    let mut src: Vec<u8> = vec_new();
+    put(&mut src,b"(bare)(package study)(struct prelude::AllocError copy)");
+    put(&mut src,b"(enum prelude::Rows (Ok (Vec u8)) (Err prelude::AllocError))");
+    put(&mut src,b"(struct model::List (v i8) (next (Option (Box model::List))))");
+    entry(&mut src,b"teacher",0,false);
+    entry(&mut src,b"more_capacity",1,false);
+    entry(&mut src,b"no_retry",2,false);
+    entry(&mut src,b"wrong_byte",3,false);
+    entry(&mut src,b"empty_on_error",4,false);
+    entry(&mut src,b"extra_query",5,false);
+    entry(&mut src,b"precondition",6,false);
+    entry(&mut src,b"tree",0,true);
+    entry(&mut src,b"tree_capacity",1,true);
+    entry(&mut src,b"tree_error",4,true);
+    entry(&mut src,b"missing_drop",7,false);
+    entry(&mut src,b"false_contract",8,false);
+    put(&mut src,b"(fn @builtin::vec_new<u8> () (Vec u8) pub (op Heap VecNew))");
+    put(&mut src,b"(fn @builtin::vec_push<u8> ((v &mut (Vec u8)) (x u8)) () pub (op Heap VecPush))");
+    put(&mut src,b"(fn @builtin::vec_try_reserve<u8> ((v &mut (Vec u8)) (n usize)) bool pub (uses Alloc) (op Heap VecTryReserve))");
+    let mut a = val_asm::parse(&src)?;
+    if !val_asm::assemble(&mut a) { return None; }
+    let s = image::schema()?;
+    let ty = wire::named(&s,b"Program")?;
+    let mut p = image::decode(&s,ty,&a.out)?;
+    // Assembly has no origin syntax. Restore the generated instance
+    // marker before round-tripping through the canonical Core codec.
+    let def = core_types::type_def(&p,1);
+    let body = image::payload(&p,def);
+    image::set(&mut p,body,core_ids::ENUMDEF_ORIGIN,core_ids::TYPEORIGIN_INSTANCE+1);
+    let bytes = image::encode(&s,ty,&p,p.root)?;
+    image::decode(&s,ty,&bytes)
+}
+
+fn replay() -> Option<()> uses alloc, io {
+    let p = fixture()?;
+    let c = graph_args::read(&p,0)?;
+    assert c.steps && !c.rooted && c.output.result_type == Some(1u64);
+    let mut x = observe::session(&p)?;
+    let initial = x.h.live;
+    let table = graph_rows::read(b"[{\"nodes\":[7],\"edges\":[],\"steps\":0},{\"steps\":18446744073709551615,\"nodes\":[9],\"edges\":[]}]",c)?;
+    assert table.steps.len() == 2 && table.steps[0] == 0 && table.steps[1] == u64::MAX;
+    match graph_rows::collect(&mut x,&p,0,&table,observe::ALIGNED) { Some(_) => { assert false; }, None => {}, }
+    let ys = graph_rows::collect(&mut x,&p,0,&table,observe::SEQUENCE)?;
+    assert ys.bytes.len() == 2 && ys.bytes[0] == 42 && ys.bytes[1] == 42;
+    assert x.h.live == initial;
+    let args = graph_args::arguments(&mut x.h,c,&table.graphs[0..5],Some(0u64))?;
+    let live = x.h.live;
+    let steps = x.max_steps;
+    let pair = paired::pair(&p,0,1,true)?;
+    let first = paired::compare(&mut x,&p,pair,&args,paired::start())?;
+    assert first.inputs == 1 && first.paths == 3 && first.multiple == 1 && first.max_queries == 2;
+    assert first.errors == 1 && first.rows == 2 && first.teacher_steps > 0 && first.candidate_steps > 0;
+    let extra = paired::pair(&p,0,5,true)?;
+    let second = paired::compare(&mut x,&p,extra,&args,paired::start())?;
+    assert second.paths == 5 && second.multiple == 2 && second.max_queries == 3;
+    assert second.rows == 4 && second.errors == 1;
+    for i in 2usize..5 {
+        let bad = paired::pair(&p,0,i,true)?;
+        match paired::compare(&mut x,&p,bad,&args,first) { Some(_) => { assert false; }, None => {}, }
+        assert x.alloc_mode == int_state::NEVER_FAILS && x.alloc_positions.len() == 0;
+        assert x.h.live == live && x.max_steps == steps;
+        if i != 3 {
+            let success = paired::pair(&p,0,i,false)?;
+            let one = paired::compare(&mut x,&p,success,&args,first)?;
+            assert one.paths == first.paths+1 && one.inputs == 2 && one.rows == first.rows+1;
+        }
+    }
+    match paired::pair(&p,0,0,true) { Some(_) => { assert false; }, None => {}, }
+    match paired::pair(&p,0,6,true) { Some(_) => { assert false; }, None => {}, }
+    let mut full = paired::start();
+    full.paths = 1000000;
+    match paired::compare(&mut x,&p,pair,&args,full) { Some(_) => { assert false; }, None => {}, }
+    full.paths = 0;
+    full.teacher_steps = 100000000;
+    match paired::compare(&mut x,&p,pair,&args,full) { Some(_) => { assert false; }, None => {}, }
+    x.max_steps = 0;
+    match paired::compare(&mut x,&p,pair,&args,first) { Some(_) => { assert false; }, None => {}, }
+    assert x.max_steps == 0 && x.alloc_positions.len() == 0 && x.h.live == live;
+    graph_args::release(&mut x.h,&args);
+    assert x.h.live == initial;
+    Some(())
+}
+
+#[test]
+fn retry_outcomes_are_shared_but_unused_capacity_is_unobservable() uses alloc, io {
+    assert replay() == Some(());
+}
+
+fn refused(p: &Image, left: usize, right: usize, doc: &[u8]) -> bool uses alloc, io {
+    match finite::replay(&p,left,right,&doc) { Some(_) => false, None => true, }
+}
+
+fn domains() -> Option<()> uses alloc, io {
+    let p = fixture()?;
+    let graph = b"{\"kind\":\"graph\",\"values\":[0,1],\"max_nodes\":2,\"max_edges\":1,\"steps\":[0,7],\"allocation\":\"all\"}";
+    let g = finite::replay(&p,0,1,&graph)?;
+    // 2*(1+1) one-node inputs and 4*(1+4) two-node inputs per count.
+    assert g.inputs == 48 && g.paths == 144 && g.errors == 48 && g.rows == 96;
+    assert g.multiple == 48 && g.max_queries == 2;
+    assert refused(&p,0,2,&graph) && refused(&p,0,4,&graph);
+    assert refused(&p,0,10,&graph) && refused(&p,0,11,&graph);
+    let tree = b"{\"kind\":\"tree\",\"values\":[-128,127],\"max_nodes\":3,\"steps\":[1,2],\"allocation\":\"all\"}";
+    let t = finite::replay(&p,7,8,&tree)?;
+    assert t.inputs == 28 && t.paths == 84 && t.errors == 28 && t.rows == 56;
+    assert refused(&p,7,9,&tree) && refused(&p,7,8,&graph) && refused(&p,0,1,&tree);
+    assert refused(&p,0,7,&graph) && refused(&p,0,6,&graph);
+    assert refused(&p,0,1,b"{\"kind\":\"graph\",\"max_nodes\":1,\"max_edges\":0,\"values\":[1]}");
+    assert refused(&p,7,8,b"{\"kind\":\"tree\",\"max_nodes\":1,\"steps\":[0],\"values\":[128]}");
+    let ordinary = b"{\"kind\":\"tree\",\"max_nodes\":1,\"steps\":[0],\"values\":[1]}";
+    let one = finite::replay(&p,7,9,&ordinary)?;
+    assert one.inputs == 1 && one.paths == 1 && one.errors == 0 && one.rows == 1;
+    Some(())
+}
+
+#[test]
+fn count_every_graph_and_tree_with_every_reachable_failure() uses alloc, io {
+    assert domains() == Some(());
+}
+
+// An attributed edge contributes its first feature alongside the first
+// vertex's byte. Only the candidate reserves space on an edgeless graph.
+fn attributed(src: &mut Vec<u8>, name: &[u8], mode: usize) uses alloc {
+    put(&mut src,b"(fn study::");
+    put(&mut src,&name);
+    put(&mut src,b" ((v & (Slice u8)) (src & (Slice u32)) (dst & (Slice u32)) (e & (Slice u8)))");
+    put(&mut src,b" (Vec (Array u8 2)) (uses Alloc) (mut out (Vec (Array u8 2)))");
+    put(&mut src,b" (temp k usize) (temp present bool) (temp ready bool) (temp a usize) (temp b usize)");
+    put(&mut src,b" (temp x u8) (temp y u8) (temp row (Array u8 2)) (do (call out @builtin::new ())");
+    put(&mut src,b" (let k (len src))");
+    if mode == 2 { put(&mut src,b" (let present (> k 1usize))"); }
+    else { put(&mut src,b" (let present (> k 0usize))"); }
+    if mode == 0 {
+        put(&mut src,b" (if present ((call ready @builtin::reserve ((&mut out) 1usize)) (if ready (");
+    } else {
+        put(&mut src,b" (call ready @builtin::reserve ((&mut out) 8usize)) (if ready ((if present (");
+    }
+    put(&mut src,b"(check a 0usize v) (let x (load (v [a]))) (check b 0usize e) (let y (load (e [b])))");
+    if mode == 3 { put(&mut src,b" (let row (array x 0u8))"); }
+    else { put(&mut src,b" (let row (array x y))"); }
+    put(&mut src,b" (call _ @builtin::push ((&mut out) row))) ())) ()) (return (move out))))");
+}
+
+fn vectors() -> Option<()> uses alloc, io {
+    let mut src: Vec<u8> = vec_new();
+    put(&mut src,b"(bare)(package study)");
+    attributed(&mut src,b"exact",0);
+    attributed(&mut src,b"preview",1);
+    attributed(&mut src,b"long_only",2);
+    attributed(&mut src,b"zero",3);
+    put(&mut src,b"(fn @builtin::new () (Vec (Array u8 2)) pub (op Heap VecNew))");
+    put(&mut src,b"(fn @builtin::push ((v &mut (Vec (Array u8 2))) (x (Array u8 2))) () pub (op Heap VecPush))");
+    put(&mut src,b"(fn @builtin::reserve ((v &mut (Vec (Array u8 2))) (n usize)) bool pub (uses Alloc) (op Heap VecTryReserve))");
+    let mut a = val_asm::parse(&src)?;
+    if !val_asm::assemble(&mut a) { return None; }
+    let s = image::schema()?;
+    let ty = wire::named(&s,b"Program")?;
+    let p = image::decode(&s,ty,&a.out)?;
+    let domain = b"{\"kind\":\"graph\",\"max_nodes\":2,\"max_edges\":2,\"values\":[0,1],\"allocation\":\"all\"}";
+    let g = finite::replay(&p,0,1,&domain)?;
+    assert g.inputs == 306 && g.paths == 612 && g.rows == 300 && g.max_queries == 1;
+    assert g.multiple == 0 && g.errors == 0;
+    assert refused(&p,0,2,&domain) && refused(&p,0,3,&domain);
+    let zeros = b"{\"kind\":\"graph\",\"max_nodes\":2,\"max_edges\":2,\"values\":[0]}";
+    let same = finite::replay(&p,0,3,&zeros)?;
+    assert same.inputs == 24 && same.paths == 24 && same.rows == 22;
+    Some(())
+}
+
+#[test]
+fn empty_edges_and_array_rows_with_asymmetric_allocations() uses alloc, io {
+    assert vectors() == Some(());
+}

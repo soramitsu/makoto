@@ -46,6 +46,7 @@ use core_ids::OPERAND_COPY;
 use core_ids::OPERAND_MOVE;
 use core_ids::PARAMMODE_REF;
 use core_ids::PARAMMODE_REFMUT;
+use core_ids::PARAMMODE_VALUE;
 use core_ids::PATTERNBIND_BINDS;
 use core_ids::PATTERNBIND_VARIANT;
 use core_ids::PATTERN_BIND;
@@ -161,6 +162,8 @@ const BYTE_SCAN: u64 = 13;
 const RANGE: u64 = 14;
 // Both versions of a loop inside the other branch of a cursor test.
 const GUARDED: u64 = 15;
+// Go back to a copy route: its kind, output and source.
+const ROUTE: u64 = 16;
 
 pub fn later(u: &mut Unit, op: u64, a: u64, b: u64, c: u64) uses alloc {
     push(&mut u.cur.todo,op);
@@ -592,6 +595,7 @@ fn returned(p: &Image, u: &mut Unit, s: u64) -> Option<()> uses alloc {
 // The groups of a loop come first, then the loop itself. Each action below
 // goes on with the next one, because some groups emit whole blocks.
 fn loop_groups(p: &Image, u: &mut Unit, s: u64) -> Option<()> uses alloc {
+    if u.cur.route != cg_route::NONE { later(&mut u,LOOP_SCAN,s,0,0); return Some(()); }
     cg_group::sum(&p,&mut u,s)?;
     let restores = cg_group::count(&p,&mut u,s)?;
     later(&mut u,LOOP_COMPARE,s,0,0);
@@ -618,6 +622,8 @@ fn loop_compare(p: &Image, u: &mut Unit, s: u64) -> Option<()> uses alloc {
 }
 
 fn loop_scan(p: &Image, u: &mut Unit, s: u64) uses alloc {
+    // A bulk reader would miss the pending bytes.
+    if u.cur.route == cg_route::LOAN { later(&mut u,LOOP_BODY,s,cg_range::NO_SCAN,0); return; }
     let c = cg_range::scan(&p,&mut u,s);
     later(&mut u,LOOP_BODY,s,c.kind,0);
     if c.kind != cg_range::FIRST_HIT { return; }
@@ -742,9 +748,70 @@ fn is_special(p: &Image, u: &mut Unit, s: u64) -> bool uses alloc {
     c.kind != cg_range::NO_SCAN
 }
 
+fn set_route(u: &mut Unit, kind: u64, dst: u64, src: u64) {
+    u.cur.route = kind;
+    u.cur.route_dst = dst;
+    u.cur.route_src = src;
+}
+// Leave the current route, and go back to it after the jobs that follow.
+fn suspend_route(u: &mut Unit) uses alloc {
+    let a = u.cur.route;
+    let b = u.cur.route_dst;
+    let c = u.cur.route_src;
+    later(&mut u,ROUTE,a,b,c);
+    u.cur.route = cg_route::NONE;
+}
+
+fn routed_call(p: &Image, u: &mut Unit, s: u64, pass: &cg_route::Route, own: bool) -> Option<()> uses alloc {
+    u.cur.pass = pass.kind;
+    u.cur.pass_dst = pass.dst;
+    u.cur.pass_src = pass.src;
+    u.cur.pass_own = own;
+    cg_call::call(&p,&mut u,cg_core::call_dst(&p,s),cg_core::callee(&p,s),cg_core::args(&p,s),cg_core::site(&p,s))
+}
+
+// Keep a pending copy visible to this statement. The tracked output is a
+// byte slice, and length and bounds checks only read its descriptor. True
+// means that the statement needs nothing more.
+fn observe(p: &Image, u: &mut Unit, s: u64, k: u64) -> Option<bool> uses alloc {
+    let dst = u.cur.route_dst;
+    let at = if cg_core::is_let(&p,s,RVALUE_LOAD) { cg_core::rv(&p,s) }
+        else { if k == STMTKIND_ASSIGN { get(&p,cg_core::part(&p,s),STMTASSIGN_PLACE) } else { 0 } };
+    if at != 0 && cg_core::place_local(&p,at) == dst {
+        if !cg_core::is_indexed(&p,at) { cg_route::drain(&mut u); return Some(false); }
+        let v = place(&p,&mut u,at)?;
+        let test = f1(&mut u.t,b"mk_observe_byte(pending, &(#));",v.text);
+        line(&mut u,test);
+        return Some(false);
+    }
+    if k != STMTKIND_WHILE { return Some(false); }
+    let plan = cg_plan::analyze(&p,&mut u,s);
+    let shift = cg_plan::shift_pending(&mut u,&plan,dst);
+    if shift != 0 { line(&mut u,shift); }
+    // Any other loop body can read the pending bytes or fault. Its ordinary
+    // accesses are observed one by one.
+    else if u.cur.route_src == 0 { later(&mut u,LOOP,s,1,0); return Some(true); }
+    else {
+        cg_route::drain(&mut u);
+        if cg_plan::is_byte_copy(&plan) && cg_plan::output(&plan) == dst && cg_plan::input(&plan)+1 == u.cur.route_src {
+            let hold = cg_plan::hold_copy(&mut u,&plan);
+            line(&mut u,hold);
+        }
+    }
+    // A successful hold or shift moves the loop to its limit. A miss has
+    // drained the write before the original traversal.
+    suspend_route(&mut u);
+    later(&mut u,STATEMENT,s,0,0);
+    Some(true)
+}
+
 fn statement(p: &Image, u: &mut Unit, s: u64) -> Option<()> uses alloc {
     u.span = cg_core::span(&p,s);
     let k = cg_core::kind(&p,s);
+    if u.cur.route == cg_route::LOAN {
+        let whole = observe(&p,&mut u,s,k)?;
+        if whole { return Some(()); }
+    }
     if k == STMTKIND_GHOST { return Some(()); }
     if k == STMTKIND_LET { return initialize(&p,&mut u,s); }
     if k == STMTKIND_UNREACHABLE {
@@ -768,7 +835,8 @@ fn statement(p: &Image, u: &mut Unit, s: u64) -> Option<()> uses alloc {
     }
     if k == STMTKIND_BOUNDSCHECK { return bounds(&p,&mut u,s); }
     if k == STMTKIND_CALL {
-        return cg_call::call(&p,&mut u,cg_core::call_dst(&p,s),cg_core::callee(&p,s),cg_core::args(&p,s),cg_core::site(&p,s));
+        let pass = cg_route::choose(&p,&mut u,s);
+        return routed_call(&p,&mut u,s,&pass,false);
     }
     if k == STMTKIND_IF {
         let c = operand_text(&p,&mut u,get(&p,r,STMTIF_COND))?;
@@ -907,6 +975,10 @@ fn block(p: &Image, u: &mut Unit, list: u64, i: usize) -> Option<()> uses alloc 
         let done = cg_mask::emit(&p,&mut u,s)?;
         if done { if next < n { later(&mut u,BLOCK,list,next as u64,0); } return Some(()); }
     }
+    if u.cur.route == 0 && u.routes.len() != 0 && cg_memo::count(&u.reuse,u.cur.index) == 0 {
+        let group = cg_route::group(&p,&u,list,i);
+        if group.len() != 0 { return pair(&p,&mut u,list,i,&group); }
+    }
     if next < n && !u.profile_02 && u.cur.route == 0 {
         let fused = fuse_output(&p,&mut u,s,item(&p,list,next))?;
         if fused {
@@ -915,12 +987,80 @@ fn block(p: &Image, u: &mut Unit, list: u64, i: usize) -> Option<()> uses alloc 
         }
         let mark = u.cur.todo.len();
         if next+1 < n { later(&mut u,BLOCK,list,(next as u64)+1,0); }
+        let summed = fuse_checksum(&p,&mut u,s,item(&p,list,next))?;
+        if summed { return Some(()); }
         let paired = fuse_sha(&p,&mut u,s,item(&p,list,next))?;
         if paired { return Some(()); }
         cg_text::cut(&mut u.cur.todo,mark);
     }
+    // A checksum normally consumes the pending suffix. An empty range, or a
+    // checksum of another input, can leave it. Drain those cases before the
+    // rest of this block runs without barriers.
+    if next < n && u.cur.route == cg_route::LOAN && u.cur.route_src == 0 && cg_core::is_call(&p,s) && u.sums[4*cg_core::callee(&p,s) as usize] == 1 {
+        statement(&p,&mut u,s)?;
+        cg_route::drain(&mut u);
+        suspend_route(&mut u);
+        later(&mut u,BLOCK,list,next as u64,0);
+        return Some(());
+    }
     if next < n { later(&mut u,BLOCK,list,next as u64,0); }
     statement(&p,&mut u,s)
+}
+
+// Emit the calls from a copy to its checksum around one pending write.
+fn pair(p: &Image, u: &mut Unit, list: u64, from: usize, group: &[u64]) -> Option<()> uses alloc {
+    begin_text(&mut u,b"");
+    text(&mut u,b"mk_pending_copy pair = {0};");
+    let count = group.len()/2;
+    for i in 0usize..count {
+        let pass = cg_route::Route { kind: cg_route::LOAN, dst: group[2*i], src: group[2*i+1] };
+        routed_call(&p,&mut u,item(&p,list,from+i),&pass,true)?;
+    }
+    text(&mut u,b"mk_commit_copy(&pair);");
+    end(&mut u);
+    if from+count < len(&p,list) { later(&mut u,BLOCK,list,(from+count) as u64,0); }
+    Some(())
+}
+
+// An argument that has the same value when the loop ends: a constant or a
+// parameter passed by value. Returns its operand, or 0.
+fn steady(p: &Image, u: &Unit, arg: u64) -> u64 {
+    if tag(&p,arg) != ARG_VALUE { return 0; }
+    let o = payload(&p,arg);
+    if cg_core::is_const(&p,o) || (cg_core::is_copy(&p,o) && cg_core::mode_of(&p,u.cur.f,payload(&p,o)) == PARAMMODE_VALUE) { o } else { 0 }
+}
+
+// Copy bytes and sum them in one pass when the checksum reads the source of
+// the copy in front of it.
+fn fuse_checksum(p: &Image, u: &mut Unit, traversal: u64, call: u64) -> Option<bool> uses alloc {
+    if cg_core::kind(&p,traversal) != STMTKIND_WHILE || !cg_core::is_call(&p,call) || cg_core::call_dst(&p,call) == 0 { return Some(false); }
+    let row = 4*cg_core::callee(&p,call) as usize;
+    if u.sums[row] == 0 { return Some(false); }
+    let args = cg_core::args(&p,call);
+    let data = item(&p,args,u.sums[row+1] as usize);
+    let from = steady(&p,&u,item(&p,args,u.sums[row+2] as usize));
+    let to = steady(&p,&u,item(&p,args,u.sums[row+3] as usize));
+    if tag(&p,data) != ARG_SHARED || from == 0 || to == 0 || !cg_core::is_whole(&p,payload(&p,data)) { return Some(false); }
+    let plan = cg_plan::analyze(&p,&mut u,traversal);
+    if !plan.ok { return Some(false); }
+    let start = operand_text(&p,&mut u,from)?;
+    let stop = operand_text(&p,&mut u,to)?;
+    let mut target = cg_core::call_dst(&p,call)-1;
+    if u.cur.targets[target as usize] != 0 { target = u.cur.targets[target as usize]-1; }
+    let guard = cg_plan::checksum_copy(&mut u,&plan,cg_core::place_local(&p,payload(&p,data)),start,stop,target);
+    if guard == 0 { return Some(false); }
+    let head = f1(&mut u.t,b"if (#)",guard);
+    begin(&mut u,head);
+    let moved = cg_plan::advance(&mut u,&plan);
+    line(&mut u,moved);
+    later(&mut u,END,0,0,0);
+    later(&mut u,STATEMENT,call,0,0);
+    later(&mut u,STATEMENT,traversal,0,0);
+    later(&mut u,ELSE,0,0,0);
+    later(&mut u,END,0,0,0);
+    // The head still sets its final condition and an optional length.
+    later(&mut u,BLOCK,cg_core::head(&p,traversal),0,0);
+    Some(true)
 }
 
 // Emit the statements of a function body.
@@ -932,14 +1072,15 @@ pub fn body(p: &Image, u: &mut Unit, list: u64) -> Option<()> uses alloc {
         let op = u.cur.todo[at];
         let a = u.cur.todo[at+1];
         let b = u.cur.todo[at+2];
+        let c = u.cur.todo[at+3];
         cg_text::cut(&mut u.cur.todo,at);
         if op == BLOCK { block(&p,&mut u,a,b as usize)?; }
         else if op == STATEMENT { statement(&p,&mut u,a)?; }
         else if op == END { end(&mut u); }
         else if op == ELSE { begin_text(&mut u,b"else"); }
         else if op == CONDITION {
-            let c = operand_text(&p,&mut u,a)?;
-            let s = f1(&mut u.t,b"if (!(#)) break;",c);
+            let test = operand_text(&p,&mut u,a)?;
+            let s = f1(&mut u.t,b"if (!(#)) break;",test);
             line(&mut u,s);
         }
         else if op == CLOSE { close(&mut u); }
@@ -949,9 +1090,10 @@ pub fn body(p: &Image, u: &mut Unit, list: u64) -> Option<()> uses alloc {
         else if op == LOOP_COMPARE { loop_compare(&p,&mut u,a)?; }
         else if op == COMPARE_REST { cg_group::compare_rest(&p,&mut u,a)?; }
         else if op == LOOP_SCAN { loop_scan(&p,&mut u,a); }
-        else if op == SCAN_REST { let c = cg_range::scan(&p,&mut u,a); cg_group::first_hit_rest(&mut u,&c); }
+        else if op == SCAN_REST { let hit = cg_range::scan(&p,&mut u,a); cg_group::first_hit_rest(&mut u,&hit); }
         else if op == LOOP_BODY { plain_loop(&p,&mut u,a,b); }
         else if op == BYTE_SCAN { byte_scan(&p,&mut u,a); }
+        else if op == ROUTE { set_route(&mut u,a,b,c); }
         else { assert op == RANGE; u.cur.range_from = a as usize; u.cur.range_to = b as usize; }
     }
     Some(())

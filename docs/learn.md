@@ -2064,6 +2064,21 @@ Generated code uses separate workspaces for graphs with up to 64 and
 4,096 vertices. It computes the final update only at the requested root.
 The same graph limits and fallback rules apply as in the table.
 
+The [Makoto scalar fitter](../toolchain/learn/structured/scalar.mkt)
+also takes [packed graphs](../toolchain/learn/hidden_graph/data.mkt).
+Use `fit` for byte labels in the graph headers. The
+[two-hop check](../toolchain/learn/structured/scalar_checks.mkt) trains
+on chains carrying 0, 36 and 255. The first exact model passes the
+unseen value 78 through both edges.
+
+For signed or wider outputs, pass one `i64` label per graph in input
+order to `fit_bounded`. Leave the header label at zero. Use the same
+[`Bounds`](../toolchain/learn/structured/affine.mkt) with `predict_bounded`.
+The lower bound must be at least `i32::MIN` and the upper bound at most
+`u32::MAX`. Only the readout uses these bounds. For example, the signed
+fit learns `4 + 2*a - b + 3*c` from 16 graphs. Root readings of 10,
+202 and 3 give −169 with signed 16-bit bounds.
+
 ### Multiple node and edge channels
 
 For node feature vectors of width 1–8 and edge vectors of width 0–8,
@@ -2103,6 +2118,12 @@ The bounded search uses up to 128 graphs sampled across the answer range
 to fit projections and hidden layers. It refits the last update on all
 rows and checks all final predictions. The bounded search can miss valid models.
 See `model.node_weights`, `model.edge_weights` and `model.layers`.
+
+In the [Makoto example](../toolchain/learn/structured/attribute_checks.mkt),
+the sender projects `[4, 1]` to 6 and the edge projects `[3, 8]` to −2.
+The root receives 4 and adds its own 2. Run
+`sh toolchain/learn/hidden-check.sh target/toolchain/makoto-seed` for
+the scalar and attributed checks.
 
 For two-hop models returning only the final incoming update, native
 selection also times a version that gathers the required neighborhoods
@@ -2154,7 +2175,7 @@ model with three or more hops and wide sums, allow 80 KiB for the full
 graph buffers alone (four byte arrays and four `u32` arrays of length
 4,096). The small-stack tree benchmark measures a separate code path.
 
-The [fitter](../crates/makoto-learn/src/hidden_graph/search.rs) tries
+The [Makoto fitter](../toolchain/learn/hidden_graph/search.mkt) tries
 propagation, residual updates and a channel that stores another channel's
 previous value. It refines projections and layer coefficients using the
 observed outputs. Weights range from −2 to 2, biases from −255 to 255.
@@ -2162,6 +2183,17 @@ The search uses up to 128 graphs for the hidden layers, refits the
 readout on every observation and checks the error budget on every row.
 It can miss valid models. Inspect `model.hidden_width`, `model.layers`,
 `model.readout` and the width and hop count on each GNN trial.
+
+The [fit checks](../toolchain/learn/hidden_graph/fit_checks.mkt) compare
+the learned coefficients as well as the predictions on unseen graphs.
+In the one-hop example, the sender's two features are `(0, 0)`,
+`(7, 0)`, `(11, 3)` and `(1, 9)`. The root labels are 0, 7, 8 and 0.
+The fitted model returns 33 at a root whose sender has features `(42, 9)`.
+The [input checks](../toolchain/learn/hidden_graph/refusals.mkt) exercise
+the same malformed graph in training and prediction. Run
+`sh toolchain/learn/hidden-check.sh target/toolchain/makoto-seed` to
+include both suites. To compile a fitted network into a standalone
+function, see [Generate a graph predictor](#generate-a-graph-predictor).
 
 In the [supply example](../examples/learn-hidden/README.md) two hidden
 channels keep supply and demand separate until the last step.
@@ -2323,6 +2355,27 @@ Use `forest::predict_root` for the last node alone.
 The [worked examples](../toolchain/learn/hidden_fold/study.mkt)
 cover one and two child positions and a signed payload.
 
+To generate a standalone predictor for one tree, pass the network to
+[`node_rows::write`](../toolchain/learn/writers/node_rows.mkt). A network
+from `train::fit_multi` emits one row per node. A model from
+[`tree::fit`](../toolchain/learn/length/tree.mkt) chooses zero to four
+copies using the original signed payload. A silent node still computes
+the hidden state used by its parent. Copies of each row stay together.
+
+Each input record contains the payload words followed by one or two
+child indices. Encode a signed payload with `as% u64` and an absent
+child with `u64::MAX`. The generated function accepts one nonempty
+tree in postorder. It checks the links and the payload range
+(`i32::MIN` through `u32::MAX`) even when the model always emits zero
+rows. A unary chain uses constant working space. Binary trees reuse
+stack slots as soon as a parent consumes its children.
+
+Set `array` for fixed-width rows or clear it for flat bytes. With
+`fallible` set, malformed input or failed allocation returns
+`Err(AllocError)`. Otherwise the function returns an empty vector on
+failure. Set `optimize` to skip hidden channels that cannot affect a
+readout through either child matrix.
+
 Root prediction validates every row, including disconnected subtrees.
 It returns `None` on an empty forest, a malformed model or an invalid
 row. During validation it measures the largest distance between a parent
@@ -2411,6 +2464,37 @@ Both modules provide `predict_rows` for a separate byte vector per
 emission and `predict` for contiguous bytes in the same order.
 The [study](../toolchain/learn/length/study.mkt) shows the packed inputs
 and training calls.
+
+In the [filter example](../toolchain/learn/writers/vertex_cases.mkt), each
+graph has a single edge from the first vertex to the second. The
+[label reader](../toolchain/learn/writers/labels.mkt) extracts the rows
+and their counts from the interpreter's vectors.
+
+| Vertex readings | Teacher bytes |
+| --- | --- |
+| 1, 4 | `[]` |
+| 3, 5 | `[3]` |
+| 8, 6 | `[0, 8]` |
+
+The fitted threshold is 5. On the unseen pair `(2, 12)`, the first
+vertex sends 2 but emits no row. The second emits `[2]`. The writer
+checks this result against the fitted network and both generated functions.
+
+For a checked Core image, [`row_layout::teacher`](../toolchain/learn/writers/row_layout.mkt)
+reads the return type by function index. A rooted graph returning
+`[u8; 3]` has three channels. An unrooted graph with that return type
+has one channel and room for three vertices. Pass the resolved layout
+and the live interpreter value to `row_layout::fixed` or `row_layout::rows`.
+Nonzero padding and malformed rows leave earlier labels intact.
+The [Core fixtures](../toolchain/learn/writers/layout_check.mkt)
+exercise the same declarations in both roles.
+
+For a graph, start [`observe::session`](../toolchain/learn/writers/observe.mkt)
+once per checked image. Supply `observe::graph` with the validated
+arguments as interpreter tag and data pairs on that session's heap.
+The first vertex column determines the active row count. The adapter
+checks the teacher call before appending labels. Keep each successful
+count alongside the bytes so later comparisons preserve input boundaries.
 
 Run `sh toolchain/learn/hidden-check.sh target/toolchain/makoto-seed`
 to exercise the graph and tree length tests with the other hidden-state
@@ -2944,12 +3028,51 @@ hidden channels used by either decoder head, including dependencies
 through both children. A chain needs only its previous state. Binary
 trees reuse stack slots as subtrees are consumed.
 
-For graph decoders that depend only on position, `direct::graph`
-can skip message passing. It still checks column lengths, size limits
-and both endpoints of every edge. Supply a teacher name to pass
-malformed inputs back to the original function. An empty name selects
-the optimized candidate's independent failure path. An all-input
-equivalence check still needs a separate reference with the encoder.
+For a graph, `direct::graph` takes the fitted stream model and generates
+a function of the raw columns. It sums the final hidden states into the
+context bytes. If the last layer simply adds incoming messages,
+`optimize = true` can sum them directly across all edges. A decoder
+that depends only on position can skip message passing altogether.
+Both paths check column lengths, size limits and both endpoints of
+every edge before predicting any rows.
+
+Supply a teacher name to pass malformed inputs back to the original
+function. For all-input comparisons, use an empty name so each function
+handles failure independently. Generate the reference with
+`optimize = false` to retain the full graph traversal. Executing the
+two functions on examples does not establish package equivalence.
+
+### Generate a graph predictor
+
+Use [`graph_writer::scalar`](../toolchain/learn/writers/graph_writer.mkt)
+for one byte at a selected root. The generated arguments are the vertex
+columns, source and destination indices, edge columns and a `u32` root.
+Supply the fallback function name and set `gather = false` for ordinary
+propagation. For a two-layer model whose second layer reads only incoming
+messages and bias, `gather = true` also emits a direct scan for graphs
+with at most 16 edges. Larger inputs still use the ordinary path.
+
+Use `graph_writer::multi` for a shared graph with several readouts.
+Pass a record type and the field names in readout order. With capacity
+`None`, the result contains a byte per field at the root. With
+`Some(n)`, omit the root argument. Each field then holds an array of
+`n` bytes in vertex order with zero padding. The
+[record examples](../toolchain/learn/writers/graph_records.mkt) also
+show how to request a plain array for a root or a single vertex column.
+
+For a vector result, pass a multi-output network or a single fitted
+`graph::WORDS` model to [`vertices::write`](../toolchain/learn/writers/vertices.mkt).
+The network emits one row per vertex. The fitted length model selects
+zero to four adjacent copies of each row. Set `array = false` for flat
+bytes in vertex, copy and channel order, or `array = true` for
+`Vec<[u8; K]>`. Set `fallible = true` for a result carrying `AllocError`.
+
+Supply a teacher name to forward malformed inputs. For independent
+comparison, leave the name empty on both sides and set `optimize = false`
+on the reference. The optimized function uses small buffers through 64
+vertices. It accumulates directly into byte columns when the final
+layer sums incoming messages and the readout returns them unchanged.
+Other layers keep full sums until the signed update.
 
 Run `sh toolchain/learn/writers/check.sh target/toolchain/makoto-seed`
 to compile and replay the generated functions. To inspect the samples,
@@ -2962,17 +3085,80 @@ sh toolchain/learn/hidden-build.sh target/toolchain/makoto-seed writers "$out/wr
 "$out/write" --source > "$out/rules.mkt"
 "$out/write" --loops > "$out/loops.mkt"
 "$out/write" --counts > "$out/counts.mkt"
+"$out/write" --graphs > "$out/graphs.mkt"
+"$out/write" --vertices > "$out/vertices.mkt"
+cat toolchain/learn/writers/vertex_replay.mkt >> "$out/vertices.mkt"
+"$out/write" --postorder > "$out/postorder.mkt"
+cat toolchain/learn/writers/tree_replay.mkt >> "$out/postorder.mkt"
 "$out/write" --arrays > "$out/arrays.mkt"
 ```
 
-The seed executes the flat byte form, including the fallible cases.
+The seed executes the flat byte form, including the fallible cases,
+and graph records with scalar or fixed-size array fields.
 The syntax parser checks fixed-width rows from one through eight
 channels and recursive `Option<Box<Branch>>` fields. The seed cannot
 yet execute these recursive records or `Vec<[u8; K]>` returns.
 
 These checks exercise the Makoto writers directly. A package using
-`--prove-equivalent` still goes through Kamotsu's sequence emitter and
-requires the separate equivalence replay.
+`--prove-equivalent` still goes through Kamotsu's graph, tree or
+sequence emitter and requires the separate equivalence replay.
+
+### Read training inputs and replay checked Core
+
+The [writer check](../toolchain/learn/writers/check.sh) also runs a
+separate interpreter suite. Its fixtures assemble Core programs directly.
+This lets the interpreter exercise boxed trees and vectors of byte arrays
+even when the seed cannot compile those types in a standalone example.
+
+Start an [observation session](../toolchain/learn/writers/observe.mkt)
+with the checked image. Use the same image throughout the batch.
+
+* For graph records, arrays and vectors, call
+  [`graph_args::read`](../toolchain/learn/writers/graph_args.mkt)
+  with the teacher's function index. Pass its column layout and the
+  `--inputs` bytes to [`graph_rows::read`](../toolchain/learn/writers/graph_rows.mkt).
+  `graph_rows::collect` returns the active labels and row count per graph.
+  Parallel edges retain their original feature rows.
+* For a borrowed recursive record, use
+  [`tree_input::collect`](../toolchain/learn/writers/tree_input.mkt).
+  It packs children before their parents. A fixed result labels every
+  subtree. A vector result labels the whole tree in one call.
+* Use `observe::ALIGNED` for one vector row per node, `observe::LEARNED`
+  for up to four per node, or `observe::SEQUENCE` for independent lengths.
+  A trailing `usize` step count requires sequence mode. A malformed
+  observation rejects the entire batch.
+
+For two vector functions in one checked image,
+[`finite::replay`](../toolchain/learn/writers/finite.mkt) takes the teacher
+and candidate indices and the [finite domain](#prove-equivalence-to-a-teacher)
+as JSON bytes. It returns counts only after both functions agree on every
+case. `None` includes an invalid domain, a mismatch or an incomplete check.
+The [allocation fixtures](../toolchain/learn/writers/allocation_tests.mkt)
+exercise retries, asymmetric reservations, failed contracts and differences
+between empty results and allocation errors. Package identity checks and
+publication still require the Kamotsu command.
+
+To compare functions in an existing canonical Core file, build
+[`learn-replay`](../toolchain/learn/writers/compare.mkt) from the seed.
+Use the fully qualified names in that file. The example assumes
+`program.core.json` contains `model::teacher` and `model::candidate`.
+
+```sh
+out=$(mktemp -d)
+sh toolchain/learn/writers/check.sh --build-replay target/toolchain/makoto-seed "$out/learn-replay"
+printf '%s\n' '{"kind":"graph","max_nodes":2,"max_edges":1,"values":[0,1],"allocation":"all"}' > "$out/domain.json"
+"$out/learn-replay" program.core.json model::teacher model::candidate "$out/domain.json" > "$out/report.json"
+"$out/learn-replay" program.core.json model::teacher model::candidate "$out/domain.json" "$out/report.json"
+```
+
+The [comparison](../toolchain/learn/writers/comparison.mkt) validates the
+program without requiring a main function. It records the vector model
+digest of each executable closure, the normalized domain and the counts
+from both executions. The last command recomputes the comparison and
+requires the exact saved bytes, including the final newline. It succeeds
+silently. A refusal exits with status 1 and leaves standard output empty.
+The conclusion covers the declared finite domain in that Core file.
+It does not establish which source package produced the file.
 
 ## Learn a stop rule for unseen states
 
@@ -5486,6 +5672,18 @@ corrections and chooses a bias that centers the remaining error range.
 It collapses identical branches and removes zero corrections.
 The emitter checks every partial sum in signed 64-bit arithmetic and
 applies the output bounds once, after the last correction.
+
+The [general learner tests](../toolchain/learn/general/study.mkt)
+check the tree depths, signed corrections and predictions on unseen
+inputs. A separate [snapshot test](../toolchain/learn/general/boosted.mkt)
+checks that a longer search preserves the earlier models. To run the
+tree and ensemble tests without building a package, use
+
+```sh
+work=$(mktemp -d)
+sh toolchain/learn/general/build.sh target/toolchain/makoto-seed "$work/tests" study-tests
+"$work/tests"
+```
 
 `model.bias` and `model.trees` describe the selected ensemble in addition
 order. The selected trial reports `capacity` (tree limit) and

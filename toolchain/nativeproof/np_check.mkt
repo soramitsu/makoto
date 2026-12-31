@@ -1,0 +1,108 @@
+// Replay the evidence of one obligation. The goal comes from the program and
+// never from the evidence. Everything that is not understood is refused.
+use np_base::Bindings;
+use np_base::goal_of;
+use np_base::id_of;
+use np_cert::Certificate;
+use np_cert::equal_bytes;
+use np_compute::Rules;
+use np_goal::Goal;
+use np_goal::add_binder;
+use np_goal::copy_goal;
+use np_goal::new_goal;
+use np_goal::single_scope;
+use np_kernel::ACCEPTED;
+use np_kernel::INCONCLUSIVE;
+use np_kernel::REJECTED;
+use np_rows::Branches;
+use np_rows::branch_count;
+use np_rows::no_branches;
+use np_rows::refuse;
+use np_rows::refuse_with;
+use ob_items::OB;
+use ob_items::OB_BINDERS;
+use ob_items::OB_CLAIM;
+use ob_items::OB_FACTS;
+use ob_items::Obligations;
+use ob_term::Terms;
+use ob_term::cat;
+use ob_term::push;
+use ob_world::World;
+
+// The goal of obligation `k` as the generator made it.
+pub fn goal_at(w: &World, o: &Obligations, k: usize) -> Goal uses alloc {
+    let at = OB*k;
+    let bs = ob_goals::oldest_first(&w,o.list[at+OB_BINDERS]);
+    let hs = ob_goals::oldest_first(&w,o.list[at+OB_FACTS]);
+    let mut g = new_goal(o.list[at+OB_CLAIM]);
+    for i in 0usize..bs.len() { let c = bs[i] as usize; add_binder(&mut g,w.heap[c+1],w.heap[c+2],np_goal::PLAIN); }
+    for i in 0usize..hs.len() { push(&mut g.hyps,w.heap[(hs[i] as usize)+1]); }
+    g
+}
+
+fn because(why: &mut Vec<u8>, message: &[u8], verdict: u64) -> u64 uses alloc { cat(&mut why,&message); verdict }
+
+// Check the weights of every branch.
+fn weigh(b: &Branches, c: &Certificate, why: &mut Vec<u8>) -> u64 uses alloc {
+    let n = branch_count(&b);
+    if n == 0 || n != c.ends.len() { return because(&mut why,b"native evidence has the wrong number of branches",REJECTED); }
+    let mut from = 0usize;
+    for i in 0usize..n {
+        let to = c.ends[i] as usize;
+        let v = np_kernel::check(&b,i,&c.weights[from..to]);
+        if v == INCONCLUSIVE { return because(&mut why,b"native arithmetic certificate exceeds 65536 matrix cells",v); }
+        if v != ACCEPTED { return because(&mut why,b"Makoto rejected the arithmetic witness",REJECTED); }
+        from = to;
+    }
+    ACCEPTED
+}
+
+fn profile_of(rules: u64) -> Vec<u8> uses alloc {
+    let mut p: Vec<u8> = vec_new();
+    if rules == 1 { cat(&mut p,b"makoto-linear/3"); } else { cat(&mut p,b"makoto-linear/4"); }
+    p
+}
+
+// The branches of every part of a composite translation.
+fn parts(r: &Rules, g: &mut Goal, c: &Certificate, out: &mut Branches, t: &mut Terms) -> bool uses alloc {
+    let mut all = ob_induction::new_goals();
+    if !np_parts::goals(&r,c.translation,&mut g,&mut all,&mut t) { return refuse_with(&mut out,g.why); }
+    if all.starts.len() != c.components.len() { return refuse(&mut out,b"native component count does not match the regenerated goal",&mut t); }
+    for i in 0usize..all.starts.len() {
+        let mut p = ob_induction::goal_at(&all,i);
+        if !np_translate::matrices(&r,c.components[i],&mut p,&mut out,&mut t) { return false; }
+        if branch_count(&out) > c.ends.len() { return refuse(&mut out,b"native component is missing its witnesses",&mut t); }
+    }
+    true
+}
+
+// The verdict of the arithmetic checker, with the reason of a refusal in
+// `why`. ACCEPTED is given in one place only.
+pub fn check(w: &mut World, r: &Rules, o: &Obligations, b: &Bindings, i: usize, bytes: &[u8], why: &mut Vec<u8>) -> u64 uses alloc {
+    if bytes.len() > np_cert::MAX_BYTES { return because(&mut why,b"native proof exceeds the evidence byte limit",REJECTED); }
+    let mut c = np_cert::blank();
+    if !np_cert::decode(&bytes,&mut c) { return because(&mut why,b"invalid native evidence",REJECTED); }
+    let profile = profile_of(w.rules);
+    let id = id_of(&b,i);
+    let digest = goal_of(&b,i);
+    if !equal_bytes(&c.profile,&profile) || !equal_bytes(&c.base,&b.base) || !equal_bytes(&c.id,&id) || !equal_bytes(&c.goal,&digest) {
+        return because(&mut why,b"native evidence does not match the regenerated profile, base or obligation",REJECTED);
+    }
+    let again = np_cert::encode(&c);
+    if !equal_bytes(&again,&bytes) { return because(&mut why,b"noncanonical native evidence",REJECTED); }
+    if c.prepared && w.rules != 2 { return because(&mut why,b"native goal preparation outside makoto-linear/4",REJECTED); }
+    if c.prepared { return because(&mut why,b"this checker has no rules for the preparation of version 4 goals",REJECTED); }
+    let mut g = goal_at(&w,&o,i);
+    if !single_scope(&mut g,&mut w.t) { let m = ob_world::name_text(&w,g.why); return because(&mut why,&m,REJECTED); }
+    if c.translation != np_cert::PRUNED && c.cuts.len() > 0 { return because(&mut why,b"unexpected native prefix selections",REJECTED); }
+    if c.translation != np_cert::TREE && c.steps.len() > 0 { return because(&mut why,b"unexpected native proof tree",REJECTED); }
+    let composite = np_parts::is_composite(c.translation);
+    if !composite && c.components.len() > 0 { return because(&mut why,b"unexpected native component selections",REJECTED); }
+    let mut out = no_branches();
+    let mut ok = false;
+    if composite { ok = parts(&r,&mut g,&c,&mut out,&mut w.t); }
+    else if c.translation == np_cert::TREE { ok = np_tree::replay(&r,&mut g,&c.steps,c.ends.len(),&mut out,&mut w.t); }
+    else { ok = np_translate::matrices(&r,c.translation,&mut g,&mut out,&mut w.t); }
+    if !ok { let m = ob_world::name_text(&w,out.why); return because(&mut why,&m,REJECTED); }
+    weigh(&out,&c,&mut why)
+}

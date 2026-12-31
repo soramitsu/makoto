@@ -221,9 +221,12 @@ use int_state::RUNNING;
 use int_state::AT_SITE;
 
 // How a run segment of a task ended.
-const ABORTED: u64 = 0;
-const RETURNS: u64 = 1;
+pub const ABORTED: u64 = 0;
+pub const RETURNS: u64 = 1;
 const LEAVES: u64 = 2;
+// Only for a watched frame: before a statement, and after a callee.
+pub const PAUSED: u64 = 3;
+pub const ANSWERED: u64 = 4;
 
 // ---- Values of assignments ---------------------------------------------------------
 
@@ -747,7 +750,7 @@ fn bind(x: &mut Exec, p: &Image, frame: u64, func: u64, first: usize, args: u64)
 
 // Finish a call in the caller, which is the running frame: release scratch,
 // release a lock, write back &mut referents and store the result.
-fn complete(x: &mut Exec, p: &Image, frame: u64, v: V) -> bool uses alloc {
+pub fn complete(x: &mut Exec, p: &Image, frame: u64, v: V) -> bool uses alloc {
     let s = int_state::meta(&x,frame,int_state::CALLER);
     let kind = get(&p,s,STMT_KIND);
     let a = payload(&p,kind);
@@ -872,7 +875,7 @@ fn recursive_descent(x: &mut Exec, p: &Image, frame: u64, func: u64, n: usize) -
 }
 
 // Push a prepared frame.
-fn push_frame(x: &mut Exec, p: &Image, frame: u64, s: u64, bounded: bool) -> bool uses alloc {
+pub fn push_frame(x: &mut Exec, p: &Image, frame: u64, s: u64, bounded: bool) -> bool uses alloc {
     let fid = int_state::meta(&x,frame,int_state::CALLEE);
     let start = x.b.info[int_body::INFO*(fid as usize)+int_body::START];
     if start == 0 {
@@ -1369,7 +1372,7 @@ fn misplaced(x: &mut Exec, target: u64) -> u64 uses alloc {
 
 // Run the frames of the current task until the first one returns or the
 // task reaches a switch point.
-fn run_frames(x: &mut Exec, p: &Image) -> u64 uses alloc, io {
+pub fn run_frames(x: &mut Exec, p: &Image) -> u64 uses alloc, io {
     while true {
         let w = x.b.words[x.pc];
         let k = w & 255;
@@ -1428,6 +1431,7 @@ fn run_frames(x: &mut Exec, p: &Image) -> u64 uses alloc, io {
             if !int_state::write_place(&mut x,&p,get(&p,a,STMTASSIGN_PLACE),v) { return ABORTED; }
         }
         else if k == STMTKIND_CALL {
+            if x.frame == x.watch { x.pause = s; return PAUSED; }
             let how = call(&mut x,&p,s);
             if how != RETURNS { return how; }
         }
@@ -1459,6 +1463,7 @@ fn run_frames(x: &mut Exec, p: &Image) -> u64 uses alloc, io {
             let lock = int_state::meta(&x,done,int_state::LOCKED);
             int_state::load(&mut x,parent);
             x.depth -= 1;
+            if parent == x.watch { x.returned = v; x.pause = done; return ANSWERED; }
             if !complete(&mut x,&p,done,v) { return ABORTED; }
             // The end of a WithLock is a switch point.
             if lock != 0 { return LEAVES; }
@@ -1469,6 +1474,7 @@ fn run_frames(x: &mut Exec, p: &Image) -> u64 uses alloc, io {
             x.pc = target as usize;
         }
         else if k == STMTKIND_GHOST {
+            if x.frame == x.watch { x.pause = s; return PAUSED; }
             if x.check { ghost_step(&mut x,&p,get(&p,s,STMT_SITE),get(&p,s,STMT_SPAN),a,1024); }
             else if x.reduce != 0 { if !reduce(&mut x,&p,s,a) { return ABORTED; } }
         }
@@ -1523,7 +1529,8 @@ fn reschedule(x: &mut Exec, finished: bool) -> bool uses alloc {
         x.s.tasks[me+int_sched::FRAME] = frame;
         x.s.tasks[me+int_sched::DEPTH] = x.depth;
     }
-    let expired = V { t: int_heap::INT | int_heap::NEGATIVE | (INTTY_I64 << 8), d: 0u64 -% int_builtin::TIMED_OUT };
+    let code = int_builtin::timed_out(&x);
+    let expired = V { t: int_heap::INT | int_heap::NEGATIVE | (INTTY_I64 << 8), d: 0u64 -% code };
     let next = int_sched::pick(&mut x.s,expired,int_heap::number(INTTY_I64,0));
     if next == int_sched::MISSING {
         let mut text: Vec<u8> = vec_new();
@@ -1542,10 +1549,8 @@ fn reschedule(x: &mut Exec, finished: bool) -> bool uses alloc {
     true
 }
 
-// Run a prepared frame as the entry task, and every task it spawns, to the
-// entry's return. On success the result is in `returned` and the frame still
-// holds the final values of its parameters.
-pub fn run(x: &mut Exec, p: &Image, frame: u64) -> bool uses alloc, io {
+// Make a prepared frame the entry task and the running frame.
+pub fn begin(x: &mut Exec, p: &Image, frame: u64) -> bool uses alloc {
     let fid = int_state::meta(&x,frame,int_state::CALLEE);
     let start = x.b.info[int_body::INFO*(fid as usize)+int_body::START];
     int_sched::start(&mut x.s,frame);
@@ -1555,6 +1560,28 @@ pub fn run(x: &mut Exec, p: &Image, frame: u64) -> bool uses alloc, io {
     int_state::set_meta(&mut x,frame,int_state::RESUME,start);
     int_state::load(&mut x,frame);
     x.depth = 1;
+    true
+}
+
+// A frame with the arguments of a call statement of the running frame, or 0.
+pub fn callee_frame(x: &mut Exec, p: &Image, s: u64) -> u64 uses alloc {
+    let a = payload(&p,get(&p,s,STMT_KIND));
+    let fid = payload(&p,get(&p,a,STMTCALL_CALLEE));
+    let frame = int_state::new_frame(&mut x,&p,fid);
+    let func = item(&p,get(&p,p.root,PROGRAM_FNS),fid as usize);
+    if !bind(&mut x,&p,frame,func,0,get(&p,a,STMTCALL_ARGS)) {
+        int_heap::release(&mut x.h,V { t: int_heap::ARRAY, d: frame });
+        return 0;
+    }
+    int_state::set_meta(&mut x,frame,int_state::CALLER,s);
+    frame
+}
+
+// Run a prepared frame as the entry task, and every task it spawns, to the
+// entry's return. On success the result is in `returned` and the frame still
+// holds the final values of its parameters.
+pub fn run(x: &mut Exec, p: &Image, frame: u64) -> bool uses alloc, io {
+    if !begin(&mut x,&p,frame) { return false; }
     while true {
         let how = run_frames(&mut x,&p);
         if how == ABORTED {

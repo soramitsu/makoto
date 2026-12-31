@@ -4,7 +4,7 @@
 # SOURCE is runtime.c by default. tests/faults.c gives the runtime that
 # prints the class and position of a fault. The same source and tools give
 # the same object, wherever it is built.
-case $- in *p*) ;; *) exec /usr/bin/env -i TMPDIR="${TMPDIR:-/tmp}" /bin/sh -p -- "$0" "$@" ;; esac
+case ${1-} in --clean) shift ;; *) exec /usr/bin/env -i TMPDIR="${TMPDIR:-/tmp}" /bin/sh -p -- "$0" --clean "$@" ;; esac
 set -eu
 PATH=/usr/bin:/bin:/usr/sbin:/sbin LC_ALL=C
 export PATH LC_ALL
@@ -18,6 +18,7 @@ for file do
 done
 source=${2:-$here/runtime.c}
 [ -f "$source" ] || { echo "native runtime: no source $source" >&2; exit 2; }
+case $1 in *.o) ;; *) echo "native runtime: the output $1 does not end in .o" >&2; exit 2 ;; esac
 [ ! -d "$1" ] || { echo "native runtime: $1 is a directory" >&2; exit 2; }
 tmp=$(mktemp -d "${TMPDIR:-/tmp}/makoto-runtime.XXXXXXXX")
 new=$1.new.$$

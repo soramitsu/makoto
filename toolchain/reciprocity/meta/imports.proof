@@ -1,0 +1,269 @@
+; graph.mkt::imported reads an arbitrary initial bucket and follows
+; links. It never relies on the hash to prove a key match. PhTable
+; observes name(id) fields in order and the graph byte pool. No bucket
+; distribution, table uniqueness, or acyclicity is assumed here.
+(type PhTable (-> MsWord MsWord BiI BiI MsWord Prop MsWord ByteStream Prop))
+
+; The loop over input offsets advances both cursors and a counter even
+; when ok becomes false. Equal bytes preserve the flag, they never reset it.
+(type PhState (-> BiI BiI BiI Prop Prop))
+(def PhScan (-> ByteStream BiI ByteStream BiI PhState)
+  (fn s ByteStream i BiI pool ByteStream start BiI j BiI end BiI len BiI ok Prop
+    (Pi R PhState
+      (-> (R i start BiZ MdTrue)
+          (Pi u BiI v BiI k BiI flag Prop
+            (-> (R u v k flag) (PxEqual (pool v) (s u)) (R (BiS u) (BiS v) (BiS k) flag)))
+          (Pi u BiI v BiI k BiI flag Prop
+            (-> (R u v k flag) (Not (PxEqual (pool v) (s u)))
+                (R (BiS u) (BiS v) (BiS k) False)))
+          (R j end len ok)))))
+(def PhBytes (-> ByteStream BiI BiI ByteStream BiI BiI Prop)
+  (fn s ByteStream i BiI j BiI pool ByteStream start BiI len BiI
+    (Pi p Prop (-> (Pi end BiI ok Prop (-> (PhScan s i pool start j end len ok) ok p)) p))))
+(thm PhWidth
+  (Pi s ByteStream i BiI pool ByteStream start BiI j BiI end BiI len BiI ok Prop
+    (-> (PhScan s i pool start j end len ok) (BlDistance start end len)))
+  (fn s ByteStream i BiI pool ByteStream start BiI j BiI end BiI len BiI ok Prop
+      run (PhScan s i pool start j end len ok)
+      P (-> BiI BiI Prop) init (P start BiZ)
+      step (Pi v BiI k BiI (-> (P v k) (P (BiS v) (BiS k))))
+    (run (fn u BiI v BiI k BiI flag Prop (P v k)) init
+      (fn u BiI v BiI k BiI flag Prop prev (P v k) yes (PxEqual (pool v) (s u)) (step v k prev))
+      (fn u BiI v BiI k BiI flag Prop prev (P v k) no (Not (PxEqual (pool v) (s u)))
+        (step v k prev)))))
+(thm PhCompare
+  (Pi s ByteStream i BiI pool ByteStream start BiI j BiI end BiI len BiI ok Prop
+    (-> (PhScan s i pool start j end len ok) ok (BnJointSame pool start end s i j)))
+  (fn s ByteStream i BiI pool ByteStream start BiI j BiI end BiI len BiI ok Prop
+      run (PhScan s i pool start j end len ok) passed ok
+      P (-> BiI BiI Prop) init (P start i)
+      step (Pi v BiI u BiI (-> (P v u) (BiEq (pool v) (s u)) (P (BiS v) (BiS u))))
+    (run (fn u BiI v BiI k BiI flag Prop (-> flag (P v u)))
+      (fn first MdTrue init)
+      (fn u BiI v BiI k BiI flag Prop prev (-> flag (P v u)) yes (PxEqual (pool v) (s u))
+          still flag (step v u (prev still) yes))
+      (fn u BiI v BiI k BiI flag Prop prev (-> flag (P v u)) no (Not (PxEqual (pool v) (s u)))
+          impossible False (impossible (P (BiS v) (BiS u))))
+      passed)))
+; The stored spelling is obtained directly from the byte comparisons.
+; A natural input position suffices for uniqueness of that spelling.
+(thm PhSpelling
+  (-> BiInj BiSep (Pi s ByteStream i BiI j BiI n MdName pool ByteStream start BiI len BiI
+    (-> (BiNat i) (BnSlice s i j n) (PhBytes s i j pool start len)
+      (Pi p Prop (-> (Pi end BiI (-> (BlDistance start end len) (BnSlice pool start end n) p)) p)))))
+  (fn inj BiInj sep BiSep s ByteStream i BiI j BiI n MdName pool ByteStream start BiI len BiI
+      nat (BiNat i) slice (BnSlice s i j n) bytes (PhBytes s i j pool start len)
+      p Prop give (Pi end BiI (-> (BlDistance start end len) (BnSlice pool start end n) p))
+    (bytes p (fn end BiI ok Prop scan (PhScan s i pool start j end len ok) passed ok
+      (BnJointCommon pool start end s i j (PhCompare s i pool start j end len ok scan passed) p
+        (fn x MdName stored (BnSlice pool start end x) input (BnSlice s i j x)
+          (give end (PhWidth s i pool start j end len ok scan)
+            (BnUnique inj sep s i j x n nat input slice (BnSlice pool start end) stored))))))))
+(thm PhPositive
+  (Pi i BiI j BiI len BiI (-> (BlDistance i j len) (BiNe len BiZ) (BiLt i j)))
+  (fn i BiI j BiI len BiI span (BlDistance i j len)
+    (let R (fn k BiI z BiI (And (BiLe i k) (-> (BiNe z BiZ) (BiLt i k))))
+      (right (BiLe i j) (-> (BiNe len BiZ) (BiLt i j))
+        (span R
+          (pair (BiLe i i) (-> (BiNe BiZ BiZ) (BiLt i i)) (BiSelf i)
+            (fn no (BiNe BiZ BiZ) (no (BiRefl BiZ) (BiLt i i))))
+          (fn k BiI z BiI prev (R k z)
+            (let le (left (BiLe i k) (-> (BiNe z BiZ) (BiLt i k)) prev)
+              (pair (BiLe i (BiS k)) (-> (BiNe (BiS z) BiZ) (BiLt i (BiS k)))
+                (BiNext i k le) (fn no (BiNe (BiS z) BiZ) (BiUp i k le))))))))))
+
+; The length comparison is separate from the byte loop. Matching an
+; initial segment of a longer name does not establish a key hit.
+(def PhKey (-> MsWord ByteStream BiI BiI BiI MsWord BiI BiI Prop ByteStream Prop)
+  (fn parent MsWord s ByteStream i BiI j BiI len BiI
+      old MsWord start BiI size BiI num Prop pool ByteStream
+    (And (PxNum num) (And (PxParent parent old)
+      (And (PxEqual size len) (PhBytes s i j pool start len))))))
+(type PhNext (-> MsWord Prop))
+(def PhProbe (-> PhTable MsWord ByteStream BiI BiI BiI MsWord MsWord Prop)
+  (fn table PhTable parent MsWord s ByteStream i BiI j BiI len BiI id MsWord head MsWord
+    (Pi R PhNext
+      (-> (Pi old MsWord start BiI size BiI decl MsWord num Prop link MsWord pool ByteStream
+            (-> (PxLive id) (table id old start size decl num link pool)
+                (PhKey parent s i j len old start size num pool) (R id)))
+          (Pi k MsWord old MsWord start BiI size BiI decl MsWord num Prop link MsWord pool ByteStream
+            (-> (PxLive k) (table k old start size decl num link pool)
+                (Not (PhKey parent s i j len old start size num pool)) (R link) (R k)))
+          (R head)))))
+(def PhLookup (-> PhTable MsWord ByteStream BiI BiI MsWord Prop)
+  (fn table PhTable parent MsWord s ByteStream i BiI j BiI id MsWord
+    (Pi p Prop (-> (Pi len BiI head MsWord
+      (-> (BlDistance i j len) (PxNonempty len) (PhProbe table parent s i j len id head) p)) p))))
+
+; Independent row specification. These predicates do not mention the
+; implementation's guards, bucket, hash, or byte comparison.
+(def PhString (-> PhTable MsWord MdName MsWord BiI Prop)
+  (fn table PhTable parent MsWord n MdName id MsWord len BiI
+    (Pi p Prop (-> (Pi start BiI end BiI decl MsWord num Prop link MsWord pool ByteStream
+      (-> (table id parent start len decl num link pool) (Not num)
+          (BlDistance start end len) (BnSlice pool start end n) p)) p))))
+(def PhPart (-> PhTable MsWord MdName MsWord Prop)
+  (fn table PhTable parent MsWord n MdName id MsWord
+    (And (Not (McWordEq id McZero))
+      (Pi p Prop (-> (Pi len BiI (-> (BiNe len BiZ) (PhString table parent n id len) p)) p)))))
+
+(thm PhRow
+  (-> BiInj BiSep (Pi table PhTable parent MsWord s ByteStream i BiI j BiI n MdName
+      len BiI id MsWord old MsWord start BiI size BiI decl MsWord num Prop link MsWord pool ByteStream
+    (-> (BiNat i) (BnSlice s i j n) (table id old start size decl num link pool)
+        (PhKey parent s i j len old start size num pool) (PhString table parent n id len))))
+  (fn inj BiInj sep BiSep table PhTable parent MsWord s ByteStream i BiI j BiI n MdName
+      len BiI id MsWord old MsWord start BiI size BiI decl MsWord num Prop link MsWord pool ByteStream
+      nat (BiNat i) slice (BnSlice s i j n) row (table id old start size decl num link pool)
+      hit (PhKey parent s i j len old start size num pool)
+      p Prop give (Pi a BiI b BiI d MsWord flag Prop next MsWord buf ByteStream
+        (-> (table id parent a len d flag next buf) (Not flag)
+            (BlDistance a b len) (BnSlice buf a b n) p))
+    (let spelling (PhBytes s i j pool start len)
+    (let match (And (PxEqual size len) spelling)
+      (hit p (fn text (PxNum num) rest (And (PxParent parent old) match)
+        (rest p (fn pre (PxParent parent old) checks match
+          (checks p (fn eq (PxEqual size len) bytes spelling
+            (PhSpelling inj sep s i j n pool start len nat slice bytes p
+              (fn end BiI distance (BlDistance start end len) stored (BnSlice pool start end n)
+                (give start end decl num link pool
+                  (pre (fn x MsWord (table id x start len decl num link pool))
+                    (eq (fn k BiI (table id old start k decl num link pool)) row))
+                  text distance stored)))))))))))))
+
+; Observed parent, spelling, length and mode come from the row returned
+; by the probe, regardless of how many collisions preceded that row.
+(thm PhFound
+  (-> BiInj BiSep (Pi table PhTable parent MsWord s ByteStream i BiI j BiI n MdName
+      len BiI id MsWord head MsWord
+    (-> (BiNat i) (BnSlice s i j n) (PhProbe table parent s i j len id head)
+        (And (Not (McWordEq id McZero)) (PhString table parent n id len)))))
+  (fn inj BiInj sep BiSep table PhTable parent MsWord s ByteStream i BiI j BiI n MdName
+      len BiI id MsWord head MsWord nat (BiNat i) slice (BnSlice s i j n)
+      probe (PhProbe table parent s i j len id head)
+    (let live (Not (McWordEq id McZero)) (let row (PhString table parent n id len)
+      (probe (fn k MsWord (And live row))
+        (fn old MsWord start BiI size BiI decl MsWord num Prop link MsWord pool ByteStream
+            yes (PxLive id) slot (table id old start size decl num link pool)
+            hit (PhKey parent s i j len old start size num pool)
+          (pair live row yes
+            (PhRow inj sep table parent s i j n len id old start size decl num link pool
+              nat slice slot hit)))
+        (fn k MsWord old MsWord start BiI size BiI decl MsWord num Prop link MsWord pool ByteStream
+            yes (PxLive k) slot (table k old start size decl num link pool)
+            miss (Not (PhKey parent s i j len old start size num pool)) next (And live row)
+          next))))))
+(thm PhSound
+  (-> BiInj BiSep (Pi table PhTable parent MsWord s ByteStream i BiI j BiI n MdName id MsWord
+    (-> (BiNat i) (BnSlice s i j n) (PhLookup table parent s i j id)
+        (And (BiLt i j) (PhPart table parent n id)))))
+  (fn inj BiInj sep BiSep table PhTable parent MsWord s ByteStream i BiI j BiI n MdName id MsWord
+      nat (BiNat i) slice (BnSlice s i j n) lookup (PhLookup table parent s i j id)
+    (let live (Not (McWordEq id McZero)) (let part (PhPart table parent n id)
+    (let P (PhString table parent n id)
+    (let witness (Pi p Prop (-> (Pi k BiI (-> (BiNe k BiZ) (P k) p)) p))
+      (lookup (And (BiLt i j) part)
+        (fn len BiI head MsWord span (BlDistance i j len) positive (PxNonempty len)
+            probe (PhProbe table parent s i j len id head)
+          (pair (BiLt i j) part (PhPositive i j len span positive)
+            (PhFound inj sep table parent s i j n len id head nat slice probe part
+              (fn nonzero live row (P len)
+                (pair live witness nonzero
+                  (fn p Prop give (Pi k BiI (-> (BiNe k BiZ) (P k) p))
+                    (give len positive row))))))))))))))
+
+; An independent description of link reachability. A successful probe
+; cannot jump from one bucket to an unrelated name.
+(def PhChain (-> PhTable MsWord MsWord Prop)
+  (fn table PhTable head MsWord id MsWord
+    (Pi P PhNext (-> (P id)
+      (Pi k MsWord old MsWord start BiI size BiI decl MsWord num Prop link MsWord pool ByteStream
+        (-> (Not (McWordEq k McZero)) (table k old start size decl num link pool)
+            (P link) (P k))) (P head)))))
+(thm PhReach
+  (Pi table PhTable parent MsWord s ByteStream i BiI j BiI len BiI id MsWord head MsWord
+    (-> (PhProbe table parent s i j len id head) (PhChain table head id)))
+  (fn table PhTable parent MsWord s ByteStream i BiI j BiI len BiI id MsWord head MsWord
+      probe (PhProbe table parent s i j len id head)
+      P PhNext done (P id)
+      step (Pi k MsWord old MsWord start BiI size BiI decl MsWord num Prop link MsWord pool ByteStream
+        (-> (Not (McWordEq k McZero)) (table k old start size decl num link pool)
+            (P link) (P k)))
+    (probe P
+      (fn old MsWord start BiI size BiI decl MsWord num Prop link MsWord pool ByteStream
+          yes (PxLive id) slot (table id old start size decl num link pool)
+          hit (PhKey parent s i j len old start size num pool) done)
+      (fn k MsWord old MsWord start BiI size BiI decl MsWord num Prop link MsWord pool ByteStream
+          yes (PxLive k) slot (table k old start size decl num link pool)
+          miss (Not (PhKey parent s i j len old start size num pool)) prev (P link)
+        (step k old start size decl num link pool yes slot prev)))))
+(thm PhNotEmpty
+  (-> BiInj BiSep BiKeys (Pi table PhTable parent MsWord s ByteStream i BiI j BiI n MdName id MsWord
+    (-> (BiNat i) (BnSlice s i j n) (PhLookup table parent s i j id) (Not (BiSame n BnNil)))))
+  (fn inj BiInj sep BiSep keys BiKeys table PhTable parent MsWord s ByteStream i BiI j BiI n MdName id MsWord
+      nat (BiNat i) slice (BnSlice s i j n) lookup (PhLookup table parent s i j id)
+    (let lt (left (BiLt i j) (PhPart table parent n id)
+               (PhSound inj sep table parent s i j n id nat slice lookup))
+      (BnLast s i j n (fn k BiI x MdName (-> (BiLt i k) (Not (BiSame x BnNil)))) slice
+        (fn cycle (BiLt i i) empty (BiSame BnNil BnNil) (BiStrict inj sep i nat cycle))
+        (fn k BiI x MdName pre (BnSlice s i k x) grew (BiLt i (BiS k))
+            empty (BiSame (BnPut x (s k)) BnNil)
+          (BnNotNil keys x (s k) (BiRev (BnPut x (s k)) BnNil empty)))
+        lt))))
+
+; Construct a successful lookup in the presence of a numeric
+; collision. The second row contains one byte at an arbitrary offset.
+(thm PhCollision
+  (-> BiSep (Pi table PhTable parent MsWord s ByteStream i BiI pool ByteStream start BiI
+      head MsWord id MsWord decl MsWord link MsWord
+    (-> (Not (McWordEq head McZero)) (Not (McWordEq id McZero))
+        (table head parent BiZ BiZ McZero MdTrue id pool)
+        (table id parent start (BiS BiZ) decl False link pool)
+        (BiEq (pool start) (s i))
+        (PhLookup table parent s i (BiS i) id))))
+  (fn sep BiSep table PhTable parent MsWord s ByteStream i BiI pool ByteStream start BiI
+      head MsWord id MsWord decl MsWord link MsWord
+      first (Not (McWordEq head McZero)) last (Not (McWordEq id McZero))
+      numeric (table head parent BiZ BiZ McZero MdTrue id pool)
+      string (table id parent start (BiS BiZ) decl False link pool)
+      eq (BiEq (pool start) (s i))
+      p Prop give (Pi len BiI h MsWord
+        (-> (BlDistance i (BiS i) len) (PxNonempty len)
+            (PhProbe table parent s i (BiS i) len id h) p))
+    (let one (BiS BiZ) (let yes (fn f False f)
+    (let K (PhKey parent s i (BiS i) one)
+    (let miss (K parent BiZ BiZ MdTrue pool)
+    (let bytes (PhBytes s i (BiS i) pool start one)
+    (let same (PxParent parent parent)
+      (give one head
+        (fn P (-> BiI BiI Prop) init (P i BiZ)
+            step (Pi u BiI k BiI (-> (P u k) (P (BiS u) (BiS k)))) (step i BiZ init))
+        (sep BiZ)
+        (fn R PhNext
+            found (Pi old MsWord a BiI size BiI d MsWord num Prop next MsWord buf ByteStream
+              (-> (PxLive id) (table id old a size d num next buf)
+                  (K old a size num buf) (R id)))
+            skip (Pi k MsWord old MsWord a BiI size BiI d MsWord num Prop next MsWord buf ByteStream
+              (-> (PxLive k) (table k old a size d num next buf)
+                  (Not (K old a size num buf)) (R next) (R k)))
+          (skip head parent BiZ BiZ McZero MdTrue id pool first numeric
+            (fn impossible miss
+              (impossible False (fn no (PxNum MdTrue)
+                  rest (And same (And (PxEqual BiZ one) (PhBytes s i (BiS i) pool BiZ one)))
+                (no yes))))
+            (found parent start one decl False link pool last string
+              (pair (PxNum False) (And same (And (PxEqual one one) bytes)) yes
+                (pair same (And (PxEqual one one) bytes)
+                  (fn P PhNext init (P parent) init)
+                  (pair (PxEqual one one) bytes (BiRefl one)
+                    (fn g Prop finish (Pi end BiI ok Prop
+                        (-> (PhScan s i pool start (BiS i) end one ok) ok g))
+                      (finish (BiS start) MdTrue
+                        (fn S PhState init (S i start BiZ MdTrue)
+                            keep (Pi u BiI v BiI k BiI flag Prop
+                              (-> (S u v k flag) (PxEqual (pool v) (s u))
+                                  (S (BiS u) (BiS v) (BiS k) flag)))
+                            clear (Pi u BiI v BiI k BiI flag Prop
+                              (-> (S u v k flag) (Not (PxEqual (pool v) (s u)))
+                                  (S (BiS u) (BiS v) (BiS k) False)))
+                          (keep i start BiZ MdTrue init eq)) yes)))))))))))))))))

@@ -82,7 +82,7 @@ fn trial(three: &[BigInt], common: &[BigInt], all: &[BigInt], id: usize, paths: 
     Some(vals.len()/2)
 }
 
-fn load(paths: &mut Vec<BigInt>, outside: &mut Vec<BigInt>, known: &mut Vec<BigInt>) -> Option<usize> uses alloc, io {
+pub fn load(paths: &mut Vec<BigInt>, outside: &mut Vec<BigInt>, known: &mut Vec<BigInt>) -> Option<usize> uses alloc, io {
     let mut source: Vec<BigInt> = vec_new();
     let fresh = cascade::input(&mut source,true,true)?;
     let n = source.len();
@@ -116,6 +116,14 @@ fn load(paths: &mut Vec<BigInt>, outside: &mut Vec<BigInt>, known: &mut Vec<BigI
         }
     }
     if id != 2316 || size != 13289 || paths.len() != 12*1759 || outside.len() != 8*972 { return None; }
+    let count = catalog_rows(&mut known)?;
+    if count!=2223 || cascade::byte()!=256 { return None; }
+    Some(size)
+}
+
+// The previous archive can also be imported before another input section.
+pub fn catalog_rows(known: &mut Vec<BigInt>) -> Option<usize> uses alloc, io {
+    let before = known.len();
     for i in 1usize..15 {
         if !cascade::expect(b"six,") { return None; }
         let label = cascade::number(44)?;
@@ -145,13 +153,12 @@ fn load(paths: &mut Vec<BigInt>, outside: &mut Vec<BigInt>, known: &mut Vec<BigI
         if row.len()!=12 || !clique(&row) { return None; }
         append(&mut known,&row);
     }
-    if cascade::byte()!=256 { return None; }
-    Some(size)
+    Some((known.len()-before)/12)
 }
 
 // Reuse the homogeneous formulas of families::piezas at unbounded
 // parameter height. An algebraic family generates proposals only.
-fn piezas(t: interpolate::Ratio, six: &mut Vec<BigInt>) -> bool uses alloc {
+pub fn piezas(t: interpolate::Ratio, six: &mut Vec<BigInt>) -> bool uses alloc {
     let x = t.n; let y = t.d;
     if x <= y || y <= 0 { return false; }
     let u = x*x; let v = y*y; let z = x*y;
@@ -172,7 +179,7 @@ fn piezas(t: interpolate::Ratio, six: &mut Vec<BigInt>) -> bool uses alloc {
 
 // Pick the simplest ratio of two distinct nonzero square roots for
 // the three edges incident to the recovered fourth. Always take t>1.
-fn ratio(row: &[BigInt]) -> interpolate::Ratio {
+pub fn ratio(row: &[BigInt]) -> interpolate::Ratio {
     let y = sixths::get(&row,3);
     let mut best = interpolate::Ratio { n:0, d:1 };
     for i in 0usize..3 {
@@ -197,7 +204,7 @@ fn ratio(row: &[BigInt]) -> interpolate::Ratio {
 
 // Try both relative signs on the leaves and on a third abscissa.
 // The latter is zero, or the omitted anchor for a cubic.
-fn interpolate_pair(row: &[BigInt], x: interpolate::Ratio, y: interpolate::Ratio, z: interpolate::Ratio, path: &[BigInt], vals: &mut Vec<BigInt>) uses alloc {
+pub fn interpolate_pair(row: &[BigInt], x: interpolate::Ratio, y: interpolate::Ratio, z: interpolate::Ratio, path: &[BigInt], vals: &mut Vec<BigInt>) uses alloc {
     let f = triangles::poly(&row);
     let p = triangles::node(&row,x);
     let q = triangles::node(&row,y);
@@ -315,7 +322,7 @@ fn fifths(path: &[BigInt], live: &mut Vec<BigInt>, stats: &mut [usize], rng: &mu
     benchmark(&vals,&labels,&kinds,&mut rng,&mut bench);
 }
 
-fn output(id: usize, six: &[BigInt], x: interpolate::Ratio) uses io {
+pub fn output(id: usize, six: &[BigInt], x: interpolate::Ratio) uses io {
     let mut missing = 0usize;
     for j in 0usize..6 {
         if !sixths::edge(x,sixths::get(&six,j)) {
@@ -331,9 +338,15 @@ fn output(id: usize, six: &[BigInt], x: interpolate::Ratio) uses io {
 }
 
 fn seventh(id: usize, six: &[BigInt], data: &mut [usize], stats: &mut [usize]) uses alloc, io {
-    assert sixths::audit(&six[0..10],sixths::get(&six,5))==15;
     let mut vals: Vec<BigInt> = vec_new();
     for j in 3usize..6 { sixths::propose(&six,j,&mut vals); }
+    let mut labels=[0usize;82];
+    extend_six(id,&six,&vals,&mut data,&mut stats,&mut labels);
+}
+
+pub fn extend_six(id: usize, six: &[BigInt], vals: &[BigInt], data: &mut [usize], stats: &mut [usize], labels: &mut [usize]) uses alloc, io {
+    assert sixths::audit(&six[0..10],sixths::get(&six,5))==15;
+    assert vals.len()/2<=labels.len();
     let mut direct: Vec<BigInt> = vec_new();
     powers::bounded(&six,10000000000,&mut data,&mut direct,&mut stats[7..11]);
     if id%50==1 {
@@ -352,6 +365,7 @@ fn seventh(id: usize, six: &[BigInt], data: &mut [usize], stats: &mut [usize]) u
         for j in 0usize..6 {
             if sixths::edge(x,sixths::get(&six,j)) { edges+=1; }
         }
+        labels[i]=edges;
         stats[edges]+=1;
         if edges>=5 {
             output(id,&six,x);
@@ -365,9 +379,7 @@ fn seventh(id: usize, six: &[BigInt], data: &mut [usize], stats: &mut [usize]) u
     }
 }
 
-fn study(paths: &[BigInt], outside: &[BigInt], known: &[BigInt]) uses alloc, io {
-    let mut index = quartic::empty();
-    let mut stored: Vec<BigInt> = vec_new();
+pub fn prior(known: &[BigInt], index: &mut quartic::Index, stored: &mut Vec<BigInt>) uses alloc {
     for i in 0usize..known.len()/12 {
         let ok = quartic::record(&mut index,&mut stored,&known[12*i..12*i+12]);
         if i>=14 { assert ok; }
@@ -378,6 +390,12 @@ fn study(paths: &[BigInt], outside: &[BigInt], known: &[BigInt]) uses alloc, io 
         sixths::convert(&earlier[12*i..12*i+12],&mut row);
         let added = quartic::record(&mut index,&mut stored,&row);
     }
+}
+
+fn study(paths: &[BigInt], outside: &[BigInt], known: &[BigInt]) uses alloc, io {
+    let mut index = quartic::empty();
+    let mut stored: Vec<BigInt> = vec_new();
+    prior(&known,&mut index,&mut stored);
     let before = stored.len()/12;
     print_str("# input,open_paths,outside,comparison_sixes"); println();
     let mut counts=[0usize;3];

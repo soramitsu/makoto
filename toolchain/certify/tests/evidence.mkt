@@ -1,0 +1,195 @@
+// Evidence bundles on disk: the unit tests of crates/ofuda/src/evidence.rs.
+// They run in an empty directory. The one case left out renames the bundle
+// between listing and reading: cert_evidence has no held directory and
+// refuses a bundle that was replaced while it was read.
+use cert_evidence::Bundle;
+use cert_expect::contains;
+use cert_expect::text;
+use cert_expect::that;
+use cert_text::copy;
+use cert_value::Doc;
+
+fn main() {}
+
+fn sample() -> Bundle uses alloc {
+    let mut b = cert_evidence::bundle();
+    for n in 0usize..5 { let bytes = cert_sample::evidence(n); let name = cert_evidence::insert(&mut b,&bytes); }
+    b
+}
+
+fn cleared(path: &[u8]) uses alloc, env, fs {
+    if host::present(&path) { that(host::remove_tree(&path,8) == 0); }
+}
+
+fn written(b: &Bundle, dir: &[u8]) uses alloc, env, fs, io {
+    cleared(&dir);
+    let mut list = diag::diagnostics();
+    that(cert_evidence::write(&b,&dir,&mut list));
+}
+
+fn hex(name: &[u8]) -> Vec<u8> uses alloc { copy(&name[7..name.len()]) }
+
+fn refused(dir: &[u8], code: &[u8]) uses alloc, env, fs, io {
+    let mut list = diag::diagnostics();
+    let mut got = cert_evidence::bundle();
+    that(!cert_evidence::read(&dir,&mut got,&mut list));
+    let codes = cert_expect::codes(&list);
+    text(&codes,&code);
+}
+
+fn selection(dir: &[u8], limit: usize, code: &[u8], part: &[u8]) uses alloc, env, fs, io {
+    let mut d = cert_value::new();
+    let root = cert_sample::ofuda(&mut d);
+    let mut list = diag::diagnostics();
+    let mut got = cert_evidence::bundle();
+    let good = cert_evidence::read_selected(&dir,&d,root,limit,&mut got,&mut list);
+    let codes = cert_expect::codes(&list);
+    text(&codes,&code);
+    that(good == (code.len() == 0));
+    if good { that(cert_evidence::count(&got) == 5); return; }
+    let sources = diag::sources();
+    let mut words: Vec<u8> = vec_new();
+    diag::render_all(&mut words,&list,&sources);
+    contains(&words,&part);
+}
+
+fn put(dir: &[u8], name: &[u8], bytes: &[u8]) uses alloc, env, fs {
+    let path = cert_files::join(&dir,&name);
+    if host::present(&path) { that(os_unlink(&path,path.len()) == 0); }
+    that(host::write_new(&path,&bytes,0o666) == 0);
+}
+
+fn drop_file(dir: &[u8], name: &[u8]) uses alloc, fs {
+    let path = cert_files::join(&dir,&name);
+    that(os_unlink(&path,path.len()) == 0);
+}
+
+#[test]
+fn write_read_round_trip_and_reference_check() uses alloc, env, fs, io {
+    let b = sample();
+    written(&b,b"ledger.evidence");
+    let mut list = diag::diagnostics();
+    let mut back = cert_evidence::bundle();
+    that(cert_evidence::read(b"ledger.evidence",&mut back,&mut list));
+    that(cert_evidence::count(&back) == 5);
+    for i in 0usize..5 {
+        let one = cert_evidence::object(&b,i);
+        let two = cert_evidence::object(&back,i);
+        text(&two,&one);
+    }
+    let mut d = cert_value::new();
+    let root = cert_sample::ofuda(&mut d);
+    cert_evidence::check(&back,&d,root,&mut list);
+    that(diag::count(&list) == 0);
+    // An existing bundle is never written over.
+    that(!cert_evidence::write(&b,b"ledger.evidence",&mut list));
+    let codes = cert_expect::codes(&list);
+    text(&codes,&cert_codes::BUNDLE_NOT_DIR);
+    // Missing and unreferenced objects.
+    let mut fewer = cert_evidence::bundle();
+    let name = cert_evidence::insert(&mut fewer,b"{\"other\":1}");
+    let mut found = diag::diagnostics();
+    cert_evidence::check(&fewer,&d,root,&mut found);
+    let both = cert_expect::codes(&found);
+    contains(&both,&cert_codes::BUNDLE_MISSING);
+    contains(&both,&cert_codes::BUNDLE_UNREFERENCED);
+}
+
+#[test]
+fn a_file_is_not_a_bundle() uses alloc, env, fs, io {
+    cleared(b"regular");
+    that(host::write_new(b"regular",b"file",0o666) == 0);
+    refused(b"regular",&cert_codes::BUNDLE_NOT_DIR);
+    refused(b"absent",&cert_codes::BUNDLE_NOT_DIR);
+}
+
+#[test]
+fn bounded_read_accepts_the_exact_limit_and_denies_larger_objects() uses alloc, env, fs, io {
+    let b = sample();
+    written(&b,b"bounded.evidence");
+    let mut limit = 0usize;
+    for i in 0usize..5 { let one = cert_evidence::object(&b,i); if one.len() > limit { limit = one.len(); } }
+    selection(b"bounded.evidence",limit,b"",b"");
+    selection(b"bounded.evidence",limit-1,&cert_codes::BUNDLE_UNEXPECTED,b"exceeds the profile limit");
+}
+
+#[test]
+fn checks_selected_names_before_loading_the_selected_payloads() uses alloc, env, fs, io {
+    let mut b = sample();
+    let selected = cert_evidence::digest(&b,0);
+    let extra = cert_evidence::insert(&mut b,b"extra");
+    written(&b,b"selected.evidence");
+    let one = hex(&selected);
+    let more = hex(&extra);
+    put(b"selected.evidence",&one,b"different contents");
+    // Even a zero size limit is checked only after selection.
+    selection(b"selected.evidence",0,&cert_codes::BUNDLE_UNREFERENCED,&more);
+    drop_file(b"selected.evidence",&more);
+    drop_file(b"selected.evidence",&one);
+    selection(b"selected.evidence",0,&cert_codes::BUNDLE_MISSING,&one);
+    put(b"selected.evidence",&one,b"");
+    selection(b"selected.evidence",1024,&cert_codes::BUNDLE_DIGEST,&one);
+}
+
+#[test]
+fn rejects_anything_else() uses alloc, env, fs, io {
+    let b = sample();
+    let d: &[u8] = b"x.evidence";
+    let first = cert_evidence::digest(&b,0);
+    let name = hex(&first);
+    written(&b,&d);
+    put(&d,&name,b"tampered");
+    refused(&d,&cert_codes::BUNDLE_DIGEST);
+    written(&b,&d);
+    put(&d,b".DS_Store",b"x");
+    refused(&d,&cert_codes::BUNDLE_UNEXPECTED);
+    written(&b,&d);
+    put(&d,b"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",b"x");
+    refused(&d,&cert_codes::BUNDLE_UNEXPECTED);
+    written(&b,&d);
+    put(&d,b"sha256:0000000000000000000000000000000000000000000000000000000000000000",b"x");
+    refused(&d,&cert_codes::BUNDLE_UNEXPECTED);
+    written(&b,&d);
+    that(cert_files::create_directory(b"x.evidence/0000000000000000000000000000000000000000000000000000000000000000") == 0);
+    refused(&d,&cert_codes::BUNDLE_UNEXPECTED);
+}
+
+#[test]
+fn links_are_refused() uses alloc, env, fs, io {
+    let b = sample();
+    written(&b,b"y.evidence");
+    cleared(b"link.evidence");
+    that(host_calls::sys_symlink(b"y.evidence",b"link.evidence") == 0);
+    refused(b"link.evidence",&cert_codes::BUNDLE_NOT_DIR);
+    cleared(b"elsewhere");
+    that(host::write_new(b"elsewhere",b"x",0o666) == 0);
+    let digest = cert_digest::of(b"evidence",b"x");
+    let name = hex(&digest);
+    let path = cert_files::join(b"y.evidence",&name);
+    that(host_calls::sys_symlink(b"../elsewhere",&path) == 0);
+    refused(b"y.evidence",&cert_codes::BUNDLE_UNEXPECTED);
+}
+
+// An open handle, so that a mode without access can be undone.
+fn held(path: &[u8], kind: u32) -> i64 uses fs { let h = os_open(&path,path.len(),kind); that(h >= 0); h }
+
+#[test]
+fn what_cannot_be_read_is_an_access_error() uses alloc, env, fs, io {
+    let b = sample();
+    let d: &[u8] = b"z.evidence";
+    written(&b,&d);
+    let first = cert_evidence::digest(&b,0);
+    let name = hex(&first);
+    let path = cert_files::join(&d,&name);
+    let file = held(&path,0);
+    that(host_calls::sys_chmod(file,0) == 0);
+    let again = os_open(&path,path.len(),0);
+    // The superuser reads every file.
+    if again >= 0 { return; }
+    refused(&d,&cert_codes::BUNDLE_IO);
+    that(host_calls::sys_chmod(file,0o600) == 0);
+    let folder = held(&d,6);
+    that(host_calls::sys_chmod(folder,0) == 0);
+    refused(&d,&cert_codes::BUNDLE_IO);
+    that(host_calls::sys_chmod(folder,0o700) == 0);
+}
