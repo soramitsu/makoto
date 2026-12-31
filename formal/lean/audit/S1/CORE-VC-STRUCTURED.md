@@ -131,9 +131,12 @@ SHA-256 values are pinned separately from the proof report.
 
 The compiler and test executable match the [field audit](../NativeProof/FIELD-SLICES.md).
 The test is [native_proof::audit::export](../../../../crates/kamotsu/src/native_proof/audit.rs).
-The [observer](production.rs) uses the [library build helper](production/operations.sh).
-To build candidates from a frozen checkout with its own target directory,
-run the following from its root. A different toolchain, checkout path or
+The archived [observer](production.rs) used the build helper from the
+original revision. Reproduce these identities only in that frozen checkout.
+The current [Makoto observer](observers/production.mkt) has a different
+identity and cannot substitute for the pinned executable in this packet.
+Run the following from the original checkout with its own target directory.
+A different toolchain, checkout path or
 source revision can change binary identities. The native comparison
 refuses different tools before running them.
 

@@ -1324,7 +1324,7 @@ jobs:
         run: KAMOTSU="$PWD/target/debug/kamotsu" LEAN_BIN="$(dirname "$(command -v lean)")" sh formal/native/reconciliation/trajectory.sh --controls
       - &makoto_seed
         name: Verify and build the pinned Makoto compiler for audit tools
-        run: |
+        run: &build_makoto_seed |
           mkdir -p target/toolchain
           gzip -dc toolchain/seed.c.gz > "$RUNNER_TEMP/seed.c"
           echo "$(cat toolchain/seed.sha256)  $RUNNER_TEMP/seed.c" | sha256sum -c -
@@ -1476,6 +1476,16 @@ jobs:
       - name: Replay signed endpoint, joined length and disjoint read proofs
         run: cargo test --release --locked --offline -p kamotsu --lib -- joined_lengths_after_repeated_slice_and_box_calls joined_slice_reads_ signed_ranges_ signed_rectangles_
       - *pinned_lean
+      - &s1_release_observer
+        name: Build the S1 production observer once for the release checks
+        env:
+          OBSERVER_RELEASE: '1'
+        run: &build_s1_observer |
+          observer="$RUNNER_TEMP/s1-production"
+          bash formal/lean/audit/S1/production.sh compile production "$observer" "$OBSERVER_RELEASE"
+          chmod 0555 "$observer"
+          sha256sum "$observer"
+          echo "S1_PRODUCTION_OBSERVER=$observer" >> "$GITHUB_ENV"
       - name: Check S1 execution, generated rules and independently verified 0.2 releases
         run: bash formal/lean/audit/S1/check.sh --release --controls --jobs 2 --kamotsu target/release/kamotsu
       - name: Check S1 reservation, allocation failure and storage lifetimes
@@ -1502,6 +1512,7 @@ jobs:
       - *makoto_seed
       - *pinned_lean
       - *observer_driver
+      - *s1_release_observer
       - name: Derive execution from ordered rules 2 statements and check three faulty programs
         run: bash formal/lean/audit/S1/core_vc.sh --release --controls --jobs 2 --kamotsu target/release/kamotsu
       - name: Check the eleven integer carriers, interval endpoints and signed negation
@@ -1522,6 +1533,8 @@ jobs:
           # libraries. Each build still checks every witness locally.
           KAMOTSU_EVIDENCE_CACHE: ${{ runner.temp }}/driver-evidence
         run: |
+          # The standalone observer controls use a separate unoptimized build.
+          unset S1_PRODUCTION_OBSERVER
           export KAMOTSU="$PWD/target/release/kamotsu"
           cargo build --release --locked --offline -p makotoc --bin makotoc
           export MAKOTOC="$PWD/target/release/makotoc"
@@ -1681,6 +1694,10 @@ jobs:
           install -m 0555 target/release/kamotsu "$out/kamotsu"
           install -m 0555 "$harness" "$out/harness"
       - *pinned_lean
+      - name: Build the unoptimized S1 production observer once for the direct receipts
+        env:
+          OBSERVER_RELEASE: '0'
+        run: *build_s1_observer
       - name: Build every proof import and check the Minimum receipts and inventory
         run: |
           out="$RUNNER_TEMP/s1-receipts"
@@ -1832,9 +1849,15 @@ jobs:
           /usr/bin/python3 -B libraries/studies/host-callers/check_primitives.py
       - name: Check field and digest trials under wide slice bounds
         run: /usr/bin/python3 -B libraries/studies/host-callers/fields/check.py --controls
+      - name: Verify and build the pinned Makoto compiler for stream checks
+        if: matrix.runner == 'ubuntu-24.04'
+        run: *build_makoto_seed
       - name: Check the BLAKE3 stream, carry proofs and reference outputs
         if: matrix.runner == 'ubuntu-24.04'
-        run: /usr/bin/python3 -B libraries/studies/host-callers/diagnostics/blake3.py --controls
+        run: |
+          cp "$RUNNER_TEMP/seed.c" target/toolchain/seed.c
+          sh toolchain/tools.sh target/toolchain/makoto-seed target/toolchain toolchain --through-checked
+          /usr/bin/python3 -B libraries/studies/host-callers/diagnostics/blake3.py --controls
       - name: Verify the pinned record readers and reject altered proof weights
         run: /usr/bin/python3 -B libraries/studies/host-callers/check_records.py --controls
       - name: Verify committee bitmap proofs and compare compiled signer decisions
