@@ -2,6 +2,8 @@
 
 From the repository root, select a Kamotsu built from the reviewed
 checkout. Use one executable for all three reports and their comparison.
+Set `MAKOTO_SEED` to the verified compiler or use the default
+`target/toolchain/makoto-seed`.
 
 ```sh
 k=$(command -v kamotsu)
@@ -13,6 +15,20 @@ KAMOTSU="$k" bash formal/lean/audit/NativeProof/linked_library_coverage.sh \
     --kamotsu "$k" --text "$out/text.json" --collections "$out/collections.json" \
     --kvstore "$out/kvstore.json" --report-controls --remaining "$out/remaining.tsv"
 ```
+
+The [store observer](../production/linked_store.mkt) checks every
+statement for embedded NUL bytes before writing the delimited stream.
+Its marker search splits the candidate positions and checks the left
+half first. This preserves the earliest match without rechecking every
+earlier position at every byte. On the same macOS arm64 host and checked
+text Core, the observer took 0.08 seconds compared with 5.76 seconds
+for the earlier loop. All 299,762 output bytes, diagnostics and exit
+status matched across the 206 statements.
+
+The linked service job builds the front end, C emitter, store observer
+and execution observer once in its private directory. It records their
+hashes and reuses the read-only executables. Each audit still generates
+its own Core, statements and mutation results.
 
 The [schema reader](../evidence_schema/README.md) supplies the accepted
 translation names by checking the Rust definitions and dispatch. The

@@ -215,9 +215,10 @@ __asm__(".text\n.p2align 2\n_literal_words:\n ret\n"
         ".data_region\n .long 1,2,3,4\n.end_data_region\n ret\n");
 void (*const makoto_core_entries[])(unsigned char *,const unsigned char *,size_t) = {copy_bytes};
 C
-cc -arch arm64 -dynamiclib -fno-builtin -D_FORTIFY_SOURCE=0 -Wl,-no_fixup_chains -Wl,-no_uuid -Wl,-adhoc_codesign \
+# The range controls below require the linker to retain the data region.
+cc -arch arm64 -dynamiclib -fno-builtin -D_FORTIFY_SOURCE=0 -Wl,-no_fixup_chains,-data_in_code_info -Wl,-no_uuid -Wl,-adhoc_codesign \
     -install_name @rpath/library.dylib loader.c -o reference/library.dylib
-cc -arch arm64 -dynamiclib -fno-builtin -D_FORTIFY_SOURCE=0 -Wl,-no_fixup_chains -Wl,-no_adhoc_codesign \
+cc -arch arm64 -dynamiclib -fno-builtin -D_FORTIFY_SOURCE=0 -Wl,-no_fixup_chains,-data_in_code_info -Wl,-no_adhoc_codesign \
     -install_name @rpath/norito loader.c -o candidate/library.dylib
 install_name_tool -id @rpath/library.dylib candidate/library.dylib
 # signature.mkt checks 16 KiB pages and an empty eight-byte CMS wrapper.
@@ -266,12 +267,29 @@ echo "Darwin loader comparison and all six altered images checked"
 # Shorten the literal range, then move its start while keeping its end.
 # The number of ranges stays the same. Every copy is signed again, so an
 # unchanged one must still pass and the range is the only other difference.
-pos=$(otool -l "$b" | awk '$2=="LC_DATA_IN_CODE" {data=1} data && $1=="dataoff" {print $2;exit}')
-size=$(otool -l "$b" | awk '$2=="LC_DATA_IN_CODE" {data=1} data && $1=="datasize" {print $2;exit}')
-[ "$size" = 8 ]
-start=$(od -An -tu4 -j "$pos" -N 4 "$b" | tr -d ' ')
-length=$(od -An -tu2 -j "$((pos+4))" -N 2 "$b" | tr -d ' ')
-[ "$length" = 16 ]
+otool -l "$b" > commands
+awk '
+    $1 == "cmd" { data = ($2 == "LC_DATA_IN_CODE"); count += data }
+    data && $1 == "dataoff" { pos = $2 }
+    data && $1 == "datasize" { size = $2 }
+    END {
+        if (count != 1 || pos !~ /^[0-9]+$/ || size != 8) {
+            print "Expected one 8-byte LC_DATA_IN_CODE entry, got", count+0, "commands, offset", pos, "size", size > "/dev/stderr"
+            exit 1
+        }
+        print pos
+    }
+' commands > range-offset
+read -r pos < range-offset
+# Darwin od versions differ in whitespace and zero padding. Read each
+# unsigned field in decimal before doing shell arithmetic.
+start=$(od -An -tu4 -j "$pos" -N 4 "$b" | awk 'NF {print $1+0}')
+length=$(od -An -tu2 -j "$((pos+4))" -N 2 "$b" | awk 'NF {print $1+0}')
+if [ "$length" != 16 ] || [ -z "$start" ] ||
+    [ "$(xxd -p -s "$start" -l 16 "$b")" != 01000000020000000300000004000000 ]; then
+    echo "Expected four literal words at the recorded offset, got start=$start length=$length" >&2
+    exit 1
+fi
 for change in '0 0' '0 4' '4 4'; do
     lo=$((start + ${change% *}))
     n=$((length - ${change#* }))
@@ -286,7 +304,7 @@ for change in '0 0' '0 4' '4 4'; do
         "$check" compare "$a" damaged >/dev/null
     else
         reject compare "$a" damaged
-        grep -q 'changed dynamic bindings, fixups, exports or instruction ranges' err
+        grep -q 'changed dynamic bindings, fixups, exports or instruction ranges' err || { cat err >&2; exit 1; }
     fi
 done
 echo 'Literal range start and length changes refused'

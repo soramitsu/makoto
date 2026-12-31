@@ -1388,7 +1388,8 @@ jobs:
   linked-service-proofs:
     if: github.event_name != 'workflow_dispatch'
     runs-on: ubuntu-24.04
-    timeout-minutes: 90
+    # Include the full linked statement replay and the separate mutation suite.
+    timeout-minutes: 150
     env: &proof_environment
       RUSTUP_TOOLCHAIN: 1.94.1
       KAMOTSU: ${{ github.workspace }}/target/release/kamotsu
@@ -1436,6 +1437,21 @@ jobs:
           done
       - name: Check Ukehi obligations, loop initialization and moved switch inputs
         run: cargo test --release --locked --offline -p ukehi
+      - name: Build the Makoto front end, emitter and observers once for the linked audits
+        run: |
+          root="$PWD"
+          work="$RUNNER_TEMP/linked-service-proofs/tools"
+          mkdir "$work"
+          source formal/lean/audit/NativeProof/production/tools.sh
+          production_makotoc
+          production_emitter
+          production_observer linked_store LINKED_STORE
+          production_observer execution EXECUTION_OBSERVER
+          for name in MAKOTOC CORE_EMIT_C LINKED_STORE EXECUTION_OBSERVER; do
+            chmod 0555 "${!name}"
+            sha256sum "${!name}"
+            echo "$name=${!name}" >> "$GITHUB_ENV"
+          done
       - name: Check generated wide division against the arithmetic model
         run: bash formal/lean/audit/NativeProof/wide_division.sh --mutations
       - name: Check all emitted obligations and reject changed reports
