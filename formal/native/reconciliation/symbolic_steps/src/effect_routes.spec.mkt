@@ -1,0 +1,90 @@
+use solver_terms::Terms;
+use solver_terms::blank;
+use solver_session::Session;
+use solver_session::idle;
+use instruction_effects::Effect;
+use instruction_effects::nothing;
+use batch_model::Model;
+use batch_model::unnamed;
+
+/// A path of the native effects through the batch of 989 instructions.
+/// Values are terms, and the largest number is an undefined one. Stack
+/// slot k is k words below the initial stack pointer. reason is the first
+/// refusal and stored the count of published totals.
+pub struct Run {
+    pub reg: Vec<usize>,
+    pub stack: Vec<usize>,
+    pub out: Vec<usize>,
+    pub path: Vec<usize>,
+    pub safety: Vec<usize>,
+    pub reads: Vec<usize>,
+    pub reason: Vec<u8>,
+    pub stored: usize,
+    pub entry: bool,
+}
+spec fn unstarted() -> Run {
+    Run { reg:[], stack:[], out:[], path:[], safety:[], reads:[], reason:[], stored:0, entry:false }
+}
+spec fn publishing() -> Run {
+    Run { reg:[], stack:[], out:[], path:[], safety:[], reads:[], reason:[], stored:1, entry:false }
+}
+
+/// The state at the entry, or at a loop head with its live locations.
+pub fn start(t: &mut Terms, m: &Model, root: usize) -> Option<Run> uses alloc
+    ensures match result { Some(r) => r.entry == (root == 0) && r.stored == 0, None => true, };
+example start(blank() => blank(),unnamed(),0) admits None;
+example start(blank() => blank(),unnamed(),0) forbids Some(publishing());
+
+/// The effects of the instruction at an index of the batch.
+pub fn effect_at(t: &mut Terms, raw: &[u8], pc: usize) -> Option<Effect> uses alloc
+    ensures match result { Some(_) => raw.len() >= 4, None => true, };
+example effect_at(blank() => blank(),[],0) admits None;
+example effect_at(blank() => blank(),[],0) forbids Some(nothing());
+
+/// Execute one instruction and return its destination. None has a reason
+/// unless memory ran out.
+pub fn execute(s: &mut Session, m: &Model, r: &mut Run, e: &Effect) -> Option<usize> uses alloc,io
+    ensures match result { Some(_) => old(r).reg.len() == 66, None => true, };
+example execute(idle() => idle(),unnamed(),unstarted() => unstarted(),nothing()) admits None;
+example execute(idle() => idle(),unnamed(),unstarted() => unstarted(),nothing()) forbids Some(0);
+
+/// The terms of a simplified 64-bit sum, or none if a part is narrower.
+pub fn summands(s: &mut Session, a: usize) -> Option<Vec<usize>> uses alloc,io
+    ensures match result { Some(list) => a != 18446744073709551615 && list.len() <= 4096, None => true, };
+example summands(idle() => idle(),0) admits None;
+example summands(idle() => idle(),18446744073709551615) forbids Some([]);
+
+/// The indexes of the kinds that occur in each term, as JSON. The index
+/// 257 is any other constant.
+pub fn occurrences(t: &mut Terms, kinds: &[usize], list: &[usize]) -> Option<Vec<u8>> uses alloc
+    ensures match result { Some(text) => text.len() > 0, None => true, };
+example occurrences(blank() => blank(),[],[]) admits None;
+example occurrences(blank() => blank(),[],[]) forbids Some([]);
+
+/// Prove that each term is the comparison of neighbors that order names,
+/// and that order names all 256. The result is empty or a refusal.
+pub fn contributions(s: &mut Session, kinds: &[usize], list: &[usize], order: &[usize]) -> Option<Vec<u8>> uses alloc,io
+    ensures match result { Some(text) => text.len() > 0 || (order.len() == 256 && list.len() == 256 && kinds.len() == 257), None => true, };
+example contributions(idle() => idle(),[],[],[]) admits None;
+example contributions(idle() => idle(),[],[],[]) forbids Some([]);
+
+/// Check the count in X8 before the instruction after the selector, and
+/// replace it by an arbitrary one.
+pub fn abstracted(s: &mut Session, m: &Model, r: &mut Run, order: &[usize]) -> Option<()> uses alloc,io
+    ensures match result { Some(_) => order.len() == 256, None => true, };
+example abstracted(idle() => idle(),unnamed(),unstarted() => unstarted(),[]) admits None;
+example abstracted(idle() => idle(),unnamed(),unstarted() => unstarted(),[]) forbids Some(());
+
+/// Displacements of the destinations from the entry of the batch. A
+/// return has none.
+pub fn destinations(t: &Terms, e: &Effect, target: usize) -> Option<Vec<i64>> uses alloc
+    ensures match result { Some(list) => list.len() <= 2, None => true, };
+example destinations(blank(),nothing(),0) admits None;
+example destinations(blank(),nothing(),0) forbids Some([0i64,0i64,0i64]);
+
+/// The violation of a path from root to end as one proposition. End -1
+/// is the return.
+pub fn violation(s: &mut Session, m: &Model, r: &mut Run, root: usize, end: i64) -> Option<usize> uses alloc,io
+    ensures match result { Some(_) => old(r).reg.len() == 66, None => true, };
+example violation(idle() => idle(),unnamed(),unstarted() => unstarted(),0,-1) admits None;
+example violation(idle() => idle(),unnamed(),unstarted() => unstarted(),0,-1) forbids Some(0);

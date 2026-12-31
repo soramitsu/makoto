@@ -1,0 +1,234 @@
+use access_state::copied;
+use access_state::refuse;
+use access_state::held;
+use access_state::hold;
+use access_state::load;
+use access_walk::Bindings;
+use access_walk::original;
+use access_walk::offset;
+use access_walk::bind;
+use access_walk::known;
+use access_walk::evaluate;
+use runtime_paths::fetch;
+use runtime_paths::same;
+use runtime_paths::advance;
+use runtime_paths::stack_at;
+use runtime_paths::image_at;
+use instruction_effects::change;
+use solver_session::decide;
+use solver_terms::literal;
+use solver_terms::variable;
+use solver_terms::pair;
+use solver_terms::choose;
+use solver_terms::width;
+
+const PC: usize = 65;
+const SP: usize = 31;
+const HIGH: u64 = 9223372036854775808;
+
+fn push(list: &mut Vec<usize>, value: i64) -> Option<()> uses alloc {
+    let room = vec_try_reserve(&mut list,1);
+    if !room { return None; }
+    vec_push(&mut list,value as% usize);
+    Some(())
+}
+
+fn fail(f: &mut Frame, text: &[u8]) -> Option<()> uses alloc {
+    let bad = refuse(&mut f.w.p,&text)?;
+    None
+}
+
+fn ready(s: &State, e: &Effect) -> bool {
+    for i in 0usize..e.inputs.len() {
+        let some = match held(&s,e.inputs[i]) { Some(_) => true, None => false, };
+        if !some { return false; }
+    }
+    for i in 0usize..e.changes.len() { if e.changes[i] != PC && e.changes[i] != 9 { return false; } }
+    match change(&e,9) { Some(_) => true, None => false, }
+}
+
+// One 64-bit read, followed by one 64-bit write if atomic.
+fn shaped(f: &Frame, e: &Effect, atomic: bool) -> Option<bool> {
+    if e.writes.len() != (if atomic { 2usize } else { 1usize }) { return Some(false); }
+    for i in 0usize..e.writes.len() {
+        if i >= e.values.len() || i >= e.writes.len() { return None; }
+        let bits = width(&f.w.p.s.terms,e.values[i])?;
+        if bits != 64 || e.writes[i] != i { return Some(false); }
+    }
+    Some(true)
+}
+
+pub fn shared(f: &mut Frame, s: &mut State, e: &Effect, address: i64, source: usize, atomic: bool) -> Option<usize> {
+    if !ready(&s,&e) { fail(&mut f,b"shared transfer register set")?; return None; }
+    let mut b = bind(&mut f.w,&s,&e,b"shared transfer register set",false)?;
+    let good = shaped(&f,&e,atomic)?;
+    if !good { fail(&mut f,b"shared event shape")?; return None; }
+    let place = image_at(&mut f,address)?;
+    for i in 0usize..e.addresses.len() {
+        if i >= e.addresses.len() { return None; }
+        let at = evaluate(&mut f.w,&b,e.addresses[i])?;
+        same(&mut f,at,place,b"shared address")?;
+    }
+    if e.values.len() == 0 { return None; }
+    known(&mut b,e.values[0],source)?;
+    if atomic {
+        if e.values.len() < 2 { return None; }
+        let one = literal(&mut f.w.p.s.terms,1,64)?;
+        let more = pair(&mut f.w.p.s.terms,b"bvadd",source,one)?;
+        let stored = evaluate(&mut f.w,&b,e.values[1])?;
+        same(&mut f,stored,more,b"atomic increment")?;
+    }
+    let expression = change(&e,9)?;
+    let value = evaluate(&mut f.w,&b,expression)?;
+    hold(&mut s,9,value)?;
+    same(&mut f,value,source,b"shared result")?;
+    let target = change(&e,PC)?;
+    let next = evaluate(&mut f.w,&b,target)?;
+    if e.writes.len() != (if atomic { 2usize } else { 1usize }) { return None; }
+    Some(next)
+}
+
+fn register_is(f: &mut Frame, s: &State, key: usize, value: usize, label: &[u8]) -> Option<()> uses alloc,io {
+    let a = match held(&s,key) { Some(x) => x, None => usize::MAX, };
+    if a == usize::MAX { return fail(&mut f,&label); }
+    same(&mut f,a,value,&label)
+}
+
+// The branch after the counter depends on the sign of the old count only.
+fn dispatched(f: &mut Frame, target: usize, count: usize, plan: &Plan) -> Option<usize> uses alloc,io {
+    if plan.pcs.len() != 20 { return None; }
+    let limit = literal(&mut f.w.p.s.terms,HIGH,64)?;
+    let many = pair(&mut f.w.p.s.terms,b"bvuge",count,limit)?;
+    let far = image_at(&mut f,plan.pcs[9] as% i64)?;
+    let near = image_at(&mut f,plan.pcs[2] as% i64)?;
+    let expected = choose(&mut f.w.p.s.terms,many,far,near)?;
+    let elsewhere = pair(&mut f.w.p.s.terms,b"distinct",target,expected)?;
+    let claims = [elsewhere];
+    let verdict = decide(&mut f.w.p.s,&claims,10000)?;
+    if verdict != 0 { fail(&mut f,b"counter dispatch")?; return None; }
+    for i in 0usize..plan.counts.len() {
+        if i >= plan.counts.len() { return None; }
+        let value = plan.counts[i];
+        let n = literal(&mut f.w.p.s.terms,value,64)?;
+        let from = [count];
+        let to = [n];
+        let place = solver_terms::substitute(&mut f.w.p.s.terms,target,&from,&to)?;
+        same(&mut f,place,if value >= HIGH { far } else { near },b"old counter boundary")?;
+    }
+    Some(elsewhere)
+}
+
+// Add every access of an instruction to the list as three numbers.
+fn observed(f: &mut Frame, s: &State, e: &Effect, events: &mut Vec<usize>) -> Option<()> uses alloc,io {
+    if e.writes.len() == 0 { return Some(()); }
+    let b = bind(&mut f.w,&s,&e,b"undefined register",false)?;
+    for i in 0usize..e.writes.len() {
+        if i >= e.writes.len() || i >= e.addresses.len() || i >= e.values.len() { return None; }
+        let writes = e.writes[i];
+        let bits = width(&f.w.p.s.terms,e.values[i])?;
+        let address = evaluate(&mut f.w,&b,e.addresses[i])?;
+        let stack = f.w.stack;
+        let at = offset(&mut f.w,address,stack)?;
+        push(&mut events,if writes != 0 { 1 } else { 0 })?;
+        push(&mut events,if at.known { at.at } else { 1048576 })?;
+        push(&mut events,(bits%1024/8) as i64)?;
+    }
+    Some(())
+}
+
+fn stores_only(events: &[usize], slots: &[usize]) -> bool {
+    if events.len()%3 != 0 || events.len()/3 != slots.len() { return false; }
+    for i in 0usize..slots.len() {
+        let at = 3 *% i;
+        if at >= events.len() || events.len()-at < 3 { return false; }
+        if events[at] != 1 || events[at+1] != slots[i] || events[at+2] != 8 { return false; }
+    }
+    true
+}
+
+fn low_end(f: &mut Frame, t: &State, target: usize, resolver: usize, plan: &Plan) -> Option<()> uses alloc,io {
+    same(&mut f,target,resolver,b"TLV call")?;
+    let argument = image_at(&mut f,plan.resolver)?;
+    register_is(&mut f,&t,0,argument,b"TLV argument")?;
+    let block = stack_at(&mut f,-368)?;
+    register_is(&mut f,&t,8,block,b"TLV argument")?;
+    let one = literal(&mut f.w.p.s.terms,1,64)?;
+    register_is(&mut f,&t,19,one,b"TLV argument")?;
+    let zero = literal(&mut f.w.p.s.terms,0,64)?;
+    register_is(&mut f,&t,23,zero,b"TLV argument")
+}
+
+fn high_end(f: &mut Frame, t: &State, target: usize, plan: &Plan) -> Option<()> uses alloc,io {
+    let next = image_at(&mut f,plan.high)?;
+    same(&mut f,target,next,b"diagnostic call")?;
+    let constant = image_at(&mut f,plan.constant)?;
+    register_is(&mut f,&t,1,constant,b"diagnostic constant")?;
+    if plan.slots.len() != plan.diagnostic.len() { return None; }
+    for i in 0usize..plan.slots.len() {
+        if i >= plan.slots.len() || i >= plan.diagnostic.len() { return None; }
+        let cell = load(&mut f.w.p,&t,plan.slots[i] as% i64,8)?;
+        let to = plan.diagnostic[i] as% i64;
+        let mut expected = 0usize;
+        if to < 0 { expected = stack_at(&mut f,to)?; } else { expected = image_at(&mut f,to)?; }
+        same(&mut f,cell,expected,b"diagnostic pointer")?;
+    }
+    Some(())
+}
+
+fn arm(f: &mut Frame, s: &State, data: &[u8], plan: &Plan, high: bool) -> Option<()> uses alloc,io {
+    let mut t = copied(&s)?;
+    let resolver = variable(&mut f.w.p.s.terms,b"tlv_bootstrap",64)?;
+    let mut events: Vec<usize> = vec_new();
+    let first = if high { 9usize } else { 2usize };
+    let last = if high { 20usize } else { 9usize };
+    let mut target = 0usize;
+    let mut site = 0usize;
+    for i in first..last {
+        if plan.pcs.len() != 20 { return None; }
+        let pc = plan.pcs[i];
+        let e = fetch(&mut f,&data,pc)?;
+        if pc == plan.pcs[7] { target = shared(&mut f,&mut t,&e,plan.resolver,resolver,false)?; }
+        else {
+            observed(&mut f,&t,&e,&mut events)?;
+            target = advance(&mut f,&mut t,&e,plan.bottom,false)?;
+        }
+        site = pc;
+        if i+1 != last {
+            let next = image_at(&mut f,(pc as% i64) +% 4)?;
+            same(&mut f,target,next,b"counter fallthrough")?;
+        }
+    }
+    let bottom = stack_at(&mut f,plan.bottom)?;
+    register_is(&mut f,&t,SP,bottom,b"counter SP")?;
+    let platform = original(&f.w,18)?;
+    register_is(&mut f,&t,18,platform,b"platform register")?;
+    let back = image_at(&mut f,(site as% i64) +% 4)?;
+    register_is(&mut f,&t,30,back,b"counter LR")?;
+    let good = if high { stores_only(&events,&plan.slots) } else { events.len() == 0 };
+    if !good { return fail(&mut f,b"counter stack stores"); }
+    if high { return high_end(&mut f,&t,target,&plan); }
+    low_end(&mut f,&t,target,resolver,&plan)
+}
+
+pub fn continuation(f: &mut Frame, before: &State, data: &[u8], sequence: &[usize], plan: &Plan) -> Option<usize> {
+    if plan.pcs.len() != 20 { return None; }
+    let mut agreed = sequence.len() == 20;
+    for i in 0usize..sequence.len() {
+        if i < plan.pcs.len() && i < sequence.len() { if sequence[i] != plan.pcs[i] { agreed = false; } }
+    }
+    if !agreed { fail(&mut f,b"counter pc sequence")?; return None; }
+    let before_count = variable(&mut f.w.p.s.terms,b"event_old",64)?;
+    let mut s = copied(&before)?;
+    let first = fetch(&mut f,&data,plan.pcs[0])?;
+    let after = shared(&mut f,&mut s,&first,plan.counter,before_count,true)?;
+    if plan.pcs.len() != 20 { return None; }
+    let next = image_at(&mut f,plan.pcs[1] as% i64)?;
+    same(&mut f,after,next,b"atomic next")?;
+    let second = fetch(&mut f,&data,plan.pcs[1])?;
+    let target = advance(&mut f,&mut s,&second,plan.bottom,false)?;
+    let elsewhere = dispatched(&mut f,target,before_count,&plan)?;
+    arm(&mut f,&s,&data,&plan,false)?;
+    arm(&mut f,&s,&data,&plan,true)?;
+    if plan.pcs.len() != 20 || sequence.len() != 20 { return None; }
+    Some(elsewhere)
+}

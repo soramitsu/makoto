@@ -1,0 +1,71 @@
+/// The operands of one A64 instruction, named and ordered as in the
+/// assembly syntax with its preferred aliases. This decoder is separate
+/// from the audited one and from the Sail and SLEIGH models. It covers
+/// the instructions in the measured code and refuses all others.
+///
+/// Operand k has kind 1 for a register, 2 for an immediate and 3 for the
+/// memory operand. Registers are 64 times the bank plus the number, with
+/// banks x, w, v, q, d, s, h and b. Number 31 is the zero register in the
+/// first two banks and 32 is the stack pointer.
+pub struct Instruction {
+    pub address: u64,
+    pub word: u32,
+    pub mnemonic: Vec<u8>,
+    /// 0 without a condition, otherwise the condition code plus one.
+    pub condition: usize,
+    pub update_flags: bool,
+    pub writeback: bool,
+    pub post_index: bool,
+    pub count: usize,
+    pub kind: [usize;4],
+    pub reg: [usize;4],
+    /// Immediates and the memory displacement, as two's complement.
+    pub value: [u64;4],
+    /// 0 none, 1 LSL, 3 LSR, 4 ASR, 5 ROR.
+    pub shift: [usize;4],
+    pub amount: [usize;4],
+    /// 0 none, 1 UXTB, 2 UXTH, 3 UXTW, 4 UXTX, 5 SXTB, 6 SXTH, 7 SXTW, 8 SXTX.
+    pub extend: [usize;4],
+    /// Lane count and element bits as count * 128 + bits, or 0.
+    pub lanes: [usize;4],
+    /// The element number plus one, or 0.
+    pub element: [usize;4],
+    /// Memory index register plus one, or 0.
+    pub index: usize,
+}
+
+/// Records for the specification examples here and in other modules.
+pub spec fn unread() -> Instruction {
+    Instruction { address:0, word:0, mnemonic:[], condition:0, update_flags:false, writeback:false,
+        post_index:false, count:0, kind:[0,0,0,0], reg:[0,0,0,0], value:[0,0,0,0], shift:[0,0,0,0],
+        amount:[0,0,0,0], extend:[0,0,0,0], lanes:[0,0,0,0], element:[0,0,0,0], index:0 }
+}
+
+spec fn overfull() -> Instruction {
+    Instruction { address:0, word:0, mnemonic:[], condition:0, update_flags:false, writeback:false,
+        post_index:false, count:5, kind:[0,0,0,0], reg:[0,0,0,0], value:[0,0,0,0], shift:[0,0,0,0],
+        amount:[0,0,0,0], extend:[0,0,0,0], lanes:[0,0,0,0], element:[0,0,0,0], index:0 }
+}
+
+/// Decode a word at its address, which fixes the branch targets.
+pub fn decode(address: u64, word: u32) -> Option<Instruction> uses alloc
+    ensures match result {
+        Some(ins) => ins.address == address && ins.word == word && ins.count <= 4,
+        None => true,
+    };
+example decode(1,0xd65f03c0) admits None;
+example decode(1,0xd65f03c0) forbids Some(unread());
+
+/// The assembly name of a register, with fp and lr for x29 and x30.
+pub fn register_name(reg: usize) -> Option<Vec<u8>> uses alloc
+    ensures match result { Some(text) => reg < 512 && text.len() > 0, None => true, };
+example register_name(512) admits None;
+example register_name(512) forbids Some([]);
+
+/// One JSON row of the decoded fields: mnemonic, condition, flags,
+/// writeback, post index and operands. Memory rows hold the base, index,
+/// displacement, shift, amount and extension.
+pub fn row(ins: &Instruction) -> Option<Vec<u8>> uses alloc
+    ensures match result { Some(text) => ins.count <= 4 && text.len() > 0, None => true, };
+example row(overfull()) admits None;
+example row(overfull()) forbids Some([]);

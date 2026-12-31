@@ -1,0 +1,413 @@
+// usage, under solver_terms/run.sh:
+//   safety OUTPUT REQUESTS SPANS
+//   caller OUTPUT ADAPTER CLOSURE EDITS
+//   access OUTPUT BATCH ADAPTER CLOSURE EDITS
+use std::file_args::read_argument;
+use std::file_args::path_argument;
+use std::bytes::equal;
+use access_state::State;
+use access_state::blank_state;
+use access_state::refuse;
+use access_state::reset;
+use access_state::postpone;
+use access_state::resume;
+use access_state::refusal;
+use access_state::held;
+use access_state::hold;
+use access_state::forget;
+use access_state::live;
+use access_state::store;
+use access_state::load;
+use access_walk::Walk;
+use access_walk::walk;
+use access_walk::declare;
+use access_walk::entry;
+use access_walk::cut;
+use access_walk::step;
+use access_walk::edge;
+use access_walk::finished;
+use access_walk::original;
+use access_walk::explore;
+use access_walk::survey;
+use access_caller::caller;
+use access_caller::chain;
+use instruction_operands::decode;
+use instruction_effects::Effect;
+use instruction_effects::effects;
+use instruction_effects::key_name;
+use solver_terms::Terms;
+use solver_terms::literal;
+use solver_terms::pair;
+use solver_terms::unary;
+use solver_terms::constant;
+use std::json_value::array_offsets;
+use std::json_value::string;
+use std::json_value::unsigned;
+use std::json_value::signed;
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use std::byte_writer::finish;
+
+fn small(doc: &[u8], at: usize) -> Option<usize> {
+    let n = unsigned(&doc,at)?;
+    if n > 1099511627776 { return None; }
+    Some(n as usize)
+}
+
+fn register(name: &[u8]) -> Option<usize> uses alloc {
+    for k in 0usize..66 {
+        let text = key_name(k)?;
+        if equal(&text,&name) { return Some(k); }
+    }
+    None
+}
+
+fn refused(w: &mut Walk, text: &[u8]) -> Option<()> uses alloc {
+    let bad = refuse(&mut w.p,&text)?;
+    None
+}
+
+fn decodable(address: u64, word: u32) -> bool uses alloc {
+    match decode(address,word) { Some(_) => true, None => false, }
+}
+
+fn instruction(w: &mut Walk, address: u64, word: u32) -> Option<Effect> uses alloc {
+    if !decodable(address,word) {
+        let bad = refuse(&mut w.p,b"incomplete disassembly")?;
+        return None;
+    }
+    let ins = decode(address,word)?;
+    effects(&mut w.p.s.terms,&ins,false)
+}
+
+// Fact kind over the row and the row count.
+fn suppose(w: &mut Walk, s: &mut State, name: &[u8], a: usize, b: usize) -> Option<()> uses alloc {
+    let fact = pair(&mut w.p.s.terms,&name,a,b)?;
+    let room = vec_try_reserve(&mut s.facts,1);
+    if !room { return None; }
+    vec_push(&mut s.facts,fact);
+    Some(())
+}
+
+fn number_term(w: &mut Walk, value: u64) -> Option<usize> uses alloc { literal(&mut w.p.s.terms,value,64) }
+
+fn moved(w: &mut Walk, s: &mut State, head: usize, phase: usize) -> Option<()> uses alloc,io {
+    w.p.pc = head;
+    if w.lengths.len() == 0 { return None; }
+    let rows = w.lengths[0];
+    if phase >= 1 {
+        let i = held(&s,8)?;
+        let one = number_term(&mut w,1)?;
+        let next = pair(&mut w.p.s.terms,b"bvadd",i,one)?;
+        hold(&mut s,8,next)?;
+        if phase == 2 { suppose(&mut w,&mut s,b"distinct",next,rows)?; }
+    }
+    edge(&mut w,&s,head,head)
+}
+
+fn ending(w: &mut Walk, s: &mut State, doc: &[u8], row: &[usize]) -> Option<()> uses alloc,io {
+    if row.len() != 5 { return None; }
+    w.p.pc = small(&doc,row[1])?;
+    let count = unsigned(&doc,row[2])?;
+    let status = unsigned(&doc,row[3])?;
+    let written = small(&doc,row[4])?;
+    s.written = written;
+    let a = number_term(&mut w,count)?;
+    let b = number_term(&mut w,status)?;
+    hold(&mut s,0,a)?;
+    hold(&mut s,1,b)?;
+    let back = original(&w,30)?;
+    finished(&mut w,&s,0,back)
+}
+
+fn put_boolean(out: &mut Writer, yes: bool) uses alloc { if yes { put(&mut out,b"true"); } else { put(&mut out,b"false"); } }
+
+// One request that needs a state. The caller prints the refusal.
+fn request(w: &mut Walk, s: &mut State, out: &mut Writer, name: &[u8], doc: &[u8], row: &[usize]) -> Option<()> uses alloc,io {
+    let count = row.len();
+    if equal(&name,b"write") && count == 4 {
+        let at = signed(&doc,row[1])?;
+        let value = unsigned(&doc,row[2])?;
+        let bits = small(&doc,row[3])?;
+        let a = literal(&mut w.p.s.terms,value,bits)?;
+        store(&mut w.p,&mut s,at,a)?;
+    } else if equal(&name,b"read") && count == 3 {
+        let at = signed(&doc,row[1])?;
+        let size = small(&doc,row[2])?;
+        let a = load(&mut w.p,&s,at,size)?;
+        let r = solver_session::simplify(&mut w.p.s,a)?;
+        let value = constant(&w.p.s.terms,r)?;
+        number(&mut out,value[0]);
+        return Some(());
+    } else if equal(&name,b"live") && count == 2 {
+        let at = signed(&doc,row[1])?;
+        put_boolean(&mut out,live(&s,at));
+        return Some(());
+    } else if equal(&name,b"step") && count == 3 {
+        let pc = small(&doc,row[1])?;
+        let word = small(&doc,row[2])?;
+        if pc > 65536 || word > 4294967295 { return None; }
+        w.p.pc = pc;
+        let e = instruction(&mut w,281040+4*(pc as u64),word as u32)?;
+        if e.problem.len() > 0 { return refused(&mut w,&e.problem); }
+        let b = step(&mut w,&mut s,&e)?;
+    } else if equal(&name,b"backedge") && count == 2 {
+        let head = small(&doc,row[1])?;
+        moved(&mut w,&mut s,head,0)?;
+    } else if equal(&name,b"spill") && count == 3 {
+        let at = signed(&doc,row[1])?;
+        let key = string(&doc,row[2])?;
+        let k = register(&key)?;
+        let a = original(&w,k)?;
+        store(&mut w.p,&mut s,at,a)?;
+    } else if equal(&name,b"drop") && count == 2 {
+        let key = string(&doc,row[1])?;
+        let k = register(&key)?;
+        let gone = forget(&mut s,k);
+        if !gone { return None; }
+    } else if equal(&name,b"at_end") && count == 1 {
+        if w.lengths.len() == 0 { return None; }
+        let i = w.row;
+        let rows = w.lengths[0];
+        suppose(&mut w,&mut s,b"=",i,rows)?;
+    } else if equal(&name,b"minimum") && count == 2 {
+        let value = unsigned(&doc,row[1])?;
+        let b = number_term(&mut w,value)?;
+        if w.lengths.len() == 0 { return None; }
+        let rows = w.lengths[0];
+        suppose(&mut w,&mut s,b"bvuge",rows,b)?;
+    } else if equal(&name,b"finish") { ending(&mut w,&mut s,&doc,&row)?; }
+    else { return refused(&mut w,b"unknown memory request"); }
+    put(&mut out,b"null");
+    Some(())
+}
+
+fn invalid(w: &mut Walk) -> Option<State> uses alloc {
+    let mut s = entry(&mut w)?;
+    let wrong = unary(&mut w.p.s.terms,b"not",w.valid)?;
+    let room = vec_try_reserve(&mut s.facts,1);
+    if !room { return None; }
+    vec_push(&mut s.facts,wrong);
+    Some(s)
+}
+
+fn quoted(out: &mut Writer, text: &[u8]) uses alloc {
+    put(&mut out,b"\"");
+    put(&mut out,&text);
+    put(&mut out,b"\"");
+}
+
+// Print the refusal of a request, if there is one.
+fn close(w: &mut Walk, out: &mut Writer, good: bool) -> Option<()> uses alloc {
+    if good { return Some(()); }
+    let text = refusal(&w.p)?;
+    quoted(&mut out,&text);
+    let ready = reset(&mut w.p);
+    if ready { Some(()) } else { None }
+}
+
+// The state that a request starts from.
+fn opened(w: &mut Walk, name: &[u8], pc: usize) -> Option<State> uses alloc {
+    if equal(&name,b"cut") { return cut(&mut w,pc); }
+    if equal(&name,b"invalid_shape") { return invalid(&mut w); }
+    blank_state()
+}
+
+fn answers(requests: &[u8], spans: &[u8]) -> Option<Vec<u8>> uses alloc,io {
+    let doc = std::json_text::compact(&requests)?;
+    let rows = array_offsets(&doc,0)?;
+    let mut w = walk();
+    declare(&mut w)?;
+    let start = blank_state()?;
+    let mut kept: Vec<usize> = vec_new();
+    let mut depth = postpone(&mut kept,0,&start,b"",0)?;
+    let mut out = writer();
+    put(&mut out,b"[");
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        let row = array_offsets(&doc,rows[i])?;
+        if row.len() == 0 { return None; }
+        if i > 0 { put(&mut out,b","); }
+        let name = string(&doc,row[0])?;
+        if equal(&name,b"heads") { put(&mut out,b"[84,761,805]"); }
+        else if equal(&name,b"spans") { put(&mut out,&spans); }
+        else if equal(&name,b"empty") || equal(&name,b"cut") || equal(&name,b"invalid_shape") {
+            let mut pc = 0usize;
+            if row.len() > 1 { pc = small(&doc,row[1])?; }
+            let next = opened(&mut w,&name,pc)?;
+            depth = postpone(&mut kept,0,&next,b"",0)?;
+            put(&mut out,b"null");
+        } else if equal(&name,b"edge") {
+            if row.len() != 3 { return None; }
+            let pc = small(&doc,row[1])?;
+            let phase = small(&doc,row[2])?;
+            let mut other = cut(&mut w,pc)?;
+            let done = moved(&mut w,&mut other,pc,phase);
+            let good = match done { Some(_) => true, None => false, };
+            if good { put(&mut out,b"null"); }
+            close(&mut w,&mut out,good)?;
+        } else {
+            let mut s = resume(&kept,depth)?;
+            let done = request(&mut w,&mut s,&mut out,&name,&doc,&row);
+            let good = match done { Some(_) => true, None => false, };
+            close(&mut w,&mut out,good)?;
+            depth = postpone(&mut kept,0,&s,b"",0)?;
+        }
+    }
+    put(&mut out,b"]");
+    let text = finish(out)?;
+    if text.len() == 0 { return None; }
+    Some(text)
+}
+
+const NONE: usize = 1048576;
+
+// A copy of a body with one other word.
+fn body(raw: &[u8], change: usize, word: u32) -> Option<Vec<u8>> uses alloc {
+    if raw.len()%4 != 0 || raw.len() > 65536 { return None; }
+    let mut out = std::bytes::copy(&raw)?;
+    if change != NONE {
+        if change >= raw.len()/4 { return None; }
+        for k in 0usize..4 {
+            let at = 4*change+k;
+            if at >= out.len() { return None; }
+            out[at] = (word >> ((8*(k%4)) as u32)) as% u8;
+        }
+    }
+    Some(out)
+}
+
+fn batch_report(w: &mut Walk, out: &mut Writer, raw: &[u8]) -> Option<()> uses alloc,io {
+    let mut report: Vec<u8> = vec_new();
+    let done = survey(&mut w,&raw,&mut report);
+    let good = match done { Some(_) => true, None => false, };
+    if good { put(&mut out,&report); }
+    close(&mut w,&mut out,good)
+}
+
+fn batch_edit(w: &mut Walk, raw: &[u8], pc: usize, word: u32, start: usize) -> Option<()> uses alloc,io {
+    let code = body(&raw,pc,word)?;
+    explore(&mut w,&code,start)
+}
+
+// The report of the closure and the adapter, or the refusal in quotes.
+fn caller_report(out: &mut Writer, adapter: &[u8], closure: &[u8]) -> Option<bool> uses alloc,io {
+    let mut c = caller();
+    let mut report: Vec<u8> = vec_new();
+    let done = chain(&mut c,&closure,&adapter,&mut report);
+    let good = match done { Some(_) => true, None => false, };
+    if good { put(&mut out,&report); }
+    close(&mut c.w,&mut out,good)?;
+    Some(good)
+}
+
+// The refusal of an edited caller. A report must not follow the edit.
+fn caller_edit(out: &mut Writer, adapter: &[u8], closure: &[u8], inner: bool, pc: usize, word: u32) -> Option<()> uses alloc,io {
+    let first = body(&adapter,if inner { pc } else { NONE },word)?;
+    let second = body(&closure,if inner { NONE } else { pc },word)?;
+    let mut c = caller();
+    let mut unused: Vec<u8> = vec_new();
+    let done = chain(&mut c,&second,&first,&mut unused);
+    let good = match done { Some(_) => true, None => false, };
+    if good { put(&mut out,b"null"); }
+    close(&mut c.w,&mut out,good)
+}
+
+fn faults(out: &mut Writer, batch: &[u8], adapter: &[u8], closure: &[u8], edits: &[u8], callers: bool) -> Option<()> uses alloc,io {
+    let doc = std::json_text::compact(&edits)?;
+    let rows = array_offsets(&doc,0)?;
+    let mut first = true;
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        let row = array_offsets(&doc,rows[i])?;
+        if row.len() != 4 { return None; }
+        let name = string(&doc,row[0])?;
+        let pc = small(&doc,row[1])?;
+        let word = small(&doc,row[2])?;
+        let start = small(&doc,row[3])?;
+        if word > 4294967295 { return None; }
+        let zone = if equal(&name,b"batch") { 0usize } else if equal(&name,b"adapter") { 1 } else { 2 };
+        if zone != 0 || !callers {
+            if !first { put(&mut out,b","); }
+            first = false;
+            if zone == 0 {
+                let mut w = walk();
+                declare(&mut w)?;
+                let done = batch_edit(&mut w,&batch,pc,word as u32,start);
+                let good = match done { Some(_) => true, None => false, };
+                if good { put(&mut out,b"null"); }
+                close(&mut w,&mut out,good)?;
+            } else {
+                caller_edit(&mut out,&adapter,&closure,zone == 1,pc,word as u32)?;
+            }
+        }
+    }
+    Some(())
+}
+
+fn callers(adapter: &[u8], closure: &[u8], edits: &[u8]) -> Option<Vec<u8>> uses alloc,io {
+    let mut out = writer();
+    put(&mut out,b"[");
+    let good = caller_report(&mut out,&adapter,&closure)?;
+    if edits.len() > 0 {
+        put(&mut out,b",\n[");
+        faults(&mut out,b"",&adapter,&closure,&edits,true)?;
+        put(&mut out,b"]");
+    }
+    put(&mut out,b"]\n");
+    let text = finish(out)?;
+    if text.len() == 0 { return None; }
+    Some(text)
+}
+
+fn audit(batch: &[u8], adapter: &[u8], closure: &[u8], edits: &[u8]) -> Option<Vec<u8>> uses alloc,io {
+    let mut out = writer();
+    let mut w = walk();
+    declare(&mut w)?;
+    put(&mut out,b"[");
+    batch_report(&mut w,&mut out,&batch)?;
+    put(&mut out,b",\n");
+    let good = caller_report(&mut out,&adapter,&closure)?;
+    if edits.len() > 0 {
+        put(&mut out,b",\n[");
+        faults(&mut out,&batch,&adapter,&closure,&edits,false)?;
+        put(&mut out,b"]");
+    }
+    put(&mut out,b"]\n");
+    let text = finish(out)?;
+    if text.len() == 0 { return None; }
+    Some(text)
+}
+
+fn save(report: &[u8]) -> Option<()> uses alloc,env,fs {
+    let path = path_argument(2)?;
+    match std::fs::write_new(&path,&report) { Ok(_) => Some(()), Err(_) => None, }
+}
+
+// Every mode writes one JSON array to a new file.
+fn run() -> Option<()> uses alloc,env,fs,io {
+    let mode = path_argument(1)?;
+    let first = read_argument(3,268435456)?;
+    let second = read_argument(4,268435456)?;
+    if equal(&mode,b"safety") {
+        let report = answers(&first,&second)?;
+        return save(&report);
+    }
+    let third = read_argument(5,1048576)?;
+    if equal(&mode,b"caller") {
+        let report = callers(&first,&second,&third)?;
+        return save(&report);
+    }
+    if equal(&mode,b"access") {
+        let edits = read_argument(6,65536)?;
+        let report = audit(&first,&second,&third,&edits)?;
+        return save(&report);
+    }
+    None
+}
+
+fn main() -> u8 uses alloc,env,fs,io {
+    match run() { Some(_) => 0, None => { eprint_bytes(b"instruction observation failed\n"); 1 }, }
+}

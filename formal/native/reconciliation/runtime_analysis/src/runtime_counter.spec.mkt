@@ -1,0 +1,44 @@
+use access_state::State;
+use access_state::nowhere;
+use runtime_paths::Frame;
+use runtime_paths::unframed;
+use instruction_effects::Effect;
+use instruction_effects::nothing;
+
+/// The two paths after the shared panic counter, as relocation plan
+/// gives them. Addresses are offsets in the image or from the stack.
+pub struct Plan {
+    /// Two common instructions, seven for the low path and the high path.
+    pub pcs: Vec<usize>,
+    /// Counter values that are substituted on their own.
+    pub counts: Vec<u64>,
+    /// Where the high path stores pointers, and which. Both are signed
+    /// numbers in two's complement.
+    pub slots: Vec<usize>,
+    pub diagnostic: Vec<usize>,
+    pub counter: i64,
+    pub resolver: i64,
+    pub constant: i64,
+    pub high: i64,
+    pub bottom: i64,
+}
+
+spec fn unplanned() -> Plan {
+    Plan { pcs:[], counts:[], slots:[], diagnostic:[], counter:0, resolver:0, constant:0, high:0, bottom:0 }
+}
+
+/// Execute an instruction that reads one shared 64-bit word, and with
+/// atomic also stores it increased by one. The answer is the next address.
+pub fn shared(f: &mut Frame, s: &mut State, e: &Effect, address: i64, source: usize, atomic: bool) -> Option<usize> uses alloc,io
+    ensures match result { Some(_) => e.writes.len() == (if atomic { 2 } else { 1 }), None => true, };
+example shared(unframed() => unframed(),nowhere() => nowhere(),nothing(),0,0,false) admits None;
+example shared(unframed() => unframed(),nowhere() => nowhere(),nothing(),0,0,false) forbids Some(0);
+
+/// Follow both paths from the state before the counter for every old
+/// count and every resolver address. The sequence must be that of the
+/// plan. The answer is the claim that the first branch goes elsewhere,
+/// which has no model.
+pub fn continuation(f: &mut Frame, before: &State, data: &[u8], sequence: &[usize], plan: &Plan) -> Option<usize> uses alloc,io
+    ensures match result { Some(_) => plan.pcs.len() == 20 && sequence.len() == 20, None => true, };
+example continuation(unframed() => unframed(),nowhere(),b"",[],unplanned()) admits None;
+example continuation(unframed() => unframed(),nowhere(),b"",[],unplanned()) forbids Some(0);
