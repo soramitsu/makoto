@@ -57,7 +57,7 @@ test "$(digest <parts)" = d6ef5abfe8befe31ead7992deaeab41c9747e604bec4f05f9128b7
 # A changed table differs in data and in nothing else.
 printf 'def program := #[\n  1,\n  2]\n' >left
 printf 'def program := #[\n  1,\n  3]\n' >right
-"$reader" table left right
+test "$("$reader" table left right)" = ok
 refuse 'changed table' table left left
 printf 'def changed := #[\n  1,\n  2]\n' >right
 refuse 'changed table' table left right
@@ -68,7 +68,7 @@ refuse 'changed table' table left right
 mkdir apart
 printf 'theorem a : programs = p12a := rfl\n' >apart/A.lean
 printf 'theorem b : p12 = 1 := rfl\n' >apart/B.lean
-"$reader" apart apart A
+test "$("$reader" apart apart A)" = ok
 refuse 'use of the program' apart apart A B
 
 printf '{"A.lean":"%s"}\n' "$(digest <apart/A.lean)" >want

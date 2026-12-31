@@ -44,7 +44,7 @@ refuse 'generated C digest' fields pinned model.c
 # A recorded report has to name the states of this reader.
 printf '{"bytes":%s,"cases":668,"exceptions":347,"inputs":"%s"}\n' 38 \
     fc688c8026195e6e67a83ce86f71561ae6fa7bc7fe9e343726f7cc7fecb15f15 >report
-"$reader" recorded flags report
+test "$("$reader" recorded flags report)" = ok
 sed 's/"cases":668/"cases":667/' report >changed
 refuse 'changed test states' recorded flags changed
 echo 'Matched 3,012 states.'

@@ -7,12 +7,43 @@
 # The number of jobs without --jobs.
 default_jobs=3
 
-# Replace the EXIT trap of proof_start. The macOS shell gives status 0 after
-# an unset variable or a syntax error, so only a run that sets finished=yes
-# at its end may succeed.
+# The macOS shell gives status 0 after an unset variable or a syntax error,
+# so only a run that sets finished=yes at its end may succeed. The mark of
+# proof_fail is a failure as well. Some hosts replace the trap of proof_host.sh.
 guard() {
     finished=
-    trap 'status=$?; rm -rf "$work"; [ "$status" = 0 ] || exit "$status"; [ "$finished" = yes ] || exit 1' EXIT
+    trap 'status=$?; [ ! -e "$work/broken" ] || [ "$status" != 0 ] || status=1; rm -rf "$work"
+        [ "$status" = 0 ] || exit "$status"; [ "$finished" = yes ] || exit 1' EXIT
+}
+
+# A program that ends with 0 and prints nothing has failed.
+silent() { echo 'invalid Core inputs' >&2; return 1; }
+
+# ask PROGRAM ARGUMENT... prints the answer of a reader.
+ask() {
+    "$@" >"$work/tmp/answer" || return $?
+    [ -s "$work/tmp/answer" ] || silent || return 1
+    cat "$work/tmp/answer"
+}
+
+# check PROGRAM ARGUMENT... runs a check without a result. It answers ok.
+check() {
+    verdict=$(ask "$@") || return $?
+    [ "$verdict" = ok ] || silent
+}
+
+# quoted TEXT prints a JSON string. The text comes from a $( ), which hides
+# a failure. No digest is empty.
+quoted() {
+    [ -n "$1" ] || silent || return 1
+    printf '"%s"\n' "$1"
+}
+
+# pinned FILE LIMIT DIGEST prints a file with that digest. An empty digest is
+# a lookup that failed. proof_archive would read the file unchecked.
+pinned() {
+    [ -n "$3" ] || silent || return 1
+    proof_archive read "$1" "$2" "$3"
 }
 
 misuse() { usage >&2; echo "${0##*/}: error: $1" >&2; exit 2; }
@@ -97,7 +128,11 @@ member_reader() {
 }
 
 # The content of a gzip file with one member and nothing after it.
-restored() { "$gzip_member" "$1" 367001600 "$2" || exit 1; }
+restored() {
+    rm -f "$2"
+    "$gzip_member" "$1" 367001600 "$2" || exit 1
+    [ -e "$2" ] || proof_die 'invalid IR gzip'
+}
 
 absolute() {
     (CDPATH='' cd -- "$1" 2>/dev/null && pwd -P) || proof_die "missing directory $1"
@@ -166,7 +201,7 @@ image() { lower "$@" || proof_die "$(cat "$work/reason")"; }
 alter() {
     rm -rf "$work/changed"
     mkdir "$work/changed"
-    edited=$("$semantics_listing" change "$1" "$2" "$3" "$plan" "$4/armv9.ll" "$4/sail.c.ll" \
+    edited=$(ask "$semantics_listing" change "$1" "$2" "$3" "$plan" "$4/armv9.ll" "$4/sail.c.ll" \
         "$4/sail_failure.c.ll" "$work/changed/new") || exit 1
     for name in armv9 sail.c sail_failure.c; do
         if [ "$name" = "$edited" ]; then mv "$work/changed/new" "$work/changed/$name.ll"
@@ -174,7 +209,12 @@ alter() {
     done
 }
 
-rows() { jq --arg s "$1" --arg t "$2" '.[$s][$t] | length' "$plan"; }
+# The number of controls of one kind. There is no kind without any.
+rows() {
+    count=$(jq --arg s "$1" --arg t "$2" '.[$s][$t] | length' "$plan") || exit 1
+    case $count in ''|0|*[!0-9]*) proof_die "missing controls $1 $2" ;; esac
+    echo "$count"
+}
 
 # Every malformed text in the plan has to be refused with a reason.
 malformed() {
@@ -226,7 +266,7 @@ exit_code() { if [ "$1" -gt 128 ]; then echo "-$(($1 - 128))"; else echo "$1"; f
 # or a limit ended rejects nothing, whatever it printed before.
 refused() {
     [ "$status" -le 1 ] || failed "unexpected Lean exit $(exit_code "$status") for $3" 1200
-    "$semantics_controls" failure "$1" "$2" "$3" "$status" "$4" "$proof/run.log"
+    check "$semantics_controls" failure "$1" "$2" "$3" "$status" "$4" "$proof/run.log"
 }
 
 # Compile without a warning, then replay the module in the kernel. Keep the
@@ -272,7 +312,7 @@ interpret() {
 # The digests of the files that the record lists for this driver.
 current() {
     # shellcheck disable=SC2046
-    "$semantics_controls" files "$here" $(jq -r --arg s "$1" '.[$s].current | keys[]' "$cases") \
+    ask "$semantics_controls" files "$here" $(jq -r --arg s "$1" '.[$s].current | keys[]' "$cases") \
         >"$work/$1.current" || exit 1
 }
 
@@ -287,12 +327,12 @@ authenticate() {
         identity=$2
         jq -n --arg k "semantics_$1.py" --arg v "$2" '{($k): $v}' >"$work/$1.recorded"
     fi
-    "$semantics_records" "$1" "$cases" "$work/$1.current" "$work/$1.recorded" >/dev/null || exit 1
+    ask "$semantics_records" "$1" "$cases" "$work/$1.current" "$work/$1.recorded" >/dev/null || exit 1
     printf '"%s"\n' "$identity" >"$work/driver.json"
 }
 
 # A new report records the files of its own run.
 identify() {
     current "$1"
-    printf '"%s"\n' "$(sha256 "$work/$1.current")" >"$work/driver.json"
+    quoted "$(sha256 "$work/$1.current")" >"$work/driver.json"
 }

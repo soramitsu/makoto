@@ -36,7 +36,7 @@ pinned=$here/semantics_controls/plan.json
 plan=$work/plan.json
 proof=$work/proof
 reached=d5274ced48c5b8d48ee993d53de96ea3eedca73849db95003d6858895c828716
-"$semantics_controls" plan "$pinned" >"$plan"
+ask "$semantics_controls" plan "$pinned" >"$plan"
 modules=$(jq -r '.threaded.modules[]' "$plan")
 mkdir "$work/sources" "$work/transcripts"
 for name in $modules; do cp "$here/$name.lean" "$work/sources/"; done
@@ -46,9 +46,9 @@ report() {
     sized "$bodies/report.json" 1048576
     proof_validate "$work/sources" "$work/transcripts"
     # shellcheck disable=SC2086
-    "$semantics_controls" digests "$work/sources" $modules >"$work/modules.json"
+    ask "$semantics_controls" digests "$work/sources" $modules >"$work/modules.json"
     printf '"%s"\n' "$reached" >"$work/parent.json"
-    printf '"%s"\n' "$(sha256 "$bodies/report.json")" >"$work/bodies.json"
+    quoted "$(sha256 "$bodies/report.json")" >"$work/bodies.json"
     printf '%s\n' "$audited" >"$work/claims.json"
     jq '[.threaded.proofs, .threaded.changes | length]' "$plan" >"$work/counts.json"
     joined parent "$work/parent.json" modules "$work/modules.json" logs "$work/logs.json" \
@@ -106,7 +106,7 @@ i=0
 while [ "$i" -lt "$total" ]; do
     row=$(jq -r --argjson i "$i" '.threaded.proofs[$i] | "\(.[0]) \(.[3])"' "$plan")
     name=${row%% *} theorem=${row#* }
-    "$semantics_controls" statement "$pinned" threaded "$i" "$here/$name.lean" >"$proof/Changed.lean"
+    ask "$semantics_controls" statement "$pinned" threaded "$i" "$here/$name.lean" >"$proof/Changed.lean"
     lean_run lean -j1 Changed.lean
     refused threaded Changed "$theorem" "$proof/Changed.lean"
     echo "Rejected altered statement in $theorem"

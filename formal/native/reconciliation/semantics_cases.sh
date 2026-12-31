@@ -3,8 +3,9 @@
 #
 # A case has the arguments, the text of the files that they name and either
 # the output or the refusal. The retired Python drivers gave both. A null
-# refusal stands for an exception without a message of its own. Each FILE is
-# there in every call under its own name.
+# refusal stands for an exception without a message of its own. An empty
+# output stands for a function without a result, where the reader answers ok.
+# Each FILE is there in every call under its own name.
 set -eu
 # Bash keeps set -e inside $( ) only in this mode.
 [ -z "${BASH_VERSION:-}" ] || set -o posix
@@ -36,7 +37,7 @@ while [ "$n" -lt "$total" ]; do
     (set +e; "$reader" "$@" >../output 2>../reason; exit $?) || code=$?
     kind=$(jq -r 'if has("output") then "output" else "refusal" end' ../case)
     if [ "$kind" = output ]; then
-        jq -j .output ../case >../want
+        jq -j 'if .output == "" then "ok\n" else .output end' ../case >../want
         test "$code" = 0 && cmp ../want ../output
     else
         jq -r '.refusal // empty' ../case >../want

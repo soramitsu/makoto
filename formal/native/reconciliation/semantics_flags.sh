@@ -44,15 +44,15 @@ proof=$work/proof
 image=SemanticsFlagImage
 reached=d5274ced48c5b8d48ee993d53de96ea3eedca73849db95003d6858895c828716
 
-"$semantics_controls" plan "$pinned" >"$plan"
+ask "$semantics_controls" plan "$pinned" >"$plan"
 modules=$(jq -r '.flags.modules[]' "$plan")
 earlier=$(jq -r '.flags.earlier[]' "$plan")
 listings "$semantics" "$work/listings"
 mkdir "$work/small" "$work/earlier" "$work/base" "$work/new"
-"$semantics_listing" narrow flags "$plan" "$work/listings/armv9.ll" "$work/listings/sail.c.ll" \
+check "$semantics_listing" narrow flags "$plan" "$work/listings/armv9.ll" "$work/listings/sail.c.ll" \
     "$work/listings/sail_failure.c.ll" "$work/small"
-"$semantics_states" clauses bodies "$plan" "$sail"
-"$semantics_states" clauses flags "$plan" "$sail"
+check "$semantics_states" clauses bodies "$plan" "$sail"
+check "$semantics_states" clauses flags "$plan" "$sail"
 
 # The earlier modules that this proof imports match their own reports.
 image extracted bodies "$work/small" "$work/old.json"
@@ -65,7 +65,7 @@ for name in $earlier; do
     [ "$name" = SemanticsImage ] || cp "$here/$name.lean" "$work/earlier/"
 done
 # shellcheck disable=SC2086
-"$semantics_controls" digests "$work/earlier" $earlier >"$work/earlier.json"
+ask "$semantics_controls" digests "$work/earlier" $earlier >"$work/earlier.json"
 jq -n --slurpfile b "$bodies/report.json" --slurpfile r "$runtime/report.json" --slurpfile plan "$plan" \
     '$plan[0].flags.earlier | map({key: ., value: (if . == "RuntimeMixedModel"
         then $r[0].files[. + ".lean"] else $b[0].modules[.] end)}) | from_entries' >"$work/tmp/want"
@@ -74,8 +74,8 @@ cmp -s "$work/want.json" "$work/earlier.json" || proof_die 'changed earlier modu
 
 image extracted flags "$work/small" "$work/image.json"
 proof_value "$work/image.json" /source >"$work/new/$image.lean"
-"$semantics_states" fields pinned "$model" >"$work/fields"
-"$semantics_states" layout flags "$plan" "$work/image.json" "$work/fields" "$work/old.json" "$model"
+ask "$semantics_states" fields pinned "$model" >"$work/fields"
+check "$semantics_states" layout flags "$plan" "$work/image.json" "$work/fields" "$work/old.json" "$model"
 
 # The modules below the two roots.
 sh "$here/semantics_link.sh" --modules --semantics "$semantics" --integrated "$integrated" --packet "$packet" \
@@ -95,22 +95,22 @@ while [ -n "$queue" ]; do
 done
 below=$(cd "$work/base" && printf '%s\n' *.lean | sed 's/\.lean$//')
 # shellcheck disable=SC2086
-"$semantics_controls" digests "$work/base" $below >"$work/below.json"
-"$semantics_listing" facts "$plan" "$work/image.json" "$work/base/InnerJoinRows.lean" "$work/listings/armv9.ll" \
+ask "$semantics_controls" digests "$work/base" $below >"$work/below.json"
+ask "$semantics_listing" facts "$plan" "$work/image.json" "$work/base/InnerJoinRows.lean" "$work/listings/armv9.ll" \
     "$work/listings/sail.c.ll" "$work/listings/sail_failure.c.ll" >"$work/facts.json"
 echo 'Matched the LLVM text, C layout, Sail clauses and earlier modules.'
 
 for name in $modules; do [ "$name" = "$image" ] || cp "$here/$name.lean" "$work/new/"; done
 report() {
     # shellcheck disable=SC2086
-    "$semantics_controls" digests "$work/new" $modules >"$work/modules.json"
-    "$semantics_controls" audit "$pinned" "$work/logs.json" "$work/new" >"$work/claims.json"
+    ask "$semantics_controls" digests "$work/new" $modules >"$work/modules.json"
+    ask "$semantics_controls" audit "$pinned" "$work/logs.json" "$work/new" >"$work/claims.json"
     proof_json "$work/image.json" /summary >"$work/summary.json"
     proof_json "$work/facts.json" /reach >"$work/reach.json"
     proof_json "$work/facts.json" /census >"$work/census.json"
     printf '"%s"\n' "$reached" >"$work/parent.json"
-    printf '"%s"\n' "$(sha256 "$bodies/report.json")" >"$work/bodies.json"
-    "$semantics_states" recorded flags "$work/native.json"
+    quoted "$(sha256 "$bodies/report.json")" >"$work/bodies.json"
+    check "$semantics_states" recorded flags "$work/native.json"
     jq '[.flags.malformed, .flags.proofs, .flags.changes | length]' "$plan" >"$work/counts.json"
     joined below "$work/below.json" summary "$work/summary.json" reach "$work/reach.json" \
         census "$work/census.json" earlier "$work/earlier.json" bodies "$work/bodies.json" \
@@ -126,7 +126,7 @@ if [ -n "$archive" ]; then
     proof_json "$old" /logs >"$work/logs.json"
     proof_json "$old" /native >"$work/native.json"
     member "$old" /drivers >"$work/flags.recorded"
-    "$semantics_records" flags "$cases" "$work/flags.current" "$work/flags.recorded" >"$work/drivers.json"
+    ask "$semantics_records" flags "$cases" "$work/flags.current" "$work/flags.recorded" >"$work/drivers.json"
     report "$work/drivers.json"
     cmp -s "$work/report.json" "$old" || proof_die 'changed report'
     sized "$archive/$image.lean" 1048576
@@ -145,7 +145,7 @@ lean=$(absolute "$prefix")/bin
 if [ -n "$closure" ]; then
     compiled "$closure" "$proof"
 else
-    proof_archive read "$semantics/reached/report.json" 4194304 "$reached" >"$work/tmp/parent" || exit 1
+    pinned "$semantics/reached/report.json" 4194304 "$reached" >"$work/tmp/parent" || exit 1
     proof_lean "$lean"
     proof_replay "$work/base" "$proof" "$jobs"
     mv "$proof"/logs/*.log "$proof/"
@@ -166,27 +166,27 @@ for name in $modules; do
 done
 # shellcheck disable=SC2086
 transcripts $modules >"$work/logs.json"
-"$semantics_controls" audit "$pinned" "$work/logs.json" "$work/new" >"$work/claims.json"
+ask "$semantics_controls" audit "$pinned" "$work/logs.json" "$work/new" >"$work/claims.json"
 
 # Compare compiled code with the interpreter on named blocks and on bytes.
 trial=$work/trial
 mkdir "$trial"
 cp "$work/small/armv9.ll" "$trial/flags.ll"
 cp "$work/small/sail.c.ll" "$work/small/sail_failure.c.ll" "$trial/"
-"$semantics_states" program flags "$plan" "$work/image.json" "$work/fields" "$here/semantics_states/flags.c.in" \
+ask "$semantics_states" program flags "$plan" "$work/image.json" "$work/fields" "$here/semantics_states/flags.c.in" \
     >"$trial/native.c"
 (cd "$trial" && "$cc" -O0 -w -I "$gmp/include" native.c flags.ll sail.c.ll sail_failure.c.ll -L "$gmp/lib" -lgmp \
     -o native) || proof_die 'native decoders'
-"$semantics_states" inputs flags >"$trial/inputs"
+ask "$semantics_states" inputs flags >"$trial/inputs"
 # Freed memory is overwritten, so a later read of it would show.
 code=0
 # A stopped child would move the shared offset of a regular file back.
 # shellcheck disable=SC2002
 cat "$trial/inputs" | MallocScribble=1 "$trial/native" >"$trial/native.out" 2>"$trial/native.err" || code=$?
 [ "$code" = 0 ] || proof_die "native decoders $(exit_code "$code")"
-"$semantics_states" stops flags "$trial/native.out" "$trial/native.err" "$work/small/armv9.ll"
+check "$semantics_states" stops flags "$trial/native.out" "$trial/native.err" "$work/small/armv9.ll"
 interpret flags 600
-"$semantics_states" results flags "$trial/inputs" "$trial/native.out" "$trial/lean.out" >"$work/native.json"
+ask "$semantics_states" results flags "$trial/inputs" "$trial/native.out" "$trial/lean.out" >"$work/native.json"
 jq -r '"Matched compiled and interpreted code on \(.cases) states, \(.bytes) of them in bytes, with \(.exceptions) exceptions and \(.stops) stops."' \
     "$work/native.json"
 
@@ -200,7 +200,7 @@ fails() {
 jq -r '[.flags.proofs[], .flags.changes[] | .[-2:]] | reduce .[] as $x ([]; if index([$x]) then . else . + [$x] end)
     | .[] | join(" ")' "$plan" >"$work/goals"
 while read -r goal theorem; do
-    "$semantics_controls" until "$work/new/$goal.lean" "$theorem" >"$work/$goal.$theorem.lean"
+    ask "$semantics_controls" until "$work/new/$goal.lean" "$theorem" >"$work/$goal.$theorem.lean"
     lean_build Changed "$work/$goal.$theorem.lean"
     [ "$status" = 0 ] || failed "shortened module for $theorem" 600
 done <"$work/goals"
@@ -212,9 +212,9 @@ while [ "$i" -lt "$total" ]; do
     name=${row%% *} theorem=${row##* }
     goal=${row#* }
     goal=${goal% *}
-    "$semantics_controls" statement "$pinned" flags "$i" "$work/new/$name.lean" >"$work/changed.lean"
+    ask "$semantics_controls" statement "$pinned" flags "$i" "$work/new/$name.lean" >"$work/changed.lean"
     if [ "$name" = "$goal" ]; then
-        "$semantics_controls" until "$work/changed.lean" "$theorem" >"$work/short.lean"
+        ask "$semantics_controls" until "$work/changed.lean" "$theorem" >"$work/short.lean"
         fails "$work/short.lean" "$theorem"
     else
         cp "$proof/$name.olean" "$work/before"
@@ -227,7 +227,7 @@ while [ "$i" -lt "$total" ]; do
     i=$((i+1))
 done
 # The modules between the image and the proofs use its tables only.
-"$semantics_controls" apart "$work/new" SemanticsFlagHeap SemanticsFlagInstance
+check "$semantics_controls" apart "$work/new" SemanticsFlagHeap SemanticsFlagInstance
 total=$(rows flags changes)
 i=0
 while [ "$i" -lt "$total" ]; do
@@ -238,7 +238,7 @@ while [ "$i" -lt "$total" ]; do
     alter flags changes "$i" "$work/small"
     image extracted flags "$work/changed" "$work/packet"
     proof_value "$work/packet" /source >"$work/changed.lean"
-    "$semantics_controls" table "$work/new/$image.lean" "$work/changed.lean"
+    check "$semantics_controls" table "$work/new/$image.lean" "$work/changed.lean"
     lean_build "$image" "$work/changed.lean"
     [ "$status" = 0 ] || failed 'changed image' 600
     fails "$work/$goal.$theorem.lean" "$theorem"

@@ -26,7 +26,7 @@ lean=$lean_bin
 [ -n "$out" ] || paired
 readers semantics_extract bit_repair gzip_member
 
-proof_archive read "$flow/report.json" 1048576 "$(report_pin flow)" >/dev/null || exit 1
+pinned "$flow/report.json" 1048576 "$(report_pin flow)" >/dev/null || exit 1
 if [ -n "$out" ]; then
     [ -n "$build" ] && [ -n "$gmp" ] && [ -n "$lean" ] || proof_die 'need --build, --gmp and --lean-bin'
     joint "$packet" "$arm" "$build"
@@ -34,18 +34,18 @@ else joint "$packet" "$arm"
 fi
 
 # The listings of the qualified object.
-proof_archive read "$ir/report.json" 1048576 "$(report_pin ir)" >/dev/null || exit 1
+pinned "$ir/report.json" 1048576 "$(report_pin ir)" >/dev/null || exit 1
 mkdir "$work/ir"
 jq -r '.modules | to_entries[] | "\(.key) \(.value)"' "$plan" >"$work/modules"
 while read -r name want; do
     restored "$ir/$name.gz" "$work/ir/$name"
     [ "$(sha256 "$work/ir/$name")" = "$want" ] || proof_die "wrong IR $name"
 done <"$work/modules"
-"$semantics_extract" bits extracted "$work/ir" "$work/data/sites.json" >"$work/data/pointers.json"
+ask "$semantics_extract" bits extracted "$work/ir" "$work/data/sites.json" >"$work/data/pointers.json"
 rm -r "$work/ir"
 
-"$bit_repair" repair "$work/joint/lib/sail.c" >"$work/repaired.c"
-"$bit_repair" patch "$work/joint/lib/sail.c" >"$work/data/update.patch"
+ask "$bit_repair" repair "$work/joint/lib/sail.c" >"$work/repaired.c"
+ask "$bit_repair" patch "$work/joint/lib/sail.c" >"$work/data/update.patch"
 cp "$here/semantics_bits.c" "$work/data/trial.c"
 proof_value "$plan" /bits/original >"$work/data/original.txt"
 proof_value "$plan" /bits/candidate >"$work/data/candidate.txt"
@@ -62,13 +62,15 @@ if [ -n "$out" ]; then
     (cd "$work/link" && "$exe") >"$work/native.txt" || proof_die 'repaired runtime behavior'
     cmp -s "$work/native.txt" "$work/data/candidate.txt" || proof_die 'repaired runtime behavior'
 fi
-echo "$(proof_archive count "$work/data/sites.json") bit primitive calls" \
-    "$(proof_archive count "$work/data/pointers.json" /forwarding/closure) result handlers"
+sites=$(proof_archive count "$work/data/sites.json")
+handlers=$(proof_archive count "$work/data/pointers.json" /forwarding/closure)
+echo "$sites bit primitive calls $handlers result handlers"
 
 names=$(jq -r '.bits.modules[]' "$plan")
 for name in $names; do cp "$here/$name.lean" "$work/data/"; done
-jq --slurpfile policy "$policy" --arg before "$(sha256 "$work/joint/lib/sail.c")" \
-    --arg after "$(sha256 "$work/repaired.c")" '{parent: .reports.flow, ir: .reports.ir,
+before=$(sha256 "$work/joint/lib/sail.c")
+after=$(sha256 "$work/repaired.c")
+jq --slurpfile policy "$policy" --arg before "$before" --arg after "$after" '{parent: .reports.flow, ir: .reports.ir,
         model: $policy[0].model, object: $policy[0].object, before: $before, after: $after}' "$plan" >"$work/stats.json"
 proof_json "$plan" /bits/controls >"$work/controls.json"
 imports=$(proof_value "$plan" /bits/imports)

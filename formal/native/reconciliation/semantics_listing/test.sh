@@ -36,7 +36,7 @@ while read -r section kind number which want rest; do
     if [ "$section" = narrow ]; then
         mkdir "small-$kind"
         if [ "$kind" = bodies ]; then set -- "$plan" bodies.json; else set -- "$plan"; fi
-        "$reader" narrow "$kind" "$@" model sail failure "small-$kind" &&
+        test "$("$reader" narrow "$kind" "$@" model sail failure "small-$kind")" = ok &&
             test "$(digest <"small-$kind/armv9.ll") $(digest <"small-$kind/sail.c.ll")" = "$which $want" &&
             test "$(digest <"small-$kind/sail_failure.c.ll")" = "$rest"
     else

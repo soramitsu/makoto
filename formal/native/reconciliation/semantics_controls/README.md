@@ -14,9 +14,9 @@ version of the plan.
 | `plan PLAN` | the plan as compact JSON |
 | `statement PLAN SECTION NUMBER MODULE` | the module with one false statement |
 | `until MODULE THEOREM` | the module up to a theorem, with only the earlier theorems it needs |
-| `failure SECTION NAME THEOREM STATUS MODULE LOG` | nothing if Lean failed first inside that theorem |
-| `table LEFT RIGHT` | nothing if two program tables differ in data alone |
-| `apart FOLDER NAME...` | nothing if the proofs do not mention the program |
+| `failure SECTION NAME THEOREM STATUS MODULE LOG` | `ok` if Lean failed first inside that theorem |
+| `table LEFT RIGHT` | `ok` if two program tables differ in data alone |
+| `apart FOLDER NAME...` | `ok` if the proofs do not mention the program |
 | `audit PLAN LOGS FOLDER` | the number of theorems, with permitted axioms only |
 | `files FOLDER NAME...`, `digests FOLDER NAME...` | SHA-256 of files or of `NAME.lean` |
 

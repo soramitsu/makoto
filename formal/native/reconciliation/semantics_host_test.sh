@@ -1,7 +1,8 @@
 #!/bin/sh
 # A wrong listing counts as refused only if the reader refused it. A missing
 # reader, a crash, a failed copy and a file that cannot be written have to
-# stop the run. Small scripts take the place of the readers.
+# stop the run. So does a program that ends with 0 and prints nothing. Small
+# scripts take the place of the readers.
 set -eu
 [ -z "${BASH_VERSION:-}" ] || set -o posix
 here=$(CDPATH='' cd -- "$(dirname "$0")" && pwd)
@@ -31,6 +32,9 @@ semantics_images=$tmp/bin/lower
 malformed bodies "$tmp/small"
 finished=yes
 EOF2
+# One function of the host file.
+sed '/^malformed/,$d' "$tmp/run" >"$tmp/one"
+printf 'finished=yes\n' >>"$tmp/one"
 # A changed proof. The reader of the transcript accepts every one here.
 sed '/^malformed/,$d' "$tmp/run" >"$tmp/prove"
 cat >>"$tmp/prove" <<'EOF2'
@@ -47,6 +51,15 @@ EOF2
 run() {
     code=0
     "$shell" "$tmp/${2:-run}" "$here" "$tmp" "$1" >"$tmp/out" 2>"$tmp/err" || code=$?
+}
+# silent LABEL COMMAND: the command fails without an answer.
+silent() {
+    PROOF_READERS=$tmp/bin run "$2" one
+    reasons='invalid (Core inputs|IR gzip)|missing controls .*|proof_archive .* gave no answer'
+    if [ "$code" = 0 ] || ! grep -Eq "^($reasons|invalid proof .*|unexpected negative replay)$" "$tmp/err"; then
+        echo "$shell: a silent $1 passed" >&2
+        exit 1
+    fi
 }
 # stops LABEL COUNT: the run stops after COUNT refusals.
 stops() {
@@ -112,7 +125,13 @@ for shell in sh bash; do
     stops 'a failed copy' 0
     mv "$tmp/kept" "$tmp/small/armv9.ll"
 
-    printf 'test "$5" = 1 && grep -q ": error" "$7"\n' | stub controls
+    # A reader that prints nothing has changed and refused nothing.
+    echo 'echo changed >"$9"' | stub change
+    run ''
+    stops 'a silent change' 0
+    grep -Fxq 'invalid Core inputs' "$tmp/err"
+
+    printf 'test "$5" = 1 && grep -q ": error" "$7" && echo ok\n' | stub controls
     printf 'echo "Changed.lean:1:0: error: no"\nexit 1\n' | stub lean
     run '' prove
     test "$code" = 0
@@ -127,6 +146,38 @@ for shell in sh bash; do
     rm "$tmp/bin/lean"
     run '' prove
     stops 'a missing compiler' 0
+    printf 'echo "Changed.lean:1:0: error: no"\nexit 1\n' | stub lean
+    echo 'exit 0' | stub controls
+    run '' prove
+    stops 'a silent transcript reader' 0
+    echo 'echo yes' | stub controls
+    run '' prove
+    stops 'another answer' 0
+
+    # Every reader that the drivers share, without an answer.
+    for name in proof_archive gzip_member operand_audit; do echo 'exit 0' | stub "$name"; done
+    file='"$tmp/plan.json"'
+    silent member "member $file /x"
+    silent digest "sha256 $file"
+    silent 'digest for a report' "quoted \"\$(sha256 $file)\""
+    silent 'empty digest' 'quoted ""'
+    silent 'pinned file' "pinned $file 100 123"
+    silent 'gzip reader' "gzip_member=\$tmp/bin/gzip_member; restored $file \"\$work/tmp/copy\""
+    silent 'list of controls' 'rows bodies other'
+    mkdir -p "$tmp/false"
+    echo 'theorem a : True := trivial' >"$tmp/false/A.lean"
+    silent audit 'proof_validate "$tmp/false" "$tmp/false"'
+    # A digest that was not found must not turn the check off.
+    printf 'cat "$2"\n' | stub proof_archive
+    silent 'lost digest' "pinned $file 100 \"\""
+    # The false claims failed, but no reader confirms it.
+    printf 'case $1 in count) echo 1 ;; *) echo "[\\"a\\"]" ;; esac\n' | stub proof_archive
+    printf 'case $1 in examples) printf "1\\nexample\\n" ;; esac\n' | stub operand_audit
+    claims='lean=$tmp/bin; proof_reject "$tmp/false" imports "$tmp/plan.json"'
+    silent 'reader of false claims' "$claims"
+    printf 'case $1 in examples) printf "1\\nexample\\n" ;; *) echo 1 ;; esac\n' | stub operand_audit
+    PROOF_READERS=$tmp/bin run "$claims" one
+    test "$code" = 0
 done
 echo 'Told refused listings from failed runs.'
 finished=yes

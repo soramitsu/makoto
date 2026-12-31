@@ -82,7 +82,7 @@ extraction() {
         names=$(jq -r '.modules | keys[]' "$plan")
         for name in $names; do restored "$archive/$name.gz" "$work/ir/$name"; done
     fi
-    "$semantics_extract" flow pinned "$work/ir" "$work/data/flow.bin" >"$work/graph.json"
+    ask "$semantics_extract" flow pinned "$work/ir" "$work/data/flow.bin" >"$work/graph.json"
     [ "$(sha256 "$work/data/flow.bin")" = "$(jq -r .flow "$plan")" ] &&
         [ "$(proof_archive count "$work/graph.json" /runtime/indirect)" = 0 ] || proof_die 'changed control flow'
     jq --slurpfile policy "$policy" '{model: $policy[0].model, object: $policy[0].object,
@@ -119,7 +119,7 @@ constructors() {
     fi
     restored "$semantics/ir/armv9.ll.gz" "$work/armv9.ll"
     [ "$(sha256 "$work/armv9.ll")" = "$(jq -r '.modules["armv9.ll"]' "$plan")" ] || proof_die 'different LLVM module'
-    "$semantics_records" driver "$work/joint/armv9.c" "$work/armv9.ll" "$here/SemanticsABI.lean" \
+    ask "$semantics_records" driver "$work/joint/armv9.c" "$work/armv9.ll" "$here/SemanticsABI.lean" \
         "$here/semantics_abi.c" >"$work/data/trial.c"
     rm "$work/armv9.ll"
     component_logs
@@ -129,7 +129,7 @@ constructors() {
         closure
         joined link "$work/link.logs" pending "$work/pending.logs" expected "$work/expected.json" \
             previous "$work/previous.json" >"$work/parents.json"
-        "$semantics_records" plan "$cases" >"$work/plan.json"
+        ask "$semantics_records" plan "$cases" >"$work/plan.json"
         mkdir "$work/link"
         exe=$(joint_link policy "$gmp" "$work/data/trial.c" "$work/joint" "$work/link")
         (cd "$work/link" && "$exe") >"$work/native.txt" || proof_die 'exception tag round trip'
@@ -137,25 +137,25 @@ constructors() {
         proof_lean "$lean"
         proof_replay "$work/closure" "$work/proof" "$jobs"
         proof_archive modules "$work/proof/logs" .log >"$work/all.json" || exit 1
-        "$semantics_records" abi-logs "$work/all.json" "$work/parents.json" >"$work/logs.json"
+        ask "$semantics_records" abi-logs "$work/all.json" "$work/parents.json" >"$work/logs.json"
         proof_json "$work/plan.json" /abi/controls >"$work/controls.json"
         imports=$(proof_value "$work/plan.json" /abi/imports)
         proof_reject "$work/proof" "$imports" "$work/controls.json"
     else
-        proof_archive read "$archive/report.json" 1048576 "$(report_pin abi)" >"$work/tmp/recorded" || exit 1
+        pinned "$archive/report.json" 1048576 "$(report_pin abi)" >"$work/tmp/recorded" || exit 1
         proof_json "$work/tmp/recorded" /logs >"$work/logs.json"
     fi
     mkdir "$work/source"
     cp "$here/SemanticsABI.lean" "$work/source/"
     proof_archive logs "$work/source" "$work/logs.json" "$work/transcripts" >/dev/null || exit 1
     proof_validate "$work/source" "$work/transcripts"
-    printf '"%s"\n' "$(report_pin link)" >"$work/tmp/link"
-    printf '"%s"\n' "$(report_pin pending)" >"$work/tmp/pending"
-    printf '"%s"\n' "$(report_pin ir)" >"$work/tmp/ir"
+    quoted "$(report_pin link)" >"$work/tmp/link"
+    quoted "$(report_pin pending)" >"$work/tmp/pending"
+    quoted "$(report_pin ir)" >"$work/tmp/ir"
     printf '%s\n' "$audited" >"$work/tmp/audited"
     joined link "$work/tmp/link" pending "$work/tmp/pending" ir "$work/tmp/ir" logs "$work/logs.json" \
         audited "$work/tmp/audited" >"$work/meta.json"
-    "$semantics_records" abi "$cases" "$work/meta.json" "$here/SemanticsABI.lean" "$work/data/trial.c" \
+    ask "$semantics_records" abi "$cases" "$work/meta.json" "$here/SemanticsABI.lean" "$work/data/trial.c" \
         >"$work/data/report.json"
     delivered "$(report_pin abi)"
     echo 'Matched all 8 constructor tags, 128 payload transfers and the byte-level wrapper result.'

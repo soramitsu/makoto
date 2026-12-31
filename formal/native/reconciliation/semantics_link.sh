@@ -67,8 +67,8 @@ theorem=SemanticsReached
 
 run_flow() {
     authentic "$ir/report.json" 1048576 ir "$work/ir.json"
-    "$semantics_records" flow "$work/ir.json" >"$work/expected" || exit 1
-    proof_archive read "$ir/flow.bin" 33554432 "$(jq -r .flow "$plan")" >"$work/flow.bin" || exit 1
+    ask "$semantics_records" flow "$work/ir.json" >"$work/expected" || exit 1
+    pinned "$ir/flow.bin" 33554432 "$(jq -r .flow "$plan")" >"$work/flow.bin" || exit 1
     proof_json "$work/controls.json" /flow/modules >"$work/names.json"
     names=$(jq -r '.[]' "$work/names.json")
     for name in $names; do cp "$here/$name.lean" "$work/data/"; done
@@ -165,11 +165,11 @@ compare_reached() {
     proof_value "$1" "/$theorem" >"$work/last.logs/$theorem.log" || exit 1
     proof_validate "$work/last" "$work/last.logs"
     printf '%s\n' "$audited" >"$work/audited.json"
-    printf '"%s"\n' "$(report_pin abi)" >"$work/identity.json"
+    quoted "$(report_pin abi)" >"$work/identity.json"
     joined link "$work/link.logs" pending "$work/pending.logs" abi "$work/abi.logs" \
         expected "$work/expected.json" previous "$work/previous.json" identity "$work/identity.json" \
         audited "$work/audited.json" >"$work/evidence.json"
-    "$semantics_records" reached "$cases" "$1" "$work/evidence.json" "$here/$theorem.lean" >"$work/reached.json"
+    ask "$semantics_records" reached "$cases" "$1" "$work/evidence.json" "$here/$theorem.lean" >"$work/reached.json"
 }
 
 # Compile the closure and the last theorem in $work/proof.
@@ -189,7 +189,7 @@ reject_reached() {
     i=0
     while [ "$i" -lt "$count" ]; do
         name=$(jq -r --argjson i "$i" '.mutations[$i][0]' "$work/controls.json")
-        "$semantics_records" edit "$cases" "$i" "$here/$theorem.lean" >"$work/tmp/edit"
+        ask "$semantics_records" edit "$cases" "$i" "$here/$theorem.lean" >"$work/tmp/edit"
         proof_split "$work/tmp/edit" "$work/tmp/header" "$work/proof/Changed.lean"
         rm -f "$work/tmp/changed"
         status=0
@@ -200,7 +200,7 @@ reject_reached() {
         [ "$status" = 1 ] || proof_die "unexpected Lean exit for $name"
         # The header has a line number and a name.
         # shellcheck disable=SC2046
-        "$semantics_records" reject $(cat "$work/tmp/header") "$work/tmp/changed" >/dev/null
+        check "$semantics_records" reject $(cat "$work/tmp/header") "$work/tmp/changed"
         echo "Rejected altered premise or behavior in $name"
         i=$((i+1))
     done
@@ -227,7 +227,7 @@ run_reached() {
     echo 'Checked all 293 modules and rejected seven false claims and five changed proofs.'
 }
 
-"$semantics_records" plan "$cases" >"$work/controls.json"
+ask "$semantics_records" plan "$cases" >"$work/controls.json"
 case $mode in
     flow) [ -n "$out" ] || paired; run_flow ;;
     pending) paired; run_pending ;;

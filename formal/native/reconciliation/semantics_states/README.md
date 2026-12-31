@@ -10,12 +10,12 @@ that loads them and checks what both sides print.
 | --- | --- |
 | `inputs bodies`, `inputs flags` | 2,344 or 668 states, one per line |
 | `fields pinned\|extracted MODEL.C` | the 32 fields of the register structure |
-| `clauses KIND PLAN SAIL` | nothing if each Sail clause occurs once |
-| `layout KIND PLAN IMAGE FIELDS [EARLIER MODEL.C]` | nothing if cells and fields match |
+| `clauses KIND PLAN SAIL` | `ok` if each Sail clause occurs once |
+| `layout KIND PLAN IMAGE FIELDS [EARLIER MODEL.C]` | `ok` if cells and fields match |
 | `program KIND PLAN IMAGE FIELDS TEMPLATE` | the C program |
-| `stops KIND OUTPUT ERRORS [LISTING]` | the number of stops, if each has its message |
+| `stops KIND OUTPUT ERRORS [LISTING]` | `ok` if each stop has its message |
 | `results KIND INPUTS OUTPUT MODEL` | the facts for the report, if both sides agree |
-| `recorded flags REPORT` | nothing if a report names these states |
+| `recorded flags REPORT` | `ok` if a report names these states |
 
 The pseudorandom part of the states is the sequence that Python's
 `random.Random` gives for the seed of the retired drivers, so the recorded

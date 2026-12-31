@@ -11,7 +11,7 @@ cases=$here/semantics_records/cases.json
 report_pin() { jq -r --arg k "$1" '.reports[$k]' "$plan"; }
 
 # authentic FILE LIMIT KIND [COPY] reads a report that the plan pins.
-authentic() { proof_archive read "$1" "$2" "$(report_pin "$3")" >"${4:-$work/tmp/authentic}" || exit 1; }
+authentic() { pinned "$1" "$2" "$(report_pin "$3")" >"${4:-$work/tmp/authentic}" || exit 1; }
 
 # joint PACKET ARM [BUILD]
 # Derive the repaired model and runtime in $work/joint, with armv9.c and lib/.
@@ -49,7 +49,7 @@ digests_of() {
     names=$(cd "$1" && printf '%s\n' *.lean | sed 's/[.]lean$//')
     # Module names contain no spaces.
     # shellcheck disable=SC2086
-    "$semantics_controls" digests "$1" $names || exit 1
+    ask "$semantics_controls" digests "$1" $names || exit 1
 }
 
 # The number of modules in some folders without the repeated names.
@@ -90,7 +90,7 @@ flow_parents() {
         proof_die 'mismatched parents'
     fi
     member "$decode" /parents >"$work/pins.json"
-    proof_archive read "$integrated/lookup/ExitIndex.lean" 16777216 "$(proof_value "$work/pins.json" /ExitIndex)" \
+    pinned "$integrated/lookup/ExitIndex.lean" 16777216 "$(proof_value "$work/pins.json" /ExitIndex)" \
         >"$work/ExitIndex.lean" || exit 1
     mkdir "$work/parents"
     cp "$work/parent/decode"/*.lean "$work/parents/"
@@ -109,10 +109,10 @@ flow_parents() {
 # paths.json, the inventory of the functions and its statistics.
 flow_paths() {
     authentic "$semantics/ir/report.json" 1048576 ir "$work/tmp/ir"
-    proof_archive read "$semantics/ir/flow.bin" 33554432 "$(jq -r .flow "$plan")" >"$work/flow.bin" || exit 1
+    pinned "$semantics/ir/flow.bin" 33554432 "$(jq -r .flow "$plan")" >"$work/flow.bin" || exit 1
     mkdir "$work/listing"
     model_text "$semantics/ir" "$work/listing/armv9.ll" 'different LLVM module'
-    "$semantics_extract" symbols extracted "$work/listing" "$work/symbols" >"$work/rows.json"
+    ask "$semantics_extract" symbols extracted "$work/listing" "$work/symbols" >"$work/rows.json"
     rm -r "$work/listing"
     if [ "$(sha256 "$work/symbols")" != "$(proof_value "$work/tmp/ir" /symbols)" ] ||
         [ "$(proof_value "$work/tmp/ir" /flow)" != "$(jq -r .flow "$plan")" ]; then
@@ -150,12 +150,13 @@ terminal_parents() {
     member "$work/tmp/doc" '' >"$work/tmp/second"
     cmp -s "$work/tmp/first" "$work/tmp/second" || proof_die 'different terminal packet'
     proof_reader arm_sources
-    "$reader" inspect new "$packet/inputs/new/arm-v9.4-a" >"$work/tmp/sources" 2>/dev/null ||
-        proof_die 'invalid Sail input or destination'
+    "$reader" inspect new "$packet/inputs/new/arm-v9.4-a" >"$work/tmp/sources" 2>/dev/null &&
+        [ -s "$work/tmp/sources" ] || proof_die 'invalid Sail input or destination'
     # This driver rebuilds the program from the sources and the model and
     # checks the modules and reports below it.
     sh "$here/terminal_boot.sh" --calls --packet "$packet" --arm "$arm" --archive "$compiler/terminal" \
         >"$work/tmp/checked" || exit 1
+    [ -s "$work/tmp/checked" ] || proof_die 'different terminal packet'
     mkdir "$work/decoder" "$work/decoder/tmp"
     ln -s "$work/readers" "$work/decoder/readers"
     (
@@ -245,7 +246,7 @@ same_parents() {
     folded "$work/base" >"$work/tmp/old"
     folded "$work/parents" >"$work/tmp/parents"
     folded "$work/composed" >"$work/tmp/generated"
-    "$semantics_records" parents "$work/tmp/old" "$work/pins.json" "$work/tmp/parents" "$work/tmp/generated" \
+    ask "$semantics_records" parents "$work/tmp/old" "$work/pins.json" "$work/tmp/parents" "$work/tmp/generated" \
         >/dev/null 2>"$work/reason" || proof_die "${1:-$(cat "$work/reason")}"
 }
 
@@ -317,6 +318,7 @@ sealed() {
 
 # Compare $work/data with the archive or write it to a new folder.
 delivered() {
+    [ -n "$1" ] || proof_die 'invalid Core inputs'
     if [ -n "$archive" ]; then proof_archive publish archive "$archive" "$work/data" "$1" >/dev/null || exit 1
     else
         mkdir -p "$(dirname "$out")"
