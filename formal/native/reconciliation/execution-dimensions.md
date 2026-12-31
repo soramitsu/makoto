@@ -20,7 +20,7 @@ to 1,862 of 2,573. All counts are static.
 
 ## Source and generated C
 
-The [packet reader](operand_proofs.py) reads the authenticated Sail sources,
+The [packet reader](operand_proofs.sh) reads the authenticated Sail sources,
 complete repaired C, runtime and sealed signature and operand files.
 The [Makoto checker](operand_inventory/src/dimensions.mkt) parses the
 source guard and compares the five calls to the typed sites and parent
@@ -90,9 +90,9 @@ The offline check uses the extracted `execution-dimensions` directory
 as `archive`.
 
 ```sh
-python3.12 -OBS operand_proofs.py --run-dimensions --packet "$packet" --arm "$arm" \
+sh operand_proofs.sh --run-dimensions --packet "$packet" --arm "$arm" \
     --operands "$operands" --out "$out" --lean-bin "$leanbin"
-python3.12 -OBS operand_proofs.py --run-dimensions --packet "$packet" --arm "$arm" \
+sh operand_proofs.sh --run-dimensions --packet "$packet" --arm "$arm" \
     --operands "$operands" --archive "$archive"
 ```
 

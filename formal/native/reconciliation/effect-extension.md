@@ -36,7 +36,7 @@ output path.
 ```sh
 ulimit -S -s 65520
 d=formal/native/reconciliation
-python3.12 -OBS "$d/operand_proofs.py" --run-extension --remaining "$remainingdir" \
+sh "$d/operand_proofs.sh" --run-extension --remaining "$remainingdir" \
   --lean-bin "$leanbin" --jobs 2 --out "$extensiondir"
 ```
 

@@ -148,7 +148,7 @@ sh "$d/effect_graph.sh" --joint --packet "$packet" --arm "$arm" \
   --effects "$effects" --inner "$inner" --out "$work/correspondence"
 sh "$d/integrated_build.sh" --run-policy --packet "$packet" --arm "$arm" \
   --constraints --lean-bin "$leanbin" --out "$work/constraints"
-python3.12 -OBS "$d/operand_proofs.py" --run-policy --packet "$packet" --arm "$arm" \
+sh "$d/operand_proofs.sh" --run-policy --packet "$packet" --arm "$arm" \
   --effects "$effects" --lean-bin "$leanbin" --out "$work/lookup"
 arm_check proof --effects "$effects" --lean-bin "$leanbin" --out "$work/proof"
 sh "$d/integrated_proof.sh" --run-memory --packet "$packet" --arm "$arm" \

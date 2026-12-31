@@ -2,9 +2,11 @@
 # Compare templates with results recorded from the Python expressions that
 # they replace in the operand driver. Usage: test.sh [EXECUTABLE]
 set -eu
+[ -z "${BASH_VERSION:-}" ] || set -o posix
+finished=
 here=$(CDPATH='' cd -- "$(dirname "$0")" && pwd -P)
 work=$(mktemp -d)
-trap 'rm -rf "$work"' EXIT
+trap 'status=$?; rm -rf "$work"; [ "$status" = 0 ] || exit "$status"; [ "$finished" = yes ] || exit 1' EXIT
 if [ $# -gt 0 ]; then checker=$1
 else
     "${KAMOTSU:-kamotsu}" --package "$here" build >&2
@@ -81,3 +83,4 @@ echo '{"layouts":[],"externs":[["bool zR;","bool zR;"]]}' >"$work/plan"
 refuse interface "$cases/model.c" "$work/plan"
 refuse unknown "$work/calls"
 echo "Checked $templates templates, 9 documents and $refusals refusals."
+finished=yes

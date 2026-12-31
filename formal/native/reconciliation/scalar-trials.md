@@ -46,9 +46,9 @@ qualification containing `feature-bank`, and the exact repaired
 
 ```sh
 ulimit -S -s 65520
-python3.12 -OBS operand_proofs.py --run-trials --packet "$packet" --arm "$arm" --root "$root" \
+sh operand_proofs.sh --run-trials --packet "$packet" --arm "$arm" --root "$root" \
     --object "$object" --gmp /opt/homebrew/opt/gmp --lean-bin "$leanbin" --out "$out"
-python3.12 -OBS operand_proofs.py --run-trials --packet "$packet" --arm "$arm" --root "$root" \
+sh operand_proofs.sh --run-trials --packet "$packet" --arm "$arm" --root "$root" \
     --archive "$out"
 ```
 

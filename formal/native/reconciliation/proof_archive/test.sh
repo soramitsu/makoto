@@ -2,9 +2,11 @@
 # Compare sealed reports with fixtures written by the original host and
 # check the refusals of the archive transport. No proof tool runs here.
 set -eu
+[ -z "${BASH_VERSION:-}" ] || set -o posix
+finished=
 here=$(CDPATH='' cd -- "$(dirname "$0")" && pwd -P)
 work=$(mktemp -d)
-trap 'rm -rf "$work"' EXIT
+trap 'status=$?; rm -rf "$work"; [ "$status" = 0 ] || exit "$status"; [ "$finished" = yes ] || exit 1' EXIT
 trap 'exit 1' HUP INT TERM
 if [ "$#" -gt 0 ]; then
     checker=$1
@@ -145,3 +147,4 @@ refuse "" object a "$cases/negative.json" a "$cases/stats.json"
 "$checker" named Alpha "$cases/data/Alpha.lean" |
     jq -e --rawfile a "$cases/data/Alpha.lean" '. == [["Alpha",$a]]' >/dev/null
 echo "Checked four sealed reports, three archive copies and $refusals refusals."
+finished=yes

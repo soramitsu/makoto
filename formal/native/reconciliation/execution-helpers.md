@@ -30,7 +30,7 @@ value. No claim of equality for arbitrary choices follows.
 
 ## From source to values
 
-[The packet host](operand_proofs.py) checks the pinned Sail input files,
+[The packet host](operand_proofs.sh) checks the pinned Sail input files,
 the repaired C digest, the feature bank, dispatch slices, entry
 signatures, operand writers and runtime. It re-reads the source and
 C binding at each position. The [Makoto rule reader](reply_rows/src/helper_rules.mkt)
@@ -131,10 +131,10 @@ digest is specific to the qualified Darwin arm64 toolchain.
 
 ```sh
 ulimit -S -s 65520
-python3.12 -OBS operand_proofs.py --run-helpers --packet "$packet" --arm "$arm" \
+sh operand_proofs.sh --run-helpers --packet "$packet" --arm "$arm" \
     --root "$root" --out "$out" --lean-bin "$leanbin" \
     --object "$object" --gmp /opt/homebrew/opt/gmp
-python3.12 -OBS operand_proofs.py --run-helpers --packet "$packet" --arm "$arm" \
+sh operand_proofs.sh --run-helpers --packet "$packet" --arm "$arm" \
     --root "$root" --archive "$out"
 ```
 
