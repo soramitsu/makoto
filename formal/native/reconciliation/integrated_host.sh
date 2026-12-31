@@ -27,32 +27,32 @@ parent=$work/parent
 # $( ), where the shell ignores `set -e`. Each step therefore stops the
 # (sub)shell itself. joint_library, absent and feed return their failure.
 
-# answer COMMAND ARGUMENT... is proof_archive for every command but `read`.
+# archive_answer COMMAND ARGUMENT... is proof_archive for every command but `read`.
 # These commands always print something. A reader that prints nothing has
 # failed, whatever its status.
-answer() {
-    proof_archive "$@" >"$work/tmp/answer" || return $?
-    if [ ! -s "$work/tmp/answer" ]; then
+archive_answer() {
+    proof_archive "$@" >"$work/tmp/archive_answer" || return $?
+    if [ ! -s "$work/tmp/archive_answer" ]; then
         echo "no answer to $1" >&2
         return 1
     fi
-    cat "$work/tmp/answer"
+    cat "$work/tmp/archive_answer"
 }
-proof_value() { answer text "$1" "$2"; }
-proof_json() { answer get "$1" "$2"; }
+proof_value() { archive_answer text "$1" "$2"; }
+proof_json() { archive_answer get "$1" "$2"; }
 
 # proof_pinned KEY DIRECTORY DIGEST and proof_reject as in proof_host.sh,
 # with an answer of the reader that decides.
 proof_pinned() {
     mkdir -p "$work/parent" || exit 1
-    answer pinned "$2" "$3" "$work/parent/$1" >/dev/null || exit 1
+    archive_answer pinned "$2" "$3" "$work/parent/$1" >/dev/null || exit 1
 }
 rejected() {
     proof_reject "$@"
     proof_call "$work/tmp/rejected" operand_audit diagnostics "$work/tmp/lines" "$work/tmp/false.log"
 }
 
-sha() { answer digest "$1"; }
+sha() { archive_answer digest "$1"; }
 
 # same TEXT TEXT: equal, and not both lost by a failed lookup.
 same() { [ -n "$1" ] && [ "$1" = "$2" ]; }
@@ -366,13 +366,13 @@ seal_report() {
         proof_recorded "$opt_archive" "$seal_pin"
         proof_logs "$work/tmp/recorded" "$data" "$work/logs"
     fi
-    answer modules "$work/logs" .log >"$work/logs.json" || exit 1
+    archive_answer modules "$work/logs" .log >"$work/logs.json" || exit 1
     proof_validate "$data" "$work/logs"
     if [ -n "${blobs:-}" ]; then
         for seal_blob in "$blobs"/*; do proof_place "$seal_blob" "${seal_blob##*/}"; done
     fi
     printf '%s' "$audited" >"$work/tmp/audited.json" || exit 1
-    seal_identity=$(answer seal compact "$data" "$seal_file" logs "$work/logs.json" \
+    seal_identity=$(archive_answer seal compact "$data" "$seal_file" logs "$work/logs.json" \
         audited "$work/tmp/audited.json" negative "$work/tmp/negative.json") || exit 1
     if [ -n "$seal_label" ]; then
         seal_modules=$(find "$data" -name '*.lean' | wc -l) || exit 1
@@ -385,7 +385,7 @@ seal_report() {
 
 # deliver PIN: compare $work/data with the archive or write the output.
 deliver() {
-    if [ -n "$opt_out" ]; then answer publish out "$opt_out" "$work/data" "$1" >/dev/null || exit 1
-    else answer publish archive "$opt_archive" "$work/data" "$1" >/dev/null || exit 1
+    if [ -n "$opt_out" ]; then archive_answer publish out "$opt_out" "$work/data" "$1" >/dev/null || exit 1
+    else archive_answer publish archive "$opt_archive" "$work/data" "$1" >/dev/null || exit 1
     fi
 }

@@ -207,11 +207,11 @@ fixed_trials() {
     json "$stage/forms" '$1/0' "$stage/callers"
     collect_fixed
     proof_json "$stage/facts" /2 >"$stage/totals"
-    sites=$(answer count "$stage/callers" /1)
-    forms=$(answer count "$stage/forms")
+    sites=$(archive_answer count "$stage/callers" /1)
+    forms=$(archive_answer count "$stage/forms")
     echo "FPToFixed $sites sites $forms forms per build $(show "$stage/totals")"
     recorded_oracles "$stage/oracles"
-    printf '[%s,%s,%s]\n' "$sites" "$forms" "$(answer count "$stage/primitives" /controls)" >"$stage/sizes"
+    printf '[%s,%s,%s]\n' "$sites" "$forms" "$(archive_answer count "$stage/primitives" /controls)" >"$stage/sizes"
     builds_json "$stage/builds"
     json "$stage/report" '{"models":[$1/combined,$1/policy],"links":$2/links,
         "parents":[$3/vector,$3/vector-bits,$3/vector-decode,$2/report],"totals":$4/2,"counts":$4/0,
@@ -285,7 +285,7 @@ decoders() {
     proof_split "$stage/reply" "$stage/head" "$data/FloatRows.lean"
     json "$stage/report" '$1/1' "$stage/head"
     proof_json "$stage/head" /1/coverage >"$stage/coverage"
-    echo "$(show "$stage/coverage") $(answer count "$stage/head" /0) reached static calls"
+    echo "$(show "$stage/coverage") $(archive_answer count "$stage/head" /0) reached static calls"
     json "$stage/tables" '{"masks":$1,"reached":$2/0}' "$stage/masks" "$stage/head"
     spread "$stage/tables" "$data"
     proof_place "$here/IntegratedFloat.lean" IntegratedFloat.lean

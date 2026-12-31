@@ -222,7 +222,7 @@ recorded() {
 
 # The first records of a run are the traps of each disabled target.
 separate() {
-    border=$((($(answer count "$stage/rows")+1)*42*8))
+    border=$((($(archive_answer count "$stage/rows")+1)*42*8))
     head -c "$border" "$stage/observed" >"$data/$1"
     tail -c "+$((border+1))" "$stage/observed" >"$data/observed.bin"
 }
@@ -231,7 +231,7 @@ run_trials() {
     host_options 'packet arm vector object gmp clang archive out' '' 'packet arm vector' "$@"
     proof_pinned vector "$opt_vector" "$(vector_pin vector)"
     cp "$parent/vector/rows.json" "$stage/rows"
-    rows=$(answer count "$stage/rows")
+    rows=$(archive_answer count "$stage/rows")
     if [ "$(proof_value "$parent/vector/report.json" /model)" != "$model" ] || [ "$rows" != 281 ] ||
         [ "$(proof_json "$parent/vector/report.json" /targets)" != 281 ]; then
         proof_die 'different proof inputs'
@@ -251,14 +251,14 @@ run_trials() {
     proof_call "$stage/results" vector_tables verify-vector "$stage/labels" "$stage/expected" \
         "$data/observed.bin" "$data/traps.bin"
     [ "$(proof_json "$stage/results" /targets)" = "$rows" ] || proof_die 'incomplete trials'
-    calls=$(answer count "$stage/labels")
+    calls=$(archive_answer count "$stage/labels")
     printf '{"vector":"%s","model":"%s","object":"%s","calls":%s,"disabled":%s,"inputs":"%s","executable":"%s"}\n' \
         "$(vector_pin vector)" "$model" "$(proof_value "$effect_plan" /object)" "$calls" "$rows" \
         "$(sha "$stage/inputs")" "$linked" >"$stage/facts"
     json "$stage/runtime.json" '{"runtime":$1}' "$stage/runtime"
     proof_call "$stage/report" json_packets merge "$stage/results" "$stage/facts" "$stage/runtime.json"
-    identity=$(answer seal compact "$data" "$stage/report")
-    echo "Vector native $identity $calls enabled, $rows disabled, $(answer count "$stage/results" /controls) controls"
+    identity=$(archive_answer seal compact "$data" "$stage/report")
+    echo "Vector native $identity $calls enabled, $rows disabled, $(archive_answer count "$stage/results" /controls) controls"
     deliver "$(vector_pin trials)"
 }
 
@@ -467,8 +467,8 @@ search_program() {
     cmp -s "$stage/left" "$stage/right" || proof_die 'unmatched bodies'
     proof_call "$stage/bound" effect_programs search-bind "$search" "$stage/left" "$here/EffectSearch.lean"
     proof_call "$stage/edits" effect_programs search-edits "$search" "$stage/body.sail" "$stage/body.c"
-    changes=$(answer count "$search" /mutations)
-    [ "$(answer count "$stage/edits")" = "$changes" ] || proof_die 'missing changed body'
+    changes=$(archive_answer count "$search" /mutations)
+    [ "$(archive_answer count "$stage/edits")" = "$changes" ] || proof_die 'missing changed body'
     i=0
     while [ "$i" -lt "$changes" ]; do
         if [ "$(proof_json "$search" "/mutations/$i/0")" = true ]; then language=c; else language=sail; fi
@@ -515,7 +515,7 @@ run_search() {
         cp "$stage/observed" "$data/observed.bin"
     fi
     proof_call "$stage/offsets" vector_tables verify-search "$stage/expected" "$data/observed.bin"
-    sites=$(answer count "$stage/arguments")
+    sites=$(archive_answer count "$stage/arguments")
     printf '{"target":"%s","model":"%s","join":"%s","signatures":"%s","sail":"%s","c":"%s","sites":%s,"arguments":%s,"expressions":37,"changes":%s,"native":5120,"disabled":1,"inputs":"%s","object":"%s","executable":"%s"}\n' \
         "$target" "$model" "$(stage_pin join/report)" "$signatures" "$(sha "$stage/body.sail")" \
         "$(sha "$stage/body.c")" "$sites" "$(jq 'map(.[1]|length)|add // 0' "$stage/arguments")" "$changes" \

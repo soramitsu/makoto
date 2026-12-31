@@ -134,7 +134,7 @@ a32_rows() {
         proof_call "$example.json" json_packets merge "$example.projection" "$example.bodies"
         set -- "$@" "$example.json"
     done <"$stage/selected.rows"
-    answer array "$@" >"$stage/rows.json"
+    archive_answer array "$@" >"$stage/rows.json"
 }
 
 # Every edit of an instruction, a helper or the runtime must be refused.
@@ -145,20 +145,24 @@ a32_controls() {
         json "$example.pair" '[%1,%2]' "$example.sail" "$example.c"
         set -- "$@" "$example.pair"
     done
-    answer array "$@" >"$stage/pairs"
+    archive_answer array "$@" >"$stage/pairs"
     json "$stage/request" '[$1,[$2,$3]]' "$stage/pairs" "$stage/helpers.sail" "$stage/helpers.c"
     proof_call "$stage/changed" a32_bindings controls "$bindings" "$stage/request"
     proof_call "$stage/changes" json_packets lines "$stage/changed"
+    refused=0
     while read -r row; do
         printf '%s\n' "$row" >"$stage/change"
         control a32_control
         [ "$accepted" = false ] || proof_die "accepted $(proof_value "$stage/change" /1)"
         rm -f "$stage"/control.*
+        refused=$((refused+1))
     done <"$stage/changes"
     { cat "$stage/lib/sail.c"; printf ' '; } >"$stage/changed.c"
     refuses a32_runtime repair "$stage/changed.c" || proof_die 'accepted runtime'
+    refused=$((refused+1))
     jq -c '[.[][1]]|group_by(.)|map({(.[0]):length})|add+{runtime:1}' "$stage/changed" >"$stage/controls"
-    [ "$(jq -c '[([.[]]|add),.runtime]' "$stage/controls")" = '[357,1]' ] || proof_die 'different mutation coverage'
+    [ "$refused $(jq -c '[([.[]]|add),.runtime]' "$stage/controls")" = '357 [357,1]' ] ||
+        proof_die 'different mutation coverage'
 }
 a32_control() {
     side=$(proof_json "$stage/change" /2)
@@ -242,7 +246,7 @@ a32_trials() {
             counts='{"blocked":28,"excluded":7360,"normal":70319,"pc":448,"regression":1}'
             repaired=
         fi
-        [ "$(answer compact "$stage/$name/metadata")" = "$counts" ] || proof_die 'different native domain'
+        [ "$(archive_answer compact "$stage/$name/metadata")" = "$counts" ] || proof_die 'different native domain'
         if [ -n "$opt_archive" ]; then take "$opt_archive/$name.bin" "$data/$name.bin" 16777216
         else
             boot_link "$opt_packet" "$opt_object" "$opt_gmp" "${opt_clang:-/usr/bin/clang}" trial \
@@ -270,16 +274,16 @@ a32_receipt() {
         "$(stage_pin effects/report)" >"$stage/parents"
     jq -c --slurpfile joint "$(joint_profile combined)" '.runtime+{"sail.c":$joint[0].originalRuntime}' \
         "$(joint_profile policy)" >"$stage/runtime"
-    json "$stage/more" "{\"file\":\$1/file,\"targets\":$(answer count "$stage/rows.json"),
-        \"excluded\":\$1/vmrs,\"calls\":$(answer count "$stage/calls"),\"programs\":57,\"arguments\":675,
+    json "$stage/more" "{\"file\":\$1/file,\"targets\":$(archive_answer count "$stage/rows.json"),
+        \"excluded\":\$1/vmrs,\"calls\":$(archive_answer count "$stage/calls"),\"programs\":57,\"arguments\":675,
         \"native\":{\"baseline\":\$2,\"clamped\":\$3},\"executables\":\$4,\"runtime\":\$5,
         \"corrected\":\$6/runtime/sail.c,\"controls\":\$7,\"normal_shifts\":1025,\"rejected_rrx\":255,
         \"modules\":$((modules)),\"boundary\":\$8}" "$bindings" "$stage/baseline/facts" "$stage/clamped/facts" \
         "$stage/executables" "$stage/runtime" "$(joint_profile policy)" "$stage/controls" "$stage/boundary"
     proof_call "$stage/report" json_packets merge "$stage/facts" "$stage/parents" "$stage/more"
-    answer modules "$work/logs" .log >"$work/logs.json"
+    archive_answer modules "$work/logs" .log >"$work/logs.json"
     printf '%s' "$audited" >"$work/tmp/audited.json"
-    answer seal pretty "$data" "$stage/report" logs "$work/logs.json" \
+    archive_answer seal pretty "$data" "$stage/report" logs "$work/logs.json" \
         audited "$work/tmp/audited.json" >/dev/null || exit 1
 }
 
@@ -470,7 +474,7 @@ scalars() {
     scalar_sample "$data/driver.c" driver "$here/scalar_samples/driver.c.in" "$enums" "$stage/abi" "$model"
     scalar_sample "$data/inputs.bin" inputs
     proof_call "$stage/states" scalar_eval "$stage/wire" "$enums" "$data/inputs.bin"
-    size=$((272*192*$(answer count "$stage/wire")))
+    size=$((272*192*$(archive_answer count "$stage/wire")))
     head -c "$size" "$stage/states" >"$stage/expected"
     tail -c "+$((size+1))" "$stage/states" >"$stage/dynamic"
     scalar_calls "$stage/programs" "$stage/static"
@@ -487,7 +491,7 @@ scalars() {
     if [ -n "$opt_archive" ]; then take "$opt_archive/outputs.bin" "$data/outputs.bin" 16777216
     else scalar_execution; fi
     scalar_sample "$stage/difference" difference "$stage/expected" "$data/outputs.bin"
-    [ "$(answer count "$stage/difference")" = 0 ] || proof_die "$(jq -r '"(\u0027\(.[0])\u0027, \(.[1]), [" +
+    [ "$(archive_answer count "$stage/difference")" = 0 ] || proof_die "$(jq -r '"(\u0027\(.[0])\u0027, \(.[1]), [" +
         (.[2]|map("("+(map(tostring)|join(", "))+")")|join(", "))+"])"' "$stage/difference")"
     if [ -n "$opt_archive" ]; then take "$opt_archive/execution.txt" "$data/execution.txt" 1024
     else scalar_lean; fi
@@ -499,7 +503,7 @@ scalars() {
 
 # One flipped bit of the post-states must be found at its exact place.
 scalar_mismatches() {
-    post=$(answer count "$scalar" /post)
+    post=$(archive_answer count "$scalar" /post)
     i=0
     while [ "$i" -lt "$post" ]; do
         proof_call "$stage/reply" scalar_selection mismatch "$scalar" "$stage/names" "$stage/expected" "$i"
@@ -517,8 +521,8 @@ scalar_receipt() {
         "$(stage_pin formals/report)" "$(effect_pin graph)" "$(effect_pin values)" \
         "$(proof_value "$scalar" /inventory)" >"$stage/parents"
     printf '{"saturation":%s,"bankRoutes":%s,"mutations":%s}\n' \
-        "$(answer count "$stage/helpers" /0/saturate)" \
-        "$(answer count "$stage/helpers" /1/routes)" "$edits" >"$stage/more"
+        "$(archive_answer count "$stage/helpers" /0/saturate)" \
+        "$(archive_answer count "$stage/helpers" /1/routes)" "$edits" >"$stage/more"
     proof_call "$stage/report" json_packets merge "$stage/facts" "$stage/parents" "$stage/more"
     json "$stage/tables" '{"targets":$1/0,"programs":$2,"helperRows":$3/0,"banks":$3/1}' "$stage/receipt" \
         "$stage/programs" "$stage/helpers"
@@ -583,8 +587,10 @@ memory_native() {
     cp "$stage/armv9.c" "$stage/policy/armv9.c"
     joint_load combined "$opt_build" "$stage/combined" 'combined input drift'
     joint_verify policy "$opt_policy_build" "$stage/policy"
-    memory_link combined "$stage/combined"
-    memory_link policy "$stage/policy"
+    for kind in combined policy; do
+        memory_link "$kind" "$stage/$kind"
+        memory_linked "$kind"
+    done
     memory_replies
 }
 
@@ -606,7 +612,7 @@ generated() {
     jq -c '[to_entries[]|["z__Decode"+.key,.value[1],.value[0][3]]]' "$2/native" >"$2/request"
     proof_call "$2/spans" helper_bindings regions "$2/request" "$1"
     jq -c '[.[][2]]' "$2/native" >"$2/bounds"
-    same "$(answer compact "$2/spans")" "$(answer compact "$2/bounds")" ||
+    same "$(archive_answer compact "$2/spans")" "$(archive_answer compact "$2/bounds")" ||
         proof_die 'different scratch region'
     jq -c 'def named(f): with_entries(select(f)|.value|=.[0]); [
         (named(.value[0][1]!=null)|map_values(.[0])),(named(.value[0][1]!=null)|map_values(.[1])),
@@ -648,12 +654,12 @@ choices_run() {
         choice_links
     fi
     proof_validate "$stage/modules" "$work/logs"
-    answer modules "$work/logs" .log >"$stage/logs"
+    archive_answer modules "$work/logs" .log >"$stage/logs"
     json "$stage/request" "[\$1,$audited,\$2,\$3,{\"choices.patch\":#4,\"trial.c\":#5,\"observations.json\":#6,
         \"SemanticsChoices.lean\":#7}]" "$stage/facts" "$stage/logs" "$stage/links" "$data/choices.patch" \
         "$data/trial.c" "$data/observations.json" "$data/SemanticsChoices.lean"
     memory_reply "$stage/receipt" seal "$stage/request"
-    answer compact "$stage/receipt" >"$data/report.json"
+    archive_answer compact "$stage/receipt" >"$data/report.json"
     deliver "$pin"
     if [ -n "$opt_archive" ]; then
         echo 'Authenticated policy choice proof and 10 reset trials. No Lean or native execution.'
@@ -695,7 +701,7 @@ choice_modules() {
         shift
     done
     for name in Dispatch SailFields SemanticsChoices; do cp "$here/$name.lean" "$stage/candidates/"; done
-    answer modules "$stage/candidates" >"$stage/sources"
+    archive_answer modules "$stage/candidates" >"$stage/sources"
     proof_call "$stage/closure" dispatch_tables closure SemanticsChoices "$stage/sources"
     names=$(listed '.[]' "$stage/closure")
     for name in $names; do
@@ -710,7 +716,7 @@ choice_artifacts() {
     printf '[%s]' "$(cat "$stage/edit")" >"$stage/patch"
     proof_call "$data/choices.patch" json_packets text "$stage/patch" /0
     proof_call "$stage/samples" overlap_choices samples
-    answer compact "$stage/samples" >"$data/observations.json"
+    archive_answer compact "$stage/samples" >"$data/observations.json"
     proof_place "$stage/modules/SemanticsChoices.lean" SemanticsChoices.lean
     set --
     list=
@@ -793,7 +799,7 @@ projections() {
     done
     joined "$stage/arms" "$stage"/loops/*.sail.rows
     joined "$stage/controls" "$stage"/loops/*.controls
-    answer array "$stage"/loops/*.pin >"$stage/pin.list"
+    archive_answer array "$stage"/loops/*.pin >"$stage/pin.list"
     proof_call "$stage/pin.lines" json_packets lines "$stage/pin.list"
     effect_named "$stage/targets" "$stage/pin.lines" "$stage/pins"
     proof_call "$stage/rows" json_packets rows "$stage/targets" - "$parent/values/targets.json"
@@ -836,7 +842,7 @@ candidates() {
     proof_call "$stage/alignment" choice_trials alignment "$choices" "$stage/bodies"
     a32_helpers "$spans" "$model"
     a32_shifts "$stage/wires" "$stage/helpers.sail" "$stage/helpers.c"
-    answer compact "$stage/wires" >"$stage/wires.json"
+    archive_answer compact "$stage/wires" >"$stage/wires.json"
     cmp -s "$stage/wires.json" "$parent/a32/wires.json" || proof_die 'different shift selectors'
     memory_tables
     projections
@@ -859,7 +865,7 @@ joint() {
         absent "$data/$name.lean" || proof_die 'duplicate module'
         proof_place "$here/$name.lean" "$name.lean"
     done
-    amounts=$(answer count "$stage/wires" /0/2)
+    amounts=$(archive_answer count "$stage/wires" /0/2)
     joint_facts >"$stage/report"
     echo "Models $(proof_json "$stage/report" /targets) arms $(proof_json "$stage/report" /arms)" \
         "negative edits $(proof_json "$stage/report" /mutations)"
@@ -877,9 +883,9 @@ joint_facts() {
     printf '"graph":"%s","values":"%s","mops":"%s","signatures":"%s",' "$(effect_pin graph)" \
         "$(effect_pin values)" "$(proof_value "$choices" /report)" "$(stage_pin formals/report)"
     printf '"targets":%s,"loops":8,"tagLoops":2,"arms":%s,"asrSites":%s,"asrAmounts":%s,"selectors":%s,"mutations":%s}\n' \
-        "$(answer count "$stage/programs")" "$(answer count "$stage/arms")" \
-        "$(answer count "$stage/shifts")" "$amounts" "$((33*amounts))" \
-        "$(answer count "$stage/controls")"
+        "$(archive_answer count "$stage/programs")" "$(archive_answer count "$stage/arms")" \
+        "$(archive_answer count "$stage/shifts")" "$amounts" "$((33*amounts))" \
+        "$(archive_answer count "$stage/controls")"
 }
 
 case ${1:-} in

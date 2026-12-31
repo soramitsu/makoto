@@ -110,7 +110,7 @@ count_suite() {
     proof_call "$suite/groups" count_sites groups "$suite/request"
     proof_call "$suite/traps" count_trials traps "$parent/effects/traps.bin"
     [ "$(cat "$suite/traps")" = 65 ] || proof_die 'unexpected trap count'
-    count=$(answer count "$parent/effects/rows.json") || exit 1
+    count=$(archive_answer count "$parent/effects/rows.json") || exit 1
     json "$suite/metadata" "[$count,\$1]" "$suite/groups"
     suite count "$suite/metadata" '' "$suite/source" "$suite/answers" "$parent/effects/effects.c" \
         "$parent/effects/traps.bin" "$parent/effects/observed.bin"
@@ -137,8 +137,8 @@ vector_suite() {
     fi
     proof_call "$suite/verified" vector_tables "verify-$1" "$suite/population" "$suite/expected" \
         "$native/observed.bin" "$denied"
-    count=$(answer count "$rows") || exit 1
-    labels=$(answer count "$suite/labels") || exit 1
+    count=$(archive_answer count "$rows") || exit 1
+    labels=$(archive_answer count "$suite/labels") || exit 1
     printf '[%s,%s]\n' "$count" "$labels" >"$suite/metadata" || exit 1
     mv "$suite/expected" "$suite/answers" || exit 1
     suite "$1" "$suite/metadata" '' "$suite/source" "$suite/answers" "$native/driver.c" "$denied"

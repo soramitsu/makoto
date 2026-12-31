@@ -11,6 +11,7 @@
 #                            the observer for the accesses of rts.c
 #   memory_requests          programs, expected states and jobs
 #   memory_link KIND DIR     both programs of one build
+#   memory_linked KIND       they are the recorded ones
 #   memory_replies           run and compare every job
 #   memory_blobs DIR         the files that the archive records
 #   memory_equations DIR     the setup and continuation modules
@@ -69,7 +70,7 @@ memory_tables() {
 
 memory_setup() {
     proof_json "$choices" /targets >"$stage/names" || exit 1
-    [ "$(answer count "$stage/names")" = 4 ] || proof_die 'expected four MOPS handlers'
+    [ "$(archive_answer count "$stage/names")" = 4 ] || proof_die 'expected four MOPS handlers'
     proof_call "$stage/handlers" joint_build bodies "$stage/names" "$spans" "$model"
     mkdir "$stage/setup" || exit 1
     i=0
@@ -87,8 +88,8 @@ memory_setup() {
         proof_call "$row.gate" json_packets merge "$row.evaluate" "$row.second"
         i=$((i+1))
     done
-    answer array "$stage"/setup/*.effect >"$stage/effects" || exit 1
-    answer array "$stage"/setup/*.gate >"$stage/resume" || exit 1
+    archive_answer array "$stage"/setup/*.effect >"$stage/effects" || exit 1
+    archive_answer array "$stage"/setup/*.gate >"$stage/resume" || exit 1
 }
 
 # memory_equations DIR renders the setup and continuation modules.
@@ -121,7 +122,7 @@ memory_requests() {
 }
 
 # memory_link KIND DIR links the clean and the monitored observer with the
-# checked build in DIR.
+# checked build in DIR. $stage/linked has the digests of both programs.
 memory_link() {
     folder=$work/links/$1
     mkdir -p "$folder" || exit 1
@@ -134,12 +135,17 @@ memory_link() {
     clean=$(sha "$folder/clean") || exit 1
     monitored=$(sha "$program") || exit 1
     printf '{"clean":"%s","monitored":"%s"}\n' "$clean" "$monitored" >"$stage/linked" || exit 1
+}
+
+# memory_linked KIND compares the last two links with the recorded ones.
+memory_linked() {
     json "$stage/expected" "\$1/links/$1" "$memory"
     cmp -s "$stage/linked" "$stage/expected" || proof_die "different native link $(show "$stage/linked")"
 }
 
 # Run each planned request against its pair of links. A failed launch is
-# reported only when no earlier reply differs.
+# reported only when no earlier reply differs. A wrong reply or an error
+# status of a program ends with $refusal_status if a caller sets it.
 memory_replies() {
     listed '.[]|"\(.[0]) \(.[1]) \(.[2])"' "$stage/jobs" >"$stage/schedule.jobs"
     awk '{printf "%05d %s\n",NR-1,$0}' "$stage/schedule.jobs" >"$stage/schedule" || exit 1
@@ -147,14 +153,15 @@ memory_replies() {
     mkdir "$work/replies" || exit 1
     xargs -n 4 -P 3 sh -c '
         cd "$1/replies" || exit 255
-        tail -c "+$(($5+1))" "$2" | head -c "$(($6-$5))" >"$3.input"
+        tail -c "+$(($5+1))" "$2" | head -c "$(($6-$5))" >"$3.input" || exit 255
+        [ "$(wc -c <"$3.input")" -eq "$(($6-$5))" ] || exit 255
         for name in monitored clean; do
             program=$1/links/$4/$name
             code=0
             cat "$3.input" | if [ "$name" = clean ]; then (ulimit -t 5; exec "$program")
             else (ulimit -t 5; exec "$program" "$3.events"); fi >"$3.$name" 2>"$3.error" || code=$?
             if [ "$code" != 0 ] || [ -s "$3.error" ]; then
-                { printf "%s %s " "$name" "$code"; head -c 160 "$3.error"; echo; } >"$3.failed"
+                echo "$name $code" >"$3.failed" || exit 255
                 exit 0
             fi
         done' sh "$work" "$stage/packet" <"$stage/schedule" || proof_die 'incomplete memory trials'
@@ -171,7 +178,16 @@ memory_replies() {
     done
     proof_call "$stage/replies" joint_sites frames "$work/replies" "$count" clean monitored events
     memory_compare
-    [ -z "$failure" ] || proof_die "$(cat "$failure")"
+    [ -z "$failure" ] || memory_failed
+}
+
+# memory_failed reports the program that ended with an error or a
+# diagnostic, in the words of the earlier host.
+memory_failed() {
+    read -r name code <"$failure" || exit 1
+    [ "$code" -le 128 ] || code=$((128-code))
+    proof_call "$stage/message" trial_traces failure "$name" "$code" 160 "${failure%.failed}.error"
+    unexpected "$code" "$(cat "$stage/message")"
 }
 
 # The archived runtime controls keep the first 240 characters of the
@@ -184,17 +200,18 @@ memory_compare() {
         [ -s "$stage/same" ] || proof_die 'invalid Core inputs'
         return 0
     fi
-    message=$(sed -n 1p "$stage/refusal")
+    [ "$code" = 1 ] || proof_die "memory_receipt ended with status $code"
+    message=$(sed -n 1p "$stage/refusal") || exit 1
     label=$(printf '%s\n' "$message" |
         sed -nE 's/^(combined|policy) (clean state|monitored state|access) trial [0-9]+ record .*$/\2/p')
     if [ -z "$label" ]; then
-        [ -z "$failure" ] || proof_die "$(cat "$failure")"
-        proof_die "$(cat "$stage/refusal")"
+        [ -z "$failure" ] || memory_failed
+        refuse "$(cat "$stage/refusal")"
     fi
-    [ "$label" != 'monitored state' ] || proof_die 'different architectural observations'
+    [ "$label" != 'monitored state' ] || refuse 'different architectural observations'
     detail=${message#* trial }
     proof_call "$stage/message" joint_sites refusal "$stage/trials" "${label##* }" "${detail%% *}" "${detail#* }"
-    proof_die "$(cat "$stage/message")"
+    refuse "$(cat "$stage/message")"
 }
 
 # memory_blobs DIR cuts the recorded files out of the packet.

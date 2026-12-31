@@ -71,7 +71,7 @@ combined_manifest() {
     json "$work/report" '{"original":$1/original,"originalRuntime":$1/originalRuntime,"model":$1/model,
         "executable":$1/executable,"object":$1/object,"runtime":$2/runtime,"comparison":$3}' \
         "$here/joint_build/profile.json" "$here/constraint_guards/profile.json" "$work/comparison"
-    identity=$(answer seal compact "$data" "$work/report")
+    identity=$(archive_answer seal compact "$data" "$work/report")
     echo "Joint build $identity $(jq .functions "$work/comparison") generated definitions"
     [ "$identity" = "$(joint_pin combined report)" ] || proof_die 'different integrated build report'
 }
@@ -120,7 +120,7 @@ constraints() {
         "$guards/ConstraintRows.lean.in"
     proof_split "$work/reply" "$work/header" "$data/ConstraintRows.lean"
     proof_place "$here/IntegratedPolicy.lean" IntegratedPolicy.lean
-    answer tables "$work/header" /0 "$data" >/dev/null
+    archive_answer tables "$work/header" /0 "$data" >/dev/null
     proof_json "$work/header" /1 >"$work/report"
     show "$work/report"
     json "$work/claims" '{"imports":$1/imports,"negative":$1/controls}' "$guards/claims.json"
@@ -146,7 +146,7 @@ mops() {
         set -- "$@" "$target" "$stage/variant$n"
         n=$((n+1))
     done
-    answer object "$@" >"$stage/variants"
+    archive_answer object "$@" >"$stage/variants"
     effect_inputs "$opt_packet" "$opt_arm" "$opt_inner" "$stage"
     proof_call "$stage/parameters" json_packets column "$stage/targets" "$stage/signatures.json#/parameters"
     json "$stage/request" '[$1,$2]' "$stage/parameters" "$stage/labels.json"
@@ -177,7 +177,7 @@ mops() {
             "$stage/inputs" "$data/observed.bin"
     fi
     proof_call "$stage/counts" choice_trials verify "$data/observed.bin"
-    sites=$(answer count "$stage/sites")
+    sites=$(archive_answer count "$stage/sites")
     printf '{"model":"%s","values":"%s","object":"%s","executable":"%s","inputs":"%s","records":%s,"calls":%s,"positions":%s}\n' \
         "$(stage_pin formals/model)" "$(effect_pin values)" "$(proof_value "$effect_plan" /object)" "$linked" \
         "$(sha "$stage/inputs")" "$(($(wc -c <"$data/observed.bin")/32))" "$sites" "$((5*sites))" >"$stage/facts"
@@ -209,7 +209,7 @@ premises() {
         proof_die 'different bytes for sail-0.19.tbz or staging failure'
     take "$stage/library/release/sail.c" "$stage/sail.c" 2097152 "$(proof_value "$stage/runtime" /source)"
     json "$stage/premise0" %1 "$stage/sail.c"
-    answer object "$@" sail.c "$stage/premise0" >"$stage/premises"
+    archive_answer object "$@" sail.c "$stage/premise0" >"$stage/premises"
     proof_call "$stage/files" json_packets merge "$stage/premises" "$stage/request"
     proof_call "$stage/accepted" choice_trials premises "$plan" "$stage/files"
 }
@@ -231,7 +231,7 @@ trials() {
     trial_suites
     set --
     for trial in $results; do set -- "$@" "$trial" "$stage/result.$trial"; done
-    answer object "$@" >"$stage/results"
+    archive_answer object "$@" >"$stage/results"
     if [ "$build" = policy ]; then
         printf '{"build":"%s","previous":"%s"}\n' "$(joint_pin policy report)" \
             "$(proof_value "$reports" /combined)" >"$stage/parents"

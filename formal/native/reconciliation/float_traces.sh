@@ -96,7 +96,7 @@ conversion_masks() {
     float_dispatch
     conversion "$stage/reply" clauses "$parent/formals/sites.json" "$(source_file src/instrs64.sail)" \
         "$stage/source.sail" "$here/conversion_decoder/Clause.sail.in" "$stage/rows"
-    answer compact "$stage/reply" >"$stage/masks" || exit 1
+    archive_answer compact "$stage/reply" >"$stage/masks" || exit 1
 }
 
 # float_forms reads the checked conversions and lists their legal forms.
@@ -142,7 +142,8 @@ paired_links() {
 
 # run_traces FOLDER runs FOLDER/n.in on $first_program and then on
 # $second_program, three trials at a time, and compares every state with
-# FOLDER/n.want. The first failure in order counts.
+# FOLDER/n.want. The first failure in order counts. A wrong state or an
+# error status of a program ends with $refusal_status if a caller sets it.
 run_traces() {
     (cd "$1" && find . -name '*.in' >names && sort names >order && xargs -n 8 -P 3 sh -c '
         first=$0
@@ -176,8 +177,7 @@ run_traces() {
         [ "$status" -le 128 ] || status=$((128-status))
         proof_call "$stage/reason" trial_traces failure 'conversion trial exit' "$status" 180 "$failed.errors"
     fi
-    cat "$stage/reason" >&2
-    exit 1
+    unexpected "$status" "$(cat "$stage/reason")"
 }
 
 # take_page: split $stage/page, run its programs and append its records.
@@ -291,7 +291,7 @@ compare_host() {
     parts "$stage/reply" "$stage/head" "$stage/payload.traps"
     json "$stage/selectors" '$1/0' "$stage/head"
     json "$stage/valid" '$1/1' "$stage/head"
-    tags=$(answer count "$stage/tags") || exit 1
+    tags=$(archive_answer count "$stage/tags") || exit 1
     proof_call "$stage/coverage" vector_selectors coverage "$stage/bindings" "$stage/valid" "$tags"
     proof_json "$stage/coverage" /1 >"$stage/covered" || exit 1
     cp "$stage/forms" "$stage/payload.forms" || exit 1

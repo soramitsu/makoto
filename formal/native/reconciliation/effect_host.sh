@@ -16,8 +16,9 @@
 #   boot_link PACKET OBJECT GMP CLANG NAME DRIVER INPUT OUTPUT [repaired]
 #       Link and run an observer with the fixed Arm object.
 
+# A caller that has sourced integrated_host.sh keeps its $work.
 # shellcheck source=integrated_host.sh
-. "$here/integrated_host.sh"
+command -v joint_stage >/dev/null || . "$here/integrated_host.sh"
 
 stage_pin() { proof_value "$here/operand_audit/stages.json" "/$1"; }
 effect_plan=$here/effect_tables/plan.json
@@ -33,7 +34,7 @@ show() {
 # spread FILE DIR writes each member of an object to DIR/NAME.json.
 spread() {
     { printf '[' && cat "$1" && printf ']'; } >"$work/tables" || exit 1
-    answer tables "$work/tables" /0 "$2" >/dev/null || proof_die 'invalid tables'
+    archive_answer tables "$work/tables" /0 "$2" >/dev/null || proof_die 'invalid tables'
     rm "$work/tables" || exit 1
 }
 
@@ -150,7 +151,7 @@ effect_terms() {
     if [ "$1" = sail ]; then effect_mode=terms-s; else effect_mode=terms-c; fi
     proof_call "$5.reply" effect_flow "$effect_mode" "$5.packet"
     proof_call "$5" json_packets lines "$5.reply"
-    [ "$(($(wc -l <"$5")))" = "$(answer count "$3")" ] || proof_die 'missing value projection'
+    [ "$(($(wc -l <"$5")))" = "$(archive_answer count "$3")" ] || proof_die 'missing value projection'
     rm "$5.rows" "$5.packet" || exit 1
 }
 
@@ -190,6 +191,15 @@ effect_programs() {
 refuse() {
     printf '%s\n' "$1" >&2
     exit "${refusal_status:-1}"
+}
+
+# unexpected STATUS REASON ends a check of a program that ran and gave a
+# wrong answer. STATUS is its exit status or a word. A signal, which is also
+# the end of a time limit, and a program that did not start are errors of
+# the run.
+unexpected() {
+    case $1 in -* | 12[6-9] | 1[3-9]? | 2??) proof_die "$2" ;; esac
+    refuse "$2"
 }
 
 # control COMMAND... runs a check on a changed input and sets `accepted`.
@@ -243,12 +253,12 @@ refuses() {
     [ "$accepted" = false ]
 }
 
-# unchanged FIRST SECOND compares two files. Only a difference is false.
-unchanged() {
-    unchanged_status=0
-    cmp -s "$1" "$2" || unchanged_status=$?
-    [ "$unchanged_status" -le 1 ] || proof_die 'comparison failed'
-    return "$unchanged_status"
+# same_file FIRST SECOND compares two files. Only a difference is false.
+same_file() {
+    same_file_status=0
+    cmp -s "$1" "$2" || same_file_status=$?
+    [ "$same_file_status" -le 1 ] || proof_die 'comparison failed'
+    return "$same_file_status"
 }
 
 # split_reply HEADER BODY FIRST SECOND: the first number of HEADER is the
@@ -277,7 +287,7 @@ boot_library() {
 }
 boot_link() {
     boot=$(mktemp -d "$work/tmp/boot.XXXXXX") || exit 1
-    same "$(answer digest "$2")" "$(proof_value "$effect_plan" /object)" || proof_die 'wrong Arm object'
+    same "$(archive_answer digest "$2")" "$(proof_value "$effect_plan" /object)" || proof_die 'wrong Arm object'
     boot_object=$(CDPATH='' cd -- "$(dirname "$2")" && pwd -P) || exit 1
     boot_object=$boot_object/${2##*/}
     boot_library "$1" "$boot/lib"
@@ -292,7 +302,7 @@ boot_link() {
         -L "$boot_gmp/lib" -lgmp -lz -o "$boot/lib/$5") >&2 || proof_die 'trial link failed'
     feed "$7" "$boot/lib" 120 "./$5" >"$8" 2>"$boot/errors" || proof_die 'native trial failed'
     [ ! -s "$boot/errors" ] || proof_die 'unexpected native diagnostics'
-    linked=$(answer digest "$boot/lib/$5") || exit 1
+    linked=$(archive_answer digest "$boot/lib/$5") || exit 1
     rm -rf "$boot" || exit 1
 }
 
@@ -326,7 +336,7 @@ trial_records() {
     proof_call "$3/records" predicate_trials "$1" "$2"
     parts "$3/records" "$3/labels" "$3/body"
     [ "$(($(wc -c <"$3/body")))" = "$(($4*($5+$6)))" ] || proof_die 'trial framing'
-    [ "$1" = search ] || [ "$(answer count "$3/labels")" = "$4" ] || proof_die 'trial count'
+    [ "$1" = search ] || [ "$(archive_answer count "$3/labels")" = "$4" ] || proof_die 'trial count'
     head -c "$(($4*$5))" "$3/body" >"$3/inputs" || exit 1
     tail -c "+$(($4*$5+1))" "$3/body" >"$3/expected" || exit 1
     rm "$3/records" "$3/body" || exit 1
@@ -351,7 +361,7 @@ a32_cases() {
     parts "$3/cases" "$3/header" "$3/body"
     proof_json "$3/header" /0 >"$3/metadata" || exit 1
     proof_json "$3/header" /1 >"$3/labels" || exit 1
-    a32_size=$(answer count "$3/labels") || exit 1
+    a32_size=$(archive_answer count "$3/labels") || exit 1
     a32_size=$((108*a32_size))
     [ "$a32_size" -lt "$(wc -c <"$3/body")" ] || proof_die 'incomplete A32 request or answer stream'
     head -c "$a32_size" "$3/body" >"$3/inputs" || exit 1
@@ -403,6 +413,7 @@ helper_program() {
     if [ -n "${5:-}" ]; then
         jq -c --argjson compiled "$4" --slurpfile bodies "$3" 'map([.,$bodies[0][.],$compiled])' \
             "$2" >"$helpers/request" || exit 1
+        [ -s "$helpers/request" ] || proof_die 'missing helper bodies'
         proof_call "$helpers/texts" reply_tables "$5" "$helpers/request"
     else proof_call "$helpers/texts" json_packets column "$2" "$3"
     fi
@@ -414,7 +425,7 @@ helper_program() {
         helper_tree "$helpers/tree/${1##*/}" "$helper_name" "$1" "$helper_compiled"
         shift
     done
-    answer array "$helpers"/tree/* >"$helper_output" || exit 1
+    archive_answer array "$helpers"/tree/* >"$helper_output" || exit 1
     rm -rf "$helpers" || exit 1
 }
 

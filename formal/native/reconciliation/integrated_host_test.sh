@@ -279,7 +279,7 @@ stopped() {
     code=0
 }
 report=$work/data/report.json
-stopped answer digest "$report"
+stopped archive_answer digest "$report"
 stopped sha "$report"
 stopped proof_value "$report" /a
 stopped proof_json "$report" /a
@@ -296,6 +296,101 @@ stopped rejected "$work" '' "$report"
 finished=yes
 TRIAL
 KAMOTSU=/nonexistent PROOF_READERS=$tmp/silent "$shell" "$tmp/silent.sh" "$here"
+
+# A trial has a wrong answer only if its programs ran and gave one. A caller
+# that sets refusal_status can tell that from a run that failed.
+mkdir "$tmp/programs" "$tmp/judges"
+trial_program() { printf '#!/bin/sh\n%s\n' "$2" >"$tmp/programs/$1" && chmod +x "$tmp/programs/$1"; }
+events=': >"${1:-/dev/null}"'
+trial_program right "$events; cat"
+trial_program other "$events; cat >/dev/null; echo other"
+trial_program status "$events; cat; exit 3"
+trial_program words "$events; cat; echo words >&2"
+trial_program crash "$events; "'kill -SEGV $$'
+trial_program loop "$events; ulimit -t 1; while :; do :; done"
+: >"$tmp/programs/blocked"
+# The readers give the reason of a wrong state and the text of a failure.
+cat >"$tmp/judges/trial_traces" <<'READER'
+#!/bin/sh
+case $1 in
+difference) echo 'different state' ;;
+failure) echo "$2 $3" ;;
+esac
+READER
+cat >"$tmp/judges/joint_sites" <<'READER'
+#!/bin/sh
+# frames FOLDER COUNT NAME...: the clean replies
+[ "$1" = frames ] && [ "$3" -gt 0 ] && cat "$2"/*.clean && exit 0
+echo no replies
+READER
+cat >"$tmp/judges/memory_receipt" <<'READER'
+#!/bin/sh
+# compare PLAN PACKET REPLIES
+if cmp -s "$3" "$4"; then echo same; exit 0; fi
+if [ "$(cat "$4")" = 'no replies' ]; then echo same; exit 0; fi
+echo 'different replies' >&2
+exit 1
+READER
+printf '#!/bin/sh\necho text\n' >"$tmp/judges/proof_archive"
+chmod +x "$tmp/judges"/*
+cat >"$tmp/trials.sh" <<'TRIAL'
+set -eu
+[ -z "${BASH_VERSION:-}" ] || set -o posix
+here=$1
+. "$here/integrated_host.sh"
+created=$work
+. "$here/effect_host.sh"
+[ "$work" = "$created" ]
+. "$here/float_traces.sh"
+. "$here/memory_trials.sh"
+[ -z "$4" ] || refusal_status=$4
+stage=$work/stage
+mkdir "$stage"
+floats() {
+    mkdir "$stage/trials"
+    echo input >"$stage/trials/000001.in"
+    echo input >"$stage/trials/000001.want"
+    first_program=$1 second_program=$2
+    run_traces "$stage/trials"
+}
+# Two jobs of the packet, on the links of both builds.
+moves() {
+    mkdir -p "$work/links/combined" "$work/links/policy"
+    for kind in combined policy; do
+        ln -s "$1" "$work/links/$kind/clean"
+        ln -s "$2" "$work/links/$kind/monitored"
+    done
+    printf 'first\nsecond\n' >"$stage/packet"
+    printf '[["combined",0,6],["policy",6,%s]]\n' "${3:-13}" >"$stage/jobs"
+    memory_replies
+}
+"$2" "$3/right" "$5" ${6:+"$6"}
+finished=yes
+TRIAL
+# trialled STATUS COMMAND PROGRAM [END]: with and without a refusal status
+trialled() {
+    for given in 44 ''; do
+        expect=$1
+        [ "$expect" != 44 ] || expect=${given:-1}
+        code=0
+        PROOF_READERS=$tmp/judges "$shell" "$tmp/trials.sh" "$here" "$2" "$tmp/programs" "$given" \
+            "$tmp/programs/$3" ${4:+"$4"} >"$tmp/out" 2>"$tmp/err" || code=$?
+        if [ "$code" != "$expect" ] || { [ "$code" != 0 ] && [ ! -s "$tmp/err" ]; }; then
+            echo "$2 with the program $3: expected exit $expect, received $code" >&2
+            cat "$tmp/err" >&2
+            exit 1
+        fi
+        judgments=$((judgments+1))
+    done
+}
+for command in floats moves; do
+    trialled 0 "$command" right
+    for program in status words; do trialled 44 "$command" "$program"; done
+    for program in crash loop blocked absent; do trialled 1 "$command" "$program"; done
+done
+trialled 44 floats other
+# A packet that is shorter than its last job is not an answer.
+trialled 1 moves right 14
 
 # The policy profile must have its pinned digest, name the joint build as
 # its parent and repeat the released runtime files. The stand-in passes

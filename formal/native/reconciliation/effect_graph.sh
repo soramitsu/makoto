@@ -105,7 +105,7 @@ values() {
 value_controls() {
     edits=$here/effect_scope/edits.json
     rejects=$here/effect_scope/rejects.json
-    [ "$(answer count "$edits") $(answer count "$rejects")" = '9 4' ] || proof_die 'value controls'
+    [ "$(archive_answer count "$edits") $(archive_answer count "$rejects")" = '9 4' ] || proof_die 'value controls'
     mkdir "$stage/control"
     control=$stage/control/current
     set --
@@ -124,7 +124,7 @@ value_controls() {
         control effect_terms "$language" "$stage" "$control.keys" "$control.tree" "$control.terms"
         if [ "$accepted" = true ]; then
             proof_json "$control.terms" /1 >"$control.after"
-            if unchanged "$control.before" "$control.after"; then
+            if same_file "$control.before" "$control.after"; then
                 proof_die "undetected $(proof_value "$control.edit" /2)"
             fi
         fi
@@ -139,7 +139,7 @@ value_controls() {
             proof_die "accepted $(proof_value "$stage/control/reject$i" /0)"
         set -- "$@" "$stage/control/reject$i"
     done
-    answer array "$@" >"$stage/controls"
+    archive_answer array "$@" >"$stage/controls"
 }
 
 # Check the fixed-width evidence of the value projection.
@@ -205,7 +205,7 @@ ranges() {
     parents runtime values
     effect_inputs "$opt_packet" "$opt_arm" "$opt_inner" "$stage"
     proof_call "$stage/compared" json_packets keys "$parent/values/targets.json"
-    answer strings "$stage"/arm/* >"$stage/source"
+    archive_answer strings "$stage"/arm/* >"$stage/source"
     proof_call "$stage/bodies" json_packets column "$stage/compared" "$stage/c.json"
     json "$stage/packet" '[$1,$2]' "$stage/source" "$stage/bodies"
     proof_call "$stage/total" effect_bounds inventory "$stage/packet"
@@ -287,7 +287,7 @@ joint() {
         "$(joint_pin policy model)"
     proof_split "$stage/reply" "$data/definitions.json" "$stage/partition"
     rm -rf "$stage/joint" "$stage/reply"
-    echo "Identical C definitions $(answer count "$data/definitions.json")"
+    echo "Identical C definitions $(archive_answer count "$data/definitions.json")"
     proof_json "$stage/partition" /0 >"$stage/c.json"
     proof_json "$stage/partition" /2 >"$stage/compared"
     effect_parse "$stage"
@@ -335,7 +335,7 @@ joint_counts() {
         proof_call "$stage/count$#" count_sites target "$stage/request"
         set -- "$@" "$stage/count$#"
     done <"$stage/prior"
-    if [ "$#" = 0 ]; then echo '[]' >"$stage/earlier"; else answer array "$@" >"$stage/earlier"; fi
+    if [ "$#" = 0 ]; then echo '[]' >"$stage/earlier"; else archive_answer array "$@" >"$stage/earlier"; fi
 }
 
 case ${1:-} in
