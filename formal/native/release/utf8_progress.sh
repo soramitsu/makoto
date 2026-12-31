@@ -61,8 +61,16 @@ export MAKOTO_IMAGE_READER MAKOTO_CORE_TABLES MAKOTO_UTF8_MACHINE
 reader=$MAKOTO_IMAGE_READER
 machine=$MAKOTO_UTF8_MACHINE
 
+# Report a checker's refusal without its partial output.
+native_step() {
+    file=$1
+    shift
+    "$@" >"$file"
+    [ -s "$file" ] || fail 'empty checker result'
+}
+
 # Bind every routine to the entry table of the frozen image.
-"$reader" index "$work/image" >"$work/index"
+native_step "$work/index" "$reader" index "$work/image"
 jq empty "$work/core"
 out=$(directory "$out")
 if [ "$mode" = words ]; then
@@ -71,26 +79,19 @@ if [ "$mode" = words ]; then
     scalar=$(CDPATH='' cd -- "${scalar:-$public/scalar}" && pwd -P)
 fi
 # The scalar states never leave the routine, so they bind no import.
-if [ "$mode" != scalar ]; then "$reader" linkage "$work/image" >"$work/links"; fi
-"$reader" ranges "$work/image" "$work/core" >"$work/ranges"
+if [ "$mode" != scalar ]; then native_step "$work/links" "$reader" linkage "$work/image"; fi
+native_step "$work/ranges" "$reader" ranges "$work/image" "$work/core"
 jq -e '[.fns[].name|"\(.module)::\(.name)"]|length==(unique|length)' "$work/core" >/dev/null ||
     fail 'ambiguous release entry'
-"$MAKOTO_CORE_TABLES" select "$work/core" "$release/utf8_bounds/selection.json" \
-    "$work/ranges" "$work/image" >"$work/entries"
-"$MAKOTO_CORE_TABLES" select "$work/core" "$native/utf8_machine/selection.json" \
-    "$work/ranges" "$work/image" >"$work/scanner"
+native_step "$work/entries" "$MAKOTO_CORE_TABLES" select "$work/core" "$release/utf8_bounds/selection.json" \
+    "$work/ranges" "$work/image"
+native_step "$work/scanner" "$MAKOTO_CORE_TABLES" select "$work/core" "$native/utf8_machine/selection.json" \
+    "$work/ranges" "$work/image"
 
 body() {
     range=$(jq -er --arg name "$1" --slurpfile ranges "$work/ranges" \
         '.ids[$name] as $id | $ranges[0][] | select(.[0]==$id) | "\(.[2]+1) \(.[3])"' "$work/entries")
     tail -c "+${range% *}" "$work/image" | head -c "${range#* }"
-}
-# Report a checker's refusal without its partial output.
-native_step() {
-    file=$1
-    shift
-    "$@" >"$file"
-    [ -s "$file" ] || fail 'empty checker result'
 }
 semantics() {
     native_step "$work/observed" sh "$native/utf8.sh" "$work/image" "$work/core" --release
@@ -161,6 +162,11 @@ words_plan() {
         "$release/utf8_words.lean.inc" "$work/private" "$vector/Utf8Progress.lean" \
         "$scalar/Utf8ScalarModel.lean" "$release/utf8_progress_scalar.lean.inc" "$work/regenerated"
 }
+# worker NAME FAMILY: replay one family, whose report is one JSON value
+worker() {
+    native_step "$work/$1" sh "$native/checked_workers/replay.sh" "$2" "$work/image" "$work/core" "$out/$1"
+    jq -es 'length==1' "$work/$1" >/dev/null || fail 'invalid worker report'
+}
 imports_plan() {
     flow=${MAKOTO_LINKED_FLOW:-$(literal_build linked_flow)}
     calls=${MAKOTO_TEXT_CALLS:-$(literal_build release/text_calls)}
@@ -187,14 +193,14 @@ imports_plan() {
     native_step "$work/transfers" "$calls" "$work/request" "$@"
     head -n 1 "$work/transfers" >"$work/sites"
     tail -n +2 "$work/transfers" >"$work/source"
-    sh "$native/checked_workers/replay.sh" copy_proof "$work/image" "$work/core" "$out/copy" >"$work/copy"
-    sh "$native/checked_workers/replay.sh" optimized "$work/image" "$work/core" "$out/object" >"$work/object"
+    worker copy copy_proof
+    worker object optimized
     semantics
     jq -cn --rawfile source "$work/source" --slurpfile sites "$work/sites" '[$source,$sites[0]]' |
         jq -cS . >"$work/packet"
     jq -cS --slurpfile object "$work/object" --slurpfile copy "$work/copy" '
         {phase:"imports",semantics:($object[0]+.+{"text::copy":$copy[0]})}' "$work/observed" >"$work/facts"
-    "$suite" canonical "$work/core" >"$work/canonical"
+    native_step "$work/canonical" "$suite" canonical "$work/core"
     native_step "$work/plan" "$bounds" archive "$work/facts" "$work/packet" "$work/image" "$work/canonical"
 }
 
@@ -208,7 +214,7 @@ unit() {
 publish() {
     jq -c '.report' "$work/plan" >"$work/report"
     jq -cS . "$work/report" >"$work/sorted"
-    "$writer" pretty "$work/sorted" >"$out/.report-$$"
+    native_step "$out/.report-$$" "$writer" pretty "$work/sorted"
     filename=$(jq -er '.filename' "$work/plan")
     mv "$out/.report-$$" "$out/$filename"
 }

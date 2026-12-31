@@ -43,11 +43,15 @@ closed_cache() {
     fi
 }
 
-# closed_run FOLDER MODE MODEL AVAILABLE ARGUMENT...
+# closed_run FOLDER MODE MODEL AVAILABLE ARGUMENT...: a report is never
+# empty, so an observer that prints nothing has failed.
 closed_run() {
     local folder=$1 mode=$2 model=$3 available=$4
     shift 4
-    "$fixtures" "$mode" "$model" "$work/core" "$folder/image" "$folder/ranges" "$folder/index" "$available" "$@"
+    "$fixtures" "$mode" "$model" "$work/core" "$folder/image" "$folder/ranges" "$folder/index" "$available" "$@" \
+        >"$work/run" || return $?
+    [ -s "$work/run" ] || { echo 'empty closed fixture report' >&2; return 2; }
+    cat "$work/run"
 }
 
 # closed_id MODULE NAME: the number of a Core function.

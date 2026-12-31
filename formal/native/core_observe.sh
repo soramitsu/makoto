@@ -43,12 +43,20 @@ inputs() {
     "$reader" ranges "$work/image" "$work/core" >"$work/ranges"
 }
 
+# reported COMMAND...: a report is never empty. The callers below would
+# read an empty file as null or as no rows.
+reported() {
+    "$@" >"$work/report"
+    [ -s "$work/report" ] || fail 'empty observation'
+    cat "$work/report"
+}
+
 # observe KIND IDS [ADDRESS CODE]
 observe() {
     kind=$1
     printf '%s\n' "$2" >"$work/ids"
     shift 2
-    "$observer" "$kind" "$work/core" "$work/image" "$work/ranges" "$work/ids" "$@"
+    reported "$observer" "$kind" "$work/core" "$work/image" "$work/ranges" "$work/ids" "$@"
 }
 
 # The functions of the linked table with this qualified name.
@@ -96,14 +104,14 @@ case $1 in
         if [ "$mode" = stores ]; then
             slots=${MAKOTO_SLOT_STACK:-$(literal_build release/slot_stack)}
         else
-            "$observer" entries "$work/core" "$work/image" "$work/ranges" >"$work/entries"
+            reported "$observer" entries "$work/core" "$work/image" "$work/ranges" >"$work/entries"
         fi
         # trace ID ADDRESS CODE NAME
         trace() {
             observe "$mode" "[$1]" "$2" "$3" >"$work/trace"
             if [ "$mode" = stores ]; then
                 printf '%s' "$2" >"$work/address"
-                "$slots" scalar-stores "$work/address" "$3" >"$work/extra"
+                reported "$slots" scalar-stores "$work/address" "$3" >"$work/extra"
                 jq -cjS --slurpfile indirect "$work/extra" '.[0]+{indirect:$indirect[0]}' "$work/trace"
             else
                 jq -cjS --argjson id "$1" --slurpfile entries "$work/entries" '.[0]+{bound:null,witness:null,

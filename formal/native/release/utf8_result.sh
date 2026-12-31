@@ -63,6 +63,17 @@ if [[ $mode = public || $mode = assign ]]; then
     export MAKOTO_MODULE_IDENTITY
 fi
 
+# step FILE COMMAND...: a checker that prints nothing has failed, whatever
+# its status. An empty file would later be read as null.
+step() {
+    local file=$1
+    shift
+    "$@" >"$file" || return $?
+    [[ -s $file ]] || { echo 'empty checker result' >&2; return 1; }
+}
+# agreed MODE FILE: the shared archive functions read only the status of a
+# module comparison. Its report is never empty either.
+agreed() { step "$work/agreed" "$MAKOTO_MODULE_IDENTITY" "$1" "$work/$2"; }
 # This script needs process substitution, so it cannot use POSIX mode. A
 # step inside a command substitution then has to return its own failure.
 digest() {
@@ -73,7 +84,7 @@ digest() {
 }
 publish() {
     jq -cS . "$1" >"$work/sorted"
-    "$writer" pretty "$work/sorted" >"$work/pretty"
+    step "$work/pretty" "$writer" pretty "$work/sorted"
     cp "$work/pretty" "$2/.utf8-$$"
     mv "$2/.utf8-$$" "$2/$3"
 }
@@ -95,12 +106,12 @@ definition() (
 bind_source() {
     local revision
     revision=${MAKOTO_REVISION:-$(literal_build release/revision)}
-    "$tables" source "$1/core" "$1/artifact" "$1/ofuda" "$1/source-replay.jsonl" >"$work/source-id"
-    "$suite" canonical "$1/core" >"$work/program"
-    "$suite" canonical "$1/artifact" >"$work/canonical"
-    "$tables" compare "$work/program" "$work/canonical" >"$work/transfer"
-    "$reader" linked "$1/image" "$1/core" "$1/image" "$1/artifact" >"$work/links"
-    "$revision" binding "$work/source-id" "$work/links" "$work/transfer" >"$work/signed"
+    step "$work/source-id" "$tables" source "$1/core" "$1/artifact" "$1/ofuda" "$1/source-replay.jsonl"
+    step "$work/program" "$suite" canonical "$1/core"
+    step "$work/canonical" "$suite" canonical "$1/artifact"
+    step "$work/transfer" "$tables" compare "$work/program" "$work/canonical"
+    step "$work/links" "$reader" linked "$1/image" "$1/core" "$1/image" "$1/artifact"
+    step "$work/signed" "$revision" binding "$work/source-id" "$work/links" "$work/transfer"
 }
 # Read one linked function from the image and its table entry.
 entry() {
@@ -122,7 +133,8 @@ sources() (
         echo "$package/Kamotsu.toml"
         find "$package/src" -name '*.mkt' -type f
     done >>"$work/files"
-    "$audit" hashes "$work/files"
+    step "$work/digests" "$audit" hashes "$work/files"
+    cat "$work/digests"
 )
 
 # Verify the packed word equation, then replace each mask in the exact
@@ -132,11 +144,11 @@ verify_blocks() {
     local search
     bind_source "$inputs"
     cp "$work/signed" "$work/block-source"
-    "$paths" block "$inputs/definitions" "$inputs/ofuda" >"$work/block-controls"
+    step "$work/block-controls" "$paths" block "$inputs/definitions" "$inputs/ofuda"
     mkdir -p "$part" "$dir/MakotoPkg"
     printf '{"module":"Utf8BlockWords","theorem":"Norito.Release.Utf8BlockSource.packedLanes"}' >"$work/obligation"
-    "$MAKOTO_FRAME_OBLIGATIONS" scoped "$work/obligation" "$release/utf8_block_source_words.lean.inc" \
-        "$native/core_axioms.lean.inc" >"$work/module"
+    step "$work/module" "$MAKOTO_FRAME_OBLIGATIONS" scoped "$work/obligation" "$release/utf8_block_source_words.lean.inc" \
+        "$native/core_axioms.lean.inc"
     case $(head -n 1 "$work/module") in
         plain) ;;
         distance) literal_audit "$part" SliceDistance ;;
@@ -153,13 +165,14 @@ verify_blocks() {
     cp "$work/block-controls" "$dir/Utf8BlockControls.lean"
     compile "$dir" Utf8BlockControls
     jq -cS '{mode:"block",signed:.}' "$work/block-source" >"$work/facts"
-    "$paths" receipt "$work/facts" "$inputs/image" "$inputs/core" "$inputs/definitions" "$part/Utf8BlockWords.lean" \
-        "$part/problem.cnf" "$part/refutation.lrat" "$dir/Utf8BlockSource.lean" "$dir/Utf8BlockControls.lean" >"$work/block"
+    step "$work/block" "$paths" receipt "$work/facts" "$inputs/image" "$inputs/core" "$inputs/definitions" "$part/Utf8BlockWords.lean" \
+        "$part/problem.cnf" "$part/refutation.lrat" "$dir/Utf8BlockSource.lean" "$dir/Utf8BlockControls.lean"
     publish "$work/block" "$dir" utf8-block-source.json
 }
 
+input_digests() ( cd "$1" && step "$2" "$audit" hashes "$work/input-names" )
 public_proof() {
-    local inputs name count
+    local inputs name count folder
     inputs=$(cd -- "${args[0]}" && pwd -P)
     audit=${MAKOTO_PROGRESS_AUDIT:-$(literal_build release/progress_audit)}
     MAKOTO_CONTROLS=${MAKOTO_CONTROLS:-$(literal_build release/controls)}
@@ -174,15 +187,19 @@ public_proof() {
         code+=("release/utf8_$name.lean.inc")
     done
     sources "${code[@]}" >"$work/code"
+    printf '%s\n' core artifact ofuda definitions image source-replay.jsonl >"$work/input-names"
     mkdir "$stage/inputs"
-    for name in core artifact ofuda definitions image source-replay.jsonl; do cp "$inputs/$name" "$stage/inputs/$name"; done
+    while read -r name; do cp "$inputs/$name" "$stage/inputs/$name"; done <"$work/input-names"
     local saved=$stage/inputs block=$stage/block full=$stage/full-word
+    # Both copies are compared with these digests at the end. A change that
+    # reaches both of them would pass a comparison with each other.
+    input_digests "$saved" "$work/given"
     bind_source "$saved"
     cp "$work/signed" "$work/binding"
-    sh "$native/utf8.sh" "$saved/image" "$saved/core" --release >"$work/entries"
+    step "$work/entries" sh "$native/utf8.sh" "$saved/image" "$saved/core" --release
     jq -cS '{functions:[.fns[]|select(.name.name=="valid_utf8" and (.name.module|IN("payload","simdutf8")))
         |{name,ret,public,ensures}],specs:[.spec_fns[].name]}' "$saved/core" >"$work/contracts"
-    "$paths" validators "$work/contracts" >"$work/public"
+    step "$work/public" "$paths" validators "$work/contracts"
 
     mkdir -p "$block/audit/Norito" "$full"
     cp "$formal/audit/Norito/Utf8Machine.lean" "$block/audit/Norito/"
@@ -192,13 +209,13 @@ public_proof() {
     verify_blocks "$saved" "$block"
 
     # Collect raw registers at cutpoints using the independent evaluator.
-    "$reader" ranges "$saved/image" "$saved/core" >"$work/ranges"
-    "$reader" linkage "$saved/image" >"$work/imports"
-    "$tables" select "$saved/core" "$native/utf8_machine/selection.json" "$work/ranges" "$saved/image" >"$work/selection"
-    "$machine" release-text "$work/selection" >"$work/requests"
-    "$reader" text "$saved/image" "$work/requests" >"$work/constants"
-    "$machine" rows "$work/selection" "$work/imports" "$work/constants" >"$work/rows"
-    "$paths" modules "$work/rows" "$release" >"$work/modules"
+    step "$work/ranges" "$reader" ranges "$saved/image" "$saved/core"
+    step "$work/imports" "$reader" linkage "$saved/image"
+    step "$work/selection" "$tables" select "$saved/core" "$native/utf8_machine/selection.json" "$work/ranges" "$saved/image"
+    step "$work/requests" "$machine" release-text "$work/selection"
+    step "$work/constants" "$reader" text "$saved/image" "$work/requests"
+    step "$work/rows" "$machine" rows "$work/selection" "$work/imports" "$work/constants"
+    step "$work/modules" "$paths" modules "$work/rows" "$release"
     search=("$stage" "$full" "$block" "$block/words" "$lib")
     jq -er '.[][0]' "$work/modules" >"$work/names"
     printf '{}' >"$work/compiled"
@@ -231,8 +248,10 @@ public_proof() {
     archive_objects "$stage"
     cp "$work/objects" "$work/archive"
     archive_stale "$stage"
-    for name in core artifact ofuda definitions image source-replay.jsonl; do
-        cmp "$inputs/$name" "$saved/$name" >&2 || { echo 'proof inputs changed' >&2; exit 1; }
+    agreed stale control
+    for folder in "$inputs" "$saved"; do
+        input_digests "$folder" "$work/remaining"
+        cmp "$work/given" "$work/remaining" >&2 || { echo 'proof inputs changed' >&2; exit 1; }
     done
     sources "${code[@]}" >"$work/after"
     cmp "$work/code" "$work/after" >&2 || { echo 'proof source changed during verification' >&2; exit 1; }
@@ -244,7 +263,7 @@ public_proof() {
          checked_entries:$entries[0],modules:$modules[0],native_mutations_rejected:$rejected,
          eight_byte_assembly:$full[0],validator_axioms:($axioms|gsub("^\\s+|\\s+$";"")),
          public_entries:($public[0]|keys_unsorted),proof_directory:$stage,code_sha256:$code[0]}' >"$work/facts"
-    "$paths" receipt "$work/facts" "$saved/image" "$saved/core" "$saved/definitions" "$saved/ofuda" >"$work/receipt"
+    step "$work/receipt" "$paths" receipt "$work/facts" "$saved/image" "$saved/core" "$saved/definitions" "$saved/ofuda"
 }
 
 # Check either consumer against the exact archived proof selected by its
@@ -252,17 +271,18 @@ public_proof() {
 dependent() {
     local leaf receipt
     cp "$1" "$work/public"
-    leaf=$("$suite" directory "$work/public")
+    step "$work/leaf" "$suite" directory "$work/public"
+    leaf=$(cat "$work/leaf")
     receipt=$(realpath "$1")
     validator=$(dirname "$receipt")/$leaf
-    "$suite" canonical "$work/public" >"$work/selected"
-    "$suite" canonical "$validator/utf8-result.json" >"$work/archived"
+    step "$work/selected" "$suite" canonical "$work/public"
+    step "$work/archived" "$suite" canonical "$validator/utf8-result.json"
     cmp -s "$work/selected" "$work/archived" || { echo 'changed public UTF-8 receipt' >&2; exit 1; }
     saved=$validator/inputs
     search=("$stage" "$validator" "$validator/full-word" "$validator/block" "$validator/block/words" "$lib")
-    "$suite" canonical "$saved/core" >"$work/program"
-    "$reader" ranges "$saved/image" "$work/program" >"$work/ranges"
-    "$reader" linkage "$saved/image" >"$work/imports"
+    step "$work/program" "$suite" canonical "$saved/core"
+    step "$work/ranges" "$reader" ranges "$saved/image" "$work/program"
+    step "$work/imports" "$reader" linkage "$saved/image"
 }
 
 words_proof() {
@@ -276,13 +296,13 @@ words_proof() {
     read -r fid base <"$work/private.entry"
     jq -cS --argjson fid "$fid" '{specs:[.spec_fns[].name],requires:.fns[$fid].requires,ensures:.fns[$fid].ensures}' \
         "$work/program" >"$work/terms"
-    "$paths" words "$work/terms" "$work/private" >"$work/edits"
-    "$tables" select "$work/program" "$native/utf8_machine/selection.json" "$work/ranges" "$saved/image" >"$work/selection"
+    step "$work/edits" "$paths" words "$work/terms" "$work/private"
+    step "$work/selection" "$tables" select "$work/program" "$native/utf8_machine/selection.json" "$work/ranges" "$saved/image"
     covered=$("$machine" words "$work/selection" "$work/imports")
     jq -er '.[1][]|@tsv' "$work/edits" >"$work/controls"
     while IFS=$'\t' read -r name pc word <&3; do
         printf '[%s,null,%s]' "$pc" "$word" >"$work/request"
-        "$paths" edit "$work/private" "$work/request" >"$work/changed"
+        step "$work/changed" "$paths" edit "$work/private" "$work/request"
         code_words "$work/changed" >"$work/changed-words"
         jq -cS --slurpfile code "$work/changed-words" '.entries["simdutf8::utf8_words"].code=$code[0]' \
             "$work/selection" >"$work/alternate"
@@ -298,8 +318,8 @@ words_proof() {
         {mode:"words",public_proof_directory:$directory,signed:$public[0].signed,entry_address:$base,
          checked_instructions:$covered,rejected_mutations:[$edits[0][1][][0]],
          rejected_source_mutations:$edits[0][0],code_sha256:$code[0]}' >"$work/facts"
-    "$paths" receipt "$work/facts" "$saved/image" "$saved/core" "$validator/utf8-result.json" "$work/private" \
-        "$stage/Utf8WordsResult.lean" "$stage/Utf8WordsResult.olean" "$release/utf8_result.sh" >"$work/receipt"
+    step "$work/receipt" "$paths" receipt "$work/facts" "$saved/image" "$saved/core" "$validator/utf8-result.json" "$work/private" \
+        "$stage/Utf8WordsResult.lean" "$stage/Utf8WordsResult.olean" "$release/utf8_result.sh"
 }
 
 # Only the checker's diagnostic for a changed instruction counts. Its
@@ -319,8 +339,9 @@ assignment_proof() {
     signed=${MAKOTO_SIGNED:-$(literal_build release/signed)}
     dependent "${args[0]}"
     bind_source "$saved"
-    "$tables" select "$work/program" "$native/text_object/core.json" >"$work/selection"
-    "$object" bind "$work/selection" >/dev/null
+    step "$work/selection" "$tables" select "$work/program" "$native/text_object/core.json"
+    step "$work/bound" "$object" bind "$work/selection"
+    jq -e 'type=="number"' "$work/bound" >/dev/null
     entry simdutf8::valid_utf8 "$saved/image" scan
     read -r fid callee <"$work/scan.entry"
     entry text::assign "$saved/image" code
@@ -331,18 +352,18 @@ assignment_proof() {
             '{base:$base,code:$code[0],validator:$validator,copy:null,imports:(.imports|sort)}' "$work/imports" >"$work/packet"
     }
     packet "$work/code"
-    "$object" release "$work/packet" >"$work/assignment"
-    "$signed" assign "$work/program" "$fid" >"$work/post"
-    "$signed" assign-control "$work/program" "$fid" >"$work/altered"
+    step "$work/assignment" "$object" release "$work/packet"
+    step "$work/post" "$signed" assign "$work/program" "$fid"
+    step "$work/altered" "$signed" assign-control "$work/program" "$fid"
     jq -cS --rawfile post "$work/post" --rawfile altered "$work/altered" \
         '.observed+{words:.count,signed:$post,altered:$altered}' "$work/assignment" >"$work/document"
-    "$paths" assign "$work/document" "$work/code" "$release/text_assign_result.lean.inc" \
-        "$release/text_assign_control.lean.inc" >"$work/sources"
+    step "$work/sources" "$paths" assign "$work/document" "$work/code" "$release/text_assign_result.lean.inc" \
+        "$release/text_assign_control.lean.inc"
     : >"$work/rejections"
     jq -er '.[2][]|@tsv' "$work/sources" >"$work/controls"
     while IFS=$'\t' read -r offset original new <&3; do
         printf '[%s,%s,%s]' "$offset" "$original" "$new" >"$work/request"
-        "$paths" edit "$work/code" "$work/request" >"$work/changed"
+        step "$work/changed" "$paths" edit "$work/code" "$work/request"
         packet "$work/changed"
         refused "$(printf 'changed assignment at 0x%x' "$offset")" "$object" release "$work/packet"
         jq -cnS --argjson pc "$((base+offset))" --argjson original "$original" --argjson new "$new" \
@@ -350,6 +371,7 @@ assignment_proof() {
             >>"$work/rejections"
     done 3<"$work/controls"
     archive_compare "$work/public" "$validator"
+    agreed compare compare
     cp "$release/span_heap.lean.inc" "$stage/SpanHeap.lean"
     compile "$stage" SpanHeap
     jq -erj '.[0]' "$work/sources" >"$stage/TextAssignResult.lean"
@@ -357,17 +379,19 @@ assignment_proof() {
     jq -erj '.[1]' "$work/sources" >"$stage/TextAssignControl.lean"
     compile "$stage" TextAssignControl
     archive_compare "$work/public" "$validator"
+    agreed compare compare
     archive_objects "$stage"
     cp "$work/objects" "$work/archive"
     archive_stale "$stage"
+    agreed stale control
     jq -cnS --slurpfile signed "$work/signed" --argjson start "$base" --argjson validator "$callee" \
         --slurpfile observed "$work/assignment" --slurpfile controls "$work/rejections" --arg stage "${stage##*/}" \
         --slurpfile compiled "$work/archive" --rawfile stale "$work/stale" '
         {mode:"assign",signed:$signed[0],start:$start,validator:$validator,reachable_words:$observed[0].count,
          observed:$observed[0].observed,native_controls:$controls,proof_directory:$stage,
          compiled_modules:$compiled[0],stale_module_control:$stale}' >"$work/facts"
-    "$paths" receipt "$work/facts" "$saved/image" "$saved/core" "$work/public" "$work/code" "$work/post" \
-        "$stage/TextAssignResult.lean" "$stage/TextAssignControl.lean" "$stage/SpanHeap.lean" >"$work/receipt"
+    step "$work/receipt" "$paths" receipt "$work/facts" "$saved/image" "$saved/core" "$work/public" "$work/code" "$work/post" \
+        "$stage/TextAssignResult.lean" "$stage/TextAssignControl.lean" "$stage/SpanHeap.lean"
 }
 
 if [[ $mode = block ]]; then

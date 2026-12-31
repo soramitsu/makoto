@@ -178,5 +178,38 @@ for shell in sh bash; do
             { cat err >&2; fail "$shell core_verify.sh went on without $name (status $status)"; }
     done
 done
+
+# A program that prints nothing has failed, although its status is 0.
+printf '#!/bin/sh\n' >silent
+cat >partial <<TOOL
+#!/bin/sh
+case \$1 in frame-word) exit 0 ;; esac
+exec "$MAKOTO_CORE_OBSERVER" "\$@"
+TOOL
+cat >control <<'TOOL'
+#!/bin/sh
+case $1 in plan) echo '{"copy":"a moved copy"}' ;; destination) cat "$2" ;; esac
+TOOL
+chmod +x silent partial control
+code 75 image >word
+# silenced NAME PROGRAM REASON COMMAND...
+silenced() {
+    name=$1 program=$2 text=$3 status=0
+    shift 3
+    (export "$name=$work/$program"; exec "$@") >out 2>err || status=$?
+    [ "$status" = 1 ] && [ ! -s out ] && [ "$(head -n 1 err)" = "$text" ] ||
+        { cat err >&2; fail "accepted an empty report in $*"; }
+}
+for shell in sh bash; do
+    observer=$native/core_observe.sh
+    silenced MAKOTO_CORE_OBSERVER silent 'empty observation' "$shell" "$observer" terms image core ids
+    silenced MAKOTO_CORE_OBSERVER partial 'empty observation' "$shell" "$observer" frame word image core word
+    silenced MAKOTO_SLOT_STACK silent 'empty observation' "$shell" "$observer" scalars stores image core plan stores
+    silenced MAKOTO_UTF8_PATHS silent 'empty UTF-8 lane proof' env MAKOTO_RUP_CHECK=false "$shell" "$native/utf8_core.sh" core
+    # The verdict about a refused copy has to be printed.
+    silenced MAKOTO_CORE_CONTROLS control 'empty checker result' env MAKOTO_COPY_LOOP="$work/broken" \
+        MAKOTO_CORE_EQUIVALENCE=false MAKOTO_RUP_CHECK=false "$shell" "$native/core_mutations.sh" \
+        --core core --object image --proof-only
+done
 echo "Matched $(grep -vc 'refused: ' seen) reports and $(grep -c 'refused: ' seen) refusals."
 finished=yes

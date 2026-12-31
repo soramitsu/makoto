@@ -38,6 +38,8 @@ mkdir -p -- "$out"
 out=$(CDPATH='' cd -- "$out" && pwd -P)
 "$observer" block "$work/core" >"$work/block"
 "$paths" lanes "$work/block" "$native/core_axioms.lean.inc" >"$out/Utf8SourceBlock.lean"
+# An empty module would compile.
+[ -s "$out/Utf8SourceBlock.lean" ] || { echo 'empty UTF-8 lane proof' >&2; exit 1; }
 (cd "$formal" && lake build --wfail Makoto.Utf8Pairs)
 library=$(CDPATH='' cd -- "$formal" && pwd -P)/.lake/build/lib/lean
 mkdir -p "$out/audit/Norito"

@@ -190,6 +190,43 @@ else
     if cmp -s "$here/fixture/expected" wrong; then fail 'accepted a changed digest'; fi
 fi
 
+# reason TEXT: the last refusal has this reason
+reason() { [ "$(tail -n 1 err)" = "$1" ] || fail "refused for another reason: $(tail -n 1 err)"; }
+# Two functions with one listed name do not replace a missing one.
+jq -c '(.fns[]|select(.name=={module:"payload",name:"scalar_payloads"}).name.name)="prefix_canonicality"' \
+    core.json >edited.json
+echo '["payload::prefix_canonicality"]' >one
+observe units package edited.json library all one >out || fail 'refused two functions with one name'
+[ "$(jq '.rows|length' out)" = 2 ] || fail 'the names do not have two functions'
+echo '["payload::prefix_canonicality","payload::scalar_payloads"]' >one
+rejects 3 observe units package edited.json library all one
+reason 'missing closed Unit candidate'
+# A later function at the formatter's address hides its name.
+formatter=$(number literal::format)
+alias=$(number text::length)
+jq -c --argjson from "$formatter" --argjson to "$alias" \
+    '.fns[$from] as $f|.fns[$to]|=(.name as $name|$f|.name=$name)' core.json >edited.json
+cp library changed
+# Its table slot and the value of its symbol
+for place in 66768 101232; do
+    word=$(od -An -tu4 -j "$place" -N 4 changed | tr -d ' ')
+    [ "$word" = "$(base "$alias")" ] || fail "the fixture has no function address at $place"
+    replace "$place" "$(base "$formatter")" changed
+done
+tables changed
+echo '["literal::literal_roundtrip_and_capacity"]' >one
+rejects 3 observe units "$cached" edited.json changed all one
+reason "literal::literal_roundtrip_and_capacity has no supported return: ['missing verified cached literal formatter']"
+id=$(number literal::literal_roundtrip_and_capacity)
+echo "[[$id,$(base "$id")]]" >request
+rejects 1 observe steps "$cached" edited.json changed - request
+
+# An observer that prints nothing has failed, although its status is 0.
+printf '#!/bin/sh\n' >silent
+chmod +x silent
+rejects 1 env MAKOTO_CLOSED_FIXTURES="$work/silent" bash "$native/core_closed.sh" checked library core.json proved all record
+reason 'empty closed fixture report'
+
 # An absent fixture is refused, and malformed inputs end without a report.
 echo '["payload::absent"]' >one
 rejects 3 observe units plain core.json library all one

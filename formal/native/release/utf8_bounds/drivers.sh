@@ -128,6 +128,14 @@ if [ "${UTF8_BOUNDS_CHECK_LEAN:-0}" != 1 ]; then
     (export FIXTURE_FAIL=Utf8Progress; refuse 1 vector)
     (export FIXTURE_UNCHECKED=Utf8ScalarProgress; refuse 1 scalar)
     (export FIXTURE_SORRY=WordsImage; refuse 1 words --utf8 "$temp/public")
+    # A worker without a report leaves the module and its replay empty.
+    printf '#!/bin/sh\n' >"$temp/bin/silent"
+    printf '#!/bin/sh\necho\n' >"$temp/bin/blank"
+    chmod +x "$temp/bin/silent" "$temp/bin/blank"
+    (export MAKOTO_TEXT_COPY="$temp/bin/silent"; refuse 1 imports)
+    (export MAKOTO_TEXT_OBJECT="$temp/bin/blank"; refuse 1 imports)
+    # The same holds for the program that writes the report.
+    (export MAKOTO_CHECKED_REPLAY="$temp/bin/silent"; refuse 1 vector)
 fi
 count=$(wc -l <"$temp/found" | tr -d ' ')
 echo "Matched $count recorded modules and reports. Refused the changed images, stale receipts and failed proofs."

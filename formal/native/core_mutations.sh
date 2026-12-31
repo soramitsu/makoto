@@ -37,17 +37,26 @@ MAKOTO_RUP_CHECK=${MAKOTO_RUP_CHECK:-$(literal_build rup_check)}
 export MAKOTO_IMAGE_READER MAKOTO_CORE_OBSERVER MAKOTO_CORE_EQUIVALENCE MAKOTO_RUP_CHECK
 control=${MAKOTO_CORE_CONTROLS:-$(literal_build core_controls)}
 copies=${MAKOTO_COPY_LOOP:-$(literal_build copy_loop)}
-"$control" plan >"$work/plan"
+# step FILE COMMAND...: a checker that prints nothing has failed, whatever
+# its status. Its empty file could pass for a refused control.
+step() {
+    local file=$1
+    shift
+    "$@" >"$file" || return $?
+    [ -s "$file" ] || { echo 'empty checker result' >&2; return 1; }
+}
+step "$work/plan" "$control" plan
 
 # verdict KIND LABEL STATUS LOG [PUBLISHED]
 verdict() {
     jq -cn --arg kind "$1" --arg label "$2" --argjson status "$3" --argjson published "${5:-false}" \
         '{$kind,$label,$status,$published}' >"$work/observation"
-    "$control" verdict "$work/observation" "$4" || {
+    step "$work/outcome" "$control" verdict "$work/observation" "$4" || {
         echo "invalid Core control or unexpected verification outcome for $2:" >&2
         cat "$4" >&2
         exit 1
     }
+    cat "$work/outcome"
 }
 # observe KIND LABEL OUT ARG...: the verifier has to refuse these inputs.
 observe() {
@@ -71,13 +80,13 @@ refused() {
 
 if [ -z "$proof_only" ]; then
     controls=${MAKOTO_IMAGE_CONTROLS:-$(literal_build image_controls)}
-    "$MAKOTO_IMAGE_READER" ranges "$work/image" "$work/core" >"$work/ranges"
+    step "$work/ranges" "$MAKOTO_IMAGE_READER" ranges "$work/image" "$work/core"
     jq -cS --slurpfile ranges "$work/ranges" '{fns:(.fns|map(.name)),entries:$ranges[0]}' "$work/core" >"$work/metadata"
     size=$(wc -c <"$work/image")
     index=0
     last=false
     while [ "$last" != true ]; do
-        "$controls" core "$work/metadata" "$work/image" "$index" >"$work/change"
+        step "$work/change" "$controls" core "$work/metadata" "$work/image" "$index"
         head -n 1 "$work/change" >"$work/header"
         tail -n +2 "$work/change" >"$work/mutant.dylib"
         [ "$(wc -c <"$work/mutant.dylib")" -eq "$size" ] || { echo 'invalid control image length' >&2; exit 1; }
@@ -85,14 +94,14 @@ if [ -z "$proof_only" ]; then
         strict=$(jq -r .strict "$work/header")
         label=$(jq -er .label "$work/header")
         name=$(jq -er .name "$work/header")
-        if [ "$strict" = true ]; then "$control" strict "$work/core" >"$work/core.json"; fi
+        if [ "$strict" = true ]; then step "$work/core.json" "$control" strict "$work/core"; fi
         observe image "$label" "$work/results" --core "$work/core.json" --object "$work/mutant.dylib" --only "$name"
         last=$(jq -r .last "$work/header")
         index=$((index+1))
     done
 fi
 
-"$control" destination "$work/core" >"$work/changed"
+step "$work/changed" "$control" destination "$work/core"
 label=$(jq -er .copy "$work/plan")
 refused copy "$label" "$copies" "$work/changed"
 name=$(jq -er .entry "$work/plan")
@@ -100,7 +109,7 @@ set -- --core "$work/core" --object "$work/image" --only "$name"
 report=$work/archive/core-results.json
 bash "$native/core_verify.sh" "$@" --output "$work/archive" >/dev/null
 bash "$native/core_verify.sh" "$@" --replay "$report" --output "$work/replayed" >/dev/null
-"$control" archive "$report" >"$work/altered"
+step "$work/altered" "$control" archive "$report"
 retained=$work/archive/$(head -n 1 "$work/altered")
 : >"$retained"
 refused rup-empty 'empty refutation in independent replay' \

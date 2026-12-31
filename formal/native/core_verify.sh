@@ -36,6 +36,7 @@ check_one() {
     if [ "$large" = true ]; then heartbeats=2000000; fi
     module=CoreNative$id
     "$equivalence" "$work/core" "$work/ranges" "$work/image" "$id" "entry$id" "$tactic" >"$work/$id.goal"
+    [ -s "$work/$id.goal" ] || fail "empty Core goal for $name"
     start=$(head -c 13 "$work/$id.goal")
     if [ "$start" = 'Unsupported: ' ]; then
         cat "$work/$id.goal" >&2

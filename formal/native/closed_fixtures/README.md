@@ -24,6 +24,9 @@ narrow argument registers.
 `bash formal/native/closed_fixtures/test.sh` compares 75 reports and 67
 refusals with those of the previous Python programs on two libraries,
 including 30 changed instructions and 14 changed Text instructions. It
-does not run Lean. `bash formal/native/closed_fixtures/verify.sh` proves
-two fixtures with Lean 4.30 and refuses a claim about a moved stack
-canary.
+also refuses a listed name without a function when another listed name
+has two, and a function table where a later function takes the address
+of the literal formatter. An observer that prints nothing has failed. The
+test does not run Lean. `bash formal/native/closed_fixtures/verify.sh`
+proves two fixtures with Lean 4.30 and refuses a claim about a moved
+stack canary.

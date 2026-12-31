@@ -61,5 +61,11 @@ source=core
 folder=proved/$(jq -r .proof_directory proved/core-results.json)
 : >"$(find "$folder" -name refutation.lrat | head -n 1)"
 refuse 'an empty refutation' . prove image refused --replay proved/core-results.json "$@"
-echo 'Matched four proved entries and four refusals.'
+printf '#!/bin/sh\n' >silent
+chmod +x silent
+(
+    export MAKOTO_CORE_EQUIVALENCE="$work/silent"
+    refuse 'an empty goal' 'empty Core goal for simdutf8::equal_byte' prove image refused --only simdutf8::equal_byte
+)
+echo 'Matched four proved entries and five refusals.'
 finished=yes

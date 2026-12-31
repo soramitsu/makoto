@@ -9,7 +9,7 @@ use closed_calls::Entry;
 use closed_calls::Linkage;
 use closed_calls::closed;
 use closed_calls::entry_at;
-use closed_calls::entry_named;
+use closed_calls::named_entry;
 use closed_calls::fail;
 use closed_calls::invoke;
 use closed_calls::private;
@@ -222,6 +222,16 @@ fn strings(out: &mut Writer, rows: &[Vec<u8>]) -> Option<()> uses alloc {
     }
     put(&mut out,b"]");
     Some(())
+}
+
+// Whether every name of the listing has a function, whatever the number of
+// functions with one name.
+fn found_all(names: &[u8], rows: &[usize], l: &Library) -> Option<bool> uses alloc {
+    for i in 0usize..rows.len() {
+        let one = string(&names,rows[i])?;
+        match named(&l,&one) { Some(_) => {}, None => { return Some(false); }, }
+    }
+    Some(true)
 }
 
 fn listed(names: &[u8], rows: &[usize], key: &[u8]) -> Option<bool> uses alloc {
@@ -529,7 +539,7 @@ fn record_loans(m: &mut Model, s: &State, l: &Library, c: &mut Closed, t: &mut T
     let mut callee = l.link.entries.len();
     if cache {
         for i in 0usize..l.link.entries.len() {
-            if equal(&l.link.entries[i].name,b"literal::format") {
+            if named_entry(&l.link,i,b"literal::format") {
                 if callee != l.link.entries.len() { return None; }
                 callee = i;
             }
@@ -1014,14 +1024,14 @@ fn units(l: &Library, names: &[u8]) -> Option<Report> uses alloc {
     let mut source = writer();
     put(&mut rows,b"{\"rows\":[");
     put(&mut source,b"import Lean\nimport Std.Tactic\nset_option linter.unusedVariables false\nset_option maxRecDepth 65536\nset_option maxHeartbeats 2000000");
-    let mut found = 0usize;
+    let mut first = true;
     for i in 0usize..l.rows.len() {
         if i >= l.rows.len() { return None; }
         let key = qualified(&l.core,number_of(l.rows[i].id)?)?;
         let take = listed(&names,&wanted,&key)?;
         if take {
-            if found > 0 { put(&mut rows,b","); }
-            found = found +% 1;
+            if !first { put(&mut rows,b","); }
+            first = false;
             let mut m = model(true);
             let mut c = closed(&l.link)?;
             let done = unit(&mut m,&mut rows,&mut source,&l,&mut c,l.rows[i],&key);
@@ -1031,7 +1041,8 @@ fn units(l: &Library, names: &[u8]) -> Option<Report> uses alloc {
             }
         }
     }
-    if found != wanted.len() { return refusing(b"missing closed Unit candidate"); }
+    let complete = found_all(&names,&wanted,&l)?;
+    if !complete { return refusing(b"missing closed Unit candidate"); }
     put(&mut source,b"\n");
     let text = finish(source)?;
     put(&mut rows,b"],\"source\":");
