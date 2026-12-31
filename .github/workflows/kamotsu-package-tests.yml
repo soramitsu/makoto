@@ -1322,11 +1322,18 @@ jobs:
         run: MODULE_IDENTITY_CHECK_LEAN=1 sh formal/native/release/module_identity/test.sh
       - name: Check ARM64 trajectory inputs and rejection of false specializations
         run: KAMOTSU="$PWD/target/debug/kamotsu" LEAN_BIN="$(dirname "$(command -v lean)")" sh formal/native/reconciliation/trajectory.sh --controls
+      - &makoto_seed
+        name: Verify and build the pinned Makoto compiler for audit tools
+        run: |
+          mkdir -p target/toolchain
+          gzip -dc toolchain/seed.c.gz > "$RUNNER_TEMP/seed.c"
+          echo "$(cat toolchain/seed.sha256)  $RUNNER_TEMP/seed.c" | sha256sum -c -
+          cc -std=c11 -O2 -Werror=return-type "$RUNNER_TEMP/seed.c" -o target/toolchain/makoto-seed
       - &observer_driver
         name: Prepare the self-hosted package driver for the Makoto observers
         run: |
           driver="$RUNNER_TEMP/makoto-observer-driver"
-          sh formal/native/toolchain.sh --prepare snapshot "$driver"
+          sh formal/native/toolchain.sh --prepare "$PWD/target/toolchain/makoto-seed" "$driver"
           echo "MAKOTO_DRIVER=$driver" >> "$GITHUB_ENV"
       - name: Check decoder bodies, conditional execution and false helper arguments
         run: KAMOTSU="$PWD/target/debug/kamotsu" LEAN_BIN="$(dirname "$(command -v lean)")" python3 -OB formal/native/reconciliation/decode_bodies.py --reader-controls
@@ -1404,6 +1411,7 @@ jobs:
           rustup toolchain install 1.94.1 --profile minimal
           cargo fetch --locked
           cargo build --release --locked --offline -p kamotsu
+      - *makoto_seed
       - name: Check the allocation guarantee and every failure in the store demo
         run: |
           cargo test --release --locked --offline -p makoto-front --lib -- kvstore_ tests_02::alloc_result
@@ -1460,6 +1468,7 @@ jobs:
         with:
           python-version: '3.13'
       - *proof_tools
+      - *makoto_seed
       - name: Test S1 replay inputs and rejection controls
         run: |
           sh formal/native/s1_calls/test.sh
@@ -1490,6 +1499,7 @@ jobs:
         with:
           python-version: '3.13'
       - *proof_tools
+      - *makoto_seed
       - *pinned_lean
       - *observer_driver
       - name: Derive execution from ordered rules 2 statements and check three faulty programs
@@ -1658,6 +1668,7 @@ jobs:
         with:
           python-version: '3.13'
       - *proof_tools
+      - *makoto_seed
       - name: Freeze the release compiler and its native proof test harness
         run: |
           set -o pipefail
@@ -2190,10 +2201,13 @@ jobs:
       - *pinned_lean
       - *review_dependencies
       - *native_linux_tools
-      - name: Build a fresh Core interpreter
+      - name: Build the checked Core exporter and release verifier
         run: |
           rustup toolchain install 1.94.1 --profile minimal
-          cargo build --locked -p kamotsu -p makotoc --bin kamotsu --bin makotoc --example windows_pair_audit
+          cargo build --locked -p kamotsu -p makotoc --bin kamotsu --bin makotoc
+      - *makoto_seed
+      - name: Build the Makoto interpreter for the Windows Core audit
+        run: sh formal/native/windows/pair_audit/build.sh target/toolchain/makoto-seed "$RUNNER_TEMP/pair-audit"
       - *observer_driver
       - name: Test the PE loader, runtime and attestation policy
         env:
@@ -2248,7 +2262,7 @@ jobs:
           KAMOTSU: ${{ github.workspace }}/target/debug/kamotsu
         run: |
           python -B formal/native/windows/refine.py pair-sweep "${{ matrix.arch }}" target/windows-inputs/pair.exe \
-            --core-runner target/debug/examples/windows_pair_audit \
+            --makotoc target/debug/makotoc --core-runner "$RUNNER_TEMP/pair-audit" \
             --statuses "target/windows-proofs/${{ matrix.arch }}/pair.status" \
             --report "target/windows-proofs/${{ matrix.arch }}/results.json"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
@@ -2285,6 +2299,7 @@ jobs:
         with:
           name: windows-proofs-${{ matrix.arch }}-${{ github.run_attempt }}-${{ needs.windows-attest.result == 'success' && 'attested' || 'unsigned' }}
           path: target/windows-proofs
+      - *makoto_seed
       - *observer_driver
       - name: Build the Makoto schedule readers
         run: &windows_checker_build |
@@ -2330,6 +2345,7 @@ jobs:
         with:
           python-version: '3.13'
       - *review_dependencies
+      - *makoto_seed
       - *observer_driver
       - name: Build the Makoto pair comparison reader
         run: *windows_checker_build

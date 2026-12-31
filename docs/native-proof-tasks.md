@@ -38396,9 +38396,15 @@ entry proofs also passed. Their 68 archived modules per architecture
 reproduced the counts in the table above and both status sequences
 matched the local sweep.
 
-The `refine.py pair-sweep` command below runs the audit automatically
-with `--core-runner`. To run it alone use
-`target/debug/examples/windows_pair_audit --suite target/windows-proofs/x86_64/results.json > pair.status`.
+The current `refine.py pair-sweep` command below exports all ten programs
+with the checked compiler and passes the directory to the
+[Makoto interpreter audit](../formal/native/windows/pair_audit/main.mkt).
+For a separate check with those exports in `CORES` use
+`target/windows-tools/pair-audit --suite target/windows-proofs/x86_64/results.json "$CORES" > pair.status`.
+With the frozen exporter, both targets matched the archived 65,793 status
+bytes after replaying 428 obligations and running 131,858 cases per target.
+This comparison checks the interpreter. The compiled Lean sweep remains
+part of the end-to-end check.
 
 The [comparison](../formal/native/windows/compare_targets.py) checks
 648 Lean source files per target, including 68 entry modules, 309 stdout
@@ -38452,12 +38458,13 @@ equalities and all ten executable-program equalities. These checks use the
 Core shared by both targets. CI builds the proofs from fresh directories.
 
 To reproduce, append `--proof-inputs target/windows-inputs/x86_64` to the release
-gate command on x86-64. Use `target/windows-inputs/aarch64` on ARM64. On the audit host build
-`cargo build --locked -p kamotsu -p makotoc --bin kamotsu --bin makotoc --example windows_pair_audit`,
-put the pinned Lean tools on PATH and run `export KAMOTSU="$PWD/target/debug/kamotsu"`.
-Run `python3 -B formal/native/windows/refine.py x86_64 --unsigned --mutations --kamotsu target/debug/kamotsu --inputs target/windows-inputs/x86_64 --output target/windows-proofs/x86_64`
+gate command on x86-64. Use `target/windows-inputs/aarch64` on ARM64.
+On the audit host follow the [Windows build instructions](../formal/native/windows/README.md)
+to prepare the pinned Lean tools, `KAMOTSU` and `MAKOTOC`. Build the interpreter with
+`sh formal/native/windows/pair_audit/build.sh target/toolchain/makoto-seed target/windows-tools/pair-audit`.
+Run `python3 -B formal/native/windows/refine.py x86_64 --unsigned --mutations --kamotsu "$KAMOTSU" --makotoc "$MAKOTOC" --inputs target/windows-inputs/x86_64 --output target/windows-proofs/x86_64`
 on a trusted local export. For the input sweep run
-`python3 -B formal/native/windows/refine.py pair-sweep x86_64 target/windows-inputs/x86_64/pair.exe --core-runner target/debug/examples/windows_pair_audit --statuses target/windows-proofs/x86_64/pair.status --report target/windows-proofs/x86_64/results.json`.
+`python3 -B formal/native/windows/refine.py pair-sweep x86_64 target/windows-inputs/x86_64/pair.exe --makotoc "$MAKOTOC" --core-runner target/windows-tools/pair-audit --statuses target/windows-proofs/x86_64/pair.status --report target/windows-proofs/x86_64/results.json`.
 For the stdout and diagnostic tables run
 `python3 -B formal/native/windows/refine.py writes x86_64 --inputs target/windows-inputs/x86_64 --report target/windows-proofs/x86_64/results.json --output target/windows-proofs/x86_64/writes`
 and
