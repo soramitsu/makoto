@@ -9,7 +9,7 @@ work=$(mktemp -d "${TMPDIR:-/tmp}/encoder-observe.XXXXXXXX")
 trap 'rm -rf "$work"' EXIT
 trap 'exit 1' HUP INT TERM
 observer() {
-    "${PYTHON:-python3}" -IB "$native/prepared_frame.py" "$@"
+    sh "$native/encoder_frame.sh" "$@"
 }
 case $task in
     obligation)

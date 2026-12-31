@@ -46,6 +46,10 @@ jq -e -s '.[0] as $a | .[1] as $b | .[2] as $c |
   ($a["formal/native/release/guard_observer/src/reference.mkt"] != null) and
   ($a["formal/native/release/guard_observer/compile.sh"] != null) and
   ($a["formal/native/utf8.sh"] != null) and
+  ($a["formal/native/encoder_frame.sh"] != null) and
+  ($a["formal/native/encoder_frames/src/main.mkt"] != null) and
+  ($a["formal/native/encoder_preflight/src/main.mkt"] != null) and
+  ($a["formal/native/core_model/src/core_source.mkt"] != null) and
   ($a["formal/native/utf8_machine/src/scalar.mkt"] != null) and
   ($a["formal/native/utf8_machine/src/lanes.mkt"] != null) and
   ($a["formal/native/utf8_machine/selection.json"] != null) and

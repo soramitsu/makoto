@@ -3,7 +3,7 @@
 The native checker decodes two inlined store instructions, reconstructs
 the stack at both rejection entries and describes the required effects
 of a successful prepared encoder call. The shared symbolic worker in
-[prepared_frame.py](../../prepared_frame.py) supplies the actual
+[encoder_frames](../../encoder_frames) supplies the actual
 registers, branch conditions, stack values and memory events. Its path
 samples select cases. The resulting Lean goal compares symbolic values.
 
@@ -38,7 +38,7 @@ cp -R "$encoder/Kamotsu.toml" "$encoder/src" "$work/binder/"
 kamotsu --package "$work/binder" build
 sh "$encoder/observe.sh" "$work/binder/target/debug/encoder_binding" frame "$benchmark" \
   "$work/report.json" "$work/frame" "$work/observations.json"
-python3 -B formal/native/prepared_frame.py --mutations --release "$benchmark"
+sh formal/native/encoder_frame.sh --mutations --release "$benchmark"
 ```
 
 The full encoder command, including the preflight and CRC proofs, is
