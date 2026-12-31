@@ -3,8 +3,9 @@
 # each script with stand-ins for the readers, z3, the SLEIGH engine,
 # Unicorn, Lean, path_evidence.sh and the compilers. Then run it again for
 # each call, with that call printing nothing and ending with 0. No such run
-# may end with 0 or publish anything. The stand-ins need no solver. They
-# give the shape of an answer and say nothing about the image.
+# may end with 0 or publish anything, and the script must say why. Only a
+# program without a solver ends without a reason. The stand-ins need no
+# solver. They give the shape of an answer and say nothing about the image.
 set -eu
 [ -z "${BASH_VERSION:-}" ] || set -o posix
 here=$(CDPATH='' cd -- "$(dirname "$0")" && pwd)
@@ -48,7 +49,7 @@ echo processor >"$languages/AARCH64.pspec"
 echo '__version__ = "4.1.0"' >pypcode/__version__.py
 # replace FILE OLD NEW ; exactly one place
 replace() {
-    test "$(grep -c "$2" "$1")" = 1
+    test "$(grep -c -e "$2" "$1")" = 1
     sed "s/$2/$3/" "$1" >replaced
     cat replaced >"$1"
 }
@@ -97,9 +98,16 @@ if [ "$call:$(grep -cFx -e "$call" "$CALLS")" = "$MUTE" ]; then exit 0; fi
 # compare it with the recorded text, which is never this one.
 for value in "$@"; do
     case $value in
-        *.json) if grep -Fq 'invalid Core inputs' "$value" 2>/dev/null; then exit 1; fi ;;
+        *.json)
+            if grep -Fq 'invalid Core inputs' "$value" 2>/dev/null; then
+                echo 'unexpected refusal' >&2
+                exit 1
+            fi ;;
     esac
 done
+
+# The next program refuses an empty file.
+filled() { if [ ! -s "$1" ]; then echo 'unexpected empty input' >&2; exit 1; fi; }
 
 # A program that asks the solver needs its reply.
 ask() {
@@ -113,7 +121,7 @@ if [ "$name" = pcode_checks ]; then for output in "$@"; do :; done; fi
 case $call in
     'c++ '*|'cc '*)
         for value in "$@"; do
-            case $value in *.c) if [ -e "$value" ]; then test -s "$value"; fi ;; esac
+            case $value in *.c) if [ -e "$value" ]; then filled "$value"; fi ;; esac
         done
         while [ "$1" != -o ]; do shift; done
         rm -f "$2"
@@ -126,7 +134,7 @@ case $call in
     'path_evidence.sh '*) echo '["formula","proof"]' ;;
     'lean --version') echo 'Lean (version 4.30.0)' ;;
     'driver freeze '*) echo lock >"$3" ;;
-    'driver '*) test -s "$3"; echo source ;;
+    'driver '*) filled "$3"; echo source ;;
     'kamotsu '*) mkdir -p "$2/target/debug"; cp "$0" "$2/target/debug/image_fields" ;;
     'path_controls inventory '*) printf ok ;;
     'isa_checks requests '*)
@@ -168,7 +176,7 @@ case $call in
         ask '{"regions":{"batch":{"sha256":"none","words":1448,"ext":16}},"graphs":{"one":[[1]]},"rejected":{}}' ;;
     'pcode_checks graphs '*) echo '[[[1]]]' ;;
     'path_schedule report '*|'relocation report '*|'handler_checks report '*) echo '{}' ;;
-    'isa_checks check '*) test -s "$3"; echo '{}' ;;
+    'isa_checks check '*) filled "$3"; echo '{}' ;;
     'image_fields verify '*) echo '{"image_sha256":"none"}' ;;
     *) echo '[]' ;;
 esac
@@ -199,6 +207,7 @@ trial() {
 }
 
 count=0
+reasons='^(invalid Core inputs|unexpected (proof data|refusal|empty input)|unknown version [a-z0-9]+|no program [a-z_]+|no output of the compiler for .*)$'
 # The variable result is a file that a complete run writes, if any.
 check() {
     for shell in sh bash; do
@@ -214,6 +223,15 @@ check() {
                 echo "$shell $1 ends with $status when $call says nothing" >&2
                 exit 1
             fi
+            case $call in
+                'z3 -in:'*) ;;
+                *)
+                    if ! grep -Eq "$reasons" err; then
+                        cat err >&2
+                        echo "$shell $1 has another reason when $call says nothing" >&2
+                        exit 1
+                    fi ;;
+            esac
             count=$((count+1))
         done <each
     done

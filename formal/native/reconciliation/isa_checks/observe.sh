@@ -102,7 +102,8 @@ addresses() {
 # emulator UNICORN builds ./step from the C interface of Unicorn.
 emulator() {
     "${CC:-cc}" -std=c11 -O2 -Wall -Wextra -Werror -I "$1/include" "$here/../step_trials/step.c" \
-        "$1/lib/libunicorn.a" -lm -lpthread -o step
+        "$1/lib/libunicorn.a" -lm -lpthread -o step || return
+    if [ ! -x step ]; then echo 'no program step' >&2; return 1; fi
 }
 
 # steps CASES VERDICTS ; [refusal or null, conditional, memory] for a case

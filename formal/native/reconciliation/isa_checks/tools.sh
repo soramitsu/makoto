@@ -24,7 +24,9 @@ for name in "$@"; do
             mkdir "$tools/$name.build"
             cp -R "$here/$name/src" "$here/$name/Kamotsu.toml" "$tools/$name.build/"
             "${KAMOTSU:-kamotsu}" --package "$tools/$name.build" build >&2
-            mv "$tools/$name.build/target/debug/$name" "$tools/$name"
+            built=$tools/$name.build/target/debug/$name
+            if [ ! -x "$built" ]; then echo "no program $name" >&2; exit 1; fi
+            mv "$built" "$tools/$name"
             rm -rf "$tools/$name.build" ;;
         *)
             sh "$here/../selfhost.sh" --ordinary "${MAKOTO_DRIVER:?set MAKOTO_DRIVER to the self-hosted package driver}" \
