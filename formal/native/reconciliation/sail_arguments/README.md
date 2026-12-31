@@ -39,6 +39,9 @@ uses the tables, calls and exception tags in the projection. The step
 replay receives the ordered theorem requests instead. The host must run
 Lean and check its output to establish the proofs.
 
+`sh project_test.sh` checks the host of the projection. It replaces each of
+its 33 program calls in turn by a program that fails or prints nothing.
+
 For this port the original snapshot was available. The new C layout was
 exercised by converting copies of all six groups to the Sail 0.19 layout.
 The proof packet comparison used synthetic sites. Repeating these checks

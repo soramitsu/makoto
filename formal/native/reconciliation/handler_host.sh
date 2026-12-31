@@ -66,6 +66,10 @@ handler_dispatch() {
         cat "$work/reason" >&2
         exit 1
     }
+    # The next reader accepts an empty module.
+    for group in Reserved DataProcImm BranchExcSys LoadStore DataProcReg DataProcFPSIMD; do
+        [ -s "$folder/Sail$group.lean" ] || proof_die 'no answer from decoder_controls'
+    done
     proof_call "$folder/projected" sail_arguments projected "$folder"
     jq -acS '.[1]' "$folder/projected" >"$folder/generated"
     proof_call "$folder/slots" sail_arguments slots "$1" "$folder/armv9.c" "$folder/generated"

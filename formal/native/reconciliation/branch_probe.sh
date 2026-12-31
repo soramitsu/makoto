@@ -105,6 +105,7 @@ fi
 probe_object "$folder" "$work/armv9.c" "$gmp" "$object"
 probe_link "$folder" "$gmp" profile-probe branch_profile_probe.c
 (cd "$folder" && ./profile-probe >"$work/tmp/observed") || exit 1
+probe_written 'the profiling probe printed nothing' "$work/tmp/observed"
 proof_call "$work/tmp/shown" branch_trials "observed-$mode" "$work/tmp/observed"
 trusted=false
 [ -z "$object" ] || trusted=true

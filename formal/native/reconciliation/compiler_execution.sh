@@ -266,6 +266,7 @@ probe_dispatch() {
     proof_call "$work/streams" dispatch_trials expected "$work/source.json" "$work/c/checked.json"
     dispatch_split "$work/streams" "$work/requests" "$work/responses" "$work/expected"
     (cd "$folder" && ./probe <"$work/requests" >"$work/observed") || proof_die 'the dispatch probe failed'
+    probe_written 'the dispatch probe printed nothing' "$work/observed"
     proof_call "$work/tmp/reply" dispatch_trials check "$work/responses" "$work/observed"
     harness=$(probe_digest "$folder/dispatch.c") || exit 1
     requests=$(probe_digest "$work/requests") || exit 1

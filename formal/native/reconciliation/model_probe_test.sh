@@ -1,9 +1,9 @@
 #!/bin/sh
 # Source model_probe.sh and make each program that it starts fail in turn.
 # A failed step must end the caller, also inside `if`, `!`, `&&`, `||` and
-# `$( )`, where the shell ignores `set -e`. A reader or compiler that ends
-# with status 0 and does nothing must end it too. The readers, the compiler
-# and the model are stand-ins. sail_snapshot/test.sh checks the real reader.
+# `$( )`, where the shell ignores `set -e`. A reader, compiler or model that
+# ends with status 0 and does nothing must end it too. All three are
+# stand-ins. sail_snapshot/test.sh checks the real reader.
 set -eu
 [ -z "${BASH_VERSION:-}" ] || set -o posix
 [ "$#" = 0 ] || { echo 'usage: model_probe_test.sh' >&2; exit 2; }
@@ -44,7 +44,7 @@ cat >tools/clang <<EOF
 . "$temporary/count"
 output=armv9.o
 while [ "\$#" -gt 0 ]; do [ "\$1" != -o ] || output=\$2; shift; done
-printf '#!/bin/sh\necho "[1]"\n' >"\$output"
+printf '#!/bin/sh\n. "%s/count"\necho "[1]"\n' "$temporary" >"\$output"
 chmod +x "\$output"
 EOF
 cat >readers/proof_archive <<EOF
@@ -154,7 +154,7 @@ for step in observer object local steps digests entry text; do
                 run "$shell" "$context" "$step" "$call" 1
                 stopped "$call"
                 trials=$((trials+1))
-                case $(sed -n "${call}p" names) in */readers/*|*/clang)
+                case $(sed -n "${call}p" names) in */readers/*|*/clang|./probe)
                     run "$shell" "$context" "$step" "$call" 0
                     stopped "$call"
                     silent=$((silent+1)) ;;

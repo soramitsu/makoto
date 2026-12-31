@@ -193,6 +193,7 @@ probe_entry() {
     if [ "$4" = regenerated ]; then aligned=1 mode=current; fi
     probe_link "$folder" "$5" probe probe.c "-DALIGNED=$aligned"
     (cd "$folder" && ./probe <"$3" >"$work/tmp/observed") || exit 1
+    probe_written 'the branch probe printed nothing' "$work/tmp/observed"
     jq -acS . "$work/tmp/observed" >"$work/tmp/canonical" || exit 1
     proof_call "$work/tmp/reply" branch_trials "$mode" "$work/tmp/canonical"
     trusted=false
