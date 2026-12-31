@@ -1,0 +1,268 @@
+// The vectors of the Rust tests: those of webauthn.rs in the operator gateway,
+// except the CBOR test, and the WebAuthn vectors of main_tests.rs in the FI
+// backend. The last argument of each case is what the Rust test asserts.
+use build::add;
+use build::auth_data;
+use build::auth_head;
+use build::encoded;
+use draws::Draws;
+use draws::bytes;
+use job::Job;
+use rules::Client;
+use rules::Policy;
+use rules::base64url;
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use std::byte_writer::integer;
+use std::byte_writer::hex_bytes;
+use std::byte_writer::take;
+
+pub const ORIGIN: [u8; 33] = b"https://niue-gateway.soramitsu.io";
+pub const GATEWAY: Policy = Policy { gateway: true, verified: true, es256: true, ed25519: true };
+// User presence and user verification.
+const GOOD: u8 = 5;
+const ATTESTED: u8 = 64;
+
+/// The four policies of the backend.
+pub fn backend(i: usize) -> Policy {
+    Policy { gateway: false, verified: i != 1, es256: i != 3, ed25519: i != 2 }
+}
+
+fn accepted_line(algorithm: i64, flags: u8, count: u64, key: &[u8]) -> Vec<u8> uses alloc {
+    let mut out = writer();
+    put(&mut out, b"ok ");
+    integer(&mut out, algorithm);
+    put(&mut out, b" ");
+    number(&mut out, flags as u64);
+    put(&mut out, b" ");
+    number(&mut out, count);
+    put(&mut out, b" ");
+    hex_bytes(&mut out, &key, false);
+    put(&mut out, b"\n");
+    let made = take(&mut out);
+    let line: Vec<u8> = match made {
+        Some(v) => v,
+        None => { return vec_new(); }
+    };
+    return line;
+}
+
+fn assertion(job: &mut Job, flags: u8, count: u32, rp: &[u8], signed: bool, stored: u64, expected: &[u8]) uses io, alloc {
+    let own = build::rp_hash();
+    let data = auth_head(&own, flags, count);
+    job::assertion(&mut job, GATEWAY, &data, &rp, signed, stored, &expected);
+}
+
+fn cose_key(es256: bool, x: &[u8], y: &[u8]) -> Vec<u8> uses alloc {
+    if es256 {
+        let map = build::es256(&x, &y);
+        return encoded(&map);
+    }
+    let map = build::ed25519(&x);
+    return encoded(&map);
+}
+
+// registration_then_assertion_round_trip_for_both_algorithms
+fn round_trip(job: &mut Job, r: &mut Draws, es256: bool) uses io, alloc {
+    let rp = build::rp_hash();
+    let x = bytes(&mut r, 32);
+    let y = bytes(&mut r, 32);
+    let cose = cose_key(es256, &x, &y);
+    let mut public: Vec<u8> = vec_new();
+    if es256 { add(&mut public, b"\x04"); }
+    add(&mut public, &x);
+    if es256 { add(&mut public, &y); }
+    let mut id: Vec<u8> = vec_new();
+    if es256 { add(&mut id, b"es256-credential"); } else { add(&mut id, b"eddsa-credential"); }
+    let algorithm: i64 = if es256 { -7 } else { -8 };
+    let auth = auth_data(&rp, GOOD + ATTESTED, 0, &id, &cose);
+    let object = build::attestation_none(&auth);
+    let line = accepted_line(algorithm, GOOD + ATTESTED, 0, &public);
+    job::registration(&mut job, GATEWAY, &object, &rp, &id, &line);
+    job::stored(&mut job, algorithm, &public, b"1");
+    assertion(&mut job, GOOD, 1, &rp, true, 0, b"ok 1\n");
+    assertion(&mut job, GOOD, 1, &rp, true, 1, b"err");
+}
+
+fn text(data: &[u8]) -> Vec<u8> uses alloc {
+    let mut out: Vec<u8> = vec_new();
+    add(&mut out, &data);
+    return out;
+}
+
+// clientDataJSON of an assertion for the gateway: `cross` is 0 if the member
+// is absent, 1 for false and 2 for true.
+fn client(challenge: &[u8], cross: u8) -> Client uses alloc {
+    let kind = text(b"webauthn.get");
+    let wanted = base64url(&challenge);
+    let origin = text(&ORIGIN);
+    return Client { backend: false, registration: false, cross: cross, top: false, present: 7,
+        kind: kind, challenge: wanted, origin: origin };
+}
+
+// assertion_is_bound_to_challenge_origin_rp_and_key
+fn bound(job: &mut Job) uses io, alloc {
+    let rp = build::rp_hash();
+    let other = build::other_hash();
+    let a = client(b"challenge-a", 1);
+    job::client(&mut job, &a, b"challenge-b", &ORIGIN, b"err");
+    job::client(&mut job, &a, b"challenge-a", b"https://evil.example", b"err");
+    assertion(&mut job, GOOD, 1, &other, true, 0, b"err");
+    // Another key and a changed byte both fail the signature.
+    assertion(&mut job, GOOD, 1, &rp, false, 0, b"err");
+    assertion(&mut job, GOOD, 1, &rp, false, 0, b"err");
+    job::client(&mut job, &a, b"challenge-a", &ORIGIN, b"ok");
+    assertion(&mut job, GOOD, 1, &rp, true, 0, b"ok");
+}
+
+const REFUSED_FLAGS: [u8; 4] = [0x01, 0x04, 0x0d, 0x1d];
+
+// ceremonies_require_pin_touch_and_a_device_bound_credential
+fn flags(job: &mut Job, r: &mut Draws) uses io, alloc {
+    let rp = build::rp_hash();
+    for i in 0usize..4 {
+        let value = REFUSED_FLAGS[i];
+        let x = bytes(&mut r, 32);
+        let map = build::ed25519(&x);
+        let cose = encoded(&map);
+        let auth = auth_data(&rp, value + ATTESTED, 0, b"credential", &cose);
+        let object = build::attestation_none(&auth);
+        job::registration(&mut job, GATEWAY, &object, &rp, b"credential", b"err");
+        assertion(&mut job, value, 1, &rp, true, 0, b"err");
+    }
+}
+
+// registration_refuses_platform_authenticators_and_unknown_transports
+fn authenticators(job: &mut Job, r: &mut Draws) uses io, alloc {
+    let rp = build::rp_hash();
+    let x = bytes(&mut r, 32);
+    let y = bytes(&mut r, 32);
+    let map = build::es256(&x, &y);
+    let cose = encoded(&map);
+    let auth = auth_data(&rp, GOOD + ATTESTED, 0, b"credential", &cose);
+    let object = build::attestation_none(&auth);
+    job::attachment(&mut job, true, b"platform", b"0");
+    job::transport(&mut job, b"internal", b"0");
+    job::registration(&mut job, GATEWAY, &object, &rp, b"another-credential", b"err");
+    job::attachment(&mut job, false, b"", b"1");
+    job::attachment(&mut job, true, b"cross-platform", b"1");
+    job::transport(&mut job, b"usb", b"1");
+    job::transport(&mut job, b"nfc", b"1");
+    job::registration(&mut job, GATEWAY, &object, &rp, b"credential", b"ok -7 ");
+}
+
+// counters_must_advance_unless_the_authenticator_never_counts
+fn counters(job: &mut Job) uses io, alloc {
+    let rp = build::rp_hash();
+    assertion(&mut job, GOOD, 10, &rp, true, 9, b"ok 10\n");
+    assertion(&mut job, GOOD, 10, &rp, true, 10, b"err");
+    assertion(&mut job, GOOD, 10, &rp, true, 11, b"err");
+    assertion(&mut job, GOOD, 0, &rp, true, 0, b"ok 0\n");
+    assertion(&mut job, GOOD, 0, &rp, true, 5, b"err");
+}
+
+// client_data_reads_named_members_and_refuses_embedding
+fn clients(job: &mut Job) uses io, alloc {
+    let good = client(b"challenge", 0);
+    job::client(&mut job, &good, b"challenge", &ORIGIN, b"ok");
+    let mut kind = client(b"challenge", 0);
+    kind.registration = true;
+    job::client(&mut job, &kind, b"challenge", &ORIGIN, b"err");
+    let cross = client(b"challenge", 2);
+    job::client(&mut job, &cross, b"challenge", &ORIGIN, b"err");
+    let mut top = client(b"challenge", 0);
+    top.top = true;
+    job::client(&mut job, &top, b"challenge", &ORIGIN, b"err");
+    let mut padded = client(b"challenge", 0);
+    add(&mut padded.challenge, b"=");
+    job::client(&mut job, &padded, b"challenge", &ORIGIN, b"err");
+}
+
+// stored_keys_require_exact_shapes
+fn shapes(job: &mut Job) uses io, alloc {
+    let zeros = [0u8; 256];
+    let four = [4u8; 65];
+    let two = [2u8; 65];
+    job::stored(&mut job, -8, &zeros[0..32], b"1");
+    job::stored(&mut job, -8, &zeros[0..33], b"0");
+    job::stored(&mut job, -7, &four, b"1");
+    job::stored(&mut job, -7, &two, b"0");
+    job::stored(&mut job, -257, &zeros, b"0");
+}
+
+pub fn gateway(job: &mut Job, r: &mut Draws) uses io, alloc {
+    round_trip(&mut job, &mut r, true);
+    round_trip(&mut job, &mut r, false);
+    bound(&mut job);
+    flags(&mut job, &mut r);
+    authenticators(&mut job, &mut r);
+    counters(&mut job);
+    clients(&mut job);
+    shapes(&mut job);
+}
+
+const CREDENTIAL: [u8; 23] = b"test-passkey-credential";
+
+// The object that main_tests.rs builds around a key.
+fn passkey(flags: u8, cose: &[u8]) -> Vec<u8> uses alloc {
+    let rp = build::rp_hash();
+    let auth = auth_data(&rp, flags, 7, &CREDENTIAL, &cose);
+    let object = build::attestation_bare(&auth);
+    return object;
+}
+
+fn backend_key(job: &mut Job, map: &build::Map, policy: Policy) uses io, alloc {
+    let rp = build::rp_hash();
+    let cose = encoded(&map);
+    let object = passkey(0x45, &cose);
+    job::registration(&mut job, policy, &object, &rp, &CREDENTIAL, b"err");
+}
+
+fn wrong_keys(job: &mut Job, x: &[u8]) uses io, alloc {
+    let two = build::integer(1);
+    let name = build::string(3, b"OKP");
+    let mut kind = build::map();
+    build::entry(&mut kind, &two, &name);
+    build::numbers(&mut kind, 3, -8);
+    build::numbers(&mut kind, -1, 6);
+    build::bytes_at(&mut kind, -2, &x);
+    backend_key(&mut job, &kind, backend(0));
+    let mut coordinate = build::ed25519(&x);
+    let written = build::string(3, b"x");
+    build::replace(&mut coordinate, 3, &written);
+    backend_key(&mut job, &coordinate, backend(0));
+    let mut unknown = build::map();
+    build::numbers(&mut unknown, 1, 9);
+    build::numbers(&mut unknown, 3, 9);
+    build::numbers(&mut unknown, -1, 9);
+    build::bytes_at(&mut unknown, -2, &x);
+    backend_key(&mut job, &unknown, backend(0));
+    // Keys of an algorithm that the policy does not take.
+    let okp = build::ed25519(&x);
+    backend_key(&mut job, &okp, backend(2));
+    let ec = build::es256(&x, &x);
+    backend_key(&mut job, &ec, backend(3));
+}
+
+pub fn backends(job: &mut Job) uses io, alloc {
+    let rp = build::rp_hash();
+    let x = [7u8; 32];
+    let map = build::ed25519(&x);
+    let cose = encoded(&map);
+    for i in 0usize..2 {
+        let flags: u8 = if i == 0 { 0x45 } else { 0x41 };
+        let object = passkey(flags, &cose);
+        let line = accepted_line(-8, flags, 7, &x);
+        for k in 0usize..4 {
+            let policy = backend(k);
+            if policy.ed25519 && (i == 0 || !policy.verified) {
+                job::registration(&mut job, policy, &object, &rp, &CREDENTIAL, &line);
+            } else { job::registration(&mut job, policy, &object, &rp, &CREDENTIAL, b"err"); }
+        }
+    }
+    let data = auth_head(&rp, GOOD, 9);
+    for k in 0usize..4 { job::assertion(&mut job, backend(k), &data, &rp, true, 0, b"ok 9\n"); }
+    wrong_keys(&mut job, &x);
+}

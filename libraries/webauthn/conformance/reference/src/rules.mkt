@@ -1,0 +1,333 @@
+// What the two Rust verifiers accept, written from them and not from the
+// library:
+//   gateway  niue-core/operator-gateway/src/webauthn.rs (verify_registration,
+//            verify_assertion, verify_client_data, parse_authenticator_data,
+//            parse_cose_key, CredentialKey::from_stored)
+//   backend  niue-fi-core/backend/src/auth.rs (parse_webauthn_client_data,
+//            parse_webauthn_attestation, both parse_webauthn_auth_data,
+//            parse_webauthn_cose_key) and the counter rule of
+//            webauthn_assertion_finish
+// The gateway's CBOR decoder is the strict subset with depth 8 and 64 entries.
+// The backend's crate also takes tags, floats, indefinite lengths and duplicate
+// keys. The library keeps the subset there, with depth 16 and 256 entries, and
+// so do these rules. The caller verifies the signature and passes the verdict.
+use cbor_model::Limits;
+use cbor_model::head;
+use cbor_model::member;
+use cbor_model::put_byte;
+use std::bytes::append;
+use std::bytes::equal;
+
+pub const ACCEPTED: u8 = 0;
+pub const CBOR: u8 = 1;
+pub const COSE_KEY: u8 = 2;
+pub const TOO_SHORT: u8 = 3;
+pub const ATTESTED_FLAG: u8 = 4;
+pub const CREDENTIAL_ID: u8 = 5;
+pub const EXTENSIONS: u8 = 6;
+pub const TRAILING: u8 = 7;
+pub const RP_ID_HASH: u8 = 8;
+pub const USER_PRESENCE: u8 = 9;
+pub const USER_VERIFICATION: u8 = 10;
+pub const BACKUP: u8 = 11;
+pub const ATTESTATION: u8 = 12;
+pub const SIGNATURE: u8 = 13;
+pub const COUNTER: u8 = 14;
+pub const ALGORITHM: u8 = 15;
+pub const TYPE: u8 = 16;
+pub const CHALLENGE: u8 = 17;
+pub const ORIGIN: u8 = 18;
+pub const CROSS_ORIGIN: u8 = 19;
+pub const TOP_ORIGIN: u8 = 20;
+
+pub const ES256: i64 = -7;
+pub const ED25519: i64 = -8;
+
+/// The gateway's fixed policy, or a policy of the backend.
+#[derive(Copy)]
+pub struct Policy {
+    pub gateway: bool,
+    pub verified: bool,
+    pub es256: bool,
+    pub ed25519: bool,
+}
+
+/// The parts of the authenticator data. Positions are [start, end).
+pub struct Parsed {
+    pub flags: u8,
+    pub count: u32,
+    pub id: [usize; 2],
+    pub key: [usize; 2],
+    pub extensions: [usize; 2],
+    pub end: usize,
+    pub algorithm: i64,
+}
+
+pub fn parsed() -> Parsed {
+    Parsed { flags: 0, count: 0, id: [37, 37], key: [37, 37], extensions: [37, 37], end: 37, algorithm: 0 }
+}
+
+// Decode one item. Returns its length, or 0 if it is refused.
+fn decode(data: &[u8], policy: Policy, exact: bool, value: &mut Vec<u8>) -> usize uses alloc {
+    let depth: usize = if policy.gateway { 8 } else { 16 };
+    let items: u64 = if policy.gateway { 64 } else { 256 };
+    let limits = Limits { depth: depth, items: items, canonical: false };
+    let item = cbor_model::decode(&data, &limits, exact, &mut value);
+    if item.status == cbor_model::OK { item.end } else { 0 }
+}
+
+// A small integer is one byte in CBOR.
+fn short(value: i64) -> u8 {
+    if value < 0 { (31 - value) as u8 } else { value as u8 }
+}
+
+// The value of an integer key in a decoded map: [start, end) in `map`.
+fn labelled(map: &[u8], label: i64) -> [usize; 2] {
+    let byte = short(label);
+    let key = [byte];
+    let found = member(&map, &key);
+    return found;
+}
+
+// Is the value under `label` this small integer?
+fn holds(map: &[u8], label: i64, number: i64) -> bool {
+    let at = labelled(&map, label);
+    if at[1] != at[0] + 1 { return false; }
+    map[at[0]] == short(number)
+}
+
+fn major(map: &[u8], at: [usize; 2]) -> u8 {
+    if at[1] == at[0] { return 8; }
+    map[at[0]] / 32
+}
+
+// The contents of a string that member() found: they end where it ends.
+fn contents(map: &[u8], at: [usize; 2]) -> [usize; 2] {
+    let h = head(&map, at[0], false);
+    let mut inside = [0usize; 2];
+    inside[0] = h.next;
+    inside[1] = at[1];
+    return inside;
+}
+
+// Append the byte string under `label`, of 32 bytes for the gateway.
+fn coordinate(map: &[u8], label: i64, policy: Policy, key: &mut Vec<u8>) -> bool uses alloc {
+    let at = labelled(&map, label);
+    if major(&map, at) != 2 { return false; }
+    let inside = contents(&map, at);
+    if policy.gateway && inside[1] - inside[0] != 32 { return false; }
+    append(&mut key, &map[inside[0]..inside[1]])
+}
+
+/// The algorithm and the raw public key of a decoded COSE key.
+pub fn cose_key(map: &[u8], policy: Policy, parsed: &mut Parsed, key: &mut Vec<u8>) -> u8 uses alloc {
+    if map[0] / 32 != 5 { return COSE_KEY; }
+    let members = head(&map, 0, false).value;
+    if holds(&map, 1, 2) && holds(&map, 3, ES256) && holds(&map, -1, 1) {
+        let _point = append(&mut key, b"\x04");
+        let x = coordinate(&map, -2, policy, &mut key);
+        let y = coordinate(&map, -3, policy, &mut key);
+        if !x || !y || (policy.gateway && members != 5) { return COSE_KEY; }
+        parsed.algorithm = ES256;
+        if policy.es256 { return ACCEPTED; }
+        return ALGORITHM;
+    }
+    if holds(&map, 1, 1) && holds(&map, 3, ED25519) && holds(&map, -1, 6) {
+        let x = coordinate(&map, -2, policy, &mut key);
+        if !x || (policy.gateway && members != 4) { return COSE_KEY; }
+        parsed.algorithm = ED25519;
+        if policy.ed25519 { return ACCEPTED; }
+        return ALGORITHM;
+    }
+    COSE_KEY
+}
+
+fn number(data: &[u8], start: usize, end: usize) -> u64 {
+    let mut n: u64 = 0;
+    for i in start..end { n = n * 256 + data[i] as u64; }
+    n
+}
+
+/// The credential id and the key, from byte 55 on.
+fn credential(data: &[u8], policy: Policy, parsed: &mut Parsed, key: &mut Vec<u8>) -> u8 uses alloc {
+    if data.len() < 55 { return TOO_SHORT; }
+    let size = number(&data, 53, 55) as usize;
+    if policy.gateway && (size < 1 || size > 1023) { return CREDENTIAL_ID; }
+    if data.len() < 55 + size { return CREDENTIAL_ID; }
+    let mut map: Vec<u8> = vec_new();
+    let used = decode(&data[55 + size..data.len()], policy, false, &mut map);
+    if used == 0 { return CBOR; }
+    parsed.id = [55, 55 + size];
+    parsed.key = [55 + size, 55 + size + used];
+    parsed.extensions = [55 + size + used, 55 + size + used];
+    parsed.end = 55 + size + used;
+    cose_key(&map, policy, &mut parsed, &mut key)
+}
+
+/// parse_authenticator_data of the gateway, or the parts that the backend
+/// reads, without the checks of the hash and the flags.
+pub fn auth_data(data: &[u8], attested: bool, policy: Policy, parsed: &mut Parsed, key: &mut Vec<u8>) -> u8 uses alloc {
+    if data.len() < 37 { return TOO_SHORT; }
+    parsed.flags = data[32];
+    parsed.count = number(&data, 33, 37) as u32;
+    let flagged = data[32] / 64 % 2 == 1;
+    if (attested && !flagged) || (policy.gateway && !attested && flagged) { return ATTESTED_FLAG; }
+    if attested {
+        let status = credential(&data, policy, &mut parsed, &mut key);
+        if status != ACCEPTED { return status; }
+    }
+    if !policy.gateway { return ACCEPTED; }
+    if data[32] >= 128 {
+        let mut value: Vec<u8> = vec_new();
+        let start = parsed.end;
+        let used = decode(&data[start..data.len()], policy, false, &mut value);
+        if used == 0 { return CBOR; }
+        if value[0] / 32 != 5 { return EXTENSIONS; }
+        parsed.end = start + used;
+        parsed.extensions = [start, start + used];
+    }
+    if parsed.end == data.len() { ACCEPTED } else { TRAILING }
+}
+
+pub fn flags_reason(flags: u8, policy: Policy) -> u8 {
+    if flags % 2 == 0 { return USER_PRESENCE; }
+    if policy.verified && flags / 4 % 2 == 0 { return USER_VERIFICATION; }
+    if policy.gateway && flags / 8 % 4 != 0 { return BACKUP; }
+    ACCEPTED
+}
+
+/// The gateway's counter must advance unless both are 0. The backend takes any
+/// counter if one of them is 0.
+pub fn counter_ok(stored: u64, count: u64, lenient: bool) -> bool {
+    if count > stored || (stored == 0 && count == 0) { return true; }
+    lenient && (stored == 0 || count == 0)
+}
+
+/// verify_registration of the gateway after clientDataJSON.
+fn gateway_registration(attestation: &[u8], rp: &[u8], id: &[u8], policy: Policy, parsed: &mut Parsed, key: &mut Vec<u8>) -> u8 uses alloc {
+    let mut map: Vec<u8> = vec_new();
+    if decode(&attestation, policy, true, &mut map) == 0 { return CBOR; }
+    if map[0] != 163 { return ATTESTATION; }
+    let format = member(&map, b"\x63fmt");
+    let statement = member(&map, b"\x67attStmt");
+    let data = member(&map, b"\x68authData");
+    if major(&map, format) != 3 || major(&map, statement) != 5 || major(&map, data) != 2 { return ATTESTATION; }
+    if equal(&map[format[0]..format[1]], b"\x64none") && map[statement[0]] != 160 { return ATTESTATION; }
+    let inside = contents(&map, data);
+    let status = auth_data(&map[inside[0]..inside[1]], true, policy, &mut parsed, &mut key);
+    if status != ACCEPTED { return status; }
+    if !equal(&map[inside[0]..inside[0] + 32], &rp) { return RP_ID_HASH; }
+    let flags = flags_reason(parsed.flags, policy);
+    if flags != ACCEPTED { return flags; }
+    if !equal(&map[inside[0] + parsed.id[0]..inside[0] + parsed.id[1]], &id) { return CREDENTIAL_ID; }
+    ACCEPTED
+}
+
+fn backend_registration(attestation: &[u8], rp: &[u8], id: &[u8], policy: Policy, parsed: &mut Parsed, key: &mut Vec<u8>) -> u8 uses alloc {
+    let mut map: Vec<u8> = vec_new();
+    if decode(&attestation, policy, false, &mut map) == 0 { return CBOR; }
+    let data = member(&map, b"\x68authData");
+    if major(&map, data) != 2 { return ATTESTATION; }
+    let inside = contents(&map, data);
+    let start = inside[0];
+    if inside[1] - start < 55 { return TOO_SHORT; }
+    if !equal(&map[start..start + 32], &rp) { return RP_ID_HASH; }
+    let flags = flags_reason(map[start + 32], policy);
+    if flags != ACCEPTED { return flags; }
+    let status = auth_data(&map[start..inside[1]], true, policy, &mut parsed, &mut key);
+    if status != ACCEPTED { return status; }
+    if !equal(&map[start + parsed.id[0]..start + parsed.id[1]], &id) { return CREDENTIAL_ID; }
+    ACCEPTED
+}
+
+pub fn registration(attestation: &[u8], rp: &[u8], id: &[u8], policy: Policy, parsed: &mut Parsed, key: &mut Vec<u8>) -> u8 uses alloc {
+    if policy.gateway { return gateway_registration(&attestation, &rp, &id, policy, &mut parsed, &mut key); }
+    backend_registration(&attestation, &rp, &id, policy, &mut parsed, &mut key)
+}
+
+/// Both verifiers after clientDataJSON.
+pub fn assertion(data: &[u8], rp: &[u8], signed: bool, stored: u64, policy: Policy, parsed: &mut Parsed) -> u8 uses alloc {
+    let mut key: Vec<u8> = vec_new();
+    let status = auth_data(&data, false, policy, &mut parsed, &mut key);
+    if status != ACCEPTED { return status; }
+    if !equal(&data[0..32], &rp) { return RP_ID_HASH; }
+    let flags = flags_reason(parsed.flags, policy);
+    if flags != ACCEPTED { return flags; }
+    if !signed { return SIGNATURE; }
+    if !counter_ok(stored, parsed.count as u64, !policy.gateway) { return COUNTER; }
+    ACCEPTED
+}
+
+/// The members of clientDataJSON. A member that is absent or not a string has
+/// its bit clear in `present` (1 type, 2 challenge, 4 origin).
+pub struct Client {
+    pub backend: bool,
+    pub registration: bool,
+    pub cross: u8,
+    pub top: bool,
+    pub present: u8,
+    pub kind: Vec<u8>,
+    pub challenge: Vec<u8>,
+    pub origin: Vec<u8>,
+}
+
+pub const NOT_CROSS: u8 = 1;
+
+pub fn client(c: &Client, challenge: &[u8], origin: &[u8]) -> u8 uses alloc {
+    let right = if c.registration { equal(&c.kind, b"webauthn.create") } else { equal(&c.kind, b"webauthn.get") };
+    if c.present % 2 == 0 || !right { return TYPE; }
+    if c.present / 2 % 2 == 0 { return CHALLENGE; }
+    // The backend looks the challenge up as text. The origin's URL is left to
+    // the caller.
+    if c.backend {
+        if !equal(&c.challenge, &challenge) { return CHALLENGE; }
+        if c.present / 4 == 1 { return ACCEPTED; }
+        return ORIGIN;
+    }
+    if !decodes_to(&c.challenge, &challenge) { return CHALLENGE; }
+    if c.present / 4 == 0 || !equal(&c.origin, &origin) { return ORIGIN; }
+    if c.cross > NOT_CROSS { return CROSS_ORIGIN; }
+    if c.top { return TOP_ORIGIN; }
+    ACCEPTED
+}
+
+pub const ALPHABET: [u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+
+/// Unpadded base64url.
+pub fn base64url(raw: &[u8]) -> Vec<u8> uses alloc {
+    let mut out: Vec<u8> = vec_new();
+    let mut held: usize = 0;
+    let mut bits: usize = 0;
+    for i in 0usize..raw.len() {
+        held = held * 256 + raw[i] as usize;
+        bits += 8;
+        while bits >= 6
+            decreases bits
+        {
+            bits -= 6;
+            put_byte(&mut out, ALPHABET[held >> (bits as u32)]);
+            held = held % (1 << (bits as u32));
+        }
+    }
+    if bits > 0 { put_byte(&mut out, ALPHABET[held << ((6 - bits) as u32)]); }
+    return out;
+}
+
+/// Only the unpadded base64url form of `raw` itself decodes to it.
+pub fn decodes_to(text: &[u8], raw: &[u8]) -> bool uses alloc {
+    let form = base64url(&raw);
+    equal(&form, &text)
+}
+
+pub fn stored(algorithm: i64, key: &[u8]) -> bool {
+    if algorithm == ES256 { return key.len() == 65 && key[0] == 4; }
+    algorithm == ED25519 && key.len() == 32
+}
+
+pub fn transport(name: &[u8]) -> bool {
+    equal(&name, b"usb") || equal(&name, b"nfc") || equal(&name, b"ble") || equal(&name, b"smart-card") || equal(&name, b"hybrid")
+}
+
+pub fn attachment(present: bool, value: &[u8]) -> bool {
+    !present || equal(&value, b"cross-platform")
+}

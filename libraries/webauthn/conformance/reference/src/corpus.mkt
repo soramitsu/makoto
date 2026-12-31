@@ -1,0 +1,526 @@
+// Seeded registrations and assertions, each under the gateway's policy and the
+// four of the backend, and every edge of the smaller functions.
+use build::Map;
+use build::add;
+use build::encoded;
+use build::entry;
+use build::integer;
+use build::string;
+use cbor_model::put_byte;
+use draws::Draws;
+use draws::below;
+use draws::bytes;
+use draws::chance;
+use draws::power;
+use draws::roll;
+use draws::under;
+use job::Job;
+use known::GATEWAY;
+use known::ORIGIN;
+use known::backend;
+use rules::Client;
+use rules::Policy;
+use rules::base64url;
+use std::bytes::equal;
+
+const COUNT: usize = 3000;
+
+fn policy(i: usize) -> Policy {
+    if i == 0 { return GATEWAY; }
+    backend(i - 1)
+}
+
+const LENGTHS: [usize; 12] = [32, 32, 32, 32, 32, 32, 32, 32, 0, 31, 33, 64];
+// 4, -4, 5, 2 and -5 as CBOR.
+const LABELS: [u8; 5] = [0x04, 0x23, 0x05, 0x02, 0x24];
+
+fn drawn_bytes(r: &mut Draws, lengths: &[usize]) -> Vec<u8> uses alloc {
+    let i = below(&mut r, lengths.len());
+    let data = bytes(&mut r, lengths[i]);
+    return data;
+}
+
+// A member that no COSE key has.
+fn extra_member(m: &mut Map, r: &mut Draws) uses alloc {
+    let i = below(&mut r, 5);
+    let label: [u8; 1] = [LABELS[i]];
+    let kind = below(&mut r, 3);
+    if kind == 0 { entry(&mut m, &label, b"\x01"); }
+    if kind == 1 { entry(&mut m, &label, b"\x41k"); }
+    if kind == 2 { entry(&mut m, &label, b"\x61t"); }
+}
+
+// Give a member a value of another kind.
+fn mistyped_member(m: &mut Map, r: &mut Draws) uses alloc {
+    let i = below(&mut r, m.count);
+    let number = below(&mut r, 20) as i64 - 10;
+    let kind = below(&mut r, 4);
+    let value = integer(number);
+    if kind == 0 { build::replace(&mut m, i, b"\x612"); }
+    if kind == 1 { build::replace(&mut m, i, b"\x41\x02"); }
+    if kind == 2 { build::replace(&mut m, i, &value); }
+    if kind == 3 { build::replace(&mut m, i, b"\xf5"); }
+}
+
+fn wrong_algorithm(x: &[u8]) -> Map uses alloc {
+    let mut m = build::map();
+    build::numbers(&mut m, 1, 3);
+    build::numbers(&mut m, 3, -257);
+    build::bytes_at(&mut m, -1, &x);
+    return m;
+}
+
+// A COSE key, usually valid.
+fn random_cose(r: &mut Draws) -> Vec<u8> uses alloc {
+    let ed25519 = below(&mut r, 2) == 1;
+    let x = drawn_bytes(&mut r, &LENGTHS);
+    let y = drawn_bytes(&mut r, &LENGTHS);
+    let mut m = if ed25519 { build::ed25519(&x) } else { build::es256(&x, &y) };
+    let rolled = roll(&mut r);
+    let mut data: Vec<u8> = vec_new();
+    if under(rolled, 15) { build::shuffle(&mut m, &mut r); }
+    else if under(rolled, 25) { extra_member(&mut m, &mut r); }
+    else if under(rolled, 35) {
+        let i = below(&mut r, m.count);
+        build::remove(&mut m, i);
+    }
+    else if under(rolled, 45) { mistyped_member(&mut m, &mut r); }
+    else if under(rolled, 50) {
+        let i = below(&mut r, m.count);
+        build::repeat(&mut m, i);
+    }
+    let map = encoded(&m);
+    let other = wrong_algorithm(&x);
+    let wrong = encoded(&other);
+    if !under(rolled, 50) && under(rolled, 55) { add(&mut data, &wrong); } else { add(&mut data, &map); }
+    let made = framed_cose(&mut r, &data);
+    return made;
+}
+
+// Sometimes write the number of members in a second byte, or something else
+// than a key.
+fn framed_cose(r: &mut Draws, map: &[u8]) -> Vec<u8> uses alloc {
+    let mut data: Vec<u8> = vec_new();
+    if chance(&mut r, 8) {
+        put_byte(&mut data, map[0] / 32 * 32 + 24);
+        put_byte(&mut data, map[0] % 32);
+        add(&mut data, &map[1..map.len()]);
+    } else { add(&mut data, &map); }
+    if !chance(&mut r, 5) { return data; }
+    let mut other: Vec<u8> = vec_new();
+    let kind = below(&mut r, 4);
+    if kind == 0 { add(&mut other, b"\x80"); }
+    if kind == 1 { add(&mut other, b"\x05"); }
+    if kind == 2 { add(&mut other, b"\xbf\xff"); }
+    if kind == 3 {
+        add(&mut other, b"\xc0");
+        add(&mut other, &data);
+    }
+    return other;
+}
+
+fn extensions(r: &mut Draws, out: &mut Vec<u8>) uses alloc {
+    let kind = below(&mut r, 6);
+    if kind == 0 { add(&mut out, b"\xa1\x6bcredProtect\x02"); }
+    if kind == 1 { add(&mut out, b"\xa0"); }
+    if kind == 2 { add(&mut out, b"\x01"); }
+    if kind == 4 { add(&mut out, b"\xa1"); }
+    if kind == 5 { add(&mut out, b"\xa1\x6bhmac-secret\xf5"); }
+}
+
+const REGISTRATION_FLAGS: [u8; 9] = [0x45, 0x45, 0x45, 0xc5, 0x41, 0x44, 0x4d, 0x5d, 0x05];
+const COUNTS: [u32; 5] = [0, 1, 7, 2147483648, 4294967295];
+const ID_LENGTHS: [usize; 9] = [0, 1, 16, 23, 64, 255, 1023, 1024, 1100];
+const CLAIMED: [usize; 5] = [0, 1, 1023, 1024, 65535];
+
+fn registration_flags(r: &mut Draws) -> u8 {
+    let attested = below(&mut r, 256) as u8;
+    let any = below(&mut r, 256) as u8;
+    let i = below(&mut r, 11);
+    if i < 9 { return REGISTRATION_FLAGS[i]; }
+    if i == 9 { return attested | 64; }
+    any
+}
+
+fn drawn_count(r: &mut Draws, counts: &[u32]) -> u32 {
+    let any = power(&mut r, 32) as u32;
+    let i = below(&mut r, counts.len() + 1);
+    if i < counts.len() { counts[i] } else { any }
+}
+
+fn drawn_hash(r: &mut Draws) -> [u8; 32] {
+    if chance(&mut r, 90) { build::rp_hash() } else { build::other_hash() }
+}
+
+fn registration_auth(r: &mut Draws, id: &mut Vec<u8>) -> Vec<u8> uses alloc {
+    let flags = registration_flags(&mut r);
+    let count = drawn_count(&mut r, &COUNTS);
+    let credential = drawn_bytes(&mut r, &ID_LENGTHS);
+    add(&mut id, &credential);
+    let key = random_cose(&mut r);
+    let mut tail: Vec<u8> = vec_new();
+    if flags >= 128 { extensions(&mut r, &mut tail); }
+    if chance(&mut r, 10) {
+        let three = bytes(&mut r, 3);
+        let kind = below(&mut r, 3);
+        if kind == 0 { add(&mut tail, b"\x00"); }
+        if kind == 1 { add(&mut tail, b"\xa0"); }
+        if kind == 2 { add(&mut tail, &three); }
+    }
+    let rp = drawn_hash(&mut r);
+    let mut auth = build::auth_data(&rp, flags, count, &credential, &key);
+    add(&mut auth, &tail);
+    let cut = damaged(&mut r, &auth, credential.len());
+    return cut;
+}
+
+// Sometimes cut the data off, and sometimes claim another credential length.
+fn damaged(r: &mut Draws, auth: &[u8], length: usize) -> Vec<u8> uses alloc {
+    let mut data: Vec<u8> = vec_new();
+    if chance(&mut r, 5) {
+        let end = below(&mut r, auth.len());
+        add(&mut data, &auth[0..end]);
+    } else { add(&mut data, &auth); }
+    if chance(&mut r, 5) && data.len() > 54 {
+        let i = below(&mut r, 6);
+        let claimed: usize = if i < 5 { CLAIMED[i] } else { length + 1 };
+        data[53] = (claimed / 256) as u8;
+        data[54] = (claimed % 256) as u8;
+    }
+    return data;
+}
+
+// The map of the attestation object: fmt, attStmt and authData.
+fn attestation_map(r: &mut Draws, auth: &[u8]) -> Map uses alloc {
+    let shape = roll(&mut r);
+    let mut statement: Vec<u8> = vec_new();
+    if under(shape, 10) {
+        let signature = bytes(&mut r, 8);
+        add(&mut statement, b"\xa2\x63alg\x26\x63sig\x48");
+        add(&mut statement, &signature);
+    }
+    else if under(shape, 15) { add(&mut statement, b"\xa1\x63alg\x26"); }
+    else if under(shape, 18) || !under(shape, 21) { add(&mut statement, b"\xa0"); }
+    else { add(&mut statement, b"\x80"); }
+    let mut m = build::map();
+    if under(shape, 10) { entry(&mut m, b"\x63fmt", b"\x66packed"); }
+    else if !under(shape, 15) && under(shape, 18) { entry(&mut m, b"\x63fmt", b"\x44none"); }
+    else { entry(&mut m, b"\x63fmt", b"\x64none"); }
+    entry(&mut m, b"\x67attStmt", &statement);
+    let data = string(2, &auth);
+    entry(&mut m, b"\x68authData", &data);
+    return m;
+}
+
+// Drop fmt or attStmt, or both or none: each entry draws the name to drop.
+fn drop_members(m: &mut Map, r: &mut Draws) {
+    let mut dropped = [false; 3];
+    for i in 0usize..3 {
+        let name = below(&mut r, 2);
+        dropped[i] = i == name;
+    }
+    if dropped[1] { build::remove(&mut m, 1); }
+    if dropped[0] { build::remove(&mut m, 0); }
+}
+
+fn attestation(r: &mut Draws, auth: &[u8]) -> Vec<u8> uses alloc {
+    let mut m = attestation_map(&mut r, &auth);
+    let rolled = roll(&mut r);
+    if under(rolled, 10) { build::shuffle(&mut m, &mut r); }
+    else if under(rolled, 15) { entry(&mut m, b"\x65extra", b"\x01"); }
+    else if under(rolled, 25) { drop_members(&mut m, &mut r); }
+    else if under(rolled, 28) {
+        build::remove(&mut m, 1);
+        build::remove(&mut m, 0);
+    }
+    else if under(rolled, 30) { build::replace(&mut m, 2, b"\x69not bytes"); }
+    else if under(rolled, 32) { build::repeat(&mut m, 2); }
+    let mut object = encoded(&m);
+    if chance(&mut r, 4) { put_byte(&mut object, 0); }
+    let mut data: Vec<u8> = vec_new();
+    if chance(&mut r, 3) {
+        let inner = string(2, &auth);
+        add(&mut data, b"\x81");
+        add(&mut data, &inner);
+    } else { add(&mut data, &object); }
+    if chance(&mut r, 8) {
+        let at = below(&mut r, data.len());
+        let bit = below(&mut r, 8);
+        data[at] = data[at] ^ (1u8 << (bit as u32));
+    }
+    return data;
+}
+
+// The object, and in `id` the credential id that the caller expects.
+fn random_registration(r: &mut Draws, id: &mut Vec<u8>) -> Vec<u8> uses alloc {
+    let mut credential: Vec<u8> = vec_new();
+    let auth = registration_auth(&mut r, &mut credential);
+    let object = attestation(&mut r, &auth);
+    if chance(&mut r, 90) { add(&mut id, &credential); }
+    else {
+        let size: usize = if credential.len() == 0 { 1 } else { credential.len() };
+        let other = bytes(&mut r, size);
+        add(&mut id, &other);
+    }
+    return object;
+}
+
+const ASSERTION_FLAGS: [u8; 8] = [0x05, 0x05, 0x01, 0x04, 0x0d, 0x1d, 0x45, 0x85];
+const ASSERTION_COUNTS: [u32; 5] = [0, 1, 9, 10, 4294967295];
+
+struct Assertion {
+    data: Vec<u8>,
+    stored: u64,
+    signed: bool,
+}
+
+fn assertion_tail(r: &mut Draws, flags: u8) -> Vec<u8> uses alloc {
+    let mut tail: Vec<u8> = vec_new();
+    if flags >= 128 && chance(&mut r, 70) { extensions(&mut r, &mut tail); }
+    let mut whole: Vec<u8> = vec_new();
+    if flags / 64 % 2 == 1 && chance(&mut r, 50) {
+        let zeros = [0u8; 32];
+        let map = build::ed25519(&zeros);
+        let key = encoded(&map);
+        add(&mut whole, &zeros[0..16]);
+        add(&mut whole, b"\x00\x01k");
+        add(&mut whole, &key);
+    }
+    add(&mut whole, &tail);
+    if chance(&mut r, 10) {
+        let size = 1 + below(&mut r, 3);
+        let more = bytes(&mut r, size);
+        add(&mut whole, &more);
+    }
+    return whole;
+}
+
+fn random_assertion(r: &mut Draws) -> Assertion uses alloc {
+    let any = below(&mut r, 256) as u8;
+    let i = below(&mut r, 9);
+    let flags: u8 = if i < 8 { ASSERTION_FLAGS[i] } else { any };
+    let count = drawn_count(&mut r, &ASSERTION_COUNTS);
+    let tail = assertion_tail(&mut r, flags);
+    let rp = drawn_hash(&mut r);
+    let mut whole = build::auth_head(&rp, flags, count);
+    add(&mut whole, &tail);
+    let mut data: Vec<u8> = vec_new();
+    if chance(&mut r, 5) {
+        let end = below(&mut r, whole.len());
+        add(&mut data, &whole[0..end]);
+    } else { add(&mut data, &whole); }
+    let far = power(&mut r, 40);
+    let now = count as u64;
+    let before: u64 = if now > 0 { now - 1 } else { 0 };
+    let choices: [u64; 6] = [0, now, before, now + 1, 4294967301, far];
+    let k = below(&mut r, 6);
+    let signed = chance(&mut r, 90);
+    return Assertion { data: data, stored: choices[k], signed: signed };
+}
+
+// The authData of an object that the backend can read, or nothing.
+fn auth_of(object: &[u8]) -> Vec<u8> uses alloc {
+    let limits = cbor_model::Limits { depth: 16, items: 256, canonical: false };
+    let mut map: Vec<u8> = vec_new();
+    let mut auth: Vec<u8> = vec_new();
+    let item = cbor_model::decode(&object, &limits, false, &mut map);
+    if item.status != cbor_model::OK { return auth; }
+    let at = cbor_model::member(&map, b"\x68authData");
+    if at[1] == at[0] || map[at[0]] / 32 != 2 { return auth; }
+    let h = cbor_model::head(&map, at[0], false);
+    add(&mut auth, &map[h.next..at[1]]);
+    return auth;
+}
+
+fn ceremonies(job: &mut Job, r: &mut Draws) uses io, alloc {
+    let rp = build::rp_hash();
+    let count = COUNT;
+    for _i in 0usize..count {
+        let mut id: Vec<u8> = vec_new();
+        let object = random_registration(&mut r, &mut id);
+        for p in 0usize..5 { job::registration(&mut job, policy(p), &object, &rp, &id, b""); }
+    }
+    for _i in 0usize..count {
+        let a = random_assertion(&mut r);
+        for p in 0usize..5 { job::assertion(&mut job, policy(p), &a.data, &rp, a.signed, a.stored, b""); }
+    }
+    for _i in 0usize..count / 2 {
+        let mut id: Vec<u8> = vec_new();
+        let object = random_registration(&mut r, &mut id);
+        let auth = auth_of(&object);
+        let a = random_assertion(&mut r);
+        for p in 0usize..2 {
+            job::auth_data(&mut job, policy(p), true, &auth);
+            job::auth_data(&mut job, policy(p), false, &a.data);
+            job::auth_data(&mut job, policy(p), true, &a.data);
+            job::auth_data(&mut job, policy(p), false, &auth);
+        }
+    }
+}
+
+const COUNTERS: [u64; 12] = [0, 1, 2, 9, 10, 11, 2147483648, 4294967294, 4294967295, 4294967296, 9223372036854775808, 18446744073709551615];
+const KEY_LENGTHS: [usize; 9] = [0, 1, 2, 31, 32, 33, 64, 65, 66];
+const FIRST_BYTES: [u8; 4] = [0, 2, 4, 7];
+
+fn edges(job: &mut Job) uses io, alloc {
+    for p in 0usize..5 {
+        for value in 0usize..256 { job::flags(&mut job, policy(p), value as u8); }
+    }
+    for lenient in 0usize..2 {
+        for s in 0usize..12 {
+            // A counter has 32 bits.
+            for c in 0usize..9 { job::counter(&mut job, lenient == 1, COUNTERS[s], COUNTERS[c]); }
+        }
+    }
+    let algorithms: [i64; 7] = [-7, -8, -257, 7, 8, 0, -9];
+    let mut key = [0u8; 66];
+    for a in 0usize..7 {
+        for n in 0usize..9 {
+            for f in 0usize..4 {
+                key[0] = FIRST_BYTES[f];
+                job::stored(&mut job, algorithms[a], &key[0..KEY_LENGTHS[n]], b"");
+            }
+        }
+    }
+}
+
+fn names(job: &mut Job) uses io, alloc {
+    job::transport(&mut job, b"usb", b"");
+    job::transport(&mut job, b"nfc", b"");
+    job::transport(&mut job, b"ble", b"");
+    job::transport(&mut job, b"smart-card", b"");
+    job::transport(&mut job, b"hybrid", b"");
+    job::transport(&mut job, b"internal", b"");
+    job::transport(&mut job, b"USB", b"");
+    job::transport(&mut job, b"usb ", b"");
+    job::transport(&mut job, b"", b"");
+    job::transport(&mut job, b"cable", b"");
+    job::transport(&mut job, b"smart_card", b"");
+    job::transport(&mut job, b"hybri", b"");
+    job::transport(&mut job, b"hybrids", b"");
+    job::transport(&mut job, b"bl", b"");
+    job::transport(&mut job, b"nfc\x00", b"");
+    job::attachment(&mut job, false, b"", b"");
+    job::attachment(&mut job, true, b"cross-platform", b"");
+    job::attachment(&mut job, true, b"platform", b"");
+    job::attachment(&mut job, true, b"", b"");
+    job::attachment(&mut job, true, b"Cross-Platform", b"");
+    job::attachment(&mut job, true, b"cross-platform ", b"");
+}
+
+const RAW_LENGTHS: [usize; 10] = [0, 1, 2, 3, 4, 9, 15, 16, 32, 33];
+
+// The place of a digit in the base64url alphabet.
+fn place(digit: u8) -> usize {
+    for i in 0usize..64 {
+        if rules::ALPHABET[i] == digit { return i; }
+    }
+    0
+}
+
+// The right text, and texts that must not be taken for it.
+fn texts(job: &mut Job, raw: &[u8], good: &[u8]) uses io, alloc {
+    let mut longer: Vec<u8> = vec_new();
+    add(&mut longer, &good);
+    job::base64url(&mut job, &good, &raw);
+    put_byte(&mut longer, 61);
+    job::base64url(&mut job, &longer, &raw);
+    put_byte(&mut longer, 61);
+    job::base64url(&mut job, &longer, &raw);
+    let mut standard: Vec<u8> = vec_new();
+    for i in 0usize..good.len() {
+        let digit = good[i];
+        let other: u8 = if digit == 45 { 43 } else if digit == 95 { 47 } else { digit };
+        put_byte(&mut standard, other);
+    }
+    job::base64url(&mut job, &standard, &raw);
+    let shorter: usize = if good.len() > 0 { good.len() - 1 } else { 0 };
+    job::base64url(&mut job, &good[0..shorter], &raw);
+    longer[good.len()] = 65;
+    job::base64url(&mut job, &longer[0..good.len() + 1], &raw);
+    if good.len() == 0 { return; }
+    let mut other: Vec<u8> = vec_new();
+    add(&mut other, &good);
+    let next = (place(good[shorter]) + 1) % 64;
+    other[shorter] = rules::ALPHABET[next];
+    job::base64url(&mut job, &other, &raw);
+}
+
+struct Ceremony {
+    registration: bool,
+    kind: Vec<u8>,
+    has_kind: bool,
+    cross: u8,
+    top: bool,
+}
+
+fn ceremony(r: &mut Draws) -> Ceremony uses alloc {
+    let registration = chance(&mut r, 50);
+    let mut kind: Vec<u8> = vec_new();
+    // Of the wrong types, 2 is an absent member.
+    let mut wrong: usize = if registration { 1 } else { 0 };
+    if !chance(&mut r, 70) { wrong = below(&mut r, 5); }
+    if wrong == 0 { add(&mut kind, b"webauthn.get"); }
+    if wrong == 1 { add(&mut kind, b"webauthn.create"); }
+    if wrong == 3 { add(&mut kind, b"webauthn.Get"); }
+    let mut cross: u8 = 0;
+    if !chance(&mut r, 50) { cross = below(&mut r, 4) as u8; }
+    let top = chance(&mut r, 10);
+    return Ceremony { registration: registration, kind: kind, has_kind: wrong != 2, cross: cross, top: top };
+}
+
+fn drawn_client(job: &mut Job, r: &mut Draws, c: &Ceremony, side: usize, raw: &[u8], good: &[u8]) uses io, alloc {
+    let mut challenge: Vec<u8> = vec_new();
+    let mut expected: Vec<u8> = vec_new();
+    if side == 1 { add(&mut expected, &good); } else { add(&mut expected, &raw); }
+    // 0 is the text and 1 the bytes. The gateway expects bytes in base64url,
+    // so its own challenge is wrong here unless the text is drawn.
+    let mut choice: usize = if side == 1 { 0 } else { 1 };
+    if !chance(&mut r, 70) { choice = below(&mut r, 5); }
+    if choice == 0 || choice == 3 { add(&mut challenge, &good); }
+    if choice == 1 { add(&mut challenge, &raw); }
+    if choice == 3 { put_byte(&mut challenge, 61); }
+    if choice == 4 {
+        let mut longer: Vec<u8> = vec_new();
+        add(&mut longer, &raw);
+        put_byte(&mut longer, 120);
+        let text = base64url(&longer);
+        add(&mut challenge, &text);
+    }
+    let mut origin: Vec<u8> = vec_new();
+    let mut other: usize = 4;
+    if !chance(&mut r, 70) { other = below(&mut r, 4); }
+    if other == 0 || other == 4 { add(&mut origin, &ORIGIN); }
+    if other == 0 { put_byte(&mut origin, 47); }
+    if other == 2 { add(&mut origin, b"https://evil.example"); }
+    if other == 3 { add(&mut origin, b"HTTPS://niue-gateway.soramitsu.io"); }
+    let mut present: u8 = 0;
+    if c.has_kind { present += 1; }
+    if choice != 2 { present += 2; }
+    if other != 1 { present += 4; }
+    let mut kind: Vec<u8> = vec_new();
+    add(&mut kind, &c.kind);
+    let members = Client { backend: side == 1, registration: c.registration, cross: c.cross, top: c.top, present: present,
+        kind: kind, challenge: challenge, origin: origin };
+    job::client(&mut job, &members, &expected, &ORIGIN, b"");
+}
+
+const MESSAGE_LENGTHS: [usize; 6] = [0, 1, 37, 38, 200, 600];
+
+pub fn write(job: &mut Job, r: &mut Draws) uses io, alloc {
+    ceremonies(&mut job, &mut r);
+    edges(&mut job);
+    names(&mut job);
+    for _i in 0usize..COUNT / 4 {
+        let raw = drawn_bytes(&mut r, &RAW_LENGTHS);
+        let good = base64url(&raw);
+        texts(&mut job, &raw, &good);
+        let c = ceremony(&mut r);
+        for side in 0usize..2 { drawn_client(&mut job, &mut r, &c, side, &raw, &good); }
+    }
+    for _i in 0usize..COUNT / 4 {
+        let data = drawn_bytes(&mut r, &MESSAGE_LENGTHS);
+        let hash = bytes(&mut r, 32);
+        job::signed_message(&mut job, &data, &hash);
+    }
+}

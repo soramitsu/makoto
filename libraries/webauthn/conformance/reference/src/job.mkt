@@ -1,0 +1,258 @@
+// Writes each case as a record for the driver, or as the line it must print.
+use rules::ACCEPTED;
+use rules::Client;
+use rules::Policy;
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use std::byte_writer::integer;
+use std::byte_writer::hex_bytes;
+use std::byte_writer::take;
+use std::bytes::starts_with;
+
+pub struct Job {
+    records: bool,
+    pub cases: u64,
+    pub accepted: u64,
+    /// Expectations of the Rust tests that were checked, and that failed.
+    pub known: u64,
+    pub wrong: u64,
+}
+
+pub fn job(records: bool) -> Job {
+    Job { records: records, cases: 0, accepted: 0, known: 0, wrong: 0 }
+}
+
+fn field(out: &mut Writer, data: &[u8]) uses alloc {
+    let n = data.len();
+    let size: [u8; 2] = [(n / 256 % 256) as u8, (n % 256) as u8];
+    put(&mut out, &size);
+    put(&mut out, &data);
+}
+
+fn wide(out: &mut Writer, value: u64) uses alloc {
+    let mut bytes = [0u8; 8];
+    for i in 0usize..8 { bytes[i] = ((value >> ((56 - 8 * i) as u32)) % 256) as u8; }
+    put(&mut out, &bytes);
+}
+
+fn flag(value: bool) -> u8 { if value { 1 } else { 0 } }
+
+fn policy_byte(policy: Policy) -> u8 {
+    if policy.gateway { return 0; }
+    1 + 2 * flag(policy.verified) + 4 * flag(policy.es256) + 8 * flag(policy.ed25519)
+}
+
+fn reason(out: &mut Writer, status: u8) uses alloc {
+    if status == rules::CBOR { put(&mut out, b"cbor"); }
+    if status == rules::COSE_KEY { put(&mut out, b"cose-key"); }
+    if status == rules::TOO_SHORT { put(&mut out, b"too-short"); }
+    if status == rules::ATTESTED_FLAG { put(&mut out, b"attested-flag"); }
+    if status == rules::CREDENTIAL_ID { put(&mut out, b"credential-id"); }
+    if status == rules::EXTENSIONS { put(&mut out, b"extensions"); }
+    if status == rules::TRAILING { put(&mut out, b"trailing"); }
+    if status == rules::RP_ID_HASH { put(&mut out, b"rp-id-hash"); }
+    if status == rules::USER_PRESENCE { put(&mut out, b"user-presence"); }
+    if status == rules::USER_VERIFICATION { put(&mut out, b"user-verification"); }
+    if status == rules::BACKUP { put(&mut out, b"backup"); }
+    if status == rules::ATTESTATION { put(&mut out, b"attestation"); }
+    if status == rules::SIGNATURE { put(&mut out, b"signature"); }
+    if status == rules::COUNTER { put(&mut out, b"counter"); }
+    if status == rules::ALGORITHM { put(&mut out, b"algorithm"); }
+    if status == rules::TYPE { put(&mut out, b"type"); }
+    if status == rules::CHALLENGE { put(&mut out, b"challenge"); }
+    if status == rules::ORIGIN { put(&mut out, b"origin"); }
+    if status == rules::CROSS_ORIGIN { put(&mut out, b"cross-origin"); }
+    if status == rules::TOP_ORIGIN { put(&mut out, b"top-origin"); }
+}
+
+fn verdict(out: &mut Writer, status: u8) uses alloc {
+    if status == ACCEPTED {
+        put(&mut out, b"ok");
+        return;
+    }
+    put(&mut out, b"err ");
+    reason(&mut out, status);
+}
+
+// `expected` is what the line starts with if a Rust test fixes it.
+fn finish(job: &mut Job, record: &mut Writer, line: &mut Writer, accepted: bool, expected: &[u8]) uses io, alloc {
+    job.cases += 1;
+    if accepted { job.accepted += 1; }
+    put(&mut line, b"\n");
+    let input = take(&mut record);
+    let output = take(&mut line);
+    match output {
+        Some(text) => {
+            if expected.len() > 0 { job.known += 1; }
+            if !starts_with(&text, &expected) { job.wrong += 1; }
+            if !job.records { print_bytes(&text); }
+        }
+        None => { job.wrong += 1; }
+    }
+    match input { Some(v) => { if job.records { print_bytes(&v); } } None => { job.wrong += 1; } }
+}
+
+pub fn registration(job: &mut Job, policy: Policy, attestation: &[u8], rp: &[u8], id: &[u8], expected: &[u8]) uses io, alloc {
+    let mut record = writer();
+    let chosen = policy_byte(policy);
+    let head: [u8; 2] = [1, chosen];
+    put(&mut record, &head);
+    put(&mut record, &rp);
+    field(&mut record, &id);
+    field(&mut record, &attestation);
+    let mut parsed = rules::parsed();
+    let mut key: Vec<u8> = vec_new();
+    let status = rules::registration(&attestation, &rp, &id, policy, &mut parsed, &mut key);
+    let mut line = writer();
+    verdict(&mut line, status);
+    if status == ACCEPTED {
+        put(&mut line, b" ");
+        integer(&mut line, parsed.algorithm);
+        put(&mut line, b" ");
+        number(&mut line, parsed.flags as u64);
+        put(&mut line, b" ");
+        number(&mut line, parsed.count as u64);
+        put(&mut line, b" ");
+        hex_bytes(&mut line, &key, false);
+    }
+    finish(&mut job, &mut record, &mut line, status == ACCEPTED, &expected);
+}
+
+pub fn assertion(job: &mut Job, policy: Policy, data: &[u8], rp: &[u8], signed: bool, stored: u64, expected: &[u8]) uses io, alloc {
+    let mut record = writer();
+    let chosen = policy_byte(policy);
+    let head: [u8; 2] = [2, chosen];
+    put(&mut record, &head);
+    put(&mut record, &rp);
+    let byte = flag(signed);
+    let valid: [u8; 1] = [byte];
+    put(&mut record, &valid);
+    wide(&mut record, stored);
+    field(&mut record, &data);
+    let mut parsed = rules::parsed();
+    let status = rules::assertion(&data, &rp, signed, stored, policy, &mut parsed);
+    let mut line = writer();
+    verdict(&mut line, status);
+    if status == ACCEPTED {
+        put(&mut line, b" ");
+        number(&mut line, parsed.count as u64);
+    }
+    finish(&mut job, &mut record, &mut line, status == ACCEPTED, &expected);
+}
+
+pub fn flags(job: &mut Job, policy: Policy, value: u8) uses io, alloc {
+    let mut record = writer();
+    let chosen = policy_byte(policy);
+    let head: [u8; 3] = [3, chosen, value];
+    put(&mut record, &head);
+    let status = rules::flags_reason(value, policy);
+    let mut line = writer();
+    if status == ACCEPTED { put(&mut line, b"1 "); } else { put(&mut line, b"0 "); }
+    verdict(&mut line, status);
+    finish(&mut job, &mut record, &mut line, status == ACCEPTED, b"");
+}
+
+// The cases whose line is 1 or 0.
+fn decision(job: &mut Job, record: &mut Writer, accepted: bool, expected: &[u8]) uses io, alloc {
+    let mut line = writer();
+    if accepted { put(&mut line, b"1"); } else { put(&mut line, b"0"); }
+    finish(&mut job, &mut record, &mut line, accepted, &expected);
+}
+
+pub fn counter(job: &mut Job, lenient: bool, stored: u64, count: u64) uses io, alloc {
+    let mut record = writer();
+    let zero_exempt = flag(lenient);
+    let head: [u8; 2] = [4, zero_exempt];
+    put(&mut record, &head);
+    wide(&mut record, stored);
+    wide(&mut record, count);
+    decision(&mut job, &mut record, rules::counter_ok(stored, count, lenient), b"");
+}
+
+pub fn stored(job: &mut Job, algorithm: i64, key: &[u8], expected: &[u8]) uses io, alloc {
+    let mut record = writer();
+    put(&mut record, b"\x05");
+    wide(&mut record, algorithm as% u64);
+    field(&mut record, &key);
+    decision(&mut job, &mut record, rules::stored(algorithm, &key), &expected);
+}
+
+pub fn client(job: &mut Job, c: &Client, challenge: &[u8], origin: &[u8], expected: &[u8]) uses io, alloc {
+    let mut record = writer();
+    let backend = flag(c.backend);
+    let registration = flag(c.registration);
+    let top = flag(c.top);
+    let head: [u8; 6] = [6, backend, registration, c.cross, top, c.present];
+    put(&mut record, &head);
+    field(&mut record, &c.kind);
+    field(&mut record, &c.challenge);
+    field(&mut record, &c.origin);
+    field(&mut record, &challenge);
+    field(&mut record, &origin);
+    let status = rules::client(&c, &challenge, &origin);
+    let mut line = writer();
+    verdict(&mut line, status);
+    finish(&mut job, &mut record, &mut line, status == ACCEPTED, &expected);
+}
+
+pub fn transport(job: &mut Job, name: &[u8], expected: &[u8]) uses io, alloc {
+    let mut record = writer();
+    put(&mut record, b"\x07");
+    field(&mut record, &name);
+    decision(&mut job, &mut record, rules::transport(&name), &expected);
+}
+
+pub fn attachment(job: &mut Job, present: bool, value: &[u8], expected: &[u8]) uses io, alloc {
+    let mut record = writer();
+    let given = flag(present);
+    let head: [u8; 2] = [8, given];
+    put(&mut record, &head);
+    field(&mut record, &value);
+    decision(&mut job, &mut record, rules::attachment(present, &value), &expected);
+}
+
+/// The signed message is the data and the hash.
+pub fn signed_message(job: &mut Job, data: &[u8], hash: &[u8]) uses io, alloc {
+    let mut record = writer();
+    put(&mut record, b"\x09");
+    field(&mut record, &data);
+    put(&mut record, &hash);
+    let mut line = writer();
+    hex_bytes(&mut line, &data, false);
+    hex_bytes(&mut line, &hash, false);
+    finish(&mut job, &mut record, &mut line, false, b"");
+}
+
+pub fn auth_data(job: &mut Job, policy: Policy, attested: bool, data: &[u8]) uses io, alloc {
+    let mut record = writer();
+    let chosen = policy_byte(policy);
+    let with_key = flag(attested);
+    let head: [u8; 3] = [10, chosen, with_key];
+    put(&mut record, &head);
+    field(&mut record, &data);
+    let mut parsed = rules::parsed();
+    let mut key: Vec<u8> = vec_new();
+    let status = rules::auth_data(&data, attested, policy, &mut parsed, &mut key);
+    let mut line = writer();
+    verdict(&mut line, status);
+    if status == ACCEPTED {
+        let shown = [parsed.flags as u64, parsed.count as u64, with_key as u64, parsed.id[0] as u64,
+            parsed.id[1] as u64, parsed.key[0] as u64, parsed.key[1] as u64, parsed.extensions[0] as u64,
+            parsed.extensions[1] as u64, parsed.end as u64];
+        for i in 0usize..10 {
+            put(&mut line, b" ");
+            number(&mut line, shown[i]);
+        }
+    }
+    finish(&mut job, &mut record, &mut line, status == ACCEPTED, b"");
+}
+
+pub fn base64url(job: &mut Job, text: &[u8], raw: &[u8]) uses io, alloc {
+    let mut record = writer();
+    put(&mut record, b"\x0b");
+    field(&mut record, &text);
+    field(&mut record, &raw);
+    decision(&mut job, &mut record, rules::decodes_to(&text, &raw), b"");
+}
