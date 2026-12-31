@@ -1,0 +1,450 @@
+// Lockstep comparison of two functions whose control and effects agree.
+//
+// `contract_model` splits the whole closure of a function into a skeleton
+// and regions of scalar code. With equal skeletons the two sides reach the
+// same regions in the same order. Then each pair of regions has to give
+// equal results and equal overflow for every value of the locals from
+// outside. That holds at every visit of a region, also in loops and
+// recursive calls, so there is no limit on the number of visits.
+//
+// Regions of `scalar` are straight lines. Regions of `control` can branch
+// and return: there each local has a mask, the inputs that set it.
+use image::Image;
+use image::tag;
+use image::payload;
+use image::get;
+use image::len;
+use image::item;
+use eq_bdd::Bdd;
+use eq_bdd::ZERO;
+use eq_bdd::ONE;
+use eq_word::Word;
+use cm_work::Work;
+use cm_scalar::Scalar;
+use cm_control::Control;
+use core_types::append;
+use core_types::append_index;
+use core_ids::OPERAND_CONST;
+use core_ids::OPERAND_COPY;
+use core_ids::RVALUE_BINARY;
+use core_ids::RVALUE_CAST;
+use core_ids::RVALUE_UNARY;
+use core_ids::RVALUE_USE;
+use core_ids::RVBINARY_LHS;
+use core_ids::RVBINARY_OP;
+use core_ids::RVBINARY_RHS;
+use core_ids::RVCAST_ARG;
+use core_ids::RVCAST_TO;
+use core_ids::RVCAST_WRAPPING;
+use core_ids::RVUNARY_ARG;
+use core_ids::RVUNARY_OP;
+use core_ids::STMTIF_COND;
+use core_ids::STMTIF_ELSE_BLOCK;
+use core_ids::STMTIF_THEN_BLOCK;
+use core_ids::STMTKIND_IF;
+use core_ids::STMTKIND_LET;
+use core_ids::STMTKIND_RETURN;
+use core_ids::STMTLET_DST;
+use core_ids::STMTLET_RV;
+use core_ids::STMTRETURN_VALUE;
+use core_ids::STMT_KIND;
+use core_ids::TY_BOOL;
+
+// The statements of all symbolic regions of one comparison.
+const BUDGET: usize = 4096;
+
+#[derive(Copy)]
+pub struct Statistics {
+    pub functions: usize,
+    pub regions: usize,
+    pub symbolic: usize,
+    pub nodes: usize,
+    pub skeleton: usize,
+    pub guards: usize,
+    pub left_branches: usize,
+    pub right_branches: usize,
+}
+
+// ---- Locals of one region --------------------------------------------------
+
+const UNSET: u64 = 0;
+
+struct Slots {
+    // The type of each input: the locals from outside, then private ones
+    // that the common prefix sets.
+    inputs: Vec<u64>,
+    // For each local: twice the width plus the sign plus one, or UNSET. The
+    // first bit in `bits`. The mask of the inputs that set it.
+    shapes: Vec<u64>,
+    starts: Vec<usize>,
+    masks: Vec<usize>,
+    bits: Vec<usize>,
+}
+
+fn slots(inputs: &[u64]) -> Slots uses alloc {
+    let mut types: Vec<u64> = vec_new();
+    for i in 0usize..inputs.len() { append(&mut types,inputs[i]); }
+    let shapes: Vec<u64> = vec_new();
+    let starts: Vec<usize> = vec_new();
+    let masks: Vec<usize> = vec_new();
+    let bits: Vec<usize> = vec_new();
+    Slots { inputs: types, shapes: shapes, starts: starts, masks: masks, bits: bits }
+}
+
+fn is_set(s: &Slots, local: usize) -> bool { local < s.shapes.len() && s.shapes[local] != UNSET }
+
+fn shape_of(w: &Word) -> u64 { 2*(w.bits.len() as u64)+(if w.signed { 2u64 } else { 1u64 }) }
+
+// Room for a local, with bits that are zero and a mask that is empty. The
+// numbers of locals are dense, so there are few unset ones below.
+fn create(s: &mut Slots, local: usize, w: &Word) uses alloc {
+    while s.shapes.len() <= local
+        decreases local+1-s.shapes.len()
+    {
+        append(&mut s.shapes,UNSET);
+        append_index(&mut s.starts,0);
+        append_index(&mut s.masks,ZERO);
+    }
+    let start = s.bits.len();
+    for _i in 0usize..w.bits.len() { append_index(&mut s.bits,ZERO); }
+    s.shapes[local] = shape_of(&w);
+    s.starts[local] = start;
+    s.masks[local] = ZERO;
+}
+
+fn width(s: &Slots, local: usize) -> usize { ((s.shapes[local]-1)/2) as usize }
+
+fn word(s: &Slots, local: usize) -> Option<Word> uses alloc {
+    let mut out: Vec<usize> = vec_new();
+    let start = s.starts[local];
+    for i in 0usize..width(&s,local) { append_index(&mut out,s.bits[start+i]); }
+    Some(Word { bits: out, signed: s.shapes[local]%2 == 0, fault: ZERO })
+}
+
+// Set a local where `live` holds. No path may set it twice.
+fn bind(b: &mut Bdd, s: &mut Slots, local: usize, live: usize, w: &Word) -> Option<()> uses alloc {
+    if !is_set(&s,local) { create(&mut s,local,&w); }
+    let twice = eq_bdd::and(&mut b,s.masks[local],live)?;
+    if twice != ZERO || width(&s,local) != w.bits.len() { return None; }
+    let start = s.starts[local];
+    for i in 0usize..w.bits.len() {
+        let selected = eq_bdd::and(&mut b,live,w.bits[i])?;
+        let joined = eq_bdd::or(&mut b,s.bits[start+i],selected)?;
+        s.bits[start+i] = joined;
+    }
+    let mask = eq_bdd::or(&mut b,s.masks[local],live)?;
+    s.masks[local] = mask;
+    Some(())
+}
+
+// An operand where `live` holds. A local that is set on a part of it only
+// has no value.
+fn read(b: &mut Bdd, q: &Image, s: &Slots, x: u64, live: usize) -> Option<Word> uses alloc {
+    if tag(&q,x) == OPERAND_CONST { return eq_word::constant(&q,payload(&q,x)); }
+    if tag(&q,x) != OPERAND_COPY { return None; }
+    let id = payload(&q,x);
+    if id < s.shapes.len() as u64 && is_set(&s,id as usize) {
+        let covered = eq_bdd::and(&mut b,live,s.masks[id as usize])?;
+        if covered != live { return None; }
+        return word(&s,id as usize);
+    }
+    if id >= s.inputs.len() as u64 { return None; }
+    eq_word::input(&mut b,&q,id,s.inputs[id as usize])
+}
+
+// A scalar expression. The word has the fault condition of its operator.
+fn expression(b: &mut Bdd, q: &Image, s: &Slots, rv: u64, live: usize) -> Option<Word> uses alloc {
+    let k = tag(&q,rv);
+    let body = payload(&q,rv);
+    if k == RVALUE_USE { return read(&mut b,&q,&s,body,live); }
+    if k == RVALUE_UNARY {
+        let x = read(&mut b,&q,&s,get(&q,body,RVUNARY_ARG),live)?;
+        return eq_word::unary(&mut b,get(&q,body,RVUNARY_OP),&x);
+    }
+    if k == RVALUE_CAST {
+        let x = read(&mut b,&q,&s,get(&q,body,RVCAST_ARG),live)?;
+        return eq_word::cast(&mut b,&x,get(&q,body,RVCAST_TO),get(&q,body,RVCAST_WRAPPING) == 1);
+    }
+    if k != RVALUE_BINARY { return None; }
+    let x = read(&mut b,&q,&s,get(&q,body,RVBINARY_LHS),live)?;
+    let y = read(&mut b,&q,&s,get(&q,body,RVBINARY_RHS),live)?;
+    eq_word::binary(&mut b,get(&q,body,RVBINARY_OP),&x,&y)
+}
+
+fn put_word(out: &mut Vec<u64>, w: &Word) uses alloc {
+    append(&mut out,shape_of(&w));
+    for i in 0usize..w.bits.len() { append(&mut out,w.bits[i] as u64); }
+}
+
+fn same_numbers(x: &[u64], y: &[u64]) -> bool {
+    if x.len() != y.len() { return false; }
+    for i in 0usize..x.len() { if x[i] != y[i] { return false; } }
+    true
+}
+
+fn same_text(x: &[u8], y: &[u8]) -> bool { x.len() == y.len() && std::byte_index::compare(&x,&y) == 0 }
+
+// ---- Straight regions ------------------------------------------------------
+
+fn same_steps(w: &Work, x: u64, y: u64) -> usize uses alloc {
+    let mut n = 0usize;
+    for i in 0usize..len(&w.q,x) {
+        if i >= len(&w.q,y) || !cm_same::steps(&w,item(&w.q,x,i),item(&w.q,y,i)) { break; }
+        n += 1;
+    }
+    n
+}
+
+// What the steps from `first` on leave: the inputs with an overflow, then
+// each result for a local from outside in the order of the steps.
+fn run_steps(b: &mut Bdd, q: &Image, inputs: &[u64], region: u64, first: usize) -> Option<Vec<u64>> uses alloc {
+    let mut s = slots(&inputs);
+    let mut overflow = ZERO;
+    let mut results: Vec<u64> = vec_new();
+    for i in first..len(&q,region) {
+        let step = item(&q,region,i);
+        let made = expression(&mut b,&q,&s,get(&q,step,cm_work::STEP_RV),ONE)?;
+        overflow = eq_bdd::or(&mut b,overflow,made.fault)?;
+        let dst = get(&q,step,cm_work::STEP_DST) as usize;
+        if dst < inputs.len() {
+            append(&mut results,dst as u64);
+            put_word(&mut results,&made);
+        }
+        if is_set(&s,dst) { return None; }
+        bind(&mut b,&mut s,dst,ONE,&made)?;
+    }
+    append(&mut results,overflow as u64);
+    Some(results)
+}
+
+// The types of the locals of a function from outside of its regions.
+fn outside(q: &Image, func: u64) -> Vec<u64> uses alloc {
+    let mut out: Vec<u64> = vec_new();
+    let locals = get(&q,func,cm_work::LOCALS);
+    for i in 0usize..len(&q,locals) { append(&mut out,item(&q,locals,i)); }
+    out
+}
+
+// The same shape of two lists of functions: the locals and the number of
+// regions of each.
+fn matching(w: &Work, x: u64, y: u64) -> bool uses alloc {
+    cm_same::type_lists(&w,get(&w.q,x,cm_work::LOCALS),get(&w.q,y,cm_work::LOCALS))
+        && len(&w.q,get(&w.q,x,cm_work::REGIONS)) == len(&w.q,get(&w.q,y,cm_work::REGIONS))
+}
+
+fn start(functions: usize, skeleton: usize) -> Statistics {
+    Statistics { functions: functions, regions: 0, symbolic: 0, nodes: 0, skeleton: skeleton, guards: 0, left_branches: 0, right_branches: 0 }
+}
+
+pub fn scalar(w: &Work, x: &Scalar, y: &Scalar) -> Option<Statistics> uses alloc {
+    if !same_text(&x.skeleton,&y.skeleton) || x.functions.len() != y.functions.len() { return None; }
+    let mut stats = start(x.functions.len(),x.skeleton.len());
+    let mut b = eq_bdd::empty()?;
+    let mut budget = BUDGET;
+    for i in 0usize..x.functions.len() {
+        if !matching(&w,x.functions[i],y.functions[i]) { return None; }
+        let us = get(&w.q,x.functions[i],cm_work::REGIONS);
+        let vs = get(&w.q,y.functions[i],cm_work::REGIONS);
+        for j in 0usize..len(&w.q,us) {
+            let u = item(&w.q,us,j);
+            let v = item(&w.q,vs,j);
+            stats.regions += 1;
+            let common = same_steps(&w,u,v);
+            if common == len(&w.q,u) && common == len(&w.q,v) { continue; }
+            stats.symbolic += 1;
+            let size = len(&w.q,u)+len(&w.q,v);
+            if size > budget { return None; }
+            budget -= size;
+            // An equal prefix has a fault on both sides or leaves the same
+            // values. These count as new inputs, so that wide arithmetic
+            // before a changed comparison needs no diagram.
+            let mut inputs = outside(&w.q,x.functions[i]);
+            for k in 0usize..common {
+                let step = item(&w.q,u,k);
+                let dst = get(&w.q,step,cm_work::STEP_DST) as usize;
+                let ty = get(&w.q,step,cm_work::STEP_TY);
+                if dst == inputs.len() { append(&mut inputs,ty); continue; }
+                if dst > inputs.len() { return None; }
+                if !cm_same::types(&w,inputs[dst],ty) { return None; }
+            }
+            // Equal bits also where there is an overflow: that can refuse
+            // equal functions, and never accepts others.
+            let left = run_steps(&mut b,&w.q,&inputs,u,common)?;
+            let right = run_steps(&mut b,&w.q,&inputs,v,common)?;
+            if !same_numbers(&left,&right) { return None; }
+        }
+    }
+    stats.nodes = eq_bdd::nodes(&b);
+    Some(stats)
+}
+
+// ---- Regions with branches -------------------------------------------------
+
+struct Region {
+    slots: Slots,
+    // The result of all returns, in slot 0.
+    returned: Slots,
+    overflow: usize,
+}
+
+// Run a block where `guard` holds. The answer is where it goes on after it.
+fn run(b: &mut Bdd, q: &Image, r: &mut Region, block: u64, first: usize, guard: usize, fuel: usize) -> Option<usize> uses alloc
+    decreases fuel
+{
+    if fuel == 0 { return None; }
+    let mut live = guard;
+    for i in first..len(&q,block) {
+        if live == ZERO { break; }
+        let stmt = get(&q,item(&q,block,i),STMT_KIND);
+        let k = tag(&q,stmt);
+        if k != STMTKIND_LET && k != STMTKIND_IF && k != STMTKIND_RETURN { return None; }
+        let body = payload(&q,stmt);
+        if k == STMTKIND_LET {
+            let made = expression(&mut b,&q,&r.slots,get(&q,body,STMTLET_RV),live)?;
+            let stop = eq_bdd::and(&mut b,live,made.fault)?;
+            let overflow = eq_bdd::or(&mut b,r.overflow,stop)?;
+            r.overflow = overflow;
+            live = eq_bdd::xor(&mut b,live,stop)?;
+            if live != ZERO { bind(&mut b,&mut r.slots,get(&q,body,STMTLET_DST) as usize,live,&made)?; }
+            continue;
+        }
+        if k == STMTKIND_IF {
+            let test = read(&mut b,&q,&r.slots,get(&q,body,STMTIF_COND),live)?;
+            if test.bits.len() != 1 { return None; }
+            let yes = eq_bdd::and(&mut b,live,test.bits[0])?;
+            let no = eq_bdd::xor(&mut b,live,yes)?;
+            let x = run(&mut b,&q,&mut r,get(&q,body,STMTIF_THEN_BLOCK),0,yes,fuel-1)?;
+            let y = run(&mut b,&q,&mut r,get(&q,body,STMTIF_ELSE_BLOCK),0,no,fuel-1)?;
+            live = eq_bdd::or(&mut b,x,y)?;
+            continue;
+        }
+        let value = get(&q,body,STMTRETURN_VALUE);
+        if value == 0 { return None; }
+        let answer = read(&mut b,&q,&r.slots,value-1,live)?;
+        bind(&mut b,&mut r.returned,0,live,&answer)?;
+        return Some(ZERO);
+    }
+    Some(live)
+}
+
+// What a region leaves: the inputs that go on after it, those with an
+// overflow, the result, and each local from outside with its mask.
+fn transition(b: &mut Bdd, q: &Image, inputs: &[u64], external: usize, region: u64, first: usize) -> Option<Vec<u64>> uses alloc {
+    let own = slots(&inputs);
+    let empty: Vec<u64> = vec_new();
+    let returned = slots(&empty);
+    let mut r = Region { slots: own, returned: returned, overflow: ZERO };
+    let after = run(&mut b,&q,&mut r,get(&q,region,cm_work::CODE),first,ONE,BUDGET+1)?;
+    let mut out: Vec<u64> = vec_new();
+    append(&mut out,after as u64);
+    append(&mut out,r.overflow as u64);
+    put_slot(&mut out,&r.returned,0);
+    for i in 0usize..external { put_slot(&mut out,&r.slots,i); }
+    Some(out)
+}
+
+fn put_slot(out: &mut Vec<u64>, s: &Slots, local: usize) uses alloc {
+    if !is_set(&s,local) { append(&mut out,UNSET); return; }
+    append(&mut out,s.shapes[local]);
+    append(&mut out,s.masks[local] as u64);
+    let start = s.starts[local];
+    for i in 0usize..width(&s,local) { append(&mut out,s.bits[start+i] as u64); }
+}
+
+#[derive(Copy)]
+struct Size { statements: usize, branches: usize }
+
+// All statements of a block and its arms, and the tests among them. None
+// when there are more than `most`.
+fn measure(q: &Image, region: u64, most: usize) -> Option<Size> uses alloc {
+    let mut todo: Vec<u64> = vec_new();
+    append(&mut todo,get(&q,region,cm_work::CODE));
+    let mut size = Size { statements: 0, branches: 0 };
+    let mut fuel = 2*most+2;
+    while todo.len() > 0
+        decreases fuel
+    {
+        if fuel == 0 { return None; }
+        fuel -= 1;
+        let block = eq_value::pop(&mut todo);
+        let n = len(&q,block);
+        if n > most-size.statements { return None; }
+        size.statements += n;
+        for i in 0usize..n {
+            let stmt = get(&q,item(&q,block,i),STMT_KIND);
+            if tag(&q,stmt) != STMTKIND_IF { continue; }
+            size.branches += 1;
+            append(&mut todo,get(&q,payload(&q,stmt),STMTIF_THEN_BLOCK));
+            append(&mut todo,get(&q,payload(&q,stmt),STMTIF_ELSE_BLOCK));
+        }
+    }
+    Some(size)
+}
+
+// Replace the results of equal statements at the start of both regions by
+// new inputs. The answer is the number of these statements. It stops before
+// a bool, because a guard can restrict what a later checked cast can meet.
+fn abstract_prefix(w: &Work, x: u64, y: u64, external: usize, inputs: &mut Vec<u64>) -> Option<usize> uses alloc {
+    let us = get(&w.q,x,cm_work::CODE);
+    let vs = get(&w.q,y,cm_work::CODE);
+    let mine = get(&w.q,x,cm_work::PRIVATE);
+    let other = get(&w.q,y,cm_work::PRIVATE);
+    let mut n = 0usize;
+    for i in 0usize..len(&w.q,us) {
+        if i >= len(&w.q,vs) { break; }
+        if !cm_same::statements(&w,item(&w.q,us,i),item(&w.q,vs,i)) { break; }
+        let stmt = get(&w.q,item(&w.q,us,i),STMT_KIND);
+        if tag(&w.q,stmt) != STMTKIND_LET { break; }
+        let dst = get(&w.q,payload(&w.q,stmt),STMTLET_DST) as usize;
+        let mut ty = 0u64;
+        if dst < external { ty = inputs[dst]; } else {
+            let k = dst-external;
+            if k >= len(&w.q,mine) || k >= len(&w.q,other) { return None; }
+            ty = item(&w.q,mine,k);
+            if !cm_same::types(&w,ty,item(&w.q,other,k)) || inputs.len() != dst { break; }
+        }
+        if tag(&w.q,ty) == TY_BOOL { break; }
+        if dst == inputs.len() { append(&mut inputs,ty); }
+        n += 1;
+    }
+    Some(n)
+}
+
+fn same_region(w: &Work, x: u64, y: u64) -> bool uses alloc {
+    cm_same::type_lists(&w,get(&w.q,x,cm_work::PRIVATE),get(&w.q,y,cm_work::PRIVATE))
+        && cm_same::blocks(&w,get(&w.q,x,cm_work::CODE),get(&w.q,y,cm_work::CODE))
+}
+
+pub fn control(w: &Work, x: &Control, y: &Control) -> Option<Statistics> uses alloc {
+    if !same_text(&x.skeleton,&y.skeleton) || x.functions.len() != y.functions.len() { return None; }
+    let mut stats = start(x.functions.len(),x.skeleton.len());
+    stats.guards = (x.return_guards+y.return_guards) as usize;
+    let mut b = eq_bdd::empty()?;
+    let mut budget = BUDGET;
+    for i in 0usize..x.functions.len() {
+        if !matching(&w,x.functions[i],y.functions[i]) { return None; }
+        let us = get(&w.q,x.functions[i],cm_work::REGIONS);
+        let vs = get(&w.q,y.functions[i],cm_work::REGIONS);
+        for j in 0usize..len(&w.q,us) {
+            let u = item(&w.q,us,j);
+            let v = item(&w.q,vs,j);
+            stats.regions += 1;
+            if same_region(&w,u,v) { continue; }
+            stats.symbolic += 1;
+            let left_size = measure(&w.q,u,budget)?;
+            budget -= left_size.statements;
+            let right_size = measure(&w.q,v,budget)?;
+            budget -= right_size.statements;
+            stats.left_branches += left_size.branches;
+            stats.right_branches += right_size.branches;
+            let mut inputs = outside(&w.q,x.functions[i]);
+            let external = inputs.len();
+            let first = abstract_prefix(&w,u,v,external,&mut inputs)?;
+            let left = transition(&mut b,&w.q,&inputs,external,u,first)?;
+            let right = transition(&mut b,&w.q,&inputs,external,v,first)?;
+            if !same_numbers(&left,&right) { return None; }
+        }
+    }
+    stats.nodes = eq_bdd::nodes(&b);
+    Some(stats)
+}

@@ -7,6 +7,15 @@
 // `no` and the reason. It ends with status 0 when it has answered every
 // line, whatever the answers are.
 //
+// With the mode `refine` the next word is behavioral, strict, cost, timed or
+// pareto, and these words may follow, those with a value more than once:
+//   predicate=ID via=ID state=PARAMETER:ID metric=NAME deadline=N laws=NAME
+//   improve contracts policy=HEX
+//   target=TEXT statement=N,N,N,N call=FUNCTION=N,N,N,N limit=NAME=N
+// The numbers of a cost are nanoseconds, bytes of memory, allocations and
+// bytes of input and output. The words of the last line are one resource
+// model, which has a target.
+//
 // The program does not check the proof obligations of the image; see
 // `equivalence`.
 use std::file_args::path_argument;
@@ -15,6 +24,10 @@ use image::Image;
 use core_types::append_byte;
 use core_types::append_index;
 use core_types::put;
+use core_types::append;
+use refinement::Goal;
+use refinement::Options;
+use refinement::Resources;
 
 fn mode_of(name: &[u8]) -> Option<u64> {
     if equal(&name,b"auto") { return Some(equivalence::AUTO); }
@@ -31,13 +44,133 @@ fn mode_of(name: &[u8]) -> Option<u64> {
 }
 
 fn number(text: &[u8]) -> Option<u64> {
-    if text.len() == 0 || text.len() > 18 { return None; }
-    let mut n = 0u64;
+    if text.len() == 0 || text.len() > 20 { return None; }
+    let mut n = 0u128;
     for i in 0usize..text.len() {
         if text[i] < 48 || text[i] > 57 { return None; }
-        n = n*10+((text[i]-48) as u64);
+        n = n*10+((text[i]-48) as u128);
     }
-    Some(n)
+    if n > 18446744073709551615 { return None; }
+    Some(n as u64)
+}
+
+// The place of a word in a list of words, or None.
+fn word_number(list: &[u8], name: &[u8]) -> Option<u64> {
+    let mut start = 0usize;
+    let mut n = 0u64;
+    for i in 0usize..list.len()+1 {
+        if i < list.len() { if list[i] != 32 { continue; } }
+        if equal(&list[start..i],&name) { return Some(n); }
+        start = i+1;
+        n += 1;
+    }
+    None
+}
+
+// The first place of `c` in the text, or its length.
+fn place_of(text: &[u8], c: u8) -> usize {
+    for i in 0usize..text.len() { if text[i] == c { return i; } }
+    text.len()
+}
+
+fn last_place_of(text: &[u8], c: u8) -> usize {
+    let mut found = text.len();
+    for i in 0usize..text.len() { if text[i] == c { found = i; } }
+    found
+}
+
+fn costs(text: &[u8]) -> Option<Resources> uses alloc {
+    let mut all: Vec<u64> = vec_new();
+    let mut start = 0usize;
+    for i in 0usize..text.len()+1 {
+        if i < text.len() { if text[i] != 44 { continue; } }
+        let n = number(&text[start..i])?;
+        append(&mut all,n);
+        start = i+1;
+    }
+    if all.len() != 4 { return None; }
+    Some(Resources { nanoseconds: all[0], memory_bytes: all[1], allocations: all[2], io_bytes: all[3] })
+}
+
+fn metric(name: &[u8]) -> Option<u64> { word_number(b"steps branches writes nanoseconds memory_bytes allocations io_bytes",&name) }
+
+fn limit(options: &mut Options, text: &[u8]) -> Option<()> {
+    let middle = place_of(&text,61);
+    if middle == text.len() { return None; }
+    let n = number(&text[middle+1..text.len()])?;
+    let kind = metric(&text[0..middle])?;
+    if kind == 3 { options.resources.limits.nanoseconds = Some(n); }
+    else if kind == 4 { options.resources.limits.memory_bytes = Some(n); }
+    else if kind == 5 { options.resources.limits.allocations = Some(n); }
+    else if kind == 6 { options.resources.limits.io_bytes = Some(n); }
+    else { return None; }
+    Some(())
+}
+
+// One word of a request for a refinement.
+fn option(goal: &mut Goal, options: &mut Options, text: &[u8]) -> Option<()> uses alloc {
+    if equal(&text,b"improve") { options.improve = true; return Some(()); }
+    if equal(&text,b"contracts") { options.use_contracts = true; return Some(()); }
+    let middle = place_of(&text,61);
+    if middle == text.len() { return None; }
+    let end = text.len();
+    let start = middle+1;
+    let key = word_number(b"predicate via state metric deadline laws policy target statement call limit",&text[0..middle])?;
+    if key == 0 { let id = number(&text[start..end])?; append(&mut goal.predicates,id); }
+    else if key == 1 { let id = number(&text[start..end])?; append(&mut options.via,id); }
+    else if key == 2 {
+        let colon = place_of(&text,58);
+        if colon == end { return None; }
+        let at = number(&text[start..colon])?;
+        let id = number(&text[colon+1..end])?;
+        append(&mut options.states,at);
+        append(&mut options.states,id);
+    }
+    else if key == 3 { let kind = metric(&text[start..end])?; append_index(&mut goal.metrics,kind as usize); }
+    else if key == 4 { let n = number(&text[start..end])?; options.deadline = Some(n); }
+    else if key == 5 {
+        let laws = word_number(b"none preorder partial-order total-preorder total-order",&text[start..end])?;
+        options.laws = laws;
+    }
+    else if key == 6 { options.pinned = true; put(&mut options.expected_policy,&text[start..end]); }
+    else if key == 7 { options.has_resources = true; put(&mut options.resources.target,&text[start..end]); }
+    else if key == 8 { let cost = costs(&text[start..end])?; options.resources.statement = cost; }
+    else if key == 9 {
+        let last = last_place_of(&text,61);
+        if last == middle { return None; }
+        let cost = costs(&text[last+1..end])?;
+        refinement::add_call(&mut options.resources,&text[start..last],cost);
+    }
+    else { limit(&mut options,&text[start..end])?; }
+    Some(())
+}
+
+// The mode with the parts that belong to it, as the command `learn` does.
+fn refine(p: &Image, a: u64, b: u64, line: &[u8], ends: &[usize]) -> Option<eq_report::Answer> uses alloc {
+    if ends.len() < 4 { return None; }
+    let predicates: Vec<u64> = vec_new();
+    let metrics: Vec<usize> = vec_new();
+    let mut goal = Goal { mode: refinement::PARETO, predicates: predicates, metrics: metrics, deadline: 0 };
+    let mut options = refinement::defaults();
+    let name = word(&line,&ends,3);
+    let mode = word_number(b"behavioral strict cost timed pareto",&name)?;
+    for i in 4usize..ends.len() {
+        let one = word(&line,&ends,i);
+        option(&mut goal,&mut options,&one)?;
+    }
+    if mode == 0 { goal.mode = if goal.predicates.len() == 0 { refinement::BEHAVIORAL_STATE } else { refinement::BEHAVIORAL }; }
+    if mode == 1 { goal.mode = if goal.predicates.len() == 0 { refinement::STRICT_STATE } else { refinement::STRICT }; }
+    if mode == 2 {
+        goal.mode = refinement::COST;
+        if goal.metrics.len() == 0 { append_index(&mut goal.metrics,0); }
+    }
+    if mode == 3 {
+        goal.mode = refinement::TIMED;
+        match options.deadline { Some(n) => { goal.deadline = n; }, None => { return None; }, }
+        options.deadline = None;
+    }
+    let found = refinement::prove(&p,a,b,&goal,&options);
+    Some(found)
 }
 
 // The ends of the words of a line.
@@ -55,6 +188,12 @@ fn word(line: &[u8], ends: &[usize], i: usize) -> Vec<u8> uses alloc {
     out
 }
 
+fn show(found: &eq_report::Answer) uses alloc,io {
+    if found.ok { print_bytes(b"yes "); } else { print_bytes(b"no "); }
+    print_bytes(&found.text);
+    println();
+}
+
 fn answer(p: &Image, line: &[u8]) -> Option<()> uses alloc,io {
     let ends = words(&line);
     if ends.len() < 3 { return None; }
@@ -63,6 +202,11 @@ fn answer(p: &Image, line: &[u8]) -> Option<()> uses alloc,io {
     let name = word(&line,&ends,2);
     let a = number(&first)?;
     let b = number(&second)?;
+    if equal(&name,b"refine") {
+        let made = refine(&p,a,b,&line,&ends)?;
+        show(&made);
+        return Some(());
+    }
     let mode = mode_of(&name)?;
     if mode != equivalence::OBSERVATIONAL && ends.len() > 3 { return None; }
     let mut paths: Vec<u8> = vec_new();
@@ -72,9 +216,7 @@ fn answer(p: &Image, line: &[u8]) -> Option<()> uses alloc,io {
         append_byte(&mut paths,10);
     }
     let found = equivalence::prove(&p,a,b,mode,&paths);
-    if found.ok { print_bytes(b"yes "); } else { print_bytes(b"no "); }
-    print_bytes(&found.text);
-    println();
+    show(&found);
     Some(())
 }
 

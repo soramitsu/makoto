@@ -11,8 +11,10 @@ case ${4-} in '' | /*) tests=${4-} ;; *) tests=$PWD/$4 ;; esac
 cd "$root"
 modules="toolchain/core/wire toolchain/core/declarations toolchain/core/execution toolchain/core/specs
     toolchain/image/image toolchain/image/core_ids toolchain/image/core_types"
+for m in work walk model same blocks state scalar control loops reservations fusion; do
+    modules="$modules toolchain/contract_model/cm_$m"; done
 for m in eq_bdd eq_word eq_value eq_frame eq_predicate eq_closure eq_relation eq_contract eq_path eq_loops eq_semantic \
-    eq_report equivalence; do modules="$modules toolchain/equivalence/$m"; done
+    eq_report eq_regions equivalence refinement; do modules="$modules toolchain/equivalence/$m"; done
 # The module paths have no spaces.
 # shellcheck disable=SC2086
 sh toolchain/build-tool.sh "$compiler" "$main" "$out" ${tests:+--tests "$tests"} --std "bytes decimal json sha256
