@@ -67,7 +67,9 @@ while read -r name at byte want; do
 done <"$here/fixtures/changes"
 test "$cases" = 70
 { cat resolver; printf x; } >reply
-if "$bin" check image 0 reply 2>errors; then exit 1; fi
+code=0
+"$bin" check image 0 reply 2>errors || code=$?
+test "$code" = 1
 test "$(cat errors)" = 'Sail shutdown'
 
 # Frames of a checker, then the zero frame and its report.
@@ -77,7 +79,9 @@ printf 'abc0\n\000\nhello7\n\000\000\000\000\000\000\000\000' | cmp - found
 test "$(cat report)" = '{"words":1}'
 broken() {
     rm -f report
-    if "$bin" relay report <frames >found 2>errors; then exit 1; fi
+    code=0
+    "$bin" relay report <frames >found 2>errors || code=$?
+    test "$code" = 1
     test "$(cat errors)" = "$1"
     test ! -e report
 }
@@ -116,7 +120,10 @@ cmp - found <<'EOF'
 }
 EOF
 printf '{"a":1,"counts":{"a":2}}' >report
-if "$bin" report report >found; then exit 1; fi
+code=0
+"$bin" report report >found || code=$?
+test "$code" = 1
+test ! -s found
 
 printf '["stops",3,4112,4]' >request
 "$bin" frames request >frames

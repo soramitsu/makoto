@@ -41,7 +41,11 @@ also name finished builds in `SEGMENT_TRIAL`, `VECTOR_CHECKS`,
 
 [The controls](controls.sh) belong to `vector_segmented.sh --controls`.
 Their inputs come from `opening`, `publication` and `probe`, which writes
-six small programs for the host.
+six small programs for the host. A control counts a refusal only if the
+checker itself refused. [segment_host.sh](../segment_host.sh) gives that case
+status 3. A failed copy, a missing or killed checker and a program past its
+time limit end the controls with an error. `SAIL_ADAPTER_SECONDS` sets the
+limit of the packet controls, 120 seconds by default.
 
 [The host](observe.c) is an adapter for the C API of Unicorn. It records
 states and byte masks and stops at an access outside the list. It decides

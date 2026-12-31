@@ -1,10 +1,32 @@
 # Sourced by vector_segmented.sh --controls. Every refusal is observed in
 # the program that a qualification runs, never in a copy of its rule.
 : >"$work/errors"
-# refused COMMAND... ; keep the reason, or an empty string after a success.
+# refused FUNCTION... ; keep the reason, or an empty string after a success.
+# Status 3 is the refusal of a check. A failed copy, a missing program and a
+# signal have another status and end the controls.
 refused() {
-    if "$@" >"$work/said" 2>"$work/reason"; then : >"$work/reason"; fi
+    refusal=0
+    "$@" >"$work/said" 2>"$work/reason" || refusal=$?
+    case $refusal in
+        0) : >"$work/reason" ;;
+        3) [ -s "$work/reason" ] || refuse 'a refusal has no reason' ;;
+        *) cat "$work/reason" >&2; refuse 'a control did not run' ;;
+    esac
     jq -Rsc 'sub("\\s+$"; "")' "$work/reason" >>"$work/errors"
+}
+# limited SECONDS PROGRAM... ; a program that does not end is killed. That
+# gives a status above 128, which no control accepts.
+limited() {
+    seconds=$1
+    shift
+    "$@" <&0 &
+    child=$!
+    (while [ "$seconds" -gt 0 ]; do sleep 1; seconds=$((seconds-1)); done; kill -9 "$child") >/dev/null 2>&1 &
+    watch=$!
+    ended=0
+    wait "$child" || ended=$?
+    { kill "$watch" && wait "$watch"; } 2>/dev/null || true
+    return "$ended"
 }
 # flip FILE POSITION ; change the lowest bit of a byte, or bits of MASK.
 flip() {
@@ -45,7 +67,7 @@ if [ "$continuous" = 1 ]; then
     { printf '\003\0\0\0\0\0\0\0\010\0\0\0\0\0\0\0'
         for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14; do printf '\001\0\0\0\0\0\0\0'; done; } >"$work/layout"
     printf xxxxxxxxxxx >"$work/memory"
-    refused "$SAIL_PACKETS" replay "$work/layout" "$work/memory" "$work/none" "$work/empty" 0
+    refused segment_ask "$SAIL_PACKETS" replay "$work/layout" "$work/memory" "$work/none" "$work/empty" 0
     mv "$work/errors" "$work/rows"
     answer basic
 
@@ -63,7 +85,8 @@ if [ "$continuous" = 1 ]; then
                 "\\0\(. / 64 | floor)\(. / 8 | floor % 8)\(. % 8)"' "$work/cases")" >"$work/packet"
             mkdir "$work/run$i"
             code=0
-            (cd "$work/run$i" && exec "$adapter") <"$work/packet" >"$work/out" 2>"$work/reason" || code=$?
+            (cd "$work/run$i" && limited "${SAIL_ADAPTER_SECONDS:-120}" "$adapter") <"$work/packet" >"$work/out" 2>"$work/reason" || code=$?
+            [ "$code" -lt 126 ] || { cat "$work/reason" >&2; refuse 'the Sail adapter did not run'; }
             left=false
             [ -z "$(ls -A "$work/run$i")" ] || left=true
             wrote=false
@@ -105,7 +128,7 @@ rm "$work/archive/archive/pc.bin"
 ln -s "$work/archive/archive/out" "$work/archive/archive/pc.bin"
 refused segment_read archive "$work/archive" "$work/linked"
 printf 'void write_mem(uint64_t address, uint64_t byte)\n{' >"$work/runtime"
-refused "$STEP_CONTROLS" segmented "$work/runtime"
+refused segment_ask "$STEP_CONTROLS" segmented "$work/runtime"
 refused execution true false false true
 refused execution false false false false
 
@@ -122,11 +145,11 @@ for change in '.registers.x31=0' '.registers.q31="wide"' '.registers.x18=false' 
     jq -c "$change" "$work/state" | sed 's/"wide"/340282366920938463463374607431768211456/
         s/"large"/18446744073709551616/' >"$work/changed"
     ! cmp -s "$work/state" "$work/changed" || refuse 'missing state change'
-    refused "$SEGMENT_FRAMES" snapshot "$work/changed"
+    refused segment_ask "$SEGMENT_FRAMES" snapshot "$work/changed"
 done
 echo '{"segments":[]}' >"$work/plan"
 jq -c '.[:1]' "$work/encoded" >"$work/changed"
-refused "$SEGMENT_FRAMES" render "$work/plan" "$work/changed"
+refused segment_ask "$SEGMENT_FRAMES" render "$work/plan" "$work/changed"
 
 # The return publishes a permutation of the last ledger and nothing earlier.
 i=0
@@ -138,8 +161,8 @@ while [ "$i" -lt 17 ]; do cat "$work/ledger"; i=$((i+1)); done >"$work/ledgers"
     cat "$work/published"; } >"$work/last"
 { head -c 4896 "$work/last"; cat "$work/ledger"; } >"$work/unordered"
 "$SEGMENT_TRIAL" post 32 "$work/states" "$work/last" "$work/ledgers" >"$work/said"
-refused "$SEGMENT_TRIAL" post 31 "$work/states" "$work/last" "$work/ledgers"
-refused "$SEGMENT_TRIAL" post 32 "$work/states" "$work/unordered" "$work/ledgers"
+refused segment_ask "$SEGMENT_TRIAL" post 31 "$work/states" "$work/last" "$work/ledgers"
+refused segment_ask "$SEGMENT_TRIAL" post 32 "$work/states" "$work/unordered" "$work/ledgers"
 
 # The emulator host counts small accesses and stops outside its objects.
 "${CC:-cc}" -std=c11 -D_POSIX_C_SOURCE=200809L -Wall -Wextra -Werror -O2 -I "$sdk/include" \

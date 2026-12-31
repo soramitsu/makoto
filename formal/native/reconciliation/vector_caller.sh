@@ -223,8 +223,11 @@ layout "$dir/accesses" 1088 >"$dir/extent"
 rejects() {
     label=$1 reason=$2
     shift 2
-    if "$@" >"$dir/said" 2>"$dir/why"; then fail "accepted $label edit"; fi
-    [ "$(cat "$dir/why")" = "$reason" ] || fail "unexpected $label rejection: $(cat "$dir/why")"
+    refusal=0
+    "$@" >"$dir/said" 2>"$dir/why" || refusal=$?
+    [ "$refusal" != 0 ] || fail "accepted $label edit"
+    # A missing program or a signal has another status or another text.
+    [ "$refusal" = 1 ] && [ "$(cat "$dir/why")" = "$reason" ] || fail "unexpected $label rejection: $(cat "$dir/why")"
     jq -cn --arg label "$label" --arg reason "$reason" '{($label): $reason}' >>"$dir/rejected"
 }
 if [ "$mutations" = 1 ]; then

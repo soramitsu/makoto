@@ -144,6 +144,50 @@ test "$(wc -c <long)" -eq 67886168
 cmp record last
 rm long
 
+# A refusal has status 3 in the scripts that ask these checkers. A missing or
+# killed checker, a failed copy and an endless program have another status,
+# and end the controls instead of counting as a detection.
+(
+    controls=$here/controls.sh
+    here=$here/..
+    work=$dir/refusals
+    mkdir "$work"
+    # shellcheck source=../segment_host.sh
+    . "$here/segment_host.sh"
+    refuse() { echo "$1" >&2; exit 1; }
+    eval "$(sed -n '/^refused() {/,/^}/p;/^limited() {/,/^}/p' "$controls")"
+    says() {
+        want=$1
+        shift
+        got=0
+        "$@" >"$work/told" 2>&1 || got=$?
+        test "$got" = "$want"
+    }
+    printf '#!/bin/sh\necho changed >&2\nexit 1\n' >"$work/denies"
+    printf '#!/bin/sh\nkill -9 $$\n' >"$work/killed"
+    printf '#!/bin/sh\nwhile :; do :; done\n' >"$work/endless"
+    chmod +x "$work/denies" "$work/killed" "$work/endless"
+    says 0 segment_ask true
+    says 3 segment_ask "$work/denies"
+    says 1 segment_ask "$work/killed"
+    says 1 segment_ask "$work/missing"
+    says 137 limited 1 "$work/endless"
+    mkdir "$work/archive" "$work/archive/0"
+    : >"$work/errors"
+    PATH_CONTROLS=$work/denies
+    refused segment_ask "$work/denies"
+    refused segment_read 0 "$work/archive" "$work/reply"
+    test "$(jq -sc . "$work/errors")" = '["changed","invalid segment 0 out"]'
+    for reader in missing killed; do
+        PATH_CONTROLS=$work/$reader
+        rm -r "$work/reply"
+        says 1 segment_read 0 "$work/archive" "$work/reply"
+        says 1 eval '(refused segment_ask "$PATH_CONTROLS")'
+        test "$(tail -n 1 "$work/told")" = 'a control did not run'
+    done
+    says 1 segment_read 0 "$work/archive" "$work/none/reply"
+    test "$(wc -l <"$work/errors")" -eq 2
+)
 if [ -n "${UNICORN_SDK:-}" ] && [ -n "${VECTOR_TRIALS:-}" ]; then
     "${CC:-cc}" -std=c11 -D_POSIX_C_SOURCE=200809L -Wall -Wextra -Werror -O2 \
         -I "$UNICORN_SDK/include" "$here/observe.c" "$UNICORN_SDK/lib/libunicorn.a" -lm -lpthread -o host

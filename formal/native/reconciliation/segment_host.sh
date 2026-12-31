@@ -3,8 +3,10 @@
 #   here   this folder
 #   work   a private folder
 #   sdk    the Unicorn folder with include and lib
-# Every function returns 1 after a refusal, so a caller may ask for the
-# reason. DIR is the folder of a proposed call and holds
+# A function returns 3 after a refusal of the evidence, with the reason on
+# standard error. A failed copy, a missing program or a signal is an error of
+# the run and gives another status, so a control cannot take it for a
+# refusal. DIR is the folder of a proposed call and holds
 #   images  the digests of both timed links
 #   plan    the predicted schedule
 #   trial   image, columns, prefixes, states and accesses of the emulator
@@ -30,7 +32,19 @@ segment_digest() {
     else shasum -a 256 "$1" | cut -c1-64
     fi
 }
-segment_refuse() { echo "$1" >&2; return 1; }
+segment_refuse() { echo "$1" >&2; return 3; }
+# segment_ask CHECKER ARGS... ; a checker refuses with status 1. Under set -e
+# the sh of macOS gives the same status when the program is missing.
+segment_ask() {
+    segment_status=0
+    "$@" || segment_status=$?
+    case $segment_status in
+        0) ;;
+        1) command -v "$1" >/dev/null 2>&1 || return 1
+           return 3 ;;
+        *) return 1 ;;
+    esac
+}
 
 # The readers of the replay itself.
 segment_tools() {
@@ -93,8 +107,13 @@ segment_request() {
 segment_read() {
     mkdir "$3" || return 1
     for file in out:4000000 pc.bin:8000000 memory.bin:4000000; do
-        "$PATH_CONTROLS" file "$2/$1/${file%:*}" "${file#*:}" >"$3/${file%:*}" 2>/dev/null ||
-            { segment_refuse "invalid segment $1 ${file%:*}"; return 1; }
+        segment_status=0
+        segment_ask "$PATH_CONTROLS" file "$2/$1/${file%:*}" "${file#*:}" >"$3/${file%:*}" 2>/dev/null || segment_status=$?
+        case $segment_status in
+            0) ;;
+            3) segment_refuse "invalid segment $1 ${file%:*}"; return ;;
+            *) echo 'the file reader failed' >&2; return 1 ;;
+        esac
     done
 }
 
@@ -106,25 +125,25 @@ segment_validate() {
     segment_request "$1" "$2" "$now/request" || return 1
     { "$SEGMENT_TRIAL" lengths "$1" "$(($(wc -c <"$2/trial/image")))" >"$now/initial" &&
         cat "$now/request.data" >>"$now/initial"; } || return 1
-    "$MEMORY_FOOTPRINT" response "$3/out" "$now/initial" >"$now/fields" || return 1
-    "$SEGMENT_TRIAL" actual "$1" "$states" "$now/fields" >"$now/actual" || return 1
+    segment_ask "$MEMORY_FOOTPRINT" response "$3/out" "$now/initial" >"$now/fields" || return
+    segment_ask "$SEGMENT_TRIAL" actual "$1" "$states" "$now/fields" >"$now/actual" || return
     "$SEGMENT_TRIAL" state "$1" "$states" >"$now/expected" || return 1
     "$SEGMENT_TRIAL" step "$1" "$2/plan" >"$now/step" || return 1
-    line=$(sed -n "$(($1+1))p" "$2/parts")
+    line=$(sed -n "$(($1+1))p" "$2/parts") || return 1
     segment_slice "$2/pcs" "${line% *}" "${line#* }" >"$now/predicted" || return 1
-    "$SEGMENT_REPLAY" boundary "$1" "$now/step" "$now/actual" "$now/expected" "$3/pc.bin" "$now/predicted" \
-        >"$now/said" || return 1
-    "$SEGMENT_TRIAL" post "$1" "$states" "$now/actual" "$2/trial/prefixes" >"$now/said" || return 1
+    segment_ask "$SEGMENT_REPLAY" boundary "$1" "$now/step" "$now/actual" "$now/expected" "$3/pc.bin" "$now/predicted" \
+        >"$now/said" || return
+    segment_ask "$SEGMENT_TRIAL" post "$1" "$states" "$now/actual" "$2/trial/prefixes" >"$now/said" || return
     if [ $(($1%2)) = 0 ] && [ "$1" -lt 32 ]; then
         # The state equals the proposed one. Its registers and descriptors
         # still have to be those of a batch entry.
-        "$SEGMENT_TRIAL" entry "$1" "$states" "$2/trial/prefixes" >"$now/entry" || return 1
-        "$RETAIL_LINK" incoming "$now/entry" >"$now/said" || return 1
+        segment_ask "$SEGMENT_TRIAL" entry "$1" "$states" "$2/trial/prefixes" >"$now/entry" || return
+        segment_ask "$RETAIL_LINK" incoming "$now/entry" >"$now/said" || return
     fi
     "$SEGMENT_TRIAL" accesses "$1" "$2/trial/accesses" >"$now/observed" || return 1
     head -c 1000000 "$2/trial/columns" >"$now/kinds" || return 1
-    "$MEMORY_FOOTPRINT" contract "$now/observed" "$now/kinds" >"$now/said" || return 1
-    "$MEMORY_FOOTPRINT" compare "$now/observed" "$2/trial/image" "$3/pc.bin" "$3/memory.bin" >"$now/memory" || return 1
+    segment_ask "$MEMORY_FOOTPRINT" contract "$now/observed" "$now/kinds" >"$now/said" || return
+    segment_ask "$MEMORY_FOOTPRINT" compare "$now/observed" "$2/trial/image" "$3/pc.bin" "$3/memory.bin" >"$now/memory" || return
     "$SEGMENT_TRIAL" record "$1" "$states" "$now/actual" "$now/step" "$now/request" "$3/out" "$now/memory" >"$4"
 }
 
@@ -136,27 +155,29 @@ segment_verify() {
     : >"$work/reached"
     i=0
     while [ "$i" -lt 33 ]; do
-        segment_read "$i" "$2" "$work/replies/$i" || return 1
-        segment_validate "$i" "$1" "$work/replies/$i" "$work/record" || return 1
+        segment_read "$i" "$2" "$work/replies/$i" || return
+        segment_validate "$i" "$1" "$work/replies/$i" "$work/record" || return
         cat "$work/record" >>"$work/records" || return 1
         cat "$work/replies/$i/pc.bin" >>"$work/reached" || return 1
-        rm -r "$work/replies/$i"
+        rm -r "$work/replies/$i" || return 1
         i=$((i+1))
     done
     "$SEGMENT_TRIAL" document "$1/plan" "$1/images" "$1/trial/prefixes" "$1/trial/states" "$work/records" \
         >"$work/observed" || return 1
-    "$SEGMENT_REPLAY" join "$work/observed" "$work/reached" >"$3"
+    segment_ask "$SEGMENT_REPLAY" join "$work/observed" "$work/reached" >"$3"
 }
 
 # segment_boot DIR OUT ; the layout and the memory of the uninterrupted run.
 segment_boot() {
     "$SEGMENT_TRIAL" boot "$(($(wc -c <"$1/trial/image")))" >"$2.layout" || return 1
-    "$SEGMENT_TRIAL" setup "$1/trial/image" | tail -c "$(($(wc -c <"$1/trial/image")+200))" >"$2.memory" || return 1
+    "$SEGMENT_TRIAL" setup "$1/trial/image" >"$2.setup" || return 1
+    tail -c "$(($(wc -c <"$1/trial/image")+200))" "$2.setup" >"$2.memory" || return 1
+    rm "$2.setup" || return 1
     cat "$1/trial/columns" >>"$2.memory" || return 1
     "$SAIL_PACKETS" boot-data "$2.layout" "$2.memory" >"$2.pair" || return 1
     # The command and the expected opening have different headers and
     # share everything after them.
-    [ "$(wc -c <"$2.pair")" -ge 6016 ] || { segment_refuse 'wrong boot image'; return 1; }
+    [ "$(wc -c <"$2.pair")" -ge 6016 ] || { segment_refuse 'wrong boot image'; return; }
     { segment_slice "$2.pair" 0 1024 && segment_slice "$2.pair" 1824 "$(($(wc -c <"$2.pair")-1824))"; } >"$2" || return 1
     rm "$2.pair"
 }
@@ -164,9 +185,9 @@ segment_boot() {
 # segment_continuous DIR ARCHIVE EDIT OUT ; check one uninterrupted run.
 # EDIT 1 to 6 changes one byte of the recording that is read.
 segment_continuous() {
-    [ -s "$work/boot.layout" ] || segment_boot "$1" "$work/boot" || return 1
+    [ -s "$work/boot" ] || segment_boot "$1" "$work/boot" || return
     "$SEGMENT_FILES" stops "$1/plan" >"$work/stops" || return 1
-    "$SAIL_PACKETS" replay "$work/boot.layout" "$work/boot.memory" "$work/stops" "$2" "$3" >"$work/metadata" || return 1
-    segment_verify "$1" "$2" "$work/joined" || return 1
-    "$SAIL_PACKETS" attach "$work/joined" "$work/metadata" >"$4"
+    segment_ask "$SAIL_PACKETS" replay "$work/boot.layout" "$work/boot.memory" "$work/stops" "$2" "$3" >"$work/metadata" || return
+    segment_verify "$1" "$2" "$work/joined" || return
+    segment_ask "$SAIL_PACKETS" attach "$work/joined" "$work/metadata" >"$4"
 }

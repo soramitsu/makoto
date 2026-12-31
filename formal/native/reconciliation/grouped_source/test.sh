@@ -43,7 +43,9 @@ before=$(digest emitted) after=$(digest grouped)
 refuse() {
     reason=$1
     shift
-    if "$bin" "$@" >out 2>why; then exit 1; fi
+    code=0
+    "$bin" "$@" >out 2>why || code=$?
+    test "$code" = 1
     test ! -s out
     test "$(cat why)" = "$reason"
 }

@@ -98,9 +98,14 @@ test "$("$bin" bits outputs)" = '[true,82794220]'
 test "$(sed -n 3p graphs)" = null
 
 head -c 7811 code >short
-if "$bin" names short >found 2>errors; then exit 1; fi
+code=0
+"$bin" names short >found 2>errors || code=$?
+test "$code" = 1
+test ! -s found
 { head -c 8 code; printf '\377\377\377\377'; tail -c +13 code; } >changed
-if "$bin" names changed >found 2>errors; then exit 1; fi
+code=0
+"$bin" names changed >found 2>errors || code=$?
+test "$code" = 1
 test "$(cat errors)" = 'incomplete decode'
 echo "Matched 1,949 costs, 62 formulas and $i changed words."
 

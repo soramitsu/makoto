@@ -44,8 +44,9 @@ fi
 if [ "$retail$controls" != 00 ]; then [ -n "$sdk" ] || invalid; fi
 here=$(CDPATH='' cd -- "$(dirname "$0")" && pwd)
 dir=$(mktemp -d)
-sail='' checker=''
+sail='' checker='' watch=''
 cleanup() {
+    if [ -n "$watch" ]; then { kill "$watch" && wait "$watch"; } 2>/dev/null || true; fi
     if [ -n "$sail" ]; then kill "$sail" 2>/dev/null || true; fi
     if [ -n "$checker" ]; then kill "$checker" 2>/dev/null || true; fi
     rm -rf "$dir"
@@ -107,7 +108,10 @@ control() {
         snapshot)
             printf wrong >"$dir/wrong"
             mkdir "$dir/unpacked"
-            if "$source" snapshot "$dir/wrong" "$dir/unpacked" 2>/dev/null; then fail 'accepted wrong snapshot'; fi
+            code=0
+            "$source" snapshot "$dir/wrong" "$dir/unpacked" 2>"$dir/reason" || code=$?
+            [ "$code" != 0 ] || fail 'accepted wrong snapshot'
+            [ "$code" = 1 ] && [ "$(cat "$dir/reason")" = 'different decoder snapshot' ] || { cat "$dir/reason" >&2; fail 'the snapshot reader failed'; }
             if [ -e "$dir/unpacked/armv9.c" ] || [ -e "$dir/unpacked/armv9.c.gz" ]; then there=true; else there=false; fi
             printf '["wrong Arm emulator snapshot",%s]' "$there" ;;
         upper)
@@ -118,14 +122,14 @@ control() {
             "$effects" effects 2 "$dir/states" "$@" >"$dir/effects"
             "$steps" probe "$dir/program" "$dir/effects" >"$dir/bank"
             low=false
-            if [ -z "$(dd if="$dir/bank" bs=1 skip=$((at+8)) count=8 2>/dev/null | tr -d '\000')" ]; then low=true; fi
+            if [ "$(od -An -v -tx1 -j"$((at+8))" -N8 "$dir/bank" | tr -d ' \n')" = 0000000000000000 ]; then low=true; fi
             at=$((at+bit/8))
             old=$(dd if="$dir/bank" bs=1 skip="$at" count=1 2>/dev/null | od -An -tu1)
             patch "$dir/bank" "$at" "\\$(printf %03o $((old | 1<<bit%8)))"
             { printf 'LIAS\0\0\0\0\001\0\0\0\0\0\0\0'; cat "$dir/bank"; } >"$dir/reply"
-            if "$steps" steps "$dir/program" "$dir/effects" <"$dir/reply" >"$dir/said" 2>"$dir/reason"; then
-                fail 'accepted changed vector register'
-            fi
+            code=0
+            "$steps" steps "$dir/program" "$dir/effects" <"$dir/reply" >"$dir/said" 2>"$dir/reason" || code=$?
+            [ "$code" = 1 ] || fail 'accepted changed vector register'
             printf '[%s,%s]' "$low" "$(jq -Rc . "$dir/reason")" ;;
         cases) "$VECTOR_TRIALS" labels | jq -cSj . ;;
         stops)
@@ -191,12 +195,19 @@ replay() {
     [ ! -s "$dir/heard" ] || fail 'failed Sail replay'
     checker=''
     if [ "$code" != 0 ]; then cat "$dir/lost" >&2; exit 1; fi
-    # All replies are read. The emulator must end without another byte.
+    # All replies are read. The emulator must end without another byte, and
+    # within 90 seconds.
+    (left=${SAIL_SHUTDOWN_SECONDS:-90}
+        while [ "$left" -gt 0 ]; do sleep 1; left=$((left-1)); done
+        kill -9 "$sail") >/dev/null 2>&1 4<&- &
+    watch=$!
     rest=$(head -c 1 <&4 | wc -c)
     exec 4<&-
     [ "$rest" -eq 0 ] || fail 'Sail shutdown'
     wait "$sail" || fail 'Sail shutdown'
     sail=''
+    { kill "$watch" && wait "$watch"; } 2>/dev/null || true
+    watch=''
 }
 # individual REPORT TABLE... ; every word alone, from inputs of its own.
 individual() {

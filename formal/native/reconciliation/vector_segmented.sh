@@ -80,7 +80,8 @@ if [ "$mode-$continuous-${archive:+archive}" != controls-1- ]; then [ -n "$sdk" 
 work=$(mktemp -d)
 work=$(CDPATH='' cd -- "$work" && pwd)
 finished=
-trap 'status=$?; rm -rf "$work"; [ "$status" = 0 ] || exit "$status"; [ "$finished" = yes ] || exit 1' EXIT
+# Status 3 separates a refusal from an error of the run inside this script.
+trap 'status=$?; rm -rf "$work"; [ "$status" != 3 ] || status=1; [ "$status" = 0 ] || exit "$status"; [ "$finished" = yes ] || exit 1' EXIT
 trap 'exit 1' HUP INT TERM
 # shellcheck source=segment_host.sh
 . "$here/segment_host.sh"
@@ -94,21 +95,23 @@ fi
 # checkpoints PLAN STATES OUT ; write the Lean module of the 34 states.
 checkpoints() {
     "$SEGMENT_TRIAL" states "$2" >"$work/encoded" || return 1
-    "$SEGMENT_FRAMES" render "$1" "$work/encoded" >"$3" || return 1
-    [ "$(segment_digest "$3")" = 9fc2ce78931ad7923ccb0547744fbd9a32c2e8fb7193d19116cae1b7be875b18 ] ||
+    segment_ask "$SEGMENT_FRAMES" render "$1" "$work/encoded" >"$3" || return
+    sum=$(segment_digest "$3")
+    [ "${#sum}" = 64 ] || return 1
+    [ "$sum" = 9fc2ce78931ad7923ccb0547744fbd9a32c2e8fb7193d19116cae1b7be875b18 ] ||
         segment_refuse 'different retail projection'
 }
 # ledgers SOURCE PLAN ; compare the prefix sums of the Lean source.
 ledgers() {
     "$files" member prefixes "$2" >"$work/prefixes" || return 1
-    "$SEGMENT_FRAMES" records "$1" "$work/prefixes" >"$work/answer" || return 1
+    segment_ask "$SEGMENT_FRAMES" records "$1" "$work/prefixes" >"$work/answer" || return
     [ "$(cat "$work/answer")" = ok ] || segment_refuse 'different retail prefix sums'
 }
 execution() {
     if [ "$continuous" = 1 ]; then printf '[%s,%s,%s,%s,%s]' "$@" >"$work/flags" || return 1
-        "$SAIL_PACKETS" execution "$work/flags"
+        segment_ask "$SAIL_PACKETS" execution "$work/flags"
     else printf '[%s,%s,%s,%s]' "$@" >"$work/flags" || return 1
-        "$SEGMENT_REPLAY" execution "$work/flags"
+        segment_ask "$SEGMENT_REPLAY" execution "$work/flags"
     fi
 }
 given() { if [ -n "$1" ]; then echo true; else echo false; fi; }

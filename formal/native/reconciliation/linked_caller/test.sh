@@ -87,7 +87,9 @@ while read -r row; do
             printf "$(printf '\\%03o' $((byte%2 == 0 ? byte+1 : byte-1)))" |
                 dd of=moved bs=1 seek="$at" conv=notrunc 2>/dev/null ;;
     esac
-    if "$bin" constants moved index >out 2>why; then exit 1; fi
+    code=0
+    "$bin" constants moved index >out 2>why || code=$?
+    test "$code" = 1
     test ! -s out
     test "$(cat why)" = "$(printf '%s\n' "$row" | jq -r '.[1]')"
 done <changes
