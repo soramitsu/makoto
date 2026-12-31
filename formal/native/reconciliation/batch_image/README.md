@@ -3,10 +3,10 @@
 [batch_image.sh](../batch_image.sh) answers every question that the proof
 hosts ask about a linked `record_batch`. It runs the native
 [image](../../image/src/main.mkt), [closure](../timed_closure/README.md) and
-[adapter](../batch_adapter/README.md) readers on one private copy of the
+[adapter](../batch_adapter/src/main.mkt) readers on one private copy of the
 image. It never runs the image.
 
-Use it in place of the functions of `arm.py`.
+It replaces the functions of the retired `arm.py`.
 
 | `arm.py` | Command |
 | --- | --- |

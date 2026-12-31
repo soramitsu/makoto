@@ -1,6 +1,6 @@
 # Trees of instruction bodies
 
-This command prints the syntax trees that `decode_syntax.py` gave its Python
+This command prints the syntax trees that the retired `decode_syntax.py` gave its Python
 callers. The grammar is in [`std::sail_syntax`](../../../../std/sail_syntax.spec.mkt),
 and a native checker should call that module. Neither reads the input as code.
 

@@ -1326,7 +1326,7 @@ object.
 
 On 14 December 2026 Lean 4.30.0 and leanchecker accepted 39 freshly
 built modules. Each proof starts only after both checks have passed for
-every import. The [offline archive reader](room.sh) compares
+every import. The [offline archive reader](room_archive.sh) compares
 the recorded proof inventory, regenerated Lean inputs and dependencies,
 rebuilds, boundary checks, Linux transcripts and paired measurements.
 It requires the retained archive. Use the commands below for a new build.
@@ -1384,7 +1384,7 @@ The fifth release is an opt-in change to the two maintenance paths. The
 [release check](goal_transitions/README.md) regenerates all four source files from
 the frozen original, validates the source and evidence inventories, then
 performs a native replay and locked build with an isolated cache. The
-[comparison](grouped.sh) can also be run offline on the retained
+[comparison](grouped_archive.sh) can also be run offline on the retained
 data. It does not execute any archived code.
 
 ### From Core to the accepted prefix

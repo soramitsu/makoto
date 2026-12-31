@@ -8,7 +8,7 @@ set -eu
 here=$(CDPATH='' cd -- "$(dirname "$0")" && pwd -P)
 # The issued manifest and the table with the digests of both reader sets.
 manifest=ba8dd0cd3b4af262335a43e43a45af84afd43dd1cc3c78ddafdd8178bde42544
-table=467c0ee485f5eba69091a1ab43c963b24b40cb1e2afdc46cfd18ccabf27315fc
+table=b7409476b2736b2d1eaafaee2c03c958c08b2a4278838d05dd35a3f4bde1b891
 usage() {
     echo 'usage: security_replay.sh --source DIR --model FILE --library DIR --observations FILE'
     echo '       --lean-bin DIR --out NEW_DIR [--gmp DIR] [--compiler FILE]'

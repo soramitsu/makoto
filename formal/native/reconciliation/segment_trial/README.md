@@ -4,8 +4,7 @@ The Sail replay splits the retail call into 33 segments: 17 pieces of the
 caller and the 16 batches between them. This package proposes the state at
 each boundary from one Unicorn run and prepares the replay of every
 segment. [vector_segmented.sh](../vector_segmented.sh) runs the replay. The
-package makes the same observations as `vector_segments.py`, which other
-Python drivers still import.
+package makes the same observations as the retired `vector_segments.py`.
 
 The states are untrusted. A segment counts only after the Sail model
 reaches the same registers and bytes, which `segment_replay` compares.

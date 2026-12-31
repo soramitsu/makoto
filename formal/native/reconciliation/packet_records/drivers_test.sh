@@ -140,7 +140,6 @@ echo other >"$model/repo/src/x3"
 refuse 1 'invalid Sail archive or source binding' $semantics --stage retry "$packet"
 back "$model/repo/src/x3"
 tool=$native/terminal_boot.sh
-[ -f "$tool" ] || tool=$native/terminal_boot.py
 hold "$tool"
 printf '#!/bin/sh\necho started\necho broken >&2\nexit 3\n' >"$tool"
 refuse 1 broken $semantics --stage retry "$packet"

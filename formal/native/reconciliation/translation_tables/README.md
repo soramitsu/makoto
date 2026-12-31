@@ -3,10 +3,8 @@
 This package reads the Arm translation wrapper, the TLB context builders and
 the security decisions, once in Sail and once in generated C. It runs each
 body on every input of a small model and writes the results as tables for
-three Lean modules. It is the native form of `translation_flow.py`,
-`translation_context.py` and `security_paths.py`. The first two stay until
-`regenerated_projection.py` and `regenerated_tokens.py` stop importing them,
-the third until `security_replay.py` is gone.
+three Lean modules. It is the native form of the retired
+`translation_flow.py`, `translation_context.py` and `security_paths.py`.
 
 | Part | Bodies | Module |
 | --- | --- | --- |

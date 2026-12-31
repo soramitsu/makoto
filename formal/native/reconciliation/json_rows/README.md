@@ -29,4 +29,4 @@ declares the layouts and external state named in a plan. `python` and
 Run `sh formal/native/reconciliation/json_rows/test.sh` with `KAMOTSU`
 pointing to a compiler built from this checkout, or pass a built executable.
 The expected results were recorded from the expressions of
-[`operand_proofs.py`](../operand_proofs.py) on the inputs in `cases`.
+the retired `operand_proofs.py` on the inputs in `cases`.

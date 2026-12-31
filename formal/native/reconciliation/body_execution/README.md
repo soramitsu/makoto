@@ -2,8 +2,8 @@
 
 This package runs a Sail instruction body and its generated C function on
 the same decoded arguments, with symbolic registers and memory, and compares
-every branch and call. It gives the observations of `execute_bodies.py`,
-`memory_single.py` and `memory_sources.py` and collects the shared solver
+every branch and call. It gives the observations of the retired
+`execute_bodies.py`, `memory_single.py` and `memory_sources.py` and collects the shared solver
 nodes for the [effect reader](../effect_terms/src/main.mkt).
 
 ```sh

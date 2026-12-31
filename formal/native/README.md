@@ -347,7 +347,7 @@ formal/native/core_tables/test.sh
 formal/native/binding_controls/test.sh
 formal/native/copy_loop/test.sh
 formal/native/core_controls/test.sh
-python3 -B formal/native/core_binding.py --controls
+formal/native/binding_controls/run.sh
 formal/native/frame_obligations/test.sh
 formal/native/inventory/test.sh
 formal/native/image_controls/test.sh

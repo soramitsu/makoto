@@ -16,7 +16,7 @@ that ends with 0 and prints nothing must stop the script without a
 report. Run it after a change to one of them. It takes a few minutes.
 
 The shell programs here answer the requests again with the native readers
-and the Z3 command line. They replace `isa_crosscheck.py`,
+and the Z3 command line. They replaced `isa_crosscheck.py`,
 `isa_crosscheck_paths.py`, `isa_sleigh.py` and the commands of
 `isa_runtime.py`. [`tools.sh`](tools.sh) builds the readers with
 `MAKOTO_DRIVER` and `KAMOTSU`. [`engine.sh`](../pcode_effects/engine.sh)
@@ -37,7 +37,7 @@ sh "$d/isa_checks/handler.sh" "$Z3" "$work/tools"
 The other programs read the linked image and print one JSON report. They
 refuse an image, a region or a Sail file with another digest.
 
-| Program | Python command | Check |
+| Program | Retired command | Check |
 | --- | --- | --- |
 | [`steps.sh`](steps.sh) | `isa_crosscheck.py --image` | 16 emulated states for each word and the [symbolic comparison](../symbolic_steps) |
 | [`access.sh`](access.sh) | `isa_crosscheck.py --safety` | memory accesses, calls and address spans |

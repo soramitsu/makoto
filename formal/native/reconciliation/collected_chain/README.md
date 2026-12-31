@@ -31,8 +31,8 @@ sh formal/native/reconciliation/qualify_collected.sh --controls
 The test needs `MAKOTO_DRIVER` or a finished build, and jq. The controls also
 build `grouped_reports` and `study_reports` with `KAMOTSU`. All clocks,
 digests and reports in the fixtures are synthetic. The expected documents,
-gate decisions and refusals came from the functions of
-`qualify_collected.py`, `order_gate.py` and `blocked.py`. The measured links
+gate decisions and refusals came from the functions of the retired
+`qualify_collected.py` and of `order_gate.py` and `blocked.py`. The measured links
 are outside version control, so that run replaced the following parts:
 
 * the pinned digests of the four studies and of the prefix file

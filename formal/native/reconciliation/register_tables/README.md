@@ -3,8 +3,7 @@
 This package takes the readers of the Arm translation registers out of the
 Sail source and out of the generated C, reads both as programs, and writes
 the Lean module `RegisterTables`. It is the native form of
-`translation_registers.py`, which stays until `regenerated_projection.py`
-stops importing it. The same extraction serves the
+the retired `translation_registers.py`. The same extraction serves the
 [security decisions](../ARM-SECURITY.md). Their control flow is read by
 [translation_tables](../translation_tables/README.md).
 

@@ -12,7 +12,7 @@ model declarations and reset ABI are shared with the scalar tests.
 
 - `driver TEMPLATE ABI MODEL` checks 29 register declarations, six Boolean
   prototypes and the configuration setter as complete lines of MODEL.
-  The [reset reader](../thumb_reset.py) supplies the other declarations
+  The [reset reader](../step_control) supplies the other declarations
   and layouts from the same model. The reader fills each template hole
   once and lists registers 0 through 30 in order. The [memory
   driver](driver.c.in) observes all steps and tag sentinels. The
