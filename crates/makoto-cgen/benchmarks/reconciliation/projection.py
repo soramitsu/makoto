@@ -21,14 +21,14 @@ import mixes
 import projection_stats as stats
 
 AUDIT = HERE.parents[3] / "formal/native/reconciliation"
-INPUTS = "reconciliation/projection_inputs"
+INPUTS = "projection_inputs"
 OBSERVATION = "b3ded634681ce67d3aae28efd165e9c9cacaad2fbd6cd753f6251979ac4da49a"
 WIDTH = 65535
 CHECK = b"212428800 [27, 56, 72, 80, 6, 15, 0, 6]\n"
 COUNTS = [27, 56, 72, 80, 6, 15, 0, 6]
 RESULTS = {"elapsed.csv", "cpu.csv", "observation.json", "timings.json"}
 require = mixes.require
-CAPTURE = "reconciliation/capture_rows"
+CAPTURE = "capture_rows"
 ROWS = 1_000_000
 SEED = 0x0123456789ABCDEF
 
@@ -43,7 +43,7 @@ def encode(data):
 
 @lru_cache(maxsize=1)
 def toolchain():
-    return json.loads(mixes.arm.run_checker(CAPTURE, ["metadata"], []))
+    return json.loads(mixes.native(CAPTURE, "metadata"))
 
 
 def sources(run):
@@ -51,19 +51,18 @@ def sources(run):
         base, dest = Path(tmp) / "snapshot", Path(tmp) / "comparison"
         base.mkdir()
         dest.mkdir()
-        mixes.arm.run_checker(CAPTURE, ["snapshot", run, base], [])
-        hashes = json.loads(mixes.arm.run_checker(
-            INPUTS, ["sources", "boundary", base, HERE, AUDIT, dest], []))
+        mixes.native(CAPTURE, "snapshot", run, base)
+        hashes = json.loads(mixes.native(INPUTS, "sources", "boundary", base, HERE, AUDIT, dest))
         return {name: (dest / name).read_bytes() for name in hashes}
 
 
 def compile_in(work, files):
     pins = toolchain()
-    mixes.arm.run_checker(CAPTURE, ["compiler"], [subprocess.check_output(["rustc", "-vV"])])
+    mixes.native(CAPTURE, "compiler", "-", data=subprocess.check_output(["rustc", "-vV"]))
     for name, data in files.items():
         (work / name).write_bytes(data)
     subprocess.run(["clang", *pins["cc_flags"], "-c", "kernel.c", "-o", "kernel.o"], cwd=work, check=True)
-    mixes.arm.run_checker(CAPTURE, ["input", "kernel.o"], [(work / "kernel.o").read_bytes()])
+    mixes.native(CAPTURE, "input", "kernel.o", "-", data=(work / "kernel.o").read_bytes())
     subprocess.run(["rustc", *pins["flags"], "-D", "warnings", "projection_run.rs", "-o", "project"],
                    cwd=work, check=True)
     return work / "project"
@@ -71,9 +70,9 @@ def compile_in(work, files):
 
 def columns(stream=None):
     if stream is None:
-        data = mixes.arm.run_checker(CAPTURE, ["chunks"], [])
+        data = mixes.native(CAPTURE, "chunks")
     else:
-        data = mixes.arm.run_checker(CAPTURE, ["check-chunks"], [stream.read(50_001_153)])
+        data = mixes.native(CAPTURE, "check-chunks", "-", data=stream.read(50_001_153))
     record = json.loads(data)
     require(record["sums"] == list(stats.SUMS), "different seven totals")
     return record
@@ -121,7 +120,7 @@ def replay(run, out, pairs, independent=False):
 
 
 def reserve_controls(work):
-    mixes.arm.run_checker(INPUTS, ["reserve", work, AUDIT / "projection_inputs"], [])
+    mixes.native(INPUTS, "reserve", work, AUDIT / "projection_inputs")
     subprocess.run(["rustc","--edition=2021","-C","link-arg=kernel.o","failure.rs","-o","failures"],
                    cwd=work,check=True)
     subprocess.run([work/"failures"], check=True)

@@ -66,11 +66,9 @@ def image(folder):
     expected = {**inputs(name), "kernel.o": OBJECT}
     require(room_chain.files(folder, expected) == expected, "changed benchmark inputs")
     exe = folder / "measure"
-    linked = mixes.arm.Image(exe)
-    start = linked.text.offset
-    require(sha256(linked.data[start:start + linked.text.size]).hexdigest() == TEXT[name],
+    require(sha256(mixes.batch("text", exe)).hexdigest() == TEXT[name],
             "different linked instructions")
-    require(sha256(mixes.arm.linked(exe)).hexdigest() == BODY, "different batch instructions")
+    require(sha256(mixes.linked(exe)).hexdigest() == BODY, "different batch instructions")
     if name in RUST:
         require(grouped_runs.rust_body(exe) == RUST[name], "changed Rust loop")
     if name == "chain":

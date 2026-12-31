@@ -84,6 +84,25 @@ bash "$host" body "$tmp/original" "$suffix" | od -An -v -tx1 | tr -d ' \n' |
 [[ $(bash "$host" entry "$tmp/original" "$name") == 12080 ]]
 [[ $(bash "$host" calls "$tmp/original" | jq -c 'length,.[0]' | tr '\n' ' ') == '16 [19,0,65535] ' ]]
 
+# Several functions come from one copy of the image, in the given order.
+batch=_makoto_23niue_fee_reconciliation_14reconciliation_record_batch
+bash "$host" code "$tmp/original" "$suffix" "$batch" "$name" >"$tmp/out" 2>"$tmp/reason" &&
+    { echo 'accepted two names for one entry' >&2; exit 1; }
+[[ ! -s $tmp/out && $(cat "$tmp/reason") == 'ambiguous or patched function entry' ]]
+bash "$host" code "$tmp/original" "$suffix" "$batch" >"$tmp/code"
+for i in 0 1; do
+    symbol=$suffix
+    if [[ $i == 1 ]]; then symbol=$batch; fi
+    [[ $(jq ".[$i][0]" "$tmp/code") == "$(bash "$host" entry "$tmp/original" "$symbol")" ]]
+    bash "$host" body "$tmp/original" "$symbol" | od -An -v -tx1 | tr -d ' \n' >"$tmp/hex"
+    [[ -s $tmp/hex && $(jq -r ".[$i][1]" "$tmp/code") == "$(cat "$tmp/hex")" ]]
+done
+[[ $(jq length "$tmp/code") == 2 ]]
+# The instruction section starts at file offset 624, as otool -l shows.
+bash "$host" text "$tmp/original" >"$tmp/text"
+[[ $(wc -c <"$tmp/text") -eq 56772 ]]
+tail -c +625 "$tmp/original" | head -c 56772 | cmp - "$tmp/text"
+
 refuse() {
     local reason=$1 status=0
     shift
@@ -94,10 +113,13 @@ refuse() {
 refuse 'ambiguous or absent timing symbol record_batch' entry "$tmp/original" '*record_batch'
 refuse 'ambiguous or absent timing symbol filler' entry "$tmp/original" '*filler'
 refuse 'missing or ambiguous symbol _filler' entry "$tmp/original" _filler
+refuse 'missing or ambiguous symbol _filler' code "$tmp/original" "$batch" _filler
+printf 'not an image' >"$tmp/text"
+refuse 'invalid or unsupported Mach-O image, export or Core entry table' text "$tmp/text"
 bash "$host" body "$tmp/original" >"$tmp/body"
 printf '\0' >>"$tmp/body"
 refuse 'different grouped fallback' grouped-frame "$tmp/original" "$tmp/body"
-for bad in "" "body" "other $tmp/original" "relink $tmp/original" "frame $tmp/original extra"; do
+for bad in "" "body" "other $tmp/original" "relink $tmp/original" "code $tmp/original" "frame $tmp/original extra" "text $tmp/original extra" "body $tmp/original one two"; do
     status=0
     # Split the arguments of each malformed command.
     # shellcheck disable=SC2086
@@ -111,9 +133,10 @@ done
     dir=$tmp
     for name in MACHO_IMAGE TIMED_CLOSURE BATCH_ADAPTER; do quiet "$name" "${!name}"; done
     export MACHO_IMAGE=$dir/quiet/MACHO_IMAGE TIMED_CLOSURE=$dir/quiet/TIMED_CLOSURE BATCH_ADAPTER=$dir/quiet/BATCH_ADAPTER
-    for mode in entry frame adapter adapter-controls calls lift lift-controls; do silent bash . "$host" "$mode" "$tmp/original"; done
+    for mode in entry text frame adapter adapter-controls calls lift lift-controls; do silent bash . "$host" "$mode" "$tmp/original"; done
     silent bash . "$host" relink "$tmp/original" "$tmp/original"
-    [[ $(silenced) == 48 ]]
+    silent bash . "$host" code "$tmp/original" "$batch" "$suffix"
+    [[ $(silenced) == 53 ]]
 )
 # A grouped batch has no frame of its own. The two extractions of its body
 # must agree, even if the reader returns other bytes for the text.

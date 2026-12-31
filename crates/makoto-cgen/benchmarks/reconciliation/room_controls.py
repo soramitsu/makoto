@@ -41,7 +41,7 @@ def run(base, fixture, out, *, reference=mixes.HEADROOM):
     # every status, accepted length and complete tuple without any timings.
     _, command = mixes.compile_commands(True)
     subprocess.run(command, cwd=out, check=True)
-    mixes.require(mixes.arm.linked(out / "measure") == body, "changed linked batch instructions")
+    mixes.require(mixes.linked(out / "measure") == body, "changed linked batch instructions")
     result = subprocess.check_output(["./measure"], cwd=out, text=True)
     mixes.require(result == EXPECTED, "changed headroom case counts")
     print(result, end="")

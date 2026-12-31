@@ -135,7 +135,7 @@ def run(base, fixture, out):
     for command in commands:
         subprocess.run(command, cwd=out, check=True)
     require(digest(out / "kernel.o") == fixture.obj, "different C object")
-    require(mixes.arm.linked(out / "measure") == body, "changed linked batch")
+    require(mixes.linked(out / "measure") == body, "changed linked batch")
     image = digest(out / "measure")
     with (out / "snapshots.csv").open("xb") as log:
         subprocess.run(["./measure"], cwd=out, check=True, stdout=log)
@@ -167,7 +167,7 @@ def replay(base, fixture, out):
     require((out / "manifest.json").read_text() == json.dumps(index, indent=2) + "\n",
             "holdout manifest differs")
     require(index["files"]["kernel.o"] == fixture.obj, "different C object")
-    require(mixes.arm.linked(out / "measure") == body, "changed linked batch")
+    require(mixes.linked(out / "measure") == body, "changed linked batch")
     require(index["files"]["snapshots.csv"] == SNAPSHOTS, "changed holdout snapshots")
     with (out / "snapshots.csv").open(newline="") as f:
         snapshots = list(csv.DictReader(f))

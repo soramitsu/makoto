@@ -67,12 +67,10 @@ def image(folder, build=ORIGINAL):
     expected = inputs(name, build)
     require(room_chain.files(folder, expected) == expected, "changed comparison inputs")
     exe = folder / "measure"
-    linked = mixes.arm.Image(exe)
-    start = linked.text.offset
-    require(sha256(linked.data[start:start + linked.text.size]).hexdigest() == build.text[name],
+    require(sha256(mixes.batch("text", exe)).hexdigest() == build.text[name],
             "different linked instructions")
     batch = build.batch[name] if isinstance(build.batch, dict) else build.batch
-    require(sha256(mixes.arm.linked(exe)).hexdigest() == batch, "different Makoto batch")
+    require(sha256(mixes.linked(exe)).hexdigest() == batch, "different Makoto batch")
     if name in RUST:
         require(grouped_runs.rust_body(exe) == build.rust[name], "different Rust control")
     if name == "chain":

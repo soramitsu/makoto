@@ -12,6 +12,8 @@ usage() {
 usage: batch_image.sh MODE IMAGE [ARGUMENT]
   body [SYMBOL]     raw instructions of the batch, or of SYMBOL or *SUFFIX
   entry [SYMBOL]    decimal address of the same function
+  code SYMBOL...    [address,"hex"] rows of several functions, from one copy
+  text              raw bytes of the instruction section
   frame             stack bytes of the batch, including a grouped fallback
   grouped-frame FILE  the same for a grouped batch whose bytes equal FILE
   relink REBUILD    compare every backed section with a second link
@@ -25,12 +27,13 @@ TEXT
 }
 invalid() { usage >&2; exit 2; }
 case ${1:-} in -h|--help) usage; exit 0 ;; esac
-(( $# >= 2 && $# <= 3 )) && [[ $2 ]] || invalid
+(( $# >= 2 )) && [[ $2 ]] || invalid
 mode=$1 file=$2 extra=${3:-}
+[[ $mode == code ]] || (( $# <= 3 )) || invalid
 case $mode in
     body|entry) ;;
-    grouped-frame|relink) [[ $extra ]] || invalid ;;
-    frame|adapter|adapter-controls|calls|lift|lift-controls) (( $# == 2 )) || invalid ;;
+    grouped-frame|relink|code) [[ $extra ]] || invalid ;;
+    frame|text|adapter|adapter-controls|calls|lift|lift-controls) (( $# == 2 )) || invalid ;;
     *) invalid ;;
 esac
 batch=_makoto_23niue_fee_reconciliation_14reconciliation_record_batch
@@ -125,6 +128,18 @@ grouped() {
     held=$(number "$closure" grouped-frame "$1" "$work/scalar" "$entry" "$target") || return 1
     printf %s "$held"
 }
+# The image reader refuses a section that the loader could change.
+section() {
+    local row address size
+    reply "$image" index "$work/image" >"$work/index" || return 1
+    # Print the row [segment,name,address,size,offset,backed] of the section.
+    row=$(sed -n 's/.*"text":\([0-9][0-9]*\),.*"sections":\[\[\([^"]*\)\]\],".*/\1 \2/p' "$work/index" |
+        awk '{ n=split($2,rows,/\],\[/); if ($1+0<n) print rows[$1+1] }') || return 1
+    IFS=, read -r _ _ address size _ <<<"$row"
+    [[ $address =~ ^[0-9]+$ && $size =~ ^[0-9]+$ ]] || { echo 'invalid instruction section' >&2; return 1; }
+    printf '[[%s,%s]]' "$address" "$size" >"$work/span" || return 1
+    reply "$image" text "$work/image" "$work/span"
+}
 frame() {
     local size
     select_code "$batch" 2>/dev/null || explain "$batch" || return 1
@@ -150,6 +165,11 @@ case $mode in
         select_code "${extra:-$batch}" 2>/dev/null || explain "${extra:-$batch}"
         function_bytes 1 "$work/body" >"$work/entry"
         cat "$work/$mode" ;;
+    code)
+        shift 2
+        select_code "$@" 2>/dev/null || explain "$@"
+        cat "$work/code" ;;
+    text) section ;;
     frame) frame ;;
     grouped-frame) grouped "$extra" ;;
     relink)

@@ -27,7 +27,8 @@ LOOPS = {
     "count": "2380ac38f29bfa1d6f9939f78beffde3e7c5193a3826614e8c437a542f38615b",
     "grouped": "9b51d9c7f47328d5730169e674c74cc6dab53dcb0cf41eb751ef47a09aa84d24",
 }
-SYMBOL = mixes.arm.SYMBOL[1:]
+SYMBOL = "makoto_23niue_fee_reconciliation_14reconciliation_record_batch"
+WRAPPER = "_4main6corpus3ffi12record_batch"
 EXPORTS = ("record_one", "record_batch", "report_period", "close_period", "lifetime_valid",
            "maintenance_window_ok", "payment_window_ok")
 require, digest = mixes.require, mixes.digest
@@ -87,24 +88,21 @@ def inputs(root):
 
 def links(path, order, bodies):
     """Check the linked kernels, both call adapters and matching timed loops."""
-    image = mixes.arm.Image(path)
     addresses, trace, records = [], [], {}
-    for name, symbol, adapter, flag, expected in [
-        ("count", "_" + SYMBOL, mixes.arm.WRAPPER, 1, bodies[0]),
-        ("grouped", "_grouped_" + SYMBOL, "_4main6corpus3ffi13grouped_batch", 0, bodies[1]),
-    ]:
-        target, raw = image.symbol(symbol)
-        require(raw == expected and image.function(target) == (symbol, raw), "changed " + name)
+    arms = [("count", "_" + SYMBOL, WRAPPER, 1, bodies[0]),
+            ("grouped", "_grouped_" + SYMBOL, "_4main6corpus3ffi13grouped_batch", 0, bodies[1])]
+    # One reading covers both arms. It refuses an alias of these functions
+    # and a runtime fixup inside them.
+    code = iter(mixes.functions(path, *(s for _, symbol, adapter, flag, _ in arms for s in (
+        symbol, "*" + adapter, f"*_4main6corpus5batchKb{flag}_EB4_"))))
+    for name, _, _, _, expected in arms:
+        (target, raw), (entry, binding_bytes), (start, loop) = next(code), next(code), next(code)
+        require(raw == expected, "changed " + name)
         addresses.append(target)
-        entry, binding_bytes = mixes.arm.unique(image, adapter)
-        mixes.arm.adapter_project(entry, target, binding_bytes)
-        start, loop = mixes.arm.unique(image, f"_4main6corpus5batchKb{flag}_EB4_")
+        mixes.native("batch_adapter", "project", str(entry), str(target), "-", data=binding_bytes)
         require(sha256(loop).hexdigest() == LOOPS[name], "changed " + name + " timing loop")
-        for base, data in [(target, raw), (entry, binding_bytes), (start, loop)]:
-            require(not any(base - 8 < p < base + len(data) for p in image.patches),
-                    "runtime fixup inside measured instructions")
         words = [word for word, in struct.iter_unpack("<I", loop)]
-        calls = {i: start + 4 * (i + mixes.arm.signed(word & 0x3ffffff, 26))
+        calls = {i: start + 4 * (i + mixes.signed(word & 0x3ffffff, 26))
                  for i, word in enumerate(words) if word >> 26 == 0x25}
         require(len(words) == 112 and list(calls) == [34, 79, 103]
                 and calls[34] == calls[79] == entry, "different timed call targets")
