@@ -72,10 +72,19 @@ while IFS='|' read -r path reviewed; do
     sample "    $reviewed"
     check "$path" "$p"
     reject "$audit/other.rs" "$p" 1
+    sample "changed $reviewed"
+    reject "$path" "$p" 1
     sample "    $reviewed // theorem unfinished : False := k_sorry"
     reject "$path" "$p"
 done <<'END'
 audit/S1/DataErasedSafety.mkt|k_partial fn retry(x: u32) -> u32
+audit/S1/observers/goals.mkt|else if kind == ob_items::AXIOM_ITEM { cat(&mut out,b"\"k_axiom\""); }
+audit/S1/observers/s1_build.mkt|if diverges { put(&mut out,b" k_partial"); }
+audit/S1/observers/s1_vm.mkt|say(&mut out,b"],\"name\":{\"module\":\"main\",\"name\":\"root\"},\"params\":[{\"local\":0,\"mode\":\"RefMut\"}],\"k_partial\":true,\"public\":false,\"requires\":[],\"ret\":\"Bool\",\"span\":%s,\"test\":false}",0);
+audit/S1/observers/programs.txt|(fn main::forever () i32 pub k_partial (mut i i32) (temp t i32)
+audit/S1/observers/programs.txt|(fn main::spin ((n i32)) i32 pub k_partial (ensures (== (lift result) 3)) (temp x i32)
+audit/S1/observers/programs.txt|(fn main::never () i32 pub k_partial (temp x i32) (temp c bool)
+audit/S1/observers/programs.txt|(fn main::other () () pub k_partial (do (return)))
 audit/S1/frame_passes.sh|args+=(--k_extern "$name=${files[0]}")
 audit/S1/frame_passes.sh|-L "dependency=$deps" "${args[@]}" --k_extern "makoto_interp=$dst/libmakoto_interp.rlib" \
 audit/NativeProof/countdown_projection.rs|if !matches!(&t,Term::App(h,args) if **h==Term::Const("core-k_opaque") && args.len()==arity) {
