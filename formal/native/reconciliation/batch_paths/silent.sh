@@ -12,7 +12,7 @@ quiet() {
 #!/bin/sh
 request=\${1:-}
 n=1
-while ! mkdir "$dir/calls/$1 \${request##*/} \$n" 2>/dev/null; do
+while [ -e "$dir/calls/$1 \${request##*/} \$n" ] || ! mkdir "$dir/calls/$1 \${request##*/} \$n" 2>/dev/null; do
     n=\$((n+1))
     [ "\$n" -lt 1000 ] || exit 1
 done
