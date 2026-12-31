@@ -210,17 +210,65 @@ const unsigned char mk_constants[] = {42,17,19};
 __attribute__((noinline)) void copy_bytes(unsigned char *dst, const unsigned char *src, size_t n) {
     memcpy(dst, src, n);
 }
-/* Four words in the code give the linker one literal range to record. */
-__asm__(".text\n.p2align 2\n_literal_words:\n ret\n"
-        ".data_region\n .long 1,2,3,4\n.end_data_region\n ret\n");
 void (*const makoto_core_entries[])(unsigned char *,const unsigned char *,size_t) = {copy_bytes};
 C
-# The range controls below require the linker to retain the data region.
-cc -arch arm64 -dynamiclib -fno-builtin -D_FORTIFY_SOURCE=0 -Wl,-no_fixup_chains,-data_in_code_info -Wl,-no_uuid -Wl,-adhoc_codesign \
-    -install_name @rpath/library.dylib loader.c -o reference/library.dylib
-cc -arch arm64 -dynamiclib -fno-builtin -D_FORTIFY_SOURCE=0 -Wl,-no_fixup_chains,-data_in_code_info -Wl,-no_adhoc_codesign \
-    -install_name @rpath/norito loader.c -o candidate/library.dylib
+# Keep the four literal words in a live function and assemble it once for
+# both images. The inline version produced an empty table on macOS 15.
+cat >literals.s <<'ASM'
+.text
+.p2align 2
+.globl _literal_words
+.no_dead_strip _literal_words
+_literal_words:
+    ldr q0, Lwords
+    ret
+.data_region
+Lwords:
+    .long 1,2,3,4
+.end_data_region
+    ret
+.subsections_via_symbols
+ASM
+cc -arch arm64 -c literals.s -o literals.o
+cc -arch arm64 -fno-builtin -D_FORTIFY_SOURCE=0 -c loader.c -o loader.o
+range_offset() {
+    otool -l "$1" > commands || return 1
+    awk -v image="$1" -v mode="${2:-check}" '
+        $1 == "cmd" { data = ($2 == "LC_DATA_IN_CODE"); count += data }
+        data && $1 == "dataoff" { pos = $2 }
+        data && $1 == "datasize" { size = $2 }
+        END {
+            if (mode == "probe" && count == 1 && pos ~ /^[0-9]+$/ && size ~ /^0$/) {
+                print "empty"
+                exit
+            }
+            if (count != 1 || pos !~ /^[0-9]+$/ || size != 8) {
+                print image, "expected one 8-byte LC_DATA_IN_CODE entry, got", count+0, "commands, offset", pos, "size", size > "/dev/stderr"
+                exit 1
+            }
+            print pos
+        }
+    ' commands
+}
+range_offset literals.o >/dev/null
+link_loader() {
+    cc -arch arm64 -dynamiclib "$@" -Wl,-no_fixup_chains,-data_in_code_info -Wl,-no_uuid -Wl,-adhoc_codesign \
+        -install_name @rpath/library.dylib loader.o literals.o -o reference/library.dylib
+    cc -arch arm64 -dynamiclib "$@" -Wl,-no_fixup_chains,-data_in_code_info -Wl,-no_adhoc_codesign \
+        -install_name @rpath/norito loader.o literals.o -o candidate/library.dylib
+}
+link_loader
+# Older Apple linkers can emit an empty table even with a valid input
+# record. In that case link both fixtures with the classic Apple linker.
+table=$(range_offset candidate/library.dylib probe)
+if [ "$table" = empty ]; then
+    echo "Empty data-in-code table, relinking both fixtures with ld_classic" >&2
+    link_loader -Wl,-ld_classic
+fi
+range_offset reference/library.dylib >/dev/null
+range_offset candidate/library.dylib >/dev/null
 install_name_tool -id @rpath/library.dylib candidate/library.dylib
+range_offset candidate/library.dylib >/dev/null
 # signature.mkt checks 16 KiB pages and an empty eight-byte CMS wrapper.
 # macOS 15 otherwise reserves 18,000 bytes for that wrapper, expanding
 # __LINKEDIT by a page and changing the segment layout under comparison.
@@ -267,20 +315,7 @@ echo "Darwin loader comparison and all six altered images checked"
 # Shorten the literal range, then move its start while keeping its end.
 # The number of ranges stays the same. Every copy is signed again, so an
 # unchanged one must still pass and the range is the only other difference.
-otool -l "$b" > commands
-awk '
-    $1 == "cmd" { data = ($2 == "LC_DATA_IN_CODE"); count += data }
-    data && $1 == "dataoff" { pos = $2 }
-    data && $1 == "datasize" { size = $2 }
-    END {
-        if (count != 1 || pos !~ /^[0-9]+$/ || size != 8) {
-            print "Expected one 8-byte LC_DATA_IN_CODE entry, got", count+0, "commands, offset", pos, "size", size > "/dev/stderr"
-            exit 1
-        }
-        print pos
-    }
-' commands > range-offset
-read -r pos < range-offset
+pos=$(range_offset "$b")
 # Darwin od versions differ in whitespace and zero padding. Read each
 # unsigned field in decimal before doing shell arithmetic.
 start=$(od -An -tu4 -j "$pos" -N 4 "$b" | awk 'NF {print $1+0}')
