@@ -12,13 +12,23 @@ pub fn length(out: &Writer) -> Option<usize> {
     Some(out.data.len())
 }
 
-// append proves its result against a copy of the whole output. Extend the
-// buffer directly, since the contract here states only the length.
+// append proves its result against a copy of the whole output. The
+// contract of put states only the length, so compare two lengths instead.
+fn extend(data: &mut Vec<u8>, text: &[u8]) -> bool
+    uses alloc
+    ensures result ==> data.len() == old(data).len() + text.len()
+{
+    let start = data.len();
+    let room = vec_try_reserve(&mut data, text.len());
+    if !room { return false; }
+    vec_extend_from_slice(&mut data, &text);
+    data.len() >= start && data.len() - start == text.len()
+}
+
 pub fn put(out: &mut Writer, text: &[u8]) {
     if out.ok {
-        let room = vec_try_reserve(&mut out.data, text.len());
-        if room { vec_extend_from_slice(&mut out.data, &text); }
-        out.ok = room;
+        let done = extend(&mut out.data, &text);
+        out.ok = done;
     }
 }
 
@@ -146,25 +156,42 @@ pub fn hex_bytes(out: &mut Writer, data: &[u8], reverse: bool) {
     }
 }
 
+// Find the most significant byte that is not zero. Return data.len()
+// if there is none.
+fn leading(data: &[u8], little_endian: bool) -> usize
+    ensures result <= data.len()
+{
+    for i in 0usize..data.len() {
+        let index = if little_endian { data.len() - 1 - i } else { i };
+        if data[index] != 0 { return index; }
+    }
+    data.len()
+}
+
+// Write the leading digits, then two digits for each remaining byte. The
+// caller passes the present length, since old(out) would copy the output.
+fn digits(out: &mut Writer, start: usize, byte: u8, rest: &[u8], reverse: bool)
+    uses alloc
+    requires out.data.len() == start
+    ensures out.ok ==> out.data.len() > start
+{
+    hexadecimal(&mut out, byte as u64, 1);
+    hex_bytes(&mut out, &rest, reverse);
+}
+
 pub fn hex_integer(out: &mut Writer, data: &[u8], little_endian: bool) {
     if !out.ok { return; }
     let start = out.data.len();
-    for i in 0usize..data.len()
-        invariant out.ok && out.data.len() == start
-    {
-        let index = if little_endian { data.len() - 1 - i } else { i };
-        let byte = data[index];
-        if byte != 0 {
-            hexadecimal(&mut out, byte as u64, 1);
-            if little_endian {
-                hex_bytes(&mut out, &data[0..index], true);
-            } else {
-                hex_bytes(&mut out, &data[index + 1..data.len()], false);
-            }
-            return;
-        }
+    let index = leading(&data, little_endian);
+    if index >= data.len() {
+        digits(&mut out, start, 0, b"", false);
+        return;
     }
-    put(&mut out, b"0");
+    if little_endian {
+        digits(&mut out, start, data[index], &data[0..index], true);
+        return;
+    }
+    digits(&mut out, start, data[index], &data[index + 1..data.len()], false);
 }
 
 pub fn finish(out: Writer) -> Option<Vec<u8>> {
