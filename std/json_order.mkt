@@ -5,7 +5,6 @@ use std::byte_writer::writer;
 use std::byte_writer::put;
 use std::byte_writer::length;
 use std::byte_writer::finish;
-use std::bytes::append;
 use std::json_object::unique_names;
 use std::json::end;
 use std::json_value::string;
@@ -69,7 +68,9 @@ fn render(out: &mut Writer, d: &[u8], pos: usize, fuel: usize, ascii: bool) -> O
         let key = decode(&d[at..colon])?;
         let token = quoted(&key,ascii)?;
         let from = names.len();
-        let saved = append(&mut names,&key);
+        let space = vec_try_reserve(&mut names,key.len());
+        if !space { return None; }
+        vec_extend_from_slice(&mut names,&key);
         let first = length(&members)?;
         put(&mut members,&token);
         put(&mut members,b":");
@@ -77,7 +78,7 @@ fn render(out: &mut Writer, d: &[u8], pos: usize, fuel: usize, ascii: bool) -> O
         let last = length(&members)?;
         let ready = vec_try_reserve(&mut keys,1);
         let room = vec_try_reserve(&mut spans,1);
-        if !saved || !ready || !room { return None; }
+        if !ready || !room { return None; }
         vec_push(&mut keys,Key { start:from,end:names.len(),value:spans.len() });
         vec_push(&mut spans,[first,last]);
         if next <= at || next >= d.len() { return None; }
@@ -85,7 +86,9 @@ fn render(out: &mut Writer, d: &[u8], pos: usize, fuel: usize, ascii: bool) -> O
         if d[next] == 125 { closed = true; break; }
         if d[next] != 44 { return None; }
     }
-    if !closed || !sort_unique(&names,&mut keys) { return None; }
+    if !closed { return None; }
+    let sorted = sort_unique(&names,&mut keys);
+    if !sorted { return None; }
     let text = finish(members)?;
     for i in 0usize..keys.len() {
         if i >= keys.len() || keys[i].value >= spans.len() { return None; }
