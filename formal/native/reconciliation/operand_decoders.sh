@@ -75,8 +75,10 @@ returns_stage() {
     rows "$tmp/summary" one '["$!merge","$a/3",{"distinct":"$n"}]' a "$tmp/audit" n "$tmp/count"
     proof_json "$tmp/audit" /3/counts >"$tmp/counts"
     proof_json "$tmp/audit" /3/helpers >"$tmp/helpers"
-    proof_reader json_rows
-    echo "$("$reader" python "$tmp/counts") $("$reader" python "$tmp/helpers") $(cat "$tmp/count")"
+    counts=$(shown python "$tmp/counts")
+    helpers=$(shown python "$tmp/helpers")
+    distinct=$(cat "$tmp/count")
+    echo "$counts $helpers $distinct"
     seal 1 '' <"$tmp/summary"
 }
 
@@ -98,8 +100,8 @@ flow_stage() {
     local_modules local
     rows "$tmp/summary" one '{"paths":"$p/paths/report","totals":"$t","controls":"$a/2"}' \
         p "$stages" t "$tmp/totals" a "$tmp/audit"
-    proof_reader json_rows
-    "$reader" counter "$tmp/totals"
+    totals=$(shown counter "$tmp/totals")
+    echo "$totals"
     seal 1 '' <"$tmp/summary"
 }
 
@@ -126,8 +128,8 @@ masks_stage() {
     rows "$tmp/summary" one '{"requests":"$p/requests/report","paths":"$p/paths/report",
         "replies":"$p/replies/report","helper":"$m","transfers":"$h/0/#","consumers":30,
         "throws":"$h/2","assertions":"$h/3","mutations":"$h/1"}' p "$stages" m "$tmp/masks" h "$tmp/header"
-    proof_reader json_rows
-    "$reader" python "$tmp/masks"
+    masks=$(shown python "$tmp/masks")
+    echo "$masks"
     seal 1 '' <"$tmp/summary"
 }
 
@@ -734,8 +736,9 @@ paths_stage() {
         "erasures":["$!tally",["$!flatten","$a/*/1/1/*/0"]],"returns":"$p/returns/report",
         "lengths":"$p/lengths/report","mutations":"$m"}' t "$tmp/totals" e "$tmp/expressions" \
         o "$tmp/oracles" a "$tmp/audit" p "$stages" m "$tmp/mutations"
-    proof_reader json_rows
-    echo "$("$reader" counter "$tmp/totals") $(proof_archive count "$tmp/expressions")"
+    totals=$(shown counter "$tmp/totals")
+    terms=$(proof_archive count "$tmp/expressions")
+    echo "$totals $terms"
     seal 1 '' <"$tmp/summary"
 }
 
@@ -838,8 +841,9 @@ observe_stage() {
         "indices":["$!size",["$!set",["$!each",["$!values","$a"],["$!text","$"]]]],
         "open_reads":"$s/1","other_helpers":["$!object","$o"],"mutations":["$!lines","$r/0"]}' \
         p "$stages" a "$tmp/aliases" s "$tmp/summary.rows" o "$tmp/others" r "$tmp/lines"
-    proof_reader json_rows
-    echo "$(proof_json "$tmp/summary" /indices) feature indices, $("$reader" counter "$tmp/others")"
+    indices=$(proof_json "$tmp/summary" /indices)
+    others=$(shown counter "$tmp/others")
+    echo "$indices feature indices, $others"
     seal 1 '' <"$tmp/summary"
 }
 
@@ -883,12 +887,11 @@ requests_stage() {
     rows "$tmp/summary" one '["$!merge","$h",{"paths":"$p/paths/report","observe":"$p/observe/report",
         "oracles":"$o"}]' h "$tmp/header" p "$stages" o "$tmp/oracles"
     proof_json "$tmp/header" /counts >"$tmp/counts"
-    proof_reader json_rows
-    counted=$("$reader" counter "$tmp/counts")
-    listed=$("$reader" python "$tmp/header")
+    counted=$(shown counter "$tmp/counts")
+    listed=$(shown python "$tmp/header")
     listed=$(printf '%s' "$listed" | sed "s/'counts': {[^}]*}/'counts': $counted/")
     listed=${listed#?}
-    oracles=$("$reader" python "$tmp/oracles")
+    oracles=$(shown python "$tmp/oracles")
     echo "{'paths': '$(pin paths)', 'observe': '$(pin observe)', ${listed%?}, 'oracles': $oracles}"
     seal 1 '' <"$tmp/summary"
 }

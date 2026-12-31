@@ -23,8 +23,15 @@ holds() {
     call_status=0
     held=$("$reader" one "$@" 2>/dev/null) || call_status=$?
     [ "$call_status" -le 1 ] || proof_fail "json_rows ended with status $call_status"
-    [ "$held" = true ] || proof_die "$reason"
+    [ "$held" != true ] || return 0
+    [ "$call_status" != 0 ] || [ -n "$held" ] || proof_fail 'json_rows gave no answer'
+    proof_inputs json_rows "$@"
+    proof_die "$reason"
 }
+
+# shown FORMAT FILE prints a value as the Python driver did. Assign it before
+# it is printed, since echo does not see a failure.
+shown() { proof_call "$tmp/shown.line" json_rows "$@"; cat "$tmp/shown.line"; }
 
 # same_count A B REASON requires two arrays or objects of equal size. Two
 # failed reads would also be equal strings, so each one is checked first.

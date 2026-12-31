@@ -19,6 +19,7 @@ stages=$here/operand_audit/stages.json
 interaction=$here/operand_audit/interaction.json
 proof_reader operand_stages
 if ! "$reader" options "$stages" "$interaction" "$@" >"$work/options.json"; then usage >&2; exit 2; fi
+[ -s "$work/options.json" ] || proof_fail 'operand_stages gave no answer'
 
 option() { proof_value "$work/options.json" "/$1"; }
 given() { proof_json "$work/options.json" "/$1" >/dev/null 2>&1; }
@@ -191,14 +192,16 @@ completion_stage() {
     plan_modules
     exit_index "$tmp/local/ExitIndex.lean"
     combine "$parent/invocation" "$parent/join" "$parent/returns" "$tmp/local"
-    ordered_summary | seal "${jobs:-3}" "$(plan label)"
+    ordered_summary >"$tmp/composed"
+    seal "${jobs:-3}" "$(plan label)" <"$tmp/composed"
 }
 
 execution_stage() {
     parents completion values
     plan_modules
     combine "$parent/completion" "$parent/values" "$tmp/local"
-    ordered_summary | seal "${jobs:-3}" "$(plan label)"
+    ordered_summary >"$tmp/composed"
+    seal "${jobs:-3}" "$(plan label)" <"$tmp/composed"
 }
 
 lookup_stage() {
@@ -209,7 +212,8 @@ lookup_stage() {
     proof_call "$tmp/local/EffectLookupRows.lean" operand_audit lookup "$tmp/targets" "$tmp/headers" \
         "$here/operand_audit/EffectLookupRows.lean.in"
     combine "$parent/execution" "$tmp/local"
-    ordered_summary | seal "${jobs:-3}" "$(plan label)"
+    ordered_summary >"$tmp/composed"
+    seal "${jobs:-3}" "$(plan label)" <"$tmp/composed"
 }
 
 invocation_stage() {
@@ -227,7 +231,8 @@ invocation_stage() {
     proof_call "$data/InnerCoverageRows.lean" site_tables coverage "$parent/replies/partition.json" \
         "$here/site_tables/InnerCoverageRows.lean.in" "$parent/join/labels.json" \
         "$parent/join/sites.json" "$tmp/bits"
-    ordered_summary | seal "${jobs:-3}" "$(plan label)"
+    ordered_summary >"$tmp/composed"
+    seal "${jobs:-3}" "$(plan label)" <"$tmp/composed"
 }
 
 # shared KEY REASON copies the modules of a parent. A second copy of a
@@ -329,7 +334,8 @@ plain_stage() {
 {"model":"$model","join":"$(pin join)","available":$(proof_archive count "$tmp/available"),
 "remaining":$(proof_archive count "$tmp/remaining"),"assumptions":$(cat "$tmp/assumptions")}
 EOF
-    proof_archive overlay "$tmp/summary" "$tmp/totals" | seal 1 ''
+    proof_archive overlay "$tmp/summary" "$tmp/totals" >"$tmp/composed"
+    seal 1 '' <"$tmp/composed"
     echo 'Discharged operand availability for 10,495 sites.'
 }
 
@@ -469,7 +475,8 @@ selected_stage() {
     cat >"$tmp/summary" <<EOF
 {"enable":$(cat "$tmp/enable.json"),"features":$(cat "$tmp/features"),"groups":64,"sites":176}
 EOF
-    proof_archive overlay "$tmp/digests" "$tmp/summary" | seal 1 ''
+    proof_archive overlay "$tmp/digests" "$tmp/summary" >"$tmp/composed"
+    seal 1 '' <"$tmp/composed"
 }
 
 # archived KEY MODULES DECLARATIONS REASON
@@ -496,7 +503,8 @@ supplement_seal() {
 {"parent":"$(plan "parents/$1")","calls":$(proof_archive count "$tmp/calls")}
 EOF
     proof_json "$work/plan.json" /summary >"$tmp/facts"
-    proof_archive overlay "$tmp/summary" "$tmp/facts" | seal "${jobs:-2}" "$(plan label)"
+    proof_archive overlay "$tmp/summary" "$tmp/facts" >"$tmp/composed"
+    seal "${jobs:-2}" "$(plan label)" <"$tmp/composed"
 }
 
 extension_stage() {
@@ -686,11 +694,14 @@ closure_stage() {
 {"model":"$model","operands":"$operands","signatures":"$signatures","dimensions":"$(pin dimensions)",
 "parents":$(proof_json "$work/plan.json" /parents)}
 EOF
-    echo "Composed $(proof_json "$tmp/totals" /programs) ordered programs for" \
-        "$(proof_json "$tmp/totals" /calls) calls"
-    proof_archive overlay "$tmp/totals" "$tmp/summary" | seal 1 ''
-    echo "Checked $(proof_json "$tmp/totals" /positions) positions across" \
-        "$(proof_json "$tmp/totals" /targets) targets."
+    composed=$(proof_json "$tmp/totals" /programs)
+    called=$(proof_json "$tmp/totals" /calls)
+    echo "Composed $composed ordered programs for $called calls"
+    proof_archive overlay "$tmp/totals" "$tmp/summary" >"$tmp/composed"
+    seal 1 '' <"$tmp/composed"
+    positions=$(proof_json "$tmp/totals" /positions)
+    targets=$(proof_json "$tmp/totals" /targets)
+    echo "Checked $positions positions across $targets targets."
 }
 
 interaction_stage() {

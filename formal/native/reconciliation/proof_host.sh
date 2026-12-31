@@ -53,7 +53,7 @@ proof_attempt() {
 # syntax error. A driver therefore starts with `finished=` and sets
 # finished=yes at the end of each successful route. Without the final mark
 # the trap reports a failure. A driver that never sets `finished` keeps the
-# status of the shell.
+# status of the shell. The mark of proof_fail always ends with a failure.
 #
 # Bash also clears `set -e` inside $( ) unless it runs in POSIX mode. After
 # `set -eu` a driver writes
@@ -61,7 +61,7 @@ proof_attempt() {
 proof_start() {
     work=$(mktemp -d)
     work=$(CDPATH='' cd -- "$work" && pwd -P)
-    trap 'status=$?; rm -rf "$work"; [ "$status" = 0 ] || exit "$status"; [ "${finished-yes}" = yes ] || exit 1' EXIT
+    trap 'status=$?; [ ! -e "$work/broken" ] || [ "$status" != 0 ] || status=1; rm -rf "$work"; [ "$status" = 0 ] || exit "$status"; [ "${finished-yes}" = yes ] || exit 1' EXIT
     trap 'exit 1' HUP INT TERM
     mkdir "$work/readers" "$work/data" "$work/tmp"
 }
@@ -88,6 +88,20 @@ proof_reader() {
     rm -rf "$work/packages/$1"
 }
 
+# proof_inputs NAME ARGUMENT... stops after the refusal of a changed input
+# when a file given to the reader does not exist. Readers answer that with
+# status 1 too, often with the text of a real refusal.
+proof_inputs() {
+    [ -n "$refusing" ] || return 0
+    input_name=$1
+    shift
+    for input; do
+        case $input in
+            "$work"/* | "$here"/*) [ -e "$input" ] || proof_fail "$input_name has no input $input" ;;
+        esac
+    done
+}
+
 # proof_call OUTPUT PACKAGE ARGUMENT...
 # An observation is never empty. Report the reason given by the reader. For
 # a changed input only the status 1 of the reader is a refusal.
@@ -105,16 +119,43 @@ proof_call() {
     if [ -s "$work/reason" ]; then cat "$work/reason" >&2; else echo 'invalid Core inputs' >&2; fi
     [ -z "$refusing" ] || [ "$call_status" = 1 ] ||
         proof_fail "$call_name ended with status $call_status and no answer"
+    proof_inputs "$call_name" "$@"
     exit "${refusing:-1}"
 }
 
-# The archive operations print their own refusals.
+# The archive operations print their own refusals. The answer passes through
+# $work/answer, so a pipe may have this function on its right side only after
+# it has read all input.
 proof_archive() {
     proof_reader proof_archive
+    [ "$1" != publish ] || [ ! -e "$work/broken" ] || proof_fail 'an earlier step failed'
+    : >"$work/answer"
     call_status=0
-    "$reader" "$@" || call_status=$?
+    "$reader" "$@" >"$work/answer" || call_status=$?
     [ "$call_status" -le 1 ] || proof_fail "proof_archive ended with status $call_status"
-    [ "$call_status" = 0 ] || return "${refusing:-1}"
+    if [ "$call_status" != 0 ]; then
+        proof_inputs proof_archive "$@"
+        return "${refusing:-1}"
+    fi
+    [ -s "$work/answer" ] || proof_empty "$@" || proof_fail "proof_archive $1 gave no answer"
+    cat "$work/answer" || proof_fail "cannot store the answer of proof_archive $1"
+}
+
+# proof_empty OPERATION ARGUMENT... holds where an empty answer is right: an
+# empty file or string, or a directory or table without entries.
+proof_empty() {
+    case $1 in
+        read) [ -e "$2" ] && [ ! -s "$2" ] ;;
+        text) [ "$("$reader" get "$2" "${3:-}")" = '""' ] ;;
+        tables) [ "$("$reader" count "$2" "$3")" = 0 ] ;;
+        manifest | logs)
+            for empty_module in "$2"/*.lean; do
+                [ ! -e "$empty_module" ] || return 1
+            done
+            [ -d "$2" ]
+            ;;
+        *) return 1 ;;
+    esac
 }
 
 # proof_value FILE POINTER prints a decoded string, proof_json one value.
@@ -226,7 +267,8 @@ proof_reject() {
     fi
     printf '%s %s' "$(cat "$work/tmp/first")" "$(proof_archive count "$3")" >"$work/tmp/lines"
     proof_reader operand_audit
-    if ! "$reader" diagnostics "$work/tmp/lines" "$work/tmp/false.log" >/dev/null 2>&1; then
+    if ! "$reader" diagnostics "$work/tmp/lines" "$work/tmp/false.log" >"$work/tmp/located" 2>/dev/null ||
+        [ ! -s "$work/tmp/located" ]; then
         echo 'unexpected negative replay' >&2
         head -c 1500 "$work/tmp/false.log" >&2
         exit 1
@@ -241,9 +283,8 @@ proof_validate() {
     for module in "$1"/*.lean; do
         name=${module##*/}
         name=${name%.lean}
-        if ! number=$("$reader" audit "$module" "$2/$name.log" 2>/dev/null); then
-            proof_die "invalid proof dependencies in $name"
-        fi
+        number=$("$reader" audit "$module" "$2/$name.log" 2>/dev/null) || number=
+        case $number in '' | *[!0-9]*) proof_die "invalid proof dependencies in $name" ;; esac
         audited=$((audited + number))
     done
 }

@@ -138,7 +138,8 @@ condition_module() {
     same_text "$2" "$tmp/renamed.c"
     condition_steps "$tmp/renamed.c" "$tmp/steps"
     proof_call "$tmp/declared" condition_programs declarations "$tmp/steps" "$folder/locals.json"
-    echo "Rejected $(proof_archive count "$folder/locals.json") changed ConditionHolds local types."
+    rejected=$(proof_archive count "$folder/locals.json")
+    echo "Rejected $rejected changed ConditionHolds local types."
     proof_call "$tmp/condition.sail" condition_programs sail-source "$1"
     proof_archive strings "$tmp/condition.sail" "$tmp/renamed.c" >"$tmp/request"
     proof_call "$tmp/edited" condition_programs syntax "$tmp/request" "$folder/edits.json"
