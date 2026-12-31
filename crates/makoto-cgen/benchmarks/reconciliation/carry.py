@@ -15,7 +15,7 @@ def check_original(package, *, source_only=False):
     pins = json.loads((folder / "proofs.json").read_bytes())
     args = (["source-tree", package, pins["tree"]] if source_only else
             ["source", package, folder / "syntax.json", pins["tree"], pins["core"]])
-    mixes.arm.run_checker("reconciliation/baseline_checks", args, ())
+    mixes.native("baseline_checks", *args)
 
 
 def prepare(base, out, mutants=None):

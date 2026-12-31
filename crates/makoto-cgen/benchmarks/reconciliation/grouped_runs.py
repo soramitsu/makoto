@@ -38,11 +38,9 @@ CHAIN_CODE = {
 
 
 def rust_body(path):
-    image = mixes.arm.Image(path)
-    start, raw = mixes.arm.unique(image, "_4main6corpus10ref_record")
-    require(raw and len(raw) % 4 == 0 and
-            not any(start - 8 < p < start + len(raw) for p in image.patches),
-            "invalid Rust control body")
+    # The reader refuses an alias and a function that the loader patches.
+    raw = mixes.batch("body", path, "*_4main6corpus10ref_record")
+    require(raw and len(raw) % 4 == 0, "invalid Rust control body")
     return sha256(raw).hexdigest()
 
 
@@ -64,7 +62,7 @@ def boundaries(base, folder, fixture, meta):
         "reference": mixes.SOURCES["selfcheck.rs"], "headroom": fixture.reference,
         "compiler": meta["versions"]["rustc"], "command": mixes.compile_commands(True)[1],
     }, "wrong boundary comparison")
-    require(mixes.arm.linked(folder / "measure") == mixes.arm.linked(base / "measure"),
+    require(mixes.linked(folder / "measure") == mixes.linked(base / "measure"),
             "different boundary implementation")
     return digest(folder / "manifest.json")
 

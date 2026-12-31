@@ -1,0 +1,137 @@
+mod fields;
+mod observations;
+mod stages;
+use std::bytes::equal;
+use std::file_args::path_argument;
+use std::file_args::read_argument;
+use std::json_text::compact;
+
+fn document(index: usize) -> Option<Vec<u8>> uses alloc,env,fs {
+    let raw = read_argument(index,268435456)?;
+    let doc = compact(&raw)?;
+    std::json_object::checked(&doc)
+}
+
+// Four or five inputs of one stage as a single compact array.
+fn bundle(count: usize) -> Option<Vec<u8>> uses alloc,env,fs {
+    let mut items: Vec<u8> = vec_new();
+    if count > 8 { return None; }
+    for i in 0usize..count {
+        if i > 8 { return None; }
+        let doc = document(4+i)?;
+        std::json_array::add(&mut items,&doc,false)?;
+    }
+    std::json_array::array(&items)
+}
+
+fn yes(index: usize) -> Option<bool> uses alloc,env {
+    let word = path_argument(index)?;
+    if equal(&word,b"true") { return Some(true); }
+    if equal(&word,b"false") { return Some(false); }
+    None
+}
+
+fn observation(mode: &[u8]) -> Option<Vec<u8>> uses alloc,env,fs,io {
+    let doc = document(3)?;
+    if equal(&mode,b"capture") {
+        let independent = yes(4)?;
+        let fresh = yes(5)?;
+        return observations::capture(&doc,independent,fresh);
+    }
+    let second = document(4)?;
+    if equal(&mode,b"boundary") {
+        // The allocation report and the inventory of the observation.
+        let summary = observations::allocation(&doc,&second)?;
+        let mut out: Vec<u8> = vec_new();
+        std::json_array::add_value(&mut out,&second,std::json::field(&second,0,b"project"))?;
+        std::json_array::add(&mut out,&summary,false)?;
+        return std::json_array::array(&out);
+    }
+    if equal(&mode,b"seed") {
+        let earlier = document(5)?;
+        let independent = yes(6)?;
+        let fresh = yes(7)?;
+        return observations::seed(&doc,&second,&earlier,independent,fresh);
+    }
+    if equal(&mode,b"projection") {
+        let clocks = document(5)?;
+        let fresh = yes(6)?;
+        return observations::study(&doc,&second,&clocks,fresh);
+    }
+    let digest = path_argument(5)?;
+    let fresh = yes(6)?;
+    if equal(&mode,b"bridge") { return observations::bridge(&doc,&second,&digest,fresh); }
+    if equal(&mode,b"lifetime") { return observations::lifetime(&doc,&second,&digest,fresh); }
+    None
+}
+
+fn assembly(mode: &[u8], stage: &[u8]) -> Option<Vec<u8>> uses alloc,env,fs,io {
+    let doc = document(3)?;
+    if equal(&mode,b"request") {
+        let inputs = bundle(4)?;
+        return stages::request(&stage,&doc,&inputs);
+    }
+    if equal(&mode,b"summary") {
+        let inputs = bundle(5)?;
+        return stages::summary(&stage,&doc,&inputs);
+    }
+    let second = document(4)?;
+    if equal(&mode,b"identity") { return stages::identity(&stage,&doc,&second); }
+    if equal(&mode,b"measured") { return stages::measured(&stage,&doc,&second); }
+    let sources = document(5)?;
+    stages::inventory(&stage,&doc,&second,&sources)
+}
+
+fn run() -> Option<Vec<u8>> uses alloc,env,fs,io {
+    let mode = path_argument(1)?;
+    if equal(&mode,b"observation") {
+        let stage = path_argument(2)?;
+        return observation(&stage);
+    }
+    if equal(&mode,b"identity") || equal(&mode,b"measured") || equal(&mode,b"inventory")
+        || equal(&mode,b"request") || equal(&mode,b"summary") {
+        let stage = path_argument(2)?;
+        return assembly(&mode,&stage);
+    }
+    if equal(&mode,b"flip") || equal(&mode,b"shorten") {
+        let raw = read_argument(2,268435456)?;
+        return fields::damaged(&raw,equal(&mode,b"flip"));
+    }
+    let doc = document(2)?;
+    if equal(&mode,b"labels") {
+        let lines = read_argument(3,1048576)?;
+        return fields::labels(&doc,&lines);
+    }
+    if equal(&mode,b"pretty") { return fields::pretty(&doc); }
+    if equal(&mode,b"line") {
+        let sorted = std::json_order::sorted_ascii(&doc)?;
+        let text = std::json_text::spaced(&sorted)?;
+        return std::bytes::concat(&text,b"\n");
+    }
+    if equal(&mode,b"select") || equal(&mode,b"size") || equal(&mode,b"sum") || equal(&mode,b"text")
+        || equal(&mode,b"names") {
+        let pointer = path_argument(3)?;
+        return fields::question(&mode,&doc,&pointer);
+    }
+    if equal(&mode,b"files") {
+        observations::listing(&doc)?;
+        return std::decimal::digits(3);
+    }
+    let second = document(3)?;
+    if equal(&mode,b"relocations") {
+        observations::relocations(&doc,&second)?;
+        return std::decimal::digits(1);
+    }
+    if equal(&mode,b"overlay") { return std::json_edit::overlay(&doc,&second); }
+    if equal(&mode,b"helper") { return stages::helper(&doc,&second); }
+    if equal(&mode,b"inputs") { return stages::inputs(&doc,&second); }
+    if equal(&mode,b"renewed") {
+        let machine = document(4)?;
+        return stages::renewed(&doc,&second,&machine);
+    }
+    None
+}
+
+fn main() -> u8 uses alloc,env,fs,io {
+    match run() { Some(data) => { print_bytes(&data); 0 }, None => 1, }
+}

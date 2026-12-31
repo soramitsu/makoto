@@ -117,22 +117,20 @@ def inputs(base, fixture):
 
 def linked(path, body, control):
     """Identify the exact two recorded arms and both references from each loop."""
-    require(mixes.arm.linked(path) == body, "different linked batch")
-    image = mixes.arm.Image(path)
-    entry, target, raw = mixes.arm.adapter_link(path)
-    mixes.arm.adapter_project(entry, target, raw)
-    rust, code = mixes.arm.unique(image, "_4main6corpus10ref_record")
+    # The reader refuses an alias and a relocation inside these functions.
+    loops = [f"*_4main6corpus5batchKb{flag}_EB4_" for flag in (0, 1)]
+    (target, batch), (entry, raw), (rust, code), *arms = mixes.functions(
+        path, "_makoto_23niue_fee_reconciliation_14reconciliation_record_batch",
+        "*_4main6corpus3ffi12record_batch", "*_4main6corpus10ref_record", *loops)
+    require(batch == body, "different linked batch")
+    mixes.native("batch_adapter", "project", str(entry), str(target), "-", data=raw)
     size, end, pin = RUST[control]
     require(len(code) == size * 4 and sha256(code[:end * 4]).hexdigest() == pin,
             "different matched Rust loop")
-    require(not any(rust - 8 < p < rust + len(code) for p in image.patches),
-            "relocation in Rust reference")
     result = {"reference": sha256(code).hexdigest(), "adapter": sha256(raw).hexdigest()}
     for flag, destination in ((0, rust), (1, entry)):
-        start, data = mixes.arm.unique(image, f"_4main6corpus5batchKb{flag}_EB4_")
-        require(not any(start - 8 < p < start + len(data) for p in image.patches),
-                "relocation in timing loop")
-        calls = [start + 4 * (i + mixes.arm.signed(word & 0x3ffffff, 26))
+        start, data = arms[flag]
+        calls = [start + 4 * (i + mixes.signed(word & 0x3ffffff, 26))
                  for i, (word,) in enumerate(struct.iter_unpack("<I", data)) if word >> 26 == 0x25]
         require(len(calls) == 3 and calls[:2] == [destination, destination],
                 "wrong calls in timed arm")

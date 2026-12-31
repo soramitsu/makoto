@@ -2,7 +2,7 @@
 
 The grouped batch has 422 linked words. This package proves words 0–421
 in three parts and leaves the scalar tail at the `BL` to
-[vector_scalar.py](../vector_scalar.py).
+[vector_scalar.sh](../scalar_suffix/README.md).
 
 | Suite | Words | Claims |
 | --- | --- | --- |

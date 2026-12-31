@@ -4,9 +4,9 @@ This companion to the [retail benchmark](README.md) compares two implementations
 of the same batch operation on eight shared input columns. It reuses the
 generated C, FFI, optimized transactional Rust `ref_record` and compiler flags
 from the archived `7f2d9dfc-batch` run. The only new executable is the driver
-linked with that C object. It checks the object digest and uses
-[`arm.linked`](../../../../formal/native/reconciliation/arm.py) to compare all
-728 bytes of `record_batch` with the audited executable before measuring.
+linked with that C object. It checks the object digest and uses the native
+[image host](../../../../formal/native/reconciliation/batch_image/README.md) to
+compare all 728 bytes of `record_batch` with the audited executable before measuring.
 This identity check covers the kernel. It does not extend a source certificate
 to the driver, the reference implementation or the timings.
 
@@ -24,6 +24,12 @@ Use the original archive on Apple ARM64 with the matching toolchain. These
 commands build only the two local benchmark components. The driver pins its
 four input files, the original executable and the C object by SHA-256. It
 never runs the archived executable. Supply a fresh output directory.
+
+All scripts in this directory call the Makoto readers through
+[native.sh](native.sh). Set `KAMOTSU` to a package compiler that matches the
+checkout. The launcher then builds each reader once per process. To use built
+readers, set `MACHO_IMAGE`, `TIMED_CLOSURE`, `BATCH_ADAPTER` and the other
+variables that `sh native.sh --help` names.
 
 ```sh
 bench=crates/makoto-cgen/benchmarks/reconciliation

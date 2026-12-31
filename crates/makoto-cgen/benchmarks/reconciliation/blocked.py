@@ -17,7 +17,6 @@ from tempfile import TemporaryDirectory
 
 import collected
 import order_gate
-from core_binding import checker_path, read_regular
 
 matched = collected.matched
 require = matched.require
@@ -41,6 +40,14 @@ BUILD = matched.Build(
 )
 
 
+def read_regular(path, reason):
+    """Read a regular file of at most 64 KiB. Refuse a link or a longer file."""
+    try:
+        return matched.mixes.native("path_controls", "file", path, "65536")
+    except ValueError as exc:
+        raise ValueError(reason) from exc
+
+
 def specialize(original):
     require(sha256(original).hexdigest() == collected.BUILD.source, "unexpected Makoto release")
     entry = b'__attribute__((visibility("default"))) mk_s3 makoto_'
@@ -57,7 +64,7 @@ def specialize(original):
 
 def kernel(evidence):
     path = evidence / "niuepay-machine/collected/kernel.c"
-    return specialize(read_regular(path, 65536, "invalid emitted C"))
+    return specialize(read_regular(path, "invalid emitted C"))
 
 
 def sanitize(evidence):
@@ -76,9 +83,8 @@ def sanitize(evidence):
 def rust_control(before, after, kind):
     """Compare retained links without executing either image."""
     driver = HERE.parents[3] / "formal/native/reconciliation/vector_control.sh"
-    tools = dict(os.environ, IMAGE=str(checker_path("image")),
-                 IMAGE_FIELDS=str(checker_path("reconciliation/image_fields")),
-                 VECTOR_CHECKS=str(checker_path("reconciliation/vector_checks")))
+    tools = dict(os.environ, **{key: matched.mixes.native("--path", name).decode().strip() for key, name in (
+        ("IMAGE", "image"), ("IMAGE_FIELDS", "image_fields"), ("VECTOR_CHECKS", "vector_checks"))})
     result = subprocess.run(["sh", driver, "--kind", kind, "--before", before, "--after", after],
                             capture_output=True, env=tools)
     require(result.returncode == 0, result.stderr.decode().strip() or "invalid Rust control")
@@ -96,9 +102,9 @@ def compare(evidence, study, *, prior_windows=None):
         for kind in ("slices", "chain"):
             before = evidence / "niuepay-collected" / kind / "measure"
             after = root / kind / "measure"
-            require(read_regular(root/kind/"kernel.c", 65536, "invalid grouped C") == source,
+            require(read_regular(root/kind/"kernel.c", "invalid grouped C") == source,
                     "different grouped source")
-            require(matched.mixes.arm.frame_bytes(after) == 1088, "unexpected nested frames")
+            require(int(matched.mixes.batch("frame", after)) == 1088, "unexpected nested frames")
             audit = rust_control(before, after, kind)
             require(audit["after"]["image_sha256"] == build["images"][kind]
                     and audit["after"]["rust_sha256"] == BUILD.rust[kind],

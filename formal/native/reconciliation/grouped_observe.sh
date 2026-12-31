@@ -3,9 +3,8 @@
 # Fill DIR for grouped_project. "kernel" writes the replayed release and its
 # specialized C, "regions" the two functions of all four links. "chain" and
 # "slices" read DIR/requests, bind the link and its rebuild and collect the
-# reports of every requested check. The links stay data. PYTHON runs the
-# checks of the scalar fallback. UNICORN_SDK names the Unicorn folder and
-# SLEIGH_ENGINE the output of pcode_effects/engine.sh.
+# reports of every requested check. The links stay data.
+# UNICORN_SDK names the Unicorn folder and SLEIGH_ENGINE the output of pcode_effects/engine.sh.
 set -eu
 [ -z "${BASH_VERSION:-}" ] || set -o posix
 usage() { echo 'usage: grouped_observe.sh kernel|regions|chain|slices EVIDENCE DIR [SAIL PROOFS]' >&2; exit 2; }
@@ -142,9 +141,9 @@ done
 report() {
     case $1 in
         entry|step|commit) sh "$here/vector_proof/run.sh" "$1" --image "$image" --kind "$kind" --mutations ;;
-        scalar) "${PYTHON:-python3}" -OB "$here/vector_scalar.py" --image "$image" --kind "$kind" --mutations ;;
+        scalar) sh "$here/vector_scalar.sh" --image "$image" --kind "$kind" --mutations ;;
         result|selector)
-            "${PYTHON:-python3}" -OB "$here/vector_scalar.py" "--$1" --image "$image" --kind "$kind" --mutations ;;
+            sh "$here/vector_scalar.sh" "--$1" --image "$image" --kind "$kind" --mutations ;;
         caller) sh "$here/vector_caller.sh" --image "$image" --kind "$kind" --mutations ;;
         execution) sh "$here/vector_execution.sh" --sdk "$sdk" --image "$image" --kind "$kind" ;;
         fields) sh "$here/vector_fields.sh" --image "$image" --kind "$kind" --sail "$sail" --mutations ;;

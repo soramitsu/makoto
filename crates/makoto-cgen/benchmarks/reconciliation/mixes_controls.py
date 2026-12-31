@@ -49,7 +49,7 @@ def check_oracle(out, tmp, body):
         shutil.copyfile(out / name, tmp / name)
     _, cmd = mixes.compile_commands(True)
     subprocess.run([*cmd, "--cfg", "broken_oracle"], check=True, cwd=tmp)
-    mixes.require(mixes.arm.linked(tmp / "measure") == body, "different control instructions")
+    mixes.require(mixes.linked(tmp / "measure") == body, "different control instructions")
     run = subprocess.run(["./measure", "4"], cwd=tmp, capture_output=True, text=True)
     mixes.require(run.returncode != 0 and "prefix mismatch for retail" in run.stderr,
                   "expected the wrong credit to fail on retail preflight")
@@ -70,7 +70,7 @@ def check_reference(base, tmp, body, fixture):
     for cmd in mixes.compile_commands(True):
         subprocess.run(cmd, cwd=tmp, check=True)
     mixes.require(mixes.digest(tmp / "kernel.o") == fixture.obj and
-                  mixes.arm.linked(tmp / "measure") == body, "different batch implementation")
+                  mixes.linked(tmp / "measure") == body, "different batch implementation")
     actual = subprocess.check_output(["./measure"], cwd=tmp, text=True)
     mixes.require(actual.splitlines()[:-1] == (base / "measurement.log").read_text().splitlines()[:10],
                   "changed functional check result")

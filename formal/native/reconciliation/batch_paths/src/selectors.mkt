@@ -1,0 +1,322 @@
+use std::byte_writer::Writer;
+use std::byte_writer::finish;
+use std::byte_writer::number;
+use std::byte_writer::put;
+use std::byte_writer::writer;
+use std::json::item;
+use std::json_value::signed;
+use std::little_endian::load32;
+use solver_terms::argument;
+use solver_terms::arity;
+use solver_terms::choose;
+use solver_terms::cone;
+use solver_terms::constant;
+use solver_terms::extract;
+use solver_terms::graph;
+use solver_terms::is;
+use solver_terms::pair;
+use solver_terms::parameter;
+use solver_terms::resize;
+use solver_terms::size;
+use solver_terms::terms;
+use solver_terms::unary;
+use solver_terms::variable;
+use solver_terms::width;
+use batch_words::against;
+use batch_words::copied;
+use batch_words::every;
+use batch_words::flip;
+use batch_words::keep;
+use batch_words::wider;
+use batch_machine::Fixed;
+use batch_machine::Machine;
+use batch_machine::deny;
+use batch_machine::read;
+use batch_machine::step;
+use batch_model::all_read;
+use batch_model::entry_machine;
+use batch_model::fixed;
+use batch_model::layout;
+use batch_model::model;
+use batch_model::row_step;
+
+pub fn selection(t: &mut Terms, m: &Model, count: usize) -> Option<()> {
+    if m.kinds.len() == 0 { return None; }
+    let mut roots = copied(&m.kinds)?;
+    let first = roots.len();
+    keep(&mut roots,count)?;
+    let bounds = [first,roots.len()];
+    let doc = graph(&mut t,&roots,&bounds)?;
+    print_bytes(&doc);
+    Some(())
+}
+
+pub fn row() -> Option<Vec<u8>> {
+    let mut t = terms();
+    let m = model(&mut t)?;
+    let mut roots: Vec<usize> = vec_new();
+    for i in 0usize..12 { keep(&mut roots,m.live[i])?; }
+    for i in 0usize..8 { keep(&mut roots,m.row[i])?; }
+    let remaining = variable(&mut t,b"remaining",64)?;
+    keep(&mut roots,remaining)?;
+    let mixed = variable(&mut t,b"use_mixed",0)?;
+    keep(&mut roots,mixed)?;
+    let first = roots.len();
+    let next = row_step(&mut t,&m,m.live,false)?;
+    for i in 0usize..13 { keep(&mut roots,next[i])?; }
+    let bounds = [first,roots.len()];
+    let doc = graph(&mut t,&roots,&bounds)?;
+    if doc.len() == 0 { return None; }
+    Some(doc)
+}
+
+// Name an operator of two inputs for each output of the truth table.
+fn table(t: &mut Terms, out: &mut Vec<usize>, x: usize, y: usize) -> Option<()> uses alloc {
+    let sum = pair(&mut t,b"bvadd",x,y)?;
+    keep(&mut out,sum)?;
+    let difference = pair(&mut t,b"bvsub",x,y)?;
+    keep(&mut out,difference)?;
+    let both = pair(&mut t,b"bvand",x,y)?;
+    keep(&mut out,both)?;
+    let either = pair(&mut t,b"bvor",x,y)?;
+    keep(&mut out,either)?;
+    let inverse = unary(&mut t,b"bvnot",x)?;
+    keep(&mut out,inverse)?;
+    let top = against(&mut t,b"bvlshr",x,3)?;
+    keep(&mut out,top)?;
+    let gone = against(&mut t,b"bvlshr",x,4)?;
+    keep(&mut out,gone)?;
+    let longer = resize(&mut t,x,6)?;
+    keep(&mut out,longer)?;
+    let joined = pair(&mut t,b"concat",x,y)?;
+    let middle = extract(&mut t,5,2,joined)?;
+    keep(&mut out,middle)
+}
+
+fn comparisons(t: &mut Terms, out: &mut Vec<usize>, x: usize, y: usize) -> Option<()> uses alloc {
+    let same = pair(&mut t,b"=",x,y)?;
+    keep(&mut out,same)?;
+    let other = pair(&mut t,b"distinct",x,y)?;
+    keep(&mut out,other)?;
+    let less = pair(&mut t,b"bvult",x,y)?;
+    keep(&mut out,less)?;
+    let most = pair(&mut t,b"bvule",x,y)?;
+    keep(&mut out,most)?;
+    let more = pair(&mut t,b"bvugt",x,y)?;
+    keep(&mut out,more)?;
+    let least = pair(&mut t,b"bvuge",x,y)?;
+    keep(&mut out,least)?;
+    let larger = choose(&mut t,less,y,x)?;
+    keep(&mut out,larger)
+}
+
+pub fn operators() -> Option<Vec<u8>> {
+    let mut t = terms();
+    let x = variable(&mut t,b"x",4)?;
+    let y = variable(&mut t,b"y",4)?;
+    let mut roots: Vec<usize> = vec_new();
+    keep(&mut roots,x)?;
+    keep(&mut roots,y)?;
+    table(&mut t,&mut roots,x,y)?;
+    comparisons(&mut t,&mut roots,x,y)?;
+    let left = against(&mut t,b"=",x,0)?;
+    let right = against(&mut t,b"=",y,0)?;
+    let pairs = [left,right];
+    let both = every(&mut t,&pairs)?;
+    keep(&mut roots,both)?;
+    let either = pair(&mut t,b"or",left,right)?;
+    keep(&mut roots,either)?;
+    let implied = pair(&mut t,b"=>",left,right)?;
+    keep(&mut roots,implied)?;
+    let differs = flip(&mut t,left)?;
+    keep(&mut roots,differs)?;
+    let bounds = [2usize,roots.len()];
+    let doc = graph(&mut t,&roots,&bounds)?;
+    if doc.len() == 0 { return None; }
+    Some(doc)
+}
+
+fn operator(t: &Terms, a: usize) -> usize {
+    if is(&t,a,b"extract") { return 2; }
+    if is(&t,a,b"concat") { return 3; }
+    if is(&t,a,b"bvor") { return 4; }
+    if is(&t,a,b"bvadd") { return 5; }
+    if is(&t,a,b"bvand") { return 6; }
+    if is(&t,a,b"zero_extend") { return 7; }
+    if is(&t,a,b"bvnot") { return 8; }
+    if is(&t,a,b"ite") { return 9; }
+    if is(&t,a,b"=") { return 10; }
+    0
+}
+
+fn index_of(list: &[usize], a: usize) -> usize {
+    for i in 0usize..list.len() { if list[i] == a { return i; } }
+    list.len()
+}
+
+// One row of the shared expression: tag, width and three arguments.
+fn shared_row(t: &Terms, out: &mut Writer, kinds: &[usize], places: &[usize], a: usize) -> Option<()> uses alloc {
+    let bits = width(&t,a)?;
+    let size = if bits == 0 { 1 } else { bits };
+    let input = index_of(&kinds,a);
+    if input < kinds.len() {
+        put(&mut out,b"[0,");
+        number(&mut out,size as u64);
+        put(&mut out,b",");
+        number(&mut out,input as u64);
+        put(&mut out,b",0,0]");
+        return Some(());
+    }
+    let known = constant(&t,a);
+    if bits > 0 && known != None {
+        // No instruction makes a literal above 64 bits.
+        let value = constant(&t,a)?;
+        if value[1] != 0 { return None; }
+        put(&mut out,b"[1,");
+        number(&mut out,size as u64);
+        put(&mut out,b",");
+        number(&mut out,value[0]);
+        put(&mut out,b",0,0]");
+        return Some(());
+    }
+    let tag = operator(&t,a);
+    let wanted = if tag == 2 || tag == 7 || tag == 8 { 1usize } else if tag == 9 { 3 } else { 2 };
+    if tag == 0 || arity(&t,a) != wanted { return None; }
+    put(&mut out,b"[");
+    number(&mut out,tag as u64);
+    put(&mut out,b",");
+    number(&mut out,size as u64);
+    for k in 0usize..wanted {
+        let b = argument(&t,a,k)?;
+        if b >= places.len() { return None; }
+        put(&mut out,b",");
+        number(&mut out,places[b] as u64);
+    }
+    if tag == 2 {
+        let low = parameter(&t,a,1)?;
+        put(&mut out,b",");
+        number(&mut out,low as u64);
+    }
+    let used = if tag == 2 { 2usize } else { wanted };
+    for k in used..3 { put(&mut out,b",0"); }
+    put(&mut out,b"]");
+    Some(())
+}
+
+fn expression(t: &mut Terms, m: &Model, count: usize) -> Option<()> uses alloc,io {
+    let root = [count];
+    let order = cone(&mut t,&root)?;
+    let mut places: Vec<usize> = vec_new();
+    for i in 0usize..size(&t) { keep(&mut places,0)?; }
+    let mut out = writer();
+    put(&mut out,b"[");
+    for i in 0usize..order.len() {
+        if i >= order.len() { return None; }
+        let a = order[i];
+        if a >= places.len() { return None; }
+        places[a] = i;
+        if i > 0 { put(&mut out,b","); }
+        let done = shared_row(&t,&mut out,&m.kinds,&places,a);
+        if done == None { eprint_bytes(b"unexpected selector expression\n"); return None; }
+    }
+    put(&mut out,b"]");
+    let text = finish(out)?;
+    print_bytes(&text);
+    Some(())
+}
+
+// The condition of each load: one byte, and then sixteen at a time.
+fn bound(t: &mut Terms, count: usize, i: usize) -> Option<usize> uses alloc {
+    if i == 0 { return against(&mut t,b"bvugt",count,0); }
+    against(&mut t,b"bvuge",count,(i as u64)*%16+%1)
+}
+
+#[derive(Copy)]
+struct Plan { gate: i64, entry: i64, stop: i64, target: i64 }
+
+// The shape test, the gate and the selector have no other exits.
+fn reach(t: &mut Terms, m: &Model, s: &mut Machine, raw: &[u8], plan: Plan) -> Option<usize> uses alloc {
+    let gate = plan.gate;
+    let entry = plan.entry;
+    let stop = plan.stop;
+    let known = fixed(&m,true)?;
+    let count = raw.len()/4;
+    if gate > 4096 || stop > 4096 || count > 1008 { return None; }
+    if gate < 0 || entry < 0 || stop < 0 || gate >= count as i64 || stop+1 >= count as i64 { return None; }
+    let last = m.lengths[7];
+    let equal = pair(&mut t,b"=",last,m.lengths[0])?;
+    let different = flip(&mut t,equal)?;
+    let mut checked = false;
+    for i in 0usize..gate as usize {
+        let pc = i as i64;
+        let jump = step(&mut t,&known,&mut s,pc,load32(&raw,(pc as usize)*4))?;
+        if jump.kind == 0 { continue; }
+        if jump.kind == 1 || (entry <= jump.target && jump.target <= stop) {
+            deny(&mut s,b"unexpected selector edge");
+            return None;
+        }
+        if jump.test == different { checked = true; }
+    }
+    if !checked { deny(&mut s,b"missing equality of kind and flag lengths"); return None; }
+    for i in 0usize..s.reads.len() {
+        if i >= s.reads.len() { return None; }
+        if s.reads[i] != 0 { deny(&mut s,b"sample reads before the size check"); return None; }
+    }
+    let many = against(&mut t,b"bvuge",last,1024)?;
+    let test = step(&mut t,&known,&mut s,gate,load32(&raw,(gate as usize)*4))?;
+    if test.kind != 2 || test.target != entry || test.test != many { deny(&mut s,b"sample gate"); return None; }
+    for i in 0usize..stop as usize {
+        let pc = i as i64;
+        if pc < entry { continue; }
+        let next = step(&mut t,&known,&mut s,pc,load32(&raw,(pc as usize)*4))?;
+        if next.kind != 0 { deny(&mut s,b"unexpected control flow in selector"); return None; }
+    }
+    if !all_read(&s) { deny(&mut s,b"sample read set"); return None; }
+    let mut bounds = s.safety.len() == 17;
+    for i in 0usize..s.safety.len() {
+        let wanted = bound(&mut t,m.lengths[0],i)?;
+        if s.safety[i] != wanted { bounds = false; }
+    }
+    if !bounds { deny(&mut s,b"sample bounds"); return None; }
+    let sampled = read(&mut t,&mut s,8,64)?;
+    if sampled.space != 0 { deny(&mut s,b"unexpected selector expression"); return None; }
+    let compare = step(&mut t,&known,&mut s,stop,load32(&raw,(stop as usize)*4))?;
+    if compare.kind != 0 { deny(&mut s,b"expected compare"); return None; }
+    let enough = against(&mut t,b"bvuge",sampled.at,96)?;
+    let edge = step(&mut t,&known,&mut s,stop+1,load32(&raw,(stop as usize + 1)*4))?;
+    if edge.kind != 2 || edge.target != plan.target || edge.test != enough { deny(&mut s,b"sample threshold"); return None; }
+    Some(sampled.at)
+}
+
+fn place(doc: &[u8], k: usize) -> Option<i64> {
+    let at = signed(&doc,item(&doc,0,k))?;
+    if at < -4096 || at > 4096 { return None; }
+    Some(at)
+}
+
+pub fn sample(raw: &[u8], doc: &[u8], shared: bool) -> Option<()> {
+    let places = std::json_value::array_offsets(&doc,0)?;
+    if places.len() != 4 { return None; }
+    let gate = place(&doc,0)?;
+    let entry = place(&doc,1)?;
+    let stop = place(&doc,2)?;
+    let target = place(&doc,3)?;
+    let plan = Plan { gate:gate, entry:entry, stop:stop, target:target };
+    let at = layout(raw.len()/4);
+    if raw.len() % 4 != 0 || at.frame == 0 { return None; }
+    let mut t = terms();
+    let m = model(&mut t)?;
+    let mut s = entry_machine(&mut t,at.frame)?;
+    let count = reach(&mut t,&m,&mut s,&raw,plan);
+    match count {
+        None => {
+            eprint_bytes(&s.reason);
+            eprint_bytes(b"\n");
+            None
+        },
+        Some(count) => {
+            if shared { return expression(&mut t,&m,count); }
+            selection(&mut t,&m,count)
+        },
+    }
+}

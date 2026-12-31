@@ -9,7 +9,7 @@ from tempfile import TemporaryDirectory
 
 import valid_first
 import valid_first_rust as matched
-from core_binding import encoded, run_checker
+from run import encoded, native
 
 SOURCES = {
     **valid_first.SOURCES,
@@ -58,7 +58,7 @@ def compare(first, repeat, build=BUILD, *, exclude=()):
     reports = [matched.replay(root, build, seen=seen) for root in (first, repeat)]
     # Compare the complete ordered paired clocks, including the slow samples.
     clocks = encoded([list(seen), list(exclude)])
-    counts = json.loads(run_checker("reconciliation/payment_links", ["blocks"], [clocks]))
+    counts = json.loads(native("payment_links", "blocks", "-", data=clocks))
     runs = [r for report in reports for r in report["runs"].values()]
     names = list(runs[0]["tests"])
     matched.require(all(list(r["tests"]) == names for r in runs),

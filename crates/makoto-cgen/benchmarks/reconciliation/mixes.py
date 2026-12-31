@@ -13,12 +13,10 @@ import subprocess
 import sys
 
 import paired_stats
-from run import compile_commands
+from run import compile_commands, encoded, native
 
 HERE = Path(__file__).resolve().parent
 READERS = HERE.parents[3] / "formal/native/reconciliation"
-sys.path.insert(0, str(READERS))
-import arm
 
 # Tie the comparison to the archived release even when the source checkout moves.
 SOURCES = {
@@ -46,6 +44,24 @@ def require(ok, reason):
 
 def digest(path):
     return sha256(path.read_bytes()).hexdigest()
+
+
+def batch(mode, path, *symbols):
+    """Read a linked executable with the native image host. It is never run."""
+    return native("batch", mode, path, *symbols)
+
+
+def linked(path):
+    return batch("body", path)
+
+
+def functions(path, *symbols):
+    """Read the entry and the instructions of each symbol or *suffix from one copy."""
+    return [(entry, bytes.fromhex(code)) for entry, code in json.loads(batch("code", path, *symbols))]
+
+
+def signed(x, width):
+    return x - (1 << width) if x >> (width - 1) else x
 
 
 @dataclass(frozen=True)
@@ -141,7 +157,7 @@ def check_inputs(base, fixture=ORIGINAL):
         require(index["files"][file] == digest(base / file) == wanted,
                 f"wrong 7f2d9dfc input {file}")
     require(compile_commands(True) == index["commands"], "build flags changed")
-    body = arm.linked(base / "measure")
+    body = linked(base / "measure")
     require(sha256(body).hexdigest() == fixture.body, "baseline body changed")
     return body
 
@@ -201,7 +217,7 @@ def measure(base, out, samples, body, fixture=ORIGINAL):
     for cmd in commands:
         subprocess.run(cmd, cwd=out, check=True)
     require(digest(out / "kernel.o") == fixture.obj, "different C object")
-    require(arm.linked(out / "measure") == body, "different linked instructions")
+    require(linked(out / "measure") == body, "different linked instructions")
     executable = digest(out / "measure")
     before = os.getloadavg()
     with (out / "measurement.log").open("xb") as log:
@@ -223,7 +239,7 @@ def replay(out, body, fixture=ORIGINAL, *, seen=None):
     require(data["files"] == {name: digest(out / name) for name in FILES}, "archive changed")
     for name, expected in {**fixture.inputs, "main.rs": digest(HERE / "mixes.rs")}.items():
         require(data["files"][name] == expected, f"wrong benchmark input {name}")
-    require(arm.linked(out / "measure") == body, "different linked instructions")
+    require(linked(out / "measure") == body, "different linked instructions")
     report = summarize(out, data["samples"], seen=seen)
     expected = (json.dumps(report, indent=2, allow_nan=False) + "\n").encode()
     require(expected == (out / "report.json").read_bytes(), "summary disagreement")
@@ -292,7 +308,7 @@ def recipe():
 
 def main():
     if sys.argv[1:] == ["--recipe"]:
-        sys.stdout.buffer.write(arm.encoded(recipe()))
+        sys.stdout.buffer.write(encoded(recipe()))
         return
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("baseline", type=Path, help="primary run directory from run.py")

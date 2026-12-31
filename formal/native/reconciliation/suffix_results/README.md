@@ -1,14 +1,13 @@
 # Scalar publication checks
 
-Run from the repository root with Kamotsu from this checkout. The
-[linked checks](../grouped-arm64.md#reproduction) describe the Python
-environment for Capstone and Z3.
+Run from the repository root with Kamotsu from this checkout and Z3.
+The [scalar program](../scalar_suffix/README.md) lists its settings.
 
 ```sh
 d=formal/native/reconciliation
 sh "$d/suffix_results/test.sh"
-"$py" -OB "$d/vector_scalar.py" --result --controls
-"$py" -OB "$d/vector_scalar.py" --result --kind chain --image "$image" --mutations
+sh "$d/vector_scalar.sh" --result --controls
+sh "$d/vector_scalar.sh" --result --kind chain --image "$image" --mutations
 ```
 
 Use `--kind slices` and its matching image for the second layout.
@@ -19,8 +18,8 @@ returns. A direct fast return publishes the accepted prefix. A checked
 return can also advance by one row. The mixed loop must refute both
 normalizations and the complement, including malformed rows.
 
-[The observer](../vector_scalar.py) supplies the Capstone access analysis
-and substitutes the independent [row and publication equations](../adaptive_proof.py).
+[The observer](../scalar_suffix/README.md) follows the instructions and
+substitutes the independent [row and publication equations](../batch_machine/README.md).
 It proves the two universal carry identities before rewriting any
 expression. A timeout or an unknown verdict fails the check. The native
 reader reconciles the solver groups with the access path counts, requires

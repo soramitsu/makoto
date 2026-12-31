@@ -38,8 +38,8 @@ sh "$d/vector_isa.sh" --controls --engine "$engine"
 sh "$d/linked_caller/test.sh" "$Z3"
 sh "$d/vector_caller.sh" --controls --engine "$engine"
 sh "$d/suffix_results/test.sh"
-"$py" -OB "$d/vector_scalar.py" --result --controls
-"$py" -OB "$d/vector_scalar.py" --selector --controls
+sh "$d/vector_scalar.sh" --result --controls
+sh "$d/vector_scalar.sh" --selector --controls
 ```
 
 The [entry, step and scalar checks](vector_paths/README.md) replay 89
@@ -52,9 +52,9 @@ sh "$d/vector_paths/test.sh"
 sh "$d/vector_proof/test.sh"
 sh "$d/vector_proof/run.sh" entry --controls
 sh "$d/vector_proof/run.sh" step --controls
-"$py" -OB "$d/vector_scalar.py" --controls
+sh "$d/vector_scalar.sh" --controls
 # With the grouped timing archives installed
-"$py" -OB "$d/vector_scalar.py" --controls target/services-02/niuepay-vector
+sh "$d/vector_scalar.sh" --controls target/services-02/niuepay-vector
 ```
 
 A checker that ends with status 0 and prints nothing has failed.
@@ -307,7 +307,7 @@ leave the previous totals and cursor available for the scalar call.
 | [Entry and return](vector_proof/src/entry.mkt) | 0–71 and 412–421 | Eight shape decisions, 96-byte ledger, short path, register restoration and return count |
 | [Vector step](vector_proof/src/step.mkt) | 72–279 | 26 loaded values, 400 input bytes per step, 11 vector accumulators, loop bounds, masks and exits |
 | [Commit and suffix](vector_proof/src/commit.mkt) | 280–411 | Seven guards, rollback, two 64-bit counts, five 128-bit sums and all eight suffix arguments |
-| [Scalar access](vector_scalar.py) | 1,527 words | Twelve impossible edges exclude 472 words. All 1,055 remaining words have access, stack and progress checks |
+| [Scalar access](scalar_suffix/README.md) | 1,527 words | Twelve impossible edges exclude 472 words. All 1,055 remaining words have access, stack and progress checks |
 | [Scalar arithmetic](suffix_results/README.md) | Same scalar function | 55 paths, 64 arithmetic refutations and two carry identities for the checked and fast loops |
 | [Scalar selector](vector_checks/src/selector.mkt) | 577 of the scalar words | 256 adjacent changes across 257 bytes and the exact 1,024-row and 96-change thresholds |
 | [Chain caller](linked_caller/README.md) | 479 additional words | Thunk, closure, adapter, 16 ranges, 32 mismatch edges, assertion setup, atomic increment and both outgoing calls |

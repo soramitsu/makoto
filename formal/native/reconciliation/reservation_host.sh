@@ -12,11 +12,34 @@ reservation_init() {
     : >"$work/empty"
 }
 
+# A program that ends with status 0 but prints nothing has not answered.
+# This is the rule of run_checker in core_binding.py, with its text.
+answered() {
+    [[ ! -s $1 ]] || return 0
+    echo 'invalid Core inputs' >&2
+    return 1
+}
+# Pass on the answer of one program, never of a function with more steps:
+# errexit is off inside. The status of a failed program is kept.
+reply() {
+    local held
+    held=$(mktemp "$work/reply.XXXXXXXX") || return 1
+    "$@" >"$held" || return
+    answered "$held" && cat "$held" && rm -f "$held"
+}
+# The same for a decimal number.
+number() {
+    local digits
+    digits=$(reply "$@") || return
+    [[ $digits =~ ^[0-9]+$ ]] || { echo 'invalid Core inputs' >&2; return 1; }
+    echo "$digits"
+}
+
 build_reader() {
     local package=$1 src=$here/$1
     case $package in
         image|s1_package|batch_controls) src=$here/../$package ;;
-        baseline_checks|adaptive_release|payment_links|batch_release|column_controls|replay|projection_inputs|boundary_words|bridge_calls|lifetime_events) ;;
+        archive_replay|path_formulas|adaptive_rows|baseline_checks|adaptive_release|payment_links|batch_release|column_controls|replay|projection_inputs|boundary_words|bridge_calls|lifetime_events) ;;
         lean_schedule|goal_transitions|count_projection|closure_checks|archive_mutations|caller_consistency|stack_checks|deferred_checks|caller_checks|delta_rows|batch_adapter|batch_walk|llvm_batch) ;;
         boundary_bindings|acquire_words|reservation_words|proof_series|refill_words|lifetime_words|seed_words|capture_rows|measured_code|bounded_words|timed_closure) ;;
         *) return 2 ;;
@@ -36,8 +59,8 @@ load_reservation() {
     RESERVATION_WORDS=${RESERVATION_WORDS:-$(build_reader reservation_words)}
     mkdir "$out"
     cp "$directory/project" "$out/project"
-    "$MAKOTO_IMAGE_READER" index "$out/project" >"$out/index"
-    "$MAKOTO_IMAGE_READER" code "$out/project" "$here/boundary_bindings/reservation.json" >"$out/code"
-    "$BOUNDARY_BINDINGS" reservation "$out/index" "$out/code" "$out/project" >"$out/layout"
-    "$RESERVATION_WORDS" bind "$out/layout" >"$out/image"
+    reply "$MAKOTO_IMAGE_READER" index "$out/project" >"$out/index"
+    reply "$MAKOTO_IMAGE_READER" code "$out/project" "$here/boundary_bindings/reservation.json" >"$out/code"
+    reply "$BOUNDARY_BINDINGS" reservation "$out/index" "$out/code" "$out/project" >"$out/layout"
+    reply "$RESERVATION_WORDS" bind "$out/layout" >"$out/image"
 }
