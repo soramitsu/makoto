@@ -1,0 +1,263 @@
+// The manifest of a security packet and the reports that Lean has to give.
+use std::byte_writer::Writer;
+use std::byte_writer::finish;
+use std::byte_writer::put;
+use std::byte_writer::writer;
+use std::bytes::copy;
+use std::bytes::equal;
+use std::json_members::add;
+use std::json_members::add_unsigned;
+use std::json_members::add_value;
+use std::json_members::object;
+use std::json_order::sorted_ascii;
+use std::json_value::array_offsets;
+use std::json_value::encoded;
+use std::json_value::member_offsets;
+use std::json_value::string;
+use std::json_value::unsigned;
+
+fn member(doc: &[u8], at: usize, name: &[u8]) -> Option<usize> {
+    let own = std::json::field(&doc,at,&name);
+    if own >= doc.len() { return None; }
+    Some(own)
+}
+
+// Tell whether a line assigns a digest to one of the two pins.
+fn pinned(line: &[u8]) -> usize {
+    let head = if std::bytes::starts_with(&line,b"manifest=") { 9usize }
+        else if std::bytes::starts_with(&line,b"table=") { 6usize } else { 0usize };
+    if head == 0 || line.len() < head || line.len()-head != 64 { return 0; }
+    for i in head..line.len() {
+        if i >= line.len() { return 0; }
+        let c = line[i];
+        if !(c >= 48 && c <= 57 || c >= 97 && c <= 102) { return 0; }
+    }
+    head
+}
+
+fn unpinned(data: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let mut out = writer();
+    let mut from = 0usize;
+    let mut found = 0usize;
+    for i in 0usize..data.len()
+        invariant from <= i && found <= i
+    {
+        if data[i] != 10 { continue; }
+        if from > i { return None; }
+        let head = pinned(&data[from..i]);
+        if head > 0 && head <= i-from {
+            put(&mut out,&data[from..from+head]);
+            put(&mut out,b"<digest>\n");
+            found += 1;
+        } else { put(&mut out,&data[from..i+1]); }
+        from = i+1;
+    }
+    if from > data.len() || found != 2 { return None; }
+    put(&mut out,&data[from..data.len()]);
+    finish(out)
+}
+
+pub fn enter(out: &mut Vec<u8>, name: &[u8], data: &[u8]) -> Option<()> {
+    if name.len() == 0 { return None; }
+    if equal(&name,b"security_replay.sh") {
+        let text = unpinned(&data)?;
+        let own = std::sha256::hex(&text);
+        return add(&mut out,&name,&own,true);
+    }
+    let hash = std::sha256::hex(&data);
+    add(&mut out,&name,&hash,true)
+}
+
+// The names and the levels of a module, and whether the pins hold them.
+struct Claims { new: bool, names: Vec<u8>, levels: Vec<u8> }
+
+fn claims(pins: &[u8], plan: &[u8], module: &[u8]) -> Option<Claims> uses alloc {
+    let own = member(&pins,0,b"claims")?;
+    let at = std::json::field(&pins,own,&module);
+    if at < pins.len() { return listed(&pins,at,true); }
+    let known = member(&plan,0,b"extra")?;
+    let row = member(&plan,known,&module)?;
+    listed(&plan,row,false)
+}
+
+fn listed(doc: &[u8], at: usize, new: bool) -> Option<Claims> uses alloc {
+    let rows = array_offsets(&doc,at)?;
+    if rows.len() != 2 { return None; }
+    let names = string(&doc,rows[0])?;
+    let levels = string(&doc,rows[1])?;
+    let own = Claims { new:new, names:names, levels:levels };
+    Some(own)
+}
+
+pub fn expected(pins: &[u8], plan: &[u8], module: &[u8]) -> Option<Vec<u8>> {
+    let first = std::json_text::compact(&pins)?;
+    let second = std::json_text::compact(&plan)?;
+    let own = claims(&first,&second,&module)?;
+    let words = std::byte_fields::split_words(&own.names)?;
+    if words.len() != own.levels.len() || module.len() == 0 { return None; }
+    let mut out = writer();
+    for i in 0usize..words.len() {
+        if i >= words.len() || i >= own.levels.len() { return None; }
+        put(&mut out,b"'NiuePay.");
+        if own.new { put(&mut out,b"ArmSecurity"); } else { put(&mut out,&module); }
+        put(&mut out,b".");
+        put(&mut out,&words[i]);
+        let level = own.levels[i];
+        if level == 48 { put(&mut out,b"' does not depend on any axioms\n"); }
+        else if level == 49 { put(&mut out,b"' depends on axioms: [propext]\n"); }
+        else if level == 50 { put(&mut out,b"' depends on axioms: [propext, Quot.sound]\n"); }
+        else if level == 51 { put(&mut out,b"' depends on axioms: [propext, Classical.choice, Quot.sound]\n"); }
+        else { return None; }
+    }
+    let text = finish(out)?;
+    if text.len() == 0 { return None; }
+    Some(text)
+}
+
+// The number of conclusions of all modules, or of the new ones.
+fn total(pins: &[u8], plan: &[u8], recent: bool) -> Option<u64> uses alloc {
+    let at = member(&pins,0,b"leanchecker")?;
+    let rows = array_offsets(&pins,at)?;
+    let mut n = 0u64;
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        let module = string(&pins,rows[i])?;
+        let own = claims(&pins,&plan,&module)?;
+        let size = own.levels.len() as u64;
+        if size > 100000 || n > 1000000 { return None; }
+        if own.new || !recent { n += size; }
+    }
+    Some(n)
+}
+
+// The length of an array.
+fn size(doc: &[u8], name: &[u8]) -> Option<u64> uses alloc {
+    let at = member(&doc,0,&name)?;
+    let rows = array_offsets(&doc,at)?;
+    Some(rows.len() as u64)
+}
+
+pub fn summary(pins: &[u8], plan: &[u8], readers: &[u8], files: &[u8], security: &[u8], observed: &[u8])
+    -> Option<Vec<u8>>
+{
+    let fixed = std::json_text::compact(&pins)?;
+    let known = std::json_text::compact(&plan)?;
+    let record = std::json_text::compact(&security)?;
+    let results = std::json_text::compact(&observed)?;
+    let mut out: Vec<u8> = vec_new();
+    let names = std::byte_fields::split_words(b"arm sail model observations lean options leanchecker")?;
+    for i in 0usize..names.len() {
+        if i >= names.len() { return None; }
+        let at = member(&fixed,0,&names[i])?;
+        add_value(&mut out,&names[i],&fixed,at)?;
+    }
+    add(&mut out,b"readers_sha256",&readers,false)?;
+    add(&mut out,b"files_sha256",&files,false)?;
+    let whole = total(&fixed,&known,false)?;
+    add_unsigned(&mut out,b"conclusions",whole)?;
+    let recent = total(&fixed,&known,true)?;
+    add_unsigned(&mut out,b"new_conclusions",recent)?;
+    let operational = size(&record,b"controls")?;
+    add_unsigned(&mut out,b"operational_controls",operational)?;
+    let schema = size(&record,b"malformed")?;
+    add_unsigned(&mut out,b"schema_controls",schema)?;
+    let cases = member(&results,0,b"cases")?;
+    add_value(&mut out,b"native_cases",&results,cases)?;
+    let runs = member(&results,0,b"results")?;
+    add_value(&mut out,b"native_results",&results,runs)?;
+    let joined = object(&out)?;
+    let sorted = sorted_ascii(&joined)?;
+    let text = std::bytes::concat(&sorted,b"\n")?;
+    if text.len() == 0 { return None; }
+    Some(text)
+}
+
+fn plain(name: &[u8]) -> bool {
+    if name.len() == 0 || name.len() > 64 || name[0] == 46 { return false; }
+    for i in 0usize..name.len() {
+        let c = name[i];
+        if !(c >= 48 && c <= 57 || c >= 65 && c <= 90 || c >= 97 && c <= 122 || c == 46 || c == 95) { return false; }
+    }
+    true
+}
+
+pub fn observation(status: &[u8], out: &[u8], errors: &[u8]) -> Option<Vec<u8>> {
+    let code = std::decimal::canonical_u64(&status)?;
+    if code > 255 { return None; }
+    let mut items: Vec<u8> = vec_new();
+    std::json_array::add(&mut items,&status,false)?;
+    std::json_array::add(&mut items,&out,true)?;
+    std::json_array::add(&mut items,&errors,true)?;
+    let text = std::json_array::array(&items)?;
+    if text.len() == 0 { return None; }
+    Some(text)
+}
+
+pub fn names(record: &[u8], kind: &[u8]) -> Option<Vec<u8>> {
+    let doc = std::json_text::compact(&record)?;
+    let at = member(&doc,0,&kind)?;
+    let rows = member_offsets(&doc,at)?;
+    let mut out = writer();
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        let name = string(&doc,rows[i].key)?;
+        let hash = string(&doc,rows[i].value)?;
+        if !plain(&name) || hash.len() != 64 || !std::hex::is_lowercase(&hash) { return None; }
+        put(&mut out,&name);
+        put(&mut out,b" ");
+        put(&mut out,&hash);
+        put(&mut out,b"\n");
+    }
+    let text = finish(out)?;
+    if text.len() == 0 { return None; }
+    Some(text)
+}
+
+fn no(why: &mut Vec<u8>, text: &[u8]) -> Option<usize> uses alloc {
+    if why.len() == 0 {
+        let own = copy(&text)?;
+        let room = vec_try_reserve(&mut why,own.len());
+        if !room { return None; }
+        vec_extend_from_slice(&mut why,&own);
+    }
+    None
+}
+
+// Are two members equal as sorted JSON?
+fn alike(a: &[u8], x: &[u8], b: &[u8], y: &[u8]) -> Option<bool> uses alloc {
+    let first = member(&a,0,&x)?;
+    let second = member(&b,0,&y)?;
+    Some(std::json_value::same_encoded(&a,first,&b,second))
+}
+
+pub fn check(pins: &[u8], manifest: &[u8], files: &[u8], description: &[u8], security: &[u8], controls: &[u8],
+    why: &mut Vec<u8>) -> Option<Vec<u8>>
+{
+    let fixed = sorted_ascii(&pins)?;
+    let doc = sorted_ascii(&manifest)?;
+    let actual = sorted_ascii(&files)?;
+    let at = member(&doc,0,b"files_sha256")?;
+    if !std::json_value::same_encoded(&doc,at,&actual,0) { no(&mut why,b"changed packet file")?; }
+    let known = alike(&fixed,b"observations",&actual,b"observations.json")?;
+    if !known { no(&mut why,b"changed observations")?; }
+    let described = sorted_ascii(&description)?;
+    if !equal(&described,&doc) { no(&mut why,b"wrong summary or reader sources")?; }
+    let record = sorted_ascii(&security)?;
+    let agreed = alike(&record,b"sail",&record,b"generated")?;
+    if !agreed { no(&mut why,b"different semantic programs")?; }
+    let refused = sorted_ascii(&controls)?;
+    let bad = member(&record,0,b"malformed")?;
+    if !std::json_value::same_encoded(&record,bad,&refused,0) { no(&mut why,b"bad schema controls")?; }
+    let conclusions = member(&doc,0,b"conclusions")?;
+    let count = encoded(&doc,conclusions)?;
+    let cases = member(&doc,0,b"native_cases")?;
+    let runs = encoded(&doc,cases)?;
+    let mut out = writer();
+    put(&mut out,&count);
+    put(&mut out,b" conclusions, ");
+    put(&mut out,&runs);
+    put(&mut out,b" native inputs\n");
+    let text = finish(out)?;
+    if text.len() == 0 { return None; }
+    Some(text)
+}

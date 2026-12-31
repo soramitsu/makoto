@@ -1,0 +1,711 @@
+// The parts around the Arm security decisions: the storage they read, the
+// calls that ask for them, and their link to the register programs.
+use std::byte_writer::Writer;
+use std::byte_writer::finish;
+use std::byte_writer::put;
+use std::byte_writer::writer;
+use std::bytes::concat;
+use std::bytes::copy;
+use std::bytes::equal;
+use std::bytes::find;
+use std::bytes::starts_with;
+use words::commas;
+use words::held;
+use words::keep;
+use words::no;
+use words::no_name;
+use words::put_row;
+use words::recognize;
+use words::row;
+use words::spaces;
+use words::stripped;
+use words::table;
+use words::text;
+
+fn list(whole: &[u8]) -> Option<Vec<Vec<u8>>> uses alloc { std::byte_fields::split_words(&whole) }
+
+fn routines() -> Option<Vec<Vec<u8>>> uses alloc {
+    list(b"ELUsingAArch32 ELStateUsingAArch32 ELStateUsingAArch32K HaveAArch32EL IsSecureBelowEL3 SecurityStateAtEL CurrentSecurityState HaveRME HaveSecureState EffectiveSCR_EL3_NS Unreachable")
+}
+
+// Earlier records hold the bodies of these functions.
+fn prior() -> Option<Vec<Vec<u8>>> uses alloc {
+    list(b"HaveEL HaveSecureEL2Ext EL2Enabled HaveAArch64 SCR_GEN_read IsFeatureImplemented")
+}
+
+// These functions ask for a mode or for the security state.
+fn parents() -> Option<Vec<Vec<u8>>> uses alloc {
+    list(b"TranslationRegime TTBR0_read TTBR1_read IsSecureEL2Enabled VMID_read ELIsInHost")
+}
+
+fn asked(i: usize) -> Option<Vec<u8>> uses alloc {
+    if i == 0 { return copy(b"[\"EL3\",\"security\",\"EL3\"]"); }
+    if i < 3 { return copy(b"[\"EL3\",\"security\"]"); }
+    if i == 3 { return copy(b"[\"EL3\"]"); }
+    copy(b"[\"EL2\"]")
+}
+
+fn caller() -> Option<Vec<u8>> uses alloc { copy(b"AArch64_TranslateAddress") }
+
+fn pair() -> Option<Vec<u8>> uses alloc { copy(b"ztuple_z8z5boolzCz0z5boolz9") }
+
+fn signatures() -> Option<Table> uses alloc {
+    let mut t = table();
+    put_row(&mut t,b"ELUsingAArch32",b"bits(2) -> bool")?;
+    put_row(&mut t,b"ELStateUsingAArch32",b"forall ('secure : Bool).\n  (bits(2), bool('secure)) -> bool")?;
+    put_row(&mut t,b"ELStateUsingAArch32K",b"forall ('secure : Bool).\n  (bits(2), bool('secure)) -> (bool, bool)")?;
+    put_row(&mut t,b"HaveAArch32EL",b"bits(2) -> bool")?;
+    put_row(&mut t,b"IsSecureBelowEL3",b"unit -> bool")?;
+    put_row(&mut t,b"SecurityStateAtEL",b"bits(2) -> SecurityState")?;
+    put_row(&mut t,b"CurrentSecurityState",b"unit -> SecurityState")?;
+    put_row(&mut t,b"HaveRME",b"unit -> bool")?;
+    put_row(&mut t,b"HaveSecureState",b"unit -> bool")?;
+    put_row(&mut t,b"EffectiveSCR_EL3_NS",b"unit -> bits(1)")?;
+    put_row(&mut t,b"Unreachable",b"unit -> unit")?;
+    Some(t)
+}
+
+fn three(a: &[u8], b: &[u8], c: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let head = concat(&a,&b)?;
+    concat(&head,&c)
+}
+
+// Nonoverlapping occurrences, at most three.
+fn count(whole: &[u8], part: &[u8]) -> usize {
+    let mut n = 0usize;
+    let mut at = find(&whole,&part,0);
+    for i in 0usize..3 {
+        if at >= whole.len() || part.len() == 0 || whole.len()-at < part.len() { break; }
+        if n < 3 { n += 1; }
+        at = find(&whole,&part,at+part.len());
+    }
+    n
+}
+
+// Two functions have implementation-defined clauses in the other source.
+fn regular(names: &mut Vec<Vec<u8>>, patterns: &mut Vec<Vec<u8>>, all: &[Vec<u8>]) -> Option<()> uses alloc {
+    for i in 0usize..all.len() {
+        if equal(&all[i],b"HaveAArch32EL") || equal(&all[i],b"HaveEL") { continue; }
+        let pattern = three(b"function ",&all[i],b" [\\s\\S]*?^\\}")?;
+        entry(&mut names,&mut patterns,&all[i],&pattern)?;
+    }
+    Some(())
+}
+
+fn sail_plan(names: &mut Vec<Vec<u8>>, patterns: &mut Vec<Vec<u8>>) -> Option<()> uses alloc {
+    let first = routines()?;
+    regular(&mut names,&mut patterns,&first)?;
+    let second = parents()?;
+    regular(&mut names,&mut patterns,&second)?;
+    let third = prior()?;
+    regular(&mut names,&mut patterns,&third)?;
+    let last = list(b"AArch64_TranslateAddress")?;
+    regular(&mut names,&mut patterns,&last)?;
+    let signed = signatures()?;
+    for i in 0usize..signed.names.len() {
+        if i >= signed.names.len() || i >= signed.texts.len() { return None; }
+        let name = concat(b"val ",&signed.names[i])?;
+        let line = three(&name,b" : ",&signed.texts[i])?;
+        let own = parts::quoted(&line)?;
+        keep(&mut patterns,own)?;
+        keep(&mut names,name)?;
+    }
+    entry(&mut names,&mut patterns,b"SCR_EL3",b"bitfield SCR_EL3_Type\\s*:[^{}]+\\{[^{}]+\\}")?;
+    entry(&mut names,&mut patterns,b"SCR",b"bitfield SCR_Type\\s*:[^{}]+\\{[^{}]+\\}")?;
+    entry(&mut names,&mut patterns,b"ProcState",b"struct ProcState = \\{[^{}]+\\}")?;
+    entry(&mut names,&mut patterns,b"AccessDescriptor",b"struct AccessDescriptor = \\{[^{}]+\\}")?;
+    entry(&mut names,&mut patterns,b"PSTATE",b"register PSTATE : ProcState")
+}
+
+fn entry(names: &mut Vec<Vec<u8>>, patterns: &mut Vec<Vec<u8>>, name: &[u8], pattern: &[u8]) -> Option<()> uses alloc {
+    let own = copy(&name)?;
+    keep(&mut names,own)?;
+    let line = copy(&pattern)?;
+    keep(&mut patterns,line)
+}
+
+fn collect(out: &mut Table, whole: &[u8], names: &[Vec<u8>], patterns: &[Vec<u8>], why: &mut Vec<u8>) -> Option<()> uses alloc {
+    let found = parts::declared(&whole,&patterns,&mut why)?;
+    for i in 0usize..found.len() {
+        if i >= names.len() || i >= found.len() { return None; }
+        put_row(&mut out,&names[i],&found[i])?;
+    }
+    Some(())
+}
+
+pub fn extracted(base: &[u8], impdefs: &[u8], model: &[u8], spans: &[u8], written: &mut Table, code: &mut Table,
+                 places: &mut Table, why: &mut Vec<u8>) -> Option<()> {
+    let mut names: Vec<Vec<u8>> = vec_new();
+    let mut patterns: Vec<Vec<u8>> = vec_new();
+    parts::decoded(&base,&mut why)?;
+    parts::decoded(&impdefs,&mut why)?;
+    sail_plan(&mut names,&mut patterns)?;
+    collect(&mut written,&base,&names,&patterns,&mut why)?;
+    let mut own: Vec<Vec<u8>> = vec_new();
+    let mut lines: Vec<Vec<u8>> = vec_new();
+    entry(&mut own,&mut lines,b"HaveAArch32EL",b"function HaveAArch32EL.+")?;
+    entry(&mut own,&mut lines,b"HaveEL",b"function HaveEL.+")?;
+    collect(&mut written,&impdefs,&own,&lines,&mut why)?;
+    bodies(&mut code,&model,&spans,&mut why)?;
+    let last = caller()?;
+    let stop = concat(b"z",&last)?;
+    let at = parts::span(&spans,&stop,model.len(),&mut why)?;
+    let end = at[0];
+    if end > model.len() { return None; }
+    parts::decoded(&model[0..end],&mut why)?;
+    let mut heads: Vec<Vec<u8>> = vec_new();
+    let mut forms: Vec<Vec<u8>> = vec_new();
+    entry(&mut heads,&mut forms,b"ProcState",b"struct zProcState \\{[^{}]+\\};")?;
+    entry(&mut heads,&mut forms,b"AccessDescriptor",b"struct zAccessDescriptor \\{[^{}]+\\};")?;
+    entry(&mut heads,&mut forms,b"PSTATE",b"struct zProcState zPSTATE;")?;
+    let both = pair()?;
+    let form = three(b"struct ",&both,b" \\{[^{}]+\\};")?;
+    entry(&mut heads,&mut forms,&both,&form)?;
+    collect(&mut code,&model[0..end],&heads,&forms,&mut why)?;
+    place(&mut places,&base,&written,&code,b"ELStateUsingAArch32",b"assert(known);",&mut why)?;
+    place(&mut places,&base,&written,&code,b"Unreachable",b"assert(false)",&mut why)?;
+    place(&mut places,&base,&written,&code,b"SecurityStateAtEL",b"assert(EL != EL2 | EL2Enabled());",&mut why)?;
+    if places.names.len() == 0 { return None; }
+    Some(())
+}
+
+fn bodies(code: &mut Table, model: &[u8], spans: &[u8], why: &mut Vec<u8>) -> Option<()> uses alloc {
+    let first = routines()?;
+    named(&mut code,&model,&spans,&first,&mut why)?;
+    let second = parents()?;
+    named(&mut code,&model,&spans,&second,&mut why)?;
+    let third = prior()?;
+    named(&mut code,&model,&spans,&third,&mut why)?;
+    let last = caller()?;
+    one(&mut code,&model,&spans,&last,b"z",&mut why)?;
+    one(&mut code,&model,&spans,b"z_get_SCR_EL3_Type_NSE",b"",&mut why)?;
+    one(&mut code,&model,&spans,b"z_get_SCR_EL3_Type_NS",b"",&mut why)?;
+    one(&mut code,&model,&spans,b"z_get_SCR_Type_NS",b"",&mut why)
+}
+
+fn named(code: &mut Table, model: &[u8], spans: &[u8], all: &[Vec<u8>], why: &mut Vec<u8>) -> Option<()> uses alloc {
+    for i in 0usize..all.len() { one(&mut code,&model,&spans,&all[i],b"z",&mut why)?; }
+    Some(())
+}
+
+fn one(code: &mut Table, model: &[u8], spans: &[u8], name: &[u8], prefix: &[u8], why: &mut Vec<u8>) -> Option<()> uses alloc {
+    let own = concat(&prefix,&name)?;
+    let at = parts::span(&spans,&own,model.len(),&mut why)?;
+    let from = at[0];
+    let to = at[1];
+    if from > to || to > model.len() { return None; }
+    let body = copy(&model[from..to])?;
+    put_row(&mut code,&name,&body)
+}
+
+fn decimal(out: &mut Writer, n: usize) uses alloc { std::byte_writer::number(&mut out,n as u64); }
+
+// The length of the line break at an offset, or zero. The places count
+// the breaks of Unicode text inside a function.
+fn line_break(text: &[u8], at: usize) -> usize
+    ensures result <= 3
+{
+    if at >= text.len() { return 0; }
+    let c = text[at];
+    if c == 13 && text.len()-at > 1 && text[at+1] == 10 { return 2; }
+    if (c >= 10 && c <= 13) || (c >= 28 && c <= 30) { return 1; }
+    if c == 194 && text.len()-at > 1 && text[at+1] == 133 { return 2; }
+    if c == 226 && text.len()-at > 2 && text[at+1] == 128 && (text[at+2] == 168 || text[at+2] == 169) { return 3; }
+    0
+}
+
+// The line of an assertion and its last parenthesis, as in the text that
+// the compiler gives to sail_assert.
+fn place(places: &mut Table, base: &[u8], written: &Table, code: &Table, name: &[u8], value: &[u8], why: &mut Vec<u8>)
+    -> Option<()> uses alloc
+{
+    let raw = text(&written,&name,&mut why)?;
+    let start = find(&base,&raw,0);
+    if start >= base.len() || raw.len() >= 0x100000000 { return None; }
+    let mut number = 1usize;
+    for i in 0usize..start {
+        if i < base.len() && base[i] == 10 && number < 1000000000 { number += 1; }
+    }
+    let mut from = 0usize;
+    let mut found = 0usize;
+    let mut row_number = 0usize;
+    let mut column = 0usize;
+    for i in 0usize..raw.len()+1 {
+        let size = if i < raw.len() { line_break(&raw,i) } else { 1 };
+        if size == 0 || size > 3 || i < from { continue; }
+        if i > raw.len() { return None; }
+        let line = stripped(&raw[from..i])?;
+        if equal(&line,&value) && found < 2 {
+            found += 1;
+            row_number = number;
+            column = shut(&raw,from,i);
+        }
+        from = i+size;
+        if number < 2000000000 { number += 1; }
+    }
+    if found != 1 { no_name(&mut why,b"wrong assertion source in ",&name)?; }
+    let mut out = writer();
+    put(&mut out,b"src/v8_base.sail:");
+    decimal(&mut out,row_number);
+    put(&mut out,b".");
+    decimal(&mut out,column);
+    put(&mut out,b"-");
+    decimal(&mut out,row_number);
+    put(&mut out,b".");
+    if column >= 0x100000000 { return None; }
+    decimal(&mut out,column+1);
+    let own = finish(out)?;
+    let body = text(&code,&name,&mut why)?;
+    let quote = three(b"\"",&own,b"\"")?;
+    if count(&body,b"sail_assert(") != 1 || count(&body,&quote) != 1 { no_name(&mut why,b"wrong assertion site in ",&name)?; }
+    put_row(&mut places,&name,&own)
+}
+
+// The column of the last closing parenthesis of a line.
+fn shut(raw: &[u8], from: usize, end: usize) -> usize {
+    let mut at = 0usize;
+    if from > end { return at; }
+    for i in from..end {
+        if i < raw.len() && i >= from && raw[i] == 41 { at = i-from; }
+    }
+    at
+}
+
+fn wordy(word: &[u8]) -> bool {
+    for i in 0usize..word.len() {
+        let c = word[i];
+        if c != 95 && !(c >= 48 && c <= 57) && !(c >= 65 && c <= 90) && !(c >= 97 && c <= 122) { return false; }
+    }
+    word.len() > 0
+}
+
+// The type of a record field in the generated model.
+fn converted(ty: &[u8], access: bool, why: &mut Vec<u8>) -> Option<Vec<u8>> uses alloc {
+    if ty.len() == 7 && starts_with(&ty,b"bits(") && ty[5] >= 49 && ty[5] <= 56 && ty[6] == 41 { return copy(b"uint64_t"); }
+    if equal(&ty,b"bool") { return copy(&ty); }
+    let kinds = list(b"MPAMinfo SecurityState AccessType MemAtomicOp CacheOp CacheType CacheOpScope VARange")?;
+    if !access || !held(&kinds,&ty) { no(&mut why,b"bad access type")?; }
+    if equal(&ty,b"MPAMinfo") { return copy(b"struct zMPAMinfo"); }
+    concat(b"enum z",&ty)
+}
+
+fn body(whole: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let open = find(&whole,b"{",0);
+    if open >= whole.len() { return None; }
+    let end = find(&whole,b"{",open+1);
+    let stop = find(&whole,b"}",open+1);
+    let last = if stop < end { stop } else { end };
+    if last > whole.len() || last < open+1 { return None; }
+    copy(&whole[open+1..last])
+}
+
+fn less(a: &[u8], b: &[u8]) -> bool {
+    for i in 0usize..a.len() {
+        if i >= a.len() || i >= b.len() { return false; }
+        if a[i] != b[i] { return a[i] < b[i]; }
+    }
+    a.len() < b.len()
+}
+
+fn quoted_is(doc: &[u8], at: usize, wanted: &[u8]) -> bool uses alloc {
+    let found = std::json_value::string(&doc,at);
+    match found { Some(own) => equal(&own,&wanted), None => false, }
+}
+
+// The place of the least name after the one at last, or of the first.
+fn following(t: &Table, last: usize) -> usize {
+    let mut best = usize::MAX;
+    for i in 0usize..t.names.len() {
+        if i >= t.names.len() { continue; }
+        if last < t.names.len() && !less(&t.names[last],&t.names[i]) { continue; }
+        if best >= t.names.len() || less(&t.names[i],&t.names[best]) { best = i; }
+    }
+    best
+}
+
+fn structure(written: &Table, code: &Table, key: &[u8], access: bool, why: &mut Vec<u8>) -> Option<usize> uses alloc {
+    let raw = text(&written,&key,&mut why)?;
+    let inner = body(&raw)?;
+    let items = commas(&inner)?;
+    let mut members = table();
+    for i in 0usize..items.len() {
+        if i >= items.len() { return None; }
+        let item = stripped(&items[i])?;
+        let sep = find(&item,b" : ",0);
+        if sep >= item.len() || item.len()-sep < 3 { no(&mut why,b"bad source declaration")?; return None; }
+        let name = copy(&item[0..sep])?;
+        let known = match row(&members,&name) { Some(at) => at, None => usize::MAX, };
+        if !wordy(&name) || known != usize::MAX { no(&mut why,b"bad source declaration")?; }
+        put_row(&mut members,&name,&item[sep+3..item.len()])?;
+    }
+    let form = shaped(&members,&key,access,&mut why)?;
+    let own = text(&code,&key,&mut why)?;
+    let bound = recognize(&form,&own,true,&mut why)?;
+    if bound.names.len() > 0 && bound.texts.len() == 0 { return None; }
+    if access {
+        if !typed(&members,b"el",b"bits(2)") || !typed(&members,b"ss",b"SecurityState") { no(&mut why,b"bad descriptor")?; }
+    } else {
+        if !typed(&members,b"EL",b"bits(2)") { no(&mut why,b"bad PSTATE.EL")?; }
+    }
+    Some(members.names.len())
+}
+
+// The record that the compiler prints for the fields.
+fn shaped(members: &Table, key: &[u8], access: bool, why: &mut Vec<u8>) -> Option<Vec<u8>> uses alloc {
+    let mut out = writer();
+    put(&mut out,b"struct z");
+    put(&mut out,&key);
+    put(&mut out,b" { ");
+    let mut last = usize::MAX;
+    for i in 0usize..members.names.len() {
+        let at = following(&members,last);
+        if at >= members.names.len() || at >= members.texts.len() { return None; }
+        let shape = converted(&members.texts[at],access,&mut why)?;
+        put(&mut out,&shape);
+        put(&mut out,b" z");
+        put(&mut out,&members.names[at]);
+        put(&mut out,b"; ");
+        last = at;
+    }
+    put(&mut out,b"};");
+    finish(out)
+}
+
+fn typed(members: &Table, name: &[u8], ty: &[u8]) -> bool {
+    let at = match row(&members,&name) { Some(i) => i, None => usize::MAX, };
+    at < members.texts.len() && equal(&members.texts[at],&ty)
+}
+
+// Compare the declarations and the caller. The answer counts the members.
+fn declarations(written: &Table, code: &Table, why: &mut Vec<u8>) -> Option<Vec<u8>> uses alloc {
+    let state = structure(&written,&code,b"ProcState",false,&mut why)?;
+    let access = structure(&written,&code,b"AccessDescriptor",true,&mut why)?;
+    let both = pair()?;
+    let form = three(b"struct ",&both,b" { bool ztup0; bool ztup1; };")?;
+    let own = text(&code,&both,&mut why)?;
+    let bound = recognize(&form,&own,true,&mut why)?;
+    if bound.names.len() > 0 && bound.texts.len() == 0 { return None; }
+    let left = text(&written,b"PSTATE",&mut why)?;
+    let right = text(&code,b"PSTATE",&mut why)?;
+    if !equal(&left,b"register PSTATE : ProcState") || !equal(&right,b"struct zProcState zPSTATE;") {
+        no(&mut why,b"wrong physical register")?;
+    }
+    let name = caller()?;
+    let source_caller = text(&written,&name,&mut why)?;
+    if count(&source_caller,b"let regime : Regime = TranslationRegime(accdesc.el);") != 1 ||
+        count(&source_caller,b"AArch64_GetTranslationStartInfo(regime, accdesc.ss, accdesc, va, size);") != 1 {
+        no(&mut why,b"changed Sail caller")?;
+    }
+    let target_caller = text(&code,&name,&mut why)?;
+    if !wired(&target_caller) { no(&mut why,b"wrong C caller sources")?; }
+    let mut out = writer();
+    put(&mut out,b"{\"AccessDescriptor\":");
+    decimal(&mut out,access);
+    put(&mut out,b",\"ProcState\":");
+    decimal(&mut out,state);
+    put(&mut out,b"}");
+    finish(out)
+}
+
+fn after(whole: &[u8], at: usize, part: &[u8]) -> usize {
+    if at > whole.len() || whole.len()-at < part.len() || part.len() == 0 { return usize::MAX; }
+    if !equal(&whole[at..at+part.len()],&part) { return usize::MAX; }
+    at+part.len()
+}
+
+fn digits_end(whole: &[u8], at: usize) -> usize {
+    if at >= whole.len() { return at; }
+    for i in at..whole.len() {
+        if i < whole.len() && (whole[i] < 48 || whole[i] > 57) { return i; }
+    }
+    whole.len()
+}
+
+// The place after one occurrence of the call sequence from an offset.
+// A 1, 2 or 3 after `$` binds a cell, and after `@` repeats it. A blank
+// stands for one and a tilde for any white space.
+fn sequence(whole: &[u8], from: usize, form: &[u8]) -> Option<usize> uses alloc {
+    let mut cells = [0usize;8];
+    let mut at = from;
+    let mut skip = 0usize;
+    for j in 0usize..form.len() {
+        if skip > 0 { skip -= 1; continue; }
+        let c = form[j];
+        if c == 126 { at = spaces(&whole,at); continue; }
+        if (c == 36 || c == 64) && j+1 < form.len() && form[j+1] >= 49 && form[j+1] <= 51 {
+            let k = (form[j+1]-49) as usize;
+            if k >= 3 { return None; }
+            skip = 1;
+            if c == 36 {
+                let end = digits_end(&whole,at);
+                if end <= at { return None; }
+                cells[2*k] = at;
+                cells[2*k+1] = end;
+                at = end;
+            } else {
+                let a = cells[2*k];
+                let b = cells[2*k+1];
+                if a >= b || b > whole.len() { return None; }
+                let next = after(&whole,at,&whole[a..b]);
+                if next == usize::MAX { return None; }
+                at = next;
+            }
+            continue;
+        }
+        if at >= whole.len() || whole[at] != c { return None; }
+        at += 1;
+    }
+    Some(at)
+}
+
+fn wired(whole: &[u8]) -> bool uses alloc {
+    let form = b"uint64_t zgaz3$1;~zgaz3@1 = zaccdesc.zel;~zregime = zTranslationRegime(zgaz3@1);~}~RECREATE(zTranslationStartInfo)(&zghz3$2);~{~enum zSecurityState zgaz3$3;~zgaz3@3 = zaccdesc.zss;~zAArch64_GetTranslationStartInfo(&zghz3@2, zregime, zgaz3@3, zaccdesc, zva, zsizze);";
+    let mut n = 0usize;
+    for i in 0usize..whole.len() {
+        if whole[i] != 117 { continue; }
+        let end = match sequence(&whole,i,&form) { Some(at) => at, None => 0, };
+        if end > i && n < 2 { n += 1; }
+    }
+    n == 1
+}
+
+fn same(record: &[u8], at: usize, body: &[u8]) -> bool uses alloc {
+    let own = std::sha256::hex(&body);
+    quoted_is(&record,at,&own)
+}
+
+// The recorded bodies of the functions around the decisions, and the
+// calls in them.
+fn link(written: &Table, code: &Table, record: &[u8], context: &[u8], why: &mut Vec<u8>) -> Option<()> uses alloc {
+    witness::linked(&record,&context,&mut why)?;
+    let source_hashes = std::json::field(&record,0,b"source_sha256");
+    let target_hashes = std::json::field(&record,0,b"generated_sha256");
+    let first = prior()?;
+    for i in 0usize..first.len() {
+        if i >= first.len() { return None; }
+        bound(&written,&code,&record,source_hashes,target_hashes,&first[i],&mut why)?;
+    }
+    let second = parents()?;
+    for i in 0usize..second.len() {
+        if i >= second.len() { return None; }
+        if i > 0 { bound(&written,&code,&record,source_hashes,target_hashes,&second[i],&mut why)?; continue; }
+        let row_at = std::json::field(&context,std::json::field(&context,0,b"bodies"),&second[i]);
+        let a = text(&written,&second[i],&mut why)?;
+        let b = text(&code,&second[i],&mut why)?;
+        if !same(&context,std::json::item(&context,row_at,0),&a) || !same(&context,std::json::item(&context,row_at,1),&b) {
+            no_name(&mut why,b"different binding for ",&second[i])?;
+        }
+    }
+    for i in 0usize..2 {
+        let name = if i == 0 { copy(b"SCR")? } else { copy(b"SCR_EL3")? };
+        let label = concat(&name,b"_Type")?;
+        let raw = text(&written,&name,&mut why)?;
+        if !same(&record,std::json::field(&record,source_hashes,&label),&raw) { no(&mut why,b"different Sail field declaration")?; }
+    }
+    for i in 0usize..second.len() {
+        if i >= second.len() { return None; }
+        let a = text(&written,&second[i],&mut why)?;
+        calls(&a,b"",&second[i],i,&mut why)?;
+        let b = text(&code,&second[i],&mut why)?;
+        calls(&b,b"z",&second[i],i,&mut why)?;
+    }
+    Some(())
+}
+
+fn bound(written: &Table, code: &Table, record: &[u8], source_hashes: usize, target_hashes: usize, name: &[u8], why: &mut Vec<u8>)
+    -> Option<()> uses alloc
+{
+    let a = text(&written,&name,&mut why)?;
+    let b = text(&code,&name,&mut why)?;
+    let label = concat(b"z",&name)?;
+    if !same(&record,std::json::field(&record,source_hashes,&name),&a) ||
+        !same(&record,std::json::field(&record,target_hashes,&label),&b) {
+        no_name(&mut why,b"different binding for ",&name)?;
+    }
+    Some(())
+}
+
+fn inside(c: u8) -> bool { c == 95 || (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c >= 128 }
+
+// The modes and security states that a function asks for, in order.
+fn calls(whole: &[u8], prefix: &[u8], name: &[u8], site: usize, why: &mut Vec<u8>) -> Option<()> uses alloc {
+    let using = concat(&prefix,b"ELUsingAArch32(")?;
+    let current = concat(&prefix,b"CurrentSecurityState(")?;
+    let second = concat(&prefix,b"EL2")?;
+    let third = concat(&prefix,b"EL3")?;
+    let mut out = writer();
+    put(&mut out,b"[");
+    let mut n = 0usize;
+    for i in 0usize..whole.len() {
+        if i > 0 && inside(whole[i-1]) { continue; }
+        let mut mode = true;
+        let mut from = after(&whole,i,&using);
+        if from == usize::MAX { mode = false; from = after(&whole,i,&current); }
+        if from > whole.len() { continue; }
+        let end = argument_end(&whole,from);
+        if end >= whole.len() || end < from || whole[end] != 41 { continue; }
+        if n > 0 { put(&mut out,b","); }
+        n = 1;
+        if mode {
+            let upper = equal(&whole[from..end],&second);
+            if !upper && !equal(&whole[from..end],&third) { no(&mut why,b"invalid mode argument")?; }
+            if upper { put(&mut out,b"\"EL2\""); } else { put(&mut out,b"\"EL3\""); }
+        } else {
+            let empty = end == from;
+            if prefix.len() == 0 && !empty { no(&mut why,b"invalid security call")?; }
+            if prefix.len() > 0 && !equal(&whole[from..end],b"UNIT") { no(&mut why,b"invalid security call")?; }
+            put(&mut out,b"\"security\"");
+        }
+    }
+    put(&mut out,b"]");
+    let found = finish(out)?;
+    let wanted = asked(site)?;
+    if !equal(&found,&wanted) { no_name(&mut why,b"changed sites in ",&name)?; }
+    Some(())
+}
+
+// The next parenthesis, or the end.
+fn argument_end(whole: &[u8], from: usize) -> usize {
+    if from >= whole.len() { return whole.len(); }
+    for i in from..whole.len() {
+        if i < whole.len() && (whole[i] == 40 || whole[i] == 41) { return i; }
+    }
+    whole.len()
+}
+
+// The number of the one feature that the decisions read.
+fn feature(record: &[u8], c: bool, why: &mut Vec<u8>) -> Option<usize> uses alloc {
+    let side = if c { std::json::field(&record,0,b"generated") } else { std::json::field(&record,0,b"sail") };
+    let rows = std::json_value::array_offsets(&record,std::json::field(&record,side,b"enumeration"))?;
+    let mut at = 0usize;
+    let mut n = 0usize;
+    for i in 0usize..rows.len() {
+        if i < rows.len() && quoted_is(&record,rows[i],b"FEAT_RME") {
+            if n == 0 { at = i; }
+            if n < 2 { n += 1; }
+        }
+    }
+    if n != 1 { no(&mut why,b"ambiguous RME")?; }
+    Some(at)
+}
+
+fn layout(side: &Table, c: bool, record: &[u8], why: &mut Vec<u8>) -> Option<Vec<u8>> uses alloc {
+    let nse = field(&side,c,b"SCR_EL3",b"NSE",&mut why)?;
+    let ns = field(&side,c,b"SCR_EL3",b"NS",&mut why)?;
+    let legacy = field(&side,c,b"SCR",b"NS",&mut why)?;
+    let rme = feature(&record,c,&mut why)?;
+    let mut out = writer();
+    put(&mut out,b"{\"legacy\":");
+    put(&mut out,&legacy);
+    put(&mut out,b",\"ns\":");
+    put(&mut out,&ns);
+    put(&mut out,b",\"nse\":");
+    put(&mut out,&nse);
+    put(&mut out,b",\"rme\":");
+    decimal(&mut out,rme);
+    put(&mut out,b"}");
+    finish(out)
+}
+
+fn field(side: &Table, c: bool, register: &[u8], name: &[u8], why: &mut Vec<u8>) -> Option<Vec<u8>> uses alloc {
+    if c { return programs::getter(&side,&register,&name,&mut why); }
+    let raw = text(&side,&register,&mut why)?;
+    programs::member(&raw,&register,&name,&mut why)
+}
+
+fn records(previous: &[u8], context: bool) -> Option<Vec<u8>> uses alloc {
+    let doc = std::json_order::sorted_ascii(&previous)?;
+    let at = if context { std::json::field(&doc,0,b"context") } else { std::json::field(&doc,0,b"registers") };
+    std::json_value::encoded(&doc,at)
+}
+
+pub fn facts(written: &Table, code: &Table, previous: &[u8], why: &mut Vec<u8>) -> Option<Vec<u8>> {
+    let counts = declarations(&written,&code,&mut why)?;
+    let record = records(&previous,false)?;
+    let context = records(&previous,true)?;
+    link(&written,&code,&record,&context,&mut why)?;
+    let left = layout(&written,false,&record,&mut why)?;
+    let right = layout(&code,true,&record,&mut why)?;
+    let mut out = writer();
+    put(&mut out,b"{\"fields\":");
+    put(&mut out,&counts);
+    put(&mut out,b",\"layout\":{\"generated\":");
+    put(&mut out,&right);
+    put(&mut out,b",\"sail\":");
+    put(&mut out,&left);
+    put(&mut out,b"},\"sites\":{");
+    let names = parents()?;
+    for i in 0usize..names.len() {
+        if i >= names.len() { return None; }
+        if i > 0 { put(&mut out,b","); }
+        put(&mut out,b"\"");
+        put(&mut out,&names[i]);
+        put(&mut out,b"\":");
+        let sites = asked(i)?;
+        put(&mut out,&sites);
+    }
+    put(&mut out,b"}}");
+    let whole = finish(out)?;
+    let sorted = std::json_order::sorted_ascii(&whole)?;
+    if sorted.len() == 0 || previous.len() == 0 { return None; }
+    Some(sorted)
+}
+
+pub fn replies(written: &Table, code: &Table, previous: &[u8], edits: &[u8]) -> Option<Vec<u8>> {
+    let record = records(&previous,false)?;
+    let doc = std::json_text::compact(&edits)?;
+    let rows = std::json_value::array_offsets(&doc,0)?;
+    let mut out = writer();
+    put(&mut out,b"[");
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        if i > 0 { put(&mut out,b","); }
+        let c = quoted_is(&doc,std::json::item(&doc,rows[i],0),b"generated");
+        let name = std::json_value::string(&doc,std::json::item(&doc,rows[i],1))?;
+        let kind = std::json_value::string(&doc,std::json::item(&doc,rows[i],2))?;
+        let changed = std::json_value::string(&doc,std::json::item(&doc,rows[i],3))?;
+        if equal(&kind,b"program") { put(&mut out,b"null"); continue; }
+        let mut reason: Vec<u8> = vec_new();
+        let side = edited(&written,&code,c,&name,&changed)?;
+        let done = reply(&mut out,&written,&code,&side,c,&kind,&record,&mut reason);
+        if done == None {
+            if reason.len() == 0 { return None; }
+            put(&mut out,b"null");
+        }
+    }
+    put(&mut out,b"]");
+    let whole = finish(out)?;
+    if whole.len() == 0 || previous.len() == 0 { return None; }
+    Some(whole)
+}
+
+fn reply(out: &mut Writer, written: &Table, code: &Table, side: &Table, c: bool, kind: &[u8], record: &[u8], why: &mut Vec<u8>)
+    -> Option<()> uses alloc
+{
+    let own = reread(&written,&code,&side,c,&kind,&record,&mut why)?;
+    put(&mut out,&own);
+    Some(())
+}
+
+fn reread(written: &Table, code: &Table, side: &Table, c: bool, kind: &[u8], record: &[u8], why: &mut Vec<u8>)
+    -> Option<Vec<u8>> uses alloc
+{
+    if equal(&kind,b"layout") { return layout(&side,c,&record,&mut why); }
+    if c { return declarations(&written,&side,&mut why); }
+    declarations(&side,&code,&mut why)
+}
+
+fn edited(written: &Table, code: &Table, c: bool, name: &[u8], changed: &[u8]) -> Option<Table> uses alloc {
+    if c { return replaced(&code,&name,&changed); }
+    replaced(&written,&name,&changed)
+}
+
+fn replaced(t: &Table, name: &[u8], changed: &[u8]) -> Option<Table> uses alloc {
+    let mut out = table();
+    for i in 0usize..t.names.len() {
+        if i >= t.names.len() || i >= t.texts.len() { return None; }
+        if equal(&t.names[i],&name) { put_row(&mut out,&t.names[i],&changed)?; }
+        else { put_row(&mut out,&t.names[i],&t.texts[i])?; }
+    }
+    Some(out)
+}
