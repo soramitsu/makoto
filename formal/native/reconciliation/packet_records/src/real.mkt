@@ -1,6 +1,5 @@
 // The exported goal files list each function and its obligations. The
 // transcript gives the functions that Lean refused and the equal counts.
-use std::byte_fields::split_words;
 use std::byte_fields::text_line;
 use std::byte_writer::finish;
 use std::byte_writer::number;
@@ -22,6 +21,7 @@ use support::lines;
 use support::named;
 use support::names;
 use support::text;
+use support::words;
 
 struct Functions {
     ids: Vec<u64>,
@@ -39,9 +39,9 @@ fn position(ids: &[u64], id: u64) -> usize
 }
 
 fn nth(line: &[u8], i: usize) -> Option<u64> uses alloc {
-    let words = split_words(&line)?;
-    if i >= words.len() { return None; }
-    parse_u64(&words[i])
+    let parts = words(&line)?;
+    if i >= parts.len() { return None; }
+    parse_u64(&parts[i])
 }
 
 fn functions(data: &[u8]) -> Option<Functions> uses alloc {
@@ -104,7 +104,10 @@ fn refusals(f: &mut Functions, part: &[u8], name: &[u8]) -> Option<u64> uses all
     {
         if i >= rows.len() { return None; }
         if starts_with(&rows[i],&head) && ends_with(&rows[i],b" refused by Lean") {
-            let id = nth(&rows[i],2)?;
+            let id = match nth(&rows[i],2) {
+                Some(number) => number,
+                None => { named(false,b"refused functions of ",&name)?; return None; },
+            };
             let at = position(&f.ids,id);
             named(at < f.refused.len() && !f.refused[at],b"refused functions of ",&name)?;
             if at >= f.refused.len() { return None; }
@@ -130,7 +133,10 @@ fn accepted(f: &Functions) -> Option<u64> {
 fn package(folder: &[u8], log: &[u8], name: &[u8], total: &mut [u64;3]) -> Option<()> uses alloc,fs,io {
     let file = render_one(b"@0@.goals",&name)?;
     let data = text(&folder,&file,268435456)?;
-    let mut f = functions(&data)?;
+    let mut f = match functions(&data) {
+        Some(found) => found,
+        None => { named(false,b"invalid goals in ",&file)?; return None; },
+    };
     let part = transcript(&log,&name)?;
     let all = f.ids.len() as u64;
     let refused = refusals(&mut f,&part,&name)?;
@@ -161,9 +167,11 @@ fn generators(root: &[u8], tools: &[u8]) -> Option<()> uses alloc,fs,io {
     let mut seen = std::byte_pool::pool();
     for i in 0usize..rows.len() {
         if i >= rows.len() { return None; }
-        let words = split_words(&rows[i])?;
-        if words.len() != 2 || std::byte_pool::locate(&seen,&words[1]) != None { return None; }
-        let id = std::byte_pool::intern(&mut seen,&words[1])?;
+        let parts = words(&rows[i])?;
+        check(parts.len() == 2,b"invalid generator list")?;
+        if parts.len() != 2 { return None; }
+        named(std::byte_pool::locate(&seen,&parts[1]) == None,b"repeated generator ",&parts[1])?;
+        let id = std::byte_pool::intern(&mut seen,&parts[1])?;
     }
     check(std::byte_pool::locate(&seen,b"DataGoalGen.lean") != None &&
         std::byte_pool::locate(&seen,b"DataGoalSpec.lean") != None &&
@@ -171,17 +179,17 @@ fn generators(root: &[u8], tools: &[u8]) -> Option<()> uses alloc,fs,io {
         std::byte_pool::locate(&seen,b"data_goal.rs") != None,b"missing generator digest")?;
     for i in 0usize..rows.len() {
         if i >= rows.len() { return None; }
-        let words = split_words(&rows[i])?;
-        if words.len() != 2 { return None; }
-        let source = support::load(&tools,&words[1],16777216)?;
+        let parts = words(&rows[i])?;
+        if parts.len() != 2 { return None; }
+        let source = support::load(&tools,&parts[1],16777216)?;
         let digest = std::sha256::hex(&source);
-        named(equal(&digest,&words[0]),b"changed generator ",&words[1])?;
+        named(equal(&digest,&parts[0]),b"changed generator ",&parts[1])?;
     }
     Some(())
 }
 
 fn packages(folder: &[u8]) -> Option<bool> uses alloc,fs {
-    let wanted = split_words(b"codec divrem fill ledger mask norito search sha2 transfer")?;
+    let wanted = words(b"codec divrem fill ledger mask norito search sha2 transfer")?;
     let reports = names(&folder,b".json")?;
     let goals = names(&folder,b".goals")?;
     if reports.len() != wanted.len() || goals.len() != wanted.len() { return Some(false); }
@@ -207,7 +215,7 @@ pub fn recount(pins: &[u8], root: &[u8], tools: &[u8]) -> Option<Vec<u8>> {
     let compiler = string(&pins,field(&pins,0,b"compiler"))?;
     let core = text(&at,b"compiler.sha256",4096)?;
     check(compiler.len() > 0 && has(&core,&compiler),b"Core of another compiler")?;
-    let list = split_words(b"codec divrem fill ledger mask norito search sha2 transfer")?;
+    let list = words(b"codec divrem fill ledger mask norito search sha2 transfer")?;
     let mut total = [0u64;3];
     for i in 0usize..list.len() {
         if i >= list.len() { return None; }
