@@ -13,8 +13,7 @@ Toolchain: `K=/Users/takemiyamakoto/soramitsudev/makoto/target/head-d5d61bd/kamo
 |---|---|---|
 | proofs | `$K --package libraries/uuid check` | passed: 654 obligations (makoto-linear/4), 46 functions, 36 spec functions, 3 lemmas, 40 examples |
 | native | `$K --package libraries/uuid test --native` | 40 agree with the interpreter, 0 disagree, exit 0 |
-| harness build | `$K --package libraries/uuid/conformance build` | passed, binary `conformance/target/debug/uuid_vectors` |
-| conformance | `/opt/homebrew/bin/python3.12 -I libraries/uuid/conformance/compare.py` | 0 failures (counts below) |
+| conformance | `sh libraries/uuid/conformance/compare.sh` | plain build and build with contracts checked: 0 failures (counts below) |
 
 ## Used surface (ripgrep over niue-payments `*.rs`)
 
@@ -99,9 +98,10 @@ records print the results of `parse_into`, `parse_into_v1_26`,
 `parse_canonical_into`, `is_canonical_v4`, `parse_str` and
 `parse_canonical`; 16-byte records print both formats, version, variant,
 nil, the (hi, lo) pair, the `from_u64_pair` round trip and
-`from_random_bytes`. `compare.py` compares with a transcription of the
-crate's `try_parse` (1.29.0 and 1.26.0) exactly, then the transcription with
-Python 3.12 `uuid.UUID`: every accepted text must give the same value in
+`from_random_bytes`. The [reference](conformance/reference/src/main.mkt)
+compares them with a transcription of the crate's `try_parse` (1.29.0 and
+1.26.0) exactly, then the transcription with one of Python 3.12
+`uuid.UUID`: every accepted text must give the same value in
 Python, except the counted deliberate difference `urn-case` (a `urn:uuid:`
 prefix not in lowercase: the crate accepts, Python does not strip it); texts
 Python accepts beyond the crate (`python-lenient`: hyphens anywhere,
@@ -111,15 +111,29 @@ versa, and `is_canonical_v4` must equal the workload `uuid_text` rule. Byte
 records are compared with `str()`, `.hex`, `int >> 76 & 0xF`, the variant
 bits and `uuid.UUID(bytes=r, version=4)`.
 
-```
-$K --package libraries/uuid/conformance build
-/opt/homebrew/bin/python3.12 -I libraries/uuid/conformance/compare.py [--quick]
+```sh
+sh libraries/uuid/conformance/compare.sh
 ```
 
-Full run (seed 20261218): 250,059 text records (207,800 accepted, 42,259
+The script needs the [self-hosted tools](../../toolchain/README.md) and a C11
+compiler. `BIN` selects the tools, by default `target/toolchain`. The script
+pins the SHA-256 of the records and of the expected lines. Both digests were
+computed with Python 3.12.16 from `corpus`, `expected_text` and
+`expected_bytes` of `conformance/compare.py` at revision `924fb0a69`.
+
+`SANITIZE=1` adds AddressSanitizer and UndefinedBehaviorSanitizer to every
+build. With `SAMPLE=N` as well, only one more build has them. It reads every
+Nth record of each kind, the last and longest ones, and all refusals, which
+the shared [sampler](../conformance/sample/src/main.mkt) chooses.
+
+The sanitizers have read 92,265 of the 275,065 records with `SAMPLE=10`: every
+tenth text, all refusals and all byte records. An earlier sanitized run read
+the first 117,787 records. Neither found an error. The full set has not run
+with the sanitizers.
+
+Each run (seed 20261218): 250,059 text records (207,800 accepted, 42,259
 refused, 50,617 canonical) and 25,006 byte records; deliberate differences
-urn-case 51,417, python-lenient 8,998; failures 0. `--quick`: 30,059 text
-and 3,006 byte records, 0 failures.
+urn-case 51,417, python-lenient 8,998; failures 0.
 
 ## Checker limits hit (head-d5d61bd, makoto-linear/4)
 

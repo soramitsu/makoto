@@ -1,0 +1,185 @@
+// Choose records for a slow run of a harness.
+//
+//   sample HEAD REFUSAL STEP RECORDS LINES CHOSEN_RECORDS CHOSEN_LINES
+//
+// HEAD is the number of bytes before the text of a record: 1 for its length,
+// 2 for its kind and length, 3 for its kind and a big-endian length of two
+// bytes. LINES holds one line for each record. A record is a refusal if its
+// line contains REFUSAL, unless that is empty.
+//
+// The choice is every STEPth record of each kind, starting with the first,
+// the last and the longest ones of each kind, and all refusals.
+use std::bytes::starts_with;
+use std::decimal::parse_u64;
+use std::fs::read;
+use std::fs::write_new;
+
+const LIMIT: usize = 1073741824;
+
+struct Kinds {
+    count: [usize; 256],
+    last: [usize; 256],
+    longest: [usize; 256],
+}
+
+fn argument(i: usize) -> Vec<u8> uses env, alloc {
+    let mut buffer = [0u8; 4096];
+    let n = os_arg(i, &mut buffer);
+    let mut out: Vec<u8> = vec_new();
+    if n > 0 && n <= 4096 { add(&mut out, &buffer[0..n as usize]); }
+    return out;
+}
+
+// std's append and find check their contracts in every build, and the cost
+// grows with the whole vector or line. This and `contains` stay linear.
+fn add(out: &mut Vec<u8>, data: &[u8]) uses alloc {
+    let ready = vec_try_reserve(&mut out, data.len());
+    assert ready;
+    vec_extend_from_slice(&mut out, &data);
+}
+
+fn file(path: &[u8]) -> Vec<u8> uses fs, alloc {
+    let data = match read(&path, LIMIT) {
+        Ok(bytes) => bytes,
+        Err(_) => { return vec_new(); },
+    };
+    return data;
+}
+
+fn kind_of(records: &[u8], at: usize, head: usize) -> usize {
+    if head == 1 { 0usize } else { records[at] as usize }
+}
+
+// The end of the record at a position, or 0 if the bytes end before it.
+fn record_end(records: &[u8], at: usize, head: usize) -> usize {
+    if records.len() - at < head { return 0; }
+    let mut size = records[at + head - 1] as usize;
+    if head == 3 { size += records[at + 1] as usize * 256; }
+    if records.len() - at - head < size { return 0; }
+    at + head + size
+}
+
+fn line_end(lines: &[u8], from: usize) -> usize {
+    for i in from..lines.len() { if lines[i] == 10 { return i; } }
+    lines.len()
+}
+
+// Count the kinds. Returns the number of records, or 0 if one is cut.
+fn survey(records: &[u8], head: usize, kinds: &mut Kinds) -> usize {
+    let mut n: usize = 0;
+    let mut at: usize = 0;
+    while at < records.len()
+        decreases records.len() - at
+    {
+        let end = record_end(&records, at, head);
+        if end == 0 { return 0; }
+        let kind = kind_of(&records, at, head);
+        kinds.count[kind] += 1;
+        kinds.last[kind] = n;
+        if end - at > kinds.longest[kind] { kinds.longest[kind] = end - at; }
+        n += 1;
+        at = end;
+    }
+    n
+}
+
+fn contains(line: &[u8], word: &[u8]) -> bool {
+    if word.len() == 0 { return false; }
+    for i in 0usize..line.len() {
+        if starts_with(&line[i..line.len()], &word) { return true; }
+    }
+    false
+}
+
+struct Choice {
+    records: Vec<u8>,
+    lines: Vec<u8>,
+    chosen: usize,
+    refusals: usize,
+}
+
+// Returns whether there is one whole line for each record.
+fn choose(records: &[u8], lines: &[u8], head: usize, refusal: &[u8], step: usize, kinds: &Kinds, out: &mut Choice) -> bool uses alloc {
+    let mut seen = [0usize; 256];
+    let mut n: usize = 0;
+    let mut at: usize = 0;
+    let mut from: usize = 0;
+    while at < records.len()
+        decreases records.len() - at
+    {
+        let end = record_end(&records, at, head);
+        let stop = line_end(&lines, from);
+        if stop == lines.len() { return false; }
+        let kind = kind_of(&records, at, head);
+        let found = contains(&lines[from..stop], &refusal);
+        if found { out.refusals += 1; }
+        if found || seen[kind] % step == 0 || n == kinds.last[kind] || end - at == kinds.longest[kind] {
+            add(&mut out.records, &records[at..end]);
+            add(&mut out.lines, &lines[from..stop + 1]);
+            out.chosen += 1;
+        }
+        seen[kind] += 1;
+        n += 1;
+        at = end;
+        from = stop + 1;
+    }
+    from == lines.len()
+}
+
+fn write(path: &[u8], data: &[u8]) -> bool uses fs {
+    match write_new(&path, &data) {
+        Ok(_) => true,
+        Err(_) => false,
+    }
+}
+
+fn number(text: &[u8]) -> usize {
+    match parse_u64(&text) {
+        Some(value) => value as usize,
+        None => 0,
+    }
+}
+
+fn main() -> u8 uses io, env, fs, alloc {
+    let head_text = argument(1);
+    let refusal = argument(2);
+    let step_text = argument(3);
+    let head = number(&head_text);
+    let step = number(&step_text);
+    let extra = argument(8);
+    if head < 1 || head > 3 || step == 0 || extra.len() > 0 {
+        eprint_bytes(b"usage: sample HEAD REFUSAL STEP RECORDS LINES CHOSEN_RECORDS CHOSEN_LINES\n");
+        return 2;
+    }
+    let records_path = argument(4);
+    let lines_path = argument(5);
+    let records = file(&records_path);
+    let lines = file(&lines_path);
+    let mut kinds = Kinds { count: [0usize; 256], last: [0usize; 256], longest: [0usize; 256] };
+    let total = survey(&records, head, &mut kinds);
+    if total == 0 {
+        eprint_bytes(b"The records are missing or cut.\n");
+        return 1;
+    }
+    let mut out = Choice { records: vec_new(), lines: vec_new(), chosen: 0, refusals: 0 };
+    let whole = choose(&records, &lines, head, &refusal, step, &kinds, &mut out);
+    if !whole {
+        eprint_bytes(b"The lines don't match the records.\n");
+        return 1;
+    }
+    let records_out = argument(6);
+    let lines_out = argument(7);
+    let first = write(&records_out, &out.records);
+    let second = write(&lines_out, &out.lines);
+    if !first || !second {
+        eprint_bytes(b"The chosen records can't be written.\n");
+        return 1;
+    }
+    print_uint(out.chosen as u64);
+    print_str(" of ");
+    print_uint(total as u64);
+    print_str(" records, with all ");
+    print_uint(out.refusals as u64);
+    print_str(" refusals\n");
+    0
+}
