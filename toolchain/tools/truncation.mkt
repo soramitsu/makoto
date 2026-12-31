@@ -22,7 +22,8 @@ use lex::end;
 
 // Check the entire model, including the precondition and the binding of
 // the quotient called from the remainder. X and Y denote its parameters.
-fn signed_pattern(s: &[u8], decl: usize, pattern: &[u8], quotient: bool) -> bool {
+// The function called at Q is returned for the caller to check.
+fn signed_pattern(s: &[u8], decl: usize, pattern: &[u8], quotient: &mut [u64; 1]) -> bool {
     let empty: [u64; 1] = [0; 1];
     let x: usize = next(&s, next(&s, decl));
     let y: usize = next(&s, next(&s, next(&s, next(&s, x))));
@@ -39,8 +40,7 @@ fn signed_pattern(s: &[u8], decl: usize, pattern: &[u8], quotient: bool) -> bool
         } else if at(&pattern, q, b"Y") {
             if !same_token(&s, p, y) { return false; }
         } else if at(&pattern, q, b"Q") {
-            let target: usize = spec_target(&empty[0..0], &s, decl, p);
-            if !quotient || !is_quotient(&s, target) { return false; }
+            quotient[0] = spec_target(&empty[0..0], &s, decl, p) as u64;
         } else if !at(&s, p, &pattern[q..end(&pattern, q)]) { return false; }
         p = next(&s, p);
         let step: usize = next(&pattern, q);
@@ -57,22 +57,26 @@ fn signed_signature(s: &[u8], decl: usize) -> bool {
 }
 
 fn is_quotient(s: &[u8], decl: usize) -> bool {
+    let mut none: [u64; 1] = [0; 1];
     return signed_signature(&s, decl) && result_type(&s, decl) == 29
-        && signed_pattern(&s, decl, b"requires Y != 0 { if X >= 0 { X / Y } else { -(-X / Y) } }", false);
+        && signed_pattern(&s, decl, b"requires Y != 0 { if X >= 0 { X / Y } else { -(-X / Y) } }", &mut none);
 }
 
 // 1 definedness, 2 absolute value, 3 quotient, 4 remainder.
 pub fn signed_model(s: &[u8], decl: usize) -> usize {
     let empty: [u64; 1] = [0; 1];
     if decl >= s.len() { return 0; }
+    let mut target: [u64; 1] = [0; 1];
+    target[0] = s.len() as u64;
     let ty: usize = result_type(&s, decl);
     if ty == 29 && param_type(&s, decl, 0) == 29 && param_type(&s, decl, 1) == 0
         && function_effects(&empty[0..0], &s, decl) == 0
-        && signed_pattern(&s, decl, b"{ if X < 0 { -X } else { X } }", false) { return 2; }
+        && signed_pattern(&s, decl, b"{ if X < 0 { -X } else { X } }", &mut target) { return 2; }
     if !signed_signature(&s, decl) { return 0; }
-    if ty == 2 && signed_pattern(&s, decl, b"{ Y != 0 && !(X == i32::MIN && Y == -1) }", false) { return 1; }
+    if ty == 2 && signed_pattern(&s, decl, b"{ Y != 0 && !(X == i32::MIN && Y == -1) }", &mut target) { return 1; }
     if is_quotient(&s, decl) { return 3; }
-    if ty == 29 && signed_pattern(&s, decl, b"requires Y != 0 { X - Q(X, Y) * Y }", true) { return 4; }
+    if ty == 29 && signed_pattern(&s, decl, b"requires Y != 0 { X - Q(X, Y) * Y }", &mut target)
+        && is_quotient(&s, target[0] as usize) { return 4; }
     return 0;
 }
 

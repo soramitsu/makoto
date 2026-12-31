@@ -262,7 +262,27 @@ pub fn formula(s: &[u8], w: &mut [u64; 65535], start: usize, stop: usize,
             return sa_pair(&mut w, want, a, b);
         }
         if at(&s, start, b"Seq") && mode == 1 && (want == 30 || want == 0) {
-            return sa_sequence(&s, &mut w, start, stop, fuel - 1);
+            // Sequence models materialize exactly two byte-valued integers.
+            // Reject missing, extra or out-of-range elements rather than
+            // truncating a push.
+            let mut dot: usize = sa_sequence(&s, start);
+            if fuel == 1 || dot == 0 { return 0; }
+            let mut data: [u64; 2] = [0; 2];
+            let mut i: usize = 0;
+            while i < 2
+                decreases 2 - i
+            {
+                let method: usize = next(&s, dot);
+                let open: usize = next(&s, method);
+                let close: usize = closing(&s, open);
+                if !at(&s, dot, b".") || !at(&s, method, b"push") || !at(&s, open, b"(") || close >= stop { return 0; }
+                let x: usize = formula(&s, &mut w, next(&s, open), close, 29, 1, fuel - 2);
+                data[i] = sa_byte(&w, x) as u64;
+                dot = next(&s, close);
+                i += 1;
+            }
+            if dot != stop { return 0; }
+            return sa_pair(&mut w, 30, data[0] as usize, data[1] as usize);
         }
         if mode == 2 && at(&s, start, b"old") && at(&s, next_start, b"(") {
             let name: usize = next(&s, next_start);
@@ -307,8 +327,88 @@ pub fn formula(s: &[u8], w: &mut [u64; 65535], start: usize, stop: usize,
         }
         if (mode == 1 || mode == 2 || mode == 3) && ident(&s, start) && at(&s, next_start, b"(")
             && !at(&s, start, b"old") && !at(&s, start, b"Some") {
-            let model: usize = sa_model(&s, &mut w, start, stop, mode, fuel - 1);
-            return sa_as(&mut w, model, want);
+            // Expand a pure definition at its application. Every step of
+            // the expansion spends fuel, so a cyclic one is refused.
+            if fuel == 1 { return 0; }
+            let mut plan: [u64; 8] = [0; 8];
+            let shape: usize = sa_model(&s, w[13] as usize, start, stop, mode, &mut plan);
+            if shape == 0 { return 0; }
+            let decl: usize = plan[0] as usize;
+            if shape == 4 {
+                let member: usize = membership_call(&s, &mut w, decl, start, stop, mode);
+                return sa_as(&mut w, member, want);
+            }
+            let first: usize = plan[2] as usize;
+            let comma: usize = plan[3] as usize;
+            let finish: usize = plan[4] as usize;
+            if shape == 3 {
+                let words: usize = formula(&s, &mut w, first, finish, 12, mode, fuel - 2);
+                let total: usize = sa_total(&mut w, words);
+                return sa_as(&mut w, total, want);
+            }
+            let ty: usize = plan[5] as usize;
+            let x: usize = formula(&s, &mut w, first, comma, ty, mode, fuel - 2);
+            if x == 0 { return 0; }
+            let mut y: usize = 0;
+            if shape == 2 {
+                let mut y_ty: usize = ty;
+                if plan[6] != 0 { y_ty = 4; }
+                y = formula(&s, &mut w, next(&s, comma), finish, y_ty, mode, fuel - 2);
+                if y == 0 { return 0; }
+            }
+            let mut value: usize = 0;
+            if plan[1] != 0 { value = sa_signed_model(&mut w, plan[1] as usize, x, y, start); }
+            else {
+                let scope: u64 = w[4];
+                let base: u64 = w[5];
+                // Model arguments above belong to the caller. Resolve calls
+                // in the precondition and body in the model declaration.
+                let previous_owner: u64 = w[13];
+                w[13] = decl as u64;
+                if !sa_model_scope(&s, &mut w, decl, x, y) { return 0; }
+                let brace: usize = body_start(&s, decl);
+                let close: usize = closing(&s, brace);
+                let mut cursor: usize = next(&s, brace);
+                if plan[6] != 0 {
+                    // Arguments can be mathematical expressions. Check their
+                    // machine domains even when the body ignores one or both.
+                    let in_x: bool = word_domain(&mut w, x, sa_bound(ty), start);
+                    let in_y: bool = word_domain(&mut w, y, sa_bound(4), start);
+                    if !in_x || !in_y { return 0; }
+                    let pre: usize = clauses_start(&s, decl);
+                    let valid: usize = formula(&s, &mut w, next(&s, pre), brace, 2, 1, fuel - 2);
+                    let discharged: bool = sa_claim(&mut w, start, 1, valid);
+                    if !discharged { return 0; }
+                }
+                if plan[7] != 0 {
+                    let in_x: bool = word_domain(&mut w, x, sa_bound(5), start);
+                    let in_y: bool = word_domain(&mut w, y, sa_bound(5), start);
+                    if !in_x || !in_y { return 0; }
+                    // Expand exactly one immutable word binding in the
+                    // model's own scope. Reject annotations, effects and
+                    // shadowed bindings.
+                    if at(&s, cursor, b"let") {
+                        let local: usize = next(&s, cursor);
+                        let eq: usize = next(&s, local);
+                        let init: usize = next(&s, eq);
+                        let semi: usize = boundary(&s, init, close);
+                        if !ident(&s, local) || !at(&s, eq, b"=") || semi >= close || !at(&s, semi, b";") { return 0; }
+                        let term: usize = formula(&s, &mut w, init, semi, 5, 1, fuel - 2);
+                        let bounded: bool = word_domain(&mut w, term, sa_bound(5), init);
+                        if !bounded || !sa_bind(&s, &mut w, local, term, true, false, 0) { return 0; }
+                        cursor = next(&s, semi);
+                    }
+                }
+                value = formula(&s, &mut w, cursor, close, result_type(&s, decl), 1, fuel - 2);
+                if plan[6] != 0 || plan[7] != 0 {
+                    let fits: bool = word_domain(&mut w, value, sa_bound(ty), start);
+                    if !fits { return 0; }
+                }
+                w[4] = scope;
+                w[13] = previous_owner;
+                w[5] = base;
+            }
+            return sa_as(&mut w, value, want);
         }
         if at(&s, start, b"-") {
             if number_type(&s, next_start) == 9 && next(&s, next_start) == stop {
@@ -910,101 +1010,66 @@ fn membership_call(s: &[u8], w: &mut [u64; 65535], decl: usize, first: usize, st
     return 0;
 }
 
-fn sa_model(s: &[u8], w: &mut [u64; 65535], first: usize, stop: usize, mode: usize, fuel: usize) -> usize {
-    if fuel == 0 { return 0; }
+// Recognize the definition applied at first inside the declaration owner.
+// The result is 0 for an unsupported one, 3 for a prefix sum, 4 for a
+// membership predicate and otherwise the argument count. The plan holds the
+// declaration, its signed model, the start of the arguments, their first
+// separator, their end and their type, then whether it is a guarded or a
+// wide word definition.
+fn sa_model(s: &[u8], owner: usize, first: usize, stop: usize, mode: usize, plan: &mut [u64; 8]) -> usize {
     let empty: [u64; 1] = [0; 1];
-    if w[13] == 0 { return 0; }
-    let decl: usize = spec_target(&empty[0..0], &s, w[13] as usize, first);
-    if sa_membership(&s, decl) { return membership_call(&s, &mut w, decl, first, stop, mode); }
+    if owner == 0 { return 0; }
+    let decl: usize = spec_target(&empty[0..0], &s, owner, first);
+    plan[0] = decl as u64;
+    if sa_membership(&s, decl) { return 4; }
     let digits: bool = sa_digit_model(&s, decl);
     let guarded: bool = guarded_word(&s, decl);
     let wide: bool = wide_word(&s, decl);
     if mode == 3 && !guarded && !wide { return 0; }
+    let open: usize = next(&s, first);
+    let end: usize = closing(&s, open);
+    let start: usize = next(&s, open);
+    plan[2] = start as u64;
+    plan[4] = end as u64;
     if mode == 2 && seq_sum_model(&s, decl) {
-        let open: usize = next(&s, first);
-        let close: usize = closing(&s, open);
-        if next(&s, close) != stop { return 0; }
-        let words: usize = formula(&s, &mut w, next(&s, open), close, 12, mode, fuel - 1);
-        return sa_total(&mut w, words);
+        if next(&s, end) != stop { return 0; }
+        return 3;
     }
     let model: usize = signed_model(&s, decl);
     if !digits && model == 0 && !sa_word_model(&s, decl) { return 0; }
     let mut ty: usize = param_type(&s, decl, 0);
     if model == 2 { ty = 90; }
     let single: bool = param_type(&s, decl, 1) == 0;
-    let open: usize = next(&s, first);
-    let end: usize = closing(&s, open);
-    let start: usize = next(&s, open);
     let comma: usize = boundary(&s, start, end);
     if next(&s, end) != stop || (single && comma != end) || (!single && !at(&s, comma, b",")) { return 0; }
-    let x: usize = formula(&s, &mut w, start, comma, ty, mode, fuel - 1);
-    if x == 0 { return 0; }
-    let mut y: usize = 0;
-    if !single {
-        let mut y_ty: usize = ty;
-        if guarded { y_ty = 4; }
-        y = formula(&s, &mut w, next(&s, comma), end, y_ty, mode, fuel - 1);
-        if y == 0 { return 0; }
-    }
+    plan[1] = model as u64;
+    plan[3] = comma as u64;
+    plan[5] = ty as u64;
+    if guarded { plan[6] = 1; }
+    if wide { plan[7] = 1; }
+    if single { return 1; }
+    return 2;
+}
+
+fn sa_signed_model(w: &mut [u64; 65535], model: usize, x: usize, y: usize, site: usize) -> usize {
     if model == 1 { return signed_defined(&mut w, x, y); }
     if model == 2 { return signed_abs(&mut w, x); }
-    if model == 3 || model == 4 { return signed_divide(&mut w, x, y, first, false, model == 4); }
+    if model == 3 || model == 4 { return signed_divide(&mut w, x, y, site, false, model == 4); }
+    return 0;
+}
+
+// Bind the parameters of a definition in a scope of its own. The second
+// value is 0 for a definition with one parameter.
+fn sa_model_scope(s: &[u8], w: &mut [u64; 65535], decl: usize, x: usize, y: usize) -> bool {
     let a: usize = next(&s, next(&s, decl));
     let sep: usize = next(&s, next(&s, next(&s, a)));
     let b: usize = next(&s, sep);
-    if !single && !at(&s, sep, b",") { return 0; }
-    let scope: u64 = w[4];
-    let base: u64 = w[5];
-    // Model arguments above belong to the caller. Resolve calls in
-    // the precondition and body in the model declaration itself.
-    let previous_owner: u64 = w[13];
-    w[13] = decl as u64;
-    w[5] = scope;
+    if y != 0 && !at(&s, sep, b",") { return false; }
+    w[5] = w[4];
     let bound_x: bool = sa_bind(&s, &mut w, a, x, true, false, 0);
     let mut bound_y: bool = true;
-    if !single { bound_y = sa_bind(&s, &mut w, b, y, true, false, 0); }
-    if !bound_x || !bound_y { return 0; }
-    let brace: usize = body_start(&s, decl);
-    if guarded {
-        // Arguments can be mathematical expressions. Check their machine
-        // domains even when the body ignores one or both parameters.
-        let in_x: bool = word_domain(&mut w, x, sa_bound(ty), first);
-        let in_y: bool = word_domain(&mut w, y, sa_bound(4), first);
-        if !in_x || !in_y { return 0; }
-        let pre: usize = clauses_start(&s, decl);
-        let valid: usize = formula(&s, &mut w, next(&s, pre), brace, 2, 1, fuel - 1);
-        let discharged: bool = sa_claim(&mut w, first, 1, valid);
-        if !discharged { return 0; }
-    }
-    let mut cursor: usize = next(&s, brace);
-    let close: usize = closing(&s, brace);
-    if wide {
-        let in_x: bool = word_domain(&mut w, x, sa_bound(5), first);
-        let in_y: bool = word_domain(&mut w, y, sa_bound(5), first);
-        if !in_x || !in_y { return 0; }
-        // Expand exactly one immutable word binding in the model's own
-        // scope. Reject annotations, effects and shadowed bindings.
-        if at(&s, cursor, b"let") {
-            let local: usize = next(&s, cursor);
-            let eq: usize = next(&s, local);
-            let init: usize = next(&s, eq);
-            let semi: usize = boundary(&s, init, close);
-            if !ident(&s, local) || !at(&s, eq, b"=") || semi >= close || !at(&s, semi, b";") { return 0; }
-            let term: usize = formula(&s, &mut w, init, semi, 5, 1, fuel - 1);
-            let bounded: bool = word_domain(&mut w, term, sa_bound(5), init);
-            if !bounded || !sa_bind(&s, &mut w, local, term, true, false, 0) { return 0; }
-            cursor = next(&s, semi);
-        }
-    }
-    let value: usize = formula(&s, &mut w, cursor, close, result_type(&s, decl), 1, fuel - 1);
-    if guarded || wide {
-        let fits: bool = word_domain(&mut w, value, sa_bound(ty), first);
-        if !fits { return 0; }
-    }
-    w[4] = scope;
-    w[13] = previous_owner;
-    w[5] = base;
-    return value;
+    if y != 0 { bound_y = sa_bind(&s, &mut w, b, y, true, false, 0); }
+    return bound_x && bound_y;
 }
 
 fn sa_byte(w: &[u64], x: usize) -> usize {
@@ -1012,32 +1077,14 @@ fn sa_byte(w: &[u64], x: usize) -> usize {
     return sa_low(&w, x);
 }
 
-// Sequence models materialize exactly two byte-valued integers. Reject
-// missing, extra or out-of-range elements rather than truncating a push.
-fn sa_sequence(s: &[u8], w: &mut [u64; 65535], start: usize, stop: usize, fuel: usize) -> usize {
-    if fuel == 0 { return 0; }
+// The position of the first push after an empty sequence, or 0.
+fn sa_sequence(s: &[u8], start: usize) -> usize {
     let colon: usize = next(&s, start);
     let ctor: usize = next(&s, colon);
     let left: usize = next(&s, ctor);
     let right: usize = next(&s, left);
     if !at(&s, colon, b"::") || !at(&s, ctor, b"empty") || !at(&s, left, b"(") || !at(&s, right, b")") { return 0; }
-    let mut dot: usize = next(&s, right);
-    let mut data: [u64; 2] = [0; 2];
-    let mut i: usize = 0;
-    while i < 2
-        decreases 2 - i
-    {
-        let method: usize = next(&s, dot);
-        let open: usize = next(&s, method);
-        let close: usize = closing(&s, open);
-        if !at(&s, dot, b".") || !at(&s, method, b"push") || !at(&s, open, b"(") || close >= stop { return 0; }
-        let x: usize = formula(&s, &mut w, next(&s, open), close, 29, 1, fuel - 1);
-        data[i] = sa_byte(&w, x) as u64;
-        dot = next(&s, close);
-        i += 1;
-    }
-    if dot != stop { return 0; }
-    return sa_pair(&mut w, 30, data[0] as usize, data[1] as usize);
+    return next(&s, right);
 }
 
 // Inline mathematical definitions only at their applications. This
