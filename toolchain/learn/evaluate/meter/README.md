@@ -123,6 +123,8 @@ break, Boolean match arms, implicit returns, projections, arrays,
 records and wide integers. The [refusal cases](refusals.mkt) exercise
 missing measures, calls inside range bounds and recursive arguments,
 mutual recursion and a measure that fails to decrease at run time.
+They also check that the linker refuses a function that reaches
+`f64_to_bits`, a call the meter would not count.
 The [failure reader](../failure.mkt)
 validates row indices, coordinate types and check identifiers before
 printing a diagnostic.

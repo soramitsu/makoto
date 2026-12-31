@@ -138,6 +138,14 @@ for item in bad_bound bad_inner bad_after first; do
 done
 refuse 'evaluate: cannot measure counts::cycle' --item counts::cycle --input 0
 refuse 'evaluate: checked call failed for counts::stalled at input row 0' --item counts::stalled --input 1
+# A call that the meter cannot count must not reach it.
+for item in floating through_floating; do
+    refuse "evaluate: cannot measure counts::$item" --item "counts::$item" --input 0
+    grep -Fq 'expected a supported pure library function' "$tmp/err"
+done
+# Three bindings, the exclusive or and the return. A binding
+# includes the operation it stores.
+count counts::integral '0\n1' '5 5'
 # A legacy helper directory must never run an unmetered program.
 mkdir "$tmp/legacy"
 ( export EVALUATE_PARTS="$tmp/legacy"
