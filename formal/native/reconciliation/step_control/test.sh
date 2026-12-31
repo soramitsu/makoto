@@ -245,10 +245,10 @@ echo '{"z":1,"a":["é"]}' >doc
 "$bin" report packet doc
 jq -S --arg a "$(digest packet/a)" --arg b "$(digest packet/sub/b)" '.files={a:$a,"sub/b":$b}' doc | cmp - packet/report.json
 jq -n --arg a "$(digest packet/a)" '{a:$a}' >doc
-"$bin" pinned packet doc
+[ "$("$bin" pinned packet doc)" = ok ] || die 'no answer to pinned'
 jq -n --arg a "$(digest doc)" '{a:$a}' >doc2
 refuse 'wrong input a' pinned packet doc2
-"$bin" agreement "$here/../top_probes/abi.json" "$repair"
+[ "$("$bin" agreement "$here/../top_probes/abi.json" "$repair")" = ok ] || die 'no answer to agreement'
 jq '.fields|=reverse' "$here/../top_probes/abi.json" >changed
 refuse 'probe ABI differs from wrapper reader' agreement changed "$repair"
 

@@ -78,14 +78,14 @@ setup() {
 dispatch() {
     proof_call "$2.clauses" dispatch_clauses group T16 src/instrs32.sail "$1/instrs32.sail"
     proof_call "$2.unit" dispatch_decode unit T16 "$1/__DecodeT16"
-    proof_json "$2.unit" /0 >"$2.rows" || exit "$fault"
-    proof_archive array "$2.clauses" "$2.rows" >"$2.pair" || exit "$fault"
+    (proof_call "$2.rows" proof_archive get "$2.unit" /0) || exit "$fault"
+    (proof_call "$2.pair" proof_archive array "$2.clauses" "$2.rows") || exit "$fault"
     proof_call "$2.dispatch" thumb_predicates dispatch "$2.pair"
 }
-definitions() { step_control definitions "$1" >"$2.sail" || exit 1; }
+definitions() { proof_call "$2.sail" step_control definitions "$1"; }
 values() {
     definitions "$1" "$2"
-    step_control procedures "$1" >"$2.c" || exit 1
+    proof_call "$2.c" step_control procedures "$1"
     proof_call "$2.values" thumb_predicates values "$2.sail" "$2.c"
 }
 
@@ -95,19 +95,19 @@ setup "$data/gate" "$data/base"
 for side in fromSail fromC; do
     proof_call "$data/$side" thumb_predicates links "$data/base.setup/$side.json"
 done
-proof_archive object fromSail "$data/fromSail" fromC "$data/fromC" >"$data/links"
+proof_call "$data/links" proof_archive object fromSail "$data/fromSail" fromC "$data/fromC"
 dispatch "$data/gate" "$data/base"
 values "$data/gate" "$data/base"
 
 # Each edit must be refused or change the statement tree.
-proof_json "$plan" /controls >"$data/edits"
-total=$(proof_archive count "$data/edits")
+proof_call "$data/edits" proof_archive get "$plan" /controls
+total=$(step_count "$data/edits")
 i=0
 set --
 while [ "$i" -lt "$total" ]; do
     changed=$data/edit$i
     mkdir "$changed"
-    name=$(proof_value "$data/edits" "/$i/1")
+    name=$(step_ask text "$data/edits" "/$i/1")
     title=$(step_control edit "$plan" "$i" "$data/gate" "$changed")
     set +f
     for file in "$data/gate"/*; do [ -e "$changed/${file##*/}" ] || cp "$file" "$changed/"; done
@@ -138,17 +138,17 @@ while [ "$i" -lt "$total" ]; do
         reason=$(cat "$changed.reason")
         printf '%s' "$reason" >"$changed.reason"
     fi
-    proof_archive strings "$changed.reason" >"$changed.list"
-    proof_json "$changed.list" /0 >"$changed.verdict"
+    proof_call "$changed.list" proof_archive strings "$changed.reason"
+    proof_call "$changed.verdict" proof_archive get "$changed.list" /0
     set -- "$@" "$title" "$changed.verdict"
     i=$((i + 1))
 done
-proof_archive object "$@" >"$data/mutations"
+proof_call "$data/mutations" proof_archive object "$@"
 cp "$data/base.lean" "$out/ConditionSetup.lean"
-proof_json "$plan" /sources >"$data/sources"
-proof_archive object sources "$data/sources" C "$data/gate/functions.json" fetch_links "$data/links" \
-    dispatch "$data/base.dispatch" tables "$data/base.values" >"$data/bindings"
-step_control pretty "$data/bindings" >"$out/bindings.json"
+proof_call "$data/sources" proof_archive get "$plan" /sources
+proof_call "$data/bindings" proof_archive object sources "$data/sources" \
+    C "$data/gate/functions.json" fetch_links "$data/links" dispatch "$data/base.dispatch" tables "$data/base.values"
+proof_call "$out/bindings.json" step_control pretty "$data/bindings"
 
 # Reset a fresh process for every flag combination and condition.
 probe=$data/probe
@@ -162,11 +162,13 @@ if [ -n "$object" ]; then
 else
     step_pin "$model" "$(proof_value "$plan" /model)" "$probe/armv9.c"
     (CDPATH='' cd -- "$probe" && step_flags -w -Dmain=armv9main -c armv9.c -o model.o)
+    step_built "$probe/model.o"
     cached=false
 fi
 # shellcheck disable=SC2086
 (CDPATH='' cd -- "$probe" && step_flags thumb_condition.c $step_support model.o \
     -L "$gmp/lib" -lgmp -lz -o observe)
+step_built "$probe/observe"
 cond=0
 while [ "$cond" -lt 14 ]; do
     flags=0
@@ -180,22 +182,22 @@ while [ "$cond" -lt 14 ]; do
     done
     cond=$((cond + 1))
 done
-proof_json "$plan" /observations >"$data/observed"
+proof_call "$data/observed" proof_archive get "$plan" /observations
 step_pin "$out/observations.txt" "$(proof_value "$plan" /observations)"
-step_control certificate "$data/base.values" "$out/observations.txt" >"$out/ConditionObserved.lean"
+proof_call "$out/ConditionObserved.lean" step_control certificate "$data/base.values" "$out/observations.txt"
 
 # Check every export, then refuse three false statements.
 step_transcript output
-step_run pass lean --version
-version=$(cat "$log")
+step_version
 modules='TopControl ConditionSetup ThumbCondition ConditionObserved'
 # shellcheck disable=SC2086
 step_modules $modules
-proof_json "$plan" /theorems >"$data/names"
-step_control queries ConditionObserved NiuePay.TopControl.ThumbGate. "$data/names" >"$out/ConditionAxioms.lean"
+proof_call "$data/names" proof_archive get "$plan" /theorems
+proof_call "$out/ConditionAxioms.lean" step_control queries \
+    ConditionObserved NiuePay.TopControl.ThumbGate. "$data/names"
 step_lean pass ConditionAxioms.lean
-step_control ledger "$out/ConditionAxioms.lean" "$log" 'unexpected axiom report' 'extra axiom' \
-    'proof ledger' >"$data/axioms"
+proof_call "$data/axioms" step_control ledger "$out/ConditionAxioms.lean" "$log" \
+    'unexpected axiom report' 'extra axiom' 'proof ledger'
 i=0
 set --
 for claim in 'holds 0 14 = holds 0 (field 0xd001)' 'holds 4 14 = holds 4 (field 0xd101)' 'differing = 0'; do
@@ -207,27 +209,27 @@ for claim in 'holds 0 14 = holds 0 (field 0xd001)' 'holds 4 14 = holds 4 (field 
     i=$((i + 1))
 done
 step_objects
-proof_archive strings "$@" >"$data/rejected"
-step_quote "$version" >"$data/version"
+proof_call "$data/rejected" proof_archive strings "$@"
+step_quote "$data/version" "$version"
 # shellcheck disable=SC2086
 step_list $modules >"$data/modules"
-proof_archive object version "$data/version" modules "$data/modules" axioms "$data/axioms" \
-    rejected "$data/rejected" >"$data/proof"
-proof_json "$plan" /model >"$data/pin"
+proof_call "$data/proof" proof_archive object version "$data/version" modules "$data/modules" \
+    axioms "$data/axioms" rejected "$data/rejected"
+proof_call "$data/pin" proof_archive get "$plan" /model
 step_sum "$data/binary" "$probe/model.o"
 step_compiler "$data/compiler"
 printf '%s' "$cached" >"$data/cached"
-proof_archive object model "$data/pin" object "$data/binary" trusted_cached_object "$data/cached" \
-    runtime "$work/runtime.json" compiler "$data/compiler" >"$data/native"
+proof_call "$data/native" proof_archive object model "$data/pin" object "$data/binary" \
+    trusted_cached_object "$data/cached" runtime "$work/runtime.json" compiler "$data/compiler"
 cat >"$data/fixed" <<'END'
 {"reset_trials": 224, "instructions_per_reset": 13, "flag_combinations": 16, "conditions": 14,
  "words": 3584, "C_gate_paths": 7168, "disagreements": 112,
  "scope": "T16 B T1, condition 0 through 13, IT zero. Predicate and gate checks exercise both truth outcomes. Reset observations use imm8=1 and PC=4096."}
 END
-proof_archive object native "$data/native" observations "$data/observed" proof "$data/proof" \
-    mutations "$data/mutations" >"$data/first"
-proof_archive overlay "$data/first" "$data/fixed" >"$data/report"
+proof_call "$data/first" proof_archive object native "$data/native" observations "$data/observed" \
+    proof "$data/proof" mutations "$data/mutations"
+proof_call "$data/report" proof_archive overlay "$data/first" "$data/fixed"
+checks=$(step_count "$data/axioms")
 step_control report "$out" "$data/report"
-printf 'All 224 branch trials taken. 112 encoded predicates false, %s theorems rechecked.\n' \
-    "$(proof_archive count "$data/axioms")"
+printf 'All 224 branch trials taken. 112 encoded predicates false, %s theorems rechecked.\n' "$checks"
 finished=yes

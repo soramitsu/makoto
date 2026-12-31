@@ -116,14 +116,15 @@ if [ -n "$runtime" ]; then
     mkdir "$probe"
     step_runtime "$runtime" "$probe"
     cp "$here/top_probe.h" "$probe/"
-    step_control spans "$current" >"$work/data/spans.json"
+    proof_call "$work/data/spans.json" step_control spans "$current"
     step_read "$work/data/patches.json" top_probes instrument "$probes" "$profile" \
         "$work/data/signatures.json" "$work/data/spans.json" "$current" "$probe/top_model.c"
-    step_control indented "$work/data/patches.json" >"$out/instrumentation.json"
+    proof_call "$out/instrumentation.json" step_control indented "$work/data/patches.json"
     (
         CDPATH='' cd -- "$probe" || exit 1
         "$clang" -O0 -w -DHAVE_SETCONFIG -I "$gmp/include" -o probe top_model.c elf.c rts.c sail.c \
             sail_failure.c sail_config.c cJSON.c -L "$gmp/lib" -lgmp -lz || exit 1
+        step_built probe
         ./probe >"$out/native.txt" 2>"$work/tmp/diagnostic"
     )
     if [ -s "$work/tmp/diagnostic" ]; then
@@ -134,57 +135,57 @@ if [ -n "$runtime" ]; then
     step_sum "$work/tmp/trace" "$out/native.txt"
     step_sum "$work/tmp/instrumented" "$probe/top_model.c"
     step_compiler "$work/tmp/compiler"
-    proof_json "$work/data/patches.json" /declarations >"$work/tmp/declarations"
-    proof_archive count "$work/tmp/declarations" >"$work/tmp/callbacks"
+    proof_call "$work/tmp/declarations" proof_archive get "$work/data/patches.json" /declarations
+    proof_call "$work/tmp/callbacks" proof_archive count "$work/tmp/declarations"
     set -- callbacks "$work/tmp/callbacks" runtime "$work/runtime.json" \
         model_with_callbacks "$work/tmp/instrumented" trace "$work/tmp/trace" compiler "$work/tmp/compiler"
 elif [ -n "$trace" ]; then
     cp "$trace" "$out/native.txt"
     step_sum "$work/tmp/trace" "$out/native.txt"
-    step_quote 'read supplied observations only' >"$work/tmp/mode"
+    step_quote "$work/tmp/mode" 'read supplied observations only'
     set -- trace "$work/tmp/trace" mode "$work/tmp/mode"
 fi
 if [ -n "$runtime$trace" ]; then
     step_read "$work/data/witnesses.json" top_probes witnesses "$probes" "$profile" "$out/native.txt"
-    proof_value "$work/data/witnesses.json" /0 >"$out/TopProbe.lean"
-    extra=$(proof_json "$work/data/witnesses.json" /1)
+    proof_call "$out/TopProbe.lean" proof_archive text "$work/data/witnesses.json" /0
+    extra=$(step_ask get "$work/data/witnesses.json" /1)
     printf 'changed native SError payload' >"$work/bad/$negatives.label"
     step_read "$work/bad/$negatives" top_probes wrong-payload "$out/TopProbe.lean"
     negatives=$((negatives + 1))
     printf '%s' "$extra" >"$work/tmp/extra"
-    proof_archive count "$work/tmp/extra" >"$work/tmp/observations"
+    proof_call "$work/tmp/observations" proof_archive count "$work/tmp/extra"
     grep -c '^event ' "$out/native.txt" >"$work/tmp/events" || :
     grep -c '^attempt ' "$out/native.txt" >"$work/tmp/attempts" || :
-    proof_archive object "$@" observations "$work/tmp/observations" \
-        events "$work/tmp/events" attempts "$work/tmp/attempts" >"$work/data/native.json"
+    proof_call "$work/data/native.json" proof_archive object "$@" observations "$work/tmp/observations" \
+        events "$work/tmp/events" attempts "$work/tmp/attempts"
 fi
 
 # Compile each module, check its export and read back the axioms.
 modules='TopControl TopWrappers TopPaths'
-proof_json "$plan" /theorems >"$work/tmp/names0"
+proof_call "$work/tmp/names0" proof_archive get "$plan" /theorems
 set -- "$work/tmp/names0"
 if [ -n "$corrected" ]; then
     modules="$modules TopRepair TopCorrected TopDepth"
-    proof_json "$repair" /theorems >"$work/tmp/names1"
+    proof_call "$work/tmp/names1" proof_archive get "$repair" /theorems
     step_pin "$here/top_depth.json" 273c0f96efd4fe475ead75c35a25853c49132020f62a7c66d2812fc786c0888a
-    proof_json "$here/top_depth.json" /theorems >"$work/tmp/names2"
+    proof_call "$work/tmp/names2" proof_archive get "$here/top_depth.json" /theorems
     set -- "$@" "$work/tmp/names1" "$work/tmp/names2"
 fi
 if [ "$extra" != '[]' ]; then
     modules="$modules TopProbe"
     set -- "$@" "$work/tmp/extra"
 fi
-step_control joined "$@" >"$work/data/names.json"
-step_control queries "${modules##* }" NiuePay.TopControl. "$work/data/names.json" >"$out/TopAxioms.lean"
+proof_call "$work/data/names.json" step_control joined "$@"
+proof_call "$out/TopAxioms.lean" step_control queries \
+    "${modules##* }" NiuePay.TopControl. "$work/data/names.json"
 step_transcript log
-step_run pass lean --version
-version=$(cat "$log")
+step_version
 # The module names contain no spaces.
 # shellcheck disable=SC2086
 step_modules $modules
 step_lean pass TopAxioms.lean
-step_control ledger "$out/TopAxioms.lean" "$log" 'unexpected axiom output ' 'extra axiom ' \
-    'incomplete proof ledger' >"$work/data/axioms.json"
+proof_call "$work/data/axioms.json" step_control ledger "$out/TopAxioms.lean" "$log" \
+    'unexpected axiom output ' 'extra axiom ' 'incomplete proof ledger'
 i=0
 while [ "$i" -lt "$negatives" ]; do
     cp "$work/bad/$i" "$out/TopBad.lean"
@@ -194,7 +195,7 @@ while [ "$i" -lt "$negatives" ]; do
 done
 step_objects
 
-step_quote "$version" >"$work/tmp/lean"
+step_quote "$work/tmp/lean" "$version"
 # shellcheck disable=SC2086
 step_list $modules >"$work/tmp/modules"
 i=0
@@ -203,19 +204,21 @@ while [ "$i" -lt "$negatives" ]; do
     set -- "$@" "$work/bad/$i.label"
     i=$((i + 1))
 done
-proof_archive strings "$@" >"$work/tmp/negative"
-proof_archive object lean "$work/tmp/lean" modules "$work/tmp/modules" \
-    axioms "$work/data/axioms.json" negative "$work/tmp/negative" >"$work/data/proof.json"
+proof_call "$work/tmp/negative" proof_archive strings "$@"
+proof_call "$work/data/proof.json" proof_archive object lean "$work/tmp/lean" modules "$work/tmp/modules" \
+    axioms "$work/data/axioms.json" negative "$work/tmp/negative"
 set -- proof "$work/data/proof.json"
 [ -z "$corrected" ] || set -- "$@" corrected "$work/data/fixed/corrected.json"
 [ -z "$runtime$trace" ] || set -- "$@" native "$work/data/native.json"
-proof_archive object "$@" >"$work/data/more.json"
-proof_archive overlay "$work/data/summary.json" "$work/data/more.json" >"$work/data/report.json"
+proof_call "$work/data/more.json" proof_archive object "$@"
+proof_call "$work/data/report.json" proof_archive overlay "$work/data/summary.json" "$work/data/more.json"
+wrappers=$(step_ask get "$work/data/summary.json" /wrappers)
+signatures=$(step_ask get "$work/data/summary.json" /signatures)
+controls=$(step_ask get "$work/data/summary.json" /controls)
+observations=0
+[ "$extra" = '[]' ] || observations=$(cat "$work/tmp/observations")
+checks=$(step_count "$work/data/axioms.json")
 step_control report "$out" "$work/data/report.json"
 printf '%s wrappers, %s C signatures, %s source/C controls, %s native observations, %s proof checks\n' \
-    "$(proof_json "$work/data/summary.json" /wrappers)" \
-    "$(proof_json "$work/data/summary.json" /signatures)" \
-    "$(proof_json "$work/data/summary.json" /controls)" \
-    "$([ "$extra" = '[]' ] && echo 0 || cat "$work/tmp/observations")" \
-    "$(proof_archive count "$work/data/axioms.json")"
+    "$wrappers" "$signatures" "$controls" "$observations" "$checks"
 finished=yes
