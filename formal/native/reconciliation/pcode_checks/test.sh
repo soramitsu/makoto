@@ -28,10 +28,33 @@ for name in words translations verdicts image regions edits rows audit; do
 done
 cd "$tmp"
 if [ "$#" = 3 ]; then
+    . "$here/../isa_checks/observe.sh"
     "$bin" requests words >asked
-    "$engine/translate" "$engine/AARCH64.sla" <asked | cmp - translations
+    sleigh asked again
+    cmp again translations
     "$bin" sites image regions edits >asked
-    "$engine/translate" "$engine/AARCH64.sla" <asked | cmp - rows
+    sleigh asked again
+    cmp again rows
+    # Another model or another program must not be used.
+    checked=$engine
+    engine=$tmp/engine
+    unused() {
+        code=0
+        sleigh asked other 2>reason || code=$?
+        test "$code" = 1
+        test ! -e other
+        grep -Fxq "$1" reason
+        rm -r "$engine"
+    }
+    cp -R "$checked" "$engine"
+    echo >>"$engine/AARCH64.sla"
+    unused 'different SLEIGH model'
+    cp -R "$checked" "$engine"
+    jq -c '.pspec = .translate' "$checked/engine.json" >"$engine/engine.json"
+    unused 'different SLEIGH model'
+    cp -R "$checked" "$engine"
+    echo >>"$engine/translate"
+    unused 'different SLEIGH program'
 fi
 compare() { sh "$here/../solver_terms/run.sh" "$z3" "$bin" compare "$1" "$2" "$3"; }
 # A difference has no counts in the Python answers.

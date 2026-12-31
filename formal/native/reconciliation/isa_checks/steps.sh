@@ -38,7 +38,7 @@ steps cases.json verdicts.json
 jq -r '.[][0] | strings' verdicts.json >different
 if [ -s different ]; then cat different >&2; exit 1; fi
 if [ "$#" = 5 ]; then
-    "$tools/isa_checks" changes >changes.json
+    changes
     jq -c --slurpfile code decoded.json 'map(. as [$name, $i, $old, $new] |
         if $code[0][$name][$i][1] == $old then ["\($name)[\($i)]", $code[0][$name][$i][0], $old, $new]
         else error("wrong mutation target") end)' changes.json >cases.edited

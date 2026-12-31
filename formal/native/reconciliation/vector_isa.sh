@@ -38,6 +38,7 @@ while [ "$#" -gt 0 ]; do
     esac
 done
 [ -n "$engine" ] || invalid
+case $engine in /*) ;; *) engine=$PWD/$engine ;; esac
 if [ "$controls" = 1 ]; then
     [ -z "$image$kind$sail$proof$cadical" ] || invalid
 else
@@ -50,11 +51,8 @@ dir=$(mktemp -d "${TMPDIR:-/tmp}/vector-isa.XXXXXXXX")
 finished=
 trap 'status=$?; rm -rf "$dir"; [ "$status" = 0 ] || exit "$status"; [ "$finished" = yes ] || exit 1' EXIT
 trap 'exit 1' HUP INT TERM
-digest() {
-    if command -v sha256sum >/dev/null; then sha256sum "$1" | cut -c1-64
-    else shasum -a 256 "$1" | cut -c1-64
-    fi
-}
+# The checked call of the SLEIGH engine, and digest. session is replaced below.
+. "$here/isa_checks/observe.sh"
 mkdir "$dir/tools"
 tool() {
     sh "$here/../selfhost.sh" --ordinary "${MAKOTO_DRIVER:?set MAKOTO_DRIVER to the self-hosted package driver}" "$here/$1" "$dir/tools/$1" >&2 || return 1
@@ -85,13 +83,15 @@ answered() {
         *) fail 'unreadable solver report' ;;
     esac
 }
-translate() { "$engine/translate" "$engine/AARCH64.sla" <"$1" >"$2"; }
+# translate WORDS PCODE ; both are names in the private directory.
+translate() { (cd "$dir" && sleigh "$1" "$2"); }
 "$evidence" plan >"$dir/plan"
 
 if [ "$controls" = 1 ]; then
+    (cd "$dir" && model)
     "$trials" requests >"$dir/requests"
     "$isa" edited "$dir/requests" >"$dir/questions"
-    translate "$dir/questions" "$dir/rows"
+    translate questions rows
     session controls "$dir/answers" "$dir/requests" "$dir/plan" "$dir/rows"
     answered "$dir/answers"
     "$isa" graphs "$dir/requests" >"$dir/graphs"
@@ -152,17 +152,15 @@ answered "$dir/orders"
 
 # The p-code of each word, with a refutation of every difference.
 "$isa" questions "$code" >"$dir/questions"
-translate "$dir/questions" "$dir/rows"
+translate questions rows
 session effects "$dir/effects" "$code" "$dir/plan" "$dir/rows"
 answered "$dir/effects"
 sed '1d' "$dir/effects" >"$dir/graphs"
 jq -r '.jobs[][3]' "$dir/plan" >"$dir/labels"
 set -- vector "$dir/graphs" "$dir/labels" "$proof" "$dir/receipts"
 sh "$here/circuit_proofs.sh" "$@" ${cadical:+"$cadical"}
-# engine.sh compiles the sources of this release after checking the
-# processor description that has no copy in its output.
-sed -n 1p "$dir/effects" | jq -c --arg sla "$(digest "$engine/AARCH64.sla")" --slurpfile receipts "$dir/receipts" \
-    '[["AARCH64:LE:64:v8A",$sla,"45784c3d7374bc84aacba3707c5e21fc9b5ac36cce485167a22d72d96dde82c9"],
+sed -n 1p "$dir/effects" | jq -c --slurpfile model "$dir/model.json" --slurpfile receipts "$dir/receipts" \
+    '[["AARCH64:LE:64:v8A",$model[0].sla,$model[0].pspec],
       .,[$receipts[0] | to_entries[] | [.key,.value]]]' >"$dir/costs"
 "$evidence" report "$dir/costs" >"$dir/sleigh"
 
@@ -183,6 +181,7 @@ jq -n --indent 2 --arg kind "$kind" --arg image "$(digest "$dir/grouped/image")"
     --arg batch "$(digest "$dir/grouped/batch")" --arg scalar "$(digest "$dir/grouped/scalar")" \
     --arg z3 "$("$z3" --version | sed 's/^Z3 version \([0-9.]*\).*/\1/')" --arg unicorn "$("$dir/tools/step" --version)" \
     --slurpfile sail "$dir/matched" --slurpfile sleigh "$dir/sleigh" --slurpfile emulation "$dir/emulation" \
+    --slurpfile model "$dir/model.json" \
     '{kind:$kind,image_sha256:$image,sail:$sail[0][1],sleigh:$sleigh[0],emulation:$emulation[0],
-      hashes:{batch:$batch,scalar:$scalar},versions:{pypcode:"4.1.0",z3:$z3,unicorn:$unicorn}}'
+      hashes:{batch:$batch,scalar:$scalar},versions:{pypcode:$model[0].pypcode,z3:$z3,unicorn:$unicorn}}'
 finished=yes

@@ -44,6 +44,7 @@ cat "$image" >"$dir/image"
 cat "$sail" >"$dir/instrs64.sail"
 cd "$dir"
 bodies image
+model
 "$tools/image_fields" verify image >integrity.json
 edits=none
 if [ "$mutations" = yes ]; then edits=audit; fi
@@ -62,7 +63,7 @@ jq -c --slurpfile names "$here/../sail_masks/spellings.json" \
 "$tools/sail_masks" decode instrs64.sail words.json >sail.json
 "$tools/relocation" fields sail.json >masks.json
 "$tools/runtime_observer" words image plan.json >words
-"$engine/translate" "$engine/AARCH64.sla" <words >pcode
+sleigh words pcode
 session runtime_observer extension extension.json image plan.json pcode
 jq -c '.graph[:1]' extension.json >graph.json
 "$tools/symbolic_circuit" expression sleigh graph.json >problem.cnf
@@ -80,11 +81,11 @@ if [ "$mutations" = yes ]; then
 else
     echo '{}' >rejected.json
 fi
-jq -c --arg image "$(digest image)" --arg sail "$(digest instrs64.sail)" --arg sla "$(digest "$engine/AARCH64.sla")" \
+jq -c --arg image "$(digest image)" --arg sail "$(digest instrs64.sail)" --slurpfile model model.json \
     --slurpfile integrity integrity.json --slurpfile handler handler.json --slurpfile layout layout-report.json \
     --slurpfile masks masks.json --slurpfile receipt receipt.json --slurpfile rejected rejected.json \
     '{image_sha256: $image, verified_image: $integrity[0].image_sha256, handler: $handler[0],
-      layout: $layout[0], sail: $sail, sla: $sla, first_masks: $masks[0], pending: .pending,
+      layout: $layout[0], sail: $sail, sla: $model[0].sla, first_masks: $masks[0], pending: .pending,
       costs: .costs, certificate: $receipt[0], rejected: $rejected[0]}' extension.json >observations.json
 "$tools/relocation" report image observations.json >result.json
 

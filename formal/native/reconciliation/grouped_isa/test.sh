@@ -28,11 +28,7 @@ if [ "$#" -gt 2 ]; then engine=$(absolute "$3"); fi
 circuits=${SYMBOLIC_CIRCUIT:-$(tool symbolic_circuit)}
 evidence=${VECTOR_EVIDENCE:-$(tool vector_evidence)}
 masks=${SAIL_MASKS:-$(tool sail_masks)}
-digest() {
-    if command -v sha256sum >/dev/null; then sha256sum "$1" | cut -c1-64
-    else shasum -a 256 "$1" | cut -c1-64
-    fi
-}
+. "$here/../isa_checks/observe.sh"
 fixtures=$here/fixtures
 cd "$tmp"
 for name in code pcode; do gzip -dc "$fixtures/$name.gz" >"$name"; done
@@ -43,7 +39,7 @@ session() { sh "$here/../solver_terms/run.sh" "$z3" "$bin" "$@"; }
 test "$(digest words)" = 4dacc2da2929f77b36673241b8e5763b977df1c3479cbb20e4b5d28066d6c08e
 "$bin" questions code >questions
 if [ -n "$engine" ]; then
-    "$engine/translate" "$engine/AARCH64.sla" <questions >found
+    sleigh questions found
     cmp pcode found
 fi
 
@@ -107,4 +103,26 @@ if "$bin" names short >found 2>errors; then exit 1; fi
 if "$bin" names changed >found 2>errors; then exit 1; fi
 test "$(cat errors)" = 'incomplete decode'
 echo "Matched 1,949 costs, 62 formulas and $i changed words."
+
+# vector_isa.sh must not use another SLEIGH model or an engine without a record.
+mkdir engine
+printf 'another model' >engine/AARCH64.sla
+printf '#!/bin/sh\n: >"%s/used"\n' "$tmp" >engine/translate
+chmod +x engine/translate
+unused() {
+    for shell in sh bash; do
+        command -v "$shell" >/dev/null || continue
+        code=0
+        env Z3="$z3" GROUPED_ISA="$bin" VECTOR_EVIDENCE="$evidence" SYMBOLIC_CIRCUIT="$circuits" VECTOR_TRIALS=true \
+            "$shell" "$here/../vector_isa.sh" --controls --engine engine >partial 2>why || code=$?
+        test "$code" = 1
+        test ! -s partial
+        grep -Fxq "$1" why
+        test ! -e used
+    done
+}
+unused 'no record of the SLEIGH engine'
+printf '{"pypcode":"4.1.0","pspec":"%s","translate":"%s"}\n' \
+    45784c3d7374bc84aacba3707c5e21fc9b5ac36cce485167a22d72d96dde82c9 "$(digest engine/translate)" >engine/engine.json
+unused 'different SLEIGH model'
 finished=yes

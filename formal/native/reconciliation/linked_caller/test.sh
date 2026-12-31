@@ -22,12 +22,10 @@ tool() {
     echo "$tmp/$1.bin"
 }
 if [ "$#" = 1 ]; then bin=$(tool linked_caller); else bin=$2; fi
+engine=
+if [ "$#" = 3 ]; then engine=$(CDPATH='' cd -- "$3" && pwd); fi
 circuits=${SYMBOLIC_CIRCUIT:-$(tool symbolic_circuit)}
-digest() {
-    if command -v sha256sum >/dev/null; then sha256sum "$1" | cut -c1-64
-    else shasum -a 256 "$1" | cut -c1-64
-    fi
-}
+. "$here/../isa_checks/observe.sh"
 checks=$here/../vector_checks/fixtures
 for name in caller caller-isa.json; do gzip -dc "$checks/$name.gz" >"$tmp/$name"; done
 for name in link pcode; do gzip -dc "$here/fixtures/$name.gz" >"$tmp/$name"; done
@@ -98,7 +96,10 @@ done <changes
 "$bin" fetches caller plan.json | jq -c . >left
 jq -c .fetches caller-isa.json | cmp left -
 "$bin" words caller plan.json >asked
-if [ "$#" = 3 ]; then "$3/translate" "$3/AARCH64.sla" <asked | cmp - pcode; fi
+if [ -n "$engine" ]; then
+    sleigh asked found
+    cmp pcode found
+fi
 test "$(wc -l <asked)" -eq "$(wc -l <pcode)"
 session effects formulas caller plan.json pcode
 sed -n 1p formulas >left
@@ -128,4 +129,26 @@ refuse follow refused caller plan.json expected.json counter.json edits
 head -c 60000 caller >short
 refuse callers refused short
 echo 'linked caller: ok'
+
+# vector_caller.sh must not use another SLEIGH model or an engine without a record.
+mkdir engine
+printf 'another model' >engine/AARCH64.sla
+printf '#!/bin/sh\n: >"%s/used"\n' "$tmp" >engine/translate
+chmod +x engine/translate
+unused() {
+    for shell in sh bash; do
+        command -v "$shell" >/dev/null || continue
+        code=0
+        env Z3="$z3" LINKED_CALLER="$bin" VECTOR_CHECKS=true RELOCATION=true HANDLER_CHECKS=true TIMED_CLOSURE=true \
+            "$shell" "$here/../vector_caller.sh" --controls --engine engine >partial 2>why || code=$?
+        test "$code" = 1
+        test ! -s partial
+        grep -Fxq "$1" why
+        test ! -e used
+    done
+}
+unused 'no record of the SLEIGH engine'
+printf '{"pypcode":"4.1.0","pspec":"%s","translate":"%s"}\n' \
+    45784c3d7374bc84aacba3707c5e21fc9b5ac36cce485167a22d72d96dde82c9 "$(digest engine/translate)" >engine/engine.json
+unused 'different SLEIGH model'
 finished=yes

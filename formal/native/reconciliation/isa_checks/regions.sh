@@ -37,7 +37,7 @@ trap 'status=$?; rm -rf "$dir"; [ "$status" = 0 ] || exit "$status"; [ "$finishe
 trap 'exit 1' HUP INT TERM
 cat "$image" >"$dir/image"
 cat "$sail" >"$dir/instrs64.sail"
-(cd "$dir" && bodies image)
+(cd "$dir" && bodies image && model)
 if [ -n "$cadical" ]; then mkdir "$proof"; fi
 if [ ! -d "$proof" ] || [ -h "$proof" ]; then echo 'unexpected proof directory' >&2; exit 1; fi
 proof=$(CDPATH='' cd -- "$proof" && pwd)
@@ -72,10 +72,10 @@ fi
 # The thunk and the handler use the effects of the runtime code.
 jq -c '[("closure", "adapter", "batch", "thunk", "handler") as $name |
     [$name, ($name == "thunk" or $name == "handler"), [.[$name][][0]]]]' decoded.json >sites.json
-if [ "$mutations" = yes ]; then "$tools/isa_checks" changes >edits.json; else echo '[]' >edits.json; fi
-"$tools/pcode_checks" sites image sites.json edits.json >sites
-"$engine/translate" "$engine/AARCH64.sla" <sites >pcode
-session pcode_checks audit image sites.json edits.json pcode audit.json
+if [ "$mutations" = yes ]; then changes; else echo '[]' >changes.json; fi
+"$tools/pcode_checks" sites image sites.json changes.json >sites
+sleigh sites pcode
+session pcode_checks audit image sites.json changes.json pcode audit.json
 if ! jq -e '([.regions[].words] | add) == 1448 and ([.regions[].ext] | add) == 16' audit.json >/dev/null; then
     echo 'incomplete translation' >&2
     exit 1
@@ -100,12 +100,11 @@ xargs "$PATH_CONTROLS" inventory "$proof" <labels >/dev/null
 
 if [ "$mutations" = yes ]; then session runtime_observer faults faults.json image; else echo '{}' >faults.json; fi
 solver_version
-jq -s --arg image "$(digest image)" --arg z3 "$version" --slurpfile sail sail.json \
+jq -s --arg image "$(digest image)" --arg z3 "$version" --slurpfile sail sail.json --slurpfile model model.json \
     --slurpfile audit audit.json --slurpfile faults faults.json \
     '{image_sha256: $image, batch_sha256: $audit[0].regions.batch.sha256,
-      regions: $audit[0].regions, pypcode: "4.1.0", language: "AARCH64:LE:64:v8A",
-      sla: "4413de530fd253a480416a1e10a7b503dcc868fbfdff6a7a6f42035d306486df",
-      pspec: "45784c3d7374bc84aacba3707c5e21fc9b5ac36cce485167a22d72d96dde82c9",
+      regions: $audit[0].regions, pypcode: $model[0].pypcode, language: "AARCH64:LE:64:v8A",
+      sla: $model[0].sla, pspec: $model[0].pspec,
       sail: ($sail[0] | del(.observations)), stop_pc: 136392, solver: $z3, certificates: add,
       runtime_rejected: $faults[0], rejected: $audit[0].rejected}' receipts
 finished=yes
