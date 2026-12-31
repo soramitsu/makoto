@@ -73,6 +73,9 @@ observe() {
 source=$work/branch-operands.json
 # The prepared driver has no room for std::sail_syntax. Kamotsu builds this one.
 symbolic() {
+    if [ -z "${BODY_EXECUTION:-}" ] && [ -n "${PROOF_READERS:-}" ] && [ -x "$PROOF_READERS/body_execution" ]; then
+        BODY_EXECUTION=$PROOF_READERS/body_execution
+    fi
     if [ -z "${BODY_EXECUTION:-}" ]; then
         BODY_EXECUTION=$work/body_execution/target/debug/body_execution
         mkdir "$work/body_execution"
