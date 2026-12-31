@@ -99,9 +99,9 @@ proof tools. The second regenerates all projections and compares
 the archived proof inputs and logs.
 
 ```sh
-python3.12 -OBS operand_proofs.py --run-replies --packet "$packet" --arm "$arm" \
+sh operand_proofs.sh --run-replies --packet "$packet" --arm "$arm" \
   --root "$root" --writes "$writes" --out "$out" --lean-bin "$leanbin"
-python3.12 -OBS operand_proofs.py --run-replies --packet "$packet" --arm "$arm" \
+sh operand_proofs.sh --run-replies --packet "$packet" --arm "$arm" \
   --root "$root" --writes "$writes" --archive "$out"
 ```
 

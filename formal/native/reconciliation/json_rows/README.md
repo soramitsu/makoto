@@ -9,7 +9,7 @@ functions and copies everything else.
 | --- | --- |
 | `$/a/0` | A value of the current row. `$^/a` refers to the row around it. |
 | `$NAME/a` | A value of a document given as `NAME FILE`. |
-| `$x/{/0}` | A step taken from the current row. |
+| `$x/{/0}`, `$x/{y/1}` | A step taken from the current row or from the document `y`. |
 | `$x/*/2`, `$x/#` | One value of every element, and the number of elements. |
 | `$@`, `$^@` | The position of the current row and of the row around it. |
 | `$$x` | The text `$x`. |

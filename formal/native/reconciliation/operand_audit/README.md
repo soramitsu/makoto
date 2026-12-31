@@ -9,7 +9,7 @@ must produce its own Lean error at that line and a corresponding
 `is false` diagnostic. A successful command, a crash, duplicate errors
 or errors on unrelated lines cannot satisfy the check.
 
-The [host](../operand_proofs.py) reads pinned archives, invokes Lean and
+The [host](../operand_proofs.sh) reads pinned archives, invokes Lean and
 leanchecker, and compares the final report bytes. Use a matching
 `kamotsu` and `makotoc` on PATH. The [stage definitions](stages.json)
 supply the local module names, input and report pins, imports and

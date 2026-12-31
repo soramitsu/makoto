@@ -63,7 +63,7 @@ root use the Lean 4.30.0 binary directory and a new output directory.
 ```sh
 ulimit -S -s 65520
 d=formal/native/reconciliation
-python3.12 -OBS "$d/operand_proofs.py" --run-arguments --selectors "$selectorsdir" \
+sh "$d/operand_proofs.sh" --run-arguments --selectors "$selectorsdir" \
   --ranges "$rangesdir" --lean-bin "$leanbin" --jobs 2 --out "$argumentsdir"
 ```
 

@@ -1,6 +1,6 @@
 # Inner decoder events
 
-The [packet reader](../operand_proofs.py) loads the pinned source
+The [packet reader](../operand_proofs.sh) loads the pinned source
 and object reports and sends ordered rows to the Makoto checker.
 `corpus` compares labels, ordinals, source targets and arguments,
 surviving and pruned calls, field slices, C parameters and generated

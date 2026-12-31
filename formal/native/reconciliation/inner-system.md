@@ -67,7 +67,7 @@ runtime or compiler. The projection assumes architectural fields
 have their declared widths and correspond to the same machine.
 
 Use the [inner-path commands](inner-paths.md#reproduction) to build the
-required object and request evidence and run `operand_proofs.py --run-system`.
+required object and request evidence and run `operand_proofs.sh --run-system`.
 The output includes the rule table, skip mask, driver source and
 observed bytes. Archive mode rebuilds the expected answers from the
 pinned inputs without running the driver.
