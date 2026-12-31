@@ -1,6 +1,31 @@
 use std::bytes::append;
 use std::bytes::find;
 
+// Split long sources so checked prefix comparisons stay within a small
+// leaf. The two ranges meet at mid and cover every byte exactly once.
+fn equal_range(a: &[u8], b: &[u8], lo: usize, hi: usize) -> bool
+    requires lo <= hi && hi <= a.len() && hi <= b.len()
+    ensures result ==> forall |j in lo..hi| a[j] == b[j]
+    decreases hi - lo
+{
+    if hi - lo <= 16 {
+        for i in lo..hi
+            invariant forall |j in lo..i| a[j] == b[j]
+        {
+            if a[i] != b[i] { return false; }
+        }
+        return true;
+    }
+    let mid = lo + (hi - lo) / 2;
+    if !equal_range(&a, &b, lo, mid) { return false; }
+    equal_range(&a, &b, mid, hi)
+}
+
+pub fn same_bytes(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() { return false; }
+    equal_range(&a, &b, 0, a.len())
+}
+
 // Search candidate positions in [lo, hi). Split the range so a checked
 // execution only rechecks each skipped prefix once per level.
 fn marker_range(text: &[u8], marker: &[u8], lo: usize, hi: usize) -> usize
