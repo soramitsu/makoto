@@ -9,3 +9,8 @@ Run `sh formal/native/reconciliation/operand_stages/test.sh` with `KAMOTSU`
 pointing to a compiler built from this checkout, or pass a built executable.
 The expected projections and the status of each command line were recorded
 from the original driver.
+
+`PROOF_READERS=DIR sh formal/native/reconciliation/operand_stages/replies.sh`
+gives the driver replies with missing or surplus rows and other forms that no
+reader may send. The driver must refuse each one. `DIR` holds built copies of
+`json_rows` and `proof_archive`.
