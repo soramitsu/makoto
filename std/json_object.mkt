@@ -8,8 +8,7 @@ use std::json_value::string;
 
 pub fn checked(data: &[u8]) -> Option<Vec<u8>> {
     let doc = std::json_text::compact(&data)?;
-    // compact accepts at most 512 containers. Allow a final scalar.
-    if distinct(&doc, 0, 513)? != doc.len() { return None; }
+    if !nested(&doc) { return None; }
     Some(doc)
 }
 
@@ -120,17 +119,20 @@ fn distinct(doc: &[u8], pos: usize, fuel: usize) -> Option<usize>
             value = end(&doc, at);
             if value <= at || value >= doc.len() || doc[value] != 58 { return None; }
             let key = decode(&doc[at..value])?;
+            // append would prove its result against a copy of all names.
             let start = names.len();
-            let saved = append(&mut names, &key);
+            let room = vec_try_reserve(&mut names, key.len());
             let ready = vec_try_reserve(&mut keys, 1);
-            if !saved || !ready { return None; }
+            if !room || !ready { return None; }
+            vec_extend_from_slice(&mut names, &key);
             vec_push(&mut keys, Key { start: start, end: names.len(), value: at });
             value += 1;
         }
         let next = distinct(&doc, value, fuel - 1)?;
         if next <= value || next >= doc.len() { return None; }
         if doc[next] == open + 2 {
-            if !sort_unique(&names, &mut keys) { return None; }
+            let sorted = sort_unique(&names, &mut keys);
+            if !sorted { return None; }
             return Some(next + 1);
         }
         if doc[next] != 44 { return None; }
@@ -139,13 +141,15 @@ fn distinct(doc: &[u8], pos: usize, fuel: usize) -> Option<usize>
     None
 }
 
+// Report whether doc is one compact value with unique names. compact
+// accepts at most 512 containers. Allow a final scalar.
+fn nested(doc: &[u8]) -> bool uses alloc {
+    match distinct(&doc, 0, 513) { Some(next) => next == doc.len(), None => false, }
+}
+
 pub fn unique_names(doc: &[u8]) -> bool {
     if doc.len() == 0 { return false; }
-    // compact accepts at most 512 containers. Allow a final scalar.
-    match distinct(&doc, 0, 513) {
-        Some(next) => { if next == doc.len() { return true; } },
-        None => {},
-    }
+    if nested(&doc) { return true; }
     // Decide every other input as before. An object index covers its
     // direct members. Continue into their values to check nested
     // objects, skipping each quoted token whole.
