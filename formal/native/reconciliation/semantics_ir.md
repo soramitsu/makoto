@@ -204,6 +204,6 @@ python3.12 -B "$d/semantics_link.py" --reached --packet "$s" --arm "$a" \
 
 To check stored results, replace `--out` with `--archive` and omit
 `--build`, `--gmp`, `--lean-bin` and `--jobs` with their arguments.
-[The packet check](semantics_packet.py) supplies the inputs from the
+[The packet check](semantics_packet.sh) supplies the inputs from the
 nested archives. It reruns extraction and checks the stored identities.
 Native execution and kernel replay require the fresh commands.

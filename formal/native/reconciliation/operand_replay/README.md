@@ -2,7 +2,7 @@
 
 This checker works with [operand_atoms](../operand_atoms/README.md)
 and the shared [producer reader](../operand_sources/README.md). The
-[packet driver](../operand_proofs.py) supplies authenticated source files,
+[packet driver](../operand_proofs.sh) supplies authenticated source files,
 runs Lean and publishes the original six artifacts. See the
 [reproduction commands](../execution-operands.md) for the complete run.
 

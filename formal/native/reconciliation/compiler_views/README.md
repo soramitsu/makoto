@@ -15,9 +15,11 @@ sh "$d/compiler_views/test.sh"
 ```
 
 For a full run use the [compiler reproduction commands](../runtime-reads.md).
-The [host](../compiler_execution.py) authenticates the model through
-[compiler_inputs](../compiler_inputs/README.md), runs the two dispatch
-readers, compiles trusted local code and transports the resulting bytes.
+The [host](../compiler_execution.sh) authenticates the model through
+[compiler_inputs](../compiler_inputs/README.md), compiles trusted local
+code and transports the resulting bytes.
+[compiler_execution.py](../compiler_execution.py) still runs the two
+dispatch readers and the comparisons with the evidence bundle.
 All checker inputs after the mode and optional profile and identity are
 file paths. Most modes write one JSON value on success.
 

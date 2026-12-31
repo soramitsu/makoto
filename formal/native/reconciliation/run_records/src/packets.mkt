@@ -1,0 +1,322 @@
+use std::byte_writer::finish;
+use std::byte_writer::number;
+use std::byte_writer::put;
+use std::byte_writer::writer;
+use std::byte_writer::Writer;
+use std::bytes::append;
+use std::bytes::equal;
+use std::file_buffer::refill;
+use std::json::field;
+use std::json_value::array_offsets;
+use std::json_value::string;
+use std::json_value::unsigned;
+use std::little_endian::load64;
+use std::sha256::finalize;
+use std::sha256::stream;
+use std::sha256::update;
+
+pub fn pins(doc: &[u8]) -> Option<Pins> {
+    let bytes = unsigned(&doc,field(&doc,0,b"bytes"))?;
+    let hash = string(&doc,field(&doc,0,b"sha256"))?;
+    let segments = unsigned(&doc,field(&doc,0,b"segments"))?;
+    let steps = unsigned(&doc,field(&doc,0,b"steps"))?;
+    if hash.len() != 64 || segments > 1000000 { return None; }
+    Some(Pins { bytes:bytes, sha256:hash, segments:segments as usize, steps:steps })
+}
+
+fn refuse(why: &mut Vec<u8>, reason: &[u8]) -> Option<()> uses alloc
+    ensures result == None
+{
+    if why.len() == 0 { append(&mut why,&reason); }
+    None
+}
+
+fn join(dir: &[u8], name: &[u8]) -> Option<Vec<u8>> uses alloc {
+    match std::path::join(&dir,&name) { Ok(p) => Some(p), Err(_) => None, }
+}
+
+// A packet has 16 header bytes, event tags and 9 bytes for each changed
+// data byte and register.
+fn extent(tags: u8, data: u8, changes: u8) -> usize
+    ensures result >= 16 && result <= 4861
+{
+    16+(tags as usize)+9*((data as usize)+(changes as usize))
+}
+
+// Compare the next bytes of an open file with a piece of the reference.
+fn follows(handle: i64, piece: &[u8]) -> bool uses fs {
+    let mut buffer = [0u8;32768];
+    let mut p = 0usize;
+    while p < piece.len()
+        decreases piece.len()-p
+    {
+        let mut want = piece.len()-p;
+        if want > 32768 { want = 32768; }
+        let count = os_read(handle,&mut buffer,0,want);
+        if count <= 0 { return false; }
+        let n = count as usize;
+        if n > want || n > piece.len()-p || n > 32768 { return false; }
+        if !equal(&piece[p..p+n],&buffer[0..n]) { return false; }
+        p += n;
+    }
+    true
+}
+
+fn ended(handle: i64) -> bool uses fs {
+    let mut probe = [0u8;1];
+    let n = os_read(handle,&mut probe,0,1);
+    n == 0
+}
+
+// Word 3 of the snapshot is the length of a regular file.
+fn sized(handle: i64) -> Option<u64> uses fs {
+    let mut facts = [0u8;64];
+    let rc = os_file_snapshot(handle,&mut facts);
+    if rc < 0 { return None; }
+    Some(load64(&facts,24))
+}
+
+fn row(out: &mut Writer, index: usize, steps: u64, offset: u64, size: u64, hash: &[u8]) -> () uses alloc {
+    put(&mut out,b"{\"index\":");
+    number(&mut out,index as u64);
+    put(&mut out,b",\"offset\":");
+    number(&mut out,offset);
+    put(&mut out,b",\"sha256\":\"");
+    put(&mut out,&hash);
+    put(&mut out,b"\",\"size\":");
+    number(&mut out,size);
+    put(&mut out,b",\"steps\":");
+    number(&mut out,steps);
+    put(&mut out,b"}");
+}
+
+fn listed(doc: &[u8], rows: &[usize], index: usize) -> bool {
+    for i in 0usize..rows.len() {
+        if unsigned(&doc,rows[i]) == Some(index as u64) { return true; }
+    }
+    false
+}
+
+// The live file of one segment. Report a missing or oversized file only
+// after the reference packets of the segment have been read.
+fn segment_file(root: &[u8], index: usize) -> Option<i64> uses alloc,fs {
+    let name = std::decimal::digits(index as u64)?;
+    let dir = join(&root,&name)?;
+    let path = join(&dir,b"instructions.bin")?;
+    if path.len() == 0 { return None; }
+    let handle = os_open(&path,path.len(),0);
+    if handle < 0 { return None; }
+    Some(handle)
+}
+
+// Mode 0 lists sizes, mode 1 compares segment files and mode 2 follows
+// one continuous recording.
+fn walk(pins: &Pins, schedule: &[u8], source: i64, live: i64, root: &[u8], indices: &[u8], mode: u8,
+        why: &mut Vec<u8>) -> Option<Vec<u8>> uses alloc,fs
+{
+    let counts = array_offsets(&schedule,0)?;
+    let selected = array_offsets(&indices,0)?;
+    let mut out = writer();
+    put(&mut out,b"[");
+    let mut content = stream();
+    let mut buffer = [0u8;32768];
+    let mut start = 0usize;
+    let mut end = 0usize;
+    let mut eof = false;
+    let mut offset = 0u64;
+    let mut reported = 0usize;
+    let mut ordered = true;
+    for piece in 0usize..counts.len() {
+        if piece >= counts.len() { return None; }
+        let steps = unsigned(&schedule,counts[piece])?;
+        let chosen = mode == 0 || listed(&indices,&selected,piece);
+        let mut hash = stream();
+        let mut equal_so_far = true;
+        let mut present = true;
+        let mut handle = live;
+        if chosen && mode == 1 {
+            match segment_file(&root,piece) {
+                Some(h) => { handle = h; },
+                None => { present = false; },
+            }
+        }
+        let mut size = 0u64;
+        let mut from = start;
+        let mut left = steps;
+        while left > 0
+            decreases left
+        {
+            left -= 1;
+            if start > end || end > 32768 || from > start { return None; }
+            if !eof && end-start < 4861 {
+                if chosen && from < start {
+                    let hashed = update(&mut hash,&buffer[from..start]);
+                    if !hashed { return None; }
+                    if mode > 0 && present && equal_so_far {
+                        equal_so_far = follows(handle,&buffer[from..start]);
+                    }
+                }
+                let keep = end-start;
+                let read = refill(source,&mut buffer,start,end);
+                end = match read { Ok(len) => len, Err(_) => { return None; }, };
+                if keep > end || end > 32768 { return None; }
+                let taken = update(&mut content,&buffer[keep..end]);
+                if !taken { return None; }
+                eof = end < 32768;
+                start = 0;
+                from = 0;
+            }
+            if start > end || end > 32768 || end-start < 16 {
+                refuse(&mut why,b"short packet header")?;
+                return None;
+            }
+            let data = buffer[start+13];
+            let changes = buffer[start+15];
+            if data > 64 || changes > 97 || buffer[start+14] > 1 {
+                refuse(&mut why,b"bad packet extent")?;
+                return None;
+            }
+            let n = extent(buffer[start+12],data,changes);
+            if n > end-start {
+                refuse(&mut why,b"short packet body")?;
+                return None;
+            }
+            start += n;
+            if size > 0x1fffffffffffffff { return None; }
+            size += n as u64;
+        }
+        if from > start || start > 32768 { return None; }
+        if chosen {
+            let hashed = update(&mut hash,&buffer[from..start]);
+            if !hashed { return None; }
+            if mode > 0 && present && equal_so_far {
+                equal_so_far = follows(handle,&buffer[from..start]);
+            }
+            if mode == 1 {
+                let mut fits = false;
+                if present {
+                    fits = match sized(handle) { Some(n) => n <= size, None => false, };
+                    let closed = os_close(handle);
+                    if closed < 0 { return None; }
+                }
+                if !fits { refuse(&mut why,b"wrong packet size")?; return None; }
+            }
+            if !equal_so_far {
+                let mut text = writer();
+                put(&mut text,b"ordered event or bank mismatch in segment ");
+                number(&mut text,piece as u64);
+                let reason = finish(text)?;
+                refuse(&mut why,&reason)?;
+                return None;
+            }
+            if reported > 0 { put(&mut out,b","); }
+            if mode == 0 { number(&mut out,size); }
+            else {
+                let id = finalize(&hash)?;
+                row(&mut out,piece,steps,offset,size,&id);
+            }
+            if reported >= selected.len() || unsigned(&indices,selected[reported]) != Some(piece as u64) { ordered = false; }
+            if reported > 1000000 { return None; }
+            reported += 1;
+        }
+        if offset > 0x1fffffffffffffff || size > 0x1fffffffffffffff { return None; }
+        offset += size;
+    }
+    if start != end || (!eof && !ended(source)) {
+        refuse(&mut why,b"trailing packet data")?;
+        return None;
+    }
+    let id = finalize(&content)?;
+    if !equal(&id,&pins.sha256) {
+        refuse(&mut why,b"different instruction archive")?;
+        return None;
+    }
+    if mode > 0 {
+        if offset != pins.bytes || !ordered || reported != selected.len() {
+            refuse(&mut why,b"wrong checked packet coverage")?;
+            return None;
+        }
+        if mode == 2 && !ended(live) {
+            refuse(&mut why,b"extra live packets")?;
+            return None;
+        }
+    }
+    put(&mut out,b"]");
+    finish(out)
+}
+
+pub fn spans(pins: &Pins, counts: &[u8], path: &[u8], why: &mut Vec<u8>) -> Option<Vec<u8>> {
+    if path.len() == 0 { return None; }
+    let source = os_open(&path,path.len(),0);
+    if source < 0 { return None; }
+    let result_text = walk(&pins,&counts,source,-1,b"",b"[]",0,&mut why);
+    let closed = os_close(source);
+    if closed < 0 { return None; }
+    let text = match result_text { Some(v) => v, None => { return None; }, };
+    if text.len() == 0 { return None; }
+    Some(text)
+}
+
+// Only a regular file with the pinned length is a complete recording.
+fn recording(dir: &[u8], pins: &Pins, why: &mut Vec<u8>) -> Option<i64> uses alloc,fs {
+    let path = join(&dir,b"instructions.bin")?;
+    if path.len() == 0 { return None; }
+    let handle = os_open(&path,path.len(),0);
+    if handle < 0 { refuse(&mut why,b"wrong instruction stream size")?; return None; }
+    if sized(handle) != Some(pins.bytes) {
+        let _closed = os_close(handle);
+        refuse(&mut why,b"wrong instruction stream size")?;
+        return None;
+    }
+    Some(handle)
+}
+
+fn schedule(pins: &Pins, counts: &[u8]) -> Option<bool> uses alloc {
+    let rows = array_offsets(&counts,0)?;
+    let mut total = 0u64;
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        let n = unsigned(&counts,rows[i])?;
+        if n > 0xffffffff || total > 0xffffffff { return None; }
+        total += n;
+    }
+    Some(rows.len() == pins.segments && total == pins.steps)
+}
+
+fn entire(pins: &Pins, indices: &[u8]) -> Option<bool> uses alloc {
+    let rows = array_offsets(&indices,0)?;
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        if unsigned(&indices,rows[i]) != Some(i as u64) { return Some(false); }
+    }
+    Some(rows.len() == pins.segments)
+}
+
+pub fn compared(pins: &Pins, counts: &[u8], archive: &[u8], root: &[u8], indices: &[u8],
+                continuous: bool, why: &mut Vec<u8>) -> Option<Vec<u8>> {
+    if root.len() == 0 || archive.len() == 0 { return None; }
+    let planned = schedule(&pins,&counts);
+    if planned != Some(true) { refuse(&mut why,b"schedule size")?; return None; }
+    if continuous {
+        let whole = entire(&pins,&indices);
+        if whole != Some(true) { refuse(&mut why,b"incomplete continuous run")?; return None; }
+    }
+    let folder = join(&archive,b"run")?;
+    let source = recording(&folder,&pins,&mut why)?;
+    let mut live = -1i64;
+    let mut mode = 1u8;
+    if continuous {
+        mode = 2;
+        live = recording(&root,&pins,&mut why)?;
+    }
+    let result_text = walk(&pins,&counts,source,live,&root,&indices,mode,&mut why);
+    let first = os_close(source);
+    if first < 0 { return None; }
+    if continuous {
+        let second = os_close(live);
+        if second < 0 { return None; }
+    }
+    let text = match result_text { Some(v) => v, None => { return None; }, };
+    if text.len() == 0 { return None; }
+    Some(text)
+}

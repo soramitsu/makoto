@@ -24,7 +24,7 @@ checks the pinned report bytes and emits the original sorted JSON
 receipts and indented console output.
 
 [The symbolic observer](../memory_sources.sh) supplies definitions,
-projected terms and path counts using Z3. The [branch observer](../branch_helpers.py)
+projected terms and path counts using Z3. The [branch observer](../branch_helpers.sh)
 binds the prior trajectory readers, closure checks, Lean workers and
 rejection observations. A cold replay checks 823 modules. A warm replay
 rebuilds the 14 memory modules after verifying the prior reports.

@@ -1,0 +1,84 @@
+mod support;
+mod release;
+mod assurance;
+mod listing;
+mod real;
+mod bundle;
+
+use std::bytes::equal;
+use std::file_args::path_argument;
+
+// A pin file of the checkout. The packet cannot supply one.
+fn pins(position: usize) -> Option<Vec<u8>> uses alloc,env,fs {
+    if position > 8 { return None; }
+    let data = std::file_args::read_argument(position,1048576)?;
+    std::json_order::sorted_ascii(&data)
+}
+
+fn limit(position: usize) -> Option<usize> uses alloc,env {
+    let text = path_argument(position)?;
+    let n = std::decimal::parse_u64(&text)?;
+    if n > 268435456 { return None; }
+    Some(n as usize)
+}
+
+// The remaining arguments, at most sixteen names.
+fn rest(first: usize) -> Option<Vec<Vec<u8>>> uses alloc,env {
+    if first > 64 { return None; }
+    let mut out: Vec<Vec<u8>> = vec_new();
+    for i in 0usize..17 {
+        match path_argument(first+i) {
+            Some(name) => {
+                if i == 16 { return None; }
+                let room = vec_try_reserve(&mut out,1);
+                if !room { return None; }
+                vec_push(&mut out,name);
+            },
+            None => { return Some(out); },
+        }
+    }
+    None
+}
+
+// Read the records of an issued packet. A record cannot name a program, a
+// digest pin or a file outside the packet and the local checkout.
+fn run() -> Option<Vec<u8>> uses alloc,env,fs,io {
+    let mode = path_argument(1)?;
+    if equal(&mode,b"restored") {
+        let before = path_argument(2)?;
+        let tree = path_argument(3)?;
+        return listing::restored(&before,&tree);
+    }
+    if equal(&mode,b"folder") {
+        let folder = path_argument(2)?;
+        let digest = path_argument(3)?;
+        let size = limit(4)?;
+        let names = rest(5)?;
+        return bundle::folder(&folder,&digest,size,&names);
+    }
+    if equal(&mode,b"file") {
+        let folder = path_argument(2)?;
+        let name = path_argument(3)?;
+        let size = limit(4)?;
+        let digest = path_argument(5)?;
+        return support::pinned(&folder,&name,size,&digest);
+    }
+    let doc = pins(2)?;
+    let root = path_argument(3)?;
+    if equal(&mode,b"inputs") { return release::inputs(&doc,&root); }
+    if equal(&mode,b"reports") { return assurance::reports(&doc,&root); }
+    let place = path_argument(4)?;
+    if equal(&mode,b"release") { return release::regressions(&doc,&root,&place); }
+    if equal(&mode,b"real") { return real::recount(&doc,&root,&place); }
+    let repo = path_argument(5)?;
+    if equal(&mode,b"current") { return listing::current(&doc,&root,&place,&repo); }
+    if equal(&mode,b"assurance") {
+        let commands = pins(6)?;
+        return assurance::regressions(&doc,&commands,&root,&place,&repo);
+    }
+    None
+}
+
+fn main() -> u8 uses alloc,env,fs,io {
+    match run() { Some(data) => { print_bytes(&data); 0 }, None => 1, }
+}

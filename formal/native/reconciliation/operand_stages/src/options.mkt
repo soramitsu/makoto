@@ -1,0 +1,214 @@
+// The command line of the operand proof driver. The stage definitions
+// decide which input directories a stage takes and whether it may run
+// several Lean processes.
+use std::bytes::equal;
+use std::bytes::starts_with;
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::finish;
+use std::json_object::index;
+use std::json_object::get;
+use std::json_object::Index;
+use std::json_value::string;
+use std::json_value::array_offsets;
+use std::json_members::add;
+use std::json_members::object;
+use std::json_text::compact;
+
+fn die(reason: &[u8], detail: &[u8]) -> Option<()> uses io {
+    eprint_bytes(b"operand_proofs.sh: error: ");
+    eprint_bytes(&reason);
+    eprint_bytes(&detail);
+    eprint_bytes(b"\n");
+    None
+}
+
+fn listed(names: &[u8], name: &[u8]) -> bool {
+    let mut p = 0usize;
+    while p < names.len()
+        decreases names.len()-p
+    {
+        let q = std::bytes::find(&names,b" ",p);
+        if q < p || q > names.len() { return false; }
+        if equal(&names[p..q],&name) { return true; }
+        if q == names.len() { return false; }
+        p = q+1;
+    }
+    false
+}
+
+fn append(names: &mut Vec<u8>, name: &[u8]) -> Option<()> uses alloc {
+    if listed(&names,&name) { return Some(()); }
+    if names.len() > 0 {
+        let spaced = std::bytes::append(&mut names,b" ");
+        if !spaced { return None; }
+    }
+    let saved = std::bytes::append(&mut names,&name);
+    if !saved { return None; }
+    Some(())
+}
+
+// Every input directory that some stage reads.
+fn fields(doc: &[u8], stages: &Index) -> Option<Vec<u8>> uses alloc {
+    let mut names: Vec<u8> = vec_new();
+    for i in 0usize..stages.keys.len() {
+        if i >= stages.keys.len() { return None; }
+        let plan = index(&doc,stages.keys[i].value)?;
+        let rows = array_offsets(&doc,get(&plan,b"inputs")?)?;
+        for j in 0usize..rows.len() {
+            if j >= rows.len() { return None; }
+            let name = string(&doc,rows[j])?;
+            append(&mut names,&name)?;
+        }
+    }
+    Some(names)
+}
+
+fn flags(stages: &Index) -> Option<Vec<u8>> uses alloc {
+    let mut out = writer();
+    put(&mut out,b"interaction");
+    for i in 0usize..stages.keys.len() {
+        if i >= stages.keys.len() { return None; }
+        let a = stages.keys[i].start;
+        let b = stages.keys[i].end;
+        if a > b || b > stages.names.len() { return None; }
+        put(&mut out,b" run-");
+        put(&mut out,&stages.names[a..b]);
+    }
+    finish(out)
+}
+
+fn has(options: &Index, name: &[u8]) -> bool {
+    match get(&options,&name) { Some(_) => true, None => false, }
+}
+
+fn native(stage: &[u8]) -> bool {
+    listed(b"effects enable system condition carry helpers",&stage)
+}
+
+// Compare the supplied directories with those the stage declares.
+fn inputs(doc: &[u8], plan: &Index, options: &Index, names: &[u8], stage: &[u8]) -> Option<()>
+    uses alloc,io
+{
+    let mut required: Vec<u8> = vec_new();
+    let mut text = writer();
+    let mut same = true;
+    match get(&plan,b"inputs") {
+        Some(at) => {
+            let rows = array_offsets(&doc,at)?;
+            for i in 0usize..rows.len() {
+                if i >= rows.len() { return None; }
+                let name = string(&doc,rows[i])?;
+                append(&mut required,&name)?;
+                if i > 0 { put(&mut text,b", "); }
+                put(&mut text,&name);
+                if !has(&options,&name) { same = false; }
+            }
+        },
+        None => {},
+    }
+    let all = std::byte_fields::split_ranges(&names,b" ")?;
+    for i in 0usize..all.len() {
+        if i >= all.len() { return None; }
+        let a = all[i].start;
+        let b = all[i].end;
+        if a > b || b > names.len() { return None; }
+        if has(&options,&names[a..b]) && !listed(&required,&names[a..b]) { same = false; }
+    }
+    if !same {
+        let list = finish(text)?;
+        let mut line = writer();
+        put(&mut line,&stage);
+        put(&mut line,b" ");
+        put(&mut line,&list);
+        let detail = finish(line)?;
+        return die(b"expected paths for ",&detail);
+    }
+    Some(())
+}
+
+fn labelled(doc: &[u8], plan: &Index) -> bool {
+    match get(&plan,b"label") { Some(at) => at < doc.len() && doc[at] == 34, None => false, }
+}
+
+// The combinations that only some stages accept.
+fn usage(stage: &[u8], options: &Index, serial: bool) -> Option<()> uses io {
+    let out = has(&options,b"out");
+    let lean = has(&options,b"lean-bin");
+    let object = has(&options,b"object");
+    let gmp = has(&options,b"gmp");
+    if serial && has(&options,b"jobs") && !equal(&stage,b"bindings") {
+        return die(b"this stage runs serially",b"");
+    }
+    let trials = equal(&stage,b"trials");
+    if !trials && !native(&stage) && (object || gmp || has(&options,b"clang")) {
+        return die(b"object, GMP and compiler paths apply only to native trial replay",b"");
+    }
+    if equal(&stage,b"formals") && lean { return die(b"the signature audit does not use Lean",b""); }
+    if native(&stage) && out && !(object && gmp && lean) {
+        return die(b"fresh replay requires --object, --gmp and --lean-bin",b"");
+    }
+    if trials && out && !(object && gmp) {
+        return die(b"fresh trials require --object and --gmp",b"");
+    }
+    Some(())
+}
+
+fn stage_name(stages: &Index, options: &Index) -> Option<Vec<u8>> uses alloc,io {
+    let mut name: Vec<u8> = vec_new();
+    if has(&options,b"interaction") { append(&mut name,b"interaction")?; }
+    for i in 0usize..stages.keys.len() {
+        if i >= stages.keys.len() { return None; }
+        let a = stages.keys[i].start;
+        let b = stages.keys[i].end;
+        if a > b || b > stages.names.len() { return None; }
+        let option = std::bytes::concat(b"run-",&stages.names[a..b])?;
+        if !has(&options,&option) { continue; }
+        if name.len() > 0 { die(b"select one stage",b"")?; }
+        append(&mut name,&stages.names[a..b])?;
+    }
+    if name.len() == 0 { die(b"select one stage",b"")?; }
+    Some(name)
+}
+
+pub fn parse(stages: &[u8], interaction: &[u8], first: usize) -> Option<Vec<u8>> {
+    let doc = compact(&stages)?;
+    let table = index(&doc,0)?;
+    let names = fields(&doc,&table)?;
+    let mut values: Vec<u8> = vec_new();
+    append(&mut values,&names)?;
+    append(&mut values,b"out archive lean-bin object gmp clang jobs")?;
+    let switches = flags(&table)?;
+    let raw = match std::command_options::read(first,64,&values,&switches) {
+        Some(data) => data,
+        None => { die(b"unknown, repeated or incomplete option",b"")?; return None; },
+    };
+    let options = index(&raw,0)?;
+    let stage = stage_name(&table,&options)?;
+    if has(&options,b"out") == has(&options,b"archive") {
+        die(b"select one of --out and --archive",b"")?;
+    }
+    if has(&options,b"jobs") {
+        let jobs = string(&raw,get(&options,b"jobs")?)?;
+        if jobs.len() != 1 || jobs[0] < 49 || jobs[0] > 52 {
+            die(b"argument --jobs: choose from 1, 2, 3, 4",b"")?;
+        }
+    }
+    let mut serial = true;
+    if equal(&stage,b"interaction") {
+        let plan = compact(&interaction)?;
+        let top = index(&plan,0)?;
+        inputs(&plan,&top,&options,&names,&stage)?;
+        serial = !labelled(&plan,&top);
+    } else {
+        let top = index(&doc,get(&table,&stage)?)?;
+        inputs(&doc,&top,&options,&names,&stage)?;
+        serial = !labelled(&doc,&top);
+    }
+    usage(&stage,&options,serial)?;
+    let mut members: Vec<u8> = vec_new();
+    add(&mut members,b"stage",&stage,true)?;
+    let selected = object(&members)?;
+    std::json_edit::disjoint_union(&raw,&selected)
+}

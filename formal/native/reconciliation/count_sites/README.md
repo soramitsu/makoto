@@ -2,7 +2,7 @@
 
 [The native reader](src/main.mkt) joins independently classified Sail
 and C bodies with the execution signatures and operand tables. The
-[host](../operand_proofs.py) supplies the pinned parent files and passes
+[host](../operand_proofs.sh) supplies the pinned parent files and passes
 the generated C through the shared statement parser.
 
 * `catalog` searches both bodies of every live execution symbol and

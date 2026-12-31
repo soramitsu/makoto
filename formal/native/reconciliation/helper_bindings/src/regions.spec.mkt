@@ -1,0 +1,53 @@
+use std::byte_pool::Pool;
+use std::byte_pool::empty_pool;
+
+/// Last complete occurrence before the limit. Return data.len() when the
+/// needle is empty or absent.
+pub fn rfind(data: &[u8], needle: &[u8], limit: usize) -> usize
+    ensures result <= data.len()
+    ensures result < data.len() ==> result+needle.len() <= limit && result+needle.len() <= data.len();
+example rfind(b"abab",b"ab",4) == 2;
+example rfind(b"abab",b"ab",3) == 0;
+example rfind(b"abab",b"ab",1) == 4;
+example rfind(b"abab",b"ab",4) != 5;
+
+/// End of a run of letters, digits and underscores.
+pub fn word_end(text: &[u8], start: usize) -> usize
+    ensures start <= text.len() ==> start <= result && result <= text.len();
+example word_end(b"ab_1;",0) == 4;
+example word_end(b";",0) == 0;
+example word_end(b"ab",0) != 3;
+
+/// Collect the distinct static scratch cells used as tokens of a body.
+pub fn cells(body: &[u8], why: &mut Vec<u8>) -> Option<Pool>
+    uses alloc
+    ensures match result { Some(_) => body.len() > 0, None => true, };
+example cells(b"x;",[] => []) admits Some(empty_pool());
+example cells(b"",[] => []) forbids Some(empty_pool());
+
+/// Find the contiguous declaration, startup, body and finish functions
+/// of a helper with scratch cells. Without cells the body is the region.
+pub fn region(code: &[u8], begin: usize, end: usize, name: &[u8], cells: &Pool, why: &mut Vec<u8>)
+        -> Option<[usize;2]>
+    uses alloc
+    ensures match result {
+        Some(r) => r[0] <= begin && end <= r[1] && r[1] <= code.len(),
+        None => true,
+    };
+example region(b"ab",0,2,b"z",empty_pool(),[] => []) admits Some([0,2]);
+example region(b"ab",0,2,b"z",empty_pool(),[] => []) forbids Some([1,2]);
+
+/// Require the model startup and shutdown to call the lifetime hooks of
+/// each active helper exactly once, directly and without a condition.
+pub fn hooks(code: &[u8], active: &Pool, why: &mut Vec<u8>) -> Option<()>
+    uses alloc
+    ensures match result { Some(_) => code.len() > 0, None => true, };
+example hooks(b"",empty_pool(),[] => [120]) admits None;
+example hooks(b"",empty_pool(),[] => [120]) forbids Some(());
+
+/// Check the declaration and the two hooks that set MAX_VL to 2048.
+pub fn vector_limit(text: &[u8]) -> bool
+    uses alloc
+    ensures result ==> text.len() > 0;
+example vector_limit(b"") admits false;
+example vector_limit(b"") forbids true;
