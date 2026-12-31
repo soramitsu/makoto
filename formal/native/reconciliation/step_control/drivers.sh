@@ -142,7 +142,9 @@ case "$name $1" in
     'thumb_predicates values')
         if again values "$last"; then lost; echo 'wrong condition lookup' >&2; exit 1; fi
         echo '{"sail":[[1]],"c":[[1]]}' ;;
-    'thumb_predicates sail') lost; echo 'Sail branch gate' >&2; exit 1 ;;
+    'thumb_predicates sail')
+        if [ "${FAULT:-}" = blind ]; then echo '{}'; exit 0; fi
+        lost; echo 'Sail branch gate' >&2; exit 1 ;;
     'dispatch_clauses group') echo '[]' ;;
     'dispatch_decode unit') printf '["%s"]\n' "$(sum "$last")" ;;
     'top_probes instrument') cp "$6" "$last"; echo '{"declarations":["one"]}' ;;
@@ -156,6 +158,7 @@ case "$name $1" in
     'exception_classes tags') echo '[{},{}]' ;;
     'exception_classes sail') echo '[["row"],1]' ;;
     'exception_classes c')
+        if [ "${FAULT:-}" = blind ]; then echo '[["same"],1]'; exit 0; fi
         if again "class$2" "$last"; then lost; fi
         printf '[["%s"],1]\n' "$(sum "$last")" ;;
     'exception_classes lean') cat "$SMALL/classes.lean" ;;
@@ -366,7 +369,9 @@ for shell in sh bash; do
     refuse variant 'after extract' 'wrong input v8_base.sail' 'a replaced source'
     victim=''
 
-    # A reader that fails has not detected an edit.
+    # A reader that does not see an edit, and one that fails on it.
+    refuse condition blind 'undetected edit Sail explicit field' 'an unseen edit'
+    refuse variant blind 'undetected class mutation changed number' 'an unseen edit'
     refuse condition mute 'refusal without a reason' 'a silent definition reader'
     refuse condition silent 'reader failure in edit0.reason' 'a silent predicate reader'
     refuse condition storage 'reader failure in edit0.reason' 'a failing reader'
