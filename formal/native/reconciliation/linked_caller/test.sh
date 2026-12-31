@@ -141,7 +141,7 @@ unused() {
     for shell in sh bash; do
         command -v "$shell" >/dev/null || continue
         code=0
-        env Z3="$z3" LINKED_CALLER="$bin" VECTOR_CHECKS=true RELOCATION=true HANDLER_CHECKS=true TIMED_CLOSURE=true \
+        env Z3="$z3" LINKED_CALLER="$bin" VECTOR_CHECKS=echo RELOCATION=echo HANDLER_CHECKS=echo TIMED_CLOSURE=echo \
             "$shell" "$here/../vector_caller.sh" --controls --engine engine >partial 2>why || code=$?
         test "$code" = 1
         test ! -s partial

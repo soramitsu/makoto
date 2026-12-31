@@ -21,6 +21,8 @@ dir=$(mktemp -d "${TMPDIR:-/tmp}/grouped-observe.XXXXXXXX")
 finished=
 trap 'status=$?; rm -rf "$dir"; [ "$status" = 0 ] || exit "$status"; [ "$finished" = yes ] || exit 1' EXIT
 trap 'exit 1' HUP INT TERM
+ask_dir=$dir
+. "$here/ask_checker.sh"
 digest() {
     if command -v sha256sum >/dev/null; then sha256sum "$1" | cut -c1-64
     else shasum -a 256 "$1" | cut -c1-64
@@ -40,6 +42,8 @@ compiled() {
     "${KAMOTSU:-kamotsu}" --package "$dir/tools/$1.build" build >&2 || return 1
     echo "$dir/tools/$1.build/target/debug/$1"
 }
+# filled FILE ; a report without a byte is a failure of its script.
+filled() { [ -s "$1" ] || fail 'invalid Core inputs'; }
 # save NAME FILE ; no observation replaces an earlier one.
 save() {
     if [ -e "$out/$1" ]; then fail "existing observation $1"; fi
@@ -51,11 +55,12 @@ export PATH_CONTROLS
 if [ "$kind" = kernel ]; then
     grouping=${GROUPED_SOURCE:-$(tool grouped_source)}
     bash "$here/adaptive_rows.sh" "$evidence/niuepay-machine" --accepted collected >"$dir/release"
+    filled "$dir/release"
     jq -acj . "$dir/release" >"$dir/original"
     save original "$dir/original"
     "$PATH_CONTROLS" file "$evidence/niuepay-machine/collected/kernel.c" 65536 >"$dir/emitted" 2>/dev/null ||
         fail 'invalid emitted C'
-    "$grouping" "$dir/emitted" 41930ec098fd8b8d4d531bd22d15e8990cfc7ccc5668a635fe8fd79f7c51e306 \
+    ask_checker "$grouping" "$dir/emitted" 41930ec098fd8b8d4d531bd22d15e8990cfc7ccc5668a635fe8fd79f7c51e306 \
         "$here/../../../crates/makoto-cgen/benchmarks/reconciliation/blocked.h" \
         c72aab979864ca77757d742c94b8b2e78ddc5f9be32acc59b18bfb97ab4a4c29 >"$dir/kernel"
     save kernel "$dir/kernel"
@@ -101,18 +106,19 @@ for suffix in '' -rebuild; do
     [ "$(digest "$dir/image$i")" = "$(jq -r ".images[$i].$kind" "$catalog")" ] || fail 'changed grouped image'
     sh "$here/vector_control.sh" --kind "$kind" --before "$evidence/niuepay-collected/$kind/measure" \
         --after "$path" >"$dir/controls"
-    "$MACHO_IMAGE" index "$dir/image$i" >"$dir/index"
+    filled "$dir/controls"
+    ask_checker "$MACHO_IMAGE" index "$dir/image$i" >"$dir/index"
     # No other symbol may end with the name of the batch.
     name=_makoto_23niue_fee_reconciliation_14reconciliation_record_batch
     echo "[\"*$name\"]" >"$dir/ending"
-    "$MACHO_IMAGE" code "$dir/image$i" "$dir/ending" >"$dir/only" 2>/dev/null ||
+    ask_checker "$MACHO_IMAGE" code "$dir/image$i" "$dir/ending" >"$dir/only" 2>/dev/null ||
         fail "ambiguous or absent timing symbol $name"
     sh "$here/grouped_image.sh" "$dir/image$i" "$kind" "$dir/link$i"
-    "$IMAGE_FIELDS" grouped "$(jq '.sections[.text][3]' "$dir/index")" "$dir/image$i" >/dev/null
+    ask_checker "$IMAGE_FIELDS" grouped "$(jq '.sections[.text][3]' "$dir/index")" "$dir/image$i" >/dev/null
     if [ "$kind" = chain ]; then
-        "$VECTOR_CHECKS" link-layout "$dir/image$i" "$dir/index" >/dev/null
-        "$VECTOR_CHECKS" canonical "$dir/image$i" >/dev/null
-        "$caller" constants "$dir/image$i" "$dir/index" >/dev/null
+        ask_checker "$VECTOR_CHECKS" link-layout "$dir/image$i" "$dir/index" >/dev/null
+        ask_checker "$VECTOR_CHECKS" canonical "$dir/image$i" >/dev/null
+        ask_checker "$caller" constants "$dir/image$i" "$dir/index" >/dev/null
     fi
     # The code file has two records: an address and the bytes at it.
     start=$(od -An -v -tu8 -j0 -N8 "$dir/link$i/code" | tr -d ' ')
@@ -120,7 +126,7 @@ for suffix in '' -rebuild; do
     echo null >"$dir/same"
     if [ "$i" = 1 ]; then
         echo '["*_4main6corpus3ffi12record_batch","_makoto_23niue_fee_reconciliation_14reconciliation_record_batch"]' >"$dir/names"
-        "$MACHO_IMAGE" relink "$image" "$path" "$dir/names" >"$dir/same"
+        ask_checker "$MACHO_IMAGE" relink "$image" "$path" "$dir/names" >"$dir/same"
     fi
     jq -acj -n --arg kind "$kind" --argjson index "$i" --argjson start "$start" --argjson base "$base" \
         --slurpfile controls "$dir/controls" --slurpfile same "$dir/same" \
@@ -155,12 +161,14 @@ report() {
         *) fail 'unknown grouped check' ;;
     esac
 }
+filled "$out/requests"
 : >"$dir/paths"
 : >"$dir/others"
 for part in 0 1; do
     jq -r ".[$part][]" "$out/requests" >"$dir/names$part"
     while IFS= read -r name; do
         report "$name" >"$dir/report" </dev/null
+        filled "$dir/report"
         if [ "$part" = 0 ]; then list=$dir/paths; else list=$dir/others; fi
         jq -ac --arg name "$name" '{($name): .}' "$dir/report" >>"$list"
     done <"$dir/names$part"

@@ -57,6 +57,19 @@ sh "$d/vector_proof/run.sh" step --controls
 "$py" -OB "$d/vector_scalar.py" --controls target/services-02/niuepay-vector
 ```
 
+A checker that ends with status 0 and prints nothing has failed.
+[ask_checker.sh](ask_checker.sh) refuses it in `vector_proof`,
+`vector_isa.sh`, `vector_caller.sh`, `vector_sail.sh`, `vector_segmented.sh`
+and `qualify_collected.sh`. Its test repeats a driver once for each command
+of each program that the driver calls, with that command silent. Name
+finished builds in the variables that the driver reads, such as
+`VECTOR_PROOF`.
+
+```sh
+sh "$d/ask_checker_test.sh"
+sh "$d/ask_checker_test.sh" "$d/vector_proof/run.sh" step --controls
+```
+
 The [Rust reader](vector_checks/src/rust.mkt) checks the loop, all
 eight cold calls, the source positions and the three formatters.
 With the collected and vector timing archives installed, repeat each

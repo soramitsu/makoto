@@ -145,7 +145,7 @@ S
     if test -n "${PATH_CONTROLS:-}"; then
         tree=$PWD/tree/formal/native/reconciliation
         mkdir -p "$tree/study_reports" tree/evidence/niuepay-vector/chain tree/out
-        cp "$here/../grouped_observe.sh" "$tree/"
+        cp "$here/../grouped_observe.sh" "$here/../ask_checker.sh" "$tree/"
         echo 'echo {}' >"$tree/vector_control.sh"
         jq -n --arg twin "$(digest twin)" '{images: [{chain: $twin}]}' >"$tree/study_reports/plan.json"
         cp twin tree/evidence/niuepay-vector/chain/measure

@@ -19,6 +19,8 @@ dir=$(mktemp -d)
 finished=
 trap 'status=$?; rm -rf "$dir"; [ "$status" = 0 ] || exit "$status"; [ "$finished" = yes ] || exit 1' EXIT
 trap 'exit 1' HUP INT TERM
+ask_dir=$dir
+. "$here/ask_checker.sh"
 fail() { echo "$1" >&2; exit 1; }
 tool() {
     sh "$here/../selfhost.sh" --ordinary "${MAKOTO_DRIVER:?set MAKOTO_DRIVER to the self-hosted package driver}" "$here/$1" "$dir/$1" >&2 || return 1
@@ -40,24 +42,26 @@ stack=${TIMED_CLOSURE:-$(compiled timed_closure)}
 "$paths" file "$image" 1048576 >"$out/image" 2>/dev/null || fail 'grouped image'
 printf '%s\n' '["_makoto_23niue_fee_reconciliation_14reconciliation_record_batch","_mk_fn7"]' >"$dir/names"
 status=0
-"$reader" code "$out/image" "$dir/names" >"$dir/selected" 2>/dev/null || status=$?
+ask_checker "$reader" code "$out/image" "$dir/names" >"$dir/selected" 2>/dev/null || status=$?
 if [ "$status" != 0 ]; then
     # The reader has one message for every function that it cannot select.
     # Keep that message for an unsupported link and name the symbol otherwise.
-    "$reader" index "$out/image" >"$dir/index" || exit 1
+    ask_checker "$reader" index "$out/image" >"$dir/index" || exit 1
     [ "$status" = 1 ] || fail 'the image reader failed'
     for name in _makoto_23niue_fee_reconciliation_14reconciliation_record_batch _mk_fn7; do
         echo "[\"$name\"]" >"$dir/names"
-        "$reader" code "$out/image" "$dir/names" >"$dir/selected" 2>/dev/null ||
+        ask_checker "$reader" code "$out/image" "$dir/names" >"$dir/selected" 2>/dev/null ||
             fail "missing or ambiguous symbol $name"
     done
     fail 'different grouped code'
 fi
-"$trials" select "$kind" "$dir/selected" >"$dir/bodies" || fail 'different grouped code'
+# The file reader prints nothing for an empty file. No code comes from one.
+[ -s "$out/image" ] || fail 'invalid Core inputs'
+ask_checker "$trials" select "$kind" "$dir/selected" >"$dir/bodies" || fail 'different grouped code'
 read -r entry target <"$dir/bodies"
 tail -c 7812 "$dir/bodies" >"$out/code"
 tail -c 7804 "$out/code" | head -c 1688 >"$out/batch"
 tail -c 6108 "$out/code" >"$out/scalar"
-"$stack" grouped-frame "$out/batch" "$out/scalar" "$entry" "$target" >"$dir/depth"
+ask_checker "$stack" grouped-frame "$out/batch" "$out/scalar" "$entry" "$target" >"$dir/depth"
 test "$(cat "$dir/depth")" = 1088 || fail 'different grouped code'
 finished=yes

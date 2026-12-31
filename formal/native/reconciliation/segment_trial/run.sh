@@ -24,6 +24,8 @@ work=$(mktemp -d)
 finished=
 trap 'status=$?; rm -rf "$work"; [ "$status" = 0 ] || exit "$status"; [ "$finished" = yes ] || exit 1' EXIT
 trap 'exit 1' HUP INT TERM
+ask_dir=$work
+. "$here/../ask_checker.sh"
 tool() {
     sh "$here/../../selfhost.sh" --ordinary "${MAKOTO_DRIVER:?set MAKOTO_DRIVER to the self-hosted package driver}" \
         "$here/../$1" "$work/$1" >&2 || return 1
@@ -48,10 +50,9 @@ trials=${VECTOR_TRIALS:-$(tool vector_trials)}
 link=${RETAIL_LINK:-$(compiled retail_link)}
 mkdir "$output"
 
-"$link" snapshot "$image" >"$output/image"
-"$checks" canonical "$output/image" >"$work/identity"
-test -s "$work/identity"
-"$trials" retail >"$work/fixture"
+ask_checker "$link" snapshot "$image" >"$output/image"
+ask_checker "$checks" canonical "$output/image" >"$work/identity"
+ask_checker "$trials" retail >"$work/fixture"
 [ "$(digest "$work/fixture")" = 868250aedd3a87373d120e31be464a1060defc8c4b06b697f7dc3c881212483d ] ||
     refuse 'different retail fixture'
 head -c 50000000 "$work/fixture" >"$output/columns"
@@ -59,7 +60,7 @@ tail -c 1632 "$work/fixture" >"$output/prefixes"
 
 "${CC:-cc}" -std=c11 -D_POSIX_C_SOURCE=200809L -Wall -Wextra -Werror -O2 \
     -I "$sdk/include" "$here/observe.c" "$sdk/lib/libunicorn.a" -lm -lpthread -o "$work/host"
-"$native" setup "$output/image" >"$work/setup"
+ask_checker "$native" setup "$output/image" >"$work/setup"
 cat "$output/columns" >>"$work/setup"
 "$work/host" <"$work/setup" >"$output/states" 3>"$output/accesses" 4>"$work/after"
 rm "$work/fixture"
@@ -68,10 +69,10 @@ rm "$work/fixture"
 # the registers and the eight descriptors at every batch entry.
 i=0
 while [ "$i" -lt 33 ]; do
-    "$native" follow "$i" "$output/states" "$output/prefixes" >"$work/ok"
+    ask_checker "$native" follow "$i" "$output/states" "$output/prefixes" >"$work/ok"
     if [ $((i%2)) = 0 ] && [ "$i" -lt 32 ]; then
-        "$native" entry "$i" "$output/states" "$output/prefixes" >"$work/entry"
-        "$link" incoming "$work/entry" >"$work/ok"
+        ask_checker "$native" entry "$i" "$output/states" "$output/prefixes" >"$work/entry"
+        ask_checker "$link" incoming "$work/entry" >"$work/ok"
     fi
     i=$((i+1))
 done

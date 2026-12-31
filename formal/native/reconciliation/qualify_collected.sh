@@ -72,6 +72,8 @@ work=$(CDPATH='' cd -- "$work" && pwd -P)
 finished=
 trap 'status=$?; rm -rf "$work"; [ "$status" = 0 ] || exit "$status"; [ "$finished" = yes ] || exit 1' EXIT
 trap 'exit 1' HUP INT TERM
+ask_dir=$work
+. "$here/ask_checker.sh"
 mkdir "$work/tools" "$work/trials"
 tool() {
     sh "$here/../selfhost.sh" --ordinary "${MAKOTO_DRIVER:?set MAKOTO_DRIVER to the self-hosted package driver}" \
@@ -90,9 +92,9 @@ compiled() {
 files=${SEGMENT_FILES:-$(tool segment_files)}
 joins=${COLLECTED_CHAIN:-$(tool collected_chain)}
 # The readers expect the plan with sorted keys.
-"$files" sorted "$plan" >"$work/plan"
+ask_checker "$files" sorted "$plan" >"$work/plan"
 plan=$work/plan
-item() { "$joins" item "$1" "$2"; }
+item() { ask_checker "$joins" item "$1" "$2"; }
 # name DOCUMENT PATH ; print a plain text without its quotes.
 name() {
     item "$1" "$2" >"$work/name" || return 1
@@ -117,18 +119,19 @@ members() {
 # save FILE NAME ; write one report of the output directory.
 save() {
     [ ! -e "$output/$2" ] || refuse "$output/$2 exists"
-    "$files" pretty "$1" >"$output/$2"
+    ask_checker "$files" pretty "$1" >"$work/pretty" || return
+    cp "$work/pretty" "$output/$2"
 }
 # asked MODE DOCUMENT OUT ; ask the reader of the timing studies.
 asked() {
-    "$files" sorted "$2" >"$work/request" || return 1
-    "$reports" "$1" "$work/request" "$plan" >"$3"
+    ask_checker "$files" sorted "$2" >"$work/request" || return 1
+    ask_checker "$reports" "$1" "$work/request" "$plan" >"$3"
 }
 
 if [ "$mode" = controls ]; then
     cases=${GROUPED_REPORTS:-$(compiled grouped_reports)}
     reports=${STUDY_REPORTS:-$(compiled study_reports)}
-    "$cases" requests "$plan" >"$work/requests"
+    ask_checker "$cases" requests "$plan" >"$work/requests"
     count=$(jq length "$work/requests")
     [ "$count" -gt 0 ] || refuse 'missing timing cases'
     : >"$work/identity"
@@ -141,14 +144,14 @@ if [ "$mode" = controls ]; then
         members trial "$work/only" >"$work/observed"
         row=$work/row$i
         case $action in
-            gate) "$joins" consistent "$work/trial" >"$row" ;;
+            gate) ask_checker "$joins" consistent "$work/trial" >"$row" ;;
             failures)
                 asked failures "$work/observed" "$work/report"
                 jq length "$work/report" >"$row" ;;
             changed)
                 asked failures "$work/observed" "$work/report"
-                "$files" sorted "$work/report" >"$work/failed"
-                "$joins" consistent "$work/trial" >"$work/gate"
+                ask_checker "$files" sorted "$work/report" >"$work/failed"
+                ask_checker "$joins" consistent "$work/trial" >"$work/gate"
                 list "$work/failed" "$work/gate" >"$row" ;;
             *)
                 item "$work/requests" "[$i,2]" >"$work/images"
@@ -156,7 +159,7 @@ if [ "$mode" = controls ]; then
                 code=0
                 asked validate "$work/observed" "$work/report" 2>"$work/reason" || code=$?
                 if [ "$code" != 0 ]; then
-                    [ "$code" = 1 ] && [ -s "$work/reason" ] || refuse 'the study reader failed'
+                    [ "$code" = 1 ] && [ "$ask_verdict" = refused ] || refuse 'the study reader failed'
                     jq -Rsc 'rtrimstr("\n")' "$work/reason" >"$row"
                 elif [ "$action" = orders ]; then
                     item "$work/report" '["identity"]' >"$work/identity"
@@ -177,8 +180,8 @@ if [ "$mode" = controls ]; then
     i=0
     while [ "$i" -lt "$count" ]; do set -- "$@" "$work/row$i"; i=$((i+1)); done
     list "$@" >"$work/rows"
-    "$files" sorted "$work/rows" >"$work/observed"
-    "$cases" check "$work/observed"
+    ask_checker "$files" sorted "$work/rows" >"$work/observed"
+    ask_checker "$cases" check "$work/observed"
     echo
     finished=yes
     exit 0
@@ -200,18 +203,18 @@ fresh() {
             for part in slices chain_first chain_repeat; do
                 key=$group/$run
                 case $part in chain_*) key=$key/$part ;; esac
-                "$joins" windows "$1" "$key" "$root/$run/$part/trials.csv" >>"$work/seen" || return 1
+                ask_checker "$joins" windows "$1" "$key" "$root/$run/$part/trials.csv" >>"$work/seen" || return 1
             done
         done
     done
-    "$joins" unique "$work/seen" >"$work/unique"
+    ask_checker "$joins" unique "$work/seen" >"$work/unique"
 }
 if [ "$mode" != full ]; then
     reports=${STUDY_REPORTS:-$(compiled study_reports)}
     if [ -n "$output" ]; then mkdir "$output"; fi
     set --
     if [ "$mode" = consistency ]; then
-        "$fields" pins "$links" >"$work/pins"
+        ask_checker "$fields" pins "$links" >"$work/pins"
         jq -c '[range(0; length; 2) as $i | .[$i:$i+2]]' "$work/pins" >"$work/images"
         i=0
         count=$(jq '.standard | length' "$plan")
@@ -233,7 +236,7 @@ if [ "$mode" != full ]; then
         # links BEFORE AFTER ; compare both links of two builds.
         links() {
             for link in slices chain; do
-                "$image" relink "$1/$link/measure" "$2/$link/measure" "$work/selectors" >"$work/$link" || return 1
+                ask_checker "$image" relink "$1/$link/measure" "$2/$link/measure" "$work/selectors" >"$work/$link" || return 1
             done
             members slices "$work/slices" chain "$work/chain"
         }
@@ -262,7 +265,7 @@ if [ "$mode" != full ]; then
             code=0
             "$python" -OB "$bench/blocked.py" --evidence "$evidence" --replay "$root" >"$work/trials/$i" || code=$?
             case $code in 0) gate=true ;; 2) gate=false ;; *) exit 1 ;; esac
-            "$joins" consistent "$work/trials/$i" >"$work/check$i"
+            ask_checker "$joins" consistent "$work/trials/$i" >"$work/check$i"
             [ "$(cat "$work/check$i")" = "$gate" ] || refuse 'the benchmark gates differ'
             fresh "$work/trials/$i" "$root"
             i=$((i+1))
@@ -279,7 +282,7 @@ if [ "$mode" != full ]; then
         asked "$kind" "$work/observed" "$work/report"
         summary=summary.json
     fi
-    "$joins" shown "$work/report" >"$work/shown"
+    ask_checker "$joins" shown "$work/report" >"$work/shown"
     if [ -n "$output" ]; then
         j=0
         while [ "$j" -lt "$i" ]; do
@@ -343,13 +346,13 @@ measurements() {
             for suffix in '' -rebuild; do set -- "$@" "$evidence/niuepay-$label$suffix/$kind/measure"; done
         done
         if [ "$kind" = chain ]; then
-            "$fields" audit "$links" 6 1 "$proof/LinkedMachImage.lean" "$@" >"$work/integrity" || return 1
+            ask_checker "$fields" audit "$links" 6 1 "$proof/LinkedMachImage.lean" "$@" >"$work/integrity" || return 1
         else
-            "$fields" slices "$links" "$@" >"$work/slices" || return 1
+            ask_checker "$fields" slices "$links" "$@" >"$work/slices" || return 1
         fi
         i=0
         for link; do
-            "$image" relink "$candidate/$kind/measure" "$link" "$work/selectors" >"$work/$kind.$i" || return 1
+            ask_checker "$image" relink "$candidate/$kind/measure" "$link" "$work/selectors" >"$work/$kind.$i" || return 1
             i=$((i+1))
         done
     done
@@ -369,7 +372,7 @@ measurements() {
     done
     members "$@" >"$work/studies" || return 1
     list "$work/integrity" "$work/slices" "$work/studies" "$work/linked" >"$work/parts" || return 1
-    "$joins" measurements "$work/parts" "$plan"
+    ask_checker "$joins" measurements "$work/parts" "$plan"
 }
 measurements >"$work/measurements"
 save "$work/measurements" measurements.json
@@ -380,14 +383,14 @@ observed safety sh "$isa/access.sh" "$z3" "$ISA_TOOLS" "$chain" --mutations
 
 # Exercise the joins on the checked reports, including the last rebuild.
 list "$work/production" "$work/measurements" "$work/steps" "$work/paths" "$work/safety" "$work/controls" >"$work/reports"
-"$joins" summary "$work/reports" "$plan" >"$work/joined"
+ask_checker "$joins" summary "$work/reports" "$plan" >"$work/joined"
 printf '{}' >"$work/rejected"
 k=0
 while [ "$k" -lt 10 ]; do
-    "$joins" control "$k" >"$work/control"
-    "$joins" edited "$work/reports" "$k" >"$work/edited"
+    ask_checker "$joins" control "$k" >"$work/control"
+    ask_checker "$joins" edited "$work/reports" "$k" >"$work/edited"
     code=0
-    "$joins" summary "$work/edited" "$plan" >"$work/ignored" 2>"$work/reason" || code=$?
+    ask_checker "$joins" summary "$work/edited" "$plan" >"$work/ignored" 2>"$work/reason" || code=$?
     if [ "$code" = 0 ]; then
         refuse "accepted inconsistent evidence $(jq -r 'keys[0]' "$work/control")"
     fi
@@ -395,33 +398,33 @@ while [ "$k" -lt 10 ]; do
         cat "$work/reason" >&2
         exit 1
     fi
-    "$files" merge "$work/rejected" "$work/control" >"$work/all"
+    ask_checker "$files" merge "$work/rejected" "$work/control" >"$work/all"
     mv "$work/all" "$work/rejected"
     k=$((k+1))
 done
 members rejected_bindings "$work/rejected" >"$work/refusals"
-"$files" merge "$work/joined" "$work/refusals" >"$work/summary"
+ask_checker "$files" merge "$work/joined" "$work/refusals" >"$work/summary"
 
 if [ -n "$sail" ]; then
     observed architecture sh "$isa/regions.sh" "$z3" "$ISA_TOOLS" "$engine" "$sail" "$chain" \
         "$output/arch-proofs" --cadical "$lean/cadical" --mutations
-    "$ISA_TOOLS/relocation" plan >"$work/relocation"
+    ask_checker "$ISA_TOOLS/relocation" plan >"$work/relocation"
     pin=$(name "$work/relocation" '["sail"]')
     list "$work/summary" "$work/measurements" "$work/safety" "$work/architecture" >"$work/reports"
-    "$joins" regions "$work/reports" "$pin" >"$work/ignored"
+    ask_checker "$joins" regions "$work/reports" "$pin" >"$work/ignored"
     sh "$isa/layout.sh" "$z3" "$ISA_TOOLS" "$chain" "$work/safety" >"$work/layout"
-    "$joins" architecture "$work/reports" "$pin" "$work/layout" >"$work/attached"
+    ask_checker "$joins" architecture "$work/reports" "$pin" "$work/layout" >"$work/attached"
     save "$work/layout" layout.json
     observed relocated sh "$isa/relocated.sh" "$z3" "$ISA_TOOLS" "$engine" "$sail" "$chain" \
         "$output/counter-proof" "$output/relocation" "$lean" --cadical "$lean/cadical" --mutations
-    "$ISA_TOOLS/handler_checks" expected >"$work/handler"
+    ask_checker "$ISA_TOOLS/handler_checks" expected >"$work/handler"
     list "$work/attached" "$work/architecture" "$work/relocated" >"$work/reports"
-    "$files" sorted "$work/reports" >"$work/request"
-    "$files" sorted "$work/handler" >"$work/inventory"
-    "$ISA_TOOLS/relocation" attach "$work/request" "$work/inventory" >"$work/summary"
+    ask_checker "$files" sorted "$work/reports" >"$work/request"
+    ask_checker "$files" sorted "$work/handler" >"$work/inventory"
+    ask_checker "$ISA_TOOLS/relocation" attach "$work/request" "$work/inventory" >"$work/summary"
 fi
 save "$work/summary" summary.json
-"$joins" shown "$work/summary" >"$work/shown"
+ask_checker "$joins" shown "$work/summary" >"$work/shown"
 long=$(item "$work/summary" '["studies","collected-600","joint"]')
 short=$(item "$work/summary" '["studies","collected-arch","joint"]')
 cat "$work/shown"

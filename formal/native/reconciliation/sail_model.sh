@@ -19,7 +19,11 @@ dir=$(mktemp -d)
 finished=
 trap 'status=$?; rm -rf "$dir"; [ "$status" = 0 ] || exit "$status"; [ "$finished" = yes ] || exit 1' EXIT
 trap 'exit 1' HUP INT TERM
+ask_dir=$dir
+. "$here/ask_checker.sh"
 
+# These three commands write files and print nothing. The compiler reads
+# every file that they have to write.
 "$source" snapshot "$snapshot" "$dir" || fail 'wrong Arm emulator snapshot'
 gzip -dc "$dir/armv9.c.gz" >"$dir/generated"
 "$source" model "$dir/generated" "$out" || fail 'wrong Arm model'
@@ -31,7 +35,7 @@ set --
 if [ -n "$observe" ]; then
     controls=${STEP_CONTROLS:?set STEP_CONTROLS to the reader of the Sail runtime}
     cp "$here/vector_trace.h" "$out/"
-    "$controls" segmented "$out/rts.c" >"$dir/rts"
+    ask_checker "$controls" segmented "$out/rts.c" >"$dir/rts"
     cp "$dir/rts" "$out/rts.c"
     set -- -DMAKOTO_SAIL_TRACE
 fi

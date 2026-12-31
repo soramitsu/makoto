@@ -31,6 +31,8 @@ dir=$(mktemp -d)
 finished=
 trap 'status=$?; rm -rf "$dir"; [ "$status" = 0 ] || exit "$status"; [ "$finished" = yes ] || exit 1' EXIT
 trap 'exit 1' HUP INT TERM
+ask_dir=$dir
+. "$here/../ask_checker.sh"
 
 # An environment variable names a finished build of each package.
 tool() {
@@ -49,25 +51,25 @@ digest() { openssl dgst -sha256 -r "$1" | cut -c1-64; }
 # Answer a list of checks for one piece of code. The program replays the
 # checks before it reads an answer, so the script file carries no claims.
 answer() {
-    "$proof" questions "$suite" "$1" "$2" "$base" "$target" >"$1.smt2"
+    ask_checker "$proof" questions "$suite" "$1" "$2" "$base" "$target" >"$1.smt2"
     "$z3" -in <"$1.smt2" >"$1.out" || test "$?" = 1
-    "$proof" results "$suite" "$1" "$2" "$base" "$target" "$1.out" >"$1.json"
+    ask_checker "$proof" results "$suite" "$1" "$2" "$base" "$target" "$1.out" >"$1.json"
 }
 # The two JSON tables of vector_paths become one check per line.
 lines() { sed -e 's/^\[\[//' -e 's/\]\]$//' -e 's/\],\[/\
 /g' "$1" | tr -d '"' | tr ',' ' '; }
 edits() {
     if test "$suite" = commit; then
-        "$proof" plan commit "$1" >"$dir/edits"
+        ask_checker "$proof" plan commit "$1" >"$dir/edits"
     else
-        "$paths" edits "$suite" "$1" >"$dir/plan"
+        ask_checker "$paths" edits "$suite" "$1" >"$dir/plan"
         lines "$dir/plan" | sed -e 's/^/edit /' >"$dir/edits"
     fi
     answer "$dir/edits" "$1"
     if test "$suite" = commit; then
-        "$proof" rejections commit "$dir/edits.json" >"$dir/rejected"
+        ask_checker "$proof" rejections commit "$dir/edits.json" >"$dir/rejected"
     else
-        "$paths" rejections "$suite" "$dir/edits.json" >"$dir/rejected"
+        ask_checker "$paths" rejections "$suite" "$dir/edits.json" >"$dir/rejected"
     fi
 }
 
@@ -86,9 +88,9 @@ fi
 if test -n "$controls"; then
     test -z "$image$kind$mutations" && test "$suite" != commit || usage
     target=0 base=4295248336
-    "$paths" fixture "$suite" "$here/../vector_paths/fixtures/$suite.hex" "$header" >"$dir/code"
+    ask_checker "$paths" fixture "$suite" "$here/../vector_paths/fixtures/$suite.hex" "$header" >"$dir/code"
     edits "$dir/code"
-    "$paths" requests "$suite" >"$dir/requests"
+    ask_checker "$paths" requests "$suite" >"$dir/requests"
     { lines "$dir/requests"; echo; } >"$dir/wanted"
     # Run this program itself on the unusable files.
     refused() {
@@ -97,7 +99,7 @@ if test -n "$controls"; then
     }
     while read -r name first second rest; do
         case $name in
-            mutations) echo "json $("$proof" tally "$suite" "$dir/rejected")" ;;
+            mutations) ask_checker "$proof" tally "$suite" "$dir/rejected" >"$dir/tally"; echo "json $(cat "$dir/tally")" ;;
             driver) refused "$dir/code" "$first" ;;
             source) (export VECTOR_SOURCE="$dir/code"; refused "$dir/code" "$first") ;;
             large) head -c "$second" /dev/zero >"$dir/large"; refused "$dir/large" "$first" ;;
@@ -106,7 +108,7 @@ if test -n "$controls"; then
         esac
     done <"$dir/wanted" >"$dir/checks"
     answer "$dir/checks" "$dir/code"
-    "$paths" check "$suite" "$dir/checks.json"
+    ask_checker "$paths" check "$suite" "$dir/checks.json"
     echo
     finished=yes
     exit 0
@@ -135,9 +137,9 @@ images=${IMAGE_TOOL:-$(tool image)}
 only() {
     echo "[\"$1\"]" >"$dir/key"
     status=0
-    "$images" code "$dir/image" "$dir/key" >"$dir/only" 2>/dev/null || status=$?
+    ask_checker "$images" code "$dir/image" "$dir/key" >"$dir/only" 2>/dev/null || status=$?
     test "$status" != 0 || return 0
-    "$images" index "$dir/image" >"$dir/index" || exit 1
+    ask_checker "$images" index "$dir/image" >"$dir/index" || exit 1
     test "$status" = 1 || stop 'the image reader failed'
     stop "$2"
 }
@@ -150,8 +152,8 @@ else
     if test "$suite" = commit; then only _mk_fn7 'missing or ambiguous symbol _mk_fn7'; fi
     echo "[\"$name\",\"_mk_fn7\"]" >"$dir/names"
 fi
-"$images" code "$dir/image" "$dir/names" >"$dir/selected"
-"$proof" bodies "$suite" "$kind" "$dir/selected" >"$dir/bodies"
+ask_checker "$images" code "$dir/image" "$dir/names" >"$dir/selected"
+ask_checker "$proof" bodies "$suite" "$kind" "$dir/selected" >"$dir/bodies"
 read -r base target <"$dir/bodies"
 tail -c "+$(($(head -n 1 "$dir/bodies" | wc -c)+1))" "$dir/bodies" >"$dir/linked"
 head -c 1688 "$dir/linked" >"$dir/batch"
@@ -159,13 +161,14 @@ tail -c +1689 "$dir/linked" >"$dir/scalar"
 echo '[]' >"$dir/rejected"
 if test "$suite" != step; then
     frames=${TIMED_CLOSURE:-$(tool timed_closure)}
-    depth=$("$frames" grouped-frame "$dir/batch" "$dir/scalar" "$base" "$target")
+    depth=$(ask_checker "$frames" grouped-frame "$dir/batch" "$dir/scalar" "$base" "$target")
     test "$depth" = 1088 || stop 'wrong grouped batch'
 fi
 if test "$suite" = entry; then
     fields=${IMAGE_FIELDS:-$(tool image_fields)}
-    "$images" index "$dir/image" >"$dir/index"
-    "$fields" grouped "$("$proof" text-size "$dir/index")" "$dir/image" >"$dir/layout"
+    ask_checker "$images" index "$dir/image" >"$dir/index"
+    size=$(ask_checker "$proof" text-size "$dir/index")
+    ask_checker "$fields" grouped "$size" "$dir/image" >"$dir/layout"
 fi
 if test "$suite" = commit; then printf 'merge\nsuffix\nhead\n' >"$dir/checks"
 else echo prove >"$dir/checks"; fi
@@ -177,5 +180,6 @@ if test -n "$mutations"; then
     edits "$dir/code"
 fi
 version=$("$z3" --version | sed -e 's/^Z3 version //' -e 's/ .*//')
-"$proof" report "$suite" "$dir/image" "$kind" "$dir/bodies" "$dir/checks.json" "$dir/rejected" "$version"
+test -n "$version" || stop 'no version of Z3'
+ask_checker "$proof" report "$suite" "$dir/image" "$kind" "$dir/bodies" "$dir/checks.json" "$dir/rejected" "$version"
 finished=yes

@@ -54,6 +54,8 @@ cleanup() {
 finished=
 trap 'status=$?; cleanup; [ "$status" = 0 ] || exit "$status"; [ "$finished" = yes ] || exit 1' EXIT
 trap 'exit 1' HUP INT TERM
+ask_dir=$dir
+. "$here/ask_checker.sh"
 digest() {
     if command -v sha256sum >/dev/null; then sha256sum "$1" | cut -c1-64
     else shasum -a 256 "$1" | cut -c1-64
@@ -103,7 +105,7 @@ place() {
 control() {
     row=$dir/row
     case $(jq -r '.[0]' "$row") in
-        packet) "$host" observe "$row" ;;
+        packet) ask_checker "$host" observe "$row" ;;
         reply|register) refused "$host" observe "$row" ;;
         snapshot)
             printf wrong >"$dir/wrong"
@@ -117,10 +119,10 @@ control() {
         upper)
             at=$(place "$(jq -r '.[2]' "$row")") bit=$(jq '.[3]' "$row")
             set -- word BSL 4294967296 "$(jq -r '.[1]' "$row")"
-            "$effects" program 2 "$@" >"$dir/program"
-            "$steps" plan "$dir/program" >"$dir/states"
-            "$effects" effects 2 "$dir/states" "$@" >"$dir/effects"
-            "$steps" probe "$dir/program" "$dir/effects" >"$dir/bank"
+            ask_checker "$effects" program 2 "$@" >"$dir/program"
+            ask_checker "$steps" plan "$dir/program" >"$dir/states"
+            ask_checker "$effects" effects 2 "$dir/states" "$@" >"$dir/effects"
+            ask_checker "$steps" probe "$dir/program" "$dir/effects" >"$dir/bank"
             low=false
             if [ "$(od -An -v -tx1 -j"$((at+8))" -N8 "$dir/bank" | tr -d ' \n')" = 0000000000000000 ]; then low=true; fi
             at=$((at+bit/8))
@@ -131,15 +133,15 @@ control() {
             "$steps" steps "$dir/program" "$dir/effects" <"$dir/reply" >"$dir/said" 2>"$dir/reason" || code=$?
             [ "$code" = 1 ] || fail 'accepted changed vector register'
             printf '[%s,%s]' "$low" "$(jq -Rc . "$dir/reason")" ;;
-        cases) "$VECTOR_TRIALS" labels | jq -cSj . ;;
+        cases) ask_checker "$VECTOR_TRIALS" labels >"$dir/labels"; jq -cSj . "$dir/labels" ;;
         stops)
             "${CC:-cc}" -std=c11 -D_POSIX_C_SOURCE=200809L -Wall -Wextra -Werror -O2 -I "$sdk/include" \
                 "$here/retail_link/unicorn.c" "$sdk/lib/libunicorn.a" -lm -lpthread -o "$dir/unicorn"
-            "$host" frames "$row" >"$dir/frames"
+            ask_checker "$host" frames "$row" >"$dir/frames"
             "$dir/unicorn" --trials <"$dir/frames" >"$dir/banks" 5>/dev/null
-            "$host" reached "$row" "$dir/banks" >"$dir/stop"
+            ask_checker "$host" reached "$row" "$dir/banks" >"$dir/stop"
             printf '['
-            "$host" values "$row" "$dir/banks"
+            ask_checker "$host" values "$row" "$dir/banks"
             printf ,
             refused "$RETAIL_LINK" stop "$dir/stop"
             printf ']' ;;
@@ -155,7 +157,7 @@ control() {
     esac
 }
 if [ "$controls" = 1 ]; then
-    "$results" requests >"$dir/requests"
+    ask_checker "$results" requests >"$dir/requests"
     count=$(jq length "$dir/requests")
     printf '[' >"$dir/rows"
     i=0
@@ -167,7 +169,7 @@ if [ "$controls" = 1 ]; then
         i=$((i+1))
     done
     printf ']' >>"$dir/rows"
-    "$results" check "$dir/rows"
+    ask_checker "$results" check "$dir/rows"
     echo
     finished=yes
     exit 0
@@ -213,17 +215,17 @@ replay() {
 individual() {
     report=$1
     shift
-    "$effects" program "$family" "$@" >"$dir/program"
-    "$steps" plan "$dir/program" >"$dir/states"
-    "$effects" effects "$family" "$dir/states" "$@" >"$dir/effects"
+    ask_checker "$effects" program "$family" "$@" >"$dir/program"
+    ask_checker "$steps" plan "$dir/program" >"$dir/states"
+    ask_checker "$effects" effects "$family" "$dir/states" "$@" >"$dir/effects"
     replay "$report" "$steps" steps "$dir/program" "$dir/effects"
 }
 # assertion REPORT IMAGE COUNT ; the refused call in a new emulator.
 assertion() {
-    "$host" request "$2" "$3" >"$dir/request"
+    ask_checker "$host" request "$2" "$3" >"$dir/request"
     code=0
     "$machine" <"$dir/request" >"$dir/reply" || code=$?
-    "$host" check "$2" "$3" "$dir/reply" >"$1"
+    ask_checker "$host" check "$2" "$3" "$dir/reply" >"$1"
     [ "$code" = 0 ] || fail 'Sail shutdown'
 }
 # link KIND ; run the code that both timed builds hold.
@@ -232,7 +234,7 @@ link() {
     images=$(sh "$here/grouped_links.sh" "$evidence" "$kind" "$now")
     individual "$now.steps" grouped "$now/0/code"
     if [ "$kind" = chain ]; then
-        "$VECTOR_CHECKS" canonical "$now/0/image" >/dev/null
+        ask_checker "$VECTOR_CHECKS" canonical "$now/0/image" >/dev/null
         individual "$now.caller" caller "$now/0/plan" "$now/0/image"
         [ "$(jq .words "$now.caller")" = 479 ] || fail 'missing linked caller'
     fi
@@ -256,7 +258,7 @@ link() {
 link chain >"$dir/chain.report"
 link slices >"$dir/slices.report"
 { printf '{"chain":'; cat "$dir/chain.report"; printf ',"slices":'; cat "$dir/slices.report"; printf '}'; } >"$dir/links"
-"$results" summary "$dir/links" >"$dir/summary"
+ask_checker "$results" summary "$dir/links" >"$dir/summary"
 { printf '{"counts":'; cat "$dir/summary"; printf ',"links":'; cat "$dir/links"; } >"$dir/joined"
 if [ "$retail" = 1 ]; then
     sh "$here/retail_link/run.sh" "$machine" "$sdk" "$dir/chain.link/0/image" >"$dir/retail"
@@ -266,5 +268,5 @@ if [ "$retail" = 1 ]; then
     { printf ',"mixed_retail":'; cat "$dir/retail"; } >>"$dir/joined"
 fi
 printf '}' >>"$dir/joined"
-"$host" report "$dir/joined"
+ask_checker "$host" report "$dir/joined"
 finished=yes

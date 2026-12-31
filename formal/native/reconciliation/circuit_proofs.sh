@@ -17,6 +17,8 @@ dir=$(mktemp -d "${TMPDIR:-/tmp}/circuit-proofs.XXXXXXXX")
 finished=
 trap 'status=$?; rm -rf "$dir"; [ "$status" = 0 ] || exit "$status"; [ "$finished" = yes ] || exit 1' EXIT
 trap 'exit 1' HUP INT TERM
+ask_dir=$dir
+. "$here/ask_checker.sh"
 fail() { echo "$1" >&2; exit 1; }
 tool() {
     sh "$here/../selfhost.sh" --ordinary "${MAKOTO_DRIVER:?set MAKOTO_DRIVER to the self-hosted package driver}" "$here/$1" "$dir/${1##*/}" >&2 || return 1
@@ -40,19 +42,20 @@ i=1
 while [ "$i" -le "$count" ]; do
     label=$(sed -n "${i}p" "$labels")
     sed -n "${i}p" "$graphs" >"$dir/graph"
-    "$circuits" expression "$profile" "$dir/graph" >"$dir/problem"
+    ask_checker "$circuits" expression "$profile" "$dir/graph" >"$dir/problem"
     if [ -n "$cadical" ]; then
         sh "$here/path_evidence.sh" --problem "$dir/problem" --timeout 600 --produce "$proof/$label" \
             --cadical "$cadical" >"$dir/receipt"
     else
         sh "$here/path_evidence.sh" --problem "$dir/problem" --timeout 600 --replay "$proof/$label" >"$dir/receipt"
     fi
+    [ -s "$dir/receipt" ] || fail 'invalid Core inputs'
     jq -c --arg label "$label" '{($label): .}' "$dir/receipt" >>"$dir/receipts"
     set -- "$@" "$label"
     i=$((i+1))
 done
 # Nothing else may be in the directory. No name has a blank.
 # shellcheck disable=SC2046
-"$PATH_CONTROLS" inventory "$proof" $(printf '%s\n' "$@" | LC_ALL=C sort) >/dev/null || fail 'unexpected proof data'
+ask_checker "$PATH_CONTROLS" inventory "$proof" $(printf '%s\n' "$@" | LC_ALL=C sort) >/dev/null || fail 'unexpected proof data'
 jq -cs add "$dir/receipts" >"$receipts"
 finished=yes

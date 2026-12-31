@@ -166,8 +166,14 @@ rm long
     printf '#!/bin/sh\necho changed >&2\nexit 1\n' >"$work/denies"
     printf '#!/bin/sh\nkill -9 $$\n' >"$work/killed"
     printf '#!/bin/sh\nwhile :; do :; done\n' >"$work/endless"
-    chmod +x "$work/denies" "$work/killed" "$work/endless"
-    says 0 segment_ask true
+    printf '#!/bin/sh\necho yes\n' >"$work/grants"
+    printf '#!/bin/sh\n' >"$work/silent"
+    chmod +x "$work/denies" "$work/killed" "$work/endless" "$work/grants" "$work/silent"
+    says 0 segment_ask "$work/grants"
+    says 1 segment_ask "$work/silent"
+    test "$(cat "$work/told")" = 'invalid Core inputs'
+    says 1 eval '(refused segment_ask "$work/silent")'
+    test "$(tail -n 1 "$work/told")" = 'a control did not run'
     says 3 segment_ask "$work/denies"
     says 1 segment_ask "$work/killed"
     says 1 segment_ask "$work/missing"

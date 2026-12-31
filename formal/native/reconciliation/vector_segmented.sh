@@ -94,7 +94,7 @@ fi
 
 # checkpoints PLAN STATES OUT ; write the Lean module of the 34 states.
 checkpoints() {
-    "$SEGMENT_TRIAL" states "$2" >"$work/encoded" || return 1
+    ask_checker "$SEGMENT_TRIAL" states "$2" >"$work/encoded" || return 1
     segment_ask "$SEGMENT_FRAMES" render "$1" "$work/encoded" >"$3" || return
     sum=$(segment_digest "$3")
     [ "${#sum}" = 64 ] || return 1
@@ -103,7 +103,7 @@ checkpoints() {
 }
 # ledgers SOURCE PLAN ; compare the prefix sums of the Lean source.
 ledgers() {
-    "$files" member prefixes "$2" >"$work/prefixes" || return 1
+    ask_checker "$files" member prefixes "$2" >"$work/prefixes" || return 1
     segment_ask "$SEGMENT_FRAMES" records "$1" "$work/prefixes" >"$work/answer" || return
     [ "$(cat "$work/answer")" = ok ] || segment_refuse 'different retail prefix sums'
 }
@@ -122,43 +122,50 @@ if [ "$mode" = controls ]; then
     exit 0
 fi
 
+# publish FILE CHECKER ARGS... ; write a result only after a full answer.
+publish() {
+    goal=$1
+    shift
+    ask_checker "$@" >"$work/answered" || return
+    cp "$work/answered" "$goal"
+}
 # origin OUT ; the measured release, its C and the generated kernel.
 origin() { sh "$here/vector_verify.sh" --evidence "$evidence" --source-only >"$1"; }
 # registers ; bind the support of every hidden register to the archive.
 registers() {
     sh "$here/vector_hidden.sh" --snapshot "$snapshot" --sail "$decoder" \
         --image "$evidence/niuepay-vector/chain/measure" --segments "$1" --output "$work/registers" >/dev/null
-    "$files" support "$work/registers/registers.json" >"$output/support.json"
-    "$SAIL_PACKETS" register-record "$output/support.json" >"$work/register-record"
+    publish "$output/support.json" "$files" support "$work/registers/registers.json"
+    ask_checker "$SAIL_PACKETS" register-record "$output/support.json" >"$work/register-record"
 }
 # modules ; collect every Lean source and its expected reports in order.
 modules() {
     trial=$work/trial
     sh "$here/vector_verify.sh" --evidence "$evidence" --sources-only >"$work/grouped"
     checkpoints "$trial/plan" "$trial/trial/states" "$work/projection"
-    "$SEGMENT_REPLAY" sources "$here" "$here/segment_replay/modules.json" "$work/projection" >"$work/extra"
-    "$files" merge "$work/grouped" "$work/extra" >"$work/sources"
-    "$files" merge "$here/grouped_project/prints.json" "$here/segment_replay/modules.json" >"$work/reports"
-    "$files" text RetailPrefixes "$work/sources" >"$work/ledger-source"
+    ask_checker "$SEGMENT_REPLAY" sources "$here" "$here/segment_replay/modules.json" "$work/projection" >"$work/extra"
+    ask_checker "$files" merge "$work/grouped" "$work/extra" >"$work/sources"
+    ask_checker "$files" merge "$here/grouped_project/prints.json" "$here/segment_replay/modules.json" >"$work/reports"
+    ask_checker "$files" text RetailPrefixes "$work/sources" >"$work/ledger-source"
     ledgers "$work/ledger-source" "$trial/plan"
     if [ "$continuous" = 1 ]; then
-        "$files" sorted "$output/support.json" >"$work/support"
-        "$files" sorted "$trial/plan" >"$work/bound"
-        "$SAIL_PACKETS" binding "$work/bound" "$work/support" >"$work/answer"
+        ask_checker "$files" sorted "$output/support.json" >"$work/support"
+        ask_checker "$files" sorted "$trial/plan" >"$work/bound"
+        ask_checker "$SAIL_PACKETS" binding "$work/bound" "$work/support" >"$work/answer"
         for name in registers graph; do
-            "$HIDDEN_SOURCES" "$name" "$work/support" >"$work/$name.columns"
-            "$HIDDEN_GRAPH" "$name" "$work/$name.columns" >"$work/$name.lean"
+            ask_checker "$HIDDEN_SOURCES" "$name" "$work/support" >"$work/$name.columns"
+            ask_checker "$HIDDEN_GRAPH" "$name" "$work/$name.columns" >"$work/$name.lean"
         done
-        "$HIDDEN_SOURCES" archived "$work/support" "$work/registers.lean" "$work/graph.lean" >"$work/answer"
-        "$SAIL_PACKETS" sources "$here" "$here/sail_packets/continuous.json" "$work/bound" "$work/support" \
+        ask_checker "$HIDDEN_SOURCES" archived "$work/support" "$work/registers.lean" "$work/graph.lean" >"$work/answer"
+        ask_checker "$SAIL_PACKETS" sources "$here" "$here/sail_packets/continuous.json" "$work/bound" "$work/support" \
             "$work/registers.lean" "$work/graph.lean" >"$work/extra"
-        "$files" merge "$work/sources" "$work/extra" >"$work/all"
+        ask_checker "$files" merge "$work/sources" "$work/extra" >"$work/all"
         mv "$work/all" "$work/sources"
-        "$files" merge "$work/reports" "$here/sail_packets/continuous.json" >"$work/all"
+        ask_checker "$files" merge "$work/reports" "$here/sail_packets/continuous.json" >"$work/all"
         mv "$work/all" "$work/reports"
     fi
-    "$files" inventory "$work/reports" "$work/sources" >"$work/answer"
-    "$files" sorted "$work/reports" >"$work/prints"
+    ask_checker "$files" inventory "$work/reports" "$work/sources" >"$work/answer"
+    ask_checker "$files" sorted "$work/reports" >"$work/prints"
 }
 if [ "$mode" = seed ] && [ -n "$archive" ]; then continuous=1; fi
 if [ "$continuous" = 1 ]; then
@@ -179,24 +186,24 @@ if [ "$mode" = seed ]; then
         segment_continuous "$work/trial" "$archive" 0 "$work/checked"
         registers "$archive"
         { printf '{"registers":'; cat "$work/register-record"; printf '}'; } >"$work/record.registers"
-        "$files" merge "$work/checked" "$work/record.registers" >"$work/result"
-        "$files" pretty "$work/result" >"$output/checked.json"
+        ask_checker "$files" merge "$work/checked" "$work/record.registers" >"$work/result"
+        publish "$output/checked.json" "$files" pretty "$work/result"
         cp "$trial/image" "$folder/image"
         cp "$work/boot" "$folder/request"
     fi
     origin "$work/origin"
-    "$files" pretty "$work/origin" >"$folder/source"
-    "$files" pretty "$work/trial/plan" >"$folder/plan"
-    "$files" pretty "$work/trial/images" >"$folder/images"
+    publish "$folder/source" "$files" pretty "$work/origin"
+    publish "$folder/plan" "$files" pretty "$work/trial/plan"
+    publish "$folder/images" "$files" pretty "$work/trial/images"
     at=0
     column=0
     for length in 1000000 8000000 8000000 8000000 8000000 8000000 8000000 1000000; do
-        segment_slice "$trial/columns" "$at" "$length" >"$folder/c$column"
+        publish "$folder/c$column" "$SEGMENT_TRIAL" slice "$trial/columns" "$at" "$length"
         at=$((at+length))
         column=$((column+1))
     done
     modules
-    "$files" ordered "$work/sources" >"$folder/base"
+    publish "$folder/base" "$files" ordered "$work/sources"
     finished=yes
     exit 0
 fi
@@ -209,7 +216,7 @@ fi
 mkdir "$output"
 origin "$work/origin"
 segment_propose "$evidence" "$work/trial"
-"$files" pretty "$work/trial/plan" >"$output/schedule.json"
+publish "$output/schedule.json" "$files" pretty "$work/trial/plan"
 
 model() {
     SAIL_SNAPSHOT=${SAIL_SNAPSHOT:-$(segment_self_hosted sail_snapshot)}
@@ -247,8 +254,8 @@ prove() {
     mkdir "$output/lean"
     sh "$here/projection/compile.sh" "$work" "$output/lean" "$(CDPATH='' cd -- "$lean" && pwd)" \
         "$MAKOTO_PROJECTION" "$schedule" >"$work/modules"
-    if [ "$continuous" = 1 ]; then "$files" proved "$work/reports" "$work/modules" >"$work/answer"; fi
-    "$files" proof "$work/version" "$work/modules" >"$work/lean"
+    if [ "$continuous" = 1 ]; then ask_checker "$files" proved "$work/reports" "$work/modules" >"$work/answer"; fi
+    ask_checker "$files" proof "$work/version" "$work/modules" >"$work/lean"
 }
 
 if [ "$continuous" = 1 ]; then
@@ -265,7 +272,7 @@ if [ "$continuous" = 1 ]; then
     registers "$archive"
     prove
     { printf '{"registers":'; cat "$work/register-record"; printf '}'; } >"$work/record.registers"
-    "$files" merge "$work/checked" "$work/record.registers" >"$work/result"
+    ask_checker "$files" merge "$work/checked" "$work/record.registers" >"$work/result"
 else
     prove
     if [ -z "$archive" ]; then
@@ -277,12 +284,12 @@ else
     fi
     segment_verify "$work/trial" "$archive" "$work/result"
 fi
-"$files" origin "$(cat "$work/mode")" "$work/origin" >"$work/meta"
-"$SEGMENT_REPLAY" report "$work/meta" "$output/schedule.json" "$work/result" "$work/lean" >"$work/report"
+ask_checker "$files" origin "$(cat "$work/mode")" "$work/origin" >"$work/meta"
+ask_checker "$SEGMENT_REPLAY" report "$work/meta" "$output/schedule.json" "$work/result" "$work/lean" >"$work/report"
 i=0
 for name in lean.json checked.json summary.json; do
-    "$files" part "$i" "$work/report" >"$output/$name"
+    publish "$output/$name" "$files" part "$i" "$work/report"
     i=$((i+1))
 done
-"$files" part 3 "$work/report"
+ask_checker "$files" part 3 "$work/report"
 finished=yes

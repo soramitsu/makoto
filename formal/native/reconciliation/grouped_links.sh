@@ -27,6 +27,8 @@ digest() {
     fi
 }
 mkdir "$out"
+ask_dir=$out
+. "$here/ask_checker.sh"
 i=0
 for suffix in '' -rebuild; do
     link=$evidence/niuepay-vector$suffix/$kind/measure
@@ -40,8 +42,8 @@ cmp -s "$out/0/code" "$out/1/code" || fail 'different batch or fallback on rebui
 if [ "$kind" = chain ]; then
     # Every caller word and its address, including the failure edges.
     for i in 0 1; do
-        "$VECTOR_CHECKS" caller-plan "$out/$i/image" >"$out/$i/plan"
-        "$SAIL_TRIALS" program 0 caller "$out/$i/plan" "$out/$i/image" >"$out/$i/caller"
+        ask_checker "$VECTOR_CHECKS" caller-plan "$out/$i/image" >"$out/$i/plan"
+        ask_checker "$SAIL_TRIALS" program 0 caller "$out/$i/plan" "$out/$i/image" >"$out/$i/caller"
     done
     cmp -s "$out/0/caller" "$out/1/caller" || fail 'different caller on rebuild'
 fi

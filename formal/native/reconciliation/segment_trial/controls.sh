@@ -42,14 +42,14 @@ if [ "$continuous" = 1 ]; then
     # answer KIND ; check the collected rows and add them to the output.
     answer() {
         jq -scj . "$work/rows" >"$work/answers"
-        "$SAIL_PACKETS" check "$1" "$work/answers" >"$work/checked.$1"
+        ask_checker "$SAIL_PACKETS" check "$1" "$work/answers" >"$work/checked.$1"
         printf '%s"%s":' "$separator" "$1" >>"$work/results"
         cat "$work/checked.$1" >>"$work/results"
         separator=,
     }
     printf '{' >"$work/results"
     separator=''
-    "$SAIL_PACKETS" requests basic >"$work/cases"
+    ask_checker "$SAIL_PACKETS" requests basic >"$work/cases"
     : >"$work/errors"
     count=$(jq length "$work/cases")
     i=0
@@ -74,7 +74,7 @@ if [ "$continuous" = 1 ]; then
     if [ -n "${MAKOTO_TEST_SAIL_ADAPTER:-}" ]; then
         adapter=$(absolute "$MAKOTO_TEST_SAIL_ADAPTER")
         [ -x "$adapter" ] || refuse 'missing Sail adapter'
-        "$SAIL_PACKETS" requests transport >"$work/cases"
+        ask_checker "$SAIL_PACKETS" requests transport >"$work/cases"
         : >"$work/rows"
         count=$(jq length "$work/cases")
         i=0
@@ -101,7 +101,7 @@ if [ "$continuous" = 1 ]; then
     if [ -n "$archive" ]; then
         segment_propose "$evidence" "$work/trial"
         archive=$(absolute "$archive")
-        "$SAIL_PACKETS" requests archive >"$work/cases"
+        ask_checker "$SAIL_PACKETS" requests archive >"$work/cases"
         count=$(jq length "$work/cases")
         segment_continuous "$work/trial" "$archive" 0 "$work/result"
         jq -c '[.checkpoints,.pc_sha256,.controls.samples]' "$work/result" >"$work/errors"
@@ -114,7 +114,7 @@ if [ "$continuous" = 1 ]; then
         answer archive
     fi
     printf '}' >>"$work/results"
-    "$files" shown "$work/results"
+    ask_checker "$files" shown "$work/results"
     return 0
 fi
 
@@ -133,12 +133,12 @@ refused execution true false false true
 refused execution false false false false
 
 # A state has the registers of the model in their exact ranges.
-"$SEGMENT_TRIAL" opening >"$work/first"
+ask_checker "$SEGMENT_TRIAL" opening >"$work/first"
 i=0
 while [ "$i" -lt 34 ]; do cat "$work/first"; i=$((i+1)); done >"$work/states"
-"$SEGMENT_TRIAL" states "$work/states" >"$work/encoded"
+ask_checker "$SEGMENT_TRIAL" states "$work/states" >"$work/encoded"
 jq -c '.[0]' "$work/encoded" >"$work/state"
-"$SEGMENT_FRAMES" snapshot "$work/state" >"$work/snapshot"
+ask_checker "$SEGMENT_FRAMES" snapshot "$work/state" >"$work/snapshot"
 for change in '.registers.x31=0' '.registers.q31="wide"' '.registers.x18=false' '.registers.sp="large"' \
     '.registers.nzcv=1' '.registers.pc=-1' '.result|=.[2:]' '.stack+="00"'; do
     # jq would round the two wide integers.
@@ -156,22 +156,22 @@ i=0
 while [ "$i" -lt 12 ]; do printf '%b' "\\0$(printf %03o "$i")\0\0\0\0\0\0\0"; i=$((i+1)); done >"$work/ledger"
 i=0
 while [ "$i" -lt 17 ]; do cat "$work/ledger"; i=$((i+1)); done >"$work/ledgers"
-"$SEGMENT_TRIAL" publication "$work/ledger" >"$work/published"
+ask_checker "$SEGMENT_TRIAL" publication "$work/ledger" >"$work/published"
 { head -c 16 /dev/zero; printf '\0\0\0\100\003\0\0\0'; tail -c +9 "$work/first" | head -c 4872
     cat "$work/published"; } >"$work/last"
 { head -c 4896 "$work/last"; cat "$work/ledger"; } >"$work/unordered"
-"$SEGMENT_TRIAL" post 32 "$work/states" "$work/last" "$work/ledgers" >"$work/said"
+ask_checker "$SEGMENT_TRIAL" post 32 "$work/states" "$work/last" "$work/ledgers" >"$work/said"
 refused segment_ask "$SEGMENT_TRIAL" post 31 "$work/states" "$work/last" "$work/ledgers"
 refused segment_ask "$SEGMENT_TRIAL" post 32 "$work/states" "$work/unordered" "$work/ledgers"
 
 # The emulator host counts small accesses and stops outside its objects.
 "${CC:-cc}" -std=c11 -D_POSIX_C_SOURCE=200809L -Wall -Wextra -Werror -O2 -I "$sdk/include" \
     "$here/segment_trial/observe.c" "$sdk/lib/libunicorn.a" -lm -lpthread -o "$work/host"
-"$SEGMENT_TRIAL" probe 0 >"$work/probe"
+ask_checker "$SEGMENT_TRIAL" probe 0 >"$work/probe"
 "$work/host" <"$work/probe" >"$work/banks" 3>"$work/accesses" 4>"$work/after"
 stopped=0
 for i in 1 2 3 4 5; do
-    "$SEGMENT_TRIAL" probe "$i" >"$work/probe"
+    ask_checker "$SEGMENT_TRIAL" probe "$i" >"$work/probe"
     "$work/host" <"$work/probe" >"$work/banks" 2>"$work/reason" 3>"$work/fault" 4>"$work/after"
     # Only the state at the start and the one at the stop may appear.
     if [ -s "$work/reason" ] && [ "$(wc -c <"$work/banks")" -eq 1568 ]; then stopped=$((stopped+1)); fi
@@ -189,7 +189,7 @@ done
     numbers 16 2 "$work/accesses"; printf ',"%s",[%s],%s]' "$(marks 136 "$work/accesses")" "$columns" "$stopped"
 } >"$work/observations"
 jq -sc . "$work/errors" >"$work/list"
-"$MEMORY_FOOTPRINT" observations "$work/observations" "$work/list" >"$work/count"
+ask_checker "$MEMORY_FOOTPRINT" observations "$work/observations" "$work/list" >"$work/count"
 { printf '{"rejected":'; cat "$work/count"; } >"$work/results"
 
 if [ -n "$archive" ]; then
@@ -198,7 +198,7 @@ if [ -n "$archive" ]; then
     trial=$work/trial/trial
     segment_read 31 "$archive" "$work/packet"
     segment_validate 31 "$work/trial" "$work/packet" "$work/record"
-    "$MEMORY_FOOTPRINT" plan >"$work/cases"
+    ask_checker "$MEMORY_FOOTPRINT" plan >"$work/cases"
     jq -r '.[0] | to_entries[] | .key as $f | .value[] | "\($f) \(.[0]) \(.[1])"' "$work/cases" >"$work/edits"
     while read -r file at mask; do
         rm -rf "$work/edited"
@@ -231,8 +231,8 @@ if [ -n "$archive" ]; then
         refused checkpoints "$work/trial/plan" "$work/states" "$work/projection"
     done
     jq -sc . "$work/errors" >"$work/list"
-    "$MEMORY_FOOTPRINT" recorded "$work/list" >"$work/count"
+    ask_checker "$MEMORY_FOOTPRINT" recorded "$work/list" >"$work/count"
     { printf ',"archive_rejected":'; cat "$work/count"; } >>"$work/results"
 fi
 printf '}' >>"$work/results"
-"$files" shown "$work/results"
+ask_checker "$files" shown "$work/results"

@@ -54,6 +54,8 @@ dir=$(mktemp -d "${TMPDIR:-/tmp}/vector-caller.XXXXXXXX")
 finished=
 trap 'status=$?; rm -rf "$dir"; [ "$status" = 0 ] || exit "$status"; [ "$finished" = yes ] || exit 1' EXIT
 trap 'exit 1' HUP INT TERM
+ask_dir=$dir
+. "$here/ask_checker.sh"
 # The checked call of the SLEIGH engine, and digest. session is replaced below.
 . "$here/isa_checks/observe.sh"
 mkdir "$dir/tools"
@@ -75,9 +77,9 @@ checks=${VECTOR_CHECKS:-$(compiled vector_checks)}
 link=${RELOCATION:-$(compiled relocation)}
 steps=${HANDLER_CHECKS:-$(tool handler_checks)}
 stack=${TIMED_CLOSURE:-$(compiled timed_closure)}
-"$steps" steps >"$dir/steps.json"
-"$steps" expected >"$dir/expected.json"
-"$link" plan >"$dir/counter.json"
+ask_checker "$steps" steps >"$dir/steps.json"
+ask_checker "$steps" expected >"$dir/expected.json"
+ask_checker "$link" plan >"$dir/counter.json"
 
 session() { sh "$here/solver_terms/run.sh" "$z3" "$caller" "$@"; }
 # A program that asks Z3 leaves its report or one reason in a new file.
@@ -97,7 +99,7 @@ paths() {
 # callers IMAGE OUTPUT ; the closure, the adapter and their 146 accesses.
 callers() {
     tail -c +12417 "$1" | head -c 1124 >"$dir/closure"
-    "$stack" read "$dir/closure" 12416 67980 289400 >"$dir/calls.json"
+    ask_checker "$stack" read "$dir/closure" 12416 67980 289400 >"$dir/calls.json"
     session callers "$2" "$1"
     answered "$2"
     jq -e --slurpfile calls "$dir/calls.json" '[$calls[0][] | .[1:3]] == .calls and
@@ -107,10 +109,10 @@ callers() {
 # layout ACCESSES DEPTH ; print the stack extents after Z3 has separated them.
 # The controls call this in a condition, where set -e has no effect.
 layout() {
-    "$checks" layout "$1" "$2" >"$dir/extents" || return 1
+    ask_checker "$checks" layout "$1" "$2" >"$dir/extents" || return 1
     outer=$(jq '.[0]' "$dir/extents") || return 1
     panic=$(jq '.[1]' "$dir/extents") || return 1
-    "$caller" layout "$outer" "$panic" >"$dir/layout.smt2" || return 1
+    ask_checker "$caller" layout "$outer" "$panic" >"$dir/layout.smt2" || return 1
     "$z3" -in <"$dir/layout.smt2" >"$dir/layout.txt" || true
     [ "$(sed -n 1p "$dir/layout.txt")" = sat ] || fail 'impossible caller layout'
     [ "$(sed -n '2,$p' "$dir/layout.txt")" = unsat ] || fail 'aliased or wrapping caller layout'
@@ -123,12 +125,12 @@ translate() { (cd "$dir" && sleigh "$1" "$2"); }
 if [ "$controls" = 1 ]; then
     (cd "$dir" && model)
     gzip -dc "$here/vector_checks/fixtures/caller.gz" >"$dir/image"
-    "$checks" requests caller >"$dir/requests"
+    ask_checker "$checks" requests caller >"$dir/requests"
     paths "$dir/image" "$dir/requests" "$dir/answers"
     answered "$dir/answers"
     callers "$dir/image" "$dir/driver"
     jq -c .accesses "$dir/driver" >"$dir/accesses"
-    "$caller" edited "$dir/image" "$dir/requests" >"$dir/words"
+    ask_checker "$caller" edited "$dir/image" "$dir/requests" >"$dir/words"
     translate words pcode
     session compare "$dir/compared" "$dir/image" "$dir/requests" "$dir/pcode"
     answered "$dir/compared"
@@ -159,7 +161,7 @@ if [ "$controls" = 1 ]; then
         i=$((i+1))
     done >"$dir/rows"
     jq -cj -s . "$dir/rows" >"$dir/observed"
-    "$checks" check caller "$dir/observed"
+    ask_checker "$checks" check caller "$dir/observed"
     echo
     finished=yes
     exit 0
@@ -171,26 +173,29 @@ reader=${MACHO_IMAGE:-$(compiled image)}
 pins=${IMAGE_FIELDS:-$(compiled image_fields)}
 trials=${VECTOR_TRIALS:-$(tool vector_trials)}
 "$files" file "$image" 1048576 >"$dir/image" 2>/dev/null || fail 'invalid grouped chain image'
-"$reader" index "$dir/image" >"$dir/index"
+ask_checker "$reader" index "$dir/image" >"$dir/index"
+# The file reader prints nothing for an empty file. No index comes from one.
+[ -s "$dir/image" ] || fail 'invalid Core inputs'
 PATH_CONTROLS=$files MACHO_IMAGE=$reader VECTOR_TRIALS=$trials TIMED_CLOSURE=$stack \
     sh "$here/grouped_image.sh" "$dir/image" chain "$dir/grouped"
-"$checks" link-layout "$dir/image" "$dir/index" >/dev/null
-"$checks" canonical "$dir/image" >"$dir/changed"
-"$caller" constants "$dir/image" "$dir/index" >/dev/null
+ask_checker "$checks" link-layout "$dir/image" "$dir/index" >/dev/null
+ask_checker "$checks" canonical "$dir/image" >"$dir/changed"
+ask_checker "$caller" constants "$dir/image" "$dir/index" >/dev/null
 size=$(jq '.sections[.text][3]' "$dir/index")
-"$pins" caller "$size" "$dir/image" >/dev/null
-"$pins" pins "$here/image_fields/links.sha256" >"$dir/pins"
-"$checks" caller-plan "$dir/image" >"$dir/plan"
+ask_checker "$pins" caller "$size" "$dir/image" >/dev/null
+ask_checker "$pins" pins "$here/image_fields/links.sha256" >"$dir/pins"
+ask_checker "$checks" caller-plan "$dir/image" >"$dir/plan"
 version=$("$z3" --version | sed 's/^Z3 version \([0-9.]*\).*/\1/')
+[ -n "$version" ] || fail 'no version of Z3'
 
 if [ "$isa" = 1 ]; then
     masks=${SAIL_MASKS:-$(tool sail_masks)}
     "$files" file "$sail" 3145728 >"$dir/instrs64.sail" 2>/dev/null || fail 'invalid Sail file'
-    "$caller" fetches "$dir/image" "$dir/plan" >"$dir/fetches"
-    "$checks" caller-fetch "$dir/image" "$dir/fetches" "$here/sail_masks/spellings.json" >"$dir/request"
-    "$masks" decode "$dir/instrs64.sail" "$dir/request" >"$dir/decoded"
-    "$checks" caller-masks "$dir/decoded" >/dev/null
-    "$caller" words "$dir/image" "$dir/plan" >"$dir/words"
+    ask_checker "$caller" fetches "$dir/image" "$dir/plan" >"$dir/fetches"
+    ask_checker "$checks" caller-fetch "$dir/image" "$dir/fetches" "$here/sail_masks/spellings.json" >"$dir/request"
+    ask_checker "$masks" decode "$dir/instrs64.sail" "$dir/request" >"$dir/decoded"
+    ask_checker "$checks" caller-masks "$dir/decoded" >/dev/null
+    ask_checker "$caller" words "$dir/image" "$dir/plan" >"$dir/words"
     translate words pcode
     session effects "$dir/effects" "$dir/image" "$dir/plan" "$dir/pcode"
     answered "$dir/effects"
@@ -204,7 +209,7 @@ if [ "$isa" = 1 ]; then
         '{model:{language:"AARCH64:LE:64:v8A",sla:$model[0].sla,pspec:$model[0].pspec},
           decoded:$decoded[0],costs:$costs[0],certificates:$receipts[0],
           versions:{pypcode:$model[0].pypcode,z3:$z3}}' >"$dir/observed"
-    "$checks" caller-report "$dir/image" "$dir/grouped/batch" "$dir/observed" >"$dir/report"
+    ask_checker "$checks" caller-report "$dir/image" "$dir/grouped/batch" "$dir/observed" >"$dir/report"
     jq --indent 2 . "$dir/report"
     finished=yes
     exit 0
@@ -242,7 +247,7 @@ if [ "$mutations" = 1 ]; then
 MASKS
     i=0
     while [ "$i" -lt 10 ]; do
-        "$checks" mutate "$dir/image" "$dir/masks.json" "$i" >"$dir/other"
+        ask_checker "$checks" mutate "$dir/image" "$dir/masks.json" "$i" >"$dir/other"
         name=$(jq -r ".[$i][2]" "$dir/masks.json")
         why=$(jq -r ".[$i][3]" "$dir/masks.json")
         if [ "$i" -lt 7 ]; then rejects "$name" "$why" "$checks" canonical "$dir/other"
