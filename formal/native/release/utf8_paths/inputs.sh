@@ -90,7 +90,7 @@ MAKOTO_CHECKED_REPLAY=$work/bin/silent sh "$here/../utf8_result.sh" --block "$wo
 (
     export MAKOTO_MODULE_IDENTITY="$work/bin/unanswered"
     run '' 0
-    [ "$status" = 1 ] && [ "$(tail -n 1 "$work/stderr")" = 'empty checker result' ] &&
+    [ "$status" = 1 ] && [ "$(tail -n 1 "$work/stderr")" = 'no answer to stale' ] &&
         [ -z "$(find "$work/out" -name utf8-result.json)" ] ||
         { cat "$work/stderr" >&2; echo 'accepted an unanswered module control' >&2; exit 1; }
 )

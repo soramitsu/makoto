@@ -8,25 +8,25 @@ crc64_collect() {
     cp "$image" "$work/image"
     printf '["%s"]\n' "$symbol" > "$work/key"
     printf '[["_mk_crc64_byte",2048]]\n' > "$work/constants"
-    "$reader" code "$work/image" "$work/key" > "$work/body"
-    "$reader" constants "$work/image" "$work/constants" > "$work/table"
-    "$machine" bind "$work/image" "$work/key" "$work/body" > "$work/bound"
+    literal_result "$work/body" "$reader" code "$work/image" "$work/key"
+    literal_result "$work/table" "$reader" constants "$work/image" "$work/constants"
+    literal_result "$work/bound" "$machine" bind "$work/image" "$work/key" "$work/body"
     head -n 1 "$work/bound" > "$work/meta"
     tail -c "+$((1+$(wc -c < "$work/meta")))" "$work/bound" > "$work/code"
-    "$machine" seed-range "$work/code" "$work/table" "$work/meta" > "$work/range"
+    literal_result "$work/range" "$machine" seed-range "$work/code" "$work/table" "$work/meta"
     if [ "$symbol" = _mk_crc64_update ]; then
         : > "$work/seed"
     else
-        "$reader" text "$work/image" "$work/range" > "$work/seed"
+        literal_result "$work/seed" "$reader" text "$work/image" "$work/range"
     fi
 }
 
 crc64_verify() {
     : "${observation:?}" "${mode:?}" "${native:?}"
-    "$machine" "$observation" "$work/code" "$work/table" "$work/meta" "$work/seed" > "$work/edges"
-    "$machine" "$mode" "$work/code" "$work/edges" > "$work/packet"
+    literal_result "$work/edges" "$machine" "$observation" "$work/code" "$work/table" "$work/meta" "$work/seed"
+    literal_result "$work/packet" "$machine" "$mode" "$work/code" "$work/edges"
     head -n 1 "$work/packet" > "$work/report"
-    "$machine" print "$work/report" > "$work/receipt"
+    literal_result "$work/receipt" "$machine" print "$work/report"
 
     out=$work/lean
     mkdir -p "$out/audit/Norito"

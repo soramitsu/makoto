@@ -71,9 +71,6 @@ step() {
     "$@" >"$file" || return $?
     [[ -s $file ]] || { echo 'empty checker result' >&2; return 1; }
 }
-# agreed MODE FILE: the shared archive functions read only the status of a
-# module comparison. Its report is never empty either.
-agreed() { step "$work/agreed" "$MAKOTO_MODULE_IDENTITY" "$1" "$work/$2"; }
 # This script needs process substitution, so it cannot use POSIX mode. A
 # step inside a command substitution then has to return its own failure.
 digest() {
@@ -248,7 +245,6 @@ public_proof() {
     archive_objects "$stage"
     cp "$work/objects" "$work/archive"
     archive_stale "$stage"
-    agreed stale control
     for folder in "$inputs" "$saved"; do
         input_digests "$folder" "$work/remaining"
         cmp "$work/given" "$work/remaining" >&2 || { echo 'proof inputs changed' >&2; exit 1; }
@@ -371,7 +367,6 @@ assignment_proof() {
             >>"$work/rejections"
     done 3<"$work/controls"
     archive_compare "$work/public" "$validator"
-    agreed compare compare
     cp "$release/span_heap.lean.inc" "$stage/SpanHeap.lean"
     compile "$stage" SpanHeap
     jq -erj '.[0]' "$work/sources" >"$stage/TextAssignResult.lean"
@@ -379,11 +374,9 @@ assignment_proof() {
     jq -erj '.[1]' "$work/sources" >"$stage/TextAssignControl.lean"
     compile "$stage" TextAssignControl
     archive_compare "$work/public" "$validator"
-    agreed compare compare
     archive_objects "$stage"
     cp "$work/objects" "$work/archive"
     archive_stale "$stage"
-    agreed stale control
     jq -cnS --slurpfile signed "$work/signed" --argjson start "$base" --argjson validator "$callee" \
         --slurpfile observed "$work/assignment" --slurpfile controls "$work/rejections" --arg stage "${stage##*/}" \
         --slurpfile compiled "$work/archive" --rawfile stale "$work/stale" '

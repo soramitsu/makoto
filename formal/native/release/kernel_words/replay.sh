@@ -34,7 +34,7 @@ while IFS=$'\t' read -r module recipe; do
     source=$(jq -er --arg name "$module" '.sources[$name]' "$work/closure")
     hash=$(jq -er --arg name "$module" '.objects[$name].source_sha256' "$work/closure")
     cp "$source" "$work/source"
-    "$suite" check-hash "$work/source" "$hash" >/dev/null
+    confirm "$suite" check-hash "$work/source" "$hash"
     if [[ $recipe = refute ]]; then
         trial=$stage/refutations/$module
         mkdir -p "$trial"

@@ -37,6 +37,15 @@ literal_build() {
     printf '%s\n' "$work/build/$1/target/debug/${1##*/}"
 }
 
+# literal_result FILE COMMAND...: a checker that prints nothing has failed,
+# whatever its status. A later step could read its empty file as null.
+literal_result() {
+    literal_file=$1
+    shift
+    "$@" >"$literal_file" || return 1
+    [ -s "$literal_file" ] || { echo "no result from ${1##*/} $2" >&2; return 1; }
+}
+
 # Keep one frozen image for both the affine CRC16 interpreter and its
 # independent Lean progress decoder.
 ccitt_prepare() {
@@ -45,9 +54,9 @@ ccitt_prepare() {
     machine=${MAKOTO_CCITT_MACHINE:-$(literal_build ccitt_machine)}
     cp "$1" "$work/image"
     cp "$2" "$work/core"
-    "$reader" ranges "$work/image" "$work/core" > "$work/ranges"
-    "$reader" constants "$work/image" "$native/ccitt_machine/constants.json" > "$work/table"
-    "$tables" select "$work/core" "$native/ccitt_machine/selection.json" "$work/ranges" "$work/image" > "$work/selection"
+    literal_result "$work/ranges" "$reader" ranges "$work/image" "$work/core"
+    literal_result "$work/table" "$reader" constants "$work/image" "$native/ccitt_machine/constants.json"
+    literal_result "$work/selection" "$tables" select "$work/core" "$native/ccitt_machine/selection.json" "$work/ranges" "$work/image"
 }
 
 literal_prepare() {
@@ -56,12 +65,12 @@ literal_prepare() {
     machine=${MAKOTO_LITERAL_MACHINE:-$(literal_build release/literal_machine)}
     cp "$image" "$work/image"
     cp "$core" "$work/core"
-    "$reader" ranges "$work/image" "$work/core" > "$work/ranges"
-    "$reader" linkage "$work/image" > "$work/linkage"
-    "$tables" select "$work/core" "$release/literal_machine/${selection:-codec}.json" \
-        "$work/ranges" "$work/image" > "$work/selection"
-    "$machine" symbols "$work/selection" > "$work/keys"
-    "$reader" code "$work/image" "$work/keys" > "$work/bodies"
+    literal_result "$work/ranges" "$reader" ranges "$work/image" "$work/core"
+    literal_result "$work/linkage" "$reader" linkage "$work/image"
+    literal_result "$work/selection" "$tables" select "$work/core" "$release/literal_machine/${selection:-codec}.json" \
+        "$work/ranges" "$work/image"
+    literal_result "$work/keys" "$machine" symbols "$work/selection"
+    literal_result "$work/bodies" "$reader" code "$work/image" "$work/keys"
 }
 
 literal_run() {
