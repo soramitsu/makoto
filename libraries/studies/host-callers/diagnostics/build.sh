@@ -4,8 +4,10 @@
 #   // packages: NAME...        packages of the pinned export to link
 #   // public: MODULE::NAME...  private items to make visible
 #   // append: MODULE FILE      accessors to add after a module's source
+#   // plain: MODULE...         modules to build without contracts (../plain.awk)
 #   // model depth: N           calls a recursive contract may nest
 # A program without a packages line has no dependency and needs no export.
+# CHECKED=1 keeps the contracts of the plain modules, which can take hours.
 set -eu
 if [ "$#" -ne 3 ]; then
     echo "usage: $0 PROGRAM EXPORT|- OUTPUT" >&2
@@ -36,8 +38,8 @@ if [ -n "$packages" ]; then
         cp "$package/Kamotsu.toml" "$copy/"
         cp -R "$package/src" "$copy/"
     done
-    # Both changes apply to the scratch copy only. Every other byte of the
-    # module, including its contracts, stays as it was.
+    # These changes apply to the scratch copy only. Every other byte of a
+    # module, including the contracts of one that is not plain, stays as it was.
     only_module() {
         set -- "$work"/tree/*/src/"$1.mkt"
         if [ "$#" -ne 1 ] || [ ! -f "$1" ]; then
@@ -57,6 +59,15 @@ if [ -n "$packages" ]; then
         sed -E "s/$pattern/pub \\1 $name\\2/" "$file" > "$work/widened"
         cp "$work/widened" "$file"
     done
+    if [ "${CHECKED:-0}" != 1 ]; then
+        sed -n 's|^// plain: ||p' "$source" | tr ' ' '\n' | while read -r module; do
+            file=$(only_module "$module")
+            for part in "$file" "${file%.mkt}.spec.mkt"; do
+                awk -v steps=1 -f "$here/../plain.awk" "$part" > "$work/plain"
+                cp "$work/plain" "$part"
+            done
+        done
+    fi
     sed -n 's|^// append: ||p' "$source" | while read -r module accessors; do
         file=$(only_module "$module")
         cat "$here/$accessors.mkt" >> "$file"

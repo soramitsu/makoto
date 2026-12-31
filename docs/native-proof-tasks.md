@@ -27488,15 +27488,15 @@ Reproduce the [three reports](../libraries/studies/host-callers/README.md#reprod
 and run the [committee checks](../libraries/studies/host-callers/diagnostics/README.md#signers-account-membership-and-row-selection).
 The [interpreter comparison](../libraries/studies/host-callers/diagnostics/README.md#committee-and-epoch-readers)
 checked 615 certificate shapes and 1,131 timeouts in **each** linked
-program. The [compiled comparison](../libraries/studies/host-callers/diagnostics/certificate_compare.c)
+program. The [compiled comparison](../libraries/studies/host-callers/diagnostics/committee.mkt)
 checked 4,688 certificate inputs and 979,776 timeout inputs. From the workspace
 root, with the trial exports in `$work`, run
 
 ```sh
 study=libraries/studies/host-callers
-python3 -B "$study/diagnostics/signer_compare.py" --certificates \
-    --makotoc target/release/makotoc --kamotsu target/release/kamotsu --sanitize
+sh "$study/diagnostics/compare.sh" committee "$work/iroha"
 sh libraries/studies/proofs.sh "$work/proofs"
+sh "$study/diagnostics/release.sh" certificates target/release/kamotsu "$work/proofs" "$work/iroha" --sanitize
 sh "$study/check_records.sh" target/release/kamotsu "$work/proofs" "$work/iroha" --sanitize
 sh libraries/studies/controls.sh target/release/kamotsu "$work/proofs" \
     "$work/iroha/iroha" "$work/iroha/coverage.json" "$study/diagnostics/controls/committee.tsv"
@@ -27644,10 +27644,10 @@ python3 -B "$diag/shared.py" "$work/iroha"
 sh libraries/studies/proofs.sh "$work/proofs"
 sh libraries/studies/controls.sh "$bin/kamotsu" "$work/proofs" \
     "$work/iroha/iroha" "$work/iroha/coverage.json" "$diag/controls/framing.tsv"
-python3 -B "$diag/block_compare.py" "$work/iroha_p2p" --makotoc "$bin/makotoc"
-python3 -B "$diag/peer_compare.py" "$work/iroha_p2p" --makotoc "$bin/makotoc"
-python3 -B "$diag/version_compare.py" "$work/iroha" \
-    --makotoc "$bin/makotoc" --kamotsu "$bin/kamotsu" --sanitize
+sh "$diag/compare.sh" block_compare "$work/iroha_p2p"
+sh "$diag/compare.sh" peer_compare "$work/iroha_p2p"
+sh "$diag/compare.sh" version "$work/iroha"
+sh "$diag/release.sh" version "$bin/kamotsu" "$work/proofs" "$work/iroha" --sanitize
 sh "$diag/wire_models.sh" --controls
 ```
 
@@ -27715,8 +27715,8 @@ done
 python3 -B "$diag/relay.py" "$work/iroha_p2p"
 python3 -B "$diag/shared.py" "$work/iroha_p2p"
 sh "$study/check_records.sh" "$bin/kamotsu" "$work/proofs" "$work/iroha" --sanitize
-python3 -B "$diag/signer_compare.py" "$work/iroha" \
-    --makotoc "$bin/makotoc" --kamotsu "$bin/kamotsu" --sanitize
+sh "$diag/compare.sh" committee "$work/iroha"
+sh "$diag/release.sh" signers "$bin/kamotsu" "$work/proofs" "$work/iroha" --sanitize
 sh "$diag/wire_models.sh" --controls
 ```
 
@@ -27804,8 +27804,8 @@ sh libraries/studies/controls.sh "$bin/kamotsu" "$work/proofs" \
     "$work/iroha/iroha" "$work/iroha/coverage.json" "$diag/controls/boundaries.tsv"
 sh libraries/studies/controls.sh "$bin/kamotsu" "$work/proofs" \
     "$work/iroha_p2p/iroha_p2p" "$work/iroha_p2p/coverage.json" "$diag/controls/shared.tsv"
-python3 -B "$diag/wire_compare.py" "$work/iroha" --makotoc "$bin/makotoc" \
-    --kamotsu "$bin/kamotsu" --sanitize
+sh "$diag/compare.sh" wire "$work/iroha"
+sh "$diag/release.sh" wire "$bin/kamotsu" "$work/proofs" "$work/iroha" --sanitize
 sh "$diag/wire_models.sh" --controls
 ```
 
@@ -27882,7 +27882,7 @@ sh libraries/studies/controls.sh "$bin/kamotsu" "$work/proofs" \
 sh libraries/studies/controls.sh "$bin/kamotsu" "$work/proofs" \
     "$work/iroha_p2p/iroha_p2p" "$work/iroha_p2p/coverage.json" "$study/diagnostics/controls/primitives.tsv"
 sh "$study/check_primitives.sh" "$work/proofs" "$work/iroha_config"
-python3 -B "$study/writers/check.py" --makotoc "$bin/makotoc"
+sh "$study/diagnostics/compare.sh" writers "$work/iroha_config"
 sh "$study/rs16/check.sh" "$bin/kamotsu" "$work/proofs" "$work/iroha_config" --sanitize --controls
 python3 -B libraries/checkout.py --export-release blake2 "$work/blake2"
 sh "$study/fields/check.sh" "$bin/kamotsu" "$work/proofs" blake2 "$work/blake2" "$work/iroha" --controls --sanitize
@@ -27945,7 +27945,7 @@ sh "$study/diagnostics/check.sh" "$work/trials" "$work/core" --all-regressions \
 sh "$study/diagnostics/remaining.sh" "$work/trials" --open-goals "$work/open.tsv" \
     --output "$work/remaining.md" "$work/iroha_config" "$work/iroha" "$work/iroha_p2p"
 sh "$study/diagnostics/compare.sh" quantity "$work/iroha"
-python3 -B "$study/diagnostics/decimal.py" --kamotsu "$bin/kamotsu" "$work/iroha_config"
+sh "$study/diagnostics/compare.sh" decimal "$work/iroha_config"
 sh libraries/studies/proofs.sh "$work/proofs"
 sh libraries/studies/controls.sh "$bin/kamotsu" "$work/proofs" \
     "$work/iroha_config/iroha_config" "$work/iroha_config/coverage.json" "$study/diagnostics/controls/configuration.tsv"
@@ -28809,8 +28809,7 @@ sh libraries/studies/proofs.sh "$work/proofs"
 sh libraries/studies/controls.sh "${CARGO_TARGET_DIR:-target}/release/kamotsu" "$work/proofs" \
     "$work/iroha_config/iroha_config" "$work/iroha_config/coverage.json" "$study/diagnostics/controls/configuration.tsv"
 sh "$study/check_primitives.sh" "$work/proofs" "$work/iroha_config"
-python3 -B "$study/operator/check.py" --kamotsu "${CARGO_TARGET_DIR:-target}/release/kamotsu" \
-    "$work/iroha_config"
+sh "$study/diagnostics/compare.sh" operator "$work/iroha_config"
 ```
 
 ### Signed lengths and erasure coding on 2026-12-13
@@ -28875,7 +28874,7 @@ for the [remaining library migrations](#remaining-library-migrations).
 ```sh
 bin=${CARGO_TARGET_DIR:-target}/release
 KAMOTSU="$bin/kamotsu" sh scripts/check-services-libraries.sh --package num_bigint --sanitize
-python3 -B libraries/studies/host-callers/writers/check.py --makotoc "$bin/makotoc"
+sh libraries/studies/host-callers/diagnostics/compare.sh writers "$work/iroha_config"
 sh libraries/studies/proofs.sh "$work/proofs"
 sh libraries/studies/host-callers/rs16/check.sh "$bin/kamotsu" "$work/proofs" "$work/iroha_config" --sanitize --controls
 ```
@@ -29359,8 +29358,7 @@ trial still has 13 open operator assertions. To reproduce the probe
 against a fresh [configuration export](../libraries/studies/host-callers/README.md#reproduce-the-trials), run
 
 ```sh
-python3 -B libraries/studies/host-callers/operator/check.py \
-    --kamotsu target/release/kamotsu "$work/iroha_config"
+sh libraries/studies/host-callers/diagnostics/compare.sh operator "$work/iroha_config"
 ```
 
 **Public examples.** The [specification diagnostic](../libraries/studies/host-callers/diagnostics/)

@@ -19,8 +19,7 @@ if __package__:
     from . import export, report
     from .diagnostics import check
     from .diagnostics import authority, ciphers, shared
-    from .diagnostics import block_compare, peer_bytes, peer_compare, signer_compare
-    from .diagnostics import row_compare, version_compare, wire_compare
+    from .diagnostics import peer_bytes
     from .diagnostics.check import check_comparisons, compile_driver
 else:
     import export
@@ -28,8 +27,7 @@ else:
     sys.path.insert(0, str(Path(__file__).resolve().parents[3]))
     from diagnostics import check
     from diagnostics import authority, ciphers, shared
-    from diagnostics import block_compare, peer_bytes, peer_compare, signer_compare
-    from diagnostics import row_compare, version_compare, wire_compare
+    from diagnostics import peer_bytes
     from diagnostics.check import check_comparisons, compile_driver
 
 from libraries.studies import qualification
@@ -387,50 +385,6 @@ class ReferenceCases(unittest.TestCase):
             marked[-1] |= 1
             self.assertEqual(marked.hex(), expected)
 
-    def test_version_diagnostic_headers_cross_each_length_separately(self):
-        for n, outer, inner in ((0, "0d", "08"), (114, "7f", "7a"), (115, "8001", "7b"),
-                                (119, "8401", "7f"), (120, "8601", "8001"),
-                                (16369, "ff7f", "f97f"), (16370, "808001", "fa7f")):
-            head = bytes.fromhex("01fe" + outer + "01000000" + inner) + n.to_bytes(8, "little")
-            self.assertEqual(version_compare.header(n, 254), head)
-            data = b"_" + head + bytes(n) + b"_"
-            self.assertEqual(version_compare.expected_read(data, 1, len(data) - 1),
-                             (254, 1 + len(head), len(data) - 1))
-            self.assertIsNone(version_compare.expected_read(data, 1, len(data)))
-            self.assertIsNone(version_compare.expected_read(data, 1, len(data) - 2))
-        # An overlong inner prefix adds a byte while the outer length remains canonical.
-        for wire in ("01fe0e010000008800", "01fe8d000100000008", "8100fe0d0100000008"):
-            data = bytes.fromhex(wire) + bytes(8)
-            self.assertIsNone(version_compare.expected_read(data, 0, len(data)))
-
-    def test_peer_id_oracle_requires_exact_tags_lengths_and_prefixes(self):
-        for tag, (_, width) in enumerate(peer_compare.READERS):
-            changes = 0
-            head = bytes([10 + 2 * width, width + 1]) + bytes(7) + bytes([1, tag])
-            for kind, data, start, end, expected in peer_compare.cases(tag, width):
-                record = data[start:end]
-                valid = (len(record) == end - start == 11 + 2 * width and record[:11] == head
-                         and record[11::2] == bytes([1]) * width and (tag != 1 or record[12] in (2, 3)))
-                self.assertEqual(expected, record[12::2] if valid else None)
-                changes += kind == "substitution"
-            self.assertEqual(changes, (11 + 2 * width) * 255)
-
-    def test_single_row_oracle_checks_both_extents_and_exact_lowercase_bytes(self):
-        for b in range(256):
-            raw = bytes([b])
-            expected = row_compare.expected(raw + b"/", 1, b"\xab\x01", 1)
-            if raw.isalnum() or b in b"_.":
-                self.assertEqual(expected, b'{"rows":[{"table":"' + raw + b'","key_hex":"ab"}]}')
-            else:
-                self.assertIsNone(expected)
-        for tn, kn in ((0, 1), (2, 1), (1, 2), (2**64 - 1, 1), (1, 2**64 - 1)):
-            self.assertIsNone(row_compare.expected(b"a", tn, b"x", kn))
-        table = b"z" * 257
-        key = b"\xf0" * 4097
-        self.assertEqual(len(row_compare.expected(table, 256, key, 4096)), 8484)
-        self.assertIsNone(row_compare.expected(table, 257, key, 0))
-        self.assertIsNone(row_compare.expected(table, 1, key, 4097))
-
     def test_shared_comparisons_reject_the_previous_short_header_suite(self):
         for peer, cases in ((True, (20, 68)), (False, (15, 48))):
             expected = shared.comparisons(peer)
@@ -447,56 +401,6 @@ class ReferenceCases(unittest.TestCase):
                     check_comparisons(output.replace("338 cases", "337 cases"), expected, cases=cases)
             with self.assertRaises(ValueError):
                 check_comparisons(output, shared.comparisons(not peer), cases=cases)
-
-    def test_minimal_block_digest_requires_five_exact_absent_fields(self):
-        valid = set()
-        for data, start, end, accepted in block_compare.digest_cases():
-            if end - start <= 10:
-                self.assertEqual(accepted, end - start == 10 and data[start:end] == b"\x01\x00" * 5)
-            if accepted:
-                valid.add(data[start:end])
-        self.assertEqual(len(valid), 32)
-
-    def test_compiled_option_oracle_checks_exact_extent_and_positive_words(self):
-        total = 0
-        for layout in range(3):
-            for width in (*range(10), 2**64 - 1):
-                for data, start, end, expected in wire_compare.option_cases(layout, width):
-                    total += 1
-                    result = None
-                    if start < end <= len(data):
-                        field = data[start:end]
-                        if field == b"\0":
-                            result = 0
-                        elif width in (2, 4, 8):
-                            prefix = b"\x01" + width.to_bytes(8 if layout == 0 else 1, "little")
-                            if field.startswith(prefix) and len(field) == len(prefix) + width:
-                                result = int.from_bytes(field[-width:], "little") or None
-                    self.assertEqual(result, expected, (layout, width, data, start, end))
-        self.assertEqual(total, 40455)
-
-    def test_signer_extraction_requires_unique_ordered_boundaries(self):
-        extract = signer_compare.section
-        self.assertEqual(extract("head\nfirst\nbody\nlast\ntail", "first", "last"), "first\nbody\n")
-        for body in ("first", "last", "last first", "first first last", "first last last"):
-            with self.subTest(body=body), self.assertRaisesRegex(RuntimeError, "signer section"):
-                extract(body, "first", "last")
-
-    def test_compiled_signature_oracle_covers_every_byte_substitution_once(self):
-        original = bytes((157 * i + 3) % 256 for i in range(64))
-        header = bytes.fromhex("88014000000000000000")
-        base = header + b"".join(bytes((1, byte)) for byte in original)
-        changes = set()
-        for kind, wire, expected in wire_compare.signature_cases():
-            if kind != "substitution":
-                continue
-            self.assertEqual(len(wire), 138)
-            changed, = [i for i, (x, y) in enumerate(zip(wire, base)) if x != y]
-            self.assertNotIn((changed, wire[changed]), changes)
-            changes.add((changed, wire[changed]))
-            valid = wire[:10] == header and wire[10::2] == bytes([1]) * 64
-            self.assertEqual(expected, wire[11::2] if valid else None)
-        self.assertEqual(len(changes), 138 * 255)
 
     def test_numeric_frame_signed_limits_and_noncanonical_decimals(self):
         rows = [line.split() for line in archived("numeric_frame")]

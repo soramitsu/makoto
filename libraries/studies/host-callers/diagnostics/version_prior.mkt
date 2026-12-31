@@ -1,0 +1,54 @@
+
+// Appended to a scratch copy of version_diagnostic for version.mkt. These are
+// the entry points of iroha_version 17daf437, before the short header was
+// added. Only their names changed. The SHA-256 under the original names is
+//   read_unsupported  a563cca0caf527a957ae4478cff0081d785598e881cdd1a9f64f8e92df69314c
+//   write_unsupported ebc605c21d2db1e79ae51cadd1bd6f980e26ecd20d8a9fee49055f1ba9b1d894
+pub fn prior_read(data: &[u8], input: Span) -> Option<Unsupported> {
+    let tag = match payload::read_field(&data, input.start, input.end, Layout::Compact) {
+        Some(v) => v,
+        None => {
+            return None;
+        }
+    };
+    if tag.end - tag.start != 1 {
+        return None;
+    }
+    let raw = match payload::read_field(&data, tag.end, input.end, Layout::Compact) {
+        Some(v) => v,
+        None => {
+            return None;
+        }
+    };
+    if raw.end != input.end {
+        return None;
+    }
+    match read_raw(&data, raw) {
+        Some(bytes) => Some(Unsupported { version: data[tag.start], raw: bytes }),
+        None => None,
+    }
+}
+
+pub fn prior_write(
+    out: &mut [u8],
+    at: usize,
+    data: &[u8],
+    error: Unsupported,
+) -> Option<usize> {
+    let len = match raw_size(&data, error.raw) {
+        Some(v) => v,
+        None => {
+            return None;
+        }
+    };
+    let prefix = 2 + payload::length_size(Layout::Compact, len as u64);
+    if at > out.len() || prefix > out.len() - at || len > out.len() - at - prefix {
+        return None;
+    }
+    out[at] = 1;
+    out[at + 1] = error.version;
+    let next = payload::write_length(&mut out, at + 2, Layout::Compact, len as u64);
+    let expected_next: usize = at + prefix;
+    assert next == Some(expected_next);
+    write_raw(&mut out, at + prefix, &data, error.raw)
+}

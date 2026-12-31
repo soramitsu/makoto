@@ -446,26 +446,24 @@ The same procedure works with a peer export.
 
 ## Arithmetic checks
 
-From the workspace root, with the pinned `iroha_primitives`, `num_bigint`
-and `norito` repositories available, run
+From the workspace root run
 
 ```sh
+sh libraries/studies/host-callers/diagnostics/compare.sh writers "$work/iroha"
 cargo build --release --locked --offline -p kamotsu -p makotoc
-python3 -B libraries/studies/host-callers/writers/check.py
 sh libraries/studies/proofs.sh "$work/proofs"
 sh libraries/studies/host-callers/rs16/check.sh target/release/kamotsu "$work/proofs" "$work/iroha_config" --controls
 ```
 
-The [writer comparison](writers/check.py) extracts the old and new
-`numeric_frame::write_int_word` and `quantity::write_bare` bodies.
-Both use the new constructors and dependencies. The earlier scan gains
-the checked invariant `n <= 64` and the earlier declarations gain rejection
-contracts and examples. Their executable statements are unchanged.
-The [independent encoder](writers/compare.py) constructs minimal signed
-integers and computes CRC-64/XZ bit by bit. It checks the status, length
-and complete destination of 24,156 calls, including the unused suffix and
-the guards on each end. All 860 obligations in this isolated writer
-library replay. The full trial also checks the original reader tests.
+The [writer comparison](diagnostics/writers.mkt) calls the linked
+`numeric_frame::write_int_word` and `quantity::write_bare` and the bodies
+they replaced. Both use the new constructors and dependencies. The old
+bodies are appended to a scratch copy of [each](diagnostics/numeric_frame_access.mkt)
+[module](diagnostics/quantity_access.mkt). The encoder in the comparison
+constructs minimal signed integers and computes CRC-64/XZ bit by bit. It
+checks the status, length and complete destination of 24,156 calls,
+including the unused suffix and the guards around the integer frame. The
+full trial also checks the original reader tests.
 
 The [RS16 study](rs16/) separates native proof coverage, the integer
 model of the geometry, and comparisons with pinned codewords. The full
@@ -503,15 +501,16 @@ and quantity obligations replay. The decimal proof uses the same byte
 transition as the parser to establish the value at scale 28. The
 writer contract then determines the length and every output byte.
 
-Two additional probes compare the production arithmetic with Python integers.
-Two further probes check Quantity and numeric frames with every contract enabled.
+Four [comparison programs](diagnostics/README.md#comparison-programs) check the
+production arithmetic, `decimal` without contracts and the others with them.
+The expected values come from byte arithmetic written for the comparison.
 
 ```sh
 study=libraries/studies/host-callers/diagnostics
-python3 -B "$study/decimal.py" "$work/iroha_config" --kamotsu target/release/kamotsu
-python3 -B "$study/signed_residue.py" "$work/iroha_config" --kamotsu target/release/kamotsu
-sh "$study/compare.sh" quantity "$work/iroha"
-sh "$study/compare.sh" numeric_frame "$work/iroha"
+for name in decimal signed_residue quantity numeric_frame
+do
+    sh "$study/compare.sh" "$name" "$work/iroha"
+done
 ```
 
 The quantity parser consumes at most 155 bytes. Its specification folds
@@ -568,12 +567,10 @@ caller.
 After the configuration export, run the [operator comparison](operator/).
 
 ```sh
-python3 -B libraries/studies/host-callers/operator/check.py \
-    --kamotsu target/release/kamotsu "$work/iroha_config"
+sh libraries/studies/host-callers/diagnostics/compare.sh operator "$work/iroha_config"
 ```
 
-It checks 545 overlays across 525 scenarios and exercises all six
-original operator tests in a separate native driver. All 13 previously
+It checks 545 overlays across 525 scenarios. All 13 previously
 open assertions about policy selection, source inheritance and rejection
 replay in the complete strengthened configuration trial.
 

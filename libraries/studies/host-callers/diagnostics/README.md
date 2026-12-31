@@ -72,7 +72,7 @@ the same relative locations for the source links to work.
 
 Each comparison is a Makoto program that calls the pinned library functions
 and checks their results against expected values from a separate source.
-[compare.sh](compare.sh) builds it with every contract checked and runs it.
+[compare.sh](compare.sh) builds it with contracts checked and runs it.
 
 ```sh
 diag=libraries/studies/host-callers/diagnostics
@@ -119,6 +119,14 @@ under test.
 A comment in a program can name private functions to expose or a file of
 accessors to append. [build.sh](build.sh) applies both to a scratch copy of
 the export, never to the export itself.
+
+Three programs build some modules [without contracts](../plain.awk):
+`committee` leaves out those of `sumeragi`, `operator` those of `toml_reader`
+and `operator_profile`, and `decimal` those of `quantity` and `biguint`. The
+compiler evaluates a contract at each call and an invariant at each step of a
+loop. The recursive models of these modules make that too slow for a regular
+run. The table says `calls` without `with contracts checked` for them. Set
+`CHECKED=1` to keep the contracts.
 
 The programs [examples](examples.mkt) and [peer_examples](peer_examples.mkt)
 run the tests and examples of all linked packages. The compiled test mode
@@ -493,8 +501,8 @@ do
     sh "$diag/compare.sh" "$suite" "$work/iroha"
 done
 python3 -B "$diag/shared.py" "$work/iroha"
-python3 -B "$diag/row_compare.py" "$work/iroha" --makotoc "$bin/makotoc" \
-    --kamotsu "$bin/kamotsu" --sanitize
+sh "$diag/compare.sh" rows "$work/iroha"
+sh "$diag/release.sh" rows "$bin/kamotsu" "$work/proofs" "$work/iroha" --sanitize
 sh libraries/studies/controls.sh "$bin/kamotsu" "$work/proofs" \
     "$work/iroha/iroha" "$work/iroha/coverage.json" "$diag/controls/requests.tsv"
 sh "$diag/wire_models.sh" --controls
@@ -504,18 +512,20 @@ sh "$diag/wire_models.sh" --controls
   calls. For a single row the output takes `36 + table_len + 2 * key_len`
   bytes. The table uses ASCII letters, digits, underscore and dot.
   The key can contain any byte. An empty key selects a cell.
-* [Generated C](row_compare.py) checks 35,834 cases against compact
-  JSON from Python. It exercises all byte values in three name positions,
-  every key byte, both extents, the 8,484-byte maximum, exact and short
-  destinations, and unused input and output bytes. The comparison
-  copies the pinned single-row packing algorithm and adds its prior
-  length and refusal contract. Both paths use the trial batch writer
-  for row contents. The original unannotated batch and copy loops have
-  17 open obligations and are excluded from this comparison.
-  The isolated library includes the actual selectors, the linked
-  validator and eight examples. It excludes network calls and the
-  application tests, which run in the linked interpreter. Its local
-  `--unreviewed` release verifies 263 obligations and reproduces 266
+* [Single rows](rows.mkt) are checked in 35,834 calls against compact JSON.
+  The [generator](rows_cases.mkt) writes that JSON itself. The recorded
+  digest of its output comes from Python's `json.dumps`. The cases have all
+  byte values in three name positions, every key byte, both extents, the
+  8,484-byte maximum, exact and short destinations, and unused input and
+  output bytes. The comparison also calls the
+  [pinned single-row packing algorithm](rows_prior.mkt). Both paths use the
+  trial batch writer for row contents. The original unannotated batch and
+  copy loops have 17 open obligations and are excluded from this comparison.
+  The [isolated library](release.sh) takes an export made with `--original`
+  and adds the prior length and refusal contract. It includes the actual
+  selectors, the linked validator and eight examples. It excludes network
+  calls and the application tests, which run in the linked interpreter. Its
+  local `--unreviewed` release verifies 263 obligations and reproduces 266
   files. Changing the row writer's bounds evidence to zero weights and
   updating its address must still fail arithmetic replay.
 * [Subscription frames](subscription.mkt) checks a bitwise CRC64-XZ
@@ -558,18 +568,19 @@ diag=libraries/studies/host-callers/diagnostics
 bin=$PWD/target/release
 sh libraries/studies/controls.sh "$bin/kamotsu" "$work/proofs" \
     "$work/iroha/iroha" "$work/iroha/coverage.json" "$diag/controls/framing.tsv"
-python3 -B "$diag/block_compare.py" "$work/iroha_p2p" --makotoc "$bin/makotoc"
-python3 -B "$diag/peer_compare.py" "$work/iroha_p2p" --makotoc "$bin/makotoc"
-python3 -B "$diag/version_compare.py" "$work/iroha" --makotoc "$bin/makotoc" \
-    --kamotsu "$bin/kamotsu" --sanitize
+sh "$diag/compare.sh" block_compare "$work/iroha_p2p"
+sh "$diag/compare.sh" peer_compare "$work/iroha_p2p"
+sh "$diag/compare.sh" version "$work/iroha"
+sh "$diag/release.sh" version "$bin/kamotsu" "$work/proofs" "$work/iroha" --sanitize
 ```
 
-Each comparison builds an isolated library containing the old and new
-entry points. It calls the generated C using the 64-bit library ABI.
-A separate calculation supplies expected values, including malformed
-inputs. The comparison libraries themselves are disposable.
+Each comparison calls the old and new entry points with contracts checked.
+The old ones are in [block_prior.mkt](block_prior.mkt),
+[peer_prior.mkt](peer_prior.mkt) and [version_prior.mkt](version_prior.mkt),
+copied from the pinned Git revisions.
+A separate calculation supplies expected values, including malformed inputs.
 
-* [Version diagnostics](version_compare.py) build the nested fields from
+* [Version diagnostics](version.mkt) build the nested fields from
   the inside out. The reference reader looks for a canonical encoding
   with the supplied total length. At 114 payload bytes the outer field
   has length 127. At 115 it needs two length bytes. The inner length
@@ -577,24 +588,25 @@ inputs. The comparison libraries themselves are disposable.
   per implementation, including every header byte substitution at five
   lengths, overlong prefixes, offset and capacity failures, destination
   guards and the next change to three length bytes.
-* [Block framing](block_compare.py) checks both option readers on 393,589
+* [Block framing](block_compare.mkt) checks both option readers on 393,589
   spans, including every pair of initial length digits. It checks 5,363
   confidential digests covering all 32 presence masks, truncations and
-  substitutions in the ten-byte minimum. The original loop gets one
-  invariant to prove refusal on empty input. The count helper is checked
-  separately on 8,192 inputs against the original shift and bitwise OR.
-* [Peer IDs](peer_compare.py) compare 74,040 records including all 66,045
+  substitutions in the ten-byte minimum. The count helper is checked
+  on 8,192 inputs against the original shift and bitwise OR, directly and
+  through the byte reader that calls it.
+* [Peer IDs](peer_compare.mkt) compare 74,040 records including all 66,045
   single-byte substitutions across the three supported widths. The
   decoder checks the count, tag, element lengths, key bytes and compressed
   secp256k1 prefix. A late failure discards the partially filled local
   key. Successful decoding alone establishes neither point validity nor
-  possession. The driver also recovers the four original executable tests
-  after removing the new proof annotations.
+  possession. The [four original tests](peer_tests.mkt) also run against
+  the current readers.
 
-With `--kamotsu` the version driver separately copies the complete
-`iroha_version`, `norito`, `sha2` and `simdutf8` packages from the trial.
+The [release](release.sh) of the version library copies the complete
+`iroha_version`, `norito`, `sha2` and `simdutf8` packages from an export
+made with `--original`.
 Only the root toolchain selection changes to Makoto 0.2 and
-`makoto-linear/4`. This run excludes comparison wrappers, verifies the
+`makoto-linear/4`. It excludes the old entry points, verifies the
 local `--unreviewed` release, checks a cold locked rebuild and requires
 rejection of a readdressed zero-weight proof. The [source controls](controls/framing.tsv)
 reopen 22 distinct obligations with 17 edits in the client. They also
@@ -653,31 +665,29 @@ extent and handling of a present zero.
 sh "$diag/wire_models.sh" --controls
 ```
 
-The [compiled comparison](wire_compare.py) takes the old readers from
-the pinned Git revision and the new ones from either linked export.
-It checks the two original file digests before extracting the routines.
-The temporary `wire` library includes the two original test cases, the
-signature lemmas and four public comparison wrappers. The old routines
-get distinct names and an empty-input refusal postcondition. Run on
-Apple ARM64 from the workspace root with matching compiler binaries.
-Kamotsu uses `--unreviewed` for a local rehearsal. The resulting Ofuda
-covers only the isolated library and its dependencies.
+The [comparison](wire.mkt) calls the new readers of either linked export
+and the [old ones](wire_prior.mkt), copied from the pinned Git revision.
+The [release script](release.sh) builds a temporary `wire` library with the
+same old routines, the two original test cases, the signature lemmas and
+four public wrappers. The old routines have an empty-input refusal
+postcondition. Kamotsu uses `--unreviewed` for a local rehearsal. The
+resulting Ofuda covers only the isolated library and its dependencies.
 
 ```sh
-cargo build --release --locked --offline -p kamotsu -p makotoc
-python3 -B "$diag/wire_compare.py" "$work/iroha" \
-    --makotoc "$PWD/target/release/makotoc" \
-    --kamotsu "$PWD/target/release/kamotsu" --sanitize
+diag=libraries/studies/host-callers/diagnostics
+bin="$PWD/target/release"
+sh "$diag/compare.sh" signature "$work/iroha"
+sh "$diag/compare.sh" wire "$work/iroha"
+sh "$diag/release.sh" wire "$bin/kamotsu" "$work/proofs" "$work/iroha" --sanitize
 ```
 
-Pass `--prior PATH` for a local copy of the original pinned `iroha_data_model`
-package. Omitting `--kamotsu` and `--sanitize` runs the C comparison alone.
-Each implementation sees 39,777 signature and 40,455 option inputs.
-The driver compares option tags, values, the input slice and surrounding
-bytes. It substitutes all 255 other byte values at every position of a
-138-byte signature and varies option widths, tags, lengths and endpoints
-in all three layouts. These comparisons check the extracted routines.
-The entire client and peer must still pass their separate release checks.
+The release needs an export made with `--original`, and the sanitizer run
+needs Apple ARM64. Each implementation sees 39,777 signature inputs, 491 of
+them in [signature.mkt](signature.mkt), and 40,455 option inputs. The driver
+substitutes all 255 other byte values at every position of a 138-byte
+signature and varies option widths, tags, lengths and endpoints in all three
+layouts. These comparisons check the extracted routines. The entire client
+and peer must still pass their separate release checks.
 
 Two source edits of the [client table](controls/wire.tsv) target the resource envelope test while
 it still has eight open assertions. One weakens the index invariant and
@@ -918,19 +928,21 @@ control calls the specification-only empty roster from executable
 
 ### Signers, account membership and row selection
 
-Use the same linked exports for the [signer comparison](signer_compare.py),
-[account probe](membership.mkt), [selection probe](selection.mkt) and
-[relay probe](relay.py). Build the release tools from the same frozen
-source revision. On Apple ARM64 add `--sanitize` to the signer command to
-also run the extracted cases natively and with ASan and TSan.
+Use the same linked exports for the [committee comparison](committee.mkt),
+its [isolated release](release.sh), [account probe](membership.mkt),
+[selection probe](selection.mkt) and [relay probe](relay.py). Build the
+release tools from the same frozen source revision. On Apple ARM64 add
+`--sanitize` to the release commands to also run the extracted cases
+natively and with ASan and TSan.
 
 ```sh
 cargo build --release --locked --offline -p kamotsu -p makotoc
 diag=libraries/studies/host-callers/diagnostics
-python3 -B "$diag/signer_compare.py" "$work/iroha" \
-    --makotoc target/release/makotoc --kamotsu target/release/kamotsu
-python3 -B "$diag/signer_compare.py" "$work/iroha" --certificates \
-    --makotoc target/release/makotoc --kamotsu target/release/kamotsu
+sh "$diag/compare.sh" committee "$work/iroha"
+for library in signers certificates
+do
+    sh "$diag/release.sh" "$library" target/release/kamotsu "$work/proofs" "$work/iroha"
+done
 sh libraries/studies/controls.sh target/release/kamotsu "$work/proofs" \
     "$work/iroha/iroha" "$work/iroha/coverage.json" "$diag/controls/committee.tsv"
 sh libraries/studies/controls.sh target/release/kamotsu "$work/proofs" \
@@ -942,33 +954,30 @@ sh "$diag/compare.sh" selection "$work/iroha"
 python3 -B "$diag/relay.py" "$work/iroha_p2p"
 ```
 
-The signer command also works without a trial path. In that mode it
-exports the pinned `iroha_sumeragi` revision and applies the trial patch.
-Both paths require the same extracted source digest. Six public operations
-and their specifications, one policy test and 12 examples form the
-isolated library. The [C comparison](signer_compare.c) checks the emitted
-code against a separate count of set bits. For 1–16 seats it enumerates
-every bitmap of the required width, including nonzero spare bits. For
-17–1,024 it builds a quorum, tests wrong lengths and flips every bit in
-turn. This exercises 1,581,872 whole bitmaps, 2,111,232 prefix calls
-and 9,457,664 seat reads. The optional `--kamotsu` check verifies 148
-proofs, compares a clean locked rebuild and changes a bounds witness.
-The isolated library excludes roster decoding and signature verification.
+The comparison checks the linked bitmap functions against a separate count
+of set bits. The build leaves out the contracts of `sumeragi`. For 1–16
+seats it enumerates every bitmap of the required width, including nonzero
+spare bits. For 17–1,024 it builds a quorum, tests wrong lengths and flips
+every bit in turn. This exercises 1,581,872 whole bitmaps, 2,111,232 prefix
+calls and 9,457,664 seat reads. For `qc_shape` it changes each of the 80
+context bytes and tries both vote kinds with every one-byte bitmap, three
+bitmap lengths and three aggregate lengths. It also enumerates 979,776
+timeout cases for a four-seat authority. Each of three signer positions can
+name any seat or either of two out-of-range values. Every presence mask is
+paired with all triples of reports drawn from zero, one and the maximum
+unsigned 64-bit view. The reference collects the set of present ranks and
+selects the largest. Of those inputs 1,620 have the right signer order, time
+and attachment. These are structural checks. Authentication still requires
+the signed subject, real committee keys and aggregate verification.
 
-With `--certificates`, the same command adds `qc_shape`, `timeout_shape`,
-their contracts, the bitmap counting lemma and the original certificate
-tests. The resulting library has eight public functions, five tests,
-16 examples and 328 proof obligations. The [second C comparison](certificate_compare.c)
-changes each of the 80 context bytes and tries both vote kinds with
-every one-byte bitmap, three bitmap lengths and three aggregate lengths.
-It also enumerates 979,776 timeout cases for a four-seat authority.
-Each of three signer positions can name any seat or either of two
-out-of-range values. Every presence mask is paired with all triples of
-reports drawn from zero, one and the maximum unsigned 64-bit view. The
-reference collects the set of present ranks and selects the largest.
-Of those inputs 1,620 have the right signer order, time and attachment.
-These are structural checks. Authentication still requires the signed
-subject, real committee keys and aggregate verification.
+The release takes an export made with `--original` and requires a fixed
+digest of the extracted sources. The `signers` library has six public
+operations and their specifications, one policy test and 12 examples. The
+script verifies its 148 proofs, compares a clean locked rebuild and changes
+a bounds witness. The library excludes roster decoding and signature
+verification. `certificates` adds `qc_shape`, `timeout_shape`, their
+contracts, the bitmap counting lemma and the original certificate tests,
+for eight public functions, five tests, 16 examples and 328 proof obligations.
 
 The `--committee` controls reverse the original assertions about the
 1,024-seat bitmap, context, timeout reports, JSON boundaries, election

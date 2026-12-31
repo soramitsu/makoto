@@ -1,0 +1,196 @@
+// Check the committee bitmaps, QC shapes and timeout shapes of the BFT core.
+// Bit counts and expected verdicts are computed here from the definitions.
+// packages: iroha_sumeragi
+// plain: sumeragi
+// append: sumeragi sumeragi_access
+mod probe;
+use probe::Calls;
+use sumeragi::Authority;
+use sumeragi::Context;
+use sumeragi::Qc;
+use sumeragi::VoteKind;
+
+// ---- Bitmaps ----
+
+struct Tally {
+    whole: Calls,
+    prefix: Calls,
+    accepted: u64,
+}
+
+fn check(t: &mut Tally, n: usize, bitmap: &[u8], used: usize, valid: bool) {
+    let prefix = sumeragi::exact_signers_prefix(n, &bitmap, used);
+    probe::record(&mut t.prefix, prefix == valid);
+    if used == bitmap.len() {
+        let whole = sumeragi::exact_signers(n, &bitmap);
+        probe::record(&mut t.whole, whole == valid);
+    }
+    if valid { t.accepted += 1; }
+}
+
+fn ones(value: u32) -> usize {
+    let mut count: usize = 0;
+    for bit in 0u32..32 { count += ((value >> bit) % 2) as usize; }
+    count
+}
+
+// Every one-byte and two-byte bitmap, spare bits included.
+fn small(t: &mut Tally, reads: &mut Calls) {
+    for n in 1usize..17 {
+        let size = (n + 7) / 8;
+        let limit = if size == 1 { 256u32 } else { 65536u32 };
+        for value in 0u32..limit {
+            let mut data = [255u8; 3];
+            data[0] = (value % 256) as u8;
+            if size == 2 { data[1] = (value / 256) as u8; }
+            let count = ones(value);
+            let valid = (value >> (n as u32)) == 0 && count == 2 * n / 3 + 1;
+            check(&mut t, n, &data[0..size], size, valid);
+            for bit in 0u32..8 * size as u32 + 1 {
+                let found = sumeragi::signer_bit(&data[0..size], bit);
+                probe::record(&mut reads, found == ((value >> bit) % 2 == 1));
+            }
+            let outside = sumeragi::signer_bit(&data[0..size], u32::MAX);
+            probe::record(&mut reads, !outside);
+            check(&mut t, n, &data[0..size + 1], size, valid);
+            check(&mut t, n, &data[0..size + 1], size + 1, false);
+        }
+    }
+}
+
+// At each larger size, flip every bit of a canonical quorum alone.
+fn large(t: &mut Tally) {
+    for n in 17usize..1025 {
+        let size = (n + 7) / 8;
+        let mut data = [0u8; 129];
+        for i in 0usize..2 * n / 3 + 1 { data[i / 8] = data[i / 8] | (1u8 <<% ((i % 8) as u32)); }
+        check(&mut t, n, &data[0..size], size, true);
+        check(&mut t, n, &data[0..size], size - 1, false);
+        check(&mut t, n, &data[0..size], usize::MAX, false);
+        check(&mut t, n, &data[0..size], size + 1, false);
+        for i in 0usize..8 * size {
+            let bit = 1u8 <<% ((i % 8) as u32);
+            data[i / 8] = data[i / 8] ^ bit;
+            check(&mut t, n, &data[0..size], size, false);
+            data[i / 8] = data[i / 8] ^ bit;
+        }
+    }
+}
+
+// ---- Certificates of four seats ----
+
+fn context() -> Context {
+    Context { instance: [0u8; 32], epoch: 2, epoch_context: [0u8; 32], height: 4 }
+}
+
+fn vote(commit: bool, view: u64) -> Qc {
+    let kind = if commit { VoteKind::Commit } else { VoteKind::Prepare };
+    Qc { kind: kind, context: context(), view: view }
+}
+
+fn shapes(calls: &mut Calls) -> u64 {
+    let authority = sumeragi::authority_of(context(), 4);
+    let signature = [0u8; 97];
+    let mut accepted: u64 = 0;
+    // Change each byte of the instance, epoch, epoch context or height alone.
+    for i in 0usize..80 {
+        let mut other = context();
+        if i < 32 { other.instance[i] = 1; }
+        else if i < 40 { other.epoch = other.epoch ^ (1u64 << ((8 * (i - 32)) as u32)); }
+        else if i < 72 { other.epoch_context[i - 40] = 1; }
+        else { other.height = other.height ^ (1u64 << ((8 * (i - 72)) as u32)); }
+        let qc = Qc { kind: VoteKind::Prepare, context: other, view: u64::MAX };
+        let found = sumeragi::qc_shape(authority, qc, b"\x07", &signature[0..96]);
+        probe::record(&mut calls, !found);
+    }
+    for kind in 0u8..2 {
+        let qc = vote(kind == 1, u64::MAX);
+        for value in 0usize..256 {
+            let bitmap = [value as u8, 0];
+            for size in 0usize..3 {
+                for width in 95usize..98 {
+                    let quorum = value == 7 || value == 11 || value == 13 || value == 14;
+                    let valid = size == 1 && width == 96 && quorum;
+                    let found = sumeragi::qc_shape(authority, qc, &bitmap[0..size], &signature[0..width]);
+                    probe::record(&mut calls, found == valid);
+                    if valid { accepted += 1; }
+                }
+            }
+        }
+    }
+    accepted
+}
+
+// Whether one of the entries present in mask has this rank. The ranks are the
+// base 3 digits of row.
+fn reported(mask: usize, row: usize, rank: usize) -> bool {
+    (mask % 2 == 1 && row % 3 == rank) || (mask / 2 % 2 == 1 && row / 3 % 3 == rank)
+        || (mask / 4 == 1 && row / 9 % 3 == rank)
+}
+
+// Three reported entries with every flag, view and seat of a small set.
+fn timeouts(calls: &mut Calls) -> u64 {
+    let authority = sumeragi::authority_of(context(), 4);
+    let signature = [0u8; 96];
+    let bitmap = [7u8];
+    let views = [0u64, 1, u64::MAX];
+    let choices = [0u32, 1, 2, 3, 4, u32::MAX];
+    let mut accepted: u64 = 0;
+    for order in 0usize..216 {
+        let seats = [choices[order / 36], choices[order / 6 % 6], choices[order % 6]];
+        let sorted = seats[0] < seats[1] && seats[1] < seats[2] && seats[2] < 4;
+        for row in 0usize..216 {
+            let mask = row / 27;
+            let mut present = [false; 3];
+            for i in 0usize..3 { present[i] = (mask >> (i as u32)) % 2 == 1; }
+            let ranks = [row % 3, row / 3 % 3, row / 9 % 3];
+            let columns = [views[ranks[0]], views[ranks[1]], views[ranks[2]]];
+            // One more than the largest reported rank, or zero without one.
+            let best = if reported(mask, row, 2) { 3usize }
+                else if reported(mask, row, 1) { 2 }
+                else if reported(mask, row, 0) { 1 } else { 0 };
+            for now in 0usize..3 {
+                // No attachment, then Prepare and Commit at each view.
+                for id in 0usize..7 {
+                    let attached = id != 0;
+                    let high = if attached { Some(vote(id > 3, views[(id - 1) % 3])) } else { None };
+                    let size = if attached { 1usize } else { 0 };
+                    let valid = sorted && id == best && best <= now + 1;
+                    let found = sumeragi::timeout_shape(
+                        authority, context(), views[now], &seats, &present, &columns,
+                        &signature, high, &bitmap[0..size], &signature[0..96 * size]);
+                    probe::record(&mut calls, found == valid);
+                    if valid { accepted += 1; }
+                }
+            }
+        }
+    }
+    accepted
+}
+
+fn accepting(name: &[u8], count: u64) uses io {
+    print_bytes(&name);
+    print_bytes(b" accepted ");
+    print_uint(count);
+    print_bytes(b"\n");
+}
+
+fn main() -> u8 uses io {
+    let mut t = Tally { whole: probe::calls(), prefix: probe::calls(), accepted: 0 };
+    let mut reads = probe::calls();
+    small(&mut t, &mut reads);
+    large(&mut t);
+    let mut quorums = probe::calls();
+    let mut rounds = probe::calls();
+    let certified = shapes(&mut quorums);
+    let closed = timeouts(&mut rounds);
+    let a = probe::plain_report(&t.whole, b"sumeragi::exact_signers");
+    let b = probe::plain_report(&t.prefix, b"sumeragi::exact_signers_prefix");
+    let c = probe::plain_report(&reads, b"sumeragi::signer_bit");
+    let d = probe::plain_report(&quorums, b"sumeragi::qc_shape");
+    let e = probe::plain_report(&rounds, b"sumeragi::timeout_shape");
+    accepting(b"The bitmap checks", t.accepted);
+    accepting(b"sumeragi::qc_shape", certified);
+    accepting(b"sumeragi::timeout_shape", closed);
+    if a && b && c && d && e { 0 } else { 1 }
+}

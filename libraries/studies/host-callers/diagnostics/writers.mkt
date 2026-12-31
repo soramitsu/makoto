@@ -1,0 +1,242 @@
+// Compare the integer frame and Quantity writers, and the writers they
+// replaced, with encoders written here. Bytes outside the result must keep
+// their old values.
+// packages: iroha_primitives
+// append: numeric_frame numeric_frame_access
+// append: quantity quantity_access
+mod probe;
+mod random_bits;
+mod reference;
+use probe::Calls;
+use quantity::Quantity;
+use std::mt19937::below;
+use std::mt19937::seed;
+
+const SCHEMA: [u8; 16] = [
+    0x07, 0xc0, 0x39, 0x45, 0x73, 0x63, 0xb9, 0xe1,
+    0xd3, 0x6b, 0xbd, 0x31, 0xd9, 0x3d, 0xec, 0x4a,
+];
+
+struct Tally {
+    accepted: Calls,
+    refused: Calls,
+}
+
+fn tally() -> Tally {
+    Tally { accepted: probe::calls(), refused: probe::calls() }
+}
+
+fn filler(i: usize) -> u8 {
+    ((i * 91 + 17) % 255 + 1) as u8
+}
+
+// The result must be the length of the expected bytes, or None with every
+// byte left alone. The bytes start at the given offset.
+fn check(t: &mut Tally, status: Option<usize>, out: &[u8], from: usize, expected: &[u8], fits: bool) {
+    let mut same = if fits { status == Some(expected.len()) } else { status == None };
+    for i in 0usize..out.len() {
+        let inside = fits && i >= from && i - from < expected.len();
+        let byte = if inside { expected[i - from] } else { filler(i) };
+        if out[i] != byte { same = false; }
+    }
+    if fits { probe::record(&mut t.accepted, same); } else { probe::record(&mut t.refused, same); }
+}
+
+fn store(out: &mut [u8], at: usize, value: u64, size: usize) {
+    for i in 0usize..size { out[at + i] = ((value >> ((8 * i) as u32)) % 256) as u8; }
+}
+
+// ---- Integer frames ----
+
+// The shortest two's complement bytes. Zero has none.
+fn mantissa(word: u64, negative: bool, out: &mut [u8; 9]) -> usize {
+    store(&mut out, 0, word, 8);
+    out[8] = if negative { 255 } else { 0 };
+    let mut size: usize = 9;
+    while size > 1 && ((out[size - 1] == 0 && out[size - 2] < 128) || (out[size - 1] == 255 && out[size - 2] >= 128))
+        decreases size
+    { size -= 1; }
+    if word == 0 { 0 } else { size }
+}
+
+fn frame(word: u64, negative: bool, out: &mut [u8; 64]) -> usize {
+    let mut raw = [0u8; 9];
+    let size = mantissa(word, negative, &mut raw);
+    let magic = b"NRT0";
+    for i in 0usize..4 { out[i] = magic[i]; }
+    for i in 0usize..16 { out[6 + i] = SCHEMA[i]; }
+    store(&mut out, 40, size as u64, 4);
+    for i in 0usize..size { out[44 + i] = raw[i]; }
+    let checksum = reference::crc64(&out[40..44 + size]);
+    store(&mut out, 23, 4 + size as u64, 8);
+    store(&mut out, 31, checksum, 8);
+    44 + size
+}
+
+struct Words {
+    parts: Calls,
+    lengths: Calls,
+    frames: Tally,
+}
+
+fn integer(w: &mut Words, word: u64, signed: bool) {
+    let negative = signed && word >= 9223372036854775808;
+    let size = if negative { 0 -% word } else { word };
+    let mut magnitude = [0u8; 8];
+    store(&mut magnitude, 0, size, 8);
+    let mut expected = [0u8; 64];
+    let used = frame(word, negative, &mut expected);
+    let value = numeric_frame::int_word(word, signed);
+    let limbs = if size >= 9223372036854775808 { 2u64 } else { 1 };
+    let same = numeric_frame::word_is(&value, &magnitude, negative, word == 0);
+    probe::record(&mut w.parts, same && value.probe_limbs == limbs);
+    let length = numeric_frame::int_word_frame_len(&value);
+    probe::record(&mut w.lengths, length == used);
+    let mut start = [0u8; 96];
+    for i in 0usize..96 { start[i] = filler(i); }
+    let rooms = [0usize, 39, 40, 43, 44, used - 1, used, used + 1, 64];
+    for i in 0usize..9 {
+        let mut again = false;
+        for k in 0usize..i { if rooms[k] == rooms[i] { again = true; } }
+        if !again {
+            let end = 8 + rooms[i];
+            let fits = used <= rooms[i];
+            let mut out = start;
+            let now = numeric_frame::write_int_word(&value, &mut out[8..end]);
+            check(&mut w.frames, now, &out, 8, &expected[0..used], fits);
+            out = start;
+            let before = numeric_frame::prior_write_int_word(&value, &mut out[8..end]);
+            check(&mut w.frames, before, &out, 8, &expected[0..used], fits);
+        }
+    }
+}
+
+fn add_word(w: &mut Words, seen: &mut Vec<u64>, word: u64) uses alloc {
+    for i in 0usize..seen.len() { if seen[i] == word { return; } }
+    let room = vec_try_reserve(&mut seen, 1);
+    if !room { return; }
+    vec_push(&mut seen, word);
+    integer(&mut w, word, false);
+    integer(&mut w, word, true);
+}
+
+// The limits, both sides of each step to another byte, and random words.
+fn integers(w: &mut Words, state: &mut [u32; 624], cursor: &mut [usize; 1]) uses alloc {
+    let mut seen: Vec<u64> = vec_new();
+    add_word(&mut w, &mut seen, 0);
+    add_word(&mut w, &mut seen, 1);
+    add_word(&mut w, &mut seen, u64::MAX);
+    for byte in 0u32..8 {
+        let step = 1u64 << (8 * byte + 7);
+        for change in 0u64..3 {
+            add_word(&mut w, &mut seen, step -% 1 +% change);
+            add_word(&mut w, &mut seen, 0 -% step -% 1 +% change);
+        }
+    }
+    for i in 0usize..512 {
+        let mut raw = [0u8; 8];
+        random_bits::draw(&mut state, &mut cursor, 64, &mut raw);
+        let mut word: u64 = 0;
+        for k in 0usize..8 { word = word * 256 + raw[7 - k] as u64; }
+        add_word(&mut w, &mut seen, word);
+    }
+}
+
+// ---- Quantities ----
+
+fn last_digit(magnitude: &[u8; 64]) -> u32 {
+    let mut digit: u32 = 0;
+    for i in 0usize..64 { digit = (digit * 256 + magnitude[63 - i] as u32) % 10; }
+    digit
+}
+
+#[derive(Copy)]
+struct Amount {
+    magnitude: [u8; 64],
+    scale: u32,
+}
+
+fn quantity(t: &mut Tally, a: Amount) {
+    let fits = a.magnitude[63] < 128 && a.scale <= 28 && (a.scale == 0 || last_digit(&a.magnitude) != 0);
+    let mut size: usize = 64;
+    while size > 0 && a.magnitude[size - 1] == 0
+        decreases size
+    { size -= 1; }
+    let mut expected = [0u8; 80];
+    for i in 0usize..size { expected[5 + i] = a.magnitude[i]; }
+    if size > 0 && a.magnitude[size - 1] >= 128 { size += 1; }
+    expected[0] = size as u8 + 4;
+    expected[1] = size as u8;
+    expected[5 + size] = 4;
+    store(&mut expected, 6 + size, a.scale as u64, 4);
+    let mut start = [0u8; 75];
+    for i in 0usize..75 { start[i] = filler(i); }
+    let q = Quantity { magnitude: a.magnitude, scale: a.scale };
+    let mut out = start;
+    let now = quantity::write_bare(q, &mut out);
+    check(&mut t, now, &out, 0, &expected[0..10 + size], fits);
+    out = start;
+    let before = quantity::prior_write_bare(q, &mut out);
+    check(&mut t, before, &out, 0, &expected[0..10 + size], fits);
+}
+
+fn add_amount(t: &mut Tally, seen: &mut Vec<Amount>, magnitude: [u8; 64], scale: u32) uses alloc {
+    let a = Amount { magnitude: magnitude, scale: scale };
+    for i in 0usize..seen.len() { if seen[i] == a { return; } }
+    let room = vec_try_reserve(&mut seen, 1);
+    if !room { return; }
+    vec_push(&mut seen, a);
+    quantity(&mut t, a);
+}
+
+fn scales(t: &mut Tally, seen: &mut Vec<Amount>, magnitude: [u8; 64]) uses alloc {
+    let scale = [0u32, 1, 28, 29, u32::MAX];
+    for i in 0usize..5 { add_amount(&mut t, &mut seen, magnitude, scale[i]); }
+}
+
+fn quantities(t: &mut Tally, state: &mut [u32; 624], cursor: &mut [usize; 1]) uses alloc {
+    let mut seen: Vec<Amount> = vec_new();
+    let small = [0u8, 1, 10, 100];
+    for i in 0usize..4 {
+        let mut magnitude = [0u8; 64];
+        magnitude[0] = small[i];
+        scales(&mut t, &mut seen, magnitude);
+    }
+    scales(&mut t, &mut seen, [255u8; 64]);
+    // Each power of two that needs another byte, and both its neighbors.
+    for byte in 0usize..64 {
+        let mut magnitude = [0u8; 64];
+        for i in 0usize..byte { magnitude[i] = 255; }
+        magnitude[byte] = 127;
+        scales(&mut t, &mut seen, magnitude);
+        magnitude = [0u8; 64];
+        magnitude[byte] = 128;
+        scales(&mut t, &mut seen, magnitude);
+        magnitude[0] += 1;
+        scales(&mut t, &mut seen, magnitude);
+    }
+    for i in 0usize..1024 {
+        let mut magnitude = [0u8; 64];
+        let bits = below(&mut state, &mut cursor, 513);
+        random_bits::draw(&mut state, &mut cursor, bits, &mut magnitude);
+        let scale = below(&mut state, &mut cursor, 30);
+        add_amount(&mut t, &mut seen, magnitude, scale as u32);
+    }
+}
+
+fn main() -> u8 uses io, alloc {
+    let mut state = [0u32; 624];
+    let mut cursor = [0usize; 1];
+    seed(&mut state, 0x1a3e);
+    let mut w = Words { parts: probe::calls(), lengths: probe::calls(), frames: tally() };
+    integers(&mut w, &mut state, &mut cursor);
+    let mut bare = tally();
+    quantities(&mut bare, &mut state, &mut cursor);
+    let a = probe::report(&w.parts, b"numeric_frame::int_word");
+    let b = probe::report(&w.lengths, b"numeric_frame::int_word_frame_len");
+    let c = probe::report(&w.frames.accepted, b"numeric_frame::write_int_word accepting");
+    let d = probe::report(&w.frames.refused, b"numeric_frame::write_int_word refusing");
+    let e = probe::report(&bare.accepted, b"quantity::write_bare accepting");
+    let f = probe::report(&bare.refused, b"quantity::write_bare refusing");
+    if a && b && c && d && e && f { 0 } else { 1 }
+}

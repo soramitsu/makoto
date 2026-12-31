@@ -1,0 +1,295 @@
+// Compare the compact signature reader and the optional nonce reader with the
+// implementations they replaced and with answers computed here by position.
+// signature.mkt covers the boundary frames of signatures.
+// packages: iroha_data_model norito
+// public: signed_payload::decode_signature transaction::optional_nonzero
+mod probe;
+mod random_bits;
+mod wire_prior;
+use payload::Layout;
+use probe::Calls;
+use std::bytes::equal;
+use std::mt19937::seed;
+
+struct Tally {
+    refused: Calls,
+    present: Calls,
+    absent: Calls,
+}
+
+fn tally() -> Tally {
+    Tally { refused: probe::calls(), present: probe::calls(), absent: probe::calls() }
+}
+
+// Both readers must return these bytes, or both must refuse. The bytes of a
+// complete frame follow its ten-byte header, each after a marker of one.
+fn signature(t: &mut Tally, wire: &[u8], key: &[u8; 64], good: bool) {
+    let mut framed = wire.len() == 138 && equal(&wire[0..10], b"\x88\x01\x40\0\0\0\0\0\0\0");
+    if framed {
+        for i in 0usize..64 { if wire[10 + 2 * i] != 1 || wire[11 + 2 * i] != key[i] { framed = false; } }
+    }
+    let now = match signed_payload::decode_signature(&wire) { Some(k) => good && equal(&k, &key), None => !good };
+    let before = match wire_prior::decode_signature(&wire) { Some(k) => good && equal(&k, &key), None => !good };
+    let same = now && before && framed == good;
+    if good { probe::record(&mut t.present, same); } else { probe::record(&mut t.refused, same); }
+}
+
+fn encode(out: &mut [u8; 138], key: &[u8; 64]) {
+    for i in 0usize..10 { out[i] = 0; }
+    out[0] = 136;
+    out[1] = 1;
+    out[2] = 64;
+    for i in 0usize..64 {
+        out[10 + 2 * i] = 1;
+        out[11 + 2 * i] = key[i];
+    }
+}
+
+// Change every byte to every other value. Only the 64 signature bytes may vary.
+fn substitutions(t: &mut Tally) {
+    let mut key = [0u8; 64];
+    for i in 0usize..64 { key[i] = ((157 * i + 3) % 256) as u8; }
+    let mut wire = [0u8; 138];
+    encode(&mut wire, &key);
+    for at in 0usize..138 {
+        let was: u8 = wire[at];
+        let part = at >= 11 && at % 2 == 1;
+        for value in 0usize..256 {
+            if value as u8 != was {
+                wire[at] = value as u8;
+                if part { key[(at - 11) / 2] = value as u8; }
+                signature(&mut t, &wire, &key, part);
+            }
+        }
+        wire[at] = was;
+        if part { key[(at - 11) / 2] = was; }
+    }
+}
+
+fn random_signatures(t: &mut Tally) {
+    let sizes = [0usize, 1, 2, 137, 138, 139, 511, 4096];
+    let mut state = [0u32; 624];
+    let mut cursor = [0usize; 1];
+    seed(&mut state, 230636);
+    let mut key = [0u8; 64];
+    let mut wire = [0u8; 138];
+    let mut damaged = [255u8; 4097];
+    for i in 0usize..2048 {
+        random_bits::draw(&mut state, &mut cursor, 512, &mut key);
+        encode(&mut wire, &key);
+        signature(&mut t, &wire, &key, true);
+        // A number below eight, drawn like Random.choice draws it.
+        let mut pick = [8u8; 1];
+        while pick[0] >= 8 { random_bits::draw(&mut state, &mut cursor, 4, &mut pick); }
+        let size = sizes[pick[0] as usize];
+        random_bits::draw(&mut state, &mut cursor, 8 * size, &mut damaged[1..size + 1]);
+        signature(&mut t, &damaged[0..size + 1], &key, false);
+    }
+}
+
+fn layout(tag: usize) -> Layout {
+    if tag == 0 { return Layout::Fixed; }
+    if tag == 1 { return Layout::Compact; }
+    Layout::Dense
+}
+
+// The answer by position: a zero octet, or a marker, the length in the
+// layout's form and the nonzero value.
+fn answer(tag: usize, width: usize, data: &[u8], start: usize, end: usize) -> Option<u64> {
+    if start >= end || end > data.len() { return None; }
+    if end - start == 1 && data[start] == 0 { return Some(0); }
+    if width != 2 && width != 4 && width != 8 { return None; }
+    let head = if tag == 0 { 9usize } else { 2usize };
+    if end - start != head + width || data[start] != 1 || data[start + 1] != width as u8 { return None; }
+    for i in 2usize..head { if data[start + i] != 0 { return None; } }
+    let mut value: u64 = 0;
+    for i in 0usize..width { value = value * 256 + data[end - 1 - i] as u64; }
+    if value == 0 { None } else { Some(value) }
+}
+
+fn option(t: &mut Tally, tag: usize, width: usize, data: &[u8], start: usize, end: usize, want: Option<u64>) {
+    let now = transaction::optional_nonzero(&data, start, end, layout(tag), width) == want;
+    let before = wire_prior::optional_nonzero(&data, start, end, layout(tag), width) == want;
+    let same = now && before && answer(tag, width, &data, start, end) == want;
+    match want {
+        None => { probe::record(&mut t.refused, same); }
+        Some(n) => { if n == 0 { probe::record(&mut t.absent, same); } else { probe::record(&mut t.present, same); } }
+    }
+}
+
+// Two unrelated bytes, the field and one more unrelated byte. Return the end.
+fn surround(out: &mut [u8; 32], body: &[u8]) -> usize {
+    out[0] = 0x42;
+    out[1] = 0x22;
+    for i in 0usize..body.len() { out[2 + i] = body[i]; }
+    out[2 + body.len()] = 0x7a;
+    2 + body.len()
+}
+
+fn field(t: &mut Tally, tag: usize, width: usize, body: &[u8], want: Option<u64>) {
+    let mut data = [0u8; 32];
+    let end = surround(&mut data, &body);
+    option(&mut t, tag, width, &data[0..end + 1], 2, end, want);
+}
+
+// A present value of these bytes. Return its size.
+fn present(out: &mut [u8; 24], tag: usize, raw: &[u8]) -> usize {
+    let head = if tag == 0 { 9usize } else { 2usize };
+    for i in 0usize..head { out[i] = 0; }
+    out[0] = 1;
+    out[1] = raw.len() as u8;
+    for i in 0usize..raw.len() { out[head + i] = raw[i]; }
+    head + raw.len()
+}
+
+fn number(raw: &[u8]) -> u64 {
+    let mut value: u64 = 0;
+    for i in 0usize..raw.len() { value = value * 256 + raw[raw.len() - 1 - i] as u64; }
+    value
+}
+
+fn nonzero(value: u64) -> Option<u64> {
+    if value == 0 { None } else { Some(value) }
+}
+
+fn little(value: u64) -> [u8; 8] {
+    let mut raw = [0u8; 8];
+    for i in 0usize..8 { raw[i] = ((value >> ((8 * i) as u32)) % 256) as u8; }
+    raw
+}
+
+fn short(t: &mut Tally, tag: usize, width: usize) {
+    let zeroes = [0u8; 2];
+    field(&mut t, tag, width, b"", None);
+    field(&mut t, tag, width, &zeroes, None);
+    field(&mut t, tag, width, b"\x01", None);
+    field(&mut t, tag, width, b"\x02", None);
+    field(&mut t, tag, width, b"\xff", None);
+    field(&mut t, tag, width, &zeroes[0..1], Some(0));
+    option(&mut t, tag, width, &zeroes[0..1], 0, 1, Some(0));
+    option(&mut t, tag, width, &zeroes[0..1], usize::MAX, 0, None);
+    option(&mut t, tag, width, &zeroes[0..1], 0, usize::MAX, None);
+    option(&mut t, tag, width, &zeroes[0..1], 1, 0, None);
+    let filler = [0x11u8; 9];
+    let mut body = [0u8; 24];
+    for size in 0usize..10 {
+        let n = present(&mut body, tag, &filler[0..size]);
+        let good = size == width && (size == 2 || size == 4 || size == 8);
+        let want = if good { nonzero(number(&filler[0..size])) } else { None };
+        field(&mut t, tag, width, &body[0..n], want);
+    }
+}
+
+// Every value of one byte, the forbidden present zero included, then every
+// change to the marker and the length.
+fn bytes(t: &mut Tally, tag: usize, width: usize, good: &[u8]) {
+    let mut body = [0u8; 24];
+    for at in 0usize..width {
+        for value in 0usize..256 {
+            let mut raw = [0u8; 8];
+            raw[at] = value as u8;
+            let n = present(&mut body, tag, &raw[0..width]);
+            field(&mut t, tag, width, &body[0..n], nonzero(number(&raw)));
+        }
+    }
+    for i in 0usize..good.len() { body[i] = good[i]; }
+    for at in 0usize..good.len() - width {
+        for value in 0usize..256 {
+            if value as u8 != good[at] {
+                body[at] = value as u8;
+                field(&mut t, tag, width, &body[0..good.len()], None);
+            }
+        }
+        body[at] = good[at];
+    }
+}
+
+// Lengths that are not minimal, do not end or do not fit 64 bits.
+fn lengths(t: &mut Tally, tag: usize, width: usize, raw: &[u8]) {
+    let mut body = [128u8; 24];
+    body[0] = 1;
+    body[1] = 128 + width as u8;
+    body[2] = 0;
+    for i in 0usize..width { body[3 + i] = raw[i]; }
+    field(&mut t, tag, width, &body[0..3 + width], None);
+    for i in 1usize..11 { body[i] = 128; }
+    for i in 0usize..width { body[11 + i] = raw[i]; }
+    field(&mut t, tag, width, &body[0..11 + width], None);
+    for i in 1usize..10 { body[i] = 255; }
+    body[10] = 2;
+    field(&mut t, tag, width, &body[0..11 + width], None);
+}
+
+fn limits(t: &mut Tally, tag: usize, width: usize, sample: u64) {
+    let top = if width == 8 { u64::MAX } else { (1u64 << ((8 * width) as u32)) - 1 };
+    let values: [u64; 6] = [0, 1, top / 2, top / 2 + 1, top, sample];
+    for i in 0usize..6 {
+        let raw = little(values[i]);
+        let mut body = [0u8; 24];
+        let n = present(&mut body, tag, &raw[0..width]);
+        let want = nonzero(values[i]);
+        option(&mut t, tag, width, &body[0..n], 0, n, want);
+        let mut data = [0u8; 32];
+        let end = surround(&mut data, &body[0..n]);
+        option(&mut t, tag, width, &data[0..end + 1], 2, end, want);
+        option(&mut t, tag, width, &data[0..end + 1], 2, end + 1, None);
+        for stop in 2usize..end { option(&mut t, tag, width, &data[0..end + 1], 2, stop, None); }
+    }
+}
+
+fn random_options(t: &mut Tally, tag: usize, width: usize) {
+    let mut state = [0u32; 624];
+    let mut cursor = [0usize; 1];
+    seed(&mut state, (230636 + 10 * tag + width) as u32);
+    let mut body = [0u8; 24];
+    for i in 0usize..1024 {
+        let mut raw = [0u8; 9];
+        random_bits::draw(&mut state, &mut cursor, 8 * width, &mut raw[0..width]);
+        let n = present(&mut body, tag, &raw[0..width]);
+        field(&mut t, tag, width, &body[0..n], nonzero(number(&raw)));
+        let longer = present(&mut body, tag, &raw[0..width + 1]);
+        field(&mut t, tag, width, &body[0..longer], None);
+    }
+}
+
+fn options(tag: usize) -> Tally {
+    let mut t = tally();
+    let count = [1u8, 2, 3, 4, 5, 6, 7, 8];
+    for i in 0usize..11 {
+        let width = if i < 10 { i } else { usize::MAX };
+        short(&mut t, tag, width);
+        if width == 2 || width == 4 || width == 8 {
+            let mut good = [0u8; 24];
+            let n = present(&mut good, tag, &count[0..width]);
+            bytes(&mut t, tag, width, &good[0..n]);
+            if tag != 0 { lengths(&mut t, tag, width, &count[0..width]); }
+            limits(&mut t, tag, width, number(&count[0..width]));
+            random_options(&mut t, tag, width);
+        }
+    }
+    t
+}
+
+fn main() -> u8 uses io {
+    let mut changed = tally();
+    substitutions(&mut changed);
+    let mut random = tally();
+    random_signatures(&mut random);
+    let fixed = options(0);
+    let compact = options(1);
+    let dense = options(2);
+    let a = probe::report(&changed.present, b"Changed signature bytes");
+    let b = probe::report(&changed.refused, b"Changed signature frames");
+    let c = probe::report(&random.present, b"Random signatures");
+    let d = probe::report(&random.refused, b"Random frames");
+    let e = probe::report(&fixed.present, b"Fixed nonces");
+    let f = probe::report(&fixed.absent, b"Absent fixed nonces");
+    let g = probe::report(&fixed.refused, b"Refused fixed nonces");
+    let h = probe::report(&compact.present, b"Compact nonces");
+    let i = probe::report(&compact.absent, b"Absent compact nonces");
+    let j = probe::report(&compact.refused, b"Refused compact nonces");
+    let k = probe::report(&dense.present, b"Dense nonces");
+    let l = probe::report(&dense.absent, b"Absent dense nonces");
+    let m = probe::report(&dense.refused, b"Refused dense nonces");
+    if a && b && c && d && e && f && g && h && i && j && k && l && m { 0 } else { 1 }
+}

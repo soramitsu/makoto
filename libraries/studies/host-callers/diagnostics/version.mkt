@@ -1,0 +1,263 @@
+// Compare the reader and writer of UnsupportedVersion diagnostics with the
+// implementations they replaced and with a header built here from the inside
+// out. The reference reader tries every header size for the supplied length.
+// packages: iroha_version norito
+// public: version_diagnostic::raw_size
+// append: version_diagnostic version_prior
+mod probe;
+use payload::Span;
+use probe::Calls;
+use std::bytes::equal;
+use std::bytes::repeat;
+use version_wire::Unsupported;
+
+// The number of bytes of a length with seven bits per byte.
+fn digits(value: usize) -> usize {
+    let mut left: usize = value;
+    let mut n: usize = 1;
+    while left >= 128
+        decreases left
+    {
+        left = left / 128;
+        n += 1;
+    }
+    n
+}
+
+fn put_length(out: &mut [u8; 40], at: usize, value: usize) -> usize {
+    let mut left: usize = value;
+    let mut i: usize = at;
+    while left >= 128
+        decreases left
+    {
+        out[i] = (128 + left % 128) as u8;
+        left = left / 128;
+        i += 1;
+    }
+    out[i] = left as u8;
+    i + 1
+}
+
+// A framed version octet, then a framed variant of one with counted bytes.
+// Return the size of everything before those bytes.
+fn header(out: &mut [u8; 40], size: usize, version: u8) -> usize {
+    for i in 0usize..40 { out[i] = 0; }
+    out[0] = 1;
+    out[1] = version;
+    let at = put_length(&mut out, 2, 4 + digits(size + 8) + 8 + size);
+    out[at] = 1;
+    let count = put_length(&mut out, at + 4, size + 8);
+    for i in 0usize..8 { out[count + i] = ((size >> ((8 * i) as u32)) % 256) as u8; }
+    count + 8
+}
+
+// Where the original bytes start in a canonical diagnostic of this extent.
+fn raw_start(data: &[u8], start: usize, end: usize) -> Option<usize> {
+    if start > end || end > data.len() || end - start < 16 { return None; }
+    let limit = if end - start < 34 { end - start } else { 34usize };
+    let mut out = [0u8; 40];
+    for width in 16usize..limit + 1 {
+        let size = header(&mut out, end - start - width, data[start + 1]);
+        if size == width && equal(&data[start..start + width], &out[0..width]) { return Some(start + width); }
+    }
+    None
+}
+
+fn read(calls: &mut Calls, data: &[u8], start: usize, end: usize) {
+    let input = Span { start: start, end: end };
+    let now = version_diagnostic::read_unsupported(&data, input);
+    let before = version_diagnostic::prior_read(&data, input);
+    let mut same = false;
+    match raw_start(&data, start, end) {
+        Some(at) => {
+            let want = Some(Unsupported { version: data[start + 1], raw: Span { start: at, end: end } });
+            same = now == want && before == want;
+        }
+        None => { same = now == None && before == None; }
+    }
+    probe::record(&mut calls, same);
+}
+
+fn filled(byte: u8, size: usize) -> Vec<u8> uses alloc {
+    let start = repeat(byte, size);
+    let bytes: Vec<u8> = match start {
+        Some(v) => v,
+        None => { return vec_new(); }
+    };
+    return bytes;
+}
+
+// Three bytes, the frame, a zero octet and one more byte.
+fn surround(out: &mut [u8], frame: &[u8]) {
+    for i in 0usize..3 { out[i] = 0x8a; }
+    for i in 0usize..frame.len() { out[3 + i] = frame[i]; }
+    out[3 + frame.len()] = 0;
+    out[4 + frame.len()] = 0x5a;
+}
+
+// A frame between other bytes, a longer one and every prefix. Long frames
+// are cut inside the header only.
+fn reads(calls: &mut Calls, size: usize) uses alloc {
+    let mut head = [0u8; 40];
+    let front = header(&mut head, size, (size % 256) as u8);
+    let whole = front + size;
+    let mut frame = filled(0, whole);
+    let mut data = filled(0, whole + 5);
+    if frame.len() != whole || data.len() != whole + 5 { probe::record(&mut calls, false); return; }
+    for i in 0usize..front { frame[i] = head[i]; }
+    for i in 0usize..size { frame[front + i] = (i % 256) as u8; }
+    read(&mut calls, &frame, 0, whole);
+    surround(&mut data, &frame);
+    read(&mut calls, &data, 3, 3 + whole);
+    read(&mut calls, &data, 3, 4 + whole);
+    let stops = if size < 131 { whole } else { front + 1 };
+    for stop in 0usize..stops { read(&mut calls, &frame, 0, stop); }
+    if size == 0 || size == 3 || size == 114 || size == 115 || size == 120 {
+        for at in 0usize..front {
+            for value in 0usize..256 {
+                if value as u8 != frame[at] {
+                    data[3 + at] = value as u8;
+                    read(&mut calls, &data, 3, 3 + whole);
+                }
+            }
+            data[3 + at] = frame[at];
+        }
+    }
+}
+
+// Lengths that are not minimal, the inner one also in a frame whose outer
+// length allows for it, and spans that leave the frame or wrap around.
+fn irregular(calls: &mut Calls) {
+    let mut good = [0u8; 40];
+    let size = header(&mut good, 0, 255);
+    let places = [0usize, 2, 7];
+    for k in 0usize..3 {
+        let at = places[k];
+        let mut wire = [0u8; 64];
+        let mut data = [0u8; 64];
+        for i in 0usize..size { wire[if i > at { i + 1 } else { i }] = good[i]; }
+        wire[at] = 128 + good[at];
+        if at == 7 { wire[2] = good[2] + 1; }
+        surround(&mut data, &wire[0..size + 1]);
+        read(&mut calls, &data, 3, 4 + size);
+    }
+    let top: usize = usize::MAX;
+    let starts = [1usize, 0, top, top, 0];
+    let ends = [0usize, 17, 0, top, top];
+    for i in 0usize..5 { read(&mut calls, &good[0..size], starts[i], ends[i]); }
+}
+
+// One writer must store the whole diagnostic and change nothing else, or
+// refuse and change nothing at all.
+fn stored(prior: bool, data: &[u8], start: usize, end: usize, version: u8, at: usize, capacity: usize) -> bool uses alloc {
+    let mut out = filled(0xaa, capacity);
+    if out.len() != capacity { return false; }
+    let error = Unsupported { version: version, raw: Span { start: start, end: end } };
+    let mut found: Option<usize> = None;
+    if prior {
+        found = version_diagnostic::prior_write(&mut out, at, &data, error);
+    } else {
+        found = version_diagnostic::write_unsupported(&mut out, at, &data, error);
+    }
+    let mut head = [0u8; 40];
+    let mut front: usize = 0;
+    let mut whole: usize = 0;
+    if start <= end && end <= data.len() {
+        front = header(&mut head, end - start, version);
+        whole = front + end - start;
+        if at > capacity || whole > capacity - at { whole = 0; }
+    }
+    if whole == 0 {
+        if found != None { return false; }
+    } else if found != Some(at + whole) {
+        return false;
+    }
+    for i in 0usize..capacity {
+        let mut want: u8 = 0xaa;
+        if whole > 0 && i >= at && i - at < whole {
+            want = if i - at < front { head[i - at] } else { data[start + i - at - front] };
+        }
+        if out[i] != want { return false; }
+    }
+    true
+}
+
+fn write(calls: &mut Calls, data: &[u8], start: usize, end: usize, version: u8, at: usize, capacity: usize) uses alloc {
+    let now = stored(false, &data, start, end, version, at, capacity);
+    let before = stored(true, &data, start, end, version, at, capacity);
+    probe::record(&mut calls, now && before);
+}
+
+fn writes(calls: &mut Calls, size: usize) uses alloc {
+    let mut head = [0u8; 40];
+    let whole = header(&mut head, size, 0) + size;
+    let mut data = filled(0, size + 2);
+    if data.len() != size + 2 { probe::record(&mut calls, false); return; }
+    data[0] = 0x42;
+    for i in 0usize..size { data[1 + i] = (i % 256) as u8; }
+    data[size + 1] = 0x70;
+    write(&mut calls, &data[1..size + 1], 0, size, 0, 0, whole);
+    let rooms = [0usize, 3, whole + 2, whole + 3, whole + 8];
+    for i in 0usize..5 { write(&mut calls, &data, 1, size + 1, (size % 256) as u8, 3, rooms[i]); }
+    if size == 0 || size == 114 || size == 115 {
+        for version in 0usize..256 { write(&mut calls, &data[1..size + 1], 0, size, version as u8, 1, whole + 2); }
+        for room in 0usize..whole { write(&mut calls, &data[1..size + 1], 0, size, 255, 0, room); }
+    }
+}
+
+fn impossible(calls: &mut Calls) uses alloc {
+    let top: usize = usize::MAX;
+    let starts = [2usize, 1, top, 0, 0];
+    let ends = [1usize, 5, 0, top, 0];
+    let places = [0usize, 0, 1, 0, top];
+    for i in 0usize..5 { write(&mut calls, b"data", starts[i], ends[i], 5, places[i], 64); }
+}
+
+// Written out by hand where one of the two lengths grows by a byte, and three
+// frames with an overlong length, which the reference reader must refuse.
+fn published() -> bool {
+    let sizes = [0usize, 114, 115, 119, 120, 16369, 16370];
+    let fronts = [16usize, 16, 17, 17, 18, 18, 19];
+    let mut same = true;
+    for i in 0usize..7 {
+        let mut head = [0u8; 40];
+        same = same && header(&mut head, sizes[i], 254) == fronts[i];
+        let mut known = false;
+        if i == 0 { known = equal(&head[0..8], b"\x01\xfe\x0d\x01\0\0\0\x08"); }
+        if i == 1 { known = equal(&head[0..8], b"\x01\xfe\x7f\x01\0\0\0\x7a"); }
+        if i == 2 { known = equal(&head[0..9], b"\x01\xfe\x80\x01\x01\0\0\0\x7b"); }
+        if i == 3 { known = equal(&head[0..9], b"\x01\xfe\x84\x01\x01\0\0\0\x7f"); }
+        if i == 4 { known = equal(&head[0..10], b"\x01\xfe\x86\x01\x01\0\0\0\x80\x01"); }
+        if i == 5 { known = equal(&head[0..10], b"\x01\xfe\xff\x7f\x01\0\0\0\xf9\x7f"); }
+        if i == 6 { known = equal(&head[0..11], b"\x01\xfe\x80\x80\x01\x01\0\0\0\xfa\x7f"); }
+        let count = fronts[i] - 8;
+        same = same && known && head[count] as usize == sizes[i] % 256 && head[count + 1] as usize == sizes[i] / 256;
+        for j in count + 2..count + 8 { same = same && head[j] == 0; }
+    }
+    let inner = raw_start(b"\x01\xfe\x0e\x01\0\0\0\x88\0\0\0\0\0\0\0\0\0", 0, 17);
+    let outer = raw_start(b"\x01\xfe\x8d\0\x01\0\0\0\x08\0\0\0\0\0\0\0\0", 0, 17);
+    let first = raw_start(b"\x81\0\xfe\x0d\x01\0\0\0\x08\0\0\0\0\0\0\0\0", 0, 17);
+    same && inner == None && outer == None && first == None
+}
+
+fn size_of(i: usize) -> usize {
+    if i < 131 { i } else if i < 134 { i + 124 } else { i + 16232 }
+}
+
+fn main() -> u8 uses io, alloc {
+    if !published() {
+        eprint_bytes(b"The reference header is wrong\n");
+        return 1;
+    }
+    let mut readers = probe::calls();
+    let mut writers = probe::calls();
+    for i in 0usize..148 {
+        reads(&mut readers, size_of(i));
+        writes(&mut writers, size_of(i));
+    }
+    irregular(&mut readers);
+    impossible(&mut writers);
+    let a = probe::report(&readers, b"version_diagnostic::read_unsupported");
+    let b = probe::report(&writers, b"version_diagnostic::write_unsupported");
+    if a && b { 0 } else { 1 }
+}
