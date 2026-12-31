@@ -59,7 +59,8 @@ a32_arithmetic() {
 
 # a32_shifts OUTPUT SAIL C
 a32_shifts() {
-    [ "$(proof_value "$2" /Bit)" = 'function Bit(b) = b[0]' ] || proof_die 'wrong source bit selector'
+    selector=$(proof_value "$2" /Bit) || exit 1
+    [ "$selector" = 'function Bit(b) = b[0]' ] || refuse 'wrong source bit selector'
     proof_json "$bindings" /shifts >"$1.names"
     jq -c '.+["Bit","__id"]' "$1.names" >"$1.compiled"
     paired_helpers "$1" shifts "$2" "$3" "$1.names" "$1.compiled"
@@ -69,7 +70,7 @@ a32_shifts() {
 # a32_project OUTPUT KEY SIGNATURE SAIL C projects one instruction.
 a32_project() {
     set -- "$1" "$2" "$3" "$4" "$5" "$1.part"
-    { printf 'function __body() = {'; cat "$4"; printf '}'; } >"$6.text"
+    { printf 'function __body() = {' && cat "$4" && printf '}'; } >"$6.text" || exit 1
     helper_tree "$6.sail" __body "$6.text" false :flat-s
     proof_call "$6.prepared" a32_reader prepare "$5"
     printf '%s' "$2" >"$6.key"
@@ -155,7 +156,8 @@ a32_controls() {
     proof_call "$stage/changes" json_packets lines "$stage/changed"
     while read -r row; do
         printf '%s\n' "$row" >"$stage/change"
-        if (a32_control) >/dev/null 2>&1; then proof_die "accepted $(proof_value "$stage/change" /1)"; fi
+        control a32_control
+        [ "$accepted" = false ] || proof_die "accepted $(proof_value "$stage/change" /1)"
         rm -f "$stage"/control.*
     done <"$stage/changes"
     { cat "$stage/lib/sail.c"; printf ' '; } >"$stage/changed.c"
@@ -166,13 +168,15 @@ a32_controls() {
 a32_control() {
     side=$(proof_json "$stage/change" /2)
     proof_call "$stage/control.edit" json_packets text "$stage/change" /4
-    if [ "$(proof_json "$stage/change" /3)" = null ]; then
-        example=$stage/examples/$(printf %03d "$(proof_json "$stage/change" /0)")
+    name=$(proof_json "$stage/change" /3)
+    if [ "$name" = null ]; then
+        index=$(proof_json "$stage/change" /0)
+        example=$stage/examples/$(printf %03d "$index")
+        key=$(cat "$example.key")
         cp "$example.sail" "$stage/control.0"
         cp "$example.c" "$stage/control.1"
         cp "$stage/control.edit" "$stage/control.$side"
-        a32_project "$stage/control.reply" "$(cat "$example.key")" "$example.signature" \
-            "$stage/control.0" "$stage/control.1"
+        a32_project "$stage/control.reply" "$key" "$example.signature" "$stage/control.0" "$stage/control.1"
         return
     fi
     name=$(proof_value "$stage/change" /3)
@@ -394,10 +398,9 @@ scalar_edits() {
         else mode=scalar-helpers table=$stage/scalar.sail key=$name; fi
         json "$stage/part" "{\"$key\":\$1/2}" "$stage/edit"
         proof_call "$stage/table" json_packets merge "$table" "$stage/part"
-        if (scalar_compare "$stage/trial" "$stage/table" "$compiled" "$mode") 2>"$stage/refusal"; then
-            proof_die "accepted changed $name"
-        fi
-        same "$(cat "$stage/refusal")" "$(proof_value "$stage/edit" /3)" || proof_die "wrong scalar refusal $name"
+        control scalar_compare "$stage/trial" "$stage/table" "$compiled" "$mode"
+        [ "$accepted" = false ] || proof_die "accepted changed $name"
+        same "$(cat "$work/refusal")" "$(proof_value "$stage/edit" /3)" || proof_die "wrong scalar refusal $name"
         rm -f "$stage"/trial.*
         edits=$((edits+1))
     done <"$stage/edit.rows"

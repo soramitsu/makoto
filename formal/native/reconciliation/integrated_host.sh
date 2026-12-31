@@ -44,7 +44,13 @@ take() {
 }
 
 # span FILE FROM TO prints a byte range. head -c refuses a zero count.
-span() { [ "$2" = "$3" ] || tail -c "+$(($2+1))" "$1" | head -c "$(($3-$2))"; }
+# tail may be interrupted when head has read enough. Another end is a failure.
+span() {
+    [ "$2" != "$3" ] || return 0
+    rm -f "$work/tmp/cut" || return 1
+    { tail -c "+$(($2+1))" "$1" || [ $? -gt 128 ] || : >"$work/tmp/cut"; } | head -c "$(($3-$2))" || return 1
+    [ ! -e "$work/tmp/cut" ]
+}
 
 joint_profile() {
     if [ "$1" = policy ]; then echo "$here/constraint_guards/profile.json"

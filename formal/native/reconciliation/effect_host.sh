@@ -86,10 +86,21 @@ effect_trees() {
     proof_reader helper_syntax
     (cd "$trees" && find . -name '[0-9]*' | sort | xargs -n 32 -P 4 sh -c '
         for name do
-            "$0" mode "$name" >"$name.tree" 2>"$name.log" || { cat "$name.log" >&2; exit 255; }
+            { : >"$name.tree" && : >"$name.log"; } || exit 255
+            code=0
+            "$0" mode "$name" >"$name.tree" 2>"$name.log" || code=$?
+            if [ "$code" != 0 ] || [ ! -s "$name.tree" ]; then
+                [ "$code" -gt 1 ] || : >refused
+                if [ -s "$name.log" ]; then cat "$name.log" >&2; else echo "invalid Core inputs" >&2; fi
+                exit 255
+            fi
             echo >>"$name.tree"
         done' "$reader") 2>"$work/reason" ||
-        { grep -v '^xargs: ' "$work/reason" >&2; exit 1; }
+        {
+            grep -v '^xargs: ' "$work/reason" >&2
+            [ ! -e "$trees/refused" ] || exit "${refusal_status:-1}"
+            exit 1
+        }
     find "$trees" -name '*.tree' | sort | xargs cat >"$3"
     rm -rf "$trees"
 }
@@ -165,11 +176,73 @@ effect_programs() {
     rm "$1/rows" "$1/module"
 }
 
+# A control gives a check a changed input and expects a refusal. Only the
+# check can refuse: a reader that ends with status 1 or without a result, or
+# `refuse`. A failed copy, a missing or crashed reader and a time limit are
+# errors of the run and stop the driver.
+
+# refuse REASON ends a check that may run inside a control.
+refuse() {
+    printf '%s\n' "$1" >&2
+    exit "${refusal_status:-1}"
+}
+
+# control COMMAND... runs a check on a changed input and sets `accepted`.
+# $work/refusal has the reason of the refusal. No tool that the checks use
+# ends with status 44.
+control() {
+    : >"$work/refusal" || exit 1
+    set +e
+    (set -e; refusal_status=44; proof_call() { control_call "$@"; }; "$@") >/dev/null 2>"$work/refusal"
+    control_status=$?
+    set -e
+    case $control_status in
+        0) accepted=true ;;
+        44) accepted=false ;;
+        *)
+            cat "$work/refusal" >&2
+            proof_die 'a control did not finish'
+            ;;
+    esac
+}
+
+# control_call replaces proof_call inside a control. The packets of a check
+# are never wrong, so a refusal of their readers is an error too.
+control_call() {
+    control_reply=$1
+    control_reader=$2
+    shift 2
+    for control_file do
+        case $control_file in
+            "$work"/*) [ -r "${control_file%%#*}" ] || proof_die "missing ${control_file##*/}" ;;
+        esac
+    done
+    proof_reader "$control_reader"
+    { : >"$control_reply" && : >"$work/reason"; } || exit 1
+    control_code=0
+    "$reader" "$@" >"$control_reply" 2>"$work/reason" || control_code=$?
+    if [ "$control_code" = 0 ] && [ -s "$control_reply" ]; then return 0; fi
+    cat "$work/reason" >&2 || exit 1
+    case $control_reader:$control_code in
+        json_packets:*) exit 1 ;;
+        *:0 | *:1) [ -s "$work/reason" ] || echo 'invalid Core inputs' >&2 ;;
+        *) proof_die "$control_reader ended with status $control_code" ;;
+    esac
+    exit "${refusal_status:-1}"
+}
+
 # refuses PACKAGE ARGUMENT... succeeds when a reader rejects its input.
 refuses() {
-    proof_reader "$1"
-    shift
-    ! "$reader" "$@" >"$work/refused" 2>/dev/null || [ ! -s "$work/refused" ]
+    control proof_call "$work/refused" "$@"
+    [ "$accepted" = false ]
+}
+
+# unchanged FIRST SECOND compares two files. Only a difference is false.
+unchanged() {
+    unchanged_status=0
+    cmp -s "$1" "$2" || unchanged_status=$?
+    [ "$unchanged_status" -le 1 ] || proof_die 'comparison failed'
+    return "$unchanged_status"
 }
 
 # split_reply HEADER BODY FIRST SECOND: the first number of HEADER is the
@@ -298,13 +371,15 @@ helper_tree() {
         jq -c '.[0] as $type|.[1]|if $type!="void" then [map(.[1]),null]
             elif (.[0][0]//"")|endswith("*") then [(.[1:]|map(.[1])),.[0][1]]
             else null end' "$1.reply" >"$1.pointer"
-        [ "$(cat "$1.pointer")" != null ] || proof_die 'missing result pointer'
+        helper_pointer=$(cat "$1.pointer") || exit 1
+        [ "$helper_pointer" != null ] || refuse 'missing result pointer'
         json "$1" "[\"$2\",\$1/0,\$2/2,\$1/1]" "$1.pointer" "$1.reply"
         rm "$1.pointer"
     else
         printf '%s' "${5:-:helper-s}" >"$1.key"
         proof_call "$1.reply" helper_syntax "$1.key" "$3"
-        [ "$(proof_value "$1.reply" /0)" = "$2" ] || proof_die "wrong source $2"
+        helper_name_read=$(proof_value "$1.reply" /0) || exit 1
+        [ "$helper_name_read" = "$2" ] || refuse "wrong source $2"
         json "$1" '[$1/0,$1/1,$1/2,null]' "$1.reply"
     fi
     rm "$1.key" "$1.reply"

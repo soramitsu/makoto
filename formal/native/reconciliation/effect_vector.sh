@@ -378,7 +378,9 @@ stage_changes() {
 
 # flip FILE OFFSET prints FILE with the lowest bit of one byte changed.
 flip() {
-    byte=$(span "$1" "$2" "$(($2+1))" | od -An -tu1)
+    span "$1" "$2" "$(($2+1))" >"$stage/byte" || exit 1
+    byte=$(od -An -tu1 "$stage/byte") || exit 1
+    [ -n "$byte" ] || proof_die 'missing trial byte'
     span "$1" 0 "$2"
     # The format is the octal escape of the changed byte.
     # shellcheck disable=SC2059
@@ -449,6 +451,12 @@ search_trace() {
     proof_json "$stage/$1.terms" /1 >"$3"
 }
 
+# The checks of one changed body.
+search_control() {
+    search_trace "$1" "$stage/changed" "$stage/after"
+    proof_call "$stage/again" effect_programs search-bind "$search" "$stage/after" "$here/EffectSearch.lean"
+}
+
 search_program() {
     proof_call "$stage/body.sail" json_packets text "$stage/sail.json" "/$target"
     proof_call "$stage/body.c" json_packets text "$stage/c.json" "/$target"
@@ -463,11 +471,8 @@ search_program() {
     while [ "$i" -lt "$changes" ]; do
         if [ "$(proof_json "$search" "/mutations/$i/0")" = true ]; then language=c; else language=sail; fi
         proof_call "$stage/changed" json_packets text "$stage/edits" "/$i"
-        if (search_trace "$language" "$stage/changed" "$stage/after" &&
-            proof_call "$stage/again" effect_programs search-bind "$search" "$stage/after" "$here/EffectSearch.lean") \
-            2>/dev/null; then
-            proof_die "accepted edit $(proof_value "$search" "/mutations/$i/1")"
-        fi
+        control search_control "$language"
+        [ "$accepted" = false ] || proof_die "accepted edit $(proof_value "$search" "/mutations/$i/1")"
         i=$((i+1))
     done
 }

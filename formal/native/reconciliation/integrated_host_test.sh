@@ -146,6 +146,10 @@ feed numbers trial 5 sh -c 'exit "$1"' sh 26 || code=$?
 [ "$code" = 26 ]
 refused() { if "$@" 2>/dev/null; then echo "accepted $*" >&2; exit 1; fi; }
 refused feed missing trial 5 cat
+# A byte range stops when its file cannot be read. It ends tail early.
+[ "$(span numbers 2 9 | od -An -c | tr -d ' ')" = '1\n2\n3\n4' ]
+refused span missing 0 5
+span missing 3 3
 # An empty digest is a lookup that failed. It must not skip the check.
 echo text >source
 take source copy 100
@@ -161,6 +165,91 @@ PROOF_READERS=$tmp/archive "$shell" "$tmp/feed.sh" "$here" "$tmp" || {
     echo 'integrated_host_test.sh: a lost failure or a wrong trial input or status' >&2
     exit 1
 }
+
+# A control counts a refusal only if the check itself refused. An error of
+# the run must stop the driver, whatever the changed input is.
+mkdir "$tmp/controls"
+cat >"$tmp/controls/helper_syntax" <<'READER'
+#!/bin/sh
+for request do :; done
+[ "$1" != mode ] || request=$(cat "$2")
+case $request in
+accept) echo tree ;;
+empty) ;;
+refuse) echo 'wrong tree' >&2; exit 1 ;;
+silent) exit 1 ;;
+usage) echo 'usage' >&2; exit 2 ;;
+crash) kill -SEGV $$ ;;
+loop) ulimit -t 1; while :; do :; done ;;
+esac
+READER
+cat >"$tmp/controls/json_packets" <<'READER'
+#!/bin/sh
+# texts FILE DIRECTORY writes the text of a body.
+[ "$1" = texts ] || exit 1
+cp "$2" "$3/00000" && echo keys
+READER
+cat >"$tmp/controls/proof_archive" <<'READER'
+#!/bin/sh
+echo Bit
+READER
+chmod +x "$tmp/controls"/*
+cat >"$tmp/controls.sh" <<'TRIAL'
+set -eu
+[ -z "${BASH_VERSION:-}" ] || set -o posix
+here=$1
+. "$here/effect_host.sh"
+unset KAMOTSU MAKOTO_DRIVER
+export KAMOTSU=/nonexistent
+copied() {
+    cp "$work/absent" "$work/copy"
+    proof_call "$work/reply" helper_syntax "$1"
+}
+packet() { proof_call "$work/reply" json_packets lines; }
+absent_tool() {
+    mktree "$work/copy" 2>&1
+    proof_call "$work/reply" helper_syntax "$1"
+}
+body() { effect_trees sail "$work/body" "$work/lines"; }
+wrong_name() { helper_tree "$work/tree" Zero "$work/body" false; }
+printf '%s' "$3" >"$work/body"
+case $2 in
+refuses) if refuses helper_syntax "$3"; then accepted=false; else accepted=true; fi ;;
+missing) if refuses absent_reader "$3"; then accepted=false; else accepted=true; fi ;;
+unread) if refuses helper_syntax "$work/absent" "$3"; then accepted=false; else accepted=true; fi ;;
+unwritten)
+    mkdir "$work/refused"
+    if refuses helper_syntax "$3"; then accepted=false; else accepted=true; fi
+    ;;
+*) control "$2" "$3" ;;
+esac
+echo "accepted=$accepted"
+finished=yes
+TRIAL
+# judged VERDICT COMMAND BEHAVIOR. An empty verdict is a stopped driver.
+judged() {
+    code=0
+    PROOF_READERS=$tmp/controls "$shell" "$tmp/controls.sh" "$here" "$2" "$3" >"$tmp/out" 2>"$tmp/err" || code=$?
+    verdict=$(sed -n 's/^accepted=//p' "$tmp/out")
+    if [ "$verdict" != "$1" ] || { [ -z "$1" ] && [ "$code" != 1 ]; } || { [ -n "$1" ] && [ "$code" != 0 ]; }; then
+        echo "control $2 $3: expected '$1', received '$verdict' and exit $code" >&2
+        cat "$tmp/err" >&2
+        exit 1
+    fi
+    judgments=$((judgments+1))
+}
+judgments=0
+for command in refuses body; do
+    judged true "$command" accept
+    judged false "$command" refuse
+    judged false "$command" silent
+    judged false "$command" empty
+    for behavior in usage crash loop; do judged '' "$command" "$behavior"; done
+done
+judged false wrong_name accept
+for behavior in accept refuse; do
+    for command in missing unread unwritten copied packet absent_tool; do judged '' "$command" "$behavior"; done
+done
 
 # The policy profile must have its pinned digest, name the joint build as
 # its parent and repeat the released runtime files. The stand-in passes
@@ -218,4 +307,4 @@ parent 1 '' joint_build/profile.json '.policy|="0"+.[1:]'
     "$(openssl dgst -sha256 -r "$here/constraint_guards/profile.json" | cut -d ' ' -f 1)" ]
 
 finished=yes
-echo "Checked $runs commands in $modes modes with $shell."
+echo "Checked $runs commands in $modes modes and $judgments controls with $shell."

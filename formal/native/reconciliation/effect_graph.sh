@@ -121,9 +121,12 @@ value_controls() {
         proof_call "$control.keys" json_packets keys "$control.texts"
         effect_named "$control.keys" "$control.lines" "$control.tree"
         proof_json "$stage/pairs" "/$key/$side" >"$control.before"
-        if (effect_terms "$language" "$stage" "$control.keys" "$control.tree" "$control.terms") 2>/dev/null &&
-            proof_json "$control.terms" /1 >"$control.after" && cmp -s "$control.before" "$control.after"; then
-            proof_die "undetected $(proof_value "$control.edit" /2)"
+        control effect_terms "$language" "$stage" "$control.keys" "$control.tree" "$control.terms"
+        if [ "$accepted" = true ]; then
+            proof_json "$control.terms" /1 >"$control.after"
+            if unchanged "$control.before" "$control.after"; then
+                proof_die "undetected $(proof_value "$control.edit" /2)"
+            fi
         fi
         rm -f "$control.terms"
         json "$stage/control/$i" '[$1/0,$1/2,$1/3]' "$control.edit"
