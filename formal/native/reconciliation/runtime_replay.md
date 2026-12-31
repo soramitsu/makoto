@@ -26,6 +26,9 @@ the record, an error status of the program or a refused link. A signal, the
 time limit, a failed copy and a missing tool stop the driver.
 A reader that ends with status 0 and prints nothing also stops the
 driver, as in [answer_host.sh](answer_host.sh).
+In `integrated/retail` the wrong body may not end by itself. After a signal
+or a limit, its cut streams count only if they contain a byte that differs
+from the recorded stream at the same place.
 [The test](runtime_controls_test.sh) covers these cases.
 
 Every comparison covers the complete raw output. `memory`, `storage`,
@@ -244,10 +247,9 @@ sh "$d/runtime_replay_packet.sh" --evidence "$e" \
 ```
 
 A fresh run repeats the recorded executions first. `integrated/retail` alone
-takes over an hour. Use Lean 4.30.0 with `leanchecker`. The programs of
-five sets under `integrated` and of both `vector` sets still come from Python
-drivers, which `runtime_replay.sh` starts with `PYTHON` through
-[runtime_replay.py](runtime_replay.py). These sets also need `timeout` on `PATH`.
+takes over an hour. Use Lean 4.30.0 with `leanchecker`. The sets under
+`integrated` and both `vector` sets are in [runtime_joint.sh](runtime_joint.sh).
+They use the functions of the drivers that made the records.
 
 ```sh
 sh "$d/runtime_replay.sh" --evidence "$e" --gmp /opt/homebrew/opt/gmp \

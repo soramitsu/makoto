@@ -61,5 +61,19 @@ runtime_replay||the following arguments are required: --evidence, --gmp, --out, 
 runtime_replay_packet||the following arguments are required: --evidence
 runtime_replay_packet|--evidence DIR --archive|argument --archive: expected one argument
 REFUSALS
+# --temp holds the temporary files, also where mktemp ignores TMPDIR.
+for shell in $shells; do
+    for option in "--temp $tmp/absent" "--temp=$tmp/absent"; do
+        code=0
+        # The option is two words or one.
+        # shellcheck disable=SC2086
+        "$shell" "$here/runtime_replay.sh" --evidence "$tmp" --gmp "$tmp" --out "$tmp" --set concrete/scalar $option \
+            >/dev/null 2>"$tmp/err" || code=$?
+        if [ "$code" != 1 ] || ! grep -Fq "$tmp/absent/" "$tmp/err"; then
+            echo "$shell runtime_replay ignores $option, status $code $(cat "$tmp/err")" >&2
+            exit 1
+        fi
+    done
+done
 echo "Refused $runs commands with $shells."
 finished=yes

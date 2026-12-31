@@ -107,6 +107,18 @@ printf 'a\t"\001\\\377\n' >text
 printf "it's" >text
 [ "$("$reader" bytes text 3)" = 'b"it'"'"'"' ]
 [ "$("$reader" bytes empty 120)" = "b''" ]
+# The files of a run. A missing one counts as empty, a folder is refused.
+mkdir run run/0
+printf abc >run/0/pc.bin
+printf '{"opening.bin":"","0/pc.bin":""}' >streams
+"$reader" streams streams run >found
+jq -e '.=={"0/pc.bin":"ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
+    "opening.bin":"e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"}' found >/dev/null
+mkdir run/opening.bin
+refuse 'unreadable stream opening.bin' streams streams run
+echo '{}' >streams
+refuse 'invalid run results' streams streams run
+refuse 'invalid run results' streams missing run
 refuse 'invalid run results' counts one
 refuse 'invalid run results' counts missing
 echo "Matched the rows and $n changed results."

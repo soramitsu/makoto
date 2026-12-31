@@ -15,13 +15,21 @@ usage() {
     echo 'usage: runtime_replay.sh --evidence DIR --gmp DIR --out DIR --set NAME [--set NAME]... [--temp DIR]'
     printf 'sets: %s\n' "$sets"
 }
-# The links are large. --temp holds all temporary files.
+# The links are large. --temp holds all temporary files. Without a template
+# mktemp of macOS ignores TMPDIR.
 previous=
+temporary=
 for word in "$@"; do
-    [ "$previous" != --temp ] || export TMPDIR="$word"
-    case $word in --temp=*) export TMPDIR="${word#*=}" ;; esac
+    [ "$previous" != --temp ] || temporary=$word
+    case $word in --temp=*) temporary=${word#*=} ;; esac
     previous=$word
 done
+if [ -n "$temporary" ]; then
+    export TMPDIR="$temporary"
+    mktemp() {
+        if [ "$*" = -d ]; then command mktemp -d "${temporary%/}/replay.XXXXXXXXXX"; else command mktemp "$@"; fi
+    }
+fi
 # shellcheck source=closure_host.sh
 . "$here/closure_host.sh"
 names=
@@ -41,6 +49,18 @@ while [ "$count" -gt 0 ]; do
     case " $(printf %s "$sets" | tr '\n' ' ') " in *" $name "*) ;; *) misuse "argument --set: invalid choice: '$name'" ;; esac
     names="$names $name"
 done
+# The Python script compared the plans of the joint sets for every set.
+replay_plans() {
+    (
+        # shellcheck source=memory_trials.sh
+        . "$here/memory_trials.sh"
+        # shellcheck source=float_traces.sh
+        . "$here/float_traces.sh"
+        memory_plans
+        float_plans
+    ) || exit 1
+}
+host_plans=replay_plans
 opt_evidence='' opt_gmp='' opt_out='' opt_temp='' opt_archive=''
 host_options 'evidence gmp out temp set' '' 'evidence gmp out set' "$@" ${names:+"--set=$names"}
 evidence=$(CDPATH='' cd -- "$opt_evidence" && pwd -P)
@@ -90,14 +110,16 @@ matched() {
 
 library() { for file in "$1"/lib/*; do pin=$(sha "$file"); echo "$pin ${file##*/}"; done; }
 
-# Both pinned builds, and the runtimes of the set.
+# laboratory SET: both pinned builds and the runtimes of the set. For a joint
+# set the combined build stays in $work/first.
 laboratory() {
     mkdir "$work/first" "$runtimes" "$kept"
     joint_stage combined "$opt_packet" "$opt_arm" "$work/first"
     joint_verify combined "$evidence/armv9-integrated-20261222" "$work/first"
     cp "$work/first/lib/sail.c" "$runtimes/original.c"
     library "$work/first" >"$work/library"
-    rm -r "${work:?}/first"
+    # The joint sets link this build too.
+    case $1 in integrated/*|*/vector) ;; *) rm -r "${work:?}/first" ;; esac
     proof_reader runtime_sources
     "$reader" apply "$runtime_plans/repair.json" repair "$runtimes/original.c" >"$runtimes/candidate.c" 2>/dev/null ||
         proof_die 'single bit primitive changed'
@@ -142,6 +164,15 @@ refused_link() {
     proof_die "$1 $(tail -c 500 "$work/tmp/link")"
 }
 
+# variant_link KIND DRIVER NAME links a driver with one build and the current
+# runtime and prints the path of the program.
+variant_link() {
+    linked_build=$work/first
+    [ "$1" = combined ] || linked_build=$stage
+    mkdir -p "$work/links" && mkdir "$work/links/$3" || return 1
+    joint_link "$1" "$opt_gmp" "$2" "$linked_build" "$work/links/$3"
+}
+
 # recorded FOLDER PIN NAME...: files of a pinned report, in $kept.
 recorded() {
     from=$1
@@ -175,6 +206,8 @@ attempt() {
     set +e
     (
         set -e
+        # The shared trials end a wrong result with this status.
+        refusal_status=99
         export RUNTIME_REPLAY_COUNTS="$work/page"
         "$2"
     ) 2>"$work/failure"
@@ -183,16 +216,22 @@ attempt() {
     runs counts "$work/page" >"$work/counts" || exit 1
 }
 
+room() {
+    head -c 1048576 /dev/zero >"$work/tmp/room" || proof_die "no space to test the $1 body"
+    rm "$work/tmp/room"
+}
+
+# wrong BODY RUN leaves its answer in $work/wrong.json. RUN may print.
 wrong() {
     attempt "$1" "$2"
     case $status in
-        0) echo '{"detected":false,"reason":""}' ;;
+        0) echo '{"detected":false,"reason":""}' >"$work/wrong.json" ;;
         99)
             # The programs write files of their own. On a full disk these
             # would differ as well.
-            head -c 1048576 /dev/zero >"$work/tmp/room" || proof_die "no space to test the $1 body"
-            rm "$work/tmp/room"
-            jq -nc --rawfile reason "$work/failure" '{detected:true,reason:($reason|sub("\n$";"")|.[:240])}' ;;
+            room "$1"
+            jq -nc --rawfile reason "$work/failure" '{detected:true,reason:($reason|sub("\n$";"")|.[:240])}' \
+                >"$work/wrong.json" ;;
         *) proof_die "the $1 body was not tested, status $status $(cat "$work/failure")" ;;
     esac
 }
@@ -208,14 +247,15 @@ variants() {
     cmp -s "$work/result" "$work/first.json" || proof_die 'counting changed the result'
     mv "$work/counts" "$work/counted.json"
     [ "$(jq .processes "$work/counted.json")" -gt 0 ] || proof_die 'counting build did not start'
-    wrong broken "$2" >"$work/broken.json"
+    wrong broken "$2"
+    mv "$work/wrong.json" "$work/broken.json"
     printf '{}\n' >"$work/inverted.json"
     # On zero words the first wrong body is right when the bit is zero.
     calls=$(jq -e .calls "$work/counted.json")
     detected=$(jq .detected "$work/broken.json")
     if [ "$calls" != 0 ] && [ "$detected" != true ]; then
-        wrong inverted "$2" >"$work/tmp/inverted"
-        jq -c '{inverted:.}' "$work/tmp/inverted" >"$work/inverted.json"
+        wrong inverted "$2"
+        jq -c '{inverted:.}' "$work/wrong.json" >"$work/inverted.json"
     fi
     jq -nacS --arg label "$1" --slurpfile result "$work/first.json" --slurpfile counts "$work/counted.json" \
         --slurpfile broken "$work/broken.json" --slurpfile inverted "$work/inverted.json" --slurpfile facts "$work/facts" \
@@ -228,8 +268,9 @@ facts() { filter=$1; shift; jq -nc "$@" "$filter" >"$work/facts"; }
 
 # One process, one input stream and one complete output stream. In this and
 # the following runs a plain assignment keeps the status of a refusal.
+whole_kind=policy
 whole() {
-    program=$(concrete_link "$opt_gmp" "$whole_driver" "$whole_name")
+    program=$(variant_link "$whole_kind" "$whole_driver" "$whole_name")
     launch "${program%/*}" "$program" "$whole_input"
     if [ "$code" != 0 ] || [ -s "$work/tmp/stderr" ]; then
         size=$(($(wc -c <"$work/tmp/stdout")))
@@ -453,15 +494,14 @@ if [ "$#" -gt 1 ]; then
 fi
 published=$(printf %s "$1" | tr / -).json
 [ ! -e "$opt_out/$published" ] || proof_die "existing result $published"
-laboratory
+laboratory "$1"
 case $1 in
     closure/execution|closure/atomic|closure/storage) closure_set "${1#*/}" ;;
     concrete/replay|concrete/supplement|concrete/scalar) concrete_set "${1#*/}" ;;
     *)
-        # These programs come from drivers that are still Python.
-        mkdir "$work/python"
-        "${PYTHON:-python3.12}" -OBS "$here/runtime_replay.py" --evidence "$evidence" --gmp "$opt_gmp" \
-            --sources "$runtimes" --temp "$work/python" --out "$work/set.json" --set "$1" || exit 1 ;;
+        # shellcheck source=runtime_joint.sh
+        . "$here/runtime_joint.sh"
+        joint_set "$1" ;;
 esac
 measured=$(sha "$work/set.json")
 cp "$work/set.json" "$opt_out/$published"

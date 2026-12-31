@@ -9,6 +9,7 @@ runs wrote. It runs no model.
 | `executions PLAN FOLDER` | the rows of the sealed report |
 | `files PLAN` | each set and the name of its result file |
 | `counts PAGE` | the eight counters of an instrumented run |
+| `streams PLAN FOLDER` | the digest of each file that a plan names, that of an empty file for a missing one |
 | `same LABEL RECORDED OBSERVED` | a refusal with the first different byte |
 | `bytes FILE LIMIT` | the start of a diagnostic as a printable text |
 
