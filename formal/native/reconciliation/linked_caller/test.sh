@@ -132,6 +132,23 @@ head -c 60000 caller >short
 refuse callers refused short
 echo 'linked caller: ok'
 
+# Without --isa the kind of the link has to be named, and no other option
+# fits the controls.
+misused() {
+    for shell in sh bash; do
+        command -v "$shell" >/dev/null || continue
+        code=0
+        env Z3="$z3" "$shell" "$here/../vector_caller.sh" "$@" >partial 2>why || code=$?
+        test "$code" = 2
+        test ! -s partial
+        grep -q '^usage: vector_caller.sh' why
+    done
+}
+misused --image caller
+misused --image caller --mutations
+misused --isa --image caller --engine engine --sail caller
+misused --controls --kind chain --engine engine
+
 # vector_caller.sh must not use another SLEIGH model or an engine without a record.
 mkdir engine
 printf 'another model' >engine/AARCH64.sla

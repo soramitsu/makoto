@@ -9,13 +9,13 @@
 set -eu
 [ -z "${BASH_VERSION:-}" ] || set -o posix
 usage() {
-    echo 'usage: vector_caller.sh --image FILE [--kind chain] [--mutations]'
-    echo '       vector_caller.sh --isa --image FILE --engine DIR --sail FILE --proof DIR [--cadical FILE]'
+    echo 'usage: vector_caller.sh --image FILE --kind chain [--mutations]'
+    echo '       vector_caller.sh --isa --image FILE [--kind chain] --engine DIR --sail FILE --proof DIR [--cadical FILE]'
     echo '       vector_caller.sh --controls --engine DIR'
 }
 invalid() { usage >&2; exit 2; }
 fail() { echo "$1" >&2; exit 1; }
-image='' kind=chain engine=${SLEIGH_ENGINE:-} sail='' proof='' cadical='' mutations=0 controls=0 isa=0
+image='' kind='' engine=${SLEIGH_ENGINE:-} sail='' proof='' cadical='' mutations=0 controls=0 isa=0
 while [ "$#" -gt 0 ]; do
     case $1 in
         --help|-h) usage; exit 0 ;;
@@ -41,9 +41,10 @@ while [ "$#" -gt 0 ]; do
     esac
 done
 case $controls$isa$mutations in
-    100) [ -z "$image$sail$proof$cadical" ] && [ -n "$engine" ] || invalid ;;
-    010) [ -n "$image" ] && [ -n "$engine" ] && [ -n "$sail" ] && [ -n "$proof" ] || invalid ;;
-    00?) [ -n "$image" ] && [ -z "$sail$proof$cadical" ] || invalid ;;
+    100) [ -z "$image$kind$sail$proof$cadical" ] && [ -n "$engine" ] || invalid ;;
+    010) [ -n "$image" ] && [ -n "$engine" ] && [ -n "$sail" ] && [ -n "$proof" ] || invalid
+        kind=${kind:-chain} ;;
+    00?) [ -n "$image" ] && [ -n "$kind" ] && [ -z "$sail$proof$cadical" ] || invalid ;;
     *) invalid ;;
 esac
 case $engine in ''|/*) ;; *) engine=$PWD/$engine ;; esac
