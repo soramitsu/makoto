@@ -65,22 +65,24 @@ fn narrow(order: &[usize], x: &[u64], y: &[u64], features: usize, input: usize, 
     }
     if low == high { return true; }
     let mut counts = [0usize; 256];
-    let mut sums = [0i128; 256];
+    // The seed supports fixed arrays of u128. Store the bits and do
+    // every addition and comparison on the signed values.
+    let mut sums = [0u128; 256];
     for i in 0usize..order.len() {
         let row = order[i];
         let k = (signed(x[row * features + input]) - low) as usize;
         counts[k] += 1;
-        sums[k] += signed(y[row]) as i128;
+        sums[k] = ((sums[k] as% i128) + (signed(y[row]) as i128)) as% u128;
     }
     let mut count = counts[0];
-    let mut sum = sums[0];
+    let mut sum = sums[0] as% i128;
     let mut a = low;
     for k in 1usize..((high - low) as usize) + 1 {
         if counts[k] == 0 { continue; }
         let b = low + (k as i64);
         consider(&mut best, input, a, b, count, sum, order.len(), all);
         count += counts[k];
-        sum += sums[k];
+        sum += sums[k] as% i128;
         a = b;
     }
     true
@@ -248,6 +250,28 @@ pub fn greedy(x: &[u64], y: &[u64], features: usize, out: &mut Models) uses allo
 fn separates(tree: &Cells, x: &[u64], y: &[u64]) -> bool {
     for i in 0usize..y.len() { if model::leaf(&tree.data[0..tree.size], 0, &x[i..i + 1]) != signed(y[i]) { return false; } }
     true
+}
+
+#[test]
+fn signed_sums_at_the_byte_boundary() uses alloc {
+    // At 32 rows a span of 255 uses buckets and 256 uses the sort.
+    // Both negative buckets belong on the same side of the best cut.
+    for delta in 0usize..2 {
+        let mut x = [0u64; 32];
+        let mut y = [0u64; 32];
+        for i in 0usize..32 {
+            x[i] = bits(-2);
+            y[i] = bits(-2147483648);
+            if i % 4 == 2 { x[i] = bits(-128); }
+            if i % 4 == 0 { x[i] = 127 + (delta as u64); y[i] = bits(2147483647); }
+        }
+        let mut order = numbered(32);
+        let mut keys = room(32);
+        let cut = split(&mut order, &mut keys, 0, 32, &x, &y, 1);
+        assert cut.found && cut.input == 0 && cut.count == 24;
+        assert cut.threshold == 62 + (delta as i64);
+        for i in 0usize..8 { assert order[24 + i] == 4 * i; }
+    }
 }
 
 #[test]
