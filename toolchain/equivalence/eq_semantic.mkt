@@ -1,0 +1,261 @@
+// Execute two functions side by side on the same arbitrary inputs, and
+// compare what they return and what they leave in their mutable parameters.
+//
+// The caller has checked the signatures and has discharged every proof
+// obligation of the program. Nothing here depends on a host: see
+// `eq_closure`. The bodies of helpers are not read.
+use image::Image;
+use image::tag;
+use image::payload;
+use image::get;
+use image::len;
+use image::item;
+use eq_bdd::ONE;
+use eq_value::Checker;
+use eq_value::Value;
+use eq_value::charge;
+use eq_value::PARTS;
+use eq_value::UNIT;
+use eq_frame::Frames;
+use eq_path::RETURN;
+use eq_path::FRAME;
+use eq_path::FLOW;
+use eq_path::cell;
+use eq_path::live;
+use eq_relation::Relation;
+use eq_relation::COUNTERS;
+use core_types::append;
+use core_ids::FIELDDEF_NAME;
+use core_ids::FIELDDEF_TY;
+use core_ids::FUNC_LOCALS;
+use core_ids::FUNC_PARAMS;
+use core_ids::LOCALDECL_TY;
+use core_ids::PARAMMODE_REFMUT;
+use core_ids::PARAM_LOCAL;
+use core_ids::PARAM_MODE;
+use core_ids::STRUCTDEF_FIELDS;
+use core_ids::TYPEDEF_STRUCT;
+use core_ids::TY_ARRAY;
+use core_ids::TY_STRUCT;
+
+// Which final values of mutable parameters count. The returned value and all
+// arguments of helpers count in every case.
+pub const FULL: u64 = 0;
+pub const RETURN_VALUE: u64 = 1;
+pub const OBSERVED: u64 = 2;
+
+// ---- Observations ----------------------------------------------------------
+
+// A decimal index without a sign or leading zeros.
+fn decimal(text: &[u8]) -> Option<usize> {
+    if text.len() == 0 || (text.len() > 1 && text[0] == 48) { return None; }
+    let mut n = 0usize;
+    for i in 0usize..text.len() {
+        if text[i] < 48 || text[i] > 57 { return None; }
+        let digit = (text[i]-48) as usize;
+        if n > (usize::MAX-digit)/10 { return None; }
+        n = 10*n+digit;
+    }
+    Some(n)
+}
+
+fn end_of(text: &[u8], start: usize, stop: usize, byte: u8) -> usize {
+    let mut at = start;
+    while at < stop && text[at] != byte
+        decreases stop-at
+    {
+        at += 1;
+    }
+    at
+}
+
+// Add one observation: the local of each side, the number of steps, and the
+// steps. A path is `1.data.3`: a parameter, then fields and elements.
+fn observe(cx: &mut Checker, p: &Image, f: u64, g: u64, text: &[u8], out: &mut Vec<u64>) -> Option<()> uses alloc {
+    charge(&mut cx,text.len())?;
+    let first = end_of(&text,0,text.len(),46);
+    let arg = decimal(&text[0..first])?;
+    let params = get(&p,f,FUNC_PARAMS);
+    let others = get(&p,g,FUNC_PARAMS);
+    if arg >= len(&p,params) || arg >= len(&p,others) { return None; }
+    let a = item(&p,params,arg);
+    let b = item(&p,others,arg);
+    if get(&p,a,PARAM_MODE) != PARAMMODE_REFMUT || get(&p,b,PARAM_MODE) != PARAMMODE_REFMUT { return None; }
+    let mut ty = get(&p,item(&p,get(&p,f,FUNC_LOCALS),get(&p,a,PARAM_LOCAL) as usize),LOCALDECL_TY);
+    let mut steps: Vec<u64> = vec_new();
+    let mut at = first;
+    while at < text.len()
+        decreases text.len()-at
+    {
+        let start = at+1;
+        let end = end_of(&text,start,text.len(),46);
+        if tag(&p,ty) == TY_STRUCT {
+            let def = core_types::type_def(&p,payload(&p,ty));
+            if tag(&p,def) != TYPEDEF_STRUCT { return None; }
+            let fields = get(&p,payload(&p,def),STRUCTDEF_FIELDS);
+            charge(&mut cx,len(&p,fields))?;
+            let i = field_named(&p,fields,&text[start..end])?;
+            append(&mut steps,i as u64);
+            ty = get(&p,item(&p,fields,i),FIELDDEF_TY);
+        } else {
+            // An option can only be observed as a whole.
+            if tag(&p,ty) != TY_ARRAY { return None; }
+            let i = decimal(&text[start..end])?;
+            if i as u64 >= get(&p,payload(&p,ty),1) { return None; }
+            append(&mut steps,i as u64);
+            ty = get(&p,payload(&p,ty),0);
+        }
+        at = end;
+    }
+    append(&mut out,get(&p,a,PARAM_LOCAL));
+    append(&mut out,get(&p,b,PARAM_LOCAL));
+    append(&mut out,steps.len() as u64);
+    for i in 0usize..steps.len() { append(&mut out,steps[i]); }
+    Some(())
+}
+
+fn field_named(p: &Image, fields: u64, name: &[u8]) -> Option<usize> {
+    for i in 0usize..len(&p,fields) {
+        if image::is_text(&p,get(&p,item(&p,fields,i),FIELDDEF_NAME),&name) { return Some(i); }
+    }
+    None
+}
+
+fn same_text(text: &[u8], a: usize, b: usize, size: usize) -> bool {
+    for i in 0usize..size { if text[a+i] != text[b+i] { return false; } }
+    true
+}
+
+// `paths` holds each path followed by a line feed. No path, a path that is
+// there twice and a path that does not fit the parameters are refusals.
+fn observations(cx: &mut Checker, p: &Image, f: u64, g: u64, scope: u64, paths: &[u8]) -> Option<Vec<u64>> uses alloc {
+    let mut out: Vec<u64> = vec_new();
+    if scope == RETURN_VALUE { return Some(out); }
+    if scope == FULL {
+        let params = get(&p,f,FUNC_PARAMS);
+        let others = get(&p,g,FUNC_PARAMS);
+        for i in 0usize..len(&p,params) {
+            if get(&p,item(&p,params,i),PARAM_MODE) != PARAMMODE_REFMUT { continue; }
+            append(&mut out,get(&p,item(&p,params,i),PARAM_LOCAL));
+            append(&mut out,get(&p,item(&p,others,i),PARAM_LOCAL));
+            append(&mut out,0);
+        }
+        return Some(out);
+    }
+    if paths.len() == 0 { return None; }
+    if paths[paths.len()-1] != 10 { return None; }
+    let mut at = 0usize;
+    while at < paths.len()
+        decreases paths.len()-at
+    {
+        let end = end_of(&paths,at,paths.len(),10);
+        let mut before = 0usize;
+        while before < at
+            decreases at-before
+        {
+            let stop = end_of(&paths,before,at,10);
+            if stop-before == end-at && same_text(&paths,before,at,end-at) { return None; }
+            before = stop+1;
+        }
+        observe(&mut cx,&p,f,g,&paths[at..end],&mut out)?;
+        at = end+1;
+    }
+    Some(out)
+}
+
+// The part of a final value that the steps from `at` on select.
+fn part(cx: &Checker, fs: &Frames, frame: u64, local: u64, steps: &[u64], at: usize, count: usize) -> Option<Value> {
+    let mut v = eq_frame::read_local(&fs,frame,local)?;
+    for i in at..at+count {
+        if v.kind != PARTS || steps[i] >= eq_value::count(&cx,v.a) as u64 { return None; }
+        v = eq_value::at(&cx,v.a,steps[i] as usize);
+    }
+    Some(v)
+}
+
+fn check_observations(cx: &mut Checker, fs: &Frames, p: &Image, guard: usize, left: u64, right: u64, all: &[u64]) -> Option<()> uses alloc {
+    let mut at = 0usize;
+    while at < all.len()
+        decreases all.len()-at
+    {
+        let count = all[at+2] as usize;
+        charge(&mut cx,count)?;
+        let x = part(&cx,&fs,left,all[at],&all,at+3,count)?;
+        let y = part(&cx,&fs,right,all[at+1],&all,at+3,count)?;
+        eq_value::equal(&mut cx,&p,guard,x,y)?;
+        at += 3+count;
+    }
+    Some(())
+}
+
+// ---- Execution -------------------------------------------------------------
+
+// Compare the functions with the identities `a` and `b` under every input.
+// `r` says what has to hold between the two sides. Some means that this was
+// decided for all returns of all inputs, and None that it was refuted or is
+// open. `cx` holds the statistics, and `r` what a refinement gained.
+pub fn execute(cx: &mut Checker, r: &mut Relation, p: &Image, a: u64, b: u64, scope: u64, paths: &[u8]) -> Option<()> uses alloc {
+    let _first = eq_closure::functions(&p,a)?;
+    let _second = eq_closure::functions(&p,b)?;
+    let f = eq_predicate::function(&p,a);
+    let g = eq_predicate::function(&p,b);
+    let mut fs = eq_frame::open();
+    let mut ps = eq_path::open();
+    let left = eq_frame::create(&mut cx,&mut fs,&p,f)?;
+    let right = eq_frame::create(&mut cx,&mut fs,&p,g)?;
+    let observed = observations(&mut cx,&p,f,g,scope,&paths)?;
+    let params = get(&p,f,FUNC_PARAMS);
+    let others = get(&p,g,FUNC_PARAMS);
+    if len(&p,params) != len(&p,others) { return None; }
+    let mut inputs: Vec<u64> = vec_new();
+    for i in 0usize..len(&p,params) {
+        let local = get(&p,item(&p,params,i),PARAM_LOCAL);
+        let v = eq_value::fresh(&mut cx,&p,eq_frame::type_of(&fs,&p,left,local))?;
+        eq_value::put(&mut inputs,v);
+        eq_frame::set(&mut fs,left,local,v)?;
+        eq_frame::set(&mut fs,right,get(&p,item(&p,others,i),PARAM_LOCAL),v)?;
+    }
+    if r.active {
+        let list = eq_value::list(&mut cx,&inputs)?;
+        r.inputs = list;
+    }
+    cx.coordinates = cx.inputs;
+    let first = eq_path::start(&mut ps,0,left,right,ONE);
+    ps.pending = first;
+    // Most paths cost a part of the budget. One that leaves a loop with a
+    // return is complete and costs nothing more.
+    let mut steps = eq_path::STEPS;
+    while ps.pending != 0
+        decreases steps
+    {
+        if steps == 0 { return None; }
+        steps -= 1;
+        let path = ps.pending;
+        ps.pending = cell(&ps,path,eq_path::PREVIOUS);
+        eq_path::put_cell(&mut ps,path,eq_path::PREVIOUS,0);
+        let paused = eq_path::drive(&mut cx,&mut fs,&mut ps,&mut r,&p,path)?;
+        if paused {
+            let exits = eq_loops::summarize(&mut cx,&mut fs,&mut ps,&mut r,&p,path)?;
+            let waiting = ps.pending;
+            let more = eq_path::extend(&mut ps,waiting,exits);
+            ps.pending = more;
+            continue;
+        }
+        if cell(&ps,path,FLOW) != RETURN { return None; }
+        let guard = live(&ps,path);
+        let x = eq_path::returned(&ps,path,0);
+        let y = eq_path::returned(&ps,path,1);
+        let u = cell(&ps,path,FRAME);
+        let v = cell(&ps,path,FRAME+1);
+        if r.active {
+            let mut costs: Vec<u64> = vec_new();
+            for i in 0usize..2*COUNTERS { append(&mut costs,cell(&ps,path,eq_path::COSTS+i)); }
+            eq_relation::compare(&mut r,&mut cx,&mut fs,&p,guard,x,y,&costs,u,v)?;
+        } else {
+            if x.kind != UNIT || y.kind != UNIT { eq_value::equal(&mut cx,&p,guard,x,y)?; }
+            check_observations(&mut cx,&fs,&p,guard,u,v,&observed)?;
+        }
+        cx.paths += 1;
+    }
+    Some(())
+}

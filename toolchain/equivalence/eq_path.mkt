@@ -1,0 +1,473 @@
+// Paired symbolic execution of two functions.
+//
+// A path is a guard, one frame for each side, and how the pair left its
+// blocks. Both sides run on their own to the next call, loop or exit, and
+// have to meet there. Every test splits the guard, so the guards of all
+// paths together are the guard of the start. A side that has a fault or
+// falls off its end anywhere in the guard ends the whole comparison.
+//
+// Helpers are opaque. Their complete arguments have to be equal, and then
+// both sides get the same new arbitrary answers. Nothing is concluded from
+// the body of a helper.
+use image::Image;
+use image::tag;
+use image::payload;
+use image::get;
+use image::len;
+use image::item;
+use eq_bdd::ZERO;
+use eq_value::Checker;
+use eq_value::Value;
+use eq_value::charge;
+use eq_value::PARTS;
+use eq_value::MAYBE;
+use eq_frame::Frames;
+use eq_relation::Relation;
+use eq_relation::COUNTERS;
+use core_types::append;
+use core_ids::ARG_CONST;
+use core_ids::ARG_MUT;
+use core_ids::ARG_SHARED;
+use core_ids::ARG_VALUE;
+use core_ids::BINOP_EQ;
+use core_ids::FUNC_LOCALS;
+use core_ids::FUNC_PARAMS;
+use core_ids::FUNC_RET;
+use core_ids::LOCALDECL_TY;
+use core_ids::LOOPJUMP_DEPTH;
+use core_ids::PARAMMODE_REF;
+use core_ids::PARAMMODE_REFMUT;
+use core_ids::PARAMMODE_VALUE;
+use core_ids::PARAM_LOCAL;
+use core_ids::PARAM_MODE;
+use core_ids::PATTERN_NONE;
+use core_ids::PATTERN_SOME;
+use core_ids::PATTERN_WILDCARD;
+use core_ids::STMTBOUNDSCHECK_DST;
+use core_ids::STMTBOUNDSCHECK_INDEX;
+use core_ids::STMTBOUNDSCHECK_PLACE;
+use core_ids::STMTCALL_ARGS;
+use core_ids::STMTCALL_CALLEE;
+use core_ids::STMTCALL_DST;
+use core_ids::STMTIF_COND;
+use core_ids::STMTIF_ELSE_BLOCK;
+use core_ids::STMTIF_THEN_BLOCK;
+use core_ids::STMTKIND_BOUNDSCHECK;
+use core_ids::STMTKIND_BREAK;
+use core_ids::STMTKIND_CALL;
+use core_ids::STMTKIND_CONTINUE;
+use core_ids::STMTKIND_IF;
+use core_ids::STMTKIND_RETURN;
+use core_ids::STMTKIND_SWITCH;
+use core_ids::STMTKIND_WHILE;
+use core_ids::STMTRETURN_VALUE;
+use core_ids::STMTSWITCH_ARMS;
+use core_ids::STMTSWITCH_SCRUTINEE;
+use core_ids::SWITCHARM_BODY;
+use core_ids::SWITCHARM_PATTERN;
+
+// How the pair left the blocks it was given. A fragment, that is the head
+// or the body of a loop, may end with NEXT.
+pub const NEXT: u64 = 0;
+pub const BREAK: u64 = 1;
+pub const CONTINUE: u64 = 2;
+pub const RETURN: u64 = 3;
+
+// The cells of a path.
+pub const FRAME: usize = 0;       // two frames, the original first
+pub const LIVE: usize = 2;
+pub const FLOW: usize = 3;
+pub const DEPTH: usize = 4;       // of BREAK and CONTINUE
+pub const RESULTS: usize = 5;     // two values
+pub const COSTS: usize = 11;      // the counters of both sides
+pub const PREVIOUS: usize = 25;   // the path before this one in its list
+const SIZE: usize = 26;
+
+// A bound for the steps of a whole comparison. The budget ends it long
+// before, so reaching this is a refusal that no real pair should see.
+pub const STEPS: usize = 16777216;
+
+pub struct Paths {
+    cells: Vec<u64>,
+    // The list that a split adds to. A list is its last path or 0, and a
+    // path is in one list at most.
+    pub pending: u64,
+}
+
+pub fn open() -> Paths uses alloc {
+    let mut cells: Vec<u64> = vec_new();
+    for _i in 0usize..SIZE { append(&mut cells,0); }
+    Paths { cells: cells, pending: 0 }
+}
+
+pub fn cell(ps: &Paths, path: u64, field: usize) -> u64 { ps.cells[path as usize*SIZE+field] }
+pub fn put_cell(ps: &mut Paths, path: u64, field: usize, v: u64) { ps.cells[path as usize*SIZE+field] = v; }
+
+pub fn live(ps: &Paths, path: u64) -> usize { cell(&ps,path,LIVE) as usize }
+
+// A path with the costs of `like` that starts with the given frames.
+pub fn start(ps: &mut Paths, like: u64, left: u64, right: u64, guard: usize) -> u64 uses alloc {
+    let id = copy(&mut ps,like);
+    put_cell(&mut ps,id,FRAME,left);
+    put_cell(&mut ps,id,FRAME+1,right);
+    put_cell(&mut ps,id,LIVE,guard as u64);
+    put_cell(&mut ps,id,FLOW,NEXT);
+    id
+}
+
+fn copy(ps: &mut Paths, path: u64) -> u64 uses alloc {
+    let id = (ps.cells.len()/SIZE) as u64;
+    for i in 0usize..SIZE {
+        let v = cell(&ps,path,i);
+        append(&mut ps.cells,v);
+    }
+    put_cell(&mut ps,id,PREVIOUS,0);
+    id
+}
+
+// ---- Lists -----------------------------------------------------------------
+
+// The list with one more path at its end.
+pub fn push(ps: &mut Paths, list: u64, path: u64) -> u64 {
+    put_cell(&mut ps,path,PREVIOUS,list);
+    path
+}
+
+// Append the list `more`. It is used up by this.
+pub fn extend(ps: &mut Paths, list: u64, more: u64) -> u64 {
+    if more == 0 { return list; }
+    let mut first = more;
+    let mut left = ps.cells.len();
+    while cell(&ps,first,PREVIOUS) != 0
+        decreases left
+    {
+        left -= 1;
+        first = cell(&ps,first,PREVIOUS);
+    }
+    put_cell(&mut ps,first,PREVIOUS,list);
+    more
+}
+
+// The paths of a list from the first to the last.
+pub fn members(ps: &Paths, list: u64) -> Vec<u64> uses alloc {
+    let mut back: Vec<u64> = vec_new();
+    let mut at = list;
+    // No path is in a list twice. A list that never ends would trap here.
+    let mut left = ps.cells.len();
+    while at != 0
+        decreases left
+    {
+        left -= 1;
+        append(&mut back,at);
+        at = cell(&ps,at,PREVIOUS);
+    }
+    let mut out: Vec<u64> = vec_new();
+    let mut i = back.len();
+    while i > 0
+        decreases i
+    {
+        i -= 1;
+        append(&mut out,back[i]);
+    }
+    out
+}
+
+// Count a statement of each side.
+pub fn count_both(ps: &mut Paths, r: &mut Relation, p: &Image, path: u64, a: u64, b: u64) -> Option<()> uses alloc {
+    let costs = path as usize*SIZE+COSTS;
+    eq_relation::count(&mut r,&p,a,&mut ps.cells,costs)?;
+    eq_relation::count(&mut r,&p,b,&mut ps.cells,costs+COUNTERS)
+}
+
+// ---- Splits ----------------------------------------------------------------
+
+// Charge the copy of a pair of frames.
+pub fn charge_pair(cx: &mut Checker, fs: &Frames, left: u64, right: u64) -> Option<()> {
+    charge(&mut cx,eq_frame::size(&fs,left)+eq_frame::size(&fs,right))
+}
+
+// A copy of a path under another guard, with frames of its own.
+pub fn split(cx: &mut Checker, fs: &mut Frames, ps: &mut Paths, path: u64, guard: usize) -> Option<u64> uses alloc {
+    let left = cell(&ps,path,FRAME);
+    let right = cell(&ps,path,FRAME+1);
+    charge_pair(&mut cx,&fs,left,right)?;
+    let one = eq_frame::fork(&mut fs,left)?;
+    let other = eq_frame::fork(&mut fs,right)?;
+    let id = copy(&mut ps,path);
+    put_cell(&mut ps,id,FRAME,one);
+    put_cell(&mut ps,id,FRAME+1,other);
+    put_cell(&mut ps,id,LIVE,guard as u64);
+    Some(id)
+}
+
+fn postpone(ps: &mut Paths, path: u64) {
+    let list = ps.pending;
+    let now = push(&mut ps,list,path);
+    ps.pending = now;
+}
+
+// ---- One side --------------------------------------------------------------
+
+// An index is used by reads and by mutable loans. The guard is split here
+// once, so that a call writes back to the element it was given. An index
+// that is left over after all elements is a fault.
+fn checked_index(cx: &mut Checker, fs: &mut Frames, ps: &mut Paths, p: &Image, path: u64, side: usize, dst: u64, n: usize, v: Value) -> Option<()> uses alloc {
+    let index = eq_value::word(&mut cx,&p,v)?;
+    for i in 0usize..n {
+        charge(&mut cx,1)?;
+        let constant = eq_word::index(i)?;
+        let equal = eq_word::binary(&mut cx.bdd,BINOP_EQ,&index,&constant)?;
+        let guard = live(&ps,path);
+        let hit = eq_bdd::and(&mut cx.bdd,guard,equal.bits[0])?;
+        if hit == ZERO { continue; }
+        let chosen = eq_value::bits(&mut cx,&constant)?;
+        if hit == guard { return eq_frame::set(&mut fs,cell(&ps,path,FRAME+side),dst,chosen); }
+        let other = split(&mut cx,&mut fs,&mut ps,path,hit)?;
+        eq_frame::set(&mut fs,cell(&ps,other,FRAME+side),dst,chosen)?;
+        postpone(&mut ps,other);
+        let rest = eq_bdd::xor(&mut cx.bdd,guard,hit)?;
+        put_cell(&mut ps,path,LIVE,rest as u64);
+    }
+    None
+}
+
+// A guard on which no arm matches is a refusal.
+fn switch(cx: &mut Checker, fs: &mut Frames, ps: &mut Paths, p: &Image, path: u64, side: usize, v: Value, arms: u64) -> Option<()> uses alloc {
+    for i in 0usize..len(&p,arms) {
+        charge(&mut cx,1)?;
+        let arm = item(&p,arms,i);
+        let guard = live(&ps,path);
+        let test = eq_predicate::matches(&mut cx,&p,get(&p,arm,SWITCHARM_PATTERN),v)?;
+        let hit = eq_bdd::and(&mut cx.bdd,guard,test)?;
+        if hit == ZERO { continue; }
+        if hit == guard { return eq_predicate::take(&mut cx,&mut fs,&p,cell(&ps,path,FRAME+side),arm,v); }
+        let branch = split(&mut cx,&mut fs,&mut ps,path,hit)?;
+        eq_predicate::take(&mut cx,&mut fs,&p,cell(&ps,branch,FRAME+side),arm,v)?;
+        postpone(&mut ps,branch);
+        let rest = eq_bdd::xor(&mut cx.bdd,guard,hit)?;
+        put_cell(&mut ps,path,LIVE,rest as u64);
+    }
+    None
+}
+
+// The two arms of a switch on an option. Either order is allowed, with a
+// wildcard at the end.
+#[derive(Copy)]
+struct Arms { some: u64, none: u64, bind: u64 }
+
+fn option_arms(p: &Image, arms: u64) -> Option<Arms> {
+    if len(&p,arms) != 2 { return None; }
+    let first = item(&p,arms,0);
+    let second = item(&p,arms,1);
+    let x = get(&p,first,SWITCHARM_PATTERN);
+    let y = get(&p,second,SWITCHARM_PATTERN);
+    if tag(&p,x) == PATTERN_SOME && (tag(&p,y) == PATTERN_NONE || tag(&p,y) == PATTERN_WILDCARD) {
+        return Some(Arms { some: get(&p,first,SWITCHARM_BODY), none: get(&p,second,SWITCHARM_BODY), bind: payload(&p,x) });
+    }
+    if tag(&p,x) != PATTERN_NONE || (tag(&p,y) != PATTERN_SOME && tag(&p,y) != PATTERN_WILDCARD) { return None; }
+    Some(Arms { some: get(&p,second,SWITCHARM_BODY), none: get(&p,first,SWITCHARM_BODY), bind: if tag(&p,y) == PATTERN_SOME { payload(&p,y) } else { 0u64 } })
+}
+
+// Take `yes` where `test` holds and `no` elsewhere. `bind` is a local plus
+// one that gets the payload of the option `v` in the first case.
+fn branch(cx: &mut Checker, fs: &mut Frames, ps: &mut Paths, path: u64, side: usize, test: usize, yes: u64, no: u64, bind: u64, v: Value) -> Option<()> uses alloc {
+    let guard = live(&ps,path);
+    let frame = cell(&ps,path,FRAME+side);
+    let hit = eq_bdd::and(&mut cx.bdd,guard,test)?;
+    let skip = eq_bdd::xor(&mut cx.bdd,guard,hit)?;
+    if hit == ZERO { return eq_frame::enter(&mut fs,frame,no); }
+    if skip != ZERO {
+        let other = split(&mut cx,&mut fs,&mut ps,path,skip)?;
+        eq_frame::enter(&mut fs,cell(&ps,other,FRAME+side),no)?;
+        postpone(&mut ps,other);
+    }
+    put_cell(&mut ps,path,LIVE,hit as u64);
+    if bind != 0 {
+        if v.b == 0 { return None; }
+        let inner = eq_value::at(&cx,v.b,0);
+        eq_frame::set(&mut fs,frame,bind-1,inner)?;
+    }
+    eq_frame::enter(&mut fs,frame,yes)
+}
+
+// Run one side up to a call, loop or exit, which stays the next statement:
+// when the other side splits, both paths still have to see it. The answer
+// is that statement, or 0 at the end of a fragment.
+fn advance(cx: &mut Checker, fs: &mut Frames, ps: &mut Paths, r: &mut Relation, p: &Image, path: u64, side: usize) -> Option<u64> uses alloc {
+    let frame = cell(&ps,path,FRAME+side);
+    let at = path as usize*SIZE+COSTS+side*COUNTERS;
+    while cx.remaining > 0
+        decreases cx.remaining
+    {
+        charge(&mut cx,1)?;
+        let stmt = eq_frame::next(&mut fs,&p,frame);
+        if stmt == 0 { return Some(0); }
+        if r.active && r.contracts {
+            let guard = live(&ps,path);
+            let applied = eq_contract::apply(&mut cx,&mut fs,&p,frame,guard,stmt)?;
+            if applied {
+                eq_relation::count(&mut r,&p,stmt,&mut ps.cells,at)?;
+                continue;
+            }
+        }
+        let k = tag(&p,stmt);
+        let body = payload(&p,stmt);
+        if k == STMTKIND_WHILE || k == STMTKIND_CALL || k == STMTKIND_RETURN || k == STMTKIND_BREAK || k == STMTKIND_CONTINUE { return Some(stmt); }
+        eq_relation::count(&mut r,&p,stmt,&mut ps.cells,at)?;
+        eq_frame::consume(&mut fs,&p,frame)?;
+        if k == STMTKIND_BOUNDSCHECK {
+            let base = eq_frame::load(&cx,&fs,&p,frame,get(&p,body,STMTBOUNDSCHECK_PLACE))?;
+            if base.kind != PARTS { return None; }
+            let n = eq_value::count(&cx,base.a);
+            let v = eq_frame::read(&mut cx,&fs,&p,frame,get(&p,body,STMTBOUNDSCHECK_INDEX))?;
+            let dst = get(&p,body,STMTBOUNDSCHECK_DST);
+            let known = eq_value::index(&cx,v);
+            let mut fixed = false;
+            let mut inside = false;
+            match known { Some(i) => { fixed = true; inside = i < n; }, None => {}, }
+            if fixed {
+                if !inside { return None; }
+                eq_frame::set(&mut fs,frame,dst,v)?;
+            } else {
+                checked_index(&mut cx,&mut fs,&mut ps,&p,path,side,dst,n,v)?;
+            }
+            continue;
+        }
+        if k == STMTKIND_IF {
+            let v = eq_frame::read(&mut cx,&fs,&p,frame,get(&p,body,STMTIF_COND))?;
+            let test = eq_value::boolean(&mut cx,&p,v)?;
+            branch(&mut cx,&mut fs,&mut ps,path,side,test,get(&p,body,STMTIF_THEN_BLOCK),get(&p,body,STMTIF_ELSE_BLOCK),0,v)?;
+            continue;
+        }
+        if k == STMTKIND_SWITCH {
+            let v = eq_frame::read(&mut cx,&fs,&p,frame,get(&p,body,STMTSWITCH_SCRUTINEE))?;
+            let arms = get(&p,body,STMTSWITCH_ARMS);
+            if v.kind != MAYBE {
+                switch(&mut cx,&mut fs,&mut ps,&p,path,side,v,arms)?;
+                continue;
+            }
+            let two = option_arms(&p,arms)?;
+            branch(&mut cx,&mut fs,&mut ps,path,side,v.a as usize,two.some,two.none,two.bind,v)?;
+            continue;
+        }
+        eq_frame::step(&mut cx,&mut fs,&p,frame,live(&ps,path),stmt)?;
+    }
+    None
+}
+
+// ---- Both sides ------------------------------------------------------------
+
+fn fits(mode: u64, kind: u64) -> bool {
+    (mode == PARAMMODE_REFMUT && kind == ARG_MUT) || (mode == PARAMMODE_REF && kind == ARG_SHARED) || (mode == PARAMMODE_VALUE && kind == ARG_VALUE)
+}
+
+// Both sides call the same helper. The arguments include the old values
+// behind mutable loans.
+fn call(cx: &mut Checker, fs: &mut Frames, ps: &Paths, p: &Image, path: u64, x: u64, y: u64) -> Option<()> uses alloc {
+    let left = cell(&ps,path,FRAME);
+    let right = cell(&ps,path,FRAME+1);
+    let id = payload(&p,get(&p,x,STMTCALL_CALLEE));
+    let func = eq_predicate::function(&p,id);
+    if func == 0 { return None; }
+    let params = get(&p,func,FUNC_PARAMS);
+    let locals = get(&p,func,FUNC_LOCALS);
+    let us = get(&p,x,STMTCALL_ARGS);
+    let vs = get(&p,y,STMTCALL_ARGS);
+    let n = len(&p,params);
+    if len(&p,us) != n || len(&p,vs) != n { return None; }
+    for i in 0usize..n {
+        let mode = get(&p,item(&p,params,i),PARAM_MODE);
+        let u = item(&p,us,i);
+        let v = item(&p,vs,i);
+        // Loans of one constant of the package are equal without its value.
+        if mode == PARAMMODE_REF && tag(&p,u) == ARG_CONST && tag(&p,v) == ARG_CONST {
+            if payload(&p,u) != payload(&p,v) { return None; }
+            continue;
+        }
+        if !fits(mode,tag(&p,u)) || !fits(mode,tag(&p,v)) { return None; }
+        let one = eq_frame::argument(&mut cx,&fs,&p,left,u)?;
+        let other = eq_frame::argument(&mut cx,&fs,&p,right,v)?;
+        eq_value::equal(&mut cx,&p,live(&ps,path),one,other)?;
+    }
+    // Every old value was read before the first new one is written. Checked
+    // Core guarantees that mutable loans do not overlap.
+    for i in 0usize..n {
+        let param = item(&p,params,i);
+        if get(&p,param,PARAM_MODE) != PARAMMODE_REFMUT { continue; }
+        let after = eq_value::fresh(&mut cx,&p,get(&p,item(&p,locals,get(&p,param,PARAM_LOCAL) as usize),LOCALDECL_TY))?;
+        eq_frame::store(&mut cx,&mut fs,&p,left,payload(&p,item(&p,us,i)),after)?;
+        eq_frame::store(&mut cx,&mut fs,&p,right,payload(&p,item(&p,vs,i)),after)?;
+    }
+    let answer = eq_value::fresh(&mut cx,&p,get(&p,func,FUNC_RET))?;
+    let a = get(&p,x,STMTCALL_DST);
+    let b = get(&p,y,STMTCALL_DST);
+    if a != 0 { eq_frame::set(&mut fs,left,a-1,answer)?; }
+    eq_frame::consume(&mut fs,&p,left)?;
+    if b != 0 { eq_frame::set(&mut fs,right,b-1,answer)?; }
+    eq_frame::consume(&mut fs,&p,right)?;
+    cx.calls += 1;
+    eq_value::use_helper(&mut cx,id);
+    Some(())
+}
+
+fn put_result(ps: &mut Paths, path: u64, side: usize, v: Value) {
+    put_cell(&mut ps,path,RESULTS+3*side,v.kind);
+    put_cell(&mut ps,path,RESULTS+3*side+1,v.a);
+    put_cell(&mut ps,path,RESULTS+3*side+2,v.b);
+}
+
+pub fn returned(ps: &Paths, path: u64, side: usize) -> Value {
+    let k = RESULTS+3*side;
+    Value { kind: cell(&ps,path,k), a: cell(&ps,path,k+1), b: cell(&ps,path,k+2) }
+}
+
+// Run a pair until both sides leave their blocks. True when both stand at a
+// loop instead: the caller decides what the loops do. Splits go to
+// `ps.pending`.
+pub fn drive(cx: &mut Checker, fs: &mut Frames, ps: &mut Paths, r: &mut Relation, p: &Image, path: u64) -> Option<bool> uses alloc {
+    let left = cell(&ps,path,FRAME);
+    let right = cell(&ps,path,FRAME+1);
+    while cell(&ps,path,FLOW) == NEXT
+        decreases cx.remaining
+    {
+        let a = advance(&mut cx,&mut fs,&mut ps,&mut r,&p,path,0)?;
+        let b = advance(&mut cx,&mut fs,&mut ps,&mut r,&p,path,1)?;
+        if a == 0 && b == 0 { return Some(false); }
+        if a == 0 || b == 0 { return None; }
+        let k = tag(&p,a);
+        if k != tag(&p,b) { return None; }
+        if k == STMTKIND_WHILE { return Some(true); }
+        // One side may see its statement again after a split of the other.
+        // It counts once, when both have reached it.
+        count_both(&mut ps,&mut r,&p,path,a,b)?;
+        let x = payload(&p,a);
+        let y = payload(&p,b);
+        if k == STMTKIND_CALL {
+            if payload(&p,get(&p,x,STMTCALL_CALLEE)) != payload(&p,get(&p,y,STMTCALL_CALLEE)) { return None; }
+            call(&mut cx,&mut fs,&ps,&p,path,x,y)?;
+            continue;
+        }
+        if k == STMTKIND_RETURN {
+            let u = get(&p,x,STMTRETURN_VALUE);
+            let v = get(&p,y,STMTRETURN_VALUE);
+            if (u == 0) != (v == 0) { return None; }
+            let mut one = eq_value::unit();
+            let mut other = eq_value::unit();
+            if u != 0 {
+                let old_value = eq_frame::read(&mut cx,&fs,&p,left,u-1)?;
+                let new_value = eq_frame::read(&mut cx,&fs,&p,right,v-1)?;
+                one = old_value;
+                other = new_value;
+            }
+            put_result(&mut ps,path,0,one);
+            put_result(&mut ps,path,1,other);
+            put_cell(&mut ps,path,FLOW,RETURN);
+            continue;
+        }
+        if k != STMTKIND_BREAK && k != STMTKIND_CONTINUE { return None; }
+        if get(&p,x,LOOPJUMP_DEPTH) != get(&p,y,LOOPJUMP_DEPTH) { return None; }
+        put_cell(&mut ps,path,DEPTH,get(&p,x,LOOPJUMP_DEPTH));
+        put_cell(&mut ps,path,FLOW,if k == STMTKIND_BREAK { BREAK } else { CONTINUE });
+    }
+    Some(false)
+}

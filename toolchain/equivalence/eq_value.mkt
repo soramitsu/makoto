@@ -124,16 +124,17 @@ pub fn use_contract(cx: &mut Checker, id: u64) uses alloc {
 
 // ---- Blocks ----------------------------------------------------------------
 
-// Append a finished block. This is the only place that writes `cells`.
-fn seal(cx: &mut Checker, block: &[u64]) -> Option<u64> uses alloc
-    ensures forall |i in 0..old(cx).cells.len()| cx.cells[i] == old(cx).cells[i]
-{
-    let at = cx.cells.len();
-    let room = vec_try_reserve(&mut cx.cells,block.len());
+// Put a block at the end. The contract is in the companion.
+fn grow(cells: &mut Vec<u64>, block: &[u64]) -> Option<u64> {
+    let at = cells.len();
+    let room = vec_try_reserve(&mut cells,block.len());
     if !room { return None; }
-    vec_extend_from_slice(&mut cx.cells,&block);
+    vec_extend_from_slice(&mut cells,&block);
     Some(at as u64)
 }
+
+// Append a finished block. This is the only place that writes `cells`.
+fn seal(cx: &mut Checker, block: &[u64]) -> Option<u64> uses alloc { grow(&mut cx.cells,&block) }
 
 pub fn put(out: &mut Vec<u64>, v: Value) uses alloc {
     core_types::append(&mut out,v.kind);
@@ -236,81 +237,66 @@ pub fn index(cx: &Checker, v: Value) -> Option<usize> {
 
 // ---- Inputs ----------------------------------------------------------------
 
-fn fresh_all(cx: &mut Checker, p: &Image, types: u64, fuel: usize) -> Option<u64> uses alloc
-    decreases fuel
-{
-    let mut items: Vec<u64> = vec_new();
-    for i in 0usize..len(&p,types) {
-        let v = fresh_at(&mut cx,&p,item(&p,types,i),fuel-1)?;
-        put(&mut items,v);
-    }
-    list(&mut cx,&items)
-}
+// What `fresh_at` makes: a value of one type, or the parts of a list of
+// types or of declared fields. The language has no functions that call each
+// other, so one function has all three forms.
+const TYPE: u64 = 0;
+const TYPES: u64 = 1;
+const FIELDS: u64 = 2;
 
-// `fuel` is three times the number of levels that are left.
-fn fresh_at(cx: &mut Checker, p: &Image, ty: u64, fuel: usize) -> Option<Value> uses alloc
+// `fuel` is twice the number of levels that are left. A list stands between
+// two levels.
+fn fresh_at(cx: &mut Checker, p: &Image, form: u64, at: u64, fuel: usize) -> Option<Value> uses alloc
     decreases fuel
 {
-    if fuel < 3 { return None; }
+    if fuel < 2 { return None; }
+    let mut items: Vec<u64> = vec_new();
+    if form != TYPE {
+        for i in 0usize..len(&p,at) {
+            let mut ty = item(&p,at,i);
+            if form == FIELDS { ty = get(&p,ty,FIELDDEF_TY); }
+            let v = fresh_at(&mut cx,&p,TYPE,ty,fuel-1)?;
+            put(&mut items,v);
+        }
+        let all = list(&mut cx,&items)?;
+        return Some(Value { kind: PARTS, a: all, b: 0 });
+    }
     charge(&mut cx,1)?;
-    let k = tag(&p,ty);
+    let k = tag(&p,at);
     if k == TY_UNIT { return Some(unit()); }
     if k == TY_BOOL || k == TY_INT {
         let slot = cx.inputs;
         if slot >= 4294967295 { return None; }
         cx.inputs += 1;
-        return Some(Value { kind: INPUT, a: slot, b: ty });
+        return Some(Value { kind: INPUT, a: slot, b: at });
     }
     if k == TY_ARRAY {
-        let pair = payload(&p,ty);
-        let mut items: Vec<u64> = vec_new();
+        let pair = payload(&p,at);
         for _i in 0u64..get(&p,pair,1) {
-            let v = fresh_at(&mut cx,&p,get(&p,pair,0),fuel-3)?;
+            let v = fresh_at(&mut cx,&p,TYPE,get(&p,pair,0),fuel-2)?;
             put(&mut items,v);
         }
-        let fields = list(&mut cx,&items)?;
-        return Some(Value { kind: PARTS, a: fields, b: 0 });
+        let all = list(&mut cx,&items)?;
+        return Some(Value { kind: PARTS, a: all, b: 0 });
     }
-    if k == TY_STRUCT {
-        let def = core_types::type_def(&p,payload(&p,ty));
-        if tag(&p,def) != TYPEDEF_STRUCT || get(&p,payload(&p,def),STRUCTDEF_COPY) == 0 { return None; }
-        let fields = get(&p,payload(&p,def),STRUCTDEF_FIELDS);
-        let mut items: Vec<u64> = vec_new();
-        for i in 0usize..len(&p,fields) {
-            let v = fresh_at(&mut cx,&p,get(&p,item(&p,fields,i),FIELDDEF_TY),fuel-3)?;
-            put(&mut items,v);
-        }
-        let made = list(&mut cx,&items)?;
-        return Some(Value { kind: PARTS, a: made, b: 0 });
-    }
-    if k == TY_ENUM { return fresh_enum(&mut cx,&p,core_types::type_def(&p,payload(&p,ty)),fuel-1); }
     if k == TY_OPTION {
         // The flag has the first coordinate, but its bit is made last.
-        let flag = fresh_flag(&mut cx,fuel-3)?;
-        let v = fresh_at(&mut cx,&p,payload(&p,ty),fuel-3)?;
+        let flag = fresh_flag(&mut cx,fuel-2)?;
+        let v = fresh_at(&mut cx,&p,TYPE,payload(&p,at),fuel-2)?;
         let guard = eq_bdd::variable(&mut cx.bdd,flag,0)?;
         let some = one(&mut cx,v)?;
         return Some(Value { kind: MAYBE, a: guard as u64, b: some });
     }
-    None
-}
-
-// A coordinate of type bool.
-fn fresh_flag(cx: &mut Checker, fuel: usize) -> Option<u64> {
-    if fuel < 3 { return None; }
-    charge(&mut cx,1)?;
-    if cx.inputs >= 4294967295 { return None; }
-    cx.inputs += 1;
-    Some(cx.inputs-1)
-}
-
-// One flag for each variant but the last. The first flag that is set
-// selects its variant.
-fn fresh_enum(cx: &mut Checker, p: &Image, def: u64, fuel: usize) -> Option<Value> uses alloc
-    decreases fuel
-{
-    if tag(&p,def) != TYPEDEF_ENUM { return None; }
+    if k != TY_STRUCT && k != TY_ENUM { return None; }
+    let def = core_types::type_def(&p,payload(&p,at));
     let body = payload(&p,def);
+    if k == TY_STRUCT {
+        if tag(&p,def) != TYPEDEF_STRUCT || get(&p,body,STRUCTDEF_COPY) == 0 { return None; }
+        return fresh_at(&mut cx,&p,FIELDS,get(&p,body,STRUCTDEF_FIELDS),fuel-1);
+    }
+    // One flag for each variant but the last. The first flag that is set
+    // selects its variant.
+    if tag(&p,def) != TYPEDEF_ENUM { return None; }
     let n = len(&p,get(&p,body,ENUMDEF_VARIANTS));
     if n == 0 { return None; }
     charge(&mut cx,n)?;
@@ -325,16 +311,26 @@ fn fresh_enum(cx: &mut Checker, p: &Image, def: u64, fuel: usize) -> Option<Valu
             guard = eq_bdd::and(&mut cx.bdd,rest,bit)?;
             rest = eq_bdd::xor(&mut cx.bdd,rest,guard)?;
         }
-        let fields = fresh_all(&mut cx,&p,core_types::payload_list(&p,body,i as u64),fuel-1)?;
+        let fields = fresh_at(&mut cx,&p,TYPES,core_types::payload_list(&p,body,i as u64),fuel-1)?;
         core_types::append(&mut block,guard as u64);
-        core_types::append(&mut block,fields);
+        core_types::append(&mut block,fields.a);
     }
     let made = seal(&mut cx,&block)?;
     Some(Value { kind: CHOICE, a: made, b: 0 })
 }
 
-// An arbitrary value of a type, with a new coordinate for every leaf.
-pub fn fresh(cx: &mut Checker, p: &Image, ty: u64) -> Option<Value> uses alloc { fresh_at(&mut cx,&p,ty,99) }
+// A coordinate of type bool.
+fn fresh_flag(cx: &mut Checker, fuel: usize) -> Option<u64> {
+    if fuel < 2 { return None; }
+    charge(&mut cx,1)?;
+    if cx.inputs >= 4294967295 { return None; }
+    cx.inputs += 1;
+    Some(cx.inputs-1)
+}
+
+// An arbitrary value of a type, with a new coordinate for every leaf. A type
+// has at most 33 levels.
+pub fn fresh(cx: &mut Checker, p: &Image, ty: u64) -> Option<Value> uses alloc { fresh_at(&mut cx,&p,TYPE,ty,66) }
 
 // ---- Equality --------------------------------------------------------------
 

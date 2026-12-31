@@ -1,0 +1,220 @@
+// Whether two functions of one Core program are equal on every input.
+//
+// THE CALLER has validated the program and discharged all of its proof
+// obligations. A certificate means nothing for a program with an open one:
+// the methods rely on capacities, bounds and termination that were proved.
+//
+// A certificate says that the two functions are equal, in the scope that it
+// names. A refusal says nothing: the functions can differ, an operation can
+// be unsupported, or a budget can be used up. A selected method never falls
+// back to one that observes something else.
+use image::Image;
+use image::tag;
+use image::payload;
+use image::get;
+use image::len;
+use image::item;
+use eq_report::Report;
+use eq_report::Answer;
+use eq_report::refused;
+use core_types::append_byte;
+use core_types::put;
+use core_types::put_number;
+use core_ids::FUNC_LOCALS;
+use core_ids::FUNC_NAME;
+use core_ids::FUNC_PARAMS;
+use core_ids::FUNC_REQUIRES;
+use core_ids::FUNC_RET;
+use core_ids::LOCALDECL_TY;
+use core_ids::PARAMMODE_GHOST;
+use core_ids::PARAMMODE_REFMUT;
+use core_ids::PARAM_LOCAL;
+use core_ids::PARAM_MODE;
+
+// The modes, as in the reference. AUTO tries the methods in a fixed order
+// and always compares the final values of mutable parameters. SUCCESSFUL is
+// the conditional claim for runs in which every reservation succeeds.
+pub const AUTO: u64 = 0;
+pub const SYNTACTIC: u64 = 1;
+pub const STRUCTURAL: u64 = 2;
+pub const SCALAR: u64 = 3;
+pub const CONTROL_FLOW: u64 = 4;
+pub const LOOP: u64 = 5;
+pub const RETURN_VALUE: u64 = 6;
+pub const FULL_STATE: u64 = 7;
+pub const OBSERVATIONAL: u64 = 8;
+pub const SUCCESSFUL: u64 = 9;
+
+// ---- Signatures ------------------------------------------------------------
+
+fn local_type(p: &Image, func: u64, param: u64) -> u64 {
+    get(&p,item(&p,get(&p,func,FUNC_LOCALS),get(&p,param,PARAM_LOCAL) as usize),LOCALDECL_TY)
+}
+
+// Two functions can be compared when they have the same parameters and
+// result and no precondition. Types are the same by name: two structs with
+// the same fields are different. Nothing after this looks at the names, so
+// a pair that has to be refused for them is refused here or never.
+pub fn matching_signature(p: &Image, a: u64, b: u64) -> Answer uses alloc {
+    let f = eq_predicate::function(&p,a);
+    let g = eq_predicate::function(&p,b);
+    if f == 0 || g == 0 { return refused(b"unknown Core function"); }
+    if len(&p,get(&p,f,FUNC_REQUIRES)) != 0 || len(&p,get(&p,g,FUNC_REQUIRES)) != 0 {
+        return refused(b"general learning needs functions without preconditions");
+    }
+    let params = get(&p,f,FUNC_PARAMS);
+    let others = get(&p,g,FUNC_PARAMS);
+    if !core_types::same_type(&p,get(&p,f,FUNC_RET),get(&p,g,FUNC_RET)) || len(&p,params) != len(&p,others) {
+        return refused(b"learning needs matching parameter and result types");
+    }
+    if len(&p,params) == 0 { return refused(b"learning needs at least one input"); }
+    for i in 0usize..len(&p,params) {
+        let u = item(&p,params,i);
+        let v = item(&p,others,i);
+        if get(&p,u,PARAM_MODE) != get(&p,v,PARAM_MODE) || !core_types::same_type(&p,local_type(&p,f,u),local_type(&p,g,v)) {
+            return refused(b"learning needs matching parameter types and modes");
+        }
+        if get(&p,v,PARAM_MODE) == PARAMMODE_GHOST { return refused(b"learning requires executable parameters"); }
+    }
+    let nothing: Vec<u8> = vec_new();
+    Answer { ok: true, text: nothing }
+}
+
+// The numbers of the mutable parameters as a JSON array.
+pub fn mutable_parameters(p: &Image, func: u64) -> Vec<u8> uses alloc {
+    let mut out: Vec<u8> = vec_new();
+    append_byte(&mut out,91);
+    let params = get(&p,func,FUNC_PARAMS);
+    for i in 0usize..len(&p,params) {
+        if get(&p,item(&p,params,i),PARAM_MODE) != PARAMMODE_REFMUT { continue; }
+        if out.len() > 1 { append_byte(&mut out,44); }
+        put_number(i as u64,&mut out);
+    }
+    append_byte(&mut out,93);
+    out
+}
+
+// ---- Reports ---------------------------------------------------------------
+
+fn full_scope(r: &mut Report) uses alloc {
+    eq_report::string(&mut r,b"scope",b"equal return values and complete final values of all mutable arguments on every well-typed input");
+}
+
+// ---- Execution -------------------------------------------------------------
+
+// The names of functions as a sorted JSON array.
+pub fn names(p: &Image, ids: &[u64], count: usize) -> Vec<u8> uses alloc {
+    let mut r = eq_report::open();
+    for i in 0usize..count {
+        let mut name: Vec<u8> = vec_new();
+        core_types::put_name(&p,get(&p,eq_predicate::function(&p,ids[i]),FUNC_NAME),&mut name);
+        eq_report::member(&mut r,&name,b"");
+    }
+    eq_report::keys(&r)
+}
+
+// What an execution of both functions reports about itself.
+pub fn put_execution(r: &mut Report, cx: &eq_value::Checker, p: &Image) uses alloc {
+    eq_report::number(&mut r,b"input_coordinates",cx.coordinates as usize);
+    let helpers = names(&p,&cx.helpers,cx.helper_count);
+    eq_report::member(&mut r,b"opaque_helpers",&helpers);
+    eq_report::number(&mut r,b"matched_calls",cx.calls);
+    eq_report::number(&mut r,b"return_paths",cx.paths);
+    eq_report::number(&mut r,b"decision_nodes",eq_bdd::nodes(&cx.bdd));
+    if cx.loops != 0 { eq_report::number(&mut r,b"inductive_loops",cx.loops); }
+    if cx.counted_loops != 0 { eq_report::number(&mut r,b"fully_executed_loops",cx.counted_loops); }
+    if cx.loop_depth > 1 { eq_report::number(&mut r,b"max_loop_depth",cx.loop_depth); }
+}
+
+// The paths, each followed by a line feed in `paths`, as a JSON array.
+fn path_list(paths: &[u8]) -> Vec<u8> uses alloc {
+    let mut out: Vec<u8> = vec_new();
+    append_byte(&mut out,91);
+    let mut start = 0usize;
+    for i in 0usize..paths.len() {
+        if paths[i] != 10 { continue; }
+        if start > 0 { append_byte(&mut out,44); }
+        let one = eq_report::quoted(&paths[start..i]);
+        put(&mut out,&one);
+        start = i+1;
+    }
+    append_byte(&mut out,93);
+    out
+}
+
+fn observed_scope(paths: &[u8]) -> Vec<u8> uses alloc {
+    let mut out: Vec<u8> = vec_new();
+    put(&mut out,b"equal return values and final values at ");
+    for i in 0usize..paths.len() {
+        if paths[i] != 10 { append_byte(&mut out,paths[i]); continue; }
+        if i+1 < paths.len() { put(&mut out,b", "); }
+    }
+    put(&mut out,b" on every well-typed input, excluding other state");
+    out
+}
+
+// Execute both functions side by side. `scope` is one of `eq_semantic`.
+pub fn symbolic(p: &Image, a: u64, b: u64, scope: u64, paths: &[u8]) -> Option<Report> uses alloc {
+    let mut cx = eq_value::open()?;
+    let mut relation = eq_relation::exact();
+    eq_semantic::execute(&mut cx,&mut relation,&p,a,b,scope,&paths)?;
+    let mutable = mutable_parameters(&p,eq_predicate::function(&p,a));
+    let mut r = eq_report::open();
+    eq_report::string(&mut r,b"domain",b"all");
+    if scope == eq_semantic::FULL {
+        eq_report::string(&mut r,b"method",b"core-state-semantic-v1");
+        full_scope(&mut r);
+        eq_report::member(&mut r,b"mutable_parameters",&mutable);
+    } else if scope == eq_semantic::RETURN_VALUE {
+        eq_report::string(&mut r,b"method",b"core-return-value-v1");
+        eq_report::string(&mut r,b"scope",b"equal return values on every well-typed input, excluding final mutable state");
+        eq_report::member(&mut r,b"ignored_mutable_parameters",&mutable);
+    } else {
+        let claim = observed_scope(&paths);
+        let list = path_list(&paths);
+        eq_report::string(&mut r,b"method",b"core-observational-v1");
+        eq_report::string(&mut r,b"scope",&claim);
+        eq_report::member(&mut r,b"observations",&list);
+    }
+    put_execution(&mut r,&cx,&p);
+    Some(r)
+}
+
+fn decide(p: &Image, a: u64, b: u64, mode: u64, paths: &[u8]) -> Option<Report> uses alloc {
+    if mode == RETURN_VALUE { return symbolic(&p,a,b,eq_semantic::RETURN_VALUE,&paths); }
+    if mode == FULL_STATE { return symbolic(&p,a,b,eq_semantic::FULL,&paths); }
+    if mode == OBSERVATIONAL { return symbolic(&p,a,b,eq_semantic::OBSERVED,&paths); }
+    None
+}
+
+// Compare the functions with the identities `a` and `b` in one mode.
+// `paths` is for OBSERVATIONAL: each path followed by a line feed, such as
+// `0` or `1.data.3`. A caller refuses a path that has a line feed itself.
+// The answer is a certificate or the text of a refusal.
+pub fn prove(p: &Image, a: u64, b: u64, mode: u64, paths: &[u8]) -> Answer uses alloc {
+    if a == b { return refused(b"equivalence needs two distinct functions"); }
+    let signature = matching_signature(&p,a,b);
+    if !signature.ok { return signature; }
+    let mutable = mutable_parameters(&p,eq_predicate::function(&p,a));
+    let stateful = mutable.len() > 2;
+    if stateful && (mode == SCALAR || mode == CONTROL_FLOW) { return refused(b"scalar and control-flow modes require value or shared inputs"); }
+    if stateful && mode == SUCCESSFUL { return refused(b"allocation-conditional comparison does not support mutable parameters"); }
+    if !stateful && mode == FULL_STATE { return refused(b"semantic state comparison requires at least one mutable parameter"); }
+    if mode != RETURN_VALUE && mode != FULL_STATE && mode != OBSERVATIONAL {
+        return refused(b"this mode needs the closure models, which this version of the library does not have");
+    }
+    let mut text: Vec<u8> = vec_new();
+    put(&mut text,b"all-input equivalence unproved: ");
+    if mode == FULL_STATE {
+        put(&mut text,b"normalized executable transitions differ or the semantic proof is unsupported");
+    } else if mode == OBSERVATIONAL {
+        put(&mut text,b"invalid observation path, mismatched observations or unsupported symbolic execution");
+    } else {
+        put(&mut text,b"functions differ or the selected method cannot establish equality");
+    }
+    // The only certificates of this module, each from a report that its
+    // method gave because it had decided the pair.
+    let decided = decide(&p,a,b,mode,&paths);
+    match decided { Some(r) => { return eq_report::proved(&r); }, None => {}, }
+    refused(&text)
+}

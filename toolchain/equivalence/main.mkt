@@ -1,0 +1,113 @@
+// equivalence IMAGE REQUESTS
+//
+// Answer requests about pairs of functions of one canonical Core image. A
+// line of REQUESTS is FIRST SECOND MODE [PATH...] with the identities of two
+// functions and one space between the words. Only the mode `observational`
+// has paths. For each line the program prints `yes` and the certificate or
+// `no` and the reason. It ends with status 0 when it has answered every
+// line, whatever the answers are.
+//
+// The program does not check the proof obligations of the image; see
+// `equivalence`.
+use std::file_args::path_argument;
+use std::bytes::equal;
+use image::Image;
+use core_types::append_byte;
+use core_types::append_index;
+use core_types::put;
+
+fn mode_of(name: &[u8]) -> Option<u64> {
+    if equal(&name,b"auto") { return Some(equivalence::AUTO); }
+    if equal(&name,b"syntactic") { return Some(equivalence::SYNTACTIC); }
+    if equal(&name,b"structural") { return Some(equivalence::STRUCTURAL); }
+    if equal(&name,b"scalar") { return Some(equivalence::SCALAR); }
+    if equal(&name,b"control-flow") { return Some(equivalence::CONTROL_FLOW); }
+    if equal(&name,b"loop") { return Some(equivalence::LOOP); }
+    if equal(&name,b"return-value") { return Some(equivalence::RETURN_VALUE); }
+    if equal(&name,b"full-state") { return Some(equivalence::FULL_STATE); }
+    if equal(&name,b"observational") { return Some(equivalence::OBSERVATIONAL); }
+    if equal(&name,b"success") { return Some(equivalence::SUCCESSFUL); }
+    None
+}
+
+fn number(text: &[u8]) -> Option<u64> {
+    if text.len() == 0 || text.len() > 18 { return None; }
+    let mut n = 0u64;
+    for i in 0usize..text.len() {
+        if text[i] < 48 || text[i] > 57 { return None; }
+        n = n*10+((text[i]-48) as u64);
+    }
+    Some(n)
+}
+
+// The ends of the words of a line.
+fn words(line: &[u8]) -> Vec<usize> uses alloc {
+    let mut out: Vec<usize> = vec_new();
+    for i in 0usize..line.len() { if line[i] == 32 { append_index(&mut out,i); } }
+    append_index(&mut out,line.len());
+    out
+}
+
+fn word(line: &[u8], ends: &[usize], i: usize) -> Vec<u8> uses alloc {
+    let mut out: Vec<u8> = vec_new();
+    let start = if i == 0 { 0usize } else { ends[i-1]+1 };
+    put(&mut out,&line[start..ends[i]]);
+    out
+}
+
+fn answer(p: &Image, line: &[u8]) -> Option<()> uses alloc,io {
+    let ends = words(&line);
+    if ends.len() < 3 { return None; }
+    let first = word(&line,&ends,0);
+    let second = word(&line,&ends,1);
+    let name = word(&line,&ends,2);
+    let a = number(&first)?;
+    let b = number(&second)?;
+    let mode = mode_of(&name)?;
+    if mode != equivalence::OBSERVATIONAL && ends.len() > 3 { return None; }
+    let mut paths: Vec<u8> = vec_new();
+    for i in 3usize..ends.len() {
+        let one = word(&line,&ends,i);
+        put(&mut paths,&one);
+        append_byte(&mut paths,10);
+    }
+    let found = equivalence::prove(&p,a,b,mode,&paths);
+    if found.ok { print_bytes(b"yes "); } else { print_bytes(b"no "); }
+    print_bytes(&found.text);
+    println();
+    Some(())
+}
+
+fn run() -> Option<()> uses alloc,env,fs,io {
+    let path = path_argument(1)?;
+    let name = path_argument(2)?;
+    let mut tail = [0u8;1];
+    let more = os_arg(3,&mut tail);
+    if more != -2 { return None; }
+    let input = match std::file_snapshot::read(&path,16777216) {
+        Ok(data) => data,
+        Err(_) => { return None; },
+    };
+    let requests = match std::file_snapshot::read(&name,1048576) {
+        Ok(data) => data,
+        Err(_) => { return None; },
+    };
+    let s = image::schema()?;
+    let ty = wire::named(&s,b"Program")?;
+    let p = image::decode(&s,ty,&input)?;
+    let mut start = 0usize;
+    for i in 0usize..requests.len() {
+        if requests[i] != 10 { continue; }
+        answer(&p,&requests[start..i])?;
+        start = i+1;
+    }
+    if start != requests.len() { return None; }
+    Some(())
+}
+
+fn main() uses alloc,env,fs,io {
+    match run() {
+        Some(_) => {},
+        None => { eprint_bytes(b"equivalence: invalid arguments, image or request\n"); assert false; },
+    }
+}
