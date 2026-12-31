@@ -16,9 +16,9 @@ Each command is one line, run from anywhere:
 | --- | --- | --- |
 | proofs | `cd /Users/takemiyamakoto/soramitsudev/makoto/libraries/pem && XDG_CACHE_HOME=$PWD/target/xdg-cache /Users/takemiyamakoto/soramitsudev/makoto/target/head-d5d61bd/kamotsu --package . check` | passed: 1027 obligations, 0 open; 44 functions, 4 spec functions, 0 lemmas, 36 examples (33 pem + 3 zeroize) |
 | native tests | `cd /Users/takemiyamakoto/soramitsudev/makoto/libraries/pem && XDG_CACHE_HOME=$PWD/target/xdg-cache /Users/takemiyamakoto/soramitsudev/makoto/target/head-d5d61bd/kamotsu --package . test --native` | 36 of 36 pass in the interpreter; 36 agree natively, 0 disagree |
-| conformance | `cd /Users/takemiyamakoto/soramitsudev/makoto/libraries/pem && XDG_CACHE_HOME=$PWD/target/xdg-cache /Users/takemiyamakoto/soramitsudev/makoto/target/head-d5d61bd/kamotsu --package conformance build && /opt/homebrew/bin/python3.12 -I conformance/compare.py` | 451,712 records (141,959 accepted), 51 keys from `openssl genpkey`, 0 mismatches, 0 strict-oracle disagreements, 0 independent problems; short scalars: 15 keys (3 genpkey keys with a zero top byte, found in 667 keys; 12 chosen), 166,376 records, 856 checks against OpenSSL / the p256 0.13 model (532 accepted), 0 disagree; 46 s |
-| conformance, quick | same, with `compare.py --quick` | 131,605 records (30,841 accepted), 9 keys from `openssl genpkey`, 0 mismatches; short scalars: 4 keys, 238 checks against OpenSSL / the p256 0.13 model (133 accepted), 0 disagree |
-| machine code (F3) | `cd /Users/takemiyamakoto/soramitsudev/makoto/libraries/pem && sh conformance/check_branches.sh` | see "Secret handling"; outputs in `target/asm/` |
+| conformance (below) | `compare.py` of revision `924fb0a69` with the frozen build | 451,712 records (141,959 accepted), 51 keys from `openssl genpkey`, 0 mismatches; short scalars: 15 keys (3 genpkey keys with a zero top byte, found in 667 keys; 12 chosen), 166,376 records, 856 checks against OpenSSL or the p256 0.13 rule (532 accepted), 0 disagree |
+| conformance (below), self-hosted compiler | `sh libraries/pem/conformance/compare.sh [LIBRARIES]` from the repository root, 2027-01-01 | `build` and `build-checked`: 451,712 records (141,962 accepted) with 24 keys of each kind, 0 mismatches; 36 examples. The retired `compare.py` gave the same records and answers for the same keys. With the sanitizers and 4 keys of each kind: 282,872 records, 0 mismatches |
+| machine code (F3) | `sh libraries/pem/conformance/check_branches.sh [LIBRARIES]` from the repository root | see "Secret handling" |
 
 The harness build (`--package conformance build`) proves 1166 obligations
 (library, zeroize and harness). The check counts include zeroize's one function
@@ -133,10 +133,12 @@ positions of structure bytes, which are public (the length of a key file is
 visible anyway).
 
 Constant time in that sense, checked in machine code on arm64 and x86_64
-(`sh conformance/check_branches.sh`: release C from the frozen `makotoc
-emit-c --release --library`, the makoto-cgen release flags `-O3 -fwrapv ...`,
-the system clang, each function compiled out of line with its callees
-inlined; the script lists every conditional branch. Read by hand on 2026-12-19:
+([check_branches.sh](conformance/check_branches.sh) compiles the C of the
+self-hosted compiler with the release flags `-O3 -fwrapv ...` and the system
+clang, each function out of line with its callees inlined. It lists every
+conditional branch. It fails if `b64_value` has one, or if `b64_char` has one
+besides the check of its contract (`v <= 63`), which every sextet passes. The numbers
+below are from the C of the frozen `makotoc`, read by hand on 2026-12-19:
 `b64_value`, `b64_char`, `scalar_in_range`, `body` and `write_body` on both
 targets; `copy`, `copy_into` and `ec_output` on arm64 only, through a scan
 for compares on registers loaded from memory, whose hits were all index
@@ -157,6 +159,14 @@ were only counted):
 - `copy`, `copy_into`, `zero_prefix`, `ec_output` (the scalar and public point
   into the caller's buffers): branches only on lengths, counters, index clamps,
   pointer overlap and the public `ok`/`has_public` flags.
+
+The self-hosted C has more branches, because it checks contracts and loop invariants
+when it runs: `scalar_in_range` has 21 on arm64 and 18 on x86_64. In that C the
+conditions of `scalar_in_range`, `copy_into` and `zero_prefix` depend on positions,
+lengths and counters, or compare untouched bytes of the destination with their earlier
+values. `copy` also compares each byte it copied with its source. The two are equal for
+every key, so the outcome is fixed. This was read in the C on 2027-01-01. The branches in the
+machine code were only counted. `body`, `write_body` and `ec_output` were not read again.
 
 Branches that look at secret characters but whose outcome is fixed for every
 accepted text: `body` (the line and padding scan) compares each character with
@@ -205,34 +215,43 @@ Wiping:
 
 ## Conformance
 
-```
-cd /Users/takemiyamakoto/soramitsudev/makoto/libraries/pem
-export XDG_CACHE_HOME=$PWD/target/xdg-cache
-$K --package conformance build
-/opt/homebrew/bin/python3.12 -I conformance/compare.py --quick   # ~131,600 records, under a minute
-/opt/homebrew/bin/python3.12 -I conformance/compare.py           # full run
+```sh
+sh libraries/pem/conformance/compare.sh [LIBRARIES [KEYS]]    # from the repository root
 ```
 
-Oracles: (1) throwaway keys generated per run with the `openssl` CLI in a
-temporary directory that is removed afterwards (Ed25519, P-256 PKCS#8, SEC1 with
-and without public key, SPKI), raw bytes from `openssl pkey -text`, PEM text
-from OpenSSL's writer; every hand-built variant (v2 Ed25519, `[0]`-only SEC1,
-...) is first checked against `openssl pkey`. (2) `strict_accepts`, a regular
-expression plus `base64.b64decode(validate=True)` and a canonical re-encode.
-(3) `reference()`, the profile written again in Python, compared line by line
-including error codes. Corpus: valid keys at many buffer capacities, DER
+`LIBRARIES` is a directory with the pinned `zeroize`, by default this checkout's
+`libraries`. `KEYS` is the number of keys of each kind (24). `BIN` names the
+directory of the [self-hosted tools](../../toolchain/README.md) and `OPENSSL` the
+`openssl` program (4.1.1 so far). `SANITIZE=1` adds AddressSanitizer and
+UndefinedBehaviorSanitizer.
+
+[compare.sh](conformance/compare.sh) builds the [driver](conformance/src/main.mkt) with
+and without the companion contracts and compares every line, including error codes, with
+a [reference](conformance/reference/src/main.mkt) that shares nothing with the library.
+OpenSSL stays an independent peer:
+
+- The script has the `openssl` command make new keys on every run, in a temporary
+  directory that it removes: Ed25519, and P-256 as PKCS#8, as SEC1 with and without the
+  point, and as SPKI. No key is stored here.
+- The raw bytes come from `openssl pkey -text` and the texts from OpenSSL's writer. The
+  reference must build the same DER and the same text.
+- `openssl pkey` must read the same key from the encodings that the reference builds
+  itself (version 2 Ed25519, PKCS#8 without the point or with the curve twice).
+- A text is accepted by `decode` exactly if decoding and encoding it again gives the
+  same text.
+
+Corpus: valid keys at many buffer capacities, DER
 mutations (lengths in non-minimal, indefinite and overlong forms, wrong OIDs
 and look-alike algorithms, versions, trailing bytes, truncation, scalar 0 and
 `n`), PEM mutations (CRLF, missing/extra LF, wrong or mismatched labels,
 headers, long/short lines, bad padding, non-canonical pad bits, whitespace),
 random encode/decode round trips, the `encoded_len` grid, random `read_tlv`.
 
-Short scalars (F2), checked without `reference()`:
+Short scalars (F2), checked with OpenSSL's numbers:
 
 - Keys: (a) keys from `openssl genpkey` whose scalar happens to start with a
-  zero byte (about 1 in 256; the run generates keys until it has 1 (quick) or
-  3 (full), at most 1500/6000 tries, and prints how many it needed); (b) 3
-  (quick) or 12 (full) scalars chosen with 1 to 10 leading zero bytes, for
+  zero byte (about 1 in 256; the run generates keys until it has 3, at most 6,000,
+  and prints how many it needed); (b) 12 scalars chosen with 1 to 10 leading zero bytes, for
   which OpenSSL computes the public point and writes SEC1 and PKCS#8, DER and
   PEM. OpenSSL's own 32-byte encodings must equal the ones built here.
 - Forms: every `privateKey` length the scalar allows, 24..32 (accepted), plus
@@ -243,14 +262,12 @@ Short scalars (F2), checked without `reference()`:
   scalar and point from every form.
 - Expected answers: for accepted lengths, the scalar and point OpenSSL
   printed, laid out as the harness prints them; for the rest, a refusal. The
-  verdict comes from `p256_0_13_scalar`, a transcription of
-  `SecretKey::from_slice`/`from_bytes`, which is also applied to 18 edge values
-  (all-zero, 1, all-0xff at 24, 31, 32 bytes, n-1, n, 23 and 33 bytes, empty).
-- DER and PEM mutations of every short form go through the ordinary reference
-  comparison.
+  same holds for 18 edge values, with the verdict of p256 0.13's
+  `SecretKey::from_slice` and `from_bytes` written beside each (all-zero, 1, all-0xff at 24, 31, 32 bytes, n-1, n, 23 and 33 bytes, empty).
+- DER and PEM mutations of every short form go through the ordinary comparison.
 - OpenSSL 4.1 reads every length (and `pkey -text` even prints a zero or `n`
   scalar), so it is not an oracle for refusals; the run counts the encodings
-  OpenSSL reads and p256 0.13 refuses (32 in the quick run).
+  OpenSSL reads and p256 0.13 refuses.
 
 Deliberate differences from the Rust crates:
 

@@ -1,0 +1,586 @@
+// The records for the driver, from the keys that OpenSSL made.
+use answer::DECODE;
+use answer::ED_PRIVATE;
+use answer::ED_PRIVATE_PEM;
+use answer::ED_PUBLIC;
+use answer::ED_PUBLIC_PEM;
+use answer::ELEMENT;
+use answer::ENCODE;
+use answer::LENGTH;
+use answer::P256_PRIVATE;
+use answer::P256_PRIVATE_PEM;
+use answer::P256_PUBLIC;
+use answer::P256_PUBLIC_PEM;
+use answer::P256_SEC1;
+use answer::P256_SEC1_PEM;
+use der::EC_ALG;
+use der::ED_ALG;
+use der::LONGER;
+use der::MINIMAL;
+use der::NO_PART;
+use der::P256_CURVE;
+use der::add;
+use der::bits;
+use der::byte;
+use der::element;
+use der::joined;
+use der::put;
+use mutate::Target;
+use mutate::plain;
+use mutate::record;
+use random::Random;
+use random::below;
+use random::bytes;
+
+const PRIVATE: [u8; 11] = b"PRIVATE KEY";
+const PUBLIC: [u8; 10] = b"PUBLIC KEY";
+const SEC1: [u8; 14] = b"EC PRIVATE KEY";
+const CAPACITIES: [usize; 8] = [0, 31, 32, 39, 64, 65, 70, 8192];
+const MUTATIONS: usize = 12;
+const SHORT_MUTATIONS: usize = 6;
+
+/// The leading zeros of the scalars that OpenSSL does not choose.
+const ZEROS: [usize; 12] = [1, 2, 8, 9, 3, 7, 10, 4, 5, 6, 1, 2];
+
+/// Scalar number `n` from 1 on: below 2^(8 * (32 - zeros)), and its first byte
+/// after the zeros is not zero.
+pub fn chosen(r: &mut Random, n: usize) -> Vec<u8> uses alloc
+    requires n >= 1 && n <= 12
+{
+    let size = 32 - ZEROS[n - 1];
+    let mut out: Vec<u8> = vec_new();
+    for _i in size..32 { byte(&mut out, 0); }
+    let mut top: u8 = 255;
+    let mut tries: usize = 1000;
+    let mut drawn: Vec<u8> = vec_new();
+    let mut start: usize = 0;
+    while top == 255 && tries > 0
+        decreases tries
+    {
+        let next = bytes(&mut r, size);
+        start = drawn.len();
+        add(&mut drawn, &next);
+        top = next[size - 1];
+        tries -= 1;
+    }
+    byte(&mut out, top +% 1);
+    for i in 1..size { byte(&mut out, drawn[start + size - 1 - i]); }
+    return out;
+}
+
+fn with_every_reader(text: &[u8]) uses io, alloc {
+    let readers: [u8; 5] = [ED_PUBLIC_PEM, ED_PRIVATE_PEM, P256_PUBLIC_PEM, P256_PRIVATE_PEM, P256_SEC1_PEM];
+    for i in 0usize..5 { plain(readers[i], &text); }
+}
+
+// The test keys of the services.
+fn services() uses io, alloc {
+    let public = b"-----BEGIN PUBLIC KEY-----\nMCowBQYDK2VwAyEAQehlFqappiwSQvk35Sw/AFSG5WCSLrNGilao0RB+5TY=\n-----END PUBLIC KEY-----\n";
+    let private = b"-----BEGIN PRIVATE KEY-----\nMC4CAQAwBQYDK2VwBCIEIBUC6/siDSRhvkA2B+nU2MeH6/ULZ6VmHRYKaC93i4Lk\n-----END PRIVATE KEY-----\n";
+    let prime = b"-----BEGIN PUBLIC KEY-----\nMFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEbU1eQSV3K5E268E6zZriwuIsoT2P\n2oPSzYI6f1TZQb2ugroxVqcK2c/mPVsqdD6D+hbUNZMUnghwHs3j2O4NCQ==\n-----END PUBLIC KEY-----\n";
+    with_every_reader(&public);
+    with_every_reader(&private);
+    with_every_reader(&prime);
+}
+
+fn text_record(op: u8, label: &[u8], d: &[u8]) uses io, alloc {
+    let text = armor::encode(&label, &d);
+    plain(op, &text);
+}
+
+fn target(op: u8, decoded: bool) -> Target { Target { op: op, decoded: decoded } }
+
+fn edwards_lookalikes(k: &openssl::Edwards) uses io, alloc {
+    let longer = joined(&k.point, b"\x00");
+    let x25519 = der::spki(&der::X25519_ALG, b"", &k.point, 0, NO_PART);
+    let ed448 = der::spki(&der::ED448_ALG, b"", &k.point, 0, NO_PART);
+    let unused = der::spki(&ED_ALG, b"", &k.point, 1, NO_PART);
+    let parameters = der::spki(&ED_ALG, b"\x05\x00", &k.point, 0, NO_PART);
+    let more = der::spki(&ED_ALG, b"", &longer, 0, NO_PART);
+    let less = der::spki(&ED_ALG, b"", &k.point[0..31], 0, NO_PART);
+    let outer = der::spki(&ED_ALG, b"", &k.point, 0, der::OUTER);
+    let inner = der::spki(&ED_ALG, b"", &k.point, 0, der::BITS);
+    plain(ED_PUBLIC, &x25519);
+    plain(ED_PUBLIC, &ed448);
+    plain(ED_PUBLIC, &unused);
+    plain(ED_PUBLIC, &parameters);
+    plain(ED_PUBLIC, &more);
+    plain(ED_PUBLIC, &less);
+    plain(ED_PUBLIC, &outer);
+    plain(ED_PUBLIC, &inner);
+    let attributes = joined(&k.private, b"\xa0\x00");
+    let no_public = der::ed_pkcs8(1, &ED_ALG, &k.seed, b"");
+    let content = joined(b"\x00", &k.point);
+    let tagged = element(129, &content, MINIMAL);
+    let version = der::ed_pkcs8(0, &ED_ALG, &k.seed, &tagged);
+    let string = bits(0, &k.point, MINIMAL);
+    let wrapped = element(161, &string, MINIMAL);
+    let explicit = der::ed_pkcs8(1, &ED_ALG, &k.seed, &wrapped);
+    let other = der::ed_pkcs8(0, &der::X25519_ALG, &k.seed, b"");
+    plain(ED_PRIVATE, &attributes);
+    plain(ED_PRIVATE, &no_public);
+    plain(ED_PRIVATE, &version);
+    plain(ED_PRIVATE, &explicit);
+    plain(ED_PRIVATE, &other);
+}
+
+fn edwards(r: &mut Random, k: &openssl::Edwards) uses io, alloc {
+    for i in 0usize..8 {
+        record(ED_PUBLIC, b"", CAPACITIES[i], &k.public);
+        record(ED_PRIVATE, b"", CAPACITIES[i], &k.private);
+        record(ED_PUBLIC_PEM, b"", CAPACITIES[i], &k.public_text);
+        record(ED_PRIVATE_PEM, b"", CAPACITIES[i], &k.private_text);
+    }
+    let v2 = der::ed_pkcs8_v2(&k.seed, &k.point);
+    plain(ED_PRIVATE, &v2);
+    text_record(ED_PRIVATE_PEM, &PRIVATE, &v2);
+    record(ENCODE, &PUBLIC, 8192, &k.public);
+    record(ENCODE, &PRIVATE, 8192, &k.private);
+    plain(ED_PUBLIC, &k.public);
+    mutate::der(&mut r, ED_PUBLIC, &k.public, MUTATIONS);
+    plain(ED_PRIVATE, &k.private);
+    plain(ED_PRIVATE, &v2);
+    mutate::der(&mut r, ED_PRIVATE, &k.private, MUTATIONS);
+    mutate::der(&mut r, ED_PRIVATE, &v2, MUTATIONS);
+    let public = target(ED_PUBLIC_PEM, true);
+    let private = target(ED_PRIVATE_PEM, true);
+    mutate::pem(&mut r, &public, &PUBLIC, &k.public_text, MUTATIONS);
+    mutate::pem(&mut r, &private, &PRIVATE, &k.private_text, MUTATIONS);
+    edwards_lookalikes(&k);
+}
+
+fn sec1(d: &[u8]) uses io, alloc {
+    plain(P256_SEC1, &d);
+    text_record(P256_SEC1_PEM, &SEC1, &d);
+}
+
+fn sec1_with(scalar: &[u8], point: &[u8], curve: &[u8], version: u8) uses io, alloc {
+    let d = der::ec_key(version, &scalar, &curve, &point, NO_PART, MINIMAL);
+    sec1(&d);
+}
+
+fn point_with(first: u8, point: &[u8]) -> Vec<u8> uses alloc {
+    let one: [u8; 1] = [first];
+    let out = joined(&one, &point);
+    return out;
+}
+
+// The order plus `offset` minus 1.
+fn near_order(offset: u8) -> [u8; 32] {
+    let mut out = keys::ORDER;
+    out[31] = out[31] - 1 + offset;
+    return out;
+}
+
+// ECPrivateKey from its parts after the version and the scalar.
+fn sec1_parts(k: &openssl::Prime, parts: &[u8]) uses io, alloc {
+    let mut inside: Vec<u8> = vec_new();
+    add(&mut inside, b"\x02\x01\x01");
+    put(&mut inside, 4, &k.scalar, MINIMAL);
+    add(&mut inside, &parts);
+    let d = element(48, &inside, MINIMAL);
+    sec1(&d);
+}
+
+fn sec1_variants(k: &openssl::Prime) uses io, alloc {
+    let zeros = [0u8; 32];
+    let mut one = [0u8; 32];
+    one[31] = 1;
+    let below_order = near_order(0);
+    let above_order = near_order(2);
+    let even = point_with(2, &k.point[1..33]);
+    let odd = point_with(3, &k.point[1..33]);
+    let hybrid = point_with(6, &k.point[1..65]);
+    let longer = point_with(0, &k.scalar);
+    sec1_with(&k.scalar, &k.point, &P256_CURVE, 1);
+    sec1_with(&k.scalar, b"", &P256_CURVE, 1);
+    sec1_with(&k.scalar, &k.point, b"", 1);
+    sec1_with(&k.scalar, b"", b"", 1);
+    sec1_with(&k.scalar, &k.point, &der::SECP384R1, 1);
+    sec1_with(&k.scalar, &k.point, &P256_CURVE, 0);
+    sec1_with(&k.scalar, &k.point, &P256_CURVE, 2);
+    sec1_with(&k.scalar, &even, &P256_CURVE, 1);
+    sec1_with(&k.scalar, &odd, &P256_CURVE, 1);
+    sec1_with(&k.scalar, &hybrid, &P256_CURVE, 1);
+    sec1_with(&k.scalar[1..32], &k.point, &P256_CURVE, 1);
+    sec1_with(&longer, &k.point, &P256_CURVE, 1);
+    sec1_with(&zeros, &k.point, &P256_CURVE, 1);
+    sec1_with(&keys::ORDER, &k.point, &P256_CURVE, 1);
+    sec1_with(&below_order, &k.point, &P256_CURVE, 1);
+    sec1_with(&above_order, &k.point, &P256_CURVE, 1);
+    sec1_with(&one, &k.point, &P256_CURVE, 1);
+    let parts: [u8; 5] = [der::OUTER, der::SCALAR, der::CURVE, der::PUBLIC, der::BITS];
+    for i in 0usize..5 {
+        let d = der::ec_key(1, &k.scalar, &P256_CURVE, &k.point, parts[i], LONGER);
+        sec1(&d);
+    }
+    let indefinite = der::ec_key(1, &k.scalar, &P256_CURVE, &k.point, der::OUTER, der::INDEFINITE);
+    sec1(&indefinite);
+    let trailing = joined(&k.sec1, b"\x00");
+    sec1(&trailing);
+    let string = bits(0, &k.point, MINIMAL);
+    let public = element(161, &string, MINIMAL);
+    let curve = element(160, &P256_CURVE, MINIMAL);
+    let swapped = joined(&public, &curve);
+    sec1_parts(&k, &swapped);
+    let unknown = joined(&curve, b"\xa2\x00");
+    sec1_parts(&k, &unknown);
+    let more_curve = joined(&P256_CURVE, b"\x00");
+    let wide_curve = element(160, &more_curve, MINIMAL);
+    sec1_parts(&k, &wide_curve);
+    let more_string = joined(&string, b"\x00");
+    let wide_public = element(161, &more_string, MINIMAL);
+    sec1_parts(&k, &wide_public);
+    let unused = bits(1, &k.point, MINIMAL);
+    let unused_public = element(161, &unused, MINIMAL);
+    sec1_parts(&k, &unused_public);
+    let octets = element(4, &k.scalar, MINIMAL);
+    let wide_version = joined(b"\x30\x26\x02\x02\x00\x01", &octets);
+    sec1(&wide_version);
+    let no_version = joined(b"\x30\x25\x05\x01\x01", &octets);
+    sec1(&no_version);
+}
+
+fn pkcs8(d: &[u8]) uses io, alloc {
+    plain(P256_PRIVATE, &d);
+    text_record(P256_PRIVATE_PEM, &PRIVATE, &d);
+}
+
+fn pkcs8_with(version: u8, alg: &[u8], curve: &[u8], key: &[u8], extra: &[u8], odd: u8) uses io, alloc {
+    let d = der::pkcs8(version, &alg, &curve, &key, &extra, odd);
+    pkcs8(&d);
+}
+
+fn pkcs8_variants(k: &openssl::Prime) uses io, alloc {
+    let zeros = [0u8; 32];
+    let inner = der::inner(&k.scalar, &k.point);
+    let bare = der::inner(&k.scalar, b"");
+    let content = joined(b"\x00", &k.point);
+    let tagged = element(129, &content, MINIMAL);
+    let trailing_inner = joined(&inner, b"\x00");
+    let other_curve = der::ec_key(1, &k.scalar, &der::SECP384R1, &k.point, NO_PART, MINIMAL);
+    let zero = der::inner(&zeros, &k.point);
+    pkcs8_with(0, &EC_ALG, &P256_CURVE, &inner, b"", NO_PART);
+    pkcs8_with(0, &EC_ALG, &P256_CURVE, &bare, b"", NO_PART);
+    pkcs8_with(0, &EC_ALG, &P256_CURVE, &k.sec1, b"", NO_PART);
+    pkcs8_with(1, &EC_ALG, &P256_CURVE, &inner, b"", NO_PART);
+    pkcs8_with(0, &EC_ALG, &der::SECP256K1, &inner, b"", NO_PART);
+    pkcs8_with(0, &EC_ALG, &der::SECP384R1, &inner, b"", NO_PART);
+    pkcs8_with(0, &EC_ALG, b"", &inner, b"", NO_PART);
+    pkcs8_with(0, &der::RSA_ALG, b"", &inner, b"", NO_PART);
+    pkcs8_with(0, &EC_ALG, &P256_CURVE, &inner, b"\xa0\x00", NO_PART);
+    pkcs8_with(0, &EC_ALG, &P256_CURVE, &inner, &tagged, NO_PART);
+    pkcs8_with(0, &EC_ALG, &P256_CURVE, &inner, b"", der::OUTER);
+    pkcs8_with(0, &EC_ALG, &P256_CURVE, &inner, b"", der::ALGORITHM);
+    pkcs8_with(0, &EC_ALG, &P256_CURVE, &inner, b"", der::OCTETS);
+    let trailing = joined(&k.private, b"\x00");
+    pkcs8(&trailing);
+    pkcs8_with(0, &EC_ALG, &P256_CURVE, &trailing_inner, b"", NO_PART);
+    pkcs8_with(0, &EC_ALG, &P256_CURVE, &other_curve, b"", NO_PART);
+    pkcs8_with(0, &EC_ALG, &P256_CURVE, &zero, b"", NO_PART);
+}
+
+fn public_with(curve: &[u8], point: &[u8], unused: u8, odd: u8) uses io, alloc {
+    let d = der::spki(&EC_ALG, &curve, &point, unused, odd);
+    plain(P256_PUBLIC, &d);
+}
+
+fn public_variants(k: &openssl::Prime) uses io, alloc {
+    let even = point_with(2, &k.point[1..33]);
+    let hybrid = point_with(6, &k.point[1..65]);
+    let trailing = joined(&k.public, b"\x00");
+    public_with(&P256_CURVE, &even, 0, NO_PART);
+    public_with(&der::SECP256K1, &k.point, 0, NO_PART);
+    public_with(&P256_CURVE, &k.point, 1, NO_PART);
+    public_with(&P256_CURVE, &k.point, 0, der::OUTER);
+    public_with(&P256_CURVE, &hybrid, 0, NO_PART);
+    public_with(b"", &k.point, 0, NO_PART);
+    plain(P256_PUBLIC, &trailing);
+}
+
+fn prime(r: &mut Random, k: &openssl::Prime) uses io, alloc {
+    for i in 0usize..8 {
+        record(P256_PUBLIC, b"", CAPACITIES[i], &k.public);
+        record(P256_PRIVATE, b"", CAPACITIES[i], &k.private);
+        record(P256_SEC1, b"", CAPACITIES[i], &k.sec1);
+        record(P256_PUBLIC_PEM, b"", CAPACITIES[i], &k.public_text);
+        record(P256_PRIVATE_PEM, b"", CAPACITIES[i], &k.private_text);
+        record(P256_SEC1_PEM, b"", CAPACITIES[i], &k.sec1_text);
+    }
+    plain(P256_SEC1, &k.bare);
+    plain(P256_SEC1_PEM, &k.bare_text);
+    record(ENCODE, &PUBLIC, 8192, &k.public);
+    record(ENCODE, &PRIVATE, 8192, &k.private);
+    record(ENCODE, &SEC1, 8192, &k.sec1);
+    sec1_variants(&k);
+    pkcs8_variants(&k);
+    public_variants(&k);
+    plain(P256_PUBLIC, &k.public);
+    mutate::der(&mut r, P256_PUBLIC, &k.public, MUTATIONS);
+    plain(P256_PRIVATE, &k.private);
+    mutate::der(&mut r, P256_PRIVATE, &k.private, MUTATIONS);
+    plain(P256_SEC1, &k.sec1);
+    mutate::der(&mut r, P256_SEC1, &k.sec1, MUTATIONS);
+    let private = target(P256_PRIVATE_PEM, true);
+    let whole = target(P256_SEC1_PEM, false);
+    let public = target(P256_PUBLIC_PEM, false);
+    mutate::pem(&mut r, &private, &PRIVATE, &k.private_text, MUTATIONS);
+    mutate::pem(&mut r, &whole, &SEC1, &k.sec1_text, MUTATIONS);
+    mutate::pem(&mut r, &public, &PUBLIC, &k.public_text, MUTATIONS);
+}
+
+// One of seven labels.
+fn label(out: &mut Vec<u8>, i: usize) uses alloc {
+    if i == 0 { add(&mut out, &PUBLIC); }
+    if i == 1 { add(&mut out, &PRIVATE); }
+    if i == 2 { add(&mut out, &SEC1); }
+    if i == 3 { add(&mut out, b"CERTIFICATE"); }
+    if i == 4 { add(&mut out, b"X"); }
+    if i == 5 { add(&mut out, b"A-B C"); }
+    if i == 6 {
+        for _i in 0usize..64 { byte(&mut out, 120); }
+    }
+}
+
+fn round_trip(r: &mut Random, n: usize) uses io, alloc {
+    let mut d: Vec<u8> = vec_new();
+    let mut name: Vec<u8> = vec_new();
+    for _i in 0usize..n {
+        let c = below(&mut r, 256) as u8;
+        byte(&mut d, c);
+    }
+    let i = below(&mut r, 7);
+    label(&mut name, i);
+    let text = armor::encode(&name, &d);
+    record(ENCODE, &name, 16384, &d);
+    record(ENCODE, &name, text.len() - 1, &d);
+    record(ENCODE, &name, text.len(), &d);
+    record(DECODE, &name, 8192, &text);
+    record(DECODE, &name, n, &text);
+    record(DECODE, &name, n - 1, &text);
+    record(DECODE, b"OTHER", 8192, &text);
+    if n < 150 {
+        let decode = target(DECODE, true);
+        mutate::pem(&mut r, &decode, &name, &text, 2);
+    }
+}
+
+fn wrong_label(name: &[u8]) uses io, alloc {
+    let text = armor::encode(&name, b"\x30\x00");
+    record(ENCODE, &name, 16384, b"\x30\x00");
+    record(DECODE, &name, 8192, &text);
+}
+
+fn wrong_labels() uses io, alloc {
+    let long = [120u8; 65];
+    wrong_label(b"");
+    wrong_label(b" A");
+    wrong_label(b"A ");
+    wrong_label(b"A  B");
+    wrong_label(b"A--B");
+    wrong_label(b"A- B");
+    wrong_label(b"-A");
+    wrong_label(b"A-");
+    wrong_label(&long);
+    wrong_label(b"A\tB");
+    wrong_label(b"\xc3\xa9");
+    wrong_label(b"A\x7fB");
+    record(ENCODE, b"X", 16384, b"");
+}
+
+const LONG: [usize; 6] = [255, 256, 257, 1000, 3000, 6000];
+const DER_LENGTHS: [usize; 14] = [0, 1, 2, 3, 4, 47, 48, 49, 50, 51, 96, 97, 4095, 65534];
+
+fn zeros(n: usize) -> Vec<u8> uses alloc {
+    let mut out: Vec<u8> = vec_new();
+    for _i in 0usize..n { byte(&mut out, 0); }
+    return out;
+}
+
+fn envelopes(r: &mut Random) uses io, alloc {
+    for n in 1usize..200 { round_trip(&mut r, n); }
+    for i in 0usize..6 { round_trip(&mut r, LONG[i]); }
+    for i in 0usize..72 { round_trip(&mut r, 200 + 7 * i); }
+    wrong_labels();
+    for n in 0usize..70 {
+        for i in 0usize..14 {
+            let d = zeros(DER_LENGTHS[i]);
+            record(LENGTH, b"", n, &d);
+        }
+    }
+}
+
+const TAGS_AND_LENGTHS: [u8; 14] = [0, 1, 2, 4, 31, 48, 127, 128, 129, 130, 131, 132, 133, 255];
+const CONTENTS: [usize; 7] = [0, 1, 127, 128, 255, 256, 300];
+
+fn long_element(length: &[u8]) uses io, alloc {
+    let mut d: Vec<u8> = vec_new();
+    let content = zeros(300);
+    byte(&mut d, 4);
+    add(&mut d, &length);
+    add(&mut d, &content);
+    record(ELEMENT, b"", 0, &d);
+}
+
+fn elements(r: &mut Random) uses io, alloc {
+    for _i in 0usize..20000 {
+        let mut d: Vec<u8> = vec_new();
+        let n = below(&mut r, 12);
+        for _k in 0usize..n {
+            let any = below(&mut r, 256) as u8;
+            let k = below(&mut r, 15);
+            let c: u8 = if k < 14 { TAGS_AND_LENGTHS[k] } else { any };
+            byte(&mut d, c);
+        }
+        record(ELEMENT, b"", 0, &d);
+    }
+    for i in 0usize..7 {
+        let content = zeros(CONTENTS[i]);
+        let written: [u8; 3] = [MINIMAL, LONGER, der::INDEFINITE];
+        for form in 0usize..3 {
+            let d = element(4, &content, written[form]);
+            record(ELEMENT, b"", 0, &d);
+        }
+        let whole = element(4, &content, MINIMAL);
+        let more = joined(&whole, b"\x00");
+        record(ELEMENT, b"", 0, &whole[0..whole.len() - 1]);
+        record(ELEMENT, b"", 0, &more);
+    }
+    long_element(b"\x84\x00\x00\x00\x80");
+    long_element(b"\x84\x01\x00\x00\x00");
+    long_element(b"\x85\x01\x00\x00\x00\x00");
+    long_element(b"\x81\x7f");
+    long_element(b"\x82\x00\x80");
+    long_element(b"\x82\x01\x00");
+}
+
+/// Checks of the reference against OpenSSL's numbers and the rule for lengths.
+pub struct Checks {
+    pub total: u64,
+    pub accepted: u64,
+    pub wrong: u64,
+}
+
+// Write a record. Its answer must be a refusal, or this scalar and point.
+fn known(c: &mut Checks, op: u8, d: &[u8], capacity: usize, accept: bool, scalar: &[u8], point: &[u8]) uses io, alloc {
+    record(op, b"", capacity, &d);
+    let mut out = std::byte_writer::writer();
+    let mut wanted = std::byte_writer::writer();
+    answer::line(&mut out, op, b"", capacity, &d);
+    if accept { answer::known_key(&mut wanted, &scalar, &point, capacity); } else { std::byte_writer::put(&mut wanted, b"E "); }
+    let line: Vec<u8> = match std::byte_writer::take(&mut out) {
+        Some(v) => v,
+        None => { return; }
+    };
+    let start: Vec<u8> = match std::byte_writer::take(&mut wanted) {
+        Some(v) => v,
+        None => { return; }
+    };
+    c.total += 1;
+    if line[0] == 79 { c.accepted += 1; }
+    if !std::bytes::starts_with(&line, &start) || (accept && line.len() != start.len()) { c.wrong += 1; }
+}
+
+fn known_text(c: &mut Checks, op: u8, label: &[u8], d: &[u8], accept: bool, scalar: &[u8], point: &[u8]) uses io, alloc {
+    let text = armor::encode(&label, &d);
+    known(&mut c, op, &text, 8192, accept, &scalar, &point);
+}
+
+const SHORT_CAPACITIES: [usize; 3] = [8192, 32, 31];
+
+fn short_key(r: &mut Random, c: &mut Checks, k: &openssl::Short) uses io, alloc {
+    let most: usize = if k.zeros < 8 { k.zeros } else { 8 };
+    for length in 32 - k.zeros..35 {
+        let accept = length >= 24 && length <= 32;
+        let whole = forms::short_form(&k, length, 0);
+        let bare = forms::short_form(&k, length, 1);
+        let private = forms::short_form(&k, length, 2);
+        let bare_private = forms::short_form(&k, length, 3);
+        let capacities: usize = if length == 32 - most { 3 } else { 1 };
+        for i in 0usize..capacities {
+            known(&mut c, P256_SEC1, &whole, SHORT_CAPACITIES[i], accept, &k.scalar, &k.point);
+            known(&mut c, P256_PRIVATE, &private, SHORT_CAPACITIES[i], accept, &k.scalar, &k.point);
+        }
+        known(&mut c, P256_SEC1, &bare, 8192, accept, &k.scalar, b"");
+        known(&mut c, P256_PRIVATE, &bare_private, 8192, accept, &k.scalar, b"");
+        known_text(&mut c, P256_SEC1_PEM, &SEC1, &whole, accept, &k.scalar, &k.point);
+        known_text(&mut c, P256_PRIVATE_PEM, &PRIVATE, &private, accept, &k.scalar, &k.point);
+        known_text(&mut c, P256_PRIVATE_PEM, &PRIVATE, &bare_private, accept, &k.scalar, b"");
+        if accept && length < 32 {
+            let text = armor::encode(&PRIVATE, &private);
+            let op = target(P256_PRIVATE_PEM, false);
+            mutate::der(&mut r, P256_SEC1, &whole, SHORT_MUTATIONS);
+            mutate::der(&mut r, P256_PRIVATE, &private, SHORT_MUTATIONS);
+            mutate::pem(&mut r, &op, &PRIVATE, &text, SHORT_MUTATIONS);
+        }
+    }
+}
+
+// A scalar at an edge of p256 0.13's rule: 24 to 32 bytes, from 1 to the order
+// minus 1.
+fn edge(c: &mut Checks, scalar: &[u8], accept: bool) uses io, alloc {
+    let mut padded: Vec<u8> = vec_new();
+    for _i in scalar.len()..32 { byte(&mut padded, 0); }
+    add(&mut padded, &scalar);
+    let whole = der::sec1(&scalar, b"");
+    let bare = der::inner(&scalar, b"");
+    let private = der::p256_pkcs8(&bare);
+    known(&mut c, P256_SEC1, &whole, 8192, accept, &padded, b"");
+    known(&mut c, P256_PRIVATE, &private, 8192, accept, &padded, b"");
+    known_text(&mut c, P256_SEC1_PEM, &SEC1, &bare, accept, &padded, b"");
+}
+
+fn edges(c: &mut Checks) uses io, alloc {
+    let zero = [0u8; 33];
+    let mut one = [0u8; 33];
+    let mut high = [255u8; 33];
+    let ones = [1u8; 1];
+    let below_order = near_order(0);
+    let longer = joined(b"\x00", &below_order);
+    let sixteen = [1u8; 16];
+    one[32] = 1;
+    high[0] = 0;
+    edge(&mut c, &zero[0..24], false);
+    edge(&mut c, &one[9..33], true);
+    edge(&mut c, &high[1..25], true);
+    edge(&mut c, &high[0..24], true);
+    edge(&mut c, &high[1..32], true);
+    edge(&mut c, &zero[0..31], false);
+    edge(&mut c, &one[2..33], true);
+    edge(&mut c, &zero[0..32], false);
+    edge(&mut c, &one[1..33], true);
+    edge(&mut c, &below_order, true);
+    edge(&mut c, &keys::ORDER, false);
+    edge(&mut c, &one[10..33], false);
+    edge(&mut c, &high[1..24], false);
+    edge(&mut c, &longer, false);
+    edge(&mut c, &one, false);
+    edge(&mut c, b"", false);
+    edge(&mut c, &ones, false);
+    edge(&mut c, &sixteen, false);
+}
+
+/// Write all records. `keys` is the number of keys of each kind.
+pub fn write(directory: &[u8], keys: usize) -> Checks uses io, fs, alloc {
+    let mut r = random::random(20261218);
+    let mut c = Checks { total: 0, accepted: 0, wrong: 0 };
+    // The draws of the chosen scalars come first.
+    for n in 1usize..13 { let _drawn = chosen(&mut r, n); }
+    services();
+    for n in 1..keys + 1 {
+        let k = openssl::edwards(&directory, n);
+        if !k.ok { c.wrong += 1; } else { edwards(&mut r, &k); }
+    }
+    for n in 1..keys + 1 {
+        let k = openssl::prime(&directory, n);
+        if !k.ok { c.wrong += 1; } else { prime(&mut r, &k); }
+    }
+    envelopes(&mut r);
+    elements(&mut r);
+    for n in 1..forms::SHORT_KEYS + 1 {
+        let k = openssl::short(&directory, n);
+        if !k.ok { c.wrong += 1; } else { short_key(&mut r, &mut c, &k); }
+    }
+    edges(&mut c);
+    return c;
+}

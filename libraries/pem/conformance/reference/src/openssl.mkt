@@ -1,0 +1,174 @@
+// The keys that compare.sh has OpenSSL make, and OpenSSL's view of keys that
+// this reference builds. NAME-N.text is the output of `openssl pkey -text`.
+//   ed-N.key ed-N.pub       an Ed25519 key in PKCS#8 and SPKI
+//   ec-N.key ec-N.pub ec-N.sec1 ec-N.nopub
+//                           a P-256 key in PKCS#8, SPKI and SEC1
+//   short-N.sec1 short-N.key short-N.sec1der short-N.keyder
+//                           a P-256 key whose scalar starts with zeros
+use der::add;
+use der::byte;
+use std::bytes::equal;
+
+const LIMIT: usize = 65536;
+
+/// DIRECTORY/NAME-N.KIND
+pub fn path(directory: &[u8], name: &[u8], n: usize, kind: &[u8]) -> Vec<u8> uses alloc {
+    let mut out: Vec<u8> = vec_new();
+    add(&mut out, &directory);
+    byte(&mut out, 47);
+    add(&mut out, &name);
+    byte(&mut out, 45);
+    let _added = std::bytes::append_decimal(&mut out, n as u64);
+    byte(&mut out, 46);
+    add(&mut out, &kind);
+    return out;
+}
+
+/// The file, or nothing.
+pub fn file(directory: &[u8], name: &[u8], n: usize, kind: &[u8]) -> Vec<u8> uses fs, alloc {
+    let place = path(&directory, &name, n, &kind);
+    let data: Vec<u8> = match std::fs::read(&place, LIMIT) {
+        Ok(v) => v,
+        Err(_) => { return vec_new(); }
+    };
+    return data;
+}
+
+fn hex_value(c: u8) -> u8 {
+    if c >= 48 && c <= 57 { return c - 48; }
+    if c >= 97 && c <= 102 { return c - 87; }
+    16
+}
+
+/// The bytes under `name:` in OpenSSL's text: indented lines of pairs with
+/// colons between them.
+pub fn field(text: &[u8], name: &[u8]) -> Vec<u8> uses alloc {
+    let mut out: Vec<u8> = vec_new();
+    let mut inside = false;
+    let mut start: usize = 0;
+    while start < text.len()
+        decreases text.len() - start
+    {
+        let mut end = start;
+        while end < text.len() && text[end] != 10
+            decreases text.len() - end
+        { end += 1; }
+        if end - start < 4 || !equal(&text[start..start + 4], b"    ") {
+            inside = equal(&text[start..end], &name);
+        } else if inside {
+            for i in start..end {
+                if i + 1 < end && hex_value(text[i]) < 16 && hex_value(text[i + 1]) < 16 && (text[i - 1] == 32 || text[i - 1] == 58) {
+                    byte(&mut out, hex_value(text[i]) * 16 + hex_value(text[i + 1]));
+                }
+            }
+        }
+        start = end + 1;
+    }
+    return out;
+}
+
+/// The private number in 32 bytes. OpenSSL may write more or fewer zeros.
+pub fn scalar(text: &[u8]) -> Vec<u8> uses alloc {
+    let written = field(&text, b"priv:");
+    let mut first: usize = 0;
+    while first < written.len() && written[first] == 0
+        decreases written.len() - first
+    { first += 1; }
+    let mut out: Vec<u8> = vec_new();
+    for _i in written.len() - first..32 { byte(&mut out, 0); }
+    add(&mut out, &written[first..written.len()]);
+    return out;
+}
+
+/// An Ed25519 key. The texts are OpenSSL's, and so are the seed and the point.
+pub struct Edwards {
+    pub ok: bool,
+    pub private_text: Vec<u8>,
+    pub public_text: Vec<u8>,
+    pub private: Vec<u8>,
+    pub public: Vec<u8>,
+    pub seed: Vec<u8>,
+    pub point: Vec<u8>,
+}
+
+pub fn edwards(directory: &[u8], n: usize) -> Edwards uses fs, alloc {
+    let private_text = file(&directory, b"ed", n, b"key");
+    let public_text = file(&directory, b"ed", n, b"pub");
+    let text = file(&directory, b"ed", n, b"text");
+    let private = armor::reencoded(b"PRIVATE KEY", &private_text);
+    let public = armor::reencoded(b"PUBLIC KEY", &public_text);
+    let seed = field(&text, b"priv:");
+    let point = field(&text, b"pub:");
+    let built = der::ed_pkcs8(0, &der::ED_ALG, &seed, b"");
+    let info = der::spki(&der::ED_ALG, b"", &point, 0, der::NO_PART);
+    let ok = seed.len() == 32 && point.len() == 32 && equal(&private, &built) && equal(&public, &info);
+    return Edwards { ok: ok, private_text: private_text, public_text: public_text, private: private, public: public, seed: seed, point: point };
+}
+
+/// A P-256 key.
+pub struct Prime {
+    pub ok: bool,
+    pub private_text: Vec<u8>,
+    pub public_text: Vec<u8>,
+    pub sec1_text: Vec<u8>,
+    pub bare_text: Vec<u8>,
+    pub private: Vec<u8>,
+    pub public: Vec<u8>,
+    pub sec1: Vec<u8>,
+    pub bare: Vec<u8>,
+    pub scalar: Vec<u8>,
+    pub point: Vec<u8>,
+}
+
+pub fn prime(directory: &[u8], n: usize) -> Prime uses fs, alloc {
+    let private_text = file(&directory, b"ec", n, b"key");
+    let public_text = file(&directory, b"ec", n, b"pub");
+    let sec1_text = file(&directory, b"ec", n, b"sec1");
+    let bare_text = file(&directory, b"ec", n, b"nopub");
+    let text = file(&directory, b"ec", n, b"text");
+    let private = armor::reencoded(b"PRIVATE KEY", &private_text);
+    let public = armor::reencoded(b"PUBLIC KEY", &public_text);
+    let sec1 = armor::reencoded(b"EC PRIVATE KEY", &sec1_text);
+    let bare = armor::reencoded(b"EC PRIVATE KEY", &bare_text);
+    let scalar = scalar(&text);
+    let point = field(&text, b"pub:");
+    let inner = der::inner(&scalar, &point);
+    let built = der::p256_pkcs8(&inner);
+    let info = der::spki(&der::EC_ALG, &der::P256_CURVE, &point, 0, der::NO_PART);
+    let whole = der::sec1(&scalar, &point);
+    let without = der::sec1(&scalar, b"");
+    let ok = scalar.len() == 32 && point.len() == 65 && equal(&private, &built) && equal(&public, &info)
+        && equal(&sec1, &whole) && equal(&bare, &without);
+    return Prime { ok: ok, private_text: private_text, public_text: public_text, sec1_text: sec1_text, bare_text: bare_text,
+        private: private, public: public, sec1: sec1, bare: bare, scalar: scalar, point: point };
+}
+
+/// A P-256 key whose scalar starts with zeros.
+pub struct Short {
+    pub ok: bool,
+    pub scalar: Vec<u8>,
+    pub point: Vec<u8>,
+    pub zeros: usize,
+}
+
+pub fn short(directory: &[u8], n: usize) -> Short uses fs, alloc {
+    let text = file(&directory, b"short", n, b"text");
+    let sec1 = file(&directory, b"short", n, b"sec1der");
+    let private = file(&directory, b"short", n, b"keyder");
+    let sec1_text = file(&directory, b"short", n, b"sec1");
+    let private_text = file(&directory, b"short", n, b"key");
+    let scalar = scalar(&text);
+    let point = field(&text, b"pub:");
+    let whole = der::sec1(&scalar, &point);
+    let inner = der::inner(&scalar, &point);
+    let built = der::p256_pkcs8(&inner);
+    let first = armor::encode(b"EC PRIVATE KEY", &sec1);
+    let second = armor::encode(b"PRIVATE KEY", &private);
+    let mut zeros: usize = 0;
+    while zeros < scalar.len() && scalar[zeros] == 0
+        decreases scalar.len() - zeros
+    { zeros += 1; }
+    let ok = scalar.len() == 32 && point.len() == 65 && zeros > 0 && equal(&sec1, &whole) && equal(&private, &built)
+        && equal(&sec1_text, &first) && equal(&private_text, &second);
+    return Short { ok: ok, scalar: scalar, point: point, zeros: zeros };
+}

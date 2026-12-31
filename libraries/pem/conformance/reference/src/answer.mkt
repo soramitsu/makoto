@@ -1,0 +1,215 @@
+// The line that the driver in ../../src/main.mkt must print for a record.
+use der::add;
+use der::byte;
+use keys::Answer;
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::hex_bytes;
+use std::byte_writer::number;
+use std::byte_writer::put;
+use std::byte_writer::take;
+
+pub const DECODE: u8 = 1;
+pub const ENCODE: u8 = 2;
+pub const ED_PUBLIC: u8 = 3;
+pub const ED_PRIVATE: u8 = 4;
+pub const P256_PUBLIC: u8 = 5;
+pub const P256_PRIVATE: u8 = 6;
+pub const P256_SEC1: u8 = 7;
+pub const ED_PUBLIC_PEM: u8 = 8;
+pub const ED_PRIVATE_PEM: u8 = 9;
+pub const P256_PUBLIC_PEM: u8 = 10;
+pub const P256_PRIVATE_PEM: u8 = 11;
+pub const P256_SEC1_PEM: u8 = 12;
+pub const ELEMENT: u8 = 13;
+pub const LENGTH: u8 = 14;
+
+pub fn smaller(a: usize, b: usize) -> usize { if a < b { a } else { b } }
+
+fn hex(out: &mut Writer, data: &[u8]) uses alloc {
+    put(&mut out, b" ");
+    if data.len() == 0 { put(&mut out, b"-"); } else { hex_bytes(&mut out, &data, false); }
+}
+
+fn refusal(out: &mut Writer, error: u8) uses alloc {
+    put(&mut out, b"E ");
+    number(&mut out, error as u64);
+}
+
+fn success(out: &mut Writer, n: usize) uses alloc {
+    put(&mut out, b"O ");
+    number(&mut out, n as u64);
+}
+
+// A buffer of the driver: 0xAA after the bytes written.
+fn buffer(out: &mut Writer, data: &[u8], capacity: usize) uses alloc {
+    let mut whole: Vec<u8> = vec_new();
+    add(&mut whole, &data);
+    for _i in data.len()..capacity { byte(&mut whole, 170); }
+    hex(&mut out, &whole);
+}
+
+fn key_line(out: &mut Writer, a: &Answer, first: usize, second: usize) uses alloc {
+    if a.error != 0 {
+        refusal(&mut out, a.error);
+        return;
+    }
+    success(&mut out, a.number);
+    buffer(&mut out, &a.first, first);
+    buffer(&mut out, &a.second, second);
+}
+
+/// The line for a key that has this scalar and point.
+pub fn known_key(out: &mut Writer, scalar: &[u8], point: &[u8], capacity: usize) uses alloc {
+    if capacity < 65 {
+        refusal(&mut out, armor::BUFFER);
+        return;
+    }
+    success(&mut out, point.len());
+    buffer(&mut out, &scalar, 40);
+    buffer(&mut out, &point, smaller(capacity, 70));
+}
+
+fn key(out: &mut Writer, op: u8, d: &[u8], capacity: usize) uses alloc {
+    let first = smaller(capacity, 40);
+    let second = smaller(capacity, 70);
+    if op == ED_PUBLIC {
+        let a = keys::ed_public(&d, first);
+        key_line(&mut out, &a, first, 0);
+    }
+    if op == P256_PUBLIC {
+        let a = keys::p256_public(&d, second);
+        key_line(&mut out, &a, second, 0);
+    }
+    if op == ED_PRIVATE {
+        let a = keys::ed_private(&d, first, second);
+        key_line(&mut out, &a, first, second);
+    }
+    if op == P256_PRIVATE {
+        let a = keys::p256_private(&d, first, second);
+        key_line(&mut out, &a, first, second);
+    }
+    if op == P256_SEC1 {
+        let a = keys::p256_sec1(&d, first, second);
+        key_line(&mut out, &a, first, second);
+    }
+}
+
+// The library decodes the text of a key into 256 bytes.
+fn key_text(out: &mut Writer, op: u8, text: &[u8], capacity: usize) uses alloc {
+    let mut d: Vec<u8> = vec_new();
+    let mut error: u8 = 0;
+    if op == P256_SEC1_PEM { error = armor::decode(&text, b"EC PRIVATE KEY", 256, &mut d); }
+    else if op == ED_PUBLIC_PEM || op == P256_PUBLIC_PEM { error = armor::decode(&text, b"PUBLIC KEY", 256, &mut d); }
+    else { error = armor::decode(&text, b"PRIVATE KEY", 256, &mut d); }
+    if error != 0 { refusal(&mut out, error); } else { key(&mut out, op - 5, &d, capacity); }
+}
+
+fn encoded(out: &mut Writer, label: &[u8], d: &[u8], capacity: usize) uses alloc {
+    if !armor::label_ok(&label) {
+        refusal(&mut out, armor::LABEL);
+        return;
+    }
+    if d.len() < 1 {
+        refusal(&mut out, armor::LENGTH);
+        return;
+    }
+    let text = armor::encode(&label, &d);
+    if text.len() > smaller(capacity, 16384) {
+        refusal(&mut out, armor::BUFFER);
+        return;
+    }
+    success(&mut out, text.len());
+    hex(&mut out, &text);
+    put(&mut out, b" -");
+}
+
+fn decoded(out: &mut Writer, label: &[u8], text: &[u8], capacity: usize) uses alloc {
+    let mut d: Vec<u8> = vec_new();
+    let error = armor::decode(&text, &label, smaller(capacity, 8192), &mut d);
+    if error != 0 {
+        refusal(&mut out, error);
+        return;
+    }
+    success(&mut out, d.len());
+    hex(&mut out, &d);
+    put(&mut out, b" -");
+}
+
+fn element(out: &mut Writer, d: &[u8]) uses alloc {
+    let t = der::read(&d, 0, d.len());
+    if !t.ok {
+        put(&mut out, b"T -");
+        return;
+    }
+    let parts: [u64; 3] = [t.tag as u64, t.start as u64, t.end as u64];
+    put(&mut out, b"T");
+    for i in 0usize..3 {
+        put(&mut out, b" ");
+        number(&mut out, parts[i]);
+    }
+}
+
+pub fn line(out: &mut Writer, op: u8, label: &[u8], capacity: usize, data: &[u8]) uses alloc {
+    if op == DECODE { decoded(&mut out, &label, &data, capacity); }
+    if op == ENCODE { encoded(&mut out, &label, &data, capacity); }
+    if op >= ED_PUBLIC && op <= P256_SEC1 { key(&mut out, op, &data, capacity); }
+    if op >= ED_PUBLIC_PEM && op <= P256_SEC1_PEM { key_text(&mut out, op, &data, capacity); }
+    if op == ELEMENT { element(&mut out, &data); }
+    if op == LENGTH {
+        put(&mut out, b"L ");
+        number(&mut out, armor::encoded_length(capacity, data.len()) as u64);
+    }
+}
+
+pub struct Counts {
+    pub records: u64,
+    pub accepted: u64,
+    /// Texts on which decoding and encoding again disagree.
+    pub disagree: u64,
+    pub whole: bool,
+}
+
+fn answer(counts: &mut Counts, op: u8, label: &[u8], capacity: usize, data: &[u8]) uses io, alloc {
+    let mut out = writer();
+    line(&mut out, op, &label, capacity, &data);
+    put(&mut out, b"\n");
+    let text: Vec<u8> = match take(&mut out) {
+        Some(v) => v,
+        None => { return; }
+    };
+    let accepted = text[0] == 79 || (text[0] == 84 && text[2] != 45);
+    counts.records += 1;
+    if accepted { counts.accepted += 1; }
+    if op == DECODE {
+        let again = armor::reencoded(&label, &data);
+        let same = again.len() > 0 && again.len() <= smaller(capacity, 8192);
+        if same != accepted { counts.disagree += 1; }
+    }
+    print_bytes(&text);
+}
+
+fn short(d: &[u8], at: usize) -> usize
+    requires at + 1 < d.len()
+{
+    d[at] as usize * 256 + d[at + 1] as usize
+}
+
+/// Write a line for each record.
+pub fn all(d: &[u8]) -> Counts uses io, alloc {
+    let mut counts = Counts { records: 0, accepted: 0, disagree: 0, whole: false };
+    let mut at: usize = 0;
+    while at < d.len()
+        decreases d.len() - at
+    {
+        if d.len() - at < 6 { return counts; }
+        let label = at + 2 + d[at + 1] as usize;
+        if d.len() < label + 4 { return counts; }
+        let end = label + 4 + short(&d, label + 2);
+        if end > d.len() { return counts; }
+        answer(&mut counts, d[at], &d[at + 2..label], short(&d, label), &d[label + 4..end]);
+        at = end;
+    }
+    counts.whole = true;
+    return counts;
+}

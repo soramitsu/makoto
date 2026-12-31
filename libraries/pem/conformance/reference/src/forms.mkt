@@ -1,0 +1,95 @@
+// Encodings of OpenSSL's keys that this reference builds and OpenSSL must read:
+// Ed25519 in PKCS#8 version 2, P-256 in PKCS#8 without the point and with the
+// curve twice, and short scalars in every length.
+use der::add;
+use der::byte;
+use openssl::file;
+use openssl::path;
+use std::bytes::equal;
+
+pub const SHORT_KEYS: usize = 15;
+
+/// The scalar in `length` bytes: without some of its zeros, or with more.
+pub fn sized(scalar: &[u8], length: usize) -> Vec<u8> uses alloc
+    requires scalar.len() == 32
+{
+    let mut out: Vec<u8> = vec_new();
+    for _i in 32..length { byte(&mut out, 0); }
+    let first: usize = if length < 32 { 32 - length } else { 0 };
+    add(&mut out, &scalar[first..32]);
+    return out;
+}
+
+/// SEC1 with and without the point, then PKCS#8 with and without it.
+pub fn short_form(k: &openssl::Short, length: usize, which: usize) -> Vec<u8> uses alloc {
+    let scalar = sized(&k.scalar, length);
+    if which == 0 {
+        let with = der::sec1(&scalar, &k.point);
+        return with;
+    }
+    if which == 1 {
+        let without = der::sec1(&scalar, b"");
+        return without;
+    }
+    let mut inner: Vec<u8> = vec_new();
+    let with = der::inner(&scalar, &k.point);
+    let without = der::inner(&scalar, b"");
+    if which == 2 { add(&mut inner, &with); } else { add(&mut inner, &without); }
+    let out = der::p256_pkcs8(&inner);
+    return out;
+}
+
+struct Forms {
+    writing: bool,
+    /// The number of the last form.
+    last: usize,
+    ok: bool,
+    /// Forms with a scalar of a length that p256 0.13 refuses.
+    lenient: u64,
+}
+
+// Write form-N.der, or check what OpenSSL read from it.
+fn form(f: &mut Forms, directory: &[u8], built: &[u8], private: &[u8], public: &[u8]) uses fs, alloc {
+    f.last += 1;
+    if f.writing {
+        let name = path(&directory, b"form", f.last, b"der");
+        match std::fs::write_new(&name, &built) { Ok(_) => {} Err(_) => { f.ok = false; } }
+        return;
+    }
+    let text = file(&directory, b"form", f.last, b"text");
+    let read = openssl::scalar(&text);
+    let point = openssl::field(&text, b"pub:");
+    if !equal(&read, &private) || (public.len() > 0 && !equal(&point, &public)) { f.ok = false; }
+}
+
+/// Go through all forms. Returns 0 if one can't be written or OpenSSL reads it
+/// otherwise, or else 1 more than the number that p256 0.13 refuses.
+pub fn all(directory: &[u8], keys: usize, writing: bool) -> u64 uses fs, alloc {
+    let mut f = Forms { writing: writing, last: 0, ok: true, lenient: 0 };
+    for n in 1..keys + 1 {
+        let k = openssl::edwards(&directory, n);
+        let v2 = der::ed_pkcs8_v2(&k.seed, &k.point);
+        form(&mut f, &directory, &v2, &k.seed, &k.point);
+    }
+    for n in 1..keys + 1 {
+        let k = openssl::prime(&directory, n);
+        let bare = der::inner(&k.scalar, b"");
+        let whole = der::sec1(&k.scalar, &k.point);
+        let first = der::p256_pkcs8(&bare);
+        let second = der::p256_pkcs8(&whole);
+        form(&mut f, &directory, &first, &k.scalar, b"");
+        form(&mut f, &directory, &second, &k.scalar, b"");
+    }
+    for n in 1..SHORT_KEYS + 1 {
+        let k = openssl::short(&directory, n);
+        if !k.ok { return 0; }
+        for length in 32 - k.zeros..35 {
+            for which in 0usize..4 {
+                let built = short_form(&k, length, which);
+                form(&mut f, &directory, &built, &k.scalar, &k.point);
+                if length < 24 || length > 32 { f.lenient += 1; }
+            }
+        }
+    }
+    if f.ok { f.lenient + 1 } else { 0 }
+}
