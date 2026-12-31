@@ -20,18 +20,13 @@ usage() {
 }
 # shellcheck source=effect_host.sh
 . "$here/effect_host.sh"
+# shellcheck source=memory_trials.sh
+. "$here/memory_trials.sh"
 stage=$work/stage
 data=$work/data
 mkdir "$stage"
 bindings=$here/a32_bindings/bindings.json
 scalar=$here/scalar_selection/profile.json
-memory=$here/memory_receipt/profile.json
-choices=$here/choice_trials/choices.json
-
-# source_file NAME prints the path of a checked Arm source.
-source_file() {
-    printf '%s/arm/%03d' "$stage" "$(jq --arg name "$1" 'index($name)+1' "$stage/names.json")"
-}
 
 # The helpers that both A32 readers use, as $stage/helpers.{sail,c}.
 a32_helpers() {
@@ -530,150 +525,6 @@ scalar_receipt() {
     seal_report "$(proof_value "$scalar" /report)" "$stage/report" "$scalar" 1 ''
 }
 
-# receipt OUTPUT MODE FILE... for the reader of the memory trials.
-receipt() {
-    receipt_output=$1
-    receipt_mode=$2
-    shift 2
-    proof_call "$receipt_output" memory_receipt "$receipt_mode" "$memory" "$@"
-}
-
-# Compare both dispatchers for the load and store group and follow every
-# MOPS opcode to its handler. Leave labels, words, effects, resume and
-# choices in $stage and the setup rows of the four handlers.
-memory_tables() {
-    # The joint proof has loaded this parent before.
-    [ -d "$parent/mops" ] || proof_pinned mops "$opt_effects/mops" "$(proof_value "$choices" /report)"
-    sail=$(source_file src/instrs64.sail)
-    decoder_clauses "$stage"
-    decoder_unit "$stage/group" A64_LoadStore "$spans" "$model"
-    decoder_unit "$stage/root" A64 "$spans" "$model"
-    proof_json "$stage/dispatch" /0/A64_LoadStore >"$stage/load"
-    json "$stage/request" '[$1,$2/0,$3/1/A64_LoadStore,$2/1,$3/2/A64,$4/0,$4/1]' "$stage/load" \
-        "$stage/group" "$stage/dispatch" "$stage/root"
-    receipt "$stage/routes" routes "$stage/request"
-    jq -c '[.[].target|select(contains("mcpymset"))]|unique' "$stage/load" >"$stage/names"
-    proof_call "$stage/decoders" joint_build bodies "$stage/names" "$spans" "$model"
-    proof_call "$stage/reply" mops_dispatch labels "$sail" "$stage/load" "$parent/mops/sites.json" \
-        "$stage/decoders"
-    proof_json "$stage/reply" /0 >"$stage/labels"
-    proof_json "$stage/reply" /1 >"$stage/selectors"
-    proof_call "$stage/opcodes" mops_trials opcodes "$stage/selectors"
-    proof_call "$stage/words" mops_dispatch paths "$stage/routes" "$stage/load" "$stage/selectors" "$stage/opcodes"
-    proof_call "$stage/names" mops_dispatch names
-    proof_call "$stage/helpers" joint_build bodies "$stage/names" "$spans" "$model"
-    proof_call "$stage/choices" mops_dispatch choices "$(source_file src/mem.sail)" \
-        "$(source_file src/stubs.sail)" "$stage/helpers" "$model"
-    memory_setup
-}
-
-memory_setup() {
-    proof_json "$choices" /targets >"$stage/names"
-    [ "$(proof_archive count "$stage/names")" = 4 ] || proof_die 'expected four MOPS handlers'
-    proof_call "$stage/handlers" joint_build bodies "$stage/names" "$spans" "$model"
-    mkdir "$stage/setup"
-    i=0
-    for kind in cpy cpyf set setg; do
-        row=$stage/setup/$i
-        target=$(proof_value "$choices" "/targets/$i")
-        proof_call "$row.sail" mops_dispatch function "$target" "$sail"
-        proof_call "$row.source" mops_setup source "$kind" "$row.sail"
-        proof_call "$row.c" json_packets text "$stage/handlers" "/$target"
-        proof_call "$row.extract" mops_setup extract "$kind" "$row.c"
-        proof_call "$row.evaluate" mops_setup evaluate "$kind" "$row.c"
-        json "$row.first" '{"source":$1/0}' "$row.source"
-        json "$row.second" '{"source":$1/1}' "$row.source"
-        proof_call "$row.effect" json_packets merge "$row.extract" "$row.first"
-        proof_call "$row.gate" json_packets merge "$row.evaluate" "$row.second"
-        i=$((i+1))
-    done
-    proof_archive array "$stage"/setup/*.effect >"$stage/effects"
-    proof_archive array "$stage"/setup/*.gate >"$stage/resume"
-}
-
-# memory_equations DIR renders the setup and continuation modules.
-memory_equations() {
-    proof_call "$1/IntegratedMemoryExtracted.lean" mops_setup setup-lean "$stage/effects" \
-        "$here/mops_setup/IntegratedMemoryExtracted.lean.in"
-    proof_call "$1/IntegratedMemoryGate.lean" mops_setup gate-lean "$stage/resume" \
-        "$here/mops_setup/IntegratedMemoryGate.lean.in"
-}
-
-# memory_source OUTPUT MODEL TEMPLATE writes an observer for one model.
-memory_source() {
-    model_layout "$2" "$1.abi"
-    proof_call "$1" mops_observer driver "$here/mops_observer/$3" "$1.abi" "$2"
-    rm "$1.abi"
-}
-memory_observer() { proof_call "$1" mops_observer instrument "$here/mops_observer/access.c.in" "$2"; }
-
-# memory_link KIND DIR links the clean and the monitored observer with the
-# checked build in DIR.
-memory_link() {
-    folder=$work/links/$1
-    mkdir -p "$folder"
-    program=$(joint_link "$1" "$opt_gmp" "$data/driver.c" "$2" "$folder") || exit 1
-    mv "$program" "$folder/clean"
-    memory_observer "$stage/observer" "$stage/lib/rts.c"
-    cmp -s "$stage/observer" "$data/observer.c" || proof_die 'observer drift'
-    cp "$data/observer.c" "$folder/rts.c"
-    program=$(joint_link_trial "$folder" "$opt_gmp" monitored) || exit 1
-    printf '{"clean":"%s","monitored":"%s"}\n' "$(sha "$folder/clean")" "$(sha "$program")" >"$stage/linked"
-    json "$stage/expected" "\$1/links/$1" "$memory"
-    cmp -s "$stage/linked" "$stage/expected" || proof_die "different native link $(show "$stage/linked")"
-}
-
-# Run each planned request against its pair of links. A failed launch is
-# reported only when no earlier reply differs.
-memory_replies() {
-    jq -r '.[]|"\(.[0]) \(.[1]) \(.[2])"' "$stage/jobs" | awk '{printf "%05d %s\n",NR-1,$0}' >"$stage/schedule"
-    mkdir "$work/replies"
-    xargs -n 4 -P 3 sh -c '
-        cd "$1/replies" || exit 255
-        tail -c "+$(($5+1))" "$2" | head -c "$(($6-$5))" >"$3.input"
-        for name in monitored clean; do
-            program=$1/links/$4/$name
-            code=0
-            cat "$3.input" | if [ "$name" = clean ]; then (ulimit -t 5; exec "$program")
-            else (ulimit -t 5; exec "$program" "$3.events"); fi >"$3.$name" 2>"$3.error" || code=$?
-            if [ "$code" != 0 ] || [ -s "$3.error" ]; then
-                { printf "%s %s " "$name" "$code"; head -c 160 "$3.error"; echo; } >"$3.failed"
-                exit 0
-            fi
-        done' sh "$work" "$stage/packet" <"$stage/schedule" || proof_die 'incomplete memory trials'
-    count=$(($(wc -l <"$stage/schedule")))
-    failure=
-    for name in "$work"/replies/*.failed; do
-        [ -e "$name" ] || break
-        failure=$name
-        count=${name##*/}
-        count=$(printf '%s' "${count%.failed}" | sed 's/^0*//')
-        count=${count:-0}
-        break
-    done
-    proof_call "$stage/replies" joint_sites frames "$work/replies" "$count" clean monitored events
-    memory_compare
-    [ -z "$failure" ] || proof_die "$(cat "$failure")"
-}
-
-# The archived runtime controls keep the first 240 characters of the
-# earlier message, so name the trial in the same form.
-memory_compare() {
-    proof_reader memory_receipt
-    if "$reader" compare "$memory" "$stage/packet" "$stage/replies" >/dev/null 2>"$stage/refusal"; then return; fi
-    message=$(sed -n 1p "$stage/refusal")
-    label=$(printf '%s\n' "$message" |
-        sed -nE 's/^(combined|policy) (clean state|monitored state|access) trial [0-9]+ record .*$/\2/p')
-    if [ -z "$label" ]; then
-        [ -z "$failure" ] || proof_die "$(cat "$failure")"
-        proof_die "$(cat "$stage/refusal")"
-    fi
-    [ "$label" != 'monitored state' ] || proof_die 'different architectural observations'
-    detail=${message#* trial }
-    proof_call "$stage/message" joint_sites refusal "$stage/trials" "${label##* }" "${detail%% *}" "${detail#* }"
-    proof_die "$(cat "$stage/message")"
-}
-
 # Reset-to-MOPS trials of both joint builds.
 memory_run() {
     [ -z "$opt_jobs" ] || proof_die 'use --jobs only with --choices'
@@ -696,18 +547,9 @@ memory_run() {
     memory_source "$stage/driver" "$stage/armv9.c" driver.c.in
     cmp -s "$data/driver.c" "$stage/driver" || proof_die 'different observation ABI'
     memory_observer "$data/observer.c" "$stage/lib/rts.c"
-    proof_call "$stage/packet" mops_trials generate "$stage/selectors" "$stage/words"
-    receipt "$stage/reply" prepare "$stage/packet"
-    proof_split "$stage/reply" "$stage/header" "$data/IntegratedMemoryObserved.lean"
-    proof_json "$stage/header" /1/trials >"$stage/trials"
-    proof_json "$stage/header" /2 >"$stage/report"
-    proof_json "$stage/header" /3 >"$stage/jobs"
+    memory_requests
     [ -z "$opt_out" ] || memory_native
-    jq -r '.[0]|to_entries[]|"\(.key) \(.value[0]) \(.value[1])"' "$stage/header" >"$stage/ranges"
-    while read -r name first last; do
-        absent "$data/$name" || proof_die 'duplicate filename'
-        span "$stage/packet" "$first" "$last" >"$data/$name"
-    done <"$stage/ranges"
+    memory_blobs "$data"
     proof_json "$stage/report" /counts >"$stage/counts"
     echo "Memory $(show "$stage/counts") distinct setup outcomes $(proof_json "$stage/report" /samples)"
     memory_equations "$data"
@@ -807,7 +649,7 @@ choices_run() {
     json "$stage/request" "[\$1,$audited,\$2,\$3,{\"choices.patch\":#4,\"trial.c\":#5,\"observations.json\":#6,
         \"SemanticsChoices.lean\":#7}]" "$stage/facts" "$stage/logs" "$stage/links" "$data/choices.patch" \
         "$data/trial.c" "$data/observations.json" "$data/SemanticsChoices.lean"
-    receipt "$stage/receipt" seal "$stage/request"
+    memory_reply "$stage/receipt" seal "$stage/request"
     proof_archive compact "$stage/receipt" >"$data/report.json"
     deliver "$pin"
     if [ -n "$opt_archive" ]; then
@@ -872,7 +714,7 @@ choice_artifacts() {
         list="$list,\"${name%.lean}\":\"$(sha "$file")\""
     done
     printf '{%s}\n' "${list#,}" >"$stage/digests"
-    receipt "$stage/facts" choice "$here/overlap_choices/claims.json" "$stage/uses" "$stage/digests"
+    memory_reply "$stage/facts" choice "$here/overlap_choices/claims.json" "$stage/uses" "$stage/digests"
 }
 
 # Compile the other choice and reset both programs with every case.
@@ -909,7 +751,7 @@ choice_native() {
         count=$((count+1))
     done
     proof_call "$stage/replies" joint_sites frames "$folder/replies" "$count" out error
-    receipt "$stage/accepted" resets "$stage/words" "$stage/replies"
+    memory_reply "$stage/accepted" resets "$stage/words" "$stage/replies"
     sha "$program" >"$stage/$1.sha"
 }
 

@@ -23,6 +23,10 @@ finished=
 trap 'status=$?; rm -rf "$work"; [ "$status" = 0 ] || exit "$status"; [ "$finished" = yes ] || exit 1' EXIT
 parent=$work/parent
 
+# A caller may run these functions after `if`, `!`, `&&` or `||` or inside
+# $( ), where the shell ignores `set -e`. Each step therefore stops the
+# (sub)shell itself. joint_library, absent and feed return their failure.
+
 sha() { proof_archive digest "$1"; }
 
 # same TEXT TEXT: equal, and not both lost by a failed lookup.
@@ -33,6 +37,19 @@ json() {
     packet_output=$1
     shift
     proof_call "$packet_output" json_packets build "$@"
+}
+
+# parts FILE HEAD TAIL: proof_split, stopping also when the header is lost.
+parts() {
+    head -n 1 "$1" >"$2" || exit 1
+    tail -n +2 "$1" >"$3" || exit 1
+}
+
+# source_file NAME [DIR] prints the path of a pinned Sail file that
+# arm_sources copied to DIR, by default $stage.
+source_file() {
+    source_number=$(jq -e --arg name "$1" 'index($name)//empty|.+1' "${2:-$stage}/names.json") || exit 1
+    printf '%s/arm/%03d' "${2:-$stage}" "$source_number"
 }
 
 # take SOURCE COPY LIMIT [SHA256]: read a regular file once and check it.
@@ -72,15 +89,15 @@ joint_parent() {
 joint_runtime() {
     sh "$here/sail_library/stage.sh" "$1/inputs/releases/sail-0.19.tbz" "$2/release" >/dev/null ||
         proof_die 'different bytes for sail-0.19.tbz or staging failure'
-    mkdir "$2/lib"
-    jq -r '.runtime|to_entries[]|"\(.value) \(.key)"' "$(joint_profile policy)" >"$2/runtime"
+    mkdir "$2/lib" || exit 1
+    jq -r '.runtime|to_entries[]|"\(.value) \(.key)"' "$(joint_profile policy)" >"$2/runtime" || exit 1
     while read -r expect part; do
-        [ "$part" != sail.c ] || expect=$(joint_pin combined originalRuntime)
+        if [ "$part" = sail.c ]; then expect=$(joint_pin combined originalRuntime) || exit 1; fi
         take "$2/release/$part" "$2/lib/$part" 2097152 "$expect"
-    done <"$2/runtime"
+    done <"$2/runtime" || exit 1
     proof_call "$2/arith-shiftr.patch" a32_runtime patch "$2/release/sail.c"
     proof_call "$2/lib/sail.c" a32_runtime repair "$2/release/sail.c"
-    rm -rf "$2/release"
+    rm -rf "$2/release" || exit 1
     joint_library "$2/lib" "$2" || proof_die 'wrong runtime'
 }
 
@@ -95,18 +112,18 @@ joint_library() {
 # order. names.json has their names and source.sail the joined text.
 arm_sources() {
     proof_call "$2/arm.json" arm_sources inspect new "$1/inputs/new/arm-v9.4-a"
-    jq -c '[.inputs[][0]]' "$2/arm.json" >"$2/names.json"
-    jq -r '.inputs[]|"\(.[1]) \(.[0])"' "$2/arm.json" >"$2/pins"
-    mkdir "$2/arm"
+    jq -c '[.inputs[][0]]' "$2/arm.json" >"$2/names.json" || exit 1
+    jq -r '.inputs[]|"\(.[1]) \(.[0])"' "$2/arm.json" >"$2/pins" || exit 1
+    mkdir "$2/arm" || exit 1
     arm_count=0
     while read -r expect part; do
         arm_count=$((arm_count+1))
         arm_file=$(printf '%s/arm/%03d' "$2" "$arm_count")
         take "$1/inputs/new/arm-v9.4-a/$part" "$arm_file" 12582912 "$expect"
         # The joined text has a line feed between two files only.
-        if [ "$arm_count" -gt 1 ]; then echo >>"$2/source.sail"; fi
-        cat "$arm_file" >>"$2/source.sail"
-    done <"$2/pins"
+        if [ "$arm_count" -gt 1 ]; then echo >>"$2/source.sail" || exit 1; fi
+        cat "$arm_file" >>"$2/source.sail" || exit 1
+    done <"$2/pins" || exit 1
 }
 
 # arm_model ARM DIR: the repaired translation and its definition index.
@@ -128,23 +145,23 @@ joint_stage() {
     arm_model "$joint_arm" "$joint_dir"
     joint_plan=$here/choice_trials/choices.json
     jq -c --slurpfile plan "$joint_plan" '. as $s|[$plan[0].choices[]|$s[.]]' "$joint_dir/original.spans" \
-        >"$joint_dir/regions"
+        >"$joint_dir/regions" || exit 1
     proof_call "$joint_dir/reply" choice_trials patch "$joint_plan" "$joint_dir/regions" "$joint_dir/original.c"
-    proof_split "$joint_dir/reply" "$joint_dir/definitions" "$joint_dir/choices.patch"
+    parts "$joint_dir/reply" "$joint_dir/definitions" "$joint_dir/choices.patch"
     proof_call "$joint_dir/joint.c" joint_build model "$here/joint_build/profile.json" "$joint_plan" \
         "$joint_dir/reply" "$joint_dir/original.spans" "$joint_dir/original.c"
     joint_runtime "$joint_packet" "$joint_dir"
     proof_call "$joint_dir/joint.spans" compiler_views index "$joint_dir/joint.c"
     if [ "$joint_kind" = combined ]; then
-        mv "$joint_dir/joint.c" "$joint_dir/armv9.c"
+        mv "$joint_dir/joint.c" "$joint_dir/armv9.c" || exit 1
         return
     fi
     proof_call "$joint_dir/rules.json" constraint_guards rules "$joint_dir/rows.json"
     jq -c --slurpfile p "$(joint_profile policy)" --slurpfile r "$joint_dir/rules.json" \
-        '.[$p[0].call]+[$r[0]]' "$joint_dir/joint.spans" >"$joint_dir/edit"
+        '.[$p[0].call]+[$r[0]]' "$joint_dir/joint.spans" >"$joint_dir/edit" || exit 1
     proof_call "$joint_dir/edited" constraint_guards edit "$joint_dir/edit" "$joint_dir/joint.c"
-    proof_split "$joint_dir/edited" "$joint_dir/patch.json" "$joint_dir/armv9.c"
-    rm "$joint_dir/edited"
+    parts "$joint_dir/edited" "$joint_dir/patch.json" "$joint_dir/armv9.c"
+    rm "$joint_dir/edited" || exit 1
     proof_call "$joint_dir/constraints.patch" json_packets text "$joint_dir/patch.json"
     same "$(sha "$joint_dir/armv9.c")" "$(joint_pin policy model)" ||
         proof_die "${joint_refusal:-changed policy source}"
@@ -159,9 +176,9 @@ joint_load() {
     while read -r expect part; do
         take "$2/lib/$part" "$3/built" 1048576 "$expect"
         cmp -s "$3/built" "$3/lib/$part" || joint_same=
-    done <"$3/runtime"
+    done <"$3/runtime" || exit 1
     take "$2/armv9.o" "$3/armv9.o" 134217728 "$(joint_pin "$1" object)"
-    rm "$3/built"
+    rm "$3/built" || exit 1
     [ -n "$joint_same" ] || proof_die "$4"
 }
 
@@ -174,28 +191,28 @@ joint_verify() {
             take "$2/$part" "$3/built" 1048576
             cmp -s "$3/built" "$3/lib/$part" || proof_die 'changed build header' ;;
         esac
-    done <"$3/runtime"
+    done <"$3/runtime" || exit 1
     take "$2/armv9" "$3/built" 134217728 "$(joint_pin "$1" executable)"
-    rm "$3/built"
+    rm "$3/built" || exit 1
 }
 
 joint_compile() {
     same "$(sha "$2/armv9.c")" "$(joint_pin "$1" model)" || proof_die 'wrong build source'
-    joint_include=$(CDPATH='' cd -- "$3" && pwd -P)/include
-    mkdir -- "$4" "$4/lib"
-    cp "$2/armv9.c" "$4/armv9.c"
+    joint_include=$(CDPATH='' cd -- "$3" && pwd -P)/include || exit 1
+    mkdir -- "$4" "$4/lib" || exit 1
+    cp "$2/armv9.c" "$4/armv9.c" || exit 1
     while read -r expect part; do
-        cp "$2/lib/$part" "$4/lib/$part"
-        case $part in *.h) cp "$2/lib/$part" "$4/$part" ;; esac
-    done <"$2/runtime"
+        cp "$2/lib/$part" "$4/lib/$part" || exit 1
+        case $part in *.h) cp "$2/lib/$part" "$4/$part" || exit 1 ;; esac
+    done <"$2/runtime" || exit 1
     (cd "$4" && /usr/bin/clang -I "$joint_include" -DHAVE_SETCONFIG -O0 -w -Dmain=armv9main -c armv9.c) ||
         proof_die 'model compilation failed'
     take "$4/armv9.o" "$2/armv9.o" 134217728 "$(joint_pin "$1" object)"
-    mkdir "$work/link"
+    mkdir "$work/link" || exit 1
     joint_program=$(joint_link "$1" "$3" "$here/joint_build/main.c" "$2" "$work/link") || exit 1
-    cp "$joint_program" "$4/armv9"
-    chmod 755 "$4/armv9"
-    rm -rf "$work/link"
+    cp "$joint_program" "$4/armv9" || exit 1
+    chmod 755 "$4/armv9" || exit 1
+    rm -rf "$work/link" || exit 1
 }
 
 # joint_link KIND GMP DRIVER DIR FOLDER [FLAG...]: DIR holds the checked
@@ -204,8 +221,8 @@ joint_link() {
     if ! same "$(sha "$4/armv9.o")" "$(joint_pin "$1" object)" || ! joint_library "$4/lib" "$4"; then
         proof_die 'mixed or stale joint link'
     fi
-    cp "$4"/lib/* "$4/armv9.o" "$5/"
-    cp "$3" "$5/trial.c"
+    cp "$4"/lib/* "$4/armv9.o" "$5/" || exit 1
+    cp "$3" "$5/trial.c" || exit 1
     joint_gmp=$2
     joint_folder=$5
     shift 5
@@ -214,11 +231,11 @@ joint_link() {
 
 # Link staged sources after the caller has checked the complete input set.
 joint_link_trial() {
-    joint_folder=$(CDPATH='' cd -- "$1" && pwd -P)
-    joint_gmp=$(CDPATH='' cd -- "$2" && pwd -P)
+    joint_folder=$(CDPATH='' cd -- "$1" && pwd -P) || exit 1
+    joint_gmp=$(CDPATH='' cd -- "$2" && pwd -P) || exit 1
     joint_output=$3
     shift 3
-    joint_sources=$(jq -r '.sources|join(" ")' "$here/joint_build/profile.json")
+    joint_sources=$(jq -r '.sources|join(" ")' "$here/joint_build/profile.json") || exit 1
     # The source names contain no spaces.
     # shellcheck disable=SC2086
     (cd "$joint_folder" && /usr/bin/clang -Wl,-reproducible -O0 -DHAVE_SETCONFIG -I "$joint_gmp/include" "$@" \
@@ -241,7 +258,7 @@ host_options() {
         host_given=
         case $host_name in *=*) host_value=${host_name#*=}; host_name=${host_name%%=*}; host_given=1 ;; esac
         shift
-        host_key=$(printf %s "$host_name" | tr - _)
+        host_key=$(printf %s "$host_name" | tr - _) || exit 1
         case $host_flags in *" $host_name "*)
             [ -z "$host_given" ] || misuse "argument --$host_name: ignored explicit argument"
             eval "opt_$host_key=1"
@@ -278,8 +295,13 @@ absent() { [ ! -e "$1" ] && [ ! -L "$1" ]; }
 # were a file, a child that exits would move the read position of its parent.
 feed() {
     [ -r "$1" ] || return 1
-    # shellcheck disable=SC2002
-    cat "$1" | (cd "$2" && ulimit -t "$3" && shift 3 && exec "$@")
+    rm -f "$work/tmp/cut" || return 1
+    feed_status=0
+    # A program may leave input unread. Every other end of cat is a failure.
+    { cat "$1" || [ $? -gt 128 ] || : >"$work/tmp/cut"; } |
+        (cd "$2" && ulimit -t "$3" && shift 3 && exec "$@") || feed_status=$?
+    [ ! -e "$work/tmp/cut" ] || return 1
+    return "$feed_status"
 }
 
 # seal_report PIN REPORT PLAN JOBS LABEL [DETAIL...]
@@ -295,28 +317,29 @@ seal_report() {
     seal_label=$5
     shift 5
     data=$work/data
-    proof_json "$seal_plan" /negative >"$work/tmp/negative.json"
+    proof_json "$seal_plan" /negative >"$work/tmp/negative.json" || exit 1
     if [ -n "$opt_out" ]; then
         [ -n "$opt_lean_bin" ] || proof_die 'use --lean-bin with --out'
         proof_lean "$opt_lean_bin"
         proof_replay "$data" "$work/proof" "$seal_jobs"
-        proof_reject "$work/proof" "$(proof_value "$seal_plan" /imports)" "$work/tmp/negative.json"
-        mv "$work/proof/logs" "$work/logs"
+        seal_imports=$(proof_value "$seal_plan" /imports) || exit 1
+        proof_reject "$work/proof" "$seal_imports" "$work/tmp/negative.json"
+        mv "$work/proof/logs" "$work/logs" || exit 1
     else
         [ -z "$opt_lean_bin" ] || proof_die 'use --lean-bin with --out'
         proof_recorded "$opt_archive" "$seal_pin"
         proof_logs "$work/tmp/recorded" "$data" "$work/logs"
     fi
-    proof_archive modules "$work/logs" .log >"$work/logs.json"
+    proof_archive modules "$work/logs" .log >"$work/logs.json" || exit 1
     proof_validate "$data" "$work/logs"
     if [ -n "${blobs:-}" ]; then
         for seal_blob in "$blobs"/*; do proof_place "$seal_blob" "${seal_blob##*/}"; done
     fi
-    printf '%s' "$audited" >"$work/tmp/audited.json"
+    printf '%s' "$audited" >"$work/tmp/audited.json" || exit 1
     seal_identity=$(proof_archive seal compact "$data" "$seal_file" logs "$work/logs.json" \
         audited "$work/tmp/audited.json" negative "$work/tmp/negative.json") || exit 1
     if [ -n "$seal_label" ]; then
-        seal_modules=$(find "$data" -name '*.lean' | wc -l)
+        seal_modules=$(find "$data" -name '*.lean' | wc -l) || exit 1
         set -- "$seal_label" "$seal_identity" "$((seal_modules))" modules "$audited" declarations "$@"
     else set -- Report "$seal_identity" "$audited" declarations
     fi
@@ -326,7 +349,7 @@ seal_report() {
 
 # deliver PIN: compare $work/data with the archive or write the output.
 deliver() {
-    if [ -n "$opt_out" ]; then proof_archive publish out "$opt_out" "$work/data" "$1" >/dev/null
-    else proof_archive publish archive "$opt_archive" "$work/data" "$1" >/dev/null
+    if [ -n "$opt_out" ]; then proof_archive publish out "$opt_out" "$work/data" "$1" >/dev/null || exit 1
+    else proof_archive publish archive "$opt_archive" "$work/data" "$1" >/dev/null || exit 1
     fi
 }

@@ -32,9 +32,9 @@ show() {
 
 # spread FILE DIR writes each member of an object to DIR/NAME.json.
 spread() {
-    { printf '['; cat "$1"; printf ']'; } >"$work/tables"
+    { printf '[' && cat "$1" && printf ']'; } >"$work/tables" || exit 1
     proof_archive tables "$work/tables" /0 "$2" >/dev/null || proof_die 'invalid tables'
-    rm "$work/tables"
+    rm "$work/tables" || exit 1
 }
 
 effect_sources() {
@@ -44,8 +44,8 @@ effect_sources() {
         proof_die 'unrelated sites'
     proof_call "$4/covered" effect_tables coverage "$effect_plan" "$parent/join/labels.json" \
         "$parent/formals/signatures.json"
-    cp "$parent/formals/signatures.json" "$4/signatures.json"
-    cp "$parent/join/labels.json" "$4/labels.json"
+    cp "$parent/formals/signatures.json" "$4/signatures.json" || exit 1
+    cp "$parent/join/labels.json" "$4/labels.json" || exit 1
     proof_call "$4/keys.json" json_packets keys "$4/signatures.json"
     arm_sources "$1" "$4"
     effect_declarations "$4"
@@ -62,13 +62,13 @@ effect_declarations() {
     effect_n=0
     for name do
         effect_n=$((effect_n+1))
-        effect_file=$(jq -r --arg name "$name" 'index($name)+1' "$effect_folder/names.json")
-        cp "$effect_folder/arm/$(printf %03d "$effect_file")" "$effect_folder/instructions.$effect_n"
+        effect_file=$(source_file "$name" "$effect_folder") || exit 1
+        cp "$effect_file" "$effect_folder/instructions.$effect_n" || exit 1
         effect_list="$effect_list,[\"$name\",%$effect_n]"
     done
     json "$effect_folder/instructions" "[${effect_list#,}]" "$effect_folder"/instructions.[1-4]
     proof_call "$effect_folder/source" execution_abi source "$effect_folder/instructions"
-    proof_json "$effect_folder/source" /0 >"$effect_folder/declarations.json"
+    proof_json "$effect_folder/source" /0 >"$effect_folder/declarations.json" || exit 1
 }
 
 effect_inputs() {
@@ -80,11 +80,12 @@ effect_inputs() {
 # effect_trees LANGUAGE TEXTS OUTPUT
 # Read each body with the structured syntax reader, one line per name.
 effect_trees() {
-    trees=$(mktemp -d "$work/tmp/trees.XXXXXX")
+    trees=$(mktemp -d "$work/tmp/trees.XXXXXX") || exit 1
     proof_call "$trees/keys" json_packets texts "$2" "$trees"
-    if [ "$1" = sail ]; then printf ':effect-s' >"$trees/mode"; else printf ':effect-c' >"$trees/mode"; fi
+    if [ "$1" = sail ]; then trees_mode=:effect-s; else trees_mode=:effect-c; fi
+    printf %s "$trees_mode" >"$trees/mode" || exit 1
     proof_reader helper_syntax
-    (cd "$trees" && find . -name '[0-9]*' | sort | xargs -n 32 -P 4 sh -c '
+    (cd "$trees" && find . -name '[0-9]*' >names && sort names >order && xargs -n 32 -P 4 sh -c '
         for name do
             { : >"$name.tree" && : >"$name.log"; } || exit 255
             code=0
@@ -94,22 +95,24 @@ effect_trees() {
                 if [ -s "$name.log" ]; then cat "$name.log" >&2; else echo "invalid Core inputs" >&2; fi
                 exit 255
             fi
-            echo >>"$name.tree"
-        done' "$reader") 2>"$work/reason" ||
+            echo >>"$name.tree" || exit 255
+        done' "$reader" <order) 2>"$work/reason" ||
         {
             grep -v '^xargs: ' "$work/reason" >&2
             [ ! -e "$trees/refused" ] || exit "${refusal_status:-1}"
             exit 1
         }
-    find "$trees" -name '*.tree' | sort | xargs cat >"$3"
-    rm -rf "$trees"
+    find "$trees" -name '*.tree' >"$trees/names" || exit 1
+    sort "$trees/names" >"$trees/order" || exit 1
+    xargs cat <"$trees/order" >"$3" || exit 1
+    rm -rf "$trees" || exit 1
 }
 
 # effect_named KEYS LINES OUTPUT turns aligned lines into an object.
 effect_named() {
     proof_call "$3.rows" json_packets rows "$1" - "+$2"
     proof_call "$3" json_packets object "$3.rows"
-    rm "$3.rows"
+    rm "$3.rows" || exit 1
 }
 
 # Parse every body and check the vocabulary that both languages share.
@@ -132,8 +135,10 @@ effect_evidence() {
     json "$1/packet" '[$1/names,$1/writes,$2]' "$1/words" "$1/rows"
     proof_call "$1/projection" effect_flow project "$1/packet"
     proof_call "$1/evidence" effect_tables evidence "$1/signatures.json" "$1/sail.trees" "$1/projection"
-    for name in graphs targets reductions pending; do proof_json "$1/evidence" "/$name" >"$1/$name"; done
-    rm "$1/rows" "$1/packet" "$1/projection"
+    for name in graphs targets reductions pending; do
+        proof_json "$1/evidence" "/$name" >"$1/$name" || exit 1
+    done
+    rm "$1/rows" "$1/packet" "$1/projection" || exit 1
 }
 
 # effect_terms LANGUAGE DIR KEYS TREES OUTPUT
@@ -146,7 +151,7 @@ effect_terms() {
     proof_call "$5.reply" effect_flow "$effect_mode" "$5.packet"
     proof_call "$5" json_packets lines "$5.reply"
     [ "$(($(wc -l <"$5")))" = "$(proof_archive count "$3")" ] || proof_die 'missing value projection'
-    rm "$5.rows" "$5.packet"
+    rm "$5.rows" "$5.packet" || exit 1
 }
 
 # effect_compare DIR KEYS writes DIR/comparison, DIR/pairs and DIR/traces.
@@ -164,7 +169,7 @@ effect_compare() {
     effect_named "$2" "$1/lines" "$1/pairs"
     proof_call "$1/rows" json_packets rows "$2" - "$1/pairs#/0"
     proof_call "$1/traces" json_packets object "$1/rows"
-    rm "$1/rows" "$1/lines" "$1/packet"
+    rm "$1/rows" "$1/lines" "$1/packet" || exit 1
 }
 
 # effect_programs DIR KEYS MODULE writes the numbered programs and leaves
@@ -172,8 +177,8 @@ effect_compare() {
 effect_programs() {
     proof_call "$1/rows" json_packets rows "$2" - "$1/pairs"
     proof_call "$1/module" effect_programs programs "$1/rows" "$here/effect_programs/Programs.lean.in"
-    proof_split "$1/module" "$1/header" "$3"
-    rm "$1/rows" "$1/module"
+    parts "$1/module" "$1/header" "$3"
+    rm "$1/rows" "$1/module" || exit 1
 }
 
 # A control gives a check a changed input and expects a refusal. Only the
@@ -259,34 +264,35 @@ split_reply() {
 # program. boot_link PACKET OBJECT GMP CLANG NAME DRIVER INPUT OUTPUT
 # leaves the program digest in `linked`.
 boot_library() {
-    mkdir "$2"
+    mkdir "$2" || exit 1
     sh "$here/sail_library/stage.sh" "$1/inputs/releases/sail-0.19.tbz" "$2/release" >/dev/null ||
         proof_die 'different bytes for sail-0.19.tbz or staging failure'
-    jq -r '.runtime|to_entries[]|"\(.value) \(.key)"' "$(joint_profile policy)" >"$2/runtime"
+    jq -r '.runtime|to_entries[]|"\(.value) \(.key)"' "$(joint_profile policy)" >"$2/runtime" || exit 1
     while read -r expect part; do
-        [ "$part" != sail.c ] || expect=$(joint_pin combined originalRuntime)
+        if [ "$part" = sail.c ]; then expect=$(joint_pin combined originalRuntime) || exit 1; fi
         take "$2/release/$part" "$2/$part" 2097152 "$expect"
-    done <"$2/runtime"
-    rm -rf "$2/release"
+    done <"$2/runtime" || exit 1
+    rm -rf "$2/release" || exit 1
 }
 boot_link() {
-    boot=$(mktemp -d "$work/tmp/boot.XXXXXX")
+    boot=$(mktemp -d "$work/tmp/boot.XXXXXX") || exit 1
     same "$(proof_archive digest "$2")" "$(proof_value "$effect_plan" /object)" || proof_die 'wrong Arm object'
-    boot_object=$(CDPATH='' cd -- "$(dirname "$2")" && pwd -P)/$(basename "$2")
+    boot_object=$(CDPATH='' cd -- "$(dirname "$2")" && pwd -P) || exit 1
+    boot_object=$boot_object/${2##*/}
     boot_library "$1" "$boot/lib"
-    boot_gmp=$(CDPATH='' cd -- "$3" && pwd -P)
+    boot_gmp=$(CDPATH='' cd -- "$3" && pwd -P) || exit 1
     if [ "${9:-}" = repaired ]; then
         proof_call "$boot/sail.c" a32_runtime repair "$boot/lib/sail.c"
-        mv "$boot/sail.c" "$boot/lib/sail.c"
+        mv "$boot/sail.c" "$boot/lib/sail.c" || exit 1
     fi
-    cp "$6" "$boot/lib/$5.c"
+    cp "$6" "$boot/lib/$5.c" || exit 1
     (cd "$boot/lib" && "$4" -Wl,-reproducible -O0 -DHAVE_SETCONFIG -I "$boot_gmp/include" "$5.c" \
         elf.c rts.c sail.c sail_failure.c sail_config.c cJSON.c "$boot_object" \
         -L "$boot_gmp/lib" -lgmp -lz -o "$boot/lib/$5") >&2 || proof_die 'trial link failed'
     feed "$7" "$boot/lib" 120 "./$5" >"$8" 2>"$boot/errors" || proof_die 'native trial failed'
     [ ! -s "$boot/errors" ] || proof_die 'unexpected native diagnostics'
-    linked=$(proof_archive digest "$boot/lib/$5")
-    rm -rf "$boot"
+    linked=$(proof_archive digest "$boot/lib/$5") || exit 1
+    rm -rf "$boot" || exit 1
 }
 
 # trial_harness STAGE MODEL ROWS OUTPUT writes the driver that runs every
@@ -300,8 +306,8 @@ trial_harness() {
     model_layout "$3" "$5.abi"
     proof_call "$5.source" predicate_trials "$1" "$4" "$3" "$5.abi" "$here/count_trials/ABI.c.in" \
         "$here/count_trials/PRE.c.in" "$here/predicate_trials/$2.c.in" "$here/count_trials/TRAPS.c.in"
-    rm "$5.abi"
-    mv "$5.source" "$5"
+    rm "$5.abi" || exit 1
+    mv "$5.source" "$5" || exit 1
 }
 
 # The declarations of the observed state with the layouts of the model.
@@ -317,48 +323,49 @@ trial_records() {
     remaining) set -- remaining "$2" "$3" 4800 1152 256 ;;
     esac
     proof_call "$3/records" predicate_trials "$1" "$2"
-    proof_split "$3/records" "$3/labels" "$3/body"
+    parts "$3/records" "$3/labels" "$3/body"
     [ "$(($(wc -c <"$3/body")))" = "$(($4*($5+$6)))" ] || proof_die 'trial framing'
     [ "$1" = search ] || [ "$(proof_archive count "$3/labels")" = "$4" ] || proof_die 'trial count'
-    head -c "$(($4*$5))" "$3/body" >"$3/inputs"
-    tail -c "+$(($4*$5+1))" "$3/body" >"$3/expected"
-    rm "$3/records" "$3/body"
+    head -c "$(($4*$5))" "$3/body" >"$3/inputs" || exit 1
+    tail -c "+$(($4*$5+1))" "$3/body" >"$3/expected" || exit 1
+    rm "$3/records" "$3/body" || exit 1
 }
 
 # runtime_facts PACKET FOLDER writes FOLDER/runtime, the checked facts of
 # the Sail runtime that the operand proofs use.
 runtime_facts() {
-    mkdir "$2/lib"
+    mkdir "$2/lib" || exit 1
     sh "$here/sail_library/stage.sh" "$1/inputs/releases/sail-0.19.tbz" "$2/lib/release" >/dev/null ||
         proof_die 'different bytes for sail-0.19.tbz or staging failure'
     if [ ! -s "$2/names.json" ]; then arm_sources "$1" "$2"; fi
     proof_call "$2/runtime" operand_atoms runtime "$2/lib/release/sail.c" "$2/lib/release/sail.h" \
-        "$2/arm/$(printf %03d "$(jq 'index("src/prelude.sail")+1' "$2/names.json")")"
-    rm -rf "$2/lib"
+        "$(source_file src/prelude.sail "$2")"
+    rm -rf "$2/lib" || exit 1
 }
 
 # a32_cases MODE ROWS FOLDER writes the requests for the linked program to
 # inputs, the answers, the counts to metadata and one label for each case.
 a32_cases() {
     proof_call "$3/cases" a32_trials "$1" "$2"
-    proof_split "$3/cases" "$3/header" "$3/body"
-    proof_json "$3/header" /0 >"$3/metadata"
-    proof_json "$3/header" /1 >"$3/labels"
-    a32_size=$((108*$(proof_archive count "$3/labels")))
+    parts "$3/cases" "$3/header" "$3/body"
+    proof_json "$3/header" /0 >"$3/metadata" || exit 1
+    proof_json "$3/header" /1 >"$3/labels" || exit 1
+    a32_size=$(proof_archive count "$3/labels") || exit 1
+    a32_size=$((108*a32_size))
     [ "$a32_size" -lt "$(wc -c <"$3/body")" ] || proof_die 'incomplete A32 request or answer stream'
-    head -c "$a32_size" "$3/body" >"$3/inputs"
-    tail -c "+$((a32_size+1))" "$3/body" >"$3/answers"
+    head -c "$a32_size" "$3/body" >"$3/inputs" || exit 1
+    tail -c "+$((a32_size+1))" "$3/body" >"$3/answers" || exit 1
 }
 
 # model_bodies OUTPUT NAMES SPANS MODEL reads generated functions. NAMES and
 # the members of OUTPUT leave out the leading z.
 model_bodies() {
-    jq -c 'map("z"+.)' "$2" >"$1.names"
+    jq -c 'map("z"+.)' "$2" >"$1.names" || exit 1
     proof_call "$1.bodies" joint_build bodies "$1.names" "$3" "$4"
     proof_call "$1.texts" json_packets column "$1.names" "$1.bodies"
     proof_call "$1.lines" json_packets lines "$1.texts"
     effect_named "$2" "$1.lines" "$1"
-    rm "$1.names" "$1.bodies" "$1.texts" "$1.lines"
+    rm "$1.names" "$1.bodies" "$1.texts" "$1.lines" || exit 1
 }
 
 # helper_tree OUTPUT NAME TEXT true|false [MODE]
@@ -366,47 +373,48 @@ model_bodies() {
 # generated function with a result pointer names it as the target.
 helper_tree() {
     if [ "$4" = true ]; then
-        printf 'z%s' "$2" >"$1.key"
+        printf 'z%s' "$2" >"$1.key" || exit 1
         proof_call "$1.reply" helper_syntax "$1.key" "$3"
         jq -c '.[0] as $type|.[1]|if $type!="void" then [map(.[1]),null]
             elif (.[0][0]//"")|endswith("*") then [(.[1:]|map(.[1])),.[0][1]]
-            else null end' "$1.reply" >"$1.pointer"
+            else null end' "$1.reply" >"$1.pointer" || exit 1
         helper_pointer=$(cat "$1.pointer") || exit 1
         [ "$helper_pointer" != null ] || refuse 'missing result pointer'
         json "$1" "[\"$2\",\$1/0,\$2/2,\$1/1]" "$1.pointer" "$1.reply"
-        rm "$1.pointer"
+        rm "$1.pointer" || exit 1
     else
-        printf '%s' "${5:-:helper-s}" >"$1.key"
+        printf '%s' "${5:-:helper-s}" >"$1.key" || exit 1
         proof_call "$1.reply" helper_syntax "$1.key" "$3"
         helper_name_read=$(proof_value "$1.reply" /0) || exit 1
         [ "$helper_name_read" = "$2" ] || refuse "wrong source $2"
         json "$1" '[$1/0,$1/1,$1/2,null]' "$1.reply"
     fi
-    rm "$1.key" "$1.reply"
+    rm "$1.key" "$1.reply" || exit 1
 }
 
 # helper_program OUTPUT NAMES BODIES true|false [PREPARE]
 # PREPARE is a mode of reply_tables that adapts the texts beforehand.
 helper_program() {
-    helpers=$(mktemp -d "$work/tmp/helpers.XXXXXX")
+    helpers=$(mktemp -d "$work/tmp/helpers.XXXXXX") || exit 1
     helper_output=$1
     helper_names=$2
     helper_compiled=$4
     if [ -n "${5:-}" ]; then
         jq -c --argjson compiled "$4" --slurpfile bodies "$3" 'map([.,$bodies[0][.],$compiled])' \
-            "$2" >"$helpers/request"
+            "$2" >"$helpers/request" || exit 1
         proof_call "$helpers/texts" reply_tables "$5" "$helpers/request"
     else proof_call "$helpers/texts" json_packets column "$2" "$3"
     fi
-    mkdir "$helpers/text" "$helpers/tree"
+    mkdir "$helpers/text" "$helpers/tree" || exit 1
     proof_call "$helpers/list" json_packets texts "$helpers/texts" "$helpers/text"
     set -- "$helpers"/text/*
-    for helper_name in $(jq -r '.[]' "$helper_names"); do
+    helper_list=$(jq -r '.[]' "$helper_names") || exit 1
+    for helper_name in $helper_list; do
         helper_tree "$helpers/tree/${1##*/}" "$helper_name" "$1" "$helper_compiled"
         shift
     done
-    proof_archive array "$helpers"/tree/* >"$helper_output"
-    rm -rf "$helpers"
+    proof_archive array "$helpers"/tree/* >"$helper_output" || exit 1
+    rm -rf "$helpers" || exit 1
 }
 
 # paired_helpers OUTPUT MODE SAIL C NAMES C_NAMES evaluates the source and
@@ -416,7 +424,7 @@ paired_helpers() {
     helper_program "$1.generated" "$6" "$4" true
     json "$1.request" '[$1,$2]' "$1.source" "$1.generated"
     proof_call "$1" reply_tables "$2" "$1.request"
-    rm "$1.source" "$1.generated" "$1.request"
+    rm "$1.source" "$1.generated" "$1.request" || exit 1
 }
 
 # decoder_clauses DIR reads the clauses of all groups to DIR/dispatch, an
@@ -426,16 +434,17 @@ decoder_clauses() { proof_call "$1/dispatch" dispatch_clauses read "$1/names.jso
 # decoder_unit OUTPUT GROUP SPANS MODEL reads one generated decoder with
 # its fields in source form. OUTPUT is [rows, miss].
 decoder_unit() {
-    printf '["z__Decode%s"]\n' "$2" >"$1.name"
+    printf '["z__Decode%s"]\n' "$2" >"$1.name" || exit 1
     proof_call "$1.body" joint_build bodies "$1.name" "$3" "$4"
     proof_call "$1.text" json_packets text "$1.body" "/z__Decode$2"
     proof_call "$1.reply" dispatch_decode unit "$2" "$1.text"
-    if [ "$(proof_json "$1.reply" /1)" = null ]; then decoder_part='.[0]'; else decoder_part='.need,.avoid,.fields'; fi
-    jq -c "[.[0][]|$decoder_part]" "$1.reply" >"$1.fields"
+    decoder_miss=$(proof_json "$1.reply" /1) || exit 1
+    if [ "$decoder_miss" = null ]; then decoder_part='.[0]'; else decoder_part='.need,.avoid,.fields'; fi
+    jq -c "[.[0][]|$decoder_part]" "$1.reply" >"$1.fields" || exit 1
     proof_call "$1.converted" dispatch_tables convert "$1.fields"
     jq -c --slurpfile f "$1.converted" 'if .[1]==null then
             [[.[0]|to_entries[]|[$f[0][.key],.value[1]]],null]
         else [[.[0]|to_entries[]|.value+{need:$f[0][3*.key],avoid:$f[0][3*.key+1],fields:$f[0][3*.key+2]}],.[1]]
-        end' "$1.reply" >"$1"
-    rm "$1.name" "$1.body" "$1.text" "$1.reply" "$1.fields" "$1.converted"
+        end' "$1.reply" >"$1" || exit 1
+    rm "$1.name" "$1.body" "$1.text" "$1.reply" "$1.fields" "$1.converted" || exit 1
 }
