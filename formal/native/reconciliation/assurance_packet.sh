@@ -5,6 +5,7 @@
 # verifier then runs in a copy of the tree with those originals put back.
 # The ledger check builds its native reader. Lean and solvers are not used.
 set -eu
+[ -z "${BASH_VERSION:-}" ] || set -o posix
 here=$(CDPATH='' cd -- "$(dirname "$0")" && pwd -P)
 root=$(CDPATH='' cd -- "$here/../../.." && pwd -P)
 pins=$here/assurance_pins.json
@@ -37,7 +38,7 @@ trap 'status=$?; rm -rf "$work"; [ "$status" = 0 ] || exit "$status"; [ "$finish
 trap 'exit 1' HUP INT TERM
 . "$here/packet_host.sh"
 archive=$(packet_reader sail_archive)
-"$archive" files "$folder" "$root"
+packet_record "$archive" files "$folder" "$root"
 packets=$(packet_reader packets)
 rows=$(packet_reader packet_records)
 
@@ -45,13 +46,13 @@ rows=$(packet_reader packet_records)
 evidence=$work/evidence
 before=$(packet_unpack "$folder/semantics.zip" "$semantics" "$evidence")
 packet_record "$rows" current "$sources" "$folder" "$before" "$root"
-"$packets" parents semantics "$here/packets/manifest.json" >"$work/parents"
+packet_record "$packets" parents semantics "$here/packets/manifest.json" >"$work/parents"
 jq -r '.[] | .[0] + " " + .[1]' "$work/parents" >"$work/chain"
 at=$before
 while read -r name digest; do
     at=$(packet_unpack "$at/$name.zip" "$digest" "$evidence")
 done <"$work/chain"
-packet_record "$rows" reports "$pins" "$folder"
+packet_checked "$rows" reports "$pins" "$folder"
 
 # The build products that the runtime repair compares with recorded hashes.
 sail=$evidence/qualification-sail-20261221
@@ -94,19 +95,21 @@ before=$(packet_unpack "$folder/semantics.zip" "$semantics" "$work/parent")
 tree=$work/previous
 mkdir "$tree"
 (
-    cd "$root"
+    cd "$root" || exit 1
     tar -cf - --exclude .git --exclude target --exclude .lake --exclude site \
         --exclude __pycache__ --exclude node_modules --exclude ./libraries/norito \
-        --exclude ./libraries/sha2 --exclude ./libraries/simdutf8 .
+        --exclude ./libraries/sha2 --exclude ./libraries/simdutf8 . || : >"$work/incomplete"
 ) | tar -xf - -C "$tree"
+[ ! -e "$work/incomplete" ] || packet_die 'cannot copy the checkout'
 cp -R "$folder/superseded/." "$tree/"
 packet_record "$rows" restored "$before" "$tree"
 # The parent packet names its verifier. An older one names the Python driver.
 driver=formal/native/reconciliation/semantics_packet
 kind=py
-if jq -e --arg name "$driver.sh" '.source_files | has($name)' "$before/sources.json" >/dev/null; then kind=sh; fi
+shell_driver=$(jq --arg name "$driver.sh" '.source_files | has($name)' "$before/sources.json")
+case $shell_driver in true) kind=sh ;; false) ;; *) packet_die 'cannot find the parent verifier' ;; esac
 (
-    cd "$tree"
+    cd "$tree" || exit 1
     set -- PATH="${PATH:-}" TMPDIR="$work"
     if [ -n "${KAMOTSU:-}" ]; then set -- "$@" KAMOTSU="$KAMOTSU"; fi
     if [ -n "${PYTHON:-}" ]; then set -- "$@" PYTHON="$PYTHON"; fi
@@ -117,4 +120,4 @@ if jq -e --arg name "$driver.sh" '.source_files | has($name)' "$before/sources.j
     fi
 ) || packet_die 'the parent packet no longer verifies'
 echo 'Verified the refinement, body, runtime and Core proofs, the validator repair and the previous packet. Assurance S0.'
-finished=yes
+packet_done

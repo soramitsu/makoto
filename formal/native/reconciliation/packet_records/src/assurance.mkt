@@ -1,6 +1,5 @@
 // The regression folder of an assurance packet, in the order in which it
 // was recorded. Each section reports its counts after all of its checks.
-use std::byte_fields::split_words;
 use std::byte_pool::Pool;
 use std::byte_pool::intern;
 use std::byte_pool::locate;
@@ -35,6 +34,7 @@ use support::matches;
 use support::named;
 use support::names;
 use support::text;
+use support::words;
 
 fn under(root: &[u8], name: &[u8]) -> Option<Vec<u8>> uses alloc {
     match std::path::join(&root,&name) { Ok(path) => Some(path), Err(_) => None, }
@@ -91,6 +91,7 @@ fn obligations(folder: &[u8], name: &[u8]) -> Option<Vec<u8>> uses alloc,fs,io {
         let event = std::json_order::sorted_ascii(&events[i]);
         match event {
             Some(doc) => {
+                named(doc.len() > 0 && doc[0] == 123,b"invalid event in ",&name)?;
                 if matches(&doc,0,b"kind",b"proof-coverage") {
                     named(found.len() == 0,b"two reports in ",&name)?;
                     let list = field(&doc,0,b"obligations");
@@ -188,6 +189,14 @@ fn number_at(words: &[Vec<u8>], i: usize) -> Option<u64> {
     parse_u64(&words[i])
 }
 
+// A result line without its two numbers does not count as a run.
+fn counted(words: &[Vec<u8>], i: usize, log: &[u8]) -> Option<u64> uses io {
+    match number_at(&words,i) {
+        Some(n) => Some(n),
+        None => { named(false,b"test log ",&log)?; None },
+    }
+}
+
 fn test_log(t: &mut Tests, folder: &[u8], name: &[u8]) -> Option<()> uses alloc,fs,io {
     let data = text(&folder,&name,16777216)?;
     let rows = lines(&data)?;
@@ -200,20 +209,20 @@ fn test_log(t: &mut Tests, folder: &[u8], name: &[u8]) -> Option<()> uses alloc,
     {
         if i >= rows.len() { return None; }
         if starts_with(&rows[i],b"test result: ") {
-            let words = split_words(&rows[i])?;
-            good = plus(good,number_at(&words,3)?)?;
-            bad = plus(bad,number_at(&words,5)?)?;
+            let parts = words(&rows[i])?;
+            good = plus(good,counted(&parts,3,&name)?)?;
+            bad = plus(bad,counted(&parts,5,&name)?)?;
             results += 1;
         }
         if starts_with(&rows[i],b"test ") {
-            let words = split_words(&rows[i])?;
+            let parts = words(&rows[i])?;
             if ends_with(&rows[i],b" FAILED") {
-                if words.len() < 2 { return None; }
-                let id = intern(&mut t.failed,&words[1])?;
+                if parts.len() < 2 { return None; }
+                let id = intern(&mut t.failed,&parts[1])?;
                 listed = plus(listed,1)?;
             } else if ends_with(&rows[i],b" ok") {
-                if words.len() < 2 { return None; }
-                let id = intern(&mut t.passed,&words[1])?;
+                if parts.len() < 2 { return None; }
+                let id = intern(&mut t.passed,&parts[1])?;
             }
         }
     }
@@ -290,9 +299,9 @@ fn norito(pins: &[u8], root: &[u8]) -> Option<()> uses alloc,fs,io {
     for i in 0usize..rows.len() {
         if i >= rows.len() { return None; }
         if ends_with(&rows[i],b"norito.ofuda") || ends_with(&rows[i],b"release/norito") {
-            let words = split_words(&rows[i])?;
-            if words.len() == 0 { return None; }
-            let word = copy(&words[0])?;
+            let parts = words(&rows[i])?;
+            if parts.len() == 0 { return None; }
+            let word = copy(&parts[0])?;
             let room = vec_try_reserve(&mut marks,1);
             if !room { return None; }
             vec_push(&mut marks,word);

@@ -4,6 +4,7 @@
 # Python drivers on the same model. READERS holds executables of packets,
 # packet_records, sail_archive and effect_index. Otherwise build them.
 set -eu
+[ -z "${BASH_VERSION:-}" ] || set -o posix
 here=$(CDPATH='' cd -- "$(dirname "$0")" && pwd -P)
 from=$(dirname "$here")
 work=$(mktemp -d "${TMPDIR:-/tmp}/packet-drivers.XXXXXXXX")
@@ -56,21 +57,42 @@ drive() { # TITLE DRIVER ARGUMENTS
     { echo "== $title"; names <"$work/out"; } >>"$work/output.txt"
     [ -z "$(ls -A "$TMPDIR")" ] || { echo "$title left temporary files" >&2; exit 1; }
 }
-refuse() { # STATUS TEXT DRIVER ARGUMENTS
+refuse() { # STATUS TEXT DRIVER ARGUMENTS: the same refusal in sh and in bash
     status=$1
     text=$2
     driver=$3
     shift 3
-    code=0
-    sh "$native/$driver" "$@" >"$work/out" 2>"$work/err" || code=$?
-    if [ "$code" != "$status" ] || ! grep -qF -- "$text" "$work/err"; then
-        echo "expected status $status and \"$text\" from $driver $*, found $code and" >&2
-        cat "$work/err" >&2
-        exit 1
-    fi
+    for shell in sh bash; do
+        code=0
+        "$shell" "$native/$driver" "$@" >"$work/out" 2>"$work/err" || code=$?
+        if [ "$code" != "$status" ] || ! grep -qF -- "$text" "$work/err"; then
+            echo "expected status $status and \"$text\" from $shell $driver $*, found $code and" >&2
+            cat "$work/err" >&2
+            exit 1
+        fi
+    done
     refused=$((refused + 1))
 }
 refused=0
+# silent READER REQUEST TEXT DRIVER ARGUMENTS: the reader ends with status 0
+# and prints nothing for this request, or for every one if REQUEST is empty.
+silent() {
+    reader=$1
+    request=$2
+    text=$3
+    shift 3
+    mv "$work/readers/$reader" "$work/speaking"
+    cat >"$work/readers/$reader" <<END
+#!/bin/sh
+case \$1 in ${request:-*}) exit 0 ;; esac
+exec "$work/speaking" "\$@"
+END
+    chmod +x "$work/readers/$reader"
+    refuse 1 "$text" "$@"
+    mv "$work/speaking" "$work/readers/$reader"
+    replaced=$((replaced + 1))
+}
+replaced=0
 at() { printf '%s\n' "$model/packets/qualification-$1-20261222"; }
 for stage in retry operands inner; do drive $stage semantics_packet.sh --stage $stage "$(at $stage)"; done
 drive effects semantics_packet.sh --stage=effects "$model/packets/own/qualification-effects-20261222"
@@ -81,7 +103,7 @@ drive semantics semantics_packet.sh "$(at semantics)" --jobs 1
 # More workers make the same calls in another order.
 sed -n '/^== inner$/,/^== effects$/p' "$work/calls.txt" | sed '1d;$d' | LC_ALL=C sort >"$work/one"
 : >"$log"
-sh "$native/semantics_packet.sh" --stage inner --jobs 2 "$(at inner)" >"$work/out"
+bash "$native/semantics_packet.sh" --stage inner --jobs 2 "$(at inner)" >"$work/out"
 names <"$log" | LC_ALL=C sort | cmp - "$work/one"
 
 semantics=semantics_packet.sh
@@ -138,10 +160,13 @@ unset_variable() { # NAME LINE: leave out the lines of the host that set NAME
     hold "$native/packet_host.sh"
     sed "$2" "$work/held" >"$native/packet_host.sh"
     if cmp -s "$work/held" "$native/packet_host.sh"; then echo "no line sets $1" >&2; exit 1; fi
-    if sh "$native/$semantics" --stage retry "$packet" >"$work/out" 2>"$work/err" || ! grep -q "$1: " "$work/err"; then
-        echo "accepted a run without $1" >&2
-        exit 1
-    fi
+    for shell in sh bash; do
+        if "$shell" "$native/$semantics" --stage retry "$packet" >"$work/out" 2>"$work/err" ||
+            ! grep -q "$1: " "$work/err"; then
+            echo "accepted a run without $1" >&2
+            exit 1
+        fi
+    done
     back "$native/packet_host.sh"
     refused=$((refused + 1))
 }
@@ -157,10 +182,29 @@ back "$own/targets.csv"
 cp "$work/sums" "$own/SHA256SUMS"
 [ -z "$(ls -A "$TMPDIR")" ] || { echo 'a refusal left temporary files' >&2; exit 1; }
 
+# No reader may be silent.
+packet=$(at retry)
+own=$model/packets/own/qualification-effects-20261222
+for request in parents sources schedule; do
+    silent packets $request "no answer from packets $request" $semantics --stage retry "$packet"
+done
+silent sail_archive files 'no answer from sail_archive files' $semantics --stage retry "$packet"
+silent effect_index '' 'missing effect inventory' $semantics --stage effects "$own"
+silent packet_records folder 'no answer from packet_records folder' $semantics --stage effects "$own"
+silent packets inventory 'no answer from packets inventory' $semantics --stage integrated "$(at integrated)"
+for request in file inputs release; do
+    silent packet_records $request "no answer from packet_records $request" $semantics "$(at semantics)"
+done
+
 packet=$model/packets/qualification-assurance-20261224
 refuse 1 'invalid Sail archive or source binding' $assurance "$packet"
 cp "$model/x5" "$model/repo/src/x5"
 drive assurance $assurance "$packet" --jobs 1
+silent sail_archive files 'no answer from sail_archive files' $assurance "$packet"
+silent packets parents 'no answer from packets parents' $assurance "$packet"
+for request in current reports assurance real restored; do
+    silent packet_records $request "no answer from packet_records $request" $assurance "$packet"
+done
 cp "$packet/SHA256SUMS" "$work/sums"
 hold "$packet/superseded/src/x5"
 echo y >"$packet/superseded/src/x5"
@@ -168,7 +212,54 @@ reseal "$packet"
 refuse 1 'changed source src/x5' $assurance "$packet"
 back "$packet/superseded/src/x5"
 cp "$work/sums" "$packet/SHA256SUMS"
+
+# A jq that ends with status 0 and prints nothing must not make a check
+# disappear. Silence the first call of each kind, one per run. A kind that
+# an earlier driver showed is not repeated.
+mkdir "$work/quiet"
+: >"$work/quiet/sh"
+: >"$work/quiet/bash"
+cat >"$work/quiet/jq" <<END
+#!/bin/sh
+key=
+for arg do
+    case \$arg in /*|[0-9]*) ;; *) key="\$key \$arg" ;; esac
+done
+printf '%s' "\$key" | cksum >>"$work/quiet/calls"
+[ "\$(wc -l <"$work/quiet/calls")" -ne "\$(cat "$work/quiet/silent")" ] || exit 0
+exec "$(command -v jq)" "\$@"
+END
+chmod +x "$work/quiet/jq"
+quieted=0
+silent_jq() { # DRIVER ARGUMENTS
+    driver=$1
+    shift
+    for shell in sh bash; do
+        : >"$work/quiet/calls"
+        echo 0 >"$work/quiet/silent"
+        PATH="$work/quiet:$PATH" "$shell" "$native/$driver" "$@" >/dev/null
+        [ -s "$work/quiet/calls" ] || { echo "no call of jq in $driver $*" >&2; exit 1; }
+        awk -v known="$work/quiet/$shell" 'BEGIN { while ((getline line <known) > 0) seen[line] = 1 }
+            !seen[$0]++ { print NR }' "$work/quiet/calls" >"$work/kinds"
+        cat "$work/quiet/calls" >>"$work/quiet/$shell"
+        while read -r call; do
+            : >"$work/quiet/calls"
+            echo "$call" >"$work/quiet/silent"
+            if PATH="$work/quiet:$PATH" "$shell" "$native/$driver" "$@" >"$work/out" 2>"$work/err" </dev/null; then
+                echo "accepted a run of $shell $driver $* without the answer $call of jq" >&2
+                exit 1
+            fi
+            [ "$(wc -l <"$work/quiet/calls")" -ge "$call" ] || { echo "no call $call of jq in $driver $*" >&2; exit 1; }
+            quieted=$((quieted + 1))
+        done <"$work/kinds"
+    done
+}
+silent_jq $semantics --stage retry "$(at retry)" --jobs 1
+silent_jq $semantics --stage effects "$own"
+silent_jq $semantics "$(at semantics)" --jobs 1
+silent_jq $assurance "$packet" --jobs 1
+[ -z "$(ls -A "$TMPDIR")" ] || { echo 'a silent jq left temporary files' >&2; exit 1; }
 diff "$here/calls.txt" "$work/calls.txt" >&2
 diff "$here/output.txt" "$work/output.txt" >&2
-echo "Replayed eight modeled packets with $(grep -vc '^==' "$work/calls.txt") calls and refused $refused requests or changes."
+echo "Replayed eight modeled packets with $(grep -vc '^==' "$work/calls.txt") calls and refused $refused requests or changes, $replaced of them with a silent reader. Refused $quieted runs with a silent jq."
 finished=yes

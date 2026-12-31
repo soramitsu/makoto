@@ -74,7 +74,7 @@ bound across the three emissions.
 ## Native comparison
 
 The [test generator](register_fields/src/trials.mkt) emits a separate
-driver for each Arm object. The [host](terminal_boot.py) links each
+driver for each Arm object. The [host](terminal_boot.sh) links each
 driver to its object and the Sail runtime. The independent oracle enumerates bit positions from low to high. Each
 accessor receives zero, all ones, two alternating patterns, each
 single set bit and each single clear bit. Updates also receive each
@@ -105,7 +105,7 @@ It also supplies the first two objects for the [barrier check](barrier-effects.m
 
 ```sh
 d=formal/native/reconciliation
-python3.12 -OBS "$d/terminal_boot.py" --registers --packet "$packet" --arm "$arm" \
+sh "$d/terminal_boot.sh" --registers --packet "$packet" --arm "$arm" \
   --archive "$root/registers"
 work=$(mktemp -d)
 export KAMOTSU="$PWD/target/release/kamotsu"
@@ -114,7 +114,7 @@ sh "$d/register_objects.sh" --packet "$packet" --arm "$arm" \
 fixed_object="$work/objects/fixed/armv9.o"
 nofold_object="$work/objects/no-fold/armv9.o"
 stock_object="$work/objects/stock/armv9.o"
-python3.12 -OBS "$d/terminal_boot.py" --registers --packet "$packet" --arm "$arm" \
+sh "$d/terminal_boot.sh" --registers --packet "$packet" --arm "$arm" \
   --objects "$fixed_object" "$nofold_object" "$stock_object" --gmp "$gmp" \
   --lean-bin "$leanbin" --jobs 3 --out "$work/registers"
 ```

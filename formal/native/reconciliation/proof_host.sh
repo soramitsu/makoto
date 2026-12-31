@@ -43,7 +43,7 @@ proof_attempt() {
         # A full disk leaves no reason.
         [ "$status" != 65 ] || [ ! -s "$work/tmp/refusal" ] || return 0
     fi
-    cat "$work/tmp/refusal" >&2
+    proof_told "$work/tmp/refusal"
     proof_die "a check of a changed input ended with status $status"
 }
 
@@ -88,6 +88,14 @@ proof_reader() {
     rm -rf "$work/packages/$1"
 }
 
+# proof_told FILE prints a kept refusal. It first reads the file to its end.
+# A caller may have sent stderr to the same file, and cat would then append
+# the file to itself until the disk is full.
+proof_told() {
+    proof_text=$(cat "$1") || exit 1
+    printf '%s\n' "$proof_text" >&2
+}
+
 # proof_inputs NAME ARGUMENT... stops after the refusal of a changed input
 # when a file given to the reader does not exist. Readers answer that with
 # status 1 too, often with the text of a real refusal.
@@ -116,7 +124,7 @@ proof_call() {
     call_status=0
     "$reader" "$@" >"$reply" 2>"$work/reason" || call_status=$?
     [ "$call_status" != 0 ] || [ ! -s "$reply" ] || return 0
-    if [ -s "$work/reason" ]; then cat "$work/reason" >&2; else echo 'invalid Core inputs' >&2; fi
+    if [ -s "$work/reason" ]; then proof_told "$work/reason"; else echo 'invalid Core inputs' >&2; fi
     [ -z "$refusing" ] || [ "$call_status" = 1 ] ||
         proof_fail "$call_name ended with status $call_status and no answer"
     proof_inputs "$call_name" "$@"

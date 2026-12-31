@@ -1,20 +1,34 @@
 #!/bin/sh
+# test.sh [READER] [--class-archive DIR | --archive DIR LAST]: check the
+# archive reader on made-up files. DIR is this folder's parent in the
+# revision that issued the archives. LAST is formal/native in the last
+# revision with the retired Python files. README.md names both revisions.
 set -eu
+[ -z "${BASH_VERSION:-}" ] || set -o posix
 here=$(CDPATH='' cd -- "$(dirname "$0")" && pwd)
 dir=$(mktemp -d)
-trap 'rm -rf "$dir"' EXIT
+# macOS /bin/sh ends with status 0 after an unset variable when an EXIT trap
+# is set. Only a run that reached its end counts as success.
+finished=
+trap 'status=$?; rm -rf "$dir"; [ "$status" = 0 ] || exit "$status"; [ "$finished" = yes ] || exit 1' EXIT
 trap 'exit 1' HUP INT TERM
-if [ "$#" = 0 ] || [ "$1" = --class-archive ]; then
+if [ "$#" = 0 ] || [ "$1" = --class-archive ] || [ "$1" = --archive ]; then
     bin="$dir/wrapper_records"
     sh "$here/../../selfhost.sh" "${MAKOTO_DRIVER:?set MAKOTO_DRIVER to the self-hosted package driver}" "$here" "$bin"
 else
     bin=$(CDPATH="" cd -- "$(dirname "$1")" && pwd)/$(basename "$1")
     shift
 fi
-archive=
+archive='' issued='' last=''
 if [ "$#" -gt 0 ]; then
-    [ "$#" = 2 ] && [ "$1" = --class-archive ] || exit 1
-    archive=$(CDPATH='' cd -- "$2" && pwd)
+    case $1:$# in
+        --class-archive:2) archive=$(CDPATH='' cd -- "$2" && pwd) ;;
+        --archive:3)
+            archive=$(CDPATH='' cd -- "$2" && pwd)
+            issued=$archive
+            last=$(CDPATH='' cd -- "$3" && pwd) ;;
+        *) echo 'usage: test.sh [READER] [--class-archive DIR | --archive DIR LAST]' >&2; exit 2 ;;
+    esac
 fi
 cd "$dir"
 check() {
@@ -163,26 +177,167 @@ sed '1d' rows >bad
 reject matrix fixed prior links current build bad packet/thumb_abi.h model fresh
 printf 'Checked wrapper manifests, T16 conditions, both matrix profiles and repaired source archives.\n'
 
+plan=$here/readers.json
 if [ -n "$archive" ]; then
     mkdir classifiers
     cd classifiers
-    plan=$here/readers.json
     dest=local/reconciliation/exception_classes
     mkdir -p prior "$dest"
     cp "$archive/top_classes.py" prior/
-    cp "$here/../../core_binding.py" local/
+    cp "$here/../proof_host.sh" local/reconciliation/
     cp -R "$here/../exception_classes/src" "$here/../exception_classes/Kamotsu.toml" "$dest/"
     jq '.classifiers.archived' "$plan" >files
+    # The retired adapter may be missing.
     check class-readers prior local "$plan" files
-    for name in prior/top_classes.py local/core_binding.py "$dest/Kamotsu.toml" "$dest/src/main.mkt"; do
+    if [ -n "$last" ]; then
+        cp "$last/core_binding.py" local/
+        check class-readers prior local "$plan" files
+    fi
+    for name in prior/top_classes.py local/reconciliation/proof_host.sh "$dest/Kamotsu.toml" "$dest/src/main.mkt"; do
         cp "$name" saved
         printf '\n' >>"$name"
         reject class-readers prior local "$plan" files
         mv saved "$name"
     done
+    printf '\n' >>local/core_binding.py
+    reject class-readers prior local "$plan" files
+    rm local/core_binding.py
     printf '{}' >missing
     reject class-readers prior local "$plan" missing
     : >"$dest/src/added.mkt"
     reject class-readers prior local "$plan" files
-    echo 'Checked both classifier readers and refused six archive or source changes.'
+    cd ..
+    echo 'Checked both classifier readers and refused seven archive or source changes.'
 fi
+
+# The issued scripts, the last versions of the retired ones and the native
+# files that replaced them.
+if [ -n "$issued" ]; then
+    root=$(CDPATH='' cd -- "$here/.." && pwd)
+    mkdir history checkout
+    for name in $(jq -r '.audit, .dispatch, .reset, .steps, .variant | .archived | keys[]' "$plan"); do
+        cp "$issued/$name" history/
+    done
+    for name in thumb_condition.c ThumbCondition.lean TopControl.lean thumb_machine.c; do cp "$root/$name" history/; done
+    for name in $(jq -r '.audit, .dispatch, .reset, .steps, .variant | .current | keys[]' "$plan"); do
+        mkdir -p "checkout/$(dirname "$name")"
+        cp "$root/$name" "checkout/$name"
+    done
+    cp history/*.c history/*.lean checkout/
+    listed() { # NAME...: the digests that the report of an archive records
+        (
+            cd history
+            if command -v sha256sum >/dev/null; then sha256sum "$@"; else shasum -a 256 "$@"; fi
+        ) | jq -Rn '[inputs | {(.[66:]): .[:64]}] | add'
+    }
+    lists() {
+        listed thumb_reset.py thumb_patch.py thumb_machine.c thumb_audit.py thumb_variant.py top_lower.py \
+            top_reader.py top_correction.py top_native.py decode_syntax.py >audit.files
+        listed thumb_condition.c thumb_condition.py thumb_gate.py ThumbCondition.lean thumb_reset.py thumb_patch.py \
+            top_lower.py top_reader.py top_native.py top_correction.py decode_syntax.py TopControl.lean dispatch_c.py \
+            dispatch_source.py regenerated_census.py regenerated_binding.py branch_project.py >condition.files
+        listed top_lower.py top_reader.py top_variant_reader.py decode_syntax.py top_native.py >variant.files
+    }
+    lists
+    # The drivers name these scripts of the condition archive.
+    echo '["thumb_condition.c","thumb_condition.py","ThumbCondition.lean","thumb_reset.py","top_control.py",
+        "top_lower.py","top_reader.py","decode_syntax.py","TopControl.lean","regenerated_tokens.py",
+        "regenerated_binding.py"]' >scripts
+    ask() { # check|reject MODE
+        case $2 in
+            audit) "$1" audit history checkout "$plan" audit.files ;;
+            readers) "$1" readers history checkout "$plan" condition.files scripts ;;
+            dispatch) "$1" dispatch history checkout "$plan" condition.files ;;
+            variant-readers) "$1" variant-readers history checkout "$plan" variant.files ;;
+        esac
+    }
+    modes() { # GROUP: the modes that read this group
+        case $1 in
+            audit) echo audit ;;
+            dispatch) echo dispatch readers ;;
+            reset) echo readers audit ;;
+            steps) echo variant-readers dispatch readers audit ;;
+            variant) echo variant-readers ;;
+        esac
+    }
+    all='audit dispatch reset steps variant'
+    refused=0
+    refuse() { # GROUP: every mode with this group refuses the present files
+        for mode in $(modes "$1"); do ask reject "$mode"; done
+        refused=$((refused + 1))
+    }
+    accept() { for mode in audit readers dispatch variant-readers; do ask check "$mode"; done; }
+    # First without the retired scripts, then with their last versions.
+    for state in absent present; do
+        if [ "$state" = present ]; then
+            for name in $(jq -r '.dispatch, .reset, .steps, .variant | .retired | keys[]' "$plan"); do
+                cp "$last/reconciliation/$name" checkout/
+            done
+        fi
+        accept
+        for group in $all; do
+            for name in $(jq -r --arg g "$group" '.[$g].retired | keys[]' "$plan"); do
+                # Another version, the archived one, a folder or a link.
+                [ "$state" = absent ] || mv "checkout/$name" held
+                { [ "$state" = absent ] || cat held; echo; } >"checkout/$name"
+                refuse "$group"
+                rm "checkout/$name"
+                mkdir "checkout/$name"
+                refuse "$group"
+                rmdir "checkout/$name"
+                ln -s "$last/reconciliation/$name" "checkout/$name"
+                refuse "$group"
+                rm "checkout/$name"
+                [ "$state" = absent ] || mv held "checkout/$name"
+            done
+            # Another archive is refused, whether its report names the
+            # changed script or not.
+            for name in $(jq -r --arg g "$group" '.[$g].archived | keys[]' "$plan"); do
+                mv "history/$name" held
+                { cat held; echo; } >"history/$name"
+                refuse "$group"
+                lists
+                refuse "$group"
+                mv held "history/$name"
+                lists
+                for file in audit condition variant; do
+                    jq --arg name "$name" 'del(.[$name])' "$file.files" >partial
+                    mv partial "$file.files"
+                done
+                refuse "$group"
+                lists
+            done
+            for folder in $(jq -r --arg g "$group" '.[$g].folders[]' "$plan"); do
+                : >"checkout/$folder/added.mkt"
+                refuse "$group"
+                rm "checkout/$folder/added.mkt"
+            done
+        done
+        accept
+    done
+    # Every native file is pinned.
+    for group in $all; do
+        mode=$(modes "$group")
+        mode=${mode%% *}
+        for name in $(jq -r --arg g "$group" '.[$g].current | keys[]' "$plan"); do
+            mv "checkout/$name" held
+            ask reject "$mode"
+            { cat held; echo; } >"checkout/$name"
+            ask reject "$mode"
+            mv held "checkout/$name"
+            refused=$((refused + 2))
+        done
+    done
+    # A script that is neither listed nor retired must equal the archive.
+    printf x >>checkout/thumb_condition.c
+    ask reject readers
+    cp history/thumb_condition.c checkout/
+    printf x >>checkout/thumb_machine.c
+    ask reject audit
+    cp history/thumb_machine.c checkout/
+    { cat "$plan"; echo; } >other
+    reject readers history checkout other condition.files scripts
+    accept
+    echo "Checked the issued scripts with and without their retired successors and refused $((refused + 3)) changes."
+fi
+finished=yes

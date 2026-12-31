@@ -21,8 +21,10 @@ matches() {
     test "$(shasum -a 256 "$1" | cut -d' ' -f1)" = "$2"
 }
 refuse() {
-    if "$checker" "$@" > out 2> err || [ -s out ]; then
-        echo "unexpected output for $*" >&2
+    code=0
+    "$checker" "$@" > out 2> err || code=$?
+    if [ "$code" != 1 ] || [ -s out ]; then
+        echo "unexpected status $code or output for $*" >&2
         exit 1
     fi
     grep -q 'invalid packet' err

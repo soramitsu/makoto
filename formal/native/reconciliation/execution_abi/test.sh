@@ -1,6 +1,7 @@
 #!/bin/sh
 # Regression fixtures for the execution signature and direct call readers.
 set -eu
+[ -z "${BASH_VERSION:-}" ] || set -o posix
 here=$(CDPATH='' cd -- "$(dirname "$0")" && pwd)
 work=$(mktemp -d)
 finished=
@@ -14,7 +15,11 @@ else
     bin=$(CDPATH='' cd -- "$(dirname "$1")" && pwd)/$(basename "$1")
 fi
 cd "$work"
-reject() {
+# The reader also answers 1 without a reason for a file that is missing.
+reject() { # MODE FILE...
+    for input do
+        [ "$input" = "$1" ] || [ -s "$input" ] || { echo "missing input $input" >&2; exit 1; }
+    done
     if "$bin" "$@" >out 2>err; then
         echo "accepted edited $1 inputs" >&2
         exit 1

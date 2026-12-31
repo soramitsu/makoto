@@ -3,6 +3,7 @@
 # parent archives are authenticated before they are unpacked, and nothing
 # from a packet is executed.
 set -eu
+[ -z "${BASH_VERSION:-}" ] || set -o posix
 here=$(CDPATH='' cd -- "$(dirname "$0")" && pwd -P)
 root=$(CDPATH='' cd -- "$here/../../.." && pwd -P)
 manifest=$here/packets/manifest.json
@@ -51,7 +52,7 @@ trap 'status=$?; rm -rf "$work"; [ "$status" = 0 ] || exit "$status"; [ "$finish
 trap 'exit 1' HUP INT TERM
 . "$here/packet_host.sh"
 archive=$(packet_reader sail_archive)
-"$archive" files "$folder" "$root"
+packet_record "$archive" files "$folder" "$root"
 packets=$(packet_reader packets)
 rows=$(packet_reader packet_records)
 
@@ -74,7 +75,7 @@ case $stage in
     closure) stages='concrete closure' ;;
     *) stages=$stage ;;
 esac
-"$packets" parents "$stage" "$manifest" >"$work/parents"
+packet_record "$packets" parents "$stage" "$manifest" >"$work/parents"
 jq -r '.[] | .[0] + " " + .[1]' "$work/parents" >"$work/chain"
 current=$stage
 while read -r name digest; do
@@ -88,7 +89,7 @@ while read -r name digest; do
         *" $current "*)
             sorted "$parent/sources.json" >"$work/before"
             sorted "$from/sources.json" >"$work/after"
-            "$packets" sources "$current" "$manifest" "$work/before" "$work/after" "$from/$name-task-list.md"
+            packet_record "$packets" sources "$current" "$manifest" "$work/before" "$work/after" "$from/$name-task-list.md"
             echo ;;
     esac
     current=$name
@@ -98,13 +99,14 @@ done <"$work/chain"
 effect_inventory() {
     effects=$(packet_reader effect_index)
     set --
-    count=$(jq '.effects | length' "$pins")
+    count=$(json_number '.effects | length' "$pins")
     n=0
     while [ "$n" -lt "$count" ]; do
-        eval "$(jq -r --argjson n "$n" '.effects[$n] | "e_stage=\(.[0] | @sh) e_path=\(.[1] | @sh)
-            e_pin=\(.[2] | @sh) e_first=\(.[3] | @sh) e_second=\(.[4] | @sh)"' "$pins")"
+        row=$(jq -r --argjson n "$n" '.effects[$n] | "e_stage=\(.[0] | @sh) e_path=\(.[1] | @sh)
+            e_pin=\(.[2] | @sh) e_first=\(.[3] | @sh) e_second=\(.[4] | @sh)"' "$pins")
+        eval "$row"
         dir=$(at "$e_stage")/$e_path
-        packet_record "$rows" folder "$dir" "$e_pin" 16777216
+        packet_checked "$rows" folder "$dir" "$e_pin" 16777216
         set -- "$@" "$dir/$e_first.json" "$dir/$e_second.json"
         n=$((n + 1))
     done
@@ -118,16 +120,16 @@ inventory() {
     own=$(at "$now")
     case $now in
         effects) effect_inventory ;;
-        integrated) "$packets" inventory integrated "$manifest" "$(at effects)/targets.csv" ;;
+        integrated) packet_record "$packets" inventory integrated "$manifest" "$(at effects)/targets.csv" ;;
         concrete)
             packet_record "$rows" file "$(at integrated)" targets.csv 2097152 "$(jq -r .prior "$pins")" >"$work/logs/prior.csv"
-            "$packets" inventory concrete "$manifest" "$work/logs/prior.csv" "$own/scalar/targets.json" \
+            packet_record "$packets" inventory concrete "$manifest" "$work/logs/prior.csv" "$own/scalar/targets.json" \
                 "$own/vector/targets.json" "$own/replay/inventory.json" "$own/replay/independent.txt" \
                 "$own/supplement/independent.txt" ;;
         closure)
             previous=$(at concrete)
-            packet_record "$rows" folder "$own/execution" "$(jq -r .execution "$pins")" 8388608 bank.txt memory.txt verdicts.txt
-            "$packets" inventory closure "$manifest" "$previous/targets.csv" "$own/execution/report.json" \
+            packet_checked "$rows" folder "$own/execution" "$(jq -r .execution "$pins")" 8388608 bank.txt memory.txt verdicts.txt
+            packet_record "$packets" inventory closure "$manifest" "$previous/targets.csv" "$own/execution/report.json" \
                 "$own/execution/bank.txt" "$own/execution/memory.txt" "$own/execution/verdicts.txt" \
                 "$previous/replay/c-memory.txt" "$previous/supplement/c-memory.txt" ;;
         *) packet_die 'unexpected inventory' ;;
@@ -146,7 +148,7 @@ step() {
             cp -RL "$2" "$3" ;;
         :regressions)
             own=$(at "$now")
-            packet_record "$rows" inputs "$here/packet_records/pins.json" "$own"
+            packet_checked "$rows" inputs "$here/packet_records/pins.json" "$own"
             packet_tool "$proofs/loop_cut.sh"
             packet_tool "$proofs/loop_initialization.sh" --archive "$own/loop/masks"
             packet_record "$rows" release "$here/packet_records/pins.json" "$own" "$root" ;;
@@ -156,8 +158,8 @@ step() {
 case " $stages " in *' effects '*) effects=$(packet_reader effect_index) ;; esac
 for now in $stages; do
     jq --argjson jobs "$jobs" '. + {jobs:$jobs}' "$work/paths" >"$work/bindings"
-    "$packets" schedule "$now" "$manifest" "$here/packets/$now.json" "$work/bindings" >"$work/plan"
+    packet_record "$packets" schedule "$now" "$manifest" "$here/packets/$now.json" "$work/bindings" >"$work/plan"
     packet_jobs "$work/plan" "$jobs" step
 done
 jq -r --arg s "$stage" '.[$s].summary' "$manifest"
-finished=yes
+packet_done

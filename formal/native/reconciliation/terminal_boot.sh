@@ -3,6 +3,7 @@
 # Lean proofs and the reset machines. The native readers own the parsed
 # sources, comparisons and reports. The digests are in dispatch_pins.json.
 set -eu
+[ -z "${BASH_VERSION:-}" ] || set -o posix
 here=$(CDPATH='' cd -- "$(dirname "$0")" && pwd -P)
 # shellcheck source=formal/native/reconciliation/proof_host.sh
 . "$here/proof_host.sh"
@@ -33,7 +34,8 @@ usage: terminal_boot.sh [MODE] --packet DIR (--archive DIR | --out DIR) [OPTION]
   A new run takes, as its mode needs them: --lean-bin DIR --gmp PREFIX
   --clang FILE --jobs 1..5 --object FILE, or --objects FIXED NO_FOLD
   [STOCK] in the place of --object.
-  --checked DIR trusts the local parent objects of a completed build.
+  --flags and --feature-bank also take --checked DIR. It trusts the local
+  parent objects of a completed build. All other modes build every parent.
 END
 }
 bad() { usage >&2; printf 'terminal_boot.sh: %s\n' "$*" >&2; exit 2; }
@@ -86,6 +88,10 @@ done
 [ -n "$packet" ] || bad 'supply --packet'
 if [ -n "$out" ] && [ -n "$archive" ]; then bad 'use one of --out and --archive'; fi
 [ -n "$out$archive" ] || bad 'supply --out or --archive'
+case $mode in
+    flags|feature-bank) ;;
+    *) [ -z "$checked" ] || bad '--checked belongs to --flags and --feature-bank' ;;
+esac
 need() { # NAMES VALUE...
     names=$1
     shift
@@ -132,13 +138,15 @@ if [ -n "$out" ]; then
     [ -z "$object0" ] || object0=$(file_path "$object0")
     [ -z "$object1" ] || object1=$(file_path "$object1")
     [ -z "$object2" ] || object2=$(file_path "$object2")
+    dispatch_stage
 fi
 step_pin "$here/top_probes/abi.json" 094e9296af96fdfb11efa69fa45eb8a9d78c2abb57e45bcd9b5550736dbc6412
 fixed=$arm/compiler/fixed/arm-v9.4-a/c/armv9.c
 sha() { dispatch_sha "$1"; }
 text_of() { jq -Rs . "$1"; }
 object_digest() { # FILE SHA256 REASON
-    [ -f "$1" ] && [ "$(sha "$1")" = "$2" ] || proof_die "$3"
+    [ -f "$1" ] || proof_die "$3"
+    step_match "$1" "$2" "$3"
 }
 model_at() { dispatch_read "$work/model.c" "$1" 536870912 "$2"; }
 # Compare one member of the archive with its rebuilt form.
@@ -172,7 +180,8 @@ functions_at() { # OUTPUT NAME...: a JSON object of generated definitions
     for name do
         function_at "$name" "$work/tmp/function"
         jq -Rsc --arg name "$name" '{($name): .}' "$work/tmp/function" || exit 1
-    done | jq -cs add >"$listing"
+    done >"$work/tmp/functions"
+    jq -cs add "$work/tmp/functions" >"$listing"
 }
 
 # The terminal decoders read the predicates and the IT state. Keep the
@@ -184,7 +193,7 @@ condition_names="$wrappers __InstructionExecute __DecodeT16 ConditionHolds Condi
 condition_functions() { # DIRECTORY: copy the nine functions of the model
     for name in $condition_names; do function_at "z$name" "$1/$name"; done
     echo '{}' >"$1.helpers"
-    if grep -Fq 'zAArch32_CurrentCond(UNIT)' "$1/ConditionPassed"; then
+    if dispatch_found 'zAArch32_CurrentCond(UNIT)' "$1/ConditionPassed"; then
         function_at zAArch32_CurrentCond "$work/tmp/getter"
         proof_call "$work/tmp/reply" control_syntax getter zAArch32_CurrentCond z__currentCond "$work/tmp/getter"
         [ "$(jq -Rs 'split("zAArch32_CurrentCond") | length' "$1/ConditionPassed")" = 2 ] ||
@@ -194,7 +203,7 @@ condition_functions() { # DIRECTORY: copy the nine functions of the model
         jq -c --rawfile text "$work/tmp/getter" '.zAArch32_CurrentCond = $text' "$1.helpers" >"$work/tmp/next"
         mv "$work/tmp/next" "$1.helpers"
     fi
-    if grep -Fq 'zZeros(' "$1/__DefaultCond" "$1/__SetThisInstrDetails"; then
+    if dispatch_found 'zZeros(' "$1/__DefaultCond" "$1/__SetThisInstrDetails"; then
         function_at zZeros "$work/tmp/zeros"
         proof_call "$work/tmp/reply" control_syntax zeros "$work/tmp/zeros"
         jq -c --rawfile text "$work/tmp/zeros" '.zZeros = $text' "$1.helpers" >"$work/tmp/next"
@@ -223,22 +232,18 @@ queries() { # queries|unconditional: write queries.json
     proof_call "$work/queries.json" terminal_group "$1" "$work/finite.json"
 }
 
-# lean_modules PARENT.json PRIOR.json MODULES.json OUTPUT.json
-# Check the new modules after their parents, and the parent logs again.
+# lean_modules PARENT.json PRIOR.json MODULES.json OUTPUT.json REASON
+# Check the new modules after their parents, and the parent logs again. The
+# parents may be none.json.
 lean_modules() {
     if [ -n "$checked" ]; then checked_modules "$1" "$3" "$4"; return; fi
     proof_lean "$lean_bin"
     mkdir "$work/modules"
-    dispatch_modules "$1" "$work/modules"
+    [ "$1" = "$work/none.json" ] || dispatch_modules "$1" "$work/modules"
     dispatch_modules "$3" "$work/modules"
     proof_replay "$work/modules" "$work/proof" "$jobs"
     dispatch_logs "$work/proof" >"$work/built.json"
-    split_logs "$work/built.json" "$2" "$4"
-}
-split_logs() { # LOGS PRIOR OUTPUT
-    jq -en --slurpfile logs "$1" --slurpfile prior "$2" 'all($prior[0] | to_entries[]; $logs[0][.key] == .value)' \
-        >/dev/null || proof_die 'different parent reports'
-    jq -c --slurpfile prior "$2" 'with_entries(select(.key as $name | $prior[0] | has($name) | not))' "$1" >"$3"
+    dispatch_added "$work/built.json" "$2" "$3" "$4" "$5"
 }
 # Reuse only the local objects of a preceding trusted proof build.
 checked_modules() { # PARENT.json MODULES.json OUTPUT.json
@@ -278,6 +283,7 @@ lean_module() { # DIRECTORY NAME LOG
             tail -c 3000 "$work/tmp/$tool" >&2
             exit 1
         fi
+        [ -s "$1/$2.olean" ] || proof_die "missing object $2"
     done
     cp "$work/tmp/lean" "$3"
 }
@@ -301,7 +307,7 @@ edges() {
             '{DecodeLeaves: $leaves, DecodeCases: $cases}' >"$work/new.json"
         echo '{}' >"$work/none.json"
         jobs=1
-        lean_modules "$work/none.json" "$work/none.json" "$work/new.json" "$work/logs.json"
+        lean_modules "$work/none.json" "$work/none.json" "$work/new.json" "$work/logs.json" 'different parent reports'
     fi
     proof_call "$work/report" decoder_edges report "$work/observed.json" "$work/leaves" "$work/logs.json" \
         "$work/model.c" "$work/formals.json"
@@ -311,11 +317,9 @@ edges() {
         echo 'Matched 3,939 decoder bodies and 30 final unit reductions. No Lean execution.'
         return
     fi
-    dispatch_sound
-    mkdir "$out"
-    cp "$work/cases" "$out/DecodeCases.lean"
-    cp "$work/report" "$out/report.json"
-    echo "$(sha "$work/report")"
+    cp "$work/cases" "$work/out/DecodeCases.lean"
+    cp "$work/report" "$work/out/report.json"
+    dispatch_publish "$(sha "$work/report")"
 }
 
 # The modules, logs and identity of the thirty composed terminal decoders.
@@ -384,7 +388,7 @@ retry_inputs() {
 verified_retry() {
     retry_inputs
     dispatch_read "$work/retry.json" "$arm/compiler/retry/report.json" 1048576 "$(dispatch_pin retry)"
-    jq -ej .log "$work/retry.json" >"$work/log" || proof_die 'changed parent theorem'
+    proof_value "$work/retry.json" /log >"$work/log" || proof_die 'changed parent theorem'
     proof_call "$work/tmp/reply" terminal_group retry-claims "$work/body" "$work/log"
     jq -c --rawfile log "$work/log" '.log = $log' "$work/meta.json" >"$work/tmp/meta"
     dispatch_same "$work/tmp/meta" "$work/retry.json" 'changed parent theorem'
@@ -401,7 +405,7 @@ proofs() {
         dispatch_read "$work/stored" "$archive/report.json" 1048576 "$(dispatch_pin "$mode")"
         dispatch_json 'if has("results") then .results else {RetryCases: .log} end' "$work/stored" >"$work/extra.json"
     else
-        lean_modules "$work/closure.json" "$work/prior.json" "$work/new.json" "$work/extra.json"
+        lean_modules "$work/closure.json" "$work/prior.json" "$work/new.json" "$work/extra.json" 'different parent reports'
         if [ "$mode" = retry ]; then
             jq -e '.DecodeRetry | test("^\\s*$")' "$work/extra.json" >/dev/null || proof_die 'unexpected retry report'
         fi
@@ -410,7 +414,7 @@ proofs() {
         proof_call "$work/tmp/reply" terminal_group call-claims "$work/extra.json"
         jq -c --slurpfile logs "$work/extra.json" '.results = $logs[0]' "$work/meta.json" >"$work/result.json"
     else
-        jq -ej .RetryCases "$work/extra.json" >"$work/log"
+        proof_value "$work/extra.json" /RetryCases >"$work/log" || exit 1
         proof_call "$work/tmp/reply" terminal_group retry-claims "$work/body" "$work/log"
         jq -c --rawfile log "$work/log" '.log = $log' "$work/meta.json" >"$work/result.json"
     fi
@@ -424,12 +428,10 @@ proofs() {
         fi
         return
     fi
-    dispatch_sound
-    mkdir "$out"
-    cp "$work/body" "$out/$module.lean"
-    dispatch_pretty "$work/result.json" "$out/report.json"
-    if [ "$mode" = calls ]; then echo "Rebuilt 138 modules. $(sha "$out/report.json")"
-    else echo "$(sha "$out/report.json")"; fi
+    cp "$work/body" "$work/out/$module.lean"
+    dispatch_pretty "$work/result.json" "$work/out/report.json"
+    if [ "$mode" = calls ]; then dispatch_publish "Rebuilt 138 modules. $(sha "$work/out/report.json")"
+    else dispatch_publish "$(sha "$work/out/report.json")"; fi
 }
 
 # Link the terminal driver with a compiled model.
@@ -446,19 +448,32 @@ terminal_machine() { # MODEL.c OBJECT DIRECTORY META.json
 terminal_runs() { # DIRECTORY EXAMPLES.json OUTPUT.json
     proof_call "$work/plan.json" terminal_group plan "$2"
     jq -r '.[] | "\(.[0])\t\(.[1]) \(.[2]) \(.[3])"' "$work/plan.json" >"$work/plan"
-    : >"$work/runs"
+    # Each run adds its name, status, diagnostics and output. A record
+    # separator inside a field changes the number of fields.
+    : >"$work/recorded"
+    printf '\036' >"$work/separator"
+    count=0
     while IFS='	' read -r name row; do
         flags=0
         while [ "$flags" -lt "${row##* }" ]; do
             code=0
             # The mode and word are decimal numbers.
             # shellcheck disable=SC2086
-            (cd "$1" && ./machine ${row% *} "$flags") </dev/null >"$work/tmp/stdout" 2>"$work/tmp/stderr" || code=$?
-            jq -Rsc --arg name "$name" --argjson code "$(dispatch_signal "$code")" --rawfile err "$work/tmp/stderr" \
-                '[$name, $code, $err, .]' "$work/tmp/stdout" >>"$work/runs"
+            (cd "$1" && dispatch_timed 60 ./machine ${row% *} "$flags") </dev/null \
+                >"$work/tmp/stdout" 2>"$work/tmp/stderr" || code=$?
+            [ "$code" != 142 ] || proof_die "time limit in $name"
+            [ "$code" = 0 ] || code=$(dispatch_signal "$code")
+            printf '%s\036%s\036' "$name" "$code" >"$work/tmp/head"
+            cat "$work/tmp/head" "$work/tmp/stderr" "$work/separator" "$work/tmp/stdout" "$work/separator" \
+                >>"$work/recorded"
             flags=$((flags + 1))
+            count=$((count + 1))
         done
     done <"$work/plan"
+    dispatch_utf8 "$work/recorded"
+    jq -Rsc --argjson count "$count" 'split("\u001e") |
+        if length != 4 * $count + 1 or .[-1] != "" then error("unreadable output of a run") else
+            range(0; 4 * $count; 4) as $i | .[$i:$i + 4] | .[1] |= tonumber end' "$work/recorded" >"$work/runs"
     jq -cs 'map(.[3])' "$work/runs" >"$work/streams.json"
     proof_call "$work/pairs.json" terminal_group parse "$work/streams.json"
     jq -cs --slurpfile pairs "$work/pairs.json" --slurpfile plan "$work/plan.json" '
@@ -481,7 +496,7 @@ boot() {
     dispatch_read "$work/step.json" "$arm/compiler/terminal/report.json" 1048576 "$(dispatch_pin calls)"
     dispatch_read "$work/leaves.json" "$arm/compiler/edges/report.json" 2097152 "$(jq -r .edges "$work/step.json")"
     model_at "$fixed" "$(dispatch_pin fixed)"
-    object_pin=$(jq -r .object_sha256 "$arm/compiler/fixed/build.json")
+    object_pin=$(jq -er .object_sha256 "$arm/compiler/fixed/build.json") || proof_die 'wrong build'
     dispatch_arm "$packet"
     dispatch_source
     dispatch_json '.[0]' "$work/source.json" >"$work/tables.json"
@@ -491,7 +506,7 @@ boot() {
     proof_call "$work/body" terminal_group boot "$work/source.json" "$work/examples.json"
     if [ -n "$archive" ]; then
         dispatch_read "$work/stored" "$archive/report.json" 1048576 "$(dispatch_pin boot)"
-        jq -ej .log "$work/stored" >"$work/log" || proof_die 'changed terminal boot audit'
+        proof_value "$work/stored" /log >"$work/log" || proof_die 'changed terminal boot audit'
         dispatch_json .build "$work/stored" >"$work/build.json"
         dispatch_read "$work/observed" "$archive/observed.json" 2097152
         member TerminalBoot.lean 1048576 "$work/body" 'wrong boot cases'
@@ -503,8 +518,8 @@ boot() {
         dispatch_shown . "$work/totals.json"
         dispatch_pretty "$work/observed.json" "$work/observed"
         jq -Rsc '{TerminalBoot: .}' "$work/body" >"$work/new.json"
-        lean_modules "$work/parent.json" "$work/prior.json" "$work/new.json" "$work/extra.json"
-        jq -ej .TerminalBoot "$work/extra.json" >"$work/log"
+        lean_modules "$work/parent.json" "$work/prior.json" "$work/new.json" "$work/extra.json" 'different parent results'
+        proof_value "$work/extra.json" /TerminalBoot >"$work/log" || exit 1
     fi
     step_control abi "$work/model.c" >"$work/header" || exit 1
     proof_call "$work/driver" terminal_group driver "$here/thumb_machine.c"
@@ -525,12 +540,10 @@ boot() {
         echo 'Matched 435 reset trials and 48 selections. No program execution.'
         return
     fi
-    dispatch_sound
-    mkdir "$out"
-    cp "$work/observed" "$out/observed.json"
-    cp "$work/body" "$out/TerminalBoot.lean"
-    dispatch_pretty "$work/result.json" "$out/report.json"
-    echo "$(sha "$out/report.json")"
+    cp "$work/observed" "$work/out/observed.json"
+    cp "$work/body" "$work/out/TerminalBoot.lean"
+    dispatch_pretty "$work/result.json" "$work/out/report.json"
+    dispatch_publish "$(sha "$work/out/report.json")"
 }
 
 # Digest of the reset ABI, the parts of the model and its lowered barrier.
@@ -582,8 +595,8 @@ barriers() {
         dispatch_json .logs "$work/stored" >"$work/logs.json"
         dispatch_read "$work/edits.log" "$archive/edits.log" 1048576
     else
-        mkdir "$out" "$out/runs"
-        runs=$out/runs
+        runs=$work/out/runs
+        mkdir "$runs"
         for kind in fixed no-fold; do
             if [ "$kind" = fixed ]; then given=$object0; else given=$object1; fi
             model_at "$arm/compiler/$kind/arm-v9.4-a/c/armv9.c" "$(dispatch_pin "$kind")"
@@ -594,11 +607,11 @@ barriers() {
             dispatch_pretty "$work/build.json" "$runs/$kind-build.json"
             echo "$kind $(jq '[.[] | length] | add' "$work/data.json") $(sha "$runs/$kind.json")"
         done
-        lean_modules "$work/parent.json" "$work/prior.json" "$work/barrier.json" "$work/logs.json"
+        lean_modules "$work/parent.json" "$work/prior.json" "$work/barrier.json" "$work/logs.json" 'changed parent '
         jq -ej .BarrierEdits "$work/all.json" >"$work/proof/BarrierEdits.lean"
         code=0
-        (cd "$work/proof" && LEAN_PATH="$work/proof" LEAN_NUM_THREADS=1 "$lean/lean" -j1 -s131072 BarrierEdits.lean) \
-            >"$work/edits.log" 2>"$work/tmp/stderr" </dev/null || code=$?
+        (cd "$work/proof" && dispatch_timed 240 /usr/bin/env LEAN_PATH="$work/proof" LEAN_NUM_THREADS=1 \
+            "$lean/lean" -j1 -s131072 BarrierEdits.lean) >"$work/edits.log" 2>"$work/tmp/stderr" </dev/null || code=$?
         [ "$code" = 1 ] && [ ! -s "$work/tmp/stderr" ] || proof_die 'unexpected Lean result for barrier controls'
     fi
     for kind in fixed no-fold; do
@@ -620,10 +633,11 @@ barriers() {
         echo 'Matched 100 barrier words, 204 proof checks, seven edits and 2,120 reset trials offline.'
         return
     fi
-    dispatch_modules "$work/all.json" "$out"
-    cp "$work/edits.log" "$out/edits.log"
-    cp "$work/report" "$out/report.json"
-    echo "$(dispatch_shown '.native.per_build | {total, assertions, returns, fields}' "$work/report") $(sha "$work/report")"
+    dispatch_modules "$work/all.json" "$work/out"
+    cp "$work/edits.log" "$work/out/edits.log"
+    cp "$work/report" "$work/out/report.json"
+    totals=$(dispatch_shown '.native.per_build | {total, assertions, returns, fields}' "$work/report")
+    dispatch_publish "$totals $(sha "$work/report")"
 }
 
 # The two flag modules and the generated definitions behind them.
@@ -658,7 +672,7 @@ flags() {
         dispatch_json .native "$work/stored" >"$work/native.json"
     else
         jobs=2
-        lean_modules "$work/parent.json" "$work/prior.json" "$work/flags.json" "$work/logs.json"
+        lean_modules "$work/parent.json" "$work/prior.json" "$work/flags.json" "$work/logs.json" 'changed import '
         flag_trials
     fi
     count=$(dispatch_verified "$work/flags.json" "$work/logs.json")
@@ -674,18 +688,16 @@ flags() {
         echo 'Matched three A64 flag words, nine proof checks and 48 reset trials offline.'
         return
     fi
-    dispatch_sound
-    mkdir "$out"
-    dispatch_modules "$work/flags.json" "$out"
-    cp "$work/report" "$out/report.json"
-    echo "$count $(sha "$work/report")"
+    dispatch_modules "$work/flags.json" "$work/out"
+    cp "$work/report" "$work/out/report.json"
+    dispatch_publish "$count $(sha "$work/report")"
 }
 flag_trials() {
     object_digest "$object" "$(dispatch_pin objects/fixed)" 'different Arm object'
     mkdir "$work/trial"
     cp "$work/header" "$work/trial/thumb_abi.h"
     cp "$work/flags.c" "$work/trial/"
-    dispatch_machine "$work/trial" flags flags "$object" "$clang" "$gmp" -Wl,-reproducible
+    dispatch_machine "$work/trial" flags "$work/trial/flags" "$object" "$clang" "$gmp" -Wl,-reproducible
     proof_call "$work/schedule.json" flag_group schedule
     jq -r 'to_entries[] | "\(.key) \(.value)"' "$work/schedule.json" >"$work/schedule"
     : >"$work/rows"
@@ -693,9 +705,11 @@ flag_trials() {
         : >"$work/streams"
         state=0
         while [ "$state" -lt 16 ]; do
-            (cd "$work/trial" && ./flags "$word" "$state") </dev/null >"$work/tmp/stdout" 2>"$work/tmp/stderr" ||
+            (cd "$work/trial" && dispatch_timed 120 ./flags "$word" "$state") </dev/null \
+                >"$work/tmp/stdout" 2>"$work/tmp/stderr" ||
                 proof_die 'flag trial failed'
             [ ! -s "$work/tmp/stderr" ] || proof_die 'unexpected diagnostic'
+            dispatch_utf8 "$work/tmp/stdout"
             text_of "$work/tmp/stdout" >>"$work/streams"
             state=$((state + 1))
         done
@@ -738,10 +752,11 @@ feature_bank() {
         cp "$work/flags.json" "$work/own-flags.json"
         verified_retry
         jq -cs add "$work/own-flags.json" "$work/deps.json" "$work/bank.json" >"$work/later.json"
-        lean_modules "$work/parent.json" "$work/prior.json" "$work/later.json" "$work/all-logs.json"
+        lean_modules "$work/parent.json" "$work/prior.json" "$work/later.json" "$work/all-logs.json" 'changed import '
         jq -cn --slurpfile flags "$work/flag-report.json" --slurpfile dimensions "$folder/report.json" \
             '$flags[0].logs + $dimensions[0].logs' >"$work/known.json"
-        split_logs "$work/all-logs.json" "$work/known.json" "$work/logs.json"
+        dispatch_added "$work/all-logs.json" "$work/known.json" "$work/bank.json" "$work/logs.json" \
+            'parent build changed '
     fi
     count=$(dispatch_verified "$work/bank.json" "$work/logs.json")
     jq -cn --slurpfile pins "$here/dispatch_pins.json" --slurpfile stages "$here/operand_audit/stages.json" \
@@ -757,11 +772,9 @@ feature_bank() {
         echo 'Matched 258 feature slots, 168 wrappers, 21 proof checks and 955 edits offline.'
         return
     fi
-    dispatch_sound
-    mkdir "$out"
-    dispatch_modules "$work/bank.json" "$out"
-    cp "$work/report" "$out/report.json"
-    echo "$count $(sha "$work/report")"
+    dispatch_modules "$work/bank.json" "$work/out"
+    cp "$work/report" "$work/out/report.json"
+    dispatch_publish "$count $(sha "$work/report")"
 }
 
 feature_trials() {
@@ -769,8 +782,7 @@ feature_trials() {
     model_at "$fixed" "$(dispatch_pin fixed)"
     proof_call "$work/setup" flag_group interface "$work/arm/src/v8_base.sail" "$work/arm/src/reset.sail" \
         "$work/model.c" "$here/feature_vector.c"
-    proof_reader step_control
-    "$reader" split "$work/setup" "$work/inventory.json" "$work/features.c" || exit 1
+    dispatch_split "$work/setup" "$work/inventory.json" "$work/features.c"
     proof_call "$work/inputs.bin" flag_group samples "$work/inventory.json"
     if [ -n "$archive" ]; then
         dispatch_read "$work/previous.json" "$archive/report.json" 1048576 "$(dispatch_pin feature-trials)"
@@ -780,8 +792,8 @@ feature_trials() {
         object_digest "$object" "$(dispatch_pin objects/fixed)" 'wrong Arm object'
         mkdir "$work/trial"
         cp "$work/features.c" "$work/trial/"
-        dispatch_machine "$work/trial" features features "$object" "$clang" "$gmp" -Wl,-reproducible
-        (cd "$work/trial" && ./features) <"$work/inputs.bin" >"$work/observed.bin" 2>"$work/tmp/stderr" ||
+        dispatch_machine "$work/trial" features "$work/trial/features" "$object" "$clang" "$gmp" -Wl,-reproducible
+        (cd "$work/trial" && dispatch_timed 120 ./features) <"$work/inputs.bin" >"$work/observed.bin" 2>"$work/tmp/stderr" ||
             proof_die 'feature trial failed'
         [ ! -s "$work/tmp/stderr" ] || proof_die 'unexpected native diagnostics'
         program=$(sha "$work/trial/features")
@@ -790,16 +802,18 @@ feature_trials() {
         '{model: $pins[0].fixed, object: $pins[0].objects.fixed, program: $program}' >"$work/meta.json"
     proof_call "$work/report.json" flag_group vector-report "$work/meta.json" "$work/inventory.json" \
         "$work/features.c" "$work/observed.bin"
-    if [ -n "$out" ]; then
-        mkdir -p "$(dirname "$out")"
-        dispatch_sound
-        mkdir "$out"
-    fi
     for name in features.c observed.bin inputs.bin report.json; do
         if [ -n "$archive" ]; then member "$name" 1048576 "$work/$name" "changed $name"
-        else cp "$work/$name" "$out/$name"; fi
+        else cp "$work/$name" "$work/out/$name"; fi
     done
-    echo "Matched 1,040 feature assignments and two default states. $(dispatch_shown .lookups "$work/report.json") $(sha "$work/report.json")"
+    lookups=$(dispatch_shown .lookups "$work/report.json")
+    set -- "Matched 1,040 feature assignments and two default states. $lookups $(sha "$work/report.json")"
+    if [ -n "$archive" ]; then
+        echo "$1"
+    else
+        mkdir -p "$(dirname "$out")"
+        dispatch_publish "$1"
+    fi
 }
 
 registers() {
@@ -837,9 +851,6 @@ registers() {
         dispatch_read "$work/stored" "$archive/report.json" 8388608 "$(dispatch_pin registers)"
         dispatch_json .logs "$work/stored" >"$work/logs.json"
         same_modules "$work/new.json" "$archive" 'changed theorem input'
-    else
-        dispatch_sound
-        mkdir "$out"
     fi
     echo '{}' >"$work/native.json"
     for kind in fixed no-fold stock; do
@@ -857,14 +868,13 @@ registers() {
         jq -c --arg kind "$kind" --slurpfile row "$work/tmp/native" '.[$kind] = $row[0]' "$work/native.json" >"$work/tmp/next"
         mv "$work/tmp/next" "$work/native.json"
         if [ -n "$out" ]; then
-            cp "$work/observed" "$out/$kind.bin"
+            cp "$work/observed" "$work/out/$kind.bin"
             echo "$kind $(jq .trials "$work/tmp/native") matched"
         fi
     done
     if [ -n "$out" ]; then
         echo '{}' >"$work/none.json"
-        checked=
-        lean_modules "$work/none.json" "$work/none.json" "$work/new.json" "$work/logs.json"
+        lean_modules "$work/none.json" "$work/none.json" "$work/new.json" "$work/logs.json" 'different parent reports'
     fi
     checks=$(dispatch_verified "$work/new.json" "$work/logs.json")
     jq -c --rawfile runtime "$work/runtime" --slurpfile native "$work/native.json" --slurpfile modules "$work/new.json" \
@@ -877,9 +887,10 @@ registers() {
         echo 'Matched 1,959 distinct helpers, 659,094 native calls and 23 proof checks offline.'
         return
     fi
-    dispatch_modules "$work/new.json" "$out"
-    cp "$work/report" "$out/report.json"
-    echo "$(dispatch_shown .controls "$work/bundle.json") register report $(sha "$work/report")"
+    dispatch_modules "$work/new.json" "$work/out"
+    cp "$work/report" "$work/out/report.json"
+    controls=$(dispatch_shown .controls "$work/bundle.json")
+    dispatch_publish "$controls register report $(sha "$work/report")"
 }
 register_trial() {
     object_digest "$given" "$pin" 'wrong register object'
@@ -889,7 +900,8 @@ register_trial() {
     dispatch_machine "$folder" fields fields "$given" "$clang" "$gmp"
     object_digest "$given" "$pin" 'register object changed during the link'
     proof_call "$work/inputs" register_fields inputs "$work/$kind.layout"
-    (cd "$folder" && ./fields) <"$work/inputs" >"$work/observed" 2>"$work/tmp/stderr" || proof_die 'register trial failed'
+    (cd "$folder" && dispatch_timed 120 ./fields) <"$work/inputs" >"$work/observed" 2>"$work/tmp/stderr" ||
+        proof_die 'register trial failed'
     [ ! -s "$work/tmp/stderr" ] || proof_die 'unexpected register diagnostics'
     jq -cn --arg object "$pin" --arg program "$(sha "$folder/fields")" '{object: $object, program: $program}' \
         >"$work/meta.json"
@@ -899,7 +911,7 @@ register_trial() {
 matrix() {
     condition=$(dispatch_folder "$condition")
     root=$archive folder=$archive/condition
-    if [ -z "$archive" ]; then root=$(dispatch_folder "$native") folder=$out; fi
+    if [ -z "$archive" ]; then root=$(dispatch_folder "$native") folder=$work/out; fi
     dispatch_read "$work/build.json" "$root/build.json" 16777216
     dispatch_json .inputs "$work/build.json" >"$work/inputs.json"
     pin=$(jq -r '."armv9.c"' "$work/inputs.json")
@@ -912,8 +924,8 @@ matrix() {
     plan=$here/step_control/condition.json
     dispatch_read "$work/saved.json" "$condition/report.json" 4194304 "$(dispatch_pin condition)"
     dispatch_json .files "$work/saved.json" >"$work/recorded.json"
-    proof_call "$work/tmp/reply" wrapper_records dispatch "$condition" "$work/recorded.json" "$here" \
-        "$here/wrapper_records/readers.json"
+    proof_call "$work/tmp/reply" wrapper_records dispatch "$condition" "$here" "$here/wrapper_records/readers.json" \
+        "$work/recorded.json"
     observed=$(proof_value "$plan" /observations)
     step_pin "$here/thumb_condition.c" "$(jq -r '."thumb_condition.c"' "$work/recorded.json")"
     step_pin "$condition/bindings.json" "$(jq -r '."bindings.json"' "$work/recorded.json")" "$work/prior-bindings"
@@ -951,9 +963,6 @@ matrix() {
         jq -c --rawfile abi "$work/header" '.abi = $abi' "$work/actual.json" >"$work/tmp/next"
         step_pin "$folder/report.json" "$(dispatch_pin "matrices/$profile")" "$work/expected"
     else
-        mkdir -p "$(dirname "$out")"
-        dispatch_sound
-        mkdir "$out"
         observe
         jq -c --slurpfile runtime "$work/record.json" '.runtime = $runtime[0]' "$work/actual.json" >"$work/tmp/next"
         printf null >"$work/expected"
@@ -963,8 +972,14 @@ matrix() {
     dispatch_read "$work/recorded-header" "$folder/thumb_abi.h" 1048576
     proof_call "$work/result.json" wrapper_records matrix "$profile" "$work/saved.json" "$work/prior-bindings" \
         "$work/actual.json" "$work/build.json" "$work/rows" "$work/recorded-header" "$work/model.c" "$work/expected"
-    [ -n "$archive" ] || step_control pretty "$work/result.json" >"$out/report.json"
-    echo "$profile matched all 224 condition rows and both predicate tables. $(sha "$folder/report.json")"
+    text="$profile matched all 224 condition rows and both predicate tables."
+    if [ -n "$archive" ]; then
+        echo "$text $(sha "$folder/report.json")"
+        return
+    fi
+    step_control pretty "$work/result.json" >"$folder/report.json" || exit 1
+    mkdir -p "$(dirname "$out")"
+    dispatch_publish "$text $(sha "$folder/report.json")"
 }
 # The statement trees of both setup wrappers in each language, and the
 # instruction wrapper whose fetches are linked. The stock build without
@@ -972,7 +987,7 @@ matrix() {
 trees() {
     : >"$work/requests"
     for name in $wrappers; do
-        step_control definition "$work/gate/fetch.sail" "$name" >"$work/tmp/definition" || exit 1
+        step_control source "$work/gate/fetch.sail" "$name" >"$work/tmp/definition" || exit 1
         jq -Rsc --arg name "$name" '["lower", "sail", $name, .]' "$work/tmp/definition" >>"$work/requests"
     done
     for name in $wrappers __InstructionExecute; do
@@ -980,8 +995,12 @@ trees() {
     done
     jq -cs . "$work/requests" >"$work/requests.json"
     step_control batch "$work/requests.json" >"$work/answers.json" || exit 1
-    jq -r 'map(select(.[0] | not) | .[1])[0] // empty' "$work/answers.json" >"$work/tmp/refusal"
-    if [ -s "$work/tmp/refusal" ]; then cat "$work/tmp/refusal" >&2; exit 1; fi
+    jq -c 'map(select(.[0] | not) | .[1])' "$work/answers.json" >"$work/tmp/refused"
+    if [ "$(cat "$work/tmp/refused")" != '[]' ]; then
+        jq -r '.[0]' "$work/tmp/refused" >"$work/tmp/refusal"
+        proof_told "$work/tmp/refusal"
+        exit 1
+    fi
     # shellcheck disable=SC2086
     step_list $wrappers >"$work/tmp/names"
     jq -c --slurpfile names "$work/tmp/names" 'map(.[1][0]) as $trees |
@@ -994,7 +1013,7 @@ observe() {
     for prototype in 'bool zConditionPassed(unit);' 'bool zConditionHolds(uint64_t);'; do
         grep -Fqx "$prototype" "$work/model.c" || proof_die 'condition prototype'
     done
-    cp "$work/header" "$out/thumb_abi.h"
+    cp "$work/header" "$work/out/thumb_abi.h"
     mkdir "$work/trial"
     cp "$work/header" "$work/trial/thumb_abi.h"
     cp "$here/thumb_condition.c" "$work/trial/"
@@ -1005,15 +1024,16 @@ observe() {
     while [ "$condition_code" -lt 14 ]; do
         state=0
         while [ "$state" -lt 16 ]; do
-            (cd "$work/trial" && ./observe "$state" "$((0xd001 + 256 * condition_code))") \
-                </dev/null >>"$out/observations.txt" 2>"$work/tmp/stderr" || proof_die 'reset failed'
+            (cd "$work/trial" && dispatch_timed 60 ./observe "$state" "$((0xd001 + 256 * condition_code))") \
+                </dev/null >>"$work/out/observations.txt" 2>"$work/tmp/stderr" || proof_die 'reset failed'
             [ ! -s "$work/tmp/stderr" ] || proof_die 'reset failed'
             state=$((state + 1))
         done
         condition_code=$((condition_code + 1))
     done
+    version=$(dispatch_compiler "$clang")
     jq -c --arg model "$(sha "$work/model.c")" --arg object "$(sha "$work/trial/model.o")" \
-        --arg compiler "$("$clang" --version | head -n 1)" \
+        --arg compiler "$version" \
         '{model: $model, object: $object, trusted_cached_object: true, runtime: .runtime, compiler: $compiler}' \
         "$here/top_probes/abi.json" >"$work/record.json"
 }

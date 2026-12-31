@@ -62,7 +62,7 @@ inputs still require identical bytes.
 
 ~~~bash
 sh wrapper_records/test.sh --class-archive "$receipt"
-python3 -OBS dispatch_archive.py "$packet" --variant "$receipt" --model "$fixed"
+sh dispatch_archive.sh "$packet" --variant "$receipt" --model "$fixed"
 ~~~
 
 The [Makoto archive checker](wrapper_records/README.md) checks the file digests, extracted trees, arithmetic, classifier tables, callback instrumentation and positive and negative claims. Kamotsu builds the readers locally. Replay does not compile or run the archived model or invoke Lean.

@@ -2,6 +2,7 @@
 # test.sh [READER]: read modeled packets, then refuse each change listed in
 # refusals.json with the text of the retired Python driver.
 set -eu
+[ -z "${BASH_VERSION:-}" ] || set -o posix
 here=$(CDPATH='' cd -- "$(dirname "$0")" && pwd -P)
 work=$(mktemp -d "${TMPDIR:-/tmp}/packet-records.XXXXXXXX")
 # macOS /bin/sh ends with status 0 after an unset variable when an EXIT trap
@@ -35,7 +36,7 @@ read_records() {
 }
 for mode in release folder current restored reports assurance real; do read_records $mode; done >out
 diff "$here/expected.txt" out >&2
-"$reader" folder folder "$pin" 16777216 targets.json
+[ "$("$reader" folder folder "$pin" 16777216 targets.json)" = ok ]
 "$reader" file folder sites.json 64 "$(jq -r '.files["sites.json"]' folder/report.json)" | cmp - folder/sites.json
 refuse() { # TEXT COMMAND
     text=$1

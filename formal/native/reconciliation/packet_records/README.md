@@ -19,6 +19,9 @@ test logs, coverage reports and search reports with pinned values.
 | `assurance PINS ROOT BEFORE REPO COMMANDS` | tests, coverage, releases, audits and searches |
 | `real PINS ROOT S1` | the recounted goals of nine real packages |
 
+`inputs`, `folder` and `reports` have nothing to report and answer `ok`. The
+drivers refuse a request without an answer.
+
 [pins.json](pins.json) holds the digests that were constants of the Python
 drivers. The assurance values stay in [assurance_pins.json](../assurance_pins.json).
 [commands.json](commands.json) maps a check that has been renamed since a
@@ -38,7 +41,8 @@ Python drivers and applies the changes in [refusals.json](refusals.json).
 Each must be refused with the recorded text. The second one runs both
 drivers in a [modeled checkout](model.sh) whose checks are stubs. It
 compares the arguments and the order of all calls with those of the Python
-drivers. The fixtures do not qualify a release. A replay of the issued
+drivers. It also makes each request silent in turn, which the drivers must
+refuse. The fixtures do not qualify a release. A replay of the issued
 packets needs their archives.
 
 The reader is stricter than the Python drivers. It refuses duplicate JSON

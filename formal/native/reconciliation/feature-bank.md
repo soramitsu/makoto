@@ -89,15 +89,15 @@ the three feature modules. Omit
 ```sh
 d=formal/native/reconciliation
 sh "$d/flag_group/test.sh"
-python3.12 -OBS "$d/terminal_boot.py" --feature-bank --packet "$packet" --arm "$arm" \
+sh "$d/terminal_boot.sh" --feature-bank --packet "$packet" --arm "$arm" \
   --dimensions "$root/execution-dimensions" --flag-archive "$root/flag-effects" \
   --archive "$root/feature-bank"
-python3.12 -OBS "$d/terminal_boot.py" --feature-trials --packet "$packet" --arm "$arm" \
+sh "$d/terminal_boot.sh" --feature-trials --packet "$packet" --arm "$arm" \
   --archive "$root/feature-trials"
-python3.12 -OBS "$d/terminal_boot.py" --feature-bank --packet "$packet" --arm "$arm" \
+sh "$d/terminal_boot.sh" --feature-bank --packet "$packet" --arm "$arm" \
   --dimensions "$root/execution-dimensions" --flag-archive "$root/flag-effects" \
   --lean-bin "$leanbin" --out "$work/feature-bank"
-python3.12 -OBS "$d/terminal_boot.py" --feature-trials --packet "$packet" --arm "$arm" \
+sh "$d/terminal_boot.sh" --feature-trials --packet "$packet" --arm "$arm" \
   --object "$fixed_object" --gmp "$gmp" --out "$work/feature-trials"
 ```
 
