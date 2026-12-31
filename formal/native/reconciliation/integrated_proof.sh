@@ -313,11 +313,13 @@ scalar_calls() { proof_call "$2" choice_trials calls "$1"; }
 scalar_programs() {
     trace_words
     take "$opt_integrated/targets.csv" "$stage/inventory" 2097152 "$(proof_value "$scalar" /inventory)"
-    proof_call "$stage/pool" scalar_selection pool "$scalar" "$stage/inventory"
+    proof_call "$stage/reply" scalar_selection pool "$scalar" "$stage/inventory"
+    proof_call "$stage/pool" json_packets keys "$stage/reply"
     proof_call "$stage/rows" json_packets rows "$stage/pool" - "$parent/values/targets.json"
     proof_call "$stage/pooled" json_packets object "$stage/rows"
     scalar_calls "$stage/pooled" "$stage/calls"
-    proof_call "$stage/selected" scalar_selection select "$scalar" "$stage/inventory" "$stage/calls"
+    proof_call "$stage/chosen" scalar_selection select "$scalar" "$stage/inventory" "$stage/calls"
+    proof_call "$stage/selected" json_packets keys "$stage/chosen"
     effect_declarations "$stage"
     enums=$here/scalar_samples/enums.json
     base=$(source_file src/v8_base.sail)
@@ -334,7 +336,7 @@ scalar_programs() {
         "$stage/sail.json" "$stage/c.json" "$stage/sail.traces" "$stage/c.traces" "$parent/values/targets.json"
     proof_call "$stage/lines" json_packets lines "$stage/rows"
     effect_named "$stage/selected" "$stage/lines" "$stage/bodies"
-    json "$stage/request" '[$1,$2]' "$stage/selected" "$stage/bodies"
+    json "$stage/request" '[$1,$2]' "$stage/chosen" "$stage/bodies"
     proof_call "$stage/reply" scalar_selection readback "$scalar" "$stage/request"
     proof_split "$stage/reply" "$stage/index" "$stage/wire"
 }
@@ -416,7 +418,7 @@ scalar_execution() {
 scalar_lean() {
     proof_lean "$opt_lean_bin"
     mkdir "$work/runner"
-    cp "$data/inputs.bin" "$data/outputs.bin" "$data/ConcreteScalarRunner.lean" "$work/runner/"
+    cp "$data/inputs.bin" "$data/outputs.bin" "$blobs/ConcreteScalarRunner.lean" "$work/runner/"
     for name in $(jq -r '.modules[]' "$scalar") ConcreteScalarRows; do
         cp "$stage/modules/$name.lean" "$work/runner/"
         scalar_command -o "$name.olean" "$name.lean" >/dev/null
@@ -478,7 +480,9 @@ scalars() {
     mkdir "$stage/modules"
     for name in $(jq -r '.modules[]' "$scalar"); do cp "$here/$name.lean" "$stage/modules/"; done
     proof_call "$stage/modules/ConcreteScalarRows.lean" scalar_rows "$stage/wire"
-    cp "$here/ConcreteScalarRunner.lean" "$data/ConcreteScalarRunner.lean"
+    blobs=$stage/blobs
+    mkdir "$blobs"
+    cp "$here/ConcreteScalarRunner.lean" "$blobs/"
     if [ -n "$opt_archive" ]; then take "$opt_archive/outputs.bin" "$data/outputs.bin" 16777216
     else scalar_execution; fi
     scalar_sample "$stage/difference" difference "$stage/expected" "$data/outputs.bin"

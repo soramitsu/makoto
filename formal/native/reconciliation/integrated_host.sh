@@ -280,6 +280,7 @@ feed() {
 # The new archive is in $work/data. Run Lean on its modules or take the
 # recorded logs of --archive, then add the logs, the rejected claims and
 # the file digests to REPORT and publish. PLAN has `imports` and `negative`.
+# A Lean file that is not a module of the proof is in the directory $blobs.
 seal_report() {
     seal_pin=$1
     seal_file=$2
@@ -302,6 +303,9 @@ seal_report() {
     fi
     proof_archive modules "$work/logs" .log >"$work/logs.json"
     proof_validate "$data" "$work/logs"
+    if [ -n "${blobs:-}" ]; then
+        for seal_blob in "$blobs"/*; do proof_place "$seal_blob" "${seal_blob##*/}"; done
+    fi
     printf '%s' "$audited" >"$work/tmp/audited.json"
     seal_identity=$(proof_archive seal compact "$data" "$seal_file" logs "$work/logs.json" \
         audited "$work/tmp/audited.json" negative "$work/tmp/negative.json") || exit 1
