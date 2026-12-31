@@ -1,0 +1,153 @@
+// AES-256-GCM reference for the driver in ../src/main.mkt, and the checks of
+// the machine code. A PROGRAM is the C that the Makoto compiler writes for
+// ../../bench.
+//   known                 check the reference against published test cases
+//   records PART          write records for the driver
+//   answers PART          write what it must answer, counts on standard error
+//   rows PART             write the rows that OpenSSL answered
+//   envelopes             write the envelope examples of the library
+//   isolate PROGRAM       write the C with the examined functions out of line
+//   unwiped PROGRAM       write the C without its wipes
+//   sites PROGRAM         list the wipes
+//   machine S S S S       count the stores of the wipes in four assembly files
+//   harness CALL NAME     write a main that calls the function NAME and prints
+//                         the dead stack
+//   scan CALL OUTPUT      look for secrets in what that program printed
+// PART is small, openssl, large, reduced or long. CALL is seal, open or refused.
+mod gcm;
+mod random;
+mod vectors;
+mod cases;
+mod machine;
+mod stack;
+mod envelope;
+use std::bytes::equal;
+use std::file_args::read_argument;
+
+const LIMIT: usize = 16777216;
+
+fn part(name: &[u8]) -> usize {
+    if equal(&name, b"small") { return 0; }
+    if equal(&name, b"openssl") { return 1; }
+    if equal(&name, b"large") { return 2; }
+    if equal(&name, b"reduced") { return 3; }
+    if equal(&name, b"long") { return 4; }
+    5
+}
+
+fn mode(name: &[u8]) -> u8 {
+    if equal(&name, b"records") { return 0; }
+    if equal(&name, b"answers") { return 1; }
+    if equal(&name, b"rows") { return 2; }
+    3
+}
+
+fn call(name: &[u8]) -> u8 {
+    if equal(&name, b"seal") { return stack::SEAL; }
+    if equal(&name, b"open") { return stack::OPEN; }
+    if equal(&name, b"refused") { return stack::REFUSED; }
+    3
+}
+
+fn usage() -> u8 uses io {
+    eprint_bytes(b"usage: aes_gcm_reference known | envelopes | records|answers|rows small|openssl|large|reduced|long | isolate|unwiped|sites PROGRAM | machine S S S S | harness seal|open|refused NAME | scan seal|open|refused OUTPUT\n");
+    2
+}
+
+fn failed(what: &[u8]) -> u8 uses io {
+    eprint_bytes(&what);
+    eprint_bytes(b"\n");
+    1
+}
+
+fn file(i: usize) -> Vec<u8> uses io, env, fs, alloc {
+    let read = read_argument(i, LIMIT);
+    let text: Vec<u8> = match read {
+        Some(v) => v,
+        None => {
+            eprint_bytes(b"Cannot read an input file.\n");
+            return vec_new();
+        }
+    };
+    return text;
+}
+
+fn edit(what: &[u8]) -> u8 uses io, env, fs, alloc {
+    let program = file(2);
+    let done = if equal(&what, b"isolate") { machine::isolate(&program) }
+        else if equal(&what, b"unwiped") { machine::unwiped(&program) }
+        else { machine::sites(&program) };
+    if done { 0 } else { failed(b"Unexpected generated C.") }
+}
+
+fn assembly() -> u8 uses io, env, fs, alloc {
+    let a = file(2);
+    let b = file(3);
+    let c = file(4);
+    let d = file(5);
+    let same = machine::compare(&a, &b, &c, &d);
+    if same { 0 } else { failed(b"Expected 16 zero byte stores for each wipe.") }
+}
+
+fn harness(which: u8) -> u8 uses io, env, alloc {
+    let mut name = [0u8; 64];
+    let n = os_arg(3, &mut name);
+    if n <= 0 || n > 64 { return failed(b"Expected the name of one function."); }
+    let made = stack::harness(&name[0..n as usize], which);
+    if made { 0 } else { failed(b"Out of memory.") }
+}
+
+fn scan(which: u8) -> u8 uses io, env, fs, alloc {
+    let output = file(3);
+    let clean = stack::scan(&output, which);
+    if clean { 0 } else { failed(b"Wrong answer, or a wiped secret remains in dead stack.") }
+}
+
+// Argument i, or no bytes if it is missing or too long to be a known word.
+fn argument(i: usize, out: &mut [u8; 16]) -> usize uses env {
+    let n = os_arg(i, &mut out);
+    if n < 0 || n > 16 { 0 } else { n as usize }
+}
+
+fn given() -> usize uses env {
+    let mut buffer = [0u8; 16];
+    for i in 1usize..8 {
+        let n = os_arg(i, &mut buffer);
+        if n == -2 { return i - 1; }
+    }
+    8
+}
+
+fn run(what: &[u8], second: &[u8], count: usize) -> u8 uses io, env, fs, alloc {
+    if count == 1 && equal(&what, b"known") {
+        if vectors::reproduced() { return 0; }
+        return failed(b"The reference differs from a published test case.");
+    }
+    if count == 1 && equal(&what, b"envelopes") {
+        envelope::examples();
+        return 0;
+    }
+    if count == 2 && (equal(&what, b"isolate") || equal(&what, b"unwiped") || equal(&what, b"sites")) {
+        return edit(&what);
+    }
+    if count == 5 && equal(&what, b"machine") { return assembly(); }
+    if count == 3 && (equal(&what, b"harness") || equal(&what, b"scan")) {
+        let which = call(&second);
+        if which > 2 { return usage(); }
+        return if equal(&what, b"scan") { scan(which) } else { harness(which) };
+    }
+    let m = mode(&what);
+    let p = part(&second);
+    if m > 2 || p > 4 || count != 2 { return usage(); }
+    cases::write(m, p);
+    0
+}
+
+fn main() -> u8 uses io, env, fs, alloc {
+    let mut first = [0u8; 16];
+    let mut second = [0u8; 16];
+    let a = argument(1, &mut first);
+    let b = argument(2, &mut second);
+    let count = given();
+    run(&first[0..a], &second[0..b], count)
+}

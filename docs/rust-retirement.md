@@ -171,7 +171,7 @@ compares them. The library suites require local source packages.
 ### Library test tools in other languages
 
 Python, C and JavaScript under `libraries/` outside `studies/`, `REVIEW/`
-and `kasumi_*`. The count was 95 files at `924fb0a69` and is 59 now.
+and `kasumi_*`. The count was 95 files at `924fb0a69` and is 52 now.
 
 | Library | Removed | Current implementation | Kept, with the reason |
 | --- | --- | --- | --- |
@@ -191,6 +191,7 @@ and `kasumi_*`. The count was 95 files at `924fb0a69` and is 59 now.
 | `tonic` | `run.py` | [run.sh](../libraries/tonic/conformance/run.sh) with a [Makoto program](../libraries/tonic/conformance/cases) that writes the calls and checks the answers. The notes give the [certificate size](../libraries/tonic/NOTES.md) at which a self-hosted client stops | `server.js`, because Node's `http2` shares no code with Makoto |
 | `data_encoding` | `compare.py` | [compare.sh](../libraries/data_encoding/conformance/compare.sh) with a [Makoto reference](../libraries/data_encoding/conformance/reference) that transcribes the decoders of the crate and of Python | |
 | `language_tags` | | [compare.sh](../libraries/language_tags/conformance/compare.sh) with a [Makoto reference](../libraries/language_tags/conformance/reference) that has exact `f32` arithmetic | `compare.py`, which the `serde_urlencoded` tool loads |
+| `aes_gcm` | `conformance/{compare,reference,vectors,envelope,check_wipes,stack_scan}.py`, `bench/cpu.py` | [compare.sh](../libraries/aes_gcm/conformance/compare.sh) with a [Makoto reference](../libraries/aes_gcm/conformance/reference) and archived OpenSSL answers, [wipes.sh](../libraries/aes_gcm/conformance/wipes.sh) for the wiped buffers and [cpu.sh](../libraries/aes_gcm/bench/cpu.sh) for the time | |
 
 ## Python tools in formal verification
 
