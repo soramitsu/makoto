@@ -1,0 +1,169 @@
+// The function definitions of the emitted C and the calls between them. A
+// definition is a line that starts with `static`, `int main` or
+// `__attribute__` and ends in `) {`.
+use text::Part;
+use text::part;
+
+/// No definition.
+pub const NONE: usize = 0xffffffffffff;
+
+#[derive(Copy)]
+pub struct Definition {
+    /// The heading, up to the opening brace.
+    pub head: Part,
+    pub name: Part,
+    pub body: Part,
+    /// Main and the functions that are not static.
+    pub root: bool,
+}
+
+/// Seven numbers for each definition.
+pub struct Source {
+    rows: Vec<usize>,
+    /// 1 for each definition that a root reaches.
+    pub reached: Vec<usize>,
+}
+
+pub fn definitions(s: &Source) -> usize { s.rows.len() / 7 }
+
+pub fn definition(s: &Source, i: usize) -> Definition {
+    let at = i * 7;
+    Definition {
+        head: part(s.rows[at], s.rows[at + 1]), name: part(s.rows[at + 2], s.rows[at + 3]),
+        body: part(s.rows[at + 4], s.rows[at + 5]), root: s.rows[at + 6] == 1,
+    }
+}
+
+fn push(rows: &mut Vec<usize>, value: usize) uses alloc {
+    let room = vec_try_reserve(&mut rows, 1);
+    assert room;
+    vec_push(&mut rows, value);
+}
+
+fn attribute(c: &[u8], w: Part) -> bool {
+    text::is(&c, w, b"__attribute__") || text::is(&c, w, b"visibility") || text::is(&c, w, b"noinline")
+        || text::is(&c, w, b"always_inline")
+}
+
+/// The next identifier before a parenthesis.
+pub fn call(c: &[u8], p: Part, from: usize) -> Part {
+    let mut at = from;
+    while at < p.to
+        decreases p.to - at
+    {
+        if text::letter(c[at]) {
+            let w = text::word(&c, at);
+            if w.to < p.to && c[w.to] == 40 { return w; }
+            at = w.to;
+        } else {
+            at += 1;
+        }
+    }
+    part(p.to, p.to)
+}
+
+/// The function that a heading names: the last identifier before a
+/// parenthesis that is not an attribute.
+fn named(c: &[u8], head: Part) -> Part {
+    let mut name = part(0, 0);
+    let mut w = call(&c, head, head.from);
+    while !text::empty(w)
+        decreases head.to - w.from
+    {
+        let skip = attribute(&c, w);
+        if !skip { name = w; }
+        w = call(&c, head, w.to);
+    }
+    name
+}
+
+/// The word that a line starts with.
+fn begins(c: &[u8], line: Part, word: &[u8]) -> bool {
+    text::starts(&c, line, &word) && !(line.from + word.len() < line.to && text::letter(c[line.from + word.len()]))
+}
+
+fn heading(c: &[u8], line: Part) -> bool {
+    let first = begins(&c, line, b"static") || begins(&c, line, b"int main") || begins(&c, line, b"__attribute__");
+    first && text::ends(&c, line, b") {") && text::find(&c, line, b";") == line.to
+}
+
+/// Mark what the marked definitions call, until nothing is new.
+fn spread(s: &Source, c: &[u8], marks: &mut [usize]) uses alloc {
+    let mut work: Vec<usize> = vec_new();
+    for i in 0usize..marks.len() { if marks[i] == 1 { push(&mut work, i); } }
+    let mut next: usize = 0;
+    while next < work.len() {
+        let d = definition(&s, work[next]);
+        next += 1;
+        let mut w = call(&c, d.body, d.body.from);
+        while !text::empty(w)
+            decreases d.body.to - w.from
+        {
+            let t = find(&s, &c, &c[w.from..w.to]);
+            if t != NONE {
+                if marks[t] == 0 {
+                    marks[t] = 1;
+                    push(&mut work, t);
+                }
+            }
+            w = call(&c, d.body, w.to);
+        }
+    }
+}
+
+fn zeros(count: usize) -> Vec<usize> uses alloc {
+    let mut out: Vec<usize> = vec_new();
+    for i in 0usize..count { push(&mut out, 0); }
+    return out;
+}
+
+pub fn read(c: &[u8]) -> Source uses alloc {
+    let mut rows: Vec<usize> = vec_new();
+    let mut at: usize = 0;
+    while at < c.len()
+        decreases c.len() - at
+    {
+        let line = text::line(&c, at);
+        let mut next = line.to + 1;
+        let opens = heading(&c, line);
+        if opens {
+            let name = named(&c, line);
+            let end = text::find(&c, part(line.to, c.len()), b"\n}\n");
+            if !text::empty(name) {
+                push(&mut rows, line.from);
+                push(&mut rows, line.to);
+                push(&mut rows, name.from);
+                push(&mut rows, name.to);
+                push(&mut rows, line.to);
+                push(&mut rows, end);
+                push(&mut rows, if text::starts(&c, line, b"static") { 0 } else { 1 });
+                next = end + 1;
+            }
+        }
+        at = next;
+    }
+    let mut marks = zeros(rows.len() / 7);
+    for i in 0usize..marks.len() { marks[i] = rows[i * 7 + 6]; }
+    let none: Vec<usize> = vec_new();
+    let mut s = Source { rows: rows, reached: none };
+    spread(&s, &c, &mut marks);
+    s.reached = marks;
+    return s;
+}
+
+/// The definition with this name, or NONE.
+pub fn find(s: &Source, c: &[u8], name: &[u8]) -> usize {
+    for i in 0usize..definitions(&s) {
+        let at = i * 7;
+        if text::is(&c, part(s.rows[at + 2], s.rows[at + 3]), &name) { return i; }
+    }
+    NONE
+}
+
+/// Marks for what the marked definitions reach.
+pub fn reach(s: &Source, c: &[u8], roots: &[usize]) -> Vec<usize> uses alloc {
+    let mut marks = zeros(roots.len());
+    for i in 0usize..roots.len() { marks[i] = roots[i]; }
+    spread(&s, &c, &mut marks);
+    return marks;
+}

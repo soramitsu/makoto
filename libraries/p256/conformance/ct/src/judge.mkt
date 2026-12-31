@@ -1,0 +1,159 @@
+// Whether the checks noticed a fault, and where.
+use text::Part;
+use text::part;
+use program::Program;
+use report::Report;
+use findings::Hidden;
+
+/// The first `MODULE::NAME` in a line.
+fn place(text: &[u8], line: Part) -> Part {
+    let mark = text::find(&text, line, b"::");
+    if mark >= line.to { return part(line.to, line.to); }
+    let mut from = mark;
+    while from > line.from && text::letter(text[from - 1])
+        decreases from
+    {
+        from -= 1;
+    }
+    let mut to = mark + 2;
+    while to < line.to && (text::letter(text[to]) || text[to] == 64)
+        decreases line.to - to
+    {
+        to += 1;
+    }
+    part(from, to)
+}
+
+/// Whether the names, separated by `, `, have this one.
+fn listed(names: &[u8], name: &[u8]) -> bool {
+    let mut at: usize = 0;
+    while at < names.len()
+        decreases names.len() - at
+    {
+        let end = text::find(&names, part(at, names.len()), b", ");
+        if text::is(&names, part(at, end), &name) { return true; }
+        at = end + 2;
+    }
+    false
+}
+
+/// The functions that the failed checks name.
+fn failures(text: &[u8]) -> Vec<u8> uses alloc {
+    let mut out: Vec<u8> = vec_new();
+    let mut at: usize = 0;
+    while at < text.len()
+        decreases text.len() - at
+    {
+        let line = text::line(&text, at);
+        if text::starts(&text, line, b"  FAIL") {
+            let name = place(&text, line);
+            let known = listed(&out, &text[name.from..name.to]);
+            if !text::empty(name) && !known {
+                if out.len() > 0 { text::put(&mut out, b", "); }
+                text::put_part(&mut out, &text, name);
+            }
+        }
+        at = line.to + 1;
+    }
+    return out;
+}
+
+/// The functions with a finding that the test for zero makes public, in the
+/// order of their names.
+fn holders(p: &Program, h: &Hidden) -> Vec<u8> uses alloc {
+    let mut out: Vec<u8> = vec_new();
+    let mut last = part(0, 0);
+    let mut more = true;
+    let mut rounds = h.rows.len();
+    while more && rounds > 0
+        decreases rounds
+    {
+        rounds -= 1;
+        more = false;
+        let mut best = part(0, 0);
+        let mut at: usize = 0;
+        while at < h.rows.len()
+            decreases h.rows.len() - at
+        {
+            let f = listing::function(&p.list, h.rows[at]);
+            let entry = program::of_symbol(&p, f.name);
+            if h.rows[at + 3] >= findings::HALF && entry != program::NONE {
+                let name = program::name(&p, entry);
+                let later = text::before(&p.core, last, name);
+                if later && (!more || text::before(&p.core, name, best)) {
+                    best = name;
+                    more = true;
+                }
+            }
+            at += 4;
+        }
+        if more {
+            if out.len() > 0 { text::put(&mut out, b", "); }
+            text::put_part(&mut out, &p.core, best);
+            last = best;
+        }
+    }
+    return out;
+}
+
+/// The start of the line, up to what was found.
+fn put_start(out: &mut Vec<u8>, n: usize, good: bool) uses alloc {
+    if n == faults::MOVED {
+        if good { text::put(&mut out, b"  ok      "); } else { text::put(&mut out, b"  WRONG   "); }
+    } else {
+        if good { text::put(&mut out, b"  caught  "); } else { text::put(&mut out, b"  MISSED  "); }
+    }
+    let mut label: Vec<u8> = vec_new();
+    faults::put_label(&mut label, n);
+    text::padded(&mut out, &label, 58);
+    text::put(&mut out, b" expected ");
+    let mut kind: Vec<u8> = vec_new();
+    if n == faults::MOVED { text::put(&mut kind, b"pass-moved"); } else { report::put_kind(&mut kind, faults::expected(n)); }
+    text::padded(&mut out, &kind, 15);
+    text::put(&mut out, b" found ");
+}
+
+fn caught(out: &mut Vec<u8>, p: &Program, n: usize, library: bool) -> bool uses alloc {
+    let w = findings::analyze(&p, true, true);
+    let h = findings::none();
+    let r = check::run(&p, &w, &h, library, false);
+    let good = report::found(&r, faults::expected(n));
+    put_start(&mut out, n, good);
+    report::put_found(&mut out, &r, b"nothing");
+    let places = failures(&r.text);
+    if places.len() > 0 {
+        text::put(&mut out, b" (in ");
+        text::put(&mut out, &places);
+        text::put(&mut out, b")");
+    }
+    text::put(&mut out, b"\n");
+    good
+}
+
+/// After `sign_core` is inlined the checks must pass, and the tests of r and
+/// s must be public in the functions that now have them.
+fn moved(out: &mut Vec<u8>, p: &Program, library: bool) -> bool uses alloc {
+    let w = findings::analyze(&p, true, true);
+    let h = findings::hidden(&p, &w);
+    let r = check::run(&p, &w, &h, library, true);
+    let names = holders(&p, &h);
+    let inlined = program::code(&p, program::named(&p, b"p256::sign_core")) == listing::NONE;
+    let passes = report::passed(&r);
+    let good = passes && inlined && names.len() > 0 && !listed(&names, b"p256::sign_core");
+    put_start(&mut out, faults::MOVED, good);
+    if !passes { text::put(&mut out, b"FAILED: "); }
+    if passes && names.len() > 0 {
+        text::put(&mut out, b"passes; r/s tests public by sig_half_is_zero in ");
+        text::put(&mut out, &names);
+    } else {
+        report::put_found(&mut out, &r, b"passes, but no r/s test found outside sign_core");
+    }
+    text::put(&mut out, b"\n");
+    good
+}
+
+/// Write the line of the self-test for a program with fault `n`. True when
+/// the checks did what they must.
+pub fn run(out: &mut Vec<u8>, p: &Program, n: usize, library: bool) -> bool uses alloc {
+    if n == faults::MOVED { moved(&mut out, &p, library) } else { caught(&mut out, &p, n, library) }
+}

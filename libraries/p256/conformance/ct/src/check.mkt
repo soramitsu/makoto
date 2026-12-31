@@ -1,0 +1,33 @@
+// All checks of one program.
+use program::Program;
+use report::Report;
+use flow::Flow;
+use findings::Hidden;
+
+/// Run the checks 1 to 5. `h` has the findings that declassifications hide,
+/// when they were asked for.
+pub fn run(p: &Program, w: &Flow, h: &Hidden, library: bool, named: bool) -> Report uses alloc {
+    let mut r = report::new();
+    report::put(&mut r, b"1. Entry points (recursive, out of line; depth != 0 path = call self, then scrub)\n");
+    let levels = shape::entries(&mut r, &p);
+    if library {
+        report::put(&mut r, b"2. Exported public functions hand the secret pointer to their entry only\n");
+        shape::exports(&mut r, &p);
+    }
+    report::put(&mut r, b"3. scrub_stack frame\n");
+    let frame = shape::scrubs(&mut r, &p);
+    report::put(&mut r, b"3b. Declassifiers kept out of line by construction\n");
+    half::check(&mut r, &p);
+    report::put(&mut r, b"4. Taint analysis of ");
+    report::put_number(&mut r, w.reached.len() as u64);
+    report::put(&mut r, b" functions reachable from the entries");
+    if named {
+        report::put(&mut r, b"; no branch is allowed by name, and the lines 'public by' name the declassification that");
+        report::put(&mut r, b" makes a finding of the analysis without declassifications go away");
+    }
+    report::put(&mut r, b"\n");
+    findings::functions(&mut r, &p, &w, &h);
+    report::put(&mut r, b"5. Stack depth of the depth-0 work against the scrub\n");
+    findings::stack(&mut r, &p, &w, &levels, frame);
+    return r;
+}

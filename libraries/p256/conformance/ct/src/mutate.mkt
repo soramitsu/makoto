@@ -1,0 +1,211 @@
+// Write the C with one of the faults in it.
+use text::Part;
+use text::part;
+use text::here;
+use program::Program;
+use source::Definition;
+
+/// The names in the C that the edits need.
+struct Names {
+    /// The changed function.
+    own: Vec<u8>,
+    half: Vec<u8>,
+    zero: Vec<u8>,
+    core: Vec<u8>,
+    scrub: Vec<u8>,
+    load: Vec<u8>,
+}
+
+fn c_name(p: &Program, name: &[u8]) -> Vec<u8> uses alloc {
+    let entry = program::named(&p, &name);
+    if entry == program::NONE { return vec_new(); }
+    return program::c_name(&p, entry);
+}
+
+/// The entry of the function that a fault changes.
+pub fn target(p: &Program, n: usize) -> usize uses alloc {
+    let mut name: Vec<u8> = vec_new();
+    faults::put_target(&mut name, n);
+    program::named(&p, &name)
+}
+
+fn names(p: &Program, n: usize) -> Names uses alloc {
+    let own = program::c_name(&p, target(&p, n));
+    let half = c_name(&p, b"p256::sig_half_is_zero");
+    let zero = c_name(&p, b"p256::is_zero_limbs");
+    let core = c_name(&p, b"p256::sign_core");
+    let scrub = c_name(&p, b"p256::scrub_stack");
+    let load = c_name(&p, b"p256::load_be");
+    return Names { own: own, half: half, zero: zero, core: core, scrub: scrub, load: load };
+}
+
+/// Whether the fault is in a function that the entries reach in the C.
+pub fn applies(p: &Program, n: usize) -> bool uses alloc {
+    let own = program::defined(&p, target(&p, n));
+    if own == source::NONE { return false; }
+    let mut marks: Vec<usize> = vec_new();
+    let count = source::definitions(&p.source);
+    let room = vec_try_reserve(&mut marks, count);
+    assert room;
+    for i in 0usize..count { vec_push(&mut marks, 0); }
+    for i in 0usize..shape::ENTRIES {
+        let at = program::defined(&p, shape::entry(&p, i));
+        if at != source::NONE && p.source.reached[at] == 1 { marks[at] = 1; }
+    }
+    let reached = source::reach(&p.source, &p.c, &marks);
+    reached[own] == 1
+}
+
+/// The variable that has the secret scalar: the body reads it with
+/// `VARIABLE = LOAD(&(mk_slice_uint8_t){ .data = (*v0).data,`.
+fn scalar(c: &[u8], body: Part, load: &[u8]) -> Part {
+    let mut at = body.from;
+    while at < body.to
+        decreases body.to - at
+    {
+        let line = text::line(&c, at);
+        let name = text::word(&c, text::trim(&c, line).from);
+        let call = text::word(&c, name.to + 3);
+        if here(&c, name.to, b" = ") && text::is(&c, call, &load)
+            && here(&c, call.to, b"(&(mk_slice_uint8_t){ .data = (*v0).data,") { return name; }
+        at = line.to + 1;
+    }
+    part(0, 0)
+}
+
+/// The end of a call that starts at `w`, after `);`. The arguments have no
+/// semicolon.
+fn statement(c: &[u8], w: Part) -> usize {
+    let end = text::find(&c, part(w.to, c.len()), b";");
+    if end > w.to && end < c.len() && c[end - 1] == 41 { end + 1 } else { w.to }
+}
+
+/// The last comma before `to`.
+fn last_comma(c: &[u8], from: usize, to: usize) -> usize {
+    let mut at = to;
+    while at > from
+        decreases at
+    {
+        at -= 1;
+        if c[at] == 44 { return at; }
+    }
+    from
+}
+
+/// Write what replaces the call at `w`. The result is the place after the
+/// old text, or 0 when the call stays.
+fn replace(out: &mut Vec<u8>, c: &[u8], names: &Names, edit: usize, w: Part, secret: Part, first: bool) -> usize uses alloc {
+    let argument = text::word(&c, w.to + 1);
+    let zero_test = text::is(&c, w, &names.half) && !text::empty(argument) && here(&c, argument.to, b", UINT64_C(1))");
+    if edit == faults::PLAIN && zero_test {
+        text::put(&mut out, &names.zero);
+        text::put(&mut out, b"(");
+        text::put_part(&mut out, &c, argument);
+        text::put(&mut out, b")");
+        return argument.to + 14;
+    }
+    if edit == faults::THIRD && zero_test {
+        text::put(&mut out, b"mk_ct_third(&");
+        text::put_part(&mut out, &c, argument);
+        text::put(&mut out, b")");
+        return argument.to + 14;
+    }
+    if edit == faults::SECRET && zero_test && first {
+        text::put(&mut out, &names.half);
+        text::put(&mut out, b"(");
+        text::put_part(&mut out, &c, secret);
+        text::put(&mut out, b", UINT64_C(1))");
+        return argument.to + 14;
+    }
+    if edit == faults::FLATTEN && text::is(&c, w, &names.own) && here(&c, argument.to, b", ") {
+        text::put(&mut out, &names.zero);
+        text::put(&mut out, b"(");
+        text::put_part(&mut out, &c, argument);
+        text::put(&mut out, b");");
+        return statement(&c, w);
+    }
+    if edit == faults::UNSCRUB && text::is(&c, w, &names.scrub) && here(&c, w.to, b"(UINT64_C(") {
+        text::put(&mut out, b"UINT64_C(0)");
+        return text::word(&c, w.to + 10).to + 2;
+    }
+    if edit == faults::UNRECURSE && text::is(&c, w, &names.own) {
+        let end = statement(&c, w);
+        text::put(&mut out, &names.core);
+        text::put_part(&mut out, &c, part(w.to, last_comma(&c, w.to, end)));
+        text::put(&mut out, b");");
+        return end;
+    }
+    0
+}
+
+/// Write the changed body. False when nothing changed.
+fn put_body(out: &mut Vec<u8>, c: &[u8], names: &Names, edit: usize, body: Part) -> bool uses alloc {
+    let secret = scalar(&c, body, &names.load);
+    if edit == faults::SECRET && text::empty(secret) { return false; }
+    let mut changed = false;
+    let mut at = body.from;
+    let mut w = source::call(&c, body, at);
+    while !text::empty(w)
+        decreases body.to - w.from
+    {
+        let mut piece: Vec<u8> = vec_new();
+        let next = replace(&mut piece, &c, &names, edit, w, secret, !changed);
+        if next > 0 {
+            text::put_part(&mut out, &c, part(at, w.from));
+            text::put(&mut out, &piece);
+            changed = true;
+            at = next;
+        }
+        w = source::call(&c, body, if next > 0 { next } else { w.to });
+    }
+    text::put_part(&mut out, &c, part(at, body.to));
+    changed
+}
+
+/// Write the C up to a place, with the variable that the faults write to.
+fn put_start(out: &mut Vec<u8>, c: &[u8], to: usize) uses alloc {
+    let include = text::find(&c, part(0, to), b"#include <stdint.h>\n") + 20;
+    text::put_part(&mut out, &c, part(0, include));
+    text::put(&mut out, b"static volatile uint64_t mk_ct_probe;\n");
+    text::put_part(&mut out, &c, part(include, to));
+}
+
+/// The heading, with the function inlined into all callers when asked.
+fn put_heading(out: &mut Vec<u8>, c: &[u8], d: Definition, inlined: bool) uses alloc {
+    if !inlined { text::put_part(&mut out, &c, d.head); return; }
+    text::put(&mut out, b"static inline __attribute__((always_inline)) ");
+    text::put_part(&mut out, &c, part(d.head.from + 7, d.head.to));
+}
+
+/// A function that asks for `sign_core` whether r or s is zero.
+fn put_third(out: &mut Vec<u8>, half: &[u8]) uses alloc {
+    text::put(&mut out, b"static __attribute__((noinline)) uint8_t mk_ct_third(mk_a4_uint64_t *a) {\n    return ");
+    text::put(&mut out, &half);
+    text::put(&mut out, b"(*a, UINT64_C(1));\n}\n\n");
+}
+
+/// The C with fault `n`. Empty when the code to change is not there.
+pub fn write(p: &Program, n: usize) -> Vec<u8> uses alloc {
+    let d = source::definition(&p.source, program::defined(&p, target(&p, n)));
+    let names = names(&p, n);
+    let edit = faults::edit(n);
+    if !text::starts(&p.c, d.head, b"static ") { return vec_new(); }
+    let mut out: Vec<u8> = vec_new();
+    put_start(&mut out, &p.c, d.head.from);
+    if edit == faults::THIRD { put_third(&mut out, &names.half); }
+    put_heading(&mut out, &p.c, d, edit == faults::INLINE || edit == faults::FLATTEN);
+    let mut code: Vec<u8> = vec_new();
+    faults::put_code(&mut code, n);
+    if code.len() > 0 {
+        text::put(&mut out, b"\n    ");
+        text::put(&mut out, &code);
+    }
+    if edit == faults::INSERT || edit == faults::INLINE {
+        text::put_part(&mut out, &p.c, d.body);
+    } else {
+        let changed = put_body(&mut out, &p.c, &names, edit, d.body);
+        if !changed { return vec_new(); }
+    }
+    text::put_part(&mut out, &p.c, part(d.body.to, p.c.len()));
+    return out;
+}

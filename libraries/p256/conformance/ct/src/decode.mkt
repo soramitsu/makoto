@@ -1,0 +1,350 @@
+// What the analysis needs to know of each arm64 instruction, in one row of
+// numbers.
+use text::Part;
+use text::is;
+use text::starts;
+use text::here;
+use listing::Listing;
+use listing::Insn;
+use listing::operand;
+
+/// Registers: x0 to x30, then these, with v0 to v31 between them.
+pub const SP: usize = 31;
+pub const FLAGS: usize = 32;
+pub const VECTOR: usize = 33;
+pub const ZERO: usize = 65;
+pub const OTHER: usize = 66;
+
+/// A source is a value, or this kind with a register.
+const REGISTER: u64 = 15;
+
+/// The fields of a row.
+pub const ACTION: usize = 0;
+pub const DST: usize = 1;
+pub const PAIR: usize = 2;
+pub const SOURCES: usize = 3;
+pub const COUNT: usize = 8;
+pub const SIZE: usize = 9;
+pub const BASE: usize = 10;
+pub const INDEX: usize = 11;
+pub const SHIFT: usize = 12;
+pub const EXTEND: usize = 13;
+pub const OFFSET: usize = 14;
+pub const WRITEBACK: usize = 15;
+pub const POST: usize = 16;
+pub const SETS_FLAGS: usize = 17;
+pub const CALLEE: usize = 18;
+pub const WIDTH: usize = 19;
+
+/// Actions.
+pub const NOTHING: u64 = 0;
+pub const RETURN: u64 = 1;
+pub const BRANCH: u64 = 2;
+pub const JUMP: u64 = 3;
+pub const CALL: u64 = 4;
+pub const TAIL: u64 = 5;
+pub const LOAD: u64 = 6;
+pub const STORE: u64 = 7;
+pub const DIVIDE: u64 = 8;
+pub const MOVE: u64 = 9;
+pub const ADD: u64 = 10;
+pub const SUBTRACT: u64 = 11;
+pub const COMPUTE: u64 = 12;
+pub const COMPARE: u64 = 13;
+pub const STOP: u64 = 14;
+pub const UNKNOWN: u64 = 15;
+
+/// Callees that are not functions of the listing.
+pub const EXTERNAL: u64 = 0xffffffff;
+pub const PROBE: u64 = 0xfffffffe;
+
+/// How a base register changes.
+pub const BEFORE: u64 = 1;
+pub const AFTER: u64 = 2;
+
+fn lower_number(text: &[u8], p: Part, limit: u64) -> Option<u64> {
+    let n = text::number(&text, p, 10)?;
+    if n < limit { Some(n) } else { None }
+}
+
+/// The register that an operand names, or OTHER.
+pub fn register(text: &[u8], p: Part) -> usize {
+    if text::empty(p) { return OTHER; }
+    if is(&text, p, b"sp") || is(&text, p, b"wsp") { return SP; }
+    if is(&text, p, b"xzr") || is(&text, p, b"wzr") { return ZERO; }
+    if is(&text, p, b"fp") { return 29; }
+    if is(&text, p, b"lr") { return 30; }
+    if is(&text, p, b"nzcv") || is(&text, p, b"NZCV") { return FLAGS; }
+    let c = text[p.from];
+    let w = text::word(&text, p.from);
+    let n = lower_number(&text, text::part(p.from + 1, w.to), 32);
+    let index = match n { Some(v) => v as usize, None => { return OTHER; } };
+    if c == 120 || c == 119 { return if w.to == p.to && index < 31 { index } else { OTHER }; }
+    // Vector registers: v, q, d, s, h or b, with an arrangement or a lane.
+    if c == 118 || c == 113 || c == 100 || c == 115 || c == 104 || c == 98 {
+        if w.to == p.to || text[w.to] == 46 || text[w.to] == 91 { return VECTOR + index; }
+    }
+    OTHER
+}
+
+/// The bytes of a register.
+fn width(text: &[u8], p: Part) -> u64 {
+    let c = text[p.from];
+    if c == 113 { return 16; }
+    if c == 119 || (c == 115 && !is(&text, p, b"sp")) { return 4; }
+    if c == 104 { return 2; }
+    if c == 98 { 1 } else { 8 }
+}
+
+fn from_register(r: usize) -> u64 {
+    if r == ZERO { return value::known(0); }
+    if r == OTHER { value::PUBLIC } else { REGISTER + r as u64 * 16 }
+}
+
+/// Whether a source is a register.
+pub fn is_register(source: u64) -> bool { source % 16 == REGISTER }
+
+pub fn register_of(source: u64) -> usize { (source / 16) as usize }
+
+fn immediate(text: &[u8], p: Part) -> u64 {
+    let n = text::integer(&text, p);
+    match n { Some(v) => value::known(v), None => value::PUBLIC }
+}
+
+fn source(text: &[u8], p: Part) -> u64 {
+    if starts(&text, p, b"#") { return immediate(&text, text::part(p.from + 1, p.to)); }
+    if starts(&text, p, b"0x") { return immediate(&text, p); }
+    from_register(register(&text, p))
+}
+
+/// Whether the word is one of a list, which has spaces around each entry.
+fn among(text: &[u8], p: Part, list: &[u8]) -> bool {
+    let all = text::part(0, list.len());
+    let mut at: usize = 0;
+    while at < list.len()
+        decreases list.len() - at
+    {
+        let w = text::part(at, text::find(&list, text::part(at, list.len()), b" "));
+        if !text::empty(w) && text::same(&text, p, &list, w) { return true; }
+        at = w.to + 1;
+    }
+    false
+}
+
+fn condition(text: &[u8], p: Part) -> bool { among(&text, p, b"eq ne hs lo hi ls ge lt gt le mi pl vs vc cs cc al") }
+
+fn set(rows: &mut [u64], at: usize, field: usize, value: u64) { rows[at + field] = value; }
+
+/// Append a source to a row.
+fn add_source(rows: &mut [u64], at: usize, s: u64) {
+    let count = rows[at + COUNT] as usize;
+    assert count < 5;
+    rows[at + SOURCES + count] = s;
+    rows[at + COUNT] = count as u64 + 1;
+}
+
+/// The operands from `first` on as sources, without condition names.
+fn add_sources(rows: &mut [u64], at: usize, text: &[u8], ops: Part, first: usize) {
+    for i in first..listing::operands(&text, ops) {
+        let p = operand(&text, ops, i);
+        let named = condition(&text, p);
+        if !named { add_source(&mut rows, at, source(&text, p)); }
+    }
+}
+
+/// The mnemonic without an arrangement such as `.16b`.
+fn base(text: &[u8], op: Part) -> Part { text::part(op.from, text::find(&text, op, b".")) }
+
+pub fn conditional(text: &[u8], op: Part) -> bool {
+    starts(&text, op, b"b.") || among(&text, op, b"cbz cbnz tbz tbnz")
+}
+
+/// An instruction that sets only the flags.
+pub fn compares(text: &[u8], op: Part) -> bool { among(&text, op, b"cmp cmn tst ccmp ccmn fcmp") }
+
+/// A load or a store of registers with `count` of them before the address.
+fn memory(rows: &mut [u64], at: usize, text: &[u8], insn: &Insn, op: Part, count: usize) {
+    let first = operand(&text, insn.ops, 0);
+    let load = starts(&text, op, b"ld");
+    set(&mut rows, at, ACTION, if load { LOAD } else { STORE });
+    set(&mut rows, at, DST, register(&text, first) as u64);
+    if count == 2 { set(&mut rows, at, PAIR, register(&text, operand(&text, insn.ops, 1)) as u64); }
+    let mut size = width(&text, first);
+    if text::ends(&text, op, b"b") { size = 1; }
+    else if text::ends(&text, op, b"h") { size = 2; }
+    else if text::ends(&text, op, b"sw") { size = 4; }
+    set(&mut rows, at, SIZE, size);
+    set(&mut rows, at, BASE, OTHER as u64);
+    set(&mut rows, at, INDEX, OTHER as u64);
+    let place = operand(&text, insn.ops, count);
+    if !starts(&text, place, b"[") { return; }
+    let close = text::find(&text, place, b"]");
+    let inner = text::part(place.from + 1, close);
+    set(&mut rows, at, BASE, register(&text, operand(&text, inner, 0)) as u64);
+    let second = operand(&text, inner, 1);
+    if starts(&text, second, b"#") {
+        set(&mut rows, at, OFFSET, source(&text, second));
+    } else if !text::empty(second) {
+        set(&mut rows, at, INDEX, register(&text, second) as u64);
+        let third = operand(&text, inner, 2);
+        let mark = text::find(&text, third, b"#");
+        let shift = text::number(&text, text::part(if mark < third.to { mark + 1 } else { third.to }, third.to), 10);
+        match shift { Some(n) => { set(&mut rows, at, SHIFT, n); } None => (), }
+        if text::has(&text, third, b"xtw") { set(&mut rows, at, EXTEND, 1); }
+    }
+    let after = operand(&text, insn.ops, count + 1);
+    if close + 1 < place.to { set(&mut rows, at, WRITEBACK, BEFORE); }
+    else if starts(&text, after, b"#") {
+        set(&mut rows, at, WRITEBACK, AFTER);
+        set(&mut rows, at, POST, source(&text, after));
+    }
+}
+
+/// An address of constant data, unless the symbol is a function or the page
+/// is that of the global offset table.
+fn page(text: &[u8], insn: &Insn) -> u64 {
+    if text::empty(insn.reloc) { return value::PUBLIC; }
+    if starts(&text, insn.symbol, b"_mk_fn") || text::has(&text, insn.reloc, b"GOT") { return value::PUBLIC; }
+    value::CONSTANT
+}
+
+fn low_part(text: &[u8], insn: &Insn) -> bool { starts(&text, insn.reloc, b"ARM64_RELOC_PAGEOFF12") }
+
+/// An addition or subtraction that may move a pointer.
+fn arithmetic(rows: &mut [u64], at: usize, text: &[u8], insn: &Insn, minus: bool) -> bool {
+    let count = listing::operands(&text, insn.ops);
+    let second = operand(&text, insn.ops, 2);
+    let shifted = count == 4 && starts(&text, second, b"#") && is(&text, operand(&text, insn.ops, 3), b"lsl #12");
+    if count != 3 && !shifted { return false; }
+    let mut n = source(&text, second);
+    if shifted && value::kind(n) == value::NUMBER { n = value::known(value::number(n) * 4096); }
+    add_source(&mut rows, at, source(&text, operand(&text, insn.ops, 1)));
+    let low = low_part(&text, &insn);
+    if low {
+        set(&mut rows, at, ACTION, MOVE);
+        return true;
+    }
+    set(&mut rows, at, ACTION, if minus { SUBTRACT } else { ADD });
+    add_source(&mut rows, at, n);
+    true
+}
+
+/// Any other instruction: its result depends on all of its sources.
+fn compute(rows: &mut [u64], at: usize, text: &[u8], insn: &Insn, op: Part) {
+    let flags = from_register(FLAGS);
+    let reads = among(&text, op, b"adc adcs sbc sbcs ngc ngcs csel csinc csinv csneg cset csetm cinc cinv cneg ccmp ccmn fcsel");
+    let tests = compares(&text, op);
+    let first = operand(&text, insn.ops, 0);
+    if reads { add_source(&mut rows, at, flags); }
+    if tests {
+        set(&mut rows, at, ACTION, COMPARE);
+        add_sources(&mut rows, at, &text, insn.ops, 0);
+        return;
+    }
+    if text::empty(first) { return; }
+    let count = listing::operands(&text, insn.ops);
+    let moves = count == 2 && among(&text, insn.op, b"mov movz movn");
+    if moves {
+        let mut from = source(&text, operand(&text, insn.ops, 1));
+        if is(&text, insn.op, b"movn") && value::kind(from) == value::NUMBER { from = value::known(0 - value::number(from) - 1); }
+        set(&mut rows, at, ACTION, MOVE);
+        add_source(&mut rows, at, from);
+        return;
+    }
+    let adds = is(&text, insn.op, b"add");
+    if adds || is(&text, insn.op, b"sub") {
+        let done = arithmetic(&mut rows, at, &text, &insn, !adds);
+        if done { return; }
+    }
+    set(&mut rows, at, ACTION, COMPUTE);
+    add_sources(&mut rows, at, &text, insn.ops, 1);
+    let keeps = among(&text, op, b"movk bfi bfxil bfm ins mla mls") || among(&text, insn.op, b"bit.16b bif.16b bsl.16b");
+    if keeps || text::ends(&text, first, b"]") { add_source(&mut rows, at, source(&text, first)); }
+    if among(&text, op, b"adds subs adcs sbcs ands bics negs ngcs") { set(&mut rows, at, SETS_FLAGS, 1); }
+}
+
+/// Decode one instruction into its row, which is zero.
+fn decode(rows: &mut [u64], at: usize, text: &[u8], insn: &Insn) {
+    let op = base(&text, insn.op);
+    let first = operand(&text, insn.ops, 0);
+    set(&mut rows, at, DST, register(&text, first) as u64);
+    set(&mut rows, at, PAIR, OTHER as u64);
+    if conditional(&text, insn.op) {
+        set(&mut rows, at, ACTION, BRANCH);
+        let flags = starts(&text, insn.op, b"b.");
+        add_source(&mut rows, at, if flags { from_register(FLAGS) } else { source(&text, first) });
+    }
+    else if is(&text, op, b"brk") || is(&text, op, b"udf") { set(&mut rows, at, ACTION, STOP); }
+    else if is(&text, op, b"nop") || is(&text, op, b"hint") { }
+    else if is(&text, op, b"ret") { set(&mut rows, at, ACTION, RETURN); }
+    else if is(&text, op, b"b") || is(&text, op, b"br") {
+        let jump = is(&text, op, b"b") && text::empty(insn.callee);
+        set(&mut rows, at, ACTION, if jump { JUMP } else { TAIL });
+        if is(&text, op, b"br") { add_source(&mut rows, at, source(&text, first)); }
+    }
+    else if is(&text, op, b"bl") || is(&text, op, b"blr") {
+        set(&mut rows, at, ACTION, CALL);
+        if is(&text, op, b"blr") { add_source(&mut rows, at, source(&text, first)); }
+    }
+    else if among(&text, op, b"ldp ldpsw stp") { memory(&mut rows, at, &text, &insn, op, 2); }
+    else if among(&text, op, b"ldr ldrb ldrh ldrsb ldrsh ldrsw ldur ldurb ldurh ldursb ldursh ldursw str strb strh stur sturb sturh") {
+        memory(&mut rows, at, &text, &insn, op, 1);
+    }
+    else if starts(&text, op, b"ld") || starts(&text, op, b"st") || starts(&text, op, b"ca") || starts(&text, op, b"sw")
+        || starts(&text, op, b"prfm") { set(&mut rows, at, ACTION, UNKNOWN); }
+    else if is(&text, op, b"udiv") || is(&text, op, b"sdiv") {
+        set(&mut rows, at, ACTION, DIVIDE);
+        add_sources(&mut rows, at, &text, insn.ops, 1);
+    }
+    else if is(&text, op, b"mrs") {
+        set(&mut rows, at, ACTION, COMPUTE);
+        let flags = register(&text, operand(&text, insn.ops, 1)) == FLAGS;
+        add_source(&mut rows, at, if flags { from_register(FLAGS) } else { value::PUBLIC });
+    }
+    else if is(&text, op, b"msr") {
+        if register(&text, first) == FLAGS {
+            set(&mut rows, at, ACTION, COMPARE);
+            add_source(&mut rows, at, source(&text, operand(&text, insn.ops, 1)));
+        }
+    }
+    else if is(&text, op, b"adrp") || is(&text, op, b"adr") {
+        set(&mut rows, at, ACTION, MOVE);
+        add_source(&mut rows, at, if is(&text, op, b"adr") { value::CONSTANT } else { page(&text, &insn) });
+    }
+    else { compute(&mut rows, at, &text, &insn, op); }
+}
+
+/// An access through a relocated address reads or writes named data.
+fn relocated(rows: &mut [u64], at: usize, text: &[u8], insn: &Insn) {
+    let named = starts(&text, insn.reloc, b"ARM64_RELOC_PAGEOFF12") || starts(&text, insn.reloc, b"ARM64_RELOC_GOT");
+    if !named { return; }
+    if rows[at + ACTION] == LOAD {
+        rows[at + ACTION] = MOVE;
+        add_source(&mut rows, at, value::PUBLIC);
+    }
+    if rows[at + ACTION] == STORE { rows[at + ACTION] = NOTHING; }
+}
+
+fn callee(l: &Listing, text: &[u8], insn: &Insn) -> u64 {
+    if text::empty(insn.callee) { return EXTERNAL; }
+    if is(&text, insn.callee, b"___chkstk_darwin") { return PROBE; }
+    let f = listing::named(&l, &text, &text[insn.callee.from..insn.callee.to]);
+    if f == listing::NONE { EXTERNAL } else { f as u64 }
+}
+
+/// The rows of all instructions.
+pub fn rows(l: &Listing, text: &[u8]) -> Vec<u64> uses alloc {
+    let count = listing::insns(&l);
+    let mut out: Vec<u64> = vec_new();
+    let room = vec_try_reserve(&mut out, count * WIDTH);
+    assert room;
+    for i in 0usize..count * WIDTH { vec_push(&mut out, 0); }
+    for i in 0usize..count {
+        let insn = listing::insn(&l, i);
+        let at = i * WIDTH;
+        decode(&mut out, at, &text, &insn);
+        relocated(&mut out, at, &text, &insn);
+        out[at + CALLEE] = callee(&l, &text, &insn);
+    }
+    return out;
+}

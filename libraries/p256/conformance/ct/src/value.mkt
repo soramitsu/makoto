@@ -1,0 +1,116 @@
+// Abstract values of the taint analysis, in one word each: the kind, an
+// argument register, and a number when it is known.
+
+/// Nothing: memory that was never written, or a missing entry.
+pub const NONE: u64 = 0;
+/// A secret.
+pub const SECRET: u64 = 1;
+/// A public number that is not known.
+pub const PUBLIC: u64 = 2;
+/// The address of constant data.
+pub const CONSTANT: u64 = 3;
+/// A public address that may point anywhere in this frame.
+pub const FRAME: u64 = 4;
+/// A public address of other memory.
+pub const OUTSIDE: u64 = 5;
+/// A known public number.
+pub const NUMBER: u64 = 6;
+/// An address in this frame, relative to the stack pointer at entry.
+pub const STACK: u64 = 7;
+/// The pointer in an argument register, moved by an unknown distance.
+pub const MOVED: u64 = 8;
+/// The pointer in an argument register plus a known distance.
+pub const ARGUMENT: u64 = 9;
+
+const BIAS: i64 = 2251799813685248;
+
+pub fn kind(v: u64) -> u64 { v % 16 }
+
+/// The argument register of a pointer.
+pub fn register(v: u64) -> usize { (v / 16 % 256) as usize }
+
+/// The number of a NUMBER, STACK or ARGUMENT value.
+pub fn number(v: u64) -> i64 { (v / 4096) as i64 - BIAS }
+
+/// A value with a number. One that does not fit is unknown.
+fn numbered(kind: u64, register: usize, n: i64) -> u64 {
+    if n <= -BIAS || n >= BIAS {
+        if kind == ARGUMENT { return MOVED + register as u64 * 16; }
+        return if kind == STACK { FRAME } else { PUBLIC };
+    }
+    kind + register as u64 * 16 + (n + BIAS) as u64 * 4096
+}
+
+pub fn known(n: i64) -> u64 { numbered(NUMBER, 0, n) }
+
+pub fn stack(n: i64) -> u64 { numbered(STACK, 0, n) }
+
+pub fn argument(register: usize) -> u64 { numbered(ARGUMENT, register, 0) }
+
+pub fn secret(v: u64) -> bool { v == SECRET }
+
+/// An address of this frame.
+pub fn local(v: u64) -> bool { v == FRAME || kind(v) == STACK }
+
+/// An address relative to an argument.
+pub fn passed(v: u64) -> bool { kind(v) == ARGUMENT || kind(v) == MOVED }
+
+pub fn pointer(v: u64) -> bool { v == CONSTANT || v == OUTSIDE || local(v) || passed(v) }
+
+/// The value of either of two paths.
+pub fn join(a: u64, b: u64) -> u64 {
+    if a == b || b == NONE { return a; }
+    if a == NONE { return b; }
+    if a == SECRET || b == SECRET { return SECRET; }
+    if passed(a) && passed(b) && register(a) == register(b) { return MOVED + register(a) as u64 * 16; }
+    if local(a) || local(b) { return FRAME; }
+    if pointer(a) || pointer(b) { return OUTSIDE; }
+    PUBLIC
+}
+
+/// What an operation other than address arithmetic makes of a value.
+pub fn taint(v: u64) -> u64 {
+    if v == SECRET { return SECRET; }
+    if local(v) { FRAME } else { PUBLIC }
+}
+
+/// The same for two values.
+pub fn mix(a: u64, b: u64) -> u64 {
+    let x = taint(a);
+    let y = taint(b);
+    if x == SECRET || y == SECRET { return SECRET; }
+    if x == FRAME || y == FRAME { FRAME } else { PUBLIC }
+}
+
+/// The low 32 bits of a value.
+pub fn word(v: u64) -> u64 {
+    if kind(v) != NUMBER { return taint(v); }
+    let n = number(v) % 4294967296;
+    known(if n < 0 { n + 4294967296 } else { n })
+}
+
+/// A value plus a known number.
+pub fn plus(v: u64, n: i64) -> u64 {
+    let k = kind(v);
+    if k != NUMBER && k != STACK && k != ARGUMENT { return v; }
+    if n <= -BIAS || n >= BIAS { return numbered(k, register(v), BIAS); }
+    numbered(k, register(v), number(v) + n)
+}
+
+pub fn add(a: u64, b: u64) -> u64 {
+    if a == SECRET || b == SECRET { return SECRET; }
+    let x = kind(a);
+    let y = kind(b);
+    if (x == NUMBER || x == PUBLIC) && (y == NUMBER || y == PUBLIC) {
+        return if x == NUMBER && y == NUMBER { plus(a, number(b)) } else { PUBLIC };
+    }
+    let p = if pointer(a) { a } else { b };
+    let q = if pointer(a) { b } else { a };
+    if pointer(p) && !pointer(q) {
+        if kind(q) == NUMBER { return plus(p, number(q)); }
+        if kind(p) == STACK { return FRAME; }
+        if passed(p) { return MOVED + register(p) as u64 * 16; }
+        return p;
+    }
+    if x == STACK || y == STACK { FRAME } else { OUTSIDE }
+}

@@ -1,0 +1,163 @@
+// One program to check: the names of its functions from the compiler's Core
+// output, its C and the disassembly of its object.
+use text::Part;
+use text::part;
+use listing::Listing;
+use source::Source;
+
+/// No function.
+pub const NONE: usize = 0xffffffffffff;
+
+pub struct Program {
+    pub core: Vec<u8>,
+    pub c: Vec<u8>,
+    pub asm: Vec<u8>,
+    /// The number, name and parameter count of each function `fn #NUMBER`.
+    names: Vec<usize>,
+    pub list: Listing,
+    pub rows: Vec<u64>,
+    pub source: Source,
+}
+
+fn push(rows: &mut Vec<usize>, value: usize) uses alloc {
+    let room = vec_try_reserve(&mut rows, 1);
+    assert room;
+    vec_push(&mut rows, value);
+}
+
+/// Each parameter is written `NAME#INDEX: TYPE`.
+fn parameters(core: &[u8], p: Part) -> usize {
+    let mut count: usize = 0;
+    for i in p.from..p.to { if core[i] == 35 { count += 1; } }
+    count
+}
+
+/// The names in the lines `fn #NUMBER [pub ]NAME(PARAMETERS) -> TYPE`.
+fn names(core: &[u8]) -> Vec<usize> uses alloc {
+    let mut out: Vec<usize> = vec_new();
+    let mut at: usize = 0;
+    while at < core.len()
+        decreases core.len() - at
+    {
+        let line = text::line(&core, at);
+        if text::starts(&core, line, b"fn #") {
+            let number = text::word(&core, line.from + 4);
+            let value = text::number(&core, number, 10);
+            let n = match value { Some(v) => v as usize, None => NONE };
+            let mut from = number.to + 1;
+            if text::here(&core, from, b"pub ") { from += 4; }
+            let to = text::find(&core, part(from, line.to), b"(");
+            if n != NONE {
+                push(&mut out, n);
+                push(&mut out, from);
+                push(&mut out, to);
+                push(&mut out, parameters(&core, part(to, line.to)));
+            }
+        }
+        at = line.to + 1;
+    }
+    return out;
+}
+
+/// The file that an argument names, or nothing.
+pub fn file(index: usize) -> Vec<u8> uses alloc, env, fs {
+    let got = std::file_args::read_argument(index, 64000000);
+    let bytes: Vec<u8> = match got { Some(v) => v, None => { return vec_new(); } };
+    return bytes;
+}
+
+/// Read the program from the files of three arguments.
+pub fn read(first: usize) -> Program uses alloc, env, fs {
+    let asm = file(first + 2);
+    return with(first, &asm);
+}
+
+/// Read the names and the C from two arguments.
+pub fn without_listing(first: usize) -> Program uses alloc, env, fs { return with(first, b""); }
+
+fn with(first: usize, listing: &[u8]) -> Program uses alloc, env, fs {
+    let core = file(first);
+    let c = file(first + 1);
+    let mut asm: Vec<u8> = vec_new();
+    text::put(&mut asm, &listing);
+    let functions = names(&core);
+    let list = listing::read(&asm);
+    let rows = decode::rows(&list, &asm);
+    let source = source::read(&c);
+    return Program { core: core, c: c, asm: asm, names: functions, list: list, rows: rows, source: source };
+}
+
+pub fn complete(p: &Program) -> bool {
+    p.names.len() > 0 && listing::functions(&p.list) > 0 && source::definitions(&p.source) > 0
+}
+
+/// The entry of the function with this name, or NONE.
+pub fn named(p: &Program, name: &[u8]) -> usize {
+    for i in 0usize..p.names.len() / 4 {
+        if text::is(&p.core, part(p.names[i * 4 + 1], p.names[i * 4 + 2]), &name) { return i; }
+    }
+    NONE
+}
+
+pub fn number(p: &Program, entry: usize) -> usize { p.names[entry * 4] }
+
+pub fn arguments(p: &Program, entry: usize) -> usize { p.names[entry * 4 + 3] }
+
+pub fn name(p: &Program, entry: usize) -> Part { part(p.names[entry * 4 + 1], p.names[entry * 4 + 2]) }
+
+/// The entry of the symbol `mk_fnNUMBER` with a prefix, or NONE.
+fn numbered(p: &Program, source: &[u8], symbol: Part, prefix: &[u8]) -> usize {
+    if !text::starts(&source, symbol, &prefix) { return NONE; }
+    let value = text::number(&source, part(symbol.from + prefix.len(), symbol.to), 10);
+    let wanted = match value { Some(n) => n as usize, None => { return NONE; } };
+    for i in 0usize..p.names.len() / 4 { if p.names[i * 4] == wanted { return i; } }
+    NONE
+}
+
+/// The entry of a function in the C.
+pub fn of_c(p: &Program, symbol: Part) -> usize { numbered(&p, &p.c, symbol, b"mk_fn") }
+
+/// The entry of a symbol of the object.
+pub fn of_symbol(p: &Program, symbol: Part) -> usize { numbered(&p, &p.asm, symbol, b"_mk_fn") }
+
+/// The C name `mk_fnNUMBER` of an entry.
+pub fn c_name(p: &Program, entry: usize) -> Vec<u8> uses alloc {
+    let mut out: Vec<u8> = vec_new();
+    text::put(&mut out, b"mk_fn");
+    text::put_number(&mut out, number(&p, entry) as u64);
+    return out;
+}
+
+/// The function of the object, or listing::NONE when there is none.
+pub fn code(p: &Program, entry: usize) -> usize uses alloc {
+    if entry == NONE { return listing::NONE; }
+    let mut symbol: Vec<u8> = vec_new();
+    text::put(&mut symbol, b"_mk_fn");
+    text::put_number(&mut symbol, number(&p, entry) as u64);
+    listing::named(&p.list, &p.asm, &symbol)
+}
+
+/// The definition in the C, or source::NONE.
+pub fn defined(p: &Program, entry: usize) -> usize uses alloc {
+    if entry == NONE { return source::NONE; }
+    let symbol = c_name(&p, entry);
+    source::find(&p.source, &p.c, &symbol)
+}
+
+/// Whether main or an exported function reaches the function in the C.
+pub fn used(p: &Program, entry: usize) -> bool uses alloc {
+    let at = defined(&p, entry);
+    at != source::NONE && p.source.reached[at] == 1
+}
+
+/// Write the name of a symbol of the object, or the symbol itself.
+pub fn put_symbol(out: &mut Vec<u8>, p: &Program, symbol: Part) uses alloc {
+    let entry = of_symbol(&p, symbol);
+    if entry == NONE { text::put_part(&mut out, &p.asm, symbol); } else { text::put_part(&mut out, &p.core, name(&p, entry)); }
+}
+
+/// The same for a function of the C.
+pub fn put_c(out: &mut Vec<u8>, p: &Program, symbol: Part) uses alloc {
+    let entry = of_c(&p, symbol);
+    if entry == NONE { text::put_part(&mut out, &p.c, symbol); } else { text::put_part(&mut out, &p.core, name(&p, entry)); }
+}

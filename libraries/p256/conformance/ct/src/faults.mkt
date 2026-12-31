@@ -1,0 +1,111 @@
+// The faults of the self-test. Each is an edit of the emitted C that the
+// checks must notice, except one that must pass.
+pub const COUNT: usize = 19;
+
+/// Edits.
+pub const INSERT: usize = 0;
+pub const INLINE: usize = 1;
+pub const PLAIN: usize = 2;
+pub const THIRD: usize = 3;
+pub const FLATTEN: usize = 4;
+pub const SECRET: usize = 5;
+pub const UNSCRUB: usize = 6;
+pub const UNRECURSE: usize = 7;
+
+/// The fault after which the checks must still pass.
+pub const MOVED: usize = 13;
+
+/// What the fault is.
+pub fn put_label(out: &mut Vec<u8>, n: usize) uses alloc {
+    match n {
+        0 => text::put(&mut out, b"table read at a secret index (lookup)"),
+        1 => text::put(&mut out, b"branch on a secret limb (sc_mul)"),
+        2 => text::put(&mut out, b"division by a secret (sc_mul)"),
+        3 => text::put(&mut out, b"branch on a secret byte inside secret_valid"),
+        4 => text::put(&mut out, b"branch on the HMAC key (hmac_sha256)"),
+        5 => text::put(&mut out, b"store at a secret index (rfc6979_core)"),
+        6 => text::put(&mut out, b"branch on a secret limb in the inversion (sc_invert_mont)"),
+        7 => text::put(&mut out, b"table read at a secret window (mul_ct)"),
+        8 => text::put(&mut out, b"branch on a coordinate in the field multiply (fe_mul)"),
+        9 => text::put(&mut out, b"branch on a secret limb in load_be's result (load_be)"),
+        10 => text::put(&mut out, b"entry without the scrub (secret_valid_entry)"),
+        11 => text::put(&mut out, b"entry that no longer recurses (sign_entry)"),
+        12 => text::put(&mut out, b"secret branch beside the r/s tests (sign_core)"),
+        13 => text::put(&mut out, b"sign_core inlined into its callers: the r/s tests move with it"),
+        14 => text::put(&mut out, b"secret branch in the function that now holds the inlined r/s tests"),
+        15 => text::put(&mut out, b"r/s tests moved into a third function, without the declassifier"),
+        16 => text::put(&mut out, b"r/s tests moved into a third function that calls the declassifier"),
+        17 => text::put(&mut out, b"zero test no longer out of line (sig_half_is_zero flattened, inlined)"),
+        _ => text::put(&mut out, b"declassifier applied to the secret scalar instead of r (sign_core)"),
+    }
+}
+
+/// The function that is changed.
+pub fn put_target(out: &mut Vec<u8>, n: usize) uses alloc {
+    match n {
+        0 => text::put(&mut out, b"p256::lookup"),
+        1 => text::put(&mut out, b"p256::sc_mul"),
+        2 => text::put(&mut out, b"p256::sc_mul"),
+        3 => text::put(&mut out, b"p256::secret_valid"),
+        4 => text::put(&mut out, b"p256::hmac_sha256"),
+        5 => text::put(&mut out, b"p256::rfc6979_core"),
+        6 => text::put(&mut out, b"p256::sc_invert_mont"),
+        7 => text::put(&mut out, b"p256::mul_ct"),
+        8 => text::put(&mut out, b"p256::fe_mul"),
+        9 => text::put(&mut out, b"p256::load_be"),
+        10 => text::put(&mut out, b"p256::secret_valid_entry"),
+        11 => text::put(&mut out, b"p256::sign_entry"),
+        17 => text::put(&mut out, b"p256::sig_half_is_zero"),
+        _ => text::put(&mut out, b"p256::sign_core"),
+    }
+}
+
+/// Code to add at the start of the function.
+pub fn put_code(out: &mut Vec<u8>, n: usize) uses alloc {
+    match n {
+        0 => text::put(&mut out, b"return v0->data[v1 & 15];"),
+        1 => text::put(&mut out, b"if (v0.data[0] & 1) { mk_ct_probe = 1; }"),
+        2 => text::put(&mut out, b"mk_ct_probe = UINT64_C(0xfedcba9876543210) / (v0.data[1] | 1);"),
+        3 => text::put(&mut out, b"if (v0->data[0] == 0x55) { mk_ct_probe = 2; }"),
+        4 => text::put(&mut out, b"if (v0->data[3] & 0x80) { mk_ct_probe = 3; }"),
+        5 => text::put(&mut out, b"{ static volatile uint8_t box[256]; box[v0->data[5]] = 1; }"),
+        6 => text::put(&mut out, b"if (v0.data[2] >> 63) { mk_ct_probe = 4; }"),
+        7 => text::put(&mut out, b"{ static volatile uint64_t box[16]; mk_ct_probe = box[v0.data[0] & 15]; }"),
+        8 => text::put(&mut out, b"if (v0.data[0] == v1.data[0]) { mk_ct_probe = 5; }"),
+        9 => text::put(&mut out, b"if (v0->data[v1 & 7] == 9) { mk_ct_probe = 6; }"),
+        12 => text::put(&mut out, b"if ((*v0).data[0] & 1) { mk_ct_probe = 7; }"),
+        14 => text::put(&mut out, b"if ((*v0).data[0] & 1) { mk_ct_probe = 8; }"),
+        _ => (),
+    }
+}
+
+/// How the function is changed.
+pub fn edit(n: usize) -> usize {
+    match n {
+        10 => UNSCRUB,
+        11 => UNRECURSE,
+        13 => INLINE,
+        14 => INLINE,
+        15 => PLAIN,
+        16 => THIRD,
+        17 => FLATTEN,
+        18 => SECRET,
+        _ => INSERT,
+    }
+}
+
+/// The kind of failure that the checks must report.
+pub fn expected(n: usize) -> usize {
+    match n {
+        0 => report::SECRET_ADDRESS,
+        2 => report::SECRET_DIVISION,
+        5 => report::SECRET_ADDRESS,
+        7 => report::SECRET_ADDRESS,
+        10 => report::ENTRY,
+        11 => report::ENTRY,
+        16 => report::DECLASSIFIER,
+        17 => report::DECLASSIFIER,
+        18 => report::DECLASSIFIER,
+        _ => report::SECRET_BRANCH,
+    }
+}

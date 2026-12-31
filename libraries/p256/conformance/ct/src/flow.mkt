@@ -1,0 +1,794 @@
+// The taint analysis: an abstract interpreter for the functions that the
+// entries reach. Each function has a summary of its arguments, of the memory
+// that it sees and writes through them, and of its results. The analysis
+// repeats until no summary changes.
+use listing::Listing;
+use value::NONE;
+use value::SECRET;
+use value::PUBLIC;
+use value::join;
+
+use report::SECRET_ADDRESS;
+use report::SECRET_BRANCH;
+use report::SECRET_DIVISION;
+use report::SECRET_CALL;
+use report::SECRET_PROBE;
+use report::BELOW_STACK;
+
+/// The argument registers: x0 to x8, then v0 to v7.
+const ARGUMENTS: usize = 17;
+/// A summary: the arguments, what is written through each at unknown places,
+/// and the results x0, x1 and v0.
+const WRITTEN: usize = 17;
+const RESULTS: usize = 34;
+const SUMMARY: usize = 37;
+/// The bytes that a summary holds for each argument.
+const WINDOW: usize = 4096;
+/// Room above the frame, for arguments on the stack.
+const ABOVE: usize = 256;
+/// The mark for no frame address in memory.
+const KEPT: usize = 1000000000;
+
+const REGISTERS: usize = 66;
+const SCALES: [u64; 5] = [1, 2, 4, 8, 16];
+
+pub struct Flow {
+    /// The functions that the entries reach, in the order of the report.
+    pub reached: Vec<usize>,
+    /// For each function, 1 when its result is declassified.
+    public: Vec<usize>,
+    /// The summaries, then the bytes seen or written through arguments.
+    cells: Vec<u64>,
+    /// Where those bytes start for each argument, or 0.
+    seen: Vec<usize>,
+    written: Vec<usize>,
+    /// The deepest stack pointer of each function.
+    pub depth: Vec<usize>,
+    /// Caller, callee and stack depth of each call.
+    pub calls: Vec<usize>,
+    /// Function, kind and instruction of each finding.
+    pub findings: Vec<usize>,
+    changed: bool,
+    collect: bool,
+}
+
+/// The registers and the frame at one place. Memory starts `low` bytes below
+/// the stack pointer at entry.
+struct Machine {
+    regs: Vec<u64>,
+    mem: Vec<u64>,
+    low: usize,
+    /// The value at unknown places of the frame.
+    all: u64,
+    /// The lowest place of the frame whose address was stored in memory.
+    escaped: usize,
+}
+
+fn push(rows: &mut Vec<usize>, value: usize) uses alloc {
+    let room = vec_try_reserve(&mut rows, 1);
+    assert room;
+    vec_push(&mut rows, value);
+}
+
+/// Append copies of a value.
+fn extend(cells: &mut Vec<u64>, count: usize, value: u64) uses alloc {
+    let room = vec_try_reserve(&mut cells, count);
+    assert room;
+    for i in 0usize..count { vec_push(&mut cells, value); }
+}
+
+fn zeros(count: usize) -> Vec<usize> uses alloc {
+    let mut out: Vec<usize> = vec_new();
+    let room = vec_try_reserve(&mut out, count);
+    assert room;
+    for i in 0usize..count { vec_push(&mut out, 0); }
+    return out;
+}
+
+/// The register of an argument.
+fn argument_register(slot: usize) -> usize { if slot < 9 { slot } else { decode::VECTOR + slot - 9 } }
+
+/// The register of a result.
+fn result_register(slot: usize) -> usize { if slot < 2 { slot } else { decode::VECTOR } }
+
+fn get(m: &Machine, source: u64) -> u64 {
+    if !decode::is_register(source) { return source; }
+    let r = decode::register_of(source);
+    m.regs[r]
+}
+
+fn set(m: &mut Machine, register: usize, value: u64) {
+    if register < REGISTERS - 1 { m.regs[register] = value; }
+}
+
+/// Join a value into a cell of the summaries.
+fn merge(w: &mut Flow, at: usize, value: u64) {
+    let new = join(w.cells[at], value);
+    if new != w.cells[at] {
+        w.cells[at] = new;
+        w.changed = true;
+    }
+}
+
+/// The start of the bytes seen through an argument. They are made at the
+/// first use.
+fn seen_through(w: &mut Flow, f: usize, slot: usize) -> usize uses alloc {
+    let i = f * ARGUMENTS + slot;
+    if w.seen[i] == 0 {
+        w.seen[i] = w.cells.len();
+        extend(&mut w.cells, WINDOW, NONE);
+    }
+    w.seen[i]
+}
+
+fn written_through(w: &mut Flow, f: usize, slot: usize) -> usize uses alloc {
+    let i = f * ARGUMENTS + slot;
+    if w.written[i] == 0 {
+        w.written[i] = w.cells.len();
+        extend(&mut w.cells, WINDOW, NONE);
+    }
+    w.written[i]
+}
+
+/// Note a finding once.
+fn note(w: &mut Flow, f: usize, kind: usize, i: usize) uses alloc {
+    if !w.collect { return; }
+    let mut at: usize = 0;
+    while at < w.findings.len()
+        decreases w.findings.len() - at
+    {
+        if w.findings[at] == f && w.findings[at + 1] == kind && w.findings[at + 2] == i { return; }
+        at += 3;
+    }
+    push(&mut w.findings, f);
+    push(&mut w.findings, kind);
+    push(&mut w.findings, i);
+}
+
+/// The index of a frame offset in memory.
+fn place(m: &Machine, offset: i64) -> usize {
+    let at = offset + m.low as i64;
+    assert at >= 0 && at < m.mem.len() as i64;
+    at as usize
+}
+
+/// What a load gives of a byte, when the bytes of the load differ.
+fn piece(v: u64) -> u64 { if v == NONE || value::pointer(v) { PUBLIC } else { v } }
+
+fn read_frame(m: &Machine, offset: i64, size: usize) -> u64 {
+    let at = place(&m, offset);
+    let last = place(&m, offset + size as i64 - 1);
+    let first = m.mem[at];
+    let mut equal = first != NONE;
+    let mut out = NONE;
+    for i in at..last + 1 {
+        let v = m.mem[i];
+        if v != first { equal = false; }
+        out = join(out, piece(v));
+    }
+    if !equal { return out; }
+    if value::pointer(first) && size < 8 { PUBLIC } else { first }
+}
+
+/// Memory seen through an argument, with what was written through it.
+fn read_argument(w: &Flow, f: usize, v: u64, size: usize) -> u64 {
+    if value::kind(v) != value::ARGUMENT { return SECRET; }
+    let slot = value::register(v);
+    let seen = w.seen[f * ARGUMENTS + slot];
+    let written = w.written[f * ARGUMENTS + slot];
+    let from = value::number(v);
+    if seen == 0 || from < 0 || from as usize + size > WINDOW { return SECRET; }
+    let mut out = NONE;
+    for i in from as usize..from as usize + size {
+        let before = w.cells[seen + i];
+        out = join(out, if before == NONE { SECRET } else { before });
+        if written > 0 { out = join(out, w.cells[written + i]); }
+    }
+    out = join(out, w.cells[f * SUMMARY + WRITTEN + slot]);
+    // A pointer in the caller's memory is not of this frame.
+    if value::pointer(out) && size == 8 { value::OUTSIDE } else { out }
+}
+
+fn read(w: &Flow, m: &Machine, f: usize, address: u64, size: usize) -> u64 {
+    if value::kind(address) == value::STACK { return read_frame(&m, value::number(address), size); }
+    if address == value::CONSTANT { return PUBLIC; }
+    if value::passed(address) { read_argument(&w, f, address, size) } else { SECRET }
+}
+
+/// Join a value into all of the frame that was written.
+fn smear(m: &mut Machine, from: usize, v: u64) {
+    for i in from..m.mem.len() {
+        if m.mem[i] != NONE { m.mem[i] = join(m.mem[i], v); }
+    }
+}
+
+fn write(w: &mut Flow, m: &mut Machine, f: usize, address: u64, size: usize, v: u64) uses alloc {
+    if value::passed(v) { merge(&mut w, f * SUMMARY + WRITTEN + value::register(v), SECRET); }
+    if value::local(v) {
+        let at = if value::kind(v) == value::STACK { place(&m, value::number(v)) } else { 0 };
+        if at < m.escaped { m.escaped = at; }
+    }
+    if value::kind(address) == value::STACK {
+        let at = place(&m, value::number(address));
+        let last = place(&m, value::number(address) + size as i64 - 1);
+        for i in at..last + 1 { m.mem[i] = v; }
+    }
+    else if address == value::FRAME {
+        smear(&mut m, 0, v);
+        m.all = join(m.all, v);
+    }
+    else if value::kind(address) == value::MOVED {
+        merge(&mut w, f * SUMMARY + WRITTEN + value::register(address), v);
+    }
+    else if value::kind(address) == value::ARGUMENT {
+        let from = value::number(address);
+        assert from >= 0 && from as usize + size <= WINDOW;
+        let start = written_through(&mut w, f, value::register(address));
+        for i in 0usize..size { merge(&mut w, start + from as usize + i, v); }
+    }
+}
+
+/// The address of a load or store. A secret one is a finding.
+fn address(w: &mut Flow, m: &mut Machine, rows: &[u64], at: usize, f: usize, i: usize) -> u64 uses alloc {
+    let register = rows[at + decode::BASE] as usize;
+    if register >= REGISTERS { return PUBLIC; }
+    let base = m.regs[register];
+    let offset = rows[at + decode::OFFSET];
+    let index = rows[at + decode::INDEX] as usize;
+    let mut out = base;
+    let mut hidden = value::secret(base);
+    if index < REGISTERS {
+        let mut n = m.regs[index];
+        if value::secret(n) { hidden = true; }
+        if rows[at + decode::EXTEND] == 1 { n = value::word(n); }
+        if value::kind(n) == value::NUMBER {
+            let scale: i64 = if rows[at + decode::SHIFT] < 5 { SCALES[rows[at + decode::SHIFT] as usize] as i64 } else { 0 };
+            assert scale > 0;
+            out = value::plus(base, value::number(n) * scale);
+        } else {
+            out = value::add(base, if value::secret(n) { SECRET } else { PUBLIC });
+        }
+    } else if value::kind(offset) == value::NUMBER {
+        out = value::plus(base, value::number(offset));
+    }
+    if hidden {
+        note(&mut w, f, SECRET_ADDRESS, i);
+        out = SECRET;
+    }
+    let mode = rows[at + decode::WRITEBACK];
+    if mode == decode::BEFORE { set(&mut m, register, out); }
+    if mode == decode::AFTER { set(&mut m, register, value::plus(base, value::number(rows[at + decode::POST]))); }
+    out
+}
+
+fn moved(v: u64, distance: usize) -> u64 { if v == SECRET { v } else { value::plus(v, distance as i64) } }
+
+fn load(w: &mut Flow, m: &mut Machine, rows: &[u64], at: usize, f: usize, i: usize) uses alloc {
+    let mode = rows[at + decode::WRITEBACK];
+    let base = rows[at + decode::BASE] as usize;
+    let size = rows[at + decode::SIZE] as usize;
+    let from = address(&mut w, &mut m, &rows, at, f, i);
+    let first = read(&w, &m, f, from, size);
+    let pair = rows[at + decode::PAIR] as usize;
+    // The base register changes after the load.
+    let kept = if mode > 0 { m.regs[base] } else { NONE };
+    let mut second = NONE;
+    if pair < REGISTERS { second = read(&w, &m, f, moved(from, size), size); }
+    set(&mut m, rows[at + decode::DST] as usize, first);
+    if pair < REGISTERS { set(&mut m, pair, second); }
+    if mode > 0 { set(&mut m, base, kept); }
+}
+
+fn store(w: &mut Flow, m: &mut Machine, rows: &[u64], at: usize, f: usize, i: usize) uses alloc {
+    let size = rows[at + decode::SIZE] as usize;
+    let from = rows[at + decode::DST] as usize;
+    let pair = rows[at + decode::PAIR] as usize;
+    let first = if from < REGISTERS { m.regs[from] } else { SECRET };
+    let second = if pair < REGISTERS { m.regs[pair] } else { NONE };
+    let sp = m.regs[decode::SP];
+    let push = rows[at + decode::WRITEBACK] > 0 && rows[at + decode::BASE] as usize == decode::SP;
+    let to = address(&mut w, &mut m, &rows, at, f, i);
+    if value::kind(to) == value::STACK && value::kind(sp) == value::STACK
+        && value::number(to) < value::number(sp) && !push { note(&mut w, f, BELOW_STACK, i); }
+    if to == SECRET { return; }
+    write(&mut w, &mut m, f, to, size, first);
+    if pair < REGISTERS { write(&mut w, &mut m, f, moved(to, size), size, second); }
+}
+
+/// What a callee sees of the caller's memory through a pointer.
+fn show(w: &mut Flow, m: &Machine, f: usize, callee: usize, slot: usize, v: u64) uses alloc {
+    if value::kind(v) == value::STACK {
+        let from = value::number(v);
+        let to = seen_through(&mut w, callee, slot);
+        let mut k: usize = 0;
+        while k < WINDOW && from + (k as i64) < 0
+            decreases WINDOW - k
+        {
+            let mut b = m.mem[place(&m, from + k as i64)];
+            if b == NONE { b = m.all; }
+            if b != NONE { merge(&mut w, to + k, b); }
+            k += 1;
+        }
+    }
+    if value::kind(v) == value::ARGUMENT {
+        let source = w.seen[f * ARGUMENTS + value::register(v)];
+        let skip = value::number(v);
+        let to = seen_through(&mut w, callee, slot);
+        if source == 0 || skip < 0 { return; }
+        for k in skip as usize..WINDOW {
+            let b = w.cells[source + k];
+            if b != NONE { merge(&mut w, to + k - skip as usize, b); }
+        }
+    }
+}
+
+/// What a callee writes through a pointer: the cell with its value for
+/// unknown places, and the bytes. A declassified callee writes public data.
+#[derive(Copy)]
+struct Effect {
+    bytes: usize,
+    anywhere: u64,
+    public: bool,
+}
+
+fn effect(w: &Flow, callee: usize, slot: usize) -> Effect {
+    if callee >= w.public.len() { return Effect { bytes: 0, anywhere: SECRET, public: false }; }
+    let public = w.public[callee] == 1;
+    Effect {
+        bytes: w.written[callee * ARGUMENTS + slot],
+        anywhere: if public { NONE } else { w.cells[callee * SUMMARY + WRITTEN + slot] },
+        public: public,
+    }
+}
+
+fn effect_byte(w: &Flow, e: Effect, k: usize) -> u64 {
+    if e.bytes == 0 { return NONE; }
+    let v = w.cells[e.bytes + k];
+    if e.public && v == SECRET { PUBLIC } else { v }
+}
+
+fn affect_frame(w: &Flow, m: &mut Machine, from: i64, e: Effect) {
+    if e.bytes > 0 {
+        for k in 0usize..WINDOW {
+            let b = effect_byte(&w, e, k);
+            if b != NONE {
+                let at = place(&m, from + k as i64);
+                m.mem[at] = if e.public { b } else { join(m.mem[at], b) };
+            }
+        }
+    }
+    if e.anywhere == NONE { return; }
+    let start = place(&m, from);
+    for i in start..m.mem.len() {
+        let near = i < m.low && i - start < WINDOW;
+        if m.mem[i] != NONE { m.mem[i] = join(m.mem[i], e.anywhere); }
+        else if near { m.mem[i] = e.anywhere; }
+    }
+}
+
+fn affect_argument(w: &mut Flow, f: usize, v: u64, e: Effect) uses alloc {
+    let slot = value::register(v);
+    let unknown = f * SUMMARY + WRITTEN + slot;
+    if e.bytes > 0 {
+        for k in 0usize..WINDOW {
+            let b = effect_byte(&w, e, k);
+            if b != NONE {
+                if value::kind(v) == value::MOVED { merge(&mut w, unknown, b); }
+                else {
+                    let to = value::number(v) + k as i64;
+                    assert to >= 0 && to < WINDOW as i64;
+                    let start = written_through(&mut w, f, slot);
+                    merge(&mut w, start + to as usize, b);
+                }
+            }
+        }
+    }
+    if e.anywhere != NONE { merge(&mut w, unknown, e.anywhere); }
+}
+
+fn affect(w: &mut Flow, m: &mut Machine, f: usize, v: u64, e: Effect) uses alloc {
+    if value::kind(v) == value::STACK { affect_frame(&w, &mut m, value::number(v), e); }
+    else if v == value::FRAME {
+        if e.anywhere == NONE && e.bytes == 0 { return; }
+        let b = if e.anywhere == NONE { SECRET } else { e.anywhere };
+        smear(&mut m, 0, b);
+        if m.all != NONE { m.all = join(m.all, b); }
+    }
+    else if value::passed(v) { affect_argument(&mut w, f, v, e); }
+}
+
+/// A result of a callee in the caller's view.
+fn result_of(w: &Flow, callee: usize, slot: usize, args: &[u64]) -> u64 {
+    let mut v = w.cells[callee * SUMMARY + RESULTS + slot];
+    if v == NONE { v = SECRET; }
+    if value::passed(v) {
+        let base = args[value::register(v)];
+        if base == SECRET { v = SECRET; }
+        else if value::kind(v) == value::ARGUMENT { v = value::plus(base, value::number(v)); }
+        else { v = value::add(base, PUBLIC); }
+    }
+    else if value::local(v) || v == value::OUTSIDE { v = value::OUTSIDE; }
+    if v == SECRET && w.public[callee] == 1 { PUBLIC } else { v }
+}
+
+/// Registers that a callee need not preserve.
+fn scratch(r: usize) -> bool {
+    r < 19 || r == 30 || (r >= decode::VECTOR && (r < decode::VECTOR + 8 || r >= decode::VECTOR + 16))
+}
+
+/// Note the deepest stack pointer at which a function calls another.
+fn note_call(w: &mut Flow, f: usize, code: usize, depth: usize) uses alloc {
+    let mut at: usize = 0;
+    while at < w.calls.len()
+        decreases w.calls.len() - at
+    {
+        if w.calls[at] == f && w.calls[at + 1] == code {
+            if w.calls[at + 2] < depth { w.calls[at + 2] = depth; }
+            return;
+        }
+        at += 3;
+    }
+    push(&mut w.calls, f);
+    push(&mut w.calls, code);
+    push(&mut w.calls, depth);
+}
+
+fn call(w: &mut Flow, m: &mut Machine, f: usize, code: u64, i: usize) uses alloc {
+    let sp = m.regs[decode::SP];
+    let deep = if value::kind(sp) == value::STACK { (0 - value::number(sp)) as usize } else { 0 };
+    note_call(&mut w, f, code as usize, deep);
+    if code == decode::PROBE {
+        // The stack probe keeps every register but x16, x17 and the flags. It
+        // branches on the frame size in x9.
+        let size = m.regs[9];
+        if size != value::CONSTANT && size != PUBLIC && value::kind(size) != value::NUMBER { note(&mut w, f, SECRET_PROBE, i); }
+        m.regs[16] = PUBLIC;
+        m.regs[17] = PUBLIC;
+        m.regs[decode::FLAGS] = PUBLIC;
+        return;
+    }
+    let callee = code as usize;
+    let inside = callee < w.public.len();
+    let mut args = [0u64; 17];
+    for slot in 0usize..ARGUMENTS { args[slot] = m.regs[argument_register(slot)]; }
+    if inside {
+        for slot in 0usize..ARGUMENTS {
+            let v = args[slot];
+            if v != NONE {
+                merge(&mut w, callee * SUMMARY + slot, v);
+                show(&mut w, &m, f, callee, slot, v);
+            }
+        }
+    }
+    for slot in 0usize..ARGUMENTS {
+        let e = effect(&w, callee, slot);
+        affect(&mut w, &mut m, f, args[slot], e);
+    }
+    if m.escaped < KEPT {
+        for k in m.escaped..m.mem.len() {
+            if m.mem[k] != NONE { m.mem[k] = SECRET; }
+        }
+        m.all = SECRET;
+    }
+    for r in 0usize..REGISTERS - 1 {
+        let lost = scratch(r);
+        if lost { m.regs[r] = SECRET; }
+    }
+    m.regs[decode::FLAGS] = SECRET;
+    if !inside { return; }
+    for slot in 0usize..3 { m.regs[result_register(slot)] = result_of(&w, callee, slot, &args); }
+}
+
+fn returns(w: &mut Flow, m: &Machine, f: usize) {
+    for slot in 0usize..3 { merge(&mut w, f * SUMMARY + RESULTS + slot, m.regs[result_register(slot)]); }
+}
+
+/// The value of an operation on the sources of a row.
+fn combined(m: &Machine, rows: &[u64], at: usize) -> u64 {
+    let mut out = PUBLIC;
+    for i in 0usize..rows[at + decode::COUNT] as usize { out = value::mix(out, get(&m, rows[at + decode::SOURCES + i])); }
+    out
+}
+
+fn subtract(a: u64, b: u64) -> u64 {
+    if value::kind(b) == value::NUMBER { return value::plus(a, 0 - value::number(b)); }
+    if value::kind(a) == value::STACK && value::kind(b) == value::STACK { return value::known(value::number(a) - value::number(b)); }
+    if value::pointer(a) { value::add(a, b) } else { value::mix(a, b) }
+}
+
+/// Run one instruction.
+fn step(w: &mut Flow, m: &mut Machine, rows: &[u64], f: usize, i: usize) uses alloc {
+    let at = i * decode::WIDTH;
+    let action = rows[at + decode::ACTION];
+    let to = rows[at + decode::DST] as usize;
+    let first = get(&m, rows[at + decode::SOURCES]);
+    let second = get(&m, rows[at + decode::SOURCES + 1]);
+    if action == decode::RETURN { returns(&mut w, &m, f); }
+    else if action == decode::BRANCH { if value::secret(first) { note(&mut w, f, SECRET_BRANCH, i); } }
+    else if action == decode::CALL || action == decode::TAIL {
+        let jump = rows[at + decode::COUNT] > 0;
+        if jump && value::secret(first) { note(&mut w, f, SECRET_CALL, i); }
+        call(&mut w, &mut m, f, rows[at + decode::CALLEE], i);
+        if action == decode::TAIL && !jump { returns(&mut w, &m, f); }
+    }
+    else if action == decode::LOAD { load(&mut w, &mut m, &rows, at, f, i); }
+    else if action == decode::STORE { store(&mut w, &mut m, &rows, at, f, i); }
+    else if action == decode::MOVE {
+        set(&mut m, to, first);
+        // Only a load of named data has a pair here.
+        set(&mut m, rows[at + decode::PAIR] as usize, first);
+    }
+    else if action == decode::ADD { set(&mut m, to, value::add(first, second)); }
+    else if action == decode::SUBTRACT { set(&mut m, to, subtract(first, second)); }
+    else if action == decode::COMPARE { m.regs[decode::FLAGS] = combined(&m, &rows, at); }
+    else if action == decode::DIVIDE || action == decode::COMPUTE {
+        let v = combined(&m, &rows, at);
+        if action == decode::DIVIDE && v == SECRET { note(&mut w, f, SECRET_DIVISION, i); }
+        if rows[at + decode::SETS_FLAGS] == 1 { m.regs[decode::FLAGS] = v; }
+        set(&mut m, to, v);
+    }
+    else { assert action != decode::UNKNOWN; }
+}
+
+fn machine(w: &Flow, f: usize, low: usize) -> Machine uses alloc {
+    let mut regs: Vec<u64> = vec_new();
+    extend(&mut regs, REGISTERS, SECRET);
+    for r in 0usize..decode::ZERO {
+        let lost = scratch(r);
+        if !lost || r == 30 { regs[r] = PUBLIC; }
+    }
+    for slot in 0usize..ARGUMENTS {
+        let v = w.cells[f * SUMMARY + slot];
+        let missing = v == NONE && slot < 9;
+        if missing || value::pointer(v) { regs[argument_register(slot)] = value::argument(slot); }
+        else if v != NONE { regs[argument_register(slot)] = v; }
+    }
+    regs[decode::SP] = value::stack(0);
+    regs[decode::ZERO] = value::known(0);
+    let mut mem: Vec<u64> = vec_new();
+    extend(&mut mem, low + ABOVE, NONE);
+    return Machine { regs: regs, mem: mem, low: low, all: NONE, escaped: KEPT };
+}
+
+/// The states at the starts of the blocks. A row holds the registers, the
+/// frame and the value of unknown places.
+struct States {
+    rows: Vec<u64>,
+    escaped: Vec<usize>,
+    /// 1 when a path reached the block.
+    reached: Vec<usize>,
+    width: usize,
+}
+
+fn states(count: usize, width: usize) -> States uses alloc {
+    let mut rows: Vec<u64> = vec_new();
+    extend(&mut rows, count * width, NONE);
+    let mut escaped: Vec<usize> = vec_new();
+    for i in 0usize..count { push(&mut escaped, KEPT); }
+    let reached = zeros(count);
+    return States { rows: rows, escaped: escaped, reached: reached, width: width };
+}
+
+fn restore(s: &States, b: usize, m: &mut Machine) {
+    let from = b * s.width;
+    let size = m.mem.len();
+    for i in 0usize..REGISTERS { m.regs[i] = s.rows[from + i]; }
+    for i in 0usize..size { m.mem[i] = s.rows[from + REGISTERS + i]; }
+    m.all = s.rows[from + REGISTERS + size];
+    m.escaped = s.escaped[b];
+}
+
+/// Join a value into a state. True when it changed.
+fn change(s: &mut States, at: usize, v: u64) -> bool {
+    let new = join(s.rows[at], v);
+    if new == s.rows[at] { return false; }
+    s.rows[at] = new;
+    true
+}
+
+/// Join the machine into the state of a block. True when it changed.
+fn arrive(s: &mut States, b: usize, m: &Machine) -> bool {
+    let from = b * s.width;
+    let size = m.mem.len();
+    let mut changed = false;
+    for i in 0usize..REGISTERS { if change(&mut s, from + i, m.regs[i]) { changed = true; } }
+    for i in 0usize..size { if change(&mut s, from + REGISTERS + i, m.mem[i]) { changed = true; } }
+    if change(&mut s, from + REGISTERS + size, m.all) { changed = true; }
+    if m.escaped < s.escaped[b] {
+        s.escaped[b] = m.escaped;
+        changed = true;
+    }
+    changed
+}
+
+/// An upper bound of the stack that a function takes itself.
+fn frame_bound(rows: &[u64], from: usize, to: usize) -> usize {
+    let mut size: usize = 0;
+    for i in from..to {
+        let at = i * decode::WIDTH;
+        let action = rows[at + decode::ACTION];
+        let mut n: i64 = 0;
+        let count = if rows[at + decode::COUNT] == 2 { rows[at + decode::SOURCES + 1] } else { NONE };
+        if action == decode::SUBTRACT && rows[at + decode::DST] as usize == decode::SP && value::kind(count) == value::NUMBER {
+            n = value::number(count);
+        }
+        if rows[at + decode::WRITEBACK] == decode::BEFORE && rows[at + decode::BASE] as usize == decode::SP {
+            n = 0 - value::number(rows[at + decode::OFFSET]);
+        }
+        if n > 0 { size += n as usize; }
+    }
+    size
+}
+
+/// The basic blocks of a function: the number of the block that starts at each
+/// instruction, or NONE.
+struct Blocks {
+    number: Vec<usize>,
+    start: Vec<usize>,
+    /// The instruction that a branch goes to, or NONE.
+    target: Vec<usize>,
+}
+
+fn ends_block(action: u64) -> bool {
+    action == decode::BRANCH || action == decode::JUMP || action == decode::TAIL || action == decode::RETURN || action == decode::STOP
+}
+
+fn blocks(l: &Listing, text: &[u8], rows: &[u64], fun: listing::Function) -> Blocks uses alloc {
+    let size = fun.to - fun.from;
+    let mut number = zeros(size + 1);
+    let mut target = zeros(size);
+    number[0] = 1;
+    for i in 0usize..size {
+        let action = rows[(fun.from + i) * decode::WIDTH + decode::ACTION];
+        target[i] = listing::NONE;
+        let ends = ends_block(action);
+        if ends { number[i + 1] = 1; }
+        if action == decode::BRANCH || action == decode::JUMP {
+            let insn = listing::insn(&l, fun.from + i);
+            let t = listing::at_address(&l, fun, listing::target(&text, &insn));
+            if t != listing::NONE {
+                target[i] = t - fun.from;
+                number[t - fun.from] = 1;
+            }
+        }
+    }
+    let mut start: Vec<usize> = vec_new();
+    for i in 0usize..size + 1 {
+        if number[i] == 1 && i < size {
+            number[i] = start.len();
+            push(&mut start, i);
+        } else {
+            number[i] = listing::NONE;
+        }
+    }
+    return Blocks { number: number, start: start, target: target };
+}
+
+/// Interpret a function until its states no longer change.
+fn analyze(w: &mut Flow, l: &Listing, text: &[u8], rows: &[u64], f: usize) uses alloc {
+    let fun = listing::function(&l, f);
+    let b = blocks(&l, &text, &rows, fun);
+    let low = frame_bound(&rows, fun.from, fun.to);
+    let mut m = machine(&w, f, low);
+    let count = b.start.len();
+    let mut s = states(count, REGISTERS + low + ABOVE + 1);
+    let begun = arrive(&mut s, 0, &m);
+    s.reached[0] = 1;
+    let mut visits = zeros(count);
+    let mut work: Vec<usize> = vec_new();
+    push(&mut work, 0);
+    let mut left: usize = 1;
+    let mut deepest: i64 = 0;
+    while left > 0 {
+        left -= 1;
+        let block = work[left];
+        restore(&s, block, &mut m);
+        let mut i = b.start[block];
+        let end = if block + 1 < count { b.start[block + 1] } else { fun.to - fun.from };
+        while i < end
+            decreases end - i
+        {
+            step(&mut w, &mut m, &rows, f, fun.from + i);
+            let sp = m.regs[decode::SP];
+            if value::kind(sp) == value::STACK && value::number(sp) < deepest { deepest = value::number(sp); }
+            i += 1;
+        }
+        let action = rows[(fun.from + end - 1) * decode::WIDTH + decode::ACTION];
+        let mut next = [listing::NONE; 2];
+        let jumps = action == decode::BRANCH || action == decode::JUMP;
+        let falls = action == decode::BRANCH || !ends_block(action);
+        if jumps && b.target[end - 1] != listing::NONE { next[0] = b.number[b.target[end - 1]]; }
+        if falls { next[1] = b.number[end]; }
+        for n in 0usize..2 {
+            let to = next[n];
+            if to != listing::NONE {
+                let changed = arrive(&mut s, to, &m);
+                if changed || s.reached[to] == 0 {
+                    if s.reached[to] == 1 { visits[to] += 1; }
+                    s.reached[to] = 1;
+                    assert visits[to] <= 200;
+                    if left == work.len() { push(&mut work, to); } else { work[left] = to; }
+                    left += 1;
+                }
+            }
+        }
+    }
+    w.depth[f] = (0 - deepest) as usize;
+}
+
+/// The functions that the roots reach.
+fn reach(l: &Listing, rows: &[u64], roots: &[usize]) -> Vec<usize> uses alloc {
+    let mut seen: Vec<usize> = vec_new();
+    let mut found = zeros(listing::functions(&l));
+    let mut stack: Vec<usize> = vec_new();
+    for i in 0usize..roots.len() { push(&mut stack, roots[i]); }
+    let mut left = stack.len();
+    while left > 0 {
+        left -= 1;
+        let f = stack[left];
+        if found[f] == 0 {
+            found[f] = 1;
+            push(&mut seen, f);
+            let fun = listing::function(&l, f);
+            for i in fun.from..fun.to {
+                let code = rows[i * decode::WIDTH + decode::CALLEE] as usize;
+                if code < found.len() && found[code] == 0 {
+                    if left == stack.len() { push(&mut stack, code); } else { stack[left] = code; }
+                    left += 1;
+                }
+            }
+        }
+    }
+    return seen;
+}
+
+fn copy(from: &[usize]) -> Vec<usize> uses alloc {
+    let mut out: Vec<usize> = vec_new();
+    for i in 0usize..from.len() { push(&mut out, from[i]); }
+    return out;
+}
+
+fn begin(l: &Listing, rows: &[u64], roots: &[usize], marks: &[usize]) -> Flow uses alloc {
+    let count = listing::functions(&l);
+    let reached = reach(&l, &rows, &roots);
+    let public = copy(&marks);
+    let mut cells: Vec<u64> = vec_new();
+    extend(&mut cells, count * SUMMARY, NONE);
+    let seen = zeros(count * ARGUMENTS);
+    let written = zeros(count * ARGUMENTS);
+    let depth = zeros(count);
+    let calls: Vec<usize> = vec_new();
+    let findings: Vec<usize> = vec_new();
+    return Flow {
+        reached: reached, public: public, cells: cells, seen: seen, written: written, depth: depth, calls: calls,
+        findings: findings, changed: true, collect: false,
+    };
+}
+
+fn round(w: &mut Flow, l: &Listing, text: &[u8], rows: &[u64]) uses alloc {
+    for i in 0usize..w.reached.len() {
+        let f = w.reached[i];
+        analyze(&mut w, &l, &text, &rows, f);
+    }
+}
+
+/// Analyze what the roots reach. The results of the functions marked in
+/// `marks` are declassified.
+pub fn run(l: &Listing, text: &[u8], rows: &[u64], roots: &[usize], marks: &[usize]) -> Flow uses alloc {
+    let mut w = begin(&l, &rows, &roots, &marks);
+    for i in 0usize..roots.len() {
+        for slot in 0usize..9 { w.cells[roots[i] * SUMMARY + slot] = value::argument(slot); }
+    }
+    let mut rounds: usize = 0;
+    while w.changed {
+        assert rounds < 60;
+        w.changed = false;
+        round(&mut w, &l, &text, &rows);
+        rounds += 1;
+    }
+    let none: Vec<usize> = vec_new();
+    w.calls = none;
+    w.collect = true;
+    round(&mut w, &l, &text, &rows);
+    return w;
+}

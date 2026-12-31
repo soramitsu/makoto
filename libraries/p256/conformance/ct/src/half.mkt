@@ -1,0 +1,313 @@
+// The one function whose answer is made public inside the signing:
+// `sig_half_is_zero` says whether r or s is zero. It must stay out of line,
+// only `sign_core` may call it, and only about a value that `sign_core`
+// stores as a half of the signature that it returns.
+use text::Part;
+use text::part;
+use text::here;
+use program::Program;
+use report::Report;
+
+fn problem(problems: &mut Vec<u8>, message: &[u8]) uses alloc {
+    if problems.len() > 0 { text::put(&mut problems, b"; "); }
+    text::put(&mut problems, &message);
+}
+
+fn blanks(c: &[u8], at: usize) -> usize {
+    let mut i = at;
+    while i < c.len() && (text::space(c[i]) || c[i] == 10)
+        decreases c.len() - i
+    {
+        i += 1;
+    }
+    i
+}
+
+/// A variable `vNUMBER` at this place, or an empty part.
+fn variable(c: &[u8], at: usize) -> Part {
+    let w = text::word(&c, at);
+    let number = part(w.from + 1, w.to);
+    let value = text::number(&c, number, 10);
+    let digits = match value { Some(n) => true, None => false };
+    if digits && here(&c, at, b"v") { w } else { part(at, at) }
+}
+
+/// How often a line of the body is `VARIABLE = ...`.
+fn assignments(c: &[u8], body: Part, name: Part) -> usize {
+    let mut count: usize = 0;
+    let mut at = body.from;
+    while at < body.to
+        decreases body.to - at
+    {
+        let line = text::trim(&c, text::line(&c, at));
+        let w = text::word(&c, line.from);
+        if text::same(&c, w, &c, name) && here(&c, w.to, b" = ") { count += 1; }
+        at = text::line(&c, at).to + 1;
+    }
+    count
+}
+
+/// Whether a line of the body copies this variable to an output:
+/// `(*vNUMBER) = VARIABLE;`.
+fn returned(c: &[u8], body: Part, name: Part) -> bool {
+    let mut at = body.from;
+    while at < body.to
+        decreases body.to - at
+    {
+        let line = text::trim(&c, text::line(&c, at));
+        if here(&c, line.from, b"(*") {
+            let to = variable(&c, line.from + 2);
+            let from = text::word(&c, to.to + 4);
+            if !text::empty(to) && here(&c, to.to, b") = ") && text::same(&c, from, &c, name) && here(&c, from.to, b";") { return true; }
+        }
+        at = text::line(&c, at).to + 1;
+    }
+    false
+}
+
+/// What the stores of a value say: how many there are, and whether the value
+/// is r, s or both.
+#[derive(Copy)]
+struct Stores {
+    count: usize,
+    r: usize,
+    s: usize,
+}
+
+/// Look for `STORE(VALUE, &(mk_slice_uint8_t){ .data = BUFFER.data, ... },
+/// UINT64_C(OFFSET))`.
+fn stores(p: &Program, body: Part, value: Part) -> Stores uses alloc {
+    let store = program::named(&p, b"p256::store_be");
+    let mut out = Stores { count: 0, r: 0, s: 0 };
+    if store == program::NONE { return out; }
+    let name = program::c_name(&p, store);
+    let mut w = source::call(&p.c, body, body.from);
+    while !text::empty(w)
+        decreases body.to - w.from
+    {
+        let first = text::word(&p.c, w.to + 1);
+        let slice = here(&p.c, first.to, b", &(mk_slice_uint8_t){ .data = ");
+        if slice && text::is(&p.c, w, &name) && text::same(&p.c, first, &p.c, value) {
+            let buffer = variable(&p.c, first.to + 31);
+            let close = text::find(&p.c, part(buffer.to, body.to), b"}");
+            let number = text::word(&p.c, close + 12);
+            let whole = here(&p.c, buffer.to, b".data, ") && here(&p.c, close, b"}, UINT64_C(") && here(&p.c, number.to, b"))");
+            if whole && !text::empty(buffer) {
+                out.count += 1;
+                let copied = returned(&p.c, body, buffer);
+                if copied && text::is(&p.c, number, b"0") { out.r += 1; }
+                if copied && text::is(&p.c, number, b"32") { out.s += 1; }
+            }
+        }
+        w = source::call(&p.c, body, w.to);
+    }
+    out
+}
+
+/// Check the argument of each call in one caller.
+fn arguments(p: &Program, half: &[u8], caller: usize, problems: &mut Vec<u8>, published: &mut Vec<u8>) uses alloc {
+    let d = source::definition(&p.source, caller);
+    let mut w = source::call(&p.c, d.body, d.body.from);
+    while !text::empty(w)
+        decreases d.body.to - w.from
+    {
+        if text::is(&p.c, w, &half) {
+            let from = blanks(&p.c, w.to + 1);
+            let value = variable(&p.c, from);
+            if text::empty(value) || !here(&p.c, blanks(&p.c, value.to), b",") {
+                problem(&mut problems, b"");
+                program::put_c(&mut problems, &p, d.name);
+                text::put(&mut problems, b" passes '");
+                text::put_part(&mut problems, &p.c, part(w.to + 1, text::find(&p.c, part(w.to + 1, w.to + 61), b";")));
+                text::put(&mut problems, b"', not a variable");
+            } else {
+                argument(&p, d, value, &mut problems, &mut published);
+            }
+        }
+        w = source::call(&p.c, d.body, w.to);
+    }
+}
+
+fn argument(p: &Program, d: source::Definition, value: Part, problems: &mut Vec<u8>, published: &mut Vec<u8>) uses alloc {
+    let assigned = assignments(&p.c, d.body, value);
+    let found = stores(&p, d.body, value);
+    if assigned == 1 && found.r + found.s > 0 {
+        if published.len() > 0 { text::put(&mut published, b", "); }
+        text::put_part(&mut published, &p.c, value);
+        text::put(&mut published, b" = ");
+        for i in 0usize..found.r + found.s {
+            if i > 0 { text::put(&mut published, b"/"); }
+            if i < found.r { text::put(&mut published, b"r"); } else { text::put(&mut published, b"s"); }
+        }
+        return;
+    }
+    problem(&mut problems, b"");
+    program::put_c(&mut problems, &p, d.name);
+    text::put(&mut problems, b" tests ");
+    text::put_part(&mut problems, &p.c, value);
+    text::put(&mut problems, b", which is not a half of the signature it returns (assigned ");
+    text::put_number(&mut problems, assigned as u64);
+    text::put(&mut problems, b" times; p256::store_be calls with it: ");
+    text::put_number(&mut problems, found.count as u64);
+    text::put(&mut problems, b")");
+}
+
+/// Whether a place is in the body of a definition.
+fn inside(p: &Program, at: usize) -> bool {
+    for i in 0usize..source::definitions(&p.source) {
+        let d = source::definition(&p.source, i);
+        if d.body.from <= at && at < d.body.to { return true; }
+    }
+    false
+}
+
+/// Each use must be a prototype, the heading of the definition or in a body
+/// that the check read.
+fn uses_outside(p: &Program, half: &[u8], problems: &mut Vec<u8>) uses alloc {
+    let all = part(0, p.c.len());
+    let mut at: usize = 0;
+    while at < p.c.len()
+        decreases p.c.len() - at
+    {
+        let line = text::line(&p.c, at);
+        let mut w = source::call(&p.c, line, line.from);
+        while !text::empty(w)
+            decreases line.to - w.from
+        {
+            if text::is(&p.c, w, &half) {
+                let still = text::starts(&p.c, line, b"static ");
+                let prototype = still && text::ends(&p.c, line, b";");
+                let heading = (still || text::starts(&p.c, line, b"__attribute__")) && text::ends(&p.c, line, b"{");
+                if !prototype && !heading && !inside(&p, w.from) {
+                    problem(&mut problems, b"used outside any recognised function: ");
+                    text::put_part(&mut problems, &p.c, text::trim(&p.c, line));
+                }
+            }
+            w = source::call(&p.c, line, w.to);
+        }
+        at = line.to + 1;
+    }
+}
+
+fn is_caller(p: &Program, half: &[u8], i: usize) -> bool {
+    let d = source::definition(&p.source, i);
+    if text::is(&p.c, d.name, &half) { return false; }
+    let mut w = source::call(&p.c, d.body, d.body.from);
+    while !text::empty(w)
+        decreases d.body.to - w.from
+    {
+        if text::is(&p.c, w, &half) { return true; }
+        w = source::call(&p.c, d.body, w.to);
+    }
+    false
+}
+
+/// The callers in the order of their names in the C.
+fn callers(p: &Program, half: &[u8]) -> Vec<usize> uses alloc {
+    let mut out: Vec<usize> = vec_new();
+    for i in 0usize..source::definitions(&p.source) {
+        let calls = is_caller(&p, &half, i);
+        if calls {
+            let room = vec_try_reserve(&mut out, 1);
+            assert room;
+            vec_push(&mut out, i);
+            let mut at = out.len() - 1;
+            while at > 0
+                decreases at
+            {
+                let a = source::definition(&p.source, out[at]);
+                let b = source::definition(&p.source, out[at - 1]);
+                let first = text::before(&p.c, a.name, b.name);
+                if first {
+                    let other = out[at - 1];
+                    out[at - 1] = out[at];
+                    out[at] = other;
+                }
+                at -= 1;
+            }
+        }
+    }
+    return out;
+}
+
+/// Whether the outer path of the function calls the function itself.
+fn recursive(p: &Program, entry: usize, code: usize) -> bool uses alloc {
+    if program::arguments(&p, entry) == 0 { return false; }
+    let path = shape::outer_path(&p, entry, code);
+    let own = listing::function(&p.list, code);
+    for i in 0usize..path.len() {
+        let insn = listing::insn(&p.list, path[i]);
+        let call = text::is(&p.asm, insn.op, b"bl") || text::is(&p.asm, insn.op, b"b");
+        if call && text::same(&p.asm, insn.callee, &p.asm, own.name) { return true; }
+    }
+    false
+}
+
+fn mention(r: &mut Report, message: &[u8]) uses alloc {
+    report::put(&mut r, b"  --   ");
+    text::padded(&mut r.text, b"p256::sig_half_is_zero", 28);
+    report::put(&mut r, &message);
+}
+
+pub fn check(r: &mut Report, p: &Program) uses alloc {
+    let entry = program::named(&p, b"p256::sig_half_is_zero");
+    if program::defined(&p, entry) == source::NONE {
+        mention(&mut r, b" not in this program\n");
+        return;
+    }
+    let half = program::c_name(&p, entry);
+    let code = program::code(&p, entry);
+    let used = program::used(&p, entry);
+    let list = callers(&p, &half);
+    let mut problems: Vec<u8> = vec_new();
+    let mut published: Vec<u8> = vec_new();
+    let mut names: Vec<u8> = vec_new();
+    let mut bad: Vec<u8> = vec_new();
+    uses_outside(&p, &half, &mut problems);
+    let core = program::named(&p, b"p256::sign_core");
+    for i in 0usize..list.len() {
+        let d = source::definition(&p.source, list[i]);
+        if i > 0 { text::put(&mut names, b", "); }
+        program::put_c(&mut names, &p, d.name);
+        let allowed = core != program::NONE && program::of_c(&p, d.name) == core;
+        if allowed { arguments(&p, &half, list[i], &mut problems, &mut published); }
+        else {
+            if bad.len() > 0 { text::put(&mut bad, b", "); }
+            program::put_c(&mut bad, &p, d.name);
+        }
+    }
+    if bad.len() > 0 {
+        problem(&mut problems, b"called in the C from ");
+        text::put(&mut problems, &bad);
+        text::put(&mut problems, b", which is not allowed to declassify");
+    }
+    if code == listing::NONE {
+        if !used {
+            mention(&mut r, b" not called by this program\n");
+            return;
+        }
+        problem(&mut problems, b"inlined (no out-of-line symbol _");
+        text::put(&mut problems, &half);
+        text::put(&mut problems, b")");
+    } else {
+        let good = recursive(&p, entry, code);
+        if !good { problem(&mut problems, b"its depth != 0 path does not call itself (not recursive in the machine code)"); }
+    }
+    report::verdict(&mut r, problems.len() == 0, report::DECLASSIFIER);
+    text::padded(&mut r.text, b"p256::sig_half_is_zero", 28);
+    report::put(&mut r, b" ");
+    if code == listing::NONE { report::put(&mut r, b"-"); } else {
+        report::put(&mut r, b"_");
+        report::put(&mut r, &half);
+    }
+    report::put(&mut r, b": ");
+    if problems.len() == 0 { report::put(&mut r, b"out of line and recursive"); } else { report::put(&mut r, &problems); }
+    report::put(&mut r, b"; called in the C from ");
+    if names.len() == 0 { report::put(&mut r, b"nothing"); } else { report::put(&mut r, &names); }
+    if published.len() > 0 {
+        report::put(&mut r, b" on ");
+        report::put(&mut r, &published);
+        report::put(&mut r, b", the halves it stores with p256::store_be and copies to its output");
+    }
+    report::put(&mut r, b"\n");
+}

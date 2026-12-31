@@ -1,0 +1,123 @@
+// Whether a linked program has the code of the object. The linker fills in
+// pages and offsets of data, so those are left out.
+use text::Part;
+use text::part;
+use listing::Listing;
+use listing::Insn;
+use listing::operand;
+
+/// Write the operands with `<T>` for an address and its symbol.
+fn put_operands(out: &mut Vec<u8>, text: &[u8], ops: Part) uses alloc {
+    let symbol = text::find(&text, ops, b" <");
+    let address = text::find(&text, ops, b"0x");
+    if symbol < ops.to && address < symbol {
+        text::put_part(&mut out, &text, part(ops.from, address));
+        text::put(&mut out, b"<T>");
+        let close = text::find(&text, part(symbol, ops.to), b">");
+        text::put_part(&mut out, &text, part(if close < ops.to { close + 1 } else { ops.to }, ops.to));
+    } else {
+        text::put_part(&mut out, &text, ops);
+    }
+}
+
+/// Write a memory operand, whose base has a page, without its offset.
+fn put_memory(out: &mut Vec<u8>, text: &[u8], ops: Part) uses alloc {
+    let open = text::find(&text, ops, b"[");
+    let base = text::word(&text, open + 1);
+    let close = text::find(&text, part(open, ops.to), b"]");
+    let offset = text::trim(&text, part(base.to, close));
+    if text::empty(offset) || text::starts(&text, offset, b", #") {
+        text::put_part(&mut out, &text, part(ops.from, base.to));
+        text::put(&mut out, b", #OFF");
+        text::put_part(&mut out, &text, part(close, ops.to));
+    } else {
+        text::put_part(&mut out, &text, ops);
+    }
+}
+
+fn paged(text: &[u8], pages: &[u8], p: Part) -> bool {
+    let r = decode::register(&text, p);
+    r < decode::ZERO && pages[r] == 1
+}
+
+/// The register in brackets, or an empty part.
+fn base(text: &[u8], insn: &Insn) -> Part {
+    let open = text::find(&text, insn.ops, b"[");
+    if open < insn.ops.to { text::word(&text, open + 1) } else { part(0, 0) }
+}
+
+/// The instructions of a function without what the linker changes.
+fn body(l: &Listing, text: &[u8], f: listing::Function) -> Vec<u8> uses alloc {
+    let mut out: Vec<u8> = vec_new();
+    let mut pages = [0u8; 65];
+    for i in f.from..f.to {
+        let insn = listing::insn(&l, i);
+        let first = operand(&text, insn.ops, 0);
+        let second = operand(&text, insn.ops, 1);
+        let to = decode::register(&text, first);
+        text::put_part(&mut out, &text, insn.op);
+        text::put(&mut out, b" ");
+        let page = text::is(&text, insn.op, b"adrp");
+        let sum = text::is(&text, insn.op, b"add") && listing::operands(&text, insn.ops) == 3;
+        if page {
+            text::put_part(&mut out, &text, first);
+            text::put(&mut out, b", PAGE");
+        }
+        else if sum && paged(&text, &pages, second) {
+            text::put_part(&mut out, &text, first);
+            text::put(&mut out, b", ");
+            text::put_part(&mut out, &text, second);
+            text::put(&mut out, b", #OFF");
+        }
+        else if paged(&text, &pages, base(&text, &insn)) { put_memory(&mut out, &text, insn.ops); }
+        else { put_operands(&mut out, &text, insn.ops); }
+        text::put(&mut out, b"\n");
+        let stores = text::starts(&text, insn.op, b"st");
+        if !stores && to < decode::ZERO { pages[to] = if page { 1 } else { 0 }; }
+    }
+    return out;
+}
+
+fn same(a: &[u8], b: &[u8]) -> bool { text::is(&a, part(0, a.len()), &b) }
+
+/// Compare each function `_mk_fnNUMBER` of an object with the one of a linked
+/// program, and write a line about them. True when all are the same.
+pub fn run(out: &mut Vec<u8>, object: &[u8], program: &[u8], name: &[u8]) -> bool uses alloc {
+    let mine = listing::read(&object);
+    let theirs = listing::read(&program);
+    let mut count: u64 = 0;
+    let mut equal: u64 = 0;
+    let mut differ: Vec<u8> = vec_new();
+    for i in 0usize..listing::functions(&mine) {
+        let f = listing::function(&mine, i);
+        if text::starts(&object, f.name, b"_mk_fn") {
+            count += 1;
+            let other = listing::named(&theirs, &program, &object[f.name.from..f.name.to]);
+            let mut good = false;
+            if other != listing::NONE {
+                let a = body(&mine, &object, f);
+                let b = body(&theirs, &program, listing::function(&theirs, other));
+                good = same(&a, &b);
+            }
+            if good { equal += 1; } else {
+                let different = count - equal;
+                if different > 1 && different <= 12 { text::put(&mut differ, b", "); }
+                if different <= 12 { text::put_part(&mut differ, &object, f.name); }
+            }
+        }
+    }
+    let good = count > 0 && equal == count;
+    if good { text::put(&mut out, b"  ok   "); } else { text::put(&mut out, b"  FAIL "); }
+    text::put_number(&mut out, equal);
+    text::put(&mut out, b" of ");
+    text::put_number(&mut out, count);
+    text::put(&mut out, b" functions of ");
+    text::put(&mut out, &name);
+    text::put(&mut out, b" are identical to the analysed object");
+    if !good {
+        text::put(&mut out, b"; differ: ");
+        text::put(&mut out, &differ);
+    }
+    text::put(&mut out, b"\n");
+    good
+}
