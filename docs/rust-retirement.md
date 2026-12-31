@@ -169,7 +169,7 @@ compares them. The library suites require local source packages.
 ### Library test tools in other languages
 
 Python, C and JavaScript under `libraries/` outside `studies/`, `REVIEW/`
-and `kasumi_*`. The count was 95 files at `924fb0a69` and is 81 now.
+and `kasumi_*`. The count was 95 files at `924fb0a69` and is 80 now.
 
 | Library | Removed | Current implementation | Kept, with the reason |
 | --- | --- | --- | --- |
@@ -180,6 +180,7 @@ and `kasumi_*`. The count was 95 files at `924fb0a69` and is 81 now.
 | `rsa` | `compare.py` | [compare.sh](../libraries/rsa/conformance/compare.sh) with archived OpenSSL signatures and the answers of an independent Python verifier, and [cpu.sh](../libraries/rsa/conformance/cpu.sh) for the time | |
 | `tokio` | `names_corpus.py`, `tls_matrix.py`, `echo_clients.py` | [run.sh](../libraries/tokio/conformance/run.sh) with [the name reference](../libraries/tokio/conformance/peer/src/names.mkt), archived `inet_pton` answers and the `openssl` and curl clients. One TLS case fails because of the library, see its [notes](../libraries/tokio/NOTES.md) | |
 | `uuid` | `compare.py` | [compare.sh](../libraries/uuid/conformance/compare.sh) with a [Makoto reference](../libraries/uuid/conformance/reference) that transcribes the parsers of the crate and of Python's `uuid.UUID`, and a [sampler](../libraries/conformance/sample) for sanitizer runs | |
+| `url` | `compare.py` | [compare.sh](../libraries/url/conformance/compare.sh) with a [Makoto reference](../libraries/url/conformance/reference) for the strict profile, the IPv6 parser, the encode sets and the forms | |
 
 ## Python tools in formal verification
 

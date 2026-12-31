@@ -1,0 +1,235 @@
+// What the driver in ../../src/main.mkt must print for a record.
+use profile::Url;
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::hex_bytes;
+use std::byte_writer::number;
+use std::byte_writer::put;
+use std::byte_writer::take;
+use std::bytes::equal;
+use text::add;
+
+pub struct Counts {
+    pub records: [u64; 6],
+    pub accepted: u64,
+    pub wrong: bool,
+}
+
+/// The capacity that the driver gives a parse.
+pub const CAPACITY: usize = 16384;
+
+fn numbered(out: &mut Writer, value: u64) uses alloc {
+    put(&mut out, b" ");
+    number(&mut out, value);
+}
+
+fn flag(out: &mut Writer, value: bool) uses alloc {
+    if value { put(&mut out, b" 1"); } else { put(&mut out, b" 0"); }
+}
+
+fn hex(out: &mut Writer, data: &[u8]) uses alloc {
+    if data.len() == 0 { put(&mut out, b"-"); } else { hex_bytes(&mut out, &data, false); }
+}
+
+fn loopback(u: Url) -> bool {
+    if u.kind == profile::ADDRESS_4 { return u.v4 / 16777216 == 127; }
+    u.kind == profile::ADDRESS_6 && u.high == 0 && u.low == 1
+}
+
+// The places after the authority, and the serialization.
+fn places(out: &mut Writer, u: Url) uses alloc {
+    numbered(&mut out, u.path_start as u64);
+    numbered(&mut out, u.path_end as u64);
+    flag(&mut out, u.has_query);
+    numbered(&mut out, u.query_end as u64);
+    flag(&mut out, u.has_fragment);
+    numbered(&mut out, u.len as u64);
+}
+
+fn parsed(out: &mut Writer, u: Url, text: &[u8], capacity: usize) uses alloc {
+    if u.error != profile::ACCEPTED || u.len > capacity {
+        put(&mut out, b"U 0");
+        let error = if u.error != profile::ACCEPTED { u.error } else { profile::BUFFER };
+        numbered(&mut out, error);
+        return;
+    }
+    put(&mut out, b"U 1");
+    let scheme: u64 = if u.secure { 2 } else { 1 };
+    numbered(&mut out, scheme);
+    numbered(&mut out, u.kind as u64);
+    numbered(&mut out, scheme + 6);
+    numbered(&mut out, u.host_end as u64);
+    numbered(&mut out, u.port as u64);
+    flag(&mut out, u.has_port);
+    places(&mut out, u);
+    numbered(&mut out, u.v4);
+    numbered(&mut out, u.high);
+    numbered(&mut out, u.low);
+    let port = if u.has_port { u.port } else { profile::own_port(u.secure) };
+    numbered(&mut out, port as u64);
+    flag(&mut out, loopback(u));
+    put(&mut out, b" ");
+    put(&mut out, &text);
+}
+
+fn short(data: &[u8], at: usize) -> usize
+    requires at + 1 < data.len()
+{
+    data[at] as usize * 256 + data[at + 1] as usize
+}
+
+// The bytes after a two-byte length at `at`.
+fn field(data: &[u8], at: usize) -> [usize; 2] {
+    let size = short(&data, at);
+    let mut place = [0usize; 2];
+    place[0] = at + 2;
+    place[1] = at + 2 + size;
+    return place;
+}
+
+fn mutated(out: &mut Writer, data: &[u8]) uses alloc {
+    let given = field(&data, 0);
+    let capacity = short(&data, given[1]);
+    let count = data[given[1] + 2] as usize;
+    let mut at = given[1] + 3;
+    // Every serialization, one after the other. The current one starts at
+    // `start`.
+    let mut pool: Vec<u8> = vec_new();
+    let mut start: usize = 0;
+    let mut u = profile::parse(&data[given[0]..given[1]], &mut pool);
+    parsed(&mut out, u, &pool, capacity);
+    for _i in 0usize..count {
+        if u.error != profile::ACCEPTED || u.len > capacity {
+            put(&mut out, b" !");
+            return;
+        }
+        let a = field(&data, at + 1);
+        let b = field(&data, a[1]);
+        let mut text: Vec<u8> = vec_new();
+        let mut next = change::apply(u, &pool[start..start + u.len], data[at], &data[a[0]..a[1]], &data[b[0]..b[1]], &mut text);
+        at = b[1];
+        if next.error == profile::ACCEPTED && next.len > capacity { next = profile::refused(profile::BUFFER); }
+        if next.error == profile::ACCEPTED {
+            put(&mut out, b" 1 0");
+            places(&mut out, next);
+            put(&mut out, b" ");
+            put(&mut out, &text);
+            start = pool.len();
+            add(&mut pool, &text);
+            u = next;
+        } else {
+            put(&mut out, b" 0");
+            numbered(&mut out, next.error);
+            put(&mut out, b" 0 0 0 0 0 0 -");
+        }
+        // The bytes after the serialization stay as they were.
+        put(&mut out, b" 1");
+    }
+}
+
+fn origins(out: &mut Writer, data: &[u8]) uses alloc {
+    let a = field(&data, 0);
+    let b = field(&data, a[1]);
+    let mut first: Vec<u8> = vec_new();
+    let mut second: Vec<u8> = vec_new();
+    let u = profile::parse(&data[a[0]..a[1]], &mut first);
+    let v = profile::parse(&data[b[0]..b[1]], &mut second);
+    let left = u.error == profile::ACCEPTED;
+    let right = v.error == profile::ACCEPTED;
+    put(&mut out, b"S");
+    flag(&mut out, left);
+    flag(&mut out, right);
+    let same = left && right && equal(&first[0..u.path_start], &second[0..v.path_start]);
+    flag(&mut out, same);
+}
+
+fn form(out: &mut Writer, data: &[u8]) uses alloc {
+    let given = field(&data, 0);
+    let capacity = short(&data, given[1]);
+    let mut text: Vec<u8> = vec_new();
+    encode::form(&mut text, &data[given[0]..given[1]]);
+    if text.len() > capacity {
+        put(&mut out, b"F 0 0 - 1");
+        return;
+    }
+    put(&mut out, b"F 1");
+    numbered(&mut out, text.len() as u64);
+    put(&mut out, b" ");
+    hex(&mut out, &text);
+    put(&mut out, b" 1");
+}
+
+fn part(out: &mut Writer, text: &[u8]) uses alloc {
+    put(&mut out, b",");
+    // The driver decodes parts of up to 4,096 bytes.
+    if text.len() > 4096 {
+        put(&mut out, b"!");
+        return;
+    }
+    let decoded = encode::form_text(&text);
+    hex(&mut out, &decoded);
+}
+
+fn pairs(out: &mut Writer, body: &[u8]) uses alloc {
+    put(&mut out, b"P");
+    let mut start: usize = 0;
+    while start < body.len()
+        decreases body.len() - start
+    {
+        let end = start + text::find(&body[start..body.len()], 38);
+        if end > start {
+            let name_end = start + text::find(&body[start..end], 61);
+            let value: usize = if name_end < end { name_end + 1 } else { end };
+            numbered(&mut out, start as u64);
+            let rest = [name_end as u64, value as u64, end as u64];
+            for i in 0usize..3 {
+                put(&mut out, b",");
+                number(&mut out, rest[i]);
+            }
+            part(&mut out, &body[start..name_end]);
+            part(&mut out, &body[value..end]);
+        }
+        start = end + 1;
+    }
+}
+
+fn answer(counts: &mut Counts, mode: u8, data: &[u8]) uses io, alloc {
+    let mut out = writer();
+    if mode == 1 {
+        let mut text: Vec<u8> = vec_new();
+        let u = profile::parse(&data, &mut text);
+        if u.error == profile::ACCEPTED { counts.accepted += 1; }
+        parsed(&mut out, u, &text, CAPACITY);
+    }
+    if mode == 2 { mutated(&mut out, &data); }
+    if mode == 3 { origins(&mut out, &data); }
+    if mode == 4 { form(&mut out, &data); }
+    if mode == 5 { pairs(&mut out, &data); }
+    put(&mut out, b"\n");
+    let line = take(&mut out);
+    match line { Some(v) => { print_bytes(&v); } None => { counts.wrong = true; } }
+}
+
+/// Write a line for each record.
+pub fn all(records: &[u8]) -> Counts uses io, alloc {
+    let mut counts = Counts { records: [0u64; 6], accepted: 0, wrong: false };
+    let mut at: usize = 0;
+    while at < records.len()
+        decreases records.len() - at
+    {
+        if records.len() - at < 3 || records[at] < 1 || records[at] > 5 {
+            counts.wrong = true;
+            return counts;
+        }
+        let place = field(&records, at + 1);
+        if place[1] > records.len() {
+            counts.wrong = true;
+            return counts;
+        }
+        let mode = records[at];
+        counts.records[mode as usize] = counts.records[mode as usize] + 1;
+        answer(&mut counts, mode, &records[place[0]..place[1]]);
+        at = place[1];
+    }
+    return counts;
+}

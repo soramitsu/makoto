@@ -1,0 +1,287 @@
+// The strict profile of http and https URLs in ../../../NOTES.md. A URL is its
+// serialization and the places of its parts.
+use encode::among;
+use encode::escape_at;
+use encode::letter_or_digit;
+use text::add;
+use text::byte;
+use text::decimal;
+use text::find;
+
+pub const MAX_INPUT: usize = 4096;
+
+pub const ACCEPTED: u64 = 0;
+pub const CHARACTER: u64 = 1;
+pub const SCHEME: u64 = 2;
+pub const CREDENTIALS: u64 = 3;
+pub const HOST: u64 = 4;
+pub const IPV4: u64 = 5;
+pub const IPV6: u64 = 6;
+pub const PORT: u64 = 7;
+pub const PATH: u64 = 8;
+pub const QUERY: u64 = 9;
+pub const FRAGMENT: u64 = 10;
+pub const TOO_LONG: u64 = 11;
+pub const BUFFER: u64 = 12;
+pub const SEGMENT: u64 = 13;
+
+pub const DOMAIN: u8 = 1;
+pub const ADDRESS_4: u8 = 2;
+pub const ADDRESS_6: u8 = 3;
+
+#[derive(Copy)]
+pub struct Url {
+    pub error: u64,
+    pub secure: bool,
+    pub kind: u8,
+    /// The port, or 0 if it is the scheme's own.
+    pub port: usize,
+    pub host_end: usize,
+    pub path_start: usize,
+    pub path_end: usize,
+    pub has_query: bool,
+    pub query_end: usize,
+    pub has_port: bool,
+    pub has_fragment: bool,
+    pub len: usize,
+    pub v4: u64,
+    pub high: u64,
+    pub low: u64,
+}
+
+/// The answer to a refused URL.
+pub fn refused(error: u64) -> Url {
+    Url { error: error, secure: false, kind: 0, port: 0, host_end: 0, path_start: 0, path_end: 0, has_query: false, query_end: 0,
+        has_port: false, has_fragment: false, len: 0, v4: 0, high: 0, low: 0 }
+}
+
+fn lower(c: u8) -> u8 { if c >= 65 && c <= 90 { c + 32 } else { c } }
+
+// Does the text start with these lowercase letters, in any case?
+fn starts(text: &[u8], letters: &[u8]) -> bool {
+    if text.len() < letters.len() { return false; }
+    for i in 0usize..letters.len() {
+        if lower(text[i]) != letters[i] { return false; }
+    }
+    true
+}
+
+// Where the first byte of the list is, from `start` on, or the length.
+fn first_of(text: &[u8], start: usize, list: &[u8]) -> usize {
+    for i in start..text.len() {
+        if among(text[i], &list) { return i; }
+    }
+    text.len()
+}
+
+// A decimal number without leading zeros, up to `most`, or most + 1.
+fn canonical(text: &[u8], most: usize) -> usize
+    requires most <= 65535
+{
+    if text.len() == 0 || (text.len() > 1 && text[0] == 48) { return most + 1; }
+    let mut n: usize = 0;
+    for i in 0usize..text.len() {
+        if text[i] < 48 || text[i] > 57 { return most + 1; }
+        n = n * 10 + (text[i] - 48) as usize;
+        if n > most { return most + 1; }
+    }
+    n
+}
+
+fn label(text: &[u8]) -> bool {
+    if text.len() < 1 || text.len() > 63 || starts(&text, b"xn--") { return false; }
+    for i in 0usize..text.len() {
+        if !letter_or_digit(text[i]) && text[i] != 45 && text[i] != 95 { return false; }
+    }
+    true
+}
+
+// Where the last label starts, or the length + 1 if a label is wrong.
+fn last_label(host: &[u8]) -> usize {
+    let mut start: usize = 0;
+    if host.len() > 253 { return host.len() + 1; }
+    for i in 0usize..host.len() {
+        if host[i] == 46 {
+            if !label(&host[start..i]) { return host.len() + 1; }
+            start = i + 1;
+        }
+    }
+    if label(&host[start..host.len()]) { start } else { host.len() + 1 }
+}
+
+// A last label of digits, or of 0x and hexadecimal digits, makes the host an
+// IPv4 address.
+fn numeric(text: &[u8]) -> bool {
+    let hex = starts(&text, b"0x");
+    let start: usize = if hex { 2 } else { 0 };
+    for i in start..text.len() {
+        let decimal = text[i] >= 48 && text[i] <= 57;
+        if !decimal && !(hex && encode::hex_digit(text[i])) { return false; }
+    }
+    true
+}
+
+// Four decimal numbers up to 255, or 2^32.
+fn address4(host: &[u8]) -> u64 {
+    let mut value: u64 = 0;
+    let mut parts: usize = 0;
+    let mut start: usize = 0;
+    while start <= host.len()
+        decreases host.len() + 1 - start
+    {
+        let end = first_of(&host, start, b".");
+        let octet = canonical(&host[start..end], 255);
+        if octet > 255 || parts == 4 { return 4294967296; }
+        value = value * 256 + octet as u64;
+        parts += 1;
+        start = end + 1;
+    }
+    if parts == 4 { value } else { 4294967296 }
+}
+
+// Characters that a path, a query and a fragment take as they are, and escapes.
+// Only the path refuses `?`.
+fn characters(text: &[u8], question: bool) -> bool {
+    let mut i: usize = 0;
+    while i < text.len()
+        decreases text.len() - i
+    {
+        if escape_at(&text, i) { i += 3; }
+        else if letter_or_digit(text[i]) || among(text[i], b"!$&'()*+,-./:;=@_~") || (question && text[i] == 63) { i += 1; }
+        else { return false; }
+    }
+    true
+}
+
+// A `.` or `..` in which each dot may be written %2e.
+fn dots(segment: &[u8]) -> bool {
+    let mut i: usize = 0;
+    let mut n: usize = 0;
+    while i < segment.len()
+        decreases segment.len() - i
+    {
+        if starts(&segment[i..segment.len()], b"%2e") { i += 3; }
+        else if segment[i] == 46 { i += 1; }
+        else { return false; }
+        n += 1;
+    }
+    n == 1 || n == 2
+}
+
+pub fn path(text: &[u8]) -> bool {
+    if text.len() == 0 || text[0] != 47 || !characters(&text, false) { return false; }
+    let mut start: usize = 1;
+    while start <= text.len()
+        decreases text.len() + 1 - start
+    {
+        let end = first_of(&text, start, b"/");
+        if dots(&text[start..end]) { return false; }
+        start = end + 1;
+    }
+    true
+}
+
+// Write the host in its normal form. Returns the error.
+fn host(u: &mut Url, text: &[u8], out: &mut Vec<u8>) -> u64 uses alloc {
+    let last = last_label(&text);
+    if last > text.len() { return HOST; }
+    if numeric(&text[last..text.len()]) {
+        u.v4 = address4(&text);
+        if u.v4 > 4294967295 { return IPV4; }
+        u.kind = ADDRESS_4;
+    } else { u.kind = DOMAIN; }
+    for i in 0usize..text.len() {
+        let c = lower(text[i]);
+        byte(&mut out, c);
+    }
+    ACCEPTED
+}
+
+fn bracketed(u: &mut Url, text: &[u8], out: &mut Vec<u8>) -> u64 uses alloc {
+    let address = ipv6::parse(&text);
+    if !address.ok { return IPV6; }
+    u.kind = ADDRESS_6;
+    for k in 0usize..4 {
+        u.high = u.high * 65536 + address.pieces[k] as u64;
+        u.low = u.low * 65536 + address.pieces[k + 4] as u64;
+    }
+    byte(&mut out, 91);
+    ipv6::write(&mut out, address.pieces);
+    byte(&mut out, 93);
+    ACCEPTED
+}
+
+// Write the host and the port. Returns the error.
+fn authority(u: &mut Url, text: &[u8], out: &mut Vec<u8>) -> u64 uses alloc {
+    if among(64, &text) { return CREDENTIALS; }
+    let mut end: usize = 0;
+    let mut error = ACCEPTED;
+    if text.len() > 0 && text[0] == 91 {
+        end = find(&text, 93);
+        if end == text.len() { return IPV6; }
+        error = bracketed(&mut u, &text[1..end], &mut out);
+        end += 1;
+        if error == ACCEPTED && end < text.len() && text[end] != 58 { return IPV6; }
+    } else {
+        end = find(&text, 58);
+        error = host(&mut u, &text[0..end], &mut out);
+    }
+    if error != ACCEPTED { return error; }
+    u.host_end = out.len();
+    if end == text.len() { return ACCEPTED; }
+    let port = canonical(&text[end + 1..text.len()], 65535);
+    if port > 65535 { return PORT; }
+    if port != own_port(u.secure) {
+        u.has_port = true;
+        u.port = port;
+        byte(&mut out, 58);
+        decimal(&mut out, port);
+    }
+    ACCEPTED
+}
+
+pub fn own_port(secure: bool) -> usize { if secure { 443 } else { 80 } }
+
+fn visible(text: &[u8]) -> bool {
+    for i in 0usize..text.len() {
+        if text[i] < 33 || text[i] > 126 || text[i] == 92 { return false; }
+    }
+    true
+}
+
+/// Append the serialization of the URL to `out`, which must be empty.
+pub fn parse(text: &[u8], out: &mut Vec<u8>) -> Url uses alloc {
+    if text.len() > MAX_INPUT { return refused(TOO_LONG); }
+    if !visible(&text) { return refused(CHARACTER); }
+    let secure = starts(&text, b"https://");
+    if text.len() < 8 || (!secure && !starts(&text, b"http://")) { return refused(SCHEME); }
+    let mut u = refused(ACCEPTED);
+    u.secure = secure;
+    if secure { add(&mut out, b"https://"); } else { add(&mut out, b"http://"); }
+    let start = out.len();
+    let host_end = first_of(&text, start, b"/?#");
+    let error = authority(&mut u, &text[start..host_end], &mut out);
+    if error != ACCEPTED { return refused(error); }
+    u.path_start = out.len();
+    let path_end = first_of(&text, host_end, b"?#");
+    if path_end > host_end && !path(&text[host_end..path_end]) { return refused(PATH); }
+    if path_end == host_end { byte(&mut out, 47); } else { add(&mut out, &text[host_end..path_end]); }
+    u.path_end = out.len();
+    let query_end = first_of(&text, path_end, b"#");
+    if query_end > path_end {
+        if !characters(&text[path_end + 1..query_end], true) { return refused(QUERY); }
+        u.has_query = true;
+        byte(&mut out, 63);
+        for i in path_end + 1..query_end {
+            if text[i] == 39 { add(&mut out, b"%27"); } else { byte(&mut out, text[i]); }
+        }
+    }
+    u.query_end = out.len();
+    if query_end < text.len() {
+        if !characters(&text[query_end + 1..text.len()], true) { return refused(FRAGMENT); }
+        u.has_fragment = true;
+        add(&mut out, &text[query_end..text.len()]);
+    }
+    u.len = out.len();
+    return u;
+}

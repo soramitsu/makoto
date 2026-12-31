@@ -1,0 +1,146 @@
+// parse_ipv6addr and write_ipv6 of url 2.5.9 (host.rs).
+use text::byte;
+use text::hexadecimal;
+
+#[derive(Copy)]
+pub struct Address {
+    pub ok: bool,
+    pub pieces: [u16; 8],
+}
+
+const NONE: usize = 9;
+
+fn refused() -> Address { Address { ok: false, pieces: [0u16; 8] } }
+
+fn hex_value(c: u8) -> u32 {
+    if c >= 48 && c <= 57 { return (c - 48) as u32; }
+    if c >= 65 && c <= 70 { return (c - 55) as u32; }
+    if c >= 97 && c <= 102 { return (c - 87) as u32; }
+    16
+}
+
+// The IPv4 address at the end of the text, in two pieces, or 2^32.
+fn dotted(text: &[u8], start: usize) -> u64 {
+    let mut value: u64 = 0;
+    let mut seen: usize = 0;
+    let mut i = start;
+    while i < text.len()
+        decreases text.len() - i
+    {
+        if seen > 0 {
+            if seen == 4 || text[i] != 46 { return 4294967296; }
+            i += 1;
+        }
+        let first = i;
+        let mut octet: u64 = 0;
+        while i < text.len() && text[i] >= 48 && text[i] <= 57
+            decreases text.len() - i
+        {
+            // No digit may follow a leading zero.
+            if i > first && octet == 0 { return 4294967296; }
+            octet = octet * 10 + (text[i] - 48) as u64;
+            if octet > 255 { return 4294967296; }
+            i += 1;
+        }
+        if i == first { return 4294967296; }
+        value = value * 256 + octet;
+        seen += 1;
+    }
+    if seen == 4 { value } else { 4294967296 }
+}
+
+// Move the pieces after `::` to the end.
+fn expanded(pieces: [u16; 8], used: usize, compress: usize) -> Address {
+    if compress == NONE {
+        if used != 8 { return refused(); }
+        return Address { ok: true, pieces: pieces };
+    }
+    let mut out = [0u16; 8];
+    let moved = used - compress;
+    for k in 0usize..compress { out[k] = pieces[k]; }
+    for k in 0usize..moved { out[8 - moved + k] = pieces[compress + k]; }
+    Address { ok: true, pieces: out }
+}
+
+pub fn parse(text: &[u8]) -> Address {
+    let n = text.len();
+    let mut pieces = [0u16; 8];
+    let mut used: usize = 0;
+    let mut compress: usize = NONE;
+    let mut i: usize = 0;
+    if n < 2 { return refused(); }
+    if text[0] == 58 {
+        if text[1] != 58 { return refused(); }
+        // The first piece stays 0.
+        i = 2;
+        used = 1;
+        compress = 1;
+    }
+    while i < n
+        decreases n - i
+    {
+        if used == 8 { return refused(); }
+        if text[i] == 58 {
+            if compress != NONE { return refused(); }
+            i += 1;
+            used += 1;
+            compress = used;
+            continue;
+        }
+        let start = i;
+        let mut value: u32 = 0;
+        while i < n && i < start + 4 && hex_value(text[i]) < 16
+            decreases n - i
+        {
+            value = value * 16 + hex_value(text[i]);
+            i += 1;
+        }
+        if i < n && text[i] == 46 {
+            if i == start || used > 6 { return refused(); }
+            let v4 = dotted(&text, start);
+            if v4 > 4294967295 { return refused(); }
+            pieces[used] = (v4 / 65536) as u16;
+            pieces[used + 1] = (v4 % 65536) as u16;
+            return expanded(pieces, used + 2, compress);
+        }
+        if i < n {
+            if text[i] != 58 { return refused(); }
+            i += 1;
+            if i == n { return refused(); }
+        }
+        pieces[used] = value as u16;
+        used += 1;
+    }
+    expanded(pieces, used, compress)
+}
+
+/// The first of the longest runs of zeros: [start, end), empty if all are
+/// shorter than two.
+fn longest_run(pieces: [u16; 8]) -> [usize; 2] {
+    let mut best = [8usize, 8];
+    let mut length: usize = 1;
+    let mut start: usize = 0;
+    for k in 0usize..8 {
+        if pieces[k] != 0 { start = k + 1; }
+        else if k + 1 - start > length {
+            length = k + 1 - start;
+            best[0] = start;
+            best[1] = k + 1;
+        }
+    }
+    return best;
+}
+
+pub fn write(out: &mut Vec<u8>, pieces: [u16; 8]) uses alloc {
+    let run = longest_run(pieces);
+    for k in 0usize..8 {
+        if k == run[0] {
+            if k == 0 { byte(&mut out, 58); }
+            byte(&mut out, 58);
+        }
+        if k < run[0] || k >= run[1] {
+            hexadecimal(&mut out, pieces[k] as usize, 1, false);
+            if k < 7 { byte(&mut out, 58); }
+        }
+    }
+}

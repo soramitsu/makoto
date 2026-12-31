@@ -1,0 +1,70 @@
+// The mutators of url 2.5.9: PathSegmentsMut::pop_if_empty and extend,
+// query_pairs_mut().append_pair, set_query and set_path. The strict profile
+// refuses a segment with a tab or a line end, and a path that parse refuses.
+use encode::among;
+use encode::form;
+use profile::Url;
+use profile::refused;
+use std::bytes::equal;
+use text::add;
+use text::byte;
+
+pub const POP: u8 = 1;
+pub const PUSH: u8 = 2;
+pub const APPEND: u8 = 3;
+pub const QUERY: u8 = 4;
+pub const NO_QUERY: u8 = 5;
+pub const PATH: u8 = 6;
+
+fn write_path(u: Url, text: &[u8], op: u8, a: &[u8], out: &mut Vec<u8>) uses alloc {
+    if op == PATH {
+        add(&mut out, &a);
+        return;
+    }
+    let mut end = u.path_end;
+    let slash = text[end - 1] == 47;
+    if op == POP && slash && end - u.path_start > 1 { end -= 1; }
+    add(&mut out, &text[u.path_start..end]);
+    if op == PUSH {
+        if end - u.path_start > 1 { byte(&mut out, 47); }
+        encode::segment(&mut out, &a);
+    }
+}
+
+// Write the query with its `?`. Returns whether there is one.
+fn write_query(u: Url, text: &[u8], op: u8, a: &[u8], b: &[u8], out: &mut Vec<u8>) -> bool uses alloc {
+    if op == NO_QUERY { return false; }
+    if op == QUERY {
+        byte(&mut out, 63);
+        encode::query(&mut out, &a);
+        return true;
+    }
+    add(&mut out, &text[u.path_end..u.query_end]);
+    if op != APPEND { return u.has_query; }
+    if !u.has_query { byte(&mut out, 63); }
+    if u.query_end > u.path_end + 1 { byte(&mut out, 38); }
+    form(&mut out, &a);
+    byte(&mut out, 61);
+    form(&mut out, &b);
+    true
+}
+
+/// Append the changed URL to `out`, which must be empty.
+pub fn apply(u: Url, text: &[u8], op: u8, a: &[u8], b: &[u8], out: &mut Vec<u8>) -> Url uses alloc {
+    if op == PUSH && (among(9, &a) || among(10, &a) || among(13, &a)) { return refused(profile::SEGMENT); }
+    if op == PATH && !profile::path(&a) { return refused(profile::PATH); }
+    if op == PUSH && (equal(&a, b".") || equal(&a, b"..")) {
+        add(&mut out, &text);
+        return u;
+    }
+    let mut next = u;
+    add(&mut out, &text[0..u.path_start]);
+    write_path(u, &text, op, &a, &mut out);
+    next.path_end = out.len();
+    let query = write_query(u, &text, op, &a, &b, &mut out);
+    next.has_query = query;
+    next.query_end = out.len();
+    add(&mut out, &text[u.query_end..u.len]);
+    next.len = out.len();
+    return next;
+}
