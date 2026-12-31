@@ -276,6 +276,7 @@ lean_module() { # DIRECTORY NAME LOG
             tail -c 3000 "$work/tmp/$tool" >&2
             exit 1
         fi
+        [ -s "$1/$2.olean" ] || proof_die "missing object $2"
     done
     cp "$work/tmp/lean" "$3"
 }
@@ -783,8 +784,7 @@ feature_trials() {
     model_at "$fixed" "$(dispatch_pin fixed)"
     proof_call "$work/setup" flag_group interface "$work/arm/src/v8_base.sail" "$work/arm/src/reset.sail" \
         "$work/model.c" "$here/feature_vector.c"
-    proof_reader step_control
-    "$reader" split "$work/setup" "$work/inventory.json" "$work/features.c" || exit 1
+    dispatch_split "$work/setup" "$work/inventory.json" "$work/features.c"
     proof_call "$work/inputs.bin" flag_group samples "$work/inventory.json"
     if [ -n "$archive" ]; then
         dispatch_read "$work/previous.json" "$archive/report.json" 1048576 "$(dispatch_pin feature-trials)"
@@ -1027,8 +1027,9 @@ observe() {
         done
         condition_code=$((condition_code + 1))
     done
+    version=$(dispatch_compiler "$clang")
     jq -c --arg model "$(sha "$work/model.c")" --arg object "$(sha "$work/trial/model.o")" \
-        --arg compiler "$("$clang" --version | head -n 1)" \
+        --arg compiler "$version" \
         '{model: $model, object: $object, trusted_cached_object: true, runtime: .runtime, compiler: $compiler}' \
         "$here/top_probes/abi.json" >"$work/record.json"
 }

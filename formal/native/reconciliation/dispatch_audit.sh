@@ -536,6 +536,7 @@ warm() {
                 tail -c 3000 "$work/tmp/$tool" >&2
                 exit 1
             fi
+            [ -s "$work/lean/$name.olean" ] || proof_die "missing object $name"
         done
         cat "$work/tmp/lean" "$work/tmp/leanchecker" >"$work/tmp/log"
         jq -c --arg name "$name" --rawfile text "$work/tmp/log" '.[$name] = $text' "$work/logs.json" >"$work/tmp/next"
@@ -578,11 +579,12 @@ fault_run() { # DIRECTORY SOURCE HEADER DRIVER
     program=$(dispatch_sha "$folder/machine")
     object_digest=$(dispatch_sha "$program_object")
     if [ -n "$launch" ]; then
+        version=$(dispatch_compiler "$clang")
         jq -c --slurpfile out "$work/tmp/traces" 'with_entries(.key as $k | .value.stdout = $out[0][$k])' \
             "$work/cases.json" >"$work/tmp/rows"
         dispatch_pretty "$work/tmp/rows" "$folder/traces.json"
         jq -c --arg model "$(dispatch_sha "$folder/armv9.c")" --arg object "$object_digest" \
-            --arg program "$program" --arg compiler "$("$clang" --version | head -n 1)" \
+            --arg program "$program" --arg compiler "$version" \
             '{model: $model, inputs: .runtime, compiler: $compiler, object: $object, program: $program}' \
             "$here/top_probes/abi.json" >"$work/tmp/rows"
         dispatch_pretty "$work/tmp/rows" "$folder/build.json"

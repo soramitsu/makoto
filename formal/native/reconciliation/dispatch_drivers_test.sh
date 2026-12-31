@@ -377,6 +377,54 @@ code=0
 [ "$(wc -c <"$work/tmp/refusal")" -lt 200 ]
 dispatch_done
 END
+# A program that ends with status 0 and prints nothing has not answered. An
+# argument hides the status, so there the end of the run refuses it.
+mkdir -p silent
+for name in proof_archive step_control clang; do
+    printf '#!/bin/sh\nexit 0\n' >"silent/$name"
+    chmod +x "silent/$name"
+done
+silenced() { # TEXT
+    { cat prelude stands; echo "PROOF_READERS='$test_work/silent'"; cat; } >case.sh
+    expect 1 "$1" "$shell" case.sh
+}
+silenced 'missing digest' <<'END'
+printf '%s' "$(dispatch_sha "$work/input")" >"$work/argument"
+dispatch_done
+END
+silenced 'missing digest' <<'END'
+printf '%s' "$(dispatch_pin fixed)" >"$work/argument"
+dispatch_done
+END
+silenced '' <<'END'
+value=$(dispatch_sha "$work/input")
+dispatch_done
+END
+silenced 'proof_archive count gave no answer' <<'END'
+value=$(dispatch_count "$work/input")
+dispatch_done
+END
+silenced 'no answer from step_control split' <<'END'
+dispatch_split "$work/input" "$work/a" "$work/b"
+dispatch_done
+END
+silenced 'invalid Core inputs' <<'END'
+proof_call "$work/reply" step_control pretty "$work/input"
+dispatch_done
+END
+silenced 'no compiler version' <<'END'
+value=$(dispatch_compiler "$PROOF_READERS/clang")
+dispatch_done
+END
+silenced 'cannot link the reset machine' <<'END'
+: >"$work/sail.c"
+dispatch_machine "$work" machine machine "$work/input" "$PROOF_READERS/clang" "$work"
+dispatch_done
+END
+silenced 'an earlier step failed' <<'END'
+: >"$work/broken"
+dispatch_done
+END
 # A program that takes too long ends at its limit with a status above 128.
 controlled 0 '' <<'END'
 clang=cc
@@ -404,6 +452,6 @@ status=0
 [ "$status" != 0 ] || fail 'accepted an unset variable'
 total=$((total + 1))
 done
-[ "$total" = 200 ] || fail "ran $total cases"
+[ "$total" = 218 ] || fail "ran $total cases"
 echo "$total driver cases"
 test_finished=yes

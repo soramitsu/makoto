@@ -14,13 +14,33 @@ dispatch_start() {
 }
 dispatch_done() { dispatch_sound; finished=yes; }
 
-# dispatch_sha FILE prints a digest. It usually runs inside an argument,
-# where the shell ignores its status. A failure therefore leaves a mark that
-# dispatch_sound refuses before a driver publishes its files or succeeds.
-dispatch_sha() { proof_archive digest "$1" || { : >"$work/unread"; exit 1; }; }
-dispatch_sound() { [ ! -e "$work/unread" ] || proof_die 'missing digest'; }
+# dispatch_sha FILE prints a digest and dispatch_pin KEY a recorded one.
+# They usually run inside an argument, where the shell ignores their status.
+# A failure or a silent reader therefore leaves a mark that dispatch_sound
+# refuses before a driver publishes its files or succeeds.
+dispatch_sha() { dispatch_hex digest "$1"; }
+dispatch_pin() { dispatch_hex text "$here/dispatch_pins.json" "/$1"; }
+dispatch_hex() {
+    dispatch_sum=$(proof_archive "$@") || dispatch_sum=
+    case $dispatch_sum in *[!0-9a-f]*) dispatch_sum= ;; esac
+    if [ "${#dispatch_sum}" != 64 ]; then
+        : >"$work/unread"
+        exit 1
+    fi
+    printf '%s\n' "$dispatch_sum"
+}
+dispatch_sound() {
+    [ ! -e "$work/unread" ] || proof_die 'missing digest'
+    # The mark of proof_fail.
+    [ ! -e "$work/broken" ] || proof_die 'an earlier step failed'
+}
 
-dispatch_pin() { proof_value "$here/dispatch_pins.json" "/$1"; }
+# dispatch_count FILE prints the number of entries. Assign it to a variable.
+dispatch_count() {
+    dispatch_number=$(proof_archive count "$1") || exit 1
+    case $dispatch_number in '' | *[!0-9]*) proof_die "no count of ${1##*/}" ;; esac
+    echo "$dispatch_number"
+}
 
 # dispatch_read OUTPUT FILE LIMIT [SHA256] copies one regular file.
 dispatch_read() {
@@ -118,6 +138,7 @@ dispatch_split() {
     while [ "$#" -gt 1 ]; do
         proof_reader step_control
         "$reader" split "$dispatch_rest" "$1" "$work/tmp/rest.$#" || exit 1
+        [ -f "$work/tmp/rest.$#" ] || proof_die 'no answer from step_control split'
         [ "$dispatch_rest" = "$work/tmp/rest.$(($# + 1))" ] && rm "$dispatch_rest"
         dispatch_rest=$work/tmp/rest.$#
         shift
@@ -213,6 +234,7 @@ dispatch_library() {
     proof_reader sail_library
     SAIL_LIBRARY=$reader sh "$here/sail_library/stage.sh" "$1/inputs/releases/sail-0.19.tbz" "$2" \
         >"$work/library.json" || exit 1
+    [ -s "$work/library.json" ] || proof_die 'no answer from sail_library'
 }
 
 # dispatch_verified SOURCES LOGS prints the number of audited results.
@@ -329,9 +351,18 @@ dispatch_machine() {
         cd "$dispatch_dir" || exit 1
         "$dispatch_clang" "$@" -O0 -DHAVE_SETCONFIG -I "$dispatch_gmp/include" "$dispatch_source_name.c" elf.c rts.c \
             sail.c sail_failure.c sail_config.c cJSON.c "$dispatch_object" -L "$dispatch_gmp/lib" -lgmp -lz \
-            -o "$dispatch_program"
+            -o "$dispatch_program" && [ -s "$dispatch_program" ]
     ) || proof_die 'cannot link the reset machine'
     [ -x "$work/enter" ] || step_timer
+    [ -x "$work/enter" ] || proof_die 'cannot build the launcher'
+}
+
+# dispatch_compiler CLANG prints the first line of its version. Assign it to
+# a variable.
+dispatch_compiler() {
+    "$1" --version >"$work/tmp/version" || exit 1
+    [ -s "$work/tmp/version" ] || proof_die 'no compiler version'
+    head -n 1 "$work/tmp/version"
 }
 
 # dispatch_added LOGS PRIOR MODULES OUTPUT REASON writes the logs of the new

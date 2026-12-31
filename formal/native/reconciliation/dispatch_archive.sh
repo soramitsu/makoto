@@ -167,15 +167,17 @@ gate_sail() {
 # Each edit must be refused or change the statement tree.
 gate_controls() {
     proof_json "$plan" /controls >"$data/edits"
-    total=$(proof_archive count "$data/edits")
+    total=$(dispatch_count "$data/edits")
     i=0
     : >"$data/verdicts"
     while [ "$i" -lt "$total" ]; do
         changed=$data/edit$i
         mkdir "$changed"
         title=$(step_control edit "$plan" "$i" "$data/gate" "$changed")
+        name=$(proof_value "$data/edits" "/$i/1")
+        [ -n "$title" ] && [ -n "$name" ] || proof_die "missing edit $i"
         for file in "$data/gate"/*; do [ -e "$changed/${file##*/}" ] || cp "$file" "$changed/"; done
-        case $(proof_value "$data/edits" "/$i/1") in
+        case $name in
             instrs32.sail) trial=gate_sail ;;
             __DecodeT16) trial=gate_dispatch ;;
             __DefaultCond|__SetThisInstrDetails) trial=gate_setup ;;
@@ -267,12 +269,13 @@ classify() { # sail|c SIZE BODY OUTPUT
 class_controls() {
     proof_call "$data/class-edits" exception_classes edits "$fresh/c/zAArch32_ExceptionClass.c" \
         "$fresh/c/zAArch64_ExceptionClass.c"
-    total=$(proof_archive count "$data/class-edits")
+    total=$(dispatch_count "$data/class-edits")
     i=0
     : >"$data/verdicts"
     while [ "$i" -lt "$total" ]; do
         title=$(proof_value "$data/class-edits" "/$i/0")
         name=$(proof_value "$data/class-edits" "/$i/1")
+        [ -n "$title" ] && [ -n "$name" ] || proof_die "missing edit $i"
         dispatch_call "$data/changed.c" proof_archive text "$data/class-edits" "/$i/2"
         size=${name#zAArch}
         size=${size%%_*}
@@ -396,8 +399,7 @@ certify() {
     dispatch_read "$work/prior" "$old/toolchain/inputs.json" 1048576 "$compiler_source"
     dispatch_read "$work/reads" "$arm/compiler/reads/report.json" 1048576 "$compiler_reads"
     recorded=$(jq -er '.arm.commands[1]' "$work/prior") || proof_die 'invalid Sail input or destination'
-    proof_reader arm_sources
-    "$reader" recipe "$2" "$recorded" >"$work/tmp/recipe" || proof_die 'invalid Sail input or destination'
+    (proof_call "$work/tmp/recipe" arm_sources recipe "$2" "$recorded") || proof_die 'invalid Sail input or destination'
     jq -acRs '[splits("\\s+") | select(. != "")]' "$work/tmp/recipe" >"$work/flags"
     proof_call "$work/tmp/identity" compiler_inputs verify "$2" "$work/prior" "$work/reads" "$work/flags" "$1"
     cat "$work/tmp/identity"
@@ -553,16 +555,19 @@ loans() {
 
 # The complete packet, in the order of its dependencies.
 full() {
-    proof_reader sail_archive
-    "$reader" files "$packet" "$here/../../.." || proof_die 'invalid Sail input or destination'
+    (proof_call "$work/tmp/reply" sail_archive files "$packet" "$here/../../..") ||
+        proof_die 'invalid Sail input or destination'
+    cat "$work/tmp/reply"
     arm=$packet/arm64
     old=$(packet_unpack "$packet/base.zip" "$(pinned sail)" "$work/old")
     earlier=$(packet_unpack "$old/base.zip" "$(pinned s1)" "$work/earlier")
-    "$reader" generation "$old/toolchain" >/dev/null || proof_die 'invalid Sail input or destination'
+    (proof_call "$work/tmp/reply" sail_archive generation "$old/toolchain") ||
+        proof_die 'invalid Sail input or destination'
     wrappers
     resets
     condition "$old" "$arm/thumb/condition"
-    sh "$here/security_replay.sh" --bundle "$arm/security/arm-security" >/dev/null || exit 1
+    sh "$here/security_replay.sh" --bundle "$arm/security/arm-security" >"$work/tmp/reply" || exit 1
+    [ -s "$work/tmp/reply" ] || proof_die 'the security replay printed nothing'
     packet_tool "$here/runtime_reads.sh" --packet "$old" --archive "$arm/compiler/reads"
     packet_tool "$here/dispatch_audit.sh" "$old" --archive "$arm/dispatch"
     dispatch_read "$work/tmp/retail" "$arm/retail/report.json" 1048576 "$(pinned retail)"
