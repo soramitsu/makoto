@@ -79,7 +79,7 @@ The original [service writer comparison](../../docs/native-proof-tasks.md#servic
 used the pinned Kasumi and Niue Payments sources on Apple ARM64.
 Parsing agreed on all 1,259 documents. The generic Rust writers
 accepted some inputs rejected by Makoto's duplicate-key and numeric
-checks. The self-hosted `python3.12 -IB scripts/check-services-json.py --require-parity`
+checks. The self-hosted `sh scripts/check-services-json.sh --require-parity`
 reproduces the 266 differences on 146 distinct documents and exits with status 1.
 
 With `kamotsu build`, both guests replayed all 1,849 obligations for the Tokio

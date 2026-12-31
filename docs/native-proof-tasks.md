@@ -24666,14 +24666,14 @@ oracles and a checked build.
 
 The original comparison used the Kasumi literal writer at `ec0e5db0` with
 its vendored serde_json 1.0.151 and the receipt and audit functions from
-Niue Payments at `d3111b81`. The [self-hosted comparison](../scripts/check-services-json.py)
+Niue Payments at `d3111b81`. The [self-hosted comparison](../scripts/check-services-json.sh)
 now checks the library against an [independent Makoto model](../scripts/services-json/reference.mkt).
 Use a C11 compiler and a [bootstrapped seed](../toolchain/README.md#start-without-rust).
 
 ```sh
 work=$(mktemp -d)
-python3.12 -IB scripts/services-json/test_reference.py
-python3.12 -IB scripts/check-services-json.py --report "$work/writers.json"
+sh scripts/services-json/test.sh
+sh scripts/check-services-json.sh --report "$work/writers.json"
 ```
 
 The direct comparisons on Apple ARM64 use the same 1,259 documents
@@ -24708,7 +24708,7 @@ The self-hosted comparisons exercise serialization only.
 Neither signature verification nor business validation is covered here.
 
 ```sh
-python3.12 -IB scripts/check-services-json-receipt.py \
+sh scripts/check-services-json-receipt.sh \
   --niue-payments ../niue-payments --report "$work/typed.json"
 ```
 

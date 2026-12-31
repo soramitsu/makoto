@@ -1,0 +1,122 @@
+// The text of replies and reports.
+use std::bytes::append;
+use std::decimal::canonical_u64;
+
+#[derive(Copy)]
+pub struct Span { pub start: usize, pub end: usize }
+#[derive(Copy)]
+pub struct Fault { pub kind: u64, pub offset: u64 }
+
+pub fn put(out: &mut Vec<u8>, words: &[u8]) uses alloc {
+    let done = append(&mut out, &words);
+    assert done;
+}
+
+// std::bytes::equal checks its loop invariant at every step, which is too slow
+// for the longest documents.
+pub fn is(a: &[u8], b: &[u8]) -> bool { a.len() == b.len() && std::byte_index::compare(&a, &b) == 0 }
+
+pub fn number(out: &mut Vec<u8>, value: u64) uses alloc {
+    let done = std::bytes::append_decimal(&mut out, value);
+    assert done;
+}
+
+// A JSON string without bytes outside ASCII.
+pub fn quote(out: &mut Vec<u8>, words: &[u8]) uses alloc {
+    let token = match std::json_string::encode_ascii(&words) { Some(found) => found, None => { assert false; return; }, };
+    put(&mut out, &token);
+}
+
+pub fn digest(out: &mut Vec<u8>, data: &[u8]) uses alloc {
+    let digits = std::sha256::hex(&data);
+    put(&mut out, b"\"");
+    put(&mut out, &digits);
+    put(&mut out, b"\"");
+}
+
+pub fn span(out: &mut Vec<Span>, start: usize, end: usize) uses alloc {
+    let ready = vec_try_reserve(&mut out, 1);
+    assert ready;
+    vec_push(&mut out, Span { start: start, end: end });
+}
+
+// The lines of a stream. False if the last one has no end.
+pub fn lines(text: &[u8], out: &mut Vec<Span>) -> bool uses alloc {
+    let mut start = 0usize;
+    for i in 0usize..text.len() {
+        if text[i] == 10 {
+            span(&mut out, start, i);
+            start = i + 1;
+        }
+    }
+    start == text.len()
+}
+
+// The documents of a stream, each after its big-endian u32 length.
+pub fn frames(text: &[u8], out: &mut Vec<Span>) -> bool uses alloc {
+    let mut at = 0usize;
+    while at < text.len() {
+        if text.len() - at < 4 { return false; }
+        let mut size = 0usize;
+        for i in 0usize..4 { size = size * 256 + (text[at + i] as usize); }
+        at += 4;
+        if size > text.len() - at { return false; }
+        span(&mut out, at, at + size);
+        at += size;
+    }
+    true
+}
+
+pub fn length(out: &mut Vec<u8>, size: usize) uses alloc {
+    assert size <= 4294967295;
+    let bytes = [((size >> 24) & 255) as u8, ((size >> 16) & 255) as u8, ((size >> 8) & 255) as u8, (size & 255) as u8];
+    put(&mut out, &bytes);
+}
+
+// Lowercase pairs of digits, at least one.
+pub fn is_hex(word: &[u8]) -> bool { word.len() % 2 == 0 && std::hex::is_lowercase(&word) }
+
+// err KIND OFFSET. Neither number has a sign or a leading zero.
+pub fn fault(row: &[u8]) -> Option<Fault> {
+    if !std::bytes::starts_with(&row, b"err ") { return None; }
+    let gap = std::bytes::find(&row, b" ", 4);
+    if gap >= row.len() { return None; }
+    let kind = canonical_u64(&row[4..gap])?;
+    let offset = canonical_u64(&row[gap + 1..row.len()])?;
+    if kind == 0 { return None; }
+    Some(Fault { kind: kind, offset: offset })
+}
+
+#[test]
+fn numbers_in_refusals() uses alloc {
+    match fault(b"err 15 0") {
+        Some(f) => { assert f.kind == 15 && f.offset == 0; },
+        None => { assert false; },
+    }
+    let rows = b"err 0 1\nerr 03 1\nerr 3 01\nerr 3 -1\nerr 3\nerr 3 \nerr  3 1\nerr 3 1 \nerr 3 1 2\nerr +3 1\nerror 3 1\nerr 3 99999999999999999999\n\n";
+    let mut found: Vec<Span> = vec_new();
+    assert lines(&rows, &mut found);
+    assert found.len() == 13;
+    for i in 0usize..found.len() {
+        match fault(&rows[found[i].start..found[i].end]) {
+            Some(f) => { assert false; },
+            None => {},
+        }
+    }
+}
+
+#[test]
+fn cut_streams() uses alloc {
+    let mut found: Vec<Span> = vec_new();
+    assert !lines(b"ok\nerr", &mut found);
+    assert found.len() == 1;
+    let stream = b"\0\0\0\x02ab\0\0\0\0\0\0\0\x01c";
+    for size in 0usize..stream.len() + 1 {
+        let mut part: Vec<Span> = vec_new();
+        assert frames(&stream[0..size], &mut part) == (size == 0 || size == 6 || size == 10 || size == 15);
+    }
+    assert is_hex(b"0a");
+    assert !is_hex(b"");
+    assert !is_hex(b"0");
+    assert !is_hex(b"0A");
+}

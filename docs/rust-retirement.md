@@ -19,6 +19,7 @@ independent reference before deleting the implementation that supplied it.
 | 23 host study drivers, `blocks.rs` through `transfer.rs`, with 21 Python launchers and `test_transfer.py` | [Comparison programs](../libraries/studies/host-callers/diagnostics/README.md#comparison-programs) with [pinned call counts](../libraries/studies/host-callers/diagnostics/comparisons.tsv) | Every function matched the same number of calls as before, with contracts checked. Generated cases match the Python output byte for byte. Damaged cases and changed answers were refused. |
 | BLS study `generate.py` | [Archived vectors](../libraries/studies/host-callers/fields/blst/fixtures.json) with their [sources](../libraries/studies/host-callers/fields/blst/README.md#reference-fixtures) | The vectors are unchanged. `check.py` verifies their SHA-256 before use. |
 | Host study `blake3.rs`, `lookup.rs`, `schema.rs`, `trial.rs` and `models.rs`, configuration `diagnostics.rs` and 22 Python runners and references | [Proof tools](../libraries/studies/proofs.mkt) with [controls.sh](../libraries/studies/controls.sh) and its [tables](../libraries/studies/host-callers/diagnostics/controls), [Core tools](../libraries/studies/core.sh), [keyed.sh](../libraries/studies/host-callers/diagnostics/keyed.sh) and [equations.sh](../libraries/studies/host-callers/contracts/equations.sh) | The interpreter gives the archived counts of the Rust one: 43,529,383 steps and 8,013,433 checks for the configuration program. The keyed vectors have the three pinned digests of the Rust fixtures. Every source edit reopens its recorded goals. The row for `write_int_word` was updated, because the pinned library has a newer version of that function. The proof measurements still call the Kamotsu prover. |
+| Service JSON launchers `check-services-json.py`, `check-services-json-receipt.py` and their two test files | [Generic](../scripts/check-services-json.sh) and [typed](../scripts/check-services-json-receipt.sh) scripts with a [comparison program](../scripts/services-json/compare.mkt) and a [test](../scripts/services-json/test.sh) | Same documents, pinned digests, output and report bytes as the Python version. 3,000 damaged reply streams gave the same verdict and message. The typed comparison ran on made-up receipts only, because the historical one is not on this Mac. |
 | Benchmark `wide_division.rs` | [Makoto driver](../crates/makoto-cgen/benchmarks/wide_division.mkt) and [launcher](../crates/makoto-cgen/benchmarks/wide_division.py) | 28,672 operand pairs, both result sums, 378 timed samples, 5,652,480 signed and unsigned sanitizer cases |
 | Windows `byte_order.rs` | [Makoto control](../formal/native/windows/byte_order.mkt) and [instruction shim](../formal/native/windows/byte_order.c) | 196,608 cases per architecture, high-bit clearing and refusal of the unbound identity function |
 | Service JSON `reference.rs` | [Generic reference](../scripts/services-json/reference.mkt) and [client](../scripts/services-json/client.mkt) | 1,259 documents, 806 parser acceptances and 453 refusals, all 266 historical writer differences preserved |
@@ -249,12 +250,9 @@ python3 -B "$bench" --check
 work=$(mktemp -d)
 python3 -B "$bench" > "$work/division.json"
 python3 -B "$bench" --report "$work/division.json" --seed target/toolchain/makoto-seed
-mkdir "$work/services"
-sh scripts/services-json/build.sh "$PWD/target/toolchain/makoto-seed" "$work/services" tests
-"$py" -IB scripts/services-json/test_reference.py
-"$py" -IB scripts/services-json/test_receipt.py
-"$py" -IB scripts/check-services-json.py
-"$py" -IB scripts/check-services-json-receipt.py --niue-payments ../niue-payments
+sh scripts/services-json/test.sh
+sh scripts/check-services-json.sh
+sh scripts/check-services-json-receipt.sh --niue-payments ../niue-payments
 sh libraries/conformance/codecs/compare.sh
 sh libraries/conformance/hashes/compare.sh
 ```
