@@ -24,6 +24,8 @@ inverts the bit.
 A wrong body counts as detected only if a result shows it: a difference from
 the record, an error status of the program or a refused link. A signal, the
 time limit, a failed copy and a missing tool stop the driver.
+A reader that ends with status 0 and prints nothing also stops the
+driver, as in [answer_host.sh](answer_host.sh).
 [The test](runtime_controls_test.sh) covers these cases.
 
 Every comparison covers the complete raw output. `memory`, `storage`,

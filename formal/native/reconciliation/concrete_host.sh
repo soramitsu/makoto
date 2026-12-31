@@ -26,6 +26,8 @@
 
 # shellcheck source=integrated_host.sh
 . "$here/integrated_host.sh"
+# shellcheck source=answer_host.sh
+. "$here/answer_host.sh"
 stage=$work/stage
 
 concrete_programs=95f2528c87763a910a3fb76a1e8454ae492035e16355665ef9de5b74bc87ddfc
@@ -179,14 +181,14 @@ concrete_link() {
 
 # concrete_observer OUT: the RAM recorder for the pinned rts.c.
 concrete_observer() {
-    [ "$(sha "$stage/lib/rts.c")" = "$(proof_value "$(joint_profile policy)" /runtime/rts.c)" ] ||
+    same "$(sha "$stage/lib/rts.c")" "$(proof_value "$(joint_profile policy)" /runtime/rts.c)" ||
         proof_die 'RAM source'
     proof_call "$1" ram_trials instrument "$stage/lib/rts.c" "$here/ram_trials/Observer.c.in"
 }
 
 # Link the unmodified policy object and driver. Only rts.c changes.
 concrete_ram() {
-    [ "$(sha "$stage/armv9.c")" = "$(joint_pin policy model)" ] && joint_library "$stage/lib" "$stage" ||
+    same "$(sha "$stage/armv9.c")" "$(joint_pin policy model)" && joint_library "$stage/lib" "$stage" ||
         proof_die 'wrong RAM model'
     [ "$(LC_ALL=C awk -v a='out("%d %lld ",target,input[2]);' -v b='        if(fflush(stream)) return 13;' '
         last && index($0,b)==1 { n++ }
@@ -212,7 +214,7 @@ concrete_stage() {
     mkdir "$4/arm-v9.4-a"
     proof_call "$4/arm.json" arm_sources stage new "$1/inputs/new/arm-v9.4-a" "$4/arm-v9.4-a"
     proof_reader sail_library
-    SAIL_LIBRARY=$reader sh "$here/sail_library/stage.sh" "$1/inputs/releases/sail-0.19.tbz" "$4/lib" >/dev/null ||
+    SAIL_LIBRARY=$reader sh "$here/sail_library/stage.sh" "$1/inputs/releases/sail-0.19.tbz" "$4/lib" >/dev/null && [ -d "$4/lib" ] ||
         proof_die 'different bytes for sail-0.19.tbz or staging failure'
     solver=$(realpath "$3") && [ -f "$solver" ] || proof_die 'missing Z3'
     ln -s "$solver" "$4/z3"
@@ -239,8 +241,8 @@ concrete_compare() {
         parent_folder=$(dirname "$parent_folder")
     done
     [ -z "$2" ] || take "$2" "$root/z3_problems" 8388608 "$concrete_memo"
-    concrete_sail "$1" "$switch" ocamlfind ocamlopt -package libsail -shared -o compare.cmxs "$3" ||
-        proof_die 'Sail target compilation failed'
+    concrete_sail "$1" "$switch" ocamlfind ocamlopt -package libsail -shared -o compare.cmxs "$3" &&
+        [ -s "$root/compare.cmxs" ] || proof_die 'Sail target compilation failed'
     recipe=$(proof_value "$1/arm.json" /commands/1)
     proof_call "$work/tmp/recipe" arm_sources recipe fixed "$recipe"
     # Keep the sources between the options and the output of the recipe.

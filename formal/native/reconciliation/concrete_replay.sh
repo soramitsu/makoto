@@ -18,7 +18,7 @@ done
 . "$here/concrete_host.sh"
 data=$work/data
 if [ -n "${CONCRETE_EVENTS:-}" ]; then ln -s "$(realpath "$CONCRETE_EVENTS")" "$work/readers/concrete_events"; fi
-events() { proof_reader concrete_events; "$reader" "$@"; }
+events() { answer concrete_events "$@"; }
 if ! events options "$@" >"$work/options.json"; then usage >&2; exit 2; fi
 option() { jq -r --arg k "$1" '.[$k]//empty' "$work/options.json"; }
 opt_out=$(option out)

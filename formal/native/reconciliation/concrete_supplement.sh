@@ -17,7 +17,7 @@ done
 . "$here/concrete_host.sh"
 data=$work/data
 if [ -n "${CONCRETE_RUNS:-}" ]; then ln -s "$(realpath "$CONCRETE_RUNS")" "$work/readers/concrete_runs"; fi
-runs() { proof_reader concrete_runs; "$reader" "$@"; }
+runs() { answer concrete_runs "$@"; }
 if ! runs options "$@" >"$work/options.json"; then usage >&2; exit 2; fi
 runs prepare "$work" "$work/options.json" >/dev/null
 option() { jq -r --arg k "$1" '.[$k]//empty' "$work/options.json"; }

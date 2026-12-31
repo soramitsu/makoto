@@ -22,6 +22,8 @@
 
 # shellcheck source=integrated_host.sh
 . "$here/integrated_host.sh"
+# shellcheck source=answer_host.sh
+. "$here/answer_host.sh"
 stage=$work/stage
 repaired=$work/repaired.c
 runtime_plans=$here/runtime_sources
@@ -41,7 +43,10 @@ runtime_model() {
 # The one edit of the candidate. It applies only to the original function.
 runtime_repaired() {
     proof_reader runtime_sources
-    if "$reader" apply "$runtime_plans/repair.json" repair "$1" >"$2" 2>"$work/tmp/reason"; then return 0; fi
+    if "$reader" apply "$runtime_plans/repair.json" repair "$1" >"$2" 2>"$work/tmp/reason"; then
+        [ -s "$2" ] || proof_die 'invalid Core inputs'
+        return 0
+    fi
     case $(cat "$work/tmp/reason") in
         'expected 1 of '*) proof_die 'single bit primitive changed' ;;
         *) proof_die "$(cat "$work/tmp/reason")" ;;
@@ -99,6 +104,7 @@ runtime_unpack() {
         rm -rf "$work/packages/tree"
     fi
     "$reader" "$1" "$2" "$3" || exit 1
+    [ -f "$3" ] || proof_die "no member of ${1##*/}"
 }
 
 # The reports hold files that Python packed on macOS: level 9, no name, no
@@ -124,6 +130,5 @@ runtime_lean() {
 # missing compiler says nothing about the edited theorem.
 runtime_rejected() {
     [ "$code" -le 1 ] || proof_die "Lean stopped with status $code on control $2 $(head -c 300 "$3/$4.log")"
-    proof_reader runtime_sources
-    "$reader" rejected "$1" "$2" "$3/$4.lean" "$4" "$3/$4.log" "$code" || exit 1
+    answer runtime_sources rejected "$1" "$2" "$3/$4.lean" "$4" "$3/$4.log" "$code" || exit 1
 }

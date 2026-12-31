@@ -80,7 +80,7 @@ recorded() {
 expanded() {
     proof_call "$work/expanded" closure_trials expand "$work/pair.json" "$work/modes.json" "$work/keys.json" \
         "$data/seeds.txt" "$data/bank.txt"
-    [ "$(proof_value "$work/expanded" /0)" = "$(cat "$work/native")" ] || proof_die "$1"
+    same "$(proof_value "$work/expanded" /0)" "$(cat "$work/native")" || proof_die "$1"
     json "$work/ordered.json" "\$1/1" "$work/expanded"
 }
 
@@ -128,11 +128,13 @@ execute() {
     cp "$work/schedule.json" "$data/programs.json"
     observer "$work/observer.c"
     keys=$(proof_archive count "$work/keys.json")
+    programs=$(proof_archive count "$work/schedule.json")
+    initial=$(proof_archive count "$work/image.json")
     jq -acS 'group_by(.)|map({key:.[0],value:length})|from_entries' "$work/ordered.json" >"$work/outcomes.json"
     json "$work/report" "{\"model\":\$1/model,\"object\":\$1/object,\"driver\":#2,\"target\":#3,\"observed\":#4,
         \"entries\":#5,\"inputs\":#6,\"native\":\$7/0,\"changes\":\$7/2,\"controls\":\$8,\"outcomes\":\$9,
-        \"ram\":\$10,\"interpreter\":\$11,\"programs\":$(proof_archive count "$work/schedule.json"),
-        \"registers\":$keys,\"initial_bytes\":$(proof_archive count "$work/image.json"),
+        \"ram\":\$10,\"interpreter\":\$11,\"programs\":$programs,
+        \"registers\":$keys,\"initial_bytes\":$initial,
         \"comparisons\":$((ordered*keys))}" "$(joint_profile policy)" "$work/driver.c" "$work/plugin.ml" \
         "$work/observer.c" "$work/controls" "$work/inputs" "$work/expanded" "$work/reasons.json" \
         "$work/outcomes.json" "$work/ram.json" "$work/totals"
@@ -170,7 +172,8 @@ decoded() {
     proof_call "$work/totals" atomic_trials verdicts "$data/verdicts.txt"
     rm "$data/seeds.txt"
     cp "$work/image.txt" "$data/"
-    comparisons=$(($(jq '.[0]|length' "$work/requests.json")*$(proof_archive count "$work/keys.json")))
+    keys=$(proof_archive count "$work/keys.json")
+    comparisons=$(($(jq '.[0]|length' "$work/requests.json")*keys))
     json "$work/report" "{\"model\":\$1/model,\"object\":\$1/object,\"driver\":#2,\"target\":#3,
         \"execution\":\"$execution\",\"seeds\":#4,\"inputs\":#5,\"native\":\$6/0,\"changes\":\$6/2,
         \"patterns\":\$7/0,\"counts\":\$7/1,\"ram\":\$8,\"comparisons\":$comparisons,\"interpreter\":\$9}" \
@@ -228,7 +231,8 @@ storage() {
     proof_call "$work/tmp/loops" storage_trials inspect "$stage/lib/rts.c" "$here/storage_trials/Layout.c.in"
     set --
     for name in $edits; do
-        sha "$work/edits/$name" | jq -R . >"$work/tmp/edit.$name"
+        pin=$(sha "$work/edits/$name")
+        printf '"%s"\n' "$pin" >"$work/tmp/edit.$name"
         set -- "$@" "$name" "$work/tmp/edit.$name"
     done
     proof_archive object "$@" >"$work/tmp/mutations"
@@ -263,8 +267,9 @@ bindings() {
     json "$data/operations.json" "\$1" "$work/tmp/operations"
     order=$(jq -r '.modules[]' "$plan")
     for name in $order ClosureAtomic; do cp "$here/$name.lean" "$work/sources/"; done
+    cases=$(proof_archive count "$data/operations.json" /c)
     json "$work/info" "{\"model\":\$1/model,\"sail\":#2,\"generated\":#3,
-        \"cases\":$(proof_archive count "$data/operations.json" /c),\"sourceMutations\":4}" \
+        \"cases\":$cases,\"sourceMutations\":4}" \
         "$(joint_profile policy)" "$work/atomic.sail" "$work/atomic.c"
     pin=$(proof_value "$plan" /report)
     concrete_seal "$pin" "$work/info" "$plan" controls "$work/sources"

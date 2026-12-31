@@ -42,7 +42,8 @@ mkdir "$links" "$walked"
 : >"$work/drift"
 pinned() {
     got=$(sha "$2")
-    [ "$got" = "$(proof_value "$plan" "/pins/$1")" ] ||
+    want=$(proof_value "$plan" "/pins/$1")
+    [ "$got" = "$want" ] ||
         jq -n --arg name "$1" --arg got "$got" '{($name):$got}' >>"$work/drift"
 }
 
@@ -88,10 +89,11 @@ model() {
 choices() {
     sh "$here/integrated_proof.sh" --run-memory --packet "$evidence/qualification-sail-20261221" \
         --arm "$evidence/qualification-dispatch-20261221/arm64" --choices "$evidence/qualification-integrated-20261222" \
-        --archive "$semantics/choices" >/dev/null || exit 1
+        --archive "$semantics/choices" >"$work/tmp/checked" || exit 1
+    [ -s "$work/tmp/checked" ] || proof_die 'no answer about the policy choices'
     proof_call "$work/tmp/choice" overlap_choices edit "$stage/rules.json" "$stage/armv9.c"
     proof_split "$work/tmp/choice" "$work/tmp/edit" "$work/variant.c"
-    [ "$(sha "$work/variant.c")" = "$(proof_value "$here/memory_receipt/profile.json" /variant)" ] ||
+    same "$(sha "$work/variant.c")" "$(proof_value "$here/memory_receipt/profile.json" /variant)" ||
         proof_die 'policy edit drift'
     take "$semantics/choices/trial.c" "$work/harness" 1048576
     take "$semantics/choices/observations.json" "$work/observations" 1048576
@@ -108,7 +110,7 @@ builds() {
     cmp -s "$links/one/trial" "$links/two/trial" || proof_die 'candidate link is not reproducible'
     sha "$links/one/trial" >"$work/executable"
     runtime_link "$links/before" "$here/joint_build/main.c" "$original" >/dev/null || exit 1
-    [ "$(sha "$links/before/trial")" = "$(joint_pin policy executable)" ] || proof_die 'original link control'
+    same "$(sha "$links/before/trial")" "$(joint_pin policy executable)" || proof_die 'original link control'
     for name in one before; do
         "$links/$name/trial" --help </dev/null >"$work/tmp/help" 2>&1 || proof_die 'emulator interface'
         [ "$(sha "$work/tmp/help")" = 88431e70b862a9aaffd1c31726f77d98427abca07b5a87a5df403d7dee7413c0 ] ||
@@ -324,7 +326,7 @@ cp "$work/sail.c.ll" "$walked/sail.c.ll"
 
 echo 'control flow and pointer walks'
 proof_call "$work/walk" semantics_extract flow extracted "$walked" "$work/flow.bin"
-[ "$(sha "$work/flow.bin")" = "$(proof_value "$listed" /flow)" ] || proof_die 'different control flow table'
+same "$(sha "$work/flow.bin")" "$(proof_value "$listed" /flow)" || proof_die 'different control flow table'
 pin=$(proof_value "$listed" /reports/ir)
 take "$semantics/ir/report.json" "$work/recorded" 1048576 "$pin"
 jq -cS .runtime "$work/recorded" >"$work/tmp/want"
@@ -376,8 +378,9 @@ runtime_text "$work/probed" counted "$plan" 16000 "$work/probe.txt"
 for name in rows.txt probe.txt; do cp "$work/$name" "$data/"; done
 for name in sail.c.ll tags.ll; do runtime_pack "$work/$name" "$data/$name.gz"; done
 for name in runtime_repair_helpers.c runtime_repair_probe.c; do take "$here/$name" "$data/$name" 1048576; done
+candidate=$(sha "$repaired")
 jq -nacS --slurpfile policy "$(joint_profile policy)" --slurpfile plan "$plan" --slurpfile native "$data/native.json" \
-    --slurpfile listed "$listed" --arg candidate "$(sha "$repaired")" --slurpfile quoted "$work/quoted" \
+    --slurpfile listed "$listed" --arg candidate "$candidate" --slurpfile quoted "$work/quoted" \
     --slurpfile walk "$work/runtime" --slurpfile changed "$work/changed" --slurpfile probe "$work/probed" '
     $policy[0] as $p|{model:$p.model,object:$p.object,pins:$plan[0].pins,
     executable:{original:$p.executable,candidate:$native[0].executable},
@@ -385,7 +388,8 @@ jq -nacS --slurpfile policy "$(joint_profile policy)" --slurpfile plan "$plan" -
     transcriptions:$quoted[0],flow:$listed[0].flow,runtimeWalk:$walk[0],changedFunctions:$changed[0],
     probe:$probe[0],status:"candidate, not the qualified runtime"}' >"$work/report"
 jq '{imports,negative:.false}' "$plan" >"$work/seal.json"
+executable=$(proof_value "$data/native.json" /executable)
 seal_report 6e8ea8a2e252719466164373ad2c857844f819a6de0707c52a48876173468ab9 "$work/report" "$work/seal.json" 1 ''
 originals 'original artifacts were modified'
-echo "candidate runtime $(proof_value "$plan" /pins/sail.c) executable $(proof_value "$data/native.json" /executable)"
+echo "candidate runtime $candidate executable $executable"
 finished=yes

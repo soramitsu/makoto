@@ -31,12 +31,13 @@ replay=$here/runtime_runs/replay.json
 evidence=$opt_evidence
 
 # The issued report predates the migration. Check present sources separately.
-readers=2ef6190f58e1078d389edd5b2c3658427a5a0d52d0dee257a869b23ac381bf3c
+readers=0aab0da2118ade4b86caeb9cb071d4e5b1181f3368deca14c6b3fde58f30f489
 take "$here/runtime_evidence/readers.json" "$work/readers.json" 1048576 "$readers"
 proof_call "$work/sources" runtime_evidence readers "$work/readers.json" "$here"
 
 runtime_model "$evidence"
-[ "$(sha "$repaired")" = "$(proof_value "$runtime_plans/repair.json" /pins/sail.c)" ] ||
+candidate=$(sha "$repaired")
+same "$candidate" "$(proof_value "$runtime_plans/repair.json" /pins/sail.c)" ||
     proof_die 'different candidate runtime'
 runtime_unpack "$evidence/qualification-semantics-20261222/ir/armv9.ll.gz" 367001600 "$work/armv9.ll"
 [ "$(sha "$work/armv9.ll")" = 8d91f21c8503f47c95eb1362e513fc6ac81464ada3f5f2ee127107d496e8ef9d ] ||
@@ -107,7 +108,7 @@ helpers() {
         folder=wrong-$(printf %s "$name" | tr ' ' -)
         compiled "$work/tmp/wrong" "$folder" "$work/tmp/wrong.c" "$work/valid"
         proof_call "$work/tmp/noticed" runtime_mixed noticed "$work/tmp/wrong"
-        [ "$(jq -c keys "$work/tmp/noticed")" = "$(jq -c --arg k "$name" '.wrong[]|select(.[0]==$k)[3]' "$plan")" ] ||
+        same "$(jq -c keys "$work/tmp/noticed")" "$(jq -c --arg k "$name" '.wrong[]|select(.[0]==$k)[3]' "$plan")" ||
             proof_die "wrong body $name noticed by $(jq -c keys "$work/tmp/noticed")"
         jq -c --arg k "$name" '{($k):.}' "$work/tmp/noticed" >>"$work/noticed"
         rm -r "${work:?}/links/$folder"
@@ -133,6 +134,7 @@ pending() {
     proof_reader runtime_evidence
     sh "$here/runtime_evidence/run.sh" "$reader" "$folder" "$(CDPATH='' cd -- "$opt_gmp" && pwd -P)" \
         "$evidence/qualification-sail-20261221/inputs/new/arm-v9.4-a/src" >"$work/stopped" || exit 1
+    [ -s "$work/stopped" ] || proof_die 'no answer about the pending word'
 }
 
 # Each edit has to fail first within the theorem that it names. A changed
@@ -201,8 +203,8 @@ proof_call "$data/RuntimeMixedRows.lean" runtime_mixed lean "$here/runtime_mixed
     "$work/table.txt" "$work/outside.txt"
 jq -acS .pending "$data/native.json" >"$work/pending.json"
 proof_call "$work/tmp/settled" runtime_evidence settle "$work/pending.json"
-[ "$(jq -cS '.wrong|map_values(keys)' "$data/native.json")" = \
-    "$(jq -cS '[.wrong[]|{key:.[0],value:.[3]}]|from_entries' "$plan")" ] || proof_die 'wrong runtime bodies'
+same "$(jq -cS '.wrong|map_values(keys)' "$data/native.json")" \
+    "$(jq -cS '[.wrong[]|{key:.[0],value:.[3]}]|from_entries' "$plan")" || proof_die 'wrong runtime bodies'
 runtime_text "$work/probed" counted "$plan" 16000 "$data/probe.txt"
 [ "$(jq '[.calls[].outside]|add' "$work/probed")" = 0 ] || proof_die 'operand outside a precondition'
 proof_call "$work/executions" runtime_runs executions "$replay" "$work/runs"
@@ -212,8 +214,9 @@ jq -nacS --slurpfile source "$work/rejected" --slurpfile aliases "$work/alias_co
     >"$data/controls.json"
 for name in mixed outside table; do runtime_pack "$work/$name.txt" "$data/$name.txt.gz"; done
 cp "$work/runs"/* "$data/"
-jq -nacS --slurpfile policy "$(joint_profile policy)" --arg original "$(sha "$stage/lib/sail.c")" \
-    --arg candidate "$(sha "$repaired")" --slurpfile transcriptions "$work/transcribed" \
+original=$(sha "$stage/lib/sail.c")
+jq -nacS --slurpfile policy "$(joint_profile policy)" --arg original "$original" \
+    --arg candidate "$candidate" --slurpfile transcriptions "$work/transcribed" \
     --slurpfile contracts "$work/contracts" --slurpfile shared "$work/shared" --slurpfile calls "$work/calls" \
     --slurpfile probe "$work/probed" --argjson helpers "$(($(wc -l <"$work/valid")))" \
     --argjson outside "$(($(wc -l <"$work/outside")))" --argjson rows "$(($(wc -l <"$work/table")))" \

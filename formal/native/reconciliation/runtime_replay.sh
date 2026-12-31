@@ -59,7 +59,7 @@ kept=$work/kept
 runtime_plans=$here/runtime_sources
 scalar=$(proof_value "$here/scalar_selection/profile.json" /report)
 
-runs() { proof_reader runtime_runs; "$reader" "$@"; }
+runs() { answer runtime_runs "$@"; }
 
 # A wrong body is detected only if the check itself saw a wrong result: a
 # difference from the record, a program that ends with an error status or a
@@ -76,12 +76,13 @@ ended() {
     noticed "$1"
 }
 
-# same LABEL RECORDED OBSERVED: the reader names the first different byte.
-same() {
+# matched LABEL RECORDED OBSERVED: the reader answers `same` or names the
+# first different byte.
+matched() {
     proof_reader runtime_runs
     answer=0
-    "$reader" same "$1" "$2" "$3" >/dev/null 2>"$work/tmp/note" || answer=$?
-    [ "$answer" != 0 ] || return 0
+    "$reader" same "$1" "$2" "$3" >"$work/tmp/word" 2>"$work/tmp/note" || answer=$?
+    [ "$answer" != 0 ] || [ "$(cat "$work/tmp/word")" != same ] || return 0
     note=$(cat "$work/tmp/note")
     case $answer$note in "1$1 differs from the record at byte "*) noticed "$note" ;; esac
     proof_die "$1 was not compared, status $answer $note"
@@ -100,7 +101,7 @@ laboratory() {
     proof_reader runtime_sources
     "$reader" apply "$runtime_plans/repair.json" repair "$runtimes/original.c" >"$runtimes/candidate.c" 2>/dev/null ||
         proof_die 'single bit primitive changed'
-    [ "$(sha "$runtimes/candidate.c")" = "$(proof_value "$runtime_plans/repair.json" /pins/sail.c)" ] ||
+    same "$(sha "$runtimes/candidate.c")" "$(proof_value "$runtime_plans/repair.json" /pins/sail.c)" ||
         proof_die 'different candidate'
     for name in counted broken inverted; do
         proof_call "$runtimes/$name.c" runtime_sources apply "$runtime_plans/replay.json" "$name" \
@@ -235,8 +236,9 @@ whole() {
         start=$(runs bytes "$work/tmp/stderr" 120)
         ended "$whole_name exit status $code after $size bytes $start"
     fi
-    same "$whole_name" "$whole_output" "$work/tmp/stdout"
-    jq -nc --arg output "$(sha "$work/tmp/stdout")" --argjson bytes "$(($(wc -c <"$work/tmp/stdout")))" \
+    matched "$whole_name" "$whole_output" "$work/tmp/stdout"
+    output=$(sha "$work/tmp/stdout")
+    jq -nc --arg output "$output" --argjson bytes "$(($(wc -c <"$work/tmp/stdout")))" \
         '{bytes:$bytes,output:$output}' >"$work/result"
 }
 
@@ -246,21 +248,23 @@ sequence() {
     native=$(cat "$work/native")
     pin=$(proof_value "$work/report" /native)
     [ "$native" = "$pin" ] || noticed 'register bank differs from the pinned digest'
-    same 'byte traffic' "$kept/native.txt" "$data/native.txt"
+    matched 'byte traffic' "$kept/native.txt" "$data/native.txt"
     size=$(($(wc -c <"$work/plain")))
     reduced
-    same 'initial bank' "$kept/seeds.txt" "$data/seeds.txt"
-    same 'register changes' "$kept/bank.txt" "$data/bank.txt"
-    jq -nc --arg bank "$(cat "$work/native")" --argjson bytes "$size" --arg traffic "$(sha "$data/native.txt")" \
+    matched 'initial bank' "$kept/seeds.txt" "$data/seeds.txt"
+    matched 'register changes' "$kept/bank.txt" "$data/bank.txt"
+    seen=$(sha "$data/native.txt")
+    jq -nc --arg bank "$native" --argjson bytes "$size" --arg traffic "$seen" \
         '{bank:$bank,bytes:$bytes,traffic:$traffic}' >"$work/result"
 }
 
 sequences() {
-    [ "$(sha "$work/driver.c")" = "$(proof_value "$work/report" /driver)" ] &&
-        [ "$(sha "$work/inputs")" = "$(proof_value "$work/report" /inputs)" ] ||
+    inputs=$(sha "$work/inputs")
+    same "$(sha "$work/driver.c")" "$(proof_value "$work/report" /driver)" &&
+        same "$inputs" "$(proof_value "$work/report" /inputs)" ||
         proof_die 'recorded sequence inputs'
     # shellcheck disable=SC2016
-    facts '{inputs:$inputs,cases:$cases}' --arg inputs "$(sha "$work/inputs")" \
+    facts '{inputs:$inputs,cases:$cases}' --arg inputs "$inputs" \
         --argjson cases "$(jq '.[0]|length' "$work/requests.json")"
     variants 'policy object' sequence
 }
@@ -270,7 +274,7 @@ direct() {
     launch "${program%/*}" "$program" "$2" plain
     quiet || ended "direct exit status $code"
     take "${program%/*}/plain" "$work/tmp/bank" 67108864
-    same 'direct bank' "$3" "$work/tmp/bank"
+    matched 'direct bank' "$3" "$work/tmp/bank"
 }
 
 # traffic DRIVER REQUESTS PLAIN TARGETS OUT captures the memory of rts.c.
@@ -285,7 +289,7 @@ traffic() {
     [ "$code" = 0 ] || ended "exit status $code"
     [ ! -s "$work/tmp/stderr" ] || noticed 'traffic diagnostics'
     take "$folder/memory.log" "$work/tmp/bank" 67108864
-    same 'observed bank' "$3" "$work/tmp/bank"
+    matched 'observed bank' "$3" "$work/tmp/bank"
     printf %s "$4" >"$work/tmp/targets"
     # The reader has one text for every refusal. The files are in place, so
     # it refuses the observed traffic.
@@ -323,21 +327,21 @@ replayed_run() {
     launch "$folder" ./recorder "$data/cases.bin" pairs
     quiet || ended 'recorder diagnostics'
     take "$folder/pairs" "$work/tmp/pairs" 67108864
-    same 'helper observations' "$kept/paired.log" "$work/tmp/pairs"
+    matched 'helper observations' "$kept/paired.log" "$work/tmp/pairs"
     program=$(concrete_link "$opt_gmp" "$work/seed.c" seeds)
     launch "${program%/*}" "$program" /dev/null
     [ "$code" = 0 ] || ended "exit status $code"
     [ ! -s "$work/tmp/stderr" ] || noticed "unexpected diagnostic $(head -c 300 "$work/tmp/stderr")"
-    same 'initial banks' "$kept/seeds.txt" "$work/tmp/stdout"
+    matched 'initial banks' "$kept/seeds.txt" "$work/tmp/stdout"
     traffic "$work/direct.c" "$data/cases.bin" "$kept/direct.log" 2090 "$work/tmp/traffic"
-    same 'byte traffic' "$kept/c-memory.txt" "$work/tmp/traffic"
+    matched 'byte traffic' "$kept/c-memory.txt" "$work/tmp/traffic"
     cp "$work/pins.json" "$work/result"
 }
 
 supplement_run() {
     direct "$work/driver.c" "$data/cases.bin" "$kept/direct.log"
     traffic "$work/driver.c" "$data/cases.bin" "$kept/direct.log" 483 "$work/tmp/traffic"
-    same 'byte traffic' "$kept/c-memory.txt" "$work/tmp/traffic"
+    matched 'byte traffic' "$kept/c-memory.txt" "$work/tmp/traffic"
     cp "$work/pins.json" "$work/result"
 }
 
@@ -380,11 +384,12 @@ closure_set() {
         proof_call "$work/tmp/samples" storage_trials probe
         head -c "$((6240*24))" "$work/tmp/samples" >"$work/samples"
         whole_driver=$here/closure_storage.c
-        [ "$(sha "$whole_driver")" = "$(proof_value "$work/report" /driver)" ] &&
-            [ "$(sha "$work/samples")" = "$(proof_value "$work/report" /inputs)" ] || proof_die 'storage probe'
+        inputs=$(sha "$work/samples")
+        same "$(sha "$whole_driver")" "$(proof_value "$work/report" /driver)" &&
+            same "$inputs" "$(proof_value "$work/report" /inputs)" || proof_die 'storage probe'
         whole_name=storage whole_input=$work/samples whole_output=$kept/probe.bin
         # shellcheck disable=SC2016
-        facts '{inputs:$inputs,cases:6240}' --arg inputs "$(sha "$work/samples")"
+        facts '{inputs:$inputs,cases:6240}' --arg inputs "$inputs"
         variants 'RAM and tag probe' whole ;;
     esac
 }
@@ -397,29 +402,31 @@ concrete_set() {
         take "$joint/targets.csv" "$work/tmp/targets.csv" 2097152 "$concrete_prior"
         proof_call "$work/keys.json" concrete_events select "$work/tmp/targets.csv"
         concrete_replayed "$opt_packet" "$opt_arm" "$opt_effects"
-        [ "$(sha "$work/direct.c")" = "$(proof_value "$work/report" /direct)" ] &&
-            [ "$(sha "$work/probes.c")" = "$(proof_value "$work/report" /instrumentation)" ] &&
+        same "$(sha "$work/direct.c")" "$(proof_value "$work/report" /direct)" &&
+            same "$(sha "$work/probes.c")" "$(proof_value "$work/report" /instrumentation)" &&
             cmp -s "$data/cases.bin" "$kept/cases.bin" && cmp -s "$data/helpers.txt" "$kept/helpers.txt" ||
             proof_die 'replay inputs'
-        [ "$(sha "$work/seed.c")" = "$(proof_value "$work/report" /seed_driver)" ] || proof_die 'seed driver'
+        same "$(sha "$work/seed.c")" "$(proof_value "$work/report" /seed_driver)" || proof_die 'seed driver'
         staged
         kept_pins direct.log paired.log seeds.txt c-memory.txt
         recorder
+        inputs=$(sha "$data/cases.bin")
         # shellcheck disable=SC2016
         facts '{inputs:$inputs,cases:$report[0].original_executions,distinct:$report[0].cases}' \
-            --arg inputs "$(sha "$data/cases.bin")" --slurpfile report "$work/report"
+            --arg inputs "$inputs" --slurpfile report "$work/report"
         variants 'policy object' replayed_run ;;
     supplement)
         recorded "$opt_concrete/supplement" "$closure_supplement" cases.bin direct.log c-memory.txt
         proof_call "$work/tmp/keys" concrete_runs inputs "$work" "$joint" "$opt_effects" "$opt_concrete/replay"
         concrete_supplemented "$opt_packet" "$opt_arm"
-        [ "$(sha "$work/driver.c")" = "$(proof_value "$work/report" /driver)" ] &&
+        same "$(sha "$work/driver.c")" "$(proof_value "$work/report" /driver)" &&
             cmp -s "$data/cases.bin" "$kept/cases.bin" || proof_die 'supplement inputs'
         staged
         kept_pins direct.log c-memory.txt
         calls=$(awk 'END { print NR }' "$kept/direct.log")
+        inputs=$(sha "$data/cases.bin")
         # shellcheck disable=SC2016
-        facts '{inputs:$inputs,cases:$cases,distinct:($cases/2|floor)}' --arg inputs "$(sha "$data/cases.bin")" \
+        facts '{inputs:$inputs,cases:$cases,distinct:($cases/2|floor)}' --arg inputs "$inputs" \
             --argjson cases "$calls"
         variants 'policy object' supplement_run ;;
     scalar)
@@ -427,8 +434,9 @@ concrete_set() {
         concrete_model "$opt_packet" "$opt_arm"
         staged
         whole_name=scalar whole_driver=$kept/driver.c whole_input=$kept/inputs.bin whole_output=$kept/outputs.bin
+        inputs=$(sha "$kept/inputs.bin")
         # shellcheck disable=SC2016
-        facts '{inputs:$inputs,cases:$report[0].states}' --arg inputs "$(sha "$kept/inputs.bin")" \
+        facts '{inputs:$inputs,cases:$report[0].states}' --arg inputs "$inputs" \
             --slurpfile report "$work/report"
         variants 'policy object' whole ;;
     esac
@@ -455,8 +463,9 @@ case $1 in
         "${PYTHON:-python3.12}" -OBS "$here/runtime_replay.py" --evidence "$evidence" --gmp "$opt_gmp" \
             --sources "$runtimes" --temp "$work/python" --out "$work/set.json" --set "$1" || exit 1 ;;
 esac
+measured=$(sha "$work/set.json")
 cp "$work/set.json" "$opt_out/$published"
-printf '%s %s ' "$1" "$(sha "$work/set.json")"
+printf '%s %s ' "$1" "$measured"
 jq -r '["calls","clears a set bit","bodies differ","nonzero operand","nonzero position","bit above one",
     "position above 63","processes"] as $slots|"{"+([to_entries[]|"\(.key|tojson): {"+
     (.value.update_fbits as $c|[$slots[]|"\(tojson): \($c[.])"]|join(", "))+"}"]|join(", "))+"}"' "$work/set.json"

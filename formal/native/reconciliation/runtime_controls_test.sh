@@ -1,8 +1,9 @@
 #!/bin/sh
 # runtime_controls_test.sh [READERS]: run small wrong bodies through the
 # control of runtime_replay.sh. A wrong result has to be detected with its
-# reason. A step that did not take place has to stop the driver. READERS
-# holds executables of proof_archive and runtime_runs. Otherwise build them.
+# reason. A step that did not take place has to stop the driver, and so does
+# a reader that ends with status 0 and prints nothing. READERS holds
+# executables of proof_archive and runtime_runs. Otherwise build them.
 set -eu
 [ -z "${BASH_VERSION:-}" ] || set -o posix
 here=$(CDPATH='' cd -- "$(dirname "$0")" && pwd -P)
@@ -34,6 +35,11 @@ echo 'int spare;' >"$tmp/spare.c"
     ar rc gmp/lib/libgmp.a gmp.o)
 echo 'int answer(void); int main(void) { return answer(); }' >"$tmp/trial.c"
 printf abc >"$tmp/recorded"
+mkdir "$tmp/silent"
+for name in proof_archive runtime_runs runtime_sources gzip_member; do
+    printf '#!/bin/sh\nexit 0\n' >"$tmp/silent/$name"
+    chmod +x "$tmp/silent/$name"
+done
 # body NAME STATEMENTS: a runtime whose one function runs them.
 body() {
     printf '#include <stdio.h>\n#include <stdlib.h>\n#include <unistd.h>\nint answer(void) { %s }\n' "$2" \
@@ -78,7 +84,7 @@ plain() {
     program=$(joint_link_trial "$folder" "$gmp" trial)
     launch "$folder" "$program" /dev/null
     if [ "$code" != 0 ] || [ -s "$work/tmp/stderr" ]; then ended "trial exit status $code"; fi
-    same trial "$tmp/recorded" "$work/tmp/stdout"
+    matched trial "$tmp/recorded" "$work/tmp/stdout"
     cp "$work/tmp/stdout" "$work/result"
 }
 uncopied() { cp "$tmp/nowhere" "$work/tmp/copy"; plain; }
@@ -89,11 +95,12 @@ unstarted() { launch "$tmp" ./nowhere /dev/null; ended "trial exit status $code"
 denied() { echo text >"$work/tmp/text"; launch "$work/tmp" ./text /dev/null; ended "trial exit status $code"; }
 unplaced() { launch "$tmp/nowhere" ./trial /dev/null; ended "trial exit status $code"; }
 unread() { launch "$tmp" ./nowhere "$tmp/nowhere"; ended "trial exit status $code"; }
-unrecorded() { same trial "$tmp/nowhere" "$tmp/recorded"; }
+unrecorded() { matched trial "$tmp/nowhere" "$tmp/recorded"; }
+silent() { PROOF_READERS=$tmp/silent; plain; }
 reader() { unset PROOF_READERS; KAMOTSU=$tmp/nowhere; plain; }
 # A limit on the size of a file ends the write like a full disk.
 unstored() { staged; program=$(joint_link_trial "$folder" "$gmp" trial); ulimit -f 8; launch "$folder" "$program" /dev/null
-    same trial "$tmp/recorded" "$work/tmp/stdout"; }
+    matched trial "$tmp/recorded" "$work/tmp/stdout"; }
 wrong broken "$2"
 finished=yes
 DRIVER
@@ -102,12 +109,13 @@ grep -q '^wrong() {' "$tmp/driver.sh"
 
 # The Lean controls and the Sail declarations, with stand-ins for both tools.
 # TOOL STATUS: a tool that ends with this status, `none` for a missing one.
+# silent STEP: a step of the hosts with readers that print nothing.
 cat >"$tmp/tools.sh" <<'DRIVER'
 set -eu
 [ -z "${BASH_VERSION:-}" ] || set -o posix
 here=$1 tmp=$2 kind=$3 status=$4
 shift 4
-case $kind in lean) . "$here/runtime_host.sh" ;; *) . "$here/concrete_host.sh" ;; esac
+case $kind in lean|silent) . "$here/runtime_host.sh" ;; *) . "$here/concrete_host.sh" ;; esac
 tools=$work/tools
 mkdir -p "$tools/bin" "$work/module" "$work/declarations"
 if [ "$status" != none ]; then
@@ -132,6 +140,18 @@ case $kind in
         echo 1 >"$work/declarations/calls.sail"
         echo 2 >"$work/declarations/other.sail"
         concrete_types packet arm library "$work/declarations" "$work/refused" ;;
+    silent)
+        PROOF_READERS=$tmp/silent
+        opt_out=$tmp/published
+        case $status in
+            digest) pin=$(sha "$tmp/recorded"); echo "$pin" ;;
+            copy) take "$tmp/recorded" "$work/copy" 16 ;;
+            pin) take "$tmp/recorded" "$work/copy" 16 '' ;;
+            edit) runtime_repaired "$tmp/recorded" "$work/edited" ;;
+            member) runtime_unpack "$tmp/recorded" 16 "$work/member" ;;
+            refusal) code=1; runtime_rejected "$tmp/nowhere" 0 "$work/module" Mutant ;;
+            report) deliver "$(printf %064d 0)" ;;
+        esac ;;
 esac
 finished=yes
 DRIVER
@@ -192,6 +212,7 @@ for shell in $shells; do
     stops right unread 'bad input nowhere'
     stops right unrecorded 'trial was not compared'
     stops right reader 'nowhere'
+    stops right silent 'trial was not compared, status 0'
     stops large unstored 'the output of trial was not stored'
     # The shells use other words for a missing command.
     stops right tool 'no_such_tool'
@@ -201,6 +222,10 @@ for shell in $shells; do
     stands sail signal 'Sail stopped with status 134 on other.sail'
     stands sail 127 'Sail stopped with status 127 on other.sail'
     stands sail 0 'accepted other.sail'
+    for step in digest edit refusal report; do stands silent "$step" 'invalid Core inputs'; done
+    stands silent copy 'no copy of recorded'
+    stands silent pin 'no digest for recorded'
+    stands silent member 'no member of recorded'
 done
 echo "Tested $cases runs of a control with $shells."
 finished=yes
