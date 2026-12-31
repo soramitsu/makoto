@@ -90,7 +90,7 @@ study=libraries/studies/host-callers
 sh libraries/studies/proofs.sh "$work/proofs"
 cp target/release/kamotsu "$work/kamotsu"
 mkdir "$work/home"
-python3 -B "$study/diagnostics/check.py" --modular-contracts --require-complete \
+sh "$study/diagnostics/check.sh" "$work/trials" "$work/core" --modular-contracts --require-complete \
     "$work/iroha_config" "$work/iroha" "$work/iroha_p2p"
 for name in iroha_config iroha iroha_p2p
 do
@@ -136,16 +136,24 @@ the Makoto workspace root, run
 set -eu
 cargo build --release --locked --offline -p kamotsu
 work=$(mktemp -d)
+sh libraries/studies/host-callers/trials.sh "$work/trials"
+sh libraries/studies/core.sh "$work/core"
 for name in iroha iroha_config iroha_p2p
 do
     python3 -B libraries/studies/host-callers/export.py "$name" "$work/$name"
     KAMOTSU_EVIDENCE_CACHE=off target/release/kamotsu --package "$work/$name/$name" \
         proof-coverage --report "$work/$name/coverage.json"
-    python3 -B libraries/studies/host-callers/report.py "$work/$name" --require-complete
+    sh libraries/studies/host-callers/report.sh "$work/trials" "$work/$name" --require-complete
 done
-python3 -B libraries/studies/host-callers/report.py "$work/iroha" \
+sh libraries/studies/host-callers/report.sh "$work/trials" "$work/iroha" \
     --shared-with "$work/iroha_config" --shared-with "$work/iroha_p2p"
 ```
+
+[trials.sh](trials.sh) builds the program that the report and the two
+diagnostic scripts below run, and [core.sh](../core.sh) the tools that
+regenerate the goals. [Bootstrap the toolchain](../../../toolchain/README.md#start-without-rust)
+first, and set `BIN` when it is not in `target/toolchain`. The commands
+in the rest of this study expect both in the same `work` directory.
 
 The exporter prints the linked source tree digest. The report infers the
 root from the sibling manifests and checks the current coverage against the
@@ -164,7 +172,7 @@ The historical `--original` and `--closed-tests` variants also apply the
 relative to the December 17 archives. Use `--original` at export time and omit `--require-complete` to reproduce
 the historical open sets, including the older module diagnostics below.
 To study closed test
-assertions, add `--closed-tests` to `export.py`, `report.py` and both
+assertions, add `--closed-tests` to `export.py`, `report.sh` and both
 diagnostic scripts below. Leave the `proof-coverage` command unchanged.
 After checking all pinned packages, the exporter selects
 `makoto-linear/5` in the root manifest only. The reporting tools require
@@ -178,7 +186,7 @@ Its `test_reduction` records the steps and site visits. Zero visits means
 execution skipped that assertion. A successful reduction establishes the
 profiled test claim and leaves the original modular proof question open.
 
-Give `report.py` the new export and `--previous /path/to/old/coverage.json`
+Give `report.sh` the new export and `--previous /path/to/old/coverage.json`
 to compare by obligation ID. The earlier report may describe a different
 source tree of the same package. A goal digest includes all definitions,
 so a single edit can change every digest. The comparison separates unchanged
@@ -194,13 +202,19 @@ every named export. Each export is checked against its own sources.
 The count with matching goal digests is reported separately.
 Pass `--require-complete` to reject any open obligation, including those in
 dependencies. A coverage report confers no release approval.
+Unlike the earlier `report.py`, the report also refuses a package with an
+empty name, a repeated JSON key, an ID without its class or goal digest and
+a member of the wrong type, and `remaining.sh` a carriage return in its
+table. Neither the prover nor `check.sh` writes such files.
 
 To see whether the open goals are arithmetic checks or assertions, add
 `--module signed_le --module rs16` to the report command. This shows
 the selected modules in the primary export. The comparison and release
 gate still include every module.
 
-Run the offline inventory and comparison tests with
+Test the reports and both diagnostic scripts on small exports with
+`sh libraries/studies/host-callers/trials-test.sh "$work/trials"`.
+The offline tests of the exporter and the drivers run with
 `python3 -B libraries/studies/host-callers/test_report.py`.
 
 ## Specification and interpreter diagnostics
@@ -211,22 +225,22 @@ configuration tests with contract checking. After producing all three
 reports, run
 
 ```sh
-python3 -B libraries/studies/host-callers/diagnostics/check.py \
+sh libraries/studies/host-callers/diagnostics/check.sh "$work/trials" "$work/core" \
     --all-regressions --open-goals "$work/open.tsv" "$work/iroha_config" "$work/iroha" "$work/iroha_p2p"
-python3 -B libraries/studies/host-callers/diagnostics/remaining.py \
+sh libraries/studies/host-callers/diagnostics/remaining.sh "$work/trials" \
     --open-goals "$work/open.tsv" --output "$work/remaining.md" \
     "$work/iroha_config" "$work/iroha" "$work/iroha_p2p"
 ```
 
 The second command groups open goals by reason and source file and separates
-test bodies from other items. Pass `--require-complete` to `check.py`
+test bodies from other items. Pass `--require-complete` to `check.sh`
 to fail on either open goals or missing examples.
 The ordinary coverage report only checks the proof inventory. To compare
 the configuration export with the [recorded gaps](diagnostics/configuration.json)
 and check path refusal before allocation, run
 
 ```sh
-python3 -B libraries/studies/host-callers/diagnostics/check.py \
+sh libraries/studies/host-callers/diagnostics/check.sh "$work/trials" "$work/core" \
     --config-regressions "$work/iroha_config"
 ```
 
@@ -375,7 +389,7 @@ mutations in a disposable copy of the client.
 
 ```sh
 study=libraries/studies/host-callers/diagnostics
-python3 -B "$study/check.py" --consensus-regressions "$work/iroha" "$work/iroha_p2p"
+sh "$study/check.sh" "$work/trials" "$work/core" --consensus-regressions "$work/iroha" "$work/iroha_p2p"
 sh libraries/studies/proofs.sh "$work/proofs"
 sh libraries/studies/controls.sh target/release/kamotsu "$work/proofs" \
     "$work/iroha/iroha" "$work/iroha/coverage.json" "$study/controls/consensus.tsv"
@@ -546,7 +560,7 @@ All 24 original tests remain in the complete host trials.
 The study also executes the test conditions separately, compares the
 compiled functions with independent implementations, and verifies
 two isolated releases. Use `--module bls_min_pk --module edwards --module
-blake2` with `report.py` to examine these same modules in a complete
+blake2` with `report.sh` to examine these same modules in a complete
 caller.
 
 ## Operator policy overlays
@@ -629,6 +643,8 @@ study="$PWD/libraries/studies/host-callers"
 work=$(mktemp -d)
 cp target/release/kamotsu "$work/kamotsu"
 mkdir "$work/home"
+sh "$study/trials.sh" "$work/trials"
+sh "$study/../core.sh" "$work/core"
 for name in iroha iroha_p2p iroha_config
 do
     python3 -B "$study/export.py" --closed-tests "$name" "$work/$name"
@@ -638,9 +654,9 @@ do
         "$work/kamotsu" --package "$work/$name/$name" proof-coverage \
             --report "$work/$name/coverage.json"
     )
-    python3 -B "$study/report.py" --closed-tests --require-complete "$work/$name"
+    sh "$study/report.sh" "$work/trials" "$work/$name" --closed-tests --require-complete
 done
-python3 -B "$study/diagnostics/check.py" --closed-tests --all-regressions \
+sh "$study/diagnostics/check.sh" "$work/trials" "$work/core" --closed-tests --all-regressions \
     --require-complete --open-goals "$work/open.tsv" \
     "$work/iroha_config" "$work/iroha" "$work/iroha_p2p"
 for name in iroha iroha_p2p iroha_config

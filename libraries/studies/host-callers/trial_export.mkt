@@ -1,0 +1,399 @@
+// The export of a host trial: its root, the digest of its linked sources and
+// its coverage report.
+use cert_text::List;
+use cert_value::Doc;
+use cert_value::NONE;
+use proof_lock::Manifests;
+use proof_rows::Goals;
+use proof_rows::is;
+
+/// The profile of the trials, or the one that admits closed tests
+pub fn profile_name(closed: bool) -> Vec<u8> uses alloc {
+    if closed { return cert_text::copy(b"makoto-linear/5"); }
+    cert_text::copy(b"makoto-linear/4")
+}
+
+pub fn say(template: &[u8], a: &[u8], b: &[u8], c: &[u8]) uses alloc, io {
+    let words = cert_text::fill(&template, &a, &b, &c);
+    eprint_bytes(b"trials: ");
+    eprint_bytes(&words);
+    eprint_bytes(b"\n");
+}
+
+fn write(path: &[u8], data: &[u8]) -> i64 uses alloc, fs {
+    let written = std::fs::write_new(&path, &data);
+    match written { Ok(_) => 0, Err(e) => e, }
+}
+
+/// Write a file that does not exist yet.
+pub fn save(path: &[u8], data: &[u8]) -> bool uses alloc, fs, io {
+    let failed = write(&path, &data);
+    if failed == 0 { return true; }
+    let mut reason: Vec<u8> = vec_new();
+    cert_files::put_error(&mut reason, failed);
+    say(b"Cannot write {}: {}", &path, &reason, b"");
+    false
+}
+
+/// The index of the first part in the words, or their length
+pub fn head(words: &[u8], part: &[u8]) -> usize {
+    let at = proof_rows::position(&words, &part, 0, words.len());
+    if at == NONE { words.len() } else { at }
+}
+
+pub fn holds(sorted: &List, words: &[u8]) -> bool {
+    match cert_text::locate(&sorted, &words) { Some(_) => true, None => false }
+}
+
+/// The texts of an array
+pub fn texts(d: &Doc, list: usize, out: &mut List) -> bool uses alloc {
+    if list == NONE || cert_value::kind(&d, list) != cert_value::ARRAY { return false; }
+    let mut at = cert_value::first(&d, list);
+    while at != NONE {
+        if cert_value::kind(&d, at) != cert_value::STRING { return false; }
+        let words = cert_value::text(&d, at);
+        cert_text::push(&mut out, &words);
+        at = cert_value::next(&d, at);
+    }
+    true
+}
+
+// ---- Sources ----------------------------------------------------------------
+
+/// The root of the linked packages, its sorted modules and the tree digest
+pub struct Sources { pub name: Vec<u8>, pub modules: List, pub tree: Vec<u8>, pub packages: Manifests }
+
+fn record(d: &mut Doc, records: usize, shown: &[u8], role: &[u8], file: &[u8], paths: &mut List) -> bool uses alloc, fs, io {
+    let data = match proof_rows::read_file(&file) { Some(data) => data, None => { return false; } };
+    let digest = cert_digest::of(b"source", &data);
+    let row = cert_value::table(&mut d);
+    cert_value::put_text(&mut d, row, b"path", &shown);
+    cert_value::put_text(&mut d, row, b"role", &role);
+    cert_value::put_text(&mut d, row, b"digest", &digest);
+    cert_value::push(&mut d, records, row);
+    cert_text::push(&mut paths, &shown);
+    true
+}
+
+fn ends(words: &[u8], tail: &[u8]) -> bool {
+    words.len() >= tail.len() && proof_rows::begins(&words, words.len() - tail.len(), &tail)
+}
+
+// x.spec.mkt and x.proof.mkt have roles of their own, a.b.spec.mkt does not.
+fn role_of(name: &[u8]) -> Vec<u8> uses alloc {
+    let mut from = 0usize;
+    while from < name.len() && name[from] == 46 { from += 1; }
+    while from < name.len() && name[from] != 46 { from += 1; }
+    let tail = cert_text::copy(&name[from..name.len()]);
+    if is(&tail, b".spec.mkt") { return cert_text::copy(b"spec"); }
+    if is(&tail, b".proof.mkt") { return cert_text::copy(b"proof"); }
+    cert_text::copy(b"module")
+}
+
+// The names in a directory that have this end. There can be no directory.
+fn files(directory: &[u8], tail: &[u8]) -> List uses alloc, fs {
+    let mut out = cert_text::list();
+    let found = cert_files::open(&directory, true);
+    if cert_files::problem(&found) != 0 { return out; }
+    for i in 0usize..cert_files::count(&found) {
+        let name = cert_files::name(&found, i);
+        if ends(&name, &tail) { cert_text::push(&mut out, &name); }
+    }
+    out
+}
+
+fn package_records(folder: &[u8], prefix: &[u8], d: &mut Doc, records: usize, paths: &mut List) -> bool uses alloc, fs, io {
+    let manifest = cert_files::join(&folder, b"Kamotsu.toml");
+    let manifest_path = cert_text::fill(b"{}Kamotsu.toml", &prefix, b"", b"");
+    if !record(&mut d, records, &manifest_path, b"manifest", &manifest, &mut paths) { return false; }
+    let policy = cert_files::join(&folder, b"Kotowari.toml");
+    if cert_files::kind(&policy) != -2 {
+        let policy_path = cert_text::fill(b"{}Kotowari.toml", &prefix, b"", b"");
+        if !record(&mut d, records, &policy_path, b"policy", &policy, &mut paths) { return false; }
+    }
+    let src = cert_files::join(&folder, b"src");
+    let modules = files(&src, b".mkt");
+    for i in 0usize..cert_text::entries(&modules) {
+        let name = cert_text::entry(&modules, i);
+        let file = cert_files::join(&src, &name);
+        let shown = cert_text::fill(b"src/{}", &name, b"", b"");
+        let role = role_of(&name);
+        if !record(&mut d, records, &shown, &role, &file, &mut paths) { return false; }
+    }
+    let proofs = cert_files::join(&folder, b"proofs");
+    let groups = files(&proofs, b"");
+    for i in 0usize..cert_text::entries(&groups) {
+        let group = cert_text::entry(&groups, i);
+        let place = cert_files::join(&proofs, &group);
+        let scripts = files(&place, b".proof");
+        for j in 0usize..cert_text::entries(&scripts) {
+            let name = cert_text::entry(&scripts, j);
+            let file = cert_files::join(&place, &name);
+            let shown = cert_text::fill(b"proofs/{}/{}", &group, &name, b"");
+            if !record(&mut d, records, &shown, b"script", &file, &mut paths) { return false; }
+        }
+    }
+    true
+}
+
+// The packages that this one needs. Each is the directory beside it.
+fn mark_needed(m: &Manifests, i: usize, needed: &mut Vec<usize>) -> bool uses alloc, io {
+    let name = cert_text::entry(&m.names, i);
+    let table = cert_value::find(&m.d, m.roots[i], b"dependencies");
+    if table == NONE { return true; }
+    if cert_value::kind(&m.d, table) != cert_value::TABLE {
+        say(b"Expected a table of dependencies for {}", &name, b"", b"");
+        return false;
+    }
+    let mut request = cert_value::first(&m.d, table);
+    while request != NONE {
+        let other = cert_value::key(&m.d, request);
+        let place = cert_text::fill(b"../{}", &other, b"", b"");
+        let known = match cert_text::locate(&m.names, &other) { Some(j) => j, None => NONE };
+        if known == NONE || cert_value::kind(&m.d, request) != cert_value::TABLE
+            || !proof_rows::names_text(&m.d, request, b"path", &place) {
+            say(b"Expected sibling {} for {}", &other, &name, b"");
+            return false;
+        }
+        needed[known] = 1;
+        request = cert_value::next(&m.d, request);
+    }
+    true
+}
+
+// The only package that no other one needs. A directory has the name of its
+// package.
+fn root_name(m: &Manifests, export: &[u8]) -> Option<Vec<u8>> uses alloc, fs, io {
+    let mut needed: Vec<usize> = vec_new();
+    for i in 0usize..m.roots.len() { cert_text::cell(&mut needed, 0); }
+    for i in 0usize..m.roots.len() {
+        let name = cert_text::entry(&m.names, i);
+        let folder = cert_files::join(&export, &name);
+        if cert_files::kind(&folder) != cert_files::DIRECTORY {
+            say(b"Expected a directory for {}", &name, b"", b"");
+            return None;
+        }
+        let package = cert_value::find(&m.d, m.roots[i], b"package");
+        if package == NONE || cert_value::kind(&m.d, package) != cert_value::TABLE
+            || !proof_rows::names_text(&m.d, package, b"name", &name) {
+            say(b"Package name mismatch in {}/Kamotsu.toml", &name, b"", b"");
+            return None;
+        }
+        if !mark_needed(&m, i, &mut needed) { return None; }
+    }
+    let mut roots = cert_text::list();
+    for i in 0usize..needed.len() {
+        if needed[i] == 1 { continue; }
+        let name = cert_text::entry(&m.names, i);
+        cert_text::push(&mut roots, &name);
+    }
+    if cert_text::entries(&roots) != 1 {
+        let mut count: Vec<u8> = vec_new();
+        cert_text::number(&mut count, cert_text::entries(&roots) as u64);
+        say(b"Expected a single export root in {}, found {}", &export, &count, b"");
+        return None;
+    }
+    let root = cert_text::entry(&roots, 0);
+    Some(root)
+}
+
+/// Rebuild the inventory of the linked sources of an export.
+pub fn sources(export: &[u8]) -> Option<Sources> uses alloc, fs, io {
+    let mut m = Manifests { names: cert_text::list(), roots: vec_new(), d: cert_value::new() };
+    if !proof_lock::read_manifests(&export, &mut m) { return None; }
+    let root = root_name(&m, &export)?;
+    let mut d = cert_value::new();
+    let records = cert_value::array(&mut d);
+    let mut paths = cert_text::list();
+    for i in 0usize..m.roots.len() {
+        let name = cert_text::entry(&m.names, i);
+        let folder = cert_files::join(&export, &name);
+        // Modules and proof scripts share one namespace. Only the manifests and
+        // policies of the dependencies have a prefix.
+        let mut prefix: Vec<u8> = vec_new();
+        if !is(&name, &root) {
+            let words = cert_text::fill(b"dependencies/{}/", &name, b"", b"");
+            cert_text::put(&mut prefix, &words);
+        }
+        if !package_records(&folder, &prefix, &mut d, records, &mut paths) { return None; }
+    }
+    if !proof_rows::distinct(&paths) { say(b"Duplicate linked file in {}", &export, b"", b""); return None; }
+    let tree = cert_inventory::tree_digest(&d, records);
+    let own = proof_lock::manifest(&m, &root);
+    let library = cert_value::find(&m.d, own, b"library");
+    let mut modules = cert_text::list();
+    if library == NONE || cert_value::kind(&m.d, library) != cert_value::TABLE
+        || !texts(&m.d, cert_value::find(&m.d, library, b"modules"), &mut modules) {
+        say(b"Expected the modules of {} in its manifest", &root, b"", b"");
+        return None;
+    }
+    let sorted = cert_text::sorted(&modules);
+    let found = Sources { name: root, modules: sorted, tree: tree, packages: m };
+    Some(found)
+}
+
+// ---- Reports ----------------------------------------------------------------
+
+/// The goals of a report in their order. sorted has the identities, and order
+/// the place of each in the report.
+pub struct Report { pub d: Doc, pub rows: Vec<usize>, pub goals: Goals, pub digests: List, pub sorted: List, pub order: Vec<usize> }
+
+pub fn count(r: &Report) -> usize { r.rows.len() }
+pub fn id(r: &Report, i: usize) -> Vec<u8> uses alloc { cert_text::entry(&r.goals.ids, i) }
+pub fn class(r: &Report, i: usize) -> Vec<u8> uses alloc { cert_text::entry(&r.goals.classes, i) }
+pub fn digest(r: &Report, i: usize) -> Vec<u8> uses alloc { cert_text::entry(&r.digests, i) }
+pub fn is_open(r: &Report, i: usize) -> bool { r.goals.open[i] == 1 }
+
+pub fn open_count(r: &Report) -> usize {
+    let mut n = 0usize;
+    for i in 0usize..r.goals.open.len() { n += r.goals.open[i]; }
+    n
+}
+
+/// The text of a member, or nothing for another value
+pub fn member(r: &Report, i: usize, name: &[u8]) -> Vec<u8> uses alloc {
+    let n = cert_value::find(&r.d, r.rows[i], &name);
+    if n == NONE || cert_value::kind(&r.d, n) != cert_value::STRING { return vec_new(); }
+    cert_value::text(&r.d, n)
+}
+
+/// The place of an identity in the report, or NONE
+pub fn place(r: &Report, words: &[u8]) -> usize {
+    match cert_text::locate(&r.sorted, &words) { Some(i) => r.order[i], None => NONE }
+}
+
+/// A member that is there and not null, or NONE
+pub fn given(d: &Doc, row: usize, name: &[u8]) -> usize {
+    let n = cert_value::find(&d, row, &name);
+    if n == NONE || cert_value::kind(&d, n) == cert_value::NULL { NONE } else { n }
+}
+
+// A profiled test keeps its modular goal beside the closed one. Only a closed
+// test has the counts of its reduction.
+fn test_details(d: &Doc, row: usize, closed: bool) -> bool uses alloc {
+    let modular = given(&d, row, b"modular_goal_digest");
+    if modular != NONE {
+        let goal = given(&d, row, b"goal_digest");
+        if !closed || goal == NONE || cert_value::kind(&d, goal) != cert_value::STRING
+            || cert_value::kind(&d, modular) != cert_value::STRING
+            || !proof_rows::names_text(&d, row, b"class", b"assert") { return false; }
+        let a = cert_value::text(&d, modular);
+        let b = cert_value::text(&d, goal);
+        if is(&a, &b) || !cert_digest::is_digest(&a) || !cert_digest::is_digest(&b) { return false; }
+    }
+    let reduction = given(&d, row, b"test_reduction");
+    if !proof_rows::names_text(&d, row, b"translation", b"closed_test") { return reduction == NONE; }
+    if modular == NONE || !proof_rows::names_text(&d, row, b"evidence_profile", b"makoto-linear/5")
+        || reduction == NONE || cert_value::kind(&d, reduction) != cert_value::TABLE
+        || cert_value::size(&d, reduction) != 2 { return false; }
+    let steps = cert_value::find(&d, reduction, b"steps");
+    let visits = cert_value::find(&d, reduction, b"visits");
+    if steps == NONE || visits == NONE || cert_value::kind(&d, steps) != cert_value::INTEGER
+        || cert_value::kind(&d, visits) != cert_value::INTEGER { return false; }
+    let most = cert_value::value(&d, steps);
+    let seen = cert_value::value(&d, visits);
+    seen >= 0 && seen < most && most <= 100000000
+}
+
+/// Read a report on a package. An empty tree or profile admits any. A report
+/// without a wanted tree can be older than the tables of its details.
+pub fn read(path: &[u8], package: &[u8], tree: &[u8], profile: &[u8]) -> Option<Report> uses alloc, fs, io {
+    let mut d = cert_value::new();
+    let root = proof_rows::read_json(&path, &mut d);
+    if root == NONE { return None; }
+    if cert_value::kind(&d, root) != cert_value::TABLE || !proof_rows::names_text(&d, root, b"package", &package) {
+        say(b"Expected coverage for {} in {}", &package, &path, b"");
+        return None;
+    }
+    if tree.len() > 0 && !proof_rows::names_text(&d, root, b"source_tree", &tree) {
+        say(b"Source tree mismatch in {}. Expected {}. Rerun proof-coverage for this export.", &path, &tree, b"");
+        return None;
+    }
+    let closed = proof_rows::names_text(&d, root, b"profile", b"makoto-linear/5");
+    let own = profile_name(closed);
+    if !proof_rows::names_text(&d, root, b"profile", &own) || (profile.len() > 0 && !is(&own, &profile)) {
+        if profile.len() > 0 { say(b"Expected {} in {}", &profile, &path, b""); }
+        else { say(b"Expected makoto-linear/4 or makoto-linear/5 in {}", &path, b"", b""); }
+        return None;
+    }
+    let mut goals = proof_rows::no_goals();
+    if !proof_rows::consistent(&d, root, &package, &own, &mut goals) {
+        say(b"Inconsistent coverage in {}", &path, b"", b"");
+        return None;
+    }
+    let rows = cert_value::children(&d, cert_value::find(&d, root, b"obligations"));
+    let detailed = tree.len() > 0 || closed || cert_value::find(&d, root, b"translation_counts") != NONE
+        || cert_value::find(&d, root, b"open_reasons") != NONE;
+    let mut digests = cert_text::list();
+    for i in 0usize..rows.len() {
+        let n = given(&d, rows[i], b"goal_digest");
+        let name = cert_text::entry(&goals.ids, i);
+        if n == NONE || cert_value::kind(&d, n) != cert_value::STRING {
+            say(b"Expected the digest of {} in {}", &name, &path, b"");
+            return None;
+        }
+        if detailed && !test_details(&d, rows[i], closed) {
+            say(b"Inconsistent closed test details of {} in {}", &name, &path, b"");
+            return None;
+        }
+        let words = cert_value::text(&d, n);
+        cert_text::push(&mut digests, &words);
+    }
+    if detailed && !proof_rows::details(&d, root) {
+        say(b"Inconsistent replay details in {}", &path, b"", b"");
+        return None;
+    }
+    let order = cert_text::order(&goals.ids);
+    let sorted = cert_text::sorted(&goals.ids);
+    let found = Report { d: d, rows: rows, goals: goals, digests: digests, sorted: sorted, order: order };
+    Some(found)
+}
+
+// ---- Trials -----------------------------------------------------------------
+
+pub struct Trial { pub sources: Sources, pub report: Report }
+
+// The manifest of the root must select one of the two profiles.
+fn has_profile(s: &Sources, profile: &[u8]) -> bool uses alloc, io {
+    let own = proof_lock::manifest(&s.packages, &s.name);
+    let toolchain = cert_value::find(&s.packages.d, own, b"toolchain");
+    if toolchain == NONE || cert_value::kind(&s.packages.d, toolchain) != cert_value::TABLE
+        || !proof_rows::names_text(&s.packages.d, toolchain, b"makoto", b"0.2.0")
+        || (!proof_rows::names_text(&s.packages.d, toolchain, b"proof_profile", b"makoto-linear/4")
+            && !proof_rows::names_text(&s.packages.d, toolchain, b"proof_profile", b"makoto-linear/5")) {
+        say(b"Expected an explicit 0.2.0 trial profile in {}/Kamotsu.toml", &s.name, b"", b"");
+        return false;
+    }
+    if !proof_rows::names_text(&s.packages.d, toolchain, b"proof_profile", &profile) {
+        say(b"Expected {} in {}/Kamotsu.toml", &profile, &s.name, b"");
+        return false;
+    }
+    true
+}
+
+// Whether the table `services` of a TOML file has the trial
+fn is_trial(list: &[u8], name: &[u8]) -> bool uses alloc, fs, io {
+    let text = match proof_rows::read_file(&list) { Some(data) => data, None => { return false; } };
+    // The reader needs valid UTF-8 and doesn't check it.
+    let bad = cert_json::utf8_problem(&text);
+    if bad.len() > 0 { say(b"Unreadable TOML in {}: {}", &list, &bad, b""); return false; }
+    let mut d = cert_value::new();
+    let parsed = cert_toml::read(&text, &mut d);
+    if parsed.root == NONE { say(b"Unreadable TOML in {}: {}", &list, &parsed.problem, b""); return false; }
+    let services = cert_value::find(&d, parsed.root, b"services");
+    if services == NONE || cert_value::kind(&d, services) != cert_value::TABLE || cert_value::find(&d, services, &name) == NONE {
+        say(b"Expected a host migration, found {}", &name, b"", b"");
+        return false;
+    }
+    true
+}
+
+/// The export of a trial of the list with its coverage.json under the profile
+pub fn trial(list: &[u8], export: &[u8], profile: &[u8]) -> Option<Trial> uses alloc, fs, io {
+    let s = sources(&export)?;
+    if !is_trial(&list, &s.name) || !has_profile(&s, &profile) { return None; }
+    let path = cert_files::join(&export, b"coverage.json");
+    let r = read(&path, &s.name, &s.tree, &profile)?;
+    let found = Trial { sources: s, report: r };
+    Some(found)
+}

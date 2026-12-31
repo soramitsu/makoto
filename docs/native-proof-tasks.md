@@ -25965,7 +25965,7 @@ client or peer connection was part of this run.
 Every coverage report matched the previous strengthened run byte for byte,
 including the ordered IDs, classes, goal digests and evidence profiles.
 The finite counts include assertions that were already proved. The
-[diagnostic](../libraries/studies/host-callers/diagnostics/check.py)
+[diagnostic](../libraries/studies/host-callers/diagnostics/check.sh)
 found paired examples for all 417, 439 and 171 public functions respectively.
 The [configuration controls](../libraries/studies/host-callers/contracts/linked.sh)
 reopened exactly four assertions on deleting the initial settings equation
@@ -26002,7 +26002,7 @@ The checked native comparison is an S0 execution test. See the
 The [strengthened trial exports](../libraries/studies/host-callers/README.md#modular-contract-verification)
 use `makoto-linear/4` and Ukehi rules 2. Reproduce the linked check from
 the workspace root with the commands there, using `export.py --modular-contracts`
-(the default), cold `proof-coverage`, `diagnostics/check.py --modular-contracts
+(the default), cold `proof-coverage`, `diagnostics/check.sh --modular-contracts
 --require-complete`, release, independent verification and a locked
 rebuild. Use `export.py --original` for the earlier rules-2 baseline.
 The [catalog export](#linked-services-catalog-on-2026-12-17) reproduces these sources.
@@ -27403,9 +27403,9 @@ outside the tool path and the evidence cache disabled.
 cargo build --release --locked --offline -p makotoc
 study=libraries/studies/host-callers
 export KAMOTSU_EVIDENCE_CACHE=off
-python3 -B "$study/diagnostics/check.py" --all-regressions \
+sh "$study/diagnostics/check.sh" "$work/trials" "$work/core" --all-regressions \
     --open-goals "$work/open.tsv" "$work/iroha_config" "$work/iroha" "$work/iroha_p2p"
-python3 -B "$study/diagnostics/remaining.py" --open-goals "$work/open.tsv" \
+sh "$study/diagnostics/remaining.sh" "$work/trials" --open-goals "$work/open.tsv" \
     --output "$work/remaining.md" "$work/iroha_config" "$work/iroha" "$work/iroha_p2p"
 sh libraries/studies/proofs.sh "$work/proofs"
 sh "$study/check_primitives.sh" "$work/proofs" "$work/iroha_config"
@@ -27575,7 +27575,7 @@ count, minimum digest and exact option span. The client also proves two
 HTTP assertions. The executable test assertions are unchanged. The
 count loop gained invariants. The four peer tests gained proof steps,
 so their final assertion numbers moved. Keep those moves separate from
-the [comparison by ID](../libraries/studies/host-callers/report.py).
+the [comparison by ID](../libraries/studies/host-callers/report.sh).
 
 | Module | Previous replay | Current replay | First open proofs |
 | --- | ---: | ---: | --- |
@@ -27632,9 +27632,9 @@ the pinned Lean tools to check the independent byte models.
 cargo build --release --locked --offline -p kamotsu -p makotoc
 diag=libraries/studies/host-callers/diagnostics
 bin=$PWD/target/release
-python3 -B "$diag/check.py" --all-regressions --open-goals "$work/open.tsv" \
+sh "$diag/check.sh" "$work/trials" "$work/core" --all-regressions --open-goals "$work/open.tsv" \
     "$work/iroha_config" "$work/iroha" "$work/iroha_p2p"
-python3 -B "$diag/remaining.py" --open-goals "$work/open.tsv" --output "$work/remaining.md" \
+sh "$diag/remaining.sh" "$work/trials" --open-goals "$work/open.tsv" --output "$work/remaining.md" \
     "$work/iroha_config" "$work/iroha" "$work/iroha_p2p"
 for probe in blocks boundaries
 do
@@ -27698,9 +27698,9 @@ cargo build --release --locked --offline -p kamotsu -p makotoc
 study=libraries/studies/host-callers
 diag=$study/diagnostics
 bin=$PWD/target/release
-python3 -B "$diag/check.py" --all-regressions --open-goals "$work/open.tsv" \
+sh "$diag/check.sh" "$work/trials" "$work/core" --all-regressions --open-goals "$work/open.tsv" \
     "$work/iroha_config" "$work/iroha" "$work/iroha_p2p"
-python3 -B "$diag/remaining.py" --open-goals "$work/open.tsv" --output "$work/remaining.md" \
+sh "$diag/remaining.sh" "$work/trials" --open-goals "$work/open.tsv" --output "$work/remaining.md" \
     "$work/iroha_config" "$work/iroha" "$work/iroha_p2p"
 sh libraries/studies/proofs.sh "$work/proofs"
 for root in iroha iroha_p2p
@@ -27786,9 +27786,9 @@ uses the pinned Lean tools for the separate mathematical models.
 cargo build --release --locked --offline -p kamotsu -p makotoc
 diag=libraries/studies/host-callers/diagnostics
 bin=$PWD/target/release
-python3 -B "$diag/check.py" --all-regressions --open-goals "$work/open.tsv" \
+sh "$diag/check.sh" "$work/trials" "$work/core" --all-regressions --open-goals "$work/open.tsv" \
     "$work/iroha_config" "$work/iroha" "$work/iroha_p2p"
-python3 -B "$diag/remaining.py" --open-goals "$work/open.tsv" --output "$work/remaining.md" \
+sh "$diag/remaining.sh" "$work/trials" --open-goals "$work/open.tsv" --output "$work/remaining.md" \
     "$work/iroha_config" "$work/iroha" "$work/iroha_p2p"
 for root in iroha iroha_p2p
 do
@@ -27868,9 +27868,9 @@ Use Python 3.11 or later and run from the repository root.
 ```sh
 study=libraries/studies/host-callers
 bin=${CARGO_TARGET_DIR:-target}/release
-python3 -B "$study/diagnostics/check.py" --all-regressions --open-goals "$work/open.tsv" \
+sh "$study/diagnostics/check.sh" "$work/trials" "$work/core" --all-regressions --open-goals "$work/open.tsv" \
     "$work/iroha_config" "$work/iroha" "$work/iroha_p2p"
-python3 -B "$study/diagnostics/remaining.py" --open-goals "$work/open.tsv" \
+sh "$study/diagnostics/remaining.sh" "$work/trials" --open-goals "$work/open.tsv" \
     --output "$work/remaining.md" "$work/iroha_config" "$work/iroha" "$work/iroha_p2p"
 sh "$study/diagnostics/compare.sh" numeric_frame "$work/iroha"
 sh "$study/diagnostics/compare.sh" streams "$work/iroha"
@@ -27940,9 +27940,9 @@ compiler build on Apple ARM64, run
 cargo build --release --locked --offline -p kamotsu -p makotoc
 study=libraries/studies/host-callers
 bin=${CARGO_TARGET_DIR:-target}/release
-python3 -B "$study/diagnostics/check.py" --all-regressions \
+sh "$study/diagnostics/check.sh" "$work/trials" "$work/core" --all-regressions \
     --open-goals "$work/open.tsv" "$work/iroha_config" "$work/iroha" "$work/iroha_p2p"
-python3 -B "$study/diagnostics/remaining.py" --open-goals "$work/open.tsv" \
+sh "$study/diagnostics/remaining.sh" "$work/trials" --open-goals "$work/open.tsv" \
     --output "$work/remaining.md" "$work/iroha_config" "$work/iroha" "$work/iroha_p2p"
 sh "$study/diagnostics/compare.sh" quantity "$work/iroha"
 python3 -B "$study/diagnostics/decimal.py" --kamotsu "$bin/kamotsu" "$work/iroha_config"
@@ -28380,7 +28380,7 @@ the [interpreter comparisons and mutation checks](../libraries/studies/host-call
 
 ```sh
 diag=libraries/studies/host-callers/diagnostics
-python3 -B "$diag/check.py" --all-regressions --open-goals "$work/open.tsv" \
+sh "$diag/check.sh" "$work/trials" "$work/core" --all-regressions --open-goals "$work/open.tsv" \
     "$work/iroha_config" "$work/iroha" "$work/iroha_p2p"
 sh libraries/studies/proofs.sh "$work/proofs"
 for name in iroha iroha_p2p
@@ -28447,7 +28447,7 @@ then run the [linked interpreter and source checks](../libraries/studies/host-ca
 
 ```sh
 diag=libraries/studies/host-callers/diagnostics
-python3 -B "$diag/check.py" --stream-regressions --open-goals "$work/streams.tsv" \
+sh "$diag/check.sh" "$work/trials" "$work/core" --stream-regressions --open-goals "$work/streams.tsv" \
     "$work/iroha" "$work/iroha_p2p"
 sh libraries/studies/proofs.sh "$work/proofs"
 for name in iroha iroha_p2p
@@ -28508,7 +28508,7 @@ Use one frozen compiler and its library build for the [interpreter and mutation 
 
 ```sh
 diag=libraries/studies/host-callers/diagnostics
-python3 -B "$diag/check.py" --shared-regressions "$work/iroha" "$work/iroha_p2p"
+sh "$diag/check.sh" "$work/trials" "$work/core" --shared-regressions "$work/iroha" "$work/iroha_p2p"
 sh libraries/studies/proofs.sh "$work/proofs"
 for name in iroha iroha_p2p
 do
@@ -28565,9 +28565,9 @@ run the following from the workspace root.
 
 ```sh
 study=libraries/studies/host-callers/diagnostics
-python3 -B "$study/check.py" --consensus-regressions --open-goals "$work/callers.tsv" \
+sh "$study/check.sh" "$work/trials" "$work/core" --consensus-regressions --open-goals "$work/callers.tsv" \
     "$work/iroha" "$work/iroha_p2p"
-python3 -B "$study/check.py" --config-regressions --open-goals "$work/config.tsv" "$work/iroha_config"
+sh "$study/check.sh" "$work/trials" "$work/core" --config-regressions --open-goals "$work/config.tsv" "$work/iroha_config"
 sh libraries/studies/proofs.sh "$work/proofs"
 sh libraries/studies/controls.sh target/release/kamotsu "$work/proofs" \
     "$work/iroha/iroha" "$work/iroha/coverage.json" "$study/controls/consensus.tsv"
@@ -28637,10 +28637,10 @@ run the following on Apple ARM64.
 study=libraries/studies/host-callers
 sh libraries/studies/proofs.sh "$work/proofs"
 sh "$study/check_records.sh" target/release/kamotsu "$work/proofs" "$work/iroha" --sanitize
-python3 -B "$study/diagnostics/check.py" --record-regressions "$work/iroha" "$work/iroha_p2p"
+sh "$study/diagnostics/check.sh" "$work/trials" "$work/core" --record-regressions "$work/iroha" "$work/iroha_p2p"
 sh libraries/studies/controls.sh target/release/kamotsu "$work/proofs" \
     "$work/iroha/iroha" "$work/iroha/coverage.json" "$study/diagnostics/controls/records.tsv"
-python3 -B "$study/diagnostics/check.py" --config-regressions "$work/iroha_config"
+sh "$study/diagnostics/check.sh" "$work/trials" "$work/core" --config-regressions "$work/iroha_config"
 sh libraries/studies/controls.sh target/release/kamotsu "$work/proofs" \
     "$work/iroha_config/iroha_config" "$work/iroha_config/coverage.json" "$study/diagnostics/controls/configuration.tsv"
 ```
@@ -28803,8 +28803,8 @@ Use the same source revision for the compiler and diagnostic.
 
 ```sh
 study=libraries/studies/host-callers
-python3 -B "$study/diagnostics/check.py" "$work/iroha_config" "$work/iroha" "$work/iroha_p2p"
-python3 -B "$study/diagnostics/check.py" --config-regressions "$work/iroha_config"
+sh "$study/diagnostics/check.sh" "$work/trials" "$work/core" "$work/iroha_config" "$work/iroha" "$work/iroha_p2p"
+sh "$study/diagnostics/check.sh" "$work/trials" "$work/core" --config-regressions "$work/iroha_config"
 sh libraries/studies/proofs.sh "$work/proofs"
 sh libraries/studies/controls.sh "${CARGO_TARGET_DIR:-target}/release/kamotsu" "$work/proofs" \
     "$work/iroha_config/iroha_config" "$work/iroha_config/coverage.json" "$study/diagnostics/controls/configuration.tsv"
@@ -29373,7 +29373,7 @@ examples.
 The [client](../libraries/studies/host-callers/diagnostics/linked-iroha.json)
 and [peer](../libraries/studies/host-callers/diagnostics/linked-iroha_p2p.json)
 inventories extend the scoped regressions to every linked module.
-Run `check.py --all-regressions` on all three exports to check the
+Run `check.sh --all-regressions` on all three exports to check the
 ordered ID and class inventories and reject any new proof or example
 gap. Use `--require-complete` to reject the remaining ones.
 

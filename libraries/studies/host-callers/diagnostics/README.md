@@ -1,19 +1,20 @@
 # Host trial diagnostics
 
 [Export the trial packages](../README.md#reproduce-the-trials) and produce
-their coverage reports first. From the workspace root, run
+their coverage reports first, with the programs of
+[trials.sh](../trials.sh) and [core.sh](../../core.sh) in the same `work`
+directory. From the workspace root, run
 
 ```sh
-python3 -B libraries/studies/host-callers/diagnostics/check.py \
+sh libraries/studies/host-callers/diagnostics/check.sh "$work/trials" "$work/core" \
     "$work/iroha_config" "$work/iroha" "$work/iroha_p2p"
 ```
 
-The [runner](check.py) builds the Makoto front end, goal generator,
-interpreter and [inspector](inspect.mkt) from this checkout with
-[core.sh](../../core.sh). [Bootstrap the toolchain](../../../../toolchain/README.md#start-without-rust)
+The [runner](check.sh) takes the trials program and the directory with
+the Makoto front end, goal generator, interpreter and [inspector](inspect.mkt)
+that `core.sh` builds from this checkout. [Bootstrap the toolchain](../../../../toolchain/README.md#start-without-rust)
 first, and set `BIN` when it is not in `target/toolchain`. Use a fixed
-source revision for the compiler and the diagnostic. The optional
-`--tools DIR` takes a directory that `core.sh` has already filled.
+source revision for the compiler and the diagnostic.
 Pass `--require-complete` to fail when a report has open proof obligations
 or the package specification check has outstanding requirements.
 
@@ -44,12 +45,12 @@ program. It checks the order
 against the coverage report. The file includes all modules even when a
 regression check selects only some of them.
 
-To turn the TSV into a [file-level report](remaining.py), give the
+To turn the TSV into a [file-level report](remaining.sh), give the
 exports in the same order used to write the TSV. For example, after
 running the command above with `--open-goals "$work/open.tsv"`, run
 
 ```sh
-python3 -B libraries/studies/host-callers/diagnostics/remaining.py \
+sh libraries/studies/host-callers/diagnostics/remaining.sh "$work/trials" \
     --open-goals "$work/open.tsv" --output "$work/remaining.md" \
     "$work/iroha_config" "$work/iroha" "$work/iroha_p2p"
 ```
@@ -198,7 +199,7 @@ With the same exported configuration tree and its coverage report, run
 
 ```sh
 study=libraries/studies/host-callers/diagnostics
-python3 -B "$study/check.py" --config-regressions "$work/iroha_config"
+sh "$study/check.sh" "$work/trials" "$work/core" --config-regressions "$work/iroha_config"
 sh "$study/compare.sh" numeric_frame "$work/iroha"
 sh libraries/studies/proofs.sh "$work/proofs"
 sh libraries/studies/controls.sh target/release/kamotsu "$work/proofs" \
@@ -232,7 +233,7 @@ and the coverage reports of those exports. The strengthened exports pin
 contract models, so the front end refuses most of these edits there with
 U0009 before it generates any goal.
 
-To run just the reader boundary checks, use `check.py --check-paths`
+To run just the reader boundary checks, use `check.sh --check-paths`
 with the exported configuration directory. No coverage report is needed.
 The diagnostic sets the interpreter's scratch budget to zero to observe
 the first allocation before any filesystem access. For each reader it
@@ -276,7 +277,7 @@ After exporting the client and peer and generating coverage reports, run
 
 ```sh
 study=libraries/studies/host-callers/diagnostics
-python3 -B "$study/check.py" --record-regressions "$work/iroha" "$work/iroha_p2p"
+sh "$study/check.sh" "$work/trials" "$work/core" --record-regressions "$work/iroha" "$work/iroha_p2p"
 sh libraries/studies/controls.sh target/release/kamotsu "$work/proofs" \
     "$work/iroha/iroha" "$work/iroha/coverage.json" "$study/controls/records.tsv"
 ```
@@ -337,7 +338,7 @@ and decimal formatting. Use `--all-regressions` to check them together.
 
 ```sh
 diag=libraries/studies/host-callers/diagnostics
-python3 -B "$diag/check.py" --interface-regressions "$work/iroha" "$work/iroha_p2p"
+sh "$diag/check.sh" "$work/trials" "$work/core" --interface-regressions "$work/iroha" "$work/iroha_p2p"
 sh libraries/studies/controls.sh target/release/kamotsu "$work/proofs" \
     "$work/iroha/iroha" "$work/iroha/coverage.json" "$diag/controls/interfaces.tsv"
 sh libraries/studies/controls.sh target/release/kamotsu "$work/proofs" \
@@ -400,7 +401,7 @@ also writes all open obligations outside the selected modules.
 ```sh
 diag=libraries/studies/host-callers/diagnostics
 kamotsu="$PWD/target/release/kamotsu"
-python3 -B "$diag/check.py" --boundary-regressions --open-goals "$work/readers.tsv" \
+sh "$diag/check.sh" "$work/trials" "$work/core" --boundary-regressions --open-goals "$work/readers.tsv" \
     "$work/iroha" "$work/iroha_p2p"
 sh libraries/studies/controls.sh "$kamotsu" "$work/proofs" \
     "$work/iroha/iroha" "$work/iroha/coverage.json" "$diag/controls/wire.tsv"
@@ -692,7 +693,7 @@ compiler and the libraries used to build the drivers at one revision.
 ```sh
 diag=libraries/studies/host-callers/diagnostics
 kamotsu=target/release/kamotsu
-python3 -B "$diag/check.py" --stream-regressions --open-goals "$work/streams.tsv" \
+sh "$diag/check.sh" "$work/trials" "$work/core" --stream-regressions --open-goals "$work/streams.tsv" \
     "$work/iroha" "$work/iroha_p2p"
 sh libraries/studies/controls.sh "$kamotsu" "$work/proofs" \
     "$work/iroha/iroha" "$work/iroha/coverage.json" "$diag/controls/digests.tsv"
@@ -814,7 +815,7 @@ also need SM3 in Python's `hashlib`. Run the following from the workspace root.
 ```sh
 diag=libraries/studies/host-callers/diagnostics
 kamotsu=target/release/kamotsu
-python3 -B "$diag/check.py" --shared-regressions "$work/iroha" "$work/iroha_p2p"
+sh "$diag/check.sh" "$work/trials" "$work/core" --shared-regressions "$work/iroha" "$work/iroha_p2p"
 for root in iroha iroha_p2p; do
     python3 -B "$diag/shared.py" "$work/$root"
 done
@@ -893,7 +894,7 @@ need only the exported source directories.
 
 ```sh
 study=libraries/studies/host-callers/diagnostics
-python3 -B "$study/check.py" --consensus-regressions --open-goals "$work/callers.tsv" \
+sh "$study/check.sh" "$work/trials" "$work/core" --consensus-regressions --open-goals "$work/callers.tsv" \
     "$work/iroha" "$work/iroha_p2p"
 sh libraries/studies/controls.sh target/release/kamotsu "$work/proofs" \
     "$work/iroha/iroha" "$work/iroha/coverage.json" "$study/controls/consensus.tsv"

@@ -1,7 +1,6 @@
 """Offline regression tests for the trial source inventory and coverage counts."""
 import base64
 from contextlib import redirect_stdout
-import csv
 import gzip
 import hashlib
 from io import StringIO
@@ -10,6 +9,7 @@ import lzma
 from pathlib import Path
 import re
 import subprocess
+import sys
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 import unittest
@@ -21,17 +21,16 @@ if __package__:
     from .diagnostics import authority, ciphers, shared
     from .diagnostics import block_compare, peer_bytes, peer_compare, signer_compare
     from .diagnostics import row_compare, version_compare, wire_compare
-    from .diagnostics.check import (check_baseline, check_comparisons, check_linked, check_record_comparisons,
-                                    compile_driver, open_inventory, regression_files)
+    from .diagnostics.check import check_comparisons, compile_driver
 else:
     import export
     import report
+    sys.path.insert(0, str(Path(__file__).resolve().parents[3]))
     from diagnostics import check
     from diagnostics import authority, ciphers, shared
     from diagnostics import block_compare, peer_bytes, peer_compare, signer_compare
     from diagnostics import row_compare, version_compare, wire_compare
-    from diagnostics.check import (check_baseline, check_comparisons, check_linked, check_record_comparisons,
-                                    compile_driver, open_inventory, regression_files)
+    from diagnostics.check import check_comparisons, compile_driver
 
 from libraries.studies import qualification
 
@@ -589,14 +588,6 @@ class ReferenceCases(unittest.TestCase):
         self.assertEqual(ciphers.poly1305(key, b"Cryptographic Forum Research Group").hex(),
                          "a8061dc1305136c6c22b8baf0c0127a9")
 
-    def test_record_driver_must_check_contracts_on_every_case(self):
-        checked = expected = "1172 single and 60 batch replies matched (6 accepted, 1232 with contracts)"
-        check_record_comparisons(checked + "\n", expected)
-        for broken in ("", checked.replace("1232", "65"), checked.replace("6 accepted", "0 accepted"),
-                       checked + " trailing text", checked + "\n6 accepted"):
-            with self.assertRaisesRegex(ValueError, "full record comparison"):
-                check_record_comparisons(broken, expected)
-
     def test_prebuilt_driver_must_report_every_operation_once(self):
         output = "3 tests, 4 examples\nread matched 2 calls\nwrite matched 1 case\n"
         expected = {"read": 2, "write": 1}
@@ -649,7 +640,7 @@ class ReferenceCases(unittest.TestCase):
             self.assertEqual(int(fields[1]), ok)
 
 
-class TrialReport(unittest.TestCase):
+class ExportCases(unittest.TestCase):
     def setUp(self):
         tmp = TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
@@ -670,127 +661,19 @@ class TrialReport(unittest.TestCase):
         (dep / "Kotowari.toml").write_bytes(b"[policy]\n")
         (dep / "proofs/config").mkdir(parents=True)
         (dep / "proofs/config/read.proof").write_bytes(b"proof\n")
-        self.data = dict(package="iroha_p2p", source_tree=TREE, profile="makoto-linear/4",
-                         definition_admission_error=None, unadmitted_definitions=[],
-                         total=2, replayed=1, open=1, translation_counts={"direct": 1},
-                         open_reasons={"no evidence": 1},
-                         obligations=[row("peer::run#s1.assert.1", True),
-                                      row("config::read#s1.assert.1", False)])
 
-    def summary(self, complete=False, module=(), closed_tests=False, **changes):
-        (self.root / "coverage.json").write_text(json.dumps(self.data | changes))
-        with redirect_stdout(StringIO()) as output:
-            report.summarize(SimpleNamespace(export=self.root, previous=None, shared_with=None,
-                                             module=module, require_complete=complete, closed_tests=closed_tests))
-        return output.getvalue()
-
-    def closed_trial(self):
-        export.select_closed_tests(self.root, "iroha_p2p")
-        done, pending = self.data["obligations"]
-        done = done | dict(translation="closed_test", evidence_profile="makoto-linear/5",
-                           goal_digest="sha256:" + "1" * 64, modular_goal_digest="sha256:" + "2" * 64,
-                           test_reduction=dict(steps=12, visits=1))
-        return dict(profile="makoto-linear/5", source_tree=report.inventory(self.root)[2],
-                    obligations=[done, pending], translation_counts={"closed_test": 1})
-
-    def test_closed_tests_selects_only_the_root_and_requires_matching_coverage(self):
+    def test_closed_tests_selects_only_the_root(self):
         before = {f: f.read_bytes() for f in self.root.rglob("*") if f.is_file()}
-        with self.assertRaisesRegex(ValueError, "Expected makoto-linear/5"):
-            self.summary(closed_tests=True)
-        changes = self.closed_trial()
+        export.select_closed_tests(self.root, "iroha_p2p")
         root = self.root / "iroha_p2p/Kamotsu.toml"
         before[root] = before[root].replace(b"makoto-linear/4", b"makoto-linear/5")
         self.assertEqual(before, {f: f.read_bytes() for f in before})
-        self.assertNotEqual(changes["source_tree"], TREE)
+        self.assertNotEqual(report.inventory(self.root)[2], TREE)
         with self.assertRaisesRegex(ValueError, "Expected the original"):
             export.select_closed_tests(self.root, "iroha_p2p")
-        with self.assertRaisesRegex(ValueError, "Expected makoto-linear/4"):
-            self.summary(**changes)
-        with self.assertRaisesRegex(ValueError, "Expected makoto-linear/5"):
-            self.summary(closed_tests=True, source_tree=changes["source_tree"])
-        self.assertIn("1 replayed by closed test reduction", self.summary(closed_tests=True, **changes))
-        with self.assertRaisesRegex(ValueError, "1 open"):
-            self.summary(closed_tests=True, complete=True, **changes)
-        with patch.object(check.subprocess, "run") as run, redirect_stdout(StringIO()):
-            with self.assertRaisesRegex(ValueError, "Expected makoto-linear/4"):
-                check.inspect("trial", self.root, {})
-            run.assert_not_called()
-            run.return_value.stdout = "iroha_p2p\t2 goals\t1 public functions\n"
-            self.assertTrue(check.inspect("trial", self.root, {}, profile="makoto-linear/5"))
-            self.assertIn(changes["obligations"][0]["goal_digest"], run.call_args.kwargs["input"])
         root.write_bytes(before[root].replace(b"makoto-linear/5", b"makoto-linear/6"))
         with self.assertRaisesRegex(ValueError, "explicit 0.2.0"):
-            self.summary(closed_tests=True, **changes)
-
-    def test_closed_test_details_require_a_distinct_modular_goal_and_reduction_counts(self):
-        changes = self.closed_trial()
-        done, pending = changes["obligations"]
-        for delta in [
-            {"modular_goal_digest": None}, {"modular_goal_digest": done["goal_digest"]},
-            {"modular_goal_digest": "wrong"}, {"class": "postcondition"},
-            {"evidence_profile": "makoto-linear/4"}, {"test_reduction": None},
-            {"test_reduction": {"steps": 1}}, {"test_reduction": {"steps": True, "visits": 1}},
-            {"test_reduction": {"steps": 12, "visits": -1}},
-            {"test_reduction": {"steps": 12, "visits": 12}},
-            {"test_reduction": {"steps": 100_000_001, "visits": 0}},
-            {"test_reduction": {"steps": 0, "visits": 0}},
-            {"test_reduction": {"steps": 2**64, "visits": 1}},
-        ]:
-            with self.subTest(delta=delta), self.assertRaises(ValueError):
-                self.summary(closed_tests=True, **(changes | {"obligations": [done | delta, pending]}))
-        done["test_reduction"]["visits"] = 0
-        self.assertIn("1 with zero visits", self.summary(closed_tests=True, **changes))
-        direct = done | {"translation": "direct"}
-        changes.update(obligations=[direct, pending], translation_counts={"direct": 1})
-        with self.assertRaisesRegex(ValueError, "Unexpected test reduction"):
-            self.summary(closed_tests=True, **changes)
-        del direct["test_reduction"]
-        with self.assertRaisesRegex(ValueError, "Wrong evidence profile"):
-            self.summary(closed_tests=True, **changes)
-        direct["evidence_profile"] = "makoto-linear/4"
-        self.assertIn("0 replayed by closed test reduction", self.summary(closed_tests=True, **changes))
-        direct["evidence_profile"] = "makoto-linear/4-closed-constructor/1"
-        self.assertIn("0 replayed by closed test reduction", self.summary(closed_tests=True, **changes))
-
-    def test_linked_goals_and_strict_mode(self):
-        self.assertIn("1/2 including dependencies, 1/1 in the root modules", self.summary())
-        with self.assertRaisesRegex(ValueError, "1 open"):
-            self.summary(complete=True)
-        with self.assertRaisesRegex(ValueError, "Expected coverage for iroha_p2p"):
-            self.summary(package="iroha_config")
-        for changes in [{"total": 1}, {"replayed": True}, {"unadmitted_definitions": ["config::read"]},
-                        {"obligations": [self.data["obligations"][0]] * 2}]:
-            with self.subTest(changes=changes), self.assertRaises(ValueError):
-                self.summary(**changes)
-
-    def test_replay_counts_require_corresponding_evidence_and_reasons(self):
-        done, pending = self.data["obligations"]
-        for changes in [
-            {"translation_counts": {"direct": True}},
-            {"translation_counts": {"tree": 1}},
-            {"open_reasons": {}},
-            {"open_reasons": {"no evidence": 1, "other": 0}},
-            {"obligations": [done | {"evidence_profile": ""}, pending]},
-            {"obligations": [done | {"translation": None}, pending]},
-            {"obligations": [done, pending | {"translation": "direct"}]},
-            {"obligations": [done, pending | {"evidence_profile": "makoto-linear/4"}]},
-            {"obligations": [done, pending | {"open_reason": " "}]},
-        ]:
-            with self.subTest(changes=changes), self.assertRaises(ValueError):
-                self.summary(**changes)
-        completed = pending | {"open_reason": None, "replayed": True}
-        with self.assertRaisesRegex(ValueError, "Missing replay details"):
-            self.summary(complete=True, obligations=[done, completed], replayed=2, open=0,
-                         translation_counts={"direct": 2}, open_reasons={})
-
-    def test_module_details_keep_the_full_gate(self):
-        output = self.summary(module=["peer", "config"])
-        self.assertIn("peer replayed 1/1, open by class none", output)
-        self.assertIn("config replayed 0/1, open by class 1 assert", output)
-        with self.assertRaisesRegex(ValueError, "1 open"):
-            self.summary(complete=True, module=["peer"])
-        with self.assertRaisesRegex(ValueError, "No obligations"):
-            self.summary(module=["conf"])
+            export.select_closed_tests(self.root, "iroha_p2p")
 
     def test_current_tree_covers_both_libraries(self):
         self.assertEqual(report.inventory(self.root), ("iroha_p2p", {"peer"}, TREE))
@@ -799,191 +682,8 @@ class TrialReport(unittest.TestCase):
                 with self.subTest(file=file):
                     original = file.read_bytes()
                     file.write_bytes(original + b"\n")
-                    with self.assertRaisesRegex(ValueError, "Source tree mismatch"):
-                        self.summary()
+                    self.assertNotEqual(report.inventory(self.root)[2], TREE)
                     file.write_bytes(original)
-
-    def test_changed_goals_retirements_and_regressions(self):
-        old = {k: row(k, False) for k in ["closed", "changed", "retired"]}
-        new = {"closed": row("closed", True), "changed": row("changed", True, "b"),
-               "new": row("new", False)}
-        with redirect_stdout(StringIO()) as output:
-            report.compare(old, new)
-            self.assertIn("1 unchanged goals closed, 1 previously open IDs replayed", output.getvalue())
-            self.assertIn("1 retired while open, 1 new open IDs, 0 reopened", output.getvalue())
-            with self.assertRaisesRegex(ValueError, "reopened"):
-                report.compare(new, old)
-
-    def test_open_changes_distinguishes_replays_from_retirements_even_on_regression(self):
-        before = {k: row(k, k == "reopened") for k in ("gained", "reopened", "retired", "pending")}
-        after = {k: row(k, k == "gained", "b") for k in ("gained", "new", "pending", "reopened")}
-        after["gained"]["class"] = "bounds"
-        path = self.root / "changes.tsv"
-        with redirect_stdout(StringIO()), self.assertRaisesRegex(ValueError, "reopened"):
-            report.compare(before, after, open_changes=path)
-        with path.open() as stream:
-            self.assertEqual(list(csv.reader(stream, delimiter="\t"))[1:], [
-                ["gained", "open", "assert", "a", "replayed", "bounds", "b"],
-                ["new", "absent", "", "", "open", "assert", "b"],
-                ["reopened", "replayed", "assert", "a", "open", "assert", "b"],
-                ["retired", "open", "assert", "a", "absent", "", ""],
-            ])
-        with redirect_stdout(StringIO()), self.assertRaises(FileExistsError):
-            report.compare(after, after, open_changes=path)
-
-    def test_shared_requires_the_same_class_and_all_outcomes_open(self):
-        keys = ["mod::same", "mod::changed", "mod::different_class", "mod::proved"]
-        reports = {name: {k: row(k, False) for k in keys} for name in ("client", "config", "peer")}
-        reports["peer"]["mod::changed"] = row("mod::changed", False, "b")
-        reports["config"]["mod::different_class"]["class"] = "bounds"
-        reports["client"]["mod::proved"] = row("mod::proved", True)
-        with redirect_stdout(StringIO()) as output:
-            report.shared(reports)
-        self.assertIn("2 common open IDs with matching classes, 1 with identical goal", output.getvalue())
-        self.assertIn("mod (2)", output.getvalue())
-
-    def test_configuration_rejects_traded_gaps_and_changed_inventories(self):
-        rows = {r["id"]: r for r in self.data["obligations"]}
-        first, second = rows
-        baseline = {
-            "ordered_ids_and_classes": hashlib.sha256(
-                f"{first}\tassert\n{second}\tassert\n".encode()).hexdigest(),
-            "open_assertions": [second], "unpaired": ["config::read"], "public_functions": 1,
-            "tests": 1, "examples": 2,
-        }
-        cases = "all cases\t1 tests\t2 examples\t42 steps\t3 checks held"
-        header = "iroha_config\t2 goals\t1 public functions"
-        lines = [header, "O0913\tmissing\tconfig::read", cases]
-        check_baseline(rows, lines, baseline)
-        check_baseline(rows | {second: row(second, True)}, [header, cases], baseline)
-        with self.assertRaisesRegex(ValueError, "public function count"):
-            check_baseline(rows, [header.replace("1 public", "0 public"), cases], baseline)
-        traded = {first: row(first, False), second: row(second, True)}
-        with self.assertRaisesRegex(ValueError, "New open"):
-            check_baseline(traded, lines, baseline)
-        with self.assertRaisesRegex(ValueError, "specification"):
-            check_baseline(rows, [header, "O0914\tmissing\tpeer::run", cases], baseline)
-        with self.assertRaisesRegex(ValueError, "case counts"):
-            check_baseline(rows, lines[:-1], baseline)
-        for altered in (dict(reversed(list(rows.items()))), {first: rows[first]},
-                        rows | {first: rows[first] | {"class": "bounds"}}):
-            with self.assertRaisesRegex(ValueError, "IDs and classes"):
-                check_baseline(altered, lines, baseline)
-
-    def test_all_regressions_selects_the_correct_program_once_per_scope(self):
-        self.assertEqual(regression_files("iroha_config", "all"), ["configuration.json"])
-        for name in ("iroha", "iroha_p2p"):
-            files = ["records.json", "consensus.json", f"shared-{name}.json",
-                     f"streams-{name}.json", f"boundaries-{name}.json", f"interfaces-{name}.json"]
-            self.assertEqual(regression_files(name, "all"), files)
-            self.assertEqual(regression_files(name, "boundaries"), files[-2:-1])
-            self.assertEqual(regression_files(name, "interfaces"), files[-1:])
-            diagnostics = Path(__file__).parent / "diagnostics"
-            covered = set()
-            for filename in files:
-                document = json.loads((diagnostics / filename).read_bytes())
-                self.assertTrue(document["modules"])
-                self.assertEqual(len(set(document["modules"])), len(document["modules"]))
-                covered.update(document["modules"])
-                for key in document["unpaired"] + document.get("open_goals", document.get("open_assertions", [])):
-                    self.assertIn(key.partition("::")[0], document["modules"])
-            remainder = json.loads((diagnostics / f"linked-{name}.json").read_bytes())
-            self.assertNotIn("modules", remainder)
-            self.assertRegex(remainder["ordered_ids_and_classes"], r"^[0-9a-f]{64}$")
-            self.assertIs(type(remainder["public_functions"]), int)
-            self.assertGreater(remainder["public_functions"], 0)
-            for field in ("unpaired", "open_goals"):
-                self.assertEqual(remainder[field], sorted(set(remainder[field])))
-                for key in remainder[field]:
-                    self.assertNotIn(key.partition("::")[0], covered)
-        for name, scope in (("iroha_config", "boundaries"), ("iroha_p2p", "configuration"),
-                            ("unknown", "all"), ("iroha", "missing")):
-            with self.assertRaises(ValueError):
-                regression_files(name, scope)
-
-    def test_no_host_trial_exempts_a_public_function_from_paired_examples(self):
-        diagnostics = Path(__file__).parent / "diagnostics"
-        files = {"linked-iroha.json", "linked-iroha_p2p.json"}
-        for name in ("iroha_config", "iroha", "iroha_p2p"):
-            files.update(regression_files(name, "all"))
-        for filename in sorted(files):
-            with self.subTest(filename=filename):
-                baseline = json.loads((diagnostics / filename).read_bytes())
-                self.assertEqual(baseline["unpaired"], [])
-
-    def test_all_regressions_cover_unselected_modules_and_the_public_surface(self):
-        keys = ("shared::one#s1.assert.1", "other::two#s5.assert.1", "other::three#s8.assert.1")
-        rows = {key: row(key, key == keys[2]) for key in keys}
-        scopes = [{"modules": ["shared"], "open_assertions": [keys[0]], "unpaired": ["shared::one"]}]
-        remainder = {
-            "ordered_ids_and_classes": hashlib.sha256(
-                "".join(f"{key}\tassert\n" for key in keys).encode()).hexdigest(),
-            "open_goals": [keys[1]], "unpaired": ["other::two"], "public_functions": 3,
-        }
-        lines = ["caller\t3 goals\t3 public functions", "O0913\tmissing\tshared::one",
-                 "O0914\tmissing\tother::two"]
-        check_linked(rows, lines, scopes, remainder)
-        improved = rows | {keys[1]: row(keys[1], True)}
-        check_linked(improved, lines[:1], scopes, remainder)
-        with self.assertRaisesRegex(ValueError, "New open"):
-            check_linked(improved | {keys[2]: row(keys[2], False)}, lines, scopes, remainder)
-        with self.assertRaisesRegex(ValueError, "specification gap"):
-            check_linked(rows, lines + ["O0913\tmissing\tother::three"], scopes, remainder)
-        with self.assertRaisesRegex(ValueError, "public function"):
-            check_linked(rows, ["caller\t3 goals\t2 public functions"], scopes, remainder)
-        with self.assertRaisesRegex(ValueError, "module baseline"):
-            check_linked(rows, lines, scopes, remainder | {"open_goals": list(keys[:2])})
-        with self.assertRaisesRegex(ValueError, "every module"):
-            check_linked(rows, lines, scopes, remainder | {"modules": ["shared"]})
-        with self.assertRaisesRegex(ValueError, "IDs and classes"):
-            check_linked(dict(reversed(rows.items())), lines, scopes, remainder)
-
-    def test_record_regressions_are_scoped_to_whole_modules(self):
-        key = "keyed_schema::reopen#s1.assert.1"
-        baseline = {
-            "ordered_ids_and_classes": hashlib.sha256(f"{key}\tassert\n".encode()).hexdigest(),
-            "open_assertions": [], "unpaired": [], "modules": ["keyed_schema"],
-        }
-        rows = {key: row(key, True), "keyed_schema_client::read": row("other", False)}
-        lines = ["inventory", "O0913\tmissing\tkeyed_schema_client::read"]
-        check_baseline(rows, lines, baseline)
-        with self.assertRaisesRegex(ValueError, "IDs and classes"):
-            check_baseline({}, lines, baseline)
-        with self.assertRaisesRegex(ValueError, "New open"):
-            check_baseline({key: row(key, False)}, lines, baseline)
-        for code, category in [("O0913", "missing"), ("O0914", "open")]:
-            with self.assertRaisesRegex(ValueError, "specification"):
-                check_baseline(rows, lines + [f"{code}\t{category}\tkeyed_schema::reopen"], baseline)
-
-    def test_consensus_baseline_keeps_each_allowed_gap_in_its_module(self):
-        keys = ["sumeragi::read_roster#s47.invariant_preserved.3", "qc_wire::test#s1.assert.1"]
-        rows = {keys[0]: row(keys[0], True) | {"class": "invariant_preserved"}, keys[1]: row(keys[1], False)}
-        baseline = {
-            "modules": ["qc_wire", "sumeragi"],
-            "ordered_ids_and_classes": hashlib.sha256(
-                f"{keys[0]}\tinvariant_preserved\n{keys[1]}\tassert\n".encode()).hexdigest(),
-            "unpaired": ["qc_wire::verify"], "open_assertions": keys[1:],
-        }
-        lines = ["inventory", "O0913\tmissing\tqc_wire::verify", "O0914\tmissing\tsumeragi_client::verify"]
-        check_baseline(rows, lines, baseline)
-        check_baseline(rows | {keys[1]: row(keys[1], True)}, ["inventory"], baseline)
-        with self.assertRaisesRegex(ValueError, "specification"):
-            check_baseline(rows, lines + ["O0914\tmissing\tsumeragi::verify"], baseline)
-        with self.assertRaisesRegex(ValueError, "New open"):
-            check_baseline(rows | {keys[0]: rows[keys[0]] | {"replayed": False}}, lines, baseline)
-
-    def test_stream_inventory_preserves_individual_postconditions(self):
-        first, second = ("hex::encode#s2.postcondition.1", "hex::encode#s2.postcondition.2")
-        rows = {key: row(key, key == second) | {"class": "postcondition"} for key in (first, second)}
-        baseline = {
-            "modules": ["hex"], "open_goals": [first], "unpaired": [],
-            "ordered_ids_and_classes": hashlib.sha256(
-                f"{first}\tpostcondition\n{second}\tpostcondition\n".encode()).hexdigest(),
-        }
-        check_baseline(rows, ["inventory"], baseline)
-        with self.assertRaisesRegex(ValueError, "New open"):
-            check_baseline({key: item | {"replayed": key == first} for key, item in rows.items()},
-                           ["inventory"], baseline)
 
     def test_driver_can_be_built_beside_an_exported_package_of_the_same_name(self):
         (self.root / "blake3").mkdir()
@@ -1011,22 +711,6 @@ class TrialReport(unittest.TestCase):
                 else:
                     self.assertEqual(check.run_driver(driver, "bytes", TREE, b"cases\n", self.root),
                                      "bytes\ncases\n")
-
-    def test_open_inventory_rejects_omissions_reordering_and_proved_ids(self):
-        keys = ["peer::run#s1.assert.1", "config::read#s1.assert.1", "peer::proved#d.spec_wf.1"]
-        rows = {key: row(key, key == keys[-1]) for key in keys}
-        lines = [f"open goal\t{keys[0]}\ttest\tsrc/peer.mkt:12:1",
-                 f"open goal\t{keys[1]}\tfunction\tsrc/config.mkt:4:2"]
-
-        def inventory(entries):
-            return list(open_inventory("iroha_p2p", {"peer"}, rows, ["inventory", *entries]))
-
-        records = inventory(lines)
-        self.assertEqual(records[0][1:4], ("root", "test", "src/peer.mkt:12:1"))
-        self.assertEqual(records[1][1:4], ("dependency", "function", "src/config.mkt:4:2"))
-        for altered in (lines[1:], lines[::-1], lines * 2, lines + [f"open goal\t{keys[-1]}\tfunction\tgenerated"]):
-            with self.assertRaisesRegex(ValueError, "Wrong open goal inventory"):
-                inventory(altered)
 
 
 if __name__ == "__main__":
