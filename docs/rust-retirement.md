@@ -61,6 +61,16 @@ The Windows job uses the checked-in cases,
 build options and byte order snapshot. The POSIX job regenerates and
 compares them. The library suites require local source packages.
 
+## Python tools in formal verification
+
+No Python file remains under `formal/`. The Core, ARM64, Arm model, S1 and
+Windows audits run Makoto readers from POSIX shell. Lean, `leanchecker`, the
+RUP readers, Z3 and the emulators are still separate programs. The
+[verification ledger](native-proof-tasks.md#verification-drivers-without-python-on-2026-12-31)
+lists the drivers, how each was compared with its Python original, and the
+archives that have not been replayed yet. The remaining Python programs are
+benchmark drivers under `crates/`, scripts and library studies.
+
 ## Repeat the checks
 
 Start at the repository root with a [bootstrapped seed](../selfhost/README.md#start-without-rust),

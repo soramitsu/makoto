@@ -5352,6 +5352,55 @@ in a record with two or more vectors. Three postconditions of
 `std::source_text::find_marker` stayed open with the verifier used here, so
 `semantics_records` was checked with the previous version of that module.
 
+### Verification drivers without Python on 2026-12-31
+
+The last 89 Python files under `formal/` are retired. Makoto readers make
+the decisions and POSIX shell starts the programs. Each driver takes the
+options of the Python program it replaced, unless its guide says otherwise.
+A run fails when a program ends with status 0 but prints nothing where an
+answer is required. Python remains in the benchmarks under `crates/`, in
+`scripts/` and in the libraries.
+
+```sh
+git ls-files 'formal/*.py' | wc -l
+sh formal/native/binding_controls/run.sh
+sh formal/native/core_equivalence/test.sh
+sh formal/native/core_observer/verify.sh
+bash formal/native/closed_fixtures/verify.sh
+d=formal/native/reconciliation
+sh "$d/step_control/drivers.sh"
+sh "$d/isa_checks/test.sh"
+sh "$d/vector_caller.sh" --controls
+sh formal/native/windows/host/test.sh
+```
+
+The comparisons ran the unmodified Python programs beside the new ones on
+the same inputs, with random changes that both had to judge alike. Most
+archived packets, images and models named below are not in this checkout.
+Those comparisons used synthetic or modeled inputs and establish equal
+behavior of the two versions. They do not reproduce an issued digest.
+
+| Drivers | Compared | Open |
+| --- | --- | --- |
+| Core and ARM64 model: `core_verify.sh`, `core_observe.sh`, `core_closed.sh`, `fixture_trace.sh`, `encoder_frame.sh` | The same 50 theorems and 98 refusals on two linked libraries | Five entries whose term graphs exceed 20 seconds, the issued service images, a timed String benchmark and `core_closed.sh edits` on a library with the three changed routines |
+| Instruction bodies: `decode_bodies.sh`, `memory_sources.sh`, `body_scratch.sh` | The same bytes for an inventory of 971 sites and 808 requests from the pinned model | The retail evidence bundle and its digests |
+| Translation and security: `security_replay.sh`, `register_projection.sh` | The same twelve modules, axiom reports and records on controlled inputs | The issued packet and its model |
+| Operand proofs: `operand_proofs.sh` | All 44 stages on a substitute model. The `--interaction` report has its recorded digest with Lean | The recorded digests of the other 43 stages |
+| Compiled bodies and flags: `semantics_ir.sh`, `semantics_bodies.sh`, `semantics_flags.sh`, `semantics_threaded.sh`, `semantics_link.sh` | Listings, tables and reports on extracted listings and changed images | The pinned listings and archives of 22 December |
+| Step wrappers: `top_control.sh`, `top_variant.sh`, `thumb_reset.sh`, `thumb_condition.sh` | Complete packets on two small models and 47 refused edits | The two pinned Arm emissions |
+| Regenerated model: `regenerated_run.sh`, `regenerated_projection.sh`, `regenerated_handlers.sh`, `regenerated_controls.sh`, `branch_helpers.sh`, `memory_calls.sh` | Four fresh recordings and 2,108 changed helper pairs | The issued branch and memory archives |
+| Joint builds and effects: `effect_graph.sh`, `effect_vector.sh`, `integrated_build.sh`, `integrated_float_trials.sh`, `integrated_proof.sh` | Archives and streams on substitute translations | The issued archives, and complete comparisons of `--run-vectors --vector`, `--bits`, `--run-fixed` and `--run-decoder` |
+| Runtime replay: `runtime_replay.sh`, `runtime_repair.sh`, `concrete_replay.sh`, `closure_execution.sh` | Recorded sets on modeled packets | The issued packets |
+| Archives: `semantics_packet.sh`, `dispatch_archive.sh`, `dispatch_audit.sh`, `terminal_boot.sh`, `assurance_packet.sh` | Modeled packets and changed archives | Every issued packet, and most Lean replays with the real programs |
+| Adaptive batches: `batch_paths.sh`, `vector_scalar.sh`, `lifetime_archive.sh`, `batch_image.sh` | Reports on synthetic inputs | The measured images and their certificates |
+| Instruction audits: [`isa_checks`](../formal/native/reconciliation/isa_checks/README.md) | All 210 recorded observations and complete reports on modeled images | The linked image and its certificates. A silent RUP reader, `leanchecker` or `lean_schedule proof` is still accepted in `path_evidence.sh` and `projection/compile.sh` |
+| Vector batches: `vector_sail.sh`, `vector_segmented.sh`, `vector_caller.sh`, `qualify_collected.sh` | 401,281 instruction words, proof questions and reports with changed inputs | The measured links. The second disassembler is no longer an independent observation |
+| Windows hosts: `approval.sh`, `compare_targets.sh`, `receipt.sh`, `refine.sh`, `release_bundle.sh`, `scheduler.sh` | Modeled Windows inputs, schedule enumerators and archives of local releases | A first run on x86-64 and ARM64 Windows |
+
+The reader digests in `security_packet/readers.json` and
+`wrapper_records/readers.json` belong to this checkout. Renew them after a
+change to one of the listed readers. Digests of issued reports are kept.
+
 ### Relocated sites and counter continuation
 
 The [relocation reader](../formal/native/reconciliation/relocation/README.md)
