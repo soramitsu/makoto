@@ -65,7 +65,9 @@ if [ -n "$archive" ]; then
     proof_archive modules "$work/transcripts" .log >"$work/logs.json"
     report
     cmp -s "$work/report.json" "$old" || proof_die 'changed report'
-    echo "Matched $audited threaded proof records $(sha256 "$old")"
+    # echo would hide a digest that cannot be computed.
+    digest=$(sha256 "$old")
+    echo "Matched $audited threaded proof records $digest"
     finished=yes
     exit 0
 fi
@@ -138,6 +140,7 @@ while [ "$i" -lt "$total" ]; do
     i=$((i+1))
 done
 
+digest=$(sha256 "$work/report.json")
 if [ -n "$out" ]; then
     mkdir -p "$(dirname "$out")"
     mkdir "$out"
@@ -145,5 +148,5 @@ if [ -n "$out" ]; then
 fi
 echo "Checked $(jq '.threaded.modules | length' "$plan") new modules and rejected" \
     "$(jq '.threaded.proofs | length' "$plan") changed statements and" \
-    "$(jq '.threaded.changes | length' "$plan") changed functions. $(sha256 "$work/report.json")"
+    "$(jq '.threaded.changes | length' "$plan") changed functions. $digest"
 finished=yes

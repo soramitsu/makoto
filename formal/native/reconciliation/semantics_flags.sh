@@ -136,7 +136,9 @@ if [ -n "$archive" ]; then
     if ! holds "$archive" "$work/tmp/names" || ! holds "$archive/bodies" "$work/tmp/copies"; then
         proof_die 'archive inventory'
     fi
-    echo "Matched $(cat "$work/claims.json") proof records $(sha256 "$old")"
+    # echo would hide a digest that cannot be computed.
+    digest=$(sha256 "$old")
+    echo "Matched $(cat "$work/claims.json") proof records $digest"
     finished=yes
     exit 0
 fi
@@ -247,6 +249,7 @@ while [ "$i" -lt "$total" ]; do
 done
 
 report "$work/flags.current"
+digest=$(sha256 "$work/report.json")
 if [ -n "$out" ]; then
     mkdir -p "$(dirname "$out")"
     mkdir "$out" "$out/bodies"
@@ -255,5 +258,5 @@ if [ -n "$out" ]; then
 fi
 # shellcheck disable=SC2086
 set -- $modules
-echo "Checked $# new modules. Report $(sha256 "$work/report.json")"
+echo "Checked $# new modules. Report $digest"
 finished=yes
