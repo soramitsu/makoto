@@ -48,6 +48,14 @@ fn read_input() -> Vec<u8> uses alloc, io {
     out
 }
 
+// Both emit-core and core-obligations print a line feed after the JSON.
+// Accept the raw document or that single terminator. The canonical
+// readers must still see every other byte, including any extra space.
+fn document_end(data: &[u8]) -> usize {
+    if data.len() > 0 && data[data.len() - 1] == 10 { return data.len() - 1; }
+    data.len()
+}
+
 fn decode(text: &[u8]) -> Option<Image> uses alloc {
     let s = image::schema()?;
     let ty = wire::named(&s, b"Program")?;
@@ -330,13 +338,14 @@ fn work() -> Option<bool> uses alloc, env, fs, io {
     let text = read_file(&core_path)?;
     let report = read_file(&report_path)?;
     let linked = read_file(&linked_path)?;
-    let p = decode(&text)?;
+    let end = document_end(&text);
+    let p = decode(&text[0..end])?;
     let mut core = rel_core::empty();
-    if !rel_core::open(&text, &mut core) { return None; }
+    if !rel_core::open(&text[0..end], &mut core) { return None; }
     let inventory = read_input();
     let mut g = empty();
-    if !goals(&report, &inventory, &mut g) { return Some(false); }
-    Some(measure(&g, &p, &text, &core, &linked, &policy_path, detailed))
+    if !goals(&report[0..document_end(&report)], &inventory, &mut g) { return Some(false); }
+    Some(measure(&g, &p, &text[0..end], &core, &linked, &policy_path, detailed))
 }
 
 fn main() -> u8 uses alloc, env, fs, io {
