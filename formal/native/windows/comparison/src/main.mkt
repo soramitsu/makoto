@@ -18,6 +18,34 @@ use std::json_members::object;
 use std::json_members::overlay;
 use std::json_members::select_fields;
 
+// Split long sources so checked prefix comparisons stay within a small
+// leaf. The two ranges meet at mid and cover every byte exactly once.
+fn equal_range(a: &[u8], b: &[u8], lo: usize, hi: usize) -> bool
+    requires lo <= hi && hi <= a.len() && hi <= b.len()
+    ensures result ==> forall |j in lo..hi| a[j] == b[j]
+    decreases hi - lo
+{
+    if hi - lo <= 16 {
+        for i in lo..hi
+            invariant forall |j in lo..i| a[j] == b[j]
+        {
+            if a[i] != b[i] { return false; }
+        }
+        return true;
+    }
+    let mid = lo + (hi - lo) / 2;
+    if !equal_range(&a, &b, lo, mid) { return false; }
+    equal_range(&a, &b, mid, hi)
+}
+
+fn same_source(a: &[u8], b: &[u8]) -> bool
+    ensures result ==> a.len() == b.len()
+    ensures result ==> forall |j in 0..a.len()| a[j] == b[j]
+{
+    if a.len() != b.len() { return false; }
+    equal_range(&a, &b, 0, a.len())
+}
+
 fn origin(d:&[u8], arch:&[u8]) -> Option<Vec<u8>> uses alloc {
     let p = field(&d,0,&arch);
     if is_value(&d,p,b"{\"unsigned\":true}") { return std::bytes::copy(b"null"); }
@@ -240,7 +268,7 @@ fn run() -> Option<Vec<u8>> uses env,fs,alloc,io {
     let raw = read_argument(2,usize::MAX)?;
     if equal(&mode,b"source") {
         let other = read_argument(3,usize::MAX)?;
-        if !equal(&raw,&other) { return None; }
+        if !same_source(&raw,&other) { return None; }
         return std::bytes::copy(b"ok");
     }
     let d = std::json_order::sorted_ascii(&raw)?;
