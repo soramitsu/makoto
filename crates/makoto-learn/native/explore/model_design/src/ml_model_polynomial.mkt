@@ -1,0 +1,231 @@
+use ml_model_design::{Kind, Term, append};
+use ml_real::{EPSILON, frexp, ldexp, powi};
+use ml_sum::{Pair, accumulate, accumulate_product, total};
+use ml_vec::filled;
+use ml_vector::{all_finite, largest_abs};
+
+fn raise(x: &[f64], k: i32, out: &mut [f64])
+    requires out.len() == x.len()
+    ensures out.len() == old(out).len()
+{
+    for i in 0..x.len() {
+        out[i] = powi(x[i], k);
+    }
+}
+
+pub fn powers(d: &mut Design, x: &[f64], variable: usize, degree: usize) -> Result<(), Error> {
+    if x.len() != d.rows {
+        return Err(Error::Shape);
+    }
+    if degree > 1000 {
+        return Err(Error::Limit);
+    }
+    let mut column = filled(x.len(), 0.0)?;
+    raise(&x, degree as i32, &mut column);
+    // The highest power is the largest of those that can overflow.
+    if !all_finite(&column) || !all_finite(&x) {
+        return Err(Error::Domain);
+    }
+    let rows = d.rows;
+    for j in 0..degree
+        invariant d.rows == rows && column.len() == x.len()
+    {
+        let k = j + 1;
+        raise(&x, k as i32, &mut column);
+        append(&mut d, &column, Term { kind: Kind::Power, variable: variable, part: k })?;
+    }
+    Ok(())
+}
+
+/// The mean, compensated.
+fn mean(x: &[f64]) -> f64 {
+    let mut s = Pair { hi: 0.0, lo: 0.0 };
+    for i in 0..x.len() {
+        accumulate(&mut s, x[i]);
+    }
+    total(s) / x.len() as% f64
+}
+
+/// `out[i] = (x[i] - centre) 2^-exponent`.
+fn standardize(x: &[f64], centre: f64, exponent: i32, out: &mut [f64])
+    requires out.len() == x.len() && -2000 <= exponent && exponent <= 2000
+    ensures out.len() == old(out).len()
+{
+    for i in 0..x.len() {
+        out[i] = ldexp(x[i] - centre, -exponent);
+    }
+}
+
+fn square_sum(p: &[f64]) -> f64 {
+    let mut s = Pair { hi: 0.0, lo: 0.0 };
+    for i in 0..p.len() {
+        accumulate_product(&mut s, p[i], p[i]);
+    }
+    total(s)
+}
+
+/// The sum of `u p^2`.
+fn moment(u: &[f64], p: &[f64]) -> f64
+    requires u.len() == p.len()
+{
+    let mut s = Pair { hi: 0.0, lo: 0.0 };
+    for i in 0..p.len() {
+        accumulate_product(&mut s, u[i] * p[i], p[i]);
+    }
+    total(s)
+}
+
+/// One step of the recurrence: `(p, before)` becomes `((u - shift) p - factor before, p)`.
+fn advance(u: &[f64], shift: f64, factor: f64, p: &mut [f64], before: &mut [f64])
+    requires p.len() == u.len() && before.len() == u.len()
+    ensures p.len() == old(p).len()
+    ensures before.len() == old(before).len()
+{
+    for i in 0..u.len() {
+        let next = (u[i] - shift) * p[i] - factor * before[i];
+        before[i] = p[i];
+        p[i] = next;
+    }
+}
+
+/// Fill the coefficients. False when the points have too few different values.
+fn recur(
+    u: &[f64],
+    p: &mut [f64],
+    before: &mut [f64],
+    shifts: &mut [f64],
+    squares: &mut [f64],
+) -> bool
+    requires p.len() == u.len() && before.len() == u.len() && squares.len() == shifts.len() + 1
+    ensures shifts.len() == old(shifts).len()
+    ensures squares.len() == old(squares).len()
+{
+    // Rounding leaves about this share of a polynomial that is 0 on all points.
+    let least = 16.0 * EPSILON * u.len() as% f64;
+    squares[0] = square_sum(&p);
+    let mut factor = 0.0;
+    for k in 0..shifts.len()
+        invariant p.len() == u.len() && before.len() == u.len()
+        invariant squares.len() == shifts.len() + 1
+    {
+        shifts[k] = moment(&u, &p) / squares[k];
+        advance(&u, shifts[k], factor, &mut p, &mut before);
+        let size = square_sum(&p);
+        squares[k + 1] = size;
+        if !(size > least * least * squares[k]) {
+            return false;
+        }
+        factor = size / squares[k];
+    }
+    true
+}
+
+/// `e` when it can be the exponent of a spread.
+fn in_range(e: i32) -> bool
+    ensures result ==> -2000 <= e && e <= 2000
+{
+    e >= -2000 && e <= 2000
+}
+
+pub fn fit(x: &[f64], degree: usize) -> Result<Orthogonal, Error> {
+    let n = x.len();
+    if n == 0 || degree >= n || !all_finite(&x) {
+        return Err(Error::Domain);
+    }
+    let centre = mean(&x);
+    let mut u = filled(n, 0.0)?;
+    standardize(&x, centre, 0, &mut u);
+    let e = frexp(largest_abs(&u)).exponent;
+    if !in_range(e) || !all_finite(&u) {
+        return Err(Error::Domain);
+    }
+    standardize(&x, centre, e, &mut u);
+    let b = made(&u, degree, centre, e)?;
+    sealed(b, degree)
+}
+
+/// The polynomials on the points `u`, which are `(x - centre) 2^-exponent`.
+fn made(u: &[f64], degree: usize, centre: f64, exponent: i32) -> Result<Orthogonal, Error>
+    uses alloc
+{
+    if degree >= u.len() {
+        return Err(Error::Domain);
+    }
+    let mut p = filled(u.len(), 1.0)?;
+    let mut before = filled(u.len(), 0.0)?;
+    let mut shifts = filled(degree, 0.0)?;
+    let mut squares = filled(degree + 1, 0.0)?;
+    let fine = recur(&u, &mut p, &mut before, &mut shifts, &mut squares);
+    if !fine {
+        return Err(Error::Domain);
+    }
+    Ok(Orthogonal { centre: centre, exponent: exponent, shifts: shifts, squares: squares })
+}
+
+/// `b` after a test of its lengths.
+fn sealed(b: Orthogonal, degree: usize) -> Result<Orthogonal, Error>
+    ensures match result {
+        Ok(c) => c.shifts.len() == degree && c.squares.len() == degree + 1,
+        Err(_) => true,
+    }
+{
+    if b.shifts.len() != degree || b.squares.len() == 0 || b.squares.len() - 1 != degree {
+        return Err(Error::Shape);
+    }
+    Ok(b)
+}
+
+/// `out[i] = p[i] / size`.
+fn divided(p: &[f64], size: f64, out: &mut [f64])
+    requires out.len() == p.len()
+    ensures out.len() == old(out).len()
+{
+    for i in 0..p.len() {
+        out[i] = p[i] / size;
+    }
+}
+
+fn append_all(
+    d: &mut Design,
+    u: &[f64],
+    shifts: &[f64],
+    squares: &[f64],
+    variable: usize,
+    p: &mut [f64],
+    before: &mut [f64],
+    column: &mut [f64],
+) -> Result<(), Error>
+    uses alloc
+    requires p.len() == u.len() && before.len() == u.len() && column.len() == u.len()
+    requires squares.len() == shifts.len() + 1
+    ensures d.rows == old(d).rows
+{
+    let mut factor = 0.0;
+    let rows = d.rows;
+    for k in 0..shifts.len()
+        invariant p.len() == u.len() && before.len() == u.len() && column.len() == u.len()
+        invariant d.rows == rows
+    {
+        advance(&u, shifts[k], factor, &mut p, &mut before);
+        factor = squares[k + 1] / squares[k];
+        divided(&p, f64_sqrt(squares[k + 1]), &mut column);
+        append(&mut d, &column, Term { kind: Kind::Orthogonal, variable: variable, part: k + 1 })?;
+    }
+    Ok(())
+}
+
+pub fn orthogonal(d: &mut Design, b: &Orthogonal, x: &[f64], variable: usize) -> Result<(), Error> {
+    let n = x.len();
+    if n != d.rows || b.squares.len() == 0 || b.squares.len() - 1 != b.shifts.len() {
+        return Err(Error::Shape);
+    }
+    if !all_finite(&x) || !in_range(b.exponent) {
+        return Err(Error::Domain);
+    }
+    let mut u = filled(n, 0.0)?;
+    standardize(&x, b.centre, b.exponent, &mut u);
+    let mut p = filled(n, 1.0)?;
+    let mut before = filled(n, 0.0)?;
+    let mut column = filled(n, 0.0)?;
+    append_all(&mut d, &u, &b.shifts, &b.squares, variable, &mut p, &mut before, &mut column)
+}

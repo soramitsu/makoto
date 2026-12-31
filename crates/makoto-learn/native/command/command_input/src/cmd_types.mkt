@@ -1,0 +1,254 @@
+use cmd_value::{after, contents, count, field, tag, unsigned};
+use ml_text::equal;
+
+/// Types inside each other, the outermost included.
+const LEVELS: usize = 160;
+
+pub fn says(v: &Value, k: usize, s: &[u8]) -> bool {
+    if k >= v.nodes.len() {
+        return false;
+    }
+    match contents(&v, k) {
+        Some(x) => equal(&v.bytes[x.start..x.end], &s),
+        None => false,
+    }
+}
+
+pub fn head(k: usize) -> usize {
+    if k < usize::MAX { k + 1 } else { k }
+}
+
+pub fn definition(v: &Value, types: usize, k: usize) -> Option<usize> {
+    if types >= v.nodes.len() {
+        return None;
+    }
+    let wanted: u64 = match unsigned(&v, after(&v, k)) {
+        Some(n) => n,
+        None => {
+            return None;
+        }
+    };
+    if wanted >= count(&v, types) as u64 {
+        return None;
+    }
+    let mut at: usize = types + 1;
+    for i in 0..wanted {
+        at = after(&v, at);
+    }
+    Some(at)
+}
+
+fn holds(v: &Value, d: usize, key: &[u8], wanted: bool) -> bool {
+    match field(&v, d, &key) {
+        Some(k) => tag(&v, k) == (if wanted { 2u8 } else { 1u8 }),
+        None => false,
+    }
+}
+
+/// The fields of the struct defined at node `d`, or `None` when its value is not made of its
+/// fields alone.
+fn fields(v: &Value, d: usize) -> Option<usize> {
+    let declared = match field(&v, d, "origin") {
+        Some(k) => says(&v, k, "declared"),
+        None => false,
+    };
+    if !declared || !holds(&v, d, "copy", true) || !holds(&v, d, "linear", false) {
+        return None;
+    }
+    match field(&v, d, "fields") {
+        Some(k) => if count(&v, k) > 0 { Some(k) } else { None },
+        None => None,
+    }
+}
+
+pub fn parts(v: &Value, types: usize, k: usize) -> Parts {
+    if k >= v.nodes.len() || tag(&v, k) != 7 {
+        return Parts::Other;
+    }
+    let kind = head(k);
+    if says(&v, kind, "array") {
+        let inner = after(&v, kind);
+        match unsigned(&v, after(&v, inner)) {
+            Some(n) => if n > 0 {
+                return Parts::Group(Group { definition: 0, count: n, first: inner });
+            },
+            None => {}
+        }
+        return Parts::Other;
+    }
+    if !says(&v, kind, "struct") {
+        return Parts::Other;
+    }
+    match definition(&v, types, kind) {
+        Some(d) => match fields(&v, d) {
+            Some(list) => {
+                let n = count(&v, list) as u64;
+                Parts::Group(Group { definition: d, count: n, first: head(list) })
+            }
+            None => Parts::Struct(d),
+        },
+        None => Parts::Other,
+    }
+}
+
+/// Append the contents of a node.
+fn put_contents(v: &Value, k: usize, b: &mut Buffer)
+    uses alloc
+{
+    match contents(&v, k) {
+        Some(x) => b.text(&v.bytes[x.start..x.end]),
+        None => {}
+    }
+}
+
+/// Append a word with a capital.
+fn put_capital(v: &Value, k: usize, b: &mut Buffer)
+    uses alloc
+{
+    match contents(&v, k) {
+        Some(x) => {
+            if x.start < x.end {
+                let first: u8 = v.bytes[x.start];
+                b.byte(if first >= 97 && first <= 122 { first - 32 } else { first });
+                b.text(&v.bytes[x.start + 1..x.end]);
+            }
+        }
+        None => {}
+    }
+}
+
+fn put_name(v: &Value, k: usize, b: &mut Buffer)
+    uses alloc
+{
+    if says(&v, k, "bigint") {
+        b.text("BigInt");
+    } else if says(&v, k, "biguint") {
+        b.text("BigUint");
+    } else if says(&v, k, "unit") || says(&v, k, "bool") {
+        put_capital(&v, k, &mut b);
+    } else {
+        b.text("Int(");
+        put_capital(&v, k, &mut b);
+        b.byte(41);
+    }
+}
+
+/// Append the number of a definition.
+fn put_number(v: &Value, types: usize, kind: usize, b: &mut Buffer)
+    uses alloc
+{
+    let at = match definition(&v, types, kind) {
+        Some(d) => field(&v, d, "id"),
+        None => None,
+    };
+    let number = match at {
+        Some(k) => unsigned(&v, k),
+        None => None,
+    };
+    b.text("TypeId(");
+    match number {
+        Some(n) => b.uint(n),
+        None => {}
+    }
+    b.byte(41);
+}
+
+fn put_type(v: &Value, types: usize, k: usize, fuel: usize, b: &mut Buffer)
+    uses alloc
+    decreases fuel
+{
+    if fuel == 0 {
+        return;
+    }
+    if tag(&v, k) != 7 {
+        put_name(&v, k, &mut b);
+        return;
+    }
+    let kind = head(k);
+    if says(&v, kind, "other") {
+        put_contents(&v, after(&v, kind), &mut b);
+        return;
+    }
+    put_capital(&v, kind, &mut b);
+    b.byte(40);
+    if says(&v, kind, "struct") || says(&v, kind, "enum") || says(&v, kind, "refined") {
+        put_number(&v, types, kind, &mut b);
+    } else {
+        let inner = after(&v, kind);
+        put_type(&v, types, inner, fuel - 1, &mut b);
+        if says(&v, kind, "array") {
+            b.text(", ");
+            match unsigned(&v, after(&v, inner)) {
+                Some(n) => b.uint(n),
+                None => {}
+            }
+        }
+    }
+    b.byte(41);
+}
+
+pub fn put_debug(v: &Value, types: usize, k: usize, b: &mut Buffer) {
+    let mut out = Buffer::new();
+    put_type(&v, types, k, LEVELS, &mut out);
+    b.text(&out.data);
+    if out.full {
+        b.full = true;
+    }
+}
+
+fn mode(v: &Value, param: usize, name: &[u8]) -> bool {
+    match field(&v, param, "mode") {
+        Some(k) => says(&v, k, &name),
+        None => false,
+    }
+}
+
+/// Whether a parameter has a mode.
+fn any(v: &Value, params: usize, name: &[u8]) -> bool {
+    let mut at = head(params);
+    for i in 0..count(&v, params) {
+        if mode(&v, at, &name) {
+            return true;
+        }
+        at = after(&v, at);
+    }
+    false
+}
+
+/// Why nothing can be learned, or an empty text.
+fn fault(v: &Value, f: usize) -> Buffer
+    uses alloc
+{
+    let mut why = Buffer::new();
+    let guards = match field(&v, f, "requires") {
+        Some(k) => unsigned(&v, k) != Some(0),
+        None => true,
+    };
+    if guards {
+        why.text("general learning needs functions without preconditions");
+        return why;
+    }
+    let params = match field(&v, f, "params") {
+        Some(k) => k,
+        None => usize::MAX,
+    };
+    if count(&v, params) == 0 {
+        why.text("learning needs at least one input");
+    } else if any(&v, params, "ghost") {
+        why.text("learning requires executable parameters");
+    } else if any(&v, params, "ref-mut") {
+        why.text("learning accepts only values and shared references in this mode. For mutable ");
+        why.text("transitions use learn --synthesize with --equivalence full-state or ");
+        why.text("--equivalence lean-full-state");
+    }
+    why
+}
+
+pub fn eligible(v: &Value, f: usize, why: &mut Buffer) -> bool {
+    let found = fault(&v, f);
+    why.text(&found.data);
+    if found.full {
+        why.full = true;
+    }
+    f < v.nodes.len() && found.data.len() == 0 && !found.full
+}

@@ -1,0 +1,455 @@
+use ml_exp::exp2;
+use ml_log::{ln, log2};
+use ml_model_band::{inverse_quadratic, quadratic, solve};
+use ml_model_choice::{around, factor, generalized};
+use ml_model_penalized_system::{
+    Sizes,
+    combine,
+    enter,
+    freedom_of,
+    half_log,
+    misfit,
+    roughness,
+    weighted,
+};
+use ml_model_points::{Points, prepare, within_groups};
+use ml_model_segments::{PIECES, active, position};
+use ml_model_tune::{Found, Range, Smoother, Trial, least, reach};
+use ml_real::{INFINITY, LN_2, NAN, clamp, ldexp, powi};
+use ml_vec::filled;
+
+/// The logarithm of the penalty that stands for infinity, for weights up to 1.
+const HIGH: f64 = 100.0;
+
+/// The logarithm of the least penalty over the mean weight for each coefficient. Its square root is
+/// far above a rounding, so the equations of the penalty keep about 8 digits beside those of the
+/// data. Lower ones would lose them, and with them the coefficients that no data determine.
+const LOW: f64 = -50.0;
+
+const MOST_SEGMENTS: usize = 4000;
+
+pub fn defaults() -> Options {
+    Options { segments: 40, degree: 3, order: 2, choice: Smoothing::Likelihood }
+}
+
+struct Workshop {
+    points: Points,
+    sizes: Sizes,
+    low: f64,
+    high: f64,
+    /// The triangle of the data, and the squares that no coefficients take away.
+    data: Vec<f64>,
+    data_z: Vec<f64>,
+    data_rest: f64,
+    /// The triangle with a penalty.
+    whole: Vec<f64>,
+    whole_z: Vec<f64>,
+    coefficients: Vec<f64>,
+    column: Vec<f64>,
+    spread: Vec<f64>,
+    choice: Smoothing,
+}
+
+/// The sum of `w (r / (1 - h))^2` over the rows.
+fn deleted(w: &Workshop) -> f64 {
+    let mut s = 0.0;
+    for k in 0..w.points.xs.len() {
+        if k + 1 < w.points.start.len() {
+            let p = placed(&w, w.points.xs[k]);
+            s = s
+                + deleted_at(
+                    &w.points.ys,
+                    &w.points.ws,
+                    w.points.start[k],
+                    w.points.start[k + 1],
+                    p,
+                );
+        }
+    }
+    s
+}
+
+fn deleted_at(ys: &[f64], ws: &[f64], a: usize, b: usize, p: Fitted) -> f64 {
+    let mut s = 0.0;
+    if ws.len() == ys.len() && a <= b && b <= ys.len() {
+        for j in a..b {
+            if ws[j] > 0.0 {
+                let d = (ys[j] - p.value) / (1.0 - ws[j] * p.variance);
+                s = s + ws[j] * d * d;
+            }
+        }
+    }
+    s
+}
+
+/// The variance of a combination of neighbouring coefficients over the residual variance. The
+/// diagonals of the inverse serve as long as their terms do not cancel. Where they do, the
+/// variances of single coefficients are far larger than that of the curve, as in a wide gap of the
+/// predictors, and the triangle gives a sum of squares.
+fn variance_of(
+    spread: &[f64],
+    narrow: usize,
+    triangle: &[f64],
+    wide: usize,
+    row: &[f64],
+    first: usize,
+) -> f64 {
+    let q = quadratic(&spread, narrow, &row, first);
+    if q.size < 1e5 * q.value {
+        return q.value;
+    }
+    inverse_quadratic(&triangle, wide, &row, first)
+}
+
+/// The curve at a place in the units of `Points`, and its variance over the residual variance.
+#[derive(Copy)]
+struct Fitted {
+    value: f64,
+    variance: f64,
+}
+
+fn placed(w: &Workshop, x: f64) -> Fitted {
+    let s = w.sizes;
+    let a = active(position(x, w.low, w.high, s.segments), s.segments, s.degree);
+    if s.narrow > PIECES {
+        return Fitted { value: NAN, variance: NAN };
+    }
+    let row = a.values;
+    Fitted {
+        value: weighted(&w.coefficients, a.first, a.values),
+        variance: variance_of(&w.spread, s.narrow, &w.whole, s.wide, &row[0..s.narrow], a.first),
+    }
+}
+
+/// What one penalty gives.
+#[derive(Copy)]
+struct Outcome {
+    freedom: f64,
+    squares: f64,
+    /// The least value of the criterion.
+    least: f64,
+    half_log: f64,
+}
+
+fn outcome(w: &mut Workshop, z: f64) -> Outcome {
+    let s = w.sizes;
+    let rest = combine(&w.data, &w.data_z, s, exp2(0.5 * z), &mut w.whole, &mut w.whole_z);
+    solve(&w.whole, &w.whole_z, s.wide, &mut w.coefficients);
+    let p = freedom_of(&w.data, &w.whole, s, &mut w.column, &mut w.spread);
+    Outcome {
+        freedom: p,
+        squares: w.data_rest + misfit(&w.data, &w.data_z, s.narrow, &w.coefficients),
+        least: w.data_rest + rest,
+        half_log: half_log(&w.whole, s.wide, s.count),
+    }
+}
+
+/// `-2` times the logarithm of the restricted likelihood, up to a constant.
+fn restricted(w: &Workshop, o: Outcome, z: f64) -> f64 {
+    let n = w.points.used as% f64;
+    let d = w.sizes.order as% f64;
+    let m = w.sizes.count as% f64;
+    (n - d) * ln(o.least) + LN_2 * (2.0 * o.half_log - (m - d) * z)
+}
+
+impl Smoother for Workshop {
+    fn attempt(&mut self, z: f64) -> Trial {
+        let o = outcome(&mut self, z);
+        let n = self.points.used as% f64;
+        let score = match self.choice {
+            Smoothing::LeaveOneOut => deleted(&self) / n,
+            Smoothing::Likelihood => restricted(&self, o, z),
+            _ => generalized(self.points.used, o.freedom, o.squares),
+        };
+        Trial { freedom: o.freedom, score: score }
+    }
+}
+
+/// The largest number of degrees of freedom.
+fn ceiling(w: &Workshop) -> f64 {
+    let m = if w.sizes.count < w.points.supported { w.sizes.count } else { w.points.supported };
+    m as% f64
+}
+
+fn range_of(w: &Workshop) -> Range {
+    let d = w.sizes.order as% f64;
+    let m = w.sizes.count as% f64;
+    let mut total = 0.0;
+    for i in 0..w.points.sums.len() {
+        total = total + w.points.sums[i];
+    }
+    let low = f64_floor(log2(total / m)) + LOW;
+    // The penalty that takes away half of a wave with about two periods over the range.
+    let wave = powi(m / 11.0, 2 *% (w.sizes.order as% i32));
+    Range {
+        start: f64_floor(log2(total / m * wave)),
+        step: 1.0,
+        least_freedom: d + 0.001,
+        most_freedom: d + 0.95 * (ceiling(&w) - d),
+        low: low,
+        high: HIGH,
+    }
+}
+
+fn searched(w: &mut Workshop) -> Result<Found, Error>
+    uses alloc
+{
+    let r = range_of(&w);
+    match w.choice {
+        Smoothing::Penalty(v) => {
+            if !(v >= 0.0) {
+                return Err(Error::Domain);
+            }
+            let z = log2(v) - w.points.w_scale as f64;
+            Ok(Found { z: clamp(z, r.low, HIGH), trials: 1, edge: z < r.low })
+        }
+        Smoothing::Freedom(p) => {
+            if !(p > w.sizes.order as% f64 && p < ceiling(&w)) {
+                return Err(Error::Domain);
+            }
+            let f = reach(&mut w, r, p);
+            Ok(f)
+        }
+        _ => {
+            let o = outcome(&mut w, HIGH);
+            let nothing = o.least <= w.points.used as% f64 * 7.888609052210118e-31;
+            if nothing || ceiling(&w) <= w.sizes.order as% f64 {
+                return Ok(Found { z: HIGH, trials: 1, edge: true });
+            }
+            let f = least(&mut w, r)?;
+            Ok(f)
+        }
+    }
+}
+
+fn statistics(w: &Workshop, o: Outcome, found: Found) -> Statistics {
+    let n = w.points.used as% f64;
+    let left = n - o.freedom;
+    let none = !(left > 1e-12 * n);
+    let y2 = 2 *% w.points.y_scale +% w.points.w_scale;
+    let squares = ldexp(o.squares, y2);
+    let used = if found.z >= HIGH { INFINITY } else { ldexp(exp2(found.z), w.points.w_scale) };
+    let penalty = match w.choice {
+        Smoothing::Penalty(v) => if found.edge { used } else { v },
+        _ => used,
+    };
+    Statistics {
+        observations: w.points.used,
+        distinct: w.points.supported,
+        penalty: penalty,
+        freedom: o.freedom,
+        residual_freedom: if none { 0.0 } else { left },
+        residual_squares: squares,
+        roughness: ldexp(roughness(&w.coefficients, w.sizes.order), 2 *% w.points.y_scale),
+        variance: if none { NAN } else { squares / left },
+        generalized: if none { NAN } else { generalized(w.points.used, o.freedom, squares) },
+        leave_one_out: if none { NAN } else { ldexp(deleted(&w) / n, y2) },
+        restricted: restricted(&w, o, found.z),
+        trials: found.trials,
+        edge: found.edge,
+    }
+}
+
+/// The numbers of the rows. The slices have an element for each row.
+fn spread_rows(w: &Workshop, fitted: &mut [f64], residuals: &mut [f64], leverages: &mut [f64])
+    requires residuals.len() == fitted.len() && leverages.len() == fitted.len()
+    ensures fitted.len() == old(fitted).len()
+    ensures residuals.len() == old(residuals).len()
+    ensures leverages.len() == old(leverages).len()
+{
+    for k in 0..w.points.xs.len()
+        invariant residuals.len() == fitted.len() && leverages.len() == fitted.len()
+        invariant fitted.len() == old(fitted).len()
+    {
+        if k + 1 >= w.points.start.len() {
+            break;
+        }
+        let p = placed(&w, w.points.xs[k]);
+        let a = w.points.start[k];
+        let b = w.points.start[k + 1];
+        if a <= b {
+            for j in a..b
+                invariant residuals.len() == fitted.len() && leverages.len() == fitted.len()
+                invariant fitted.len() == old(fitted).len()
+            {
+                if j < w.points.order.len() && j < w.points.ys.len() && j < w.points.ws.len() {
+                    let row = w.points.order[j];
+                    if row < fitted.len() {
+                        fitted[row] = ldexp(p.value + w.points.centre, w.points.y_scale);
+                        residuals[row] = ldexp(w.points.ys[j] - p.value, w.points.y_scale);
+                        leverages[row] = w.points.ws[j] * p.variance;
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// `x[i] = (x[i] + add) 2^scale`.
+fn rescale(x: &mut [f64], add: f64, scale: i32)
+    ensures x.len() == old(x).len()
+{
+    for i in 0..x.len() {
+        x[i] = ldexp(x[i] + add, scale);
+    }
+}
+
+/// `filled` with `rows` times `width` zeros.
+fn table(rows: usize, width: usize) -> Result<Vec<f64>, Error>
+    uses alloc
+{
+    match ml_vec::product(rows, width) {
+        Some(n) => filled(n, 0.0),
+        None => Err(Error::Limit),
+    }
+}
+
+fn workshop(p: Points, o: &Options, within: f64) -> Result<Workshop, Error>
+    uses alloc
+{
+    if o.segments < 1 || o.segments > MOST_SEGMENTS || o.degree < 1 || o.degree > 5 {
+        return Err(Error::Domain);
+    }
+    let count = o.segments + o.degree;
+    if o.order < 1 || o.order > 5 || o.order >= count || p.supported < o.order {
+        return Err(Error::Domain);
+    }
+    let m = p.xs.len();
+    if m < 2 {
+        return Err(Error::Domain);
+    }
+    let (low, high) = (p.xs[0], p.xs[m - 1]);
+    if !(high - low < INFINITY) {
+        return Err(Error::Domain);
+    }
+    let narrow = o.degree + 1;
+    let wide = if o.order > o.degree { o.order + 1 } else { narrow };
+    let sizes = Sizes {
+        segments: o.segments,
+        degree: o.degree,
+        order: o.order,
+        count: count,
+        narrow: narrow,
+        wide: wide,
+    };
+    let mut data = table(count, narrow)?;
+    let mut data_z = filled(count, 0.0)?;
+    let rest = enter(&p.xs, &p.sums, &p.means, low, high, sizes, &mut data, &mut data_z);
+    let whole = table(count, wide)?;
+    let whole_z = filled(count, 0.0)?;
+    let coefficients = filled(count, 0.0)?;
+    let column = filled(count, 0.0)?;
+    let spread = table(count, narrow)?;
+    Ok(
+        Workshop {
+            points: p,
+            sizes: sizes,
+            low: low,
+            high: high,
+            data: data,
+            data_z: data_z,
+            data_rest: rest + within,
+            whole: whole,
+            whole_z: whole_z,
+            coefficients: coefficients,
+            column: column,
+            spread: spread,
+            choice: o.choice,
+        },
+    )
+}
+
+pub fn fit(xs: &[f64], ys: &[f64], weights: &[f64], o: &Options) -> Result<Penalized, Error> {
+    let c = fitted_curve(&xs, &ys, &weights, &o)?;
+    let n = xs.len();
+    if c.fitted.len() != n || c.residuals.len() != n || c.leverages.len() != n {
+        return Err(Error::Shape);
+    }
+    Ok(c)
+}
+
+fn fitted_curve(xs: &[f64], ys: &[f64], weights: &[f64], o: &Options) -> Result<Penalized, Error>
+    uses alloc
+{
+    let n = xs.len();
+    let p = prepare(&xs, &ys, &weights)?;
+    let within = within_groups(&p);
+    let mut w = workshop(p, &o, within)?;
+    let found = searched(&mut w)?;
+    let result_of = outcome(&mut w, found.z);
+    let s = statistics(&w, result_of, found);
+    let mut fitted = filled(n, 0.0)?;
+    let mut residuals = filled(n, 0.0)?;
+    let mut leverages = filled(n, 0.0)?;
+    spread_rows(&w, &mut fitted, &mut residuals, &mut leverages);
+    rescale(&mut w.coefficients, w.points.centre, w.points.y_scale);
+    rescale(&mut w.spread, 0.0, 0 -% w.points.w_scale);
+    // This scale is even.
+    rescale(&mut w.whole, 0.0, w.points.w_scale / 2);
+    let coefficients = mem_replace(&mut w.coefficients, vec_new());
+    let spread = mem_replace(&mut w.spread, vec_new());
+    let triangle = mem_replace(&mut w.whole, vec_new());
+    Ok(
+        Penalized {
+            low: w.low,
+            high: w.high,
+            segments: w.sizes.segments,
+            degree: w.sizes.degree,
+            order: w.sizes.order,
+            coefficients: coefficients,
+            spread: spread,
+            triangle: triangle,
+            fitted: fitted,
+            residuals: residuals,
+            leverages: leverages,
+            statistics: s,
+        },
+    )
+}
+
+fn root(x: f64) -> f64 {
+    if x > 0.0 { f64_sqrt(x) } else { if x == x { 0.0 } else { x } }
+}
+
+pub fn at(c: &Penalized, x: f64) -> Place {
+    if !(x >= c.low && x <= c.high) || c.degree > 5 {
+        return Place { value: NAN, slope: NAN, bend: NAN, error: NAN, slope_error: NAN };
+    }
+    let a = active(position(x, c.low, c.high, c.segments), c.segments, c.degree);
+    let per = c.segments as% f64 / (c.high - c.low);
+    let size = c.degree + 1;
+    let (row, slope) = (a.values, a.slopes);
+    let sigma = f64_sqrt(c.statistics.variance);
+    let wide = if c.order > c.degree { c.order +% 1 } else { size };
+    let own = variance_of(&c.spread, size, &c.triangle, wide, &row[0..size], a.first);
+    let steep = variance_of(&c.spread, size, &c.triangle, wide, &slope[0..size], a.first);
+    Place {
+        value: weighted(&c.coefficients, a.first, a.values),
+        slope: per * weighted(&c.coefficients, a.first, a.slopes),
+        bend: per * per * weighted(&c.coefficients, a.first, a.bends),
+        error: sigma * root(own),
+        slope_error: sigma * per * root(steep),
+    }
+}
+
+pub fn band(c: &Penalized, xs: &[f64], level: f64) -> Result<Band, Error> {
+    if !(level > 0.0 && level < 1.0) {
+        return Err(Error::Domain);
+    }
+    let mut values = filled(xs.len(), 0.0)?;
+    let mut errors = filled(xs.len(), 0.0)?;
+    evaluate_at(&c, &xs, &mut values, &mut errors);
+    around(values, &errors, factor(level, c.statistics.residual_freedom))
+}
+
+fn evaluate_at(c: &Penalized, xs: &[f64], values: &mut [f64], errors: &mut [f64])
+    requires values.len() == xs.len() && errors.len() == xs.len()
+    ensures values.len() == old(values).len()
+    ensures errors.len() == old(errors).len()
+{
+    for i in 0..xs.len() {
+        let p = at(&c, xs[i]);
+        values[i] = p.value;
+        errors[i] = p.error;
+    }
+}

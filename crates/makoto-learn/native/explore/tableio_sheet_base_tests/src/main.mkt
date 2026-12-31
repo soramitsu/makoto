@@ -1,0 +1,89 @@
+// Checks of `ml_sheet_base`.
+//
+//     tableio_sheet_base_tests DIRECTORY    read DIRECTORY/requests.txt and write answers.txt
+//     tableio_sheet_base_tests              answer the requests below, which the interpreter can do too
+
+mod ml_buffer;
+mod ml_check;
+mod ml_error;
+mod ml_files;
+mod ml_text;
+mod ml_vec;
+mod ml_xml;
+mod ml_zip;
+mod ml_zip_write;
+mod pieces;
+mod serve;
+
+use ml_buffer::Buffer;
+use ml_check::Report;
+use ml_error::Error;
+use ml_files::{argument, read_file, write_file};
+use serve::answers;
+
+fn main() -> u8
+    uses io, env, fs, alloc
+{
+    let mut r = Report::new();
+    let done = all(&mut r);
+    match done {
+        Ok(_) => {}
+        Err(_) => r.expect("no error", false),
+    }
+    r.finish()
+}
+
+fn all(r: &mut Report) -> Result<(), Error>
+    uses io, env, fs, alloc
+{
+    match argument(1) {
+        Ok(directory) => {
+            let path = joined(&directory, "requests.txt")?;
+            match read_file(&path) {
+                Ok(requests) => {
+                    let out = answers(&requests)?;
+                    let to = joined(&directory, "answers.txt")?;
+                    let _n = write_file(&to, &out)?;
+                    Ok(())
+                }
+                Err(_) => small(&mut r),
+            }
+        }
+        Err(_) => small(&mut r),
+    }
+}
+
+fn joined(directory: &[u8], name: &[u8]) -> Result<Vec<u8>, Error>
+    uses alloc
+{
+    let mut b = Buffer::new();
+    b.text(&directory);
+    b.byte(47);
+    b.text(&name);
+    b.finish()
+}
+
+/// Requests for the interpreter. It would need many minutes for a compressed file.
+fn small(r: &mut Report) -> Result<(), Error>
+    uses io, alloc
+{
+    let mut b = Buffer::new();
+    // The file `a` with the letters `xyz`, not compressed
+    b.text(
+        "zip 4096 1000 1000 504b03041400000000000000210067ba8eeb0300000003000000010000006178797a504b0102140314",
+    );
+    b.text(
+        "00000000000000210067ba8eeb030000000300000001000000000000000000000080010000000061504b0506000000000100",
+    );
+    b.text("01002f000000220000000000\n");
+    // <a b="1&amp;2"><c/>x&lt;y<![CDATA[<z>]]></a> and the same without its end
+    b.text("xml b 3c6120623d22312661");
+    b.text("6d703b32223e3c632f3e78266c743b793c215b43444154415b3c7a3e5d5d3e3c2f613e\n");
+    b.text("xml b 3c6120623d2231223e\n");
+    b.text("escape 3c26223e0d00ff\n");
+    let requests = b.finish()?;
+    let out = answers(&requests)?;
+    r.expect("answers", out.len() > 0);
+    print_bytes(&out);
+    Ok(())
+}

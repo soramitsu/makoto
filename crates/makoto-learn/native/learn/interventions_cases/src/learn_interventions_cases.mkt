@@ -1,0 +1,582 @@
+use learn_failure::{cloned, closed, hushed, join, made, plain, put, refuse};
+
+/// Reads the numbers of a text in turn. Everything between two numbers separates them.
+struct Reader {
+    at: usize,
+}
+
+impl Reader {
+    fn next(&mut self, text: &[u8]) -> Option<u64> {
+        let mut at: usize = self.at;
+        while at < text.len() && (text[at] < 48 || text[at] > 57)
+            decreases text.len() - at
+        {
+            at = at + 1;
+        }
+        let mut x: u64 = 0;
+        let start: usize = at;
+        while at < text.len() && text[at] >= 48 && text[at] <= 57
+            decreases text.len() - at
+        {
+            x = x *% 10 +% ((text[at] - 48) as u64);
+            at = at + 1;
+        }
+        self.at = at;
+        if at == start { None } else { Some(x) }
+    }
+
+    /// The next number of a line that is not complete.
+    fn need(&mut self, text: &[u8]) -> Result<u64, Failure> {
+        let x = self.next(&text);
+        match x {
+            Some(v) => Ok(v),
+            None => Err(plain(Error::Format(self.at))),
+        }
+    }
+
+    fn many(&mut self, text: &[u8], n: usize) -> Result<Vec<u64>, Failure>
+        uses alloc
+    {
+        let mut v: Vec<u64> = vec_new();
+        for i in 0..n {
+            let x = self.need(&text)?;
+            put(&mut v, x)?;
+        }
+        Ok(v)
+    }
+}
+
+pub fn cases(text: &[u8]) -> Result<Vec<Case>, Failure> {
+    if text.len() == 0 {
+        return Ok(vec_new());
+    }
+    let mut all: Vec<Case> = vec_new();
+    let mut r = Reader { at: 0 };
+    // A case takes more than one byte.
+    for k in 0..text.len() {
+        let id = r.next(&text);
+        match id {
+            Some(id) => {
+                let case = one(id, &mut r, &text)?;
+                put(&mut all, case)?;
+            }
+            None => {
+                return Ok(all);
+            }
+        }
+    }
+    Ok(all)
+}
+
+fn one(id: u64, r: &mut Reader, text: &[u8]) -> Result<Case, Failure>
+    uses alloc
+{
+    let head = r.many(&text, 8)?;
+    if head.len() < 8 {
+        return Err(plain(Error::Shape));
+    }
+    let widths = r.many(&text, head[7] as usize)?;
+    let n = r.need(&text)?;
+    let code = r.many(&text, (n as usize) *% 2)?;
+    Ok(
+        Case {
+            id: id,
+            output: head[0] as% u32,
+            fault: head[1],
+            place: head[2],
+            stop: head[3],
+            rows: head[4] as usize,
+            seed: head[5],
+            probes: head[6] as usize,
+            widths: narrowed(&widths)?,
+            code: code,
+        },
+    )
+}
+
+fn narrowed(v: &[u64]) -> Result<Vec<u32>, Failure>
+    uses alloc
+{
+    let mut out: Vec<u32> = vec_new();
+    for i in 0..v.len() {
+        put(&mut out, v[i] as% u32)?;
+    }
+    Ok(out)
+}
+
+pub fn draw(state: &mut u64) -> u64 {
+    let mut s: u64 = state;
+    s = s ^ (s <<% 13);
+    s = s ^ (s >> 7);
+    s = s ^ (s <<% 17);
+    state = s;
+    s
+}
+
+pub fn mix(h: u64, x: u64) -> u64 {
+    if h == x {
+        return 0;
+    }
+    let m: u64 = (h ^ x) *% 0x9e3779b97f4a7c15;
+    m ^ (m >> 29)
+}
+
+pub fn mask(width: u32) -> u64 {
+    if width == 0 || width >= 64 {
+        return u64::MAX;
+    }
+    u64::MAX >> (64 - width)
+}
+
+pub fn drawn(widths: &[u32], state: &mut u64) -> Result<Vec<u64>, Failure> {
+    if widths.len() == 0 {
+        return Ok(vec_new());
+    }
+    cells(&widths, &mut state)
+}
+
+fn cells(widths: &[u32], state: &mut u64) -> Result<Vec<u64>, Failure>
+    uses alloc
+{
+    let mut row: Vec<u64> = vec_new();
+    for j in 0..widths.len() {
+        let r = draw(&mut state);
+        let mut x: u64 = 0;
+        if r % 8 == 1 {
+            x = u64::MAX;
+        } else if r % 8 == 2 {
+            x = (r >> 8) % 4;
+        } else if r % 8 > 2 {
+            x = draw(&mut state);
+        }
+        put(&mut row, x & mask(widths[j]))?;
+    }
+    Ok(row)
+}
+
+fn table(n: usize, widths: &[u32], state: &mut u64) -> Result<Vec<Vec<u64>>, Failure>
+    uses alloc
+{
+    let mut rows: Vec<Vec<u64>> = vec_new();
+    for i in 0..n {
+        let row = drawn(&widths, &mut state)?;
+        put(&mut rows, row)?;
+    }
+    Ok(rows)
+}
+
+pub fn panel(case: &Case) -> Result<Panel, Failure> {
+    let p = observed(&case)?;
+    refitted(p, case.fault, case.place)
+}
+
+/// The panel with every fault but those of the widths.
+fn observed(case: &Case) -> Result<Panel, Failure>
+    uses alloc
+{
+    let mut state: u64 = case.seed;
+    let mut rows = table(case.rows, &case.widths, &mut state)?;
+    if case.fault == 10 {
+        extreme(&mut rows);
+    }
+    let mut labels = labelled(&case.code, &rows, case.fault == 1)?;
+    let probes = table(case.probes, &case.widths, &mut state)?;
+    if case.fault == 3 {
+        shorten(&mut rows, case.place)?;
+    }
+    if case.fault == 4 {
+        raise(&mut rows, case.place);
+    }
+    disturb(&mut labels, case.fault, case.place);
+    let widths = cloned(&case.widths)?;
+    Ok(Panel { rows: rows, widths: widths, labels: labels, probes: probes })
+}
+
+/// The labels of the rows, without the last one when `less`.
+fn labelled(code: &[u64], rows: &[Vec<u64>], less: bool) -> Result<Vec<u64>, Failure>
+    uses alloc
+{
+    let mut labels: Vec<u64> = vec_new();
+    for i in 0..rows.len() {
+        if !less || i + 1 < rows.len() {
+            let y = value(&code, &rows[i])?;
+            put(&mut labels, y)?;
+        }
+    }
+    Ok(labels)
+}
+
+fn refitted(p: Panel, fault: u64, place: u64) -> Result<Panel, Failure>
+    ensures match result {
+        Ok(q) => fault == 7 ==> q.widths.len() == 0,
+        Err(_) => true,
+    }
+{
+    let mut q = p;
+    if fault == 7 {
+        q.widths = vec_new();
+        return Ok(q);
+    }
+    if fault == 2 {
+        replace(&mut q.widths, place);
+    }
+    Ok(q)
+}
+
+fn replace(widths: &mut [u32], place: u64) {
+    if widths.len() > 0 {
+        widths[(place as usize) % widths.len()] = (place >> 8) as% u32;
+    }
+}
+
+fn shorten(rows: &mut [Vec<u64>], place: u64) -> Result<(), Failure>
+    uses alloc
+{
+    if rows.len() == 0 {
+        return Ok(());
+    }
+    let i: usize = (place as usize) % rows.len();
+    let n: usize = rows[i].len();
+    if n > 0 {
+        let less = cloned::<u64>(&rows[i][0..n - 1])?;
+        rows[i] = less;
+    }
+    Ok(())
+}
+
+/// Keep one bit of every value, and all bits in the last row.
+fn extreme(rows: &mut [Vec<u64>]) {
+    let n: usize = rows.len();
+    for i in 0..n
+        invariant rows.len() == n
+    {
+        narrow(&mut rows[i], i + 1 == n);
+    }
+}
+
+fn narrow(row: &mut [u64], most: bool) {
+    for j in 0..row.len() {
+        row[j] = if most { u64::MAX } else { row[j] & 1 };
+    }
+}
+
+fn raise(rows: &mut [Vec<u64>], place: u64) {
+    if rows.len() > 0 {
+        top(&mut rows[(place as usize) % rows.len()]);
+    }
+}
+
+fn top(row: &mut [u64]) {
+    if row.len() > 0 {
+        row[0] = u64::MAX;
+    }
+}
+
+fn disturb(labels: &mut [u64], fault: u64, place: u64) {
+    if labels.len() > 0 {
+        let i: usize = (place as usize) % labels.len();
+        if fault == 5 {
+            labels[i] = u64::MAX;
+        }
+        if fault == 6 {
+            labels[i] = labels[i] ^ 1;
+        }
+    }
+}
+
+pub fn value(code: &[u64], row: &[u64]) -> Result<u64, Failure> {
+    if code.len() == 0 {
+        return Err(plain(Error::Format(0)));
+    }
+    let mut stack = made(code.len() / 2, 0u64)?;
+    let depth = run(&code, &row, &mut stack);
+    match depth {
+        Some(n) => {
+            if n != 1 || stack.len() == 0 {
+                return Err(plain(Error::Format(0)));
+            }
+            Ok(stack[0])
+        }
+        None => Err(plain(Error::Format(0))),
+    }
+}
+
+/// Run a postfix program. The result is the number of values left, or `None` when it takes
+/// more than there are.
+fn run(code: &[u64], row: &[u64], stack: &mut [u64]) -> Option<usize> {
+    let mut n: usize = 0;
+    for k in 0..code.len() / 2
+        invariant n <= stack.len()
+    {
+        let op: u64 = code[2 * k];
+        let arg: u64 = code[2 * k + 1];
+        let takes: usize = arity(op);
+        if n < takes {
+            return None;
+        }
+        n = n - takes;
+        if n >= stack.len() {
+            return None;
+        }
+        let a: u64 = stack[n];
+        let mut b: u64 = 0;
+        if takes > 1 {
+            b = stack[n + 1];
+        }
+        let mut c: u64 = 0;
+        if takes > 2 {
+            c = stack[n + 2];
+        }
+        stack[n] = step(op, arg, a, b, c, &row);
+        n = n + 1;
+    }
+    Some(n)
+}
+
+fn arity(op: u64) -> usize
+    ensures result <= 3
+{
+    if op < 2 {
+        return 0;
+    }
+    if op == 10 || op == 16 {
+        return 1;
+    }
+    if op == 13 { 3 } else { 2 }
+}
+
+fn step(op: u64, arg: u64, a: u64, b: u64, c: u64, row: &[u64]) -> u64 {
+    if op == 0 {
+        return arg;
+    }
+    if op == 1 {
+        return if arg < row.len() as u64 { row[arg as usize] } else { 0 };
+    }
+    if op == 10 {
+        return !a;
+    }
+    if op == 13 {
+        return if a != 0 { b } else { c };
+    }
+    if op == 16 {
+        return mix(arg, a);
+    }
+    infix(op, a, b)
+}
+
+fn infix(op: u64, a: u64, b: u64) -> u64 {
+    match op {
+        2 => a +% b,
+        3 => a -% b,
+        4 => a *% b,
+        5 => if b == 0 { 0 } else { a / b },
+        6 => if b == 0 { 0 } else { a % b },
+        7 => a & b,
+        8 => a | b,
+        9 => a ^ b,
+        11 => if a < b { 1 } else { 0 },
+        12 => if a == b { 1 } else { 0 },
+        14 => a <<% ((b % 64) as u32),
+        _ => a >> ((b % 64) as u32),
+    }
+}
+
+impl Asked {
+    fn altered(&self, y: u64) -> u64 {
+        if self.calls != self.place {
+            return y;
+        }
+        if self.fault == 8 {
+            return u64::MAX;
+        }
+        if self.fault == 9 { y ^ 1 } else { y }
+    }
+
+    fn reply(&mut self, row: &[u64]) -> Result<u64, Failure>
+        uses alloc
+    {
+        self.calls = self.calls +% 1;
+        let mut h: u64 = self.digest;
+        for j in 0..row.len() {
+            h = mix(h, row[j]);
+        }
+        self.digest = h;
+        if self.calls == self.stop {
+            return Err(refuse(Error::Io(0), "the teacher stopped"));
+        }
+        let told = value(&self.code, &row)?;
+        let y: u64 = self.altered(told);
+        self.digest = mix(h, y);
+        Ok(y)
+    }
+}
+
+impl Teacher for Asked {
+    fn answer(&mut self, row: &[u64]) -> Result<u64, Failure>
+        uses io, alloc
+    {
+        let y = self.reply(&row);
+        match y {
+            Ok(v) => Ok(v),
+            Err(f) => Err(hushed(f)),
+        }
+    }
+}
+
+pub fn asked(case: &Case) -> Result<Asked, Failure> {
+    let code = cloned(&case.code)?;
+    Ok(
+        Asked {
+            code: code,
+            stop: case.stop,
+            fault: case.fault,
+            place: case.place,
+            calls: 0,
+            digest: 0,
+        },
+    )
+}
+
+pub fn names(n: usize) -> Result<Vec<Vec<u8>>, Failure> {
+    let mut all: Vec<Vec<u8>> = vec_new();
+    if n == 0 {
+        return Ok(all);
+    }
+    for j in 0..n {
+        let mut b = Buffer::new();
+        if j % 3 == 2 {
+            b.text("r.f");
+        } else {
+            b.text("a");
+        }
+        b.uint(j as u64);
+        let name = closed(b)?;
+        put(&mut all, name)?;
+    }
+    Ok(all)
+}
+
+pub fn line(out: &mut Buffer, id: u64, asked: &Asked, text: &[u8]) {
+    out.uint(id);
+    counted(&mut out, asked.calls);
+    counted(&mut out, asked.digest);
+    counted(&mut out, text.len() as u64);
+    counted(&mut out, summary(&text));
+    out.text(" ");
+    start(&mut out, &text);
+    out.text("\n");
+}
+
+fn counted(out: &mut Buffer, x: u64)
+    uses alloc
+    ensures out.data.len() >= old(out).data.len()
+{
+    out.text(" ");
+    out.uint(x);
+}
+
+fn summary(text: &[u8]) -> u64 {
+    let mut h: u64 = 0;
+    for i in 0..text.len() {
+        h = mix(h, text[i] as u64);
+    }
+    h
+}
+
+fn start(out: &mut Buffer, text: &[u8])
+    uses alloc
+    ensures out.data.len() >= old(out).data.len()
+{
+    if text.len() > 100 {
+        out.text(&text[0..100]);
+    } else {
+        out.text(&text);
+    }
+}
+
+pub fn below(state: &mut u64, n: u64) -> u64 {
+    let r = draw(&mut state);
+    if n == 0 {
+        return 0;
+    }
+    (r >> 7) % n
+}
+
+fn word(k: u64) -> u32
+    ensures result <= 64
+{
+    match k {
+        0 => 8,
+        1 => 16,
+        2 => 32,
+        _ => 64,
+    }
+}
+
+fn odd(k: u64) -> u32
+    ensures result <= 65
+{
+    match k {
+        0 => 0,
+        1 => 1,
+        2 => 12,
+        _ => 65,
+    }
+}
+
+pub fn answer_width(state: &mut u64) -> u32 {
+    let k = below(&mut state, 4);
+    let rare = below(&mut state, 24);
+    if rare != 0 {
+        return word(k);
+    }
+    let o = below(&mut state, 4);
+    odd(o)
+}
+
+pub fn number(state: &mut u64, wild: bool) -> i128 {
+    let k = below(&mut state, 8);
+    let x: i128 = (k as i128) - 2;
+    if !wild {
+        return x;
+    }
+    let rare = below(&mut state, 6);
+    if rare != 0 {
+        return x;
+    }
+    let shift = below(&mut state, 125);
+    x <<% (shift as u32)
+}
+
+pub fn seeds(text: &[u8]) -> Result<Vec<u64>, Failure> {
+    if text.len() == 0 {
+        return Ok(vec_new());
+    }
+    numbers(&text)
+}
+
+fn numbers(text: &[u8]) -> Result<Vec<u64>, Failure>
+    uses alloc
+{
+    let mut all: Vec<u64> = vec_new();
+    let mut r = Reader { at: 0 };
+    for tries in 0..text.len() {
+        let x = r.next(&text);
+        match x {
+            Some(v) => {
+                put(&mut all, v)?;
+            }
+            None => {
+                break;
+            }
+        }
+    }
+    Ok(all)
+}
+
+pub fn entry(out: &mut Buffer, seed: u64, text: &[u8]) {
+    out.uint(seed);
+    counted(&mut out, text.len() as u64);
+    counted(&mut out, summary(&text));
+    out.text("\n");
+}

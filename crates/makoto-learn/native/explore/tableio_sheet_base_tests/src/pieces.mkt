@@ -1,0 +1,109 @@
+use ml_xml::{Event, Walk, Wrong, attribute, next, put_piece, put_text, walk};
+
+pub fn put_hex(b: &mut Buffer, s: &[u8]) {
+    if s.len() == 0 {
+        b.text("-");
+    }
+    for i in 0..s.len()
+        invariant b.data.len() >= old(b).data.len()
+    {
+        b.hex(s[i] as u64, 2);
+    }
+}
+
+pub fn put_part(b: &mut Buffer, s: &[u8], at: Span) {
+    if at.start <= at.end && at.end <= s.len() {
+        put_hex(&mut b, &s[at.start..at.end]);
+    }
+}
+
+fn text_reason(w: Wrong) -> u64 {
+    match w {
+        Wrong::Nothing => 0,
+        Wrong::Ends => 1,
+        Wrong::Character => 2,
+        Wrong::Encoding => 3,
+        Wrong::Doctype => 4,
+        Wrong::Tag => 5,
+        Wrong::Attribute => 6,
+        Wrong::Entity => 7,
+        Wrong::Close => 8,
+        Wrong::Deep => 9,
+        Wrong::Outside => 10,
+    }
+}
+
+pub fn put_pieces(b: &mut Buffer, line: &[u8], names: &[Span], data: &[u8]) -> Result<(), Error> {
+    let mut w = walk(&data);
+    // Each piece takes a byte at the least, but for the end of an element that is written `<a/>`.
+    for i in 0..2 *% data.len() +% 2
+        invariant b.data.len() >= old(b).data.len()
+    {
+        let piece = next(&mut w, &data);
+        match piece {
+            Event::Fault => {
+                b.text("fault ");
+                b.uint(text_reason(w.wrong));
+                b.text(" ");
+                b.uint(w.place as u64);
+                return Ok(());
+            }
+            Event::End => {
+                b.text("end");
+                return Ok(());
+            }
+            Event::Open => {
+                b.text("<");
+                put_part(&mut b, &data, w.name);
+                b.text(" ");
+                for k in 0..names.len()
+                    invariant b.data.len() >= old(b).data.len()
+                {
+                    let own = value_of(&w, &data, &line, names[k]);
+                    if let Some(v) = own {
+                        b.text("@");
+                        b.uint(k as u64);
+                        b.text("=");
+                        put_meant(&mut b, &data, v)?;
+                        b.text(" ");
+                    }
+                }
+            }
+            Event::Close => {
+                b.text(">");
+                put_part(&mut b, &data, w.name);
+                b.text(" ");
+            }
+            Event::Text => {
+                b.text("=");
+                let mut out = Buffer::new();
+                put_piece(&mut out, &data, &w);
+                let text = out.finish()?;
+                put_hex(&mut b, &text);
+                b.text(" ");
+            }
+        }
+    }
+    Err(Error::Limit)
+}
+
+/// What a text stands for.
+fn put_meant(b: &mut Buffer, data: &[u8], at: Span) -> Result<(), Error>
+    uses alloc
+    ensures b.data.len() >= old(b).data.len()
+{
+    let mut out = Buffer::new();
+    if at.start <= at.end && at.end <= data.len() {
+        put_text(&mut out, &data, at);
+    }
+    let text = out.finish()?;
+    put_hex(&mut b, &text);
+    Ok(())
+}
+
+fn value_of(w: &Walk, data: &[u8], line: &[u8], at: Span) -> Option<Span> {
+    if at.start > at.end || at.end > line.len() {
+        return None;
+    }
+    attribute(&w, &data, &line[at.start..at.end])
+}

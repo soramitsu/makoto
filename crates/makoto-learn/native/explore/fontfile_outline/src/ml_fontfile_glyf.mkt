@@ -1,0 +1,424 @@
+use ml_fontfile_bytes::{i16_at, u16_at, u32_at, u8_at};
+use ml_vec::{extend, filled, push};
+
+/// A point of a glyph, on the curve or beside it.
+#[derive(Copy)]
+struct Spot {
+    x: f64,
+    y: f64,
+    on: bool,
+}
+
+/// The points of a glyph and the end of each contour among them.
+struct Shape {
+    spots: Vec<Spot>,
+    ends: Vec<usize>,
+    /// How many more parts may follow.
+    parts: u32,
+}
+
+/// Takes the points of a part to those of the glyph that has it:
+/// `x' = xx x + yx y + dx`, `y' = xy x + yy y + dy`.
+#[derive(Copy)]
+struct Fit {
+    xx: f64,
+    xy: f64,
+    yx: f64,
+    yy: f64,
+    dx: f64,
+    dy: f64,
+}
+
+pub fn place(d: &[u8], t: &Glyf, g: u16) -> Option<Place> {
+    if g >= t.glyphs {
+        return None;
+    }
+    let i = g as usize;
+    let loca = t.loca as usize;
+    let mut from: usize = 0;
+    let mut to: usize = 0;
+    if t.long {
+        from = u32_at(&d, loca + 4 * i) as usize;
+        to = u32_at(&d, loca + 4 * i + 4) as usize;
+    } else {
+        from = 2 * (u16_at(&d, loca + 2 * i) as usize);
+        to = 2 * (u16_at(&d, loca + 2 * i + 2) as usize);
+    }
+    if from >= to || to > (t.len as usize) {
+        return None;
+    }
+    let base = t.at as usize;
+    if base + to > d.len() {
+        return None;
+    }
+    Some(Place { from: base + from, to: base + to })
+}
+
+pub fn add_glyph(d: &[u8], t: &Glyf, g: u16, out: &mut Path) -> Result<(), Error> {
+    let mut s = Shape { spots: vec_new(), ends: vec_new(), parts: MOST_PARTS };
+    load(&d, &t, g, DEEPEST_PART, &mut s)?;
+    draw(&s.spots, &s.ends, &mut out);
+    Ok(())
+}
+
+/// Add the points of a glyph. `depth` is how deep its parts may go.
+fn load(d: &[u8], t: &Glyf, g: u16, depth: u32, s: &mut Shape) -> Result<(), Error>
+    uses alloc
+    decreases depth
+{
+    let Some(p) = place(&d, &t, g) else {
+        return Ok(());
+    };
+    if p.to > d.len() || p.to < p.from || p.to - p.from < 10 {
+        return Err(Error::Format(p.from));
+    }
+    let contours = i16_at(&d, p.from);
+    if contours >= 0 {
+        let good = simple(&d[p.from..p.to], contours as usize, &mut s)?;
+        return if good { Ok(()) } else { Err(Error::Format(p.from)) };
+    }
+    if depth == 0 {
+        return Err(Error::Limit);
+    }
+    let first = s.spots.len();
+    let mut at: usize = p.from + 10;
+    let mut more = true;
+    while more
+        invariant at <= p.to
+        decreases p.to - at
+    {
+        let c = component(&d[at..p.to]);
+        if c.size == 0 {
+            return Err(Error::Format(at));
+        }
+        if s.parts == 0 {
+            return Err(Error::Limit);
+        }
+        s.parts = s.parts - 1;
+        let start = s.spots.len();
+        load(&d, &t, c.glyph, depth - 1, &mut s)?;
+        let placed = fit(&mut s.spots, first, start, &c);
+        if !placed {
+            return Err(Error::Format(at));
+        }
+        at = at + c.size;
+        more = c.more;
+    }
+    Ok(())
+}
+
+/// One part of a glyph.
+#[derive(Copy)]
+struct Component {
+    glyph: u16,
+    /// The bytes of its entry, or 0 for an entry that is cut off.
+    size: usize,
+    more: bool,
+    fit: Fit,
+    /// Instead of a shift, a point of the glyph so far and one of the part that shall coincide.
+    joins: bool,
+    here: usize,
+    there: usize,
+}
+
+pub fn entry_size(flags: u16) -> usize {
+    let shift: usize = if flags & 1 != 0 { 8 } else { 6 };
+    if flags & 8 != 0 {
+        return shift + 2;
+    }
+    if flags & 0x40 != 0 {
+        return shift + 4;
+    }
+    if flags & 0x80 != 0 { shift + 8 } else { shift }
+}
+
+/// Read the entry of a part at the beginning of `t`.
+fn component(t: &[u8]) -> Component
+    ensures result.size <= t.len()
+{
+    let flags = u16_at(&t, 0);
+    let mut c = Component {
+        glyph: u16_at(&t, 2),
+        size: 0,
+        more: flags & 0x20 != 0,
+        fit: Fit { xx: 1.0, xy: 0.0, yx: 0.0, yy: 1.0, dx: 0.0, dy: 0.0 },
+        joins: flags & 2 == 0,
+        here: 0,
+        there: 0,
+    };
+    let mut at: usize = 6;
+    if flags & 1 != 0 {
+        at = 8;
+        c.here = u16_at(&t, 4) as usize;
+        c.there = u16_at(&t, 6) as usize;
+        c.fit.dx = i16_at(&t, 4) as f64;
+        c.fit.dy = i16_at(&t, 6) as f64;
+    } else {
+        c.here = u8_at(&t, 4) as usize;
+        c.there = u8_at(&t, 5) as usize;
+        c.fit.dx = small(u8_at(&t, 4));
+        c.fit.dy = small(u8_at(&t, 5));
+    }
+    if flags & 8 != 0 {
+        c.fit.xx = ratio(&t, at);
+        c.fit.yy = c.fit.xx;
+    } else if flags & 0x40 != 0 {
+        c.fit.xx = ratio(&t, at);
+        c.fit.yy = ratio(&t, at + 2);
+    } else if flags & 0x80 != 0 {
+        c.fit.xx = ratio(&t, at);
+        c.fit.xy = ratio(&t, at + 2);
+        c.fit.yx = ratio(&t, at + 4);
+        c.fit.yy = ratio(&t, at + 6);
+    }
+    if flags & 0x800 != 0 {
+        // The shift is in the coordinates of the part.
+        let x = c.fit.dx;
+        let y = c.fit.dy;
+        c.fit.dx = c.fit.xx * x + c.fit.yx * y;
+        c.fit.dy = c.fit.xy * x + c.fit.yy * y;
+    }
+    sized(c, entry_size(flags), t.len())
+}
+
+/// The entry with its size, or with 0 when it exceeds the `n` bytes that there are.
+fn sized(c: Component, size: usize, n: usize) -> Component
+    ensures result.size <= n
+{
+    let mut out = c;
+    out.size = if size <= n { size } else { 0 };
+    out
+}
+
+/// A byte as a number from -128 to 127.
+fn small(b: u8) -> f64 {
+    let x = b as f64;
+    if b < 128 { x } else { x - 256.0 }
+}
+
+/// A number with 14 bits after the point.
+fn ratio(t: &[u8], at: usize) -> f64 {
+    i16_at(&t, at) as f64 / 16384.0
+}
+
+/// Move the points of a part, which begin at `start`, to their places in the glyph, which begins
+/// at `first`. The result is false when the part names a point that is not there.
+fn fit(spots: &mut [Spot], first: usize, start: usize, c: &Component) -> bool
+    ensures spots.len() == old(spots).len()
+{
+    let mut f = c.fit;
+    if c.joins {
+        let here: usize = first +% c.here;
+        let there: usize = start +% c.there;
+        if here >= start || here >= spots.len() || there >= spots.len() {
+            return false;
+        }
+        let a = spots[here];
+        let b = spots[there];
+        f.dx = a.x - (f.xx * b.x + f.yx * b.y);
+        f.dy = a.y - (f.xy * b.x + f.yy * b.y);
+    }
+    if start > spots.len() {
+        return false;
+    }
+    for i in start..spots.len()
+        invariant spots.len() == old(spots).len()
+    {
+        let s = spots[i];
+        spots[i] = Spot {
+            x: f.xx * s.x + f.yx * s.y + f.dx,
+            y: f.xy * s.x + f.yy * s.y + f.dy,
+            on: s.on,
+        };
+    }
+    true
+}
+
+/// Add the points of a glyph with contours of its own. `t` holds the glyph alone. The result is
+/// false when it is malformed.
+fn simple(t: &[u8], contours: usize, s: &mut Shape) -> Result<bool, Error>
+    uses alloc
+    requires contours <= 32767
+{
+    if contours == 0 {
+        return Ok(true);
+    }
+    let first = s.spots.len();
+    let mut last: usize = 0;
+    for i in 0..contours
+        invariant last <= 65536
+    {
+        let end = (u16_at(&t, 10 + 2 * i) as usize) + 1;
+        if end <= last {
+            return Ok(false);
+        }
+        last = end;
+        push(&mut s.ends, first +% end)?;
+    }
+    if first > MOST_POINTS || last > MOST_POINTS - first {
+        return Err(Error::Limit);
+    }
+    let after: usize = 10 + 2 * contours;
+    let mut flags = filled(last, 0u8)?;
+    let at = read_flags(&t, after + 2 + (u16_at(&t, after) as usize), &mut flags);
+    let mut spots = filled(last, Spot { x: 0.0, y: 0.0, on: true })?;
+    let end = read_points(&t, at, &flags, &mut spots);
+    if end > t.len() {
+        return Ok(false);
+    }
+    extend(&mut s.spots, &spots)?;
+    Ok(true)
+}
+
+/// Read a flag for each point and return the position behind them. A flag can count for several
+/// points.
+fn read_flags(t: &[u8], from: usize, flags: &mut [u8]) -> usize
+    requires from <= 0x2ffff && flags.len() <= 65536
+    ensures flags.len() == old(flags).len()
+    ensures result <= 0x4ffff
+{
+    let mut at = from;
+    let mut again: u8 = 0;
+    let mut flag: u8 = 0;
+    for i in 0..flags.len()
+        invariant flags.len() == old(flags).len()
+        invariant at <= from + 2 * i
+    {
+        if again > 0 {
+            again = again - 1;
+        } else {
+            flag = u8_at(&t, at);
+            at = at + 1;
+            if flag & 8 != 0 {
+                again = u8_at(&t, at);
+                at = at + 1;
+            }
+        }
+        flags[i] = flag;
+    }
+    at
+}
+
+/// Read the coordinates, all of x before all of y, and return the position behind them.
+fn read_points(t: &[u8], from: usize, flags: &[u8], spots: &mut [Spot]) -> usize
+    requires from <= 0x4ffff && flags.len() <= 65536 && spots.len() == flags.len()
+    ensures spots.len() == old(spots).len()
+{
+    let mut at = from;
+    let mut x: f64 = 0.0;
+    for i in 0..flags.len()
+        invariant spots.len() == flags.len()
+        invariant at <= from + 2 * i
+    {
+        let f = flags[i];
+        if f & 2 != 0 {
+            let step = u8_at(&t, at) as f64;
+            x = if f & 16 != 0 { x + step } else { x - step };
+            at = at + 1;
+        } else if f & 16 == 0 {
+            x = x + (i16_at(&t, at) as f64);
+            at = at + 2;
+        }
+        spots[i] = Spot { x: x, y: 0.0, on: f & 1 != 0 };
+    }
+    let middle = at;
+    let mut y: f64 = 0.0;
+    for i in 0..flags.len()
+        invariant spots.len() == flags.len()
+        invariant at <= middle + 2 * i
+    {
+        let f = flags[i];
+        if f & 4 != 0 {
+            let step = u8_at(&t, at) as f64;
+            y = if f & 32 != 0 { y + step } else { y - step };
+            at = at + 1;
+        } else if f & 32 == 0 {
+            y = y + (i16_at(&t, at) as f64);
+            at = at + 2;
+        }
+        spots[i] = Spot { x: spots[i].x, y: y, on: f & 1 != 0 };
+    }
+    at
+}
+
+fn draw(spots: &[Spot], ends: &[usize], out: &mut Path)
+    uses alloc
+{
+    let mut start: usize = 0;
+    for i in 0..ends.len() {
+        let end = ends[i];
+        if start < end && end <= spots.len() {
+            contour(&spots[start..end], &mut out);
+        }
+        start = end;
+    }
+}
+
+fn middle(a: Spot, b: Spot) -> Spot {
+    Spot { x: (a.x + b.x) / 2.0, y: (a.y + b.y) / 2.0, on: true }
+}
+
+/// The cubic curve with the points of the quadratic curve from `a` to `b` with control point `c`.
+fn curve(out: &mut Path, a: Spot, c: Spot, b: Spot)
+    uses alloc
+{
+    out.curve_to(
+        (a.x + 2.0 * c.x) / 3.0,
+        (a.y + 2.0 * c.y) / 3.0,
+        (b.x + 2.0 * c.x) / 3.0,
+        (b.y + 2.0 * c.y) / 3.0,
+        b.x,
+        b.y,
+    );
+}
+
+/// Draw one contour. Between two points beside the curve there is one on it, in the middle. A
+/// contour of a single point is no more than a mark for other programs.
+fn contour(s: &[Spot], out: &mut Path)
+    uses alloc
+{
+    let n = s.len();
+    if n < 2 {
+        return;
+    }
+    // The points from `first` up to `end` follow the starting point.
+    let mut first: usize = 0;
+    let mut end = n;
+    let mut start = s[0];
+    if start.on {
+        first = 1;
+    } else if s[n - 1].on {
+        start = s[n - 1];
+        end = n - 1;
+    } else {
+        start = middle(s[0], s[n - 1]);
+    }
+    out.move_to(start.x, start.y);
+    let mut here = start;
+    let mut control = start;
+    let mut bent = false;
+    for i in first..end {
+        let q = s[i];
+        if q.on {
+            if bent {
+                curve(&mut out, here, control, q);
+            } else {
+                out.line_to(q.x, q.y);
+            }
+            here = q;
+            bent = false;
+        } else {
+            if bent {
+                let m = middle(control, q);
+                curve(&mut out, here, control, m);
+                here = m;
+            }
+            control = q;
+            bent = true;
+        }
+    }
+    if bent {
+        curve(&mut out, here, control, start);
+    }
+    out.close();
+}

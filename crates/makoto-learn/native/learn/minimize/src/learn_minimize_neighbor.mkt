@@ -1,0 +1,77 @@
+use learn_failure::plain;
+use learn_minimize_block_costs::apart;
+use learn_minimize_block_number::magnitude;
+use learn_minimize_block_table::lowered;
+use ml_real::INFINITY;
+
+const WINDOW: usize = 64;
+
+pub fn lost() -> Failure {
+    plain(Error::Limit)
+}
+
+impl Neighbor {
+    pub fn priority(&self, low: u128, high: u128, explore: bool) -> f64 {
+        let mut penalty = 0.0;
+        if !explore {
+            // Subtract before converting: two consecutive high costs can have the same float
+            // representation.
+            let range: u128 = lowered(high, low);
+            penalty = magnitude(lowered(self.value, low))
+                / magnitude(if range < 1 { 1 } else { range });
+        }
+        0.5 * f64_sqrt(self.distance) - penalty
+    }
+}
+
+pub fn distance(spans: &[u128], a: &[u128], b: &[u128]) -> f64 {
+    let mut sum = 0.0;
+    for j in 0..a.len() {
+        if j < b.len() && j < spans.len() {
+            let span: u128 = if spans[j] < 1 { 1 } else { spans[j] };
+            let d = magnitude(apart(a[j], b[j])) / magnitude(span);
+            sum = sum + d * d;
+        }
+    }
+    sum / (a.len() as% f64)
+}
+
+pub fn window(count: usize) -> usize {
+    if count > WINDOW { count - WINDOW } else { 0 }
+}
+
+/// The nearer of `best` and row `i`. The row wins only if it is strictly nearer.
+fn nearer(model: &Surrogate, best: Neighbor, i: usize, input: &[u128]) -> Neighbor {
+    if i >= model.observations.len() {
+        return best;
+    }
+    let d = distance(&model.spans, &model.observations[i].input, &input);
+    if d < best.distance {
+        return Neighbor { distance: d, value: model.observations[i].value };
+    }
+    best
+}
+
+pub fn nearest_recent(model: &Surrogate, best: usize, input: &[u128]) -> Neighbor {
+    let n: usize = model.observations.len();
+    let start: usize = window(n);
+    let mut found = Neighbor { distance: INFINITY, value: 0 };
+    if best < start {
+        found = nearer(&model, found, best, &input);
+    }
+    for i in start..n {
+        found = nearer(&model, found, i, &input);
+    }
+    found
+}
+
+pub fn predict(model: &Surrogate, input: &[u128]) -> Option<u128> {
+    if input.len() != model.spans.len() || model.observations.len() == 0 {
+        return None;
+    }
+    let mut found = Neighbor { distance: INFINITY, value: model.observations[0].value };
+    for i in 0..model.observations.len() {
+        found = nearer(&model, found, i, &input);
+    }
+    Some(found.value)
+}

@@ -1,0 +1,393 @@
+use ml_buffer::Buffer;
+use ml_date_column::Verdict;
+use ml_date_moment::Unit;
+use ml_date_parts::Part;
+use ml_date_steps::{Every, Step};
+use ml_date_text::Order;
+use ml_date_write::{Style, Zone};
+use ml_delimited_read::{options, read, report};
+use ml_delimited_write::{style, write};
+use ml_table::{Column, Kind, Table, Values, empty, kind, sealed};
+use ml_table_aggregate::{Aggregate, Wanted};
+use ml_table_dates::{
+    compact_dates,
+    convert_dates,
+    named_column,
+    part_column,
+    period_column,
+    times_column,
+    written_column,
+};
+use ml_table_resample::{period_names, resample};
+use ml_text::{Span, equal, parse_sint, split};
+use ml_vec::{copied, push};
+
+/// A line of a request, and where its words are.
+struct Line {
+    text: Vec<u8>,
+    words: Vec<Span>,
+}
+
+fn word(l: &Line, i: usize) -> Span
+    ensures result.start <= result.end && result.end <= l.text.len()
+{
+    if i >= l.words.len() {
+        return Span { start: 0, end: 0 };
+    }
+    let at = l.words[i];
+    if at.start > at.end || at.end > l.text.len() {
+        return Span { start: 0, end: 0 };
+    }
+    at
+}
+
+/// Word `i` as a number, or 0.
+fn integer(l: &Line, i: usize) -> i64 {
+    let at = word(&l, i);
+    match parse_sint(&l.text[at.start..at.end]) {
+        Ok(n) => n,
+        Err(_) => 0,
+    }
+}
+
+fn is_word(l: &Line, i: usize, name: &[u8]) -> bool {
+    let at = word(&l, i);
+    equal(&l.text[at.start..at.end], &name)
+}
+
+fn nibble(b: u8) -> u8 {
+    if b >= 97 { b -% 87 } else { b -% 48 }
+}
+
+/// Word `i` from hexadecimal.
+fn bytes(l: &Line, i: usize) -> Result<Vec<u8>, Error>
+    uses alloc
+{
+    let at = word(&l, i);
+    let mut b = Buffer::new();
+    let mut k: usize = at.start;
+    while k < at.end && at.end - k >= 2 && at.end <= l.text.len()
+        decreases at.end - k
+    {
+        b.byte(nibble(l.text[k]) *% 16 +% nibble(l.text[k + 1]));
+        k = k + 2;
+    }
+    b.finish()
+}
+
+pub fn answers(requests: &[u8]) -> Result<Vec<u8>, Error> {
+    if requests.len() == 0 {
+        return Ok(vec_new());
+    }
+    let lines = split(&requests, 10)?;
+    let mut b = Buffer::new();
+    for i in 0..lines.len() {
+        let at = if i < lines.len() { lines[i] } else { Span { start: 0, end: 0 } };
+        if at.start < at.end && at.end <= requests.len() {
+            let text = copied::<u8>(&requests[at.start..at.end])?;
+            let words = split(&text, 32)?;
+            let l = Line { text: text, words: words };
+            answer(&mut b, &l)?;
+            b.byte(10);
+        }
+    }
+    b.finish()
+}
+
+fn answer(b: &mut Buffer, l: &Line) -> Result<(), Error>
+    uses alloc
+{
+    if l.words.len() < 2 {
+        return Err(Error::Shape);
+    }
+    let data = bytes(&l, l.words.len() - 1)?;
+    let mut o = options();
+    o.categories = 5;
+    let mut r = report();
+    let t = read(&data, &o, &mut r)?;
+    if is_word(&l, 0, "convert") {
+        return converted(&mut b, &l, t);
+    }
+    if is_word(&l, 0, "resample") {
+        put_table(&mut b, resampled(&l, &t));
+        return Ok(());
+    }
+    if is_word(&l, 0, "compact") {
+        put_table(&mut b, compacted(&t));
+        return Ok(());
+    }
+    put_table(&mut b, single(changed(&l, &t)));
+    Ok(())
+}
+
+fn number(v: Verdict) -> u64 {
+    match v {
+        Verdict::Empty => 0,
+        Verdict::Nothing => 1,
+        Verdict::Clear => 2,
+        Verdict::Ambiguous => 3,
+        Verdict::Mixed => 4,
+    }
+}
+
+/// `convert CENTURY LOSE TABLE`: for each reported column its place, its verdict, whether it was
+/// converted, the unit, the lost cells and the counts, and then the table.
+fn converted(b: &mut Buffer, l: &Line, t: Table) -> Result<(), Error>
+    uses alloc
+{
+    let mut u = sealed(t)?;
+    let done = convert_dates(&mut u, integer(&l, 1) as% i32, integer(&l, 2) as% usize)?;
+    for i in 0..done.len() {
+        let all: [u64; 10] = [
+            done[i].column as u64,
+            number(done[i].found.verdict),
+            if done[i].converted { 1 } else { 0 },
+            unit_number(done[i].unit),
+            done[i].lost as u64,
+            done[i].found.present as u64,
+            done[i].found.unread as u64,
+            done[i].found.first_unread as u64,
+            done[i].found.clocks as u64,
+            done[i].found.short as u64,
+        ];
+        for k in 0..10usize {
+            b.uint(all[k]);
+            b.byte(if k == 9 { 59 } else { 44 });
+        }
+    }
+    b.byte(32);
+    put_table(&mut b, Ok(u));
+    Ok(())
+}
+
+fn compacted(t: &Table) -> Result<Table, Error>
+    uses alloc
+{
+    if t.columns.len() == 0 {
+        return Err(Error::Shape);
+    }
+    match t.columns[0].values {
+        Values::Integer(x) => {
+            let d = compact_dates(&x, &t.columns[0].valid)?;
+            single(times_column(copied::<u8>("c")?, d))
+        }
+        _ => Err(Error::Domain),
+    }
+}
+
+fn single(c: Result<Column, Error>) -> Result<Table, Error>
+    uses alloc
+{
+    match c {
+        Ok(d) => {
+            let rows: usize = d.valid.len();
+            let mut all: Vec<Column> = vec_new();
+            push(&mut all, d)?;
+            sealed(Table { rows: rows, columns: all })
+        }
+        Err(e) => Err(e),
+    }
+}
+
+fn put_table(b: &mut Buffer, t: Result<Table, Error>)
+    uses alloc
+{
+    match t {
+        Ok(u) => {
+            for i in 0..u.columns.len() {
+                b.byte(
+                    match kind(&u.columns[i]) {
+                        Kind::Real => 82,
+                        Kind::Integer => 73,
+                        Kind::Boolean => 66,
+                        Kind::Category => 67,
+                        Kind::Text => 84,
+                    },
+                );
+            }
+            b.byte(32);
+            let plain = style();
+            match write(&u, &plain) {
+                Ok(v) => {
+                    for i in 0..v.len() {
+                        b.hex(v[i] as u64, 2);
+                    }
+                }
+                Err(_) => b.text("unwritten"),
+            }
+        }
+        Err(e) => {
+            match e {
+                Error::Domain => b.text("domain"),
+                Error::Limit => b.text("limit"),
+                Error::Shape => b.text("shape"),
+                _ => b.text("other"),
+            }
+        }
+    }
+}
+
+fn unit(n: i64) -> Unit {
+    if n == 0 {
+        return Unit::Day;
+    }
+    if n == 1 {
+        return Unit::Second;
+    }
+    if n == 2 {
+        return Unit::Milli;
+    }
+    if n == 3 { Unit::Micro } else { Unit::Nano }
+}
+
+fn unit_number(u: Unit) -> u64 {
+    match u {
+        Unit::Day => 0,
+        Unit::Second => 1,
+        Unit::Milli => 2,
+        Unit::Micro => 3,
+        Unit::Nano => 4,
+    }
+}
+
+fn step(l: &Line, i: usize) -> Step {
+    let n: i64 = integer(&l, i +% 1);
+    let every = if n == 0 {
+        Every::Second
+    } else if n == 1 {
+        Every::Minute
+    } else if n == 2 {
+        Every::Hour
+    } else if n == 3 {
+        Every::Day
+    } else if n == 4 {
+        Every::Week
+    } else if n == 5 {
+        Every::Month
+    } else if n == 6 {
+        Every::Quarter
+    } else {
+        Every::Year
+    };
+    Step { count: integer(&l, i), every: every, shift: integer(&l, i +% 2) }
+}
+
+fn part(n: i64) -> Part {
+    if n == 0 {
+        return Part::Year;
+    }
+    if n == 1 {
+        return Part::Quarter;
+    }
+    if n == 2 {
+        return Part::Month;
+    }
+    if n == 3 {
+        return Part::MonthDay;
+    }
+    if n == 4 {
+        return Part::YearDay;
+    }
+    if n == 5 {
+        return Part::Week;
+    }
+    if n == 6 {
+        return Part::WeekYear;
+    }
+    if n == 7 {
+        return Part::Weekday;
+    }
+    if n == 8 {
+        return Part::Hour;
+    }
+    if n == 9 {
+        return Part::Minute;
+    }
+    if n == 10 { Part::Second } else { Part::Nano }
+}
+
+/// `part UNIT PART T`, `named UNIT WEEKDAYS T`, `period UNIT COUNT EVERY SHIFT T`, `names UNIT
+/// COUNT EVERY SHIFT MOST T` and `written UNIT T`, each for column 0.
+fn changed(l: &Line, t: &Table) -> Result<Column, Error>
+    uses alloc
+{
+    let u = unit(integer(&l, 1));
+    if is_word(&l, 0, "part") {
+        return part_column(&t, 0, u, part(integer(&l, 2)), "c");
+    }
+    if is_word(&l, 0, "named") {
+        return named_column(&t, 0, u, integer(&l, 2) != 0, "c");
+    }
+    if is_word(&l, 0, "period") {
+        return period_column(&t, 0, u, step(&l, 2), "c");
+    }
+    if is_word(&l, 0, "names") {
+        return period_names(&t, 0, u, step(&l, 2), "c", integer(&l, 5) as% usize);
+    }
+    let s = Style {
+        order: Order::DayFirst,
+        separator: 32,
+        named: true,
+        gap: 32,
+        seconds: true,
+        places: 3,
+        zone: Zone::Unknown,
+    };
+    written_column(&t, 0, u, &s, "c")
+}
+
+fn aggregate(n: i64) -> Aggregate {
+    if n == 0 {
+        return Aggregate::Count;
+    }
+    if n == 1 {
+        return Aggregate::Missing;
+    }
+    if n == 2 {
+        return Aggregate::Distinct;
+    }
+    if n == 3 {
+        return Aggregate::Sum;
+    }
+    if n == 4 {
+        return Aggregate::Mean;
+    }
+    if n == 5 {
+        return Aggregate::Median;
+    }
+    if n == 6 {
+        return Aggregate::Least;
+    }
+    if n == 7 {
+        return Aggregate::Greatest;
+    }
+    if n == 8 { Aggregate::First } else { Aggregate::Last }
+}
+
+/// `resample TIME UNIT COUNT EVERY SHIFT GAPS MOST WANTED.. T`, where each wanted statistic is two
+/// words, a column and a number.
+fn resampled(l: &Line, t: &Table) -> Result<Table, Error>
+    uses alloc
+{
+    let mut wanted: Vec<Wanted> = vec_new();
+    for i in 0..l.words.len() {
+        if i >= 8 && i % 2 == 0 && i +% 2 < l.words.len() {
+            let name = {
+                let mut b = Buffer::new();
+                b.byte(99);
+                b.uint(i as u64);
+                b.finish()?
+            };
+            let w = Wanted {
+                column: integer(&l, i) as% usize,
+                what: aggregate(integer(&l, i +% 1)),
+                name: name,
+            };
+            push(&mut wanted, w)?;
+        }
+    }
+    let time: usize = integer(&l, 1) as% usize;
+    let u = unit(integer(&l, 2));
+    let gaps = integer(&l, 6) != 0;
+    resample(&t, time, u, step(&l, 3), &wanted, gaps, integer(&l, 7) as% usize)
+}

@@ -1,0 +1,288 @@
+use cases_draw::{below, broken, next, signed, text};
+use cases_search::search_text;
+use learn_config::{Architecture, Config, Objective};
+use learn_failure::{hushed, put};
+use learn_geometry::Teacher;
+use learn_oblique_queries::Stop;
+use learn_sample::{Bounds, Sample};
+
+impl Teacher for Table {
+    fn measure(&mut self, index: usize) -> Result<Vec<i64>, Failure>
+        uses io, alloc
+    {
+        let label = self.read(index);
+        match label {
+            Ok(v) => Ok(v),
+            Err(e) => Err(hushed(e)),
+        }
+    }
+}
+
+impl Table {
+    fn read(&mut self, index: usize) -> Result<Vec<i64>, Failure>
+        uses alloc
+    {
+        self.order = self.order *% 31 +% (index as u64) +% 1;
+        let mut label: Vec<i64> = vec_new();
+        let start: usize = index *% self.width;
+        for k in 0..self.cells.len() {
+            if k >= start && k - start < self.width && k < self.cells.len() {
+                put(&mut label, self.cells[k])?;
+            }
+        }
+        Ok(label)
+    }
+}
+
+/// One of six rules for a label of two or three values.
+fn shape(kind: u64, x: &[i64], p: [i64; 6], noise: u64) -> i64 {
+    if x.len() == 0 {
+        return 0;
+    }
+    let first: i64 = x[0];
+    let last: i64 = x[x.len() - 1];
+    let class: i64 = match kind {
+        0 => {
+            let u: i64 = first -% p[3];
+            let v: i64 = last -% p[4];
+            let q: i64 = p[0] *% u *% u +% p[1] *% u *% v +% p[2] *% v *% v;
+            if q <= 5i64 *% p[5] { 1 } else { 0 }
+        }
+        1 => if p[0] *% first +% p[1] *% last > p[5] { 1 } else { 0 },
+        2 => if magnitude(p[0] *% first +% p[1] *% last) <= magnitude(p[5]) { 1 } else { 0 },
+        3 => (noise % 2) as i64,
+        4 => third(first +% last),
+        _ => 1,
+    };
+    if class == 0 { -2 } else if class == 1 { 3 } else { 5 }
+}
+
+fn magnitude(n: i64) -> i64 {
+    if n < 0 { 0i64 -% n } else { n }
+}
+
+/// The remainder by 3, from 0 to 2.
+fn third(n: i64) -> i64 {
+    let r: i64 = n % 3;
+    if r < 0 { r +% 3 } else { r }
+}
+
+fn parameters(state: &mut u64) -> [i64; 6] {
+    let a = signed(&mut state, 3);
+    let b = signed(&mut state, 3);
+    let c = signed(&mut state, 3);
+    let d = signed(&mut state, 30);
+    let e = signed(&mut state, 30);
+    let f = signed(&mut state, 100);
+    [a, b, c, d, e, f]
+}
+
+/// The ranges of one case. A conic mostly gets two features.
+fn boxes(state: &mut u64, conic: bool) -> Result<Vec<Bounds>, Failure>
+    uses alloc
+{
+    let k = below(&mut state, 12);
+    let more = below(&mut state, 4);
+    let cols: u64 = if conic { if k == 0 { 1 } else { 2 } } else if k < 8 { 2 } else { 1 + more };
+    let mut inputs: Vec<Bounds> = vec_new();
+    for i in 0..cols {
+        let min = signed(&mut state, 40);
+        let w = below(&mut state, 9);
+        let width: i64 = match w {
+            0 => 1,
+            1 => 7,
+            2 => 30,
+            3 => 30,
+            4 => 30,
+            5 => 63,
+            6 => 63,
+            7 => 255,
+            _ => 256,
+        };
+        put(&mut inputs, Bounds { min: min, max: min + width })?;
+    }
+    Ok(inputs)
+}
+
+fn cells(state: &mut u64, inputs: &[Bounds]) -> Result<Vec<i64>, Failure>
+    uses alloc
+{
+    let mut x: Vec<i64> = vec_new();
+    for i in 0..inputs.len() {
+        let b = inputs[i];
+        if b.min < -1000 || b.max > 1000 || b.max < b.min {
+            return Err(broken());
+        }
+        let v = below(&mut state, (b.max - b.min + 1) as u64);
+        put(&mut x, b.min + ((v % 65536) as i64))?;
+    }
+    Ok(x)
+}
+
+pub fn shapes(out: &mut Buffer, state: &mut u64, conic: bool, count: u64, most: u64) -> Result<
+    (),
+    Failure,
+> {
+    let done = shaped(&mut out, &mut state, conic, count, most);
+    match done {
+        Ok(_) => Ok(()),
+        Err(e) => Err(hushed(e)),
+    }
+}
+
+fn shaped(out: &mut Buffer, state: &mut u64, conic: bool, count: u64, most: u64) -> Result<
+    (),
+    Failure,
+>
+    uses alloc
+    requires most > 0
+{
+    let architecture = if conic { Architecture::Conic } else { Architecture::Geometry };
+    for i in 0..count {
+        let inputs = boxes(&mut state, conic)?;
+        let kind = below(&mut state, 6);
+        let p = parameters(&mut state);
+        let fewer = below(&mut state, most);
+        let mut rows: Vec<Sample> = vec_new();
+        for j in 0..fewer + 1 {
+            let x = cells(&mut state, &inputs)?;
+            let noise = next(&mut state);
+            let y = shape(kind, &x, p, noise);
+            put(&mut rows, Sample { x: x, y: y })?;
+        }
+        let o = below(&mut state, 3);
+        let e = below(&mut state, 3);
+        let config = Config {
+            architecture: architecture,
+            objective: match o {
+                0 => Objective::Latency,
+                1 => Objective::Accuracy,
+                _ => Objective::Size,
+            },
+            max_error: match e {
+                0 => 0,
+                1 => 5,
+                _ => u32::MAX,
+            },
+        };
+        architecture.name(&mut out);
+        out.text(" ");
+        out.uint(i);
+        search_text(&mut out, &rows, &inputs, Bounds { min: -7, max: 9 }, config);
+    }
+    Ok(())
+}
+
+fn numbers(out: &mut Buffer, v: &[usize])
+    uses alloc
+{
+    for i in 0..v.len() {
+        out.text(" ");
+        out.uint(v[i] as u64);
+    }
+}
+
+fn curve(out: &mut Buffer, rows: &[Vec<i64>], inputs: &[Bounds], budget: usize, teacher: &mut Table)
+    uses io, alloc
+{
+    let done = learn_conic_queries::probe(&rows, &inputs, budget, &mut teacher);
+    match done {
+        Ok(t) => {
+            numbers(&mut out, &t.samples.indices);
+            out.text(" |");
+            numbers(&mut out, &t.remaining);
+            out.text(" | ");
+            t.stop.name(&mut out);
+            out.text(" ");
+            out.uint(teacher.order);
+        }
+        Err(e) => text(&mut out, &e.text),
+    }
+}
+
+fn cuts(out: &mut Buffer, rows: &[Vec<i64>], budget: usize, teacher: &mut Table)
+    uses io, alloc
+{
+    let done = learn_oblique_queries::cut_phase(&rows, budget, &mut teacher);
+    match done {
+        Ok(t) => {
+            let open = match t.stop {
+                Stop::Interpolation => true,
+                _ => false,
+            };
+            if open {
+                // `../geometry_views_tests` compares the search from here on.
+                out.text(" interpolation");
+                return;
+            }
+            numbers(&mut out, &t.samples.indices);
+            out.text(" |");
+            numbers(&mut out, &t.remaining);
+            out.text(" | ");
+            out.uint(t.refinements as u64);
+            out.text(" ");
+            t.stop.name(&mut out);
+            out.text(" ");
+            out.uint(teacher.order);
+        }
+        Err(e) => text(&mut out, &e.text),
+    }
+}
+
+pub fn probes(out: &mut Buffer, state: &mut u64, conics: bool, count: u64) -> Result<(), Failure> {
+    let done = probed(&mut out, &mut state, conics, count);
+    match done {
+        Ok(_) => Ok(()),
+        Err(e) => Err(hushed(e)),
+    }
+}
+
+fn probed(out: &mut Buffer, state: &mut u64, conics: bool, count: u64) -> Result<(), Failure>
+    uses io, alloc
+{
+    for i in 0..count {
+        let inputs = boxes(&mut state, conics)?;
+        let kind = below(&mut state, 6);
+        let p = parameters(&mut state);
+        let k = below(&mut state, 4);
+        let most: u64 = if k == 0 {
+            20
+        } else if k == 1 {
+            300
+        } else if k == 2 {
+            1200
+        } else {
+            3000
+        };
+        let n = below(&mut state, most);
+        let wide = below(&mut state, 10);
+        let mut rows: Vec<Vec<i64>> = vec_new();
+        let mut labels: Vec<i64> = vec_new();
+        for j in 0..n + 2 {
+            let x = cells(&mut state, &inputs)?;
+            let noise = next(&mut state);
+            put(&mut labels, shape(kind, &x, p, noise))?;
+            if wide == 0 {
+                put(&mut labels, 1)?;
+            }
+            put(&mut rows, x)?;
+        }
+        let b = below(&mut state, 8);
+        let few = below(&mut state, 60);
+        let budget: usize = if b == 0 { 256 } else { (2 + few) as usize };
+        let mut teacher = Table { width: if wide == 0 { 2 } else { 1 }, cells: labels, order: 0 };
+        if conics {
+            out.text("curve ");
+        } else {
+            out.text("cuts ");
+        }
+        out.uint(i);
+        if conics {
+            curve(&mut out, &rows, &inputs, budget, &mut teacher);
+        } else {
+            cuts(&mut out, &rows, budget, &mut teacher);
+        }
+        out.text("\n");
+    }
+    Ok(())
+}

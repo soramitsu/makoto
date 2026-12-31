@@ -1,0 +1,213 @@
+use ml_exp::exp_pair;
+use ml_real::{INFINITY, LEAST_NORMAL, NAN, copy_sign, is_finite, is_negative, pair_ldexp};
+use ml_sum::{Pair, fast_two_sum, pair_add, pair_mul, two_product, two_square, two_sum};
+
+const TWO_54: f64 = 18014398509481984.0;
+const TWO_53: f64 = 9007199254740992.0;
+const TWO_100: f64 = 1.2676506002282294e30;
+const TWO_M100: f64 = 7.888609052210118e-31;
+const TWO_300: f64 = 2.037035976334486e90;
+const TWO_M300: f64 = 4.909093465297727e-91;
+const TWO_600: f64 = 4.149515568880993e180;
+const TWO_M600: f64 = 2.409919865102884e-181;
+
+/// `2^-27`. A side shorter than this part of the other adds less than a quarter of a unit.
+const TINY: f64 = 7.450580596923828e-9;
+
+// ln 2 = LN2_HIGH + LN2_LOW, with 33 bits in the first part. ln 1.5 has 40 bits in its first.
+const LN2_HIGH: f64 = 0.6931471804855391;
+const LN2_LOW: f64 = 7.440617110012397e-11;
+const LN_1_5_HIGH: f64 = 0.4054651081078191;
+const LN_1_5_LOW: f64 = 3.452764795203977e-13;
+
+const ROOT_3_2: f64 = 1.224744871391589;
+
+const THIRD: f64 = 0.3333333333333333;
+const THIRD_REST: f64 = 1.850371707708594e-17;
+
+// ln((1 + s) / (1 - s)) = 2 s (1 + z / 3 + z^2 (Q2 + Q3 z + ..)) with z = s^2. The fit is
+// within 2^-79 of 2 s.
+const Q2: f64 = 0.2;
+const Q3: f64 = 0.14285714285712542;
+const Q4: f64 = 0.11111111112152981;
+const Q5: f64 = 0.0909090877509276;
+const Q6: f64 = 0.07692361138601776;
+const Q7: f64 = 0.0666155328737503;
+const Q8: f64 = 0.061402967140908704;
+
+// r^(-1/3) = K0 + K1 r + .. within 2^-24, for r from 0.905 to 1.095.
+const K0: f64 = 1.8754170933613996;
+const K1: f64 = -1.8829863349939922;
+const K2: f64 = 1.618663337869851;
+const K3: f64 = -0.756705908361176;
+const K4: f64 = 0.14561181535698156;
+
+/// The top bits of `sqrt(2/3)`.
+const ROOT_TWO_THIRDS: u64 = 0x3fea20bd00000000;
+
+/// `ln x` for finite `x > 0`, with a relative error below 2^-66.
+fn logarithm(x: f64) -> Pair {
+    let small: bool = x < LEAST_NORMAL;
+    let b: u64 = f64_to_bits(if small { x * TWO_54 } else { x })
+        +% (0x3ff0000000000000 - ROOT_TWO_THIRDS);
+    let e: i32 = ((b >> 52) & 0xfff) as i32 - (if small { 1077 } else { 1023 });
+    let k = e as f64;
+    // From 0.8165 to 1.633. The center is 1 below the geometric mean of 1 and 1.5.
+    let m = f64_from_bits((b & 0xfffffffffffff) +% ROOT_TWO_THIRDS);
+    let upper: bool = m > ROOT_3_2;
+    let c = if upper { 1.5 } else { 1.0 };
+    // s = (m - c) / (m + c). The difference is exact and the sum is a pair.
+    let f = m - c;
+    let d = two_sum(m, c);
+    let s = f / d.hi;
+    let q = two_product(s, d.hi);
+    let t = (((f - q.hi) - q.lo) - s * d.lo) / d.hi;
+    let y = two_square(s);
+    let z = Pair { hi: y.hi, lo: y.lo + 2.0 * (s * t) };
+    let w = z.hi * z.hi;
+    let r = z.hi * ((Q2 + z.hi * Q3) + w * ((Q4 + z.hi * Q5) + w * ((Q6 + z.hi * Q7) + w * Q8)));
+    let v = fast_two_sum(THIRD, r);
+    let twice = Pair { hi: 2.0 * s, lo: 2.0 * t };
+    let cubic = pair_mul(twice, pair_mul(z, Pair { hi: v.hi, lo: v.lo + THIRD_REST }));
+    let l = pair_add(twice, cubic);
+    // The leading parts of k ln 2 and ln c have an exact sum.
+    let a = k * LN2_HIGH + (if upper { LN_1_5_HIGH } else { 0.0 });
+    let u = fast_two_sum(a, l.hi);
+    fast_two_sum(u.hi, u.lo + (l.lo + (k * LN2_LOW + (if upper { LN_1_5_LOW } else { 0.0 }))))
+}
+
+/// Whether `y` is an integer, and an odd one. Both are false for an infinity.
+struct Parity {
+    whole: bool,
+    odd: bool,
+}
+
+fn parity(y: f64) -> Parity {
+    let a = f64_abs(y);
+    if a >= TWO_53 {
+        return Parity { whole: is_finite(y), odd: false };
+    }
+    let whole: bool = f64_trunc(a) == a;
+    Parity { whole: whole, odd: whole && f64_trunc(0.5 * a) != 0.5 * a }
+}
+
+pub fn pow(x: f64, y: f64) -> f64 {
+    if y == 0.0 || x == 1.0 {
+        return 1.0;
+    }
+    if x != x || y != y {
+        return NAN;
+    }
+    let a = f64_abs(x);
+    if !is_finite(y) {
+        if a == 1.0 {
+            return 1.0;
+        }
+        return if (a > 1.0) == (y > 0.0) { INFINITY } else { 0.0 };
+    }
+    let p = parity(y);
+    let negative: bool = p.odd && is_negative(x);
+    if x == 0.0 || a == INFINITY {
+        let size = if (x == 0.0) == (y > 0.0) { 0.0 } else { INFINITY };
+        return if negative { -size } else { size };
+    }
+    if x < 0.0 && !p.whole {
+        return NAN;
+    }
+    // These are correctly rounded and frequent.
+    if y == 1.0 {
+        return x;
+    }
+    if y == 2.0 {
+        return x * x;
+    }
+    if y == -1.0 {
+        return 1.0 / x;
+    }
+    if y == 0.5 {
+        return f64_sqrt(x);
+    }
+    let r = magnitude_pow(a, y);
+    if negative { -r } else { r }
+}
+
+/// `a^y` for finite `a > 0` and finite `y`.
+fn magnitude_pow(a: f64, y: f64) -> f64 {
+    let l = logarithm(a);
+    let size = y * l.hi;
+    if size > 720.0 {
+        return INFINITY;
+    }
+    if size < -760.0 {
+        return 0.0;
+    }
+    let p = two_product(y, l.hi);
+    exp_pair(fast_two_sum(p.hi, p.lo + y * l.lo))
+}
+
+pub fn cbrt(x: f64) -> f64 {
+    if x == 0.0 || !is_finite(x) {
+        return x;
+    }
+    // Scale by a power of 8 where a product below could overflow or lose bits.
+    let size = f64_abs(x);
+    if size < 1e-250 {
+        return copy_sign(root(size * TWO_300) * TWO_M100, x);
+    }
+    if size > 1e250 {
+        return copy_sign(root(size * TWO_M300) * TWO_100, x);
+    }
+    copy_sign(root(size), x)
+}
+
+/// The cube root of `a > 0`.
+fn root(a: f64) -> f64 {
+    // The constant makes the relative error of the cube symmetric, within 9.5 percent.
+    let guess = f64_from_bits(f64_to_bits(a) / 3 +% 0x2a9f71417f0f3689);
+    let r = guess * guess * (guess / a);
+    let better = guess * (K0 + r * (K1 + r * (K2 + r * (K3 + r * K4))));
+    // With 26 bits its square is exact, and so are the products with the halves of the square.
+    let t = head(better);
+    let s = t * t;
+    let h = head(s);
+    let e = (a - h * t) - (s - h) * t;
+    t + t * (e / (2.0 * (s * t) + a))
+}
+
+/// The first 26 bits of `x`.
+fn head(x: f64) -> f64 {
+    f64_from_bits(f64_to_bits(x) & 0xfffffffff8000000)
+}
+
+pub fn hypot(x: f64, y: f64) -> f64 {
+    if f64_abs(x) == INFINITY || f64_abs(y) == INFINITY {
+        return INFINITY;
+    }
+    if x != x || y != y {
+        return NAN;
+    }
+    let a = if f64_abs(x) > f64_abs(y) { f64_abs(x) } else { f64_abs(y) };
+    let b = if f64_abs(x) > f64_abs(y) { f64_abs(y) } else { f64_abs(x) };
+    if b <= a * TINY {
+        return a;
+    }
+    // Scale so that no square overflows or loses bits.
+    if a > 1e150 {
+        return pair_ldexp(length(a * TWO_M600, b * TWO_M600), 600);
+    }
+    if a < 1e-120 {
+        return pair_ldexp(length(a * TWO_600, b * TWO_600), -600);
+    }
+    let p = length(a, b);
+    p.hi + p.lo
+}
+
+/// `sqrt(a^2 + b^2)` for `a >= b > 0`.
+fn length(a: f64, b: f64) -> Pair {
+    let h = f64_sqrt(a * a + b * b);
+    let s = two_square(h);
+    let p = two_square(a);
+    let q = two_square(b);
+    let e = ((p.hi - s.hi) + q.hi) + ((p.lo - s.lo) + q.lo);
+    Pair { hi: h, lo: e / (2.0 * h) }
+}

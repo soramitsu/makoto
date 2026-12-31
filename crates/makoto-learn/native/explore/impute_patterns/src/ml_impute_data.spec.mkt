@@ -1,0 +1,55 @@
+use ml_error::Error;
+use ml_matrix::{Matrix, valid};
+use ml_table::Table;
+
+/// Data with missing values, as the packages whose names begin with `ml_impute` take them.
+///
+/// A column holds numbers, or the classes of a category as the whole numbers from 0 on. NaN is a
+/// missing value in both. An infinity is refused.
+pub struct Data {
+    /// A row for each observation.
+    pub x: Matrix,
+    /// 0 for a column of numbers, and the number of classes for a column of classes.
+    pub levels: Vec<usize>,
+}
+
+/// The matrix is valid and every column has an entry in `levels`.
+pub spec fn typed(d: Data) -> bool {
+    valid(d.x) && d.levels.len() == d.x.cols
+}
+
+/// Whether `d` is `typed`.
+pub fn is_typed(d: &Data) -> bool
+    ensures result == typed(d);
+
+/// Columns of numbers. `Error::Domain` for an infinity and `Error::Shape` for a matrix that is
+/// not valid.
+pub fn numbers(x: Matrix) -> Result<Data, Error>
+    uses alloc
+    ensures match result {
+        Ok(d) => typed(d) && d.x.rows == x.rows && d.x.cols == x.cols,
+        Err(_) => true,
+    };
+
+/// Columns of numbers and classes. `Error::Domain` also for a class that is not a whole number
+/// below its entry in `levels`, and `Error::Shape` without an entry for each column.
+pub fn mixed(x: Matrix, levels: Vec<usize>) -> Result<Data, Error>
+    ensures match result {
+        Ok(d) => typed(d) && d.x.rows == x.rows && d.x.cols == x.cols,
+        Err(_) => true,
+    };
+
+/// The columns of a table at the given positions. Numbers and integers become numbers, truth
+/// values two classes with 1 for true, and categories their codes. `Error::Domain` for texts, for
+/// an infinity and for a position without a column.
+pub fn from_table(t: &Table, columns: &[usize]) -> Result<Data, Error>
+    uses alloc
+    ensures match result {
+        Ok(d) => typed(d) && d.x.cols == columns.len(),
+        Err(_) => true,
+    };
+
+/// `Error::Shape` unless `d` is `typed`, and `Error::Domain` for an infinity or a class out of
+/// range. For data that did not come from one of the functions above.
+pub fn check(d: &Data) -> Result<(), Error>
+    ensures is_ok(result) ==> typed(d);

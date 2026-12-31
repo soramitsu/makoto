@@ -1,0 +1,81 @@
+use ml_buffer::Buffer;
+use ml_error::Error;
+use ml_fontfile_subset::Subset;
+
+/// The numbers of the six objects that a font needs in a PDF file. The writer of the file chooses
+/// them, for example with `ml_pdf_file::File::reserve`.
+#[derive(Copy)]
+pub struct Numbers {
+    /// The font that pages name in their resources.
+    pub font: usize,
+    /// The font with the glyphs and their widths.
+    pub descendant: usize,
+    pub descriptor: usize,
+    /// A stream with `ml_fontfile_subset::program`.
+    pub program: usize,
+    /// A stream with `unicode_map`.
+    pub unicode: usize,
+    /// A stream with `glyph_set`, which PDF/A-1 demands.
+    pub set: usize,
+}
+
+/// Append the body of the object `font`: a composite font whose codes are glyph numbers of the
+/// subset in two bytes each.
+///
+/// Here and below, `Error::Domain` means a subset without glyphs.
+pub fn put_font(b: &mut Buffer, s: &Subset, n: Numbers) -> Result<(), Error>
+    uses alloc;
+
+/// Append the body of the object `descendant`. The widths are in thousandths of the font size, with
+/// up to three decimals.
+pub fn put_descendant(b: &mut Buffer, s: &Subset, n: Numbers) -> Result<(), Error>
+    uses alloc;
+
+/// Append the body of the object `descriptor`. The format wants the width of upright stems, which
+/// no table states. It is estimated from the weight, and viewers use it only when they replace the
+/// font.
+pub fn put_descriptor(b: &mut Buffer, s: &Subset, n: Numbers) -> Result<(), Error>
+    uses alloc;
+
+/// Append what the dictionary of the stream `program` must state besides the length and the
+/// packing of the data: `Length1`, the length of `data` before packing, for TrueType outlines, and
+/// the subtype for others.
+pub fn put_program_entries(b: &mut Buffer, s: &Subset, data: &[u8])
+    uses alloc
+    ensures b.data.len() >= old(b).data.len();
+
+/// The stream `unicode`: the character of each glyph, so that text can be selected, searched and
+/// copied. `characters[i]` belongs to glyph `i` of the subset, and 0 stands for none. Where two
+/// characters share a glyph, only one of them can be given. Glyph 0, the box for a missing character,
+/// gives U+FFFD. `Error::Limit` means more than 65536.
+pub fn unicode_map(characters: &[u32]) -> Result<Vec<u8>, Error>
+    uses alloc
+    ensures characters.len() == 0 ==> is_err(result);
+
+example unicode_map([]) == Err(Error::Domain);
+example unicode_map([]) != Ok([1]);
+
+/// The stream `set`: a bit for each glyph of the subset.
+pub fn glyph_set(s: &Subset) -> Result<Vec<u8>, Error>
+    uses alloc;
+
+/// Append the operator that shows a line: `glyphs` are numbers of the subset, and `kerns`, in font
+/// units, move what follows each. `units` are the units per em. The font size and the position of
+/// the text are up to the caller. `Error::Shape` means different lengths, and `Error::Domain` 0
+/// units.
+pub fn put_line(b: &mut Buffer, glyphs: &[u16], kerns: &[i16], units: u16) -> Result<(), Error>
+    uses alloc
+    ensures glyphs.len() != kerns.len() ==> is_err(result);
+
+example put_line(
+    Buffer { data: [], full: false } => Buffer { data: [], full: false },
+    [1],
+    [],
+    1000,
+) == Err(Error::Shape);
+example put_line(
+    Buffer { data: [], full: false } => Buffer { data: [], full: false },
+    [1],
+    [],
+    1000,
+) != Ok(());

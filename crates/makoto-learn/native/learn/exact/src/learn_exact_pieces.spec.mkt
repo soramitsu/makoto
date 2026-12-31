@@ -1,0 +1,56 @@
+//! Split the inputs into regions with one formula each.
+//!
+//! First find affine pieces from nearby observations, without assuming where their boundaries
+//! lie. Then grow a tree of exact cuts that assigns every row to a piece explaining it. If that
+//! fails, cover one direction at a time with the longest intervals that a single formula can fit
+//! within the budget.
+
+use learn_exact_grid::{Grid, full};
+use learn_exact_model::{Config, Family, Formula, Model, Range};
+use learn_failure::Failure;
+
+pub struct Pieces {
+    pub models: Vec<Model>,
+    /// The rows that no affine piece explains, when there is no model.
+    pub unexplained: Vec<usize>,
+}
+
+/// The constants to choose in a model, counting each cut as one.
+pub fn parameters(m: &Model) -> usize
+    ensures m.branches.len() == 0 && m.leaves.len() == 0 ==> result == 0;
+
+example parameters(
+    Model { branches: [], leaves: [Formula { terms: [([1], 3)], constant: 4, divisor: 2 }] },
+) == 3;
+example parameters(Model { branches: [], leaves: [] }) != 1;
+
+/// Piecewise models that meet the budget on every row. A tree with as many choices as
+/// observations predicts nothing and is left out.
+pub fn pieces(rows: &Grid, labels: &[BigInt], config: &Config) -> Result<Pieces, Failure>
+    uses alloc
+    requires full(rows) && labels.len() == rows.rows
+    ensures match result {
+        Ok(found) => found.models.len() == 0 || found.unexplained.len() == 0,
+        Err(_) => true,
+    };
+
+example pieces(
+    Grid { data: [0], rows: 1, cols: 1 },
+    [5],
+    Config {
+        max_error: 0,
+        family: Family::Auto,
+        accurate: false,
+        range: Range { min: None, max: None },
+    },
+) == Ok(Pieces { models: [], unexplained: [0] });
+example pieces(
+    Grid { data: [0], rows: 1, cols: 1 },
+    [5],
+    Config {
+        max_error: 0,
+        family: Family::Auto,
+        accurate: false,
+        range: Range { min: None, max: None },
+    },
+) != Ok(Pieces { models: [Model { branches: [], leaves: [] }], unexplained: [0] });

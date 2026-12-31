@@ -1,0 +1,87 @@
+use ml_stats_sums::plain;
+use ml_sum::{Pair, pair_add, pair_div, pair_mul, two_sum};
+use ml_vec::filled;
+
+/// `pi / 4` as an unevaluated sum.
+const EIGHTH: Pair = Pair { hi: 0.7853981633974483, lo: 3.061616997868383e-17 };
+
+/// Keep all the bits when the denominator is above 2^53.
+fn whole(n: usize) -> Pair {
+    if n <= 9007199254740992 {
+        return plain(n as% f64);
+    }
+    two_sum((n / 1024) as% f64 * 1024.0, (n % 1024) as% f64)
+}
+
+/// The sine and cosine of (pi / 4) a / n for a up to n. Round only after adding
+/// the leading term to the rest of each series. On this arc the first omitted
+/// terms are below 0.786^21 / 21! and 0.786^20 / 20!.
+fn within_eighth(a: usize, n: usize) -> SinCos {
+    let x = pair_div(pair_mul(EIGHTH, whole(a)), whole(n));
+    let z = pair_mul(x, x);
+    let y = z.hi;
+    let mut s = -1.0 / 121645100408832000.0;
+    s = 1.0 / 355687428096000.0 + y * s;
+    s = -1.0 / 1307674368000.0 + y * s;
+    s = 1.0 / 6227020800.0 + y * s;
+    s = -1.0 / 39916800.0 + y * s;
+    s = 1.0 / 362880.0 + y * s;
+    s = -1.0 / 5040.0 + y * s;
+    s = 1.0 / 120.0 + y * s;
+    s = -1.0 / 6.0 + y * s;
+    let mut c = -1.0 / 6402373705728000.0;
+    c = 1.0 / 20922789888000.0 + y * c;
+    c = -1.0 / 87178291200.0 + y * c;
+    c = 1.0 / 479001600.0 + y * c;
+    c = -1.0 / 3628800.0 + y * c;
+    c = 1.0 / 40320.0 + y * c;
+    c = -1.0 / 720.0 + y * c;
+    c = 1.0 / 24.0 + y * c;
+    c = -0.5 + y * c;
+    SinCos {
+        sin: pair_add(x, pair_mul(pair_mul(z, x), plain(s))).hi,
+        cos: pair_add(plain(1.0), pair_mul(z, plain(c))).hi,
+    }
+}
+
+pub fn turn(k: usize, n: usize) -> SinCos {
+    if n == 0 || n > 1152921504606846976 || k >= n {
+        return SinCos { sin: 0.0, cos: 1.0 };
+    }
+    // The angle is `a` parts of `8 n` in a full turn. Every step below is exact.
+    let below = 2 * k > n;
+    let mut a = 8 * (if below { n - k } else { k });
+    let back = a > 2 * n;
+    if back {
+        a = 4 * n -% a;
+    }
+    let steep = a > n;
+    if steep {
+        a = 2 * n -% a;
+    }
+    let t = within_eighth(a, n);
+    let s = if steep { t.cos } else { t.sin };
+    let c = if steep { t.sin } else { t.cos };
+    SinCos { sin: if below { 0.0 - s } else { s }, cos: if back { 0.0 - c } else { c } }
+}
+
+fn fill_turns(cos: &mut [f64], sin: &mut [f64])
+    ensures cos.len() == old(cos).len()
+    ensures sin.len() == old(sin).len()
+{
+    let n = cos.len();
+    for k in 0..n {
+        let t = turn(k, n);
+        cos[k] = t.cos;
+        if k < sin.len() {
+            sin[k] = t.sin;
+        }
+    }
+}
+
+pub fn all_turns(n: usize) -> Result<Turns, Error> {
+    let mut cos = filled(n, 0.0)?;
+    let mut sin = filled(n, 0.0)?;
+    fill_turns(&mut cos, &mut sin);
+    Ok(Turns { cos: cos, sin: sin })
+}

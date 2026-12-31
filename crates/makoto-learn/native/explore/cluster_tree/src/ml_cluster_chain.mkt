@@ -1,0 +1,379 @@
+use ml_neighbors_pairs::pair_index;
+use ml_real::INFINITY;
+use ml_sum::two_sum;
+use ml_vec::{copied, filled, push, row_fits};
+
+/// What the chain knows of the clusters. Each has the place of its lowest row.
+struct Space {
+    rows: usize,
+    /// The number of rows as a real number, 0 for a cluster that went into another one.
+    sizes: Vec<f64>,
+    /// The divisor of the distance: the size, or 1 for the largest distance, or 0 as in `sizes`.
+    weights: Vec<f64>,
+    /// The sums of the coordinates of the rows and their lower parts, for `chain_sums`.
+    cols: usize,
+    sums: Vec<f64>,
+    low: Vec<f64>,
+}
+
+/// The cluster nearest to another one. `at` is `rows` when there is none.
+#[derive(Copy)]
+struct Found {
+    at: usize,
+    value: f64,
+}
+
+fn get(xs: &[f64], i: usize) -> f64 {
+    if i < xs.len() { xs[i] } else { 0.0 }
+}
+
+/// The position of a pair of rows in either order, or a number beyond all positions.
+fn place(rows: usize, i: usize, j: usize) -> usize {
+    if rows > 0x100000000 {
+        return usize::MAX;
+    }
+    if i < j && j < rows {
+        return pair_index(rows, i, j);
+    }
+    if j < i && i < rows {
+        return pair_index(rows, j, i);
+    }
+    usize::MAX
+}
+
+/// The nearest among the clusters after `x`, whose distances lie next to each other.
+fn nearest_after(d: &[f64], weights: &[f64], own: f64, start: usize, best: Found) -> Found
+    requires d.len() == weights.len()
+{
+    let mut at = best.at;
+    let mut value = best.value;
+    for t in 0..d.len() {
+        // A cluster that is gone divides by 0, which gives an infinity or a NaN.
+        let v = d[t] / (own * weights[t]);
+        if v < value {
+            value = v;
+            at = start +% t;
+        }
+    }
+    Found { at: at, value: value }
+}
+
+/// The nearest cluster to `x` by the table of distances. Clusters are visited in the order of
+/// their numbers, which is the order of the pairs with `x`, so the first of equal ones is kept.
+fn nearest_in_table(d: &[f64], s: &Space, x: usize) -> Found {
+    let own = get(&s.weights, x);
+    let mut best = Found { at: s.rows, value: INFINITY };
+    let mut k = place(s.rows, 0, x);
+    for y in 0..x {
+        let v = get(&d, k) / (own * get(&s.weights, y));
+        if v < best.value {
+            best = Found { at: y, value: v };
+        }
+        // From the pair (y, x) to (y + 1, x).
+        k = k +% (s.rows -% y -% 2);
+    }
+    nearest_from(&d, place(s.rows, x, x +% 1), &s.weights, x +% 1, own, best)
+}
+
+/// The nearest among the clusters from `start` on, whose distances begin at `first`.
+fn nearest_from(
+    d: &[f64],
+    first: usize,
+    weights: &[f64],
+    start: usize,
+    own: f64,
+    best: Found,
+) -> Found {
+    if start >= weights.len() || first >= d.len() {
+        return best;
+    }
+    let count = weights.len() - start;
+    if count > d.len() - first {
+        return best;
+    }
+    nearest_after(&d[first..first + count], &weights[start..start + count], own, start, best)
+}
+
+/// Bring the distances up to date after `drop` went into `keep`.
+fn join_in_table(d: &mut [f64], s: &Space, keep: usize, drop: usize, mean: bool)
+    ensures d.len() == old(d).len()
+{
+    for y in 0..s.rows
+        invariant d.len() == old(d).len()
+    {
+        if y != keep && y != drop && get(&s.sizes, y) > 0.0 {
+            let k = place(s.rows, keep, y);
+            let p = get(&d, k);
+            let q = get(&d, place(s.rows, drop, y));
+            if k < d.len() {
+                d[k] = if mean { p + q } else { if p > q { p } else { q } };
+            }
+        }
+    }
+}
+
+/// `|b s - a t|^2` for the sums of two clusters.
+fn cross(s: &[f64], t: &[f64], a: f64, b: f64) -> f64
+    requires s.len() == t.len()
+{
+    let mut sum: f64 = 0.0;
+    for j in 0..t.len() {
+        let x = b * s[j] - a * t[j];
+        sum = sum + x * x;
+    }
+    sum
+}
+
+/// The nearest cluster to `x` by the growth of the sum of squares.
+fn nearest_by_sums(sums: &[f64], rows: usize, cols: usize, sizes: &[f64], x: usize) -> Found
+    requires sums.len() == rows * cols && sizes.len() == rows && x < rows
+{
+    let a = sizes[x];
+    let mut best = Found { at: rows, value: INFINITY };
+    for y in 0..rows {
+        let b = sizes[y];
+        if y != x && b > 0.0 {
+            proof {
+                row_fits(x as int, rows as int, cols as int);
+                row_fits(y as int, rows as int, cols as int);
+            }
+            let q = cross(&sums[x * cols..x * cols + cols], &sums[y * cols..y * cols + cols], a, b);
+            let v = q / (a * b * (a + b));
+            if v < best.value {
+                best = Found { at: y, value: v };
+            }
+        }
+    }
+    best
+}
+
+/// Add the sums of `drop` to those of `keep`. `sums` holds the rounded sums and `low` what was
+/// lost in rounding.
+fn join_sums(sums: &mut [f64], low: &mut [f64], rows: usize, cols: usize, keep: usize, drop: usize)
+    requires sums.len() == rows * cols && low.len() == rows * cols && keep < rows && drop < rows
+    ensures sums.len() == old(sums).len()
+    ensures low.len() == old(low).len()
+{
+    for j in 0..cols
+        invariant sums.len() == rows * cols
+        invariant low.len() == rows * cols
+    {
+        proof {
+            row_fits(keep as int, rows as int, cols as int);
+            row_fits(drop as int, rows as int, cols as int);
+        }
+        let p = two_sum(sums[keep * cols + j], sums[drop * cols + j]);
+        let e = p.lo + (low[keep * cols + j] + low[drop * cols + j]);
+        let q = two_sum(p.hi, e);
+        sums[keep * cols + j] = q.hi;
+        low[keep * cols + j] = q.lo;
+    }
+}
+
+/// Which linkage the chain follows.
+#[derive(Copy)]
+enum Rule {
+    Largest,
+    Mean,
+    Sums,
+}
+
+fn is_table(size: usize, count: usize, cols: usize) -> bool
+    ensures result ==> size == count * cols
+{
+    match ml_vec::product(count, cols) {
+        Some(n) => n == size,
+        None => false,
+    }
+}
+
+fn nearest_to(d: &[f64], s: &Space, rule: Rule, x: usize) -> Found {
+    match rule {
+        Rule::Sums => {
+            if x < s.rows && s.sizes.len() == s.rows && is_table(s.sums.len(), s.rows, s.cols) {
+                return nearest_by_sums(&s.sums, s.rows, s.cols, &s.sizes, x);
+            }
+            Found { at: s.rows, value: INFINITY }
+        }
+        _ => nearest_in_table(&d, &s, x),
+    }
+}
+
+fn put(xs: &mut [f64], i: usize, x: f64)
+    ensures xs.len() == old(xs).len()
+{
+    if i < xs.len() {
+        xs[i] = x;
+    }
+}
+
+/// Join the clusters `keep < drop`.
+fn join(d: &mut [f64], s: &mut Space, rule: Rule, keep: usize, drop: usize) {
+    let rows = s.rows;
+    let cols = s.cols;
+    let both = get(&s.sizes, keep) + get(&s.sizes, drop);
+    match rule {
+        Rule::Sums => {
+            if is_table(s.sums.len(), rows, cols) && s.low.len() == s.sums.len() {
+                if keep < rows && drop < rows {
+                    join_sums(&mut s.sums, &mut s.low, rows, cols, keep, drop);
+                }
+            }
+        }
+        Rule::Largest => join_in_table(&mut d, &s, keep, drop, false),
+        Rule::Mean => {
+            join_in_table(&mut d, &s, keep, drop, true);
+            put(&mut s.weights, keep, both);
+        }
+    }
+    put(&mut s.sizes, keep, both);
+    put(&mut s.sizes, drop, 0.0);
+    put(&mut s.weights, drop, 0.0);
+}
+
+/// The first cluster from `from` on that is still there.
+fn first_left(sizes: &[f64], from: usize) -> usize {
+    for i in 0..sizes.len() {
+        if i >= from && sizes[i] > 0.0 {
+            return i;
+        }
+    }
+    sizes.len()
+}
+
+/// The chain: `stack[0..depth]`, and for each cluster whether it is there.
+struct Chain {
+    stack: Vec<usize>,
+    depth: usize,
+    inside: Vec<bool>,
+}
+
+fn grow(c: &mut Chain, x: usize) {
+    if c.depth < c.stack.len() && x < c.inside.len() {
+        c.stack[c.depth] = x;
+        c.inside[x] = true;
+        c.depth = c.depth + 1;
+    }
+}
+
+/// Entry `back` of the chain from its end, 1 for the last one, or `usize::MAX`.
+fn end(c: &Chain, back: usize) -> usize {
+    if back >= 1 && back <= c.depth && c.depth - back < c.stack.len() {
+        return c.stack[c.depth - back];
+    }
+    usize::MAX
+}
+
+fn shrink(c: &mut Chain) {
+    let x = end(&c, 1);
+    if x < c.inside.len() {
+        c.inside[x] = false;
+    }
+    if c.depth > 0 {
+        c.depth = c.depth - 1;
+    }
+}
+
+fn is_inside(c: &Chain, x: usize) -> bool {
+    x < c.inside.len() && c.inside[x]
+}
+
+/// Walk to the next pair of clusters that are each other's nearest. The result has its distance
+/// and the last cluster of the chain, whose partner is the one before it.
+fn walk(d: &[f64], s: &Space, rule: Rule, c: &mut Chain) -> Option<Found> {
+    for _t in 0..s.rows {
+        let x = end(&c, 1);
+        if x >= s.rows {
+            return None;
+        }
+        let near = nearest_to(&d, &s, rule, x);
+        if near.at >= s.rows {
+            return None;
+        }
+        // Only rounding can lead back into the chain past the last pair. All distances between
+        // are then equal but for rounding, and the last pair is as near as any.
+        if near.at == end(&c, 2) || is_inside(&c, near.at) {
+            return Some(Found { at: x, value: near.value });
+        }
+        grow(&mut c, near.at);
+    }
+    None
+}
+
+fn merge_all(d: &mut [f64], s: Space, rule: Rule) -> Result<Merges, Error>
+    uses alloc
+{
+    let mut own = s;
+    let rows = own.rows;
+    if rows == 0 {
+        return Err(Error::Domain);
+    }
+    let stack = filled(rows, 0usize)?;
+    let inside = filled(rows, false)?;
+    let mut c = Chain { stack: stack, depth: 0, inside: inside };
+    let mut m = Merges { first: vec_new(), second: vec_new(), heights: vec_new() };
+    let mut from: usize = 0;
+    for _t in 1..rows {
+        if c.depth == 0 {
+            from = first_left(&own.sizes, from);
+            grow(&mut c, from);
+        }
+        let found = walk(&d, &own, rule, &mut c);
+        let Some(f) = found else {
+            return Err(Error::Domain);
+        };
+        let x = end(&c, 1);
+        let y = end(&c, 2);
+        if x >= rows || y >= rows || x == y {
+            return Err(Error::Domain);
+        }
+        shrink(&mut c);
+        shrink(&mut c);
+        let keep = if x < y { x } else { y };
+        let drop = if x < y { y } else { x };
+        join(&mut d, &mut own, rule, keep, drop);
+        push(&mut m.first, keep)?;
+        push(&mut m.second, drop)?;
+        push(&mut m.heights, height_of(rule, f.value))?;
+    }
+    Ok(m)
+}
+
+fn height_of(rule: Rule, value: f64) -> f64 {
+    match rule {
+        Rule::Sums => f64_sqrt(2.0 * value),
+        _ => value,
+    }
+}
+
+pub fn chain_table(d: &mut [f64], rows: usize, mean: bool) -> Result<Merges, Error> {
+    if rows == 0 {
+        return Err(Error::Domain);
+    }
+    let sizes = filled(rows, 1.0)?;
+    let weights = filled(rows, 1.0)?;
+    let s = Space {
+        rows: rows,
+        sizes: sizes,
+        weights: weights,
+        cols: 0,
+        sums: vec_new(),
+        low: vec_new(),
+    };
+    let m = merge_all(&mut d, s, if mean { Rule::Mean } else { Rule::Largest });
+    m
+}
+
+pub fn chain_sums(data: &[f64], rows: usize, cols: usize) -> Result<Merges, Error> {
+    if rows == 0 {
+        return Err(Error::Domain);
+    }
+    let sizes = filled(rows, 1.0)?;
+    let weights = filled(rows, 1.0)?;
+    let sums = copied(&data)?;
+    let low = filled(data.len(), 0.0)?;
+    let s = Space { rows: rows, sizes: sizes, weights: weights, cols: cols, sums: sums, low: low };
+    let mut none: [f64; 1] = [0.0];
+    let m = merge_all(&mut none, s, Rule::Sums);
+    m
+}

@@ -1,0 +1,960 @@
+// Checks of `ml_stats_relate`. The program draws pairs of variables and categories from seeds
+// and prints the bits of every result. `verify.py` draws the same data and compares each number
+// with the definition in exact arithmetic. That a matrix has the elements that the functions for
+// two variables give, and that Kendall's counts are those of all pairs, is checked here.
+
+mod ml_buffer;
+mod ml_check;
+mod ml_error;
+mod ml_exp;
+mod ml_log;
+mod ml_matrix;
+mod ml_matrix_cells;
+mod ml_matrix_parts;
+mod ml_random;
+mod ml_real;
+mod ml_sort;
+mod ml_stats;
+mod ml_stats_category;
+mod ml_stats_correlation;
+mod ml_stats_distance;
+mod ml_stats_groups;
+mod ml_stats_kendall;
+mod ml_stats_moments;
+mod ml_stats_order;
+mod ml_stats_pearson;
+mod ml_stats_products;
+mod ml_stats_rank;
+mod ml_stats_sums;
+mod ml_sum;
+mod ml_text;
+mod ml_vec;
+
+use ml_buffer::Buffer;
+use ml_check::Report;
+use ml_error::Error;
+use ml_matrix::{Matrix, column, from_vec};
+use ml_random::{Rng, below, next, seeded};
+use ml_real::{INFINITY, LARGEST, NAN, ldexp};
+use ml_stats::{Estimate, Present};
+use ml_stats_category::{
+    Contingency,
+    chi_squared,
+    contingency,
+    contingency_present,
+    cramers_v,
+    cramers_v_corrected,
+    information,
+    is_table,
+    quantile_codes,
+};
+use ml_stats_correlation::{
+    Correlations,
+    Deletion,
+    correlations,
+    correlations_present,
+    covariances,
+    covariances_present,
+};
+use ml_stats_distance::{DistanceCorrelation, distance_correlation, distance_correlation_present};
+use ml_stats_groups::{
+    Ratio,
+    correlation_ratio,
+    correlation_ratio_present,
+    point_biserial,
+    point_biserial_present,
+};
+use ml_stats_kendall::{Kendall, kendall, kendall_present};
+use ml_stats_pearson::{
+    covariance,
+    covariance_present,
+    pearson,
+    pearson_present,
+    spearman,
+    spearman_present,
+};
+use ml_stats_products::Measure;
+use ml_vec::{copied, filled, push};
+
+fn main() -> u8
+    uses io, alloc, env
+{
+    let mut text = [0u8; 1024];
+    let length = os_arg(1, &mut text);
+    let mut r = Report::new();
+    let done = all(&mut r, length > 0);
+    match done {
+        Ok(_) => {}
+        Err(_) => r.expect("no error", false),
+    }
+    r.finish()
+}
+
+fn all(r: &mut Report, full: bool) -> Result<(), Error>
+    uses io, alloc
+{
+    let small = [1usize, 2, 3, 4, 5, 10, 23];
+    pair_tables(&small, 0)?;
+    category_tables(&small, 0)?;
+    given_tables()?;
+    refusals(&mut r)?;
+    matrices(&mut r, 30, 0)?;
+    direct_counts(&mut r, 40)?;
+    if full {
+        let more = [6usize, 64, 129, 257];
+        pair_tables(&more, 100)?;
+        category_tables(&more, 100)?;
+        let large = [3000usize];
+        category_tables(&large, 200)?;
+        matrices(&mut r, 400, 1)?;
+        direct_counts(&mut r, 1500)?;
+    }
+    Ok(())
+}
+
+// Data
+
+const SHAPES: usize = 13;
+
+/// A number in -0.5 to 0.5 with 53 random bits.
+fn noise(g: &mut Rng) -> f64 {
+    let x = next(&mut g);
+    (x >> 11) as% f64 * 1.1102230246251565e-16 - 0.5
+}
+
+/// Fill `v` with data of a shape. `data.py` draws the same numbers.
+fn draw(v: &mut [f64], shape: usize, g: &mut Rng)
+    ensures v.len() == old(v).len()
+{
+    let n = v.len();
+    let mut before = 0.0;
+    for i in 0..n {
+        let u = noise(&mut g);
+        let mut x = u;
+        if shape == 1 {
+            // Ten whole numbers.
+            x = f64_floor(10.0 * u);
+        }
+        if shape == 2 {
+            let k = below(&mut g, 121);
+            x = ldexp(u, (k as i32) - 60);
+        }
+        if shape == 3 {
+            x = 1e9 + u;
+        }
+        if shape == 4 {
+            x = 0.1;
+        }
+        if shape == 5 {
+            x = if u < 0.0 { -1.5 } else { 2.25 };
+        }
+        if shape == 6 {
+            let a = (u + 0.5) * (u + 0.5);
+            x = 1000.0 * (a * a) * (a * a);
+        }
+        if shape == 7 {
+            x = 2.0 * u * LARGEST;
+        }
+        if shape == 8 {
+            // Whole multiples of the least number, up to 2^33 of them.
+            x = ldexp(u, -1040);
+        }
+        if shape == 9 {
+            // Large numbers that cancel, among small ones.
+            if i % 3 == 0 {
+                x = ldexp(u, 90);
+            }
+            if i % 3 == 1 {
+                x = -before;
+            }
+        }
+        if shape == 10 {
+            x = 0.1 * (i as% f64);
+        }
+        if shape == 11 {
+            x = -0.1 * (i as% f64);
+        }
+        if shape == 12 {
+            // Up and down again, with zeros of both signs in the middle of the values.
+            let k = if i < n / 2 { i } else { n - i };
+            x = k as% f64 - (n / 4) as% f64;
+            if x == 0.0 && u < 0.0 {
+                x = -0.0;
+            }
+        }
+        before = x;
+        v[i] = x;
+    }
+}
+
+/// Replace about one value in five by NaN.
+fn punch(v: &mut [f64], g: &mut Rng)
+    ensures v.len() == old(v).len()
+{
+    for i in 0..v.len() {
+        let k = below(&mut g, 5);
+        if k == 0 {
+            v[i] = NAN;
+        }
+    }
+}
+
+/// The second variable of a pair: drawn by itself, or made from the first.
+fn follow(xs: &[f64], ys: &mut [f64], link: usize)
+    ensures ys.len() == old(ys).len()
+{
+    for i in 0..xs.len() {
+        if i < ys.len() {
+            let x = xs[i];
+            let y = ys[i];
+            ys[i] = if link == 1 {
+                -0.5 * x
+            } else {
+                if link == 2 { x + y } else { if link == 3 { x * x } else { y } }
+            };
+        }
+    }
+}
+
+// Tables
+
+fn put(b: &mut Buffer, name: &[u8], r: Result<f64, Error>)
+    uses alloc
+{
+    b.byte(32);
+    b.text(&name);
+    b.byte(61);
+    match r {
+        Ok(x) => {
+            if x == x && x == 0.0 && f64_to_bits(x) != 0 {
+                // No statistic returns -0.
+                b.text("negative-zero");
+            } else {
+                if x == x {
+                    b.uint(f64_to_bits(x));
+                } else {
+                    b.text("nan");
+                }
+            }
+        }
+        Err(e) => match e {
+            Error::Domain => b.text("domain"),
+            _ => b.text("error"),
+        },
+    }
+}
+
+fn put_count(b: &mut Buffer, name: &[u8], n: u64)
+    uses alloc
+{
+    b.byte(32);
+    b.text(&name);
+    b.byte(61);
+    b.uint(n);
+}
+
+fn put_used(b: &mut Buffer, name: &[u8], used: usize, missing: usize)
+    uses alloc
+{
+    b.byte(32);
+    b.text(&name);
+    b.text(":used=");
+    b.uint(used as u64);
+    b.byte(32);
+    b.text(&name);
+    b.text(":missing=");
+    b.uint(missing as u64);
+}
+
+fn line(b: Buffer) -> Result<(), Error>
+    uses io, alloc
+{
+    let mut c = b;
+    c.byte(10);
+    let t = c.finish()?;
+    print_bytes(&t);
+    Ok(())
+}
+
+fn heading(b: &mut Buffer, kind: &[u8], parts: &[u64])
+    uses alloc
+{
+    b.text(&kind);
+    for i in 0..parts.len() {
+        b.byte(32);
+        b.uint(parts[i]);
+    }
+}
+
+/// The value of a result with counts, which are printed as well when they are not all.
+fn put_present(b: &mut Buffer, name: &[u8], r: Result<Present, Error>)
+    uses alloc
+{
+    match r {
+        Ok(p) => {
+            put(&mut b, &name, Ok(p.value));
+            put_used(&mut b, &name, p.used, p.missing);
+        }
+        Err(e) => put(&mut b, &name, Err(e)),
+    }
+}
+
+fn put_kendall(b: &mut Buffer, r: Result<Kendall, Error>)
+    uses alloc
+{
+    match r {
+        Ok(k) => {
+            put(&mut b, "tau", Ok(k.tau));
+            put_count(&mut b, "concordant", k.concordant);
+            put_count(&mut b, "discordant", k.discordant);
+            put_count(&mut b, "tied_first", k.tied_first);
+            put_count(&mut b, "tied_second", k.tied_second);
+            put_count(&mut b, "tied_both", k.tied_both);
+            put_used(&mut b, "tau", k.used, k.missing);
+        }
+        Err(e) => put(&mut b, "tau", Err(e)),
+    }
+}
+
+fn put_distance(b: &mut Buffer, r: Result<DistanceCorrelation, Error>)
+    uses alloc
+{
+    match r {
+        Ok(d) => {
+            put(&mut b, "distance", Ok(d.value));
+            put(&mut b, "distance_corrected", Ok(d.corrected));
+            put(&mut b, "distance_covariance", Ok(d.covariance));
+            put_used(&mut b, "distance", d.used, d.missing);
+        }
+        Err(e) => put(&mut b, "distance", Err(e)),
+    }
+}
+
+fn pair_table(seed: u64, shape: usize, link: usize, n: usize, gaps: bool) -> Result<(), Error>
+    uses io, alloc
+{
+    let mut g = seeded(seed);
+    let mut xs = filled(n, 0.0)?;
+    draw(&mut xs, shape, &mut g);
+    let mut ys = filled(n, 0.0)?;
+    draw(&mut ys, (shape *% 5 +% 1) % SHAPES, &mut g);
+    follow(&xs, &mut ys, link);
+    if gaps {
+        punch(&mut xs, &mut g);
+        punch(&mut ys, &mut g);
+    }
+    let mut b = Buffer::new();
+    let mark: u64 = if gaps { 1 } else { 0 };
+    let parts = [seed, shape as u64, link as u64, n as u64, mark];
+    heading(&mut b, "pair", &parts);
+    if gaps {
+        put_present(&mut b, "covariance", covariance_present(&xs, &ys, Estimate::Sample));
+        put_present(&mut b, "covariance_n", covariance_present(&xs, &ys, Estimate::Population));
+        put_present(&mut b, "pearson", pearson_present(&xs, &ys));
+        put_present(&mut b, "spearman", spearman_present(&xs, &ys));
+        put_kendall(&mut b, kendall_present(&xs, &ys));
+        put_distance(&mut b, distance_correlation_present(&xs, &ys));
+    } else {
+        put(&mut b, "covariance", covariance(&xs, &ys, Estimate::Sample));
+        put(&mut b, "covariance_n", covariance(&xs, &ys, Estimate::Population));
+        put(&mut b, "pearson", pearson(&xs, &ys));
+        put(&mut b, "spearman", spearman(&xs, &ys));
+        put_kendall(&mut b, kendall(&xs, &ys));
+        put_distance(&mut b, distance_correlation(&xs, &ys));
+    }
+    line(b)
+}
+
+fn pair_tables(sizes: &[usize], first: u64) -> Result<(), Error>
+    uses io, alloc
+{
+    for s in 0..sizes.len() {
+        for shape in 0..SHAPES {
+            for link in 0..4usize {
+                let seed = first *% 1000 +% (s *% 100 +% shape *% 4 +% link) as u64;
+                pair_table(seed, shape, link, sizes[s], false)?;
+                pair_table(seed +% 50000, shape, link, sizes[s], true)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Codes below `levels`, or the code `levels` for about one in six with gaps.
+fn draw_codes(
+    a: &mut [usize],
+    b: &mut [usize],
+    rows: usize,
+    cols: usize,
+    link: usize,
+    gaps: bool,
+    g: &mut Rng,
+)
+    requires rows > 0 && cols > 0
+    ensures a.len() == old(a).len()
+    ensures b.len() == old(b).len()
+{
+    for i in 0..a.len() {
+        let first = below(&mut g, rows as u64);
+        let second = below(&mut g, cols as u64);
+        let x = first as% usize;
+        let mut y = second as% usize;
+        let mixed = below(&mut g, 3);
+        if cols > 0 && (link == 2 || link == 1 && mixed > 0) {
+            y = (x *% 7 +% 1) % cols;
+        }
+        let hole = below(&mut g, 6);
+        a[i] = if gaps && hole == 0 { rows } else { x };
+        if i < b.len() {
+            b[i] = if gaps && hole == 1 { cols } else { y };
+        }
+    }
+}
+
+fn put_list(b: &mut Buffer, name: &[u8], v: &[usize])
+    uses alloc
+{
+    b.byte(32);
+    b.text(&name);
+    b.byte(61);
+    for i in 0..v.len() {
+        b.uint(v[i] as u64);
+        b.byte(44);
+    }
+}
+
+fn put_table(b: &mut Buffer, t: &Contingency)
+    uses alloc
+{
+    put_used(&mut b, "table", t.used, t.missing);
+    put_list(&mut b, "counts", &t.counts);
+    put_list(&mut b, "row_totals", &t.row_totals);
+    put_list(&mut b, "col_totals", &t.col_totals);
+    put(&mut b, "chi_squared", chi_squared(&t));
+    put(&mut b, "cramers_v", cramers_v(&t));
+    put(&mut b, "cramers_v_corrected", cramers_v_corrected(&t));
+    match information(&t) {
+        Ok(q) => {
+            put(&mut b, "mutual", Ok(q.mutual));
+            put_used(&mut b, "mutual", q.used, q.missing);
+            put(&mut b, "mutual_corrected", Ok(q.corrected));
+            put(&mut b, "first_entropy", Ok(q.first_entropy));
+            put(&mut b, "second_entropy", Ok(q.second_entropy));
+        }
+        Err(e) => put(&mut b, "mutual", Err(e)),
+    }
+}
+
+fn put_ratio(b: &mut Buffer, r: Result<Ratio, Error>)
+    uses alloc
+{
+    match r {
+        Ok(q) => {
+            put(&mut b, "ratio", Ok(q.value));
+            put(&mut b, "ratio_squared", Ok(q.squared));
+            put(&mut b, "between", Ok(q.between));
+            put(&mut b, "within", Ok(q.within));
+            put_count(&mut b, "groups", q.groups as u64);
+            put_used(&mut b, "ratio", q.used, q.missing);
+        }
+        Err(e) => put(&mut b, "ratio", Err(e)),
+    }
+}
+
+fn category_table(seed: u64, rows: usize, cols: usize, link: usize, n: usize, gaps: bool) -> Result<
+    (),
+    Error,
+>
+    uses io, alloc
+{
+    if rows == 0 || cols == 0 {
+        return Err(Error::Domain);
+    }
+    let mut g = seeded(seed);
+    let mut a = filled(n, 0usize)?;
+    let mut c = filled(n, 0usize)?;
+    draw_codes(&mut a, &mut c, rows, cols, link, gaps, &mut g);
+    let shape = (seed % 13) as% usize;
+    let mut ys = filled(n, 0.0)?;
+    draw(&mut ys, shape, &mut g);
+    let codes = quantile_codes(&ys, cols)?;
+    if gaps {
+        punch(&mut ys, &mut g);
+    }
+    let mut b = Buffer::new();
+    let mark: u64 = if gaps { 1 } else { 0 };
+    let parts = [seed, rows as u64, cols as u64, link as u64, n as u64, mark];
+    heading(&mut b, "category", &parts);
+    put_list(&mut b, "codes", &codes);
+    if gaps {
+        let t = contingency_present(&a, rows, &c, cols)?;
+        put_table(&mut b, &t);
+        put_ratio(&mut b, correlation_ratio_present(&a, rows, &ys));
+        if rows == 2 {
+            put_present(&mut b, "biserial", point_biserial_present(&a, &ys));
+        }
+    } else {
+        let t = contingency(&a, rows, &c, cols)?;
+        put_table(&mut b, &t);
+        put_ratio(&mut b, correlation_ratio(&a, rows, &ys));
+        if rows == 2 {
+            put(&mut b, "biserial", point_biserial(&a, &ys));
+        }
+    }
+    line(b)
+}
+
+fn category_tables(sizes: &[usize], first: u64) -> Result<(), Error>
+    uses io, alloc
+{
+    let rows = [2usize, 2, 3, 7, 12];
+    let cols = [2usize, 5, 3, 4, 20];
+    for s in 0..sizes.len() {
+        for k in 0..5usize {
+            for link in 0..3usize {
+                for round in 0..4usize {
+                    let seed = first *% 1000 +% (s *% 100 +% k *% 15 +% link *% 5 +% round) as u64;
+                    category_table(seed, rows[k], cols[k], link, sizes[s], round > 1)?;
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The table with these counts.
+fn table_of(counts: &[usize], rows: usize, cols: usize) -> Result<Contingency, Error>
+    uses alloc
+{
+    let mut row_totals = filled(rows, 0usize)?;
+    let mut col_totals = filled(cols, 0usize)?;
+    let mut used: usize = 0;
+    if cols > 0 {
+        for k in 0..counts.len() {
+            let i = k / cols;
+            let j = k % cols;
+            if i < row_totals.len() && j < col_totals.len() {
+                row_totals[i] = row_totals[i] +% counts[k];
+                col_totals[j] = col_totals[j] +% counts[k];
+            }
+            used = used +% counts[k];
+        }
+    }
+    let own = ml_vec::copied(&counts)?;
+    Ok(
+        Contingency {
+            counts: own,
+            rows: rows,
+            cols: cols,
+            row_totals: row_totals,
+            col_totals: col_totals,
+            used: used,
+            missing: 0,
+        },
+    )
+}
+
+fn given_table(counts: &[usize], rows: usize, cols: usize) -> Result<(), Error>
+    uses io, alloc
+{
+    let t = table_of(&counts, rows, cols)?;
+    let mut b = Buffer::new();
+    let parts = [rows as u64, cols as u64];
+    heading(&mut b, "given", &parts);
+    put_table(&mut b, &t);
+    line(b)
+}
+
+/// Counts of billions of observations. One observation in a cell that expects hundreds of
+/// millions makes the ratio of the two smaller than 10^-8, down to about 2^-30.
+fn given_tables() -> Result<(), Error>
+    uses io, alloc
+{
+    let a = [1usize, 400000000, 400000000, 0];
+    given_table(&a, 2, 2)?;
+    let b = [1usize, 400000000, 400000000, 1];
+    given_table(&b, 2, 2)?;
+    let c = [1usize, 2147483646, 2147483647, 0];
+    given_table(&c, 2, 2)?;
+    let d = [0usize, 2147483647, 2147483647, 1];
+    given_table(&d, 2, 2)?;
+    let e = [1usize, 1, 1, 4000000000];
+    given_table(&e, 2, 2)?;
+    let f = [3usize, 700000001, 5, 900000000, 2, 1000000007];
+    given_table(&f, 2, 3)?;
+    let g = [1000000000usize, 1000000001, 999999999, 1000000000];
+    given_table(&g, 2, 2)
+}
+
+// Refusals
+
+fn code_of(r: Result<f64, Error>) -> u8 {
+    match r {
+        Ok(_) => 0,
+        Err(e) => match e {
+            Error::Domain => 1,
+            Error::Shape => 2,
+            _ => 3,
+        },
+    }
+}
+
+fn of_two(xs: &[f64], ys: &[f64], which: usize) -> Result<f64, Error>
+    uses alloc
+{
+    if which == 0 {
+        return covariance(&xs, &ys, Estimate::Sample);
+    }
+    if which == 1 {
+        return pearson(&xs, &ys);
+    }
+    if which == 2 {
+        return spearman(&xs, &ys);
+    }
+    if which == 3 {
+        let k = kendall(&xs, &ys)?;
+        return Ok(k.tau);
+    }
+    let d = distance_correlation(&xs, &ys)?;
+    Ok(d.value)
+}
+
+fn of_two_present(xs: &[f64], ys: &[f64], which: usize) -> Result<f64, Error>
+    uses alloc
+{
+    if which == 0 {
+        let p = covariance_present(&xs, &ys, Estimate::Sample)?;
+        return Ok(p.value);
+    }
+    if which == 1 {
+        let p = pearson_present(&xs, &ys)?;
+        return Ok(p.value);
+    }
+    if which == 2 {
+        let p = spearman_present(&xs, &ys)?;
+        return Ok(p.value);
+    }
+    if which == 3 {
+        let k = kendall_present(&xs, &ys)?;
+        return Ok(k.tau);
+    }
+    let d = distance_correlation_present(&xs, &ys)?;
+    Ok(d.value)
+}
+
+fn refusals(r: &mut Report) -> Result<(), Error>
+    uses io, alloc
+{
+    let good = [1.0, 2.0, 4.0, 3.0];
+    let short = [1.0, 2.0, 4.0];
+    let gap = [1.0, NAN, 4.0, 3.0];
+    let infinite = [1.0, 2.0, INFINITY, 3.0];
+    let same = [0.1, 0.1, 0.1, 0.1];
+    let missing = [NAN, NAN, NAN, NAN];
+    let none: [f64; 0] = [];
+    for w in 0..5usize {
+        r.expect("lengths differ", code_of(of_two(&good, &short, w)) == 2);
+        r.expect("lengths differ", code_of(of_two_present(&short, &good, w)) == 2);
+        r.expect("a missing value", code_of(of_two(&good, &gap, w)) == 1);
+        r.expect("a missing value", code_of(of_two(&gap, &good, w)) == 1);
+        r.expect("an infinity", code_of(of_two(&good, &infinite, w)) == 1);
+        r.expect("an infinity", code_of(of_two_present(&infinite, &good, w)) == 1);
+        r.expect("no values", code_of(of_two(&none, &none, w)) == 1);
+        r.expect("no values", code_of(of_two_present(&none, &none, w)) == 1);
+        r.expect("all missing", code_of(of_two_present(&missing, &good, w)) == 1);
+        // A constant has the covariance 0 with everything and no correlation.
+        let wanted: u8 = if w == 0 { 0 } else { 1 };
+        r.expect("a constant", code_of(of_two(&good, &same, w)) == wanted);
+        r.expect("a constant", code_of(of_two(&same, &good, w)) == wanted);
+        r.expect("one value", code_of(of_two(&good[0..1], &good[1..2], w)) == 1);
+    }
+    let codes = [0usize, 1, 2, 1];
+    let fine = [0usize, 1, 0, 1];
+    let zero: [usize; 0] = [];
+    r.expect("a code too large", is_domain(contingency(&codes, 2, &fine, 2)));
+    r.expect("a missing code", !is_domain(contingency_present(&codes, 2, &fine, 2)));
+    r.expect("a code beyond missing", is_domain(contingency_present(&codes, 1, &fine, 2)));
+    r.expect("a code too large", code_of(point_biserial(&codes, &good)) == 1);
+    r.expect("codes of other length", code_of(point_biserial(&fine, &short)) == 2);
+    r.expect("a code too large", refused(correlation_ratio(&codes, 2, &good)));
+    r.expect("constant numbers", refused(correlation_ratio(&codes, 3, &same)));
+    r.expect("no bins", refused(quantile_codes(&good, 0)));
+    let empty = contingency(&zero, 2, &zero, 2)?;
+    r.expect("an empty table", code_of(chi_squared(&empty)) == 1);
+    r.expect("an empty table", code_of(cramers_v(&empty)) == 1);
+    r.expect("an empty table", refused(information(&empty)));
+    let mut spoiled = contingency(&fine, 2, &fine, 2)?;
+    r.expect("a table", is_table(&spoiled));
+    r.expect("equal categories", code_of(cramers_v(&spoiled)) == 0);
+    spoiled.used = 5;
+    r.expect("a wrong total", !is_table(&spoiled));
+    r.expect("a wrong total", code_of(chi_squared(&spoiled)) == 2);
+    r.expect("a wrong total", code_of(cramers_v_corrected(&spoiled)) == 2);
+    Ok(())
+}
+
+fn refused<T>(r: Result<T, Error>) -> bool {
+    match r {
+        Ok(_) => false,
+        Err(_) => true,
+    }
+}
+
+fn is_domain(r: Result<Contingency, Error>) -> bool {
+    match r {
+        Ok(_) => false,
+        Err(e) => match e {
+            Error::Domain => true,
+            _ => false,
+        },
+    }
+}
+
+// Kendall's counts from all pairs
+
+struct Counts {
+    concordant: u64,
+    discordant: u64,
+    first: u64,
+    second: u64,
+    both: u64,
+}
+
+fn count_pairs(xs: &[f64], ys: &[f64]) -> Counts {
+    let mut c = Counts { concordant: 0, discordant: 0, first: 0, second: 0, both: 0 };
+    let n = xs.len();
+    if ys.len() != n {
+        return c;
+    }
+    for i in 0..n {
+        for j in 0..i {
+            let tx = xs[i] == xs[j];
+            let ty = ys[i] == ys[j];
+            if tx {
+                c.first = c.first +% 1;
+            }
+            if ty {
+                c.second = c.second +% 1;
+            }
+            if tx && ty {
+                c.both = c.both +% 1;
+            }
+            if !tx && !ty {
+                if (xs[i] < xs[j]) == (ys[i] < ys[j]) {
+                    c.concordant = c.concordant +% 1;
+                } else {
+                    c.discordant = c.discordant +% 1;
+                }
+            }
+        }
+    }
+    c
+}
+
+fn direct_counts(r: &mut Report, n: usize) -> Result<(), Error>
+    uses io, alloc
+{
+    for shape in 0..SHAPES {
+        for other in 0..SHAPES {
+            let mut g = seeded(900 +% (shape *% 13 +% other) as u64);
+            let size = n +% other;
+            let mut xs = filled(size, 0.0)?;
+            draw(&mut xs, shape, &mut g);
+            let mut ys = filled(size, 0.0)?;
+            draw(&mut ys, other, &mut g);
+            if shape == 4 || other == 4 {
+                continue;
+            }
+            let c = count_pairs(&xs, &ys);
+            let k = kendall(&xs, &ys)?;
+            r.expect("concordant pairs", k.concordant == c.concordant);
+            r.expect("discordant pairs", k.discordant == c.discordant);
+            r.expect("pairs tied in the first", k.tied_first == c.first);
+            r.expect("pairs tied in the second", k.tied_second == c.second);
+            r.expect("pairs tied in both", k.tied_both == c.both);
+        }
+    }
+    Ok(())
+}
+
+// Matrices
+
+fn same(a: f64, b: f64) -> bool {
+    f64_to_bits(a) == f64_to_bits(b) || (a != a && b != b)
+}
+
+/// Replace about one value in 25 by NaN.
+fn spot(v: &mut [f64], g: &mut Rng)
+    ensures v.len() == old(v).len()
+{
+    for i in 0..v.len() {
+        let k = below(&mut g, 25);
+        if k == 0 {
+            v[i] = NAN;
+        }
+    }
+}
+
+/// A table with columns of many shapes: 3 is constant, 5 is a multiple of 0, 6 is the sum of 1
+/// and 2 with rounding, and 7 has heavy ties.
+fn columns(rows: usize, gaps: bool) -> Result<Matrix, Error>
+    uses alloc
+{
+    let cols: usize = 8;
+    let shapes = [0usize, 6, 3, 4, 2, 0, 1, 1];
+    let mut g = seeded(rows as u64);
+    let mut data = filled(rows *% cols, 0.0)?;
+    let mut v = filled(rows, 0.0)?;
+    for j in 0..cols {
+        draw(&mut v, shapes[j], &mut g);
+        for i in 0..rows {
+            let at = i *% cols;
+            if at +% 7 < data.len() && i < v.len() && at < data.len() -% 7 {
+                let mut x = v[i];
+                if j == 5 {
+                    x = -4.0 * data[at];
+                }
+                if j == 6 {
+                    x = data[at +% 1] + data[at +% 2];
+                }
+                if at +% j < data.len() {
+                    data[at +% j] = x;
+                }
+            }
+        }
+    }
+    if gaps {
+        spot(&mut data, &mut g);
+    }
+    from_vec(data, rows, cols)
+}
+
+fn pair_value(a: &[f64], b: &[f64], which: usize) -> f64
+    uses alloc
+{
+    match of_two_present(&a, &b, which) {
+        Ok(x) => x,
+        Err(_) => NAN,
+    }
+}
+
+fn cell(c: &Matrix, j: usize, k: usize) -> f64 {
+    let at = j *% c.cols +% k;
+    if at < c.data.len() { c.data[at] } else { -99.0 }
+}
+
+fn both_present(a: &[f64], b: &[f64]) -> usize {
+    let mut n: usize = 0;
+    for i in 0..a.len() {
+        if i < b.len() && a[i] == a[i] && b[i] == b[i] {
+            n = n +% 1;
+        }
+    }
+    n
+}
+
+/// Compare a matrix with the functions for two variables, applied to the columns of `m`.
+fn compare(r: &mut Report, m: &Matrix, c: &Correlations, which: usize) -> Result<(), Error>
+    uses io, alloc
+{
+    r.expect("the size of the matrix", c.values.rows == m.cols && c.values.cols == m.cols);
+    for j in 0..m.cols {
+        let a = column(&m, j)?;
+        for k in 0..m.cols {
+            let b = column(&m, k)?;
+            let x = cell(&c.values, j, k);
+            if j == k && which > 0 {
+                r.expect("a unit diagonal", same(x, if j == 3 { NAN } else { 1.0 }));
+            } else {
+                r.expect("the element for two columns", same(x, pair_value(&a, &b, which)));
+            }
+            r.expect("a symmetric matrix", same(x, cell(&c.values, k, j)));
+            let at = j *% m.cols +% k;
+            if at < c.counts.len() {
+                r.expect("the count of a pair", c.counts[at] == both_present(&a, &b));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn measure(which: usize) -> Measure {
+    if which == 1 {
+        Measure::Pearson
+    } else {
+        if which == 2 { Measure::Spearman } else { Measure::Kendall }
+    }
+}
+
+fn matrix_of(m: &Matrix, which: usize, pairwise: bool) -> Result<Correlations, Error>
+    uses alloc
+{
+    let d = if pairwise { Deletion::Pairwise } else { Deletion::Listwise };
+    if which == 0 {
+        covariances_present(&m, Estimate::Sample, d)
+    } else {
+        correlations_present(&m, measure(which), d)
+    }
+}
+
+fn finite_matrix(m: &Matrix, which: usize) -> Result<Correlations, Error>
+    uses alloc
+{
+    if which == 0 { covariances(&m, Estimate::Sample) } else { correlations(&m, measure(which)) }
+}
+
+fn print_matrix(m: &Matrix, which: usize, rows: usize) -> Result<(), Error>
+    uses io, alloc
+{
+    let mut b = Buffer::new();
+    let parts = [which as u64, rows as u64, m.cols as u64];
+    heading(&mut b, "matrix", &parts);
+    b.byte(32);
+    for i in 0..m.data.len() {
+        b.uint(f64_to_bits(m.data[i]));
+        b.byte(44);
+    }
+    line(b)
+}
+
+/// The rows of `m` without a missing value.
+fn without_gaps(m: &Matrix) -> Result<Matrix, Error>
+    uses alloc
+{
+    let mut rows: Vec<usize> = vec_new();
+    for i in 0..m.rows {
+        let mut whole = true;
+        for j in 0..m.cols {
+            let x = cell(&m, i, j);
+            whole = whole && x == x;
+        }
+        if whole {
+            push(&mut rows, i)?;
+        }
+    }
+    ml_matrix_parts::take_rows(&m, &rows)
+}
+
+fn matrices(r: &mut Report, rows: usize, seed: u64) -> Result<(), Error>
+    uses io, alloc
+{
+    let full = columns(rows, false)?;
+    let holed = columns(rows, true)?;
+    let left = without_gaps(&holed)?;
+    r.expect("some rows are complete", left.rows > 5 && left.rows < rows);
+    for which in 0..4usize {
+        let a = finite_matrix(&full, which)?;
+        compare(&mut r, &full, &a, which)?;
+        r.expect("all rows used", a.used == rows && a.missing == 0);
+        let b = matrix_of(&holed, which, true)?;
+        compare(&mut r, &holed, &b, which)?;
+        r.expect("complete rows", b.used == left.rows && b.missing == rows -% left.rows);
+        let c = matrix_of(&holed, which, false)?;
+        compare(&mut r, &left, &c, which)?;
+        r.expect("complete rows", c.used == left.rows && c.missing == rows -% left.rows);
+        r.expect("a missing value", refused(finite_matrix(&holed, which)));
+        print_matrix(&a.values, which, rows)?;
+        print_matrix(&c.values, which, left.rows)?;
+    }
+    Ok(())
+}

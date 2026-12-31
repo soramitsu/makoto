@@ -1,0 +1,201 @@
+use learn_failure::{plain, put};
+use ml_text::{equal, split};
+
+pub fn words(line: &[u8]) -> Result<Vec<Span>, Failure> {
+    match split(&line, 32) {
+        Ok(v) => Ok(v),
+        Err(e) => Err(plain(e)),
+    }
+}
+
+/// The value of the digits `from..to` in this base. Other bytes count as 0.
+fn value(line: &[u8], from: usize, to: usize, base: u64) -> u64 {
+    let mut n: u64 = 0;
+    for i in from..(if to > from { to } else { from }) {
+        if i < line.len() {
+            let b: u8 = line[i];
+            let digit: u64 = if 48 <= b && b <= 57 {
+                (b - 48) as u64
+            } else if 97 <= b && b <= 102 {
+                (b - 87) as u64
+            } else {
+                0
+            };
+            n = n *% base +% digit;
+        }
+    }
+    n
+}
+
+pub fn whole(line: &[u8], f: &[Span], i: usize) -> u64 {
+    if i < f.len() { value(&line, f[i].start, f[i].end, 10) } else { 0 }
+}
+
+pub fn listed(line: &[u8]) -> Result<Vec<u16>, Failure> {
+    let mut out: Vec<u16> = vec_new();
+    if line.len() == 0 {
+        return Ok(out);
+    }
+    let f = words(&line)?;
+    for i in 0..f.len() {
+        put(&mut out, whole(&line, &f, i) as% u16)?;
+    }
+    Ok(out)
+}
+
+pub fn hex(line: &[u8], f: &[Span], i: usize) -> u64 {
+    if i < f.len() { value(&line, f[i].start, f[i].end, 16) } else { 0 }
+}
+
+pub fn real(line: &[u8], f: &[Span], i: usize) -> f64 {
+    f64_from_bits(hex(&line, &f, i))
+}
+
+pub fn is(line: &[u8], f: &[Span], i: usize, w: &[u8]) -> bool {
+    if i >= f.len() || f[i].start > f[i].end || f[i].end > line.len() {
+        return false;
+    }
+    equal(&line[f[i].start..f[i].end], &w)
+}
+
+pub fn direction(d: u64) -> Direction {
+    if d == 0 { Direction::Max } else { Direction::Min }
+}
+
+pub fn target(kind: u64, a: u64, b: u64) -> Target {
+    if kind == 0 {
+        return Target::Best;
+    }
+    if kind == 1 {
+        return Target::Threshold(a as% u16);
+    }
+    if kind == 2 {
+        return Target::Rank { fraction: f64_from_bits(a), confidence: f64_from_bits(b) };
+    }
+    Target::Bounded { max_change: a as% u16, gap: b as% u16 }
+}
+
+pub fn put_real(b: &mut Buffer, x: f64) {
+    b.byte(32);
+    b.hex(f64_to_bits(x), 16);
+}
+
+pub fn put_near(b: &mut Buffer, x: f64) {
+    b.text(" ~");
+    b.hex(f64_to_bits(x), 16);
+}
+
+pub fn put_whole(b: &mut Buffer, n: u64) {
+    b.byte(32);
+    b.uint(n);
+}
+
+pub fn put_failure(b: &mut Buffer, f: &Failure) {
+    b.text(" !");
+    b.text(&f.text);
+}
+
+fn code(stop: StopReason) -> u64 {
+    match stop {
+        StopReason::PhysicalLimit => 0,
+        StopReason::Exhausted => 1,
+        StopReason::ThresholdReached => 2,
+        StopReason::RankBudget => 3,
+        StopReason::GapCertified => 4,
+        StopReason::BudgetReached => 5,
+    }
+}
+
+fn put_claim(b: &mut Buffer, claim: Claim)
+    uses alloc
+{
+    match claim {
+        Claim::Empirical => {
+            b.text(" e");
+        }
+        Claim::Deterministic { gap } => {
+            b.text(" d");
+            put_whole(&mut b, gap as u64);
+        }
+        Claim::Sampling { fraction, confidence } => {
+            b.text(" s");
+            put_real(&mut b, fraction);
+            put_near(&mut b, confidence);
+        }
+    }
+}
+
+pub fn put_outcome(
+    b: &mut Buffer,
+    calls: usize,
+    uniform_calls: usize,
+    stop: StopReason,
+    hit: Option<bool>,
+    claim: Claim,
+    seed: Option<u64>,
+) {
+    put_whole(&mut b, calls as u64);
+    put_whole(&mut b, uniform_calls as u64);
+    put_whole(&mut b, code(stop));
+    let h: u64 = match hit {
+        None => 2,
+        Some(yes) => if yes { 1 } else { 0 },
+    };
+    put_whole(&mut b, h);
+    put_claim(&mut b, claim);
+    match seed {
+        Some(s) => {
+            put_whole(&mut b, s);
+        }
+        None => {
+            b.text(" -");
+        }
+    }
+}
+
+pub fn put_counted(b: &mut Buffer, digest: u64, r: &Result<Report, Failure>) {
+    put_whole(&mut b, digest);
+    match r {
+        Ok(x) => {
+            put_whole(&mut b, x.best.time as u64);
+            put_whole(&mut b, x.best.count as u64);
+            put_outcome(&mut b, x.calls, x.uniform_calls, x.stop, x.threshold_hit, x.claim, x.seed);
+        }
+        Err(f) => {
+            put_failure(&mut b, &f);
+        }
+    }
+}
+
+fn same_bits(a: f64, b: f64) -> bool {
+    f64_to_bits(a) == f64_to_bits(b)
+}
+
+pub fn same_claim(a: Claim, b: Claim) -> bool {
+    match a {
+        Claim::Empirical => match b {
+            Claim::Empirical => true,
+            _ => false,
+        },
+        Claim::Deterministic { gap } => match b {
+            Claim::Deterministic { gap: other } => gap == other,
+            _ => false,
+        },
+        Claim::Sampling { fraction, confidence } => match b {
+            Claim::Sampling { fraction: f, confidence: c } => {
+                same_bits(fraction, f) && same_bits(confidence, c)
+            }
+            _ => false,
+        },
+    }
+}
+
+pub fn same_report(a: &Report, b: &Report) -> bool {
+    a.best == b.best
+        && a.calls == b.calls
+        && a.uniform_calls == b.uniform_calls
+        && a.stop == b.stop
+        && a.threshold_hit == b.threshold_hit
+        && a.seed == b.seed
+        && same_claim(a.claim, b.claim)
+}

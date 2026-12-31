@@ -1,0 +1,481 @@
+use cmd_tokens::Kind;
+use cmd_tree::{is, is_list, part, item, stop, place, next};
+use ml_buffer::Buffer;
+use ml_text::{Span, equal};
+use ml_vec::{copied, filled};
+
+fn some(i: Option<usize>) -> Result<usize, Error> {
+    match i {
+        Some(k) => Ok(k),
+        None => Err(Error::Shape),
+    }
+}
+
+fn section(s: &[u8], at: Span) -> Result<Vec<u8>, Error>
+    uses alloc
+{
+    if at.start > at.end || at.end > s.len() {
+        return Err(Error::Shape);
+    }
+    copied::<u8>(&s[at.start..at.end])
+}
+
+fn explicit(t: &Tree, i: usize, key: &[u8]) -> bool {
+    is_list(&t, i) && is(&t, i, &key)
+}
+
+/// Unwrap only checked casts of the target. A wrapping cast can alter the
+/// threshold and so cannot identify a parameter.
+fn inner(t: &Tree, i: usize, casts: bool) -> usize {
+    let end = stop(&t, i);
+    let mut k = i;
+    while k < end
+        decreases end - k
+    {
+        if !explicit(&t, k, "paren") && !(casts && explicit(&t, k, "as")) {
+            break;
+        }
+        k += 1;
+    }
+    k
+}
+
+fn same(t: &Tree, i: usize, j: usize) -> bool {
+    if i >= t.nodes.len() || is_list(&t, i) || is_list(&t, j) {
+        return false;
+    }
+    let w = t.nodes[i].word;
+    if w.start >= w.end || w.end > t.bytes.len() {
+        return false;
+    }
+    is(&t, j, &t.bytes[w.start..w.end])
+}
+
+fn ordered(t: &Tree, i: usize) -> bool {
+    !is_list(&t, i)
+        && (is(&t, i, "BigInt")
+            || is(&t, i, "BigUint")
+            || is(&t, i, "i8")
+            || is(&t, i, "i16")
+            || is(&t, i, "i32")
+            || is(&t, i, "i64")
+            || is(&t, i, "i128")
+            || is(&t, i, "u8")
+            || is(&t, i, "u16")
+            || is(&t, i, "u32")
+            || is(&t, i, "u64")
+            || is(&t, i, "u128")
+            || is(&t, i, "usize"))
+}
+
+fn integer(t: &Tree, i: usize) -> bool {
+    ordered(&t, i)
+        || (!is_list(&t, i)
+            && (is(&t, i, "U256") || is(&t, i, "uint::U256") || is(&t, i, "std::uint::U256")))
+}
+
+fn parameter(t: &Tree, params: usize, key: usize) -> Option<usize> {
+    let mut p = params +% 1;
+    let end = stop(&t, params);
+    while p < end
+        decreases end - p
+    {
+        if same(&t, p + 1, key) {
+            return Some(p +% 2);
+        }
+        p = next(&t, p);
+    }
+    None
+}
+
+fn arguments(t: &Tree, s: &[u8], params: usize) -> Result<Vec<u8>, Error>
+    uses alloc
+{
+    let mut b = Buffer::new();
+    let mut p = params +% 1;
+    let end = stop(&t, params);
+    while p < end
+        decreases end - p
+    {
+        if !explicit(&t, p, "param") || !integer(&t, p +% 2) {
+            return Err(Error::Shape);
+        }
+        let arg = section(&s, place(&t, p + 1))?;
+        if p != params +% 1 {
+            b.text(", ");
+        }
+        b.text(&arg);
+        p = next(&t, p);
+    }
+    b.finish()
+}
+
+fn exported(t: &Tree, f: usize) -> bool {
+    let end = stop(&t, 0);
+    let mut k: usize = 1;
+    while k < end
+        decreases end - k
+    {
+        if part(&t, k, "fn") == Some(f) {
+            return part(&t, k, "pub") != None;
+        }
+        k = next(&t, k);
+    }
+    false
+}
+
+fn imported(t: &Tree) -> bool {
+    let end = stop(&t, 0);
+    let mut k: usize = 1;
+    while k < end
+        decreases end - k
+    {
+        match part(&t, k, "use") {
+            Some(u) => {
+                let m = u +% 1;
+                if is(&t, m, "uint") || is(&t, m, "std::uint") {
+                    let g = m +% 1;
+                    if is(&t, g, "lt") || (explicit(&t, g, "group") && part(&t, g, "lt") != None) {
+                        return true;
+                    }
+                }
+            }
+            None => {}
+        }
+        k = next(&t, k);
+    }
+    false
+}
+
+fn comparator(t: &Tree, i: usize) -> bool {
+    is(&t, i, "uint::lt") || is(&t, i, "std::uint::lt") || (is(&t, i, "lt") && imported(&t))
+}
+
+fn binary(t: &Tree, i: usize) -> bool {
+    is(&t, i, "<")
+        || is(&t, i, ">")
+        || is(&t, i, "<=")
+        || is(&t, i, ">=")
+        || is(&t, i, "==")
+        || is(&t, i, "!=")
+        || is(&t, i, "+")
+        || is(&t, i, "-")
+        || is(&t, i, "*")
+        || is(&t, i, "/")
+        || is(&t, i, "%")
+        || is(&t, i, "+%")
+        || is(&t, i, "-%")
+        || is(&t, i, "*%")
+        || is(&t, i, "^")
+        || is(&t, i, "<<")
+        || is(&t, i, ">>")
+        || is(&t, i, "<<%")
+        || is(&t, i, "|")
+        || is(&t, i, "||")
+        || is(&t, i, "&&")
+        || is(&t, i, "==>")
+        || is(&t, i, "<==>")
+}
+
+/// An atom of the syntax tree does not distinguish literal types. Check
+/// its token at the same byte offset before accepting a scalar read.
+fn unsupported(tokens: &[Token], start: usize) -> bool {
+    for i in 0..tokens.len() {
+        let word = tokens[i];
+        if word.at.start >= start {
+            return word.at.start == start
+                && (word.kind == Kind::Text
+                    || word.kind == Kind::Bytes
+                    || word.kind == Kind::Float);
+        }
+    }
+    false
+}
+
+/// Walk only expression positions. Field labels, the name of a function
+/// and cast types are not reads. Reject blocks and mutable borrows even
+/// when a preceding operand has already read the candidate.
+fn reads(t: &Tree, tokens: &[Token], score: usize, c: usize) -> Result<bool, Error>
+    uses alloc
+{
+    let end = stop(&t, score);
+    if score >= end {
+        return Ok(false);
+    }
+    let mut active = filled::<bool>(end, false)?;
+    if active.len() != end {
+        return Err(Error::Shape);
+    }
+    active[score] = true;
+    let mut found = false;
+    for i in score..end {
+        if i >= active.len() {
+            return Err(Error::Shape);
+        }
+        if !active[i] {
+            continue;
+        }
+        if !is_list(&t, i) {
+            if same(&t, i, c) {
+                found = true;
+            }
+            let w = place(&t, i);
+            if w.start >= w.end
+                || unsupported(&tokens, w.start)
+                || is(&t, i, "()")
+                || is(&t, i, "None") {
+                return Ok(false);
+            }
+            continue;
+        }
+        let mut child = i + 1;
+        let last = stop(&t, i);
+        if last > end {
+            return Ok(false);
+        }
+        if is(&t, i, "call") {
+            if child >= last {
+                return Ok(false);
+            }
+            child = next(&t, child);
+            if explicit(&t, child, "args") {
+                child = stop(&t, child);
+            }
+        } else if is(&t, i, ".") || is(&t, i, "as") || is(&t, i, "as%") {
+            if child >= last {
+                return Ok(false);
+            }
+            if child >= active.len() {
+                return Err(Error::Shape);
+            }
+            active[child] = true;
+            continue;
+        } else if !is(&t, i, "paren")
+            && !is(&t, i, "neg")
+            && !is(&t, i, "not")
+            && !is(&t, i, "&")
+            && !binary(&t, i) {
+            return Ok(false);
+        }
+        while child < last
+            decreases last - child
+        {
+            if child >= active.len() {
+                return Err(Error::Shape);
+            }
+            active[child] = true;
+            child = next(&t, child);
+        }
+    }
+    Ok(found)
+}
+
+fn threshold(t: &Tree, tokens: &[Token], g: usize, c: usize, ps: usize) -> Result<usize, Error>
+    uses alloc
+{
+    let i = inner(&t, g, false);
+    let mut a = i +% 1;
+    if explicit(&t, i, "call") && comparator(&t, a) {
+        a = a +% 1;
+    } else if !explicit(&t, i, "<") && !explicit(&t, i, ">") {
+        return Err(Error::Shape);
+    }
+    let b = stop(&t, a);
+    if b >= stop(&t, i)
+        || stop(&t, b) != stop(&t, i)
+        || explicit(&t, a, "&")
+        || explicit(&t, b, "&") {
+        return Err(Error::Shape);
+    }
+    let x = inner(&t, b, true);
+    if parameter(&t, ps, x) != None {
+        let left = reads(&t, &tokens, a, c)?;
+        if left {
+            return Ok(x);
+        }
+    }
+    let y = inner(&t, a, true);
+    if parameter(&t, ps, y) != None {
+        let right = reads(&t, &tokens, b, c)?;
+        if right {
+            return Ok(y);
+        }
+    }
+    Err(Error::Shape)
+}
+
+fn clamp(
+    t: &Tree,
+    s: &[u8],
+    ps: usize,
+    ret: usize,
+    c: usize,
+    lo: usize,
+    hi: usize,
+    b: &mut Buffer,
+) -> Result<(), Error>
+    uses alloc
+{
+    let low = inner(&t, lo, false);
+    let high = inner(&t, hi, false);
+    let key = if same(&t, low, c) {
+        high
+    } else if same(&t, high, c) {
+        low
+    } else {
+        return Ok(());
+    };
+    let ty = match parameter(&t, ps, key) {
+        Some(v) => v,
+        None => {
+            return Ok(());
+        }
+    };
+    if same(&t, ty, ret) {
+        let x = section(&s, place(&t, low))?;
+        let y = section(&s, place(&t, high))?;
+        let candidate = section(&s, place(&t, c))?;
+        let bound = section(&s, place(&t, key))?;
+        b.text("\n    if ");
+        b.text(&x);
+        b.text(" > ");
+        b.text(&y);
+        b.text(" { ");
+        b.text(&candidate);
+        b.text(" = ");
+        b.text(&bound);
+        b.text("; }");
+    }
+    Ok(())
+}
+
+fn projection(t: &Tree, s: &[u8], ps: usize, ret: usize, c: usize, loop_node: usize) -> Result<
+    Vec<u8>,
+    Error,
+>
+    uses alloc
+{
+    // U256 has no built-in ordering. Only project onto like-typed scalar
+    // parameters named in an explicit candidate bound.
+    if !ordered(&t, ret) {
+        return Ok(vec_new());
+    }
+    let cs = match part(&t, loop_node, "clauses") {
+        Some(v) => v,
+        None => {
+            return Ok(vec_new());
+        }
+    };
+    let mut b = Buffer::new();
+    let mut i = cs +% 1;
+    let end = stop(&t, cs);
+    while i < end
+        decreases end - i
+    {
+        if explicit(&t, i, "invariant") && explicit(&t, i + 1, "spec") {
+            let inv = inner(&t, i +% 2, false);
+            let x = inv +% 1;
+            let y = stop(&t, x);
+            if explicit(&t, inv, "<=") {
+                clamp(&t, &s, ps, ret, c, x, y, &mut b)?;
+            } else if explicit(&t, inv, ">=") {
+                clamp(&t, &s, ps, ret, c, y, x, &mut b)?;
+            }
+        }
+        i = next(&t, i);
+    }
+    b.finish()
+}
+
+/// Test tokens instead of searching the source for words in comments.
+fn exit_in(s: &[u8], tokens: &[Token], start: usize, end: usize) -> bool {
+    for i in 0..tokens.len() {
+        let p = tokens[i].at;
+        if p.start >= start && p.start < end {
+            if p.end > s.len() || p.end < p.start {
+                return true;
+            }
+            if equal(&s[p.start..p.end], "return")
+                || equal(&s[p.start..p.end], "break")
+                || equal(&s[p.start..p.end], "?") {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+pub fn recognize(t: &Tree, tokens: &[Token], source: &[u8], name: &[u8]) -> Result<
+    Threshold,
+    Error,
+> {
+    if source.len() == 0 {
+        return Err(Error::Shape);
+    }
+    let f = some(item(&t, "fn", &name))?;
+    let params = some(part(&t, f, "params"))?;
+    let out = some(part(&t, f, "ret"))?;
+    let ret = out +% 1;
+    if !exported(&t, f) || !integer(&t, ret) {
+        return Err(Error::Shape);
+    }
+    let args = arguments(&t, &source, params)?;
+    let body_node = some(part(&t, f, "body"))?;
+    let block = body_node +% 1;
+    let decl = some(part(&t, block, "let-mut"))?;
+    let c = decl +% 1;
+    let search = stop(&t, decl);
+    let returned = stop(&t, search);
+    if !explicit(&t, search, "while")
+        || stop(&t, returned) != stop(&t, block)
+        || (!explicit(&t, returned, "tail") && !explicit(&t, returned, "return"))
+        || !same(&t, c, inner(&t, returned +% 1, false))
+        || parameter(&t, params, c) != None {
+        return Err(Error::Shape);
+    }
+    let mut i = block +% 1;
+    while i < decl
+        decreases decl - i
+    {
+        if !explicit(&t, i, "let") || same(&t, c, i + 1) || parameter(&t, params, i + 1) != None {
+            return Err(Error::Shape);
+        }
+        i = next(&t, i);
+    }
+    let body = place(&t, block);
+    let end = place(&t, search).end;
+    if exit_in(&source, &tokens, body.start, end) {
+        return Err(Error::Shape);
+    }
+    let first = search +% 1;
+    let g = if explicit(&t, first, "label") { stop(&t, first) } else { first };
+    let limit = threshold(&t, &tokens, g, c, params)?;
+    let rhs = decl +% 2;
+    let init = if explicit(&t, rhs, ":") { stop(&t, rhs) } else { rhs };
+    if stop(&t, init) != search {
+        return Err(Error::Shape);
+    }
+    let seed = place(&t, init);
+    let after = place(&t, decl).end;
+    let before = section(&source, Span { start: body.start, end: seed.start })?;
+    let initial = section(&source, seed)?;
+    let declaration = section(&source, Span { start: seed.end, end: after })?;
+    let rest = section(&source, Span { start: after, end: body.end })?;
+    let guard = section(&source, place(&t, g))?;
+    let candidate = section(&source, place(&t, c))?;
+    let target = section(&source, place(&t, limit))?;
+    let bounds = projection(&t, &source, params, ret, c, search)?;
+    Ok(
+        Threshold {
+            before: before,
+            initial: initial,
+            declaration: declaration,
+            rest: rest,
+            guard: guard,
+            candidate: candidate,
+            projection: bounds,
+            arguments: args,
+            target: target,
+        },
+    )
+}

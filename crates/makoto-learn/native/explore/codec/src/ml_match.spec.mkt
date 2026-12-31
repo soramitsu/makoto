@@ -1,0 +1,93 @@
+/// The farthest distance of a match, and the number of entries of the two hash tables.
+pub const WINDOW: usize = 32768;
+/// The shortest and the longest match that DEFLATE can state.
+pub const SHORTEST: usize = 3;
+pub const FULL: usize = 258;
+
+/// How hard to look for matches.
+#[derive(Copy)]
+pub struct Effort {
+    /// The most earlier positions to compare with.
+    pub tries: u32,
+    /// Look for a longer match one byte later only while the match found is shorter than this.
+    pub lazy: usize,
+    /// Make a quarter of the tries once a match of this length is known.
+    pub good: usize,
+    /// Accept a match of this length at once.
+    pub nice: usize,
+}
+
+/// Where a scan stands: everything before `at` has been given out, and `len` bytes at `at`
+/// repeat those `dist` bytes earlier. A `len` of 0 means that no match was found there.
+#[derive(Copy)]
+pub struct Walk {
+    pub at: usize,
+    pub len: usize,
+    pub dist: usize,
+}
+
+/// `w` lies in a text of `n` bytes, and so does its match.
+pub spec fn placed(w: Walk, n: int) -> bool {
+    w.at + w.len <= n && (w.len == 0 || paired(w.len as int, w.dist as int, w.at as int))
+}
+
+/// DEFLATE can state a match of `len` bytes at `dist` bytes before position `at`.
+pub spec fn paired(len: int, dist: int, at: int) -> bool {
+    3 <= len && len <= 258 && 1 <= dist && dist <= 32768 && dist <= at
+}
+
+/// Start a scan of `data`. Both tables must hold only zeros for the output to depend on
+/// nothing but the text. Other contents cost matches, not correctness.
+pub fn begin(data: &[u8], head: &mut [u32], prev: &mut [u32]) -> Walk
+    requires head.len() == WINDOW && prev.len() == WINDOW
+    ensures head.len() == WINDOW && prev.len() == WINDOW
+    ensures result.at == 0 && result.len == 0;
+
+/// Divide the text from `walk.at` on into literal bytes and matches, until the text ends or
+/// `tokens` is full, and move `walk` behind the part covered. The result is the number of
+/// tokens. A literal is its byte. A match of `len` bytes at the distance `dist` is
+/// `dist * 65536 + len - 3`.
+///
+/// This is the lazy matching of zlib: a match is given up for a longer one that starts at
+/// the next byte. That the tokens spell the text is tested, not proved.
+pub fn scan(
+    data: &[u8],
+    walk: &mut Walk,
+    head: &mut [u32],
+    prev: &mut [u32],
+    effort: &Effort,
+    tokens: &mut [u32],
+) -> usize
+    requires head.len() == WINDOW && prev.len() == WINDOW && placed(walk, data.len())
+    ensures head.len() == WINDOW && prev.len() == WINDOW && tokens.len() == old(tokens).len()
+    ensures placed(walk, data.len())
+    ensures result <= tokens.len()
+    ensures tokens.len() > 0 && old(walk).at < data.len() ==> walk.at > old(walk).at;
+
+example begin([65], [0u32; 32768] => [0u32; 32768], [0u32; 32768] => [0u32; 32768]) == Walk {
+    at: 0,
+    len: 0,
+    dist: 0,
+};
+example begin([65], [0u32; 32768] => [0u32; 32768], [0u32; 32768] => [0u32; 32768]) != Walk {
+    at: 1,
+    len: 0,
+    dist: 0,
+};
+
+example scan(
+    [65],
+    Walk { at: 0, len: 0, dist: 0 } => Walk { at: 1, len: 0, dist: 0 },
+    [0u32; 32768] => [0u32; 32768],
+    [0u32; 32768] => [0u32; 32768],
+    Effort { tries: 1, lazy: 0, good: 3, nice: 3 },
+    [0] => [65],
+) == 1;
+example scan(
+    [65],
+    Walk { at: 0, len: 0, dist: 0 } => Walk { at: 1, len: 0, dist: 0 },
+    [0u32; 32768] => [0u32; 32768],
+    [0u32; 32768] => [0u32; 32768],
+    Effort { tries: 1, lazy: 0, good: 3, nice: 3 },
+    [0] => [65],
+) != 2;

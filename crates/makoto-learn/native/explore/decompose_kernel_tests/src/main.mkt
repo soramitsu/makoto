@@ -1,0 +1,231 @@
+// Checks of `ml_decompose_kernel`. The program writes its data and results as bits, and
+// `verify.py` compares them with Jacobi's method in 130 digits.
+//
+// With an argument, a directory, it runs all cases and writes them to `results.txt` there.
+// Without one it runs a few and prints them, which the interpreter can do as well.
+
+mod ml_arrange;
+mod ml_bidiagonal;
+mod ml_buffer;
+mod ml_check;
+mod ml_decompose;
+mod ml_decompose_centre;
+mod ml_decompose_kernel;
+mod ml_decompose_print;
+mod ml_decompose_samples;
+mod ml_decompose_svd;
+mod ml_decompose_turn;
+mod ml_draw;
+mod ml_eigen;
+mod ml_error;
+mod ml_exp;
+mod ml_files;
+mod ml_linalg;
+mod ml_log;
+mod ml_matrix;
+mod ml_matrix_cells;
+mod ml_matrix_columns;
+mod ml_matrix_parts;
+mod ml_matrix_product;
+mod ml_matrix_triangular;
+mod ml_pow;
+mod ml_qr;
+mod ml_qr_pivot;
+mod ml_random;
+mod ml_real;
+mod ml_reflect;
+mod ml_rotate;
+mod ml_sort;
+mod ml_sum;
+mod ml_svd;
+mod ml_tridiagonal;
+mod ml_unfold;
+mod ml_vec;
+mod ml_vector;
+
+use ml_buffer::Buffer;
+use ml_check::Report;
+use ml_decompose_kernel::{Kernel, KernelPca, Power, fit, table, transform};
+use ml_decompose_print::{begin, count, list, measure, number};
+use ml_decompose_samples::{normals, sample};
+use ml_error::Error;
+use ml_files::{argument, write_file};
+use ml_matrix::{Matrix, copied, zeros};
+use ml_random::seeded;
+use ml_real::{INFINITY, NAN};
+use ml_vec::filled;
+
+fn main() -> u8
+    uses io, alloc, env, fs
+{
+    let mut r = Report::new();
+    let path = argument(1);
+    let done = match path {
+        Ok(p) => run_all(&mut r, &p),
+        Err(e) => match e {
+            Error::Io(code) => if code == -2 { run_few(&mut r) } else { Err(e) },
+            _ => Err(e),
+        },
+    };
+    match done {
+        Ok(_) => {}
+        Err(_) => r.expect("no error", false),
+    }
+    r.finish()
+}
+
+fn run_few(r: &mut Report) -> Result<(), Error>
+    uses io, alloc
+{
+    print_str("cases: a few, because there is no argument");
+    println();
+    let mut b = Buffer::new();
+    put_case(&mut b, 0, 5, 2, 1)?;
+    put_case(&mut b, 0, 5, 2, 2)?;
+    let text = b.finish()?;
+    print_bytes(&text);
+    edges(&mut r)
+}
+
+fn run_all(r: &mut Report, directory: &[u8]) -> Result<(), Error>
+    uses io, alloc, fs
+{
+    print_str("cases: all");
+    println();
+    let mut b = Buffer::new();
+    let rows = [5usize, 2, 8, 12, 14];
+    let cols = [2usize, 3, 3, 4, 1];
+    for i in 0..5usize {
+        for option in 0..5usize {
+            put_case(&mut b, 0, rows[i], cols[i], option)?;
+            put_case(&mut b, 6, rows[i], cols[i], option)?;
+        }
+    }
+    against_pca(&mut r, &mut b)?;
+    let text = b.finish()?;
+    let mut name = Buffer::new();
+    name.text(&directory);
+    name.text("/results.txt");
+    let full = name.finish()?;
+    write_file(&full, &text)?;
+    edges(&mut r)
+}
+
+/// The kernels of the options 0 to 4. The last is not positive definite.
+fn kernel_of(option: usize) -> Kernel {
+    if option == 0 {
+        return Kernel::Linear;
+    }
+    if option == 1 {
+        return Kernel::Gaussian(0.25);
+    }
+    let mut p = Power { gamma: 0.5, shift: 1.0, degree: 3 };
+    if option == 3 {
+        p.degree = 2;
+        p.shift = 0.0;
+    }
+    if option == 4 {
+        p.shift = -1.0;
+    }
+    Kernel::Polynomial(p)
+}
+
+fn put_case(b: &mut Buffer, kind: usize, rows: usize, cols: usize, option: usize) -> Result<
+    (),
+    Error,
+>
+    uses alloc
+{
+    let seed = (kind as u64) *% 1000003 +% (rows as u64) *% 1009 +% cols as u64;
+    let mut g = seeded(seed);
+    let x = sample(kind, rows, cols, &mut g)?;
+    let more = normals(3, cols, &mut g)?;
+    let kernel = kernel_of(option);
+    begin(&mut b, "kernel", kind as u64, rows as u64, cols as u64, option as u64);
+    ml_decompose_print::table(&mut b, "data", &x);
+    ml_decompose_print::table(&mut b, "more", &more);
+    let k = table(kernel, &x, &x)?;
+    ml_decompose_print::table(&mut b, "table", &k);
+    let p = fit(&x, kernel, 0)?;
+    list(&mut b, "values", &p.values);
+    list(&mut b, "variances", &p.variances);
+    list(&mut b, "ratios", &p.ratios);
+    number(&mut b, "total", p.total_variance);
+    number(&mut b, "least", p.least);
+    ml_decompose_print::table(&mut b, "scores", &p.scores);
+    count(&mut b, "rank", p.rank);
+    count(&mut b, "converged", if p.converged { 1 } else { 0 });
+    let own = transform(&p, &x)?;
+    ml_decompose_print::table(&mut b, "again", &own);
+    let new = transform(&p, &more)?;
+    ml_decompose_print::table(&mut b, "projected", &new);
+    Ok(())
+}
+
+/// The linear kernel gives the scores of `ml_decompose`, up to the sign of each component.
+fn against_pca(r: &mut Report, b: &mut Buffer) -> Result<(), Error>
+    uses io, alloc
+{
+    let mut g = seeded(12);
+    let x = sample(0, 60, 5, &mut g)?;
+    let o = ml_decompose::defaults();
+    let p = ml_decompose::fit(&x, &o)?;
+    let k = fit(&x, Kernel::Linear, 0)?;
+    r.expect("the linear kernel has as many components as columns", k.rank == 5);
+    let mut most = 0.0;
+    for i in 0..k.scores.data.len() {
+        if i < p.scores.data.len() {
+            let d = f64_abs(f64_abs(k.scores.data[i]) - f64_abs(p.scores.data[i]));
+            if d > most {
+                most = d;
+            }
+        }
+    }
+    let size = if p.values.len() > 0 { p.values[0] } else { NAN };
+    let error = most / size / 1.1102230246251565e-16;
+    measure(&mut b, "linear-kernel-against-principal-components", error, 1000.0);
+    r.expect("the linear kernel gives the principal components", error <= 1000.0);
+    Ok(())
+}
+
+// Inputs that are refused, and the choice of components
+
+fn failure(x: Result<KernelPca, Error>) -> u8 {
+    match x {
+        Ok(_) => 0,
+        Err(e) => ml_error::status(e),
+    }
+}
+
+fn edges(r: &mut Report) -> Result<(), Error>
+    uses io, alloc
+{
+    let mut g = seeded(5);
+    let x = normals(6, 2, &mut g)?;
+    let one = zeros(1, 2)?;
+    r.expect("one row is refused", failure(fit(&one, Kernel::Linear, 0)) == 6);
+    r.expect("gamma 0 is refused", failure(fit(&x, Kernel::Gaussian(0.0), 0)) == 6);
+    r.expect("a NaN for gamma is refused", failure(fit(&x, Kernel::Gaussian(NAN), 0)) == 6);
+    let flat = Power { gamma: 1.0, shift: 0.0, degree: 0 };
+    r.expect("degree 0 is refused", failure(fit(&x, Kernel::Polynomial(flat), 0)) == 6);
+    let steep = Power { gamma: 1e200, shift: 0.0, degree: 9 };
+    r.expect("an overflow is refused", failure(fit(&x, Kernel::Polynomial(steep), 0)) == 6);
+    let mut bad = copied(&x)?;
+    bad.data = filled(12, INFINITY)?;
+    r.expect("an infinity is refused", failure(fit(&bad, Kernel::Linear, 0)) == 6);
+    let same = zeros(4, 2)?;
+    let s = fit(&same, Kernel::Gaussian(1.0), 0)?;
+    r.expect("equal rows have no components", s.rank == 0 && s.values.len() == 0);
+    let two = fit(&x, Kernel::Gaussian(1.0), 2)?;
+    r.expect("two of five components", two.rank == 5 && two.scores.cols == 2);
+    let wide = zeros(2, 3)?;
+    r.expect("new rows need the same columns", refused(transform(&two, &wide)));
+    Ok(())
+}
+
+fn refused(x: Result<Matrix, Error>) -> bool {
+    match x {
+        Ok(_) => false,
+        Err(_) => true,
+    }
+}

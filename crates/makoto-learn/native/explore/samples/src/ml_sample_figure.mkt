@@ -1,0 +1,284 @@
+use ml_buffer::Buffer;
+use ml_font_face::Face;
+use ml_geometry::{Point, compose, level, point, quarter, rect, scaled, shifted};
+use ml_label::{Anchor, Baseline, Label, plain};
+use ml_markup::markup;
+use ml_paint::{Cap, Rgba, Style, dashed, faded, fill, grey, hex, line, outlined, pen, stroke};
+use ml_path::Path;
+use ml_random::{Rng, next, seeded};
+use ml_sample_forms::paper;
+use ml_shapes::{Marker, arrow, marker};
+use ml_vec::push;
+
+const LEFT: f64 = 38.0;
+const BOTTOM: f64 = 34.0;
+/// Points for one unit of each axis.
+const ACROSS: f64 = 20.5;
+const UP: f64 = 50.0;
+
+/// The place of the data `(x, y)`.
+fn place(x: f64, y: f64) -> Point {
+    point(LEFT + ACROSS * x, BOTTOM + UP * y)
+}
+
+/// The curves of the two series at `x`.
+fn uptake(x: f64) -> f64 {
+    2.6 * x / (x + 1.8)
+}
+
+fn decay(x: f64) -> f64 {
+    2.4 / (1.0 + x * x / 16.0)
+}
+
+pub fn figure() -> Result<Scene, Error> {
+    let mut s = paper(252.0, 198.0);
+    s.describe("Uptake and decay", "Two measured series with fits, bands and error bars.");
+    let ink = grey(0.1);
+    let blue = hex(0x0072B2);
+    let red = hex(0xD55E00);
+    let dot = marker(Marker::Circle, 4.5);
+    let round = s.symbol(&dot);
+    let sharp = marker(Marker::Up, 4.5);
+    let triangle = s.symbol(&sharp);
+    curve(&mut s, true, blue);
+    curve(&mut s, false, red);
+    series(&mut s, round, true, blue)?;
+    series(&mut s, triangle, false, red)?;
+    axes(&mut s, ink)?;
+    // The legend stands where neither series passes.
+    let names = [Marker::Circle, Marker::Up];
+    for i in 0..2usize {
+        let y = 112.0 - 11.0 * i as% f64;
+        let paint = if i == 0 { blue } else { red };
+        let mut p = Path::new();
+        p.move_to(172.0, y);
+        p.line_to(188.0, y);
+        s.draw(&p, trend(i == 0, paint));
+        let shape = marker(names[i], 4.5);
+        let mut m = Path::new();
+        m.add(&shape, shifted(180.0, y));
+        s.draw(&m, outlined(paint, pen(grey(1.0), 0.4)));
+        let l = if i == 0 {
+            plain(Face::Helvetica, 7.0, "Uptake", true)?
+        } else {
+            plain(Face::Helvetica, 7.0, "Decay", true)?
+        };
+        s.label(&l, point(192.0, y), Anchor::Left, Baseline::Middle, level(), ink);
+    }
+    let note = markup(Face::Helvetica, 7.0, "\\it{K}_m = 1.8 h")?;
+    s.label(&note, point(96.0, 57.0), Anchor::Left, Baseline::Middle, level(), ink);
+    let mut a = Path::new();
+    let tip = place(1.8, 1.3);
+    arrow(&mut a, point(94.0, 61.0), point(tip.x + 2.5, tip.y - 3.5), 5.0, 3.5);
+    s.draw(&a, outlined(ink, pen(ink, 0.5)));
+    let panel = plain(Face::HelveticaBold, 10.0, "a", true)?;
+    s.label(&panel, point(4.0, 194.0), Anchor::Left, Baseline::Top, level(), grey(0.0));
+    Ok(s)
+}
+
+/// The style of a fit: a solid line for the first series and a dashed one for the second.
+fn trend(first: bool, color: Rgba) -> Style {
+    let mut t = pen(color, 1.0);
+    if !first {
+        let gaps = [4.0, 2.0];
+        t.dash = dashed(&gaps, 0.0);
+    }
+    line(t)
+}
+
+/// A band and the fit over it.
+fn curve(s: &mut Scene, first: bool, color: Rgba)
+    uses alloc
+{
+    let mut band = Path::new();
+    let mut fit = Path::new();
+    for i in 0..101usize {
+        let x = 0.1 * i as% f64;
+        let y = if first { uptake(x) } else { decay(x) };
+        let up = place(x, y + 0.05 + 0.012 * x);
+        let on = place(x, y);
+        if i == 0 {
+            band.move_to(up.x, up.y);
+            fit.move_to(on.x, on.y);
+        } else {
+            band.line_to(up.x, up.y);
+            fit.line_to(on.x, on.y);
+        }
+    }
+    for i in 0..101usize {
+        let x = 10.0 - 0.1 * i as% f64;
+        let y = if first { uptake(x) } else { decay(x) };
+        let down = place(x, y - 0.05 - 0.012 * x);
+        band.line_to(down.x, down.y);
+    }
+    band.close();
+    s.draw(&band, fill(faded(color, 0.2)));
+    s.draw(&fit, trend(first, color));
+}
+
+/// Eleven values about a curve with their error bars.
+fn series(s: &mut Scene, symbol: usize, first: bool, color: Rgba) -> Result<(), Error>
+    uses alloc
+{
+    let mut g: Rng = seeded(if first { 21 } else { 22 });
+    let mut at: Vec<Point> = vec_new();
+    let mut bars = Path::new();
+    for i in 0..11usize {
+        let x = i as% f64;
+        let r = next(&mut g);
+        let y = if first { uptake(x) } else { decay(x) };
+        let noise = 0.12 * ((r >> 32) as% f64 / 2147483648.0 - 1.0);
+        let p = place(x, y + noise);
+        let half = 4.0 + (r % 1024) as% f64 / 512.0;
+        push(&mut at, p)?;
+        bars.move_to(p.x, p.y - half);
+        bars.line_to(p.x, p.y + half);
+        bars.move_to(p.x - 1.5, p.y - half);
+        bars.line_to(p.x + 1.5, p.y - half);
+        bars.move_to(p.x - 1.5, p.y + half);
+        bars.line_to(p.x + 1.5, p.y + half);
+    }
+    s.draw(&bars, stroke(color, 0.6));
+    s.marks(symbol, &at, outlined(color, pen(grey(1.0), 0.4)));
+    Ok(())
+}
+
+/// Two axes with ticks, numbers and names.
+fn axes(s: &mut Scene, ink: Rgba) -> Result<(), Error>
+    uses alloc
+{
+    let x0 = LEFT - 4.0;
+    let y0 = BOTTOM - 4.0;
+    let mut p = Path::new();
+    p.move_to(place(0.0, 0.0).x, y0);
+    p.line_to(place(10.0, 0.0).x, y0);
+    p.move_to(x0, place(0.0, 0.0).y);
+    p.line_to(x0, place(0.0, 3.0).y);
+    for i in 0..11usize {
+        let x = place(i as% f64, 0.0).x;
+        p.move_to(x, y0);
+        p.line_to(x, if i % 2 == 0 { y0 - 3.0 } else { y0 - 1.75 });
+    }
+    for i in 0..13usize {
+        let y = place(0.0, 0.25 * i as% f64).y;
+        p.move_to(x0, y);
+        p.line_to(if i % 2 == 0 { x0 - 3.0 } else { x0 - 1.75 }, y);
+    }
+    let mut t = pen(ink, 0.5);
+    t.cap = Cap::Square;
+    s.draw(&p, line(t));
+    for i in 0..6usize {
+        let l = number(2 * i as i64, 0)?;
+        let at = point(place(2.0 * i as% f64, 0.0).x, y0 - 5.0);
+        s.label(&l, at, Anchor::Center, Baseline::Top, level(), ink);
+    }
+    for i in 0..7usize {
+        let l = number(5 * i as i64, 1)?;
+        let at = point(x0 - 5.0, place(0.0, 0.5 * i as% f64).y);
+        s.label(&l, at, Anchor::Right, Baseline::Middle, level(), ink);
+    }
+    let across = plain(Face::Helvetica, 8.0, "Time after dose (h)", true)?;
+    let middle = place(5.0, 0.0).x;
+    s.label(&across, point(middle, 5.0), Anchor::Center, Baseline::Base, level(), ink);
+    let up = markup(Face::Helvetica, 8.0, "Concentration (10^-6 mol L^-1)")?;
+    let half = place(0.0, 1.5).y;
+    s.label(&up, point(12.0, half), Anchor::Center, Baseline::Base, quarter(1), ink);
+    Ok(())
+}
+
+/// `n / 10^places` as a tick label.
+fn number(n: i64, places: usize) -> Result<Label, Error>
+    uses alloc
+{
+    let mut b = Buffer::new();
+    b.fixed(n, if places == 1 { 1 } else { 0 });
+    let text = b.finish()?;
+    plain(Face::Helvetica, 7.0, &text, true)
+}
+
+pub fn dots() -> Result<Scene, Error> {
+    let mut s = paper(252.0, 252.0);
+    let one = marker(Marker::Circle, 2.4);
+    let two = marker(Marker::Diamond, 2.4);
+    let round = s.symbol(&one);
+    let diamond = s.symbol(&two);
+    let a = cloud(5000, 31, 100.0, 140.0)?;
+    let b = cloud(5000, 32, 150.0, 110.0)?;
+    let rim = pen(grey(1.0), 0.2);
+    s.marks(round, &a, outlined(hex(0x0072B2), rim));
+    s.marks(diamond, &b, outlined(hex(0xE69F00), rim));
+    Ok(s)
+}
+
+/// Points about `(x, y)`, each the mean of four draws.
+fn cloud(n: usize, seed: u64, x: f64, y: f64) -> Result<Vec<Point>, Error>
+    uses alloc
+{
+    let mut g: Rng = seeded(seed);
+    let mut out: Vec<Point> = vec_new();
+    for i in 0..n {
+        let mut u: f64 = 0.0;
+        let mut v: f64 = 0.0;
+        for j in 0..4usize {
+            let r = next(&mut g);
+            u += (r >> 44) as% f64 / 1048576.0;
+            v += ((r >> 20) % 1048576) as% f64 / 1048576.0;
+        }
+        push(&mut out, point(x + 45.0 * (u - 2.0), y + 45.0 * (v - 2.0)))?;
+    }
+    Ok(out)
+}
+
+pub fn edges() -> Result<Scene, Error> {
+    let mut s = Scene::new(123.456, 78.9);
+    s.describe("Edges (of) the \\ page: é, 日本", "A second\nline, and an unpaired ( here");
+    // Coordinates far outside the page.
+    let mut far = Path::new();
+    far.move_to(-1e6, 39.0);
+    far.line_to(1e6, 41.0);
+    s.draw(&far, stroke(hex(0x009E73), 2.0));
+    // Groups as deep as a scene allows, each a step to the right.
+    for i in 0..ml_scene::DEEPEST {
+        s.begin(shifted(1.0, 0.5), 1.0);
+    }
+    let mut box_ = Path::new();
+    box_.rect(rect(0.0, 0.0, 10.0, 10.0));
+    s.draw(&box_, fill(hex(0x56B4E9)));
+    for i in 0..ml_scene::DEEPEST {
+        s.end();
+    }
+    // Marks without a size, and one of an ordinary size.
+    let k = s.symbol(&box_);
+    let at = [point(60.0, 20.0), point(80.0, 20.0)];
+    let sizes: [f64; 2] = [0.0, 1.0];
+    let none: [Rgba; 0] = [];
+    s.varied(k, &at, &sizes, &none, fill(hex(0xE69F00)));
+    // A line without a length is a dot where its cap is round, and nothing otherwise.
+    let mut t = pen(grey(0.0), 6.0);
+    let mut dot = Path::new();
+    dot.move_to(50.0, 12.0);
+    dot.line_to(50.0, 12.0);
+    t.cap = Cap::Round;
+    s.draw(&dot, line(t));
+    let mut bare = Path::new();
+    bare.move_to(60.0, 12.0);
+    bare.line_to(60.0, 12.0);
+    t.cap = Cap::Butt;
+    s.draw(&bare, line(t));
+    // A lone move draws nothing.
+    let mut lone = Path::new();
+    lone.move_to(10.0, 10.0);
+    s.draw(&lone, stroke(grey(0.0), 3.0));
+    // Nothing is left of a group that is flattened to a line.
+    s.begin(compose(scaled(1.0, 0.0), shifted(20.0, 60.0)), 1.0);
+    s.draw(&box_, outlined(hex(0xD55E00), pen(hex(0xD55E00), 4.0)));
+    s.end();
+    let l = plain(Face::Courier, 7.0, "f(x) = \\(y) ((", true)?;
+    s.label(&l, point(6.0, 66.0), Anchor::Left, Baseline::Base, level(), grey(0.0));
+    // Small type in a group that magnifies it.
+    s.begin(compose(scaled(100.0, 100.0), shifted(80.0, 62.0)), 1.0);
+    let tiny = plain(Face::Helvetica, 0.09, "Magnified", true)?;
+    s.label(&tiny, point(0.0, 0.0), Anchor::Left, Baseline::Base, level(), grey(0.0));
+    s.end();
+    Ok(s)
+}

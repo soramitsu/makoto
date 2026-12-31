@@ -1,0 +1,493 @@
+use learn_case_draw::below;
+use learn_case_part::{TIME, mine};
+use learn_case_show::{bytes, failure, number, title};
+use learn_failure::put;
+use learn_feature_graph::Graph;
+use learn_fold_node::Node;
+use learn_sequence_case_draw::{
+    Shape,
+    decoder,
+    disturb,
+    forest,
+    graph,
+    graph_encoder,
+    misfit,
+    single,
+    size,
+    spoil,
+    spoil_forest,
+    tree_encoder,
+};
+use learn_sequence_case_show::{digest, graph_network, long, mark, nested, taken, tree_network};
+use learn_sequence_count::{CONSTANT, EDGES, HORIZON, Length, NODES, feature};
+use learn_sequence_decoder::Decoder;
+use learn_sequence_rows::{Row, Rows};
+use learn_sequence_stream::{GraphModel, TreeModel};
+use learn_sequence_stream_fit::{fit_graph, fit_tree};
+
+fn count(state: &mut u64, fields: usize) -> Length {
+    let kind = below(&mut state, 6);
+    let field = below(&mut state, if fields == 0 { 1 } else { fields as u64 });
+    let scale = size(&mut state, 4);
+    let sign = below(&mut state, 3);
+    let drawn = below(&mut state, 6);
+    let shift: i64 = drawn as% i64;
+    let bias: i64 = match sign {
+        0 => 0,
+        1 => shift,
+        _ => 0 -% shift,
+    };
+    match kind {
+        0 => Length { source: HORIZON, scale: scale, bias: bias },
+        1 => Length { source: HORIZON, scale: scale, bias: bias },
+        2 => Length { source: NODES, scale: scale, bias: bias },
+        3 => Length { source: EDGES, scale: scale, bias: bias },
+        4 => Length { source: feature(field as% usize), scale: scale, bias: bias },
+        _ => Length { source: CONSTANT, scale: 0, bias: shift *% 3 },
+    }
+}
+
+fn spoil_count(rule: Length, kind: u64) -> Length {
+    let mut c: Length = rule;
+    match kind {
+        0 => {
+            c.scale = 5;
+        }
+        1 => {
+            c.scale = 0;
+        }
+        2 => {
+            c.bias = -9223372036854775808;
+        }
+        3 => {
+            c.source = feature(9);
+        }
+        4 => {
+            c.source = CONSTANT;
+        }
+        _ => {}
+    }
+    c
+}
+
+fn show_count(c: Length)
+    uses io
+{
+    print_str(" count");
+    number(c.source.kind as i64);
+    number(c.source.field as% i64);
+    number(c.scale as% i64);
+    number(c.bias);
+}
+
+/// The largest ones only for one channel, whose rows always settle.
+fn horizon(state: &mut u64, channels: usize) -> Option<usize> {
+    let kind = below(&mut state, 10);
+    let few = below(&mut state, 20);
+    let many = below(&mut state, 9000);
+    let small: usize = few as% usize;
+    let more: usize = many as% usize;
+    if kind == 0 {
+        return None;
+    }
+    if kind < 7 {
+        return Some(small);
+    }
+    if kind == 7 {
+        return Some(small +% 250);
+    }
+    if kind == 8 {
+        return Some(more +% 60000);
+    }
+    if channels == 1 {
+        return Some(18446744073709551615usize -% small);
+    }
+    Some(more % 300)
+}
+
+/// One step of a walk: the next row, a near one, a far one, or one near the end.
+fn step(all: &mut Rows, net: &Decoder, kind: u64, near: usize, far: usize) -> Option<Row> {
+    if kind < 3 {
+        return all.next(&net);
+    }
+    if kind == 3 {
+        return all.nth(&net, near);
+    }
+    if kind == 4 {
+        return all.nth(&net, far);
+    }
+    let left: usize = all.remaining;
+    all.nth(&net, left -% (if left < near { left } else { near }))
+}
+
+fn walk(state: &mut u64, stream: Option<Rows>, net: &Decoder)
+    uses io, alloc
+{
+    let mut kinds: [u64; 6] = [0; 6];
+    let mut nears: [u64; 6] = [0; 6];
+    let mut fars: [u64; 6] = [0; 6];
+    for s in 0..6usize {
+        let kind = below(&mut state, 6);
+        let near = below(&mut state, 12);
+        let far = below(&mut state, 1500);
+        kinds[s] = kind;
+        nears[s] = near;
+        fars[s] = far;
+    }
+    let end = below(&mut state, 2);
+    match stream {
+        Some(x) => {
+            let mut all: Rows = x;
+            print_str(" ");
+            print_uint(all.remaining as u64);
+            for s in 0..6usize {
+                let row = step(&mut all, &net, kinds[s], nears[s] as% usize, fars[s] as% usize);
+                taken(row);
+                print_str(" ");
+                print_uint(all.remaining as u64);
+            }
+            if end == 0 {
+                let row = all.last(&net);
+                taken(row);
+            } else {
+                let rest = all.try_collect_flat(&net);
+                digest(&rest);
+            }
+        }
+        None => print_str(" none"),
+    }
+}
+
+fn graph_streamed(state: &mut u64, i: u64, on: bool) -> Result<(), Failure>
+    uses io, alloc
+{
+    let node_width = size(&mut state, 3);
+    let e = below(&mut state, 3);
+    let edge_width: usize = e as% usize;
+    let width = size(&mut state, 4);
+    let channels = size(&mut state, 3);
+    let depth = size(&mut state, 3);
+    let network = graph_encoder(&mut state, node_width, edge_width, width, depth)?;
+    let mut net = decoder(&mut state, width, channels)?;
+    let broken = below(&mut state, 60);
+    spoil(&mut net, broken)?;
+    let drawn = count(&mut state, node_width);
+    let bad = below(&mut state, 60);
+    let rule = spoil_count(drawn, bad);
+    let g = learn_case_draw::graph(&mut state, 12, node_width, edge_width, true)?;
+    let h = horizon(&mut state, channels);
+    let model = GraphModel { network: network, decoder: net, count: rule };
+    if on {
+        title("graph-stream", i);
+        mark(model.valid(), " valid", " invalid");
+        let flat = model.predict_flat(&g, h)?;
+        digest(&flat);
+        let rows = model.predict(&g, h)?;
+        nested(&rows);
+        let stream = model.stream(&g, h)?;
+        walk(&mut state, stream, &model.decoder);
+        println();
+        return Ok(());
+    }
+    drop_walk(&mut state);
+    Ok(())
+}
+
+/// The draws of a walk that another part takes.
+fn drop_walk(state: &mut u64) {
+    for s in 0..6usize {
+        below(&mut state, 6);
+        below(&mut state, 12);
+        below(&mut state, 1500);
+    }
+    below(&mut state, 2);
+}
+
+fn tree_streamed(state: &mut u64, i: u64, on: bool) -> Result<(), Failure>
+    uses io, alloc
+{
+    let fields = size(&mut state, 3);
+    let links = size(&mut state, 2);
+    let width = size(&mut state, 4);
+    let channels = size(&mut state, 3);
+    let network = tree_encoder(&mut state, fields, links, width)?;
+    let mut net = decoder(&mut state, width, channels)?;
+    let broken = below(&mut state, 60);
+    spoil(&mut net, broken)?;
+    let drawn = count(&mut state, fields);
+    let bad = below(&mut state, 60);
+    let rule = spoil_count(drawn, bad);
+    let sign = below(&mut state, 4);
+    let trees = size(&mut state, 3);
+    let mut f = forest(&mut state, trees, 6, fields, links, sign == 0)?;
+    let kind = below(&mut state, 40);
+    spoil_forest(&mut f.nodes, &mut f.roots, kind)?;
+    let h = horizon(&mut state, channels);
+    let mut list: Vec<usize> = vec_new();
+    for t in 0..trees {
+        let x = below(&mut state, 700);
+        put(&mut list, x as% usize)?;
+    }
+    let form = below(&mut state, 8);
+    if form == 1 && list.len() > 0 {
+        ml_vec::pop(&mut list);
+    }
+    let horizons: Option<Vec<usize>> = if form == 0 { None } else { Some(list) };
+    let model = TreeModel { network: network, decoder: net, count: rule };
+    if !on {
+        drop_walk(&mut state);
+        return Ok(());
+    }
+    title("tree-stream", i);
+    mark(model.valid(), " valid", " invalid");
+    match model.predict_forest_flat(&f.nodes, &f.roots, &horizons)? {
+        Some(all) => {
+            for t in 0..all.len() {
+                long(&all[t]);
+            }
+        }
+        None => print_str(" none"),
+    }
+    let flat = model.predict_flat(&f.nodes, h)?;
+    digest(&flat);
+    let rows = model.predict(&f.nodes, h)?;
+    nested(&rows);
+    let stream = model.stream(&f.nodes, h)?;
+    walk(&mut state, stream, &model.decoder);
+    println();
+    Ok(())
+}
+
+fn horizons(state: &mut u64, n: usize) -> Result<Vec<usize>, Failure>
+    uses alloc
+{
+    let long = below(&mut state, 12);
+    let mut out: Vec<usize> = vec_new();
+    for k in 0..n {
+        let x = below(&mut state, 20);
+        put(&mut out, (if long == 0 { x *% 40 } else { x }) as% usize)?;
+    }
+    Ok(out)
+}
+
+/// Whether the learner gets the horizons, and sometimes one too few.
+fn offered(state: &mut u64, hs: Vec<usize>) -> Option<Vec<usize>> {
+    let kind = below(&mut state, 24);
+    let mut own = hs;
+    if kind < 6 {
+        return None;
+    }
+    if kind == 6 && own.len() > 0 {
+        ml_vec::pop(&mut own);
+    }
+    Some(own)
+}
+
+fn graph_fitted(state: &mut u64, i: u64, on: bool) -> Result<(), Failure>
+    uses io, alloc
+{
+    let node_width = size(&mut state, 3);
+    let e = below(&mut state, 3);
+    let edge_width: usize = e as% usize;
+    let width = size(&mut state, 3);
+    let channels = size(&mut state, 3);
+    let hops = size(&mut state, 2);
+    let depth = size(&mut state, if hops == 1 { 1 } else { 2 });
+    let network = graph_encoder(&mut state, node_width, edge_width, width, depth)?;
+    let net = decoder(&mut state, width, channels)?;
+    let rule = count(&mut state, node_width);
+    let teacher = GraphModel { network: network, decoder: net, count: rule };
+    let n = size(&mut state, 8);
+    let hs = horizons(&mut state, n)?;
+    let mut graphs: Vec<Graph> = vec_new();
+    let mut labels: Vec<Vec<Vec<u8>>> = vec_new();
+    for k in 0..hs.len() {
+        if k < hs.len() {
+            let g = graph(&mut state, 5, node_width, edge_width)?;
+            match teacher.predict(&g, Some(hs[k]))? {
+                Some(ys) => {
+                    put(&mut labels, ys)?;
+                }
+                None => {}
+            }
+            put(&mut graphs, g)?;
+        }
+    }
+    let kind = below(&mut state, 10);
+    disturb(&mut state, &mut labels, kind)?;
+    let mut s: Shape = Shape {
+        node_width: node_width,
+        edge_width: edge_width,
+        hops: hops,
+        width: width,
+        channels: channels,
+    };
+    misfit(&mut state, &mut s, &mut labels, 256)?;
+    let given = offered(&mut state, hs);
+    let fresh = learn_case_draw::graph(&mut state, 8, node_width, edge_width, false)?;
+    if !on {
+        return Ok(());
+    }
+    title("stream-graph", i);
+    match fit_graph(
+        &graphs,
+        &labels,
+        s.node_width,
+        s.edge_width,
+        s.hops,
+        s.width,
+        s.channels,
+        &given,
+    ) {
+        Ok(models) => {
+            for k in 0..models.len() {
+                if k < models.len() {
+                    graph_network(&models[k].network);
+                    learn_sequence_case_show::decoder(&models[k].decoder);
+                    show_count(models[k].count);
+                    let out = models[k].predict_flat(&fresh, Some(300))?;
+                    digest(&out);
+                }
+            }
+        }
+        Err(e) => failure(&e),
+    }
+    println();
+    Ok(())
+}
+
+/// What the teacher gives for every tree. A negative sum has no length.
+fn taught(teacher: &TreeModel, nodes: &[Node], roots: &[usize], hs: &[usize]) -> Result<
+    Vec<Vec<Vec<u8>>>,
+    Failure,
+>
+    uses alloc
+{
+    let mut labels: Vec<Vec<Vec<u8>>> = vec_new();
+    for t in 0..roots.len() {
+        if t < hs.len() {
+            let one = single(&nodes, &roots, t)?;
+            match teacher.predict(&one, Some(hs[t]))? {
+                Some(ys) => {
+                    put(&mut labels, ys)?;
+                }
+                None => {
+                    let none: Vec<Vec<u8>> = vec_new();
+                    put(&mut labels, none)?;
+                }
+            }
+        }
+    }
+    Ok(labels)
+}
+
+fn tree_fitted(state: &mut u64, i: u64, on: bool) -> Result<(), Failure>
+    uses io, alloc
+{
+    let fields = size(&mut state, 3);
+    let links = size(&mut state, 2);
+    let width = size(&mut state, 3);
+    let channels = size(&mut state, 3);
+    let network = tree_encoder(&mut state, fields, links, width)?;
+    let net = decoder(&mut state, width, channels)?;
+    let mut rule = count(&mut state, fields);
+    if rule.source.same(EDGES) {
+        rule.source = NODES;
+    }
+    let teacher = TreeModel { network: network, decoder: net, count: rule };
+    let sign = below(&mut state, 5);
+    let trees = size(&mut state, 8);
+    let hs = horizons(&mut state, trees)?;
+    let mut f = forest(&mut state, trees, 5, fields, links, sign == 0)?;
+    let mut labels = taught(&teacher, &f.nodes, &f.roots, &hs)?;
+    let kind = below(&mut state, 10);
+    disturb(&mut state, &mut labels, kind)?;
+    let mut s: Shape = Shape {
+        node_width: 1,
+        edge_width: 1,
+        hops: 1,
+        width: width,
+        channels: channels,
+    };
+    misfit(&mut state, &mut s, &mut labels, 256)?;
+    let given = offered(&mut state, hs);
+    let broken = below(&mut state, 40);
+    spoil_forest(&mut f.nodes, &mut f.roots, broken)?;
+    let fresh = forest(&mut state, 1, 6, fields, links, false)?;
+    if !on {
+        return Ok(());
+    }
+    title("stream-tree", i);
+    match fit_tree(&f.nodes, &f.roots, &labels, s.width, s.channels, &given) {
+        Ok(models) => {
+            for k in 0..models.len() {
+                if k < models.len() {
+                    tree_network(&models[k].network);
+                    learn_sequence_case_show::decoder(&models[k].decoder);
+                    show_count(models[k].count);
+                    let out = models[k].predict_flat(&fresh.nodes, Some(300))?;
+                    digest(&out);
+                }
+            }
+        }
+        Err(e) => failure(&e),
+    }
+    println();
+    Ok(())
+}
+
+/// Long rollouts, and fits of long sequences.
+fn time() -> Result<(), Failure>
+    uses io, alloc
+{
+    let mut state: u64 = 12;
+    let mut hs: Vec<usize> = vec_new();
+    for t in 0..8usize {
+        put(&mut hs, t * 90)?;
+    }
+    let long: Option<Vec<usize>> = Some(learn_failure::cloned(&hs)?);
+    for i in 0..300u64 {
+        let network = tree_encoder(&mut state, 3, 2, 3)?;
+        let net = decoder(&mut state, 3, 3)?;
+        let rule: Length = Length { source: HORIZON, scale: 1, bias: 0 };
+        let teacher = TreeModel { network: network, decoder: net, count: rule };
+        let f = forest(&mut state, 8, 6, 3, 2, false)?;
+        let labels = taught(&teacher, &f.nodes, &f.roots, &hs)?;
+        title("time", i);
+        let models = fit_tree(&f.nodes, &f.roots, &labels, 3, 3, &long)?;
+        for k in 0..models.len() {
+            if k < models.len() {
+                tree_network(&models[k].network);
+                learn_sequence_case_show::decoder(&models[k].decoder);
+                let one = single(&f.nodes, &f.roots, 0)?;
+                let out = models[k].predict_flat(&one, Some(60000))?;
+                digest(&out);
+            }
+        }
+        println();
+    }
+    Ok(())
+}
+
+pub fn run(part: u64) -> Result<(), Failure> {
+    if part > TIME {
+        return Ok(());
+    }
+    if part == TIME {
+        return time();
+    }
+    let mut state: u64 = 20261226;
+    for i in 0..400u64 {
+        graph_streamed(&mut state, i, mine(part, i))?;
+    }
+    for i in 0..400u64 {
+        tree_streamed(&mut state, i, mine(part, i))?;
+    }
+    for i in 0..240u64 {
+        graph_fitted(&mut state, i, mine(part, i))?;
+    }
+    for i in 0..240u64 {
+        tree_fitted(&mut state, i, mine(part, i))?;
+    }
+    Ok(())
+}

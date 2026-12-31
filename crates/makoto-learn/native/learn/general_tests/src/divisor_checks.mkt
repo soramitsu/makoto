@@ -1,0 +1,252 @@
+use cases_draw::contains;
+use learn_body::{lookup_body, preview_body};
+use learn_divisor::{fit_scale, fit_stride};
+use learn_failure::put;
+use ml_text::equal;
+
+pub fn run(r: &mut Report, all: bool) -> Result<(), Failure> {
+    if !all {
+        return Ok(());
+    }
+    check_scale(&mut r)?;
+    check_scale_enumeration(&mut r)?;
+    check_stride(&mut r)?;
+    check_stride_enumeration(&mut r)?;
+    check_bodies(&mut r)?;
+    Ok(())
+}
+
+fn scale(r: &mut Report, name: &[u8], samples: &[(u16, u8)], tolerance: u8, want: Option<u16>)
+    uses io, alloc
+{
+    r.expect(&name, fitted_scale(&samples, tolerance) == want);
+}
+
+/// The divisor, or `None` for a refusal.
+fn fitted_scale(samples: &[(u16, u8)], tolerance: u8) -> Option<u16>
+    uses alloc
+{
+    match fit_scale(&samples, tolerance) {
+        Ok(d) => Some(d),
+        Err(_) => None,
+    }
+}
+
+fn check_scale(r: &mut Report) -> Result<(), Failure>
+    uses io, alloc
+{
+    let none: [(u16, u8); 0] = [];
+    scale(&mut r, "scale: no samples", &none, 255, None);
+    let one: [(u16, u8); 1] = [(0, 1)];
+    scale(&mut r, "scale: zero maps to zero", &one, 0, None);
+    let one: [(u16, u8); 1] = [(65535, 0)];
+    scale(&mut r, "scale: no divisor above the key", &one, 0, None);
+    let two: [(u16, u8); 2] = [(256, 1), (256, 0)];
+    scale(&mut r, "scale: contradiction", &two, 0, None);
+    let mut all: Vec<(u16, u8)> = vec_new();
+    for x in 0..65536u32 {
+        put(&mut all, (x as u16, ((x + 128) / 257) as u8))?;
+    }
+    scale(&mut r, "scale: every channel value", &all, 1, Some(256));
+    scale(&mut r, "scale: every channel value exactly", &all, 0, None);
+    // 327 matches exactly. A shift by eight misses by 55.
+    let one: [(u16, u8); 1] = [(65535, 200)];
+    scale(&mut r, "scale: shift inside the budget", &one, 55, Some(256));
+    scale(&mut r, "scale: shift outside the budget", &one, 54, Some(327));
+    scale(&mut r, "scale: exact", &one, 0, Some(327));
+    let two: [(u16, u8); 2] = [(65534, 0), (65535, 1)];
+    scale(&mut r, "scale: greatest divisor", &two, 0, Some(65535));
+    let one: [(u16, u8); 1] = [(0, 0)];
+    scale(&mut r, "scale: least divisor", &one, 255, Some(256));
+    // Predictions 8 and 16 tie, then a second observation favors 8.
+    let two: [(u16, u8); 2] = [(4096, 8), (4096, 16)];
+    scale(&mut r, "scale: tie between shifts", &two, 8, Some(256));
+    let three: [(u16, u8); 3] = [(4096, 8), (4096, 16), (4096, 8)];
+    scale(&mut r, "scale: total error between shifts", &three, 8, Some(512));
+    // No shift qualifies. The equally good predictions 200..=204 start at d=320.
+    let two: [(u16, u8); 2] = [(65535, 200), (65535, 204)];
+    scale(&mut r, "scale: tie between divisors", &two, 5, Some(320));
+    let three: [(u16, u8); 3] = [(65535, 204), (65535, 200), (65535, 200)];
+    scale(&mut r, "scale: total error between divisors", &three, 5, Some(327));
+    Ok(())
+}
+
+fn power_of_two(d: u32) -> bool {
+    d == 256
+        || d == 512
+        || d == 1024
+        || d == 2048
+        || d == 4096
+        || d == 8192
+        || d == 16384
+        || d == 32768
+}
+
+/// Total error of one divisor, or `None` when a sample misses by more than the tolerance.
+fn total(samples: &[(u16, u8)], d: u32, tolerance: u8) -> Option<u64>
+    requires d > 0
+{
+    let mut sum: u64 = 0;
+    for i in 0..samples.len() {
+        let guess: u32 = (samples[i].0 as u32) / d;
+        let y: u32 = samples[i].1 as u32;
+        let error: u32 = if guess > y { guess - y } else { y - guess };
+        if error > (tolerance as u32) {
+            return None;
+        }
+        sum = sum +% (error as u64);
+    }
+    Some(sum)
+}
+
+// Independent enumeration on small sample sets checks both the feasible
+// interval and every change of error, including ties at the bounds.
+fn brute_scale(samples: &[(u16, u8)], tolerance: u8) -> Option<u16> {
+    let mut best: Option<u16> = None;
+    let mut least: u64 = 0;
+    let mut shift = false;
+    for d in 256..65536u32 {
+        match total(&samples, d, tolerance) {
+            Some(sum) => {
+                let power = power_of_two(d);
+                let better = match best {
+                    Some(_) => (power && !shift) || (power == shift && sum < least),
+                    None => true,
+                };
+                if better {
+                    best = Some(d as u16);
+                    least = sum;
+                    shift = power;
+                }
+            }
+            None => {}
+        }
+    }
+    best
+}
+
+fn reversed(samples: &[(u16, u8)]) -> Result<Vec<(u16, u8)>, Failure>
+    uses alloc
+{
+    let mut out: Vec<(u16, u8)> = vec_new();
+    for k in 0..samples.len() {
+        put(&mut out, samples[samples.len() - 1 - k])?;
+    }
+    Ok(out)
+}
+
+fn check_scale_enumeration(r: &mut Report) -> Result<(), Failure>
+    uses io, alloc
+{
+    let mut state: u32 = 371;
+    let scales: [u32; 10] = [256, 257, 314, 511, 900, 3011, 5500, 22222, 32769, 65535];
+    let tolerances: [u8; 4] = [0, 1, 7, 255];
+    for i in 0..10usize {
+        let d: u32 = if scales[i] >= 256 { scales[i] } else { 256 };
+        let mut samples: Vec<(u16, u8)> = vec_new();
+        put(&mut samples, (65535, ((65535 / d) % 256) as u8))?;
+        for k in 0..12u32 {
+            state = state *% 1664525 +% 1013904223;
+            let x: u32 = (state >> 16) % 65536;
+            put(&mut samples, (x as u16, ((x / d) % 256) as u8))?;
+        }
+        let backward = reversed(&samples)?;
+        for k in 0..4usize {
+            let want = brute_scale(&samples, tolerances[k]);
+            scale(&mut r, "scale: enumeration", &samples, tolerances[k], want);
+            scale(&mut r, "scale: enumeration backward", &backward, tolerances[k], want);
+        }
+    }
+    Ok(())
+}
+
+fn stride(r: &mut Report, name: &[u8], samples: &[(u32, usize)], want: Option<u32>)
+    uses io, alloc
+{
+    let got: Option<u32> = match fit_stride(&samples) {
+        Ok(d) => Some(d),
+        Err(_) => None,
+    };
+    r.expect(&name, got == want);
+}
+
+fn check_stride(r: &mut Report) -> Result<(), Failure>
+    uses io, alloc
+{
+    let none: [(u32, usize); 0] = [];
+    stride(&mut r, "stride: no samples", &none, None);
+    // No integer divisor maps 5 to 3. Rank zero requires a divisor above the key.
+    let three: [(u32, usize); 3] = [(5, 3), (4294967295, 0), (1, usize::MAX)];
+    stride(&mut r, "stride: nothing in reach", &three, None);
+    let one: [(u32, usize); 1] = [(0, 0)];
+    stride(&mut r, "stride: zero", &one, Some(1));
+    let one: [(u32, usize); 1] = [(4294967294, 0)];
+    stride(&mut r, "stride: greatest divisor", &one, Some(4294967295));
+    let one: [(u32, usize); 1] = [(4294967295, 1)];
+    stride(&mut r, "stride: half", &one, Some(2147483648));
+    let one: [(u32, usize); 1] = [(4294967295, 4294967295)];
+    stride(&mut r, "stride: greatest rank", &one, Some(1));
+    let three: [(u32, usize); 3] = [(1, usize::MAX), (5, 3), (4, 2)];
+    stride(&mut r, "stride: skips what is out of reach", &three, Some(2));
+    let two: [(u32, usize); 2] = [(1, 0), (1, 1)];
+    stride(&mut r, "stride: first of a tie", &two, Some(1));
+    let three: [(u32, usize); 3] = [(1, 0), (1, 1), (1, 0)];
+    stride(&mut r, "stride: adjacent intervals", &three, Some(2));
+    let three: [(u32, usize); 3] = [(1, 0), (1, 0), (1, 1)];
+    stride(&mut r, "stride: adjacent intervals in another order", &three, Some(2));
+    let mut large: Vec<(u32, usize)> = vec_new();
+    for i in 0..6000u32 {
+        put(&mut large, (5000 * i + 1731, i as usize))?;
+    }
+    stride(&mut r, "stride: beyond a small grid", &large, Some(5000));
+    Ok(())
+}
+
+fn check_stride_enumeration(r: &mut Report) -> Result<(), Failure>
+    uses io, alloc
+{
+    // Every stride greater than 63 gives the same ranks for these keys.
+    for seed in 0..100u32 {
+        let mut samples: Vec<(u32, usize)> = vec_new();
+        for j in 0..17u32 {
+            put(&mut samples, ((seed * j + 11) % 64, ((seed + j * j) % 13) as usize))?;
+        }
+        let mut winner: Option<u32> = None;
+        let mut most: usize = 0;
+        for d in 1..65u32 {
+            let mut hits: usize = 0;
+            for i in 0..samples.len() {
+                if (samples[i].0 / d) as usize == samples[i].1 {
+                    hits = hits +% 1;
+                }
+            }
+            if hits > most {
+                winner = Some(d);
+                most = hits;
+            }
+        }
+        stride(&mut r, "stride: enumeration", &samples, winner);
+    }
+    Ok(())
+}
+
+fn check_bodies(r: &mut Report) -> Result<(), Failure>
+    uses io, alloc
+{
+    let preview = preview_body("channel", 256)?;
+    r.expect("body: preview", equal(&preview, "{\n    (channel / 256) as u8\n}"));
+    let lookup = lookup_body("data", "target", "binary_search", 1000)?;
+    r.expect(
+        "body: lookup",
+        equal(
+            &lookup,
+            "{\n    let k = (target / 1000) as usize;\n    if k < data.len() && data[k] == target {\n        // Let the original search choose between duplicates.\n        if (k == 0 || data[k - 1] != target) && (k + 1 == data.len() || data[k + 1] != target) {\n            return Some(k);\n        }\n    }\n    binary_search(&data, target)\n}",
+        ),
+    );
+    let source = lookup_body("k", "k_", "k__", 4294967295)?;
+    r.expect("body: fresh slot", contains(&source, "let k___ = (k_ / 4294967295) as usize;"));
+    r.expect("body: slot in the test", contains(&source, "k___ < k.len() && k[k___] == k_"));
+    r.expect("body: slot in the result", contains(&source, "return Some(k___);"));
+    r.expect("body: teacher call at the end", contains(&source, "    k__(&k, k_)\n}"));
+    Ok(())
+}

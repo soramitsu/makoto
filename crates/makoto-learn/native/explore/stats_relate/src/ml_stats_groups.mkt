@@ -1,0 +1,178 @@
+use ml_real::{pair_ldexp, power_of_two};
+use ml_stats::present_pairs;
+use ml_stats_moments::{Centre, centre};
+use ml_stats_pearson::{pearson, product};
+use ml_stats_sums::{ZERO, collect, deviation, difference, number, settled};
+use ml_sum::{Pair, pair_add, pair_div, pair_mul, pair_sqrt};
+use ml_vec::{filled, push};
+
+/// The sum of the differences of each group from the mean of all, and its size.
+#[derive(Copy)]
+struct Group {
+    sum: Pair,
+    size: usize,
+}
+
+const EMPTY: Group = Group { sum: ZERO, size: 0 };
+
+fn add_values(codes: &[usize], ys: &[f64], c: Centre, groups: &mut [Group])
+    ensures groups.len() == old(groups).len()
+{
+    let factor = power_of_two(0 -% c.exponent);
+    for i in 0..codes.len() {
+        let g = codes[i];
+        if g < groups.len() && i < ys.len() {
+            let mut s = groups[g].sum;
+            collect(&mut s, deviation(factor * ys[i], c.mean));
+            groups[g] = Group { sum: s, size: groups[g].size +% 1 };
+        }
+    }
+}
+
+/// The mean of a group less the mean of all.
+fn offset(g: Group) -> Pair {
+    if g.size == 0 { ZERO } else { pair_div(settled(g.sum), number(g.size)) }
+}
+
+/// The sum of squares of the values about the means of their groups.
+fn inside(codes: &[usize], ys: &[f64], c: Centre, groups: &[Group]) -> Result<Pair, Error>
+    uses alloc
+{
+    let factor = power_of_two(0 -% c.exponent);
+    let mut offsets: Vec<Pair> = vec_new();
+    for g in 0..groups.len() {
+        push(&mut offsets, offset(groups[g]))?;
+    }
+    let mut s = ZERO;
+    for i in 0..codes.len() {
+        let g = codes[i];
+        if g < offsets.len() && i < ys.len() {
+            let d = difference(deviation(factor * ys[i], c.mean), offsets[g]);
+            collect(&mut s, product(d, d));
+        }
+    }
+    Ok(settled(s))
+}
+
+/// The sum of squares of the means of the groups, and how many groups there are.
+struct Among {
+    squares: Pair,
+    groups: usize,
+}
+
+fn among(groups: &[Group]) -> Among {
+    let mut a = Among { squares: ZERO, groups: 0 };
+    for g in 0..groups.len() {
+        if groups[g].size > 0 {
+            let s = settled(groups[g].sum);
+            collect(&mut a.squares, pair_div(pair_mul(s, s), number(groups[g].size)));
+            a.groups = a.groups +% 1;
+        }
+    }
+    // One group has the mean of all, and what rounding leaves of the difference is not 0.
+    a.squares = if a.groups > 1 { settled(a.squares) } else { ZERO };
+    a
+}
+
+fn all_below(codes: &[usize], levels: usize) -> bool {
+    for i in 0..codes.len() {
+        if codes[i] >= levels {
+            return false;
+        }
+    }
+    true
+}
+
+pub fn correlation_ratio(codes: &[usize], levels: usize, ys: &[f64]) -> Result<Ratio, Error> {
+    if codes.len() != ys.len() {
+        return Err(Error::Shape);
+    }
+    if !all_below(&codes, levels) {
+        return Err(Error::Domain);
+    }
+    let c = centre(&ys)?;
+    if c.low == c.high {
+        return Err(Error::Domain);
+    }
+    let mut groups = filled(levels, EMPTY)?;
+    add_values(&codes, &ys, c, &mut groups);
+    let between = among(&groups);
+    let within = inside(&codes, &ys, c, &groups)?;
+    let share = pair_div(between.squares, pair_add(between.squares, within));
+    let root = pair_sqrt(share);
+    let e = c.exponent +% c.exponent;
+    Ok(
+        Ratio {
+            value: root.hi + root.lo,
+            squared: share.hi + share.lo,
+            between: pair_ldexp(between.squares, e),
+            within: pair_ldexp(within, e),
+            groups: between.groups,
+            used: ys.len(),
+            missing: 0,
+        },
+    )
+}
+
+/// The observations with a category and a number.
+struct Complete {
+    codes: Vec<usize>,
+    values: Vec<f64>,
+}
+
+fn complete(codes: &[usize], levels: usize, ys: &[f64]) -> Result<Complete, Error>
+    uses alloc
+{
+    if codes.len() != ys.len() {
+        return Err(Error::Shape);
+    }
+    let mut c = Complete { codes: vec_new(), values: vec_new() };
+    for i in 0..codes.len() {
+        let g = codes[i];
+        let y = if i < ys.len() { ys[i] } else { 0.0 };
+        // The difference is NaN for an infinity too, which is not a missing value.
+        if g > levels || (y - y != 0.0 && y == y) {
+            return Err(Error::Domain);
+        }
+        if g < levels && y == y {
+            push(&mut c.codes, g)?;
+            push(&mut c.values, y)?;
+        }
+    }
+    Ok(c)
+}
+
+pub fn correlation_ratio_present(codes: &[usize], levels: usize, ys: &[f64]) -> Result<
+    Ratio,
+    Error,
+> {
+    let c = complete(&codes, levels, &ys)?;
+    let mut r = correlation_ratio(&c.codes, levels, &c.values)?;
+    r.missing = ys.len() -% c.values.len();
+    Ok(r)
+}
+
+fn as_numbers(codes: &[usize]) -> Result<Vec<f64>, Error>
+    uses alloc
+{
+    let mut v: Vec<f64> = vec_new();
+    for i in 0..codes.len() {
+        if codes[i] > 1 {
+            return Err(Error::Domain);
+        }
+        push(&mut v, codes[i] as% f64)?;
+    }
+    Ok(v)
+}
+
+pub fn point_biserial(codes: &[usize], ys: &[f64]) -> Result<f64, Error> {
+    let v = as_numbers(&codes)?;
+    pearson(&v, &ys)
+}
+
+pub fn point_biserial_present(codes: &[usize], ys: &[f64]) -> Result<Present, Error> {
+    let c = complete(&codes, 2, &ys)?;
+    let v = point_biserial(&c.codes, &c.values)?;
+    let n = c.values.len();
+    Ok(Present { value: v, used: n, missing: ys.len() -% n })
+}

@@ -1,0 +1,127 @@
+use ml_depend_cells::{cells_default, information_cells};
+use ml_depend_hoeffding::hoeffding;
+use ml_depend_maximal::maximal_binned;
+use ml_depend_near::{Near, Scale, information_near};
+use ml_depend_xi::xi;
+use ml_infer::{Alternative, Effect, options};
+use ml_infer_permutation::permutation_pairs;
+use ml_real::NAN;
+use ml_stats_distance::distance_correlation;
+use ml_vector::all_finite;
+
+/// The value of a result, and a NaN for data on which the measure is not defined.
+fn or_missing(r: Result<f64, Error>) -> Result<f64, Error> {
+    match r {
+        Ok(v) => Ok(v),
+        Err(e) => if e == Error::Domain { Ok(NAN) } else { Err(e) },
+    }
+}
+
+fn of_moments(xs: &[f64], ys: &[f64], m: Measure) -> Result<f64, Error>
+    uses alloc
+{
+    match m {
+        Measure::Spearman => ml_stats_pearson::spearman(&xs, &ys),
+        Measure::Distance => {
+            let d = distance_correlation(&xs, &ys)?;
+            Ok(d.corrected)
+        }
+        _ => ml_stats_pearson::pearson(&xs, &ys),
+    }
+}
+
+fn of_shape(xs: &[f64], ys: &[f64], m: Measure) -> Result<f64, Error>
+    uses alloc
+{
+    match m {
+        Measure::Xi => {
+            let x = xi(&xs, &ys)?;
+            Ok(x.value)
+        }
+        Measure::Hoeffding => {
+            let h = hoeffding(&xs, &ys)?;
+            Ok(h.value)
+        }
+        Measure::Near(k) => {
+            let s = information_near(&xs, &ys, Near { k: k, scale: Scale::Normal })?;
+            Ok(s.information)
+        }
+        Measure::Cells => {
+            let s = information_cells(&xs, &ys, cells_default())?;
+            Ok(s.information)
+        }
+        Measure::Maximal(bins) => {
+            let s = maximal_binned(&xs, &ys, bins)?;
+            Ok(s.value)
+        }
+        _ => of_moments(&xs, &ys, m),
+    }
+}
+
+pub fn measured(xs: &[f64], ys: &[f64], m: Measure) -> Result<f64, Error> {
+    if xs.len() != ys.len() {
+        return Err(Error::Shape);
+    }
+    if !all_finite(&xs) || !all_finite(&ys) {
+        return Err(Error::Domain);
+    }
+    or_missing(of_shape(&xs, &ys, m))
+}
+
+impl PairStatistic for Scorer {
+    fn of_pairs(&mut self, xs: &[f64], ys: &[f64]) -> Result<f64, Error>
+        uses alloc
+    {
+        measured(&xs, &ys, self.measure)
+    }
+}
+
+/// Whether the sign of a measure is a direction.
+fn signed(m: Measure) -> bool {
+    match m {
+        Measure::Pearson => true,
+        Measure::Spearman => true,
+        _ => false,
+    }
+}
+
+fn effect_of(m: Measure) -> Effect {
+    match m {
+        Measure::Pearson => Effect::Correlation,
+        Measure::Spearman => Effect::Correlation,
+        Measure::Xi => Effect::ChatterjeeXi,
+        Measure::Hoeffding => Effect::HoeffdingD,
+        Measure::Near(_) => Effect::MutualInformation,
+        Measure::Cells => Effect::MutualInformation,
+        Measure::Maximal(_) => Effect::MaximalCorrelation,
+        Measure::Distance => Effect::Statistic,
+    }
+}
+
+pub fn independence(xs: &[f64], ys: &[f64], m: Measure, permutations: u64, r: &mut Rng) -> Result<
+    Permuted,
+    Error,
+> {
+    let mut s = Scorer { measure: m };
+    let mut o = options();
+    if !signed(m) {
+        o.alternative = Alternative::Greater;
+    }
+    let mut p = permutation_pairs(&xs, &ys, &mut s, permutations, o, &mut r)?;
+    p.test.effect = p.test.statistic;
+    p.test.effect_kind = effect_of(m);
+    Ok(p)
+}
+
+pub fn name(b: &mut Buffer, m: Measure) {
+    match m {
+        Measure::Pearson => b.text("Pearson"),
+        Measure::Spearman => b.text("Spearman"),
+        Measure::Distance => b.text("distance correlation"),
+        Measure::Xi => b.text("xi"),
+        Measure::Hoeffding => b.text("Hoeffding's D"),
+        Measure::Near(_) => b.text("information by neighbours"),
+        Measure::Cells => b.text("information by cells"),
+        Measure::Maximal(_) => b.text("maximal correlation"),
+    }
+}

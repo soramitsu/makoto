@@ -1,0 +1,533 @@
+use cmd_utf8::valid;
+use ml_text::{before, equal, is_digit};
+use ml_vec::{pop, push};
+
+/// A list or map whose entries are being read.
+#[derive(Copy)]
+struct Open {
+    node: usize,
+    left: usize,
+    map: bool,
+    /// The last key, once there is one.
+    last: Option<Span>,
+}
+
+const NOWHERE: Span = Span { start: 0, end: 0 };
+
+pub fn decode(bytes: Vec<u8>) -> Result<Value, Fault> {
+    if bytes.len() == 0 {
+        return Err(Fault::Short);
+    }
+    let mut nodes: Vec<Node> = vec_new();
+    scan(&bytes, &mut nodes)?;
+    Ok(Value { bytes: bytes, nodes: nodes })
+}
+
+/// Read the values in order. `open` holds the lists and maps around the next one.
+fn scan(s: &[u8], nodes: &mut Vec<Node>) -> Result<(), Fault>
+    uses alloc
+{
+    let mut open: Vec<Open> = vec_new();
+    let mut at: usize = 0;
+    let mut key: Span = NOWHERE;
+    for read in 0..MAX_VALUES + 1
+        invariant at <= s.len()
+    {
+        let mut node = value(&s, at, read, open.len())?;
+        at = node.at.end;
+        node.key = key;
+        let index = nodes.len();
+        node.next = index +% 1;
+        add(&mut nodes, node)?;
+        if node.tag == 7 || node.tag == 8 {
+            add(&mut open, Open { node: index, left: node.count, map: node.tag == 8, last: None })?;
+        }
+        let around = resume(&mut open, &mut nodes)?;
+        match around {
+            None => {
+                return if at == s.len() { Ok(()) } else { Err(Fault::Trailing) };
+            }
+            Some(top) => {
+                key = NOWHERE;
+                let mut left = top;
+                if top.map {
+                    key = next_key(&s, at, top.last)?;
+                    at = key.end;
+                    left.last = Some(key);
+                }
+                add(&mut open, left)?;
+            }
+        }
+    }
+    Err(Fault::Count)
+}
+
+/// Close the finished lists and maps. The result is the one that has another entry, taken off
+/// the stack with that entry counted.
+fn resume(open: &mut Vec<Open>, nodes: &mut Vec<Node>) -> Result<Option<Open>, Fault> {
+    for depth in 0..MAX_DEPTH + 1 {
+        let top = pop(&mut open);
+        match top {
+            None => {
+                return Ok(None);
+            }
+            Some(x) => {
+                if x.left > 0 {
+                    let mut rest = x;
+                    rest.left = x.left - 1;
+                    return Ok(Some(rest));
+                }
+                let end = nodes.len();
+                close(&mut nodes, x.node, end);
+            }
+        }
+    }
+    Err(Fault::Depth)
+}
+
+fn close(nodes: &mut [Node], k: usize, end: usize) {
+    if k < nodes.len() {
+        nodes[k].next = end;
+    }
+}
+
+fn add<T>(v: &mut Vec<T>, x: T) -> Result<(), Fault>
+    uses alloc
+{
+    let done = push(&mut v, x);
+    match done {
+        Ok(_) => Ok(()),
+        Err(_) => Err(Fault::Memory),
+    }
+}
+
+/// The value at `at`, of which only the head is read for a list or map. `read` values came
+/// before it, and `depth` lists and maps are around it. The order of the tests decides the class
+/// of an input with several faults, and it is the host's order.
+fn value(s: &[u8], at: usize, read: usize, depth: usize) -> Result<Node, Fault>
+    requires at <= s.len()
+    ensures match result {
+        Ok(x) => x.at.end <= s.len(),
+        Err(_) => true,
+    }
+{
+    if at == s.len() {
+        return Err(Fault::Short);
+    }
+    if read >= MAX_VALUES {
+        return Err(Fault::Count);
+    }
+    let tag = s[at];
+    let from: usize = at + 1;
+    if tag <= 2 {
+        return Ok(leaf(tag, Span { start: from, end: from }));
+    }
+    if tag <= 5 {
+        if s.len() - from < 8 {
+            return Err(Fault::Short);
+        }
+        return Ok(leaf(tag, Span { start: from, end: from + 8 }));
+    }
+    if tag == 7 || tag == 8 {
+        return entries(&s, from, tag, depth);
+    }
+    if tag > 10 {
+        return Err(Fault::Tag);
+    }
+    text(&s, from, tag)
+}
+
+/// The contents of a text, of raw bytes or of the spelling of a number.
+fn text(s: &[u8], at: usize, tag: u8) -> Result<Node, Fault>
+    requires at <= s.len()
+    ensures match result {
+        Ok(x) => x.at.end <= s.len(),
+        Err(_) => true,
+    }
+{
+    let x = sized(&s, at)?;
+    if tag == 6 && valid(&s[x.start..x.end]) != x.end - x.start {
+        return Err(Fault::Text);
+    }
+    if tag == 10 && !is_number(&s[x.start..x.end]) {
+        return Err(Fault::Number);
+    }
+    Ok(leaf(tag, x))
+}
+
+fn leaf(tag: u8, at: Span) -> Node
+    ensures result.at == at
+{
+    Node { tag: tag, key: NOWHERE, at: at, count: 0, next: 0 }
+}
+
+/// The four bytes of a length at `at`.
+fn length(s: &[u8], at: usize) -> Option<usize>
+    requires at <= s.len()
+    ensures match result {
+        Some(_) => at + 4 <= s.len(),
+        None => true,
+    }
+{
+    if s.len() - at < 4 {
+        return None;
+    }
+    let mut n: u32 = 0;
+    for i in 0..4usize {
+        n = (n <<% 8) | (s[at + 3 - i] as u32);
+    }
+    Some(n as usize)
+}
+
+/// The range after the length at `at`.
+fn sized(s: &[u8], at: usize) -> Result<Span, Fault>
+    requires at <= s.len()
+    ensures match result {
+        Ok(x) => x.start <= x.end,
+        Err(_) => true,
+    }
+    ensures match result {
+        Ok(x) => x.end <= s.len(),
+        Err(_) => true,
+    }
+{
+    let n = match length(&s, at) {
+        Some(n) => n,
+        None => {
+            return Err(Fault::Short);
+        }
+    };
+    let start: usize = at + 4;
+    if n > s.len() - start {
+        return Err(Fault::Short);
+    }
+    Ok(Span { start: start, end: start + n })
+}
+
+/// The head of a list or map. A count that the rest of the message cannot hold is refused here.
+/// An entry takes at least one byte in a list and five in a map.
+fn entries(s: &[u8], at: usize, tag: u8, depth: usize) -> Result<Node, Fault>
+    requires at <= s.len()
+    ensures match result {
+        Ok(x) => x.at.end <= s.len(),
+        Err(_) => true,
+    }
+{
+    match length(&s, at) {
+        None => Err(Fault::Short),
+        Some(n) => {
+            if depth >= MAX_DEPTH {
+                return Err(Fault::Depth);
+            }
+            let end: usize = at + 4;
+            let room: usize = if tag == 8 { (s.len() - end) / 5 } else { s.len() - end };
+            if n > room {
+                return Err(Fault::Short);
+            }
+            Ok(
+                Node {
+                    tag: tag,
+                    key: NOWHERE,
+                    at: Span { start: end, end: end },
+                    count: n,
+                    next: 0,
+                },
+            )
+        }
+    }
+}
+
+fn next_key(s: &[u8], at: usize, last: Option<Span>) -> Result<Span, Fault>
+    requires at <= s.len()
+    ensures match result {
+        Ok(x) => x.start <= x.end,
+        Err(_) => true,
+    }
+    ensures match result {
+        Ok(x) => x.end <= s.len(),
+        Err(_) => true,
+    }
+{
+    let x = sized(&s, at)?;
+    if valid(&s[x.start..x.end]) != x.end - x.start {
+        return Err(Fault::Text);
+    }
+    if !ascending(&s, last, x) {
+        return Err(Fault::Key);
+    }
+    Ok(x)
+}
+
+fn ascending(s: &[u8], last: Option<Span>, x: Span) -> bool
+    requires x.start <= x.end && x.end <= s.len()
+{
+    match last {
+        None => true,
+        Some(y) => {
+            y.start <= y.end && y.end <= s.len() && before(&s[y.start..y.end], &s[x.start..x.end])
+        }
+    }
+}
+
+pub fn tag(v: &Value, k: usize) -> u8 {
+    if k < v.nodes.len() { v.nodes[k].tag } else { 0 }
+}
+
+pub fn count(v: &Value, k: usize) -> usize {
+    if k < v.nodes.len() { v.nodes[k].count } else { 0 }
+}
+
+pub fn field(v: &Value, k: usize, key: &[u8]) -> Option<usize> {
+    if tag(&v, k) != 8 || k == usize::MAX {
+        return None;
+    }
+    let mut i: usize = k + 1;
+    for entry in 0..count(&v, k)
+        invariant k < i
+    {
+        if i >= v.nodes.len() {
+            return None;
+        }
+        let x = v.nodes[i].key;
+        if x.start <= x.end && x.end <= v.bytes.len() && equal(&v.bytes[x.start..x.end], &key) {
+            return Some(i);
+        }
+        let next = v.nodes[i].next;
+        if next <= i {
+            return None;
+        }
+        i = next;
+    }
+    None
+}
+
+pub fn after(v: &Value, k: usize) -> usize {
+    if k == usize::MAX {
+        return k;
+    }
+    if k < v.nodes.len() {
+        let next = v.nodes[k].next;
+        if next > k {
+            return next;
+        }
+    }
+    k + 1
+}
+
+pub fn contents(v: &Value, k: usize) -> Option<Span> {
+    if k >= v.nodes.len() {
+        return None;
+    }
+    let x = v.nodes[k];
+    if x.tag != 6 && x.tag != 9 && x.tag != 10 {
+        return None;
+    }
+    if x.at.start > x.at.end || x.at.end > v.bytes.len() {
+        return None;
+    }
+    Some(x.at)
+}
+
+pub fn whole(v: &Value, k: usize) -> Option<Span> {
+    let last = after(&v, k) -% 1;
+    if k >= v.nodes.len() || last >= v.nodes.len() {
+        return None;
+    }
+    let x = v.nodes[k];
+    // The tag, and the length of a value that has one.
+    let head: usize = if x.tag >= 6 { 5 } else { 1 };
+    let end = v.nodes[last].at.end;
+    if x.at.start < head || x.at.start - head > end || end > v.bytes.len() {
+        return None;
+    }
+    Some(Span { start: x.at.start - head, end: end })
+}
+
+/// The eight bytes of a number whose tag is `tag`.
+fn word(v: &Value, k: usize, tag: u8) -> Option<u64>
+    ensures k >= v.nodes.len() ==> result == None
+{
+    if k >= v.nodes.len() {
+        return None;
+    }
+    let x = v.nodes[k];
+    if x.tag != tag {
+        return None;
+    }
+    let at = x.at.start;
+    let end: usize = v.bytes.len();
+    if at > end || end - at < 8 {
+        return None;
+    }
+    // The interpreter copies what a field lends, so lend only the number.
+    Some(little(&v.bytes[at..at + 8]))
+}
+
+/// The number whose bytes are `s`, least first.
+fn little(s: &[u8]) -> u64 {
+    let size: usize = s.len();
+    let mut n: u64 = 0;
+    for i in 0..size
+        invariant size == s.len()
+    {
+        n = (n <<% 8) | (s[size - 1 - i] as u64);
+    }
+    n
+}
+
+pub fn unsigned(v: &Value, k: usize) -> Option<u64> {
+    if tag(&v, k) == 3 {
+        return match word(&v, k, 3) {
+            Some(n) => if n <= i64::MAX as u64 { Some(n) } else { None },
+            None => None,
+        };
+    }
+    word(&v, k, 4)
+}
+
+pub fn signed(v: &Value, k: usize) -> Option<i64> {
+    if tag(&v, k) == 3 {
+        return match word(&v, k, 3) {
+            Some(n) => Some(n as% i64),
+            None => None,
+        };
+    }
+    match word(&v, k, 4) {
+        Some(n) => if n <= i64::MAX as u64 { Some(n as i64) } else { None },
+        None => None,
+    }
+}
+
+pub fn float_bits(v: &Value, k: usize) -> Option<u64> {
+    word(&v, k, 5)
+}
+
+/// The end of the digits that start at `at`.
+fn digits(s: &[u8], at: usize) -> usize
+    requires at <= s.len()
+    ensures at <= result && result <= s.len()
+{
+    for i in at..s.len() {
+        if !is_digit(s[i]) {
+            return i;
+        }
+    }
+    s.len()
+}
+
+pub fn is_number(s: &[u8]) -> bool {
+    let n: usize = s.len();
+    if n == 0 {
+        return false;
+    }
+    let from: usize = if s[0] == 45 { 1 } else { 0 };
+    let mut at = digits(&s, from);
+    if at == from || (at - from > 1 && s[from] == 48) {
+        return false;
+    }
+    if at < n && s[at] == 46 {
+        let end = digits(&s, at + 1);
+        if end == at + 1 {
+            return false;
+        }
+        at = end;
+    }
+    if at < n && (s[at] == 101 || s[at] == 69) {
+        let mut start: usize = at + 1;
+        if start < n && (s[start] == 43 || s[start] == 45) {
+            start = start + 1;
+        }
+        at = digits(&s, start);
+        if at == start {
+            return false;
+        }
+    }
+    at == n
+}
+
+/// The low `n` bytes of `x`, least first.
+fn put_word(b: &mut Buffer, x: u64, n: u32)
+    uses alloc
+    requires n <= 8
+    ensures b.data.len() >= old(b).data.len()
+{
+    let mut rest: u64 = x;
+    for i in 0..n
+        invariant b.data.len() >= old(b).data.len()
+    {
+        b.byte((rest % 256) as u8);
+        rest = rest / 256;
+    }
+}
+
+/// A length or count. A message that needs more than four bytes for one cannot be sent.
+fn put_length(b: &mut Buffer, n: usize)
+    uses alloc
+    ensures b.data.len() >= old(b).data.len()
+{
+    if n > 0xffffffff {
+        b.full = true;
+        return;
+    }
+    put_word(&mut b, n as u64, 4);
+}
+
+fn put_sized(b: &mut Buffer, s: &[u8])
+    uses alloc
+    ensures b.data.len() >= old(b).data.len()
+{
+    put_length(&mut b, s.len());
+    b.text(&s);
+}
+
+pub fn put_null(b: &mut Buffer) {
+    b.byte(0);
+}
+
+pub fn put_bool(b: &mut Buffer, x: bool) {
+    b.byte(if x { 2 } else { 1 });
+}
+
+pub fn put_int(b: &mut Buffer, x: i64) {
+    b.byte(3);
+    put_word(&mut b, x as% u64, 8);
+}
+
+pub fn put_uint(b: &mut Buffer, x: u64) {
+    b.byte(4);
+    put_word(&mut b, x, 8);
+}
+
+pub fn put_float(b: &mut Buffer, bits: u64) {
+    b.byte(5);
+    put_word(&mut b, bits, 8);
+}
+
+pub fn put_text(b: &mut Buffer, s: &[u8]) {
+    b.byte(6);
+    put_sized(&mut b, &s);
+}
+
+pub fn put_list(b: &mut Buffer, n: usize) {
+    b.byte(7);
+    put_length(&mut b, n);
+}
+
+pub fn put_map(b: &mut Buffer, n: usize) {
+    b.byte(8);
+    put_length(&mut b, n);
+}
+
+pub fn put_key(b: &mut Buffer, s: &[u8]) {
+    put_sized(&mut b, &s);
+}
+
+pub fn put_bytes(b: &mut Buffer, s: &[u8]) {
+    b.byte(9);
+    put_sized(&mut b, &s);
+}
+
+pub fn put_number(b: &mut Buffer, s: &[u8]) {
+    b.byte(10);
+    put_sized(&mut b, &s);
+}

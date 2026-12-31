@@ -1,0 +1,133 @@
+use learn_graph_layer::clip;
+use learn_hidden_readout::dot;
+
+fn clip_all(x: Vector) -> Vector {
+    [clip(x[0]) as i32, clip(x[1]) as i32, clip(x[2]) as i32, clip(x[3]) as i32]
+}
+
+fn plus(a: Vector, b: Vector) -> Vector {
+    [a[0] +% b[0], a[1] +% b[1], a[2] +% b[2], a[3] +% b[3]]
+}
+
+fn projected(weights: Projection, row: &[u8]) -> i32 {
+    let mut sum: i32 = 0;
+    for j in 0..row.len() {
+        if j < 8 {
+            sum = sum +% weights[j] *% (row[j] as i32);
+        }
+    }
+    sum
+}
+
+fn project(weights: &[Projection], row: &[u8], width: usize) -> Vector {
+    let mut out: Vector = [0, 0, 0, 0];
+    for c in 0..4usize {
+        if c < width && c < weights.len() {
+            out[c] = projected(weights[c], &row);
+        }
+    }
+    out
+}
+
+fn start(states: &mut [Vector], nodes: &[Vec<u8>], weights: &[Projection], width: usize) {
+    for i in 0..states.len() {
+        if i < nodes.len() {
+            states[i] = clip_all(project(&weights, &nodes[i], width));
+        }
+    }
+}
+
+/// The signed offsets of each edge, zero for an edge without features.
+fn shift(offsets: &mut [Vector], features: &[Vec<u8>], weights: &[Projection], width: usize) {
+    for i in 0..offsets.len() {
+        offsets[i] = if i < features.len() {
+            project(&weights, &features[i], width)
+        } else {
+            [0, 0, 0, 0]
+        };
+    }
+}
+
+fn clear(sums: &mut [Vector]) {
+    for i in 0..sums.len() {
+        sums[i] = [0, 0, 0, 0];
+    }
+}
+
+/// Finish reading all senders before overwriting a single state.
+fn scatter(sums: &mut [Vector], states: &[Vector], offsets: &[Vector], edges: &[[usize; 2]]) {
+    clear(&mut sums);
+    for i in 0..edges.len() {
+        let u: usize = edges[i][0];
+        let v: usize = edges[i][1];
+        if u < states.len() && v < sums.len() && i < offsets.len() {
+            sums[v] = plus(sums[v], clip_all(plus(states[u], offsets[i])));
+        }
+    }
+}
+
+/// The incoming sum of one vertex.
+fn gathered(states: &[Vector], offsets: &[Vector], edges: &[[usize; 2]], vertex: usize) -> Vector {
+    let mut sum: Vector = [0, 0, 0, 0];
+    for i in 0..edges.len() {
+        let u: usize = edges[i][0];
+        if edges[i][1] == vertex && u < states.len() && i < offsets.len() {
+            sum = plus(sum, clip_all(plus(states[u], offsets[i])));
+        }
+    }
+    sum
+}
+
+// Per component at most 4096 × 255 reaches the sum. Even four
+// signed terms of magnitude 2 × 4096 × 255 fit comfortably in i32.
+fn updated(step: &Step, width: usize, before: Vector, incoming: Vector) -> Vector {
+    let mut state: Vector = [0, 0, 0, 0];
+    for c in 0..4usize {
+        if c < width {
+            let x: i32 = dot(step.own[c], before)
+                +% dot(step.incoming[c], incoming)
+                +% step.bias[c];
+            state[c] = clip(x) as i32;
+        }
+    }
+    state
+}
+
+fn update(states: &mut [Vector], sums: &[Vector], step: &Step, width: usize) {
+    for i in 0..states.len() {
+        if i < sums.len() {
+            states[i] = updated(&step, width, states[i], sums[i]);
+        }
+    }
+}
+
+pub fn propagate(
+    states: &mut [Vector],
+    offsets: &mut [Vector],
+    sums: &mut [Vector],
+    nodes: &[Vec<u8>],
+    edges: &[[usize; 2]],
+    edge_features: &[Vec<u8>],
+    root: usize,
+    width: usize,
+    node_weights: &[Projection],
+    edge_weights: &[Projection],
+    steps: &[Step],
+    root_only: bool,
+) -> bool {
+    if root >= states.len() {
+        return false;
+    }
+    start(&mut states, &nodes, &node_weights, width);
+    shift(&mut offsets, &edge_features, &edge_weights, width);
+    for k in 0..steps.len() {
+        if root_only && k + 1 == steps.len() {
+            let sum = gathered(&states, &offsets, &edges, root);
+            states[root] = updated(&steps[k], width, states[root], sum);
+        } else {
+            scatter(&mut sums, &states, &offsets, &edges);
+            update(&mut states, &sums, &steps[k], width);
+        }
+    }
+    true
+}

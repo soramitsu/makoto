@@ -1,0 +1,333 @@
+use ml_cox_layout::Moment;
+use ml_cox_precision::{Refined, refine};
+use ml_exp::exp_pair;
+use ml_extended::{exactly, exp_extended, negated, times, ln_extended};
+use ml_matrix::is_valid;
+use ml_normal::extended_sf_quantile;
+use ml_real::power_of_two;
+use ml_sum::{Pair, accumulate, accumulate_product, total, pair_add, pair_mul, pair_sqrt, pair_div};
+use ml_survival_cox::{Resumed, resume};
+use ml_survival_sample::weight;
+use ml_vec::{filled, push};
+use ml_vector::all_finite;
+
+fn sub(x: Pair, y: Pair) -> Pair {
+    pair_add(x, negated(y))
+}
+
+fn exp_of(x: Pair) -> Pair {
+    if !(f64_abs(x.hi) < 700.0) {
+        return exactly(exp_pair(x));
+    }
+    let q = exp_extended(x);
+    times(q.value, power_of_two(q.exponent))
+}
+
+const ZERO: Pair = Pair { hi: 0.0, lo: 0.0 };
+
+pub fn expected_options() -> ExpectedOptions {
+    ExpectedOptions { stratum: 0, offset: 0.0, level: 0.95, scale: Scale::LogLog }
+}
+
+fn code(s: &Study, i: usize) -> usize {
+    if i < s.strata.len() { s.strata[i] } else { 0 }
+}
+
+/// The last time of the stratum, or a number below 0 when it has no row of positive weight.
+fn last_of(s: &Study, stratum: usize) -> f64 {
+    let mut t = -1.0;
+    for i in 0..s.sample.times.len() {
+        if weight(&s.sample, i) > 0.0 && code(&s, i) == stratum && s.sample.times[i] > t {
+            t = s.sample.times[i];
+        }
+    }
+    t
+}
+
+fn element(m: &Matrix, i: usize, j: usize) -> f64 {
+    match ml_matrix::get(&m, i, j) {
+        Some(x) => x,
+        None => 0.0,
+    }
+}
+
+/// How the predictors `x` compare with the rows of a block.
+struct Relation {
+    /// The logarithm of the hazard over that of a row with the predictor `shift` of the trace.
+    ln_risk: Pair,
+    /// The predictors less the centre of the block, for the kept columns.
+    away: Vec<Pair>,
+}
+
+/// From the row at place `p`, which is in the block.
+fn relation(s: &Study, f: &Cox, r: &Resumed, x: &[f64], offset: f64, p: usize) -> Result<
+    Relation,
+    Error,
+>
+    uses alloc
+{
+    let i = if p < r.stage.layout.rows.len() { r.stage.layout.rows[p] } else { 0 };
+    let at = if p < r.linear.len() { r.linear[p] } else { 0.0 };
+    let own = if p < r.stage.offset.len() { r.stage.offset[p] } else { 0.0 };
+    let mut u = Pair { hi: at, lo: 0.0 };
+    accumulate(&mut u, offset);
+    accumulate(&mut u, -own);
+    let mut away: Vec<Pair> = vec_new();
+    for l in 0..f.basis.kept.len() {
+        let j = f.basis.kept[l];
+        let b = if j < f.basis.coefficients.len() { f.basis.coefficients[j] } else { 0.0 };
+        let goal = if j < x.len() { x[j] } else { 0.0 };
+        let from = element(&s.design, i, j);
+        if goal != from {
+            accumulate_product(&mut u, goal, b);
+            accumulate_product(&mut u, -from, b);
+        }
+        let delta = sub(exactly(goal), exactly(from));
+        push(&mut away, delta)?;
+    }
+    accumulate(&mut u, -r.trace.shift);
+    Ok(Relation { ln_risk: u, away: away })
+}
+
+fn logarithm(a: &Relation, runs: &Refined) -> Pair {
+    let mut y = a.ln_risk;
+    for l in 0..a.away.len() {
+        y = pair_add(y, pair_mul(a.away[l], entry(&runs.change, l)));
+    }
+    y
+}
+
+/// For a remote prediction, express each hazard relative to the
+/// largest log risk in the stratum. An integral exponent of a power
+/// of two need not fit in a machine integer for such a prediction.
+fn unit_of(
+    s: &Study,
+    f: &Cox,
+    r: &Resumed,
+    runs: &Refined,
+    x: &[f64],
+    o: ExpectedOptions,
+) -> Result<Pair, Error>
+    uses alloc
+{
+    let mut most = exactly(0.0 - 1.0 / 0.0);
+    for e in 0..r.stage.layout.moments.len() {
+        let m: Moment = r.stage.layout.moments[e];
+        if m.stratum == o.stratum && m.fresh {
+            let a = relation(&s, &f, &r, &x, o.offset, m.first)?;
+            let u = logarithm(&a, &runs);
+            if u.hi > most.hi {
+                most = u;
+            }
+        }
+    }
+    Ok(if f64_abs(most.hi) > 300.0 && ml_real::is_finite(most.hi) { most } else { ZERO })
+}
+
+struct Sums {
+    hazard: Pair,
+    squares: Pair,
+    /// The derivative of the hazard by the coefficients.
+    slopes: Vec<Pair>,
+}
+
+fn number(x: &[f64], i: usize) -> f64 {
+    if i < x.len() { x[i] } else { 0.0 }
+}
+
+fn entry(v: &[Pair], at: usize) -> Pair {
+    if at < v.len() { v[at] } else { ZERO }
+}
+
+fn put(v: &mut [Pair], at: usize, x: Pair)
+    ensures v.len() == old(v).len()
+{
+    if at < v.len() {
+        v[at] = x;
+    }
+}
+
+fn rise(t: &mut Sums, runs: &Refined, units: &[f64], e: usize, a: &Relation, risk: Pair) {
+    let h = entry(&runs.hazard, e);
+    t.hazard = pair_add(t.hazard, pair_mul(risk, h));
+    t.squares = pair_add(t.squares, pair_mul(pair_mul(risk, risk), entry(&runs.squares, e)));
+    for j in 0..t.slopes.len() {
+        let at = e *% units.len() +% j;
+        let moved = times(entry(&runs.moved, at), number(&units, j));
+        let x = sub(pair_mul(h, entry(&a.away, j)), moved);
+        let y = pair_add(entry(&t.slopes, j), pair_mul(risk, x));
+        put(&mut t.slopes, j, y);
+    }
+}
+
+/// The uncertainty of the rises and that of the estimated coefficients.
+fn variance(runs: &Refined, t: &Sums) -> Pair {
+    let mut v = t.squares;
+    let k = t.slopes.len();
+    for i in 0..t.slopes.len() {
+        let mut x = ZERO;
+        for j in 0..t.slopes.len() {
+            x = pair_add(x, pair_mul(t.slopes[j], entry(&runs.covariance, i *% k +% j)));
+        }
+        v = pair_add(v, pair_mul(x, t.slopes[i]));
+    }
+    v
+}
+
+fn unscale(x: Pair, k: Pair) -> Pair {
+    if k.hi == 0.0 || x.hi == 0.0 {
+        return x;
+    }
+    if x.hi < 0.0 {
+        negated(exp_of(pair_add(ln_extended(negated(x)), k)))
+    } else {
+        exp_of(pair_add(ln_extended(x), k))
+    }
+}
+
+fn positive(x: Pair) -> Pair {
+    if x.hi < 0.0 { ZERO } else { x }
+}
+
+/// Compute both endpoints in log units before returning to working
+/// precision. The exponential of the half width can overflow even for
+/// a finite endpoint.
+fn band_in(own: Pair, half: Pair, k: Pair, scale: Scale) -> (Pair, Pair) {
+    if own.hi == 0.0 {
+        return (ZERO, ZERO);
+    }
+    match scale {
+        Scale::Plain => (unscale(positive(sub(own, half)), k), unscale(pair_add(own, half), k)),
+        _ => {
+            let middle = pair_add(ln_extended(own), k);
+            let width = pair_div(half, own);
+            (exp_of(sub(middle, width)), exp_of(pair_add(middle, width)))
+        }
+    }
+}
+
+/// Add a time with the hazard and its variance in the unit exp(k).
+fn add_time(
+    c: &mut Expected,
+    time: f64,
+    own: Pair,
+    v: Pair,
+    k: Pair,
+    z: Pair,
+    scale: Scale,
+) -> Result<(), Error>
+    uses alloc
+{
+    let h = unscale(own, k);
+    let se = pair_sqrt(v);
+    let half = pair_mul(z, se);
+    let e = unscale(se, k);
+    let s = exp_of(negated(h));
+    let (from, to) = band_in(own, half, k, scale);
+    push(&mut c.times, time)?;
+    push(&mut c.hazard, total(h))?;
+    push(&mut c.hazard_error, total(e))?;
+    push(&mut c.hazard_low, total(from))?;
+    push(&mut c.hazard_high, total(to))?;
+    push(&mut c.survival, total(s))?;
+    let error = if s.hi == 0.0 { ZERO } else { pair_mul(s, e) };
+    push(&mut c.error, total(error))?;
+    let (low, high) = match scale {
+        Scale::Plain => {
+            let d = pair_mul(z, error);
+            (total(sub(s, d)), total(pair_add(s, d)))
+        }
+        Scale::Log => (
+            exp_pair(negated(unscale(pair_add(own, half), k))),
+            exp_pair(unscale(sub(half, own), k)),
+        ),
+        Scale::LogLog => (exp_pair(negated(to)), exp_pair(negated(from))),
+    };
+    push(&mut c.low, if low < 0.0 { 0.0 } else { low })?;
+    push(&mut c.high, if high > 1.0 { 1.0 } else { high })
+}
+
+fn one(
+    s: &Study,
+    f: &Cox,
+    r: &Resumed,
+    runs: &Refined,
+    x: &[f64],
+    o: ExpectedOptions,
+    until: f64,
+) -> Result<Expected, Error>
+    uses alloc
+{
+    let z = extended_sf_quantile(0.5 * (1.0 - o.level));
+
+    let mut c = Expected {
+        times: vec_new(),
+        hazard: vec_new(),
+        hazard_error: vec_new(),
+        hazard_low: vec_new(),
+        hazard_high: vec_new(),
+        survival: vec_new(),
+        error: vec_new(),
+        low: vec_new(),
+        high: vec_new(),
+        until: until,
+        level: o.level,
+    };
+    let mut t = Sums { hazard: ZERO, squares: ZERO, slopes: filled(runs.units.len(), ZERO)? };
+    let mut a = Relation { ln_risk: ZERO, away: vec_new() };
+    let mut risk = ZERO;
+    let k = unit_of(&s, &f, &r, &runs, &x, o)?;
+    let mut block = usize::MAX;
+    for e in 0..r.stage.layout.moments.len() {
+        let m: Moment = r.stage.layout.moments[e];
+        if m.stratum == o.stratum {
+            if m.opening != block {
+                block = m.opening;
+                a = relation(&s, &f, &r, &x, o.offset, m.first)?;
+                risk = exp_of(sub(logarithm(&a, &runs), k));
+            }
+            rise(&mut t, &runs, &runs.units, e, &a, risk);
+            let v = variance(&runs, &t);
+            add_time(&mut c, m.time, t.hazard, v, k, z, o.scale)?;
+        }
+    }
+    Ok(c)
+}
+
+pub fn expected(s: &Study, f: &Cox, xs: &Matrix, o: ExpectedOptions) -> Result<
+    Vec<Expected>,
+    Error,
+> {
+    let r = resume(&s, &f)?;
+    if !is_valid(&xs) || xs.cols != s.design.cols {
+        return Err(Error::Shape);
+    }
+    let until = last_of(&s, o.stratum);
+    if f.basis.directions.rows > 0 || !(o.level > 0.0 && o.level < 1.0) || until < 0.0 {
+        return Err(Error::Domain);
+    }
+    if !all_finite(&xs.data) || !(f64_abs(o.offset) <= ml_real::LARGEST) {
+        return Err(Error::Domain);
+    }
+    let runs = refine(&s, &f, &r)?;
+    let mut out: Vec<Expected> = vec_new();
+    for i in 0..xs.rows {
+        let x = ml_matrix::row(&xs, i)?;
+        let c = one(&s, &f, &r, &runs, &x, o, until)?;
+        push(&mut out, c)?;
+    }
+    Ok(out)
+}
+
+pub fn baseline(s: &Study, f: &Cox, o: ExpectedOptions) -> Result<Expected, Error> {
+    let r = resume(&s, &f)?;
+    let until = last_of(&s, o.stratum);
+    if f.basis.directions.rows > 0 || !(o.level > 0.0 && o.level < 1.0) || until < 0.0 {
+        return Err(Error::Domain);
+    }
+    if !(f64_abs(o.offset) <= ml_real::LARGEST) {
+        return Err(Error::Domain);
+    }
+    let runs = refine(&s, &f, &r)?;
+    one(&s, &f, &r, &runs, &f.centres, o, until)
+}

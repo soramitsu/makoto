@@ -1,0 +1,384 @@
+use ml_cluster::{Members, members};
+use ml_cluster_frame::{add_row, moved, origin};
+use ml_matrix::{assemble, is_valid};
+use ml_matrix_parts::take_rows;
+use ml_real::{INFINITY, NAN, is_finite};
+use ml_sum::{Pair, accumulate, total};
+use ml_vec::{copied, filled, product, row_fits};
+use ml_vector::distance_squared;
+
+/// Write the mean of the rows `from` to `to` of a table into `out`.
+fn mean_of(
+    data: &[f64],
+    rows: usize,
+    cols: usize,
+    from: usize,
+    to: usize,
+    lo: &mut [f64],
+    out: &mut [f64],
+)
+    requires data.len() == rows * cols && from <= to && to <= rows
+    requires lo.len() == cols && out.len() == cols
+    ensures lo.len() == old(lo).len()
+    ensures out.len() == old(out).len()
+{
+    ml_vec::fill(&mut lo, 0.0);
+    ml_vec::fill(&mut out, 0.0);
+    for i in from..to
+        invariant lo.len() == cols
+        invariant out.len() == cols
+    {
+        proof {
+            row_fits(i as int, rows as int, cols as int);
+        }
+        add_row(&mut out, &mut lo, &data[i * cols..i * cols + cols]);
+    }
+    let n = (to - from) as% f64;
+    for j in 0..cols
+        invariant lo.len() == cols
+        invariant out.len() == cols
+    {
+        out[j] = (out[j] + lo[j]) / n;
+    }
+}
+
+/// The sums of the distances of some rows to a centre and of their squares.
+#[derive(Copy)]
+struct Reach {
+    distances: f64,
+    squares: f64,
+}
+
+fn reach_of(data: &[f64], rows: usize, cols: usize, from: usize, to: usize, c: &[f64]) -> Reach
+    requires data.len() == rows * cols && from <= to && to <= rows && c.len() == cols
+{
+    let mut d = Pair { hi: 0.0, lo: 0.0 };
+    let mut s = Pair { hi: 0.0, lo: 0.0 };
+    for i in from..to {
+        proof {
+            row_fits(i as int, rows as int, cols as int);
+        }
+        let q = distance_squared(&data[i * cols..i * cols + cols], &c);
+        accumulate(&mut s, q);
+        accumulate(&mut d, f64_sqrt(q));
+    }
+    Reach { distances: total(d), squares: total(s) }
+}
+
+/// Fill the results for each cluster from the rows in the order of their clusters. The numbers
+/// of an empty cluster stay as they are.
+fn measure(
+    data: &[f64],
+    rows: usize,
+    cols: usize,
+    offsets: &[usize],
+    centres: &mut [f64],
+    count: usize,
+    sizes: &mut [usize],
+    distances: &mut [f64],
+    squares: &mut [f64],
+    spare: &mut [f64],
+)
+    requires data.len() == rows * cols && centres.len() == count * cols && spare.len() == cols
+    requires sizes.len() == count && distances.len() == count && squares.len() == count
+    ensures centres.len() == old(centres).len()
+    ensures sizes.len() == old(sizes).len()
+    ensures distances.len() == old(distances).len()
+    ensures squares.len() == old(squares).len()
+{
+    for j in 0..count
+        invariant centres.len() == count * cols
+        invariant sizes.len() == count && distances.len() == count
+        invariant squares.len() == count && spare.len() == cols
+    {
+        if j + 1 < offsets.len() {
+            let from = offsets[j];
+            let to = offsets[j + 1];
+            if from < to && to <= rows {
+                proof {
+                    row_fits(j as int, count as int, cols as int);
+                }
+                mean_of(
+                    &data,
+                    rows,
+                    cols,
+                    from,
+                    to,
+                    &mut spare,
+                    &mut centres[j * cols..j * cols + cols],
+                );
+                let r = reach_of(&data, rows, cols, from, to, &centres[j * cols..j * cols + cols]);
+                sizes[j] = to - from;
+                distances[j] = r.distances / (to - from) as% f64;
+                squares[j] = r.squares;
+            }
+        }
+    }
+}
+
+/// The sum over the clusters of the squared distance of the centre to `mean` times the size.
+fn between_of(centres: &[f64], count: usize, cols: usize, sizes: &[usize], mean: &[f64]) -> f64
+    requires centres.len() == count * cols && sizes.len() == count && mean.len() == cols
+{
+    let mut s = Pair { hi: 0.0, lo: 0.0 };
+    for j in 0..count {
+        if sizes[j] > 0 {
+            proof {
+                row_fits(j as int, count as int, cols as int);
+            }
+            let q = distance_squared(&centres[j * cols..j * cols + cols], &mean);
+            accumulate(&mut s, sizes[j] as% f64 * q);
+        }
+    }
+    total(s)
+}
+
+/// The largest `(s_i + s_j) / |c_i - c_j|` for cluster `i`.
+fn worst(
+    centres: &[f64],
+    count: usize,
+    cols: usize,
+    sizes: &[usize],
+    distances: &[f64],
+    i: usize,
+) -> f64
+    requires centres.len() == count * cols && sizes.len() == count && distances.len() == count
+    requires i < count
+{
+    let mut most: f64 = 0.0;
+    for j in 0..count {
+        if j != i && sizes[j] > 0 {
+            proof {
+                row_fits(i as int, count as int, cols as int);
+                row_fits(j as int, count as int, cols as int);
+            }
+            let q = distance_squared(
+                &centres[i * cols..i * cols + cols],
+                &centres[j * cols..j * cols + cols],
+            );
+            let r = if q == 0.0 { INFINITY } else { (distances[i] + distances[j]) / f64_sqrt(q) };
+            if r > most {
+                most = r;
+            }
+        }
+    }
+    most
+}
+
+/// Write `worst` for each cluster that has rows.
+fn all_worst(
+    centres: &[f64],
+    count: usize,
+    cols: usize,
+    sizes: &[usize],
+    distances: &[f64],
+    out: &mut [f64],
+)
+    requires centres.len() == count * cols && sizes.len() == count && distances.len() == count
+    requires out.len() == count
+    ensures out.len() == old(out).len()
+{
+    for i in 0..count
+        invariant out.len() == count
+    {
+        if sizes[i] > 0 {
+            out[i] = worst(&centres, count, cols, &sizes, &distances, i);
+        }
+    }
+}
+
+/// Add `start` to every row.
+fn move_back(centres: &mut [f64], count: usize, cols: usize, start: &[f64])
+    requires centres.len() == count * cols && start.len() == cols
+    ensures centres.len() == old(centres).len()
+{
+    for j in 0..count
+        invariant centres.len() == count * cols
+    {
+        proof {
+            row_fits(j as int, count as int, cols as int);
+        }
+        add_to(&mut centres[j * cols..j * cols + cols], &start);
+    }
+}
+
+fn add_to(x: &mut [f64], y: &[f64])
+    requires x.len() == y.len()
+    ensures x.len() == old(x).len()
+{
+    for j in 0..y.len()
+        invariant x.len() == y.len()
+    {
+        x[j] = x[j] + y[j];
+    }
+}
+
+fn occupied_of(sizes: &[usize]) -> usize {
+    let mut n: usize = 0;
+    for j in 0..sizes.len() {
+        if sizes[j] > 0 {
+            n = n +% 1;
+        }
+    }
+    n
+}
+
+fn sum_of(xs: &[f64]) -> f64 {
+    ml_sum::sum(&xs)
+}
+
+/// `spread` for counted rows in the order of their clusters, measured from `start`.
+fn spread_of(
+    data: &[f64],
+    rows: usize,
+    cols: usize,
+    offsets: &[usize],
+    count: usize,
+    size: usize,
+    start: &[f64],
+) -> Result<Spread, Error>
+    uses alloc
+    requires data.len() == rows * cols && size == count * cols && start.len() == cols
+{
+    let mut centres = filled(size, NAN)?;
+    let mut sizes = filled(count, 0usize)?;
+    let mut distances = filled(count, 0.0)?;
+    let mut squares = filled(count, 0.0)?;
+    let mut spare = filled(cols, 0.0)?;
+    let mut mean = filled(cols, 0.0)?;
+    measure(
+        &data,
+        rows,
+        cols,
+        &offsets,
+        &mut centres,
+        count,
+        &mut sizes,
+        &mut distances,
+        &mut squares,
+        &mut spare,
+    );
+    mean_of(&data, rows, cols, 0, rows, &mut spare, &mut mean);
+    let between = between_of(&centres, count, cols, &sizes, &mean);
+    let within = sum_of(&squares);
+    let mut ratios = filled(count, 0.0)?;
+    all_worst(&centres, count, cols, &sizes, &distances, &mut ratios);
+    move_back(&mut centres, count, cols, &start);
+    let occupied = occupied_of(&sizes);
+    Ok(
+        Spread {
+            centres: assemble(centres, count, cols),
+            sizes: sizes,
+            distances: distances,
+            squares: squares,
+            ratios: ratios,
+            within: within,
+            between: between,
+            occupied: occupied,
+            used: rows,
+            left_out: 0,
+        },
+    )
+}
+
+/// The number of rows that are not noise.
+fn counted(m: &Members, count: usize) -> usize
+    ensures result <= m.rows.len()
+{
+    if count < m.offsets.len() && m.offsets[count] <= m.rows.len() {
+        return m.offsets[count];
+    }
+    0
+}
+
+/// The spread of rows in the order of their clusters, measured from `start`.
+fn spread_near(near: &Matrix, start: &[f64], offsets: &[usize], count: usize) -> Result<
+    Spread,
+    Error,
+>
+    uses alloc
+{
+    if !is_valid(&near) {
+        return Err(Error::Shape);
+    }
+    let cols = near.cols;
+    if start.len() != cols {
+        return Err(Error::Shape);
+    }
+    match product(count, cols) {
+        Some(size) => spread_of(&near.data, near.rows, cols, &offsets, count, size, &start),
+        None => Err(Error::Limit),
+    }
+}
+
+/// The spread of the counted rows alone.
+fn spread_in(points: &Matrix, m: &Members, count: usize) -> Result<Spread, Error>
+    uses alloc
+{
+    let used = counted(&m, count);
+    let grouped = take_rows(&points, &m.rows[0..used])?;
+    let start = origin(&grouped)?;
+    let near = moved(&grouped, &start)?;
+    spread_near(&near, &start, &m.offsets, count)
+}
+
+/// Whether `s` has `count` centres of `cols` numbers and lengths that agree.
+fn fits(s: &Spread, count: usize, cols: usize) -> bool
+    ensures result ==> spreads(s, count as int, cols as int)
+{
+    is_valid(&s.centres)
+        && s.centres.rows == count
+        && s.centres.cols == cols
+        && s.sizes.len() == count
+        && s.distances.len() == count
+        && s.squares.len() == count
+        && s.ratios.len() == count
+}
+
+/// `s` with the number of rows that were left out. The lengths agree by construction, and the
+/// test makes this known to the callers.
+fn completed(s: Spread, left_out: usize, count: usize, cols: usize) -> Result<Spread, Error>
+    ensures match result {
+        Ok(r) => spreads(r, count as int, cols as int),
+        Err(_) => true,
+    }
+{
+    let mut r = s;
+    r.left_out = left_out;
+    if !fits(&r, count, cols) {
+        return Err(Error::Shape);
+    }
+    Ok(r)
+}
+
+pub fn spread(points: &Matrix, labels: &[usize], count: usize) -> Result<Spread, Error> {
+    if points.rows != labels.len() {
+        return Err(Error::Shape);
+    }
+    let m = members(&labels, count)?;
+    let s = spread_in(&points, &m, count)?;
+    if !is_finite(s.within) || !is_finite(s.between) {
+        return Err(Error::Domain);
+    }
+    let left_out = labels.len() -% s.used;
+    completed(s, left_out, count, points.cols)
+}
+
+pub fn davies_bouldin(s: &Spread) -> Result<f64, Error> {
+    if s.occupied < 2 {
+        return Err(Error::Domain);
+    }
+    Ok(sum_of(&s.ratios) / s.occupied as% f64)
+}
+
+pub fn calinski_harabasz(s: &Spread) -> Result<f64, Error> {
+    if s.occupied < 2 || s.used <= s.occupied {
+        return Err(Error::Domain);
+    }
+    if s.within == 0.0 && s.between == 0.0 {
+        return Err(Error::Domain);
+    }
+    let above = s.between / (s.occupied - 1) as% f64;
+    let below = s.within / (s.used - s.occupied) as% f64;
+    Ok(above / below)
+}

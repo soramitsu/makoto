@@ -1,0 +1,216 @@
+use ml_model_linear::{Linear, Options, fit_weighted, predict};
+use ml_model_sandwich::Kind;
+
+fn print_table(name: &[u8], v: &[f64], rows: usize, cols: usize)
+    uses io
+{
+    print_str("table ");
+    print_bytes(&name);
+    print_str(" ");
+    print_uint(rows as u64);
+    print_str(" ");
+    print_uint(cols as u64);
+    for i in 0..v.len() {
+        print_str(" ");
+        print_uint(f64_to_bits(v[i]));
+    }
+    println();
+}
+
+pub fn print_number(name: &[u8], v: f64) {
+    let one = [v];
+    print_vector(&name, &one);
+}
+
+pub fn print_matrix(name: &[u8], m: &Matrix) {
+    print_table(&name, &m.data, m.rows, m.cols);
+}
+
+pub fn print_vector(name: &[u8], v: &[f64]) {
+    print_table(&name, &v, v.len(), 1);
+}
+
+fn print_indices(name: &[u8], v: &[usize])
+    uses io
+{
+    print_str("index ");
+    print_bytes(&name);
+    for i in 0..v.len() {
+        print_str(" ");
+        print_uint(v[i] as u64);
+    }
+    println();
+}
+
+fn print_flag(name: &[u8], on: bool)
+    uses io
+{
+    print_str("index ");
+    print_bytes(&name);
+    print_str(" ");
+    print_uint(if on { 1 } else { 0 });
+    println();
+}
+
+fn begin(name: &[u8], parameter: u64)
+    uses io
+{
+    print_str("case ");
+    print_bytes(&name);
+    print_str(" ");
+    print_uint(parameter);
+    println();
+}
+
+fn number(on: bool) -> f64 {
+    if on { 1.0 } else { 0.0 }
+}
+
+/// The scalar statistics in the order that `verify.py` names.
+fn print_statistics(f: &Linear)
+    uses io
+{
+    let s = f.statistics;
+    let v = [
+        s.observations,
+        s.rank as% f64,
+        s.residual_df,
+        number(s.centred),
+        s.residual_squares,
+        s.total_squares,
+        s.explained_squares,
+        s.variance,
+        s.deviation,
+        s.r_squared,
+        s.adjusted_r_squared,
+        s.f,
+        s.f_df,
+        s.log_likelihood,
+        s.aic,
+        s.bic,
+        number(s.perfect),
+        s.condition,
+        s.weakest,
+        s.strongest,
+        s.steps as% f64,
+        number(s.settled),
+    ];
+    print_vector("statistics", &v);
+}
+
+fn print_fit(f: &Linear)
+    uses io
+{
+    print_vector("coefficients", &f.coefficients);
+    print_vector("errors", &f.errors);
+    print_vector("t", &f.t);
+    print_vector("inflation", &f.inflation);
+    print_indices("kept", &f.kept);
+    print_indices("aliased", &f.aliased);
+    print_matrix("aliases", &f.aliases);
+    print_matrix("covariance", &f.covariance);
+    print_vector("fitted", &f.fitted);
+    print_vector("residuals", &f.residuals);
+    print_vector("leverage", &f.leverage);
+    print_statistics(&f);
+}
+
+fn print_influence(f: &Linear) -> Result<(), Error>
+    uses io, alloc
+{
+    let i = ml_model_influence::influence(&f)?;
+    print_vector("standardized", &i.standardized);
+    print_vector("studentized", &i.studentized);
+    print_vector("deleted", &i.deleted);
+    print_vector("cook", &i.cook);
+    print_vector("dffits", &i.dffits);
+    Ok(())
+}
+
+fn print_robust(name: &[u8], x: &Matrix, f: &Linear, kind: Kind)
+    uses io, alloc
+{
+    match ml_model_sandwich::robust(&x, &f, kind) {
+        Ok(s) => {
+            print_matrix(&name, &s.covariance);
+            print_vector("robust_errors", &s.errors);
+            print_vector("robust_t", &s.t);
+        }
+        Err(e) => {
+            print_str("refused ");
+            print_bytes(&name);
+            print_str(" ");
+            print_uint(ml_error::status(e) as u64);
+            println();
+        }
+    }
+}
+
+pub fn show(
+    name: &[u8],
+    parameter: u64,
+    x: &Matrix,
+    y: &[f64],
+    w: &[f64],
+    weighting: Weighting,
+) -> Result<(), Error> {
+    begin(&name, parameter);
+    print_matrix("x", &x);
+    print_vector("y", &y);
+    print_vector("w", &w);
+    let copies = match weighting {
+        Weighting::Frequency => true,
+        Weighting::Precision => false,
+    };
+    print_flag("copies", copies);
+    let options = Options { tolerance: None, weighting: weighting };
+    let f = fit_weighted(&x, &y, &w, &options)?;
+    print_fit(&f);
+    print_influence(&f)?;
+    print_robust("hc0", &x, &f, Kind::Hc0);
+    print_robust("hc1", &x, &f, Kind::Hc1);
+    print_robust("hc2", &x, &f, Kind::Hc2);
+    print_robust("hc3", &x, &f, Kind::Hc3);
+    let mut points = ml_matrix::copied(&x)?;
+    disturb(&mut points.data);
+    let p = predict(&f, &points)?;
+    print_matrix("points", &points);
+    print_vector("mean", &p.mean);
+    print_vector("mean_error", &p.mean_error);
+    print_vector("new_error", &p.new_error);
+    let ridge = ml_model_ridge::Options {
+        lambda: 0.5,
+        standardize: parameter % 2 == 0,
+        weighting: weighting,
+        tolerance: None,
+    };
+    print_flag("standardize", ridge.standardize);
+    let g = ml_model_ridge::fit_weighted(&x, &y, &w, &ridge)?;
+    print_vector("ridge_coefficients", &g.fit.coefficients);
+    print_vector("ridge_errors", &g.fit.errors);
+    print_vector("ridge_penalties", &g.penalties);
+    print_vector("ridge_leverage", &g.fit.leverage);
+    print_matrix("ridge_covariance", &g.fit.covariance);
+    let s = g.fit.statistics;
+    let v = [
+        g.parameters,
+        g.gcv,
+        s.residual_squares,
+        s.total_squares,
+        s.deviation,
+        s.r_squared,
+        s.log_likelihood,
+        s.aic,
+    ];
+    print_vector("ridge_statistics", &v);
+    Ok(())
+}
+
+/// Move the elements that are not 0 or 1 by half, so that predictions are for new rows.
+fn disturb(a: &mut [f64]) {
+    for i in 0..a.len() {
+        if a[i] != 0.0 && a[i] != 1.0 && i % 3 == 0 {
+            a[i] = a[i] + 0.5;
+        }
+    }
+}

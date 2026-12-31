@@ -1,0 +1,53 @@
+use ml_extended::Power;
+use ml_sum::Pair;
+
+/// The weights that a comparison of groups gives to the times of the events.
+
+/// How much an event time counts in a comparison. `n` is the number at risk in all groups, `d`
+/// that of the events, and `S` the survival of all groups together just before the time.
+#[derive(Copy)]
+pub enum Weighting {
+    /// 1, the log-rank test (Mantel, Cox). It has the most power when one hazard is a constant
+    /// multiple of the other.
+    LogRank,
+    /// `n` (Gehan, Breslow). Early events count more, and how much depends on the cut-off times.
+    Gehan,
+    /// The square root of `n` (Tarone and Ware).
+    TaroneWare,
+    /// The product of `1 - d / (n + 1)` over the times up to and including this one (Peto and
+    /// Peto). Early events count more, whatever the cut-off times.
+    PetoPeto,
+    /// `S^a (1 - S)^b` for `a` and `b` of at least 0 (Fleming and Harrington), where `0^0` is 1.
+    /// With `b > 0` late events count more.
+    FlemingHarrington(f64, f64),
+}
+
+/// Curves of all groups together: the survival just before a time, 1 less that survival, and the
+/// product of Peto and Peto up to and including the time. When everyone at risk has the event and
+/// others enter later, the first and the last can fall below every number of binary64, so they have an
+/// exponent of their own. `gone` is a sum of positive terms and has all its digits while it is small.
+#[derive(Copy)]
+pub struct Common {
+    pub survival: Power,
+    pub gone: Pair,
+    pub peto: Power,
+}
+
+/// The curves before the first time.
+pub fn at_first() -> Common;
+
+/// The product of Peto and Peto once `d` of `n` at risk have the event. Called before `weight_of`.
+pub fn with_events(c: Common, n: u64, d: u64) -> Common;
+
+/// The survival after a time at which `d` of `n` at risk have the event. Called after `weight_of`.
+pub fn passed(c: Common, n: u64, d: u64) -> Common;
+
+/// The weight of a time with `n` at risk. Its value is 0 or between 2^-150 and 2^150. A power whose
+/// logarithm is below -700,000 is taken as `e^(-700000)`, and its exponent is then below `VANISHED`.
+pub fn weight_of(w: Weighting, c: Common, n: u64) -> Power;
+
+/// A weight with an exponent below this one says only that it is not 0.
+pub const VANISHED: i32 = -1000000;
+
+/// Whether the exponents lie between 0 and 1000.
+pub fn is_allowed(w: Weighting) -> bool;

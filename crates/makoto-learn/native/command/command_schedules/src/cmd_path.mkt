@@ -1,0 +1,188 @@
+use cmd_draft::{cut, join, put};
+use cmd_rule::{bind, capture, finish, give, when};
+use cmd_site::{emit, scheduled};
+
+pub fn pick(site: Option<Site>, part: Part, first: At, second: At) -> Pick {
+    let s = match site {
+        Some(s) => s,
+        None => {
+            return Pick { at: Span { start: 0, end: 0 }, first: first, second: second };
+        }
+    };
+    let at = match part {
+        Part::First => s.fields[0].at,
+        Part::Second => s.fields[1].at,
+        Part::Left => s.fields[0].left,
+        Part::Right => s.fields[0].right,
+    };
+    Pick { at: at, first: first, second: second }
+}
+
+/// Reads of nothing.
+fn unread() -> Reads {
+    Reads { shared: 0, before: [0, 0], after: [0, 0], returns: [0, 0] }
+}
+
+pub fn saved(d: &mut Draft, site: Option<Site>, picks: &[Pick], prefix: &[u8]) -> Reads {
+    match site {
+        Some(s) => { capture(&mut d, s.hit, &picks, &prefix) }
+        None => unread(),
+    }
+}
+
+/// The place `x` in the text at `whole`, as a place in the part of it at `outer`.
+fn within(outer: Span, x: Span) -> Span {
+    if outer.start <= x.start && x.start <= x.end {
+        Span { start: x.start - outer.start, end: x.end - outer.start }
+    } else {
+        Span { start: 0, end: 0 }
+    }
+}
+
+pub fn operands(d: &mut Draft, site: Option<Site>, picks: &[Pick], prefix: &[u8]) -> Reads {
+    let s = match site {
+        Some(s) => s,
+        None => {
+            return unread();
+        }
+    };
+    let none = Span { start: 0, end: 0 };
+    let mut moved = [Pick { at: none, first: At::Return, second: At::Return }; 2];
+    let outer = s.fields[0].at;
+    for i in 0usize..2
+        invariant d.bodies.len() == old(d).bodies.len()
+    {
+        if i < picks.len() {
+            let p = picks[i];
+            moved[i] = Pick { at: within(outer, p.at), first: p.first, second: p.second };
+        }
+    }
+    let value = cut(&mut d, s.hit, outer);
+    if picks.len() == 1 {
+        return capture_one(&mut d, value, moved[0], &prefix);
+    }
+    capture(&mut d, value, &moved, &prefix)
+}
+
+fn capture_one(d: &mut Draft, value: usize, p: Pick, prefix: &[u8]) -> Reads
+    uses alloc
+    ensures d.bodies.len() == old(d).bodies.len()
+{
+    let list = [p];
+    capture(&mut d, value, &list, &prefix)
+}
+
+pub fn ending(
+    d: &mut Draft,
+    site: Option<Site>,
+    write: Write,
+    condition: usize,
+    store: usize,
+    value: usize,
+) -> usize {
+    let s = match site {
+        Some(s) => s,
+        None => {
+            return 0;
+        }
+    };
+    let yes = give(&mut d, value);
+    finish(&mut d, write, condition, store, yes, s.no)
+}
+
+pub fn fork(d: &mut Draft, site: Option<Site>, first: usize, second: usize) -> usize {
+    let none = Pair { first: 0, second: 0 };
+    let ends = Ends { first: Some(first), second: Some(second) };
+    let done = scheduled(&mut d, site, ends, false, none, None);
+    let whole = match done {
+        Some(k) => k,
+        None => {
+            return 0;
+        }
+    };
+    let end = put(&mut d, "\n");
+    let parts = [whole, end];
+    join(&mut d, &parts)
+}
+
+pub fn kept(d: &mut Draft, site: Option<Site>, arm: usize, end: usize) -> usize {
+    let none = Pair { first: 0, second: 0 };
+    let ends = Ends {
+        first: if arm == 0 { Some(end) } else { None },
+        second: if arm == 0 { None } else { Some(end) },
+    };
+    let done = scheduled(&mut d, site, ends, false, none, None);
+    match done {
+        Some(k) => k,
+        None => 0,
+    }
+}
+
+pub fn spread(
+    d: &mut Draft,
+    site: Option<Site>,
+    family: &[u8],
+    shared: usize,
+    ends: Ends,
+    headers: Pair,
+    slot: Option<Slot>,
+) {
+    if site == None {
+        return;
+    }
+    let done = scheduled(&mut d, site, ends, false, headers, slot);
+    match done {
+        Some(k) => {
+            let end = put(&mut d, "\n");
+            let parts = [shared, k, end];
+            let code = join(&mut d, &parts);
+            emit(&mut d, site, &family, &family, code);
+        }
+        None => {}
+    }
+}
+
+pub fn fused(d: &mut Draft, site: Option<Site>) -> usize {
+    let s = match site {
+        Some(s) => s,
+        None => {
+            return 0;
+        }
+    };
+    let first = bind(&mut d, "learn_stop", s.outer.condition);
+    let name = put(&mut d, "learn_stop");
+    let own = when(&mut d, name, s.outer.block);
+    let both = [own, s.last.block];
+    let cold = join(&mut d, &both);
+    let either = put(&mut d, "learn_stop || (");
+    let close = put(&mut d, ")");
+    let parts = [either, s.last.condition, close];
+    let condition = join(&mut d, &parts);
+    let gate = when(&mut d, condition, cold);
+    let lines = [first, gate];
+    join(&mut d, &lines)
+}
+
+pub fn placed(
+    d: &mut Draft,
+    site: Option<Site>,
+    family: &[u8],
+    shared: usize,
+    ends: Pair,
+    before: usize,
+    after: usize,
+) {
+    if site == None {
+        return;
+    }
+    let both = Ends { first: Some(ends.first), second: Some(ends.second) };
+    let headers = Pair { first: 0, second: before };
+    let slot = Slot { arm: 1, at: 1, text: after };
+    spread(&mut d, site, &family, shared, both, headers, Some(slot));
+}
+
+pub fn halves(site: Option<Site>, firsts: [At; 2], seconds: [At; 2]) -> [Pick; 2] {
+    let a = pick(site, Part::Left, firsts[0], seconds[0]);
+    let z = pick(site, Part::Right, firsts[1], seconds[1]);
+    [a, z]
+}

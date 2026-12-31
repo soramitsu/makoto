@@ -1,0 +1,367 @@
+use ml_order_links::{Neighbours, nth, onward, part_of, real, set, set_real};
+use ml_random::{Rng, below, seeded};
+use ml_real::order_key;
+use ml_sort::argsort;
+use ml_vec::{copied, filled, push};
+
+pub fn as_numbered(g: &Layered) -> Result<Rows, Error> {
+    if g.count != g.layers.len() {
+        return Err(Error::Shape);
+    }
+    let layers: usize = g.depth +% 1;
+    let mut starts = filled(layers +% 1, 0usize)?;
+    for i in 0..g.layers.len() {
+        let l: usize = g.layers[i] +% 1;
+        let more: usize = nth(&starts, l) +% 1;
+        set(&mut starts, l, more);
+    }
+    let mut sum: usize = 0;
+    for l in 0..starts.len() {
+        sum = sum +% nth(&starts, l);
+        set(&mut starts, l, sum);
+    }
+    let mut next = copied(&starts)?;
+    let mut row = filled(g.layers.len(), 0usize)?;
+    let mut places = filled(g.layers.len(), 0usize)?;
+    for i in 0..g.layers.len() {
+        let l = g.layers[i];
+        let at = nth(&next, l);
+        set(&mut row, at, i);
+        set(&mut places, i, at -% nth(&starts, l));
+        set(&mut next, l, at +% 1);
+    }
+    Ok(Rows { starts: starts, row: row, places: places })
+}
+
+pub fn crossings(g: &Layered, r: &Rows) -> Result<f64, Error> {
+    let next = onward(g.count, &g.from, &g.to)?;
+    counted(&next, &r, g.depth)
+}
+
+/// The crossings of all layers, where `next` has the neighbours in the layer behind.
+fn counted(next: &Neighbours, r: &Rows, depth: usize) -> Result<f64, Error>
+    uses alloc
+{
+    let mut total: f64 = 0.0;
+    let mut tally = filled(r.row.len() +% 1, 0usize)?;
+    for l in 0..depth {
+        let mut ends: Vec<usize> = vec_new();
+        let first = nth(&r.starts, l);
+        let end = nth(&r.starts, l +% 1);
+        for k in 0..end -% first {
+            let i = nth(&r.row, first +% k);
+            // The ends of the links of a thing in rising order, so that they do not count against each other.
+            append_places(&mut ends, &next, i, &r.places)?;
+        }
+        let wide: usize = nth(&r.starts, l +% 2) -% end;
+        total += inversions(&ends, &mut tally, wide);
+    }
+    Ok(total)
+}
+
+/// Append the places of the neighbours of a thing in rising order.
+fn append_places(ends: &mut Vec<usize>, next: &Neighbours, i: usize, places: &[usize]) -> Result<
+    (),
+    Error,
+>
+    uses alloc
+{
+    let p = part_of(&next, i);
+    let from = ends.len();
+    for k in p.first..p.end {
+        push(&mut ends, nth(&places, nth(&next.others, k)))?;
+    }
+    order_tail(&mut ends, from);
+    Ok(())
+}
+
+/// Sort `xs[from..]` by insertion if it is short, and else through a heap.
+fn order_tail(xs: &mut [usize], from: usize) {
+    let n = xs.len();
+    if from > n {
+        return;
+    }
+    if n - from > 24 {
+        heap_sort(&mut xs, from);
+        return;
+    }
+    for i in from..n {
+        let mut k = i;
+        for step in 0..i -% from {
+            if k <= from || nth(&xs, k -% 1) <= nth(&xs, k) {
+                break;
+            }
+            exchange(&mut xs, k -% 1, k);
+            k = k -% 1;
+        }
+    }
+}
+
+fn exchange(xs: &mut [usize], a: usize, b: usize) {
+    let x = nth(&xs, a);
+    let y = nth(&xs, b);
+    set(&mut xs, a, y);
+    set(&mut xs, b, x);
+}
+
+fn heap_sort(xs: &mut [usize], from: usize) {
+    let n: usize = xs.len() -% from;
+    for back in 0..n / 2 {
+        sink(&mut xs, from, (n / 2) -% 1 -% back, n);
+    }
+    for back in 0..n {
+        let last: usize = n -% 1 -% back;
+        exchange(&mut xs, from, from +% last);
+        sink(&mut xs, from, 0, last);
+    }
+}
+
+/// Let an element of the heap `xs[from..from + n]` fall to its place.
+fn sink(xs: &mut [usize], from: usize, start: usize, n: usize) {
+    let mut i = start;
+    for step in 0..64u32 {
+        let mut c: usize = 2 *% i +% 1;
+        if c >= n {
+            return;
+        }
+        if c +% 1 < n && nth(&xs, from +% c) < nth(&xs, from +% c +% 1) {
+            c = c +% 1;
+        }
+        if nth(&xs, from +% c) <= nth(&xs, from +% i) {
+            return;
+        }
+        exchange(&mut xs, from +% i, from +% c);
+        i = c;
+    }
+}
+
+/// How many pairs of `xs` stand in falling order, by a binary indexed tree over the values, which are below `wide`.
+fn inversions(xs: &[usize], tally: &mut [usize], wide: usize) -> f64 {
+    for i in 0..tally.len() {
+        if i > wide {
+            break;
+        }
+        tally[i] = 0;
+    }
+    let mut total: f64 = 0.0;
+    for back in 0..xs.len() {
+        let x = xs[xs.len() - 1 - back];
+        // Those behind it that are smaller.
+        let mut i = x;
+        let mut below_: usize = 0;
+        for step in 0..64u32 {
+            if i == 0 {
+                break;
+            }
+            below_ = below_ +% nth(&tally, i);
+            i = i & (i -% 1);
+        }
+        total += below_ as% f64;
+        i = x +% 1;
+        for step in 0..64u32 {
+            if i > wide || i == 0 {
+                break;
+            }
+            let more: usize = nth(&tally, i) +% 1;
+            set(&mut tally, i, more);
+            i = i +% (i & (0usize -% i));
+        }
+    }
+    total
+}
+
+/// Sort a layer by the mean places of the neighbours that `near` has. A thing without one keeps its place.
+fn sort_layer(r: &mut Rows, near: &Neighbours, l: usize) -> Result<(), Error>
+    uses alloc
+{
+    let first = nth(&r.starts, l);
+    let n: usize = nth(&r.starts, l +% 1) -% first;
+    let mut keys: Vec<i64> = vec_new();
+    let mut old_: Vec<usize> = vec_new();
+    for k in 0..n {
+        let i = nth(&r.row, first +% k);
+        push(&mut old_, i)?;
+        push(&mut keys, order_key(mean_place(&near, &r.places, i, k as% f64)))?;
+    }
+    let rank = argsort(&keys)?;
+    for k in 0..n {
+        let i = nth(&old_, nth(&rank, k));
+        set(&mut r.row, first +% k, i);
+        set(&mut r.places, i, k);
+    }
+    Ok(())
+}
+
+fn mean_place(near: &Neighbours, places: &[usize], i: usize, own: f64) -> f64 {
+    let p = part_of(&near, i);
+    if p.first >= p.end {
+        return own;
+    }
+    let mut sum: f64 = 0.0;
+    for k in p.first..p.end {
+        sum += nth(&places, nth(&near.others, k)) as% f64;
+    }
+    sum / ((p.end - p.first) as% f64)
+}
+
+pub fn untangled(g: &Layered, starts: usize) -> Result<Ordered, Error> {
+    let next = onward(g.count, &g.from, &g.to)?;
+    let before = onward(g.count, &g.to, &g.from)?;
+    let mut best = as_numbered(&g)?;
+    let mut least = counted(&next, &best, g.depth)?;
+    let mut rng = seeded(7);
+    for round in 0..starts +% 1 {
+        if least == 0.0 {
+            break;
+        }
+        let mut r = as_numbered(&g)?;
+        if round > 0 {
+            shuffle_rows(&mut r, &mut rng);
+        }
+        let found = improve(&mut r, &next, &before, g.depth)?;
+        if found < least {
+            least = found;
+            best = r;
+        }
+    }
+    Ok(Ordered { rows: best, crossings: least })
+}
+
+fn shuffle_rows(r: &mut Rows, rng: &mut Rng) {
+    for l in 0..r.starts.len() {
+        let first = nth(&r.starts, l);
+        let n: usize = nth(&r.starts, l +% 1) -% first;
+        if l +% 1 < r.starts.len() {
+            for back in 0..n {
+                let k: usize = n -% 1 -% back;
+                let draw = below(&mut rng, (k as u64) % 0xffffffff + 1);
+                let j = draw as usize;
+                exchange(&mut r.row, first +% k, first +% j);
+            }
+            for k in 0..n {
+                let i = nth(&r.row, first +% k);
+                set(&mut r.places, i, k);
+            }
+        }
+    }
+}
+
+/// Sweep and exchange until nothing gets better, and return the crossings of what `r` is then.
+fn improve(r: &mut Rows, next: &Neighbours, before: &Neighbours, depth: usize) -> Result<f64, Error>
+    uses alloc
+{
+    let mut least = counted(&next, &r, depth)?;
+    let mut row = copied(&r.row)?;
+    for turn in 0..12u32 {
+        let start = least;
+        // Sweeps can make things worse, so the best order is kept.
+        let mut idle: u32 = 0;
+        for round in 0..40u32 {
+            for l in 0..depth {
+                if round % 2 == 0 {
+                    sort_layer(&mut r, &before, l +% 1)?;
+                } else {
+                    sort_layer(&mut r, &next, depth -% 1 -% l)?;
+                }
+            }
+            let now = counted(&next, &r, depth)?;
+            if now < least {
+                least = now;
+                row = copied(&r.row)?;
+                idle = 0;
+            } else {
+                idle = idle +% 1;
+            }
+            if idle >= 4 || least == 0.0 {
+                break;
+            }
+        }
+        restore(&mut r, &row);
+        for pass in 0..200u32 {
+            let gain = exchanges(&mut r, &next, &before, depth)?;
+            if gain == 0.0 {
+                break;
+            }
+            least = least - gain;
+        }
+        row = copied(&r.row)?;
+        if least >= start || least == 0.0 {
+            break;
+        }
+    }
+    restore(&mut r, &row);
+    counted(&next, &r, depth)
+}
+
+/// Take over the order `row`.
+fn restore(r: &mut Rows, row: &[usize]) {
+    for l in 0..r.starts.len() {
+        let first = nth(&r.starts, l);
+        let n: usize = nth(&r.starts, l +% 1) -% first;
+        if l +% 1 < r.starts.len() {
+            for k in 0..n {
+                let i = nth(&row, first +% k);
+                set(&mut r.row, first +% k, i);
+                set(&mut r.places, i, k);
+            }
+        }
+    }
+}
+
+/// Go through all pairs of neighbours once, change the places of those that then have fewer crossings, and return how many crossings
+/// that removed.
+fn exchanges(r: &mut Rows, next: &Neighbours, before: &Neighbours, depth: usize) -> Result<
+    f64,
+    Error,
+>
+    uses alloc
+{
+    let mut gain: f64 = 0.0;
+    for l in 0..depth +% 1 {
+        let first = nth(&r.starts, l);
+        let n: usize = nth(&r.starts, l +% 1) -% first;
+        for k in 0..n {
+            if k > 0 {
+                let u = nth(&r.row, first +% k -% 1);
+                let v = nth(&r.row, first +% k);
+                let mut more: f64 = 0.0;
+                for side in 0..2u32 {
+                    let mut a: Vec<usize> = vec_new();
+                    let mut b: Vec<usize> = vec_new();
+                    if side == 0 {
+                        append_places(&mut a, &next, u, &r.places)?;
+                        append_places(&mut b, &next, v, &r.places)?;
+                    } else {
+                        append_places(&mut a, &before, u, &r.places)?;
+                        append_places(&mut b, &before, v, &r.places)?;
+                    }
+                    // Links of the first that end behind links of the second cross them, and the others would after a change.
+                    more += pairs_above(&a, &b) - pairs_above(&b, &a);
+                }
+                if more > 0.0 {
+                    gain += more;
+                    exchange(&mut r.row, first +% k -% 1, first +% k);
+                    set(&mut r.places, v, k -% 1);
+                    set(&mut r.places, u, k);
+                }
+            }
+        }
+    }
+    Ok(gain)
+}
+
+/// How many pairs of a number in `a` and a smaller one in `b` there are. Both lists rise.
+fn pairs_above(a: &[usize], b: &[usize]) -> f64 {
+    let mut total: f64 = 0.0;
+    let mut j: usize = 0;
+    for i in 0..a.len() {
+        for step in 0..b.len() {
+            if j >= b.len() || nth(&b, j) >= a[i] {
+                break;
+            }
+            j = j +% 1;
+        }
+        total += j as% f64;
+    }
+    total
+}

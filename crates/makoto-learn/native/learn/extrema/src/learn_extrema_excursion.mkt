@@ -1,0 +1,69 @@
+use learn_extrema_types::{MAX_COUNT, checked_read, score};
+use learn_failure::refuse;
+
+impl ExcursionSink for LastRun {
+    fn excursion(&mut self, e: Excursion) -> Result<(), Failure>
+        uses io, alloc
+    {
+        self.start = e.start;
+        self.end = e.end;
+        Ok(())
+    }
+}
+
+/// A run with one more reading, which meets the threshold by `above`.
+fn extended(
+    run: Option<Excursion>,
+    direction: Direction,
+    reading: Observation,
+    over: u16,
+) -> Excursion
+    requires reading.count <= 256
+{
+    let mut e: Excursion = match run {
+        Some(old_run) => old_run,
+        None => Excursion { start: reading.time, end: reading.time, best: reading, excess: 0 },
+    };
+    e.end = reading.time +% 1;
+    e.excess = e.excess +% (over as u128);
+    if e.best.count > 256 || score(direction, reading.count) > score(direction, e.best.count) {
+        e.best = reading;
+    }
+    e
+}
+
+pub fn excursions<T: Reader, S: ExcursionSink>(
+    len: usize,
+    direction: Direction,
+    threshold: u16,
+    read: &mut T,
+    emit: &mut S,
+) -> Result<(), Failure> {
+    if len == 0 || threshold > MAX_COUNT {
+        return Err(
+            refuse(
+                Error::Domain,
+                "excursions need a nonempty recording and a threshold in 0..=256",
+            ),
+        );
+    }
+    let cutoff: u16 = score(direction, threshold);
+    let mut current: Option<Excursion> = None;
+    for time in 0..len {
+        let count = checked_read(&mut read, time)?;
+        let s: u16 = score(direction, count);
+        if s < cutoff {
+            if let Some(run) = current {
+                emit.excursion(run)?;
+            }
+            current = None;
+        } else {
+            let reading = Observation { time: time, count: count };
+            current = Some(extended(current, direction, reading, s - cutoff));
+        }
+    }
+    if let Some(run) = current {
+        emit.excursion(run)?;
+    }
+    Ok(())
+}

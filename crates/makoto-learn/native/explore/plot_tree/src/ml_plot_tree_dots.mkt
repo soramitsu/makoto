@@ -1,0 +1,292 @@
+use ml_diagram_curve::{clock, wave};
+use ml_diagram_place::{Crowd, crowd, take_disc};
+use ml_diagram_text::is_empty;
+use ml_geometry::{Point, Rect, point, quarter};
+use ml_label::Label;
+use ml_paint::{Rgba, outlined, pen, stroke};
+use ml_path::Path;
+use ml_plot_tree::{at, index};
+use ml_plot_tree_look::{Way, has_kids, node_color};
+use ml_plot_tree_names::{dot_names, names_of, place};
+use ml_plot_tree_spread::{Spread, dots, rings};
+use ml_real::{INFINITY, TAU, clamp, max, min};
+use ml_shapes::circle;
+use ml_sort::argsort;
+use ml_vec::{filled, push};
+
+/// How far the names of the nodes without parts reach behind each level, and nothing for a level with none.
+fn reaches(p: &Plan, labels: &[Label], gap: f64) -> Result<Vec<f64>, Error>
+    uses alloc
+{
+    let mut out = filled(p.deepest +% 1, 0.0)?;
+    for i in 0..labels.len() {
+        if !has_kids(&p, i) && !is_empty(&labels[i]) {
+            let d = index(&p.depths, i);
+            if d < out.len() {
+                out[d] = max(out[d], labels[i].width + gap);
+            }
+        }
+    }
+    Ok(out)
+}
+
+pub fn dotted_tree(
+    s: &mut Sheet,
+    st: &Stage,
+    fonts: &[Loaded],
+    ty: Type,
+    t: &Tree,
+    p: &Plan,
+    o: &TreeOptions,
+) -> Result<(), Error> {
+    let area = st.area;
+    let names = names_of(&fonts, ty, &t, 14.0 * ty.size)?;
+    let row = 0.5 * 1.2 * ty.size;
+    let most = 0.5 * o.theme.marker;
+    let after = reaches(&p, &names.labels, 2.0 * most + 0.4 * ty.size)?;
+    let middle = point(0.5 * (area.left + area.right), 0.5 * (area.bottom + area.top));
+    let m = match o.way {
+        Way::Around => rings(
+            &p,
+            middle,
+            0.5 * min(area.right - area.left, area.top - area.bottom) - most,
+            &after,
+        )?,
+        Way::Down => dots(&p, area, 2.0 * row + 2.0 * most, &after, row, false)?,
+        Way::Across => dots(
+            &p,
+            area,
+            before_root(&names.labels, area, most, ty.size),
+            &after,
+            row,
+            true,
+        )?,
+    };
+    // Dots of neighbours do not overlap where the tree is not denser than a point for each.
+    let radii = radii_of(&p, &m, o.way, most)?;
+    let r = least_of(&radii, most);
+    let mut page = crowd(area, 8.0)?;
+    dot_links(&mut s, &mut page, &t.parents, &p, &m, middle, r, &o)?;
+    paint_dots(&mut s, &mut page, &st, &t, &p, &m, &radii, r, &o)?;
+    dot_names(&mut s, &mut page, &fonts, &t, &p, &m, &radii, &names, &o, ty)
+}
+
+/// The radius of the dots of each level: 36 hundredths of the least distance of two of them, from half a point to `most`.
+fn radii_of(p: &Plan, m: &Spread, way: Way, most: f64) -> Result<Vec<f64>, Error>
+    uses alloc
+{
+    let mut keys: Vec<i64> = vec_new();
+    for i in 0..m.points.len() {
+        push(&mut keys, ml_real::order_key(across_of(&p, &m, way, i)))?;
+    }
+    let order = argsort(&keys)?;
+    let mut last = filled(p.deepest +% 1, 0.0 - INFINITY)?;
+    let mut out = filled(p.deepest +% 1, most)?;
+    for k in 0..order.len() {
+        narrow(&mut out, &mut last, index(&p.depths, order[k]), across_of(&p, &m, way, order[k]));
+    }
+    Ok(out)
+}
+
+/// Where a node stands in its level.
+fn across_of(p: &Plan, m: &Spread, way: Way, i: usize) -> f64 {
+    let c = place(&m.points, i);
+    match way {
+        Way::Around => TAU * at(&m.turns, i) * m.pitch * (index(&p.depths, i) as% f64),
+        Way::Down => c.x,
+        Way::Across => c.y,
+    }
+}
+
+fn narrow(out: &mut [f64], last: &mut [f64], d: usize, x: f64) {
+    if d < out.len() && d < last.len() {
+        out[d] = min(out[d], max(0.36 * (x - last[d]), 0.5));
+        last[d] = x;
+    }
+}
+
+fn least_of(xs: &[f64], most: f64) -> f64 {
+    let mut least = most;
+    for i in 0..xs.len() {
+        least = min(least, xs[i]);
+    }
+    least
+}
+
+/// The room at the left for the name of the whole, if it takes no more than a quarter of the width.
+fn before_root(labels: &[Label], area: Rect, most: f64, size: f64) -> f64 {
+    if labels.len() > 0 {
+        let w = labels[0].width + 0.4 * size;
+        if w <= 0.25 * (area.right - area.left) {
+            return w + 2.0 * most;
+        }
+    }
+    2.0 * most
+}
+
+/// Draw the links from dot to dot, and note where they run.
+fn dot_links(
+    s: &mut Sheet,
+    page: &mut Crowd,
+    parents: &[usize],
+    p: &Plan,
+    m: &Spread,
+    middle: Point,
+    r: f64,
+    o: &TreeOptions,
+) -> Result<(), Error>
+    uses alloc
+{
+    let mut path = Path::new();
+    for i in 0..m.points.len() {
+        if i > 0 {
+            dot_link(&mut path, &mut page, &p, &m, index(&parents, i), i, middle, o.way)?;
+        }
+    }
+    s.scene.draw(&path, stroke(o.theme.quiet, min(0.9 * o.theme.axis, 0.8 * r)));
+    Ok(())
+}
+
+fn dot_link(
+    path: &mut Path,
+    page: &mut Crowd,
+    p: &Plan,
+    m: &Spread,
+    parent: usize,
+    i: usize,
+    middle: Point,
+    way: Way,
+) -> Result<(), Error>
+    uses alloc
+{
+    let a = place(&m.points, parent);
+    let b = place(&m.points, i);
+    path.move_to(a.x, a.y);
+    match way {
+        Way::Around => {
+            let d = index(&p.depths, parent) as% f64;
+            let u = at(&m.turns, i);
+            // From the whole a link goes straight.
+            let from = if d > 0.0 { at(&m.turns, parent) } else { u };
+            swirl(&mut path, &mut page, middle, d * m.pitch, (d + 1.0) * m.pitch, from, u)?;
+        }
+        Way::Down => {
+            wave(&mut path, a, b, true);
+            note_wave(&mut page, a, b, true)?;
+        }
+        Way::Across => {
+            wave(&mut path, a, b, false);
+            note_wave(&mut page, a, b, false)?;
+        }
+    }
+    Ok(())
+}
+
+/// The share of the way across that a link has made after the share `x` of the way between the levels.
+fn eased(x: f64) -> f64 {
+    x * x * (3.0 - 2.0 * x)
+}
+
+/// Continue `path` from one ring to the next one, while the clock place goes from `from` to `to` by `eased`. The curve is made of cubic
+/// pieces of at most 12 degrees that have its directions at their ends.
+fn swirl(
+    path: &mut Path,
+    page: &mut Crowd,
+    middle: Point,
+    r0: f64,
+    r1: f64,
+    from: f64,
+    to: f64,
+) -> Result<(), Error>
+    uses alloc
+{
+    let parts = clamp(1.0 + f64_ceil(30.0 * f64_abs(to - from)), 1.0, 40.0);
+    let n = parts as% usize;
+    let step = 1.0 / parts;
+    let mut d = clock(from);
+    let mut x0: f64 = 0.0;
+    for i in 0..n {
+        let x1 = if i + 1 == n { 1.0 } else { (i as% f64 + 1.0) * step };
+        let e = clock(from + eased(x1) * (to - from));
+        let ra = r0 + x0 * (r1 - r0);
+        let rb = r0 + x1 * (r1 - r0);
+        // A third of the derivative by the share of the way, outward and clockwise.
+        let third = step / 3.0;
+        let out = (r1 - r0) * third;
+        let ca = TAU * ra * 6.0 * x0 * (1.0 - x0) * (to - from) * third;
+        let cb = TAU * rb * 6.0 * x1 * (1.0 - x1) * (to - from) * third;
+        path.curve_to(
+            middle.x + (ra + out) * d.cos + ca * d.sin,
+            middle.y + (ra + out) * d.sin - ca * d.cos,
+            middle.x + (rb - out) * e.cos - cb * e.sin,
+            middle.y + (rb - out) * e.sin + cb * e.cos,
+            middle.x + rb * e.cos,
+            middle.y + rb * e.sin,
+        );
+        d = e;
+        x0 = x1;
+    }
+    let long = r1 - r0 + TAU * r1 * f64_abs(to - from);
+    let marks = clamp(f64_ceil(long / 1.5), 1.0, 400.0);
+    for i in 0..marks as% usize {
+        let x = (i as% f64 + 0.5) / marks;
+        let e = clock(from + eased(x) * (to - from));
+        let r = r0 + x * (r1 - r0);
+        take_disc(&mut page, middle.x + r * e.cos, middle.y + r * e.sin, 1.0)?;
+    }
+    Ok(())
+}
+
+/// Note the places of a curve of `ml_diagram_curve::wave`.
+fn note_wave(page: &mut Crowd, a: Point, b: Point, upright: bool) -> Result<(), Error>
+    uses alloc
+{
+    let long = f64_abs(b.x - a.x) + f64_abs(b.y - a.y);
+    let marks = clamp(f64_ceil(long / 1.2), 1.0, 600.0);
+    for i in 0..marks as% usize {
+        let x = (i as% f64 + 0.5) / marks;
+        // Both arms of the curve end in the middle between the levels.
+        let along = 1.5 * x * (1.0 - x) + x * x * x;
+        let side = eased(x);
+        if upright {
+            take_disc(&mut page, a.x + side * (b.x - a.x), a.y + along * (b.y - a.y), 1.0)?;
+        } else {
+            take_disc(&mut page, a.x + along * (b.x - a.x), a.y + side * (b.y - a.y), 1.0)?;
+        }
+    }
+    Ok(())
+}
+
+fn paint_dots(
+    s: &mut Sheet,
+    page: &mut Crowd,
+    st: &Stage,
+    t: &Tree,
+    p: &Plan,
+    m: &Spread,
+    radii: &[f64],
+    r: f64,
+    o: &TreeOptions,
+) -> Result<(), Error>
+    uses alloc
+{
+    let mut sizes: Vec<f64> = vec_new();
+    let mut colors: Vec<Rgba> = vec_new();
+    for i in 0..m.points.len() {
+        push(&mut colors, node_color(&st.paint, &t, &p, &o.theme, i))?;
+        let own = at(&radii, index(&p.depths, i));
+        push(&mut sizes, own)?;
+        take_disc(&mut page, m.points[i].x, m.points[i].y, own)?;
+    }
+    let mut dot = Path::new();
+    circle(&mut dot, 0.0, 0.0, 1.0);
+    let shape = s.scene.symbol(&dot);
+    // An outline would hide most of a small dot.
+    let style = if r >= 1.0 {
+        outlined(o.theme.ink, pen(o.theme.paper, min(0.5, 0.25 * r)))
+    } else {
+        ml_paint::fill(o.theme.ink)
+    };
+    s.scene.varied(shape, &m.points, &sizes, &colors, style);
+    Ok(())
+}

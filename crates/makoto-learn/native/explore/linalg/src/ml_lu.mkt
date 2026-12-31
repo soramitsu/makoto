@@ -1,0 +1,456 @@
+use ml_condition::{System, reciprocal, substitute};
+use ml_linalg::{least, step_end};
+use ml_matrix::{copied, diagonal_of, is_valid, zeros};
+use ml_matrix_cells::{copy, rows_fit, strip_fits, swap_rows};
+use ml_matrix_product::{Strip, add_product, add_transposed, whole};
+use ml_matrix_triangular::{lower_many, upper_many};
+use ml_real::{frexp, ldexp};
+use ml_sum::{Pair, accumulate, accumulate_product, total};
+use ml_vec::{filled, identity, product, row_fits};
+use ml_vector::{add_scaled, all_finite, largest_abs};
+
+/// The columns that are eliminated together. The number does not change the result.
+const BLOCK: usize = 64;
+
+/// 2^-53.
+const UNIT: f64 = 1.1102230246251565e-16;
+
+/// The first row from `j` on with the largest magnitude in column `j`.
+fn pivot_row(a: &[f64], n: usize, j: usize) -> usize
+    requires a.len() == n * n && j < n
+    ensures j <= result
+    ensures result < n
+{
+    let mut at = j;
+    let mut best = -1.0;
+    for i in j..n
+        invariant j <= at && at < n
+    {
+        let v = f64_abs(a[i * n + j]);
+        if v > best {
+            best = v;
+            at = i;
+        }
+    }
+    at
+}
+
+/// Divide column `j` by the pivot and subtract the products with row `j` from the columns
+/// before `end`.
+fn eliminate(a: &mut [f64], n: usize, j: usize, end: usize)
+    requires a.len() == n * n && j < end && end <= n
+{
+    let pivot = a[j * n + j];
+    for i in j + 1..n {
+        proof {
+            row_fits(j as int, i as int, n as int);
+            row_fits(i as int, n as int, n as int);
+        }
+        let from = j * n;
+        let at = i * n;
+        // Under a pivot of zero the whole column is zero, and stays.
+        let l = if pivot == 0.0 { a[at + j] } else { a[at + j] / pivot };
+        a[at + j] = l;
+        add_scaled(-l, &a[from + j + 1..from + end], &mut a[at + j + 1..at + end]);
+    }
+}
+
+fn exchange(order: &mut [usize], i: usize, j: usize)
+    requires i < order.len() && j < order.len()
+{
+    let t = order[i];
+    order[i] = order[j];
+    order[j] = t;
+}
+
+/// Factor the columns `top` to `end` of the rows from `top` on, and exchange whole rows. The
+/// parity of all exchanges so far.
+fn panel(a: &mut [f64], n: usize, order: &mut [usize], odd: bool, top: usize, end: usize) -> bool
+    requires a.len() == n * n && order.len() == n && top <= end && end <= n
+{
+    let mut parity = odd;
+    for j in top..end {
+        let p = pivot_row(&a, n, j);
+        if p != j {
+            swap_rows(&mut a, n, n, j, p);
+            exchange(&mut order, j, p);
+            parity = !parity;
+        }
+        eliminate(&mut a, n, j, end);
+    }
+    parity
+}
+
+/// The rows `top` to `end` of `U` in the columns from `end` on.
+fn finish_rows(a: &mut [f64], n: usize, top: usize, end: usize)
+    requires a.len() == n * n && top <= end && end <= n
+{
+    for i in top..end {
+        proof {
+            rows_fit(top as int, i as int, n as int, n as int);
+            row_fits(i as int, n as int, n as int);
+        }
+        let at = i * n;
+        add_transposed(
+            -1.0,
+            &a[top * n..at],
+            Strip { cols: n, left: end },
+            &a[at + top..at + i],
+            &mut a[at + end..at + n],
+        );
+    }
+}
+
+/// Copy the rows from `end` on of `L` in the columns `top` to `end` into `rows`.
+fn save(a: &[f64], n: usize, top: usize, end: usize, rows: &mut [f64], nb: usize)
+    requires a.len() == n * n && top <= end && end <= n && end - top <= nb
+    requires rows.len() == n * nb
+{
+    let h = end - top;
+    for i in end..n {
+        proof {
+            strip_fits(i as int, n as int, n as int, top as int, end as int);
+            strip_fits(i as int, n as int, nb as int, 0, h as int);
+        }
+        copy(&a[i * n + top..i * n + end], &mut rows[i * nb..i * nb + h]);
+    }
+}
+
+/// Subtract the products of the new columns and rows from the rest of the matrix.
+fn update_rest(a: &mut [f64], n: usize, top: usize, end: usize, rows: &[f64], nb: usize)
+    requires a.len() == n * n && top <= end && end <= n && end - top <= nb
+    requires rows.len() == n * nb
+{
+    proof {
+        rows_fit(top as int, end as int, n as int, n as int);
+        rows_fit(end as int, n as int, n as int, n as int);
+        rows_fit(end as int, n as int, n as int, nb as int);
+    }
+    let part = Strip { cols: n, left: end };
+    add_product(
+        -1.0,
+        &rows[end * nb..n * nb],
+        whole(nb),
+        &a[top * n..end * n],
+        part,
+        &mut a[end * n..n * n],
+        part,
+        n - end,
+        end - top,
+        n - end,
+    );
+}
+
+/// Factor `a` in place, `nb` columns at a time. Whether the number of exchanges is odd.
+fn reduce(a: &mut [f64], n: usize, order: &mut [usize], rows: &mut [f64], nb: usize) -> bool
+    requires a.len() == n * n && order.len() == n && nb > 0 && rows.len() == n * nb
+{
+    let mut odd = false;
+    let mut top: usize = 0;
+    while top < n
+        invariant top <= n
+        decreases n - top
+    {
+        let end = step_end(top, nb, n);
+        let parity = panel(&mut a, n, &mut order, odd, top, end);
+        odd = parity;
+        finish_rows(&mut a, n, top, end);
+        save(&a, n, top, end, &mut rows, nb);
+        update_rest(&mut a, n, top, end, &rows, nb);
+        top = end;
+    }
+    odd
+}
+
+/// The factors with the estimate of the condition number.
+fn judged(factors: Matrix, n: usize, order: Vec<usize>, odd: bool, size: f64) -> Result<Lu, Error>
+    uses alloc
+    requires shaped(factors, n as int, n as int) && order.len() == n
+    ensures match result {
+        Ok(f) => shaped(f.factors, n as int, n as int) && f.order.len() == n,
+        Err(_) => true,
+    }
+{
+    match reciprocal(&factors.data, n, System::Lu, &order, size) {
+        Ok(r) => Ok(Lu { factors: factors, order: order, odd: odd, reciprocal_condition: r }),
+        Err(e) => Err(e),
+    }
+}
+
+/// Factor a square matrix in place.
+fn reduced(a: &mut Matrix, n: usize, order: &mut [usize]) -> Result<bool, Error>
+    uses alloc
+    requires shaped(a, n as int, n as int) && order.len() == n
+    ensures shaped(a, n as int, n as int)
+{
+    if n == 0 {
+        return Ok(false);
+    }
+    let nb = least(n, BLOCK);
+    let mut rows = zeros(n, nb)?;
+    let odd = reduce(&mut a.data, n, &mut order, &mut rows.data, nb);
+    Ok(odd)
+}
+
+pub fn factor(a: &Matrix) -> Result<Lu, Error> {
+    let n = a.rows;
+    if !is_valid(&a) || a.cols != n {
+        return Err(Error::Shape);
+    }
+    if !all_finite(&a.data) {
+        return Err(Error::Domain);
+    }
+    let size = ml_matrix_columns::norm_one(&a)?;
+    let mut factors = copied(&a)?;
+    let mut order = identity(n)?;
+    let odd = reduced(&mut factors, n, &mut order)?;
+    if !all_finite(&factors.data) {
+        return Err(Error::Domain);
+    }
+    judged(factors, n, order, odd, size)
+}
+
+/// Whether the parts of `f` fit together, for a matrix of `n` rows.
+fn fits(f: &Lu, n: usize) -> bool
+    ensures result ==> valid_for(f, n as int)
+{
+    is_valid(&f.factors) && f.factors.rows == n && f.factors.cols == n && f.order.len() == n
+}
+
+spec fn valid_for(f: Lu, n: int) -> bool {
+    shaped(f.factors, n, n) && f.order.len() == n
+}
+
+/// Whether the pivots can divide.
+fn regular(a: &[f64], n: usize) -> bool
+    requires a.len() == n * n
+{
+    for i in 0..n {
+        if a[i * n + i] == 0.0 {
+            return false;
+        }
+    }
+    true
+}
+
+fn solved(f: &Lu, b: &[f64], transposed: bool) -> Result<Vec<f64>, Error>
+    uses alloc
+    ensures match result {
+        Ok(x) => x.len() == b.len(),
+        Err(_) => true,
+    }
+{
+    let n = b.len();
+    if !fits(&f, n) {
+        return Err(Error::Shape);
+    }
+    if !regular(&f.factors.data, n) {
+        return Err(Error::Domain);
+    }
+    let mut x = ml_vec::copied(&b)?;
+    let mut spare = filled(n, 0.0)?;
+    substitute(&f.factors.data, n, System::Lu, &f.order, transposed, &mut x, &mut spare);
+    if !all_finite(&x) {
+        return Err(Error::Domain);
+    }
+    Ok(x)
+}
+
+pub fn solve(f: &Lu, b: &[f64]) -> Result<Vec<f64>, Error> {
+    if f.reciprocal_condition < UNIT {
+        return Err(Error::Domain);
+    }
+    solved(&f, &b, false)
+}
+
+pub fn solve_anyway(f: &Lu, b: &[f64]) -> Result<Vec<f64>, Error> {
+    solved(&f, &b, false)
+}
+
+pub fn solve_transposed(f: &Lu, b: &[f64]) -> Result<Vec<f64>, Error> {
+    if f.reciprocal_condition < UNIT {
+        return Err(Error::Domain);
+    }
+    solved(&f, &b, true)
+}
+
+/// Row `i` of `x` is row `order[i]` of `b`.
+fn gather_rows(b: &[f64], n: usize, width: usize, order: &[usize], x: &mut [f64])
+    requires b.len() == n * width && x.len() == n * width && order.len() == n
+{
+    for i in 0..n {
+        let k = order[i];
+        if k < n {
+            proof {
+                row_fits(i as int, n as int, width as int);
+                row_fits(k as int, n as int, width as int);
+            }
+            copy(&b[k * width..k * width + width], &mut x[i * width..i * width + width]);
+        }
+    }
+}
+
+/// Solve for the rows of `x`, which are in the order of the factors.
+fn finish_many(a: &[f64], n: usize, x: &mut [f64], width: usize)
+    requires a.len() == n * n && x.len() == n * width
+{
+    lower_many(&a, n, n, true, &mut x, n, width);
+    upper_many(&a, n, n, false, &mut x, n, width);
+}
+
+pub fn solve_many(f: &Lu, b: &Matrix) -> Result<Matrix, Error> {
+    let n = b.rows;
+    if !is_valid(&b) || !fits(&f, n) {
+        return Err(Error::Shape);
+    }
+    if f.reciprocal_condition < UNIT || !regular(&f.factors.data, n) {
+        return Err(Error::Domain);
+    }
+    let mut x = zeros(n, b.cols)?;
+    gather_rows(&b.data, n, b.cols, &f.order, &mut x.data);
+    finish_many(&f.factors.data, n, &mut x.data, b.cols);
+    if !all_finite(&x.data) {
+        return Err(Error::Domain);
+    }
+    proof {
+        assert shaped(x, b.rows as int, b.cols as int);
+    }
+    Ok(x)
+}
+
+pub fn inverse(f: &Lu) -> Result<Matrix, Error> {
+    let one = ml_matrix::identity(f.factors.rows)?;
+    solve_many(&f, &one)
+}
+
+/// The product of the elements with a separate exponent, times `sign`.
+fn multiplied(d: &[f64], sign: f64) -> f64 {
+    let mut m = sign;
+    let mut e: i64 = 0;
+    for i in 0..d.len() {
+        let s = frexp(d[i]);
+        let t = frexp(m * s.fraction);
+        m = t.fraction;
+        e = e +% s.exponent as i64 +% t.exponent as i64;
+    }
+    // Beyond these exponents the value is 0 or infinite.
+    if e > 3000 {
+        return ldexp(m, 3000);
+    }
+    if e < -3000 {
+        return ldexp(m, -3000);
+    }
+    ldexp(m, e as i32)
+}
+
+/// Replace the elements by the logarithms of their magnitudes. The sign of their product.
+fn logarithms(d: &mut [f64]) -> f64 {
+    let mut sign = 1.0;
+    for i in 0..d.len() {
+        if d[i] == 0.0 {
+            sign = 0.0;
+        } else if d[i] < 0.0 {
+            sign = -sign;
+        }
+        d[i] = ml_log::ln(f64_abs(d[i]));
+    }
+    sign
+}
+
+pub fn determinant(f: &Lu) -> Result<Determinant, Error> {
+    if !fits(&f, f.factors.rows) {
+        return Err(Error::Shape);
+    }
+    let mut d = diagonal_of(&f.factors)?;
+    let turn = if f.odd { -1.0 } else { 1.0 };
+    let value = multiplied(&d, turn);
+    let sign = logarithms(&mut d);
+    Ok(Determinant { sign: turn * sign, log_magnitude: ml_sum::sum(&d), value: value })
+}
+
+/// `r = b - A x`, each element summed as if with twice the precision.
+fn residual(a: &[f64], n: usize, x: &[f64], b: &[f64], r: &mut [f64])
+    requires a.len() == n * n && x.len() == n && b.len() == n && r.len() == n
+{
+    for i in 0..n {
+        proof {
+            row_fits(i as int, n as int, n as int);
+        }
+        r[i] = residual_of(&a[i * n..i * n + n], &x, b[i]);
+    }
+}
+
+fn residual_of(row: &[f64], x: &[f64], b: f64) -> f64
+    requires row.len() == x.len()
+{
+    let mut s = Pair { hi: b, lo: 0.0 };
+    for j in 0..x.len() {
+        accumulate_product(&mut s, -row[j], x[j]);
+    }
+    total(s)
+}
+
+/// What the corrections did.
+#[derive(Copy)]
+struct Course {
+    steps: usize,
+    converged: bool,
+}
+
+/// Correct `x` in place. `r` and `spare` are working storage.
+fn refine(
+    a: &[f64],
+    lu: &[f64],
+    n: usize,
+    order: &[usize],
+    b: &[f64],
+    x: &mut [f64],
+    r: &mut [f64],
+    spare: &mut [f64],
+) -> Course
+    requires a.len() == n * n && lu.len() == n * n && order.len() == n && b.len() == n
+    requires x.len() == n && r.len() == n && spare.len() == n
+{
+    let mut last = largest_abs(&x);
+    for k in 0..10usize {
+        residual(&a, n, &x, &b, &mut r);
+        substitute(&lu, n, System::Lu, &order, false, &mut r, &mut spare);
+        let size = largest_abs(&r);
+        if size <= 2.0 * UNIT * largest_abs(&x) {
+            add_scaled(1.0, &r, &mut x);
+            return Course { steps: k + 1, converged: true };
+        }
+        if !(size <= 0.5 * last) {
+            return Course { steps: k, converged: false };
+        }
+        add_scaled(1.0, &r, &mut x);
+        last = size;
+    }
+    Course { steps: 10, converged: false }
+}
+
+/// Correct the first solution `x`.
+fn refined(a: &Matrix, f: &Lu, n: usize, b: &[f64], x: Vec<f64>) -> Result<Refined, Error>
+    uses alloc
+    requires shaped(a, n as int, n as int) && valid_for(f, n as int)
+    requires b.len() == n && x.len() == n
+    ensures match result {
+        Ok(r) => r.x.len() == n,
+        Err(_) => true,
+    }
+{
+    let mut r = filled(n, 0.0)?;
+    let mut spare = filled(n, 0.0)?;
+    let mut y = x;
+    let c = refine(&a.data, &f.factors.data, n, &f.order, &b, &mut y, &mut r, &mut spare);
+    Ok(Refined { x: y, steps: c.steps, converged: c.converged })
+}
+
+pub fn solve_refined(a: &Matrix, f: &Lu, b: &[f64]) -> Result<Refined, Error> {
+    let n = b.len();
+    if !is_valid(&a) || a.rows != n || a.cols != n || !fits(&f, n) {
+        return Err(Error::Shape);
+    }
+    let x = solve(&f, &b)?;
+    refined(&a, &f, n, &b, x)
+}

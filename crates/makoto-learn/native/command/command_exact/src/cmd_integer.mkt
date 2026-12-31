@@ -1,0 +1,269 @@
+use learn_exact_integer::{bits, magnitude};
+use ml_error::Error;
+use ml_text::is_digit;
+use ml_vec::push;
+
+/// 10^18, the largest power of ten whose digits a word always holds.
+const TEN: BigInt = 1000000000000000000;
+const WORD: BigInt = 18446744073709551616;
+
+pub fn decimal(s: &[u8]) -> Option<BigInt> {
+    if s.len() == 0 {
+        return None;
+    }
+    let from: usize = if s[0] == 43 || s[0] == 45 { 1 } else { 0 };
+    if from >= s.len() {
+        return None;
+    }
+    let mut n: BigInt = 0;
+    let mut part: u64 = 0;
+    let mut scale: u64 = 1;
+    for i in from..s.len() {
+        let c = s[i];
+        if !is_digit(c) {
+            return None;
+        }
+        part = part *% 10 +% ((c - 48) as u64);
+        scale = scale *% 10;
+        if scale == 1000000000000000000 {
+            n = n * TEN + (part as BigInt);
+            part = 0;
+            scale = 1;
+        }
+    }
+    n = n * (scale as BigInt) + (part as BigInt);
+    Some(if s[0] == 45 { -n } else { n })
+}
+
+/// A remainder as a word.
+fn word(n: BigInt) -> u64 {
+    if n < 0 || n > 18446744073709551615 { 0 } else { n as u64 }
+}
+
+/// `a / p` rounded down for `a >= 0`, and 0 when `p` is not positive.
+fn share(a: BigInt, p: BigInt) -> BigInt {
+    if p > 0 { a / p } else { 0 }
+}
+
+/// 10^18 and its repeated squares, up to the first one whose square exceeds `n`.
+fn powers(n: BigInt) -> Result<Vec<BigInt>, Error>
+    uses alloc
+{
+    let size: u64 = bits(n);
+    let mut out: Vec<BigInt> = vec_new();
+    let mut last: BigInt = TEN;
+    push(&mut out, last)?;
+    for round in 0..20u32 {
+        // A number of `k` bits is at least 2^(k - 1).
+        if bits(last) > size / 2 + size % 2 {
+            return Ok(out);
+        }
+        last = last * last;
+        push(&mut out, last)?;
+    }
+    Err(Error::Limit)
+}
+
+/// Every part as its quotient and its remainder by `p`.
+fn halved(parts: &[BigInt], p: BigInt) -> Result<Vec<BigInt>, Error>
+    uses alloc
+{
+    let mut out: Vec<BigInt> = vec_new();
+    for i in 0..parts.len() {
+        let high = share(parts[i], p);
+        push(&mut out, high)?;
+        push(&mut out, parts[i] - high * p)?;
+    }
+    Ok(out)
+}
+
+/// The groups of 18 digits of `n >= 0`, most significant first, with zeros in front. Halving the
+/// digits of every part costs far less than dividing by 10^18 once for each group.
+fn groups(n: BigInt, scales: &[BigInt]) -> Result<Vec<BigInt>, Error>
+    uses alloc
+{
+    let mut parts: Vec<BigInt> = vec_new();
+    push(&mut parts, n)?;
+    for k in 0..scales.len() {
+        let next = halved(&parts, scales[scales.len() - 1 - k])?;
+        parts = next;
+    }
+    Ok(parts)
+}
+
+fn split(n: BigInt) -> Result<Vec<BigInt>, Error>
+    uses alloc
+{
+    let scales = powers(n)?;
+    groups(n, &scales)
+}
+
+pub fn put_decimal(n: BigInt, b: &mut Buffer) {
+    if n < 0 {
+        b.byte(45);
+    }
+    let size: BigInt = magnitude(n);
+    if size < TEN {
+        b.uint(word(size));
+        return;
+    }
+    let parts = split(size);
+    match parts {
+        Ok(v) => put_groups(&v, &mut b),
+        Err(_) => {
+            b.full = true;
+        }
+    }
+}
+
+fn is_fine(r: &Result<(), Error>) -> bool {
+    match r {
+        Ok(_) => true,
+        Err(_) => false,
+    }
+}
+
+/// Append groups of 18 digits without the zeros in front.
+fn put_groups(parts: &[BigInt], b: &mut Buffer)
+    uses alloc
+    ensures b.data.len() >= old(b).data.len()
+{
+    let mut begun = false;
+    for k in 0..parts.len()
+        invariant b.data.len() >= old(b).data.len()
+    {
+        if begun {
+            b.padded(word(parts[k]), 18);
+        } else if parts[k] > 0 {
+            b.uint(word(parts[k]));
+            begun = true;
+        }
+    }
+}
+
+/// Append the lowest `size` bytes of a word.
+fn put_word(w: u64, size: usize, b: &mut Buffer)
+    uses alloc
+    ensures b.data.len() >= old(b).data.len()
+{
+    let mut rest = w;
+    for i in 0..size
+        invariant b.data.len() >= old(b).data.len()
+    {
+        b.byte((rest % 256) as u8);
+        rest = rest / 256;
+    }
+}
+
+pub fn put_big(n: BigInt, b: &mut Buffer) {
+    let mut rest: BigInt = magnitude(n);
+    let size: u64 = bits(rest) / 8 + (if bits(rest) % 8 > 0 { 1 } else { 0 });
+    b.byte(if n < 0 { 1 } else { 0 });
+    put_word(size, 4, &mut b);
+    if size > 4294967295 {
+        b.full = true;
+        return;
+    }
+    for i in 0..size / 8
+        invariant b.data.len() >= old(b).data.len()
+    {
+        put_word(word(rest % WORD), 8, &mut b);
+        rest = rest >> 64;
+    }
+    put_word(word(rest % WORD), (size % 8) as usize, &mut b);
+}
+
+pub fn put_fixed(n: BigInt, size: usize, b: &mut Buffer) {
+    // `>>` rounds down, and `& ` of a negative number is that of its two's complement.
+    let low: BigInt = n & 18446744073709551615;
+    let high: BigInt = (n >> 64) & 18446744073709551615;
+    if size <= 8 {
+        put_word(word(low), size, &mut b);
+    } else {
+        put_word(word(low), 8, &mut b);
+        put_word(word(high), size - 8, &mut b);
+    }
+}
+
+/// The word in up to 8 bytes from `at` on.
+fn read(s: &[u8], at: usize, size: usize) -> u64
+    requires size <= 8
+{
+    let mut w: u64 = 0;
+    for k in 0..size {
+        let i: usize = size - 1 - k;
+        if at < s.len() && i < s.len() - at {
+            w = w *% 256 +% (s[at + i] as u64);
+        }
+    }
+    w
+}
+
+pub fn fixed(s: &[u8], at: usize, size: usize, signed: bool) -> Option<BigInt> {
+    if at > s.len() || size > s.len() - at {
+        return None;
+    }
+    if size == 0 {
+        return Some(0);
+    }
+    let low: usize = if size <= 8 { size } else { 8 };
+    let mut n: BigInt = read(&s, at, low) as BigInt;
+    if size > 8 {
+        n = n + ((read(&s, at + 8, size - 8) as BigInt) << 64);
+    }
+    if signed && s[at + size - 1] >= 128 {
+        n = n - (1BigInt << ((size * 8) as u32));
+    }
+    Some(n)
+}
+
+/// The number whose digits in base 2^64 are `words`, least significant first. Joining pairs of
+/// equal width keeps the cost near linear.
+fn joined(words: &mut [BigInt]) -> BigInt {
+    let mut left: usize = words.len();
+    let mut width: u32 = 64;
+    if left == 0 {
+        return 0;
+    }
+    while left > 1
+        invariant 1 <= left && left <= words.len()
+        decreases left
+    {
+        let half: usize = left / 2;
+        for i in 0..half {
+            words[i] = words[2 * i] + (words[2 * i + 1] << width);
+        }
+        if left % 2 == 1 {
+            words[half] = words[left - 1];
+        }
+        left = left - half;
+        width = width *% 2;
+    }
+    words[0]
+}
+
+pub fn big(s: &[u8], at: usize) -> Option<Found> {
+    if at >= s.len() || s.len() - at < 5 {
+        return None;
+    }
+    let size = read(&s, at + 1, 4);
+    let from: usize = at + 5;
+    if s[at] > 1 || size > (s.len() - from) as u64 {
+        return None;
+    }
+    let size: usize = size as usize;
+    let mut words: Vec<BigInt> = vec_new();
+    let mut fine = true;
+    for i in 0..size / 8 + 1 {
+        let start: usize = from +% i *% 8;
+        let whole: bool = i < size / 8;
+        let part = read(&s, start, if whole { 8 } else { size % 8 });
+        let kept = push(&mut words, part as BigInt);
+        fine = fine && is_fine(&kept);
+    }
+    if !fine {
+        return None;
+    }
+    let n = joined(&mut words);
+    Some(Found { value: if s[at] == 1 { -n } else { n }, end: from + size })
+}

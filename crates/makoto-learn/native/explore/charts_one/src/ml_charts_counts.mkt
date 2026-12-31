@@ -1,0 +1,310 @@
+use ml_buffer::Buffer;
+use ml_charts_calendar::{period_edges, period_for, period_name, write_day};
+use ml_charts_data::{as_numbers, by_count, gathered, occurring, present, reordered};
+use ml_charts_page::{
+    Hold,
+    blank,
+    end_for_texts,
+    height_for_rows,
+    laid_out,
+    note_width,
+    plain_name,
+    row_name,
+    say_counts,
+    tell,
+    tell_all,
+    title_from,
+    upright_name,
+    whole_ticks,
+    write_at,
+    y_label_from,
+};
+use ml_charts_text::{count, counted, percent};
+use ml_plot_scale::Scale;
+use ml_plot_theme::{column, hue};
+use ml_real::{max, min};
+use ml_stats_histogram::histogram_within;
+use ml_vec::push;
+
+pub fn count_options() -> CountOptions {
+    CountOptions {
+        theme: column(),
+        most: 12,
+        ordered: true,
+        empty: false,
+        grow: true,
+        stated: true,
+    }
+}
+
+pub fn period_options() -> PeriodOptions {
+    PeriodOptions { theme: column(), most: 60, period: None, stated: true }
+}
+
+/// The levels as they are, for a function that takes them.
+fn all_of(l: &Levels) -> Result<Levels, Error>
+    uses alloc
+{
+    let mut own: Vec<usize> = vec_new();
+    for i in 0..l.names.len() {
+        push(&mut own, i)?;
+    }
+    reordered(&l, &own)
+}
+
+/// The levels as they are drawn.
+fn arranged(l: &Levels, o: CountOptions) -> Result<Levels, Error>
+    uses alloc
+{
+    let there = if o.empty { all_of(&l)? } else { occurring(&l)? };
+    let few = gathered(there, if o.most < 2 { 2 } else { o.most })?;
+    if !o.ordered {
+        return Ok(few);
+    }
+    let order = by_count(&few)?;
+    if few.others == 0 {
+        return reordered(&few, &order);
+    }
+    // The others stand last, however many they are.
+    let last = few.names.len() -% 1;
+    let own = with_last(&order, last)?;
+    reordered(&few, &own)
+}
+
+/// The positions of `order` with `last` at the end.
+fn with_last(order: &[usize], last: usize) -> Result<Vec<usize>, Error>
+    uses alloc
+{
+    let mut out: Vec<usize> = vec_new();
+    for i in 0..order.len() {
+        if order[i] != last {
+            push(&mut out, order[i])?;
+        }
+    }
+    push(&mut out, last)?;
+    Ok(out)
+}
+
+pub fn counts(l: &Levels, o: CountOptions) -> Result<Figure, Error> {
+    let mut f = Figure::new(o.theme);
+    if o.grow {
+        let a = arranged(&l, o)?;
+        f.theme.height = height_for_rows(&o.theme, a.names.len(), 2.1);
+    }
+    counts_on(&mut f, &l, o)?;
+    Ok(f)
+}
+
+fn total(xs: &[usize]) -> usize {
+    let mut n: usize = 0;
+    for i in 0..xs.len() {
+        n = n +% xs[i];
+    }
+    n
+}
+
+/// Bars, their texts and the widths of these.
+struct Bars {
+    heights: Vec<f64>,
+    texts: Vec<Vec<u8>>,
+    widths: Vec<f64>,
+}
+
+fn bars_of(l: &Levels, t: &Theme) -> Result<Bars, Error>
+    uses alloc
+{
+    let mut out = Bars { heights: vec_new(), texts: vec_new(), widths: vec_new() };
+    let all = total(&l.counts);
+    for i in 0..l.counts.len() {
+        let mut b = Buffer::new();
+        count(&mut b, l.counts[i]);
+        b.text(" (");
+        percent(&mut b, l.counts[i], all);
+        b.text(")");
+        let text = b.finish()?;
+        push(&mut out.widths, note_width(&t, &text)? + 0.9 * t.small)?;
+        push(&mut out.texts, text)?;
+        push(&mut out.heights, l.counts[i] as% f64)?;
+    }
+    Ok(out)
+}
+
+fn row_names(f: &mut Figure, names: &[Vec<u8>]) -> Result<(), Error>
+    uses alloc
+{
+    let t = f.theme;
+    for i in 0..names.len() {
+        let name = row_name(&names[i], &t)?;
+        f.x_name(&name);
+    }
+    Ok(())
+}
+
+pub fn counts_on(f: &mut Figure, l: &Levels, o: CountOptions) -> Result<(), Error> {
+    let t = f.theme;
+    let name = upright_name(&l.name, &t)?;
+    f.x_label(&name);
+    let a = arranged(&l, o)?;
+    let all = total(&a.counts);
+    if o.stated {
+        let mut b = Buffer::new();
+        say_counts(&mut b, all, l.missing, 0);
+        title_from(&mut f, b);
+    }
+    describe_counts(&mut f, &l, &a, all, o.ordered, o.empty);
+    if all == 0 {
+        blank(&mut f, "No values");
+        return Ok(());
+    }
+    let bars = bars_of(&a, &t)?;
+    f.sideways();
+    f.y_label("Count");
+    let n = a.names.len() as% f64;
+    if n < 4.0 {
+        // The room of four bars, so that one to three are not thicker than those of other charts.
+        f.x_range(n / 2.0 - 2.5, n / 2.0 + 1.5);
+    }
+    row_names(&mut f, &a.names)?;
+    f.bars(&bars.heights);
+    f.color(hue(&t, 0));
+    f.fade(0.75);
+    f.y_range(0.0, end_for_texts(&bars.heights, &bars.widths, 0.5 * t.width));
+    // The names take a part of the page that is known only now.
+    let first = laid_out(&f, f.here)?;
+    let long = first.area.right - first.area.left;
+    let end = end_for_texts(&bars.heights, &bars.widths, long);
+    f.y_range(0.0, end);
+    whole_ticks(&mut f, end, long);
+    let place = laid_out(&f, f.here)?;
+    if place.area.top - place.area.bottom < 1.2 * t.small * max(n, 4.0) {
+        tell(&mut f, "The numbers are not written since the bars are too thin.");
+        return Ok(());
+    }
+    for i in 0..bars.texts.len() {
+        if i < bars.heights.len() {
+            write_at(
+                &mut f,
+                &place,
+                i as% f64,
+                bars.heights[i],
+                0.4 * t.small,
+                0.0,
+                Hold::Left,
+                &bars.texts[i],
+            );
+        }
+    }
+    Ok(())
+}
+
+fn describe_counts(f: &mut Figure, l: &Levels, a: &Levels, all: usize, ordered: bool, empty: bool)
+    uses alloc
+{
+    let mut b = Buffer::new();
+    b.text("Counts of ");
+    plain_name(&mut b, &l.name);
+    b.text(": ");
+    counted(&mut b, all, "value");
+    if l.missing > 0 {
+        b.text(", ");
+        count(&mut b, l.missing);
+        b.text(" missing");
+    }
+    b.text(". Shares are parts of the values that are not missing.");
+    let mut unused: usize = 0;
+    for i in 0..l.counts.len() {
+        if l.counts[i] == 0 && !empty {
+            unused = unused +% 1;
+        }
+    }
+    if unused > 0 {
+        b.byte(32);
+        counted(&mut b, unused, "level");
+        b.text(" without a value left out.");
+    }
+    if a.others > 0 {
+        b.text(" Of ");
+        count(&mut b, a.names.len() -% 1 +% a.others);
+        b.text(" levels the ");
+        count(&mut b, a.names.len() -% 1);
+        b.text(" most frequent are shown, and the last bar stands for all the others.");
+    }
+    if ordered {
+        b.text(" The bars are ordered by their lengths.");
+    }
+    tell_all(&mut f, b);
+}
+
+pub fn periods(x: &Numbers, o: PeriodOptions) -> Result<Figure, Error> {
+    let mut f = Figure::new(o.theme);
+    periods_on(&mut f, &x, o)?;
+    Ok(f)
+}
+
+/// Whether no time has a time of day.
+fn whole_days(xs: &[f64]) -> bool {
+    for i in 0..xs.len() {
+        if xs[i] != f64_floor(xs[i]) {
+            return false;
+        }
+    }
+    true
+}
+
+pub fn periods_on(f: &mut Figure, x: &Numbers, o: PeriodOptions) -> Result<(), Error> {
+    f.x_label(&x.name);
+    let xs = present(&x)?;
+    if o.stated {
+        let mut b = Buffer::new();
+        say_counts(&mut b, x.used, x.missing, x.infinite);
+        title_from(&mut f, b);
+    }
+    if xs.len() == 0 {
+        blank(&mut f, "No values");
+        return Ok(());
+    }
+    let e = ml_stats::extent(&xs)?;
+    let bars = max(12.0, min(2.0 * f64_sqrt(xs.len() as% f64), o.most as% f64)) as% usize;
+    let p = match o.period {
+        Some(own) => own,
+        None => period_for(e.low, e.high, bars, whole_days(&xs)),
+    };
+    let edges = period_edges(p, e.low, e.high)?;
+    let h = histogram_within(&xs, &edges)?;
+    let heights = as_numbers(&h.counts)?;
+    let t = f.theme;
+    let c = hue(&t, 0);
+    f.x_scale(Scale::Date);
+    f.histogram(&edges, &heights);
+    f.color(c);
+    f.fade(0.75);
+    let mut b = Buffer::new();
+    b.text("Count per ");
+    period_name(&mut b, p);
+    y_label_from(&mut f, b);
+    describe_periods(&mut f, &x, p, e.low, e.high);
+    Ok(())
+}
+
+fn describe_periods(f: &mut Figure, x: &Numbers, p: Period, low: f64, high: f64)
+    uses alloc
+{
+    let mut b = Buffer::new();
+    b.text("Values of ");
+    plain_name(&mut b, &x.name);
+    b.text(" per ");
+    period_name(&mut b, p);
+    b.text(": ");
+    counted(&mut b, x.used, "value");
+    b.text(" from ");
+    write_day(&mut b, low);
+    b.text(" to ");
+    write_day(&mut b, high);
+    if x.missing > 0 {
+        b.text(", ");
+        count(&mut b, x.missing);
+        b.text(" missing");
+    }
+    b.text(". The first and the last period can be incomplete.");
+    tell_all(&mut f, b);
+}

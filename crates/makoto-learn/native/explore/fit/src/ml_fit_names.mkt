@@ -1,0 +1,162 @@
+use ml_fit_result::Reason;
+
+pub fn family_name(b: &mut Buffer, f: Family) {
+    match f {
+        Family::Normal => b.text("normal"),
+        Family::LogNormal => b.text("log-normal"),
+        Family::Exponential => b.text("exponential"),
+        Family::Gamma => b.text("gamma"),
+        Family::Beta => b.text("beta"),
+        Family::ChiSquared => b.text("chi-squared"),
+        Family::Student => b.text("Student's t"),
+        Family::Fisher => b.text("F"),
+        Family::Uniform => b.text("uniform"),
+        Family::Binomial(_) => b.text("binomial"),
+        Family::Poisson => b.text("Poisson"),
+        _ => later_name(&mut b, f),
+    }
+}
+
+/// The families after these.
+fn later_name(b: &mut Buffer, f: Family)
+    uses alloc
+    ensures b.data.len() >= old(b).data.len()
+{
+    match f {
+        Family::Weibull => b.text("Weibull"),
+        Family::Logistic => b.text("logistic"),
+        Family::Laplace => b.text("Laplace"),
+        Family::Gumbel => b.text("Gumbel (largest)"),
+        Family::GumbelSmallest => b.text("Gumbel (smallest)"),
+        Family::Pareto => b.text("Pareto"),
+        Family::Cauchy => b.text("Cauchy"),
+        Family::InverseGaussian => b.text("inverse Gaussian"),
+        Family::ExtremeValue => b.text("extreme value"),
+        Family::NegativeBinomial => b.text("negative binomial"),
+        _ => b.text("geometric"),
+    }
+}
+
+/// The names of three parameters.
+fn one_of(b: &mut Buffer, i: usize, first: &[u8], second: &[u8], third: &[u8])
+    uses alloc
+    ensures b.data.len() >= old(b).data.len()
+{
+    if i == 0 {
+        b.text(&first);
+    } else if i == 1 {
+        b.text(&second);
+    } else if i == 2 {
+        b.text(&third);
+    }
+}
+
+pub fn parameter_name(b: &mut Buffer, f: Family, i: usize) {
+    match f {
+        Family::Normal => one_of(&mut b, i, "mean", "standard deviation", ""),
+        Family::LogNormal => one_of(
+            &mut b,
+            i,
+            "mean of the logarithm",
+            "standard deviation of the logarithm",
+            "",
+        ),
+        Family::Exponential => one_of(&mut b, i, "scale", "", ""),
+        Family::Beta => one_of(&mut b, i, "first shape", "second shape", ""),
+        Family::ChiSquared => one_of(&mut b, i, "degrees of freedom", "", ""),
+        Family::Student => one_of(&mut b, i, "degrees of freedom", "location", "scale"),
+        Family::Fisher => one_of(
+            &mut b,
+            i,
+            "first degrees of freedom",
+            "second degrees of freedom",
+            "",
+        ),
+        Family::Uniform => one_of(&mut b, i, "lower end", "upper end", ""),
+        Family::Binomial(_) => one_of(&mut b, i, "probability", "", ""),
+        Family::Poisson => one_of(&mut b, i, "mean", "", ""),
+        _ => later_parameter(&mut b, f, i),
+    }
+}
+
+/// The families after these.
+fn later_parameter(b: &mut Buffer, f: Family, i: usize)
+    uses alloc
+    ensures b.data.len() >= old(b).data.len()
+{
+    match f {
+        Family::Gamma => one_of(&mut b, i, "shape", "scale", ""),
+        Family::Weibull => one_of(&mut b, i, "shape", "scale", ""),
+        Family::Pareto => one_of(&mut b, i, "shape", "scale", ""),
+        Family::InverseGaussian => one_of(&mut b, i, "mean", "shape", ""),
+        Family::ExtremeValue => one_of(&mut b, i, "shape", "location", "scale"),
+        Family::NegativeBinomial => one_of(&mut b, i, "size", "mean", ""),
+        Family::Geometric => one_of(&mut b, i, "probability", "", ""),
+        _ => one_of(&mut b, i, "location", "scale", ""),
+    }
+}
+
+pub fn outcome_words(b: &mut Buffer, f: Family, o: Outcome) {
+    match o {
+        Outcome::Maximum => b.text("The estimates have the greatest likelihood."),
+        Outcome::LocalMaximum => {
+            b.text("The likelihood has no greatest value for this family, because it is infinite ");
+            b.text(
+                "at an end of the range of the parameters. The estimates are its highest other ",
+            );
+            b.text("maximum.");
+        }
+        Outcome::AtEnd => {
+            b.text("The likelihood is greatest where a parameter lies at an end of its range. ");
+            b.text("That parameter has no standard error.");
+        }
+        Outcome::Stopped => {
+            b.text("The search stopped before it reached a maximum. The estimates are the best ");
+            b.text("parameters that it saw.");
+        }
+        Outcome::Without(r) => reason_words(&mut b, f, r),
+    }
+}
+
+fn reason_words(b: &mut Buffer, f: Family, r: Reason)
+    uses alloc
+    ensures b.data.len() >= old(b).data.len()
+{
+    match r {
+        Reason::Impossible => {
+            b.text("An observation lies outside the range of the family or at its end, so there ");
+            b.text("are no estimates.");
+        }
+        Reason::AllEqual => {
+            b.text("All observations are equal, and the likelihood grows without limit as the ");
+            b.text("distribution contracts to them.");
+        }
+        Reason::Tied => {
+            b.text("Half or more of the observations are equal, and the likelihood grows without ");
+            b.text("limit as the distribution contracts to them.");
+        }
+        Reason::Flat => {
+            b.text(
+                "The truncated range allows a single number, so the likelihood is the same for ",
+            );
+            b.text("all parameters.");
+        }
+        Reason::Grows(i) => endless(&mut b, f, i, "grows"),
+        Reason::Falls(i) => endless(&mut b, f, i, "falls"),
+        Reason::NotOffered => {
+            b.text("This family is estimated only from numbers that were all seen, without a ");
+            b.text("truncated range.");
+        }
+    }
+}
+
+fn endless(b: &mut Buffer, f: Family, i: usize, how: &[u8])
+    uses alloc
+    ensures b.data.len() >= old(b).data.len()
+{
+    b.text("The likelihood has no maximum. It rises as long as this parameter ");
+    b.text(&how);
+    b.text(": ");
+    parameter_name(&mut b, f, i);
+    b.text(".");
+}

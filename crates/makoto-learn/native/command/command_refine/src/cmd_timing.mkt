@@ -1,0 +1,60 @@
+use cmd_claim::entry;
+use cmd_host::{incomplete, request};
+use cmd_value::{Value, field, float_bits, put_key, put_map, put_text, put_uint, unsigned};
+use ml_buffer::Buffer;
+
+const TIME: u8 = 14;
+
+/// The numbers of an answer.
+fn timing(v: &Value) -> Option<Timing> {
+    let median = match field(&v, 0, "candidate_ns") {
+        Some(k) => float_bits(&v, k),
+        None => None,
+    };
+    let maximum = match field(&v, 0, "max_candidate_ns") {
+        Some(k) => float_bits(&v, k),
+        None => None,
+    };
+    let rows = match field(&v, 0, "rows") {
+        Some(k) => unsigned(&v, k),
+        None => None,
+    };
+    let longest = match field(&v, 0, "candidate_max_ns") {
+        Some(k) => unsigned(&v, k),
+        None => None,
+    };
+    match median {
+        Some(a) => match maximum {
+            Some(b) => match rows {
+                Some(n) => Some(Timing { median: a, maximum: b, rows: n, longest: longest }),
+                None => None,
+            },
+            None => None,
+        },
+        None => None,
+    }
+}
+
+pub fn time(candidate: u64) -> Result<Timed, Error> {
+    let mut b = Buffer::new();
+    put_map(&mut b, 2);
+    put_key(&mut b, "candidate");
+    put_uint(&mut b, candidate);
+    put_key(&mut b, "kind");
+    put_text(&mut b, "refinement");
+    let v = request(TIME, b)?;
+    let reason = entry(&v, "error")?;
+    match reason {
+        Some(s) => {
+            return Ok(Timed::Refused(s));
+        }
+        None => {}
+    }
+    match timing(&v) {
+        Some(t) => Ok(Timed::Done(t)),
+        None => {
+            let why = incomplete();
+            Err(why)
+        }
+    }
+}

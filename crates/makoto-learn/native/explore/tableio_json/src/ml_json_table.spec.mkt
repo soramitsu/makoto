@@ -1,0 +1,172 @@
+use ml_buffer::Buffer;
+use ml_delimited_cells::Notes;
+use ml_error::Error;
+use ml_json_scan::Limits;
+use ml_json_text::Wrong;
+use ml_table::{Table, sound};
+
+/// Tables from JSON.
+///
+/// The kind of a column follows from all its cells by the rules of `ml_delimited_read`: integers
+/// when every number is one and fits an `i64`, reals when some has a point or an exponent, truth
+/// values, and texts or a category for all else. In a column of texts, numbers and the words
+/// `true` and `false` stand as they were written. `null` is a missing cell, and so is a key that a
+/// record does not have.
+
+/// How a table lies in a JSON text.
+#[derive(Copy)]
+pub enum Shape {
+    /// Found out by these rules. An array is `Rows` when its first value is an array, and
+    /// `Records` otherwise. An object is `Columns` when it has a member, all its members are
+    /// arrays and nothing follows it, and it is the first of `Lines` otherwise. `Report::shape`
+    /// tells which it was. A single line whose members are all arrays needs `Lines` to be stated.
+    Detect,
+    /// `[{"a": 1, "b": 2}, {"a": 3}]`
+    Records,
+    /// Records one after the other without an array around them, each beginning on a new line.
+    Lines,
+    /// `{"a": [1, 3], "b": [2, null]}`, with arrays of the same length.
+    Columns,
+    /// `[[1, 2], [3, null]]`, with arrays of the same length.
+    Rows,
+}
+
+/// How to read. Start from `options()` and change fields.
+pub struct Options {
+    pub shape: Shape,
+    /// Where the table is in a larger document, as a path by RFC 6901 such as `/data/items`. Empty
+    /// for the whole text. The rest of the document is checked, apart from keys that repeat, and
+    /// passed over. An object there is `Columns` or a single record.
+    pub path: Vec<u8>,
+    /// Whether the first of `Rows` has the names of the columns. They are `column_1` and so on
+    /// otherwise.
+    pub header: bool,
+    /// Whether a string is taken for what a cell of a delimited file with the same text would be:
+    /// `"12"` for a number, `"true"` for a truth value and `"NA"` for a missing one. A string is a
+    /// text otherwise.
+    pub infer: bool,
+    /// Strings that stand for a missing value, separated by line feeds. An empty list means none,
+    /// or with `infer` the usual words of `ml_delimited_look::words`.
+    pub missing: Vec<u8>,
+    /// Whether the members of an object in a record become columns of their own, named with a
+    /// point between the keys as in `address.city`. The object stays one text otherwise.
+    pub flatten: bool,
+    /// The most labels of a category. 0 keeps texts as texts.
+    pub categories: usize,
+    /// How deep a text may go, and whether `NaN` and `Infinity` are allowed. A `NaN` is a missing
+    /// cell.
+    pub limits: Limits,
+}
+
+/// Any shape, the whole text, strings as texts, nested objects flattened, categories of up to 1000
+/// labels, and nesting up to 512 levels.
+pub fn options() -> Options
+    ensures result.flatten && !result.infer && result.categories == 1000;
+
+example options() == Options {
+    shape: Shape::Detect,
+    path: [],
+    header: false,
+    infer: false,
+    missing: [],
+    flatten: true,
+    categories: 1000,
+    limits: Limits { depth: 512, extended: false },
+};
+example options() != Options {
+    shape: Shape::Detect,
+    path: [],
+    header: false,
+    infer: true,
+    missing: [],
+    flatten: true,
+    categories: 1000,
+    limits: Limits { depth: 512, extended: false },
+};
+
+/// What is wrong and where: the byte offset, the line and the character in it, and the row of the
+/// table that was being read or was read last. All but the first are counted from 1. The row is 0
+/// outside of the table.
+#[derive(Copy)]
+pub struct Defect {
+    pub what: Wrong,
+    pub position: usize,
+    pub line: usize,
+    pub column: usize,
+    pub row: usize,
+}
+
+/// What `read` found out. It is filled in as far as the reading went, also on failure.
+pub struct Report {
+    pub shape: Shape,
+    pub rows: usize,
+    /// Arrays, and objects that were not flattened, which became texts. They hold what stands
+    /// between the brackets in the file, byte for byte.
+    pub nested: usize,
+    /// Objects without members in a record that is flattened. Nothing in the table shows them.
+    pub hollow: usize,
+    pub defect: Defect,
+    /// What was seen in each column.
+    pub columns: Vec<Notes>,
+}
+
+pub fn report() -> Report
+    ensures result.rows == 0 && result.columns.len() == 0;
+
+example report() == Report {
+    shape: Shape::Detect,
+    rows: 0,
+    nested: 0,
+    hollow: 0,
+    defect: Defect { what: Wrong::Nothing, position: 0, line: 0, column: 0, row: 0 },
+    columns: [],
+};
+example report() != Report {
+    shape: Shape::Detect,
+    rows: 1,
+    nested: 0,
+    hollow: 0,
+    defect: Defect { what: Wrong::Nothing, position: 0, line: 0, column: 0, row: 0 },
+    columns: [],
+};
+
+/// Read a table.
+///
+/// Columns stand in the order in which their keys appear first. Names are made different as in
+/// `ml_delimited_layout::distinct_names`: an empty key gives `column_3`, and `{"a.b": 1, "a":
+/// {"b": 2}}` gives `a.b` and `a.b_2`. A key that holds objects in some records and `null` in
+/// others has no column of its own. A number beyond the range of `f64` makes its column one of
+/// texts.
+///
+/// Malformed text is `Error::Format` with the byte position, and `r.defect` says more. So is a
+/// text that is no table of the shape, a key that stands twice in a record or in an object that is
+/// flattened, and columns or rows of different lengths. Keys within arrays are not compared.
+pub fn read(s: &[u8], o: &Options, r: &mut Report) -> Result<Table, Error>
+    uses alloc
+    ensures match result {
+        Ok(t) => sound(t),
+        Err(_) => true,
+    };
+
+/// `read` with the usual options and no report.
+pub fn read_table(s: &[u8]) -> Result<Table, Error>
+    uses alloc
+    ensures match result {
+        Ok(t) => sound(t),
+        Err(_) => true,
+    };
+
+/// Append a sentence about a defect, such as `row 3, line 4, character 17: a key has no colon`.
+/// Nothing is written when there is none.
+pub fn explain(b: &mut Buffer, d: &Defect)
+    uses alloc
+    ensures b.data.len() >= old(b).data.len();
+
+example explain(
+    Buffer { data: [65], full: false } => Buffer { data: [65], full: false },
+    Defect { what: Wrong::Nothing, position: 0, line: 0, column: 0, row: 0 },
+);
+example explain(
+    Buffer { data: [65], full: false } => Buffer { data: [], full: false },
+    Defect { what: Wrong::Nothing, position: 0, line: 0, column: 0, row: 0 },
+) forbids ();

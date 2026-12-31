@@ -1,0 +1,169 @@
+use ml_exp::exp;
+use ml_manifold_graph::joined;
+use ml_manifold_lanczos::Effort;
+use ml_manifold_laplacian::harmonics;
+use ml_matrix::from_vec;
+use ml_neighbors::{is_linked, link};
+use ml_sum::sum;
+use ml_vec::{filled, product, push};
+
+pub fn spectral_default() -> SpectralConfig {
+    SpectralConfig {
+        dims: 2,
+        reach: Reach::Nearest(10),
+        metric: Metric::Euclidean,
+        weight: Weight::One,
+        broken: Broken::Refuse,
+    }
+}
+
+/// The mean length of the edges at each point.
+fn scales(g: &Links, n: usize) -> Result<Vec<f64>, Error>
+    uses alloc
+{
+    let mut out: Vec<f64> = vec_new();
+    for i in 0..n {
+        if i >= g.offsets.len() || g.offsets.len() - i < 2 {
+            return Err(Error::Shape);
+        }
+        let from = g.offsets[i];
+        let end = g.offsets[i + 1];
+        if from > end || end > g.distances.len() {
+            return Err(Error::Shape);
+        }
+        let s = if from < end {
+            sum(&g.distances[from..end]) / ((end - from) as% f64)
+        } else {
+            0.0
+        };
+        push(&mut out, s)?;
+    }
+    Ok(out)
+}
+
+fn weight_of(d: f64, how: Weight, a: f64, b: f64) -> f64 {
+    if d == 0.0 {
+        return 1.0;
+    }
+    match how {
+        Weight::One => 1.0,
+        Weight::Heat(s) => {
+            let v = d / s;
+            exp(-0.5 * (v * v))
+        }
+        Weight::Local => exp(-(d / a) * (d / b)),
+    }
+}
+
+fn weigh_all(g: &Links, how: Weight, s: &[f64], out: &mut [f64]) -> bool
+    ensures out.len() == old(out).len()
+{
+    let mut good = true;
+    if g.offsets.len() == 0 {
+        return good;
+    }
+    for i in 0..g.offsets.len() - 1
+        invariant out.len() == old(out).len()
+    {
+        let from = g.offsets[i];
+        let end = if g.offsets[i + 1] > from { g.offsets[i + 1] } else { from };
+        for t in from..end
+            invariant out.len() == old(out).len()
+        {
+            if t < out.len() && t < g.indices.len() && t < g.distances.len() {
+                let j = g.indices[t];
+                if i < s.len() && j < s.len() {
+                    let w = weight_of(g.distances[t], how, s[i], s[j]);
+                    if !(w > 0.0) {
+                        good = false;
+                    }
+                    out[t] = w;
+                }
+            }
+        }
+    }
+    good
+}
+
+pub fn weighted(g: &Links, how: Weight) -> Result<Links, Error> {
+    if g.offsets.len() == 0 {
+        return Err(Error::Shape);
+    }
+    let n = g.offsets.len() - 1;
+    if !is_linked(&g, n) {
+        return Err(Error::Shape);
+    }
+    let bad = match how {
+        Weight::Heat(s) => !(s > 0.0),
+        _ => false,
+    };
+    if bad {
+        return Err(Error::Domain);
+    }
+    let s = scales(&g, n)?;
+    let mut ws = filled(g.indices.len(), 0.0)?;
+    let good = weigh_all(&g, how, &s, &mut ws);
+    if !good {
+        return Err(Error::Domain);
+    }
+    let offsets = ml_vec::copied::<usize>(&g.offsets)?;
+    let indices = ml_vec::copied::<usize>(&g.indices)?;
+    link(offsets, indices, ws, n, n)
+}
+
+fn fold(v: &[f64], n: usize, dims: usize, out: &mut [f64])
+    ensures out.len() == old(out).len()
+{
+    if n == 0 {
+        return;
+    }
+    for t in 0..v.len()
+        invariant out.len() == old(out).len()
+    {
+        let at = (t % n) *% dims +% t / n;
+        if t / n < dims && at < out.len() {
+            out[at] = v[t];
+        }
+    }
+}
+
+pub fn as_columns(v: &[f64], n: usize, dims: usize) -> Result<Matrix, Error> {
+    let Some(size) = product(n, dims) else {
+        return Err(Error::Limit);
+    };
+    let mut out = filled(size, 0.0)?;
+    fold(&v, n, dims, &mut out);
+    from_vec(out, n, dims)
+}
+
+pub fn spectral(x: &Matrix, c: &SpectralConfig, r: &mut Rng) -> Result<Spectral, Error> {
+    if c.dims == 0 {
+        return Err(Error::Domain);
+    }
+    let mut j = joined(&x, &c.metric, c.reach, c.broken)?;
+    let g = weighted(&j.links, c.weight)?;
+    let effort = Effort { tolerance: 1e-10, limit: 400, again: true };
+    let mut h = harmonics(&g, c.dims, effort, &mut r)?;
+    let n = j.rows.len();
+    let whole = n > 0 || x.rows == 0;
+    let points = as_columns(&h.vectors, n, c.dims)?;
+    let rows = mem_replace(&mut j.rows, vec_new());
+    let none = Parts { count: 0, part: vec_new(), sizes: vec_new() };
+    let parts = mem_replace(&mut j.parts, none);
+    let values = mem_replace(&mut h.values, vec_new());
+    Ok(
+        Spectral {
+            embedding: Embedding {
+                points: points,
+                objective: vec_new(),
+                recorded: vec_new(),
+                iterations: h.products,
+                converged: h.converged && whole,
+            },
+            rows: rows,
+            parts: parts,
+            values: values,
+            residual: h.residual,
+        },
+    )
+}

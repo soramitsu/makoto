@@ -1,0 +1,76 @@
+use cmd_encoding::{Encoded, Features, Form, Kind};
+use cmd_table::Type;
+use cmd_value::Value;
+use learn_failure::Failure;
+use ml_buffer::Buffer;
+use ml_error::Error;
+
+// Records with one or two links to a further record of the same kind. A model reads the fields of
+// each node that some row has, and a bit that tells whether an optional node is there.
+
+/// The features and the arguments of the rows. There may be at most 16 features. No form is an
+/// error.
+pub fn paths(v: &Value, form: Option<Form>) -> Result<Encoded, Failure>
+    uses alloc
+    ensures form == None
+        ==> match result {
+            Ok(_) => false,
+            Err(e) => e.kind == Error::Shape,
+        };
+
+example paths(Value { bytes: [], nodes: [] }, None) admits Err(
+    Failure { kind: Error::Shape, text: [] },
+);
+example paths(Value { bytes: [], nodes: [] }, None) forbids Err(
+    Failure { kind: Error::Memory, text: [] },
+);
+
+/// Append the statements that read the used features of the record `x`. The result has an
+/// expression for each feature. New names start with `prefix`. A record with a node that no row
+/// had goes to the function `teacher`, except with `direct`, where the contract makes the result
+/// unique and such a node is ignored. A record without features is a failure.
+pub fn put_paths(
+    f: &Option<Features>,
+    x: &[u8],
+    prefix: &[u8],
+    used: &[bool],
+    teacher: &[u8],
+    direct: bool,
+    code: &mut Buffer,
+) -> Result<Vec<Vec<u8>>, Failure>
+    uses alloc
+    ensures used.len() == 0
+        ==> match result {
+            Ok(_) => false,
+            Err(e) => e.kind == Error::Shape,
+        };
+
+example put_paths(
+    None,
+    "x",
+    "p",
+    [],
+    "f",
+    true,
+    Buffer { data: [9], full: false } => Buffer { data: [9], full: false },
+) admits Err(Failure { kind: Error::Shape, text: [] });
+example put_paths(
+    None,
+    "x",
+    "p",
+    [],
+    "f",
+    true,
+    Buffer { data: [9], full: false } => Buffer { data: [9], full: false },
+) forbids Err(Failure { kind: Error::Memory, text: [] });
+
+/// The value at node `k` of a message for the field `name`. A truth value is 0 or 1.
+pub fn scalar(v: &Value, k: usize, t: Type, name: &[u8]) -> Result<i64, Failure>
+    uses alloc
+    ensures match result {
+        Ok(x) => t == Type::Bool ==> x == 0 || x == 1,
+        Err(_) => true,
+    };
+
+example scalar(Value { bytes: [], nodes: [] }, 0, Type::Bool, "x") admits Ok(1);
+example scalar(Value { bytes: [], nodes: [] }, 0, Type::Bool, "x") forbids Ok(2);

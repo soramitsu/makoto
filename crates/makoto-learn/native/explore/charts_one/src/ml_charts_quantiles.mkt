@@ -1,0 +1,377 @@
+use ml_buffer::Buffer;
+use ml_charts_data::present;
+use ml_charts_page::{
+    blank,
+    plain_name,
+    say_counts,
+    tell_all,
+    title_from,
+    x_label_from,
+    y_label_from,
+};
+use ml_charts_text::{count, counted, number};
+use ml_log::ln;
+use ml_plot_scale::Scale;
+use ml_plot_theme::{column, hue};
+use ml_shapes::Marker;
+use ml_stats_order::sorted;
+use ml_stats_quantile::{Method, quantile_of_sorted};
+use ml_vec::push;
+
+pub fn quantile_options() -> QuantileOptions {
+    QuantileOptions { theme: column(), law: Law::Normal, level: 0.95, stated: true }
+}
+
+pub fn quantiles(x: &Numbers, o: QuantileOptions) -> Result<Figure, Error> {
+    let mut f = Figure::new(o.theme);
+    quantiles_on(&mut f, &x, o)?;
+    Ok(f)
+}
+
+pub fn probabilities(x: &Numbers, o: QuantileOptions) -> Result<Figure, Error> {
+    let mut f = Figure::new(o.theme);
+    probabilities_on(&mut f, &x, o)?;
+    Ok(f)
+}
+
+pub fn law_quantile(law: Law, p: f64) -> f64 {
+    match law {
+        Law::Normal => ml_normal::quantile(p),
+        Law::Student(df) => ml_student::quantile(p, df),
+        Law::Uniform => ml_uniform::quantile(p, 0.0, 1.0),
+        Law::Exponential => ml_exponential::quantile(p, 1.0),
+        Law::Gamma(shape) => ml_gamma_distribution::quantile(p, shape, 1.0),
+        Law::ChiSquared(df) => ml_chi_squared::quantile(p, df),
+        Law::LogNormal => ml_normal::quantile(p),
+    }
+}
+
+pub fn law_probability(law: Law, x: f64) -> f64 {
+    match law {
+        Law::Normal => ml_normal::cdf(x),
+        Law::Student(df) => ml_student::cdf(x, df),
+        Law::Uniform => ml_uniform::cdf(x, 0.0, 1.0),
+        Law::Exponential => ml_exponential::cdf(x, 1.0),
+        Law::Gamma(shape) => ml_gamma_distribution::cdf(x, shape, 1.0),
+        Law::ChiSquared(df) => ml_chi_squared::cdf(x, df),
+        Law::LogNormal => ml_normal::cdf(x),
+    }
+}
+
+fn say_law(b: &mut Buffer, law: Law)
+    uses alloc
+{
+    match law {
+        Law::Normal => b.text("normal"),
+        Law::Student(df) => {
+            b.text("t, ");
+            number(&mut b, df, 3);
+            b.text(" df");
+        }
+        Law::Uniform => b.text("uniform"),
+        Law::Exponential => b.text("exponential"),
+        Law::Gamma(shape) => {
+            b.text("gamma, shape ");
+            number(&mut b, shape, 3);
+        }
+        Law::ChiSquared(df) => {
+            b.text("chi-squared, ");
+            number(&mut b, df, 3);
+            b.text(" df");
+        }
+        Law::LogNormal => b.text("log-normal"),
+    }
+}
+
+/// The sorted data, or their logarithms, with the line `a + b q`.
+struct Fitted {
+    values: Vec<f64>,
+    a: f64,
+    b: f64,
+}
+
+fn logarithms(xs: &[f64]) -> Result<Vec<f64>, Error>
+    uses alloc
+{
+    let mut out: Vec<f64> = vec_new();
+    for i in 0..xs.len() {
+        push(&mut out, ln(xs[i]))?;
+    }
+    Ok(out)
+}
+
+fn fitted(x: &Numbers, law: Law) -> Result<Fitted, Error>
+    uses alloc
+{
+    let all = present(&x)?;
+    let mut xs = sorted(&all)?;
+    if let Law::LogNormal = law {
+        if xs.len() > 0 && !(xs[0] > 0.0) {
+            return Err(Error::Domain);
+        }
+        xs = logarithms(&xs)?;
+    }
+    if xs.len() < 2 {
+        return Ok(Fitted { values: xs, a: 0.0, b: 0.0 });
+    }
+    let low = quantile_of_sorted(&xs, 0.25, Method::Linear)?;
+    let high = quantile_of_sorted(&xs, 0.75, Method::Linear)?;
+    let u = law_quantile(law, 0.25);
+    let v = law_quantile(law, 0.75);
+    let slope = (high - low) / (v - u);
+    if !(slope == slope) {
+        return Err(Error::Domain);
+    }
+    Ok(Fitted { values: xs, a: low - slope * u, b: slope })
+}
+
+/// The points of a chart with its band.
+struct Points {
+    x: Vec<f64>,
+    y: Vec<f64>,
+    low: Vec<f64>,
+    high: Vec<f64>,
+}
+
+fn no_points() -> Points {
+    Points { x: vec_new(), y: vec_new(), low: vec_new(), high: vec_new() }
+}
+
+/// Add point `i` of `n`, counted from 0, with the ends of its band as probabilities.
+fn add(p: &mut Points, x: f64, y: f64, low: f64, high: f64) -> Result<(), Error>
+    uses alloc
+{
+    push(&mut p.x, x)?;
+    push(&mut p.y, y)?;
+    push(&mut p.low, low)?;
+    push(&mut p.high, high)
+}
+
+/// The end of the band for value `i` of `n`, counted from 0, as a probability.
+fn edge(i: usize, n: usize, p: f64) -> f64 {
+    ml_beta_distribution::quantile(p, i as% f64 + 1.0, (n -% i) as% f64)
+}
+
+/// The data on the axis.
+fn unfold(law: Law, y: f64) -> f64 {
+    match law {
+        Law::LogNormal => ml_exp::exp(y),
+        _ => y,
+    }
+}
+
+fn is_far(a: f64, b: f64, unit: f64) -> bool {
+    f64_abs(a - b) >= unit
+}
+
+fn end_of(xs: &[f64]) -> f64 {
+    let n = xs.len();
+    if n > 0 { xs[n - 1] } else { 0.0 }
+}
+
+fn start_of(xs: &[f64]) -> f64 {
+    if xs.len() > 0 { xs[0] } else { 0.0 }
+}
+
+/// The points of the plot of quantiles.
+fn against_quantiles(d: &Fitted, o: QuantileOptions) -> Result<Points, Error>
+    uses alloc
+{
+    let n = d.values.len();
+    let banded = o.level > 0.0 && o.level < 1.0;
+    let tail = (1.0 - o.level) / 2.0;
+    let ux = (law_quantile(o.law, 1.0 - 0.5 / n as% f64) - law_quantile(o.law, 0.5 / n as% f64))
+        / 500.0;
+    let uy = (end_of(&d.values) - start_of(&d.values)) / 500.0;
+    let mut out = no_points();
+    let mut qx: f64 = 0.0;
+    let mut qy: f64 = 0.0;
+    for i in 0..n {
+        let q = law_quantile(o.law, (i as% f64 + 0.5) / n as% f64);
+        let y = d.values[i];
+        if i == 0 || i + 1 == n || is_far(q, qx, ux) || is_far(y, qy, uy) {
+            let mut low: f64 = 0.0;
+            let mut high: f64 = 0.0;
+            if banded {
+                low = d.a + d.b * law_quantile(o.law, edge(i, n, tail));
+                high = d.a + d.b * law_quantile(o.law, edge(i, n, 1.0 - tail));
+            }
+            add(&mut out, q, unfold(o.law, y), unfold(o.law, low), unfold(o.law, high))?;
+            qx = q;
+            qy = y;
+        }
+    }
+    Ok(out)
+}
+
+/// The points of the plot of probabilities.
+fn against_shares(d: &Fitted, o: QuantileOptions) -> Result<Points, Error>
+    uses alloc
+{
+    let n = d.values.len();
+    let banded = o.level > 0.0 && o.level < 1.0;
+    let tail = (1.0 - o.level) / 2.0;
+    let mut out = no_points();
+    let mut qx: f64 = 0.0;
+    let mut qy: f64 = 0.0;
+    for i in 0..n {
+        let share = (i as% f64 + 0.5) / n as% f64;
+        let y = law_probability(o.law, (d.values[i] - d.a) / d.b);
+        if i == 0 || i + 1 == n || is_far(share, qx, 0.002) || is_far(y, qy, 0.002) {
+            let low = if banded { edge(i, n, tail) } else { 0.0 };
+            let high = if banded { edge(i, n, 1.0 - tail) } else { 0.0 };
+            add(&mut out, share, y, low, high)?;
+            qx = share;
+            qy = y;
+        }
+    }
+    Ok(out)
+}
+
+/// The line above the panel.
+fn headline(f: &mut Figure, x: &Numbers, o: QuantileOptions) -> Result<(), Error>
+    uses alloc
+{
+    if o.stated {
+        let mut b = Buffer::new();
+        say_counts(&mut b, x.used, x.missing, x.infinite);
+        if o.level > 0.0 && o.level < 1.0 && x.used > 1 {
+            b.text(", pointwise ");
+            number(&mut b, 100.0 * o.level, 3);
+            b.text("% band");
+        }
+        title_from(&mut f, b);
+    }
+    Ok(())
+}
+
+fn too_few(f: &mut Figure, d: &Fitted) -> bool
+    uses alloc
+{
+    if d.values.len() == 0 {
+        blank(&mut f, "No values");
+        return true;
+    }
+    if !(d.b > 0.0) {
+        blank(&mut f, "The quartiles are equal");
+        return true;
+    }
+    false
+}
+
+/// The points are discs. Many are a little smaller, and without the white edges that would cover their
+/// neighbours.
+fn dots(f: &mut Figure, n: usize) {
+    let size = f.theme.marker;
+    f.marker(Marker::Circle);
+    if n > 40 {
+        f.size(0.75 * size);
+        f.fade(0.85);
+        f.width(0.0);
+    }
+}
+
+pub fn quantiles_on(f: &mut Figure, x: &Numbers, o: QuantileOptions) -> Result<(), Error> {
+    let mut b = Buffer::new();
+    b.text("Theoretical quantile (");
+    say_law(&mut b, o.law);
+    b.text(")");
+    x_label_from(&mut f, b);
+    f.y_label(&x.name);
+    headline(&mut f, &x, o)?;
+    let d = fitted(&x, o.law)?;
+    let nothing = too_few(&mut f, &d);
+    if nothing {
+        return Ok(());
+    }
+    let p = against_quantiles(&d, o)?;
+    if let Law::LogNormal = o.law {
+        f.y_scale(Scale::Log);
+    }
+    let t = f.theme;
+    let c = hue(&t, 0);
+    if o.level > 0.0 && o.level < 1.0 {
+        f.band(&p.x, &p.low, &p.high);
+        f.color(t.quiet);
+        f.fade(0.3);
+    }
+    let ends = [start_of(&p.x), end_of(&p.x)];
+    let heights = [unfold(o.law, d.a + d.b * ends[0]), unfold(o.law, d.a + d.b * ends[1])];
+    f.line(&ends, &heights);
+    f.color(t.ink);
+    f.width(0.75 * t.line);
+    f.scatter(&p.x, &p.y);
+    f.color(c);
+    dots(&mut f, p.x.len());
+    describe(&mut f, &x, o, p.x.len(), true);
+    Ok(())
+}
+
+pub fn probabilities_on(f: &mut Figure, x: &Numbers, o: QuantileOptions) -> Result<(), Error> {
+    f.x_label("Empirical probability");
+    let mut b = Buffer::new();
+    b.text("Theoretical probability (");
+    say_law(&mut b, o.law);
+    b.text(")");
+    y_label_from(&mut f, b);
+    headline(&mut f, &x, o)?;
+    let d = fitted(&x, o.law)?;
+    let nothing = too_few(&mut f, &d);
+    if nothing {
+        return Ok(());
+    }
+    let p = against_shares(&d, o)?;
+    let t = f.theme;
+    let c = hue(&t, 0);
+    if o.level > 0.0 && o.level < 1.0 {
+        f.band(&p.x, &p.low, &p.high);
+        f.color(t.quiet);
+        f.fade(0.3);
+    }
+    let ends = [0.0, 1.0];
+    f.line(&ends, &ends);
+    f.color(t.ink);
+    f.width(0.75 * t.line);
+    f.scatter(&p.x, &p.y);
+    f.color(c);
+    dots(&mut f, p.x.len());
+    f.x_range(0.0, 1.0);
+    f.y_range(0.0, 1.0);
+    describe(&mut f, &x, o, p.x.len(), false);
+    Ok(())
+}
+
+fn describe(f: &mut Figure, x: &Numbers, o: QuantileOptions, drawn: usize, quantiles: bool)
+    uses alloc
+{
+    let mut b = Buffer::new();
+    if quantiles {
+        b.text("Quantiles of ");
+    } else {
+        b.text("Probabilities of ");
+    }
+    plain_name(&mut b, &x.name);
+    b.text(" against those of a distribution (");
+    say_law(&mut b, o.law);
+    b.text("): ");
+    counted(&mut b, x.used, "value");
+    if x.missing > 0 {
+        b.text(", ");
+        count(&mut b, x.missing);
+        b.text(" missing");
+    }
+    b.text(". The line goes through the quartiles.");
+    if o.level > 0.0 && o.level < 1.0 {
+        b.text(" Each point by itself lies in the band with a probability of ");
+        number(&mut b, 100.0 * o.level, 3);
+        b.text("% if the data follow the line.");
+    }
+    if drawn < x.used {
+        b.byte(32);
+        count(&mut b, drawn);
+        b.text(
+            " points are drawn, and the others lie within a five-hundredth of the axes from them.",
+        );
+    }
+    tell_all(&mut f, b);
+}

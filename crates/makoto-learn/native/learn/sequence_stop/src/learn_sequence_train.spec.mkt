@@ -1,0 +1,294 @@
+use learn_failure::Failure;
+use learn_feature_graph::Graph;
+use learn_fold_node::Node;
+use learn_sequence_checks::Trees;
+use learn_sequence_decoder::{Context, Decoder, Head};
+use learn_sequence_encoder::Forest;
+use learn_sequence_fit::{GraphParts, TreeParts};
+use learn_sequence_guard::{Always, Moment};
+use learn_sequence_rows::{NONE, Row};
+use learn_sequence_search::{Loss, WORST};
+use ml_error::Error;
+
+// Infer termination on free-running trajectories. Every emitted row constrains the continuation
+// side, and each trajectory shorter than its budget contributes one inferred terminal state.
+
+/// Something that learns a stop test. Learned tests share the order of the candidates, the
+/// treatment of truncated sequences and the free-running predictions of the decoder.
+pub trait Learner {
+    /// Learn a test from what one decoder reaches. If a test explains every moment, keep it in
+    /// place of the previous one and return true. Otherwise keep the previous one. Nothing is
+    /// learned from no moments.
+    fn learn(&mut self, moments: &[Moment]) -> Result<bool, Failure>
+        uses alloc
+        ensures moments.len() == 0
+            ==> match result {
+                Ok(x) => !x,
+                Err(_) => false,
+            };
+}
+
+example Always::learn(Always { answer: false } => Always { answer: false }, []) == Ok(false);
+example Always::learn(Always { answer: false } => Always { answer: false }, []) != Ok(true);
+
+/// Which sequences show their end. The others are as long as their safety limit.
+/// `Error::Domain` unless there is one limit per input and every sequence is within its limit.
+pub fn terminals(labels: &[Vec<Vec<u8>>], limits: &Option<Vec<usize>>) -> Result<Vec<bool>, Failure>
+    uses alloc
+    ensures match limits {
+        Some(xs) => xs.len() != labels.len() ==> is_err(result),
+        None => true,
+    };
+
+example terminals([[]], Some([0])) == Ok([false]);
+example terminals([[]], Some([])) != Ok([false]);
+
+/// Whether any of the sequences shows its end.
+pub fn any(terminal: &[bool]) -> bool
+    ensures terminal.len() == 0 ==> !result;
+
+example any([false, true]) == true;
+example any([]) != true;
+
+/// The decoders to try for the contexts of one encoder, one after another.
+pub struct Trials {
+    pub width: usize,
+    pub channels: usize,
+    pub initial: Vec<Head>,
+    pub transition: Vec<Head>,
+    /// The number of proposals so far, including those that repeat another one.
+    pub step: usize,
+}
+
+pub fn trials(
+    labels: &[Vec<Vec<u8>>],
+    contexts: &[Context],
+    width: usize,
+    channels: usize,
+) -> Result<Trials, Failure>
+    uses alloc
+    ensures match result {
+        Ok(t) => t.step == 0,
+        Err(_) => true,
+    };
+
+example trials([[[5], [6]]], [[2, 0, 0, 0]], 1, 1) == Ok(
+    Trials {
+        width: 1,
+        channels: 1,
+        initial: [Head { weights: [0], bias: 5 }],
+        transition: [Head { weights: [0, 0, 0], bias: 6 }],
+        step: 0,
+    },
+);
+example trials([[[5], [6]]], [[2, 0, 0, 0]], 1, 1) != Ok(
+    Trials {
+        width: 1,
+        channels: 1,
+        initial: [Head { weights: [0], bias: 5 }],
+        transition: [Head { weights: [0, 0, 0], bias: 6 }],
+        step: 1,
+    },
+);
+
+impl Trials {
+    /// The next decoder.
+    pub fn next(&mut self, labels: &[Vec<Vec<u8>>], contexts: &[Context]) -> Result<
+        Option<Decoder>,
+        Failure,
+    >
+        uses alloc
+        ensures old(self).width > 4
+            ==> match result {
+                Ok(x) => match x {
+                    Some(_) => false,
+                    None => true,
+                },
+                Err(_) => false,
+            };
+}
+
+example Trials::next(
+    Trials { width: 5, channels: 1, initial: [], transition: [], step: 0 } => Trials {
+        width: 5,
+        channels: 1,
+        initial: [],
+        transition: [],
+        step: 0,
+    },
+    [],
+    [],
+) == Ok(None);
+example Trials::next(
+    Trials { width: 5, channels: 1, initial: [], transition: [], step: 0 } => Trials {
+        width: 5,
+        channels: 1,
+        initial: [],
+        transition: [],
+        step: 0,
+    },
+    [],
+    [],
+) != Ok(Some(Decoder { length: Head { weights: [], bias: 0 }, initial: [], transition: [] }));
+
+/// Add the errors of a row to a loss.
+pub fn compared(row: Row, target: &[u8], from: Loss) -> Loss
+    ensures target.len() == 0 ==> result.max == from.max;
+
+example compared(
+    Row { bytes: [5, 0, 0, 0, 0, 0, 0, 0], width: 1 },
+    [7],
+    Loss { max: 1, squared: 1 },
+) == Loss { max: 2, squared: 5 };
+example compared(NONE, [], Loss { max: 1, squared: 1 }) != Loss { max: 2, squared: 5 };
+
+/// The moments on the way of a decoder, and the loss of its rows.
+pub struct Trace {
+    pub moments: Vec<Moment>,
+    pub loss: Loss,
+}
+
+/// Follow a decoder on every training input. Empty sequences test the proposed initial state. For
+/// the others, the first omitted state is reached using the model's own previous output, never a
+/// synthetic target byte. `None` if the loss is not below `best`.
+pub fn trace(
+    decoder: &Decoder,
+    labels: &[Vec<Vec<u8>>],
+    terminal: &[bool],
+    contexts: &[Context],
+    width: usize,
+    best: Loss,
+) -> Result<Option<Trace>, Failure>
+    uses alloc
+    ensures width > 4
+        ==> match result {
+            Ok(x) => match x {
+                Some(_) => false,
+                None => true,
+            },
+            Err(_) => false,
+        };
+
+example trace(
+    Decoder { length: Head { weights: [], bias: 0 }, initial: [], transition: [] },
+    [],
+    [],
+    [],
+    5,
+    WORST,
+) == Ok(None);
+example trace(
+    Decoder { length: Head { weights: [], bias: 0 }, initial: [], transition: [] },
+    [],
+    [],
+    [],
+    5,
+    WORST,
+) != Ok(Some(Trace { moments: [], loss: WORST }));
+
+/// `learn_sequence_fit::search_graphs` for sequences with a stop test. The learner has the test of
+/// the best decoder afterwards.
+pub fn search_graphs<L: Learner>(
+    graphs: &[Graph],
+    labels: &[Vec<Vec<u8>>],
+    terminal: &[bool],
+    node_width: usize,
+    edge_width: usize,
+    max_hops: usize,
+    width: usize,
+    channels: usize,
+    learner: &mut L,
+) -> Result<GraphParts, Failure>
+    uses alloc
+    ensures graphs.len() == 0
+        ==> match result {
+            Ok(p) => match p.decoder {
+                Some(_) => false,
+                None => true,
+            },
+            Err(_) => false,
+        };
+
+example search_graphs(
+    [],
+    [],
+    [],
+    1,
+    1,
+    1,
+    1,
+    1,
+    Always { answer: false } => Always { answer: false },
+) == Ok(GraphParts { network: None, decoder: None });
+example search_graphs(
+    [],
+    [],
+    [],
+    1,
+    1,
+    1,
+    1,
+    1,
+    Always { answer: false } => Always { answer: false },
+) != Ok(
+    GraphParts {
+        network: None,
+        decoder: Some(Decoder {
+            length: Head { weights: [], bias: 0 },
+            initial: [],
+            transition: [],
+        }),
+    },
+);
+
+/// `learn_sequence_fit::search_trees` for sequences with a stop test. The learner has the test of
+/// the best decoder afterwards.
+pub fn search_trees<L: Learner>(
+    nodes: &[Node],
+    roots: &[usize],
+    labels: &[Vec<Vec<u8>>],
+    terminal: &[bool],
+    trees: Trees,
+    width: usize,
+    channels: usize,
+    learner: &mut L,
+) -> Result<TreeParts, Failure>
+    uses alloc
+    ensures nodes.len() == 0
+        ==> match result {
+            Ok(p) => match p.decoder {
+                Some(_) => false,
+                None => true,
+            },
+            Err(_) => false,
+        };
+
+example search_trees(
+    [],
+    [],
+    [],
+    [],
+    Trees { forest: Forest { totals: None }, fields: 1, links: 1 },
+    1,
+    1,
+    Always { answer: false } => Always { answer: false },
+) == Ok(TreeParts { network: None, decoder: None });
+example search_trees(
+    [],
+    [],
+    [],
+    [],
+    Trees { forest: Forest { totals: None }, fields: 1, links: 1 },
+    1,
+    1,
+    Always { answer: false } => Always { answer: false },
+) != Ok(
+    TreeParts {
+        network: None,
+        decoder: Some(Decoder {
+            length: Head { weights: [], bias: 0 },
+            initial: [],
+            transition: [],
+        }),
+    },
+);

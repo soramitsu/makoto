@@ -1,0 +1,200 @@
+use ml_buffer::Buffer;
+use ml_diagram_ink::{shade, shades, tinted};
+use ml_diagram_text::count;
+use ml_graph::graph;
+use ml_graph_communities::communities;
+use ml_order_links::{nth, real};
+use ml_plot_theme::{column, hue};
+use ml_real::{NAN, is_finite, max, min};
+use ml_vec::{copied, push};
+
+impl Network {
+    pub fn new() -> Network {
+        Network {
+            names: vec_new(),
+            from: vec_new(),
+            to: vec_new(),
+            weights: vec_new(),
+            tones: vec_new(),
+            sizes: vec_new(),
+            values: vec_new(),
+            groups: vec_new(),
+            kinds: vec_new(),
+            tone_name: vec_new(),
+            value_name: vec_new(),
+            note: vec_new(),
+        }
+    }
+
+    pub fn node(&mut self, name: &[u8]) -> Result<usize, Error> {
+        let n = self.names.len();
+        push(&mut self.names, copied(&name)?)?;
+        Ok(n)
+    }
+
+    pub fn link(&mut self, from: usize, to: usize, weight: f64) -> Result<(), Error> {
+        if from >= self.names.len() || to >= self.names.len() {
+            return Err(Error::Shape);
+        }
+        push(&mut self.from, from)?;
+        push(&mut self.to, to)?;
+        push(&mut self.weights, weight)
+    }
+}
+
+pub fn network_options() -> NetworkOptions {
+    NetworkOptions {
+        theme: column(),
+        markup: false,
+        least: 0.7,
+        layout: Layout::Forces,
+        seed: 1,
+        directed: false,
+        curved: false,
+        largest: 0.0,
+        thick: 0.0,
+        map: Map::Lagoon,
+        tone_map: Map::BlueRed,
+        span: 0.0,
+    }
+}
+
+fn fits(have: usize, want: usize) -> bool {
+    have == 0 || have == want
+}
+
+fn all_sound(xs: &[f64]) -> bool {
+    for i in 0..xs.len() {
+        if !is_finite(xs[i]) || xs[i] < 0.0 {
+            return false;
+        }
+    }
+    true
+}
+
+pub fn checked(w: &Network) -> Result<(), Error> {
+    let n = w.names.len();
+    let m = w.from.len();
+    if w.to.len() != m || !fits(w.weights.len(), m) || !fits(w.tones.len(), m) {
+        return Err(Error::Shape);
+    }
+    if !fits(w.sizes.len(), n) || !fits(w.values.len(), n) || !fits(w.groups.len(), n) {
+        return Err(Error::Shape);
+    }
+    for k in 0..m {
+        if nth(&w.from, k) >= n || nth(&w.to, k) >= n {
+            return Err(Error::Shape);
+        }
+    }
+    if !all_sound(&w.weights) || !all_sound(&w.sizes) {
+        return Err(Error::Domain);
+    }
+    Ok(())
+}
+
+pub fn as_graph(w: &Network) -> Result<Graph, Error> {
+    graph(w.names.len(), &w.from, &w.to, &w.weights)
+}
+
+pub fn most_of(xs: &[f64]) -> f64 {
+    let mut most: f64 = 0.0;
+    for i in 0..xs.len() {
+        most = max(most, xs[i]);
+    }
+    most
+}
+
+pub fn thing_colors(w: &Network, o: &NetworkOptions) -> Result<Paint, Error> {
+    let n = w.names.len();
+    let mut out: Vec<Rgba> = vec_new();
+    if w.values.len() == n && n > 0 {
+        let s = shades(&o.theme, o.map, &w.values, NAN, true)?;
+        for i in 0..n {
+            push(&mut out, shade(&s, real(&w.values, i)))?;
+        }
+        return Ok(Paint { colors: out, shades: Some(s) });
+    }
+    for i in 0..n {
+        push(&mut out, hue(&o.theme, nth(&w.groups, i)))?;
+    }
+    Ok(Paint { colors: out, shades: None })
+}
+
+pub fn link_colors(w: &Network, o: &NetworkOptions) -> Result<Paint, Error> {
+    let m = w.from.len();
+    let mut out: Vec<Rgba> = vec_new();
+    if w.tones.len() == m && m > 0 {
+        let mut all = copied(&w.tones)?;
+        if o.span > 0.0 {
+            push(&mut all, o.span)?;
+        }
+        let mut s = shades(&o.theme, o.tone_map, &all, 0.0, false)?;
+        if o.span > 0.0 {
+            s.low = 0.0 - o.span;
+            s.high = o.span;
+        }
+        for k in 0..m {
+            push(&mut out, shade(&s, real(&w.tones, k)))?;
+        }
+        return Ok(Paint { colors: out, shades: Some(s) });
+    }
+    let plain = tinted(&o.theme, o.theme.ink, 0.3);
+    for k in 0..m {
+        let a = nth(&w.groups, nth(&w.from, k));
+        let b = nth(&w.groups, nth(&w.to, k));
+        let same = w.groups.len() > 0 && a == b;
+        push(&mut out, if same { tinted(&o.theme, hue(&o.theme, a), 0.55) } else { plain })?;
+    }
+    Ok(Paint { colors: out, shades: None })
+}
+
+pub fn group(w: &mut Network, resolution: f64, seed: u64) -> Result<f64, Error> {
+    checked(&w)?;
+    let g = as_graph(&w)?;
+    let d = communities(&g, resolution, 10, seed)?;
+    let mut sizes = ml_vec::filled(d.count, 0usize)?;
+    for i in 0..d.of.len() {
+        let c = nth(&d.of, i);
+        let more = nth(&sizes, c) +% 1;
+        ml_order_links::set(&mut sizes, c, more);
+    }
+    let mut kinds: Vec<Vec<u8>> = vec_new();
+    for c in 0..d.count {
+        let mut b = Buffer::new();
+        count(&mut b, nth(&sizes, c));
+        if nth(&sizes, c) == 1 {
+            b.text(" thing");
+        } else {
+            b.text(" things");
+        }
+        push(&mut kinds, b.finish()?)?;
+    }
+    w.groups = copied(&d.of)?;
+    w.kinds = kinds;
+    Ok(d.modularity)
+}
+
+pub fn correlated(names: &[Vec<u8>], table: &[f64], least: f64) -> Result<Network, Error> {
+    let n = names.len();
+    if n > 0xffff || table.len() != n *% n {
+        return Err(Error::Shape);
+    }
+    let mut w = Network::new();
+    for i in 0..n {
+        w.node(&names[i])?;
+    }
+    for i in 0..n {
+        for j in 0..i {
+            let r = real(&table, i *% n +% j);
+            let q = real(&table, j *% n +% i);
+            if f64_abs(r) > 1.0 + 1e-9 || f64_abs(q) > 1.0 + 1e-9 || f64_abs(r - q) > 1e-9 {
+                return Err(Error::Domain);
+            }
+            if f64_abs(r) >= least {
+                w.link(j, i, min(f64_abs(r), 1.0))?;
+                push(&mut w.tones, r)?;
+            }
+        }
+    }
+    Ok(w)
+}

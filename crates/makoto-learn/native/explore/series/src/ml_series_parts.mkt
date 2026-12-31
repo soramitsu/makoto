@@ -1,0 +1,340 @@
+use ml_real::{INFINITY, NAN, pair_ldexp, power_of_two};
+use ml_stats::Estimate;
+use ml_stats_sums::{ZERO, collect, difference, number, plain, settled, unit};
+use ml_sum::{Pair, pair_add, pair_div, pair_mul, pair_sqrt, two_sum};
+use ml_vec::filled;
+
+/// Above this magnitude, `2^900`, sums are taken in units of `2^64`. No series has as many values.
+const LARGE: f64 = 8.452712498170644e270;
+
+pub fn task(measure: Measure, least: usize, largest: f64) -> Task {
+    let k: i32 = match measure {
+        Measure::Sum => if largest > LARGE { 64 } else { 0 },
+        Measure::Mean => if largest > LARGE { 64 } else { 0 },
+        Measure::Variance(_) => unit(largest),
+        Measure::StandardDeviation(_) => unit(largest),
+        _ => 0,
+    };
+    Task { measure: measure, least: least, exponent: k }
+}
+
+/// What is kept of some values.
+trait Part {
+    fn nothing() -> Self;
+    fn with(self, x: f64) -> Self;
+    fn joined(self, next: Self) -> Self;
+    fn value(self, t: Task) -> f64;
+}
+
+#[derive(Copy)]
+struct Counted {
+    count: usize,
+}
+
+impl Part for Counted {
+    fn nothing() -> Counted {
+        Counted { count: 0 }
+    }
+    fn with(self, x: f64) -> Counted {
+        Counted { count: self.count +% 1 }
+    }
+    fn joined(self, next: Counted) -> Counted {
+        Counted { count: self.count +% next.count }
+    }
+    fn value(self, t: Task) -> f64 {
+        self.count as% f64
+    }
+}
+
+#[derive(Copy)]
+struct Extremes {
+    count: usize,
+    low: f64,
+    high: f64,
+}
+
+impl Part for Extremes {
+    fn nothing() -> Extremes {
+        Extremes { count: 0, low: INFINITY, high: -INFINITY }
+    }
+    fn with(self, x: f64) -> Extremes {
+        Extremes {
+            count: self.count +% 1,
+            low: if x < self.low { x } else { self.low },
+            high: if x > self.high { x } else { self.high },
+        }
+    }
+    fn joined(self, next: Extremes) -> Extremes {
+        Extremes {
+            count: self.count +% next.count,
+            low: if next.low < self.low { next.low } else { self.low },
+            high: if next.high > self.high { next.high } else { self.high },
+        }
+    }
+    fn value(self, t: Task) -> f64 {
+        if self.count == 0 || self.count < t.least {
+            return NAN;
+        }
+        // Adding zero turns -0 into 0.
+        match t.measure {
+            Measure::Minimum => self.low + 0.0,
+            Measure::Maximum => self.high + 0.0,
+            _ => NAN,
+        }
+    }
+}
+
+#[derive(Copy)]
+struct Total {
+    count: usize,
+    sum: Pair,
+}
+
+impl Part for Total {
+    fn nothing() -> Total {
+        Total { count: 0, sum: ZERO }
+    }
+    fn with(self, x: f64) -> Total {
+        let s = two_sum(self.sum.hi, x);
+        Total { count: self.count +% 1, sum: Pair { hi: s.hi, lo: self.sum.lo + s.lo } }
+    }
+    fn joined(self, next: Total) -> Total {
+        let mut s = self.sum;
+        collect(&mut s, next.sum);
+        Total { count: self.count +% next.count, sum: s }
+    }
+    fn value(self, t: Task) -> f64 {
+        if self.count < t.least {
+            return NAN;
+        }
+        let s = settled(self.sum);
+        match t.measure {
+            Measure::Sum => pair_ldexp(s, t.exponent) + 0.0,
+            Measure::Mean => {
+                if self.count == 0 {
+                    return NAN;
+                }
+                pair_ldexp(pair_div(s, number(self.count)), t.exponent) + 0.0
+            }
+            _ => NAN,
+        }
+    }
+}
+
+/// Sums of the differences from the value `from`, which is the first one taken, and of their
+/// squares.
+#[derive(Copy)]
+struct Spread {
+    count: usize,
+    from: f64,
+    first: Pair,
+    second: Pair,
+}
+
+impl Part for Spread {
+    fn nothing() -> Spread {
+        Spread { count: 0, from: 0.0, first: ZERO, second: ZERO }
+    }
+    fn with(self, x: f64) -> Spread {
+        if self.count == 0 {
+            return Spread { count: 1, from: x, first: ZERO, second: ZERO };
+        }
+        let d = two_sum(x, -self.from);
+        let mut first = self.first;
+        collect(&mut first, d);
+        let mut second = self.second;
+        collect(&mut second, pair_mul(d, d));
+        Spread { count: self.count +% 1, from: self.from, first: first, second: second }
+    }
+    fn joined(self, next: Spread) -> Spread {
+        if self.count == 0 {
+            return next;
+        }
+        if next.count == 0 {
+            return self;
+        }
+        // With `g` for the distance of the two origins, the sums about the first one are
+        // `n g + S1` and `n g^2 + 2 g S1 + S2`.
+        let g = two_sum(next.from, -self.from);
+        let mine = settled(next.first);
+        let far = pair_mul(number(next.count), g);
+        let twice = Pair { hi: 2.0 * mine.hi, lo: 2.0 * mine.lo };
+        let mut first = self.first;
+        collect(&mut first, next.first);
+        collect(&mut first, far);
+        let mut second = self.second;
+        collect(&mut second, next.second);
+        collect(&mut second, pair_mul(g, pair_add(far, twice)));
+        Spread { count: self.count +% next.count, from: self.from, first: first, second: second }
+    }
+    fn value(self, t: Task) -> f64 {
+        if self.count == 0 || self.count < t.least {
+            return NAN;
+        }
+        match t.measure {
+            Measure::Variance(e) => pair_ldexp(variance(self, e), 2 *% t.exponent),
+            Measure::StandardDeviation(e) => {
+                let v = variance(self, e);
+                if v.hi != v.hi {
+                    return NAN;
+                }
+                pair_ldexp(pair_sqrt(v), t.exponent)
+            }
+            _ => NAN,
+        }
+    }
+}
+
+/// The variance in the unit of the sums, a NaN for a sample of one value.
+fn variance(p: Spread, e: Estimate) -> Pair {
+    let n = number(p.count);
+    let s = settled(p.first);
+    let squares = difference(settled(p.second), pair_div(pair_mul(s, s), n));
+    match e {
+        Estimate::Population => pair_div(squares, n),
+        Estimate::Sample => {
+            if p.count < 2 {
+                return plain(NAN);
+            }
+            pair_div(squares, number(p.count -% 1))
+        }
+    }
+}
+
+/// `back[j]` keeps the values from place `j` of the block to its end.
+fn backwards<P: Part + Copy>(block: &[f64], factor: f64, back: &mut [P])
+    ensures back.len() == old(back).len()
+{
+    let n = block.len();
+    let mut p = P::nothing();
+    for k in 0..n {
+        let j = n - 1 - k;
+        if block[j] == block[j] {
+            p = p.with(factor * block[j]);
+        }
+        if j < back.len() {
+            back[j] = p;
+        }
+    }
+}
+
+fn least(a: usize, b: usize) -> usize
+    ensures result <= a && result <= b
+{
+    if a < b { a } else { b }
+}
+
+/// The beginning of the block with the place `i`.
+fn beginning(i: usize, size: usize) -> usize
+    requires size > 0
+    ensures result <= i
+{
+    let k = i % size;
+    if k <= i { i - k } else { 0 }
+}
+
+/// Visit the windows in order. `size` is the length of a block: that of a window, but at most that
+/// of the series.
+fn visit<P: Part + Copy>(
+    xs: &[f64],
+    reach: Reach,
+    size: usize,
+    t: Task,
+    back: &mut [P],
+    out: &mut [f64],
+)
+    requires size > 0
+    ensures out.len() == old(out).len()
+{
+    let n = xs.len();
+    let factor = power_of_two(0 -% t.exponent);
+    // The values from the beginning of a block to the place before `next`.
+    let mut front = P::nothing();
+    let mut next: usize = 0;
+    // The beginning of the block that `back` belongs to.
+    let mut held = usize::MAX;
+    for i in 0..n
+        invariant out.len() == old(out).len()
+    {
+        let low = i - least(i, reach.before);
+        let high = i + least(n - 1 - i, reach.after);
+        while next < n && next <= high
+            decreases n - next
+        {
+            if next % size == 0 {
+                front = P::nothing();
+            }
+            if xs[next] == xs[next] {
+                front = front.with(factor * xs[next]);
+            }
+            next = next + 1;
+        }
+        let start = beginning(low, size);
+        let mut p = front;
+        if low != start {
+            if held != start {
+                let end = if size < n - start { start + size } else { n };
+                backwards(&xs[start..end], factor, &mut back);
+                held = start;
+            }
+            let k = low - start;
+            if k < back.len() {
+                // The block of the last value is this one or the next.
+                p = if high - start < size { back[k] } else { back[k].joined(front) };
+            }
+        }
+        if i < out.len() {
+            out[i] = p.value(t);
+        }
+    }
+}
+
+fn windows<P: Part + Copy>(xs: &[f64], reach: Reach, t: Task, out: &mut [f64]) -> Result<(), Error>
+    uses alloc
+    ensures out.len() == old(out).len()
+{
+    let n = xs.len();
+    if n == 0 {
+        return Ok(());
+    }
+    let most = n - 1;
+    let before = least(reach.before, most);
+    let after = least(reach.after, most);
+    let size = least(before +% after, most) + 1;
+    let mut back = filled(size, P::nothing())?;
+    visit(&xs, reach, size, t, &mut back, &mut out);
+    Ok(())
+}
+
+pub fn slide(xs: &[f64], reach: Reach, t: Task, out: &mut [f64]) -> Result<(), Error> {
+    match t.measure {
+        Measure::Count => windows::<Counted>(&xs, reach, t, &mut out),
+        Measure::Sum => windows::<Total>(&xs, reach, t, &mut out),
+        Measure::Mean => windows::<Total>(&xs, reach, t, &mut out),
+        Measure::Variance(_) => windows::<Spread>(&xs, reach, t, &mut out),
+        Measure::StandardDeviation(_) => windows::<Spread>(&xs, reach, t, &mut out),
+        _ => windows::<Extremes>(&xs, reach, t, &mut out),
+    }
+}
+
+fn folded<P: Part + Copy>(xs: &[f64], t: Task) -> f64 {
+    let factor = power_of_two(0 -% t.exponent);
+    let mut p = P::nothing();
+    for i in 0..xs.len() {
+        if xs[i] == xs[i] {
+            p = p.with(factor * xs[i]);
+        }
+    }
+    p.value(t)
+}
+
+pub fn fold(xs: &[f64], t: Task) -> f64 {
+    match t.measure {
+        Measure::Count => folded::<Counted>(&xs, t),
+        Measure::Sum => folded::<Total>(&xs, t),
+        Measure::Mean => folded::<Total>(&xs, t),
+        Measure::Variance(_) => folded::<Spread>(&xs, t),
+        Measure::StandardDeviation(_) => folded::<Spread>(&xs, t),
+        _ => folded::<Extremes>(&xs, t),
+    }
+}

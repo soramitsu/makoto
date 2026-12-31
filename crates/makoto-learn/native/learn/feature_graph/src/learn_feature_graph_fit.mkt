@@ -1,0 +1,647 @@
+use learn_failure::{made, plain, put, refuse};
+use learn_graph_examples::{Example, sample_size, sampled, spaced, volume};
+use learn_feature_graph::MAX_CHANNELS;
+use learn_feature_graph_walk::{Input, root_input};
+use learn_graph_layer::MAX_HOPS;
+use ml_error::Error;
+use ml_sort::argsort;
+
+const PASS: Layer = Layer { own: 0, incoming: 1, bias: 0 };
+
+const WEIGHTS: [i32; 5] = [0, 1, -1, 2, -2];
+
+const MESSAGES: [i32; 4] = [1, -1, 2, -2];
+
+const DELTAS: [i32; 8] = [128, 64, 32, 16, 8, 4, 2, 1];
+
+/// The inputs of the last layer at one root and the byte it should give.
+#[derive(Copy)]
+struct Row {
+    own: u8,
+    incoming: i32,
+    label: u8,
+}
+
+#[derive(Copy)]
+struct Loss {
+    squared: u64,
+    maximum: u8,
+    cost: u32,
+}
+
+const MOST: Loss = Loss { squared: u64::MAX, maximum: 255, cost: u32::MAX };
+
+fn less(a: Loss, b: Loss) -> bool {
+    if a.squared != b.squared {
+        return a.squared < b.squared;
+    }
+    if a.maximum != b.maximum {
+        return a.maximum < b.maximum;
+    }
+    a.cost < b.cost
+}
+
+// The sums below are of at most 4096 rows with errors of at most 255, and of at most 8 layers
+// and 16 weights. None of them comes near the end of its type.
+
+fn magnitude(x: i32) -> u32 {
+    if x < 0 { (0i32 -% x) as% u32 } else { x as% u32 }
+}
+
+fn layer_cost(layer: Layer) -> u32 {
+    magnitude(layer.own) +% magnitude(layer.incoming -% 1) +% magnitude(layer.bias)
+}
+
+fn weights_cost(weights: &[i32]) -> u32 {
+    let mut sum: u32 = 0;
+    for i in 0..weights.len() {
+        sum = sum +% magnitude(weights[i]);
+    }
+    sum
+}
+
+fn clamped(x: i32, low: i32, high: i32) -> i32 {
+    if x < low { low } else if x > high { high } else { x }
+}
+
+// Every unsaturated target fixes the required bias, while 0 and 255
+// impose one-sided bounds. For an inexact fit also try the mean interior
+// residual. Always compare actual byte predictions, including clipped rows.
+fn threshold(rows: &[Row], own: i32, incoming: i32) -> i32 {
+    let mut low: i32 = -255;
+    let mut high: i32 = 255;
+    let mut residual: i32 = 0;
+    let mut count: i32 = 0;
+    for i in 0..rows.len() {
+        let row = rows[i];
+        let miss: i32 = (row.label as i32) -% own *% (row.own as i32) -% incoming *% row.incoming;
+        let d: i32 = clamped(miss, -255, 255);
+        if row.label != 0 && d > low {
+            low = d;
+        }
+        if row.label != 255 && d < high {
+            high = d;
+        }
+        if row.label != 0 && row.label != 255 {
+            residual = residual +% d;
+            count = count +% 1;
+        }
+    }
+    if low <= high {
+        return clamped(0, low, high);
+    }
+    if count > 0 {
+        return residual / count;
+    }
+    (low +% high) / 2
+}
+
+/// The loss of one last layer. The sum stops when it passes `limit`.
+fn measured(rows: &[Row], layer: Layer, limit: u64) -> Loss {
+    let mut squared: u64 = 0;
+    let mut maximum: u8 = 0;
+    for i in 0..rows.len() {
+        let row = rows[i];
+        let y: u8 = layer.activate(row.own, row.incoming);
+        let error: u8 = if y < row.label { row.label - y } else { y - row.label };
+        squared = squared +% (error as u64) *% (error as u64);
+        if error > maximum {
+            maximum = error;
+        }
+        if squared > limit {
+            break;
+        }
+    }
+    Loss { squared: squared, maximum: maximum, cost: layer_cost(layer) }
+}
+
+#[derive(Copy)]
+struct Choice {
+    layer: Layer,
+    loss: Loss,
+}
+
+fn fit_last(rows: &[Row]) -> Choice {
+    let mut best = Choice { layer: PASS, loss: MOST };
+    for a in 0..5usize {
+        for b in 0..4usize {
+            let own: i32 = WEIGHTS[a];
+            let incoming: i32 = MESSAGES[b];
+            let adjusted: i32 = threshold(&rows, own, incoming);
+            for t in 0..2u32 {
+                if t == 0 || adjusted != 0 {
+                    let bias: i32 = if t == 0 { 0 } else { adjusted };
+                    let layer = Layer { own: own, incoming: incoming, bias: bias };
+                    let loss = measured(&rows, layer, best.loss.squared);
+                    if less(loss, best.loss) {
+                        best = Choice { layer: layer, loss: loss };
+                        if loss.squared == 0 && loss.cost == 0 {
+                            return best;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    best
+}
+
+/// Storage that every evaluation overwrites, and the label of every example.
+struct Scratch {
+    states: Vec<u8>,
+    offsets: Vec<i32>,
+    sums: Vec<i32>,
+    rows: Vec<Row>,
+    labels: Vec<u8>,
+}
+
+fn labelled(labels: &[i64], examples: &[Example]) -> Result<Vec<u8>, Failure>
+    uses alloc
+{
+    let mut out: Vec<u8> = vec_new();
+    for i in 0..examples.len() {
+        let k: usize = examples[i].origin;
+        let y: u8 = if k < labels.len() { labels[k] as% u8 } else { 0 };
+        put(&mut out, y)?;
+    }
+    Ok(out)
+}
+
+/// Storage for graphs of up to `vertices` and `edges`, and one row per example.
+fn scratch(vertices: usize, edges: usize, labels: &[i64], examples: &[Example]) -> Result<
+    Scratch,
+    Failure,
+>
+    uses alloc
+{
+    let states = made(vertices, 0u8)?;
+    let offsets = made(edges, 0i32)?;
+    let sums = made(vertices, 0i32)?;
+    let rows = made(examples.len(), Row { own: 0, incoming: 0, label: 0 })?;
+    let ys = labelled(&labels, &examples)?;
+    Ok(Scratch { states: states, offsets: offsets, sums: sums, rows: rows, labels: ys })
+}
+
+fn walk(
+    states: &mut [u8],
+    offsets: &mut [i32],
+    sums: &mut [i32],
+    graph: &Graph,
+    model: &Network,
+) -> Input {
+    let n: usize = graph.nodes.len();
+    let m: usize = graph.edges.len();
+    if n > states.len() || m > offsets.len() || n > sums.len() {
+        return Input { own: 0, incoming: 0 };
+    }
+    root_input(
+        &mut states[0..n],
+        &mut offsets[0..m],
+        &mut sums[0..n],
+        &graph.nodes,
+        &graph.edges,
+        &graph.edge_features,
+        graph.root,
+        &model.node_weights,
+        &model.edge_weights,
+        &model.layers,
+    )
+}
+
+/// The inputs of the last layer for one example.
+fn walked(space: &mut Scratch, graphs: &[Graph], example_: &Example, model: &Network) -> Input {
+    match example_.near {
+        Some(g) => {
+            let input = walk(&mut space.states, &mut space.offsets, &mut space.sums, &g, &model);
+            input
+        }
+        None => {
+            if example_.origin >= graphs.len() {
+                return Input { own: 0, incoming: 0 };
+            }
+            let input = walk(
+                &mut space.states,
+                &mut space.offsets,
+                &mut space.sums,
+                &graphs[example_.origin],
+                &model,
+            );
+            input
+        }
+    }
+}
+
+fn record(rows: &mut [Row], i: usize, row: Row) {
+    if i < rows.len() {
+        rows[i] = row;
+    }
+}
+
+fn replace(layers: &mut [Layer], i: usize, layer: Layer) {
+    if i < layers.len() {
+        layers[i] = layer;
+    }
+}
+
+/// The cost of all layers but the last one.
+fn hidden_cost(layers: &[Layer]) -> u32 {
+    let mut sum: u32 = 0;
+    for k in 0..layers.len() {
+        if k + 1 < layers.len() {
+            sum = sum +% layer_cost(layers[k]);
+        }
+    }
+    sum
+}
+
+/// Fit the last layer of the model to the examples and return the loss of the whole model.
+fn evaluate(
+    space: &mut Scratch,
+    graphs: &[Graph],
+    examples: &[Example],
+    model: &mut Network,
+) -> Loss {
+    for i in 0..examples.len() {
+        let input = walked(&mut space, &graphs, &examples[i], &model);
+        let label: u8 = if i < space.labels.len() { space.labels[i] } else { 0 };
+        let row = Row { own: input.own, incoming: input.incoming, label: label };
+        record(&mut space.rows, i, row);
+    }
+    let found = fit_last(&space.rows);
+    let depth: usize = model.layers.len();
+    if depth > 0 {
+        replace(&mut model.layers, depth - 1, found.layer);
+    }
+    let cost: u32 = found.loss.cost
+        +% hidden_cost(&model.layers)
+        +% weights_cost(&model.node_weights)
+        +% weights_cost(&model.edge_weights);
+    Loss { squared: found.loss.squared, maximum: found.loss.maximum, cost: cost }
+}
+
+fn write<T: Copy>(to: &mut [T], from: &[T]) {
+    for i in 0..to.len() {
+        if i < from.len() {
+            to[i] = from[i];
+        }
+    }
+}
+
+/// Copy a network into another of the same shape.
+fn assign(to: &mut Network, from: &Network) {
+    write(&mut to.node_weights, &from.node_weights);
+    write(&mut to.edge_weights, &from.edge_weights);
+    write(&mut to.layers, &from.layers);
+}
+
+/// The best network so far with its loss, and the one that is being changed.
+struct Climb {
+    best: Network,
+    loss: Loss,
+    trial: Network,
+}
+
+/// Evaluate the trial and keep a copy of it when it is better.
+fn consider(space: &mut Scratch, graphs: &[Graph], examples: &[Example], climb: &mut Climb) {
+    let loss = evaluate(&mut space, &graphs, &examples, &mut climb.trial);
+    if less(loss, climb.loss) {
+        assign(&mut climb.best, &climb.trial);
+        climb.loss = loss;
+    }
+}
+
+fn store(row: &mut [i32], j: usize, w: i32) {
+    if j < row.len() {
+        row[j] = w;
+    }
+}
+
+/// Set weight `j`, counting the node channels first and the edge channels after them.
+fn set_weight(model: &mut Network, j: usize, w: i32) {
+    let n: usize = model.node_weights.len();
+    if j < n {
+        store(&mut model.node_weights, j, w);
+    } else {
+        store(&mut model.edge_weights, j - n, w);
+    }
+}
+
+fn mix(layers: &mut [Layer], k: usize, own: i32, incoming: i32) {
+    if k < layers.len() {
+        layers[k] = Layer { own: own, incoming: incoming, bias: layers[k].bias };
+    }
+}
+
+fn shift(layers: &mut [Layer], k: usize, bias: i32) {
+    if k < layers.len() {
+        layers[k] = Layer {
+            own: layers[k].own,
+            incoming: layers[k].incoming,
+            bias: clamped(bias, -255, 255),
+        };
+    }
+}
+
+fn bias_at(layers: &[Layer], k: usize) -> i32 {
+    if k < layers.len() { layers[k].bias } else { 0 }
+}
+
+fn restart(climb: &mut Climb) {
+    assign(&mut climb.trial, &climb.best);
+}
+
+/// One pass over the direction, the strength and the threshold of hidden layer `k`.
+fn refine_layer(
+    space: &mut Scratch,
+    graphs: &[Graph],
+    examples: &[Example],
+    climb: &mut Climb,
+    k: usize,
+) {
+    restart(&mut climb);
+    for a in 0..5usize {
+        for b in 0..4usize {
+            mix(&mut climb.trial.layers, k, WEIGHTS[a], MESSAGES[b]);
+            consider(&mut space, &graphs, &examples, &mut climb);
+        }
+    }
+    for s in 0..8usize {
+        restart(&mut climb);
+        let bias: i32 = bias_at(&climb.best.layers, k);
+        shift(&mut climb.trial.layers, k, bias -% DELTAS[s]);
+        consider(&mut space, &graphs, &examples, &mut climb);
+        shift(&mut climb.trial.layers, k, bias +% DELTAS[s]);
+        consider(&mut space, &graphs, &examples, &mut climb);
+    }
+}
+
+// Tune both projections, then the direction, strength and threshold
+// of each hidden update. Every proposal refits the final layer.
+fn refine(space: &mut Scratch, graphs: &[Graph], examples: &[Example], climb: &mut Climb) {
+    let depth: usize = climb.best.layers.len();
+    let weights: usize = climb.best.node_weights.len() +% climb.best.edge_weights.len();
+    for pass in 0..3u32 {
+        let before = climb.loss;
+        for j in 0..weights {
+            restart(&mut climb);
+            for a in 0..5usize {
+                set_weight(&mut climb.trial, j, WEIGHTS[a]);
+                consider(&mut space, &graphs, &examples, &mut climb);
+            }
+        }
+        for k in 0..depth {
+            if k + 1 < depth {
+                refine_layer(&mut space, &graphs, &examples, &mut climb, k);
+            }
+        }
+        if !less(climb.loss, before) || climb.loss.squared == 0 {
+            return;
+        }
+    }
+}
+
+/// A network whose weights and hidden layers are all alike.
+fn uniform(n: usize, e: usize, depth: usize, weight: i32, layer: Layer) -> Result<Network, Failure>
+    uses alloc
+{
+    let nodes = made(n, weight)?;
+    let edges = made(e, weight)?;
+    let layers = made(depth, layer)?;
+    Ok(Network { node_weights: nodes, edge_weights: edges, layers: layers })
+}
+
+/// A network with one more layer.
+fn deeper(model: &Network) -> Result<Network, Failure>
+    uses alloc
+{
+    let mut out = model.copied()?;
+    put(&mut out.layers, PASS)?;
+    Ok(out)
+}
+
+/// The number of signed combinations of at most four weights.
+fn combinations(weights: usize) -> usize
+    ensures result <= 625
+{
+    match weights {
+        0 => 1,
+        1 => 5,
+        2 => 25,
+        3 => 125,
+        _ => 625,
+    }
+}
+
+/// Try every signed combination of the weights. True when one of them fits all examples.
+fn enumerate(
+    space: &mut Scratch,
+    graphs: &[Graph],
+    examples: &[Example],
+    climb: &mut Climb,
+    weights: usize,
+) -> bool {
+    for i in 0..combinations(weights) {
+        let mut code: usize = i;
+        for j in 0..weights {
+            set_weight(&mut climb.trial, j, WEIGHTS[code % 5]);
+            code = code / 5;
+        }
+        consider(&mut space, &graphs, &examples, &mut climb);
+        if climb.loss.squared == 0 {
+            return true;
+        }
+    }
+    false
+}
+
+/// Try each weight alone, and all of them together.
+fn select(
+    space: &mut Scratch,
+    graphs: &[Graph],
+    examples: &[Example],
+    climb: &mut Climb,
+    weights: usize,
+) {
+    for j in 0..weights +% 1 {
+        for i in 0..weights {
+            let w: i32 = if i == j || j == weights { 1 } else { 0 };
+            set_weight(&mut climb.trial, i, w);
+        }
+        consider(&mut space, &graphs, &examples, &mut climb);
+    }
+}
+
+/// The best network of one depth for the examples. `models` holds those of the lesser depths.
+fn deepen(
+    space: &mut Scratch,
+    graphs: &[Graph],
+    examples: &[Example],
+    n: usize,
+    e: usize,
+    depth: usize,
+    models: &[Network],
+) -> Result<Network, Failure>
+    uses alloc
+{
+    let mut first = uniform(n, e, depth, 1, PASS)?;
+    let loss = evaluate(&mut space, &graphs, &examples, &mut first);
+    let mut climb = Climb { best: first, loss: loss, trial: uniform(n, e, depth, 0, PASS)? };
+    if models.len() > 0 {
+        climb.trial = deeper(&models[models.len() - 1])?;
+        consider(&mut space, &graphs, &examples, &mut climb);
+    }
+    // A deeper signal can be invisible at every earlier root. Try
+    // independent propagation and residual paths at each depth.
+    for own in 0..2i32 {
+        if own == 0 || depth > 1 {
+            let layer = Layer { own: own, incoming: 1, bias: 0 };
+            climb.trial = uniform(n, e, depth, 0, layer)?;
+            if n +% e <= 4 {
+                // At most 625 projection pairs, including every signed
+                // combination for two node and two edge channels.
+                let exact = enumerate(&mut space, &graphs, &examples, &mut climb, n +% e);
+                if exact {
+                    return climb.best.copied();
+                }
+            } else {
+                select(&mut space, &graphs, &examples, &mut climb, n +% e);
+            }
+        }
+    }
+    if climb.loss.squared > 0 {
+        refine(&mut space, &graphs, &examples, &mut climb);
+    }
+    climb.best.copied()
+}
+
+fn valid(graphs: &[Graph], labels: &[i64], node_width: usize, edge_width: usize) -> bool
+    ensures result ==> graphs.len() > 0
+{
+    if graphs.len() == 0 || graphs.len() > 4096 || labels.len() != graphs.len() {
+        return false;
+    }
+    for i in 0..labels.len() {
+        if labels[i] < 0 || labels[i] > 255 {
+            return false;
+        }
+    }
+    for i in 0..graphs.len() {
+        if !graphs[i].valid(node_width, edge_width) {
+            return false;
+        }
+    }
+    true
+}
+
+pub fn fit(
+    graphs: &[Graph],
+    labels: &[i64],
+    node_width: usize,
+    edge_width: usize,
+    max_hops: usize,
+) -> Result<Vec<Network>, Failure> {
+    if node_width == 0 || node_width > MAX_CHANNELS || edge_width > MAX_CHANNELS {
+        return Err(refuse(Error::Domain, "expected 1..=8 node channels and 0..=8 edge channels"));
+    }
+    if max_hops == 0 || max_hops > MAX_HOPS {
+        return Err(refuse(Error::Domain, "graph fitting needs 1..=8 hops"));
+    }
+    if !valid(&graphs, &labels, node_width, edge_width) {
+        return Err(
+            refuse(
+                Error::Domain,
+                "expected 1..=4096 valid rooted feature graphs with one byte label each",
+            ),
+        );
+    }
+    fitted(&graphs, &labels, node_width, edge_width, max_hops)
+}
+
+/// The positions of the labels in ascending order.
+fn ranked(labels: &[i64]) -> Result<Vec<usize>, Failure>
+    uses alloc
+{
+    match argsort(&labels) {
+        Ok(v) => Ok(v),
+        Err(e) => Err(plain(e)),
+    }
+}
+
+/// Every graph as it is, in the order of the labels.
+fn entire(labels: &[i64], order: &[usize]) -> Result<Vec<Example>, Failure>
+    uses alloc
+{
+    let mut out: Vec<Example> = vec_new();
+    for i in 0..order.len() {
+        if order[i] < labels.len() {
+            put(&mut out, Example { origin: order[i], near: None })?;
+        }
+    }
+    Ok(out)
+}
+
+/// `count` graphs over the range of the labels, reduced to what the root can depend on.
+fn observed(
+    graphs: &[Graph],
+    labels: &[i64],
+    order: &[usize],
+    count: usize,
+    max_hops: usize,
+) -> Result<Vec<Example>, Failure>
+    uses alloc
+{
+    let mut out: Vec<Example> = vec_new();
+    for i in 0..count {
+        let p: usize = spaced(order.len(), count, i);
+        if p < order.len() {
+            let k: usize = order[p];
+            if k < labels.len() && k < graphs.len() {
+                let near = graphs[k].neighborhood(max_hops)?;
+                put(&mut out, Example { origin: k, near: near })?;
+            }
+        }
+    }
+    Ok(out)
+}
+
+fn fitted(
+    graphs: &[Graph],
+    labels: &[i64],
+    node_width: usize,
+    edge_width: usize,
+    max_hops: usize,
+) -> Result<Vec<Network>, Failure>
+    uses alloc
+{
+    // Sample the range of target values, including the two extremes.
+    // A fixed input stride can miss entire classes on alternating rows.
+    let order = ranked(&labels)?;
+    let all = entire(&labels, &order)?;
+    let count: usize = if order.len() < 128 { order.len() } else { 128 };
+    let mut examples = observed(&graphs, &labels, &order, count, max_hops)?;
+    let near = volume(&graphs, &examples);
+    // Aim for 16384 vertices and edges in each trial.
+    let size: usize = sample_size(count, near.total, 16384);
+    let sample = sampled(&mut examples, size)?;
+    let mut space = scratch(near.vertices, near.edges, &labels, &sample)?;
+    let full = volume(&graphs, &all);
+    let mut whole = scratch(full.vertices, full.edges, &labels, &all)?;
+    let mut models: Vec<Network> = vec_new();
+    for d in 0..max_hops {
+        let mut model = deepen(
+            &mut space,
+            &graphs,
+            &sample,
+            node_width,
+            edge_width,
+            d +% 1,
+            &models,
+        )?;
+        let loss = evaluate(&mut whole, &graphs, &all, &mut model);
+        put(&mut models, model)?;
+        if loss.squared == 0 {
+            break;
+        }
+    }
+    Ok(models)
+}

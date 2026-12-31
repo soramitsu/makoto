@@ -1,0 +1,295 @@
+use learn_minimize_big_int::{abs, bits, max, round};
+
+// Divided differences of an integer-valued polynomial of degree at most MAX_DEGREE become
+// integral when multiplied by MAX_DEGREE factorial.
+const MAX_DEGREE: usize = 6;
+const FACTORIAL: BigInt = 720;
+// The most knots of one interpolation.
+const SPAN: usize = 8;
+
+fn eval(c: &[BigInt; 7], degree: usize, u: BigInt) -> BigInt {
+    let mut sum: BigInt = 0;
+    for d in 0..7usize {
+        let i: usize = 6 - d;
+        if i <= degree {
+            sum = sum * u + c[i];
+        }
+    }
+    sum
+}
+
+fn derivative(c: &[BigInt; 7]) -> [BigInt; 7] {
+    let mut out: [BigInt; 7] = [0; 7];
+    for i in 1..7usize {
+        out[i - 1] = c[i] * (i as BigInt);
+    }
+    out
+}
+
+pub fn parabola(left: Knot, mid: Knot, right: Knot) -> Curve {
+    let l: BigInt = mid.t - left.t;
+    let r: BigInt = right.t - mid.t;
+    // Work relative to the middle so that a huge common offset cancels.
+    let a: BigInt = left.y - mid.y;
+    let b: BigInt = right.y - mid.y;
+    let linear: BigInt = b * l * l - a * r * r;
+    let square: BigInt = a * r + b * l;
+    let den: BigInt = l * r * (l + r);
+    Curve {
+        origin: mid.t,
+        coefs: [mid.y * den, linear, square, 0, 0, 0, 0],
+        degree: 2,
+        den: den,
+        recognized: false,
+        verified: false,
+    }
+}
+
+/// The next diagonal of the divided difference table, for a knot `x` after `count` others.
+/// Returns the bits of the widths behind its higher differences, or nothing after a remainder.
+fn differences(
+    k: &[Knot],
+    used: &[usize; 8],
+    count: usize,
+    x: Knot,
+    diagonal: &mut [BigInt; 8],
+) -> Option<u64>
+    requires count <= 7
+{
+    let mut next: BigInt = x.y * FACTORIAL;
+    let mut row: [BigInt; 8] = [0; 8];
+    row[0] = next;
+    let mut total: u64 = 0;
+    for d in 0..count {
+        let j: usize = used[count - 1 - d];
+        if j >= k.len() {
+            return None;
+        }
+        let width: BigInt = x.t - k[j].t;
+        let rise: BigInt = next - diagonal[d];
+        if width == 0 {
+            return None;
+        }
+        next = rise / width;
+        if next * width != rise {
+            return None;
+        }
+        if d > 0 {
+            total = total +% bits(width);
+        }
+        row[d + 1] = next;
+    }
+    diagonal = row;
+    Some(total)
+}
+
+pub fn recognize(k: &[Knot], b: usize) -> Option<Curve> {
+    let n: usize = k.len();
+    if n < 3 || b >= n {
+        return None;
+    }
+    let mut l: usize = b;
+    let mut r: usize = b + 1;
+    let mut used: [usize; 8] = [b; 8];
+    let mut count: usize = 1;
+    // The last diagonal of the divided difference table.
+    let mut diagonal: [BigInt; 8] = [0; 8];
+    diagonal[0] = k[b].y * FACTORIAL;
+    let mut newton: [BigInt; 8] = [0; 8];
+    newton[0] = diagonal[0];
+    let mut evidence: u64 = 0;
+    while count < SPAN && (l > 0 || r < n)
+        invariant 1 <= count && count <= 8 && l <= b && b < r && r <= n
+        decreases 8 - count
+    {
+        let left: bool = l > 0 && (r >= n || k[b].t - k[l - 1].t <= k[r].t - k[b].t);
+        if !left && r >= n {
+            break;
+        }
+        let i: usize = if left { l - 1 } else { r };
+        let more = differences(&k, &used, count, k[i], &mut diagonal);
+        let widths: u64 = match more {
+            Some(w) => w,
+            None => {
+                break;
+            }
+        };
+        if left {
+            l = l - 1;
+        } else {
+            r = r + 1;
+        }
+        used[count] = i;
+        newton[count] = diagonal[count];
+        count = count + 1;
+        evidence = widths;
+        // Two further measurements on the same polynomial suffice.
+        if count > 3 && newton[count - 1] == 0 && newton[count - 2] == 0 {
+            break;
+        }
+    }
+    if count < 3 {
+        return None;
+    }
+    let degree: usize = top(&newton, count);
+    if degree > MAX_DEGREE {
+        return None;
+    }
+    // Expand the Newton form around the best knot.
+    let origin: BigInt = k[b].t;
+    let mut coefs: [BigInt; 7] = [0; 7];
+    for d in 0..degree + 1 {
+        let m: usize = degree - d;
+        let j: usize = used[m];
+        if j < n {
+            expand(&mut coefs, degree, k[j].t - origin, newton[m]);
+        }
+    }
+    Some(Curve {
+        origin: origin,
+        coefs: coefs,
+        degree: degree,
+        den: FACTORIAL,
+        recognized: evidence > 24,
+        verified: degree + 2 <= count,
+    })
+}
+
+/// The position of the last nonzero coefficient, or 0.
+fn top(newton: &[BigInt; 8], count: usize) -> usize
+    ensures result <= 7
+{
+    let mut last: usize = 0;
+    for i in 0..8usize
+        invariant last <= 7
+    {
+        if i < count && newton[i] != 0 {
+            last = i;
+        }
+    }
+    last
+}
+
+/// Multiply by `u - root` and add `c`.
+fn expand(coefs: &mut [BigInt; 7], degree: usize, root: BigInt, c: BigInt) {
+    for d in 0..7usize {
+        let i: usize = 6 - d;
+        if i <= degree {
+            let carry: BigInt = if i > 0 { coefs[i - 1] } else { 0 };
+            coefs[i] = carry - coefs[i] * root;
+        }
+    }
+    coefs[0] = coefs[0] + c;
+}
+
+pub fn rebase(c: Curve, origin: BigInt) -> Curve {
+    let u: BigInt = origin - c.origin;
+    let mut coefs: [BigInt; 7] = c.coefs;
+    for i in 0..6usize {
+        for d in 0..6 - i {
+            let m: usize = 5 - d;
+            if m < c.degree {
+                coefs[m] = coefs[m] + coefs[m + 1] * u;
+            }
+        }
+    }
+    Curve {
+        origin: origin,
+        coefs: coefs,
+        degree: c.degree,
+        den: c.den,
+        recognized: c.recognized,
+        verified: c.verified,
+    }
+}
+
+pub fn value(c: Curve, t: BigInt) -> BigInt {
+    round(eval(&c.coefs, c.degree, t - c.origin), c.den)
+}
+
+pub fn minimizer(c: Curve) -> Option<BigInt> {
+    let degree: usize = c.degree;
+    if degree < 2 || degree > 6 {
+        return None;
+    }
+    if degree == 2 {
+        let a: BigInt = c.coefs[2];
+        if a > 0 {
+            return Some(c.origin + round(-c.coefs[1], a * 2));
+        }
+        return None;
+    }
+    let slope: [BigInt; 7] = derivative(&c.coefs);
+    let bend: [BigInt; 7] = derivative(&slope);
+    let third: [BigInt; 7] = derivative(&bend);
+    // The mean of the critical points is exact for a power of a line.
+    let mean: BigInt = round(-c.coefs[degree - 1], c.coefs[degree] * (degree as BigInt));
+    let mut low: BigInt = 0;
+    let mut at: BigInt = 0;
+    let mut found: bool = false;
+    for start in 0..2u8 {
+        let mut u: BigInt = if start == 0 { 0 } else { mean };
+        u = settle(&slope, &bend, &third, degree, u);
+        for k in 0..3u8 {
+            let v: BigInt = if k == 0 { u - 1 } else if k == 1 { u + 1 } else { u };
+            let y: BigInt = eval(&c.coefs, degree, v);
+            if !found || y < low {
+                low = y;
+                at = v;
+                found = true;
+            }
+        }
+    }
+    // Reject maxima and inflection points.
+    if low < c.coefs[0] || (low == c.coefs[0] && at == 0 && c.coefs[1] == 0) {
+        return Some(c.origin + at);
+    }
+    None
+}
+
+/// Newton's method on the ratio of the first two derivatives converges quadratically even at a
+/// repeated root.
+fn settle(
+    slope: &[BigInt; 7],
+    bend: &[BigInt; 7],
+    third: &[BigInt; 7],
+    degree: usize,
+    start: BigInt,
+) -> BigInt {
+    let mut u: BigInt = start;
+    for _ in 0..64u32 {
+        let f: BigInt = eval(&slope, degree, u);
+        let g: BigInt = eval(&bend, degree, u);
+        let h: BigInt = eval(&third, degree, u);
+        let den: BigInt = g * g - f * h;
+        if den == 0 || f == 0 {
+            break;
+        }
+        let step: BigInt = round(f * g, den);
+        if step == 0 {
+            break;
+        }
+        u = u - step;
+    }
+    u
+}
+
+pub fn local(c: Curve, t: BigInt) -> Local {
+    let u: BigInt = t - c.origin;
+    let slope: [BigInt; 7] = derivative(&c.coefs);
+    let bend: [BigInt; 7] = derivative(&slope);
+    Local { slope: eval(&slope, c.degree, u), bend: eval(&bend, c.degree, u), den: c.den }
+}
+
+pub fn miss(predicted: BigInt, actual: BigInt, spread: BigInt) -> i64 {
+    let off: BigInt = abs(predicted - actual);
+    if off == 0 {
+        return -0x10000000000;
+    }
+    let a: u64 = bits(off);
+    let b: u64 = bits(max(spread, 1));
+    if a > 0x7fffffffffffffff || b > 0x7fffffffffffffff {
+        return 0;
+    }
+    (a as i64) - (b as i64)
+}

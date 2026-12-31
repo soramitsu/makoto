@@ -1,0 +1,67 @@
+use learn_failure::{hushed, put};
+use learn_geometry::Teacher;
+impl Teacher for Table {
+    fn measure(&mut self, index: usize) -> Result<Vec<i64>, Failure>
+        uses io, alloc
+    {
+        let label = self.read(index);
+        match label {
+            Ok(v) => Ok(v),
+            Err(e) => Err(hushed(e)),
+        }
+    }
+}
+impl Table {
+    fn read(&mut self, index: usize) -> Result<Vec<i64>, Failure>
+        uses alloc
+    {
+        self.order = self.order *% 31 +% (index as u64) +% 1;
+        let mut label: Vec<i64> = vec_new();
+        let start: usize = index *% self.width;
+        for k in 0..self.cells.len() {
+            if k >= start && k - start < self.width && k < self.cells.len() {
+                put(&mut label, self.cells[k])?;
+            }
+        }
+        Ok(label)
+    }
+}
+pub fn demo() -> u8 uses io, alloc {
+    let mut cells: Vec<i64> = vec_new();
+    let room: bool = vec_try_reserve(&mut cells, 6);
+    if !room { return 1; }
+    vec_push(&mut cells, i64::MIN);
+    vec_push(&mut cells, -1i64);
+    vec_push(&mut cells, 0);
+    vec_push(&mut cells, 17);
+    vec_push(&mut cells, 0);
+    vec_push(&mut cells, 18);
+    let mut table: Table = Table { width: 2, cells: cells, order: 0 };
+    let failed: Result<Vec<i64>, Failure> = table.measure(1);
+    let message: bool = match failed {
+        Ok(unexpected) => false,
+        Err(e) => e.kind == Error::Format(37) && e.text.len() == 3
+            && e.text[0] == 65 && e.text[1] == 0 && e.text[2] == 255,
+    };
+    if !message || table.order != 2 { return 2; }
+    let first: Result<Vec<i64>, Failure> = table.measure(0);
+    let signed: bool = match first {
+        Ok(row) => row.len() == 2 && row[0] == i64::MIN && row[1] == -1i64,
+        Err(err) => false,
+    };
+    if !signed || table.order != 63 { return 3; }
+    let rejected: Result<Vec<i64>, Failure> = table.measure(2);
+    let silent: bool = match rejected {
+        Ok(values) => false,
+        Err(f) => f.kind == Error::Memory && f.text.len() == 0,
+    };
+    if !silent || table.order != 1956 { return 4; }
+    let again: bool = match failed {
+        Ok(items) => false,
+        Err(g) => g.kind == Error::Format(37) && g.text.len() == 3 && g.text[2] == 255,
+    };
+    if !again { return 5; }
+    print_uint(table.order);
+    println();
+    return 0;
+}

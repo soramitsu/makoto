@@ -1,0 +1,106 @@
+
+// Independent per-byte check. For unequal low bits, let t be the sum
+// of the place values where the low seven digits differ and p the
+// smallest such place. The low seven digits of the biased sum spell
+// t - 1. Combining t and t - 1 sets the p - 1 low digits' total value.
+// The complementary low portion therefore has value 128 - t - p.
+// Only identical bytes have the high flag. A difference of one leaves
+// the other six low positions set, so a high-bit-only check is weaker.
+fn expected_lane(a: u64, b: u64) -> u64 {
+    if a == b { return 128; }
+    let mut x = a;
+    let mut y = b;
+    let mut place: u64 = 1;
+    let mut total: u64 = 0;
+    let mut first: u64 = 0;
+    for k in 0..7 {
+        if x % 2 != y % 2 {
+            if first == 0 { first = place; }
+            total += place;
+        }
+        x = x / 2;
+        y = y / 2;
+        place *= 2;
+    }
+    if total == 0 { return 0; }
+    return 128u64 - total - first;
+}
+
+fn compare_lanes(word: u64, repeated: u64) {
+    let mut output = equal_byte(word, repeated);
+    let mut x = word;
+    let mut y = repeated;
+    for k in 0..8 {
+        let a = x % 256;
+        let b = y % 256;
+        let actual = output % 256;
+        let expected = expected_lane(a, b);
+        assert (actual >= 128) == (a == b);
+        assert actual == expected;
+        x = x / 256;
+        y = y / 256;
+        output = output / 256;
+    }
+    assert x == 0 && y == 0 && output == 0;
+}
+
+fn insert_lane(base: u64, place: u64, digit: u64) -> u64 {
+    let previous = (base / place) % 256;
+    return base - previous * place + digit * place;
+}
+
+#[test]
+fn boundary_lanes() {
+    assert expected_lane(0, 1) == 126;
+    assert expected_lane(0, 2) == 124;
+    assert expected_lane(0, 64) == 0;
+    assert expected_lane(0, 128) == 0;
+    assert expected_lane(255, 255) == 128;
+    compare_lanes(0, 0);
+    compare_lanes(u64::MAX, u64::MAX);
+    compare_lanes(0, u64::MAX);
+    compare_lanes(u64::MAX, 0);
+    compare_lanes(0x8080808080808080, 0);
+    compare_lanes(0x7f7f7f7f7f7f7f7f, 0);
+    compare_lanes(0xe0f0edef80c1f4ff, 0xe0e0e0e0e0e0e0e0);
+    compare_lanes(0x00ff7f80817e0201, 0x00ff807f817e0102);
+}
+
+#[test]
+fn every_byte_pair() {
+    let mut place: u64 = 1;
+    let mut count: usize = 0;
+    for position in 0..8 {
+        for right in 0..256 {
+            let b = right as u64;
+            let same = 72340172838076673u64 * b;
+            let opposite = 72340172838076673u64 * (255u64 - b);
+            let varied = insert_lane(0x7f8000fffe010280, place, b);
+            for left in 0..256 {
+                let a = left as u64;
+                // All adjacent pairs match, all differ by 0xff, or
+                // contain a mix of equal and carry-sensitive bytes.
+                compare_lanes(insert_lane(same, place, a), same);
+                compare_lanes(insert_lane(opposite, place, a), same);
+                compare_lanes(insert_lane(0x7f00ff8081000281, place, a), varied);
+                count += 3;
+            }
+        }
+        if position < 7 { place *= 256; }
+    }
+    assert count == 1572864;
+}
+
+#[test]
+fn mixed_words() {
+    let mut left: u64 = 0x01fefdfc807f02ff;
+    let mut right: u64 = 0xfc0181007f02ff80;
+    let mut count: usize = 0;
+    for i in 0..65536 {
+        left = (left *% 6364136223846793005u64) +% 1442695040888963407u64;
+        right = (right *% 2862933555777941757u64) +% 3037000493u64;
+        compare_lanes(left, right);
+        count += 1;
+    }
+    assert count == 65536;
+}

@@ -1,0 +1,260 @@
+use learn_extrema_points::{by_row, by_value, distance};
+use learn_extrema_sampling::estimate;
+use learn_extrema_types::lost;
+use learn_failure::put;
+use ml_log::log1p;
+use ml_real::{is_finite, max, min};
+
+/// The constant e, and `1 - 1 / e`.
+const E: f64 = 2.718281828459045;
+
+pub fn window(prefix: &[Point], winner: usize) -> Option<Stretch> {
+    let n: usize = prefix.len();
+    if n < 8 {
+        return None;
+    }
+    let half: usize = n - n / 2;
+    let count: usize = if half > 8 { half } else { 8 };
+    let mut left: usize = 0;
+    for i in 0..n {
+        if prefix[i].row < winner {
+            left = i + 1;
+        }
+    }
+    if left >= n {
+        return None;
+    }
+    let mut right: usize = left + 1;
+    while right - left < count
+        invariant left < right && right <= n && count <= n && n == prefix.len()
+        decreases n - (right - left)
+    {
+        if right == n
+            || (left > 0 && winner -% prefix[left - 1].row <= prefix[right].row -% winner) {
+            if left == 0 {
+                return None;
+            }
+            left = left - 1;
+        } else {
+            right = right + 1;
+        }
+    }
+    Some(Stretch { from: left, to: right })
+}
+
+/// Pairs of points at a similar distance.
+#[derive(Copy)]
+struct Pool {
+    pairs: usize,
+    distance: f64,
+    total: f64,
+}
+
+/// The place of the highest bit of a distance.
+fn octave(n: usize) -> usize
+    ensures result < 64
+{
+    let mut x: usize = n;
+    for k in 0..63usize {
+        if x <= 1 {
+            return k;
+        }
+        x = x / 2;
+    }
+    63
+}
+
+/// Bin by actual row distance, not by rank in the pilot. Limit the number of partners per point to
+/// keep the work linear on long pilots.
+fn pools(window: &[Point]) -> [Pool; 64] {
+    let mut bins = [Pool { pairs: 0, distance: 0.0, total: 0.0 }; 64];
+    for k in 0..window.len() {
+        for step in 1..17usize {
+            if step < window.len() - k {
+                let far: usize = window[k + step].row -% window[k].row;
+                let d: f64 = window[k].value - window[k + step].value;
+                let b: usize = octave(far);
+                bins[b].pairs = bins[b].pairs +% 1;
+                bins[b].distance = bins[b].distance + (far as% f64);
+                bins[b].total = bins[b].total + 0.5 * (d * d);
+            }
+        }
+    }
+    bins
+}
+
+fn mean(window: &[Point]) -> f64 {
+    let mut sum: f64 = -0.0;
+    for i in 0..window.len() {
+        sum = sum + window[i].value;
+    }
+    sum / (window.len() as% f64)
+}
+
+fn variance(window: &[Point]) -> f64 {
+    let m: f64 = mean(&window);
+    let mut sum: f64 = -0.0;
+    for i in 0..window.len() {
+        let d: f64 = window[i].value - m;
+        sum = sum + d * d;
+    }
+    sum / ((window.len() -% 1) as% f64)
+}
+
+/// Pool sparse adjacent bins. Interpolate to the first crossing, starting at zero semivariance at
+/// zero lag.
+fn crossing(bins: &[Pool; 64], target: f64) -> Option<f64> {
+    let mut p = Pool { pairs: 0, distance: 0.0, total: 0.0 };
+    let mut last: f64 = 0.0;
+    let mut gamma: f64 = 0.0;
+    for i in 0..64usize {
+        p.pairs = p.pairs +% bins[i].pairs;
+        p.distance = p.distance + bins[i].distance;
+        p.total = p.total + bins[i].total;
+        if p.pairs >= 6 {
+            let next: f64 = p.distance / (p.pairs as% f64);
+            let next_gamma: f64 = p.total / (p.pairs as% f64);
+            if next_gamma >= target {
+                return Some(last + (next - last) * ((target - gamma) / (next_gamma - gamma)));
+            }
+            last = next;
+            gamma = next_gamma;
+            p = Pool { pairs: 0, distance: 0.0, total: 0.0 };
+        }
+    }
+    None
+}
+
+fn length_of(points: &[Point]) -> Option<f64> {
+    let target: f64 = (1.0 - 1.0 / E) * variance(&points);
+    if target == 0.0 {
+        return None;
+    }
+    let bins = pools(&points);
+    crossing(&bins, target)
+}
+
+pub fn local_length(prefix: &[Point], winner: usize) -> Option<f64> {
+    match window(&prefix, winner) {
+        Some(s) => length_of(&prefix[s.from..s.to]),
+        None => None,
+    }
+}
+
+/// The points with their values, or with the negated ones for Min.
+fn upward(points: &[Point], direction: Direction) -> Result<Vec<Point>, Failure>
+    uses alloc
+{
+    let mut out: Vec<Point> = vec_new();
+    for i in 0..points.len() {
+        let v: f64 = points[i].value;
+        let up: f64 = if direction == Direction::Min { -v } else { v };
+        put(&mut out, Point { row: points[i].row, value: up })?;
+    }
+    Ok(out)
+}
+
+fn normalize(points: &mut [Point], low: f64, scale: f64, span: f64) {
+    for i in 0..points.len() {
+        points[i].value = (points[i].value * scale - low * scale) / span;
+    }
+}
+
+/// The mean change between consecutive points.
+fn variation(points: &[Point]) -> f64 {
+    let mut sum: f64 = -0.0;
+    for i in 0..points.len() {
+        if i > 0 {
+            sum = sum + f64_abs(points[i].value - points[i - 1].value);
+        }
+    }
+    sum / ((points.len() -% 1) as% f64)
+}
+
+/// The value of the point nearest to the winner, the first one of two.
+fn nearest(points: &[Point], winner: usize) -> f64 {
+    let mut far: usize = usize::MAX;
+    let mut value: f64 = 0.0;
+    for i in 0..points.len() {
+        let d: usize = distance(points[i].row, winner);
+        if points[i].row != winner && d < far {
+            far = d;
+            value = points[i].value;
+        }
+    }
+    value
+}
+
+/// The mean distance of the first four points from the winner, in fractions of the recording.
+fn dispersion(points: &[Point], winner: usize, len: usize) -> f64 {
+    let n: usize = if points.len() < 4 { points.len() } else { 4 };
+    let mut sum: f64 = -0.0;
+    for i in 0..n {
+        sum = sum + (distance(winner, points[i].row) as% f64);
+    }
+    sum / ((len as% f64) * (n as% f64))
+}
+
+fn correlation(
+    points: &[Point],
+    winner: usize,
+    predictors: Predictors,
+    sampling: Sampling,
+) -> Option<f64> {
+    if predictors == Predictors::Basic {
+        return None;
+    }
+    if sampling == Sampling::Uniform {
+        return local_length(&points, winner);
+    }
+    match window(&points, winner) {
+        Some(s) => estimate(&points[s.from..s.to]),
+        None => None,
+    }
+}
+
+pub fn describe(
+    prefix: &[Point],
+    len: usize,
+    direction: Direction,
+    predictors: Predictors,
+    sampling: Sampling,
+) -> Result<Described, Failure> {
+    let raw = upward(&prefix, direction)?;
+    let mut ranked = by_value(&raw)?;
+    let n: usize = ranked.len();
+    if n == 0 {
+        return Err(lost());
+    }
+    let winner: usize = ranked[0].row;
+    let high: f64 = ranked[0].value;
+    let low: f64 = ranked[n - 1].value;
+    let mut x = [0.0f64; 11];
+    if high == low || n < 2 {
+        return Ok(Described { x: x, length: None });
+    }
+    let scale: f64 = if is_finite(high - low) { 1.0 } else { 0.5 };
+    let span: f64 = high * scale - low * scale;
+    normalize(&mut ranked, low, scale, span);
+    if ranked.len() != n {
+        return Err(lost());
+    }
+    x[0] = 1.0 - ranked[1].value;
+    x[1] = mean(&ranked);
+    x[2] = ranked[n / 4].value - ranked[n - 1 - (n - 1) / 4].value;
+    x[3] = ranked[n / 2].value;
+    let pos: f64 = (winner as% f64) / (len as% f64);
+    x[4] = pos;
+    x[5] = min(pos, 1.0 - pos);
+    x[6] = (distance(winner, ranked[1].row) as% f64) / (len as% f64);
+    x[7] = dispersion(&ranked, winner, len);
+    let points = by_row(&ranked)?;
+    x[8] = variation(&points);
+    x[9] = nearest(&points, winner);
+    let length = correlation(&points, winner, predictors, sampling);
+    x[10] = match length {
+        Some(l) => log1p(l),
+        None => 0.0,
+    };
+    Ok(Described { x: x, length: length })
+}

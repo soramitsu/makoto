@@ -1,0 +1,195 @@
+//! Turn an exact rational fit into a short integer formula.
+//!
+//! A minimax or interpolated coefficient usually has a long denominator even when a simple
+//! fraction works. Within the slack left by the error budget, take the rational with the
+//! smallest denominator, then choose the constant that minimizes the largest error of the
+//! *rounded* prediction.
+
+use learn_exact_algebra::Solution;
+use learn_exact_grid::{Grid, full};
+use learn_exact_model::{Config, Family, Formula, Monomial, Range};
+use learn_failure::Failure;
+
+/// The features of each row after a constant column. The constant comes first, so that it
+/// survives when the observations cannot tell it from another column. Lower degrees come before
+/// higher ones.
+pub fn matrix(rows: &Grid, features: &[Monomial]) -> Result<Grid, Failure>
+    uses alloc
+    requires full(rows) && features.len() < usize::MAX
+    ensures match result {
+        Ok(m) => full(m),
+        Err(_) => true,
+    }
+    ensures match result {
+        Ok(m) => m.rows == rows.rows,
+        Err(_) => true,
+    }
+    ensures match result {
+        Ok(m) => m.cols == features.len() + 1,
+        Err(_) => true,
+    };
+
+example matrix(Grid { data: [2, 3], rows: 2, cols: 1 }, [[1], [2]]) == Ok(
+    Grid { data: [1, 2, 4, 1, 3, 9], rows: 2, cols: 3 },
+);
+example matrix(Grid { data: [2, 3], rows: 2, cols: 1 }, [[1], [2]]) != Ok(
+    Grid { data: [1, 2, 4, 1, 3, 9], rows: 3, cols: 2 },
+);
+
+/// Interpolate independent observations, as many as there are columns. The coefficients share
+/// one divisor.
+pub fn interpolate(matrix: &Grid, labels: &[BigInt], independent: &[usize]) -> Result<
+    Option<Solution>,
+    Failure,
+>
+    uses alloc
+    requires full(matrix)
+    ensures match result {
+        Ok(found) => match found {
+            Some(s) => s.x.len() == matrix.cols,
+            None => true,
+        },
+        Err(_) => true,
+    };
+
+example interpolate(Grid { data: [1, 2, 1, 4], rows: 2, cols: 2 }, [5, 6], [0, 1]) == Ok(
+    Some(Solution { x: [8, 1], divisor: 2 }),
+);
+example interpolate(Grid { data: [1, 2, 1, 4], rows: 2, cols: 2 }, [5, 6], [0, 1]) != Ok(
+    Some(Solution { x: [8], divisor: 2 }),
+);
+
+/// Fit the features plus a constant. Every result needs an exact score.
+///
+/// With `approximate`, search for a formula with a nonzero error when no coefficients
+/// interpolate every observation. With `strict`, give up as soon as the budget is provably out
+/// of reach.
+pub fn fit(
+    rows: &Grid,
+    labels: &[BigInt],
+    features: &[Monomial],
+    config: &Config,
+    approximate: bool,
+    strict: bool,
+) -> Result<Vec<Formula>, Failure>
+    uses alloc
+    requires full(rows) && labels.len() == rows.rows && features.len() < usize::MAX
+    ensures rows.rows == 0 ==> is_err(result);
+
+/// The shortest formula within the budget on a subset, if there is one.
+pub fn within(rows: &Grid, labels: &[BigInt], features: &[Monomial], config: &Config) -> Result<
+    Option<Formula>,
+    Failure,
+>
+    uses alloc
+    requires full(rows) && labels.len() == rows.rows && features.len() < usize::MAX
+    ensures rows.rows == 0
+        ==> match result {
+            Ok(found) => match found {
+                Some(_) => false,
+                None => true,
+            },
+            Err(_) => true,
+        };
+
+/// Whether the clamped prediction at `x` is within the budget of `y`.
+pub fn fits(f: &Formula, x: &[BigInt], y: BigInt, config: &Config) -> bool
+    ensures config.max_error < 0 ==> !result;
+
+/// Whether `f` meets the budget on every row.
+pub fn explains(f: &Formula, rows: &Grid, labels: &[BigInt], config: &Config) -> bool
+    requires full(rows) && labels.len() == rows.rows
+    ensures rows.rows == 0 ==> result;
+
+example fit(
+    Grid { data: [0, 1, 2], rows: 3, cols: 1 },
+    [1, 4, 7],
+    [[1]],
+    Config {
+        max_error: 0,
+        family: Family::Auto,
+        accurate: false,
+        range: Range { min: None, max: None },
+    },
+    true,
+    false,
+) == Ok([Formula { terms: [([1], 3)], constant: 1, divisor: 1 }]);
+example fit(
+    Grid { data: [], rows: 0, cols: 1 },
+    [],
+    [],
+    Config {
+        max_error: 0,
+        family: Family::Auto,
+        accurate: false,
+        range: Range { min: None, max: None },
+    },
+    true,
+    false,
+) != Ok([]);
+example within(
+    Grid { data: [0, 1, 2], rows: 3, cols: 1 },
+    [1, 4, 7],
+    [[1]],
+    Config {
+        max_error: 3,
+        family: Family::Auto,
+        accurate: false,
+        range: Range { min: None, max: None },
+    },
+) == Ok(Some(Formula { terms: [], constant: 4, divisor: 1 }));
+example within(
+    Grid { data: [], rows: 0, cols: 1 },
+    [],
+    [],
+    Config {
+        max_error: 0,
+        family: Family::Auto,
+        accurate: false,
+        range: Range { min: None, max: None },
+    },
+) != Ok(Some(Formula { terms: [], constant: 0, divisor: 1 }));
+example fits(
+    Formula { terms: [], constant: 4, divisor: 1 },
+    [9],
+    6,
+    Config {
+        max_error: 2,
+        family: Family::Auto,
+        accurate: false,
+        range: Range { min: None, max: None },
+    },
+) == true;
+example fits(
+    Formula { terms: [], constant: 4, divisor: 1 },
+    [9],
+    4,
+    Config {
+        max_error: -1,
+        family: Family::Auto,
+        accurate: false,
+        range: Range { min: None, max: None },
+    },
+) != true;
+example explains(
+    Formula { terms: [], constant: 4, divisor: 1 },
+    Grid { data: [9, 8], rows: 2, cols: 1 },
+    [6, 7],
+    Config {
+        max_error: 2,
+        family: Family::Auto,
+        accurate: false,
+        range: Range { min: None, max: None },
+    },
+) == false;
+example explains(
+    Formula { terms: [], constant: 4, divisor: 1 },
+    Grid { data: [], rows: 0, cols: 1 },
+    [],
+    Config {
+        max_error: 2,
+        family: Family::Auto,
+        accurate: false,
+        range: Range { min: None, max: None },
+    },
+) != false;

@@ -1,0 +1,103 @@
+use ml_error::Error;
+use ml_matrix::{Matrix, shaped};
+
+/// A design built column by column, with a record of what every column means.
+///
+/// Start with `start`, append blocks of columns with the functions here and in
+/// `ml_model_polynomial`, `ml_model_spline` and `ml_model_category`, and take the matrix with
+/// `matrix`. Each function appends its columns at the end, in the order that it states, so the
+/// coefficient `j` of a fit belongs to `terms[j]`. Nothing is appended when the arguments are
+/// refused.
+///
+/// The caller numbers the variables, usually by their position in a table. The numbers are kept
+/// in the terms and used for nothing else, so a report can turn them into names.
+///
+/// To predict for new data, build a second design from the new values with the same calls. The
+/// bases that depend on data are values themselves (`ml_model_polynomial::Orthogonal`, and the
+/// knots of a spline), so the second design uses those of the first.
+
+/// What a column is. `x` is the variable with the number `Term::variable`, `k` is `Term::part`.
+#[derive(Copy)]
+pub enum Kind {
+    /// Ones.
+    Intercept,
+    /// `x`.
+    Linear,
+    /// `x^k`.
+    Power,
+    /// The orthogonal polynomial of degree `k`.
+    Orthogonal,
+    /// B-spline function `k`, counted from 0 in the full basis.
+    Spline,
+    /// The natural cubic spline that is 1 at knot `k` and 0 at the others.
+    Natural,
+    /// 1 where the category is `k` and 0 elsewhere.
+    Indicator,
+    /// The product of the columns `variable` and `k` of this design.
+    Product,
+}
+
+#[derive(Copy)]
+pub struct Term {
+    pub kind: Kind,
+    pub variable: usize,
+    pub part: usize,
+}
+
+pub struct Design {
+    /// The number of observations.
+    pub rows: usize,
+    /// The columns one after the other.
+    pub columns: Vec<f64>,
+    /// One term for each column.
+    pub terms: Vec<Term>,
+}
+
+/// The columns and terms of `d` go together.
+pub spec fn sound(d: Design) -> bool {
+    d.columns.len() == d.terms.len() * d.rows
+}
+
+/// A design of `rows` observations without columns.
+pub fn start(rows: usize) -> Design
+    ensures sound(result) && result.rows == rows && result.terms.len() == 0;
+
+/// Whether the columns and terms of `d` go together, for a design from elsewhere.
+pub fn is_sound(d: &Design) -> bool
+    ensures result == sound(d);
+
+/// The design as a matrix with a row for each observation.
+pub fn matrix(d: &Design) -> Result<Matrix, Error>
+    uses alloc
+    ensures match result {
+        Ok(m) => shaped(m, d.rows as int, d.terms.len()),
+        Err(_) => true,
+    };
+
+/// Append one column with its term. `Error::Shape` when its length is not the number of
+/// observations.
+pub fn append(d: &mut Design, column: &[f64], term: Term) -> Result<(), Error>
+    uses alloc
+    ensures d.rows == old(d).rows
+    ensures is_err(result) ==> d.terms.len() == old(d).terms.len()
+    ensures is_ok(result) ==> d.terms.len() == old(d).terms.len() + 1;
+
+/// Append a column of ones.
+pub fn intercept(d: &mut Design) -> Result<(), Error>
+    uses alloc
+    ensures d.rows == old(d).rows;
+
+/// Append `x` as it is.
+pub fn linear(d: &mut Design, x: &[f64], variable: usize) -> Result<(), Error>
+    uses alloc
+    ensures d.rows == old(d).rows;
+
+/// Append the products of every column from `a` to `a_end` with every column from `b` to
+/// `b_end`, the second running faster. These are the interactions of two blocks: of a number
+/// and a category, or of two categories. `Error::Domain` for columns that do not exist.
+pub fn interactions(d: &mut Design, a: usize, a_end: usize, b: usize, b_end: usize) -> Result<
+    (),
+    Error,
+>
+    uses alloc
+    ensures d.rows == old(d).rows;

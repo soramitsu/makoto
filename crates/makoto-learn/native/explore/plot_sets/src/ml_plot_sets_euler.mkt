@@ -1,0 +1,536 @@
+use ml_buffer::Buffer;
+use ml_diagram::{Role, has_room, inside};
+use ml_diagram_block::{Block, Room, STEPS, fitted, share, write_fitted};
+use ml_diagram_ink::on_color;
+use ml_diagram_key::note;
+use ml_diagram_text::{Type, number, number_label, shortened, small_type};
+use ml_geometry::{Point, Rect, level, point, unmoved};
+use ml_label::{Anchor, Baseline};
+use ml_order_links::{nth, real};
+use ml_paint::{Rgba, Rule, fill, pen, stroke};
+use ml_path::Path;
+use ml_plot_sets::{degree, has, set_size};
+use ml_plot_sets_look::{set_color, set_line, shared_color};
+use ml_real::{INFINITY, max, min};
+use ml_sets_fit::{EXACT, fit};
+use ml_sets_lead::lead;
+use ml_sets_oval::{Oval, disc, flag, trace};
+use ml_sets_room::{Place, bounds, clearance, outside, roomiest};
+use ml_vec::{copied, filled, push};
+
+/// The sizes of the regions, and which of them have a number in the diagram.
+struct Counts {
+    sets: Vec<usize>,
+    sizes: Vec<f64>,
+}
+
+pub fn euler(fonts: &[Loaded], all: &Overlaps, title: &[u8], o: &SetOptions) -> Result<
+    Euler,
+    Error,
+> {
+    if all.names.len() > 3 {
+        return Err(Error::Shape);
+    }
+    let mut s = Sheet::new(&o.theme);
+    let area = ml_diagram_key::title(&mut s, &fonts, inside(&o.theme), &title)?;
+    let ty = small_type(&fonts, &o.theme, o.markup);
+    let mut c = counts(&mut s, &all)?;
+    if c.sets.len() == 0 {
+        return Err(Error::Domain);
+    }
+    let mut f = fit(&c.sizes)?;
+    // The sentence below takes room, and what has no room is said there. So both are worked out in turn.
+    let mut lost: Vec<usize> = vec_new();
+    let mut place = area;
+    for round in 0..5u32 {
+        let text = sentence(&all, &c, &f, &lost, &o)?;
+        place = below(&fonts, area, &text, &o)?;
+        if !has_room(place) {
+            return Err(Error::Limit);
+        }
+        let shapes = on_page(&fonts, ty, &all, &c, &f.ovals, place, &o)?;
+        let more = lost_numbers(&fonts, ty, &c, &shapes, &lost, &o)?;
+        if more.len() == lost.len() {
+            f.ovals = shapes;
+            break;
+        }
+        lost = more;
+        if round == 4 {
+            return Err(Error::Limit);
+        }
+    }
+    let text = sentence(&all, &c, &f, &lost, &o)?;
+    note(&mut s, &fonts, area, &text)?;
+    paint(&mut s, &f.ovals, &f.areas, &c, &o)?;
+    write_names(&mut s, &fonts, ty, &all, &c, &f.ovals, place, &o)?;
+    write_numbers(&mut s, &fonts, ty, &all, &c, &f.ovals, &lost, &o)?;
+    write_leads(&mut s, &c, &f.ovals, gap_of(ty), &o)?;
+    s.sound()?;
+    let sets = mem_replace(&mut c.sets, vec_new());
+    Ok(Euler { sheet: s, fit: f, sets: sets })
+}
+
+/// The sets with elements, and the size of each region of them.
+fn counts(s: &mut Sheet, all: &Overlaps) -> Result<Counts, Error>
+    uses alloc
+{
+    let mut sets: Vec<usize> = vec_new();
+    for i in 0..all.names.len() {
+        if set_size(&all, i) > 0.0 {
+            push(&mut sets, i)?;
+        } else {
+            push(&mut s.unnamed, i)?;
+        }
+    }
+    let mut sizes = filled(flag(sets.len()), 0.0)?;
+    for k in 0..all.sizes.len() {
+        let mut mask: usize = 0;
+        for j in 0..sets.len() {
+            if has(&all, k, sets[j]) {
+                mask = mask | flag(j);
+            }
+        }
+        if mask > 0 && mask < sizes.len() {
+            sizes[mask] = sizes[mask] + all.sizes[k];
+        }
+    }
+    Ok(Counts { sets: sets, sizes: sizes })
+}
+
+/// The room above a note.
+fn below(fonts: &[Loaded], area: Rect, text: &[u8], o: &SetOptions) -> Result<Rect, Error>
+    uses alloc
+{
+    let mut trial = Sheet::new(&o.theme);
+    note(&mut trial, &fonts, area, &text)
+}
+
+/// What the diagram does not show, in words.
+fn sentence(all: &Overlaps, c: &Counts, f: &Fitted, lost: &[usize], o: &SetOptions) -> Result<
+    Vec<u8>,
+    Error,
+>
+    uses alloc
+{
+    let mut b = Buffer::new();
+    if f.error > EXACT {
+        b.text("No exact diagram was found: the area of a region is off by up to ");
+        number(&mut b, 100.0 * f.error, 2);
+        b.text(" % of the whole. ");
+    }
+    for k in 0..lost.len() {
+        if k == 0 {
+            b.text("Without room: ");
+        } else {
+            b.text(", ");
+        }
+        let mut first = true;
+        for j in 0..c.sets.len() {
+            if lost[k] & flag(j) != 0 && c.sets[j] < all.names.len() {
+                if !first {
+                    b.text(" and ");
+                }
+                first = false;
+                let name = shortened(&all.names[c.sets[j]], o.markup, 24)?;
+                b.text(&name);
+            }
+        }
+        if is_single(lost[k]) && c.sets.len() > 1 {
+            b.text(" alone");
+        }
+        b.text(" ");
+        number(&mut b, real(&c.sizes, lost[k]), o.digits);
+        if k + 1 == lost.len() {
+            b.text(". ");
+        }
+    }
+    let mut none: f64 = 0.0;
+    for k in 0..all.sizes.len() {
+        if degree(&all, k) == 0 {
+            none = all.sizes[k];
+        }
+    }
+    if none > 0.0 {
+        number(&mut b, none, o.digits);
+        b.text(" in none of the sets.");
+    }
+    b.finish()
+}
+
+fn is_single(mask: usize) -> bool {
+    mask & (mask -% 1) == 0
+}
+
+/// The room between names and edges.
+fn gap_of(ty: Type) -> f64 {
+    0.35 * ty.size
+}
+
+/// The name of a set with its size.
+fn name_block(
+    fonts: &[Loaded],
+    ty: Type,
+    all: &Overlaps,
+    i: usize,
+    wide: f64,
+    o: &SetOptions,
+) -> Result<Block, Error>
+    uses alloc
+{
+    let size = if o.numbers { set_size(&all, i) } else { ml_real::NAN };
+    let rooms = [Room::Cell(wide, 5.0 * ty.size)];
+    if i < all.names.len() {
+        return fitted(&fonts, ty, &all.names[i], size, o.digits, &rooms, 0.0, 3, o.least);
+    }
+    Err(Error::Shape)
+}
+
+/// The largest ellipses on the page that leave room for their names. If the names never have room, the ellipses are 0.45 of what they
+/// could be without names.
+fn on_page(
+    fonts: &[Loaded],
+    ty: Type,
+    all: &Overlaps,
+    c: &Counts,
+    ovals: &[Oval],
+    area: Rect,
+    o: &SetOptions,
+) -> Result<Vec<Oval>, Error>
+    uses alloc
+{
+    let r = bounds(&ovals);
+    let whole = min(
+        (area.right - area.left) / (r.right - r.left),
+        (area.top - area.bottom) / (r.top - r.bottom),
+    );
+    let mut blocks: Vec<Block> = vec_new();
+    for j in 0..c.sets.len() {
+        push(
+            &mut blocks,
+            name_block(&fonts, ty, &all, c.sets[j], 0.3 * (area.right - area.left), &o)?,
+        )?;
+    }
+    let mut scale = 0.985 * whole;
+    for step in 0..40u32 {
+        let shapes = scaled(&ovals, r, area, scale)?;
+        let spots = name_spots(&blocks, &shapes, gap_of(ty), area)?;
+        let mut fine = scale <= 0.45 * whole;
+        if !fine {
+            fine = true;
+            for j in 0..spots.len() {
+                fine = fine && spots[j].free >= 0.0;
+            }
+        }
+        if fine {
+            return Ok(shapes);
+        }
+        scale = 0.97 * scale;
+    }
+    scaled(&ovals, r, area, scale)
+}
+
+fn scaled(ovals: &[Oval], r: Rect, area: Rect, scale: f64) -> Result<Vec<Oval>, Error>
+    uses alloc
+{
+    let x = 0.5 * (area.left + area.right) - 0.5 * scale * (r.left + r.right);
+    let y = 0.5 * (area.bottom + area.top) - 0.5 * scale * (r.bottom + r.top);
+    let mut out: Vec<Oval> = vec_new();
+    for i in 0..ovals.len() {
+        let e = ovals[i];
+        push(
+            &mut out,
+            Oval {
+                x: x + scale * e.x,
+                y: y + scale * e.y,
+                a: scale * e.a,
+                b: scale * e.b,
+                turn: e.turn,
+            },
+        )?;
+    }
+    Ok(out)
+}
+
+/// The middle of each name, with `free` below 0 for one without room.
+fn name_spots(blocks: &[Block], shapes: &[Oval], gap: f64, area: Rect) -> Result<Vec<Place>, Error>
+    uses alloc
+{
+    let mut out: Vec<Place> = vec_new();
+    let mut taken: Vec<Rect> = vec_new();
+    for j in 0..blocks.len() {
+        let w = 0.5 * blocks[j].wide;
+        let h = 0.5 * blocks[j].tall;
+        let found = if blocks[j].lines.len() > 0 {
+            outside(&shapes, j, w, h, gap, area, &taken)
+        } else {
+            None
+        };
+        match found {
+            Some(p) => {
+                push(
+                    &mut taken,
+                    Rect {
+                        left: p.x - w - gap,
+                        bottom: p.y - h - gap,
+                        right: p.x + w + gap,
+                        top: p.y + h + gap,
+                    },
+                )?;
+                push(&mut out, Place { at: p, free: 0.0 })?;
+            }
+            None => push(&mut out, Place { at: point(0.0, 0.0), free: -1.0 })?,
+        }
+    }
+    Ok(out)
+}
+
+/// The middle of a number and the step of its size.
+#[derive(Copy)]
+struct Seated {
+    at: Point,
+    step: usize,
+}
+
+/// The place of the number of a region in the first size in which it has room, and the step of the size.
+fn number_place(
+    fonts: &[Loaded],
+    ty: Type,
+    size: f64,
+    shapes: &[Oval],
+    mask: usize,
+    o: &SetOptions,
+) -> Result<Option<Seated>, Error>
+    uses alloc
+{
+    for k in 0..STEPS {
+        let own = ty.size * share(k, o.least);
+        let l = number_label(
+            &fonts,
+            Type { font: ty.font, size: own, markup: true },
+            size,
+            o.digits,
+        )?;
+        let p = roomiest(&shapes, mask, 0.5 * l.width, 0.5 * (l.ascent + l.descent));
+        if p.free >= 0.12 * own {
+            return Ok(Some(Seated { at: p.at, step: k }));
+        }
+    }
+    Ok(None)
+}
+
+/// The regions whose numbers have no room. What was lost before stays lost.
+fn lost_numbers(
+    fonts: &[Loaded],
+    ty: Type,
+    c: &Counts,
+    shapes: &[Oval],
+    before: &[usize],
+    o: &SetOptions,
+) -> Result<Vec<usize>, Error>
+    uses alloc
+{
+    let mut out: Vec<usize> = vec_new();
+    if !o.numbers {
+        return Ok(out);
+    }
+    for m in 0..c.sizes.len() {
+        if m > 0 && c.sizes[m] > 0.0 {
+            let mut gone = false;
+            for k in 0..before.len() {
+                gone = gone || before[k] == m;
+            }
+            if !gone {
+                let found = number_place(&fonts, ty, c.sizes[m], &shapes, m, &o)?;
+                gone = match found {
+                    Some(_) => false,
+                    None => true,
+                };
+            }
+            if gone {
+                push(&mut out, m)?;
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// Paint the shapes, then what two of them share, and then what three share, each clipped by the others. So neighbouring regions leave no gap, and all
+/// colours are opaque.
+fn paint(s: &mut Sheet, shapes: &[Oval], areas: &[f64], c: &Counts, o: &SetOptions) -> Result<
+    (),
+    Error,
+>
+    uses alloc
+{
+    let mut outlines: Vec<Path> = vec_new();
+    for i in 0..shapes.len() {
+        let mut p = Path::new();
+        trace(&mut p, &shapes[i]);
+        s.scene.draw(&p, fill(color_of(&c, flag(i), &o)));
+        push(&mut outlines, p)?;
+    }
+    for i in 0..outlines.len() {
+        for j in 0..i {
+            let mask: usize = flag(i) | flag(j);
+            if real(&areas, mask) + real(&areas, 7) > 0.0 {
+                s.scene.begin_clip(unmoved(), 1.0, &outlines[i], Rule::NonZero);
+                s.scene.draw(&outlines[j], fill(color_of(&c, mask, &o)));
+                s.scene.end();
+            }
+        }
+    }
+    if outlines.len() == 3 && real(&areas, 7) > 0.0 {
+        s.scene.begin_clip(unmoved(), 1.0, &outlines[0], Rule::NonZero);
+        s.scene.begin_clip(unmoved(), 1.0, &outlines[1], Rule::NonZero);
+        s.scene.draw(&outlines[2], fill(color_of(&c, 7, &o)));
+        s.scene.end();
+        s.scene.end();
+    }
+    for i in 0..outlines.len() {
+        s.scene.draw(&outlines[i], stroke(set_line(&o, nth(&c.sets, i)), o.theme.line));
+    }
+    Ok(())
+}
+
+/// The colour of a region of the drawn sets.
+fn color_of(c: &Counts, mask: usize, o: &SetOptions) -> Rgba {
+    let mut sets: usize = 0;
+    let mut last: usize = 0;
+    for j in 0..c.sets.len() {
+        if mask & flag(j) != 0 {
+            sets = sets | flag(c.sets[j]);
+            last = c.sets[j];
+        }
+    }
+    if is_single(mask) { set_color(&o, last) } else { shared_color(&o, sets) }
+}
+
+/// The height of a block in a list.
+fn tall_of(all: &[Block], j: usize) -> f64 {
+    if j < all.len() { all[j].tall } else { 0.0 }
+}
+
+fn write_names(
+    s: &mut Sheet,
+    fonts: &[Loaded],
+    ty: Type,
+    all: &Overlaps,
+    c: &Counts,
+    shapes: &[Oval],
+    area: Rect,
+    o: &SetOptions,
+) -> Result<(), Error>
+    uses alloc
+{
+    let mut blocks: Vec<Block> = vec_new();
+    for j in 0..c.sets.len() {
+        push(
+            &mut blocks,
+            name_block(&fonts, ty, &all, c.sets[j], 0.3 * (area.right - area.left), &o)?,
+        )?;
+    }
+    let spots = name_spots(&blocks, &shapes, gap_of(ty), area)?;
+    for j in 0..blocks.len() {
+        let tall = tall_of(&blocks, j);
+        let i = nth(&c.sets, j);
+        if j < spots.len() && j < blocks.len() && i < all.names.len() {
+            let size = if o.numbers { set_size(&all, i) } else { ml_real::NAN };
+            if spots[j].free >= 0.0 {
+                let at = point(spots[j].at.x, spots[j].at.y + 0.5 * tall);
+                write_fitted(
+                    &mut s,
+                    &blocks[j],
+                    i,
+                    at,
+                    level(),
+                    Anchor::Center,
+                    o.theme.ink,
+                    ty.size,
+                    &all.names[i],
+                    size,
+                )?;
+            } else {
+                push(&mut s.unnamed, i)?;
+                if o.numbers {
+                    push(&mut s.unnumbered, i)?;
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Lines to the shapes whose names do not stand beside them alone.
+fn write_leads(s: &mut Sheet, c: &Counts, shapes: &[Oval], gap: f64, o: &SetOptions) -> Result<
+    (),
+    Error,
+>
+    uses alloc
+{
+    if shapes.len() < 2 {
+        return Ok(());
+    }
+    for j in 0..c.sets.len() {
+        let i = c.sets[j];
+        let found = lead(&shapes, j, &s.words, i, gap);
+        if let Some(l) = found {
+            let ends = [l.from, l.to];
+            let mut p = Path::new();
+            p.polyline(&ends);
+            s.scene.draw(&p, stroke(set_line(&o, i), o.theme.line));
+            let round = disc(l.to.x, l.to.y, 1.8 * o.theme.line);
+            let mut dot = Path::new();
+            trace(&mut dot, &round);
+            s.scene.draw(&dot, fill(set_line(&o, i)));
+        }
+    }
+    Ok(())
+}
+
+fn write_numbers(
+    s: &mut Sheet,
+    fonts: &[Loaded],
+    ty: Type,
+    all: &Overlaps,
+    c: &Counts,
+    shapes: &[Oval],
+    lost: &[usize],
+    o: &SetOptions,
+) -> Result<(), Error>
+    uses alloc
+{
+    if !o.numbers {
+        return Ok(());
+    }
+    let n = all.names.len();
+    for m in 0..c.sizes.len() {
+        let mut gone = m == 0;
+        for k in 0..lost.len() {
+            if lost[k] == m && m > 0 {
+                gone = true;
+                push(&mut s.unnumbered, n +% m)?;
+            }
+        }
+        if !gone {
+            // A region without elements that is drawn all the same says so.
+            let found = number_place(&fonts, ty, c.sizes[m], &shapes, m, &o)?;
+            if let Some(p) = found {
+                let own = Type {
+                    font: ty.font,
+                    size: ty.size * share(p.step, o.least),
+                    markup: true,
+                };
+                let l = number_label(&fonts, own, c.sizes[m], o.digits)?;
+                let ink = on_color(&o.theme, color_of(&c, m, &o));
+                let spot = ml_diagram::level_spot(
+                    p.at.x,
+                    p.at.y - 0.5 * (l.ascent + l.descent),
+                    Anchor::Center,
+                    Baseline::Bottom,
+                );
+                s.write(Role::Value, n +% m, &l, spot, ink)?;
+            }
+        }
+    }
+    Ok(())
+}

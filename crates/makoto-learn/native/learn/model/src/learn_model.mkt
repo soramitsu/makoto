@@ -1,0 +1,369 @@
+use learn_failure::{cloned, hushed, put};
+use learn_model_int::{checked_add, checked_mul, clamp, max};
+
+fn boosted(bias: i64, trees: &[Tree], row: &[i64]) -> Option<i64> {
+    let mut sum = bias;
+    for i in 0..trees.len() {
+        sum = checked_add(sum, trees[i].predict(&row)?)?;
+    }
+    Some(sum)
+}
+
+fn same_trees(a: &[Tree], b: &[Tree]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    for i in 0..a.len() {
+        if !a[i].same(&b[i]) {
+            return false;
+        }
+    }
+    true
+}
+
+impl Coordinate {
+    pub fn value(&self, row: &[i64]) -> Option<i64> {
+        let a = self.first.value(&row)?;
+        match self.second {
+            Some(b) => Some(max(a, b.value(&row)?)),
+            None => Some(a),
+        }
+    }
+
+    pub fn same(&self, other: &Coordinate) -> bool {
+        if !self.first.same(&other.first) {
+            return false;
+        }
+        match self.second {
+            Some(a) => match other.second {
+                Some(b) => a.same(&b),
+                None => false,
+            },
+            None => match other.second {
+                Some(_) => false,
+                None => true,
+            },
+        }
+    }
+
+    pub fn copied(&self) -> Result<Coordinate, Failure> {
+        let first = self.first.copied()?;
+        match self.second {
+            Some(b) => {
+                let second = b.copied()?;
+                Ok(Coordinate { first: first, second: Some(second) })
+            }
+            None => Ok(Coordinate { first: first, second: None }),
+        }
+    }
+}
+
+fn relu(linear: &Linear, hidden: &[(Linear, i64)], row: &[i64]) -> Option<i64> {
+    let mut total = linear.value(&row)?;
+    for i in 0..hidden.len() {
+        let active = max(hidden[i].0.value(&row)?, 0);
+        total = checked_add(total, checked_mul(active, hidden[i].1)?)?;
+    }
+    Some(total)
+}
+
+/// Append the activations of one layer, which reads only the values before it. `Ok(false)`
+/// stands for a value that does not fit.
+fn activate(layer: &[Linear], values: &mut Vec<i64>) -> Result<bool, Failure>
+    uses alloc
+{
+    let start: usize = values.len();
+    for i in 0..layer.len()
+        invariant start <= values.len()
+    {
+        match layer[i].value(&values[0..start]) {
+            Some(v) => {
+                put(&mut values, max(v, 0))?;
+            }
+            None => {
+                return Ok(false);
+            }
+        }
+    }
+    Ok(true)
+}
+
+fn deep(layers: &[Vec<Linear>], readout: &Linear, row: &[i64]) -> Result<Option<i64>, Failure>
+    uses alloc
+{
+    if layers.len() < 2 {
+        return Ok(None);
+    }
+    let mut values = cloned(&row)?;
+    for i in 0..layers.len() {
+        if layers[i].len() == 0 {
+            return Ok(None);
+        }
+        let fits = activate(&layers[i], &mut values)?;
+        if !fits {
+            return Ok(None);
+        }
+    }
+    Ok(readout.value(&values))
+}
+
+/// Walk the tree over derived coordinates. A coordinate is computed only when a split on the
+/// way reads it, so one that does not fit matters only there.
+fn geometry(coordinates: &[Coordinate], tree: &Tree, row: &[i64]) -> Option<i64> {
+    let mut i: usize = 0;
+    while i < tree.nodes.len()
+        decreases tree.nodes.len() - i
+    {
+        let node = tree.nodes[i];
+        if node.right == 0 {
+            return Some(node.value);
+        }
+        if node.feature >= coordinates.len() {
+            return None;
+        }
+        let value = coordinates[node.feature].value(&row)?;
+        let next = tree.child(i, value <= node.value)?;
+        i = next;
+    }
+    None
+}
+
+/// `a / divisor` for a positive divisor.
+fn divided(a: Option<i64>, divisor: i64) -> Option<i64> {
+    if divisor <= 0 {
+        return None;
+    }
+    Some(a? / divisor)
+}
+
+impl Model {
+    pub fn predict(&self, row: &[i64], output: Bounds) -> Result<Option<i64>, Failure> {
+        if output.min > output.max {
+            return Ok(None);
+        }
+        let raw = self.unbounded(&row)?;
+        match raw {
+            Some(y) => Ok(Some(clamp(y, output.min, output.max))),
+            None => Ok(None),
+        }
+    }
+
+    /// The prediction before saturation.
+    fn unbounded(&self, row: &[i64]) -> Result<Option<i64>, Failure>
+        uses alloc
+    {
+        match self {
+            Model::Constant(c) => Ok(Some(c)),
+            Model::Affine { linear, divisor } => Ok(divided(linear.value(&row), divisor)),
+            Model::Relu { linear, hidden, divisor } => Ok(
+                divided(relu(&linear, &hidden, &row), divisor),
+            ),
+            Model::Deep { layers, readout, divisor } => {
+                if divisor <= 0 {
+                    return Ok(None);
+                }
+                let total = deep(&layers, &readout, &row)?;
+                Ok(divided(total, divisor))
+            }
+            Model::Tree(tree) => Ok(tree.predict(&row)),
+            Model::Boosted { bias, trees } => Ok(boosted(bias, &trees, &row)),
+            Model::Conic(cut) => Ok(cut.predict(&row)),
+            Model::Radial(cut) => Ok(cut.predict(&row)),
+            Model::Geometry { coordinates, tree } => Ok(geometry(&coordinates, &tree, &row)),
+        }
+    }
+
+    pub fn same(&self, other: &Model) -> bool {
+        match self {
+            Model::Constant(a) => match other {
+                Model::Constant(b) => a == b,
+                _ => false,
+            },
+            Model::Affine { linear, divisor } => match other {
+                Model::Affine { linear: l, divisor: d } => divisor == d && linear.same(&l),
+                _ => false,
+            },
+            Model::Relu { linear, hidden, divisor } => match other {
+                Model::Relu { linear: l, hidden: h, divisor: d } => {
+                    divisor == d && linear.same(&l) && same_units(&hidden, &h)
+                }
+                _ => false,
+            },
+            Model::Deep { layers, readout, divisor } => match other {
+                Model::Deep { layers: l, readout: r, divisor: d } => {
+                    divisor == d && readout.same(&r) && same_layers(&layers, &l)
+                }
+                _ => false,
+            },
+            Model::Boosted { bias, trees } => match other {
+                Model::Boosted { bias: b, trees: ts } => bias == b && same_trees(&trees, &ts),
+                _ => false,
+            },
+            Model::Tree(a) => match other {
+                Model::Tree(b) => a.same(&b),
+                _ => false,
+            },
+            Model::Conic(a) => match other {
+                Model::Conic(b) => a == b,
+                _ => false,
+            },
+            Model::Radial(a) => match other {
+                Model::Radial(b) => a.same(&b),
+                _ => false,
+            },
+            Model::Geometry { coordinates, tree } => match other {
+                Model::Geometry { coordinates: c, tree: t } => {
+                    tree.same(&t) && same_coordinates(&coordinates, &c)
+                }
+                _ => false,
+            },
+        }
+    }
+
+    pub fn copy_to(&self, out: &mut Model) -> Result<(), Failure> {
+        let done = self.replace(&mut out);
+        match done {
+            Ok(_) => Ok(()),
+            Err(e) => Err(hushed(e)),
+        }
+    }
+
+    fn replace(&self, out: &mut Model) -> Result<(), Failure>
+        uses alloc
+    {
+        out = self.duplicate()?;
+        Ok(())
+    }
+
+    fn duplicate(&self) -> Result<Model, Failure>
+        uses alloc
+    {
+        match self {
+            Model::Constant(c) => Ok(Model::Constant(c)),
+            Model::Affine { linear, divisor } => {
+                let own = linear.copied()?;
+                Ok(Model::Affine { linear: own, divisor: divisor })
+            }
+            Model::Relu { linear, hidden, divisor } => {
+                let own = linear.copied()?;
+                let units = copied_units(&hidden)?;
+                Ok(Model::Relu { linear: own, hidden: units, divisor: divisor })
+            }
+            Model::Deep { layers, readout, divisor } => {
+                let own = readout.copied()?;
+                let all = copied_layers(&layers)?;
+                Ok(Model::Deep { layers: all, readout: own, divisor: divisor })
+            }
+            Model::Boosted { bias, trees } => {
+                let mut own: Vec<Tree> = vec_new();
+                for i in 0..trees.len() {
+                    put(&mut own, trees[i].copied()?)?;
+                }
+                Ok(Model::Boosted { bias: bias, trees: own })
+            }
+            Model::Tree(tree) => {
+                let own = tree.copied()?;
+                Ok(Model::Tree(own))
+            }
+            Model::Conic(cut) => Ok(Model::Conic(cut)),
+            Model::Radial(cut) => {
+                let own = cut.copied()?;
+                Ok(Model::Radial(own))
+            }
+            Model::Geometry { coordinates, tree } => {
+                let own = tree.copied()?;
+                let all = copied_coordinates(&coordinates)?;
+                Ok(Model::Geometry { coordinates: all, tree: own })
+            }
+        }
+    }
+}
+
+fn same_units(a: &[(Linear, i64)], b: &[(Linear, i64)]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    for i in 0..a.len() {
+        if a[i].1 != b[i].1 || !a[i].0.same(&b[i].0) {
+            return false;
+        }
+    }
+    true
+}
+
+fn same_layer(a: &[Linear], b: &[Linear]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    for i in 0..a.len() {
+        if !a[i].same(&b[i]) {
+            return false;
+        }
+    }
+    true
+}
+
+fn same_layers(a: &[Vec<Linear>], b: &[Vec<Linear>]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    for i in 0..a.len() {
+        if !same_layer(&a[i], &b[i]) {
+            return false;
+        }
+    }
+    true
+}
+
+fn same_coordinates(a: &[Coordinate], b: &[Coordinate]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    for i in 0..a.len() {
+        if !a[i].same(&b[i]) {
+            return false;
+        }
+    }
+    true
+}
+
+fn copied_units(a: &[(Linear, i64)]) -> Result<Vec<(Linear, i64)>, Failure>
+    uses alloc
+{
+    let mut out: Vec<(Linear, i64)> = vec_new();
+    for i in 0..a.len() {
+        let unit = a[i].0.copied()?;
+        put(&mut out, (unit, a[i].1))?;
+    }
+    Ok(out)
+}
+
+fn copied_layer(a: &[Linear]) -> Result<Vec<Linear>, Failure>
+    uses alloc
+{
+    let mut out: Vec<Linear> = vec_new();
+    for i in 0..a.len() {
+        put(&mut out, a[i].copied()?)?;
+    }
+    Ok(out)
+}
+
+fn copied_layers(a: &[Vec<Linear>]) -> Result<Vec<Vec<Linear>>, Failure>
+    uses alloc
+{
+    let mut out: Vec<Vec<Linear>> = vec_new();
+    for i in 0..a.len() {
+        put(&mut out, copied_layer(&a[i])?)?;
+    }
+    Ok(out)
+}
+
+fn copied_coordinates(a: &[Coordinate]) -> Result<Vec<Coordinate>, Failure>
+    uses alloc
+{
+    let mut out: Vec<Coordinate> = vec_new();
+    for i in 0..a.len() {
+        put(&mut out, a[i].copied()?)?;
+    }
+    Ok(out)
+}

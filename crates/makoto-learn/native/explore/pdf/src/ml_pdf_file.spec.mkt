@@ -1,0 +1,189 @@
+use ml_buffer::Buffer;
+use ml_deflate::Level;
+use ml_error::Error;
+
+/// A PDF file under construction: the bytes written so far and where each object begins.
+/// Objects are numbered from 1 in the order in which they were reserved, and may be written in
+/// any order. A refused allocation sets `out.full`, and `finish` reports it.
+pub struct File {
+    pub out: Buffer,
+    /// The position of object `i + 1`, or 0 before it is written.
+    pub at: Vec<usize>,
+}
+
+impl File {
+    /// The header, with a comment of bytes above 127 that marks the file as binary.
+    pub fn new() -> File
+        uses alloc
+        ensures result.at.len() == 0;
+
+    /// A number for an object that is written later.
+    pub fn reserve(&mut self) -> usize
+        uses alloc
+        ensures result >= 1
+        ensures self.out.data.len() == old(self).out.data.len();
+
+    /// Begin object `n`, which must be reserved. Its value and `end` follow.
+    pub fn begin(&mut self, n: usize)
+        uses alloc
+        ensures self.out.data.len() >= old(self).out.data.len();
+
+    pub fn end(&mut self)
+        uses alloc
+        ensures self.out.data.len() >= old(self).out.data.len();
+
+    /// Write object `n`, a stream of `data` in compressed form. `entries` are the entries of
+    /// its dictionary besides the length and the filter.
+    pub fn stream(&mut self, n: usize, entries: &[u8], data: &[u8], level: Level)
+        uses alloc
+        ensures self.out.data.len() >= old(self).out.data.len();
+
+    /// `stream` for data that already are a zlib stream.
+    pub fn packed(&mut self, n: usize, entries: &[u8], data: &[u8])
+        uses alloc
+        ensures self.out.data.len() >= old(self).out.data.len();
+
+    /// Write the table of positions and the trailer, and return the file. `root` is the number
+    /// of the catalog and `info` that of the document information.
+    ///
+    /// `Error::Memory` when an allocation was refused, and `Error::Limit` for a file of
+    /// 10,000,000,000 bytes or more, whose positions do not fit in the table.
+    pub fn finish(self, root: usize, info: usize) -> Result<Vec<u8>, Error>
+        uses alloc
+        ensures self.out.full ==> is_err(result);
+}
+
+example File::new() == File {
+    out: Buffer {
+        data: [37, 80, 68, 70, 45, 49, 46, 52, 10, 37, 226, 227, 207, 211, 10],
+        full: false,
+    },
+    at: [],
+};
+example File::new() != File { out: Buffer { data: [], full: false }, at: [1] };
+example File::reserve(
+    File { out: Buffer { data: [], full: false }, at: [7] } => File {
+        out: Buffer { data: [], full: false },
+        at: [7, 0],
+    },
+) == 2;
+example File::reserve(
+    File { out: Buffer { data: [], full: false }, at: [7] } => File {
+        out: Buffer { data: [], full: false },
+        at: [7, 0],
+    },
+) != 0;
+example File::begin(
+    File { out: Buffer { data: [37, 10], full: false }, at: [0] } => File {
+        out: Buffer { data: [37, 10, 49, 32, 48, 32, 111, 98, 106, 10], full: false },
+        at: [2],
+    },
+    1,
+);
+example File::begin(
+    File { out: Buffer { data: [37, 10], full: false }, at: [0] } => File {
+        out: Buffer { data: [], full: false },
+        at: [2],
+    },
+    1,
+) forbids ();
+example File::end(
+    File { out: Buffer { data: [], full: false }, at: [] } => File {
+        out: Buffer { data: [10, 101, 110, 100, 111, 98, 106, 10], full: false },
+        at: [],
+    },
+);
+example File::end(
+    File { out: Buffer { data: [10], full: false }, at: [] } => File {
+        out: Buffer { data: [], full: false },
+        at: [],
+    },
+) forbids ();
+example File::stream(
+    File { out: Buffer { data: [10], full: false }, at: [] } => File {
+        out: Buffer { data: [], full: false },
+        at: [],
+    },
+    1,
+    [],
+    [],
+    Level::Default,
+) forbids ();
+example File::stream(
+    File { out: Buffer { data: [], full: true }, at: [] } => File {
+        out: Buffer { data: [], full: true },
+        at: [],
+    },
+    1,
+    [],
+    [],
+    Level::Default,
+);
+example File::packed(
+    File { out: Buffer { data: [10], full: false }, at: [] } => File {
+        out: Buffer { data: [], full: false },
+        at: [],
+    },
+    1,
+    [],
+    [],
+) forbids ();
+example File::packed(
+    File { out: Buffer { data: [], full: true }, at: [] } => File {
+        out: Buffer { data: [], full: true },
+        at: [],
+    },
+    1,
+    [],
+    [],
+);
+example File::finish(File { out: Buffer { data: [], full: true }, at: [] }, 1, 2) == Err(
+    Error::Memory,
+);
+example File::finish(File { out: Buffer { data: [], full: true }, at: [] }, 1, 2) != Ok([]);
+
+/// Append a reference to object `n`, as in `12 0 R`.
+pub fn put_reference(b: &mut Buffer, n: usize)
+    uses alloc
+    ensures b.data.len() >= old(b).data.len();
+
+example put_reference(
+    Buffer { data: [65], full: false } => Buffer { data: [65, 55, 32, 48, 32, 82], full: false },
+    7,
+);
+example put_reference(
+    Buffer { data: [65], full: false } => Buffer { data: [], full: false },
+    7,
+) forbids ();
+
+/// Append a character code within a string in brackets. Brackets and the backslash get a
+/// backslash, and codes outside printable ASCII become three octal digits.
+pub fn put_code(b: &mut Buffer, code: u8)
+    uses alloc
+    ensures b.data.len() >= old(b).data.len();
+
+example put_code(
+    Buffer { data: [65], full: false } => Buffer { data: [65, 92, 51, 53, 49], full: false },
+    233,
+);
+example put_code(
+    Buffer { data: [65], full: false } => Buffer { data: [], full: false },
+    233,
+) forbids ();
+
+/// Append a text for people, such as a title, from UTF-8. Printable ASCII is written as it is
+/// and anything else as UTF-16. A byte that is not UTF-8 becomes U+FFFD, and so do U+FFFE and
+/// U+FFFF. Control characters other than tabs and ends of lines become spaces. A text is cut where
+/// the string would have more than the 65,535 bytes that PDF 1.4 allows.
+pub fn put_text(b: &mut Buffer, s: &[u8])
+    uses alloc
+    ensures b.data.len() >= old(b).data.len();
+
+example put_text(
+    Buffer { data: [], full: false } => Buffer { data: [40, 65, 92, 40, 41], full: false },
+    "A(",
+);
+example put_text(
+    Buffer { data: [65], full: false } => Buffer { data: [], full: false },
+    "A(",
+) forbids ();

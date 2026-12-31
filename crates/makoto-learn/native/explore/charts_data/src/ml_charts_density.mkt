@@ -1,0 +1,328 @@
+use ml_charts_text::{count, counted, number};
+use ml_real::max;
+use ml_stats_density::density_within;
+use ml_stats_kernel::{Evaluation, Kernel};
+use ml_stats_quantile::{Method, quantile_of_sorted};
+use ml_vec::push;
+
+pub fn account() -> Account {
+    Account {
+        curves: 0,
+        absent: 0,
+        tied: 0,
+        unsolved: 0,
+        narrow: 0,
+        mirrored: 0,
+        binned: 0,
+        error: 0.0,
+    }
+}
+
+/// The number of different values of a sorted list.
+fn different(xs: &[f64]) -> usize {
+    let mut n: usize = 0;
+    for i in 0..xs.len() {
+        if i == 0 || xs[i] != xs[i - 1] {
+            n = n +% 1;
+        }
+    }
+    n
+}
+
+/// The estimate, or `None` for numbers that have no bandwidth.
+fn estimate(xs: &[f64], rule: Bandwidth, low: f64, high: f64, points: usize) -> Result<
+    Option<Density>,
+    Error,
+>
+    uses alloc
+{
+    let done = density_within(
+        &xs,
+        Kernel::Gaussian,
+        rule,
+        low,
+        high,
+        points,
+        Evaluation::Automatic,
+    );
+    match done {
+        Ok(d) => Ok(Some(d)),
+        Err(e) => if e == Error::Memory { Err(e) } else { Ok(None) },
+    }
+}
+
+/// Count a curve, and how exact it is.
+fn enter(a: &mut Account, d: &Density) {
+    a.curves = a.curves +% 1;
+    if d.binned {
+        a.binned = a.binned +% 1;
+        let mut top: f64 = 0.0;
+        for i in 0..d.values.len() {
+            top = max(top, d.values[i]);
+        }
+        if top > 0.0 {
+            a.error = max(a.error, d.error / top);
+        }
+    }
+}
+
+pub fn ends_at_zero(sorted: &[f64]) -> bool {
+    if sorted.len() == 0 || sorted[0] < 0.0 {
+        return false;
+    }
+    let low = or_nan(quantile_of_sorted(&sorted, 0.05, Method::Linear));
+    let middle = or_nan(quantile_of_sorted(&sorted, 0.5, Method::Linear));
+    middle > 0.0 && low < middle / 8.0
+}
+
+fn or_nan(x: Result<f64, Error>) -> f64 {
+    match x {
+        Ok(v) => v,
+        Err(_) => 0.0 / 0.0,
+    }
+}
+
+/// The numbers with their images below 0, in order.
+fn with_images(xs: &[f64]) -> Result<Vec<f64>, Error>
+    uses alloc
+{
+    let mut out: Vec<f64> = vec_new();
+    let n = xs.len();
+    for i in 0..n {
+        push(&mut out, 0.0 - xs[n - 1 - i])?;
+    }
+    for i in 0..n {
+        push(&mut out, xs[i])?;
+    }
+    Ok(out)
+}
+
+/// The density above 0 from that of numbers and their images.
+fn halved(d: &mut Density) {
+    doubled(&mut d.values, &d.grid);
+    d.error = 2.0 * d.error;
+}
+
+fn doubled(values: &mut [f64], grid: &[f64]) {
+    for i in 0..values.len() {
+        if i < grid.len() {
+            values[i] = if grid[i] < 0.0 { 0.0 } else { 2.0 * values[i] };
+        }
+    }
+}
+
+/// The most points of a curve.
+const FINEST: usize = 2001;
+
+/// The estimate with as many points as its bandwidth needs. One that needs more than `FINEST` has none.
+fn resolved(xs: &[f64], rule: Bandwidth, low: f64, high: f64, points: usize) -> Result<
+    Option<Density>,
+    Error,
+>
+    uses alloc
+{
+    let first = estimate(&xs, rule, low, high, points)?;
+    match first {
+        Some(d) => {
+            let needed = 2.0 * (high - low) / d.bandwidth + 1.0;
+            if needed <= points as% f64 {
+                return Ok(Some(d));
+            }
+            if !(needed <= FINEST as% f64) {
+                let mut empty = d;
+                empty.grid = vec_new();
+                empty.values = vec_new();
+                return Ok(Some(empty));
+            }
+            estimate(&xs, rule, low, high, f64_ceil(needed) as% usize)
+        }
+        None => Ok(None),
+    }
+}
+
+pub fn density_of(
+    sorted: &[f64],
+    wanted: Option<Bandwidth>,
+    low: f64,
+    high: f64,
+    points: usize,
+    mirror: bool,
+    a: &mut Account,
+) -> Result<Option<Density>, Error> {
+    if mirror && ends_at_zero(&sorted) {
+        let both = with_images(&sorted)?;
+        let before = a.curves;
+        let found = curve_of(&both, wanted, low, high, points, &mut a)?;
+        if a.curves > before {
+            a.mirrored = a.mirrored +% 1;
+        }
+        match found {
+            Some(d) => {
+                let mut own = d;
+                halved(&mut own);
+                return Ok(Some(own));
+            }
+            None => {
+                return Ok(None);
+            }
+        }
+    }
+    curve_of(&sorted, wanted, low, high, points, &mut a)
+}
+
+/// The curve by the rules for bandwidths, entered into the account.
+fn curve_of(
+    sorted: &[f64],
+    wanted: Option<Bandwidth>,
+    low: f64,
+    high: f64,
+    points: usize,
+    a: &mut Account,
+) -> Result<Option<Density>, Error>
+    uses alloc
+{
+    let kinds = different(&sorted);
+    if kinds < 2 {
+        if sorted.len() > 0 {
+            a.absent = a.absent +% 1;
+        }
+        return Ok(None);
+    }
+    let tied = kinds < sorted.len() / 2;
+    let rule = match wanted {
+        Some(r) => r,
+        None => if tied { Bandwidth::Silverman } else { Bandwidth::SheatherJones },
+    };
+    let by_ties = match wanted {
+        Some(_) => false,
+        None => tied,
+    };
+    let first = resolved(&sorted, rule, low, high, points)?;
+    match first {
+        Some(d) => {
+            if d.converged {
+                let own = entered(d, by_ties, false, &mut a);
+                return Ok(own);
+            }
+        }
+        None => {
+            a.absent = a.absent +% 1;
+            return Ok(None);
+        }
+    }
+    let second = resolved(&sorted, Bandwidth::Silverman, low, high, points)?;
+    match second {
+        Some(d) => {
+            let own = entered(d, false, true, &mut a);
+            Ok(own)
+        }
+        None => {
+            a.absent = a.absent +% 1;
+            Ok(None)
+        }
+    }
+}
+
+/// Count a curve with the reasons for its bandwidth, or a narrow one that is not drawn.
+fn entered(d: Density, tied: bool, unsolved: bool, a: &mut Account) -> Option<Density> {
+    if d.grid.len() == 0 {
+        a.narrow = a.narrow +% 1;
+        return None;
+    }
+    if tied {
+        a.tied = a.tied +% 1;
+    }
+    if unsolved {
+        a.unsolved = a.unsolved +% 1;
+    }
+    enter(&mut a, &d);
+    Some(d)
+}
+
+/// ` in 2 of 5 groups` where that is not all.
+fn part_of(b: &mut Buffer, n: usize, all: usize)
+    uses alloc
+{
+    if n < all {
+        b.text(" in ");
+        count(&mut b, n);
+        b.text(" of ");
+        count(&mut b, all);
+        b.text(" groups");
+    }
+}
+
+pub fn flag_density(b: &mut Buffer, a: Account) {
+    if a.unsolved > 0 {
+        b.text(", Silverman's bandwidth");
+        part_of(&mut b, a.unsolved, a.curves);
+    }
+    if a.narrow > 0 {
+        b.text(", density too narrow to draw");
+        part_of(&mut b, a.narrow, a.curves +% a.narrow +% a.absent);
+    }
+    if a.binned > 0 {
+        b.text(", binned density");
+        part_of(&mut b, a.binned, a.curves);
+    }
+}
+
+fn some_curves(b: &mut Buffer, n: usize, all: usize)
+    uses alloc
+{
+    if n == all {
+        if all == 1 {
+            b.text("The curve has");
+        } else {
+            b.text("All curves have");
+        }
+    } else {
+        count(&mut b, n);
+        b.text(" of ");
+        count(&mut b, all);
+        b.text(" curves have");
+    }
+}
+
+pub fn tell_density(b: &mut Buffer, a: Account) {
+    if a.curves > 0 {
+        b.text(" Density estimates have Gaussian kernels.");
+    }
+    if a.mirrored > 0 {
+        b.byte(32);
+        some_curves(&mut b, a.mirrored, a.curves);
+        b.text(" been computed from values mirrored at 0, where these end.");
+    }
+    if a.tied > 0 {
+        b.byte(32);
+        some_curves(&mut b, a.tied, a.curves);
+        b.text(" Silverman's bandwidth, since fewer than half of the values are different.");
+    }
+    if a.unsolved > 0 {
+        b.byte(32);
+        some_curves(&mut b, a.unsolved, a.curves);
+        b.text(" Silverman's bandwidth, since the equation of Sheather and Jones has no solution.");
+    }
+    if a.binned > 0 {
+        b.byte(32);
+        some_curves(&mut b, a.binned, a.curves);
+        b.text(" been computed from binned values, within ");
+        number(&mut b, 100.0 * a.error, 2);
+        b.text("% of the highest density.");
+    }
+    if a.narrow > 0 {
+        b.byte(32);
+        counted(&mut b, a.narrow, "curve");
+        b.text(" not drawn, since the bandwidth is less than a thousandth of the axis.");
+    }
+    if a.absent > 0 {
+        b.byte(32);
+        if a.absent == 1 {
+            b.text("One group has values but no curve, as");
+        } else {
+            count(&mut b, a.absent);
+            b.text(" groups have values but no curve, as");
+        }
+        b.text(" these are too few or too close together.");
+    }
+}

@@ -1,0 +1,361 @@
+use ml_normal::extended_sf_quantile;
+use ml_outlier::{Rule, above, chance_of_one, share_threshold};
+use ml_real::{INFINITY, NAN, frexp, ldexp, pair_ldexp, power_of_two};
+use ml_stats::{Extent, PresentValues, extent, present};
+use ml_stats_moments::{moments, moments_present};
+use ml_stats_quantile::{median_in_place, quantiles_in_place};
+use ml_stats_robust::median_absolute_deviation;
+use ml_stats_sums::{deviation, larger, number, plain};
+use ml_sum::{Pair, pair_add, pair_div, pair_mul, pair_sqrt, two_sum};
+use ml_vec::filled;
+
+/// `2^980`. Differences and exact products of numbers up to here do not overflow.
+const SAFE: f64 = 1.0218702384817765e295;
+
+/// `2^990`. Quotients up to here can be corrected with an exact product.
+const FAR: f64 = 1.0463951242053392e298;
+
+/// `2^1023`.
+const WIDE: f64 = 8.98846567431158e307;
+
+/// The numbers of a rule in units of `2^exponent`. The scale is `scale * 2^power` in these units.
+struct Frame {
+    exponent: i32,
+    lower: Pair,
+    upper: Pair,
+    scale: Pair,
+    power: i32,
+}
+
+/// The frame with everything that the loop over the values needs. `scale` is between 1/2 and 1,
+/// or 0. A distance is multiplied by `stretch` before it is divided by `scale`.
+#[derive(Copy)]
+struct Ruler {
+    factor: f64,
+    lower: Pair,
+    upper: Pair,
+    stretch: f64,
+    scale: Pair,
+}
+
+fn times(p: Pair, x: f64) -> Pair {
+    Pair { hi: p.hi * x, lo: p.lo * x }
+}
+
+fn ruler(f: &Frame) -> Ruler {
+    let e: i32 = f.power +% frexp(f.scale.hi).exponent;
+    // `2^-e` is infinite for the smallest scales. A shorter stretch leaves `scale` below 1/2.
+    let g: i32 = if e < -1023 { 1023 } else { 0 -% e };
+    let stretch = power_of_two(g);
+    Ruler {
+        factor: power_of_two(0 -% f.exponent),
+        lower: f.lower,
+        upper: f.upper,
+        stretch: stretch,
+        scale: times(f.scale, power_of_two(f.power +% g)),
+    }
+}
+
+/// `d / scale` for a distance `d > 0`.
+fn quotient(d: Pair, r: Ruler) -> f64 {
+    if r.scale.hi == 0.0 {
+        return INFINITY;
+    }
+    let p = times(d, r.stretch);
+    if p.hi >= FAR {
+        return p.hi / r.scale.hi;
+    }
+    pair_div(p, r.scale).hi
+}
+
+fn score(x: f64, r: Ruler) -> f64 {
+    let y = x * r.factor;
+    let up = deviation(y, r.upper);
+    if up.hi > 0.0 {
+        return quotient(up, r);
+    }
+    let down = deviation(y, r.lower);
+    if down.hi < 0.0 {
+        return quotient(Pair { hi: -down.hi, lo: -down.lo }, r);
+    }
+    if x == x { 0.0 } else { NAN }
+}
+
+fn fill_scores(xs: &[f64], r: Ruler, out: &mut [f64])
+    ensures out.len() == old(out).len()
+{
+    if xs.len() != out.len() {
+        return;
+    }
+    for i in 0..xs.len()
+        invariant out.len() == old(out).len()
+    {
+        out[i] = score(xs[i], r);
+    }
+}
+
+fn scores_of(xs: &[f64], f: &Frame) -> Result<Vec<f64>, Error>
+    uses alloc
+    ensures match result {
+        Ok(v) => v.len() == xs.len(),
+        Err(_) => true,
+    }
+{
+    let mut out = filled(xs.len(), 0.0)?;
+    let r = ruler(&f);
+    fill_scores(&xs, r, &mut out);
+    Ok(out)
+}
+
+/// The numbers of the frame for people, with the fences.
+fn limits_of(f: &Frame, threshold: f64) -> Limits {
+    // The product is taken with a scale near 1, where it neither overflows nor loses bits.
+    let e: i32 = frexp(f.scale.hi).exponent;
+    let near_one = Pair { hi: ldexp(f.scale.hi, 0 -% e), lo: ldexp(f.scale.lo, 0 -% e) };
+    let product = pair_mul(plain(threshold), near_one);
+    let power: i32 = f.power +% e;
+    let reach = Pair { hi: ldexp(product.hi, power), lo: ldexp(product.lo, power) };
+    let below = pair_add(f.lower, Pair { hi: -reach.hi, lo: -reach.lo });
+    let beyond = pair_add(f.upper, reach);
+    let far = !(threshold < FAR && reach.hi < WIDE);
+    Limits {
+        lower: pair_ldexp(f.lower, f.exponent),
+        upper: pair_ldexp(f.upper, f.exponent),
+        scale: pair_ldexp(f.scale, f.exponent +% f.power),
+        low_fence: if far { -INFINITY } else { pair_ldexp(below, f.exponent) },
+        high_fence: if far { INFINITY } else { pair_ldexp(beyond, f.exponent) },
+    }
+}
+
+/// `z(1 - q)`, the number that a normal value exceeds with probability `q`.
+fn normal_point(q: f64) -> Pair {
+    extended_sf_quantile(q)
+}
+
+/// The threshold for `cut`, with `n` values and scores that count normal deviations. `fences`
+/// stands for the scores of `tukey`.
+fn threshold_of(cut: Cut, scores: &[f64], n: usize, fences: bool) -> Result<f64, Error>
+    uses alloc
+{
+    match cut {
+        Cut::At(t) => {
+            if !(t >= 0.0) {
+                return Err(Error::Domain);
+            }
+            return Ok(t);
+        }
+        Cut::Share(p) => {
+            return share_threshold(&scores, p);
+        }
+        Cut::Each(_) => {}
+        Cut::Any(_) => {}
+    }
+    let p = chance_of_one(cut, n)?;
+    let z = normal_point(0.5 * p);
+    if !fences {
+        return Ok(if z.hi > 0.0 { z.hi } else { 0.0 });
+    }
+    // The upper quartile is at `z(3/4)` and the interquartile range is `2 z(3/4)`.
+    let ratio = pair_div(z, normal_point(0.25));
+    let t = pair_add(ratio, plain(-1.0));
+    Ok(if t.hi > 0.0 { 0.5 * t.hi } else { 0.0 })
+}
+
+/// Score `xs` in the frame and compare.
+fn judged(xs: &[f64], f: &Frame, rule: Rule, cut: Cut, n: usize, fences: bool) -> Result<
+    Flagged,
+    Error,
+>
+    uses alloc
+    ensures match result {
+        Ok(g) => covers(g, xs.len()),
+        Err(_) => true,
+    }
+{
+    let scores = scores_of(&xs, &f)?;
+    let t = threshold_of(cut, &scores, n, fences)?;
+    let l = limits_of(&f, t);
+    above(rule, scores, cut, t, Some(l))
+}
+
+/// The frame of the mean and the standard deviation. `Error::Domain` for too few values.
+fn mean_frame(m: Moments, estimate: Estimate) -> Result<Frame, Error> {
+    let divisor: usize = match estimate {
+        Estimate::Sample => m.used -% 1,
+        Estimate::Population => m.used,
+    };
+    if m.used == 0 || divisor == 0 {
+        return Err(Error::Domain);
+    }
+    let v = pair_div(m.second, number(divisor));
+    Ok(Frame { exponent: m.exponent, lower: m.mean, upper: m.mean, scale: pair_sqrt(v), power: 0 })
+}
+
+fn z_with(xs: &[f64], m: Moments, estimate: Estimate, cut: Cut) -> Result<Flagged, Error>
+    uses alloc
+    ensures match result {
+        Ok(f) => covers(f, xs.len()),
+        Err(_) => true,
+    }
+{
+    let f = mean_frame(m, estimate)?;
+    judged(&xs, &f, Rule::ZScore(estimate), cut, m.used, false)
+}
+
+pub fn z_scores(xs: &[f64], estimate: Estimate, cut: Cut) -> Result<Flagged, Error> {
+    let m = moments(&xs)?;
+    z_with(&xs, m, estimate, cut)
+}
+
+pub fn z_scores_present(xs: &[f64], estimate: Estimate, cut: Cut) -> Result<Flagged, Error> {
+    let m = moments_present(&xs)?;
+    z_with(&xs, m, estimate, cut)
+}
+
+pub fn measured(xs: &[f64], m: Moments, estimate: Estimate, threshold: f64) -> Result<
+    Measured,
+    Error,
+> {
+    let f = mean_frame(m, estimate)?;
+    let scores = scores_of(&xs, &f)?;
+    let l = limits_of(&f, threshold);
+    Ok(Measured { scores: scores, limits: l })
+}
+
+pub fn largest_z(n: usize, estimate: Estimate) -> f64 {
+    let size = n as% f64;
+    if n == 0 {
+        return NAN;
+    }
+    match estimate {
+        Estimate::Sample => (size - 1.0) / f64_sqrt(size),
+        Estimate::Population => f64_sqrt(size - 1.0),
+    }
+}
+
+/// The values that are not missing. Without `gaps` a missing value is an error.
+fn known(xs: &[f64], gaps: bool) -> Result<PresentValues, Error>
+    uses alloc
+{
+    let p = present(&xs)?;
+    if p.used == 0 || (p.missing > 0 && !gaps) {
+        return Err(Error::Domain);
+    }
+    Ok(p)
+}
+
+/// The exponent of a unit in which the values are at most `SAFE`.
+fn unit_for(e: Extent) -> i32 {
+    if larger(e.low, e.high) > SAFE { 54 } else { 0 }
+}
+
+fn shrink(xs: &mut [f64], k: i32)
+    ensures xs.len() == old(xs).len()
+{
+    if k == 0 {
+        return;
+    }
+    let f = power_of_two(0 -% k);
+    for i in 0..xs.len()
+        invariant xs.len() == old(xs).len()
+    {
+        xs[i] = xs[i] * f;
+    }
+}
+
+fn median_frame(xs: &[f64], gaps: bool) -> Result<Frame, Error>
+    uses alloc
+{
+    let mut p = known(&xs, gaps)?;
+    let e = extent(&p.values)?;
+    let k = unit_for(e);
+    shrink(&mut p.values, k);
+    let spread = median_absolute_deviation(&p.values)?;
+    let middle = median_in_place(&mut p.values)?;
+    // The quotient is taken near 1, where the correction neither overflows nor loses bits.
+    let s = frexp(spread);
+    let c = plain(middle);
+    let scale = pair_div(plain(s.fraction), normal_point(0.25));
+    Ok(Frame { exponent: k, lower: c, upper: c, scale: scale, power: s.exponent })
+}
+
+fn count_known(xs: &[f64]) -> usize {
+    let mut n: usize = 0;
+    for i in 0..xs.len() {
+        if xs[i] == xs[i] {
+            n = n +% 1;
+        }
+    }
+    n
+}
+
+fn robust(xs: &[f64], gaps: bool, rule: Rule, cut: Cut) -> Result<Flagged, Error>
+    uses alloc
+    ensures match result {
+        Ok(f) => covers(f, xs.len()),
+        Err(_) => true,
+    }
+{
+    let f = median_frame(&xs, gaps)?;
+    judged(&xs, &f, rule, cut, count_known(&xs), false)
+}
+
+pub fn modified_z(xs: &[f64], cut: Cut) -> Result<Flagged, Error> {
+    robust(&xs, false, Rule::ModifiedZ, cut)
+}
+
+pub fn modified_z_present(xs: &[f64], cut: Cut) -> Result<Flagged, Error> {
+    robust(&xs, true, Rule::ModifiedZ, cut)
+}
+
+pub fn hampel(xs: &[f64], cut: Cut) -> Result<Flagged, Error> {
+    robust(&xs, false, Rule::Hampel, cut)
+}
+
+pub fn hampel_present(xs: &[f64], cut: Cut) -> Result<Flagged, Error> {
+    robust(&xs, true, Rule::Hampel, cut)
+}
+
+fn quartile_frame(xs: &[f64], gaps: bool, method: Method) -> Result<Frame, Error>
+    uses alloc
+{
+    let mut p = known(&xs, gaps)?;
+    let e = extent(&p.values)?;
+    let k = unit_for(e);
+    shrink(&mut p.values, k);
+    let ps = [0.25, 0.75];
+    let q = quantiles_in_place(&mut p.values, &ps, method)?;
+    if q.len() != 2 {
+        return Err(Error::Shape);
+    }
+    let low = q[0];
+    let high = q[1];
+    Ok(
+        Frame {
+            exponent: k,
+            lower: plain(low),
+            upper: plain(high),
+            scale: two_sum(high, -low),
+            power: 0,
+        },
+    )
+}
+
+fn fenced(xs: &[f64], gaps: bool, method: Method, cut: Cut) -> Result<Flagged, Error>
+    uses alloc
+    ensures match result {
+        Ok(f) => covers(f, xs.len()),
+        Err(_) => true,
+    }
+{
+    let f = quartile_frame(&xs, gaps, method)?;
+    judged(&xs, &f, Rule::Tukey(method), cut, count_known(&xs), true)
+}
+
+pub fn tukey(xs: &[f64], method: Method, cut: Cut) -> Result<Flagged, Error> {
+    fenced(&xs, false, method, cut)
+}
+
+pub fn tukey_present(xs: &[f64], method: Method, cut: Cut) -> Result<Flagged, Error> {
+    fenced(&xs, true, method, cut)
+}

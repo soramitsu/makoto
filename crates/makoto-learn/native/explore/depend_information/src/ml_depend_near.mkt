@@ -1,0 +1,481 @@
+use ml_exp::expm1;
+use ml_matrix::{Matrix, zeros};
+use ml_matrix_cells::write_column;
+use ml_neighbors::{Method, build, choose, nearest_own};
+use ml_neighbors_metric::Metric;
+use ml_normal::quantile;
+use ml_stats::present_pairs;
+use ml_stats_moments::centre;
+use ml_stats_order::sort;
+use ml_stats_rank::{Ties, ranks};
+use ml_sum::{Pair, accumulate, total};
+use ml_vec::{filled, push};
+use ml_vector::all_finite;
+
+const ZERO: Pair = Pair { hi: 0.0, lo: 0.0 };
+
+pub fn near_default() -> Near {
+    Near { k: 3, scale: Scale::Normal }
+}
+
+pub fn informational_correlation(i: f64) -> f64 {
+    if i > 0.0 {
+        return f64_sqrt(-expm1(-2.0 * i));
+    }
+    if i != i { i } else { 0.0 }
+}
+
+/// `h[m] = 1 + 1/2 + .. + 1/m` for `m` up to `n`. `psi(m) = h[m - 1] - 0.5772..`.
+fn harmonic(n: usize) -> Result<Vec<f64>, Error>
+    uses alloc
+{
+    let mut h: Vec<f64> = vec_new();
+    let mut s = ZERO;
+    push(&mut h, 0.0)?;
+    for m in 0..n {
+        accumulate(&mut s, 1.0 / (m as% f64 + 1.0));
+        push(&mut h, total(s))?;
+    }
+    Ok(h)
+}
+
+fn at(h: &[f64], m: usize) -> f64 {
+    if m < h.len() { h[m] } else { ml_real::NAN }
+}
+
+/// The numbers from which distances are taken.
+fn scaled(xs: &[f64], scale: Scale) -> Result<Vec<f64>, Error>
+    uses alloc
+    ensures match result {
+        Ok(v) => v.len() == xs.len(),
+        Err(_) => true,
+    }
+{
+    match scale {
+        Scale::Normal => normal_scores(&xs),
+        Scale::Deviation => standard(&xs),
+    }
+}
+
+/// Quantiles of the normal distribution for ranks.
+fn to_quantiles(r: &mut [f64])
+    ensures r.len() == old(r).len()
+{
+    let n = r.len() as% f64;
+    for i in 0..r.len()
+        invariant r.len() == old(r).len()
+    {
+        let z = quantile((r[i] - 0.5) / n);
+        r[i] = z;
+    }
+}
+
+fn normal_scores(xs: &[f64]) -> Result<Vec<f64>, Error>
+    uses alloc
+    ensures match result {
+        Ok(v) => v.len() == xs.len(),
+        Err(_) => true,
+    }
+{
+    let mut r = ranks(&xs, Ties::Average)?;
+    to_quantiles(&mut r);
+    Ok(r)
+}
+
+fn shift(v: &mut [f64], factor: f64, mean: f64)
+    ensures v.len() == old(v).len()
+{
+    for i in 0..v.len()
+        invariant v.len() == old(v).len()
+    {
+        let d = factor * v[i] - mean;
+        v[i] = d;
+    }
+}
+
+fn standard(xs: &[f64]) -> Result<Vec<f64>, Error>
+    uses alloc
+    ensures match result {
+        Ok(v) => v.len() == xs.len(),
+        Err(_) => true,
+    }
+{
+    let c = centre(&xs)?;
+    if c.low == c.high {
+        return Err(Error::Domain);
+    }
+    let factor = ml_real::power_of_two(0 -% c.exponent);
+    let mut v = ml_vec::copied(&xs)?;
+    shift(&mut v, factor, c.mean.hi);
+    let size = ml_vector::norm(&v) / f64_sqrt(v.len() as% f64);
+    ml_vector::scale(1.0 / size, &mut v);
+    Ok(v)
+}
+
+/// How many of the sorted numbers are below `x`.
+fn count_below(v: &[f64], x: f64) -> usize
+    ensures result <= v.len()
+{
+    let mut low: usize = 0;
+    let mut high: usize = v.len();
+    while low < high
+        invariant low <= high && high <= v.len()
+        decreases high - low
+    {
+        let middle = low + (high - low) / 2;
+        if v[middle] < x {
+            low = middle + 1;
+        } else {
+            high = middle;
+        }
+    }
+    low
+}
+
+/// How many of the sorted numbers differ from `x` by less than `d`, `x` itself included. The differences are those
+/// that the search for neighbours computes: `|v - x| < d`.
+fn within(v: &[f64], x: f64, d: f64) -> usize {
+    // The ends by the sum can be off by one rounding, so step to the right places.
+    let mut from = count_below(&v, x - d);
+    let mut to = count_below(&v, x + d);
+    while from > 0 && x - v[from - 1] < d
+        invariant from <= v.len()
+        decreases from
+    {
+        from = from - 1;
+    }
+    while from < v.len() && x - v[from] >= d
+        invariant from <= v.len()
+        decreases v.len() - from
+    {
+        from = from + 1;
+    }
+    while to < v.len() && v[to] - x < d
+        invariant to <= v.len()
+        decreases v.len() - to
+    {
+        to = to + 1;
+    }
+    while to > 0 && v[to - 1] - x >= d
+        invariant to <= v.len()
+        decreases to
+    {
+        to = to - 1;
+    }
+    if to > from { to - from } else { 0 }
+}
+
+/// How many of the sorted numbers are at most `x`.
+fn count_upto(v: &[f64], x: f64) -> usize
+    ensures result <= v.len()
+{
+    let mut low: usize = 0;
+    let mut high: usize = v.len();
+    while low < high
+        invariant low <= high && high <= v.len()
+        decreases high - low
+    {
+        let middle = low + (high - low) / 2;
+        if v[middle] <= x {
+            low = middle + 1;
+        } else {
+            high = middle;
+        }
+    }
+    low
+}
+
+/// How many of the sorted numbers equal `x`.
+fn equal_to(v: &[f64], x: f64) -> usize {
+    count_upto(&v, x) -% count_below(&v, x)
+}
+
+/// A number for each pair that two pairs share exactly when both of their values are equal. It is a whole number below `2^53` for fewer
+/// than `2^26` pairs.
+fn points(u: &[f64], v: &[f64], a: &[f64], b: &[f64]) -> Result<Vec<f64>, Error>
+    uses alloc
+{
+    let mut out: Vec<f64> = vec_new();
+    let n = u.len() as% f64;
+    for i in 0..u.len() {
+        if i < v.len() {
+            let (p, q) = (count_below(&a, u[i]), count_below(&b, v[i]));
+            push(&mut out, p as% f64 * n + q as% f64)?;
+        }
+    }
+    Ok(out)
+}
+
+fn any_zero(d: &[f64]) -> bool {
+    for i in 0..d.len() {
+        if !(d[i] > 0.0) {
+            return true;
+        }
+    }
+    false
+}
+
+/// For each pair whose `k`-th neighbour is at the distance 0, the number of pairs at its point. Nothing when there is no such pair.
+fn crowds(u: &[f64], v: &[f64], a: &[f64], b: &[f64], d: &[f64]) -> Result<Vec<usize>, Error>
+    uses alloc
+{
+    let mut out: Vec<usize> = vec_new();
+    if !any_zero(&d) {
+        return Ok(out);
+    }
+    let own = points(&u, &v, &a, &b)?;
+    let all = sorted(&own)?;
+    for i in 0..own.len() {
+        if i < own.len() {
+            let n = equal_to(&all, own[i]);
+            push(&mut out, n)?;
+        }
+    }
+    Ok(out)
+}
+
+/// The two numbers of each pair in the columns of a table.
+fn joined(u: &[f64], v: &[f64]) -> Result<Matrix, Error>
+    uses alloc
+{
+    let n = u.len();
+    if v.len() != n {
+        return Err(Error::Shape);
+    }
+    let mut m = zeros(n, 2)?;
+    write_column(&mut m.data, n, 2, 0, &u);
+    write_column(&mut m.data, n, 2, 1, &v);
+    Ok(m)
+}
+
+/// The distance of each pair to its `k`-th neighbour.
+fn reaches(u: &[f64], v: &[f64], k: usize) -> Result<Vec<f64>, Error>
+    uses alloc
+{
+    let m = joined(&u, &v)?;
+    let metric = Metric::Chebyshev;
+    let ix = build(&m, &metric, choose(m.rows, 2, &metric))?;
+    let near = nearest_own(&ix, k, false)?;
+    let mut out: Vec<f64> = vec_new();
+    let mut last = k -% 1;
+    for _i in 0..near.rows {
+        if last < near.distances.len() {
+            push(&mut out, near.distances[last])?;
+        }
+        last = last +% k;
+    }
+    if out.len() != u.len() || near.k != k {
+        return Err(Error::Shape);
+    }
+    Ok(out)
+}
+
+fn sorted(xs: &[f64]) -> Result<Vec<f64>, Error>
+    uses alloc
+{
+    let mut v = ml_vec::copied(&xs)?;
+    sort(&mut v);
+    Ok(v)
+}
+
+fn shared(sum: Pair, constant: f64, n: usize, tied: usize) -> Shared {
+    let i = constant - total(sum) / (n as% f64);
+    Shared {
+        information: i,
+        correlation: informational_correlation(i),
+        tied: tied,
+        used: n,
+        missing: 0,
+    }
+}
+
+/// Add `psi(p) + psi(q) - psi(k)`. The constant in `psi` is left out once.
+fn add_terms(s: &mut Pair, h: &[f64], k: usize, p: usize, q: usize) {
+    accumulate(&mut s, at(&h, p -% 1));
+    accumulate(&mut s, at(&h, q -% 1) - at(&h, k -% 1));
+}
+
+pub fn information_near(xs: &[f64], ys: &[f64], o: Near) -> Result<Shared, Error> {
+    let n = xs.len();
+    if ys.len() != n {
+        return Err(Error::Shape);
+    }
+    if o.k == 0 || o.k >= n || !all_finite(&xs) || !all_finite(&ys) {
+        return Err(Error::Domain);
+    }
+    let u = scaled(&xs, o.scale)?;
+    let v = scaled(&ys, o.scale)?;
+    let d = reaches(&u, &v, o.k)?;
+    let (a, b) = (sorted(&u)?, sorted(&v)?);
+    let c = crowds(&u, &v, &a, &b, &d)?;
+    let h = harmonic(n)?;
+    let mut s = ZERO;
+    let mut tied: usize = 0;
+    for i in 0..n {
+        if i < d.len() && i < u.len() && i < v.len() {
+            // The counts include the pair itself, so they are `a_i + 1`, and `psi(m) = h[m - 1] - ..`.
+            if d[i] > 0.0 {
+                add_terms(&mut s, &h, o.k, within(&a, u[i], d[i]), within(&b, v[i], d[i]));
+            } else {
+                let here = if i < c.len() { c[i] } else { 0 };
+                add_terms(&mut s, &h, here, equal_to(&a, u[i]), equal_to(&b, v[i]));
+                tied = tied +% 1;
+            }
+        }
+    }
+    Ok(shared(s, at(&h, n - 1), n, tied))
+}
+
+pub fn information_near_present(xs: &[f64], ys: &[f64], o: Near) -> Result<Shared, Error> {
+    let p = present_pairs(&xs, &ys)?;
+    let mut s = information_near(&p.first, &p.second, o)?;
+    s.missing = p.missing;
+    Ok(s)
+}
+
+// ---- A category and a number ----
+
+/// The distance from element `i` of sorted numbers to its `k`-th nearest neighbour among them, for `k < v.len()`.
+fn reach(v: &[f64], i: usize, k: usize) -> f64 {
+    // The neighbours are a run of k + 1 numbers around i. The k-th distance is the least over all such runs of the
+    // larger distance to its ends.
+    let mut best = ml_real::INFINITY;
+    for t in 0..k +% 1 {
+        if t <= i && i < v.len() {
+            let low = i - t;
+            let high = low +% k;
+            if high >= i && high < v.len() {
+                let d = ml_real::max(v[i] - v[low], v[high] - v[i]);
+                if d < best {
+                    best = d;
+                }
+            }
+        }
+    }
+    best
+}
+
+/// The numbers of one category in rising order.
+fn of_category(codes: &[usize], ys: &[f64], order: &[usize], from: usize, to: usize) -> Result<
+    Vec<f64>,
+    Error,
+>
+    uses alloc
+{
+    let mut v: Vec<f64> = vec_new();
+    if from > to {
+        return Ok(v);
+    }
+    for t in from..to {
+        if t < order.len() {
+            let i = order[t];
+            if i < ys.len() {
+                push(&mut v, ys[i])?;
+            }
+        }
+    }
+    sort(&mut v);
+    Ok(v)
+}
+
+/// The places of the observations in the order of their codes.
+fn by_code(codes: &[usize]) -> Result<Vec<usize>, Error>
+    uses alloc
+{
+    let mut c: Vec<f64> = vec_new();
+    for i in 0..codes.len() {
+        push(&mut c, codes[i] as% f64)?;
+    }
+    ml_stats_order::order(&c)
+}
+
+/// The end of the run of equal codes that begins at place `from`.
+fn end_of(codes: &[usize], order: &[usize], from: usize) -> usize
+    requires from < order.len()
+    ensures result > from && result <= order.len()
+{
+    let mut end = from + 1;
+    for t in from + 1..order.len()
+        invariant end > from && end <= order.len() && end <= t
+    {
+        let (i, j) = (order[from], order[t]);
+        if i < codes.len() && j < codes.len() && end == t && codes[i] == codes[j] {
+            end = t + 1;
+        } else {
+            return end;
+        }
+    }
+    end
+}
+
+/// The observations in categories of at least two.
+fn repeated(codes: &[usize], ys: &[f64], order: &[usize]) -> Result<Vec<f64>, Error>
+    uses alloc
+{
+    let mut all: Vec<f64> = vec_new();
+    let mut from: usize = 0;
+    while from < order.len()
+        invariant from <= order.len()
+        decreases order.len() - from
+    {
+        let to = end_of(&codes, &order, from);
+        if to - from > 1 {
+            let v = of_category(&codes, &ys, &order, from, to)?;
+            ml_vec::extend(&mut all, &v)?;
+        }
+        from = to;
+    }
+    sort(&mut all);
+    Ok(all)
+}
+
+/// The sums over one category: `psi` of its size and of the counts, less `psi` of the number of neighbours.
+fn add_category(v: &[f64], all: &[f64], h: &[f64], k: usize, s: &mut Pair) -> usize {
+    let m = v.len();
+    let own = if k < m { k } else { m -% 1 };
+    let mut tied: usize = 0;
+    for i in 0..m {
+        let d = reach(&v, i, own);
+        if d > 0.0 {
+            add_terms(&mut s, &h, own, m, within(&all, v[i], d));
+        } else {
+            add_terms(&mut s, &h, equal_to(&v, v[i]), m, equal_to(&all, v[i]));
+            tied = tied +% 1;
+        }
+    }
+    tied
+}
+
+pub fn information_between(codes: &[usize], ys: &[f64], k: usize) -> Result<Shared, Error> {
+    if codes.len() != ys.len() {
+        return Err(Error::Shape);
+    }
+    if k == 0 || !all_finite(&ys) {
+        return Err(Error::Domain);
+    }
+    let order = by_code(&codes)?;
+    let all = repeated(&codes, &ys, &order)?;
+    let n = all.len();
+    if n == 0 {
+        return Err(Error::Domain);
+    }
+    let h = harmonic(n)?;
+    let mut s = ZERO;
+    let mut tied: usize = 0;
+    let mut from: usize = 0;
+    while from < order.len()
+        invariant from <= order.len()
+        decreases order.len() - from
+    {
+        let to = end_of(&codes, &order, from);
+        if to - from > 1 {
+            let v = of_category(&codes, &ys, &order, from, to)?;
+            let more = add_category(&v, &all, &h, k, &mut s);
+            tied = tied +% more;
+        }
+        from = to;
+    }
+    let mut r = shared(s, at(&h, n - 1), n, tied);
+    r.missing = ys.len() -% n;
+    Ok(r)
+}

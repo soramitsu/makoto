@@ -1,0 +1,447 @@
+use cmd_observed::{Column, negative};
+use learn_bit_tree::{Tree, TreeNode, fit};
+use ml_buffer::Buffer;
+use ml_text::equal;
+use ml_vec::{copied, push};
+
+/// Tests above a leaf in the expression of a truth value.
+const TESTS: u32 = 3;
+
+/// Ones in the low `bits` bits.
+fn ones(bits: u32) -> u64 {
+    if bits == 0 {
+        return 0;
+    }
+    if bits >= 64 {
+        return u64::MAX;
+    }
+    u64::MAX >> (64 - bits)
+}
+
+/// The low `bits` bits.
+fn low(x: u64, bits: u32) -> u64 {
+    x & ones(bits)
+}
+
+/// A constant of the type of `c`.
+fn put_constant(b: &mut Buffer, c: &Column, x: u64)
+    uses alloc
+{
+    if c.bits == 1 {
+        if x == 0 {
+            b.text("false");
+        } else {
+            b.text("true");
+        }
+        return;
+    }
+    if negative(&c.word) && c.bits >= 1 && c.bits <= 64 && x >> (c.bits - 1) & 1 == 1 {
+        b.sint((x | (u64::MAX ^ ones(c.bits))) as% i64);
+    } else {
+        b.uint(x);
+    }
+    b.text(&c.word);
+}
+
+/// Whether two columns of values are the same.
+fn alike(a: &[u64], b: &[u64]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    for i in 0..a.len() {
+        if i < b.len() && a[i] != b[i] {
+            return false;
+        }
+    }
+    true
+}
+
+/// An operation on two values.
+#[derive(Copy)]
+enum Step {
+    Flip,
+    Add,
+    Subtract,
+}
+
+fn apply(s: Step, x: u64, y: u64, bits: u32) -> u64 {
+    match s {
+        Step::Flip => x ^ y,
+        Step::Add => low(x +% y, bits),
+        Step::Subtract => low(x -% y, bits),
+    }
+}
+
+/// Whether `s` with the constant `k` leads from every value of `a` to the one of `y`.
+fn shifted(s: Step, a: &[u64], k: u64, y: &[u64], bits: u32) -> bool {
+    if a.len() != y.len() {
+        return false;
+    }
+    for i in 0..a.len() {
+        if i < y.len() && apply(s, a[i], k, bits) != y[i] {
+            return false;
+        }
+    }
+    true
+}
+
+/// Whether `s` leads from every pair of `a` and `b` to the value of `y`.
+fn joined(s: Step, a: &[u64], b: &[u64], y: &[u64], bits: u32) -> bool {
+    if a.len() != y.len() || b.len() != y.len() {
+        return false;
+    }
+    for i in 0..a.len() {
+        if i < y.len() && i < b.len() && apply(s, a[i], b[i], bits) != y[i] {
+            return false;
+        }
+    }
+    true
+}
+
+/// Whether column `i` has the type of `c`.
+fn suits(columns: &[Column], i: usize, c: &Column) -> bool {
+    i < columns.len() && equal(&columns[i].word, &c.word)
+}
+
+/// A finished expression.
+fn done(b: Buffer) -> Result<Option<Vec<u8>>, Error>
+    uses alloc
+    ensures match result {
+        Ok(_) => true,
+        Err(e) => e == Error::Memory,
+    }
+{
+    let text = b.finish();
+    match text {
+        Ok(s) => Ok(Some(s)),
+        Err(_) => Err(Error::Memory),
+    }
+}
+
+/// An expression for the values `y`, which have the type of `c`.
+fn expression(columns: &[Column], c: &Column, y: &[u64]) -> Result<Option<Vec<u8>>, Error>
+    uses alloc
+    ensures match result {
+        Ok(_) => true,
+        Err(e) => e == Error::Memory,
+    }
+{
+    let mut b = Buffer::new();
+    for i in 0..columns.len() {
+        if suits(&columns, i, &c) && alike(&columns[i].before, &y) {
+            b.text(&columns[i].path);
+            return done(b);
+        }
+    }
+    if y.len() == 0 {
+        return Ok(None);
+    }
+    let mut constant = true;
+    for i in 0..y.len() {
+        constant = constant && y[i] == y[0];
+    }
+    if constant {
+        put_constant(&mut b, &c, y[0]);
+        return done(b);
+    }
+    if c.bits == 1 {
+        return boolean(&columns, &c, &y);
+    }
+    one_operand(&columns, &c, &y)
+}
+
+/// An operation on one column and a constant, or on two columns.
+fn one_operand(columns: &[Column], c: &Column, y: &[u64]) -> Result<Option<Vec<u8>>, Error>
+    uses alloc
+    ensures match result {
+        Ok(_) => true,
+        Err(e) => e == Error::Memory,
+    }
+{
+    let mut b = Buffer::new();
+    for i in 0..columns.len() {
+        if suits(&columns, i, &c) && columns[i].before.len() > 0 && y.len() > 0 {
+            let first = columns[i].before[0];
+            let delta = low(y[0] -% first, c.bits);
+            let mask = y[0] ^ first;
+            if shifted(Step::Add, &columns[i].before, delta, &y, c.bits) {
+                b.text(&columns[i].path);
+                b.text(" +% (");
+                put_constant(&mut b, &c, delta);
+                b.byte(41);
+                return done(b);
+            }
+            if shifted(Step::Flip, &columns[i].before, mask, &y, c.bits) {
+                b.text(&columns[i].path);
+                b.text(" ^ (");
+                put_constant(&mut b, &c, mask);
+                b.byte(41);
+                return done(b);
+            }
+        }
+    }
+    two_operands(&columns, &c, &y)
+}
+
+fn two_operands(columns: &[Column], c: &Column, y: &[u64]) -> Result<Option<Vec<u8>>, Error>
+    uses alloc
+    ensures match result {
+        Ok(_) => true,
+        Err(e) => e == Error::Memory,
+    }
+{
+    let mut b = Buffer::new();
+    for i in 0..columns.len() {
+        for k in 0..columns.len() {
+            if suits(&columns, i, &c) && suits(&columns, k, &c) {
+                for n in 0..3 {
+                    let s = if n == 0 {
+                        Step::Flip
+                    } else if n == 1 {
+                        Step::Add
+                    } else {
+                        Step::Subtract
+                    };
+                    if joined(s, &columns[i].before, &columns[k].before, &y, c.bits) {
+                        b.text(&columns[i].path);
+                        match s {
+                            Step::Flip => b.text(" ^ "),
+                            Step::Add => b.text(" +% "),
+                            Step::Subtract => b.text(" -% "),
+                        }
+                        b.text(&columns[k].path);
+                        return done(b);
+                    }
+                }
+            }
+        }
+    }
+    Ok(None)
+}
+
+/// The columns of truth values as the rows of a table.
+fn table(columns: &[Column], used: &[usize], total: usize) -> Result<Vec<Vec<u64>>, Error>
+    uses alloc
+{
+    let mut rows: Vec<Vec<u64>> = vec_new();
+    for r in 0..total {
+        let mut row: Vec<u64> = vec_new();
+        for j in 0..used.len() {
+            let i = used[j];
+            if i < columns.len() && r < columns[i].before.len() {
+                push(&mut row, columns[i].before[r])?;
+            }
+        }
+        push(&mut rows, row)?;
+    }
+    Ok(rows)
+}
+
+/// A decision over the truth values among the columns.
+fn boolean(columns: &[Column], c: &Column, y: &[u64]) -> Result<Option<Vec<u8>>, Error>
+    uses alloc
+    ensures match result {
+        Ok(_) => true,
+        Err(e) => e == Error::Memory,
+    }
+{
+    let found = decided(&columns, &c, &y);
+    match found {
+        Ok(text) => Ok(text),
+        Err(_) => Err(Error::Memory),
+    }
+}
+
+fn decided(columns: &[Column], c: &Column, y: &[u64]) -> Result<Option<Vec<u8>>, Error>
+    uses alloc
+{
+    let mut used: Vec<usize> = vec_new();
+    let mut widths: Vec<u32> = vec_new();
+    for i in 0..columns.len() {
+        if suits(&columns, i, &c) {
+            push(&mut used, i)?;
+            push(&mut widths, 1)?;
+        }
+    }
+    let rows = table(&columns, &used, y.len())?;
+    let forest = fit(&rows, &widths, &y, 1);
+    match forest {
+        Ok(f) => if f.trees.len() > 0 {
+            written(&f.trees[0], 0, &columns, &used, TESTS)
+        } else {
+            Ok(None)
+        },
+        Err(e) => if e.kind == Error::Memory { Err(Error::Memory) } else { Ok(None) },
+    }
+}
+
+/// The expression of the tree at node `at`, with at most `depth` tests above a leaf.
+fn written(t: &Tree, at: usize, columns: &[Column], used: &[usize], depth: u32) -> Result<
+    Option<Vec<u8>>,
+    Error,
+>
+    uses alloc
+    decreases depth
+{
+    if at >= t.nodes.len() {
+        return Ok(None);
+    }
+    let mut b = Buffer::new();
+    match t.nodes[at] {
+        TreeNode::Leaf(bit) => {
+            if bit {
+                b.text("true");
+            } else {
+                b.text("false");
+            }
+            done(b)
+        }
+        TreeNode::Split { test: test, low: no, high: yes } => {
+            if depth == 0 || test.column >= used.len() {
+                return Ok(None);
+            }
+            let i = used[test.column];
+            if i >= columns.len() {
+                return Ok(None);
+            }
+            let first = written(&t, yes, &columns, &used, depth - 1)?;
+            let second = written(&t, no, &columns, &used, depth - 1)?;
+            match first {
+                Some(a) => match second {
+                    Some(z) => {
+                        put_choice(&mut b, &columns[i].path, &a, &z);
+                        done(b)
+                    }
+                    None => Ok(None),
+                },
+                None => Ok(None),
+            }
+        }
+    }
+}
+
+fn put_choice(b: &mut Buffer, guard: &[u8], yes: &[u8], no: &[u8])
+    uses alloc
+{
+    if equal(&yes, "true") && equal(&no, "false") {
+        b.text(&guard);
+    } else if equal(&yes, "false") && equal(&no, "true") {
+        b.byte(33);
+        b.text(&guard);
+    } else {
+        b.text("if ");
+        b.text(&guard);
+        b.text(" { ");
+        b.text(&yes);
+        b.text(" } else { ");
+        b.text(&no);
+        b.text(" }");
+    }
+}
+
+/// Whether `s` starts with "next" and `marks` underscores.
+fn taken(s: &[u8], marks: usize) -> bool {
+    if s.len() < 4 || s.len() - 4 < marks || !equal(&s[..4], "next") {
+        return false;
+    }
+    for i in 0..marks {
+        if 4 + i < s.len() && s[4 + i] != 95 {
+            return false;
+        }
+    }
+    true
+}
+
+/// The underscores after "next" with which no parameter starts.
+fn marks(names: &[Vec<u8>]) -> usize {
+    let mut longest: usize = 0;
+    for i in 0..names.len() {
+        if names[i].len() > longest {
+            longest = names[i].len();
+        }
+    }
+    for n in 0..longest {
+        let mut free = true;
+        for i in 0..names.len() {
+            free = free && !taken(&names[i], n);
+        }
+        if free {
+            return n;
+        }
+    }
+    longest
+}
+
+fn put_name(b: &mut Buffer, marks: usize)
+    uses alloc
+{
+    b.text("next");
+    b.repeat(95, marks);
+}
+
+pub fn propose(o: &Observed, names: &[Vec<u8>]) -> Result<Option<Vec<u8>>, Error> {
+    let found = composed(&o, &names);
+    match found {
+        Ok(text) => Ok(text),
+        Err(_) => Err(Error::Memory),
+    }
+}
+
+/// Every value is computed before the first one is written, which also exchanges two arguments.
+fn composed(o: &Observed, names: &[Vec<u8>]) -> Result<Option<Vec<u8>>, Error>
+    uses alloc
+{
+    let n = marks(&names);
+    let mut b = Buffer::new();
+    let mut writes = Buffer::new();
+    b.text("{\n");
+    for i in 0..o.columns.len() {
+        if o.columns[i].after.len() > 0 && !alike(&o.columns[i].after, &o.columns[i].before) {
+            let e = expression(&o.columns, &o.columns[i], &o.columns[i].after)?;
+            match e {
+                Some(text) => {
+                    b.text("    let ");
+                    put_name(&mut b, n);
+                    b.uint(i as u64);
+                    b.text(" = ");
+                    b.text(&text);
+                    b.text(";\n");
+                    writes.text("    ");
+                    writes.text(&o.columns[i].path);
+                    writes.text(" = ");
+                    put_name(&mut writes, n);
+                    writes.uint(i as u64);
+                    writes.text(";\n");
+                }
+                None => {
+                    return Ok(None);
+                }
+            }
+        }
+    }
+    match o.answer {
+        Some(c) => {
+            let e = expression(&o.columns, &c, &c.before)?;
+            match e {
+                Some(text) => {
+                    b.text("    let ");
+                    put_name(&mut b, n);
+                    b.text("_answer = ");
+                    b.text(&text);
+                    b.text(";\n");
+                    writes.text("    ");
+                    put_name(&mut writes, n);
+                    writes.text("_answer\n");
+                }
+                None => {
+                    return Ok(None);
+                }
+            }
+        }
+        None => {}
+    }
+    let last = writes.finish()?;
+    b.text(&last);
+    b.byte(125);
+    done(b)
+}

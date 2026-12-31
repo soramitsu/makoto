@@ -1,0 +1,316 @@
+use ml_exp::{exp, expm1};
+use ml_fit_drift::{delta, drift, drift_of_tau, gap, tau};
+use ml_gamma::{ln_beta, stirling};
+use ml_log::{ln, log1p};
+use ml_real::INFINITY;
+use ml_sum::{Pair, two_product, two_sum};
+
+const HALF_LN_TAU: f64 = 0.9189385332046728;
+
+const LN_PI: f64 = 1.1447298858494002;
+
+/// The logarithm of the density of the standard form at `z` and its derivatives in `z` and in
+/// the step of the shape.
+#[derive(Copy)]
+struct Base {
+    f: f64,
+    z: f64,
+    zz: f64,
+    k: f64,
+    kk: f64,
+    zk: f64,
+}
+
+fn plain(f: f64, z: f64, zz: f64) -> Base {
+    Base { f: f, z: z, zz: zz, k: 0.0, kk: 0.0, zk: 0.0 }
+}
+
+fn remainder(a: f64) -> f64 {
+    let s = stirling(Pair { hi: a, lo: 0.0 });
+    s.hi + s.lo
+}
+
+/// The constants for a family with two shapes `a` and `b` of a beta function.
+fn beta_constants(a: f64, b: f64) -> [f64; 6] {
+    let s = a + b;
+    let level = 0.5 * ln(a / s * b) - HALF_LN_TAU;
+    [
+        level - remainder(a) - remainder(b) + remainder(s),
+        drift(a, b),
+        drift(b, a),
+        a * a * drift_of_tau(a, b),
+        b * b * drift_of_tau(b, a),
+        a * b * tau(s),
+    ]
+}
+
+/// The constants of a gamma distribution with the shape `a`.
+fn gamma_constants(a: f64) -> [f64; 6] {
+    [0.5 * ln(a) - HALF_LN_TAU - remainder(a), delta(a), a * a * tau(a), 0.0, 0.0, 0.0]
+}
+
+/// The logarithm of the constant of Student's density with its derivatives in `ln df`.
+fn student_constants(n: f64, scale: f64) -> [f64; 6] {
+    let first = 0.5 * (drift(0.5 * n, 0.5) - gap(1.0 / n));
+    let second = 0.5 / (n * n * (n + 1.0)) + 0.25 * drift_of_tau(0.5 * n, 0.5);
+    [-ln_beta(0.5, 0.5 * n) - 0.5 * ln(n), n * first, n * (first + n * second), 0.0, 0.0, ln(scale)]
+}
+
+pub fn held(family: Family, at: [f64; 3]) -> Held {
+    let k: [f64; 6] = match family {
+        Family::Gamma => gamma_constants(at[0]),
+        Family::ChiSquared => gamma_constants(0.5 * at[0]),
+        Family::Beta => beta_constants(at[0], at[1]),
+        Family::Fisher => beta_constants(0.5 * at[0], 0.5 * at[1]),
+        Family::Student => student_constants(at[2], at[1]),
+        Family::InverseGaussian => [0.5 * ln(at[1]) - HALF_LN_TAU, 0.0, 0.0, 0.0, 0.0, 0.0],
+        Family::NegativeBinomial => [log1p(at[1] / at[0]), remainder(at[0]), 0.0, 0.0, 0.0, 0.0],
+        Family::Exponential => [ln(at[0]), 0.0, 0.0, 0.0, 0.0, 0.0],
+        Family::Poisson => [0.0; 6],
+        Family::Geometric => [log1p(1.0 / at[0]), log1p(at[0]), 0.0, 0.0, 0.0, 0.0],
+        Family::Binomial(_) => [log1p(1.0 / at[0]), log1p(at[0]), 0.0, 0.0, 0.0, 0.0],
+        _ => [0.0, 0.0, 0.0, 0.0, 0.0, ln(at[1])],
+    };
+    Held { family: family, at: at, k: k }
+}
+
+fn logistic(z: f64) -> Base {
+    let e = exp(-f64_abs(z));
+    let q = e / (1.0 + e);
+    let s = 1.0 - 2.0 * q;
+    plain(-f64_abs(z) - 2.0 * log1p(e), if z < 0.0 { s } else { -s }, -2.0 * q * (1.0 - q))
+}
+
+fn cauchy(z: f64) -> Base {
+    let w = 1.0 / (1.0 + z * z);
+    plain(-LN_PI - log1p(z * z), -2.0 * z * w, 2.0 * w * (1.0 - 2.0 * w))
+}
+
+fn student(z: f64, n: f64, k: [f64; 6]) -> Base {
+    let d = n + z * z;
+    let v = z * z / n;
+    let w = n / d;
+    let u = z * z / d;
+    let l = v * u - gap(v);
+    Base {
+        f: k[0] - 0.5 * (n + 1.0) * log1p(v),
+        z: -(n + 1.0) * z / d,
+        zz: -(n + 1.0) / d * (w - u),
+        k: k[1] - 0.5 * n * l + 0.5 * u,
+        kk: k[2] - 0.5 * n * (l - u * u) - 0.5 * u * w,
+        zk: w * z * (1.0 - z * z) / d,
+    }
+}
+
+/// `ln(1 + shape z) / shape` with its first and second derivative in the shape.
+fn bent(z: f64, shape: f64) -> [f64; 3] {
+    let u = shape * z;
+    if f64_abs(u) < 0.2 {
+        // The series in `u`, from the least terms up.
+        let mut a = 0.0;
+        let mut b = 0.0;
+        let mut c = 0.0;
+        for i in 0..24usize {
+            let k = (23 - i) as f64;
+            a = 1.0 / (k + 1.0) - u * a;
+            b = (k + 1.0) / (k + 2.0) - u * b;
+            c = (k + 1.0) * (k + 2.0) / (k + 3.0) - u * c;
+        }
+        return [z * a, -(z * z) * b, z * z * z * c];
+    }
+    let w = 1.0 / (1.0 + u);
+    let y = log1p(u) / shape;
+    let first = (z * w - y) / shape;
+    [y, first, -(z * z * w * w + 2.0 * first) / shape]
+}
+
+fn extreme(z: f64, shape: f64) -> Base {
+    if !(1.0 + shape * z > 0.0) {
+        return plain(-INFINITY, 0.0, 0.0);
+    }
+    let y = bent(z, shape);
+    let w = 1.0 / (1.0 + shape * z);
+    let e = exp(-y[0]);
+    let r = expm1(-y[0]) - shape;
+    Base {
+        f: -(1.0 + shape) * y[0] - e,
+        z: r * w,
+        zz: -w * w * (e + shape * r),
+        k: r * y[1] - y[0],
+        kk: r * y[2] - y[1] * (2.0 + e * y[1]),
+        zk: -w * (1.0 + e * y[1] + r * z * w),
+    }
+}
+
+fn base(h: Held, z: f64) -> Base {
+    match h.family {
+        Family::Logistic => logistic(z),
+        Family::Gumbel => plain(-z - exp(-z), expm1(-z), -exp(-z)),
+        Family::GumbelSmallest => plain(z - exp(z), -expm1(z), -exp(z)),
+        Family::Weibull => plain(z - exp(z), -expm1(z), -exp(z)),
+        Family::Cauchy => cauchy(z),
+        Family::Student => student(z, h.at[2], h.k),
+        Family::ExtremeValue => extreme(z, h.at[2]),
+        _ => plain(-0.5 * z * z - HALF_LN_TAU, -z, -1.0),
+    }
+}
+
+/// The families with a location and a scale.
+fn located(h: Held, x: f64) -> Terms {
+    let z = (x - h.at[0]) / h.at[1];
+    let b = base(h, z);
+    let a = z * b.zz;
+    Terms {
+        value: b.f - h.k[5],
+        slope: [-b.z, -1.0 - z * b.z, b.k],
+        bend: [b.zz, b.z + a, -b.zk, z * (b.z + a), -z * b.zk, b.kk],
+    }
+}
+
+fn one(value: f64, slope: f64, bend: f64) -> Terms {
+    Terms { value: value, slope: [slope, 0.0, 0.0], bend: [bend, 0.0, 0.0, 0.0, 0.0, 0.0] }
+}
+
+fn two(value: f64, first: f64, second: f64, bend: [f64; 3]) -> Terms {
+    Terms {
+        value: value,
+        slope: [first, second, 0.0],
+        bend: [bend[0], bend[1], 0.0, bend[2], 0.0, 0.0],
+    }
+}
+
+/// `r - 1 - ln r` for `r = 1 + d`, from whichever of the two is more accurate.
+fn surplus(r: f64, d: f64) -> f64 {
+    if d > -0.3 && d < 0.4 { gap(d) } else { r - 1.0 - ln(r) }
+}
+
+/// The gamma distribution with the shape `a` and the mean `m`.
+fn gamma(x: f64, a: f64, m: f64, k: [f64; 6]) -> Terms {
+    let r = x / m;
+    let d = (x - m) / m;
+    let e = surplus(r, d);
+    let first = -a * (e + k[1]);
+    two(k[0] - a * e, first, a * d, [first - k[2], a * d, -a * r])
+}
+
+/// The chi-squared distribution, whose shape is half of its mean.
+fn chi_squared(x: f64, h: Held) -> Terms {
+    let t = gamma(x, 0.5 * h.at[0], h.at[0], h.k);
+    one(t.value, t.slope[0] + t.slope[1], t.bend[0] + 2.0 * t.bend[1] + t.bend[3])
+}
+
+fn beta(x: f64, a: f64, b: f64, k: [f64; 6]) -> Terms {
+    let s = a + b;
+    let t = two_sum(1.0, -x);
+    let y = t.hi;
+    // `s x - a` as `b x - a (1 - x)`, whose products are far apart from their difference for
+    // large shapes.
+    let u = two_product(b, x);
+    let v = two_product(a, y);
+    let off = (u.hi - v.hi) + ((u.lo - v.lo) - a * t.lo);
+    let p = surplus(s / a * x, off / a);
+    let q = surplus(s / b * y, -off / b);
+    let first = a * (k[1] - p) + off;
+    let second = b * (k[2] - q) - off;
+    let c = a / s * b;
+    two(k[0] - a * p - b * q, first, second, [first - c + k[3], c + k[5], second - c + k[4]])
+}
+
+fn fisher(x: f64, a: f64, b: f64, k: [f64; 6]) -> Terms {
+    let q = 1.0 / (1.0 + a / b * x);
+    // The shares of `a x` and `b` in their sum beside those of `a` and `b`, less 1.
+    let d = (x - 1.0) * q;
+    let whole = (a + b) / b * q;
+    let p = surplus(whole * x, d);
+    let r = surplus(whole, -(a / b) * d);
+    // The difference of the shares, squared.
+    let off = d * (a / (a + b));
+    let c = (a + b) * off * off;
+    let first = a * (k[1] - p);
+    let second = b * (k[2] - r);
+    two(k[0] - a * p - b * r, first, second, [first + c + k[3], k[5] - c, second + c + k[4]])
+}
+
+fn inverse_gaussian(x: f64, m: f64, shape: f64, level: f64) -> Terms {
+    let d = (x - m) / m;
+    let half = 0.5 * shape * (d * d / x);
+    let first = shape / m * d;
+    two(level - half, first, 0.5 - half, [-(shape / m) * (1.0 + 2.0 * d), first, -half])
+}
+
+fn poisson(x: f64, m: f64) -> Terms {
+    let value = if x > 0.0 { -x * gap((m - x) / x) } else { -m };
+    one(value, x - m, -m)
+}
+
+fn negative_binomial(x: f64, r: f64, m: f64, k: [f64; 6]) -> Terms {
+    let y = r + x;
+    let s = r + m;
+    let d = (x - m) / s;
+    let e = surplus(y / s, d);
+    let value = if x > 0.0 {
+        let level = 0.5 * ln(r / y / x) - HALF_LN_TAU + (remainder(y) - k[1]) - remainder(x);
+        level - r * e - x * surplus(m / x * (y / s), -(r / x) * d)
+    } else {
+        -r * k[0]
+    };
+    let first = r * (drift(r, x) - e);
+    let c = m / s;
+    two(
+        value,
+        first,
+        r * d,
+        [first + r * r * (drift_of_tau(r, x) + d * d / y), r * d * c, -c * y * (r / s)],
+    )
+}
+
+pub fn terms(h: Held, x: f64) -> Terms {
+    let a = h.at[0];
+    let b = h.at[1];
+    match h.family {
+        Family::Exponential => one(-h.k[0] - x / a, (x - a) / a, -x / a),
+        Family::Gamma => gamma(x, a, b, h.k),
+        Family::ChiSquared => chi_squared(x, h),
+        Family::Beta => beta(x, a, b, h.k),
+        Family::Fisher => fisher(x, 0.5 * a, 0.5 * b, h.k),
+        Family::InverseGaussian => inverse_gaussian(x, a, b, h.k[0]),
+        Family::Poisson => poisson(x, a),
+        Family::NegativeBinomial => negative_binomial(x, a, b, h.k),
+        Family::Geometric => one(
+            -x * h.k[0] - h.k[1],
+            (x - a) / (1.0 + a),
+            -(x + 1.0) * (a / (1.0 + a) / (1.0 + a)),
+        ),
+        Family::Binomial(n) => {
+            let trials = n as% f64;
+            let p = a / (1.0 + a);
+            one(-x * h.k[0] - (trials - x) * h.k[1], x - trials * p, -trials * p / (1.0 + a))
+        }
+        _ => located(h, x),
+    }
+}
+
+/// Whether the family has a location and a scale as its first inner parameters.
+fn has_location(f: Family) -> bool {
+    match f {
+        Family::Normal => true,
+        Family::LogNormal => true,
+        Family::Student => true,
+        Family::Weibull => true,
+        Family::Logistic => true,
+        Family::Gumbel => true,
+        Family::GumbelSmallest => true,
+        Family::Cauchy => true,
+        Family::ExtremeValue => true,
+        _ => false,
+    }
+}
+
+pub fn moved(family: Family, at: [f64; 3], step: [f64; 3]) -> [f64; 3] {
+    let first = if has_location(family) { at[0] + at[1] * step[0] } else { at[0] * exp(step[0]) };
+    let third = match family {
+        Family::ExtremeValue => at[2] + step[2],
+        _ => at[2] * exp(step[2]),
+    };
+    [first, at[1] * exp(step[1]), third]
+}

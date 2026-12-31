@@ -1,0 +1,144 @@
+use ml_outlier::Limits;
+use ml_real::order_key;
+
+fn begin(b: &mut Buffer, kind: u8, name: &[u8])
+    uses alloc
+    ensures b.data.len() >= old(b).data.len()
+    ensures !b.full ==> b.data.len() > old(b).data.len()
+{
+    b.byte(kind);
+    b.byte(32);
+    b.text(&name);
+}
+
+pub fn floats(b: &mut Buffer, name: &[u8], v: &[f64]) {
+    begin(&mut b, 102, &name);
+    for i in 0..v.len() {
+        b.byte(32);
+        b.uint(f64_to_bits(v[i]));
+    }
+    b.byte(10);
+}
+
+pub fn counts(b: &mut Buffer, name: &[u8], v: &[usize]) {
+    begin(&mut b, 110, &name);
+    for i in 0..v.len()
+        invariant b.data.len() >= old(b).data.len()
+    {
+        b.byte(32);
+        b.uint(v[i] as u64);
+    }
+    b.byte(10);
+}
+
+pub fn flags(b: &mut Buffer, name: &[u8], v: &[bool]) {
+    begin(&mut b, 110, &name);
+    for i in 0..v.len()
+        invariant b.data.len() >= old(b).data.len()
+    {
+        b.byte(32);
+        b.uint(if v[i] { 1 } else { 0 });
+    }
+    b.byte(10);
+}
+
+fn limits_line(b: &mut Buffer, l: Limits)
+    uses alloc
+{
+    let v = [l.lower, l.upper, l.scale, l.low_fence, l.high_fence];
+    floats(&mut b, "limits", &v);
+}
+
+pub fn record(b: &mut Buffer, f: &Flagged) {
+    floats(&mut b, "scores", &f.scores);
+    flags(&mut b, "flags", &f.flags);
+    counts(&mut b, "rows", &f.rows);
+    let t = [f.threshold];
+    floats(&mut b, "threshold", &t);
+    match f.limits {
+        Some(l) => {
+            limits_line(&mut b, l);
+        }
+        None => {
+            b.text("f limits\n");
+        }
+    }
+    let seen = [f.used, f.missing];
+    counts(&mut b, "seen", &seen);
+}
+
+pub fn outcome(b: &mut Buffer, name: &[u8], f: &Result<Flagged, Error>) {
+    match f {
+        Ok(g) => {
+            let good = [1usize];
+            counts(&mut b, &name, &good);
+            record(&mut b, &g);
+        }
+        Err(_) => {
+            let bad = [0usize];
+            counts(&mut b, &name, &bad);
+        }
+    }
+}
+
+pub fn same_floats(a: &[f64], b: &[f64]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    for i in 0..a.len() {
+        if i < b.len() && f64_to_bits(a[i]) != f64_to_bits(b[i]) {
+            return false;
+        }
+    }
+    true
+}
+
+pub fn same_counts(a: &[usize], b: &[usize]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    for i in 0..a.len() {
+        if i < b.len() && a[i] != b[i] {
+            return false;
+        }
+    }
+    true
+}
+
+pub fn same_record(a: &Flagged, b: &Flagged) -> bool {
+    if f64_to_bits(a.threshold) != f64_to_bits(b.threshold) {
+        return false;
+    }
+    if a.used != b.used || a.missing != b.missing {
+        return false;
+    }
+    same_floats(&a.scores, &b.scores) && same_counts(&a.rows, &b.rows)
+}
+
+fn apart(x: f64, y: f64) -> u64 {
+    if x != x && y != y {
+        return 0;
+    }
+    if x != x || y != y {
+        return u64::MAX;
+    }
+    let i = order_key(x + 0.0);
+    let j = order_key(y + 0.0);
+    if i > j { (i -% j) as% u64 } else { (j -% i) as% u64 }
+}
+
+pub fn steps_apart(a: &[f64], b: &[f64]) -> u64 {
+    if a.len() != b.len() {
+        return u64::MAX;
+    }
+    let mut most: u64 = 0;
+    for i in 0..a.len() {
+        if i < b.len() {
+            let d = apart(a[i], b[i]);
+            if d > most {
+                most = d;
+            }
+        }
+    }
+    most
+}

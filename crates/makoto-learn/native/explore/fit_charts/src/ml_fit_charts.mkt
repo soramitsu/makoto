@@ -1,0 +1,489 @@
+use ml_buffer::Buffer;
+use ml_charts_data::{as_numbers, present};
+use ml_charts_ecdf::{ecdf_on, ecdf_options};
+use ml_charts_page::{
+    blank,
+    plain_name,
+    say_counts,
+    tell_all,
+    title_from,
+    x_axis,
+    x_label_from,
+    y_named,
+};
+use ml_charts_spread::{folded, is_log, unfolded};
+use ml_charts_text::{count, counted, number};
+use ml_fit_curves::{Extent, density_curve, expected_counts, extent, highest, probability_curve};
+use ml_fit_family::is_count;
+use ml_fit_names::{family_name, parameter_name};
+use ml_fit_points::{Points, probability_points, quantile_points};
+use ml_plot_scale::Scale;
+use ml_plot_theme::{column, hue};
+use ml_real::{NAN, max, min};
+use ml_shapes::Marker;
+use ml_stats_edges::{Rule, bin_edges};
+use ml_stats_histogram::histogram_within;
+use ml_stats_order::sorted;
+use ml_vec::push;
+
+/// The most fits in one panel, and the most bars of a histogram.
+const MOST_FITS: usize = 6;
+const MOST_BARS: usize = 60;
+
+pub fn fit_chart_options() -> FitChartOptions {
+    FitChartOptions { theme: column(), axis: Spread::Automatic, level: 0.95, stated: true }
+}
+
+pub fn densities(x: &Numbers, fits: &[Fit], o: FitChartOptions) -> Result<Figure, Error> {
+    let mut f = Figure::new(o.theme);
+    densities_on(&mut f, &x, &fits, o)?;
+    Ok(f)
+}
+
+pub fn functions(x: &Numbers, fits: &[Fit], o: FitChartOptions) -> Result<Figure, Error> {
+    let mut f = Figure::new(o.theme);
+    functions_on(&mut f, &x, &fits, o)?;
+    Ok(f)
+}
+
+pub fn quantiles(x: &Numbers, g: &Fit, o: FitChartOptions) -> Result<Figure, Error> {
+    let mut f = Figure::new(o.theme);
+    quantiles_on(&mut f, &x, &g, o)?;
+    Ok(f)
+}
+
+pub fn probabilities(x: &Numbers, g: &Fit, o: FitChartOptions) -> Result<Figure, Error> {
+    let mut f = Figure::new(o.theme);
+    probabilities_on(&mut f, &x, &g, o)?;
+    Ok(f)
+}
+
+fn at(xs: &[f64], i: usize) -> f64 {
+    if i < xs.len() { xs[i] } else { NAN }
+}
+
+fn last_of(xs: &[f64]) -> f64 {
+    at(&xs, xs.len() -% 1)
+}
+
+fn has_estimates(g: &Fit) -> bool {
+    g.estimates[0] == g.estimates[0]
+}
+
+fn any_count(fits: &[Fit]) -> bool {
+    for i in 0..fits.len() {
+        if is_count(fits[i].family) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Begin a series with the name of a family, which keeps its colour in every panel.
+fn named(f: &mut Figure, g: &Fit) -> Result<(), Error>
+    uses alloc
+{
+    let mut b = Buffer::new();
+    family_name(&mut b, g.family);
+    let name = b.finish()?;
+    f.series(&name);
+    Ok(())
+}
+
+/// The line above a panel.
+fn headline(f: &mut Figure, x: &Numbers, beyond: usize, level: f64)
+    uses alloc
+{
+    let mut b = Buffer::new();
+    say_counts(&mut b, x.used, x.missing, x.infinite);
+    if beyond > 0 {
+        b.text(", ");
+        count(&mut b, beyond);
+        b.text(" beyond the axis");
+    }
+    if level > 0.0 && level < 1.0 && x.used > 0 {
+        b.text(", pointwise ");
+        number(&mut b, 100.0 * level, 3);
+        b.text("% band");
+    }
+    title_from(&mut f, b);
+}
+
+/// The name of a fit with its parameters, and what is wrong with it.
+fn tell_fit(b: &mut Buffer, g: &Fit)
+    uses alloc
+{
+    b.byte(32);
+    family_name(&mut b, g.family);
+    if !has_estimates(&g) {
+        b.text(" has no estimates and is not drawn.");
+        return;
+    }
+    b.text(" with ");
+    for i in 0..ml_fit_family::parameters(g.family) {
+        if i < 3 {
+            if i > 0 {
+                b.text(", ");
+            }
+            parameter_name(&mut b, g.family, i);
+            b.byte(32);
+            number(&mut b, g.estimates[i], 4);
+        }
+    }
+    b.text(".");
+}
+
+/// The last sentences of a description.
+#[derive(Copy)]
+enum Remark {
+    Nothing,
+    Cut,
+    Line,
+    Band,
+}
+
+fn remark(b: &mut Buffer, r: Remark)
+    uses alloc
+{
+    match r {
+        Remark::Nothing => {}
+        Remark::Cut => b.text(" A curve leaves the panel at its upper end."),
+        Remark::Line => b.text(" The line is where both are equal."),
+        Remark::Band => {
+            b.text(" The band is pointwise and for known parameters.");
+            b.text(" The line is where both are equal.");
+        }
+    }
+}
+
+/// The first sentence of a description.
+fn opening(b: &mut Buffer, x: &Numbers, what: &[u8])
+    uses alloc
+{
+    b.text(&what);
+    b.text(" of ");
+    plain_name(&mut b, &x.name);
+    b.text(": ");
+    counted(&mut b, x.used, "value");
+    if x.missing > 0 {
+        b.text(", ");
+        count(&mut b, x.missing);
+        b.text(" missing");
+    }
+    b.text(".");
+}
+
+fn describe(f: &mut Figure, x: &Numbers, what: &[u8], fits: &[Fit], more: Remark)
+    uses alloc
+{
+    let mut b = Buffer::new();
+    opening(&mut b, &x, &what);
+    for i in 0..fits.len() {
+        tell_fit(&mut b, &fits[i]);
+    }
+    remark(&mut b, more);
+    tell_all(&mut f, b);
+}
+
+fn describe_one(f: &mut Figure, x: &Numbers, what: &[u8], g: &Fit, banded: bool)
+    uses alloc
+{
+    let mut b = Buffer::new();
+    opening(&mut b, &x, &what);
+    tell_fit(&mut b, &g);
+    remark(&mut b, if banded { Remark::Band } else { Remark::Line });
+    tell_all(&mut f, b);
+}
+
+/// Edges of the bars. Counts get bars of a whole width with the counts in their middle.
+fn edges_of(own: &[f64], e: Extent, whole: bool) -> Result<Vec<f64>, Error>
+    uses alloc
+{
+    if whole {
+        let span = e.high - e.low + 1.0;
+        let wide = f64_ceil(span / (MOST_BARS as% f64));
+        let bars = f64_ceil(span / wide) as% usize;
+        let mut v: Vec<f64> = vec_new();
+        for i in 0..bars +% 1 {
+            push(&mut v, e.low - 0.5 + i as% f64 * wide)?;
+        }
+        return Ok(v);
+    }
+    let mut inside: Vec<f64> = vec_new();
+    for i in 0..own.len() {
+        if own[i] >= e.low && own[i] <= e.high {
+            push(&mut inside, own[i])?;
+        }
+    }
+    let first = bin_edges(&inside, Rule::Automatic)?;
+    if first.edges.len() > MOST_BARS + 1 {
+        let fewer = bin_edges(&inside, Rule::Count(MOST_BARS))?;
+        return ml_vec::copied(&fewer.edges);
+    }
+    ml_vec::copied(&first.edges)
+}
+
+fn middles(edges: &[f64]) -> Result<Vec<f64>, Error>
+    uses alloc
+{
+    let mut v: Vec<f64> = vec_new();
+    for i in 0..edges.len() {
+        if i > 0 {
+            push(&mut v, 0.5 * (at(&edges, i - 1) + at(&edges, i)))?;
+        }
+    }
+    Ok(v)
+}
+
+/// The numbers of the figure in order, and the part of the axis that it shows.
+struct Seen {
+    own: Vec<f64>,
+    e: Extent,
+}
+
+fn seen(x: &Numbers, whole: bool, axis: Spread) -> Result<Seen, Error>
+    uses alloc
+{
+    let xs = present(&x)?;
+    let log = if whole { false } else { is_log(&xs, axis)? };
+    let folds = folded(&xs, log)?;
+    let own = sorted(&folds)?;
+    let e = extent(&own, log)?;
+    Ok(Seen { own: own, e: e })
+}
+
+pub fn densities_on(f: &mut Figure, x: &Numbers, fits: &[Fit], o: FitChartOptions) -> Result<
+    (),
+    Error,
+> {
+    if fits.len() > MOST_FITS {
+        return Err(Error::Limit);
+    }
+    x_axis(&mut f, &x);
+    f.y_label("Count");
+    if x.used == 0 {
+        blank(&mut f, "No values");
+        return Ok(());
+    }
+    let whole = any_count(&fits);
+    let s = seen(&x, whole, o.axis)?;
+    if o.stated {
+        headline(&mut f, &x, s.e.beyond, 0.0);
+    }
+    if s.e.log {
+        f.x_scale(Scale::Log);
+    }
+    let edges = edges_of(&s.own, s.e, whole)?;
+    let h = histogram_within(&s.own, &edges)?;
+    let heights = as_numbers(&h.counts)?;
+    let t = f.theme;
+    let shown = unfolded(&edges, s.e.log)?;
+    f.histogram(&shown, &heights);
+    f.color(t.quiet);
+    f.fade(0.35);
+    let top = highest(&heights);
+    let mut most = top;
+    for i in 0..fits.len() {
+        if has_estimates(&fits[i]) && edges.len() > 1 {
+            named(&mut f, &fits[i])?;
+            if whole {
+                let ys = expected_counts(&fits[i], &edges, x.used)?;
+                let at = middles(&edges)?;
+                f.line(&at, &ys);
+                f.width(0.5 * t.line);
+                f.scatter(&at, &ys);
+                most = max(most, highest(&ys));
+            } else {
+                let factor = x.used as% f64 * (edges[1] - edges[0]);
+                let c = density_curve(&fits[i], s.e, factor)?;
+                f.line(&c.x, &c.y);
+                most = max(most, highest(&c.y));
+            }
+        }
+    }
+    // A density can be far above the bars, and infinite at an end of its range.
+    let end = min(most, 1.6 * top);
+    f.y_range(0.0, 1.06 * end);
+    let cut = if end < most { Remark::Cut } else { Remark::Nothing };
+    describe(&mut f, &x, "Histogram and fitted distributions", &fits, cut);
+    Ok(())
+}
+
+pub fn functions_on(f: &mut Figure, x: &Numbers, fits: &[Fit], o: FitChartOptions) -> Result<
+    (),
+    Error,
+> {
+    if fits.len() > MOST_FITS {
+        return Err(Error::Limit);
+    }
+    let whole = any_count(&fits);
+    let mut own = ecdf_options();
+    own.theme = o.theme;
+    own.axis = if whole { Spread::Linear } else { o.axis };
+    own.level = 0.0;
+    own.stated = false;
+    ecdf_on(&mut f, &x, own)?;
+    if x.used == 0 {
+        return Ok(());
+    }
+    let t = f.theme;
+    f.color(t.ink);
+    let s = seen(&x, whole, o.axis)?;
+    if o.stated {
+        headline(&mut f, &x, s.e.beyond, 0.0);
+    }
+    for i in 0..fits.len() {
+        if has_estimates(&fits[i]) {
+            named(&mut f, &fits[i])?;
+            let c = probability_curve(&fits[i], s.e)?;
+            f.line(&c.x, &c.y);
+        }
+    }
+    if s.e.beyond > 0 {
+        let places: [f64; 2] = [s.e.low, s.e.high];
+        let ends = unfolded(&places, s.e.log)?;
+        f.x_range(at(&ends, 0), last_of(&ends));
+    }
+    describe(&mut f, &x, " Fitted distribution functions", &fits, Remark::Nothing);
+    Ok(())
+}
+
+/// The points that a reader can tell apart. `log` says that the distances are those of logarithms.
+fn thinned(p: &Points, log: bool) -> Result<Points, Error>
+    uses alloc
+{
+    let across = folded(&p.expected, log)?;
+    let up = folded(&p.seen, log)?;
+    let n = p.seen.len();
+    let mut out = Points { expected: vec_new(), seen: vec_new(), low: vec_new(), high: vec_new() };
+    if n == 0 {
+        return Ok(out);
+    }
+    let dx = (last_of(&across) - at(&across, 0)) / 500.0;
+    let dy = (last_of(&up) - at(&up, 0)) / 500.0;
+    let mut last: usize = 0;
+    for i in 0..n {
+        let right = at(&across, i) - at(&across, last) >= dx;
+        let above = at(&up, i) - at(&up, last) >= dy;
+        if i == 0 || i +% 1 == n || right || above {
+            push(&mut out.expected, at(&p.expected, i))?;
+            push(&mut out.seen, at(&p.seen, i))?;
+            push(&mut out.low, at(&p.low, i))?;
+            push(&mut out.high, at(&p.high, i))?;
+            last = i;
+        }
+    }
+    Ok(out)
+}
+
+fn is_level(level: f64) -> bool {
+    level > 0.0 && level < 1.0
+}
+
+/// The band, the line and the points, between `low` and `high` on both axes.
+fn compared(f: &mut Figure, p: &Points, low: f64, high: f64, banded: bool)
+    uses alloc
+{
+    let t = f.theme;
+    if banded {
+        f.band(&p.expected, &p.low, &p.high);
+        f.color(t.quiet);
+        f.fade(0.3);
+    }
+    let ends: [f64; 2] = [low, high];
+    f.line(&ends, &ends);
+    f.color(t.ink);
+    f.width(0.75 * t.line);
+    f.scatter(&p.expected, &p.seen);
+    f.color(hue(&t, 0));
+    f.marker(Marker::Circle);
+    if p.seen.len() > 40 {
+        f.size(0.75 * t.marker);
+        f.fade(0.85);
+    }
+    f.x_range(low, high);
+    f.y_range(low, high);
+}
+
+fn quantity(f: &mut Figure, g: &Fit, what: &[u8])
+    uses alloc
+{
+    let mut b = Buffer::new();
+    b.text(&what);
+    b.text(" (");
+    family_name(&mut b, g.family);
+    b.text(")");
+    x_label_from(&mut f, b);
+}
+
+fn is_ready(f: &mut Figure, x: &Numbers, g: &Fit) -> bool
+    uses alloc
+{
+    if x.used == 0 {
+        blank(&mut f, "No values");
+        return false;
+    }
+    if !has_estimates(&g) {
+        blank(&mut f, "No estimates");
+        return false;
+    }
+    true
+}
+
+pub fn quantiles_on(f: &mut Figure, x: &Numbers, g: &Fit, o: FitChartOptions) -> Result<(), Error> {
+    quantity(&mut f, &g, "Fitted quantile");
+    y_named(&mut f, &x.name);
+    let banded = is_level(o.level);
+    if o.stated {
+        headline(&mut f, &x, 0, if banded { o.level } else { 0.0 });
+    }
+    let ready = is_ready(&mut f, &x, &g);
+    if !ready {
+        return Ok(());
+    }
+    let xs = present(&x)?;
+    let p = quantile_points(&g, &xs, if banded { o.level } else { 0.5 })?;
+    let mut low = min(at(&p.seen, 0), at(&p.expected, 0));
+    let mut high = max(last_of(&p.seen), last_of(&p.expected));
+    let log = !is_count(g.family) && low > 0.0 && is_log(&xs, o.axis)?;
+    let q = thinned(&p, log)?;
+    if log {
+        f.x_scale(Scale::Log);
+        f.y_scale(Scale::Log);
+        low = 0.9 * low;
+        high = high / 0.9;
+    } else {
+        let room = max(0.03 * (high - low), 1e-9 * f64_abs(high));
+        low = low - room;
+        high = high + room;
+    }
+    compared(&mut f, &q, low, high, banded);
+    describe_one(&mut f, &x, "Quantiles", &g, banded);
+    Ok(())
+}
+
+pub fn probabilities_on(f: &mut Figure, x: &Numbers, g: &Fit, o: FitChartOptions) -> Result<
+    (),
+    Error,
+> {
+    f.x_label("Empirical probability");
+    let mut b = Buffer::new();
+    b.text("Fitted probability (");
+    family_name(&mut b, g.family);
+    b.text(")");
+    ml_charts_page::y_label_from(&mut f, b);
+    let banded = is_level(o.level);
+    if o.stated {
+        headline(&mut f, &x, 0, if banded { o.level } else { 0.0 });
+    }
+    let ready = is_ready(&mut f, &x, &g);
+    if !ready {
+        return Ok(());
+    }
+    let xs = present(&x)?;
+    let p = probability_points(&g, &xs, if banded { o.level } else { 0.5 })?;
+    let q = thinned(&p, false)?;
+    compared(&mut f, &q, 0.0, 1.0, banded);
+    describe_one(&mut f, &x, "Probabilities", &g, banded);
+    Ok(())
+}

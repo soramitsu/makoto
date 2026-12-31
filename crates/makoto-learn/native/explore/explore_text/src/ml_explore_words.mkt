@@ -1,0 +1,333 @@
+use ml_float_format::{fixed, general, plain};
+use ml_markup::{escape, scientific};
+use ml_plot_date::day_of;
+use ml_real::{is_finite, round_even};
+
+pub fn count(b: &mut Buffer, n: usize) {
+    if n < 1000 {
+        b.uint(n as u64);
+        return;
+    }
+    thousands(&mut b, (n / 1000) as u64);
+    b.byte(44);
+    b.padded((n % 1000) as u64, 3);
+}
+
+/// Append `n` in groups of three digits.
+fn thousands(b: &mut Buffer, n: u64)
+    uses alloc
+    ensures b.data.len() >= old(b).data.len()
+    decreases n
+{
+    if n < 1000 {
+        b.uint(n);
+        return;
+    }
+    thousands(&mut b, n / 1000);
+    b.byte(44);
+    b.padded(n % 1000, 3);
+}
+
+pub fn counted(b: &mut Buffer, n: usize, noun: &[u8]) {
+    count(&mut b, n);
+    b.byte(32);
+    b.text(&noun);
+    if n != 1 {
+        b.byte(115);
+    }
+}
+
+pub fn number(b: &mut Buffer, x: f64) {
+    if !is_finite(x) {
+        b.text("n/a");
+        return;
+    }
+    let a = f64_abs(x);
+    let style = plain();
+    if a < 9999.5 && (a >= 0.0001 || a == 0.0) {
+        general(&mut b, f64_to_bits(x), 4, &style);
+        return;
+    }
+    if a < 0.0001 || a >= 1e15 {
+        scientific(&mut b, x, 4);
+        return;
+    }
+    if x < 0.0 {
+        b.byte(45);
+    }
+    count(&mut b, round_even(a) as% usize);
+}
+
+pub fn decimals(b: &mut Buffer, x: f64, places: usize) {
+    if !is_finite(x) {
+        b.text("n/a");
+        return;
+    }
+    let mut style = plain();
+    style.trim = false;
+    fixed(&mut b, f64_to_bits(x), places, &style);
+}
+
+pub fn percent(b: &mut Buffer, part: usize, whole: usize) {
+    if part == 0 || whole == 0 {
+        b.text("0%");
+        return;
+    }
+    if part >= whole {
+        b.text("100%");
+        return;
+    }
+    let p = 100.0 * (part as% f64 / whole as% f64);
+    if p < 0.05 {
+        b.text("<0.1%");
+        return;
+    }
+    if p >= 99.95 {
+        b.text(">99.9%");
+        return;
+    }
+    tenth(&mut b, p);
+    b.byte(37);
+}
+
+/// Append a number with one decimal.
+fn tenth(b: &mut Buffer, x: f64)
+    uses alloc
+    ensures b.data.len() >= old(b).data.len()
+{
+    let mut style = plain();
+    style.trim = false;
+    fixed(&mut b, f64_to_bits(x), 1, &style);
+}
+
+pub fn chance(b: &mut Buffer, p: f64) {
+    if !(p >= 0.0) {
+        b.text("= n/a");
+        return;
+    }
+    if p >= 1e-300 {
+        b.text("= ");
+    }
+    probability(&mut b, p);
+}
+
+pub fn probability(b: &mut Buffer, p: f64) {
+    if !(p >= 0.0) {
+        b.text("n/a");
+        return;
+    }
+    if p < 1e-300 {
+        b.text("< 10^{-300}");
+        return;
+    }
+    if p < 0.001 {
+        scientific(&mut b, p, 2);
+        return;
+    }
+    let style = plain();
+    general(&mut b, f64_to_bits(p), 2, &style);
+}
+
+pub fn day(b: &mut Buffer, x: f64) {
+    if !is_finite(x) || f64_abs(x) > 3e8 {
+        b.text("n/a");
+        return;
+    }
+    let minutes = round_even(x * 1440.0) as% i64;
+    // The day begins at or before the minute.
+    let past = (minutes % 1440 +% 1440) % 1440;
+    let d = day_of((minutes -% past) / 1440);
+    if d.year < 0 {
+        b.byte(45);
+    }
+    b.padded(if d.year < 0 { 0 -% d.year } else { d.year } as% u64, 4);
+    b.text("\\-");
+    b.padded(d.month as% u64, 2);
+    b.text("\\-");
+    b.padded(d.day as% u64, 2);
+    if past != 0 {
+        b.byte(32);
+        b.padded((past / 60) as% u64, 2);
+        b.byte(58);
+        b.padded((past % 60) as% u64, 2);
+    }
+}
+
+/// How many bytes a character has whose first byte is `a`, or 0 where none begins so.
+fn width(a: u8) -> usize
+    ensures result <= 4
+{
+    if a < 128 {
+        return 1;
+    }
+    if a >= 194 && a < 224 {
+        return 2;
+    }
+    if a >= 224 && a < 240 {
+        return 3;
+    }
+    if a >= 240 && a < 245 { 4 } else { 0 }
+}
+
+/// Whether `b` may follow `a` at the start of a character of three or four bytes. This leaves out
+/// long forms of shorter characters, surrogates and numbers beyond U+10FFFF.
+fn follows(a: u8, b: u8) -> bool {
+    if a == 224 {
+        return b >= 160;
+    }
+    if a == 237 {
+        return b < 160;
+    }
+    if a == 240 {
+        return b >= 144;
+    }
+    if a == 244 {
+        return b < 144;
+    }
+    true
+}
+
+pub fn character(s: &[u8], i: usize) -> usize {
+    if i >= s.len() {
+        return 0;
+    }
+    let n = width(s[i]);
+    if n > s.len() - i {
+        return 0;
+    }
+    for k in 0..n {
+        if k > 0 && s[i + k] / 64 != 2 {
+            return 0;
+        }
+        if k == 1 && !follows(s[i], s[i + k]) {
+            return 0;
+        }
+    }
+    n
+}
+
+/// How many characters a text has, where a byte that is none counts as one.
+fn characters(s: &[u8]) -> usize {
+    let mut n: usize = 0;
+    let mut i: usize = 0;
+    while i < s.len()
+        decreases s.len() - i
+    {
+        let k = character(&s, i);
+        i = i + (if k == 0 { 1 } else { k });
+        n = n +% 1;
+    }
+    n
+}
+
+/// Append one character of `k` bytes at `i`, made fit to be shown.
+fn put(b: &mut Buffer, s: &[u8], i: usize, k: usize)
+    uses alloc
+    requires k == 0 || i + k <= s.len()
+    requires i < s.len()
+{
+    if k == 0 {
+        b.byte(63);
+        return;
+    }
+    if s[i] < 32 || s[i] == 127 {
+        b.byte(32);
+        return;
+    }
+    b.text(&s[i..i + k]);
+}
+
+/// Append at most `longest` characters of `s`: all, or the beginning, `…` and the end.
+fn shortened(b: &mut Buffer, s: &[u8], longest: usize)
+    uses alloc
+{
+    let n = characters(&s);
+    let all = n <= longest || longest < 5;
+    let head = longest / 2 +% longest / 10;
+    // `head`, the sign and `tail` are `longest` characters together.
+    let tail = longest -% 1 -% head;
+    let mut at: usize = 0;
+    let mut i: usize = 0;
+    while i < s.len()
+        decreases s.len() - i
+    {
+        let k = character(&s, i);
+        if all || at < head || at >= n -% tail {
+            put(&mut b, &s, i, k);
+        } else {
+            if at == head {
+                b.text("…");
+            }
+        }
+        i = i + (if k == 0 { 1 } else { k });
+        at = at +% 1;
+    }
+}
+
+pub fn shown(name: &[u8], longest: usize) -> Result<Vec<u8>, Error> {
+    let made = marked(&name, longest)?;
+    if made.len() > 0 { Ok(made) } else { Err(Error::Memory) }
+}
+
+fn marked(name: &[u8], longest: usize) -> Result<Vec<u8>, Error>
+    uses alloc
+{
+    let mut short = Buffer::new();
+    if name.len() == 0 {
+        short.text("(empty)");
+    }
+    shortened(&mut short, &name, longest);
+    let text = short.finish()?;
+    let mut out = Buffer::new();
+    escape(&mut out, &text);
+    out.finish()
+}
+
+/// Append a text that may be missing for want of memory.
+fn append(b: &mut Buffer, made: Result<Vec<u8>, Error>)
+    uses alloc
+    ensures b.data.len() >= old(b).data.len()
+{
+    match made {
+        Ok(v) => b.text(&v),
+        Err(_) => {
+            b.full = true;
+        }
+    }
+}
+
+pub fn bold(b: &mut Buffer, name: &[u8]) {
+    b.text("\\bf{");
+    append(&mut b, shown(&name, LONGEST));
+    b.byte(125);
+}
+
+pub fn cited(b: &mut Buffer, value: &[u8]) {
+    b.text("“");
+    append(&mut b, shown(&value, LONGEST));
+    b.text("”");
+}
+
+pub fn slug(b: &mut Buffer, name: &[u8]) {
+    let mut n: usize = 0;
+    let mut gap = false;
+    for i in 0..name.len()
+        invariant b.data.len() >= old(b).data.len()
+    {
+        let c = name[i];
+        let letter = c >= 97 && c <= 122 || c >= 48 && c <= 57;
+        let large = c >= 65 && c <= 90;
+        if !letter && !large {
+            gap = true;
+        }
+        if (letter || large) && n < 32 {
+            if gap && n > 0 {
+                b.byte(45);
+                n = n + 1;
+            }
+            gap = false;
+            b.byte(if large { c +% 32 } else { c });
+            n = n + 1;
+        }
+    }
+}

@@ -1,0 +1,66 @@
+use learn_failure::Failure;
+
+// Signed clipped readouts shared by graph and tree hidden states.
+
+/// The greatest number of hidden bytes of a vertex or a node.
+pub const MAX_WIDTH: usize = 4;
+
+/// The greatest number of output channels.
+pub const MAX_OUTPUTS: usize = 8;
+
+/// The hidden state of a vertex or a node. Channels past the width of a network are zero.
+pub type Vector = [i32; 4];
+
+/// The sum of the products. It does not wrap for hidden bytes and weights between -2 and 2.
+pub fn dot(w: Vector, x: Vector) -> i32
+    ensures result == w[0] *% x[0] +% w[1] *% x[1] +% w[2] *% x[2] +% w[3] *% x[3];
+
+example dot([1, -1, 2, 0], [5, 3, 2, 9]) == 6;
+example dot([1, -1, 2, 0], [5, 3, 2, 9]) != 5;
+
+/// The sum of the magnitudes of the weights and the bias.
+pub fn cost(weights: Vector, bias: i32) -> u32
+    ensures weights[0] == 0 && weights[1] == 0 && weights[2] == 0 && weights[3] == 0 && bias == 0
+        ==> result == 0;
+
+example cost([1, -1, 2, 0], -3) == 7;
+example cost([0, 0, 0, 0], 0) != 1;
+
+/// All 5^width signed combinations of weights between -2 and 2, with cheap sparse readouts
+/// first. `Error::Domain` for a width above `MAX_WIDTH`.
+pub fn readouts(width: usize) -> Result<Vec<Vector>, Failure>
+    uses alloc
+    ensures width > 4 ==> is_err(result);
+
+example readouts(0) == Ok([[0, 0, 0, 0]]);
+example readouts(5) != Ok([[0, 0, 0, 0]]);
+
+/// A readout with the sum of its squared errors and its greatest error.
+#[derive(Copy)]
+pub struct Head {
+    pub weights: Vector,
+    pub bias: i32,
+    pub squared: u64,
+    pub max: u8,
+}
+
+/// Fit one head to corresponding pairs of a state and a target. Candidates must be sorted by
+/// the sum of their magnitudes. Without candidates the squared error is the greatest `u64`.
+///
+/// The least squared error decides, then the greatest error, then the cost. Among equals the
+/// first candidate wins.
+pub fn fit_head(states: &[Vector], labels: &[u8], candidates: &[Vector]) -> Head
+    ensures candidates.len() == 0 ==> result.squared == u64::MAX;
+
+example fit_head([[7, 0, 0, 0], [9, 0, 0, 0]], [8, 10], [[0, 0, 0, 0], [1, 0, 0, 0]]) == Head {
+    weights: [1, 0, 0, 0],
+    bias: 1,
+    squared: 0,
+    max: 0,
+};
+example fit_head([[7, 0, 0, 0]], [8], []) != Head {
+    weights: [1, 0, 0, 0],
+    bias: 1,
+    squared: 0,
+    max: 0,
+};

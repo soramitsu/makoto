@@ -1,0 +1,361 @@
+use ml_text::equal;
+use ml_texts::checked;
+use ml_vec::{copied, filled, push};
+
+pub fn empty() -> Table {
+    Table { rows: 0, columns: vec_new() }
+}
+
+pub fn add(t: &mut Table, c: Column) -> Result<(), Error> {
+    let rows: usize = if t.columns.len() == 0 { c.valid.len() } else { t.rows };
+    if c.valid.len() != rows {
+        return Err(Error::Shape);
+    }
+    ghost let before = t.columns@;
+    ghost let item = c;
+    push(&mut t.columns, c)?;
+    t.rows = rows;
+    proof {
+        sound_pushed(t.columns@, before, item, rows as int);
+    }
+    Ok(())
+}
+
+/// Put the parts of a column together.
+fn assembled(name: Vec<u8>, values: Values, valid: Vec<bool>) -> Column
+    requires fitting(values, valid@)
+    ensures proper(result)
+    ensures result.valid.len() == valid.len()
+{
+    Column { name: name, values: values, valid: valid }
+}
+
+// Each kind has three small steps, because the checker follows one case of `fitting` at a time.
+
+fn real_values(x: Vec<f64>, valid: &[bool]) -> Values
+    requires x.len() == valid.len()
+    ensures match result {
+        Values::Real(y) => y.len() == valid.len(),
+        _ => false,
+    }
+{
+    Values::Real(x)
+}
+
+pub fn real_column(name: Vec<u8>, x: Vec<f64>, valid: Vec<bool>) -> Column {
+    let v = real_values(x, &valid);
+    proof {
+        fitting_real(v, valid@);
+    }
+    assembled(name, v, valid)
+}
+
+fn integer_values(x: Vec<i64>, valid: &[bool]) -> Values
+    requires x.len() == valid.len()
+    ensures match result {
+        Values::Integer(y) => y.len() == valid.len(),
+        _ => false,
+    }
+{
+    Values::Integer(x)
+}
+
+pub fn integer_column(name: Vec<u8>, x: Vec<i64>, valid: Vec<bool>) -> Column {
+    let v = integer_values(x, &valid);
+    proof {
+        fitting_integer(v, valid@);
+    }
+    assembled(name, v, valid)
+}
+
+fn boolean_values(x: Vec<bool>, valid: &[bool]) -> Values
+    requires x.len() == valid.len()
+    ensures match result {
+        Values::Boolean(y) => y.len() == valid.len(),
+        _ => false,
+    }
+{
+    Values::Boolean(x)
+}
+
+pub fn boolean_column(name: Vec<u8>, x: Vec<bool>, valid: Vec<bool>) -> Column {
+    let v = boolean_values(x, &valid);
+    proof {
+        fitting_boolean(v, valid@);
+    }
+    assembled(name, v, valid)
+}
+
+fn text_values(x: Texts, valid: &[bool]) -> Values
+    requires x.spans.len() == valid.len() && readable(x)
+    ensures match result {
+        Values::Text(y) => y.spans.len() == valid.len() && readable(y),
+        _ => false,
+    }
+{
+    Values::Text(x)
+}
+
+pub fn text_column(name: Vec<u8>, x: Texts, valid: Vec<bool>) -> Column {
+    let v = text_values(x, &valid);
+    proof {
+        fitting_text(v, valid@);
+    }
+    assembled(name, v, valid)
+}
+
+fn category_values(k: Category, valid: &[bool]) -> Values
+    requires consistent(k, valid@)
+    ensures match result {
+        Values::Category(j) => consistent(j, valid@),
+        _ => false,
+    }
+{
+    Values::Category(k)
+}
+
+fn category_column(name: Vec<u8>, k: Category, valid: Vec<bool>) -> Column
+    requires consistent(k, valid@)
+    ensures proper(result)
+    ensures result.valid.len() == k.codes.len()
+{
+    let v = category_values(k, &valid);
+    proof {
+        fitting_category(v, valid@);
+    }
+    assembled(name, v, valid)
+}
+
+/// Mark the numbers that are not NaN.
+fn mark(values: &[f64], valid: &mut [bool])
+    requires valid.len() == values.len()
+{
+    for i in 0..values.len() {
+        valid[i] = values[i] == values[i];
+    }
+}
+
+pub fn reals(name: &[u8], values: Vec<f64>) -> Result<Column, Error> {
+    let title = copied(&name)?;
+    let mut valid = filled(values.len(), true)?;
+    mark(&values, &mut valid);
+    Ok(real_column(title, values, valid))
+}
+
+pub fn integers(name: &[u8], values: Vec<i64>) -> Result<Column, Error> {
+    let title = copied(&name)?;
+    let valid = filled(values.len(), true)?;
+    Ok(integer_column(title, values, valid))
+}
+
+pub fn booleans(name: &[u8], values: Vec<bool>) -> Result<Column, Error> {
+    let title = copied(&name)?;
+    let valid = filled(values.len(), true)?;
+    Ok(boolean_column(title, values, valid))
+}
+
+pub fn texts(name: &[u8], values: Texts) -> Result<Column, Error> {
+    let title = copied(&name)?;
+    let valid = filled(values.spans.len(), true)?;
+    Ok(text_column(title, values, valid))
+}
+
+/// Clear `valid[i]` where `codes[i]` has no label.
+fn known(codes: &[u32], labels: usize, valid: &mut [bool])
+    ensures valid.len() == old(valid).len()
+{
+    for i in 0..valid.len()
+        invariant valid.len() == old(valid).len()
+    {
+        valid[i] = i < codes.len() && (codes[i] as usize) < labels;
+    }
+}
+
+pub fn categories(name: &[u8], codes: Vec<u32>, labels: Texts) -> Result<Column, Error> {
+    let title = copied(&name)?;
+    let mut valid = filled(codes.len(), true)?;
+    known(&codes, labels.spans.len(), &mut valid);
+    category(title, Category { codes: codes, labels: labels }, valid)
+}
+
+pub fn category(name: Vec<u8>, k: Category, valid: Vec<bool>) -> Result<Column, Error> {
+    if !ml_category::checked(&k, &valid) {
+        return Err(Error::Shape);
+    }
+    Ok(category_column(name, k, valid))
+}
+
+/// Clear `valid[i]` where `keep[i]` is false.
+fn restrict(valid: &mut [bool], keep: &[bool])
+    requires valid.len() == keep.len()
+    ensures valid.len() == old(valid).len()
+{
+    for i in 0..keep.len()
+        invariant valid.len() == old(valid).len()
+    {
+        valid[i] = valid[i] && keep[i];
+    }
+}
+
+pub fn masked(c: Column, keep: &[bool]) -> Result<Column, Error> {
+    if c.valid.len() != keep.len() {
+        return Err(Error::Shape);
+    }
+    let mut d = c;
+    restrict(&mut d.valid, &keep);
+    fitted(d, keep.len())
+}
+
+pub fn fitted(c: Column, rows: usize) -> Result<Column, Error> {
+    if c.valid.len() != rows || !holds(&c.values, &c.valid) {
+        return Err(Error::Shape);
+    }
+    Ok(c)
+}
+
+/// Test a table whose columns were changed one at a time. The callers keep every length, so the
+/// test cannot fail, and it spares them a proof about the columns that they left alone.
+fn settled(t: &mut Table) -> bool
+    ensures sound(t)
+{
+    if verified(&t) {
+        return true;
+    }
+    t = empty();
+    false
+}
+
+pub fn rename(t: &mut Table, i: usize, name: &[u8]) -> Result<(), Error> {
+    if i >= t.columns.len() {
+        return Err(Error::Domain);
+    }
+    let title = copied(&name)?;
+    t.columns[i].name = title;
+    let fine = settled(&mut t);
+    if fine { Ok(()) } else { Err(Error::Shape) }
+}
+
+pub fn replace(t: &mut Table, i: usize, c: Column) -> Result<(), Error> {
+    if i >= t.columns.len() {
+        return Err(Error::Domain);
+    }
+    if c.valid.len() != t.rows {
+        return Err(Error::Shape);
+    }
+    t.columns[i] = c;
+    let fine = settled(&mut t);
+    if fine { Ok(()) } else { Err(Error::Shape) }
+}
+
+pub fn kind(c: &Column) -> Kind {
+    match c.values {
+        Values::Real(_) => Kind::Real,
+        Values::Integer(_) => Kind::Integer,
+        Values::Boolean(_) => Kind::Boolean,
+        Values::Category(_) => Kind::Category,
+        Values::Text(_) => Kind::Text,
+    }
+}
+
+pub fn missing(c: &Column) -> usize {
+    let mut n: usize = 0;
+    for i in 0..c.valid.len()
+        invariant n <= i
+    {
+        if !c.valid[i] {
+            n = n + 1;
+        }
+    }
+    n
+}
+
+pub fn find(t: &Table, name: &[u8]) -> Option<usize> {
+    for i in 0..t.columns.len() {
+        if equal(&t.columns[i].name, &name) {
+            return Some(i);
+        }
+    }
+    None
+}
+
+pub fn index(t: &Table, name: &[u8]) -> Result<usize, Error> {
+    match find(&t, &name) {
+        Some(i) => Ok(i),
+        None => Err(Error::Domain),
+    }
+}
+
+pub fn holds(v: &Values, valid: &[bool]) -> bool {
+    match v {
+        Values::Real(x) => x.len() == valid.len(),
+        Values::Integer(x) => x.len() == valid.len(),
+        Values::Boolean(x) => x.len() == valid.len(),
+        Values::Category(k) => ml_category::checked(&k, &valid),
+        Values::Text(x) => {
+            if x.spans.len() != valid.len() {
+                return false;
+            }
+            checked(&x)
+        }
+    }
+}
+
+pub fn verified(t: &Table) -> bool {
+    for i in 0..t.columns.len()
+        invariant forall |k in 0..i| belongs(t.columns[k], t.rows as int)
+    {
+        if t.columns[i].valid.len() != t.rows {
+            return false;
+        }
+        if !holds(&t.columns[i].values, &t.columns[i].valid) {
+            return false;
+        }
+        assert belongs(t.columns[i], t.rows as int);
+    }
+    true
+}
+
+pub fn cell(t: &Table, column: usize, row: usize) -> Cell {
+    if column >= t.columns.len() || row >= t.rows || row >= t.columns[column].valid.len() {
+        return Cell::Missing;
+    }
+    if !t.columns[column].valid[row] {
+        return Cell::Missing;
+    }
+    match t.columns[column].values {
+        Values::Real(x) => if row < x.len() { Cell::Real(x[row]) } else { Cell::Missing },
+        Values::Integer(x) => if row < x.len() { Cell::Integer(x[row]) } else { Cell::Missing },
+        Values::Boolean(x) => if row < x.len() { Cell::Boolean(x[row]) } else { Cell::Missing },
+        Values::Category(k) => {
+            if row < k.codes.len() { Cell::Label(k.codes[row] as usize) } else { Cell::Missing }
+        }
+        Values::Text(_) => Cell::Text(row),
+    }
+}
+
+pub fn add_reals(t: &mut Table, name: &[u8], values: Vec<f64>) -> Result<(), Error> {
+    let c = reals(&name, values)?;
+    add(&mut t, c)
+}
+
+pub fn add_integers(t: &mut Table, name: &[u8], values: Vec<i64>) -> Result<(), Error> {
+    let c = integers(&name, values)?;
+    add(&mut t, c)
+}
+
+pub fn add_booleans(t: &mut Table, name: &[u8], values: Vec<bool>) -> Result<(), Error> {
+    let c = booleans(&name, values)?;
+    add(&mut t, c)
+}
+
+pub fn add_texts(t: &mut Table, name: &[u8], values: Texts) -> Result<(), Error> {
+    let c = texts(&name, values)?;
+    add(&mut t, c)
+}
+
+pub fn sealed(t: Table) -> Result<Table, Error> {
+    if !verified(&t) {
+        return Err(Error::Shape);
+    }
+    Ok(t)
+}

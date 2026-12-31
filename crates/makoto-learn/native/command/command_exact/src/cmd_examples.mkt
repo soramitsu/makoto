@@ -1,0 +1,1001 @@
+use cmd_cell::{Cell, MAX_ROWS, cell, relay, sound};
+use cmd_json::parse;
+use cmd_kind::{named, range, wide};
+use cmd_order::{same, sorted};
+use cmd_raw::{members, part, split, starts, string};
+use cmd_set::{insert, none, position};
+use cmd_table::wrong;
+use learn_failure::Failure;
+use ml_text::equal;
+use ml_vec::{extend, push};
+
+/// Keep `x` in `v`, or mark `why` as full.
+fn keep<T>(v: &mut Vec<T>, x: T, why: &mut Buffer) -> bool
+    uses alloc
+    ensures why.data.len() == old(why).data.len()
+    ensures result ==> v.len() == old(v).len() + 1
+    ensures !result ==> v.len() == old(v).len()
+{
+    let kept = push(&mut v, x);
+    match kept {
+        Ok(_) => true,
+        Err(_) => {
+            why.full = true;
+            false
+        }
+    }
+}
+
+/// The ranges that a failure stands for, which can only be a refused reservation.
+fn spans(r: Result<Vec<Span>, Failure>, why: &mut Buffer) -> Option<Vec<Span>>
+    ensures why.data.len() == old(why).data.len()
+{
+    match r {
+        Ok(v) => Some(v),
+        Err(_) => {
+            why.full = true;
+            None
+        }
+    }
+}
+
+/// The entries of an object without repeated keys.
+struct Fields {
+    /// The keys without quotes and escapes, one after another.
+    text: Vec<u8>,
+    keys: Vec<Span>,
+    values: Vec<Span>,
+    /// The entries in the order of their keys.
+    order: Vec<usize>,
+}
+
+fn key_is(f: &Fields, i: usize, name: &[u8]) -> bool {
+    if i >= f.keys.len() {
+        return false;
+    }
+    let x = f.keys[i];
+    x.start <= x.end && x.end <= f.text.len() && equal(&f.text[x.start..x.end], &name)
+}
+
+fn put_name(f: &Fields, i: usize, why: &mut Buffer)
+    uses alloc
+    ensures why.data.len() >= old(why).data.len()
+{
+    if i < f.keys.len() {
+        let x = f.keys[i];
+        if x.start <= x.end && x.end <= f.text.len() {
+            why.text(&f.text[x.start..x.end]);
+        }
+    }
+}
+
+/// Read one entry at `at` into the fields.
+fn entry(s: &[u8], at: Span, f: &mut Fields, why: &mut Buffer) -> bool
+    uses alloc
+    ensures why.data.len() >= old(why).data.len()
+{
+    let found = spans(split(&s, at, 58), &mut why);
+    let sides = match found {
+        Some(v) => v,
+        None => {
+            return false;
+        }
+    };
+    if sides.len() != 2 {
+        why.text("expected an object");
+        return false;
+    }
+    let text = string(&s, sides[0].start, sides[0], &mut why);
+    let text = match text {
+        Some(t) => t,
+        None => {
+            return false;
+        }
+    };
+    let start = f.text.len();
+    let added = extend(&mut f.text, &text);
+    match added {
+        Ok(_) => {}
+        Err(_) => {
+            why.full = true;
+            return false;
+        }
+    }
+    let key = Span { start: start, end: f.text.len() };
+    let named = keep(&mut f.keys, key, &mut why);
+    let valued = keep(&mut f.values, sides[1], &mut why);
+    named && valued
+}
+
+/// The first entry whose key another one had before, or the number of entries. This also puts
+/// the entries in the order of their keys.
+fn repeated(f: &mut Fields, why: &mut Buffer) -> Option<usize>
+    uses alloc
+    ensures why.data.len() == old(why).data.len()
+{
+    let found = sorted(&f.text, &f.keys);
+    let order = match found {
+        Ok(v) => v,
+        Err(_) => {
+            why.full = true;
+            return None;
+        }
+    };
+    let n = f.keys.len();
+    let mut first = n;
+    for i in 1..(if order.len() > 0 { order.len() } else { 1 })
+        invariant n == f.keys.len()
+        invariant i > 1 ==> i <= order.len()
+    {
+        if i < order.len() {
+            let a = order[i - 1];
+            let b = order[i];
+            if a < n && b < n && b < first && same(&f.text, f.keys[a], f.keys[b]) {
+                first = b;
+            }
+        }
+    }
+    f.order = order;
+    Some(first)
+}
+
+fn fields(s: &[u8], at: Span, why: &mut Buffer) -> Option<Fields>
+    uses alloc
+    ensures why.data.len() >= old(why).data.len()
+{
+    let mut f = Fields { text: vec_new(), keys: vec_new(), values: vec_new(), order: vec_new() };
+    let found = spans(members(&s, at), &mut why);
+    let entries = match found {
+        Some(v) => v,
+        None => {
+            return None;
+        }
+    };
+    // Rust stops at the first entry that is wrong, for either reason.
+    let mut inner = Buffer::new();
+    let mut fine = true;
+    for i in 0..entries.len() {
+        if fine {
+            fine = entry(&s, entries[i], &mut f, &mut inner);
+        }
+    }
+    let found = repeated(&mut f, &mut why);
+    let first = match found {
+        Some(k) => k,
+        None => {
+            return None;
+        }
+    };
+    if first < f.keys.len() {
+        why.text("repeated key `");
+        put_name(&f, first, &mut why);
+        why.byte(96);
+        return None;
+    }
+    if !fine {
+        relay(inner, &mut why);
+        return None;
+    }
+    Some(f)
+}
+
+/// The only entry with one of three names, whose value counts.
+#[derive(Copy)]
+struct Found {
+    count: usize,
+    value: Span,
+}
+
+fn find(f: &Fields, a: &[u8], b: &[u8], c: &[u8]) -> Found {
+    let mut found = Found { count: 0, value: Span { start: 0, end: 0 } };
+    for i in 0..f.values.len() {
+        if key_is(&f, i, &a) || key_is(&f, i, &b) || key_is(&f, i, &c) {
+            found = Found { count: found.count +% 1, value: f.values[i] };
+        }
+    }
+    found
+}
+
+/// The first key in byte order that is none of `known`.
+fn unknown(f: &Fields, known: &[u8]) -> Option<usize>
+    uses alloc
+{
+    for i in 0..f.order.len() {
+        let k = f.order[i];
+        if !listed(&f, k, &known) {
+            return Some(k);
+        }
+    }
+    None
+}
+
+/// Whether the key of entry `k` stands in `known`, which has a space before and after each name.
+fn listed(f: &Fields, k: usize, known: &[u8]) -> bool {
+    let mut start: usize = 0;
+    for i in 0..known.len()
+        invariant start <= i
+    {
+        if known[i] == 32 {
+            if start < i && key_is(&f, k, &known[start..i]) {
+                return true;
+            }
+            start = i + 1;
+        }
+    }
+    false
+}
+
+/// Append the cells of one side. A scalar stands for a list with one entry.
+fn side(s: &[u8], at: Span, out: &mut Vec<Span>, why: &mut Buffer) -> bool
+    uses alloc
+    ensures why.data.len() >= old(why).data.len()
+{
+    if !starts(&s, at, 91) {
+        return keep(&mut out, at, &mut why);
+    }
+    let found = spans(members(&s, at), &mut why);
+    match found {
+        Some(v) => {
+            let added = extend(&mut out, &v);
+            match added {
+                Ok(_) => true,
+                Err(_) => {
+                    why.full = true;
+                    false
+                }
+            }
+        }
+        None => false,
+    }
+}
+
+/// The two sides of an example in the form of an object.
+fn object(s: &[u8], at: Span, out: &mut Vec<Span>, why: &mut Buffer) -> Option<usize>
+    uses alloc
+    ensures why.data.len() >= old(why).data.len()
+{
+    let found = fields(&s, at, &mut why);
+    let f = match found {
+        Some(f) => f,
+        None => {
+            return None;
+        }
+    };
+    let x = find(&f, "inputs", "input", "x");
+    if x.count != 1 {
+        why.text("expected one `inputs` field");
+        return None;
+    }
+    let y = find(&f, "output", "y", "y");
+    if y.count != 1 {
+        why.text("expected one `output` field");
+        return None;
+    }
+    match unknown(&f, "inputs input x output y ") {
+        Some(k) => {
+            why.text("unknown field `");
+            put_name(&f, k, &mut why);
+            why.byte(96);
+            return None;
+        }
+        None => {}
+    }
+    let fine = side(&s, x.value, &mut out, &mut why);
+    if !fine {
+        return None;
+    }
+    let middle = out.len();
+    let fine = side(&s, y.value, &mut out, &mut why);
+    if fine { Some(middle) } else { None }
+}
+
+/// The two sides of an example in the form of a list, whose last entry is the output.
+fn list(s: &[u8], at: Span, out: &mut Vec<Span>, why: &mut Buffer) -> Option<usize>
+    uses alloc
+    ensures why.data.len() >= old(why).data.len()
+{
+    let found = spans(members(&s, at), &mut why);
+    let parts = match found {
+        Some(v) => v,
+        None => {
+            return None;
+        }
+    };
+    let n = parts.len();
+    if n == 0 {
+        why.text("expected an input/output pair");
+        return None;
+    }
+    if n == 2 {
+        let fine = side(&s, parts[0], &mut out, &mut why);
+        if !fine {
+            return None;
+        }
+    } else {
+        let added = extend(&mut out, &parts[0..n - 1]);
+        match added {
+            Ok(_) => {}
+            Err(_) => {
+                why.full = true;
+                return None;
+            }
+        }
+    }
+    let middle = out.len();
+    let fine = side(&s, parts[n - 1], &mut out, &mut why);
+    if fine { Some(middle) } else { None }
+}
+
+/// Read the example `i` at `at`.
+fn example_at(s: &[u8], at: Span, i: usize, t: &mut Table, why: &mut Buffer) -> bool
+    uses alloc
+    ensures why.data.len() >= old(why).data.len()
+{
+    let start = t.cells.len();
+    let mut inner = Buffer::new();
+    let mut middle: Option<usize> = None;
+    if starts(&s, at, 123) {
+        middle = object(&s, at, &mut t.cells, &mut inner);
+    } else if starts(&s, at, 91) {
+        middle = list(&s, at, &mut t.cells, &mut inner);
+    } else {
+        inner.text("expected an input/output pair");
+    }
+    match middle {
+        Some(m) => {
+            let pair = Pair { start: start, middle: m, end: t.cells.len() };
+            keep(&mut t.rows, pair, &mut why)
+        }
+        None => {
+            why.text("--examples: row ");
+            why.uint(i as u64);
+            why.text(": ");
+            relay(inner, &mut why);
+            false
+        }
+    }
+}
+
+/// Name a value that is not `expected`. Its position counts from `from`.
+fn unlike(s: &[u8], from: usize, at: Span, expected: &[u8], why: &mut Buffer)
+    uses alloc
+    ensures why.data.len() >= old(why).data.len()
+{
+    if from > at.start || at.start > at.end || at.end > s.len() {
+        return;
+    }
+    let read = parse(&s[at.start..at.end], usize::MAX);
+    match read {
+        Ok(v) => wrong(&s[from..at.end], &v, 0, at.start - from, &expected, &mut why),
+        // The value is sound, so it is too large, or memory ran out.
+        Err(_) => {
+            why.text("number out of range");
+        }
+    }
+}
+
+/// A name inside of the value at `from`.
+fn name_at(s: &[u8], from: usize, at: Span, why: &mut Buffer) -> Option<Vec<u8>>
+    uses alloc
+    ensures why.data.len() >= old(why).data.len()
+{
+    if !starts(&s, at, 34) {
+        unlike(&s, from, at, "a string", &mut why);
+        return None;
+    }
+    string(&s, from, at, &mut why)
+}
+
+/// The names in `input_types`.
+fn names(s: &[u8], at: Span, out: &mut Vec<Vec<u8>>, why: &mut Buffer) -> bool
+    uses alloc
+    ensures why.data.len() >= old(why).data.len()
+{
+    if !starts(&s, at, 91) {
+        unlike(&s, at.start, at, "a sequence", &mut why);
+        return false;
+    }
+    let found = spans(members(&s, at), &mut why);
+    let parts = match found {
+        Some(v) => v,
+        None => {
+            return false;
+        }
+    };
+    names_at(&s, at.start, &parts, &mut out, &mut why)
+}
+
+fn names_at(s: &[u8], from: usize, parts: &[Span], out: &mut Vec<Vec<u8>>, why: &mut Buffer) -> bool
+    uses alloc
+    ensures why.data.len() >= old(why).data.len()
+{
+    for i in 0..parts.len()
+        invariant why.data.len() >= old(why).data.len()
+    {
+        let one = name_at(&s, from, parts[i], &mut why);
+        let kept = match one {
+            Some(t) => keep(&mut out, t, &mut why),
+            None => false,
+        };
+        if !kept {
+            return false;
+        }
+    }
+    true
+}
+
+fn untyped(inner: Buffer, why: &mut Buffer)
+    uses alloc
+    ensures why.data.len() >= old(why).data.len()
+{
+    why.text("--examples: types must be names such as \"BigInt\": ");
+    relay(inner, &mut why);
+}
+
+/// Take the declarations of a table in the form of an object, and find its examples.
+fn heading(s: &[u8], at: Span, t: &mut Table, why: &mut Buffer) -> Option<Span>
+    uses alloc
+    ensures why.data.len() >= old(why).data.len()
+{
+    let mut inner = Buffer::new();
+    let found = fields(&s, at, &mut inner);
+    let f = match found {
+        Some(f) => f,
+        None => {
+            why.text("--examples: ");
+            relay(inner, &mut why);
+            return None;
+        }
+    };
+    let given = find(&f, "input_types", "input_types", "input_types");
+    if given.count > 0 {
+        t.declared = true;
+        let fine = names(&s, given.value, &mut t.inputs, &mut inner);
+        if !fine {
+            untyped(inner, &mut why);
+            return None;
+        }
+    }
+    let given = find(&f, "output_type", "output_type", "output_type");
+    if given.count > 0 {
+        let name = name_at(&s, given.value.start, given.value, &mut inner);
+        match name {
+            Some(name) => {
+                t.named = true;
+                t.output = name;
+            }
+            None => {
+                untyped(inner, &mut why);
+                return None;
+            }
+        }
+    }
+    match unknown(&f, "input_types output_type examples ") {
+        Some(k) => {
+            why.text("--examples: unknown field `");
+            put_name(&f, k, &mut why);
+            why.byte(96);
+            return None;
+        }
+        None => {}
+    }
+    let rows = find(&f, "examples", "examples", "examples");
+    if rows.count == 0 {
+        why.text("--examples: missing `examples`");
+        return None;
+    }
+    Some(rows.value)
+}
+
+pub fn table(s: &[u8], why: &mut Buffer) -> Option<Table> {
+    let fine = sound(&s, "--examples", &mut why);
+    if !fine {
+        return None;
+    }
+    let mut t = Table {
+        declared: false,
+        inputs: vec_new(),
+        named: false,
+        output: vec_new(),
+        cells: vec_new(),
+        rows: vec_new(),
+    };
+    let mut rows = part(&s, Span { start: 0, end: s.len() });
+    if starts(&s, rows, 123) {
+        let found = heading(&s, rows, &mut t, &mut why);
+        match found {
+            Some(x) => {
+                rows = x;
+            }
+            None => {
+                return None;
+            }
+        }
+    }
+    if !starts(&s, rows, 91) {
+        why.text("--examples: expected an array of input/output pairs");
+        return None;
+    }
+    let found = spans(members(&s, rows), &mut why);
+    let places = match found {
+        Some(v) => v,
+        None => {
+            return None;
+        }
+    };
+    if places.len() == 0 || places.len() > MAX_ROWS {
+        why.text("--examples: expected 1..=65536 examples");
+        return None;
+    }
+    let fine = examples_at(&s, &places, &mut t, &mut why);
+    if fine { Some(t) } else { None }
+}
+
+fn examples_at(s: &[u8], places: &[Span], t: &mut Table, why: &mut Buffer) -> bool
+    uses alloc
+    ensures why.data.len() >= old(why).data.len()
+{
+    for i in 0..places.len()
+        invariant why.data.len() >= old(why).data.len()
+    {
+        let fine = example_at(&s, places[i], i, &mut t, &mut why);
+        if !fine {
+            return false;
+        }
+    }
+    true
+}
+
+fn wide_name(s: &[u8]) -> bool
+    ensures s.len() == 0 ==> !result
+{
+    match named(&s) {
+        Some(k) => wide(k),
+        None => false,
+    }
+}
+
+pub fn wants_exact(s: &[u8], t: &Table) -> bool {
+    for i in 0..t.inputs.len() {
+        if t.declared && wide_name(&t.inputs[i]) {
+            return true;
+        }
+    }
+    if t.named && wide_name(&t.output) {
+        return true;
+    }
+    for i in 0..t.cells.len() {
+        let mut why = Buffer::new();
+        let one = cell(&s, t.cells[i], &mut why);
+        match one {
+            Some(c) => match c {
+                Cell::Whole(n, quoted) => if quoted || n < -2147483648 || n > 4294967295 {
+                    return true;
+                },
+                Cell::Truth(_) => {}
+            },
+            None => {}
+        }
+    }
+    false
+}
+
+/// What the values of a column have in common.
+#[derive(Copy)]
+struct Column {
+    seen: bool,
+    boolean: bool,
+    // Zero belongs to every integer type, so it never excludes one here.
+    low: BigInt,
+    high: BigInt,
+}
+
+fn fresh() -> Column {
+    Column { seen: false, boolean: false, low: 0, high: 0 }
+}
+
+fn observe(s: &[u8], at: Span, c: &mut Column, why: &mut Buffer) -> Option<BigInt>
+    uses alloc
+    ensures why.data.len() >= old(why).data.len()
+{
+    let found = cell(&s, at, &mut why);
+    let x = match found {
+        Some(x) => x,
+        None => {
+            return None;
+        }
+    };
+    let boolean = match x {
+        Cell::Truth(_) => true,
+        Cell::Whole(_, _) => false,
+    };
+    if c.seen && c.boolean != boolean {
+        why.text("cannot mix booleans and integers");
+        return None;
+    }
+    c.seen = true;
+    c.boolean = boolean;
+    match x {
+        Cell::Truth(b) => Some(if b { 1 } else { 0 }),
+        Cell::Whole(n, _) => {
+            if n < c.low {
+                c.low = n;
+            }
+            if n > c.high {
+                c.high = n;
+            }
+            Some(n)
+        }
+    }
+}
+
+/// The type of a column. One without a declaration has unknown future values, so it gets the
+/// widest type instead of a guess from the observed ones.
+fn chosen(c: Column, declared: bool, name: &[u8], why: &mut Buffer) -> Option<Kind>
+    uses alloc
+    ensures why.data.len() >= old(why).data.len()
+{
+    let boolean = c.seen && c.boolean;
+    if !declared {
+        return Some(if boolean { Kind::Bool } else { Kind::BigInt });
+    }
+    let kind = match named(&name) {
+        Some(k) => k,
+        None => {
+            why.text("unsupported type ");
+            why.text(&name);
+            return None;
+        }
+    };
+    if boolean != (kind == Kind::Bool) {
+        why.text("the observed values do not have type ");
+        why.text(&name);
+        return None;
+    }
+    let r = range(kind);
+    if !boolean && !(r.contains(c.low) && r.contains(c.high)) {
+        why.text("integer values do not fit ");
+        why.text(&name);
+        return None;
+    }
+    Some(kind)
+}
+
+fn cell_at(t: &Table, k: usize) -> Span {
+    if k < t.cells.len() { t.cells[k] } else { Span { start: 0, end: 0 } }
+}
+
+fn set(v: &mut [Column], j: usize, c: Column)
+    ensures v.len() == old(v).len()
+{
+    if j < v.len() {
+        v[j] = c;
+    }
+}
+
+/// Start a message about cell `j` of row `i`.
+fn about(i: usize, side: &[u8], j: usize, why: &mut Buffer)
+    uses alloc
+    ensures why.data.len() >= old(why).data.len()
+{
+    why.text("--examples: row ");
+    why.uint(i as u64);
+    why.text(&side);
+    why.uint(j as u64);
+    why.text(": ");
+}
+
+/// The inputs of the row `i`, one for each column.
+fn given(
+    s: &[u8],
+    t: &Table,
+    i: usize,
+    p: Pair,
+    columns: &mut Vec<Column>,
+    why: &mut Buffer,
+) -> Option<Vec<BigInt>>
+    uses alloc
+    ensures why.data.len() >= old(why).data.len()
+{
+    let mut row: Vec<BigInt> = vec_new();
+    for j in 0..columns.len()
+        invariant why.data.len() >= old(why).data.len()
+    {
+        let mut c = if j < columns.len() { columns[j] } else { fresh() };
+        let mut inner = Buffer::new();
+        let x = observe(&s, cell_at(&t, p.start +% j), &mut c, &mut inner);
+        set(&mut columns, j, c);
+        let kept = match x {
+            Some(n) => keep(&mut row, n, &mut why),
+            None => {
+                about(i, ", input ", j, &mut why);
+                relay(inner, &mut why);
+                false
+            }
+        };
+        if !kept {
+            return None;
+        }
+    }
+    Some(row)
+}
+
+/// The outputs of the row `i`, which share a column.
+fn wanted(
+    s: &[u8],
+    t: &Table,
+    i: usize,
+    p: Pair,
+    count: usize,
+    column: &mut Column,
+    why: &mut Buffer,
+) -> Option<Vec<BigInt>>
+    uses alloc
+    ensures why.data.len() >= old(why).data.len()
+{
+    let mut row: Vec<BigInt> = vec_new();
+    for j in 0..count
+        invariant why.data.len() >= old(why).data.len()
+    {
+        let mut inner = Buffer::new();
+        let x = observe(&s, cell_at(&t, p.middle +% j), &mut column, &mut inner);
+        let kept = match x {
+            Some(n) => keep(&mut row, n, &mut why),
+            None => {
+                about(i, ", output ", j, &mut why);
+                relay(inner, &mut why);
+                false
+            }
+        };
+        if !kept {
+            return None;
+        }
+    }
+    Some(row)
+}
+
+/// Whether no inputs occur twice.
+fn distinct(x: &Examples, why: &mut Buffer) -> bool
+    uses alloc
+    ensures why.data.len() >= old(why).data.len()
+{
+    let mut seen = none();
+    for i in 0..x.rows.len()
+        invariant why.data.len() >= old(why).data.len()
+    {
+        match position(&seen, &x.rows, &x.rows[i]) {
+            Some(first) => {
+                why.text("--examples: rows ");
+                why.uint(first as u64);
+                why.text(" and ");
+                why.uint(i as u64);
+                let equal = first < x.labels.len()
+                    && i < x.labels.len()
+                    && cmd_set::same(&x.labels[first], &x.labels[i]);
+                if equal {
+                    why.text(": duplicate input");
+                } else {
+                    why.text(": conflicting outputs for the same input");
+                }
+                return false;
+            }
+            None => {}
+        }
+        let kept = insert(&mut seen, &x.rows, i);
+        match kept {
+            Ok(_) => {}
+            Err(_) => {
+                why.full = true;
+                return false;
+            }
+        }
+    }
+    true
+}
+
+/// Append the types of the inputs to `kinds`, and give that of the outputs.
+fn types(
+    t: &Table,
+    columns: &[Column],
+    output: Column,
+    kinds: &mut Vec<Kind>,
+    why: &mut Buffer,
+) -> Option<Kind>
+    uses alloc
+    ensures why.data.len() >= old(why).data.len()
+{
+    let nothing: [u8; 0] = [];
+    for j in 0..columns.len()
+        invariant why.data.len() >= old(why).data.len()
+    {
+        let mut inner = Buffer::new();
+        let declared = t.declared && j < t.inputs.len();
+        let kind = if declared {
+            chosen(columns[j], true, &t.inputs[j], &mut inner)
+        } else {
+            chosen(columns[j], false, &nothing, &mut inner)
+        };
+        let kept = match kind {
+            Some(k) => keep(&mut kinds, k, &mut why),
+            None => {
+                why.text("--examples: input ");
+                why.uint(j as u64);
+                why.text(": ");
+                relay(inner, &mut why);
+                false
+            }
+        };
+        if !kept {
+            return None;
+        }
+    }
+    let mut inner = Buffer::new();
+    let kind = chosen(output, t.named, &t.output, &mut inner);
+    match kind {
+        Some(k) => Some(k),
+        None => {
+            why.text("--examples: output: ");
+            relay(inner, &mut why);
+            None
+        }
+    }
+}
+
+pub fn observed(s: &[u8], t: &Table, why: &mut Buffer) -> Option<Examples> {
+    if t.rows.len() == 0 {
+        return None;
+    }
+    let width: usize = t.rows[0].middle -% t.rows[0].start;
+    let count: usize = t.rows[0].end -% t.rows[0].middle;
+    if width < 1 || width > 16 || count < 1 || count > 8 {
+        why.text("--examples: expected 1..=16 input and 1..=8 output coordinates");
+        return None;
+    }
+    if t.declared && t.inputs.len() != width {
+        why.text("--examples: expected ");
+        why.uint(width as u64);
+        why.text(" entries in input_types");
+        return None;
+    }
+    let mut columns: Vec<Column> = vec_new();
+    for j in 0..width
+        invariant why.data.len() >= old(why).data.len()
+    {
+        let fine = keep(&mut columns, fresh(), &mut why);
+        if !fine {
+            return None;
+        }
+    }
+    let mut output = fresh();
+    let mut x = Examples {
+        inputs: vec_new(),
+        output: Kind::BigInt,
+        outputs: count,
+        rows: vec_new(),
+        labels: vec_new(),
+    };
+    for i in 0..t.rows.len()
+        invariant why.data.len() >= old(why).data.len()
+    {
+        let p = t.rows[i];
+        if p.middle -% p.start != width || p.end -% p.middle != count {
+            why.text("--examples: row ");
+            why.uint(i as u64);
+            why.text(" needs ");
+            why.uint(width as u64);
+            why.text(" inputs and ");
+            why.uint(count as u64);
+            why.text(" outputs");
+            return None;
+        }
+        let row = given(&s, &t, i, p, &mut columns, &mut why);
+        let kept = match row {
+            Some(v) => keep(&mut x.rows, v, &mut why),
+            None => false,
+        };
+        if !kept {
+            return None;
+        }
+        let label = wanted(&s, &t, i, p, count, &mut output, &mut why);
+        let kept = match label {
+            Some(v) => keep(&mut x.labels, v, &mut why),
+            None => false,
+        };
+        if !kept {
+            return None;
+        }
+    }
+    let fine = distinct(&x, &mut why);
+    if !fine {
+        return None;
+    }
+    let mut kinds: Vec<Kind> = vec_new();
+    let output = types(&t, &columns, output, &mut kinds, &mut why);
+    match output {
+        Some(k) => {
+            x.output = k;
+        }
+        None => {
+            return None;
+        }
+    }
+    x.inputs = kinds;
+    Some(x)
+}
+
+/// Whether every value of a row is one of its type.
+fn holds(kinds: &[Kind], row: &[BigInt]) -> bool {
+    for i in 0..kinds.len() {
+        if i < row.len() {
+            let r = range(kinds[i]);
+            if !r.contains(row[i]) {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+fn mismatch(side: &[u8], i: usize, why: &mut Buffer)
+    uses alloc
+    ensures why.data.len() >= old(why).data.len()
+{
+    why.text("--examples ");
+    why.text(&side);
+    why.uint(i as u64);
+    why.text(" does not match target type");
+}
+
+/// Whether a column of type `have` can go to one of type `want`.
+fn meets(have: Kind, want: Kind, declared: bool) -> bool {
+    !(declared && have != want) && (have == Kind::Bool) == (want == Kind::Bool)
+}
+
+pub fn suits(
+    declared: bool,
+    named: bool,
+    x: &Examples,
+    inputs: &[Kind],
+    outputs: &[Kind],
+    why: &mut Buffer,
+) -> bool {
+    if x.inputs.len() != inputs.len() || x.outputs != outputs.len() {
+        why.text("--examples has ");
+        why.uint(x.inputs.len() as u64);
+        why.text(" inputs and ");
+        why.uint(x.outputs as u64);
+        why.text(" outputs, but the target has ");
+        why.uint(inputs.len() as u64);
+        why.text(" and ");
+        why.uint(outputs.len() as u64);
+        return false;
+    }
+    for i in 0..inputs.len()
+        invariant x.inputs.len() == inputs.len()
+        invariant why.data.len() >= old(why).data.len()
+    {
+        if !meets(x.inputs[i], inputs[i], declared) {
+            mismatch("input ", i, &mut why);
+            return false;
+        }
+    }
+    for i in 0..outputs.len()
+        invariant why.data.len() >= old(why).data.len()
+    {
+        if !meets(x.output, outputs[i], named) {
+            mismatch("output ", i, &mut why);
+            return false;
+        }
+    }
+    for i in 0..x.rows.len()
+        invariant why.data.len() >= old(why).data.len()
+    {
+        if !holds(&inputs, &x.rows[i]) || (i < x.labels.len() && !holds(&outputs, &x.labels[i])) {
+            why.text("--examples row ");
+            why.uint(i as u64);
+            why.text(" does not fit the target types");
+            return false;
+        }
+    }
+    true
+}

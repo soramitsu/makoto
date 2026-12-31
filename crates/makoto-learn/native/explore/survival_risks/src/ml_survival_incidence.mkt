@@ -1,0 +1,267 @@
+use ml_extended::exactly;
+use ml_normal::sf_quantile;
+use ml_real::is_nan;
+use ml_stats_sums::{ZERO, difference, plain};
+use ml_sum::{Pair, pair_add, pair_div, pair_mul, pair_sqrt};
+use ml_survival_band::{Ends, band};
+use ml_survival_causes::{any_cause, chosen_risks};
+use ml_survival_steps::{Step, Steps, steps};
+use ml_vec::push;
+
+pub fn incidence_options() -> IncidenceOptions {
+    IncidenceOptions { level: 0.95, scale: Scale::LogLog }
+}
+
+fn rounded(p: Pair) -> f64 {
+    p.hi + p.lo
+}
+
+/// The weights of the events of a cause and of the others.
+#[derive(Copy)]
+struct Events {
+    own: Pair,
+    others: Pair,
+}
+
+fn weight(r: &Risks, i: usize) -> f64 {
+    if i < r.weights.len() { r.weights[i] } else { 1.0 }
+}
+
+fn add_events(r: &Risks, rows: &[usize], cause: usize) -> Events {
+    let mut e = Events { own: ZERO, others: ZERO };
+    for k in 0..rows.len() {
+        let i = rows[k];
+        if i < r.causes.len() && r.causes[i] > 0 {
+            let w = plain(weight(&r, i));
+            if r.causes[i] == cause {
+                e.own = pair_add(e.own, w);
+            } else {
+                e.others = pair_add(e.others, w);
+            }
+        }
+    }
+    e
+}
+
+fn events_of(r: &Risks, rows: &[usize], x: Step, cause: usize) -> Events {
+    if x.first <= x.end && x.end <= rows.len() {
+        return add_events(&r, &rows[x.first..x.end], cause);
+    }
+    Events { own: ZERO, others: ZERO }
+}
+
+/// The survival `S` and the incidence `F` after a time.
+#[derive(Copy)]
+struct State {
+    survival: Pair,
+    value: Pair,
+    /// The variances of `S` and of `F` and their covariance.
+    first: Pair,
+    second: Pair,
+    cross: Pair,
+    /// Whether an event of another cause has come.
+    others: bool,
+}
+
+fn twice(p: Pair) -> Pair {
+    Pair { hi: 2.0 * p.hi, lo: 2.0 * p.lo }
+}
+
+/// Carry the state through a time. With the shares `g` of the cause, `h` of all causes and
+/// `q = 1 - h`, the new values are `S q` and `F + S g`. The shares have the variances
+/// `h (1 - h) / n` and `g (1 - g) / n`, and `S q` falls when `g` rises: the covariance of the shares
+/// `q` and `g` is `-g q / n`.
+fn carried(a: State, x: Step, e: Events) -> State {
+    if !(x.events.hi > 0.0) {
+        return a;
+    }
+    let n = x.risk;
+    let q = if x.staying.hi > 0.0 { pair_div(x.staying, n) } else { ZERO };
+    let g = pair_div(e.own, n);
+    let h = pair_div(x.events, n);
+    // 1 - g from the parts, so that it is 0 when all have the event.
+    let rest = pair_div(pair_add(x.staying, e.others), n);
+    let unit = pair_div(pair_mul(a.survival, a.survival), n);
+    let mut b = a;
+    b.others = a.others || e.others.hi > 0.0;
+    b.survival = pair_mul(a.survival, q);
+    b.first = pair_add(pair_mul(pair_mul(q, q), a.first), pair_mul(unit, pair_mul(h, q)));
+    b.cross = difference(
+        pair_mul(q, pair_add(a.cross, pair_mul(g, a.first))),
+        pair_mul(unit, pair_mul(g, q)),
+    );
+    if !(b.survival.hi > 0.0) && !b.others {
+        // Everybody had an event of this cause.
+        b.value = exactly(1.0);
+        b.second = ZERO;
+        return b;
+    }
+    b.value = pair_add(a.value, pair_mul(a.survival, g));
+    let middle = pair_add(twice(a.cross), pair_mul(g, a.first));
+    b.second = pair_add(pair_add(a.second, pair_mul(g, middle)), pair_mul(unit, pair_mul(g, rest)));
+    b
+}
+
+fn ends_of(a: State, z: f64, scale: Scale) -> Ends {
+    if !(a.value.hi > 0.0) {
+        return Ends { low: 0.0, high: 0.0 };
+    }
+    let v = pair_div(a.second, pair_mul(a.value, a.value));
+    band(a.value, v, z, scale)
+}
+
+fn started() -> State {
+    State {
+        survival: exactly(1.0),
+        value: ZERO,
+        first: ZERO,
+        second: ZERO,
+        cross: ZERO,
+        others: false,
+    }
+}
+
+fn of_cause(r: &Risks, x: &Steps, cause: usize, o: IncidenceOptions) -> Result<Incidence, Error>
+    uses alloc
+{
+    let z = sf_quantile(0.5 * (1.0 - o.level));
+    let mut c = Incidence {
+        cause: cause,
+        events: vec_new(),
+        value: vec_new(),
+        error: vec_new(),
+        low: vec_new(),
+        high: vec_new(),
+    };
+    let mut a = started();
+    for k in 0..x.steps.len() {
+        let e = events_of(&r, &x.rows, x.steps[k], cause);
+        a = carried(a, x.steps[k], e);
+        let ends = ends_of(a, z, o.scale);
+        push(&mut c.events, rounded(e.own))?;
+        push(&mut c.value, rounded(a.value))?;
+        push(&mut c.error, if a.second.hi > 0.0 { rounded(pair_sqrt(a.second)) } else { 0.0 })?;
+        push(&mut c.low, ends.low)?;
+        push(&mut c.high, ends.high)?;
+    }
+    Ok(c)
+}
+
+/// The parts that all causes share.
+fn fill(steps: &[Step], out: &mut Incidences) -> Result<(), Error>
+    uses alloc
+{
+    let mut a = started();
+    for k in 0..steps.len() {
+        let y = steps[k];
+        a = carried(a, y, Events { own: ZERO, others: y.events });
+        push(&mut out.times, y.time)?;
+        push(&mut out.at_risk, rounded(y.risk))?;
+        push(&mut out.cut, rounded(y.cut))?;
+        push(&mut out.survival, rounded(a.survival))?;
+    }
+    Ok(())
+}
+
+pub fn incidences(r: &Risks, count: usize, o: IncidenceOptions) -> Result<Incidences, Error> {
+    if !(o.level > 0.0 && o.level < 1.0) {
+        return Err(Error::Domain);
+    }
+    let s = any_cause(&r)?;
+    if ml_survival_causes::last_cause(&r) > count {
+        return Err(Error::Domain);
+    }
+    let x = steps(&s)?;
+    let mut out = Incidences {
+        times: vec_new(),
+        at_risk: vec_new(),
+        cut: vec_new(),
+        survival: vec_new(),
+        causes: vec_new(),
+        level: o.level,
+        scale: o.scale,
+        observations: x.rows.len(),
+    };
+    fill(&x.steps, &mut out)?;
+    for k in 0..count {
+        let c = of_cause(&r, &x, k + 1, o)?;
+        push(&mut out.causes, c)?;
+    }
+    Ok(out)
+}
+
+pub fn group_incidences(
+    r: &Risks,
+    codes: &[usize],
+    levels: usize,
+    count: usize,
+    o: IncidenceOptions,
+) -> Result<Vec<Incidences>, Error> {
+    if codes.len() != r.times.len() {
+        return Err(Error::Shape);
+    }
+    for i in 0..codes.len() {
+        if codes[i] >= levels {
+            return Err(Error::Domain);
+        }
+    }
+    let mut out: Vec<Incidences> = vec_new();
+    for g in 0..levels {
+        let mut rows: Vec<usize> = vec_new();
+        for i in 0..codes.len() {
+            if codes[i] == g {
+                push(&mut rows, i)?;
+            }
+        }
+        let own = chosen_risks(&r, &rows)?;
+        let c = incidences(&own, count, o)?;
+        push(&mut out, c)?;
+    }
+    Ok(out)
+}
+
+fn at(x: &[f64], i: usize) -> f64 {
+    if i < x.len() { x[i] } else { 0.0 }
+}
+
+/// The number of times up to `t`.
+fn reached(times: &[f64], t: f64) -> usize {
+    let mut low: usize = 0;
+    let mut high = times.len();
+    while low < high
+        invariant low <= high && high <= times.len()
+        decreases high - low
+    {
+        let middle = low + (high - low) / 2;
+        if times[middle] <= t {
+            low = middle + 1;
+        } else {
+            high = middle;
+        }
+    }
+    low
+}
+
+pub fn incidence_at(c: &Incidences, cause: usize, t: f64) -> Result<IncidenceAt, Error> {
+    if cause == 0 || cause > c.causes.len() || is_nan(t) {
+        return Err(Error::Domain);
+    }
+    let k = reached(&c.times, t);
+    if k == 0 {
+        return Ok(IncidenceAt { time: t, value: 0.0, error: 0.0, low: 0.0, high: 0.0 });
+    }
+    let i = k -% 1;
+    if k == c.times.len() && t > at(&c.times, i) && at(&c.survival, i) > 0.0 {
+        return Err(Error::Domain);
+    }
+    let j = cause - 1;
+    Ok(
+        IncidenceAt {
+            time: t,
+            value: at(&c.causes[j].value, i),
+            error: at(&c.causes[j].error, i),
+            low: at(&c.causes[j].low, i),
+            high: at(&c.causes[j].high, i),
+        },
+    )
+}

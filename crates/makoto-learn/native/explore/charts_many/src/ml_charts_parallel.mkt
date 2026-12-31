@@ -1,0 +1,405 @@
+use ml_buffer::Buffer;
+use ml_charts_axis::{Column, column_of};
+use ml_charts_calendar::write_day;
+use ml_charts_data::{drawn_rows, gathered, occurring};
+use ml_charts_page::{
+    Hold,
+    blank,
+    brief,
+    laid_out,
+    note_width,
+    plain_name,
+    tell,
+    tell_all,
+    title_from,
+    write_at,
+};
+use ml_charts_spread::unfold;
+use ml_charts_text::{count, counted, number};
+use ml_plot::Place;
+use ml_plot_theme::{Pattern, hue, page};
+use ml_real::max;
+use ml_vec::push;
+
+pub fn parallel_options() -> ParallelOptions {
+    let mut t = page();
+    t.height = 230.0;
+    ParallelOptions { theme: t, most: 12, most_lines: 400, stated: true }
+}
+
+pub fn parallel(xs: &[Numbers], o: ParallelOptions) -> Result<Figure, Error> {
+    let mut f = Figure::new(o.theme);
+    parallel_on(&mut f, &xs, o)?;
+    Ok(f)
+}
+
+pub fn parallel_by(xs: &[Numbers], l: &Levels, o: ParallelOptions) -> Result<Figure, Error> {
+    let mut f = Figure::new(o.theme);
+    parallel_by_on(&mut f, &xs, &l, o)?;
+    Ok(f)
+}
+
+/// The numbers at the ends of the axes as texts.
+struct Ends {
+    low: Vec<Vec<u8>>,
+    high: Vec<Vec<u8>>,
+    /// The width of the longer one of both.
+    wide: Vec<f64>,
+}
+
+fn ends_of(columns: &[Column], xs: &[Numbers], t: &Theme) -> Result<Ends, Error>
+    uses alloc
+{
+    let mut e = Ends { low: vec_new(), high: vec_new(), wide: vec_new() };
+    for j in 0..columns.len() {
+        if j < xs.len() {
+            let low = end_text(&columns[j], &xs[j], columns[j].low)?;
+            let high = end_text(&columns[j], &xs[j], columns[j].high)?;
+            push(&mut e.wide, max(note_width(&t, &low)?, note_width(&t, &high)?))?;
+            push(&mut e.low, low)?;
+            push(&mut e.high, high)?;
+        }
+    }
+    Ok(e)
+}
+
+/// The room that the first `k` texts take between the axes: each stands right of its axis, but the last one left.
+fn needed(wide: &[f64], k: usize, small: f64) -> f64 {
+    let mut most: f64 = 0.0;
+    for j in 0..wide.len() {
+        if j + 1 < k {
+            let last = if j + 2 == k && j + 1 < wide.len() {
+                wide[j + 1] + 0.3 * small
+            } else {
+                0.0
+            };
+            most = max(most, wide[j] + 0.6 * small + last);
+        }
+    }
+    most * (max(k as% f64, 1.0) - 1.0)
+}
+
+/// How many variables have room for the numbers at the ends of their axes, and at least two.
+fn fitting(wide: &[f64], t: &Theme) -> usize {
+    let room = t.width - 2.0 * t.margin - 3.0 * t.size;
+    let n = wide.len();
+    for less in 0..n {
+        let k: usize = n -% less;
+        if k <= 2 || needed(&wide, k, t.small) <= room {
+            return k;
+        }
+    }
+    n
+}
+
+/// The variables that are drawn, and the rows.
+struct Lines {
+    columns: Vec<Column>,
+    ends: Ends,
+    /// The rows that are drawn.
+    keep: Vec<bool>,
+    rows: usize,
+    shown: usize,
+}
+
+/// The first `most` variables.
+fn columns_of(xs: &[Numbers], most: usize) -> Result<Vec<Column>, Error>
+    uses alloc
+{
+    let rows = if xs.len() > 0 { xs[0].values.len() } else { 0 };
+    let mut out: Vec<Column> = vec_new();
+    for j in 0..xs.len() {
+        if xs[j].values.len() != rows {
+            return Err(Error::Shape);
+        }
+        if j < most {
+            push(&mut out, column_of(&xs[j])?)?;
+        }
+    }
+    Ok(out)
+}
+
+fn lines_of(xs: &[Numbers], t: &Theme, o: ParallelOptions) -> Result<Lines, Error>
+    uses alloc
+{
+    let rows = if xs.len() > 0 { xs[0].values.len() } else { 0 };
+    let first = columns_of(&xs, o.most)?;
+    let ends = ends_of(&first, &xs, &t)?;
+    let k = fitting(&ends.wide, &t);
+    let columns = if k < first.len() { columns_of(&xs, k)? } else { first };
+    let many = rows > o.most_lines;
+    let keep = drawn_rows(rows, o.most_lines)?;
+    Ok(
+        Lines {
+            columns: columns,
+            ends: ends,
+            keep: keep,
+            rows: rows,
+            shown: if many { o.most_lines } else { rows },
+        },
+    )
+}
+
+/// The place of a number on its axis from 0 to 1, or the middle for a constant.
+fn place_of(c: &Column, i: usize) -> f64 {
+    if i >= c.values.len() {
+        return 0.0 / 0.0;
+    }
+    let x = c.values[i];
+    if c.high > c.low { (x - c.low) / (c.high - c.low) } else { x - x + 0.5 }
+}
+
+struct Path {
+    x: Vec<f64>,
+    y: Vec<f64>,
+}
+
+/// The lines of the rows of a level one after the other, with a gap after each.
+fn paths(g: &Lines, codes: &[usize], level: usize) -> Result<Path, Error>
+    uses alloc
+{
+    let mut p = Path { x: vec_new(), y: vec_new() };
+    for i in 0..g.keep.len() {
+        let own = codes.len() == 0 || (i < codes.len() && codes[i] == level);
+        if g.keep[i] && own {
+            for j in 0..g.columns.len() {
+                push(&mut p.x, j as% f64)?;
+                push(&mut p.y, place_of(&g.columns[j], i))?;
+            }
+            push(&mut p.x, 0.0 / 0.0)?;
+            push(&mut p.y, 0.0 / 0.0)?;
+        }
+    }
+    Ok(p)
+}
+
+pub fn parallel_on(f: &mut Figure, xs: &[Numbers], o: ParallelOptions) -> Result<(), Error> {
+    let own = f.theme;
+    let g = lines_of(&xs, &own, o)?;
+    let ready = axes(&mut f, &xs, &g, "", 0, o)?;
+    if !ready {
+        return Ok(());
+    }
+    let t = f.theme;
+    let none: Vec<usize> = vec_new();
+    let p = paths(&g, &none, 0)?;
+    f.line(&p.x, &p.y);
+    f.color(hue(&t, 0));
+    thin(&mut f, g.shown);
+    finish(&mut f, &g)
+}
+
+pub fn parallel_by_on(f: &mut Figure, xs: &[Numbers], l: &Levels, o: ParallelOptions) -> Result<
+    (),
+    Error,
+> {
+    let own = f.theme;
+    let g = lines_of(&xs, &own, o)?;
+    if g.rows != l.codes.len() && xs.len() > 0 {
+        return Err(Error::Shape);
+    }
+    let there = occurring(&l)?;
+    let few = gathered(there, 6)?;
+    let ready = axes(&mut f, &xs, &g, &few.name, few.others, o)?;
+    if !ready {
+        return Ok(());
+    }
+    f.legend(Place::Above);
+    let t = f.theme;
+    let nowhere = [0.0 / 0.0, 0.0 / 0.0];
+    // The others first, so that they lie below.
+    let n = few.names.len();
+    for i in 0..n {
+        let k: usize = if few.others == 0 { i } else { if i == 0 { n - 1 } else { i - 1 } };
+        if k < few.names.len() {
+            let p = paths(&g, &few.codes, k)?;
+            f.series(&few.names[k]);
+            if few.others > 0 && k + 1 == n {
+                f.color(t.quiet);
+            }
+            // The legend takes the look of the first line, which must not be as faint as those of the rows.
+            f.line(&nowhere, &nowhere);
+            f.line(&p.x, &p.y);
+            thin(&mut f, g.shown);
+        }
+    }
+    finish(&mut f, &g)
+}
+
+/// The width and the weight of `n` lines.
+fn thin(f: &mut Figure, n: usize) {
+    let line = f.theme.line;
+    f.width(if n <= 40 { 0.8 * line } else { 0.5 * line });
+    f.fade(if n <= 40 { 0.9 } else { if n <= 150 { 0.6 } else { 0.35 } });
+}
+
+/// The axes and texts. Returns whether there is anything to draw.
+fn axes(
+    f: &mut Figure,
+    xs: &[Numbers],
+    g: &Lines,
+    category: &[u8],
+    others: usize,
+    o: ParallelOptions,
+) -> Result<bool, Error>
+    uses alloc
+{
+    let k = g.columns.len();
+    if o.stated {
+        say(&mut f, &g, k, xs.len());
+    }
+    describe(&mut f, &g, &category, others, k, xs.len());
+    if k < 2 || g.rows == 0 {
+        if k < 2 {
+            blank(&mut f, "Fewer than two variables");
+        } else {
+            blank(&mut f, "No rows");
+        }
+        return Ok(false);
+    }
+    // The left axis is that of the first variable.
+    f.theme.offset = 0.0;
+    let none: Vec<f64> = vec_new();
+    f.y_ticks(&none);
+    f.x_range(0.0, k as% f64 - 1.0);
+    f.y_range(-0.1, 1.1);
+    for j in 0..xs.len() {
+        if j < k {
+            let mut b = Buffer::new();
+            let name = brief(&xs[j].name, 30)?;
+            b.text(&name);
+            if g.columns[j].log {
+                b.text(" (log)");
+            }
+            let text = b.finish()?;
+            f.x_name(&text);
+        }
+    }
+    Ok(true)
+}
+
+/// The axes over the lines, with the least and the greatest number at their ends.
+fn finish(f: &mut Figure, g: &Lines) -> Result<(), Error>
+    uses alloc
+{
+    let t = f.theme;
+    let here = f.here;
+    if here < f.panels.len() {
+        // The axes belong to no level.
+        let row = f.panels[here].row;
+        let col = f.panels[here].col;
+        f.panel(row, col);
+    }
+    for j in 0..g.columns.len() {
+        f.upright(j as% f64);
+        f.color(t.ink);
+        f.dash(Pattern::Solid);
+        f.width(t.axis);
+    }
+    let p = laid_out(&f, f.here)?;
+    let high = p.area.top - p.area.bottom;
+    let pad = 1.5 * t.small / max(high - 3.0 * t.small, 1.0);
+    f.y_range(0.0 - pad, 1.0 + pad);
+    let q = laid_out(&f, f.here)?;
+    let k = g.columns.len();
+    if needed(&g.ends.wide, k, t.small) > q.area.right - q.area.left {
+        tell(&mut f, "The numbers at the ends of the axes have no room.");
+        return Ok(());
+    }
+    for j in 0..k {
+        if j < g.ends.low.len() && j < g.ends.high.len() {
+            let x = j as% f64;
+            // Beside the axis, which runs on through the texts otherwise.
+            let last = j + 1 == k;
+            let hold = if last { Hold::Right } else { Hold::Left };
+            let dx = if last { -0.3 * t.small } else { 0.3 * t.small };
+            write_at(&mut f, &q, x, 0.0, dx, -0.8 * t.small, hold, &g.ends.low[j]);
+            write_at(&mut f, &q, x, 1.0, dx, 0.8 * t.small, hold, &g.ends.high[j]);
+        }
+    }
+    Ok(())
+}
+
+/// The number `x` of the axis of a column, or a dash if the column has no number at all.
+fn end_text(c: &Column, own: &Numbers, x: f64) -> Result<Vec<u8>, Error>
+    uses alloc
+{
+    let mut b = Buffer::new();
+    if own.used == 0 {
+        b.text("–");
+    } else if own.dates {
+        write_day(&mut b, x);
+    } else {
+        number(&mut b, unfold(x, c.log), 3);
+    }
+    b.finish()
+}
+
+fn missing_in(cs: &[Column]) -> usize {
+    let mut n: usize = 0;
+    for j in 0..cs.len() {
+        n = n +% cs[j].missing;
+    }
+    n
+}
+
+fn say(f: &mut Figure, g: &Lines, k: usize, all: usize)
+    uses alloc
+{
+    let mut b = Buffer::new();
+    b.text("\\it{n} = ");
+    count(&mut b, g.rows);
+    let gone = missing_in(&g.columns);
+    if gone > 0 {
+        b.text(", ");
+        counted(&mut b, gone, "missing value");
+    }
+    if g.shown < g.rows {
+        b.text(", ");
+        count(&mut b, g.shown);
+        b.text(" lines shown");
+    }
+    if k < all {
+        b.text(", the first ");
+        count(&mut b, k);
+        b.text(" of ");
+        counted(&mut b, all, "variable");
+    }
+    title_from(&mut f, b);
+}
+
+fn describe(f: &mut Figure, g: &Lines, category: &[u8], others: usize, k: usize, all: usize)
+    uses alloc
+{
+    let mut b = Buffer::new();
+    b.text("A line for each of ");
+    counted(&mut b, g.shown, "row");
+    b.text(" across ");
+    counted(&mut b, k, "variable");
+    b.text(". Each axis reaches from the least to the greatest number of its variable.");
+    if g.shown < g.rows {
+        b.text(" The lines are a random sample of ");
+        count(&mut b, g.rows);
+        b.text(" rows.");
+    }
+    if k < all {
+        b.text(" The first of ");
+        count(&mut b, all);
+        b.text(" variables are shown.");
+    }
+    let gone = missing_in(&g.columns);
+    if gone > 0 {
+        b.byte(32);
+        counted(&mut b, gone, "value");
+        b.text(" missing, where lines are broken.");
+    }
+    if category.len() > 0 {
+        b.text(" Colours stand for the levels of ");
+        plain_name(&mut b, &category);
+        b.text(".");
+    }
+    if others > 0 {
+        b.text(" The levels with fewer rows are gathered in grey.");
+    }
+    tell_all(&mut f, b);
+}

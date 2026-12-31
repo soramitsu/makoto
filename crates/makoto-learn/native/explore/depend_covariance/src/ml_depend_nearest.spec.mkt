@@ -1,0 +1,78 @@
+use ml_error::Error;
+use ml_matrix::{Matrix, shaped};
+
+/// The positive semidefinite matrix nearest to a symmetric one, for covariances that were put
+/// together from different rows and need not be semidefinite themselves.
+///
+/// Both functions read the elements on and below the diagonal. A matrix whose least eigenvalue is
+/// at least `floor` comes back with the same bits. `n 2^-52` of its largest eigenvalue is allowed for
+/// rounding, so that a matrix with two equal columns behind it is not repaired. `Error::Shape` for a matrix that is not
+/// square, `Error::Domain` for an infinity or a NaN.
+pub struct Nearest {
+    pub values: Matrix,
+    /// The square root of the sum of the squared differences from the matrix that was given, for
+    /// `same_diagonal` after both are divided by the deviations.
+    pub distance: f64,
+    /// The least eigenvalue of the matrix that was given, for `same_diagonal` after that division.
+    pub least: f64,
+    /// Whether the matrix had to be changed.
+    pub changed: bool,
+    /// Eigenvalue decompositions after the first one.
+    pub iterations: usize,
+    /// The largest difference from 1 that was left on the diagonal, before the last scaling.
+    pub residual: f64,
+    pub converged: bool,
+}
+
+pub spec fn square(r: Nearest, n: int) -> bool {
+    shaped(r.values, n, n)
+}
+
+/// The nearest matrix, in the sum of squared differences, whose eigenvalues are all at least
+/// `floor`: every lower eigenvalue is replaced by `floor`, and the eigenvectors stay (Higham,
+/// 1988). This takes one decomposition and no iteration. The diagonal grows where it changes, so
+/// variances do not stay what they were. Rounding can leave a least eigenvalue that is below
+/// `floor` by a small multiple of `n 2^-53` times the largest one.
+pub fn semidefinite(a: &Matrix, floor: f64) -> Result<Nearest, Error>
+    uses alloc
+    ensures match result {
+        Ok(r) => square(r, a.rows as int),
+        Err(_) => true,
+    };
+
+#[derive(Copy)]
+pub struct Search {
+    /// The least eigenvalue that is allowed, from 0 to below 1, in units of a correlation.
+    pub floor: f64,
+    /// The largest difference from 1 on the diagonal that ends the search.
+    pub tolerance: f64,
+    /// The largest number of steps.
+    pub limit: usize,
+}
+
+/// 0, 1e-12 and 100.
+pub fn search_default() -> Search;
+
+/// The nearest matrix with the same diagonal: of all semidefinite matrices with 1 on the diagonal,
+/// the one nearest to `a[i][j] / (s_i s_j)`, times the same `s_i s_j`. Here `s_i` is the square root of
+/// `a[i][i]`. Variances stay what they are, and no correlation is beyond 1.
+///
+/// The solution is the semidefinite part of `R + D` for one diagonal matrix `D`, where `R` is the
+/// matrix of the quotients. The numbers on the diagonal of `D` minimize a convex function whose slopes
+/// are the differences of the diagonal from 1. Newton's method finds them, as Qi and Sun (2006)
+/// showed: every step takes one decomposition and a few conjugate gradient steps, and is halved
+/// until the function falls. Near the solution the difference is squared in every step. It took 1 to 6
+/// steps in the tests. The method of alternating projections needs hundreds, because its difference
+/// falls by a constant factor.
+///
+/// `converged` is false when `limit` steps were not enough. The result is semidefinite with the right
+/// diagonal in any case, and then only not the nearest one.
+///
+/// `Error::Domain` also for a negative number on the diagonal and for a 0 there beside
+/// other numbers in its row.
+pub fn same_diagonal(a: &Matrix, o: Search) -> Result<Nearest, Error>
+    uses alloc
+    ensures match result {
+        Ok(r) => square(r, a.rows as int),
+        Err(_) => true,
+    };

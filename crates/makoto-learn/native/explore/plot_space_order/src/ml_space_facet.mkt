@@ -1,0 +1,155 @@
+use ml_geometry::drawable;
+use ml_real::{max, min};
+use ml_vec::{extend, push};
+
+pub fn place(x: f64, y: f64, z: f64) -> Place {
+    Place { x: x, y: y, z: z }
+}
+
+pub fn no_facets() -> Facets {
+    Facets { corners: vec_new(), all: vec_new() }
+}
+
+fn empty() -> Facet {
+    Facet {
+        first: 0,
+        count: 0,
+        source: NOBODY,
+        mate: NOBODY,
+        sides: 0,
+        clear: false,
+        at: place(0.0, 0.0, 0.0),
+        a: 0.0,
+        b: 0.0,
+        area: 0.0,
+        bounds: Rect { left: 0.0, bottom: 0.0, right: 0.0, top: 0.0 },
+    }
+}
+
+pub fn facet_at(all: &[Facet], i: usize) -> Facet {
+    if i < all.len() { all[i] } else { empty() }
+}
+
+pub fn corner_at(corners: &[Place], i: usize) -> Place {
+    if i < corners.len() { corners[i] } else { place(0.0, 0.0, 0.0) }
+}
+
+pub fn depth(f: &Facet, x: f64, y: f64) -> f64 {
+    f.at.z + f.a * (x - f.at.x) + f.b * (y - f.at.y)
+}
+
+/// The corner after `i`.
+fn after(corners: &[Place], i: usize) -> Place {
+    let next: usize = i +% 1;
+    corner_at(&corners, if next < corners.len() { next } else { 0 })
+}
+
+fn mean(corners: &[Place]) -> Place {
+    let mut m = place(0.0, 0.0, 0.0);
+    for i in 0..corners.len() {
+        m.x += corners[i].x;
+        m.y += corners[i].y;
+        m.z += corners[i].z;
+    }
+    let n = corners.len() as% f64;
+    place(m.x / n, m.y / n, m.z / n)
+}
+
+/// Twice the areas of the outline seen along the three axes, by the formula of Newell. They are the
+/// components of its normal.
+fn normal(corners: &[Place], from: Place) -> Place {
+    let mut n = place(0.0, 0.0, 0.0);
+    for i in 0..corners.len() {
+        let p = corners[i];
+        let q = after(&corners, i);
+        let px = p.x - from.x;
+        let py = p.y - from.y;
+        let pz = p.z - from.z;
+        let qx = q.x - from.x;
+        let qy = q.y - from.y;
+        let qz = q.z - from.z;
+        n.x += py * qz - pz * qy;
+        n.y += pz * qx - px * qz;
+        n.z += px * qy - py * qx;
+    }
+    n
+}
+
+fn bounds(corners: &[Place]) -> Rect {
+    let mut r = Rect { left: 1e300, bottom: 1e300, right: -1e300, top: -1e300 };
+    for i in 0..corners.len() {
+        r.left = min(r.left, corners[i].x);
+        r.bottom = min(r.bottom, corners[i].y);
+        r.right = max(r.right, corners[i].x);
+        r.top = max(r.top, corners[i].y);
+    }
+    r
+}
+
+/// Whether an outline of the area `area` within `r` is narrower than can be seen.
+fn is_edge_on(area: f64, r: Rect) -> bool {
+    let long = max(r.right - r.left, r.top - r.bottom);
+    !(f64_abs(area) > EDGE_ON * long)
+}
+
+pub fn part(corners: &[Place], first: usize, like: &Facet, sides: u32) -> Option<Facet> {
+    if corners.len() < 3 {
+        return None;
+    }
+    let mut out = like;
+    out.first = first;
+    out.count = corners.len();
+    out.sides = sides;
+    out.area = normal(&corners, corners[0]).z / 2.0;
+    out.bounds = bounds(&corners);
+    if is_edge_on(out.area, out.bounds) {
+        return None;
+    }
+    Some(out)
+}
+
+pub fn add(f: &mut Facets, corners: &[Place], source: usize, sides: u32, clear: bool) -> Result<
+    bool,
+    Error,
+> {
+    if corners.len() < 3 || corners.len() > MOST {
+        return Err(Error::Shape);
+    }
+    for i in 0..corners.len() {
+        let p = corners[i];
+        if !drawable(p.x) || !drawable(p.y) || !drawable(p.z) {
+            return Err(Error::Domain);
+        }
+    }
+    let at = mean(&corners);
+    let n = normal(&corners, at);
+    let mut whole = empty();
+    whole.source = source;
+    whole.clear = clear;
+    whole.at = at;
+    whole.a = 0.0 - n.x / n.z;
+    whole.b = 0.0 - n.y / n.z;
+    let first = f.corners.len();
+    let Some(new) = part(&corners, first, &whole, sides) else {
+        return Ok(false);
+    };
+    extend(&mut f.corners, &corners)?;
+    push(&mut f.all, new)?;
+    Ok(true)
+}
+
+pub fn join_last(f: &mut Facets) {
+    join_ends(&mut f.all);
+}
+
+fn join_ends(all: &mut [Facet]) {
+    let n = all.len();
+    if n < 2 {
+        return;
+    }
+    // Halves on both sides of the diagonal have the same sense.
+    if (all[n - 1].area > 0.0) == (all[n - 2].area > 0.0) {
+        all[n - 1].mate = n - 2;
+        all[n - 2].mate = n - 1;
+    }
+}

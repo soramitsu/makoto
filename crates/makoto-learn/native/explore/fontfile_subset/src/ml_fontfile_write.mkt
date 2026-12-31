@@ -1,0 +1,136 @@
+use ml_sort::argsort;
+use ml_vec::push;
+
+pub fn put_u16(b: &mut Buffer, x: u16) {
+    b.byte((x / 256) as u8);
+    b.byte((x % 256) as u8);
+}
+
+pub fn put_i16(b: &mut Buffer, x: i16) {
+    put_u16(&mut b, x as% u16);
+}
+
+pub fn put_u32(b: &mut Buffer, x: u32) {
+    put_u16(&mut b, (x / 65536) as u16);
+    put_u16(&mut b, (x % 65536) as u16);
+}
+
+/// The sum of the bytes as numbers of 32 bits, with zeros behind the last ones.
+fn checksum(d: &[u8]) -> u32 {
+    let mut sum: u32 = 0;
+    for i in 0..d.len() {
+        let x = d[i] as u32;
+        sum = sum
+            +% match i % 4 {
+                0 => x * 0x1000000,
+                1 => x * 0x10000,
+                2 => x * 0x100,
+                _ => x,
+            };
+    }
+    sum
+}
+
+pub fn assemble(kind: u32, tables: &[Table]) -> Result<Vec<u8>, Error> {
+    let n = tables.len();
+    if n == 0 || n > 64 {
+        return Err(Error::Domain);
+    }
+    let mut b = Buffer::new();
+    put_u32(&mut b, kind);
+    put_u16(&mut b, n as u16);
+    // The largest power of two in `n`, for a search by halves.
+    let mut power: u16 = 1;
+    let mut exponent: u16 = 0;
+    for i in 0..6usize {
+        if (power as usize) * 2 <= n && power < 64 {
+            power = power * 2;
+            exponent = exponent +% 1;
+        }
+    }
+    put_u16(&mut b, power *% 16);
+    put_u16(&mut b, exponent);
+    put_u16(&mut b, ((n as u16) *% 16) -% (power *% 16));
+    let order = by_name(&tables)?;
+    let place = put_rows(&mut b, &tables, &order)?;
+    put_all(&mut b, &tables, &order);
+    let mut out = b.finish()?;
+    if place > 0 {
+        // The sum of the whole file with this number is a fixed one.
+        let rest = 0xB1B0AFBAu32 -% checksum(&out);
+        set(&mut out, place, (rest / 0x1000000) as u8);
+        set(&mut out, place +% 1, (rest / 0x10000 % 256) as u8);
+        set(&mut out, place +% 2, (rest / 0x100 % 256) as u8);
+        set(&mut out, place +% 3, (rest % 256) as u8);
+    }
+    Ok(out)
+}
+
+fn by_name(tables: &[Table]) -> Result<Vec<usize>, Error>
+    uses alloc
+{
+    let mut names: Vec<u64> = vec_new();
+    for i in 0..tables.len() {
+        push(&mut names, tables[i].tag as u64)?;
+    }
+    argsort(&names)
+}
+
+fn put_all(b: &mut Buffer, tables: &[Table], order: &[usize])
+    uses alloc
+{
+    for k in 0..order.len() {
+        let i = order[k];
+        if i < tables.len() {
+            b.text(&tables[i].data);
+            b.repeat(0, padding(tables[i].data.len()));
+        }
+    }
+}
+
+fn set(d: &mut [u8], at: usize, x: u8)
+    ensures d.len() == old(d).len()
+{
+    if at < d.len() {
+        d[at] = x;
+    }
+}
+
+/// The bytes that fill a table up to a multiple of 4.
+fn padding(n: usize) -> usize
+    ensures result < 4
+{
+    (4 - n % 4) % 4
+}
+
+/// Write the list of tables, and return where the checksum of the whole file belongs.
+fn put_rows(b: &mut Buffer, tables: &[Table], order: &[usize]) -> Result<usize, Error>
+    uses alloc
+{
+    let mut at: usize = 12 +% 16 *% tables.len();
+    let mut last: u32 = 0;
+    let mut place: usize = 0;
+    for k in 0..order.len() {
+        let i = order[k];
+        if i >= tables.len() {
+            return Err(Error::Domain);
+        }
+        let size = tables[i].data.len();
+        if tables[i].tag <= last {
+            return Err(Error::Domain);
+        }
+        last = tables[i].tag;
+        if at > 0x7fffffff || size > 0x7fffffff {
+            return Err(Error::Limit);
+        }
+        if last == TAG_HEAD {
+            place = at + 8;
+        }
+        put_u32(&mut b, last);
+        put_u32(&mut b, checksum(&tables[i].data));
+        put_u32(&mut b, at as u32);
+        put_u32(&mut b, size as u32);
+        at = at + size + padding(size);
+    }
+    Ok(place)
+}

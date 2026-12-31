@@ -1,0 +1,244 @@
+use ml_matrix::{is_valid, transposed};
+use ml_matrix_triangular::{Triangle, solve_many};
+use ml_neighbors_kernel::{Rule, measure};
+use ml_real::{INFINITY, frexp, ldexp};
+use ml_vec::row_fits;
+use ml_vector::{all_finite, largest_abs, norm};
+
+/// What a row has to have besides finite coordinates.
+#[derive(Copy)]
+enum Need {
+    Nothing,
+    Length,
+    Variation,
+}
+
+fn need_of(metric: &Metric) -> Need {
+    match metric {
+        Metric::Cosine => Need::Length,
+        Metric::Correlation => Need::Variation,
+        _ => Need::Nothing,
+    }
+}
+
+/// Whether some element differs from `x`.
+fn differs(row: &[f64], x: f64) -> bool {
+    for j in 0..row.len() {
+        if row[j] != x {
+            return true;
+        }
+    }
+    false
+}
+
+fn usable(row: &[f64], need: Need) -> bool {
+    if !all_finite(&row) {
+        return false;
+    }
+    match need {
+        Need::Nothing => true,
+        Need::Length => differs(&row, 0.0),
+        Need::Variation => row.len() > 0 && differs(&row, row[0]),
+    }
+}
+
+fn first_unusable(data: &[f64], rows: usize, cols: usize, need: Need) -> Option<usize>
+    requires data.len() == rows * cols
+    ensures match result {
+        Some(i) => i < rows,
+        None => true,
+    }
+{
+    for i in 0..rows {
+        proof {
+            row_fits(i as int, rows as int, cols as int);
+        }
+        if !usable(&data[i * cols..i * cols + cols], need) {
+            return Some(i);
+        }
+    }
+    None
+}
+
+pub fn unusable(m: &Matrix, metric: &Metric) -> Option<usize> {
+    if !is_valid(&m) {
+        return None;
+    }
+    first_unusable(&m.data, m.rows, m.cols, need_of(&metric))
+}
+
+pub fn copied(metric: &Metric) -> Result<Metric, Error> {
+    match metric {
+        Metric::Euclidean => Ok(Metric::Euclidean),
+        Metric::Manhattan => Ok(Metric::Manhattan),
+        Metric::Chebyshev => Ok(Metric::Chebyshev),
+        Metric::Minkowski(p) => Ok(Metric::Minkowski(p)),
+        Metric::Cosine => Ok(Metric::Cosine),
+        Metric::Correlation => Ok(Metric::Correlation),
+        Metric::Mahalanobis(l) => {
+            let own = ml_matrix::copied(&l)?;
+            Ok(Metric::Mahalanobis(own))
+        }
+    }
+}
+
+pub fn rule_of(metric: &Metric, dims: usize) -> Result<Measure, Error> {
+    match metric {
+        Metric::Euclidean => Ok(measure(Rule::Root, 2.0, dims)),
+        Metric::Manhattan => Ok(measure(Rule::Sum, 1.0, dims)),
+        Metric::Chebyshev => Ok(measure(Rule::Largest, 1.0, dims)),
+        Metric::Minkowski(p) => {
+            if p == 1.0 {
+                return Ok(measure(Rule::Sum, 1.0, dims));
+            }
+            if p == 2.0 {
+                return Ok(measure(Rule::Root, 2.0, dims));
+            }
+            if p == INFINITY {
+                return Ok(measure(Rule::Largest, 1.0, dims));
+            }
+            if p > 1.0 {
+                return Ok(measure(Rule::Power, p, dims));
+            }
+            Err(Error::Domain)
+        }
+        Metric::Cosine => Ok(measure(Rule::Half, 2.0, dims)),
+        Metric::Correlation => Ok(measure(Rule::Half, 2.0, dims)),
+        Metric::Mahalanobis(_) => Ok(measure(Rule::Root, 2.0, dims)),
+    }
+}
+
+/// Bring the largest magnitude of a row near 1 when squares or sums of its elements could
+/// overflow or lose digits. The factor is a power of two.
+fn temper(row: &mut [f64])
+    ensures row.len() == old(row).len()
+{
+    let top = largest_abs(&row);
+    if top > 1e-140 && top < 1e140 {
+        return;
+    }
+    let e = frexp(top).exponent;
+    if e < -2000 || e > 2000 {
+        return;
+    }
+    for j in 0..row.len()
+        invariant row.len() == old(row).len()
+    {
+        row[j] = ldexp(row[j], -e);
+    }
+}
+
+fn subtract_mean(row: &mut [f64])
+    ensures row.len() == old(row).len()
+{
+    let mean = ml_sum::sum(&row) / (row.len() as% f64);
+    for j in 0..row.len()
+        invariant row.len() == old(row).len()
+    {
+        row[j] = row[j] - mean;
+    }
+}
+
+fn divide(row: &mut [f64], by_what: f64)
+    ensures row.len() == old(row).len()
+{
+    for j in 0..row.len()
+        invariant row.len() == old(row).len()
+    {
+        row[j] = row[j] / by_what;
+    }
+}
+
+/// Make a usable row a unit vector, after taking out its mean if `centred`.
+fn direct(row: &mut [f64], centred: bool)
+    ensures row.len() == old(row).len()
+{
+    temper(&mut row);
+    if centred {
+        subtract_mean(&mut row);
+        // The mean was rounded. What is left of it is small and goes in the same way.
+        subtract_mean(&mut row);
+        // The variation can be small against the elements themselves.
+        temper(&mut row);
+    }
+    let length = norm(&row);
+    divide(&mut row, length);
+}
+
+fn direct_all(data: &mut [f64], rows: usize, cols: usize, centred: bool)
+    requires data.len() == rows * cols
+    ensures data.len() == old(data).len()
+{
+    for i in 0..rows
+        invariant data.len() == rows * cols
+        invariant data.len() == old(data).len()
+    {
+        proof {
+            row_fits(i as int, rows as int, cols as int);
+        }
+        direct(&mut data[i * cols..i * cols + cols], centred);
+    }
+}
+
+/// The rows as unit vectors.
+fn directions(m: &Matrix, centred: bool) -> Result<Matrix, Error>
+    uses alloc
+    ensures match result {
+        Ok(r) => shaped(r, m.rows as int, m.cols as int),
+        Err(_) => true,
+    }
+{
+    let mut out = ml_matrix::copied(&m)?;
+    turn(&mut out, m.rows, m.cols, centred);
+    Ok(out)
+}
+
+fn turn(m: &mut Matrix, rows: usize, cols: usize, centred: bool)
+    requires shaped(m, rows as int, cols as int)
+    ensures shaped(m, rows as int, cols as int)
+{
+    direct_all(&mut m.data, rows, cols, centred);
+}
+
+/// `L^-1 x` for every row `x`. The rows are solved together, and each gets the bits that it
+/// gets alone.
+fn whitened(m: &Matrix, l: &Matrix) -> Result<Matrix, Error>
+    uses alloc
+    ensures match result {
+        Ok(r) => shaped(r, m.rows as int, m.cols as int),
+        Err(_) => true,
+    }
+{
+    if l.rows != m.cols || l.cols != m.cols {
+        return Err(Error::Shape);
+    }
+    let columns = transposed(&m)?;
+    let solved = solve_many(
+        &l,
+        Triangle { lower: true, transposed: false, unit: false },
+        &columns,
+    )?;
+    if !all_finite(&solved.data) {
+        return Err(Error::Domain);
+    }
+    transposed(&solved)
+}
+
+pub fn prepared(m: &Matrix, metric: &Metric) -> Result<Matrix, Error> {
+    if !is_valid(&m) {
+        return Err(Error::Shape);
+    }
+    let bad = unusable(&m, &metric);
+    match bad {
+        Some(_) => {
+            return Err(Error::Domain);
+        }
+        None => {}
+    }
+    match metric {
+        Metric::Cosine => directions(&m, false),
+        Metric::Correlation => directions(&m, true),
+        Metric::Mahalanobis(l) => whitened(&m, &l),
+        _ => ml_matrix::copied(&m),
+    }
+}

@@ -1,0 +1,279 @@
+use cmd_entries::Entries;
+use cmd_form::Variant;
+use cmd_hidden_emit::Record;
+use cmd_options::{Hidden, Length, Structure};
+use cmd_outcome::{Layout, Reading, Seen};
+use cmd_rows_emit::Rows;
+use cmd_table::Type;
+use learn_config::Objective;
+use learn_failure::Failure;
+use learn_sample::Bounds;
+use ml_buffer::Buffer;
+use ml_error::Error;
+
+// The fits of networks for graphs and trees. Each fit is compared with the results of the teacher
+// before any code runs.
+
+/// What all fits of a command share.
+pub struct Training {
+    /// The function to imitate, as in `model::predict`.
+    pub teacher: Vec<u8>,
+    /// The parameters of the function to write.
+    pub args: Vec<Vec<u8>>,
+    /// The start of every new name.
+    pub prefix: Vec<u8>,
+    pub max_error: u32,
+    pub objective: Objective,
+    pub structure: Structure,
+    pub hidden: Hidden,
+    pub length: Length,
+    /// The function that ends a sequence, as in `model::stop`, or empty.
+    pub stop: Vec<u8>,
+    /// Whether a proof for all arguments follows.
+    pub total: bool,
+    /// The range of a result that is one integer.
+    pub output: Bounds,
+}
+
+/// The arguments on which the teacher runs.
+pub struct Inputs {
+    /// What the host reads for each row.
+    pub arguments: Vec<Vec<u8>>,
+    /// The vertices of each row.
+    pub nodes: Vec<usize>,
+    /// The number of steps of each row, for a function with such a parameter.
+    pub limits: Option<Vec<usize>>,
+    /// The name of the rows in a report.
+    pub digest: Vec<u8>,
+    pub generated: bool,
+}
+
+/// How a fit did on all rows.
+pub struct Trial {
+    pub family: Vec<u8>,
+    pub capacity: usize,
+    pub rank: Option<usize>,
+    /// The rows without an error, and the integers or bytes without one.
+    pub exact: u64,
+    pub values: u64,
+    pub worst: u64,
+    pub total: u64,
+    pub size: usize,
+    pub accepted: bool,
+    /// The greatest error at any node of a tree.
+    pub subtree: Option<u64>,
+    pub width: Option<u64>,
+    pub hops: Option<u64>,
+}
+
+/// A fit within the budget for errors.
+pub struct Model {
+    pub trial: usize,
+    /// The text of the body without its braces.
+    pub code: Vec<u8>,
+    /// A function that the body calls, or empty.
+    pub helper: Vec<u8>,
+    pub variant: Option<Variant>,
+    pub params: Entries,
+    pub expected: Vec<i64>,
+    pub worst: u64,
+    pub order: [u64; 3],
+    /// What a person reads, as in `gnn`.
+    pub said: Vec<u8>,
+}
+
+pub struct Fit {
+    /// The greatest error that a network may have, and what makes one better than another.
+    pub budget: u32,
+    pub objective: Objective,
+    pub inputs: Inputs,
+    pub layout: Option<Layout>,
+    /// How the results are read.
+    pub reading: Reading,
+    pub labels: Vec<i64>,
+    /// The bytes of each result, if the length is learned.
+    pub lengths: Option<Vec<usize>>,
+    /// The kind of length to learn. A sequence can turn out to need a stream.
+    pub length: Length,
+    pub steps: u64,
+    pub trials: Vec<Trial>,
+    pub models: Vec<Model>,
+}
+
+/// Run the teacher, or the candidate with this number, on the rows. `name` is the function.
+pub fn observed(
+    rows: &[Vec<u8>],
+    nodes: &[usize],
+    name: &[u8],
+    candidate: Option<u64>,
+    l: &Option<Layout>,
+    how: Reading,
+) -> Result<Seen, Failure>
+    uses io, alloc
+    ensures rows.len() != nodes.len() ==> is_err(result);
+
+example observed([], [1], [], None, None, Reading::Integer(Type::U8)) admits Err(
+    Failure { kind: Error::Shape, text: [] },
+);
+example observed([], [1], [], None, None, Reading::Integer(Type::U8)) forbids Ok(
+    Seen { labels: [], lengths: [], steps: 0 },
+);
+
+/// Ask the teacher for the results on the rows. `answer` is the type of a result that is one
+/// integer. No rows at all are an error.
+pub fn started(
+    t: &Option<Training>,
+    rows: Option<Inputs>,
+    l: Option<Layout>,
+    answer: Type,
+) -> Result<Option<Fit>, Failure>
+    uses io, alloc
+    ensures match rows {
+        Some(_) => true,
+        None => is_err(result),
+    };
+
+example started(None, None, None, Type::U8) admits Err(Failure { kind: Error::Shape, text: [] });
+example started(None, None, None, Type::U8) forbids Ok(None);
+
+/// The bytes of row `i`, one vector for each vertex or row of its result.
+pub fn row_labels(f: &Option<Fit>, width: usize) -> Result<Vec<Vec<Vec<u8>>>, Failure>
+    uses alloc
+    ensures width == 0 ==> is_err(result);
+
+example row_labels(None, 0) admits Err(Failure { kind: Error::Shape, text: [] });
+example row_labels(None, 0) forbids Ok([]);
+
+/// A fitted network with its code.
+pub struct Offer {
+    pub family: Vec<u8>,
+    pub capacity: usize,
+    pub width: Option<u64>,
+    pub hops: Option<u64>,
+    pub subtree: Option<u64>,
+    /// The divisor of a numeric model, for a person.
+    pub divisor: Option<i64>,
+    /// Everything that a report says about the network. The fields above are not added to it.
+    pub params: Entries,
+    pub predictions: Vec<i64>,
+    pub code: Vec<u8>,
+    pub helper: Vec<u8>,
+    pub variant: Option<Variant>,
+}
+
+/// Compare a network with the results of the teacher, and keep it if its error is within the
+/// budget. No offer is an error.
+pub fn propose(f: &mut Option<Fit>, x: Option<Offer>) -> Result<(), Failure>
+    uses alloc
+    ensures match x {
+        Some(_) => true,
+        None => is_err(result),
+    };
+
+example propose(None => None, None) admits Err(Failure { kind: Error::Shape, text: [] });
+example propose(None => None, None) forbids Ok(());
+
+/// Whether a network with a hidden state of this width is worth a try. `found` says that a fit is
+/// within the budget already.
+pub fn wanted(hidden: Hidden, width: usize, found: bool) -> bool
+    ensures match hidden {
+        Hidden::Adaptive => result == !found,
+        Hidden::Compare => result,
+        Hidden::Fixed(_) => true,
+    };
+
+example wanted(Hidden::Adaptive, 2, true) == false;
+example wanted(Hidden::Adaptive, 2, true) != true;
+
+/// Whether a hidden state of a single byte is allowed.
+pub fn scalar(hidden: Hidden) -> bool
+    ensures match hidden {
+        Hidden::Fixed(n) => result == (n <= 1),
+        _ => result,
+    };
+
+example scalar(Hidden::Fixed(2)) == false;
+example scalar(Hidden::Fixed(2)) != true;
+
+/// The limits on the rows of each result, for a function with a number of steps.
+pub fn limits(f: &Option<Fit>) -> Result<Option<Vec<usize>>, Failure>
+    uses alloc
+    ensures match f {
+        Some(_) => true,
+        None => match result {
+            Ok(x) => match x {
+                Some(_) => false,
+                None => true,
+            },
+            Err(_) => true,
+        },
+    };
+
+example limits(None) admits Ok(None);
+example limits(None) forbids Ok(Some([]));
+
+/// The integers or bytes of all results.
+pub fn answers(f: &Option<Fit>) -> Result<Vec<i64>, Failure>
+    uses alloc
+    ensures match f {
+        Some(_) => true,
+        None => match result {
+            Ok(v) => v.len() == 0,
+            Err(_) => true,
+        },
+    };
+
+example answers(None) admits Ok([]);
+example answers(None) forbids Ok([1]);
+
+/// The work of the interpreter on the teacher.
+pub fn work(f: &Option<Fit>) -> u64
+    ensures match f {
+        Some(_) => true,
+        None => result == 0,
+    };
+
+example work(None) == 0;
+example work(None) != 1;
+
+/// Whether some network is within the budget.
+pub fn found(f: &Option<Fit>) -> bool
+    ensures match f {
+        Some(_) => true,
+        None => !result,
+    };
+
+example found(None) == false;
+example found(None) != true;
+
+/// The kind of length to learn.
+pub fn learned(f: &Option<Fit>) -> Length
+    ensures match f {
+        Some(_) => true,
+        None => result == Length::Aligned,
+    };
+
+example learned(None) == Length::Aligned;
+example learned(None) != Length::Stop;
+
+/// The order of the models, the best one first. Each trial with a model gets its rank.
+pub fn ordered(f: &mut Option<Fit>) -> Result<Vec<usize>, Failure>
+    uses alloc
+    ensures match old(f) {
+        Some(_) => true,
+        None => match result {
+            Ok(v) => v.len() == 0,
+            Err(_) => true,
+        },
+    };
+
+example ordered(None => None) admits Ok([]);
+example ordered(None => None) forbids Ok([0]);
+
+/// Why no fit is within the budget. `graph` says that the function reads a graph.
+pub fn unfit(f: &Option<Fit>, graph: bool) -> Failure
+    uses alloc
+    ensures result.kind == Error::Memory || result.kind == Error::Domain;
+
+example unfit(None, true) admits Failure { kind: Error::Memory, text: [] };
+example unfit(None, true) forbids Failure { kind: Error::Shape, text: [] };

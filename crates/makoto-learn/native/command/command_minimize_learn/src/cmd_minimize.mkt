@@ -1,0 +1,1483 @@
+use cmd_call::{inquire, text_at};
+use cmd_domain::{load, unbounded};
+use cmd_end::{End, granted, missing, need, over, reason, refused, said, simple, text_of};
+use cmd_goal::{Goal, parse, traced};
+use cmd_host::{Class, Contents, finish, read_saved, request, usage};
+use cmd_integer::{decimal, put_decimal};
+use cmd_json::{Reason, explain, member, put};
+use cmd_kind::{Kind, range};
+use cmd_fields::kind_at;
+use cmd_measure::{Meter, State, evaluate, put_saved};
+use cmd_space::{
+    Bound,
+    Form,
+    Space,
+    featured,
+    put_digits,
+    put_domain,
+    put_json,
+    put_row,
+    put_spreads,
+    put_widths,
+};
+use cmd_trace::{Row, Trace, collect};
+use cmd_types::{head, put_debug, says};
+use cmd_value::{
+    Value,
+    after,
+    contents,
+    count,
+    decode,
+    field,
+    put_bool,
+    put_key,
+    put_list,
+    put_map,
+    put_null,
+    put_text,
+    put_uint,
+    tag,
+    unsigned,
+};
+use learn_failure::{Failure, cloned, closed, plain, refuse};
+use learn_minimize_big::Search;
+use learn_minimize_big_pool::Candidates;
+use learn_minimize_big_shared::Stop;
+use learn_minimize_big_types::{Descent, Guidance, Minimum, Observation};
+use ml_buffer::Buffer;
+use ml_text::{Span, equal};
+use ml_vec::extend;
+
+const SAVE: u8 = 5;
+const DESTINATION: u8 = 6;
+const OPEN: u8 = 7;
+const DESCRIBE: u8 = 8;
+const PUBLISH: u8 = 17;
+
+/// Each JSON node consumes at least one byte of the bounded trace.
+const VALUES: usize = 1073741824;
+
+fn heard<T>(r: Result<T, Error>) -> Result<T, End> {
+    match r {
+        Ok(x) => Ok(x),
+        Err(e) => Err(End::Broken(e)),
+    }
+}
+
+fn fitted<T>(r: Result<T, Failure>) -> Result<T, End> {
+    match r {
+        Ok(x) => Ok(x),
+        Err(f) => Err(End::Refused(f)),
+    }
+}
+
+/// Append argument `i`.
+fn put_argument(args: &[Vec<u8>], i: usize, b: &mut Buffer)
+    uses alloc
+{
+    if i < args.len() {
+        b.text(&args[i]);
+    }
+}
+
+/// The function to minimize, as the host describes it.
+struct Subject {
+    v: Value,
+    /// The node of the function, and that of the list with the names of its types.
+    f: usize,
+    inputs: usize,
+    kind: Kind,
+    output: Vec<u8>,
+    model: Vec<u8>,
+}
+
+/// The type of a result that is one integer.
+fn integer(v: &Value, f: usize) -> Option<Kind> {
+    let k = field(&v, f, "result")?;
+    let kind = kind_at(&v, k)?;
+    if kind == Kind::Bool { None } else { Some(kind) }
+}
+
+fn subject() -> Result<Subject, End>
+    uses io, alloc
+{
+    let v = heard(inquire(DESCRIBE, "minimize", "of", "objective"))?;
+    let v = granted(v)?;
+    let f = need(&v, 0, "function")?;
+    let kind = match integer(&v, f) {
+        Some(kind) => kind,
+        None => {
+            let e = said("--minimize needs a single integer result");
+            return Err(e);
+        }
+    };
+    let fault = heard(text_at(&v, "fault"))?;
+    match fault {
+        Some(s) => {
+            let e = said(&s);
+            return Err(e);
+        }
+        None => {}
+    }
+    let inputs = need(&v, 0, "inputs")?;
+    let k = need(&v, 0, "output")?;
+    let output = text_of(&v, k)?;
+    let k = need(&v, 0, "model")?;
+    let model = text_of(&v, k)?;
+    Ok(Subject { v: v, f: f, inputs: inputs, kind: kind, output: output, model: model })
+}
+
+fn within(b: Bound, n: BigInt) -> bool {
+    let above = match b.0 {
+        Some(low) => low <= n,
+        None => true,
+    };
+    let below = match b.1 {
+        Some(high) => n <= high,
+        None => true,
+    };
+    above && below
+}
+
+/// The values of a type.
+fn full(kind: Kind) -> Bound {
+    let r = range(kind);
+    (r.min, r.max)
+}
+
+/// Refuse a target that the result cannot have.
+fn reachable(g: &Goal, s: &Subject) -> Result<(), End>
+    uses alloc
+{
+    match g.at_most {
+        Some(n) => if !within(full(s.kind), n) {
+            let mut b = Buffer::new();
+            b.text("--at-most ");
+            put_decimal(n, &mut b);
+            b.text(" is outside ");
+            b.text(&s.output);
+            let e = refused(b);
+            return Err(e);
+        },
+        None => {}
+    }
+    Ok(())
+}
+
+/// Append the modes and the types of the parameters.
+fn put_signature(v: &Value, f: usize, b: &mut Buffer)
+    uses alloc
+{
+    let params = match field(&v, f, "params") {
+        Some(k) => k,
+        None => usize::MAX,
+    };
+    let types = match field(&v, f, "types") {
+        Some(k) => k,
+        None => usize::MAX,
+    };
+    let mut at = head(params);
+    for i in 0..count(&v, params) {
+        match field(&v, at, "mode") {
+            Some(k) => match contents(&v, k) {
+                Some(x) => b.text(&v.bytes[x.start..x.end]),
+                None => {}
+            },
+            None => {}
+        }
+        b.byte(32);
+        match field(&v, at, "type") {
+            Some(k) => put_debug(&v, types, k, &mut b),
+            None => {}
+        }
+        b.byte(10);
+        at = after(&v, at);
+    }
+}
+
+/// The end for a guide that the search cannot use.
+fn unfit(args: &[Vec<u8>], g: &Goal, text: &[u8], subject: bool) -> End
+    uses alloc
+{
+    let mut b = Buffer::new();
+    b.text("--guide: ");
+    put_argument(&args, g.guide, &mut b);
+    b.text(&text);
+    if subject {
+        put_argument(&args, g.item, &mut b);
+    }
+    refused(b)
+}
+
+/// The type of the guide's result, if there is a guide.
+fn guided(args: &[Vec<u8>], g: &Goal, s: &Subject) -> Result<Option<Kind>, End>
+    uses io, alloc
+{
+    if g.guide == 0 {
+        return Ok(None);
+    }
+    let v = heard(inquire(DESCRIBE, "minimize", "of", "guide"))?;
+    let fault = heard(text_at(&v, "error"))?;
+    match fault {
+        Some(e) => {
+            let mut b = Buffer::new();
+            b.text("--guide: ");
+            b.text(&e);
+            let e = refused(b);
+            return Err(e);
+        }
+        None => {}
+    }
+    let v = granted(v)?;
+    let f = need(&v, 0, "function")?;
+    let mut mine = Buffer::new();
+    put_signature(&v, f, &mut mine);
+    let mut theirs = Buffer::new();
+    put_signature(&s.v, s.f, &mut theirs);
+    if mine.full || theirs.full {
+        return Err(End::Broken(Error::Memory));
+    }
+    if !equal(&mine.data, &theirs.data) {
+        let e = unfit(&args, &g, " needs the parameters of ", true);
+        return Err(e);
+    }
+    let kind = match integer(&v, f) {
+        Some(kind) => kind,
+        None => {
+            let e = unfit(&args, &g, " needs a single integer result", false);
+            return Err(e);
+        }
+    };
+    let k = need(&v, f, "requires")?;
+    if unsigned(&v, k) != Some(0) {
+        let e = unfit(&args, &g, " cannot have a precondition", false);
+        return Err(e);
+    }
+    let k = need(&v, 0, "reaches")?;
+    if tag(&v, k) != 1 {
+        let e = unfit(&args, &g, " evaluates ", true);
+        return Err(e);
+    }
+    Ok(Some(kind))
+}
+
+/// Refuse to overwrite a file.
+fn free(args: &[Vec<u8>], g: &Goal) -> Result<(), End>
+    uses io, alloc
+{
+    if g.save == 0 {
+        return Ok(());
+    }
+    let v = simple(DESTINATION, "minimize")?;
+    let v = granted(v)?;
+    let k = need(&v, 0, "taken")?;
+    if tag(&v, k) == 1 {
+        return Ok(());
+    }
+    let mut b = Buffer::new();
+    put_argument(&args, g.save, &mut b);
+    b.text(" already exists. Add --resume with the same file to continue it");
+    let e = refused(b);
+    Err(e)
+}
+
+/// The measurements of an earlier search.
+struct Past {
+    rows: Vec<Observation>,
+    /// Those that the new intervals leave out.
+    outside: Vec<Observation>,
+}
+
+/// The integer that a range of the text spells.
+fn spelled(v: &Value, x: Span) -> BigInt {
+    if x.start > x.end || x.end > v.bytes.len() {
+        return 0;
+    }
+    match decimal(&v.bytes[x.start..x.end]) {
+        Some(n) => n,
+        None => 0,
+    }
+}
+
+/// The integer at node `k`, or nothing for null.
+fn ending(v: &Value, k: usize) -> Option<BigInt> {
+    match contents(&v, k) {
+        Some(x) => Some(spelled(&v, x)),
+        None => None,
+    }
+}
+
+fn observation(v: &Value, r: Row) -> Result<Observation, Failure>
+    uses alloc
+{
+    let mut x: Vec<BigInt> = vec_new();
+    if r.input != 0 {
+        let mut at = head(r.input);
+        for i in 0..count(&v, r.input) {
+            let n: BigInt = match ending(&v, at) {
+                Some(n) => n,
+                None => 0,
+            };
+            learn_failure::put(&mut x, n)?;
+            at = after(&v, at);
+        }
+    }
+    let index = match r.index {
+        Some(i) => if i <= usize::MAX as u64 { Some(i as usize) } else { None },
+        None => None,
+    };
+    Ok(Observation { input: x, value: spelled(&v, r.value), index: index })
+}
+
+fn observations(v: &Value, t: &Trace) -> Result<Vec<Observation>, Failure>
+    uses alloc
+{
+    let mut out: Vec<Observation> = vec_new();
+    for i in 0..t.rows.len() {
+        let one = observation(&v, t.rows[i])?;
+        learn_failure::put(&mut out, one)?;
+    }
+    Ok(out)
+}
+
+/// Whether the lists of texts at two nodes are equal.
+fn alike(a: &Value, i: usize, b: &Value, j: usize) -> bool {
+    if count(&a, i) != count(&b, j) {
+        return false;
+    }
+    let mut p = head(i);
+    let mut q = head(j);
+    for k in 0..count(&a, i) {
+        let same = match contents(&b, q) {
+            Some(x) => says(&a, p, &b.bytes[x.start..x.end]),
+            None => false,
+        };
+        if !same {
+            return false;
+        }
+        p = after(&a, p);
+        q = after(&b, q);
+    }
+    true
+}
+
+fn put_contents(v: &Value, k: usize, b: &mut Buffer)
+    uses alloc
+{
+    match contents(&v, k) {
+        Some(x) => b.text(&v.bytes[x.start..x.end]),
+        None => {}
+    }
+}
+
+/// The node of an entry that every saved search has.
+fn entry(v: &Value, key: &[u8]) -> Result<usize, Failure> {
+    match member(&v, 0, &key) {
+        Some(k) => Ok(k),
+        None => Err(plain(Error::Shape)),
+    }
+}
+
+/// The message for a search with another signature.
+fn unlike(v: &Value, inputs: usize, output: usize) -> Failure
+    uses alloc
+{
+    let mut b = Buffer::new();
+    b.text("the saved search has the signature (");
+    let mut at = head(inputs);
+    for i in 0..count(&v, inputs) {
+        if i > 0 {
+            b.text(", ");
+        }
+        put_contents(&v, at, &mut b);
+        at = after(&v, at);
+    }
+    b.text(") -> ");
+    put_contents(&v, output, &mut b);
+    reason(b)
+}
+
+/// Refuse a search of another function.
+fn identical(v: &Value, name: &[u8], s: &Subject) -> Result<(), Failure>
+    uses alloc
+{
+    let item = entry(&v, "item")?;
+    if !says(&v, item, &name) {
+        let mut b = Buffer::new();
+        b.text("the saved search measured ");
+        put_contents(&v, item, &mut b);
+        let e = reason(b);
+        return Err(e);
+    }
+    let inputs = entry(&v, "input_types")?;
+    let output = entry(&v, "output_type")?;
+    if !alike(&v, inputs, &s.v, s.inputs) || !says(&v, output, &s.output) {
+        let e = unlike(&v, inputs, output);
+        return Err(e);
+    }
+    let model = entry(&v, "teacher_model")?;
+    if !says(&v, model, &s.model) {
+        let mut b = Buffer::new();
+        b.text(&name);
+        b.text(" has changed since the search was saved");
+        let e = reason(b);
+        return Err(e);
+    }
+    Ok(())
+}
+
+/// Whether an input has values of these types.
+fn typed(kinds: &[Kind], x: &[BigInt]) -> bool {
+    if x.len() != kinds.len() {
+        return false;
+    }
+    for j in 0..x.len() {
+        if !within(full(kinds[j]), x[j]) {
+            return false;
+        }
+    }
+    true
+}
+
+/// Refuse a measurement that the function cannot have.
+fn possible(rows: &[Observation], space: &Space, output: Kind) -> Result<(), Failure>
+    uses alloc
+{
+    for i in 0..rows.len() {
+        let free = featured(space.form) || rows[i].input.len() == 0;
+        if (!free && !typed(&space.kinds, &rows[i].input)) || !within(full(output), rows[i].value) {
+            let e = refuse(Error::Domain, "a saved measurement does not fit the function's types");
+            return Err(e);
+        }
+    }
+    Ok(())
+}
+
+/// Whether an interval has only values of the type.
+fn fits(axis: Bound, b: Bound) -> bool {
+    let low = match b.0 {
+        Some(n) => within(axis, n),
+        None => axis.0 == None,
+    };
+    let high = match b.1 {
+        Some(n) => within(axis, n),
+        None => axis.1 == None,
+    };
+    low && high
+}
+
+/// The intervals of the saved domain at node `k`.
+fn intervals(v: &Value, k: usize) -> Result<Vec<Bound>, Failure>
+    uses alloc
+{
+    let low = match member(&v, k, "min") {
+        Some(i) => i,
+        None => usize::MAX,
+    };
+    let high = match member(&v, k, "max") {
+        Some(i) => i,
+        None => usize::MAX,
+    };
+    let mut out: Vec<Bound> = vec_new();
+    let mut p = head(low);
+    let mut q = head(high);
+    for i in 0..count(&v, low) {
+        learn_failure::put(&mut out, (ending(&v, p), ending(&v, q)))?;
+        p = after(&v, p);
+        q = after(&v, q);
+    }
+    Ok(out)
+}
+
+/// Refuse intervals with values that the arguments cannot have.
+fn inhabited(kinds: &[Kind], bounds: &[Bound]) -> Result<(), Failure>
+    uses alloc
+{
+    let mut fine = kinds.len() == bounds.len();
+    for j in 0..kinds.len() {
+        if j < bounds.len() && !fits(full(kinds[j]), bounds[j]) {
+            fine = false;
+        }
+    }
+    if fine {
+        return Ok(());
+    }
+    let e = refuse(Error::Domain, "the saved domain does not fit the function's types");
+    Err(e)
+}
+
+/// Whether an input lies in all intervals.
+fn inside(bounds: &[Bound], x: &[BigInt]) -> bool {
+    for j in 0..x.len() {
+        if j < bounds.len() && !within(bounds[j], x[j]) {
+            return false;
+        }
+    }
+    true
+}
+
+/// Take a measurement out of the list.
+fn taken(rows: &mut [Observation], i: usize) -> Observation {
+    let blank = Observation { input: vec_new(), value: 0, index: None };
+    if i < rows.len() {
+        let one = mem_replace(&mut rows[i], blank);
+        return one;
+    }
+    blank
+}
+
+/// Split the measurements into those inside of the intervals and the others.
+fn divided(rows: Vec<Observation>, bounds: &[Bound]) -> Result<Past, Failure>
+    uses alloc
+{
+    let mut rows = rows;
+    let mut kept: Vec<Observation> = vec_new();
+    let mut outside: Vec<Observation> = vec_new();
+    for i in 0..rows.len() {
+        let one = taken(&mut rows, i);
+        if inside(&bounds, &one.input) {
+            learn_failure::put(&mut kept, one)?;
+        } else {
+            learn_failure::put(&mut outside, one)?;
+        }
+    }
+    Ok(Past { rows: kept, outside: outside })
+}
+
+/// Append the domain of a search.
+fn put_place(space: &Space, b: &mut Buffer)
+    uses alloc
+{
+    let n = space.rows.len();
+    put_domain(space.form, &space.bounds, &space.names, &space.least, &space.digest, n, &mut b);
+}
+
+/// Whether every measurement names its candidate correctly.
+fn listed(rows: &[Observation], space: &Space) -> bool {
+    for i in 0..rows.len() {
+        if space.form == Form::Numeric {
+            let same = match rows[i].index {
+                Some(k) => k < space.rows.len() && cmd_set::same(&rows[i].input, &space.rows[k]),
+                None => false,
+            };
+            if !same {
+                return false;
+            }
+        } else if rows[i].input.len() != 0 {
+            return false;
+        }
+    }
+    true
+}
+
+/// The measurements inside of the domain, without the others.
+fn first_rows(rows: Vec<Observation>, n: usize) -> Result<Vec<Observation>, Failure>
+    uses alloc
+{
+    let mut rows = rows;
+    let mut out: Vec<Observation> = vec_new();
+    for i in 0..rows.len() {
+        if i < n {
+            let one = taken(&mut rows, i);
+            learn_failure::put(&mut out, one)?;
+        }
+    }
+    Ok(out)
+}
+
+/// The measurements of a saved search that this one can start from.
+fn reused(v: &Value, t: &Trace, name: &[u8], g: &Goal, s: &Subject, space: &mut Space) -> Result<
+    Past,
+    Failure,
+>
+    uses alloc
+{
+    identical(&v, &name, &s)?;
+    let rows = observations(&v, &t)?;
+    possible(&rows, &space, s.kind)?;
+    let place = entry(&v, "domain")?;
+    let boxed = match member(&v, place, "kind") {
+        Some(k) => says(&v, k, "box"),
+        None => false,
+    };
+    let bounds = if boxed { intervals(&v, place)? } else { vec_new() };
+    if boxed && !featured(space.form) {
+        inhabited(&space.kinds, &bounds)?;
+    }
+    if space.form == Form::Box {
+        if !boxed {
+            let e = refuse(Error::Domain, "the saved search needs its --inputs file");
+            return Err(e);
+        }
+        if g.bounds == 0 {
+            let gone = mem_replace(&mut space.bounds, bounds);
+        }
+        return divided(rows, &space.bounds);
+    }
+    if boxed {
+        let e = refuse(Error::Domain, "the saved search did not use --inputs");
+        return Err(e);
+    }
+    let mut mine = Buffer::new();
+    put_place(&space, &mut mine);
+    let mut theirs = Buffer::new();
+    put(&v, place, &mut theirs);
+    if mine.full || theirs.full {
+        return Err(plain(Error::Memory));
+    }
+    if !equal(&mine.data, &theirs.data) {
+        let e = refuse(Error::Domain, "--inputs differs from the saved candidates");
+        return Err(e);
+    }
+    let kept = first_rows(rows, t.inside)?;
+    if !listed(&kept, &space) {
+        let e = refuse(Error::Domain, "a saved input differs from its candidate");
+        return Err(e);
+    }
+    Ok(Past { rows: kept, outside: vec_new() })
+}
+
+/// The contents of the saved search.
+fn reread(path: &[u8]) -> Result<Vec<u8>, End>
+    uses io, alloc
+{
+    let file = heard(read_saved(&path))?;
+    let mut b = Buffer::new();
+    b.text("cannot resume: ");
+    match file {
+        Contents::Bytes(s) => {
+            return Ok(s);
+        }
+        Contents::Failed(e) => {
+            b.text("cannot read ");
+            b.text(&path);
+            b.text(": ");
+            b.text(&e);
+        }
+        Contents::Over => {
+            b.text(&path);
+            b.text(": exceeds 1 GiB");
+        }
+    }
+    let e = refused(b);
+    Err(e)
+}
+
+fn past(args: &[Vec<u8>], g: &Goal, s: &Subject, space: &mut Space) -> Result<Past, End>
+    uses io, alloc
+{
+    if g.resume == 0 {
+        return Ok(Past { rows: vec_new(), outside: vec_new() });
+    }
+    if g.resume >= args.len() || g.item >= args.len() {
+        let e = missing();
+        return Err(e);
+    }
+    let bytes = reread(&args[g.resume])?;
+    let mut why = Buffer::new();
+    why.text("cannot resume: ");
+    why.text(&args[g.resume]);
+    why.text(": ");
+    let v = match cmd_json::parse(&bytes, VALUES) {
+        Ok(v) => v,
+        Err(e) => {
+            if e.reason == Reason::Memory {
+                return Err(End::Broken(Error::Memory));
+            }
+            if e.reason == Reason::Count {
+                why.text("too large for the Makoto learner");
+            } else {
+                why.text("not a saved search (");
+                explain(&bytes, e, &mut why);
+                why.byte(41);
+            }
+            let e = refused(why);
+            return Err(e);
+        }
+    };
+    let trace = collect(&v, &mut why);
+    let t = match trace {
+        Some(t) => t,
+        None => {
+            let e = refused(why);
+            return Err(e);
+        }
+    };
+    let split = reused(&v, &t, &args[g.item], &g, &s, &mut space);
+    match split {
+        Ok(p) => Ok(p),
+        Err(f) => {
+            if f.kind != Error::Domain {
+                return Err(End::Refused(f));
+            }
+            let mut b = Buffer::new();
+            b.text("cannot resume: ");
+            b.text(&f.text);
+            let e = refused(b);
+            Err(e)
+        }
+    }
+}
+
+/// The first of the least measurements.
+fn lowest(rows: &[Observation]) -> Option<usize> {
+    let mut best: Option<usize> = None;
+    for i in 0..rows.len() {
+        let better = match best {
+            Some(k) => k < rows.len() && rows[i].value < rows[k].value,
+            None => true,
+        };
+        if better {
+            best = Some(i);
+        }
+    }
+    best
+}
+
+/// Measure the best saved input again. The result must not rest on a value that only a file
+/// claims.
+fn recheck(name: &[u8], rows: &[Observation], m: &mut Meter) -> Result<(), End>
+    uses io, alloc
+{
+    let k = match lowest(&rows) {
+        Some(k) => k,
+        None => {
+            return Ok(());
+        }
+    };
+    if k >= rows.len() {
+        return Ok(());
+    }
+    let done = evaluate(&mut m, &rows[k].input, rows[k].index);
+    let y = fitted(done)?;
+    if y == rows[k].value {
+        return Ok(());
+    }
+    let mut b = Buffer::new();
+    b.text("cannot resume: ");
+    b.text(&name);
+    b.text(" returned ");
+    put_decimal(y, &mut b);
+    b.text(" for the best saved input, not ");
+    put_decimal(rows[k].value, &mut b);
+    let e = refused(b);
+    Err(e)
+}
+
+/// Append a finished part to a long text.
+fn join(out: &mut Vec<u8>, part: Buffer) -> Result<(), End>
+    uses alloc
+{
+    if part.full {
+        return Err(End::Broken(Error::Memory));
+    }
+    let done = extend(&mut out, &part.data);
+    heard(done)
+}
+
+/// Append an entry of the saved search, whose value is encoded in `value`.
+fn put_entry(out: &mut Vec<u8>, key: &[u8], value: Buffer) -> Result<(), End>
+    uses alloc
+{
+    let bytes = fitted(closed(value))?;
+    let v = match decode(bytes) {
+        Ok(v) => v,
+        Err(_) => {
+            return Err(End::Broken(Error::Memory));
+        }
+    };
+    let mut b = Buffer::new();
+    b.text(",\n\"");
+    b.text(&key);
+    b.text("\": ");
+    put_json(&v, 0, &mut b);
+    join(&mut out, b)
+}
+
+/// The start of the saved search, up to its measurements.
+fn heading(args: &[Vec<u8>], g: &Goal, s: &Subject, space: &Space) -> Result<Vec<u8>, End>
+    uses alloc
+{
+    let mut out: Vec<u8> = vec_new();
+    let mut b = Buffer::new();
+    b.text("{\n\"schema\": \"makoto.learn.observations.v1\"");
+    join(&mut out, b)?;
+    if g.item >= args.len() {
+        return Err(End::Refused(plain(Error::Shape)));
+    }
+    let mut b = Buffer::new();
+    put_text(&mut b, &args[g.item]);
+    put_entry(&mut out, "item", b)?;
+    let mut b = Buffer::new();
+    put_text(&mut b, &s.model);
+    put_entry(&mut out, "teacher_model", b)?;
+    let mut b = Buffer::new();
+    put(&s.v, s.inputs, &mut b);
+    put_entry(&mut out, "input_types", b)?;
+    let mut b = Buffer::new();
+    put_text(&mut b, &s.output);
+    put_entry(&mut out, "output_type", b)?;
+    let mut b = Buffer::new();
+    if g.guide != 0 && g.guide < args.len() {
+        put_text(&mut b, &args[g.guide]);
+    } else {
+        put_null(&mut b);
+    }
+    put_entry(&mut out, "guide", b)?;
+    let mut b = Buffer::new();
+    put_place(&space, &mut b);
+    put_entry(&mut out, "domain", b)?;
+    let mut b = Buffer::new();
+    b.text(",\n\"observations\": [");
+    join(&mut out, b)?;
+    Ok(out)
+}
+
+/// Append measurements as lines.
+fn put_lines(out: &mut Vec<u8>, rows: &[Observation]) -> Result<(), End>
+    uses alloc
+{
+    for i in 0..rows.len() {
+        let mut b = Buffer::new();
+        if i > 0 {
+            b.byte(44);
+        }
+        b.byte(10);
+        put_saved(rows[i].index, &rows[i].input, rows[i].value, &mut b);
+        join(&mut out, b)?;
+    }
+    Ok(())
+}
+
+/// Have the host write the file. `what` says which part of it the text is.
+fn save(what: &[u8], text: &[u8]) -> Result<Option<Vec<u8>>, End>
+    uses io, alloc
+{
+    let mut b = Buffer::new();
+    put_map(&mut b, 3);
+    put_key(&mut b, "mode");
+    put_text(&mut b, "minimize");
+    put_key(&mut b, "text");
+    put_text(&mut b, &text);
+    put_key(&mut b, "what");
+    put_text(&mut b, &what);
+    let v = heard(request(SAVE, b))?;
+    heard(text_at(&v, "error"))
+}
+
+/// Write the file with the measurements that the search starts from.
+fn begin(args: &[Vec<u8>], g: &Goal, s: &Subject, space: &Space, p: &Past) -> Result<(), End>
+    uses io, alloc
+{
+    if g.save == 0 {
+        return Ok(());
+    }
+    let mut out = heading(&args, &g, &s, &space)?;
+    put_lines(&mut out, &p.rows)?;
+    let mut b = Buffer::new();
+    b.text("\n],\n\"outside_domain\": [");
+    join(&mut out, b)?;
+    put_lines(&mut out, &p.outside)?;
+    let mut b = Buffer::new();
+    b.text("\n]\n}\n");
+    join(&mut out, b)?;
+    let lost = save("file", &out)?;
+    match lost {
+        Some(e) => {
+            let e = said(&e);
+            Err(e)
+        }
+        None => Ok(()),
+    }
+}
+
+/// Whether the search uses integers of any size.
+fn exact(g: &Goal, s: &Subject, space: &Space) -> bool {
+    traced(&g) || s.kind == Kind::BigInt || s.kind == Kind::BigUint || unbounded(&space.kinds)
+}
+
+fn types(kinds: &[Kind]) -> Result<Vec<Kind>, Failure>
+    uses alloc
+{
+    let mut out: Vec<Kind> = vec_new();
+    for j in 0..kinds.len() {
+        learn_failure::put(&mut out, kinds[j])?;
+    }
+    Ok(out)
+}
+
+fn ends(bounds: &[Bound]) -> Result<Vec<Bound>, Failure>
+    uses alloc
+{
+    let mut out: Vec<Bound> = vec_new();
+    for j in 0..bounds.len() {
+        learn_failure::put(&mut out, bounds[j])?;
+    }
+    Ok(out)
+}
+
+fn copied(rows: &[Vec<BigInt>]) -> Result<Vec<Vec<BigInt>>, Failure>
+    uses alloc
+{
+    let mut out: Vec<Vec<BigInt>> = vec_new();
+    for i in 0..rows.len() {
+        let one = cloned::<BigInt>(&rows[i])?;
+        learn_failure::put(&mut out, one)?;
+    }
+    Ok(out)
+}
+
+/// What measures the inputs. It takes the arguments with features from `space`.
+fn meter(
+    args: &[Vec<u8>],
+    g: &Goal,
+    s: &Subject,
+    guide: Option<Kind>,
+    space: &mut Space,
+    started: bool,
+) -> Result<Meter, End>
+    uses alloc
+{
+    if g.item >= args.len() {
+        return Err(End::Refused(plain(Error::Shape)));
+    }
+    let item = fitted(cloned::<u8>(&args[g.item]))?;
+    let kinds = fitted(types(&space.kinds))?;
+    let rows = if featured(space.form) { vec_new() } else { fitted(copied(&space.rows))? };
+    let encoded = mem_replace(&mut space.encoded, vec_new());
+    let state = State {
+        item: item,
+        kinds: kinds,
+        output: s.kind,
+        guide: guide,
+        rows: rows,
+        encoded: encoded,
+        save: g.save != 0,
+        started: started,
+    };
+    Ok(Meter { state: Some(state) })
+}
+
+/// The measurements as a search over intervals takes them.
+fn placed(rows: &[Observation]) -> Result<Vec<(Vec<BigInt>, BigInt)>, Failure>
+    uses alloc
+{
+    let mut out: Vec<(Vec<BigInt>, BigInt)> = vec_new();
+    for i in 0..rows.len() {
+        let x = cloned::<BigInt>(&rows[i].input)?;
+        learn_failure::put(&mut out, (x, rows[i].value))?;
+    }
+    Ok(out)
+}
+
+/// The measurements as a search over rows takes them.
+fn counted(rows: &[Observation]) -> Result<Vec<(usize, BigInt)>, Failure>
+    uses alloc
+{
+    let mut out: Vec<(usize, BigInt)> = vec_new();
+    for i in 0..rows.len() {
+        match rows[i].index {
+            Some(k) => learn_failure::put(&mut out, (k, rows[i].value))?,
+            None => {}
+        }
+    }
+    Ok(out)
+}
+
+/// The least values of the coordinates or features, from which machine integers are counted.
+fn origin(space: &Space) -> Result<Vec<BigInt>, Failure>
+    uses alloc
+{
+    let mut out: Vec<BigInt> = vec_new();
+    if featured(space.form) {
+        for j in 0..space.least.len() {
+            learn_failure::put(&mut out, 0)?;
+        }
+        return Ok(out);
+    }
+    for j in 0..space.kinds.len() {
+        let low: BigInt = match full(space.kinds[j]).0 {
+            Some(n) => n,
+            None => 0,
+        };
+        learn_failure::put(&mut out, low)?;
+    }
+    Ok(out)
+}
+
+fn searched(g: &Goal, s: &Subject, space: &Space, guide: bool, p: &Past, m: Meter) -> Result<
+    Minimum,
+    Failure,
+>
+    uses io, alloc
+{
+    let floor = full(s.kind).0;
+    if !exact(&g, &s, &space) {
+        let floor: BigInt = match floor {
+            Some(n) => n,
+            None => 0,
+        };
+        if space.form == Form::Box {
+            return cmd_fixed::over_box(m, &space.bounds, floor, g.probes, g.at_most);
+        }
+        let least = origin(&space)?;
+        return cmd_fixed::over_rows(m, &space.rows, &least, floor, g.probes, g.at_most);
+    }
+    if space.form == Form::Box {
+        let bounds = ends(&space.bounds)?;
+        let prior = placed(&p.rows)?;
+        let one = Search {
+            bounds: bounds,
+            budget: g.probes,
+            target: g.at_most,
+            floor: floor,
+            prior: prior,
+            guide: guide,
+        };
+        return cmd_big::over_box(m, one);
+    }
+    let prior = counted(&p.rows)?;
+    let one = Candidates {
+        budget: g.probes,
+        target: g.at_most,
+        floor: floor,
+        prior: prior,
+        guide: guide,
+    };
+    cmd_big::over_rows(m, one, &space.rows)
+}
+
+/// The end for a search that failed. The host keeps what the function did return.
+fn broken(g: &Goal, f: Failure) -> End
+    uses io, alloc
+{
+    if g.save == 0 || f.kind != Error::Domain || f.text.len() == 0 {
+        return End::Refused(f);
+    }
+    let lost = match save("end", "") {
+        Ok(t) => t,
+        Err(e) => {
+            return e;
+        }
+    };
+    let mut b = Buffer::new();
+    b.text(&f.text);
+    match lost {
+        Some(e) => {
+            b.text(". Also, ");
+            b.text(&e);
+        }
+        None => b.text(". Earlier measurements were saved"),
+    }
+    refused(b)
+}
+
+/// Append why the search ended.
+fn put_stop(stop: Stop, b: &mut Buffer)
+    uses alloc
+{
+    match stop {
+        Stop::Target => b.text("target"),
+        Stop::LowerBound => b.text("type-minimum"),
+        Stop::Exhausted => b.text("exhausted"),
+        Stop::Budget => b.text("budget"),
+    }
+}
+
+/// Append where a measurement is.
+fn put_location(o: &Observation, features: bool, b: &mut Buffer)
+    uses alloc
+{
+    match o.index {
+        Some(i) => {
+            b.text("input row ");
+            b.uint(i as u64);
+            if !features {
+                b.byte(32);
+            }
+        }
+        None => {}
+    }
+    if features {
+        return;
+    }
+    b.byte(91);
+    for j in 0..o.input.len() {
+        if j > 0 {
+            b.text(", ");
+        }
+        put_decimal(o.input[j], &mut b);
+    }
+    b.byte(93);
+}
+
+/// The result for people.
+fn told(
+    args: &[Vec<u8>],
+    g: &Goal,
+    features: bool,
+    r: &Minimum,
+    met: Option<bool>,
+    checked: bool,
+) -> Buffer
+    uses alloc
+{
+    let mut b = Buffer::new();
+    b.text("Best measured ");
+    put_argument(&args, g.item, &mut b);
+    if r.best < r.observations.len() {
+        b.text(" output ");
+        put_decimal(r.observations[r.best].value, &mut b);
+        b.text(" at ");
+        put_location(&r.observations[r.best], features, &mut b);
+    }
+    let new = r.observations.len() -% r.reused;
+    b.text(" after ");
+    b.uint(new as u64);
+    if g.resume != 0 {
+        b.text(" new");
+    }
+    b.text(" evaluation");
+    if new != 1 {
+        b.byte(115);
+    }
+    if g.resume != 0 {
+        b.text(" and ");
+        b.uint(r.reused as u64);
+        b.text(" saved");
+    }
+    b.text(" (");
+    put_stop(r.stop, &mut b);
+    b.text(").\n");
+    if checked {
+        b.text("The best saved input was measured again and gave the same output.\n");
+    }
+    match r.guidance {
+        Some(w) => {
+            b.text("Evaluated the guide ");
+            put_argument(&args, g.guide, &mut b);
+            b.byte(32);
+            b.uint(w.evaluations as u64);
+            b.text(" times. Inputs it proposed: ");
+            b.uint(w.proposals as u64);
+            b.text(", of which improved the result: ");
+            b.uint(w.improvements as u64);
+            b.text(".\n");
+        }
+        None => {}
+    }
+    match r.descent {
+        Some(_) => {
+            b.text("The output was still falling at the farthest inputs measured, ");
+            b.text("so it may have no minimum.\n");
+        }
+        None => {}
+    }
+    match g.at_most {
+        Some(n) => {
+            b.text("Target of at most ");
+            put_decimal(n, &mut b);
+            if met == Some(true) {
+                b.text(" met.\n");
+            } else {
+                b.text(" missed.\n");
+            }
+        }
+        None => {}
+    }
+    b
+}
+
+fn put_index(index: Option<usize>, b: &mut Buffer)
+    uses alloc
+{
+    put_key(&mut b, "index");
+    match index {
+        Some(i) => put_uint(&mut b, i as u64),
+        None => put_null(&mut b),
+    }
+}
+
+/// Append the best measurement.
+fn put_best(o: &Observation, features: bool, b: &mut Buffer)
+    uses alloc
+{
+    put_map(&mut b, 3);
+    put_index(o.index, &mut b);
+    put_key(&mut b, "input");
+    if features {
+        put_null(&mut b);
+    } else {
+        put_row(&o.input, &mut b);
+    }
+    put_key(&mut b, "value");
+    put_digits(o.value, &mut b);
+}
+
+/// Append a measurement of the model.
+fn put_measured(o: &Observation, features: bool, b: &mut Buffer)
+    uses alloc
+{
+    put_map(&mut b, 3);
+    if features {
+        put_key(&mut b, "features");
+        put_row(&o.input, &mut b);
+    }
+    put_index(o.index, &mut b);
+    if !features {
+        put_key(&mut b, "input");
+        put_row(&o.input, &mut b);
+    }
+    put_key(&mut b, "value");
+    put_digits(o.value, &mut b);
+}
+
+fn put_guidance(w: &Guidance, b: &mut Buffer)
+    uses alloc
+{
+    put_map(&mut b, 4);
+    put_key(&mut b, "evaluations");
+    put_uint(&mut b, w.evaluations as u64);
+    put_key(&mut b, "improvements");
+    put_uint(&mut b, w.improvements as u64);
+    put_key(&mut b, "minimizer");
+    match w.start {
+        Some(x) => put_row(&x, &mut b),
+        None => put_null(&mut b),
+    }
+    put_key(&mut b, "proposals");
+    put_uint(&mut b, w.proposals as u64);
+}
+
+fn put_descent(d: &Descent, b: &mut Buffer)
+    uses alloc
+{
+    put_map(&mut b, 2);
+    put_key(&mut b, "coordinates");
+    put_list(&mut b, d.axes.len());
+    for j in 0..d.axes.len() {
+        put_uint(&mut b, d.axes[j] as u64);
+    }
+    put_key(&mut b, "improvements");
+    put_uint(&mut b, d.steps as u64);
+}
+
+/// The entries of the report before the model.
+fn first_part(g: &Goal, space: &Space, r: &Minimum) -> Buffer
+    uses alloc
+{
+    let mut b = Buffer::new();
+    put_map(&mut b, 11);
+    put_key(&mut b, "at_most");
+    match g.at_most {
+        Some(n) => put_digits(n, &mut b),
+        None => put_null(&mut b),
+    }
+    put_key(&mut b, "best");
+    if r.best < r.observations.len() {
+        put_best(&r.observations[r.best], featured(space.form), &mut b);
+    } else {
+        put_null(&mut b);
+    }
+    put_key(&mut b, "budget");
+    put_uint(&mut b, g.probes as u64);
+    put_key(&mut b, "domain");
+    put_place(&space, &mut b);
+    put_key(&mut b, "evaluations");
+    put_uint(&mut b, (r.observations.len() -% r.reused) as u64);
+    put_key(&mut b, "guide");
+    match r.guidance {
+        Some(w) => put_guidance(&w, &mut b),
+        None => put_null(&mut b),
+    }
+    b
+}
+
+/// Append the name of the model of a search.
+fn put_family(exact: bool, form: Form, b: &mut Buffer)
+    uses alloc
+{
+    if exact {
+        if form == Form::Box {
+            put_text(&mut b, "big-models-v2");
+        } else {
+            put_text(&mut b, "big-pool-v2");
+        }
+    } else if form == Form::Box {
+        put_text(&mut b, "nearest-lines-v1");
+    } else {
+        put_text(&mut b, "nearest-pool-v1");
+    }
+}
+
+/// The entries of the report after the measurements.
+fn last_part(
+    g: &Goal,
+    space: &Space,
+    r: &Minimum,
+    met: Option<bool>,
+    checked: bool,
+    outside: usize,
+) -> Buffer
+    uses alloc
+{
+    let mut b = Buffer::new();
+    put_key(&mut b, "spans");
+    if space.form == Form::Box {
+        put_widths(&space.bounds, &mut b);
+    } else {
+        put_spreads(&space.rows, &mut b);
+    }
+    put_key(&mut b, "resumed");
+    if g.resume == 0 {
+        put_null(&mut b);
+    } else {
+        put_map(&mut b, 3);
+        put_key(&mut b, "observations");
+        put_uint(&mut b, r.reused as u64);
+        put_key(&mut b, "outside_domain");
+        put_uint(&mut b, outside as u64);
+        put_key(&mut b, "rechecks");
+        put_uint(&mut b, if checked { 1 } else { 0 });
+    }
+    put_key(&mut b, "stop");
+    let mut stop = Buffer::new();
+    put_stop(r.stop, &mut stop);
+    put_text(&mut b, &stop.data);
+    put_key(&mut b, "target_met");
+    match met {
+        Some(x) => put_bool(&mut b, x),
+        None => put_null(&mut b),
+    }
+    put_key(&mut b, "unbounded_evidence");
+    match r.descent {
+        Some(d) => put_descent(&d, &mut b),
+        None => put_null(&mut b),
+    }
+    b
+}
+
+/// The encoded report.
+fn reported(
+    g: &Goal,
+    exact: bool,
+    space: &Space,
+    r: &Minimum,
+    met: Option<bool>,
+    checked: bool,
+    outside: usize,
+) -> Result<Vec<u8>, End>
+    uses alloc
+{
+    let mut out: Vec<u8> = vec_new();
+    join(&mut out, first_part(&g, &space, &r))?;
+    let mut b = Buffer::new();
+    put_key(&mut b, "model");
+    put_map(&mut b, 3);
+    put_key(&mut b, "family");
+    put_family(exact, space.form, &mut b);
+    put_key(&mut b, "observations");
+    put_list(&mut b, r.observations.len());
+    join(&mut out, b)?;
+    for i in 0..r.observations.len() {
+        let mut b = Buffer::new();
+        put_measured(&r.observations[i], featured(space.form), &mut b);
+        join(&mut out, b)?;
+    }
+    join(&mut out, last_part(&g, &space, &r, met, checked, outside))?;
+    Ok(out)
+}
+
+/// Hand over the result and end the command.
+fn publish(report: &[u8], text: &[u8], class: Class) -> Result<(), End>
+    uses io, alloc
+{
+    let mut b = Buffer::new();
+    put_map(&mut b, 3);
+    put_key(&mut b, "mode");
+    put_text(&mut b, "minimize");
+    put_key(&mut b, "report");
+    b.text(&report);
+    put_key(&mut b, "text");
+    put_text(&mut b, &text);
+    let v = heard(request(PUBLISH, b))?;
+    let done = granted(v)?;
+    let ended = finish(class);
+    heard(ended)
+}
+
+fn found(args: &[Vec<u8>], g: &Goal, human: bool) -> Result<(), End>
+    uses io, alloc
+{
+    let v = simple(OPEN, "minimize")?;
+    let v = granted(v)?;
+    let s = subject()?;
+    reachable(&g, &s)?;
+    let guide = guided(&args, &g, &s)?;
+    let big = s.kind == Kind::BigInt || s.kind == Kind::BigUint;
+    let loaded = load(&args, g.inputs, g.bounds, traced(&g) || big, &s.v, s.f);
+    let mut space = fitted(loaded)?;
+    free(&args, &g)?;
+    let p = past(&args, &g, &s, &mut space)?;
+    let some = p.rows.len() > 0;
+    let mut m = meter(&args, &g, &s, guide, &mut space, some)?;
+    if g.item < args.len() {
+        recheck(&args[g.item], &p.rows, &mut m)?;
+    }
+    begin(&args, &g, &s, &space, &p)?;
+    let r = match searched(&g, &s, &space, guide != None, &p, m) {
+        Ok(r) => r,
+        Err(f) => {
+            let e = broken(&g, f);
+            return Err(e);
+        }
+    };
+    let met = match g.at_most {
+        Some(n) => Some(r.best < r.observations.len() && r.observations[r.best].value <= n),
+        None => None,
+    };
+    let report = reported(&g, exact(&g, &s, &space), &space, &r, met, some, p.outside.len())?;
+    let text = if human {
+        fitted(closed(told(&args, &g, featured(space.form), &r, met, some)))?
+    } else {
+        vec_new()
+    };
+    // The host prints the result, and then this command fails when it misses its target.
+    publish(&report, &text, if met == Some(false) { Class::Failure } else { Class::Success })
+}
+
+fn command(args: &[Vec<u8>], human: bool) -> Result<(), Error>
+    uses io, alloc
+{
+    let mut why = Buffer::new();
+    let read = parse(&args, &mut why);
+    let g = match read {
+        Some(g) => g,
+        None => {
+            if why.full {
+                return Err(Error::Memory);
+            }
+            return usage(&why.data);
+        }
+    };
+    match found(&args, &g, human) {
+        Ok(_) => Ok(()),
+        Err(e) => over(e),
+    }
+}
+
+pub fn minimize(args: &[Vec<u8>], human: bool) -> Result<(), Error> {
+    let done = command(&args, human);
+    // Only a refused reservation has its own exit status.
+    let failed: u8 = match done {
+        Ok(_) => 0,
+        Err(e) => if e == Error::Memory { 1 } else { 2 },
+    };
+    if failed == 0 {
+        return Ok(());
+    }
+    if failed == 1 {
+        return Err(Error::Memory);
+    }
+    Err(Error::Io(-5))
+}

@@ -40,6 +40,14 @@ mkdir -p "$kit/selfhost" "$kit/$kernel" "$kit/$library" "$kit/$unicode" "$kit/$f
 cp "$flate/flate_crc.mkt" "$flate/flate_crc.spec.mkt" "$kit/$flate/"
 cp "$unicode/ue_tables.mkt" "$unicode/ue_tables.spec.mkt" "$kit/$unicode/"
 mkdir -p "$kit/selfhost/maintainer/arithmetic" "$kit/std/collections/tests"
+cp -R selfhost/word-cases "$kit/selfhost/"
+cp selfhost/maintainer/message_arms.mkt "$kit/selfhost/maintainer/"
+cp -R selfhost/maintainer/imported_teacher "$kit/selfhost/maintainer/"
+cp -R selfhost/maintainer/nominal_teachers "$kit/selfhost/maintainer/"
+cp selfhost/maintainer/signed_copy_error.mkt selfhost/maintainer/signed_reserved.mkt "$kit/selfhost/maintainer/"
+cp -R selfhost/maintainer/signed_filled "$kit/selfhost/maintainer/"
+cp -R selfhost/maintainer/record_key "$kit/selfhost/maintainer/"
+cp -R selfhost/maintainer/indexed_key "$kit/selfhost/maintainer/"
 cp std/collections/tests/owned.mkt "$kit/std/collections/tests/"
 for module in leb128 symbolic_bytes big_endian binary_io byte_ranges bytes cartesian \
     cmp json shell_words xorshift64 arm64_flags partial_bits utf8 little_endian file_buffer \

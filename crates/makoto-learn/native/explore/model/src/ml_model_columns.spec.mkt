@@ -1,0 +1,64 @@
+use ml_error::Error;
+use ml_matrix::Matrix;
+
+/// Which columns of a design are combinations of the columns before them.
+///
+/// A column counts as such a combination, and is *aliased*, in two cases. What is left of it is
+/// its part after the projection on the kept columns before it.
+///
+/// 1. What is left has at most `tolerance` times the norm of the column.
+/// 2. What is left has at most the size of rounding errors: `max(rows, columns) 2^-52` times the
+///    norm of the column and the norms of the terms `x_i a_i` of its projection, all added up. A
+///    `tolerance` below that factor takes its place.
+///
+/// The second case is needed for a column that is a small difference of two large ones. The
+/// rounding errors that are left of it have the size of the large ones, and beside its own norm
+/// they can look like a part of its own.
+///
+/// So the first columns stay: the intercept before a constant column, and the first copy of a
+/// column that appears twice. The units of the columns do not matter. The columns are taken in
+/// their own order, unlike in `ml_qr::factor_pivoted`, because the order of a design says which
+/// columns the analyst wants to keep.
+
+pub struct Choice {
+    /// The positions of the kept columns, in increasing order.
+    pub kept: Vec<usize>,
+    /// The positions of the others.
+    pub aliased: Vec<usize>,
+    /// The least part that was left of a kept column, relative to its norm. 1 without columns.
+    pub weakest: f64,
+    /// The greatest part that was left of an aliased column, relative to its norm. 0 when there is
+    /// none. In the second case it can be large beside `weakest`.
+    pub strongest: f64,
+}
+
+/// Choose from the triangle `r` of the QR factorization of a design with `rows` rows and its
+/// columns in order, as `ml_qr::upper` gives it. `r` has the same products of columns as the
+/// design.
+///
+/// Where the line lies for columns that are independent but nearly dependent was measured with the
+/// tolerance `rank_tolerance(rows, columns)` and with columns of norm 1: all of 693 designs with
+/// condition numbers up to 10^13 kept their columns, and 4 of 100 with the condition number 10^14
+/// lost one. Of 3,584 designs with a column that is a rounded combination of others none kept it.
+pub fn choose_among(r: &Matrix, rows: usize, tolerance: f64) -> Result<Choice, Error>
+    uses alloc;
+
+/// `choose_among` for columns that were changed before the factorization, for example centred.
+/// `sizes[j]` is the norm that column `j` had before, with the same weights of the rows. A size
+/// below the norm of the column in `r` counts as that norm, so `choose_among` is the same with
+/// sizes of 0.
+///
+/// An element `x - mean` has the rounding errors of `x`. For a column of years from 2000 to 2010
+/// they have the size of 2000, not that of the differences. So the second case takes the sizes in
+/// place of the norms: `max(rows, columns) 2^-52` times the size of the column and the sizes of its
+/// terms `x_i a_i`. The first case is unchanged.
+///
+/// `Error::Shape` unless there is a size for each column, and `Error::Domain` for a size that is
+/// negative or not finite.
+pub fn choose_sized(r: &Matrix, sizes: &[f64], rows: usize, tolerance: f64) -> Result<Choice, Error>
+    uses alloc;
+
+/// `choose_among` with the first case alone. It can keep a dependent column that is a small
+/// difference of large ones.
+pub fn choose(r: &Matrix, tolerance: f64) -> Result<Choice, Error>
+    uses alloc;

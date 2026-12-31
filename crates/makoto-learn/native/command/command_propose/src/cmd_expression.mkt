@@ -1,0 +1,431 @@
+use cmd_value::{after, contents, count, field, tag, unsigned};
+use ml_buffer::Buffer;
+use ml_text::{equal, is_digit};
+use ml_vec::push;
+
+/// The tags of a text and of a list.
+const TEXT: u8 = 6;
+const LIST: u8 = 7;
+/// The parameters that take part in one form, and the variants of an enum that are tried.
+const NAMES: usize = 4;
+const VARIANTS: usize = 64;
+
+/// Entry `i` of the list at node `k`.
+fn element(v: &Value, k: usize, i: usize) -> Option<usize> {
+    if tag(&v, k) != LIST || i >= count(&v, k) || k == usize::MAX {
+        return None;
+    }
+    let mut at = k + 1;
+    for _ in 0..i {
+        at = after(&v, at);
+    }
+    Some(at)
+}
+
+/// Whether node `k` is the text `s`.
+fn says(v: &Value, k: usize, s: &[u8]) -> bool {
+    if tag(&v, k) != TEXT {
+        return false;
+    }
+    match contents(&v, k) {
+        Some(x) => equal(&v.bytes[x.start..x.end], &s),
+        None => false,
+    }
+}
+
+/// Whether nodes `a` and `b` are the same type.
+fn same(v: &Value, a: usize, b: usize) -> bool {
+    let end = after(&v, a);
+    if a == b {
+        return true;
+    }
+    if a >= end || end > v.nodes.len() || after(&v, b) <= b {
+        return false;
+    }
+    if after(&v, b) - b != end - a {
+        return false;
+    }
+    for i in 0..end - a {
+        let x = a + i;
+        if b >= v.nodes.len() || i >= v.nodes.len() - b {
+            return false;
+        }
+        let y = b + i;
+        if tag(&v, x) != tag(&v, y)
+            || count(&v, x) != count(&v, y)
+            || unsigned(&v, x) != unsigned(&v, y) {
+            return false;
+        }
+        match contents(&v, x) {
+            Some(p) => if !says(&v, y, &v.bytes[p.start..p.end]) {
+                return false;
+            },
+            None => {}
+        }
+    }
+    true
+}
+
+pub fn arity(s: &Signature) -> usize {
+    match field(&s.answer, s.at, "params") {
+        Some(list) => count(&s.answer, list),
+        None => 0,
+    }
+}
+
+pub fn name(s: &Signature, i: usize) -> Span {
+    match field(&s.answer, s.at, "params") {
+        Some(list) => match element(&s.answer, list, i) {
+            Some(k) => match field(&s.answer, k, "name") {
+                Some(n) => match contents(&s.answer, n) {
+                    Some(x) => {
+                        return x;
+                    }
+                    None => {}
+                },
+                None => {}
+            },
+            None => {}
+        },
+        None => {}
+    }
+    Span { start: 0, end: 0 }
+}
+
+pub fn kind(s: &Signature, i: usize) -> usize {
+    match field(&s.answer, s.at, "params") {
+        Some(list) => match element(&s.answer, list, i) {
+            Some(k) => match field(&s.answer, k, "type") {
+                Some(ty) => {
+                    return ty;
+                }
+                None => {}
+            },
+            None => {}
+        },
+        None => {}
+    }
+    match field(&s.answer, s.at, "result") {
+        Some(ty) => ty,
+        None => 0,
+    }
+}
+
+/// Whether the parameter `i` has this mode.
+fn moded(s: &Signature, i: usize, word: &[u8]) -> bool
+    ensures s.answer.nodes.len() == 0 ==> !result
+{
+    match field(&s.answer, s.at, "params") {
+        Some(list) => match element(&s.answer, list, i) {
+            Some(k) => match field(&s.answer, k, "mode") {
+                Some(mode) => says(&s.answer, mode, &word),
+                None => false,
+            },
+            None => false,
+        },
+        None => false,
+    }
+}
+
+pub fn changes(s: &Signature, i: usize) -> bool {
+    moded(&s, i, "ref-mut")
+}
+
+pub fn erased(s: &Signature, i: usize) -> bool {
+    moded(&s, i, "ghost")
+}
+
+/// The parameters of the type at node `ty`, at most `limit`.
+fn matching(s: &Signature, ty: usize, limit: usize) -> Result<Vec<usize>, Error>
+    uses alloc
+    ensures match result {
+        Ok(v) => v.len() <= limit,
+        Err(_) => true,
+    }
+{
+    let mut out: Vec<usize> = vec_new();
+    for i in 0..arity(&s)
+        invariant out.len() <= limit
+    {
+        if out.len() < limit && same(&s.answer, kind(&s, i), ty) {
+            push(&mut out, i)?;
+        }
+    }
+    Ok(out)
+}
+
+/// Append the name of parameter `i`.
+fn put_name(b: &mut Buffer, s: &Signature, i: usize)
+    uses alloc
+{
+    let x = name(&s, i);
+    b.text(&s.answer.bytes[x.start..x.end]);
+}
+
+/// Append `before`, the name of parameter `i` and `end` as one expression.
+fn wrapped(out: &mut Vec<Vec<u8>>, before: &[u8], s: &Signature, i: usize, end: &[u8]) -> Result<
+    (),
+    Error,
+>
+    uses alloc
+{
+    let mut b = Buffer::new();
+    b.text(&before);
+    put_name(&mut b, &s, i);
+    b.text(&end);
+    let done = b.finish()?;
+    push(&mut out, done)
+}
+
+/// Append a constant.
+fn constant(out: &mut Vec<Vec<u8>>, head: &[u8], end: &[u8]) -> Result<(), Error>
+    uses alloc
+{
+    let mut b = Buffer::new();
+    b.text(&head);
+    b.text(&end);
+    let done = b.finish()?;
+    push(&mut out, done)
+}
+
+/// Append every parameter of the type `ty`, at most `limit`, between two texts.
+fn uses_of(
+    out: &mut Vec<Vec<u8>>,
+    s: &Signature,
+    ty: usize,
+    limit: usize,
+    before: &[u8],
+    end: &[u8],
+) -> Result<(), Error>
+    uses alloc
+{
+    let found = matching(&s, ty, limit)?;
+    for i in 0..found.len() {
+        if i < found.len() {
+            wrapped(&mut out, &before, &s, found[i], &end)?;
+        }
+    }
+    Ok(())
+}
+
+/// The name of the definition at node `k` without its module, and `::`.
+fn put_owner(v: &Value, k: usize, b: &mut Buffer)
+    uses alloc
+{
+    let name = match field(&v, k, "name") {
+        Some(n) => contents(&v, n),
+        None => None,
+    };
+    match name {
+        Some(x) => {
+            let mut start = x.start;
+            for i in x.start..x.end
+                invariant x.start <= start && start <= x.end && x.end <= v.bytes.len()
+            {
+                if start == x.start && i > x.start && v.bytes[i] == 58 && v.bytes[i - 1] == 58 {
+                    start = i + 1;
+                }
+            }
+            b.text(&v.bytes[start..x.end]);
+        }
+        None => {}
+    }
+    b.text("::");
+}
+
+/// The expressions of an enum whose definition is node `k`: first the variants that carry a
+/// parameter, then the ones without values.
+fn variants(out: &mut Vec<Vec<u8>>, s: &Signature, k: usize) -> Result<(), Error>
+    uses alloc
+{
+    let list = match field(&s.answer, k, "variants") {
+        Some(l) => l,
+        None => {
+            return Ok(());
+        }
+    };
+    let total = count(&s.answer, list);
+    let limit = if total < VARIANTS { total } else { VARIANTS };
+    for bare in 0..2 {
+        for i in 0..limit {
+            let entry = match element(&s.answer, list, i) {
+                Some(e) => e,
+                None => 0,
+            };
+            let name = match element(&s.answer, entry, 0) {
+                Some(n) => contents(&s.answer, n),
+                None => None,
+            };
+            let payload = match element(&s.answer, entry, 1) {
+                Some(p) => p,
+                None => 0,
+            };
+            let mut b = Buffer::new();
+            put_owner(&s.answer, k, &mut b);
+            match name {
+                Some(x) => b.text(&s.answer.bytes[x.start..x.end]),
+                None => {}
+            }
+            let values = count(&s.answer, payload);
+            if bare == 1 {
+                if values == 0 {
+                    let done = b.finish()?;
+                    push(&mut out, done)?;
+                }
+            } else if values == 1 {
+                b.text("(");
+                let start = b.finish()?;
+                match element(&s.answer, payload, 0) {
+                    Some(ty) => uses_of(&mut out, &s, ty, NAMES, &start, ")")?,
+                    None => {}
+                }
+            } else if values > 1 && values <= 8 {
+                b.text("(");
+                let mut whole = true;
+                for j in 0..values {
+                    if j > 0 {
+                        b.text(", ");
+                    }
+                    let ty = match element(&s.answer, payload, j) {
+                        Some(t) => t,
+                        None => 0,
+                    };
+                    let found = matching(&s, ty, 1)?;
+                    if found.len() == 0 {
+                        whole = false;
+                    } else {
+                        put_name(&mut b, &s, found[0]);
+                    }
+                }
+                b.text(")");
+                let done = b.finish()?;
+                if whole {
+                    push(&mut out, done)?;
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Whether `s` names a machine integer of at most 64 bits.
+fn is_narrow(s: &[u8]) -> bool {
+    if s.len() < 2 || (s[0] != 105 && s[0] != 117) {
+        return false;
+    }
+    is_digit(s[1]) && !equal(&s[1..], "128") || equal(&s[1..], "size")
+}
+
+/// The integers next to a parameter, without an overflow, and the constants of the type `t`.
+fn integers(out: &mut Vec<Vec<u8>>, s: &Signature, ty: usize, t: &[u8]) -> Result<(), Error>
+    uses alloc
+{
+    let found = matching(&s, ty, 1)?;
+    if found.len() > 0 {
+        let x = found[0];
+        for step in 0..2 {
+            let mut b = Buffer::new();
+            b.text("if ");
+            put_name(&mut b, &s, x);
+            b.text(" == ");
+            b.text(&t);
+            if step == 0 {
+                b.text("::MAX { ");
+            } else {
+                b.text("::MIN { ");
+            }
+            put_name(&mut b, &s, x);
+            b.text(" } else { ");
+            put_name(&mut b, &s, x);
+            if step == 0 {
+                b.text(" +% 1 }");
+            } else {
+                b.text(" -% 1 }");
+            }
+            let done = b.finish()?;
+            push(&mut out, done)?;
+        }
+    }
+    constant(&mut out, "0", "")?;
+    constant(&mut out, "1", "")?;
+    constant(&mut out, &t, "::MAX")?;
+    constant(&mut out, &t, "::MIN")
+}
+
+fn choices(s: &Signature, ty: usize, out: &mut Vec<Vec<u8>>) -> Result<(), Error>
+    uses alloc
+{
+    if ty >= s.answer.nodes.len() {
+        return Ok(());
+    }
+    uses_of(&mut out, &s, ty, NAMES, "", "")?;
+    if tag(&s.answer, ty) == TEXT {
+        if says(&s.answer, ty, "bool") {
+            constant(&mut out, "true", "")?;
+            constant(&mut out, "false", "")?;
+            uses_of(&mut out, &s, ty, 2, "!", "")?;
+        } else if says(&s.answer, ty, "unit") {
+            constant(&mut out, "()", "")?;
+        } else {
+            match contents(&s.answer, ty) {
+                Some(x) => if is_narrow(&s.answer.bytes[x.start..x.end]) {
+                    integers(&mut out, &s, ty, &s.answer.bytes[x.start..x.end])?;
+                },
+                None => {}
+            }
+        }
+        return Ok(());
+    }
+    let of = match element(&s.answer, ty, 0) {
+        Some(k) => k,
+        None => {
+            return Ok(());
+        }
+    };
+    let inner = match element(&s.answer, ty, 1) {
+        Some(k) => k,
+        None => {
+            return Ok(());
+        }
+    };
+    if says(&s.answer, of, "option") {
+        uses_of(&mut out, &s, inner, NAMES, "Some(", ")")?;
+        constant(&mut out, "None", "")?;
+    } else if says(&s.answer, of, "enum") {
+        let number = match unsigned(&s.answer, inner) {
+            Some(n) => n as% usize,
+            None => usize::MAX,
+        };
+        match field(&s.answer, s.at, "types") {
+            Some(list) => match element(&s.answer, list, number) {
+                Some(k) => variants(&mut out, &s, k)?,
+                None => {}
+            },
+            None => {}
+        }
+    }
+    Ok(())
+}
+
+/// Whether there are at least `before` expressions.
+fn grown(before: usize, out: &[Vec<u8>]) -> bool
+    ensures result == (before <= out.len())
+{
+    before <= out.len()
+}
+
+pub fn expressions(s: &Signature, ty: usize, out: &mut Vec<Vec<u8>>) -> Result<(), Error> {
+    let before: usize = out.len();
+    let done = choices(&s, ty, &mut out);
+    match done {
+        Ok(_) => {}
+        Err(_) => {
+            return Err(Error::Memory);
+        }
+    }
+    // The writers above only append. This states it for the caller.
+    if !grown(before, &out) {
+        return Err(Error::Memory);
+    }
+    Ok(())
+}

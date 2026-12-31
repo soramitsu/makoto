@@ -1,0 +1,66 @@
+use ml_model_smooth_pass::SPREAD;
+use ml_real::NAN;
+
+pub fn value(p: Piece, g1: f64, b1: f64, g2: f64, b2: f64) -> f64 {
+    let (u, r) = (p.u, p.r);
+    let near = p.h * u * r * (r * b1 - u * b2);
+    let rise = g2 - g1;
+    if u < 0.5 {
+        g1 + (u * u * (1.0 + 2.0 * r) * rise + near)
+    } else {
+        g2 - (r * r * (1.0 + 2.0 * u) * rise - near)
+    }
+}
+
+pub fn slope(p: Piece, b1: f64, b2: f64, c1: f64, c2: f64) -> f64 {
+    let half = 0.5 * (c2 - c1);
+    if p.u < 0.5 { b1 + p.h * p.u * (c1 + p.u * half) } else { b2 - p.h * p.r * (c2 - p.r * half) }
+}
+
+pub fn value_variance(p: Piece, first: &[f64], second: &[f64], prior: f64) -> f64 {
+    if first.len() != SPREAD || second.len() != SPREAD {
+        return NAN;
+    }
+    let (u, r) = (p.u, p.r);
+    // The four functions by which the piece depends on the states at its ends.
+    let g1 = r * r * (1.0 + 2.0 * u);
+    let b1 = p.h * u * r * r;
+    let g2 = u * u * (1.0 + 2.0 * r);
+    let b2 = -(p.h * u * u * r);
+    let own = g1 * g1 * first[0] + 2.0 * g1 * b1 * first[1] + b1 * b1 * first[2];
+    let next = g2 * g2 * second[0] + 2.0 * g2 * b2 * second[1] + b2 * b2 * second[2];
+    let both = g1 * (g2 * first[3] + b2 * first[4]) + b1 * (g2 * first[5] + b2 * first[6]);
+    // What the curve does between two knots whose states are known.
+    let inner = u * r;
+    let bridge = if inner > 0.0 {
+        prior * p.h * inner * (p.h * inner) * (p.h * inner) / 3.0
+    } else {
+        0.0
+    };
+    own + next + 2.0 * both + bridge
+}
+
+pub fn slope_variance(p: Piece, first: &[f64], second: &[f64], prior: f64) -> f64 {
+    if first.len() != SPREAD || second.len() != SPREAD {
+        return NAN;
+    }
+    let (h, u, r) = (p.h, p.u, p.r);
+    let inner = u * r;
+    if !(inner > 0.0) {
+        return if u < r { first[2] } else { second[2] };
+    }
+    // The slope is r b1 + u b2 + k e, with e = g2 - g1 - h (b1 + b2) / 2.
+    let k = 6.0 * inner / h;
+    let straight = r * r * first[2] + u * u * second[2] + 2.0 * inner * first[6];
+    let bridge = prior * h * inner * (1.0 - 3.0 * inner);
+    let shear = ((first[0] - first[3]) + (second[0] - first[3]))
+        + 0.25 * h * h * (first[2] + second[2] + 2.0 * first[6])
+        - h * ((first[5] - first[1]) + (second[1] - first[4]));
+    let with_1 = (first[5] - first[1]) - 0.5 * h * (first[2] + first[6]);
+    let with_2 = (second[1] - first[4]) - 0.5 * h * (first[6] + second[2]);
+    let part = k * (k * shear + 2.0 * (r * with_1 + u * with_2));
+    let rounding = 4.4e-16 * k * k * (first[0] + second[0]);
+    let largest = 3.0 * prior * h * inner * inner;
+    let bound = largest + 2.0 * f64_sqrt(f64_abs(straight * largest));
+    straight + bridge + (if rounding > bound { 0.0 } else { part })
+}

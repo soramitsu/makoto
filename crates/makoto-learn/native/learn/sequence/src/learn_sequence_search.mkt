@@ -1,0 +1,240 @@
+use learn_failure::{made, put};
+use learn_sequence_decoder::Head;
+use learn_sequence_heads::{first_rows, lengths, steps};
+use learn_sequence_rows::{Row, rows};
+
+fn apart(x: u8, y: u8) -> u8 {
+    if x > y { x - y } else { y - x }
+}
+
+impl Loss {
+    pub fn less(&self, other: Loss) -> bool {
+        if self.max != other.max {
+            return self.max < other.max;
+        }
+        self.squared < other.squared
+    }
+
+    pub fn with(&self, a: u8, b: u8) -> Loss {
+        let d: u8 = apart(a, b);
+        Loss {
+            max: if d > self.max { d } else { self.max },
+            squared: self.squared +% (d as u64) *% (d as u64),
+        }
+    }
+}
+
+fn same_contexts(a: &[Context], b: &[Context]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    for i in 0..a.len() {
+        if a[i] != b[i] {
+            return false;
+        }
+    }
+    true
+}
+
+pub fn contains(seen: &[Vec<Context>], contexts: &[Context]) -> bool {
+    for i in 0..seen.len()
+        invariant seen.len() == 0 ==> i == 0
+    {
+        if same_contexts(&seen[i], &contexts) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Add the errors of a flat rollout to a loss.
+fn compared(bytes: &[u8], ys: &[Vec<u8>], channels: usize, from: Loss) -> Loss {
+    let mut out: Loss = from;
+    let mut at: usize = 0;
+    for i in 0..ys.len() {
+        for c in 0..ys[i].len() {
+            let k: usize = at +% c;
+            if k < bytes.len() {
+                out = out.with(bytes[k], ys[i][c]);
+            }
+        }
+        at = at +% channels;
+    }
+    out
+}
+
+/// Add the errors of one row to a loss.
+fn compared_row(row: Row, target: &[u8], from: Loss) -> Loss {
+    let mut out: Loss = from;
+    for c in 0..target.len() {
+        if c < 8 && c < row.width {
+            out = out.with(row.bytes[c], target[c]);
+        }
+    }
+    out
+}
+
+/// The loss of a decoder. More than `best` when the comparison stopped early.
+fn score(
+    decoder: &Decoder,
+    labels: &[Vec<Vec<u8>>],
+    contexts: &[Context],
+    width: usize,
+    best: Loss,
+) -> Result<Loss, Failure>
+    uses alloc
+{
+    let mut out = Loss { max: 0, squared: 0 };
+    for i in 0..labels.len() {
+        if i < contexts.len() && width <= 4 {
+            let context: Context = contexts[i];
+            let bytes = decoder.generate(&context[0..width])?;
+            out = compared(&bytes, &labels[i], decoder.initial.len(), out);
+            if best.less(out) {
+                return Ok(out);
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// `score` for one sequence of a known length, row by row.
+fn streamed(decoder: &Decoder, ys: &[Vec<u8>], context: &[u8], from: Loss, best: Loss) -> Loss {
+    let mut out: Loss = from;
+    let mut all = rows(&decoder, &context, ys.len());
+    for i in 0..ys.len() {
+        let one = all.next(&decoder);
+        match one {
+            Some(row) => {
+                out = compared_row(row, &ys[i], out);
+            }
+            None => {}
+        }
+        if best.less(out) {
+            return out;
+        }
+    }
+    out
+}
+
+fn score_stream(
+    decoder: &Decoder,
+    labels: &[Vec<Vec<u8>>],
+    contexts: &[Context],
+    width: usize,
+    best: Loss,
+) -> Loss {
+    let mut out = Loss { max: 0, squared: 0 };
+    for i in 0..labels.len() {
+        if i < contexts.len() && width <= 4 {
+            let context: Context = contexts[i];
+            out = streamed(&decoder, &labels[i], &context[0..width], out, best);
+            if best.less(out) {
+                return out;
+            }
+        }
+    }
+    out
+}
+
+const NOTHING: Verdict = Verdict { improved: false, exact: false };
+
+impl Search {
+    pub fn new(width: usize, channels: usize, streaming: bool) -> Search {
+        Search {
+            width: width,
+            channels: channels,
+            streaming: streaming,
+            best_error: WORST,
+            seen: vec_new(),
+            best: None,
+        }
+    }
+
+    fn score(&self, decoder: &Decoder, labels: &[Vec<Vec<u8>>], contexts: &[Context]) -> Result<
+        Loss,
+        Failure,
+    >
+        uses alloc
+    {
+        if self.streaming {
+            return Ok(score_stream(&decoder, &labels, &contexts, self.width, self.best_error));
+        }
+        score(&decoder, &labels, &contexts, self.width, self.best_error)
+    }
+
+    /// The head of the length. In stream mode it is a placeholder.
+    fn length(&self, labels: &[Vec<Vec<u8>>], contexts: &[Context]) -> Result<Option<Head>, Failure>
+        uses alloc
+    {
+        if self.streaming {
+            let weights = made(self.width, 0i32)?;
+            return Ok(Some(Head { weights: weights, bias: 0 }));
+        }
+        lengths(&labels, &contexts, self.width)
+    }
+
+    /// The better of the recurrent decoder and one that reads position and context alone.
+    fn fitted(&self, labels: &[Vec<Vec<u8>>], contexts: &[Context], length: Head) -> Result<
+        Candidate,
+        Failure,
+    >
+        uses alloc
+    {
+        let initial = first_rows(&labels, &contexts, self.width, self.channels)?;
+        let transition = steps(&labels, &contexts, self.width, self.channels, true)?;
+        let decoder = Decoder { length: length, initial: initial, transition: transition };
+        let error = self.score(&decoder, &labels, &contexts)?;
+        if error.max == 0 {
+            return Ok(Candidate { decoder: Some(decoder), error: error });
+        }
+        // A small one-step residual can grow on autoregressive rollout. Also try position and
+        // context alone, with no feedback drift.
+        let mut stable = decoder.copied()?;
+        let alone = steps(&labels, &contexts, self.width, self.channels, false)?;
+        stable.transition = alone;
+        let other = self.score(&stable, &labels, &contexts)?;
+        if other.less(error) {
+            return Ok(Candidate { decoder: Some(stable), error: other });
+        }
+        Ok(Candidate { decoder: Some(decoder), error: error })
+    }
+
+    pub fn consider(&mut self, labels: &[Vec<Vec<u8>>], contexts: Vec<Context>) -> Result<
+        Verdict,
+        Failure,
+    > {
+        if contains(&self.seen, &contexts) {
+            return Ok(NOTHING);
+        }
+        let length = self.length(&labels, &contexts)?;
+        match length {
+            Some(h) => {
+                let one = self.fitted(&labels, &contexts, h)?;
+                self.settle(one, contexts)
+            }
+            None => Ok(NOTHING),
+        }
+    }
+
+    fn settle(&mut self, one: Candidate, contexts: Vec<Context>) -> Result<Verdict, Failure>
+        uses alloc
+        ensures self.width == old(self).width && self.channels == old(self).channels
+    {
+        let mut own = one;
+        let error: Loss = own.error;
+        let improved: bool = error.less(self.best_error);
+        if improved {
+            self.best = mem_replace(&mut own.decoder, None);
+            self.best_error = error;
+        }
+        put(&mut self.seen, contexts)?;
+        Ok(Verdict { improved: improved, exact: error.max == 0 })
+    }
+}
+
+/// A decoder, optional only so that it can be taken out, and its error.
+struct Candidate {
+    decoder: Option<Decoder>,
+    error: Loss,
+}

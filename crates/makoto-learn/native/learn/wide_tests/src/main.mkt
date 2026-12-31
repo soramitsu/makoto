@@ -1,0 +1,1437 @@
+mod learn_action;
+mod learn_bit_tree;
+mod learn_bit_tree_emit;
+mod learn_bits_words;
+mod learn_body;
+mod learn_config;
+mod learn_conic;
+mod learn_conic_cut;
+mod learn_conic_queries;
+mod learn_conic_space;
+mod learn_discover;
+mod learn_discover_emit;
+mod learn_discover_factor;
+mod learn_discover_support;
+mod learn_divisor;
+mod learn_emit;
+mod learn_emit_cut;
+mod learn_emit_net;
+mod learn_emit_sum;
+mod learn_failure;
+mod learn_general;
+mod learn_general_fit;
+mod learn_geometry;
+mod learn_induction;
+mod learn_induction_operators;
+mod learn_induction_program;
+mod learn_induction_search;
+mod learn_interventions;
+mod learn_interventions_choice;
+mod learn_interventions_index;
+mod learn_interventions_wide;
+mod learn_memory;
+mod learn_memory_model;
+mod learn_memory_pack;
+mod learn_memory_render;
+mod learn_model;
+mod learn_model_int;
+mod learn_oblique;
+mod learn_oblique_axes;
+mod learn_oblique_queries;
+mod learn_partition;
+mod learn_radial;
+mod learn_radial_axis;
+mod learn_radial_bands;
+mod learn_radial_clipped;
+mod learn_radial_cover;
+mod learn_radial_cut;
+mod learn_radial_frontier;
+mod learn_radial_order;
+mod learn_radial_queries;
+mod learn_radial_subunit;
+mod learn_regression;
+mod learn_regression_basis;
+mod learn_regression_deep;
+mod learn_regression_knot;
+mod learn_regression_readout;
+mod learn_regression_relu;
+mod learn_regression_weights;
+mod learn_representation;
+mod learn_representation_emit;
+mod learn_representation_model;
+mod learn_representation_places;
+mod learn_representation_terms;
+mod learn_sample;
+mod learn_tree;
+mod learn_tree_path;
+mod learn_wide;
+mod learn_wide_numeric;
+mod ml_atrig;
+mod ml_buffer;
+mod ml_check;
+mod ml_draw;
+mod ml_error;
+mod ml_exp;
+mod ml_files;
+mod ml_hyper;
+mod ml_log;
+mod ml_pow;
+mod ml_random;
+mod ml_real;
+mod ml_set;
+mod ml_sort;
+mod ml_sum;
+mod ml_text;
+mod ml_trig;
+mod ml_vec;
+
+use learn_config::Objective;
+use learn_emit::emit;
+use learn_failure::{Failure, closed, hushed, made, plain, put, refuse};
+use learn_interventions::Teacher;
+use learn_wide::{Metrics, Model, Trial, search};
+use learn_wide_numeric::{score, screen};
+use ml_buffer::Buffer;
+use ml_check::Report;
+use ml_error::{Error, status};
+use ml_files::{argument, write_file};
+use ml_random::split_mix;
+use ml_text::equal;
+use ml_vec::extend;
+
+/// Run the ported unit tests. With a directory as argument 1, also run the cases of
+/// `differential/src/main.rs` and write their lines there, which must equal the file in `golden/`.
+/// With `speed bits` or `speed auto` for the arguments, run a workload of the speed comparison
+/// instead, and with `small` print a few of the lines.
+fn main() -> u8
+    uses io, env, fs, alloc
+{
+    let mut r = Report::new();
+    let done = all(&mut r);
+    match done {
+        Ok(_) => r.finish(),
+        Err(f) => {
+            print_str("stopped by an error: ");
+            print_bytes(&f.text);
+            println();
+            status(f.kind)
+        }
+    }
+}
+
+fn all(r: &mut Report) -> Result<(), Failure>
+    uses io, env, fs, alloc
+{
+    let directory = argument(1);
+    match directory {
+        Ok(d) => {
+            if equal(&d, "speed") {
+                return speed();
+            }
+            if equal(&d, "small") {
+                return small();
+            }
+            units(&mut r)?;
+            let cases = recorded()?;
+            save(&d, "/cases.txt", &cases)
+        }
+        Err(_) => units(&mut r),
+    }
+}
+
+fn save(directory: &[u8], name: &[u8], text: &[u8]) -> Result<(), Failure>
+    uses fs, alloc
+{
+    let mut path: Vec<u8> = learn_failure::cloned(&directory)?;
+    learn_failure::join(&mut path, &name)?;
+    match write_file(&path, &text) {
+        Ok(_) => Ok(()),
+        Err(e) => Err(plain(e)),
+    }
+}
+
+// Small helpers
+
+/// A number below `n`, and 0 when `n` is 0.
+fn below(g: &mut u64, n: u64) -> u64 {
+    let x = split_mix(&mut g);
+    if n == 0 { 0 } else { x % n }
+}
+
+/// `least` or one of the `n - 1` numbers after it.
+fn above(g: &mut u64, least: u64, n: u64) -> u64 {
+    let x = below(&mut g, n);
+    least +% x
+}
+
+/// A position below `n`, and 0 when `n` is 0.
+fn place(g: &mut u64, n: usize) -> usize {
+    let x = below(&mut g, n as u64);
+    x as usize
+}
+
+fn mask(width: u32) -> u64 {
+    if width == 0 || width > 64 {
+        return 0;
+    }
+    0xffffffffffffffff >> (64 - width)
+}
+
+fn cell(row: &[u64], j: usize) -> u64 {
+    if j < row.len() { row[j] } else { 0 }
+}
+
+fn at(rows: &[Vec<u64>], i: usize, j: usize) -> u64 {
+    if i < rows.len() { cell(&rows[i], j) } else { 0 }
+}
+
+fn width(widths: &[u32], j: usize) -> u32 {
+    if j < widths.len() { widths[j] } else { 0 }
+}
+
+fn set(s: &mut [u64], i: usize, x: u64) {
+    if i < s.len() {
+        s[i] = x;
+    }
+}
+
+fn set_width(s: &mut [u32], i: usize, w: u32) {
+    if i < s.len() {
+        s[i] = w;
+    }
+}
+
+const WIDTHS: [u32; 5] = [1, 8, 16, 32, 64];
+
+fn typed(i: u64) -> u32 {
+    WIDTHS[(i % 5) as usize]
+}
+
+struct Case {
+    widths: Vec<u32>,
+    rows: Vec<Vec<u64>>,
+    labels: Vec<u64>,
+    output: u32,
+    objective: Objective,
+}
+
+/// A value of a field, often near an end of its range.
+fn value(g: &mut u64, width: u32) -> u64 {
+    let m = mask(width);
+    let form = below(&mut g, 4);
+    if form == 0 {
+        let x = below(&mut g, 8);
+        return x & m;
+    }
+    if form == 1 {
+        let x = split_mix(&mut g);
+        return x & m;
+    }
+    if form == 2 {
+        let x = below(&mut g, 4);
+        return m -% (x & m);
+    }
+    let k = below(&mut g, width as u64);
+    1 <<% ((k % 64) as u32)
+}
+
+fn wanted(g: &mut u64) -> Objective {
+    let k = below(&mut g, 3);
+    if k == 0 {
+        return Objective::Latency;
+    }
+    if k == 1 { Objective::Accuracy } else { Objective::Size }
+}
+
+/// Rows over the given fields. Some columns are constant, and some are a multiple of the one
+/// before, which correlates with the output exactly as well.
+fn table(g: &mut u64, widths: &[u32], n: u64) -> Result<Vec<Vec<u64>>, Failure>
+    uses alloc
+{
+    let mut kinds: Vec<u64> = vec_new();
+    let mut values: Vec<u64> = vec_new();
+    for j in 0..widths.len() {
+        let kind = below(&mut g, 6);
+        put(&mut kinds, kind)?;
+        if kind == 1 {
+            let k = below(&mut g, 5);
+            put(&mut values, 1 +% k)?;
+        } else {
+            let v = value(&mut g, widths[j]);
+            put(&mut values, v)?;
+        }
+    }
+    let mut rows: Vec<Vec<u64>> = vec_new();
+    for i in 0..n {
+        let row = drawn(&mut g, &widths, &kinds, &values)?;
+        put(&mut rows, row)?;
+    }
+    Ok(rows)
+}
+
+fn drawn(g: &mut u64, widths: &[u32], kinds: &[u64], values: &[u64]) -> Result<Vec<u64>, Failure>
+    uses alloc
+{
+    let mut row: Vec<u64> = vec_new();
+    for j in 0..widths.len() {
+        let kind = cell(&kinds, j);
+        let v = cell(&values, j);
+        if kind == 0 {
+            put(&mut row, v)?;
+        } else if kind == 1 && j > 0 {
+            let x = cell(&row, j - 1);
+            put(&mut row, (x *% v) & mask(widths[j]))?;
+        } else {
+            let x = value(&mut g, widths[j]);
+            put(&mut row, x)?;
+        }
+    }
+    Ok(row)
+}
+
+/// Labels of one of eight forms.
+fn labelled(g: &mut u64, widths: &[u32], rows: &[Vec<u64>], output: u32) -> Result<
+    Vec<u64>,
+    Failure,
+>
+    uses alloc
+{
+    let m = mask(output);
+    let form = below(&mut g, 8);
+    let c = place(&mut g, widths.len());
+    let d = place(&mut g, widths.len());
+    let word = split_mix(&mut g);
+    let a = word & m;
+    let b = below(&mut g, 100);
+    let i = place(&mut g, rows.len());
+    let t = at(&rows, i, c);
+    let s = below(&mut g, width(&widths, c) as u64);
+    let mut labels: Vec<u64> = vec_new();
+    for k in 0..rows.len() {
+        let x = cell(&rows[k], c);
+        let z = cell(&rows[k], d);
+        let mut y: u64 = x & z;
+        if form == 0 {
+            y = a;
+        } else if form == 1 {
+            y = x;
+        } else if form == 2 {
+            y = if x >= t { a } else { b };
+        } else if form == 3 {
+            y = (x >> ((s % 64) as u32)) ^ z;
+        } else if form == 4 {
+            y = x *% (a % 5) +% b;
+        } else if form == 5 {
+            y = split_mix(&mut g);
+        } else if form == 6 {
+            y = x / (1 + b % 9);
+        }
+        put(&mut labels, y & m)?;
+    }
+    Ok(labels)
+}
+
+/// Any fields. A numeric search never runs when `closed`: the output or every field has 64 bits.
+fn mixed(g: &mut u64, shut: bool, most: u64) -> Result<Case, Failure>
+    uses alloc
+{
+    let columns = above(&mut g, 1, 20);
+    let n = above(&mut g, 2, most);
+    let coin = below(&mut g, 2);
+    let wide_output = coin == 0;
+    let mut widths: Vec<u32> = vec_new();
+    for j in 0..columns {
+        if shut && !wide_output {
+            put(&mut widths, 64u32)?;
+        } else {
+            let k = below(&mut g, 5);
+            put(&mut widths, typed(k))?;
+        }
+    }
+    let mut output: u32 = 64;
+    if !shut || !wide_output {
+        let k = below(&mut g, if shut { 4 } else { 3 });
+        output = typed(k +% 1);
+    }
+    let rows = table(&mut g, &widths, n)?;
+    let labels = labelled(&mut g, &widths, &rows, output)?;
+    finished(&mut g, widths, rows, labels, output)
+}
+
+/// Now and then give two equal rows different labels.
+fn finished(
+    g: &mut u64,
+    widths: Vec<u32>,
+    rows: Vec<Vec<u64>>,
+    labels: Vec<u64>,
+    output: u32,
+) -> Result<Case, Failure>
+    uses alloc
+{
+    let mut all = rows;
+    let mut ys = labels;
+    let coin = below(&mut g, 10);
+    if coin == 0 && all.len() > 1 {
+        let copy = learn_failure::cloned(&all[0])?;
+        all[1] = copy;
+        let y = cell(&ys, 0);
+        set(&mut ys, 1, y ^ 1);
+    }
+    let objective = wanted(&mut g);
+    Ok(Case { widths: widths, rows: all, labels: ys, output: output, objective: objective })
+}
+
+/// One `u16` divided by a constant, for the family of scales.
+fn scaled(g: &mut u64) -> Result<Case, Failure>
+    uses alloc
+{
+    let n = above(&mut g, 2, 200);
+    let widths = made(1, 16u32)?;
+    let rows = table(&mut g, &widths, n)?;
+    let d = above(&mut g, 1, 600);
+    let mut labels: Vec<u64> = vec_new();
+    for i in 0..rows.len() {
+        let y: u64 = if d == 0 { 0 } else { at(&rows, i, 0) / d };
+        put(&mut labels, if y > 255 { 255 } else { y })?;
+    }
+    finished(&mut g, widths, rows, labels, 8)
+}
+
+fn pair(a: u64, b: u64) -> Result<Vec<u64>, Failure>
+    uses alloc
+{
+    let mut row = made(1, a)?;
+    put(&mut row, b)?;
+    Ok(row)
+}
+
+/// A region of the plane, for the families with a geometry.
+fn region(g: &mut u64, half: bool) -> Result<Case, Failure>
+    uses alloc
+{
+    let n = above(&mut g, 2, 120);
+    let rows = points(&mut g, n)?;
+    let p = below(&mut g, 256);
+    let q = below(&mut g, 256);
+    let r = below(&mut g, 40000);
+    let a = below(&mut g, 256);
+    let b = below(&mut g, 256);
+    let mut labels: Vec<u64> = vec_new();
+    for i in 0..rows.len() {
+        let x = at(&rows, i, 0);
+        let z = at(&rows, i, 1);
+        // The squares are those of signed differences.
+        let near = (x -% p) *% (x -% p) +% (z -% q) *% (z -% q) <= r;
+        let inside = if half { x +% z >= p +% q } else { near };
+        put(&mut labels, if inside { a } else { b })?;
+    }
+    let widths = made(2, 8u32)?;
+    finished(&mut g, widths, rows, labels, 8)
+}
+
+fn points(g: &mut u64, n: u64) -> Result<Vec<Vec<u64>>, Failure>
+    uses alloc
+{
+    let mut rows: Vec<Vec<u64>> = vec_new();
+    for i in 0..n {
+        let x = below(&mut g, 256);
+        let z = below(&mut g, 256);
+        let row = pair(x, z)?;
+        put(&mut rows, row)?;
+    }
+    Ok(rows)
+}
+
+/// `x - y`, and 0 when it is negative.
+fn rest(x: u64, y: u64) -> u64 {
+    if x < y { 0 } else { x - y }
+}
+
+/// Labels with a bend in one field or in two, for the families of networks.
+fn bent(g: &mut u64) -> Result<Case, Failure>
+    uses alloc
+{
+    let last = place(&mut g, 3);
+    let columns: usize = last +% 1;
+    let n = above(&mut g, 20, 200);
+    let mut rows: Vec<Vec<u64>> = vec_new();
+    for i in 0..n {
+        let mut row: Vec<u64> = vec_new();
+        for j in 0..columns {
+            let x = below(&mut g, 256);
+            put(&mut row, x)?;
+        }
+        put(&mut rows, row)?;
+    }
+    let a = below(&mut g, 4);
+    let b = below(&mut g, 6);
+    let c = below(&mut g, 3);
+    let t = below(&mut g, 256);
+    let u = below(&mut g, 256);
+    let mut labels: Vec<u64> = vec_new();
+    for i in 0..rows.len() {
+        let x = at(&rows, i, 0);
+        let z = at(&rows, i, last);
+        put(&mut labels, 100 +% a *% x +% b *% rest(x, t) +% c *% rest(z, u))?;
+    }
+    let widths = made(columns, 8u32)?;
+    finished(&mut g, widths, rows, labels, 16)
+}
+
+/// Nearly constant columns of 32 bits, whose sums need more than 53 bits. Some have three times
+/// the distance of the one before from the largest value, and so the same score.
+fn near(g: &mut u64) -> Result<Case, Failure>
+    uses alloc
+{
+    let more = place(&mut g, 14);
+    let columns: usize = more +% 8;
+    let n = above(&mut g, 10, 80);
+    let mut thrice: Vec<u64> = vec_new();
+    for j in 0..columns {
+        let coin = below(&mut g, 3);
+        put(&mut thrice, coin)?;
+    }
+    let mut rows: Vec<Vec<u64>> = vec_new();
+    for i in 0..n {
+        let row = nearly(&mut g, &thrice)?;
+        put(&mut rows, row)?;
+    }
+    let noise = below(&mut g, 2);
+    let c = place(&mut g, columns);
+    let d = place(&mut g, columns);
+    let mut labels: Vec<u64> = vec_new();
+    for i in 0..rows.len() {
+        if noise == 0 {
+            let y = below(&mut g, 256);
+            put(&mut labels, y)?;
+        } else {
+            let x = TOP -% at(&rows, i, c);
+            let z = TOP -% at(&rows, i, d);
+            put(&mut labels, (5 *% x +% z) & 0xffff)?;
+        }
+    }
+    let widths = made(columns, 32u32)?;
+    finished(&mut g, widths, rows, labels, 16)
+}
+
+const TOP: u64 = 0xffffffff;
+
+fn nearly(g: &mut u64, thrice: &[u64]) -> Result<Vec<u64>, Failure>
+    uses alloc
+{
+    let mut row: Vec<u64> = vec_new();
+    for j in 0..thrice.len() {
+        if j > 0 && thrice[j] == 0 {
+            let x = cell(&row, j - 1);
+            put(&mut row, TOP -% 3 *% (TOP -% x))?;
+        } else {
+            let k = below(&mut g, 4);
+            put(&mut row, TOP -% k)?;
+        }
+    }
+    Ok(row)
+}
+
+/// Columns of 30 bits, some followed by three times themselves. Those have the same exact
+/// correlation, and scores that often differ in the last bits.
+fn tied(g: &mut u64) -> Result<Case, Failure>
+    uses alloc
+{
+    let more = place(&mut g, 14);
+    let columns: usize = more +% 8;
+    let n = above(&mut g, 10, 80);
+    let mut thrice: Vec<u64> = vec_new();
+    for j in 0..columns {
+        let coin = below(&mut g, 2);
+        put(&mut thrice, coin)?;
+    }
+    let mut rows: Vec<Vec<u64>> = vec_new();
+    for i in 0..n {
+        let row = tripled(&mut g, &thrice)?;
+        put(&mut rows, row)?;
+    }
+    let noise = below(&mut g, 2);
+    let c = place(&mut g, columns);
+    let mut labels: Vec<u64> = vec_new();
+    for i in 0..rows.len() {
+        if noise == 0 {
+            let y = below(&mut g, 256);
+            put(&mut labels, y)?;
+        } else {
+            put(&mut labels, at(&rows, i, c) >> 24)?;
+        }
+    }
+    let widths = made(columns, 32u32)?;
+    finished(&mut g, widths, rows, labels, 16)
+}
+
+fn tripled(g: &mut u64, thrice: &[u64]) -> Result<Vec<u64>, Failure>
+    uses alloc
+{
+    let mut row: Vec<u64> = vec_new();
+    for j in 0..thrice.len() {
+        if j % 2 == 1 && thrice[j] == 0 {
+            let x = cell(&row, j -% 1);
+            put(&mut row, 3 *% x)?;
+        } else {
+            let x = below(&mut g, 0x40000000);
+            put(&mut row, x)?;
+        }
+    }
+    Ok(row)
+}
+
+/// More rows than the 4096 that the first fits see.
+fn long(g: &mut u64, output: u32) -> Result<Case, Failure>
+    uses alloc
+{
+    let mut widths = made(1, 8u32)?;
+    put(&mut widths, 32u32)?;
+    put(&mut widths, 64u32)?;
+    let n = above(&mut g, 4000, 3000);
+    let rows = table(&mut g, &widths, n)?;
+    let labels = labelled(&mut g, &widths, &rows, output)?;
+    finished(&mut g, widths, rows, labels, output)
+}
+
+/// `count` rows of `columns` zeros.
+fn blank(count: u64, columns: usize) -> Result<Vec<Vec<u64>>, Failure>
+    uses alloc
+{
+    let mut rows: Vec<Vec<u64>> = vec_new();
+    for i in 0..count {
+        let row = made(columns, 0u64)?;
+        put(&mut rows, row)?;
+    }
+    Ok(rows)
+}
+
+/// The rows of a column that counts from 1.
+fn counting(count: u64) -> Result<Vec<Vec<u64>>, Failure>
+    uses alloc
+{
+    let mut rows: Vec<Vec<u64>> = vec_new();
+    for i in 0..count {
+        let row = made(1, i +% 1)?;
+        put(&mut rows, row)?;
+    }
+    Ok(rows)
+}
+
+fn first(s: &[u64], n: usize) -> Result<Vec<u64>, Failure>
+    uses alloc
+{
+    let mut out: Vec<u64> = vec_new();
+    for i in 0..s.len() {
+        if i < n {
+            put(&mut out, s[i])?;
+        }
+    }
+    Ok(out)
+}
+
+/// The first row alone.
+fn leading(rows: &[Vec<u64>]) -> Result<Vec<Vec<u64>>, Failure>
+    uses alloc
+{
+    let mut out: Vec<Vec<u64>> = vec_new();
+    if rows.len() > 0 {
+        let row = learn_failure::cloned(&rows[0])?;
+        put(&mut out, row)?;
+    }
+    Ok(out)
+}
+
+fn narrow(labels: &mut [u64], m: u64) {
+    for i in 0..labels.len() {
+        labels[i] = labels[i] & m;
+    }
+}
+
+/// Observations that the search refuses.
+fn broken(g: &mut u64, k: u64) -> Result<Case, Failure>
+    uses alloc
+{
+    let mut c = mixed(&mut g, true, 6)?;
+    if k == 0 {
+        c.rows = vec_new();
+    } else if k == 1 {
+        c.rows = leading(&c.rows)?;
+        c.labels = first(&c.labels, 1)?;
+    } else if k == 2 {
+        set_width(&mut c.widths, 0, 0);
+    } else if k == 3 {
+        set_width(&mut c.widths, 0, 65);
+    } else if k == 4 {
+        c.widths = made(1, 7u32)?;
+        c.rows = counting(2)?;
+        c.labels = pair(1, 2)?;
+    } else if k == 5 {
+        narrow(&mut c.labels, 1);
+        c.output = 1;
+    } else if k == 6 {
+        c.output = 0;
+    } else if k == 7 {
+        c.output = 65;
+    } else if k == 8 {
+        if c.rows.len() > 1 {
+            put(&mut c.rows[1], 0u64)?;
+        }
+    } else if k == 9 {
+        set_width(&mut c.widths, 0, 8);
+        if c.rows.len() > 1 {
+            set(&mut c.rows[1], 0, 256);
+        }
+    } else if k == 10 {
+        c.output = 8;
+        narrow(&mut c.labels, 255);
+        set(&mut c.labels, 1, 256);
+    } else if k == 11 {
+        let n = c.labels.len();
+        c.labels = first(&c.labels, if n > 0 { n - 1 } else { 0 })?;
+    } else if k == 12 {
+        c.widths = vec_new();
+    } else {
+        c.widths = made(2049, 64u32)?;
+        c.rows = blank(2, 2049)?;
+        c.labels = pair(0, 0)?;
+    }
+    Ok(c)
+}
+
+// Text forms
+
+fn line(out: &mut Buffer, kind: &[u8], k: u64, text: &[u8])
+    uses alloc
+{
+    let mut h: u64 = 0xcbf29ce484222325;
+    for i in 0..text.len() {
+        h = (h ^ (text[i] as u64)) *% 0x100000001b3;
+    }
+    out.text(&kind);
+    out.byte(32);
+    out.uint(k);
+    out.byte(32);
+    out.uint(text.len() as u64);
+    out.byte(32);
+    out.uint(h);
+    out.byte(32);
+    let head: usize = if text.len() < 160 { text.len() } else { 160 };
+    for i in 0..head {
+        out.byte(if text[i] == 10 { 32 } else { text[i] });
+    }
+    out.byte(10);
+}
+
+fn answer(y: Option<u64>, s: &mut Buffer)
+    uses alloc
+{
+    match y {
+        Some(v) => s.uint(v),
+        None => s.text("-"),
+    }
+    s.text(",");
+}
+
+fn count(n: Option<usize>, s: &mut Buffer)
+    uses alloc
+{
+    s.text(" ");
+    match n {
+        Some(v) => s.uint(v as u64),
+        None => s.text("-"),
+    }
+}
+
+fn metrics(m: Option<Metrics>, s: &mut Buffer)
+    uses alloc
+{
+    s.text(" ");
+    match m {
+        Some(v) => {
+            s.uint(v.exact as u64);
+            s.text("/");
+            s.uint(v.max_error);
+        }
+        None => s.text("-"),
+    }
+}
+
+/// A record for predictions. A value may exceed its field, and the last field may be missing.
+fn fresh(g: &mut u64, widths: &[u32]) -> Result<Vec<u64>, Failure>
+    uses alloc
+{
+    let mut row: Vec<u64> = vec_new();
+    for j in 0..widths.len() {
+        let coin = below(&mut g, 30);
+        if coin == 0 {
+            let x = split_mix(&mut g);
+            put(&mut row, x)?;
+        } else {
+            let x = value(&mut g, widths[j]);
+            put(&mut row, x)?;
+        }
+    }
+    let coin = below(&mut g, 12);
+    if coin == 0 && row.len() > 0 {
+        let n = row.len() - 1;
+        return first(&row, n);
+    }
+    Ok(row)
+}
+
+/// The names `x0`, `x1` and so on.
+fn names(n: usize) -> Result<Vec<Vec<u8>>, Failure>
+    uses alloc
+{
+    let mut all: Vec<Vec<u8>> = vec_new();
+    for j in 0..n {
+        let name = named(j)?;
+        put(&mut all, name)?;
+    }
+    Ok(all)
+}
+
+fn named(j: usize) -> Result<Vec<u8>, Failure>
+    uses alloc
+{
+    let mut b = Buffer::new();
+    b.text("x");
+    b.uint(j as u64);
+    closed(b)
+}
+
+fn numeric(
+    model: &learn_model::Model,
+    columns: &[usize],
+    inputs: &[learn_sample::Bounds],
+    output: learn_sample::Bounds,
+    s: &mut Buffer,
+) -> Result<(), Failure>
+    uses alloc
+{
+    let mut own: Vec<Vec<u8>> = vec_new();
+    s.text(" reads");
+    for i in 0..columns.len() {
+        let name = named(columns[i])?;
+        put(&mut own, name)?;
+        s.text(" ");
+        s.uint(columns[i] as u64);
+        if i < inputs.len() {
+            s.text(":");
+            s.sint(inputs[i].min);
+            s.text("..");
+            s.sint(inputs[i].max);
+        }
+    }
+    s.text(" to ");
+    s.sint(output.min);
+    s.text("..");
+    s.sint(output.max);
+    s.text(" ");
+    match emit(&model, &own, &inputs, output, "v")? {
+        Some(code) => {
+            s.text(&code.statements);
+            s.text(&code.value);
+            s.text(" costs ");
+            s.uint(code.cost as u64);
+        }
+        None => s.text("unsafe"),
+    }
+    Ok(())
+}
+
+fn trial(t: &Trial, s: &mut Buffer)
+    uses alloc
+{
+    s.text("; ");
+    t.family.name(&mut s);
+    count(t.capacity, &mut s);
+    metrics(t.validation, &mut s);
+    metrics(t.score, &mut s);
+    count(t.cost, &mut s);
+    count(t.size, &mut s);
+    s.text(" ");
+    match t.rejection {
+        Some(why) => s.text(&why),
+        None => s.text("-"),
+    }
+}
+
+/// The whole result of a search as text: the model, its answers on eight other records and on the
+/// first eight rows, and the report.
+fn told(found: &Result<(Model, learn_wide::Report), Failure>, c: &Case, g: &mut u64) -> Result<
+    Vec<u8>,
+    Failure,
+>
+    uses alloc
+{
+    let mut s = Buffer::new();
+    match found {
+        Ok(f) => {
+            result_text(&f.0, &f.1, &c, &mut g, &mut s)?;
+        }
+        Err(e) => {
+            s.text("refused ");
+            s.text(&e.text);
+        }
+    }
+    closed(s)
+}
+
+fn result_text(
+    model: &Model,
+    report: &learn_wide::Report,
+    c: &Case,
+    g: &mut u64,
+    s: &mut Buffer,
+) -> Result<(), Failure>
+    uses alloc
+{
+    if report.selected < report.trials.len() {
+        report.trials[report.selected].family.name(&mut s);
+    }
+    s.text(" ");
+    s.uint(report.selected as u64);
+    s.text(" ");
+    for k in 0..8u8 {
+        let row = fresh(&mut g, &c.widths)?;
+        answer(model.predict(&row)?, &mut s);
+    }
+    for i in 0..c.rows.len() {
+        if i < 8 {
+            answer(model.predict(&c.rows[i])?, &mut s);
+        }
+    }
+    match model {
+        Model::Numeric { model, columns, inputs, output } => {
+            numeric(&model, &columns, &inputs, output, &mut s)?;
+        }
+        Model::BitTree(f) => {
+            s.text(" bits ");
+            let all = names(c.widths.len())?;
+            let text = f.expression(&all, &c.widths)?;
+            s.text(&text);
+        }
+        _ => s.text(" other"),
+    }
+    s.text("; rows ");
+    s.uint(report.training_rows as u64);
+    s.text(" ");
+    s.uint(report.validation_rows as u64);
+    s.text("; columns");
+    for i in 0..report.numeric_columns.len() {
+        s.text(" ");
+        s.uint(report.numeric_columns[i] as u64);
+    }
+    for i in 0..report.trials.len() {
+        trial(&report.trials[i], &mut s);
+    }
+    Ok(())
+}
+
+fn searched(c: &Case, g: &mut u64) -> Result<Vec<u8>, Failure>
+    uses alloc
+{
+    let found = search(&c.rows, &c.widths, &c.labels, c.output, c.objective);
+    told(&found, &c, &mut g)
+}
+
+/// A number of up to 96 bits, often near the middle of two neighbours.
+fn sized(g: &mut u64) -> u128 {
+    let bits = below(&mut g, 97);
+    let size = bits as% u32;
+    let high = split_mix(&mut g);
+    let low = split_mix(&mut g);
+    if size >= 128 {
+        return 0;
+    }
+    let one: u128 = 1;
+    let count: u128 = one <<% size;
+    if count == 0 {
+        return 0;
+    }
+    let mut x: u128 = ((high as u128) *% 0x10000000000000000 +% (low as u128)) % count;
+    if size > 54 {
+        let coin = below(&mut g, 2);
+        if coin == 0 {
+            let half: u128 = one <<% (size - 54);
+            let k = below(&mut g, 3);
+            let both: u128 = half *% 2;
+            if both > 0 {
+                x = x -% x % both +% half +% (k as u128) -% 1;
+            }
+        }
+    }
+    x
+}
+
+fn rounding(g: &mut u64) -> Result<Vec<u8>, Failure>
+    uses alloc
+{
+    let mut s = Buffer::new();
+    s.text("bits");
+    for i in 0..50u8 {
+        let a = sized(&mut g);
+        let b = sized(&mut g);
+        s.text(" ");
+        s.uint(f64_to_bits(score(a, b)));
+    }
+    closed(s)
+}
+
+// The other kinds of model
+
+struct Answers {
+    form: u64,
+    asked: u64,
+}
+
+fn truth(form: u64, row: &[u64]) -> u64 {
+    let x = cell(&row, 0);
+    let z = cell(&row, 1);
+    if form == 0 {
+        return x +% 3 *% z;
+    }
+    if form == 1 {
+        return x ^ z;
+    }
+    if form == 2 {
+        return if x < z { x } else { z };
+    }
+    if form == 3 { x & 15 } else { 7 }
+}
+
+impl Teacher for Answers {
+    fn answer(&mut self, row: &[u64]) -> Result<u64, Failure>
+        uses io, alloc
+    {
+        self.asked = self.asked +% 1;
+        if self.form > 3 {
+            return Err(hushed(refuse(Error::Domain, "the teacher stopped")));
+        }
+        Ok(truth(self.form, &row))
+    }
+}
+
+example Answers::answer(Answers { form: 3, asked: 0 } => Answers { form: 3, asked: 1 }, [4]) == Ok(
+    4,
+);
+example Answers::answer(Answers { form: 3, asked: 0 } => Answers { form: 3, asked: 1 }, [4]) != Err(
+    Failure { kind: Error::Memory, text: [65] },
+);
+
+/// A model of one of the four kinds that `search` does not fit, from its own learner.
+fn learned(kind: u64, form: u64, rows: &[Vec<u64>], labels: &[u64], output: u32) -> Result<
+    Model,
+    Failure,
+>
+    uses io, alloc
+{
+    let widths: [u32; 2] = [8, 8];
+    let mut teacher = Answers { form: form, asked: 0 };
+    if kind == 0 {
+        let g = learn_discover::learn(&rows, &widths, &labels, output)?;
+        return Ok(Model::Graph(g));
+    }
+    if kind == 1 {
+        let m = learn_representation::learn(&rows, &widths, &labels, output, &mut teacher)?;
+        return Ok(Model::Expansion(m));
+    }
+    if kind == 2 {
+        let m = learn_induction::learn(&rows, &widths, &labels, output, &mut teacher)?;
+        return Ok(Model::Program(m));
+    }
+    let m = learn_memory::learn(&rows, &widths, &labels, output, &mut teacher)?;
+    Ok(Model::Memory(m))
+}
+
+fn other(g: &mut u64, k: u64) -> Result<Vec<u8>, Failure>
+    uses io, alloc
+{
+    let kind = k % 4;
+    let form = k / 4 % 5;
+    let rows = points(&mut g, 48)?;
+    let mut labels: Vec<u64> = vec_new();
+    for i in 0..rows.len() {
+        let y = if i < rows.len() { truth(form, &rows[i]) } else { 0 };
+        put(&mut labels, y)?;
+    }
+    let mut s = Buffer::new();
+    s.uint(kind);
+    s.text(" ");
+    s.uint(form);
+    s.text(" ");
+    match learned(kind, form, &rows, &labels, if form == 0 { 16 } else { 8 }) {
+        Ok(m) => {
+            for i in 0..24u8 {
+                let x = value(&mut g, 8);
+                let z = value(&mut g, 8);
+                let row: [u64; 2] = [x, z];
+                answer(m.predict(&row)?, &mut s);
+            }
+            let large: [u64; 2] = [300, 1];
+            answer(m.predict(&large)?, &mut s);
+            let short: [u64; 1] = [1];
+            answer(m.predict(&short)?, &mut s);
+            let empty: Vec<u64> = vec_new();
+            answer(m.predict(&empty)?, &mut s);
+        }
+        Err(e) => s.text(&e.text),
+    }
+    closed(s)
+}
+
+// The recorded cases
+
+/// One case of kind number `index`, as `text` in the Rust harness.
+fn case_text(index: u64, k: u64) -> Result<Vec<u8>, Failure>
+    uses io, alloc
+{
+    let mut g: u64 = 1000000 *% (index +% 1) +% k;
+    if index == 10 {
+        return rounding(&mut g);
+    }
+    if index == 11 {
+        return other(&mut g, k);
+    }
+    let c = drawn_case(&mut g, index, k)?;
+    searched(&c, &mut g)
+}
+
+fn drawn_case(g: &mut u64, index: u64, k: u64) -> Result<Case, Failure>
+    uses alloc
+{
+    if index == 0 {
+        return unit(k);
+    }
+    // No numeric search runs for these two.
+    if index == 1 {
+        return mixed(&mut g, true, 150);
+    }
+    if index == 2 {
+        return long(&mut g, 64);
+    }
+    if index == 3 {
+        return broken(&mut g, k);
+    }
+    if index == 4 {
+        return mixed(&mut g, false, 150);
+    }
+    if index == 5 {
+        return scaled(&mut g);
+    }
+    if index == 6 {
+        return region(&mut g, k % 2 == 0);
+    }
+    if index == 7 {
+        return bent(&mut g);
+    }
+    if index == 8 {
+        return near(&mut g);
+    }
+    if index == 12 {
+        return tied(&mut g);
+    }
+    long(&mut g, 16)
+}
+
+fn several(out: &mut Buffer, kind: &[u8], index: u64, n: u64) -> Result<(), Failure>
+    uses io, alloc
+{
+    for k in 0..n {
+        let text = case_text(index, k)?;
+        line(&mut out, &kind, k, &text);
+    }
+    Ok(())
+}
+
+fn recorded() -> Result<Vec<u8>, Failure>
+    uses io, alloc
+{
+    let mut out = Buffer::new();
+    several(&mut out, "unit", 0, 3)?;
+    several(&mut out, "closed", 1, 240)?;
+    several(&mut out, "long", 2, 6)?;
+    several(&mut out, "refused", 3, 14)?;
+    several(&mut out, "mixed", 4, 400)?;
+    several(&mut out, "scale", 5, 60)?;
+    several(&mut out, "plane", 6, 60)?;
+    several(&mut out, "bent", 7, 80)?;
+    several(&mut out, "near", 8, 80)?;
+    several(&mut out, "lengthy", 9, 12)?;
+    several(&mut out, "score", 10, 200)?;
+    several(&mut out, "other", 11, 40)?;
+    several(&mut out, "tied", 12, 120)?;
+    closed(out)
+}
+
+/// A few of the lines of `cases.txt` on standard output, for a run in the interpreter.
+fn small() -> Result<(), Failure>
+    uses io, alloc
+{
+    let mut out = Buffer::new();
+    several(&mut out, "refused", 3, 6)?;
+    several(&mut out, "plane", 6, 2)?;
+    several(&mut out, "score", 10, 6)?;
+    let text = closed(out)?;
+    print_bytes(&text);
+    Ok(())
+}
+
+/// Search for a model of 4096 rows of 24 bytes, without or with a numeric search.
+fn speed() -> Result<(), Failure>
+    uses io, env, alloc
+{
+    let which = match argument(2) {
+        Ok(v) => v,
+        Err(e) => {
+            return Err(plain(e));
+        }
+    };
+    let mut g: u64 = 5;
+    let mut rows: Vec<Vec<u64>> = vec_new();
+    let mut labels: Vec<u64> = vec_new();
+    for i in 0..4096u32 {
+        let mut row: Vec<u64> = vec_new();
+        for j in 0..24u32 {
+            let x = below(&mut g, 256);
+            put(&mut row, x)?;
+        }
+        let x = cell(&row, 7) ^ (cell(&row, 5) / 4);
+        put(&mut labels, if cell(&row, 3) >= 100 { x } else { cell(&row, 9) })?;
+        put(&mut rows, row)?;
+    }
+    let bits = equal(&which, "bits");
+    let c = Case {
+        widths: made(24, 8u32)?,
+        rows: rows,
+        labels: labels,
+        output: if bits { 64 } else { 8 },
+        objective: Objective::Latency,
+    };
+    let text = searched(&c, &mut g)?;
+    print_uint(text.len() as u64);
+    print_str(" ");
+    if text.len() >= 100 {
+        print_bytes(&text[0..100]);
+    }
+    println();
+    Ok(())
+}
+
+// The unit tests of the Rust module
+
+fn units(r: &mut Report) -> Result<(), Failure>
+    uses io, alloc
+{
+    same_inputs_choose_distinct_families_from_labels(&mut r)?;
+    unsupported_numeric_width_and_malformed_observations(&mut r)?;
+    selection_uses_only_training_rows_and_prefers_a_copy(&mut r)?;
+    constant_output_breaks_ties_in_input_order(&mut r)
+}
+
+/// The rows and one of the three labellings of
+/// `same_inputs_choose_distinct_families_from_labels`.
+fn unit(k: u64) -> Result<Case, Failure>
+    uses alloc
+{
+    let mut rows = blank(256, 24)?;
+    let mut labels: Vec<u64> = vec_new();
+    for x in 0..256u64 {
+        let i = x as usize;
+        if i < rows.len() {
+            set(&mut rows[i], 19, x);
+        }
+        put(&mut labels, if k == 0 { 13 } else if k == 1 { x } else { mirrored(x) })?;
+    }
+    Ok(
+        Case {
+            widths: made(24, 8u32)?,
+            rows: rows,
+            labels: labels,
+            output: 8,
+            objective: Objective::Latency,
+        },
+    )
+}
+
+/// A byte with its bits in the other order.
+fn mirrored(x: u64) -> u64 {
+    let mut y: u64 = 0;
+    for b in 0..8u32 {
+        y = y *% 2 +% ((x >> b) & 1);
+    }
+    y
+}
+
+/// Whether a family of this name was tried.
+fn tried(trials: &[Trial], name: &[u8]) -> Result<bool, Failure>
+    uses alloc
+{
+    for i in 0..trials.len() {
+        let mut b = Buffer::new();
+        trials[i].family.name(&mut b);
+        let own = closed(b)?;
+        if equal(&own, &name) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+fn chosen(report: &learn_wide::Report, name: &[u8]) -> Result<bool, Failure>
+    uses alloc
+{
+    if report.selected >= report.trials.len() {
+        return Ok(false);
+    }
+    let mut b = Buffer::new();
+    report.trials[report.selected].family.name(&mut b);
+    let own = closed(b)?;
+    Ok(equal(&own, &name))
+}
+
+fn same_inputs_choose_distinct_families_from_labels(r: &mut Report) -> Result<(), Failure>
+    uses io, alloc
+{
+    for k in 0..3u64 {
+        let c = unit(k)?;
+        match search(&c.rows, &c.widths, &c.labels, c.output, c.objective) {
+            Ok(f) => distinct(&mut r, k, &c, &f.0, &f.1)?,
+            Err(_) => r.expect("same_inputs: a model", false),
+        }
+    }
+    Ok(())
+}
+
+fn distinct(r: &mut Report, k: u64, c: &Case, model: &Model, report: &learn_wide::Report) -> Result<
+    (),
+    Failure,
+>
+    uses io, alloc
+{
+    let family = if k == 0 {
+        chosen(&report, "constant")?
+    } else if k == 1 {
+        chosen(&report, "affine")?
+    } else {
+        chosen(&report, "bit-tree")?
+    };
+    r.expect("same_inputs: the family follows from the labels", family);
+    let mut whole = false;
+    if report.selected < report.trials.len() {
+        match report.trials[report.selected].validation {
+            Some(m) => {
+                whole = m.exact == report.validation_rows;
+            }
+            None => {}
+        }
+    }
+    r.expect("same_inputs: the first fit is exact on the validation rows", whole);
+    r.expect("same_inputs: bit trees were tried", tried(&report.trials, "bit-tree")?);
+    r.expect("same_inputs: trees were tried", tried(&report.trials, "tree")?);
+    r.expect("same_inputs: every row", exact(&model, &c)?);
+    Ok(())
+}
+
+fn exact(model: &Model, c: &Case) -> Result<bool, Failure>
+    uses alloc
+{
+    for i in 0..c.rows.len() {
+        let y = model.predict(&c.rows[i])?;
+        if y != Some(cell(&c.labels, i)) {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+fn unsupported_numeric_width_and_malformed_observations(r: &mut Report) -> Result<(), Failure>
+    uses io, alloc
+{
+    let mut rows = blank(2, 1)?;
+    if rows.len() > 1 {
+        set(&mut rows[1], 0, 0xffffffffffffffff);
+    }
+    let ends: [u64; 2] = [0, 0xffffffffffffffff];
+    let wide: [u32; 1] = [64];
+    let byte: [u32; 1] = [8];
+    match search(&rows, &wide, &ends, 64, Objective::Accuracy) {
+        Ok(f) => {
+            r.expect("unsupported: no numeric columns", f.1.numeric_columns.len() == 0);
+            r.expect("unsupported: bit trees", chosen(&f.1, "bit-tree")?);
+        }
+        Err(_) => r.expect("unsupported: a model of 64 bits", false),
+    }
+    let bit: [u64; 2] = [0, 1];
+    let first = refused(&rows, &byte, &bit, Objective::Size);
+    r.expect("malformed: a value beyond its width", first);
+    let zeros = blank(2, 1)?;
+    match search(&zeros, &byte, &bit, 8, Objective::Size) {
+        Ok(_) => r.expect("malformed: conflicting labels", false),
+        Err(e) => r.expect(
+            "malformed: the refusal names the conflict",
+            equal(
+                &e.text,
+                "no exact wide-record model: identical input rows have conflicting outputs",
+            ),
+        ),
+    }
+    Ok(())
+}
+
+fn refused(rows: &[Vec<u64>], widths: &[u32], labels: &[u64], objective: Objective) -> bool
+    uses alloc
+{
+    match search(&rows, &widths, &labels, 8, objective) {
+        Ok(_) => false,
+        Err(_) => true,
+    }
+}
+
+fn selection_uses_only_training_rows_and_prefers_a_copy(r: &mut Report) -> Result<(), Failure>
+    uses io, alloc
+{
+    let mut widths = made(19, 32u32)?;
+    set_width(&mut widths, 0, 64);
+    let outputs: [u64; 4] = [0, 1, 2, 3];
+    let mut rows: Vec<Vec<u64>> = vec_new();
+    for y in 0..4u64 {
+        let mut row = made(19, 3 -% y)?;
+        set(&mut row, 0, y);
+        set(&mut row, 1, 0);
+        set(&mut row, 18, if y == 1 { 0xffffffff } else { y });
+        put(&mut rows, row)?;
+    }
+    let train: [usize; 3] = [3, 0, 2];
+    let order = screen(&rows, &widths, &outputs, &train)?;
+    let mut same = order.len() == 16;
+    for i in 0..order.len() {
+        same = same && order[i] == (if i == 0 { 18 } else { i +% 1 });
+    }
+    r.expect("selection: a copy first, then the order of the columns", same);
+    Ok(())
+}
+
+fn constant_output_breaks_ties_in_input_order(r: &mut Report) -> Result<(), Failure>
+    uses io, alloc
+{
+    let mut rows: Vec<Vec<u64>> = vec_new();
+    let mut above = pair(1, 2)?;
+    put(&mut above, 3u64)?;
+    let mut under = pair(0, 2)?;
+    put(&mut under, 4u64)?;
+    put(&mut rows, above)?;
+    put(&mut rows, under)?;
+    let widths: [u32; 3] = [8, 8, 8];
+    let outputs: [u64; 2] = [9, 9];
+    let train: [usize; 2] = [0, 1];
+    let order = screen(&rows, &widths, &outputs, &train)?;
+    let mut same = order.len() == 3;
+    for i in 0..order.len() {
+        same = same && order[i] == i;
+    }
+    r.expect("constant_output: ties keep the order of the columns", same);
+    Ok(())
+}

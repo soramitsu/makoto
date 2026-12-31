@@ -1,0 +1,179 @@
+use ml_draw::{normal, uniform};
+use ml_matrix::assemble;
+use ml_random::below;
+use ml_vec::{filled, product, row_fits};
+
+pub fn pick(r: &mut Rng, n: usize) -> usize {
+    if n == 0 {
+        return 0;
+    }
+    let x = below(&mut r, n as u64);
+    x as usize
+}
+
+fn fill_grid(out: &mut [f64], levels: usize, r: &mut Rng)
+    ensures out.len() == old(out).len()
+{
+    for i in 0..out.len()
+        invariant out.len() == old(out).len()
+    {
+        let k = pick(&mut r, levels);
+        out[i] = k as% f64;
+    }
+}
+
+fn zeros_for(n: usize, ghost size: int) -> Result<Vec<f64>, Error>
+    uses alloc
+    requires n == size
+    ensures match result {
+        Ok(v) => v.len() == size,
+        Err(_) => true,
+    }
+{
+    let v = filled(n, 0.0)?;
+    Ok(v)
+}
+
+fn room(rows: usize, cols: usize) -> Result<Vec<f64>, Error>
+    uses alloc
+    ensures match result {
+        Ok(v) => v.len() == rows * cols,
+        Err(_) => true,
+    }
+{
+    match product(rows, cols) {
+        Some(n) => zeros_for(n, rows * cols),
+        None => Err(Error::Limit),
+    }
+}
+
+pub fn grid(rows: usize, cols: usize, levels: usize, r: &mut Rng) -> Result<Matrix, Error> {
+    let mut v = room(rows, cols)?;
+    fill_grid(&mut v, levels, &mut r);
+    Ok(assemble(v, rows, cols))
+}
+
+fn fill_uniform(out: &mut [f64], width: f64, r: &mut Rng)
+    ensures out.len() == old(out).len()
+{
+    for i in 0..out.len()
+        invariant out.len() == old(out).len()
+    {
+        let u = uniform(&mut r);
+        out[i] = width * (2.0 * u - 1.0);
+    }
+}
+
+pub fn scattered(rows: usize, cols: usize, r: &mut Rng) -> Result<Matrix, Error> {
+    let mut v = room(rows, cols)?;
+    fill_uniform(&mut v, 1.0, &mut r);
+    Ok(assemble(v, rows, cols))
+}
+
+fn near_place(place: &[f64], spread: f64, out: &mut [f64], r: &mut Rng)
+    requires place.len() == out.len()
+    ensures out.len() == old(out).len()
+{
+    for j in 0..out.len()
+        invariant out.len() == old(out).len()
+    {
+        let z = normal(&mut r);
+        out[j] = place[j] + spread * z;
+    }
+}
+
+fn fill_clumps(
+    places: &[f64],
+    centres: usize,
+    spread: f64,
+    owner: &mut [usize],
+    out: &mut [f64],
+    rows: usize,
+    cols: usize,
+    r: &mut Rng,
+)
+    requires places.len() == centres * cols && out.len() == rows * cols
+    ensures out.len() == old(out).len()
+    ensures owner.len() == old(owner).len()
+{
+    for i in 0..rows
+        invariant out.len() == rows * cols
+        invariant owner.len() == old(owner).len()
+    {
+        let k = pick(&mut r, centres);
+        if i < owner.len() {
+            owner[i] = k;
+        }
+        if k < centres {
+            proof {
+                row_fits(i as int, rows as int, cols as int);
+                row_fits(k as int, centres as int, cols as int);
+            }
+            near_place(
+                &places[k * cols..k * cols + cols],
+                spread,
+                &mut out[i * cols..i * cols + cols],
+                &mut r,
+            );
+        }
+    }
+}
+
+pub fn clumps(
+    rows: usize,
+    cols: usize,
+    centres: usize,
+    spread: f64,
+    owner: &mut [usize],
+    r: &mut Rng,
+) -> Result<Matrix, Error> {
+    let mut places = room(centres, cols)?;
+    fill_uniform(&mut places, 10.0, &mut r);
+    let mut out = room(rows, cols)?;
+    fill_clumps(&places, centres, spread, &mut owner, &mut out, rows, cols, &mut r);
+    Ok(assemble(out, rows, cols))
+}
+
+fn fill_labels(v: &mut [usize], count: usize, noise: bool, r: &mut Rng)
+    requires within(v@, count + 1) && count < 0xffffffff
+    ensures v.len() == old(v).len()
+    ensures within(v@, count + 1)
+{
+    let most: usize = if noise { count + 1 } else { count };
+    for i in 0..v.len()
+        invariant v.len() == old(v).len()
+        invariant within(v@, count + 1)
+    {
+        if most > 0 {
+            let k = pick(&mut r, most);
+            if k <= count {
+                v[i] = k;
+            }
+        }
+    }
+}
+
+fn zeros(n: usize) -> Result<Vec<usize>, Error>
+    uses alloc
+    ensures match result {
+        Ok(v) => v.len() == n,
+        Err(_) => true,
+    }
+    ensures match result {
+        Ok(v) => within(v@, 1),
+        Err(_) => true,
+    }
+{
+    let mut v = filled(n, 0usize)?;
+    ml_vec::fill(&mut v, 0usize);
+    Ok(v)
+}
+
+pub fn labels(rows: usize, count: usize, noise: bool, r: &mut Rng) -> Result<Vec<usize>, Error> {
+    if count >= 0xffffffff {
+        return Err(Error::Limit);
+    }
+    let mut v = zeros(rows)?;
+    fill_labels(&mut v, count, noise, &mut r);
+    Ok(v)
+}

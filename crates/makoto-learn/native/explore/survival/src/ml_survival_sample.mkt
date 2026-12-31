@@ -1,0 +1,251 @@
+use ml_real::{INFINITY, LARGEST, NAN, is_finite, is_nan};
+use ml_stats_order::order;
+use ml_stats_sums::{ZERO, difference, plain};
+use ml_sum::{Pair, pair_add};
+use ml_vec::{filled, push};
+
+const LIGHTEST: f64 = 1e-30;
+const HEAVIEST: f64 = 1e30;
+
+pub fn sample(times: Vec<f64>, seen: Vec<bool>) -> Sample {
+    Sample { times: times, seen: seen, entries: vec_new(), weights: vec_new() }
+}
+
+/// Whether every entry comes before its time.
+fn ordered(entries: &[f64], times: &[f64]) -> bool {
+    if entries.len() != times.len() {
+        return false;
+    }
+    let mut ok = true;
+    for i in 0..times.len() {
+        if !(entries[i] < times[i]) {
+            ok = false;
+        }
+    }
+    ok
+}
+
+fn possible(times: &[f64]) -> bool {
+    let mut ok = true;
+    for i in 0..times.len() {
+        if !(times[i] >= 0.0 && times[i] < INFINITY) {
+            ok = false;
+        }
+    }
+    ok
+}
+
+/// Whether the weights are allowed and one of them is positive.
+fn weighed(weights: &[f64]) -> bool {
+    let mut ok = true;
+    let mut some = false;
+    for i in 0..weights.len() {
+        let w = weights[i];
+        if w >= LIGHTEST && w <= HEAVIEST {
+            some = true;
+        } else {
+            if w != 0.0 {
+                ok = false;
+            }
+        }
+    }
+    ok && some
+}
+
+pub fn check(s: &Sample) -> Result<(), Error> {
+    let n = s.times.len();
+    if s.seen.len() != n {
+        return Err(Error::Shape);
+    }
+    if s.entries.len() != n && s.entries.len() != 0 {
+        return Err(Error::Shape);
+    }
+    if s.weights.len() != n && s.weights.len() != 0 {
+        return Err(Error::Shape);
+    }
+    if n == 0 || !possible(&s.times) {
+        return Err(Error::Domain);
+    }
+    if s.entries.len() != 0 && !ordered(&s.entries, &s.times) {
+        return Err(Error::Domain);
+    }
+    if s.weights.len() != 0 && !weighed(&s.weights) {
+        return Err(Error::Domain);
+    }
+    Ok(())
+}
+
+pub fn weight(s: &Sample, i: usize) -> f64 {
+    if i < s.weights.len() { s.weights[i] } else { 1.0 }
+}
+
+pub fn entry(s: &Sample, i: usize) -> f64 {
+    if i < s.entries.len() { s.entries[i] } else { -INFINITY }
+}
+
+pub fn present(s: &Sample) -> Result<Vec<usize>, Error> {
+    let mut rows: Vec<usize> = vec_new();
+    for i in 0..s.times.len() {
+        if !is_nan(s.times[i]) && !is_nan(entry(&s, i)) && !is_nan(weight(&s, i)) {
+            push(&mut rows, i)?;
+        }
+    }
+    Ok(rows)
+}
+
+fn picked(xs: &[f64], rows: &[usize], out: &mut [f64]) -> bool
+    ensures out.len() == old(out).len()
+{
+    let mut ok = true;
+    for k in 0..out.len() {
+        if k < rows.len() && rows[k] < xs.len() {
+            out[k] = xs[rows[k]];
+        } else {
+            ok = false;
+        }
+    }
+    ok
+}
+
+fn picked_marks(xs: &[bool], rows: &[usize], out: &mut [bool]) -> bool
+    ensures out.len() == old(out).len()
+{
+    let mut ok = true;
+    for k in 0..out.len() {
+        if k < rows.len() && rows[k] < xs.len() {
+            out[k] = xs[rows[k]];
+        } else {
+            ok = false;
+        }
+    }
+    ok
+}
+
+fn is_sized(s: &Sample, n: usize) -> bool
+    ensures result == sized(s, n as int)
+{
+    if s.times.len() != n || s.seen.len() != n {
+        return false;
+    }
+    if s.entries.len() != n && s.entries.len() != 0 {
+        return false;
+    }
+    s.weights.len() == n || s.weights.len() == 0
+}
+
+pub fn chosen(s: &Sample, rows: &[usize]) -> Result<Sample, Error> {
+    let r = gathered(&s, &rows)?;
+    if !is_sized(&r, rows.len()) {
+        return Err(Error::Shape);
+    }
+    Ok(r)
+}
+
+fn gathered(s: &Sample, rows: &[usize]) -> Result<Sample, Error>
+    uses alloc
+{
+    let m = rows.len();
+    let mut times = filled(m, 0.0)?;
+    let mut seen = filled(m, false)?;
+    let mut entries = filled(if s.entries.len() == 0 { 0 } else { m }, 0.0)?;
+    let mut weights = filled(if s.weights.len() == 0 { 0 } else { m }, 0.0)?;
+    let a = picked(&s.times, &rows, &mut times);
+    let b = picked_marks(&s.seen, &rows, &mut seen);
+    let c = picked(&s.entries, &rows, &mut entries);
+    let d = picked(&s.weights, &rows, &mut weights);
+    if !(a && b && c && d) {
+        return Err(Error::Domain);
+    }
+    Ok(Sample { times: times, seen: seen, entries: entries, weights: weights })
+}
+
+/// The numbers `xs` in the order of `places`, and for each the sum of the weights from it to the
+/// end.
+struct Ends {
+    sorted: Vec<f64>,
+    above: Vec<Pair>,
+}
+
+fn sum_from_end(s: &Sample, places: &[usize], above: &mut [Pair])
+    ensures above.len() == old(above).len()
+{
+    let mut total = ZERO;
+    let n = above.len();
+    for k in 0..n {
+        let i = n - 1 - k;
+        if i < places.len() {
+            total = pair_add(total, plain(weight(&s, places[i])));
+        }
+        above[i] = total;
+    }
+}
+
+fn ends(s: &Sample, xs: &[f64]) -> Result<Ends, Error>
+    uses alloc
+{
+    let places = order(&xs)?;
+    let mut sorted = filled(places.len(), 0.0)?;
+    let _all = picked(&xs, &places, &mut sorted);
+    let mut above = filled(places.len(), ZERO)?;
+    sum_from_end(&s, &places, &mut above);
+    Ok(Ends { sorted: sorted, above: above })
+}
+
+/// The number of leading elements of a sorted slice below `x`.
+fn below(xs: &[f64], x: f64) -> usize
+    ensures result <= xs.len()
+{
+    let mut lo: usize = 0;
+    let mut hi = xs.len();
+    while lo < hi
+        invariant lo <= hi && hi <= xs.len()
+        decreases hi - lo
+    {
+        let mid = lo + (hi - lo) / 2;
+        if xs[mid] < x {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+    lo
+}
+
+/// The sum of the weights of the numbers at or above `x`.
+fn from(e: &Ends, x: f64) -> Pair {
+    let k = below(&e.sorted, x);
+    if k < e.above.len() { e.above[k] } else { ZERO }
+}
+
+/// The entries, with a number below all times for negative infinity, which cannot be sorted
+/// beside finite numbers.
+fn finite_entries(s: &Sample, out: &mut [f64])
+    ensures out.len() == old(out).len()
+{
+    for i in 0..out.len() {
+        let e = entry(&s, i);
+        out[i] = if is_finite(e) { e } else { -LARGEST };
+    }
+}
+
+pub fn at_risk(s: &Sample, at: &[f64]) -> Result<Vec<f64>, Error> {
+    check(&s)?;
+    let exits = ends(&s, &s.times)?;
+    let mut starts = filled(s.entries.len(), 0.0)?;
+    finite_entries(&s, &mut starts);
+    let entered = ends(&s, &starts)?;
+    let mut out = filled(at.len(), NAN)?;
+    count(&exits, &entered, &at, &mut out);
+    Ok(out)
+}
+
+fn count(exits: &Ends, entered: &Ends, at: &[f64], out: &mut [f64])
+    ensures out.len() == old(out).len()
+{
+    for k in 0..out.len() {
+        if k < at.len() && !is_nan(at[k]) {
+            let r = difference(from(&exits, at[k]), from(&entered, at[k]));
+            out[k] = r.hi + r.lo;
+        }
+    }
+}

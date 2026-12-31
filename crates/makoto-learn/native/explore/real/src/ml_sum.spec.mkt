@@ -1,0 +1,81 @@
+/// Exact error terms and what they give: sums and products of two numbers without a rounding
+/// error, arithmetic on unevaluated sums of two numbers, and compensated sums over slices.
+///
+/// Everything here is IEEE 754 binary64 with rounding to nearest, evaluated in the order
+/// written. There is no fused multiply-add, so products are split as Veltkamp and Dekker do.
+
+/// The unevaluated sum `hi + lo`. The functions here return `hi` equal to the rounded sum, so
+/// `lo` is at most half a unit in the last place of `hi`.
+#[derive(Copy)]
+pub struct Pair {
+    pub hi: f64,
+    pub lo: f64,
+}
+
+/// `a + b` exactly, for any order of magnitudes (Knuth). `lo` is NaN when the sum overflows or
+/// an operand is infinite.
+pub fn two_sum(a: f64, b: f64) -> Pair;
+
+/// `a + b` exactly when `a` is zero or `|a| >= |b|` (Dekker). Half the work of `two_sum`.
+pub fn fast_two_sum(a: f64, b: f64) -> Pair;
+
+/// `a * b` exactly (Veltkamp and Dekker). It needs `|a|` and `|b|` below 2^996, and a product
+/// that is zero or at least 2^-969. Beyond the first limit `lo` is NaN. Below the second it is
+/// rounded.
+pub fn two_product(a: f64, b: f64) -> Pair;
+
+/// `a * a` exactly, with the limits of `two_product`.
+pub fn two_square(a: f64) -> Pair;
+
+/// `p + q` with a relative error below 2^-103.
+pub fn pair_add(p: Pair, q: Pair) -> Pair;
+
+/// `p * q` with a relative error below 2^-101, within the limits of `two_product`.
+pub fn pair_mul(p: Pair, q: Pair) -> Pair;
+
+/// `p / q` with a relative error below 2^-100, within the limits of `two_product`.
+pub fn pair_div(p: Pair, q: Pair) -> Pair;
+
+/// The square root of `p` with a relative error below 2^-100, for `p.hi` zero or between
+/// 2^-969 and 2^990.
+pub fn pair_sqrt(p: Pair) -> Pair;
+
+/// Add `x` to the running sum `s` and keep the rounding error in `s.lo` (Neumaier). Start from
+/// `Pair { hi: 0.0, lo: 0.0 }` and read the sum with `total`. Here `lo` can grow beyond half a
+/// unit of `hi`.
+pub fn accumulate(s: &mut Pair, x: f64);
+
+/// Add `x * y` to the running sum `s` and keep both rounding errors in `s.lo`.
+pub fn accumulate_product(s: &mut Pair, x: f64, y: f64);
+
+/// The value of a running sum. If an infinity, a NaN or an overflow has spoiled the
+/// correction, this is the plain sum `hi`, which is then the infinity or NaN that uncompensated
+/// addition gives.
+pub fn total(s: Pair) -> f64;
+
+/// The sum of `xs`, compensated and in index order. The error is below one unit in the last
+/// place of the result plus `n^2 2^-105` times the sum of the magnitudes. The empty sum is 0.
+/// The result is infinite when a partial sum overflows, even if the whole sum does not.
+pub fn sum(xs: &[f64]) -> f64;
+
+/// The sum of `xs` by halves, with plain sums of at most 32 elements at the ends. A slice of
+/// `n` elements is split after the largest power of two below `n`. Faster than `sum` and less
+/// accurate: the error is below `(31 + log2 n) 2^-53` times the sum of the magnitudes.
+pub fn pairwise_sum(xs: &[f64]) -> f64
+    decreases xs.len();
+
+/// The sum of `xs[i] * ys[i]`, compensated and in index order, as accurate as if it were
+/// computed with twice the precision and then rounded (Ogita, Rump and Oishi). Products of
+/// factors at or above 2^996 are not compensated.
+pub fn dot(xs: &[f64], ys: &[f64]) -> f64
+    requires xs.len() == ys.len();
+
+/// The sum of the squares of `xs`, computed like `dot`.
+pub fn sum_squares(xs: &[f64]) -> f64;
+
+/// `c[0] + c[1] x + c[2] x^2 + ..` by Horner's rule. The empty polynomial is 0.
+pub fn horner(c: &[f64], x: f64) -> f64;
+
+/// The same polynomial with the rounding errors of Horner's rule evaluated beside it and added
+/// at the end (Graillat, Langlois and Louvet), as if computed with twice the precision.
+pub fn horner_accurate(c: &[f64], x: f64) -> f64;

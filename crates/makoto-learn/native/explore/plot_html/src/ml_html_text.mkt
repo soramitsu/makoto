@@ -1,0 +1,84 @@
+use ml_font_encoding::decode;
+
+/// Where a text stands.
+#[derive(Copy)]
+enum Place {
+    Plain,
+    Element,
+    Attribute,
+    Json,
+}
+
+pub fn put_plain(b: &mut Buffer, text: &[u8]) {
+    through(&mut b, &text, Place::Plain);
+}
+
+pub fn put_text(b: &mut Buffer, text: &[u8]) {
+    through(&mut b, &text, Place::Element);
+}
+
+pub fn put_attribute(b: &mut Buffer, text: &[u8]) {
+    through(&mut b, &text, Place::Attribute);
+}
+
+pub fn put_quoted(b: &mut Buffer, text: &[u8]) {
+    b.byte(34);
+    through(&mut b, &text, Place::Json);
+    b.byte(34);
+}
+
+fn through(b: &mut Buffer, text: &[u8], place: Place)
+    uses alloc
+    ensures b.data.len() >= old(b).data.len()
+{
+    let mut i: usize = 0;
+    while i < text.len()
+        invariant b.data.len() >= old(b).data.len()
+        decreases text.len() - i
+    {
+        let found = decode(&text, i);
+        match found {
+            Ok(d) => {
+                character(&mut b, &text[i..d.next], d.scalar, place);
+                i = d.next;
+            }
+            Err(_) => {
+                b.text("�");
+                i = i + 1;
+            }
+        }
+    }
+}
+
+/// Append one character, whose bytes are `own`.
+fn character(b: &mut Buffer, own: &[u8], c: u32, place: Place)
+    uses alloc
+    ensures b.data.len() >= old(b).data.len()
+{
+    if c < 32 || c >= 127 && c < 160 {
+        b.byte(32);
+        return;
+    }
+    if c == 0xFFFE || c == 0xFFFF {
+        b.text("�");
+        return;
+    }
+    let json = place == Place::Json;
+    if json && (c == 60 || c == 62 || c == 38 || c == 0x2028 || c == 0x2029) {
+        b.text("\\u");
+        b.hex(c as u64, 4);
+        return;
+    }
+    if json && (c == 34 || c == 92) {
+        b.byte(92);
+    }
+    let quoted = place == Place::Attribute;
+    if (quoted || place == Place::Element) && (c == 60 || c == 62 || c == 38)
+        || quoted && (c == 34 || c == 39) {
+        b.text("&#");
+        b.uint(c as u64);
+        b.byte(59);
+        return;
+    }
+    b.text(&own);
+}

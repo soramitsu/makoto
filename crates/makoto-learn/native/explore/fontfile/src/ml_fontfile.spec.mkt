@@ -1,0 +1,385 @@
+use ml_error::Error;
+use ml_fontfile_characters::{Coding, Map};
+use ml_fontfile_container::{Part, Tables};
+use ml_fontfile_metrics::{Metrics, sound};
+use ml_fontfile_pairs::Pairs;
+
+/// A font read from a file: the bytes of the file, and where in them the answers to the questions
+/// below are. `open` makes it. The functions of this package accept any value of this type, also
+/// one whose fields were changed. They answer 0 for what they cannot read.
+pub struct FontFile {
+    pub data: Vec<u8>,
+    pub tables: Tables,
+    /// Units per em, 16 to 16384, and the numbers of glyphs and of advance widths.
+    pub units: u16,
+    pub glyphs: u16,
+    pub advances: u16,
+    /// What the font's maker allows, as in `Metrics::embedding`, and whether the positions in `loca`
+    /// have 32 bits.
+    pub embedding: u16,
+    pub long_offsets: bool,
+    pub map: Map,
+    /// The kerning, or `None` for a font without any, and the table that it lies in: `GPOS`, or
+    /// `kern` in a font without a feature for kerning in `GPOS`.
+    pub pairs: Option<Vec<Pairs>>,
+    pub kerning: Part,
+    /// The name for PostScript and PDF, of at most 63 regular characters.
+    pub name: Vec<u8>,
+    /// The checksum of `ml_fontfile_seal` over the whole file. Two fonts with the same one are the
+    /// same font.
+    pub seal: u64,
+}
+
+/// How many fonts a file holds. All but collections (`.ttc`) hold one. `Error::Format(0)` means
+/// that the file is no TrueType or OpenType font.
+pub fn fonts(data: &[u8]) -> Result<usize, Error>
+    ensures data.len() < 12 ==> is_err(result);
+
+example fonts([0, 1, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0]) == Ok(1);
+example fonts([0, 1, 0, 0]) != Ok(1);
+
+/// Read the font `index` of a file, counted from 0. The bytes move into the result.
+///
+/// * `Error::Format`: the file is not a font of the kinds that this package reads, or it is
+///   malformed. The value is the position in the file of the entry or the table with the first
+///   fault that was found.
+/// * `Error::Domain`: the file has no font `index`.
+/// * `Error::Limit`: more than 4 GiB, or tables for kerning beyond the limits that
+///   `ml_fontfile_pairs` states.
+/// * `Error::Memory`: a refused allocation.
+///
+/// Everything that the functions of this package use is tested here. Outlines are tested when
+/// they are read.
+pub fn open(data: Vec<u8>, index: usize) -> Result<FontFile, Error>
+    uses alloc
+    ensures match result {
+        Ok(f) => 16 <= f.units && f.units <= 16384 && 1 <= f.advances && f.advances <= f.glyphs,
+        Err(_) => true,
+    }
+    ensures match result {
+        Ok(_) => data.len() >= 12,
+        Err(e) => match e {
+            Error::Format(at) => data.len() >= 12 || at == 0,
+            _ => data.len() >= 12,
+        },
+    };
+
+example open([0, 1, 0, 0], 0) == Err(Error::Format(0));
+example open([0, 1, 0, 0], 0) != Err(Error::Format(3));
+
+/// The measures of the font as a whole, read from the file at each call. A font with TrueType
+/// outlines that states no height of capitals or of small letters is measured by the letters `H`
+/// and `x`. In other fonts such a height is 0. `Error::Format(0)` means that the fields of `f` are
+/// not those that `open` gave it.
+pub fn measures(f: &FontFile) -> Result<Metrics, Error>
+    ensures match result {
+        Ok(m) => sound(m),
+        Err(e) => match e {
+            Error::Format(at) => at == 0,
+            _ => false,
+        },
+    };
+
+example measures(
+    FontFile {
+        data: [],
+        tables: Tables { kind: 65536, parts: [Part { at: 0, len: 0 }; 13] },
+        units: 1000,
+        glyphs: 1,
+        advances: 0,
+        embedding: 0,
+        long_offsets: false,
+        map: Map { form: 4, at: 0, count: 0, first: 0, coding: Coding::Unicode },
+        pairs: None,
+        kerning: Part { at: 0, len: 0 },
+        name: [],
+        seal: 0,
+    },
+) == Err(Error::Format(0));
+example measures(
+    FontFile {
+        data: [],
+        tables: Tables { kind: 65536, parts: [Part { at: 0, len: 0 }; 13] },
+        units: 1000,
+        glyphs: 1,
+        advances: 0,
+        embedding: 0,
+        long_offsets: false,
+        map: Map { form: 4, at: 0, count: 0, first: 0, coding: Coding::Unicode },
+        pairs: None,
+        kerning: Part { at: 0, len: 0 },
+        name: [],
+        seal: 0,
+    },
+) != Err(Error::Format(3));
+
+/// The glyph of a character given by its Unicode number, or 0 when the font lacks it. Glyph 0 is
+/// always drawn as an empty box.
+pub fn glyph(f: &FontFile, c: u32) -> u16
+    ensures result == 0 || result < f.glyphs;
+
+example glyph(
+    FontFile {
+        data: [],
+        tables: Tables { kind: 65536, parts: [Part { at: 0, len: 0 }; 13] },
+        units: 1000,
+        glyphs: 1,
+        advances: 0,
+        embedding: 0,
+        long_offsets: false,
+        map: Map { form: 4, at: 0, count: 0, first: 0, coding: Coding::Unicode },
+        pairs: None,
+        kerning: Part { at: 0, len: 0 },
+        name: [],
+        seal: 0,
+    },
+    65,
+) == 0;
+example glyph(
+    FontFile {
+        data: [],
+        tables: Tables { kind: 65536, parts: [Part { at: 0, len: 0 }; 13] },
+        units: 1000,
+        glyphs: 1,
+        advances: 0,
+        embedding: 0,
+        long_offsets: false,
+        map: Map { form: 4, at: 0, count: 0, first: 0, coding: Coding::Unicode },
+        pairs: None,
+        kerning: Part { at: 0, len: 0 },
+        name: [],
+        seal: 0,
+    },
+    65,
+) != 7;
+
+/// The advance width of a glyph in font units. Glyph 0 stands for missing characters. Where the font
+/// gives it less than two fifths of an em, it has half an em here.
+pub fn advance(f: &FontFile, g: u16) -> u16
+    ensures f.advances == 0 ==> result == 0;
+
+example advance(
+    FontFile {
+        data: [],
+        tables: Tables { kind: 65536, parts: [Part { at: 0, len: 0 }; 13] },
+        units: 1000,
+        glyphs: 1,
+        advances: 0,
+        embedding: 0,
+        long_offsets: false,
+        map: Map { form: 4, at: 0, count: 0, first: 0, coding: Coding::Unicode },
+        pairs: None,
+        kerning: Part { at: 0, len: 0 },
+        name: [],
+        seal: 0,
+    },
+    3,
+) == 0;
+example advance(
+    FontFile {
+        data: [],
+        tables: Tables { kind: 65536, parts: [Part { at: 0, len: 0 }; 13] },
+        units: 1000,
+        glyphs: 1,
+        advances: 0,
+        embedding: 0,
+        long_offsets: false,
+        map: Map { form: 4, at: 0, count: 0, first: 0, coding: Coding::Unicode },
+        pairs: None,
+        kerning: Part { at: 0, len: 0 },
+        name: [],
+        seal: 0,
+    },
+    3,
+) != 7;
+
+/// What to add to the advance of `left` when `right` follows, in font units. It is mostly
+/// negative.
+pub fn kern(f: &FontFile, left: u16, right: u16) -> i16
+    ensures f.pairs == None ==> result == 0;
+
+example kern(
+    FontFile {
+        data: [],
+        tables: Tables { kind: 65536, parts: [Part { at: 0, len: 0 }; 13] },
+        units: 1000,
+        glyphs: 1,
+        advances: 0,
+        embedding: 0,
+        long_offsets: false,
+        map: Map { form: 4, at: 0, count: 0, first: 0, coding: Coding::Unicode },
+        pairs: None,
+        kerning: Part { at: 0, len: 0 },
+        name: [],
+        seal: 0,
+    },
+    3,
+    4,
+) == 0;
+example kern(
+    FontFile {
+        data: [],
+        tables: Tables { kind: 65536, parts: [Part { at: 0, len: 0 }; 13] },
+        units: 1000,
+        glyphs: 1,
+        advances: 0,
+        embedding: 0,
+        long_offsets: false,
+        map: Map { form: 4, at: 0, count: 0, first: 0, coding: Coding::Unicode },
+        pairs: None,
+        kerning: Part { at: 0, len: 0 },
+        name: [],
+        seal: 0,
+    },
+    3,
+    4,
+) != 7;
+
+/// Whether the maker of the font allows a document to contain it, by the entry `fsType` of the
+/// table `OS/2`. A font that is restricted (2) and has no wider permission is not, and neither is
+/// one of which only bitmaps may be embedded (512).
+pub fn may_embed(f: &FontFile) -> bool
+    ensures f.embedding == 0 ==> result;
+
+example may_embed(
+    FontFile {
+        data: [],
+        tables: Tables { kind: 65536, parts: [Part { at: 0, len: 0 }; 13] },
+        units: 1000,
+        glyphs: 1,
+        advances: 0,
+        embedding: 0,
+        long_offsets: false,
+        map: Map { form: 4, at: 0, count: 0, first: 0, coding: Coding::Unicode },
+        pairs: None,
+        kerning: Part { at: 0, len: 0 },
+        name: [],
+        seal: 0,
+    },
+) == true;
+example may_embed(
+    FontFile {
+        data: [],
+        tables: Tables { kind: 65536, parts: [Part { at: 0, len: 0 }; 13] },
+        units: 1000,
+        glyphs: 1,
+        advances: 0,
+        embedding: 0,
+        long_offsets: false,
+        map: Map { form: 4, at: 0, count: 0, first: 0, coding: Coding::Unicode },
+        pairs: None,
+        kerning: Part { at: 0, len: 0 },
+        name: [],
+        seal: 0,
+    },
+) != false;
+
+/// Whether a document may contain a part of the font, with only the glyphs it uses.
+pub fn may_subset(f: &FontFile) -> bool
+    ensures f.embedding == 0 ==> result;
+
+example may_subset(
+    FontFile {
+        data: [],
+        tables: Tables { kind: 65536, parts: [Part { at: 0, len: 0 }; 13] },
+        units: 1000,
+        glyphs: 1,
+        advances: 0,
+        embedding: 0,
+        long_offsets: false,
+        map: Map { form: 4, at: 0, count: 0, first: 0, coding: Coding::Unicode },
+        pairs: None,
+        kerning: Part { at: 0, len: 0 },
+        name: [],
+        seal: 0,
+    },
+) == true;
+example may_subset(
+    FontFile {
+        data: [],
+        tables: Tables { kind: 65536, parts: [Part { at: 0, len: 0 }; 13] },
+        units: 1000,
+        glyphs: 1,
+        advances: 0,
+        embedding: 0,
+        long_offsets: false,
+        map: Map { form: 4, at: 0, count: 0, first: 0, coding: Coding::Unicode },
+        pairs: None,
+        kerning: Part { at: 0, len: 0 },
+        name: [],
+        seal: 0,
+    },
+) != false;
+
+/// A line of text prepared for drawing, in font units.
+pub struct Line {
+    /// One glyph for each character.
+    pub glyphs: Vec<u16>,
+    /// What to add to the advance width of each glyph before the next one. The last has 0.
+    pub kerns: Vec<i16>,
+    /// The sum of the advance widths and of the kerning.
+    pub advance: i64,
+    /// Characters that the font lacks. They are measured and drawn as glyph 0.
+    pub missing: usize,
+}
+
+/// Lay out a UTF-8 text on one line, one glyph for each character from left to right. `kerned`
+/// adds the kerning between neighbours.
+///
+/// Bytes that are not UTF-8 give `Error::Format` with their position in the text, and texts of
+/// 4 GiB or more `Error::Limit`. There is no shaping: no ligatures, no marks placed on letters, no
+/// joined forms and no text from right to left. The README says what that leaves.
+pub fn layout(f: &FontFile, text: &[u8], kerned: bool) -> Result<Line, Error>
+    uses alloc
+    ensures match result {
+        Ok(l) => l.kerns.len() == l.glyphs.len() && l.glyphs.len() <= text.len(),
+        Err(_) => true,
+    }
+    ensures match result {
+        Ok(l) => l.missing <= text.len(),
+        Err(_) => true,
+    }
+    ensures match result {
+        Ok(_) => true,
+        Err(e) => match e {
+            Error::Format(at) => at < text.len(),
+            _ => true,
+        },
+    };
+
+example layout(
+    FontFile {
+        data: [],
+        tables: Tables { kind: 65536, parts: [Part { at: 0, len: 0 }; 13] },
+        units: 1000,
+        glyphs: 1,
+        advances: 0,
+        embedding: 0,
+        long_offsets: false,
+        map: Map { form: 4, at: 0, count: 0, first: 0, coding: Coding::Unicode },
+        pairs: None,
+        kerning: Part { at: 0, len: 0 },
+        name: [],
+        seal: 0,
+    },
+    [255],
+    true,
+) == Err(Error::Format(0));
+example layout(
+    FontFile {
+        data: [],
+        tables: Tables { kind: 65536, parts: [Part { at: 0, len: 0 }; 13] },
+        units: 1000,
+        glyphs: 1,
+        advances: 0,
+        embedding: 0,
+        long_offsets: false,
+        map: Map { form: 4, at: 0, count: 0, first: 0, coding: Coding::Unicode },
+        pairs: None,
+        kerning: Part { at: 0, len: 0 },
+        name: [],
+        seal: 0,
+    },
+    [255],
+    true,
+) != Err(Error::Format(3));

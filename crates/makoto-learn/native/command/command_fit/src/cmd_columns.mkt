@@ -1,0 +1,108 @@
+use learn_model::Coordinate;
+use learn_sample::Linear;
+use learn_tree::Tree;
+
+/// Mark one feature.
+fn set(i: usize, used: &mut [bool])
+    ensures used.len() == old(used).len()
+{
+    if i < used.len() {
+        used[i] = true;
+    }
+}
+
+fn form(f: &Linear, used: &mut [bool])
+    ensures used.len() == old(used).len()
+{
+    for i in 0..f.weights.len()
+        invariant used.len() == old(used).len()
+    {
+        if f.weights[i] != 0 {
+            set(i, &mut used);
+        }
+    }
+}
+
+fn splits(t: &Tree, used: &mut [bool])
+    ensures used.len() == old(used).len()
+{
+    for i in 0..t.nodes.len()
+        invariant used.len() == old(used).len()
+    {
+        let node = t.nodes[i];
+        if node.right != 0 {
+            set(node.feature, &mut used);
+        }
+    }
+}
+
+fn axes(list: &[Coordinate], used: &mut [bool])
+    ensures used.len() == old(used).len()
+{
+    for i in 0..list.len()
+        invariant used.len() == old(used).len()
+    {
+        form(&list[i].first, &mut used);
+        match list[i].second {
+            Some(f) => form(&f, &mut used),
+            None => {}
+        }
+    }
+}
+
+fn units(layer: &[Linear], used: &mut [bool])
+    ensures used.len() == old(used).len()
+{
+    for i in 0..layer.len()
+        invariant used.len() == old(used).len()
+    {
+        form(&layer[i], &mut used);
+    }
+}
+
+pub fn mark(m: &Model, used: &mut Vec<bool>) {
+    match m {
+        Model::Constant(_) => {}
+        Model::Affine { linear, divisor } => form(&linear, &mut used),
+        Model::Relu { linear, hidden, divisor } => {
+            form(&linear, &mut used);
+            for i in 0..hidden.len()
+                invariant used.len() == old(used).len()
+            {
+                form(&hidden[i].0, &mut used);
+            }
+        }
+        Model::Deep { layers, readout, divisor } => {
+            form(&readout, &mut used);
+            for i in 0..layers.len()
+                invariant used.len() == old(used).len()
+            {
+                units(&layers[i], &mut used);
+            }
+        }
+        Model::Tree(t) => splits(&t, &mut used),
+        Model::Boosted { bias, trees } => {
+            for i in 0..trees.len()
+                invariant used.len() == old(used).len()
+            {
+                splits(&trees[i], &mut used);
+            }
+        }
+        Model::Conic(c) => {
+            if c.weights[0] != 0 || c.weights[1] != 0 {
+                set(0, &mut used);
+            }
+            if c.weights[1] != 0 || c.weights[2] != 0 {
+                set(1, &mut used);
+            }
+        }
+        Model::Radial(_) => {
+            for i in 0..used.len()
+                invariant used.len() == old(used).len()
+            {
+                set(i, &mut used);
+            }
+        }
+        Model::Geometry { coordinates, tree } => axes(&coordinates, &mut used),
+    }
+}

@@ -1,0 +1,78 @@
+use ml_model_design::{Kind, Term, append};
+use ml_vec::filled;
+
+fn all_below(codes: &[u32], levels: usize) -> bool {
+    for i in 0..codes.len() {
+        if codes[i] as usize >= levels {
+            return false;
+        }
+    }
+    true
+}
+
+/// `out[i]` is 1 where the code is `k`, `other` where it is `last`, and 0 elsewhere.
+fn mark(codes: &[u32], k: usize, last: usize, other: f64, out: &mut [f64])
+    requires out.len() == codes.len()
+    ensures out.len() == old(out).len()
+{
+    for i in 0..codes.len() {
+        let c = codes[i] as usize;
+        out[i] = if c == k { 1.0 } else if c == last { other } else { 0.0 };
+    }
+}
+
+pub fn indicators(
+    d: &mut Design,
+    codes: &[u32],
+    variable: usize,
+    levels: usize,
+    reference: Option<usize>,
+) -> Result<(), Error> {
+    if codes.len() != d.rows {
+        return Err(Error::Shape);
+    }
+    let left_out = match reference {
+        Some(r) => r,
+        None => levels,
+    };
+    let wrong = match reference {
+        Some(r) => r >= levels,
+        None => false,
+    };
+    if wrong || !all_below(&codes, levels) {
+        return Err(Error::Domain);
+    }
+    let mut column = filled(codes.len(), 0.0)?;
+    let rows = d.rows;
+    for k in 0..levels
+        invariant d.rows == rows && column.len() == codes.len()
+    {
+        if k != left_out {
+            mark(&codes, k, levels, 0.0, &mut column);
+            append(&mut d, &column, Term { kind: Kind::Indicator, variable: variable, part: k })?;
+        }
+    }
+    Ok(())
+}
+
+pub fn contrasts(d: &mut Design, codes: &[u32], variable: usize, levels: usize) -> Result<
+    (),
+    Error,
+> {
+    if codes.len() != d.rows {
+        return Err(Error::Shape);
+    }
+    if levels == 0 || !all_below(&codes, levels) {
+        return Err(Error::Domain);
+    }
+    let last = levels - 1;
+    let mut column = filled(codes.len(), 0.0)?;
+    let rows = d.rows;
+    for k in 0..last
+        invariant d.rows == rows && column.len() == codes.len()
+    {
+        mark(&codes, k, last, -1.0, &mut column);
+        append(&mut d, &column, Term { kind: Kind::Indicator, variable: variable, part: k })?;
+    }
+    Ok(())
+}

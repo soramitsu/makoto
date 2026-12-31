@@ -1,0 +1,159 @@
+use ml_order_circle::rounded;
+use ml_order_links::{nth, real, set, set_real};
+use ml_plot_flow::unit_of;
+use ml_sort::argsort;
+use ml_vec::{filled, push};
+
+/// The largest product of the numbers of things and bands for which the things are sifted.
+const LIMIT: f64 = 2e7;
+
+fn empty(unit: f64) -> Ties
+    uses alloc
+{
+    Ties { from: vec_new(), to: vec_new(), starts: vec_new(), ends: vec_new(), unit: unit }
+}
+
+fn tie(t: &mut Ties, from: usize, to: usize, start: f64, end: f64) -> Result<(), Error>
+    uses alloc
+{
+    push(&mut t.from, from)?;
+    push(&mut t.to, to)?;
+    push(&mut t.starts, start)?;
+    push(&mut t.ends, end)
+}
+
+pub fn ties(f: &Flows, directed: bool) -> Result<Ties, Error> {
+    let unit = unit_of(&f)?;
+    let mut t = empty(unit);
+    if directed {
+        for k in 0..f.sizes.len() {
+            if f.sizes[k] > 0.0 {
+                let x = f.sizes[k] / unit;
+                tie(&mut t, nth(&f.from, k), nth(&f.to, k), x, x)?;
+            }
+        }
+        return Ok(t);
+    }
+    let n = f.names.len();
+    let mut keys: Vec<u64> = vec_new();
+    for k in 0..f.sizes.len() {
+        push(&mut keys, pair(nth(&f.from, k), nth(&f.to, k), n))?;
+    }
+    let order = argsort(&keys)?;
+    let mut there: f64 = 0.0;
+    let mut back: f64 = 0.0;
+    for at in 0..order.len() {
+        let k = nth(&order, at);
+        let a = nth(&f.from, k);
+        let b = nth(&f.to, k);
+        if a <= b {
+            there += real(&f.sizes, k) / unit;
+        } else {
+            back += real(&f.sizes, k) / unit;
+        }
+        if at + 1 == order.len() || key(&keys, nth(&order, at +% 1)) != key(&keys, k) {
+            if there + back > 0.0 {
+                tie(&mut t, if a <= b { a } else { b }, if a <= b { b } else { a }, there, back)?;
+            }
+            there = 0.0;
+            back = 0.0;
+        }
+    }
+    Ok(t)
+}
+
+fn key(keys: &[u64], i: usize) -> u64 {
+    if i < keys.len() { keys[i] } else { 0 }
+}
+
+/// The same number for a flow and one in the other direction.
+fn pair(a: usize, b: usize, n: usize) -> u64 {
+    let k: usize = if a <= b { a *% n +% b } else { b *% n +% a };
+    k as u64
+}
+
+pub fn ports(n: usize, t: &Ties, untangled: bool) -> Result<Ports, Error> {
+    let m = t.from.len();
+    let mut totals = filled(n, 0.0)?;
+    let mut weights: Vec<f64> = vec_new();
+    for k in 0..m {
+        let a = t.from[k];
+        let b = nth(&t.to, k);
+        let x = real(&totals, a) + real(&t.starts, k);
+        set_real(&mut totals, a, x);
+        let y = real(&totals, b) + real(&t.ends, k);
+        set_real(&mut totals, b, y);
+        push(&mut weights, 0.5 * (real(&t.starts, k) + real(&t.ends, k)))?;
+    }
+    let mut used = filled(n, false)?;
+    for k in 0..m {
+        mark(&mut used, t.from[k]);
+        mark(&mut used, nth(&t.to, k));
+    }
+    let order = used_first(n, &t, untangled, &weights, &used)?;
+    let mut places = filled(n, 0usize)?;
+    for i in 0..order.len() {
+        set(&mut places, order[i], i);
+    }
+    let count = order.len();
+    // Clockwise along a thing come the bands to the farthest things in this direction, and last those to the next one. Of several bands
+    // between two things the first is the last at the other one.
+    let mut keys: Vec<u64> = vec_new();
+    for k in 0..m {
+        let a = nth(&places, t.from[k]);
+        let b = nth(&places, nth(&t.to, k));
+        push(&mut keys, port_key(a, b, count, if a <= b { k } else { m -% k }, m))?;
+        push(&mut keys, port_key(b, a, count, if b < a || a == b { k } else { m -% k }, m))?;
+    }
+    let along = argsort(&keys)?;
+    let mut at = filled(keys.len(), 0.0)?;
+    let mut sums = filled(n, 0.0)?;
+    for i in 0..along.len() {
+        let p = along[i];
+        let k = p / 2;
+        let first = p % 2 == 0;
+        let thing = if first { nth(&t.from, k) } else { nth(&t.to, k) };
+        let x = real(&sums, thing);
+        set_real(&mut at, p, x);
+        set_real(&mut sums, thing, x + (if first { real(&t.starts, k) } else { real(&t.ends, k) }));
+    }
+    Ok(Ports { order: order, used: used, totals: totals, at: at })
+}
+
+fn mark(used: &mut [bool], i: usize) {
+    if i < used.len() {
+        used[i] = true;
+    }
+}
+
+/// The order of the things without those that have no flow.
+fn used_first(n: usize, t: &Ties, untangled: bool, weights: &[f64], used: &[bool]) -> Result<
+    Vec<usize>,
+    Error,
+>
+    uses alloc
+{
+    let mut all: Vec<usize> = vec_new();
+    if untangled {
+        all = rounded(n, &t.from, &t.to, &weights, LIMIT)?;
+    } else {
+        for i in 0..n {
+            push(&mut all, i)?;
+        }
+    }
+    let mut out: Vec<usize> = vec_new();
+    for k in 0..all.len() {
+        let i = nth(&all, k);
+        if i < used.len() && used[i] {
+            push(&mut out, i)?;
+        }
+    }
+    Ok(out)
+}
+
+/// A number that sorts the ends of bands: by the place of their thing, then by how far the other thing is, and then by `last`.
+fn port_key(own: usize, other: usize, count: usize, last: usize, m: usize) -> u64 {
+    let far = if other >= own { other -% own } else { other +% count -% own };
+    let k: usize = (own *% count +% (count -% 1 -% far)) *% (m +% 1) +% last;
+    k as u64
+}

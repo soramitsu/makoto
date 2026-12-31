@@ -1,0 +1,604 @@
+// Checks of `ml_stats_smooth`. The program prints smooth curves, running medians and
+// autocorrelations for data drawn from seeds. `verify.py` draws the same data and computes them
+// from the definitions. What needs many values is checked here.
+
+mod ml_buffer;
+mod ml_check;
+mod ml_error;
+mod ml_random;
+mod ml_real;
+mod ml_sort;
+mod ml_stats;
+mod ml_stats_autocorrelation;
+mod ml_stats_lowess;
+mod ml_stats_moments;
+mod ml_stats_order;
+mod ml_stats_quantile;
+mod ml_stats_running;
+mod ml_stats_sums;
+mod ml_sum;
+mod ml_text;
+mod ml_vec;
+
+use ml_buffer::Buffer;
+use ml_check::Report;
+use ml_error::Error;
+use ml_random::{Rng, below, next, seeded};
+use ml_real::{INFINITY, LARGEST, NAN, ldexp};
+use ml_stats_autocorrelation::{Autocorrelation, autocorrelation, autocorrelation_present};
+use ml_stats_lowess::{FRACTION, ROUNDS, SKIP, Smooth, lowess, lowess_present};
+use ml_stats_order::sort;
+use ml_stats_quantile::median;
+use ml_stats_running::{Ends, running_median, running_median_present};
+use ml_vec::filled;
+
+fn main() -> u8
+    uses io, alloc, env
+{
+    let mut text = [0u8; 1024];
+    let length = os_arg(1, &mut text);
+    let mut r = Report::new();
+    let done = all(&mut r, length > 0);
+    match done {
+        Ok(_) => {}
+        Err(_) => r.expect("no error", false),
+    }
+    r.finish()
+}
+
+fn all(r: &mut Report, full: bool) -> Result<(), Error>
+    uses io, alloc
+{
+    let small = [1usize, 2, 3, 10, 24];
+    tables(&small, 0)?;
+    refusals(&mut r)?;
+    lines(&mut r)?;
+    invariances(&mut r)?;
+    if full {
+        let more = [7usize, 61, 150];
+        tables(&more, 100)?;
+        long_medians(&mut r)?;
+        skipping()?;
+    }
+    Ok(())
+}
+
+// Data
+
+const SHAPES: usize = 13;
+
+/// A number in -0.5 to 0.5 with 53 random bits.
+fn noise(g: &mut Rng) -> f64 {
+    let x = next(&mut g);
+    (x >> 11) as% f64 * 1.1102230246251565e-16 - 0.5
+}
+
+/// Fill `v` with data of a shape. `data.py` draws the same numbers.
+fn draw(v: &mut [f64], shape: usize, g: &mut Rng)
+    ensures v.len() == old(v).len()
+{
+    let n = v.len();
+    let mut before = 0.0;
+    for i in 0..n {
+        let u = noise(&mut g);
+        let mut x = u;
+        if shape == 1 {
+            // Ten whole numbers.
+            x = f64_floor(10.0 * u);
+        }
+        if shape == 2 {
+            let k = below(&mut g, 121);
+            x = ldexp(u, (k as i32) - 60);
+        }
+        if shape == 3 {
+            x = 1e9 + u;
+        }
+        if shape == 4 {
+            x = 0.1;
+        }
+        if shape == 5 {
+            x = if u < 0.0 { -1.5 } else { 2.25 };
+        }
+        if shape == 6 {
+            let a = (u + 0.5) * (u + 0.5);
+            x = 1000.0 * (a * a) * (a * a);
+        }
+        if shape == 7 {
+            x = 2.0 * u * LARGEST;
+        }
+        if shape == 8 {
+            // Whole multiples of the least number, up to 2^33 of them.
+            x = ldexp(u, -1040);
+        }
+        if shape == 9 {
+            // Large numbers that cancel, among small ones.
+            if i % 3 == 0 {
+                x = ldexp(u, 90);
+            }
+            if i % 3 == 1 {
+                x = -before;
+            }
+        }
+        if shape == 10 {
+            x = 0.1 * (i as% f64);
+        }
+        if shape == 11 {
+            x = -0.1 * (i as% f64);
+        }
+        if shape == 12 {
+            // Up and down again, with zeros of both signs in the middle of the values.
+            let k = if i < n / 2 { i } else { n - i };
+            x = k as% f64 - (n / 4) as% f64;
+            if x == 0.0 && u < 0.0 {
+                x = -0.0;
+            }
+        }
+        before = x;
+        v[i] = x;
+    }
+}
+
+/// Replace about one value in five by NaN.
+fn punch(v: &mut [f64], g: &mut Rng)
+    ensures v.len() == old(v).len()
+{
+    for i in 0..v.len() {
+        let k = below(&mut g, 5);
+        if k == 0 {
+            v[i] = NAN;
+        }
+    }
+}
+
+// Tables
+
+fn put(b: &mut Buffer, name: &[u8], x: f64)
+    uses alloc
+{
+    b.byte(32);
+    b.text(&name);
+    b.byte(61);
+    b.uint(f64_to_bits(x));
+}
+
+fn put_count(b: &mut Buffer, name: &[u8], n: usize)
+    uses alloc
+{
+    b.byte(32);
+    b.text(&name);
+    b.text("#=");
+    b.uint(n as u64);
+}
+
+fn put_numbers(b: &mut Buffer, name: &[u8], v: &[f64])
+    uses alloc
+{
+    b.byte(32);
+    b.text(&name);
+    b.byte(61);
+    for i in 0..v.len() {
+        b.uint(f64_to_bits(v[i]));
+        b.byte(44);
+    }
+}
+
+fn put_error(b: &mut Buffer, e: Error)
+    uses alloc
+{
+    match e {
+        Error::Domain => b.text(" domain"),
+        _ => b.text(" error"),
+    }
+}
+
+fn line(b: Buffer) -> Result<(), Error>
+    uses io, alloc
+{
+    let mut c = b;
+    c.byte(10);
+    let t = c.finish()?;
+    print_bytes(&t);
+    Ok(())
+}
+
+#[derive(Copy)]
+struct Case {
+    seed: u64,
+    shape: usize,
+    n: usize,
+    gaps: bool,
+}
+
+fn heading(kind: &[u8], c: Case, which: usize, other: usize) -> Buffer
+    uses alloc
+{
+    let mut b = Buffer::new();
+    b.text(&kind);
+    let parts = [
+        c.seed,
+        c.shape as u64,
+        c.n as u64,
+        if c.gaps { 1 } else { 0 },
+        which as u64,
+        other as u64,
+    ];
+    for i in 0..6usize {
+        b.byte(32);
+        b.uint(parts[i]);
+    }
+    b
+}
+
+fn put_counts(b: &mut Buffer, name: &[u8], v: &[usize])
+    uses alloc
+{
+    b.byte(32);
+    b.text(&name);
+    b.text("#=");
+    for i in 0..v.len() {
+        b.uint(v[i] as u64);
+        b.byte(44);
+    }
+}
+
+fn put_series(b: &mut Buffer, r: Result<Autocorrelation, Error>)
+    uses alloc
+{
+    match r {
+        Ok(a) => {
+            put(&mut b, "mean", a.mean);
+            put_count(&mut b, "used", a.used);
+            put_count(&mut b, "missing", a.missing);
+            put_counts(&mut b, "pairs", &a.pairs);
+            put_numbers(&mut b, "covariances", &a.covariances);
+            put_numbers(&mut b, "values", &a.values);
+        }
+        Err(e) => put_error(&mut b, e),
+    }
+}
+
+fn put_smooth(b: &mut Buffer, r: Result<Smooth, Error>)
+    uses alloc
+{
+    match r {
+        Ok(s) => {
+            put_count(&mut b, "window", s.window);
+            put_count(&mut b, "rounds", s.rounds as usize);
+            put_count(&mut b, "used", s.used);
+            put_count(&mut b, "missing", s.missing);
+            put_counts(&mut b, "rows", &s.rows);
+            put_numbers(&mut b, "xs", &s.xs);
+            put_numbers(&mut b, "values", &s.values);
+            put_numbers(&mut b, "weights", &s.weights);
+        }
+        Err(e) => put_error(&mut b, e),
+    }
+}
+
+fn put_medians(b: &mut Buffer, xs: &[f64], half: usize, ends: Ends)
+    uses alloc
+{
+    match running_median_present(&xs, half, ends) {
+        Ok(m) => {
+            put_count(&mut b, "used", m.used);
+            put_count(&mut b, "missing", m.missing);
+            put_numbers(&mut b, "values", &m.values);
+        }
+        Err(e) => put_error(&mut b, e),
+    }
+}
+
+/// The arguments of the smooth curves. `verify.py` has the same.
+#[derive(Copy)]
+struct Setting {
+    fraction: f64,
+    rounds: u32,
+    skip: f64,
+}
+
+fn setting(k: usize) -> Setting {
+    if k == 0 {
+        return Setting { fraction: 0.5, rounds: 0, skip: 0.0 };
+    }
+    if k == 1 {
+        return Setting { fraction: FRACTION, rounds: ROUNDS, skip: 0.0 };
+    }
+    if k == 2 {
+        return Setting { fraction: 0.3, rounds: 2, skip: 0.047 };
+    }
+    Setting { fraction: 1.0, rounds: 1, skip: 0.0 }
+}
+
+fn one(c: Case) -> Result<(), Error>
+    uses io, alloc
+{
+    let mut g = seeded(c.seed);
+    let mut xs = filled(c.n, 0.0)?;
+    draw(&mut xs, c.shape, &mut g);
+    let mut ys = filled(c.n, 0.0)?;
+    draw(&mut ys, (c.shape +% 6) % SHAPES, &mut g);
+    if c.gaps {
+        punch(&mut xs, &mut g);
+        punch(&mut ys, &mut g);
+    }
+    let lags = if c.n > 12 { 12 } else { if c.n > 0 { c.n - 1 } else { 0 } };
+    let mut b = heading("series", c, lags, 0);
+    put_series(
+        &mut b,
+        if c.gaps { autocorrelation_present(&xs, lags) } else { autocorrelation(&xs, lags) },
+    );
+    line(b)?;
+    let halves = [0usize, 1, 4, 100];
+    for k in 0..4usize {
+        let mut d = heading("medians", c, halves[k], 0);
+        put_medians(&mut d, &xs, halves[k], Ends::Shrink);
+        line(d)?;
+        let mut e = heading("medians", c, halves[k], 1);
+        put_medians(&mut e, &xs, halves[k], Ends::Cut);
+        line(e)?;
+        let s = setting(k);
+        let mut f = heading("smooth", c, k, 0);
+        put_smooth(
+            &mut f,
+            if c.gaps {
+                lowess_present(&xs, &ys, s.fraction, s.rounds, s.skip)
+            } else {
+                lowess(&xs, &ys, s.fraction, s.rounds, s.skip)
+            },
+        );
+        line(f)?;
+    }
+    Ok(())
+}
+
+fn tables(sizes: &[usize], first: u64) -> Result<(), Error>
+    uses io, alloc
+{
+    for s in 0..sizes.len() {
+        for shape in 0..SHAPES {
+            let seed = first *% 1000 +% (s *% 100 +% shape) as u64;
+            one(Case { seed: seed, shape: shape, n: sizes[s], gaps: false })?;
+            one(Case { seed: seed +% 50, shape: shape, n: sizes[s], gaps: true })?;
+        }
+    }
+    Ok(())
+}
+
+// Refusals
+
+/// 0 for a result, 1 for `Domain`, 2 for `Shape` and 3 for another error.
+fn code<T>(r: Result<T, Error>) -> u8 {
+    match r {
+        Ok(_) => 0,
+        Err(e) => match e {
+            Error::Domain => 1,
+            Error::Shape => 2,
+            _ => 3,
+        },
+    }
+}
+
+fn refusals(r: &mut Report) -> Result<(), Error>
+    uses io, alloc
+{
+    let good = [1.0, 2.0, 4.0, 3.0];
+    let gap = [1.0, NAN, 4.0, 3.0];
+    let infinite = [1.0, 2.0, INFINITY, 3.0];
+    let same = [2.0, 2.0, 2.0];
+    let missing = [NAN, NAN];
+    let none: [f64; 0] = [];
+    let shrink = Ends::Shrink;
+    r.expect("a missing value", code(autocorrelation(&gap, 1)) == 1);
+    r.expect("a missing value left out", code(autocorrelation_present(&gap, 1)) == 0);
+    r.expect("an infinity", code(autocorrelation_present(&infinite, 1)) == 1);
+    r.expect("no values", code(autocorrelation(&none, 0)) == 1);
+    r.expect("all missing", code(autocorrelation_present(&missing, 1)) == 1);
+    r.expect("constant data", code(autocorrelation(&same, 1)) == 1);
+    r.expect("too many lags", code(autocorrelation(&good, 4)) == 1);
+    r.expect("a missing value", code(running_median(&gap, 1, shrink)) == 1);
+    r.expect("a missing value left out", code(running_median_present(&gap, 1, shrink)) == 0);
+    r.expect("an infinity", code(running_median_present(&infinite, 1, shrink)) == 1);
+    r.expect("no values", code(running_median(&none, 1, shrink)) == 1);
+    r.expect(
+        "a window beyond the largest size",
+        code(running_median(&good, usize::MAX, shrink)) == 0,
+    );
+    r.expect("lengths differ", code(lowess(&good, &same, 0.5, 1, 0.0)) == 2);
+    r.expect("a missing value", code(lowess(&good, &gap, 0.5, 1, 0.0)) == 1);
+    r.expect("a missing value", code(lowess(&gap, &good, 0.5, 1, 0.0)) == 1);
+    r.expect("a missing value left out", code(lowess_present(&gap, &good, 0.5, 1, 0.0)) == 0);
+    r.expect("an infinity", code(lowess_present(&gap, &infinite, 0.5, 1, 0.0)) == 1);
+    r.expect("no values", code(lowess(&none, &none, 0.5, 1, 0.0)) == 1);
+    r.expect("no fraction", code(lowess(&good, &good, 0.0, 1, 0.0)) == 1);
+    r.expect("a large fraction", code(lowess(&good, &good, 1.5, 1, 0.0)) == 1);
+    r.expect("a NaN for a fraction", code(lowess(&good, &good, NAN, 1, 0.0)) == 1);
+    r.expect("a negative skip", code(lowess(&good, &good, 0.5, 1, -0.5)) == 1);
+    r.expect("a NaN for a skip", code(lowess(&good, &good, 0.5, 1, NAN)) == 1);
+    Ok(())
+}
+
+// Known results and invariances
+
+fn largest(v: &[f64]) -> f64 {
+    let mut m = 0.0;
+    for i in 0..v.len() {
+        if f64_abs(v[i]) > m {
+            m = f64_abs(v[i]);
+        }
+    }
+    m
+}
+
+fn difference(a: &[f64], b: &[f64]) -> f64 {
+    let mut m = 0.0;
+    if a.len() != b.len() {
+        return INFINITY;
+    }
+    for i in 0..a.len() {
+        let d = f64_abs(a[i] - b[i]);
+        if !(d <= m) {
+            m = d;
+        }
+    }
+    m
+}
+
+fn times(v: &mut [f64], factor: f64, more: f64)
+    ensures v.len() == old(v).len()
+{
+    for i in 0..v.len() {
+        v[i] = factor * v[i] + more;
+    }
+}
+
+/// Make outliers of every element at the place 5 in each `period`.
+fn raise(v: &mut [f64], period: usize, height: f64)
+    ensures v.len() == old(v).len()
+{
+    if period == 0 {
+        return;
+    }
+    for i in 0..v.len() {
+        if i % period == 5 {
+            v[i] = v[i] + height;
+        }
+    }
+}
+
+/// Add three periods of a wave made of parabolas, with the height 1, for `xs` from -0.5 to 0.5.
+fn add_wave(xs: &[f64], ys: &mut [f64])
+    ensures ys.len() == old(ys).len()
+{
+    for i in 0..ys.len() {
+        if i < xs.len() {
+            let t = 6.0 * xs[i] + 3.0;
+            let u = t - f64_floor(t);
+            let arch = 4.0 * u * (1.0 - u);
+            let even = 2.0 * f64_floor(0.5 * f64_floor(t)) == f64_floor(t);
+            ys[i] = ys[i] + (if even { arch } else { -arch });
+        }
+    }
+}
+
+/// The curve through points on a straight line is that line, also with some outliers.
+fn lines(r: &mut Report) -> Result<(), Error>
+    uses io, alloc
+{
+    let n: usize = 200;
+    for seed in 0..5u64 {
+        let mut g = seeded(900 +% seed);
+        let mut xs = filled(n, 0.0)?;
+        draw(&mut xs, 0, &mut g);
+        sort(&mut xs);
+        let mut ys = ml_vec::copied(&xs)?;
+        times(&mut ys, 3.0, 2.0);
+        let s = lowess(&xs, &ys, 0.3, 3, 0.0)?;
+        r.expect("a line stays a line", difference(&s.values, &ys) <= 1e-14);
+        r.expect("it needs no further round", s.rounds == 0);
+        let clean = ml_vec::copied(&ys)?;
+        raise(&mut ys, 10, 100.0);
+        let plain = lowess(&xs, &ys, 0.3, 0, 0.0)?;
+        let robust = lowess(&xs, &ys, 0.3, 5, 0.0)?;
+        r.expect("outliers move a plain fit", difference(&plain.values, &clean) > 5.0);
+        r.expect("outliers do not move a robust fit", difference(&robust.values, &clean) < 0.01);
+        let m = running_median(&xs, 7, Ends::Shrink)?;
+        r.expect("the running median keeps increasing data", difference(&m, &xs) == 0.0);
+    }
+    Ok(())
+}
+
+/// Multiplying both variables by 4 multiplies the curve by 4, and the order of the rows does not
+/// matter when no two have the same `x`.
+fn invariances(r: &mut Report) -> Result<(), Error>
+    uses io, alloc
+{
+    let n: usize = 80;
+    let shapes = [0usize, 3, 6];
+    for k in 0..3usize {
+        let mut g = seeded(700 +% k as u64);
+        let mut xs = filled(n, 0.0)?;
+        draw(&mut xs, shapes[k], &mut g);
+        let mut ys = filled(n, 0.0)?;
+        draw(&mut ys, 0, &mut g);
+        let mut a = filled(n, 0.0)?;
+        let mut b = filled(n, 0.0)?;
+        for i in 0..n {
+            if i < xs.len() && i < ys.len() && i < a.len() && i < b.len() {
+                a[i] = xs[xs.len() - 1 - i];
+                b[i] = ys[ys.len() - 1 - i];
+            }
+        }
+        let s = lowess(&xs, &ys, 0.4, 2, 0.02)?;
+        let t = lowess(&a, &b, 0.4, 2, 0.02)?;
+        r.expect("the order does not matter", difference(&s.values, &t.values) == 0.0);
+        times(&mut xs, 4.0, 0.0);
+        times(&mut ys, 4.0, 0.0);
+        let mut u = lowess(&xs, &ys, 0.4, 2, 0.02)?;
+        times(&mut u.values, 0.25, 0.0);
+        r.expect("the curve has the unit of the data", difference(&s.values, &u.values) == 0.0);
+        let c = autocorrelation(&ys, 20)?;
+        r.expect("the first coefficient is 1", c.values.len() == 21 && c.values[0] == 1.0);
+        r.expect("no coefficient is above 1", largest(&c.values) <= 1.0);
+    }
+    Ok(())
+}
+
+// Many values
+
+/// Running medians of a long series against the median of each window.
+fn long_medians(r: &mut Report) -> Result<(), Error>
+    uses io, alloc
+{
+    let n: usize = 200000;
+    for shape in 0..2usize {
+        let mut g = seeded(300 +% shape as u64);
+        let mut xs = filled(n, 0.0)?;
+        draw(&mut xs, shape, &mut g);
+        let half: usize = 777;
+        let m = running_median(&xs, half, Ends::Shrink)?;
+        for k in 0..200usize {
+            let i = (k *% 1003) % n;
+            let before = if i < half { i } else { half };
+            let after = n -% 1 -% i;
+            let d = if after < before { after } else { before };
+            let low = i -% d;
+            let end = i +% d +% 1;
+            if low <= end && end <= xs.len() && i < m.len() {
+                let exact = median(&xs[low..end])?;
+                r.expect("the median of a window", m[i] == exact);
+            } else {
+                r.expect("a window lies within the data", false);
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The effect of `SKIP` on a wave with noise and some outliers.
+fn skipping() -> Result<(), Error>
+    uses io, alloc
+{
+    let sizes = [1000usize, 10000];
+    let fractions = [0.05, 0.2, FRACTION];
+    for s in 0..2usize {
+        let n = sizes[s];
+        let mut g = seeded(800 +% s as u64);
+        let mut xs = filled(n, 0.0)?;
+        draw(&mut xs, 0, &mut g);
+        let mut ys = filled(n, 0.0)?;
+        draw(&mut ys, 0, &mut g);
+        add_wave(&xs, &mut ys);
+        raise(&mut ys, 50, 20.0);
+        for k in 0..3usize {
+            let a = lowess(&xs, &ys, fractions[k], ROUNDS, 0.0)?;
+            let b = lowess(&xs, &ys, fractions[k], ROUNDS, SKIP)?;
+            let c = Case { seed: 0, shape: 0, n: n, gaps: false };
+            let mut d = heading("skipping", c, k, 0);
+            put(&mut d, "fraction", fractions[k]);
+            put(&mut d, "found", difference(&a.values, &b.values));
+            put(&mut d, "largest", largest(&a.values));
+            line(d)?;
+        }
+    }
+    Ok(())
+}

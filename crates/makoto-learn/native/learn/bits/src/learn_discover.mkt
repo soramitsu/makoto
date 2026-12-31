@@ -1,0 +1,477 @@
+use learn_bit_tree::check;
+use learn_failure::{cloned, made, plain, put, refuse};
+use learn_bits_words::copy;
+use learn_discover_factor::factor;
+use learn_discover_support::infer;
+use ml_set::insert;
+use ml_sort::argsort;
+
+fn add(bits: &mut Vec<Bit>, w: Wire) -> Result<(), Failure>
+    uses alloc
+    requires run(bits@, 0, bits.len())
+    ensures run(bits@, 0, bits.len())
+{
+    match w {
+        Wire::Input(b) => {
+            let slot = insert(&mut bits, b);
+            match slot {
+                Ok(_) => {}
+                Err(e) => {
+                    return Err(plain(e));
+                }
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+fn gather(bits: &mut Vec<Bit>, wires: &[Wire]) -> Result<(), Failure>
+    uses alloc
+    requires run(bits@, 0, bits.len())
+    ensures run(bits@, 0, bits.len())
+{
+    for i in 0..wires.len()
+        invariant run(bits@, 0, bits.len())
+    {
+        add(&mut bits, wires[i])?;
+    }
+    Ok(())
+}
+
+/// The value on a wire. Only the first `prior` nodes have a value.
+fn read(w: Wire, row: &[u64], values: &[bool], prior: usize) -> Option<bool> {
+    match w {
+        Wire::Input(b) => {
+            if b.column >= row.len() || b.bit >= 64 {
+                return None;
+            }
+            Some((row[b.column] >> b.bit) & 1 != 0)
+        }
+        Wire::Value(v) => Some(v),
+        Wire::Node(k) => {
+            if k >= prior || k >= values.len() {
+                return None;
+            }
+            Some(values[k])
+        }
+    }
+}
+
+/// The table address on the pins of node `prior`.
+fn address(pins: &[Wire], row: &[u64], values: &[bool], prior: usize) -> Option<usize> {
+    let mut at: usize = 0;
+    for i in 0..pins.len() {
+        if read(pins[i], &row, &values, prior)? {
+            if i >= 64 {
+                return None;
+            }
+            at = at | (1usize <<% (i as u32));
+        }
+    }
+    Some(at)
+}
+
+/// Compute every node in order. False when one cannot be computed.
+fn run_nodes(nodes: &[Node], tables: &[Vec<bool>], row: &[u64], values: &mut [bool]) -> bool
+    requires values.len() == nodes.len()
+    ensures nodes.len() == 0 ==> result
+{
+    for k in 0..nodes.len()
+        invariant values.len() == nodes.len() && k <= nodes.len()
+    {
+        let at: usize = match address(&nodes[k].pins, &row, &values, k) {
+            Some(n) => n,
+            None => {
+                return false;
+            }
+        };
+        let t: usize = nodes[k].table;
+        if t >= tables.len() || at >= tables[t].len() {
+            return false;
+        }
+        values[k] = tables[t][at];
+    }
+    true
+}
+
+fn alike(a: &[Wire], b: &[Wire]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    for i in 0..a.len() {
+        if a[i] != b[i] {
+            return false;
+        }
+    }
+    true
+}
+
+fn matches(a: &[bool], b: &[bool]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    for i in 0..a.len() {
+        if a[i] != b[i] {
+            return false;
+        }
+    }
+    true
+}
+
+/// The depth of a node with these pins, given the depths of the nodes before it.
+fn below(pins: &[Wire], depths: &[usize]) -> Option<usize> {
+    let mut most: usize = 0;
+    for i in 0..pins.len() {
+        match pins[i] {
+            Wire::Node(k) => {
+                if k >= depths.len() {
+                    return None;
+                }
+                if depths[k] > most {
+                    most = depths[k];
+                }
+            }
+            _ => {}
+        }
+    }
+    Some(most)
+}
+
+impl Graph {
+    pub fn new() -> Graph {
+        Graph { tables: vec_new(), nodes: vec_new(), outputs: vec_new(), parent_counts: vec_new() }
+    }
+
+    pub fn active(&self) -> Result<Vec<Bit>, Failure> {
+        let mut bits: Vec<Bit> = vec_new();
+        gather(&mut bits, &self.outputs)?;
+        for i in 0..self.nodes.len()
+            invariant run(bits@, 0, bits.len())
+        {
+            gather(&mut bits, &self.nodes[i].pins)?;
+        }
+        Ok(bits)
+    }
+
+    pub fn depth(&self) -> Result<usize, Failure> {
+        let mut depths: Vec<usize> = vec_new();
+        let mut most: usize = 0;
+        for i in 0..self.nodes.len()
+            invariant self.nodes.len() == 0 ==> most == 0
+        {
+            let d: usize = match below(&self.nodes[i].pins, &depths) {
+                Some(n) => n +% 1,
+                None => {
+                    return Err(plain(Error::Shape));
+                }
+            };
+            if d > most {
+                most = d;
+            }
+            put(&mut depths, d)?;
+        }
+        Ok(most)
+    }
+
+    pub fn predict(&self, row: &[u64]) -> Result<Option<u64>, Failure> {
+        if self.outputs.len() > 64 {
+            return Ok(None);
+        }
+        let mut values = made(self.nodes.len(), false)?;
+        let ok = run_nodes(&self.nodes, &self.tables, &row, &mut values);
+        if !ok {
+            return Ok(None);
+        }
+        let mut y: u64 = 0;
+        for i in 0..self.outputs.len()
+            invariant self.outputs.len() == 0 ==> y == 0
+        {
+            match read(self.outputs[i], &row, &values, values.len()) {
+                Some(v) => {
+                    if v {
+                        y = y | (1 <<% (i as u32));
+                    }
+                }
+                None => {
+                    return Ok(None);
+                }
+            }
+        }
+        Ok(Some(y))
+    }
+
+    pub fn same(&self, other: &Graph) -> bool {
+        if self.nodes.len() != other.nodes.len()
+            || self.tables.len() != other.tables.len()
+            || self.parent_counts.len() != other.parent_counts.len()
+            || !alike(&self.outputs, &other.outputs) {
+            return false;
+        }
+        for i in 0..self.nodes.len() {
+            if self.nodes[i].table != other.nodes[i].table
+                || !alike(&self.nodes[i].pins, &other.nodes[i].pins) {
+                return false;
+            }
+        }
+        for i in 0..self.tables.len() {
+            if !matches(&self.tables[i], &other.tables[i]) {
+                return false;
+            }
+        }
+        for i in 0..self.parent_counts.len() {
+            if self.parent_counts[i] != other.parent_counts[i] {
+                return false;
+            }
+        }
+        true
+    }
+
+    pub fn copied(&self) -> Result<Graph, Failure> {
+        let tables = copy_tables(&self.tables)?;
+        let nodes = copy_nodes(&self.nodes)?;
+        let outputs = copy(&self.outputs)?;
+        let counts = cloned(&self.parent_counts)?;
+        Ok(Graph { tables: tables, nodes: nodes, outputs: outputs, parent_counts: counts })
+    }
+}
+
+fn copy_tables(s: &[Vec<bool>]) -> Result<Vec<Vec<bool>>, Failure>
+    uses alloc
+    ensures match result {
+        Ok(v) => v.len() == s.len(),
+        Err(_) => true,
+    }
+{
+    let mut v: Vec<Vec<bool>> = vec_new();
+    for i in 0..s.len()
+        invariant v.len() == i
+    {
+        let t = copy(&s[i])?;
+        put(&mut v, t)?;
+    }
+    Ok(v)
+}
+
+fn copy_nodes(s: &[Node]) -> Result<Vec<Node>, Failure>
+    uses alloc
+    ensures match result {
+        Ok(v) => v.len() == s.len(),
+        Err(_) => true,
+    }
+{
+    let mut v: Vec<Node> = vec_new();
+    for i in 0..s.len()
+        invariant v.len() == i
+    {
+        let pins = copy(&s[i].pins)?;
+        put(&mut v, Node { table: s[i].table, pins: pins })?;
+    }
+    Ok(v)
+}
+
+// Construction
+
+/// The number of ones of the table where pin `i` is set, subtracted from the table size so that
+/// a stable sort puts the most frequent pin first.
+fn rank(table: &[bool], i: usize) -> u64 {
+    let mut n: usize = table.len();
+    for x in 0..table.len() {
+        if table[x] && i < 64 && (x >> (i as u32)) & 1 != 0 {
+            n = n -% 1;
+        }
+    }
+    n as u64
+}
+
+/// The address `x` over reordered pins, as an address over the original ones.
+fn unordered(x: usize, order: &[usize]) -> usize {
+    let mut y: usize = 0;
+    for i in 0..order.len() {
+        if i < 64 && order[i] < 64 && (x >> (i as u32)) & 1 != 0 {
+            y = y | (1usize <<% (order[i] as u32));
+        }
+    }
+    y
+}
+
+/// The position of `table` in the pool, added if it is new.
+fn shared_table(tables: &mut Vec<Vec<bool>>, table: Vec<bool>) -> Result<usize, Failure>
+    uses alloc
+{
+    let n: usize = tables.len();
+    for i in 0..n
+        invariant tables.len() == n
+    {
+        if matches(&tables[i], &table) {
+            return Ok(i);
+        }
+    }
+    put(&mut tables, table)?;
+    Ok(n)
+}
+
+/// The position of `node` in the pool, added if it is new.
+fn shared_node(nodes: &mut Vec<Node>, node: Node) -> Result<usize, Failure>
+    uses alloc
+{
+    let n: usize = nodes.len();
+    for i in 0..n
+        invariant nodes.len() == n
+    {
+        if nodes[i].table == node.table && alike(&nodes[i].pins, &node.pins) {
+            return Ok(i);
+        }
+    }
+    put(&mut nodes, node)?;
+    Ok(n)
+}
+
+/// The pins in this order.
+fn arranged(pins: &[Wire], order: &[usize]) -> Result<Vec<Wire>, Failure>
+    uses alloc
+{
+    let mut ordered: Vec<Wire> = vec_new();
+    for i in 0..order.len() {
+        if order[i] < pins.len() {
+            put(&mut ordered, pins[order[i]])?;
+        }
+    }
+    Ok(ordered)
+}
+
+/// Assign a common pin order to equal maps even when the declaration order changes. Ties
+/// retain their order and may miss some sharing.
+fn intern(g: &mut Graph, pins: &[Wire], table: &[bool]) -> Result<Wire, Failure>
+    uses alloc
+{
+    let mut keys: Vec<u64> = vec_new();
+    for i in 0..pins.len() {
+        put(&mut keys, rank(&table, i))?;
+    }
+    let order = match argsort(&keys) {
+        Ok(v) => v,
+        Err(e) => {
+            return Err(plain(e));
+        }
+    };
+    let mut remapped: Vec<bool> = vec_new();
+    for x in 0..table.len() {
+        let y: usize = unordered(x, &order);
+        put(&mut remapped, y < table.len() && table[y])?;
+    }
+    let ordered = arranged(&pins, &order)?;
+    let t = shared_table(&mut g.tables, remapped)?;
+    let k = shared_node(&mut g.nodes, Node { table: t, pins: ordered })?;
+    Ok(Wire::Node(k))
+}
+
+/// The wire that carries `table` over `pins`. Each step has fewer pins than the last, so
+/// `fuel` is at least their number.
+fn build(g: &mut Graph, pins: &[Wire], table: &[bool], fuel: usize) -> Result<Wire, Failure>
+    uses alloc
+    decreases fuel
+{
+    if table.len() == 0 || fuel == 0 {
+        return Err(plain(Error::Shape));
+    }
+    if pins.len() == 0 {
+        return Ok(Wire::Value(table[0]));
+    }
+    if table.len() == 2 && !table[0] && table[1] {
+        return Ok(pins[0]);
+    }
+    let parts = match factor(&table)? {
+        Some(f) => f,
+        None => {
+            return intern(&mut g, &pins, &table);
+        }
+    };
+    let mut inner: Vec<Wire> = vec_new();
+    let mut outer: Vec<Wire> = vec_new();
+    for i in 0..pins.len() {
+        if i < 64 && (parts.mask >> (i as u32)) & 1 != 0 {
+            put(&mut inner, pins[i])?;
+        } else {
+            put(&mut outer, pins[i])?;
+        }
+    }
+    let hidden = build(&mut g, &inner, &parts.inner, fuel - 1)?;
+    put(&mut outer, hidden)?;
+    build(&mut g, &outer, &parts.outer, fuel - 1)
+}
+
+/// The assignment of the parents in one row.
+fn assignment(row: &[u64], sources: &[Bit]) -> usize {
+    let mut at: usize = 0;
+    for j in 0..sources.len() {
+        let b: Bit = sources[j];
+        if j < 64 && b.column < row.len() && b.bit < 64 && (row[b.column] >> b.bit) & 1 != 0 {
+            at = at | (1usize <<% (j as u32));
+        }
+    }
+    at
+}
+
+/// The measured answers of one output bit. `infer` has checked that every address is observed
+/// and unambiguous.
+fn measure(rows: &[Vec<u64>], labels: &[u64], bit: u32, sources: &[Bit], table: &mut [bool])
+    requires labels.len() == rows.len() && bit < 64
+{
+    for i in 0..rows.len()
+        invariant table.len() == old(table).len()
+    {
+        let at: usize = assignment(&rows[i], &sources);
+        if at < table.len() {
+            table[at] = (labels[i] >> bit) & 1 != 0;
+        }
+    }
+}
+
+/// Add the wire of one output bit.
+fn connect(g: &mut Graph, rows: &[Vec<u64>], labels: &[u64], bit: u32, sources: &[Bit]) -> Result<
+    (),
+    Failure,
+>
+    uses alloc
+    requires labels.len() == rows.len() && bit < 64
+{
+    if sources.len() > 10 {
+        return Err(plain(Error::Limit));
+    }
+    let mut table = made(1usize <<% (sources.len() as u32), false)?;
+    measure(&rows, &labels, bit, &sources, &mut table);
+    let mut pins: Vec<Wire> = vec_new();
+    for j in 0..sources.len() {
+        put(&mut pins, Wire::Input(sources[j]))?;
+    }
+    put(&mut g.parent_counts, sources.len())?;
+    let wire = build(&mut g, &pins, &table, 64)?;
+    put(&mut g.outputs, wire)?;
+    Ok(())
+}
+
+pub fn learn(rows: &[Vec<u64>], widths: &[u32], labels: &[u64], output_width: u32) -> Result<
+    Graph,
+    Failure,
+> {
+    check(&rows, &widths, &labels, output_width)?;
+    let parents = infer(&rows, &widths, &labels, output_width)?;
+    let mut graph = Graph::new();
+    for bit in 0..output_width {
+        if bit as usize >= parents.len() {
+            return Err(plain(Error::Shape));
+        }
+        connect(&mut graph, &rows, &labels, bit, &parents[bit as usize])?;
+    }
+    for i in 0..rows.len() {
+        if graph.predict(&rows[i])? != Some(labels[i]) {
+            return Err(refuse(Error::Domain, "discovered network failed observation replay"));
+        }
+    }
+    if graph.outputs.len() != output_width as usize
+        || graph.parent_counts.len() != output_width as usize {
+        return Err(plain(Error::Shape));
+    }
+    Ok(graph)
+}

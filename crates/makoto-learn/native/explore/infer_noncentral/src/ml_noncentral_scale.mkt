@@ -1,0 +1,124 @@
+use ml_atrig::atan;
+use ml_exp::exp;
+use ml_extended::{exactly, exp_extended, expm1_extended, negated, times};
+use ml_gamma::stirling;
+use ml_log::log1p;
+use ml_real::{frexp, power_of_two};
+use ml_special_tables::ROOT_TAU_INVERSE;
+use ml_sum::{fast_two_sum, pair_add, pair_mul, pair_sqrt};
+use ml_transition::deviance;
+
+/// The logarithm of the error of the rule.
+const DEPTH: f64 = 44.0;
+
+/// Up to here the nodes are bent.
+const FEW: f64 = 18.0;
+
+fn lesser(a: f64, b: f64) -> f64 {
+    if a < b { a } else { b }
+}
+
+/// The step in `ln s` for which the error of the rule is below `2 e^-DEPTH` of the integral.
+///
+/// On the line at the distance `c` from the real one, `s^nu e^(-nu s^2 / 2)` grows in the mean by
+/// the factor `cos(2 c)^(-nu / 2)`, and the rule reduces it by `e^(-2 pi c / h)`. The best `c` for a
+/// step `h` has `2 pi / h = nu y` with `y = tan(2 c)`, and the error is then `e^(-nu g(y))` with
+/// `g(y) = y atan(y) / 2 - ln(1 + y^2) / 4`, which is below `y^2 / 4`.
+fn plain_step(nu: f64) -> f64 {
+    let mut low = f64_sqrt(4.0 * DEPTH / nu);
+    let mut high = 4.0 * low + 1.5 * DEPTH / nu;
+    for _k in 0..30u32 {
+        let y = 0.5 * (low + high);
+        if nu * (0.5 * y * atan(y) - 0.25 * log1p(y * y)) < DEPTH {
+            low = y;
+        } else {
+            high = y;
+        }
+    }
+    6.283185307179586 / (nu * high)
+}
+
+pub fn rule(nu: f64, like: f64, centre: f64, narrow: f64, fineness: f64) -> Rule {
+    let bent: bool = like < FEW;
+    // At the centre the bent rule maps a step in x to twice that step in ln s.
+    // Keep the same spacing there as in the straight rule at the switch.
+    let usual = (if bent { 0.5 } else { 1.0 }) * plain_step(like);
+    let most = if bent { 0.5 * narrow } else { narrow };
+    let step = lesser(usual, most) * fineness;
+    // Both are multiples of a power of two about 2^-10 of the step, so that every node is exact.
+    // Nodes that are a rounding error from their places would cost several units.
+    let unit = power_of_two(frexp(step).exponent -% 11);
+    Rule {
+        nu: nu,
+        centre: f64_floor(centre / unit) * unit,
+        step: f64_floor(step / unit) * unit,
+        bent: bent,
+    }
+}
+
+/// `ln s` of a node, and the length of its share of the line.
+struct Place {
+    u: Pair,
+    share: Pair,
+}
+
+fn place(r: &Rule, i: f64) -> Place {
+    let x = i * r.step;
+    if !r.bent {
+        return Place { u: exactly(r.centre + x), share: exactly(r.step) };
+    }
+    let less = expm1_extended(exactly(-x));
+    Place {
+        u: pair_add(exactly(r.centre + x), negated(less)),
+        share: pair_mul(exactly(r.step), pair_add(exactly(2.0), less)),
+    }
+}
+
+/// `e^u`, for `u` above -700.
+fn power(u: Pair) -> Pair {
+    let p = exp_extended(u);
+    times(p.value, power_of_two(p.exponent))
+}
+
+pub fn node(r: &Rule, i: f64) -> Node {
+    let p = place(&r, i);
+    let half = 0.5 * r.nu;
+    let root = pair_mul(
+        pair_sqrt(exactly(half)),
+        Pair { hi: ROOT_TAU_INVERSE[0], lo: ROOT_TAU_INVERSE[1] },
+    );
+    let factor = pair_mul(root, times(p.share, 2.0));
+    let rest = stirling(exactly(half));
+    let twice = times(p.u, 2.0);
+    if p.u.hi < -0.5 {
+        // (nu / 2) (s^2 - 1 - 2 u), where nothing cancels.
+        let s = if p.u.hi > -700.0 { power(p.u) } else { exactly(0.0) };
+        let square = pair_mul(s, s);
+        let e = pair_mul(exactly(half), pair_add(square, pair_add(exactly(-1.0), negated(twice))));
+        return Node { s: s, weight: Tail { log: negated(pair_add(e, rest)), factor: factor } };
+    }
+    let less = expm1_extended(twice);
+    let square = pair_add(exactly(1.0), less);
+    let d = pair_mul(exactly(half), less);
+    let e = deviance(exactly(half), pair_mul(exactly(half), square), negated(d));
+    Node { s: pair_sqrt(square), weight: Tail { log: negated(pair_add(e, rest)), factor: factor } }
+}
+
+pub fn middle(nu: f64, t: f64, d: f64) -> f64 {
+    // The derivative of the logarithm by `ln s` falls with `s`.
+    let mut low = -(3.0 + log1p(t) + log1p(d));
+    let mut high = 0.0;
+    for _k in 0..40u32 {
+        let u = 0.5 * (low + high);
+        let s = exp(u);
+        let z = d + t * s;
+        // The density of a normal number divided by its tail, to a few percent.
+        let hazard = 0.5 * (z + f64_sqrt(z * z + 2.546));
+        if nu * (1.0 - s * s) > t * s * hazard {
+            low = u;
+        } else {
+            high = u;
+        }
+    }
+    low
+}

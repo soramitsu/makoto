@@ -1,0 +1,110 @@
+use ml_exp::exp;
+
+/// `1 / sqrt(2 pi)`.
+const PEAK: f64 = 0.3989422804014327;
+
+/// `sqrt(5)`.
+const ROOT_5: f64 = 2.23606797749979;
+
+/// `3 / (4 sqrt(5))`.
+const HEIGHT: f64 = 0.33541019662496846;
+
+/// `sqrt(3)`, where the second derivative of the Gaussian is largest beside the middle.
+const ROOT_3: f64 = 1.7320508075688772;
+
+pub fn kernel_at(kernel: Kernel, u: f64) -> f64 {
+    match kernel {
+        Kernel::Gaussian => PEAK * exp(-0.5 * (u * u)),
+        Kernel::Epanechnikov => {
+            let v = 1.0 - 0.2 * (u * u);
+            if v > 0.0 { HEIGHT * v } else { 0.0 }
+        }
+    }
+}
+
+pub fn reach(kernel: Kernel) -> f64 {
+    match kernel {
+        Kernel::Gaussian => 39.0,
+        Kernel::Epanechnikov => ROOT_5,
+    }
+}
+
+pub fn short_reach(kernel: Kernel) -> f64 {
+    match kernel {
+        Kernel::Gaussian => 9.0,
+        Kernel::Epanechnikov => ROOT_5,
+    }
+}
+
+pub fn slope(kernel: Kernel) -> f64 {
+    match kernel {
+        // At 1, `exp(-1 / 2) / sqrt(2 pi)`.
+        Kernel::Gaussian => 0.24197072451914334,
+        Kernel::Epanechnikov => 0.3,
+    }
+}
+
+/// The magnitude of the second derivative of the Gaussian.
+fn bend_at(u: f64) -> f64 {
+    f64_abs(u * u - 1.0) * kernel_at(Kernel::Gaussian, u)
+}
+
+fn most(a: f64, b: f64) -> f64 {
+    if a > b { a } else { b }
+}
+
+/// The largest second derivative between `a` and `b`, for `0 <= a < b`.
+fn bend_between(kernel: Kernel, a: f64, b: f64, step: f64) -> f64 {
+    match kernel {
+        Kernel::Gaussian => {
+            let ends = most(bend_at(a), bend_at(b));
+            if a <= ROOT_3 && b >= ROOT_3 { most(ends, bend_at(ROOT_3)) } else { ends }
+        }
+        Kernel::Epanechnikov => {
+            if a >= ROOT_5 {
+                return 0.0;
+            }
+            // The slope jumps by 0.3, and interpolation misses at most a quarter of that times
+            // the distance of the nodes.
+            let smooth = 0.4 * HEIGHT;
+            if b >= ROOT_5 { smooth + 0.6 / step } else { smooth }
+        }
+    }
+}
+
+pub fn tabulate(kernel: Kernel, step: f64, table: &mut [f64], edge: &mut [f64], bend: &mut [f64]) {
+    let half = table.len() / 2;
+    for i in 0..table.len() {
+        let k = if i > half { i - half } else { half - i };
+        let u = step * (k as% f64);
+        let a = if k > 0 { step * ((k - 1) as% f64) } else { 0.0 };
+        let b = step * ((k +% 1) as% f64);
+        table[i] = kernel_at(kernel, u);
+        if i < edge.len() {
+            edge[i] = kernel_at(kernel, a);
+        }
+        if i < bend.len() {
+            bend[i] = bend_between(kernel, a, b, step);
+        }
+    }
+}
+
+pub fn product_sum(a: &[f64], b: &[f64]) -> f64 {
+    let n = if a.len() < b.len() { a.len() } else { b.len() };
+    let mut s: [f64; 8] = [0.0; 8];
+    let mut i: usize = 0;
+    while n - i >= 8
+        invariant i <= n && n <= a.len() && n <= b.len()
+        decreases n - i
+    {
+        for k in 0..8usize {
+            s[k] = s[k] + a[i + k] * b[i + k];
+        }
+        i = i + 8;
+    }
+    let mut rest = 0.0;
+    for j in i..n {
+        rest = rest + a[j] * b[j];
+    }
+    ((s[0] + s[4]) + (s[1] + s[5])) + ((s[2] + s[6]) + (s[3] + s[7])) + rest
+}

@@ -1,0 +1,422 @@
+use ml_geometry::rect;
+use ml_label::{Anchor, Baseline, font_for};
+use ml_markup::markup_in;
+use ml_path::Path;
+use ml_plot::{Place, Series};
+use ml_plot_marks::draw;
+use ml_paint::stroke;
+use ml_plot_model::{Kind, LAYERS, Mark, in_legend, layer_of};
+use ml_plot_plan::{Role, around, duplicate, quad, spot_of, straight_spot, write};
+use ml_plot_stages::{color_of_series, sample_stage, small_mark};
+use ml_plot_theme::face;
+use ml_real::{max, min, order_key};
+use ml_sort::argsort;
+use ml_vec::push;
+
+/// Whether a panel has a mark of a series that a legend can show.
+fn occurs(marks: &[Mark], panel: usize, series: usize) -> bool {
+    for i in 0..marks.len() {
+        if marks[i].panel == panel && marks[i].series == series && in_legend(marks[i].kind) {
+            return true;
+        }
+    }
+    false
+}
+
+fn is_named(series: &[Series], i: usize) -> bool {
+    if i < series.len() { series[i].name.len() > 0 } else { false }
+}
+
+/// Whether an earlier panel shows a series.
+fn known(f: &Figure, panel: usize, series: usize) -> bool {
+    for i in 0..panel {
+        if occurs(&f.marks, i, series) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Whether the figure has two or more series with names.
+fn several(f: &Figure) -> bool {
+    let mut n: usize = 0;
+    for i in 0..f.series.len() {
+        if is_named(&f.series, i) {
+            n = n +% 1;
+        }
+    }
+    n > 1
+}
+
+pub fn keys(f: &Figure) -> Result<Vec<Key>, Error> {
+    let none: Vec<Loaded> = vec_new();
+    keys_in(&none, &f)
+}
+
+pub fn keys_in(fonts: &[Loaded], f: &Figure) -> Result<Vec<Key>, Error> {
+    let mut out: Vec<Key> = vec_new();
+    let many = several(&f);
+    for i in 0..f.panels.len() {
+        let place = f.panels[i].legend;
+        let auto = match place {
+            Place::Auto => true,
+            _ => false,
+        };
+        let hidden = match place {
+            Place::Hidden => true,
+            _ => false,
+        };
+        let mut k = Key { entries: vec_new(), seat: Seat::Nowhere, wide: 1.1 * f.theme.small };
+        if !hidden && (many || !auto) {
+            fill_key(&mut k, &fonts, &f, i, auto)?;
+        }
+        if k.entries.len() > 0 {
+            k.seat = match place {
+                Place::Above => Seat::Above,
+                Place::Beside => Seat::Beside,
+                Place::Ends => Seat::Ends,
+                _ => Seat::Sought,
+            };
+        }
+        push(&mut out, k)?;
+    }
+    Ok(out)
+}
+
+fn fill_key(k: &mut Key, fonts: &[Loaded], f: &Figure, panel: usize, only_new: bool) -> Result<
+    (),
+    Error,
+>
+    uses alloc
+{
+    // The legend of a stack runs like the stack, from the top.
+    let down = is_piled(&f.marks, panel) && panel < f.panels.len() && !f.panels[panel].turned;
+    let n = f.series.len();
+    let font = font_for(&fonts, face(&f.theme));
+    for step in 0..n {
+        let i: usize = if down { n - 1 - step } else { step };
+        let fresh = !only_new || !known(&f, panel, i);
+        if is_named(&f.series, i) && fresh && occurs(&f.marks, panel, i) {
+            let label = markup_in(&fonts, font, f.theme.small, &f.series[i].name)?;
+            push(&mut k.entries, Entry { series: i, label: label })?;
+            if has_line(&f.marks, panel, i) {
+                k.wide = 2.4 * f.theme.small;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn is_piled(marks: &[Mark], panel: usize) -> bool {
+    for i in 0..marks.len() {
+        if marks[i].panel == panel && marks[i].stacked {
+            return true;
+        }
+    }
+    false
+}
+
+fn has_line(marks: &[Mark], panel: usize, series: usize) -> bool {
+    for i in 0..marks.len() {
+        if marks[i].panel == panel && marks[i].series == series {
+            let long = match marks[i].kind {
+                Kind::Line => true,
+                Kind::Steps => true,
+                Kind::Area => true,
+                Kind::Band => true,
+                Kind::Segments => true,
+                Kind::Contours => true,
+                Kind::Level => true,
+                Kind::Slope => true,
+                _ => false,
+            };
+            if long {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// The height of a row, and the space between a sample and its name.
+fn row_of(t: &Theme, k: &Key) -> f64 {
+    max(1.35 * t.small, tallest(&k))
+}
+
+/// The height that keeps raised letters off the lowered ones of the row above.
+fn tallest(k: &Key) -> f64 {
+    let mut up: f64 = 0.0;
+    let mut down: f64 = 0.0;
+    for i in 0..k.entries.len() {
+        let cap = k.entries[i].label.cap;
+        up = max(up, k.entries[i].label.ascent - cap / 2.0);
+        down = max(down, k.entries[i].label.descent + cap / 2.0);
+    }
+    up + down + 0.3
+}
+
+fn gap_of(t: &Theme) -> f64 {
+    0.55 * t.small
+}
+
+pub fn extent(t: &Theme, k: &Key) -> Point {
+    let mut w: f64 = 0.0;
+    for i in 0..k.entries.len() {
+        w = max(w, k.entries[i].label.width);
+    }
+    Point { x: k.wide + gap_of(&t) + w, y: k.entries.len() as% f64 * row_of(&t, &k) }
+}
+
+pub fn length(t: &Theme, k: &Key) -> f64 {
+    let mut w: f64 = 0.0;
+    for i in 0..k.entries.len() {
+        w += k.wide + gap_of(&t) + k.entries[i].label.width + 1.6 * t.small;
+    }
+    w - 1.6 * t.small
+}
+
+pub fn rows(t: &Theme, k: &Key, most: f64) -> f64 {
+    let mut left: f64 = 0.0;
+    let mut n: f64 = 1.0;
+    for i in 0..k.entries.len() {
+        let w = k.wide + gap_of(&t) + k.entries[i].label.width;
+        if i > 0 && left + w > most {
+            left = 0.0;
+            n += 1.0;
+        }
+        left = left + w + 1.6 * t.small;
+    }
+    n * row_of(&t, &k)
+}
+
+pub fn write_key(
+    texts: &mut Vec<Written>,
+    samples: &mut Vec<Sample>,
+    t: &Theme,
+    k: &Key,
+    x: f64,
+    y: f64,
+    most: f64,
+) -> Result<f64, Error> {
+    let high = row_of(&t, &k);
+    let mut left = x;
+    let mut top = y;
+    for i in 0..k.entries.len() {
+        let w = k.wide + gap_of(&t) + k.entries[i].label.width;
+        if i > 0 && (most == 0.0 || left + w > x + most) {
+            left = x;
+            top = top - high;
+        }
+        let middle = top - high / 2.0;
+        let half = 0.4 * t.small;
+        let place = rect(left, middle - half, left + k.wide, middle + half);
+        push(&mut samples, Sample { series: k.entries[i].series, at: place, leader: false })?;
+        let spot = straight_spot(
+            left + k.wide + gap_of(&t),
+            middle,
+            Anchor::Left,
+            Baseline::Middle,
+        );
+        write(&mut texts, Role::Key, duplicate(&k.entries[i].label)?, spot)?;
+        left = left + w + 1.6 * t.small;
+    }
+    Ok(top - high)
+}
+
+/// The point of a series that lies furthest to the right within the plot.
+fn last_of(f: &Figure, c: &Cell, series: usize) -> Point {
+    let mut best = Point { x: c.plot.right, y: (c.plot.bottom + c.plot.top) / 2.0 };
+    let mut found = false;
+    for i in 0..f.marks.len() {
+        if f.marks[i].panel == c.panel && f.marks[i].series == series {
+            let p = furthest(&c, &f.marks[i].x, &f.marks[i].y);
+            if p.x == p.x && (!found || p.x > best.x) {
+                best = p;
+                found = true;
+            }
+        }
+    }
+    best
+}
+
+fn furthest(c: &Cell, x: &[f64], y: &[f64]) -> Point {
+    let mut best = Point { x: 0.0 / 0.0, y: 0.0 };
+    if x.len() != y.len() {
+        return best;
+    }
+    let r = c.plot;
+    for i in 0..x.len() {
+        let p = spot_of(&c, x[i], y[i]);
+        if p.x <= r.right + 0.01 && p.y >= r.bottom - 0.01 && p.y <= r.top + 0.01 {
+            if best.x != best.x || p.x >= best.x {
+                best = p;
+            }
+        }
+    }
+    best
+}
+
+pub fn write_ends(c: &mut Cell, f: &Figure, k: &Key) -> Result<(), Error> {
+    let t = f.theme;
+    let mut from: Vec<Point> = vec_new();
+    let mut keys: Vec<i64> = vec_new();
+    for i in 0..k.entries.len() {
+        let p = last_of(&f, &c, k.entries[i].series);
+        push(&mut from, p)?;
+        push(&mut keys, order_key(p.y))?;
+    }
+    let order = argsort(&keys)?;
+    let heights = spread(&from, &order, max(1.2 * t.small, tallest(&k)), c.plot)?;
+    let mut low = c.plot.top;
+    for i in 0..heights.len() {
+        low = min(low, heights[i] - tallest(&k) / 2.0);
+    }
+    let x = past_numbers(&c.texts, c.plot.right + 1.1 * t.small, low, 0.3 * t.small);
+    for i in 0..k.entries.len() {
+        let p = point_of(&from, i);
+        let y = number(&heights, i);
+        let at = Rect { left: p.x + 0.3 * t.small, bottom: p.y, right: x - 0.3 * t.small, top: y };
+        push(&mut c.samples, Sample { series: k.entries[i].series, at: at, leader: true })?;
+        let spot = straight_spot(x, y, Anchor::Left, Baseline::Middle);
+        write(&mut c.texts, Role::Key, duplicate(&k.entries[i].label)?, spot)?;
+    }
+    Ok(())
+}
+
+/// Where names begin that reach down to `low`: at `x`, or behind the last number below the plot where they would
+/// run into it.
+fn past_numbers(texts: &[Written], x: f64, low: f64, gap: f64) -> f64 {
+    let mut out = x;
+    for i in 0..texts.len() {
+        if texts[i].role == Role::Below {
+            let r = around(quad(&texts[i].label, texts[i].spot));
+            if r.top > low && r.right > x {
+                out = max(out, r.right + gap);
+            }
+        }
+    }
+    out
+}
+
+fn point_of(at: &[Point], i: usize) -> Point {
+    if i < at.len() { at[i] } else { Point { x: 0.0, y: 0.0 } }
+}
+
+fn number(xs: &[f64], i: usize) -> f64 {
+    if i < xs.len() { xs[i] } else { 0.0 }
+}
+
+/// Heights near those of `at`, in the same order, with `gap` between neighbours and none above the
+/// plot.
+fn spread(at: &[Point], order: &[usize], gap: f64, plot: Rect) -> Result<Vec<f64>, Error>
+    uses alloc
+{
+    let mut out: Vec<f64> = ml_vec::filled(at.len(), 0.0)?;
+    settle(&mut out, &at, &order, gap, plot);
+    Ok(out)
+}
+
+fn settle(out: &mut [f64], at: &[Point], order: &[usize], gap: f64, plot: Rect) {
+    let n = order.len();
+    // The mean of moving all up and moving all down keeps the distances, and groups stay centred.
+    let mut floor: f64 = -1e300;
+    let mut roof: f64 = 1e300;
+    for i in 0..n {
+        let k = order[i];
+        if k < out.len() && k < at.len() {
+            floor = max(at[k].y, floor);
+            out[k] = floor / 2.0;
+            floor += gap;
+        }
+    }
+    for back in 0..n {
+        let k = order[n - 1 - back];
+        if k < out.len() && k < at.len() {
+            roof = min(at[k].y, roof);
+            out[k] = out[k] + roof / 2.0;
+            roof -= gap;
+        }
+    }
+    roof = plot.top;
+    for back in 0..n {
+        let k = order[n - 1 - back];
+        if k < out.len() {
+            out[k] = min(out[k], roof);
+            roof = out[k] - gap;
+        }
+    }
+}
+
+pub fn draw_samples(s: &mut Scene, f: &Figure, c: &Cell, need: &Need) -> Result<(), Error> {
+    for i in 0..c.samples.len() {
+        let q = c.samples[i];
+        if q.leader {
+            let mut path = Path::new();
+            path.move_to(q.at.left, q.at.bottom);
+            path.line_to(q.at.right, q.at.top);
+            if q.at.right > q.at.left {
+                s.draw(&path, stroke(color_of_series(&f, q.series), f.theme.axis));
+            }
+        } else {
+            sample(&mut s, &f, c.panel, &need, q)?;
+        }
+    }
+    Ok(())
+}
+
+/// Draw the marks of a series in small, one of each kind.
+fn sample(s: &mut Scene, f: &Figure, panel: usize, need: &Need, q: Sample) -> Result<(), Error>
+    uses alloc
+{
+    let crowded = need.histograms > 1;
+    for rank in 0..LAYERS {
+        for i in 0..f.marks.len() {
+            if first_of_kind(&f.marks, i, panel, q.series) && layer_of(&f.marks[i]) == rank {
+                let m = small_mark(&f.marks[i], f.theme.small, crowded)?;
+                let on = sample_stage(&f, &need, q, i);
+                draw(&mut s, &m, &on, &f.theme, crowded)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn has_bars(marks: &[Mark], panel: usize, series: usize) -> bool {
+    for i in 0..marks.len() {
+        let bars = match marks[i].kind {
+            Kind::Bars => true,
+            Kind::Histogram => true,
+            _ => false,
+        };
+        if bars && marks[i].panel == panel && marks[i].series == series {
+            return true;
+        }
+    }
+    false
+}
+
+/// Whether a mark is the first of its kind in a series of a panel, and a legend can show it.
+fn first_of_kind(marks: &[Mark], i: usize, panel: usize, series: usize) -> bool {
+    if i >= marks.len() || marks[i].panel != panel || marks[i].series != series {
+        return false;
+    }
+    if !in_legend(marks[i].kind) {
+        return false;
+    }
+    // The errors of bars would clutter the small square that stands for the bars.
+    let errors = match marks[i].kind {
+        Kind::Errors => true,
+        Kind::ErrorsAcross => true,
+        _ => false,
+    };
+    if errors && has_bars(&marks, panel, series) {
+        return false;
+    }
+    for k in 0..i {
+        let here = marks[k].panel == panel && marks[k].series == series;
+        if here && marks[k].kind == marks[i].kind {
+            return false;
+        }
+    }
+    true
+}

@@ -1,0 +1,474 @@
+use ml_float_bits::{Parts, is_finite, split};
+use ml_float_digits::{
+    Decimal,
+    leading,
+    long_digits,
+    long_leading,
+    scaled,
+    scaled_exactly,
+    shortest_digits,
+    write_digits,
+};
+use ml_vec::extend;
+
+pub fn plain() -> Style {
+    Style {
+        low: -6,
+        high: 21,
+        trim: true,
+        point: false,
+        zero_sign: false,
+        wide: false,
+        words: Words::Title,
+    }
+}
+
+pub fn python() -> Style {
+    Style {
+        low: -4,
+        high: 16,
+        trim: false,
+        point: true,
+        zero_sign: true,
+        wide: true,
+        words: Words::Short,
+    }
+}
+
+pub fn special(b: &mut Buffer, x: u64, nan: &[u8], infinity: &[u8]) -> bool {
+    let m: u64 = x & 0x7fffffffffffffff;
+    if m < 0x7ff0000000000000 {
+        return false;
+    }
+    if m > 0x7ff0000000000000 {
+        b.text(&nan);
+        return true;
+    }
+    if x != m {
+        b.byte(45);
+    }
+    b.text(&infinity);
+    true
+}
+
+/// Write the word for `x` and return whether `x` is not finite.
+fn word(b: &mut Buffer, x: u64, words: Words) -> bool
+    uses alloc
+    ensures result == ((x & 0x7fffffffffffffff) >= 0x7ff0000000000000)
+    ensures b.data.len() >= old(b).data.len()
+{
+    if is_finite(x) {
+        return false;
+    }
+    match words {
+        Words::Short => {
+            let done = special(&mut b, x, "nan", "inf");
+        }
+        Words::Title => {
+            let done = special(&mut b, x, "NaN", "Inf");
+        }
+        Words::Long => {
+            let done = special(&mut b, x, "NaN", "Infinity");
+        }
+        Words::Blank => {}
+    }
+    true
+}
+
+pub fn coordinate(b: &mut Buffer, x: u64, places: usize) {
+    append_coordinate(&mut b, x, places, false);
+}
+
+pub fn line_length(b: &mut Buffer, x: u64, places: usize) {
+    let count: usize = if places > 19 { 19 } else { places };
+    append_coordinate(&mut b, x, count, true);
+}
+
+fn visible_units(significand: u64, exponent: i32) -> u64 {
+    match scaled(significand, exponent, 19) {
+        Some(n) => {
+            if n > 0 && n <= 0xffffffffffffffff {
+                return n as u64;
+            }
+        }
+        None => {}
+    }
+    1
+}
+
+fn append_coordinate(b: &mut Buffer, x: u64, places: usize, keep: bool)
+    uses alloc
+    ensures b.data.len() >= old(b).data.len()
+{
+    if !is_finite(x) {
+        b.byte(48);
+        return;
+    }
+    let p = split(x);
+    let count: usize = if places > 19 { 19 } else { places };
+    if places == count && p.exponent < 0 {
+        match scaled(p.significand, p.exponent, count as i32) {
+            Some(n) => {
+                if keep && n == 0 && p.significand != 0 && !p.negative {
+                    compact(&mut b, false, visible_units(p.significand, p.exponent), 19);
+                    return;
+                }
+                if n <= 0xffffffffffffffff {
+                    compact(&mut b, p.negative && n > 0, n as u64, count);
+                    return;
+                }
+            }
+            None => {}
+        }
+    }
+    let s = plain();
+    fixed(&mut b, x, places, &s);
+}
+
+/// Append `n / 10^places` without trailing zeros, in one piece.
+fn compact(b: &mut Buffer, negative: bool, n: u64, places: usize)
+    uses alloc
+    requires places <= 19
+    ensures b.data.len() >= old(b).data.len()
+{
+    let mut rest: u64 = n;
+    let mut left: usize = places;
+    while left > 0 && rest % 10 == 0
+        invariant left <= 19
+        decreases left
+    {
+        rest = rest / 10;
+        left = left - 1;
+    }
+    let mut out: [u8; 48] = [48; 48];
+    let mut at: usize = 48;
+    if left > 0 {
+        for k in 0..left
+            invariant at == 48 - k
+        {
+            at = at - 1;
+            out[at] = 48 + ((rest % 10) as u8);
+            rest = rest / 10;
+        }
+        at = at - 1;
+        out[at] = 46;
+    }
+    for k in 0..20usize
+        invariant at + k >= 28 && at <= 48
+    {
+        at = at - 1;
+        out[at] = 48 + ((rest % 10) as u8);
+        rest = rest / 10;
+        if rest == 0 {
+            break;
+        }
+    }
+    if negative && at > 0 {
+        at = at - 1;
+        out[at] = 45;
+    }
+    b.text(&out[at..48]);
+}
+
+pub fn fixed(b: &mut Buffer, x: u64, places: usize, s: &Style) {
+    let done = word(&mut b, x, s.words);
+    if done {
+        return;
+    }
+    let p = split(x);
+    // The last bit is worth 2^-1074, so no value has more decimals than that.
+    let count: usize = if places > 1074 { 1074 } else { places };
+    if p.exponent >= 0 {
+        rounded(&mut b, p, 0, 0, at_most(places), &s);
+    } else {
+        rounded(&mut b, p, count as i32, count, at_most(places), &s);
+    }
+}
+
+pub fn shifted(b: &mut Buffer, x: u64, exponent: i32, places: usize, s: &Style) {
+    let done = word(&mut b, x, s.words);
+    if done {
+        return;
+    }
+    let count: usize = if places > 800 { 800 } else { places };
+    rounded(&mut b, split(x), (count as i32) - within_400(exponent), count, at_most(places), &s);
+}
+
+fn within_400(n: i32) -> i32
+    ensures -400 <= result && result <= 400
+{
+    if n < -400 {
+        return -400;
+    }
+    if n > 400 { 400 } else { n }
+}
+
+/// Append the integer nearest to the number times `10^scale` with a point before its last
+/// `count` digits, and zeros up to `places` decimals.
+fn rounded(b: &mut Buffer, p: Parts, scale: i32, count: usize, places: usize, s: &Style)
+    uses alloc
+    requires p.significand < 0x20000000000000
+    requires -1074 <= p.exponent && p.exponent <= 972
+    requires -1200 <= scale && scale <= 1200 && count <= 1074
+    ensures b.data.len() >= old(b).data.len()
+{
+    if count < 40 {
+        match scaled(p.significand, p.exponent, scale) {
+            Some(n) => {
+                let mut digits: [u8; 40] = [48; 40];
+                let first: usize = write_digits(n, &mut digits);
+                let start: usize = if first < 39 - count { first } else { 39 - count };
+                sign(&mut b, p.negative, n == 0, s.zero_sign);
+                decimals(&mut b, &digits[start..40], count, places, s.trim);
+                return;
+            }
+            None => {}
+        }
+    }
+    let n: BigUint = scaled_exactly(p.significand, p.exponent, scale);
+    match long_digits(n, count + 1) {
+        Ok(digits) => {
+            sign(&mut b, p.negative, n == 0BigUint, s.zero_sign);
+            decimals(&mut b, &digits, count, places, s.trim);
+        }
+        Err(_) => {
+            b.full = true;
+        }
+    }
+}
+
+fn sign(b: &mut Buffer, negative: bool, zero: bool, zero_sign: bool)
+    uses alloc
+    ensures b.data.len() >= old(b).data.len()
+{
+    if negative && (!zero || zero_sign) {
+        b.byte(45);
+    }
+}
+
+/// Append `digits` with a point before the last `count` of them, and zeros up to `places`
+/// decimals.
+fn decimals(b: &mut Buffer, digits: &[u8], count: usize, places: usize, trim: bool)
+    uses alloc
+    requires count < digits.len()
+    ensures b.data.len() >= old(b).data.len()
+{
+    let point: usize = digits.len() - count;
+    let end: usize = if trim { kept(&digits, point) } else { digits.len() };
+    b.text(&digits[0..point]);
+    if end > point || (!trim && places > 0) {
+        b.byte(46);
+        b.text(&digits[point..end]);
+    }
+    if !trim && places > count {
+        b.repeat(48, places - count);
+    }
+}
+
+/// The end of `digits` without the zeros at its end, but at least `least`.
+fn kept(digits: &[u8], least: usize) -> usize
+    requires least <= digits.len()
+    ensures least <= result && result <= digits.len()
+{
+    let mut end: usize = digits.len();
+    while end > least && digits[end - 1] == 48
+        invariant least <= end && end <= digits.len()
+        decreases end
+    {
+        end = end - 1;
+    }
+    end
+}
+
+/// How `arrange` lays out digits: alone, with an exponent, or without one when the number is
+/// neither small nor longer than its digits.
+#[derive(Copy)]
+enum Form {
+    Bare,
+    Power,
+    Either,
+}
+
+pub fn scientific(b: &mut Buffer, x: u64, digits: usize, s: &Style) {
+    let e = figures(&mut b, x, in_range(digits), Form::Power, s.trim, &s);
+}
+
+pub fn general(b: &mut Buffer, x: u64, digits: usize, s: &Style) {
+    let e = figures(&mut b, x, in_range(digits), Form::Either, true, &s);
+}
+
+pub fn significant(b: &mut Buffer, x: u64, digits: usize, s: &Style) {
+    let e = figures(&mut b, x, in_range(digits), Form::Either, false, &s);
+}
+
+pub fn mantissa(b: &mut Buffer, x: u64, digits: usize, s: &Style) -> i32 {
+    if digits > 0 {
+        let e = figures(&mut b, x, in_range(digits), Form::Bare, s.trim, &s);
+        return e;
+    }
+    let done = word(&mut b, x, s.words);
+    if done {
+        return 0;
+    }
+    let d = shortest_of(x);
+    sign(&mut b, x >= 0x8000000000000000, d.digits == 0, s.zero_sign);
+    let mut out: [u8; 40] = [48; 40];
+    let first: usize = write_digits(d.digits as u128, &mut out);
+    let e: i32 = d.exponent +% ((39 - first) as i32);
+    arrange(&mut b, &out[first..40], e, Form::Bare, 1, true, s.wide);
+    e
+}
+
+pub fn shortest(b: &mut Buffer, x: u64, s: &Style) {
+    let done = word(&mut b, x, s.words);
+    if done {
+        return;
+    }
+    let d = shortest_of(x);
+    sign(&mut b, x >= 0x8000000000000000, d.digits == 0, s.zero_sign);
+    let mut out: [u8; 40] = [48; 40];
+    let first: usize = write_digits(d.digits as u128, &mut out);
+    let e: i32 = d.exponent +% ((39 - first) as i32);
+    if s.low <= e && e < s.high {
+        positional(&mut b, &out[first..40], e, s.point);
+    } else {
+        arrange(&mut b, &out[first..40], e, Form::Power, 1, true, s.wide);
+    }
+}
+
+/// The shortest digits of a finite number. Those of zero are 0 with the exponent 0.
+fn shortest_of(x: u64) -> Decimal {
+    let p = split(x);
+    shortest_digits(
+        p.significand,
+        p.exponent,
+        p.significand == 0x10000000000000 && p.exponent > -1074,
+    )
+}
+
+/// `n` as a number of digits that the writers accept.
+fn in_range(n: usize) -> usize
+    ensures 1 <= result && result <= 1100
+{
+    if n == 0 {
+        return 1;
+    }
+    at_most(n)
+}
+
+/// `n`, or 1100 when it is more. An absurd request must not fill the memory with zeros.
+fn at_most(n: usize) -> usize
+    ensures result <= 1100
+    ensures n >= 1 ==> result >= 1
+{
+    if n > 1100 { 1100 } else { n }
+}
+
+/// Append `x` rounded to `count` significant digits and return the exponent of the first.
+fn figures(b: &mut Buffer, x: u64, count: usize, form: Form, trim: bool, s: &Style) -> i32
+    uses alloc
+    requires count >= 1
+    ensures b.data.len() >= old(b).data.len()
+{
+    let done = word(&mut b, x, s.words);
+    if done {
+        return 0;
+    }
+    let p = split(x);
+    sign(&mut b, p.negative, p.significand == 0, s.zero_sign);
+    if count > 19 && p.significand > 0 {
+        let e = long_figures(&mut b, p, count, form, trim, s.wide);
+        return e;
+    }
+    let size: usize = if count > 19 { 19 } else { count };
+    let d = leading(p.significand, p.exponent, size);
+    let mut out: [u8; 40] = [48; 40];
+    let first: usize = write_digits(d.digits as u128, &mut out);
+    let e: i32 = if d.digits == 0 { 0 } else { d.exponent +% ((size - 1) as i32) };
+    arrange(&mut b, &out[40 - size..40], e, form, count, trim, s.wide);
+    e
+}
+
+/// `figures` for more digits than 64 bits hold.
+fn long_figures(b: &mut Buffer, p: Parts, count: usize, form: Form, trim: bool, wide: bool) -> i32
+    uses alloc
+    requires count >= 1 && -1074 <= p.exponent && p.exponent <= 972
+    ensures b.data.len() >= old(b).data.len()
+{
+    let size: usize = if count > 800 { 800 } else { count };
+    match long_leading(p.significand, p.exponent, size) {
+        Ok(d) => {
+            let e: i32 = d.exponent +% ((size - 1) as i32);
+            arrange(&mut b, &d.digits, e, form, count, trim, wide);
+            e
+        }
+        Err(_) => {
+            b.full = true;
+            0
+        }
+    }
+}
+
+/// Lay out the digits of a number whose first digit stands for `10^e`. Without `trim`, zeros
+/// follow up to `count` digits.
+fn arrange(b: &mut Buffer, digits: &[u8], e: i32, form: Form, count: usize, trim: bool, wide: bool)
+    uses alloc
+    requires digits.len() >= 1
+    ensures b.data.len() >= old(b).data.len()
+{
+    let end: usize = if trim { kept(&digits, 1) } else { digits.len() };
+    let zeros: usize = if !trim && count > digits.len() { count - digits.len() } else { 0 };
+    if form == Form::Either && -4 <= e && (e < 0 || (e as usize) < count) {
+        positional(&mut b, &digits[0..end], e, false);
+        b.repeat(48, zeros);
+        return;
+    }
+    b.byte(digits[0]);
+    if end + zeros > 1 {
+        b.byte(46);
+        b.text(&digits[1..end]);
+        b.repeat(48, zeros);
+    }
+    if form != Form::Bare {
+        power(&mut b, e, wide);
+    }
+}
+
+/// Append digits without an exponent, given that of the first.
+fn positional(b: &mut Buffer, digits: &[u8], e: i32, point: bool)
+    uses alloc
+    ensures b.data.len() >= old(b).data.len()
+{
+    if e < 0 {
+        b.text("0.");
+        b.repeat(48, (-1 - e) as usize);
+        b.text(&digits);
+        return;
+    }
+    let whole: usize = (e as usize) + 1;
+    if digits.len() > whole {
+        b.text(&digits[0..whole]);
+        b.byte(46);
+        b.text(&digits[whole..digits.len()]);
+        return;
+    }
+    b.text(&digits);
+    b.repeat(48, whole - digits.len());
+    if point {
+        b.text(".0");
+    }
+}
+
+fn power(b: &mut Buffer, e: i32, wide: bool)
+    uses alloc
+    ensures b.data.len() >= old(b).data.len()
+{
+    b.byte(101);
+    if !wide {
+        b.sint(e as i64);
+        return;
+    }
+    b.byte(if e < 0 { 45 } else { 43 });
+    let n: i64 = e as i64;
+    b.padded((if n < 0 { -n } else { n }) as u64, 2);
+}

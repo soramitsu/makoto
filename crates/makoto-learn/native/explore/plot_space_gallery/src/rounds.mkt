@@ -1,0 +1,127 @@
+use data::{cloud, steps};
+use ml_colormap::Map;
+use ml_plot_scale::Scale;
+use ml_plot_theme::{Theme, column};
+use ml_polar::Polar;
+use ml_trig::{cos, sin};
+use ml_vec::push;
+
+fn sized(width: f64, height: f64) -> Theme {
+    let mut t = column();
+    t.width = width;
+    t.height = height;
+    t
+}
+
+fn number(xs: &[f64], i: usize) -> f64 {
+    if i < xs.len() { xs[i] } else { 0.0 / 0.0 }
+}
+
+/// How often wind blows from a direction, most often from the south-west.
+fn often(angle: f64, scale: f64, turn: f64) -> f64 {
+    scale * (1.2 + cos((angle - turn) * 0.017453292519943295))
+}
+
+pub fn rose(fonts: &[Loaded], width: f64, height: f64) -> Result<Scene, Error> {
+    let at = steps(0.0, 337.5, 16)?;
+    let mut low: Vec<f64> = vec_new();
+    let mut middle: Vec<f64> = vec_new();
+    let mut high: Vec<f64> = vec_new();
+    for i in 0..at.len() {
+        push(&mut low, often(number(&at, i), 1.6, 200.0))?;
+        push(&mut middle, often(number(&at, i), 1.2, 230.0))?;
+        push(&mut high, often(number(&at, i), 0.6, 245.0))?;
+    }
+    let mut p = Polar::new(sized(width, height));
+    p.compass();
+    p.series("Below 5 m/s");
+    p.bars(&at, &low, 20.0);
+    p.series("5 to 10 m/s");
+    p.stack(&middle);
+    p.series("Above 10 m/s");
+    p.stack(&high);
+    p.labels("", "Share of hours (%)");
+    p.scene_in(&fonts)
+}
+
+pub fn radar(fonts: &[Loaded], width: f64, height: f64) -> Result<Scene, Error> {
+    let one = [4.0, 3.0, 5.0, 2.0, 4.0, 3.5];
+    let two = [2.5, 4.5, 3.0, 4.0, 2.0, 5.0];
+    let mut p = Polar::new(sized(width, height));
+    p.radar_axes("Speed|Range|Accuracy|Memory|Cost|Clarity");
+    p.range(0.0, 5.0);
+    p.series("Model A");
+    p.radar(&one);
+    p.series("Model B");
+    p.radar(&two);
+    p.scene_in(&fonts)
+}
+
+pub fn lobes(fonts: &[Loaded], width: f64, height: f64) -> Result<Scene, Error> {
+    let at = steps(0.0, 360.0, 361)?;
+    let mut far: Vec<f64> = vec_new();
+    for i in 0..at.len() {
+        let t = number(&at, i) * 0.017453292519943295;
+        let u = 9.42477796076938 * cos(t);
+        let s = if f64_abs(u) > 1e-9 { sin(u) / u } else { 1.0 };
+        push(&mut far, s * s + 1e-4)?;
+    }
+    let mut p = Polar::new(sized(width, height));
+    p.scale(Scale::Log);
+    p.line(&at, &far);
+    p.labels("azimuth", "relative intensity");
+    p.scene_in(&fonts)
+}
+
+pub fn clock(fonts: &[Loaded], width: f64, height: f64) -> Result<Scene, Error> {
+    let at = steps(0.5, 23.5, 24)?;
+    let mut far: Vec<f64> = vec_new();
+    let mut warm: Vec<f64> = vec_new();
+    for i in 0..at.len() {
+        let t = number(&at, i) / 24.0 * 6.283185307179586;
+        push(&mut far, 60.0 - 35.0 * cos(t) - 15.0 * cos(2.0 * t - 1.0))?;
+        push(&mut warm, 14.0 - 6.0 * cos(t - 0.7))?;
+    }
+    let mut p = Polar::new(sized(width, height));
+    p.compass();
+    p.unit(24.0);
+    p.ring(0.3);
+    p.bars(&at, &far, 0.9);
+    p.values(&warm);
+    p.values_label("Temperature (\\degree{}C)");
+    p.labels("hour", "visitors");
+    p.scene_in(&fonts)
+}
+
+pub fn fan(fonts: &[Loaded], width: f64, height: f64) -> Result<Scene, Error> {
+    let a = cloud(11, 80, 60.0, 5.0, 0.0, 1.0)?;
+    let mut at: Vec<f64> = vec_new();
+    let mut far: Vec<f64> = vec_new();
+    for i in 0..a.x.len() {
+        if i < a.y.len() {
+            push(&mut at, 60.0 + 18.0 * (number(&a.x, i) - 60.0))?;
+            push(&mut far, number(&a.y, i))?;
+        }
+    }
+    let mut p = Polar::new(sized(width, height));
+    p.part(0.0, 120.0);
+    p.scatter(&at, &far);
+    p.labels("bearing", "distance (km)");
+    p.scene_in(&fonts)
+}
+
+pub fn spiral(fonts: &[Loaded], width: f64, height: f64) -> Result<Scene, Error> {
+    let at = steps(0.0, 25.132741228718345, 17)?;
+    let mut far: Vec<f64> = vec_new();
+    for i in 0..at.len() {
+        push(&mut far, 0.5 * number(&at, i))?;
+    }
+    let mut p = Polar::new(sized(width, height));
+    p.unit(6.283185307179586);
+    p.series("Every 90\\degree");
+    p.scatter(&at, &far);
+    p.series("Between them");
+    p.line(&at, &far);
+    p.bent();
+    p.scene_in(&fonts)
+}

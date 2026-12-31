@@ -1,0 +1,63 @@
+use ml_matrix::{Matrix, shaped, zeros};
+use ml_matrix_cells::{cell_fits, rows_fit, transpose};
+use ml_reflect::{fill_columns, form_blocks};
+
+/// Write the transpose of the `m` by `m` table `q` into the `n` by `n` table `z` from row 1 and
+/// column 1 on, and 1 into the corner.
+fn embed(q: &[f64], m: usize, z: &mut [f64], n: usize)
+    requires q.len() == m * m && z.len() == n * n && m + 1 == n
+{
+    z[0] = 1.0;
+    for i in 0..m {
+        for j in 0..m {
+            let row = j + 1;
+            let col = i + 1;
+            proof {
+                cell_fits(i as int, j as int, m as int, m as int);
+                cell_fits(row as int, col as int, n as int, n as int);
+            }
+            z[row * n + col] = q[i * m + j];
+        }
+    }
+}
+
+lemma one_row_less(m: int, n: int)
+    requires m + 1 == n
+    ensures n * n - n == m * n
+{}
+
+/// The first `m` columns of the product of the reflections in `a`, which has `m` rows.
+fn formed(a: &[f64], m: usize, n: usize, taus: &[f64]) -> Result<Matrix, Error>
+    uses alloc
+    requires a.len() == m * n && m <= n && taus.len() == m
+    ensures match result {
+        Ok(q) => shaped(q, m as int, m as int),
+        Err(_) => true,
+    }
+{
+    let mut blocks = zeros(m, 32)?;
+    let mut q = zeros(m, m)?;
+    form_blocks(&a, m, n, m, &taus, &mut blocks.data)?;
+    fill_columns(&a, m, n, m, &blocks.data, &mut q.data)?;
+    proof {
+        assert shaped(q, m as int, m as int);
+    }
+    Ok(q)
+}
+
+pub fn turned_below(a: &[f64], n: usize, taus: &[f64], z: &mut [f64]) -> Result<(), Error> {
+    let m = n - 1;
+    proof {
+        one_row_less(m as int, n as int);
+        rows_fit(1, n as int, n as int, n as int);
+    }
+    let q = formed(&a[n..n * n], m, n, &taus)?;
+    embed(&q.data, m, &mut z, n);
+    Ok(())
+}
+
+pub fn turned(a: &[f64], n: usize, taus: &[f64], z: &mut [f64]) -> Result<(), Error> {
+    let q = formed(&a, n, n, &taus)?;
+    transpose(&q.data, n, n, &mut z);
+    Ok(())
+}

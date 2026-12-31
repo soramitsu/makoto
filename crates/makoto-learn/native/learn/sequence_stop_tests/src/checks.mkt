@@ -1,0 +1,568 @@
+use learn_case_text::graph;
+use learn_failure::{made, plain, put};
+use learn_feature_graph::Graph;
+use learn_fold_node::Node;
+use learn_sequence_case_check::{
+    append,
+    column,
+    concat,
+    dot,
+    given,
+    given_rows,
+    is_empty,
+    leaf,
+    no_bytes,
+    no_rows,
+    pair,
+    same_bytes,
+    some,
+};
+use learn_sequence_guard::{DEFAULT_LIMIT, GuardedRows, next};
+use learn_sequence_rule::{Operand, Stop, channel, constant, encoded};
+use learn_sequence_stop::{GraphModel, TreeModel};
+use learn_sequence_stop_fit::{fit_graph, fit_tree};
+
+const MOST: usize = 18446744073709551615;
+
+pub fn run(r: &mut Report, all: bool) -> Result<(), Failure> {
+    if !all {
+        return Ok(());
+    }
+    terminal_tests_precede_emission_and_ignore_censored_boundaries(&mut r)?;
+    channel_crossing_is_exact_for_every_byte_pair(&mut r)?;
+    reverse_comparison_and_context_dependent_termination(&mut r)?;
+    missing_initial_states_are_inferred_from_the_observed_stops(&mut r)?;
+    censored_only_and_inconsistent_observations_do_not_produce_rules(&mut r)?;
+    unseen_cycles_are_capped_and_impossible_allocations_return_none(&mut r)?;
+    position_and_state_must_both_repeat_to_skip_rows(&mut r)?;
+    malformed_rules_and_forests_fail_closed(&mut r)?;
+    deep_postorder_input_uses_bounded_call_stack(&mut r)
+}
+
+fn first_graph(models: Vec<GraphModel>) -> Result<GraphModel, Failure>
+    uses alloc
+{
+    let mut own = models;
+    if own.len() > 0 {
+        let one = vec_remove(&mut own, 0);
+        return Ok(one);
+    }
+    Err(plain(Error::Domain))
+}
+
+fn first_tree(models: Vec<TreeModel>) -> Result<TreeModel, Failure>
+    uses alloc
+{
+    let mut own = models;
+    if own.len() > 0 {
+        let one = vec_remove(&mut own, 0);
+        return Ok(one);
+    }
+    Err(plain(Error::Domain))
+}
+
+fn refused(y: Result<Vec<GraphModel>, Failure>) -> bool {
+    match y {
+        Ok(_) => false,
+        Err(_) => true,
+    }
+}
+
+/// The rows from `x` down to 4, at most `limit` of them.
+fn countdown(x: u8, limit: usize) -> Result<Vec<Vec<u8>>, Failure>
+    uses alloc
+{
+    let mut out: Vec<Vec<u8>> = vec_new();
+    if x < 4 {
+        return Ok(out);
+    }
+    let count: usize = (x - 3) as usize;
+    let n: usize = if count < limit { count } else { limit };
+    for i in 0..n {
+        let mut one: Vec<u8> = vec_new();
+        put(&mut one, x -% (i as% u8))?;
+        put(&mut out, one)?;
+    }
+    Ok(out)
+}
+
+/// The rows until the first byte is not above the second one.
+fn transfer(a: u8, b: u8, limit: usize) -> Result<Vec<Vec<u8>>, Failure>
+    uses alloc
+{
+    let mut out: Vec<Vec<u8>> = vec_new();
+    let gap: u8 = if a > b { a - b } else { 0 };
+    let count: usize = (gap / 2 + gap % 2) as usize;
+    let n: usize = if count < limit { count } else { limit };
+    for i in 0..n {
+        let step: u8 = i as% u8;
+        let one = pair(a -% step, b +% step)?;
+        put(&mut out, one)?;
+    }
+    Ok(out)
+}
+
+fn learned_graph() -> Result<GraphModel, Failure>
+    uses alloc
+{
+    let xs: [u8; 7] = [0, 3, 4, 5, 17, 17, 12];
+    let caps: [usize; 7] = [8, 3, 10, 6, 1, 0, 24];
+    let mut inputs: Vec<Graph> = vec_new();
+    let mut labels: Vec<Vec<Vec<u8>>> = vec_new();
+    for i in 0..7usize {
+        let one = dot(xs[i])?;
+        put(&mut inputs, one)?;
+        let ys = countdown(xs[i], caps[i])?;
+        put(&mut labels, ys)?;
+    }
+    let limits = some(&caps)?;
+    first_graph(fit_graph(&inputs, &labels, 1, 0, 1, 1, 1, &limits)?)
+}
+
+const SEVEN: [usize; 7] = [0, 1, 2, 3, 4, 5, 6];
+
+fn learned_tree() -> Result<TreeModel, Failure>
+    uses alloc
+{
+    let left: [u8; 7] = [1, 3, 7, 11, 250, 255, 0];
+    let right: [u8; 7] = [0, 3, 9, 6, 245, 1, 255];
+    let mut nodes: Vec<Node> = vec_new();
+    let mut labels: Vec<Vec<Vec<u8>>> = vec_new();
+    for i in 0..7usize {
+        append(&mut nodes, left[i] as i64, right[i] as i64)?;
+        let ys = transfer(left[i], right[i], 4096)?;
+        put(&mut labels, ys)?;
+    }
+    let none: Option<Vec<usize>> = None;
+    let roots: [usize; 7] = SEVEN;
+    first_tree(fit_tree(&nodes, &roots, &labels, 2, 2, &none)?)
+}
+
+fn is_stride(x: Option<usize>, wanted: usize) -> bool {
+    match x {
+        Some(n) => n == wanted,
+        None => false,
+    }
+}
+
+fn no_stride(x: Option<usize>) -> bool {
+    match x {
+        Some(_) => false,
+        None => true,
+    }
+}
+
+/// Whether the rows on demand are these single bytes and then end for good.
+fn steps(rows: GuardedRows, model: &GraphModel, wanted: &[u8]) -> bool {
+    let mut own: GuardedRows = rows;
+    for i in 0..wanted.len() {
+        let one = next(&mut own, &model.decoder, &model.stop);
+        match one {
+            Some(row) => {
+                if row.width != 1 || row.bytes[0] != wanted[i] {
+                    return false;
+                }
+            }
+            None => {
+                return false;
+            }
+        }
+    }
+    let end = next(&mut own, &model.decoder, &model.stop);
+    let still = next(&mut own, &model.decoder, &model.stop);
+    match end {
+        Some(_) => false,
+        None => match still {
+            Some(_) => false,
+            None => true,
+        },
+    }
+}
+
+fn terminal_tests_precede_emission_and_ignore_censored_boundaries(r: &mut Report) -> Result<
+    (),
+    Failure,
+>
+    uses io, alloc
+{
+    let model = learned_graph()?;
+    r.expect(
+        "at most three",
+        model.stop.same(Stop { channel: 0, at_least: false, rhs: constant(3) }),
+    );
+    r.expect("one byte per step", is_stride(model.stop.stride(&model.decoder), 1));
+    let caps: [usize; 4] = [0, 1, 7, MOST];
+    let mut whole = true;
+    let mut lazy = true;
+    for x in 0..256usize {
+        let input = dot(x as% u8)?;
+        for k in 0..4usize {
+            let rows = countdown(x as% u8, caps[k])?;
+            let expected = concat(&rows)?;
+            let flat = model.predict_flat(&input, Some(caps[k]))?;
+            whole = whole && given(&flat, &expected);
+            match model.stream(&input, Some(caps[k]))? {
+                Some(rows) => {
+                    lazy = lazy && steps(rows, &model, &expected);
+                }
+                None => {
+                    lazy = false;
+                }
+            }
+        }
+    }
+    r.expect("the bytes for every input", whole);
+    r.expect("the rows for every input", lazy);
+    let repeated = graph("200", "0 0; 0 0", "", 0)?;
+    let rows = model.predict(&repeated, None)?;
+    let wanted = countdown(255, 4096)?;
+    r.expect("a clipped sum", given_rows(&rows, &wanted));
+    Ok(())
+}
+
+fn channel_crossing_is_exact_for_every_byte_pair(r: &mut Report) -> Result<(), Failure>
+    uses io, alloc
+{
+    let model = learned_tree()?;
+    r.expect("a crossing", model.stop.same(Stop { channel: 0, at_least: false, rhs: channel(1) }));
+    r.expect("two bytes per step", is_stride(model.stop.stride(&model.decoder), 2));
+    let mut good = true;
+    for a in 0..256usize {
+        for b in 0..256usize {
+            let input = leaf(a as% i64, b as% i64)?;
+            let rows = transfer(a as% u8, b as% u8, MOST)?;
+            let wanted = concat(&rows)?;
+            let flat = model.predict_flat(&input, None)?;
+            good = good && given(&flat, &wanted) && apart(&rows);
+        }
+    }
+    r.expect("every pair of bytes", good);
+    Ok(())
+}
+
+/// Whether the first byte is above the second one in every row.
+fn apart(rows: &[Vec<u8>]) -> bool {
+    for i in 0..rows.len() {
+        if rows[i].len() != 2 {
+            return false;
+        }
+        if rows[i][0] <= rows[i][1] {
+            return false;
+        }
+    }
+    true
+}
+
+/// The bytes from `x` up to `end`, one per row.
+fn climb(x: u8, end: u8) -> Result<Vec<Vec<u8>>, Failure>
+    uses alloc
+{
+    let mut out: Vec<Vec<u8>> = vec_new();
+    if x < end {
+        for v in x..end {
+            let mut one: Vec<u8> = vec_new();
+            put(&mut one, v)?;
+            put(&mut out, one)?;
+        }
+    }
+    Ok(out)
+}
+
+/// The first channel starts at x and increments until reaching the second encoder feature. This
+/// threshold varies between inputs.
+fn reverse_comparison_and_context_dependent_termination(r: &mut Report) -> Result<(), Failure>
+    uses io, alloc
+{
+    let left: [u8; 7] = [0, 8, 1, 0, 50, 10, 255];
+    let right: [u8; 7] = [5, 3, 3, 11, 59, 11, 255];
+    let mut nodes: Vec<Node> = vec_new();
+    let mut labels: Vec<Vec<Vec<u8>>> = vec_new();
+    for i in 0..7usize {
+        append(&mut nodes, left[i] as i64, right[i] as i64)?;
+        let ys = climb(left[i], right[i])?;
+        put(&mut labels, ys)?;
+    }
+    let none: Option<Vec<usize>> = None;
+    let roots: [usize; 7] = SEVEN;
+    let model = first_tree(fit_tree(&nodes, &roots, &labels, 2, 1, &none)?)?;
+    r.expect(
+        "at least the context",
+        model.stop.same(Stop { channel: 0, at_least: true, rhs: encoded(1) }),
+    );
+    r.expect("one byte per step", is_stride(model.stop.stride(&model.decoder), 1));
+    let near = leaf(250, 255)?;
+    let rows = climb(250, 255)?;
+    let wanted = concat(&rows)?;
+    let flat = model.predict_flat(&near, None)?;
+    r.expect("five rows", given(&flat, &wanted));
+    let past = leaf(20, 18)?;
+    let none = model.predict_flat(&past, None)?;
+    r.expect("no rows", is_empty(&none));
+    Ok(())
+}
+
+/// Every nonempty sequence starts at four. A constant initial value would wrongly emit at least one
+/// row on the empty examples.
+fn missing_initial_states_are_inferred_from_the_observed_stops(r: &mut Report) -> Result<
+    (),
+    Failure,
+>
+    uses io, alloc
+{
+    let xs: [u8; 4] = [0, 2, 3, 4];
+    let mut inputs: Vec<Graph> = vec_new();
+    let mut labels: Vec<Vec<Vec<u8>>> = vec_new();
+    for i in 0..4usize {
+        let one = dot(xs[i])?;
+        put(&mut inputs, one)?;
+        let ys = column(i / 3, 4)?;
+        put(&mut labels, ys)?;
+    }
+    let none: Option<Vec<usize>> = None;
+    let model = first_graph(fit_graph(&inputs, &labels, 1, 0, 1, 1, 1, &none)?)?;
+    let first = learn_sequence_case_check::has_head(&model.decoder.initial, 0, "1", 0)?;
+    r.expect("the first row is the input", first);
+    r.expect("three", model.stop.rhs.kind == 0 && model.stop.rhs.value == 3);
+    for i in 0..inputs.len() {
+        if i < inputs.len() && i < labels.len() {
+            let rows = model.predict(&inputs[i], None)?;
+            r.expect("a training input", given_rows(&rows, &labels[i]));
+        }
+    }
+    Ok(())
+}
+
+fn none_found(y: Result<Vec<GraphModel>, Failure>) -> bool {
+    match y {
+        Ok(models) => models.len() == 0,
+        Err(_) => false,
+    }
+}
+
+fn two(a: usize, b: usize) -> Result<Option<Vec<usize>>, Failure>
+    uses alloc
+{
+    let list: [usize; 2] = [a, b];
+    some(&list)
+}
+
+fn censored_only_and_inconsistent_observations_do_not_produce_rules(r: &mut Report) -> Result<
+    (),
+    Failure,
+>
+    uses io, alloc
+{
+    let mut data: Vec<Graph> = vec_new();
+    let mut labels: Vec<Vec<Vec<u8>>> = vec_new();
+    for i in 0..2usize {
+        let one = dot(3)?;
+        put(&mut data, one)?;
+        let ys = column(i, 3)?;
+        put(&mut labels, ys)?;
+    }
+    let none: Option<Vec<usize>> = None;
+    let limits = two(0, 1)?;
+    r.expect("only limits", none_found(fit_graph(&data, &labels, 1, 0, 1, 1, 1, &limits)));
+    r.expect("two lengths", none_found(fit_graph(&data, &labels, 1, 0, 1, 1, 1, &none)));
+    let short = two(1, 0)?;
+    r.expect("past the limit", refused(fit_graph(&data, &labels, 1, 0, 1, 1, 1, &short)));
+    let single: [usize; 1] = [1];
+    let few = some(&single)?;
+    r.expect("one limit", refused(fit_graph(&data, &labels, 1, 0, 1, 1, 1, &few)));
+    let mut one: Vec<Graph> = vec_new();
+    let input = dot(1)?;
+    put(&mut one, input)?;
+    let mut long: Vec<Vec<Vec<u8>>> = vec_new();
+    let ys = column(DEFAULT_LIMIT + 1, 1)?;
+    put(&mut long, ys)?;
+    r.expect("past the default", refused(fit_graph(&one, &long, 1, 0, 1, 1, 1, &none)));
+    let empty = made(2, 0u8)?;
+    let mut nothing: Vec<Vec<Vec<u8>>> = vec_new();
+    for i in 0..empty.len() {
+        put(&mut nothing, vec_new())?;
+    }
+    let model = first_graph(fit_graph(&data, &nothing, 1, 0, 1, 1, 2, &none)?)?;
+    let other = dot(55)?;
+    let flat = model.predict_flat(&other, None)?;
+    r.expect("empty sequences", is_empty(&flat));
+    Ok(())
+}
+
+/// Whether a prediction is `n` times a byte.
+fn all(y: &Option<Vec<u8>>, x: u8, n: usize) -> bool {
+    match y {
+        Some(v) => {
+            for i in 0..v.len() {
+                if v[i] != x {
+                    return false;
+                }
+            }
+            v.len() == n
+        }
+        None => false,
+    }
+}
+
+/// The training inputs either stop immediately or reach their caps. A new input can repeat the same
+/// accepted row forever without a cap.
+fn unseen_cycles_are_capped_and_impossible_allocations_return_none(r: &mut Report) -> Result<
+    (),
+    Failure,
+>
+    uses io, alloc
+{
+    let xs: [u8; 4] = [0, 1, 2, 5];
+    let counts: [usize; 4] = [0, 2, 3, 5];
+    let mut inputs: Vec<Graph> = vec_new();
+    let mut labels: Vec<Vec<Vec<u8>>> = vec_new();
+    for i in 0..4usize {
+        let one = dot(xs[i])?;
+        put(&mut inputs, one)?;
+        let ys = column(counts[i], xs[i])?;
+        put(&mut labels, ys)?;
+    }
+    let caps: [usize; 4] = [1, 2, 3, 5];
+    let limits = some(&caps)?;
+    let model = first_graph(fit_graph(&inputs, &labels, 1, 0, 1, 1, 1, &limits)?)?;
+    r.expect("no stride", no_stride(model.stop.stride(&model.decoder)));
+    let far = dot(250)?;
+    let y1 = model.predict_flat(&far, None)?;
+    r.expect("the default limit", all(&y1, 250, DEFAULT_LIMIT));
+    let three = dot(3)?;
+    let y2 = model.predict_flat(&three, Some(65537))?;
+    r.expect("a larger limit", all(&y2, 3, 65537));
+    let zero = dot(0)?;
+    let y3 = model.predict_flat(&zero, Some(MOST))?;
+    r.expect("an immediate stop", is_empty(&y3));
+    let five = dot(5)?;
+    let y4 = model.predict_flat(&five, Some(MOST))?;
+    r.expect("too many bytes", no_bytes(&y4));
+    let eleven = dot(11)?;
+    let mut seen: usize = 0;
+    match model.stream(&eleven, Some(MOST))? {
+        Some(x) => {
+            let mut rows: GuardedRows = x;
+            for i in 0..3usize {
+                let one = next(&mut rows, &model.decoder, &model.stop);
+                match one {
+                    Some(_) => {
+                        seen = seen +% 1;
+                    }
+                    None => {}
+                }
+            }
+        }
+        None => {}
+    }
+    r.expect("three of many rows", seen == 3);
+    Ok(())
+}
+
+fn reweigh(weights: &mut [i32], a: i32, b: i32, c: i32) {
+    if weights.len() == 3 {
+        weights[0] = a;
+        weights[1] = b;
+        weights[2] = c;
+    }
+}
+
+fn position_and_state_must_both_repeat_to_skip_rows(r: &mut Report) -> Result<(), Failure>
+    uses io, alloc
+{
+    let mut model = learned_graph()?;
+    if model.decoder.transition.len() > 0 {
+        reweigh(&mut model.decoder.transition[0].weights, 0, 0, 1);
+        model.decoder.transition[0].bias = 0;
+    }
+    model.stop = Stop { channel: 0, at_least: true, rhs: constant(254) };
+    r.expect("no stride", no_stride(model.stop.stride(&model.decoder)));
+    let three = dot(3)?;
+    match model.predict_flat(&three, Some(MOST))? {
+        Some(ys) => {
+            let start: [u8; 5] = [3, 1, 2, 3, 4];
+            r.expect("254 rows", ys.len() == 254);
+            if ys.len() >= 5 {
+                r.expect("the first rows", same_bytes(&ys[0..5], &start));
+            }
+        }
+        None => r.expect("254 rows", false),
+    }
+    // Starting with the same byte does not imply continuation at zero.
+    let last = dot(255)?;
+    let none = model.predict_flat(&last, None)?;
+    r.expect("an immediate stop", is_empty(&none));
+    Ok(())
+}
+
+fn child(nodes: &mut [Node], at: usize, below: usize) {
+    if at < nodes.len() {
+        if nodes[at].children.len() > 0 {
+            nodes[at].children[0] = Some(below);
+        }
+    }
+}
+
+fn malformed_rules_and_forests_fail_closed(r: &mut Report) -> Result<(), Failure>
+    uses io, alloc
+{
+    let mut model = learned_tree()?;
+    let mut nodes: Vec<Node> = vec_new();
+    append(&mut nodes, 7, 1)?;
+    append(&mut nodes, 9, 2)?;
+    append(&mut nodes, 3, 5)?;
+    child(&mut nodes, 2, 1);
+    let roots: [usize; 2] = [0, 2];
+    let limits = two(1, 10)?;
+    let first = pair(7, 1)?;
+    let rows = transfer(12, 7, 10)?;
+    let second = concat(&rows)?;
+    match model.predict_forest_flat(&nodes, &roots, &limits)? {
+        Some(all) => {
+            r.expect(
+                "two trees",
+                all.len() == 2 && same_bytes(&all[0], &first) && same_bytes(&all[1], &second),
+            );
+        }
+        None => r.expect("two trees", false),
+    }
+    let single: [usize; 1] = [1];
+    let few = some(&single)?;
+    let y1 = model.predict_forest_flat(&nodes, &roots, &few)?;
+    r.expect("one limit", no_rows(&y1));
+    let split: [usize; 3] = [0, 1, 2];
+    let none: Option<Vec<usize>> = None;
+    let y2 = model.predict_forest_flat(&nodes, &split, &none)?;
+    r.expect("a root inside a tree", no_rows(&y2));
+    let one = leaf(7, 1)?;
+    let bad: [Operand; 3] = [channel(0), channel(2), encoded(2)];
+    for k in 0..3usize {
+        model.stop.rhs = bad[k];
+        r.expect("an invalid operand", !model.valid());
+        let y3 = model.predict(&one, None)?;
+        r.expect("no prediction", no_rows(&y3));
+        r.expect("no stride", no_stride(model.stop.stride(&model.decoder)));
+    }
+    model.stop.channel = MOST;
+    let y4 = model.predict_flat(&nodes, None)?;
+    r.expect("no such channel", no_bytes(&y4));
+    Ok(())
+}
+
+/// Rust runs this in a thread with a stack of 64 KiB. This checks the computation only.
+fn deep_postorder_input_uses_bounded_call_stack(r: &mut Report) -> Result<(), Failure>
+    uses io, alloc
+{
+    let model = learned_tree()?;
+    let mut chain: Vec<Node> = vec_new();
+    for i in 0..262144usize {
+        append(&mut chain, 1, 0)?;
+        if i > 0 {
+            child(&mut chain, i, i - 1);
+        }
+    }
+    let rows = transfer(255, 0, 4096)?;
+    let wanted = concat(&rows)?;
+    let flat = model.predict_flat(&chain, None)?;
+    r.expect("a deep tree", given(&flat, &wanted));
+    Ok(())
+}

@@ -1,0 +1,141 @@
+use ml_geometry::{level, swing};
+use ml_label::{Glyph, Span};
+use ml_plot_scale::place;
+use ml_plot_ticks::fall;
+use ml_real::{max, min};
+use ml_vec::{copied, push};
+
+pub fn straight_spot(x: f64, y: f64, anchor: Anchor, baseline: Baseline) -> Spot {
+    Spot { at: Point { x: x, y: y }, anchor: anchor, baseline: baseline, turn: level() }
+}
+
+pub fn quad(label: &Label, spot: Spot) -> Quad {
+    let x = match spot.anchor {
+        Anchor::Left => 0.0,
+        Anchor::Center => 0.0 - label.width / 2.0,
+        Anchor::Right => 0.0 - label.width,
+    };
+    // The height of the baseline above the point that the spot names.
+    let y = match spot.baseline {
+        Baseline::Base => 0.0,
+        Baseline::Middle => 0.0 - label.cap / 2.0,
+        Baseline::Top => 0.0 - label.ascent,
+        Baseline::Bottom => label.descent,
+    };
+    let d = swing(spot.turn, x, y - label.descent);
+    Quad {
+        corner: Point { x: spot.at.x + d.x, y: spot.at.y + d.y },
+        width: label.width,
+        height: label.ascent + label.descent,
+        turn: spot.turn,
+    }
+}
+
+fn corner(q: Quad, right: bool, top: bool) -> Point {
+    let d = swing(q.turn, if right { q.width } else { 0.0 }, if top { q.height } else { 0.0 });
+    Point { x: q.corner.x + d.x, y: q.corner.y + d.y }
+}
+
+pub fn around(q: Quad) -> Rect {
+    let a = corner(q, false, false);
+    let b = corner(q, true, false);
+    let c = corner(q, true, true);
+    let d = corner(q, false, true);
+    Rect {
+        left: min(min(a.x, b.x), min(c.x, d.x)),
+        bottom: min(min(a.y, b.y), min(c.y, d.y)),
+        right: max(max(a.x, b.x), max(c.x, d.x)),
+        top: max(max(a.y, b.y), max(c.y, d.y)),
+    }
+}
+
+/// Whether a side of `a` parts the boxes.
+fn parted(a: Quad, b: Quad) -> bool {
+    let mut low_x: f64 = 1e300;
+    let mut high_x: f64 = -1e300;
+    let mut low_y: f64 = 1e300;
+    let mut high_y: f64 = -1e300;
+    for i in 0..4usize {
+        let p = corner(b, i == 1 || i == 2, i >= 2);
+        // The corner in the directions of `a`.
+        let dx = p.x - a.corner.x;
+        let dy = p.y - a.corner.y;
+        let x = dx * a.turn.cos + dy * a.turn.sin;
+        let y = dy * a.turn.cos - dx * a.turn.sin;
+        low_x = min(low_x, x);
+        high_x = max(high_x, x);
+        low_y = min(low_y, y);
+        high_y = max(high_y, y);
+    }
+    high_x <= 0.0 || low_x >= a.width || high_y <= 0.0 || low_y >= a.height
+}
+
+pub fn overlap(a: Quad, b: Quad) -> bool {
+    !parted(a, b) && !parted(b, a)
+}
+
+pub fn write(texts: &mut Vec<Written>, role: Role, label: Label, spot: Spot) -> Result<(), Error> {
+    push(&mut texts, Written { role: role, label: label, spot: spot })
+}
+
+pub fn thick(lines: &[Label], size: f64) -> f64 {
+    let n = lines.len();
+    if n == 0 {
+        return 0.0;
+    }
+    lines[0].ascent + lines[n - 1].descent + fall(&lines, 0, n - 1, size)
+}
+
+pub fn widest(lines: &[Label]) -> f64 {
+    let mut w: f64 = 0.0;
+    for i in 0..lines.len() {
+        w = max(w, lines[i].width);
+    }
+    w
+}
+
+fn glyphs_of(all: &[Glyph]) -> Result<Vec<Glyph>, Error>
+    uses alloc
+{
+    let mut out: Vec<Glyph> = vec_new();
+    for i in 0..all.len() {
+        push(&mut out, all[i])?;
+    }
+    Ok(out)
+}
+
+fn spans_of(all: &[Span]) -> Result<Vec<Span>, Error>
+    uses alloc
+{
+    let mut out: Vec<Span> = vec_new();
+    for i in 0..all.len() {
+        push(&mut out, all[i])?;
+    }
+    Ok(out)
+}
+
+pub fn duplicate(l: &Label) -> Result<Label, Error> {
+    Ok(
+        Label {
+            text: copied(&l.text)?,
+            glyphs: glyphs_of(&l.glyphs)?,
+            spans: spans_of(&l.spans)?,
+            width: l.width,
+            ascent: l.ascent,
+            descent: l.descent,
+            cap: l.cap,
+            missing: l.missing,
+        },
+    )
+}
+
+pub fn spot_of(c: &Cell, x: f64, y: f64) -> Point {
+    let a = place(&c.x.map, x);
+    let b = place(&c.y.map, y);
+    let wide = c.plot.right - c.plot.left;
+    let high = c.plot.top - c.plot.bottom;
+    if c.x.upright {
+        return Point { x: c.plot.left + b * wide, y: c.plot.bottom + a * high };
+    }
+    Point { x: c.plot.left + a * wide, y: c.plot.bottom + b * high }
+}

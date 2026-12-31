@@ -1,0 +1,240 @@
+use cmd_value::{put_bool, put_int, put_key, put_list, put_map, put_null, put_text, put_uint};
+use learn_sequence_condition::Condition;
+use learn_sequence_program::Key;
+use learn_sequence_test::Test;
+
+pub fn put_head(b: &mut Buffer, h: &Head) {
+    put_map(&mut b, 2);
+    put_key(&mut b, "bias");
+    put_int(&mut b, h.bias as i64);
+    put_key(&mut b, "weights");
+    let n = h.weights.len();
+    put_list(&mut b, n);
+    for i in 0..n
+        invariant n == h.weights.len() && b.data.len() >= old(b).data.len()
+    {
+        put_int(&mut b, h.weights[i] as i64);
+    }
+}
+
+fn put_operand(b: &mut Buffer, x: Operand)
+    uses alloc
+    ensures b.data.len() >= old(b).data.len()
+{
+    put_map(&mut b, 1);
+    if x.kind == 0 {
+        put_key(&mut b, "constant");
+    } else if x.kind == 1 {
+        put_key(&mut b, "channel");
+    } else if x.kind == 2 {
+        put_key(&mut b, "context");
+    } else {
+        put_key(&mut b, "index");
+        put_text(&mut b, "low-byte");
+        return;
+    }
+    put_uint(&mut b, x.value as u64);
+}
+
+pub fn put_rule(b: &mut Buffer, rule: Stop) {
+    put_key(&mut b, "op");
+    if rule.at_least {
+        put_text(&mut b, ">=");
+    } else {
+        put_text(&mut b, "<=");
+    }
+    put_key(&mut b, "rhs");
+    put_operand(&mut b, rule.rhs);
+}
+
+fn put_test(b: &mut Buffer, t: Test)
+    uses alloc
+    ensures b.data.len() >= old(b).data.len()
+{
+    put_map(&mut b, 3);
+    if t.kind == 2 {
+        put_key(&mut b, "bit");
+        put_uint(&mut b, t.bit as u64);
+    }
+    put_key(&mut b, "left");
+    put_operand(&mut b, t.a);
+    put_key(&mut b, "op");
+    if t.kind == 0 {
+        put_text(&mut b, "<=");
+    } else if t.kind == 1 {
+        put_text(&mut b, "==");
+    } else {
+        put_text(&mut b, "bit");
+        return;
+    }
+    put_key(&mut b, "right");
+    put_operand(&mut b, t.b);
+}
+
+/// Append the subtree at `at`. `fuel` bounds the branches on a path.
+fn put_part(b: &mut Buffer, p: &Predicate, at: usize, fuel: usize)
+    uses alloc
+    ensures b.data.len() >= old(b).data.len()
+    decreases fuel
+{
+    if at >= p.parts.len() || fuel == 0 {
+        b.full = true;
+        return;
+    }
+    let part = p.parts[at];
+    if part.kind < 2 {
+        put_bool(&mut b, part.kind == 1);
+        return;
+    }
+    put_map(&mut b, 3);
+    put_key(&mut b, "no");
+    put_part(&mut b, &p, part.no, fuel - 1);
+    put_key(&mut b, "test");
+    put_test(&mut b, part.test);
+    put_key(&mut b, "yes");
+    put_part(&mut b, &p, at +% 1, fuel - 1);
+}
+
+pub fn put_predicate(b: &mut Buffer, p: &Predicate) {
+    put_part(&mut b, &p, 0, 512);
+}
+
+/// Append the weights from `from` on.
+fn put_weights(b: &mut Buffer, weights: [u8; 12], from: usize, count: usize)
+    uses alloc
+    ensures b.data.len() >= old(b).data.len()
+{
+    put_list(&mut b, count);
+    for i in 0..count
+        invariant b.data.len() >= old(b).data.len()
+    {
+        let k = from +% i;
+        put_uint(&mut b, if k < 12 { weights[k] as u64 } else { 0 });
+    }
+}
+
+fn put_condition(b: &mut Buffer, t: Condition, width: usize, channels: usize)
+    uses alloc
+    ensures b.data.len() >= old(b).data.len()
+{
+    if t.kind == 0 {
+        put_test(&mut b, t.byte);
+        return;
+    }
+    if t.kind == 1 {
+        put_map(&mut b, 4);
+        put_key(&mut b, "feature");
+        put_operand(&mut b, t.feature);
+        put_key(&mut b, "modulus");
+        put_uint(&mut b, t.modulus as u64);
+        put_key(&mut b, "op");
+        put_text(&mut b, "modulo");
+        put_key(&mut b, "remainder");
+        put_uint(&mut b, t.remainder as u64);
+        return;
+    }
+    if t.kind == 2 {
+        put_map(&mut b, 4);
+        put_key(&mut b, "context");
+        put_weights(&mut b, t.weights, 0, width);
+        put_key(&mut b, "offset");
+        put_uint(&mut b, t.offset as u64);
+        put_key(&mut b, "op");
+        put_text(&mut b, "deadline");
+        put_key(&mut b, "row");
+        put_weights(&mut b, t.weights, 4, channels);
+        return;
+    }
+    if t.kind == 3 {
+        put_map(&mut b, 3);
+        put_key(&mut b, "base");
+        if t.feature.kind < 4 {
+            put_operand(&mut b, t.feature);
+        } else {
+            put_null(&mut b);
+        }
+        put_key(&mut b, "offset");
+        put_uint(&mut b, t.offset as u64);
+        put_key(&mut b, "op");
+        put_text(&mut b, ">=");
+        return;
+    }
+    put_map(&mut b, 2);
+    if t.kind == 4 {
+        put_key(&mut b, "index");
+        put_uint(&mut b, t.offset as u64);
+        put_key(&mut b, "op");
+        put_text(&mut b, "at");
+        return;
+    }
+    put_key(&mut b, "bit");
+    put_uint(&mut b, t.offset as u64);
+    put_key(&mut b, "op");
+    put_text(&mut b, "index-bit");
+}
+
+fn put_step(b: &mut Buffer, f: &Function, at: usize, width: usize, channels: usize, fuel: usize)
+    uses alloc
+    ensures b.data.len() >= old(b).data.len()
+    decreases fuel
+{
+    if at >= f.steps.len() || fuel == 0 {
+        b.full = true;
+        return;
+    }
+    let step = f.steps[at];
+    if step.kind < 2 {
+        put_bool(&mut b, step.kind == 1);
+        return;
+    }
+    put_map(&mut b, 3);
+    put_key(&mut b, "no");
+    put_step(&mut b, &f, step.no, width, channels, fuel - 1);
+    put_key(&mut b, "test");
+    put_condition(&mut b, step.test, width, channels);
+    put_key(&mut b, "yes");
+    put_step(&mut b, &f, at +% 1, width, channels, fuel - 1);
+}
+
+fn put_state(b: &mut Buffer, k: Key)
+    uses alloc
+    ensures b.data.len() >= old(b).data.len()
+{
+    put_map(&mut b, 3);
+    put_key(&mut b, "context");
+    let width: usize = if k.context_width < 4 { k.context_width } else { 4 };
+    put_list(&mut b, width);
+    for i in 0..width
+        invariant width <= 4 && b.data.len() >= old(b).data.len()
+    {
+        put_uint(&mut b, k.context[i] as u64);
+    }
+    put_key(&mut b, "index");
+    put_uint(&mut b, k.index as u64);
+    put_key(&mut b, "row");
+    let width: usize = if k.row.width < 8 { k.row.width } else { 8 };
+    put_list(&mut b, width);
+    for i in 0..width
+        invariant width <= 8 && b.data.len() >= old(b).data.len()
+    {
+        put_uint(&mut b, k.row.bytes[i] as u64);
+    }
+}
+
+pub fn put_function(b: &mut Buffer, f: &Function, width: usize, channels: usize) {
+    if f.steps.len() > 0 {
+        put_step(&mut b, &f, 0, width, channels, 64);
+        return;
+    }
+    put_map(&mut b, 2);
+    put_key(&mut b, "default");
+    put_bool(&mut b, false);
+    put_key(&mut b, "stops");
+    let n = f.keys.len();
+    put_list(&mut b, n);
+    for i in 0..n
+        invariant n == f.keys.len() && b.data.len() >= old(b).data.len()
+    {
+        put_state(&mut b, f.keys[i]);
+    }
+}

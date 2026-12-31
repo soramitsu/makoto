@@ -1,0 +1,216 @@
+use learn_failure::Failure;
+use learn_minimize_big_shared::Stop;
+use learn_minimize_big_types::{Bound, Constant, Minimum, Objective};
+use ml_error::Error;
+
+// Exact-integer search for objectives with arbitrary-precision arguments or results.
+//
+// Coordinates and costs have their original signs and units. A missing endpoint means the line
+// extends indefinitely. Models can suggest distant points but only observations enter the result
+// or satisfy the target.
+
+/// What to minimize over and when to stop. `Search::new` leaves every field besides `bounds` and
+/// `budget` empty.
+pub struct Search {
+    /// Inclusive intervals, each possibly unbounded.
+    pub bounds: Vec<Bound>,
+    /// The number of new measurements. Prior ones are free.
+    pub budget: usize,
+    pub target: Option<BigInt>,
+    /// The output type's true minimum, or `None` for a signed BigInt.
+    pub floor: Option<BigInt>,
+    /// Distinct measurements from an earlier search inside these bounds, in their original order.
+    /// A search with the same bounds and guide repeats its earlier decisions from them and then
+    /// continues.
+    pub prior: Vec<(Vec<BigInt>, BigInt)>,
+    /// Whether the objective has a guide, a cheap approximation on the same inputs. It suggests a
+    /// starting point and can replace every other exploratory leap. After two predicted
+    /// improvements in a row that fail, or a start no better than the first input, it is not
+    /// consulted again.
+    pub guide: bool,
+}
+
+/// Minimize over a product of inclusive intervals, each possibly unbounded. `floor` is the output
+/// type's true minimum, or `None` for a signed BigInt. No finite search on an unbounded domain can
+/// exhaust the domain.
+pub fn minimize<O: Objective>(
+    bounds: &[Bound],
+    budget: usize,
+    target: Option<BigInt>,
+    floor: Option<BigInt>,
+    o: &mut O,
+) -> Result<Minimum, Failure>
+    uses io, alloc
+    ensures budget == 0 ==> is_err(result);
+
+// The text is "minimum exceeds maximum".
+example minimize(
+    [(Some(4), Some(3))],
+    1,
+    None,
+    None,
+    Constant { value: 5 } => Constant { value: 5 },
+) == Err(
+    Failure {
+        kind: Error::Domain,
+        text: [
+            109,
+            105,
+            110,
+            105,
+            109,
+            117,
+            109,
+            32,
+            101,
+            120,
+            99,
+            101,
+            101,
+            100,
+            115,
+            32,
+            109,
+            97,
+            120,
+            105,
+            109,
+            117,
+            109,
+        ],
+    },
+);
+example minimize(
+    [(Some(4), Some(3))],
+    0,
+    None,
+    None,
+    Constant { value: 5 } => Constant { value: 5 },
+) != Ok(
+    Minimum {
+        best: 0,
+        observations: [],
+        stop: Stop::Budget,
+        reused: 0,
+        descent: None,
+        guidance: None,
+    },
+);
+
+impl Search {
+    /// A search without a target, a floor, earlier measurements or a guide.
+    pub fn new(bounds: Vec<Bound>, budget: usize) -> Search
+        ensures result.budget == budget && !result.guide;
+}
+
+/// Search with a deterministic objective. No input is measured twice and a larger budget extends
+/// the same sequence of queries. Rust has this as the method `Search::run`. Methods cannot be
+/// generic here.
+pub fn run<O: Objective>(s: Search, o: &mut O) -> Result<Minimum, Failure>
+    uses io, alloc
+    ensures s.budget == 0 ==> is_err(result);
+
+example Search::new([(Some(4), Some(3))], 1) == Search {
+    bounds: [(Some(4), Some(3))],
+    budget: 1,
+    target: None,
+    floor: None,
+    prior: [],
+    guide: false,
+};
+example Search::new([(Some(4), Some(3))], 1) != Search {
+    bounds: [(Some(4), Some(3))],
+    budget: 0,
+    target: None,
+    floor: None,
+    prior: [],
+    guide: false,
+};
+// The text is "minimization needs a positive budget and at least one coordinate".
+example run(
+    Search { bounds: [], budget: 1, target: None, floor: None, prior: [], guide: false },
+    Constant { value: 5 } => Constant { value: 5 },
+) == Err(
+    Failure {
+        kind: Error::Domain,
+        text: [
+            109,
+            105,
+            110,
+            105,
+            109,
+            105,
+            122,
+            97,
+            116,
+            105,
+            111,
+            110,
+            32,
+            110,
+            101,
+            101,
+            100,
+            115,
+            32,
+            97,
+            32,
+            112,
+            111,
+            115,
+            105,
+            116,
+            105,
+            118,
+            101,
+            32,
+            98,
+            117,
+            100,
+            103,
+            101,
+            116,
+            32,
+            97,
+            110,
+            100,
+            32,
+            97,
+            116,
+            32,
+            108,
+            101,
+            97,
+            115,
+            116,
+            32,
+            111,
+            110,
+            101,
+            32,
+            99,
+            111,
+            111,
+            114,
+            100,
+            105,
+            110,
+            97,
+            116,
+            101,
+        ],
+    },
+);
+example run(
+    Search { bounds: [], budget: 0, target: None, floor: None, prior: [], guide: false },
+    Constant { value: 5 } => Constant { value: 5 },
+) != Ok(
+    Minimum {
+        best: 0,
+        observations: [],
+        stop: Stop::Budget,
+        reused: 0,
+        descent: None,
+        guidance: None,
+    },
+);

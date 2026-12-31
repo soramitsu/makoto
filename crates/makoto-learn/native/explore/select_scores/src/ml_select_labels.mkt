@@ -1,0 +1,130 @@
+use ml_matrix::is_valid;
+use ml_vec::{filled, row_fits};
+
+/// The position of the largest element, or `None` when one is a NaN or there are none.
+fn largest(x: &[f64]) -> Option<usize>
+    ensures match result {
+        Some(k) => k < x.len(),
+        None => true,
+    }
+{
+    if x.len() == 0 {
+        return None;
+    }
+    let mut best: usize = 0;
+    for j in 0..x.len()
+        invariant best < x.len()
+    {
+        if x[j] != x[j] {
+            return None;
+        }
+        if x[j] > x[best] {
+            best = j;
+        }
+    }
+    Some(best)
+}
+
+/// Write the position of the largest element of each row. False when a row has none.
+fn fill_largest(p: &[f64], cols: usize, out: &mut [usize]) -> bool
+    requires p.len() == out.len() * cols
+    ensures out.len() == old(out).len()
+{
+    for i in 0..out.len()
+        invariant out.len() == old(out).len()
+        invariant p.len() == out.len() * cols
+    {
+        proof {
+            row_fits(i as int, out.len(), cols as int);
+        }
+        let found = largest(&p[i * cols..i * cols + cols]);
+        match found {
+            Some(k) => {
+                out[i] = k;
+            }
+            None => {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+fn all_below(v: &[usize], n: usize) -> bool
+    ensures result ==> within(v@, n as int)
+{
+    for i in 0..v.len()
+        invariant forall |k in 0..i| v[k] < n
+    {
+        if v[i] >= n {
+            return false;
+        }
+    }
+    true
+}
+
+pub fn most_likely(p: &Matrix) -> Result<Vec<usize>, Error> {
+    if !is_valid(&p) {
+        return Err(Error::Shape);
+    }
+    let mut out = filled(p.rows, 0usize)?;
+    let found = fill_largest(&p.data, p.cols, &mut out);
+    if !found || out.len() != p.rows || !all_below(&out, p.cols) {
+        return Err(Error::Domain);
+    }
+    Ok(out)
+}
+
+fn mark_scores(scores: &[f64], cutoff: f64, out: &mut [usize])
+    ensures out.len() == old(out).len()
+{
+    for i in 0..out.len()
+        invariant out.len() == old(out).len()
+    {
+        if i < scores.len() && scores[i] >= cutoff {
+            out[i] = 1;
+        }
+    }
+}
+
+pub fn at_least(scores: &[f64], cutoff: f64) -> Result<Vec<usize>, Error> {
+    let mut out = filled(scores.len(), 0usize)?;
+    mark_scores(&scores, cutoff, &mut out);
+    Ok(out)
+}
+
+fn mark_class(classes: &[usize], k: usize, out: &mut [bool])
+    ensures out.len() == old(out).len()
+{
+    for i in 0..out.len()
+        invariant out.len() == old(out).len()
+    {
+        if i < classes.len() {
+            out[i] = classes[i] == k;
+        }
+    }
+}
+
+pub fn is_class(classes: &[usize], k: usize) -> Result<Vec<bool>, Error> {
+    let mut out = filled(classes.len(), false)?;
+    mark_class(&classes, k, &mut out);
+    Ok(out)
+}
+
+fn mark_true(truth: &[bool], out: &mut [usize])
+    ensures out.len() == old(out).len()
+{
+    for i in 0..out.len()
+        invariant out.len() == old(out).len()
+    {
+        if i < truth.len() && truth[i] {
+            out[i] = 1;
+        }
+    }
+}
+
+pub fn as_classes(truth: &[bool]) -> Result<Vec<usize>, Error> {
+    let mut out = filled(truth.len(), 0usize)?;
+    mark_true(&truth, &mut out);
+    Ok(out)
+}

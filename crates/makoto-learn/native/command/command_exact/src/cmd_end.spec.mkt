@@ -1,0 +1,106 @@
+use cmd_host::Class;
+use cmd_value::Value;
+use learn_failure::Failure;
+use ml_buffer::Buffer;
+use ml_error::Error;
+
+/// Why a command ends early.
+pub enum End {
+    /// A reason for the user. One without a text is a fault of this program.
+    Refused(Failure),
+    /// The host has printed the reason.
+    Stopped(Class),
+    /// The conversation with the host failed.
+    Broken(Error),
+}
+
+/// The failure for a reason that was built in a buffer.
+pub fn reason(why: Buffer) -> Failure
+    ensures why.full ==> result.kind == Error::Memory;
+
+example reason(Buffer { data: [65], full: false }) == Failure { kind: Error::Domain, text: [65] };
+example reason(Buffer { data: [65], full: true }) != Failure { kind: Error::Domain, text: [65] };
+
+/// The end for a reason that was built in a buffer.
+pub fn refused(why: Buffer) -> End
+    ensures match result {
+        End::Refused(_) => true,
+        _ => false,
+    };
+
+example refused(Buffer { data: [65], full: false }) == End::Refused(
+    Failure { kind: Error::Domain, text: [65] },
+);
+example refused(Buffer { data: [65], full: false }) != End::Stopped(Class::Failure);
+
+/// The end for a fixed reason.
+pub fn said(text: &[u8]) -> End
+    uses alloc
+    ensures match result {
+        End::Refused(_) => true,
+        _ => false,
+    };
+
+example said("A") admits End::Refused(Failure { kind: Error::Domain, text: [65] });
+example said("A") != End::Stopped(Class::Failure);
+
+/// End the conversation as the reason demands.
+pub fn over(e: End) -> Result<(), Error>
+    uses io, alloc
+    ensures match e {
+        End::Broken(_) => is_err(result),
+        _ => true,
+    };
+
+example over(End::Broken(Error::Memory)) == Err(Error::Memory);
+example over(End::Broken(Error::Memory)) != Ok(());
+
+/// The answer to a request, unless the host stopped the command or refuses.
+pub fn granted(v: Value) -> Result<Value, End>
+    uses alloc
+    ensures v.nodes.len() == 0 ==> is_ok(result);
+
+example granted(Value { bytes: [], nodes: [] }) == Ok(Value { bytes: [], nodes: [] });
+example granted(Value { bytes: [], nodes: [] }) != Err(End::Stopped(Class::Failure));
+
+/// Send a request that only names the mode.
+pub fn simple(kind: u8, mode: &[u8]) -> Result<Value, End>
+    uses io, alloc
+    requires kind < 128
+    ensures match result {
+        Ok(_) => true,
+        Err(e) => match e {
+            End::Broken(_) => true,
+            _ => false,
+        },
+    };
+
+example simple(7, "exact") == Err(End::Broken(Error::Io(-5)));
+example simple(7, "exact") != Err(End::Stopped(Class::Failure));
+
+/// The end for an answer without something that it must have.
+pub fn missing() -> End
+    uses io, alloc
+    ensures match result {
+        End::Broken(_) => true,
+        _ => false,
+    };
+
+example missing() == End::Broken(Error::Io(-5));
+example missing() != End::Stopped(Class::Failure);
+
+/// The entry `key` of the map at node `k`, which an answer must have.
+pub fn need(v: &Value, k: usize, key: &[u8]) -> Result<usize, End>
+    uses io, alloc
+    ensures k >= v.nodes.len() ==> is_err(result);
+
+example need(Value { bytes: [], nodes: [] }, 0, "a") == Err(End::Broken(Error::Io(-5)));
+example need(Value { bytes: [], nodes: [] }, 0, "a") != Ok(0);
+
+/// The text of node `k`, which an answer must have.
+pub fn text_of(v: &Value, k: usize) -> Result<Vec<u8>, End>
+    uses io, alloc
+    ensures k >= v.nodes.len() ==> is_err(result);
+
+example text_of(Value { bytes: [], nodes: [] }, 0) == Err(End::Broken(Error::Io(-5)));
+example text_of(Value { bytes: [], nodes: [] }, 0) != Ok([]);

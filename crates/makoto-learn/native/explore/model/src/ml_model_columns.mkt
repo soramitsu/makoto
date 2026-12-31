@@ -1,0 +1,309 @@
+use ml_linalg::rank_tolerance;
+use ml_matrix::{is_valid, zeros};
+use ml_matrix_cells::{cell_fits, read_column};
+use ml_vec::{fill, filled, push, row_fits};
+use ml_vector::{add_scaled, dot, norm};
+
+/// The part that is left of column `j` when all columns before it are independent, relative to
+/// its norm: the diagonal element of `r`.
+fn own_part(r: &[f64], k: usize, p: usize, j: usize, column: &mut [f64]) -> f64
+    requires r.len() == k * p && j < p && column.len() == k
+{
+    if j >= k {
+        return 0.0;
+    }
+    read_column(&r, k, p, j, &mut column);
+    let size = norm(&column);
+    if size > 0.0 { f64_abs(column[j]) / size } else { 0.0 }
+}
+
+/// Subtract from `x` its projections on the first `count` rows of `basis`, and add their lengths
+/// to `places`.
+fn project_out(
+    basis: &[f64],
+    rows: usize,
+    k: usize,
+    count: usize,
+    x: &mut [f64],
+    places: &mut [f64],
+)
+    requires basis.len() == rows * k && count <= rows && x.len() == k && places.len() == rows
+    ensures places.len() == old(places).len()
+{
+    for i in 0..count {
+        proof {
+            row_fits(i as int, rows as int, k as int);
+        }
+        let s = dot(&basis[i * k..i * k + k], &x);
+        add_scaled(-s, &basis[i * k..i * k + k], &mut x);
+        places[i] = places[i] + s;
+    }
+}
+
+/// Store `x / size` as row `at` of `basis`.
+fn store_row(basis: &mut [f64], rows: usize, k: usize, at: usize, x: &[f64], size: f64)
+    requires basis.len() == rows * k && at < rows && x.len() == k
+{
+    for l in 0..k {
+        proof {
+            cell_fits(at as int, l as int, rows as int, k as int);
+        }
+        basis[at * k + l] = x[l] / size;
+    }
+}
+
+/// The limits of `choose_among`. `choose` has the rounding 0.
+#[derive(Copy)]
+struct Limits {
+    tolerance: f64,
+    rounding: f64,
+}
+
+// The kept columns, brought to the norm 1, are `B T` with orthonormal columns in `B` and a triangle
+// `T`. `inverse` holds `T^-1` in its first `count` rows and columns. The projection `B c` of
+// another column then has the terms `x_i a_i` with the norms `|T^-1 c|`.
+
+/// Write `T^-1 c` to `x`, and return the sum of its magnitudes times `ratios`: how much larger the
+/// size of each kept column is than its norm.
+fn terms(inverse: &[f64], k: usize, count: usize, c: &[f64], ratios: &[f64], x: &mut [f64]) -> f64
+    requires inverse.len() == k * k && count <= k && c.len() == k && x.len() == k
+    requires ratios.len() == k
+    ensures x.len() == old(x).len()
+{
+    let mut s = 0.0;
+    for i in 0..count {
+        proof {
+            row_fits(i as int, k as int, k as int);
+        }
+        let v = dot(&inverse[i * k + i..i * k + count], &c[i..count]);
+        x[i] = v;
+        s = s + f64_abs(v) * ratios[i];
+    }
+    s
+}
+
+/// The size of column `j`, at least its norm.
+fn size_of(sizes: &[f64], j: usize, norm: f64) -> f64 {
+    if j < sizes.len() && sizes[j] > norm { sizes[j] } else { norm }
+}
+
+/// `size / norm` for a kept column.
+fn note_ratio(ratios: &mut [f64], at: usize, size: f64, norm: f64)
+    ensures ratios.len() == old(ratios).len()
+{
+    if at < ratios.len() {
+        ratios[at] = if size == norm { 1.0 } else { size / norm };
+    }
+}
+
+/// Add column `at` to `inverse`, for a kept column of the norm `size` with the terms `x`, of which
+/// `rest` was left.
+fn extend(inverse: &mut [f64], k: usize, at: usize, x: &[f64], size: f64, rest: f64)
+    requires inverse.len() == k * k && at < k && x.len() == k
+    ensures inverse.len() == old(inverse).len()
+{
+    for i in 0..at {
+        proof {
+            cell_fits(i as int, at as int, k as int, k as int);
+        }
+        inverse[i * k + at] = -x[i] / rest;
+    }
+    proof {
+        cell_fits(at as int, at as int, k as int, k as int);
+    }
+    inverse[at * k + at] = size / rest;
+}
+
+/// Whether `rest`, what is left of a column of the size `size`, is more than rounding errors.
+/// `terms` is the sum of the sizes of the terms of its projection.
+fn is_clear(rest: f64, size: f64, terms: f64, limits: Limits) -> bool {
+    limits.rounding == 0.0 || rest > limits.rounding * (size + terms)
+}
+
+/// Try the columns in order. `marks[j]` becomes 1 for a kept column and 0 for an aliased one, and
+/// `parts[j]` what was left of the column relative to its norm. The projection is done twice, which
+/// leaves nothing of the basis in the rest beyond rounding.
+fn walk(
+    r: &[f64],
+    k: usize,
+    p: usize,
+    limits: Limits,
+    sizes: &[f64],
+    ratios: &mut [f64],
+    basis: &mut [f64],
+    inverse: &mut [f64],
+    column: &mut [f64],
+    places: &mut [f64],
+    x: &mut [f64],
+    marks: &mut [u8],
+    parts: &mut [f64],
+)
+    requires r.len() == k * p && basis.len() == k * k && inverse.len() == k * k
+    requires column.len() == k && places.len() == k && x.len() == k && ratios.len() == k
+    requires marks.len() == p && parts.len() == p
+{
+    let mut count: usize = 0;
+    for j in 0..p
+        invariant count <= k
+        invariant ratios.len() == k
+    {
+        read_column(&r, k, p, j, &mut column);
+        fill(&mut places, 0.0);
+        let size = norm(&column);
+        project_out(&basis, k, k, count, &mut column, &mut places);
+        project_out(&basis, k, k, count, &mut column, &mut places);
+        let rest = norm(&column);
+        let part = if size > 0.0 { rest / size } else { 0.0 };
+        parts[j] = part;
+        marks[j] = 0;
+        if part > limits.tolerance && count < k {
+            let sum = terms(&inverse, k, count, &places, &ratios, &mut x);
+            let whole = size_of(&sizes, j, size);
+            if is_clear(rest, whole, sum, limits) {
+                note_ratio(&mut ratios, count, whole, size);
+                store_row(&mut basis, k, k, count, &column, rest);
+                extend(&mut inverse, k, count, &x, size, rest);
+                marks[j] = 1;
+                count = count + 1;
+            }
+        }
+    }
+}
+
+/// Whether `r` already shows that every column is independent of those before it. Its columns are
+/// their own places. Fills `parts` on the way.
+fn all_stand_out(
+    r: &[f64],
+    k: usize,
+    p: usize,
+    limits: Limits,
+    sizes: &[f64],
+    ratios: &mut [f64],
+    inverse: &mut [f64],
+    column: &mut [f64],
+    x: &mut [f64],
+    parts: &mut [f64],
+) -> bool
+    requires r.len() == k * p && inverse.len() == k * k && column.len() == k && x.len() == k
+    requires parts.len() == p && ratios.len() == k
+{
+    for j in 0..p
+        invariant ratios.len() == k
+    {
+        let part = own_part(&r, k, p, j, &mut column);
+        parts[j] = part;
+        if !(part > limits.tolerance) || j >= k {
+            return false;
+        }
+        let size = norm(&column);
+        let sum = terms(&inverse, k, j, &column, &ratios, &mut x);
+        let whole = size_of(&sizes, j, size);
+        if !is_clear(f64_abs(column[j]), whole, sum, limits) {
+            return false;
+        }
+        note_ratio(&mut ratios, j, whole, size);
+        extend(&mut inverse, k, j, &x, size, column[j]);
+    }
+    true
+}
+
+/// Collect the marked columns.
+fn collected(marks: &[u8], parts: &[f64]) -> Result<Choice, Error>
+    uses alloc
+    requires parts.len() == marks.len()
+{
+    let mut kept: Vec<usize> = vec_new();
+    let mut aliased: Vec<usize> = vec_new();
+    let mut weakest = 1.0;
+    let mut strongest = 0.0;
+    for j in 0..marks.len() {
+        let part = parts[j];
+        if marks[j] == 1 {
+            push(&mut kept, j)?;
+            if part < weakest {
+                weakest = part;
+            }
+        } else {
+            push(&mut aliased, j)?;
+            if part > strongest {
+                strongest = part;
+            }
+        }
+    }
+    Ok(Choice { kept: kept, aliased: aliased, weakest: weakest, strongest: strongest })
+}
+
+fn chosen(r: &Matrix, sizes: &[f64], limits: Limits) -> Result<Choice, Error>
+    uses alloc
+{
+    if !is_valid(&r) {
+        return Err(Error::Shape);
+    }
+    let (k, p) = (r.rows, r.cols);
+    let mut column = filled(k, 0.0)?;
+    let mut x = filled(k, 0.0)?;
+    let mut ratios = filled(k, 1.0)?;
+    let mut inverse = zeros(k, k)?;
+    let mut parts = filled(p, 0.0)?;
+    let mut marks = filled(p, 1u8)?;
+    let clear = all_stand_out(
+        &r.data,
+        k,
+        p,
+        limits,
+        &sizes,
+        &mut ratios,
+        &mut inverse.data,
+        &mut column,
+        &mut x,
+        &mut parts,
+    );
+    if !clear {
+        let mut basis = zeros(k, k)?;
+        let mut places = filled(k, 0.0)?;
+        walk(
+            &r.data,
+            k,
+            p,
+            limits,
+            &sizes,
+            &mut ratios,
+            &mut basis.data,
+            &mut inverse.data,
+            &mut column,
+            &mut places,
+            &mut x,
+            &mut marks,
+            &mut parts,
+        );
+    }
+    collected(&marks, &parts)
+}
+
+pub fn choose_sized(r: &Matrix, sizes: &[f64], rows: usize, tolerance: f64) -> Result<
+    Choice,
+    Error,
+> {
+    if sizes.len() != r.cols {
+        return Err(Error::Shape);
+    }
+    for j in 0..sizes.len() {
+        if !(sizes[j] >= 0.0 && sizes[j] - sizes[j] == 0.0) {
+            return Err(Error::Domain);
+        }
+    }
+    let usual = rank_tolerance(rows, r.cols);
+    let rounding = if tolerance < usual { tolerance } else { usual };
+    chosen(&r, &sizes, Limits { tolerance: tolerance, rounding: rounding })
+}
+
+pub fn choose_among(r: &Matrix, rows: usize, tolerance: f64) -> Result<Choice, Error> {
+    // No size is below the norm of its column, so these mean the norms.
+    let none = filled(r.cols, 0.0)?;
+    choose_sized(&r, &none, rows, tolerance)
+}
+
+pub fn choose(r: &Matrix, tolerance: f64) -> Result<Choice, Error> {
+    let none: [f64; 0] = [];
+    chosen(&r, &none, Limits { tolerance: tolerance, rounding: 0.0 })
+}

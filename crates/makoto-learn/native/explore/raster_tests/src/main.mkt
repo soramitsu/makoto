@@ -1,0 +1,756 @@
+mod ml_atrig;
+mod ml_bits;
+mod ml_bounds;
+mod ml_buffer;
+mod ml_check;
+mod ml_clip;
+mod ml_codes;
+mod ml_color;
+mod ml_colormap;
+mod ml_crc;
+mod ml_decode;
+mod ml_deflate;
+mod ml_draw;
+mod ml_error;
+mod ml_exp;
+mod ml_float_bits;
+mod ml_float_digits;
+mod ml_float_format;
+mod ml_float_parse;
+mod ml_float_powers;
+mod ml_font_data;
+mod ml_font_encoding;
+mod ml_font_face;
+mod ml_font_measure;
+mod ml_font_tables;
+mod ml_fontfile;
+mod ml_fontfile_bytes;
+mod ml_fontfile_cff;
+mod ml_fontfile_characters;
+mod ml_fontfile_charstring;
+mod ml_fontfile_container;
+mod ml_fontfile_glyf;
+mod ml_fontfile_metrics;
+mod ml_fontfile_names;
+mod ml_fontfile_outline;
+mod ml_fontfile_pairs;
+mod ml_fontfile_stack;
+mod ml_fontfile_subset;
+mod ml_fontfile_used;
+mod ml_geometry;
+mod ml_gzip;
+mod ml_huffman;
+mod ml_hyper;
+mod ml_inflate;
+mod ml_label;
+mod ml_label_fonts;
+mod ml_log;
+mod ml_markup;
+mod ml_match;
+mod ml_paint;
+mod ml_palette;
+mod ml_path;
+mod ml_pdf;
+mod ml_pdf_canvas;
+mod ml_pdf_file;
+mod ml_pdf_image;
+mod ml_pdf_page;
+mod ml_pdf_resource;
+mod ml_pdf_style;
+mod ml_png;
+mod ml_pow;
+mod ml_random;
+mod ml_raster;
+mod ml_raster_band;
+mod ml_raster_blend;
+mod ml_raster_cell;
+mod ml_raster_fill;
+mod ml_raster_line;
+mod ml_raster_mark;
+mod ml_raster_page;
+mod ml_raster_picture;
+mod ml_raster_stroke;
+mod ml_raster_trace;
+mod ml_raster_type;
+mod ml_reader;
+mod ml_real;
+mod ml_sample_data;
+mod ml_sample_figure;
+mod ml_sample_forms;
+mod ml_sample_marks;
+mod ml_sample_paint;
+mod ml_sample_rules;
+mod ml_sample_texts;
+mod ml_sample_type;
+mod ml_samples;
+mod ml_scene;
+mod ml_set;
+mod ml_shapes;
+mod ml_sign_names;
+mod ml_simplify;
+mod ml_sort;
+mod ml_sum;
+mod ml_swatches;
+mod ml_symbols;
+mod ml_text;
+mod ml_ticks;
+mod ml_trig;
+mod ml_typeface;
+mod ml_typeface_load;
+mod ml_vec;
+mod ml_zlib;
+
+use ml_check::Report;
+use ml_deflate::Level;
+use ml_error::{Error, status};
+use ml_font_face::Face;
+use ml_label::{Anchor, Baseline, Font, Span, loaded, plain, plain_in};
+use ml_label_fonts::Loaded;
+use ml_geometry::{Affine, Point, Rect, level, point, rect, unmoved};
+use ml_paint::{Cap, Dash, Fill, Join, Rgba, Rule, Stroke, Style, faded, fill, grey, rgb};
+use ml_path::{Path, Verb};
+use ml_raster::{
+    Ground,
+    Options,
+    options,
+    png,
+    png_in,
+    render,
+    render_deep,
+    render_deep_in,
+    render_in,
+};
+use ml_raster_band::{Block, Window, band};
+use ml_raster_fill::Place;
+use ml_raster_trace::{Frame, Job, table, trace};
+use ml_scene::{Drawing, Image, Loss, Lost, Pixels, Scene};
+use ml_shapes::Marker;
+use ml_typeface::Named;
+use ml_typeface_load::load;
+
+/// With an argument, or without input, check what the renderer promises about itself. Without an
+/// argument, the standard input holds requests in the form that `ask.py` writes, and each is answered
+/// on the standard output:
+///
+/// * `C`: the coverage of a path in the pixels of a block, unrounded
+/// * `S`: a picture of a scene
+/// * `B`: a picture of a cloud of so many marks
+/// * `F`: no answer. The rest is a font for the pictures that follow
+/// * `D`: the PDF file of a scene
+fn main() -> u8
+    uses io, env, alloc
+{
+    let mut text: [u8; 8] = [0; 8];
+    let given: i64 = os_arg(1, &mut text);
+    if given < 0 {
+        let first = read_byte();
+        if let Some(c) = first {
+            return serve(c);
+        }
+    }
+    let mut r = Report::new();
+    let done = checks(&mut r);
+    if let Err(e) = done {
+        return status(e);
+    }
+    r.finish()
+}
+
+/// Answer requests until the input ends.
+fn serve(first: u8) -> u8
+    uses io, alloc
+{
+    let mut c = first;
+    let mut fonts: Vec<Loaded> = vec_new();
+    for k in 0..100000000usize {
+        let done = answer(c, &mut fonts);
+        if let Err(e) = done {
+            return status(e);
+        }
+        let next = read_byte();
+        let Some(n) = next else {
+            return 0;
+        };
+        c = n;
+    }
+    0
+}
+
+fn answer(c: u8, fonts: &mut Vec<Loaded>) -> Result<(), Error>
+    uses io, alloc
+{
+    match c {
+        67 => cover(),
+        83 => {
+            let form = read_u8();
+            let o = read_options();
+            let made = read_scene(&fonts);
+            match made {
+                Ok(s) => picture(&s, &fonts, form, &o),
+                Err(e) => {
+                    refuse(e);
+                    Ok(())
+                }
+            }
+        }
+        66 => {
+            let form = read_u8();
+            let o = read_options();
+            let n = read_u32();
+            let s = cloud(n)?;
+            picture(&s, &fonts, form, &o)
+        }
+        70 => font(&mut fonts),
+        68 => {
+            let s = read_scene(&fonts)?;
+            let choice = ml_pdf::options();
+            let d = ml_pdf::write(&s, &choice)?;
+            let none: [Named; 0] = [];
+            head(0, 0, &d.lost, &none, d.bytes.len());
+            print_bytes(&d.bytes);
+            Ok(())
+        }
+        _ => Err(Error::Domain),
+    }
+}
+
+/// A font file and, for each standard face, whether the font takes its place.
+fn font(fonts: &mut Vec<Loaded>) -> Result<(), Error>
+    uses io, alloc
+{
+    let n = read_u32();
+    let mut data: Vec<u8> = vec_new();
+    for i in 0..n {
+        ml_vec::push(&mut data, read_u8())?;
+    }
+    let index = read_u32();
+    let mut l = load(data, index)?;
+    for i in 0..12usize {
+        l.instead[i] = read_u8() == 1;
+    }
+    ml_vec::push(&mut fonts, l)
+}
+
+fn cover() -> Result<(), Error>
+    uses io, alloc
+{
+    let cols = read_u32();
+    let rows = read_u32();
+    let col = read_u32();
+    let row = read_u32();
+    let block = Block { col: col, row: row, cols: read_u32(), rows: read_u32() };
+    let place = read_place();
+    let kind = read_u8();
+    let job = if kind == 2 { Job::Line(read_stroke()) } else { Job::Inside(kind == 1) };
+    let path = read_path()?;
+    let mut b = band(block.cols, block.rows)?;
+    let sheet = Window { left: 0.0, top: 0.0, right: cols as% f64, bottom: rows as% f64 };
+    let frame = Frame { sheet: sheet, block: block, window: sheet };
+    let mut t = table(block.cols, block.rows)?;
+    trace(&path.verbs, &path.points, &place, &job, &frame, &mut b, &mut t);
+    if b.full {
+        return Err(Error::Memory);
+    }
+    for i in 0..t.cells.len() {
+        put_u64(f64_to_bits(t.cells[i]));
+    }
+    Ok(())
+}
+
+fn read_options() -> Options
+    uses io
+{
+    let ppi = read_f64();
+    let kind = read_u8();
+    let mut o = Options { ppi: ppi, ground: Ground::Scene, level: Level::Default };
+    if kind == 1 {
+        o.ground = Ground::Clear;
+    }
+    if kind == 2 {
+        let r = read_f64();
+        let g = read_f64();
+        let b = read_f64();
+        o.ground = Ground::Paint(rgb(r, g, b));
+    }
+    o
+}
+
+/// Forms are 0 for a picture of 8 bits, 1 for one of 16 bits and 2 for a PNG file, and 3 to 5 for the same
+/// from the functions that take no fonts.
+fn picture(s: &Scene, fonts: &[Loaded], form: u8, o: &Options) -> Result<(), Error>
+    uses io, alloc
+{
+    let none: [Named; 0] = [];
+    if form == 3 {
+        let made = render(&s, &o);
+        match made {
+            Ok(p) => {
+                head(p.width, p.height, &p.outcome.lost, &p.outcome.named, p.pixels.len());
+                print_bytes(&p.pixels);
+            }
+            Err(e) => refuse(e),
+        }
+    } else if form == 4 {
+        let made = render_deep(&s, &o);
+        match made {
+            Ok(p) => {
+                head(p.width, p.height, &p.outcome.lost, &p.outcome.named, 2 *% p.pixels.len());
+                put_words(&p.pixels);
+            }
+            Err(e) => refuse(e),
+        }
+    } else if form == 5 {
+        let made = png(&s, &o);
+        match made {
+            Ok(d) => {
+                head(0, 0, &d.lost, &none, d.bytes.len());
+                print_bytes(&d.bytes);
+            }
+            Err(e) => refuse(e),
+        }
+    } else if form == 0 {
+        let made = render_in(&s, &fonts, &o);
+        match made {
+            Ok(p) => {
+                head(p.width, p.height, &p.outcome.lost, &p.outcome.named, p.pixels.len());
+                print_bytes(&p.pixels);
+            }
+            Err(e) => refuse(e),
+        }
+    } else if form == 1 {
+        let made = render_deep_in(&s, &fonts, &o);
+        match made {
+            Ok(p) => {
+                head(p.width, p.height, &p.outcome.lost, &p.outcome.named, 2 *% p.pixels.len());
+                put_words(&p.pixels);
+            }
+            Err(e) => refuse(e),
+        }
+    } else {
+        let made = png_in(&s, &fonts, &o);
+        match made {
+            Ok(d) => {
+                head(0, 0, &d.outcome.lost, &d.outcome.named, d.bytes.len());
+                print_bytes(&d.bytes);
+            }
+            Err(e) => refuse(e),
+        }
+    }
+    Ok(())
+}
+
+fn refuse(e: Error)
+    uses io
+{
+    put_byte(status(e));
+}
+
+fn head(width: usize, height: usize, lost: &[Loss], named: &[Named], length: usize)
+    uses io
+{
+    put_byte(0);
+    put_u64(width as u64);
+    put_u64(height as u64);
+    put_u64(lost.len() as u64);
+    for i in 0..lost.len() {
+        put_u64(lost[i].item as u64);
+        put_byte(
+            match lost[i].what {
+                Lost::Opacity => 0u8,
+                Lost::Glyph => 1u8,
+                Lost::Smoothing => 2u8,
+            },
+        );
+    }
+    put_u64(named.len() as u64);
+    for i in 0..named.len() {
+        put_u64(named[i].item as u64);
+        put_u64(named[i].characters as u64);
+        put_u64(named[i].lacks as u64);
+    }
+    put_u64(length as u64);
+}
+
+fn put_byte(x: u8)
+    uses io
+{
+    let one = [x];
+    print_bytes(&one);
+}
+
+fn put_words(words: &[u16])
+    uses io
+{
+    let mut some: [u8; 1024] = [0; 1024];
+    let mut used: usize = 0;
+    for i in 0..words.len() {
+        if used < 1023 {
+            some[used] = (words[i] & 255) as% u8;
+            some[used + 1] = (words[i] >> 8) as% u8;
+            used = used + 2;
+        }
+        if used == 1024 || i +% 1 == words.len() {
+            if used <= 1024 {
+                print_bytes(&some[0..used]);
+            }
+            used = 0;
+        }
+    }
+}
+
+fn put_u64(x: u64)
+    uses io
+{
+    let mut bytes: [u8; 8] = [0; 8];
+    let mut rest = x;
+    for i in 0..8usize {
+        bytes[i] = (rest & 255) as% u8;
+        rest = rest >> 8;
+    }
+    print_bytes(&bytes);
+}
+
+/// A page of 10 by 7.5 inches with `n` translucent discs.
+fn cloud(n: usize) -> Result<Scene, Error>
+    uses alloc
+{
+    let mut s = Scene::new(720.0, 540.0);
+    s.background(grey(1.0));
+    let disc = ml_shapes::marker(Marker::Circle, 4.0);
+    let k = s.symbol(&disc);
+    let mut at: Vec<Point> = vec_new();
+    let mut x: u64 = 88172645463325252;
+    for i in 0..n {
+        x = x ^ (x <<% 13);
+        x = x ^ (x >> 7);
+        x = x ^ (x <<% 17);
+        let a = (x & 0xffffff) as% f64 / 16777216.0;
+        let b = ((x >> 24) & 0xffffff) as% f64 / 16777216.0;
+        ml_vec::push(&mut at, point(a * 720.0, b * 540.0))?;
+    }
+    s.marks(k, &at, fill(faded(rgb(0.1, 0.4, 0.7), 0.5)));
+    Ok(s)
+}
+
+fn checks(r: &mut Report) -> Result<(), Error>
+    uses io, alloc
+{
+    // A quarter of a pixel of black on white at 72 pixels per inch: 0.75 * 255 is 191.25.
+    let mut s = Scene::new(3.0, 2.0);
+    s.background(grey(1.0));
+    let mut p = Path::new();
+    p.rect(rect(1.0, 0.0, 1.25, 1.0));
+    s.draw(&p, fill(grey(0.0)));
+    let mut o = options();
+    o.ppi = 72.0;
+    let a = render(&s, &o)?;
+    r.expect("size", a.width == 3 && a.height == 2 && a.pixels.len() == 24);
+    r.expect("no losses", a.outcome.lost.len() == 0);
+    if a.pixels.len() == 24 {
+        r.expect("white above", a.pixels[0] == 255 && a.pixels[3] == 255 && a.pixels[4] == 255);
+        r.expect("grey", a.pixels[16] == 191 && a.pixels[18] == 191 && a.pixels[19] == 255);
+        r.expect("white beside", a.pixels[12] == 255 && a.pixels[20] == 255);
+    }
+    Ok(())
+}
+
+/// The next byte of the input, or 0 at its end.
+fn read_u8() -> u8
+    uses io
+{
+    let b = read_byte();
+    match b {
+        Some(x) => x,
+        None => 0,
+    }
+}
+
+fn read_u32() -> usize
+    uses io
+{
+    let mut x: usize = 0;
+    for i in 0..4u32 {
+        x = x | ((read_u8() as usize) <<% (8 * i));
+    }
+    x
+}
+
+fn read_f64() -> f64
+    uses io
+{
+    let mut x: u64 = 0;
+    for i in 0..8u32 {
+        x = x | ((read_u8() as u64) <<% (8 * i));
+    }
+    f64_from_bits(x)
+}
+
+fn read_point() -> Point
+    uses io
+{
+    let x = read_f64();
+    let y = read_f64();
+    Point { x: x, y: y }
+}
+
+fn read_map() -> Affine
+    uses io
+{
+    let a = read_f64();
+    let b = read_f64();
+    let c = read_f64();
+    let d = read_f64();
+    let e = read_f64();
+    let f = read_f64();
+    Affine { a: a, b: b, c: c, d: d, e: e, f: f }
+}
+
+fn read_place() -> Place
+    uses io
+{
+    let m = read_map();
+    Place { map: m, size: 1.0, at: point(0.0, 0.0) }
+}
+
+fn read_color() -> Rgba
+    uses io
+{
+    let r = read_f64();
+    let g = read_f64();
+    let b = read_f64();
+    let a = read_f64();
+    Rgba { r: r, g: g, b: b, a: a }
+}
+
+fn read_rule() -> Rule
+    uses io
+{
+    if read_u8() == 1 { Rule::EvenOdd } else { Rule::NonZero }
+}
+
+fn read_stroke() -> Stroke
+    uses io
+{
+    let color = read_color();
+    let width = read_f64();
+    let cap = match read_u8() {
+        0 => Cap::Butt,
+        1 => Cap::Round,
+        _ => Cap::Square,
+    };
+    let join = match read_u8() {
+        0 => Join::Miter,
+        1 => Join::Round,
+        _ => Join::Bevel,
+    };
+    let miter = read_f64();
+    let count = read_u8() as usize;
+    let mut d = Dash { lengths: [0.0; 6], count: count, phase: 0.0 };
+    for i in 0..6usize {
+        d.lengths[i] = read_f64();
+    }
+    d.phase = read_f64();
+    Stroke { color: color, width: width, cap: cap, join: join, miter: miter, dash: d }
+}
+
+fn read_style() -> Style
+    uses io
+{
+    let kinds = read_u8();
+    let mut s = Style { fill: None, stroke: None };
+    if kinds == 1 || kinds == 3 {
+        let color = read_color();
+        s.fill = Some(Fill { color: color, rule: read_rule() });
+    }
+    if kinds == 2 || kinds == 3 {
+        s.stroke = Some(read_stroke());
+    }
+    s
+}
+
+fn read_path() -> Result<Path, Error>
+    uses io, alloc
+{
+    let mut p = Path::new();
+    let n = read_u32();
+    for i in 0..n {
+        let v = match read_u8() {
+            0 => Verb::Move,
+            1 => Verb::Line,
+            2 => Verb::Curve,
+            _ => Verb::Close,
+        };
+        ml_vec::push(&mut p.verbs, v)?;
+    }
+    let m = read_u32();
+    p.points = read_points(m)?;
+    Ok(p)
+}
+
+fn read_points(n: usize) -> Result<Vec<Point>, Error>
+    uses io, alloc
+{
+    let mut v: Vec<Point> = vec_new();
+    for i in 0..n {
+        ml_vec::push(&mut v, read_point())?;
+    }
+    Ok(v)
+}
+
+/// A scene: one of `ml_samples` after its number, or one described item by item.
+fn read_scene(fonts: &[Loaded]) -> Result<Scene, Error>
+    uses io, alloc
+{
+    let n = read_u32();
+    if n != 0xffffffff {
+        return ml_samples::build(n);
+    }
+    let width = read_f64();
+    let height = read_f64();
+    let mut s = Scene::new(width, height);
+    if read_u8() == 1 {
+        s.background(read_color());
+    }
+    for k in 0..100000000usize {
+        let c = read_u8();
+        if c == 0 {
+            return Ok(s);
+        }
+        item(c, &mut s, &fonts)?;
+    }
+    Ok(s)
+}
+
+fn item(c: u8, s: &mut Scene, fonts: &[Loaded]) -> Result<(), Error>
+    uses io, alloc
+{
+    match c {
+        80 => {
+            let style = read_style();
+            let p = read_path()?;
+            s.draw(&p, style);
+        }
+        71 => {
+            let m = read_map();
+            s.begin(m, read_f64());
+        }
+        72 => {
+            let m = read_map();
+            let opacity = read_f64();
+            let rule = read_rule();
+            let p = read_path()?;
+            s.begin_clip(m, opacity, &p, rule);
+        }
+        69 => s.end(),
+        73 => image(&mut s)?,
+        89 => {
+            let p = read_path()?;
+            let k = s.symbol(&p);
+        }
+        77 => marks(&mut s)?,
+        84 => {
+            let size = read_f64();
+            let at = read_point();
+            let n = read_u32();
+            let mut text: Vec<u8> = vec_new();
+            for i in 0..n {
+                ml_vec::push(&mut text, read_u8())?;
+            }
+            let l = plain(Face::Helvetica, size, &text, false)?;
+            s.label(&l, at, Anchor::Left, Baseline::Base, level(), grey(0.0));
+        }
+        85 => {
+            // A label that is laid out in one of the fonts and says that it is in the font `other`.
+            let size = read_f64();
+            let at = read_point();
+            let k = read_u32() as% u16;
+            let other = read_u32() as% u16;
+            let kerned = read_u8() == 1;
+            let n = read_u32();
+            let mut text: Vec<u8> = vec_new();
+            for i in 0..n {
+                ml_vec::push(&mut text, read_u8())?;
+            }
+            let mut l = plain_in(&fonts, Font::Loaded(k), size, &text, kerned)?;
+            rename(&mut l.spans, k, other);
+            s.label(&l, at, Anchor::Left, Baseline::Base, level(), grey(0.0));
+        }
+        68 => {
+            let title = read_bytes()?;
+            let about = read_bytes()?;
+            s.describe(&title, &about);
+        }
+        _ => {
+            return Err(Error::Format(c as usize));
+        }
+    }
+    Ok(())
+}
+
+/// A length and as many bytes.
+fn read_bytes() -> Result<Vec<u8>, Error>
+    uses io, alloc
+{
+    let n = read_u32();
+    let mut text: Vec<u8> = vec_new();
+    for i in 0..n {
+        ml_vec::push(&mut text, read_u8())?;
+    }
+    Ok(text)
+}
+
+/// Give the spans in the font `k` the number `other`.
+fn rename(spans: &mut [Span], k: u16, other: u16) {
+    for i in 0..spans.len() {
+        if loaded(spans[i].font) == Some(k) {
+            spans[i].font = Font::Loaded(other);
+        }
+    }
+}
+
+fn image(s: &mut Scene) -> Result<(), Error>
+    uses io, alloc
+{
+    let width = read_u32();
+    let height = read_u32();
+    let channels = read_u8();
+    let left = read_f64();
+    let bottom = read_f64();
+    let right = read_f64();
+    let top = read_f64();
+    let smooth = read_u8() == 1;
+    let mut samples: Vec<u8> = vec_new();
+    for i in 0..width *% height *% (channels as usize) {
+        ml_vec::push(&mut samples, read_u8())?;
+    }
+    let i = Image {
+        width: width,
+        height: height,
+        pixels: if channels == 4 { Pixels::Rgba } else { Pixels::Rgb },
+        place: Rect { left: left, bottom: bottom, right: right, top: top },
+        smooth: smooth,
+    };
+    s.image(i, &samples);
+    Ok(())
+}
+
+fn marks(s: &mut Scene) -> Result<(), Error>
+    uses io, alloc
+{
+    let symbol = read_u32();
+    let style = read_style();
+    let n = read_u32();
+    let at = read_points(n)?;
+    let mut sizes: Vec<f64> = vec_new();
+    let m = read_u32();
+    for i in 0..m {
+        ml_vec::push(&mut sizes, read_f64())?;
+    }
+    let mut colors: Vec<Rgba> = vec_new();
+    let k = read_u32();
+    for i in 0..k {
+        ml_vec::push(&mut colors, read_color())?;
+    }
+    s.varied(symbol, &at, &sizes, &colors, style);
+    Ok(())
+}

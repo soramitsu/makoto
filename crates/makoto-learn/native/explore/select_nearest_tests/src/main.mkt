@@ -1,0 +1,294 @@
+// Checks of `ml_select_nearest`.
+//
+//     select_nearest_tests DIRECTORY    check a case with a known answer
+//     select_nearest_tests < REQUESTS   answer requests, which `verify.py` compares
+//
+// A request is its number, the count of its words and the words, each word a big-endian number of
+// eight bytes. The answer is the count of its words and the words.
+
+mod ml_check;
+mod ml_draw;
+mod ml_error;
+mod ml_matrix;
+mod ml_random;
+mod ml_select_nearest;
+mod ml_select_transform;
+mod ml_vec;
+
+use ml_check::Report;
+use ml_error::Error;
+use ml_matrix::{Matrix, from_vec};
+use ml_random::seeded;
+use ml_select_nearest::{Donors, donors};
+use ml_select_transform::Transform;
+use ml_vec::{filled, identity, push};
+
+fn main() -> u8
+    uses io, env, alloc
+{
+    let mut text: [u8; 8] = [0; 8];
+    let given: i64 = os_arg(1, &mut text);
+    if given < 0 && serve() {
+        return 0;
+    }
+    let mut r = Report::new();
+    let done = checks(&mut r);
+    match done {
+        Ok(_) => {}
+        Err(_) => r.expect("no error", false),
+    }
+    r.finish()
+}
+
+/// The next word of the input, or `None` at its end.
+fn next_word() -> Option<u64>
+    uses io
+{
+    let mut b: u64 = 0;
+    for _i in 0..8u32 {
+        match read_byte() {
+            Some(d) => {
+                b = (b <<% 8) | (d as u64);
+            }
+            None => {
+                return None;
+            }
+        }
+    }
+    Some(b)
+}
+
+fn show_word(x: u64)
+    uses io
+{
+    let mut out: [u8; 8] = [0; 8];
+    for i in 0..8usize {
+        out[i] = ((x >> (56 - 8 * (i as u32))) & 0xff) as u8;
+    }
+    print_bytes(&out);
+}
+
+/// Answer requests until the input ends. False when there was none.
+fn serve() -> bool
+    uses io, alloc
+{
+    let mut any: bool = false;
+    for _request in 0..u64::MAX {
+        match next_word() {
+            None => {
+                return any;
+            }
+            Some(op) => {
+                any = true;
+                let words = arguments();
+                match words {
+                    Ok(w) => respond(op, &w),
+                    Err(_) => show_word(0),
+                }
+            }
+        }
+    }
+    any
+}
+
+fn arguments() -> Result<Vec<u64>, Error>
+    uses io, alloc
+{
+    let mut w: Vec<u64> = vec_new();
+    match next_word() {
+        None => {}
+        Some(n) => {
+            for _i in 0..n {
+                match next_word() {
+                    Some(x) => push(&mut w, x)?,
+                    None => {
+                        return Ok(w);
+                    }
+                }
+            }
+        }
+    }
+    Ok(w)
+}
+
+fn respond(op: u64, w: &[u64])
+    uses io, alloc
+{
+    let mut out: Vec<u64> = vec_new();
+    let done = answer(op, &w, &mut out);
+    match done {
+        Ok(_) => {
+            show_word(out.len() as u64);
+            for i in 0..out.len() {
+                show_word(out[i]);
+            }
+        }
+        Err(_) => show_word(0),
+    }
+}
+
+fn answer(op: u64, w: &[u64], out: &mut Vec<u64>) -> Result<(), Error>
+    uses alloc
+{
+    if op == 1 {
+        return of_donors(&w, &mut out);
+    }
+    if op == 2 {
+        return timed(&w, &mut out);
+    }
+    Err(Error::Domain)
+}
+
+fn code(e: Error) -> u64 {
+    match e {
+        Error::Shape => 1,
+        Error::Domain => 2,
+        Error::Limit => 3,
+        _ => 4,
+    }
+}
+
+/// Word `i`, or 0 past the end.
+fn at(w: &[u64], i: usize) -> u64 {
+    if i < w.len() { w[i] } else { 0 }
+}
+
+/// Words `from` to `from + n` as numbers below 2^64.
+fn sizes(w: &[u64], from: usize, n: usize) -> Result<Vec<usize>, Error>
+    uses alloc
+{
+    let mut out: Vec<usize> = vec_new();
+    for i in 0..n {
+        push(&mut out, at(&w, from +% i) as usize)?;
+    }
+    Ok(out)
+}
+
+fn floats(w: &[u64], from: usize, n: usize) -> Result<Vec<f64>, Error>
+    uses alloc
+{
+    let mut out: Vec<f64> = vec_new();
+    for i in 0..n {
+        push(&mut out, f64_from_bits(at(&w, from +% i)))?;
+    }
+    Ok(out)
+}
+
+fn put(out: &mut Vec<u64>, x: f64) -> Result<(), Error>
+    uses alloc
+{
+    push(&mut out, f64_to_bits(x))
+}
+
+fn put_all(out: &mut Vec<u64>, x: &[f64]) -> Result<(), Error>
+    uses alloc
+{
+    push(&mut out, x.len() as u64)?;
+    for i in 0..x.len() {
+        put(&mut out, x[i])?;
+    }
+    Ok(())
+}
+
+fn put_sizes(out: &mut Vec<u64>, x: &[usize]) -> Result<(), Error>
+    uses alloc
+{
+    push(&mut out, x.len() as u64)?;
+    for i in 0..x.len() {
+        push(&mut out, x[i] as u64)?;
+    }
+    Ok(())
+}
+
+/// Words: k, rows, columns, how many rows to learn from, these rows, the matrix. The answer is
+/// the donors and the filled matrix.
+fn of_donors(w: &[u64], out: &mut Vec<u64>) -> Result<(), Error>
+    uses alloc
+{
+    let rows = at(&w, 1) as usize;
+    let cols = at(&w, 2) as usize;
+    let many = at(&w, 3) as usize;
+    let learn = sizes(&w, 4, many)?;
+    let data = floats(&w, 4 +% many, rows *% cols)?;
+    let x = from_vec(data, rows, cols)?;
+    let made = donors(&x, &learn, at(&w, 0) as usize);
+    match made {
+        Err(e) => push(&mut out, code(e)),
+        Ok(d) => {
+            push(&mut out, 0)?;
+            put_sizes(&mut out, &d.from)?;
+            put_filled(&d, &x, &mut out)
+        }
+    }
+}
+
+fn put_filled(d: &Donors, x: &Matrix, out: &mut Vec<u64>) -> Result<(), Error>
+    uses alloc
+{
+    let done = d.transform(&x);
+    match done {
+        Err(e) => push(&mut out, code(e)),
+        Ok(y) => {
+            push(&mut out, 0)?;
+            put_all(&mut out, &y.data)
+        }
+    }
+}
+
+/// Put a gap into one row of 20.
+fn pierce(x: &mut [f64], cols: usize)
+    ensures x.len() == old(x).len()
+{
+    for i in 0..x.len()
+        invariant x.len() == old(x).len()
+    {
+        if cols > 0 && i / cols % 20 == 0 && i % cols == i / cols / 20 % cols {
+            x[i] = 0.0 / 0.0;
+        }
+    }
+}
+
+/// Words: whether to fill, rows, columns.
+fn timed(w: &[u64], out: &mut Vec<u64>) -> Result<(), Error>
+    uses alloc
+{
+    let rows = at(&w, 1) as usize;
+    let cols = at(&w, 2) as usize;
+    let mut r = seeded(9);
+    let mut data = filled(rows *% cols, 0.0)?;
+    ml_draw::fill_normal(&mut data, &mut r);
+    pierce(&mut data, cols);
+    let x = from_vec(data, rows, cols)?;
+    let every = identity(rows)?;
+    if at(&w, 0) == 0 {
+        return push(&mut out, every.len() as u64);
+    }
+    let d = donors(&x, &every, 5)?;
+    let y = d.transform(&x)?;
+    if y.data.len() == 0 {
+        return Ok(());
+    }
+    put(&mut out, y.data[0])
+}
+
+/// Donors at 0, 1 and 10 with the values 5, 7 and 100. The row at 2 gets the mean of the two
+/// nearest, 6.
+fn checks(r: &mut Report) -> Result<(), Error>
+    uses io, alloc
+{
+    let gap = 0.0 / 0.0;
+    let x = [0.0, 5.0, 1.0, 7.0, 10.0, 100.0, 2.0, gap, gap, gap];
+    let own = ml_vec::copied(&x)?;
+    let m = from_vec(own, 5, 2)?;
+    let every = identity(5)?;
+    let d = donors(&m, &every, 2)?;
+    r.expect("three donors", d.from.len() == 3);
+    let y = d.transform(&m)?;
+    if y.data.len() != 10 {
+        return Err(Error::Shape);
+    }
+    r.expect("the mean of the two nearest", y.data[7] == 6.0);
+    r.expect("values stay", y.data[6] == 2.0 && y.data[5] == 100.0);
+    r.expect("a row without a value gets the means", y.data[9] == 112.0 / 3.0);
+    Ok(())
+}

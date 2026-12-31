@@ -1,0 +1,576 @@
+use ml_cluster_expect::{Panels, expect, panels};
+use ml_cluster_means::Means;
+use ml_cluster_moments::{Centred, centred, scatter};
+use ml_cluster_normal::{aic, assigned, bic, parameters, prepared, shares};
+use ml_cluster_seeds::usual_trials;
+use ml_matrix::{is_valid, zeros};
+use ml_vec::{filled, product, push};
+
+pub fn usual(count: usize, form: Covariance) -> Plan {
+    Plan { count: count, form: form, runs: 5, steps: 500, tolerance: 1e-6, ridge: 1e-6 }
+}
+
+/// A component with a smaller sum of shares has lost its rows. 2^-400.
+const LOST: f64 = 3.872591914849318e-121;
+
+/// The rows, and what stays the same for all steps.
+struct Base {
+    panels: Panels,
+    count: usize,
+    form: Covariance,
+    /// The variance of each column, and what is added to the diagonals of the scatter.
+    variances: Vec<f64>,
+    prior: Vec<f64>,
+}
+
+fn get(xs: &[f64], i: usize) -> f64 {
+    if i < xs.len() { xs[i] } else { 0.0 }
+}
+
+fn put(xs: &mut [f64], i: usize, x: f64)
+    ensures xs.len() == old(xs).len()
+{
+    if i < xs.len() {
+        xs[i] = x;
+    }
+}
+
+fn is_full(form: Covariance) -> bool {
+    match form {
+        Covariance::Full => true,
+        Covariance::Tied => true,
+        Covariance::Diagonal => false,
+        Covariance::Spherical => false,
+    }
+}
+
+fn is_tied(form: Covariance) -> bool {
+    match form {
+        Covariance::Tied => true,
+        _ => false,
+    }
+}
+
+fn is_spherical(form: Covariance) -> bool {
+    match form {
+        Covariance::Spherical => true,
+        _ => false,
+    }
+}
+
+fn are_small(xs: &[f64]) -> bool {
+    for i in 0..xs.len() {
+        if !(f64_abs(xs[i]) <= 1e150) {
+            return false;
+        }
+    }
+    true
+}
+
+fn check(points: &Matrix, plan: Plan) -> Result<(), Error> {
+    if !is_valid(&points) {
+        return Err(Error::Shape);
+    }
+    if plan.count == 0 || plan.count > points.rows || points.cols == 0 {
+        return Err(Error::Domain);
+    }
+    if !(plan.tolerance >= 0.0) || !(plan.ridge >= 0.0) || !(plan.ridge <= 1e150) {
+        return Err(Error::Domain);
+    }
+    if !are_small(&points.data) {
+        return Err(Error::Domain);
+    }
+    Ok(())
+}
+
+/// Whether there is a variance for every matrix to come.
+fn vary(variances: &[f64], form: Covariance) -> bool {
+    let mut some: bool = false;
+    let mut all: bool = true;
+    for j in 0..variances.len() {
+        if variances[j] > 0.0 {
+            some = true;
+        } else {
+            all = false;
+        }
+    }
+    if is_spherical(form) { some } else { all }
+}
+
+/// `xs = a xs / b`.
+fn scale(xs: &mut [f64], a: f64, b: f64)
+    ensures xs.len() == old(xs).len()
+{
+    for j in 0..xs.len()
+        invariant xs.len() == old(xs).len()
+    {
+        xs[j] = a * xs[j] / b;
+    }
+}
+
+fn variances_of(points: &Matrix) -> Result<Vec<f64>, Error>
+    uses alloc
+{
+    let means = ml_matrix_columns::column_means(&points)?;
+    let mut v = ml_matrix_columns::column_squares(&points, &means)?;
+    scale(&mut v, 1.0, points.rows as% f64);
+    Ok(v)
+}
+
+fn base(points: &Matrix, plan: Plan) -> Result<Base, Error>
+    uses alloc
+{
+    check(&points, plan)?;
+    let variances = variances_of(&points)?;
+    if !vary(&variances, plan.form) {
+        return Err(Error::Domain);
+    }
+    let mut prior = ml_vec::copied(&variances)?;
+    let shared = if is_tied(plan.form) { 1.0 } else { plan.count as% f64 };
+    scale(&mut prior, plan.ridge * points.rows as% f64, shared);
+    if points.data.len() != points.rows *% points.cols {
+        return Err(Error::Shape);
+    }
+    let p = panels_of(&points)?;
+    Ok(Base { panels: p, count: plan.count, form: plan.form, variances: variances, prior: prior })
+}
+
+fn panels_of(points: &Matrix) -> Result<Panels, Error>
+    uses alloc
+{
+    if !is_valid(&points) {
+        return Err(Error::Shape);
+    }
+    panels(&points.data, points.rows, points.cols)
+}
+
+/// Room for the shares of `count` components.
+fn room(p: &Panels, count: usize) -> Result<Vec<f64>, Error>
+    uses alloc
+{
+    match product(p.count, count) {
+        Some(n) => match product(n, 8) {
+            Some(whole) => filled(whole, 0.0),
+            None => Err(Error::Limit),
+        },
+        None => Err(Error::Limit),
+    }
+}
+
+/// Scale the scatter `s` of one component to its covariance.
+fn divide(s: &mut [f64], prior: &[f64], mass: f64) {
+    let cols = prior.len();
+    let whole = s.len();
+    for j in 0..cols
+        invariant s.len() == whole
+    {
+        // The diagonal is at every `cols + 1` places, or everywhere when there is nothing else.
+        let at = if whole == cols { j } else { j *% (cols +% 1) };
+        let x = get(&s, at);
+        put(&mut s, at, x + prior[j]);
+    }
+    for t in 0..whole
+        invariant s.len() == whole
+    {
+        s[t] = s[t] / mass;
+    }
+}
+
+/// Copy `size` numbers from place `from` of `xs` to place `to` of `out`.
+fn copy_part(xs: &[f64], from: usize, size: usize, out: &mut [f64], to: usize)
+    ensures out.len() == old(out).len()
+{
+    for t in 0..size
+        invariant out.len() == old(out).len()
+    {
+        put(&mut out, to +% t, get(&xs, from +% t));
+    }
+}
+
+/// The covariances of components of their own, `size` numbers each, from their scatter.
+fn own_covariances(b: &Base, s: &[f64], size: usize, masses: &[f64], old_ones: &[f64]) -> Result<
+    Vec<f64>,
+    Error,
+>
+    uses alloc
+{
+    let mut out = ml_vec::copied(&old_ones)?;
+    let mut one = filled(size, 0.0)?;
+    for c in 0..masses.len() {
+        if masses[c] >= LOST {
+            copy_part(&s, c *% size, size, &mut one, 0);
+            divide(&mut one, &b.prior, masses[c]);
+            if is_spherical(b.form) {
+                put(&mut out, c, ml_sum::sum(&one) / size as% f64);
+            } else {
+                copy_part(&one, 0, size, &mut out, c *% size);
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// The sums over the components of their scatter.
+fn add_scatter(s: &[f64], size: usize, terms: &mut [f64], out: &mut [f64])
+    ensures out.len() == old(out).len()
+{
+    for t in 0..out.len()
+        invariant out.len() == old(out).len()
+        invariant terms.len() == old(terms).len()
+    {
+        for c in 0..terms.len()
+            invariant terms.len() == old(terms).len()
+        {
+            terms[c] = get(&s, c *% size +% t);
+        }
+        out[t] = ml_sum::sum(&terms);
+    }
+}
+
+/// The covariance that all components share.
+fn tied_covariance(b: &Base, s: &[f64], size: usize) -> Result<Vec<f64>, Error>
+    uses alloc
+{
+    let mut out = filled(size, 0.0)?;
+    let mut terms = filled(b.count, 0.0)?;
+    add_scatter(&s, size, &mut terms, &mut out);
+    divide(&mut out, &b.prior, b.panels.rows as% f64);
+    Ok(out)
+}
+
+/// Put back the means of components without mass.
+fn keep_means(masses: &[f64], old_ones: &[f64], cols: usize, means: &mut [f64]) {
+    for c in 0..masses.len()
+        invariant means.len() == old(means).len()
+    {
+        if !(masses[c] >= LOST) {
+            copy_part(&old_ones, c *% cols, cols, &mut means, c *% cols);
+        }
+    }
+}
+
+/// The mixture with the largest objective for the shares `parts`. `before` gives its means as places
+/// to sum from, and stands for components that lose their rows.
+fn maximize(b: &Base, parts: &[f64], before: &Mixture) -> Result<Mixture, Error>
+    uses alloc
+{
+    let mut a = centred(&b.panels, &parts, b.count, &before.means.data)?;
+    let cols = b.panels.cols;
+    keep_means(&a.masses, &before.means.data, cols, &mut a.means);
+    let s = scatter(&b.panels, &parts, b.count, &a.means, is_full(b.form))?;
+    let covariances = if is_tied(b.form) {
+        tied_covariance(&b, &s, cols *% cols)?
+    } else {
+        own_covariances(
+            &b,
+            &s,
+            if is_full(b.form) { cols *% cols } else { cols },
+            &a.masses,
+            &before.covariances,
+        )?
+    };
+    finish_mixture(&b, &mut a, covariances)
+}
+
+/// The weights from the masses.
+fn weigh(weights: &mut [f64], rows: f64) {
+    for c in 0..weights.len()
+        invariant weights.len() == old(weights).len()
+    {
+        weights[c] = if weights[c] >= LOST { weights[c] / rows } else { 0.0 };
+    }
+}
+
+fn finish_mixture(b: &Base, a: &mut Centred, covariances: Vec<f64>) -> Result<Mixture, Error>
+    uses alloc
+{
+    let mut weights = ml_vec::copied(&a.masses)?;
+    weigh(&mut weights, b.panels.rows as% f64);
+    let data = mem_replace(&mut a.means, vec_new());
+    let means = ml_matrix::from_vec(data, b.count, b.panels.cols)?;
+    Ok(Mixture { form: b.form, weights: weights, means: means, covariances: covariances })
+}
+
+/// A run and where it ended.
+struct Path {
+    mixture: Mixture,
+    log_likelihoods: Vec<f64>,
+    objectives: Vec<f64>,
+    iterations: usize,
+    converged: bool,
+}
+
+/// `xs[j] = 1 / sqrt(xs[j])`.
+fn invert_roots(xs: &mut [f64])
+    ensures xs.len() == old(xs).len()
+{
+    for j in 0..xs.len()
+        invariant xs.len() == old(xs).len()
+    {
+        xs[j] = 1.0 / f64_sqrt(xs[j]);
+    }
+}
+
+/// Whether the covariance `a` of `rows` rows is nonsingular beyond its rounding errors. That it has
+/// a triangular factor does not show this, because a rounded singular matrix can have one.
+fn is_clear(a: Matrix, rows: usize) -> Result<bool, Error>
+    uses alloc
+{
+    let mut ones = a;
+    let mut roots = ml_matrix::diagonal_of(&ones)?;
+    invert_roots(&mut roots);
+    ml_matrix_columns::scale_columns(&mut ones, &roots)?;
+    ml_matrix_columns::scale_rows(&mut ones, &roots)?;
+    let p = ml_cholesky_pivoted::factor(&ones, ml_linalg::rank_tolerance(rows, ones.cols))?;
+    Ok(p.rank == ones.cols)
+}
+
+/// `Error::Domain` when a covariance matrix is singular. Variances alone are tested later.
+fn refuse_singular(b: &Base, m: &Mixture) -> Result<(), Error>
+    uses alloc
+{
+    if !is_full(m.form) {
+        return Ok(());
+    }
+    let cols = b.panels.cols;
+    let size = cols *% cols;
+    let count = if is_tied(m.form) { 1 } else { b.count };
+    for c in 0..count {
+        let mut a = zeros(cols, cols)?;
+        copy_part(&m.covariances, c *% size, size, &mut a.data, 0);
+        let clear = is_clear(a, b.panels.rows)?;
+        if !clear {
+            return Err(Error::Domain);
+        }
+    }
+    Ok(())
+}
+
+/// Compute the shares for `m`, and add its log likelihood and objective to the lists.
+fn look(
+    b: &Base,
+    m: &Mixture,
+    parts: &mut [f64],
+    logs: &mut [f64],
+    log_likelihoods: &mut Vec<f64>,
+    objectives: &mut Vec<f64>,
+) -> Result<(), Error>
+    uses alloc
+{
+    let p = prepared(&m, &b.prior)?;
+    refuse_singular(&b, &m)?;
+    let l = expect(&b.panels, &p.ready, &mut parts, &mut logs)?;
+    push(&mut log_likelihoods, l)?;
+    push(&mut objectives, l - p.penalty)?;
+    Ok(())
+}
+
+fn walk(b: &Base, start: Mixture, steps: usize, tolerance: f64) -> Result<Path, Error>
+    uses alloc
+{
+    let mut parts = room(&b.panels, b.count)?;
+    let mut logs = filled(b.panels.rows, 0.0)?;
+    let mut now = start;
+    let mut log_likelihoods: Vec<f64> = vec_new();
+    let mut objectives: Vec<f64> = vec_new();
+    let mut converged: bool = false;
+    let mut iterations: usize = 0;
+    look(&b, &now, &mut parts, &mut logs, &mut log_likelihoods, &mut objectives)?;
+    for s in 0..steps {
+        let next = maximize(&b, &parts, &now)?;
+        now = next;
+        look(&b, &now, &mut parts, &mut logs, &mut log_likelihoods, &mut objectives)?;
+        iterations = s +% 1;
+        let gain = get(&objectives, iterations) - get(&objectives, s);
+        if gain <= tolerance * b.panels.rows as% f64 {
+            converged = true;
+            break;
+        }
+    }
+    Ok(
+        Path {
+            mixture: now,
+            log_likelihoods: log_likelihoods,
+            objectives: objectives,
+            iterations: iterations,
+            converged: converged,
+        },
+    )
+}
+
+/// Set the shares of rows that are wholly in their clusters.
+fn set_shares(parts: &mut [f64], labels: &[usize], count: usize) {
+    for i in 0..labels.len()
+        invariant parts.len() == old(parts).len()
+    {
+        put(&mut parts, (i / 8) *% (8 *% count) +% 8 *% labels[i] +% i % 8, 1.0);
+    }
+}
+
+/// Add the diagonal matrix with the diagonal `v`, or `v` itself.
+fn push_wide(out: &mut Vec<f64>, v: &[f64], full: bool) -> Result<(), Error>
+    uses alloc
+{
+    if !full {
+        return ml_vec::extend(&mut out, &v);
+    }
+    for i in 0..v.len() {
+        for j in 0..v.len() {
+            push(&mut out, if i == j { v[i] } else { 0.0 })?;
+        }
+    }
+    Ok(())
+}
+
+/// What a component without rows would keep: a covariance with the variances of all rows.
+fn wide_covariances(b: &Base) -> Result<Vec<f64>, Error>
+    uses alloc
+{
+    if is_spherical(b.form) {
+        let mean = ml_sum::sum(&b.variances) / b.variances.len() as% f64;
+        return filled(b.count, mean);
+    }
+    let mut out: Vec<f64> = vec_new();
+    for _c in 0..b.count {
+        push_wide(&mut out, &b.variances, is_full(b.form))?;
+    }
+    Ok(out)
+}
+
+/// The mixture for the clusters of k-means. Its centres are in the units that k-means saw.
+fn begin(b: &Base, k: &mut Means, units: &[f64]) -> Result<Mixture, Error>
+    uses alloc
+{
+    let mut centres = zeros(0, 0)?;
+    centres = mem_replace(&mut k.centres, centres);
+    ml_matrix_columns::scale_columns(&mut centres, &units)?;
+    let covariances = wide_covariances(&b)?;
+    let weights = filled(b.count, 0.0)?;
+    let near = Mixture { form: b.form, weights: weights, means: centres, covariances: covariances };
+    let mut parts = room(&b.panels, b.count)?;
+    set_shares(&mut parts, &k.clusters.labels, b.count);
+    maximize(&b, &parts, &near)
+}
+
+/// The units of the columns for k-means.
+fn units_of(b: &Base) -> Result<Vec<f64>, Error>
+    uses alloc
+{
+    if is_spherical(b.form) {
+        return filled(b.variances.len(), 1.0);
+    }
+    let mut units = ml_vec::copied(&b.variances)?;
+    take_roots(&mut units);
+    Ok(units)
+}
+
+fn take_roots(xs: &mut [f64]) {
+    for j in 0..xs.len()
+        invariant xs.len() == old(xs).len()
+    {
+        xs[j] = f64_sqrt(xs[j]);
+    }
+}
+
+fn finish(points: &Matrix, p: Path, run: usize, finals: Vec<f64>) -> Result<Fit, Error>
+    uses alloc
+{
+    let mut own = p;
+    let mut s = shares(&own.mixture, &points)?;
+    let clusters = assigned(&s.shares)?;
+    let free = parameters(own.mixture.form, own.mixture.means.rows, points.cols);
+    let empty = zeros(0, 0)?;
+    let parts = mem_replace(&mut s.shares, empty);
+    let nothing = zeros(0, 0)?;
+    let means = mem_replace(&mut own.mixture.means, nothing);
+    let weights = mem_replace(&mut own.mixture.weights, vec_new());
+    let covariances = mem_replace(&mut own.mixture.covariances, vec_new());
+    let log_likelihoods = mem_replace(&mut own.log_likelihoods, vec_new());
+    let objectives = mem_replace(&mut own.objectives, vec_new());
+    Ok(
+        Fit {
+            mixture: Mixture {
+                form: own.mixture.form,
+                weights: weights,
+                means: means,
+                covariances: covariances,
+            },
+            clusters: clusters,
+            shares: parts,
+            log_likelihoods: log_likelihoods,
+            objectives: objectives,
+            iterations: own.iterations,
+            converged: own.converged,
+            parameters: free,
+            bic: bic(s.log_likelihood, free, points.rows),
+            aic: aic(s.log_likelihood, free),
+            run: run,
+            finals: finals,
+        },
+    )
+}
+
+fn last(xs: &[f64]) -> f64 {
+    if xs.len() > 0 { xs[xs.len() - 1] } else { -ml_real::INFINITY }
+}
+
+fn run_once(b: &Base, scaled: &Matrix, units: &[f64], plan: Plan, r: &mut Rng) -> Result<
+    Path,
+    Error,
+>
+    uses alloc
+{
+    let how = ml_cluster_means::Plan {
+        count: plan.count,
+        runs: 1,
+        steps: 300,
+        trials: usual_trials(plan.count),
+        accelerated: true,
+    };
+    let mut k = ml_cluster_means::fit(&scaled, how, &mut r)?;
+    let start = begin(&b, &mut k, &units)?;
+    walk(&b, start, plan.steps, plan.tolerance)
+}
+
+pub fn fit(points: &Matrix, plan: Plan, r: &mut Rng) -> Result<Fit, Error> {
+    if plan.runs == 0 {
+        return Err(Error::Domain);
+    }
+    let b = base(&points, plan)?;
+    let units = units_of(&b)?;
+    let mut scaled = ml_matrix::copied(&points)?;
+    ml_matrix_columns::divide_columns(&mut scaled, &units)?;
+    let first = run_once(&b, &scaled, &units, plan, &mut r)?;
+    let mut best = first;
+    let mut at: usize = 0;
+    let mut finals: Vec<f64> = vec_new();
+    push(&mut finals, last(&best.objectives))?;
+    for i in 1..plan.runs {
+        let next = run_once(&b, &scaled, &units, plan, &mut r)?;
+        push(&mut finals, last(&next.objectives))?;
+        if last(&next.objectives) > last(&best.objectives) {
+            best = next;
+            at = i;
+        }
+    }
+    finish(&points, best, at, finals)
+}
+
+fn is_form(a: Covariance, b: Covariance) -> bool {
+    is_tied(a) == is_tied(b) && is_full(a) == is_full(b) && is_spherical(a) == is_spherical(b)
+}
+
+pub fn fit_from(points: &Matrix, start: &Mixture, plan: Plan) -> Result<Fit, Error> {
+    let b = base(&points, plan)?;
+    if start.means.rows != plan.count || !is_form(start.form, plan.form) {
+        return Err(Error::Domain);
+    }
+    let weights = ml_vec::copied(&start.weights)?;
+    let means = ml_matrix::copied(&start.means)?;
+    let covariances = ml_vec::copied(&start.covariances)?;
+    let m = Mixture { form: plan.form, weights: weights, means: means, covariances: covariances };
+    let p = walk(&b, m, plan.steps, plan.tolerance)?;
+    let mut finals: Vec<f64> = vec_new();
+    push(&mut finals, last(&p.objectives))?;
+    finish(&points, p, 0, finals)
+}

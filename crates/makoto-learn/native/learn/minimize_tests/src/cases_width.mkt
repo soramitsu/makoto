@@ -1,0 +1,365 @@
+use cases_land::{ENDS, GAINS, GROUPS, Land, PROJECTED, UPHILL, explore, land};
+use cases_look::{
+    Look,
+    at,
+    begins,
+    cost_at,
+    count,
+    equal_points,
+    even,
+    exact,
+    middle,
+    part,
+    play,
+    repeated,
+    row,
+    row_is,
+    travel,
+    whole,
+};
+use learn_failure::{cloned, made, put, refuse};
+use learn_minimize::minimize;
+use learn_minimize_big_shared::Stop;
+use learn_minimize_block_model::Observation;
+use learn_minimize_block_number::magnitude;
+use learn_minimize_block_visited::{Visited, key};
+use ml_error::Error;
+use ml_text::equal;
+
+pub fn width_tests(r: &mut Report, run: bool) -> Result<bool, Failure> {
+    if run {
+        each(&mut r)?;
+    }
+    Ok(run)
+}
+
+fn each(r: &mut Report) -> Result<(), Failure>
+    uses io, alloc
+{
+    projected_probes_balance_full_width_axes_and_follow_the_contrast(&mut r)?;
+    mixed_spans_take_exact_downhill_steps_in_a_balanced_batch(&mut r)?;
+    mixed_groups_cover_a_full_width_box_including_the_short_final_group(&mut r)?;
+    rough_search_keeps_each_measured_coordinate_improvement(&mut r)?;
+    uniform_word_probes_match_the_full_width_path(&mut r)?;
+    uniform_fits_match_full_width_steps_across_the_signed_limit(&mut r)?;
+    scaled_coordinate_step_preserves_the_word_boundary(&mut r)?;
+    equal_weighted_keys_preserve_distinct_rows_across_wraparound_and_growth(&mut r)?;
+    distinct_keys_in_one_bucket_survive_growth(&mut r)?;
+    Ok(())
+}
+
+/// A power of two.
+fn pow2(n: u32) -> u128
+    requires n < 128
+{
+    1u128 <<% n
+}
+
+fn projected_probes_balance_full_width_axes_and_follow_the_contrast(r: &mut Report) -> Result<
+    (),
+    Failure,
+>
+    uses io, alloc
+{
+    let top: u128 = u128::MAX;
+    let base: u128 = top - 1_000;
+    let some: [u128; 2] = [top, 0];
+    let spans = repeated(&some, 320)?;
+    let some_center: [u128; 2] = [pow2(127), 0];
+    let center = repeated(&some_center, 320)?;
+    let radius: u128 = part(magnitude(top), 0.035);
+    let mut o: Land = land(PROJECTED, base, 0);
+    let m = explore(&mut r, &spans, 100, Some(base - 1), &mut o)?;
+    let mut good: bool = m.end.stop == Stop::Target && m.end.evaluations == 81;
+    good = good && exact(&m, 64, 80, &center, radius) && even(&m, 64, 80, &center, radius);
+    good = good
+        && m.end.input.len() == 640
+        && at(&m, 80, 0) > pow2(127)
+        && row_is(&m, 80, &m.end.input);
+    let prefix = explore(&mut r, &spans, 72, None, &mut o)?;
+    good = good && begins(&prefix, &m, 72);
+    // Keep the best measurement even if the fitted center loses. The second batch must still
+    // explore around that center, with a new radius.
+    let mut up: Land = land(UPHILL, base, 0);
+    let walk = explore(&mut r, &spans, 97, None, &mut up)?;
+    good = good && row_is(&walk, 0, &walk.end.input) && cost_at(&walk, 80) > walk.end.value;
+    good = good && row_is(&walk, 80, &m.end.input);
+    let next: u128 = whole(magnitude(top) * (0.035 / (1.0 + 34.0 / 320.0)));
+    let anchor = row(&walk, 80)?;
+    good = good && exact(&walk, 81, 97, &anchor, next) && even(&walk, 81, 97, &anchor, next);
+    // A failure in the middle of a batch.
+    let mut bad: Land = land(PROJECTED, base, 0);
+    bad.fail_at = 75;
+    let text = refuse(Error::Domain, "probe failed");
+    bad.fail = cloned(&text.text)?;
+    let end = minimize(&spans, 100, None, &mut bad);
+    let stopped: bool = match end {
+        Ok(_) => false,
+        Err(f) => equal(&f.text, "probe failed"),
+    };
+    good = good && stopped && bad.calls == 75;
+    r.expect("projected_probes_balance_full_width_axes_and_follow_the_contrast", good);
+    Ok(())
+}
+
+fn mixed_spans_take_exact_downhill_steps_in_a_balanced_batch(r: &mut Report) -> Result<(), Failure>
+    uses io, alloc
+{
+    let some: [u128; 5] = [0, pow2(39), pow2(48), pow2(72), u128::MAX];
+    let spans = repeated(&some, 80)?;
+    let none: Vec<u128> = vec_new();
+    let m = play(&mut r, &spans, 81, None, "1=1000 14=990 65=1010 *=1001", &none)?;
+    // Only the first balanced probe costs nine more. Every active contrast has magnitude nine,
+    // pointing away from that probe.
+    let norm = f64_sqrt(9.0 * 9.0 * 320.0 / 16.0);
+    let mut good: bool = true;
+    for j in 0..spans.len() {
+        let mid: u128 = spans[j] / 2 + spans[j] % 2;
+        let probe: u128 = at(&m, 64, j);
+        let radius: u128 = part(magnitude(spans[j]), 0.035);
+        let distance: u128 = if probe > mid { probe - mid } else { mid - probe };
+        let step: u128 = whole(magnitude(spans[j]) * 0.09 * 9.0 / norm);
+        let expected: u128 = if probe > mid { mid -% step } else { mid +% step };
+        good = good && distance == radius && at(&m, 80, j) == expected;
+    }
+    r.expect("mixed_spans_take_exact_downhill_steps_in_a_balanced_batch", good);
+    Ok(())
+}
+
+fn mixed_groups_cover_a_full_width_box_including_the_short_final_group(r: &mut Report) -> Result<
+    (),
+    Failure,
+>
+    uses io, alloc
+{
+    let target: u128 = pow2(127) +% pow2(126);
+    let spans = made(640, u128::MAX)?;
+    let mut o: Land = land(GROUPS, target, 0);
+    let m = explore(&mut r, &spans, 1024, Some(1), &mut o)?;
+    let goal = made(640, target)?;
+    let good: bool = m.end.stop == Stop::Target && equal_points(&m.end.input, &goal);
+    r.expect("mixed_groups_cover_a_full_width_box_including_the_short_final_group", good);
+    Ok(())
+}
+
+fn rough_search_keeps_each_measured_coordinate_improvement(r: &mut Report) -> Result<(), Failure>
+    uses io, alloc
+{
+    let spans = made(40, u128::MAX)?;
+    let mut o: Land = land(GAINS, u128::MAX, 0);
+    let m = explore(&mut r, &spans, 40, Some(7), &mut o)?;
+    let mut good: bool = m.end.stop == Stop::Target && m.end.evaluations == 16;
+    good = good && cost_at(&m, 13) == 9 && cost_at(&m, 14) == 8 && cost_at(&m, 15) == 7;
+    r.expect("rough_search_keeps_each_measured_coordinate_improvement", good);
+    Ok(())
+}
+
+/// Whether the points of `b` are those of `a` and one more coordinate 0. The extra pinned axis
+/// forces the general arithmetic without changing the movable axes or their order.
+fn padded(a: &Look, b: &Look, d: usize) -> bool {
+    if count(&a) != count(&b) || a.end.input.len() != d || b.end.input.len() != d +% 1 {
+        return false;
+    }
+    for i in 0..count(&a) {
+        for j in 0..d {
+            if at(&a, i, j) != at(&b, i, j) {
+                return false;
+            }
+        }
+        if at(&b, i, d) != 0 {
+            return false;
+        }
+    }
+    true
+}
+
+fn uniform_word(r: &mut Report, span: u128) -> Result<(), Failure>
+    uses io, alloc
+{
+    let none: Vec<u128> = vec_new();
+    let mut spans = made(320, span)?;
+    let narrow = play(
+        &mut r,
+        &spans,
+        165,
+        None,
+        "1=1000 2-11=1010 12=910 20=900 21=975 31=1006 *=995%17",
+        &none,
+    )?;
+    put(&mut spans, 0)?;
+    let wide = play(
+        &mut r,
+        &spans,
+        165,
+        None,
+        "1=1000 2-11=1010 12=910 20=900 21=975 31=1006 *=995%17",
+        &none,
+    )?;
+    let good: bool = count(&narrow) == 165 && padded(&narrow, &wide, 320);
+    r.expect("uniform_word_probes_match_the_full_width_path", good);
+    Ok(())
+}
+
+fn uniform_word_probes_match_the_full_width_path(r: &mut Report) -> Result<(), Failure>
+    uses io, alloc
+{
+    uniform_word(&mut r, pow2(48) -% 1)?;
+    uniform_word(&mut r, u64::MAX as u128)
+}
+
+fn uniform_fit(r: &mut Report, span: u128) -> Result<(), Failure>
+    uses io, alloc
+{
+    let none: Vec<u128> = vec_new();
+    let mut spans = made(320, span)?;
+    let compact = play(&mut r, &spans, 256, None, "1=1000 14=990 2-64=1001 *=1002%31*13", &none)?;
+    put(&mut spans, 0)?;
+    let full = play(&mut r, &spans, 256, None, "1=1000 14=990 2-64=1001 *=1002%31*13", &none)?;
+    let mid = made(320, span / 2 + span % 2)?;
+    let mut good: bool = compact.end.evaluations == 256 && full.end.evaluations == 256;
+    good = good && exact(&compact, 64, 65, &mid, part(magnitude(span), 0.035));
+    good = good && padded(&compact, &full, 320);
+    r.expect("uniform_fits_match_full_width_steps_across_the_signed_limit", good);
+    Ok(())
+}
+
+fn uniform_fits_match_full_width_steps_across_the_signed_limit(r: &mut Report) -> Result<
+    (),
+    Failure,
+>
+    uses io, alloc
+{
+    let limit: u128 = (i64::MAX / 2) as u128;
+    uniform_fit(&mut r, pow2(48) -% 1)?;
+    uniform_fit(&mut r, limit -% 1)?;
+    uniform_fit(&mut r, limit)?;
+    uniform_fit(&mut r, limit + 1)?;
+    uniform_fit(&mut r, u64::MAX as u128)
+}
+
+fn scaled_step(r: &mut Report, span: u128, above: bool, below: bool) -> Result<(), Failure>
+    uses io, alloc
+{
+    let spans = made(384, span)?;
+    let center = made(384, span / 2)?;
+    let mut o: Land = land(ENDS, span, span / 2);
+    let costs: [u128; 6] = [10, 20, 30, 0, 0, 11];
+    o.other = cloned(&costs)?;
+    let m = explore(&mut r, &spans, 49, None, &mut o)?;
+    let expected: u128 = learn_minimize_block_number::step_size(magnitude(span) * (29.0 / 64.0));
+    let word: u128 = pow2(64);
+    let mut good: bool = (expected > word) == above && (expected < word) == below;
+    good = good && travel(&m, 48, &center) == expected;
+    r.expect("scaled_coordinate_step_preserves_the_word_boundary", good);
+    Ok(())
+}
+
+fn scaled_coordinate_step_preserves_the_word_boundary(r: &mut Report) -> Result<(), Failure>
+    uses io, alloc
+{
+    // With 384 axes the slow period is 256. At call 49 the multiplier is
+    // (1 - 0.5 * 48 / 256) / 2 = 29 / 64. The spans are one float spacing apart, so the middle
+    // step is exactly 2^64.
+    let middle: u128 = pow2(70) / 29;
+    scaled_step(&mut r, middle -% 8192, false, true)?;
+    scaled_step(&mut r, middle, false, false)?;
+    scaled_step(&mut r, middle +% 8192, true, false)
+}
+
+/// The slot where the search for a key starts in a table of 1024 slots: the private Rust function
+/// `Visited::bucket`.
+fn bucket(key: u128) -> u64 {
+    let top: u64 = (key >> 64) as u64;
+    let folded: u64 = (key as% u64) ^ ((top <<% 23) | (top >> 41));
+    (folded *% 0x9e3779b97f4a7c15) >> 54
+}
+
+/// The two coordinates of the point `n` whose weighted sum is `key`.
+fn colliding(key: u128, n: u128) -> Result<Vec<u128>, Failure>
+    uses alloc
+{
+    let y: u128 = key +% n +% 1;
+    let x: [u128; 2] = [key -% 3 *% y, y];
+    cloned(&x)
+}
+
+/// Enter `x` as the next row.
+fn log(rows: &mut Vec<Observation>, x: Vec<u128>) -> Result<(), Failure>
+    uses alloc
+{
+    put(&mut rows, Observation { input: x, value: 1, index: None })
+}
+
+fn equal_weighted_keys_preserve_distinct_rows_across_wraparound_and_growth(
+    r: &mut Report,
+) -> Result<(), Failure>
+    uses io, alloc
+{
+    // Start in the last slot at every power of two up to 1024. Distinct pairs have the same
+    // weighted sum modulo 2^128.
+    let mut start: u128 = 4096;
+    for k in 0..4096usize {
+        if start == 4096 && bucket(k as u128) == 1023 {
+            start = k as u128;
+        }
+    }
+    let mut good: bool = start < 4096;
+    let mut rows: Vec<Observation> = vec_new();
+    let mut seen = Visited::new(1)?;
+    for n in 0..257usize {
+        let x = colliding(start, n as u128)?;
+        good = good && key(&x) == start && !seen.contains(&rows, &x, start);
+        let new: bool = seen.insert(&rows, &x, start)?;
+        let copy = cloned(&x)?;
+        log(&mut rows, copy)?;
+        // Duplicates at half load must leave the row numbers intact.
+        let again: bool = seen.insert(&rows, &x, start)?;
+        good = good && new && !again;
+    }
+    for n in 0..257usize {
+        let x = colliding(start, 256 -% (n as u128))?;
+        let known: bool = seen.contains(&rows, &x, start);
+        let again: bool = seen.insert(&rows, &x, start)?;
+        good = good && known && !again;
+    }
+    let x = colliding(start, 257)?;
+    good = good && !seen.contains(&rows, &x, start);
+    r.expect("equal_weighted_keys_preserve_distinct_rows_across_wraparound_and_growth", good);
+    Ok(())
+}
+
+/// A key whose two words cancel each other in the hash.
+fn folded(h: usize) -> u128 {
+    let w: u64 = h as u64;
+    let turned: u64 = (w <<% 23) | (w >> 41);
+    ((w as u128) <<% 64) | (turned as u128)
+}
+
+fn distinct_keys_in_one_bucket_survive_growth(r: &mut Report) -> Result<(), Failure>
+    uses io, alloc
+{
+    let mut good: bool = true;
+    let mut rows: Vec<Observation> = vec_new();
+    let mut seen = Visited::new(1)?;
+    for h in 0..257usize {
+        let k: u128 = folded(h);
+        good = good && bucket(k) == 0;
+        let x: [u128; 1] = [k];
+        let new: bool = seen.insert(&rows, &x, k)?;
+        good = good && new;
+        let copy = cloned(&x)?;
+        log(&mut rows, copy)?;
+    }
+    for h in 0..257usize {
+        let k: u128 = folded(h);
+        let x: [u128; 1] = [k];
+        let known: bool = seen.contains(&rows, &x, k);
+        let again: bool = seen.insert(&rows, &x, k)?;
+        good = good && known && !again;
+    }
+    let k: u128 = folded(257);
+    let x: [u128; 1] = [k];
+    good = good && !seen.contains(&rows, &x, k);
+    r.expect("distinct_keys_in_one_bucket_survive_growth", good);
+    Ok(())
+}

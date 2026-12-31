@@ -1,0 +1,340 @@
+use ml_real::{INFINITY, NAN, is_nan, power_of_two};
+use ml_stats::present;
+use ml_stats_order::{order, select};
+use ml_stats_sums::{ZERO, collect, difference, larger, number, plain, settled, unit};
+use ml_student::sf_quantile;
+use ml_sum::{Pair, pair_add, pair_div, pair_mul, pair_sqrt, two_product, two_sum};
+use ml_vec::{copied, filled, push};
+
+/// The sums are computed again when the spread has fallen by this factor, 2^-20.
+const FALL: f64 = 9.5367431640625e-7;
+
+fn valid(alpha: f64) -> bool {
+    alpha > 0.0 && alpha < 1.0
+}
+
+pub fn critical_value(n: usize, alpha: f64, side: Side) -> f64 {
+    if !valid(alpha) {
+        return NAN;
+    }
+    if n < 3 {
+        return INFINITY;
+    }
+    let size = n as% f64;
+    let tails = match side {
+        Side::Both => 2.0,
+        Side::Low => 1.0,
+        Side::High => 1.0,
+    };
+    let t = sf_quantile(alpha / (tails * size), size - 2.0);
+    if !(t > 0.0) {
+        return 0.0;
+    }
+    if t > 1e100 {
+        return (size - 1.0) / f64_sqrt(size);
+    }
+    let t2 = two_product(t, t);
+    let below = pair_mul(plain(size), pair_add(plain(size - 2.0), t2));
+    let ratio = pair_div(t2, below);
+    pair_mul(plain(size - 1.0), pair_sqrt(ratio)).hi
+}
+
+/// Sums over the values that are left, in units of `2^exponent`, about `centre`, which is one of
+/// the values. For whole numbers they are therefore exact.
+#[derive(Copy)]
+struct Sums {
+    exponent: i32,
+    factor: f64,
+    centre: f64,
+    /// The sum of `x - centre` and of its square.
+    first: Pair,
+    second: Pair,
+    left: usize,
+}
+
+/// The sum of the squared distances from the mean.
+fn spread(s: Sums) -> Pair {
+    difference(s.second, pair_div(pair_mul(s.first, s.first), number(s.left)))
+}
+
+/// The largest magnitude among the values that are left.
+fn largest(xs: &[f64], gone: &[bool]) -> f64 {
+    let mut m = 0.0;
+    if xs.len() != gone.len() {
+        return m;
+    }
+    for i in 0..xs.len() {
+        if !gone[i] {
+            m = larger(m, xs[i]);
+        }
+    }
+    m
+}
+
+/// The value that is left and nearest to the mean, the first of equal ones, times `factor`.
+fn central(xs: &[f64], gone: &[bool], factor: f64, left: usize) -> f64 {
+    if xs.len() != gone.len() {
+        return 0.0;
+    }
+    let share = 1.0 / (left as% f64);
+    let mut mean = 0.0;
+    for i in 0..xs.len() {
+        if !gone[i] {
+            mean = mean + (xs[i] * factor) * share;
+        }
+    }
+    let mut best = 0.0;
+    let mut gap = INFINITY;
+    for i in 0..xs.len() {
+        if !gone[i] {
+            let y = xs[i] * factor;
+            let d = f64_abs(y - mean);
+            if d < gap {
+                gap = d;
+                best = y;
+            }
+        }
+    }
+    best
+}
+
+fn begin(xs: &[f64], gone: &[bool], left: usize) -> Sums {
+    let k = unit(largest(&xs, &gone));
+    let factor = power_of_two(0 -% k);
+    let c = central(&xs, &gone, factor, left);
+    let mut first = ZERO;
+    let mut second = ZERO;
+    if xs.len() == gone.len() {
+        for i in 0..xs.len() {
+            if !gone[i] {
+                let d = two_sum(xs[i] * factor, -c);
+                collect(&mut first, d);
+                collect(&mut second, pair_mul(d, d));
+            }
+        }
+    }
+    Sums {
+        exponent: k,
+        factor: factor,
+        centre: c,
+        first: settled(first),
+        second: settled(second),
+        left: left,
+    }
+}
+
+/// `x` less the centre.
+fn offset(s: Sums, x: f64) -> Pair {
+    two_sum(x * s.factor, -s.centre)
+}
+
+/// The sums without the value `x`.
+fn without(s: Sums, x: f64) -> Sums {
+    let d = offset(s, x);
+    let mut t = s;
+    t.first = difference(s.first, d);
+    t.second = difference(s.second, pair_mul(d, d));
+    t.left = s.left -% 1;
+    t
+}
+
+/// The distance of `x` from the mean in standard deviations.
+fn statistic(s: Sums, x: f64) -> f64 {
+    let d = difference(offset(s, x), pair_div(s.first, number(s.left)));
+    let q = pair_div(pair_mul(pair_mul(d, d), number(s.left -% 1)), spread(s));
+    pair_sqrt(q).hi
+}
+
+/// Whether `high` is farther from the mean than `low`, or as far with a lower row.
+fn takes_high(s: Sums, low: f64, low_row: usize, high: f64, high_row: usize) -> bool {
+    // The mean is `first / left`, so this is `left (low + high) - 2 first`.
+    let ends = pair_add(offset(s, low), offset(s, high));
+    let twice = Pair { hi: 2.0 * s.first.hi, lo: 2.0 * s.first.lo };
+    let w = difference(pair_mul(number(s.left), ends), twice);
+    if w.hi == 0.0 {
+        return high_row < low_row;
+    }
+    w.hi > 0.0
+}
+
+/// The rows that can be among the first `most` to go, from either end.
+struct Ends {
+    low: Vec<usize>,
+    high: Vec<usize>,
+}
+
+fn within_ends(x: f64, low: f64, high: f64) -> bool {
+    x <= low || x >= high
+}
+
+/// The rows with a value up to `low` or from `high` on.
+fn outer(xs: &[f64], low: f64, high: f64) -> Result<Vec<usize>, Error>
+    uses alloc
+{
+    let mut rows: Vec<usize> = vec_new();
+    for i in 0..xs.len() {
+        if within_ends(xs[i], low, high) {
+            push(&mut rows, i)?;
+        }
+    }
+    Ok(rows)
+}
+
+/// `sign * xs[rows[i]]`.
+fn gather(xs: &[f64], rows: &[usize], sign: f64, out: &mut [f64])
+    ensures out.len() == old(out).len()
+{
+    if rows.len() != out.len() {
+        return;
+    }
+    for i in 0..rows.len()
+        invariant out.len() == old(out).len()
+    {
+        if rows[i] < xs.len() {
+            out[i] = sign * xs[rows[i]];
+        }
+    }
+}
+
+fn follow(rows: &[usize], places: &[usize], out: &mut [usize]) {
+    if places.len() != out.len() {
+        return;
+    }
+    for i in 0..places.len() {
+        if i < out.len() && places[i] < rows.len() {
+            out[i] = rows[places[i]];
+        }
+    }
+}
+
+/// `rows` by increasing `sign * x`, and equal values by row.
+fn sorted_rows(xs: &[f64], rows: &[usize], sign: f64) -> Result<Vec<usize>, Error>
+    uses alloc
+{
+    let mut values = filled(rows.len(), 0.0)?;
+    gather(&xs, &rows, sign, &mut values);
+    let places = order(&values)?;
+    let mut out = filled(rows.len(), 0usize)?;
+    follow(&rows, &places, &mut out);
+    Ok(out)
+}
+
+/// `values` holds the elements of `xs` that are not NaN.
+fn ends(xs: &[f64], values: &[f64], most: usize) -> Result<Ends, Error>
+    uses alloc
+{
+    let n = values.len();
+    if most == 0 || most > n {
+        return Err(Error::Domain);
+    }
+    let mut own = copied(&values)?;
+    if n != own.len() {
+        return Err(Error::Shape);
+    }
+    let low = select(&mut own, most - 1);
+    let high = select(&mut own, n - most);
+    let rows = outer(&xs, low, high)?;
+    let up = sorted_rows(&xs, &rows, 1.0)?;
+    let down = sorted_rows(&xs, &rows, -1.0)?;
+    Ok(Ends { low: up, high: down })
+}
+
+fn mark_missing(xs: &[f64], gone: &mut [bool]) {
+    for i in 0..gone.len() {
+        gone[i] = i < xs.len() && is_nan(xs[i]);
+    }
+}
+
+fn mark(gone: &mut [bool], row: usize)
+    ensures gone.len() == old(gone).len()
+{
+    if row < gone.len() {
+        gone[row] = true;
+    }
+}
+
+/// Take away the most extreme value up to `most` times. `critical` of the steps is not set yet.
+fn trail(
+    xs: &[f64],
+    low: &[usize],
+    high: &[usize],
+    left: usize,
+    most: usize,
+    side: Side,
+    gone: &mut [bool],
+) -> Result<Vec<Step>, Error>
+    uses alloc
+{
+    let mut steps: Vec<Step> = vec_new();
+    let mut s = begin(&xs, &gone, left);
+    let mut start = spread(s).hi;
+    let mut a: usize = 0;
+    let mut b: usize = 0;
+    for _i in 0..most {
+        if a >= low.len() || b >= high.len() {
+            break;
+        }
+        let i = low[a];
+        let j = high[b];
+        if i >= xs.len() || j >= xs.len() {
+            break;
+        }
+        // The values that are left lie between these two.
+        if !(xs[i] < xs[j]) {
+            break;
+        }
+        let up = match side {
+            Side::Both => takes_high(s, xs[i], i, xs[j], j),
+            Side::Low => false,
+            Side::High => true,
+        };
+        let row = if up { j } else { i };
+        let x = xs[row];
+        push(&mut steps, Step { row: row, statistic: statistic(s, x), critical: INFINITY })?;
+        if up {
+            b = b +% 1;
+        } else {
+            a = a +% 1;
+        }
+        mark(&mut gone, row);
+        s = without(s, x);
+        // A wild value leaves the sums with the rounding errors of its size.
+        if !(spread(s).hi > FALL * start) {
+            s = begin(&xs, &gone, s.left);
+            start = spread(s).hi;
+        }
+    }
+    Ok(steps)
+}
+
+pub fn tried(xs: &[f64], gaps: bool, most: usize, side: Side, alpha: f64) -> Result<Trial, Error> {
+    let mut p = present(&xs)?;
+    if p.missing > 0 && !gaps {
+        return Err(Error::Domain);
+    }
+    if p.used < 3 || most == 0 || most > p.used - 2 || !valid(alpha) {
+        return Err(Error::Domain);
+    }
+    let e = ends(&xs, &p.values, most)?;
+    let mut gone = filled(xs.len(), false)?;
+    mark_missing(&xs, &mut gone);
+    let steps = trail(&xs, &e.low, &e.high, p.used, most, side, &mut gone)?;
+    let values = mem_replace(&mut p.values, vec_new());
+    Ok(Trial { values: values, steps: steps })
+}
+
+pub fn compare(steps: &mut [Step], n: usize, alpha: f64, side: Side) -> usize {
+    let mut last: usize = 0;
+    for i in 0..steps.len()
+        invariant steps.len() == old(steps).len()
+        invariant last <= i
+    {
+        let c = critical_value(n -% i, alpha, side);
+        let one = steps[i];
+        steps[i] = Step { row: one.row, statistic: one.statistic, critical: c };
+        if one.statistic > c {
+            last = i + 1;
+        }
+    }
+    last
+}

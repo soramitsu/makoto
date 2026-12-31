@@ -1,0 +1,124 @@
+use ml_erf::normal_tail;
+use ml_extended::{
+    complement,
+    exactly,
+    half,
+    ln_extended,
+    log1p_extended,
+    logarithm,
+    negated,
+    rounded,
+    times,
+    value,
+    whole,
+};
+use ml_ibeta::{beta_tail, beta_tail_near_zero, share};
+use ml_igamma::{gamma_tail, gamma_tail_near_zero};
+use ml_real::INFINITY;
+use ml_stats_sums::difference;
+use ml_sum::{pair_add, pair_div, pair_mul};
+
+/// Below this ratio the smaller share is a power.
+const NEAR: f64 = 1e-40;
+
+/// `1 - 2^-20`.
+const NEXT_TO_ONE: f64 = 0.9999990463256836;
+
+/// `2^-20`, the relative step for the derivative by the first parameter.
+const STEP: f64 = 9.5367431640625e-7;
+
+pub fn put(r: &mut Test, t: Tail) {
+    let p = rounded(t);
+    let l = logarithm(t);
+    r.p_value = if p > 1.0 { 1.0 } else { p };
+    r.ln_p = if l > 0.0 { 0.0 } else { l };
+}
+
+pub fn next_to_one(r: &Test) -> bool {
+    r.p_value > NEXT_TO_ONE
+}
+
+pub fn put_rest(r: &mut Test, rest: Tail) {
+    let q = value(rest);
+    let l = log1p_extended(negated(q));
+    r.ln_p = if q.hi > 0.0 { l.hi + l.lo } else { 0.0 };
+}
+
+fn at(a: f64, b: f64, u: Pair, v: Pair, upper: bool) -> Tail {
+    if u.hi <= 0.0 || v.hi <= 0.0 {
+        return whole((u.hi <= 0.0) == upper);
+    }
+    let r = u.hi / v.hi;
+    if r < NEAR || r > 1.0 / NEAR {
+        let l = difference(ln_extended(u), ln_extended(v));
+        return if r < NEAR {
+            beta_tail_near_zero(a, b, l, upper)
+        } else {
+            beta_tail_near_zero(b, a, negated(l), !upper)
+        };
+    }
+    beta_tail(a, b, share(u, v), upper)
+}
+
+pub fn beta_share(a: Pair, b: f64, u: Pair, v: Pair, upper: bool) -> Tail {
+    let t = at(a.hi, b, u, v, upper);
+    if a.lo == 0.0 || !(t.factor.hi > 0.0) {
+        return t;
+    }
+    // The change of the logarithm over a small step gives the derivative by `a`.
+    let next = a.hi + a.hi * STEP;
+    let s = at(next, b, u, v, upper);
+    if !(s.factor.hi > 0.0) {
+        return t;
+    }
+    let change = pair_add(difference(s.log, t.log), ln_extended(pair_div(s.factor, t.factor)));
+    let part = change.hi / (next - a.hi) * a.lo;
+    Tail { log: t.log, factor: pair_add(t.factor, times(t.factor, part)) }
+}
+
+pub fn student(d: Pair, squared: Pair, df: Pair, side: Alternative) -> Tail {
+    // Both tails together are the beta distribution at `df / (df + t^2)`.
+    let both = beta_share(times(df, 0.5), 0.5, pair_mul(df, squared), pair_mul(d, d), false);
+    match side {
+        Alternative::TwoSided => both,
+        Alternative::Greater => if d.hi < 0.0 { complement(half(both)) } else { half(both) },
+        Alternative::Less => if d.hi > 0.0 { complement(half(both)) } else { half(both) },
+    }
+}
+
+pub fn fisher(between: Pair, within: Pair, d1: f64, d2: Pair, upper: bool) -> Tail {
+    // The share of `within` comes first, because its parameter is the pair.
+    beta_share(times(d2, 0.5), 0.5 * d1, within, between, !upper)
+}
+
+pub fn chi_squared(x: Pair, df: f64) -> Tail {
+    let a = 0.5 * df;
+    let h = times(x, 0.5);
+    if !(h.hi > 0.0) {
+        return whole(true);
+    }
+    if h.hi == INFINITY {
+        return whole(false);
+    }
+    if h.hi < NEAR {
+        return gamma_tail_near_zero(a, ln_extended(h), true);
+    }
+    gamma_tail(a, h, true)
+}
+
+pub fn normal(z: Pair, side: Alternative) -> Tail {
+    match side {
+        Alternative::Greater => normal_tail(z, true),
+        Alternative::Less => normal_tail(z, false),
+        Alternative::TwoSided => {
+            let t = normal_tail(z, z.hi >= 0.0);
+            Tail { log: t.log, factor: times(t.factor, 2.0) }
+        }
+    }
+}
+
+pub fn doubled(lower: Tail, upper: Tail) -> Tail {
+    let a = value(lower);
+    let t = if a.hi < value(upper).hi { lower } else { upper };
+    Tail { log: t.log, factor: times(t.factor, 2.0) }
+}

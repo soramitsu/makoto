@@ -1,0 +1,214 @@
+use cmd_integer::put_decimal;
+use cmd_kind::put_kind;
+use cmd_value::{put_key, put_list, put_map, put_text, put_uint};
+use learn_exact_integer::bits;
+
+pub fn put_family(f: Family, b: &mut Buffer) {
+    match f {
+        Family::Auto => b.text("auto"),
+        Family::Constant => b.text("constant"),
+        Family::Affine => b.text("affine"),
+        Family::Polynomial => b.text("polynomial"),
+        Family::Piecewise => b.text("piecewise"),
+        Family::Table => b.text("table"),
+    }
+}
+
+pub fn put_error(n: BigInt, b: &mut Buffer) {
+    let mut digits = Buffer::new();
+    put_decimal(n, &mut digits);
+    if digits.data.len() > 40 {
+        b.text("at least 2^");
+        b.uint(bits(n) -% 1);
+    } else {
+        b.text(&digits.data);
+    }
+}
+
+pub fn put_kind_of(family: Family, leaves: &[Formula], b: &mut Buffer) {
+    let n = leaves.len();
+    match family {
+        Family::Piecewise => {
+            b.text("a piecewise model with ");
+            b.uint(n as u64);
+            b.text(" formulas");
+        }
+        Family::Table => {
+            b.text("a table with ");
+            b.uint(n as u64);
+            b.text(" cells");
+        }
+        Family::Polynomial => {
+            b.text("a polynomial model of degree ");
+            if n > 0 {
+                b.uint(leaves[0].degree() as u64);
+            }
+        }
+        Family::Affine => b.text("an affine model"),
+        _ => {
+            b.text("a ");
+            put_family(family, &mut b);
+            b.text(" model");
+        }
+    }
+}
+
+pub fn largest(models: &[Candidate]) -> usize {
+    if models.len() == 0 {
+        return 0;
+    }
+    let mut best: usize = 0;
+    for i in 0..models.len()
+        invariant models.len() > 0 ==> best < models.len()
+    {
+        if models[i].size >= models[best].size {
+            best = i;
+        }
+    }
+    best
+}
+
+pub fn put_errors(what: &[u8], count: usize, s: Score, b: &mut Buffer) {
+    b.text(&what);
+    b.text(": ");
+    b.uint(s.exact as u64);
+    b.text(" of ");
+    b.uint(count as u64);
+    b.text(" inputs exact, maximum error ");
+    put_decimal(s.max_error, &mut b);
+    b.text(", total error ");
+    put_decimal(s.total_error, &mut b);
+    b.text(".\n");
+}
+
+/// Append an integer as its decimal text.
+fn put_digits(n: BigInt, b: &mut Buffer)
+    uses alloc
+    ensures b.data.len() >= old(b).data.len()
+{
+    let mut digits = Buffer::new();
+    put_decimal(n, &mut digits);
+    put_text(&mut b, &digits.data);
+    if digits.full {
+        b.full = true;
+    }
+}
+
+fn put_formula(f: &Formula, b: &mut Buffer)
+    uses alloc
+    ensures b.data.len() >= old(b).data.len()
+{
+    put_map(&mut b, 3);
+    put_key(&mut b, "constant");
+    put_digits(f.constant, &mut b);
+    put_key(&mut b, "divisor");
+    put_digits(f.divisor, &mut b);
+    put_key(&mut b, "terms");
+    put_list(&mut b, f.terms.len());
+    for i in 0..f.terms.len()
+        invariant b.data.len() >= old(b).data.len()
+    {
+        put_map(&mut b, 2);
+        put_key(&mut b, "coefficient");
+        put_digits(f.terms[i].1, &mut b);
+        put_key(&mut b, "exponents");
+        put_powers(&f.terms[i].0, &mut b);
+    }
+}
+
+fn put_powers(powers: &[u8], b: &mut Buffer)
+    uses alloc
+    ensures b.data.len() >= old(b).data.len()
+{
+    put_list(&mut b, powers.len());
+    for j in 0..powers.len()
+        invariant b.data.len() >= old(b).data.len()
+    {
+        put_uint(&mut b, powers[j] as u64);
+    }
+}
+
+fn put_cut(m: &Model, k: usize, b: &mut Buffer)
+    uses alloc
+    requires k < m.branches.len()
+    ensures b.data.len() >= old(b).data.len()
+{
+    put_map(&mut b, 4);
+    put_key(&mut b, "largest_below");
+    put_digits(m.branches[k].cut.gap.0, &mut b);
+    put_key(&mut b, "limit");
+    put_digits(m.branches[k].cut.limit, &mut b);
+    put_key(&mut b, "smallest_above");
+    put_digits(m.branches[k].cut.gap.1, &mut b);
+    put_key(&mut b, "weights");
+    put_weights(&m.branches[k].cut.weights, &mut b);
+}
+
+fn put_weights(weights: &[BigInt], b: &mut Buffer)
+    uses alloc
+    ensures b.data.len() >= old(b).data.len()
+{
+    put_list(&mut b, weights.len());
+    for j in 0..weights.len()
+        invariant b.data.len() >= old(b).data.len()
+    {
+        put_digits(weights[j], &mut b);
+    }
+}
+
+/// Append the part of a model from number `k` on.
+fn put_tree(m: &Model, k: usize, fuel: usize, b: &mut Buffer)
+    uses alloc
+    ensures b.data.len() >= old(b).data.len()
+    decreases fuel
+{
+    let n = m.branches.len();
+    if k >= n {
+        if k - n < m.leaves.len() {
+            put_formula(&m.leaves[k - n], &mut b);
+        }
+        return;
+    }
+    if fuel == 0 {
+        return;
+    }
+    put_map(&mut b, 3);
+    put_key(&mut b, "above");
+    put_tree(&m, m.branches[k].above, fuel - 1, &mut b);
+    put_key(&mut b, "below");
+    put_tree(&m, m.branches[k].below, fuel - 1, &mut b);
+    put_key(&mut b, "cut");
+    put_cut(&m, k, &mut b);
+}
+
+pub fn put_models(models: &[Candidate], outputs: &Side, b: &mut Buffer) {
+    put_list(&mut b, models.len());
+    for i in 0..models.len()
+        invariant b.data.len() >= old(b).data.len()
+    {
+        put_map(&mut b, 6);
+        put_key(&mut b, "family");
+        let mut name = Buffer::new();
+        put_family(models[i].family, &mut name);
+        put_text(&mut b, &name.data);
+        put_key(&mut b, "formula");
+        put_tree(&models[i].model, 0, models[i].model.branches.len(), &mut b);
+        put_key(&mut b, "max_error");
+        put_digits(models[i].score.max_error, &mut b);
+        put_key(&mut b, "output");
+        if i < outputs.paths.len() {
+            put_text(&mut b, &outputs.paths[i]);
+        }
+        put_key(&mut b, "size");
+        put_uint(&mut b, models[i].size);
+        put_key(&mut b, "type");
+        let mut kind = Buffer::new();
+        if i < outputs.kinds.len() {
+            put_kind(outputs.kinds[i], &mut kind);
+        }
+        put_text(&mut b, &kind.data);
+        if name.full || kind.full {
+            b.full = true;
+        }
+    }
+}

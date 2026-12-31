@@ -1,0 +1,641 @@
+mod ml_bits;
+mod ml_buffer;
+mod ml_check;
+mod ml_codes;
+mod ml_crc;
+mod ml_decode;
+mod ml_deflate;
+mod ml_error;
+mod ml_files;
+mod ml_gzip;
+mod ml_huffman;
+mod ml_inflate;
+mod ml_match;
+mod ml_palette;
+mod ml_png;
+mod ml_random;
+mod ml_reader;
+mod ml_sort;
+mod ml_symbols;
+mod ml_text;
+mod ml_vec;
+mod ml_zlib;
+
+use ml_buffer::Buffer;
+use ml_check::Report;
+use ml_crc::{adler32, adler32_update, crc32, crc32_update};
+use ml_deflate::Level;
+use ml_error::{Error, status};
+use ml_files::{argument, read_file, write_file};
+use ml_huffman::lengths;
+use ml_png::{Color, density, encode, encode_titled, options};
+use ml_random::{Rng, below, seeded};
+use ml_text::equal;
+use ml_vec::{copied, extend, filled, push};
+
+/// Run every check, and write samples for `verify.py` into the directory of argument 1. With
+/// `serve` as argument 2, answer the requests that `verify.py` left there instead.
+fn main() -> u8
+    uses io, env, fs, alloc
+{
+    let mut r = Report::new();
+    let done = all(&mut r);
+    match done {
+        Ok(_) => r.finish(),
+        Err(e) => {
+            print_str("stopped by an error, status ");
+            print_uint(status(e) as u64);
+            println();
+            status(e)
+        }
+    }
+}
+
+fn all(r: &mut Report) -> Result<(), Error>
+    uses io, env, fs, alloc
+{
+    let directory = argument(1);
+    let mode = argument(2);
+    match mode {
+        Ok(_) => {
+            let d = directory?;
+            return serve(&d);
+        }
+        Err(_) => {}
+    }
+    check_sums(&mut r)?;
+    check_codes(&mut r);
+    check_round_trips(&mut r)?;
+    check_malformed(&mut r);
+    check_gzip(&mut r)?;
+    check_png(&mut r)?;
+    match directory {
+        Ok(d) => samples(&d),
+        Err(_) => Ok(()),
+    }
+}
+
+// Checksums
+
+fn check_sums(r: &mut Report) -> Result<(), Error>
+    uses io, alloc
+{
+    r.expect("crc32: nothing", crc32("") == 0);
+    r.expect("crc32: 123456789", crc32("123456789") == 0xcbf43926);
+    r.expect("adler32: nothing", adler32("") == 1);
+    r.expect("adler32: 123456789", adler32("123456789") == 0x091e01de);
+    // The largest bytes make both sums of the Adler-32 wrap often. 100000 bytes of 255 give
+    // 1 + 25500000 and 100000 + 255 * 5000050000, reduced by 65521.
+    let high = filled(100000, 255u8)?;
+    r.expect("adler32: 100000 bytes of 255", adler32(&high) == 345649196);
+    let mut g = seeded(7);
+    let mut data = filled(300, 0u8)?;
+    draw(&mut data, &mut g, 256);
+    let mut same = true;
+    for k in 0..=300usize {
+        if k <= data.len() {
+            let c = crc32(&data[0..k]);
+            let a = adler32(&data[0..k]);
+            same = same && crc32_update(c, &data[k..data.len()]) == crc32(&data);
+            same = same && adler32_update(a, &data[k..data.len()]) == adler32(&data);
+        }
+    }
+    r.expect("checksums: continued from every position", same);
+    Ok(())
+}
+
+// Huffman codes
+
+/// The length limit binds for Fibonacci frequencies, whose optimal code has a code of
+/// `n - 1` bits. The Kraft sum shows that the code is complete.
+fn check_codes(r: &mut Report)
+    uses io
+{
+    let mut freq: [u32; 19] = [0; 19];
+    let mut a: u32 = 1;
+    let mut b: u32 = 1;
+    for i in 0..19usize {
+        freq[i] = a;
+        let c: u32 = a +% b;
+        a = b;
+        b = c;
+    }
+    let mut lens: [u8; 19] = [0; 19];
+    lengths(&freq, 15, &mut lens);
+    r.expect("huffman: complete at 15 bits", kraft(&lens) == 32768 && longest(&lens) == 15);
+    lengths(&freq, 7, &mut lens);
+    r.expect("huffman: complete at 7 bits", kraft(&lens) == 32768 && longest(&lens) == 7);
+    let flat: [u32; 19] = [3; 19];
+    lengths(&flat, 5, &mut lens);
+    r.expect("huffman: complete for equal counts", kraft(&lens) == 32768 && longest(&lens) == 5);
+    let none: [u32; 19] = [0; 19];
+    lengths(&none, 7, &mut lens);
+    r.expect(
+        "huffman: two codes for no symbol",
+        lens[0] == 1 && lens[1] == 1 && kraft(&lens) == 32768,
+    );
+    let mut one: [u32; 19] = [0; 19];
+    one[5] = 9;
+    lengths(&one, 7, &mut lens);
+    r.expect(
+        "huffman: two codes for one symbol",
+        lens[0] == 1 && lens[5] == 1 && kraft(&lens) == 32768,
+    );
+}
+
+/// The sum of `2^(15 - length)` over the symbols with a code. It is 2^15 for a complete code.
+fn kraft(lens: &[u8]) -> u32 {
+    let mut n: u32 = 0;
+    for i in 0..lens.len() {
+        let bits: u32 = lens[i] as u32;
+        if bits > 0 && bits <= 15 {
+            n = n +% (1 << (15 - bits));
+        }
+    }
+    n
+}
+
+fn longest(lens: &[u8]) -> u8 {
+    let mut n: u8 = 0;
+    for i in 0..lens.len() {
+        if lens[i] > n {
+            n = lens[i];
+        }
+    }
+    n
+}
+
+// Round trips
+
+/// Bytes below `kinds` from the generator.
+fn draw(data: &mut [u8], g: &mut Rng, kinds: u64)
+    requires 1 <= kinds && kinds <= 256
+{
+    for i in 0..data.len() {
+        let x = below(&mut g, kinds);
+        data[i] = x as u8;
+    }
+}
+
+/// Repeat the first `period` bytes.
+fn repeated(data: &mut [u8], period: usize)
+    requires 1 <= period
+{
+    if period > data.len() {
+        return;
+    }
+    for i in period..data.len() {
+        data[i] = data[i - period];
+    }
+}
+
+fn check_round_trips(r: &mut Report) -> Result<(), Error>
+    uses io, alloc
+{
+    // Around the shortest and longest match, the window, a stored block and a decoder's window.
+    let sizes: [usize; 24] = [
+        0,
+        1,
+        2,
+        3,
+        4,
+        257,
+        258,
+        259,
+        260,
+        516,
+        517,
+        16383,
+        16384,
+        16385,
+        32767,
+        32768,
+        32769,
+        33026,
+        65019,
+        65020,
+        65021,
+        65535,
+        65536,
+        100001,
+    ];
+    let mut g = seeded(2027);
+    for s in 0..24usize {
+        let n: usize = sizes[s];
+        let zeros = filled(n, 0u8)?;
+        r.expect("round trip: zeros", survives(&zeros)?);
+        let mut data = filled(n, 0u8)?;
+        draw(&mut data, &mut g, 2);
+        r.expect("round trip: two values", survives(&data)?);
+        draw(&mut data, &mut g, 20);
+        r.expect("round trip: twenty values", survives(&data)?);
+        draw(&mut data, &mut g, 256);
+        r.expect("round trip: random bytes", survives(&data)?);
+        // Random bytes that repeat at the farthest distance, one before it and one behind it.
+        for k in 0..3usize {
+            let period: usize = 32767 + k;
+            if n >= period {
+                repeated(&mut data, period);
+                r.expect("round trip: a distant repetition", survives(&data)?);
+            }
+        }
+    }
+    // The second copy is found at the distance 32768 and not at 32769.
+    let mut data = filled(65536, 0u8)?;
+    draw(&mut data, &mut g, 256);
+    repeated(&mut data, 32768);
+    let packed = ml_deflate::compress(&data, Level::Default)?;
+    r.expect("matches: the farthest distance is used", packed.len() < 33500);
+    let mut data = filled(65538, 0u8)?;
+    draw(&mut data, &mut g, 256);
+    repeated(&mut data, 32769);
+    let packed = ml_deflate::compress(&data, Level::Default)?;
+    r.expect("matches: no distance beyond it", packed.len() > 65538);
+    // 258 bytes in at least 2 bits is the densest that the format allows.
+    let zeros = filled(1000000, 0u8)?;
+    let packed = ml_deflate::compress(&zeros, Level::Default)?;
+    r.expect("matches: the longest length is used", packed.len() < 1000);
+    Ok(())
+}
+
+/// Whether every level and framing gives the data back, exactly at the limit, and whether one
+/// byte less is refused.
+fn survives(data: &[u8]) -> Result<bool, Error>
+    uses alloc
+{
+    let n: usize = data.len();
+    let mut same = true;
+    for l in 0..3u32 {
+        let level = level_of(l);
+        let raw = ml_deflate::compress(&data, level)?;
+        let back = ml_inflate::decompress(&raw, n)?;
+        same = same && equal(&back, &data);
+        // The documented bound on the growth of data that do not compress.
+        same = same && raw.len() <= n +% 6 *% (n / 16384 +% 1);
+        if n > 0 {
+            let short = ml_inflate::decompress(&raw, n - 1);
+            same = same && failure(short) == Error::Limit;
+        }
+        let framed = ml_zlib::compress(&data, level)?;
+        let back = ml_zlib::decompress(&framed, n)?;
+        same = same && equal(&back, &data);
+        let framed = ml_gzip::compress(&data, level)?;
+        let back = ml_gzip::decompress(&framed, n)?;
+        same = same && equal(&back, &data);
+    }
+    Ok(same)
+}
+
+/// The error of a result, or `Error::Shape`, which no decoder returns, for a success.
+fn failure(done: Result<Vec<u8>, Error>) -> Error {
+    match done {
+        Ok(_) => Error::Shape,
+        Err(e) => e,
+    }
+}
+
+// Malformed streams
+
+/// `verify.py` has the malformed dynamic blocks, which it builds bit by bit.
+fn check_malformed(r: &mut Report)
+    uses io, alloc
+{
+    let b: [u8; 1] = [7];
+    r.expect(
+        "raw: a block type that does not exist",
+        failure(ml_inflate::decompress(&b, 9)) == Error::Format(0),
+    );
+    r.expect("raw: nothing", failure(ml_inflate::decompress("", 9)) == Error::Format(0));
+    let b: [u8; 5] = [1, 1, 0, 254, 254];
+    r.expect(
+        "raw: the length and its complement differ",
+        failure(ml_inflate::decompress(&b, 9)) == Error::Format(1),
+    );
+    let b: [u8; 6] = [1, 2, 0, 253, 255, 65];
+    r.expect(
+        "raw: a stored block that ends early",
+        failure(ml_inflate::decompress(&b, 9)) == Error::Format(6),
+    );
+    let b: [u8; 2] = [115, 4];
+    r.expect(
+        "raw: a fixed block that ends early",
+        failure(ml_inflate::decompress(&b, 9)) == Error::Format(2),
+    );
+    let b: [u8; 4] = [115, 4, 0, 0];
+    r.expect(
+        "raw: a byte behind the stream",
+        failure(ml_inflate::decompress(&b, 9)) == Error::Format(3),
+    );
+    let b: [u8; 3] = [115, 4, 0];
+    r.expect("raw: no room", failure(ml_inflate::decompress(&b, 0)) == Error::Limit);
+
+    let b: [u8; 9] = [120, 156, 115, 4, 0, 0, 66, 0, 66];
+    r.expect("zlib: a valid stream", failure(ml_zlib::decompress(&b, 1)) == Error::Shape);
+    let mut c = b;
+    c[0] = 121;
+    r.expect("zlib: another method", failure(ml_zlib::decompress(&c, 1)) == Error::Format(0));
+    let mut c = b;
+    c[1] = 157;
+    r.expect(
+        "zlib: a header that is no multiple of 31",
+        failure(ml_zlib::decompress(&c, 1)) == Error::Format(1),
+    );
+    let mut c = b;
+    c[1] = 187;
+    r.expect("zlib: a preset dictionary", failure(ml_zlib::decompress(&c, 1)) == Error::Format(1));
+    let mut c = b;
+    c[8] = 67;
+    r.expect("zlib: a wrong checksum", failure(ml_zlib::decompress(&c, 1)) == Error::Format(5));
+    r.expect(
+        "zlib: a checksum that ends early",
+        failure(ml_zlib::decompress(&b[0..8], 1)) == Error::Format(8),
+    );
+}
+
+// gzip
+
+fn check_gzip(r: &mut Report) -> Result<(), Error>
+    uses io, alloc
+{
+    let one = ml_gzip::compress("one,", Level::Default)?;
+    let two = ml_gzip::compress("two", Level::Stored)?;
+    let mut both = copied(&one)?;
+    extend(&mut both, &two)?;
+    r.expect("gzip: recognized", ml_gzip::is_gzip(&both) && !ml_gzip::is_gzip("a,b"));
+    let text = ml_gzip::decompress(&both, 7)?;
+    r.expect("gzip: two members", equal(&text, "one,two"));
+    r.expect(
+        "gzip: the limit covers all members",
+        failure(ml_gzip::decompress(&both, 6)) == Error::Limit,
+    );
+    let zeros: [u8; 5] = [0; 5];
+    extend(&mut both, &zeros)?;
+    let text = ml_gzip::decompress(&both, 7)?;
+    r.expect("gzip: padding", equal(&text, "one,two"));
+    let end: usize = both.len();
+    push(&mut both, 1)?;
+    r.expect(
+        "gzip: other bytes behind the file",
+        failure(ml_gzip::decompress(&both, 7)) == Error::Format(both.len()),
+    );
+    r.expect("gzip: an empty file", failure(ml_gzip::decompress("", 7)) == Error::Format(0));
+    r.expect(
+        "gzip: text",
+        failure(ml_gzip::decompress("a,b\n1,2\n3,4\n5,6\n7,8\n", 7)) == Error::Format(0),
+    );
+    if one.len() >= 24 {
+        let n: usize = one.len();
+        r.expect(
+            "gzip: ends early",
+            failure(ml_gzip::decompress(&one[0..n - 1], 7)) == Error::Format(n - 1),
+        );
+        let mut bad = copied(&one)?;
+        flip(&mut bad, n - 1);
+        r.expect(
+            "gzip: a wrong length",
+            failure(ml_gzip::decompress(&bad, 7)) == Error::Format(n - 4),
+        );
+        flip(&mut bad, n - 5);
+        r.expect(
+            "gzip: a wrong checksum",
+            failure(ml_gzip::decompress(&bad, 7)) == Error::Format(n - 8),
+        );
+        let mut bad = copied(&one)?;
+        flip(&mut bad, 3);
+        r.expect(
+            "gzip: a flag that is not defined",
+            failure(ml_gzip::decompress(&bad, 7)) == Error::Format(0),
+        );
+    }
+    Ok(())
+}
+
+/// Change the highest bit of a byte.
+fn flip(data: &mut [u8], i: usize) {
+    if i < data.len() {
+        data[i] = data[i] ^ 128;
+    }
+}
+
+// PNG
+
+fn check_png(r: &mut Report) -> Result<(), Error>
+    uses io, alloc
+{
+    let o = options();
+    let six: [u8; 6] = [0, 1, 2, 3, 4, 5];
+    r.expect("png: no width", failure(encode(&six, 0, 1, Color::Grey, &o)) == Error::Domain);
+    r.expect("png: no height", failure(encode(&six, 6, 0, Color::Grey, &o)) == Error::Domain);
+    r.expect("png: too few bytes", failure(encode(&six, 3, 3, Color::Grey, &o)) == Error::Shape);
+    r.expect("png: too many bytes", failure(encode(&six, 1, 1, Color::Rgb, &o)) == Error::Shape);
+    let big: usize = 2147483647;
+    r.expect(
+        "png: a size that overflows",
+        failure(encode(&six, big, big, Color::Rgba, &o)) == Error::Shape,
+    );
+    r.expect(
+        "png: a side that the format cannot state",
+        failure(encode(&six, big + 1, 1, Color::Grey, &o)) == Error::Domain,
+    );
+    let mut b = Buffer::new();
+    b.text("before");
+    let refused = ml_png::append(&mut b, &six, 5, 1, Color::Grey, &o);
+    r.expect(
+        "png: nothing is appended after a wrong shape",
+        refused == Err(Error::Shape) && b.data.len() == 6,
+    );
+    ml_png::append(&mut b, &six, 2, 1, Color::Rgb, &o)?;
+    let alone = encode(&six, 2, 1, Color::Rgb, &o)?;
+    let silent = encode_titled(&six, 2, 1, Color::Rgb, &o, "", "")?;
+    r.expect(
+        "png: append",
+        b.data.len() == 6 +% alone.len()
+            && b.data.len() > 6
+            && equal(&b.data[6..b.data.len()], &alone),
+    );
+    r.expect("png: no title and no description is no text", equal(&silent, &alone));
+    r.expect(
+        "png: density",
+        density(300) == 11811 && density(0) == 0 && density(u32::MAX) == 2147483647,
+    );
+    Ok(())
+}
+
+/// Files of bytes from the generator for `verify.py` to unpack.
+fn samples(directory: &[u8]) -> Result<(), Error>
+    uses fs, alloc
+{
+    let mut g = seeded(2028);
+    let mut data = filled(200000, 0u8)?;
+    draw(&mut data, &mut g, 256);
+    draw(&mut data[50000..150000], &mut g, 11);
+    let path = join(&directory, "/sample")?;
+    let n = write_file(&path, &data)?;
+    let packed = ml_gzip::compress(&data, Level::Default)?;
+    let path = join(&directory, "/sample.gz")?;
+    let n = write_file(&path, &packed)?;
+    let packed = ml_zlib::compress(&data, Level::Fast)?;
+    let path = join(&directory, "/sample.zz")?;
+    let n = write_file(&path, &packed)?;
+    Ok(())
+}
+
+// Requests
+
+/// Answer every request in `requests.bin` in the file `replies.bin`. A request is a kind, a
+/// number and a length of four bytes each, the lowest first, and then the data. A reply is a
+/// status and a length of four bytes each, and then the result.
+fn serve(directory: &[u8]) -> Result<(), Error>
+    uses fs, alloc
+{
+    let path = join(&directory, "/requests.bin")?;
+    let asked = read_file(&path)?;
+    let mut b = Buffer::new();
+    answer_all(&asked, &mut b);
+    let bytes = b.finish()?;
+    let path = join(&directory, "/replies.bin")?;
+    let n = write_file(&path, &bytes)?;
+    Ok(())
+}
+
+fn answer_all(asked: &[u8], b: &mut Buffer)
+    uses alloc
+{
+    let mut at: usize = 0;
+    while asked.len() - at >= 12
+        invariant at <= asked.len()
+        decreases asked.len() - at
+    {
+        let kind = word(&asked, at);
+        let number = word(&asked, at + 4);
+        let n: usize = word(&asked, at + 8) as usize;
+        at = at + 12;
+        if n > asked.len() - at {
+            return;
+        }
+        let done = answer(kind, number, &asked[at..at + n]);
+        match done {
+            Ok(v) => {
+                little(&mut b, 0);
+                little(&mut b, v.len() as% u32);
+                b.text(&v);
+            }
+            Err(e) => {
+                little(&mut b, status(e) as u32);
+                match e {
+                    Error::Format(offset) => {
+                        little(&mut b, 4);
+                        little(&mut b, offset as% u32);
+                    }
+                    _ => little(&mut b, 0),
+                }
+            }
+        }
+        at = at + n;
+    }
+}
+
+fn answer(kind: u32, number: u32, data: &[u8]) -> Result<Vec<u8>, Error>
+    uses alloc
+{
+    let level = level_of(number);
+    if kind == 0 {
+        return ml_deflate::compress(&data, level);
+    }
+    if kind == 1 {
+        return ml_zlib::compress(&data, level);
+    }
+    if kind == 2 {
+        return ml_gzip::compress(&data, level);
+    }
+    if kind == 3 {
+        return picture(number, &data);
+    }
+    if kind == 4 {
+        return titled(&data);
+    }
+    let limit: usize = number as usize;
+    if kind == 10 {
+        return ml_inflate::decompress(&data, limit);
+    }
+    if kind == 11 {
+        return ml_zlib::decompress(&data, limit);
+    }
+    if kind == 12 {
+        return ml_gzip::decompress(&data, limit);
+    }
+    Err(Error::Domain)
+}
+
+/// Encode an image. `number` holds the level in its first digit, then the bytes of a pixel,
+/// then 1 to allow a palette, and the dots per inch above them. The data begin with the sides.
+fn picture(number: u32, data: &[u8]) -> Result<Vec<u8>, Error>
+    uses alloc
+{
+    if data.len() < 8 {
+        return Err(Error::Domain);
+    }
+    let bytes: u32 = number / 10 % 10;
+    let color = if bytes == 1 {
+        Color::Grey
+    } else if bytes == 3 {
+        Color::Rgb
+    } else {
+        Color::Rgba
+    };
+    let mut o = options();
+    o.level = level_of(number % 10);
+    o.palette = number / 100 % 10 == 1;
+    if number >= 1000 {
+        o.density = density(number / 1000);
+    }
+    let w: usize = word(&data, 0) as usize;
+    let h: usize = word(&data, 4) as usize;
+    encode(&data[8..data.len()], w, h, color, &o)
+}
+
+/// Encode one grey pixel with a title and a description. The data begin with the length of the title.
+fn titled(data: &[u8]) -> Result<Vec<u8>, Error>
+    uses alloc
+{
+    if data.len() < 4 {
+        return Err(Error::Domain);
+    }
+    let n: usize = word(&data, 0) as usize;
+    if n > data.len() - 4 {
+        return Err(Error::Domain);
+    }
+    let o = options();
+    let one: [u8; 1] = [100];
+    encode_titled(&one, 1, 1, Color::Grey, &o, &data[4..4 + n], &data[4 + n..data.len()])
+}
+
+fn level_of(number: u32) -> Level {
+    if number == 0 { Level::Stored } else if number == 1 { Level::Fast } else { Level::Default }
+}
+
+fn word(b: &[u8], at: usize) -> u32
+    requires at + 4 <= b.len()
+{
+    (b[at] as u32)
+        | ((b[at + 1] as u32) << 8)
+        | ((b[at + 2] as u32) << 16)
+        | ((b[at + 3] as u32) << 24)
+}
+
+fn little(b: &mut Buffer, n: u32)
+    uses alloc
+{
+    b.byte(n as% u8);
+    b.byte((n >> 8) as% u8);
+    b.byte((n >> 16) as% u8);
+    b.byte((n >> 24) as% u8);
+}
+
+fn join(directory: &[u8], name: &[u8]) -> Result<Vec<u8>, Error>
+    uses alloc
+{
+    let mut path = copied(&directory)?;
+    extend(&mut path, &name)?;
+    Ok(path)
+}

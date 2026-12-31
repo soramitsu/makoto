@@ -1,0 +1,510 @@
+use ml_buffer::Buffer;
+use ml_category::{Category, encode};
+use ml_matrix::{from_vec, is_valid};
+use ml_table::{Column, Values, reals, sealed};
+use ml_table_columns::{copy, numbers};
+use ml_table_dense::{Dense, matrix};
+use ml_table_encode::to_category;
+use ml_texts::{append, none, picked, span};
+use ml_vec::{copied, filled, identity, push};
+
+/// In place of a level: a missing cell, and a level that is not in the list.
+const MISSING: usize = usize::MAX;
+const UNKNOWN: usize = usize::MAX - 1;
+
+/// Mark the codes that occur in some rows. False when a row does not exist.
+fn mark_used(codes: &[u32], valid: &[bool], rows: &[usize], used: &mut [bool]) -> bool
+    ensures used.len() == old(used).len()
+{
+    for k in 0..rows.len()
+        invariant used.len() == old(used).len()
+    {
+        let i: usize = rows[k];
+        if i >= valid.len() || i >= codes.len() {
+            return false;
+        }
+        let code: usize = codes[i] as usize;
+        if valid[i] && code < used.len() {
+            used[code] = true;
+        }
+    }
+    true
+}
+
+/// The positions of the marks.
+fn marked(used: &[bool]) -> Result<Vec<usize>, Error>
+    uses alloc
+{
+    let mut out: Vec<usize> = vec_new();
+    for i in 0..used.len() {
+        if used[i] {
+            push(&mut out, i)?;
+        }
+    }
+    Ok(out)
+}
+
+/// The labels that occur in some rows of a category, in its order.
+fn used_labels(k: &Category, valid: &[bool], rows: &[usize]) -> Result<Texts, Error>
+    uses alloc
+{
+    let mut used = filled(k.labels.spans.len(), false)?;
+    let good = mark_used(&k.codes, &valid, &rows, &mut used);
+    if !good {
+        return Err(Error::Domain);
+    }
+    let list = marked(&used)?;
+    if list.len() == 0 {
+        return Err(Error::Domain);
+    }
+    picked(&k.labels, &list)
+}
+
+/// Whether a column holds texts or a category, whose levels are learned.
+fn has_levels(c: &Column) -> bool {
+    match c.values {
+        Values::Text(_) => true,
+        Values::Category(_) => true,
+        _ => false,
+    }
+}
+
+fn is_text(c: &Column) -> bool {
+    match c.values {
+        Values::Text(_) => true,
+        _ => false,
+    }
+}
+
+fn levels_in(c: &Column, rows: &[usize]) -> Result<Texts, Error>
+    uses alloc
+{
+    match c.values {
+        Values::Category(k) => {
+            let found = used_labels(&k, &c.valid, &rows)?;
+            // It fails for a label that occurs twice.
+            let all = places(&found, &found)?;
+            if all.len() != found.spans.len() {
+                return Err(Error::Domain);
+            }
+            Ok(found)
+        }
+        _ => Err(Error::Domain),
+    }
+}
+
+/// The levels of one column in some rows, or `None` for a column of numbers.
+fn learned(c: &Column, rows: &[usize]) -> Result<Option<Texts>, Error>
+    uses alloc
+{
+    if !has_levels(&c) {
+        return Ok(None);
+    }
+    if is_text(&c) {
+        let own = to_category(&c)?;
+        let found = levels_in(&own, &rows)?;
+        return Ok(Some(found));
+    }
+    let found = levels_in(&c, &rows)?;
+    Ok(Some(found))
+}
+
+/// Append all texts of `from`.
+fn append_all(out: &mut Texts, from: &Texts) -> Result<(), Error>
+    uses alloc
+{
+    for i in 0..from.spans.len() {
+        let at = span(&from, i);
+        append(&mut out, &from.bytes[at.start..at.end])?;
+    }
+    Ok(())
+}
+
+/// `place[codes[i]] = i` for the first `count` codes. False when two of them are equal.
+fn put_order(codes: &[u32], count: usize, place: &mut [usize]) -> bool
+    ensures place.len() == old(place).len()
+{
+    for i in 0..codes.len()
+        invariant place.len() == old(place).len()
+    {
+        let c: usize = codes[i] as usize;
+        if i < count && c < place.len() {
+            if place[c] != UNKNOWN {
+                return false;
+            }
+            place[c] = i;
+        }
+    }
+    true
+}
+
+/// `out[i] = place[codes[from + i]]`.
+fn put_moved(codes: &[u32], from: usize, place: &[usize], out: &mut [usize])
+    ensures out.len() == old(out).len()
+{
+    for i in 0..out.len()
+        invariant out.len() == old(out).len()
+    {
+        let j: usize = i +% from;
+        if j < codes.len() {
+            let c: usize = codes[j] as usize;
+            if c < place.len() {
+                out[i] = place[c];
+            }
+        }
+    }
+}
+
+/// For each label its position among the levels, or `UNKNOWN`. `Error::Domain` when a level occurs
+/// twice.
+fn places(labels: &Texts, levels: &Texts) -> Result<Vec<usize>, Error>
+    uses alloc
+{
+    // Both lists in one, so that equal texts get equal codes.
+    let mut all = none();
+    append_all(&mut all, &levels)?;
+    append_all(&mut all, &labels)?;
+    let every = filled(all.spans.len(), true)?;
+    let k = encode(&all, &every)?;
+    let mut place = filled(k.labels.spans.len(), UNKNOWN)?;
+    let distinct = put_order(&k.codes, levels.spans.len(), &mut place);
+    if !distinct {
+        return Err(Error::Domain);
+    }
+    let mut out = filled(labels.spans.len(), UNKNOWN)?;
+    put_moved(&k.codes, levels.spans.len(), &place, &mut out);
+    Ok(out)
+}
+
+fn is_refused(u: Unseen) -> bool {
+    match u {
+        Unseen::Refuse => true,
+        _ => false,
+    }
+}
+
+fn is_missing(u: Unseen) -> bool {
+    match u {
+        Unseen::Missing => true,
+        _ => false,
+    }
+}
+
+/// The level of each row, `MISSING` or `UNKNOWN`. False when an unknown level must be refused.
+fn put_ranks(
+    codes: &[u32],
+    valid: &[bool],
+    place: &[usize],
+    unseen: Unseen,
+    out: &mut [usize],
+) -> bool
+    ensures out.len() == old(out).len()
+{
+    let refuse = is_refused(unseen);
+    let blank = is_missing(unseen);
+    for i in 0..out.len()
+        invariant out.len() == old(out).len()
+    {
+        out[i] = MISSING;
+        if i < codes.len() && i < valid.len() && valid[i] {
+            let c: usize = codes[i] as usize;
+            let rank: usize = if c < place.len() { place[c] } else { UNKNOWN };
+            if rank == UNKNOWN && refuse {
+                return false;
+            }
+            out[i] = if rank == UNKNOWN && blank { MISSING } else { rank };
+        }
+    }
+    true
+}
+
+fn ranks(c: &Column, levels: &Texts, unseen: Unseen) -> Result<Vec<usize>, Error>
+    uses alloc
+{
+    match c.values {
+        Values::Category(k) => {
+            let place = places(&k.labels, &levels)?;
+            let mut out = filled(c.valid.len(), MISSING)?;
+            let good = put_ranks(&k.codes, &c.valid, &place, unseen, &mut out);
+            if !good {
+                return Err(Error::Domain);
+            }
+            Ok(out)
+        }
+        _ => Err(Error::Domain),
+    }
+}
+
+/// 1 where the level is `level`, NaN where it is missing, and 0 elsewhere.
+fn put_level(ranks: &[usize], level: usize, out: &mut [f64])
+    ensures out.len() == old(out).len()
+{
+    for i in 0..out.len()
+        invariant out.len() == old(out).len()
+    {
+        if i < ranks.len() {
+            out[i] = if ranks[i] == MISSING {
+                0.0 / 0.0
+            } else {
+                if ranks[i] == level { 1.0 } else { 0.0 }
+            };
+        }
+    }
+}
+
+/// The position of the level, -1 for an unknown one and NaN for a missing one.
+fn put_positions(ranks: &[usize], out: &mut [f64])
+    ensures out.len() == old(out).len()
+{
+    for i in 0..out.len()
+        invariant out.len() == old(out).len()
+    {
+        if i < ranks.len() {
+            out[i] = if ranks[i] == MISSING {
+                0.0 / 0.0
+            } else {
+                if ranks[i] == UNKNOWN { -1.0 } else { ranks[i] as% f64 }
+            };
+        }
+    }
+}
+
+/// The name of a column and of a level, with `_` between them.
+fn level_name(name: &[u8], levels: &Texts, level: usize) -> Result<Vec<u8>, Error>
+    uses alloc
+{
+    let at = span(&levels, level);
+    let mut b = Buffer::new();
+    b.text(&name);
+    b.byte(95);
+    b.text(&levels.bytes[at.start..at.end]);
+    b.finish()
+}
+
+fn put_levels(
+    out: &mut Vec<Column>,
+    name: &[u8],
+    levels: &Texts,
+    ranks: &[usize],
+    from: usize,
+) -> Result<(), Error>
+    uses alloc
+{
+    for l in 0..levels.spans.len() {
+        if l >= from {
+            let mut x = filled(ranks.len(), 0.0)?;
+            put_level(&ranks, l, &mut x);
+            let own = level_name(&name, &levels, l)?;
+            let d = reals(&own, x)?;
+            push(&mut out, d)?;
+        }
+    }
+    Ok(())
+}
+
+/// The first level that gets a column, or `None` for a single column of positions.
+fn first_level(c: Coding) -> Option<usize> {
+    match c {
+        Coding::OneHot => Some(0),
+        Coding::LessFirst => Some(1),
+        Coding::Ordinal => None,
+    }
+}
+
+fn put_category(
+    out: &mut Vec<Column>,
+    c: &Column,
+    levels: &Texts,
+    coding: Coding,
+    unseen: Unseen,
+) -> Result<(), Error>
+    uses alloc
+{
+    let r = ranks(&c, &levels, unseen)?;
+    match first_level(coding) {
+        Some(from) => put_levels(&mut out, &c.name, &levels, &r, from),
+        None => {
+            let mut x = filled(r.len(), 0.0)?;
+            put_positions(&r, &mut x);
+            let d = reals(&c.name, x)?;
+            push(&mut out, d)
+        }
+    }
+}
+
+/// Append the columns that stand for column `c`.
+fn put_column(out: &mut Vec<Column>, c: &Column, e: &Encoder, at: usize) -> Result<(), Error>
+    uses alloc
+{
+    if at >= e.levels.len() {
+        return Err(Error::Shape);
+    }
+    match e.levels[at] {
+        None => {
+            // It refuses a column that was one of numbers and is no longer.
+            let x = numbers(&c)?;
+            let d = reals(&c.name, x)?;
+            push(&mut out, d)
+        }
+        Some(levels) => {
+            if is_text(&c) {
+                let own = to_category(&c)?;
+                return put_category(&mut out, &own, &levels, e.coding, e.unseen);
+            }
+            put_category(&mut out, &c, &levels, e.coding, e.unseen)
+        }
+    }
+}
+
+fn put_columns(out: &mut Vec<Column>, t: &Table, e: &Encoder) -> Result<(), Error>
+    uses alloc
+{
+    for k in 0..e.columns.len() {
+        let j: usize = e.columns[k];
+        if j >= t.columns.len() {
+            return Err(Error::Domain);
+        }
+        put_column(&mut out, &t.columns[j], &e, k)?;
+    }
+    Ok(())
+}
+
+/// Append what the columns for one chosen column mean.
+fn put_sources(
+    out: &mut Vec<Source>,
+    column: usize,
+    levels: &Option<Texts>,
+    coding: Coding,
+) -> Result<(), Error>
+    uses alloc
+{
+    match levels {
+        None => push(&mut out, Source { column: column, level: None }),
+        Some(l) => match first_level(coding) {
+            None => push(&mut out, Source { column: column, level: None }),
+            Some(from) => {
+                for i in 0..l.spans.len() {
+                    if i >= from {
+                        push(&mut out, Source { column: column, level: Some(i) })?;
+                    }
+                }
+                Ok(())
+            }
+        },
+    }
+}
+
+fn learn_all(
+    t: &Table,
+    columns: &[usize],
+    rows: &[usize],
+    coding: Coding,
+    levels: &mut Vec<Option<Texts>>,
+    sources: &mut Vec<Source>,
+) -> Result<(), Error>
+    uses alloc
+{
+    for k in 0..columns.len() {
+        let j: usize = columns[k];
+        if j >= t.columns.len() {
+            return Err(Error::Domain);
+        }
+        let l = learned(&t.columns[j], &rows)?;
+        put_sources(&mut sources, j, &l, coding)?;
+        push(&mut levels, l)?;
+    }
+    Ok(())
+}
+
+pub fn encoder(
+    t: &Table,
+    columns: &[usize],
+    rows: &[usize],
+    coding: Coding,
+    unseen: Unseen,
+) -> Result<Encoder, Error> {
+    if !ml_table_rows::all_below(&rows, t.rows) {
+        return Err(Error::Domain);
+    }
+    let mut levels: Vec<Option<Texts>> = vec_new();
+    let mut sources: Vec<Source> = vec_new();
+    learn_all(&t, &columns, &rows, coding, &mut levels, &mut sources)?;
+    let own = copied(&columns)?;
+    Ok(Encoder { columns: own, levels: levels, coding: coding, unseen: unseen, sources: sources })
+}
+
+/// The names of the columns of a table.
+fn names_of(t: &Table) -> Result<Vec<Vec<u8>>, Error>
+    uses alloc
+{
+    let mut out: Vec<Vec<u8>> = vec_new();
+    for j in 0..t.columns.len() {
+        let name = copied(&t.columns[j].name)?;
+        push(&mut out, name)?;
+    }
+    Ok(out)
+}
+
+fn combined(
+    x: Matrix,
+    kept: Vec<usize>,
+    affected: usize,
+    sources: Vec<Source>,
+    names: Vec<Vec<u8>>,
+) -> Design
+    requires valid(x) && kept.len() == x.rows
+    ensures whole(result)
+{
+    Design { x: x, kept: kept, affected: affected, sources: sources, names: names }
+}
+
+/// The parts together, after a test that proves the contract. It cannot fail.
+fn joined(d: Dense, sources: Vec<Source>, names: Vec<Vec<u8>>) -> Result<Design, Error>
+    ensures match result {
+        Ok(r) => whole(r),
+        Err(_) => true,
+    }
+{
+    let mut own = d;
+    let data = mem_replace(&mut own.data, vec_new());
+    let kept = mem_replace(&mut own.kept, vec_new());
+    let x = from_vec(data, own.rows, own.cols)?;
+    if !is_valid(&x) || kept.len() != x.rows {
+        return Err(Error::Shape);
+    }
+    Ok(combined(x, kept, own.affected, sources, names))
+}
+
+/// A copy of the meanings.
+fn same_sources(x: &[Source]) -> Result<Vec<Source>, Error>
+    uses alloc
+{
+    let mut out: Vec<Source> = vec_new();
+    for i in 0..x.len() {
+        push(&mut out, x[i])?;
+    }
+    Ok(out)
+}
+
+impl Encoder {
+    pub fn table(&self, t: &Table) -> Result<Table, Error> {
+        let mut out: Vec<Column> = vec_new();
+        put_columns(&mut out, &t, &self)?;
+        sealed(Table { rows: t.rows, columns: out })
+    }
+
+    pub fn apply(&self, t: &Table, gaps: Gaps) -> Result<Design, Error> {
+        let u = self.table(&t)?;
+        let all = identity(u.columns.len())?;
+        let d = matrix(&u, &all, gaps)?;
+        let sources = same_sources(&self.sources)?;
+        let names = names_of(&u)?;
+        joined(d, sources, names)
+    }
+}
+
+pub fn design(t: &Table, columns: &[usize], gaps: Gaps, coding: Coding) -> Result<Design, Error> {
+    let every = identity(t.rows)?;
+    let e = encoder(&t, &columns, &every, coding, Unseen::Refuse)?;
+    e.apply(&t, gaps)
+}

@@ -1,0 +1,180 @@
+use cmd_form::Words;
+use learn_failure::Failure;
+use learn_graph_layer::Layer;
+use ml_buffer::Buffer;
+use ml_error::Error;
+
+// Code that adds weighted bytes and clips the sum to a byte. Up to four sums of 4096 bytes, eight
+// bytes and a bias with these small weights fit in an `i32`, whatever the order.
+
+/// A sum of bytes with weights.
+pub struct Terms {
+    pub text: Buffer,
+    /// The terms with a weight other than zero.
+    pub count: usize,
+    /// Whether a weight is negative.
+    pub signed: bool,
+    /// The first value whose weight is one.
+    pub single: Vec<u8>,
+}
+
+/// An empty sum.
+pub fn terms() -> Terms
+    ensures result.count == 0;
+
+example terms() admits Terms {
+    text: Buffer { data: [], full: false },
+    count: 0,
+    signed: false,
+    single: [],
+};
+example terms() forbids Terms {
+    text: Buffer { data: [], full: false },
+    count: 1,
+    signed: false,
+    single: [],
+};
+
+/// Add an expression for a byte. A weight of zero adds nothing.
+pub fn add(t: &mut Terms, weight: i32, value: &[u8])
+    uses alloc
+    ensures weight == 0 ==> t.count == old(t).count;
+
+example add(
+    Terms { text: Buffer { data: [], full: false }, count: 1, signed: false, single: [] } => Terms {
+        text: Buffer { data: [], full: false },
+        count: 1,
+        signed: false,
+        single: [],
+    },
+    0,
+    "x",
+);
+example add(
+    Terms { text: Buffer { data: [], full: false }, count: 1, signed: false, single: [] } => Terms {
+        text: Buffer { data: [], full: false },
+        count: 2,
+        signed: false,
+        single: [],
+    },
+    0,
+    "x",
+) forbids ();
+
+/// Add the values with these weights.
+pub fn add_all(t: &mut Terms, weights: &[i32], values: &[Vec<u8>])
+    uses alloc
+    ensures weights.len() == 0 ==> t.count == old(t).count;
+
+example add_all(
+    Terms { text: Buffer { data: [], full: false }, count: 1, signed: false, single: [] } => Terms {
+        text: Buffer { data: [], full: false },
+        count: 1,
+        signed: false,
+        single: [],
+    },
+    [],
+    [],
+);
+example add_all(
+    Terms { text: Buffer { data: [], full: false }, count: 1, signed: false, single: [] } => Terms {
+        text: Buffer { data: [], full: false },
+        count: 2,
+        signed: false,
+        single: [],
+    },
+    [],
+    [],
+) forbids ();
+
+/// Append the statements that compute the sum with this bias, clipped to a byte, and return an
+/// expression for it. With `bytes` a sum that is one of its values needs no statement. New names
+/// begin with `name`.
+pub fn clip(code: &mut Buffer, t: &Terms, name: &[u8], bias: i32, bytes: bool) -> Result<
+    Vec<u8>,
+    Failure,
+>
+    uses alloc
+    ensures code.data.len() >= old(code).data.len();
+
+example clip(
+    Buffer { data: [7], full: true } => Buffer { data: [7], full: true },
+    Terms { text: Buffer { data: [], full: false }, count: 0, signed: false, single: [] },
+    "x",
+    0,
+    true,
+) admits Err(Failure { kind: Error::Memory, text: [] });
+example clip(
+    Buffer { data: [7], full: true } => Buffer { data: [], full: true },
+    Terms { text: Buffer { data: [], full: false }, count: 0, signed: false, single: [] },
+    "x",
+    0,
+    true,
+) forbids Err(Failure { kind: Error::Memory, text: [] });
+
+/// `clip` for a sum without a bias, whose expression has no statement of its own.
+pub fn project(code: &mut Buffer, t: &Terms, name: &[u8]) -> Result<Vec<u8>, Failure>
+    uses alloc
+    ensures code.data.len() >= old(code).data.len();
+
+example project(
+    Buffer { data: [7], full: true } => Buffer { data: [7], full: true },
+    Terms { text: Buffer { data: [], full: false }, count: 0, signed: false, single: [] },
+    "x",
+) admits Err(Failure { kind: Error::Memory, text: [] });
+example project(
+    Buffer { data: [7], full: true } => Buffer { data: [], full: true },
+    Terms { text: Buffer { data: [], full: false }, count: 0, signed: false, single: [] },
+    "x",
+) forbids Err(Failure { kind: Error::Memory, text: [] });
+
+/// Append the statement for the next state of a vertex, and return an expression for it. `own` is
+/// its state and `incoming` the sum of the incoming ones.
+pub fn activation(
+    code: &mut Buffer,
+    layer: Layer,
+    own: &[u8],
+    incoming: &[u8],
+    name: &[u8],
+) -> Result<Vec<u8>, Failure>
+    uses alloc
+    ensures code.data.len() >= old(code).data.len();
+
+example activation(
+    Buffer { data: [7], full: true } => Buffer { data: [7], full: true },
+    Layer { own: 0, incoming: 1, bias: 0 },
+    "a",
+    "b",
+    "x",
+) admits Err(Failure { kind: Error::Memory, text: [] });
+example activation(
+    Buffer { data: [7], full: true } => Buffer { data: [], full: true },
+    Layer { own: 0, incoming: 1, bias: 0 },
+    "a",
+    "b",
+    "x",
+) forbids Err(Failure { kind: Error::Memory, text: [] });
+
+/// Append a search for an edge into the root, without which the result is `y`. The names `nodes`,
+/// `src`, `dst`, `root`, `p` and `fallback` have to stand for something.
+pub fn put_probe(code: &mut Buffer, w: &Words, y: i32)
+    uses alloc
+    ensures code.data.len() >= old(code).data.len();
+
+example put_probe(
+    Buffer { data: [7], full: true } => Buffer { data: [7], full: true },
+    Words { keys: [], values: [], full: false },
+    0,
+);
+example put_probe(
+    Buffer { data: [7], full: true } => Buffer { data: [], full: true },
+    Words { keys: [], values: [], full: false },
+    0,
+) forbids ();
+
+/// The byte nearest to a number.
+pub fn nearest(x: i32) -> i32
+    ensures 0 <= result && result <= 255;
+
+example nearest(300) admits 255;
+example nearest(300) forbids 256;

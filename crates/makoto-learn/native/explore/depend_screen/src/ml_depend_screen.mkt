@@ -1,0 +1,344 @@
+use ml_depend_columns::{Ready, bins_for, length, ready};
+use ml_depend_details::details;
+use ml_depend_first::{Answer, Work, grouped, ln_factorials, of_values, ranked, tabled, work};
+use ml_infer_adjust::adjusted_present;
+use ml_matrix::zeros;
+use ml_matrix_gram::fill_gram;
+use ml_random::{sample, seeded};
+use ml_real::NAN;
+use ml_stats_order::order;
+use ml_vec::{filled, push};
+
+pub fn effort() -> Effort {
+    Effort {
+        rows: 10000,
+        least: 20,
+        levels: 20,
+        smallest: 5,
+        how: Adjustment::BenjaminiHochberg,
+        level: 0.05,
+        most: 200,
+        seed: 1,
+    }
+}
+
+/// The rows of the first pass in increasing order.
+fn drawn(rows: usize, o: &Effort) -> Result<Vec<usize>, Error>
+    uses alloc
+{
+    let mut out: Vec<usize> = vec_new();
+    if rows <= o.rows {
+        for i in 0..rows {
+            push(&mut out, i)?;
+        }
+        return Ok(out);
+    }
+    let mut r = seeded(o.seed);
+    out = sample(rows, o.rows, &mut r)?;
+    ml_sort::sort(&mut out)?;
+    Ok(out)
+}
+
+/// The sums of the products of the scores of all complete columns of numbers. `place[k]` is the row and column of column `k`, and
+/// `count` for a column that is not among them.
+struct Products {
+    place: Vec<usize>,
+    count: usize,
+    values: Vec<f64>,
+}
+
+fn is_complete(r: &Ready) -> bool {
+    r.numeric && r.present == r.codes.len()
+}
+
+fn products(c: &Vec<Ready>, rows: usize) -> Result<Products, Error>
+    uses alloc
+{
+    let mut place: Vec<usize> = vec_new();
+    let mut count: usize = 0;
+    for k in 0..c.len() {
+        let good = is_complete(&c[k]);
+        push(&mut place, if good { count } else { c.len() })?;
+        count = if good { count +% 1 } else { count };
+    }
+    let mut z = zeros(rows, count)?;
+    for k in 0..c.len() {
+        if k < place.len() && place[k] < count {
+            for i in 0..c[k].scores.len() {
+                let at = i *% count +% place[k];
+                if at < z.data.len() {
+                    z.data[at] = c[k].scores[i];
+                }
+            }
+        }
+    }
+    let mut s = zeros(count, count)?;
+    if z.data.len() == rows * count && s.data.len() == count * count {
+        fill_gram(&z.data, rows, count, &mut s.data);
+    }
+    for k in 0..place.len() {
+        if k < place.len() && place[k] == c.len() {
+            place[k] = count;
+        }
+    }
+    let v = mem_replace(&mut s.data, vec_new());
+    Ok(Products { place: place, count: count, values: v })
+}
+
+fn product(p: &Products, a: usize, b: usize) -> f64 {
+    if a < p.place.len() && b < p.place.len() {
+        let k = p.place[a] *% p.count +% p.place[b];
+        if k < p.values.len() {
+            return p.values[k];
+        }
+    }
+    0.0
+}
+
+fn blank(first: usize, second: usize, reason: Reason, rows: usize) -> Scored {
+    Scored {
+        first: first,
+        second: second,
+        reason: reason,
+        strength: NAN,
+        direction: NAN,
+        test: Kind::ChiSquaredIndependence,
+        statistic: NAN,
+        freedom: NAN,
+        p_value: NAN,
+        adjusted: NAN,
+        rows: rows,
+    }
+}
+
+fn filled_in(s: Scored, reason: Reason, test: Kind, a: Answer, factor: f64) -> Scored {
+    let mut own = s;
+    let p = factor * a.p_value;
+    own.reason = reason;
+    own.test = test;
+    own.strength = a.strength;
+    own.statistic = a.statistic;
+    own.freedom = a.freedom;
+    own.p_value = if p > 1.0 { 1.0 } else { p };
+    own
+}
+
+/// The better one of the test of the ranks and that of the table.
+fn better(s: Scored, a: Answer, t: Answer, reasons: [Reason; 2], test: Kind) -> Scored {
+    let one = a.p_value != a.p_value || t.p_value != t.p_value;
+    let factor = if one { 1.0 } else { 2.0 };
+    if t.p_value < a.p_value || a.p_value != a.p_value {
+        return filled_in(s, reasons[1], Kind::ChiSquaredIndependence, t, factor);
+    }
+    filled_in(s, reasons[0], test, a, factor)
+}
+
+/// What the pairs share.
+struct Pass {
+    ready: Vec<Ready>,
+    products: Products,
+    facts: Vec<f64>,
+    least: usize,
+}
+
+/// Whether so many values are equal that the approximate probability of a test of ranks needs its limit.
+fn tied(r: &Ready) -> bool {
+    r.numeric && r.heaviest >= r.present / 4
+}
+
+fn limited(p: &Pass, a: &Ready, b: &Ready, r: Answer) -> Result<Answer, Error>
+    uses alloc
+{
+    let mut own = r;
+    // Above 1e-3 the approximations are good enough, and the limit takes a sort.
+    if own.p_value < 0.001 && (tied(&a) || tied(&b)) {
+        let least = of_values(&a, &b, &p.facts)?;
+        own.p_value = if least > own.p_value { least } else { own.p_value };
+    }
+    Ok(own)
+}
+
+fn one_pair(p: &Pass, i: usize, j: usize, w: &mut Work) -> Result<Scored, Error>
+    uses alloc
+{
+    if i >= p.ready.len() || j >= p.ready.len() {
+        return Err(Error::Shape);
+    }
+    let t = tabled(&p.ready[i], &p.ready[j], &p.facts, &mut w);
+    if t.rows < p.least {
+        return Ok(blank(i, j, Reason::Few, t.rows));
+    }
+    let s = blank(i, j, Reason::Constant, t.rows);
+    let (first, second) = (p.ready[i].numeric, p.ready[j].numeric);
+    if !first && !second {
+        return Ok(
+            if t.p_value == t.p_value {
+                filled_in(s, Reason::Counts, Kind::ChiSquaredIndependence, t, 1.0)
+            } else {
+                s
+            },
+        );
+    }
+    let mut a = t;
+    if first && second {
+        let whole = is_complete(&p.ready[i]) && is_complete(&p.ready[j]);
+        a = ranked(&p.ready[i], &p.ready[j], whole, product(&p.products, i, j));
+    } else {
+        if first {
+            a = grouped(&p.ready[i], &p.ready[j], &mut w);
+        } else {
+            a = grouped(&p.ready[j], &p.ready[i], &mut w);
+        }
+    }
+    a = limited(&p, &p.ready[i], &p.ready[j], a)?;
+    if a.p_value != a.p_value && t.p_value != t.p_value {
+        return Ok(s);
+    }
+    if first && second {
+        let mut out = better(s, a, t, [Reason::Ranks, Reason::Bins], Kind::Spearman);
+        out.direction = a.direction;
+        return Ok(out);
+    }
+    Ok(better(s, a, t, [Reason::Levels, Reason::Spread], Kind::KruskalWallis))
+}
+
+fn all_pairs(p: &Pass, w: &mut Work) -> Result<Vec<Scored>, Error>
+    uses alloc
+{
+    let mut out: Vec<Scored> = vec_new();
+    for i in 0..p.ready.len() {
+        for j in i..p.ready.len() {
+            if j > i {
+                let s = one_pair(&p, i, j, &mut w)?;
+                push(&mut out, s)?;
+            }
+        }
+    }
+    Ok(out)
+}
+
+fn adjust(s: &mut Vec<Scored>, how: Adjustment) -> Result<(), Error>
+    uses alloc
+{
+    let mut ps: Vec<f64> = vec_new();
+    for k in 0..s.len() {
+        push(&mut ps, s[k].p_value)?;
+    }
+    let v = adjusted_present(&ps, how)?;
+    for k in 0..s.len() {
+        if k < v.len() && k < s.len() {
+            let mut own = s[k];
+            own.adjusted = v[k];
+            s[k] = own;
+        }
+    }
+    Ok(())
+}
+
+/// The pairs in the order that `Screened::pairs` states, and how many are in its first part.
+struct Ordered {
+    pairs: Vec<Scored>,
+    found: usize,
+    tests: usize,
+}
+
+fn in_order(s: &Vec<Scored>, level: f64) -> Result<Ordered, Error>
+    uses alloc
+{
+    let mut keys: Vec<f64> = vec_new();
+    let mut found: usize = 0;
+    let mut tests: usize = 0;
+    for k in 0..s.len() {
+        let p = s[k].p_value;
+        let good = s[k].adjusted <= level;
+        found = if good { found +% 1 } else { found };
+        tests = if p == p { tests +% 1 } else { tests };
+        push(&mut keys, if good { -1.0 - s[k].strength } else { if p == p { p } else { 2.0 } })?;
+    }
+    let places = order(&keys)?;
+    let mut out: Vec<Scored> = vec_new();
+    for k in 0..places.len() {
+        if k < places.len() && places[k] < s.len() {
+            push(&mut out, s[places[k]])?;
+        }
+    }
+    Ok(Ordered { pairs: out, found: found, tests: tests })
+}
+
+fn same_length(c: &[Column]) -> bool {
+    for k in 0..c.len() {
+        if length(&c[k]) != length(&c[0]) {
+            return false;
+        }
+    }
+    true
+}
+
+/// The most levels of a column, bins among them.
+fn largest(c: &Vec<Ready>) -> usize {
+    let mut most: usize = 1;
+    for k in 0..c.len() {
+        if c[k].levels > most {
+            most = c[k].levels;
+        }
+    }
+    most
+}
+
+pub fn screen(columns: &[Column], o: Effort) -> Result<Screened, Error> {
+    if !same_length(&columns) {
+        return Err(Error::Shape);
+    }
+    let rows = if columns.len() > 0 { length(&columns[0]) } else { 0 };
+    let at = drawn(rows, &o)?;
+    let bins = bins_for(at.len());
+    let mut all: Vec<Ready> = vec_new();
+    for k in 0..columns.len() {
+        let r = ready(&columns[k], &at, bins, o.smallest, o.levels)?;
+        push(&mut all, r)?;
+    }
+    let most = largest(&all);
+    let s = products(&all, at.len())?;
+    let f = ln_factorials(at.len())?;
+    let pass = Pass { ready: all, products: s, facts: f, least: o.least };
+    let mut w = work(most)?;
+    let mut pairs = all_pairs(&pass, &mut w)?;
+    adjust(&mut pairs, o.how)?;
+    let mut sorted = in_order(&pairs, o.level)?;
+    let mut more: Vec<Detail> = vec_new();
+    for k in 0..sorted.pairs.len() {
+        if k < sorted.found && k < o.most && k < sorted.pairs.len() {
+            let (i, j) = (sorted.pairs[k].first, sorted.pairs[k].second);
+            if i < columns.len() && j < columns.len() {
+                let d = details(&columns[i], &columns[j], &at)?;
+                push(&mut more, d)?;
+            }
+        }
+    }
+    let untested = pairs.len() -% sorted.tests;
+    let list = mem_replace(&mut sorted.pairs, vec_new());
+    Ok(
+        Screened {
+            pairs: list,
+            found: sorted.found,
+            details: more,
+            tests: sorted.tests,
+            untested: untested,
+            rows: at.len(),
+        },
+    )
+}
+
+pub fn say(b: &mut Buffer, r: Reason) {
+    match r {
+        Reason::Ranks => b.text("two numbers that rise or fall together"),
+        Reason::Bins => b.text("two numbers whose relation is not one of rising or falling"),
+        Reason::Levels => b.text("a number that is larger in some levels of a category"),
+        Reason::Spread => b.text(
+            "a number whose spread or shape differs between levels of a category",
+        ),
+        Reason::Counts => b.text("two categories"),
+        Reason::Few => b.text("too few rows with both values"),
+        Reason::Constant => b.text("one of the columns does not vary"),
+    }
+}

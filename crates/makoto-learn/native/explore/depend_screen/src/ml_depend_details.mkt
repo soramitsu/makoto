@@ -1,0 +1,176 @@
+use ml_depend_columns::length;
+use ml_depend_counts::counted;
+use ml_depend_near::{
+    informational_correlation,
+    information_between,
+    information_near,
+    near_default,
+};
+use ml_depend_xi::xi;
+use ml_real::{NAN, max};
+use ml_stats_category::{Contingency, contingency, cramers_v_corrected};
+use ml_stats_distance::distance_correlation;
+use ml_stats_groups::{Ratio, correlation_ratio};
+use ml_vec::push;
+
+fn blank(rows: usize) -> Detail {
+    Detail {
+        pearson: NAN,
+        spearman: NAN,
+        distance: NAN,
+        forward: NAN,
+        backward: NAN,
+        ratio: NAN,
+        cramer: NAN,
+        information: NAN,
+        correlation: NAN,
+        rows: rows,
+    }
+}
+
+/// A number, and a NaN for an error.
+fn or_nan(r: Result<f64, Error>) -> f64 {
+    match r {
+        Ok(v) => v,
+        Err(_) => NAN,
+    }
+}
+
+/// The values of the rows that both columns have.
+struct Common {
+    first: Vec<f64>,
+    second: Vec<f64>,
+    codes: Vec<usize>,
+    others: Vec<usize>,
+}
+
+fn number_at(c: &Column, i: usize) -> f64 {
+    if i < c.numbers.len() { c.numbers[i] } else { NAN }
+}
+
+fn code_at(c: &Column, i: usize) -> usize {
+    if i < c.codes.len() { c.codes[i] } else { c.levels }
+}
+
+fn there(c: &Column, i: usize) -> bool {
+    if c.numeric {
+        let x = number_at(&c, i);
+        x == x
+    } else {
+        code_at(&c, i) < c.levels
+    }
+}
+
+fn common(a: &Column, b: &Column, at: &[usize]) -> Result<Common, Error>
+    uses alloc
+{
+    let mut c = Common { first: vec_new(), second: vec_new(), codes: vec_new(), others: vec_new() };
+    for i in 0..at.len() {
+        let k = at[i];
+        if k < length(&a) && k < length(&b) && there(&a, k) && there(&b, k) {
+            if a.numeric {
+                push(&mut c.first, number_at(&a, k))?;
+            } else {
+                push(&mut c.codes, code_at(&a, k))?;
+            }
+            if b.numeric {
+                push(&mut c.second, number_at(&b, k))?;
+            } else {
+                push(&mut c.others, code_at(&b, k))?;
+            }
+        }
+    }
+    Ok(c)
+}
+
+fn distance_of(xs: &[f64], ys: &[f64]) -> f64
+    uses alloc
+{
+    match distance_correlation(&xs, &ys) {
+        Ok(d) => f64_sqrt(max(0.0, d.corrected)),
+        Err(_) => NAN,
+    }
+}
+
+fn xi_of(xs: &[f64], ys: &[f64]) -> f64
+    uses alloc
+{
+    match xi(&xs, &ys) {
+        Ok(x) => x.value,
+        Err(_) => NAN,
+    }
+}
+
+fn of_numbers(xs: &[f64], ys: &[f64]) -> Detail
+    uses alloc
+{
+    let mut d = blank(xs.len());
+    d.pearson = or_nan(ml_stats_pearson::pearson(&xs, &ys));
+    d.spearman = or_nan(ml_stats_pearson::spearman(&xs, &ys));
+    d.distance = distance_of(&xs, &ys);
+    d.forward = xi_of(&xs, &ys);
+    d.backward = xi_of(&ys, &xs);
+    match information_near(&xs, &ys, near_default()) {
+        Ok(s) => {
+            d.information = s.information;
+            d.correlation = s.correlation;
+        }
+        Err(_) => {}
+    }
+    d
+}
+
+/// `1 - (1 - squared) (n - 1) / (n - k)` as a root, and 0 below 0.
+fn less_chance(r: &Ratio) -> f64 {
+    let (n, k) = (r.used as% f64, r.groups as% f64);
+    let q = 1.0 - (1.0 - r.squared) * (n - 1.0) / (n - k);
+    if n > k { f64_sqrt(max(0.0, q)) } else { NAN }
+}
+
+fn of_groups(codes: &[usize], levels: usize, ys: &[f64]) -> Detail
+    uses alloc
+{
+    let mut d = blank(ys.len());
+    match correlation_ratio(&codes, levels, &ys) {
+        Ok(r) => {
+            d.ratio = less_chance(&r);
+        }
+        Err(_) => {}
+    }
+    match information_between(&codes, &ys, 3) {
+        Ok(s) => {
+            d.information = s.information;
+            d.correlation = s.correlation;
+        }
+        Err(_) => {}
+    }
+    d
+}
+
+fn of_counts(t: &Contingency) -> Detail {
+    let mut d = blank(t.used);
+    d.cramer = or_nan(cramers_v_corrected(&t));
+    match counted(&t) {
+        Ok(c) => {
+            d.information = c.miller;
+            d.correlation = informational_correlation(c.miller);
+        }
+        Err(_) => {}
+    }
+    d
+}
+
+pub fn details(a: &Column, b: &Column, at: &[usize]) -> Result<Detail, Error> {
+    let c = common(&a, &b, &at)?;
+    if a.numeric && b.numeric {
+        return Ok(of_numbers(&c.first, &c.second));
+    }
+    if a.numeric {
+        return Ok(of_groups(&c.others, b.levels, &c.first));
+    }
+    if b.numeric {
+        return Ok(of_groups(&c.codes, a.levels, &c.second));
+    }
+    let t = contingency(&c.codes, a.levels, &c.others, b.levels)?;
+    Ok(of_counts(&t))
+}

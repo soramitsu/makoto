@@ -1,0 +1,142 @@
+use ml_draw::uniform;
+use ml_explore_dip::{rising, spacing};
+use ml_matrix::{column, from_vec, get};
+use ml_real::is_finite;
+use ml_vec::{filled, push};
+
+pub fn cloud(f: &[Field], out: &[bool], t: Terms) -> Result<Cloud, Error> {
+    let mut some: Vec<usize> = vec_new();
+    for i in 0..f.len() {
+        let kept = i >= out.len() || !out[i];
+        if some.len() < t.columns && kept && fits(&f[i], t) {
+            push(&mut some, i)?;
+        }
+    }
+    let rows = complete(&f, &some)?;
+    let mut left: Vec<usize> = vec_new();
+    varying(&mut left, &f, &some, &rows)?;
+    let mut data: Vec<f64> = vec_new();
+    for k in 0..rows.len() {
+        if k < rows.len() {
+            line(&mut data, &f, &left, rows[k])?;
+        }
+    }
+    let m = from_vec(data, rows.len(), left.len())?;
+    Ok(Cloud { fields: left, rows: rows, points: m })
+}
+
+fn fits(f: &Field, t: Terms) -> bool {
+    let n = f.numbers.len();
+    if !f.numeric || f.gap || f.present > n {
+        return false;
+    }
+    let some = t.gaps == 0 || n - f.present <= n / t.gaps;
+    let mixed = t.ties == 0 || f.heaviest <= f.present / t.ties;
+    some && mixed && f.heaviest < f.present
+}
+
+fn value(f: &[Field], i: usize, row: usize) -> f64 {
+    if i < f.len() && row < f[i].numbers.len() { f[i].numbers[row] } else { 0.0 / 0.0 }
+}
+
+/// The rows with a finite number in all of the fields.
+fn complete(f: &[Field], some: &[usize]) -> Result<Vec<usize>, Error>
+    uses alloc
+{
+    let mut rows: Vec<usize> = vec_new();
+    if some.len() > 0 && some[0] < f.len() {
+        for row in 0..f[some[0]].numbers.len() {
+            if whole(&f, &some, row) {
+                push(&mut rows, row)?;
+            }
+        }
+    }
+    Ok(rows)
+}
+
+fn whole(f: &[Field], some: &[usize], row: usize) -> bool {
+    for j in 0..some.len() {
+        if !is_finite(value(&f, some[j], row)) {
+            return false;
+        }
+    }
+    true
+}
+
+fn varying(left: &mut Vec<usize>, f: &[Field], some: &[usize], rows: &[usize]) -> Result<(), Error>
+    uses alloc
+{
+    for j in 0..some.len() {
+        if varies(&f, some[j], &rows) {
+            push(&mut left, some[j])?;
+        }
+    }
+    Ok(())
+}
+
+fn varies(f: &[Field], i: usize, rows: &[usize]) -> bool {
+    for k in 0..rows.len() {
+        if value(&f, i, rows[k]) != value(&f, i, rows[0]) {
+            return true;
+        }
+    }
+    false
+}
+
+fn line(data: &mut Vec<f64>, f: &[Field], left: &[usize], row: usize) -> Result<(), Error>
+    uses alloc
+{
+    for j in 0..left.len() {
+        push(&mut data, value(&f, left[j], row))?;
+    }
+    Ok(())
+}
+
+pub fn shaken(x: &Matrix, r: &mut Rng) -> Result<Matrix, Error> {
+    let mut data: Vec<f64> = filled(x.data.len(), 0.0)?;
+    for j in 0..x.cols {
+        let c = column(&x, j)?;
+        let up = rising(&c)?;
+        let least = spacing(&up);
+        moved(&mut data, &c, j, x.cols, least, &mut r);
+    }
+    from_vec(data, x.rows, x.cols)
+}
+
+/// Put a column into its place, with each number moved within `least` around it.
+fn moved(data: &mut [f64], c: &[f64], j: usize, cols: usize, least: f64, r: &mut Rng) {
+    for i in 0..c.len() {
+        let mut x = c[i];
+        if least > 0.0 {
+            let u = uniform(&mut r);
+            x = x + (u - 0.5) * least;
+        }
+        let at = i *% cols +% j;
+        if at < data.len() {
+            data[at] = x;
+        }
+    }
+}
+
+pub fn chosen(x: &Matrix, rows: &[usize]) -> Result<Matrix, Error> {
+    let mut data: Vec<f64> = vec_new();
+    for k in 0..rows.len() {
+        if rows[k] >= x.rows {
+            return Err(Error::Domain);
+        }
+        copy(&mut data, &x, rows[k])?;
+    }
+    from_vec(data, rows.len(), x.cols)
+}
+
+fn copy(data: &mut Vec<f64>, x: &Matrix, row: usize) -> Result<(), Error>
+    uses alloc
+{
+    for j in 0..x.cols {
+        match get(&x, row, j) {
+            Some(v) => push(&mut data, v)?,
+            None => {}
+        }
+    }
+    Ok(())
+}

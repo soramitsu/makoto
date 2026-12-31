@@ -1,0 +1,204 @@
+use learn_minimize_big_shared::many;
+
+pub fn abs(x: BigInt) -> BigInt {
+    if x < 0 { -x } else { x }
+}
+
+pub fn min(a: BigInt, b: BigInt) -> BigInt {
+    if a <= b { a } else { b }
+}
+
+pub fn max(a: BigInt, b: BigInt) -> BigInt {
+    if a <= b { b } else { a }
+}
+
+pub fn clamp(x: BigInt, lo: BigInt, hi: BigInt) -> BigInt {
+    if x < lo { lo } else if x > hi { hi } else { x }
+}
+
+pub fn bits(x: BigInt) -> u64 {
+    if x == 0 {
+        return 0;
+    }
+    let mut m: BigInt = abs(x);
+    let mut n: u64 = 1;
+    let mut step: u32 = 32;
+    if m > 0xffffffffffffffff {
+        step = 0x40000000;
+        for _ in 0..0xffffffffu64 {
+            let high: BigInt = m >> 0x80000000;
+            if high == 0 {
+                break;
+            }
+            m = high;
+            n = n +% 0x80000000;
+        }
+    }
+    // A shift past the top of `m` costs nothing, and each other one at least halves it.
+    while step > 0
+        decreases step
+    {
+        let high: BigInt = m >> step;
+        if high != 0 {
+            m = high;
+            n = n +% (step as u64);
+        }
+        step = step / 2;
+    }
+    n
+}
+
+pub fn shl(x: BigInt, k: u64) -> BigInt {
+    if x == 0 {
+        return x;
+    }
+    let mut y: BigInt = x;
+    let mut left: u64 = k;
+    while left > 0xffffffff
+        decreases left
+    {
+        y = y << 0xffffffff;
+        left = left - 0xffffffff;
+    }
+    y << (left as u32)
+}
+
+pub fn pow2(k: u64) -> BigInt {
+    if k == 0 {
+        return 1;
+    }
+    shl(1, k)
+}
+
+pub fn round(n: BigInt, d: BigInt) -> BigInt {
+    if d == 0 {
+        return 0;
+    }
+    let top: BigInt = if d < 0 { -n } else { n };
+    let low: BigInt = abs(d);
+    let twice: BigInt = top * 2 + low;
+    let den: BigInt = low * 2;
+    let q: BigInt = twice / den;
+    if twice < q * den { q - 1 } else { q }
+}
+
+pub fn floor(n: BigInt, d: BigInt) -> BigInt {
+    if d == 0 {
+        return 0;
+    }
+    let q: BigInt = n / d;
+    let rest: BigInt = n - q * d;
+    if rest != 0 && (rest < 0) != (d < 0) { q - 1 } else { q }
+}
+
+pub fn ascending(keys: &[BigInt]) -> Result<Vec<usize>, Halt> {
+    let n: usize = keys.len();
+    let mut order = many(n, 0usize)?;
+    let mut spare = many(n, 0usize)?;
+    count_up(&mut order);
+    let mut width: usize = 1;
+    while width < n
+        invariant order.len() == n && spare.len() == n && n == keys.len()
+        decreases n - width
+        invariant width >= 1
+    {
+        pass(&keys, &order, &mut spare, width);
+        pass_back(&spare, &mut order);
+        width = if width > n / 2 { n } else { width * 2 };
+    }
+    Ok(order)
+}
+
+fn count_up(s: &mut [usize])
+    ensures s.len() == old(s).len()
+{
+    for i in 0..s.len()
+        invariant s.len() == old(s).len()
+    {
+        s[i] = i;
+    }
+}
+
+fn pass_back(from: &[usize], to: &mut [usize])
+    requires from.len() == to.len()
+    ensures to.len() == old(to).len()
+{
+    for i in 0..to.len()
+        invariant to.len() == old(to).len()
+    {
+        to[i] = from[i];
+    }
+}
+
+/// Merge neighboring runs of `width` positions.
+fn pass(keys: &[BigInt], from: &[usize], to: &mut [usize], width: usize)
+    requires from.len() == to.len() && width >= 1
+    ensures to.len() == old(to).len()
+{
+    let n: usize = from.len();
+    let mut lo: usize = 0;
+    while lo < n
+        invariant to.len() == old(to).len() && lo <= n
+        decreases n - lo
+    {
+        let mid: usize = if n - lo <= width { n } else { lo + width };
+        let hi: usize = if n - mid <= width { n } else { mid + width };
+        merge(&keys, &from, &mut to, lo, mid, hi);
+        lo = hi;
+    }
+}
+
+/// The left run goes first among equal keys.
+fn merge(keys: &[BigInt], from: &[usize], to: &mut [usize], lo: usize, mid: usize, hi: usize)
+    requires from.len() == to.len() && lo <= mid && mid <= hi && hi <= from.len()
+    ensures to.len() == old(to).len()
+{
+    let mut i: usize = lo;
+    let mut j: usize = mid;
+    for k in lo..hi
+        invariant to.len() == old(to).len()
+        invariant lo <= i && i <= mid && mid <= j && j <= hi && i + j == k + mid
+    {
+        if j >= hi || (i < mid && !below(&keys, from[j], from[i])) {
+            to[k] = from[i];
+            i = i + 1;
+        } else {
+            to[k] = from[j];
+            j = j + 1;
+        }
+    }
+}
+
+fn below(keys: &[BigInt], a: usize, b: usize) -> bool {
+    a < keys.len() && b < keys.len() && keys[a] < keys[b]
+}
+
+pub fn digest(x: &[BigInt]) -> u64 {
+    let mut h: u64 = 0;
+    for i in 0..x.len()
+        invariant i == 0 ==> h == 0
+    {
+        // The remainder modulo a Mersenne prime depends on every bit.
+        let r: BigInt = x[i] % 0x1fffffffffffffff;
+        let w: u64 = if r < 0 { ((-r) as u64) ^ 0x8000000000000000 } else { r as u64 };
+        h = ((h ^ w) +% 0x9e3779b97f4a7c15) *% 0xbf58476d1ce4e5b9;
+        h = h ^ (h >> 31);
+    }
+    h
+}
+
+pub fn equal(a: &[BigInt], b: &[BigInt]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    for i in 0..a.len() {
+        if a[i] != b[i] {
+            return false;
+        }
+    }
+    true
+}
+
+pub fn nth(v: &[BigInt], i: usize) -> BigInt {
+    if i < v.len() { v[i] } else { 0 }
+}

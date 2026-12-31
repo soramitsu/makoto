@@ -1,0 +1,35 @@
+use learn_failure::hushed;
+use learn_geometry_views::resume;
+use learn_oblique_queries::{Stop, cut_phase};
+
+pub fn probe<T: Teacher>(rows: &[Vec<i64>], budget: usize, teacher: &mut T) -> Result<
+    Trace,
+    Failure,
+> {
+    let done = probed(&rows, budget, &mut teacher);
+    match done {
+        Ok(t) => Ok(t),
+        Err(e) => Err(hushed(e)),
+    }
+}
+
+fn probed<T: Teacher>(rows: &[Vec<i64>], budget: usize, teacher: &mut T) -> Result<Trace, Failure>
+    uses io, alloc
+{
+    let mut cuts = cut_phase(&rows, budget, &mut teacher)?;
+    let open = match cuts.stop {
+        Stop::Interpolation => true,
+        _ => false,
+    };
+    if !open {
+        return Ok(Trace { cuts: cuts, views: vec_new() });
+    }
+    let none = learn_geometry::Trace { indices: vec_new(), labels: vec_new() };
+    let prefix = mem_replace(&mut cuts.samples, none);
+    let mut all = resume(&rows, budget, &mut teacher, prefix)?;
+    let nothing = learn_geometry::Trace { indices: vec_new(), labels: vec_new() };
+    let samples = mem_replace(&mut all.samples, nothing);
+    cuts.samples = samples;
+    let views = mem_replace(&mut all.views, vec_new());
+    Ok(Trace { cuts: cuts, views: views })
+}

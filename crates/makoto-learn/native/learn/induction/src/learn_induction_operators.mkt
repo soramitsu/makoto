@@ -1,0 +1,415 @@
+use learn_interventions::limit;
+
+pub fn bits(t: IntTy) -> u32 {
+    match t {
+        IntTy::U8 => 8,
+        IntTy::I8 => 8,
+        IntTy::U16 => 16,
+        IntTy::I16 => 16,
+        IntTy::U32 => 32,
+        IntTy::I32 => 32,
+        _ => 64,
+    }
+}
+
+pub fn signed(t: IntTy) -> bool {
+    match t {
+        IntTy::I8 => true,
+        IntTy::I16 => true,
+        IntTy::I32 => true,
+        IntTy::I64 => true,
+        _ => false,
+    }
+}
+
+pub fn least(t: IntTy) -> i128 {
+    match t {
+        IntTy::I8 => i8::MIN as i128,
+        IntTy::I16 => i16::MIN as i128,
+        IntTy::I32 => i32::MIN as i128,
+        IntTy::I64 => i64::MIN as i128,
+        _ => 0,
+    }
+}
+
+pub fn most(t: IntTy) -> i128 {
+    match t {
+        IntTy::U8 => u8::MAX as i128,
+        IntTy::U16 => u16::MAX as i128,
+        IntTy::U32 => u32::MAX as i128,
+        IntTy::I8 => i8::MAX as i128,
+        IntTy::I16 => i16::MAX as i128,
+        IntTy::I32 => i32::MAX as i128,
+        IntTy::I64 => i64::MAX as i128,
+        _ => u64::MAX as i128,
+    }
+}
+
+pub fn integer(width: u32) -> Option<IntTy> {
+    if width == 8 {
+        return Some(IntTy::U8);
+    }
+    if width == 16 {
+        return Some(IntTy::U16);
+    }
+    if width == 32 {
+        return Some(IntTy::U32);
+    }
+    if width == 64 {
+        return Some(IntTy::U64);
+    }
+    None
+}
+
+pub fn is_shift(op: BinOp) -> bool {
+    op == BinOp::Shl || op == BinOp::ShlWrap || op == BinOp::Shr
+}
+
+pub fn is_comparison(op: BinOp) -> bool {
+    match op {
+        BinOp::Eq => true,
+        BinOp::Ne => true,
+        BinOp::Lt => true,
+        BinOp::Le => true,
+        BinOp::Gt => true,
+        BinOp::Ge => true,
+        _ => false,
+    }
+}
+
+pub fn prefix(op: UnOp, out: &mut Buffer) {
+    match op {
+        UnOp::Neg => out.text("-"),
+        _ => out.text("!"),
+    }
+}
+
+pub fn infix(op: BinOp, out: &mut Buffer) {
+    if is_comparison(op) {
+        comparison(op, &mut out);
+    } else if is_shift(op) {
+        shift(op, &mut out);
+    } else {
+        sum(op, &mut out);
+    }
+}
+
+fn comparison(op: BinOp, out: &mut Buffer)
+    uses alloc
+    ensures out.data.len() >= old(out).data.len()
+{
+    match op {
+        BinOp::Eq => out.text("=="),
+        BinOp::Ne => out.text("!="),
+        BinOp::Lt => out.text("<"),
+        BinOp::Le => out.text("<="),
+        BinOp::Gt => out.text(">"),
+        _ => out.text(">="),
+    }
+}
+
+fn shift(op: BinOp, out: &mut Buffer)
+    uses alloc
+    ensures out.data.len() >= old(out).data.len()
+{
+    match op {
+        BinOp::Shl => out.text("<<"),
+        BinOp::ShlWrap => out.text("<<%"),
+        _ => out.text(">>"),
+    }
+}
+
+fn sum(op: BinOp, out: &mut Buffer)
+    uses alloc
+    ensures out.data.len() >= old(out).data.len()
+{
+    match op {
+        BinOp::Add => out.text("+"),
+        BinOp::Sub => out.text("-"),
+        BinOp::Mul => out.text("*"),
+        BinOp::AddWrap => out.text("+%"),
+        BinOp::SubWrap => out.text("-%"),
+        BinOp::MulWrap => out.text("*%"),
+        BinOp::Div => out.text("/"),
+        BinOp::Rem => out.text("%"),
+        BinOp::BitAnd => out.text("&"),
+        BinOp::BitOr => out.text("|"),
+        _ => out.text("^"),
+    }
+}
+
+pub fn word(op: BinOp, width: u32, a: u64, b: u64) -> Result<u64, Fault> {
+    let v = exact(op, width, limit(width), a, b);
+    held(v, width)
+}
+
+/// The value, or `Overflow` when an unsigned type of `width` bits does not hold it.
+fn held(r: Result<u64, Fault>, width: u32) -> Result<u64, Fault>
+    ensures match result {
+        Ok(v) => width <= 8 ==> v <= 255,
+        Err(_) => true,
+    }
+{
+    let v = r?;
+    if v > limit(width) || (width <= 8 && v > 255) {
+        return Err(Fault::Overflow);
+    }
+    Ok(v)
+}
+
+/// The value before the test of its range. It leaves out only results beyond 64 bits.
+fn exact(op: BinOp, width: u32, top: u64, a: u64, b: u64) -> Result<u64, Fault> {
+    match op {
+        BinOp::Add => {
+            if a > u64::MAX - b {
+                return Err(Fault::Overflow);
+            }
+            Ok(a + b)
+        }
+        BinOp::Sub => {
+            if a < b {
+                return Err(Fault::Overflow);
+            }
+            Ok(a - b)
+        }
+        BinOp::Mul => product(a, b),
+        BinOp::AddWrap => Ok((a +% b) & top),
+        BinOp::SubWrap => Ok((a -% b) & top),
+        BinOp::MulWrap => Ok((a *% b) & top),
+        BinOp::Div => {
+            if b == 0 {
+                return Err(Fault::DivZero);
+            }
+            Ok(a / b)
+        }
+        BinOp::Rem => {
+            if b == 0 {
+                return Err(Fault::DivZero);
+            }
+            Ok(a % b)
+        }
+        BinOp::Shl => {
+            if b >= width as u64 || b >= 64 {
+                return Err(Fault::Shift);
+            }
+            let v: u64 = a <<% (b as u32);
+            if v >> (b as u32) != a {
+                return Err(Fault::Overflow);
+            }
+            Ok(v)
+        }
+        BinOp::ShlWrap => {
+            if b >= width as u64 || b >= 64 {
+                return Err(Fault::Shift);
+            }
+            Ok((a <<% (b as u32)) & top)
+        }
+        BinOp::Shr => {
+            if b >= width as u64 || b >= 64 {
+                return Err(Fault::Shift);
+            }
+            Ok(a >> (b as u32))
+        }
+        BinOp::BitAnd => Ok(a & b),
+        BinOp::BitOr => Ok(a | b),
+        BinOp::BitXor => Ok(a ^ b),
+        BinOp::Eq => Ok(one(a == b)),
+        BinOp::Ne => Ok(one(a != b)),
+        BinOp::Lt => Ok(one(a < b)),
+        BinOp::Le => Ok(one(a <= b)),
+        BinOp::Gt => Ok(one(a > b)),
+        BinOp::Ge => Ok(one(a >= b)),
+    }
+}
+
+fn one(yes: bool) -> u64 {
+    if yes { 1 } else { 0 }
+}
+
+fn product(a: u64, b: u64) -> Result<u64, Fault> {
+    let p: u128 = (a as u128) * (b as u128);
+    if p > u64::MAX as u128 {
+        return Err(Fault::Overflow);
+    }
+    Ok(p as u64)
+}
+
+pub fn arith(op: BinOp, t: IntTy, a: i128, b: i128) -> Result<i128, Fault> {
+    if a < least(t) || a > most(t) {
+        return Err(Fault::Overflow);
+    }
+    if is_shift(op) {
+        if b < 0 || b >= bits(t) as i128 {
+            return Err(Fault::Shift);
+        }
+    } else {
+        if b < least(t) || b > most(t) {
+            return Err(Fault::Overflow);
+        }
+    }
+    if signed(t) {
+        return negative(op, t, a, b);
+    }
+    positive(op, bits(t), a, b)
+}
+
+/// The unsigned types, through `word`.
+fn positive(op: BinOp, width: u32, a: i128, b: i128) -> Result<i128, Fault>
+    ensures match result {
+        Ok(v) => -9223372036854775808 <= v && v <= 18446744073709551615,
+        Err(_) => true,
+    }
+{
+    if a < 0 || a > u64::MAX as i128 || b < 0 || b > u64::MAX as i128 {
+        return Err(Fault::Overflow);
+    }
+    let v = word(op, width, a as u64, b as u64);
+    wide(v)
+}
+
+fn wide(r: Result<u64, Fault>) -> Result<i128, Fault>
+    ensures match result {
+        Ok(v) => -9223372036854775808 <= v && v <= 18446744073709551615,
+        Err(_) => true,
+    }
+{
+    let v = r?;
+    Ok(v as i128)
+}
+
+/// The signed types.
+fn negative(op: BinOp, t: IntTy, a: i128, b: i128) -> Result<i128, Fault>
+    ensures match result {
+        Ok(v) => -9223372036854775808 <= v && v <= 18446744073709551615,
+        Err(_) => true,
+    }
+{
+    if a < i64::MIN as i128 || a > i64::MAX as i128 {
+        return Err(Fault::Overflow);
+    }
+    if b < i64::MIN as i128 || b > i64::MAX as i128 {
+        return Err(Fault::Overflow);
+    }
+    let v = small(op, t, a as i64, b as i64);
+    fitted(t, v)
+}
+
+fn fitted(t: IntTy, r: Result<i128, Fault>) -> Result<i128, Fault>
+    ensures match result {
+        Ok(v) => -9223372036854775808 <= v && v <= 18446744073709551615,
+        Err(_) => true,
+    }
+{
+    let v = r?;
+    fit(t, v)
+}
+
+/// `v`, or `Overflow` when the type does not hold it.
+fn fit(t: IntTy, v: i128) -> Result<i128, Fault>
+    ensures match result {
+        Ok(v) => -9223372036854775808 <= v && v <= 18446744073709551615,
+        Err(_) => true,
+    }
+{
+    if v < least(t) || v > most(t) {
+        return Err(Fault::Overflow);
+    }
+    Ok(v)
+}
+
+/// The value of a signed type before the test of its range.
+fn small(op: BinOp, t: IntTy, a: i64, b: i64) -> Result<i128, Fault> {
+    let x: u64 = a as% u64;
+    let y: u64 = b as% u64;
+    match op {
+        BinOp::Add => Ok((a as i128) + (b as i128)),
+        BinOp::Sub => Ok((a as i128) - (b as i128)),
+        BinOp::Mul => Ok((a as i128) * (b as i128)),
+        BinOp::AddWrap => Ok(pattern(t, x +% y)),
+        BinOp::SubWrap => Ok(pattern(t, x -% y)),
+        BinOp::MulWrap => Ok(pattern(t, x *% y)),
+        BinOp::Div => quotient(t, a as i128, b as i128),
+        BinOp::Rem => remainder(t, a as i128, b as i128),
+        BinOp::Shl => {
+            if y >= 64 {
+                return Err(Fault::Shift);
+            }
+            let v = pattern(t, x <<% (y as u32));
+            // The wrapped value shifts back to `a` exactly when nothing was lost.
+            if v >> (y as u32) != a as i128 {
+                return Err(Fault::Overflow);
+            }
+            Ok(v)
+        }
+        BinOp::ShlWrap => {
+            if y >= 64 {
+                return Err(Fault::Shift);
+            }
+            Ok(pattern(t, x <<% (y as u32)))
+        }
+        BinOp::Shr => {
+            if y >= 64 {
+                return Err(Fault::Shift);
+            }
+            Ok((a >> (y as u32)) as i128)
+        }
+        BinOp::BitAnd => Ok(pattern(t, x & y)),
+        BinOp::BitOr => Ok(pattern(t, x | y)),
+        BinOp::BitXor => Ok(pattern(t, x ^ y)),
+        BinOp::Eq => Ok(one(a == b) as i128),
+        BinOp::Ne => Ok(one(a != b) as i128),
+        BinOp::Lt => Ok(one(a < b) as i128),
+        BinOp::Le => Ok(one(a <= b) as i128),
+        BinOp::Gt => Ok(one(a > b) as i128),
+        BinOp::Ge => Ok(one(a >= b) as i128),
+    }
+}
+
+/// `/` truncates toward zero. The least value divided by -1 has no result.
+fn quotient(t: IntTy, a: i128, b: i128) -> Result<i128, Fault>
+    requires a >= -9223372036854775808
+{
+    if b == 0 || (a == least(t) && b == -1) {
+        return Err(Fault::DivZero);
+    }
+    Ok(a / b)
+}
+
+/// `%` has the sign of the dividend.
+fn remainder(t: IntTy, a: i128, b: i128) -> Result<i128, Fault>
+    requires a >= -9223372036854775808
+{
+    if b == 0 || (a == least(t) && b == -1) {
+        return Err(Fault::DivZero);
+    }
+    Ok(a % b)
+}
+
+/// The value of a type whose bits are the low bits of `x`.
+fn pattern(t: IntTy, x: u64) -> i128
+    ensures -9223372036854775808 <= result && result <= 18446744073709551615
+{
+    let width: u32 = bits(t);
+    let low: u64 = x & limit(width);
+    if !signed(t) || low >> (width - 1) == 0 {
+        return low as i128;
+    }
+    // The negative half: the value less two to the power of the width.
+    let less: u64 = limit(width) -% low;
+    if less > i64::MAX as u64 {
+        return 0;
+    }
+    let below: i128 = less as i128;
+    0 - below - 1
+}
+
+pub fn bitnot(t: IntTy, a: i128) -> i128 {
+    pattern(t, !(a as% u64))
+}
+
+pub fn cast(a: i128, to: IntTy, wrapping: bool) -> Result<i128, Fault> {
+    if wrapping {
+        return Ok(pattern(to, a as% u64));
+    }
+    fit(to, a)
+}

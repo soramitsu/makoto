@@ -1,0 +1,189 @@
+use ml_real::{INFINITY, LEAST_NORMAL, frexp, ldexp, pair_ldexp, power_of_two};
+use ml_special_tables::{CENTER, CENTER_LN_HIGH, CENTER_LN_LOW, EXP_STEP, LN_2, ROOT_HIGH, ROOT_LOW};
+use ml_sum::{fast_two_sum, pair_add, pair_div, pair_mul, two_product, two_square, two_sum};
+
+/// `3 * 2^51`. Adding it rounds a number below `2^51` to an integer.
+const SHIFT: f64 = 6755399441055744.0;
+
+const TWO_54: f64 = 18014398509481984.0;
+
+/// `32 / ln 2`.
+const STEPS: f64 = 46.16624130844683;
+
+const THIRD: f64 = 0.3333333333333333;
+const THIRD_REST: f64 = 1.850371707708594e-17;
+
+/// The bits of 0.6953125, where the 64 intervals of the logarithm begin. 1 is a boundary.
+const FIRST: u64 = 0x3fe6400000000000;
+
+pub fn exactly(x: f64) -> Pair {
+    Pair { hi: x, lo: 0.0 }
+}
+
+pub fn negated(p: Pair) -> Pair {
+    Pair { hi: -p.hi, lo: -p.lo }
+}
+
+pub fn times(p: Pair, x: f64) -> Pair {
+    Pair { hi: p.hi * x, lo: p.lo * x }
+}
+
+pub fn polynomial(c: &[f64], u: Pair) -> Pair {
+    let n: usize = c.len();
+    let x = u.hi;
+    let mut s = c[n - 1];
+    for k in 7..n {
+        s = s * x + c[n - (k - 5)];
+    }
+    let mut p = Pair { hi: s, lo: 0.0 };
+    for k in 0..3usize {
+        let q = pair_mul(p, u);
+        p = pair_add(Pair { hi: c[4 - 2 * k], lo: c[5 - 2 * k] }, q);
+    }
+    p
+}
+
+/// `ln(1 + r)` for `|r| <= 2^-6`, plus `a`.
+fn near_one(r: Pair, a: Pair) -> Pair {
+    let x = r.hi;
+    let z = two_square(x);
+    let square = Pair { hi: z.hi, lo: z.lo + 2.0 * (x * r.lo) };
+    let w = z.hi;
+    let low = (0.25 - x * 0.2) + w * (0.16666666666666666 - x * 0.14285714285714285);
+    let high = (0.125 - x * 0.1111111111111111) + w * (0.1 - x * 0.09090909090909091);
+    let rest = low + (w * w) * (high + (w * w) * 0.08333333333333333);
+    let cube = pair_mul(pair_mul(square, r), Pair { hi: THIRD, lo: THIRD_REST });
+    let end = fast_two_sum(cube.hi, cube.lo - (w * w) * rest);
+    let tail = pair_add(Pair { hi: -0.5 * square.hi, lo: -0.5 * square.lo }, end);
+    pair_add(a, pair_add(r, tail))
+}
+
+pub fn ln_extended(x: Pair) -> Pair {
+    let small: bool = x.hi < LEAST_NORMAL;
+    let b: u64 = f64_to_bits(if small { x.hi * TWO_54 } else { x.hi })
+        +% (0x3ff0000000000000 - FIRST);
+    let k: i32 = ((b >> 52) & 0x7ff) as i32 - 1023;
+    let j: usize = ((b >> 46) % 64) as usize;
+    let m = f64_from_bits((b & 0xfffffffffffff) +% FIRST);
+    // `x = 2^k m`, and `c` is close to `1 / m`.
+    let c = CENTER[j];
+    let p = two_product(m, c);
+    let low = x.lo * power_of_two(-k) * (if small { TWO_54 } else { 1.0 }) * c;
+    let r = two_sum(p.hi - 1.0, p.lo + low);
+    let n: f64 = (if small { k - 54 } else { k }) as f64;
+    let a = pair_add(two_sum(n * LN_2[0], CENTER_LN_HIGH[j]), Pair { hi: n * LN_2[1], lo: 0.0 });
+    near_one(r, Pair { hi: a.hi, lo: a.lo + (n * LN_2[2] + CENTER_LN_LOW[j]) })
+}
+
+pub fn log1p_extended(x: Pair) -> Pair {
+    if f64_abs(x.hi) < 0.015625 {
+        return near_one(x, Pair { hi: 0.0, lo: 0.0 });
+    }
+    let s = two_sum(1.0, x.hi);
+    ln_extended(fast_two_sum(s.hi, s.lo + x.lo))
+}
+
+/// `x = n ln 2 / 32 + r`, with `e^r - 1` in place of `r`.
+struct Reduced {
+    n: f64,
+    less: Pair,
+}
+
+fn reduce(x: Pair) -> Reduced {
+    let n = (x.hi * STEPS + SHIFT) - SHIFT;
+    // Both products are exact, and so is the first difference.
+    let s = two_sum(x.hi - n * EXP_STEP[0], -(n * EXP_STEP[1]));
+    let r = pair_add(s, two_sum(x.lo, -(n * EXP_STEP[2])));
+    let u = r.hi;
+    let z = two_square(u);
+    let low = (0.16666666666666666 + u * 0.041666666666666664)
+        + z.hi * (0.008333333333333333 + u * 0.001388888888888889);
+    let high = (0.0001984126984126984 + u * 2.48015873015873e-5) + z.hi * 2.7557319223985893e-6;
+    let cube = u * z.hi * (low + (z.hi * z.hi) * high);
+    let half = fast_two_sum(0.5 * z.hi, 0.5 * z.lo + (u * r.lo + cube));
+    Reduced { n: n, less: pair_add(r, half) }
+}
+
+pub fn exp_extended(x: Pair) -> Power {
+    let q = reduce(x);
+    // `2^20 * 32` keeps the sum positive.
+    let i: u64 = (q.n + 33554432.0) as% u64;
+    let j: usize = (i % 32) as usize;
+    let t = Pair { hi: ROOT_HIGH[j], lo: ROOT_LOW[j] };
+    Power { value: pair_add(t, pair_mul(t, q.less)), exponent: (i / 32) as% i32 -% 1048576 }
+}
+
+pub fn expm1_extended(x: Pair) -> Pair {
+    if f64_abs(x.hi) < 0.01 {
+        // Then `n` is zero.
+        return reduce(x).less;
+    }
+    if x.hi < -100.0 {
+        return Pair { hi: -1.0, lo: 0.0 };
+    }
+    let p = exp_extended(x);
+    pair_add(Pair { hi: -1.0, lo: 0.0 }, times(p.value, power_of_two(p.exponent)))
+}
+
+pub fn rounded(t: Tail) -> f64 {
+    let f = t.factor.hi;
+    if f == 0.0 || f64_abs(f) == INFINITY || t.log.hi != t.log.hi || f != f {
+        return f + 0.0 * t.log.hi;
+    }
+    if t.log.hi < -3000.0 {
+        return 0.0;
+    }
+    if t.log.hi > 3000.0 {
+        return INFINITY;
+    }
+    // The factor may be as large or small as any number, so its exponent is split off.
+    let s = frexp(t.factor.hi);
+    let m = Pair { hi: s.fraction, lo: ldexp(t.factor.lo, 0 -% s.exponent) };
+    let p = exp_extended(t.log);
+    pair_ldexp(pair_mul(p.value, m), p.exponent +% s.exponent)
+}
+
+pub fn value(t: Tail) -> Pair {
+    if t.log.hi == 0.0 {
+        return t.factor;
+    }
+    if t.log.hi < -800.0 {
+        return Pair { hi: 0.0, lo: 0.0 };
+    }
+    let p = exp_extended(t.log);
+    let v = pair_mul(p.value, t.factor);
+    if p.exponent >= -1022 { times(v, power_of_two(p.exponent)) } else { Pair { hi: 0.0, lo: 0.0 } }
+}
+
+pub fn logarithm(t: Tail) -> f64 {
+    if t.factor.hi <= 0.0 {
+        return -INFINITY;
+    }
+    if f64_abs(t.log.hi) == INFINITY {
+        return t.log.hi;
+    }
+    let p = pair_add(t.log, ln_extended(t.factor));
+    p.hi + p.lo
+}
+
+pub fn complement(t: Tail) -> Tail {
+    Tail {
+        log: Pair { hi: 0.0, lo: 0.0 },
+        factor: pair_add(Pair { hi: 1.0, lo: 0.0 }, negated(value(t))),
+    }
+}
+
+pub fn over(t: Tail, x: f64) -> Tail {
+    if x > 1e-150 && x < 1e150 {
+        return Tail { log: t.log, factor: pair_div(t.factor, exactly(x)) };
+    }
+    Tail { log: pair_add(t.log, negated(ln_extended(exactly(x)))), factor: t.factor }
+}
+
+pub fn half(t: Tail) -> Tail {
+    Tail { log: t.log, factor: times(t.factor, 0.5) }
+}
+
+pub fn whole(one: bool) -> Tail {
+    Tail { log: exactly(0.0), factor: exactly(if one { 1.0 } else { 0.0 }) }
+}

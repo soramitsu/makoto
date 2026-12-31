@@ -1,0 +1,101 @@
+use learn_failure::Failure;
+use learn_sequence_guard::Moment;
+use learn_sequence_rule::Operand;
+use learn_sequence_test::Test;
+use learn_sequence_train::Learner;
+use learn_sequence_tree::{Part, Predicate};
+use ml_error::Error;
+
+// Deterministic binary classification. The learner partitions observations with exact byte
+// comparisons, threshold tests and bit tests. Exact integer comparisons of the Gini gain avoid
+// floating-point decisions. A mixed leaf is never accepted.
+
+/// The most decisions of one fit. It bounds the storage and the integer products of the splits.
+pub const LIMIT: usize = 1048576;
+
+/// A fully observed decision for direct supervised fitting. Learning from whole trajectories
+/// generates these examples internally.
+pub struct Decision {
+    pub row: Vec<u8>,
+    pub context: Vec<u8>,
+    pub index: usize,
+    pub stop: bool,
+}
+
+/// Fit a decision tree with no training classification errors. Only the low eight bits of each
+/// index participate. `Error::Domain` if there is none within the search limits, or if the
+/// decisions are not at least one and at most `LIMIT` with 1 to 8 bytes per row and up to 4 bytes
+/// per context.
+pub fn fit(samples: &[Decision]) -> Result<Predicate, Failure>
+    uses alloc
+    ensures samples.len() == 0 ==> is_err(result);
+
+example fit([Decision { row: [5], context: [], index: 0, stop: true }]) == Ok(
+    Predicate {
+        parts: [
+            Part {
+                kind: 1,
+                test: Test {
+                    kind: 0,
+                    a: Operand { kind: 0, value: 0 },
+                    b: Operand { kind: 0, value: 0 },
+                    bit: 0,
+                },
+                no: 0,
+            },
+        ],
+    },
+);
+example fit([]) != Ok(Predicate { parts: [] });
+
+/// `Error::Domain` if the training sequences have more than `LIMIT` observed and inferred
+/// decisions.
+pub fn check_decisions(labels: &[Vec<Vec<u8>>], limits: &Option<Vec<usize>>) -> Result<(), Failure>
+    uses alloc
+    ensures labels.len() == 0 ==> is_ok(result);
+
+example check_decisions([[]], Some([0])) == Ok(());
+example check_decisions([], None) != Err(Failure { kind: Error::Domain, text: [] });
+
+/// A decision tree that decides every moment as observed. `None` if there is none within the search
+/// limits, for no moments, and for more than 4 context bytes or 8 channels.
+pub fn classified(moments: &[Moment], width: usize, channels: usize) -> Result<
+    Option<Predicate>,
+    Failure,
+>
+    uses alloc
+    ensures moments.len() == 0
+        ==> match result {
+            Ok(x) => match x {
+                Some(_) => false,
+                None => true,
+            },
+            Err(_) => false,
+        };
+
+example classified([], 1, 1) == Ok(None);
+example classified([], 1, 1) != Ok(Some(Predicate { parts: [] }));
+
+/// Learns a decision tree from the moments of a decoder.
+pub struct Classifier {
+    pub width: usize,
+    pub channels: usize,
+    pub best: Option<Predicate>,
+}
+
+example Classifier::learn(
+    Classifier { width: 1, channels: 1, best: None } => Classifier {
+        width: 1,
+        channels: 1,
+        best: None,
+    },
+    [],
+) == Ok(false);
+example Classifier::learn(
+    Classifier { width: 1, channels: 1, best: None } => Classifier {
+        width: 1,
+        channels: 1,
+        best: None,
+    },
+    [],
+) != Ok(true);

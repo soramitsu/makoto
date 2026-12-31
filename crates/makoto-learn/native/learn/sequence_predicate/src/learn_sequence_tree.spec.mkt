@@ -1,0 +1,510 @@
+use learn_failure::Failure;
+use learn_sequence_decoder::Context;
+use learn_sequence_guard::Guard;
+use learn_sequence_rows::Row;
+use learn_sequence_rule::Operand;
+use learn_sequence_test::Test;
+
+// Decision trees over byte tests.
+
+/// Maximum number of decisions from root to leaf.
+pub const MAX_DEPTH: usize = 12;
+
+/// Maximum number of leaves and branches combined.
+pub const MAX_NODES: usize = 511;
+
+/// A leaf or a branch of a tree.
+#[derive(Copy)]
+pub struct Part {
+    /// 0 for a leaf that continues, 1 for a leaf that stops, and 2 for a branch.
+    pub kind: u8,
+    /// The test of a branch. For a leaf it means nothing.
+    pub test: Test,
+    /// Where the subtree for a failed test begins, for a branch. The one for a passed test
+    /// follows the branch.
+    pub no: usize,
+}
+
+/// A decision tree. A true leaf stops before the current row. The parts are in preorder, which
+/// is the only accepted order.
+pub struct Predicate {
+    pub parts: Vec<Part>,
+}
+
+/// The part of a leaf.
+pub fn closing(stop: bool) -> Part
+    ensures result.kind <= 1
+    ensures stop ==> result.kind == 1;
+
+example closing(true) == Part {
+    kind: 1,
+    test: Test {
+        kind: 0,
+        a: Operand { kind: 0, value: 0 },
+        b: Operand { kind: 0, value: 0 },
+        bit: 0,
+    },
+    no: 0,
+};
+example closing(true) != Part {
+    kind: 0,
+    test: Test {
+        kind: 0,
+        a: Operand { kind: 0, value: 0 },
+        b: Operand { kind: 0, value: 0 },
+        bit: 0,
+    },
+    no: 0,
+};
+/// A tree of one leaf.
+pub fn leaf(stop: bool) -> Result<Predicate, Failure>
+    uses alloc
+    ensures match result {
+        Ok(p) => p.parts.len() == 1,
+        Err(_) => true,
+    };
+
+example leaf(true) == Ok(
+    Predicate {
+        parts: [
+            Part {
+                kind: 1,
+                test: Test {
+                    kind: 0,
+                    a: Operand { kind: 0, value: 0 },
+                    b: Operand { kind: 0, value: 0 },
+                    bit: 0,
+                },
+                no: 0,
+            },
+        ],
+    },
+);
+example leaf(true) != Ok(Predicate { parts: [] });
+
+/// A tree that goes on with `yes` if the test passes, and otherwise with `no`.
+pub fn branch(test: Test, yes: &Predicate, no: &Predicate) -> Result<Predicate, Failure>
+    uses alloc
+    ensures match result {
+        Ok(p) => p.parts.len() > 0,
+        Err(_) => true,
+    };
+
+example branch(
+    Test { kind: 0, a: Operand { kind: 1, value: 0 }, b: Operand { kind: 0, value: 7 }, bit: 0 },
+    Predicate {
+        parts: [
+            Part {
+                kind: 1,
+                test: Test {
+                    kind: 0,
+                    a: Operand { kind: 0, value: 0 },
+                    b: Operand { kind: 0, value: 0 },
+                    bit: 0,
+                },
+                no: 0,
+            },
+        ],
+    },
+    Predicate {
+        parts: [
+            Part {
+                kind: 0,
+                test: Test {
+                    kind: 0,
+                    a: Operand { kind: 0, value: 0 },
+                    b: Operand { kind: 0, value: 0 },
+                    bit: 0,
+                },
+                no: 0,
+            },
+        ],
+    },
+) == Ok(
+    Predicate {
+        parts: [
+            Part {
+                kind: 2,
+                test: Test {
+                    kind: 0,
+                    a: Operand { kind: 1, value: 0 },
+                    b: Operand { kind: 0, value: 7 },
+                    bit: 0,
+                },
+                no: 2,
+            },
+            Part {
+                kind: 1,
+                test: Test {
+                    kind: 0,
+                    a: Operand { kind: 0, value: 0 },
+                    b: Operand { kind: 0, value: 0 },
+                    bit: 0,
+                },
+                no: 0,
+            },
+            Part {
+                kind: 0,
+                test: Test {
+                    kind: 0,
+                    a: Operand { kind: 0, value: 0 },
+                    b: Operand { kind: 0, value: 0 },
+                    bit: 0,
+                },
+                no: 0,
+            },
+        ],
+    },
+);
+example branch(
+    Test { kind: 0, a: Operand { kind: 1, value: 0 }, b: Operand { kind: 0, value: 7 }, bit: 0 },
+    Predicate {
+        parts: [
+            Part {
+                kind: 1,
+                test: Test {
+                    kind: 0,
+                    a: Operand { kind: 0, value: 0 },
+                    b: Operand { kind: 0, value: 0 },
+                    bit: 0,
+                },
+                no: 0,
+            },
+        ],
+    },
+    Predicate {
+        parts: [
+            Part {
+                kind: 0,
+                test: Test {
+                    kind: 0,
+                    a: Operand { kind: 0, value: 0 },
+                    b: Operand { kind: 0, value: 0 },
+                    bit: 0,
+                },
+                no: 0,
+            },
+        ],
+    },
+) != Ok(Predicate { parts: [] });
+
+impl Predicate {
+    /// Validate all paths and operands for these widths, including branches that may be
+    /// unreachable on a sample.
+    pub fn valid(&self, width: usize, channels: usize) -> bool
+        ensures self.parts.len() == 0 ==> !result;
+
+    /// Evaluate before emitting a row. Only the low byte of the position matters. Invalid operands
+    /// and oversized trees give `None`, regardless of the path taken.
+    pub fn evaluate(&self, row: &[u8], context: &[u8], index: usize) -> Option<bool>
+        ensures self.parts.len() == 0 ==> result == None;
+
+    /// Whether the tree is this one leaf.
+    pub fn is_leaf(&self, stop: bool) -> bool
+        ensures self.parts.len() == 0 ==> !result;
+
+    /// Whether the part at `at` is this leaf.
+    pub fn closes(&self, at: usize, stop: bool) -> bool
+        ensures at >= self.parts.len() ==> !result;
+
+    /// The positive tests when the tree is a simple chain of alternatives. Constant false gives an
+    /// empty chain.
+    pub fn any_of(&self) -> Result<Option<Vec<Test>>, Failure>
+        uses alloc
+        ensures self.parts.len() == 0
+            ==> match result {
+                Ok(x) => match x {
+                    Some(_) => false,
+                    None => true,
+                },
+                Err(_) => false,
+            };
+
+    pub fn same(&self, other: &Predicate) -> bool
+        ensures self.parts.len() != other.parts.len() ==> !result;
+}
+
+example Predicate::valid(
+    Predicate {
+        parts: [
+            Part {
+                kind: 1,
+                test: Test {
+                    kind: 0,
+                    a: Operand { kind: 0, value: 0 },
+                    b: Operand { kind: 0, value: 0 },
+                    bit: 0,
+                },
+                no: 0,
+            },
+        ],
+    },
+    0,
+    1,
+) == true;
+example Predicate::valid(Predicate { parts: [] }, 0, 1) != true;
+example Predicate::evaluate(
+    Predicate {
+        parts: [
+            Part {
+                kind: 2,
+                test: Test {
+                    kind: 0,
+                    a: Operand { kind: 1, value: 0 },
+                    b: Operand { kind: 0, value: 7 },
+                    bit: 0,
+                },
+                no: 2,
+            },
+            Part {
+                kind: 1,
+                test: Test {
+                    kind: 0,
+                    a: Operand { kind: 0, value: 0 },
+                    b: Operand { kind: 0, value: 0 },
+                    bit: 0,
+                },
+                no: 0,
+            },
+            Part {
+                kind: 0,
+                test: Test {
+                    kind: 0,
+                    a: Operand { kind: 0, value: 0 },
+                    b: Operand { kind: 0, value: 0 },
+                    bit: 0,
+                },
+                no: 0,
+            },
+        ],
+    },
+    [7],
+    [],
+    0,
+) == Some(true);
+example Predicate::evaluate(Predicate { parts: [] }, [7], [], 0) != Some(true);
+example Predicate::is_leaf(
+    Predicate {
+        parts: [
+            Part {
+                kind: 1,
+                test: Test {
+                    kind: 0,
+                    a: Operand { kind: 0, value: 0 },
+                    b: Operand { kind: 0, value: 0 },
+                    bit: 0,
+                },
+                no: 0,
+            },
+        ],
+    },
+    true,
+) == true;
+example Predicate::is_leaf(Predicate { parts: [] }, true) != true;
+example Predicate::closes(
+    Predicate {
+        parts: [
+            Part {
+                kind: 1,
+                test: Test {
+                    kind: 0,
+                    a: Operand { kind: 0, value: 0 },
+                    b: Operand { kind: 0, value: 0 },
+                    bit: 0,
+                },
+                no: 0,
+            },
+        ],
+    },
+    0,
+    true,
+) == true;
+example Predicate::closes(
+    Predicate {
+        parts: [
+            Part {
+                kind: 1,
+                test: Test {
+                    kind: 0,
+                    a: Operand { kind: 0, value: 0 },
+                    b: Operand { kind: 0, value: 0 },
+                    bit: 0,
+                },
+                no: 0,
+            },
+        ],
+    },
+    1,
+    true,
+) != true;
+example Predicate::any_of(
+    Predicate {
+        parts: [
+            Part {
+                kind: 2,
+                test: Test {
+                    kind: 0,
+                    a: Operand { kind: 1, value: 0 },
+                    b: Operand { kind: 0, value: 7 },
+                    bit: 0,
+                },
+                no: 2,
+            },
+            Part {
+                kind: 1,
+                test: Test {
+                    kind: 0,
+                    a: Operand { kind: 0, value: 0 },
+                    b: Operand { kind: 0, value: 0 },
+                    bit: 0,
+                },
+                no: 0,
+            },
+            Part {
+                kind: 0,
+                test: Test {
+                    kind: 0,
+                    a: Operand { kind: 0, value: 0 },
+                    b: Operand { kind: 0, value: 0 },
+                    bit: 0,
+                },
+                no: 0,
+            },
+        ],
+    },
+) == Ok(
+    Some([
+        Test {
+            kind: 0,
+            a: Operand { kind: 1, value: 0 },
+            b: Operand { kind: 0, value: 7 },
+            bit: 0,
+        },
+    ]),
+);
+example Predicate::any_of(Predicate { parts: [] }) != Ok(Some([]));
+example Predicate::same(
+    Predicate {
+        parts: [
+            Part {
+                kind: 2,
+                test: Test {
+                    kind: 0,
+                    a: Operand { kind: 1, value: 0 },
+                    b: Operand { kind: 0, value: 7 },
+                    bit: 0,
+                },
+                no: 2,
+            },
+            Part {
+                kind: 1,
+                test: Test {
+                    kind: 0,
+                    a: Operand { kind: 0, value: 0 },
+                    b: Operand { kind: 0, value: 0 },
+                    bit: 0,
+                },
+                no: 0,
+            },
+            Part {
+                kind: 0,
+                test: Test {
+                    kind: 0,
+                    a: Operand { kind: 0, value: 0 },
+                    b: Operand { kind: 0, value: 0 },
+                    bit: 0,
+                },
+                no: 0,
+            },
+        ],
+    },
+    Predicate {
+        parts: [
+            Part {
+                kind: 2,
+                test: Test {
+                    kind: 0,
+                    a: Operand { kind: 1, value: 0 },
+                    b: Operand { kind: 0, value: 7 },
+                    bit: 0,
+                },
+                no: 2,
+            },
+            Part {
+                kind: 1,
+                test: Test {
+                    kind: 0,
+                    a: Operand { kind: 0, value: 0 },
+                    b: Operand { kind: 0, value: 0 },
+                    bit: 0,
+                },
+                no: 0,
+            },
+            Part {
+                kind: 0,
+                test: Test {
+                    kind: 0,
+                    a: Operand { kind: 0, value: 0 },
+                    b: Operand { kind: 0, value: 0 },
+                    bit: 0,
+                },
+                no: 0,
+            },
+        ],
+    },
+) == true;
+example Predicate::same(
+    Predicate {
+        parts: [
+            Part {
+                kind: 1,
+                test: Test {
+                    kind: 0,
+                    a: Operand { kind: 0, value: 0 },
+                    b: Operand { kind: 0, value: 0 },
+                    bit: 0,
+                },
+                no: 0,
+            },
+        ],
+    },
+    Predicate { parts: [] },
+) != true;
+example Predicate::stops(
+    Predicate {
+        parts: [
+            Part {
+                kind: 1,
+                test: Test {
+                    kind: 0,
+                    a: Operand { kind: 0, value: 0 },
+                    b: Operand { kind: 0, value: 0 },
+                    bit: 0,
+                },
+                no: 0,
+            },
+        ],
+    },
+    Row { bytes: [3, 0, 0, 0, 0, 0, 0, 0], width: 1 },
+    [0, 0, 0, 0],
+    0,
+) == true;
+example Predicate::stops(
+    Predicate {
+        parts: [
+            Part {
+                kind: 1,
+                test: Test {
+                    kind: 0,
+                    a: Operand { kind: 0, value: 0 },
+                    b: Operand { kind: 0, value: 0 },
+                    bit: 0,
+                },
+                no: 0,
+            },
+        ],
+    },
+    Row { bytes: [3, 0, 0, 0, 0, 0, 0, 0], width: 0 },
+    [0, 0, 0, 0],
+    0,
+) != true;

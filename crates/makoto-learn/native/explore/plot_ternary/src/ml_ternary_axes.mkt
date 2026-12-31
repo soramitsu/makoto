@@ -1,0 +1,207 @@
+use ml_buffer::Buffer;
+use ml_float_format::{plain, shortest};
+use ml_geometry::{Turn, level, point};
+use ml_label::{font_for, plain_in};
+use ml_markup::markup_in;
+use ml_plot_axes::{apart_from_name, near};
+use ml_plot_plan::Role;
+use ml_plot_theme::{Theme, face, heavy};
+use ml_real::{max, min, round};
+use ml_space_text::{around_texts, reach_along, unit_of, wider, write_beyond, write_past};
+
+const ROOT: f64 = 0.8660254037844386;
+
+pub fn place(t: &Triangle, first: f64, third: f64) -> Point {
+    point(t.corner.x + t.side * (third + first / 2.0), t.corner.y + t.side * ROOT * first)
+}
+
+pub fn shares(a: f64, b: f64, c: f64) -> Point {
+    let sum = a + b + c;
+    if a >= 0.0 && b >= 0.0 && c >= 0.0 && sum > 0.0 && sum < 1.0 / 0.0 {
+        point(c / sum, a / sum)
+    } else {
+        point(0.0 / 0.0, 0.0 / 0.0)
+    }
+}
+
+pub fn on_scale(t: &Triangle, share: usize, value: f64) -> Point {
+    if share == 0 {
+        return place(&t, value, 1.0 - value);
+    }
+    if share == 1 { place(&t, 1.0 - value, 0.0) } else { place(&t, 0.0, value) }
+}
+
+pub fn across(t: &Triangle, share: usize, value: f64) -> Point {
+    if share == 0 {
+        return place(&t, value, 0.0);
+    }
+    if share == 1 { place(&t, 0.0, 1.0 - value) } else { place(&t, 1.0 - value, value) }
+}
+
+fn step_for(t: &Theme, side: f64) -> f64 {
+    if side > 26.0 * t.small {
+        return 0.1;
+    }
+    if side > 13.0 * t.small { 0.2 } else { 0.5 }
+}
+
+fn number_label(fonts: &[Loaded], f: &Ternary, x: f64) -> Result<ml_label::Label, Error>
+    uses alloc
+{
+    let t = f.flat.theme;
+    let shown = if f.percent { round(100.0 * x) } else { round(10.0 * x) / 10.0 };
+    let mut b = Buffer::new();
+    let style = plain();
+    shortest(&mut b, f64_to_bits(shown), &style);
+    let text = b.finish()?;
+    plain_in(&fonts, font_for(&fonts, face(&t)), t.small, &text, false)
+}
+
+/// Write the numbers of a scale beyond the ends of its ticks.
+fn write_scale(fonts: &[Loaded], k: &mut Triangle, f: &Ternary, share: usize) -> Result<(), Error>
+    uses alloc
+{
+    let t = f.flat.theme;
+    for i in 0..k.count +% 1 {
+        let x = min(i as% f64 * k.step, 1.0);
+        let p = on_scale(&k, share, x);
+        let q = across(&k, share, if x < 0.5 { x } else { 0.5 });
+        let r = on_scale(&k, share, if x < 0.5 { x } else { 0.5 });
+        // The ticks continue the lines of the share.
+        let n = unit_of(r.x - q.x, r.y - q.y);
+        let l = number_label(&fonts, &f, x)?;
+        let done = write_beyond(
+            &mut k.texts,
+            Role::Below,
+            &l,
+            p,
+            n,
+            t.tick + near(&t),
+            0.1 * t.small,
+        )?;
+        if !done {
+            k.omitted = k.omitted +% 1;
+        }
+    }
+    Ok(())
+}
+
+/// The direction out of the triangle at the side with the scale of a share.
+fn outward(share: usize) -> Point {
+    if share == 0 {
+        return point(ROOT, 0.5);
+    }
+    if share == 1 { point(0.0 - ROOT, 0.5) } else { point(0.0, -1.0) }
+}
+
+fn along(share: usize) -> Turn {
+    if share == 0 {
+        return Turn { cos: 0.5, sin: 0.0 - ROOT };
+    }
+    if share == 1 { Turn { cos: 0.5, sin: ROOT } } else { level() }
+}
+
+/// Write the names of the shares at their corners.
+fn write_corners(fonts: &[Loaded], k: &mut Triangle, f: &Ternary) -> Result<(), Error>
+    uses alloc
+{
+    let t = f.flat.theme;
+    for share in 0..3usize {
+        let l = markup_in(&fonts, font_for(&fonts, heavy(&t)), t.size, &f.corners[share])?;
+        if l.text.len() > 0 {
+            let p = on_scale(&k, share, 1.0);
+            let n = if share == 0 { point(0.0, 1.0) } else { point(0.0, -1.0) };
+            // Past the numbers at this corner, if there are any.
+            let far = max(t.tick, near(&t));
+            write_past(&mut k.texts, Role::Heading, l, p, n, level(), far, 0.2 * t.size)?;
+        }
+    }
+    Ok(())
+}
+
+fn write_names(fonts: &[Loaded], k: &mut Triangle, f: &Ternary, numbers: [usize; 4]) -> Result<
+    (),
+    Error,
+>
+    uses alloc
+{
+    let t = f.flat.theme;
+    for share in 0..3usize {
+        let l = markup_in(&fonts, font_for(&fonts, face(&t)), t.size, &f.sides[share])?;
+        if l.text.len() > 0 {
+            let p = on_scale(&k, share, 0.5);
+            let n = outward(share);
+            let far = reach_along(&k.texts, numbers[share], numbers[share + 1], p, n, t.tick)
+                + apart_from_name(&t);
+            let role = if share == 2 { Role::NameBelow } else { Role::NameBeside };
+            write_past(&mut k.texts, role, l, p, n, along(share), far, 0.2 * t.size)?;
+        }
+    }
+    Ok(())
+}
+
+fn arranged(fonts: &[Loaded], f: &Ternary, corner: Point, side: f64) -> Result<Triangle, Error>
+    uses alloc
+{
+    let step = step_for(&f.flat.theme, side);
+    let mut k = Triangle {
+        corner: corner,
+        side: side,
+        step: step,
+        count: if step == 0.1 { 10 } else { if step == 0.2 { 5 } else { 2 } },
+        texts: vec_new(),
+        omitted: 0,
+    };
+    let mut numbers: [usize; 4] = [0, 0, 0, 0];
+    for share in 0..3usize {
+        write_scale(&fonts, &mut k, &f, share)?;
+        let n = k.texts.len();
+        numbers[share + 1] = n;
+    }
+    write_names(&fonts, &mut k, &f, numbers)?;
+    write_corners(&fonts, &mut k, &f)?;
+    Ok(k)
+}
+
+pub fn triangle(fonts: &[Loaded], f: &Ternary, area: Rect) -> Result<Triangle, Error> {
+    let t = f.flat.theme;
+    let wide = area.right - area.left;
+    let high = area.top - area.bottom;
+    let mut side = 0.8 * min(wide, high / ROOT);
+    let mut corner = point(
+        area.left + (wide - side) / 2.0,
+        area.bottom + (high - ROOT * side) / 2.0,
+    );
+    for i in 0..30u32 {
+        if !(side > 3.0 * t.small) {
+            return Err(Error::Limit);
+        }
+        let k = arranged(&fonts, &f, corner, side)?;
+        let plain = Rect {
+            left: corner.x,
+            bottom: corner.y,
+            right: corner.x + side,
+            top: corner.y + ROOT * side,
+        };
+        let whole = around_texts(&k.texts, plain);
+        let fits = whole.left >= area.left - 1e-6
+            && whole.right <= area.right + 1e-6
+            && whole.bottom >= area.bottom - 1e-6
+            && whole.top <= area.top + 1e-6;
+        let over = max(whole.right - whole.left - wide, whole.top - whole.bottom - high);
+        if fits && (over > -0.02 * min(wide, high) || i >= 10) {
+            return Ok(k);
+        }
+        corner = point(
+            corner.x + (area.left + area.right) / 2.0 - (whole.left + whole.right) / 2.0,
+            corner.y + (area.bottom + area.top) / 2.0 - (whole.bottom + whole.top) / 2.0,
+        );
+        // What the labels take beside the triangle hardly depends on its size.
+        let best = min(
+            side + wide - (whole.right - whole.left),
+            side + (high - (whole.top - whole.bottom)) / ROOT,
+        );
+        side = if i < 8 { best } else { min(side, best) * 0.98 };
+    }
+    Err(Error::Limit)
+}

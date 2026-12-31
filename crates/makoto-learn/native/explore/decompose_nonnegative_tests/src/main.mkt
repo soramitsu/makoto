@@ -1,0 +1,343 @@
+// Checks of `ml_decompose_nonnegative`. The program writes its data and results as bits, and
+// `verify.py` checks them against the definitions.
+//
+// With an argument, a directory, it runs all cases and writes them to `results.txt` there.
+// Without one it runs a few and prints them, which the interpreter can do as well.
+
+mod ml_arrange;
+mod ml_bidiagonal;
+mod ml_buffer;
+mod ml_check;
+mod ml_decompose_nonnegative;
+mod ml_decompose_print;
+mod ml_decompose_svd;
+mod ml_decompose_turn;
+mod ml_draw;
+mod ml_eigen;
+mod ml_error;
+mod ml_exp;
+mod ml_files;
+mod ml_linalg;
+mod ml_log;
+mod ml_matrix;
+mod ml_matrix_cells;
+mod ml_matrix_columns;
+mod ml_matrix_gram;
+mod ml_matrix_parts;
+mod ml_matrix_product;
+mod ml_matrix_triangular;
+mod ml_pow;
+mod ml_qr;
+mod ml_qr_pivot;
+mod ml_random;
+mod ml_real;
+mod ml_reflect;
+mod ml_rotate;
+mod ml_sort;
+mod ml_sum;
+mod ml_svd;
+mod ml_tridiagonal;
+mod ml_trig;
+mod ml_unfold;
+mod ml_vec;
+mod ml_vector;
+
+use ml_buffer::Buffer;
+use ml_check::Report;
+use ml_decompose_nonnegative::{Config, Nonnegative, Start, defaults, fit, transform};
+use ml_decompose_print::{begin, count, list, number, table};
+use ml_draw::uniform;
+use ml_error::Error;
+use ml_files::{argument, write_file};
+use ml_matrix::{Matrix, copied, transposed, zeros};
+use ml_matrix_parts::block;
+use ml_matrix_product::multiply;
+use ml_random::{Rng, seeded};
+use ml_real::{INFINITY, NAN};
+
+fn main() -> u8
+    uses io, alloc, env, fs
+{
+    let mut r = Report::new();
+    let path = argument(1);
+    let done = match path {
+        Ok(p) => run_all(&mut r, &p),
+        Err(e) => match e {
+            Error::Io(code) => if code == -2 { run_few(&mut r) } else { Err(e) },
+            _ => Err(e),
+        },
+    };
+    match done {
+        Ok(_) => {}
+        Err(_) => r.expect("no error", false),
+    }
+    r.finish()
+}
+
+fn run_few(r: &mut Report) -> Result<(), Error>
+    uses io, alloc
+{
+    print_str("cases: a few, because there is no argument");
+    println();
+    let mut b = Buffer::new();
+    put_case(&mut b, 1, 6, 4, 2, 0)?;
+    put_case(&mut b, 2, 5, 4, 2, 1)?;
+    let text = b.finish()?;
+    print_bytes(&text);
+    edges(&mut r)
+}
+
+fn run_all(r: &mut Report, directory: &[u8]) -> Result<(), Error>
+    uses io, alloc, fs
+{
+    print_str("cases: all");
+    println();
+    let mut b = Buffer::new();
+    put_case(&mut b, 1, 6, 4, 2, 0)?;
+    put_case(&mut b, 2, 5, 4, 2, 1)?;
+    let rows = [12usize, 30, 6, 50, 9, 1, 8];
+    let cols = [6usize, 8, 12, 5, 9, 4, 1];
+    let parts = [2usize, 3, 4, 1, 4, 1, 1];
+    for i in 0..7usize {
+        for kind in 0..6usize {
+            for option in 0..4usize {
+                put_case(&mut b, kind, rows[i], cols[i], parts[i], option)?;
+            }
+        }
+    }
+    put_planted(&mut b)?;
+    let text = b.finish()?;
+    save(&directory, &text)?;
+    edges(&mut r)
+}
+
+/// Write `text` to `results.txt` in the directory.
+fn save(directory: &[u8], text: &[u8]) -> Result<(), Error>
+    uses alloc, fs
+{
+    let mut name = Buffer::new();
+    name.text(&directory);
+    name.text("/results.txt");
+    let full = name.finish()?;
+    write_file(&full, &text)?;
+    Ok(())
+}
+
+fn fill_uniform(x: &mut [f64], g: &mut Rng) {
+    for i in 0..x.len() {
+        let u = uniform(&mut g);
+        x[i] = u;
+    }
+}
+
+/// Numbers from 0 to 1.
+fn uniforms(rows: usize, cols: usize, g: &mut Rng) -> Result<Matrix, Error>
+    uses alloc
+{
+    let mut x = zeros(rows, cols)?;
+    fill_uniform(&mut x.data, &mut g);
+    Ok(x)
+}
+
+/// `x = factor x + size e`.
+fn mix(x: &mut [f64], e: &[f64], factor: f64, size: f64) {
+    for i in 0..x.len() {
+        if i < e.len() {
+            x[i] = factor * x[i] + size * e[i];
+        }
+    }
+}
+
+/// Set the numbers below `level` to 0.
+fn thin(x: &mut [f64], level: f64) {
+    for i in 0..x.len() {
+        x[i] = if x[i] < level { 0.0 } else { x[i] };
+    }
+}
+
+/// A table of a kind.
+///
+/// - 0: the product of two tables of numbers from 0 to 1, of rank `parts`
+/// - 1: the same plus numbers from 0 to 1/2
+/// - 2: numbers from 0 to 1
+/// - 3: whole numbers from 0 to 3, half of which are 0
+/// - 4: kind 1 times 1e150
+/// - 5: kind 1 times 1e-150
+fn drawn(kind: usize, rows: usize, cols: usize, parts: usize, g: &mut Rng) -> Result<Matrix, Error>
+    uses alloc
+{
+    let s = uniforms(rows, parts, &mut g)?;
+    let l = uniforms(parts, cols, &mut g)?;
+    let e = uniforms(rows, cols, &mut g)?;
+    let mut x = multiply(&s, &l)?;
+    let (factor, size) = if kind == 0 { (1.0, 0.0) } else { (1.0, 0.5) };
+    if kind == 2 || kind == 3 {
+        mix(&mut x.data, &e.data, 0.0, 1.0);
+    } else {
+        mix(&mut x.data, &e.data, factor, size);
+    }
+    if kind == 3 {
+        whole(&mut x.data);
+        // One number that is not 0, whatever was drawn.
+        if x.data.len() > 0 {
+            x.data[0] = 2.0;
+        }
+    }
+    if kind == 4 {
+        ml_vector::scale(1e150, &mut x.data);
+    }
+    if kind == 5 {
+        ml_vector::scale(1e-150, &mut x.data);
+    }
+    Ok(x)
+}
+
+fn whole(x: &mut [f64]) {
+    for i in 0..x.len() {
+        let v = f64_floor(8.0 * x[i]) - 4.0;
+        x[i] = if v > 0.0 { v } else { 0.0 };
+    }
+}
+
+fn put_fit(b: &mut Buffer, x: &Matrix, f: &Nonnegative)
+    uses alloc
+{
+    table(&mut b, "data", &x);
+    table(&mut b, "scores", &f.scores);
+    table(&mut b, "loadings", &f.loadings);
+    list(&mut b, "sizes", &f.sizes);
+    list(&mut b, "loss", &f.loss);
+    number(&mut b, "rise", f.rise);
+    number(&mut b, "error", f.error);
+    number(&mut b, "slope", f.slope);
+    count(&mut b, "iterations", f.iterations);
+    count(&mut b, "converged", if f.converged { 1 } else { 0 });
+}
+
+/// Option 0 has the start `Singular`, and the others random ones.
+fn put_case(
+    b: &mut Buffer,
+    kind: usize,
+    rows: usize,
+    cols: usize,
+    parts: usize,
+    option: usize,
+) -> Result<(), Error>
+    uses alloc
+{
+    let seed = (kind as u64) *% 1000003 +% (rows as u64) *% 1009 +% cols as u64;
+    let mut g = seeded(seed);
+    let x = drawn(kind, rows, cols, parts, &mut g)?;
+    let mut o = defaults(parts);
+    let mut own = seeded(option as u64);
+    if option > 0 {
+        o.start = Start::Random;
+    }
+    begin(&mut b, "nonnegative", kind as u64, rows as u64, cols as u64, option as u64);
+    let f = fit(&x, &o, &mut own)?;
+    put_fit(&mut b, &x, &f);
+    let few = block(&x, 0, 0, if rows < 4 { rows } else { 4 }, cols)?;
+    let p = transform(&f.loadings, &few)?;
+    table(&mut b, "projected", &p.scores);
+    count(&mut b, "failed", p.failed);
+    Ok(())
+}
+
+/// 200 rows and 12 columns from three parts, each of which has rows and columns of its own. Such
+/// factors are the only ones of the product, up to order and size.
+fn put_planted(b: &mut Buffer) -> Result<(), Error>
+    uses alloc
+{
+    let mut g = seeded(23);
+    let mut s = uniforms(200, 3, &mut g)?;
+    let mut l = uniforms(3, 12, &mut g)?;
+    thin(&mut s.data, 0.6);
+    thin(&mut l.data, 0.4);
+    separate(&mut s.data, 3);
+    let mut turned = transposed(&l)?;
+    separate(&mut turned.data, 3);
+    l = transposed(&turned)?;
+    let x = multiply(&s, &l)?;
+    let mut o = defaults(3);
+    o.tolerance = 1e-20;
+    o.limit = 20000;
+    for option in 0..3usize {
+        let mut own = seeded(option as u64);
+        if option > 0 {
+            o.start = Start::Random;
+        }
+        begin(&mut b, "planted", 0, 200, 12, option as u64);
+        let f = fit(&x, &o, &mut own)?;
+        put_fit(&mut b, &x, &f);
+        table(&mut b, "truth", &turned);
+        table(&mut b, "truth_scores", &s);
+    }
+    Ok(())
+}
+
+/// Give row `i` of the first `k` the number 1 at `i` and 0 elsewhere.
+fn separate(x: &mut [f64], k: usize) {
+    for i in 0..k {
+        for j in 0..k {
+            let at = i *% k +% j;
+            if at < x.len() {
+                x[at] = if i == j { 1.0 } else { 0.0 };
+            }
+        }
+    }
+}
+
+// Inputs that are refused, and special ones
+
+fn failure(x: &Matrix, config: &Config) -> u8
+    uses alloc
+{
+    let mut g = seeded(1);
+    let f = fit(&x, &config, &mut g);
+    match f {
+        Ok(_) => 0,
+        Err(e) => ml_error::status(e),
+    }
+}
+
+fn edges(r: &mut Report) -> Result<(), Error>
+    uses io, alloc
+{
+    let mut g = seeded(6);
+    let x = uniforms(5, 4, &mut g)?;
+    let two = defaults(2);
+    let none = defaults(0);
+    r.expect("no components are refused", failure(&x, &none) == 6);
+    let flat = zeros(5, 4)?;
+    r.expect("a table of 0 is refused", failure(&flat, &two) == 6);
+    let mut bad = copied(&x)?;
+    bad.data = ml_vec::filled(20, -1.0)?;
+    r.expect("negative numbers are refused", failure(&bad, &two) == 6);
+    bad.data = ml_vec::filled(20, NAN)?;
+    r.expect("a NaN is refused", failure(&bad, &two) == 6);
+    bad.data = ml_vec::filled(20, INFINITY)?;
+    r.expect("an infinity is refused", failure(&bad, &two) == 6);
+    let mut short = two;
+    short.limit = 1;
+    let s = fit(&x, &short, &mut g)?;
+    r.expect("a fit that is cut off is reported", !s.converged && s.iterations == 1);
+    // More components than the rank allows.
+    let six = defaults(6);
+    let many = fit(&x, &six, &mut g)?;
+    r.expect("six components of four columns", many.converged && many.error < 1e-3);
+    // A part that nothing in the data needs.
+    let mut hole = copied(&x)?;
+    clear_column(&mut hole.data, 4, 2);
+    let h = fit(&hole, &two, &mut g)?;
+    let zero = ml_matrix::row(&h.loadings, 2)?;
+    r.expect("a column of 0 has loadings of 0", ml_vector::largest_abs(&zero) == 0.0);
+    Ok(())
+}
+
+fn clear_column(x: &mut [f64], cols: usize, j: usize) {
+    for i in 0..x.len() {
+        if cols > 0 && i % cols == j {
+            x[i] = 0.0;
+        }
+    }
+}

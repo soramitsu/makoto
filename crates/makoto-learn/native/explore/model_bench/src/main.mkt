@@ -1,0 +1,285 @@
+// The largest problems of the model packages, for measuring CPU time.
+//
+//     program CASE       CASE is one of the digits below; `time` gives the CPU time
+//     program --all      run all ten problems and check the fit summaries
+//
+// The exploration runner passes an absolute output path. This also requests all
+// ten problems. Summaries go to standard output without filesystem access.
+//
+//     0   the data of 1 and 2 alone: 100,000 observations of 50 columns
+//     1   least squares with every statistic, the influence and HC3 errors on them
+//     2   the same without influence and HC3
+//     3   the data of 4 alone: 100,000 observations of 20 columns, shares 0 and 1
+//     4   the logistic fit
+//     5   the data of 6 and 7 alone: 10,000 observations of 200 columns
+//     6   the lasso at the 100 values of its path
+//     7   the elastic net with `alpha` 1/2 at the 100 values of its path
+//     8   quantile regression at 0.1, 0.5 and 0.9 on 10,000 observations of 10 columns
+//     9   the line of Theil and Sen through 5,000 points
+
+mod ml_error;
+
+use ml_error::Error;
+use ml_exp::exp;
+use ml_matrix::{Matrix, is_valid, zeros};
+use ml_matrix_cells::cell_fits;
+use ml_model_family::Family;
+use ml_model_sandwich::{Kind, robust};
+use ml_random::{Rng, next, seeded};
+use ml_vec::{filled, row_fits};
+
+fn main() -> u8
+    uses io, alloc, env
+{
+    let mut text = [0u8; 4096];
+    let mut more = [0u8; 8];
+    let given = os_arg(1, &mut text);
+    let second = os_arg(2, &mut more);
+    let alone = second == -2;
+    if alone && given == 1 && text[0] >= 48 && text[0] <= 57 {
+        return match run(text[0] as i32 - 48) {
+            Ok(_) => 0,
+            Err(_) => 1,
+        };
+    }
+    let all = given == 5
+        && text[0] == 45
+        && text[1] == 45
+        && text[2] == 97
+        && text[3] == 108
+        && text[4] == 108;
+    if alone && (all || given > 1 && text[0] == 47) {
+        for i in 0..10i32 {
+            match run(i) {
+                Ok(_) => {}
+                Err(_) => {
+                    print_str("failed case ");
+                    print_uint(i as% u64);
+                    println();
+                    return 1;
+                }
+            }
+        }
+        return 0;
+    }
+    print_str("usage: program CASE or program --all");
+    println();
+    1
+}
+
+/// A number from -1 to 1.
+fn uniform(g: &mut Rng) -> f64 {
+    let v = next(&mut g);
+    (v >> 11) as% f64 * 2.220446049250313e-16 - 1.0
+}
+
+/// A column of ones and columns of numbers from -1 to 1, each with a part of the one before.
+fn design(n: usize, p: usize, g: &mut Rng) -> Result<Matrix, Error>
+    uses alloc
+{
+    let mut x = zeros(n, p)?;
+    if is_valid(&x) && p > 0 {
+        fill_design(&mut x.data, n, p, &mut g);
+    }
+    Ok(x)
+}
+
+fn fill_design(a: &mut [f64], n: usize, p: usize, g: &mut Rng)
+    requires a.len() == n * p
+{
+    for i in 0..n
+        invariant a.len() == n * p
+    {
+        let mut last = 1.0;
+        for j in 0..p
+            invariant a.len() == n * p
+        {
+            proof {
+                cell_fits(i as int, j as int, n as int, p as int);
+            }
+            a[i * p + j] = last;
+            let v = uniform(&mut g);
+            last = v + if j > 0 { 0.5 * last } else { 0.0 };
+        }
+    }
+}
+
+/// The mean of a response: the columns with factors that fall slowly.
+fn level(row: &[f64]) -> f64 {
+    let mut u = 0.0;
+    let mut c = 1.0;
+    for j in 0..row.len() {
+        u = u + c * row[j];
+        c = -0.8 * c;
+    }
+    u
+}
+
+/// The mean plus noise, or a 1 with the probability `1 / (1 + e^-mean)`.
+fn respond(a: &[f64], n: usize, p: usize, share: bool, g: &mut Rng, y: &mut [f64])
+    requires a.len() == n * p && y.len() == n
+{
+    for i in 0..n
+        invariant y.len() == n
+    {
+        proof {
+            row_fits(i as int, n as int, p as int);
+        }
+        let u = level(&a[i * p..i * p + p]);
+        let v = uniform(&mut g);
+        y[i] = if share {
+            if 0.5 * (v + 1.0) * (1.0 + exp(-u)) < 1.0 { 1.0 } else { 0.0 }
+        } else {
+            u + v
+        };
+    }
+}
+
+fn response(x: &Matrix, share: bool, g: &mut Rng) -> Result<Vec<f64>, Error>
+    uses alloc
+{
+    let mut y = filled(x.rows, 0.0)?;
+    if is_valid(&x) {
+        respond(&x.data, x.rows, x.cols, share, &mut g, &mut y);
+    }
+    Ok(y)
+}
+
+fn run(case: i32) -> Result<(), Error>
+    uses io, alloc
+{
+    let mut g = seeded(7);
+    if 0 <= case && case <= 2 {
+        let x = design(100000, 50, &mut g)?;
+        let y = response(&x, false, &mut g)?;
+        if case != 0 {
+            squares(&x, &y, case == 1)?;
+        }
+    }
+    if 3 <= case && case <= 4 {
+        let x = design(100000, 20, &mut g)?;
+        let y = response(&x, true, &mut g)?;
+        if case == 4 {
+            logistic(&x, &y)?;
+        }
+    }
+    if 5 <= case && case <= 7 {
+        let x = design(10000, 200, &mut g)?;
+        let y = response(&x, false, &mut g)?;
+        if case != 5 {
+            lasso(&x, &y, if case == 6 { 1.0 } else { 0.5 })?;
+        }
+    }
+    if case == 8 {
+        let x = design(10000, 10, &mut g)?;
+        let y = response(&x, false, &mut g)?;
+        quantiles(&x, &y)?;
+    }
+    if case == 9 {
+        let x = design(5000, 2, &mut g)?;
+        let y = response(&x, false, &mut g)?;
+        let u = ml_matrix::column(&x, 1)?;
+        let f = ml_model_theil::fit(&u, &y)?;
+        if f.pairs != 12497500 {
+            return Err(Error::Shape);
+        }
+        print_str("pairs ");
+        print_uint(f.pairs as u64);
+        println();
+    }
+    Ok(())
+}
+
+fn squares(x: &Matrix, y: &[f64], full: bool) -> Result<(), Error>
+    uses io, alloc
+{
+    let o = ml_model_linear::defaults();
+    let f = ml_model_linear::fit(&x, &y, &o)?;
+    if f.kept.len() != x.cols || f.residuals.len() != x.rows {
+        return Err(Error::Shape);
+    }
+    print_str("steps ");
+    print_uint(f.statistics.steps as u64);
+    println();
+    if full {
+        let v = ml_model_influence::influence(&f)?;
+        let r = robust(&x, &f, Kind::Hc3)?;
+        if v.cook.len() != x.rows || r.errors.len() != x.cols {
+            return Err(Error::Shape);
+        }
+        print_uint(v.cook.len() as u64);
+        print_str(" ");
+        print_uint(r.errors.len() as u64);
+        println();
+    }
+    Ok(())
+}
+
+fn logistic(x: &Matrix, y: &[f64]) -> Result<(), Error>
+    uses io, alloc
+{
+    let o = ml_model_glm::defaults(Family::Binomial);
+    let f = ml_model_glm::fit(&x, &y, &o)?;
+    if !f.converged {
+        return Err(Error::Limit);
+    }
+    print_str("iterations ");
+    print_uint(f.iterations as u64);
+    println();
+    Ok(())
+}
+
+fn lasso(x: &Matrix, y: &[f64], alpha: f64) -> Result<(), Error>
+    uses io, alloc
+{
+    let mut o = ml_model_lasso::defaults();
+    o.alpha = alpha;
+    let none: Vec<f64> = vec_new();
+    let f = ml_model_lasso::path(&x, &y, &none, &o)?;
+    if f.lambdas.len() != 100 || f.iterations.len() != 100 || f.converged.len() != 100 {
+        return Err(Error::Shape);
+    }
+    let mut sweeps: usize = 0;
+    let mut good: usize = 0;
+    for i in 0..f.iterations.len() {
+        sweeps = sweeps +% f.iterations[i];
+    }
+    for i in 0..f.converged.len() {
+        good = good +% if f.converged[i] { 1 } else { 0 };
+    }
+    if good != 100 {
+        return Err(Error::Limit);
+    }
+    print_str("sweeps ");
+    print_uint(sweeps as u64);
+    print_str(" converged ");
+    print_uint(good as u64);
+    println();
+    Ok(())
+}
+
+fn quantiles(x: &Matrix, y: &[f64]) -> Result<(), Error>
+    uses io, alloc
+{
+    let o = ml_model_quantile::defaults();
+    let tau = [0.1, 0.5, 0.9];
+    let f = ml_model_quantile::fit(&x, &y, &tau, &o)?;
+    if f.iterations.len() != tau.len() || f.converged.len() != tau.len() {
+        return Err(Error::Shape);
+    }
+    for i in 0..f.converged.len() {
+        if i >= f.converged.len() {
+            return Err(Error::Shape);
+        }
+        if !f.converged[i] {
+            return Err(Error::Limit);
+        }
+    }
+    print_str("exchanges");
+    for i in 0..f.iterations.len() {
+        print_str(" ");
+        print_uint(f.iterations[i] as u64);
+    }
+    println();
+    Ok(())
+}

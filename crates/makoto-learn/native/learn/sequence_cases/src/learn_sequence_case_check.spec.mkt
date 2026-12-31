@@ -1,0 +1,170 @@
+use learn_failure::Failure;
+use learn_feature_graph::Graph;
+use learn_fold_node::Node;
+use learn_sequence_decoder::Head;
+
+// Small helpers of the unit tests.
+
+pub fn same_bytes(a: &[u8], b: &[u8]) -> bool
+    ensures a.len() != b.len() ==> !result;
+
+example same_bytes([1, 2], [1, 2]) == true;
+example same_bytes([1, 2], [1]) != true;
+
+pub fn same_rows(a: &[Vec<u8>], b: &[Vec<u8>]) -> bool
+    ensures a.len() != b.len() ==> !result;
+
+example same_rows([[1], [2]], [[1], [2]]) == true;
+example same_rows([[1], [2]], [[1]]) != true;
+
+/// Whether a prediction gives these bytes.
+pub fn given(y: &Option<Vec<u8>>, wanted: &[u8]) -> bool
+    ensures match y {
+        Some(v) => v.len() != wanted.len() ==> !result,
+        None => !result,
+    };
+
+example given(Some([1, 2]), [1, 2]) == true;
+example given(None, [1, 2]) != true;
+
+/// Whether a prediction gives these rows.
+pub fn given_rows(y: &Option<Vec<Vec<u8>>>, wanted: &[Vec<u8>]) -> bool
+    ensures match y {
+        Some(v) => v.len() != wanted.len() ==> !result,
+        None => !result,
+    };
+
+example given_rows(Some([[1, 2]]), [[1, 2]]) == true;
+example given_rows(None, [[1, 2]]) != true;
+
+/// The bytes of all rows.
+pub fn concat(rows: &[Vec<u8>]) -> Result<Vec<u8>, Failure>
+    uses alloc
+    ensures rows.len() == 0
+        ==> match result {
+            Ok(v) => v.len() == 0,
+            Err(_) => true,
+        };
+
+example concat([]) == Ok([]);
+example concat([]) != Ok([1]);
+
+pub fn pair(a: u8, b: u8) -> Result<Vec<u8>, Failure>
+    uses alloc
+    ensures match result {
+        Ok(v) => v.len() == 2,
+        Err(_) => true,
+    };
+
+example pair(1, 2) == Ok([1, 2]);
+example pair(1, 2) != Ok([1]);
+
+/// `n` rows of one byte each.
+pub fn column(n: usize, x: u8) -> Result<Vec<Vec<u8>>, Failure>
+    uses alloc
+    ensures n == 0
+        ==> match result {
+            Ok(v) => v.len() == 0,
+            Err(_) => true,
+        };
+
+example column(0, 5) == Ok([]);
+example column(0, 5) != Ok([[5]]);
+
+/// A node with two payload fields and two missing children.
+pub fn leaf(a: i64, b: i64) -> Result<Vec<Node>, Failure>
+    uses alloc
+    ensures match result {
+        Ok(v) => v.len() == 1,
+        Err(_) => true,
+    };
+
+example leaf(1, 2) == Ok([Node { payload: [1, 2], children: [None, None] }]);
+example leaf(1, 2) != Ok([]);
+
+/// Whether a head has the weights of a text such as `1 -2` and this bias.
+pub fn is_head(h: &Head, weights: &[u8], bias: i32) -> Result<bool, Failure>
+    uses alloc
+    ensures h.bias != bias
+        ==> match result {
+            Ok(x) => !x,
+            Err(_) => false,
+        };
+
+example is_head(Head { weights: [1, -2], bias: 3 }, "1 -2", 3) == Ok(true);
+example is_head(Head { weights: [1, -2], bias: 3 }, "1 -2", 4) != Ok(true);
+
+/// Whether head `at` of a list has these numbers.
+pub fn has_head(hs: &[Head], at: usize, weights: &[u8], bias: i32) -> Result<bool, Failure>
+    uses alloc
+    ensures at >= hs.len()
+        ==> match result {
+            Ok(x) => !x,
+            Err(_) => false,
+        };
+
+example has_head([], 0, "1 -2", 3) == Ok(false);
+example has_head([], 0, "1 -2", 3) != Ok(true);
+
+/// Append `leaf(a, b)`.
+pub fn append(nodes: &mut Vec<Node>, a: i64, b: i64) -> Result<(), Failure>
+    uses alloc
+    ensures is_ok(result) ==> nodes.len() == old(nodes).len() + 1;
+
+example append([] => [Node { payload: [1, 2], children: [None, None] }], 1, 2) == Ok(());
+example append([] => [], 1, 2) != Ok(());
+
+/// One node with one byte and an edge to itself.
+pub fn dot(x: u8) -> Result<Graph, Failure>
+    uses alloc
+    ensures match result {
+        Ok(g) => g.root == 0,
+        Err(_) => true,
+    };
+
+example dot(7) == Ok(Graph { nodes: [[7]], edges: [[0, 0]], edge_features: [], root: 0 });
+example dot(7) != Ok(Graph { nodes: [[7]], edges: [[0, 0]], edge_features: [], root: 1 });
+
+/// The numbers of a list as limits or horizons.
+pub fn some(ns: &[usize]) -> Result<Option<Vec<usize>>, Failure>
+    uses alloc
+    ensures match result {
+        Ok(x) => match x {
+            Some(v) => v.len() == ns.len(),
+            None => false,
+        },
+        Err(_) => true,
+    };
+
+example some([1, 2]) == Ok(Some([1, 2]));
+example some([1, 2]) != Ok(None);
+
+/// Whether there is a prediction without any bytes.
+pub fn is_empty(y: &Option<Vec<u8>>) -> bool
+    ensures match y {
+        Some(v) => v.len() > 0 ==> !result,
+        None => !result,
+    };
+
+example is_empty(Some([])) == true;
+example is_empty(None) != true;
+
+/// Whether there is no prediction.
+pub fn no_bytes(y: &Option<Vec<u8>>) -> bool
+    ensures match y {
+        Some(_) => !result,
+        None => result,
+    };
+
+example no_bytes(None) == true;
+example no_bytes(Some([])) != true;
+
+/// Whether there is no prediction.
+pub fn no_rows(y: &Option<Vec<Vec<u8>>>) -> bool
+    ensures match y {
+        Some(_) => !result,
+        None => result,
+    };
+
+example no_rows(None) == true;
+example no_rows(Some([])) != true;

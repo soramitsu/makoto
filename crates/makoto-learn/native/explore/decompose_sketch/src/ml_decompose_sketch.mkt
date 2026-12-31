@@ -1,0 +1,193 @@
+use ml_arrange::{opposite, raise, settle_columns, table_exponent};
+use ml_decompose_centre::{apply, nothing, prepare};
+use ml_decompose_svd::{automatic, head};
+use ml_draw::fill_normal;
+use ml_linalg::{least, step_end};
+use ml_matrix::{copied, is_valid, transposed, zeros};
+use ml_matrix_columns::{column_norms, scale_columns};
+use ml_matrix_gram::cross;
+use ml_matrix_parts::block;
+use ml_matrix_product::multiply;
+use ml_qr::{factor, thin_q};
+use ml_sum::{Pair, accumulate, sum_squares, total};
+use ml_vec::filled;
+use ml_vector::{add_scaled, all_finite, norm};
+
+/// What counts as rounding for `ml_decompose_svd`, `2^-44`.
+const TOLERANCE: f64 = 5.684341886080802e-14;
+
+/// The rows taken at a time for the error.
+const BLOCK: usize = 256;
+
+pub fn defaults(components: usize) -> Config {
+    Config { components: components, extra: 10, power: 4 }
+}
+
+/// Orthonormal columns that span those of `y`.
+fn basis(y: &Matrix) -> Result<Matrix, Error>
+    uses alloc
+{
+    let f = factor(&y)?;
+    thin_q(&f)
+}
+
+/// The basis `Q` with `width` columns.
+fn range(a: &Matrix, width: usize, power: usize, g: &mut Rng) -> Result<Matrix, Error>
+    uses alloc
+{
+    let mut random = zeros(a.cols, width)?;
+    fill_normal(&mut random.data, &mut g);
+    let first = multiply(&a, &random)?;
+    let mut q = basis(&first)?;
+    for _i in 0..power {
+        let back = cross(&a, &q)?;
+        let other = basis(&back)?;
+        let next = multiply(&a, &other)?;
+        q = basis(&next)?;
+    }
+    Ok(q)
+}
+
+/// The sum of the squares of `a - left right`, a block of rows at a time.
+fn rest(a: &Matrix, left: &Matrix, right: &Matrix) -> Result<f64, Error>
+    uses alloc
+{
+    let mut s = Pair { hi: 0.0, lo: 0.0 };
+    let mut top = 0usize;
+    while top < a.rows
+        decreases a.rows - top
+    {
+        let end = step_end(top, BLOCK, a.rows);
+        if end <= top {
+            return Err(Error::Shape);
+        }
+        let mut own = block(&a, top, 0, end - top, a.cols)?;
+        let part = block(&left, top, 0, end - top, left.cols)?;
+        let near = multiply(&part, &right)?;
+        if own.data.len() != near.data.len() {
+            return Err(Error::Shape);
+        }
+        add_scaled(-1.0, &near.data, &mut own.data);
+        accumulate(&mut s, sum_squares(&own.data));
+        top = end;
+    }
+    Ok(total(s))
+}
+
+/// The norms of the columns of `a v - left`.
+fn residuals_of(a: &Matrix, v: &Matrix, left: &Matrix) -> Result<Vec<f64>, Error>
+    uses alloc
+{
+    let mut t = multiply(&a, &v)?;
+    if t.data.len() != left.data.len() {
+        return Err(Error::Shape);
+    }
+    add_scaled(-1.0, &left.data, &mut t.data);
+    column_norms(&t)
+}
+
+pub fn decompose(a: &Matrix, config: &Config, g: &mut Rng) -> Result<Sketch, Error> {
+    if !is_valid(&a) {
+        return Err(Error::Shape);
+    }
+    if config.components == 0 || !all_finite(&a.data) {
+        return Err(Error::Domain);
+    }
+    let exponent = table_exponent(&a.data)?;
+    let mut own = copied(&a)?;
+    raise(&mut own.data, opposite(exponent));
+    let small = least(a.rows, a.cols);
+    let asked = least(config.components, small);
+    let width = asked + least(config.extra, small - asked);
+    let q = range(&own, width, config.power, &mut g)?;
+    // `A^T Q = V D W^T`, so `Q^T A = W D V^T`.
+    let back = cross(&own, &q)?;
+    let mut f = automatic(&back, TOLERANCE)?;
+    let kept = least(asked, f.values.len());
+    let mut values = head(&f.values, kept)?;
+    let turn = block(&f.v, 0, 0, width, kept)?;
+    let mut u = multiply(&q, &turn)?;
+    let mut v = block(&f.u, 0, 0, a.cols, kept)?;
+    settle_columns(&mut v, &mut u)?;
+    let mut left = copied(&u)?;
+    scale_columns(&mut left, &values)?;
+    let right = transposed(&v)?;
+    let size = norm(&own.data);
+    let left_over = rest(&own, &left, &right)?;
+    let mut residuals = residuals_of(&own, &v, &left)?;
+    raise(&mut residuals, exponent);
+    raise(&mut values, exponent);
+    Ok(
+        Sketch {
+            u: u,
+            values: values,
+            v: v,
+            residuals: residuals,
+            error: if size > 0.0 { f64_sqrt(left_over) / size } else { 0.0 },
+            converged: f.converged,
+        },
+    )
+}
+
+/// `d^2 / divisor`.
+fn variances_of(d: &[f64], divisor: f64) -> Result<Vec<f64>, Error>
+    uses alloc
+{
+    let mut out = filled(d.len(), 0.0)?;
+    let root = f64_sqrt(divisor);
+    for i in 0..d.len() {
+        if i < out.len() {
+            let t = d[i] / root;
+            out[i] = t * t;
+        }
+    }
+    Ok(out)
+}
+
+fn shares(x: &[f64], whole: f64) -> Result<Vec<f64>, Error>
+    uses alloc
+{
+    let mut out = filled(x.len(), 0.0)?;
+    for i in 0..x.len() {
+        if i < out.len() && whole > 0.0 {
+            out[i] = x[i] / whole;
+        }
+    }
+    Ok(out)
+}
+
+pub fn fit(x: &Matrix, scale: bool, config: &Config, g: &mut Rng) -> Result<Components, Error> {
+    if x.rows < 2 {
+        return Err(Error::Domain);
+    }
+    let divisor = (x.rows -% 1) as% f64;
+    let mut ready = prepare(&x, true, scale, divisor)?;
+    let mut s = decompose(&ready.table, &config, &mut g)?;
+    let variances = variances_of(&s.values, divisor)?;
+    let ratios = shares(&variances, ready.total)?;
+    let mut scores = copied(&s.u)?;
+    scale_columns(&mut scores, &s.values)?;
+    let centring = mem_replace(&mut ready.centring, nothing());
+    let loadings = mem_replace(&mut s.v, zeros(0, 0)?);
+    let values = mem_replace(&mut s.values, vec_new());
+    let residuals = mem_replace(&mut s.residuals, vec_new());
+    Ok(
+        Components {
+            centring: centring,
+            loadings: loadings,
+            scores: scores,
+            values: values,
+            variances: variances,
+            ratios: ratios,
+            total_variance: ready.total,
+            residuals: residuals,
+            error: s.error,
+            converged: s.converged,
+        },
+    )
+}
+
+pub fn transform(p: &Components, x: &Matrix) -> Result<Matrix, Error> {
+    let t = apply(&p.centring, &x)?;
+    multiply(&t, &p.loadings)
+}

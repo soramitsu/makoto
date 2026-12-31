@@ -1,0 +1,578 @@
+use ml_linalg::negate;
+use ml_matrix_cells::{cell_fits, rows_fit, strip_fits};
+use ml_matrix_product::{Strip, add_transposed};
+use ml_real::LEAST_NORMAL;
+use ml_reflect::reflection;
+use ml_rotate::{Rotation, between, place, record, rotation, turn_rows};
+use ml_tridiagonal::share;
+use ml_vec::{fill, filled, row_fits};
+use ml_vector::{add_scaled, dot, norm};
+
+/// The unit roundoff, `2^-53`.
+const UNIT: f64 = 1.1102230246251565e-16;
+
+/// The relative size of an element that counts as zero, `2^-49`.
+const SMALL: f64 = 1.7763568394002505e-15;
+
+/// The number of sweeps whose rotations are applied together.
+const TOGETHER: usize = 16;
+
+/// Reflect column `j` from the diagonal down. `u` holds the vector from `j` on afterwards, and
+/// the first element of the reflected column goes to `d[j]`.
+fn reflect_column(a: &mut [f64], n: usize, j: usize, u: &mut [f64], d: &mut [f64]) -> f64
+    requires a.len() == n * n && j < n && u.len() == n && d.len() == n
+    ensures a.len() == old(a).len()
+    ensures u.len() == old(u).len()
+    ensures d.len() == old(d).len()
+{
+    for i in j..n {
+        proof {
+            cell_fits(i as int, j as int, n as int, n as int);
+        }
+        u[i] = a[i * n + j];
+    }
+    let r = reflection(&mut u[j..n]);
+    for i in j..n {
+        proof {
+            cell_fits(i as int, j as int, n as int, n as int);
+        }
+        a[i * n + j] = u[i];
+    }
+    d[j] = r.beta;
+    r.tau
+}
+
+/// Reflect row `j` after the diagonal. `v` holds the vector from `j + 1` on afterwards. It is
+/// also written into column `j` of `other`.
+fn reflect_row(
+    a: &[f64],
+    n: usize,
+    j: usize,
+    v: &mut [f64],
+    e: &mut [f64],
+    other: &mut [f64],
+) -> f64
+    requires a.len() == n * n && j + 1 < n && v.len() == n && e.len() + 1 == n
+    requires other.len() == n * n
+    ensures v.len() == old(v).len()
+    ensures e.len() == old(e).len()
+    ensures other.len() == old(other).len()
+{
+    for l in j + 1..n {
+        proof {
+            cell_fits(j as int, l as int, n as int, n as int);
+        }
+        v[l] = a[j * n + l];
+    }
+    let r = reflection(&mut v[j + 1..n]);
+    for l in j + 1..n {
+        proof {
+            cell_fits(l as int, j as int, n as int, n as int);
+        }
+        other[l * n + j] = v[l];
+    }
+    e[j] = r.beta;
+    r.tau
+}
+
+/// `x = u^T A` for the rows from `j` and the columns after `j`.
+fn left_product(a: &[f64], n: usize, j: usize, u: &[f64], x: &mut [f64])
+    requires a.len() == n * n && j < n && u.len() == n && x.len() == n
+    ensures x.len() == old(x).len()
+{
+    proof {
+        rows_fit(j as int, n as int, n as int, n as int);
+    }
+    let part = Strip { cols: n, left: j + 1 };
+    fill(&mut x[j + 1..n], 0.0);
+    add_transposed(1.0, &a[j * n..n * n], part, &u[j..n], &mut x[j + 1..n]);
+}
+
+/// Add `alpha x` to a part of row `i`.
+fn change_row(a: &mut [f64], n: usize, i: usize, left: usize, alpha: f64, x: &[f64])
+    requires a.len() == n * n && i < n && left <= n && x.len() == n
+    ensures a.len() == old(a).len()
+{
+    proof {
+        strip_fits(i as int, n as int, n as int, left as int, n as int);
+    }
+    add_scaled(alpha, &x[left..n], &mut a[i * n + left..i * n + n]);
+}
+
+/// Change a row on both sides: `r = r + alpha x`, and then `r = r - t (r . v) v`.
+fn change_twice(r: &mut [f64], alpha: f64, x: &[f64], t: f64, v: &[f64])
+    requires r.len() == x.len() && r.len() == v.len()
+    ensures r.len() == old(r).len()
+{
+    add_scaled(alpha, &x, &mut r);
+    let y = dot(&r, &v);
+    add_scaled(-t * y, &v, &mut r);
+}
+
+fn change_rest(a: &mut [f64], n: usize, top: usize, s: f64, u: &[f64], x: &[f64], t: f64, v: &[f64])
+    requires a.len() == n * n && top <= n && u.len() == n && x.len() == n && v.len() == n
+    ensures a.len() == old(a).len()
+{
+    for i in top..n {
+        proof {
+            strip_fits(i as int, n as int, n as int, top as int, n as int);
+        }
+        change_twice(&mut a[i * n + top..i * n + n], -s * u[i], &x[top..n], t, &v[top..n]);
+    }
+}
+
+fn reduce_all(
+    a: &mut [f64],
+    n: usize,
+    d: &mut [f64],
+    e: &mut [f64],
+    lefts: &mut [f64],
+    rights: &mut [f64],
+    other: &mut [f64],
+    u: &mut [f64],
+    v: &mut [f64],
+    x: &mut [f64],
+)
+    requires a.len() == n * n && d.len() == n && e.len() + 1 == n && other.len() == n * n
+    requires lefts.len() == n && rights.len() + 1 == n
+    requires u.len() == n && v.len() == n && x.len() == n
+{
+    for j in 0..n {
+        let s = reflect_column(&mut a, n, j, &mut u, &mut d);
+        lefts[j] = s;
+        if j + 1 < n {
+            left_product(&a, n, j, &u, &mut x);
+            change_row(&mut a, n, j, j + 1, -s, &x);
+            let t = reflect_row(&a, n, j, &mut v, &mut e, &mut other);
+            rights[j] = t;
+            change_rest(&mut a, n, j + 1, s, &u, &x, t, &v);
+        }
+    }
+}
+
+pub fn reduce(
+    a: &mut [f64],
+    n: usize,
+    d: &mut [f64],
+    e: &mut [f64],
+    lefts: &mut [f64],
+    rights: &mut [f64],
+    other: &mut [f64],
+) -> Result<(), Error> {
+    let mut u = filled(n, 0.0)?;
+    let mut v = filled(n, 0.0)?;
+    let mut x = filled(n, 0.0)?;
+    reduce_all(
+        &mut a,
+        n,
+        &mut d,
+        &mut e,
+        &mut lefts,
+        &mut rights,
+        &mut other,
+        &mut u,
+        &mut v,
+        &mut x,
+    );
+    Ok(())
+}
+
+/// A list of rotations for `ml_rotate`.
+struct Turns {
+    rows: Vec<usize>,
+    cosines: Vec<f64>,
+    sines: Vec<f64>,
+}
+
+fn turns(room: usize) -> Result<Turns, Error>
+    uses alloc
+{
+    let rows = filled(room, 0usize)?;
+    let cosines = filled(room, 0.0)?;
+    let sines = filled(room, 0.0)?;
+    Ok(Turns { rows: rows, cosines: cosines, sines: sines })
+}
+
+/// Add the rotation of the places of two steps of a sweep to a list. `row` is the smaller of
+/// the two places.
+fn note(t: &mut Turns, at: usize, row: usize, r: Rotation, forward: bool) {
+    let s = if forward { r.s } else { -r.s };
+    record(at, row, r.c, s, &mut t.rows, &mut t.cosines, &mut t.sines);
+}
+
+/// A sweep without a shift over the run from `lo` to `hi`. The rotations from the right and
+/// from the left, as seen from the larger end, are written to the lists from `at` on.
+fn sweep_plain(
+    d: &mut [f64],
+    e: &mut [f64],
+    lo: usize,
+    hi: usize,
+    forward: bool,
+    at: usize,
+    right: &mut Turns,
+    left: &mut Turns,
+)
+    requires e.len() + 1 == d.len() && lo < hi && hi < d.len() && at <= 1000000000000000000
+    requires hi - lo <= 1000000000000000000
+    ensures d.len() == old(d).len()
+    ensures e.len() == old(e).len()
+{
+    let m = hi - lo;
+    let mut c = 1.0;
+    let mut outer = Rotation { c: 1.0, s: 0.0, r: 0.0 };
+    for i in 0..m
+        invariant d.len() == old(d).len() && e.len() == old(e).len()
+    {
+        let here = place(lo, hi, i, forward);
+        let next = place(lo, hi, i + 1, forward);
+        let beside = between(lo, hi, i, forward);
+        let inner = rotation(d[here] * c, e[beside]);
+        if i > 0 {
+            e[between(lo, hi, i - 1, forward)] = outer.s * inner.r;
+        }
+        outer = rotation(outer.c * inner.r, d[next] * inner.s);
+        d[here] = outer.r;
+        c = inner.c;
+        note(&mut right, at + i, beside, inner, forward);
+        note(&mut left, at + i, beside, outer, forward);
+    }
+    let end = place(lo, hi, m, forward);
+    let h = d[end] * c;
+    d[end] = h * outer.c;
+    e[between(lo, hi, m - 1, forward)] = h * outer.s;
+}
+
+/// Turn the element of `e` at `at`, whose row has no second element yet. What appears there is
+/// returned.
+fn reach(e: &mut [f64], at: usize, r: Rotation) -> f64
+    ensures e.len() == old(e).len()
+{
+    if at >= e.len() {
+        return 0.0;
+    }
+    let g = r.s * e[at];
+    e[at] = r.c * e[at];
+    g
+}
+
+/// A sweep with a shift.
+fn sweep_shifted(
+    d: &mut [f64],
+    e: &mut [f64],
+    lo: usize,
+    hi: usize,
+    forward: bool,
+    shift: f64,
+    at: usize,
+    right: &mut Turns,
+    left: &mut Turns,
+)
+    requires e.len() + 1 == d.len() && lo < hi && hi < d.len() && at <= 1000000000000000000
+    requires hi - lo <= 1000000000000000000
+    ensures d.len() == old(d).len()
+    ensures e.len() == old(e).len()
+{
+    let m = hi - lo;
+    let first = d[place(lo, hi, 0, forward)];
+    let mut f = (f64_abs(first) - shift)
+        * ((if first >= 0.0 { 1.0 } else { -1.0 }) + shift / first);
+    let mut g = e[between(lo, hi, 0, forward)];
+    for i in 0..m
+        invariant d.len() == old(d).len() && e.len() == old(e).len()
+    {
+        let here = place(lo, hi, i, forward);
+        let next = place(lo, hi, i + 1, forward);
+        let beside = between(lo, hi, i, forward);
+        let inner = rotation(f, g);
+        if i > 0 {
+            e[between(lo, hi, i - 1, forward)] = inner.r;
+        }
+        f = inner.c * d[here] + inner.s * e[beside];
+        let over = inner.c * e[beside] - inner.s * d[here];
+        g = inner.s * d[next];
+        let under = inner.c * d[next];
+        let outer = rotation(f, g);
+        d[here] = outer.r;
+        f = outer.c * over + outer.s * under;
+        d[next] = outer.c * under - outer.s * over;
+        if i + 1 < m {
+            let after = between(lo, hi, i + 1, forward);
+            let beyond = reach(&mut e, after, outer);
+            g = beyond;
+        }
+        note(&mut right, at + i, beside, inner, forward);
+        note(&mut left, at + i, beside, outer, forward);
+    }
+    e[between(lo, hi, m - 1, forward)] = f;
+}
+
+/// The smaller singular value of the triangle with the diagonal `f`, `h` and `g` above it.
+fn smaller_value(f: f64, g: f64, h: f64) -> f64 {
+    let a = f64_abs(f);
+    let b = f64_abs(h);
+    let ga = f64_abs(g);
+    let low = if a < b { a } else { b };
+    let high = if a < b { b } else { a };
+    if low == 0.0 {
+        return 0.0;
+    }
+    if ga < high {
+        let s = 1.0 + low / high;
+        let t = (high - low) / high;
+        let q = ga / high * (ga / high);
+        return low * (2.0 / (f64_sqrt(s * s + q) + f64_sqrt(t * t + q)));
+    }
+    let q = high / ga;
+    if q == 0.0 {
+        return low * high / ga;
+    }
+    let s = (1.0 + low / high) * q;
+    let t = (high - low) / high * q;
+    2.0 * (low * (1.0 / (f64_sqrt(1.0 + s * s) + f64_sqrt(1.0 + t * t))) * q)
+}
+
+/// The magnitude below which an element of `e` counts as zero.
+fn threshold(d: &[f64], e: &[f64]) -> f64
+    requires e.len() + 1 == d.len()
+{
+    let mut m = f64_abs(d[0]);
+    let mut low = m;
+    for i in 0..e.len() {
+        let size = f64_abs(e[i]);
+        m = if m + size > 0.0 { f64_abs(d[i + 1]) * (m / (m + size)) } else { 0.0 };
+        if m < low {
+            low = m;
+        }
+    }
+    SMALL * (low / f64_sqrt(d.len() as% f64)) + LEAST_NORMAL
+}
+
+/// The end of the run that starts at `lo`. The element after it is set to zero.
+fn run_end(e: &mut [f64], lo: usize, small: f64) -> usize
+    requires lo <= e.len()
+    ensures lo <= result
+    ensures result <= old(e).len()
+    ensures e.len() == old(e).len()
+{
+    let n = e.len();
+    let mut hi = lo;
+    while hi < n
+        invariant lo <= hi && hi <= n
+        invariant e.len() == n
+        decreases n - hi
+    {
+        if f64_abs(e[hi]) <= small {
+            e[hi] = 0.0;
+            return hi;
+        }
+        hi = hi + 1;
+    }
+    hi
+}
+
+/// What the test of a run found.
+#[derive(Copy)]
+struct Look {
+    /// An element was set to zero.
+    split: bool,
+    /// The least of the numbers `m_i`.
+    low: f64,
+    /// The largest magnitude in the run.
+    high: f64,
+}
+
+/// Look for an element of the run that counts as zero, seen from the larger end.
+fn look(d: &[f64], e: &mut [f64], lo: usize, hi: usize, forward: bool) -> Look
+    requires e.len() + 1 == d.len() && lo < hi && hi < d.len()
+    ensures e.len() == old(e).len()
+{
+    let count = hi - lo;
+    let last = between(lo, hi, count - 1, forward);
+    if f64_abs(e[last]) <= SMALL * f64_abs(d[place(lo, hi, count, forward)]) {
+        e[last] = 0.0;
+        return Look { split: true, low: 0.0, high: 0.0 };
+    }
+    let mut m = f64_abs(d[place(lo, hi, 0, forward)]);
+    let mut low = m;
+    let mut high = m;
+    for i in 0..count
+        invariant e.len() == old(e).len()
+    {
+        let at = between(lo, hi, i, forward);
+        let size = f64_abs(e[at]);
+        if size <= SMALL * m {
+            e[at] = 0.0;
+            return Look { split: true, low: 0.0, high: 0.0 };
+        }
+        let next = f64_abs(d[place(lo, hi, i + 1, forward)]);
+        m = next * (m / (m + size));
+        low = if m < low { m } else { low };
+        high = if size > high { size } else { high };
+        high = if next > high { next } else { high };
+    }
+    Look { split: false, low: low, high: high }
+}
+
+/// The shift for a run that was looked at.
+fn shift_for(d: &[f64], e: &[f64], lo: usize, hi: usize, forward: bool, seen: Look) -> f64
+    requires e.len() + 1 == d.len() && lo < hi && hi < d.len()
+{
+    if 100.0 * d.len() as% f64 * seen.low <= seen.high {
+        return 0.0;
+    }
+    let count = hi - lo;
+    let shift = smaller_value(
+        d[place(lo, hi, count - 1, forward)],
+        e[between(lo, hi, count - 1, forward)],
+        d[place(lo, hi, count, forward)],
+    );
+    let part = shift / f64_abs(d[place(lo, hi, 0, forward)]);
+    if part * part < UNIT { 0.0 } else { shift }
+}
+
+/// One sweep. The lists are those of `u` and `v`.
+fn sweep(
+    d: &mut [f64],
+    e: &mut [f64],
+    lo: usize,
+    hi: usize,
+    forward: bool,
+    shift: f64,
+    at: usize,
+    left: &mut Turns,
+    right: &mut Turns,
+)
+    requires e.len() + 1 == d.len() && lo < hi && hi < d.len() && at <= 1000000000000000000
+    requires hi - lo <= 1000000000000000000
+    ensures d.len() == old(d).len()
+    ensures e.len() == old(e).len()
+{
+    // Seen from the other end the matrix is transposed, so the sides change places.
+    if forward && shift == 0.0 {
+        sweep_plain(&mut d, &mut e, lo, hi, true, at, &mut right, &mut left);
+    } else if forward {
+        sweep_shifted(&mut d, &mut e, lo, hi, true, shift, at, &mut right, &mut left);
+    } else if shift == 0.0 {
+        sweep_plain(&mut d, &mut e, lo, hi, false, at, &mut left, &mut right);
+    } else {
+        sweep_shifted(&mut d, &mut e, lo, hi, false, shift, at, &mut left, &mut right);
+    }
+}
+
+/// The tables of the vectors with the rotations that wait for them.
+struct Sides {
+    left: Turns,
+    right: Turns,
+    count: usize,
+    room: usize,
+}
+
+/// Apply the rotations that wait.
+fn flush(w: &mut Sides, n: usize, u: &mut [f64], u_cols: usize, v: &mut [f64], v_cols: usize)
+    requires u.len() == n * u_cols && v.len() == n * v_cols
+    ensures u.len() == old(u).len()
+    ensures v.len() == old(v).len()
+    ensures w.count == 0 && w.room == old(w).room
+{
+    turn_rows(&mut u, n, u_cols, &w.left.rows, &w.left.cosines, &w.left.sines, w.count);
+    turn_rows(&mut v, n, v_cols, &w.right.rows, &w.right.cosines, &w.right.sines, w.count);
+    w.count = 0;
+}
+
+fn iterate(
+    d: &mut [f64],
+    e: &mut [f64],
+    u: &mut [f64],
+    u_cols: usize,
+    v: &mut [f64],
+    v_cols: usize,
+    w: &mut Sides,
+) -> Progress
+    requires e.len() + 1 == d.len() && u.len() == d.len() * u_cols && v.len() == d.len() * v_cols
+    requires d.len() <= 1000000000000 && w.count == 0 && w.room <= 1000000000000000000
+    ensures d.len() == old(d).len()
+    ensures u.len() == old(u).len()
+    ensures v.len() == old(v).len()
+{
+    let n = d.len();
+    let limit = 32 * n;
+    let small = threshold(&d, &e);
+    let mut steps: usize = 0;
+    let mut sweeps: usize = 0;
+    let mut lo: usize = 0;
+    let mut last_lo = n;
+    let mut last_hi = n;
+    let mut forward = true;
+    while lo < n && steps < limit
+        invariant lo <= n && steps <= limit && sweeps <= steps && limit <= 32000000000000
+        invariant d.len() == n && e.len() + 1 == n && u.len() == n * u_cols && v.len() == n * v_cols
+        invariant n <= 1000000000000 && w.count <= w.room && w.room <= 1000000000000000000
+        decreases limit - steps
+    {
+        steps = steps + 1;
+        let hi = run_end(&mut e, lo, small);
+        if hi == lo {
+            lo = lo + 1;
+        } else {
+            if lo != last_lo || hi != last_hi {
+                forward = f64_abs(d[lo]) >= f64_abs(d[hi]);
+                last_lo = lo;
+                last_hi = hi;
+            }
+            let seen = look(&d, &mut e, lo, hi, forward);
+            if !seen.split {
+                if w.room - w.count < hi - lo {
+                    flush(&mut w, n, &mut u, u_cols, &mut v, v_cols);
+                }
+                let shift = shift_for(&d, &e, lo, hi, forward, seen);
+                let at = w.count;
+                sweep(&mut d, &mut e, lo, hi, forward, shift, at, &mut w.left, &mut w.right);
+                w.count = if w.room - at < hi - lo { w.room } else { at + (hi - lo) };
+                sweeps = sweeps + 1;
+            }
+        }
+    }
+    flush(&mut w, n, &mut u, u_cols, &mut v, v_cols);
+    let left = share(norm(&d), norm(&e));
+    Progress { sweeps: sweeps, converged: lo >= n, off_diagonal: left }
+}
+
+/// Make the values positive by turning rows of `v` around.
+fn make_positive(d: &mut [f64], v: &mut [f64], cols: usize)
+    requires v.len() == d.len() * cols
+    ensures d.len() == old(d).len()
+    ensures v.len() == old(v).len()
+{
+    let n = d.len();
+    for i in 0..n {
+        if d[i] < 0.0 {
+            d[i] = -d[i];
+            proof {
+                row_fits(i as int, n as int, cols as int);
+            }
+            negate(&mut v[i * cols..i * cols + cols]);
+        }
+        d[i] = f64_abs(d[i]);
+    }
+}
+
+pub fn diagonalize(
+    d: &mut [f64],
+    e: &mut [f64],
+    u: &mut [f64],
+    u_cols: usize,
+    v: &mut [f64],
+    v_cols: usize,
+) -> Result<Progress, Error> {
+    let n = d.len();
+    if n > 1000000000000 {
+        return Err(Error::Limit);
+    }
+    let room = if u_cols == 0 && v_cols == 0 { n } else { TOGETHER * n };
+    let left = turns(room)?;
+    let right = turns(room)?;
+    let mut w = Sides { left: left, right: right, count: 0, room: room };
+    let progress = iterate(&mut d, &mut e, &mut u, u_cols, &mut v, v_cols, &mut w);
+    make_positive(&mut d, &mut v, v_cols);
+    Ok(progress)
+}

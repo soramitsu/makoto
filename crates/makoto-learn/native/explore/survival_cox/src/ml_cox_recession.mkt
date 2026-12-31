@@ -1,0 +1,288 @@
+use ml_cox_columns::{centre_blocks, null_near};
+use ml_cox_layout::layout;
+use ml_cox_ranked::{add_at, pair_ranks, ranks, sum_below};
+use ml_linalg::rank_tolerance;
+use ml_matrix::is_valid;
+use ml_matrix_parts::take_rows;
+use ml_sum::{Pair, total};
+use ml_vec::{filled, push, row_fits};
+
+/// Rows count as moving alike when they differ by at most this share of the largest difference.
+/// It is tried first. Smaller ones serve when rows differ little but truly.
+const ALIKE: f64 = 2.44140625e-4;
+
+/// The shares that are tried, each 2^-8 of the one before.
+const SHARES: usize = 4;
+
+/// The rounding of a product of a row with a direction, relative to the sum of its terms.
+const NOISE: f64 = 9.094947017729282e-13;
+
+fn add_ranks(ranks: &[usize], from: usize, end: usize, sums: &mut [Pair]) -> f64
+    ensures sums.len() == old(sums).len()
+{
+    let mut n = 0.0;
+    if from <= end && end <= ranks.len() {
+        for p in from..end
+            invariant sums.len() == old(sums).len()
+        {
+            add_at(&mut sums, ranks[p], 1.0);
+            n = n + 1.0;
+        }
+    }
+    n
+}
+
+/// Whether a death at one of the places is below the rank of one of the `n` rows at risk.
+fn is_passed(ranks: &[usize], from: usize, end: usize, sums: &[Pair], n: f64) -> bool {
+    if from <= end && end <= ranks.len() {
+        for p in from..end {
+            if total(sum_below(&sums, ranks[p] +% 1)) < n {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Take away the rows of the block that ends at place `top` and are at risk since moment `e`.
+fn empty(ranks: &[usize], since: &[usize], from: usize, top: usize, e: usize, sums: &mut [Pair])
+    ensures sums.len() == old(sums).len()
+{
+    if from <= top && top <= ranks.len() && top <= since.len() {
+        for p in from..top
+            invariant sums.len() == old(sums).len()
+        {
+            if since[p] == e {
+                add_at(&mut sums, ranks[p], -1.0);
+            }
+        }
+    }
+}
+
+fn take_ranks(ranks: &[usize], places: &[usize], sums: &mut [Pair])
+    ensures sums.len() == old(sums).len()
+{
+    for k in 0..places.len()
+        invariant sums.len() == old(sums).len()
+    {
+        if places[k] < ranks.len() {
+            add_at(&mut sums, ranks[places[k]], -1.0);
+        }
+    }
+}
+
+pub fn is_led(l: &Layout, ranks: &[usize]) -> Result<bool, Error> {
+    let mut sums = filled(ranks.len(), Pair { hi: 0.0, lo: 0.0 })?;
+    let led = sweep(&l, &ranks, &mut sums);
+    Ok(led)
+}
+
+fn sweep(l: &Layout, ranks: &[usize], sums: &mut [Pair]) -> bool {
+    let n = l.moments.len();
+    let mut inside = 0.0;
+    let mut top = ranks.len();
+    for back in 0..n {
+        let e = n - 1 - back;
+        let m = l.moments[e];
+        let more = add_ranks(&ranks, m.first, m.end, &mut sums);
+        inside = inside + more;
+        if is_passed(&ranks, m.first, m.seen, &sums, inside) {
+            return false;
+        }
+        if m.fresh {
+            empty(&ranks, &l.since, m.first, top, e, &mut sums);
+            inside = 0.0;
+            top = m.first;
+        } else if m.left <= m.until && m.until <= l.leaving.len() {
+            take_ranks(&ranks, &l.leaving[m.left..m.until], &mut sums);
+            inside = inside - (m.until - m.left) as% f64;
+        }
+    }
+    true
+}
+
+/// The place of each of `n` rows, and `n` for a row without one.
+fn fill_places(rows: &[usize], out: &mut [usize])
+    ensures out.len() == old(out).len()
+{
+    for p in 0..rows.len()
+        invariant out.len() == old(out).len()
+    {
+        if rows[p] < out.len() {
+            out[rows[p]] = p;
+        }
+    }
+}
+
+/// The levels of all rows, refined by the ranks of the places. A row without a place is compared
+/// with none, and stays so.
+fn refined(levels: &[usize], rows: &[usize], ranks: &[usize]) -> Result<Vec<usize>, Error>
+    uses alloc
+{
+    let mut own = filled(levels.len(), 0usize)?;
+    set_ranks(&rows, &ranks, &mut own);
+    pair_ranks(&levels, &own)
+}
+
+fn set_ranks(rows: &[usize], ranks: &[usize], out: &mut [usize])
+    ensures out.len() == old(out).len()
+{
+    for p in 0..rows.len()
+        invariant out.len() == old(out).len()
+    {
+        if p < ranks.len() && rows[p] < out.len() {
+            out[rows[p]] = ranks[p];
+        }
+    }
+}
+
+/// The vector near `step` that moves all rows together that are compared in the layout `own`.
+fn repaired(a: &Matrix, l: &Layout, own: &Layout, n: usize, step: &[f64]) -> Result<
+    Option<Vec<f64>>,
+    Error,
+>
+    uses alloc
+{
+    let mut at = filled(n, 0usize)?;
+    fill_places(&l.rows, &mut at);
+    let mut places: Vec<usize> = vec_new();
+    for q in 0..own.rows.len() {
+        push(&mut places, if own.rows[q] < at.len() { at[own.rows[q]] } else { 0 })?;
+    }
+    let mut b = take_rows(&a, &places)?;
+    let ones = filled(b.rows, 1.0)?;
+    centre_blocks(&mut b, &own, &ones)?;
+    let sizes = ml_matrix_columns::column_norms(&a)?;
+    null_near(&b, &step, &sizes, 64.0 * rank_tolerance(a.rows, a.cols))
+}
+
+/// The largest sum of the magnitudes in a product of a row with `g`.
+fn magnitude(a: &[f64], m: usize, k: usize, g: &[f64]) -> f64
+    requires a.len() == m * k && g.len() == k
+{
+    let mut most = 0.0;
+    for i in 0..m {
+        proof {
+            row_fits(i as int, m as int, k as int);
+        }
+        let s = magnitude_of(&a[i * k..i * k + k], &g);
+        if s > most {
+            most = s;
+        }
+    }
+    most
+}
+
+fn magnitude_of(row: &[f64], g: &[f64]) -> f64
+    requires row.len() == g.len()
+{
+    let mut s = 0.0;
+    for j in 0..g.len() {
+        s = s + f64_abs(row[j] * g[j]);
+    }
+    s
+}
+
+fn is_varied(ranks: &[usize]) -> bool {
+    for p in 0..ranks.len() {
+        if ranks[p] != ranks[0] {
+            return true;
+        }
+    }
+    false
+}
+
+/// The finding when `g` stands the test.
+fn confirmed(levels: &[usize], l: &Layout, a: &Matrix, g: Vec<f64>) -> Result<
+    Option<Finding>,
+    Error,
+>
+    uses alloc
+{
+    let v = ml_matrix_product::multiply_vector(&a, &g)?;
+    if !is_valid(&a) || g.len() != a.cols || !ml_vector::all_finite(&v) {
+        return Ok(None);
+    }
+    let r = ranks(&v, 2.0 * NOISE * magnitude(&a.data, a.rows, a.cols, &g))?;
+    if !is_varied(&r) {
+        return Ok(None);
+    }
+    let led = is_led(&l, &r)?;
+    if !led {
+        return Ok(None);
+    }
+    let own = refined(&levels, &l.rows, &r)?;
+    Ok(Some(Finding { direction: g, levels: own }))
+}
+
+/// Try with the rows as alike that move by at most `gap` more than another.
+fn attempt(
+    s: &Sample,
+    strata: &[usize],
+    levels: &[usize],
+    by_time: &[usize],
+    l: &Layout,
+    a: &Matrix,
+    step: &[f64],
+    moves: &[f64],
+    gap: f64,
+) -> Result<Option<Finding>, Error>
+    uses alloc
+{
+    let r = ranks(&moves, gap)?;
+    let led = is_led(&l, &r)?;
+    if !led {
+        return Ok(None);
+    }
+    let finer = refined(&levels, &l.rows, &r)?;
+    let own = layout(&s, &strata, &finer, &by_time)?;
+    match repaired(&a, &l, &own, levels.len(), &step)? {
+        Some(g) => confirmed(&levels, &l, &a, g),
+        None => Ok(None),
+    }
+}
+
+/// The largest number less the smallest.
+fn spread(v: &[f64]) -> f64 {
+    if v.len() == 0 {
+        return 0.0;
+    }
+    let (mut low, mut high) = (v[0], v[0]);
+    for i in 0..v.len() {
+        low = if v[i] < low { v[i] } else { low };
+        high = if v[i] > high { v[i] } else { high };
+    }
+    high - low
+}
+
+pub fn find(
+    s: &Sample,
+    strata: &[usize],
+    levels: &[usize],
+    by_time: &[usize],
+    l: &Layout,
+    a: &Matrix,
+    step: &[f64],
+    moves: &[f64],
+) -> Result<Option<Finding>, Error> {
+    if moves.len() != l.rows.len() || a.rows != moves.len() || levels.len() != s.times.len() {
+        return Err(Error::Shape);
+    }
+    let width = spread(&moves);
+    // Close to a finite maximum a step moves little. Along a direction as above every step moves
+    // some row by at least about 1 more than another.
+    if !(width > 0.5) || !ml_vector::all_finite(&moves) {
+        return Ok(None);
+    }
+    let mut share = ALIKE;
+    for _try in 0..SHARES {
+        match attempt(&s, &strata, &levels, &by_time, &l, &a, &step, &moves, share * width)? {
+            Some(f) => {
+                return Ok(Some(f));
+            }
+            None => {}
+        }
+        share = 0.00390625 * share;
+    }
+    Ok(None)
+}

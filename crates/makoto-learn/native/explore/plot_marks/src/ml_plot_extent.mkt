@@ -1,0 +1,159 @@
+use ml_plot_model::Kind;
+use ml_plot_scale::{nothing, spanned, widened};
+use ml_real::{INFINITY, is_finite};
+
+pub fn extent_of(m: &Mark, x: Scale, y: Scale) -> Extent {
+    let mut e = Extent { x: nothing(), y: nothing(), x_tight: false, y_tight: false, based: false };
+    match m.kind {
+        Kind::Errors => {
+            e.x = spanned(e.x, x, &m.x);
+            e.y = spanned(spanned(e.y, y, &m.u), y, &m.v);
+        }
+        Kind::ErrorsAcross => {
+            e.x = spanned(spanned(e.x, x, &m.u), x, &m.v);
+            e.y = spanned(e.y, y, &m.y);
+        }
+        Kind::Segments => {
+            e.x = spanned(spanned(e.x, x, &m.x), x, &m.u);
+            e.y = spanned(spanned(e.y, y, &m.y), y, &m.v);
+        }
+        Kind::Band => {
+            e.x = spanned(e.x, x, &m.x);
+            e.y = spanned(spanned(e.y, y, &m.y), y, &m.u);
+        }
+        Kind::Area => {
+            e.x = spanned(e.x, x, &m.x);
+            e.y = widened(spanned(e.y, y, &m.y), y, m.at);
+            e.based = m.at == 0.0;
+        }
+        Kind::Stems => {
+            e.x = spanned(e.x, x, &m.x);
+            e.y = widened(spanned(e.y, y, &m.y), y, 0.0);
+        }
+        Kind::Rug => {
+            e.x = spanned(e.x, x, &m.x);
+        }
+        Kind::Bars => {
+            e.x = spanned(e.x, x, &m.x);
+            e.y = widened(spanned(spanned(e.y, y, &m.y), y, &m.u), y, m.at);
+            e.based = true;
+        }
+        Kind::Histogram => {
+            e.x = edges(e.x, x, &m.x);
+            e.y = widened(spanned(e.y, y, &m.y), y, 0.0);
+            e.based = true;
+        }
+        Kind::Boxes => {
+            e.x = widened(e.x, x, m.at);
+            e.y = spanned(spanned(e.y, y, &m.u), y, &m.y);
+        }
+        Kind::Violin => {
+            e.x = widened(e.x, x, m.at);
+            e.y = spanned(e.y, y, &m.y);
+        }
+        Kind::Strip => {
+            e.x = widened(e.x, x, m.at);
+            e.y = spanned(e.y, y, &m.y);
+        }
+        Kind::Swarm => {
+            e.x = widened(e.x, x, m.at);
+            e.y = spanned(e.y, y, &m.y);
+        }
+        Kind::Heat => {
+            e.x = edges(e.x, x, &m.x);
+            e.y = edges(e.y, y, &m.y);
+            e.x_tight = true;
+            e.y_tight = true;
+        }
+        Kind::Hexagons => hexagons(&mut e, &m, x, y),
+        Kind::Level => {
+            e.y = widened(e.y, y, m.at);
+        }
+        Kind::Upright => {
+            e.x = widened(e.x, x, m.at);
+        }
+        Kind::Slope => {}
+        Kind::LevelSpan => {
+            e.y = spanned(e.y, y, &m.u);
+        }
+        Kind::UprightSpan => {
+            e.x = spanned(e.x, x, &m.u);
+        }
+        _ => {
+            // Lines, points, areas, maps, arrows and notes.
+            e.x = spanned(e.x, x, &m.x);
+            e.y = spanned(e.y, y, &m.y);
+            let map = match m.kind {
+                Kind::Regions => true,
+                Kind::Contours => true,
+                _ => false,
+            };
+            e.x_tight = map;
+            e.y_tight = map;
+        }
+    }
+    e
+}
+
+/// The range of the edges of cells. The lowest cell can begin at or below 0, where a logarithmic axis has
+/// no place. It then gets as much room as its neighbour has, or a decade, and runs off the axis.
+fn edges(r: Range, scale: Scale, xs: &[f64]) -> Range {
+    let e = spanned(r, scale, &xs);
+    match scale {
+        Scale::Log => {}
+        _ => {
+            return e;
+        }
+    }
+    let mut below = false;
+    let mut first = INFINITY;
+    let mut second = INFINITY;
+    for i in 0..xs.len() {
+        let v = xs[i];
+        if v <= 0.0 && is_finite(v) {
+            below = true;
+        }
+        if v > 0.0 && v < first {
+            second = first;
+            first = v;
+        } else if v > first && v < second {
+            second = v;
+        }
+    }
+    if !below || !is_finite(first) {
+        return e;
+    }
+    widened(e, scale, if is_finite(second) { first * (first / second) } else { 0.1 * first })
+}
+
+fn hexagons(e: &mut Extent, m: &Mark, x: Scale, y: Scale) {
+    if m.u.len() != 2 {
+        return;
+    }
+    for i in 0..m.x.len() {
+        // On a logarithmic axis the lower end may have no place and the centre one.
+        e.x = widened(widened(widened(e.x, x, m.x[i]), x, m.x[i] - m.u[0]), x, m.x[i] + m.u[0]);
+    }
+    for i in 0..m.y.len() {
+        e.y = widened(widened(widened(e.y, y, m.y[i]), y, m.y[i] - m.u[1]), y, m.y[i] + m.u[1]);
+    }
+}
+
+pub fn values_of(m: &Mark) -> Range {
+    let mut r = match m.kind {
+        Kind::Contours => spanned(nothing(), m.look.scale, &m.u),
+        Kind::Regions => spanned(spanned(nothing(), m.look.scale, &m.u), m.look.scale, &m.z),
+        _ => spanned(nothing(), m.look.scale, &m.z),
+    };
+    if let Some(x) = m.look.low {
+        if is_finite(x) {
+            r.low = x;
+        }
+    }
+    if let Some(x) = m.look.high {
+        if is_finite(x) {
+            r.high = x;
+        }
+    }
+    r
+}

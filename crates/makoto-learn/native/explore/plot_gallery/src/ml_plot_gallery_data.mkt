@@ -1,0 +1,130 @@
+use ml_draw::normal;
+use ml_exp::exp;
+use ml_real::{from_order_key, max, min, order_key};
+use ml_sort::sort;
+use ml_vec::push;
+
+pub fn evenly(a: f64, b: f64, n: usize) -> Result<Vec<f64>, Error> {
+    let mut out: Vec<f64> = vec_new();
+    for i in 0..n {
+        let t = if n > 1 { i as% f64 / (n - 1) as% f64 } else { 0.0 };
+        push(&mut out, a + t * (b - a))?;
+    }
+    Ok(out)
+}
+
+pub fn normals(g: &mut Rng, n: usize, mean: f64, spread: f64) -> Result<Vec<f64>, Error> {
+    let mut out: Vec<f64> = vec_new();
+    for i in 0..n {
+        let z = normal(&mut g);
+        push(&mut out, mean + spread * z)?;
+    }
+    Ok(out)
+}
+
+pub fn at(xs: &[f64], i: usize) -> f64 {
+    if i < xs.len() { xs[i] } else { 0.0 / 0.0 }
+}
+
+pub fn line_of(xs: &[f64], a: f64, b: f64) -> Result<Vec<f64>, Error> {
+    let mut out: Vec<f64> = vec_new();
+    for i in 0..xs.len() {
+        push(&mut out, a + b * xs[i])?;
+    }
+    Ok(out)
+}
+
+pub fn exponential(xs: &[f64], a: f64, b: f64) -> Result<Vec<f64>, Error> {
+    let mut out: Vec<f64> = vec_new();
+    for i in 0..xs.len() {
+        push(&mut out, a * exp(b * xs[i]))?;
+    }
+    Ok(out)
+}
+
+pub fn noisy(g: &mut Rng, xs: &[f64], spread: f64, relative: bool) -> Result<Vec<f64>, Error> {
+    let mut out: Vec<f64> = vec_new();
+    for i in 0..xs.len() {
+        let z = normal(&mut g);
+        let d = if relative { spread * xs[i] } else { spread };
+        push(&mut out, xs[i] + d * z)?;
+    }
+    Ok(out)
+}
+
+pub fn combined(xs: &[f64], a: f64, ys: &[f64], b: f64) -> Result<Vec<f64>, Error> {
+    let mut out: Vec<f64> = vec_new();
+    for i in 0..xs.len() {
+        push(&mut out, a * xs[i] + b * at(&ys, i))?;
+    }
+    Ok(out)
+}
+
+fn quantile(sorted: &[i64], q: f64) -> f64 {
+    if sorted.len() == 0 {
+        return 0.0 / 0.0;
+    }
+    let place = q * (sorted.len() - 1) as% f64;
+    let i: usize = place as% usize;
+    let a = ranked(&sorted, i);
+    let part = place - f64_floor(place);
+    if part == 0.0 { a } else { a + part * (ranked(&sorted, i +% 1) - a) }
+}
+
+fn ranked(sorted: &[i64], i: usize) -> f64 {
+    if i < sorted.len() { from_order_key(sorted[i]) } else { 0.0 / 0.0 }
+}
+
+pub fn summary(xs: &[f64]) -> Result<Summary, Error> {
+    let mut keys: Vec<i64> = vec_new();
+    for i in 0..xs.len() {
+        push(&mut keys, order_key(xs[i]))?;
+    }
+    sort(&mut keys)?;
+    let mut s = Summary {
+        five: vec_new(),
+        outliers: vec_new(),
+        grid: vec_new(),
+        density: vec_new(),
+    };
+    let low = quantile(&keys, 0.25);
+    let high = quantile(&keys, 0.75);
+    let far = 1.5 * (high - low);
+    let mut first = low;
+    let mut last = high;
+    let mut mean: f64 = 0.0;
+    for i in 0..xs.len() {
+        mean += xs[i] / xs.len() as% f64;
+        if xs[i] < low - far || xs[i] > high + far {
+            push(&mut s.outliers, xs[i])?;
+        } else {
+            first = min(first, xs[i]);
+            last = max(last, xs[i]);
+        }
+    }
+    push(&mut s.five, first)?;
+    push(&mut s.five, low)?;
+    push(&mut s.five, quantile(&keys, 0.5))?;
+    push(&mut s.five, high)?;
+    push(&mut s.five, last)?;
+    let width = 0.55 * (high - low) * ml_pow::pow(xs.len() as% f64, -0.2);
+    s.grid = evenly(quantile(&keys, 0.0) - 2.0 * width, quantile(&keys, 1.0) + 2.0 * width, 80)?;
+    s.density = smoothed(&xs, &s.grid, width)?;
+    Ok(s)
+}
+
+/// The mean of normal densities around the values.
+fn smoothed(xs: &[f64], grid: &[f64], width: f64) -> Result<Vec<f64>, Error>
+    uses alloc
+{
+    let mut out: Vec<f64> = vec_new();
+    for i in 0..grid.len() {
+        let mut d: f64 = 0.0;
+        for k in 0..xs.len() {
+            let z = (grid[i] - xs[k]) / width;
+            d += exp(-0.5 * z * z) * 0.3989422804014327 / width / xs.len() as% f64;
+        }
+        push(&mut out, d)?;
+    }
+    Ok(out)
+}

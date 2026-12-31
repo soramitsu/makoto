@@ -1,0 +1,104 @@
+use ml_model_linear::is_sized;
+use ml_model_statistics::Weighting;
+use ml_real::{EPSILON, INFINITY, NAN};
+use ml_vec::filled;
+
+/// What an observation needs from the fit as a whole.
+#[derive(Copy)]
+struct Whole {
+    s: f64,
+    df: f64,
+    rank: f64,
+    copies: bool,
+}
+
+fn studentize(e: f64, margin: f64, s: f64) -> f64 {
+    if margin > 0.0 && s > 0.0 { e / (s * f64_sqrt(margin)) } else { NAN }
+}
+
+/// The externally studentized residual from the internal one.
+fn leave_out(r: f64, df: f64) -> f64 {
+    let rest = df - r * r;
+    if !(df > 1.0) || r != r {
+        return NAN;
+    }
+    // The rest is the variance without the observation. Rounding cannot tell it from 0 here.
+    if rest <= 16.0 * EPSILON * df {
+        return if r < 0.0 { -INFINITY } else { INFINITY };
+    }
+    r * f64_sqrt((df - 1.0) / rest)
+}
+
+fn fill_all(f: &Linear, w: Whole, n: usize, out: &mut Influence)
+    requires f.residuals.len() == n && f.leverage.len() == n && f.weights.len() == n
+    requires f.margin.len() == n
+{
+    for i in 0..n {
+        let root = if w.copies && f.weights[i] > 0.0 { 1.0 } else { f64_sqrt(f.weights[i]) };
+        let e = f.residuals[i] * root;
+        let h = f.leverage[i];
+        let used = f.weights[i] > 0.0;
+        let r = if used { studentize(e, f.margin[i], w.s) } else { 0.0 };
+        let t = if used { leave_out(r, w.df) } else { 0.0 };
+        let odds = if f.margin[i] > 0.0 { h / f.margin[i] } else { NAN };
+        let plain = if w.s > 0.0 { e / w.s } else { NAN };
+        write(&mut out.standardized, i, if used { plain } else { 0.0 });
+        write(&mut out.studentized, i, r);
+        write(&mut out.deleted, i, t);
+        write(&mut out.cook, i, r * r * odds / w.rank);
+        write(&mut out.dffits, i, t * f64_sqrt(odds));
+    }
+}
+
+/// `out[i] = v` where there is such an element.
+fn write(out: &mut [f64], i: usize, v: f64) {
+    if i < out.len() {
+        out[i] = v;
+    }
+}
+
+/// `i` when it has `n` numbers of each kind.
+fn sealed(i: Influence, n: usize) -> Result<Influence, Error>
+    ensures match result {
+        Ok(j) => j.standardized.len() == n && j.studentized.len() == n && j.deleted.len() == n,
+        Err(_) => true,
+    }
+    ensures match result {
+        Ok(j) => j.cook.len() == n && j.dffits.len() == n,
+        Err(_) => true,
+    }
+{
+    if i.standardized.len() != n || i.studentized.len() != n || i.deleted.len() != n {
+        return Err(Error::Shape);
+    }
+    if i.cook.len() != n || i.dffits.len() != n {
+        return Err(Error::Shape);
+    }
+    Ok(i)
+}
+
+pub fn influence(f: &Linear) -> Result<Influence, Error> {
+    let n = f.residuals.len();
+    if !is_sized(&f) || f.weights.len() != n {
+        return Err(Error::Shape);
+    }
+    let copies = match f.weighting {
+        Weighting::Frequency => true,
+        Weighting::Precision => false,
+    };
+    let whole = Whole {
+        s: f.statistics.deviation,
+        df: f.statistics.residual_df,
+        rank: f.statistics.rank as% f64,
+        copies: copies,
+    };
+    let mut out = Influence {
+        standardized: filled(n, 0.0)?,
+        studentized: filled(n, 0.0)?,
+        deleted: filled(n, 0.0)?,
+        cook: filled(n, 0.0)?,
+        dffits: filled(n, 0.0)?,
+    };
+    fill_all(&f, whole, n, &mut out);
+    sealed(out, n)
+}

@@ -1,0 +1,292 @@
+use ml_matrix::{is_valid, zeros};
+use ml_matrix_parts::{take_columns, take_rows};
+use ml_model_irls::{Path, Problem, follow, is_posed, working_roots};
+use ml_model_frame::is_framed;
+use ml_model_solve::{Solution, orthogonal, solve};
+use ml_model_statistics::holds_constant;
+use ml_vec::{copied, filled, push};
+
+/// `x[rows[i]]` for each `i`.
+fn pick(x: &[f64], rows: &[usize]) -> Result<Vec<f64>, Error>
+    uses alloc
+{
+    let mut out: Vec<f64> = vec_new();
+    for i in 0..rows.len() {
+        if rows[i] >= x.len() {
+            return Err(Error::Shape);
+        }
+        push(&mut out, x[rows[i]])?;
+    }
+    Ok(out)
+}
+
+/// The rows `rows` of a frame, as a frame.
+fn part(f: &Frame, rows: &[usize]) -> Result<Frame, Error>
+    uses alloc
+{
+    Ok(
+        Frame {
+            a: take_rows(&f.a, &rows)?,
+            b: pick(&f.b, &rows)?,
+            weights: pick(&f.weights, &rows)?,
+            roots: pick(&f.roots, &rows)?,
+            rows: copied(&rows)?,
+            exponents: copied(&f.exponents)?,
+            response_exponent: f.response_exponent,
+            weight_exponent: f.weight_exponent,
+        },
+    )
+}
+
+fn problem(f: &Frame, t: &Task, rows: &[usize], kept: &[usize]) -> Result<Problem, Error>
+    uses alloc
+{
+    let a = take_columns(&f.a, &kept)?;
+    Ok(
+        Problem {
+            a: take_rows(&a, &rows)?,
+            y: pick(&t.y, &rows)?,
+            weights: pick(&t.weights, &rows)?,
+            offset: pick(&t.offset, &rows)?,
+            family: t.family,
+            link: t.link,
+        },
+    )
+}
+
+/// `out[at[i]] = x[i]`.
+fn spread(x: &[f64], at: &[usize], out: &mut [f64])
+    ensures out.len() == old(out).len()
+{
+    for i in 0..at.len() {
+        if i < x.len() && at[i] < out.len() {
+            out[at[i]] = x[i];
+        }
+    }
+}
+
+/// Mark the observations that the direction moves: all of `rows` but those at the positions
+/// `still`. Their linear predictors become infinite on the side of their response. Returns the
+/// rows that are left.
+fn split(rows: &[usize], still: &[usize], y: &[f64], u: &mut [f64]) -> Result<Vec<usize>, Error>
+    uses alloc
+    ensures u.len() == old(u).len()
+{
+    let mut left: Vec<usize> = vec_new();
+    let mut at: usize = 0;
+    for i in 0..rows.len()
+        invariant u.len() == old(u).len()
+    {
+        let r = rows[i];
+        if at < still.len() && still[at] == i {
+            at = at + 1;
+            push(&mut left, r)?;
+        } else if r < u.len() && r < y.len() {
+            u[r] = if y[r] > 0.5 { ml_real::INFINITY } else { -ml_real::INFINITY };
+        }
+    }
+    Ok(left)
+}
+
+/// A table with one more row.
+fn extended(m: &Matrix, row: &[f64]) -> Result<Matrix, Error>
+    uses alloc
+{
+    let one = ml_matrix::from_vec(copied(&row)?, 1, m.cols)?;
+    ml_matrix_parts::stack(&m, &one)
+}
+
+/// The last fit: its coefficients, the factors of its information and its leverages.
+struct Last {
+    root: Matrix,
+    levers: Vec<f64>,
+}
+
+/// NaNs stand for the factors when the working weights leave the columns dependent, which can
+/// happen only before the fit has converged.
+fn factored(p: &Problem, u: &[f64]) -> Result<Last, Error>
+    uses alloc
+{
+    let (m, k) = (p.a.rows, p.a.cols);
+    let mut roots = filled(m, 0.0)?;
+    if !is_posed(&p) || u.len() != p.y.len() || roots.len() != p.y.len() {
+        return Err(Error::Shape);
+    }
+    working_roots(&p, &u, &mut roots);
+    let mut levers = filled(m, ml_real::NAN)?;
+    match orthogonal(&p.a, &roots) {
+        Ok(o) => {
+            if is_valid(&o.q) && o.q.rows == levers.len() {
+                row_squares(&o.q.data, o.q.rows, o.q.cols, &mut levers);
+            }
+            let root = ml_matrix::copied(&o.root)?;
+            Ok(Last { root: root, levers: levers })
+        }
+        Err(e) => {
+            if e == Error::Memory {
+                return Err(e);
+            }
+            Ok(Last { root: ml_matrix::constant(k, k, ml_real::NAN)?, levers: levers })
+        }
+    }
+}
+
+fn row_squares(q: &[f64], m: usize, k: usize, out: &mut [f64])
+    requires q.len() == m * k && out.len() == m
+    ensures out.len() == old(out).len()
+{
+    for i in 0..m
+        invariant out.len() == m
+    {
+        let mut s = 0.0;
+        for j in 0..k {
+            proof {
+                ml_matrix_cells::cell_fits(i as int, j as int, m as int, k as int);
+            }
+            let v = q[i * k + j];
+            s = s + v * v;
+        }
+        out[i] = if s > 1.0 { 1.0 } else { s };
+    }
+}
+
+fn plus(a: usize, b: usize) -> usize {
+    if a <= usize::MAX - b { a + b } else { usize::MAX }
+}
+
+/// What the search has found so far.
+struct Progress {
+    rows: Vec<usize>,
+    u: Vec<f64>,
+    directions: Matrix,
+    iterations: usize,
+    halvings: usize,
+}
+
+/// Take a separation into account.
+fn descend(g: &mut Progress, path: &Path, kept: &[usize], y: &[f64], p: usize) -> Result<(), Error>
+    uses alloc
+{
+    let mut d = filled(p, 0.0)?;
+    spread(&path.direction, &kept, &mut d);
+    let wider = extended(&g.directions, &d)?;
+    g.directions = wider;
+    let left = split(&g.rows, &path.still, &y, &mut g.u)?;
+    if left.len() >= g.rows.len() {
+        // A direction moves at least one row, so this cannot happen.
+        return Err(Error::Shape);
+    }
+    g.rows = left;
+    Ok(())
+}
+
+/// The solution of least squares for the rows in `g`, which says which columns they tell apart.
+fn columns_of(f: &Frame, rows: &[usize], tolerance: f64) -> Result<Solution, Error>
+    uses alloc
+{
+    let own = part(&f, &rows)?;
+    if !is_framed(&own) {
+        return Err(Error::Shape);
+    }
+    solve(&own, tolerance)
+}
+
+pub fn maximize(f: &Frame, t: &Task) -> Result<Limit, Error> {
+    let (m, p) = (f.a.rows, f.a.cols);
+    let whole = solve(&f, t.dependence)?;
+    let centred = holds_constant(&whole.q, &f.roots, t.dependence)?;
+    let mut g = Progress {
+        rows: ml_vec::identity(m)?,
+        u: filled(m, 0.0)?,
+        directions: zeros(0, p)?,
+        iterations: 0,
+        halvings: 0,
+    };
+    // Each direction takes at least one from the rank of the rows that are left.
+    for stage in 0..p {
+        let s = columns_of(&f, &g.rows, t.dependence)?;
+        let own = problem(&f, &t, &g.rows, &s.choice.kept)?;
+        let path = follow(&own, t.tolerance, t.limit)?;
+        g.iterations = plus(g.iterations, path.iterations);
+        g.halvings = plus(g.halvings, path.halvings);
+        if !path.separated {
+            return finished(&whole, &s, &own, &path, &g, centred);
+        }
+        descend(&mut g, &path, &s.choice.kept, &t.y, p)?;
+        if g.rows.len() == 0 {
+            return emptied(&whole, &g, centred, p);
+        }
+    }
+    let s = columns_of(&f, &g.rows, t.dependence)?;
+    let own = problem(&f, &t, &g.rows, &s.choice.kept)?;
+    let path = follow(&own, t.tolerance, t.limit)?;
+    if path.separated {
+        return Err(Error::Shape);
+    }
+    finished(&whole, &s, &own, &path, &g, centred)
+}
+
+fn finished(
+    whole: &Solution,
+    s: &Solution,
+    own: &Problem,
+    path: &Path,
+    g: &Progress,
+    centred: bool,
+) -> Result<Limit, Error>
+    uses alloc
+{
+    let last = factored(&own, &path.u)?;
+    let mut u = copied(&g.u)?;
+    spread(&path.u, &g.rows, &mut u);
+    let mut leverage = filled(u.len(), 0.0)?;
+    spread(&last.levers, &g.rows, &mut leverage);
+    Ok(
+        Limit {
+            whole_kept: copied(&whole.choice.kept)?,
+            whole_aliased: copied(&whole.choice.aliased)?,
+            whole_aliases: ml_matrix::copied(&whole.aliases)?,
+            kept: copied(&s.choice.kept)?,
+            aliased: copied(&s.choice.aliased)?,
+            aliases: ml_matrix::copied(&s.aliases)?,
+            b: copied(&path.b)?,
+            root: ml_matrix::copied(&last.root)?,
+            u: u,
+            leverage: leverage,
+            directions: ml_matrix::copied(&g.directions)?,
+            deviance: path.deviance,
+            iterations: g.iterations,
+            halvings: g.halvings,
+            converged: path.converged,
+            centred: centred,
+            remaining: g.rows.len(),
+        },
+    )
+}
+
+/// The limit when every observation is fitted exactly.
+fn emptied(whole: &Solution, g: &Progress, centred: bool, p: usize) -> Result<Limit, Error>
+    uses alloc
+{
+    Ok(
+        Limit {
+            whole_kept: copied(&whole.choice.kept)?,
+            whole_aliased: copied(&whole.choice.aliased)?,
+            whole_aliases: ml_matrix::copied(&whole.aliases)?,
+            kept: vec_new(),
+            aliased: ml_vec::identity(p)?,
+            aliases: zeros(p, 0)?,
+            b: vec_new(),
+            root: zeros(0, 0)?,
+            u: copied(&g.u)?,
+            leverage: filled(g.u.len(), 0.0)?,
+            directions: ml_matrix::copied(&g.directions)?,
+            deviance: 0.0,
+            iterations: g.iterations,
+            halvings: g.halvings,
+            converged: true,
+            centred: centred,
+            remaining: 0,
+        },
+    )
+}

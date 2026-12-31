@@ -1,0 +1,234 @@
+use ml_extended::{Tail, rounded, times, whole};
+use ml_infer::{Alternative, Caution, Effect, Kind, Method, Reference, blank, options};
+use ml_infer_band::{
+    band_probability,
+    band_share,
+    limit_rest,
+    limit_tail,
+    one_sided_rest,
+    one_sided_tail,
+};
+use ml_infer_tail::{next_to_one, put, put_rest};
+use ml_log::ln;
+use ml_normal::cdf;
+use ml_real::{NAN, is_finite};
+use ml_stats::{extent, present};
+use ml_stats_order::sorted;
+use ml_stats_sums::{ZERO, difference, number, plain};
+use ml_sum::{Pair, pair_add, pair_div, pair_mul, pair_sqrt, two_product};
+use ml_vec::filled;
+
+/// The largest sizes for the exact distributions of both sides and of one.
+const LARGEST: usize = 1000;
+const LARGEST_ONE: usize = 100000;
+
+const LIMIT: usize = 0x100000000;
+
+/// The largest distances above and below the distribution function.
+struct Distances {
+    above: Pair,
+    below: Pair,
+    tied: usize,
+}
+
+fn larger(a: Pair, b: Pair) -> Pair {
+    if difference(a, b).hi >= 0.0 { a } else { b }
+}
+
+fn distances(us: &[f64]) -> Distances {
+    let n = us.len();
+    let size = number(n);
+    let mut d = Distances { above: ZERO, below: ZERO, tied: 0 };
+    let mut last: usize = 0;
+    for i in 0..n {
+        let u = plain(us[i]);
+        d.above = larger(d.above, difference(pair_div(number(i +% 1), size), u));
+        d.below = larger(d.below, difference(u, pair_div(number(i), size)));
+        // `last` counts the earlier values equal to this one.
+        if i > 0 && us[i - 1] == us[i] {
+            d.tied = d.tied +% (if last == 0 { 2 } else { 1 });
+            last = 1;
+        } else {
+            last = 0;
+        }
+    }
+    d
+}
+
+/// The largest distance times the number of values, which has all its digits also when it is small.
+fn widest(us: &[f64], side: Alternative) -> Pair {
+    let n = us.len();
+    let mut w = ZERO;
+    for i in 0..n {
+        let u = two_product(n as% f64, us[i]);
+        let above = difference(number(i +% 1), u);
+        let below = difference(u, number(i));
+        w = match side {
+            Alternative::Less => larger(w, above),
+            Alternative::Greater => larger(w, below),
+            Alternative::TwoSided => larger(w, larger(above, below)),
+        };
+    }
+    w
+}
+
+/// A probability and whether it is exact.
+struct Judged {
+    tail: Tail,
+    is_exact: bool,
+}
+
+/// The argument of the limit.
+fn argument(n: usize, d: Pair) -> Pair {
+    let root = pair_sqrt(number(n));
+    pair_add(pair_mul(root, d), pair_div(plain(1.0), pair_mul(root, plain(6.0))))
+}
+
+fn limiting(n: usize, d: Pair, both: bool) -> Judged {
+    Judged { tail: limit_tail(argument(n, d), both), is_exact: false }
+}
+
+/// Set the logarithm of a probability next to 1 from what is left. The exact one for one side is
+/// that close to 1 only for a width below 1.
+fn put_what_is_left(r: &mut Test, us: &[f64], d: Pair, is_exact: bool, side: Alternative) -> Result<
+    (),
+    Error,
+>
+    uses alloc
+{
+    let both = match side {
+        Alternative::TwoSided => true,
+        _ => false,
+    };
+    let n = us.len();
+    if !is_exact {
+        if both {
+            put_rest(&mut r, limit_rest(argument(n, d)));
+        }
+        return Ok(());
+    }
+    let w = widest(&us, side);
+    if both {
+        put_rest(&mut r, band_share(n, w)?);
+    } else {
+        if w.hi < 1.0 {
+            put_rest(&mut r, one_sided_rest(n, w));
+        }
+    }
+    Ok(())
+}
+
+fn judged(n: usize, d: Pair, both: bool, m: Method) -> Result<Judged, Error>
+    uses alloc
+{
+    let limit = match m {
+        Method::Asymptotic => true,
+        _ => false,
+    };
+    if limit {
+        return Ok(limiting(n, d, both));
+    }
+    if !(d.hi > 0.0) {
+        return Ok(Judged { tail: whole(true), is_exact: true });
+    }
+    // Above the size for both sides, the sum is of use only for a small probability.
+    if n <= LARGEST || (n <= LARGEST_ONE && (!both || rounded(limiting(n, d, both).tail) < 1e-5)) {
+        let t = one_sided_tail(n, d);
+        if !both {
+            return Ok(Judged { tail: t, is_exact: true });
+        }
+        if d.hi > 0.5 || rounded(t) < 1e-6 {
+            return Ok(Judged { tail: doubled(t), is_exact: true });
+        }
+    }
+    if both && n <= LARGEST {
+        let outside = difference(plain(1.0), band_probability(n, d)?);
+        return Ok(Judged { tail: Tail { log: ZERO, factor: outside }, is_exact: true });
+    }
+    match m {
+        Method::Exact => Err(Error::Limit),
+        _ => Ok(limiting(n, d, both)),
+    }
+}
+
+fn doubled(t: Tail) -> Tail {
+    Tail { log: t.log, factor: times(t.factor, 2.0) }
+}
+
+pub fn kolmogorov(us: &[f64], o: Options) -> Result<Test, Error> {
+    let e = extent(&us)?;
+    if e.low < 0.0 || e.high > 1.0 {
+        return Err(Error::Domain);
+    }
+    let n = us.len();
+    if n >= LIMIT {
+        return Err(Error::Limit);
+    }
+    let v = sorted(&us)?;
+    let ds = distances(&v);
+    let mut both = false;
+    let d = match o.alternative {
+        Alternative::Less => ds.above,
+        Alternative::Greater => ds.below,
+        Alternative::TwoSided => {
+            both = true;
+            larger(ds.above, ds.below)
+        }
+    };
+    let mut plain_options = options();
+    plain_options.alternative = o.alternative;
+    plain_options.level = NAN;
+    let mut r = blank(Kind::KolmogorovOneSample, plain_options);
+    r.statistic = d.hi + d.lo;
+    r.effect = r.statistic;
+    r.effect_kind = Effect::LargestDistance;
+    r.first = n;
+    r.tied = ds.tied;
+    let j = judged(n, d, both, o.method)?;
+    put(&mut r, j.tail);
+    if next_to_one(&r) {
+        put_what_is_left(&mut r, &v, d, j.is_exact, o.alternative)?;
+    }
+    r.reference = if j.is_exact { Reference::Exact } else { Reference::Kolmogorov };
+    if ds.tied > 0 {
+        r.caution = Caution::Ties;
+    }
+    if !j.is_exact && n < 100 {
+        r.caution = Caution::SmallSample;
+    }
+    Ok(r)
+}
+
+pub fn kolmogorov_present(us: &[f64], o: Options) -> Result<Test, Error> {
+    let p = present(&us)?;
+    let mut r = kolmogorov(&p.values, o)?;
+    r.missing = p.missing;
+    Ok(r)
+}
+
+fn put_normal(v: &mut [f64], xs: &[f64], mean: f64, sd: f64)
+    ensures v.len() == old(v).len()
+{
+    for i in 0..v.len() {
+        if i < xs.len() {
+            v[i] = cdf((xs[i] - mean) / sd);
+        }
+    }
+}
+
+pub fn kolmogorov_normal(xs: &[f64], mean: f64, sd: f64, o: Options) -> Result<Test, Error> {
+    if !is_finite(mean) || !is_finite(sd) || sd <= 0.0 {
+        return Err(Error::Domain);
+    }
+    extent(&xs)?;
+    let mut v = filled(xs.len(), 0.0)?;
+    put_normal(&mut v, &xs, mean, sd);
+    kolmogorov(&v, o)
+}
+
+pub fn band_half_width(n: usize, level: f64) -> f64 {
+    if n == 0 || !(level >= 0.0 && level < 1.0) {
+        return NAN;
+    }
+    f64_sqrt(ln(2.0 / (1.0 - level)) / (2.0 * (n as% f64)))
+}

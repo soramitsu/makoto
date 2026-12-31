@@ -1,0 +1,153 @@
+use ml_buffer::Buffer;
+use ml_crc::crc32;
+use ml_fontfile::{FontFile, advance, fonts, glyph, kern, layout, measures, open};
+use ml_fontfile_container::{KERN, lies};
+use ml_fontfile_pairs::{Pairs, add_lists, kern_of};
+use ml_text::equal;
+use ml_vec::{copied, filled};
+use requests::{put, put_u16, put_u32, save};
+
+pub fn run(directory: &[u8], words: &[Vec<u8>], data: &[u8], index: usize) -> Result<bool, Error> {
+    if words.len() < 5 {
+        return Err(Error::Shape);
+    }
+    let own = copied(&data)?;
+    if equal(&words[0], "read") {
+        read(&directory, &words[1], own, index)?;
+        return Ok(true);
+    }
+    if equal(&words[0], "layout") {
+        line(&directory, &words[1], own, index, &words[4])?;
+        return Ok(true);
+    }
+    Ok(false)
+}
+
+fn truth(b: bool) -> i64 {
+    if b { 1 } else { 0 }
+}
+
+/// Write everything that a font says besides its outlines.
+fn read(directory: &[u8], name: &[u8], data: Vec<u8>, index: usize) -> Result<(), Error>
+    uses fs, alloc
+{
+    let count = fonts(&data)?;
+    let f = open(data, index)?;
+    let m = measures(&f)?;
+    let mut b = Buffer::new();
+    b.text("name ");
+    b.text(&f.name);
+    b.byte(10);
+    put(&mut b, "fonts", count as% i64);
+    put(&mut b, "units", m.units as i64);
+    put(&mut b, "glyphs", m.glyphs as i64);
+    put(&mut b, "ascent", m.ascent as i64);
+    put(&mut b, "descent", m.descent as i64);
+    put(&mut b, "gap", m.gap as i64);
+    put(&mut b, "line_ascent", m.line_ascent as i64);
+    put(&mut b, "line_descent", m.line_descent as i64);
+    put(&mut b, "line_gap", m.line_gap as i64);
+    put(&mut b, "cap", m.cap as i64);
+    put(&mut b, "x_height", m.x_height as i64);
+    put(&mut b, "angle", m.angle as i64);
+    put(&mut b, "left", m.left as i64);
+    put(&mut b, "bottom", m.bottom as i64);
+    put(&mut b, "right", m.right as i64);
+    put(&mut b, "top", m.top as i64);
+    put(&mut b, "weight", m.weight as i64);
+    put(&mut b, "bold", truth(m.bold));
+    put(&mut b, "slanted", truth(m.slanted));
+    put(&mut b, "fixed", truth(m.fixed));
+    put(&mut b, "embedding", m.embedding as i64);
+    save(&directory, &name, ".txt", b)?;
+    let mut a = Buffer::new();
+    for g in 0..m.glyphs {
+        put_u16(&mut a, advance(&f, g));
+    }
+    save(&directory, &name, ".advances", a)?;
+    let mut c = Buffer::new();
+    for x in 0..0x110000u32 {
+        let g = glyph(&f, x);
+        if g != 0 {
+            put_u32(&mut c, x);
+            put_u16(&mut c, g);
+        }
+    }
+    save(&directory, &name, ".characters", c)?;
+    let mut k = Buffer::new();
+    for left in 0..m.glyphs {
+        put_u32(&mut k, row(&f, left)?);
+    }
+    save(&directory, &name, ".pairs", k)?;
+    lists(&directory, &name, &f)
+}
+
+/// The checksum of the kerning of `left` with every glyph.
+fn row(f: &FontFile, left: u16) -> Result<u32, Error>
+    uses alloc
+{
+    let n = f.glyphs;
+    let mut cells = filled(2 * (n as usize), 0u8)?;
+    fill_row(&f, left, &mut cells);
+    Ok(crc32(&cells))
+}
+
+fn fill_row(f: &FontFile, left: u16, cells: &mut [u8]) {
+    for right in 0..f.glyphs {
+        let k = kern(&f, left, right) as% u16;
+        let at: usize = 2 * (right as usize);
+        if at + 1 < cells.len() {
+            cells[at] = (k / 256) as u8;
+            cells[at + 1] = (k % 256) as u8;
+        }
+    }
+}
+
+/// The same checksums for the table `kern`, which a font with `GPOS` does not use.
+fn lists(directory: &[u8], name: &[u8], f: &FontFile) -> Result<(), Error>
+    uses fs, alloc
+{
+    let p = f.tables.parts[KERN];
+    if p.len == 0 || !lies(p, f.data.len()) {
+        return Ok(());
+    }
+    let start = p.at as usize;
+    let table = copied::<u8>(&f.data[start..start + (p.len as usize)])?;
+    let mut pairs: Vec<Pairs> = vec_new();
+    add_lists(&table, &mut pairs)?;
+    let mut k = Buffer::new();
+    for left in 0..f.glyphs {
+        let mut cells = Buffer::new();
+        for right in 0..f.glyphs {
+            put_u16(&mut cells, kern_of(&table, &pairs, left, right) as% u16);
+        }
+        let bytes = cells.finish()?;
+        put_u32(&mut k, crc32(&bytes));
+    }
+    save(&directory, &name, ".lists", k)
+}
+
+/// Lay out a text and write its glyphs and their kerning.
+fn line(directory: &[u8], name: &[u8], data: Vec<u8>, index: usize, text: &[u8]) -> Result<
+    (),
+    Error,
+>
+    uses fs, alloc
+{
+    let f = open(data, index)?;
+    let l = layout(&f, &text, true)?;
+    let mut b = Buffer::new();
+    put(&mut b, "advance", l.advance);
+    put(&mut b, "missing", l.missing as% i64);
+    for i in 0..l.glyphs.len() {
+        b.uint(l.glyphs[i] as u64);
+        b.byte(32);
+    }
+    b.byte(10);
+    for i in 0..l.kerns.len() {
+        b.sint(l.kerns[i] as i64);
+        b.byte(32);
+    }
+    b.byte(10);
+    save(&directory, &name, ".line", b)
+}

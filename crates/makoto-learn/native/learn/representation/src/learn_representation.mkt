@@ -1,0 +1,466 @@
+use learn_failure::{cloned, hushed, made, plain, put, refuse};
+use learn_interventions::{Learner, Log, Monitor, QUERIES, Tape, ask, limit, sound, support};
+use learn_interventions_wide::minus;
+use learn_representation_places::infer;
+use learn_representation_terms::{Axis, Term, digit};
+
+/// The most rows to vary one scalar in.
+const CONTEXTS: usize = 32;
+
+fn get(v: &[u64], i: usize) -> u64 {
+    if i < v.len() { v[i] } else { 0 }
+}
+
+fn set(v: &mut [u64], i: usize, x: u64)
+    ensures v.len() == old(v).len()
+{
+    if i < v.len() {
+        v[i] = x;
+    }
+}
+
+/// An answer less the prediction for a row.
+fn residual(m: &Model, row: &[u64], y: i128) -> Result<i128, Failure>
+    uses alloc
+{
+    match missing(&m, &row, y) {
+        Some(d) => Ok(d),
+        None => Err(refuse(Error::Limit, "numeric expansion exceeds i128")),
+    }
+}
+
+fn missing(m: &Model, row: &[u64], y: i128) -> Option<i128> {
+    let v = m.value(&row)?;
+    minus(y, v)
+}
+
+/// Ask about a row and subtract the prediction.
+fn surprise<T: Teacher, M: Monitor>(
+    m: &Model,
+    row: &[u64],
+    teacher: &mut T,
+    monitor: &mut M,
+) -> Result<i128, Failure>
+    uses io, alloc
+{
+    let y = ask(&mut teacher, &mut monitor, &row)?;
+    residual(&m, &row, y)
+}
+
+/// The digits of a row that are not 0, and the row with zeros outside the axes.
+fn occupied(axes: &[Axis], row: &[u64], probe: &mut [u64]) -> Result<Vec<(usize, usize)>, Failure>
+    uses alloc
+{
+    let mut factors: Vec<(usize, usize)> = vec_new();
+    for j in 0..axes.len() {
+        let x: u64 = get(&row, axes[j].column);
+        set(&mut probe, axes[j].column, x);
+        for i in 0..axes[j].scales.len() {
+            if part(&axes[j].scales, x, i) != 0 {
+                put(&mut factors, (j, i))?;
+            }
+        }
+    }
+    Ok(factors)
+}
+
+/// Digit `i` of `x`.
+fn part(scales: &[u64], x: u64, i: usize) -> u64 {
+    match digit(&scales, x, i) {
+        Some(d) => d,
+        None => 0,
+    }
+}
+
+fn column(axes: &[Axis], j: usize) -> usize {
+    if j < axes.len() { axes[j].column } else { usize::MAX }
+}
+
+fn scale(axes: &[Axis], j: usize, i: usize) -> u64 {
+    if j < axes.len() { get(&axes[j].scales, i) } else { 0 }
+}
+
+/// `x` without digit `i` of axis `j`.
+fn cleared(axes: &[Axis], j: usize, i: usize, x: u64) -> u64 {
+    if j >= axes.len() {
+        return x;
+    }
+    x -% part(&axes[j].scales, x, i) *% scale(&axes, j, i)
+}
+
+/// Remove the digits without which the prediction is still wrong, in one sweep. The digits that
+/// it needs to be wrong are the result.
+fn sweep<T: Teacher, M: Monitor>(
+    m: &Model,
+    factors: &[(usize, usize)],
+    probe: &mut [u64],
+    teacher: &mut T,
+    monitor: &mut M,
+) -> Result<Vec<(usize, usize)>, Failure>
+    uses io, alloc
+{
+    let mut kept: Vec<(usize, usize)> = vec_new();
+    for k in 0..factors.len() {
+        let (j, i) = factors[k];
+        let c: usize = column(&m.axes, j);
+        let original: u64 = get(&probe, c);
+        set(&mut probe, c, cleared(&m.axes, j, i, original));
+        let r = surprise(&m, &probe, &mut teacher, &mut monitor)?;
+        if r == 0 {
+            set(&mut probe, c, original);
+            put(&mut kept, (j, i))?;
+        }
+    }
+    Ok(kept)
+}
+
+fn alike(a: &[(usize, usize)], b: &[(usize, usize)]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    for k in 0..a.len() {
+        let (i, j) = a[k];
+        let (p, q) = b[k];
+        if i != p || j != q {
+            return false;
+        }
+    }
+    true
+}
+
+fn known(terms: &[Term], factors: &[(usize, usize)]) -> bool {
+    for t in 0..terms.len() {
+        if alike(&terms[t].factors, &factors) {
+            return true;
+        }
+    }
+    false
+}
+
+/// The row with one unit of every factor.
+fn product_of_units(axes: &[Axis], factors: &[(usize, usize)], probe: &mut [u64]) {
+    for j in 0..probe.len() {
+        probe[j] = 0;
+    }
+    for k in 0..factors.len() {
+        let (j, i) = factors[k];
+        let c: usize = column(&axes, j);
+        let x: u64 = get(&probe, c) +% scale(&axes, j, i);
+        set(&mut probe, c, x);
+    }
+}
+
+/// Remove coordinates while the current prediction is still wrong. Recheck after each sweep
+/// because an interaction can mask a lower-order term. At a minimal witness, probe its unit
+/// product for the new coefficient.
+fn interaction<T: Teacher, M: Monitor>(
+    m: &Model,
+    row: &[u64],
+    teacher: &mut T,
+    monitor: &mut M,
+) -> Result<Term, Failure>
+    uses io, alloc
+{
+    let mut probe = made(row.len(), 0u64)?;
+    let mut factors = occupied(&m.axes, &row, &mut probe)?;
+    // Every sweep but the last removes a digit.
+    for sweeps in 0..=factors.len() {
+        let kept = sweep(&m, &factors, &mut probe, &mut teacher, &mut monitor)?;
+        let still: bool = kept.len() == factors.len();
+        factors = kept;
+        if still {
+            break;
+        }
+    }
+    if factors.len() == 0 || known(&m.terms, &factors) {
+        return Err(refuse(Error::Domain, "residual is not multilinear in the learned coordinates"));
+    }
+    product_of_units(&m.axes, &factors, &mut probe);
+    let coefficient = surprise(&m, &probe, &mut teacher, &mut monitor)?;
+    if coefficient == 0 {
+        return Err(refuse(Error::Domain, "unit intervention cannot explain the observed residual"));
+    }
+    Ok(Term { coefficient: coefficient, factors: factors })
+}
+
+/// Learn the places of one field, and the change that one unit of each makes alone.
+fn axis<T: Teacher, M: Monitor>(
+    m: &mut Model,
+    contexts: &[Vec<u64>],
+    column: usize,
+    most: u64,
+    probe: &mut [u64],
+    teacher: &mut T,
+    monitor: &mut M,
+) -> Result<(), Failure>
+    uses io, alloc
+{
+    let scales = infer(column, most, &contexts, &mut teacher, &mut monitor)?;
+    let a: usize = m.axes.len();
+    for i in 0..scales.len() {
+        set(&mut probe, column, get(&scales, i));
+        let y = ask(&mut teacher, &mut monitor, &probe)?;
+        // Both are words, so the difference never wraps.
+        let coefficient: i128 = y -% m.intercept;
+        if coefficient != 0 {
+            let mut factors: Vec<(usize, usize)> = vec_new();
+            put(&mut factors, (a, i))?;
+            put(&mut m.terms, Term { coefficient: coefficient, factors: factors })?;
+        }
+    }
+    set(&mut probe, column, 0);
+    put(&mut m.axes, Axis { column: column, scales: scales })
+}
+
+/// Add terms until the row has its label. The result says whether there were any.
+fn explain<T: Teacher, M: Monitor>(
+    m: &mut Model,
+    row: &[u64],
+    label: u64,
+    teacher: &mut T,
+    monitor: &mut M,
+) -> Result<bool, Failure>
+    uses io, alloc
+{
+    // Every term takes a question, and the monitor or the tape refuses the last of these.
+    for tries in 0..=QUERIES {
+        let r = residual(&m, &row, label as i128)?;
+        if r == 0 {
+            return Ok(tries > 0);
+        }
+        let term = interaction(&m, &row, &mut teacher, &mut monitor)?;
+        put(&mut m.terms, term)?;
+    }
+    Err(plain(Error::Limit))
+}
+
+fn construct<T: Teacher, M: Monitor>(
+    rows: &[Vec<u64>],
+    widths: &[u32],
+    labels: &[u64],
+    output_width: u32,
+    teacher: &mut T,
+    monitor: &mut M,
+) -> Result<Model, Failure>
+    uses io, alloc
+{
+    let mut probe = made(widths.len(), 0u64)?;
+    let intercept = ask(&mut teacher, &mut monitor, &probe)?;
+    let columns = support(&rows, &labels, intercept, &mut teacher, &mut monitor)?;
+    let mut m = Model {
+        axes: vec_new(),
+        terms: vec_new(),
+        intercept: intercept,
+        output_width: output_width,
+        queries: 0,
+    };
+    // Vary one scalar at a time against diverse training backgrounds. This bounds the number of
+    // contexts, never the number of parents.
+    let n: usize = if rows.len() < CONTEXTS { rows.len() } else { CONTEXTS };
+    coordinates(&mut m, &rows[0..n], &columns, &widths, &mut probe, &mut teacher, &mut monitor)?;
+    interactions(&mut m, &rows, &labels, &mut teacher, &mut monitor)?;
+    Ok(m)
+}
+
+fn coordinates<T: Teacher, M: Monitor>(
+    m: &mut Model,
+    contexts: &[Vec<u64>],
+    columns: &[usize],
+    widths: &[u32],
+    probe: &mut [u64],
+    teacher: &mut T,
+    monitor: &mut M,
+) -> Result<(), Failure>
+    uses io, alloc
+{
+    for k in 0..columns.len() {
+        let c: usize = columns[k];
+        if c >= widths.len() {
+            return Err(plain(Error::Shape));
+        }
+        axis(&mut m, &contexts, c, limit(widths[c]), &mut probe, &mut teacher, &mut monitor)?;
+    }
+    Ok(())
+}
+
+/// Counterexamples drive both interaction order and the number of terms.
+fn interactions<T: Teacher, M: Monitor>(
+    m: &mut Model,
+    rows: &[Vec<u64>],
+    labels: &[u64],
+    teacher: &mut T,
+    monitor: &mut M,
+) -> Result<(), Failure>
+    uses io, alloc
+{
+    // Every visit but the last adds a term.
+    for visits in 0..=QUERIES {
+        let mut grew = false;
+        for i in 0..rows.len() {
+            if i >= labels.len() {
+                return Err(plain(Error::Shape));
+            }
+            let more = explain(&mut m, &rows[i], labels[i], &mut teacher, &mut monitor)?;
+            grew = grew || more;
+        }
+        if !grew {
+            return Ok(());
+        }
+    }
+    Err(plain(Error::Limit))
+}
+
+/// Compares every answer with the predictions of a fitted model. An owner holds the model,
+/// because a record cannot keep a reference to it.
+struct Check {
+    model: Option<Model>,
+}
+
+impl Check {
+    fn compare(&self, row: &[u64], y: u64) -> Result<i128, Failure>
+        uses alloc
+    {
+        match self.model {
+            Some(m) => match m.predict(&row) {
+                Some(z) => {
+                    if z != y {
+                        return Err(
+                            refuse(
+                                Error::Domain,
+                                "numeric model disagrees with a training intervention",
+                            ),
+                        );
+                    }
+                }
+                None => {
+                    return Err(refuse(Error::Domain, "invalid numeric prediction on intervention"));
+                }
+            },
+            None => {}
+        }
+        Ok(y as i128)
+    }
+}
+
+impl Monitor for Check {
+    fn before(&mut self) -> Result<(), Failure>
+        uses io, alloc
+    {
+        Ok(())
+    }
+
+    fn after(&mut self, row: &[u64], y: u64) -> Result<i128, Failure>
+        uses io, alloc
+    {
+        let x = self.compare(&row, y);
+        match x {
+            Ok(v) => Ok(v),
+            Err(f) => Err(hushed(f)),
+        }
+    }
+}
+
+example Check::before(Check { model: None } => Check { model: None }) == Ok(());
+example Check::before(Check { model: None } => Check { model: None }) != Err(
+    Failure { kind: Error::Memory, text: [65] },
+);
+example Check::after(Check { model: None } => Check { model: None }, [1], 5) == Ok(5);
+example Check::after(Check { model: None } => Check { model: None }, [1], 5) != Err(
+    Failure { kind: Error::Memory, text: [65] },
+);
+
+fn equal_words(a: &[u64], b: &[u64]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    for i in 0..a.len() {
+        if a[i] != b[i] {
+            return false;
+        }
+    }
+    true
+}
+
+fn equal(a: &Model, b: &Model) -> bool {
+    if a.intercept != b.intercept || a.output_width != b.output_width || a.queries != b.queries {
+        return false;
+    }
+    if a.axes.len() != b.axes.len() || a.terms.len() != b.terms.len() {
+        return false;
+    }
+    for j in 0..a.axes.len() {
+        if a.axes[j].column != b.axes[j].column
+            || !equal_words(&a.axes[j].scales, &b.axes[j].scales) {
+            return false;
+        }
+    }
+    for t in 0..a.terms.len() {
+        if a.terms[t].coefficient != b.terms[t].coefficient
+            || !alike(&a.terms[t].factors, &b.terms[t].factors) {
+            return false;
+        }
+    }
+    true
+}
+
+/// Replay the deterministic interventions using only the new model. Comparing every response in
+/// order avoids retaining a second huge observation matrix or making any further teacher calls.
+fn replay(
+    model: Model,
+    rows: &[Vec<u64>],
+    widths: &[u32],
+    labels: &[u64],
+    output_width: u32,
+    answers: &[u64],
+) -> Result<Model, Failure>
+    uses io, alloc
+{
+    let mut tape = Tape { answers: cloned(&answers)?, at: 0, learner: Learner::Representation };
+    let mut check = Check { model: Some(model) };
+    let again = construct(&rows, &widths, &labels, output_width, &mut tape, &mut check)?;
+    let kept = mem_replace(&mut check.model, None);
+    match kept {
+        Some(m) => {
+            if tape.at < answers.len() || !equal(&again, &m) {
+                return Err(
+                    refuse(Error::Domain, "numeric intervention trace changed during replay"),
+                );
+            }
+            Ok(m)
+        }
+        None => Err(plain(Error::Shape)),
+    }
+}
+
+pub fn learn<T: Teacher>(
+    rows: &[Vec<u64>],
+    widths: &[u32],
+    labels: &[u64],
+    output_width: u32,
+    teacher: &mut T,
+) -> Result<Model, Failure> {
+    if rows.len() < 2 || !sound(&rows, &widths, &labels, output_width) {
+        return Err(refuse(Error::Domain, "invalid unsigned representation observations"));
+    }
+    fitted(&rows, &widths, &labels, output_width, &mut teacher)
+}
+
+fn fitted<T: Teacher>(
+    rows: &[Vec<u64>],
+    widths: &[u32],
+    labels: &[u64],
+    output_width: u32,
+    teacher: &mut T,
+) -> Result<Model, Failure>
+    uses io, alloc
+{
+    let mut log = Log {
+        answers: vec_new(),
+        most: limit(output_width),
+        learner: Learner::Representation,
+    };
+    let model = construct(&rows, &widths, &labels, output_width, &mut teacher, &mut log)?;
+    let mut m = replay(model, &rows, &widths, &labels, output_width, &log.answers)?;
+    m.queries = log.answers.len();
+    Ok(m)
+}

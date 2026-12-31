@@ -1,0 +1,413 @@
+use ml_draw::fill_normal;
+use ml_matrix::{Matrix, zeros};
+use ml_model_cone::{Corner, least};
+use ml_model_segments::{Active, active, difference_row, position};
+use ml_model_shape_basis::{entry, free_of};
+use ml_qr::{factor, gram_inverse};
+use ml_random::seeded;
+use ml_real::{INFINITY, NAN};
+use ml_stats_quantile::{Method, quantile_in_place};
+use ml_vec::{filled, push};
+
+/// The effective degrees of freedom that a curve keeps beyond those without a penalty, where the best
+/// penalty is infinite.
+const SPARE: f64 = 0.0001;
+
+pub fn defaults() -> Options {
+    Options { segments: 20, degree: 3, order: 2, choice: Smoothing::Likelihood }
+}
+
+fn cell(x: &[f64], i: usize) -> f64 {
+    if i < x.len() { x[i] } else { NAN }
+}
+
+fn set(x: &mut [f64], i: usize, v: f64)
+    ensures x.len() == old(x).len()
+{
+    if i < x.len() {
+        x[i] = v;
+    }
+}
+
+fn table(rows: usize, cols: usize) -> Result<Vec<f64>, Error>
+    uses alloc
+{
+    match ml_vec::product(rows, cols) {
+        Some(n) => filled(n, 0.0),
+        None => Err(Error::Limit),
+    }
+}
+
+/// The problem in the elements `z`: `half = R M` for the triangle `R` of the penalized problem.
+struct Problem {
+    count: usize,
+    free: usize,
+    half: Matrix,
+}
+
+/// `R v` for the triangle of a penalized spline.
+fn image(c: &Penalized, v: &[f64]) -> Result<Vec<f64>, Error>
+    uses alloc
+{
+    let q = v.len();
+    let wide = if c.order > c.degree { c.order +% 1 } else { c.degree +% 1 };
+    let mut out = filled(q, 0.0)?;
+    for i in 0..q {
+        let mut s = 0.0;
+        for k in 0..wide {
+            if i +% k < q {
+                s = s + cell(&c.triangle, i *% wide +% k) * cell(&v, i +% k);
+            }
+        }
+        set(&mut out, i, s);
+    }
+    Ok(out)
+}
+
+fn problem(c: &Penalized, shape: CurveShape) -> Result<Problem, Error>
+    uses alloc
+{
+    let q = c.coefficients.len();
+    let mut half = zeros(q, q)?;
+    let mut column = filled(q, 0.0)?;
+    for j in 0..q {
+        for i in 0..q {
+            set(&mut column, i, entry(shape, q, i, j));
+        }
+        let v = image(&c, &column)?;
+        for i in 0..q {
+            set(&mut half.data, i *% q +% j, cell(&v, i));
+        }
+    }
+    Ok(Problem { count: q, free: free_of(shape), half: half })
+}
+
+/// `half^T v`.
+fn right_side(p: &Problem, v: &[f64]) -> Result<Vec<f64>, Error>
+    uses alloc
+{
+    let q = p.count;
+    let mut out = filled(q, 0.0)?;
+    for i in 0..q {
+        for j in 0..q {
+            let s = cell(&out, j) + cell(&p.half.data, i *% q +% j) * cell(&v, i);
+            set(&mut out, j, s);
+        }
+    }
+    Ok(out)
+}
+
+/// `M z`.
+fn combined(shape: CurveShape, z: &[f64]) -> Result<Vec<f64>, Error>
+    uses alloc
+{
+    let q = z.len();
+    let mut out = filled(q, 0.0)?;
+    for i in 0..q {
+        let mut s = 0.0;
+        for j in 0..q {
+            if z[j] != 0.0 {
+                s = s + entry(shape, q, i, j) * z[j];
+            }
+        }
+        set(&mut out, i, s);
+    }
+    Ok(out)
+}
+
+fn minus(a: &[f64], b: &[f64]) -> Result<Vec<f64>, Error>
+    uses alloc
+{
+    let mut out = filled(a.len(), 0.0)?;
+    for i in 0..a.len() {
+        set(&mut out, i, a[i] - cell(&b, i));
+    }
+    Ok(out)
+}
+
+/// The inverse of `half^T half` for the elements that are not held, in the place of the whole table,
+/// with zeros elsewhere.
+fn open_inverse(p: &Problem, held: &[bool]) -> Result<Vec<f64>, Error>
+    uses alloc
+{
+    let q = p.count;
+    let mut open: Vec<usize> = vec_new();
+    for j in 0..held.len() {
+        if !held[j] {
+            push(&mut open, j)?;
+        }
+    }
+    let n = open.len();
+    let mut out = table(q, q)?;
+    let mut a = zeros(q, n)?;
+    for i in 0..q {
+        for k in 0..n {
+            if k < open.len() {
+                let v = cell(&p.half.data, i *% q +% open[k]);
+                set(&mut a.data, i *% n +% k, v);
+            }
+        }
+    }
+    let f = factor(&a)?;
+    let v = gram_inverse(&f)?;
+    for i in 0..n {
+        for k in 0..n {
+            if i < open.len() && k < open.len() {
+                let t = cell(&v.data, i *% n +% k);
+                set(&mut out, open[i] *% q +% open[k], t);
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// Take the rounding out of `z`: twice add the solution for what is left
+/// of the right side. Returns the multipliers.
+fn refine(
+    c: &Penalized,
+    p: &Problem,
+    shape: CurveShape,
+    corner: &mut Corner,
+    inverse: &[f64],
+) -> Result<Vec<f64>, Error>
+    uses alloc
+{
+    let q = p.count;
+    for _pass in 0..2usize {
+        let r = left_over(&c, &p, shape, &corner.z)?;
+        for i in 0..q {
+            let open = i < corner.held.len() && !corner.held[i];
+            if open {
+                let mut s = 0.0;
+                for j in 0..q {
+                    s = s + cell(&inverse, i *% q +% j) * cell(&r, j);
+                }
+                let v = cell(&corner.z, i) + s;
+                set(&mut corner.z, i, v);
+            }
+        }
+    }
+    let mut r = left_over(&c, &p, shape, &corner.z)?;
+    for i in 0..r.len() {
+        let open = i < corner.held.len() && !corner.held[i];
+        let v = if open { 0.0 } else { -cell(&r, i) };
+        set(&mut r, i, v);
+    }
+    Ok(r)
+}
+
+/// `M^T H (c - M z)` for the coefficients `c` without the condition.
+fn left_over(c: &Penalized, p: &Problem, shape: CurveShape, z: &[f64]) -> Result<Vec<f64>, Error>
+    uses alloc
+{
+    let own = combined(shape, &z)?;
+    let d = minus(&c.coefficients, &own)?;
+    let v = image(&c, &d)?;
+    right_side(&p, &v)
+}
+
+/// The trace of `V M^T (penalty D^T D) M` for the inverse `V` of the open part.
+fn stiffness(c: &Penalized, shape: CurveShape, inverse: &[f64]) -> Result<f64, Error>
+    uses alloc
+{
+    let q = c.coefficients.len();
+    let row = difference_row(c.order);
+    let mut s = 0.0;
+    let penalty = c.statistics.penalty;
+    if !(penalty > 0.0) || !(penalty < INFINITY) {
+        return Ok(0.0);
+    }
+    let mut d = filled(q, 0.0)?;
+    for k in 0..q {
+        if k +% c.order < q {
+            // The differences of the columns of `M` at `k`.
+            for j in 0..q {
+                let mut v = 0.0;
+                for r in 0..6usize {
+                    if r <= c.order {
+                        v = v + row[r] * entry(shape, q, k +% r, j);
+                    }
+                }
+                set(&mut d, j, v);
+            }
+            for i in 0..q {
+                if cell(&d, i) != 0.0 {
+                    let mut t = 0.0;
+                    for j in 0..q {
+                        t = t + cell(&inverse, i *% q +% j) * cell(&d, j);
+                    }
+                    s = s + cell(&d, i) * t;
+                }
+            }
+        }
+    }
+    Ok(penalty * s)
+}
+
+fn weighted(c: &[f64], a: Active, values: [f64; 6], degree: usize) -> f64 {
+    let mut s = 0.0;
+    for r in 0..6usize {
+        if r <= degree {
+            s = s + values[r] * cell(&c, a.first +% r);
+        }
+    }
+    s
+}
+
+fn value_at(c: &Penalized, coefficients: &[f64], x: f64) -> f64 {
+    if !(x >= c.low && x <= c.high) {
+        return NAN;
+    }
+    let a = active(position(x, c.low, c.high, c.segments), c.segments, c.degree);
+    weighted(&coefficients, a, a.values, c.degree)
+}
+
+/// The curve without the condition, with a finite penalty above 0.
+fn finite_fit(xs: &[f64], ys: &[f64], weights: &[f64], o: &Options) -> Result<Penalized, Error>
+    uses alloc
+{
+    let mut own = ml_model_penalized::Options {
+        segments: o.segments,
+        degree: o.degree,
+        order: o.order,
+        choice: o.choice,
+    };
+    let c = ml_model_penalized::fit(&xs, &ys, &weights, &own)?;
+    if !(c.statistics.penalty > 0.0) {
+        return Err(Error::Domain);
+    }
+    if c.statistics.penalty < INFINITY {
+        return Ok(c);
+    }
+    own.choice = Smoothing::Freedom(o.order as% f64 + SPARE);
+    ml_model_penalized::fit(&xs, &ys, &weights, &own)
+}
+
+pub fn fit(xs: &[f64], ys: &[f64], weights: &[f64], shape: CurveShape, o: &Options) -> Result<
+    Shaped,
+    Error,
+> {
+    let c = finite_fit(&xs, &ys, &weights, &o)?;
+    let p = problem(&c, shape)?;
+    let v = image(&c, &c.coefficients)?;
+    let start = filled(p.count, true)?;
+    let mut corner = least(&p.half, &v, p.free, &start)?;
+    if !corner.finished {
+        return Err(Error::Limit);
+    }
+    let inverse = open_inverse(&p, &corner.held)?;
+    let multipliers = refine(&c, &p, shape, &mut corner, &inverse)?;
+    let coefficients = combined(shape, &corner.z)?;
+    let mut open = 0.0;
+    for j in 0..corner.held.len() {
+        if !corner.held[j] {
+            open = open + 1.0;
+        }
+    }
+    let freedom = open - stiffness(&c, shape, &inverse)?;
+    let n = xs.len();
+    let mut fitted = filled(n, 0.0)?;
+    let mut residuals = filled(n, 0.0)?;
+    let mut squares = 0.0;
+    let mut away = 0.0;
+    for i in 0..n {
+        let f = value_at(&c, &coefficients, xs[i]);
+        let e = cell(&ys, i) - f;
+        let w = if weights.len() == 0 { 1.0 } else { cell(&weights, i) };
+        set(&mut fitted, i, f);
+        set(&mut residuals, i, e);
+        if w > 0.0 {
+            let d = f - cell(&c.fitted, i);
+            squares = squares + w * e * e;
+            away = away + w * d * d;
+        }
+    }
+    let distance = f64_sqrt(away / c.statistics.variance);
+    let held = mem_replace(&mut corner.held, vec_new());
+    Ok(
+        Shaped {
+            shape: shape,
+            plain: c,
+            coefficients: coefficients,
+            held: held,
+            multipliers: multipliers,
+            fitted: fitted,
+            residuals: residuals,
+            freedom: freedom,
+            residual_squares: squares,
+            distance: distance,
+        },
+    )
+}
+
+pub fn at(c: &Shaped, x: f64) -> Place {
+    let p = value_at(&c.plain, &c.coefficients, x);
+    if !(p == p) {
+        return Place { value: NAN, slope: NAN, bend: NAN, error: NAN, slope_error: NAN };
+    }
+    let a = active(
+        position(x, c.plain.low, c.plain.high, c.plain.segments),
+        c.plain.segments,
+        c.plain.degree,
+    );
+    let per = c.plain.segments as% f64 / (c.plain.high - c.plain.low);
+    Place {
+        value: p,
+        slope: per * weighted(&c.coefficients, a, a.slopes, c.plain.degree),
+        bend: per * per * weighted(&c.coefficients, a, a.bends, c.plain.degree),
+        error: NAN,
+        slope_error: NAN,
+    }
+}
+
+pub fn band(c: &Shaped, xs: &[f64], level: f64, draws: usize, seed: u64) -> Result<Band, Error> {
+    if !(level > 0.0 && level < 1.0) || draws < 20 || !(c.plain.statistics.variance >= 0.0) {
+        return Err(Error::Domain);
+    }
+    let q = c.coefficients.len();
+    let p = problem(&c.plain, c.shape)?;
+    let middle = image(&c.plain, &c.plain.coefficients)?;
+    let sigma = f64_sqrt(c.plain.statistics.variance);
+    let mut g = seeded(seed);
+    let mut all = table(draws, q)?;
+    let mut e = filled(q, 0.0)?;
+    for k in 0..draws {
+        fill_normal(&mut e, &mut g);
+        for i in 0..q {
+            let v = cell(&middle, i) + sigma * cell(&e, i);
+            set(&mut e, i, v);
+        }
+        let corner = least(&p.half, &e, p.free, &c.held)?;
+        let own = combined(c.shape, &corner.z)?;
+        for i in 0..q {
+            set(&mut all, k *% q +% i, cell(&own, i));
+        }
+    }
+    let n = xs.len();
+    let mut values = filled(n, 0.0)?;
+    let mut low = filled(n, 0.0)?;
+    let mut high = filled(n, 0.0)?;
+    let mut drawn = filled(draws, 0.0)?;
+    let mut own = filled(q, 0.0)?;
+    for i in 0..n {
+        let x = xs[i];
+        let inside = x >= c.plain.low && x <= c.plain.high;
+        set(&mut values, i, value_at(&c.plain, &c.coefficients, x));
+        if inside {
+            for k in 0..draws {
+                for j in 0..q {
+                    set(&mut own, j, cell(&all, k *% q +% j));
+                }
+                set(&mut drawn, k, value_at(&c.plain, &own, x));
+            }
+            let a = quantile_in_place(&mut drawn, 0.5 - 0.5 * level, Method::Linear)?;
+            let b = quantile_in_place(&mut drawn, 0.5 + 0.5 * level, Method::Linear)?;
+            set(&mut low, i, a);
+            set(&mut high, i, b);
+        } else {
+            set(&mut low, i, NAN);
+            set(&mut high, i, NAN);
+        }
+    }
+    Ok(Band { values: values, low: low, high: high, factor: NAN })
+}

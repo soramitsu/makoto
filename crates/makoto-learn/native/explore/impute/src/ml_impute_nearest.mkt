@@ -1,0 +1,400 @@
+use ml_impute::{Source, begin, centres, finished, put};
+use ml_impute_data::check;
+use ml_matrix::{is_valid, zeros};
+use ml_matrix_cells::{read_column, write_row};
+use ml_neighbors_heap::{offer, unwind};
+use ml_random::{sample, seeded};
+use ml_real::{INFINITY, NAN};
+use ml_stats::Estimate;
+use ml_stats_moments::{moments_present, standard_deviation_of};
+use ml_sort::sort;
+use ml_sum::sum;
+use ml_vec::{copied, filled, identity, push, row_fits};
+
+/// The columns of numbers have standard deviations from `2^-1000` to `2^1000`.
+const LEAST_SCALE: f64 = 9.332636185032189e-302;
+const MOST_SCALE: f64 = 1.0715086071862673e301;
+
+pub fn nearest_options() -> NearestOptions {
+    NearestOptions { k: 5, least: 1, pool: 0, seed: 1 }
+}
+
+// The filler
+
+fn scale_of(x: &[f64]) -> Result<f64, Error>
+    uses alloc
+{
+    let m = moments_present(&x)?;
+    let s = match standard_deviation_of(m, Estimate::Sample) {
+        Ok(v) => v,
+        // Fewer than two numbers.
+        Err(_) => 0.0,
+    };
+    if s > 0.0 && (s < LEAST_SCALE || s > MOST_SCALE) {
+        return Err(Error::Domain);
+    }
+    Ok(if s > 0.0 { s } else { 0.0 })
+}
+
+/// 0 for a column without a centre, which has no values.
+fn scales_of(d: &Data, centres: &[f64]) -> Result<Vec<f64>, Error>
+    uses alloc
+{
+    check(&d)?;
+    let mut out: Vec<f64> = vec_new();
+    let mut column = filled(d.x.rows, 0.0)?;
+    for j in 0..d.x.cols
+        invariant column.len() == d.x.rows
+    {
+        read_column(&d.x.data, d.x.rows, d.x.cols, j, &mut column);
+        let counted = d.levels[j] == 0 && j < centres.len() && centres[j] == centres[j];
+        let s = if counted { scale_of(&column)? } else { 0.0 };
+        push(&mut out, s)?;
+    }
+    Ok(out)
+}
+
+/// The rows that can be donors, in increasing order.
+fn chosen(n: usize, o: NearestOptions) -> Result<Vec<usize>, Error>
+    uses alloc
+{
+    if o.pool == 0 || o.pool >= n {
+        return identity(n);
+    }
+    let mut g = seeded(o.seed);
+    let mut v = sample(n, o.pool, &mut g)?;
+    sort(&mut v)?;
+    Ok(v)
+}
+
+/// `out[i]` is the row `rows[i]` of `x`.
+fn gather(x: &[f64], n: usize, p: usize, rows: &[usize], out: &mut [f64])
+    requires x.len() == n * p && out.len() == rows.len() * p
+    ensures out.len() == old(out).len()
+{
+    let m = rows.len();
+    for i in 0..m {
+        let r = rows[i];
+        if r < n {
+            proof {
+                row_fits(r as int, n as int, p as int);
+            }
+            write_row(&mut out, m, p, i, &x[r * p..r * p + p]);
+        }
+    }
+}
+
+pub fn fit(d: &Data, o: NearestOptions) -> Result<Nearest, Error> {
+    check(&d)?;
+    if o.k == 0 || o.least == 0 {
+        return Err(Error::Domain);
+    }
+    let middle = centres(&d)?;
+    let scales = scales_of(&d, &middle)?;
+    let rows = chosen(d.x.rows, o)?;
+    let mut x = zeros(rows.len(), d.x.cols)?;
+    gather(&d.x.data, d.x.rows, d.x.cols, &rows, &mut x.data);
+    let levels = copied(&d.levels)?;
+    Ok(Nearest { options: o, levels: levels, scales: scales, centres: middle, rows: rows, x: x })
+}
+
+// Distances
+
+/// The columns that a row has: those of numbers with the reciprocals of their scales, and those of
+/// classes.
+struct Query {
+    numbers: Vec<usize>,
+    values: Vec<f64>,
+    weights: Vec<f64>,
+    classes: Vec<usize>,
+    codes: Vec<f64>,
+    holes: Vec<usize>,
+}
+
+fn query(row: &[f64], m: &Nearest) -> Result<Query, Error>
+    uses alloc
+{
+    let mut q = Query {
+        numbers: vec_new(),
+        values: vec_new(),
+        weights: vec_new(),
+        classes: vec_new(),
+        codes: vec_new(),
+        holes: vec_new(),
+    };
+    for j in 0..row.len() {
+        if j < m.levels.len() && j < m.scales.len() {
+            let v = row[j];
+            if v != v {
+                push(&mut q.holes, j)?;
+            } else {
+                if m.levels[j] > 0 {
+                    push(&mut q.classes, j)?;
+                    push(&mut q.codes, v)?;
+                } else {
+                    let s = m.scales[j];
+                    push(&mut q.numbers, j)?;
+                    push(&mut q.values, v)?;
+                    push(&mut q.weights, if s > 0.0 { 1.0 / s } else { 0.0 })?;
+                }
+            }
+        }
+    }
+    Ok(q)
+}
+
+/// A sum of squares and the number of shared columns.
+#[derive(Copy)]
+struct Part {
+    sum: f64,
+    shared: f64,
+}
+
+fn of_numbers(row: &[f64], at: &[usize], values: &[f64], weights: &[f64]) -> Part
+    requires values.len() == at.len() && weights.len() == at.len()
+{
+    let mut s = 0.0;
+    let mut n = 0.0;
+    for l in 0..at.len() {
+        let j = at[l];
+        if j < row.len() {
+            let d = (row[j] - values[l]) * weights[l];
+            let there = d == d;
+            s = s + (if there { d * d } else { 0.0 });
+            n = n + (if there { 1.0 } else { 0.0 });
+        }
+    }
+    Part { sum: s, shared: n }
+}
+
+fn of_classes(row: &[f64], at: &[usize], codes: &[f64]) -> Part
+    requires codes.len() == at.len()
+{
+    let mut s = 0.0;
+    let mut n = 0.0;
+    for l in 0..at.len() {
+        let j = at[l];
+        if j < row.len() {
+            let v = row[j];
+            if v == v {
+                n = n + 1.0;
+                s = s + (if v == codes[l] { 0.0 } else { 1.0 });
+            }
+        }
+    }
+    Part { sum: s, shared: n }
+}
+
+/// The squares of the distances of a row from all donors, infinite where fewer than `least` columns are
+/// shared.
+fn measure(x: &[f64], n: usize, p: usize, q: &Query, least: f64, out: &mut [f64])
+    requires x.len() == n * p && out.len() == n
+    ensures out.len() == old(out).len()
+{
+    let a = q.numbers.len();
+    let b = q.classes.len();
+    if q.values.len() != a || q.weights.len() != a || q.codes.len() != b {
+        return;
+    }
+    let all = p as% f64;
+    for i in 0..n {
+        proof {
+            row_fits(i as int, n as int, p as int);
+        }
+        let u = of_numbers(&x[i * p..i * p + p], &q.numbers, &q.values, &q.weights);
+        let v = of_classes(&x[i * p..i * p + p], &q.classes, &q.codes);
+        let shared = u.shared + v.shared;
+        out[i] = if shared >= least { all / shared * (u.sum + v.sum) } else { INFINITY };
+    }
+}
+
+// The donors of a hole
+
+/// Offer every row that has column `j` and a distance.
+fn search(
+    x: &[f64],
+    n: usize,
+    p: usize,
+    j: usize,
+    distances: &[f64],
+    ds: &mut [f64],
+    rs: &mut [usize],
+)
+    requires x.len() == n * p
+        && j < p
+        && distances.len() == n
+        && ds.len() == rs.len()
+        && ds.len() > 0
+    ensures ds.len() == old(ds).len()
+    ensures rs.len() == old(rs).len()
+{
+    for i in 0..n {
+        proof {
+            ml_matrix_cells::cell_fits(i as int, j as int, n as int, p as int);
+        }
+        let v = x[i * p + j];
+        let d = distances[i];
+        if v == v && d < INFINITY {
+            offer(&mut ds, &mut rs, d, i);
+        }
+    }
+}
+
+/// The values of the donors, the nearest first, and their numbers in the data.
+struct Donors {
+    values: Vec<f64>,
+    rows: Vec<usize>,
+}
+
+fn donors(x: &[f64], n: usize, p: usize, j: usize, rs: &[usize], rows: &[usize]) -> Result<
+    Donors,
+    Error,
+>
+    uses alloc
+    requires x.len() == n * p && j < p
+{
+    let mut o = Donors { values: vec_new(), rows: vec_new() };
+    for l in 0..rs.len() {
+        let i = rs[l];
+        if i < n && i < rows.len() {
+            proof {
+                ml_matrix_cells::cell_fits(i as int, j as int, n as int, p as int);
+            }
+            push(&mut o.values, x[i * p + j])?;
+            push(&mut o.rows, rows[i])?;
+        }
+    }
+    Ok(o)
+}
+
+/// The most frequent of some classes, and of equally frequent ones that which comes first.
+fn vote(x: &[f64]) -> f64 {
+    let mut best = NAN;
+    let mut most: usize = 0;
+    for i in 0..x.len() {
+        let mut n: usize = 0;
+        for l in 0..x.len() {
+            if x[l] == x[i] {
+                n = n +% 1;
+            }
+        }
+        if n > most {
+            most = n;
+            best = x[i];
+        }
+    }
+    best
+}
+
+/// The mean, whose sum is halved until it cannot overflow.
+fn average(x: &[f64]) -> f64 {
+    if x.len() == 0 {
+        return NAN;
+    }
+    let n = x.len() as% f64;
+    let s = sum(&x);
+    if s < INFINITY && s > -INFINITY {
+        return s / n;
+    }
+    let mut m = 0.0;
+    for i in 0..x.len() {
+        m = m + x[i] / n;
+    }
+    m
+}
+
+struct Work {
+    distances: Vec<f64>,
+    ds: Vec<f64>,
+    rs: Vec<usize>,
+}
+
+fn fill_hole(m: &Nearest, i: usize, j: usize, w: &mut Work, f: &mut Filled) -> Result<(), Error>
+    uses alloc
+    ensures f.values.rows == old(f).values.rows && f.values.cols == old(f).values.cols
+    ensures f.values.data.len() == old(f).values.data.len()
+    ensures w.distances.len() == old(w).distances.len()
+    ensures w.ds.len() == old(w).ds.len() && w.rs.len() == old(w).rs.len()
+{
+    let n = m.x.rows;
+    if !is_valid(&m.x) || w.distances.len() != n || w.ds.len() != w.rs.len() || w.ds.len() == 0 {
+        return Err(Error::Shape);
+    }
+    if j >= m.x.cols || j >= m.centres.len() || j >= m.levels.len() {
+        return Err(Error::Shape);
+    }
+    ml_vec::fill(&mut w.ds, INFINITY);
+    ml_vec::fill(&mut w.rs, usize::MAX);
+    search(&m.x.data, n, m.x.cols, j, &w.distances, &mut w.ds, &mut w.rs);
+    unwind(&mut w.ds, &mut w.rs);
+    let o = donors(&m.x.data, n, m.x.cols, j, &w.rs, &m.rows)?;
+    if o.values.len() == 0 {
+        let none: [usize; 0] = [];
+        return put(&mut f, i, j, m.centres[j], Source::Column, &none);
+    }
+    let v = if m.levels[j] > 0 { vote(&o.values) } else { average(&o.values) };
+    put(&mut f, i, j, v, Source::Neighbours, &o.rows)
+}
+
+fn fill_row(m: &Nearest, i: usize, row: &[f64], w: &mut Work, f: &mut Filled) -> Result<(), Error>
+    uses alloc
+    ensures f.values.rows == old(f).values.rows && f.values.cols == old(f).values.cols
+    ensures f.values.data.len() == old(f).values.data.len()
+{
+    let q = query(&row, &m)?;
+    if q.holes.len() == 0 {
+        return Ok(());
+    }
+    if !is_valid(&m.x) || w.distances.len() != m.x.rows {
+        return Err(Error::Shape);
+    }
+    measure(&m.x.data, m.x.rows, m.x.cols, &q, m.options.least as% f64, &mut w.distances);
+    for l in 0..q.holes.len()
+        invariant f.values.rows == old(f).values.rows && f.values.cols == old(f).values.cols
+        invariant f.values.data.len() == old(f).values.data.len()
+    {
+        if l < q.holes.len() {
+            fill_hole(&m, i, q.holes[l], &mut w, &mut f)?;
+        }
+    }
+    Ok(())
+}
+
+fn same_levels(a: &[usize], b: &[usize]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    for i in 0..a.len() {
+        if a[i] != b[i] {
+            return false;
+        }
+    }
+    true
+}
+
+pub fn fill(m: &Nearest, d: &Data) -> Result<Filled, Error> {
+    let f = fill_rows(&m, &d)?;
+    finished(f, d.x.rows, d.x.cols)
+}
+
+fn fill_rows(m: &Nearest, d: &Data) -> Result<Filled, Error>
+    uses alloc
+{
+    check(&d)?;
+    if !same_levels(&m.levels, &d.levels) || m.x.cols != d.x.cols || m.options.k == 0 {
+        return Err(Error::Shape);
+    }
+    let mut f = begin(&d.x)?;
+    let mut w = Work {
+        distances: filled(m.x.rows, 0.0)?,
+        ds: filled(m.options.k, 0.0)?,
+        rs: filled(m.options.k, 0usize)?,
+    };
+    for i in 0..d.x.rows {
+        proof {
+            row_fits(i as int, d.x.rows as int, d.x.cols as int);
+        }
+        fill_row(&m, i, &d.x.data[i * d.x.cols..i * d.x.cols + d.x.cols], &mut w, &mut f)?;
+    }
+    Ok(f)
+}

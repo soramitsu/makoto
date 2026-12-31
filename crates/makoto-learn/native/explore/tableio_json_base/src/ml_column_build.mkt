@@ -1,0 +1,458 @@
+use ml_category::encode_within;
+use ml_delimited_layout::distinct_names;
+use ml_float_bits::from_int;
+use ml_table::{
+    boolean_column,
+    category,
+    empty,
+    integer_column,
+    proper,
+    real_column,
+    sealed,
+    text_column,
+};
+use ml_texts::{append, checked, none, same, span};
+use ml_unicode::first_invalid;
+use ml_vec::{copied, filled, push};
+
+fn no_notes() -> Notes {
+    Notes {
+        numbers: 0,
+        large: 0,
+        reals: 0,
+        codes: 0,
+        booleans: 0,
+        words: 0,
+        missing: 0,
+        quoted: 0,
+        invalid: 0,
+        first_number: 0,
+        first_word: 0,
+        renamed: false,
+    }
+}
+
+pub fn growing(infer: bool) -> Growing {
+    Growing {
+        rows: 0,
+        agreed: if infer { Agreed::Nothing } else { Agreed::Text },
+        integers: vec_new(),
+        reals: vec_new(),
+        valid: vec_new(),
+        texts: none(),
+        again: false,
+        notes: no_notes(),
+    }
+}
+
+/// The first of two rows, where 0 is none.
+fn earlier(first: usize, row: usize) -> usize {
+    if first == 0 { row } else { first }
+}
+
+/// Count a cell.
+fn note(n: &mut Notes, seen: Look, row: usize) {
+    match seen {
+        Look::Missing => {
+            n.missing = n.missing +% 1;
+        }
+        Look::Boolean(_) => {
+            n.booleans = n.booleans +% 1;
+        }
+        Look::Code => {
+            n.codes = n.codes +% 1;
+            n.first_word = earlier(n.first_word, row);
+        }
+        Look::Word => {
+            n.words = n.words +% 1;
+            n.first_word = earlier(n.first_word, row);
+        }
+        Look::Integer(_) => {
+            n.numbers = n.numbers +% 1;
+            n.first_number = earlier(n.first_number, row);
+        }
+        Look::Large(_) => {
+            n.numbers = n.numbers +% 1;
+            n.large = n.large +% 1;
+            n.first_number = earlier(n.first_number, row);
+        }
+        _ => {
+            n.numbers = n.numbers +% 1;
+            n.reals = n.reals +% 1;
+            n.first_number = earlier(n.first_number, row);
+        }
+    }
+}
+
+fn store_whole(c: &mut Growing, v: i64, present: bool) -> Result<(), Error>
+    uses alloc
+{
+    push(&mut c.integers, v)?;
+    push(&mut c.valid, present)?;
+    Ok(())
+}
+
+/// Add a number. A NaN is a missing cell.
+fn store_real(c: &mut Growing, x: f64) -> Result<(), Error>
+    uses alloc
+{
+    push(&mut c.reals, x)?;
+    push(&mut c.valid, x == x)?;
+    Ok(())
+}
+
+/// Add a missing cell to a column that is not text.
+fn store_missing(c: &mut Growing) -> Result<(), Error>
+    uses alloc
+{
+    match c.agreed {
+        Agreed::Real => store_real(&mut c, 0.0 / 0.0),
+        _ => store_whole(&mut c, 0, false),
+    }
+}
+
+/// Add an empty text to a missing cell.
+fn store_nothing(c: &mut Growing) -> Result<(), Error>
+    uses alloc
+{
+    let nothing: [u8; 1] = [0];
+    push(&mut c.valid, false)?;
+    append(&mut c.texts, &nothing[0..0])
+}
+
+fn store_text(c: &mut Growing, s: &[u8]) -> Result<(), Error>
+    uses alloc
+{
+    push(&mut c.valid, true)?;
+    if first_invalid(&s, 0) < s.len() {
+        c.notes.invalid = c.notes.invalid +% 1;
+    }
+    append(&mut c.texts, &s)
+}
+
+/// Turn the integers read so far into reals.
+fn widened(x: &[i64], valid: &[bool]) -> Result<Vec<f64>, Error>
+    uses alloc
+{
+    let mut out = filled(x.len(), 0.0 / 0.0)?;
+    put_reals(&x, &valid, &mut out);
+    Ok(out)
+}
+
+/// The nearest number, also beyond 2^53.
+fn real_of(v: i64) -> f64 {
+    f64_from_bits(from_int(v).bits)
+}
+
+fn put_reals(x: &[i64], valid: &[bool], out: &mut [f64]) {
+    for i in 0..x.len() {
+        if i < valid.len() && i < out.len() && valid[i] {
+            out[i] = real_of(x[i]);
+        }
+    }
+}
+
+/// Make a column one of reals.
+fn widen(c: &mut Growing) -> Result<(), Error>
+    uses alloc
+{
+    let x = widened(&c.integers, &c.valid)?;
+    c.integers = vec_new();
+    c.reals = x;
+    c.agreed = Agreed::Real;
+    Ok(())
+}
+
+fn is_text(c: &Growing) -> bool {
+    match c.agreed {
+        Agreed::Text => true,
+        _ => false,
+    }
+}
+
+/// Make a column text. Cells that were read as something else are left to a second pass.
+fn demote(c: &mut Growing) -> Result<(), Error>
+    uses alloc
+{
+    let rows: usize = c.valid.len();
+    c.integers = vec_new();
+    c.reals = vec_new();
+    c.valid = vec_new();
+    c.agreed = Agreed::Text;
+    if c.notes.missing != rows {
+        c.again = true;
+        return Ok(());
+    }
+    for _i in 0..rows {
+        store_nothing(&mut c)?;
+    }
+    Ok(())
+}
+
+/// Add an integer. The result is false when the column has to be text.
+fn settle_integer(c: &mut Growing, v: i64) -> Result<bool, Error>
+    uses alloc
+{
+    match c.agreed {
+        Agreed::Nothing => {
+            c.agreed = Agreed::Integer;
+            store_whole(&mut c, v, true)?;
+        }
+        Agreed::Integer => {
+            store_whole(&mut c, v, true)?;
+        }
+        Agreed::Real => {
+            store_real(&mut c, real_of(v))?;
+        }
+        _ => {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+/// Add another number.
+fn settle_real(c: &mut Growing, x: f64) -> Result<bool, Error>
+    uses alloc
+{
+    match c.agreed {
+        Agreed::Nothing => {
+            widen(&mut c)?;
+        }
+        Agreed::Integer => {
+            widen(&mut c)?;
+        }
+        Agreed::Real => {}
+        _ => {
+            return Ok(false);
+        }
+    }
+    store_real(&mut c, x)?;
+    Ok(true)
+}
+
+fn settle_boolean(c: &mut Growing, b: bool) -> Result<bool, Error>
+    uses alloc
+{
+    match c.agreed {
+        Agreed::Nothing => {
+            c.agreed = Agreed::Boolean;
+        }
+        Agreed::Boolean => {}
+        _ => {
+            return Ok(false);
+        }
+    }
+    store_whole(&mut c, if b { 1 } else { 0 }, true)?;
+    Ok(true)
+}
+
+/// Add a cell to a column that is not text so far. The result is false when it has to be.
+fn settle(c: &mut Growing, seen: Look) -> Result<bool, Error>
+    uses alloc
+{
+    match seen {
+        Look::Missing => {
+            store_missing(&mut c)?;
+            Ok(true)
+        }
+        Look::Boolean(b) => settle_boolean(&mut c, b),
+        Look::Integer(v) => settle_integer(&mut c, v),
+        Look::Large(bits) => settle_real(&mut c, f64_from_bits(bits)),
+        Look::Real(bits) => settle_real(&mut c, f64_from_bits(bits)),
+        _ => Ok(false),
+    }
+}
+
+fn is_missing(seen: Look) -> bool {
+    match seen {
+        Look::Missing => true,
+        _ => false,
+    }
+}
+
+pub fn put(c: &mut Growing, seen: Look, s: &[u8], row: usize) -> Result<(), Error> {
+    c.rows = c.rows +% 1;
+    if c.again {
+        note(&mut c.notes, seen, row);
+        return Ok(());
+    }
+    if !is_text(&c) {
+        let kept = settle(&mut c, seen)?;
+        if kept {
+            note(&mut c.notes, seen, row);
+            return Ok(());
+        }
+        demote(&mut c)?;
+    }
+    note(&mut c.notes, seen, row);
+    // `demote` can have set it.
+    if c.again {
+        return Ok(());
+    }
+    if is_missing(seen) { store_nothing(&mut c) } else { store_text(&mut c, &s) }
+}
+
+/// How many cells a column of `rows` rows still needs when it has `n`.
+fn lacking(n: usize, rows: usize) -> usize {
+    if rows > n { rows - n } else { 0 }
+}
+
+pub fn pad(c: &mut Growing, rows: usize) -> Result<(), Error> {
+    if rows <= c.rows {
+        return Ok(());
+    }
+    c.notes.missing = c.notes.missing +% (rows - c.rows);
+    c.rows = rows;
+    if c.again {
+        return Ok(());
+    }
+    let text = is_text(&c);
+    for _i in 0..lacking(c.valid.len(), rows) {
+        if text {
+            store_nothing(&mut c)?;
+        } else {
+            store_missing(&mut c)?;
+        }
+    }
+    Ok(())
+}
+
+pub fn settled(c: &mut Growing) -> Result<(), Error> {
+    if c.notes.large == 0 {
+        return Ok(());
+    }
+    if !is_text(&c) && c.notes.reals == 0 {
+        return demote(&mut c);
+    }
+    Ok(())
+}
+
+pub fn put_text(c: &mut Growing, s: &[u8], present: bool) -> Result<(), Error> {
+    if !c.again {
+        return Ok(());
+    }
+    if present { store_text(&mut c, &s) } else { store_nothing(&mut c) }
+}
+
+pub fn pad_text(c: &mut Growing, rows: usize) -> Result<(), Error> {
+    if !c.again {
+        return Ok(());
+    }
+    for _i in 0..lacking(c.valid.len(), rows) {
+        store_nothing(&mut c)?;
+    }
+    Ok(())
+}
+
+fn present(valid: &[bool]) -> usize {
+    let mut n: usize = 0;
+    for i in 0..valid.len() {
+        if valid[i] {
+            n = n +% 1;
+        }
+    }
+    n
+}
+
+/// A text column, or a category when the texts repeat.
+fn texts(name: Vec<u8>, x: Texts, valid: Vec<bool>, limit: usize) -> Result<Column, Error>
+    uses alloc
+{
+    let half: usize = present(&valid) / 2;
+    let most: usize = if half < limit { half } else { limit };
+    if most > 0 {
+        match encode_within(&x, &valid, most)? {
+            Some(k) => {
+                return category(name, k, valid);
+            }
+            None => {}
+        }
+    }
+    if x.spans.len() != valid.len() || !checked(&x) {
+        return Err(Error::Shape);
+    }
+    Ok(text_column(name, x, valid))
+}
+
+fn booleans_of(name: Vec<u8>, x: &[i64], valid: Vec<bool>) -> Result<Column, Error>
+    uses alloc
+{
+    let mut out = filled(valid.len(), false)?;
+    if x.len() != out.len() {
+        return Err(Error::Shape);
+    }
+    let rows: usize = out.len();
+    for i in 0..x.len()
+        invariant out.len() == rows
+    {
+        out[i] = x[i] != 0;
+    }
+    Ok(boolean_column(name, out, valid))
+}
+
+/// The texts of a column in which nothing is present.
+fn nothings(rows: usize) -> Result<Texts, Error>
+    uses alloc
+{
+    Ok(Texts { bytes: vec_new(), spans: filled(rows, Span { start: 0, end: 0 })? })
+}
+
+pub fn finished(c: &mut Growing, name: Vec<u8>, rows: usize, categories: usize) -> Result<
+    Column,
+    Error,
+> {
+    let valid = mem_replace(&mut c.valid, vec_new());
+    let integers = mem_replace(&mut c.integers, vec_new());
+    let reals = mem_replace(&mut c.reals, vec_new());
+    if valid.len() != rows {
+        return Err(Error::Shape);
+    }
+    match c.agreed {
+        Agreed::Real => {
+            if reals.len() != valid.len() {
+                return Err(Error::Shape);
+            }
+            Ok(real_column(name, reals, valid))
+        }
+        Agreed::Integer => {
+            if integers.len() != valid.len() {
+                return Err(Error::Shape);
+            }
+            Ok(integer_column(name, integers, valid))
+        }
+        Agreed::Boolean => booleans_of(name, &integers, valid),
+        Agreed::Nothing => texts(name, nothings(rows)?, valid, 0),
+        Agreed::Text => {
+            let x = mem_replace(&mut c.texts, none());
+            texts(name, x, valid, categories)
+        }
+    }
+}
+
+pub fn assembled(columns: &mut [Growing], names: &Texts, rows: usize, categories: usize) -> Result<
+    Table,
+    Error,
+> {
+    let t = joined(&mut columns, &names, rows, categories)?;
+    sealed(t)
+}
+
+fn joined(columns: &mut [Growing], names: &Texts, rows: usize, categories: usize) -> Result<
+    Table,
+    Error,
+>
+    uses alloc
+{
+    let distinct = distinct_names(&names)?;
+    let mut t = empty();
+    t.rows = rows;
+    for i in 0..columns.len() {
+        let at = span(&distinct, i);
+        columns[i].notes.renamed = !same(&distinct, i, &names, i);
+        let name = copied::<u8>(&distinct.bytes[at.start..at.end])?;
+        let c = finished(&mut columns[i], name, rows, categories)?;
+        push(&mut t.columns, c)?;
+    }
+    Ok(t)
+}

@@ -1,0 +1,183 @@
+use ml_explore_pairs::Sort;
+use ml_real::order_key;
+use ml_sort::argsort;
+use ml_vec::{filled, push};
+
+/// The groups while they grow. `low` has the least correlation between any two groups, or 0 when a pair
+/// between them does not count.
+struct Work {
+    n: usize,
+    group: Vec<usize>,
+    low: Vec<f64>,
+}
+
+fn at(w: &Work, a: usize, b: usize) -> f64 {
+    let k = a *% w.n +% b;
+    if k < w.low.len() { w.low[k] } else { 0.0 }
+}
+
+fn put(w: &mut Work, a: usize, b: usize, x: f64) {
+    let k = a *% w.n +% b;
+    if k < w.low.len() {
+        w.low[k] = x;
+    }
+}
+
+fn group_of(w: &Work, i: usize) -> usize {
+    if i < w.group.len() { w.group[i] } else { i }
+}
+
+/// Whether a pair counts.
+fn counts(f: &[Field], p: &Pair, sums: &[Copy], level: f64) -> bool {
+    p.sort == Sort::Numbers
+        && p.a < f.len()
+        && p.b < f.len()
+        && p.adjusted <= level
+        && f64_abs(p.spearman) >= FIRM
+        && !explains(&sums, f[p.a].column, f[p.b].column)
+}
+
+pub fn blocks(f: &[Field], pairs: &[Pair], sums: &[Copy], level: f64) -> Result<Vec<Block>, Error> {
+    let n = f.len();
+    let mut group: Vec<usize> = vec_new();
+    for i in 0..n {
+        push(&mut group, i)?;
+    }
+    let mut some: Vec<usize> = vec_new();
+    let mut keys: Vec<i64> = vec_new();
+    for i in 0..pairs.len() {
+        if counts(&f, &pairs[i], &sums, level) {
+            push(&mut some, i)?;
+            push(&mut keys, order_key(0.0 - f64_abs(pairs[i].spearman)))?;
+        }
+    }
+    let mut out: Vec<Block> = vec_new();
+    if some.len() < 3 {
+        return Ok(out);
+    }
+    let mut w = Work { n: n, group: group, low: filled(n *% n, 0.0)? };
+    for k in 0..some.len() {
+        if some[k] < pairs.len() {
+            let p = pairs[some[k]];
+            put(&mut w, p.a, p.b, f64_abs(p.spearman));
+            put(&mut w, p.b, p.a, f64_abs(p.spearman));
+        }
+    }
+    let order = argsort(&keys)?;
+    for k in 0..order.len() {
+        if k < order.len() && order[k] < some.len() && some[order[k]] < pairs.len() {
+            let p = pairs[some[order[k]]];
+            let a = group_of(&w, p.a);
+            let b = group_of(&w, p.b);
+            if a != b && at(&w, a, b) > 0.0 {
+                join(&mut w, if a < b { a } else { b }, if a < b { b } else { a });
+            }
+        }
+    }
+    // The strongest pair of a block comes before all of its others.
+    let mut told: Vec<bool> = filled(n, false)?;
+    for k in 0..order.len() {
+        if k < order.len() && order[k] < some.len() && some[order[k]] < pairs.len() {
+            let place = some[order[k]];
+            let g = group_of(&w, pairs[place].a);
+            if g == group_of(&w, pairs[place].b) && g < told.len() && !told[g] {
+                told[g] = true;
+                let made = block(&w, g, &pairs, place)?;
+                if made.fields.len() >= 3 {
+                    push(&mut out, made)?;
+                }
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// Make group `b` a part of group `a`.
+fn join(w: &mut Work, a: usize, b: usize) {
+    let n = w.n;
+    for c in 0..n {
+        let x = at(&w, a, c);
+        let y = at(&w, b, c);
+        let least = if x < y { x } else { y };
+        put(&mut w, a, c, least);
+        put(&mut w, c, a, least);
+    }
+    rename(&mut w.group, b, a);
+}
+
+fn rename(group: &mut [usize], from: usize, to: usize) {
+    for i in 0..group.len() {
+        if group[i] == from {
+            group[i] = to;
+        }
+    }
+}
+
+fn block(w: &Work, g: usize, pairs: &[Pair], first: usize) -> Result<Block, Error>
+    uses alloc
+{
+    let mut b = Block {
+        fields: vec_new(),
+        against: vec_new(),
+        least: 1.0,
+        most: 0.0,
+        adjusted: 0.0,
+        pair: first,
+    };
+    for i in 0..w.group.len() {
+        if w.group[i] == g {
+            push(&mut b.fields, i)?;
+        }
+    }
+    if b.fields.len() < 3 {
+        return Ok(b);
+    }
+    let head = b.fields[0];
+    for i in 0..pairs.len() {
+        let p = pairs[i];
+        if group_of(&w, p.a) == g && group_of(&w, p.b) == g {
+            let x = f64_abs(p.spearman);
+            if x < b.least {
+                b.least = x;
+            }
+            if x > b.most {
+                b.most = x;
+            }
+            if p.adjusted > b.adjusted {
+                b.adjusted = p.adjusted;
+            }
+            if p.spearman < 0.0 && (p.a == head || p.b == head) {
+                push(&mut b.against, if p.a == head { p.b } else { p.a })?;
+            }
+        }
+    }
+    Ok(b)
+}
+
+pub fn explains(sums: &[Copy], a: usize, b: usize) -> bool {
+    for i in 0..sums.len() {
+        let s = sums[i];
+        if s.y == a && (s.x == b || s.z == b) || s.y == b && (s.x == a || s.z == a) {
+            return true;
+        }
+    }
+    false
+}
+
+pub fn inside(b: &[Block], p: &Pair) -> bool {
+    for i in 0..b.len() {
+        if within(&b[i].fields, p.a) && within(&b[i].fields, p.b) {
+            return true;
+        }
+    }
+    false
+}
+
+fn within(v: &[usize], x: usize) -> bool {
+    for i in 0..v.len() {
+        if v[i] == x {
+            return true;
+        }
+    }
+    false
+}

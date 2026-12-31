@@ -1,0 +1,420 @@
+use ml_arrange::{opposite, raise, settle_columns, table_exponent};
+use ml_decompose_scaling::classical;
+use ml_decompose_stress_pairs::{distances, joined, pull, weigh};
+use ml_decompose_svd::accurate;
+use ml_draw::normal;
+use ml_matrix::{copied, is_valid, zeros};
+use ml_matrix_columns::{centre, column_means, scale_columns};
+use ml_sum::{Pair, accumulate, total};
+use ml_vec::{filled, push};
+use ml_vector::{add_scaled, largest_abs, norm};
+
+/// What counts as rounding for `ml_decompose_svd`, `2^-44`.
+const TOLERANCE: f64 = 5.684341886080802e-14;
+
+pub fn defaults(axes: usize) -> Config {
+    Config { axes: axes, start: Start::Classical, starts: 1, tolerance: 1e-7, limit: 3000 }
+}
+
+/// Whether every number is finite and not negative.
+fn usable(x: &[f64]) -> bool {
+    for i in 0..x.len() {
+        if !(x[i] >= 0.0 && x[i] < ml_real::INFINITY) {
+            return false;
+        }
+    }
+    true
+}
+
+/// The given numbers. `solver` is the Cholesky factor of the table with `-w_ij + 1` outside the
+/// diagonal and the sum of the weights of the point, plus 1, on it, or is empty for weights of 1.
+struct Problem {
+    n: usize,
+    axes: usize,
+    given: Vec<f64>,
+    weights: Vec<f64>,
+    solver: Matrix,
+    /// The sum of `w D^2`.
+    size: f64,
+}
+
+// Passes over the pairs
+
+/// `w D / d`, or 0 for points that coincide.
+fn fill_ratios(p: &Problem, d: &[f64], out: &mut [f64]) {
+    for i in 0..out.len() {
+        if i < d.len() && i < p.given.len() && i < p.weights.len() {
+            out[i] = if d[i] > 0.0 { p.weights[i] * (p.given[i] / d[i]) } else { 0.0 };
+        }
+    }
+}
+
+/// The factor for the distances `d` that gives the least stress, or 0 when there is none.
+fn best_scale(p: &Problem, d: &[f64]) -> f64 {
+    let mut above = Pair { hi: 0.0, lo: 0.0 };
+    let mut below = Pair { hi: 0.0, lo: 0.0 };
+    for i in 0..d.len() {
+        if i < p.given.len() && i < p.weights.len() {
+            accumulate(&mut above, p.weights[i] * (p.given[i] * d[i]));
+            accumulate(&mut below, p.weights[i] * (d[i] * d[i]));
+        }
+    }
+    let b = total(below);
+    if b > 0.0 { total(above) / b } else { 0.0 }
+}
+
+fn stress_of(p: &Problem, d: &[f64]) -> f64 {
+    let mut s = Pair { hi: 0.0, lo: 0.0 };
+    for i in 0..d.len() {
+        if i < p.given.len() && i < p.weights.len() {
+            let t = p.given[i] - d[i];
+            accumulate(&mut s, p.weights[i] * (t * t));
+        }
+    }
+    total(s)
+}
+
+/// The sum of `w d^2`.
+fn weighed(p: &Problem, d: &[f64]) -> f64 {
+    let mut s = Pair { hi: 0.0, lo: 0.0 };
+    for i in 0..d.len() {
+        if i < p.weights.len() {
+            accumulate(&mut s, p.weights[i] * (d[i] * d[i]));
+        }
+    }
+    total(s)
+}
+
+// The problem
+
+/// The factor for weights whose largest is about 1.
+fn solver_of(w: &[f64], n: usize) -> Result<Matrix, Error>
+    uses alloc
+{
+    let mut v = ml_matrix::constant(n, n, 1.0)?;
+    if !is_valid(&v) || v.rows != n || v.cols != n {
+        return Err(Error::Shape);
+    }
+    weigh(&w, &mut v.data, n);
+    ml_cholesky::factor(&v)
+}
+
+fn problem(distances: &[f64], weights: &[f64], n: usize, axes: usize) -> Result<Problem, Error>
+    uses alloc
+{
+    let given = ml_vec::copied::<f64>(&distances)?;
+    let mut own = filled(distances.len(), 1.0)?;
+    let mut solver = zeros(0, 0)?;
+    if weights.len() > 0 {
+        if !joined(&weights, n)? {
+            return Err(Error::Domain);
+        }
+        own = ml_vec::copied::<f64>(&weights)?;
+        solver = solver_of(&own, n)?;
+    }
+    let mut p = Problem { n: n, axes: axes, given: given, weights: own, solver: solver, size: 0.0 };
+    let size = weighed(&p, &p.given);
+    if !(size > 0.0) {
+        return Err(Error::Domain);
+    }
+    p.size = size;
+    Ok(p)
+}
+
+// The search
+
+struct State {
+    x: Matrix,
+    d: Vec<f64>,
+    stress: f64,
+}
+
+fn multiply_by(x: &mut [f64], factor: f64) {
+    for i in 0..x.len() {
+        x[i] = x[i] * factor;
+    }
+}
+
+/// The points `x` at their best scale. A scale of 0 leaves the points as they are.
+fn state(p: &Problem, x: Matrix) -> Result<State, Error>
+    uses alloc
+{
+    let mut own = x;
+    let mut d = filled(p.given.len(), 0.0)?;
+    if !is_valid(&own) {
+        return Err(Error::Shape);
+    }
+    distances(&own.data, own.rows, own.cols, &mut d);
+    let factor = best_scale(&p, &d);
+    if factor > 0.0 {
+        multiply_by(&mut own.data, factor);
+        multiply_by(&mut d, factor);
+    }
+    let s = stress_of(&p, &d);
+    if s != s {
+        return Err(Error::Domain);
+    }
+    Ok(State { x: own, d: d, stress: s })
+}
+
+/// `T - X`.
+fn step(p: &Problem, s: &State) -> Result<Matrix, Error>
+    uses alloc
+{
+    let mut ratio = filled(p.given.len(), 0.0)?;
+    fill_ratios(&p, &s.d, &mut ratio);
+    let (n, k) = (s.x.rows, s.x.cols);
+    let mut b = zeros(n, k)?;
+    if !is_valid(&s.x) || !is_valid(&b) || b.rows != n || b.cols != k {
+        return Err(Error::Shape);
+    }
+    pull(&s.x.data, n, k, &ratio, &mut b.data);
+    if p.solver.rows == 0 {
+        multiply_by(&mut b.data, 1.0 / (n as% f64));
+    } else {
+        // The columns of `b` have the sum 0, so adding 1 to the whole table changes nothing.
+        let t = ml_cholesky::solve_many(&p.solver, &b)?;
+        b = t;
+    }
+    if b.data.len() == s.x.data.len() {
+        add_scaled(-1.0, &s.x.data, &mut b.data);
+    }
+    Ok(b)
+}
+
+/// The norm of `t` over that of `x` less its mean.
+fn change(t: &Matrix, x: &Matrix) -> Result<f64, Error>
+    uses alloc
+{
+    let size = norm(&x.data);
+    Ok(if size > 0.0 { norm(&t.data) / size } else { 0.0 })
+}
+
+struct Search {
+    end: State,
+    trace: Vec<f64>,
+    rise: f64,
+    iterations: usize,
+    slope: f64,
+}
+
+/// The points less their mean.
+fn centred(x: Matrix) -> Result<Matrix, Error>
+    uses alloc
+{
+    let mut own = x;
+    let means = column_means(&own)?;
+    centre(&mut own, &means)?;
+    Ok(own)
+}
+
+fn search(p: &Problem, start: Matrix, config: &Config) -> Result<Search, Error>
+    uses alloc
+{
+    let mut at = state(&p, centred(start)?)?;
+    let mut trace: Vec<f64> = vec_new();
+    push(&mut trace, at.stress)?;
+    let mut rise = 0.0;
+    let mut steps = 0usize;
+    for i in 0..config.limit {
+        let t = step(&p, &at)?;
+        let far = change(&t, &at.x)?;
+        if far <= config.tolerance {
+            return Ok(Search { end: at, trace: trace, rise: rise, iterations: steps, slope: far });
+        }
+        let mut y = copied(&at.x)?;
+        if y.data.len() == t.data.len() {
+            add_scaled(if i % 4 == 0 { 1.0 } else { 2.0 }, &t.data, &mut y.data);
+        }
+        let next = state(&p, y)?;
+        push(&mut trace, next.stress)?;
+        steps = i +% 1;
+        if next.stress > at.stress {
+            rise = next.stress - at.stress;
+            return Ok(Search { end: at, trace: trace, rise: rise, iterations: steps, slope: far });
+        }
+        at = next;
+    }
+    let t = step(&p, &at)?;
+    let far = change(&t, &at.x)?;
+    Ok(Search { end: at, trace: trace, rise: rise, iterations: steps, slope: far })
+}
+
+// The starts
+
+fn fill_normal(x: &mut [f64], size: f64, g: &mut Rng) {
+    for i in 0..x.len() {
+        let z = normal(&mut g);
+        x[i] = size * z;
+    }
+}
+
+fn random_start(n: usize, axes: usize, size: f64, g: &mut Rng) -> Result<Matrix, Error>
+    uses alloc
+{
+    let mut x = zeros(n, axes)?;
+    fill_normal(&mut x.data, size, &mut g);
+    Ok(x)
+}
+
+struct Begin {
+    x: Matrix,
+    converged: bool,
+}
+
+/// Classical scaling, with small random axes for those it does not have.
+fn usual_start(p: &Problem, g: &mut Rng) -> Result<Begin, Error>
+    uses alloc
+{
+    let c = classical(&p.given, p.n, p.axes)?;
+    let have = c.points.cols;
+    if have >= p.axes {
+        return Ok(Begin { x: copied(&c.points)?, converged: c.converged });
+    }
+    let more = random_start(p.n, p.axes - have, 0.01 * largest_abs(&p.given), &mut g)?;
+    let both = ml_matrix_parts::beside(&c.points, &more)?;
+    Ok(Begin { x: both, converged: c.converged })
+}
+
+fn first_start(p: &Problem, start: Start, g: &mut Rng) -> Result<Begin, Error>
+    uses alloc
+{
+    match start {
+        Start::Classical => usual_start(&p, &mut g),
+        Start::Random => {
+            let x = random_start(p.n, p.axes, 1.0, &mut g)?;
+            Ok(Begin { x: x, converged: true })
+        }
+    }
+}
+
+struct Best {
+    search: Search,
+    finals: Vec<f64>,
+    converged: bool,
+}
+
+fn best_of(p: &Problem, config: &Config, g: &mut Rng) -> Result<Best, Error>
+    uses alloc
+{
+    let mut begin = first_start(&p, config.start, &mut g)?;
+    let own = begin.converged;
+    let x = mem_replace(&mut begin.x, zeros(0, 0)?);
+    let first = search(&p, x, &config)?;
+    let mut finals: Vec<f64> = vec_new();
+    push(&mut finals, first.end.stress / p.size)?;
+    let mut best = Best { search: first, finals: vec_new(), converged: own };
+    for i in 0..config.starts {
+        if i > 0 {
+            let x = random_start(p.n, p.axes, 1.0, &mut g)?;
+            let s = search(&p, x, &config)?;
+            push(&mut finals, s.end.stress / p.size)?;
+            if s.end.stress < best.search.end.stress {
+                best.search = s;
+                best.converged = true;
+            }
+        }
+    }
+    best.finals = finals;
+    Ok(best)
+}
+
+// The result
+
+struct Turned {
+    points: Matrix,
+    converged: bool,
+}
+
+/// The points on their principal axes. Axes that they do not need are 0.
+fn principal(x: &Matrix) -> Result<Turned, Error>
+    uses alloc
+{
+    let own = centred(copied(&x)?)?;
+    let mut f = accurate(&own, TOLERANCE)?;
+    let mut points = copied(&f.u)?;
+    scale_columns(&mut points, &f.values)?;
+    let mut spare = zeros(0, points.cols)?;
+    settle_columns(&mut points, &mut spare)?;
+    if points.cols < x.cols {
+        let more = zeros(x.rows, x.cols - points.cols)?;
+        points = ml_matrix_parts::beside(&points, &more)?;
+    }
+    Ok(Turned { points: points, converged: f.converged })
+}
+
+fn scaled(distances: &[f64], weights: &[f64], n: usize, config: &Config, g: &mut Rng) -> Result<
+    Scaling,
+    Error,
+>
+    uses alloc
+{
+    // The largest distance and weight become about 1.
+    let exponent = table_exponent(&distances)?;
+    let mut d = ml_vec::copied::<f64>(&distances)?;
+    raise(&mut d, opposite(exponent));
+    let heavy = table_exponent(&weights)?;
+    let mut w = ml_vec::copied::<f64>(&weights)?;
+    raise(&mut w, opposite(heavy));
+    let p = problem(&d, &w, n, config.axes)?;
+    let mut b = best_of(&p, &config, &mut g)?;
+    let end = b.search.end.stress;
+    let far = weighed(&p, &b.search.end.d);
+    let mut turned = principal(&b.search.end.x)?;
+    raise(&mut turned.points.data, exponent);
+    let mut trace = mem_replace(&mut b.search.trace, vec_new());
+    let mut rise = [b.search.rise];
+    for _i in 0..2u32 {
+        raise(&mut trace, exponent);
+        raise(&mut rise, exponent);
+    }
+    raise(&mut trace, heavy);
+    raise(&mut rise, heavy);
+    let points = mem_replace(&mut turned.points, zeros(0, 0)?);
+    let finals = mem_replace(&mut b.finals, vec_new());
+    let small = b.search.slope <= config.tolerance;
+    Ok(
+        Scaling {
+            points: points,
+            stress: trace,
+            rise: rise[0],
+            normalized: end / p.size,
+            stress_one: if far > 0.0 { f64_sqrt(end / far) } else { 0.0 },
+            finals: finals,
+            iterations: b.search.iterations,
+            converged: small && b.converged && turned.converged,
+            slope: b.search.slope,
+        },
+    )
+}
+
+/// Whether there is a distance for each pair of `n` points.
+fn right_length(length: usize, n: usize) -> Result<bool, Error> {
+    if n == 0 || n >= 4294967296 {
+        return Err(Error::Domain);
+    }
+    let twice = (n as u64) *% ((n - 1) as u64);
+    Ok(length as u64 == twice / 2)
+}
+
+pub fn fit(distances: &[f64], weights: &[f64], n: usize, config: &Config, g: &mut Rng) -> Result<
+    Scaling,
+    Error,
+> {
+    if !right_length(distances.len(), n)? {
+        return Err(Error::Shape);
+    }
+    if weights.len() > 0 && weights.len() != distances.len() {
+        return Err(Error::Shape);
+    }
+    if config.starts == 0 {
+        return Err(Error::Limit);
+    }
+    if config.axes == 0 || !(config.tolerance >= 0.0) {
+        return Err(Error::Domain);
+    }
+    if !usable(&distances) || !usable(&weights) {
+        return Err(Error::Domain);
+    }
+    scaled(&distances, &weights, n, &config, &mut g)
+}

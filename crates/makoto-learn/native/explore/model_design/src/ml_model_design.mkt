@@ -1,0 +1,106 @@
+use ml_matrix::is_valid;
+use ml_matrix_cells::{copy, transpose};
+use ml_vec::{extend, filled, push, row_fits};
+
+pub fn start(rows: usize) -> Design {
+    Design { rows: rows, columns: vec_new(), terms: vec_new() }
+}
+
+pub fn is_sound(d: &Design) -> bool {
+    d.columns.len() as u128 == (d.terms.len() as u128) * (d.rows as u128)
+}
+
+pub fn matrix(d: &Design) -> Result<Matrix, Error> {
+    if !is_sound(&d) {
+        return Err(Error::Shape);
+    }
+    let mut out = ml_matrix::zeros(d.rows, d.terms.len())?;
+    transpose(&d.columns, d.terms.len(), d.rows, &mut out.data);
+    if !is_valid(&out) || out.rows != d.rows || out.cols != d.terms.len() {
+        return Err(Error::Shape);
+    }
+    Ok(out)
+}
+
+pub fn append(d: &mut Design, column: &[f64], term: Term) -> Result<(), Error> {
+    if column.len() != d.rows {
+        return Err(Error::Shape);
+    }
+    // The term goes first, because one push is easier to take back than a column.
+    let ok = vec_try_reserve(&mut d.terms, 1);
+    if !ok {
+        return Err(Error::Memory);
+    }
+    extend(&mut d.columns, &column)?;
+    push(&mut d.terms, term)
+}
+
+pub fn intercept(d: &mut Design) -> Result<(), Error> {
+    let ones = filled(d.rows, 1.0)?;
+    append(&mut d, &ones, Term { kind: Kind::Intercept, variable: 0, part: 0 })
+}
+
+pub fn linear(d: &mut Design, x: &[f64], variable: usize) -> Result<(), Error> {
+    append(&mut d, &x, Term { kind: Kind::Linear, variable: variable, part: 1 })
+}
+
+/// The product of two of the columns of the table `c` of `p` columns with `n` elements each.
+fn multiply_columns(c: &[f64], p: usize, n: usize, a: usize, b: usize, out: &mut [f64])
+    requires c.len() == p * n && a < p && b < p && out.len() == n
+    ensures out.len() == old(out).len()
+{
+    proof {
+        row_fits(a as int, p as int, n as int);
+        row_fits(b as int, p as int, n as int);
+    }
+    copy(&c[a * n..a * n + n], &mut out);
+    multiply_each(&c[b * n..b * n + n], &mut out);
+}
+
+fn multiply_each(x: &[f64], y: &mut [f64])
+    requires x.len() == y.len()
+    ensures y.len() == old(y).len()
+{
+    for i in 0..x.len() {
+        y[i] = y[i] * x[i];
+    }
+}
+
+/// Append the product of the columns `a` and `b`.
+fn product(d: &mut Design, a: usize, b: usize, column: &mut [f64]) -> Result<(), Error>
+    uses alloc
+    ensures d.rows == old(d).rows
+    ensures column.len() == old(column).len()
+{
+    let (n, p) = (d.rows, d.terms.len());
+    if !is_sound(&d) || column.len() != n {
+        return Err(Error::Shape);
+    }
+    if a >= p || b >= p {
+        return Err(Error::Domain);
+    }
+    multiply_columns(&d.columns, p, n, a, b, &mut column);
+    append(&mut d, &column, Term { kind: Kind::Product, variable: a, part: b })
+}
+
+pub fn interactions(d: &mut Design, a: usize, a_end: usize, b: usize, b_end: usize) -> Result<
+    (),
+    Error,
+> {
+    let p = d.terms.len();
+    if a > a_end || b > b_end || a_end > p || b_end > p {
+        return Err(Error::Domain);
+    }
+    let mut column = filled(d.rows, 0.0)?;
+    let rows = d.rows;
+    for i in a..a_end
+        invariant d.rows == rows
+    {
+        for j in b..b_end
+            invariant d.rows == rows
+        {
+            product(&mut d, i, j, &mut column)?;
+        }
+    }
+    Ok(())
+}

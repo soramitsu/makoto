@@ -1,0 +1,325 @@
+use ml_exp::exp;
+use ml_extended::{
+    Tail,
+    exactly,
+    exp_extended,
+    expm1_extended,
+    ln_extended,
+    log1p_extended,
+    negated,
+    rounded,
+    times,
+};
+use ml_sum::{Pair, pair_add, pair_mul, pair_div, total};
+use ml_special_tables::HALF_LN_TAU;
+use ml_infer::Alternative;
+use ml_infer_tail::normal;
+use ml_log::{ln, log1p};
+use ml_normal::{sf, sf_quantile};
+
+const ONE: Pair = Pair { hi: 1.0, lo: 0.0 };
+const ZERO: Pair = Pair { hi: 0.0, lo: 0.0 };
+
+fn minus(x: Pair, y: Pair) -> Pair {
+    pair_add(x, negated(y))
+}
+
+fn exp_of(x: Pair) -> Pair {
+    if x.hi < -750.0 {
+        return ZERO;
+    }
+    let p = exp_extended(x);
+    if p.exponent < -1022 {
+        return exactly(rounded(Tail { log: x, factor: ONE }));
+    }
+    times(p.value, ml_real::power_of_two(p.exponent))
+}
+
+fn ln_pdf(z: Pair) -> Pair {
+    let c = Pair { hi: HALF_LN_TAU[0], lo: HALF_LN_TAU[1] };
+    minus(times(pair_mul(z, z), -0.5), c)
+}
+
+fn ln_sf(z: Pair) -> Pair {
+    let tail = normal(z, Alternative::Greater);
+    pair_add(tail.log, ln_extended(tail.factor))
+}
+
+struct Logistic {
+    below: Pair,
+    above: Pair,
+    ln_below: Pair,
+    ln_above: Pair,
+}
+
+/// Compute complementary probabilities without subtracting a value near one.
+fn logistic(z: Pair) -> Logistic {
+    let positive = z.hi > 0.0;
+    let low = if positive { negated(z) } else { z };
+    let e = exp_of(low);
+    let log_large = negated(log1p_extended(e));
+    let log_small = pair_add(low, log_large);
+    let large = pair_div(ONE, pair_add(ONE, e));
+    let small = pair_mul(e, large);
+    if positive {
+        Logistic { below: large, above: small, ln_below: log_large, ln_above: log_small }
+    } else {
+        Logistic { below: small, above: large, ln_below: log_small, ln_above: log_large }
+    }
+}
+
+pub fn density(l: Life, z: f64) -> Single {
+    match l {
+        Life::LogNormal => Single { value: total(ln_pdf(exactly(z))), slope: -z, curve: -1.0 },
+        Life::LogLogistic => {
+            let a = logistic(exactly(z));
+            Single {
+                value: total(pair_add(a.ln_below, a.ln_above)),
+                slope: total(minus(a.above, a.below)),
+                curve: -2.0 * total(pair_mul(a.below, a.above)),
+            }
+        }
+        _ => {
+            let e = exp(z);
+            Single { value: z - e, slope: 1.0 - e, curve: -e }
+        }
+    }
+}
+
+fn normal_above(z: Pair) -> Single {
+    let v = ln_sf(z);
+    let r = exp_of(minus(ln_pdf(z), v));
+    Single { value: total(v), slope: -total(r), curve: -total(pair_mul(r, minus(r, z))) }
+}
+
+pub fn above(l: Life, z: f64) -> Single {
+    match l {
+        Life::LogNormal => normal_above(exactly(z)),
+        Life::LogLogistic => {
+            let a = logistic(exactly(z));
+            Single {
+                value: total(a.ln_above),
+                slope: -total(a.below),
+                curve: -total(pair_mul(a.below, a.above)),
+            }
+        }
+        _ => {
+            let e = exp(z);
+            Single { value: -e, slope: -e, curve: -e }
+        }
+    }
+}
+
+struct Contribution {
+    value: Pair,
+    slope: Pair,
+    curve: Pair,
+}
+
+/// ln(1 - exp(-d)) and the first two derivatives with respect to ln d.
+/// When d is small the two terms of d + d/(exp(d) - 1) - 1 cancel.
+/// Retain the first two terms of the Bernoulli series there.
+fn moderate(d: Pair, log_d: Pair) -> Contribution {
+    if d.hi < 1.0e-10 {
+        return Contribution {
+            value: minus(log_d, times(d, 0.5)),
+            slope: minus(ONE, times(d, 0.5)),
+            curve: pair_mul(d, minus(pair_div(d, exactly(6.0)), exactly(0.5))),
+        };
+    }
+    let a = negated(expm1_extended(negated(d)));
+    let e = exp_of(negated(d));
+    let q = pair_div(pair_mul(d, e), a);
+    let v = if d.hi < 0.5 { ln_extended(a) } else { log1p_extended(negated(e)) };
+    let delta = if d.hi < 1.0e-5 {
+        pair_mul(d, pair_add(exactly(0.5), pair_div(d, exactly(12.0))))
+    } else {
+        pair_add(d, minus(q, ONE))
+    };
+    Contribution { value: v, slope: q, curve: negated(pair_mul(q, delta)) }
+}
+
+fn truncated(d: Pair, log_d: Pair) -> Single {
+    if d.hi > 800.0 {
+        return Single { value: 0.0, slope: 0.0, curve: 0.0 };
+    }
+    if d.hi > 600.0 {
+        let y = negated(d);
+        return Single {
+            value: -rounded(Tail { log: y, factor: ONE }),
+            slope: rounded(Tail { log: y, factor: d }),
+            curve: rounded(Tail { log: y, factor: pair_mul(d, minus(ONE, d)) }),
+        };
+    }
+    let x = moderate(d, log_d);
+    Single { value: total(x.value), slope: total(x.slope), curve: total(x.curve) }
+}
+
+pub fn below(l: Life, z: f64) -> Single {
+    match l {
+        Life::LogNormal => {
+            let a = normal_above(exactly(-z));
+            Single { value: a.value, slope: -a.slope, curve: a.curve }
+        }
+        Life::LogLogistic => {
+            let a = logistic(exactly(z));
+            Single {
+                value: total(a.ln_below),
+                slope: total(a.above),
+                curve: -total(pair_mul(a.below, a.above)),
+            }
+        }
+        _ => truncated(exp_of(exactly(z)), exactly(z)),
+    }
+}
+
+fn log_part(h: Pair) -> Pair {
+    if h.hi < 0.5 {
+        ln_extended(negated(expm1_extended(negated(h))))
+    } else {
+        log1p_extended(negated(exp_of(negated(h))))
+    }
+}
+
+fn between_extremes(z: f64, h: f64) -> Double {
+    let x = exactly(z);
+    let y = exactly(h);
+    let e = exp_of(x);
+    let w = pair_add(x, y);
+    let log_d = pair_add(w, log_part(y));
+    let d = if h <= 600.0 { pair_mul(e, expm1_extended(y)) } else { exp_of(log_d) };
+    // For a very wide interval exp(-d) can be subnormal. Keep it
+    // factored out of both derivatives until rounding the final number.
+    if d.hi > 600.0 {
+        let y0 = 0.0 - total(e);
+        if d.hi > 2800.0 {
+            return Double { value: y0, z: y0, h: 0.0, zz: y0, zh: 0.0, hh: 0.0 };
+        }
+        let b = pair_add(e, d);
+        let low = negated(d);
+        let q = rounded(Tail { log: low, factor: d });
+        let q2 = rounded(Tail { log: low, factor: pair_mul(d, minus(ONE, d)) });
+        return Double {
+            value: y0 - rounded(Tail { log: low, factor: ONE }),
+            z: y0 + q,
+            zz: y0 + q2,
+            h: rounded(Tail { log: low, factor: b }),
+            zh: rounded(Tail { log: low, factor: pair_mul(b, minus(ONE, d)) }),
+            hh: rounded(Tail { log: low, factor: pair_mul(b, minus(ONE, b)) }),
+        };
+    }
+    let c = moderate(d, log_d);
+    let gap = negated(expm1_extended(negated(y)));
+    let r = pair_div(c.slope, gap);
+    let mixed = if d.hi < 1.0e-10 {
+        pair_mul(exp_of(w), minus(pair_div(d, exactly(6.0)), exactly(0.5)))
+    } else {
+        pair_div(c.curve, gap)
+    };
+    let hh = pair_div(minus(mixed, pair_mul(r, exp_of(negated(y)))), gap);
+    Double {
+        value: total(minus(c.value, e)),
+        z: total(minus(c.slope, e)),
+        h: total(r),
+        zz: total(minus(c.curve, e)),
+        zh: total(mixed),
+        hh: total(hh),
+    }
+}
+
+/// P = S(z) F(z+h) (1 - exp(-h)).
+fn between_logistic(z: f64, h: f64) -> Double {
+    let x = exactly(z);
+    let y = exactly(h);
+    let a = logistic(x);
+    let b = logistic(pair_add(x, y));
+    let shift = exp_of(negated(y));
+    let gap = negated(expm1_extended(negated(y)));
+    let q = pair_div(shift, gap);
+    let u = pair_mul(a.below, a.above);
+    let v = pair_mul(b.below, b.above);
+    Double {
+        value: total(pair_add(pair_add(a.ln_above, b.ln_below), log_part(y))),
+        z: total(minus(a.above, b.below)),
+        h: total(pair_add(q, b.above)),
+        zz: -total(pair_add(u, v)),
+        zh: -total(v),
+        hh: -total(pair_add(v, pair_div(q, gap))),
+    }
+}
+
+/// The probability of an interval with the middle `m` over `h` times the density there, for a
+/// small `m h`: the sum of `He_2j(m) (h / 2)^2j / (2j + 1)!` with the polynomials of Hermite.
+fn narrow(m: Pair, h: Pair) -> Pair {
+    let t = times(pair_mul(h, h), 0.25);
+    let mut sum = ONE;
+    let mut last = ONE;
+    let mut odd = m;
+    let mut factor = ONE;
+    for j in 1..12usize {
+        let n = 2.0 * j as% f64;
+        let next = minus(pair_mul(m, odd), pair_mul(exactly(n - 1.0), last));
+        odd = minus(pair_mul(m, next), pair_mul(exactly(n), odd));
+        last = next;
+        factor = pair_div(pair_mul(factor, t), exactly(n * (n + 1.0)));
+        sum = pair_add(sum, pair_mul(next, factor));
+    }
+    sum
+}
+
+fn ln_between(z: Pair, end: Pair, m: Pair, h: Pair) -> Pair {
+    if h.hi < 1.0 && f64_abs(m.hi) * h.hi < 1.0 {
+        return pair_add(ln_pdf(m), ln_extended(pair_mul(h, narrow(m, h))));
+    }
+    let a = if end.hi < 0.0 { ln_sf(negated(end)) } else { ln_sf(z) };
+    let b = if end.hi < 0.0 { ln_sf(negated(z)) } else { ln_sf(end) };
+    pair_add(a, log_part(minus(a, b)))
+}
+
+fn between_normal(z: f64, h: f64) -> Double {
+    let x = exactly(z);
+    let y = exactly(h);
+    let end = pair_add(x, y);
+    let m = pair_add(x, times(y, 0.5));
+    let v = ln_between(x, end, m, y);
+    let start = exp_of(minus(ln_pdf(x), v));
+    let last = exp_of(minus(ln_pdf(end), v));
+    let u = pair_mul(y, m);
+    let a = if u.hi > 0.0 {
+        pair_mul(start, expm1_extended(negated(u)))
+    } else {
+        negated(pair_mul(last, expm1_extended(u)))
+    };
+    Double {
+        value: total(v),
+        z: total(a),
+        h: total(last),
+        zz: -total(pair_add(pair_mul(a, pair_add(a, x)), pair_mul(y, last))),
+        zh: -total(pair_mul(last, pair_add(end, a))),
+        hh: -total(pair_mul(last, pair_add(end, last))),
+    }
+}
+
+pub fn between(l: Life, z: f64, h: f64) -> Double {
+    match l {
+        Life::LogNormal => between_normal(z, h),
+        Life::LogLogistic => between_logistic(z, h),
+        _ => between_extremes(z, h),
+    }
+}
+
+pub fn quantile(l: Life, q: f64) -> f64 {
+    match l {
+        Life::LogNormal => sf_quantile(q),
+        Life::LogLogistic => log1p(-q) - ln(q),
+        _ => ln(-ln(q)),
+    }
+}
+
+pub fn survival(l: Life, z: f64) -> f64 {
+    match l {
+        Life::LogNormal => sf(z),
+        Life::LogLogistic => total(logistic(exactly(z)).above),
+        _ => total(exp_of(negated(exp_of(exactly(z))))),
+    }
+}

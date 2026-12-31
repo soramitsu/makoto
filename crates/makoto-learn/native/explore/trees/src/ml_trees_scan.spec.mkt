@@ -1,0 +1,128 @@
+use ml_trees_wide::Sides;
+
+// The search along one sorted column for the best place to cut a node.
+//
+// The rows of a node are a slice of the column, as `ml_trees_columns` writes it: `known` rows
+// by increasing value, and then the rows whose value is missing. A cut at `i` puts the first
+// `i` rows on the left. It is possible where row `i` has another rank than row `i - 1`. The
+// missing rows go to the right, or all of them to the left with `missing_left`.
+//
+// Each function tries the possible cuts from `lo` to `hi` in turn, keeps the first best one,
+// and returns its position, or 0 when none is better than `best` was before the call.
+
+/// What a row adds to the side of a split that it is on.
+#[derive(Copy)]
+pub struct Item {
+    pub weight: u64,
+    pub class: usize,
+    /// The weight times the target.
+    pub sum: i128,
+}
+
+/// The best split of a node so far.
+#[derive(Copy)]
+pub struct Best {
+    pub found: bool,
+    pub sides: Sides,
+    /// A score below `low` is worse than the best one, and a score above `high` is better,
+    /// whatever the rounding errors are. The numbers between are compared exactly.
+    pub low: f64,
+    pub high: f64,
+    /// The score for the entropy, in the units of `Terms`.
+    pub entropy: i64,
+}
+
+/// The function `x ln x` in fixed point: `scale` times it, rounded to a whole number. The
+/// first values are in `table`.
+pub struct Terms {
+    pub table: Vec<i64>,
+    pub scale: f64,
+}
+
+/// No split yet.
+pub fn nothing() -> Best;
+
+/// `x ln x` times `scale`, to the nearest whole number.
+pub fn term(table: &[i64], scale: f64, x: u64) -> i64;
+
+/// The sum of the weights and of the targets of some rows.
+#[derive(Copy)]
+pub struct Moment {
+    pub weight: u64,
+    pub sum: i128,
+}
+
+/// Add up the rows of `seg`.
+pub fn moment(items: &[Item], seg: &[u64]) -> Moment
+    ensures seg.len() == 0 ==> result.weight == 0;
+
+example moment([Item { weight: 2, class: 0, sum: 5 }], [0]) == Moment { weight: 2, sum: 5 };
+example moment([Item { weight: 2, class: 0, sum: 5 }], []) != Moment { weight: 2, sum: 5 };
+
+/// Add up the weights of the rows of `seg` by class, in place of what `counts` held, and
+/// return their sum.
+pub fn count(items: &[Item], seg: &[u64], counts: &mut [u64]) -> u64
+    ensures counts.len() == old(counts).len()
+    ensures seg.len() == 0 ==> result == 0;
+
+example count([Item { weight: 2, class: 1, sum: 0 }], [0], [7, 7] => [0, 2]) == 2;
+example count([Item { weight: 2, class: 1, sum: 0 }], [], [7, 7] => [0, 0]) != 2;
+
+/// The sum of the squares.
+pub fn squares(counts: &[u64]) -> u128
+    ensures counts.len() == 0 ==> result == 0;
+
+example squares([3, 4]) == 25;
+example squares([]) != 25;
+
+/// Splits by the squared error of the targets. `whole` holds the sums over the node.
+pub fn scan_squared(
+    items: &[Item],
+    seg: &[u64],
+    known: usize,
+    missing_left: bool,
+    lo: usize,
+    hi: usize,
+    whole: Moment,
+    best: &mut Best,
+) -> usize
+    requires known <= seg.len() && hi < seg.len()
+    ensures result <= hi;
+
+/// Splits by the Gini impurity. `totals` holds the weights of the classes in the node, `whole`
+/// their sum, and `left` is storage of the same length.
+pub fn scan_gini(
+    items: &[Item],
+    seg: &[u64],
+    known: usize,
+    missing_left: bool,
+    lo: usize,
+    hi: usize,
+    whole: u64,
+    totals: &[u64],
+    left: &mut [u64],
+    best: &mut Best,
+) -> usize
+    requires known <= seg.len() && hi < seg.len() && left.len() == totals.len()
+    ensures result <= hi
+    ensures left.len() == old(left).len();
+
+/// Splits by the entropy. A cut is better when its score is more than `slack` above the best.
+pub fn scan_entropy(
+    items: &[Item],
+    seg: &[u64],
+    known: usize,
+    missing_left: bool,
+    lo: usize,
+    hi: usize,
+    whole: u64,
+    totals: &[u64],
+    left: &mut [u64],
+    table: &[i64],
+    scale: f64,
+    slack: i64,
+    best: &mut Best,
+) -> usize
+    requires known <= seg.len() && hi < seg.len() && left.len() == totals.len()
+    ensures result <= hi
+    ensures left.len() == old(left).len();

@@ -1,0 +1,600 @@
+use cmd_items::{ELEMENTS, LENGTH, ROWS, index, keys, listed, put_name, seed};
+use cmd_json::member;
+use cmd_outcome::{layout, owned, places};
+use cmd_row::put_integer;
+use cmd_type::{after_head, mode, says};
+use cmd_value::{after, count, field, tag, unsigned};
+use learn_failure::{closed, described, join, plain, put, refuse};
+
+/// The most features.
+const CHANNELS: usize = 8;
+
+/// The node of the type of the parameter at node `p`.
+fn own_type(v: &Value, p: usize) -> usize {
+    match field(&v, p, "type") {
+        Some(k) => k,
+        None => usize::MAX,
+    }
+}
+
+/// Whether the parameter at node `p` is a value of this type.
+fn is_value(v: &Value, p: usize, kind: &[u8]) -> bool {
+    mode(&v, p, "value") && says(&v, own_type(&v, p), &kind)
+}
+
+/// Whether the parameter at node `p` is a slice of this type.
+fn is_slice(v: &Value, p: usize, kind: &[u8]) -> bool {
+    let k = own_type(&v, p);
+    let head = after_head(k);
+    mode(&v, p, "ref")
+        && tag(&v, k) == 7
+        && says(&v, head, "slice")
+        && says(&v, after(&v, head), &kind)
+}
+
+/// The list of the parameters.
+fn params(v: &Value) -> Option<usize> {
+    if v.nodes.len() == 0 {
+        return None;
+    }
+    match field(&v, 0, "function") {
+        Some(f) => field(&v, f, "params"),
+        None => None,
+    }
+}
+
+/// Whether the result is a byte.
+fn byte(v: &Value) -> bool {
+    match field(&v, 0, "function") {
+        Some(f) => match field(&v, f, "result") {
+            Some(k) => says(&v, k, "u8"),
+            None => false,
+        },
+        None => false,
+    }
+}
+
+/// Parameter `i` of the list.
+fn param(v: &Value, list: usize, i: usize) -> usize {
+    let mut at = after_head(list);
+    for _ in 0..i {
+        at = after(&v, at);
+    }
+    at
+}
+
+pub fn stepped(v: &Value) -> bool {
+    match params(&v) {
+        Some(list) => {
+            let n = count(&v, list);
+            n > 0 && is_value(&v, param(&v, list, n - 1), "usize") && owned(&v) != None
+        }
+        None => false,
+    }
+}
+
+fn some(l: &Option<Layout>) -> bool {
+    match l {
+        Some(_) => true,
+        None => false,
+    }
+}
+
+pub fn form(v: &Value) -> Result<Option<Form>, Failure> {
+    let list = match params(&v) {
+        Some(k) => k,
+        None => {
+            return Ok(None);
+        }
+    };
+    let n = count(&v, list);
+    if n == 0 {
+        return Ok(None);
+    }
+    let rooted = is_value(&v, param(&v, list, n - 1), "u32");
+    let steps = stepped(&v);
+    let single = rooted && byte(&v);
+    let columns: usize = if rooted || steps { n - 1 } else { n };
+    let mut found: Option<Layout> = None;
+    if !single {
+        found = layout(&v, rooted)?;
+        if !some(&found) {
+            return Ok(None);
+        }
+    }
+    let mut at = after_head(list);
+    let mut nodes: usize = 0;
+    let mut ends: usize = 0;
+    let mut edges: usize = 0;
+    for _ in 0..columns
+        invariant ends <= 2
+    {
+        if ends == 0 && is_slice(&v, at, "u8") {
+            nodes = nodes +% 1;
+        } else if ends < 2 && is_slice(&v, at, "u32") {
+            ends = ends + 1;
+        } else if ends == 2 && is_slice(&v, at, "u8") {
+            edges = edges +% 1;
+        } else {
+            return Ok(None);
+        }
+        at = after(&v, at);
+    }
+    if ends != 2 || nodes < 1 || nodes > CHANNELS || edges > CHANNELS {
+        return Ok(None);
+    }
+    Ok(Some(Form { nodes: nodes, edges: edges, rooted: rooted, steps: steps, layout: found }))
+}
+
+pub fn plain_byte(f: &Form) -> bool {
+    f.nodes == 1 && f.edges == 0 && f.rooted && !some(&f.layout)
+}
+
+/// The vertices for which the result has a place, or `None` when the graph has a root.
+fn places_for(f: &Form) -> Option<usize> {
+    match f.layout {
+        Some(l) => places(&l),
+        None => None,
+    }
+}
+
+/// The entry `key`, or a node that the message does not have.
+fn entry(v: &Value, k: usize, key: &[u8]) -> usize {
+    match member(&v, k, &key) {
+        Some(x) => x,
+        None => usize::MAX,
+    }
+}
+
+/// A refusal of graph `i`.
+fn refused(i: usize, text: &[u8]) -> Failure
+    uses alloc
+{
+    let mut b = Buffer::new();
+    b.text("graph row ");
+    b.uint(i as u64);
+    b.text(": ");
+    b.text(&text);
+    described(Error::Shape, b)
+}
+
+fn vertex(v: &Value, k: usize, n: usize, i: usize) -> Result<usize, Failure>
+    uses alloc
+{
+    match unsigned(&v, k) {
+        Some(x) => if x < n as u64 {
+            return Ok(x as usize);
+        },
+        None => {}
+    }
+    let e = refused(i, "invalid graph vertex");
+    Err(e)
+}
+
+/// The byte at node `k`, or 256.
+fn small(v: &Value, k: usize) -> u64
+    ensures result <= 256
+{
+    match unsigned(&v, k) {
+        Some(x) => if x <= 255 { x } else { 256 },
+        None => 256,
+    }
+}
+
+/// Rows of `width` bytes. `kind` is `node` or `edge`.
+fn matrix(v: &Value, list: usize, width: usize, kind: &[u8], i: usize) -> Result<
+    Vec<Vec<u8>>,
+    Failure,
+>
+    uses alloc
+{
+    let mut out: Vec<Vec<u8>> = vec_new();
+    let mut at = after_head(list);
+    for _ in 0..count(&v, list) {
+        if tag(&v, at) != 7 || count(&v, at) != width {
+            let mut b = Buffer::new();
+            b.text("expected ");
+            b.uint(width as u64);
+            b.byte(32);
+            b.text(&kind);
+            b.text(" channels");
+            let text = closed(b)?;
+            let e = refused(i, &text);
+            return Err(e);
+        }
+        let mut row: Vec<u8> = vec_new();
+        let mut own = after_head(at);
+        for _ in 0..width {
+            let x = small(&v, own);
+            if x > 255 {
+                let mut b = Buffer::new();
+                b.text(&kind);
+                b.text(" features must be bytes");
+                let text = closed(b)?;
+                let e = refused(i, &text);
+                return Err(e);
+            }
+            put(&mut row, x as u8)?;
+            own = after(&v, own);
+        }
+        put(&mut out, row)?;
+        at = after(&v, at);
+    }
+    Ok(out)
+}
+
+/// The vertices with one byte each, listed without a list for each of them.
+fn flat(v: &Value, list: usize, i: usize) -> Result<Vec<Vec<u8>>, Failure>
+    uses alloc
+{
+    let mut out: Vec<Vec<u8>> = vec_new();
+    let mut at = after_head(list);
+    for _ in 0..count(&v, list) {
+        let x = small(&v, at);
+        if x > 255 {
+            let e = refused(i, "node features must be bytes");
+            return Err(e);
+        }
+        let mut row: Vec<u8> = vec_new();
+        put(&mut row, x as u8)?;
+        put(&mut out, row)?;
+        at = after(&v, at);
+    }
+    Ok(out)
+}
+
+/// Why a row has no graph with the right entries.
+fn expected(f: &Form, i: usize) -> Failure
+    uses alloc
+{
+    if f.steps {
+        return refused(
+            i,
+            "expected nodes, edges, steps and edge_features only for attributed edges",
+        );
+    }
+    if places_for(&f) != None {
+        return refused(
+            i,
+            "expected nodes and edges without a root, and edge_features only for attributed edges",
+        );
+    }
+    refused(i, "expected nodes, edges, root and one feature row per attributed edge")
+}
+
+fn is_number(kind: u8) -> bool {
+    kind == 3 || kind == 4 || kind == 5 || kind == 10
+}
+
+/// The graph at node `k`. `left` is the number of values that all further rows may have.
+fn graph(f: &Form, v: &Value, k: usize, i: usize, left: &mut usize) -> Result<Graph, Failure>
+    uses alloc
+{
+    let most = places_for(&f);
+    let mut wanted: usize = 2;
+    if f.steps {
+        wanted = wanted + 1;
+    }
+    if f.edges > 0 {
+        wanted = wanted + 1;
+    }
+    if most == None {
+        wanted = wanted + 1;
+    }
+    let own = keys(&v, k, 8)?;
+    if tag(&v, k) != 8 || own != wanted {
+        let e = expected(&f, i);
+        return Err(e);
+    }
+    let nodes = entry(&v, k, "nodes");
+    let edges = entry(&v, k, "edges");
+    if tag(&v, nodes) != 7 {
+        let e = refused(i, "expected nodes");
+        return Err(e);
+    }
+    if tag(&v, edges) != 7 {
+        let e = refused(i, "expected edges");
+        return Err(e);
+    }
+    let n = count(&v, nodes);
+    let m = count(&v, edges);
+    if n < 1 || n > LENGTH || m > LENGTH {
+        let e = refused(i, "expected 1..=4096 nodes and up to 4096 edges");
+        return Err(e);
+    }
+    match most {
+        Some(c) => if n > c {
+            let e = refused(i, "node count exceeds the result capacity");
+            return Err(e);
+        },
+        None => {}
+    }
+    let size = f.nodes *% n +% (f.edges +% 2) *% m;
+    if size > left {
+        let e = refused(i, "graph dataset exceeds total input limit");
+        return Err(e);
+    }
+    left = left -% size;
+    let root = if most == None { vertex(&v, entry(&v, k, "root"), n, i)? } else { 0 };
+    let short = f.nodes == 1 && f.edges == 0 && is_number(tag(&v, after_head(nodes)));
+    let rows = if short { flat(&v, nodes, i)? } else { matrix(&v, nodes, f.nodes, "node", i)? };
+    let mut pairs: Vec<[usize; 2]> = vec_new();
+    let mut at = after_head(edges);
+    for _ in 0..m {
+        if tag(&v, at) != 7 || count(&v, at) != 2 {
+            let e = refused(i, "expected edge pair");
+            return Err(e);
+        }
+        let first = after_head(at);
+        let from = vertex(&v, first, n, i)?;
+        let to = vertex(&v, after(&v, first), n, i)?;
+        put(&mut pairs, [from, to])?;
+        at = after(&v, at);
+    }
+    let mut features: Vec<Vec<u8>> = vec_new();
+    if f.edges > 0 {
+        let list = entry(&v, k, "edge_features");
+        if tag(&v, list) != 7 || count(&v, list) != m {
+            let e = refused(i, "edge_features must have one row per edge");
+            return Err(e);
+        }
+        features = matrix(&v, list, f.edges, "edge", i)?;
+    }
+    Ok(Graph { nodes: rows, edges: pairs, edge_features: features, root: root })
+}
+
+/// Append an integer in a few bytes.
+fn put_number(x: u64, size: usize, out: &mut Vec<u8>) -> Result<(), Failure>
+    uses alloc
+    requires size <= 8
+{
+    let mut b = Buffer::new();
+    put_integer(&mut b, x as% i64, size);
+    let own = closed(b)?;
+    join(&mut out, &own)
+}
+
+/// Append a slice for feature `j` of these rows.
+fn put_column(rows: &[Vec<u8>], j: usize, out: &mut Vec<u8>) -> Result<(), Failure>
+    uses alloc
+{
+    put_number(rows.len() as u64, 4, &mut out)?;
+    for i in 0..rows.len() {
+        let x: u8 = if j < rows[i].len() { rows[i][j] } else { 0 };
+        put(&mut out, x)?;
+    }
+    Ok(())
+}
+
+/// What the host reads for a graph, without a number of steps.
+fn argument(f: &Form, g: &Graph) -> Result<Vec<u8>, Failure>
+    uses alloc
+{
+    let mut out: Vec<u8> = vec_new();
+    for j in 0..f.nodes {
+        put_column(&g.nodes, j, &mut out)?;
+    }
+    for j in 0..2usize {
+        put_number(g.edges.len() as u64, 4, &mut out)?;
+        for i in 0..g.edges.len()
+            invariant j < 2
+        {
+            put_number(g.edges[i][j] as u64, 4, &mut out)?;
+        }
+    }
+    for j in 0..f.edges {
+        put_column(&g.edge_features, j, &mut out)?;
+    }
+    if places_for(&f) == None {
+        put_number(g.root as u64, 4, &mut out)?;
+    }
+    Ok(out)
+}
+
+pub fn decoded(f: &Form, v: &Value, generated: bool) -> Result<Graphs, Failure> {
+    if v.nodes.len() == 0 {
+        return Ok(Graphs { graphs: vec_new(), inputs: None });
+    }
+    rows(&f, &v, generated)
+}
+
+fn rows(f: &Form, v: &Value, generated: bool) -> Result<Graphs, Failure>
+    uses alloc
+{
+    let mut graphs: Vec<Graph> = vec_new();
+    let mut arguments: Vec<Vec<u8>> = vec_new();
+    let mut nodes: Vec<usize> = vec_new();
+    let mut steps: Vec<usize> = vec_new();
+    if v.nodes.len() > 0 {
+        let rows = count(&v, 0);
+        let mut left: usize = ELEMENTS;
+        let mut at: usize = 1;
+        for i in 0..rows {
+            let g = graph(&f, &v, at, i, &mut left)?;
+            let own = argument(&f, &g)?;
+            put(&mut arguments, own)?;
+            put(&mut nodes, g.nodes.len())?;
+            put(&mut graphs, g)?;
+            at = after(&v, at);
+        }
+        if f.steps {
+            // A wrong graph in a later row is the error to report, so this is a pass of its own.
+            at = 1;
+            for i in 0..rows {
+                let n = number_of_steps(&v, at, i)?;
+                if i < arguments.len() {
+                    put_number(n, 8, &mut arguments[i])?;
+                }
+                put(&mut steps, n as usize)?;
+                at = after(&v, at);
+            }
+        }
+    }
+    let mut name = Buffer::new();
+    put_name(&v, &mut name);
+    let name = closed(name)?;
+    let own = Inputs {
+        arguments: arguments,
+        nodes: nodes,
+        limits: if f.steps { Some(steps) } else { None },
+        digest: name,
+        generated: generated,
+    };
+    Ok(Graphs { graphs: graphs, inputs: Some(own) })
+}
+
+/// The entry `steps` of the row at node `k`.
+pub fn number_of_steps(v: &Value, k: usize, i: usize) -> Result<u64, Failure> {
+    if k < v.nodes.len() {
+        match unsigned(&v, entry(&v, k, "steps")) {
+            Some(n) => {
+                return Ok(n);
+            }
+            None => {}
+        }
+    }
+    let mut b = Buffer::new();
+    b.text("expected unsigned integer steps at input ");
+    b.uint(i as u64);
+    let e = described(Error::Shape, b);
+    Err(e)
+}
+
+/// Append a list of `rows` lists with `width` drawn bytes.
+fn put_drawn(rows: u64, width: usize, range: u64, state: &mut u64, b: &mut Buffer)
+    uses alloc
+{
+    b.byte(91);
+    for i in 0..rows {
+        if i > 0 {
+            b.byte(44);
+        }
+        b.byte(91);
+        for j in 0..width {
+            if j > 0 {
+                b.byte(44);
+            }
+            let x = index(&mut state, range);
+            b.uint(x);
+        }
+        b.byte(93);
+    }
+    b.byte(93);
+}
+
+/// The number of steps of a generated row.
+fn drawn_steps(i: u64) -> u64 {
+    let all: [u64; 8] = [0, 1, 2, 7, 255, 256, 257, 513];
+    all[(i % 8) as usize]
+}
+
+/// The text of graph `i`. The numbers are drawn in the order of the Rust learner: the vertices, the
+/// edges, the root, the ends of each edge, and the features.
+fn drawn_row(f: &Form, i: u64, state: &mut u64) -> Result<Vec<u8>, Failure>
+    uses alloc
+{
+    let most = places_for(&f);
+    let mut n: u64 = 1;
+    if i > 0 {
+        let more = index(&mut state, 14);
+        n = 2 +% more;
+    }
+    match most {
+        Some(c) => if n > c as u64 {
+            n = c as u64;
+        },
+        None => {}
+    }
+    let mut m: u64 = 0;
+    if i > 0 {
+        m = index(&mut state, 2 *% n +% 1);
+    }
+    let root = index(&mut state, n);
+    let mut b = Buffer::new();
+    b.text("{\"edges\":[");
+    for j in 0..m {
+        if j > 0 {
+            b.byte(44);
+        }
+        let from = index(&mut state, n);
+        let mut to = root;
+        if j % 3 != 0 {
+            to = index(&mut state, n);
+        }
+        b.byte(91);
+        b.uint(from);
+        b.byte(44);
+        b.uint(to);
+        b.byte(93);
+    }
+    let range: u64 = if i % 4 == 0 { 256 } else { 32 };
+    b.text("],\"nodes\":");
+    put_drawn(n, f.nodes, range, &mut state, &mut b);
+    if most == None {
+        b.text(",\"root\":");
+        b.uint(root);
+    }
+    if f.edges > 0 {
+        b.text(",\"edge_features\":");
+        put_drawn(m, f.edges, range, &mut state, &mut b);
+    }
+    if f.steps {
+        b.text(",\"steps\":");
+        b.uint(drawn_steps(i));
+    }
+    b.byte(125);
+    closed(b)
+}
+
+fn drawn(f: &Form, n: u64) -> Result<Vec<u8>, Failure>
+    uses alloc
+{
+    let mut state = seed();
+    let mut out: Vec<u8> = vec_new();
+    put(&mut out, 91)?;
+    for i in 0..n {
+        if i > 0 {
+            put(&mut out, 44)?;
+        }
+        let row = drawn_row(&f, i, &mut state)?;
+        join(&mut out, &row)?;
+    }
+    put(&mut out, 93)?;
+    Ok(out)
+}
+
+fn loaded(f: &Form, from: Source) -> Result<Graphs, Failure>
+    uses alloc
+{
+    let mut generated = false;
+    let text = match from {
+        Source::Text(s) => s,
+        Source::Drawn(n) => {
+            if n > ROWS as u64 {
+                let e = refuse(
+                    Error::Domain,
+                    "variable inputs require --inputs FILE or --samples N (2..=4096)",
+                );
+                return Err(e);
+            }
+            generated = true;
+            drawn(&f, n)?
+        }
+        Source::Neither => {
+            let e = refuse(
+                Error::Domain,
+                "variable inputs require --inputs FILE or --samples N (2..=4096)",
+            );
+            return Err(e);
+        }
+    };
+    let v = listed(&text)?;
+    decoded(&f, &v, generated)
+}
+
+pub fn load(f: &Option<Form>, from: Source) -> Result<Graphs, Failure> {
+    match f {
+        Some(own) => loaded(&own, from),
+        None => Err(plain(Error::Shape)),
+    }
+}

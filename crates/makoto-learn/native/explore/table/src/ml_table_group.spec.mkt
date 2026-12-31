@@ -1,0 +1,95 @@
+use ml_error::Error;
+use ml_table::{Column, Table, sound};
+use ml_vec::within;
+
+/// Rows divided into groups `0..firsts.len()`. `codes[i]` is the group of row `i`, and
+/// `firsts[g]` the first row of group `g`.
+pub struct Groups {
+    pub codes: Vec<usize>,
+    pub firsts: Vec<usize>,
+}
+
+/// Every group of a row exists, and so does every first row.
+pub spec fn grouped(g: Groups) -> bool {
+    within(g.codes@, g.firsts.len()) && within(g.firsts@, g.codes.len())
+}
+
+/// Give rows with equal cells the same group, and number the groups in the order of
+/// `ml_table_order::keys`. Missing cells form a group of their own, which comes last.
+pub fn ranked(c: &Column) -> Result<Groups, Error>
+    uses alloc
+    ensures match result {
+        Ok(g) => grouped(g),
+        Err(_) => true,
+    }
+    ensures match result {
+        Ok(g) => g.codes.len() == c.valid.len(),
+        Err(_) => true,
+    };
+
+/// The groups of rows that agree in both `a` and `b`, in the order of `a` and then of `b`.
+/// `Error::Shape` when the numbers of rows differ.
+pub fn crossed(a: &Groups, b: &Groups) -> Result<Groups, Error>
+    uses alloc
+    ensures match result {
+        Ok(g) => grouped(g),
+        Err(_) => true,
+    }
+    ensures match result {
+        Ok(g) => g.codes.len() == a.codes.len(),
+        Err(_) => true,
+    };
+
+example crossed(
+    Groups { codes: [0, 0, 1], firsts: [0, 2] },
+    Groups { codes: [1, 0, 0], firsts: [1, 0] },
+) == Ok(Groups { codes: [1, 0, 2], firsts: [1, 0, 2] });
+example crossed(
+    Groups { codes: [0, 0, 1], firsts: [0, 2] },
+    Groups { codes: [1, 0, 0], firsts: [1, 0] },
+) != Ok(Groups { codes: [1, 0], firsts: [1, 0] });
+
+/// The groups of rows that agree in all the given columns, in sorted order. Without columns
+/// all rows are one group. `Error::Domain` when a position is no column of `t`.
+pub fn group(t: &Table, columns: &[usize]) -> Result<Groups, Error>
+    uses alloc
+    ensures match result {
+        Ok(g) => grouped(g),
+        Err(_) => true,
+    }
+    ensures match result {
+        Ok(g) => g.codes.len() == t.rows,
+        Err(_) => true,
+    };
+
+/// The number of rows in each group.
+pub fn sizes(g: &Groups) -> Result<Vec<usize>, Error>
+    uses alloc
+    ensures match result {
+        Ok(v) => v.len() == g.firsts.len(),
+        Err(_) => true,
+    };
+
+example sizes(Groups { codes: [0, 1, 0], firsts: [0, 1] }) == Ok([2, 1]);
+example sizes(Groups { codes: [0, 1, 0], firsts: [0, 1] }) != Ok([2]);
+
+/// The rows group by group, each group in the order of the table. Group `g` has the entries
+/// `starts[g]..starts[g + 1]` of `rows`.
+pub struct Members {
+    pub rows: Vec<usize>,
+    pub starts: Vec<usize>,
+}
+
+pub fn members(g: &Groups) -> Result<Members, Error>
+    uses alloc
+    ensures match result {
+        Ok(m) => m.rows.len() == g.codes.len() && m.starts.len() == g.firsts.len() + 1,
+        Err(_) => true,
+    };
+
+example members(Groups { codes: [0, 1, 0], firsts: [0, 1] }) == Ok(
+    Members { rows: [0, 2, 1], starts: [0, 2, 3] },
+);
+example members(Groups { codes: [0, 1, 0], firsts: [0, 1] }) != Ok(
+    Members { rows: [0, 2, 1], starts: [0, 2] },
+);

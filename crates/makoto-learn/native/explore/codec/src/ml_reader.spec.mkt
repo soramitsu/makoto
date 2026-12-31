@@ -1,0 +1,91 @@
+use ml_decode::Code;
+use ml_error::Error;
+
+/// Bits read and not used yet: `count` of them, with the next one lowest in `word`. `at` is
+/// the position of the next byte.
+#[derive(Copy)]
+pub struct Reader {
+    pub at: usize,
+    pub word: u64,
+    pub count: u32,
+}
+
+/// `r` reads `n` bytes. It never holds more bits than it has read.
+pub spec fn sane(r: Reader, n: int) -> bool {
+    r.at <= n && r.count <= 64 && r.count <= 8 * r.at
+}
+
+/// The bits of `n` bytes that are not used yet.
+pub spec fn left(r: Reader, n: int) -> int {
+    8 * (n - r.at) + r.count
+}
+
+/// The position of the first byte without a used bit. A stored block and the data behind a
+/// stream begin there.
+pub fn place(r: Reader) -> usize
+    requires r.count <= 8 * r.at
+    ensures result <= r.at && 8 * result >= 8 * r.at - r.count;
+
+example place(Reader { at: 4, word: 0, count: 17 }) == 2;
+example place(Reader { at: 4, word: 0, count: 17 }) != 5;
+
+/// The position of the byte with the next unused bit, to name in an error.
+pub fn near(r: Reader) -> usize
+    requires r.count <= 8 * r.at && r.count <= 64
+    ensures result <= r.at;
+
+example near(Reader { at: 4, word: 0, count: 17 }) == 1;
+example near(Reader { at: 4, word: 0, count: 17 }) != 5;
+
+/// Read `n` bits as a number, the first one lowest.
+pub fn bits(r: &mut Reader, data: &[u8], n: u32) -> Result<u32, Error>
+    requires sane(r, data.len()) && 1 <= n && n <= 16
+    ensures sane(r, data.len())
+    ensures left(r, data.len()) <= left(old(r), data.len())
+    ensures is_ok(result) ==> left(r, data.len()) < left(old(r), data.len());
+
+example bits(
+    Reader { at: 0, word: 0, count: 0 } => Reader { at: 1, word: 1, count: 5 },
+    [13],
+    3,
+) == Ok(5);
+example bits(
+    Reader { at: 0, word: 0, count: 0 } => Reader { at: 0, word: 0, count: 0 },
+    [13],
+    3,
+) != Ok(5);
+
+/// Read one symbol of a code.
+pub fn symbol(r: &mut Reader, data: &[u8], code: &Code) -> Result<u32, Error>
+    requires sane(r, data.len())
+    ensures sane(r, data.len())
+    ensures left(r, data.len()) <= left(old(r), data.len())
+    ensures is_ok(result) ==> left(r, data.len()) < left(old(r), data.len());
+
+example symbol(
+    Reader { at: 0, word: 0, count: 0 } => Reader { at: 1, word: 0, count: 7 },
+    [0],
+    Code { short: [33u16; 1024], symbols: [0u16; 288], ends: [0u32; 16], offsets: [0u32; 16] },
+) == Ok(2);
+example symbol(
+    Reader { at: 0, word: 0, count: 0 } => Reader { at: 0, word: 0, count: 0 },
+    [0],
+    Code { short: [33u16; 1024], symbols: [0u16; 288], ends: [0u32; 16], offsets: [0u32; 16] },
+) != Ok(2);
+
+/// The value of a symbol with the base and extra bits in `step`.
+pub fn counted(r: &mut Reader, data: &[u8], step: u32) -> Result<usize, Error>
+    requires sane(r, data.len())
+    ensures sane(r, data.len())
+    ensures left(r, data.len()) <= left(old(r), data.len());
+
+example counted(
+    Reader { at: 0, word: 0, count: 0 } => Reader { at: 1, word: 1, count: 6 },
+    [7],
+    178,
+) == Ok(14);
+example counted(
+    Reader { at: 0, word: 0, count: 0 } => Reader { at: 2, word: 1, count: 6 },
+    [7],
+    178,
+) != Ok(14);

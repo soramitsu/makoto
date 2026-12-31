@@ -1,0 +1,129 @@
+use ml_pow::pow;
+use ml_real::{max, min};
+use ml_vec::push;
+
+fn number(xs: &[f64], i: usize) -> f64 {
+    if i < xs.len() { xs[i] } else { 0.0 / 0.0 }
+}
+
+pub fn share_at(z: &[f64], cols: usize, level: f64, near: f64) -> f64 {
+    let mut flat: usize = 0;
+    let mut all: usize = 0;
+    for i in 0..z.len() {
+        // Cell `i` has its first corner at value `i`, unless that is the last one of its row.
+        if cols > 0 && i % cols +% 1 < cols && i < z.len() -% cols && cols < z.len() {
+            let a = z[i] - level;
+            let b = number(&z, i +% 1) - level;
+            let c = number(&z, i +% cols) - level;
+            let d = number(&z, i +% cols +% 1) - level;
+            let sum = a + b + c + d;
+            if sum - sum == 0.0 {
+                all = all +% 1;
+                if max(max(f64_abs(a), f64_abs(b)), max(f64_abs(c), f64_abs(d))) <= near {
+                    flat = flat +% 1;
+                }
+            }
+        }
+    }
+    if all == 0 { 0.0 } else { flat as% f64 / all as% f64 }
+}
+
+/// The least finite height, or the greatest one with its sign changed if `sign` is -1.
+fn least(z: &[f64], sign: f64) -> f64 {
+    let mut out: f64 = 1.0 / 0.0;
+    for i in 0..z.len() {
+        if z[i] - z[i] == 0.0 {
+            out = min(out, sign * z[i]);
+        }
+    }
+    out
+}
+
+/// The smallest round step that is no less than `x`.
+fn round_step(x: f64) -> f64 {
+    let mut power = f64_floor(ml_log::log10(x)) - 1.0;
+    for i in 0..4u32 {
+        // Powers above 1 are whole, and those below are the nearest numbers to a fraction.
+        let ten = if power >= 0.0 { pow(10.0, power) } else { 1.0 / pow(10.0, 0.0 - power) };
+        let steps = [1.0, 2.0, 2.5, 5.0];
+        for k in 0..4usize {
+            if steps[k] * ten >= x {
+                return steps[k] * ten;
+            }
+        }
+        power = power + 1.0;
+    }
+    x
+}
+
+fn levels_at(low: f64, high: f64, step: f64, shift: f64) -> Result<Vec<f64>, Error>
+    uses alloc
+{
+    let mut out: Vec<f64> = vec_new();
+    let first = f64_floor(low / step) - 1.0;
+    for i in 0..1100usize {
+        let x = (first + i as% f64 + shift) * step;
+        if x > low && x < high {
+            push(&mut out, x)?;
+        }
+    }
+    Ok(out)
+}
+
+/// The largest share of cells that lie flat at one of the levels.
+fn worst(z: &[f64], cols: usize, levels: &[f64], near: f64) -> f64 {
+    let mut out: f64 = 0.0;
+    for i in 0..levels.len() {
+        out = max(out, share_at(&z, cols, levels[i], near));
+    }
+    out
+}
+
+pub fn chosen(z: &[f64], cols: usize, about: usize) -> Result<Vec<f64>, Error> {
+    if about == 0 || about > 1000 {
+        return Err(Error::Domain);
+    }
+    let low = least(&z, 1.0);
+    let high = 0.0 - least(&z, -1.0);
+    let mut best: Vec<f64> = vec_new();
+    let range = high - low;
+    if !(range > 0.0) || !(range < 1.0 / 0.0) {
+        return Ok(best);
+    }
+    let step = round_step(range / about as% f64);
+    let shifts = if low < 0.0 && high > 0.0 {
+        [0.5, 0.25, 0.75, 0.0]
+    } else {
+        [0.0, 0.5, 0.25, 0.75]
+    };
+    let mut least_share: f64 = 2.0;
+    for i in 0..4usize {
+        let own = levels_at(low, high, step, shifts[i])?;
+        let share = worst(&z, cols, &own, FLAT * step);
+        if share < least_share && least_share > SHARE {
+            least_share = share;
+            best = own;
+        }
+    }
+    Ok(best)
+}
+
+pub fn flat_levels(z: &[f64], cols: usize, levels: &[f64]) -> usize {
+    let mut step = (0.0 - least(&z, -1.0) - least(&z, 1.0)) / 10.0;
+    for i in 0..levels.len() {
+        if i > 0 {
+            step = if i == 1 {
+                levels[i] - number(&levels, i -% 1)
+            } else {
+                min(step, levels[i] - number(&levels, i -% 1))
+            };
+        }
+    }
+    let mut out: usize = 0;
+    for i in 0..levels.len() {
+        if share_at(&z, cols, levels[i], FLAT * step) > SHARE {
+            out = out +% 1;
+        }
+    }
+    out
+}

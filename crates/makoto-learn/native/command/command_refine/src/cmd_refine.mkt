@@ -1,0 +1,312 @@
+use cmd_claim::{Proved, entry, prove};
+use cmd_edit::{Family, Found, edits, put_family, too_large};
+use cmd_expression::Signature;
+use cmd_host::{Class, finish, publish, refuse, status};
+use cmd_subject::read;
+use cmd_timing::{Timed, Timing, time};
+use cmd_trial::{Frozen, Trial, attempt, freeze};
+use cmd_value::{field, put_key, put_list, put_map, put_text};
+use ml_buffer::Buffer;
+use ml_float_format::{fixed, python};
+
+pub fn refine(args: &[Vec<u8>], r: Request, path: &[u8]) -> Result<(), Error> {
+    let done = if r.action == Action::Synthesize {
+        synthesized(&args, r, &path)
+    } else {
+        existing(&args, r, &path)
+    };
+    match done {
+        Ok(_) => Ok(()),
+        Err(e) => if e == Error::Memory { Err(Error::Memory) } else { Err(Error::Io(-5)) },
+    }
+}
+
+fn put_argument(args: &[Vec<u8>], i: usize, b: &mut Buffer)
+    uses alloc
+{
+    if i < args.len() {
+        b.text(&args[i]);
+    }
+}
+
+/// What the measurements say, for people.
+fn put_timing(t: Timing, b: &mut Buffer)
+    uses alloc
+{
+    let style = python();
+    b.text("Observed batch averages over ");
+    b.uint(t.rows);
+    b.text(" rows, median ");
+    fixed(&mut b, t.median, 3, &style);
+    b.text(" ns/call and maximum ");
+    fixed(&mut b, t.maximum, 3, &style);
+    b.text(" ns/call. These measurements give no per-call guarantee.\n");
+    match t.longest {
+        Some(ns) => {
+            b.text("Longest individually timed candidate call was ");
+            b.uint(ns);
+            b.text(" ns on the supplied rows.\n");
+        }
+        None => {}
+    }
+}
+
+/// End the command with this reason.
+fn fail(reason: &[u8]) -> Result<(), Error>
+    uses io, alloc
+{
+    refuse(&reason)?;
+    finish(Class::Failure)
+}
+
+/// The best body so far.
+struct Best {
+    number: usize,
+    /// The bits of its score, of which the smaller one wins.
+    score: u64,
+    timing: Option<Timing>,
+    sentence: Vec<u8>,
+}
+
+/// The score of a body that is not measured. The host counts the tokens, and a count that has no
+/// exact float is worse than every other one.
+fn size(tokens: u64) -> u64 {
+    if tokens > 9007199254740992 {
+        return f64_to_bits(1.0 / 0.0);
+    }
+    f64_to_bits(tokens as f64)
+}
+
+/// Have body `number` proved, and measured when there are rows. A refusal leaves its reason in
+/// `why`.
+fn evaluate(body: &[u8], number: usize, measured: bool, why: &mut Vec<u8>) -> Result<
+    Option<Best>,
+    Error,
+>
+    uses io, alloc
+{
+    let tried = attempt(&body)?;
+    let mut score: u64 = 0;
+    let sentence = match tried {
+        Trial::Proved(tokens, s) => {
+            score = size(tokens);
+            s
+        }
+        Trial::Rejected(reason) => {
+            why = reason;
+            return Ok(None);
+        }
+    };
+    if !measured {
+        return Ok(Some(Best { number: number, score: score, timing: None, sentence: sentence }));
+    }
+    let timed = time(number as u64)?;
+    match timed {
+        Timed::Done(t) => Ok(
+            Some(Best { number: number, score: t.median, timing: Some(t), sentence: sentence }),
+        ),
+        Timed::Refused(reason) => {
+            why = reason;
+            Ok(None)
+        }
+    }
+}
+
+/// Tell the user why a body was refused.
+fn rejected(f: Family, why: &[u8]) -> Result<(), Error>
+    uses io, alloc
+{
+    let mut b = Buffer::new();
+    b.text("Rejected ");
+    put_family(&mut b, f);
+    b.text(": ");
+    b.text(&why);
+    let line = b.finish()?;
+    status(&line)
+}
+
+/// The families of the bodies as the report of the search.
+fn report(found: &Found) -> Result<Vec<u8>, Error>
+    uses alloc
+{
+    let mut b = Buffer::new();
+    put_map(&mut b, 1);
+    put_key(&mut b, "attempts");
+    put_list(&mut b, found.families.len());
+    for i in 0..found.families.len() {
+        put_map(&mut b, 1);
+        put_key(&mut b, "family");
+        let mut name = Buffer::new();
+        put_family(&mut name, found.families[i]);
+        let text = name.finish()?;
+        put_text(&mut b, &text);
+    }
+    b.finish()
+}
+
+/// Try the bodies in their order.
+fn best_of(found: &Found, measured: bool, why: &mut Vec<u8>) -> Result<Option<Best>, Error>
+    uses io, alloc
+{
+    let mut best: Option<Best> = None;
+    let mut score: f64 = 1.0 / 0.0;
+    for i in 0..found.bodies.len() {
+        let one = evaluate(&found.bodies[i], i, measured, &mut why)?;
+        match one {
+            Some(b) => if f64_from_bits(b.score) < score {
+                score = f64_from_bits(b.score);
+                best = Some(b);
+            },
+            None => if i < found.families.len() {
+                rejected(found.families[i], &why)?;
+            },
+        }
+    }
+    Ok(best)
+}
+
+/// Search among changes of the body of the first function.
+fn synthesized(args: &[Vec<u8>], r: Request, path: &[u8]) -> Result<(), Error>
+    uses io, alloc
+{
+    let start = freeze()?;
+    let answer = match start {
+        Frozen::Package(v) => v,
+        Frozen::Stopped(class) => {
+            return finish(class);
+        }
+    };
+    if r.item >= args.len() || r.target >= args.len() {
+        return Err(Error::Io(-5));
+    }
+    let opened = read(&answer, &args[r.item], &args[r.target], false)?;
+    let subject = match opened {
+        Ok(s) => s,
+        Err(reason) => {
+            return fail(&reason);
+        }
+    };
+    let large = too_large(&subject)?;
+    if large {
+        return fail("baseline too large for refinement synthesis");
+    }
+    let at = match field(&answer, 0, "function") {
+        Some(k) => k,
+        None => 0,
+    };
+    let unread = entry(&answer, "rows")?;
+    let types = Signature { answer: answer, at: at };
+    let mut found = Found { families: vec_new(), bodies: vec_new() };
+    edits(&subject, &types, &mut found)?;
+    match unread {
+        Some(reason) => {
+            return fail(&reason);
+        }
+        None => {}
+    }
+    let mut b = Buffer::new();
+    b.text("no replacement body found");
+    let mut why = b.finish()?;
+    let chosen = best_of(&found, r.inputs != 0, &mut why)?;
+    let best = match chosen {
+        Some(b) => b,
+        None => {
+            let mut b = Buffer::new();
+            b.text("no proposal passed refinement and validation (");
+            b.text(&why);
+            b.text(")");
+            let reason = b.finish()?;
+            return fail(&reason);
+        }
+    };
+    written(&args, r, &path, &found, &best)
+}
+
+/// The claim, which has to be the first line of the text for people.
+fn put_claim(args: &[Vec<u8>], r: Request, sentence: &[u8], b: &mut Buffer)
+    uses alloc
+{
+    put_argument(&args, r.item, &mut b);
+    b.text(" → ");
+    put_argument(&args, r.target, &mut b);
+    b.text(". ");
+    b.text(&sentence);
+    b.byte(10);
+}
+
+/// Publish the best body.
+fn written(args: &[Vec<u8>], r: Request, path: &[u8], found: &Found, best: &Best) -> Result<
+    (),
+    Error,
+>
+    uses io, alloc
+{
+    let mut b = Buffer::new();
+    put_claim(&args, r, &best.sentence, &mut b);
+    b.text("Selected \"");
+    if best.number < found.families.len() {
+        put_family(&mut b, found.families[best.number]);
+    }
+    b.text("\" from ");
+    b.uint(found.families.len() as u64);
+    b.text(" proposals.\n");
+    match best.timing {
+        Some(t) => put_timing(t, &mut b),
+        None => {}
+    }
+    b.text("Checked package, learn.json and synthesis.json written to ");
+    b.text(&path);
+    b.byte(10);
+    let text = b.finish()?;
+    let families = report(&found)?;
+    send(best.number as u64, &families, &text)
+}
+
+/// Hand over the report and the text, and end the command.
+fn send(number: u64, families: &[u8], text: &[u8]) -> Result<(), Error>
+    uses io, alloc
+{
+    let stopped = publish(number, &families, &text)?;
+    match stopped {
+        Some(class) => finish(class),
+        None => finish(Class::Success),
+    }
+}
+
+/// The only proposal is the function as it is.
+fn existing(args: &[Vec<u8>], r: Request, path: &[u8]) -> Result<(), Error>
+    uses io, alloc
+{
+    let proved = prove()?;
+    let sentence = match proved {
+        Proved::Sentence(s) => s,
+        Proved::Stopped(class) => {
+            return finish(class);
+        }
+    };
+    let timed = time(0)?;
+    let timing = match timed {
+        Timed::Done(t) => t,
+        Timed::Refused(reason) => {
+            refuse(&reason)?;
+            return finish(Class::Failure);
+        }
+    };
+    let mut b = Buffer::new();
+    put_claim(&args, r, &sentence, &mut b);
+    put_timing(timing, &mut b);
+    b.text("Checked package, learn.json and latency.json written to ");
+    b.text(&path);
+    b.byte(10);
+    let text = b.finish()?;
+    // The host adds what it knows about the attempt.
+    let mut b = Buffer::new();
+    put_map(&mut b, 1);
+    put_key(&mut b, "attempts");
+    put_list(&mut b, 1);
+    put_map(&mut b, 1);
+    put_key(&mut b, "family");
+    put_text(&mut b, "existing");
+    let report = b.finish()?;
+    send(0, &report, &text)
+}

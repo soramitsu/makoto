@@ -1,0 +1,224 @@
+use learn_minimize_big_int::{bits, floor, max, min};
+use learn_minimize_big_run::{coordinate, input, probe, range, value};
+use learn_minimize_big_shared::{add, lost, same};
+use learn_minimize_big_types::Observation;
+
+fn shift(x: &mut [BigInt], m: Move, t: BigInt) -> bool
+    ensures x.len() == old(x).len()
+{
+    if m.axis >= x.len() {
+        return false;
+    }
+    x[m.axis] = x[m.axis] + t * m.size;
+    true
+}
+
+pub fn place(base: &[BigInt], dir: &[Move], t: BigInt) -> Result<Vec<BigInt>, Halt> {
+    let mut x = same(&base)?;
+    for i in 0..dir.len()
+        invariant x.len() == base.len()
+    {
+        let ok: bool = shift(&mut x, dir[i], t);
+        if !ok {
+            return Err(lost());
+        }
+    }
+    Ok(x)
+}
+
+pub fn raise(x: &mut Vec<BigInt>, j: usize, d: BigInt) -> Result<(), Halt> {
+    let ok: bool = shift(&mut x, Move { axis: j, size: 1 }, d);
+    if ok { Ok(()) } else { Err(lost()) }
+}
+
+pub fn axis_of(p: &Path) -> Result<usize, Halt> {
+    if p.dir.len() == 0 {
+        return Err(lost());
+    }
+    Ok(p.dir[0].axis)
+}
+
+pub fn level(r: &Run) -> Result<BigInt, Halt> {
+    match r.gain {
+        None => match r.target {
+            Some(t) => Ok(t),
+            None => Ok(0),
+        },
+        Some(gain) => {
+            let y = value(&r, r.best)?;
+            Ok(y - (gain >> 2) - 1)
+        }
+    }
+}
+
+/// Whether two rows agree in every coordinate except `j`.
+fn aligned(a: &[BigInt], b: &[BigInt], j: usize) -> bool {
+    if a.len() != b.len() || j >= a.len() {
+        return false;
+    }
+    for i in 0..a.len() {
+        if i != j && a[i] != b[i] {
+            return false;
+        }
+    }
+    true
+}
+
+/// The measurements on the line through `base` along coordinate `j`.
+fn crossed(rows: &[Observation], base: &[BigInt], j: usize) -> Result<Vec<Knot>, Halt>
+    uses alloc
+{
+    let mut knots: Vec<Knot> = vec_new();
+    for i in 0..rows.len() {
+        if aligned(&rows[i].input, &base, j) && j < base.len() && j < rows[i].input.len() {
+            add(&mut knots, Knot { t: rows[i].input[j] - base[j], y: rows[i].value })?;
+        }
+    }
+    Ok(knots)
+}
+
+pub fn axis(r: &Run, from: usize, j: usize) -> Result<Path, Halt> {
+    if from >= r.observations.len() {
+        return Err(lost());
+    }
+    let base = same(&r.observations[from].input)?;
+    let knots = crossed(&r.observations, &base, j)?;
+    let mut line = Line::new(knots)?;
+    let toward = level(&r)?;
+    line.toward(toward);
+    let mut dir: Vec<Move> = vec_new();
+    add(&mut dir, Move { axis: j, size: 1 })?;
+    Ok(Path { base: base, dir: dir, line: line })
+}
+
+pub fn along(r: &Run, from: usize, dir: Vec<Move>) -> Result<Path, Halt> {
+    if from >= r.observations.len() {
+        return Err(lost());
+    }
+    let base = same(&r.observations[from].input)?;
+    let mut knots: Vec<Knot> = vec_new();
+    add(&mut knots, Knot { t: 0, y: r.observations[from].value })?;
+    let mut line = Line::new(knots)?;
+    let toward = level(&r)?;
+    line.toward(toward);
+    Ok(Path { base: base, dir: dir, line: line })
+}
+
+/// The multiples of `size` that keep `x` in the interval.
+fn room(w: Interval, x: BigInt, size: BigInt) -> Interval {
+    if size > 0 {
+        Interval { lo: -floor(x - w.lo, size), hi: floor(w.hi - x, size) }
+    } else {
+        Interval { lo: -floor(w.hi - x, -size), hi: floor(x - w.lo, -size) }
+    }
+}
+
+pub fn limits(r: &Run, base: &[BigInt], dir: &[Move]) -> Result<Interval, Halt> {
+    if dir.len() == 0 {
+        return Err(lost());
+    }
+    let mut all: Interval = Interval { lo: 0, hi: 0 };
+    for i in 0..dir.len() {
+        let j: usize = dir[i].axis;
+        let w = range(&r, j)?;
+        if j >= base.len() {
+            return Err(lost());
+        }
+        let one: Interval = room(w, base[j], dir[i].size);
+        all = if i == 0 {
+            one
+        } else {
+            Interval { lo: max(all.lo, one.lo), hi: min(all.hi, one.hi) }
+        };
+    }
+    Ok(all)
+}
+
+pub fn step<O: Objective>(r: &mut Run, o: &mut O, p: &mut Path) -> Result<bool, Halt> {
+    let w = limits(&r, &p.base, &p.dir)?;
+    let next = p.line.next(w.lo, w.hi);
+    let t: BigInt = match next {
+        Some(t) => t,
+        None => {
+            return Ok(false);
+        }
+    };
+    let x = place(&p.base, &p.dir, t)?;
+    let i = probe(&mut r, &mut o, x)?;
+    let y = value(&r, i)?;
+    p.line.record(t, y)?;
+    Ok(true)
+}
+
+pub fn follow<O: Objective>(r: &mut Run, o: &mut O, p: &mut Path, effort: usize) -> Result<
+    (),
+    Halt,
+> {
+    if p.dir.len() == 0 && effort > 0 {
+        return Err(lost());
+    }
+    for _ in 0..effort {
+        let more = step(&mut r, &mut o, &mut p)?;
+        if !more {
+            break;
+        }
+    }
+    Ok(())
+}
+
+/// The coordinates that changed between two observations.
+fn moved(r: &Run, from: usize, to: usize) -> Result<Vec<Move>, Halt>
+    uses alloc
+{
+    let mut out: Vec<Move> = vec_new();
+    for a in 0..r.axes.len() {
+        let j: usize = r.axes[a];
+        let new = coordinate(&r, to, j)?;
+        let was = coordinate(&r, from, j)?;
+        if new != was {
+            add(&mut out, Move { axis: j, size: new - was })?;
+        }
+    }
+    Ok(out)
+}
+
+/// The moves without their lowest bits beyond 32 significant ones of the largest.
+fn coarser(all: &[Move]) -> Result<Vec<Move>, Halt>
+    uses alloc
+{
+    let mut most: u64 = 0;
+    for i in 0..all.len() {
+        let b: u64 = bits(all[i].size);
+        if b > most {
+            most = b;
+        }
+    }
+    let mut out: Vec<Move> = vec_new();
+    let drop: u64 = if most > 32 { most - 32 } else { 0 };
+    if drop > 0xffffffff {
+        return Err(lost());
+    }
+    for i in 0..all.len() {
+        let size: BigInt = all[i].size >> (drop as u32);
+        if size != 0 {
+            add(&mut out, Move { axis: all[i].axis, size: size })?;
+        }
+    }
+    Ok(out)
+}
+
+pub fn stride<O: Objective>(r: &mut Run, o: &mut O, from: usize, effort: usize) -> Result<
+    (),
+    Halt,
+> {
+    if r.axes.len() == 0 {
+        return Ok(());
+    }
+    let all = moved(&r, from, r.best)?;
+    if all.len() == 0 {
+        return Ok(());
+    }
+    let dir = coarser(&all)?;
+    let mut path = along(&r, r.best, dir)?;
+    follow(&mut r, &mut o, &mut path, effort)
+}

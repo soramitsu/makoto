@@ -1,0 +1,360 @@
+use cases_land::{CORNER, DIRECTION, ENDS, FINE, Land, MASKED, explore, land};
+use cases_look::{
+    Look,
+    at,
+    begins,
+    compute,
+    cost_at,
+    count,
+    equal_points,
+    even,
+    exact,
+    moved,
+    part,
+    repeated,
+    row,
+    row_is,
+    travel,
+};
+use learn_failure::{cloned, made};
+use learn_minimize_big_shared::Stop;
+
+pub fn local_tests(r: &mut Report, run: bool) -> Result<bool, Failure> {
+    if run {
+        each(&mut r)?;
+    }
+    Ok(run)
+}
+
+fn each(r: &mut Report) -> Result<(), Failure>
+    uses io, alloc
+{
+    balanced_probes_recover_a_joint_direction_from_small_cost_differences(&mut r)?;
+    uninformative_mixed_probes_return_to_local_search(&mut r)?;
+    smaller_probes_find_a_direction_when_coarse_steps_all_climb(&mut r)?;
+    offset_sweep_reuses_the_corner_only_while_measuring_contrasts(&mut r)?;
+    leaving_a_stalled_sweep_preserves_the_greedy_winner_and_prefix(&mut r)?;
+    wide_rough_search_slows_decay_only_after_large_variation(&mut r)?;
+    repeated_fine_probe_abandons_the_incomplete_direction(&mut r)?;
+    productive_wide_sweep_keeps_the_original_step(&mut r)?;
+    flat_projection_restarts_locally_without_losing_the_winner(&mut r)?;
+    productive_rough_search_postpones_the_projection(&mut r)?;
+    projection_rounded_to_the_center_does_not_charge_a_repeat(&mut r)?;
+    Ok(())
+}
+
+/// A power of two.
+fn pow2(n: u32) -> u128
+    requires n < 128
+{
+    1u128 <<% n
+}
+
+fn balanced_probes_recover_a_joint_direction_from_small_cost_differences(r: &mut Report) -> Result<
+    (),
+    Failure,
+>
+    uses io, alloc
+{
+    // The 40 movable columns use 64 rows and leave the other columns unused.
+    let some: [u128; 3] = [128, 0, 128];
+    let some_center: [u128; 3] = [64, 0, 64];
+    let some_target: [u128; 3] = [48, 0, 80];
+    let spans = repeated(&some, 20)?;
+    let center = repeated(&some_center, 20)?;
+    let target = repeated(&some_target, 20)?;
+    let base: u128 = u128::MAX - 100;
+    let mut o: Land = land(DIRECTION, base, 0);
+    o.mark = cloned(&target)?;
+    o.other = cloned(&center)?;
+    let m = explore(&mut r, &spans, 100, Some(base - 1), &mut o)?;
+    let part = explore(&mut r, &spans, 44, None, &mut o)?;
+    let mut good: bool = m.end.stop == Stop::Target && m.end.evaluations == 78;
+    good = good && equal_points(&m.end.input, &target) && begins(&part, &m, 44);
+    // 32 of the 64 rows on either side.
+    for j in 0..spans.len() {
+        if spans[j] > 0 {
+            let mut above: usize = 0;
+            let mut below: usize = 0;
+            for i in 13..77usize {
+                if at(&m, i, j) == 96 {
+                    above = above +% 1;
+                }
+                if at(&m, i, j) == 32 {
+                    below = below +% 1;
+                }
+            }
+            good = good && above == 32 && below == 32;
+        }
+    }
+    r.expect("balanced_probes_recover_a_joint_direction_from_small_cost_differences", good);
+    Ok(())
+}
+
+fn uninformative_mixed_probes_return_to_local_search(r: &mut Report) -> Result<(), Failure>
+    uses io, alloc
+{
+    let spans = made(63, 128u128)?;
+    // The cost depends on the largest distance from 64: 100 for 0, 101 for 6, 180 for 64.
+    let m = compute(
+        &mut r,
+        &spans,
+        79,
+        None,
+        "[ x k64 gap ]max [ x k64 gap ]max k6 gap [ x k64 gap ]max k64 gap k110 k180 if k101 if k100 if",
+        &spans,
+    )?;
+    let broad = made(63, 96u128)?;
+    let center = made(63, 64u128)?;
+    // The constant response gives a zero contrast. A fresh sample follows and then a probe of
+    // one axis.
+    let good: bool = row_is(&m, 13, &broad) && moved(&m, 78, &center) == 1 && m.end.value == 100;
+    r.expect("uninformative_mixed_probes_return_to_local_search", good);
+    Ok(())
+}
+
+fn smaller_probes_find_a_direction_when_coarse_steps_all_climb(r: &mut Report) -> Result<
+    (),
+    Failure,
+>
+    uses io, alloc
+{
+    let span: u128 = pow2(40);
+    let center: u128 = span / 2;
+    let target: u128 = center +% span / 8;
+    let some: [u128; 2] = [span, 0];
+    let spans = repeated(&some, 40)?;
+    let some_target: [u128; 2] = [target, 0];
+    let goal = repeated(&some_target, 40)?;
+    let mut o: Land = land(MASKED, target, center +% span / 160);
+    let m = explore(&mut r, &spans, 100, Some(1), &mut o)?;
+    let prefix = explore(&mut r, &spans, 40, None, &mut o)?;
+    let mut good: bool = m.end.stop == Stop::Target && m.end.evaluations == 54;
+    good = good && equal_points(&m.end.input, &goal) && begins(&prefix, &m, 40);
+    r.expect("smaller_probes_find_a_direction_when_coarse_steps_all_climb", good);
+    Ok(())
+}
+
+fn offset_sweep_reuses_the_corner_only_while_measuring_contrasts(r: &mut Report) -> Result<
+    (),
+    Failure,
+>
+    uses io, alloc
+{
+    let spans = made(132, 80_000u128)?;
+    let mut o: Land = land(CORNER, 0, 0);
+    let m = explore(&mut r, &spans, 180, None, &mut o)?;
+    let mut idle: usize = 0;
+    let mut good: bool = true;
+    for j in 0..132usize {
+        let start: u128 = at(&m, 3, j);
+        let still: bool = at(&m, 13, j) == 80_000;
+        let mut same: usize = 0;
+        let mut low: usize = 0;
+        for i in 13..141usize {
+            if at(&m, i, j) == 80_000 {
+                same = same +% 1;
+            }
+            if at(&m, i, j) == 4_000 {
+                low = low +% 1;
+            }
+        }
+        if still {
+            idle = idle +% 1;
+            good = good && same == 128 && at(&m, 141, j) == start;
+        } else {
+            good = good && low == 64 && at(&m, 141, j) == start +% 10_000;
+        }
+    }
+    r.expect("offset_sweep_reuses_the_corner_only_while_measuring_contrasts", good && idle == 5);
+    Ok(())
+}
+
+/// A land whose cost depends on how many coordinates are at an end of the axis. See `ENDS`.
+fn edges(span: u128, costs: &[u128]) -> Result<Land, Failure>
+    uses alloc
+{
+    let mut o: Land = land(ENDS, span, span / 2);
+    o.other = cloned(&costs)?;
+    Ok(o)
+}
+
+fn leaving_a_stalled_sweep_preserves_the_greedy_winner_and_prefix(r: &mut Report) -> Result<
+    (),
+    Failure,
+>
+    uses io, alloc
+{
+    let span: u128 = pow2(40);
+    let spans = made(40, span)?;
+    let center = made(40, span / 2)?;
+    let costs: [u128; 6] = [10, 9, 9, 0, 0, 11];
+    let mut o = edges(span, &costs)?;
+    let short = explore(&mut r, &spans, 256, None, &mut o)?;
+    let long = explore(&mut r, &spans, 300, None, &mut o)?;
+    let mut good: bool = begins(&short, &long, 256) && count(&long) == 300;
+    good = good && equal_points(&long.end.input, &short.end.input) && long.end.value == 9;
+    // Once the sweep stops paying, descend from a point elsewhere.
+    for i in 3..200usize {
+        good = good && moved(&long, i, &center) <= 8;
+    }
+    good = good && moved(&long, 256, &center) == 40;
+    r.expect("leaving_a_stalled_sweep_preserves_the_greedy_winner_and_prefix", good);
+    Ok(())
+}
+
+fn rough_decay(r: &mut Report, high: bool) -> Result<(), Failure>
+    uses io, alloc
+{
+    let span: u128 = pow2(40);
+    let spans = made(320, span)?;
+    let center = made(320, span / 2)?;
+    let one: u128 = if high { 20 } else { 11 };
+    let other: u128 = if high { 30 } else { 11 };
+    let costs: [u128; 6] = [10, one, other, 0, 0, 11];
+    let mut o = edges(span, &costs)?;
+    let m = explore(&mut r, &spans, 60, None, &mut o)?;
+    let mut good: bool = count(&m) == 60;
+    for i in 48..60usize {
+        let step: u128 = travel(&m, i, &center);
+        if high {
+            good = good && (i == 48 || step < travel(&m, i - 1, &center));
+        } else {
+            good = good && step == span / 2;
+        }
+    }
+    r.expect("wide_rough_search_slows_decay_only_after_large_variation", good);
+    Ok(())
+}
+
+fn wide_rough_search_slows_decay_only_after_large_variation(r: &mut Report) -> Result<(), Failure>
+    uses io, alloc
+{
+    rough_decay(&mut r, false)?;
+    rough_decay(&mut r, true)
+}
+
+/// Whether the axes that row `i` moves are those that the eight rows before it move, each of them
+/// one.
+fn gathered(m: &Look, i: usize, center: &[u128]) -> bool {
+    if i < 11 || moved(&m, i, &center) != 8 {
+        return false;
+    }
+    for j in 0..center.len() {
+        let mut probed: bool = false;
+        for k in 1..9usize {
+            if at(&m, i -% k, j) != center[j] {
+                probed = true;
+            }
+        }
+        if probed != (at(&m, i, j) != center[j]) {
+            return false;
+        }
+    }
+    true
+}
+
+fn repeated_fine_probe_abandons_the_incomplete_direction(r: &mut Report) -> Result<(), Failure>
+    uses io, alloc
+{
+    let some: [u128; 2] = [19, 0];
+    let some_center: [u128; 2] = [10, 0];
+    let spans = repeated(&some, 40)?;
+    let center = repeated(&some_center, 40)?;
+    let mut o: Land = land(FINE, u128::MAX - 1000, 0);
+    o.mark = cloned(&center)?;
+    let m = explore(&mut r, &spans, 40, None, &mut o)?;
+    // Both radii round to one, so later groups repeat earlier probes. A joint step may only
+    // follow a complete set of fresh probes of one axis.
+    let mut good: bool = count(&m) == 40;
+    let mut joint: usize = 0;
+    for i in 4..40usize {
+        if moved(&m, i, &center) > 1 && moved(&m, i - 1, &center) == 1 {
+            good = good && gathered(&m, i, &center);
+            joint = joint +% 1;
+        }
+    }
+    r.expect("repeated_fine_probe_abandons_the_incomplete_direction", good && joint >= 2);
+    Ok(())
+}
+
+fn productive_wide_sweep_keeps_the_original_step(r: &mut Report) -> Result<(), Failure>
+    uses io, alloc
+{
+    let span: u128 = pow2(40);
+    let spans = made(320, span)?;
+    let costs: [u128; 6] = [10, 9, 9, 10, 9, 11];
+    let mut o = edges(span, &costs)?;
+    let m = explore(&mut r, &spans, 60, None, &mut o)?;
+    // Despite the high variation, every trial after the fit beat the middle.
+    let mut good: bool = m.end.value == 4 && count(&m) == 60;
+    for i in 13..48usize {
+        good = good && cost_at(&m, i) < 10;
+    }
+    for i in 48..60usize {
+        for j in 0..320usize {
+            let x: u128 = at(&m, i, j);
+            good = good && (x == 0 || x == span / 2 || x == span);
+        }
+    }
+    r.expect("productive_wide_sweep_keeps_the_original_step", good);
+    Ok(())
+}
+
+fn flat_projection_restarts_locally_without_losing_the_winner(r: &mut Report) -> Result<(), Failure>
+    uses io, alloc
+{
+    let span: u128 = pow2(40);
+    let spans = made(320, span)?;
+    let center = made(320, span / 2)?;
+    let costs: [u128; 6] = [10, 20, 30, 0, 0, 11];
+    let mut o = edges(span, &costs)?;
+    let m = explore(&mut r, &spans, 100, None, &mut o)?;
+    let mut good: bool = count(&m) == 100 && equal_points(&m.end.input, &center);
+    for i in 64..80usize {
+        good = good && cost_at(&m, i) == 11 && moved(&m, i, &center) == 320;
+    }
+    // No direction was fitted, so one broad fallback precedes the next group.
+    good = good && moved(&m, 80, &center) > 1 && moved(&m, 81, &center) == 1;
+    r.expect("flat_projection_restarts_locally_without_losing_the_winner", good);
+    Ok(())
+}
+
+fn productive_rough_search_postpones_the_projection(r: &mut Report) -> Result<(), Failure>
+    uses io, alloc
+{
+    let span: u128 = pow2(40);
+    let spans = made(320, span)?;
+    let center = made(320, span / 2)?;
+    let costs: [u128; 6] = [100, 93, 93, 94, 93, 101];
+    let mut o = edges(span, &costs)?;
+    let m = explore(&mut r, &spans, 385, None, &mut o)?;
+    // A repeated step of a coordinate can already have led to a random fallback. The common
+    // radius identifies the first balanced row.
+    let radius: u128 = part(m.span, 0.035);
+    let mut first: usize = 0;
+    for i in 0..count(&m) {
+        if first == 0 && exact(&m, i, i +% 1, &center, radius) {
+            first = i;
+        }
+    }
+    r.expect("productive_rough_search_postpones_the_projection", m.end.value == 88 && first == 384);
+    Ok(())
+}
+
+fn projection_rounded_to_the_center_does_not_charge_a_repeat(r: &mut Report) -> Result<(), Failure>
+    uses io, alloc
+{
+    let spans = made(320, 12u128)?;
+    let center = made(320, 6u128)?;
+    let costs: [u128; 6] = [10, 20, 30, 0, 0, 11];
+    let mut o = edges(12, &costs)?;
+    let m = explore(&mut r, &spans, 70, None, &mut o)?;
+    // 3.5% of twelve units rounds to zero. The first projected row repeats the middle. Charge
+    // only the measurement that replaces it.
+    let good: bool = moved(&m, 64, &center) > 1
+        && moved(&m, 65, &center) == 1
+        && equal_points(&m.end.input, &center);
+    r.expect("projection_rounded_to_the_center_does_not_charge_a_repeat", good);
+    Ok(())
+}

@@ -1,0 +1,75 @@
+//! Locate the boundary between two pieces with exact teacher queries.
+//!
+//! Observations only bracket a cut. Two queries settle a proposed limit when both neighboring
+//! points agree with their pieces. Otherwise bisect the segment between the closest
+//! observations. A gap of `2^500` takes about 500 queries.
+
+use learn_exact_model::{Formula, Model, Range};
+use learn_failure::{Failure, silent};
+use ml_error::Error;
+
+/// Answers one input exactly. This is the `impl FnMut(&[BigInt]) -> Result<Option<BigInt>,
+/// String>` that the Rust function takes. The method may use the console, so that a teacher in
+/// another process can be asked through standard input and output.
+pub trait Teacher {
+    /// The label of `x`, or `None` for an input outside the precondition.
+    fn answer(&mut self, x: &[BigInt]) -> Result<Option<BigInt>, Failure>
+        uses io, alloc
+        ensures match result {
+            Ok(_) => true,
+            Err(e) => silent(e),
+        };
+}
+
+pub struct Refinement {
+    /// New labeled inputs next to each boundary.
+    pub rows: Vec<Vec<BigInt>>,
+    pub labels: Vec<BigInt>,
+    pub queries: usize,
+    /// The query budget ended before every boundary was settled.
+    pub exhausted: bool,
+}
+
+/// A teacher with one answer for every input. It shows how to implement the trait.
+pub struct Always {
+    pub answer: Option<BigInt>,
+}
+
+example Always::answer(Always { answer: Some(5) } => Always { answer: Some(5) }, [2]) == Ok(
+    Some(5),
+);
+example Always::answer(Always { answer: Some(5) } => Always { answer: Some(5) }, [2]) != Err(
+    Failure { kind: Error::Memory, text: [65] },
+);
+
+/// Query near every cut of a fitted model, at most `budget` times.
+pub fn refine<T: Teacher>(
+    model: &Model,
+    rows: &[Vec<BigInt>],
+    range: &Range,
+    max_error: BigInt,
+    budget: usize,
+    teacher: &mut T,
+) -> Result<Refinement, Failure>
+    uses io, alloc
+    ensures match result {
+        Ok(r) => r.queries <= budget,
+        Err(_) => true,
+    };
+
+example refine(
+    Model { branches: [], leaves: [Formula { terms: [], constant: 5, divisor: 1 }] },
+    [[1]],
+    Range { min: None, max: None },
+    0,
+    9,
+    Always { answer: None } => Always { answer: None },
+) == Ok(Refinement { rows: [], labels: [], queries: 0, exhausted: false });
+example refine(
+    Model { branches: [], leaves: [Formula { terms: [], constant: 5, divisor: 1 }] },
+    [[1]],
+    Range { min: None, max: None },
+    0,
+    9,
+    Always { answer: None } => Always { answer: None },
+) != Ok(Refinement { rows: [], labels: [], queries: 10, exhausted: false });

@@ -1,0 +1,174 @@
+use ml_matrix::assemble;
+use ml_neighbors_store::table;
+use ml_random::next;
+use ml_real::ldexp;
+use ml_vec::row_fits;
+
+/// 2^-53.
+const UNIT: f64 = 1.1102230246251565e-16;
+
+pub fn noise(g: &mut Rng) -> f64 {
+    let x = next(&mut g);
+    (x >> 11) as% f64 * UNIT - 0.5
+}
+
+pub fn draw(v: &mut [f64], g: &mut Rng) {
+    for i in 0..v.len()
+        invariant v.len() == old(v).len()
+    {
+        let x = noise(&mut g);
+        v[i] = x;
+    }
+}
+
+/// The number of base rows from which the points of a shape are made.
+fn base_rows(shape: usize, n: usize) -> usize {
+    if shape == CLUSTERED {
+        return n / 16 + 1;
+    }
+    if shape == COLLINEAR {
+        return 2;
+    }
+    if shape == COPIES {
+        return n / 8 + 1;
+    }
+    1
+}
+
+/// A row of a shape, from base rows of random numbers.
+fn draw_row(shape: usize, base: &[f64], size: usize, d: usize, row: &mut [f64], g: &mut Rng)
+    requires base.len() == size * d && row.len() == d
+    ensures row.len() == old(row).len()
+{
+    let pick = next(&mut g);
+    if size == 0 {
+        return;
+    }
+    let c = pick as% usize % size;
+    if c >= size {
+        return;
+    }
+    proof {
+        row_fits(c as int, size as int, d as int);
+    }
+    let t = ((pick >> 11) as% f64 * UNIT - 0.5) * 8.0;
+    let e = ((pick >> 20) % 41) as i32 - 20;
+    for j in 0..d
+        invariant row.len() == d
+    {
+        let bits = next(&mut g);
+        let x = (bits >> 11) as% f64 * UNIT - 0.5;
+        let y = base[c * d + j];
+        if shape == UNIFORM {
+            row[j] = x;
+        } else if shape == CLUSTERED {
+            row[j] = 4.0 * y + x / 64.0;
+        } else if shape == COLLINEAR {
+            if size > 1 {
+                proof {
+                    row_fits(1, size as int, d as int);
+                }
+                row[j] = base[j] + t * base[d + j];
+            }
+        } else if shape == GRID {
+            row[j] = (bits % 4) as% f64;
+        } else if shape == EIGHTHS {
+            row[j] = ((bits % 33) as% f64 - 16.0) / 8.0;
+        } else if shape == SCALES {
+            row[j] = ldexp(x, e);
+        } else {
+            row[j] = y;
+        }
+    }
+}
+
+fn draw_rows(
+    shape: usize,
+    base: &[f64],
+    size: usize,
+    rows: &mut [f64],
+    n: usize,
+    d: usize,
+    g: &mut Rng,
+)
+    requires base.len() == size * d && rows.len() == n * d
+    ensures rows.len() == old(rows).len()
+{
+    for i in 0..n
+        invariant rows.len() == n * d
+    {
+        proof {
+            row_fits(i as int, n as int, d as int);
+        }
+        draw_row(shape, &base, size, d, &mut rows[i * d..i * d + d], &mut g);
+    }
+}
+
+pub fn points(shape: usize, n: usize, d: usize, g: &mut Rng) -> Result<Matrix, Error> {
+    let size = base_rows(shape, n);
+    let mut base = table(size, d, 0.0)?;
+    draw(&mut base, &mut g);
+    let mut rows = table(n, d, 0.0)?;
+    draw_rows(shape, &base, size, &mut rows, n, d, &mut g);
+    Ok(assemble(rows, n, d))
+}
+
+pub fn sets(shape: usize, n: usize, q: usize, d: usize, g: &mut Rng) -> Result<Sets, Error> {
+    if n > 1000000 || q > 1000000 {
+        return Err(Error::Limit);
+    }
+    let whole = points(shape, n + q, d, &mut g)?;
+    let data = ml_matrix_parts::block(&whole, 0, 0, n, d)?;
+    let queries = ml_matrix_parts::block(&whole, n, 0, q, d)?;
+    Ok(Sets { data: data, queries: queries })
+}
+
+/// A lower triangular matrix with a diagonal from 0.5 to 1.5, and with numbers above it that
+/// must not matter.
+fn factor(d: usize, g: &mut Rng) -> Result<Matrix, Error>
+    uses alloc
+{
+    let mut m = points(UNIFORM, d, d, &mut g)?;
+    for j in 0..d {
+        let x = match ml_matrix::get(&m, j, j) {
+            Some(x) => x,
+            None => 0.0,
+        };
+        if ml_matrix::is_valid(&m) && j < m.rows && j < m.cols {
+            ml_matrix::put(&mut m, j, j, 1.0 + x);
+        }
+    }
+    Ok(m)
+}
+
+pub fn metric(kind: usize, d: usize, g: &mut Rng) -> Result<Metric, Error> {
+    if kind == 0 {
+        return Ok(Metric::Euclidean);
+    }
+    if kind == 1 {
+        return Ok(Metric::Manhattan);
+    }
+    if kind == 2 {
+        return Ok(Metric::Chebyshev);
+    }
+    if kind == 3 {
+        return Ok(Metric::Minkowski(3.0));
+    }
+    if kind == 4 {
+        return Ok(Metric::Minkowski(1.25));
+    }
+    if kind == 5 {
+        return Ok(Metric::Cosine);
+    }
+    if kind == 6 {
+        return Ok(Metric::Correlation);
+    }
+    if kind == 7 {
+        let l = factor(d, &mut g)?;
+        return Ok(Metric::Mahalanobis(l));
+    }
+    if kind == 8 {
+        return Ok(Metric::Minkowski(1.0));
+    }
+    Ok(Metric::Minkowski(40.0))
+}

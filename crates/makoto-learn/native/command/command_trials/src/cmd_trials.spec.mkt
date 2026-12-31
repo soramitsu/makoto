@@ -1,0 +1,238 @@
+use cmd_host::Package;
+use cmd_value::Value;
+use learn_config::Objective;
+use learn_failure::Failure;
+use ml_buffer::Buffer;
+use ml_error::Error;
+
+// Offer the bodies of a fitted function to the host, one after the other, and publish one.
+
+/// Where the contract of a function without one comes from.
+#[derive(Copy)]
+pub enum Contract {
+    /// The contract of the function to imitate.
+    Teacher,
+    /// The expression for the result in that contract, with the allowed error around it.
+    Formula,
+    /// What was observed.
+    Observations,
+}
+
+/// What stays the same from the fit to the report.
+pub struct Task {
+    /// The function to imitate and the one to write, as in `model::predict`.
+    pub teacher: Vec<u8>,
+    pub target: Vec<u8>,
+    /// Whether the target had an interface before.
+    pub declared: bool,
+    /// The contract of a target without one.
+    pub contract: Contract,
+    /// What a body should be good at.
+    pub objective: Objective,
+    /// Whether the fastest body in native code is chosen.
+    pub native: bool,
+    /// Whether the command asks for a proof of equal results.
+    pub proved: bool,
+}
+
+/// The place of a function with a teacher.
+pub struct Job {
+    pub package: Package,
+    /// Where the package goes.
+    pub path: Vec<u8>,
+    /// The description of the teacher.
+    pub described: Value,
+    /// Why the signatures of the teacher and the target differ, or empty.
+    pub signature: Vec<u8>,
+    /// Whether the contract of both admits a single result.
+    pub unique: bool,
+}
+
+/// A body with its braces, and the text of the functions that it needs beside the target.
+pub enum Proposal {
+    Text { body: Vec<u8>, helper: Vec<u8> },
+    Bad(Failure),
+}
+
+/// How a candidate did beside its teacher.
+pub struct Measured {
+    /// The encoded entry `validation` of the report.
+    pub validation: Vec<u8>,
+    /// Lines for a person.
+    pub text: Vec<u8>,
+    /// The work of the interpreter.
+    pub teacher_steps: u64,
+    pub steps: u64,
+}
+
+pub enum Compared {
+    Fine(Measured),
+    Bad(Failure),
+}
+
+/// Encoded arguments for a measurement of time.
+pub struct Cases {
+    pub count: u64,
+    pub rows: Vec<u8>,
+}
+
+/// A fitted function. Body `i` is below `count`. The errors are those of `cmd_host`.
+pub trait Fitted {
+    /// How many bodies there are, the preferred one first. Rust tries no more than 16.
+    fn count(&self) -> usize
+        ensures result <= 16;
+
+    fn propose(&self, i: usize) -> Result<Proposal, Error>
+        uses io, alloc
+        ensures match result {
+            Ok(_) => true,
+            Err(e) => match e {
+                Error::Shape => false,
+                _ => true,
+            },
+        };
+
+    /// Compare the candidate `number` of the host, which has body `i`, with its teacher.
+    fn measure(&self, i: usize, number: u64) -> Result<Compared, Error>
+        uses io, alloc
+        ensures match result {
+            Ok(_) => true,
+            Err(e) => match e {
+                Error::Shape => false,
+                _ => true,
+            },
+        };
+
+    /// `None` for a function whose bodies cannot be timed.
+    fn cases(&self) -> Result<Option<Cases>, Error>
+        uses io, alloc
+        ensures match result {
+            Ok(_) => true,
+            Err(e) => match e {
+                Error::Shape => false,
+                _ => true,
+            },
+        };
+
+    /// Append the entries `optimization` and `ranks` of an attempt.
+    fn put_choice(&self, i: usize, b: &mut Buffer)
+        uses alloc
+        ensures b.data.len() >= old(b).data.len();
+
+    /// Append the encoded entry `model` of the report.
+    fn put_model(&self, i: usize, b: &mut Buffer)
+        uses alloc
+        ensures b.data.len() >= old(b).data.len();
+
+    /// Append the name of the model for a person.
+    fn put_family(&self, i: usize, b: &mut Buffer)
+        uses alloc
+        ensures b.data.len() >= old(b).data.len();
+}
+
+/// A fit without any body.
+pub struct Nothing {
+    pub reason: u8,
+}
+
+example Nothing::count(Nothing { reason: 1 }) == 0;
+example Nothing::count(Nothing { reason: 1 }) != 17;
+example Nothing::propose(Nothing { reason: 1 }, 0) == Err(Error::Io(-5));
+example Nothing::propose(Nothing { reason: 1 }, 0) != Err(Error::Shape);
+example Nothing::measure(Nothing { reason: 1 }, 0, 0) == Err(Error::Io(-5));
+example Nothing::measure(Nothing { reason: 1 }, 0, 0) != Err(Error::Shape);
+example Nothing::cases(Nothing { reason: 1 }) == Ok(None);
+example Nothing::cases(Nothing { reason: 1 }) != Err(Error::Shape);
+example Nothing::put_choice(
+    Nothing { reason: 1 },
+    0,
+    Buffer { data: [7], full: false } => Buffer { data: [7], full: false },
+);
+example Nothing::put_choice(
+    Nothing { reason: 1 },
+    0,
+    Buffer { data: [7], full: false } => Buffer { data: [], full: false },
+) forbids ();
+example Nothing::put_model(
+    Nothing { reason: 1 },
+    0,
+    Buffer { data: [7], full: false } => Buffer { data: [7], full: false },
+);
+example Nothing::put_model(
+    Nothing { reason: 1 },
+    0,
+    Buffer { data: [7], full: false } => Buffer { data: [], full: false },
+) forbids ();
+example Nothing::put_family(
+    Nothing { reason: 1 },
+    0,
+    Buffer { data: [7], full: false } => Buffer { data: [7], full: false },
+);
+example Nothing::put_family(
+    Nothing { reason: 1 },
+    0,
+    Buffer { data: [7], full: false } => Buffer { data: [], full: false },
+) forbids ();
+
+/// Append the line for a person about the rows that a body was compared on. `whole` says that they
+/// are all inputs, and `proved` that a proof covers the rest.
+pub fn put_score(b: &mut Buffer, exact: u64, rows: u64, worst: u64, whole: bool, proved: bool)
+    uses alloc
+    ensures b.data.len() >= old(b).data.len();
+
+example put_score(
+    Buffer { data: [], full: true } => Buffer { data: [], full: true },
+    3,
+    3,
+    0,
+    true,
+    false,
+);
+example put_score(
+    Buffer { data: [7], full: true } => Buffer { data: [], full: true },
+    3,
+    3,
+    0,
+    true,
+    false,
+) forbids ();
+
+/// Try the bodies in their order on the frozen interface, and end the command. With native
+/// selection the fastest one is published, and otherwise the first one that passes every check.
+/// `path` is where the package goes.
+pub fn settle<T: Fitted>(task: &Task, path: &[u8], fit: &T) -> Result<(), Error>
+    uses io, alloc
+    ensures match result {
+        Ok(_) => true,
+        Err(e) => match e {
+            Error::Shape => false,
+            _ => true,
+        },
+    };
+
+example settle(
+    Task {
+        teacher: [],
+        target: [],
+        declared: true,
+        contract: Contract::Teacher,
+        objective: Objective::Latency,
+        native: false,
+        proved: false,
+    },
+    "out",
+    Nothing { reason: 1 },
+) == Err(Error::Io(-5));
+example settle(
+    Task {
+        teacher: [],
+        target: [],
+        declared: true,
+        contract: Contract::Teacher,
+        objective: Objective::Latency,
+        native: false,
+        proved: false,
+    },
+    "out",
+    Nothing { reason: 1 },
+) != Err(Error::Shape);

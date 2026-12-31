@@ -1,0 +1,596 @@
+use learn_failure::{closed, cloned, plain, put, refuse};
+use ml_buffer::Buffer;
+use ml_text::equal;
+
+// Bound intermediate text too, since expansion can duplicate shared nodes.
+const MAX_WORK: usize = 1048576;
+const MAX_SOURCE: usize = 262144;
+
+/// The words for all zeros and all ones, and for the Booleans.
+struct Words {
+    zero: Vec<u8>,
+    ones: Vec<u8>,
+    no: Vec<u8>,
+    yes: Vec<u8>,
+}
+
+/// Charge a text to the budget. A text that exceeds it charges nothing.
+fn bounded(text: Buffer, left: &mut usize) -> Result<Option<Vec<u8>>, Failure> {
+    let v = closed(text)?;
+    if v.len() > left {
+        return Ok(None);
+    }
+    left = left - v.len();
+    Ok(Some(v))
+}
+
+/// Whether a table is the parity of two pins.
+fn parity(table: &[bool]) -> bool {
+    table.len() == 4 && !table[0] && table[1] && table[2] && !table[3]
+}
+
+/// One level of an expansion: the arms for a clear and a set `mask`, which differ.
+fn select(table: &[bool], mask: &[u8], low: &[u8], high: &[u8], zero: &[u8], ones: &[u8]) -> Buffer
+    uses alloc
+{
+    let mut b = Buffer::new();
+    if equal(&low, &zero) && equal(&high, &ones) {
+        b.text(&mask);
+    } else if equal(&low, &ones) && equal(&high, &zero) {
+        b.text("(!");
+        b.text(&mask);
+        b.text(")");
+    } else if equal(&zero, "false") {
+        b.text("(if ");
+        b.text(&mask);
+        b.text(" { ");
+        b.text(&high);
+        b.text(" } else { ");
+        b.text(&low);
+        b.text(" })");
+    } else if equal(&low, &zero) {
+        b.text("(");
+        b.text(&mask);
+        b.text(" & ");
+        b.text(&high);
+        b.text(")");
+    } else if equal(&high, &zero) {
+        b.text("(");
+        b.text(&low);
+        b.text(" & (!");
+        b.text(&mask);
+        b.text("))");
+    } else if parity(&table) {
+        // Aligned XOR lanes. Preserve the word operation for contracts that use it directly
+        // instead of expanding to two masked terms.
+        b.text("(");
+        b.text(&low);
+        b.text(" ^ ");
+        b.text(&mask);
+        b.text(")");
+    } else {
+        b.text("((");
+        b.text(&mask);
+        b.text(" & ");
+        b.text(&high);
+        b.text(") | ((!");
+        b.text(&mask);
+        b.text(") & ");
+        b.text(&low);
+        b.text("))");
+    }
+    b
+}
+
+/// The text of a table over the first `count` pins. The last pin is the most significant table
+/// index bit.
+fn expand(
+    table: &[bool],
+    pins: &[Vec<u8>],
+    count: usize,
+    zero: &[u8],
+    ones: &[u8],
+    left: &mut usize,
+) -> Result<Option<Vec<u8>>, Failure>
+    uses alloc
+    decreases count
+{
+    if table.len() == 0 || count > pins.len() {
+        return Err(plain(Error::Shape));
+    }
+    if count == 0 {
+        if table[0] {
+            return Ok(Some(cloned(&ones)?));
+        }
+        return Ok(Some(cloned(&zero)?));
+    }
+    let k: usize = count - 1;
+    let half: usize = table.len() / 2;
+    if equal(&pins[k], &zero) {
+        return expand(&table[0..half], &pins, k, &zero, &ones, &mut left);
+    }
+    if equal(&pins[k], &ones) {
+        return expand(&table[half..table.len()], &pins, k, &zero, &ones, &mut left);
+    }
+    let found = expand(&table[0..half], &pins, k, &zero, &ones, &mut left)?;
+    let low = match found {
+        Some(v) => v,
+        None => {
+            return Ok(None);
+        }
+    };
+    let found = expand(&table[half..table.len()], &pins, k, &zero, &ones, &mut left)?;
+    let high = match found {
+        Some(v) => v,
+        None => {
+            return Ok(None);
+        }
+    };
+    if equal(&low, &high) {
+        return Ok(Some(low));
+    }
+    bounded(select(&table, &pins[k], &low, &high, &zero, &ones), &mut left)
+}
+
+/// Whether the wires are the bits of input column `column` in order.
+fn aligned(wires: &[Wire], column: usize) -> bool {
+    for i in 0..wires.len() {
+        match wires[i] {
+            Wire::Input(b) => {
+                if b.column != column || b.bit as usize != i {
+                    return false;
+                }
+            }
+            _ => {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+/// Whether all wires are the first one.
+fn uniform(wires: &[Wire]) -> bool {
+    for i in 0..wires.len() {
+        if wires[i] != wires[0] {
+            return false;
+        }
+    }
+    true
+}
+
+/// The wires on pin `j` of the nodes that `wires` name, when all of those use `table`.
+fn across(nodes: &[Node], wires: &[Wire], table: usize, j: usize) -> Result<
+    Option<Vec<Wire>>,
+    Failure,
+>
+    uses alloc
+{
+    let mut pins: Vec<Wire> = vec_new();
+    for i in 0..wires.len() {
+        match wires[i] {
+            Wire::Node(k) => {
+                if k >= nodes.len() {
+                    return Ok(None);
+                }
+                if nodes[k].table != table || j >= nodes[k].pins.len() {
+                    return Ok(None);
+                }
+                put(&mut pins, nodes[k].pins[j])?;
+            }
+            _ => {
+                return Ok(None);
+            }
+        }
+    }
+    Ok(Some(pins))
+}
+
+/// Whether all wires are nodes that use `table`.
+fn grouped(nodes: &[Node], wires: &[Wire], table: usize) -> bool {
+    for i in 0..wires.len() {
+        match wires[i] {
+            Wire::Node(k) => {
+                if k >= nodes.len() || nodes[k].table != table {
+                    return false;
+                }
+            }
+            _ => {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+/// The column that a group of input wires reads as a word, a bit or a broadcast Boolean.
+fn input(
+    wires: &[Wire],
+    names: &[Vec<u8>],
+    widths: &[u32],
+    words: &Words,
+    guard: &mut Option<usize>,
+    value: bool,
+    column: usize,
+    bit: u32,
+) -> Result<Option<Buffer>, Failure>
+    uses alloc
+    requires names.len() == widths.len()
+{
+    if column >= widths.len() || bit >= 64 {
+        return Err(plain(Error::Shape));
+    }
+    let mut b = Buffer::new();
+    if widths[column] as usize == wires.len() && aligned(&wires, column) {
+        b.text(&names[column]);
+        return Ok(Some(b));
+    }
+    if wires.len() == 1 {
+        b.text("((");
+        b.text(&names[column]);
+        b.text(" & ");
+        b.uint(1u64 <<% bit);
+        b.text(") != 0)");
+        return Ok(Some(b));
+    }
+    if widths[column] == 1 && uniform(&wires) {
+        match guard {
+            None => {
+                guard = Some(column);
+            }
+            Some(first) => {
+                if first != column {
+                    return Ok(None);
+                }
+            }
+        }
+        if value {
+            b.text(&words.ones);
+        } else {
+            b.text(&words.zero);
+        }
+        return Ok(Some(b));
+    }
+    Ok(None)
+}
+
+/// Render a single Boolean or a whole word whose lanes use identical tables at each level. A
+/// scalar Boolean broadcast can be hoisted: it goes to `guard`, and the text is for `value`.
+fn lanes(
+    tables: &[Vec<bool>],
+    nodes: &[Node],
+    names: &[Vec<u8>],
+    widths: &[u32],
+    words: &Words,
+    wires: &[Wire],
+    guard: &mut Option<usize>,
+    value: bool,
+    depth: usize,
+    left: &mut usize,
+) -> Result<Option<Vec<u8>>, Failure>
+    uses alloc
+    requires names.len() == widths.len() && depth <= 65
+    decreases 65 - depth
+{
+    if left == 0 {
+        return Ok(None);
+    }
+    left = left - 1;
+    if depth > 64 {
+        return Ok(None);
+    }
+    if wires.len() == 0 {
+        return Err(plain(Error::Shape));
+    }
+    match wires[0] {
+        Wire::Value(v) => {
+            if !uniform(&wires) {
+                return Ok(None);
+            }
+            let mut b = Buffer::new();
+            if wires.len() == 1 {
+                if v {
+                    b.text(&words.yes);
+                } else {
+                    b.text(&words.no);
+                }
+            } else {
+                if v {
+                    b.text(&words.ones);
+                } else {
+                    b.text(&words.zero);
+                }
+            }
+            bounded(b, &mut left)
+        }
+        Wire::Input(bit) => {
+            let found = input(
+                &wires,
+                &names,
+                &widths,
+                &words,
+                &mut guard,
+                value,
+                bit.column,
+                bit.bit,
+            )?;
+            match found {
+                Some(b) => bounded(b, &mut left),
+                None => Ok(None),
+            }
+        }
+        Wire::Node(k) => {
+            if k >= nodes.len() {
+                return Err(plain(Error::Shape));
+            }
+            let table: usize = nodes[k].table;
+            if table >= tables.len() {
+                return Err(plain(Error::Shape));
+            }
+            if !grouped(&nodes, &wires, table) {
+                return Ok(None);
+            }
+            let mut pins: Vec<Vec<u8>> = vec_new();
+            for j in 0..nodes[k].pins.len() {
+                let inputs = match across(&nodes, &wires, table, j)? {
+                    Some(v) => v,
+                    None => {
+                        return Ok(None);
+                    }
+                };
+                let found = lanes(
+                    &tables,
+                    &nodes,
+                    &names,
+                    &widths,
+                    &words,
+                    &inputs,
+                    &mut guard,
+                    value,
+                    depth + 1,
+                    &mut left,
+                )?;
+                match found {
+                    Some(text) => {
+                        put(&mut pins, text)?;
+                    }
+                    None => {
+                        return Ok(None);
+                    }
+                }
+            }
+            if wires.len() == 1 {
+                expand(&tables[table], &pins, pins.len(), &words.no, &words.yes, &mut left)
+            } else {
+                expand(&tables[table], &pins, pins.len(), &words.zero, &words.ones, &mut left)
+            }
+        }
+    }
+}
+
+fn packed(
+    tables: &[Vec<bool>],
+    nodes: &[Node],
+    outputs: &[Wire],
+    names: &[Vec<u8>],
+    widths: &[u32],
+    words: &Words,
+    left: &mut usize,
+) -> Result<Option<Vec<u8>>, Failure>
+    uses alloc
+    requires names.len() == widths.len()
+{
+    let mut guard: Option<usize> = None;
+    let found = lanes(
+        &tables,
+        &nodes,
+        &names,
+        &widths,
+        &words,
+        &outputs,
+        &mut guard,
+        true,
+        0,
+        &mut left,
+    )?;
+    let yes = match found {
+        Some(v) => v,
+        None => {
+            return Ok(None);
+        }
+    };
+    let column: usize = match guard {
+        Some(c) => c,
+        None => {
+            return Ok(Some(yes));
+        }
+    };
+    let found = lanes(
+        &tables,
+        &nodes,
+        &names,
+        &widths,
+        &words,
+        &outputs,
+        &mut guard,
+        false,
+        0,
+        &mut left,
+    )?;
+    let no = match found {
+        Some(v) => v,
+        None => {
+            return Ok(None);
+        }
+    };
+    if equal(&yes, &no) || column >= names.len() {
+        return Ok(Some(yes));
+    }
+    let mut b = Buffer::new();
+    b.text("if ");
+    b.text(&names[column]);
+    b.text(" { ");
+    b.text(&yes);
+    b.text(" } else { ");
+    b.text(&no);
+    b.text(" }");
+    Ok(Some(closed(b)?))
+}
+
+fn scalar(
+    tables: &[Vec<bool>],
+    nodes: &[Node],
+    outputs: &[Wire],
+    names: &[Vec<u8>],
+    widths: &[u32],
+    words: &Words,
+    left: &mut usize,
+) -> Result<Option<Vec<u8>>, Failure>
+    uses alloc
+    requires names.len() == widths.len() && outputs.len() <= 64
+{
+    let mut b = Buffer::new();
+    let mut some: bool = false;
+    for i in 0..outputs.len() {
+        let mut guard: Option<usize> = None;
+        let found = lanes(
+            &tables,
+            &nodes,
+            &names,
+            &widths,
+            &words,
+            &outputs[i..i + 1],
+            &mut guard,
+            false,
+            0,
+            &mut left,
+        )?;
+        let check = match found {
+            Some(v) => v,
+            None => {
+                return Ok(None);
+            }
+        };
+        if !equal(&check, "false") {
+            if some {
+                b.text(" | ");
+            }
+            some = true;
+            let all: bool = equal(&check, "true");
+            if !all {
+                b.text("(if ");
+                b.text(&check);
+                b.text(" { ");
+            }
+            b.uint(1u64 <<% (i as u32));
+            b.text("u");
+            b.uint(outputs.len() as u64);
+            if !all {
+                b.text(" } else { ");
+                b.text(&words.zero);
+                b.text(" })");
+            }
+        }
+    }
+    if !some {
+        b.text(&words.zero);
+    }
+    Ok(Some(closed(b)?))
+}
+
+/// Whether a wire of node `prior`, or of the outputs, can be read.
+fn valid(wire: Wire, widths: &[u32], prior: usize) -> bool {
+    match wire {
+        Wire::Input(b) => b.column < widths.len() && b.bit < widths[b.column],
+        Wire::Value(_) => true,
+        Wire::Node(k) => k < prior,
+    }
+}
+
+fn valid_all(wires: &[Wire], widths: &[u32], prior: usize) -> bool {
+    for i in 0..wires.len() {
+        if !valid(wires[i], &widths, prior) {
+            return false;
+        }
+    }
+    true
+}
+
+fn emits(tables: &[Vec<bool>], nodes: &[Node], outputs: &[Wire], widths: &[u32]) -> bool {
+    let n: usize = outputs.len();
+    if n != 8 && n != 16 && n != 32 && n != 64 {
+        return false;
+    }
+    for c in 0..widths.len() {
+        let w: u32 = widths[c];
+        if w != 1 && w != 8 && w != 16 && w != 32 && w != 64 {
+            return false;
+        }
+    }
+    if !valid_all(&outputs, &widths, nodes.len()) {
+        return false;
+    }
+    for i in 0..nodes.len() {
+        let k: usize = nodes[i].pins.len();
+        let t: usize = nodes[i].table;
+        if k > 10 || !valid_all(&nodes[i].pins, &widths, i) || t >= tables.len() {
+            return false;
+        }
+        if tables[t].len() != 1usize <<% (k as u32) {
+            return false;
+        }
+    }
+    true
+}
+
+fn words(width: usize) -> Result<Words, Failure>
+    uses alloc
+{
+    let mut zero = Buffer::new();
+    zero.text("0u");
+    zero.uint(width as u64);
+    let mut ones = Buffer::new();
+    ones.text("u");
+    ones.uint(width as u64);
+    ones.text("::MAX");
+    let mut no = Buffer::new();
+    no.text("false");
+    let mut yes = Buffer::new();
+    yes.text("true");
+    Ok(Words { zero: closed(zero)?, ones: closed(ones)?, no: closed(no)?, yes: closed(yes)? })
+}
+
+pub fn expression(
+    tables: &[Vec<bool>],
+    nodes: &[Node],
+    outputs: &[Wire],
+    names: &[Vec<u8>],
+    widths: &[u32],
+) -> Result<Vec<u8>, Failure> {
+    let n: usize = outputs.len();
+    if names.len() != widths.len()
+        || n < 8
+        || n > 64
+        || !emits(&tables, &nodes, &outputs, &widths) {
+        return Err(refuse(Error::Shape, "invalid graph emission layout"));
+    }
+    let w = words(n)?;
+    let mut left: usize = MAX_WORK;
+    let first = packed(&tables, &nodes, &outputs, &names, &widths, &w, &mut left)?;
+    let text = match first {
+        Some(v) => Some(v),
+        None => {
+            let second = scalar(&tables, &nodes, &outputs, &names, &widths, &w, &mut left)?;
+            second
+        }
+    };
+    match text {
+        Some(v) => {
+            if v.len() <= MAX_SOURCE {
+                return Ok(v);
+            }
+        }
+        None => {}
+    }
+    Err(refuse(Error::Limit, "discovered graph exceeds the source expansion budget"))
+}

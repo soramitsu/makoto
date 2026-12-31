@@ -1,0 +1,295 @@
+use ml_infer::{check_options, left_out, options};
+use ml_infer_interval::{acceleration, accelerated, basic, correction, percentile};
+use ml_random::below;
+use ml_real::is_finite;
+use ml_stats::{Estimate, extent, present, present_pairs};
+use ml_stats_moments::{mean_of, moments, standard_deviation_of};
+use ml_stats_order::sort;
+use ml_vec::{filled, push};
+
+/// Fill `out` with values at random places.
+fn draw(xs: &[f64], out: &mut [f64], r: &mut Rng)
+    ensures out.len() == old(out).len()
+{
+    let n = xs.len() as u64;
+    if n == 0 {
+        return;
+    }
+    for i in 0..out.len() {
+        let x = below(&mut r, n);
+        let k = x as% usize;
+        if k < xs.len() {
+            out[i] = xs[k];
+        }
+    }
+}
+
+/// The same for pairs, with one draw for both.
+fn draw_pairs(xs: &[f64], ys: &[f64], out: &mut [f64], other: &mut [f64], r: &mut Rng)
+    ensures out.len() == old(out).len()
+    ensures other.len() == old(other).len()
+{
+    let n = xs.len() as u64;
+    if n == 0 {
+        return;
+    }
+    for i in 0..out.len()
+        invariant other.len() == old(other).len()
+    {
+        let x = below(&mut r, n);
+        let k = x as% usize;
+        if k < xs.len() && k < ys.len() && i < other.len() {
+            out[i] = xs[k];
+            other[i] = ys[k];
+        }
+    }
+}
+
+/// Put the values without the one at `skip` in `out`, which is one shorter, when `skip - 1` has
+/// just been done.
+fn leave_out(xs: &[f64], out: &mut [f64], skip: usize)
+    ensures out.len() == old(out).len()
+{
+    if skip == 0 {
+        for i in 0..out.len() {
+            if i +% 1 < xs.len() {
+                out[i] = xs[i +% 1];
+            }
+        }
+        return;
+    }
+    let i = skip - 1;
+    if i < out.len() && i < xs.len() {
+        out[i] = xs[i];
+    }
+}
+
+pub fn replicates<S: Statistic>(
+    xs: &[f64],
+    statistic: &mut S,
+    resamples: usize,
+    r: &mut Rng,
+) -> Result<Vec<f64>, Error> {
+    let mut one = filled(xs.len(), 0.0)?;
+    let mut out: Vec<f64> = vec_new();
+    for _b in 0..resamples {
+        draw(&xs, &mut one, &mut r);
+        let t = statistic.of(&one)?;
+        push(&mut out, t)?;
+    }
+    Ok(out)
+}
+
+pub fn replicates_pairs<S: PairStatistic>(
+    xs: &[f64],
+    ys: &[f64],
+    statistic: &mut S,
+    resamples: usize,
+    r: &mut Rng,
+) -> Result<Vec<f64>, Error> {
+    let mut one = filled(xs.len(), 0.0)?;
+    let mut two = filled(ys.len(), 0.0)?;
+    let mut out: Vec<f64> = vec_new();
+    for _b in 0..resamples {
+        draw_pairs(&xs, &ys, &mut one, &mut two, &mut r);
+        let t = statistic.of_pairs(&one, &two)?;
+        push(&mut out, t)?;
+    }
+    Ok(out)
+}
+
+pub fn replicates_two<S: TwoSampleStatistic>(
+    xs: &[f64],
+    ys: &[f64],
+    statistic: &mut S,
+    resamples: usize,
+    r: &mut Rng,
+) -> Result<Vec<f64>, Error> {
+    let mut one = filled(xs.len(), 0.0)?;
+    let mut two = filled(ys.len(), 0.0)?;
+    let mut out: Vec<f64> = vec_new();
+    for _b in 0..resamples {
+        draw(&xs, &mut one, &mut r);
+        draw(&ys, &mut two, &mut r);
+        let t = statistic.of_two(&one, &two)?;
+        push(&mut out, t)?;
+    }
+    Ok(out)
+}
+
+/// Keep the values that are not NaN, and return how many others there were.
+fn defined(values: &[f64], out: &mut Vec<f64>) -> Result<usize, Error>
+    uses alloc
+{
+    let mut n: usize = 0;
+    for i in 0..values.len() {
+        if values[i] == values[i] {
+            push(&mut out, values[i])?;
+        } else {
+            n = n +% 1;
+        }
+    }
+    Ok(n)
+}
+
+/// Everything but the statistic itself: `without` holds its values without each observation.
+fn summary(estimate: f64, values: &[f64], without: &[f64], first: usize, o: Options) -> Result<
+    Bootstrap,
+    Error,
+>
+    uses alloc
+{
+    let mut plain = options();
+    plain.level = o.level;
+    plain.alternative = o.alternative;
+    check_options(plain)?;
+    let mut kept: Vec<f64> = vec_new();
+    let undefined = defined(&values, &mut kept)?;
+    if kept.len() < 2 || estimate != estimate {
+        return Err(Error::Domain);
+    }
+    let m = moments(&kept)?;
+    let z0 = correction(&kept, estimate);
+    let a = acceleration(&without, first);
+    sort(&mut kept);
+    let q = left_out(plain);
+    Ok(
+        Bootstrap {
+            estimate: estimate,
+            error: standard_deviation_of(m, Estimate::Sample)?,
+            bias: mean_of(m)? - estimate,
+            percentile: percentile(&kept, q, o.alternative),
+            basic: basic(&kept, q, o.alternative, estimate),
+            accelerated: accelerated(&kept, q, o.alternative, z0, a),
+            correction: z0,
+            acceleration: a,
+            level: o.level,
+            resamples: values.len(),
+            undefined: undefined,
+            missing: 0,
+        },
+    )
+}
+
+pub fn bootstrap<S: Statistic>(
+    xs: &[f64],
+    statistic: &mut S,
+    resamples: usize,
+    o: Options,
+    r: &mut Rng,
+) -> Result<Bootstrap, Error> {
+    extent(&xs)?;
+    let estimate = statistic.of(&xs)?;
+    let values = replicates(&xs, &mut statistic, resamples, &mut r)?;
+    let mut without: Vec<f64> = vec_new();
+    let mut one = filled(xs.len() -% 1, 0.0)?;
+    if xs.len() > 1 {
+        for i in 0..xs.len() {
+            leave_out(&xs, &mut one, i);
+            let t = statistic.of(&one)?;
+            push(&mut without, t)?;
+        }
+    }
+    summary(estimate, &values, &without, xs.len(), o)
+}
+
+pub fn bootstrap_pairs<S: PairStatistic>(
+    xs: &[f64],
+    ys: &[f64],
+    statistic: &mut S,
+    resamples: usize,
+    o: Options,
+    r: &mut Rng,
+) -> Result<Bootstrap, Error> {
+    if xs.len() != ys.len() {
+        return Err(Error::Shape);
+    }
+    extent(&xs)?;
+    extent(&ys)?;
+    let estimate = statistic.of_pairs(&xs, &ys)?;
+    let values = replicates_pairs(&xs, &ys, &mut statistic, resamples, &mut r)?;
+    let mut without: Vec<f64> = vec_new();
+    let mut one = filled(xs.len() -% 1, 0.0)?;
+    let mut two = filled(xs.len() -% 1, 0.0)?;
+    if xs.len() > 1 {
+        for i in 0..xs.len() {
+            leave_out(&xs, &mut one, i);
+            leave_out(&ys, &mut two, i);
+            let t = statistic.of_pairs(&one, &two)?;
+            push(&mut without, t)?;
+        }
+    }
+    summary(estimate, &values, &without, xs.len(), o)
+}
+
+pub fn bootstrap_two<S: TwoSampleStatistic>(
+    xs: &[f64],
+    ys: &[f64],
+    statistic: &mut S,
+    resamples: usize,
+    o: Options,
+    r: &mut Rng,
+) -> Result<Bootstrap, Error> {
+    extent(&xs)?;
+    extent(&ys)?;
+    let estimate = statistic.of_two(&xs, &ys)?;
+    let values = replicates_two(&xs, &ys, &mut statistic, resamples, &mut r)?;
+    let mut without: Vec<f64> = vec_new();
+    let mut one = filled(xs.len() -% 1, 0.0)?;
+    let mut two = filled(ys.len() -% 1, 0.0)?;
+    if xs.len() > 1 && ys.len() > 1 {
+        for i in 0..xs.len() {
+            leave_out(&xs, &mut one, i);
+            let t = statistic.of_two(&one, &ys)?;
+            push(&mut without, t)?;
+        }
+        for i in 0..ys.len() {
+            leave_out(&ys, &mut two, i);
+            let t = statistic.of_two(&xs, &two)?;
+            push(&mut without, t)?;
+        }
+    }
+    summary(estimate, &values, &without, xs.len(), o)
+}
+
+pub fn bootstrap_present<S: Statistic>(
+    xs: &[f64],
+    statistic: &mut S,
+    resamples: usize,
+    o: Options,
+    r: &mut Rng,
+) -> Result<Bootstrap, Error> {
+    let p = present(&xs)?;
+    let mut b = bootstrap(&p.values, &mut statistic, resamples, o, &mut r)?;
+    b.missing = p.missing;
+    Ok(b)
+}
+
+pub fn bootstrap_pairs_present<S: PairStatistic>(
+    xs: &[f64],
+    ys: &[f64],
+    statistic: &mut S,
+    resamples: usize,
+    o: Options,
+    r: &mut Rng,
+) -> Result<Bootstrap, Error> {
+    let p = present_pairs(&xs, &ys)?;
+    let mut b = bootstrap_pairs(&p.first, &p.second, &mut statistic, resamples, o, &mut r)?;
+    b.missing = p.missing;
+    Ok(b)
+}
+
+pub fn bootstrap_two_present<S: TwoSampleStatistic>(
+    xs: &[f64],
+    ys: &[f64],
+    statistic: &mut S,
+    resamples: usize,
+    o: Options,
+    r: &mut Rng,
+) -> Result<Bootstrap, Error> {
+    let p = present(&xs)?;
+    let q = present(&ys)?;
+    let mut b = bootstrap_two(&p.values, &q.values, &mut statistic, resamples, o, &mut r)?;
+    b.missing = p.missing +% q.missing;
+    Ok(b)
+}

@@ -1,0 +1,166 @@
+use ml_order_links::{both_ways, nth, part_of, set};
+use ml_sort::argsort;
+use ml_vec::{filled, push};
+
+pub fn graph(count: usize, from: &[usize], to: &[usize], weights: &[f64]) -> Result<Graph, Error> {
+    if from.len() != to.len() || (weights.len() > 0 && weights.len() != from.len()) {
+        return Err(Error::Shape);
+    }
+    let mut a: Vec<usize> = vec_new();
+    let mut b: Vec<usize> = vec_new();
+    let mut w: Vec<f64> = vec_new();
+    for k in 0..from.len() {
+        let i = from[k];
+        let j = nth(&to, k);
+        let x = if weights.len() > 0 { ml_order_links::real(&weights, k) } else { 1.0 };
+        if i >= count || j >= count {
+            return Err(Error::Shape);
+        }
+        if !ml_real::is_finite(x) || x < 0.0 {
+            return Err(Error::Domain);
+        }
+        if x > 0.0 && i != j {
+            push(&mut a, i)?;
+            push(&mut b, j)?;
+            push(&mut w, x)?;
+        }
+    }
+    let near = both_ways(count, &a, &b)?;
+    Ok(Graph { count: count, from: a, to: b, weights: w, near: near })
+}
+
+pub fn degree(g: &Graph, i: usize) -> usize {
+    let p = part_of(&g.near, i);
+    p.end - p.first
+}
+
+pub fn strength(g: &Graph, i: usize) -> f64 {
+    let p = part_of(&g.near, i);
+    let mut sum: f64 = 0.0;
+    for k in p.first..p.end {
+        sum += ml_order_links::real(&g.weights, nth(&g.near.through, k));
+    }
+    sum
+}
+
+/// Go from `start` to everything that can be reached, nearest first, and note the distances. `line` has the things in the order in which they are found.
+fn flood(g: &Graph, start: usize, line: &mut Vec<usize>, far: &mut [usize]) -> Result<(), Error>
+    uses alloc
+{
+    if start >= g.count {
+        return Ok(());
+    }
+    let first = line.len();
+    push(&mut line, start)?;
+    set(&mut far, start, 0);
+    let mut at = first;
+    for step in 0..g.count {
+        if at >= line.len() {
+            break;
+        }
+        let i = nth(&line, at);
+        at = at +% 1;
+        let d = nth(&far, i);
+        let p = part_of(&g.near, i);
+        for k in p.first..p.end {
+            let j = nth(&g.near.others, k);
+            if nth(&far, j) == FAR {
+                set(&mut far, j, d +% 1);
+                push(&mut line, j)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+pub fn hops(g: &Graph, start: usize) -> Result<Vec<usize>, Error> {
+    let mut far = filled(g.count, FAR)?;
+    let mut line: Vec<usize> = vec_new();
+    flood(&g, start, &mut line, &mut far)?;
+    Ok(far)
+}
+
+pub fn components(g: &Graph) -> Result<Components, Error> {
+    let mut far = filled(g.count, FAR)?;
+    let mut of = filled(g.count, 0usize)?;
+    let mut sizes: Vec<usize> = vec_new();
+    let mut line: Vec<usize> = vec_new();
+    for i in 0..g.count {
+        if nth(&far, i) == FAR {
+            let first = line.len();
+            flood(&g, i, &mut line, &mut far)?;
+            mark(&mut of, &line, first, sizes.len());
+            push(&mut sizes, line.len() -% first)?;
+        }
+    }
+    // From the largest one. The sort keeps equal ones in the order of their first things.
+    let mut keys: Vec<usize> = vec_new();
+    for k in 0..sizes.len() {
+        push(&mut keys, g.count -% nth(&sizes, k))?;
+    }
+    let order = argsort(&keys)?;
+    let mut rank = filled(sizes.len(), 0usize)?;
+    let mut sorted: Vec<usize> = vec_new();
+    for k in 0..order.len() {
+        set(&mut rank, nth(&order, k), k);
+        push(&mut sorted, nth(&sizes, nth(&order, k)))?;
+    }
+    relabel(&mut of, &rank);
+    Ok(Components { of: of, sizes: sorted })
+}
+
+fn mark(of: &mut [usize], line: &[usize], first: usize, part: usize) {
+    for k in 0..line.len() {
+        if k >= first {
+            set(&mut of, line[k], part);
+        }
+    }
+}
+
+fn relabel(of: &mut [usize], rank: &[usize]) {
+    for i in 0..of.len() {
+        of[i] = nth(&rank, of[i]);
+    }
+}
+
+pub fn piece(g: &Graph, c: &Components, part: usize) -> Result<Piece, Error> {
+    let mut members: Vec<usize> = vec_new();
+    let mut place = filled(g.count, 0usize)?;
+    for i in 0..g.count {
+        if nth(&c.of, i) == part {
+            set(&mut place, i, members.len());
+            push(&mut members, i)?;
+        }
+    }
+    let mut from: Vec<usize> = vec_new();
+    let mut to: Vec<usize> = vec_new();
+    let mut weights: Vec<f64> = vec_new();
+    for k in 0..g.from.len() {
+        if nth(&c.of, g.from[k]) == part {
+            push(&mut from, nth(&place, g.from[k]))?;
+            push(&mut to, nth(&place, nth(&g.to, k)))?;
+            push(&mut weights, ml_order_links::real(&g.weights, k))?;
+        }
+    }
+    let own = graph(members.len(), &from, &to, &weights)?;
+    Ok(Piece { graph: own, members: members })
+}
+
+pub fn next_seed(seed: u64) -> u64 {
+    seed *% 6364136223846793005 +% 1442695040888963407
+}
+
+pub fn chance(seed: u64) -> f64 {
+    // The upper bits are the better ones, and a last mixing makes neighbours differ in all of them.
+    let x = seed ^ (seed >> 32);
+    let y: u64 = x *% 0x9e3779b97f4a7c15;
+    ((y >> 12) as% f64) / 4503599627370496.0
+}
+
+pub fn same(at: &[Point]) -> Result<Vec<Point>, Error> {
+    let mut out: Vec<Point> = vec_new();
+    for i in 0..at.len() {
+        push(&mut out, at[i])?;
+    }
+    Ok(out)
+}

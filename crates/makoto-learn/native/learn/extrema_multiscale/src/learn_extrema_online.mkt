@@ -1,0 +1,352 @@
+use learn_extrema_heap::{dequeue, enqueue};
+use learn_extrema_key::number;
+use learn_extrema_multiscale::row_level;
+use learn_extrema_neighbors::{look, narrow, spent};
+use learn_extrema_points::{by_row, distance, scale, spread};
+use learn_extrema_sampling::estimate;
+use learn_extrema_series::{Goal, Strategy, begin_row, begin_with, finish, local, plan};
+use learn_extrema_types::lost;
+use learn_failure::{put, refuse};
+use ml_error::Error;
+use ml_real::is_finite;
+
+/// The most points that a length is estimated from.
+const NEAR: usize = 24;
+
+fn bad(text: &[u8]) -> Failure
+    uses alloc
+{
+    refuse(Error::Domain, &text)
+}
+
+pub fn online(direction: Direction, budget: usize, stride: usize, mode: Mode) -> Result<
+    Search,
+    Failure,
+> {
+    let level = row_level(stride)?;
+    if budget == 0 {
+        return Err(bad("expected a positive read budget"));
+    }
+    Ok(Search { direction: direction, budget: budget, stride: stride, mode: mode })
+}
+
+impl Above for Gap {
+    spec fn over(a: Gap, b: Gap) -> bool {
+        a.width > b.width || (a.width == b.width && a.left < b.left)
+    }
+    fn above(&self, other: &Gap) -> bool {
+        self.width > other.width || (self.width == other.width && self.left < other.left)
+    }
+}
+
+fn open(heap: &mut Vec<Gap>, left: usize, right: usize) -> Result<(), Failure>
+    uses alloc
+{
+    if left < right {
+        enqueue(&mut heap, Gap { width: right - left, left: left })?;
+    }
+    Ok(())
+}
+
+/// The intervals between points in the order of their rows.
+fn between(points: &[Point], len: usize, heap: &mut Vec<Gap>) -> Result<(), Failure>
+    uses alloc
+{
+    let mut left: usize = 0;
+    for i in 0..points.len() {
+        open(&mut heap, left, points[i].row)?;
+        left = points[i].row +% 1;
+    }
+    open(&mut heap, left, len)
+}
+
+pub fn gaps(points: &[Point], len: usize) -> Result<Vec<Gap>, Failure> {
+    let sorted = by_row(&points)?;
+    let mut heap: Vec<Gap> = vec_new();
+    between(&sorted, len, &mut heap)?;
+    Ok(heap)
+}
+
+pub fn split(heap: &mut Vec<Gap>) -> Result<Option<usize>, Failure> {
+    let widest = dequeue(&mut heap);
+    match widest {
+        Some(g) => {
+            let middle: usize = g.left +% g.width / 2;
+            open(&mut heap, g.left, middle)?;
+            open(&mut heap, middle +% 1, g.left +% g.width)?;
+            Ok(Some(middle))
+        }
+        None => Ok(None),
+    }
+}
+
+/// The number of points that a length is estimated from.
+fn window_size(n: usize) -> usize
+    requires n >= 8
+    ensures result >= 8 && result <= 24 && result <= n
+{
+    let half: usize = n - n / 2;
+    if half < 8 {
+        return 8;
+    }
+    if half > NEAR { NEAR } else { half }
+}
+
+/// Whether point `a` is nearer to the winner than `b`. The lower row comes first at one distance.
+fn nearer(a: Point, b: Point, winner: usize) -> bool {
+    let x: usize = distance(a.row, winner);
+    let y: usize = distance(b.row, winner);
+    x < y || (x == y && a.row < b.row)
+}
+
+/// Move the last point to its place among the ones before it.
+fn sift(near: &mut [Point], winner: usize) {
+    for k in 0..near.len() {
+        let i: usize = near.len() - 1 - k;
+        if i > 0 {
+            let a: Point = near[i];
+            let b: Point = near[i - 1];
+            if nearer(a, b, winner) {
+                near[i] = b;
+                near[i - 1] = a;
+            }
+        }
+    }
+}
+
+fn replace_last(near: &mut [Point], p: Point, winner: usize) {
+    if near.len() > 0 && nearer(p, near[near.len() - 1], winner) {
+        near[near.len() - 1] = p;
+    }
+}
+
+/// The `n` points nearest to the winner.
+fn nearest(samples: &[Point], winner: usize, n: usize) -> Result<Vec<Point>, Failure>
+    uses alloc
+{
+    let mut near: Vec<Point> = vec_new();
+    for i in 0..samples.len() {
+        if near.len() < n {
+            put(&mut near, samples[i])?;
+        } else {
+            replace_last(&mut near, samples[i], winner);
+        }
+        sift(&mut near, winner);
+    }
+    Ok(near)
+}
+
+fn normalize(points: &mut [Point], low: f64, high: f64, k: f64) {
+    for i in 0..points.len() {
+        points[i].value = (points[i].value * k - low * k) / (high * k - low * k);
+    }
+}
+
+pub fn local_length(samples: &[Point], winner: usize) -> Result<Option<f64>, Failure> {
+    if samples.len() < 8 {
+        return Ok(None);
+    }
+    let near = nearest(&samples, winner, window_size(samples.len()))?;
+    let mut window = by_row(&near)?;
+    let b = spread(&window);
+    if b.low == b.high {
+        return Ok(None);
+    }
+    normalize(&mut window, b.low, b.high, scale(b));
+    Ok(estimate(&window))
+}
+
+fn quarter(n: usize) -> usize {
+    n / 4 +% (if n % 4 == 0 { 0 } else { 1 })
+}
+
+pub fn begin(search: Search, len: usize, seed: Option<u64>) -> Result<OnlineRun, Failure> {
+    let cap: usize = if search.budget < len { search.budget } else { len };
+    let mut p = plan(search.direction, cap, Goal::Best);
+    p.seed = seed;
+    p.strategy = Strategy::Refined { uniform_budget: quarter(cap) };
+    let run = begin_with(p, len, None, search.stride)?;
+    Ok(
+        OnlineRun {
+            run: run,
+            mode: search.mode,
+            resolution: if cap == 0 { len } else { len / cap },
+            samples: vec_new(),
+            stage_start: quarter(cap),
+            split: false,
+            gaps: vec_new(),
+            decisions: vec_new(),
+        },
+    )
+}
+
+/// The stride after one of length `current`. Keep larger steps on smooth neighborhoods, or approach
+/// a short scale sooner. Always preserve the last unit-stride stage.
+fn finer(length: Option<f64>, current: usize, nominal: usize) -> usize {
+    if let Some(l) = length {
+        if nominal > 1 && l >= current as% f64 {
+            return current / 2;
+        }
+        if nominal > 4 && l < (nominal as% f64) / 2.0 {
+            return current / 8;
+        }
+    }
+    nominal
+}
+
+/// Decide the stride after the stage that just ended.
+fn advance(r: &mut OnlineRun, current: usize, nominal: usize) -> Result<usize, Failure>
+    uses alloc
+{
+    if r.mode == Mode::Even {
+        return Ok(nominal);
+    }
+    // A short budget or an exhausted residue class can skip a scale. In that case keep the nominal
+    // reduction without fitting the pilot alone or acting twice on identical evidence.
+    let mut length: Option<f64> = None;
+    if r.samples.len() > r.stage_start {
+        let l = local_length(&r.samples, r.run.best)?;
+        length = l;
+    }
+    r.stage_start = r.samples.len();
+    let next: usize = finer(length, current, nominal);
+    let d = Decision {
+        calls: r.samples.len(),
+        current: current,
+        nominal: nominal,
+        next: next,
+        length: length,
+    };
+    put(&mut r.decisions, d)?;
+    Ok(next)
+}
+
+/// A row from the widest unread interval while the stride is coarse. Strides only decrease, so all
+/// reads before this phase ends are accounted for by the pilot and the interval splits.
+fn explore(r: &mut OnlineRun) -> Result<Option<usize>, Failure>
+    uses alloc
+{
+    let resolution: usize = if r.resolution > 1 { r.resolution } else { 1 };
+    if r.mode == Mode::Local || r.run.neighbors.stride <= resolution {
+        return Ok(None);
+    }
+    if !r.split {
+        let heap = gaps(&r.samples, r.run.len)?;
+        r.gaps = heap;
+        r.split = true;
+    }
+    let row = split(&mut r.gaps)?;
+    if row == None {
+        return Err(lost());
+    }
+    Ok(row)
+}
+
+fn adjacent(r: &mut OnlineRun, remaining: usize) -> Result<usize, Failure>
+    uses alloc
+{
+    for _ in 0..usize::MAX {
+        if r.run.neighbors.stride <= 1 && r.run.neighbors.pending.len() == 0 {
+            break;
+        }
+        if spent(&r.run.neighbors, remaining) {
+            let current: usize = r.run.neighbors.stride;
+            let next = advance(&mut r, current, if current / 4 > 1 { current / 4 } else { 1 })?;
+            narrow(&mut r.run.neighbors, next, remaining)?;
+        } else {
+            let far = explore(&mut r)?;
+            if let Some(row) = far {
+                return Ok(row);
+            }
+            let near = look(&mut r.run.neighbors, r.run.len)?;
+            if let Some(row) = near {
+                return Ok(row);
+            }
+        }
+    }
+    Err(lost())
+}
+
+pub fn next(run: &mut OnlineRun) -> Result<Option<usize>, Failure> {
+    if !local(&run.run) {
+        return learn_extrema_series::next(&mut run.run);
+    }
+    let remaining: usize = run.run.cap -% run.run.calls;
+    let row = adjacent(&mut run, remaining)?;
+    begin_row(&mut run.run, row);
+    Ok(Some(row))
+}
+
+pub fn wanted(run: &OnlineRun) -> bool {
+    run.mode != Mode::Even && run.run.refined
+}
+
+pub fn tell(run: &mut OnlineRun, key: Option<Key>, projection: f64) -> Result<bool, Failure> {
+    let row: usize = match run.run.current {
+        Some(r) => r,
+        None => {
+            return Err(lost());
+        }
+    };
+    let better = learn_extrema_series::tell(&mut run.run, key)?;
+    if run.run.refined && !run.run.halted {
+        let v: f64 = if run.mode == Mode::Even { 0.0 } else { projection };
+        if !is_finite(v) {
+            return Err(bad("expected a finite refinement projection"));
+        }
+        put(&mut run.samples, Point { row: row, value: v })?;
+    }
+    Ok(better)
+}
+
+fn outcome(run: &mut OnlineRun) -> Result<Outcome, Failure> {
+    let found = finish(&run.run)?;
+    let decisions = mem_replace(&mut run.decisions, vec_new());
+    Ok(Outcome { decisions: decisions, found: found })
+}
+
+pub fn search<T: Signals>(search: Search, len: usize, seed: Option<u64>, signals: &mut T) -> Result<
+    Outcome,
+    Failure,
+> {
+    let mut run = begin(search, len, seed)?;
+    for _ in 0..usize::MAX {
+        let row = next(&mut run)?;
+        match row {
+            None => {
+                break;
+            }
+            Some(r) => {
+                let key = signals.read(r)?;
+                let mut projection: f64 = 0.0;
+                if key != None && wanted(&run) {
+                    projection = signals.project();
+                }
+                let better = tell(&mut run, key, projection)?;
+            }
+        }
+    }
+    outcome(&mut run)
+}
+
+pub fn search_numbers(search: Search, values: &[f64], seed: Option<u64>) -> Result<
+    Outcome,
+    Failure,
+> {
+    let mut run = begin(search, values.len(), seed)?;
+    for _ in 0..usize::MAX {
+        let row = next(&mut run)?;
+        match row {
+            None => {
+                break;
+            }
+            Some(r) => {
+                if r >= values.len() {
+                    return Err(lost());
+                }
+                let better = tell(&mut run, number(values[r]), values[r])?;
+            }
+        }
+    }
+    outcome(&mut run)
+}

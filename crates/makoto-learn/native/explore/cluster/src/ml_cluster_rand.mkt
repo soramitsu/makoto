@@ -1,0 +1,50 @@
+use ml_cluster_overlap::{MOST, overlap};
+use ml_cluster_ratio::{ratio, ratio_less, times};
+
+/// The number of pairs within groups of these sizes. It is below 2^63 when the sizes add up to
+/// less than 2^32.
+fn pairs(sizes: &[usize]) -> u64 {
+    let mut s: u64 = 0;
+    for i in 0..sizes.len() {
+        let k = sizes[i] as% u64;
+        if k > 0 {
+            s = s +% (k *% (k -% 1)) / 2;
+        }
+    }
+    s
+}
+
+pub fn pair_agreement(a: &[usize], a_count: usize, b: &[usize], b_count: usize) -> Result<
+    PairAgreement,
+    Error,
+> {
+    let t = overlap(&a, a_count, &b, b_count)?;
+    pair_agreement_of(&t)
+}
+
+pub fn pair_agreement_of(t: &Overlap) -> Result<PairAgreement, Error> {
+    if t.used == 0 {
+        return Err(Error::Domain);
+    }
+    if t.used > MOST {
+        return Err(Error::Limit);
+    }
+    let n = t.used as% u64;
+    let all = (n *% (n -% 1)) / 2;
+    let common = pairs(&t.common);
+    let first = pairs(&t.first_sizes);
+    let second = pairs(&t.second_sizes);
+    // Every count is below 2^63, so the products are below 2^126 and the sums below 2^127.
+    let agreed = (all as u128) +% 2 *% (common as u128) -% (first as u128) -% (second as u128);
+    let rand = if all == 0 { 1.0 } else { ratio(agreed, all as u128) };
+    // Numerator and denominator of the definition, both times 2 N.
+    let expected = 2 *% times(first, second);
+    let seen = 2 *% times(common, all);
+    let most = times(first, all) +% times(second, all);
+    let adjusted = if most == expected {
+        1.0
+    } else {
+        ratio_less(seen, expected, most -% expected)
+    };
+    Ok(PairAgreement { rand: rand, adjusted: adjusted, used: t.used, left_out: t.left_out })
+}

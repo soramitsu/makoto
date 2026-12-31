@@ -1,0 +1,154 @@
+use ml_charts_spread::unfold;
+use ml_fit_family::is_count;
+use ml_fit_law::{cdf, pdf, quantile};
+use ml_real::{INFINITY, NAN, max, min};
+use ml_stats_order::sorted;
+use ml_stats_quantile::{Method, quantile_of_sorted};
+use ml_vec::push;
+
+const LN_10: f64 = 2.302585092994046;
+
+/// Equal steps of a curve.
+const STEPS: usize = 400;
+
+pub fn extent(sorted: &[f64], log: bool) -> Result<Extent, Error> {
+    let n = sorted.len();
+    if n == 0 {
+        return Err(Error::Domain);
+    }
+    let first = quantile_of_sorted(&sorted, 0.25, Method::Linear)?;
+    let third = quantile_of_sorted(&sorted, 0.75, Method::Linear)?;
+    let mut low = sorted[0];
+    let mut high = sorted[n - 1];
+    let wide = third - first;
+    if wide > 0.0 && high - low > 40.0 * wide {
+        low = max(low, first - 8.0 * wide);
+        high = min(high, third + 8.0 * wide);
+    }
+    let mut beyond: usize = 0;
+    for i in 0..n {
+        if sorted[i] < low || sorted[i] > high {
+            beyond = beyond +% 1;
+        }
+    }
+    Ok(Extent { low: low, high: high, log: log, beyond: beyond })
+}
+
+pub fn highest(xs: &[f64]) -> f64 {
+    let mut top: f64 = 0.0;
+    for i in 0..xs.len() {
+        if xs[i] < INFINITY {
+            top = max(top, xs[i]);
+        }
+    }
+    top
+}
+
+fn at(xs: &[f64], i: usize) -> f64 {
+    if i < xs.len() { xs[i] } else { NAN }
+}
+
+/// The number at a place of the axis.
+fn number_at(e: Extent, place: f64) -> f64 {
+    unfold(place, e.log)
+}
+
+/// Add a place that lies on the axis.
+fn place(v: &mut Vec<f64>, e: Extent, x: f64) -> Result<(), Error>
+    uses alloc
+{
+    if x >= number_at(e, e.low) && x <= number_at(e, e.high) { push(&mut v, x) } else { Ok(()) }
+}
+
+/// The next number below.
+fn just_below(x: f64) -> f64 {
+    x - max(f64_abs(x) * 2.220446049250313e-16, 5e-324)
+}
+
+fn just_above(x: f64) -> f64 {
+    x + max(f64_abs(x) * 2.220446049250313e-16, 5e-324)
+}
+
+fn equal_steps(e: Extent) -> Result<Vec<f64>, Error>
+    uses alloc
+{
+    let mut v: Vec<f64> = vec_new();
+    for i in 0..STEPS + 1 {
+        let share = i as% f64 / (STEPS as% f64);
+        push(&mut v, number_at(e, e.low + share * (e.high - e.low)))?;
+    }
+    Ok(v)
+}
+
+/// The places of a curve in rising order.
+fn places(f: &Fit, e: Extent) -> Result<Vec<f64>, Error>
+    uses alloc
+{
+    let mut v = equal_steps(e)?;
+    for k in 1..100 {
+        place(&mut v, e, quantile(f.family, f.estimates, k as% f64 / 100.0))?;
+    }
+    let start = quantile(f.family, f.estimates, 0.0);
+    place(&mut v, e, just_below(start))?;
+    place(&mut v, e, start)?;
+    place(&mut v, e, just_above(start))?;
+    let end = quantile(f.family, f.estimates, 1.0);
+    place(&mut v, e, just_below(end))?;
+    place(&mut v, e, end)?;
+    place(&mut v, e, just_above(end))?;
+    sorted(&v)
+}
+
+pub fn density_curve(f: &Fit, e: Extent, factor: f64) -> Result<Curve, Error> {
+    let xs = places(&f, e)?;
+    let mut ys: Vec<f64> = vec_new();
+    for i in 0..xs.len() {
+        let x = at(&xs, i);
+        let d = pdf(f.family, f.estimates, x);
+        push(&mut ys, factor * (if e.log { d * x * LN_10 } else { d }))?;
+    }
+    Ok(Curve { x: xs, y: ys })
+}
+
+/// The corners of the steps at the whole numbers of the axis.
+fn stairs(f: &Fit, low: f64, high: f64) -> Result<Curve, Error>
+    uses alloc
+{
+    let mut c = Curve { x: vec_new(), y: vec_new() };
+    let mut height = cdf(f.family, f.estimates, low - 1.0);
+    for i in 0..(high - low) as% usize +% 1 {
+        let k = low + i as% f64;
+        push(&mut c.x, k)?;
+        push(&mut c.y, height)?;
+        height = cdf(f.family, f.estimates, k);
+        push(&mut c.x, k)?;
+        push(&mut c.y, height)?;
+    }
+    Ok(c)
+}
+
+pub fn probability_curve(f: &Fit, e: Extent) -> Result<Curve, Error> {
+    let low = f64_ceil(number_at(e, e.low));
+    let high = f64_floor(number_at(e, e.high));
+    if is_count(f.family) && high - low <= STEPS as% f64 && low <= high {
+        return stairs(&f, low, high);
+    }
+    let xs = if is_count(f.family) { equal_steps(e)? } else { places(&f, e)? };
+    let mut ys: Vec<f64> = vec_new();
+    for i in 0..xs.len() {
+        push(&mut ys, cdf(f.family, f.estimates, at(&xs, i)))?;
+    }
+    Ok(Curve { x: xs, y: ys })
+}
+
+pub fn expected_counts(f: &Fit, edges: &[f64], n: usize) -> Result<Vec<f64>, Error> {
+    let mut v: Vec<f64> = vec_new();
+    for i in 0..edges.len() {
+        if i > 0 {
+            let above = cdf(f.family, f.estimates, f64_floor(at(&edges, i)));
+            let below = cdf(f.family, f.estimates, f64_floor(at(&edges, i - 1)));
+            push(&mut v, n as% f64 * (above - below))?;
+        }
+    }
+    Ok(v)
+}

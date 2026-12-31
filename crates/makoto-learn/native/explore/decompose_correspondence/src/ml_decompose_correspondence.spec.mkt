@@ -1,0 +1,104 @@
+use ml_error::Error;
+use ml_matrix::{Matrix, shaped};
+
+/// Correspondence analysis of a table of counts, or of other numbers that are not negative.
+///
+/// With `t` for the sum of the table, `r_i` and `c_j` for the sums of its rows and columns, the
+/// table of standardized residuals is
+///
+/// ```text
+/// s_ij = (t n_ij - r_i c_j) / (t sqrt(r_i c_j)),   S = U D V^T.
+/// ```
+///
+/// The difference is computed from exact products, so for whole numbers whose sums stay below
+/// 2^53 every `s_ij` is accurate to a few units in its last place, however close the table is to
+/// independence. The sums of other numbers are rounded, and a difference of at most
+/// `2^-50 t n_ij` then counts as 0, because rounding could have made it. The sum of the squares is
+/// the total inertia, and `t` times it is Pearson's chi-squared statistic. The square `d_k^2` is
+/// the principal inertia of axis `k`. There are at most `min(rows, columns) - 1` axes.
+///
+/// The leading element of every column of `V` is positive, as `ml_decompose` states the rule for
+/// loadings.
+
+/// The points of one side of the table, its rows or its columns. `z` stands for `U` for the rows
+/// and for `V` for the columns.
+pub struct Side {
+    /// The sum of each row (column) over `t`.
+    pub masses: Vec<f64>,
+    /// The part of the total inertia of each point: its mass times the squared chi-squared
+    /// distance of its profile from the mean profile.
+    pub inertias: Vec<f64>,
+    /// `z_ik / sqrt(mass_i)`: coordinates whose mean square, weighted by the masses, is 1.
+    pub standard: Matrix,
+    /// The standard coordinates times `d_k`. Distances between these points are chi-squared
+    /// distances between the profiles, and their weighted mean square is the principal inertia.
+    pub principal: Matrix,
+    /// `z_ik^2`: the part of axis `k` that is due to point `i`. Every column has the sum 1.
+    pub contributions: Matrix,
+    /// `z_ik^2 d_k^2 / inertia_i`: the part of point `i` that axis `k` shows, its squared cosine.
+    /// Over all axes a row has the sum 1. A point without inertia has zeros.
+    pub cosines: Matrix,
+}
+
+pub struct Correspondence {
+    /// The sum of the table.
+    pub total: f64,
+    /// The singular values `d_k`, the largest first.
+    pub values: Vec<f64>,
+    /// The principal inertias `d_k^2`.
+    pub inertias: Vec<f64>,
+    /// The principal inertias over the total inertia.
+    pub ratios: Vec<f64>,
+    /// The running sums of `ratios`, at most 1.
+    pub running: Vec<f64>,
+    /// The sum of the squares of `s_ij`, whether or not all axes were asked for.
+    pub total_inertia: f64,
+    /// `total * total_inertia`, with `(rows - 1) (columns - 1)` degrees of freedom.
+    pub chi_squared: f64,
+    pub rows: Side,
+    pub columns: Side,
+    /// The number of axes that the table has. 0 when its rows are proportional. It is the rank
+    /// of `ml_decompose_svd::automatic` for the residuals with the tolerance `2^-44`: up to 256
+    /// rows or columns by a pivoted QR factorization of their scaled columns, and above by
+    /// singular values relative to the largest.
+    pub rank: usize,
+    /// The sweeps of the iteration for the singular values.
+    pub iterations: usize,
+    /// False when that iteration stopped at its limit. Then the result is an approximation.
+    pub converged: bool,
+}
+
+/// The parts of `s` fit `n` points and `k` axes.
+pub spec fn side_of(s: Side, n: int, k: int) -> bool {
+    s.masses.len() == n
+        && s.inertias.len() == n
+        && shaped(s.standard, n, k)
+        && shaped(s.principal, n, k)
+        && shaped(s.contributions, n, k)
+        && shaped(s.cosines, n, k)
+}
+
+/// The analysis with at most `axes` axes, or all of them for 0.
+///
+/// `Error::Domain` for a negative number, an infinity or a NaN, and for a row or a column whose
+/// sum is 0, because it has no profile. Remove such rows and columns first. A table without rows
+/// or columns is refused in the same way.
+pub fn fit(table: &Matrix, axes: usize) -> Result<Correspondence, Error>
+    uses alloc
+    ensures match result {
+        Ok(c) => side_of(c.rows, table.rows as int, c.values.len())
+            && side_of(c.columns, table.cols as int, c.values.len()),
+        Err(_) => true,
+    };
+
+/// The principal coordinates of more rows with the same columns, which had no part in the
+/// analysis: each profile times the standard coordinates of the columns. For the rows of the
+/// table itself these are their principal coordinates again.
+///
+/// `Error::Domain` as for `fit`, and `Error::Shape` when the columns differ in number.
+pub fn project_rows(c: &Correspondence, more: &Matrix) -> Result<Matrix, Error>
+    uses alloc;
+
+/// The same for more columns with the same rows.
+pub fn project_columns(c: &Correspondence, more: &Matrix) -> Result<Matrix, Error>
+    uses alloc;

@@ -1,0 +1,120 @@
+use ml_buffer::Buffer;
+use ml_error::Error;
+use ml_infer::{Caution, Kind, Reference, Test};
+use ml_stats_category::Contingency;
+
+/// Probabilities of what a report states, if there were nothing to state. Everything that a report
+/// takes from the packages for inference goes through this module.
+
+/// The two-sided test of Spearman's correlation by `ml_infer_spearman::spearman_test`, from the centred
+/// ranks of the rows that have both. It is exact for up to 12 rows, with and without ties. From 13 rows on
+/// this calls `pearson_test` with the ranks, as that function does, so that no ranks are made again. The
+/// probability is the same to the last bit.
+pub fn of_spearman(x: &[f64], y: &[f64]) -> Result<Test, Error>
+    uses alloc;
+
+/// The test of Kruskal and Wallis by `ml_infer_kruskal`, for the rows that have both.
+pub fn of_groups(codes: &[usize], levels: usize, ys: &[f64]) -> Result<Test, Error>
+    uses alloc;
+
+/// Pearson's chi-squared test by `ml_infer_chi`, without a correction for continuity.
+pub fn of_counts(t: &Contingency) -> Result<Test, Error>;
+
+/// The probability of a bias-corrected squared distance correlation of at least `c` in `n`
+/// independent rows, by the bound of Shen, Panda and Vogelstein (2022): a chi-squared variable with
+/// one degree of freedom is at least `n c + 1`. It never states a probability below the right one
+/// when it states at most 0.05.
+pub fn of_distance(c: f64, n: usize) -> f64;
+
+/// The smaller of two probabilities for the same question, doubled, and at most 1. A NaN does not
+/// count.
+pub fn either(p: f64, q: f64) -> f64;
+
+/// The names of the library for a test, for the distribution of its probability, and for what it says about
+/// this probability, which is nothing for `Caution::Clear`.
+pub fn name_test(b: &mut Buffer, k: Kind)
+    uses alloc
+    ensures b.data.len() >= old(b).data.len();
+
+example name_test(
+    Buffer { data: [], full: false } => Buffer {
+        data: [83, 105, 103, 110, 32, 116, 101, 115, 116],
+        full: false,
+    },
+    Kind::Sign,
+);
+example name_test(
+    Buffer { data: [65], full: false } => Buffer { data: [], full: false },
+    Kind::Sign,
+) forbids ();
+
+pub fn name_reference(b: &mut Buffer, r: Reference)
+    uses alloc
+    ensures b.data.len() >= old(b).data.len();
+
+example name_reference(
+    Buffer { data: [], full: false } => Buffer {
+        data: [70, 32, 100, 105, 115, 116, 114, 105, 98, 117, 116, 105, 111, 110],
+        full: false,
+    },
+    Reference::Fisher,
+);
+example name_reference(
+    Buffer { data: [65], full: false } => Buffer { data: [], full: false },
+    Reference::Exact,
+) forbids ();
+
+pub fn name_caution(b: &mut Buffer, c: Caution)
+    uses alloc
+    ensures b.data.len() >= old(b).data.len();
+
+example name_caution(
+    Buffer { data: [], full: false } => Buffer { data: [116, 105, 101, 115], full: false },
+    Caution::Ties,
+);
+example name_caution(
+    Buffer { data: [65], full: false } => Buffer { data: [], full: false },
+    Caution::Ties,
+) forbids ();
+
+/// Whether a test says that its probability needs care.
+pub fn careful(c: Caution) -> bool
+    ensures c == Caution::Clear ==> !result;
+
+example careful(Caution::SmallExpected) == true;
+example careful(Caution::Clear) == false;
+example careful(Caution::Clear) forbids true;
+
+/// An interval around a rank correlation that holds the true one in about 95 of 100 samples, by the
+/// transform of Fisher with the standard error `sqrt((1 + rho^2 / 2) / (n - 3))` of Bonett and
+/// Wright (2000).
+#[derive(Copy)]
+pub struct Interval {
+    pub low: f64,
+    pub high: f64,
+}
+
+/// NaN below four rows.
+pub fn around(rho: f64, n: usize) -> Interval;
+
+/// The probabilities adjusted by Benjamini and Hochberg for all that are not NaN. Among those of at
+/// most `a`, the expected share of false ones is at most `a`.
+pub fn adjusted(ps: &[f64]) -> Result<Vec<f64>, Error>
+    uses alloc
+    ensures match result {
+        Ok(v) => v.len() == ps.len(),
+        Err(_) => true,
+    };
+
+/// Two codes of each row that has both, for `of_table`.
+pub struct Joint {
+    /// `first * width + second`, in any order.
+    pub keys: Vec<u64>,
+    pub width: u64,
+}
+
+/// The probability of the table of two variables among all that have the same totals, if each
+/// arrangement of the rows is equally likely. No test can state less for what the table shows, but
+/// the approximations above do when most rows of a variable are tied. This sorts the keys.
+pub fn of_table(j: &mut Joint) -> Result<f64, Error>
+    uses alloc;

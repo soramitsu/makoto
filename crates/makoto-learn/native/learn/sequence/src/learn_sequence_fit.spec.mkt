@@ -1,0 +1,203 @@
+use learn_failure::Failure;
+use learn_feature_graph::Graph;
+use learn_fold_node::Node;
+use learn_sequence::{GraphModel, TreeModel};
+use learn_sequence_checks::Trees;
+use learn_sequence_decoder::{Decoder, Head};
+use learn_sequence_encoder::Forest;
+use learn_sequence_search::{Loss, Search};
+
+// Fit an encoder and an autoregressive decoder from whole sequences.
+//
+// Training requires exact lengths. Coefficients are fitted with observed previous rows, then
+// candidates are ranked by errors on their own rollouts. The bounded encoder and coefficient
+// search can miss a valid solution. An exact training fit alone gives no guarantee on new
+// inputs.
+
+/// Fit a pooled graph encoder and an autoregressive decoder from whole sequences. `node_width`
+/// and `edge_width` are the feature dimensions. Tries up to `max_hops` rounds of message passing
+/// with `width` hidden bytes. `channels` gives the row width even when every output sequence is
+/// empty. Returns the best model found, or an empty vector if no proposed encoder and length
+/// head reproduce all observed lengths at this width.
+pub fn fit_graph(
+    graphs: &[Graph],
+    labels: &[Vec<Vec<u8>>],
+    node_width: usize,
+    edge_width: usize,
+    max_hops: usize,
+    width: usize,
+    channels: usize,
+) -> Result<Vec<GraphModel>, Failure>
+    uses alloc
+    ensures width == 0 ==> is_err(result);
+
+example fit_graph(
+    [
+        Graph { nodes: [[0]], edges: [[0, 0]], edge_features: [], root: 0 },
+        Graph { nodes: [[0]], edges: [[0, 0]], edge_features: [], root: 0 },
+    ],
+    [[], [[5]]],
+    1,
+    0,
+    1,
+    1,
+    1,
+) == Ok([]);
+example fit_graph([], [], 1, 0, 1, 0, 1) != Ok([]);
+
+/// Fit a tree encoder and an autoregressive decoder from whole sequences. Each input is a
+/// consecutive postorder tree with 1..=16 payload features and one or two child slots. Child
+/// indices refer to the whole forest. `roots[i]` is the inclusive last node of tree i.
+/// `labels[i]` contains the corresponding rows of `channels` bytes. Returns the best model
+/// found, or an empty vector if no exact length predictor was found at this width.
+pub fn fit_tree(
+    nodes: &[Node],
+    roots: &[usize],
+    labels: &[Vec<Vec<u8>>],
+    width: usize,
+    channels: usize,
+) -> Result<Vec<TreeModel>, Failure>
+    uses alloc
+    ensures width == 0 ==> is_err(result);
+
+example fit_tree(
+    [Node { payload: [0], children: [None] }, Node { payload: [0], children: [None] }],
+    [0, 1],
+    [[], [[5]]],
+    1,
+    1,
+) == Ok([]);
+example fit_tree([], [], [], 0, 1) != Ok([]);
+
+// The search behind both learners, which `learn_sequence_stream_fit` also runs. All arguments
+// have been checked.
+
+/// The best encoder and its decoder, or neither. They are optional so that the caller can take
+/// them out with `mem_replace`.
+pub struct GraphParts {
+    pub network: Option<learn_hidden_graph::MultiNetwork>,
+    pub decoder: Option<Decoder>,
+}
+
+pub fn search_graphs(
+    graphs: &[Graph],
+    labels: &[Vec<Vec<u8>>],
+    node_width: usize,
+    edge_width: usize,
+    max_hops: usize,
+    search: Search,
+) -> Result<GraphParts, Failure>
+    uses alloc
+    ensures graphs.len() == 0
+        ==> match result {
+            Ok(found) => match found.network {
+                Some(_) => false,
+                None => true,
+            },
+            Err(_) => false,
+        };
+
+example search_graphs(
+    [],
+    [],
+    1,
+    0,
+    1,
+    Search {
+        width: 1,
+        channels: 1,
+        streaming: false,
+        best_error: Loss { max: 255, squared: 18446744073709551615 },
+        seen: [],
+        best: None,
+    },
+) == Ok(GraphParts { network: None, decoder: None });
+example search_graphs(
+    [],
+    [],
+    1,
+    0,
+    1,
+    Search {
+        width: 1,
+        channels: 1,
+        streaming: false,
+        best_error: Loss { max: 255, squared: 18446744073709551615 },
+        seen: [],
+        best: None,
+    },
+) != Ok(
+    GraphParts {
+        network: Some(learn_hidden_graph::MultiNetwork {
+            node_weights: [],
+            edge_weights: [],
+            layers: [],
+            readout: [],
+            bias: [],
+        }),
+        decoder: None,
+    },
+);
+
+/// The best encoder and its decoder, or neither.
+pub struct TreeParts {
+    pub network: Option<learn_hidden_fold::MultiNetwork>,
+    pub decoder: Option<Decoder>,
+}
+
+pub fn search_trees(
+    nodes: &[Node],
+    roots: &[usize],
+    labels: &[Vec<Vec<u8>>],
+    trees: Trees,
+    search: Search,
+) -> Result<TreeParts, Failure>
+    uses alloc
+    ensures nodes.len() == 0
+        ==> match result {
+            Ok(found) => match found.network {
+                Some(_) => false,
+                None => true,
+            },
+            Err(_) => false,
+        };
+
+example search_trees(
+    [],
+    [],
+    [],
+    Trees { forest: Forest { totals: None }, fields: 1, links: 1 },
+    Search {
+        width: 1,
+        channels: 1,
+        streaming: false,
+        best_error: Loss { max: 255, squared: 18446744073709551615 },
+        seen: [],
+        best: None,
+    },
+) == Ok(TreeParts { network: None, decoder: None });
+example search_trees(
+    [],
+    [],
+    [],
+    Trees { forest: Forest { totals: None }, fields: 1, links: 1 },
+    Search {
+        width: 1,
+        channels: 1,
+        streaming: false,
+        best_error: Loss { max: 255, squared: 18446744073709551615 },
+        seen: [],
+        best: None,
+    },
+) != Ok(
+    TreeParts {
+        network: Some(learn_hidden_fold::MultiNetwork {
+            payload: [],
+            children: [],
+            bias: [],
+            readout: [],
+            output_bias: [],
+        }),
+        decoder: None,
+    },
+);

@@ -1,0 +1,396 @@
+use learn_extrema_points::{bounds, finite, scale};
+use learn_extrema_series::{Goal, Strategy, begin_with, complete, complete_numbers, plan};
+use learn_extrema_types::lost;
+use learn_failure::{made, refuse};
+use ml_real::order_key;
+
+/// The number of strides in the time grid.
+const TIMES: usize = 7;
+
+fn bad(text: &[u8]) -> Failure
+    uses alloc
+{
+    refuse(Error::Domain, &text)
+}
+
+fn share(i: usize) -> usize
+    ensures 1 <= result && result <= 7
+    ensures i == 0 ==> result == 6
+{
+    if i == 0 {
+        return 6;
+    }
+    if i == 1 {
+        return 4;
+    }
+    if i == 2 {
+        return 2;
+    }
+    if i == 3 {
+        return 1;
+    }
+    7
+}
+
+pub fn candidate(direction: Direction, budget: usize, index: usize) -> Model {
+    Model {
+        direction: direction,
+        budget: budget,
+        eighths: share(index % SHARES),
+        level: index / SHARES,
+    }
+}
+
+pub fn row_level(stride: usize) -> Result<usize, Failure> {
+    for level in 0..64usize {
+        if stride == 1usize <<% (level as u32) && stride > 0 {
+            return Ok(level);
+        }
+    }
+    Err(bad("row stride must be a positive power of two"))
+}
+
+/// The first stride in rows. `None` is the row grid.
+fn step(m: Model, hz: Option<u32>) -> usize
+    ensures result >= 1
+    ensures hz == None && m.level == 0 ==> result == 1
+{
+    match hz {
+        Some(rate) => {
+            let n: u64 = ((rate as u64) *% (m.start_ms() as u64) +% 500) / 1000;
+            if n > 1 { n as usize } else { 1 }
+        }
+        None => {
+            if m.level == 0 || m.level >= 64 {
+                return 1;
+            }
+            let n: usize = 1usize <<% (m.level as u32);
+            if n > 1 { n } else { 1 }
+        }
+    }
+}
+
+fn start(m: Model, len: usize, stride: usize, seed: Option<u64>) -> Result<Run, Failure>
+    uses alloc
+{
+    let cap: usize = if len < m.budget { len } else { m.budget };
+    let eighths: u128 = (cap as u128) *% (m.eighths as u128);
+    let pilot: usize = ((eighths +% 7) / 8) as% usize;
+    let mut p = plan(m.direction, cap, Goal::Best);
+    p.seed = seed;
+    p.strategy = Strategy::Refined { uniform_budget: pilot };
+    begin_with(p, len, None, stride)
+}
+
+/// What the groups of a fit share.
+#[derive(Copy)]
+struct Settings {
+    direction: Direction,
+    budget: usize,
+    grid: Grid,
+    count: usize,
+}
+
+fn settings(groups: &[TrainingGroup]) -> Result<Settings, Failure>
+    uses alloc
+{
+    if groups.len() == 0 {
+        return Err(bad("missing training groups"));
+    }
+    let s = Settings {
+        direction: groups[0].direction,
+        budget: groups[0].budget,
+        grid: groups[0].grid,
+        count: groups[0].losses.len(),
+    };
+    for i in 0..groups.len() {
+        if groups[i].grid != s.grid || groups[i].losses.len() != s.count {
+            return Err(bad("training groups need the same stride grid"));
+        }
+    }
+    for i in 0..groups.len() {
+        if groups[i].direction != s.direction || groups[i].budget != s.budget {
+            return Err(bad("training groups need the same direction and budget"));
+        }
+    }
+    Ok(s)
+}
+
+/// The sum of the losses of one candidate.
+fn total(groups: &[TrainingGroup], index: usize) -> f64 {
+    let mut sum: f64 = -0.0;
+    for i in 0..groups.len() {
+        if index < groups[i].losses.len() {
+            sum = sum + groups[i].losses[index];
+        }
+    }
+    sum
+}
+
+fn select(groups: &[TrainingGroup], grid: Grid, levels: Option<usize>) -> Result<Model, Failure>
+    uses alloc
+{
+    let s = settings(&groups)?;
+    if s.grid != grid {
+        return Err(bad("training and search must use the same stride units"));
+    }
+    let count: usize = match levels {
+        Some(n) => n *% SHARES,
+        None => s.count,
+    };
+    if count > s.count {
+        return Err(bad("requested stride exceeds the measured grid"));
+    }
+    let mut best: usize = 0;
+    let mut least: i64 = order_key(total(&groups, 0));
+    for i in 0..count {
+        let key: i64 = order_key(total(&groups, i));
+        if key < least {
+            best = i;
+            least = key;
+        }
+    }
+    Ok(candidate(s.direction, s.budget, best))
+}
+
+fn invalid() -> Failure
+    uses alloc
+{
+    bad("expected a positive sample rate and finite training data")
+}
+
+/// The mean gap of one candidate over the seeds, in fractions of the range.
+fn gap(m: Model, stride: usize, values: &[f64], seeds: &[u64]) -> Result<f64, Failure>
+    uses alloc
+{
+    let b = bounds(&values);
+    let optimum: f64 = match m.direction {
+        Direction::Max => b.high,
+        Direction::Min => b.low,
+    };
+    let k: f64 = scale(b);
+    let span: f64 = k * b.high - k * b.low;
+    let mut sum: f64 = 0.0;
+    for i in 0..seeds.len() {
+        let mut run = start(m, values.len(), stride, Some(seeds[i]))?;
+        let found = complete_numbers(&mut run, &values)?;
+        if found.index >= values.len() {
+            return Err(lost());
+        }
+        sum = sum + f64_abs(k * optimum - k * values[found.index]) / span;
+    }
+    Ok(sum / (seeds.len() as% f64))
+}
+
+fn add(losses: &mut [f64], i: usize, x: f64) {
+    if i < losses.len() {
+        losses[i] = losses[i] + x;
+    }
+}
+
+/// Add the losses of all candidates on one recording.
+fn charge(
+    losses: &mut [f64],
+    direction: Direction,
+    budget: usize,
+    hz: Option<u32>,
+    values: &[f64],
+    seeds: &[u64],
+) -> Result<(), Failure>
+    uses alloc
+{
+    if hz == Some(0) || values.len() == 0 || !finite(&values) {
+        return Err(invalid());
+    }
+    let b = bounds(&values);
+    if b.high == b.low || budget >= values.len() {
+        return Ok(());
+    }
+    for i in 0..losses.len() {
+        let m: Model = candidate(direction, budget, i);
+        let x = gap(m, step(m, hz), &values, &seeds)?;
+        add(&mut losses, i, x);
+    }
+    Ok(())
+}
+
+fn divide(losses: &mut [f64], n: f64) {
+    for i in 0..losses.len() {
+        losses[i] = losses[i] / n;
+    }
+}
+
+fn score_all(
+    direction: Direction,
+    budget: usize,
+    grid: Grid,
+    levels: usize,
+    rates: &[u32],
+    recordings: &[Vec<f64>],
+    seeds: &[u64],
+) -> Result<TrainingGroup, Failure>
+    uses alloc
+{
+    if budget == 0 || recordings.len() == 0 || seeds.len() == 0 {
+        return Err(bad("expected a positive budget, training recordings and seeds"));
+    }
+    let mut losses = made(levels *% SHARES, 0.0f64)?;
+    for i in 0..recordings.len() {
+        let hz: Option<u32> = if i < rates.len() { Some(rates[i]) } else { None };
+        charge(&mut losses, direction, budget, hz, &recordings[i], &seeds)?;
+    }
+    divide(&mut losses, recordings.len() as% f64);
+    Ok(TrainingGroup { direction: direction, budget: budget, grid: grid, losses: losses })
+}
+
+fn fill_means(losses: &mut [f64], groups: &[TrainingGroup]) {
+    for i in 0..losses.len() {
+        losses[i] = total(&groups, i) / (groups.len() as% f64);
+    }
+}
+
+impl TrainingGroup {
+    pub fn mean(groups: &[TrainingGroup]) -> Result<TrainingGroup, Failure> {
+        let s = settings(&groups)?;
+        let mut losses = made(s.count, 0.0f64)?;
+        fill_means(&mut losses, &groups);
+        Ok(TrainingGroup { direction: s.direction, budget: s.budget, grid: s.grid, losses: losses })
+    }
+
+    pub fn measure(
+        direction: Direction,
+        budget: usize,
+        rates: &[u32],
+        recordings: &[Vec<f64>],
+        seeds: &[u64],
+    ) -> Result<TrainingGroup, Failure> {
+        if rates.len() != recordings.len() {
+            return Err(bad("expected a sample rate for each training recording"));
+        }
+        score_all(direction, budget, Grid::Time, TIMES, &rates, &recordings, &seeds)
+    }
+
+    pub fn measure_rows(
+        direction: Direction,
+        budget: usize,
+        recordings: &[Vec<f64>],
+        seeds: &[u64],
+    ) -> Result<TrainingGroup, Failure> {
+        TrainingGroup::measure_rows_up_to(direction, budget, &recordings, &seeds, 64)
+    }
+
+    pub fn measure_rows_up_to(
+        direction: Direction,
+        budget: usize,
+        recordings: &[Vec<f64>],
+        seeds: &[u64],
+        max_stride: usize,
+    ) -> Result<TrainingGroup, Failure> {
+        let level = row_level(max_stride)?;
+        let rates: Vec<u32> = vec_new();
+        score_all(direction, budget, Grid::Rows, level + 1, &rates, &recordings, &seeds)
+    }
+}
+
+impl Model {
+    pub fn fit(groups: &[TrainingGroup]) -> Result<Model, Failure> {
+        select(&groups, Grid::Time, None)
+    }
+
+    pub fn fit_refined(groups: &[TrainingGroup]) -> Result<Model, Failure> {
+        select(&groups, Grid::Time, Some(1))
+    }
+
+    pub fn fixed(direction: Direction, budget: usize) -> Result<Model, Failure> {
+        if budget == 0 {
+            return Err(bad("expected a positive search budget"));
+        }
+        Ok(Model { direction: direction, budget: budget, eighths: 2, level: 4 })
+    }
+
+    pub fn pilot_eighths(&self) -> usize {
+        self.eighths
+    }
+
+    pub fn start_ms(&self) -> u32 {
+        if self.level == 0 || self.level > 6 {
+            return 0;
+        }
+        5u32 <<% (self.level as u32)
+    }
+
+    pub fn begin(&self, len: usize, hz: u32, seed: Option<u64>) -> Result<Run, Failure> {
+        if hz == 0 {
+            return Err(bad("sample rate must be positive"));
+        }
+        let m: Model = Model {
+            direction: self.direction,
+            budget: self.budget,
+            eighths: self.eighths,
+            level: self.level,
+        };
+        start(m, len, step(m, Some(hz)), seed)
+    }
+}
+
+pub fn search<T: Rows>(
+    model: Model,
+    len: usize,
+    hz: u32,
+    seed: Option<u64>,
+    rows: &mut T,
+) -> Result<Found, Failure> {
+    let mut run = model.begin(len, hz, seed)?;
+    complete(&mut run, &mut rows)
+}
+
+impl RowModel {
+    pub fn fit(groups: &[TrainingGroup]) -> Result<RowModel, Failure> {
+        let m = select(&groups, Grid::Rows, None)?;
+        Ok(RowModel { model: m })
+    }
+
+    pub fn fit_up_to(groups: &[TrainingGroup], max_stride: usize) -> Result<RowModel, Failure> {
+        let level = row_level(max_stride)?;
+        let m = select(&groups, Grid::Rows, Some(level + 1))?;
+        Ok(RowModel { model: m })
+    }
+
+    pub fn fit_refined(groups: &[TrainingGroup]) -> Result<RowModel, Failure> {
+        RowModel::fit_up_to(&groups, 1)
+    }
+
+    pub fn fixed(direction: Direction, budget: usize) -> Result<RowModel, Failure> {
+        RowModel::fixed_stride(direction, budget, 16)
+    }
+
+    pub fn fixed_stride(direction: Direction, budget: usize, stride: usize) -> Result<
+        RowModel,
+        Failure,
+    > {
+        let mut m = Model::fixed(direction, budget)?;
+        let level = row_level(stride)?;
+        m.level = level;
+        Ok(RowModel { model: m })
+    }
+
+    pub fn pilot_eighths(&self) -> usize {
+        self.model.eighths
+    }
+
+    pub fn start_rows(&self) -> usize {
+        step(self.model, None)
+    }
+
+    pub fn begin(&self, len: usize, seed: Option<u64>) -> Result<Run, Failure> {
+        start(self.model, len, self.start_rows(), seed)
+    }
+}
+
+pub fn search_rows<T: Rows>(model: RowModel, len: usize, seed: Option<u64>, rows: &mut T) -> Result<
+    Found,
+    Failure,
+> {
+    let mut run = model.begin(len, seed)?;
+    complete(&mut run, &mut rows)
+}

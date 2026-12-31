@@ -1,0 +1,79 @@
+use ml_error::Error;
+use ml_geometry::Point;
+use ml_paint::Stroke;
+use ml_path::Verb;
+use ml_raster_band::{Band, Block, Stretch, Window};
+use ml_raster_blend::{Ink, Layer};
+use ml_raster_fill::Place;
+
+/// What of a path is drawn: its inside, by the rule of odd winding numbers with `true`, or a line
+/// along it.
+#[derive(Copy)]
+pub enum Job {
+    Inside(bool),
+    Line(Stroke),
+}
+
+/// Takes the coverage of the pixels of a block, from its upper row to its lower one. Rows without
+/// coverage may be left out. Only the first `many` of `stretches` count.
+pub trait Sheet {
+    fn row(&mut self, row: usize, stretches: &[Stretch], many: usize);
+}
+
+/// Where to draw.
+#[derive(Copy)]
+pub struct Frame {
+    /// The whole picture.
+    pub sheet: Window,
+    /// The pixels that are wanted, and the rectangle outside which nothing is drawn.
+    pub block: Block,
+    pub window: Window,
+}
+
+/// Give the coverage of a path to `out`. It is exact but for rounding and for the straight lines
+/// that stand for curves, see `ml_raster_fill::NEAR`, and in pixels that very many edges cross, see
+/// `ml_raster_cell::EXACT`.
+///
+/// Each pixel is worked out from the edges in its row alone, so a picture drawn a few rows at a time
+/// is the same as one drawn at once, but for the rounding of `f64`. In the first column of a
+/// block that begins farther to the right, everything to its left counts as edges of that column.
+pub fn trace<S: Sheet>(
+    verbs: &[Verb],
+    points: &[Point],
+    place: &Place,
+    job: &Job,
+    frame: &Frame,
+    band: &mut Band,
+    out: &mut S,
+)
+    uses alloc;
+
+/// Paints what it is given on a layer in one colour.
+pub struct Brush {
+    pub layer: Layer,
+    pub ink: Ink,
+    /// Room for the masks of marks, for their insides and for their lines, which is used again.
+    pub inner: Vec<u16>,
+    pub outer: Vec<u16>,
+}
+
+/// The coverage of the pixels of a block in units of 1/65535, row by row.
+pub struct Cover {
+    pub cols: usize,
+    pub cells: Vec<u16>,
+    /// Where the first row begins.
+    pub at: usize,
+}
+
+/// The coverage of the pixels of a block, unrounded.
+pub struct Table {
+    pub cols: usize,
+    pub cells: Vec<f64>,
+}
+
+pub fn table(cols: usize, rows: usize) -> Result<Table, Error>
+    uses alloc
+    ensures match result {
+        Ok(t) => t.cells.len() == cols * rows,
+        Err(_) => true,
+    };

@@ -1,0 +1,121 @@
+use ml_colormap::Map;
+use ml_diagram_ink::Shades;
+use ml_error::Error;
+use ml_graph::Graph;
+use ml_paint::Rgba;
+use ml_plot_theme::Theme;
+
+/// Networks: things, links between pairs of them, and what a figure shows of both.
+
+/// Lists that belong to things or links are empty, or have a number for each of them.
+pub struct Network {
+    /// The names of the things, in plain text or in markup as the options say. A thing without a name has an empty one.
+    pub names: Vec<Vec<u8>>,
+    pub from: Vec<usize>,
+    pub to: Vec<usize>,
+    /// The weight of each link, 0 or more. It sets the width of the line, and layouts bring things nearer that have a heavy link.
+    pub weights: Vec<f64>,
+    /// Numbers for the colours of the links, such as correlations. A NaN is a missing one.
+    pub tones: Vec<f64>,
+    /// The size of each thing, 0 or more, that the area of its dot shows.
+    pub sizes: Vec<f64>,
+    /// Numbers for the colours of the things. A NaN is a missing one.
+    pub values: Vec<f64>,
+    /// The number of a group for each thing, which gives it a colour if there are no values.
+    pub groups: Vec<usize>,
+    /// The names of the groups for a legend, or nothing for none.
+    pub kinds: Vec<Vec<u8>>,
+    /// The names of the colour bars of tones and of values, and a note below the figure, in markup.
+    pub tone_name: Vec<u8>,
+    pub value_name: Vec<u8>,
+    pub note: Vec<u8>,
+}
+
+impl Network {
+    pub fn new() -> Network
+        ensures result.names.len() == 0 && result.from.len() == 0;
+
+    /// Add a thing and return its number.
+    pub fn node(&mut self, name: &[u8]) -> Result<usize, Error>
+        uses alloc;
+
+    /// Add a link. `Error::Shape` for an unknown thing.
+    pub fn link(&mut self, from: usize, to: usize, weight: f64) -> Result<(), Error>
+        uses alloc;
+}
+
+#[derive(Copy)]
+pub enum Layout {
+    /// Links pull and things push each other away: `ml_graph_forces`. For up to some ten thousand things.
+    Forces,
+    /// Distances on the page are as near as possible to the numbers of links between the things: `ml_graph_stress`. At most
+    /// `ml_graph_stress::MOST` things in one part.
+    Stress,
+    /// All things on a circle, in an order with few crossings: `ml_order_circle`.
+    Circle,
+    /// Things in rows, so that every link leads downward: `ml_order_layers` and `ml_order_sweeps`. `Error::Domain` for a cycle.
+    Layers,
+}
+
+/// Take `network_options()` and change fields.
+#[derive(Copy)]
+pub struct NetworkOptions {
+    /// The size of the page, its type and its colours.
+    pub theme: Theme,
+    /// Whether names are in the markup of `ml_markup`. Otherwise they are plain text.
+    pub markup: bool,
+    /// How small a name may be set before it is left out, as a share of the small type of the theme.
+    pub least: f64,
+    pub layout: Layout,
+    /// Where the forces begin depends on this number. The same one gives the same picture.
+    pub seed: u64,
+    /// Whether links have arrowheads at the things they lead to.
+    pub directed: bool,
+    /// Whether links are curved. Each then bends to the left of its direction, so links in both directions between two things are apart.
+    pub curved: bool,
+    /// The radius of the largest dot and the width of the heaviest link in points. 0 leaves them to the diagram.
+    pub largest: f64,
+    pub thick: f64,
+    /// The colours of values, and those of tones. The colours of tones have their middle at 0, and go to `span` at both ends if it is above 0.
+    pub map: Map,
+    pub tone_map: Map,
+    pub span: f64,
+}
+
+/// A page of one column with forces, straight links, and nothing for the sizes.
+pub fn network_options() -> NetworkOptions;
+
+/// `Error::Shape` for lists of the wrong length and for links to unknown things, and `Error::Domain` for a weight or a size that is negative or not
+/// finite.
+pub fn checked(w: &Network) -> Result<(), Error>;
+
+/// The network as a graph for `ml_graph_communities` and the layouts.
+pub fn as_graph(w: &Network) -> Result<Graph, Error>
+    uses alloc;
+
+/// The largest of some numbers, and 0 without any above 0.
+pub fn most_of(xs: &[f64]) -> f64;
+
+/// The colours of the things, and what a colour bar needs if they come from values.
+pub struct Paint {
+    pub colors: Vec<Rgba>,
+    pub shades: Option<Shades>,
+}
+
+pub fn thing_colors(w: &Network, o: &NetworkOptions) -> Result<Paint, Error>
+    uses alloc;
+
+/// The same for links: by their tones, or else in the tint of the group of both ends, or in grey.
+pub fn link_colors(w: &Network, o: &NetworkOptions) -> Result<Paint, Error>
+    uses alloc;
+
+/// Divide the things into groups by `ml_graph_communities::communities` with ten tries, set `groups` and name them for the legend by the number of their things. The
+/// result is the modularity.
+pub fn group(w: &mut Network, resolution: f64, seed: u64) -> Result<f64, Error>
+    uses alloc;
+
+/// The network of a square table of correlations, row by row: a link between two things for each correlation of at least `least` in
+/// magnitude. The weight is the magnitude, and the tone the correlation. A NaN is a missing one and makes no link. `Error::Shape` unless
+/// the table has a row and a column for each name, and `Error::Domain` for a number beyond -1 and 1 by more than a billionth and for a pair whose two numbers differ by more than that.
+pub fn correlated(names: &[Vec<u8>], table: &[f64], least: f64) -> Result<Network, Error>
+    uses alloc;

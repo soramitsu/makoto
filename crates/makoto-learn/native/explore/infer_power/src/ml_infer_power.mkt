@@ -1,0 +1,679 @@
+use ml_exp::exp;
+use ml_extended::{Tail, exactly, exp_extended, expm1_extended, negated, rounded, times, value};
+use ml_real::{INFINITY, NAN, power_of_two};
+use ml_sum::{Pair, pair_add, pair_div, pair_mul, pair_sqrt, total, two_product, two_sum};
+use ml_infer::options;
+use ml_infer_binomial::binomial;
+
+const LIMIT: f64 = 4294967296.0;
+
+/// The largest sizes that are tried.
+const LARGEST: usize = 10000000;
+const LARGEST_COUNT: usize = 10000;
+
+/// The number as a float. The callers limit it to 2^32.
+fn real(n: usize) -> f64 {
+    n as% f64
+}
+
+fn between(x: f64, low: f64, high: f64) -> bool {
+    x > low && x < high
+}
+
+/// A probability, or the error for a noncentrality out of range.
+fn known(p: f64) -> Result<f64, Error> {
+    if p != p {
+        return Err(Error::Limit);
+    }
+    Ok(if p > 1.0 { 1.0 } else { p })
+}
+
+/// The level of one tail.
+fn one_tail(level: f64, side: Alternative) -> f64 {
+    match side {
+        Alternative::TwoSided => 0.5 * level,
+        _ => level,
+    }
+}
+
+/// The probability that a noncentral t number is beyond the critical value.
+fn student(df: f64, delta: f64, level: f64, side: Alternative) -> f64 {
+    let c = ml_student::sf_quantile(one_tail(level, side), df);
+    match side {
+        Alternative::Greater => ml_noncentral_student::sf(c, df, delta),
+        Alternative::Less => ml_noncentral_student::cdf(-c, df, delta),
+        Alternative::TwoSided => ml_noncentral_student::sf(c, df, delta)
+            + ml_noncentral_student::cdf(-c, df, delta),
+    }
+}
+
+/// Return the extended tail except when only a subnormal number can be stored.
+fn probability(t: Tail) -> Pair {
+    let v = value(t);
+    if v.hi == 0.0 { exactly(rounded(t)) } else { v }
+}
+
+/// Keep the low word of the critical value for the correlation integral.
+/// The beta quantile gives the odds df / c^2, as in the Student distribution.
+/// Compute it once for all nodes of the integral.
+fn cutoff(df: f64, q: f64) -> Pair {
+    if q == 0.5 {
+        return exactly(0.0);
+    }
+    if q == 0.0 {
+        return exactly(INFINITY);
+    }
+    let tail = if q < 0.5 { q } else { 1.0 - q };
+    let odds = ml_ibeta::beta_quantile(
+        0.5 * df,
+        0.5,
+        exactly(2.0 * tail),
+        two_sum(1.0, -2.0 * tail),
+        false,
+    );
+    if odds.factor.hi == INFINITY {
+        return exactly(0.0);
+    }
+    if odds.factor.hi == 0.0 {
+        return exactly(if q < 0.5 { INFINITY } else { -INFINITY });
+    }
+    let root = pair_div(pair_sqrt(exactly(df)), pair_sqrt(odds.factor));
+    let t = Tail { log: times(odds.log, -0.5), factor: root };
+    if !(t.log.hi >= -600.0 && t.log.hi <= 600.0) {
+        let high = rounded(t);
+        return exactly(if q < 0.5 { high } else { -high });
+    }
+    let scale = exp_extended(t.log);
+    let c = times(pair_mul(root, scale.value), power_of_two(scale.exponent));
+    if q < 0.5 { c } else { negated(c) }
+}
+
+/// The noncentral Student power before rounding. Its input limits agree
+/// with ml_noncentral_student::cdf and ml_noncentral_student::sf.
+fn conditional(c: Pair, df: f64, d: Pair, side: Alternative) -> Pair {
+    if !(f64_abs(d.hi) <= 10000.0) {
+        return exactly(NAN);
+    }
+    if f64_abs(c.hi) == INFINITY {
+        return exactly(if c.hi > 0.0 { 0.0 } else { 1.0 });
+    }
+    match side {
+        Alternative::Greater => probability(ml_noncentral_student::reading(c, df, d, true).tail),
+        Alternative::Less => probability(
+            ml_noncentral_student::reading(negated(c), df, d, false).tail,
+        ),
+        Alternative::TwoSided => pair_add(
+            probability(ml_noncentral_student::reading(c, df, d, true).tail),
+            probability(ml_noncentral_student::reading(negated(c), df, d, false).tail),
+        ),
+    }
+}
+
+/// Relative mass and noncentrality for a node. The subtraction in
+/// exp(y)-1-y is ill-conditioned for the short steps of large samples.
+fn mass(y: Pair, half: f64) -> Pair {
+    let loss = pair_add(expm1_extended(y), negated(y));
+    value(Tail { log: pair_mul(loss, exactly(-half)), factor: exactly(1.0) })
+}
+
+fn shifted(slope: Pair, y: Pair) -> Pair {
+    let p = exp_extended(times(y, 0.5));
+    times(pair_mul(slope, p.value), power_of_two(p.exponent))
+}
+
+/// The mean of `student` over the sum of squares `u` of the first variable, a chi-squared number
+/// with `n - 1` degrees of freedom. Given this variable, the t statistic of a correlation `r` is
+/// noncentral with `r / sqrt(1 - r^2) sqrt(u)`.
+///
+/// The integral is over `y = ln(u / (n - 1))` by the trapezoidal rule. Its error falls as
+/// `e^(-2 pi^2 / (s h^2))` for the step `h`, where `s` is the sum of the curvatures of the two factors,
+/// and is below 2^-56 here.
+///
+/// The power at a node grows with `y`. Where it is 1 it is not computed again, since the steps are
+/// short and the noncentrality is large for `r` near 1.
+fn correlated(n: f64, r: f64, level: f64, side: Alternative) -> Pair {
+    let df = n - 2.0;
+    let half = 0.5 * (n - 1.0);
+    let root = pair_sqrt(pair_mul(two_sum(1.0, -r), two_sum(1.0, r)));
+    let slope = pair_div(pair_mul(pair_sqrt(exactly(n - 1.0)), exactly(r)), root);
+    let curvature = half + 0.25 * slope.hi * slope.hi;
+    let wide = 0.5 / f64_sqrt(curvature);
+    let h = if wide < 0.15 { wide } else { 0.15 };
+    let c = cutoff(df, one_tail(level, side));
+    let middle = conditional(c, df, slope, side);
+    let mut weights = exactly(1.0);
+    let mut sum = middle;
+    // Upward, until the power is 1.
+    let mut sure = is_sure(middle);
+    for i in 0..NODES {
+        let y = two_product(h, (i as f64) + 1.0);
+        let w = mass(y, half);
+        if !(w.hi > 1e-23) {
+            break;
+        }
+        let p = if sure { exactly(1.0) } else { conditional(c, df, shifted(slope, y), side) };
+        sure = sure || is_sure(p);
+        weights = pair_add(weights, w);
+        sum = pair_add(sum, pair_mul(p, w));
+    }
+    // Downward it is 1 for the first `ones` nodes.
+    let mut ones: u32 = 0;
+    if is_sure(middle) {
+        let mut beyond = NODES;
+        for _step in 0..32u32 {
+            if beyond -% ones <= 1 {
+                break;
+            }
+            let i = ones +% (beyond -% ones) / 2;
+            let y = two_product(-h, i as f64);
+            let w = mass(y, half);
+            if w.hi > 1e-23 && is_sure(conditional(c, df, shifted(slope, y), side)) {
+                ones = i;
+            } else {
+                beyond = i;
+            }
+        }
+    }
+    for i in 0..NODES {
+        let y = two_product(-h, (i as f64) + 1.0);
+        let w = mass(y, half);
+        if !(w.hi > 1e-23) {
+            break;
+        }
+        let p = if i < ones { exactly(1.0) } else { conditional(c, df, shifted(slope, y), side) };
+        weights = pair_add(weights, w);
+        sum = pair_add(sum, pair_mul(p, w));
+    }
+    pair_div(sum, weights)
+}
+
+/// More nodes than any integral needs.
+const NODES: u32 = 100000;
+
+/// Only discard a deficit negligible even at the largest requested power.
+fn is_sure(p: Pair) -> bool {
+    p.hi >= 1.0 && p.lo >= -1e-28
+}
+
+/// The probability of the exact binomial test for `k` successes.
+fn exact(k: usize, n: usize, p0: f64, side: Alternative) -> Result<f64, Error> {
+    let mut o = options();
+    o.alternative = side;
+    let t = binomial(k, n, p0, o)?;
+    Ok(t.p_value)
+}
+
+/// How many counts are rejected from one end on. The probability of a test with one side falls all the
+/// way to its end, where the other end has the probability 1. With two sides it falls from the middle to
+/// either end.
+fn rejected(n: usize, p0: f64, level: f64, side: Alternative, high: bool) -> Result<usize, Error> {
+    // `good` counts are rejected, and `bad` are not.
+    let centre = (real(n) * p0) as% usize;
+    let mut good: usize = 0;
+    let mut bad = match side {
+        Alternative::TwoSided => if high { n -% centre +% 1 } else { centre +% 2 },
+        _ => n +% 1,
+    };
+    for _step in 0..64u32 {
+        if bad -% good <= 1 {
+            break;
+        }
+        let mid = good +% (bad -% good) / 2;
+        let k = if high { n -% mid +% 1 } else { mid -% 1 };
+        let p = if k > n { 1.0 } else { exact(k, n, p0, side)? };
+        if p <= level {
+            good = mid;
+        } else {
+            bad = mid;
+        }
+    }
+    Ok(good)
+}
+
+fn counted(n: usize, p0: f64, p1: f64, level: f64, side: Alternative) -> Result<f64, Error> {
+    let mut sum = 0.0;
+    let up = match side {
+        Alternative::Less => false,
+        _ => true,
+    };
+    let down = match side {
+        Alternative::Greater => false,
+        _ => true,
+    };
+    if up {
+        let c = rejected(n, p0, level, side, true)?;
+        if c > n {
+            return Ok(1.0);
+        }
+        if c > 0 {
+            sum = sum + ml_binomial::sf((n -% c) as% u64, n as% u64, p1);
+        }
+    }
+    if down {
+        let c = rejected(n, p0, level, side, false)?;
+        if c > 0 {
+            sum = sum + ml_binomial::cdf((c -% 1) as% u64, n as% u64, p1);
+        }
+    }
+    known(sum)
+}
+
+/// Small effects can change the last word of the power without changing
+/// any bit of its leading word. In the centre, integrate the series for
+/// exp(-x^2/2) term by term. At |x| <= 3.5, the largest summand is below
+/// 60 and the remaining terms alternate with decreasing magnitudes after
+/// index 6. Outside this range, use the scaled complementary error function.
+fn normal_above(x: Pair) -> Pair {
+    if !(f64_abs(x.hi) <= 3.5) {
+        return probability(ml_erf::normal_tail(x, true));
+    }
+    let z = times(pair_mul(x, x), -0.5);
+    let mut term = x;
+    let mut integral = x;
+    for k in 1..80u32 {
+        let j = k as f64;
+        term = pair_div(pair_mul(term, z), exactly(j));
+        let delta = pair_div(term, exactly(2.0 * j + 1.0));
+        integral = pair_add(integral, delta);
+        if f64_abs(delta.hi) < 1e-33 {
+            break;
+        }
+    }
+    let density = probability(ml_normal::density(exactly(0.0)));
+    pair_add(exactly(0.5), negated(pair_mul(integral, density)))
+}
+
+/// The critical value enters both tails with the same sign, so any
+/// rounding error is reinforced. Take a Newton step on the central tail.
+fn normal_limit(tail: f64) -> Pair {
+    let x = ml_normal::extended_sf_quantile(tail);
+    if !(f64_abs(x.hi) <= 3.5) {
+        return x;
+    }
+    let miss = pair_add(normal_above(x), exactly(-tail));
+    pair_add(x, pair_div(miss, probability(ml_normal::density(x))))
+}
+
+/// Both tails are evaluated at the unrounded standardized limits. The
+/// proportions can differ by little and the pooled mean can be near one.
+fn proportions(m: f64, n: f64, p: f64, q: f64, level: f64, side: Alternative) -> Pair {
+    let tail = one_tail(level, side);
+    if tail == 0.0 {
+        return exactly(0.0);
+    }
+    let count = exactly(m + n);
+    let mean = pair_div(pair_add(two_product(m, p), two_product(n, q)), count);
+    let rest = pair_add(exactly(1.0), negated(mean));
+    let share = pair_div(count, two_product(m, n));
+    let usual = pair_sqrt(pair_mul(pair_mul(mean, rest), share));
+    let first = pair_div(pair_mul(two_sum(1.0, -p), exactly(p)), exactly(m));
+    let second = pair_div(pair_mul(two_sum(1.0, -q), exactly(q)), exactly(n));
+    let own = pair_sqrt(pair_add(first, second));
+    let c = pair_mul(normal_limit(tail), usual);
+    let d = two_sum(p, -q);
+    let above = normal_above(pair_div(pair_add(c, negated(d)), own));
+    let below = normal_above(pair_div(pair_add(c, d), own));
+    match side {
+        Alternative::Greater => above,
+        Alternative::Less => below,
+        Alternative::TwoSided => pair_add(above, below),
+    }
+}
+
+/// The second size for a ratio.
+fn second(size: f64, ratio: f64) -> f64 {
+    f64_ceil(size * ratio - 1e-9)
+}
+
+// The power at the null equals the level for the continuous models. Return this
+// exactly after checking the domain, so a tie in needed_effect gives the null.
+// An exact binomial test still needs its actual rejection probability.
+pub fn power(plan: Plan, effect: f64, size: usize, level: f64, side: Alternative) -> Result<
+    f64,
+    Error,
+> {
+    if !between(level, 0.0, 1.0) || effect - effect != 0.0 {
+        return Err(Error::Domain);
+    }
+    let n = real(size);
+    if n >= LIMIT {
+        return Err(Error::Limit);
+    }
+    match plan {
+        Plan::OneSampleT => {
+            if size < 2 {
+                return Err(Error::Domain);
+            }
+            if effect == 0.0 {
+                return Ok(level);
+            }
+            known(student(n - 1.0, effect * f64_sqrt(n), level, side))
+        }
+        Plan::TwoSampleT(ratio) => {
+            let m = second(n, ratio);
+            if !(ratio > 0.0) || size < 1 || !(m >= 1.0) || n + m < 3.0 {
+                return Err(Error::Domain);
+            }
+            if m >= LIMIT {
+                return Err(Error::Limit);
+            }
+            if effect == 0.0 {
+                return Ok(level);
+            }
+            let delta = effect * f64_sqrt(n * m / (n + m));
+            known(student(n + m - 2.0, delta, level, side))
+        }
+        Plan::OneWay(groups) => {
+            if groups < 2 || size < 2 || effect < 0.0 {
+                return Err(Error::Domain);
+            }
+            let k = real(groups);
+            if k >= LIMIT || n * k >= LIMIT {
+                return Err(Error::Limit);
+            }
+            if effect == 0.0 {
+                return Ok(level);
+            }
+            let d2 = k * (n - 1.0);
+            let c = ml_fisher::sf_quantile(level, k - 1.0, d2);
+            known(ml_noncentral_fisher::sf(c, k - 1.0, d2, n * k * effect * effect))
+        }
+        Plan::Correlation => {
+            if size < 3 || !between(effect, -1.0, 1.0) {
+                return Err(Error::Domain);
+            }
+            if effect == 0.0 {
+                return Ok(level);
+            }
+            known(total(correlated(n, effect, level, side)))
+        }
+        Plan::OneProportion(p0) => {
+            if size < 1 || !between(p0, 0.0, 1.0) || !(effect >= 0.0 && effect <= 1.0) {
+                return Err(Error::Domain);
+            }
+            counted(size, p0, effect, level, side)
+        }
+        Plan::TwoProportions(p, ratio) => {
+            let m = second(n, ratio);
+            if size < 1
+                || !(ratio > 0.0)
+                || !(m >= 1.0)
+                || !between(p, 0.0, 1.0)
+                || !between(effect, 0.0, 1.0) {
+                return Err(Error::Domain);
+            }
+            if m >= LIMIT {
+                return Err(Error::Limit);
+            }
+            if effect == p {
+                return Ok(level);
+            }
+            known(total(proportions(n, m, p, effect, level, side)))
+        }
+        Plan::ChiSquared(df) => {
+            if size < 1 || !(df >= 1.0 && df <= 1e15) || effect < 0.0 {
+                return Err(Error::Domain);
+            }
+            if effect == 0.0 {
+                return Ok(level);
+            }
+            known(
+                ml_noncentral_chi_squared::sf(
+                    ml_chi_squared::sf_quantile(level, df),
+                    df,
+                    n * effect * effect,
+                ),
+            )
+        }
+    }
+}
+
+/// The least size that the test takes.
+fn least(plan: Plan) -> usize {
+    match plan {
+        Plan::OneSampleT => 2,
+        // One value will do beside two or more.
+        Plan::TwoSampleT(ratio) => if second(1.0, ratio) >= 2.0 { 1 } else { 2 },
+        Plan::OneWay(_) => 2,
+        Plan::Correlation => 3,
+        _ => 1,
+    }
+}
+
+fn check(wanted: f64) -> Result<(), Error> {
+    if between(wanted, 0.0, 1.0) { Ok(()) } else { Err(Error::Domain) }
+}
+
+pub fn needed_size(plan: Plan, effect: f64, level: f64, wanted: f64, side: Alternative) -> Result<
+    usize,
+    Error,
+> {
+    check(wanted)?;
+    let first = least(plan);
+    let one_by_one = match plan {
+        Plan::OneProportion(_) => true,
+        _ => false,
+    };
+    if one_by_one {
+        for n in 1..LARGEST_COUNT +% 1 {
+            if power(plan, effect, n, level, side)? >= wanted {
+                return Ok(n);
+            }
+        }
+        return Err(Error::Limit);
+    }
+    if power(plan, effect, first, level, side)? >= wanted {
+        return Ok(first);
+    }
+    // The power for `bad` is too small, and the one for `good` is not.
+    let mut bad = first;
+    let mut good = first;
+    for _step in 0..40u32 {
+        good = 2 *% bad;
+        if good > LARGEST {
+            good = LARGEST;
+        }
+        if power(plan, effect, good, level, side)? >= wanted {
+            break;
+        }
+        if good >= LARGEST {
+            return Err(Error::Limit);
+        }
+        bad = good;
+    }
+    for _step in 0..40u32 {
+        if good -% bad <= 1 {
+            break;
+        }
+        let mid = bad +% (good -% bad) / 2;
+        if power(plan, effect, mid, level, side)? >= wanted {
+            good = mid;
+        } else {
+            bad = mid;
+        }
+    }
+    Ok(good)
+}
+
+/// Where the effects of a plan start, without an effect, and where they end.
+struct Range {
+    none: f64,
+    end: f64,
+}
+
+fn range(plan: Plan, size: usize, side: Alternative) -> Range {
+    let n = real(size);
+    let less = match side {
+        Alternative::Less => true,
+        _ => false,
+    };
+    match plan {
+        Plan::OneSampleT => Range {
+            none: 0.0,
+            end: (if less { -9999.0 } else { 9999.0 }) / f64_sqrt(n),
+        },
+        Plan::TwoSampleT(ratio) => {
+            let m = second(n, ratio);
+            let one = f64_sqrt(n * m / (n + m));
+            Range { none: 0.0, end: (if less { -9999.0 } else { 9999.0 }) / one }
+        }
+        Plan::OneWay(groups) => Range { none: 0.0, end: f64_sqrt(9.9e7 / (n * real(groups))) },
+        Plan::Correlation => Range { none: 0.0, end: if less { -0.999999 } else { 0.999999 } },
+        Plan::OneProportion(p) => Range { none: p, end: if less { 0.0 } else { 1.0 } },
+        Plan::TwoProportions(p, _) => Range {
+            none: p,
+            end: if less { 1.0 - 1e-12 } else { 1e-12 },
+        },
+        Plan::ChiSquared(_) => Range { none: 0.0, end: f64_sqrt(9.9e7 / n) },
+    }
+}
+
+/// The caller has already validated the plan at its null effect. Keep
+/// both words until the comparison. Rounding a power just below the
+/// target up to it can displace the inverse by many representable effects.
+fn reaches(
+    plan: Plan,
+    size: usize,
+    effect: f64,
+    level: f64,
+    wanted: f64,
+    side: Alternative,
+) -> Result<bool, Error> {
+    let n = real(size);
+    let p = match plan {
+        Plan::Correlation => correlated(n, effect, level, side),
+        Plan::TwoProportions(first, ratio) => proportions(
+            n,
+            second(n, ratio),
+            first,
+            effect,
+            level,
+            side,
+        ),
+        _ => {
+            return Ok(power(plan, effect, size, level, side)? >= wanted);
+        }
+    };
+    if !(p.hi == p.hi && p.lo == p.lo) {
+        return Err(Error::Limit);
+    }
+    Ok(p.hi > wanted || p.hi == wanted && p.lo >= 0.0)
+}
+
+/// Finish in the units of the effect itself, since the second proportion
+/// can be much smaller than its distance from the first.
+fn within_range(
+    plan: Plan,
+    size: usize,
+    level: f64,
+    wanted: f64,
+    side: Alternative,
+    miss: f64,
+    hit: f64,
+) -> Result<f64, Error> {
+    let mut a = miss;
+    let mut b = hit;
+    for _step in 0..1100u32 {
+        let mid = 0.5 * (a + b);
+        if mid == a || mid == b {
+            break;
+        }
+        if reaches(plan, size, mid, level, wanted, side)? {
+            b = mid;
+        } else {
+            a = mid;
+        }
+    }
+    Ok(b)
+}
+
+pub fn needed_effect(plan: Plan, size: usize, level: f64, wanted: f64, side: Alternative) -> Result<
+    f64,
+    Error,
+> {
+    check(wanted)?;
+    let r = range(plan, size, side);
+    let nothing = power(plan, r.none, size, level, side)?;
+    if nothing >= wanted {
+        return Ok(r.none);
+    }
+    // The effect is `none + t (end - none)`. The power grows with it, and takes long to compute near the
+    // end of the wide ranges, so the search comes from below.
+    let mut low = 0.0;
+    let mut high = 0.0001;
+    for _step in 0..32u32 {
+        if reaches(plan, size, r.none + high * (r.end - r.none), level, wanted, side)? {
+            break;
+        }
+        if high >= 1.0 {
+            return Err(Error::Limit);
+        }
+        low = high;
+        // Toward the end by half of what is left.
+        high = if high > 0.999 {
+            1.0
+        } else if high > 0.25 {
+            0.5 * (1.0 + high)
+        } else {
+            4.0 * high
+        };
+    }
+    let precise = match plan {
+        Plan::Correlation => true,
+        Plan::TwoProportions(_, _) => true,
+        _ => false,
+    };
+    if precise {
+        return within_range(
+            plan,
+            size,
+            level,
+            wanted,
+            side,
+            r.none + low * (r.end - r.none),
+            r.none + high * (r.end - r.none),
+        );
+    }
+    // For the wide ranges the steps are in `ln t`.
+    for _step in 0..200u32 {
+        let mid = if low > 0.0 && high > 4.0 * low {
+            f64_sqrt(low * high)
+        } else {
+            if low == 0.0 && high > 1e-12 { high / 16.0 } else { 0.5 * (low + high) }
+        };
+        if !(mid > low && mid < high) {
+            break;
+        }
+        if power(plan, r.none + mid * (r.end - r.none), size, level, side)? >= wanted {
+            high = mid;
+        } else {
+            low = mid;
+        }
+    }
+    Ok(r.none + high * (r.end - r.none))
+}
+
+pub fn needed_level(plan: Plan, effect: f64, size: usize, wanted: f64, side: Alternative) -> Result<
+    f64,
+    Error,
+> {
+    check(wanted)?;
+    // By the logarithm of the level.
+    let mut low = -690.0;
+    let mut high = -1e-16;
+    if power(plan, effect, size, exp(low), side)? >= wanted {
+        return Ok(exp(low));
+    }
+    for _step in 0..80u32 {
+        let mid = 0.5 * (low + high);
+        if !(mid > low && mid < high) {
+            break;
+        }
+        if power(plan, effect, size, exp(mid), side)? >= wanted {
+            high = mid;
+        } else {
+            low = mid;
+        }
+    }
+    Ok(exp(high))
+}

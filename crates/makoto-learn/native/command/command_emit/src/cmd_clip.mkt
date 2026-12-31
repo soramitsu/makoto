@@ -1,0 +1,175 @@
+use cmd_form::{fill, number, set, twin};
+use learn_failure::{cloned, closed};
+
+pub fn terms() -> Terms {
+    Terms { text: Buffer::new(), count: 0, signed: false, single: vec_new() }
+}
+
+pub fn add(t: &mut Terms, weight: i32, value: &[u8]) {
+    if weight == 0 {
+        return;
+    }
+    if t.count > 0 {
+        t.text.text(" + ");
+    }
+    t.text.byte(40);
+    t.text.text(&value);
+    t.text.text(" as i32)");
+    if weight != 1 {
+        t.text.text(" * (");
+        t.text.sint(weight as i64);
+        t.text.text("i32)");
+    } else if t.single.len() == 0 {
+        let own = cloned::<u8>(&value);
+        match own {
+            Ok(s) => {
+                t.single = s;
+            }
+            Err(_) => {
+                t.text.full = true;
+            }
+        }
+    }
+    t.signed = t.signed || weight < 0;
+    t.count = t.count +% 1;
+}
+
+pub fn add_all(t: &mut Terms, weights: &[i32], values: &[Vec<u8>]) {
+    if weights.len() == 0 {
+        return;
+    }
+    for i in 0..weights.len() {
+        if i < values.len() {
+            add(&mut t, weights[i], &values[i]);
+        }
+    }
+}
+
+/// Append an expression for the value of `name`, clipped.
+fn put_clipped(b: &mut Buffer, name: &[u8], signed: bool)
+    uses alloc
+{
+    if signed {
+        b.text("if ");
+        b.text(&name);
+        b.text(" < 0 { 0u8 } else ");
+    }
+    b.text("if ");
+    b.text(&name);
+    b.text(" > 255 { 255u8 } else { ");
+    b.text(&name);
+    b.text(" as u8 }");
+}
+
+/// Append `let name = sum;`.
+fn put_sum(code: &mut Buffer, t: &Terms, name: &[u8], bias: i32)
+    uses alloc
+    ensures code.data.len() >= old(code).data.len()
+{
+    code.text("let ");
+    code.text(&name);
+    code.text(" = ");
+    code.text(&t.text.data);
+    if bias != 0 {
+        if t.count > 0 {
+            code.text(" + ");
+        }
+        code.byte(40);
+        code.sint(bias as i64);
+        code.text("i32)");
+    }
+    code.text(";\n");
+    if t.text.full {
+        code.full = true;
+    }
+}
+
+pub fn nearest(x: i32) -> i32 {
+    if x < 0 { 0 } else if x > 255 { 255 } else { x }
+}
+
+pub fn clip(code: &mut Buffer, t: &Terms, name: &[u8], bias: i32, bytes: bool) -> Result<
+    Vec<u8>,
+    Failure,
+> {
+    let mut b = Buffer::new();
+    if t.count == 0 {
+        b.sint(nearest(bias) as i64);
+        b.text("u8");
+        return closed(b);
+    }
+    if bytes && bias == 0 && t.count == 1 && t.single.len() > 0 {
+        return cloned::<u8>(&t.single);
+    }
+    put_sum(&mut code, &t, &name, bias);
+    code.text("let ");
+    code.text(&name);
+    code.text("byte = ");
+    let mut own = Buffer::new();
+    put_clipped(&mut own, &name, t.signed || bias < 0);
+    code.text(&own.data);
+    code.text(";\n");
+    b.text(&name);
+    b.text("byte");
+    b.full = b.full || own.full;
+    closed(b)
+}
+
+/// `(clipped)`
+fn bracketed(name: &[u8], signed: bool) -> Result<Vec<u8>, Failure>
+    uses alloc
+{
+    let mut b = Buffer::new();
+    b.byte(40);
+    put_clipped(&mut b, &name, signed);
+    b.byte(41);
+    closed(b)
+}
+
+pub fn project(code: &mut Buffer, t: &Terms, name: &[u8]) -> Result<Vec<u8>, Failure> {
+    if t.count == 0 {
+        return cloned::<u8>("0u8");
+    }
+    if t.count == 1 && t.single.len() > 0 {
+        return cloned::<u8>(&t.single);
+    }
+    put_sum(&mut code, &t, &name, 0);
+    bracketed(&name, t.signed)
+}
+
+pub fn activation(
+    code: &mut Buffer,
+    layer: Layer,
+    own: &[u8],
+    incoming: &[u8],
+    name: &[u8],
+) -> Result<Vec<u8>, Failure> {
+    let mut t = terms();
+    add(&mut t, layer.own, &own);
+    add(&mut t, layer.incoming, &incoming);
+    put_sum(&mut code, &t, &name, layer.bias);
+    bracketed(&name, t.signed || layer.bias < 0)
+}
+
+pub fn put_probe(code: &mut Buffer, w: &Words, y: i32) {
+    let mut own = twin(&w);
+    set(&mut own, "i", "{p}probe");
+    number(&mut own, "isolated", nearest(y) as i64);
+    fill(
+        &mut code,
+        "let mut {i}: usize = 0;
+            let mut {p}found = false;
+            while {i} < {src}.len() && !{p}found
+                invariant {i} <= {src}.len()
+                decreases {src}.len() - {i}
+            {{
+                {p}found = {dst}[{i}] == {root};
+                if ({src}[{i}] as usize) >= {nodes}.len()
+                    || ({dst}[{i}] as usize) >= {nodes}.len() {{ {fallback} }}
+                {i} = {i} + 1;
+            }}
+            if !{p}found {{ return {isolated}u8; }}
+",
+        &own,
+    );
+}

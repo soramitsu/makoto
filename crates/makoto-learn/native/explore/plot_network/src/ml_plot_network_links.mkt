@@ -1,0 +1,490 @@
+use ml_diagram::Quad;
+use ml_diagram_ink::tinted;
+use ml_diagram_curve::wave;
+use ml_diagram_place::take;
+use ml_atrig::atan2;
+use ml_color::contrast;
+use ml_geometry::{Turn, point};
+use ml_order_links::{both_ways, nth, part_of, real};
+use ml_paint::{Cap, fill, line, pen};
+use ml_path::Path;
+use ml_plot_network::most_of;
+use ml_real::{clamp, max, min, order_key, round_even};
+use ml_sort::argsort;
+use ml_trig::{cos, sin};
+use ml_vec::{filled, push};
+
+const TAU: f64 = 6.283185307179586;
+/// A link with less contrast to the paper gets grey edges, this many points wide.
+const FAINT: f64 = 1.3;
+const EDGE: f64 = 0.35;
+
+fn place(all: &[Point], i: usize) -> Point {
+    if i < all.len() { all[i] } else { point(0.0, 0.0) }
+}
+
+fn color_of(all: &[Rgba], k: usize) -> Rgba {
+    if k < all.len() { all[k] } else { ml_paint::grey(0.5) }
+}
+
+pub fn widths(w: &Network, thick: f64, plain: f64) -> Result<Vec<f64>, Error> {
+    let m = w.from.len();
+    let most = most_of(&w.weights);
+    let mut same = true;
+    for k in 0..w.weights.len() {
+        same = same && w.weights[k] == most;
+    }
+    let mut out: Vec<f64> = vec_new();
+    for k in 0..m {
+        if same || !(most > 0.0) {
+            push(&mut out, plain)?;
+        } else {
+            push(
+                &mut out,
+                max(round_even(20.0 * thick * (real(&w.weights, k) / most)) / 20.0, 0.25),
+            )?;
+        }
+    }
+    Ok(out)
+}
+
+/// The links from the thinnest to the widest, and those of one width by their colours.
+fn sorted(wide: &[f64], colors: &[Rgba]) -> Result<Vec<usize>, Error>
+    uses alloc
+{
+    let mut keys: Vec<i64> = vec_new();
+    for k in 0..wide.len() {
+        let c = color_of(&colors, k);
+        push(&mut keys, order_key(c.r + 3.0 * c.g + 7.0 * c.b))?;
+    }
+    let first = argsort(&keys)?;
+    let mut next: Vec<i64> = vec_new();
+    for k in 0..first.len() {
+        push(&mut next, order_key(real(&wide, nth(&first, k))))?;
+    }
+    let second = argsort(&next)?;
+    let mut out: Vec<usize> = vec_new();
+    for k in 0..second.len() {
+        push(&mut out, nth(&first, nth(&second, k)))?;
+    }
+    Ok(out)
+}
+
+fn alike(a: Rgba, b: Rgba) -> bool {
+    a.r == b.r && a.g == b.g && a.b == b.b && a.a == b.a
+}
+
+pub fn draw_links(
+    s: &mut Sheet,
+    page: &mut Crowd,
+    w: &Network,
+    l: &Laid,
+    radii: &[f64],
+    wide: &[f64],
+    colors: &[Rgba],
+    area: Rect,
+    noted: bool,
+    o: &NetworkOptions,
+) -> Result<(), Error> {
+    let order = sorted(&wide, &colors)?;
+    let loops = loop_sides(&w, &l, &radii, &wide, area)?;
+    let hub = middle_of(&l.at);
+    let mut path = Path::new();
+    let mut heads = Path::new();
+    for at in 0..order.len() {
+        let k = nth(&order, at);
+        let t = real(&wide, k);
+        let a = nth(&w.from, k);
+        let b = nth(&w.to, k);
+        let c = Course {
+            a: place(&l.at, a),
+            b: place(&l.at, b),
+            ra: real(&radii, a),
+            rb: real(&radii, b),
+            wide: t,
+        };
+        if a == b {
+            draw_loop(&mut path, &mut page, c, real(&loops, a), reach(c.ra, t, area), noted)?;
+        } else {
+            draw_one(&mut path, &mut heads, &mut page, &l, k, c, hub, noted, &o)?;
+        }
+        let last = at + 1 == order.len();
+        let n = nth(&order, at +% 1);
+        if last || real(&wide, n) != t || !alike(color_of(&colors, n), color_of(&colors, k)) {
+            let own = color_of(&colors, k);
+            if contrast(own, o.theme.paper) < FAINT {
+                let mut edge = pen(tinted(&o.theme, o.theme.ink, 0.3), t + 2.0 * EDGE);
+                edge.cap = Cap::Butt;
+                s.scene.draw(&path, line(edge));
+            }
+            let mut p = pen(own, t);
+            p.cap = Cap::Butt;
+            s.scene.draw(&path, line(p));
+            s.scene.draw(&heads, fill(color_of(&colors, k)));
+            path = Path::new();
+            heads = Path::new();
+        }
+    }
+    Ok(())
+}
+
+/// The ends of a link with the radii of their dots, and its width.
+#[derive(Copy)]
+struct Course {
+    a: Point,
+    b: Point,
+    ra: f64,
+    rb: f64,
+    wide: f64,
+}
+
+fn middle_of(at: &[Point]) -> Point {
+    let mut x: f64 = 0.0;
+    let mut y: f64 = 0.0;
+    let n = max(at.len() as% f64, 1.0);
+    for i in 0..at.len() {
+        x += at[i].x / n;
+        y += at[i].y / n;
+    }
+    point(x, y)
+}
+
+fn between(p: Point, q: Point) -> f64 {
+    f64_sqrt((p.x - q.x) * (p.x - q.x) + (p.y - q.y) * (p.y - q.y))
+}
+
+/// The point on the way from `p` to `q` that is `d` before `q`.
+fn before(p: Point, q: Point, d: f64) -> Point {
+    let long = between(p, q);
+    if !(long > 0.0) {
+        return q;
+    }
+    let f = min(d / long, 1.0);
+    point(q.x + f * (p.x - q.x), q.y + f * (p.y - q.y))
+}
+
+/// The length of an arrowhead on a link that has `long` points between its dots.
+fn head(wide: f64, long: f64) -> f64 {
+    clamp(2.6 * wide + 2.2, 0.0, 0.6 * max(long, 0.0))
+}
+
+/// An arrowhead of the length `h` with its tip at `q` that comes from `p`.
+fn arrow(path: &mut Path, p: Point, q: Point, h: f64, wide: f64)
+    uses alloc
+{
+    let long = between(p, q);
+    if !(long > 0.0) || !(h > 0.0) {
+        return;
+    }
+    let ux = (q.x - p.x) / long;
+    let uy = (q.y - p.y) / long;
+    let half = max(0.42 * h, 0.5 * wide);
+    path.move_to(q.x, q.y);
+    path.line_to(q.x - h * ux - half * uy, q.y - h * uy + half * ux);
+    path.line_to(q.x - h * ux + half * uy, q.y - h * uy - half * ux);
+    path.close();
+}
+
+fn draw_one(
+    path: &mut Path,
+    heads: &mut Path,
+    page: &mut Crowd,
+    l: &Laid,
+    k: usize,
+    c: Course,
+    hub: Point,
+    noted: bool,
+    o: &NetworkOptions,
+) -> Result<(), Error>
+    uses alloc
+{
+    let first = nth(&l.starts, k);
+    let end = nth(&l.starts, k +% 1);
+    if l.starts.len() > 0 && !l.square {
+        return draw_down(
+            &mut path,
+            &mut heads,
+            &mut page,
+            &l.bends,
+            first,
+            end,
+            c,
+            noted,
+            o.directed,
+        );
+    }
+    let mx = 0.5 * (c.a.x + c.b.x);
+    let my = 0.5 * (c.a.y + c.b.y);
+    let mut m = point(mx, my);
+    if o.curved {
+        // The parabola passes half way between this point and the straight line.
+        m = if l.ring {
+            point(hub.x + 0.35 * (mx - hub.x), hub.y + 0.35 * (my - hub.y))
+        } else {
+            point(mx - 0.18 * (c.b.y - c.a.y), my + 0.18 * (c.b.x - c.a.x))
+        };
+    }
+    let mut to = c.b;
+    if o.directed {
+        let h = head(c.wide, between(c.a, c.b) - c.ra - c.rb);
+        // The arrow comes along the end of the curve, unless the dot is so large that its edge is beyond the bend.
+        let from = if o.curved && between(m, c.b) > c.rb + 0.4 + h { m } else { c.a };
+        let tip = before(from, c.b, c.rb + 0.4);
+        arrow(&mut heads, from, tip, h, c.wide);
+        to = before(from, tip, 0.9 * h);
+    }
+    path.move_to(c.a.x, c.a.y);
+    if o.curved {
+        // The same parabola as a cubic curve.
+        path.curve_to(
+            c.a.x + (m.x - c.a.x) / 1.5,
+            c.a.y + (m.y - c.a.y) / 1.5,
+            to.x + (m.x - to.x) / 1.5,
+            to.y + (m.y - to.y) / 1.5,
+            to.x,
+            to.y,
+        );
+    } else {
+        path.line_to(to.x, to.y);
+    }
+    if noted {
+        let long = between(c.a, m) + between(m, c.b);
+        let n = clamp(f64_ceil(long / 9.0), 1.0, 200.0);
+        let mut p = c.a;
+        for i in 0..n as% usize {
+            let u = (i as% f64 + 1.0) / n;
+            let v = 1.0 - u;
+            let q = point(
+                v * v * c.a.x + 2.0 * u * v * m.x + u * u * c.b.x,
+                v * v * c.a.y + 2.0 * u * v * m.y + u * u * c.b.y,
+            );
+            note(&mut page, p, q, c.wide)?;
+            p = q;
+        }
+    }
+    Ok(())
+}
+
+/// Note a straight piece of a line.
+fn note(page: &mut Crowd, p: Point, q: Point, wide: f64) -> Result<(), Error>
+    uses alloc
+{
+    let long = between(p, q);
+    if !(long > 0.0) {
+        return Ok(());
+    }
+    let t = Turn { cos: (q.x - p.x) / long, sin: (q.y - p.y) / long };
+    let h = wide + 0.6;
+    let box_ = Quad {
+        corner: point(p.x + 0.5 * h * t.sin, p.y - 0.5 * h * t.cos),
+        width: long,
+        height: h,
+        turn: t,
+    };
+    take(&mut page, box_, false)
+}
+
+/// A link from one row to a lower one.
+fn draw_down(
+    path: &mut Path,
+    heads: &mut Path,
+    page: &mut Crowd,
+    bends: &[Point],
+    first: usize,
+    end: usize,
+    c: Course,
+    noted: bool,
+    directed: bool,
+) -> Result<(), Error>
+    uses alloc
+{
+    let mut to = c.b;
+    if directed {
+        let tip = point(c.b.x, c.b.y + c.rb + 0.4);
+        let last = if end > first { place(&bends, end -% 1) } else { c.a };
+        let h = head(c.wide, last.y - c.b.y - c.rb);
+        arrow(&mut heads, point(tip.x, tip.y + 1.0), tip, h, c.wide);
+        to = point(tip.x, tip.y + 0.9 * h);
+    }
+    path.move_to(c.a.x, c.a.y);
+    let mut p = c.a;
+    for k in 0..bends.len() {
+        if k >= first && k < end {
+            let q = bends[k];
+            wave(&mut path, p, q, true);
+            if noted {
+                note_wave(&mut page, p, q, c.wide)?;
+            }
+            p = q;
+        }
+    }
+    wave(&mut path, p, to, true);
+    if noted {
+        note_wave(&mut page, p, c.b, c.wide)?;
+    }
+    Ok(())
+}
+
+/// Note a curve of `ml_diagram_curve::wave` that goes down.
+fn note_wave(page: &mut Crowd, a: Point, b: Point, wide: f64) -> Result<(), Error>
+    uses alloc
+{
+    let long = f64_abs(b.x - a.x) + f64_abs(b.y - a.y);
+    let n = clamp(f64_ceil(long / 9.0), 2.0, 200.0);
+    let mut p = a;
+    for i in 0..n as% usize {
+        let x = (i as% f64 + 1.0) / n;
+        let along = 1.5 * x * (1.0 - x) + x * x * x;
+        let side = x * x * (3.0 - 2.0 * x);
+        let q = point(a.x + side * (b.x - a.x), a.y + along * (b.y - a.y));
+        note(&mut page, p, q, wide)?;
+        p = q;
+    }
+    Ok(())
+}
+
+/// The length of the arms of a loop. Its farthest point is 64 hundredths of that away from the middle of the dot, so it has room in the area.
+fn reach(r: f64, wide: f64, area: Rect) -> f64 {
+    let room = min(area.right - area.left, area.top - area.bottom);
+    min(3.4 * r + 3.0 * wide + 5.0, max(0.5 * room / 0.64, 0.0))
+}
+
+/// For each thing with a link to itself the direction of the loop, in turns. Of 48 directions in which it stays in the area it is the one farthest from
+/// all other links of the thing.
+fn loop_sides(w: &Network, l: &Laid, radii: &[f64], wide: &[f64], area: Rect) -> Result<
+    Vec<f64>,
+    Error,
+>
+    uses alloc
+{
+    let n = l.at.len();
+    let mut out = filled(n, 0.0)?;
+    let mut any = false;
+    for k in 0..w.from.len() {
+        any = any || w.from[k] == nth(&w.to, k);
+    }
+    if !any {
+        return Ok(out);
+    }
+    let near = both_ways(n, &w.from, &w.to)?;
+    for k in 0..w.from.len() {
+        let i = w.from[k];
+        if i == nth(&w.to, k) {
+            let mut taken: Vec<f64> = vec_new();
+            let p = part_of(&near, i);
+            for q in p.first..p.end {
+                push(&mut taken, bearing(place(&l.at, i), place(&l.at, nth(&near.others, q))))?;
+            }
+            let far = 0.64 * reach(real(&radii, i), real(&wide, k), area) + 0.5 * real(&wide, k);
+            let best = widest_gap(&taken)?;
+            ml_order_links::set_real(
+                &mut out,
+                i,
+                side_within(&taken, best, place(&l.at, i), far, area),
+            );
+        }
+    }
+    Ok(out)
+}
+
+/// How far apart two directions are, in turns.
+fn angle(u: f64, v: f64) -> f64 {
+    let d = f64_abs(u - v);
+    min(d, 1.0 - d)
+}
+
+/// `best` if a loop there reaches `far` within the area, and otherwise the direction farthest from all in `taken` in which it does, nearest to `best`.
+fn side_within(taken: &[f64], best: f64, at: Point, far: f64, area: Rect) -> f64 {
+    let mut out = best;
+    let mut most: f64 = -1.0;
+    for k in 0..48u32 {
+        let u = best + k as% f64 / 48.0;
+        let v = u - f64_floor(u);
+        let x = at.x + far * cos(TAU * v);
+        let y = at.y + far * sin(TAU * v);
+        // Half the width of a loop is less than 3 tenths of its length.
+        let side = 0.3 * far;
+        let across = side * f64_abs(sin(TAU * v));
+        let up = side * f64_abs(cos(TAU * v));
+        if x - across >= area.left
+            && x + across <= area.right
+            && y - up >= area.bottom
+            && y + up <= area.top {
+            if k == 0 {
+                return best;
+            }
+            let mut least: f64 = 1.0;
+            for q in 0..taken.len() {
+                least = min(least, angle(v, taken[q]));
+            }
+            // Rounded, and a little less for each step away from the best one.
+            let worth = round_even(least * 4096.0) - 40.0 * angle(v, best);
+            if worth > most {
+                most = worth;
+                out = v;
+            }
+        }
+    }
+    out
+}
+
+pub fn bearing(from: Point, to: Point) -> f64 {
+    if from.x == to.x && from.y == to.y {
+        return 0.0;
+    }
+    let u = atan2(to.y - from.y, to.x - from.x) / TAU;
+    if u < 0.0 { u + 1.0 } else { u }
+}
+
+pub fn widest_gap(taken: &[f64]) -> Result<f64, Error> {
+    let mut keys: Vec<i64> = vec_new();
+    for k in 0..taken.len() {
+        push(&mut keys, order_key(taken[k]))?;
+    }
+    let order = argsort(&keys)?;
+    let mut best: f64 = 0.125;
+    let mut most: f64 = -1.0;
+    for k in 0..order.len() {
+        let u = real(&taken, nth(&order, k));
+        let v = if k + 1 < order.len() {
+            real(&taken, nth(&order, k +% 1))
+        } else {
+            real(&taken, nth(&order, 0)) + 1.0
+        };
+        if v - u > most + 1e-9 {
+            most = v - u;
+            best = 0.5 * (u + v);
+        }
+    }
+    Ok(best - f64_floor(best))
+}
+
+/// A drop-shaped loop in the direction `u` with arms of the length `far`.
+fn draw_loop(path: &mut Path, page: &mut Crowd, c: Course, u: f64, far: f64, noted: bool) -> Result<
+    (),
+    Error,
+>
+    uses alloc
+{
+    let x1 = c.a.x + far * cos(TAU * (u - 0.09));
+    let y1 = c.a.y + far * sin(TAU * (u - 0.09));
+    let x2 = c.a.x + far * cos(TAU * (u + 0.09));
+    let y2 = c.a.y + far * sin(TAU * (u + 0.09));
+    path.move_to(c.a.x, c.a.y);
+    path.curve_to(x1, y1, x2, y2, c.a.x, c.a.y);
+    if noted {
+        let mut p = c.a;
+        for i in 0..8u32 {
+            let t = (i as% f64 + 1.0) / 8.0;
+            let f = 3.0 * t * (1.0 - t) * (1.0 - t);
+            let g = 3.0 * t * t * (1.0 - t);
+            let q = point(
+                c.a.x + f * (x1 - c.a.x) + g * (x2 - c.a.x),
+                c.a.y + f * (y1 - c.a.y) + g * (y2 - c.a.y),
+            );
+            note(&mut page, p, q, c.wide)?;
+            p = q;
+        }
+    }
+    Ok(())
+}

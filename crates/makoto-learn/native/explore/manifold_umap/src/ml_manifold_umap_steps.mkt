@@ -1,0 +1,344 @@
+use ml_exp::exp;
+use ml_log::{ln, log1p};
+use ml_random::below;
+use ml_sum::{Pair, accumulate, sum, total};
+use ml_vec::{product, push, row_fits};
+
+/// The largest move along an axis before the rate.
+const LIMIT: f64 = 4.0;
+
+pub fn acts(r: f64, e: usize) -> bool {
+    if e == 0 {
+        return false;
+    }
+    f64_floor((e as% f64) * r) > f64_floor(((e - 1) as% f64) * r)
+}
+
+fn clipped(v: f64) -> f64 {
+    if v > LIMIT { LIMIT } else if v < -LIMIT { -LIMIT } else { v }
+}
+
+/// The squared distance between two places.
+fn apart(y: &[f64], i: usize, j: usize, dims: usize) -> f64
+    requires i + dims <= y.len() && j + dims <= y.len()
+{
+    let mut s = 0.0;
+    for a in 0..dims {
+        let d = y[i + a] - y[j + a];
+        s = s + d * d;
+    }
+    s
+}
+
+/// Move `i` by `c` times its difference to `j`, and `j` by the opposite when `both`.
+fn shift(y: &mut [f64], i: usize, j: usize, dims: usize, c: f64, alpha: f64, both: bool)
+    requires i + dims <= y.len() && j + dims <= y.len()
+    ensures y.len() == old(y).len()
+{
+    for a in 0..dims
+        invariant y.len() == old(y).len() && i + dims <= y.len() && j + dims <= y.len()
+    {
+        let by_much = alpha * clipped(c * (y[i + a] - y[j + a]));
+        y[i + a] = y[i + a] + by_much;
+        if both {
+            y[j + a] = y[j + a] - by_much;
+        }
+    }
+}
+
+fn attract(y: &mut [f64], i: usize, j: usize, dims: usize, plan: Plan, alpha: f64)
+    requires i + dims <= y.len() && j + dims <= y.len()
+    ensures y.len() == old(y).len()
+{
+    let far = apart(&y, i, j, dims);
+    if far > 0.0 {
+        let u = plan.a * exp(plan.b * ln(far));
+        let c = -2.0 * plan.b * u / (far * (1.0 + u));
+        shift(&mut y, i, j, dims, c, alpha, true);
+    }
+}
+
+fn repel(y: &mut [f64], i: usize, j: usize, dims: usize, plan: Plan, alpha: f64)
+    requires i + dims <= y.len() && j + dims <= y.len()
+    ensures y.len() == old(y).len()
+{
+    let far = apart(&y, i, j, dims);
+    if far > 0.0 {
+        let u = plan.a * exp(plan.b * ln(far));
+        let c = plan.strength * 2.0 * plan.b / ((0.001 + far) * (1.0 + u));
+        shift(&mut y, i, j, dims, c, alpha, false);
+    }
+}
+
+/// The largest weight.
+fn heaviest(ws: &[f64]) -> f64 {
+    let mut most = 0.0;
+    for t in 0..ws.len() {
+        if ws[t] > most {
+            most = ws[t];
+        }
+    }
+    most
+}
+
+/// The entries of row `i`.
+fn visit(
+    y: &mut [f64],
+    n: usize,
+    dims: usize,
+    i: usize,
+    list: &[usize],
+    ws: &[f64],
+    most: f64,
+    plan: Plan,
+    e: usize,
+    alpha: f64,
+    r: &mut Rng,
+)
+    requires y.len() == n * dims && i < n && 1 <= n
+    ensures y.len() == old(y).len()
+{
+    if ws.len() != list.len() {
+        return;
+    }
+    proof {
+        row_fits(i as int, n as int, dims as int);
+    }
+    for t in 0..list.len()
+        invariant y.len() == n * dims && ws.len() == list.len() && i < n
+        invariant i * dims + dims <= n * dims
+    {
+        let j = list[t];
+        if j < n && acts(ws[t] / most, e) {
+            proof {
+                row_fits(j as int, n as int, dims as int);
+            }
+            attract(&mut y, i * dims, j * dims, dims, plan, alpha);
+            push_off(&mut y, n, dims, i, plan, alpha, &mut r);
+        }
+    }
+}
+
+/// The repulsion from the points that are drawn.
+fn push_off(y: &mut [f64], n: usize, dims: usize, i: usize, plan: Plan, alpha: f64, r: &mut Rng)
+    requires y.len() == n * dims && i < n && 1 <= n
+    ensures y.len() == old(y).len()
+{
+    proof {
+        row_fits(i as int, n as int, dims as int);
+    }
+    for _s in 0..plan.negatives
+        invariant y.len() == n * dims && i < n && 1 <= n
+        invariant i * dims + dims <= n * dims
+    {
+        let drawn = below(&mut r, n as u64);
+        let m = drawn as usize;
+        if m != i && m < n {
+            proof {
+                row_fits(m as int, n as int, dims as int);
+            }
+            repel(&mut y, i * dims, m * dims, dims, plan, alpha);
+        }
+    }
+}
+
+fn epoch(
+    y: &mut [f64],
+    n: usize,
+    dims: usize,
+    g: &Links,
+    most: f64,
+    plan: Plan,
+    e: usize,
+    alpha: f64,
+    r: &mut Rng,
+)
+    requires y.len() == n * dims
+    ensures y.len() == old(y).len()
+{
+    for i in 0..n
+        invariant y.len() == n * dims
+    {
+        if i < g.offsets.len() && g.offsets.len() - i > 1 {
+            let from = g.offsets[i];
+            let end = g.offsets[i + 1];
+            if from <= end && end <= g.indices.len() && end <= g.distances.len() {
+                visit(
+                    &mut y,
+                    n,
+                    dims,
+                    i,
+                    &g.indices[from..end],
+                    &g.distances[from..end],
+                    most,
+                    plan,
+                    e,
+                    alpha,
+                    &mut r,
+                );
+            }
+        }
+    }
+}
+
+pub fn descend(
+    y: &mut [f64],
+    n: usize,
+    dims: usize,
+    g: &Links,
+    plan: Plan,
+    from: usize,
+    to: usize,
+    r: &mut Rng,
+) {
+    if product(n, dims) != Some(y.len()) || to < from {
+        return;
+    }
+    let most = heaviest(&g.distances);
+    for done in from..to
+        invariant y.len() == n * dims
+    {
+        let alpha = plan.rate * (1.0 - (done as% f64) / (plan.epochs as% f64));
+        epoch(&mut y, n, dims, &g, most, plan, done + 1, alpha, &mut r);
+    }
+}
+
+/// `w ln w`, 0 for 0.
+fn times_log(w: f64) -> f64 {
+    if w > 0.0 { w * ln(w) } else { 0.0 }
+}
+
+/// `-ln v` and `-ln(1 - v)` for places at the squared distance `far`.
+fn logs(far: f64, plan: Plan) -> (f64, f64) {
+    let u = plan.a * exp(plan.b * ln(far + 0.001));
+    let near = if far > 0.0 { log1p(plan.a * exp(plan.b * ln(far))) } else { 0.0 };
+    (near, log1p(1.0 / u))
+}
+
+/// What the pairs count with: for the cross entropy, or the share of the draws in the repulsion
+/// for each unit of the weights of both points.
+#[derive(Copy)]
+struct Count {
+    entropy: bool,
+    draws: f64,
+}
+
+fn pair_loss(w: f64, sums: f64, far: f64, plan: Plan, how: Count) -> f64 {
+    let (near, away) = logs(far, plan);
+    if how.entropy {
+        let rest = 1.0 - w;
+        return times_log(w) + w * near + times_log(rest) + rest * away;
+    }
+    2.0 * w * near + how.draws * sums * away
+}
+
+/// The pairs of place `i` with the later ones. `sums` holds the sum of the weights at each point.
+fn row_loss(
+    y: &[f64],
+    n: usize,
+    dims: usize,
+    i: usize,
+    list: &[usize],
+    ws: &[f64],
+    sums: &[f64],
+    plan: Plan,
+    how: Count,
+    s: &mut Pair,
+)
+    requires y.len() == n * dims && i < n && sums.len() == n
+{
+    proof {
+        row_fits(i as int, n as int, dims as int);
+    }
+    let mut t: usize = 0;
+    for j in 0..n
+        invariant y.len() == n * dims && i < n && i * dims + dims <= n * dims
+        invariant sums.len() == n
+    {
+        proof {
+            row_fits(j as int, n as int, dims as int);
+        }
+        let entry = t < list.len() && t < ws.len() && list[t] == j;
+        let w = if entry && t < ws.len() { ws[t] } else { 0.0 };
+        if entry {
+            t = t +% 1;
+        }
+        if j > i {
+            let far = apart(&y, i * dims, j * dims, dims);
+            let v = pair_loss(w, sums[i] + sums[j], far, plan, how);
+            accumulate(&mut s, v);
+        }
+    }
+}
+
+fn whole_loss(
+    y: &[f64],
+    n: usize,
+    dims: usize,
+    g: &Links,
+    sums: &[f64],
+    plan: Plan,
+    how: Count,
+) -> f64 {
+    let mut s = Pair { hi: 0.0, lo: 0.0 };
+    if product(n, dims) != Some(y.len()) || g.offsets.len() == 0 || g.offsets.len() - 1 != n {
+        return 0.0;
+    }
+    if sums.len() != n {
+        return 0.0;
+    }
+    for i in 0..n
+        invariant y.len() == n * dims && g.offsets.len() == n + 1 && sums.len() == n
+    {
+        let from = g.offsets[i];
+        let end = g.offsets[i + 1];
+        if from <= end && end <= g.indices.len() && end <= g.distances.len() {
+            row_loss(
+                &y,
+                n,
+                dims,
+                i,
+                &g.indices[from..end],
+                &g.distances[from..end],
+                &sums,
+                plan,
+                how,
+                &mut s,
+            );
+        }
+    }
+    total(s)
+}
+
+/// The sum of the weights at each point, 0 where the graph has no row.
+fn sums_of(g: &Links, n: usize) -> Result<Vec<f64>, Error>
+    uses alloc
+{
+    let mut out: Vec<f64> = vec_new();
+    for i in 0..n {
+        let mut s = 0.0;
+        if i < g.offsets.len() && g.offsets.len() - i > 1 {
+            let from = g.offsets[i];
+            let end = g.offsets[i + 1];
+            if from <= end && end <= g.distances.len() {
+                s = sum(&g.distances[from..end]);
+            }
+        }
+        push(&mut out, s)?;
+    }
+    Ok(out)
+}
+
+pub fn sampled_loss(y: &[f64], n: usize, dims: usize, g: &Links, plan: Plan) -> Result<f64, Error> {
+    let sums = sums_of(&g, n)?;
+    let draws = plan.strength * (plan.negatives as% f64) / (2.0 * (n as% f64));
+    Ok(whole_loss(&y, n, dims, &g, &sums, plan, Count { entropy: false, draws: draws }))
+}
+
+pub fn cross_entropy(y: &[f64], n: usize, dims: usize, g: &Links, plan: Plan) -> Result<
+    f64,
+    Error,
+> {
+    let sums = sums_of(&g, n)?;
+    Ok(whole_loss(&y, n, dims, &g, &sums, plan, Count { entropy: true, draws: 0.0 }))
+}

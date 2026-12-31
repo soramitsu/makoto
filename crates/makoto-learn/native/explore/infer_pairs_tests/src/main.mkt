@@ -1,0 +1,375 @@
+// Without an argument the program answers the requests on its standard input, one line for each.
+// With one it checks what the functions refuse, and measures in a seeded simulation how often
+// they find a difference between equal groups and how often all intervals hold together.
+
+mod ml_buffer;
+mod ml_check;
+mod ml_draw;
+mod ml_error;
+mod ml_infer;
+mod ml_infer_adjust;
+mod ml_infer_dunn;
+mod ml_infer_dunnett;
+mod ml_infer_pairs;
+mod ml_infer_pairwise;
+mod ml_infer_requests;
+mod ml_infer_tukey;
+mod ml_random;
+mod ml_real;
+mod ml_vec;
+
+use ml_buffer::Buffer;
+use ml_check::Report;
+use ml_draw::fill_normal;
+use ml_error::Error;
+use ml_infer::{Method, Options, Test, options};
+use ml_infer_adjust::Adjustment;
+use ml_infer_dunn::{dunn, dunn_present};
+use ml_infer_pairs::{Comparison, pairs_of};
+use ml_infer_pairwise::{
+    Variance,
+    pairwise_mann_whitney,
+    pairwise_mann_whitney_present,
+    pairwise_t,
+    pairwise_t_present,
+};
+use ml_infer_requests::{
+    Input,
+    at_end,
+    print_line,
+    read_input,
+    show_number,
+    show_test,
+    take_byte,
+    take_count,
+    take_counts,
+    take_numbers,
+    take_options,
+};
+use ml_infer_tukey::{games_howell, games_howell_present, tukey, tukey_present};
+use ml_random::{Rng, seeded};
+use ml_real::NAN;
+use ml_vec::filled;
+
+fn main() -> u8
+    uses io, alloc, env
+{
+    let mut text = [0u8; 1024];
+    let length = os_arg(1, &mut text);
+    let mut r = Report::new();
+    let done = if length == -2 { serve() } else { own_checks(&mut r) };
+    match done {
+        Ok(_) => {}
+        Err(_) => r.expect("no error", false),
+    }
+    if length == -2 {
+        return if r.failed { 1 } else { 0 };
+    }
+    r.finish()
+}
+
+fn serve() -> Result<(), Error>
+    uses io, alloc
+{
+    let mut i = read_input()?;
+    for _request in 0..u64::MAX {
+        if at_end(&i) {
+            break;
+        }
+        let mut b = Buffer::new();
+        answer(&mut i, &mut b)?;
+        print_line(b)?;
+    }
+    Ok(())
+}
+
+fn adjustment(i: usize) -> Adjustment {
+    match i {
+        0 => Adjustment::Bonferroni,
+        1 => Adjustment::Holm,
+        2 => Adjustment::Hochberg,
+        3 => Adjustment::BenjaminiHochberg,
+        _ => Adjustment::BenjaminiYekutieli,
+    }
+}
+
+fn variance(i: usize) -> Variance {
+    match i {
+        0 => Variance::OfAll,
+        1 => Variance::OfPair,
+        _ => Variance::Each,
+    }
+}
+
+/// The data of a request.
+struct Data {
+    codes: Vec<usize>,
+    levels: usize,
+    ys: Vec<f64>,
+}
+
+fn made(op: usize, gaps: bool, how: Adjustment, d: &Data, o: Options) -> Result<
+    Vec<Comparison>,
+    Error,
+>
+    uses alloc
+{
+    if gaps {
+        return match op {
+            0 => tukey_present(&d.codes, d.levels, &d.ys, o.level),
+            1 => games_howell_present(&d.codes, d.levels, &d.ys, o.level),
+            2 => dunn_present(&d.codes, d.levels, &d.ys, o, how),
+            3 => pairwise_mann_whitney_present(&d.codes, d.levels, &d.ys, o, how),
+            _ => pairwise_t_present(&d.codes, d.levels, &d.ys, variance(op -% 4), o, how),
+        };
+    }
+    match op {
+        0 => tukey(&d.codes, d.levels, &d.ys, o.level),
+        1 => games_howell(&d.codes, d.levels, &d.ys, o.level),
+        2 => dunn(&d.codes, d.levels, &d.ys, o, how),
+        3 => pairwise_mann_whitney(&d.codes, d.levels, &d.ys, o, how),
+        _ => pairwise_t(&d.codes, d.levels, &d.ys, variance(op -% 4), o, how),
+    }
+}
+
+/// The test of the comparison with the number `at` in the list, then its two codes, the adjusted
+/// probability and the length of the list.
+fn show(b: &mut Buffer, cs: &[Comparison], at: usize)
+    uses alloc
+{
+    if at < cs.len() {
+        let c = cs[at];
+        let t: Result<Test, Error> = Ok(c.test);
+        show_test(&mut b, &t);
+        b.byte(124);
+        b.uint(c.one as% u64);
+        b.byte(124);
+        b.uint(c.other as% u64);
+        b.byte(124);
+        show_number(&mut b, c.adjusted);
+        b.byte(124);
+    }
+    b.uint(cs.len() as% u64);
+}
+
+fn answer(i: &mut Input, b: &mut Buffer) -> Result<(), Error>
+    uses alloc
+{
+    let op = take_byte(&mut i);
+    let gap = take_byte(&mut i);
+    let method = take_byte(&mut i);
+    let at = take_count(&mut i);
+    let levels = take_count(&mut i);
+    let codes = take_counts(&mut i)?;
+    let ys = take_numbers(&mut i)?;
+    let o = take_options(&mut i);
+    if op == 100 {
+        // How often some pair of groups with equal means and the deviations `ys` is found to differ.
+        b.uint(simulated(at, levels, &codes, &ys, o)? as% u64);
+        return Ok(());
+    }
+    let d = Data { codes: codes, levels: levels, ys: ys };
+    let compared = if op == 7 {
+        let control = take_count(&mut i);
+        if gap == 1 {
+            ml_infer_dunnett::dunnett_present(&d.codes, d.levels, &d.ys, control, o.level)
+        } else {
+            ml_infer_dunnett::dunnett(&d.codes, d.levels, &d.ys, control, o.level)
+        }
+    } else {
+        made(op, gap == 1, adjustment(method), &d, o)
+    };
+    match compared {
+        Ok(cs) => show(&mut b, &cs, at),
+        Err(e) => {
+            let t: Result<Test, Error> = Err(e);
+            show_test(&mut b, &t);
+        }
+    }
+    Ok(())
+}
+
+fn own_checks(r: &mut Report) -> Result<(), Error>
+    uses io, alloc
+{
+    refusals(&mut r)?;
+    rates(&mut r)
+}
+
+fn refused(r: Result<Vec<Comparison>, Error>) -> bool {
+    match r {
+        Ok(_) => false,
+        Err(_) => true,
+    }
+}
+
+fn refusals(r: &mut Report) -> Result<(), Error>
+    uses io, alloc
+{
+    let codes: [usize; 6] = [0, 0, 1, 1, 2, 2];
+    let one: [usize; 6] = [0, 0, 0, 0, 0, 0];
+    let ys = [1.0, 2.0, 2.5, 4.0, 3.0, 7.0];
+    let same = [1.0, 1.0, 2.0, 2.0, 3.0, 3.0];
+    let gap = [1.0, 2.0, NAN, 4.0, 3.0, 7.0];
+    let equal = [1.0, 1.0, 1.0, 1.0, 1.0, 1.0];
+    let o = options();
+    r.expect("tukey refuses a level of 1", refused(tukey(&codes, 3, &ys, 1.0)));
+    r.expect("tukey refuses a level of 0", refused(tukey(&codes, 3, &ys, 0.0)));
+    r.expect("tukey refuses one group", refused(tukey(&one, 1, &ys, 0.95)));
+    r.expect("tukey refuses groups without variance", refused(tukey(&codes, 3, &same, 0.95)));
+    r.expect("tukey refuses a missing value", refused(tukey(&codes, 3, &gap, 0.95)));
+    r.expect("tukey refuses a code beyond the levels", refused(tukey(&codes, 2, &ys, 0.95)));
+    r.expect("tukey refuses two lengths", refused(tukey(&codes[..5], 3, &ys, 0.95)));
+    r.expect(
+        "games_howell refuses groups without variance",
+        refused(games_howell(&codes, 3, &same, 0.95)),
+    );
+    r.expect(
+        "games_howell refuses a group of one",
+        refused(games_howell_present(&codes, 3, &gap, 0.95)),
+    );
+    r.expect(
+        "games_howell refuses a NaN for the level",
+        refused(games_howell(&codes, 3, &ys, NAN)),
+    );
+    r.expect("dunn refuses equal values", refused(dunn(&codes, 3, &equal, o, Adjustment::Holm)));
+    r.expect("dunn refuses one group", refused(dunn(&one, 1, &ys, o, Adjustment::Holm)));
+    r.expect(
+        "pairwise t tests refuse groups without variance",
+        refused(pairwise_t(&codes, 3, &same, Variance::Each, o, Adjustment::Holm)),
+    );
+    r.expect("the number of pairs", pairs_of(1000) == 499500);
+    Ok(())
+}
+
+/// How often some difference was found, and how often every interval held its difference.
+struct Hits {
+    found: usize,
+    held: usize,
+}
+
+fn count(h: &mut Hits, cs: &[Comparison], level: f64, means: &[f64]) {
+    let mut any = false;
+    let mut all = true;
+    for i in 0..cs.len() {
+        let c = cs[i];
+        if c.adjusted <= 1.0 - level {
+            any = true;
+        }
+        if c.one < means.len() && c.other < means.len() {
+            let d = means[c.one] - means[c.other];
+            if !(c.test.low <= d && d <= c.test.high) {
+                all = false;
+            }
+        }
+    }
+    if any {
+        h.found = h.found +% 1;
+    }
+    if all {
+        h.held = h.held +% 1;
+    }
+}
+
+fn draw(ys: &mut [f64], codes: &[usize], means: &[f64], deviations: &[f64], g: &mut Rng)
+    ensures ys.len() == old(ys).len()
+{
+    fill_normal(&mut ys, &mut g);
+    for i in 0..codes.len() {
+        let c = codes[i];
+        if i < ys.len() && c < means.len() && c < deviations.len() {
+            ys[i] = means[c] + deviations[c] * ys[i];
+        }
+    }
+}
+
+/// Whether a share is within four standard errors of `least` to `most`. It is printed.
+fn between(r: &mut Report, name: &[u8], hits: usize, rounds: usize, least: f64, most: f64)
+    uses io, alloc
+{
+    let n = rounds as% f64;
+    let share = hits as% f64 / n;
+    let below = 4.0 * f64_sqrt(least * (1.0 - least) / n);
+    let above = 4.0 * f64_sqrt(most * (1.0 - most) / n);
+    r.expect(&name, share >= least - below && share <= most + above);
+    let mut b = Buffer::new();
+    b.text(&name);
+    b.text(" ");
+    b.fixed((share * 10000.0 + 0.5) as% i64, 4);
+    match print_line(b) {
+        Ok(_) => {}
+        Err(_) => r.expect("no memory", false),
+    }
+}
+
+/// Of `rounds` data sets the number in which some pair is found to differ, for Tukey, Games and
+/// Howell, Dunn, or Welch.
+fn simulated(
+    rounds: usize,
+    which: usize,
+    codes: &[usize],
+    deviations: &[f64],
+    o: Options,
+) -> Result<usize, Error>
+    uses alloc
+{
+    let k = deviations.len();
+    let means = filled(k, 0.0)?;
+    let mut g = seeded(1953);
+    let mut h = Hits { found: 0, held: 0 };
+    let mut ys = filled(codes.len(), 0.0)?;
+    for _round in 0..rounds {
+        draw(&mut ys, &codes, &means, &deviations, &mut g);
+        let cs = match which {
+            0 => tukey(&codes, k, &ys, o.level)?,
+            1 => games_howell(&codes, k, &ys, o.level)?,
+            2 => dunn(&codes, k, &ys, o, Adjustment::Holm)?,
+            _ => pairwise_t(&codes, k, &ys, Variance::Each, o, Adjustment::Holm)?,
+        };
+        count(&mut h, &cs, o.level, &means);
+    }
+    Ok(h.found)
+}
+
+fn rates(r: &mut Report) -> Result<(), Error>
+    uses io, alloc
+{
+    let mut g = seeded(1984);
+    let rounds: usize = 1000;
+    let equal: [usize; 20] = [0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 2, 2, 2, 2, 2, 3, 3, 3, 3, 3];
+    let unequal: [usize; 20] = [0, 0, 0, 1, 1, 1, 1, 1, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2];
+    let means = [3.0, 3.0, 3.0, 3.0];
+    let apart = [1.0, -4.0, 2.5, 0.0];
+    let even = [2.0, 2.0, 2.0, 2.0];
+    let uneven = [4.0, 1.0, 2.0, 1.0];
+    let mut ys = filled(20, 0.0)?;
+    let mut a = Hits { found: 0, held: 0 };
+    let mut b = Hits { found: 0, held: 0 };
+    let mut c = Hits { found: 0, held: 0 };
+    let mut d = Hits { found: 0, held: 0 };
+    let mut o = options();
+    o.method = Method::Asymptotic;
+    for _k in 0..rounds {
+        draw(&mut ys, &equal, &means, &even, &mut g);
+        let v1 = tukey(&equal, 4, &ys, 0.95)?;
+        count(&mut a, &v1, 0.95, &means);
+        let v2 = dunn(&equal, 4, &ys, o, Adjustment::Holm)?;
+        count(&mut d, &v2, 0.95, &means);
+        draw(&mut ys, &unequal, &apart, &even, &mut g);
+        let v3 = tukey(&unequal, 3, &ys, 0.9)?;
+        count(&mut b, &v3, 0.9, &apart);
+    }
+    // Every pair has its own quantile here, which takes longer.
+    let fewer: usize = 300;
+    for _k in 0..fewer {
+        draw(&mut ys, &equal, &apart, &uneven, &mut g);
+        let v4 = games_howell(&equal, 4, &ys, 0.95)?;
+        count(&mut c, &v4, 0.95, &apart);
+    }
+    between(&mut r, "Tukey, some difference found", a.found, rounds, 0.05, 0.05);
+    between(&mut r, "Tukey, all intervals hold", a.held, rounds, 0.95, 0.95);
+    between(&mut r, "Tukey-Kramer, all intervals hold", b.held, rounds, 0.9, 0.93);
+    between(&mut r, "Games-Howell, all intervals hold", c.held, fewer, 0.92, 0.96);
+    between(&mut r, "Dunn with Holm, some difference found", d.found, rounds, 0.0, 0.05);
+    Ok(())
+}

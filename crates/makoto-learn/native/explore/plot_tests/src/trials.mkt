@@ -1,0 +1,275 @@
+use ml_buffer::Buffer;
+use ml_draw::{normal, uniform};
+use ml_font_face::Family;
+use ml_plot::{Place, Share};
+use ml_plot_scale::Scale;
+use ml_plot_theme::{Frame, Grid, column, page, talk};
+use ml_random::{Rng, below, seeded};
+use ml_vec::push;
+
+fn word(b: &mut Buffer, k: u64)
+    uses alloc
+{
+    match k {
+        0 => b.text("Mean"),
+        1 => b.text("temperature"),
+        2 => b.text("of"),
+        3 => b.text("untreated"),
+        4 => b.text("cells"),
+        5 => b.text("10^{-3}"),
+        6 => b.text("\\it{E. coli}"),
+        7 => b.text("(\\mu mol L^-1)"),
+        8 => b.text("concentration"),
+        9 => b.text("in"),
+        10 => b.text("immunoprecipitation"),
+        11 => b.text("p_{adj}"),
+        12 => b.text("CO_2"),
+        13 => b.text("a"),
+        14 => b.text("second"),
+        _ => b.text("group"),
+    }
+}
+
+/// Up to `most` words.
+fn words(g: &mut Rng, most: u64) -> Result<Vec<u8>, Error>
+    uses alloc
+{
+    let mut b = Buffer::new();
+    let choices: u64 = if most < 1000 { most + 1 } else { 1000 };
+    let n = below(&mut g, choices);
+    for i in 0..n {
+        if i > 0 {
+            b.byte(32);
+        }
+        let k = below(&mut g, 16);
+        word(&mut b, k);
+    }
+    b.finish()
+}
+
+fn chance(g: &mut Rng, p: f64) -> bool {
+    let u = uniform(&mut g);
+    u < p
+}
+
+fn sharing(g: &mut Rng) -> Share {
+    let k = below(&mut g, 3);
+    match k {
+        0 => Share::Apart,
+        1 => Share::Grid,
+        _ => Share::All,
+    }
+}
+
+fn seat(g: &mut Rng) -> Place {
+    let k = below(&mut g, 9);
+    match k {
+        0 => Place::TopRight,
+        1 => Place::BottomLeft,
+        2 => Place::Beside,
+        3 => Place::Above,
+        4 => Place::Ends,
+        5 => Place::Hidden,
+        _ => Place::Auto,
+    }
+}
+
+/// `n` steps of a random walk of a size between 1e-6 and 1e6.
+fn walk(g: &mut Rng, n: usize) -> Result<Vec<f64>, Error>
+    uses alloc
+{
+    let mut out: Vec<f64> = vec_new();
+    let u = uniform(&mut g);
+    let size = ml_pow::pow(10.0, 12.0 * u - 6.0);
+    let v = normal(&mut g);
+    let mut at = 5.0 * v * size;
+    for i in 0..n {
+        let z = normal(&mut g);
+        at += z * size;
+        push(&mut out, at)?;
+    }
+    Ok(out)
+}
+
+fn count_up(n: usize, step: f64, from: f64) -> Result<Vec<f64>, Error>
+    uses alloc
+{
+    let mut out: Vec<f64> = vec_new();
+    for i in 0..n {
+        push(&mut out, from + step * i as% f64)?;
+    }
+    Ok(out)
+}
+
+/// The greatest numbers are 1e13 here, so a power of ten never leaves the range.
+fn raised(xs: &[f64]) -> Result<Vec<f64>, Error>
+    uses alloc
+{
+    let mut out: Vec<f64> = vec_new();
+    let mut most: f64 = 1e-300;
+    for i in 0..xs.len() {
+        most = ml_real::max(most, f64_abs(xs[i]));
+    }
+    for i in 0..xs.len() {
+        push(&mut out, ml_pow::pow(10.0, 8.0 * xs[i] / most))?;
+    }
+    Ok(out)
+}
+
+fn lines(f: &mut Figure, g: &mut Rng, dates: bool) -> Result<(), Error>
+    uses alloc
+{
+    let more_1 = below(&mut g, 5);
+    let n = 1 + more_1;
+    let from: f64 = if dates { 18000.0 } else { 0.0 };
+    let long = uniform(&mut g);
+    let x = count_up(40, if dates { 1.0 + 200.0 * long } else { long + 0.01 }, from)?;
+    let bent = chance(&mut g, 0.3);
+    for i in 0..n {
+        let name = words(&mut g, 3)?;
+        if name.len() > 0 {
+            f.series(&name);
+        }
+        let mut y = walk(&mut g, 40)?;
+        if bent {
+            y = raised(&y)?;
+        }
+        f.line(&x, &y);
+        let dots = chance(&mut g, 0.3);
+        if dots {
+            f.scatter(&x, &y);
+        }
+    }
+    if bent {
+        f.y_scale(Scale::Log);
+    }
+    if dates {
+        f.x_scale(Scale::Date);
+    }
+    let place = seat(&mut g);
+    f.legend(place);
+    // A legend that looks for its own place must keep off a note.
+    let free = match place {
+        Place::Auto => true,
+        _ => false,
+    };
+    if free && !bent {
+        let level = walk(&mut g, 40)?;
+        if x.len() > 20 && level.len() > 20 {
+            f.note(x[20], level[20], "noted here");
+        }
+    }
+    Ok(())
+}
+
+fn columns(f: &mut Figure, g: &mut Rng) -> Result<(), Error>
+    uses alloc
+{
+    let more_2 = below(&mut g, 8);
+    let n = 2 + more_2;
+    let y = walk(&mut g, n as% usize)?;
+    f.bars(&y);
+    let lying = chance(&mut g, 0.3);
+    if lying {
+        f.sideways();
+    }
+    for i in 0..n {
+        let name = words(&mut g, 3)?;
+        if name.len() > 0 {
+            f.x_name(&name);
+        } else {
+            f.x_name("Other");
+        }
+    }
+    Ok(())
+}
+
+fn map(f: &mut Figure, g: &mut Rng) -> Result<(), Error>
+    uses alloc
+{
+    let z = walk(&mut g, 60)?;
+    f.heat(&z, 10);
+    let even = chance(&mut g, 0.5);
+    if even {
+        f.equal();
+    }
+    let name = words(&mut g, 4)?;
+    if name.len() > 0 {
+        f.bar_label(&name);
+    }
+    Ok(())
+}
+
+pub fn trial(n: u64) -> Result<Figure, Error> {
+    let mut g: Rng = seeded(if n >= LARGE { n - LARGE } else { n });
+    let kind = below(&mut g, 4);
+    let mut t = match kind {
+        0 => column(),
+        1 => talk(),
+        _ => page(),
+    };
+    let a = uniform(&mut g);
+    let b = uniform(&mut g);
+    t.width = t.width * (0.7 + 0.6 * a);
+    t.height = t.height * (0.6 + 0.9 * b);
+    let times = chance(&mut g, 0.3);
+    if times {
+        t.family = Family::Times;
+    }
+    let boxed = chance(&mut g, 0.3);
+    if boxed {
+        t.frame = Frame::Box;
+    }
+    let ruled = chance(&mut g, 0.3);
+    if ruled {
+        t.grid = Grid::Level;
+    }
+    if n >= LARGE {
+        t.width = 3.0 * t.width;
+        t.height = 3.0 * t.height;
+    }
+    let mut f = Figure::new(t);
+    let most: u64 = if kind > 1 { 3 } else { 2 };
+    let more_3 = below(&mut g, most);
+    let rows = 1 + more_3 as% usize;
+    let more_4 = below(&mut g, most);
+    let cols = 1 + more_4 as% usize;
+    f.panels(rows, cols);
+    let lettered = chance(&mut g, 0.5);
+    if lettered {
+        f.letters();
+    }
+    let sx = sharing(&mut g);
+    f.share_x(sx);
+    let sy = sharing(&mut g);
+    f.share_y(sy);
+    let heading = words(&mut g, 8)?;
+    if heading.len() > 0 {
+        f.heading(&heading);
+    }
+    let alike = below(&mut g, 4);
+    for row in 0..rows {
+        for col in 0..cols {
+            f.panel(row, col);
+            match alike {
+                0 => columns(&mut f, &mut g)?,
+                1 => map(&mut f, &mut g)?,
+                2 => lines(&mut f, &mut g, true)?,
+                _ => lines(&mut f, &mut g, false)?,
+            }
+            let title = words(&mut g, 7)?;
+            if title.len() > 0 {
+                f.title(&title);
+            }
+            let below_name = words(&mut g, 5)?;
+            if below_name.len() > 0 {
+                f.x_label(&below_name);
+            }
+            let beside_name = words(&mut g, 5)?;
+            if beside_name.len() > 0 {
+                f.y_label(&beside_name);
+            }
+        }
+    }
+    Ok(f)
+}

@@ -1,0 +1,589 @@
+use ml_linalg::{divide, step_end};
+use ml_matrix::{Matrix, shaped, zeros};
+use ml_matrix_cells::{cell_fits, rows_fit};
+use ml_matrix_product::{Strip, add_outer, add_product, add_transposed, whole};
+use ml_vec::{fill, filled};
+use ml_vector::norm;
+
+pub fn reflection(x: &mut [f64]) -> Reflection {
+    let n = x.len();
+    if n == 0 {
+        return Reflection { tau: 0.0, beta: 0.0 };
+    }
+    let first = x[0];
+    if norm(&x[1..n]) == 0.0 {
+        x[0] = 1.0;
+        return Reflection { tau: 0.0, beta: first };
+    }
+    let size = norm(&x);
+    let beta = if first >= 0.0 { -size } else { size };
+    divide(&mut x[1..n], first - beta);
+    x[0] = 1.0;
+    Reflection { tau: (beta - first) / beta, beta: beta }
+}
+
+pub fn reflect_rows(
+    a: &mut [f64],
+    cols: usize,
+    left: usize,
+    right: usize,
+    tau: f64,
+    v: &[f64],
+    w: &mut [f64],
+) {
+    let part = Strip { cols: cols, left: left };
+    fill(&mut w[left..right], 0.0);
+    add_transposed(1.0, &a, part, &v, &mut w[left..right]);
+    add_outer(-tau, &v, &w[left..right], &mut a, part);
+}
+
+/// Make the reflection for column `j` from row `j` on. `column` holds its vector afterwards.
+fn reflect_column(a: &mut [f64], m: usize, n: usize, j: usize, column: &mut [f64]) -> f64
+    requires a.len() == m * n && j < m && j < n && column.len() == m
+{
+    for i in j..m {
+        proof {
+            cell_fits(i as int, j as int, m as int, n as int);
+        }
+        column[i] = a[i * n + j];
+    }
+    let r = reflection(&mut column[j..m]);
+    for i in j..m {
+        proof {
+            cell_fits(i as int, j as int, m as int, n as int);
+        }
+        a[i * n + j] = if i == j { r.beta } else { column[i] };
+    }
+    r.tau
+}
+
+/// Reflect the columns `top` to `end` one at a time, each after the ones before it.
+fn reduce_panel(
+    a: &mut [f64],
+    m: usize,
+    n: usize,
+    top: usize,
+    end: usize,
+    taus: &mut [f64],
+    column: &mut [f64],
+    w: &mut [f64],
+)
+    requires a.len() == m * n && top <= end && end <= m && end <= n
+    requires taus.len() == PANEL && end - top <= PANEL && column.len() == m && w.len() == n
+{
+    for j in top..end {
+        let tau = reflect_column(&mut a, m, n, j, &mut column);
+        taus[j - top] = tau;
+        proof {
+            rows_fit(j as int, m as int, m as int, n as int);
+        }
+        reflect_rows(&mut a[j * n..m * n], n, j + 1, end, tau, &column[j..m], &mut w);
+    }
+}
+
+/// Copy the vectors of the reflections `top` to `end`, with their ones and zeros, from row
+/// `top` on: by rows into `v`, which has `m` rows of 32, and transposed into `turned`.
+fn lift(a: &[f64], m: usize, n: usize, top: usize, end: usize, v: &mut [f64], turned: &mut [f64])
+    requires a.len() == m * n && top <= end && end <= m && end <= n && end - top <= 32
+    requires v.len() == m * 32 && turned.len() == 32 * m
+{
+    let h = end - top;
+    for i in top..m {
+        for l in 0..h {
+            proof {
+                cell_fits(i as int, top + l, m as int, n as int);
+                cell_fits(i as int, l as int, m as int, 32);
+                cell_fits(l as int, i as int, 32, m as int);
+            }
+            let at = top + l;
+            let x = if i > at { a[i * n + at] } else if i == at { 1.0 } else { 0.0 };
+            v[i * 32 + l] = x;
+            turned[l * m + i] = x;
+        }
+    }
+}
+
+/// `g = V^T V` for the `h` lifted vectors.
+fn products(v: &[f64], turned: &[f64], m: usize, top: usize, h: usize, g: &mut [f64])
+    requires v.len() == m * 32 && turned.len() == 32 * m && top <= m && h <= 32
+    requires g.len() == 32 * 32
+{
+    proof {
+        rows_fit(0, h as int, 32, m as int);
+        rows_fit(0, h as int, 32, 32);
+        rows_fit(top as int, m as int, m as int, 32);
+    }
+    fill(&mut g, 0.0);
+    add_product(
+        1.0,
+        &turned[0..h * m],
+        Strip { cols: m, left: top },
+        &v[top * 32..m * 32],
+        whole(32),
+        &mut g[0..h * 32],
+        whole(32),
+        h,
+        m - top,
+        h,
+    );
+}
+
+/// The triangle of a block, in a table with `h` rows of 32.
+fn triangle(g: &[f64], h: usize, taus: &[f64], t: &mut [f64])
+    requires g.len() == 32 * 32 && h <= 32 && taus.len() == 32 && t.len() == h * 32
+{
+    fill(&mut t, 0.0);
+    for j in 0..h {
+        let tau = taus[j];
+        for i in 0..j {
+            let mut s = 0.0;
+            for l in i..j {
+                s = s + t[i * 32 + l] * g[l * 32 + j];
+            }
+            t[i * 32 + j] = -tau * s;
+        }
+        t[j * 32 + j] = tau;
+    }
+}
+
+/// Copy a triangle, or its transpose, into `turn`.
+fn orient(t: &[f64], h: usize, transposed: bool, turn: &mut [f64])
+    requires t.len() == h * 32 && h <= 32 && turn.len() == 32 * 32
+{
+    for i in 0..h {
+        for j in 0..h {
+            if transposed {
+                turn[j * 32 + i] = t[i * 32 + j];
+            } else {
+                turn[i * 32 + j] = t[i * 32 + j];
+            }
+        }
+    }
+}
+
+/// `C = C - V S V^T C`, where `S` is `turn` and `C` is `p` columns of `c` from `left` on, in
+/// the rows from `top` on. `w` and `z` are working storage with 32 rows of `room`.
+fn apply_block(
+    v: &[f64],
+    turned: &[f64],
+    m: usize,
+    top: usize,
+    h: usize,
+    turn: &[f64],
+    c: &mut [f64],
+    part: Strip,
+    p: usize,
+    w: &mut [f64],
+    z: &mut [f64],
+    room: usize,
+)
+    requires v.len() == m * 32 && turned.len() == 32 * m && top <= m && h <= 32
+    requires turn.len() == 32 * 32 && c.len() == m * part.cols && part.left + p <= part.cols
+    requires w.len() == 32 * room && z.len() == 32 * room && p <= room
+{
+    proof {
+        rows_fit(0, h as int, 32, m as int);
+        rows_fit(0, h as int, 32, 32);
+        rows_fit(0, h as int, 32, room as int);
+        rows_fit(top as int, m as int, m as int, 32);
+        rows_fit(top as int, m as int, m as int, part.cols as int);
+    }
+    let cols = part.cols;
+    let rows = m - top;
+    fill(&mut w[0..h * room], 0.0);
+    fill(&mut z[0..h * room], 0.0);
+    add_product(
+        1.0,
+        &turned[0..h * m],
+        Strip { cols: m, left: top },
+        &c[top * cols..m * cols],
+        part,
+        &mut w[0..h * room],
+        whole(room),
+        h,
+        rows,
+        p,
+    );
+    add_product(
+        -1.0,
+        &turn[0..h * 32],
+        whole(32),
+        &w[0..h * room],
+        whole(room),
+        &mut z[0..h * room],
+        whole(room),
+        h,
+        h,
+        p,
+    );
+    add_product(
+        1.0,
+        &v[top * 32..m * 32],
+        whole(32),
+        &z[0..h * room],
+        whole(room),
+        &mut c[top * cols..m * cols],
+        part,
+        rows,
+        h,
+        p,
+    );
+}
+
+/// The triangle of the block `top` to `end`, whose vectors are lifted.
+fn form_block(
+    v: &[f64],
+    turned: &[f64],
+    m: usize,
+    k: usize,
+    top: usize,
+    end: usize,
+    taus: &[f64],
+    g: &mut [f64],
+    blocks: &mut [f64],
+)
+    requires v.len() == m * 32 && turned.len() == 32 * m && k <= m && top <= end && end <= k
+    requires end - top <= 32 && taus.len() == 32 && g.len() == 32 * 32
+    requires blocks.len() == k * 32
+{
+    proof {
+        rows_fit(top as int, end as int, k as int, 32);
+    }
+    products(&v, &turned, m, top, end - top, &mut g);
+    triangle(&g, end - top, &taus, &mut blocks[top * 32..end * 32]);
+}
+
+/// The working storage of the blocked loops.
+struct Room {
+    v: Matrix,
+    turned: Matrix,
+    w: Matrix,
+    z: Matrix,
+    g: Matrix,
+    turn: Matrix,
+}
+
+spec fn fits(r: Room, m: int, p: int) -> bool {
+    shaped(r.v, m, 32)
+        && shaped(r.turned, 32, m)
+        && shaped(r.w, 32, p)
+        && shaped(r.z, 32, p)
+        && shaped(r.g, 32, 32)
+        && shaped(r.turn, 32, 32)
+}
+
+fn room(m: usize, p: usize) -> Result<Room, Error>
+    uses alloc
+    ensures match result {
+        Ok(r) => fits(r, m as int, p as int),
+        Err(_) => true,
+    }
+{
+    let v = zeros(m, 32)?;
+    let turned = zeros(32, m)?;
+    let w = zeros(32, p)?;
+    let z = zeros(32, p)?;
+    let g = zeros(32, 32)?;
+    let turn = zeros(32, 32)?;
+    Ok(gathered(v, turned, w, z, g, turn, m as int, p as int))
+}
+
+fn gathered(
+    v: Matrix,
+    turned: Matrix,
+    w: Matrix,
+    z: Matrix,
+    g: Matrix,
+    turn: Matrix,
+    ghost m: int,
+    ghost p: int,
+) -> Room
+    requires shaped(v, m, 32) && shaped(turned, 32, m) && shaped(w, 32, p) && shaped(z, 32, p)
+    requires shaped(g, 32, 32) && shaped(turn, 32, 32)
+    ensures fits(result, m, p)
+{
+    Room { v: v, turned: turned, w: w, z: z, g: g, turn: turn }
+}
+
+/// One block of `reduce`.
+fn reduce_block(
+    a: &mut [f64],
+    m: usize,
+    n: usize,
+    k: usize,
+    top: usize,
+    end: usize,
+    blocks: &mut [f64],
+    r: &mut Room,
+    column: &mut [f64],
+    line: &mut [f64],
+)
+    requires a.len() == m * n && k <= m && k <= n && blocks.len() == k * 32
+    requires top <= end && end <= k && end - top <= 32 && fits(r, m as int, n as int)
+    requires column.len() == m && line.len() == n
+    ensures fits(r, m as int, n as int)
+{
+    let mut taus: [f64; 32] = [0.0; 32];
+    reduce_panel(&mut a, m, n, top, end, &mut taus, &mut column, &mut line);
+    lift(&a, m, n, top, end, &mut r.v.data, &mut r.turned.data);
+    form_block(&r.v.data, &r.turned.data, m, k, top, end, &taus, &mut r.g.data, &mut blocks);
+    if end < n {
+        finish_block(&mut a, m, n, k, top, end, &blocks, &mut r);
+    }
+}
+
+/// Apply the transposed block to the columns after it.
+fn finish_block(
+    a: &mut [f64],
+    m: usize,
+    n: usize,
+    k: usize,
+    top: usize,
+    end: usize,
+    blocks: &[f64],
+    r: &mut Room,
+)
+    requires a.len() == m * n && k <= m && k <= n && blocks.len() == k * 32
+    requires top <= end && end <= k && end - top <= 32 && fits(r, m as int, n as int)
+    ensures fits(r, m as int, n as int)
+{
+    proof {
+        rows_fit(top as int, end as int, k as int, 32);
+    }
+    let h = end - top;
+    let part = Strip { cols: n, left: end };
+    orient(&blocks[top * 32..end * 32], h, true, &mut r.turn.data);
+    apply_block(
+        &r.v.data,
+        &r.turned.data,
+        m,
+        top,
+        h,
+        &r.turn.data,
+        &mut a,
+        part,
+        n - end,
+        &mut r.w.data,
+        &mut r.z.data,
+        n,
+    );
+}
+
+pub fn reduce(a: &mut [f64], m: usize, n: usize, k: usize, blocks: &mut [f64]) -> Result<
+    (),
+    Error,
+> {
+    let mut r = room(m, n)?;
+    let mut column = filled(m, 0.0)?;
+    let mut line = filled(n, 0.0)?;
+    reduce_all(&mut a, m, n, k, &mut blocks, &mut r, &mut column, &mut line);
+    Ok(())
+}
+
+fn reduce_all(
+    a: &mut [f64],
+    m: usize,
+    n: usize,
+    k: usize,
+    blocks: &mut [f64],
+    r: &mut Room,
+    column: &mut [f64],
+    line: &mut [f64],
+)
+    requires a.len() == m * n && k <= m && k <= n && blocks.len() == k * 32
+    requires fits(r, m as int, n as int) && column.len() == m && line.len() == n
+{
+    let mut top: usize = 0;
+    while top < k
+        invariant top <= k
+        invariant fits(r, m as int, n as int)
+        decreases k - top
+    {
+        let end = step_end(top, PANEL, k);
+        reduce_block(&mut a, m, n, k, top, end, &mut blocks, &mut r, &mut column, &mut line);
+        top = end;
+    }
+}
+
+pub fn form_blocks(
+    a: &[f64],
+    m: usize,
+    n: usize,
+    k: usize,
+    taus: &[f64],
+    blocks: &mut [f64],
+) -> Result<(), Error> {
+    let mut r = room(m, 0)?;
+    form_all(&a, m, n, k, &taus, &mut blocks, &mut r);
+    Ok(())
+}
+
+fn form_all(a: &[f64], m: usize, n: usize, k: usize, taus: &[f64], blocks: &mut [f64], r: &mut Room)
+    requires a.len() == m * n && k <= m && k <= n && taus.len() == k && blocks.len() == k * 32
+    requires fits(r, m as int, 0)
+{
+    let mut top: usize = 0;
+    while top < k
+        invariant top <= k
+        invariant fits(r, m as int, 0)
+        decreases k - top
+    {
+        let end = step_end(top, PANEL, k);
+        let mut some: [f64; 32] = [0.0; 32];
+        ml_matrix_cells::copy(&taus[top..end], &mut some[0..end - top]);
+        lift(&a, m, n, top, end, &mut r.v.data, &mut r.turned.data);
+        form_block(&r.v.data, &r.turned.data, m, k, top, end, &some, &mut r.g.data, &mut blocks);
+        top = end;
+    }
+}
+
+/// Apply the block `top` to `end` to the columns of `c` from `left` on.
+fn multiply_block(
+    a: &[f64],
+    m: usize,
+    n: usize,
+    k: usize,
+    top: usize,
+    end: usize,
+    blocks: &[f64],
+    transposed: bool,
+    c: &mut [f64],
+    p: usize,
+    left: usize,
+    r: &mut Room,
+)
+    requires a.len() == m * n && k <= m && k <= n && blocks.len() == k * 32 && c.len() == m * p
+    requires top <= end && end <= k && end - top <= 32 && left <= p && fits(r, m as int, p as int)
+    ensures fits(r, m as int, p as int)
+{
+    proof {
+        rows_fit(top as int, end as int, k as int, 32);
+    }
+    let h = end - top;
+    let part = Strip { cols: p, left: left };
+    lift(&a, m, n, top, end, &mut r.v.data, &mut r.turned.data);
+    orient(&blocks[top * 32..end * 32], h, transposed, &mut r.turn.data);
+    apply_block(
+        &r.v.data,
+        &r.turned.data,
+        m,
+        top,
+        h,
+        &r.turn.data,
+        &mut c,
+        part,
+        p - left,
+        &mut r.w.data,
+        &mut r.z.data,
+        p,
+    );
+}
+
+/// The block that ends at `end` starts here.
+fn block_start(end: usize) -> usize
+    requires end > 0
+    ensures result < end && end - result <= 32
+{
+    (end - 1) / PANEL * PANEL
+}
+
+/// Apply the blocks from the last to the first. With `skip` the columns before a block are
+/// left alone, because they are still zero in its rows.
+fn multiply_down(
+    a: &[f64],
+    m: usize,
+    n: usize,
+    k: usize,
+    blocks: &[f64],
+    c: &mut [f64],
+    p: usize,
+    skip: bool,
+    r: &mut Room,
+)
+    requires a.len() == m * n && k <= m && k <= n && blocks.len() == k * 32 && c.len() == m * p
+    requires fits(r, m as int, p as int) && (skip ==> k <= p)
+{
+    let mut end = k;
+    while end > 0
+        invariant end <= k
+        invariant fits(r, m as int, p as int)
+        decreases end
+    {
+        let top = block_start(end);
+        let left = if skip { top } else { 0 };
+        multiply_block(&a, m, n, k, top, end, &blocks, false, &mut c, p, left, &mut r);
+        end = top;
+    }
+}
+
+/// Apply the transposed blocks from the first to the last.
+fn multiply_up(
+    a: &[f64],
+    m: usize,
+    n: usize,
+    k: usize,
+    blocks: &[f64],
+    c: &mut [f64],
+    p: usize,
+    r: &mut Room,
+)
+    requires a.len() == m * n && k <= m && k <= n && blocks.len() == k * 32 && c.len() == m * p
+    requires fits(r, m as int, p as int)
+{
+    let mut top: usize = 0;
+    while top < k
+        invariant top <= k
+        invariant fits(r, m as int, p as int)
+        decreases k - top
+    {
+        let end = step_end(top, PANEL, k);
+        multiply_block(&a, m, n, k, top, end, &blocks, true, &mut c, p, 0, &mut r);
+        top = end;
+    }
+}
+
+pub fn multiply(
+    a: &[f64],
+    m: usize,
+    n: usize,
+    k: usize,
+    blocks: &[f64],
+    transposed: bool,
+    c: &mut [f64],
+    p: usize,
+) -> Result<(), Error> {
+    let mut r = room(m, p)?;
+    if transposed {
+        multiply_up(&a, m, n, k, &blocks, &mut c, p, &mut r);
+    } else {
+        multiply_down(&a, m, n, k, &blocks, &mut c, p, false, &mut r);
+    }
+    Ok(())
+}
+
+/// The first columns of the identity.
+fn fill_identity(q: &mut [f64], m: usize, k: usize)
+    requires q.len() == m * k && k <= m
+{
+    fill(&mut q, 0.0);
+    for i in 0..k {
+        proof {
+            cell_fits(i as int, i as int, m as int, k as int);
+        }
+        q[i * k + i] = 1.0;
+    }
+}
+
+pub fn fill_columns(
+    a: &[f64],
+    m: usize,
+    n: usize,
+    k: usize,
+    blocks: &[f64],
+    q: &mut [f64],
+) -> Result<(), Error> {
+    let mut r = room(m, k)?;
+    fill_identity(&mut q, m, k);
+    multiply_down(&a, m, n, k, &blocks, &mut q, k, true, &mut r);
+    Ok(())
+}

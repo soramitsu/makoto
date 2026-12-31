@@ -1,0 +1,640 @@
+// Checks of `ml_outlier`: the rules on one variable. The program draws columns of 13 kinds from
+// seeds, runs every rule on them, and writes data and results to `columns.txt` in the directory
+// named by argument 1. `verify.py` computes the same from the definitions in exact arithmetic.
+// Properties that need no reference are checked here.
+//
+// Without an argument the program prints a few cases, for the interpreter.
+
+mod ml_buffer;
+mod ml_check;
+mod ml_draw;
+mod ml_erf;
+mod ml_error;
+mod ml_exp;
+mod ml_extended;
+mod ml_files;
+mod ml_gamma;
+mod ml_ibeta;
+mod ml_log;
+mod ml_matrix;
+mod ml_normal;
+mod ml_outlier;
+mod ml_outlier_deviates;
+mod ml_outlier_samples;
+mod ml_outlier_single;
+mod ml_outlier_steps;
+mod ml_outlier_text;
+mod ml_random;
+mod ml_real;
+mod ml_sort;
+mod ml_special_tables;
+mod ml_stats;
+mod ml_stats_moments;
+mod ml_stats_order;
+mod ml_stats_quantile;
+mod ml_stats_robust;
+mod ml_stats_sums;
+mod ml_student;
+mod ml_sum;
+mod ml_transition;
+mod ml_trig;
+mod ml_vec;
+
+use ml_buffer::Buffer;
+use ml_check::Report;
+use ml_draw::normal;
+use ml_error::Error;
+use ml_files::write_file;
+use ml_outlier::{Cut, Flagged, Rule, Side, describe, spread};
+use ml_outlier_deviates::{
+    Deviates,
+    extreme_deviates,
+    extreme_deviates_present,
+    grubbs,
+    grubbs_present,
+    usual_most,
+};
+use ml_outlier_samples::{KINDS, column, pick, punch};
+use ml_outlier_single::{
+    hampel,
+    hampel_present,
+    largest_z,
+    modified_z,
+    modified_z_present,
+    tukey,
+    tukey_present,
+    z_scores,
+    z_scores_present,
+};
+use ml_outlier_steps::{Step, critical_value};
+use ml_outlier_text::{counts, floats, outcome, same_counts, same_floats, same_record, steps_apart};
+use ml_random::{Rng, permutation, seeded};
+use ml_real::NAN;
+use ml_stats::Estimate;
+use ml_stats_quantile::{Method, method_number};
+use ml_vec::{filled, push};
+
+fn main() -> u8
+    uses io, alloc, env, fs
+{
+    let mut text = [0u8; 1024];
+    let length = os_arg(1, &mut text);
+    let mut r = Report::new();
+    // A missing argument is -2. Any other error would run the small set unseen.
+    if length < 0 && length != -2 {
+        r.expect("argument 1 can be read", false);
+        return r.finish();
+    }
+    let done = if length > 0 { full(&mut r) } else { small(&mut r) };
+    match done {
+        Ok(_) => {}
+        Err(_) => r.expect("no error", false),
+    }
+    r.finish()
+}
+
+fn full(r: &mut Report) -> Result<(), Error>
+    uses io, alloc, env, fs
+{
+    print_bytes("the full set\n");
+    let mut b = Buffer::new();
+    for k in 0..2600usize {
+        write_case(&mut b, k, 1 + (k *% 7) % 45)?;
+    }
+    for k in 2600..2626usize {
+        write_case(&mut b, k, 3000)?;
+    }
+    critical_table(&mut b);
+    let text = b.finish()?;
+    let mut place = ml_files::argument(1)?;
+    ml_vec::extend(&mut place, "/columns.txt")?;
+    let n = write_file(&place, &text)?;
+    r.expect("the file is written", n == text.len());
+    for k in 0..400usize {
+        properties(&mut r, k)?;
+    }
+    refusals(&mut r)?;
+    names()?;
+    masked(&mut r, 2, 2000)?;
+    masked(&mut r, 3, 2000)?;
+    levels(&mut r, 20000)
+}
+
+fn small(r: &mut Report) -> Result<(), Error>
+    uses io, alloc
+{
+    print_bytes("the small set\n");
+    let mut b = Buffer::new();
+    for k in 0..26usize {
+        write_case(&mut b, k, 1 + (k *% 5) % 12)?;
+    }
+    let text = b.finish()?;
+    print_bytes(&text);
+    refusals(&mut r)
+}
+
+// ---- Cases for the script ----
+
+/// The threshold that a case asks for: which kind, and its number.
+fn chosen_cut(r: &mut Rng, usual: f64) -> Cut {
+    let k = pick(&mut r, 8);
+    let numbers = [0.0, 1.0, 2.0, 2.5];
+    let j = pick(&mut r, 4);
+    if k == 0 {
+        return Cut::Each(0.05);
+    }
+    if k == 1 {
+        return Cut::Any(0.05);
+    }
+    if k == 2 {
+        return Cut::Share(0.1);
+    }
+    if k == 3 {
+        return Cut::Share(0.25);
+    }
+    if k == 4 {
+        return Cut::At(numbers[j % 4]);
+    }
+    Cut::At(usual)
+}
+
+fn write_cut(b: &mut Buffer, cut: Cut)
+    uses alloc
+{
+    let v = match cut {
+        Cut::At(t) => [0.0, t],
+        Cut::Each(p) => [1.0, p],
+        Cut::Any(p) => [2.0, p],
+        Cut::Share(p) => [3.0, p],
+    };
+    floats(&mut b, "cut", &v);
+}
+
+fn method_of(k: usize) -> Method {
+    match method_number(k) {
+        Some(m) => m,
+        None => Method::Linear,
+    }
+}
+
+fn write_steps(b: &mut Buffer, d: &Result<Deviates, Error>) -> Result<(), Error>
+    uses alloc
+{
+    match d {
+        Ok(t) => {
+            let good = [1usize];
+            counts(&mut b, "deviates", &good);
+            ml_outlier_text::record(&mut b, &t.flagged);
+            steps_lines(&mut b, &t.steps, t.full)
+        }
+        Err(_) => {
+            let bad = [0usize];
+            counts(&mut b, "deviates", &bad);
+            Ok(())
+        }
+    }
+}
+
+fn steps_lines(b: &mut Buffer, steps: &[Step], full: bool) -> Result<(), Error>
+    uses alloc
+{
+    let mut rows: Vec<usize> = vec_new();
+    let mut statistics: Vec<f64> = vec_new();
+    let mut critical: Vec<f64> = vec_new();
+    for i in 0..steps.len() {
+        push(&mut rows, steps[i].row)?;
+        push(&mut statistics, steps[i].statistic)?;
+        push(&mut critical, steps[i].critical)?;
+    }
+    counts(&mut b, "step_rows", &rows);
+    floats(&mut b, "statistics", &statistics);
+    floats(&mut b, "critical", &critical);
+    let all = [if full { 1usize } else { 0 }];
+    counts(&mut b, "full", &all);
+    Ok(())
+}
+
+fn write_case(b: &mut Buffer, k: usize, n: usize) -> Result<(), Error>
+    uses alloc
+{
+    let mut r = seeded(k as u64 +% 100);
+    let kind = k % KINDS;
+    let mut xs = column(kind, n, &mut r)?;
+    let gaps = pick(&mut r, 3);
+    if gaps == 0 {
+        punch(&mut xs, 8, &mut r);
+    }
+    let head = [k, kind, n];
+    counts(&mut b, "case", &head);
+    floats(&mut b, "x", &xs);
+    let cut = chosen_cut(&mut r, 3.0);
+    write_cut(&mut b, cut);
+    let a = z_scores_present(&xs, Estimate::Sample, cut);
+    outcome(&mut b, "z_sample", &a);
+    let p = z_scores_present(&xs, Estimate::Population, cut);
+    outcome(&mut b, "z_population", &p);
+    let c = modified_z_present(&xs, cut);
+    outcome(&mut b, "modified", &c);
+    let h = hampel_present(&xs, cut);
+    outcome(&mut b, "hampel", &h);
+    let m = 1 + (k / KINDS) % 9;
+    let way = [m];
+    counts(&mut b, "method", &way);
+    let fence = chosen_cut(&mut r, 1.5);
+    write_cut(&mut b, fence);
+    let t = tukey_present(&xs, method_of(m), fence);
+    outcome(&mut b, "tukey", &t);
+    let alphas = [0.05, 0.01, 0.2, 0.5];
+    let j = pick(&mut r, 4);
+    let alpha = [alphas[j % 4]];
+    floats(&mut b, "alpha", &alpha);
+    let g = grubbs_present(&xs, Side::Both, alpha[0]);
+    write_steps(&mut b, &g)?;
+    let low = grubbs_present(&xs, Side::Low, alpha[0]);
+    write_steps(&mut b, &low)?;
+    let high = grubbs_present(&xs, Side::High, alpha[0]);
+    write_steps(&mut b, &high)?;
+    let some = pick(&mut r, n);
+    let most = if n > 100 { 12usize } else { some +% 1 };
+    let limit = [most];
+    counts(&mut b, "most", &limit);
+    let e = extreme_deviates_present(&xs, most, alpha[0]);
+    write_steps(&mut b, &e)
+}
+
+/// Critical values for many sizes and levels.
+fn critical_table(b: &mut Buffer)
+    uses alloc
+{
+    let alphas = [0.5, 0.1, 0.05, 0.01, 0.001, 1e-9];
+    let sizes = [3usize, 4, 5, 6, 7, 8, 9, 10, 12, 15, 20, 25, 30, 54, 100, 101, 1000, 1001];
+    for i in 0..sizes.len() {
+        let one = [sizes[i]];
+        counts(&mut b, "size", &one);
+        let mut both = [0.0; 6];
+        let mut single = [0.0; 6];
+        for j in 0..6usize {
+            both[j] = critical_value(sizes[i], alphas[j], Side::Both);
+            single[j] = critical_value(sizes[i], alphas[j], Side::High);
+        }
+        floats(&mut b, "levels", &alphas);
+        floats(&mut b, "two_sided", &both);
+        floats(&mut b, "one_sided", &single);
+    }
+}
+
+// ---- Properties ----
+
+fn scaled(xs: &[f64], times: f64, plus: f64, out: &mut [f64]) {
+    for i in 0..out.len() {
+        if i < xs.len() {
+            out[i] = xs[i] * times + plus;
+        }
+    }
+}
+
+fn changed(xs: &[f64], times: f64, plus: f64) -> Result<Vec<f64>, Error>
+    uses alloc
+{
+    let mut v = filled(xs.len(), 0.0)?;
+    scaled(&xs, times, plus, &mut v);
+    Ok(v)
+}
+
+fn gather(xs: &[f64], order: &[usize], out: &mut [f64]) {
+    for i in 0..out.len() {
+        if i < order.len() && order[i] < xs.len() {
+            out[i] = xs[order[i]];
+        }
+    }
+}
+
+fn gathered(xs: &[f64], order: &[usize]) -> Result<Vec<f64>, Error>
+    uses alloc
+{
+    let mut v = filled(order.len(), 0.0)?;
+    gather(&xs, &order, &mut v);
+    Ok(v)
+}
+
+/// Whether every flag says that the score is above the threshold.
+fn consistent(f: &Flagged) -> bool {
+    let mut good: bool = f.scores.len() == f.flags.len();
+    let mut n: usize = 0;
+    for i in 0..f.scores.len() {
+        if i < f.flags.len() {
+            good = good && f.flags[i] == (f.scores[i] > f.threshold);
+            if f.flags[i] {
+                n = n +% 1;
+            }
+        }
+    }
+    good && n == f.rows.len()
+}
+
+/// The five records of a column, with thresholds that flag something.
+struct Five {
+    z: Flagged,
+    modified: Flagged,
+    hampel: Flagged,
+    fences: Flagged,
+    deviates: Flagged,
+}
+
+fn five(xs: &[f64]) -> Result<Five, Error>
+    uses alloc
+{
+    let z = z_scores(&xs, Estimate::Sample, Cut::At(2.0))?;
+    let m = modified_z(&xs, Cut::At(2.5))?;
+    let h = hampel(&xs, Cut::Any(0.2))?;
+    let t = tukey(&xs, Method::Linear, Cut::At(1.0))?;
+    let mut e = extreme_deviates(&xs, 5, 0.2)?;
+    let limits = e.flagged.limits;
+    let empty = ml_outlier::above(Rule::ModifiedZ, vec_new(), Cut::At(0.0), 0.0, limits)?;
+    let d = mem_replace(&mut e.flagged, empty);
+    Ok(Five { z: z, modified: m, hampel: h, fences: t, deviates: d })
+}
+
+fn properties(r: &mut Report, k: usize) -> Result<(), Error>
+    uses io, alloc
+{
+    let mut g = seeded(k as u64 +% 90000);
+    let kinds = [0usize, 1, 2, 8, 10, 12];
+    let kind = kinds[k % 6];
+    let whole = kind == 1 || kind == 10;
+    let more = pick(&mut g, 60);
+    let n = more +% 10;
+    let xs = column(kind, n, &mut g)?;
+    let a = five(&xs)?;
+    r.expect("a flag of z scores is a score above the threshold", consistent(&a.z));
+    r.expect("a flag of modified z scores", consistent(&a.modified));
+    r.expect("a flag of the Hampel identifier", consistent(&a.hampel));
+    r.expect("a flag of Tukey's fences", consistent(&a.fences));
+    let four = changed(&xs, 4.0, 0.0)?;
+    let b = five(&four)?;
+    r.expect("four times the data, z", same_record(&a.z, &b.z));
+    r.expect("four times the data, modified z", same_record(&a.modified, &b.modified));
+    r.expect("four times the data, Hampel", same_record(&a.hampel, &b.hampel));
+    r.expect("four times the data, Tukey", same_record(&a.fences, &b.fences));
+    r.expect("four times the data, deviates", same_record(&a.deviates, &b.deviates));
+    let turned = changed(&xs, -1.0, 0.0)?;
+    let c = five(&turned)?;
+    r.expect("negative data, z", same_record(&a.z, &c.z));
+    r.expect("negative data, modified z", same_record(&a.modified, &c.modified));
+    r.expect("negative data, Tukey", same_record(&a.fences, &c.fences));
+    r.expect("negative data, deviates", same_record(&a.deviates, &c.deviates));
+    if whole {
+        // Whole numbers move without a rounding error.
+        let moved = changed(&xs, 1.0, 1000.0)?;
+        let d = five(&moved)?;
+        r.expect("shifted data, z", steps_apart(&a.z.scores, &d.z.scores) <= 1);
+        r.expect("shifted data, modified z", same_record(&a.modified, &d.modified));
+        r.expect("shifted data, Tukey", same_record(&a.fences, &d.fences));
+        r.expect("shifted data, deviates", same_counts(&a.deviates.rows, &d.deviates.rows));
+    }
+    let order = permutation(n, &mut g)?;
+    let mixed = gathered(&xs, &order)?;
+    let e = five(&mixed)?;
+    let z = gathered(&a.z.scores, &order)?;
+    r.expect("rows in another order, z", steps_apart(&z, &e.z.scores) <= 1);
+    let m = gathered(&a.modified.scores, &order)?;
+    r.expect("rows in another order, modified z", same_floats(&m, &e.modified.scores));
+    let t = gathered(&a.fences.scores, &order)?;
+    r.expect("rows in another order, Tukey", same_floats(&t, &e.fences.scores));
+    if !whole {
+        // Without equal values the deviates name the same values.
+        let s = gathered(&a.deviates.scores, &order)?;
+        r.expect("rows in another order, deviates", steps_apart(&s, &e.deviates.scores) <= 1);
+        r.expect("as many deviates", a.deviates.rows.len() == e.deviates.rows.len());
+    }
+    holes(&mut r, &xs, &mut g)
+}
+
+/// Missing values change nothing for the other rows.
+fn holes(r: &mut Report, xs: &[f64], g: &mut Rng) -> Result<(), Error>
+    uses io, alloc
+{
+    let n = xs.len() +% 7;
+    let kept = ml_random::permutation(n, &mut g)?;
+    let mut own = filled(n, false)?;
+    choose(&kept, xs.len(), &mut own);
+    let rows = ml_outlier::listed(&own)?;
+    let mut wide = filled(n, NAN)?;
+    scatter(&xs, &rows, &mut wide);
+    let z = z_scores(&xs, Estimate::Sample, Cut::Any(0.1))?;
+    let zs = spread(&z, &rows, n)?;
+    let zp = z_scores_present(&wide, Estimate::Sample, Cut::Any(0.1))?;
+    r.expect("missing values, z", same_record(&zs, &zp) && zp.missing == 7);
+    let t = tukey(&xs, Method::Hazen, Cut::Share(0.1))?;
+    let ts = spread(&t, &rows, n)?;
+    let tp = tukey_present(&wide, Method::Hazen, Cut::Share(0.1))?;
+    r.expect("missing values, Tukey", same_record(&ts, &tp));
+    let m = modified_z(&xs, Cut::Each(0.05))?;
+    let ms = spread(&m, &rows, n)?;
+    let mp = modified_z_present(&wide, Cut::Each(0.05))?;
+    r.expect("missing values, modified z", same_record(&ms, &mp));
+    Ok(())
+}
+
+fn choose(order: &[usize], count: usize, out: &mut [bool]) {
+    for i in 0..order.len() {
+        if i < count && order[i] < out.len() {
+            out[order[i]] = true;
+        }
+    }
+}
+
+fn scatter(xs: &[f64], rows: &[usize], out: &mut [f64]) {
+    for i in 0..rows.len() {
+        if i < xs.len() && rows[i] < out.len() {
+            out[rows[i]] = xs[i];
+        }
+    }
+}
+
+fn refused(f: Result<Flagged, Error>) -> bool {
+    match f {
+        Ok(_) => false,
+        Err(_) => true,
+    }
+}
+
+fn refused_steps(f: Result<Deviates, Error>) -> bool {
+    match f {
+        Ok(_) => false,
+        Err(_) => true,
+    }
+}
+
+/// The first number.
+fn first_of(xs: &[f64]) -> f64 {
+    if xs.len() > 0 { xs[0] } else { NAN }
+}
+
+fn refusals(r: &mut Report) -> Result<(), Error>
+    uses io, alloc
+{
+    let gap = [1.0, NAN, 2.0, 5.0];
+    let wild = [1.0, ml_real::INFINITY, 2.0, 5.0];
+    let good = [1.0, 3.0, 2.0, 5.0];
+    let one = [1.0];
+    let none: [f64; 0] = [];
+    let at = Cut::At(3.0);
+    r.expect("a NaN is refused", refused(z_scores(&gap, Estimate::Sample, at)));
+    r.expect("a NaN is refused by Hampel", refused(hampel(&gap, at)));
+    r.expect("a NaN is refused by Tukey", refused(tukey(&gap, Method::Linear, at)));
+    r.expect("a NaN is refused by Grubbs", refused_steps(grubbs(&gap, Side::Both, 0.05)));
+    r.expect("an infinity is refused", refused(modified_z_present(&wild, at)));
+    r.expect("no values", refused(modified_z(&none, at)));
+    r.expect("no values for z", refused(z_scores_present(&none, Estimate::Population, at)));
+    r.expect("one value for a sample", refused(z_scores(&one, Estimate::Sample, at)));
+    r.expect("one value for a population", !refused(z_scores(&one, Estimate::Population, at)));
+    r.expect("one value for Tukey", !refused(tukey(&one, Method::Linear, at)));
+    r.expect("a negative threshold", refused(modified_z(&good, Cut::At(-1.0))));
+    r.expect("a threshold that is a NaN", refused(modified_z(&good, Cut::At(NAN))));
+    r.expect("a probability of 1", refused(modified_z(&good, Cut::Each(1.0))));
+    r.expect("a share of 1", refused(modified_z(&good, Cut::Share(1.0))));
+    r.expect("no outliers allowed", refused_steps(extreme_deviates(&good, 0, 0.05)));
+    r.expect("two of four allowed", !refused_steps(extreme_deviates(&good, 2, 0.05)));
+    r.expect("three of four allowed", refused_steps(extreme_deviates(&good, 3, 0.05)));
+    r.expect("a level of 0", refused_steps(extreme_deviates(&good, 1, 0.0)));
+    r.expect("two values for Grubbs", refused_steps(grubbs(&good[0..2], Side::Low, 0.05)));
+    // Of ten values none reaches 3, whatever they are, and one of eleven can.
+    let mut ten = [0.0; 11];
+    ten[0] = 1e9;
+    let a = z_scores(&ten[0..10], Estimate::Sample, at)?;
+    let b = z_scores(&ten, Estimate::Sample, at)?;
+    r.expect("one wild value in ten", a.rows.len() == 0);
+    r.expect("one wild value in eleven", b.rows.len() == 1);
+    let reach = [largest_z(10, Estimate::Sample), largest_z(11, Estimate::Sample)];
+    let seen = [first_of(&a.scores), first_of(&b.scores)];
+    r.expect("the largest z score", steps_apart(&reach, &seen) <= 2);
+    r.expect("a tenth of the values", usual_most(5) == 1 && usual_most(5000) == 100);
+    Ok(())
+}
+
+/// Print the phrase of every rule.
+fn names() -> Result<(), Error>
+    uses io, alloc
+{
+    let rules = [
+        Rule::ZScore(Estimate::Sample),
+        Rule::ZScore(Estimate::Population),
+        Rule::ModifiedZ,
+        Rule::Hampel,
+        Rule::Tukey(Method::Linear),
+        Rule::Grubbs(Side::Both),
+        Rule::Grubbs(Side::Low),
+        Rule::Grubbs(Side::High),
+        Rule::ExtremeDeviates(10),
+        Rule::Mahalanobis,
+        Rule::RobustMahalanobis(60),
+        Rule::LocalOutlierFactor(20),
+        Rule::NeighbourDistance(5),
+        Rule::IsolationForest(100),
+    ];
+    for i in 0..rules.len() {
+        let mut b = Buffer::new();
+        b.text("rule: ");
+        describe(&mut b, rules[i]);
+        b.byte(10);
+        let text = b.finish()?;
+        print_bytes(&text);
+    }
+    Ok(())
+}
+
+// ---- Behaviour on normal data ----
+
+fn fill_normal(xs: &mut [f64], r: &mut Rng) {
+    for i in 0..xs.len() {
+        let x = normal(&mut r);
+        xs[i] = x;
+    }
+}
+
+/// Values near 7 at the end of `xs`.
+fn plant(xs: &mut [f64], count: usize) {
+    for i in 0..xs.len() {
+        if i < count {
+            xs[i] = 7.0 + 0.25 * (i as% f64);
+        }
+    }
+}
+
+/// The first `count` rows and no other.
+fn exactly_first(rows: &[usize], count: usize) -> bool {
+    let mut good: bool = rows.len() == count;
+    for i in 0..rows.len() {
+        good = good && rows[i] == i;
+    }
+    good
+}
+
+/// Among 18 normal values stand `count` more between 7 and 7.5. How often do Grubbs' test and
+/// the ESD procedure see them?
+fn masked(r: &mut Report, count: usize, sets: usize) -> Result<(), Error>
+    uses io, alloc
+{
+    let mut silent: usize = 0;
+    let mut found: usize = 0;
+    let mut both: usize = 0;
+    for k in 0..sets {
+        let mut g = seeded(k as u64 +% 500000);
+        let mut xs = filled(18 +% count, 0.0)?;
+        fill_normal(&mut xs, &mut g);
+        plant(&mut xs, count);
+        let one = grubbs(&xs, Side::Both, 0.05)?;
+        let many = extreme_deviates(&xs, 6, 0.05)?;
+        let none = one.flagged.rows.len() == 0;
+        let all = exactly_first(&many.flagged.rows, count);
+        silent = if none { silent +% 1 } else { silent };
+        found = if all { found +% 1 } else { found };
+        both = if none && all { both +% 1 } else { both };
+    }
+    let mut b = Buffer::new();
+    b.uint(count as u64);
+    b.text(" planted outliers in ");
+    b.uint(sets as u64);
+    b.text(" sets of 18 normal values: Grubbs finds none in ");
+    b.uint(silent as u64);
+    b.text(", the ESD procedure finds exactly these in ");
+    b.uint(found as u64);
+    b.text(", both hold in ");
+    b.uint(both as u64);
+    b.byte(10);
+    let text = b.finish()?;
+    print_bytes(&text);
+    r.expect("the ESD procedure finds what masks itself", both > sets / 4);
+    Ok(())
+}
+
+/// How often normal data without outliers get a flag at the level 0.05.
+fn levels(r: &mut Report, sets: usize) -> Result<(), Error>
+    uses io, alloc
+{
+    let mut single: usize = 0;
+    let mut several: usize = 0;
+    for k in 0..sets {
+        let mut g = seeded(k as u64 +% 700000);
+        let mut xs = filled(30, 0.0)?;
+        fill_normal(&mut xs, &mut g);
+        let one = grubbs(&xs, Side::Both, 0.05)?;
+        let many = extreme_deviates(&xs, 3, 0.05)?;
+        single = if one.flagged.rows.len() > 0 { single +% 1 } else { single };
+        several = if many.flagged.rows.len() > 0 { several +% 1 } else { several };
+    }
+    let mut b = Buffer::new();
+    b.uint(sets as u64);
+    b.text(" sets of 30 normal values at the level 0.05: a flag by Grubbs in ");
+    b.uint(single as u64);
+    b.text(", by the ESD procedure for up to 3 in ");
+    b.uint(several as u64);
+    b.byte(10);
+    let text = b.finish()?;
+    print_bytes(&text);
+    // Four standard deviations of the count about 5 %.
+    let share = single as% f64 / (sets as% f64);
+    r.expect("the level of Grubbs' test", share > 0.044 && share < 0.056);
+    Ok(())
+}

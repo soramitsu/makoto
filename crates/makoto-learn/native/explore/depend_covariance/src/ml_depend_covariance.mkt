@@ -1,0 +1,286 @@
+use ml_depend_centred::{Centred, centred, centred_as, complete};
+use ml_depend_weight::{Weight, weight};
+use ml_matrix::zeros;
+use ml_matrix_cells::cell_fits;
+use ml_matrix_gram::fill_gram;
+use ml_matrix_parts::take_rows;
+use ml_real::{INFINITY, clamp, ldexp};
+use ml_vec::filled;
+use ml_vector::all_finite;
+
+pub fn shrinkage_default() -> Shrinkage {
+    Shrinkage { target: Target::Identity, rule: Rule::LedoitWolf, standardized: false }
+}
+
+/// `2^-52`.
+const ROUNDING: f64 = 2.220446049250313e-16;
+
+pub fn spectrum(a: &Matrix) -> Result<Spectrum, Error> {
+    let e = ml_eigen::values(&a)?;
+    let n = e.values.len();
+    if n == 0 {
+        return Ok(Spectrum { least: 1.0, largest: 1.0, condition: 1.0, converged: true });
+    }
+    let largest = e.values[0];
+    let least = e.values[n - 1];
+    let clear = least > n as% f64 * ROUNDING * largest;
+    Ok(
+        Spectrum {
+            least: least,
+            largest: largest,
+            condition: if clear { largest / least } else { INFINITY },
+            converged: e.converged,
+        },
+    )
+}
+
+/// The factors that bring the columns to their common units: powers of two beside the largest unit,
+/// or the inverse standard deviations. `Error::Domain` for a constant column in the second case.
+fn factors(c: &Centred, gram: &[f64], standardized: bool, f: &mut [f64]) -> Result<(), Error>
+    requires gram.len() == f.len() * f.len() && c.exponents.len() == f.len()
+    ensures f.len() == old(f).len()
+{
+    let n = f.len();
+    let top = largest_exponent(&c.exponents);
+    let free = c.z.rows as% f64 - 1.0;
+    let mut flat = false;
+    for j in 0..n
+        invariant f.len() == n
+    {
+        proof {
+            cell_fits(j as int, j as int, n as int, n as int);
+        }
+        let own = gram[j * n + j];
+        if standardized {
+            if own > 0.0 {
+                f[j] = f64_sqrt(free / own);
+            } else {
+                flat = true;
+            }
+        } else {
+            f[j] = ldexp(1.0, c.exponents[j] -% top);
+        }
+    }
+    if flat { Err(Error::Domain) } else { Ok(()) }
+}
+
+fn largest_exponent(e: &[i32]) -> i32 {
+    let mut top: i32 = -10000;
+    for j in 0..e.len() {
+        if e[j] > top {
+            top = e[j];
+        }
+    }
+    top
+}
+
+/// What the elements of the result are made of.
+#[derive(Copy)]
+struct Mixture {
+    target: Target,
+    /// The weight of the target and that of the sample.
+    w: f64,
+    rest: f64,
+    level: f64,
+    divisor: f64,
+    /// Whether columns are divided by their deviations, for `Identity` before the result returns to
+    /// the units of the data.
+    standardized: bool,
+    /// The exponent of the common unit.
+    top: i32,
+}
+
+/// The covariance of two different columns in the product of their units.
+fn between(m: Mixture, xy: f64, xx: f64, yy: f64) -> f64 {
+    let own = m.rest * (xy / m.divisor);
+    match m.target {
+        Target::Correlation => own + m.w * m.level * (f64_sqrt(xx) * f64_sqrt(yy) / m.divisor),
+        _ => own,
+    }
+}
+
+/// The correlation of two columns that vary.
+fn coefficient(m: Mixture, xy: f64, xx: f64, yy: f64) -> f64 {
+    let r = clamp(xy / f64_sqrt(xx) / f64_sqrt(yy), -1.0, 1.0);
+    match m.target {
+        Target::Correlation => m.rest * r + m.w * m.level,
+        _ => m.rest * r,
+    }
+}
+
+/// The variance of a column with the exponent `e` in the units of the data.
+fn variance(m: Mixture, own: f64, e: i32) -> f64 {
+    let s = own / m.divisor;
+    match m.target {
+        Target::Identity => {
+            if m.standardized {
+                ldexp(s, 2 *% e)
+            } else {
+                ldexp(m.rest * s, 2 *% e) + ldexp(m.w * m.level, 2 *% m.top)
+            }
+        }
+        _ => ldexp(s, 2 *% e),
+    }
+}
+
+/// Write the covariances, or the correlations, to `out`.
+fn mix(gram: &[f64], n: usize, e: &[i32], m: Mixture, related: bool, out: &mut [f64])
+    requires gram.len() == n * n && out.len() == n * n && e.len() == n
+    ensures out.len() == old(out).len()
+{
+    for i in 0..n
+        invariant out.len() == n * n
+    {
+        proof {
+            cell_fits(i as int, i as int, n as int, n as int);
+        }
+        let xx = gram[i * n + i];
+        out[i * n + i] = if related { 1.0 } else { variance(m, xx, e[i]) };
+        for j in i + 1..n
+            invariant out.len() == n * n
+        {
+            proof {
+                cell_fits(i as int, j as int, n as int, n as int);
+                cell_fits(j as int, i as int, n as int, n as int);
+                cell_fits(j as int, j as int, n as int, n as int);
+            }
+            let xy = gram[i * n + j];
+            let yy = gram[j * n + j];
+            let v = if related {
+                coefficient(m, xy, xx, yy)
+            } else {
+                ldexp(between(m, xy, xx, yy), e[i] +% e[j])
+            };
+            out[i * n + j] = v;
+            out[j * n + i] = v;
+        }
+    }
+}
+
+/// Everything about a result but its matrix and its means.
+#[derive(Copy)]
+struct Parts {
+    w: Weight,
+    shrinkage: f64,
+    level: f64,
+    used: usize,
+}
+
+/// Fill `gram` and `out` for the centred table.
+fn estimated(
+    c: &Centred,
+    rows: usize,
+    n: usize,
+    o: Shrinkage,
+    related: bool,
+    gram: &mut [f64],
+    out: &mut [f64],
+) -> Result<Parts, Error>
+    uses alloc
+    requires centred_as(c, rows as int, n as int)
+    requires gram.len() == n * n && out.len() == n * n
+    ensures gram.len() == old(gram).len()
+    ensures out.len() == old(out).len()
+{
+    fill_gram(&c.z.data, rows, n, &mut gram);
+    let standardized = o.standardized || related;
+    let mut f = filled(n, 0.0)?;
+    factors(&c, &gram, standardized, &mut f)?;
+    let w = weight(&c.z.data, rows, n, &gram, &f, o.target, o.rule)?;
+    let held = clamp(w.wanted, 0.0, 1.0) + 0.0;
+    let top = largest_exponent(&c.exponents);
+    let m = Mixture {
+        target: o.target,
+        w: held,
+        rest: 1.0 - held,
+        level: w.level,
+        divisor: rows as% f64 - 1.0,
+        standardized: standardized,
+        top: top,
+    };
+    mix(&gram, n, &c.exponents, m, related, &mut out);
+    let level = match o.target {
+        Target::Identity => if standardized { w.level } else { ldexp(w.level, 2 *% top) },
+        _ => w.level,
+    };
+    Ok(Parts { w: w, shrinkage: held, level: level, used: rows })
+}
+
+fn joined(values: Matrix, means: Vec<f64>, p: Parts, s: Spectrum, cols: usize) -> Covariance
+    requires shaped(values, cols as int, cols as int) && means.len() == cols
+    ensures covers(result, cols as int)
+{
+    Covariance {
+        values: values,
+        means: means,
+        shrinkage: p.shrinkage,
+        wanted: p.w.wanted,
+        level: p.level,
+        spectrum: s,
+        used: p.used,
+        missing: 0,
+    }
+}
+
+fn computed(x: &Matrix, o: Shrinkage, related: bool) -> Result<Covariance, Error>
+    uses alloc
+    ensures match result {
+        Ok(c) => covers(c, x.cols as int),
+        Err(_) => true,
+    }
+{
+    let mut c = centred(&x)?;
+    let n = x.cols;
+    let mut gram = zeros(n, n)?;
+    let mut out = zeros(n, n)?;
+    let p = estimated(&c, x.rows, n, o, related, &mut gram.data, &mut out.data)?;
+    if !all_finite(&out.data) {
+        return Err(Error::Domain);
+    }
+    let s = spectrum(&out)?;
+    let means = mem_replace(&mut c.means, vec_new());
+    proof {
+        assert shaped(out, n as int, n as int);
+    }
+    Ok(joined(out, means, p, s, n))
+}
+
+pub fn covariance(x: &Matrix, o: Shrinkage) -> Result<Covariance, Error> {
+    computed(&x, o, false)
+}
+
+pub fn correlation(x: &Matrix, o: Shrinkage) -> Result<Covariance, Error> {
+    computed(&x, o, true)
+}
+
+fn noted(c: Covariance, missing: usize, cols: usize) -> Covariance
+    requires covers(c, cols as int)
+    ensures covers(result, cols as int)
+{
+    let mut own = c;
+    own.missing = missing;
+    own
+}
+
+fn computed_present(x: &Matrix, o: Shrinkage, related: bool) -> Result<Covariance, Error>
+    uses alloc
+    ensures match result {
+        Ok(c) => covers(c, x.cols as int),
+        Err(_) => true,
+    }
+{
+    let kept = complete(&x)?;
+    let part = take_rows(&x, &kept)?;
+    match computed(&part, o, related) {
+        Ok(c) => Ok(noted(c, x.rows -% kept.len(), x.cols)),
+        Err(e) => Err(e),
+    }
+}
+
+pub fn covariance_present(x: &Matrix, o: Shrinkage) -> Result<Covariance, Error> {
+    computed_present(&x, o, false)
+}
+
+pub fn correlation_present(x: &Matrix, o: Shrinkage) -> Result<Covariance, Error> {
+    computed_present(&x, o, true)
+}

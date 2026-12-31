@@ -1,0 +1,745 @@
+use learn_minimize_big_curve::{local, miss, minimizer, parabola, rebase, recognize, value};
+use learn_minimize_big_int::{abs, ascending, bits, clamp, max, min, shl};
+use learn_minimize_big_knots::{Kink, at, best, find, halve, has, is_flat, kink, slope, straight};
+use learn_minimize_big_shared::{many, put_at};
+
+#[derive(Copy)]
+enum Model {
+    Curve,
+    Kink,
+}
+
+/// A curve and where it is lowest.
+#[derive(Copy)]
+struct Bend {
+    curve: Curve,
+    aim: Option<Aim>,
+}
+
+fn move_all(k: &mut [Knot], t: BigInt, rise: BigInt)
+    ensures k.len() == old(k).len()
+{
+    for i in 0..k.len()
+        invariant k.len() == old(k).len()
+    {
+        let x: Knot = k[i];
+        k[i] = Knot { t: x.t - t, y: x.y + rise };
+    }
+}
+
+fn positions(k: &[Knot], out: &mut [BigInt])
+    requires out.len() == k.len()
+    ensures out.len() == old(out).len()
+{
+    for i in 0..k.len()
+        invariant out.len() == k.len() && out.len() == old(out).len()
+    {
+        out[i] = k[i].t;
+    }
+}
+
+fn gather(k: &[Knot], order: &[usize], out: &mut [Knot])
+    requires out.len() == k.len() && order.len() == k.len()
+    ensures out.len() == old(out).len()
+{
+    for i in 0..order.len()
+        invariant out.len() == k.len() && out.len() == old(out).len()
+    {
+        let j: usize = order[i];
+        if j < k.len() {
+            out[i] = k[j];
+        }
+    }
+}
+
+/// Whether the curve passes through the best knot and its neighbors.
+fn fits(k: &[Knot], b: usize, c: Curve) -> bool {
+    let from: usize = if b > 0 { b - 1 } else { 0 };
+    for i in 0..3usize {
+        let j: usize = from +% i;
+        if j < k.len() && j <= b +% 1 && value(c, k[j].t) != k[j].y {
+            return false;
+        }
+    }
+    true
+}
+
+fn fit(k: &[Knot], b: usize) -> Option<Curve>
+    ensures k.len() < 3 ==> result == None
+{
+    let n: usize = k.len();
+    if n < 3 {
+        return None;
+    }
+    if let Some(c) = recognize(&k, b) {
+        // A piece that ends before the adjacent knots says nothing about the minimum between
+        // them. Neither does a level part of a line that varies elsewhere.
+        if c.recognized && (c.verified || c.degree <= 4) && c.degree > 0 && fits(&k, b, c) {
+            return Some(c);
+        }
+    }
+    let m: usize = middle(n, b);
+    Some(parabola(k[m - 1], k[m], k[m + 1]))
+}
+
+/// The inner knot nearest to `b`.
+fn middle(n: usize, b: usize) -> usize
+    requires n >= 3
+    ensures 1 <= result && result < n - 1
+{
+    if b < 1 { 1 } else if b > n - 2 { n - 2 } else { b }
+}
+
+/// The model to follow before either made a forecast. A mirrored slope cannot explain a rise
+/// steeper than the descent that preceded it.
+fn untested(k: &[Knot], b: usize) -> Model {
+    let n: usize = k.len();
+    if n < 3 {
+        return Model::Curve;
+    }
+    let m: usize = middle(n, b);
+    let dl: BigInt = abs(k[m].y - k[m - 1].y);
+    let wl: BigInt = k[m].t - k[m - 1].t;
+    let dr: BigInt = abs(k[m + 1].y - k[m].y);
+    let wr: BigInt = k[m + 1].t - k[m].t;
+    let tight: BigInt = if wl < wr { dl * wr } else { dr * wl };
+    let wide: BigInt = if wl < wr { dr * wl } else { dl * wr };
+    if wide > tight { Model::Curve } else { Model::Kink }
+}
+
+/// Whether the knots in `from..to` have the value `y`.
+fn level(k: &[Knot], from: usize, to: usize, y: BigInt) -> bool
+    requires from <= to && to <= k.len()
+{
+    for i in from..to {
+        if k[i].y != y {
+            return false;
+        }
+    }
+    true
+}
+
+/// The largest change from the knots around the insertion point `i` to `y`.
+fn spread(k: &[Knot], i: usize, y: BigInt) -> BigInt {
+    let mut most: BigInt = 0;
+    if i > 0 && i - 1 < k.len() {
+        most = abs(k[i - 1].y - y);
+    }
+    if i < k.len() {
+        most = max(most, abs(k[i].y - y));
+    }
+    most
+}
+
+fn ties(k: &[Knot], i: usize, y: BigInt) -> bool {
+    (i < k.len() && k[i].y == y) || (i > 0 && i - 1 < k.len() && k[i - 1].y == y)
+}
+
+/// The score of a forecast. Any model can predict that a level continues.
+fn scored(
+    score: Option<i64>,
+    forecast: Option<BigInt>,
+    y: BigInt,
+    change: BigInt,
+    tied: bool,
+) -> Option<i64> {
+    if let Some(p) = forecast {
+        if !tied || p != y {
+            return Some(miss(p, y, change));
+        }
+    }
+    score
+}
+
+fn at_most(score: Option<i64>, limit: i64) -> bool {
+    match score {
+        Some(s) => s <= limit,
+        None => false,
+    }
+}
+
+fn poor(score: Option<i64>) -> bool {
+    match score {
+        Some(s) => s > -4,
+        None => false,
+    }
+}
+
+/// The width of the bracket around the lowest knot `b`.
+fn bracket(k: &[Knot], b: usize) -> BigInt {
+    if b >= k.len() {
+        return 0;
+    }
+    let next: usize = if b + 1 < k.len() { b + 1 } else { b };
+    let before: usize = if b > 0 { b - 1 } else { 0 };
+    k[next].t - k[before].t
+}
+
+fn aim_of(x: Option<Kink>) -> Option<Aim> {
+    match x {
+        Some(g) => g.aim,
+        None => None,
+    }
+}
+
+fn some(x: Option<BigInt>) -> bool {
+    match x {
+        Some(_) => true,
+        None => false,
+    }
+}
+
+/// `t` limited to `lo..=hi`, unless a knot is there.
+fn fresh(k: &[Knot], t: BigInt, lo: BigInt, hi: BigInt) -> Option<BigInt> {
+    let x: BigInt = clamp(t, lo, hi);
+    if has(&k, x) { None } else { Some(x) }
+}
+
+/// Whether the descent toward the end `e` keeps its pace. `a`, `m` and `e` are successive.
+fn paced(a: Knot, m: Knot, e: Knot) -> bool {
+    let before: BigInt = (a.y - m.y) * abs(e.t - m.t);
+    let after: BigInt = (m.y - e.y) * abs(m.t - a.t);
+    after >= before
+}
+
+/// Whether to expand past the last three knots at an end.
+fn hurries(k: &[Knot], up: bool) -> bool {
+    let n: usize = k.len();
+    if n < 3 {
+        return false;
+    }
+    if up { paced(k[n - 3], k[n - 2], k[n - 1]) } else { paced(k[2], k[1], k[0]) }
+}
+
+/// Extrapolate a parabola by a bounded factor.
+fn by_curve(k: &[Knot], bend: Option<Aim>) -> Option<BigInt> {
+    let aim: Aim = bend?;
+    let n: usize = k.len();
+    if n == 0 {
+        return None;
+    }
+    let first: BigInt = k[0].t;
+    let last: BigInt = k[n - 1].t;
+    let span: BigInt = (last - first) << 16;
+    Some(clamp(aim.t, first - span, last + span))
+}
+
+/// The first unmeasured neighbor of `t`.
+fn neighbor(k: &[Knot], t: BigInt, lo: BigInt, hi: BigInt) -> Option<BigInt> {
+    let above: BigInt = t + 1;
+    if above >= lo && above <= hi && !has(&k, above) {
+        return Some(above);
+    }
+    let below: BigInt = t - 1;
+    if below >= lo && below <= hi && !has(&k, below) {
+        return Some(below);
+    }
+    None
+}
+
+/// The next point past the end `b`, which is still improving toward `limit`. `grow` doublings of
+/// the measured span bound the step from below.
+fn beyond(k: &[Knot], b: usize, up: bool, limit: BigInt, grow: u64, level: BigInt) -> BigInt {
+    let n: usize = k.len();
+    if n < 2 || b >= n {
+        return limit;
+    }
+    let end: Knot = k[b];
+    let i: usize = if up && b > 0 { b - 1 } else if b + 1 < n { b + 1 } else { b };
+    let inner: Knot = k[i];
+    let mut step: BigInt = shl(k[n - 1].t - k[0].t, grow);
+    if step >= abs(limit - end.t) {
+        return limit;
+    }
+    // The distance at which this slope would cancel the current value has the scale of the
+    // objective, whatever its sign.
+    let rise: BigInt = end.y - level;
+    let run: BigInt = end.t - inner.t;
+    let fall: BigInt = inner.y - end.y;
+    if fall > 0 && bits(rise) +% bits(run) > bits(fall) +% bits(step) {
+        step = max(step, abs(rise * run) / fall);
+    }
+    if up { end.t + step } else { end.t - step }
+}
+
+impl Line {
+    pub fn new(knots: Vec<Knot>) -> Result<Line, Halt> {
+        let n: usize = knots.len();
+        let mut keys = many(n, 0BigInt)?;
+        positions(&knots, &mut keys);
+        let order = ascending(&keys)?;
+        let mut sorted = many(n, Knot { t: 0, y: 0 })?;
+        gather(&knots, &order, &mut sorted);
+        Ok(
+            Line {
+                knots: sorted,
+                wells: vec_new(),
+                fitted: false,
+                curve: None,
+                curve_score: None,
+                kink_score: None,
+                curve_forecast: None,
+                kink_forecast: None,
+                mirrored: false,
+                probing: false,
+                coarse: false,
+                misses: 0,
+                runs: 0,
+                flat: 0,
+                grain: 1,
+                level: 0,
+                stale: 0,
+                width: 0,
+            },
+        )
+    }
+
+    pub fn start(&mut self, grain: BigInt) {
+        self.grain = grain;
+    }
+
+    pub fn toward(&mut self, level: BigInt) {
+        self.level = level;
+    }
+
+    pub fn shift(&mut self, t: BigInt, rise: BigInt, level: BigInt) {
+        move_all(&mut self.knots, t, rise);
+        move_all(&mut self.wells, t, rise);
+        self.fitted = false;
+        self.curve = None;
+        self.level = level;
+    }
+
+    pub fn assume_at(&mut self, t: BigInt, y: BigInt) -> Result<(), Halt> {
+        if has(&self.knots, t) {
+            return Ok(());
+        }
+        self.curve_forecast = Some(y);
+        self.kink_forecast = Some(y);
+        self.record(t, y)
+    }
+
+    pub fn falling(&mut self) -> bool {
+        if is_flat(&self.knots) {
+            return false;
+        }
+        let b: usize = best(&self.knots);
+        if b != 0 && b +% 1 != self.knots.len() {
+            return false;
+        }
+        let aim = self.aim();
+        match aim {
+            Some(_) => false,
+            None => true,
+        }
+    }
+
+    pub fn at(&self, t: BigInt) -> Option<BigInt> {
+        at(&self.knots, t)
+    }
+
+    pub fn lowest(&self) -> Knot {
+        let b: usize = best(&self.knots);
+        if b < self.knots.len() { self.knots[b] } else { Knot { t: 0, y: 0 } }
+    }
+
+    pub fn is_flat(&self) -> bool {
+        is_flat(&self.knots)
+    }
+
+    pub fn record(&mut self, t: BigInt, y: BigInt) -> Result<(), Halt> {
+        let i: usize = find(&self.knots, t);
+        if has(&self.knots, t) {
+            return Ok(());
+        }
+        // Score both forecasts against the variation around this point.
+        let change: BigInt = spread(&self.knots, i, y);
+        let tied: bool = ties(&self.knots, i, y);
+        let exact: bool = self.curve_forecast == Some(y);
+        self.score(y, change, tied);
+        put_at(&mut self.knots, i, Knot { t: t, y: y })?;
+        self.renew(exact);
+        self.track(i);
+        Ok(())
+    }
+
+    /// Compare the forecasts with `y` and drop them.
+    fn score(&mut self, y: BigInt, change: BigInt, tied: bool)
+        ensures self.knots.len() == old(self).knots.len()
+    {
+        self.curve_score = scored(self.curve_score, self.curve_forecast, y, change, tied);
+        self.kink_score = scored(self.kink_score, self.kink_forecast, y, change, tied);
+        self.curve_forecast = None;
+        self.kink_forecast = None;
+        // Local slopes mislead on a staircase, distant ones across a jump.
+        if self.probing && tied {
+            self.coarse = true;
+        }
+        self.probing = false;
+        if poor(self.kink_score) {
+            self.misses = self.misses +% 1;
+            if self.misses == 3 {
+                self.misses = 0;
+                self.coarse = !self.coarse;
+            }
+        } else {
+            self.misses = 0;
+        }
+    }
+
+    /// Keep a polynomial that predicted the newest knot. Fitting it again takes several divisions
+    /// of the full width.
+    fn renew(&mut self, exact: bool)
+        ensures self.knots.len() == old(self).knots.len()
+    {
+        let kept: Option<Curve> = if self.fitted { self.curve } else { None };
+        self.fitted = false;
+        self.curve = None;
+        let b: usize = best(&self.knots);
+        if let Some(c) = kept {
+            if exact
+                && c.recognized
+                && c.verified
+                && fits(&self.knots, b, c)
+                && b < self.knots.len() {
+                self.curve = Some(rebase(c, self.knots[b].t));
+                self.fitted = true;
+            }
+        }
+    }
+
+    /// Track whether successive points still narrow the bracket. The newest one is at `i`.
+    fn track(&mut self, i: usize)
+        ensures self.knots.len() == old(self).knots.len()
+    {
+        let width: BigInt = bracket(&self.knots, best(&self.knots));
+        if width * 2 <= self.width || self.width == 0 || i == 0 || i +% 1 == self.knots.len() {
+            self.width = width;
+            self.stale = 0;
+        } else if at_most(self.curve_score, -8) || at_most(self.kink_score, -8) {
+            self.stale = 0;
+        } else {
+            self.stale = self.stale +% 1;
+        }
+    }
+
+    fn curve_at(&mut self, b: usize) -> Option<Curve>
+        ensures self.knots.len() == old(self).knots.len()
+    {
+        if !self.fitted {
+            self.curve = fit(&self.knots, b);
+            self.fitted = true;
+        }
+        self.curve
+    }
+
+    fn bend(&mut self, b: usize) -> Option<Bend>
+        ensures self.knots.len() == old(self).knots.len()
+    {
+        let c: Curve = self.curve_at(b)?;
+        let aim: Option<Aim> = match minimizer(c) {
+            Some(t) => Some(Aim { t: t, y: value(c, t), settled: c.recognized }),
+            None => None,
+        };
+        Some(Bend { curve: c, aim: aim })
+    }
+
+    /// Prefer an accurate model, then an untested one, then a poor one.
+    fn prefer(&self, b: usize) -> Model {
+        if self.coarse {
+            return Model::Kink;
+        }
+        match self.curve_score {
+            None => match self.kink_score {
+                None => untested(&self.knots, b),
+                Some(k) => { if k <= -8 { Model::Kink } else { Model::Curve } }
+            },
+            Some(c) => match self.kink_score {
+                None => { if c > -8 { Model::Kink } else { Model::Curve } }
+                Some(k) => { if k < c { Model::Kink } else { Model::Curve } }
+            },
+        }
+    }
+
+    fn prefers_curve(&self, b: usize) -> bool {
+        match self.prefer(b) {
+            Model::Curve => true,
+            Model::Kink => false,
+        }
+    }
+
+    pub fn aim(&mut self) -> Option<Aim> {
+        if self.knots.len() < 3 || is_flat(&self.knots) {
+            return None;
+        }
+        let b: usize = best(&self.knots);
+        let x: Bend = self.bend(b)?;
+        if x.curve.recognized || self.prefers_curve(b) {
+            return x.aim;
+        }
+        let other: Option<Aim> = aim_of(kink(&self.knots, b, self.coarse));
+        match other {
+            Some(_) => other,
+            None => x.aim,
+        }
+    }
+
+    pub fn alternative(&mut self) -> Option<Aim> {
+        if self.knots.len() < 3 || is_flat(&self.knots) {
+            return None;
+        }
+        let b: usize = best(&self.knots);
+        let x: Bend = self.bend(b)?;
+        if x.curve.recognized {
+            return None;
+        }
+        if self.prefers_curve(b) { aim_of(kink(&self.knots, b, self.coarse)) } else { x.aim }
+    }
+
+    /// The preferred model predicted the last measurement exactly. Rust calls this `trusted`,
+    /// which is a keyword here.
+    fn sure(&self) -> bool {
+        at_most(self.curve_score, -0x40000001) || at_most(self.kink_score, -0x40000001)
+    }
+
+    pub fn confirmed(&mut self) -> bool {
+        if self.knots.len() < 3 || !self.sure() {
+            return false;
+        }
+        let aim = self.aim();
+        match aim {
+            Some(a) => a.settled && has(&self.knots, a.t),
+            None => false,
+        }
+    }
+
+    pub fn smooth(&mut self) -> bool {
+        if is_flat(&self.knots) {
+            return true;
+        }
+        let b: usize = best(&self.knots);
+        let c = self.curve_at(b);
+        let recognized: bool = match c {
+            Some(x) => x.recognized,
+            None => false,
+        };
+        recognized || at_most(self.curve_score, -16)
+    }
+
+    pub fn local(&mut self, t: BigInt) -> Option<Local> {
+        let b: usize = best(&self.knots);
+        let few: bool = self.knots.len() < 3;
+        let c = self.curve_at(b);
+        if few {
+            return None;
+        }
+        match c {
+            Some(x) => Some(local(x, t)),
+            None => None,
+        }
+    }
+
+    /// Double the exponent of successive offsets and alternate directions. A change of any size
+    /// then shows which way the objective falls.
+    fn ladder(&mut self, lo: BigInt, hi: BigInt) -> Option<BigInt> {
+        let n: usize = self.knots.len();
+        if n == 0 {
+            return None;
+        }
+        let l: BigInt = self.knots[0].t;
+        let h: BigInt = self.knots[n - 1].t;
+        for _ in 0..18u32 {
+            if self.flat >= 18 {
+                return None;
+            }
+            let step: BigInt = shl(self.grain, (1u64 <<% self.flat) >> 1);
+            let up: bool = self.flat % 2 == 0;
+            self.flat = self.flat + 1;
+            let right: BigInt = min(l + step, hi);
+            let left: BigInt = max(h - step, lo);
+            // At the end of one side continue on the other.
+            let one: BigInt = if up { right } else { left };
+            let two: BigInt = if up { left } else { right };
+            if !has(&self.knots, one) {
+                return Some(one);
+            }
+            if !has(&self.knots, two) {
+                return Some(two);
+            }
+        }
+        None
+    }
+
+    /// The next point on the downhill side of an end that is still improving.
+    fn expand(&mut self, b: usize, up: bool, limit: BigInt) -> BigInt {
+        let grow: u64 = if self.runs < 12 { 1u64 <<% self.runs } else { 4096 };
+        self.runs = self.runs +% 1;
+        beyond(&self.knots, b, up, limit, grow, self.level)
+    }
+
+    fn propose(&mut self, lo: BigInt, hi: BigInt) -> Option<BigInt> {
+        let n: usize = self.knots.len();
+        if n == 0 {
+            return None;
+        }
+        if n == 1 {
+            let t: BigInt = self.knots[0].t;
+            return Some(if hi - t >= t - lo { t + self.grain } else { t - self.grain });
+        }
+        if is_flat(&self.knots) {
+            return self.ladder(lo, hi);
+        }
+        let b: usize = best(&self.knots);
+        let low: BigInt = self.knots[b].y;
+        // A tie that reaches the end still counts as descending.
+        let up: bool = level(&self.knots, b, n, low) && self.knots[n - 1].t < hi;
+        let down: bool = level(&self.knots, 0, b, low) && self.knots[0].t > lo;
+        let open: bool = up || down;
+        let end: usize = if up { n - 1 } else { 0 };
+        let far: BigInt = if up { hi } else { lo };
+        if n == 2 {
+            if !open {
+                return None;
+            }
+            let t: BigInt = self.expand(end, up, far);
+            return Some(t);
+        }
+        let x: Bend = self.bend(b)?;
+        if x.curve.recognized {
+            if let Some(aim) = x.aim {
+                let t: Option<BigInt> = fresh(&self.knots, aim.t, lo, hi);
+                if some(t) {
+                    return t;
+                }
+            }
+            if x.curve.verified {
+                if !open || aim_known(x.aim) {
+                    return None;
+                }
+                let t: BigInt = self.expand(end, up, far);
+                return Some(t);
+            }
+        }
+        // Expand while the descent keeps its pace.
+        if open && hurries(&self.knots, up) {
+            let t: BigInt = self.expand(end, up, far);
+            return Some(t);
+        }
+        // Halve the bracket if following the models has stopped narrowing it.
+        if self.stale >= 3 {
+            self.stale = 0;
+            let t: Option<BigInt> = halve(&self.knots, b);
+            if some(t) {
+                return t;
+            }
+        }
+        self.weigh(b, x.aim, open, lo, hi)
+    }
+
+    /// Follow the preferred model, then the other one, and finish by checking both neighbors.
+    fn weigh(
+        &mut self,
+        b: usize,
+        bend: Option<Aim>,
+        open: bool,
+        lo: BigInt,
+        hi: BigInt,
+    ) -> Option<BigInt> {
+        if b >= self.knots.len() {
+            return None;
+        }
+        let place: Knot = self.knots[b];
+        let gap: Option<Kink> = kink(&self.knots, b, self.coarse);
+        // For a convex objective this rules out both gaps.
+        let certain: bool = match gap {
+            Some(g) => match g.aim {
+                Some(a) => a.settled && a.y >= place.y,
+                None => false,
+            },
+            None => true,
+        };
+        let curve_first: bool = self.prefers_curve(b);
+        if !curve_first && certain && !open {
+            return if self.sure() { None } else { halve(&self.knots, b) };
+        }
+        for turn in 0..2u8 {
+            let mut t: Option<BigInt> = None;
+            if (turn == 0) == curve_first {
+                t = by_curve(&self.knots, bend);
+            } else {
+                t = self.by_kink(gap, b);
+            }
+            if let Some(x) = t {
+                let next: Option<BigInt> = fresh(&self.knots, x, lo, hi);
+                if some(next) {
+                    return next;
+                }
+            }
+        }
+        neighbor(&self.knots, place.t, lo, hi)
+    }
+
+    /// Rely on the pieces around a gap, or first measure the slope of one of them.
+    fn by_kink(&mut self, gap: Option<Kink>, b: usize) -> Option<BigInt> {
+        let g: Kink = gap?;
+        if let Some(a) = g.aim {
+            if !a.settled && !self.mirrored {
+                self.mirrored = true;
+                return Some(a.t);
+            }
+        }
+        let s: Option<BigInt> = slope(&self.knots, g.start, g.end, b, self.coarse);
+        self.probing = some(s);
+        if some(s) {
+            return s;
+        }
+        if let Some(a) = g.aim {
+            if !has(&self.knots, a.t) {
+                return Some(a.t);
+            }
+        }
+        if g.start >= self.knots.len() || g.end >= self.knots.len() {
+            return None;
+        }
+        Some((self.knots[g.start].t + self.knots[g.end].t) >> 1)
+    }
+
+    pub fn next(&mut self, min: BigInt, max: BigInt) -> Option<BigInt> {
+        if min >= max {
+            return None;
+        }
+        let x = self.propose(min, max)?;
+        let t: BigInt = clamp(x, min, max);
+        if has(&self.knots, t) {
+            return None;
+        }
+        self.expect(t);
+        Some(t)
+    }
+
+    pub fn expect(&mut self, t: BigInt) {
+        self.curve_forecast = None;
+        self.kink_forecast = None;
+        if self.knots.len() < 3 {
+            return;
+        }
+        let b: usize = best(&self.knots);
+        let fitted = self.curve_at(b);
+        let mut alone: bool = false;
+        if let Some(c) = fitted {
+            self.curve_forecast = Some(value(c, t));
+            // A recognized polynomial needs no competitor.
+            alone = c.recognized && c.verified;
+        }
+        if !alone {
+            self.kink_forecast = straight(&self.knots, t, self.coarse);
+        }
+    }
+}
+
+fn aim_known(x: Option<Aim>) -> bool {
+    match x {
+        Some(_) => true,
+        None => false,
+    }
+}

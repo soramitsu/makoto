@@ -1,0 +1,168 @@
+use ml_geometry::{Turn, turn};
+use ml_pow::{cbrt, pow};
+use ml_real::{clamp, is_nan};
+
+/// Where the curve of CIELAB becomes a straight line: `(6 / 29)^3`, and its slope there.
+const BEND: f64 = 216.0 / 24389.0;
+const SLOPE: f64 = 841.0 / 108.0;
+
+pub fn light(c: Rgba) -> Light {
+    Light { r: linear(c.r), g: linear(c.g), b: linear(c.b) }
+}
+
+fn linear(v: f64) -> f64 {
+    if v <= 0.04045 {
+        return v / 12.92;
+    }
+    pow((v + 0.055) / 1.055, 2.4)
+}
+
+pub fn encoded(x: Light, a: f64) -> Rgba {
+    Rgba { r: curved(x.r), g: curved(x.g), b: curved(x.b), a: a }
+}
+
+/// The sRGB value of an amount of light, kept to what a display shows. A NaN gives 0.
+fn curved(v: f64) -> f64 {
+    if !(v > 0.0) {
+        return 0.0;
+    }
+    if v <= 0.0031308 {
+        return v * 12.92;
+    }
+    if v >= 1.0 {
+        return 1.0;
+    }
+    1.055 * pow(v, 1.0 / 2.4) - 0.055
+}
+
+pub fn shown(x: Light) -> bool {
+    let low = -1e-6;
+    let high = 1.000001;
+    low <= x.r && x.r <= high && low <= x.g && x.g <= high && low <= x.b && x.b <= high
+}
+
+pub fn oklab(x: Light) -> Oklab {
+    let u = 0.4122214708 * x.r + 0.5363325363 * x.g + 0.0514459929 * x.b;
+    let v = 0.2119034982 * x.r + 0.6806995451 * x.g + 0.1073969566 * x.b;
+    let w = 0.0883024619 * x.r + 0.2817188376 * x.g + 0.6299787005 * x.b;
+    let l = cbrt(u);
+    let m = cbrt(v);
+    let s = cbrt(w);
+    Oklab {
+        l: 0.2104542553 * l + 0.793617785 * m - 0.0040720468 * s,
+        a: 1.9779984951 * l - 2.428592205 * m + 0.4505937099 * s,
+        b: 0.0259040371 * l + 0.7827717662 * m - 0.808675766 * s,
+    }
+}
+
+pub fn from_oklab(c: Oklab) -> Light {
+    let l = 0.9999999984505196 * c.l + 0.3963377921737677 * c.a + 0.2158037580607588 * c.b;
+    let m = 1.000000008881761 * c.l - 0.1055613423236563 * c.a - 0.0638541747717059 * c.b;
+    let s = 1.000000054672411 * c.l - 0.08948418209496574 * c.a - 1.291485537864092 * c.b;
+    let u = l * l * l;
+    let v = m * m * m;
+    let w = s * s * s;
+    Light {
+        r: 4.076741661347994 * u - 3.307711590408193 * v + 0.2309699287294279 * w,
+        g: -1.268438004092176 * u + 2.609757400663371 * v - 0.3413193963102196 * w,
+        b: -0.004196086541837079 * u - 0.7034186144594495 * v + 1.707614700930945 * w,
+    }
+}
+
+pub fn lch(l: f64, chroma: f64, degrees: f64) -> Oklab {
+    let h: Turn = turn(degrees);
+    Oklab { l: l, a: chroma * h.cos, b: chroma * h.sin }
+}
+
+// The matrix follows from the primaries and the white of sRGB, scaled to a white of 1, 1, 1.
+pub fn cielab(x: Light) -> Cielab {
+    let u = 0.4338873455660399 * x.r + 0.3762240091374988 * x.g + 0.1898886452964614 * x.b;
+    let v = 0.2126390058715103 * x.r + 0.7151686787677559 * x.g + 0.07219231536073371 * x.b;
+    let w = 0.01775004007097324 * x.r + 0.1094476208552385 * x.g + 0.8728023390737883 * x.b;
+    let f = bent(v);
+    Cielab { l: 116.0 * f - 16.0, a: 500.0 * (bent(u) - f), b: 200.0 * (f - bent(w)) }
+}
+
+fn bent(v: f64) -> f64 {
+    if v > BEND { cbrt(v) } else { v * SLOPE + 4.0 / 29.0 }
+}
+
+pub fn from_cielab(c: Cielab) -> Light {
+    let f = (c.l + 16.0) / 116.0;
+    let u = straight(f + c.a / 500.0);
+    let v = straight(f);
+    let w = straight(f - c.b / 200.0);
+    Light {
+        r: 3.080399090679464 * u - 1.537383177570094 * v - 0.543015913109371 * w,
+        g: -0.9212233588602767 * u + 1.875967501507721 * v + 0.04525585735255628 * w,
+        b: 0.05287393897036446 * u - 0.2039769588889765 * v + 1.151103019918612 * w,
+    }
+}
+
+/// The inverse of `bent`.
+fn straight(f: f64) -> f64 {
+    if f > 6.0 / 29.0 { f * f * f } else { (f - 4.0 / 29.0) / SLOPE }
+}
+
+pub fn mix(a: Rgba, b: Rgba, t: f64) -> Rgba {
+    let s = if is_nan(t) { 0.0 } else { clamp(t, 0.0, 1.0) };
+    if s == 0.0 {
+        return a;
+    }
+    if s == 1.0 {
+        return b;
+    }
+    let p = oklab(light(a));
+    let q = oklab(light(b));
+    let c = Oklab { l: p.l + s * (q.l - p.l), a: p.a + s * (q.a - p.a), b: p.b + s * (q.b - p.b) };
+    encoded(from_oklab(c), a.a + s * (b.a - a.a))
+}
+
+pub fn luminance(c: Rgba) -> f64 {
+    let x = light(c);
+    0.2126390058715103 * x.r + 0.7151686787677559 * x.g + 0.07219231536073371 * x.b
+}
+
+pub fn contrast(a: Rgba, b: Rgba) -> f64 {
+    let p = luminance(a) + 0.05;
+    let q = luminance(b) + 0.05;
+    if p > q { p / q } else { q / p }
+}
+
+pub fn readable(on: Rgba) -> Rgba {
+    let black = Rgba { r: 0.0, g: 0.0, b: 0.0, a: 1.0 };
+    let white = Rgba { r: 1.0, g: 1.0, b: 1.0, a: 1.0 };
+    if contrast(on, white) >= contrast(on, black) { white } else { black }
+}
+
+pub fn difference(a: Rgba, b: Rgba) -> f64 {
+    let p = oklab(light(a));
+    let q = oklab(light(b));
+    let l = p.l - q.l;
+    let m = p.a - q.a;
+    let n = p.b - q.b;
+    f64_sqrt(l * l + m * m + n * n)
+}
+
+// The matrices of Machado, Oliveira and Fernandes (2009) for a full loss of one kind of cone.
+pub fn seen(c: Rgba, eye: Vision) -> Rgba {
+    let x = light(c);
+    let y = match eye {
+        Vision::Protan => Light {
+            r: 0.152286 * x.r + 1.052583 * x.g - 0.204868 * x.b,
+            g: 0.114503 * x.r + 0.786281 * x.g + 0.099216 * x.b,
+            b: -0.003882 * x.r - 0.048116 * x.g + 1.051998 * x.b,
+        },
+        Vision::Deutan => Light {
+            r: 0.367322 * x.r + 0.860646 * x.g - 0.227968 * x.b,
+            g: 0.280085 * x.r + 0.672501 * x.g + 0.047413 * x.b,
+            b: -0.01182 * x.r + 0.04294 * x.g + 0.968881 * x.b,
+        },
+        Vision::Tritan => Light {
+            r: 1.255528 * x.r - 0.076749 * x.g - 0.178779 * x.b,
+            g: -0.078411 * x.r + 0.930809 * x.g + 0.147602 * x.b,
+            b: 0.004733 * x.r + 0.691367 * x.g + 0.3039 * x.b,
+        },
+    };
+    encoded(y, c.a)
+}

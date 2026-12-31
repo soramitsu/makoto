@@ -1,0 +1,189 @@
+use ml_matrix::{column, from_vec, is_valid};
+use ml_matrix_columns::{centre, column_means};
+use ml_qr::{factor_pivoted, independent};
+use ml_real::{frexp, power_of_two};
+use ml_stats::extent;
+use ml_stats_quantile::median_in_place;
+use ml_stats_robust::median_absolute_deviation;
+use ml_stats_sums::larger;
+use ml_vec::{copied, push};
+
+/// `2^980`. Differences and exact products of numbers up to here do not overflow.
+const SAFE: f64 = 1.0218702384817765e295;
+
+/// `2^-54` and `2^54`.
+const DOWN: f64 = 5.551115123125783e-17;
+const UP: f64 = 18014398509481984.0;
+
+/// `2^1000`.
+const FAR: f64 = 1.0715086071862673e301;
+
+fn within_reach(v: f64) -> f64 {
+    if v > FAR {
+        return FAR;
+    }
+    if v < -FAR { -FAR } else { v }
+}
+
+/// How a column is moved: `z = (x * factor - centre) * stretch`.
+#[derive(Copy)]
+struct Move {
+    factor: f64,
+    centre: f64,
+    stretch: f64,
+}
+
+fn stretch_column(z: &mut [f64], cols: usize, j: usize, m: Move)
+    ensures z.len() == old(z).len()
+{
+    if cols == 0 {
+        return;
+    }
+    let rows = z.len() / cols;
+    for i in 0..rows
+        invariant z.len() == old(z).len()
+    {
+        let at = (i as u128) * (cols as u128) + (j as u128);
+        if at < z.len() as u128 {
+            let k = at as usize;
+            z[k] = within_reach((z[k] * m.factor - m.centre) * m.stretch);
+        }
+    }
+}
+
+fn multiply(xs: &mut [f64], times: f64)
+    ensures xs.len() == old(xs).len()
+{
+    for i in 0..xs.len()
+        invariant xs.len() == old(xs).len()
+    {
+        xs[i] = xs[i] * times;
+    }
+}
+
+/// The centre and the exponent of one column.
+#[derive(Copy)]
+struct Place {
+    centre: f64,
+    exponent: i32,
+    way: Move,
+}
+
+/// Uses up the order of `xs`.
+fn placed(xs: &mut [f64], bulk: bool) -> Result<Place, Error>
+    uses alloc
+{
+    let e = extent(&xs)?;
+    if e.low == e.high {
+        return Err(Error::Domain);
+    }
+    let wide = larger(e.low, e.high) > SAFE;
+    let f = if wide { DOWN } else { 1.0 };
+    if wide {
+        multiply(&mut xs, f);
+    }
+    let mut size = 0.0;
+    if bulk {
+        size = median_absolute_deviation(&xs)?;
+    }
+    let c = median_in_place(&mut xs)?;
+    if size == 0.0 {
+        size = larger(e.low * f - c, e.high * f - c);
+    }
+    let own: i32 = frexp(size).exponent;
+    // `2^1023` is the largest stretch.
+    let k: i32 = if own < -1023 { -1023 } else { own };
+    let total: i32 = if wide { k +% 54 } else { k };
+    let way = Move { factor: f, centre: c, stretch: power_of_two(0 -% k) };
+    Ok(Place { centre: if wide { c * UP } else { c }, exponent: total, way: way })
+}
+
+/// The centres and exponents of all columns.
+struct Places {
+    centres: Vec<f64>,
+    exponents: Vec<i32>,
+}
+
+/// Move and stretch the columns of `data`, a copy of the elements of `x`.
+fn place_columns(x: &Matrix, bulk: bool, data: &mut [f64]) -> Result<Places, Error>
+    uses alloc
+    ensures data.len() == old(data).len()
+{
+    let mut centres: Vec<f64> = vec_new();
+    let mut exponents: Vec<i32> = vec_new();
+    for j in 0..x.cols
+        invariant data.len() == old(data).len()
+    {
+        let mut xs = column(&x, j)?;
+        let p = placed(&mut xs, bulk)?;
+        stretch_column(&mut data, x.cols, j, p.way);
+        push(&mut centres, p.centre)?;
+        push(&mut exponents, p.exponent)?;
+    }
+    Ok(Places { centres: centres, exponents: exponents })
+}
+
+fn joined(z: Matrix, places: Places, rows: usize, cols: usize) -> Prepared
+    requires shaped(z, rows as int, cols as int)
+    requires places.centres.len() == cols && places.exponents.len() == cols
+    ensures shaped(result.z, rows as int, cols as int)
+    ensures result.centres.len() == cols && result.exponents.len() == cols
+{
+    let mut own = places;
+    let centres = mem_replace(&mut own.centres, vec_new());
+    let exponents = mem_replace(&mut own.exponents, vec_new());
+    Prepared { z: z, centres: centres, exponents: exponents }
+}
+
+/// The moved table from its parts, whose sizes are checked.
+fn assembled(data: Vec<f64>, places: Places, rows: usize, cols: usize) -> Result<Prepared, Error>
+    ensures match result {
+        Ok(p) => shaped(p.z, rows as int, cols as int),
+        Err(_) => true,
+    }
+    ensures match result {
+        Ok(p) => p.centres.len() == cols && p.exponents.len() == cols,
+        Err(_) => true,
+    }
+{
+    if places.centres.len() != cols || places.exponents.len() != cols {
+        return Err(Error::Shape);
+    }
+    match from_vec(data, rows, cols) {
+        Ok(z) => Ok(joined(z, places, rows, cols)),
+        Err(e) => Err(e),
+    }
+}
+
+/// A moved copy of the elements of `x`.
+fn moved(x: &Matrix, bulk: bool, places: &mut Places) -> Result<Vec<f64>, Error>
+    uses alloc
+{
+    if !is_valid(&x) {
+        return Err(Error::Shape);
+    }
+    if x.rows == 0 || x.cols == 0 {
+        return Err(Error::Domain);
+    }
+    let mut data = copied(&x.data)?;
+    let p = place_columns(&x, bulk, &mut data)?;
+    places = p;
+    Ok(data)
+}
+
+pub fn prepared(x: &Matrix, bulk: bool) -> Result<Prepared, Error> {
+    let mut places = Places { centres: vec_new(), exponents: vec_new() };
+    let data = moved(&x, bulk, &mut places);
+    match data {
+        Ok(d) => assembled(d, places, x.rows, x.cols),
+        Err(e) => Err(e),
+    }
+}
+
+pub fn separate(z: &Matrix) -> Result<bool, Error> {
+    let mut c = ml_matrix::copied(&z)?;
+    let means = column_means(&c)?;
+    centre(&mut c, &means)?;
+    let f = factor_pivoted(&c)?;
+    independent(&f)
+}

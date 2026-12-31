@@ -1,0 +1,551 @@
+use learn_extrema_calibration::{Histogram, calibrate, histogram_of};
+use learn_extrema_key::{
+    above,
+    as_number,
+    as_signed,
+    as_unsigned,
+    bytes,
+    number,
+    same,
+    signed,
+    unsigned,
+};
+use learn_extrema_lines::{listed, same_claim};
+use learn_extrema_series::{
+    Found,
+    Goal,
+    Plan,
+    Rows,
+    Strategy,
+    fit_number,
+    fit_threshold,
+    plan,
+    search,
+    search_keys,
+    search_numbers,
+};
+use learn_extrema_types::{Claim, Direction, StopReason};
+use learn_failure::{cloned, hushed, put};
+use learn_extrema_tape::distinct;
+
+fn failed<T>(r: &Result<T, Failure>) -> bool {
+    match r {
+        Ok(_) => false,
+        Err(_) => true,
+    }
+}
+
+fn way(i: usize) -> Direction {
+    if i == 0 { Direction::Min } else { Direction::Max }
+}
+
+fn sequential(direction: Direction, budget: usize, goal: Goal) -> Plan {
+    let mut p = plan(direction, budget, goal);
+    p.strategy = Strategy::Sequential;
+    p
+}
+
+fn certain(c: Claim) -> bool {
+    same_claim(c, Claim::Deterministic { gap: 0 })
+}
+
+fn answer(t: &mut Log, index: usize) -> Result<Option<Key>, Failure>
+    uses alloc
+{
+    put(&mut t.times, index)?;
+    Ok(if index < t.keys.len() { Some(t.keys[index]) } else { None })
+}
+
+impl Rows for Log {
+    fn read(&mut self, index: usize) -> Result<Option<Key>, Failure>
+        uses io, alloc
+    {
+        let got = answer(&mut self, index);
+        match got {
+            Ok(k) => Ok(k),
+            Err(f) => Err(hushed(f)),
+        }
+    }
+}
+
+fn counted(t: &mut Counting, index: usize) -> Result<Option<Key>, Failure>
+    uses alloc
+{
+    put(&mut t.times, index)?;
+    Ok(Some(unsigned(index as u128)))
+}
+
+impl Rows for Counting {
+    fn read(&mut self, index: usize) -> Result<Option<Key>, Failure>
+        uses io, alloc
+    {
+        let got = counted(&mut self, index);
+        match got {
+            Ok(k) => Ok(k),
+            Err(f) => Err(hushed(f)),
+        }
+    }
+}
+
+fn big_endian_values_compare_every_bit_and_keep_the_first_measured_tie(r: &mut Report) -> Result<
+    (),
+    Failure,
+>
+    uses io, alloc
+{
+    let mut many = [0xffu8; 32];
+    many[0] = 0x7f;
+    let mut high = [0u8; 32];
+    high[0] = 0x80;
+    let mut higher = high;
+    higher[31] = 1;
+    let readings = [bytes(&many), bytes(&high), bytes(&higher), bytes(&higher)];
+
+    let mut p = sequential(Direction::Max, 4, Goal::Best);
+    let best = search_keys(p, &readings)?;
+    r.expect("the first of equal ones", best.index == 2 && same(best.key, readings[2]));
+    r.expect("a certain optimum", certain(best.claim));
+    p.goal = Goal::Threshold(Some(readings[2]));
+    let hit = search_keys(p, &readings)?;
+    r.expect("the threshold", hit.calls == 3 && hit.stop == StopReason::ThresholdReached);
+    let fitted = fit_threshold(Direction::Max, &readings, 1, 0.5)?;
+    r.expect("a fitted threshold", fitted < 4 && same(readings[fitted % 4], readings[2]));
+    p.goal = Goal::Best;
+    p.direction = Direction::Min;
+    let least = search_keys(p, &readings)?;
+    r.expect("the least", least.index == 0 && same(least.key, readings[0]));
+    Ok(())
+}
+
+fn adjacent_large_integers_remain_distinguishable(r: &mut Report) -> Result<(), Failure>
+    uses io, alloc
+{
+    let least: i128 = -170141183460469231731687303715884105728;
+    let low = sequential(Direction::Min, 3, Goal::Threshold(Some(signed(least))));
+    let some = [signed(least + 1), signed(least), signed(170141183460469231731687303715884105727)];
+    let a = search_keys(low, &some)?;
+    r.expect("signed", a.calls == 2 && as_signed(a.key) == least);
+    let most: u128 = 340282366920938463463374607431768211455;
+    let others = [unsigned(most - 1), unsigned(most), unsigned(0)];
+    let b = search_keys(sequential(Direction::Max, 3, Goal::Best), &others)?;
+    r.expect("unsigned", b.calls == 3 && as_unsigned(b.key) == most);
+    Ok(())
+}
+
+fn float_keys_match_numeric_order_including_subnormals_and_signed_zero(r: &mut Report) -> Result<
+    (),
+    Failure,
+>
+    uses io, alloc
+{
+    let largest: f64 = f64_from_bits(0x7fefffffffffffff);
+    let values = [
+        -largest,
+        -1.0,
+        f64_from_bits(0xbfefffffffffffff),
+        f64_from_bits(0x8000000000000001),
+        -0.0,
+        0.0,
+        f64_from_bits(1),
+        1.0,
+        f64_from_bits(0x3ff0000000000001),
+        largest,
+    ];
+    let mut keys: Vec<Key> = vec_new();
+    for i in 0..10usize {
+        if let Some(k) = number(values[i]) {
+            put(&mut keys, k)?;
+        }
+    }
+    r.expect("all are finite", keys.len() == 10);
+    for i in 0..keys.len() {
+        for j in 0..keys.len() {
+            if i < 10 && j < 10 {
+                r.expect("the order", above(keys[i], keys[j]) == (values[i] > values[j]));
+                r.expect("equality", same(keys[i], keys[j]) == (values[i] == values[j]));
+            }
+        }
+        if i < 10 {
+            r.expect("the value again", as_number(keys[i]) == values[i]);
+        }
+    }
+    for d in 0..2usize {
+        let zeros = [-0.0f64, 0.0];
+        let got = search_numbers(sequential(way(d), 2, Goal::Best), &zeros)?;
+        r.expect("the first zero", got.index == 0);
+    }
+    Ok(())
+}
+
+fn nonfinite_thresholds_fail_before_reads_and_bad_values_abort_immediately(r: &mut Report)
+    uses io, alloc
+{
+    for i in 0..3usize {
+        let bad: f64 = [0.0 / 0.0, 1.0 / 0.0, -1.0 / 0.0][i];
+        let mut unread = Log { keys: vec_new(), times: vec_new() };
+        let refused = search(plan(Direction::Min, 3, Goal::Threshold(number(bad))), 3, &mut unread);
+        r.expect("a bad threshold", failed(&refused) && unread.times.len() == 0);
+        let values = [0.0, bad, 1.0];
+        let stopped = search_numbers(sequential(Direction::Min, 3, Goal::Best), &values);
+        r.expect("a bad value", failed(&stopped));
+    }
+    let mut log = Log { keys: vec_new(), times: vec_new() };
+    let stopped = search(sequential(Direction::Min, 3, Goal::Best), 3, &mut log);
+    r.expect("at once", failed(&stopped) && log.times.len() == 1);
+}
+
+/// Rows that keep the record of the best one, as a caller does.
+fn retains_the_original_borrowed_or_owned_record_on_irregular_rows(r: &mut Report) -> Result<
+    (),
+    Failure,
+>
+    uses io, alloc
+{
+    let times = [3u64, 7, 991];
+    let channels = [9i128, -2, 3];
+    let mut run = learn_extrema_series::begin(sequential(Direction::Min, 3, Goal::Best), 3)?;
+    let mut kept: u64 = 0;
+    for _ in 0..4usize {
+        let row = learn_extrema_series::next(&mut run)?;
+        if let Some(i) = row {
+            if i < 3 {
+                let better = learn_extrema_series::tell(&mut run, Some(signed(channels[i])))?;
+                if better {
+                    kept = times[i];
+                }
+            }
+        }
+    }
+    let got = learn_extrema_series::finish(&run)?;
+    r.expect("the row", got.index == 1 && as_signed(got.key) == -2);
+    r.expect("its record", kept == 7);
+    Ok(())
+}
+
+fn strategy(i: usize) -> Strategy {
+    if i == 0 {
+        return Strategy::Sequential;
+    }
+    if i == 1 {
+        return Strategy::Uniform;
+    }
+    if i == 2 {
+        return Strategy::Stratified;
+    }
+    Strategy::Refined { uniform_budget: 2 }
+}
+
+fn first_best(direction: Direction, rows: &[i128; 9], times: &[usize]) -> usize {
+    let mut best: usize = usize::MAX;
+    for i in 0..times.len() {
+        let t: usize = times[i];
+        if t < 9 {
+            let better: bool = best >= 9
+                || match direction {
+                    Direction::Min => rows[t] < rows[best % 9],
+                    Direction::Max => rows[t] > rows[best % 9],
+                };
+            if better {
+                best = t;
+            }
+        }
+    }
+    best
+}
+
+fn scanned(r: &mut Report, how: Strategy, direction: Direction, budget: usize) -> Result<
+    (),
+    Failure,
+>
+    uses io, alloc
+{
+    let rows = [0i128, 256, -500, 500, 0, -500, 500, 24, -6];
+    let mut p = plan(direction, budget, Goal::Best);
+    p.strategy = how;
+    p.seed = Some(42);
+    let mut keys: Vec<Key> = vec_new();
+    for i in 0..9usize {
+        put(&mut keys, signed(rows[i]))?;
+    }
+    let mut log = Log { keys: keys, times: vec_new() };
+    let got = search(p, 9, &mut log)?;
+    let best: usize = first_best(direction, &rows, &log.times);
+    if best >= 9 {
+        r.expect("a best row", false);
+        return Ok(());
+    }
+    r.expect("calls", got.calls == (if budget < 9 { budget } else { 9 }));
+    r.expect("distinct", got.calls == log.times.len() && distinct(&log.times));
+    r.expect("the first best", got.index == best && as_signed(got.key) == rows[best]);
+    if got.calls == 9 {
+        r.expect("exhausted", got.stop == StopReason::Exhausted && certain(got.claim));
+    } else {
+        r.expect("empirical", same_claim(got.claim, Claim::Empirical));
+    }
+    p.goal = Goal::Threshold(Some(signed(rows[best])));
+    let hit = search_keys(p, &log.keys)?;
+    r.expect("a hit", hit.threshold_hit == Some(true) && hit.index == best);
+    let last: usize = hit.calls -% 1;
+    r.expect("at its first equal", last < log.times.len() && log.times[last] == best);
+    r.expect("the reason", hit.calls >= 9 || hit.stop == StopReason::ThresholdReached);
+    Ok(())
+}
+
+fn all_strategies_match_an_independent_scan_and_stop_at_the_first_equal_threshold(
+    r: &mut Report,
+) -> Result<(), Failure>
+    uses io, alloc
+{
+    // Neither zero nor 256 is a physical limit for a generic series.
+    for i in 0..4usize {
+        for d in 0..2usize {
+            scanned(&mut r, strategy(i), way(d), 1)?;
+            scanned(&mut r, strategy(i), way(d), 5)?;
+            scanned(&mut r, strategy(i), way(d), usize::MAX)?;
+        }
+    }
+    Ok(())
+}
+
+fn edge(block: usize, len: usize) -> u128 {
+    ((block as u128) *% (len as u128)) / 13
+}
+
+fn same_found(a: Found, b: Found) -> bool {
+    a.index == b.index
+        && same(a.key, b.key)
+        && a.calls == b.calls
+        && a.uniform_calls == b.uniform_calls
+        && a.stop == b.stop
+        && a.threshold_hit == b.threshold_hit
+        && a.seed == b.seed
+        && same_claim(a.claim, b.claim)
+}
+
+fn strata(r: &mut Report, len: usize) -> Result<(), Failure>
+    uses io, alloc
+{
+    let mut p = plan(Direction::Max, 13, Goal::Best);
+    p.strategy = Strategy::Stratified;
+    let mut log = Counting { times: vec_new() };
+    let got = search(p, len, &mut log)?;
+    r.expect("thirteen draws", log.times.len() == 13 && got.uniform_calls == 0);
+    r.expect("a seed", got.seed != None);
+    for block in 0..log.times.len() {
+        let i: u128 = log.times[block] as u128;
+        r.expect("one per block", edge(block, len) <= i && i < edge(block +% 1, len));
+    }
+    p.seed = got.seed;
+    let mut again = Counting { times: vec_new() };
+    let replay = search(p, len, &mut again)?;
+    let mut same_reads: bool = again.times.len() == log.times.len();
+    for i in 0..log.times.len() {
+        same_reads = same_reads && i < again.times.len() && again.times[i] == log.times[i];
+    }
+    r.expect("the same reads", same_reads);
+    r.expect("the same report", same_found(got, replay));
+    Ok(())
+}
+
+fn stratified_draws_replay_one_per_block_without_length_sized_storage(r: &mut Report) -> Result<
+    (),
+    Failure,
+>
+    uses io, alloc
+{
+    strata(&mut r, 37)?;
+    strata(&mut r, usize::MAX)
+}
+
+fn rank_reports_count_only_observations(r: &mut Report) -> Result<(), Failure>
+    uses io, alloc
+{
+    // The Rust report for two observations rounds one step below 7/16.
+    let expected = [0.25, f64_from_bits(0x3fdbffffffffffff), 0.578125, 0.68359375];
+    for j in 0..2usize {
+        let mut p = plan(Direction::Max, 6, Goal::Rank { fraction: 0.25, confidence: 0.6 });
+        p.strategy = if j == 0 {
+            Strategy::Uniform
+        } else {
+            Strategy::Refined { uniform_budget: 3 }
+        };
+        let mut run = learn_extrema_series::begin(p, 100)?;
+        let empty = learn_extrema_series::finish(&run);
+        r.expect("no report before a measurement", failed(&empty));
+        let count = if j == 0 { 4usize } else { 6usize };
+        for i in 0..count {
+            let row = learn_extrema_series::next(&mut run)?;
+            r.expect("a planned measurement", row != None);
+            if i != 0 {
+                let waiting = learn_extrema_series::finish(&run)?;
+                r.expect("a pending observation does not count", waiting.calls == i);
+            }
+            let improved = learn_extrema_series::tell(&mut run, Some(signed(5)))?;
+            let current = learn_extrema_series::finish(&run)?;
+            let again = learn_extrema_series::finish(&run)?;
+            r.expect("idempotent observation", same_found(current, again));
+            let used = if j == 1 && i >= 3 { 3usize } else { i +% 1 };
+            r.expect("uniform observations only", current.uniform_calls == used);
+            if used > 0 && used <= 4 {
+                let claim = Claim::Sampling { fraction: 0.25, confidence: expected[used - 1] };
+                r.expect("confidence for this prefix", same_claim(current.claim, claim));
+            }
+            let complete = j == 0 && i == 3;
+            r.expect(
+                "rank budget completion",
+                (current.stop == StopReason::RankBudget) == complete,
+            );
+            r.expect("first equal score wins", improved == (i == 0));
+        }
+        let last = learn_extrema_series::next(&mut run)?;
+        r.expect("the final measurement ends the search", last == None);
+    }
+    Ok(())
+}
+
+fn pending_uniform_row_is_stable(r: &mut Report) -> Result<(), Failure>
+    uses io, alloc
+{
+    let mut p = plan(Direction::Max, 3, Goal::Rank { fraction: 0.25, confidence: 1.0 });
+    p.strategy = Strategy::Uniform;
+    let mut run = learn_extrema_series::begin(p, 3)?;
+    let pending = learn_extrema_series::next(&mut run)?;
+    let rows_order = [0usize, 1usize, 2usize];
+    let rows = cloned(&rows_order)?;
+    let changed = learn_extrema_series::follow(&mut run, rows, 3);
+    r.expect("a pending uniform row locks the plan", failed(&changed));
+    learn_extrema_series::begin_row(&mut run, 3);
+    let again = learn_extrema_series::next(&mut run)?;
+    r.expect("an outstanding pilot row is stable", pending == again && pending != None);
+    let a = learn_extrema_series::tell(&mut run, Some(signed(5)))?;
+    learn_extrema_series::begin_row(&mut run, 3);
+    let second = learn_extrema_series::next(&mut run)?;
+    let b = learn_extrema_series::tell(&mut run, Some(signed(5)))?;
+    let third = learn_extrema_series::next(&mut run)?;
+    let c = learn_extrema_series::tell(&mut run, Some(signed(5)))?;
+    r.expect("one read per row", pending != second && second != third && pending != third);
+    let complete = learn_extrema_series::finish(&run)?;
+    r.expect("a genuine exhaustive scan", a && !b && !c && complete.stop == StopReason::Exhausted);
+    let mut listed_run = learn_extrema_series::begin(p, 3)?;
+    let initial_order = [2usize, 1usize, 0usize];
+    let initial = cloned(&initial_order)?;
+    learn_extrema_series::follow(&mut listed_run, initial, 3)?;
+    let repeated_order = [0usize, 1usize, 0usize];
+    let repeated = cloned(&repeated_order)?;
+    let duplicate = learn_extrema_series::follow(&mut listed_run, repeated, 3);
+    r.expect("a repeated row cannot exhaust a recording", failed(&duplicate));
+    let outside_order = [0usize, 1usize, 3usize];
+    let outside = cloned(&outside_order)?;
+    let invalid = learn_extrema_series::follow(&mut listed_run, outside, 3);
+    r.expect("a listed row must exist", failed(&invalid));
+    let sentinel_order = [0usize, 1usize, usize::MAX];
+    let sentinel = cloned(&sentinel_order)?;
+    let forbidden = learn_extrema_series::follow(&mut listed_run, sentinel, 3);
+    r.expect("the free slot marker is never a row", failed(&forbidden));
+    let mut plain = learn_extrema_series::begin(plan(Direction::Max, 3, Goal::Best), 3)?;
+    let prefix = cloned(&initial_order)?;
+    let excess = learn_extrema_series::follow(&mut plain, prefix, 4);
+    r.expect("anchors count only rows actually supplied", failed(&excess));
+    let fewer = cloned(&initial_order)?;
+    learn_extrema_series::follow(&mut plain, fewer, 2)?;
+    let starts = learn_extrema_series::next(&mut plain)?;
+    r.expect("empirical pilots can mix rows", starts == Some(2));
+    let row = learn_extrema_series::next(&mut listed_run)?;
+    r.expect("a prefix supplied before sampling is respected", row == Some(2));
+    Ok(())
+}
+
+fn only_a_uniform_prefix_can_support_a_rank_claim(r: &mut Report) -> Result<(), Failure>
+    uses io, alloc
+{
+    let mut p = plan(Direction::Max, 12, Goal::Rank { fraction: 0.5, confidence: 0.9 });
+    for i in 0..3usize {
+        p.strategy = if i == 0 {
+            Strategy::Sequential
+        } else if i == 1 {
+            Strategy::Stratified
+        } else {
+            Strategy::Refined { uniform_budget: 0 }
+        };
+        let mut unread = Counting { times: vec_new() };
+        let got = search(p, 100, &mut unread);
+        r.expect("no uniform prefix", failed(&got) && unread.times.len() == 0);
+    }
+    p.strategy = Strategy::Refined { uniform_budget: 2 };
+    let keys = learn_failure::made(100, signed(-7))?;
+    let got = search_keys(p, &keys)?;
+    r.expect("two of twelve", got.uniform_calls == 2 && got.calls == 12);
+    r.expect(
+        "their claim",
+        same_claim(got.claim, Claim::Sampling { fraction: 0.5, confidence: 0.75 }),
+    );
+    Ok(())
+}
+
+fn unbinned(r: &mut Report, counts: &[u16], bins: Histogram, cap: usize) -> Result<(), Failure>
+    uses io, alloc
+{
+    let mut keys: Vec<Key> = vec_new();
+    for i in 0..counts.len() {
+        put(&mut keys, unsigned(counts[i] as u128))?;
+    }
+    let training = [bins];
+    for i in 0..10usize {
+        let p: f64 = [0.01, 0.5, 0.8, 0.95, 1.0][i / 2];
+        let expected = calibrate(way(i % 2), &training, cap, p)?;
+        let at = fit_threshold(way(i % 2), &keys, cap, p)?;
+        r.expect("the binned threshold", at < counts.len() && counts[at] == expected.threshold);
+    }
+    Ok(())
+}
+
+fn unbinned_thresholds_agree_with_count_calibration_and_preserve_precision(
+    r: &mut Report,
+) -> Result<(), Failure>
+    uses io, alloc
+{
+    let counts = listed("0 0 9 20 20 50 123 256")?;
+    let bins = histogram_of(&counts)?;
+    for cap in 1..10usize {
+        unbinned(&mut r, &counts, bins, cap)?;
+    }
+    let near: f64 = -f64_from_bits(0x3ff0000000000001);
+    let values = [-1.0, near, -8.25];
+    let fitted = fit_number(Direction::Min, &values, 1, 0.5)?;
+    r.expect("an adjacent number", fitted == near);
+    let nan = [0.0f64 / 0.0];
+    let a = fit_number(Direction::Min, &nan, 1, 0.9);
+    r.expect("a NaN", failed(&a));
+    let one = [1.0f64];
+    let b = fit_number(Direction::Max, &one, 0, 0.9);
+    r.expect("no budget", failed(&b));
+    let c = fit_number(Direction::Max, &one, 1, 1.1);
+    r.expect("no probability", failed(&c));
+    let none: Vec<f64> = vec_new();
+    let d = fit_number(Direction::Max, &none, 1, 0.5);
+    r.expect("no values", failed(&d));
+    Ok(())
+}
+
+fn all(r: &mut Report) -> Result<(), Failure>
+    uses io, alloc
+{
+    big_endian_values_compare_every_bit_and_keep_the_first_measured_tie(&mut r)?;
+    adjacent_large_integers_remain_distinguishable(&mut r)?;
+    float_keys_match_numeric_order_including_subnormals_and_signed_zero(&mut r)?;
+    nonfinite_thresholds_fail_before_reads_and_bad_values_abort_immediately(&mut r);
+    retains_the_original_borrowed_or_owned_record_on_irregular_rows(&mut r)?;
+    all_strategies_match_an_independent_scan_and_stop_at_the_first_equal_threshold(&mut r)?;
+    stratified_draws_replay_one_per_block_without_length_sized_storage(&mut r)?;
+    only_a_uniform_prefix_can_support_a_rank_claim(&mut r)?;
+    rank_reports_count_only_observations(&mut r)?;
+    pending_uniform_row_is_stable(&mut r)?;
+    unbinned_thresholds_agree_with_count_calibration_and_preserve_precision(&mut r)
+}
+
+pub fn series_tests(r: &mut Report, run: bool) -> Result<bool, Failure> {
+    if run {
+        all(&mut r)?;
+    }
+    Ok(run)
+}

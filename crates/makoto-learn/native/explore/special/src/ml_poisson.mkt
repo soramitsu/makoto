@@ -1,0 +1,78 @@
+use ml_count_search::{done, search, told};
+use ml_extended::{Tail, exactly, logarithm, over, rounded, whole};
+use ml_igamma::{gamma_density, gamma_tail};
+use ml_real::{INFINITY, NAN};
+
+const TWO_53: u64 = 9007199254740992;
+
+fn valid(mean: f64) -> bool {
+    mean >= 0.0 && mean <= 1e15
+}
+
+fn mass(k: u64, mean: f64) -> Tail {
+    if k == 0 {
+        return Tail { log: exactly(-mean), factor: exactly(1.0) };
+    }
+    // Counts above 2^53 have no probability for any mean.
+    if k > TWO_53 || mean == 0.0 {
+        return Tail { log: exactly(-INFINITY), factor: exactly(1.0) };
+    }
+    let a = k as f64;
+    over(gamma_density(a, exactly(mean)), a)
+}
+
+/// The probability above `k`, or up to `k`.
+fn tail(k: u64, mean: f64, upper: bool) -> f64 {
+    if !valid(mean) {
+        return NAN;
+    }
+    if k >= TWO_53 || mean == 0.0 {
+        return rounded(whole(!upper));
+    }
+    rounded(gamma_tail((k + 1) as f64, exactly(mean), !upper))
+}
+
+pub fn pmf(k: u64, mean: f64) -> f64 {
+    if valid(mean) { rounded(mass(k, mean)) } else { NAN }
+}
+
+pub fn ln_pmf(k: u64, mean: f64) -> f64 {
+    if valid(mean) { logarithm(mass(k, mean)) } else { NAN }
+}
+
+pub fn cdf(k: u64, mean: f64) -> f64 {
+    tail(k, mean, false)
+}
+
+pub fn sf(k: u64, mean: f64) -> f64 {
+    tail(k, mean, true)
+}
+
+/// The least `k` whose tail is on the right side of `q`.
+fn least(q: f64, mean: f64, upper: bool) -> f64 {
+    if !(valid(mean) && q >= 0.0 && q <= 1.0) {
+        return NAN;
+    }
+    if q == 0.0 || q == 1.0 || mean == 0.0 {
+        return if mean > 0.0 && (q == 0.0) == upper { INFINITY } else { 0.0 };
+    }
+    // A normal quantile with a correction for the skewness.
+    let z = if upper { ml_normal::sf_quantile(q) } else { ml_normal::quantile(q) };
+    let mut s = search(mean + z * f64_sqrt(mean) + (z * z - 1.0) / 6.0, TWO_53 as f64);
+    for _step in 0..120u32 {
+        if done(s) {
+            break;
+        }
+        let t = tail(s.at as% u64, mean, upper);
+        s = told(s, if upper { t <= q } else { t >= q });
+    }
+    s.at
+}
+
+pub fn quantile(q: f64, mean: f64) -> f64 {
+    least(q, mean, false)
+}
+
+pub fn sf_quantile(q: f64, mean: f64) -> f64 {
+    least(q, mean, true)
+}

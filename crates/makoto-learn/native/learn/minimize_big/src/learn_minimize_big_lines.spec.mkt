@@ -1,0 +1,92 @@
+use learn_minimize_big_path::Path;
+use learn_minimize_big_run::{Run, astray, idle};
+use learn_minimize_big_shared::Halt;
+use learn_minimize_big_types::{Constant, Objective};
+
+// Combine the line models of several axes through one common point.
+
+/// The best measured offset of every axis, taken together.
+pub struct Corner {
+    pub offsets: Vec<BigInt>,
+    /// What the separate contributions fail to explain.
+    pub gap: BigInt,
+}
+
+/// Move the origin of separate lines to another observation. False if it lies off the lines or
+/// their terms do not add up to its value.
+pub fn recenter(r: &Run, paths: &mut Vec<Path>, to: usize) -> Result<bool, Halt>
+    uses alloc
+    ensures old(paths).len() == 0 ==> result == Ok(true);
+
+example recenter(idle(), [] => [], 0) == Ok(true);
+example recenter(idle(), [] => [], 0) != Ok(false);
+
+/// Take the first measurements along each axis from a common point.
+pub fn survey<O: Objective>(r: &mut Run, o: &mut O, from: usize, axes: &[usize]) -> Result<
+    Vec<Path>,
+    Halt,
+>
+    uses io, alloc
+    ensures axes.len() == 0 && is_ok(result) ==> r.best == old(r).best;
+
+example survey(idle() => idle(), Constant { value: 5 } => Constant { value: 5 }, 0, []) == Ok([]);
+example survey(idle() => astray(), Constant { value: 5 } => Constant { value: 5 }, 0, []) != Ok([]);
+
+/// Move every axis to the minimum its own model predicts, or with `other` the second one of its
+/// models. True if the separate predictions also explain the combined measurement, and nothing if
+/// no model suggests a move. After an exact match, each line can use its prediction like a
+/// measurement.
+pub fn jump<O: Objective>(
+    r: &mut Run,
+    o: &mut O,
+    from: usize,
+    paths: &mut Vec<Path>,
+    other: bool,
+) -> Result<Option<bool>, Halt>
+    uses io, alloc
+    ensures old(paths).len() == 0 && is_ok(result) ==> r.best == old(r).best;
+
+example jump(
+    idle() => idle(),
+    Constant { value: 5 } => Constant { value: 5 },
+    0,
+    [] => [],
+    false,
+) == Ok(None);
+example jump(
+    idle() => astray(),
+    Constant { value: 5 } => Constant { value: 5 },
+    0,
+    [] => [],
+    false,
+) != Ok(None);
+
+/// Combine the best measured offset of every axis. Nothing if at most one axis has an effect.
+pub fn corner<O: Objective>(r: &mut Run, o: &mut O, from: usize, paths: &[Path]) -> Result<
+    Option<Corner>,
+    Halt,
+>
+    uses io, alloc
+    ensures paths.len() == 0 && is_ok(result) ==> r.best == old(r).best;
+
+example corner(idle() => idle(), Constant { value: 5 } => Constant { value: 5 }, 0, []) == Ok(None);
+example corner(idle() => astray(), Constant { value: 5 } => Constant { value: 5 }, 0, []) != Ok(
+    None,
+);
+
+/// The axes contribute separate terms. Finish each line from the same point and move all of them
+/// at once. A joint move that misses shows that some line model is wrong, so measure where each
+/// one points. Return the lines unless a measured combination contradicts them.
+pub fn separate<O: Objective>(r: &mut Run, o: &mut O, from: usize, paths: Vec<Path>) -> Result<
+    Option<Vec<Path>>,
+    Halt,
+>
+    uses io, alloc
+    ensures paths.len() == 0 && is_ok(result) ==> r.best == old(r).best;
+
+example separate(idle() => idle(), Constant { value: 5 } => Constant { value: 5 }, 0, []) == Ok(
+    Some([]),
+);
+example separate(idle() => astray(), Constant { value: 5 } => Constant { value: 5 }, 0, []) != Ok(
+    Some([]),
+);

@@ -1,0 +1,302 @@
+mod figures;
+mod ml_buffer;
+mod ml_charts_curve;
+mod ml_charts_data;
+mod ml_charts_density;
+mod ml_charts_groups;
+mod ml_charts_mosaic;
+mod ml_charts_pairs;
+mod ml_charts_record;
+mod ml_charts_rules;
+mod ml_charts_samples;
+mod ml_charts_spread;
+mod ml_charts_text;
+mod ml_charts_timeline;
+mod ml_check;
+mod ml_draw;
+mod ml_error;
+mod ml_exp;
+mod ml_files;
+mod ml_font_face;
+mod ml_plot;
+mod ml_plot_compose;
+mod ml_plot_theme;
+mod ml_random;
+mod ml_real;
+mod ml_stats_order;
+mod ml_text;
+mod ml_trig;
+mod ml_vec;
+mod planted;
+mod trials;
+
+use figures::{COUNT, figure};
+use ml_buffer::Buffer;
+use ml_charts_record::{record_layout, save_figure, save_text};
+use ml_check::Report;
+use ml_error::{Error, status};
+use ml_charts_rules::{faults, total};
+use ml_files::argument;
+use ml_plot::Figure;
+use ml_plot_compose::Drawn;
+use planted::{Bias, Shape, bias, moved, planted};
+use trials::trial;
+
+/// How many random figures there are.
+const TRIALS: usize = 400;
+
+/// Draw every figure into the folder that argument 1 names, or only the one whose number is argument 2.
+fn main() -> u8
+    uses io, env, fs, alloc
+{
+    let mut r = Report::new();
+    let given = argument(1);
+    let folder = match given {
+        Ok(v) => v,
+        Err(e) => {
+            return stop(e);
+        }
+    };
+    let mut only: [u8; 1024] = [0; 1024];
+    let chosen: i64 = os_arg(2, &mut only);
+    let one: usize = number(&only);
+    if chosen > 0 && one >= 1000 {
+        return alone(one);
+    }
+    let mut layout = Buffer::new();
+    let mut data = Buffer::new();
+    let mut inputs = Buffer::new();
+    for i in 0..COUNT {
+        if chosen <= 0 || one == i {
+            let done = draw(&folder, i, &mut layout, &mut data, &mut inputs);
+            match done {
+                Ok(bad) => r.expect("the layout keeps its rules", bad == 0),
+                Err(e) => {
+                    print_str("figure ");
+                    print_uint(i as u64);
+                    print_str(": ");
+                    stop(e);
+                    r.expect("a figure is drawn", false);
+                }
+            }
+        }
+    }
+    if chosen <= 0 {
+        let known = follow(&mut r);
+        if let Err(e) = known {
+            return stop(e);
+        }
+        print_str("all figures and ");
+        print_uint(TRIALS as u64);
+        print_str(" random ones");
+        println();
+        for k in 0..TRIALS {
+            let done = attempt(k, &mut layout);
+            match done {
+                Ok(bad) => r.expect("a random layout keeps its rules", bad == 0),
+                Err(e) => {
+                    print_str("random figure ");
+                    print_uint(k as u64);
+                    print_str(": ");
+                    stop(e);
+                    r.expect("a random figure is drawn", false);
+                }
+            }
+        }
+    } else {
+        print_str("figure ");
+        print_uint(one as u64);
+        print_str(" alone");
+        println();
+    }
+    let first = keep(&folder, "layout.txt", layout);
+    if let Err(e) = first {
+        return stop(e);
+    }
+    let second = keep(&folder, "data.txt", data);
+    if let Err(e) = second {
+        return stop(e);
+    }
+    let third = keep(&folder, "inputs.txt", inputs);
+    if let Err(e) = third {
+        return stop(e);
+    }
+    r.finish()
+}
+
+/// Fit the smooth curve to `n` points and nothing else, to measure its time. An odd number fixes the window.
+fn alone(n: usize) -> u8
+    uses io, alloc
+{
+    let made = planted(Shape::Wave, n, 5);
+    let p = match made {
+        Ok(p) => p,
+        Err(e) => {
+            return stop(e);
+        }
+    };
+    let share = if n % 2 == 1 { 0.6666666666666666 } else { 0.0 / 0.0 };
+    let fitted = ml_charts_curve::curve_through(&p.x, &p.y, share);
+    match fitted {
+        Ok(c) => {
+            print_str("the curve alone, chosen among ");
+            print_uint(c.tried as u64);
+            print_str(" windows with ");
+            print_uint(c.used as u64);
+            print_str(" of ");
+            print_uint(n as u64);
+            print_str(" points");
+            println();
+            0
+        }
+        Err(e) => stop(e),
+    }
+}
+
+/// In thousandths, for the output.
+fn say(x: f64)
+    uses io
+{
+    if x < 0.0 {
+        print_str(" -");
+    } else {
+        print_str(" ");
+    }
+    print_uint(f64_floor(1000.0 * f64_abs(x) + 0.5) as% u64);
+}
+
+fn tell(b: Bias)
+    uses io
+{
+    print_str(" in thousandths of the noise: first");
+    say(b.first);
+    print_str(", last");
+    say(b.last);
+    print_str(", turn");
+    say(b.turn);
+    println();
+}
+
+fn stays(b: Bias, ends: f64, turn: f64) -> bool {
+    f64_abs(b.first) < ends && f64_abs(b.last) < ends && f64_abs(b.turn) < turn
+}
+
+/// The curve follows a planted bowl and a planted wave, the window of two thirds does not, and the order of the
+/// points does not matter.
+fn follow(r: &mut Report) -> Result<(), Error>
+    uses io, alloc
+{
+    let chosen = 0.0 / 0.0;
+    let bowl = bias(Shape::Bowl, 40, chosen)?;
+    print_str("bowl");
+    tell(bowl);
+    r.expect("the curve follows a bowl", stays(bowl, 1.25, 0.25));
+    let wave = bias(Shape::Wave, 40, chosen)?;
+    print_str("wave");
+    tell(wave);
+    r.expect("the curve follows a wave", stays(wave, 0.5, 0.5));
+    let flat = bias(Shape::Bowl, 40, 0.6666666666666666)?;
+    print_str("bowl with two thirds");
+    tell(flat);
+    r.expect("a window of two thirds misses the ends of a bowl", !stays(flat, 2.0, 100.0));
+    let dull = bias(Shape::Wave, 40, 0.6666666666666666)?;
+    print_str("wave with two thirds");
+    tell(dull);
+    r.expect("a window of two thirds misses the wave", !stays(dull, 2.0, 100.0));
+    for k in 0..10usize {
+        let a = moved(Shape::Bowl, 40 +% 60 *% k, k as u64)?;
+        let b = moved(Shape::Wave, 900 +% 60 *% k, k as u64)?;
+        r.expect("the order of the points does not matter", a == 0.0 && b == 0.0);
+    }
+    Ok(())
+}
+
+fn keep(folder: &[u8], name: &[u8], b: Buffer) -> Result<usize, Error>
+    uses fs, alloc
+{
+    let text = b.finish()?;
+    save_text(&folder, &name, &text)
+}
+
+/// A figure and its layout.
+struct Laid {
+    f: Figure,
+    d: Drawn,
+}
+
+fn laid_out(k: usize, large: bool) -> Result<Laid, Error>
+    uses alloc
+{
+    let f = trial(k, large)?;
+    let d = f.drawn()?;
+    Ok(Laid { f: f, d: d })
+}
+
+/// Lay out random figure `k`, and record it with a number from 1000 on. Those that break a rule are named.
+fn attempt(k: usize, layout: &mut Buffer) -> Result<usize, Error>
+    uses io, alloc
+{
+    let first = laid_out(k, false);
+    let l = match first {
+        Ok(l) => l,
+        Err(e) => {
+            if e != Error::Limit {
+                return Err(e);
+            }
+            // The page has no room for the texts and the panels. A larger one must do.
+            print_str("random figure ");
+            print_uint(k as u64);
+            print_str(" gets a larger page");
+            println();
+            laid_out(k, true)?
+        }
+    };
+    let found = faults(&l.d, l.f.theme.width, l.f.theme.height)?;
+    let bad = total(found);
+    if bad > 0 {
+        print_str("random figure ");
+        print_uint(k as u64);
+        print_str(" breaks ");
+        print_uint(bad as u64);
+        print_str(" rules");
+        println();
+    }
+    record_layout(&mut layout, &l.d, 1000 +% k, &l.f)?;
+    Ok(bad)
+}
+
+fn draw(
+    folder: &[u8],
+    n: usize,
+    layout: &mut Buffer,
+    data: &mut Buffer,
+    inputs: &mut Buffer,
+) -> Result<usize, Error>
+    uses io, fs, alloc
+{
+    inputs.text("figure ");
+    inputs.uint(n as u64);
+    inputs.byte(10);
+    let f = figure(n, &mut inputs)?;
+    save_figure(&folder, n, &f, &mut layout, &mut data)
+}
+
+fn number(digits: &[u8]) -> usize {
+    let mut n: usize = 0;
+    for i in 0..digits.len() {
+        let d = digits[i];
+        if d >= 48 && d <= 57 {
+            n = n *% 10 +% (d - 48) as usize;
+        }
+    }
+    n
+}
+
+fn stop(e: Error) -> u8
+    uses io
+{
+    print_str("error ");
+    print_uint(status(e) as u64);
+    println();
+    status(e)
+}

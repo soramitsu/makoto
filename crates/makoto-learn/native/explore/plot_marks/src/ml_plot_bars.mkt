@@ -1,0 +1,203 @@
+use ml_clip::clip_polygon;
+use ml_geometry::{Point, Rect};
+use ml_paint::{fill, line, pen, stroke};
+use ml_path::Path;
+use ml_plot_model::Kind;
+use ml_plot_points::dot;
+use ml_plot_stage::{
+    block,
+    color_of,
+    foot,
+    laid,
+    pattern_of,
+    size_of,
+    visible,
+    width_of,
+    x_at,
+    x_end,
+    y_at,
+    y_end,
+};
+use ml_plot_swarm::{scattered, swarmed};
+use ml_plot_theme::{ruled, tint};
+use ml_real::{max, min};
+use ml_shapes::Marker;
+use ml_vec::push;
+
+fn value_at(xs: &[f64], i: usize) -> f64 {
+    if i < xs.len() { xs[i] } else { 0.0 / 0.0 }
+}
+
+/// Which part of its lane a bar fills. The rest is the gap to its neighbour.
+const FULL: f64 = 0.94;
+
+pub fn draw_bars(s: &mut Scene, m: &Mark, on: &Stage, t: &Theme) -> Result<(), Error> {
+    if m.x.len() != m.y.len() || m.u.len() != 0 && m.u.len() != m.x.len() {
+        return Err(Error::Shape);
+    }
+    let half = on.room * FULL / 2.0;
+    let mut path = Path::new();
+    for i in 0..m.x.len() {
+        let a = x_at(&on, m.x[i]) + on.shift;
+        let low = if m.u.len() > 0 { value_at(&m.u, i) } else { m.at };
+        let part = block(&on, a - half, a + half, foot(&on, low), y_at(&on, value_at(&m.y, i)));
+        if let Some(r) = part {
+            if r.right > r.left && r.top > r.bottom {
+                path.rect(r);
+            }
+        }
+    }
+    s.draw(&path, fill(color_of(&m, &on, &t, 1.0)));
+    if m.stacked {
+        // A fine line of paper parts the bars of a stack.
+        s.draw(&path, stroke(t.paper, 0.4 * t.line));
+    }
+    Ok(())
+}
+
+pub fn draw_histogram(s: &mut Scene, m: &Mark, on: &Stage, t: &Theme, crowded: bool) -> Result<
+    (),
+    Error,
+> {
+    let n = m.y.len();
+    if m.x.len() != n +% 1 && !(n == 0 && m.x.len() == 0) {
+        return Err(Error::Shape);
+    }
+    let base = foot(&on, 0.0);
+    let mut path = Path::new();
+    let mut ring: Vec<Point> = vec_new();
+    let mut wide: f64 = 0.0;
+    for i in 0..n {
+        let a = x_end(&on, value_at(&m.x, i));
+        let b = x_end(&on, value_at(&m.x, i + 1));
+        let y = m.y[i];
+        let c = if y == y { y_at(&on, y) } else { base };
+        let top = if c == c { c } else { base };
+        push(&mut ring, laid(&on, a, top))?;
+        push(&mut ring, laid(&on, b, top))?;
+        let whole = x_at(&on, value_at(&m.x, i)) + x_at(&on, value_at(&m.x, i + 1));
+        wide += if whole == whole { f64_abs(b - a) / n as% f64 } else { 0.0 };
+        let part = block(&on, a, b, base, top);
+        if let Some(r) = part {
+            if r.right > r.left && r.top > r.bottom {
+                path.rect(r);
+            }
+        }
+    }
+    let c = color_of(&m, &on, &t, if crowded { 0.5 } else { 1.0 });
+    if wide >= 3.0 * t.line {
+        s.draw(&path, fill(c));
+        s.draw(&path, stroke(t.paper, 0.4 * t.line));
+        return Ok(());
+    }
+    // Narrow bars are one outline, without gaps in which the paper would show.
+    if n > 0 {
+        push(&mut ring, laid(&on, x_end(&on, value_at(&m.x, n)), base))?;
+        push(&mut ring, laid(&on, x_end(&on, value_at(&m.x, 0)), base))?;
+    }
+    let mut whole = Path::new();
+    clip_polygon(&mut whole, &ring, on.plot)?;
+    s.draw(&whole, fill(c));
+    Ok(())
+}
+
+fn add(path: &mut Path, on: &Stage, a0: f64, a1: f64, b0: f64, b1: f64)
+    uses alloc
+{
+    let part = block(&on, a0, a1, b0, b1);
+    if let Some(r) = part {
+        path.move_to(r.left, r.bottom);
+        path.line_to(r.right, r.top);
+    }
+}
+
+pub fn draw_box(s: &mut Scene, m: &Mark, on: &Stage, t: &Theme) -> Result<(), Error> {
+    if m.u.len() != 5 {
+        return Err(Error::Shape);
+    }
+    let a = x_at(&on, m.at) + on.shift;
+    let half = min(on.room * 0.32, 6.0 * t.marker);
+    let c = color_of(&m, &on, &t, 1.0);
+    let edge = width_of(&m, 0.75 * t.line);
+    let low = y_end(&on, m.u[1]);
+    let high = y_end(&on, m.u[3]);
+    let mut whiskers = Path::new();
+    add(&mut whiskers, &on, a, a, y_end(&on, m.u[0]), low);
+    add(&mut whiskers, &on, a, a, high, y_end(&on, m.u[4]));
+    s.draw(&whiskers, stroke(c, edge));
+    let part = block(&on, a - half, a + half, low, high);
+    if let Some(r) = part {
+        let mut path = Path::new();
+        path.rect(r);
+        // The paper first, so that a violin or points below do not show through.
+        s.draw(&path, fill(t.paper));
+        s.draw(&path, fill(tint(&t, c, 0.3)));
+        s.draw(&path, stroke(c, edge));
+    }
+    let mut middle = Path::new();
+    let b = y_at(&on, m.u[2]);
+    add(&mut middle, &on, a - half, a + half, b, b);
+    s.draw(&middle, stroke(c, 2.2 * edge));
+    let mut far: Vec<Point> = vec_new();
+    for i in 0..m.y.len() {
+        let p = laid(&on, a, y_at(&on, m.y[i]));
+        if visible(&on, p) {
+            push(&mut far, p)?;
+        }
+    }
+    let mut ring = ml_plot_model::mark(m.kind, m.panel, m.series);
+    ring.look = m.look;
+    ring.look.hollow = true;
+    ring.look.width = Some(0.8 * edge);
+    ring.look.marker = Some(Marker::Circle);
+    dot(&mut s, &ring, &on, &t, &far, size_of(&m, 0.6 * t.marker, far.len()));
+    Ok(())
+}
+
+pub fn draw_violin(s: &mut Scene, m: &Mark, on: &Stage, t: &Theme) -> Result<(), Error> {
+    if m.y.len() != m.u.len() {
+        return Err(Error::Shape);
+    }
+    let a = x_at(&on, m.at) + on.shift;
+    let scale = if on.peak > 0.0 { on.room * 0.48 / on.peak } else { 0.0 };
+    let n = m.y.len();
+    let mut ring: Vec<Point> = vec_new();
+    for i in 0..n {
+        push(&mut ring, laid(&on, a + scale * value_at(&m.u, i), y_at(&on, m.y[i])))?;
+    }
+    for i in 0..n {
+        let k: usize = n - 1 - i;
+        push(&mut ring, laid(&on, a - scale * value_at(&m.u, k), y_at(&on, value_at(&m.y, k))))?;
+    }
+    let mut path = Path::new();
+    clip_polygon(&mut path, &ring, on.plot)?;
+    let c = color_of(&m, &on, &t, 1.0);
+    s.draw(&path, fill(tint(&t, c, 0.3)));
+    s.draw(&path, line(ruled(c, width_of(&m, 0.75 * t.line), pattern_of(&m, &on))));
+    Ok(())
+}
+
+pub fn draw_crowd(s: &mut Scene, m: &Mark, on: &Stage, t: &Theme) -> Result<(), Error> {
+    let a = x_at(&on, m.at) + on.shift;
+    let n = m.y.len();
+    let size = size_of(&m, 0.62 * t.marker, n);
+    let mut heights: Vec<f64> = vec_new();
+    for i in 0..n {
+        let b = y_at(&on, m.y[i]);
+        push(&mut heights, if visible(&on, laid(&on, a, b)) { b } else { 0.0 / 0.0 })?;
+    }
+    let most = max(on.room / 2.0 - size, size / 2.0);
+    let shifts = match m.kind {
+        Kind::Swarm => swarmed(&heights, 1.05 * size, most)?,
+        _ => scattered(n, 0.7 * most)?,
+    };
+    let mut at: Vec<Point> = vec_new();
+    for i in 0..n {
+        let b = value_at(&heights, i);
+        if b == b {
+            push(&mut at, laid(&on, a + value_at(&shifts, i), b))?;
+        }
+    }
+    dot(&mut s, &m, &on, &t, &at, size);
+    Ok(())
+}

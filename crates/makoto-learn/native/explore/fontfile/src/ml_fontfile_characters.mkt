@@ -1,0 +1,172 @@
+use ml_fontfile_bytes::{holds, search16, search32, u16_at, u32_at, u8_at};
+
+/// How little a platform and its encoding are wanted.
+fn rank(platform: u16, encoding: u16) -> u32 {
+    match platform {
+        3 => match encoding {
+            10 => 0,
+            1 => 3,
+            0 => 8,
+            _ => 99,
+        },
+        0 => match encoding {
+            6 => 1,
+            4 => 2,
+            3 => 4,
+            2 => 5,
+            1 => 6,
+            0 => 7,
+            _ => 99,
+        },
+        1 => if encoding == 0 { 9 } else { 99 },
+        _ => 99,
+    }
+}
+
+fn is_known(form: u16) -> bool {
+    form == 0 || form == 4 || form == 6 || form == 10 || form == 12 || form == 13
+}
+
+pub fn choose(t: &[u8]) -> Result<Map, Error> {
+    let n = u16_at(&t, 2) as usize;
+    if t.len() < 4 || !holds(&t, 4, 8 * n) {
+        return Err(Error::Format(0));
+    }
+    let mut best: u32 = 99;
+    let mut at: usize = 0;
+    for i in 0..n {
+        let entry: usize = 4 + 8 * i;
+        let r = rank(u16_at(&t, entry), u16_at(&t, entry + 2));
+        let there = u32_at(&t, entry + 4) as usize;
+        if r < best && is_known(u16_at(&t, there)) {
+            best = r;
+            at = there;
+        }
+    }
+    if best == 99 || at > 0xffffffff {
+        return Err(Error::Format(0));
+    }
+    let coding: Coding = match best {
+        8 => Coding::Symbol,
+        9 => Coding::Roman,
+        _ => Coding::Unicode,
+    };
+    whole(&t, at, coding)
+}
+
+/// The map at `at`, if all of it lies in the table. The length that a map states is not used:
+/// format 4 has 16 bits for it, which some large maps exceed.
+fn whole(t: &[u8], at: usize, coding: Coding) -> Result<Map, Error>
+    requires at <= 0xffffffff
+{
+    let form = u16_at(&t, at);
+    let mut first: u32 = 0;
+    let count: u32 = match form {
+        0 => 256,
+        4 => (u16_at(&t, at + 6) / 2) as u32,
+        6 => u16_at(&t, at + 8) as u32,
+        10 => u32_at(&t, at + 16),
+        _ => u32_at(&t, at + 12),
+    };
+    let n = count as usize;
+    let size: usize = match form {
+        0 => 262,
+        4 => 16 + 8 * n,
+        6 => 10 + 2 * n,
+        10 => 20 + 2 * n,
+        _ => 16 + 12 * n,
+    };
+    if !holds(&t, at, size) {
+        return Err(Error::Format(at));
+    }
+    if form == 6 {
+        first = u16_at(&t, at + 6) as u32;
+    }
+    if form == 10 {
+        first = u32_at(&t, at + 12);
+    }
+    Ok(Map { form: form, at: at as u32, count: count, first: first, coding: coding })
+}
+
+pub fn find_glyph(t: &[u8], m: &Map, c: u32) -> u16 {
+    if t.len() == 0 {
+        return 0;
+    }
+    if m.coding == Coding::Unicode {
+        return entry(&t, &m, c);
+    }
+    if m.coding == Coding::Roman {
+        return if c < 128 { entry(&t, &m, c) } else { 0 };
+    }
+    let g = entry(&t, &m, c);
+    if g != 0 || c >= 256 {
+        return g;
+    }
+    entry(&t, &m, 0xF000 + c)
+}
+
+fn entry(t: &[u8], m: &Map, c: u32) -> u16 {
+    let at = m.at as usize;
+    match m.form {
+        0 => if c < 256 { u8_at(&t, at + 6 + (c as usize)) as u16 } else { 0 },
+        4 => in_segments(&t, at, m.count as usize, c),
+        6 => in_list(&t, at + 10, &m, c),
+        10 => in_list(&t, at + 20, &m, c),
+        12 => in_groups(&t, at, m.count as usize, c, true),
+        13 => in_groups(&t, at, m.count as usize, c, false),
+        _ => 0,
+    }
+}
+
+fn in_list(t: &[u8], at: usize, m: &Map, c: u32) -> u16
+    requires at <= 0x1ffffffff
+{
+    if c < m.first || c - m.first >= m.count {
+        return 0;
+    }
+    u16_at(&t, at + 2 * ((c - m.first) as usize))
+}
+
+/// Format 4: the ends, the beginnings, the differences and the places of `n` segments.
+fn in_segments(t: &[u8], at: usize, n: usize, c: u32) -> u16
+    requires at <= 0xffffffff && n <= 0xffffffff
+{
+    if c > 0xffff {
+        return 0;
+    }
+    let i = search16(&t, at + 14, 2, n, c);
+    if i >= n {
+        return 0;
+    }
+    let start = u16_at(&t, at + 16 + 2 * n + 2 * i) as u32;
+    if c < start {
+        return 0;
+    }
+    let step = u16_at(&t, at + 16 + 4 * n + 2 * i) as u32;
+    let place: usize = at + 16 + 6 * n + 2 * i;
+    let offset = u16_at(&t, place) as usize;
+    if offset == 0 {
+        return (c +% step) as% u16;
+    }
+    let g = u16_at(&t, place + offset + 2 * ((c - start) as usize)) as u32;
+    if g == 0 { 0 } else { (g +% step) as% u16 }
+}
+
+/// The formats 12 and 13: groups with a first and a last character and a glyph, which is that of
+/// the first one (`counts`) or of all.
+fn in_groups(t: &[u8], at: usize, n: usize, c: u32, counts: bool) -> u16
+    requires at <= 0xffffffff && n <= 0xffffffff
+{
+    let i = search32(&t, at + 20, 12, n, c);
+    if i >= n {
+        return 0;
+    }
+    let group: usize = at + 16 + 12 * i;
+    let start = u32_at(&t, group);
+    if c < start {
+        return 0;
+    }
+    let g = u32_at(&t, group + 8);
+    let glyph: u32 = if counts { g +% (c - start) } else { g };
+    if glyph > 0xffff { 0 } else { glyph as u16 }
+}

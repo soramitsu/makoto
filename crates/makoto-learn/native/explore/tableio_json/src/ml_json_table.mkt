@@ -1,0 +1,1123 @@
+use ml_column_build::{Growing, assembled, growing, pad, pad_text, put, put_text, settled};
+use ml_delimited_layout::numbered_names;
+use ml_delimited_look::{Look, Words, look, words};
+use ml_float_parse::{Token, parse_token};
+use ml_json_names::{Names, enter, names};
+use ml_json_scan::{
+    Piece,
+    Place,
+    Walk,
+    again,
+    describe,
+    is_over,
+    is_wide,
+    next,
+    skip,
+    skipped_mark,
+    spot,
+    walk,
+};
+use ml_json_text::put_plain;
+use ml_table::sealed;
+use ml_text::{Span, equal, trim};
+use ml_texts::{Texts, append, none, span};
+use ml_vec::{filled, push};
+
+pub fn options() -> Options {
+    Options {
+        shape: Shape::Detect,
+        path: vec_new(),
+        header: false,
+        infer: false,
+        missing: vec_new(),
+        flatten: true,
+        categories: 1000,
+        limits: Limits { depth: 512, extended: false },
+    }
+}
+
+pub fn report() -> Report {
+    Report {
+        shape: Shape::Detect,
+        rows: 0,
+        nested: 0,
+        hollow: 0,
+        defect: Defect { what: Wrong::Nothing, position: 0, line: 0, column: 0, row: 0 },
+        columns: vec_new(),
+    }
+}
+
+/// A key at its place among the objects of a record.
+#[derive(Copy)]
+struct Path {
+    /// The path of the object that it stands in. Path 0 is the record.
+    parent: usize,
+    /// Its column, or `NONE` as long as it has only been seen with objects.
+    column: usize,
+    /// The last row that has it, and the path that came after it there.
+    row: usize,
+    after: usize,
+    /// Whether some record has an object there, also one without members.
+    parts: bool,
+}
+
+const NONE: usize = 0xffffffffffffffff;
+
+/// Everything that is known while a table is read.
+struct Work {
+    walk: Walk,
+    /// Whether this is the second pass, which only collects texts.
+    second: bool,
+    row: usize,
+    paths: Vec<Path>,
+    /// The keys of the paths as they are written, in the order of `paths`.
+    raw: Texts,
+    names: Names,
+    columns: Vec<Growing>,
+    titles: Texts,
+    /// The words for a missing value, which only count when `worded` is set.
+    words: Words,
+    worded: bool,
+    infer: bool,
+    flatten: bool,
+    nested: usize,
+    hollow: usize,
+}
+
+/// What a step came to.
+#[derive(Copy)]
+enum Outcome {
+    Fine,
+    /// The value that was to be read has ended.
+    Ended,
+    /// `walk.wrong` and `walk.place` tell the fault.
+    Fault,
+}
+
+fn is_fine(o: Outcome) -> bool {
+    match o {
+        Outcome::Fine => true,
+        _ => false,
+    }
+}
+
+fn is_fault(o: Outcome) -> bool {
+    match o {
+        Outcome::Fault => true,
+        _ => false,
+    }
+}
+
+fn blame(k: &mut Work, wrong: Wrong, place: usize) -> Result<Outcome, Error> {
+    k.walk.stuck = true;
+    k.walk.wrong = wrong;
+    k.walk.place = place;
+    Ok(Outcome::Fault)
+}
+
+/// The place of the last string or number, if it lies in `s`.
+fn token(w: &Walk, s: &[u8]) -> Span
+    ensures result.start <= result.end && result.end <= s.len()
+{
+    if w.start <= w.end && w.end <= s.len() {
+        Span { start: w.start, end: w.end }
+    } else {
+        Span { start: 0, end: 0 }
+    }
+}
+
+/// Where the last token begins, with its quote if it has one.
+fn place_of(w: &Walk, t: Piece) -> usize {
+    match t {
+        Piece::Text => w.start -% 1,
+        Piece::Key => w.start -% 1,
+        _ => w.start,
+    }
+}
+
+/// The last string without its escapes.
+fn plain(w: &Walk, s: &[u8]) -> Result<Vec<u8>, Error>
+    uses alloc
+{
+    let at = token(&w, &s);
+    let mut b = Buffer::new();
+    if w.escaped {
+        put_plain(&mut b, &s, at.start, at.end);
+    } else {
+        b.text(&s[at.start..at.end]);
+    }
+    b.finish()
+}
+
+// Paths
+
+/// Whether path `i` is the key at `at` in the object of path `parent`, spelled as before.
+fn is_path(k: &Work, i: usize, parent: usize, s: &[u8], at: Span) -> bool
+    requires at.start <= at.end && at.end <= s.len()
+{
+    if i == 0 || i >= k.paths.len() || k.paths[i].parent != parent {
+        return false;
+    }
+    let old_key = span(&k.raw, i);
+    equal(&k.raw.bytes[old_key.start..old_key.end], &s[at.start..at.end])
+}
+
+/// Give path `parent` the key that was just read, which came after path `last`.
+fn found_path(k: &mut Work, s: &[u8], parent: usize) -> Result<usize, Error>
+    uses alloc
+{
+    let key = plain(&k.walk, &s)?;
+    let e = enter(&mut k.names, parent, &key)?;
+    // Path 0 has no key.
+    let i: usize = e.number +% 1;
+    if e.added {
+        let at = token(&k.walk, &s);
+        append(&mut k.raw, &s[at.start..at.end])?;
+        push(&mut k.paths, Path { parent: parent, column: NONE, row: 0, after: 0, parts: false })?;
+    }
+    Ok(i)
+}
+
+/// The path of the key that was just read. Records mostly have the same keys in the same order, so
+/// the path that came after `last` before is tried first.
+fn located(k: &mut Work, s: &[u8], parent: usize, last: usize) -> Result<usize, Error>
+    uses alloc
+{
+    let at = token(&k.walk, &s);
+    let guess: usize = if last < k.paths.len() { k.paths[last].after } else { 0 };
+    if is_path(&k, guess, parent, &s, at) {
+        return Ok(guess);
+    }
+    let i: usize = found_path(&mut k, &s, parent)?;
+    if last < k.paths.len() {
+        k.paths[last].after = i;
+    }
+    Ok(i)
+}
+
+/// The full name of path `i`: the keys from the record to it with points between.
+fn title(k: &Work, i: usize) -> Result<Vec<u8>, Error>
+    uses alloc
+{
+    let mut way: Vec<usize> = vec_new();
+    let mut at: usize = i;
+    for _n in 0..1025usize {
+        if at == 0 || at >= k.paths.len() {
+            break;
+        }
+        push(&mut way, at)?;
+        at = k.paths[at].parent;
+    }
+    let mut b = Buffer::new();
+    let n: usize = way.len();
+    for j in 0..n {
+        if j > 0 {
+            b.byte(46);
+        }
+        let p: usize = if n - 1 - j < way.len() { way[n - 1 - j] } else { 0 };
+        let key = span(&k.names.texts, p -% 1);
+        b.text(&k.names.texts.bytes[key.start..key.end]);
+    }
+    b.finish()
+}
+
+/// The column of path `i`, which is made when there is none yet.
+fn column_of(k: &mut Work, i: usize) -> Result<usize, Error>
+    uses alloc
+{
+    if i >= k.paths.len() {
+        return Err(Error::Shape);
+    }
+    let c: usize = k.paths[i].column;
+    if c != NONE {
+        return Ok(c);
+    }
+    let n: usize = k.columns.len();
+    let name = title(&k, i)?;
+    append(&mut k.titles, &name)?;
+    push(&mut k.columns, growing(true))?;
+    k.paths[i].column = n;
+    Ok(n)
+}
+
+// Cells
+
+/// What a number looks like, by the rules for delimited files.
+fn number(s: &[u8]) -> Look {
+    match parse_token(&s) {
+        Ok(t) => match t {
+            Token::Integer(v) => Look::Integer(v),
+            Token::Large(bits) => if is_infinite(bits) { Look::Code } else { Look::Large(bits) },
+            Token::Float(bits) => if is_infinite(bits) { Look::Code } else { Look::Real(bits) },
+        },
+        Err(_) => Look::Word,
+    }
+}
+
+fn is_infinite(bits: u64) -> bool {
+    bits & 0x7fffffffffffffff == 0x7ff0000000000000
+}
+
+/// What `NaN`, `Infinity` and `-Infinity` are. The first is a missing cell, also among texts.
+fn special(s: &[u8]) -> Look {
+    match parse_token(&s) {
+        Ok(t) => match t {
+            Token::Float(bits) => if is_infinite(bits) { Look::Real(bits) } else { Look::Missing },
+            _ => Look::Word,
+        },
+        Err(_) => Look::Word,
+    }
+}
+
+fn is_missing(l: Look) -> bool {
+    match l {
+        Look::Missing => true,
+        _ => false,
+    }
+}
+
+/// What a string is.
+fn worded(k: &Work, s: &[u8]) -> Look {
+    if !k.worded {
+        return Look::Word;
+    }
+    if k.infer {
+        let at = trim(&s, Span { start: 0, end: s.len() });
+        return look(&s[at.start..at.end], &k.words);
+    }
+    if s.len() > 0 && is_missing(look(&s, &k.words)) { Look::Missing } else { Look::Word }
+}
+
+/// Add a cell to column `c` in row `row`.
+fn cell(k: &mut Work, c: usize, row: usize, l: Look, s: &[u8]) -> Result<(), Error>
+    uses alloc
+{
+    if c >= k.columns.len() {
+        return Err(Error::Shape);
+    }
+    let second = k.second;
+    entry(&mut k.columns[c], second, row, l, &s)
+}
+
+/// Add a cell in row `row`, after missing ones for the rows before that have none.
+fn entry(c: &mut Growing, second: bool, row: usize, l: Look, s: &[u8]) -> Result<(), Error>
+    uses alloc
+{
+    let before: usize = if row > 0 { row - 1 } else { 0 };
+    if second {
+        pad_text(&mut c, before)?;
+        return put_text(&mut c, &s, !is_missing(l));
+    }
+    pad(&mut c, before)?;
+    put(&mut c, l, &s, row)
+}
+
+/// Add the array or object that was opened last as a text.
+fn put_nested(k: &mut Work, s: &[u8], t: Piece, c: usize, row: usize) -> Result<Outcome, Error>
+    uses alloc
+{
+    let from: usize = k.walk.start;
+    let u = skip(&mut k.walk, &s, t);
+    match u {
+        Piece::Fault => {
+            return Ok(Outcome::Fault);
+        }
+        _ => {}
+    }
+    k.nested = k.nested +% 1;
+    let to: usize = k.walk.end;
+    if from > to || to > s.len() {
+        return Err(Error::Shape);
+    }
+    cell(&mut k, c, row, Look::Word, &s[from..to])?;
+    Ok(Outcome::Fine)
+}
+
+/// Add the value whose first token is `t` to column `c`.
+fn put_value(k: &mut Work, s: &[u8], t: Piece, c: usize, row: usize) -> Result<Outcome, Error>
+    uses alloc
+{
+    let at = token(&k.walk, &s);
+    match t {
+        Piece::Number => cell(&mut k, c, row, number(&s[at.start..at.end]), &s[at.start..at.end])?,
+        Piece::Text => {
+            if k.walk.escaped {
+                let x = plain(&k.walk, &s)?;
+                let l = worded(&k, &x);
+                cell(&mut k, c, row, l, &x)?;
+            } else {
+                let l = worded(&k, &s[at.start..at.end]);
+                cell(&mut k, c, row, l, &s[at.start..at.end])?;
+            }
+        }
+        Piece::Null => cell(&mut k, c, row, Look::Missing, &s[at.start..at.start])?,
+        Piece::True => cell(&mut k, c, row, Look::Boolean(true), &s[at.start..at.end])?,
+        Piece::False => cell(&mut k, c, row, Look::Boolean(false), &s[at.start..at.end])?,
+        Piece::Special => {
+            cell(&mut k, c, row, special(&s[at.start..at.end]), &s[at.start..at.end])?
+        }
+        Piece::OpenArray => {
+            return put_nested(&mut k, &s, t, c, row);
+        }
+        Piece::OpenObject => {
+            return put_nested(&mut k, &s, t, c, row);
+        }
+        _ => {
+            return Ok(Outcome::Fault);
+        }
+    }
+    Ok(Outcome::Fine)
+}
+
+fn is_object(t: Piece) -> bool {
+    match t {
+        Piece::OpenObject => true,
+        _ => false,
+    }
+}
+
+fn is_array(t: Piece) -> bool {
+    match t {
+        Piece::OpenArray => true,
+        _ => false,
+    }
+}
+
+// Records
+
+/// Where a reader is in a record.
+#[derive(Copy)]
+struct Here {
+    /// The path of the innermost object, the one of the last key, and the last one with a row.
+    object: usize,
+    key: usize,
+    last: usize,
+    /// Whether nothing has come since the innermost object was opened.
+    fresh: bool,
+}
+
+/// Read one token of a record that was opened at depth `level`.
+fn step(k: &mut Work, s: &[u8], h: &mut Here, level: usize) -> Result<Outcome, Error>
+    uses alloc
+{
+    let t = next(&mut k.walk, &s);
+    let fresh = h.fresh;
+    h.fresh = false;
+    match t {
+        Piece::Fault => Ok(Outcome::Fault),
+        Piece::Key => {
+            let i: usize = located(&mut k, &s, h.object, h.last)?;
+            if i >= k.paths.len() {
+                return Err(Error::Shape);
+            }
+            if k.paths[i].row == k.row {
+                let place: usize = place_of(&k.walk, t);
+                return blame(&mut k, Wrong::Repeated, place);
+            }
+            k.paths[i].row = k.row;
+            h.key = i;
+            h.last = i;
+            Ok(Outcome::Fine)
+        }
+        Piece::CloseObject => {
+            if k.walk.depth < level {
+                return Ok(Outcome::Ended);
+            }
+            if fresh {
+                k.hollow = k.hollow +% 1;
+            }
+            h.object = if h.object < k.paths.len() { k.paths[h.object].parent } else { 0 };
+            Ok(Outcome::Fine)
+        }
+        _ => {
+            if is_object(t) && k.flatten {
+                h.object = h.key;
+                h.fresh = true;
+                if h.key < k.paths.len() {
+                    k.paths[h.key].parts = true;
+                }
+                return Ok(Outcome::Fine);
+            }
+            let c: usize = column_of(&mut k, h.key)?;
+            let row: usize = k.row;
+            put_value(&mut k, &s, t, c, row)
+        }
+    }
+}
+
+/// Read a record whose `{` was just read.
+fn record(k: &mut Work, s: &[u8]) -> Result<Outcome, Error>
+    uses alloc
+{
+    let level: usize = k.walk.depth;
+    k.row = k.row +% 1;
+    let mut h = Here { object: 0, key: 0, last: 0, fresh: false };
+    // Every token takes at least one byte.
+    for _i in 0..s.len() {
+        let o = step(&mut k, &s, &mut h, level)?;
+        match o {
+            Outcome::Fine => {}
+            Outcome::Ended => {
+                return Ok(Outcome::Fine);
+            }
+            Outcome::Fault => {
+                return Ok(o);
+            }
+        }
+    }
+    Err(Error::Shape)
+}
+
+/// Read records up to the end of their array, whose `[` was just read.
+fn records(k: &mut Work, s: &[u8]) -> Result<Outcome, Error>
+    uses alloc
+{
+    for _i in 0..s.len() {
+        let t = next(&mut k.walk, &s);
+        match t {
+            Piece::CloseArray => {
+                return Ok(Outcome::Fine);
+            }
+            Piece::OpenObject => {
+                let o = record(&mut k, &s)?;
+                if is_fault(o) {
+                    return Ok(o);
+                }
+            }
+            Piece::Fault => {
+                return Ok(Outcome::Fault);
+            }
+            _ => {
+                let place: usize = place_of(&k.walk, t);
+                k.row = k.row +% 1;
+                return blame(&mut k, Wrong::Record, place);
+            }
+        }
+    }
+    Err(Error::Shape)
+}
+
+/// Whether a line ends between `from` and `to`.
+fn has_end(s: &[u8], from: usize, to: usize) -> bool {
+    if from > to || to > s.len() {
+        return false;
+    }
+    for i in from..to {
+        if s[i] == 10 {
+            return true;
+        }
+    }
+    false
+}
+
+/// Read records from line to line. The `{` of the first was just read.
+fn lines(k: &mut Work, s: &[u8]) -> Result<Outcome, Error>
+    uses alloc
+{
+    for _i in 0..s.len() {
+        let o = record(&mut k, &s)?;
+        if is_fault(o) || is_over(&k.walk, &s) {
+            return Ok(o);
+        }
+        let from: usize = k.walk.at;
+        again(&mut k.walk);
+        let t = next(&mut k.walk, &s);
+        if k.walk.stuck {
+            return Ok(Outcome::Fault);
+        }
+        let place: usize = place_of(&k.walk, t);
+        if !has_end(&s, from, place) {
+            return blame(&mut k, Wrong::After, place);
+        }
+        if !is_object(t) {
+            k.row = k.row +% 1;
+            return blame(&mut k, Wrong::Record, place);
+        }
+    }
+    Err(Error::Shape)
+}
+
+// Columns and rows
+
+/// Read the cells of an array, whose `[` was just read, into column `c`. The number of its cells
+/// is left in `row`.
+fn cells_down(k: &mut Work, s: &[u8], c: usize) -> Result<Outcome, Error>
+    uses alloc
+{
+    let mut row: usize = 0;
+    for _i in 0..s.len() {
+        let t = next(&mut k.walk, &s);
+        match t {
+            Piece::CloseArray => {
+                k.row = row;
+                return Ok(Outcome::Fine);
+            }
+            _ => {
+                row = row +% 1;
+                k.row = row;
+                let o = put_value(&mut k, &s, t, c, row)?;
+                if is_fault(o) {
+                    return Ok(o);
+                }
+            }
+        }
+    }
+    Err(Error::Shape)
+}
+
+/// Read an object of arrays, whose `{` was just read.
+fn columns(k: &mut Work, s: &[u8]) -> Result<Outcome, Error>
+    uses alloc
+{
+    let mut rows: usize = 0;
+    let mut last: usize = 0;
+    for n in 0..s.len() {
+        k.row = 0;
+        let t = next(&mut k.walk, &s);
+        match t {
+            Piece::CloseObject => {
+                k.row = rows;
+                return Ok(Outcome::Fine);
+            }
+            Piece::Key => {
+                let known: usize = k.paths.len();
+                let place: usize = place_of(&k.walk, t);
+                let i: usize = located(&mut k, &s, 0, last)?;
+                if !k.second && k.paths.len() == known {
+                    return blame(&mut k, Wrong::Repeated, place);
+                }
+                last = i;
+                let c: usize = column_of(&mut k, i)?;
+                let u = next(&mut k.walk, &s);
+                if k.walk.stuck {
+                    return Ok(Outcome::Fault);
+                }
+                if !is_array(u) {
+                    let at: usize = place_of(&k.walk, u);
+                    return blame(&mut k, Wrong::Array, at);
+                }
+                let o = cells_down(&mut k, &s, c)?;
+                if is_fault(o) {
+                    return Ok(o);
+                }
+                if n > 0 && k.row != rows {
+                    let end: usize = k.walk.start;
+                    return blame(&mut k, Wrong::Uneven, end);
+                }
+                rows = k.row;
+            }
+            _ => {
+                return Ok(Outcome::Fault);
+            }
+        }
+    }
+    Err(Error::Shape)
+}
+
+/// Read the cells of a row, whose `[` was just read. The first row makes the columns.
+fn cells_across(k: &mut Work, s: &[u8], first: bool) -> Result<Outcome, Error>
+    uses alloc
+{
+    let row: usize = k.row;
+    for c in 0..s.len() {
+        let t = next(&mut k.walk, &s);
+        let place: usize = place_of(&k.walk, t);
+        match t {
+            Piece::CloseArray => {
+                if c != k.columns.len() {
+                    return blame(&mut k, Wrong::Uneven, place);
+                }
+                return Ok(Outcome::Fine);
+            }
+            _ => {
+                if k.walk.stuck {
+                    return Ok(Outcome::Fault);
+                }
+                if c >= k.columns.len() {
+                    if !first {
+                        return blame(&mut k, Wrong::Uneven, place);
+                    }
+                    push(&mut k.columns, growing(true))?;
+                }
+                let o = put_value(&mut k, &s, t, c, row)?;
+                if is_fault(o) {
+                    return Ok(o);
+                }
+            }
+        }
+    }
+    Err(Error::Shape)
+}
+
+/// Read a row of names.
+fn heading(k: &mut Work, s: &[u8]) -> Result<Outcome, Error>
+    uses alloc
+{
+    for _c in 0..s.len() {
+        let t = next(&mut k.walk, &s);
+        match t {
+            Piece::CloseArray => {
+                return Ok(Outcome::Fine);
+            }
+            Piece::Text => {
+                if !k.second {
+                    let name = plain(&k.walk, &s)?;
+                    append(&mut k.titles, &name)?;
+                    push(&mut k.columns, growing(true))?;
+                }
+            }
+            _ => {
+                if k.walk.stuck {
+                    return Ok(Outcome::Fault);
+                }
+                let place: usize = place_of(&k.walk, t);
+                return blame(&mut k, Wrong::Key, place);
+            }
+        }
+    }
+    Err(Error::Shape)
+}
+
+/// Read an array of rows, whose `[` was just read.
+fn rows(k: &mut Work, s: &[u8], header: bool) -> Result<Outcome, Error>
+    uses alloc
+{
+    for n in 0..s.len() {
+        let t = next(&mut k.walk, &s);
+        match t {
+            Piece::CloseArray => {
+                return Ok(Outcome::Fine);
+            }
+            Piece::OpenArray => {
+                if header && n == 0 {
+                    let o = heading(&mut k, &s)?;
+                    if is_fault(o) {
+                        return Ok(o);
+                    }
+                } else {
+                    k.row = k.row +% 1;
+                    let first = n == 0 && !k.second;
+                    let o = cells_across(&mut k, &s, first)?;
+                    if is_fault(o) {
+                        return Ok(o);
+                    }
+                }
+            }
+            _ => {
+                if k.walk.stuck {
+                    return Ok(Outcome::Fault);
+                }
+                let place: usize = place_of(&k.walk, t);
+                return blame(&mut k, Wrong::Array, place);
+            }
+        }
+    }
+    Err(Error::Shape)
+}
+
+// The place of the table, and its shape
+
+/// Whether the key that was just read is `part` of a path by RFC 6901.
+fn is_named(w: &Walk, s: &[u8], part: &[u8]) -> Result<bool, Error>
+    uses alloc
+{
+    let key = plain(&w, &s)?;
+    Ok(ml_json::matches(&part, &key))
+}
+
+/// Go into the value whose first token was just read, to the part of it that `part` names. The
+/// result is the first token of that part.
+fn entered(k: &mut Work, s: &[u8], t: Piece, part: &[u8]) -> Result<Piece, Error>
+    uses alloc
+{
+    let place: usize = place_of(&k.walk, t);
+    if !(is_object(t) || is_array(t)) {
+        let _o = blame(&mut k, Wrong::Absent, place)?;
+        return Ok(Piece::Fault);
+    }
+    for n in 0..s.len() {
+        let mut u = next(&mut k.walk, &s);
+        let mut here = false;
+        if is_object(t) {
+            match u {
+                Piece::Key => {
+                    here = is_named(&k.walk, &s, &part)?;
+                    u = next(&mut k.walk, &s);
+                }
+                _ => {}
+            }
+        } else {
+            here = match ml_text::parse_uint(&part) {
+                Ok(i) => i == n as u64 && (part.len() == 1 || part[0] != 48),
+                Err(_) => false,
+            };
+        }
+        let closed = match u {
+            Piece::CloseArray => true,
+            Piece::CloseObject => true,
+            _ => false,
+        };
+        if k.walk.stuck {
+            return Ok(Piece::Fault);
+        }
+        if closed {
+            let _o = blame(&mut k, Wrong::Absent, place)?;
+            return Ok(Piece::Fault);
+        }
+        if here {
+            return Ok(u);
+        }
+        let _end = skip(&mut k.walk, &s, u);
+        if k.walk.stuck {
+            return Ok(Piece::Fault);
+        }
+    }
+    Ok(Piece::Fault)
+}
+
+/// Go to the value at `path`, and return its first token.
+fn reached(k: &mut Work, s: &[u8], path: &[u8]) -> Result<Piece, Error>
+    uses alloc
+{
+    let mut t = next(&mut k.walk, &s);
+    if path.len() == 0 || k.walk.stuck {
+        return Ok(t);
+    }
+    if path[0] != 47 {
+        return Err(Error::Domain);
+    }
+    let mut from: usize = 1;
+    while from <= path.len()
+        invariant from <= path.len()
+        decreases path.len() - from
+    {
+        let end: usize = ml_text::find(&path, 47, from);
+        t = entered(&mut k, &s, t, &path[from..end])?;
+        if k.walk.stuck || end >= path.len() {
+            break;
+        }
+        from = end + 1;
+    }
+    Ok(t)
+}
+
+/// Whether the object that was just opened has only arrays, at least one, and stands alone.
+fn only_arrays(start: Walk, s: &[u8]) -> bool {
+    let mut w = start;
+    for n in 0..s.len() {
+        let t = next(&mut w, &s);
+        match t {
+            Piece::CloseObject => {
+                let done = match w.expects {
+                    Place::Done => is_over(&w, &s),
+                    _ => true,
+                };
+                return n > 0 && done;
+            }
+            Piece::Key => {
+                let u = next(&mut w, &s);
+                if !is_array(u) {
+                    return false;
+                }
+                let _end = skip(&mut w, &s, u);
+            }
+            _ => {
+                return false;
+            }
+        }
+    }
+    false
+}
+
+/// The shape of the table whose first token `t` was just read.
+fn detected(w: Walk, s: &[u8], t: Piece) -> Shape {
+    let mut v = w;
+    if is_object(t) {
+        return if only_arrays(w, &s) { Shape::Columns } else { Shape::Lines };
+    }
+    let u = next(&mut v, &s);
+    if is_array(u) { Shape::Rows } else { Shape::Records }
+}
+
+/// Read the table whose first token `t` was just read.
+fn table_at(k: &mut Work, s: &[u8], t: Piece, shape: Shape, header: bool) -> Result<Outcome, Error>
+    uses alloc
+{
+    let place: usize = place_of(&k.walk, t);
+    let object = is_object(t);
+    let array = is_array(t);
+    match shape {
+        Shape::Records => {
+            if array {
+                return records(&mut k, &s);
+            }
+        }
+        Shape::Rows => {
+            if array {
+                return rows(&mut k, &s, header);
+            }
+        }
+        Shape::Columns => {
+            if object {
+                return columns(&mut k, &s);
+            }
+        }
+        _ => {
+            if object && k.walk.depth == 1 {
+                return lines(&mut k, &s);
+            }
+            if object {
+                return record(&mut k, &s);
+            }
+        }
+    }
+    blame(&mut k, Wrong::Table, place)
+}
+
+/// Check the rest of the document behind the table.
+fn finish(k: &mut Work, s: &[u8]) -> Result<Outcome, Error> {
+    for _i in 0..s.len() +% 1 {
+        let t = next(&mut k.walk, &s);
+        match t {
+            Piece::End => {
+                return Ok(Outcome::Fine);
+            }
+            Piece::Fault => {
+                return Ok(Outcome::Fault);
+            }
+            _ => {}
+        }
+    }
+    Ok(Outcome::Fault)
+}
+
+/// Go through the whole text once.
+fn pass(k: &mut Work, s: &[u8], o: &Options, r: &mut Report) -> Result<Outcome, Error>
+    uses alloc
+{
+    k.walk = walk(skipped_mark(&s), o.limits);
+    k.row = 0;
+    let t = reached(&mut k, &s, &o.path)?;
+    if k.walk.stuck {
+        return Ok(Outcome::Fault);
+    }
+    if !k.second {
+        r.shape = match o.shape {
+            Shape::Detect => detected(k.walk, &s, t),
+            _ => o.shape,
+        };
+    }
+    let done = table_at(&mut k, &s, t, r.shape, o.header)?;
+    if !is_fine(done) {
+        return Ok(done);
+    }
+    r.rows = k.row;
+    k.row = 0;
+    if k.second {
+        return Ok(done);
+    }
+    finish(&mut k, &s)
+}
+
+/// Fill in the defect of a report.
+fn defect(s: &[u8], w: &Walk, row: usize) -> Defect {
+    let p = spot(&s, w.place);
+    Defect { what: w.wrong, position: w.place, line: p.line, column: p.column, row: row }
+}
+
+fn fresh(o: &Options) -> Result<Work, Error>
+    uses alloc
+{
+    let mut paths: Vec<Path> = vec_new();
+    push(&mut paths, Path { parent: 0, column: NONE, row: 0, after: 0, parts: true })?;
+    let mut raw = none();
+    let nothing: [u8; 1] = [0];
+    append(&mut raw, &nothing[0..0])?;
+    Ok(
+        Work {
+            walk: walk(0, o.limits),
+            second: false,
+            row: 0,
+            paths: paths,
+            raw: raw,
+            names: names(),
+            columns: vec_new(),
+            titles: none(),
+            words: words(&o.missing)?,
+            worded: o.infer || o.missing.len() > 0,
+            infer: o.infer,
+            flatten: o.flatten,
+            nested: 0,
+            hollow: 0,
+        },
+    )
+}
+
+/// Forget which rows had which keys, for the second pass.
+fn forget(paths: &mut [Path]) {
+    for i in 0..paths.len() {
+        paths[i].row = 0;
+    }
+}
+
+/// Fill all columns up to the last row. The result tells whether some need a second pass.
+fn close_first(columns: &mut [Growing], rows: usize) -> Result<bool, Error>
+    uses alloc
+{
+    let mut more = false;
+    for i in 0..columns.len() {
+        pad(&mut columns[i], rows)?;
+        settled(&mut columns[i])?;
+        more = more || columns[i].again;
+    }
+    Ok(more)
+}
+
+/// A 1 for each column without a value whose key holds objects in other records.
+fn hollows(paths: &[Path], columns: &[Growing]) -> Result<Vec<u8>, Error>
+    uses alloc
+{
+    let mut out = filled(columns.len(), 0u8)?;
+    for i in 0..paths.len() {
+        if i > 0 && paths[i].parts {
+            let c: usize = paths[i].column;
+            if c < columns.len() && c < out.len() && columns[c].notes.missing == columns[c].rows {
+                out[c] = 1;
+            }
+        }
+    }
+    Ok(out)
+}
+
+fn some(marks: &[u8]) -> bool {
+    for i in 0..marks.len() {
+        if marks[i] == 1 {
+            return true;
+        }
+    }
+    false
+}
+
+/// Take the marked columns out.
+fn without(k: &mut Work, marks: &[u8]) -> Result<(), Error>
+    uses alloc
+{
+    let mut titles = none();
+    for i in 0..marks.len() {
+        if marks[i] == 0 {
+            let at = span(&k.titles, i);
+            append(&mut titles, &k.titles.bytes[at.start..at.end])?;
+        }
+    }
+    let columns = unmarked(&mut k.columns, &marks)?;
+    k.columns = columns;
+    k.titles = titles;
+    Ok(())
+}
+
+/// A column, taken out of its place.
+fn emptied(c: &mut Growing) -> Growing {
+    mem_replace(&mut c, growing(false))
+}
+
+fn unmarked(columns: &mut [Growing], marks: &[u8]) -> Result<Vec<Growing>, Error>
+    uses alloc
+{
+    let n: usize = columns.len();
+    let mut out: Vec<Growing> = vec_new();
+    for i in 0..n
+        invariant columns.len() == n
+    {
+        if i < marks.len() && marks[i] == 0 {
+            let c = emptied(&mut columns[i]);
+            push(&mut out, c)?;
+        }
+    }
+    Ok(out)
+}
+
+fn notes(columns: &[Growing]) -> Result<Vec<Notes>, Error>
+    uses alloc
+{
+    let mut out: Vec<Notes> = vec_new();
+    for i in 0..columns.len() {
+        push(&mut out, columns[i].notes)?;
+    }
+    Ok(out)
+}
+
+fn close_second(columns: &mut [Growing], rows: usize) -> Result<(), Error>
+    uses alloc
+{
+    for i in 0..columns.len() {
+        pad_text(&mut columns[i], rows)?;
+    }
+    Ok(())
+}
+
+fn filled_in(s: &[u8], o: &Options, r: &mut Report) -> Result<Table, Error>
+    uses alloc
+{
+    if is_wide(&s) {
+        r.defect = Defect { what: Wrong::Utf16, position: 0, line: 1, column: 1, row: 0 };
+        return Err(Error::Format(0));
+    }
+    let mut k = fresh(&o)?;
+    let first = pass(&mut k, &s, &o, &mut r)?;
+    r.nested = k.nested;
+    r.hollow = k.hollow;
+    if !is_fine(first) {
+        r.defect = defect(&s, &k.walk, k.row);
+        return Err(Error::Format(k.walk.place));
+    }
+    let more = close_first(&mut k.columns, r.rows)?;
+    if more {
+        k.second = true;
+        forget(&mut k.paths);
+        let second = pass(&mut k, &s, &o, &mut r)?;
+        if !is_fine(second) {
+            return Err(Error::Shape);
+        }
+        close_second(&mut k.columns, r.rows)?;
+    }
+    if k.titles.spans.len() != k.columns.len() {
+        k.titles = numbered_names(k.columns.len())?;
+    }
+    let hollow = hollows(&k.paths, &k.columns)?;
+    if some(&hollow) {
+        without(&mut k, &hollow)?;
+    }
+    let t = assembled(&mut k.columns, &k.titles, r.rows, o.categories)?;
+    r.columns = notes(&k.columns)?;
+    Ok(t)
+}
+
+pub fn read(s: &[u8], o: &Options, r: &mut Report) -> Result<Table, Error> {
+    let t = filled_in(&s, &o, &mut r)?;
+    sealed(t)
+}
+
+pub fn read_table(s: &[u8]) -> Result<Table, Error> {
+    let o = options();
+    let mut r = report();
+    read(&s, &o, &mut r)
+}
+
+pub fn explain(b: &mut Buffer, d: &Defect) {
+    match d.what {
+        Wrong::Nothing => {}
+        _ => {
+            if d.row > 0 {
+                b.text("row ");
+                b.uint(d.row as u64);
+                b.text(", ");
+            }
+            b.text("line ");
+            b.uint(d.line as u64);
+            b.text(", character ");
+            b.uint(d.column as u64);
+            b.text(": ");
+            describe(&mut b, d.what);
+        }
+    }
+}

@@ -1,0 +1,122 @@
+use learn_extrema_types::{Claim, Direction, Report, StopReason, Target};
+use learn_failure::Failure;
+use ml_buffer::Buffer;
+use ml_error::Error;
+use ml_text::{Span, inside};
+
+// Recorded cases as text. A case is a line `NAME INPUTS = OUTPUTS`. A test program reads the
+// inputs, computes the outputs and writes the whole line again, which `verify.py` compares with
+// the recorded one. The words are separated by single spaces.
+
+/// The words of a line.
+pub fn words(line: &[u8]) -> Result<Vec<Span>, Failure>
+    uses alloc
+    ensures match result {
+        Ok(v) => inside(v@, line.len()),
+        Err(_) => true,
+    };
+
+example words("ab") == Ok([Span { start: 0, end: 2 }]);
+example words("ab") != Ok([Span { start: 0, end: 5 }]);
+
+/// The decimal number in word `i`, and 0 if there is none.
+pub fn whole(line: &[u8], f: &[Span], i: usize) -> u64
+    ensures i >= f.len() ==> result == 0;
+
+example whole("7", [Span { start: 0, end: 1 }], 0) == 7;
+example whole("7", [Span { start: 0, end: 1 }], 1) != 7;
+
+/// The decimal numbers of a line. A word with other bytes has no useful value.
+pub fn listed(line: &[u8]) -> Result<Vec<u16>, Failure>
+    uses alloc
+    ensures line.len() == 0
+        ==> match result {
+            Ok(v) => v.len() == 0,
+            Err(_) => true,
+        };
+
+example listed("") == Ok([]);
+example listed("") != Ok([1]);
+
+/// The hexadecimal number in word `i`, and 0 if there is none.
+pub fn hex(line: &[u8], f: &[Span], i: usize) -> u64
+    ensures i >= f.len() ==> result == 0;
+
+example hex("1f", [Span { start: 0, end: 2 }], 0) == 31;
+example hex("1f", [Span { start: 0, end: 2 }], 1) != 31;
+
+/// The number whose bits word `i` gives in hexadecimal.
+pub fn real(line: &[u8], f: &[Span], i: usize) -> f64;
+
+/// Whether word `i` is `w`.
+pub fn is(line: &[u8], f: &[Span], i: usize, w: &[u8]) -> bool
+    ensures i >= f.len() ==> !result;
+
+example is("ab", [Span { start: 0, end: 2 }], 0, "ab") == true;
+example is("ab", [Span { start: 0, end: 2 }], 1, "ab") != true;
+
+/// Max for 0 and Min for any other number.
+pub fn direction(d: u64) -> Direction
+    ensures (d == 0) == (result == Direction::Max);
+
+example direction(1) == Direction::Min;
+example direction(1) != Direction::Max;
+
+/// The target that three words of a case stand for.
+pub fn target(kind: u64, a: u64, b: u64) -> Target;
+
+/// A space and the bits of `x`.
+pub fn put_real(b: &mut Buffer, x: f64)
+    uses alloc;
+
+/// A space, `~` and the bits of `x`: a number that may differ from the recorded one in its last
+/// bits, because a function of the system's math library is part of it in Rust.
+pub fn put_near(b: &mut Buffer, x: f64)
+    uses alloc;
+
+/// A space and a number.
+pub fn put_whole(b: &mut Buffer, n: u64)
+    uses alloc
+    ensures !b.full ==> b.data.len() > old(b).data.len();
+
+example put_whole(Buffer { data: [], full: false } => Buffer { data: [32, 55], full: false }, 7);
+example put_whole(
+    Buffer { data: [], full: false } => Buffer { data: [], full: false },
+    7,
+) forbids ();
+
+/// ` !` and the text of a refusal.
+pub fn put_failure(b: &mut Buffer, f: &Failure)
+    uses alloc
+    ensures !b.full ==> b.data.len() > old(b).data.len();
+
+example put_failure(
+    Buffer { data: [], full: false } => Buffer { data: [32, 33, 65], full: false },
+    Failure { kind: Error::Domain, text: [65] },
+);
+example put_failure(
+    Buffer { data: [], full: false } => Buffer { data: [], full: false },
+    Failure { kind: Error::Domain, text: [65] },
+) forbids ();
+
+/// The calls, the uniform calls, the reason to stop, whether a threshold was hit, the claim and
+/// the seed of a search.
+pub fn put_outcome(
+    b: &mut Buffer,
+    calls: usize,
+    uniform_calls: usize,
+    stop: StopReason,
+    hit: Option<bool>,
+    claim: Claim,
+    seed: Option<u64>,
+)
+    uses alloc;
+
+/// A whole count search: the digest of its reads and the report or the refusal.
+pub fn put_counted(b: &mut Buffer, digest: u64, r: &Result<Report, Failure>)
+    uses alloc;
+
+/// Whether two claims are the same, with the same bits in each number.
+pub fn same_claim(a: Claim, b: Claim) -> bool;
+
+pub fn same_report(a: &Report, b: &Report) -> bool;

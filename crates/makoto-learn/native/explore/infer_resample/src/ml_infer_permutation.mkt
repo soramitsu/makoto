@@ -1,0 +1,424 @@
+use ml_extended::Tail;
+use ml_infer::{Alternative, Effect, Kind, Method, Reference, blank, options};
+use ml_infer_tail::put;
+use ml_random::{below, next};
+use ml_real::{NAN, is_finite};
+use ml_stats::{extent, present, present_pairs};
+use ml_stats_sums::{ZERO, number};
+use ml_sum::pair_div;
+use ml_vec::{extend, filled, identity, push};
+
+/// The most arrangements that are visited at all, and a bound for counting them.
+const MOST: u64 = 0x4000000;
+const MANY: u64 = 0xffffffffffffffff;
+
+/// What to do, and what was found.
+struct Work {
+    alternative: Alternative,
+    seen: f64,
+    margin: f64,
+    extreme: u64,
+    arrangements: u64,
+}
+
+/// Whether to visit all of `count` arrangements.
+fn visits(count: u64, permutations: u64, m: Method) -> Result<bool, Error> {
+    match m {
+        Method::Exact => if count <= MOST { Ok(true) } else { Err(Error::Limit) },
+        _ => {
+            let all = match m {
+                Method::Asymptotic => false,
+                _ => count <= permutations,
+            };
+            if !all && permutations == 0 { Err(Error::Domain) } else { Ok(all) }
+        }
+    }
+}
+
+fn work(seen: f64, o: Options) -> Result<Work, Error> {
+    if seen != seen {
+        return Err(Error::Domain);
+    }
+    let size = f64_abs(seen);
+    Ok(
+        Work {
+            alternative: o.alternative,
+            seen: seen,
+            // `2^-40`.
+            margin: if is_finite(seen) { size * 0.0000000000009094947017729282 } else { 0.0 },
+            extreme: 0,
+            arrangements: 0,
+        },
+    )
+}
+
+/// Count one arrangement with the statistic `t`.
+fn note(w: &mut Work, t: f64) {
+    let less = match w.alternative {
+        Alternative::Less => t > w.seen + w.margin,
+        Alternative::Greater => t < w.seen - w.margin,
+        Alternative::TwoSided => f64_abs(t) < f64_abs(w.seen) - w.margin,
+    };
+    w.arrangements = w.arrangements +% 1;
+    if !less {
+        w.extreme = w.extreme +% 1;
+    }
+}
+
+fn finished(w: &Work, all: bool, first: usize, second: usize) -> Permuted {
+    let mut o = options();
+    o.alternative = w.alternative;
+    o.level = NAN;
+    let mut t = blank(Kind::Permutation, o);
+    t.statistic = w.seen;
+    t.estimate = w.seen;
+    t.effect = w.seen;
+    t.effect_kind = Effect::Statistic;
+    t.first = first;
+    t.second = second;
+    // The arrangement of the data is one more when the others are drawn.
+    let one: u64 = if all { 0 } else { 1 };
+    let e = number((w.extreme +% one) as% usize);
+    let n = number((w.arrangements +% one) as% usize);
+    put(&mut t, Tail { log: ZERO, factor: pair_div(e, n) });
+    t.reference = if all { Reference::Exact } else { Reference::Simulated };
+    Permuted { test: t, extreme: w.extreme, arrangements: w.arrangements }
+}
+
+/// The number of ways to choose `k` of `n`, or `MANY` when it is above `MOST`.
+fn choices(n: usize, k: usize) -> u64 {
+    let least = if k < n -% k { k } else { n -% k };
+    let mut c: u64 = 1;
+    for i in 0..least {
+        // The value stays below `2^26 * 2^37` for data in memory.
+        c = c *% ((n -% i) as% u64) / (i as u64 + 1);
+        if c > MOST {
+            return MANY;
+        }
+    }
+    c
+}
+
+/// `n!`, or `MANY` when it is above `MOST`.
+fn orders(n: usize) -> u64 {
+    let mut c: u64 = 1;
+    for i in 0..n {
+        c = c *% (i as u64 +% 1);
+        if c > MOST {
+            return MANY;
+        }
+    }
+    c
+}
+
+/// Exchange the first `count` places in turn with one from there on.
+fn stir(v: &mut [f64], count: usize, r: &mut Rng)
+    ensures v.len() == old(v).len()
+{
+    let n = v.len();
+    for i in 0..count
+        invariant v.len() == n
+    {
+        if i >= n {
+            break;
+        }
+        let step = below(&mut r, (n - i) as u64);
+        let k = i +% step as% usize;
+        if k < n {
+            let x = v[i];
+            v[i] = v[k];
+            v[k] = x;
+        }
+    }
+}
+
+/// Go to the next choice of `chosen.len()` of `n` places, which are in increasing order. The result
+/// is false after the last one.
+fn next_choice(chosen: &mut [usize], n: usize) -> bool
+    ensures chosen.len() == old(chosen).len()
+{
+    let k = chosen.len();
+    let mut at = k;
+    for back in 0..k {
+        let i = k - 1 - back;
+        if chosen[i] < n -% k +% i {
+            at = i;
+            break;
+        }
+    }
+    if at >= k {
+        return false;
+    }
+    let first = chosen[at] +% 1;
+    for i in at..k
+        invariant chosen.len() == k
+    {
+        chosen[i] = first +% (i - at);
+    }
+    true
+}
+
+/// Put the chosen values first and the others after them.
+fn divide(all: &[f64], chosen: &[usize], xs: &mut [f64], ys: &mut [f64])
+    ensures xs.len() == old(xs).len()
+    ensures ys.len() == old(ys).len()
+{
+    let mut i: usize = 0;
+    let mut j: usize = 0;
+    for s in 0..all.len()
+        invariant xs.len() == old(xs).len()
+        invariant ys.len() == old(ys).len()
+    {
+        if i < chosen.len() && chosen[i] == s {
+            if i < xs.len() {
+                xs[i] = all[s];
+            }
+            i = i +% 1;
+        } else {
+            if j < ys.len() {
+                ys[j] = all[s];
+            }
+            j = j +% 1;
+        }
+    }
+}
+
+fn shifted(xs: &[f64], shift: f64) -> Result<Vec<f64>, Error>
+    uses alloc
+{
+    let mut v: Vec<f64> = vec_new();
+    for i in 0..xs.len() {
+        push(&mut v, xs[i] - shift)?;
+    }
+    extent(&v)?;
+    Ok(v)
+}
+
+pub fn permutation_two<S: TwoSampleStatistic>(
+    xs: &[f64],
+    ys: &[f64],
+    statistic: &mut S,
+    permutations: u64,
+    o: Options,
+    r: &mut Rng,
+) -> Result<Permuted, Error> {
+    let mut one = shifted(&xs, o.null)?;
+    let mut two = shifted(&ys, 0.0)?;
+    let seen = statistic.of_two(&one, &two)?;
+    let mut w = work(seen, o)?;
+    let k = xs.len();
+    let mut all = shifted(&one, 0.0)?;
+    extend(&mut all, &two)?;
+    let n = all.len();
+    let every = visits(choices(n, k), permutations, o.method)?;
+    if every {
+        let mut chosen = identity(k)?;
+        for _a in 0..MOST {
+            divide(&all, &chosen, &mut one, &mut two);
+            let t = statistic.of_two(&one, &two)?;
+            note(&mut w, t);
+            let more = next_choice(&mut chosen, n);
+            if !more {
+                break;
+            }
+        }
+    } else {
+        for _a in 0..permutations {
+            stir(&mut all, k, &mut r);
+            if k <= all.len() {
+                let t = statistic.of_two(&all[0..k], &all[k..all.len()])?;
+                note(&mut w, t);
+            }
+        }
+    }
+    Ok(finished(&w, every, k, ys.len()))
+}
+
+/// Go to the next order of the places, in the order of a dictionary.
+fn next_order(v: &mut [usize]) -> bool
+    ensures v.len() == old(v).len()
+{
+    let n = v.len();
+    if n < 2 {
+        return false;
+    }
+    let mut at = n;
+    for back in 1..n {
+        let i = n - back;
+        if v[i - 1] < v[i] {
+            at = i;
+            break;
+        }
+    }
+    if at >= n || at == 0 {
+        return false;
+    }
+    // The places from `at` on decrease. The last one that is greater takes the place before.
+    let low = v[at - 1];
+    let mut other = at;
+    for i in at..n {
+        if v[i] > low {
+            other = i;
+        }
+    }
+    if other < n {
+        v[at - 1] = v[other];
+        v[other] = low;
+    }
+    let half = (n - at) / 2;
+    for i in 0..half
+        invariant v.len() == n
+    {
+        let x = v[at + i];
+        v[at + i] = v[n - 1 - i];
+        v[n - 1 - i] = x;
+    }
+    true
+}
+
+fn reorder(all: &[f64], places: &[usize], out: &mut [f64])
+    ensures out.len() == old(out).len()
+{
+    for i in 0..out.len() {
+        if i < places.len() && places[i] < all.len() {
+            out[i] = all[places[i]];
+        }
+    }
+}
+
+pub fn permutation_pairs<S: PairStatistic>(
+    xs: &[f64],
+    ys: &[f64],
+    statistic: &mut S,
+    permutations: u64,
+    o: Options,
+    r: &mut Rng,
+) -> Result<Permuted, Error> {
+    if xs.len() != ys.len() {
+        return Err(Error::Shape);
+    }
+    extent(&xs)?;
+    let mut two = shifted(&ys, 0.0)?;
+    let seen = statistic.of_pairs(&xs, &two)?;
+    let mut w = work(seen, o)?;
+    let n = xs.len();
+    let every = visits(orders(n), permutations, o.method)?;
+    if every {
+        let mut places = identity(n)?;
+        for _a in 0..MOST {
+            reorder(&ys, &places, &mut two);
+            let t = statistic.of_pairs(&xs, &two)?;
+            note(&mut w, t);
+            let more = next_order(&mut places);
+            if !more {
+                break;
+            }
+        }
+    } else {
+        for _a in 0..permutations {
+            stir(&mut two, n -% 1, &mut r);
+            let t = statistic.of_pairs(&xs, &two)?;
+            note(&mut w, t);
+        }
+    }
+    Ok(finished(&w, every, n, 0))
+}
+
+/// Change the signs of the values whose bit of `mask` is set.
+fn sign_by(all: &[f64], mask: u64, out: &mut [f64])
+    ensures out.len() == old(out).len()
+{
+    for i in 0..out.len() {
+        if i < all.len() {
+            let set = i < 64 && (mask >> (i as% u32 & 63)) & 1 == 1;
+            out[i] = if set { -all[i] } else { all[i] };
+        }
+    }
+}
+
+fn sign_at_random(all: &[f64], out: &mut [f64], r: &mut Rng)
+    ensures out.len() == old(out).len()
+{
+    let mut word: u64 = 0;
+    for i in 0..out.len() {
+        if i % 64 == 0 {
+            word = next(&mut r);
+        }
+        if i < all.len() {
+            out[i] = if word & 1 == 1 { -all[i] } else { all[i] };
+        }
+        word = word >> 1;
+    }
+}
+
+pub fn permutation_signs<S: Statistic>(
+    xs: &[f64],
+    statistic: &mut S,
+    permutations: u64,
+    o: Options,
+    r: &mut Rng,
+) -> Result<Permuted, Error> {
+    let all = shifted(&xs, o.null)?;
+    let seen = statistic.of(&all)?;
+    let mut w = work(seen, o)?;
+    let n = all.len();
+    let count = if n < 27 { 1u64 << (n as% u32 & 31) } else { MANY };
+    let every = visits(count, permutations, o.method)?;
+    let mut out = filled(n, 0.0)?;
+    if every {
+        for mask in 0..count {
+            sign_by(&all, mask, &mut out);
+            let t = statistic.of(&out)?;
+            note(&mut w, t);
+        }
+    } else {
+        for _a in 0..permutations {
+            sign_at_random(&all, &mut out, &mut r);
+            let t = statistic.of(&out)?;
+            note(&mut w, t);
+        }
+    }
+    Ok(finished(&w, every, n, 0))
+}
+
+pub fn permutation_two_present<S: TwoSampleStatistic>(
+    xs: &[f64],
+    ys: &[f64],
+    statistic: &mut S,
+    permutations: u64,
+    o: Options,
+    r: &mut Rng,
+) -> Result<Permuted, Error> {
+    let p = present(&xs)?;
+    let q = present(&ys)?;
+    let mut t = permutation_two(&p.values, &q.values, &mut statistic, permutations, o, &mut r)?;
+    t.test.missing = p.missing +% q.missing;
+    Ok(t)
+}
+
+pub fn permutation_pairs_present<S: PairStatistic>(
+    xs: &[f64],
+    ys: &[f64],
+    statistic: &mut S,
+    permutations: u64,
+    o: Options,
+    r: &mut Rng,
+) -> Result<Permuted, Error> {
+    let p = present_pairs(&xs, &ys)?;
+    let mut t = permutation_pairs(&p.first, &p.second, &mut statistic, permutations, o, &mut r)?;
+    t.test.missing = p.missing;
+    Ok(t)
+}
+
+pub fn permutation_signs_present<S: Statistic>(
+    xs: &[f64],
+    statistic: &mut S,
+    permutations: u64,
+    o: Options,
+    r: &mut Rng,
+) -> Result<Permuted, Error> {
+    let p = present(&xs)?;
+    let mut t = permutation_signs(&p.values, &mut statistic, permutations, o, &mut r)?;
+    t.test.missing = p.missing;
+    Ok(t)
+}

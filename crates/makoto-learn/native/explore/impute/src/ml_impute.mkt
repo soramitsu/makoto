@@ -1,0 +1,302 @@
+use ml_category::Category;
+use ml_impute_data::check;
+use ml_matrix::copied;
+use ml_matrix_cells::{cell_fits, read_column};
+use ml_real::NAN;
+use ml_stats_moments::{mean_of, moments_present};
+use ml_table::{Column, Values, sealed};
+use ml_vec::{filled, identity, push};
+
+// The centres
+
+/// The most frequent class, NaN when all are missing.
+fn most_frequent(x: &[f64], counts: &mut [usize]) -> f64
+    ensures counts.len() == old(counts).len()
+{
+    for i in 0..x.len() {
+        if x[i] == x[i] {
+            let c = x[i] as% usize;
+            if c < counts.len() {
+                counts[c] = counts[c] +% 1;
+            }
+        }
+    }
+    let mut best: usize = 0;
+    let mut most: usize = 0;
+    for c in 0..counts.len() {
+        if counts[c] > most {
+            most = counts[c];
+            best = c;
+        }
+    }
+    if most == 0 { NAN } else { best as% f64 }
+}
+
+fn centre_of(x: &[f64], levels: usize) -> Result<f64, Error>
+    uses alloc
+{
+    if levels > 0 {
+        let mut counts = filled(levels, 0usize)?;
+        let c = most_frequent(&x, &mut counts);
+        return Ok(c);
+    }
+    if !has_number(&x) {
+        return Ok(NAN);
+    }
+    let m = moments_present(&x)?;
+    mean_of(m)
+}
+
+fn has_number(x: &[f64]) -> bool {
+    for i in 0..x.len() {
+        if x[i] == x[i] {
+            return true;
+        }
+    }
+    false
+}
+
+pub fn centres(d: &Data) -> Result<Vec<f64>, Error> {
+    check(&d)?;
+    let mut out: Vec<f64> = vec_new();
+    let mut column = filled(d.x.rows, 0.0)?;
+    for j in 0..d.x.cols
+        invariant column.len() == d.x.rows && out.len() == j
+    {
+        read_column(&d.x.data, d.x.rows, d.x.cols, j, &mut column);
+        let c = centre_of(&column, d.levels[j])?;
+        push(&mut out, c)?;
+    }
+    Ok(out)
+}
+
+// The record
+
+pub fn begin(x: &Matrix) -> Result<Filled, Error> {
+    let v = copied(&x)?;
+    Ok(Filled { values: v, cells: vec_new(), donors: vec_new(), left: 0 })
+}
+
+fn write(x: &mut [f64], at: usize, v: f64) -> bool
+    ensures x.len() == old(x).len()
+{
+    if at < x.len() {
+        x[at] = v;
+        return true;
+    }
+    false
+}
+
+pub fn put(
+    f: &mut Filled,
+    row: usize,
+    column: usize,
+    value: f64,
+    how: Source,
+    from: &[usize],
+) -> Result<(), Error> {
+    if row >= f.values.rows || column >= f.values.cols {
+        return Err(Error::Shape);
+    }
+    if value != value {
+        f.left = f.left +% 1;
+        return Ok(());
+    }
+    let at = row *% f.values.cols +% column;
+    let fine = write(&mut f.values.data, at, value);
+    if !fine {
+        return Err(Error::Shape);
+    }
+    record(&mut f.cells, &mut f.donors, row, column, how, &from)
+}
+
+fn record(
+    cells: &mut Vec<Cell>,
+    donors: &mut Vec<usize>,
+    row: usize,
+    column: usize,
+    how: Source,
+    from: &[usize],
+) -> Result<(), Error>
+    uses alloc
+{
+    let first = donors.len();
+    for i in 0..from.len() {
+        push(&mut donors, from[i])?;
+    }
+    push(&mut cells, Cell { row: row, column: column, how: how, first: first, count: from.len() })
+}
+
+pub fn finished(f: Filled, rows: usize, cols: usize) -> Result<Filled, Error> {
+    if !ml_matrix::is_valid(&f.values) || f.values.rows != rows || f.values.cols != cols {
+        return Err(Error::Shape);
+    }
+    Ok(f)
+}
+
+/// Fill the holes of a row.
+fn fill_row(row: &[f64], i: usize, centres: &[f64], f: &mut Filled) -> Result<(), Error>
+    uses alloc
+    ensures f.values.rows == old(f).values.rows && f.values.cols == old(f).values.cols
+    ensures f.values.data.len() == old(f).values.data.len()
+{
+    let none: [usize; 0] = [];
+    for j in 0..row.len()
+        invariant f.values.rows == old(f).values.rows && f.values.cols == old(f).values.cols
+        invariant f.values.data.len() == old(f).values.data.len()
+    {
+        if row[j] != row[j] && j < centres.len() {
+            put(&mut f, i, j, centres[j], Source::Column, &none)?;
+        }
+    }
+    Ok(())
+}
+
+pub fn fill_with(d: &Data, centres: &[f64]) -> Result<Filled, Error> {
+    check(&d)?;
+    if centres.len() != d.x.cols {
+        return Err(Error::Shape);
+    }
+    let mut f = begin(&d.x)?;
+    for i in 0..d.x.rows
+        invariant shaped(f.values, d.x.rows as int, d.x.cols as int)
+    {
+        proof {
+            ml_vec::row_fits(i as int, d.x.rows as int, d.x.cols as int);
+        }
+        fill_row(&d.x.data[i * d.x.cols..i * d.x.cols + d.x.cols], i, &centres, &mut f)?;
+    }
+    Ok(f)
+}
+
+// Back to a table
+
+fn present(x: &[f64]) -> Result<Vec<bool>, Error>
+    uses alloc
+{
+    let mut out: Vec<bool> = vec_new();
+    for i in 0..x.len() {
+        push(&mut out, x[i] == x[i])?;
+    }
+    Ok(out)
+}
+
+/// Whether every number is whole and can stand in an `i64` without rounding.
+fn all_whole(x: &[f64]) -> bool {
+    for i in 0..x.len() {
+        let v = x[i];
+        if v == v && !(f64_floor(v) == v && f64_abs(v) <= 9007199254740992.0) {
+            return false;
+        }
+    }
+    true
+}
+
+/// The integers of a column with the filled ones in the holes.
+fn integers(before: &[i64], x: &[f64], valid: &[bool]) -> Result<Vec<i64>, Error>
+    uses alloc
+{
+    let mut out: Vec<i64> = vec_new();
+    for i in 0..x.len() {
+        let there = i < valid.len() && i < before.len() && valid[i];
+        push(
+            &mut out,
+            if there { before[i] } else { if x[i] == x[i] { x[i] as% i64 } else { 0 } },
+        )?;
+    }
+    Ok(out)
+}
+
+fn booleans(x: &[f64]) -> Result<Vec<bool>, Error>
+    uses alloc
+{
+    let mut out: Vec<bool> = vec_new();
+    for i in 0..x.len() {
+        push(&mut out, x[i] == 1.0)?;
+    }
+    Ok(out)
+}
+
+/// The codes of the classes, 0 for a missing one. `Error::Domain` for one that is not below `levels`.
+fn codes(x: &[f64], levels: usize) -> Result<Vec<u32>, Error>
+    uses alloc
+{
+    let mut out: Vec<u32> = vec_new();
+    for i in 0..x.len() {
+        let v = x[i];
+        if v == v {
+            if !(v >= 0.0 && v < levels as% f64) {
+                return Err(Error::Domain);
+            }
+            push(&mut out, v as% u32)?;
+        } else {
+            push(&mut out, 0u32)?;
+        }
+    }
+    Ok(out)
+}
+
+/// The values of a column with the filled ones in the holes.
+fn refilled(c: &Column, x: &[f64]) -> Result<Values, Error>
+    uses alloc
+{
+    match c.values {
+        Values::Real(_) => Ok(Values::Real(ml_vec::copied(&x)?)),
+        Values::Integer(v) => {
+            if all_whole(&x) {
+                return Ok(Values::Integer(integers(&v, &x, &c.valid)?));
+            }
+            Ok(Values::Real(ml_vec::copied(&x)?))
+        }
+        Values::Boolean(_) => Ok(Values::Boolean(booleans(&x)?)),
+        Values::Category(k) => {
+            let own = codes(&x, k.labels.spans.len())?;
+            let all = identity(k.labels.spans.len())?;
+            let labels = ml_texts::picked(&k.labels, &all)?;
+            Ok(Values::Category(Category { codes: own, labels: labels }))
+        }
+        Values::Text(_) => Err(Error::Domain),
+    }
+}
+
+/// Put the filled values in a column.
+fn refill(c: &mut Column, x: &[f64]) -> Result<(), Error>
+    uses alloc
+{
+    if c.valid.len() != x.len() {
+        return Err(Error::Shape);
+    }
+    let v = refilled(&c, &x)?;
+    c.values = v;
+    c.valid = present(&x)?;
+    Ok(())
+}
+
+fn refill_all(t: &mut Table, columns: &[usize], f: &Filled) -> Result<(), Error>
+    uses alloc
+{
+    let rows = f.values.rows;
+    let cols = f.values.cols;
+    let mut x = filled(rows, 0.0)?;
+    if !ml_matrix::is_valid(&f.values) || columns.len() != cols || t.rows != rows {
+        return Err(Error::Shape);
+    }
+    for j in 0..cols
+        invariant x.len() == rows
+    {
+        let at = columns[j];
+        if at >= t.columns.len() {
+            return Err(Error::Domain);
+        }
+        read_column(&f.values.data, rows, cols, j, &mut x);
+        refill(&mut t.columns[at], &x)?;
+    }
+    Ok(())
+}
+
+pub fn completed(t: &Table, columns: &[usize], f: &Filled) -> Result<Table, Error> {
+    let every = identity(t.columns.len())?;
+    let mut r = ml_table_columns::select(&t, &every)?;
+    refill_all(&mut r, &columns, &f)?;
+    sealed(r)
+}

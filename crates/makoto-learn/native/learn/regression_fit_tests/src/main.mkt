@@ -1,0 +1,141 @@
+// The float fits: unit tests and seeded cases. `verify.py` compares the lines with
+// `recorded/cases.txt`, which `differential` writes from the Rust originals.
+mod draw;
+mod fit_checks;
+mod learn_failure;
+mod learn_model;
+mod learn_model_int;
+mod learn_regression;
+mod learn_regression_basis;
+mod learn_regression_deep;
+mod learn_regression_relu;
+mod learn_sample;
+mod ml_check;
+mod ml_error;
+mod ml_real;
+mod parts;
+mod scalar_cases;
+mod shown;
+
+use draw::{case, column};
+use learn_failure::Failure;
+use learn_regression::{affine, incremental_loss};
+use learn_regression_deep::path;
+use learn_regression_relu::relu_path;
+use ml_check::Report;
+use ml_error::status;
+use parts::{chosen, mine};
+
+fn main() -> u8
+    uses io, env, alloc
+{
+    let mut r = Report::new();
+    let done = all(&mut r);
+    match done {
+        Ok(_) => r.finish(),
+        Err(e) => {
+            print_str("stopped by an error, status ");
+            print_uint(status(e.kind) as u64);
+            println();
+            status(e.kind)
+        }
+    }
+}
+
+fn title(name: &[u8], i: u64)
+    uses io
+{
+    print_bytes(&name);
+    print_str(" ");
+    print_uint(i);
+}
+
+fn all(r: &mut Report) -> Result<(), Failure>
+    uses io, env, alloc
+{
+    let part = chosen();
+    fit_checks::run(&mut r, mine(part, 0))?;
+    let mut state: u64 = 20260917;
+    for i in 0..400u64 {
+        losses(&mut state, i, mine(part, i))?;
+    }
+    for i in 0..400u64 {
+        let c = case(&mut state, 60)?;
+        if !mine(part, i) {
+            continue;
+        }
+        title("affine", i);
+        match affine(&c.rows, c.output)? {
+            Some(m) => shown::model(&m),
+            None => print_str(" none"),
+        }
+        println();
+    }
+    let widths: [usize; 4] = [1, 2, 4, 8];
+    for i in 0..250u64 {
+        let c = case(&mut state, 60)?;
+        if !mine(part, i) {
+            continue;
+        }
+        title("relu", i);
+        let found = relu_path(&c.rows, c.output, &widths)?;
+        for k in 0..found.len() {
+            print_str("; ");
+            print_uint(found[k].width as u64);
+            shown::model(&found[k].model);
+        }
+        println();
+    }
+    for i in 0..150u64 {
+        let c = case(&mut state, 60)?;
+        if !mine(part, i) {
+            continue;
+        }
+        title("deep", i);
+        let found = path(&c.rows, &c.inputs, c.output)?;
+        for k in 0..found.len() {
+            print_str(";");
+            match found[k].model {
+                Some(m) => shown::model(&m),
+                None => print_str(" none"),
+            }
+        }
+        println();
+    }
+    scalar_cases::scalars(&mut state, true);
+    Ok(())
+}
+
+fn losses(state: &mut u64, i: u64, on: bool) -> Result<(), Failure>
+    uses io, alloc
+{
+    let c = case(&mut state, 60)?;
+    if !on {
+        for kind in 0..5u64 {
+            let unused = column(&mut state, &c.rows, kind)?;
+        }
+        return Ok(());
+    }
+    title("loss", i);
+    let score = incremental_loss(&c.rows, c.output)?;
+    match score {
+        Some(f) => {
+            for kind in 0..5u64 {
+                let values = column(&mut state, &c.rows, kind)?;
+                match f.loss(&values) {
+                    Some(x) => shown::bits(x),
+                    None => print_str(" -"),
+                }
+            }
+        }
+        None => {
+            // The Rust half draws the columns in this case too.
+            for kind in 0..5u64 {
+                let unused = column(&mut state, &c.rows, kind)?;
+                print_str(" none");
+            }
+        }
+    }
+    println();
+    Ok(())
+}

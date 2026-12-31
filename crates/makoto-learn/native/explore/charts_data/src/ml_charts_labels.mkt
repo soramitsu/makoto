@@ -1,0 +1,282 @@
+use ml_charts_page::{Hold, Plot, laid_out, note_width, point_of, write_at};
+use ml_geometry::Rect;
+use ml_plot::{Panel, Place};
+use ml_plot_model::Mark;
+use ml_real::{is_finite, max, min};
+use ml_vec::push;
+
+/// Where a text may stand from its point, in widths of the type.
+#[derive(Copy)]
+struct Way {
+    dx: f64,
+    dy: f64,
+    hold: Hold,
+}
+
+fn side(right: bool, dy: f64) -> Way {
+    if right {
+        return Way { dx: 0.55, dy: dy, hold: Hold::Left };
+    }
+    Way { dx: -0.55, dy: dy, hold: Hold::Right }
+}
+
+/// The ways in the order in which they are tried.
+fn way(k: usize, right: bool) -> Way {
+    match k {
+        0 => side(right, 0.0),
+        1 => side(right, 0.75),
+        2 => side(right, -0.75),
+        3 => Way { dx: 0.0, dy: 1.0, hold: Hold::Middle },
+        4 => Way { dx: 0.0, dy: -1.0, hold: Hold::Middle },
+        5 => side(!right, 0.0),
+        6 => side(!right, 0.75),
+        7 => side(!right, -0.75),
+        8 => side(right, 1.6),
+        9 => side(right, -1.6),
+        10 => side(!right, 1.6),
+        11 => side(!right, -1.6),
+        12 => Way { dx: 0.0, dy: 1.8, hold: Hold::Middle },
+        _ => Way { dx: 0.0, dy: -1.8, hold: Hold::Middle },
+    }
+}
+
+const WAYS: usize = 12;
+
+/// With the ways above and below an arrow that lie a line farther.
+const ALL_WAYS: usize = 14;
+
+/// The part of a line from `a` over the distance `d` that lies between two bounds, as shares of `d`.
+#[derive(Copy)]
+struct Stretch {
+    from: f64,
+    to: f64,
+}
+
+fn stretch(a: f64, d: f64, low: f64, high: f64) -> Stretch {
+    if d == 0.0 {
+        if a > low && a < high {
+            return Stretch { from: 0.0, to: 1.0 };
+        }
+        return Stretch { from: 1.0, to: 0.0 };
+    }
+    let p = (low - a) / d;
+    let q = (high - a) / d;
+    Stretch { from: max(0.0, min(p, q)), to: min(1.0, max(p, q)) }
+}
+
+/// Whether a line of `lines`, which holds the four coordinates of the ends of each, goes through a rectangle.
+fn crossed(lines: &[f64], left: f64, bottom: f64, right: f64, top: f64) -> bool {
+    let n = lines.len();
+    for i in 0..n / 4 {
+        let k: usize = 4 *% i;
+        if k < n && n - k >= 4 {
+            let a = stretch(lines[k], lines[k + 2] - lines[k], left, right);
+            let b = stretch(lines[k + 1], lines[k + 3] - lines[k + 1], bottom, top);
+            if max(a.from, b.from) <= min(a.to, b.to) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// The rectangles of the texts so far: left, bottom, right and top of each.
+fn meets(taken: &[f64], left: f64, bottom: f64, right: f64, top: f64) -> bool {
+    let n = taken.len();
+    for i in 0..n / 4 {
+        let k: usize = 4 *% i;
+        if k < n && n - k >= 4 {
+            let apart = right <= taken[k]
+                || taken[k + 2] <= left
+                || top <= taken[k + 1]
+                || taken[k + 3] <= bottom;
+            if !apart {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Write one text, and return whether there was a place. A place off the lines comes before all others.
+fn write_one(
+    f: &mut Figure,
+    p: &Plot,
+    x: f64,
+    y: f64,
+    text: &[u8],
+    taken: &mut Vec<f64>,
+    lines: &[f64],
+) -> Result<bool, Error>
+    uses alloc
+{
+    if lines.len() > 0 {
+        let done = write_way(&mut f, &p, x, y, &text, &mut taken, &lines, ALL_WAYS)?;
+        if done {
+            return Ok(true);
+        }
+    }
+    let none: Vec<f64> = vec_new();
+    write_way(&mut f, &p, x, y, &text, &mut taken, &none, WAYS)
+}
+
+/// Write a text in the first of some ways that is free.
+fn write_way(
+    f: &mut Figure,
+    p: &Plot,
+    x: f64,
+    y: f64,
+    text: &[u8],
+    taken: &mut Vec<f64>,
+    lines: &[f64],
+    ways: usize,
+) -> Result<bool, Error>
+    uses alloc
+{
+    let t = f.theme;
+    let small = t.small;
+    let wide = note_width(&t, &text)?;
+    let at = point_of(&p, x, y);
+    let right = at.x >= (p.area.left + p.area.right) / 2.0;
+    // The heads of arrows are wider than their lines.
+    let head = 0.2 * small;
+    for k in 0..ways {
+        let w = way(k, right);
+        let from = at.x + w.dx * small;
+        let left = match w.hold {
+            Hold::Left => from,
+            Hold::Middle => from - wide / 2.0,
+            Hold::Right => from - wide,
+        };
+        let middle = at.y + w.dy * small;
+        let bottom = middle - 0.6 * small;
+        let top = middle + 0.6 * small;
+        let inside = left >= p.area.left
+            && left + wide <= p.area.right
+            && bottom >= p.area.bottom
+            && top <= p.area.top;
+        if inside
+            && !meets(&taken, left, bottom, left + wide, top)
+            && !crossed(&lines, left - head, bottom - head, left + wide + head, top + head) {
+            write_at(&mut f, &p, x, y, w.dx * small, w.dy * small, w.hold, &text);
+            push(&mut taken, left)?;
+            push(&mut taken, bottom)?;
+            push(&mut taken, left + wide)?;
+            push(&mut taken, top)?;
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+pub fn label_points(f: &mut Figure, n: usize, xs: &[f64], ys: &[f64], texts: &[Vec<u8>]) -> Result<
+    usize,
+    Error,
+> {
+    label(&mut f, n, &xs, &ys, &texts, false)
+}
+
+pub fn label_arrows(f: &mut Figure, n: usize, xs: &[f64], ys: &[f64], texts: &[Vec<u8>]) -> Result<
+    usize,
+    Error,
+> {
+    label(&mut f, n, &xs, &ys, &texts, true)
+}
+
+fn label(
+    f: &mut Figure,
+    n: usize,
+    xs: &[f64],
+    ys: &[f64],
+    texts: &[Vec<u8>],
+    arrows: bool,
+) -> Result<usize, Error>
+    uses alloc
+{
+    let first = f.marks.len();
+    let p = laid_out(&f, n)?;
+    let lost = write_texts(&mut f, &p, &xs, &ys, &texts, arrows)?;
+    let q = laid_out(&f, n)?;
+    if is_same(p.area, q.area) || n >= f.panels.len() {
+        return Ok(lost);
+    }
+    // A legend that has no room beside the texts went above the plot, which has another size now. So the legend stays there, and the
+    // texts are written once more.
+    drop_marks(&mut f, first);
+    legend_above(&mut f.panels, n);
+    let r = laid_out(&f, n)?;
+    write_texts(&mut f, &r, &xs, &ys, &texts, arrows)
+}
+
+pub fn drop_marks(f: &mut Figure, first: usize) {
+    shorten(&mut f.marks, first);
+}
+
+fn shorten(marks: &mut Vec<Mark>, first: usize) {
+    let all = marks.len();
+    for k in 0..all {
+        let n = marks.len();
+        if n > first && n > 0 {
+            let gone = vec_remove(&mut marks, n - 1);
+        }
+    }
+}
+
+fn legend_above(panels: &mut [Panel], n: usize) {
+    if n < panels.len() {
+        panels[n].legend = Place::Above;
+    }
+}
+
+fn is_same(a: Rect, b: Rect) -> bool {
+    f64_abs(a.left - b.left) < 0.01
+        && f64_abs(a.bottom - b.bottom) < 0.01
+        && f64_abs(a.right - b.right) < 0.01
+        && f64_abs(a.top - b.top) < 0.01
+}
+
+/// The ends of the arrows on the page.
+fn shafts(p: &Plot, xs: &[f64], ys: &[f64]) -> Result<Vec<f64>, Error>
+    uses alloc
+{
+    let from = point_of(&p, 0.0, 0.0);
+    let mut out: Vec<f64> = vec_new();
+    for i in 0..xs.len() {
+        if i < ys.len() && is_finite(xs[i]) && is_finite(ys[i]) {
+            let to = point_of(&p, xs[i], ys[i]);
+            push(&mut out, from.x)?;
+            push(&mut out, from.y)?;
+            push(&mut out, to.x)?;
+            push(&mut out, to.y)?;
+        }
+    }
+    Ok(out)
+}
+
+/// Write the texts in the plot as it is now, and return how many have no place.
+fn write_texts(
+    f: &mut Figure,
+    p: &Plot,
+    xs: &[f64],
+    ys: &[f64],
+    texts: &[Vec<u8>],
+    arrows: bool,
+) -> Result<usize, Error>
+    uses alloc
+{
+    let mut lines: Vec<f64> = vec_new();
+    if arrows {
+        lines = shafts(&p, &xs, &ys)?;
+    }
+    let mut taken: Vec<f64> = vec_new();
+    let mut lost: usize = 0;
+    for i in 0..texts.len() {
+        if i < xs.len() && i < ys.len() && is_finite(xs[i]) && is_finite(ys[i]) {
+            let done = write_one(&mut f, &p, xs[i], ys[i], &texts[i], &mut taken, &lines)?;
+            if !done {
+                lost = lost +% 1;
+            }
+        }
+    }
+    Ok(lost)
+}

@@ -1,0 +1,97 @@
+use cmd_options::Length;
+use cmd_sequence_end::Readout;
+use learn_failure::Failure;
+use learn_feature_graph::Graph;
+use learn_fold_node::Node;
+use learn_hidden_graph::MultiNetwork;
+use ml_error::Error;
+
+// The learners of sequences, one for each way in which a sequence can end.
+
+/// The sizes of a problem and of the network to fit.
+#[derive(Copy)]
+pub struct Sizes {
+    /// The features of a vertex and of an edge, and the greatest distance to a vertex.
+    pub nodes: usize,
+    pub edges: usize,
+    pub hops: usize,
+    /// The bytes of a hidden state, and those of a row.
+    pub width: usize,
+    pub channels: usize,
+}
+
+/// How a sequence ends.
+pub struct Ending {
+    pub length: Length,
+    /// The function of the package that ends it, as in `model::stop`, or empty.
+    pub stop: Vec<u8>,
+    /// The most rows of each result, and the parameter with that number.
+    pub limits: Option<Vec<usize>>,
+    pub limit: Vec<u8>,
+}
+
+/// A network for graphs whose hidden state at the root gives a sequence.
+pub struct GraphEnd {
+    pub network: Option<MultiNetwork>,
+    pub readout: Option<Readout>,
+    /// The bytes of all results.
+    pub predictions: Vec<i64>,
+}
+
+/// The networks for graphs, best first. `labels` has the rows of each result.
+pub fn graph_ends(graphs: &[Graph], labels: &[Vec<Vec<u8>>], z: Sizes, e: &Ending) -> Result<
+    Vec<GraphEnd>,
+    Failure,
+>
+    uses io, alloc
+    ensures z.width == 0 ==> is_err(result);
+
+example graph_ends(
+    [],
+    [],
+    Sizes { nodes: 1, edges: 0, hops: 1, width: 1, channels: 1 },
+    Ending { length: Length::Stop, stop: [], limits: None, limit: [] },
+) admits Ok([]);
+example graph_ends(
+    [],
+    [],
+    Sizes { nodes: 1, edges: 0, hops: 1, width: 0, channels: 1 },
+    Ending { length: Length::Stop, stop: [], limits: None, limit: [] },
+) forbids Ok([]);
+
+/// The same for trees.
+pub struct TreeEnd {
+    pub network: Option<learn_hidden_fold::MultiNetwork>,
+    pub readout: Option<Readout>,
+    pub predictions: Vec<i64>,
+}
+
+/// The networks for trees, best first. A child comes before its parent in `nodes`, and tree `i`
+/// ends with node `roots[i]`.
+pub fn tree_ends(
+    nodes: &[Node],
+    roots: &[usize],
+    labels: &[Vec<Vec<u8>>],
+    width: usize,
+    channels: usize,
+    e: &Ending,
+) -> Result<Vec<TreeEnd>, Failure>
+    uses io, alloc
+    ensures width == 0 ==> is_err(result);
+
+example tree_ends(
+    [],
+    [],
+    [],
+    1,
+    1,
+    Ending { length: Length::Stop, stop: [], limits: None, limit: [] },
+) admits Ok([]);
+example tree_ends(
+    [],
+    [],
+    [],
+    0,
+    1,
+    Ending { length: Length::Stop, stop: [], limits: None, limit: [] },
+) forbids Ok([]);

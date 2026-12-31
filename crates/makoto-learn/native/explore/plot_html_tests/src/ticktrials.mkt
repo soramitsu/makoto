@@ -1,0 +1,226 @@
+use ml_buffer::Buffer;
+use ml_draw::{normal, uniform};
+use ml_float_format::{Style, plain, shortest};
+use ml_font_face::Face;
+use ml_html_axes::{put_mapping, put_scale};
+use ml_html_json::{Json, json};
+use ml_label::Label;
+use ml_plot_ruler::Ruler;
+use ml_plot_scale::{Mapping, Range, Scale, mapping, place, placed, usable, value};
+use ml_plot_steps::Held;
+use ml_plot_ticker::ticks;
+use ml_plot_ticks::Ticks;
+use ml_pow::pow;
+use ml_random::{Rng, below, seeded};
+
+/// Ten to a power with a fraction, from `low` to `high`.
+fn tenth(g: &mut Rng, low: f64, high: f64) -> f64 {
+    let u = uniform(&mut g);
+    pow(10.0, low + (high - low) * u)
+}
+
+fn scale_of(g: &mut Rng, k: u64) -> Scale {
+    match k {
+        0 => Scale::Linear,
+        1 => Scale::Log,
+        2 => {
+            let c = tenth(&mut g, -3.0, 3.0);
+            Scale::SymLog(c)
+        }
+        3 => Scale::Sqrt,
+        4 => Scale::Date,
+        _ => Scale::Category,
+    }
+}
+
+/// Some range for a scale: narrow and wide ones, near zero and far from it.
+fn range_of(g: &mut Rng, k: u64) -> Range {
+    let wide = uniform(&mut g);
+    let side = uniform(&mut g);
+    let sign: f64 = if side < 0.5 { 1.0 } else { -1.0 };
+    if k == 1 {
+        let a = tenth(&mut g, -30.0, 30.0);
+        let b = tenth(&mut g, -2.0, 20.0 * wide * wide);
+        return Range { low: a, high: a * (1.0 + b) };
+    }
+    if k == 4 {
+        let a = tenth(&mut g, 0.0, 5.5);
+        let d = tenth(&mut g, -4.0, 5.5);
+        return Range { low: sign * a, high: sign * a + d };
+    }
+    if k == 5 {
+        let n = below(&mut g, 30);
+        return Range { low: -0.5, high: n as f64 + 0.5 };
+    }
+    let size = tenth(&mut g, -12.0, 12.0);
+    let z = normal(&mut g);
+    let far = tenth(&mut g, -8.0, 0.5);
+    let a = z * size;
+    let d = f64_abs(size * far);
+    if wide < 0.2 {
+        return Range { low: 0.0, high: size };
+    }
+    if wide < 0.4 {
+        return Range { low: -size * far, high: size };
+    }
+    Range { low: a, high: a + d }
+}
+
+fn ruler(g: &mut Rng, scale: Scale, longest: f64) -> Ruler {
+    let u = uniform(&mut g);
+    let v = uniform(&mut g);
+    let k = below(&mut g, 4);
+    let across = k < 2;
+    let size = 5.0 + f64_floor(8.0 * v) / 2.0;
+    let length = 20.0 + (longest - 20.0) * u * u;
+    let pitch = if across { 4.5 * size } else { 3.6 * size };
+    let n = length / pitch;
+    Ruler {
+        scale: scale,
+        length: length,
+        across: across,
+        face: if k == 0 { Face::TimesRoman } else { Face::Helvetica },
+        size: size,
+        gap: if across { 0.9 * size } else { 0.5 * size },
+        pitch: if n > 5.0 { length / f64_sqrt(5.0 * n) } else { pitch },
+    }
+}
+
+pub fn axes(count: usize, seed: u64, longest: f64) -> Result<Vec<u8>, Error> {
+    let mut g = seeded(seed);
+    let mut refused: usize = 0;
+    let mut j = json();
+    j.open(123);
+    j.name("axes");
+    j.open(91);
+    for i in 0..count {
+        let k = (i % 6) as u64;
+        let scale = scale_of(&mut g, k);
+        let some = range_of(&mut g, k);
+        let range = usable(some, scale);
+        let r = ruler(&mut g, scale, longest);
+        let h = below(&mut g, 4);
+        let held = Held { low: h % 2 == 1, high: h >= 2 };
+        let made = ticks(range, held, &r);
+        match made {
+            Ok(t) => put_case(&mut j, range, held, &r, &t),
+            Err(_) => {
+                refused = refused +% 1;
+            }
+        }
+    }
+    j.close(93);
+    j.name("refused");
+    j.whole(refused);
+    j.close(125);
+    let out = mem_replace(&mut j.out, Buffer::new());
+    out.finish()
+}
+
+fn put_case(j: &mut Json, range: Range, held: Held, r: &Ruler, t: &Ticks)
+    uses alloc
+{
+    j.open(123);
+    j.name("scale");
+    put_scale(&mut j, r.scale);
+    j.name("low");
+    j.number(range.low);
+    j.name("high");
+    j.number(range.high);
+    j.name("held");
+    j.open(91);
+    j.truth(held.low);
+    j.truth(held.high);
+    j.close(93);
+    j.name("length");
+    j.number(r.length);
+    j.name("across");
+    j.truth(r.across);
+    j.name("times");
+    j.truth(r.face == Face::TimesRoman);
+    j.name("size");
+    j.number(r.size);
+    j.name("from");
+    j.number(t.range.low);
+    j.name("to");
+    j.number(t.range.high);
+    j.name("power");
+    j.number(t.power as f64);
+    j.name("degrees");
+    j.number(t.degrees);
+    j.name("ticks");
+    j.open(91);
+    for i in 0..t.ticks.len() {
+        let k = t.ticks[i];
+        j.open(91);
+        j.number(k.value);
+        for n in 0..k.lines {
+            let at: usize = k.first +% n;
+            if at < t.labels.len() {
+                put_text(&mut j, &t.labels[at]);
+                j.number(t.labels[at].width);
+            }
+        }
+        j.close(93);
+    }
+    j.close(93);
+    j.name("minor");
+    j.open(91);
+    for i in 0..t.minor.len() {
+        j.number(t.minor[i]);
+    }
+    j.close(93);
+    if let Some(m) = mapping(r.scale, t.range.low, t.range.high) {
+        j.name("map");
+        put_mapping(&mut j, &m);
+        // Values between the ends and beyond them, and their places.
+        j.name("places");
+        j.open(91);
+        for i in 0..5u32 {
+            let p = i as f64 * 0.375 - 0.25;
+            let x = value(&m, p);
+            j.number(p);
+            j.number(x);
+            j.number(place(&m, x));
+        }
+        j.close(93);
+    }
+    j.close(125);
+}
+
+/// The text of a label with all its runs.
+fn put_text(j: &mut Json, l: &Label)
+    uses alloc
+{
+    let mut b = Buffer::new();
+    for i in 0..l.spans.len() {
+        let s = l.spans[i];
+        if s.from <= s.to && s.to <= l.text.len() {
+            b.text(&l.text[s.from..s.to]);
+        }
+    }
+    j.text(&b.data);
+}
+
+pub fn numbers(count: usize, seed: u64, decades: f64) -> Result<Vec<u8>, Error> {
+    let mut g = seeded(seed);
+    let mut j = json();
+    j.open(91);
+    for i in 0..count {
+        let z = normal(&mut g);
+        let k = (i % 4) as f64 * decades / 3.0;
+        let size = tenth(&mut g, -k, k);
+        let mut x = z * size;
+        if i % 5 == 0 {
+            x = f64_floor(x * 100.0) / 100.0;
+        }
+        j.number(x);
+        let mut b = Buffer::new();
+        let style = plain();
+        shortest(&mut b, f64_to_bits(x), &style);
+        j.text(&b.data);
+    }
+    j.close(93);
+    let out = mem_replace(&mut j.out, Buffer::new());
+    out.finish()
+}

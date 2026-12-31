@@ -1,0 +1,136 @@
+use ml_explore_dip::{dip, dip_chance, loosened, rising, standing_for, uniform_dips};
+use ml_infer_adjust::{Adjustment, adjusted_present};
+use ml_random::seeded;
+use ml_vec::push;
+
+pub fn samples(columns: usize) -> usize {
+    if columns > 50 && columns <= 100000 { 40 * columns - 1 } else { 1999 }
+}
+
+/// The dips of uniform samples of one size.
+struct Reference {
+    size: usize,
+    dips: Vec<f64>,
+}
+
+fn fits(f: &Field) -> bool {
+    f.numeric && !f.gap && f.present >= 20 && f.heaviest <= f.present / 10
+}
+
+pub fn peaks(f: &[Field], out: &[bool], seed: u64) -> Result<Vec<Peak>, Error> {
+    let mut some: Vec<usize> = vec_new();
+    for i in 0..f.len() {
+        if (i >= out.len() || !out[i]) && fits(&f[i]) {
+            push(&mut some, i)?;
+        }
+    }
+    let mut v: Vec<Peak> = vec_new();
+    let mut known: Vec<Reference> = vec_new();
+    let mut r = seeded(seed +% 1);
+    let repeats = samples(some.len());
+    for k in 0..some.len() {
+        if k < some.len() && some[k] < f.len() {
+            let up = rising(&f[some[k]].numbers)?;
+            let loose = loosened(&up, &mut r)?;
+            let size = standing_for(up.len());
+            learn(&mut known, size, repeats, seed)?;
+            let d = dip(&loose)?;
+            let p = chance_of(d, &known, size);
+            let cut = parting(&up)?;
+            push(&mut v, Peak { field: some[k], dip: d, chance: p, adjusted: p, parting: cut })?;
+        }
+    }
+    adjust(&mut v)?;
+    Ok(v)
+}
+
+fn learn(known: &mut Vec<Reference>, size: usize, repeats: usize, seed: u64) -> Result<(), Error>
+    uses alloc
+{
+    for i in 0..known.len() {
+        if known[i].size == size {
+            return Ok(());
+        }
+    }
+    let mut r = seeded(seed);
+    let d = uniform_dips(size, repeats, &mut r)?;
+    push(&mut known, Reference { size: size, dips: d })
+}
+
+fn chance_of(d: Dip, known: &[Reference], size: usize) -> f64 {
+    for i in 0..known.len() {
+        if known[i].size == size {
+            return dip_chance(d, &known[i].dips);
+        }
+    }
+    1.0
+}
+
+fn adjust(v: &mut [Peak]) -> Result<(), Error>
+    uses alloc
+{
+    let mut ps: Vec<f64> = vec_new();
+    for i in 0..v.len() {
+        push(&mut ps, v[i].chance)?;
+    }
+    let q = adjusted_present(&ps, Adjustment::BenjaminiHochberg)?;
+    for i in 0..v.len() {
+        if i < q.len() {
+            v[i].adjusted = q[i];
+        }
+    }
+    Ok(())
+}
+
+/// The middle of the numbers from `from` to before `to`, which rise.
+fn middle(xs: &[f64], from: usize, to: usize) -> f64 {
+    if from >= to || to > xs.len() {
+        return 0.0 / 0.0;
+    }
+    let half = from + (to - from) / 2;
+    if (to - from) % 2 == 1 {
+        return xs[half];
+    }
+    if half > from { xs[half - 1] + (xs[half] - xs[half - 1]) / 2.0 } else { xs[half] }
+}
+
+pub fn parting(xs: &[f64]) -> Result<Parting, Error> {
+    let n = xs.len();
+    if n < 2 || !(xs[0] < xs[n - 1]) {
+        return Err(Error::Domain);
+    }
+    // Deviations from the mean of the first and last number in units of the range. The sum of
+    // squares between two groups is s^2 / k + (all - s)^2 / (n - k) less all^2 / n.
+    let base = xs[0];
+    let range = xs[n - 1] - xs[0];
+    let mut all: f64 = 0.0;
+    let mut squares: f64 = 0.0;
+    for i in 0..xs.len() {
+        let u = (xs[i] - base) / range;
+        all = all + u;
+        squares = squares + u * u;
+    }
+    let shift = all * all / n as% f64;
+    let mut best: f64 = -1.0;
+    let mut at: usize = 1;
+    let mut s: f64 = 0.0;
+    for i in 0..xs.len() {
+        if i > 0 && xs[i - 1] < xs[i] {
+            let b = s * s / i as% f64 + (all - s) * (all - s) / (n - i) as% f64;
+            if b > best {
+                best = b;
+                at = i;
+            }
+        }
+        s = s + (xs[i] - base) / range;
+    }
+    let total = squares - shift;
+    Ok(
+        Parting {
+            lower: Side { count: at, median: middle(&xs, 0, at) },
+            upper: Side { count: n -% at, median: middle(&xs, at, n) },
+            cut: if at >= 1 && at <= n { xs[at - 1] } else { base },
+            between: if total > 0.0 { (best - shift) / total } else { 0.0 },
+        },
+    )
+}

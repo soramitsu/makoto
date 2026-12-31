@@ -1,0 +1,104 @@
+use ml_geometry::{Affine, Point, Rect};
+use ml_paint::Rgba;
+use ml_path::Verb;
+use ml_scene::{Group, Page};
+
+/// What lies beneath a part of the page.
+#[derive(Copy)]
+pub struct Beneath {
+    pub color: Rgba,
+    /// Whether all of the part has this colour. Otherwise the colour is that of the rectangle
+    /// or the page beneath what is there.
+    pub exact: bool,
+}
+
+/// The state inside a group.
+///
+/// PostScript has no opacity, so a group with one is drawn directly onto the page in colours
+/// that are blended already. Where one colour `k` lies beneath the whole group, a colour `c`
+/// of the group shows as `a c + (1 - a) k` for the opacity `a`, and `k` shows as itself. So all
+/// colours are computed as if the group were opaque and stood on `k`, and `shown` applies the
+/// opacities of all groups at the end.
+#[derive(Copy)]
+pub struct Frame {
+    /// Takes the coordinates inside to those of the page.
+    pub map: Affine,
+    /// What is visible lies within this rectangle of the page, and `whole` says that all of it
+    /// is visible.
+    pub clip: Rect,
+    pub whole: bool,
+    /// Whether nothing in the group can be seen.
+    pub hidden: bool,
+    /// What lies beneath the outermost paint of the innermost group with an opacity, or of the
+    /// page.
+    pub base: Beneath,
+    /// Where the paints of that group begin.
+    floor: usize,
+    /// The opacity of this group alone, and whether `base` was more than a guess when it began.
+    opacity: f64,
+    known: bool,
+    /// The colour `c` is written as `strength * c + rest`.
+    strength: f64,
+    rest: Rgba,
+}
+
+/// A rectangle that has been painted, in one colour if `solid`.
+#[derive(Copy)]
+struct Cover {
+    area: Rect,
+    color: Rgba,
+    solid: bool,
+}
+
+/// Follows a drawing: the groups that are open and what has been painted where.
+pub struct Field {
+    pub now: Frame,
+    outer: Vec<Frame>,
+    covers: Vec<Cover>,
+    /// Whether an allocation was refused.
+    pub full: bool,
+}
+
+/// The colour of paper, where the page has no background.
+pub fn paper() -> Rgba;
+
+/// `color` painted on `beneath`.
+pub fn over(color: Rgba, beneath: Rgba) -> Rgba;
+
+/// Whether `map` takes rectangles along the axes to such rectangles.
+pub fn upright(map: &Affine) -> bool;
+
+impl Field {
+    pub fn new(page: &Page) -> Field;
+
+    /// Enter a group. Its opacity counts only after `isolate`.
+    pub fn enter(&mut self, group: &Group, verbs: &[Verb], points: &[Point])
+        uses alloc;
+
+    /// Give the group that was entered last its opacity. All that it paints lies within
+    /// `area`. The result tells whether one known colour lies beneath, so that the colours are
+    /// exact.
+    pub fn isolate(&mut self, opacity: f64, area: &Rect) -> bool;
+
+    pub fn leave(&mut self);
+
+    /// The visible part of a rectangle of the page.
+    pub fn visible(&self, area: &Rect) -> Option<Rect>;
+
+    /// Record that something is painted within `area`, a visible rectangle.
+    pub fn paint(&mut self, area: Rect)
+        uses alloc;
+
+    /// Record that the whole of `area`, a rectangle of the page, is painted in one colour.
+    pub fn flood(&mut self, area: Rect, color: Rgba)
+        uses alloc;
+
+    /// What lies beneath the visible rectangle `area`.
+    pub fn beneath(&self, area: &Rect) -> Beneath;
+
+    /// What lies beneath all of these rectangles.
+    pub fn beneath_all(&self, areas: &[Rect]) -> Beneath;
+
+    /// The colour to write for `color`, whose own opacity has been resolved.
+    pub fn shown(&self, color: Rgba) -> Rgba;
+}

@@ -1,0 +1,267 @@
+// CPU times of the tree packages on generated data. Argument 1 chooses what to run:
+//
+//   tree-classes  tree-values  forest-classes  forest-values  boost-classes  boost-values
+//
+// each on 100,000 rows of 20 columns, followed by predictions for a million rows, or without
+// the predictions when `-fit` follows the word. `data` makes the data alone. Any other
+// argument, such as the directory that `run_tests.py` gives, runs all of them on 500 rows as a
+// check that the program works. Measure with `/usr/bin/time`; the program prints checksums.
+
+mod ml_buffer;
+mod ml_check;
+mod ml_draw;
+mod ml_error;
+mod ml_exp;
+mod ml_files;
+mod ml_log;
+mod ml_matrix;
+mod ml_matrix_cells;
+mod ml_random;
+mod ml_real;
+mod ml_sort;
+mod ml_sum;
+mod ml_text;
+mod ml_trees;
+mod ml_trees_bins;
+mod ml_trees_boost;
+mod ml_trees_cart;
+mod ml_trees_cells;
+mod ml_trees_columns;
+mod ml_trees_config;
+mod ml_trees_cut;
+mod ml_trees_fixed;
+mod ml_trees_forest;
+mod ml_trees_grow;
+mod ml_trees_leaves;
+mod ml_trees_loss;
+mod ml_trees_rounds;
+mod ml_trees_scan;
+mod ml_trees_table;
+mod ml_trees_tally;
+mod ml_trees_units;
+mod ml_trees_wide;
+mod ml_trig;
+mod ml_vec;
+
+use ml_buffer::Buffer;
+use ml_draw::{normal, uniform};
+use ml_error::Error;
+use ml_files::argument;
+use ml_matrix::{Matrix, zeros};
+use ml_random::{Rng, seeded};
+use ml_text::equal;
+use ml_trees::{Tree, nodes, predict};
+use ml_trees_cart::{TreeConfig, tree_default};
+use ml_trees_config::boost_default;
+use ml_trees_forest::{Forest, forest_default};
+use ml_vec::{filled, row_fits};
+
+fn main() -> u8
+    uses io, alloc, env, fs
+{
+    let done = choose();
+    match done {
+        Ok(_) => 0,
+        Err(e) => ml_error::status(e),
+    }
+}
+
+fn choose() -> Result<(), Error>
+    uses io, alloc, env, fs
+{
+    let word = argument(1)?;
+    let full = 100000usize;
+    let many = 1000000usize;
+    if equal(&word, "data") {
+        let d = data(full, many)?;
+        return Ok(());
+    }
+    if equal(&word, "tree-classes") {
+        return tree(full, many, true, true);
+    }
+    if equal(&word, "tree-classes-fit") {
+        return tree(full, many, true, false);
+    }
+    if equal(&word, "tree-values") {
+        return tree(full, many, false, true);
+    }
+    if equal(&word, "tree-values-fit") {
+        return tree(full, many, false, false);
+    }
+    if equal(&word, "forest-classes") {
+        return forest(full, many, true, true);
+    }
+    if equal(&word, "forest-classes-fit") {
+        return forest(full, many, true, false);
+    }
+    if equal(&word, "forest-values") {
+        return forest(full, many, false, true);
+    }
+    if equal(&word, "forest-values-fit") {
+        return forest(full, many, false, false);
+    }
+    if equal(&word, "boost-classes") {
+        return boost(full, many, true, true);
+    }
+    if equal(&word, "boost-classes-fit") {
+        return boost(full, many, true, false);
+    }
+    if equal(&word, "boost-values") {
+        return boost(full, many, false, true);
+    }
+    if equal(&word, "boost-values-fit") {
+        return boost(full, many, false, false);
+    }
+    boost(500, 1000, true, true)?;
+    boost(500, 1000, false, true)?;
+    tree(500, 1000, true, true)?;
+    tree(500, 1000, false, true)?;
+    forest(500, 1000, true, true)?;
+    forest(500, 1000, false, true)
+}
+
+struct Data {
+    x: Matrix,
+    y: Vec<f64>,
+    labels: Vec<usize>,
+    /// New rows for predictions.
+    z: Matrix,
+}
+
+/// Uniform columns.
+fn fill(x: &mut [f64], r: &mut Rng) {
+    for i in 0..x.len() {
+        let u = uniform(&mut r);
+        x[i] = u;
+    }
+}
+
+/// A product and a square of three columns and a line in a fourth. The others are idle.
+fn signal(row: &[f64]) -> f64 {
+    if row.len() < 4 {
+        return 0.0;
+    }
+    10.0 * row[0] * row[1] + 20.0 * (row[2] - 0.5) * (row[2] - 0.5) + 10.0 * row[3]
+}
+
+fn respond(x: &[f64], cols: usize, y: &mut [f64], labels: &mut [usize], r: &mut Rng) {
+    let rows = y.len();
+    if x.len() as u128 != (rows as u128) * (cols as u128) || labels.len() != rows {
+        return;
+    }
+    for i in 0..rows {
+        proof {
+            row_fits(i as int, rows as int, cols as int);
+        }
+        let e = normal(&mut r);
+        let v = signal(&x[i * cols..i * cols + cols]) + e;
+        y[i] = v;
+        labels[i] = if v > 9.0 { 1 } else { 0 };
+    }
+}
+
+fn data(rows: usize, more: usize) -> Result<Data, Error>
+    uses alloc
+{
+    let mut r = seeded(20261225);
+    let mut x = zeros(rows, 20)?;
+    fill(&mut x.data, &mut r);
+    let mut y = filled(rows, 0.0)?;
+    let mut labels = filled(rows, 0usize)?;
+    respond(&x.data, 20, &mut y, &mut labels, &mut r);
+    let mut z = zeros(more, 20)?;
+    fill(&mut z.data, &mut r);
+    Ok(Data { x: x, y: y, labels: labels, z: z })
+}
+
+fn checksum(v: &[f64]) -> u64 {
+    let mut s: u64 = 0;
+    for i in 0..v.len() {
+        s = (s *% 0x100000001b3) ^ f64_to_bits(v[i]);
+    }
+    s
+}
+
+fn say(name: &[u8], count: usize, v: &[f64]) -> Result<(), Error>
+    uses io, alloc
+{
+    let mut b = Buffer::new();
+    b.text(&name);
+    b.byte(32);
+    b.uint(count as u64);
+    b.byte(32);
+    b.hex(checksum(&v), 16);
+    b.byte(10);
+    let text = b.finish()?;
+    print_bytes(&text);
+    Ok(())
+}
+
+fn tree(rows: usize, more: usize, classes: bool, ask: bool) -> Result<(), Error>
+    uses io, alloc
+{
+    let d = data(rows, more)?;
+    let none: [f64; 0] = [];
+    let config = tree_default();
+    let t = if classes {
+        ml_trees_cart::fit_classes(&d.x, &d.labels, 2, &none, &config)?
+    } else {
+        ml_trees_cart::fit_values(&d.x, &d.y, &none, &config)?
+    };
+    say("tree nodes", nodes(&t), &t.value)?;
+    if ask {
+        let p = predict(&t, &d.z)?;
+        say("tree predictions", p.rows, &p.data)?;
+    }
+    Ok(())
+}
+
+fn forest(rows: usize, more: usize, classes: bool, ask: bool) -> Result<(), Error>
+    uses io, alloc
+{
+    let d = data(rows, more)?;
+    let none: [f64; 0] = [];
+    let config = forest_default();
+    let mut r = seeded(1);
+    let f = if classes {
+        ml_trees_forest::fit_classes(&d.x, &d.labels, 2, &none, &config, &mut r)?
+    } else {
+        ml_trees_forest::fit_values(&d.x, &d.y, &none, &config, &mut r)?
+    };
+    let mut total: usize = 0;
+    for k in 0..f.trees.len() {
+        total = total +% nodes(&f.trees[k]);
+    }
+    let error = [f.error];
+    say("forest nodes, error", total, &error)?;
+    if ask {
+        let p = ml_trees_forest::predict(&f, &d.z)?;
+        say("forest predictions", p.rows, &p.data)?;
+    }
+    Ok(())
+}
+
+fn boost(rows: usize, more: usize, classes: bool, ask: bool) -> Result<(), Error>
+    uses io, alloc
+{
+    let d = data(rows, more)?;
+    let none: [f64; 0] = [];
+    let all: [usize; 0] = [];
+    let config = boost_default();
+    let mut r = seeded(1);
+    let b = if classes {
+        ml_trees_boost::fit_classes(&d.x, &d.labels, 2, &none, &all, &config, &mut r)?
+    } else {
+        ml_trees_boost::fit_values(&d.x, &d.y, &none, &all, &config, &mut r)?
+    };
+    let mut total: usize = 0;
+    for k in 0..b.trees.len() {
+        total = total +% nodes(&b.trees[k]);
+    }
+    say("boosted nodes, losses", total, &b.train_loss)?;
+    if ask {
+        let p = ml_trees_boost::predict(&b, &d.z)?;
+        say("boosted predictions", p.rows, &p.data)?;
+    }
+    Ok(())
+}

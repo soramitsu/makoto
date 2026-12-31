@@ -1,0 +1,129 @@
+use ml_matrix::{is_valid, zeros};
+use ml_matrix_cells::{cell_fits, write_row};
+use ml_matrix_triangular::Triangle;
+use ml_vec::{filled, row_fits};
+use ml_vector::dot;
+
+const FORWARD: Triangle = Triangle { lower: true, transposed: false, unit: false };
+const BACKWARD: Triangle = Triangle { lower: true, transposed: true, unit: false };
+
+/// The elements of row `i` of `L` before the diagonal, in `row`, from the rows above it.
+fn eliminate(g: &[f64], l: &[f64], n: usize, i: usize, kept: &[bool], row: &mut [f64])
+    requires g.len() == n * n && l.len() == n * n && i < n && kept.len() == n && row.len() == n
+    ensures row.len() == old(row).len()
+{
+    for j in 0..i {
+        proof {
+            cell_fits(i as int, j as int, n as int, n as int);
+            cell_fits(j as int, j as int, n as int, n as int);
+            row_fits(j as int, n as int, n as int);
+        }
+        if kept[j] {
+            let from = j * n;
+            let part = dot(&l[from..from + j], &row[0..j]);
+            row[j] = (g[i * n + j] - part) / l[from + j];
+        } else {
+            row[j] = 0.0;
+        }
+    }
+}
+
+/// Finish row `i` with its diagonal. Whether the column is kept.
+fn finish(square: f64, i: usize, row: &mut [f64]) -> bool
+    requires i < row.len()
+    ensures row.len() == old(row).len()
+{
+    let left = square - dot(&row[0..i], &row[0..i]);
+    if left > DEPENDENT * square {
+        row[i] = f64_sqrt(left);
+        return true;
+    }
+    for j in 0..i {
+        row[j] = 0.0;
+    }
+    row[i] = 1.0;
+    false
+}
+
+fn reduce(g: &[f64], l: &mut [f64], n: usize, kept: &mut [bool], row: &mut [f64]) -> usize
+    requires g.len() == n * n && l.len() == n * n && kept.len() == n && row.len() == n
+    ensures l.len() == old(l).len()
+    ensures kept.len() == old(kept).len()
+{
+    let mut rank: usize = 0;
+    for i in 0..n
+        invariant l.len() == n * n && kept.len() == n && row.len() == n
+    {
+        ml_vec::fill(&mut row, 0.0);
+        eliminate(&g, &l, n, i, &kept, &mut row);
+        proof {
+            cell_fits(i as int, i as int, n as int, n as int);
+        }
+        let fine = finish(g[i * n + i], i, &mut row);
+        kept[i] = fine;
+        if fine {
+            rank = rank +% 1;
+        }
+        write_row(&mut l, n, n, i, &row);
+    }
+    rank
+}
+
+pub fn factor(g: &Matrix) -> Result<Factor, Error> {
+    let n = g.rows;
+    if !is_valid(&g) || g.cols != n {
+        return Err(Error::Shape);
+    }
+    let mut l = zeros(n, n)?;
+    let mut kept = filled(n, false)?;
+    let mut row = filled(n, 0.0)?;
+    let rank = reduce(&g.data, &mut l.data, n, &mut kept, &mut row);
+    joined(l, kept, rank, n)
+}
+
+/// The record after a test of its sizes.
+fn joined(lower: Matrix, kept: Vec<bool>, rank: usize, n: usize) -> Result<Factor, Error>
+    ensures match result {
+        Ok(f) => shaped(f.lower, n as int, n as int) && f.kept.len() == n,
+        Err(_) => true,
+    }
+{
+    if !is_valid(&lower) || lower.rows != n || lower.cols != n || kept.len() != n {
+        return Err(Error::Shape);
+    }
+    Ok(Factor { lower: lower, kept: kept, rank: rank })
+}
+
+/// `b` with 0 for the columns that were left out.
+fn masked(b: &[f64], kept: &[bool]) -> Result<Vec<f64>, Error>
+    uses alloc
+    ensures match result {
+        Ok(x) => x.len() == b.len(),
+        Err(_) => true,
+    }
+{
+    let mut out = ml_vec::copied(&b)?;
+    blot(&kept, &mut out);
+    Ok(out)
+}
+
+fn blot(kept: &[bool], out: &mut [f64])
+    ensures out.len() == old(out).len()
+{
+    for i in 0..out.len() {
+        if i < kept.len() && !kept[i] {
+            out[i] = 0.0;
+        }
+    }
+}
+
+pub fn solve(f: &Factor, b: &[f64]) -> Result<Vec<f64>, Error> {
+    let start = masked(&b, &f.kept)?;
+    let y = ml_matrix_triangular::solve(&f.lower, FORWARD, &start)?;
+    ml_matrix_triangular::solve(&f.lower, BACKWARD, &y)
+}
+
+pub fn spread(f: &Factor, z: &[f64]) -> Result<Vec<f64>, Error> {
+    let start = masked(&z, &f.kept)?;
+    ml_matrix_triangular::solve(&f.lower, BACKWARD, &start)
+}

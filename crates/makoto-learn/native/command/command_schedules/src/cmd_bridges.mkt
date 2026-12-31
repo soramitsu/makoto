@@ -1,0 +1,529 @@
+use cmd_draft::{join, propose, put};
+use cmd_path::{Part, ending, operands, pick, saved, spread};
+use cmd_rule::{At, Pick, Reads, Write, bind, branch, finish, give, named, negated, when};
+use cmd_site::{Ends, Pair, Slot, emit, inverted, scheduled};
+
+/// Add the text that consists of `parts`.
+fn cat<const N: usize>(d: &mut Draft, parts: [usize; N]) -> usize
+    uses alloc
+{
+    join(&mut d, &parts)
+}
+
+/// Propose the body that consists of `parts`.
+fn add<const N: usize>(d: &mut Draft, family: &[u8], parts: [usize; N])
+    uses alloc
+{
+    propose(&mut d, &family, &parts);
+}
+
+/// Propose `parts` behind the lines before the match, and inside the last exit turned around.
+fn give_both<const N: usize>(d: &mut Draft, s: Site, family: &[u8], parts: [usize; N])
+    uses alloc
+{
+    let code = cat(&mut d, parts);
+    emit(&mut d, Some(s), &family, &family, code);
+}
+
+/// Propose the match with these ends of its arms.
+fn split(
+    d: &mut Draft,
+    s: Site,
+    family: &[u8],
+    shared: usize,
+    a: usize,
+    z: usize,
+    slot: Option<Slot>,
+)
+    uses alloc
+{
+    let ends = Ends { first: Some(a), second: Some(z) };
+    spread(&mut d, Some(s), &family, shared, ends, Pair { first: 0, second: 0 }, slot);
+}
+
+/// Bind the variable `name` to the match with these ends of its arms.
+fn bound(
+    d: &mut Draft,
+    s: Site,
+    name: usize,
+    ends: Ends,
+    reverse: bool,
+    header: usize,
+    slot: Option<Slot>,
+) -> Option<usize>
+    uses alloc
+{
+    let headers = Pair { first: header, second: 0 };
+    let done = scheduled(&mut d, Some(s), ends, reverse, headers, slot);
+    match done {
+        Some(k) => {
+            let line = named(&mut d, name, k);
+            Some(line)
+        }
+        None => None,
+    }
+}
+
+/// Save the operand `early` for the first arm. The other one is read at `first` in the first arm
+/// and after the call in the second.
+fn plan(d: &mut Draft, s: Site, early: Part, first: At) -> Reads
+    uses alloc
+{
+    let mut a = pick(Some(s), Part::Left, first, At::After);
+    let mut z = pick(Some(s), Part::Right, first, At::After);
+    if early == Part::Left {
+        a = pick(Some(s), Part::Left, At::Match, At::Return);
+    } else {
+        z = pick(Some(s), Part::Right, At::Match, At::Return);
+    }
+    let list = [a, z];
+    saved(&mut d, Some(s), &list, "learn_payload")
+}
+
+pub fn bridge(d: &mut Draft, site: Option<Site>) {
+    let s = match site {
+        Some(s) => s,
+        None => {
+            return;
+        }
+    };
+    if !s.joined || s.count == 0 || !s.fields[0].binary {
+        return;
+    }
+    crossed(&mut d, s, Part::Right);
+    crossed(&mut d, s, Part::Left);
+    let one_first = [At::Match, At::Match, At::Match, At::Match, At::After, At::Before, At::Return];
+    let one_second = [
+        At::After,
+        At::Match,
+        At::Match,
+        At::Return,
+        At::Return,
+        At::Return,
+        At::Return,
+    ];
+    let two_first = [
+        At::After,
+        At::After,
+        At::After,
+        At::Before,
+        At::Return,
+        At::Return,
+        At::After,
+    ];
+    let two_second = [
+        At::Return,
+        At::After,
+        At::Return,
+        At::After,
+        At::After,
+        At::After,
+        At::After,
+    ];
+    for i in 0usize..7 {
+        for turn in 0usize..2 {
+            let mut a = pick(site, Part::Left, one_first[i], one_second[i]);
+            let mut z = pick(site, Part::Right, two_first[i], two_second[i]);
+            if turn == 1 {
+                a = pick(site, Part::Left, two_first[i], two_second[i]);
+                z = pick(site, Part::Right, one_first[i], one_second[i]);
+            }
+            let list = [a, z];
+            let pair = saved(&mut d, site, &list, "learn_payload");
+            let done = ending(&mut d, site, Write::Branches, s.condition, s.store, pair.returns[0]);
+            let first = cat(&mut d, [s.read, pair.before[0], s.call, pair.after[0], done]);
+            let end = ending(&mut d, site, Write::After, s.condition, s.store, pair.returns[1]);
+            let load = pair.after[1];
+            if i < 3 {
+                let second = cat(&mut d, [s.read, s.call, load, end]);
+                split(&mut d, s, "shared-pair", pair.shared, first, second, None);
+            }
+            if load != 0 {
+                let second = cat(&mut d, [s.read, s.call, end]);
+                let slot = Slot { arm: 1, at: 0, text: load };
+                split(&mut d, s, "fill-cross", pair.shared, first, second, Some(slot));
+            }
+        }
+    }
+}
+
+/// Move the late reads of both arms while the first one keeps the operand `early`.
+fn crossed(d: &mut Draft, s: Site, early: Part)
+    uses alloc
+{
+    let site = Some(s);
+    let pair = plan(&mut d, s, early, At::After);
+    let save = pair.shared;
+    let load = pair.after[0];
+    let late = pair.after[1];
+    let yes = give(&mut d, pair.returns[0]);
+    let hit = give(&mut d, pair.returns[1]);
+    let done = ending(&mut d, site, Write::Branches, s.condition, s.store, pair.returns[0]);
+    let end = ending(&mut d, site, Write::After, s.condition, s.store, pair.returns[1]);
+    let first = cat(&mut d, [s.read, s.call, load, done]);
+    let second = cat(&mut d, [s.read, s.call, late, end]);
+    if s.read != 0 {
+        let start = cat(&mut d, [s.call, load, done]);
+        let before = cat(&mut d, [s.read, save]);
+        split(&mut d, s, "pair-counter", before, start, second, None);
+        let behind = cat(&mut d, [save, s.read]);
+        split(&mut d, s, "pair-counter", behind, start, second, None);
+    }
+    let plain = cat(&mut d, [s.read, s.call, end]);
+    for at in 0usize..2 {
+        let slot = Slot { arm: 1, at: at, text: late };
+        split(&mut d, s, "pair-fill", save, first, plain, Some(slot));
+    }
+    let ahead = cat(&mut d, [late, s.read, s.call, end]);
+    split(&mut d, s, "pair-fill", save, first, ahead, None);
+    let after = cat(&mut d, [s.read, late, s.call, end]);
+    split(&mut d, s, "pair-fill", save, first, after, None);
+    let test = bind(&mut d, "learn_test", s.condition);
+    let name = put(&mut d, "learn_test");
+    let miss = cat(&mut d, [s.store, s.no]);
+    let held = branch(&mut d, name, yes, s.no);
+    for i in 0usize..2 {
+        let steps = cat(&mut d, if i == 0 { [load, s.store] } else { [s.store, load] });
+        let a = cat(&mut d, [s.read, s.call, test, steps, held]);
+        split(&mut d, s, "pair-test", save, a, second, None);
+        let own = cat(&mut d, [steps, yes]);
+        let local = branch(&mut d, s.condition, own, miss);
+        let b = cat(&mut d, [s.read, s.call, local]);
+        split(&mut d, s, "pair-hit", save, b, second, None);
+    }
+    let success = cat(&mut d, [s.store, yes]);
+    let not = negated(&mut d, s.condition);
+    let mut tails: [usize; 4] = [0; 4];
+    tails[0] = branch(&mut d, not, miss, success);
+    let taken = when(&mut d, s.condition, success);
+    tails[1] = cat(&mut d, [taken, miss]);
+    let missed = when(&mut d, not, miss);
+    tails[2] = cat(&mut d, [missed, success]);
+    tails[3] = finish(&mut d, Write::After, s.condition, s.store, yes, s.no);
+    for i in 0usize..4 {
+        let a = cat(&mut d, [s.read, s.call, load, tails[i]]);
+        split(&mut d, s, "pair-exit", save, a, second, None);
+    }
+    for at in 0usize..3 {
+        let mut slots: [usize; 3] = [0; 3];
+        slots[at] = late;
+        let own = cat(&mut d, [slots[2], hit]);
+        let tail = branch(&mut d, name, own, s.no);
+        let z = cat(&mut d, [s.read, s.call, test, slots[0], s.store, slots[1], tail]);
+        split(&mut d, s, "pair-late", save, first, z, None);
+    }
+    for turn in 0usize..2 {
+        if turn == 0 || s.reversible {
+            continued(&mut d, s, early, turn == 1, first, second);
+        }
+    }
+}
+
+/// Finish the second arm on its own, and go on from the first with the input or with the result.
+fn continued(d: &mut Draft, s: Site, early: Part, reverse: bool, first: usize, second: usize)
+    uses alloc
+{
+    let site = Some(s);
+    let none = Pair { first: 0, second: 0 };
+    let whole = plan(&mut d, s, early, At::After);
+    let save = whole.shared;
+    if reverse {
+        let ends = Ends { first: Some(first), second: Some(second) };
+        let made = scheduled(&mut d, site, ends, true, none, None);
+        match made {
+            Some(arms) => {
+                let end = put(&mut d, "\n");
+                give_both(&mut d, s, "pair-reverse", [save, arms, end]);
+            }
+            None => {}
+        }
+    }
+    for i in 0usize..2 {
+        let reads = plan(&mut d, s, early, if i == 0 { At::After } else { At::Return });
+        let tail = ending(&mut d, site, Write::Branches, s.condition, s.store, reads.returns[0]);
+        let rest = cat(&mut d, [reads.after[0], tail]);
+        let input = bound(
+            &mut d,
+            s,
+            s.key,
+            Ends { first: None, second: Some(second) },
+            reverse,
+            0,
+            None,
+        );
+        match input {
+            Some(line) => {
+                give_both(&mut d, s, "first-input", [save, line, s.read, s.call, rest]);
+            }
+            None => {}
+        }
+        let ends = Ends { first: Some(s.produced), second: Some(second) };
+        let output = bound(&mut d, s, s.name, ends, reverse, 0, None);
+        match output {
+            Some(line) => {
+                give_both(&mut d, s, "first-produced", [save, s.read, line, rest]);
+            }
+            None => {}
+        }
+    }
+}
+
+/// What the splices of one pair of operands share.
+#[derive(Copy)]
+struct Splice {
+    /// Read the other operand at the start of the second arm, and return with it.
+    fill: usize,
+    hit: usize,
+    second: usize,
+    /// The first arm with the saved operand.
+    save: usize,
+    load: usize,
+    yes: usize,
+    done: usize,
+    first: usize,
+}
+
+/// `early` is saved before the match. The first arm reads `other` at `point`.
+fn spliced(d: &mut Draft, s: Site, early: Part, other: Part, point: At) -> Splice
+    uses alloc
+{
+    let site = Some(s);
+    let one = [pick(site, other, At::Return, At::Before)];
+    let fresh = saved(&mut d, site, &one, "learn_local");
+    let hit = give(&mut d, fresh.returns[1]);
+    let end = ending(&mut d, site, Write::After, s.condition, s.store, fresh.returns[1]);
+    let second = cat(&mut d, [s.read, s.call, end]);
+    let list = ordered(s, early, other, point);
+    let pair = saved(&mut d, site, &list, "learn_payload");
+    let yes = give(&mut d, pair.returns[0]);
+    let done = ending(&mut d, site, Write::Branches, s.condition, s.store, pair.returns[0]);
+    let first = cat(&mut d, [s.read, s.call, pair.after[0], done]);
+    Splice {
+        fill: fresh.before[1],
+        hit: hit,
+        second: second,
+        save: pair.shared,
+        load: pair.after[0],
+        yes: yes,
+        done: done,
+        first: first,
+    }
+}
+
+/// The two operands in the order of the source.
+fn ordered(s: Site, early: Part, other: Part, point: At) -> [Pick; 2] {
+    let a = pick(Some(s), early, At::Match, At::Return);
+    let z = pick(Some(s), other, point, At::Return);
+    if a.at.start < z.at.start { [a, z] } else { [z, a] }
+}
+
+/// Whether the second arm has a statement in front of its value.
+fn works(s: Site) -> bool {
+    s.arms[1].block && s.arms[1].count > 0
+}
+
+pub fn splice_local(d: &mut Draft, site: Option<Site>) {
+    let s = match site {
+        Some(s) => s,
+        None => {
+            return;
+        }
+    };
+    if !s.joined || !works(s) || s.count == 0 || !s.fields[0].binary {
+        return;
+    }
+    let sides = [Part::Left, Part::Right];
+    let points = [At::After, At::Return];
+    for i in 0usize..2 {
+        for k in 0usize..2 {
+            let x = spliced(&mut d, s, sides[i], sides[1 - i], points[k]);
+            alone(&mut d, s, x);
+            results(&mut d, s, x, sides[i], sides[1 - i], points[k]);
+            tested(&mut d, s, x);
+        }
+    }
+}
+
+/// Finish the second arm on its own, or move the read before the call into it.
+fn alone(d: &mut Draft, s: Site, x: Splice)
+    uses alloc
+{
+    let slot = Some(Slot { arm: 1, at: 0, text: x.fill });
+    let input = bound(
+        &mut d,
+        s,
+        s.key,
+        Ends { first: None, second: Some(x.second) },
+        false,
+        0,
+        slot,
+    );
+    match input {
+        Some(line) => {
+            give_both(&mut d, s, "fill-input", [x.save, line, x.first]);
+        }
+        None => {}
+    }
+    let ends = Ends { first: Some(s.produced), second: Some(x.second) };
+    let output = bound(&mut d, s, s.name, ends, false, 0, slot);
+    match output {
+        Some(line) => {
+            give_both(&mut d, s, "fill-produced", [x.save, s.read, line, x.load, x.done]);
+        }
+        None => {}
+    }
+    if s.read != 0 {
+        let end = finish(&mut d, Write::After, s.condition, s.store, x.hit, s.no);
+        let rest = cat(&mut d, [s.call, end]);
+        for i in 0usize..2 {
+            let both = cat(&mut d, if i == 0 { [s.read, x.fill] } else { [x.fill, s.read] });
+            for at in 0usize..2 {
+                let place = Slot { arm: 1, at: at, text: both };
+                split(&mut d, s, "fill-read", x.save, x.first, rest, Some(place));
+            }
+        }
+    }
+}
+
+/// Compute the whole argument at each place of either arm.
+fn results(d: &mut Draft, s: Site, x: Splice, early: Part, other: Part, point: At)
+    uses alloc
+{
+    let site = Some(s);
+    let slot = Some(Slot { arm: 1, at: 0, text: x.fill });
+    let one = [pick(site, Part::First, At::After, At::After)];
+    let arg = saved(&mut d, site, &one, "learn_arg");
+    let ret = give(&mut d, arg.returns[0]);
+    let ready = finish(&mut d, Write::Branches, s.condition, s.store, ret, s.no);
+    let held = finish(&mut d, Write::After, s.condition, s.store, ret, s.no);
+    let list = ordered(s, early, other, point);
+    let value = operands(&mut d, site, &list, "learn_payload");
+    let calc = bind(&mut d, "learn_arg0", value.returns[0]);
+    let miss = cat(&mut d, [s.store, s.no]);
+    let pre = cat(&mut d, [s.read, s.call, x.load]);
+    let a = cat(&mut d, [pre, calc, ready]);
+    split(&mut d, s, "first-result", x.save, a, x.second, slot);
+    let own = cat(&mut d, [calc, s.store, ret]);
+    let before = branch(&mut d, s.condition, own, miss);
+    let b = cat(&mut d, [pre, before]);
+    split(&mut d, s, "first-result", x.save, b, x.second, slot);
+    let stored = cat(&mut d, [s.store, calc, ret]);
+    let after = branch(&mut d, s.condition, stored, miss);
+    let c = cat(&mut d, [pre, after]);
+    split(&mut d, s, "first-result", x.save, c, x.second, slot);
+    if x.load == 0 {
+        let e = cat(&mut d, [s.read, calc, s.call, ready]);
+        split(&mut d, s, "first-result", x.save, e, x.second, slot);
+    }
+    let two = [pick(site, other, At::Return, At::Before)];
+    let fresh = operands(&mut d, site, &two, "learn_local");
+    let combine = bind(&mut d, "learn_arg0", fresh.returns[1]);
+    let z = cat(&mut d, [combine, s.read, s.call, held]);
+    split(&mut d, s, "fill-result", x.save, x.first, z, slot);
+    let y = cat(&mut d, [s.read, s.call, combine, held]);
+    split(&mut d, s, "fill-result", x.save, x.first, y, slot);
+    let test = bind(&mut d, "learn_test", s.condition);
+    let name = put(&mut d, "learn_test");
+    let end = branch(&mut d, name, ret, s.no);
+    let w = cat(&mut d, [s.read, s.call, test, combine, s.store, end]);
+    split(&mut d, s, "fill-result", x.save, x.first, w, slot);
+}
+
+/// Test with a copy in the first arm, or let it fall through on one side of its test.
+fn tested(d: &mut Draft, s: Site, x: Splice)
+    uses alloc
+{
+    let slot = Some(Slot { arm: 1, at: 0, text: x.fill });
+    let pre = cat(&mut d, [s.read, s.call, x.load]);
+    if s.copies {
+        let end = finish(&mut d, Write::Branches, s.guard, s.store, x.yes, s.no);
+        let a = cat(&mut d, [s.read, s.copy, s.call, x.load, end]);
+        split(&mut d, s, "first-predicate", x.save, a, x.second, slot);
+        let b = cat(&mut d, [pre, s.copy, end]);
+        split(&mut d, s, "first-predicate", x.save, b, x.second, slot);
+    }
+    let hit = cat(&mut d, [s.store, x.yes]);
+    let miss = cat(&mut d, [s.store, s.no]);
+    let taken = when(&mut d, s.condition, hit);
+    let a = cat(&mut d, [pre, taken, miss]);
+    split(&mut d, s, "fill-exit", x.save, a, x.second, slot);
+    let not = negated(&mut d, s.condition);
+    let left = when(&mut d, not, miss);
+    let b = cat(&mut d, [pre, left, hit]);
+    split(&mut d, s, "fill-exit", x.save, b, x.second, slot);
+    let end = finish(&mut d, Write::After, s.condition, s.store, x.yes, s.no);
+    let c = cat(&mut d, [pre, end]);
+    split(&mut d, s, "fill-exit", x.save, c, x.second, slot);
+}
+
+pub fn splice_boundary(d: &mut Draft, site: Option<Site>) {
+    let s = match site {
+        Some(s) => s,
+        None => {
+            return;
+        }
+    };
+    if !s.joined || !works(s) || s.count == 0 || !s.fields[0].binary {
+        return;
+    }
+    let sides = [Part::Left, Part::Right];
+    let points = [At::After, At::Return];
+    for i in 0usize..2 {
+        for k in 0usize..2 {
+            let x = spliced(&mut d, s, sides[i], sides[1 - i], points[k]);
+            between(&mut d, s, x);
+            commits(&mut d, s, x);
+        }
+    }
+}
+
+/// Keep the saved operand below the last two exits, or between them.
+fn between(d: &mut Draft, s: Site, x: Splice)
+    uses alloc
+{
+    if s.depth < 2 || !s.last.leaves || !s.outer.leaves {
+        return;
+    }
+    let slot = Some(Slot { arm: 1, at: 0, text: x.fill });
+    let none = Pair { first: 0, second: 0 };
+    let ends = Ends { first: Some(x.first), second: Some(x.second) };
+    let made = scheduled(&mut d, Some(s), ends, false, none, slot);
+    let arms = match made {
+        Some(k) => k,
+        None => {
+            return;
+        }
+    };
+    let end = put(&mut d, "\n");
+    let both = cat(&mut d, [x.save, arms, end]);
+    let normal = cat(&mut d, [s.last.lines, both]);
+    let outside = inverted(&mut d, s.outer, normal);
+    add(&mut d, "fill-guard", [s.earlier, outside]);
+    let nested = inverted(&mut d, s.last, both);
+    let twice = inverted(&mut d, s.outer, nested);
+    add(&mut d, "fill-guard", [s.earlier, twice]);
+    add(&mut d, "fill-guard", [s.prior, x.save, s.last.lines, arms, end]);
+    let inside = inverted(&mut d, s.last, arms);
+    add(&mut d, "fill-guard", [s.prior, x.save, inside]);
+}
+
+/// Vary the write and the exit of the second arm.
+fn commits(d: &mut Draft, s: Site, x: Splice)
+    uses alloc
+{
+    let test = bind(&mut d, "learn_test", s.condition);
+    let name = put(&mut d, "learn_test");
+    let not = put(&mut d, "!learn_test");
+    let mut tails: [usize; 4] = [0; 4];
+    tails[0] = finish(&mut d, Write::Branches, s.condition, s.store, x.hit, s.no);
+    tails[1] = finish(&mut d, Write::Before, s.condition, s.store, x.hit, s.no);
+    let missed = when(&mut d, not, s.no);
+    tails[2] = cat(&mut d, [test, s.store, missed, x.hit]);
+    let taken = when(&mut d, name, x.hit);
+    tails[3] = cat(&mut d, [test, s.store, taken, s.no]);
+    for i in 0usize..4 {
+        let z = cat(&mut d, [s.read, s.call, tails[i]]);
+        let slot = Slot { arm: 1, at: 0, text: x.fill };
+        split(&mut d, s, "fill-commit", x.save, x.first, z, Some(slot));
+    }
+}

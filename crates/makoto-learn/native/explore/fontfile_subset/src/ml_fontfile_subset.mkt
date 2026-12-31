@@ -1,0 +1,314 @@
+use ml_buffer::Buffer;
+use ml_bounds::bounds;
+use ml_crc::crc32;
+use ml_fontfile::{advance, may_subset, measures};
+use ml_fontfile_bytes::{i16_at, u16_at};
+use ml_fontfile_container::{HEAD, HHEA, HMTX, MAXP, Part, lies};
+use ml_fontfile_cubic::{Strings, write};
+use ml_fontfile_outline::outline;
+use ml_fontfile_quadratic::gather;
+use ml_fontfile_strokes::add_charstring;
+use ml_fontfile_write::{TAG_HEAD, assemble, put_i16, put_u16, put_u32};
+use ml_geometry::Rect;
+use ml_path::Verb;
+use ml_vec::{copied, extend, filled, push};
+
+const TAG_CFF: u32 = 0x43464620;
+const TAG_GLYF: u32 = 0x676c7966;
+const TAG_HHEA: u32 = 0x68686561;
+const TAG_HMTX: u32 = 0x686d7478;
+const TAG_LOCA: u32 = 0x6c6f6361;
+const TAG_MAXP: u32 = 0x6d617870;
+
+pub fn subset(f: &FontFile, o: &Outlines, kept: &[u16]) -> Result<Subset, Error> {
+    if !may_subset(&f) || kept.len() == 0 || kept.len() > 0xffff || kept[0] != 0 {
+        return Err(Error::Domain);
+    }
+    let good = distinct(&kept, f.glyphs)?;
+    if !good {
+        return Err(Error::Domain);
+    }
+    let name = tagged(&f.name, &kept)?;
+    if o.form == Form::TrueType {
+        return quadratic(&f, &o, &kept, name);
+    }
+    cubic(&f, &o, &kept, name)
+}
+
+/// The name of the subset. Its first letters are the checksum of the name and the glyphs to the
+/// base 26.
+fn tagged(name: &[u8], kept: &[u16]) -> Result<Vec<u8>, Error>
+    uses alloc
+{
+    let mut b = Buffer::new();
+    b.text(&name);
+    for i in 0..kept.len() {
+        put_u16(&mut b, kept[i]);
+    }
+    let all = b.finish()?;
+    let mut sum = crc32(&all);
+    let mut out: Vec<u8> = vec_new();
+    for i in 0..6usize {
+        push(&mut out, 65 + (sum % 26) as u8)?;
+        sum = sum / 26;
+    }
+    push(&mut out, 43)?;
+    if name.len() == 0 {
+        extend(&mut out, "Font")?;
+    } else {
+        extend(&mut out, &name)?;
+    }
+    Ok(out)
+}
+
+/// Whether the glyphs are all below `count` and no one is named twice.
+fn distinct(glyphs: &[u16], count: u16) -> Result<bool, Error>
+    uses alloc
+{
+    let mut seen = filled(count as usize, false)?;
+    let good = mark(&glyphs, &mut seen);
+    Ok(good)
+}
+
+fn mark(glyphs: &[u16], seen: &mut [bool]) -> bool {
+    for i in 0..glyphs.len() {
+        let g = glyphs[i] as usize;
+        if g >= seen.len() || seen[g] {
+            return false;
+        }
+        seen[g] = true;
+    }
+    true
+}
+
+/// Read the outlines. What a subset holds is sound then, whatever its use.
+fn shapes_of(f: &FontFile, o: &Outlines, glyphs: &[u16]) -> Result<Vec<Path>, Error>
+    uses alloc
+{
+    let mut out: Vec<Path> = vec_new();
+    for i in 0..glyphs.len() {
+        let p = outline(&f, &o, glyphs[i])?;
+        push(&mut out, p)?;
+    }
+    Ok(out)
+}
+
+fn widths_of(f: &FontFile, glyphs: &[u16]) -> Result<Vec<u16>, Error>
+    uses alloc
+{
+    let mut out: Vec<u16> = vec_new();
+    for i in 0..glyphs.len() {
+        push(&mut out, advance(&f, glyphs[i]))?;
+    }
+    Ok(out)
+}
+
+fn quadratic(f: &FontFile, o: &Outlines, kept: &[u16], name: Vec<u8>) -> Result<Subset, Error>
+    uses alloc
+{
+    let shapes = shapes_of(&f, &o, &kept)?;
+    let first = if shapes.len() > 0 { straight_glyph(&shapes[0])? } else { vec_new() };
+    let mut q = gather(&f.data, &o.quadratic, &kept, &first)?;
+    let mut tables: Vec<Table> = vec_new();
+    let glyf = mem_replace(&mut q.glyf, vec_new());
+    let loca = mem_replace(&mut q.loca, vec_new());
+    push(&mut tables, Table { tag: TAG_GLYF, data: glyf })?;
+    push(&mut tables, Table { tag: TAG_LOCA, data: loca })?;
+    add_heads(&f, &q.glyphs, if q.long { 1 } else { 0 }, &mut tables)?;
+    let mut m = Buffer::new();
+    put_u32(&mut m, 0x10000);
+    put_u16(&mut m, q.glyphs.len() as% u16);
+    // The most points, contours and parts of a glyph stay true for a part of the font. Of what
+    // instructions need, nothing is left but the one zone that every font has. The box for a
+    // missing character has eight points and two contours.
+    let from = f.tables.parts[MAXP].at as usize;
+    put_u16(&mut m, larger(u16_at(&f.data, from + 6), 8));
+    put_u16(&mut m, larger(u16_at(&f.data, from + 8), 2));
+    b_copy(&mut m, &f.data, f.tables.parts[MAXP], 10, 14);
+    put_u16(&mut m, 1);
+    for i in 0..6usize {
+        put_u16(&mut m, 0);
+    }
+    b_copy(&mut m, &f.data, f.tables.parts[MAXP], 28, 32);
+    push(&mut tables, Table { tag: TAG_MAXP, data: m.finish()? })?;
+    Ok(
+        Subset {
+            form: Form::TrueType,
+            glyphs: copied(&q.glyphs)?,
+            kept: kept.len(),
+            name: name,
+            tables: tables,
+            units: f.units,
+            widths: widths_of(&f, &q.glyphs)?,
+            shapes: shapes,
+            measures: measures(&f)?,
+        },
+    )
+}
+
+fn larger(a: u16, b: u16) -> u16 {
+    if a > b { a } else { b }
+}
+
+/// An outline of straight lines as an entry of the table `glyf`.
+fn straight_glyph(p: &Path) -> Result<Vec<u8>, Error>
+    uses alloc
+{
+    let mut ends: Vec<u16> = vec_new();
+    let mut n: usize = 0;
+    for i in 0..p.verbs.len() {
+        match p.verbs[i] {
+            Verb::Close => {
+                if n > 0 {
+                    push(&mut ends, (n - 1) as% u16)?;
+                }
+            }
+            Verb::Move => {
+                n = n +% 1;
+            }
+            Verb::Line => {
+                n = n +% 1;
+            }
+            Verb::Curve => {
+                return Err(Error::Domain);
+            }
+        }
+    }
+    let mut b = Buffer::new();
+    put_u16(&mut b, ends.len() as% u16);
+    let r = match bounds(&p) {
+        Some(r) => r,
+        None => Rect { left: 0.0, bottom: 0.0, right: 0.0, top: 0.0 },
+    };
+    put_i16(&mut b, r.left as% i16);
+    put_i16(&mut b, r.bottom as% i16);
+    put_i16(&mut b, r.right as% i16);
+    put_i16(&mut b, r.top as% i16);
+    for i in 0..ends.len() {
+        put_u16(&mut b, ends[i]);
+    }
+    // No instructions, and points on the curve with steps of 16 bits.
+    put_u16(&mut b, 0);
+    b.repeat(1, p.points.len());
+    let mut last: i16 = 0;
+    for i in 0..p.points.len() {
+        let x = p.points[i].x as% i16;
+        put_i16(&mut b, x -% last);
+        last = x;
+    }
+    last = 0;
+    for i in 0..p.points.len() {
+        let y = p.points[i].y as% i16;
+        put_i16(&mut b, y -% last);
+        last = y;
+    }
+    b.finish()
+}
+
+fn cubic(f: &FontFile, o: &Outlines, kept: &[u16], name: Vec<u8>) -> Result<Subset, Error>
+    uses alloc
+{
+    let shapes = shapes_of(&f, &o, &kept)?;
+    let widths = widths_of(&f, &kept)?;
+    let strings = charstrings(&shapes, &widths)?;
+    let m = measures(&f)?;
+    let table = write(&name, f.units, [m.left, m.bottom, m.right, m.top], &strings)?;
+    let mut tables: Vec<Table> = vec_new();
+    push(&mut tables, Table { tag: TAG_CFF, data: table })?;
+    add_heads(&f, &kept, 0, &mut tables)?;
+    let mut b = Buffer::new();
+    put_u32(&mut b, 0x5000);
+    put_u16(&mut b, kept.len() as% u16);
+    push(&mut tables, Table { tag: TAG_MAXP, data: b.finish()? })?;
+    Ok(
+        Subset {
+            form: Form::Cff,
+            glyphs: copied(&kept)?,
+            kept: kept.len(),
+            name: name,
+            tables: tables,
+            units: f.units,
+            widths: widths,
+            shapes: shapes,
+            measures: m,
+        },
+    )
+}
+
+fn charstrings(shapes: &[Path], widths: &[u16]) -> Result<Strings, Error>
+    uses alloc
+{
+    let mut b = Buffer::new();
+    let mut ends: Vec<usize> = vec_new();
+    for i in 0..shapes.len() {
+        let width: u16 = if i < widths.len() { widths[i] } else { 0 };
+        let good = add_charstring(&mut b, &shapes[i], width);
+        if !good {
+            return Err(Error::Limit);
+        }
+        push(&mut ends, b.data.len())?;
+    }
+    Ok(Strings { data: b.finish()?, ends: ends })
+}
+
+/// Copy the bytes from `from` up to `to` of a table, with zeros for those that it lacks.
+fn b_copy(b: &mut Buffer, d: &[u8], p: Part, from: usize, to: usize)
+    uses alloc
+    requires from <= to && to <= 100
+{
+    for i in from..to {
+        let at: usize = (p.at as usize) + i;
+        b.byte(if i < (p.len as usize) && at < d.len() { d[at] } else { 0 });
+    }
+}
+
+/// Add `head`, `hhea` and `hmtx`.
+fn add_heads(f: &FontFile, glyphs: &[u16], long: u16, tables: &mut Vec<Table>) -> Result<(), Error>
+    uses alloc
+{
+    let mut h = Buffer::new();
+    b_copy(&mut h, &f.data, f.tables.parts[HEAD], 0, 8);
+    // The checksum of the whole file comes later.
+    put_u32(&mut h, 0);
+    b_copy(&mut h, &f.data, f.tables.parts[HEAD], 12, 50);
+    put_u16(&mut h, long);
+    put_u16(&mut h, 0);
+    push(&mut tables, Table { tag: TAG_HEAD, data: h.finish()? })?;
+    let mut a = Buffer::new();
+    b_copy(&mut a, &f.data, f.tables.parts[HHEA], 0, 34);
+    put_u16(&mut a, glyphs.len() as% u16);
+    push(&mut tables, Table { tag: TAG_HHEA, data: a.finish()? })?;
+    let mut m = Buffer::new();
+    for i in 0..glyphs.len() {
+        put_u16(&mut m, advance(&f, glyphs[i]));
+        // The box for a missing character begins after a tenth of its width.
+        put_i16(
+            &mut m,
+            if i == 0 { (advance(&f, glyphs[i]) / 10) as% i16 } else { bearing(&f, glyphs[i]) },
+        );
+    }
+    push(&mut tables, Table { tag: TAG_HMTX, data: m.finish()? })?;
+    Ok(())
+}
+
+/// The left side bearing of a glyph. Those behind the last advance width stand alone.
+fn bearing(f: &FontFile, g: u16) -> i16 {
+    let n = f.advances as usize;
+    let i = g as usize;
+    let at: usize = if i < n { 4 * i + 2 } else { 4 * n + 2 * (i - n) };
+    let p = f.tables.parts[HMTX];
+    if at + 2 > (p.len as usize) || !lies(p, f.data.len()) {
+        return 0;
+    }
+    i16_at(&f.data, (p.at as usize) + at)
+}
+
+pub fn program(s: &Subset) -> Result<Vec<u8>, Error> {
+    if s.tables.len() == 0 {
+        return Err(Error::Domain);
+    }
+    if s.form == Form::Cff {
+        return copied(&s.tables[0].data);
+    }
+    assemble(0x10000, &s.tables)
+}

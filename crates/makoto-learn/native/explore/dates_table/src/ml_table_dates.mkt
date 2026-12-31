@@ -1,0 +1,415 @@
+use ml_buffer::Buffer;
+use ml_category::Category;
+use ml_date::number;
+use ml_date_column::{Verdict, concluded, form_of, infer, noted, read, unseen, zones_mixed};
+use ml_date_parts::parts;
+use ml_date_steps::{Toward, rounded_all};
+use ml_date_text::reading;
+use ml_date_words::{put_month, put_weekday};
+use ml_date_write::put_moment;
+use ml_table::{Values, category, fitted, integer_column, replace, text_column};
+use ml_table_rows::copied_mask;
+use ml_text::Span;
+use ml_texts::{Texts, append, none, span};
+use ml_vec::{copied, filled, push};
+
+/// The rows of each label, and the first of them.
+struct Uses {
+    counts: Vec<usize>,
+    firsts: Vec<usize>,
+}
+
+fn uses_of(k: &Category, valid: &[bool]) -> Result<Uses, Error>
+    uses alloc
+{
+    let mut counts = filled(k.labels.spans.len(), 0usize)?;
+    let mut firsts = filled(k.labels.spans.len(), 0usize)?;
+    count_codes(&k.codes, &valid, &mut counts, &mut firsts);
+    Ok(Uses { counts: counts, firsts: firsts })
+}
+
+fn count_codes(codes: &[u32], valid: &[bool], counts: &mut [usize], firsts: &mut [usize])
+    ensures counts.len() == old(counts).len() && firsts.len() == old(firsts).len()
+{
+    for i in 0..codes.len()
+        invariant counts.len() == old(counts).len() && firsts.len() == old(firsts).len()
+    {
+        let c: usize = codes[i] as usize;
+        if i < valid.len() && valid[i] && c < counts.len() && c < firsts.len() {
+            if counts[c] == 0 {
+                firsts[c] = i;
+            }
+            counts[c] = counts[c] +% 1;
+        }
+    }
+}
+
+/// Read each label once and count it for all of its rows.
+fn infer_labels(k: &Category, valid: &[bool], century: i32) -> Result<Found, Error>
+    uses alloc
+{
+    let u = uses_of(&k, &valid)?;
+    let mut f = unseen(valid.len());
+    for i in 0..u.counts.len() {
+        if u.counts[i] > 0 && i < u.firsts.len() {
+            let at = span(&k.labels, i);
+            f = noted(
+                f,
+                reading(&k.labels.bytes[at.start..at.end], century),
+                u.firsts[i],
+                u.counts[i],
+            );
+        }
+    }
+    Ok(concluded(f))
+}
+
+pub fn infer_dates(t: &Table, column: usize, century: i32) -> Result<Found, Error> {
+    if column >= t.columns.len() {
+        return Err(Error::Domain);
+    }
+    match t.columns[column].values {
+        Values::Text(x) => infer(&x.bytes, &x.spans, &t.columns[column].valid, century),
+        Values::Category(k) => infer_labels(&k, &t.columns[column].valid, century),
+        _ => Err(Error::Domain),
+    }
+}
+
+/// Read the labels, and give each row what its label says.
+fn read_labels(k: &Category, valid: &[bool], form: &Form) -> Result<Times, Error>
+    uses alloc
+{
+    let every = filled(k.labels.spans.len(), true)?;
+    let x = read(&k.labels.bytes, &k.labels.spans, &every, &form)?;
+    let mut counts: Vec<i64> = vec_new();
+    let mut known: Vec<bool> = vec_new();
+    let mut refused: usize = 0;
+    let mut first: usize = valid.len();
+    for i in 0..valid.len() {
+        let c: usize = if i < k.codes.len() { k.codes[i] as usize } else { x.counts.len() };
+        let good = valid[i] && c < x.counts.len() && c < x.valid.len() && x.valid[c];
+        if valid[i] && !good {
+            first = if refused == 0 { i } else { first };
+            refused = refused +% 1;
+        }
+        push(&mut counts, if good && c < x.counts.len() { x.counts[c] } else { 0 })?;
+        push(&mut known, good)?;
+    }
+    Ok(Times { unit: x.unit, counts: counts, valid: known, refused: refused, first_refused: first })
+}
+
+pub fn read_dates(t: &Table, column: usize, form: &Form) -> Result<Times, Error> {
+    if column >= t.columns.len() {
+        return Err(Error::Domain);
+    }
+    match t.columns[column].values {
+        Values::Text(x) => read(&x.bytes, &x.spans, &t.columns[column].valid, &form),
+        Values::Category(k) => read_labels(&k, &t.columns[column].valid, &form),
+        _ => Err(Error::Domain),
+    }
+}
+
+pub fn times_column(name: Vec<u8>, x: Times) -> Result<Column, Error> {
+    if x.counts.len() != x.valid.len() {
+        return Err(Error::Shape);
+    }
+    let mut y = x;
+    let counts = mem_replace(&mut y.counts, vec_new());
+    let valid = mem_replace(&mut y.valid, vec_new());
+    if counts.len() != valid.len() {
+        return Err(Error::Shape);
+    }
+    Ok(integer_column(name, counts, valid))
+}
+
+/// Whether column `i` can hold dates.
+fn is_wordy(t: &Table, i: usize) -> bool {
+    if i >= t.columns.len() {
+        return false;
+    }
+    match t.columns[i].values {
+        Values::Text(_) => true,
+        Values::Category(_) => true,
+        _ => false,
+    }
+}
+
+pub fn convert_dates(t: &mut Table, century: i32, lose: usize) -> Result<Vec<Dated>, Error> {
+    let mut done: Vec<Dated> = vec_new();
+    for i in 0..t.columns.len()
+        invariant sound(t)
+    {
+        if is_wordy(&t, i) {
+            let f = infer_dates(&t, i, century)?;
+            if f.present > 0 && f.unread <= f.present / 2 {
+                let d = convert(&mut t, i, century, lose, f)?;
+                push(&mut done, d)?;
+            }
+        }
+    }
+    Ok(done)
+}
+
+/// What to do with a column, and its new form if it gets one.
+struct Plan {
+    dated: Dated,
+    /// The column if it is `converted`, and an empty one otherwise.
+    column: Column,
+}
+
+fn nothing() -> Column {
+    Column { name: vec_new(), values: Values::Integer(vec_new()), valid: vec_new() }
+}
+
+fn is_clear(f: &Found) -> bool {
+    match f.verdict {
+        Verdict::Clear => !zones_mixed(&f),
+        _ => false,
+    }
+}
+
+/// Read column `i` if what was found allows it.
+fn planned(t: &Table, i: usize, century: i32, lose: usize, f: Found) -> Result<Plan, Error>
+    uses alloc
+{
+    let form = form_of(&f, century);
+    let mut d = Dated { column: i, found: f, converted: false, unit: form.unit, lost: 0 };
+    if !is_clear(&f) || f.unread > lose || i >= t.columns.len() {
+        return Ok(Plan { dated: d, column: nothing() });
+    }
+    let x = read_dates(&t, i, &form)?;
+    if x.refused > lose {
+        return Ok(Plan { dated: d, column: nothing() });
+    }
+    d.lost = x.refused;
+    d.converted = true;
+    let name = copied(&t.columns[i].name)?;
+    Ok(Plan { dated: d, column: times_column(name, x)? })
+}
+
+/// Convert column `i` if what was found allows it.
+fn convert(t: &mut Table, i: usize, century: i32, lose: usize, f: Found) -> Result<Dated, Error>
+    uses alloc
+    requires sound(t)
+    ensures sound(t)
+{
+    let mut p = planned(&t, i, century, lose, f)?;
+    if p.dated.converted {
+        let c = mem_replace(&mut p.column, nothing());
+        put_back(&mut t, i, c)?;
+    }
+    Ok(p.dated)
+}
+
+fn put_back(t: &mut Table, i: usize, c: Column) -> Result<(), Error>
+    uses alloc
+    requires sound(t)
+    ensures sound(t)
+{
+    let rows: usize = c.valid.len();
+    let d = fitted(c, rows)?;
+    replace(&mut t, i, d)
+}
+
+fn compact(x: i64) -> Result<i64, Error> {
+    if x < 10000101 || x > 99991231 {
+        return Err(Error::Domain);
+    }
+    let y: i64 = x / 10000;
+    let m: i64 = x / 100 % 100;
+    let d: i64 = x % 100;
+    number(ml_date::Date { year: y as% i32, month: m as% u8, day: d as% u8 })
+}
+
+pub fn compact_dates(x: &[i64], valid: &[bool]) -> Result<Times, Error> {
+    if x.len() != valid.len() {
+        return Err(Error::Shape);
+    }
+    let mut counts = filled(x.len(), 0i64)?;
+    let mut known = filled(x.len(), false)?;
+    let refused = compact_all(&x, &valid, &mut counts, &mut known);
+    let mut first: usize = x.len();
+    for i in 0..x.len() {
+        if first == x.len() && i < valid.len() && valid[i] && i < known.len() && !known[i] {
+            first = i;
+        }
+    }
+    Ok(
+        Times {
+            unit: Unit::Day,
+            counts: counts,
+            valid: known,
+            refused: refused,
+            first_refused: first,
+        },
+    )
+}
+
+fn compact_all(x: &[i64], valid: &[bool], counts: &mut [i64], known: &mut [bool]) -> usize
+    requires counts.len() == x.len() && known.len() == x.len() && valid.len() == x.len()
+    ensures counts.len() == old(counts).len() && known.len() == old(known).len()
+{
+    let mut refused: usize = 0;
+    for i in 0..x.len()
+        invariant counts.len() == old(counts).len() && known.len() == old(known).len()
+    {
+        if valid[i] {
+            match compact(x[i]) {
+                Ok(n) => {
+                    counts[i] = n;
+                    known[i] = true;
+                }
+                Err(_) => {
+                    refused = refused +% 1;
+                }
+            }
+        }
+    }
+    refused
+}
+
+pub fn part_column(t: &Table, column: usize, u: Unit, p: Part, name: &[u8]) -> Result<
+    Column,
+    Error,
+> {
+    if column >= t.columns.len() {
+        return Err(Error::Domain);
+    }
+    match t.columns[column].values {
+        Values::Integer(x) => {
+            let v = parts(&x, &t.columns[column].valid, u, p)?;
+            whole(&name, v, &t.columns[column].valid)
+        }
+        _ => Err(Error::Domain),
+    }
+}
+
+/// A column of integers with a copy of the mask.
+fn whole(name: &[u8], x: Vec<i64>, valid: &[bool]) -> Result<Column, Error>
+    uses alloc
+    ensures match result {
+        Ok(c) => proper(c),
+        Err(_) => true,
+    }
+{
+    let v = copied_mask(&valid)?;
+    let own = copied(&name)?;
+    if x.len() != v.len() {
+        return Err(Error::Shape);
+    }
+    Ok(integer_column(own, x, v))
+}
+
+/// `Jan` to `Dec`, or `Mon` to `Sun`.
+fn labels(weekdays: bool) -> Result<Texts, Error>
+    uses alloc
+{
+    let mut out = none();
+    let n: usize = if weekdays { 7 } else { 12 };
+    for i in 0..n {
+        let mut b = Buffer::new();
+        if weekdays {
+            put_weekday(&mut b, (i +% 1) as% u8, false);
+        } else {
+            put_month(&mut b, (i +% 1) as% u8, false);
+        }
+        let s = b.finish()?;
+        append(&mut out, &s)?;
+    }
+    Ok(out)
+}
+
+/// `v - 1` as codes, and 0 for 0, which stands for a missing time.
+fn codes_of(v: &[i64]) -> Result<Vec<u32>, Error>
+    uses alloc
+{
+    let mut codes: Vec<u32> = vec_new();
+    for i in 0..v.len() {
+        push(&mut codes, (if v[i] > 0 { v[i] -% 1 } else { 0 }) as% u32)?;
+    }
+    Ok(codes)
+}
+
+/// `category` from codes, labels and a copy of the mask.
+fn labelled(name: &[u8], codes: Vec<u32>, labels: Texts, valid: &[bool]) -> Result<Column, Error>
+    uses alloc
+    ensures match result {
+        Ok(c) => proper(c),
+        Err(_) => true,
+    }
+{
+    let own = copied(&name)?;
+    let mask = copied_mask(&valid)?;
+    category(own, Category { codes: codes, labels: labels }, mask)
+}
+
+pub fn named_column(t: &Table, column: usize, u: Unit, weekdays: bool, name: &[u8]) -> Result<
+    Column,
+    Error,
+> {
+    if column >= t.columns.len() {
+        return Err(Error::Domain);
+    }
+    match t.columns[column].values {
+        Values::Integer(x) => {
+            let p = if weekdays { Part::Weekday } else { Part::Month };
+            let v = parts(&x, &t.columns[column].valid, u, p)?;
+            let codes = codes_of(&v)?;
+            let names = labels(weekdays)?;
+            labelled(&name, codes, names, &t.columns[column].valid)
+        }
+        _ => Err(Error::Domain),
+    }
+}
+
+pub fn period_column(t: &Table, column: usize, u: Unit, s: Step, name: &[u8]) -> Result<
+    Column,
+    Error,
+> {
+    if column >= t.columns.len() {
+        return Err(Error::Domain);
+    }
+    match t.columns[column].values {
+        Values::Integer(x) => {
+            let v = rounded_all(&x, &t.columns[column].valid, u, s, Toward::Down)?;
+            whole(&name, v, &t.columns[column].valid)
+        }
+        _ => Err(Error::Domain),
+    }
+}
+
+pub fn written_column(t: &Table, column: usize, u: Unit, s: &Style, name: &[u8]) -> Result<
+    Column,
+    Error,
+> {
+    if column >= t.columns.len() {
+        return Err(Error::Domain);
+    }
+    match t.columns[column].values {
+        Values::Integer(x) => {
+            let out = written(&x, &t.columns[column].valid, u, &s)?;
+            let v = copied_mask(&t.columns[column].valid)?;
+            let own = copied(&name)?;
+            if out.spans.len() != v.len() || !ml_texts::checked(&out) {
+                return Err(Error::Shape);
+            }
+            Ok(text_column(own, out, v))
+        }
+        _ => Err(Error::Domain),
+    }
+}
+
+fn written(x: &[i64], valid: &[bool], u: Unit, s: &Style) -> Result<Texts, Error>
+    uses alloc
+{
+    let mut b = Buffer::new();
+    let mut spans: Vec<Span> = vec_new();
+    for i in 0..x.len() {
+        let start: usize = b.data.len();
+        if i < valid.len() && valid[i] {
+            put_moment(&mut b, x[i], u, &s)?;
+        }
+        push(&mut spans, Span { start: start, end: b.data.len() })?;
+    }
+    Ok(Texts { bytes: b.finish()?, spans: spans })
+}

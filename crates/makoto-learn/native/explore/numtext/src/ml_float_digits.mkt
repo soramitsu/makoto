@@ -1,0 +1,354 @@
+use ml_buffer::Buffer;
+use ml_float_bits::width;
+use ml_vec::{filled, push};
+
+const TENS: [u64; 20] = [
+    1,
+    10,
+    100,
+    1000,
+    10000,
+    100000,
+    1000000,
+    10000000,
+    100000000,
+    1000000000,
+    10000000000,
+    100000000000,
+    1000000000000,
+    10000000000000,
+    100000000000000,
+    1000000000000000,
+    10000000000000000,
+    100000000000000000,
+    1000000000000000000,
+    10000000000000000000,
+];
+
+pub fn scaled(significand: u64, exponent: i32, places: i32) -> Option<u128> {
+    if significand == 0 {
+        return Some(0);
+    }
+    if exponent < 0 && 0 <= places && places <= 19 {
+        return Some(small(significand, (-exponent) as u32, places as usize));
+    }
+    if exponent >= 0 && places == 0 && exponent <= 74 {
+        return Some((significand as u128) <<% (exponent as u32));
+    }
+    if places < -342 || places > 324 {
+        return None;
+    }
+    approximate(significand, exponent, places)
+}
+
+/// `n × 10^places / 2^k` to nearest, ties to even. The product is below 2^117, so it is exact.
+fn small(n: u64, k: u32, places: usize) -> u128
+    requires places <= 19
+{
+    let whole: u128 = (n as u128) * (TENS[places] as u128);
+    if k == 0 {
+        return whole;
+    }
+    if k >= 120 {
+        return 0;
+    }
+    let kept: u128 = whole >> k;
+    let rest: u128 = whole & ((1u128 <<% k) -% 1);
+    let half: u128 = 1u128 <<% (k - 1);
+    if rest > half || (rest == half && kept % 2 == 1) { kept +% 1 } else { kept }
+}
+
+/// The same from the 128 leading bits of `10^places`. `top` below differs from the exact
+/// product by less than 2 units, so a remainder further than that from one half rounds right.
+fn approximate(significand: u64, exponent: i32, places: i32) -> Option<u128>
+    requires significand < 0x20000000000000
+    requires -1074 <= exponent && exponent <= 972
+    requires -342 <= places && places <= 324
+{
+    let size: u64 = width(significand);
+    let n: u64 = significand <<% (((64 - size) as% u32) & 63);
+    let p = power(places);
+    let low: u128 = (n as u128) * (p.low as u128);
+    let top: u128 = (n as u128) * (p.high as u128) +% (low >> 64);
+    // The value is top × 2^-shift.
+    let shift: i64 = 127 - (size as i64) - (exponent as i64) - (floor_log2(places) as i64);
+    if shift > 128 {
+        return Some(0);
+    }
+    if shift < 1 || shift == 128 {
+        return None;
+    }
+    let k: u32 = shift as u32;
+    let kept: u128 = top >> k;
+    let rest: u128 = top & ((1u128 <<% k) -% 1);
+    let half: u128 = 1u128 <<% (k - 1);
+    if rest +% 2 >= half && rest <= half +% 2 {
+        return None;
+    }
+    Some(if rest > half { kept +% 1 } else { kept })
+}
+
+pub fn scaled_exactly(significand: u64, exponent: i32, places: i32) -> BigUint {
+    let mut above: BigUint = significand as BigUint;
+    let mut below: BigUint = 1BigUint;
+    if exponent >= 0 {
+        above = above << (exponent as u32);
+    } else {
+        below = below << ((-exponent) as u32);
+    }
+    if places >= 0 {
+        above = above * ten(places as u32);
+    } else {
+        below = below * ten((-places) as u32);
+    }
+    nearest(above, below)
+}
+
+/// `above / below` to nearest, ties to even.
+fn nearest(above: BigUint, below: BigUint) -> BigUint
+    requires below >= 1
+    ensures above == 0 ==> result == 0
+{
+    if above == 0BigUint {
+        return above;
+    }
+    let kept: BigUint = above / below;
+    let twice: BigUint = (above % below) * 2BigUint;
+    if twice > below || (twice == below && kept % 2BigUint == 1BigUint) {
+        return kept + 1BigUint;
+    }
+    kept
+}
+
+pub fn ten(n: u32) -> BigUint {
+    let mut out: BigUint = 1BigUint;
+    let mut square: BigUint = 10BigUint;
+    let mut rest: u32 = n;
+    while rest > 0
+        invariant out >= 1 && square >= 1
+        decreases rest
+    {
+        if rest % 2 == 1 {
+            out = out * square;
+        }
+        rest = rest / 2;
+        if rest > 0 {
+            square = square * square;
+        }
+    }
+    out
+}
+
+pub fn leading(significand: u64, exponent: i32, count: usize) -> Decimal {
+    if significand == 0 {
+        return Decimal { digits: 0, exponent: 0 };
+    }
+    let places: i32 = (count as i32) - 1 - first_place(significand, exponent);
+    let first: u64 = short(significand, exponent, places);
+    if first < TENS[count] {
+        return Decimal { digits: first, exponent: -places };
+    }
+    let second: u64 = short(significand, exponent, places - 1);
+    Decimal { digits: second, exponent: 1 - places }
+}
+
+pub fn long_leading(significand: u64, exponent: i32, count: usize) -> Result<Long, Error> {
+    let places: i32 = (count as i32) - 1 - first_place(significand, exponent);
+    let first: BigUint = scaled_exactly(significand, exponent, places);
+    if first < ten(count as u32) {
+        return Ok(Long { digits: long_digits(first, 1)?, exponent: -places });
+    }
+    let second: BigUint = scaled_exactly(significand, exponent, places - 1);
+    Ok(Long { digits: long_digits(second, 1)?, exponent: 1 - places })
+}
+
+// The algorithm of Raffaello Giulietti ("The Schubfach way to render doubles", 2020) in the
+// form of the Drachennest library. It scales the number and the ends of the interval that
+// rounds to it by one power of ten, so that the interval holds an integer or a multiple of
+// ten, and picks the closest.
+pub fn shortest_digits(significand: u64, exponent: i32, irregular: bool) -> Decimal {
+    if significand == 0 {
+        return Decimal { digits: 0, exponent: 0 };
+    }
+    // The logarithm of 2^exponent, or of 3/4 of it, to the base 10 rounded down.
+    let k: i32 = (exponent * 1262611 - (if irregular { 524031 } else { 0 })) >> 22;
+    let q: i32 = 0 -% k;
+    if q < -342 || q > 324 {
+        // `k` is from -324 to 292 for every argument here.
+        return Decimal { digits: 0, exponent: 0 };
+    }
+    let p = rounded_up(power(q), q);
+    let shift: u32 = ((exponent +% floor_log2(q) +% 1) as% u32) & 63;
+    let four: u64 = significand *% 4;
+    let low: u64 = odd(p, (four -% (if irregular { 1 } else { 2 })) <<% shift);
+    let mid: u64 = odd(p, four <<% shift);
+    let high: u64 = odd(p, (four +% 2) <<% shift);
+    // An even significand owns the ends of its interval.
+    let least: u64 = low +% (significand & 1);
+    let most: u64 = high -% (significand & 1);
+    let s: u64 = mid / 4;
+    if s >= 10 {
+        let t: u64 = s / 10;
+        let below = least <= 40 *% t;
+        let above = 40 *% t +% 40 <= most;
+        if below != above {
+            return stripped(if above { t +% 1 } else { t }, k + 1);
+        }
+    }
+    let below = least <= 4 *% s;
+    let above = 4 *% s +% 4 <= most;
+    if below != above {
+        return stripped(if above { s +% 1 } else { s }, k);
+    }
+    let middle: u64 = 4 *% s +% 2;
+    let up = mid > middle || (mid == middle && s & 1 == 1);
+    stripped(if up { s +% 1 } else { s }, k)
+}
+
+/// The table rounds down where `10^q` needs more than 128 bits and `q` is positive.
+fn rounded_up(p: Power, q: i32) -> Power {
+    if q <= 55 {
+        return p;
+    }
+    let low: u64 = p.low +% 1;
+    Power { high: if low == 0 { p.high +% 1 } else { p.high }, low: low }
+}
+
+/// The upper 64 bits of `p × n`, with the last one set when any lower bit of weight is.
+fn odd(p: Power, n: u64) -> u64 {
+    let low: u128 = (p.low as u128) * (n as u128);
+    let high: u128 = (p.high as u128) * (n as u128) +% (low >> 64);
+    let top: u64 = (high >> 64) as% u64;
+    if (high as% u64) > 1 { top | 1 } else { top }
+}
+
+/// The same value without trailing zeros.
+fn stripped(digits: u64, exponent: i32) -> Decimal {
+    let mut n: u64 = digits;
+    let mut e: i32 = exponent;
+    if n > 0 && n % 100000000 == 0 {
+        n = n / 100000000;
+        e = e +% 8;
+    }
+    while n >= 10 && n % 10 == 0
+        decreases n
+    {
+        n = n / 10;
+        e = e +% 1;
+    }
+    Decimal { digits: n, exponent: e }
+}
+
+/// The power of ten for the first digit of the number, or one less. The number is from 2^k
+/// up to 2^(k + 1), which contains at most one power of ten. With the smaller answer the
+/// integer that `leading` asks for has a digit too many, and it asks again.
+fn first_place(significand: u64, exponent: i32) -> i32
+    requires -1074 <= exponent && exponent <= 972
+    ensures -330 <= result && result <= 330
+{
+    let k: i32 = exponent + ((width(significand) as% i32) & 63) - 1;
+    let at: i32 = (k * 1262611) >> 22;
+    if at < -330 {
+        return -330;
+    }
+    if at > 330 { 330 } else { at }
+}
+
+/// The rounded integer when it has at most 20 digits, as it has in `leading`.
+fn short(significand: u64, exponent: i32, places: i32) -> u64
+    requires significand < 0x20000000000000
+    requires -1074 <= exponent && exponent <= 972
+    requires -1200 <= places && places <= 1200
+{
+    match scaled(significand, exponent, places) {
+        Some(n) => {
+            return n as% u64;
+        }
+        None => {}
+    }
+    let n: BigUint = scaled_exactly(significand, exponent, places);
+    (n % 18446744073709551616BigUint) as u64
+}
+
+pub fn write_digits(n: u128, out: &mut [u8; 40]) -> usize {
+    let mut rest: u128 = n;
+    let mut at: usize = 40;
+    while rest > 0xffffffffffffffff && at > 0
+        invariant at <= 40
+        decreases at
+    {
+        at = at - 1;
+        out[at] = 48 + ((rest % 10) as u8);
+        rest = rest / 10;
+    }
+    let mut low: u64 = rest as% u64;
+    while at > 1
+        invariant at <= 40
+        decreases at
+    {
+        at = at - 1;
+        out[at] = 48 + ((low % 10) as u8);
+        low = low / 10;
+        if low == 0 {
+            return at;
+        }
+    }
+    0
+}
+
+pub fn long_digits(n: BigUint, least: usize) -> Result<Vec<u8>, Error> {
+    let mut parts: Vec<u64> = vec_new();
+    let mut rest: BigUint = n;
+    while rest > 0BigUint
+        decreases rest
+    {
+        push(&mut parts, (rest % 10000000000000000000BigUint) as u64)?;
+        rest = rest / 10000000000000000000BigUint;
+    }
+    let mut b = Buffer::new();
+    if parts.len() == 0 {
+        b.byte(48);
+    } else {
+        b.uint(parts[parts.len() - 1]);
+        for k in 1..parts.len() {
+            b.padded(parts[parts.len() - 1 - k], 19);
+        }
+    }
+    let digits = b.finish()?;
+    ending(&digits, largest(digits.len(), least))
+}
+
+/// `size` cells that end with `digits`, after leading zeros.
+fn ending(digits: &[u8], size: usize) -> Result<Vec<u8>, Error>
+    uses alloc
+    requires digits.len() <= size
+    ensures match result {
+        Ok(v) => v.len() == size,
+        Err(_) => true,
+    }
+{
+    let mut out = filled(size, 48u8)?;
+    place(&digits, &mut out);
+    Ok(out)
+}
+
+/// The largest of `a`, `b` and 1.
+fn largest(a: usize, b: usize) -> usize
+    ensures result >= a
+    ensures result >= b
+    ensures result >= 1
+{
+    let c: usize = if a < b { b } else { a };
+    if c == 0 { 1 } else { c }
+}
+
+/// Copy `digits` to the end of `out`.
+fn place(digits: &[u8], out: &mut [u8])
+    requires digits.len() <= out.len()
+    ensures out.len() == old(out).len()
+{
+    let gap: usize = out.len() - digits.len();
+    for i in 0..digits.len() {
+        out[gap + i] = digits[i];
+    }
+}

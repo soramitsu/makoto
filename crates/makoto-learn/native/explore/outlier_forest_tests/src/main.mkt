@@ -1,0 +1,450 @@
+// Checks of `ml_outlier_forest`. The program grows forests on small tables from seeds and writes
+// the tables, every node and the scores to `forest.txt` in the directory named by argument 1.
+// `verify.py` grows the same trees with a copy of the generator. Properties that need no
+// reference are checked here, and so is what the scores of uniform and of contaminated data are.
+//
+// Without an argument the program prints a few cases, for the interpreter.
+
+mod ml_buffer;
+mod ml_check;
+mod ml_draw;
+mod ml_error;
+mod ml_exp;
+mod ml_files;
+mod ml_log;
+mod ml_matrix;
+mod ml_matrix_cells;
+mod ml_matrix_parts;
+mod ml_matrix_product;
+mod ml_outlier;
+mod ml_outlier_forest;
+mod ml_outlier_samples;
+mod ml_outlier_tables;
+mod ml_outlier_text;
+mod ml_outlier_tree;
+mod ml_random;
+mod ml_real;
+mod ml_sort;
+mod ml_stats;
+mod ml_stats_order;
+mod ml_stats_quantile;
+mod ml_stats_sums;
+mod ml_sum;
+mod ml_transition;
+mod ml_trig;
+mod ml_vec;
+mod ml_vector;
+
+use ml_buffer::Buffer;
+use ml_check::Report;
+use ml_draw::uniform;
+use ml_error::Error;
+use ml_files::write_file;
+use ml_matrix::Matrix;
+use ml_outlier::{Cut, Flagged, spread};
+use ml_outlier_forest::{
+    Forest,
+    Settings,
+    fit,
+    forest_cut_default,
+    forest_scores,
+    isolation,
+    isolation_present,
+    mean_paths,
+    settings_default,
+};
+use ml_outlier_samples::pick;
+use ml_outlier_tables::{TABLES, reordered, table};
+use ml_outlier_text::{counts, floats, record, same_floats, same_record};
+use ml_outlier_tree::{Node, expected_paths};
+use ml_random::{Rng, permutation, seeded};
+use ml_real::NAN;
+use ml_vec::{filled, push};
+
+fn main() -> u8
+    uses io, alloc, env, fs
+{
+    let mut text = [0u8; 1024];
+    let length = os_arg(1, &mut text);
+    let mut r = Report::new();
+    // A missing argument is -2. Any other error would run the small set unseen.
+    if length < 0 && length != -2 {
+        r.expect("argument 1 can be read", false);
+        return r.finish();
+    }
+    let done = if length > 0 { full(&mut r) } else { small(&mut r) };
+    match done {
+        Ok(_) => {}
+        Err(_) => r.expect("no error", false),
+    }
+    r.finish()
+}
+
+fn full(r: &mut Report) -> Result<(), Error>
+    uses io, alloc, env, fs
+{
+    print_bytes("the full set\n");
+    let mut b = Buffer::new();
+    let paths = expected_paths(2000)?;
+    floats(&mut b, "paths", &paths);
+    for k in 0..360usize {
+        forest_case(&mut b, k, 2 + (k *% 37) % 280)?;
+    }
+    let text = b.finish()?;
+    let mut place = ml_files::argument(1)?;
+    ml_vec::extend(&mut place, "/forest.txt")?;
+    let n = write_file(&place, &text)?;
+    r.expect("the file is written", n == text.len());
+    for k in 0..60usize {
+        properties(&mut r, k)?;
+    }
+    refusals(&mut r)?;
+    uniform_data(&mut r)?;
+    contaminated(&mut r)
+}
+
+fn small(r: &mut Report) -> Result<(), Error>
+    uses io, alloc
+{
+    print_bytes("the small set\n");
+    let mut b = Buffer::new();
+    let paths = expected_paths(20)?;
+    floats(&mut b, "paths", &paths);
+    for k in 0..9usize {
+        forest_case_of(&mut b, k, 5 + k, 2, 8)?;
+    }
+    let text = b.finish()?;
+    print_bytes(&text);
+    refusals(&mut r)
+}
+
+// ---- Cases for the script ----
+
+fn forest_case(b: &mut Buffer, k: usize, rows: usize) -> Result<(), Error>
+    uses alloc
+{
+    let samples = [2usize, 3, 16, 50, 64, 256];
+    let trees = [1usize, 4, 10, 25];
+    forest_case_of(&mut b, k, rows, trees[(k / 5) % 4], samples[(k / 7) % 6])
+}
+
+fn forest_case_of(b: &mut Buffer, k: usize, rows: usize, trees: usize, sample: usize) -> Result<
+    (),
+    Error,
+>
+    uses alloc
+{
+    let mut g = seeded(k as u64 +% 800);
+    let kind = k % TABLES;
+    let cols = 1 + (k / TABLES) % 6;
+    let x = table(kind, rows, cols, &mut g)?;
+    let head = [k, kind, rows, cols, trees, sample];
+    counts(&mut b, "case", &head);
+    floats(&mut b, "x", &x.data);
+    let settings = Settings { trees: trees, sample: sample };
+    let cuts = [0.5, 0.55, 0.6];
+    let some = pick(&mut g, 4);
+    let cut = if some < 3 { Cut::At(cuts[some]) } else { Cut::Share(0.1) };
+    let v = match cut {
+        Cut::At(t) => [0.0, t],
+        Cut::Each(p) => [1.0, p],
+        Cut::Any(p) => [2.0, p],
+        Cut::Share(p) => [3.0, p],
+    };
+    floats(&mut b, "cut", &v);
+    let mut one = seeded(k as u64);
+    let f = fit(&x, &settings, &mut one)?;
+    write_nodes(&mut b, &f)?;
+    let e = mean_paths(&f, &x)?;
+    floats(&mut b, "means", &e);
+    let mut two = seeded(k as u64);
+    let s = isolation(&x, &settings, cut, &mut two)?;
+    record(&mut b, &s);
+    Ok(())
+}
+
+fn write_nodes(b: &mut Buffer, f: &Forest) -> Result<(), Error>
+    uses alloc
+{
+    let n = f.nodes.len();
+    let mut rights = filled(n, 0usize)?;
+    let mut columns = filled(n, 0usize)?;
+    let mut splits = filled(n, 0.0)?;
+    let mut paths = filled(n, 0.0)?;
+    take_apart(&f.nodes, &mut rights, &mut columns, &mut splits, &mut paths);
+    counts(&mut b, "starts", &f.starts);
+    counts(&mut b, "right", &rights);
+    counts(&mut b, "column", &columns);
+    floats(&mut b, "split", &splits);
+    floats(&mut b, "path", &paths);
+    Ok(())
+}
+
+fn take_apart(
+    nodes: &[Node],
+    rights: &mut [usize],
+    columns: &mut [usize],
+    splits: &mut [f64],
+    paths: &mut [f64],
+) {
+    for i in 0..nodes.len() {
+        if i < rights.len() && i < columns.len() && i < splits.len() && i < paths.len() {
+            rights[i] = nodes[i].right;
+            columns[i] = nodes[i].column;
+            splits[i] = nodes[i].split;
+            paths[i] = nodes[i].path;
+        }
+    }
+}
+
+// ---- Properties ----
+
+fn change(x: &mut [f64], times: f64, plus: f64) {
+    for i in 0..x.len() {
+        x[i] = x[i] * times + plus;
+    }
+}
+
+fn gather(xs: &[f64], order: &[usize], out: &mut [f64]) {
+    for i in 0..out.len() {
+        if i < order.len() && order[i] < xs.len() {
+            out[i] = xs[order[i]];
+        }
+    }
+}
+
+fn scatter_rows(x: &Matrix, rows: &[usize], n: usize) -> Result<Matrix, Error>
+    uses alloc
+{
+    let mut wide = ml_matrix::constant(n, x.cols, NAN)?;
+    for i in 0..rows.len() {
+        if i < x.rows {
+            let row = ml_matrix::row(&x, i)?;
+            ml_matrix_parts::put_row(&mut wide, rows[i], &row)?;
+        }
+    }
+    Ok(wide)
+}
+
+fn properties(r: &mut Report, k: usize) -> Result<(), Error>
+    uses io, alloc
+{
+    let mut g = seeded(k as u64 +% 3000);
+    let kinds = [2usize, 7, 0, 6];
+    let more = pick(&mut g, 200);
+    let rows = more +% 20;
+    let x = table(kinds[k % 4], rows, 1 + k % 4, &mut g)?;
+    let settings = Settings { trees: 20, sample: 64 };
+    let cut = forest_cut_default();
+    let mut one = seeded(k as u64);
+    let a = isolation(&x, &settings, cut, &mut one)?;
+    let mut y = ml_matrix::copied(&x)?;
+    change(&mut y.data, 4.0, 0.0);
+    let mut two = seeded(k as u64);
+    let b = isolation(&y, &settings, cut, &mut two)?;
+    r.expect("four times the data", same_record(&a, &b));
+    if k % 4 < 2 {
+        // Whole numbers.
+        let mut z = ml_matrix::copied(&x)?;
+        change(&mut z.data, 1.0, 1000.0);
+        let mut three = seeded(k as u64);
+        let c = isolation(&z, &settings, cut, &mut three)?;
+        r.expect("shifted data", same_record(&a, &c));
+    }
+    // A forest gives a row the same score wherever the row stands.
+    let mut four = seeded(k as u64);
+    let f = fit(&x, &settings, &mut four)?;
+    let order = permutation(rows, &mut g)?;
+    let mixed = reordered(&x, &order)?;
+    let s = forest_scores(&f, &mixed)?;
+    let mut wanted = filled(rows, 0.0)?;
+    gather(&a.scores, &order, &mut wanted);
+    r.expect("rows in another order", same_floats(&wanted, &s));
+    let n = rows *% 2;
+    let mut places: Vec<usize> = vec_new();
+    for i in 0..rows {
+        push(&mut places, i *% 2 +% 1)?;
+    }
+    let wide = scatter_rows(&x, &places, n)?;
+    let mut five = seeded(k as u64);
+    let e = isolation_present(&wide, &settings, cut, &mut five)?;
+    let t = spread(&a, &places, n)?;
+    r.expect("missing rows", same_record(&t, &e) && e.missing == rows);
+    Ok(())
+}
+
+fn refuses(x: &Matrix, settings: &Settings, cut: Cut) -> bool
+    uses alloc
+{
+    let mut g = seeded(1);
+    let f: Result<Flagged, Error> = isolation(&x, &settings, cut, &mut g);
+    match f {
+        Ok(_) => false,
+        Err(_) => true,
+    }
+}
+
+fn refusals(r: &mut Report) -> Result<(), Error>
+    uses io, alloc
+{
+    let mut g = seeded(1);
+    let mut x = table(0, 10, 2, &mut g)?;
+    let few = Settings { trees: 5, sample: 8 };
+    let none = Settings { trees: 0, sample: 8 };
+    let one = Settings { trees: 5, sample: 1 };
+    let at = Cut::At(0.6);
+    r.expect("a usual forest", !refuses(&x, &few, at));
+    r.expect("no trees", refuses(&x, &none, at));
+    r.expect("a sample of one row", refuses(&x, &one, at));
+    r.expect("no test at a level", refuses(&x, &few, Cut::Each(0.05)));
+    r.expect("no test for all rows", refuses(&x, &few, Cut::Any(0.05)));
+    let single = table(0, 1, 2, &mut g)?;
+    r.expect("a single row", refuses(&single, &few, at));
+    let narrow = ml_matrix::zeros(5, 0)?;
+    r.expect("no columns", refuses(&narrow, &few, at));
+    ml_matrix::put(&mut x, 1, 1, NAN);
+    r.expect("a missing number", refuses(&x, &few, at));
+    let still = ml_matrix::constant(9, 2, 4.0)?;
+    let mut h = seeded(2);
+    let s = isolation(&still, &few, at, &mut h)?;
+    let halves = [0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5];
+    r.expect("all rows equal", same_floats(&s.scores, &halves));
+    // Differences that overflow.
+    let mut wild = ml_matrix::zeros(3, 1)?;
+    ml_matrix::put(&mut wild, 0, 0, 1.7e308);
+    ml_matrix::put(&mut wild, 1, 0, -1.7e308);
+    r.expect("the largest numbers", !refuses(&wild, &few, at));
+    Ok(())
+}
+
+// ---- Behaviour ----
+
+fn fill_uniform(x: &mut [f64], r: &mut Rng) {
+    for i in 0..x.len() {
+        let u = uniform(&mut r);
+        x[i] = u;
+    }
+}
+
+fn mean(xs: &[f64]) -> f64 {
+    let mut s = 0.0;
+    for i in 0..xs.len() {
+        s = s + xs[i];
+    }
+    s / (xs.len() as% f64)
+}
+
+fn largest(xs: &[f64]) -> f64 {
+    let mut m = 0.0;
+    for i in 0..xs.len() {
+        if xs[i] > m {
+            m = xs[i];
+        }
+    }
+    m
+}
+
+/// A number in thousandths.
+fn thousandths(x: f64) -> i64 {
+    ml_real::round(x * 1000.0) as% i64
+}
+
+fn say(b: &mut Buffer, name: &[u8], x: f64)
+    uses alloc
+{
+    b.text(&name);
+    b.fixed(thousandths(x), 3);
+}
+
+fn uniform_data(r: &mut Report) -> Result<(), Error>
+    uses io, alloc
+{
+    for k in 0..5usize {
+        let mut g = seeded(k as u64 +% 60);
+        let mut x = ml_matrix::zeros(2000, 3)?;
+        fill_uniform(&mut x.data, &mut g);
+        let settings = settings_default();
+        let f = isolation(&x, &settings, forest_cut_default(), &mut g)?;
+        let m = mean(&f.scores);
+        let mut b = Buffer::new();
+        b.text("2000 uniform rows of 3, set ");
+        b.uint(k as u64);
+        say(&mut b, ": mean score ", m);
+        say(&mut b, ", largest ", largest(&f.scores));
+        b.text(", flagged at 0.6: ");
+        b.uint(f.rows.len() as u64);
+        b.byte(10);
+        let text = b.finish()?;
+        print_bytes(&text);
+        r.expect("uniform data score near 0.5", m > 0.45 && m < 0.55);
+    }
+    Ok(())
+}
+
+/// The area under the ROC curve: the share of pairs of a planted and a clean row in which the
+/// planted one has the higher score. The planted rows are the first `count`.
+fn area(scores: &[f64], count: usize) -> f64 {
+    let mut good = 0.0;
+    let mut pairs = 0.0;
+    for i in 0..scores.len() {
+        if i < count {
+            for j in 0..scores.len() {
+                if j >= count {
+                    pairs = pairs + 1.0;
+                    if scores[i] > scores[j] {
+                        good = good + 1.0;
+                    }
+                    if scores[i] == scores[j] {
+                        good = good + 0.5;
+                    }
+                }
+            }
+        }
+    }
+    good / pairs
+}
+
+/// Put the first `count` rows at a distance of 4 to 6 along alternating axes.
+fn plant(x: &mut [f64], cols: usize, count: usize, r: &mut Rng) {
+    if cols == 0 {
+        return;
+    }
+    for i in 0..x.len() {
+        let row = i / cols;
+        if row < count && i % cols == row % cols {
+            let u = uniform(&mut r);
+            let far = 4.0 + 2.0 * u;
+            x[i] = if row % 2 == 0 { far } else { 0.0 - far };
+        }
+    }
+}
+
+fn contaminated(r: &mut Report) -> Result<(), Error>
+    uses io, alloc
+{
+    for k in 0..5usize {
+        let mut g = seeded(k as u64 +% 90);
+        let mut x = table(0, 1000, 4, &mut g)?;
+        plant(&mut x.data, 4, 20, &mut g);
+        let settings = settings_default();
+        let f = isolation(&x, &settings, Cut::Share(0.02), &mut g)?;
+        let a = area(&f.scores, 20);
+        let mut b = Buffer::new();
+        b.text("20 planted among 1000 normal rows of 4, set ");
+        b.uint(k as u64);
+        say(&mut b, ": area under the ROC curve ", a);
+        let mut hits: usize = 0;
+        for i in 0..f.rows.len() {
+            if f.rows[i] < 20 {
+                hits = hits +% 1;
+            }
+        }
+        b.text(", planted among the 20 highest: ");
+        b.uint(hits as u64);
+        b.byte(10);
+        let text = b.finish()?;
+        print_bytes(&text);
+        r.expect("planted rows have high scores", a > 0.97);
+    }
+    Ok(())
+}

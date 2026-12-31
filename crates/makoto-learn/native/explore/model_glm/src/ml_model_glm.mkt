@@ -1,0 +1,371 @@
+use ml_linalg::rank_tolerance;
+use ml_matrix::is_valid;
+use ml_model_basis::{Known, Place, is_based, known, place, unscaled, unscaled_factors};
+use ml_model_deviance::statistics;
+use ml_model_family::{Point, allows, deviance, point, suits, surplus, usual_link, variance};
+use ml_model_frame::{Frame, frame, is_shaped};
+use ml_model_limit::{Limit, Task, maximize};
+use ml_real::{INFINITY, NAN, is_finite};
+use ml_sum::{Pair, accumulate_product, total};
+use ml_vec::{copied, filled, push, row_fits};
+
+pub fn defaults(family: Family) -> Options {
+    Options {
+        family: family,
+        link: usual_link(family),
+        dispersion: Dispersion::Usual,
+        tolerance: 1.0e-10,
+        limit: 100,
+        dependence: None,
+    }
+}
+
+pub fn is_sized(f: &Glm) -> bool {
+    let (n, p, k) = (f.weights.len(), f.coefficients.len(), f.basis.kept.len());
+    if f.errors.len() != p || f.ratios.len() != p || !is_based(&f.basis) {
+        return false;
+    }
+    if f.basis.coefficients.len() != p || !is_shaped(&f.covariance, k, k) {
+        return false;
+    }
+    if f.linear.len() != n || f.fitted.len() != n || f.residuals.len() != n {
+        return false;
+    }
+    f.pearson.len() == n && f.deviances.len() == n && f.leverage.len() == n
+}
+
+fn all_allowed(family: Family, y: &[f64]) -> bool {
+    for i in 0..y.len() {
+        if !allows(family, y[i]) {
+            return false;
+        }
+    }
+    true
+}
+
+/// `x[at[i]]` for each `i`, or `missing` when `x` is empty.
+fn select(x: &[f64], at: &[usize], missing: f64) -> Result<Vec<f64>, Error>
+    uses alloc
+{
+    let mut out: Vec<f64> = vec_new();
+    for i in 0..at.len() {
+        push(&mut out, if at[i] < x.len() { x[at[i]] } else { missing })?;
+    }
+    Ok(out)
+}
+
+/// The place of the maximum, after a test of the arguments.
+fn located(f: &Frame, y: &[f64], weights: &[f64], offset: &[f64], options: &Options) -> Result<
+    Task,
+    Error,
+>
+    uses alloc
+{
+    if !(options.tolerance > 0.0) || !suits(options.family, options.link) {
+        return Err(Error::Domain);
+    }
+    if !all_allowed(options.family, &y) || !ml_vector::all_finite(&offset) {
+        return Err(Error::Domain);
+    }
+    let dependence = match options.dependence {
+        Some(v) => v,
+        None => rank_tolerance(f.a.rows, f.a.cols),
+    };
+    if !(dependence >= 0.0) {
+        return Err(Error::Domain);
+    }
+    Ok(
+        Task {
+            y: select(&y, &f.rows, 0.0)?,
+            weights: select(&weights, &f.rows, 1.0)?,
+            offset: select(&offset, &f.rows, 0.0)?,
+            family: options.family,
+            link: options.link,
+            dependence: dependence,
+            tolerance: options.tolerance,
+            limit: options.limit,
+        },
+    )
+}
+
+// The observations
+
+/// The point at a linear predictor, which may be infinite.
+fn reached(family: Family, link: Link, u: f64) -> Point {
+    if u == INFINITY {
+        return Point { mean: 1.0, rest: 0.0, slope: 0.0 };
+    }
+    if u == -INFINITY {
+        return Point { mean: 0.0, rest: 1.0, slope: 0.0 };
+    }
+    point(family, link, u)
+}
+
+/// The numbers of each observation.
+struct Rows {
+    linear: Vec<f64>,
+    fitted: Vec<f64>,
+    residuals: Vec<f64>,
+    pearson: Vec<f64>,
+    deviances: Vec<f64>,
+    leverage: Vec<f64>,
+}
+
+fn row_place(b: &Basis, x: &[f64], n: usize, p: usize, i: usize, w: &mut Spare) -> Place
+    requires based(b, p as int) && x.len() == n * p && i < n
+{
+    if w.picked.len() != b.kept.len() || w.spare.len() != b.kept.len() {
+        return Place { u: NAN, lever: NAN, determined: false };
+    }
+    proof {
+        row_fits(i as int, n as int, p as int);
+    }
+    place(&b, &x[i * p..i * p + p], &mut w.picked, &mut w.spare)
+}
+
+/// Working storage of a prediction.
+struct Spare {
+    picked: Vec<f64>,
+    spare: Vec<f64>,
+}
+
+fn spare_for(k: usize) -> Result<Spare, Error>
+    uses alloc
+{
+    Ok(Spare { picked: filled(k, 0.0)?, spare: filled(k, 0.0)? })
+}
+
+/// The linear predictors of all observations: those of the fit, and the prediction for an
+/// observation of weight 0.
+fn all_linear(
+    x: &Matrix,
+    f: &Frame,
+    l: &Limit,
+    b: &Basis,
+    offset: &[f64],
+    out: &mut Rows,
+) -> Result<(), Error>
+    uses alloc
+{
+    let (n, p) = (x.rows, x.cols);
+    let mut w = spare_for(b.kept.len())?;
+    if !is_valid(&x) || !is_based(&b) || b.coefficients.len() != p {
+        return Err(Error::Shape);
+    }
+    let mut at: usize = 0;
+    for i in 0..n {
+        if at < f.rows.len() && at < l.u.len() && at < l.leverage.len() && f.rows[at] == i {
+            push(&mut out.linear, l.u[at])?;
+            push(&mut out.leverage, l.leverage[at])?;
+            at = at + 1;
+        } else {
+            let v = row_place(&b, &x.data, n, p, i, &mut w);
+            let u = v.u + if i < offset.len() { offset[i] } else { 0.0 };
+            push(&mut out.linear, if v.determined { u } else { NAN })?;
+            push(&mut out.leverage, 0.0)?;
+        }
+    }
+    Ok(())
+}
+
+/// The means and the residuals from the linear predictors. Returns the Pearson statistic.
+fn all_residuals(y: &[f64], weights: &[f64], o: &Options, out: &mut Rows) -> Result<f64, Error>
+    uses alloc
+{
+    let mut s = Pair { hi: 0.0, lo: 0.0 };
+    for i in 0..y.len() {
+        let u = if i < out.linear.len() { out.linear[i] } else { NAN };
+        let w = if i < weights.len() { weights[i] } else { 1.0 };
+        let at = reached(o.family, o.link, u);
+        let e = surplus(y[i], at);
+        let v = variance(o.family, at);
+        // Where the variance is 0 the mean is a bound, and so is the response of the fit.
+        let r = if e == 0.0 { 0.0 } else { f64_sqrt(w) * e / f64_sqrt(v) };
+        let d = f64_sqrt(w * deviance(o.family, y[i], at));
+        push(&mut out.fitted, at.mean)?;
+        push(&mut out.residuals, e)?;
+        push(&mut out.pearson, r)?;
+        push(&mut out.deviances, if e < 0.0 { -d } else { d })?;
+        if w > 0.0 {
+            accumulate_product(&mut s, r, r);
+        }
+    }
+    Ok(total(s))
+}
+
+// The record
+
+fn scale_errors(k: &Known, phi: f64, errors: &mut [f64], ratios: &mut [f64]) {
+    let s = f64_sqrt(phi);
+    for j in 0..errors.len() {
+        if j < k.errors.len() && j < k.coefficients.len() && j < ratios.len() {
+            errors[j] = k.errors[j] * s;
+            ratios[j] = k.coefficients[j] / errors[j];
+        }
+    }
+}
+
+/// `phi G G^T`.
+fn covariance_of(root: &Matrix, phi: f64) -> Result<Matrix, Error>
+    uses alloc
+{
+    let mut c = ml_matrix_gram::row_gram(&root)?;
+    ml_vector::scale(phi, &mut c.data);
+    Ok(c)
+}
+
+fn assembled(x: &Matrix, y: &[f64], weights: &[f64], offset: &[f64], o: &Options) -> Result<
+    Glm,
+    Error,
+>
+    uses alloc
+{
+    let f = frame(&x, &y, &weights)?;
+    let t = located(&f, &y, &weights, &offset, &o)?;
+    let l = maximize(&f, &t)?;
+    let b = unscaled(&l, &f.exponents)?;
+    let mut r = Rows {
+        linear: vec_new(),
+        fitted: vec_new(),
+        residuals: vec_new(),
+        pearson: vec_new(),
+        deviances: vec_new(),
+        leverage: vec_new(),
+    };
+    all_linear(&x, &f, &l, &b, &offset, &mut r)?;
+    let pearson = all_residuals(&y, &weights, &o, &mut r)?;
+    let s = statistics(&f, &t, &l, o.dispersion, pearson)?;
+    record(&x, &weights, &o, &f, &l, b, &r, s)
+}
+
+fn record(
+    x: &Matrix,
+    weights: &[f64],
+    o: &Options,
+    f: &Frame,
+    l: &Limit,
+    b: Basis,
+    r: &Rows,
+    s: Statistics,
+) -> Result<Glm, Error>
+    uses alloc
+{
+    if !is_based(&b) {
+        return Err(Error::Shape);
+    }
+    let k = known(&b, &l.whole_aliased)?;
+    let mut errors = filled(x.cols, NAN)?;
+    let mut ratios = filled(x.cols, NAN)?;
+    scale_errors(&k, s.dispersion, &mut errors, &mut ratios);
+    let apart = if l.directions.rows == 0 {
+        Separation::Absent
+    } else if l.remaining == 0 {
+        Separation::Complete
+    } else {
+        Separation::Quasi
+    };
+    Ok(
+        Glm {
+            coefficients: copied(&k.coefficients)?,
+            errors: errors,
+            ratios: ratios,
+            kept: copied(&l.whole_kept)?,
+            aliased: copied(&l.whole_aliased)?,
+            aliases: unscaled_factors(
+                &l.whole_aliases,
+                &l.whole_kept,
+                &l.whole_aliased,
+                &f.exponents,
+            )?,
+            covariance: covariance_of(&b.root, s.dispersion)?,
+            basis: b,
+            linear: copied(&r.linear)?,
+            fitted: copied(&r.fitted)?,
+            residuals: copied(&r.residuals)?,
+            pearson: copied(&r.pearson)?,
+            deviances: copied(&r.deviances)?,
+            leverage: copied(&r.leverage)?,
+            weights: if weights.len() == 0 { filled(x.rows, 1.0)? } else { copied(&weights)? },
+            family: o.family,
+            link: o.link,
+            statistics: s,
+            separation: apart,
+            converged: l.converged,
+            iterations: l.iterations,
+            halvings: l.halvings,
+        },
+    )
+}
+
+pub fn fit_weighted(
+    x: &Matrix,
+    y: &[f64],
+    weights: &[f64],
+    offset: &[f64],
+    options: &Options,
+) -> Result<Glm, Error> {
+    if offset.len() != 0 && offset.len() != x.rows {
+        return Err(Error::Shape);
+    }
+    let g = assembled(&x, &y, &weights, &offset, &options)?;
+    if !is_sized(&g) || g.weights.len() != x.rows || g.coefficients.len() != x.cols {
+        return Err(Error::Shape);
+    }
+    Ok(g)
+}
+
+pub fn fit(x: &Matrix, y: &[f64], options: &Options) -> Result<Glm, Error> {
+    let none: Vec<f64> = vec_new();
+    fit_weighted(&x, &y, &none, &none, &options)
+}
+
+// Predictions
+
+fn predicted(f: &Glm, x: &Matrix, offset: &[f64]) -> Result<Prediction, Error>
+    uses alloc
+{
+    let (n, p) = (x.rows, x.cols);
+    let mut out = Prediction {
+        linear: vec_new(),
+        linear_error: vec_new(),
+        mean: vec_new(),
+        mean_error: vec_new(),
+        undetermined: 0,
+    };
+    let mut w = spare_for(f.basis.kept.len())?;
+    if !is_valid(&x) || !is_based(&f.basis) || f.basis.coefficients.len() != p {
+        return Err(Error::Shape);
+    }
+    let s = f64_sqrt(f.statistics.dispersion);
+    for i in 0..n {
+        let v = row_place(&f.basis, &x.data, n, p, i, &mut w);
+        let u = v.u + if i < offset.len() { offset[i] } else { 0.0 };
+        let at = reached(f.family, f.link, u);
+        let e = if is_finite(u) { s * v.lever } else { NAN };
+        if !v.determined && out.undetermined < usize::MAX {
+            out.undetermined = out.undetermined + 1;
+        }
+        push(&mut out.linear, if v.determined { u } else { NAN })?;
+        push(&mut out.linear_error, if v.determined { e } else { NAN })?;
+        push(&mut out.mean, if v.determined { at.mean } else { NAN })?;
+        push(&mut out.mean_error, if v.determined { e * f64_abs(at.slope) } else { NAN })?;
+    }
+    Ok(out)
+}
+
+pub fn predict(f: &Glm, x: &Matrix, offset: &[f64]) -> Result<Prediction, Error> {
+    if offset.len() != 0 && offset.len() != x.rows {
+        return Err(Error::Shape);
+    }
+    if !ml_vector::all_finite(&x.data) || !ml_vector::all_finite(&offset) {
+        return Err(Error::Domain);
+    }
+    let out = predicted(&f, &x, &offset)?;
+    if out.linear.len() != x.rows || out.linear_error.len() != x.rows {
+        return Err(Error::Shape);
+    }
+    if out.mean.len() != x.rows || out.mean_error.len() != x.rows {
+        return Err(Error::Shape);
+    }
+    Ok(out)
+}

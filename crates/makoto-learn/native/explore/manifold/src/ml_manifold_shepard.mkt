@@ -1,0 +1,375 @@
+use ml_neighbors::distance;
+use ml_neighbors_pairs::{MOST, RowPair, pair_at, pair_count, pairwise};
+use ml_random::below;
+use ml_real::{INFINITY, NAN, order_key};
+use ml_sort::argsort;
+use ml_stats_rank::{Ties, ranks};
+use ml_sum::{Pair, accumulate, dot, pair_add, sum_squares, total};
+use ml_vec::{filled, push};
+
+/// The pairs that were chosen, with their distances.
+struct Chosen {
+    first: Vec<usize>,
+    second: Vec<usize>,
+    d: Vec<f64>,
+    e: Vec<f64>,
+}
+
+fn write_pairs(n: usize, first: &mut [usize], second: &mut [usize])
+    ensures first.len() == old(first).len()
+    ensures second.len() == old(second).len()
+{
+    let mut t: usize = 0;
+    for i in 0..n
+        invariant first.len() == old(first).len()
+        invariant second.len() == old(second).len()
+    {
+        for j in 0..n
+            invariant first.len() == old(first).len()
+            invariant second.len() == old(second).len()
+        {
+            if j > i && t < first.len() && t < second.len() {
+                first[t] = i;
+                second[t] = j;
+                t = t + 1;
+            }
+        }
+    }
+}
+
+fn all_pairs(x: &Matrix, metric: &Metric, y: &Matrix, count: usize) -> Result<Chosen, Error>
+    uses alloc
+{
+    let d = pairwise(&x, &metric)?;
+    let plain = Metric::Euclidean;
+    let e = pairwise(&y, &plain)?;
+    let mut first = filled(count, 0usize)?;
+    let mut second = filled(count, 0usize)?;
+    write_pairs(x.rows, &mut first, &mut second);
+    Ok(Chosen { first: first, second: second, d: d, e: e })
+}
+
+/// The distance between two rows of a table of `cols` columns.
+fn between(data: &[f64], cols: usize, i: usize, j: usize, metric: &Metric) -> Result<f64, Error>
+    uses alloc
+{
+    let a = i *% cols;
+    let b = j *% cols;
+    if a > data.len() || data.len() - a < cols || b > data.len() || data.len() - b < cols {
+        return Err(Error::Shape);
+    }
+    distance(&data[a..a + cols], &data[b..b + cols], &metric)
+}
+
+/// `floor(t n / parts)`.
+fn cut(t: usize, n: usize, parts: usize) -> usize
+    requires parts > 0
+{
+    ((t as u128) * (n as u128) / (parts as u128)) as% usize
+}
+
+/// Append the pair with number `at`.
+fn pair_of(n: usize, at: usize) -> Result<RowPair, Error> {
+    match pair_count(n) {
+        Some(count) => {
+            if n > MOST || at >= count {
+                return Err(Error::Limit);
+            }
+            assert 2 * at + 2 <= 2 * count;
+            assert 2 * count == n * (n - 1);
+            Ok(pair_at(n, at))
+        }
+        None => Err(Error::Limit),
+    }
+}
+
+fn take(c: &mut Chosen, x: &Matrix, metric: &Metric, y: &Matrix, at: usize) -> Result<(), Error>
+    uses alloc
+{
+    let n = x.rows;
+    let p = pair_of(n, at)?;
+    let plain = Metric::Euclidean;
+    let d = between(&x.data, x.cols, p.first, p.second, &metric)?;
+    let e = between(&y.data, y.cols, p.first, p.second, &plain)?;
+    push(&mut c.first, p.first)?;
+    push(&mut c.second, p.second)?;
+    push(&mut c.d, d)?;
+    push(&mut c.e, e)
+}
+
+fn some_pairs(
+    x: &Matrix,
+    metric: &Metric,
+    y: &Matrix,
+    count: usize,
+    most: usize,
+    r: &mut Rng,
+) -> Result<Chosen, Error>
+    uses alloc
+{
+    let mut c = Chosen { first: vec_new(), second: vec_new(), d: vec_new(), e: vec_new() };
+    if most == 0 {
+        return Ok(c);
+    }
+    for t in 0..most {
+        let from = cut(t, count, most);
+        let end = cut(t + 1, count, most);
+        if from < end {
+            let pick = below(&mut r, (end - from) as u64);
+            take(&mut c, &x, &metric, &y, from +% (pick as usize))?;
+        }
+    }
+    Ok(c)
+}
+
+fn keys_of(xs: &[f64], order: &[usize]) -> Result<Vec<i64>, Error>
+    uses alloc
+{
+    let mut keys = filled(order.len(), 0i64)?;
+    write_keys(&xs, &order, &mut keys);
+    Ok(keys)
+}
+
+fn write_keys(xs: &[f64], order: &[usize], keys: &mut [i64])
+    ensures keys.len() == old(keys).len()
+{
+    for t in 0..order.len()
+        invariant keys.len() == old(keys).len()
+    {
+        if t < keys.len() && order[t] < xs.len() {
+            keys[t] = order_key(xs[order[t]]);
+        }
+    }
+}
+
+/// The order by `d`, then by `e`, then by position.
+fn sorted(d: &[f64], e: &[f64]) -> Result<Vec<usize>, Error>
+    uses alloc
+{
+    let given = ml_vec::identity(d.len())?;
+    let second = keys_of(&e, &given)?;
+    let by_e = argsort(&second)?;
+    let first = keys_of(&d, &by_e)?;
+    let by_d = argsort(&first)?;
+    pick(&by_e, &by_d)
+}
+
+/// `from[order[t]]` for each `t`.
+fn pick(from: &[usize], order: &[usize]) -> Result<Vec<usize>, Error>
+    uses alloc
+{
+    let mut out = filled(order.len(), 0usize)?;
+    pick_into(&from, &order, &mut out);
+    Ok(out)
+}
+
+fn pick_into(from: &[usize], order: &[usize], out: &mut [usize])
+    ensures out.len() == old(out).len()
+{
+    for t in 0..order.len()
+        invariant out.len() == old(out).len()
+    {
+        if t < out.len() && order[t] < from.len() {
+            out[t] = from[order[t]];
+        }
+    }
+}
+
+fn pick_reals(from: &[f64], order: &[usize]) -> Result<Vec<f64>, Error>
+    uses alloc
+{
+    let mut out = filled(order.len(), 0.0)?;
+    pick_reals_into(&from, &order, &mut out);
+    Ok(out)
+}
+
+fn pick_reals_into(from: &[f64], order: &[usize], out: &mut [f64])
+    ensures out.len() == old(out).len()
+{
+    for t in 0..order.len()
+        invariant out.len() == old(out).len()
+    {
+        if t < out.len() && order[t] < from.len() {
+            out[t] = from[order[t]];
+        }
+    }
+}
+
+/// A run of values that share one fitted number, their mean.
+#[derive(Copy)]
+struct Run {
+    sum: Pair,
+    count: usize,
+}
+
+fn mean(r: Run) -> f64 {
+    total(r.sum) / (r.count as% f64)
+}
+
+/// Pool neighbours that go down until none does. `runs` is a stack of `top` runs.
+fn pool(e: &[f64], runs: &mut [Run]) -> usize
+    requires runs.len() == e.len()
+    ensures runs.len() == old(runs).len()
+    ensures result <= runs.len()
+{
+    let mut top: usize = 0;
+    for t in 0..e.len()
+        invariant top <= t && runs.len() == e.len() && runs.len() == old(runs).len()
+    {
+        let mut now = Run { sum: Pair { hi: e[t], lo: 0.0 }, count: 1 };
+        while top > 0 && mean(runs[top - 1]) >= mean(now)
+            invariant top <= t && t < runs.len()
+            decreases top
+        {
+            let before = runs[top - 1];
+            now = Run { sum: pair_add(before.sum, now.sum), count: before.count +% now.count };
+            top = top - 1;
+        }
+        runs[top] = now;
+        top = top + 1;
+    }
+    top
+}
+
+fn spread_runs(runs: &[Run], top: usize, out: &mut [f64])
+    requires top <= runs.len()
+    ensures out.len() == old(out).len()
+{
+    let mut at: usize = 0;
+    for b in 0..top
+        invariant out.len() == old(out).len()
+    {
+        let m = mean(runs[b]);
+        for _t in 0..runs[b].count
+            invariant out.len() == old(out).len()
+        {
+            if at < out.len() {
+                out[at] = m;
+                at = at + 1;
+            }
+        }
+    }
+}
+
+/// The numbers that never go down closest to `e`.
+fn rising(e: &[f64]) -> Result<Vec<f64>, Error>
+    uses alloc
+{
+    let mut runs = filled(e.len(), Run { sum: Pair { hi: 0.0, lo: 0.0 }, count: 0 })?;
+    let mut out = filled(e.len(), 0.0)?;
+    fit_runs(&e, &mut runs, &mut out);
+    Ok(out)
+}
+
+fn fit_runs(e: &[f64], runs: &mut [Run], out: &mut [f64])
+    ensures out.len() == old(out).len()
+{
+    if runs.len() == e.len() {
+        let top = pool(&e, &mut runs);
+        spread_runs(&runs, top, &mut out);
+    }
+}
+
+fn quotient(a: f64, b: f64) -> f64 {
+    if a == 0.0 { 0.0 } else { a / b }
+}
+
+/// `sum (c e - d)^2`.
+fn misfit(d: &[f64], e: &[f64], c: f64) -> f64 {
+    let mut s = Pair { hi: 0.0, lo: 0.0 };
+    if d.len() != e.len() {
+        return INFINITY;
+    }
+    for t in 0..d.len() {
+        let v = c * e[t] - d[t];
+        accumulate(&mut s, v * v);
+    }
+    total(s)
+}
+
+/// Pearson's correlation of ranks from 1 to `m`, whose mean is `(m + 1) / 2`.
+fn correlation(a: &[f64], b: &[f64]) -> f64 {
+    let m = a.len();
+    if b.len() != m {
+        return NAN;
+    }
+    let middle = ((m as% f64) + 1.0) / 2.0;
+    let mut ab = 0.0;
+    let mut aa = 0.0;
+    let mut bb = 0.0;
+    // The terms are multiples of 1/4, so the sums are exact up to about 10^5 pairs.
+    for t in 0..m {
+        let u = a[t] - middle;
+        let v = b[t] - middle;
+        ab = ab + u * v;
+        aa = aa + u * u;
+        bb = bb + v * v;
+    }
+    // The root of a rounded square is the number itself, so equal ranks give exactly 1.
+    ab / f64_sqrt(aa * bb)
+}
+
+fn finished(c: &Chosen, pairs: usize) -> Result<Shepard, Error>
+    uses alloc
+{
+    if c.d.len() != c.e.len() {
+        return Err(Error::Shape);
+    }
+    let order = sorted(&c.d, &c.e)?;
+    let d = pick_reals(&c.d, &order)?;
+    let e = pick_reals(&c.e, &order)?;
+    let f = rising(&e)?;
+    if e.len() != d.len() || f.len() != d.len() {
+        return Err(Error::Shape);
+    }
+    let dd = sum_squares(&d);
+    let ee = sum_squares(&e);
+    let scale = quotient(dot(&d, &e), ee);
+    let rd = ranks(&d, Ties::Average)?;
+    let re = ranks(&e, Ties::Average)?;
+    let first = pick(&c.first, &order)?;
+    let second = pick(&c.second, &order)?;
+    Ok(
+        Shepard {
+            first: first,
+            second: second,
+            pairs: pairs,
+            stress: f64_sqrt(quotient(misfit(&d, &e, 1.0), dd)),
+            scale: scale,
+            scaled_stress: f64_sqrt(quotient(misfit(&d, &e, scale), dd)),
+            order_stress: f64_sqrt(quotient(misfit(&f, &e, 1.0), ee)),
+            rank_correlation: correlation(&rd, &re),
+            original: d,
+            embedded: e,
+            fitted: f,
+        },
+    )
+}
+
+pub fn shepard(x: &Matrix, metric: &Metric, y: &Matrix, most: usize, r: &mut Rng) -> Result<
+    Shepard,
+    Error,
+> {
+    if x.rows != y.rows {
+        return Err(Error::Shape);
+    }
+    if x.rows > MOST {
+        return Err(Error::Limit);
+    }
+    if most == 0 {
+        return Err(Error::Domain);
+    }
+    let Some(count) = pair_count(x.rows) else {
+        return Err(Error::Limit);
+    };
+    if count <= most {
+        let c = all_pairs(&x, &metric, &y, count)?;
+        finished(&c, count)
+    } else {
+        // The rows of the sample are tested one by one. Refuse the others too.
+        ml_manifold::check(&x)?;
+        ml_manifold::check(&y)?;
+        let c = some_pairs(&x, &metric, &y, count, most, &mut r)?;
+        finished(&c, count)
+    }
+}

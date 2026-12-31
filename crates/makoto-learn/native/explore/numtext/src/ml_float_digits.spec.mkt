@@ -1,0 +1,145 @@
+use ml_error::Error;
+use ml_float_powers::{Power, floor_log2, power};
+
+/// The value `digits × 10^exponent`.
+#[derive(Copy)]
+pub struct Decimal {
+    pub digits: u64,
+    pub exponent: i32,
+}
+
+/// The integer nearest to `significand × 2^exponent × 10^places`, ties to even, from
+/// arithmetic on 128 bits. The arguments are those of a finite `ml_float_bits::split`. `None`
+/// means that the result needs more than 127 bits or that the approximation is too close to
+/// a tie, and `scaled_exactly` then has the answer. There is always a result for a negative
+/// `exponent` with `places` from 0 to 19, so for every number with a fraction there.
+pub fn scaled(significand: u64, exponent: i32, places: i32) -> Option<u128>
+    requires significand < 0x20000000000000
+    requires -1074 <= exponent && exponent <= 972
+    ensures significand == 0 ==> result == Some(0);
+
+example scaled(5, -1, 0) == Some(2);
+example scaled(0, -1, 0) != Some(1);
+
+/// The same integer without a limit on its size.
+pub fn scaled_exactly(significand: u64, exponent: i32, places: i32) -> BigUint
+    requires -1074 <= exponent && exponent <= 972
+    requires -1200 <= places && places <= 1200
+    ensures significand == 0 ==> result == 0;
+
+example scaled_exactly(5, 1, 2) == 1000;
+example scaled_exactly(0, 1, 2) != 1;
+
+/// `10^n`.
+pub fn ten(n: u32) -> BigUint
+    ensures result >= 1;
+
+example ten(2) == 100;
+example ten(2) != 0;
+
+/// The `count` leading digits of `significand × 2^exponent` as an integer, rounded to
+/// nearest with ties to even, and the power of ten that scales it back. The digits are from
+/// `10^(count - 1)` to `10^count - 1`, except that a zero significand gives zero.
+pub fn leading(significand: u64, exponent: i32, count: usize) -> Decimal
+    requires significand < 0x20000000000000
+    requires -1074 <= exponent && exponent <= 972
+    requires 1 <= count && count <= 19
+    ensures significand == 0 ==> result.digits == 0;
+
+example leading(1, -1, 3) == Decimal { digits: 500, exponent: -3 };
+example leading(0, -1, 3) != Decimal { digits: 500, exponent: -3 };
+
+/// Digits as text, and the power of ten that scales the last one.
+pub struct Long {
+    pub digits: Vec<u8>,
+    pub exponent: i32,
+}
+
+/// `leading` for up to 800 digits. No binary64 number has more than 767 that are not
+/// trailing zeros.
+pub fn long_leading(significand: u64, exponent: i32, count: usize) -> Result<Long, Error>
+    uses alloc
+    requires -1074 <= exponent && exponent <= 972
+    requires 1 <= count && count <= 800
+    ensures match result {
+        Ok(d) => d.digits.len() >= 1,
+        Err(_) => true,
+    };
+
+example long_leading(1, -1, 3) == Ok(Long { digits: [53, 48, 48], exponent: -3 });
+example long_leading(1, -1, 3) != Ok(Long { digits: [], exponent: -3 });
+
+/// Write the decimal digits of `n` at the end of `out` and return the index of the first.
+/// Zero has one digit. The cells before it keep their contents.
+pub fn write_digits(n: u128, out: &mut [u8; 40]) -> usize
+    ensures result <= 39;
+
+example write_digits(
+    7,
+    [48; 40] => [
+        48,
+        48,
+        48,
+        48,
+        48,
+        48,
+        48,
+        48,
+        48,
+        48,
+        48,
+        48,
+        48,
+        48,
+        48,
+        48,
+        48,
+        48,
+        48,
+        48,
+        48,
+        48,
+        48,
+        48,
+        48,
+        48,
+        48,
+        48,
+        48,
+        48,
+        48,
+        48,
+        48,
+        48,
+        48,
+        48,
+        48,
+        48,
+        48,
+        55,
+    ],
+) == 39;
+example write_digits(7, [48; 40] => [48; 40]) != 40;
+
+/// The decimal digits of `n`, with leading zeros up to `least` of them.
+pub fn long_digits(n: BigUint, least: usize) -> Result<Vec<u8>, Error>
+    uses alloc
+    ensures match result {
+        Ok(v) => v.len() >= least && v.len() >= 1,
+        Err(_) => true,
+    };
+
+example long_digits(7, 3) == Ok([48, 48, 55]);
+example long_digits(7, 3) != Ok([55]);
+
+/// The shortest decimal that reads back as `significand × 2^exponent`, and among those the
+/// one closest to it. `irregular` tells that the number below is only half as far away as the
+/// one above, which holds for the powers of two among the normal numbers. The digits have no
+/// trailing zero, and there are at most 17.
+pub fn shortest_digits(significand: u64, exponent: i32, irregular: bool) -> Decimal
+    requires significand < 0x20000000000000
+    requires -1074 <= exponent && exponent <= 972
+    ensures significand == 0 ==> result.digits == 0;
+
+example shortest_digits(0x1999999999999a, -56, false) == Decimal { digits: 1, exponent: -1 };
+example shortest_digits(0, -1074, false) != Decimal { digits: 5, exponent: -324 };

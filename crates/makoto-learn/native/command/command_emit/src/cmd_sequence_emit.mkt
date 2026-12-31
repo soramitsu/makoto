@@ -1,0 +1,801 @@
+use cmd_clip::{add, add_all, clip, nearest, terms};
+use cmd_form::{copied, fill, item, joined, made, name, number, set, twin};
+use cmd_rows_emit::row;
+use learn_failure::{closed, plain, put};
+
+pub fn translation(h: &Head, slot: usize) -> bool {
+    for i in 0..h.weights.len() {
+        let wanted: i32 = if i == slot { 1 } else { 0 };
+        if h.weights[i] != wanted {
+            return false;
+        }
+    }
+    true
+}
+
+/// The coefficient for the position, which is the last one.
+fn positional(h: &Head) -> i32 {
+    let n = h.weights.len();
+    if n > 0 { h.weights[n - 1] } else { 0 }
+}
+
+pub fn position_only(d: &Decoder) -> bool {
+    for c in 0..d.initial.len() {
+        if c < d.transition.len() {
+            for i in 0..d.initial[c].weights.len()
+                invariant c < d.initial.len()
+            {
+                if d.initial[c].weights[i] != 0 {
+                    return false;
+                }
+            }
+            for i in 0..d.transition[c].weights.len()
+                invariant c < d.transition.len()
+            {
+                if i +% 1 < d.transition[c].weights.len() && d.transition[c].weights[i] != 0 {
+                    return false;
+                }
+            }
+            if nearest(d.initial[c].bias) != nearest(d.transition[c].bias) {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+/// The value of one head. New names begin with `name`.
+fn value(code: &mut Buffer, name: &[u8], h: &Head, inputs: &[Vec<u8>]) -> Result<Vec<u8>, Failure>
+    uses alloc
+{
+    let mut t = terms();
+    add_all(&mut t, &h.weights, &inputs);
+    clip(&mut code, &t, &name, h.bias, true)
+}
+
+/// `name` with the number `i` behind it.
+fn numbered(name: &[u8], i: usize) -> Result<Vec<u8>, Failure>
+    uses alloc
+{
+    let mut b = Buffer::new();
+    b.text(&name);
+    b.uint(i as u64);
+    closed(b)
+}
+
+pub fn values(code: &mut Buffer, name: &[u8], heads: &[Head], context: &[Vec<u8>]) -> Result<
+    Vec<Vec<u8>>,
+    Failure,
+> {
+    let mut out: Vec<Vec<u8>> = vec_new();
+    if heads.len() == 0 {
+        return Ok(out);
+    }
+    for c in 0..heads.len() {
+        let own = numbered(&name, c)?;
+        let x = value(&mut code, &own, &heads[c], &context)?;
+        put(&mut out, x)?;
+    }
+    Ok(out)
+}
+
+/// Whether no value of the head needs clipping.
+fn in_range(h: &Head) -> bool {
+    let mut lo: i32 = h.bias;
+    let mut hi: i32 = h.bias;
+    for i in 0..h.weights.len() {
+        let w = h.weights[i];
+        if w < 0 {
+            lo = lo +% 255 *% w;
+        } else {
+            hi = hi +% 255 *% w;
+        }
+    }
+    lo >= 0 && hi <= 255
+}
+
+fn all_in_range(heads: &[Head]) -> bool {
+    for i in 0..heads.len() {
+        if !in_range(&heads[i]) {
+            return false;
+        }
+    }
+    true
+}
+
+/// The next row as heads over `n` bytes of the context, for a row of such heads.
+fn substituted(d: &Decoder, row: &[Head], n: usize) -> Result<Option<Vec<Head>>, Failure>
+    uses alloc
+{
+    let mut out: Vec<Head> = vec_new();
+    for c in 0..d.transition.len() {
+        if positional(&d.transition[c]) != 0 {
+            return Ok(None);
+        }
+        let mut weights: Vec<i32> = vec_new();
+        let mut bias: i32 = d.transition[c].bias;
+        for j in 0..n
+            invariant c < d.transition.len()
+        {
+            let mut x: i32 = 0;
+            if j < d.transition[c].weights.len() {
+                x = d.transition[c].weights[j];
+            }
+            for k in 0..row.len()
+                invariant c < d.transition.len()
+            {
+                let at = n +% k;
+                if at < d.transition[c].weights.len() && j < row[k].weights.len() {
+                    x = x +% d.transition[c].weights[at] *% row[k].weights[j];
+                }
+            }
+            put(&mut weights, x)?;
+        }
+        for k in 0..row.len()
+            invariant c < d.transition.len()
+        {
+            let at = n +% k;
+            if at < d.transition[c].weights.len() {
+                bias = bias +% d.transition[c].weights[at] *% row[k].bias;
+            }
+        }
+        let next = Head { weights: weights, bias: bias };
+        if !in_range(&next) {
+            return Ok(None);
+        }
+        put(&mut out, next)?;
+    }
+    Ok(Some(out))
+}
+
+pub fn period_two(d: &Decoder) -> Result<Option<Vec<Head>>, Failure> {
+    if d.initial.len() == 0 {
+        return Ok(None);
+    }
+    let n = d.initial[0].weights.len();
+    if !d.valid(n) || !all_in_range(&d.initial) {
+        return Ok(None);
+    }
+    let found = substituted(&d, &d.initial, n)?;
+    let second = match found {
+        Some(x) => x,
+        None => {
+            return Ok(None);
+        }
+    };
+    let found = substituted(&d, &second, n)?;
+    match found {
+        Some(x) => {
+            if !learn_sequence_decoder::same(&x, &d.initial) {
+                return Ok(None);
+            }
+        }
+        None => {
+            return Ok(None);
+        }
+    }
+    Ok(Some(second))
+}
+
+/// Which byte of the first row stands in each channel at even and at odd positions. The position is
+/// added to the channel `stamp`.
+struct Plan {
+    even: Vec<usize>,
+    odd: Vec<usize>,
+    stamp: usize,
+}
+
+/// The only channel that the head copies, for a head without anything else.
+fn origin(h: &Head, width: usize, channels: usize) -> Option<usize> {
+    if h.bias != 0 {
+        return None;
+    }
+    let mut found: Option<usize> = None;
+    for i in 0..h.weights.len() {
+        let w = h.weights[i];
+        if w != 0 && i < width {
+            return None;
+        }
+        if w != 0 && i -% width < channels {
+            if w != 1 || found != None {
+                return None;
+            }
+            found = Some(i -% width);
+        }
+    }
+    found
+}
+
+fn plan(d: &Decoder) -> Result<Option<Plan>, Failure>
+    uses alloc
+    ensures d.initial.len() == 0 ==> is_ok(result)
+{
+    if d.initial.len() == 0 {
+        return Ok(None);
+    }
+    let width = d.length.weights.len();
+    if !d.valid(width) {
+        return Ok(None);
+    }
+    let channels = d.initial.len();
+    let mut stamp: Option<usize> = None;
+    let mut odd: Vec<usize> = vec_new();
+    for c in 0..d.transition.len() {
+        let from = origin(&d.transition[c], width, channels);
+        match from {
+            Some(i) => {
+                put(&mut odd, i)?;
+            }
+            None => {
+                return Ok(None);
+            }
+        }
+        let w = positional(&d.transition[c]);
+        if w == 1 && stamp == None {
+            stamp = Some(c);
+        } else if w != 0 {
+            return Ok(None);
+        }
+    }
+    let own = match stamp {
+        Some(c) => c,
+        None => {
+            return Ok(None);
+        }
+    };
+    paired(&d, odd, own)
+}
+
+/// The plan for these sources at odd positions, if the step after them gives the first row again.
+fn paired(d: &Decoder, odd: Vec<usize>, stamp: usize) -> Result<Option<Plan>, Failure>
+    uses alloc
+{
+    let mut even: Vec<usize> = vec_new();
+    for c in 0..odd.len() {
+        let i = if c < odd.len() { odd[c] } else { stamp };
+        if i == stamp || i >= odd.len() {
+            return Ok(None);
+        }
+        let from = odd[i];
+        if c == stamp {
+            // The first row comes before the first step. Its stamped value has to be the base of all
+            // later even rows.
+            if c >= d.initial.len()
+                || from >= d.initial.len()
+                || !d.initial[c].same(&d.initial[from]) {
+                return Ok(None);
+            }
+        } else if from != c {
+            return Ok(None);
+        }
+        put(&mut even, from)?;
+    }
+    Ok(Some(Plan { even: even, odd: odd, stamp: stamp }))
+}
+
+pub fn exchanges(d: &Decoder) -> Result<bool, Failure> {
+    if d.initial.len() == 0 {
+        return Ok(false);
+    }
+    let found = plan(&d)?;
+    Ok(
+        match found {
+            Some(_) => true,
+            None => false,
+        },
+    )
+}
+
+fn is_zero(h: &Head) -> bool {
+    for i in 0..h.weights.len() {
+        if h.weights[i] != 0 {
+            return false;
+        }
+    }
+    h.bias == 0
+}
+
+/// Append one row in this order of the first one, at a position `offset` after the index.
+fn put_exchanged(
+    code: &mut Buffer,
+    w: &Words,
+    rows: Rows,
+    d: &Decoder,
+    initial: &[Vec<u8>],
+    order: &[usize],
+    stamp: usize,
+    offset: i64,
+) -> Result<(), Failure>
+    uses alloc
+{
+    let mut w = twin(&w);
+    number(&mut w, "offset", offset);
+    fill(&mut code, "if {out}.len()>={count} {{return {fail};}}\n", &w);
+    let mut items: Vec<Vec<u8>> = vec_new();
+    for c in 0..order.len() {
+        let from = order[c];
+        if from >= d.initial.len() {
+            return Err(plain(Error::Shape));
+        }
+        let own = item(&initial, from)?;
+        if c != stamp {
+            put(&mut items, own)?;
+        } else if is_zero(&d.initial[from]) {
+            let own = if offset == 0 { made("{k} as u8", &w)? } else { made("({k}+1) as u8", &w)? };
+            put(&mut items, own)?;
+        } else {
+            // The position is at most 254, so its sum with a byte fits in a `u16`.
+            name(&mut w, "base", &own);
+            set(&mut w, "value", "{p}sum{offset}");
+            set(&mut w, "stamp", "{p}stamp{offset}");
+            fill(
+                &mut code,
+                "let {value}=({base} as u16)+({k} as u16)+{offset}u16;
+                 let {stamp}=if {value}>255 {{255u8}} else {{{value} as u8}};
+",
+                &w,
+            );
+            let own = made("{stamp}", &w)?;
+            put(&mut items, own)?;
+        }
+    }
+    let own = row(rows, &items)?;
+    name(&mut w, "row", &own);
+    fill(&mut code, "vec_push(&mut {out},{row});\n", &w);
+    Ok(())
+}
+
+/// Append the loop for a decoder that exchanges channels, and return whether it is one.
+fn put_exchanges(
+    code: &mut Buffer,
+    w: &Words,
+    rows: Rows,
+    context: &[Vec<u8>],
+    d: &Decoder,
+    initial: &[Vec<u8>],
+) -> Result<bool, Failure>
+    uses alloc
+{
+    let found = plan(&d)?;
+    let p = match found {
+        Some(x) => x,
+        None => {
+            return Ok(false);
+        }
+    };
+    if context.len() != d.length.weights.len() || !rows.array {
+        return Ok(false);
+    }
+    fill(
+        &mut code,
+        "let mut {k}:usize=0;
+        while {k}+1<{count}
+        invariant {k}<={count}
+        invariant {count}<=capacity({out})
+        invariant {count}<=255
+        decreases {count}-{k} {{
+",
+        &w,
+    );
+    put_exchanged(&mut code, &w, rows, &d, &initial, &p.even, p.stamp, 0)?;
+    put_exchanged(&mut code, &w, rows, &d, &initial, &p.odd, p.stamp, 1)?;
+    fill(&mut code, "{k}={k}+2; }} if {k}<{count} {{\n", &w);
+    put_exchanged(&mut code, &w, rows, &d, &initial, &p.even, p.stamp, 0)?;
+    fill(&mut code, "}} if {out}.len()>255 {{return {fail};}} {success}\n", &w);
+    Ok(true)
+}
+
+/// Append the rest of the rows from the block `{p}block` of so many rows. The rows up to the index
+/// are there, and all rows have room.
+fn put_blocks(code: &mut Buffer, w: &Words, size: i64)
+    uses alloc
+{
+    let mut w = twin(&w);
+    number(&mut w, "size", size);
+    set(&mut w, "take", "{p}take");
+    fill(
+        &mut code,
+        "        while {count}-{k} >= {size}
+        invariant {k}<={count}
+        invariant {count}<=capacity({out})
+        decreases {count}-{k} {{
+            if {out}.len()>{count} || {size}>{count}-{out}.len() {{return {fail};}}
+            vec_extend_from_slice(&mut {out},&{p}block[0..{size}]);
+            {k}={k}+{size};
+        }}
+        let {take}={count}-{k};
+        if {take}>0 {{
+            if {take}>{size} || {out}.len()>{count} || {take}>{count}-{out}.len() {{return {fail};}}
+            vec_extend_from_slice(&mut {out},&{p}block[0..{take}]);
+        }}
+        if {out}.len()!={count} {{return {fail};}}
+        {success}
+",
+        &w,
+    );
+}
+
+/// Append the copies of two rows that take turns.
+fn put_pairs(
+    code: &mut Buffer,
+    w: &Words,
+    rows: Rows,
+    first: &[Vec<u8>],
+    second: &[Vec<u8>],
+) -> Result<(), Failure>
+    uses alloc
+{
+    let mut w = twin(&w);
+    let a = row(rows, &first)?;
+    let b = row(rows, &second)?;
+    name(&mut w, "first", &a);
+    let mut pair: Vec<Vec<u8>> = vec_new();
+    put(&mut pair, a)?;
+    put(&mut pair, b)?;
+    let one = joined(&pair)?;
+    let mut all: Vec<Vec<u8>> = vec_new();
+    for i in 0..8usize {
+        let own = learn_failure::cloned::<u8>(&one)?;
+        put(&mut all, own)?;
+    }
+    let block = joined(&all)?;
+    name(&mut w, "block", &block);
+    fill(
+        &mut code,
+        "if {count} == 1 {{
+            if {out}.len()>={count} {{return {fail};}}
+            vec_push(&mut {out},{first});
+            if {out}.len()!={count} {{return {fail};}}
+            return {success};
+        }}
+        let {p}block=[{block}];
+        let mut {k}:usize=0;
+
+",
+        &w,
+    );
+    put_blocks(&mut code, &w, 16);
+    Ok(())
+}
+
+pub fn emit(
+    code: &mut Buffer,
+    w: &Words,
+    rows: Rows,
+    context: &[Vec<u8>],
+    decoder: &Decoder,
+    count: &[u8],
+    optimize: bool,
+) -> Result<(), Failure> {
+    if decoder.initial.len() == 0 {
+        return Err(plain(Error::Shape));
+    }
+    let mut w = twin(&w);
+    set(&mut w, "count", "{p}count");
+    set(&mut w, "k", "{p}index");
+    let stream = count.len() > 0;
+    if stream {
+        name(&mut w, "length", &count);
+    } else {
+        let local = made("{p}length", &w)?;
+        let v = value(&mut code, &local, &decoder.length, &context)?;
+        name(&mut w, "v", &v);
+        set(&mut w, "length", "{v} as usize");
+    }
+    fill(&mut code, "let {count} = {length};\n", &w);
+    if optimize {
+        // An empty sequence needs neither the reservation nor the first row.
+        fill(&mut code, "if {count} == 0 {{return {empty};}}\n", &w);
+    }
+    fill(
+        &mut code,
+        "let mut {out}: {ty} = vec_new();
+        let {p}ready = vec_try_reserve(&mut {out}, {count});
+        if !{p}ready {{ return {failure}; }}
+",
+        &w,
+    );
+    let local = made("{p}first", &w)?;
+    let initial = values(&mut code, &local, &decoder.initial, &context)?;
+    if optimize {
+        let done = put_special(&mut code, &w, rows, &context, &decoder, &initial, stream)?;
+        if done {
+            return Ok(());
+        }
+    }
+    let all = stream && optimize && position_only(&decoder);
+    let indexed = optimize && decoder.indexable();
+    let mut current: Vec<Vec<u8>> = vec_new();
+    let local = made("{p}current", &w)?;
+    for c in 0..initial.len() {
+        let own = numbered(&local, c)?;
+        if !indexed && !all {
+            name(&mut w, "name", &own);
+            if c < initial.len() {
+                name(&mut w, "value", &initial[c]);
+            }
+            fill(&mut code, "let mut {name} = {value};\n", &w);
+        }
+        put(&mut current, own)?;
+    }
+    fill(
+        &mut code,
+        "let mut {k}: usize = 0;
+        while {k} < {count}
+        invariant {k} <= {count}
+        invariant {count} <= capacity({out})
+        decreases {count} - {k} {{
+        if {out}.len() >= {count} {{return {failure};}}
+",
+        &w,
+    );
+    if all {
+        put_position(&mut code, &w, rows, &decoder)?;
+    } else if indexed {
+        put_indexed(&mut code, &w, rows, &decoder, &initial, stream)?;
+    } else {
+        let own = row(rows, &current)?;
+        name(&mut w, "row", &own);
+        fill(&mut code, "vec_push(&mut {out}, {row});\n", &w);
+        advance(&mut code, &w, &context, &decoder, &current, stream)?;
+    }
+    if stream {
+        set(&mut w, "bad_length", "!= {count}");
+    } else {
+        name(&mut w, "bad_length", "> 255");
+    }
+    fill(
+        &mut code,
+        "{k} = {k} + 1; }}
+        if {out}.len() {bad_length} {{return {failure};}}
+",
+        &w,
+    );
+    fill(&mut code, "{success}", &w);
+    Ok(())
+}
+
+/// Append the code for the decoders that do not need a push for each row, and return whether this
+/// is one.
+fn put_special(
+    code: &mut Buffer,
+    w: &Words,
+    rows: Rows,
+    context: &[Vec<u8>],
+    decoder: &Decoder,
+    initial: &[Vec<u8>],
+    stream: bool,
+) -> Result<bool, Failure>
+    uses alloc
+{
+    let mut w = twin(&w);
+    if !stream {
+        return put_exchanges(&mut code, &w, rows, &context, &decoder, &initial);
+    }
+    let other = period_two(&decoder)?;
+    match other {
+        Some(heads) => {
+            let local = made("{p}other", &w)?;
+            let second = values(&mut code, &local, &heads, &context)?;
+            put_pairs(&mut code, &w, rows, &initial, &second)?;
+            return Ok(true);
+        }
+        None => {}
+    }
+    // A countdown stays at zero for all rows after its end, which are copied in blocks.
+    if rows.array || rows.width != 1 || decoder.transition.len() == 0 {
+        return Ok(false);
+    }
+    if !translation(&decoder.transition[0], context.len()) || decoder.transition[0].bias != -1 {
+        return Ok(false);
+    }
+    let seed = item(&initial, 0)?;
+    name(&mut w, "seed", &seed);
+    fill(
+        &mut code,
+        "let {p}prefix = {seed} as usize;
+             let mut {k}:usize = 0;
+             while {k} < {count} && {k} < {p}prefix
+             invariant {k}<={count}
+             invariant {count}<=capacity({out})
+             decreases {count}-{k} {{
+                 if {out}.len()>={count} {{return {failure};}}
+                 let {p}item = ({p}prefix - {k}) as u8;
+                 vec_push(&mut {out},{p}item);
+                 {k}={k}+1;
+             }}
+             let {p}block=[0u8;64];
+",
+        &w,
+    );
+    put_blocks(&mut code, &w, 64);
+    Ok(true)
+}
+
+/// Append a row that depends on the position alone.
+fn put_position(code: &mut Buffer, w: &Words, rows: Rows, decoder: &Decoder) -> Result<(), Failure>
+    uses alloc
+{
+    let mut w = twin(&w);
+    set(&mut w, "pos", "{p}position");
+    fill(&mut code, "let {pos}={k} as% u8;\n", &w);
+    let pos = made("{pos}", &w)?;
+    let local = made("{p}at", &w)?;
+    let mut items: Vec<Vec<u8>> = vec_new();
+    for c in 0..decoder.transition.len() {
+        let own = numbered(&local, c)?;
+        let mut t = terms();
+        add(&mut t, positional(&decoder.transition[c]), &pos);
+        let x = clip(&mut code, &t, &own, decoder.transition[c].bias, true)?;
+        put(&mut items, x)?;
+    }
+    let own = row(rows, &items)?;
+    name(&mut w, "row", &own);
+    fill(&mut code, "vec_push(&mut {out},{row});\n", &w);
+    Ok(())
+}
+
+/// Append a row of a decoder whose steps only add constants. The first row and the position give it.
+fn put_indexed(
+    code: &mut Buffer,
+    w: &Words,
+    rows: Rows,
+    decoder: &Decoder,
+    initial: &[Vec<u8>],
+    stream: bool,
+) -> Result<(), Failure>
+    uses alloc
+{
+    let mut w = twin(&w);
+    // Whether the channel starts with the number of rows and counts down.
+    let mut counts: Vec<bool> = vec_new();
+    let mut moves = false;
+    for c in 0..decoder.transition.len() {
+        let own = !stream
+            && c < decoder.initial.len()
+            && decoder.initial[c].same(&decoder.length)
+            && decoder.transition[c].bias == -1;
+        moves = moves || (!own && decoder.transition[c].bias != 0);
+        put(&mut counts, own)?;
+    }
+    if moves {
+        if stream {
+            fill(&mut code, "let {p}offset = if {k} > 255 {{255u8}} else {{{k} as u8}};\n", &w);
+        } else {
+            fill(&mut code, "let {p}offset = {k} as u8;\n", &w);
+        }
+    }
+    let offset = made("{p}offset", &w)?;
+    let local = made("{p}at", &w)?;
+    let mut items: Vec<Vec<u8>> = vec_new();
+    for c in 0..decoder.transition.len() {
+        if c < counts.len() && counts[c] {
+            let x = made("(({count} - {k}) as u8)", &w)?;
+            put(&mut items, x)?;
+        } else {
+            let first = item(&initial, c)?;
+            let own = numbered(&local, c)?;
+            let mut t = terms();
+            add(&mut t, 1, &first);
+            add(&mut t, decoder.transition[c].bias, &offset);
+            let x = clip(&mut code, &t, &own, 0, true)?;
+            put(&mut items, x)?;
+        }
+    }
+    let own = row(rows, &items)?;
+    name(&mut w, "row", &own);
+    fill(&mut code, "vec_push(&mut {out}, {row});\n", &w);
+    Ok(())
+}
+
+/// The positions of the only two coefficients, if both are one and nothing else is added.
+fn two(h: &Head) -> Option<[usize; 2]> {
+    if h.bias != 0 {
+        return None;
+    }
+    let mut found: [usize; 2] = [0, 0];
+    let mut count: usize = 0;
+    for i in 0..h.weights.len() {
+        let w = h.weights[i];
+        if w != 0 && w != 1 {
+            return None;
+        }
+        if w == 1 {
+            if count < 2 {
+                found[count] = i;
+            }
+            count = count +% 1;
+        }
+    }
+    if count == 2 { Some(found) } else { None }
+}
+
+/// The next value of channel `c`.
+fn stepped(
+    code: &mut Buffer,
+    w: &mut Words,
+    h: &Head,
+    inputs: &[Vec<u8>],
+    c: usize,
+    slot: usize,
+) -> Result<Vec<u8>, Failure>
+    uses alloc
+{
+    number(&mut w, "c", c as% i64);
+    let alone = translation(&h, slot);
+    if alone && h.bias == -1 {
+        return made("if {prev} > 0 {{ {prev} - 1 }} else {{ 0u8 }}", &w);
+    }
+    if alone && h.bias == 1 {
+        return made("if {prev} < 255 {{ {prev} + 1 }} else {{ 255u8 }}", &w);
+    }
+    set(&mut w, "name", "{p}step{c}");
+    let pair = two(&h);
+    match pair {
+        Some(at) => {
+            // Two bytes fit in a `u16`, and one clipping gives their sum.
+            let a = item(&inputs, at[0])?;
+            let b = item(&inputs, at[1])?;
+            name(&mut w, "a", &a);
+            name(&mut w, "b", &b);
+            fill(&mut code, "let {name} = ({a} as u16) + ({b} as u16);\n", &w);
+            made("if {name} > 255 {{ 255u8 }} else {{ {name} as u8 }}", &w)
+        }
+        None => {
+            let local = made("{name}", &w)?;
+            value(&mut code, &local, &h, &inputs)
+        }
+    }
+}
+
+pub fn advance(
+    code: &mut Buffer,
+    w: &Words,
+    context: &[Vec<u8>],
+    decoder: &Decoder,
+    current: &[Vec<u8>],
+    wide: bool,
+) -> Result<(), Failure> {
+    if current.len() == 0 {
+        return Err(plain(Error::Shape));
+    }
+    let mut w = twin(&w);
+    set(&mut w, "k", "{p}index");
+    set(&mut w, "pos", "{p}position");
+    if wide {
+        name(&mut w, "cast", "as%");
+    } else {
+        name(&mut w, "cast", "as");
+    }
+    let mut used = false;
+    for c in 0..decoder.transition.len() {
+        if positional(&decoder.transition[c]) != 0 {
+            used = true;
+        }
+    }
+    if used {
+        fill(&mut code, "let {pos} = ({k} + 1) {cast} u8;\n", &w);
+    }
+    let mut inputs = copied(&context)?;
+    for c in 0..current.len() {
+        let own = item(&current, c)?;
+        put(&mut inputs, own)?;
+    }
+    let pos = made("{pos}", &w)?;
+    put(&mut inputs, pos)?;
+    // All of the previous row is read before any part of the next one is stored.
+    for c in 0..decoder.transition.len() {
+        let prev = item(&current, c)?;
+        name(&mut w, "prev", &prev);
+        let slot = context.len() +% c;
+        let x = stepped(&mut code, &mut w, &decoder.transition[c], &inputs, c, slot)?;
+        name(&mut w, "value", &x);
+        fill(&mut code, "let {p}next{c} = {value};\n", &w);
+    }
+    for c in 0..current.len() {
+        number(&mut w, "c", c as% i64);
+        name(&mut w, "name", &current[c]);
+        fill(&mut code, "{name} = {p}next{c};\n", &w);
+    }
+    Ok(())
+}

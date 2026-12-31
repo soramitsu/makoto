@@ -1,0 +1,46 @@
+use ml_error::Error;
+use ml_model_design::Design;
+
+/// Columns for a curve that is a polynomial of one variable.
+
+/// Append `x, x^2, .. x^degree`, each computed with twice the precision and rounded at the end.
+/// `Error::Limit` for a degree above 1000, and `Error::Domain` when a power overflows.
+///
+/// The columns are nearly dependent when `x` lies far from 0 compared with its spread, and for
+/// high degrees. `ml_model_linear` still gives accurate coefficients then, but the coefficients
+/// themselves say little. `orthogonal` spans the same curves with columns that are orthogonal.
+pub fn powers(d: &mut Design, x: &[f64], variable: usize, degree: usize) -> Result<(), Error>
+    uses alloc
+    ensures d.rows == old(d).rows;
+
+/// Polynomials that are orthogonal on the points they were made from, as the coefficients of
+/// their recurrence.
+///
+/// With `u = (x - centre) 2^-exponent`: `p_0 = 1`, `p_1 = u - shifts[0]`, and
+/// `p_(k+1) = (u - shifts[k]) p_k - (squares[k] / squares[k-1]) p_(k-1)`. The function of degree
+/// `k` is `p_k / sqrt(squares[k])`, whose squares over the points add up to 1.
+pub struct Orthogonal {
+    pub centre: f64,
+    pub exponent: i32,
+    pub shifts: Vec<f64>,
+    /// The sum of the squares of `p_k` over the points, for `k` from 0 to the degree.
+    pub squares: Vec<f64>,
+}
+
+/// The polynomials up to `degree` on the points `x` (Forsythe).
+///
+/// `Error::Domain` for an infinity or a NaN, without points, and when `x` does not have more
+/// than `degree` different values, up to rounding.
+pub fn fit(x: &[f64], degree: usize) -> Result<Orthogonal, Error>
+    uses alloc
+    ensures match result {
+        Ok(b) => b.shifts.len() == degree && b.squares.len() == degree + 1,
+        Err(_) => true,
+    };
+
+/// Append the functions of degree 1 to the degree of `b` at the points `x`, which need not be
+/// those that `b` was made from. On those the columns are orthogonal to each other and to the
+/// constant, and are the columns of R's `poly`.
+pub fn orthogonal(d: &mut Design, b: &Orthogonal, x: &[f64], variable: usize) -> Result<(), Error>
+    uses alloc
+    ensures d.rows == old(d).rows;

@@ -1,0 +1,437 @@
+use learn_case_text::{edges, graph, row, weights};
+use learn_failure::{made, put};
+use learn_feature_graph::{Graph, Network};
+use learn_feature_graph_fit::fit;
+use learn_graph_layer::{Layer, MAX_HOPS, MAX_LEN};
+use learn_matrix::equal;
+
+const PASS: Layer = Layer { own: 0, incoming: 1, bias: 0 };
+
+pub fn run(r: &mut Report, all: bool) -> Result<(), Failure> {
+    if !all {
+        return Ok(());
+    }
+    signed_feature_projections_learned_from_root_labels(&mut r)?;
+    cycles_parallel_edges_and_signed_clipping_are_synchronous(&mut r)?;
+    learns_a_signed_layer_with_nonzero_bias(&mut r)?;
+    deeper_rows_and_edge_free_channels(&mut r)?;
+    learns_sparse_weights_with_eight_channels_per_row(&mut r)?;
+    shape_and_parameter_limits_hold_before_prediction_or_fit(&mut r)?;
+    sparse_training_preserves_reachable_features_in_edge_order(&mut r)?;
+    documentation_example(&mut r)
+}
+
+/// A network with `depth` layers that add up what comes in.
+fn passing(node_weights: &[u8], edge_weights: &[u8], depth: usize) -> Result<Network, Failure>
+    uses alloc
+{
+    let nodes = single(&node_weights)?;
+    let offsets = single(&edge_weights)?;
+    let layers = made(depth, PASS)?;
+    Ok(Network { node_weights: nodes, edge_weights: offsets, layers: layers })
+}
+
+/// One row of weights.
+fn single(text: &[u8]) -> Result<Vec<i32>, Failure>
+    uses alloc
+{
+    let rows = weights(&text)?;
+    if rows.len() > 0 {
+        return learn_failure::cloned(&rows[0]);
+    }
+    Ok(vec_new())
+}
+
+fn same_layers(a: &[Layer], b: &[Layer]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    for i in 0..a.len() {
+        if i < b.len() {
+            if a[i].before(b[i]) || b[i].before(a[i]) {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+fn same(a: &Network, b: &Network) -> bool {
+    equal(&a.node_weights, &b.node_weights)
+        && equal(&a.edge_weights, &b.edge_weights)
+        && same_layers(&a.layers, &b.layers)
+}
+
+fn gives(net: &Network, g: &Graph, y: u8) -> Result<bool, Failure>
+    uses alloc
+{
+    match net.predict(&g)? {
+        Some(v) => Ok(v == y),
+        None => Ok(false),
+    }
+}
+
+fn refuses(net: &Network, g: &Graph) -> Result<bool, Failure>
+    uses alloc
+{
+    match net.predict(&g)? {
+        Some(v) => Ok(false),
+        None => Ok(true),
+    }
+}
+
+/// Three vertices in a line. `text` has the features of the first one and of both edges.
+fn chain(first: &[u8], features: &[u8]) -> Result<Graph, Failure>
+    uses alloc
+{
+    let mut g = graph("0 0; 6 9; 1 3", "0 1; 1 2", &features, 2)?;
+    let start = learn_case_text::bytes(&first)?;
+    if start.len() > 0 && g.nodes.len() > 0 {
+        g.nodes[0] = learn_failure::cloned(&start[0])?;
+    }
+    Ok(g)
+}
+
+fn signed_graphs() -> Result<Vec<Graph>, Failure>
+    uses alloc
+{
+    let mut out: Vec<Graph> = vec_new();
+    put(&mut out, chain("0 0", "0 0; 0 0")?)?;
+    put(&mut out, chain("21 0", "0 0; 0 0")?)?;
+    put(&mut out, chain("0 31", "0 0; 0 0")?)?;
+    put(&mut out, chain("0 0", "37 0; 0 0")?)?;
+    put(&mut out, chain("90 0", "0 45; 0 0")?)?;
+    put(&mut out, chain("10 21", "0 81; 27 2")?)?;
+    put(&mut out, chain("140 110", "0 15; 0 60")?)?;
+    put(&mut out, chain("15 45", "200 50; 0 90")?)?;
+    Ok(out)
+}
+
+fn signed_feature_projections_learned_from_root_labels(r: &mut Report) -> Result<(), Failure>
+    uses io, alloc
+{
+    let graphs = signed_graphs()?;
+    let labels: [i64; 8] = [0, 21, 62, 74, 45, 52, 180, 165];
+    let models = fit(&graphs, &labels, 2, 2, MAX_HOPS)?;
+    r.expect("two depths", models.len() == 2);
+    if models.len() != 2 || graphs.len() < 2 {
+        return Ok(());
+    }
+    let a = models[0].predict(&graphs[0])?;
+    let b = models[0].predict(&graphs[1])?;
+    r.expect("one hop cannot tell the inputs apart", a == b);
+    let wanted = passing("1 2", "2 -1", 2)?;
+    r.expect("signed projections", same(&models[1], &wanted));
+    let unseen = chain("60 2", "3 9; 7 4")?;
+    r.expect("signed projections on another graph", gives(&models[1], &unseen, 71)?);
+    let again = fit(&graphs, &labels, 2, 2, 2)?;
+    let mut equal_fits: bool = again.len() == 2;
+    for i in 0..again.len() {
+        if i < models.len() {
+            equal_fits = equal_fits && same(&models[i], &again[i]);
+        }
+    }
+    r.expect("a deeper limit changes nothing", equal_fits);
+    Ok(())
+}
+
+fn cycles_parallel_edges_and_signed_clipping_are_synchronous(r: &mut Report) -> Result<(), Failure>
+    uses io, alloc
+{
+    let g = graph("10; 3", "0 1; 0 1; 1 1; 1 0", "5 0; 0 90; 0 1; 4 0", 1)?;
+    // First round [7,17], second [21,28].
+    let v1 = passing("1", "1 -1", 1)?;
+    r.expect("first round", gives(&v1, &g, 17)?);
+    let model = passing("1", "1 -1", 2)?;
+    r.expect("second round", gives(&model, &g, 28)?);
+    let reversed = graph("10; 3", "1 0; 1 1; 0 1; 0 1", "4 0; 0 1; 0 90; 5 0", 1)?;
+    r.expect("reversed edges", gives(&model, &reversed, 28)?);
+    // The same two vertices with the opposite naming.
+    let renamed = graph("3; 10", "0 1; 0 0; 1 0; 1 0", "4 0; 0 1; 0 90; 5 0", 0)?;
+    r.expect("renamed vertices", gives(&model, &renamed, 28)?);
+    Ok(())
+}
+
+fn learns_a_signed_layer_with_nonzero_bias(r: &mut Report) -> Result<(), Failure>
+    uses io, alloc
+{
+    let senders = row("0 3 5 100 120 250 33 77")?;
+    let receivers = row("0 1 19 10 60 12 190 77")?;
+    let mut graphs: Vec<Graph> = vec_new();
+    let mut labels: Vec<i64> = vec_new();
+    for i in 0..senders.len() {
+        if i < receivers.len() && i < senders.len() {
+            let mut nodes: Vec<Vec<u8>> = vec_new();
+            put(&mut nodes, made(1, senders[i] as% u8)?)?;
+            put(&mut nodes, made(1, receivers[i] as% u8)?)?;
+            let g = Graph { nodes: nodes, edges: edges("0 1")?, edge_features: vec_new(), root: 1 };
+            put(&mut graphs, g)?;
+            let y: i64 = 2 *% receivers[i] -% senders[i] +% 13;
+            put(&mut labels, if y < 0 { 0 } else if y > 255 { 255 } else { y })?;
+        }
+    }
+    let models = fit(&graphs, &labels, 1, 0, 1)?;
+    let wanted: [Layer; 1] = [Layer { own: 2, incoming: -1, bias: 13 }];
+    r.expect("signed layers", models.len() > 0);
+    if models.len() > 0 {
+        r.expect("own state, message and bias", same_layers(&models[0].layers, &wanted));
+        let v1 = single("1")?;
+        r.expect("node weight", equal(&models[0].node_weights, &v1));
+    }
+    Ok(())
+}
+
+fn long_chain(x: u8) -> Result<Graph, Failure>
+    uses alloc
+{
+    let mut nodes: Vec<Vec<u8>> = vec_new();
+    let mut links: Vec<[usize; 2]> = vec_new();
+    for i in 0..MAX_HOPS + 1 {
+        let mut one: Vec<u8> = vec_new();
+        put(&mut one, 0)?;
+        put(&mut one, if i == 0 { x } else { 0 })?;
+        put(&mut nodes, one)?;
+        if i < MAX_HOPS {
+            put(&mut links, [i, i +% 1])?;
+        }
+    }
+    Ok(Graph { nodes: nodes, edges: links, edge_features: vec_new(), root: MAX_HOPS })
+}
+
+fn deeper_rows_and_edge_free_channels(r: &mut Report) -> Result<(), Failure>
+    uses io, alloc
+{
+    let mut graphs: Vec<Graph> = vec_new();
+    put(&mut graphs, long_chain(0)?)?;
+    put(&mut graphs, long_chain(3)?)?;
+    put(&mut graphs, long_chain(255)?)?;
+    let labels: [i64; 3] = [0, 3, 255];
+    let models = fit(&graphs, &labels, 2, 0, MAX_HOPS)?;
+    r.expect("some depth", models.len() > 0);
+    if models.len() == 0 {
+        return Ok(());
+    }
+    let last: usize = models.len() - 1;
+    r.expect("eight hops", models[last].layers.len() == MAX_HOPS);
+    let mut unseen = long_chain(157)?;
+    for i in 0..MAX_HOPS {
+        put(&mut unseen.edge_features, vec_new())?;
+    }
+    if last < models.len() {
+        r.expect("a far vertex", gives(&models[last], &unseen, 157)?);
+    }
+    Ok(())
+}
+
+/// A sender with one feature that is not zero, and an edge with another.
+fn sparse(feature: usize, level: u8, offset: usize, amount: u8) -> Result<Graph, Failure>
+    uses alloc
+{
+    let mut node = made(8, 0u8)?;
+    if feature < node.len() {
+        node[feature] = level;
+    }
+    let mut edge = made(8, 0u8)?;
+    if offset < edge.len() {
+        edge[offset] = amount;
+    }
+    let mut nodes: Vec<Vec<u8>> = vec_new();
+    put(&mut nodes, node)?;
+    put(&mut nodes, made(8, 0u8)?)?;
+    let mut features: Vec<Vec<u8>> = vec_new();
+    put(&mut features, edge)?;
+    Ok(Graph { nodes: nodes, edges: edges("0 1")?, edge_features: features, root: 1 })
+}
+
+fn learns_sparse_weights_with_eight_channels_per_row(r: &mut Report) -> Result<(), Failure>
+    uses io, alloc
+{
+    let levels: [u8; 3] = [0, 7, 21];
+    let mut graphs: Vec<Graph> = vec_new();
+    let mut labels: Vec<i64> = vec_new();
+    for i in 0..8usize {
+        for k in 0..3usize {
+            let x: i64 = levels[k] as i64;
+            put(&mut graphs, sparse(i, levels[k], 5, 1)?)?;
+            put(&mut labels, if i == 2 { 1 + 2 * x } else { 1 })?;
+            put(&mut graphs, sparse(2, 18, i, levels[k])?)?;
+            put(&mut labels, if i == 5 { 36 + x } else if i == 1 { 36 - x } else { 36 })?;
+        }
+    }
+    let models = fit(&graphs, &labels, 8, 8, 1)?;
+    let wanted = passing("0 0 2 0 0 0 0 0", "0 -1 0 0 0 1 0 0", 1)?;
+    r.expect("a sparse fit", models.len() > 0);
+    if models.len() > 0 {
+        r.expect("sparse weights", same(&models[0], &wanted));
+    }
+    Ok(())
+}
+
+/// Whether the fit of one graph with some labels is refused.
+fn unfit(g: &Graph, labels: &[i64], n: usize, e: usize, h: usize) -> Result<bool, Failure>
+    uses alloc
+{
+    let mut graphs: Vec<Graph> = vec_new();
+    put(&mut graphs, g.copied()?)?;
+    match fit(&graphs, &labels, n, e, h) {
+        Ok(_) => Ok(false),
+        Err(_) => Ok(true),
+    }
+}
+
+fn bad_graph(r: &mut Report, g: &Graph) -> Result<(), Failure>
+    uses io, alloc
+{
+    let zero: [i64; 1] = [0];
+    r.expect("a fit of a malformed graph", unfit(&g, &zero, 2, 2, 1)?);
+    let v1 = passing("1 2", "2 -1", 2)?;
+    r.expect("a malformed graph", refuses(&v1, &g)?);
+    Ok(())
+}
+
+fn shape_and_parameter_limits_hold_before_prediction_or_fit(r: &mut Report) -> Result<(), Failure>
+    uses io, alloc
+{
+    let g = chain("1 2", "3 4; 5 6")?;
+    let zero: [i64; 1] = [0];
+    r.expect("no node channels", unfit(&g, &zero, 0, 2, 1)?);
+    r.expect("nine node channels", unfit(&g, &zero, 9, 2, 1)?);
+    r.expect("nine edge channels", unfit(&g, &zero, 2, 9, 1)?);
+    r.expect("no hops", unfit(&g, &zero, 2, 2, 0)?);
+    r.expect("nine hops", unfit(&g, &zero, 2, 2, MAX_HOPS + 1)?);
+    let v1 = row("")?;
+    r.expect("no labels", unfit(&g, &v1, 2, 2, 1)?);
+    let v2 = row("0 0")?;
+    r.expect("two labels", unfit(&g, &v2, 2, 2, 1)?);
+    let v3 = row("-1")?;
+    r.expect("a negative label", unfit(&g, &v3, 2, 2, 1)?);
+    let v4 = row("256")?;
+    r.expect("a label above a byte", unfit(&g, &v4, 2, 2, 1)?);
+    let v5 = graph("", "0 1; 1 2", "3 4; 5 6", 2)?;
+    bad_graph(&mut r, &v5)?;
+    let v6 = graph("1; 1; 1", "0 1; 1 2", "3 4; 5 6", 2)?;
+    bad_graph(&mut r, &v6)?;
+    let v7 = graph("1 2; 6 9; 1 3", "0 1; 1 2", "3 4; 5 6", 3)?;
+    bad_graph(&mut r, &v7)?;
+    let v8 = graph("1 2; 6 9; 1 3", "0 3; 1 2", "3 4; 5 6", 2)?;
+    bad_graph(&mut r, &v8)?;
+    let v9 = graph("1 2; 6 9; 1 3", "0 1; 1 2", "1 2", 2)?;
+    bad_graph(&mut r, &v9)?;
+    let v10 = graph("1 2; 6 9; 1 3", "0 1; 1 2", "1; 2 4", 2)?;
+    bad_graph(&mut r, &v10)?;
+    let mut large = chain("1 2", "3 4; 5 6")?;
+    large.nodes = vec_new();
+    for i in 0..MAX_LEN + 1 {
+        put(&mut large.nodes, made(2, 0u8)?)?;
+    }
+    bad_graph(&mut r, &large)?;
+    let mut dense = chain("1 2", "3 4; 5 6")?;
+    dense.edges = vec_new();
+    dense.edge_features = vec_new();
+    for i in 0..MAX_LEN + 1 {
+        put(&mut dense.edges, [0, 0])?;
+        put(&mut dense.edge_features, made(2, 0u8)?)?;
+    }
+    bad_graph(&mut r, &dense)?;
+    let mut node = passing("1 2", "2 -1", 2)?;
+    node.node_weights = single("2147483647 1")?;
+    r.expect("a large node weight", refuses(&node, &g)?);
+    let mut edge = passing("1 2", "2 -1", 2)?;
+    edge.edge_weights = single("-2147483648 0")?;
+    r.expect("a large edge weight", refuses(&edge, &g)?);
+    let v11 = passing("1 2", "2 -1", 0)?;
+    r.expect("no layers", refuses(&v11, &g)?);
+    let v12 = passing("1 2", "2 -1", MAX_HOPS + 1)?;
+    r.expect("nine layers", refuses(&v12, &g)?);
+    let mut biased = passing("1 2", "2 -1", 1)?;
+    biased.layers = made(1, Layer { own: 0, incoming: 1, bias: 256 })?;
+    r.expect("a large bias", refuses(&biased, &g)?);
+    Ok(())
+}
+
+/// A graph whose bulk cannot affect the two-hop root. The edge into vertex 900 would need three
+/// hops.
+fn bulky(i: u8) -> Result<Graph, Failure>
+    uses alloc
+{
+    let mut g = graph("", "0 900; 56 7; 900 56; 7 100; 900 56", "240; 2; 3; 200; 0", 7)?;
+    for v in 0..1024usize {
+        let mut one: Vec<u8> = vec_new();
+        put(&mut one, if v != 900 { 10 } else if i % 2 == 0 { 0 } else { i })?;
+        put(&mut one, if v != 900 { 0 } else if i % 2 == 0 { i } else { 0 })?;
+        put(&mut g.nodes, one)?;
+    }
+    Ok(g)
+}
+
+fn near(g: &Graph) -> Result<Graph, Failure>
+    uses alloc
+{
+    match g.neighborhood(2)? {
+        Some(small) => Ok(small),
+        None => g.copied(),
+    }
+}
+
+fn sparse_training_preserves_reachable_features_in_edge_order(r: &mut Report) -> Result<(), Failure>
+    uses io, alloc
+{
+    let mut graphs: Vec<Graph> = vec_new();
+    let mut labels: Vec<i64> = vec_new();
+    for i in 0..18u8 {
+        put(&mut graphs, bulky(i)?)?;
+        put(&mut labels, 5 + (if i % 2 == 0 { 4 } else { 2 }) * (i as i64))?;
+    }
+    let v1 = bulky(0)?;
+    let compact = near(&v1)?;
+    r.expect("three vertices in reach", compact.nodes.len() == 3);
+    let wanted = graph("", "1 0; 2 1; 2 1", "2; 3; 0", 0)?;
+    let mut links: bool = compact.edges.len() == wanted.edges.len();
+    for i in 0..compact.edges.len() {
+        if i < wanted.edges.len() && i < compact.edges.len() {
+            links = links && compact.edges[i][0] == wanted.edges[i][0];
+            links = links && compact.edges[i][1] == wanted.edges[i][1];
+        }
+    }
+    r.expect("edges in their order", links);
+    let v2 = bulky(0)?;
+    let mut moved = near(&v2)?;
+    moved.nodes = vec_new();
+    let mut bare = graph("", "1 0; 2 1; 2 1", "2; 3; 0", 0)?;
+    bare.root = moved.root;
+    r.expect("features in the order of the edges", learn_feature_graph::same(&moved, &bare));
+    let models = fit(&graphs, &labels, 2, 1, 2)?;
+    r.expect("a sparse network", models.len() > 0);
+    if models.len() == 0 {
+        return Ok(());
+    }
+    let last: usize = models.len() - 1;
+    bulky_values(&mut r, &models[last])
+}
+
+fn bulky_values(r: &mut Report, model: &Network) -> Result<(), Failure>
+    uses io, alloc
+{
+    for i in 0..18u8 {
+        let y: u8 = 5 + (if i % 2 == 0 { 4 } else { 2 }) * i;
+        let g = bulky(i)?;
+        r.expect("a bulky graph", gives(&model, &g, y)?);
+        let small = near(&g)?;
+        r.expect("its neighborhood", gives(&model, &small, y)?);
+    }
+    Ok(())
+}
+
+fn documentation_example(r: &mut Report) -> Result<(), Failure>
+    uses io, alloc
+{
+    let g = graph("4 1; 2 0", "0 1", "3 8", 1)?;
+    let model = Network {
+        node_weights: single("1 2")?,
+        edge_weights: single("2 -1")?,
+        layers: made(1, Layer { own: 1, incoming: 1, bias: 0 })?,
+    };
+    // The sender starts at 6. The edge contributes -2 and the root adds 2.
+    r.expect("the example of the documentation", gives(&model, &g, 6)?);
+    Ok(())
+}

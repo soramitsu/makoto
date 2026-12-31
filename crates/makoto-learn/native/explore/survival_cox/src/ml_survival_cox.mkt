@@ -1,0 +1,513 @@
+use ml_cox_layout::Moment;
+use ml_cox_limit::{Search, Summit, maximize};
+use ml_cox_rows::hazards;
+use ml_cox_stage::{Scaled, check_study, linear, scaled, stage};
+use ml_cox_sums::{sweep, trace_for};
+use ml_extended::exactly;
+use ml_infer::{Effect, Kind, Reference, blank, options};
+use ml_infer_tail::{chi_squared, put};
+use ml_linalg::rank_tolerance;
+use ml_log::ln;
+use ml_matrix::is_valid;
+use ml_matrix_triangular::{Triangle, solve};
+use ml_model_basis::{is_based, known, unscaled, unscaled_factors};
+use ml_model_frame::is_shaped;
+use ml_real::{INFINITY, NAN, ldexp};
+use ml_sum::{Pair, accumulate, accumulate_product, total};
+use ml_survival_sample::weight;
+use ml_survival_term::{chosen_term, term_test};
+use ml_vec::{copied, filled, row_fits};
+
+const ZERO: Pair = Pair { hi: 0.0, lo: 0.0 };
+
+pub fn cox_options() -> CoxOptions {
+    CoxOptions { ties: Ties::Efron, tolerance: 1.0e-10, limit: 100, dependence: None }
+}
+
+pub fn is_fitted(f: &Cox) -> bool {
+    let p = f.coefficients.len();
+    let k = f.basis.kept.len();
+    if f.errors.len() != p || f.ratios.len() != p || f.centres.len() != p {
+        return false;
+    }
+    if !is_based(&f.basis) || f.basis.coefficients.len() != p {
+        return false;
+    }
+    is_shaped(&f.covariance, k, k)
+}
+
+fn is_lined(f: &Cox, n: usize) -> bool
+    ensures result == lined(f, n as int)
+{
+    if f.linear.len() != n || f.levels.len() != n {
+        return false;
+    }
+    f.martingale.len() == n && f.deviances.len() == n
+}
+
+// The rows
+
+fn add_row(row: &[f64], w: f64, sums: &mut [Pair])
+    ensures sums.len() == old(sums).len()
+{
+    for j in 0..sums.len()
+        invariant sums.len() == old(sums).len()
+    {
+        if j < row.len() {
+            let mut s = sums[j];
+            accumulate_product(&mut s, w, row[j]);
+            sums[j] = s;
+        }
+    }
+}
+
+fn add_rows(s: &Study, a: &[f64], n: usize, p: usize, sums: &mut [Pair]) -> f64
+    requires a.len() == n * p
+    ensures sums.len() == old(sums).len()
+{
+    let mut all = ZERO;
+    for i in 0..n
+        invariant sums.len() == old(sums).len()
+    {
+        let w = weight(&s.sample, i);
+        if w > 0.0 {
+            proof {
+                row_fits(i as int, n as int, p as int);
+            }
+            accumulate(&mut all, w);
+            add_row(&a[i * p..i * p + p], w, &mut sums);
+        }
+    }
+    total(all)
+}
+
+fn fill_ratios(sums: &[Pair], all: f64, out: &mut [f64])
+    ensures out.len() == old(out).len()
+{
+    for j in 0..out.len() {
+        if j < sums.len() {
+            out[j] = total(sums[j]) / all;
+        }
+    }
+}
+
+fn centres_of(s: &Study) -> Result<Vec<f64>, Error>
+    uses alloc
+{
+    let (n, p) = (s.design.rows, s.design.cols);
+    if !is_valid(&s.design) {
+        return Err(Error::Shape);
+    }
+    let mut sums = filled(p, ZERO)?;
+    let all = add_rows(&s, &s.design.data, n, p, &mut sums);
+    let mut out = filled(p, 0.0)?;
+    fill_ratios(&sums, all, &mut out);
+    Ok(out)
+}
+
+fn predict_row(row: &[f64], centres: &[f64], b: &[f64], offset: f64) -> f64 {
+    let mut s = Pair { hi: offset, lo: 0.0 };
+    for j in 0..b.len() {
+        if j < row.len() && j < centres.len() && b[j] != 0.0 {
+            accumulate_product(&mut s, row[j], b[j]);
+            accumulate_product(&mut s, -centres[j], b[j]);
+        }
+    }
+    total(s)
+}
+
+fn predict(
+    a: &[f64],
+    n: usize,
+    p: usize,
+    centres: &[f64],
+    b: &[f64],
+    offset: &[f64],
+    out: &mut [f64],
+)
+    requires a.len() == n * p && out.len() == n
+    ensures out.len() == old(out).len()
+{
+    for i in 0..n
+        invariant out.len() == n
+    {
+        proof {
+            row_fits(i as int, n as int, p as int);
+        }
+        let u = if i < offset.len() { offset[i] } else { 0.0 };
+        out[i] = predict_row(&a[i * p..i * p + p], &centres, &b, u);
+    }
+}
+
+fn linear_of(s: &Study, centres: &[f64], b: &[f64]) -> Result<Vec<f64>, Error>
+    uses alloc
+{
+    let (n, p) = (s.design.rows, s.design.cols);
+    if !is_valid(&s.design) {
+        return Err(Error::Shape);
+    }
+    let mut out = filled(n, 0.0)?;
+    predict(&s.design.data, n, p, &centres, &b, &s.offset, &mut out);
+    Ok(out)
+}
+
+fn count_of(s: &Study, i: usize) -> f64 {
+    if i < s.sample.seen.len() && s.sample.seen[i] { 1.0 } else { 0.0 }
+}
+
+/// The number of events that the model expects of each row, from the hazards at the places. A row
+/// without a place was at risk at no event.
+fn fill_expected(s: &Study, rows: &[usize], hazard: &[f64], out: &mut [f64])
+    ensures out.len() == old(out).len()
+{
+    for i in 0..out.len()
+        invariant out.len() == old(out).len()
+    {
+        out[i] = if weight(&s.sample, i) > 0.0 { 0.0 } else { NAN };
+    }
+    for p in 0..rows.len()
+        invariant out.len() == old(out).len()
+    {
+        if p < hazard.len() && rows[p] < out.len() {
+            out[rows[p]] = hazard[p];
+        }
+    }
+}
+
+fn fill_martingale(s: &Study, expected: &[f64], out: &mut [f64])
+    ensures out.len() == old(out).len()
+{
+    for i in 0..out.len()
+        invariant out.len() == old(out).len()
+    {
+        if i < expected.len() {
+            out[i] = count_of(&s, i) - expected[i];
+        }
+    }
+}
+
+/// `sign(d - h) sqrt(2 (h - d + d ln(d / h)))` for `d` events, 0 or 1, of which `h` were expected.
+fn deviance_of(h: f64, d: f64) -> f64 {
+    if d == 0.0 {
+        return -f64_sqrt(2.0 * h);
+    }
+    // h - 1 - ln h, with its series where h is near 1.
+    let m = d - h;
+    let v = if f64_abs(m) < 0.0009765625 {
+        m * m * (0.5 + m * (1.0 / 3.0 + m * (0.25 + m * (0.2 + m / 6.0))))
+    } else {
+        -m - ln(h)
+    };
+    let r = f64_sqrt(2.0 * v);
+    if m < 0.0 { -r } else { r }
+}
+
+fn fill_deviances(s: &Study, expected: &[f64], out: &mut [f64])
+    ensures out.len() == old(out).len()
+{
+    for i in 0..out.len()
+        invariant out.len() == old(out).len()
+    {
+        if i < expected.len() {
+            out[i] = deviance_of(expected[i], count_of(&s, i));
+        }
+    }
+}
+
+/// What the rows give: the martingale and the deviance residuals.
+struct Residuals {
+    martingale: Vec<f64>,
+    deviances: Vec<f64>,
+}
+
+fn residuals_of(s: &Study, m: &Summit) -> Result<Residuals, Error>
+    uses alloc
+{
+    let n = s.design.rows;
+    let trace = traced(&m.stage, &m.path.linear)?;
+    let hazard = hazards(&m.stage.layout, &m.path.linear, &trace)?;
+    let mut expected = filled(n, 0.0)?;
+    fill_expected(&s, &m.stage.layout.rows, &hazard, &mut expected);
+    let mut martingale = filled(n, 0.0)?;
+    fill_martingale(&s, &expected, &mut martingale);
+    let mut deviances = filled(n, 0.0)?;
+    fill_deviances(&s, &expected, &mut deviances);
+    Ok(Residuals { martingale: martingale, deviances: deviances })
+}
+
+fn traced(g: &Stage, u: &[f64]) -> Result<Trace, Error>
+    uses alloc
+{
+    let mut t = trace_for(g.layout.moments.len(), g.table.k)?;
+    let none: Vec<f64> = vec_new();
+    let _value = sweep(&g.table, &g.layout, &u, &none, &mut t)?;
+    Ok(t)
+}
+
+// The record
+
+/// How many rows have a positive weight, or of these the event.
+fn count_rows(s: &Study, events: bool) -> usize {
+    let mut n: usize = 0;
+    for i in 0..s.sample.times.len() {
+        if weight(&s.sample, i) > 0.0 && (!events || count_of(&s, i) > 0.0) {
+            n = n +% 1;
+        }
+    }
+    n
+}
+
+/// `b' V^-1 b` for `V = G G'`.
+fn wald_of(m: &Summit) -> Result<f64, Error>
+    uses alloc
+{
+    if m.limit.directions.rows > 0 {
+        return Ok(NAN);
+    }
+    let up = Triangle { lower: false, transposed: false, unit: false };
+    match solve(&m.limit.root, up, &m.limit.b) {
+        Ok(y) => Ok(ml_sum::sum_squares(&y)),
+        Err(e) => if e == Error::Memory { Err(e) } else { Ok(NAN) },
+    }
+}
+
+fn statistics_of(s: &Study, m: &Summit) -> Result<CoxStatistics, Error>
+    uses alloc
+{
+    let w = wald_of(&m)?;
+    Ok(
+        CoxStatistics {
+            observations: count_rows(&s, false),
+            events: count_rows(&s, true),
+            rank: m.limit.whole_kept.len(),
+            likelihood: total(m.path.value.likelihood),
+            null_likelihood: m.start,
+            wald: w,
+            score: m.first,
+        },
+    )
+}
+
+/// Whether all rows under observation at each moment have their event there: nobody goes on after it,
+/// and nobody is under observation at the next moment too.
+fn are_alone(moments: &[Moment]) -> bool {
+    let mut alone = true;
+    for e in 0..moments.len() {
+        if moments[e].seen != moments[e].end || !moments[e].fresh {
+            alone = false;
+        }
+    }
+    alone
+}
+
+fn separation_of(m: &Summit) -> Separation {
+    if m.limit.directions.rows == 0 {
+        return Separation::Absent;
+    }
+    if m.limit.kept.len() == 0 && are_alone(&m.stage.layout.moments) {
+        Separation::Complete
+    } else {
+        Separation::Quasi
+    }
+}
+
+fn divide_each(x: &[f64], y: &[f64], out: &mut [f64])
+    ensures out.len() == old(out).len()
+{
+    for j in 0..out.len() {
+        if j < x.len() && j < y.len() {
+            out[j] = x[j] / y[j];
+        }
+    }
+}
+
+fn record(s: &Study, d: &Scaled, m: &Summit, o: Search) -> Result<Cox, Error>
+    uses alloc
+{
+    let p = s.design.cols;
+    let b = unscaled(&m.limit, &d.exponents)?;
+    if !is_based(&b) {
+        return Err(Error::Shape);
+    }
+    let k = known(&b, &m.limit.whole_aliased)?;
+    let mut ratios = filled(p, NAN)?;
+    divide_each(&k.coefficients, &k.errors, &mut ratios);
+    let centres = centres_of(&s)?;
+    let linear = linear_of(&s, &centres, &b.coefficients)?;
+    let r = residuals_of(&s, &m)?;
+    Ok(
+        Cox {
+            coefficients: copied(&k.coefficients)?,
+            errors: copied(&k.errors)?,
+            ratios: ratios,
+            kept: copied(&m.limit.whole_kept)?,
+            aliased: copied(&m.limit.whole_aliased)?,
+            aliases: unscaled_factors(
+                &m.limit.whole_aliases,
+                &m.limit.whole_kept,
+                &m.limit.whole_aliased,
+                &d.exponents,
+            )?,
+            covariance: ml_matrix_gram::row_gram(&b.root)?,
+            basis: b,
+            centres: centres,
+            linear: linear,
+            levels: copied(&m.levels)?,
+            martingale: copied(&r.martingale)?,
+            deviances: copied(&r.deviances)?,
+            statistics: statistics_of(&s, &m)?,
+            ties: o.ties,
+            dependence: o.dependence,
+            separation: separation_of(&m),
+            converged: m.limit.converged,
+            iterations: m.limit.iterations,
+            halvings: m.limit.halvings,
+        },
+    )
+}
+
+fn assembled(s: &Study, o: &CoxOptions) -> Result<Cox, Error>
+    uses alloc
+{
+    check_study(&s)?;
+    let dependence = match o.dependence {
+        Some(v) => v,
+        None => rank_tolerance(s.design.rows, s.design.cols),
+    };
+    if !(o.tolerance > 0.0) || !(dependence >= 0.0) {
+        return Err(Error::Domain);
+    }
+    let q = Search {
+        ties: o.ties,
+        tolerance: if o.tolerance < 1.0e-13 { 1.0e-13 } else { o.tolerance },
+        limit: o.limit,
+        dependence: dependence,
+    };
+    let d = scaled(&s)?;
+    let m = maximize(&s, &d, q)?;
+    record(&s, &d, &m, q)
+}
+
+pub fn cox(s: &Study, o: &CoxOptions) -> Result<Cox, Error> {
+    let f = assembled(&s, &o)?;
+    if !is_fitted(&f) || f.coefficients.len() != s.design.cols {
+        return Err(Error::Shape);
+    }
+    if !is_lined(&f, s.sample.times.len()) {
+        return Err(Error::Shape);
+    }
+    Ok(f)
+}
+
+// The tests
+
+fn chi_squared_test(kind: Kind, x: f64, df: usize, observations: usize) -> Result<Test, Error> {
+    if df == 0 || !(x >= 0.0) {
+        return Err(Error::Domain);
+    }
+    let mut r = blank(kind, options());
+    r.reference = Reference::ChiSquared;
+    r.statistic = x;
+    r.df = df as% f64;
+    r.first = observations;
+    put(&mut r, chi_squared(exactly(x), df as% f64));
+    Ok(r)
+}
+
+/// Twice a rise of the likelihood, and 0 for a fall within rounding.
+fn doubled(rise: f64, size: f64) -> f64 {
+    if rise < 0.0 && rise >= -1.0e-12 * size { 0.0 } else { 2.0 * rise }
+}
+
+pub fn likelihood_ratio(f: &Cox) -> Result<Test, Error> {
+    let c = f.statistics;
+    let x = doubled(c.likelihood - c.null_likelihood, 1.0 + f64_abs(c.null_likelihood));
+    chi_squared_test(Kind::LikelihoodRatio, x, c.rank, c.observations)
+}
+
+pub fn wald(f: &Cox) -> Result<Test, Error> {
+    let c = f.statistics;
+    chi_squared_test(Kind::Wald, c.wald, c.rank, c.observations)
+}
+
+pub fn score(f: &Cox) -> Result<Test, Error> {
+    let c = f.statistics;
+    chi_squared_test(Kind::Score, c.score, c.rank, c.observations)
+}
+
+pub fn term(f: &Cox, columns: &[usize], level: f64) -> Result<Test, Error> {
+    let t = chosen_term(&f.coefficients, &f.basis.kept, &f.aliased, &f.covariance, &columns)?;
+    term_test(&t, Kind::Wald, Effect::HazardRatio, f.statistics.observations, level)
+}
+
+fn same_ties(a: Ties, b: Ties) -> bool {
+    match a {
+        Ties::Efron => match b {
+            Ties::Efron => true,
+            Ties::Breslow => false,
+        },
+        Ties::Breslow => match b {
+            Ties::Efron => false,
+            Ties::Breslow => true,
+        },
+    }
+}
+
+pub fn nested(small: &Cox, large: &Cox) -> Result<Test, Error> {
+    let (a, b) = (small.statistics, large.statistics);
+    if !small.converged || !large.converged || b.rank <= a.rank {
+        return Err(Error::Domain);
+    }
+    if a.observations != b.observations || a.events != b.events {
+        return Err(Error::Domain);
+    }
+    if !same_ties(small.ties, large.ties) {
+        return Err(Error::Domain);
+    }
+    let x = doubled(b.likelihood - a.likelihood, 1.0 + f64_abs(b.likelihood));
+    chi_squared_test(Kind::LikelihoodRatio, x, b.rank - a.rank, b.observations)
+}
+
+// The tables again
+
+fn same_columns(a: &[usize], b: &[usize]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    for j in 0..a.len() {
+        if a[j] != b[j] {
+            return false;
+        }
+    }
+    true
+}
+
+fn gather_scaled(b: &[f64], kept: &[usize], exponents: &[i32], out: &mut [f64])
+    ensures out.len() == old(out).len()
+{
+    for l in 0..kept.len()
+        invariant out.len() == old(out).len()
+    {
+        if l < out.len() && kept[l] < b.len() && kept[l] < exponents.len() {
+            out[l] = ldexp(b[kept[l]], exponents[kept[l]]);
+        }
+    }
+}
+
+pub fn resume(s: &Study, f: &Cox) -> Result<Resumed, Error> {
+    check_study(&s)?;
+    if f.coefficients.len() != s.design.cols || f.levels.len() != s.design.rows {
+        return Err(Error::Shape);
+    }
+    let d = scaled(&s)?;
+    let g = stage(&s, &d, &f.levels, f.ties, f.dependence)?;
+    if !same_columns(&g.columns.kept, &f.basis.kept) {
+        return Err(Error::Shape);
+    }
+    let mut b = filled(f.basis.kept.len(), 0.0)?;
+    gather_scaled(&f.basis.coefficients, &f.basis.kept, &d.exponents, &mut b);
+    let u = linear(&g, &b)?;
+    let t = traced(&g, &u)?;
+    let exponents = copied(&d.exponents)?;
+    Ok(Resumed { stage: g, linear: u, trace: t, exponents: exponents })
+}

@@ -1,0 +1,202 @@
+use learn_failure::Failure;
+use learn_fold_node::Node;
+use learn_hidden_readout::Vector;
+
+// Bottom-up vector folds. All nodes share the same payload projection, one matrix per child
+// position and up to eight clipped byte readouts. Only the outputs are supervised. A parent
+// sees its children's hidden states. Every child must come before its parent in the input
+// slice.
+
+pub struct Network {
+    /// Rows map the current payload to the next state.
+    pub payload: Vec<Vec<i32>>,
+    /// Indexed by link, destination channel and source channel.
+    pub children: Vec<Vec<Vec<i32>>>,
+    pub bias: Vec<i32>,
+    pub readout: Vec<i32>,
+    pub output_bias: i32,
+}
+
+/// All outputs use a common hidden state, with one readout row and bias
+/// per output channel. Rows and biases follow the order of the labels.
+pub struct MultiNetwork {
+    pub payload: Vec<Vec<i32>>,
+    pub children: Vec<Vec<Vec<i32>>>,
+    pub bias: Vec<i32>,
+    pub readout: Vec<Vec<i32>>,
+    pub output_bias: Vec<i32>,
+}
+
+/// Whether every node has `fields` payload values between the least `i32` and the greatest
+/// `u32`, and `links` children, each of them an earlier node.
+pub fn schema(nodes: &[Node], fields: usize, links: usize) -> bool
+    ensures nodes.len() > 0 && nodes[0].payload.len() != fields ==> !result
+    ensures nodes.len() > 0 && nodes[0].children.len() != links ==> !result;
+
+example schema([Node { payload: [5], children: [None] }], 1, 1) == true;
+example schema([Node { payload: [5], children: [None] }], 1, 2) != true;
+
+impl Network {
+    /// Whether every dimension, weight and bias is in range, with 2 to 4 hidden channels.
+    pub fn valid(&self) -> bool
+        ensures result ==> 1 < self.bias.len() && self.bias.len() <= 4
+        ensures result ==> 0 < self.children.len() && self.children.len() <= 2;
+
+    /// Return every node's byte readout, including intermediate subtrees. `None` for an
+    /// invalid network or invalid nodes. The error is a refused allocation.
+    pub fn predict(&self, nodes: &[Node]) -> Result<Option<Vec<u8>>, Failure>
+        uses alloc
+        ensures self.bias.len() < 2 ==> result == Ok(None);
+
+    /// Whether both have the same parameters.
+    pub fn same(&self, other: &Network) -> bool
+        ensures self.output_bias != other.output_bias ==> !result;
+}
+
+example Network::valid(
+    Network { payload: [], children: [], bias: [], readout: [], output_bias: 0 },
+) == false;
+example Network::valid(
+    Network { payload: [], children: [], bias: [], readout: [], output_bias: 0 },
+) != true;
+example Network::predict(
+    Network { payload: [], children: [], bias: [], readout: [], output_bias: 0 },
+    [],
+) == Ok(None);
+example Network::predict(
+    Network { payload: [], children: [], bias: [], readout: [], output_bias: 0 },
+    [],
+) != Ok(Some([]));
+example Network::same(
+    Network { payload: [], children: [], bias: [], readout: [], output_bias: 0 },
+    Network { payload: [], children: [], bias: [], readout: [], output_bias: 0 },
+) == true;
+example Network::same(
+    Network { payload: [], children: [], bias: [], readout: [], output_bias: 0 },
+    Network { payload: [], children: [], bias: [], readout: [], output_bias: 1 },
+) != true;
+
+impl MultiNetwork {
+    /// Whether every dimension, weight and bias is in range, with 1 to 4 hidden channels and 1
+    /// to 8 output channels.
+    pub fn valid(&self) -> bool
+        ensures result ==> 0 < self.bias.len() && self.bias.len() <= 4
+        ensures result ==> 0 < self.readout.len() && self.readout.len() <= 8
+        ensures result ==> 0 < self.children.len() && self.children.len() <= 2;
+
+    /// The number of payload fields, zero without hidden channels.
+    pub fn fields(&self) -> usize
+        ensures self.payload.len() == 0 ==> result == 0;
+
+    /// Append the outputs of one hidden state, a byte per output channel.
+    pub fn row(&self, state: Vector, out: &mut Vec<u8>) -> Result<(), Failure>
+        uses alloc
+        ensures is_ok(result) ==> out.len() == old(out).len() + self.readout.len();
+
+    /// The state of every node. Assumes the caller has checked the network with `valid` and the
+    /// nodes with `schema`. For others the values mean nothing.
+    pub fn states(&self, nodes: &[Node]) -> Result<Vec<Vector>, Failure>
+        uses alloc
+        ensures match result {
+            Ok(v) => v.len() == nodes.len(),
+            Err(_) => true,
+        };
+
+    /// All node outputs, grouped by node in the supplied postorder.
+    pub fn predict(&self, nodes: &[Node]) -> Result<Option<Vec<Vec<u8>>>, Failure>
+        uses alloc
+        ensures self.bias.len() == 0 ==> result == Ok(None);
+
+    /// All node outputs in one contiguous buffer. The channels of node
+    /// `i` begin at `i * self.readout.len()`.
+    pub fn predict_flat(&self, nodes: &[Node]) -> Result<Option<Vec<u8>>, Failure>
+        uses alloc
+        ensures self.bias.len() == 0 ==> result == Ok(None);
+
+    /// Only project the final node's state. For one tree this is the root.
+    /// Returns `None` for empty input or invalid models or nodes.
+    pub fn predict_root(&self, nodes: &[Node]) -> Result<Option<Vec<u8>>, Failure>
+        uses alloc
+        ensures self.bias.len() == 0 || nodes.len() == 0 ==> result == Ok(None);
+
+    /// Whether both have the same parameters.
+    pub fn same(&self, other: &MultiNetwork) -> bool
+        ensures self.bias.len() != other.bias.len() ==> !result;
+
+    /// A copy, or `Error::Memory`.
+    pub fn copied(&self) -> Result<MultiNetwork, Failure>
+        uses alloc
+        ensures match result {
+            Ok(v) => v.bias.len() == self.bias.len(),
+            Err(_) => true,
+        };
+}
+
+example MultiNetwork::valid(
+    MultiNetwork { payload: [], children: [], bias: [], readout: [], output_bias: [] },
+) == false;
+example MultiNetwork::valid(
+    MultiNetwork { payload: [], children: [], bias: [], readout: [], output_bias: [] },
+) != true;
+example MultiNetwork::fields(
+    MultiNetwork { payload: [[1, 0]], children: [], bias: [], readout: [], output_bias: [] },
+) == 2;
+example MultiNetwork::fields(
+    MultiNetwork { payload: [], children: [], bias: [], readout: [], output_bias: [] },
+) != 2;
+example MultiNetwork::row(
+    MultiNetwork { payload: [], children: [], bias: [], readout: [[1, 2]], output_bias: [3] },
+    [5, 6, 0, 0],
+    [] => [20],
+) == Ok(());
+example MultiNetwork::row(
+    MultiNetwork { payload: [], children: [], bias: [], readout: [[1, 2]], output_bias: [3] },
+    [5, 6, 0, 0],
+    [] => [],
+) != Ok(());
+example MultiNetwork::states(
+    MultiNetwork { payload: [], children: [], bias: [], readout: [], output_bias: [] },
+    [Node { payload: [5], children: [None] }],
+) == Ok([[0, 0, 0, 0]]);
+example MultiNetwork::states(
+    MultiNetwork { payload: [], children: [], bias: [], readout: [], output_bias: [] },
+    [Node { payload: [5], children: [None] }],
+) != Ok([]);
+example MultiNetwork::predict(
+    MultiNetwork { payload: [], children: [], bias: [], readout: [], output_bias: [] },
+    [],
+) == Ok(None);
+example MultiNetwork::predict(
+    MultiNetwork { payload: [], children: [], bias: [], readout: [], output_bias: [] },
+    [],
+) != Ok(Some([]));
+example MultiNetwork::predict_flat(
+    MultiNetwork { payload: [], children: [], bias: [], readout: [], output_bias: [] },
+    [],
+) == Ok(None);
+example MultiNetwork::predict_flat(
+    MultiNetwork { payload: [], children: [], bias: [], readout: [], output_bias: [] },
+    [],
+) != Ok(Some([]));
+example MultiNetwork::predict_root(
+    MultiNetwork { payload: [], children: [], bias: [], readout: [], output_bias: [] },
+    [],
+) == Ok(None);
+example MultiNetwork::predict_root(
+    MultiNetwork { payload: [], children: [], bias: [], readout: [], output_bias: [] },
+    [],
+) != Ok(Some([]));
+example MultiNetwork::same(
+    MultiNetwork { payload: [], children: [], bias: [1], readout: [], output_bias: [] },
+    MultiNetwork { payload: [], children: [], bias: [1], readout: [], output_bias: [] },
+) == true;
+example MultiNetwork::same(
+    MultiNetwork { payload: [], children: [], bias: [1], readout: [], output_bias: [] },
+    MultiNetwork { payload: [], children: [], bias: [], readout: [], output_bias: [] },
+) != true;
+example MultiNetwork::copied(
+    MultiNetwork { payload: [], children: [], bias: [1], readout: [], output_bias: [] },
+) == Ok(MultiNetwork { payload: [], children: [], bias: [1], readout: [], output_bias: [] });
+example MultiNetwork::copied(
+    MultiNetwork { payload: [], children: [], bias: [1], readout: [], output_bias: [] },
+) != Ok(MultiNetwork { payload: [], children: [], bias: [], readout: [], output_bias: [] });

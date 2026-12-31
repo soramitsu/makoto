@@ -1,0 +1,80 @@
+use learn_extrema_places::Places;
+use learn_failure::Failure;
+
+/// Sufficient uniform calls for a best-of-sample result in the desired fraction with the
+/// requested confidence. Both parameters are in (0, 1]. At least ceil(fraction * len) positions
+/// qualify, so the miss probability after B draws without replacement is at most
+/// (1 - fraction)^B. Scanning the entire recording always suffices.
+///
+/// The number of draws uses the ceiling of a quotient of rounded logarithms.
+/// Recheck the attained confidence and take one more draw if it falls short,
+/// subject to the recording length. For a tiny tied result, the decision uses
+/// the reference rounding model described in the README.
+/// Before accepting the count, bound the true without-replacement miss
+/// probability with outward-rounded integers. If the rounded decision is
+/// insufficient, increase the count to one with a certificate. This can
+/// take additional draws on very long recordings at a rounding boundary.
+pub fn rank_budget(len: usize, fraction: f64, confidence: f64) -> Result<usize, Failure>
+    uses alloc;
+
+/// The confidence that `draws` uniform draws give for a fraction: below 1 after more than one
+/// draw, and the fraction itself after one.
+pub fn rank_confidence(fraction: f64, draws: usize) -> f64;
+
+/// Lower bound for the probability of reaching the target fraction on
+/// a fixed recording after uniform draws without replacement. Use the
+/// rounded geometric estimate if certified and round downward otherwise.
+/// The fraction is in (0, 1] and the draw count is at most the length.
+pub fn reported_confidence(len: usize, fraction: f64, draws: usize) -> f64;
+
+/// A uniform draw from `0..n`.
+pub fn below(n: usize, state: &mut u64) -> usize
+    requires n > 0
+    ensures result < n;
+
+example below(1, 0 => 0x9e3779b97f4a7c15) == 0;
+example below(1, 0 => 0x9e3779b97f4a7c15) != 1;
+
+/// A uniformly random order of the rows of a recording, produced one at a time without storage
+/// for the whole recording.
+pub struct Times {
+    /// The number of rows still to come.
+    pub left: usize,
+    pub state: u64,
+    pub slots: Places,
+}
+
+/// The order of `len` rows that belongs to a seed.
+pub fn times(len: usize, seed: u64) -> Times
+    ensures result.left == len;
+
+example times(3, 7) == Times {
+    left: 3,
+    state: 7,
+    slots: Places { keys: [], values: [], count: 0 },
+};
+example times(3, 7) != Times {
+    left: 4,
+    state: 7,
+    slots: Places { keys: [], values: [], count: 0 },
+};
+
+/// The next row, or `None` after the last one.
+pub fn draw(t: &mut Times) -> Result<Option<usize>, Failure>
+    uses alloc
+    ensures old(t).left == 0 ==> t.left == 0;
+
+example draw(
+    Times { left: 0, state: 7, slots: Places { keys: [], values: [], count: 0 } } => Times {
+        left: 0,
+        state: 7,
+        slots: Places { keys: [], values: [], count: 0 },
+    },
+) == Ok(None);
+example draw(
+    Times { left: 0, state: 7, slots: Places { keys: [], values: [], count: 0 } } => Times {
+        left: 1,
+        state: 7,
+        slots: Places { keys: [], values: [], count: 0 },
+    },
+) != Ok(None);

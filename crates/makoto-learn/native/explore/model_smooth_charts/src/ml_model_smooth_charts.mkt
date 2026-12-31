@@ -1,0 +1,491 @@
+use ml_buffer::Buffer;
+use ml_charts_data::drawn_rows;
+use ml_charts_page::{blank, plain_name, tell_all, title_from, x_named, y_named};
+use ml_charts_text::{count, counted, number};
+use ml_model_additive::{curve, levels, surface};
+use ml_model_smooth_grid::{near_data, places, round_levels};
+use ml_model_terms::{Block, TermKind, NONE};
+use ml_plot_theme::{Pattern, column, hue};
+use ml_real::{INFINITY, NAN, is_finite, max};
+use ml_shapes::Marker;
+use ml_vec::{filled, push};
+
+/// The number of places of a drawn curve, and of each side of a surface.
+const FINE: usize = 201;
+const SIDE: usize = 41;
+
+pub fn curve_options() -> CurveOptions {
+    CurveOptions { theme: column(), most_points: 1000, stated: true, common: true }
+}
+
+fn cell(x: &[f64], i: usize) -> f64 {
+    if i < x.len() { x[i] } else { NAN }
+}
+
+/// The rows in which both numbers are finite, at most `most` of them, and how many there are in all.
+struct Cloud {
+    x: Vec<f64>,
+    y: Vec<f64>,
+    all: usize,
+}
+
+fn cloud_of(xs: &[f64], ys: &[f64], most: usize) -> Result<Cloud, Error>
+    uses alloc
+{
+    let mut u: Vec<f64> = vec_new();
+    let mut v: Vec<f64> = vec_new();
+    for i in 0..xs.len() {
+        if i < ys.len() && is_finite(xs[i]) && is_finite(ys[i]) {
+            push(&mut u, xs[i])?;
+            push(&mut v, ys[i])?;
+        }
+    }
+    let n = u.len();
+    let keep = drawn_rows(n, most)?;
+    let mut a: Vec<f64> = vec_new();
+    let mut b: Vec<f64> = vec_new();
+    for i in 0..n {
+        if i < keep.len() && keep[i] && i < v.len() {
+            push(&mut a, cell(&u, i))?;
+            push(&mut b, v[i])?;
+        }
+    }
+    Ok(Cloud { x: a, y: b, all: n })
+}
+
+/// Points in one colour, smaller and paler where there are many.
+fn dots(f: &mut Figure, c: &Cloud, weight: f64)
+    uses alloc
+{
+    let t = f.theme;
+    let n = max(c.x.len() as% f64, 60.0);
+    f.scatter(&c.x, &c.y);
+    f.color(hue(&t, 0));
+    f.marker(Marker::Circle);
+    f.size(t.marker * max(0.45, f64_sqrt(f64_sqrt(60.0 / n))));
+    f.fade(weight * (if n <= 60.0 { 1.0 } else { if n <= 1000.0 { 0.7 } else { 0.45 } }));
+}
+
+/// A curve in the second colour with its band.
+fn ribbon(f: &mut Figure, xs: &[f64], b: &Band)
+    uses alloc
+{
+    let t = f.theme;
+    f.band(&xs, &b.low, &b.high);
+    f.color(hue(&t, 1));
+    f.fade(0.22);
+}
+
+fn stroke(f: &mut Figure, xs: &[f64], b: &Band)
+    uses alloc
+{
+    let t = f.theme;
+    f.line(&xs, &b.values);
+    f.color(hue(&t, 1));
+    f.width(1.3 * t.line);
+}
+
+fn agrees(xs: &[f64], b: &Band) -> bool {
+    xs.len() == b.values.len() && xs.len() == b.low.len() && xs.len() == b.high.len()
+}
+
+fn has_limits(b: &Band) -> bool {
+    let mut any = false;
+    for i in 0..b.low.len() {
+        if is_finite(b.low[i]) {
+            any = true;
+        }
+    }
+    any
+}
+
+pub fn smooth_on(
+    f: &mut Figure,
+    s: &Sample,
+    places: &[f64],
+    b: &Band,
+    level: f64,
+    freedom: f64,
+    o: CurveOptions,
+) -> Result<(), Error> {
+    if s.x.len() != s.y.len() || !agrees(&places, &b) {
+        return Err(Error::Shape);
+    }
+    x_named(&mut f, &s.x_name);
+    y_named(&mut f, &s.y_name);
+    let c = cloud_of(&s.x, &s.y, o.most_points)?;
+    if c.all == 0 {
+        blank(&mut f, "No observations");
+        return Ok(());
+    }
+    let limits = has_limits(&b);
+    if limits {
+        ribbon(&mut f, &places, &b);
+    }
+    dots(&mut f, &c, 1.0);
+    stroke(&mut f, &places, &b);
+    if o.stated {
+        let mut t = Buffer::new();
+        t.text("\\it{n} = ");
+        count(&mut t, c.all);
+        if c.all > o.most_points {
+            t.text(", ");
+            count(&mut t, o.most_points);
+            t.text(" shown");
+        }
+        if freedom == freedom {
+            t.text(", ");
+            number(&mut t, freedom, 3);
+            t.text(" df");
+        }
+        if limits && level == level {
+            t.text(", ");
+            number(&mut t, 100.0 * level, 3);
+            t.text("% band");
+        }
+        title_from(&mut f, t);
+    }
+    let mut a = Buffer::new();
+    a.text("Smooth curve of ");
+    plain_name(&mut a, &s.y_name);
+    a.text(" over ");
+    plain_name(&mut a, &s.x_name);
+    a.text(" with ");
+    counted(&mut a, c.all, "observation");
+    if c.all > o.most_points {
+        a.text(", of which a random sample of ");
+        count(&mut a, o.most_points);
+        a.text(" is drawn");
+    }
+    a.byte(46);
+    if freedom == freedom {
+        a.text(" The curve has ");
+        number(&mut a, freedom, 3);
+        a.text(" effective degrees of freedom.");
+    }
+    if limits && level == level {
+        a.text(" The band is the pointwise ");
+        number(&mut a, 100.0 * level, 3);
+        a.text("% interval of the curve.");
+    }
+    tell_all(&mut f, a);
+    Ok(())
+}
+
+pub fn smooth(
+    s: &Sample,
+    places: &[f64],
+    b: &Band,
+    level: f64,
+    freedom: f64,
+    o: CurveOptions,
+) -> Result<Figure, Error> {
+    let mut f = Figure::new(o.theme);
+    smooth_on(&mut f, &s, &places, &b, level, freedom, o)?;
+    Ok(f)
+}
+
+pub fn other_on(f: &mut Figure, places: &[f64], values: &[f64]) -> Result<(), Error> {
+    if places.len() != values.len() {
+        return Err(Error::Shape);
+    }
+    let t = f.theme;
+    f.line(&places, &values);
+    f.color(hue(&t, 2));
+    f.dash(Pattern::Dashed);
+    f.width(t.line);
+    Ok(())
+}
+
+/// A column of a table, or only the rows of one category.
+fn column_of(x: &Matrix, j: usize, category: usize, level: usize) -> Result<Vec<f64>, Error>
+    uses alloc
+{
+    let mut out: Vec<f64> = vec_new();
+    for i in 0..x.rows {
+        let at = i *% x.cols +% j;
+        let of = i *% x.cols +% category;
+        let mine = category == NONE || (of < x.data.len() && x.data[of] == level as% f64);
+        if mine && j < x.cols && at < x.data.len() {
+            push(&mut out, x.data[at])?;
+        }
+    }
+    Ok(out)
+}
+
+fn block_of(m: &Additive, k: usize) -> Option<Block> {
+    if k < m.effects.len() { Some(m.effects[k].block) } else { None }
+}
+
+fn name_x(f: &mut Figure, names: &[Vec<u8>], j: usize)
+    uses alloc
+{
+    if j < names.len() {
+        x_named(&mut f, &names[j]);
+    }
+}
+
+/// The title of an effect: its effective degrees of freedom, and the category of its curve.
+fn head(f: &mut Figure, m: &Additive, k: usize, b: Block, names: &[Vec<u8>])
+    uses alloc
+{
+    let mut t = Buffer::new();
+    if b.category != NONE {
+        if b.category < names.len() {
+            t.text(&names[b.category]);
+        }
+        t.byte(32);
+        count(&mut t, b.level);
+        t.text(", ");
+    }
+    if k < m.effects.len() {
+        number(&mut t, m.effects[k].freedom, 3);
+    }
+    t.text(" df");
+    title_from(&mut f, t);
+}
+
+fn band_of(m: &Additive, k: usize, b: Block, x: &Matrix, level: f64) -> Result<Drawn, Error>
+    uses alloc
+{
+    match b.kind {
+        TermKind::Surface => Err(Error::Domain),
+        TermKind::Groups => {
+            let v = levels(&m, k, level, false)?;
+            let mut at: Vec<f64> = vec_new();
+            for i in 0..v.values.len() {
+                push(&mut at, i as% f64)?;
+            }
+            Ok(Drawn { at: at, band: v })
+        }
+        _ => {
+            let own = column_of(&x, b.first.variable, b.category, b.level)?;
+            // A curve of one category is drawn over the rows of that category.
+            let at = places(&own, FINE)?;
+            let v = curve(&m, k, &at, level, false)?;
+            Ok(Drawn { at: at, band: v })
+        }
+    }
+}
+
+struct Drawn {
+    at: Vec<f64>,
+    band: Band,
+}
+
+fn draw(
+    f: &mut Figure,
+    m: &Additive,
+    k: usize,
+    b: Block,
+    d: &Drawn,
+    x: &Matrix,
+    names: &[Vec<u8>],
+    o: CurveOptions,
+) -> Result<(), Error>
+    uses alloc
+{
+    let t = f.theme;
+    let quiet = t.quiet;
+    name_x(&mut f, &names, b.first.variable);
+    f.y_label("Effect");
+    if o.stated {
+        head(&mut f, &m, k, b, &names);
+    }
+    f.level(0.0);
+    f.color(quiet);
+    f.dash(Pattern::Dashed);
+    if let TermKind::Groups = b.kind {
+        f.errors_between(&d.at, &d.band.low, &d.band.high);
+        f.color(hue(&t, 1));
+        f.scatter(&d.at, &d.band.values);
+        f.color(hue(&t, 1));
+        f.marker(Marker::Circle);
+        f.x_ticks(&d.at);
+        f.x_range(-0.5, d.at.len() as% f64 - 0.5);
+        return Ok(());
+    }
+    ribbon(&mut f, &d.at, &d.band);
+    stroke(&mut f, &d.at, &d.band);
+    let own = column_of(&x, b.first.variable, b.category, b.level)?;
+    let c = cloud_of(&own, &own, o.most_points)?;
+    f.rug(&c.x);
+    f.color(hue(&t, 0));
+    f.fade(if c.x.len() <= 100 { 0.8 } else { 0.35 });
+    Ok(())
+}
+
+pub fn effect_on(
+    f: &mut Figure,
+    m: &Additive,
+    k: usize,
+    x: &Matrix,
+    names: &[Vec<u8>],
+    level: f64,
+    o: CurveOptions,
+) -> Result<(), Error> {
+    let b = match block_of(&m, k) {
+        Some(b) => b,
+        None => {
+            return Err(Error::Domain);
+        }
+    };
+    let d = band_of(&m, k, b, &x, level)?;
+    draw(&mut f, &m, k, b, &d, &x, &names, o)
+}
+
+pub fn surface_on(
+    f: &mut Figure,
+    m: &Additive,
+    k: usize,
+    x: &Matrix,
+    names: &[Vec<u8>],
+    o: CurveOptions,
+) -> Result<(), Error> {
+    let b = match block_of(&m, k) {
+        Some(b) => b,
+        None => {
+            return Err(Error::Domain);
+        }
+    };
+    if let TermKind::Surface = b.kind {} else {
+        return Err(Error::Domain);
+    }
+    let us = column_of(&x, b.first.variable, NONE, 0)?;
+    let vs = column_of(&x, b.second.variable, NONE, 0)?;
+    let gx = places(&us, SIDE)?;
+    let gy = places(&vs, SIDE)?;
+    let near = near_data(&gx, &gy, &us, &vs, 0.1)?;
+    let mut xs: Vec<f64> = vec_new();
+    let mut ys: Vec<f64> = vec_new();
+    for i in 0..gy.len() {
+        for j in 0..gx.len() {
+            push(&mut xs, cell(&gx, j))?;
+            push(&mut ys, cell(&gy, i))?;
+        }
+    }
+    let s = surface(&m, k, &xs, &ys, 0.95, false)?;
+    let mut z = filled(s.values.len(), NAN)?;
+    let mut low = INFINITY;
+    let mut high = -INFINITY;
+    for i in 0..s.values.len() {
+        let v = s.values[i];
+        if i < near.len() && near[i] && is_finite(v) && i < z.len() {
+            z[i] = v;
+            if v < low {
+                low = v;
+            }
+            if v > high {
+                high = v;
+            }
+        }
+    }
+    let t = f.theme;
+    name_x(&mut f, &names, b.first.variable);
+    if b.second.variable < names.len() {
+        y_named(&mut f, &names[b.second.variable]);
+    }
+    if o.stated {
+        head(&mut f, &m, k, b, &names);
+    }
+    let lines = round_levels(low, high, 9)?;
+    // The areas need a level below and one above all values.
+    let mut edges: Vec<f64> = vec_new();
+    if lines.len() > 1 {
+        let step = lines[1] - lines[0];
+        if lines[0] > low {
+            push(&mut edges, lines[0] - step)?;
+        }
+        for i in 0..lines.len() {
+            push(&mut edges, cell(&lines, i))?;
+        }
+        let last = cell(&lines, lines.len() -% 1);
+        if last < high {
+            push(&mut edges, last + step)?;
+        }
+        f.filled_contours(&gx, &gy, &z, &edges);
+        f.bar_label("Effect");
+    }
+    f.contours(&gx, &gy, &z, &lines);
+    f.color(t.ink);
+    f.width(0.6 * t.line);
+    let c = cloud_of(&us, &vs, o.most_points)?;
+    dots(&mut f, &c, 0.6);
+    f.color(t.ink);
+    f.size(0.4 * t.marker);
+    Ok(())
+}
+
+pub fn effects(
+    m: &Additive,
+    x: &Matrix,
+    names: &[Vec<u8>],
+    cols: usize,
+    level: f64,
+    o: CurveOptions,
+) -> Result<Figure, Error> {
+    let n = m.effects.len();
+    let mut f = Figure::new(o.theme);
+    if n == 0 || cols == 0 {
+        blank(&mut f, "No effects");
+        return Ok(f);
+    }
+    let mut drawn: Vec<Drawn> = vec_new();
+    let mut low = INFINITY;
+    let mut high = -INFINITY;
+    for k in 0..n {
+        if let Some(b) = block_of(&m, k) {
+            if let TermKind::Surface = b.kind {
+                push(&mut drawn, nothing()?)?;
+            } else {
+                let d = band_of(&m, k, b, &x, level)?;
+                for i in 0..d.band.low.len() {
+                    if d.band.low[i] < low {
+                        low = d.band.low[i];
+                    }
+                }
+                for i in 0..d.band.high.len() {
+                    if d.band.high[i] > high {
+                        high = d.band.high[i];
+                    }
+                }
+                push(&mut drawn, d)?;
+            }
+        }
+    }
+    let wide = if cols < n { cols } else { n };
+    f.panels((n - 1) / wide + 1, wide);
+    for k in 0..n {
+        f.panel(k / wide, k % wide);
+        if let Some(b) = block_of(&m, k) {
+            if let TermKind::Surface = b.kind {
+                surface_on(&mut f, &m, k, &x, &names, o)?;
+            } else {
+                if k < drawn.len() {
+                    draw(&mut f, &m, k, b, &drawn[k], &x, &names, o)?;
+                }
+                if o.common && is_finite(low) && is_finite(high) && low < high {
+                    let more = 0.04 * (high - low);
+                    f.y_range(low - more, high + more);
+                }
+            }
+        }
+    }
+    let mut a = Buffer::new();
+    a.text("The parts of an additive model with ");
+    counted(&mut a, m.statistics.observations, "observation");
+    a.text(". Each has the mean 0 over the rows. The bands are pointwise ");
+    number(&mut a, 100.0 * level, 3);
+    a.text("% intervals.");
+    tell_all(&mut f, a);
+    Ok(f)
+}
+
+fn nothing() -> Result<Drawn, Error>
+    uses alloc
+{
+    let a = filled(0, 0.0)?;
+    let b = filled(0, 0.0)?;
+    let c = filled(0, 0.0)?;
+    Ok(Drawn { at: vec_new(), band: Band { values: a, low: b, high: c, factor: NAN } })
+}

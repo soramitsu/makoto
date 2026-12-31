@@ -1,0 +1,339 @@
+use ml_plot_tree::{at, index, kids_of};
+use ml_real::{INFINITY, max, min};
+use ml_vec::filled;
+
+/// The outline of every subtree as a list of levels. Level 0 of the subtree of node `v` is entry `v`, and `next` leads from
+/// each entry to that of the level below: 1 + its number, or 0 at the end. The numbers of an entry are measured from a
+/// place of its own, and `move` is the way from there to the place of the next entry. So a whole outline moves when one
+/// number changes.
+struct Outline {
+    low: Vec<f64>,
+    high: Vec<f64>,
+    next: Vec<usize>,
+    step: Vec<f64>,
+    /// How many levels a subtree has.
+    levels: Vec<usize>,
+}
+
+fn put(xs: &mut [f64], i: usize, x: f64) {
+    if i < xs.len() {
+        xs[i] = x;
+    }
+}
+
+fn link(xs: &mut [usize], i: usize, x: usize) {
+    if i < xs.len() {
+        xs[i] = x;
+    }
+}
+
+/// The number for a depth in a list that goes on with its last one.
+fn for_depth(xs: &[f64], d: usize) -> f64 {
+    let n = xs.len();
+    if n == 0 {
+        return 0.0;
+    }
+    if d < n { xs[d] } else { xs[n - 1] }
+}
+
+pub fn tidy(p: &Plan, halves: &[f64], gaps: &[f64], far: &[f64]) -> Result<Vec<f64>, Error> {
+    let n = p.totals.len();
+    let mut o = Outline {
+        low: filled(n, 0.0)?,
+        high: filled(n, 0.0)?,
+        next: filled(n, 0usize)?,
+        step: filled(n, 0.0)?,
+        levels: filled(n, 1usize)?,
+    };
+    // Where each child stands from its parent, first by the way from the left alone.
+    let mut offsets = filled(n, 0.0)?;
+    let mut right = filled(n, 0.0)?;
+    let mut edge = filled(p.deepest +% 1, 0.0)?;
+    for back in 0..n {
+        let v = n - 1 - back;
+        let k = kids_of(&p, v);
+        put(&mut o.low, v, 0.0 - at(&halves, v));
+        put(&mut o.high, v, at(&halves, v));
+        if k.first < k.end {
+            let below: usize = index(&p.depths, v) +% 1;
+            let common = second_deepest(&o.levels, &p.kids, k.first, k.end);
+            from_left(
+                &mut offsets,
+                &mut edge,
+                &o,
+                &p.kids,
+                k.first,
+                k.end,
+                common,
+                below,
+                &gaps,
+                &far,
+            );
+            from_right(
+                &mut right,
+                &mut edge,
+                &o,
+                &p.kids,
+                k.first,
+                k.end,
+                common,
+                below,
+                &gaps,
+                &far,
+            );
+            settle(&mut offsets, &right, &p.kids, k.first, k.end);
+            merge(&mut o, &mut edge, &offsets, &p.kids, k.first, k.end, common, v);
+        }
+    }
+    let mut places = filled(n, 0.0)?;
+    for i in 0..n {
+        let k = kids_of(&p, i);
+        spread(&mut places, &offsets, &p.kids, k.first, k.end, i);
+    }
+    Ok(places)
+}
+
+/// How many levels the second deepest of the subtrees has, or 0 for a single one.
+fn second_deepest(levels: &[usize], kids: &[usize], first: usize, end: usize) -> usize {
+    let mut most: usize = 0;
+    let mut second: usize = 0;
+    if first <= end && end <= kids.len() {
+        for k in first..end {
+            let d = index(&levels, kids[k]);
+            if d > most {
+                second = most;
+                most = d;
+            } else {
+                if d > second {
+                    second = d;
+                }
+            }
+        }
+    }
+    second
+}
+
+fn gap_at(level: usize, below: usize, gaps: &[f64], far: &[f64]) -> f64 {
+    // Only the children themselves have one parent.
+    if level == 0 { for_depth(&gaps, below) } else { for_depth(&far, below +% level) }
+}
+
+/// Place the children as far left as possible, the first one at 0. `edge` has the right end of those placed so far, level by
+/// level.
+fn from_left(
+    places: &mut [f64],
+    edge: &mut [f64],
+    o: &Outline,
+    kids: &[usize],
+    first: usize,
+    end: usize,
+    common: usize,
+    below: usize,
+    gaps: &[f64],
+    far: &[f64],
+) {
+    if first > end || end > kids.len() {
+        return;
+    }
+    for l in 0..edge.len() {
+        if l >= common {
+            break;
+        }
+        edge[l] = 0.0 - INFINITY;
+    }
+    for k in first..end {
+        let child = kids[k];
+        let mut x: f64 = 0.0;
+        if k > first {
+            x = 0.0 - INFINITY;
+            let mut e: usize = child +% 1;
+            let mut shift: f64 = 0.0;
+            for l in 0..edge.len() {
+                if l >= common || e == 0 {
+                    break;
+                }
+                let i: usize = e -% 1;
+                x = max(x, edge[l] + gap_at(l, below, &gaps, &far) - (shift + at(&o.low, i)));
+                shift += at(&o.step, i);
+                e = index(&o.next, i);
+            }
+        }
+        put(&mut places, child, x);
+        let mut e: usize = child +% 1;
+        let mut shift = x;
+        for l in 0..edge.len() {
+            if l >= common || e == 0 {
+                break;
+            }
+            let i: usize = e -% 1;
+            edge[l] = shift + at(&o.high, i);
+            shift += at(&o.step, i);
+            e = index(&o.next, i);
+        }
+    }
+}
+
+/// Place the children as far right as possible, the last one at 0.
+fn from_right(
+    places: &mut [f64],
+    edge: &mut [f64],
+    o: &Outline,
+    kids: &[usize],
+    first: usize,
+    end: usize,
+    common: usize,
+    below: usize,
+    gaps: &[f64],
+    far: &[f64],
+) {
+    if first > end || end > kids.len() {
+        return;
+    }
+    for l in 0..edge.len() {
+        if l >= common {
+            break;
+        }
+        edge[l] = INFINITY;
+    }
+    for back in 0..end - first {
+        let child = kids[end - 1 - back];
+        let mut x: f64 = 0.0;
+        if back > 0 {
+            x = INFINITY;
+            let mut e: usize = child +% 1;
+            let mut shift: f64 = 0.0;
+            for l in 0..edge.len() {
+                if l >= common || e == 0 {
+                    break;
+                }
+                let i: usize = e -% 1;
+                x = min(x, edge[l] - gap_at(l, below, &gaps, &far) - (shift + at(&o.high, i)));
+                shift += at(&o.step, i);
+                e = index(&o.next, i);
+            }
+        }
+        put(&mut places, child, x);
+        let mut e: usize = child +% 1;
+        let mut shift = x;
+        for l in 0..edge.len() {
+            if l >= common || e == 0 {
+                break;
+            }
+            let i: usize = e -% 1;
+            edge[l] = shift + at(&o.low, i);
+            shift += at(&o.step, i);
+            e = index(&o.next, i);
+        }
+    }
+}
+
+/// The mean of both placements, seen from the middle between the first and the last child.
+fn settle(left: &mut [f64], right: &[f64], kids: &[usize], first: usize, end: usize) {
+    if first >= end || end > kids.len() {
+        return;
+    }
+    let wide = 0.5 * (at(&left, kids[end - 1]) - at(&right, kids[first]));
+    for k in first..end {
+        // The placement from the right ends at 0, and that from the left begins there.
+        let a = at(&left, kids[k]) - 0.5 * wide;
+        let b = at(&right, kids[k]) + 0.5 * wide;
+        put(&mut left, kids[k], 0.5 * (a + b));
+    }
+}
+
+/// Make the outline of node `v` from those of its children. The entries of the deepest child go on to serve, and those down
+/// to the depth of the second deepest get the ends of all.
+fn merge(
+    o: &mut Outline,
+    edge: &mut [f64],
+    places: &[f64],
+    kids: &[usize],
+    first: usize,
+    end: usize,
+    common: usize,
+    v: usize,
+) {
+    if first >= end || end > kids.len() {
+        return;
+    }
+    let mut deep = kids[first];
+    for k in first..end {
+        if index(&o.levels, kids[k]) > index(&o.levels, deep) {
+            deep = kids[k];
+        }
+    }
+    // The left ends come from the first child that goes deep enough, and the right ends from the last one.
+    for pass in 0..2u32 {
+        let low = pass == 0;
+        for l in 0..edge.len() {
+            if l >= common {
+                break;
+            }
+            edge[l] = if low { INFINITY } else { 0.0 - INFINITY };
+        }
+        for k in first..end {
+            let child = kids[k];
+            let mut e: usize = child +% 1;
+            let mut shift = at(&places, child);
+            for l in 0..edge.len() {
+                if l >= common || e == 0 {
+                    break;
+                }
+                let i: usize = e -% 1;
+                if low {
+                    edge[l] = min(edge[l], shift + at(&o.low, i));
+                } else {
+                    edge[l] = max(edge[l], shift + at(&o.high, i));
+                }
+                shift += at(&o.step, i);
+                e = index(&o.next, i);
+            }
+        }
+        let mut e: usize = deep +% 1;
+        let mut shift = at(&places, deep);
+        for l in 0..edge.len() {
+            if l >= common || e == 0 {
+                break;
+            }
+            let i: usize = e -% 1;
+            if low {
+                // The other pass still needs `low` of the children, and only `high` of them after this one.
+                put(&mut o.low, i, edge[l] - shift);
+            } else {
+                put(&mut o.high, i, edge[l] - shift);
+            }
+            shift += at(&o.step, i);
+            e = index(&o.next, i);
+        }
+    }
+    link(&mut o.next, v, deep +% 1);
+    put(&mut o.step, v, at(&places, deep));
+    let levels: usize = index(&o.levels, deep) +% 1;
+    link(&mut o.levels, v, levels);
+}
+
+fn spread(
+    places: &mut [f64],
+    offsets: &[f64],
+    kids: &[usize],
+    first: usize,
+    end: usize,
+    parent: usize,
+) {
+    if first > end || end > kids.len() {
+        return;
+    }
+    let own = at(&places, parent);
+    for k in first..end {
+        put(&mut places, kids[k], own + at(&offsets, kids[k]));
+    }
+}
+
+pub fn extent(places: &[f64], halves: &[f64]) -> Extent {
+    let mut e = Extent { low: INFINITY, high: 0.0 - INFINITY };
+    for i in 0..places.len() {
+        e.low = min(e.low, places[i] - at(&halves, i));
+        e.high = max(e.high, places[i] + at(&halves, i));
+    }
+    e
+}

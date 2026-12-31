@@ -1,0 +1,405 @@
+use ml_buffer::Buffer;
+use ml_charts_cells::{Cells, Shading, cells_on, squared};
+use ml_charts_page::{blank, brief, page_width, tell_all, title_from};
+use ml_charts_text::{count, counted, percent, percent_by};
+use ml_colormap::Map;
+use ml_plot_theme::column;
+use ml_real::max;
+use ml_sort::argsort;
+use ml_vec::{filled, product, push};
+
+pub fn missing_options() -> MissingOptions {
+    MissingOptions { theme: column(), most: 40, stripes: 160, grow: true, stated: true }
+}
+
+fn is_missing(h: &Holes, i: usize, j: usize) -> bool {
+    let k: usize = i *% h.names.len() +% j;
+    k < h.missing.len() && h.missing[k]
+}
+
+/// Whether there is a mark for every value. It also bounds the number of rows by that of the marks.
+fn checked(h: &Holes) -> Result<(), Error> {
+    if product(h.rows, h.names.len()) != Some(h.missing.len()) {
+        return Err(Error::Shape);
+    }
+    Ok(())
+}
+
+/// How many values each variable misses.
+fn totals(h: &Holes) -> Result<Vec<usize>, Error>
+    uses alloc
+{
+    let mut out: Vec<usize> = vec_new();
+    for j in 0..h.names.len() {
+        let mut n: usize = 0;
+        for i in 0..h.rows {
+            if is_missing(&h, i, j) {
+                n = n +% 1;
+            }
+        }
+        push(&mut out, n)?;
+    }
+    Ok(out)
+}
+
+fn of(xs: &[usize], i: usize) -> usize {
+    if i < xs.len() { xs[i] } else { 0 }
+}
+
+/// The variables that are shown, in the order of the table: those with the most missing values, and only ones
+/// that miss some if `bare` is false.
+fn chosen(all: &[usize], most: usize, bare: bool) -> Result<Vec<usize>, Error>
+    uses alloc
+{
+    let mut keys: Vec<u64> = vec_new();
+    for j in 0..all.len() {
+        push(&mut keys, 0xffffffffffffffffu64 -% all[j] as u64)?;
+    }
+    let order = argsort(&keys)?;
+    let mut keep = filled(all.len(), false)?;
+    mark(&mut keep, &order, &all, most, bare);
+    marked(&keep)
+}
+
+fn marked(keep: &[bool]) -> Result<Vec<usize>, Error>
+    uses alloc
+{
+    let mut out: Vec<usize> = vec_new();
+    for j in 0..keep.len() {
+        if keep[j] {
+            push(&mut out, j)?;
+        }
+    }
+    Ok(out)
+}
+
+fn mark(keep: &mut [bool], order: &[usize], all: &[usize], most: usize, bare: bool) {
+    for i in 0..order.len() {
+        let j = order[i];
+        if i < most && j < keep.len() && (bare || of(&all, j) > 0) {
+            keep[j] = true;
+        }
+    }
+}
+
+fn sum(xs: &[usize]) -> usize {
+    let mut n: usize = 0;
+    for i in 0..xs.len() {
+        n = n +% xs[i];
+    }
+    n
+}
+
+fn with_any(xs: &[usize]) -> usize {
+    let mut n: usize = 0;
+    for i in 0..xs.len() {
+        if xs[i] > 0 {
+            n = n +% 1;
+        }
+    }
+    n
+}
+
+/// How many rows miss nothing.
+fn complete(h: &Holes) -> usize {
+    if h.names.len() == 0 {
+        return h.rows;
+    }
+    let mut n: usize = 0;
+    for i in 0..h.rows {
+        let mut any = false;
+        for j in 0..h.names.len() {
+            if is_missing(&h, i, j) {
+                any = true;
+            }
+        }
+        if !any {
+            n = n +% 1;
+        }
+    }
+    n
+}
+
+pub fn missing_map(h: &Holes, o: MissingOptions) -> Result<Figure, Error> {
+    checked(&h)?;
+    let all = totals(&h)?;
+    let own = chosen(&all, o.most, true)?;
+    let mut t = o.theme;
+    if o.grow {
+        t.height = 7.0 * t.small + 1.35 * t.small * max(own.len() as% f64, 7.0);
+    }
+    let mut f = Figure::new(t);
+    describe_map(&mut f, &h, &all, own.len(), o);
+    if h.rows == 0 || own.len() == 0 {
+        blank(&mut f, "No values");
+        return Ok(f);
+    }
+    let stripes = if h.rows > o.stripes && o.stripes > 0 { o.stripes } else { h.rows };
+    let z = darkness(&h, &own, stripes)?;
+    let x = row_edges(h.rows, stripes)?;
+    let mut y: Vec<f64> = vec_new();
+    push(&mut y, -0.5)?;
+    for a in 0..own.len() {
+        push(&mut y, a as% f64 + 0.5)?;
+    }
+    names_into(&mut f, &h, &own, &all)?;
+    f.heat_on(&x, &y, &z);
+    f.map(Map::Blue);
+    f.map_reversed();
+    f.map_range(0.0, 1.0);
+    f.no_bar();
+    f.x_label("Row");
+    Ok(f)
+}
+
+/// Where stripe `s` of the rows begins.
+fn start(rows: usize, stripes: usize, s: usize) -> usize {
+    if stripes == 0 {
+        return 0;
+    }
+    let at: usize = s *% rows / stripes;
+    if at < rows { at } else { rows }
+}
+
+/// The ends of the stripes, where row 1 reaches from 0.5 to 1.5.
+fn row_edges(rows: usize, stripes: usize) -> Result<Vec<f64>, Error>
+    uses alloc
+{
+    let mut x: Vec<f64> = vec_new();
+    push(&mut x, 0.5)?;
+    for s in 0..stripes {
+        push(&mut x, 0.5 + start(rows, stripes, s +% 1) as% f64)?;
+    }
+    Ok(x)
+}
+
+/// The shares of missing values in the stripes, from the lowest line up.
+fn darkness(h: &Holes, own: &[usize], stripes: usize) -> Result<Vec<f64>, Error>
+    uses alloc
+{
+    let mut z: Vec<f64> = vec_new();
+    let n = own.len();
+    for a in 0..n {
+        let j = own[n - 1 - a];
+        for s in 0..stripes {
+            let from = start(h.rows, stripes, s);
+            let to = start(h.rows, stripes, s +% 1);
+            push(&mut z, share(&h, j, from, to))?;
+        }
+    }
+    Ok(z)
+}
+
+fn share(h: &Holes, j: usize, from: usize, to: usize) -> f64 {
+    if from >= to {
+        return 0.0;
+    }
+    let mut n: usize = 0;
+    for i in from..to {
+        if is_missing(&h, i, j) {
+            n = n +% 1;
+        }
+    }
+    n as% f64 / (to - from) as% f64
+}
+
+/// The names from the lowest line up, with the shares of missing values.
+fn names_into(f: &mut Figure, h: &Holes, own: &[usize], all: &[usize]) -> Result<(), Error>
+    uses alloc
+{
+    let n = own.len();
+    for a in 0..n {
+        let j = own[n - 1 - a];
+        let mut b = Buffer::new();
+        if j < h.names.len() {
+            let name = brief(&h.names[j], 24)?;
+            b.text(&name);
+        }
+        b.text(" (");
+        percent(&mut b, of(&all, j), h.rows);
+        b.text(")");
+        let text = b.finish()?;
+        f.y_name(&text);
+    }
+    Ok(())
+}
+
+fn say_map(f: &mut Figure, h: &Holes, all: usize, shown: usize, full: usize)
+    uses alloc
+{
+    let mut b = Buffer::new();
+    counted(&mut b, h.rows, "row");
+    b.text(", ");
+    percent(&mut b, full, h.rows);
+    b.text(" complete");
+    if shown < all {
+        b.text(", ");
+        count(&mut b, shown);
+        b.text(" of ");
+        counted(&mut b, all, "variable");
+    }
+    b.text(", missing dark");
+    title_from(&mut f, b);
+}
+
+fn describe_map(f: &mut Figure, h: &Holes, all: &[usize], shown: usize, o: MissingOptions)
+    uses alloc
+{
+    let n = complete(&h);
+    if o.stated {
+        say_map(&mut f, &h, all.len(), shown, n);
+    }
+    let mut b = Buffer::new();
+    b.text("Missing values are dark. Of ");
+    counted(&mut b, h.missing.len(), "value");
+    b.text(", ");
+    count(&mut b, sum(&all));
+    b.text(" are missing, in ");
+    count(&mut b, with_any(&all));
+    b.text(" of ");
+    counted(&mut b, all.len(), "variable");
+    b.text(". Of ");
+    counted(&mut b, h.rows, "row");
+    b.text(", ");
+    count(&mut b, n);
+    b.text(" miss nothing. The shares after the names are those of missing values.");
+    if shown < all.len() {
+        b.text(" Only the ");
+        count(&mut b, shown);
+        b.text(" variables with the most missing values are shown.");
+    }
+    if h.rows > o.stripes && o.stripes > 0 {
+        b.text(" Each stripe stands for about ");
+        count(&mut b, h.rows / o.stripes);
+        b.text(" rows and is as dark as the share of them that miss the value.");
+    }
+    tell_all(&mut f, b);
+}
+
+/// How many rows miss both of two variables.
+fn both(h: &Holes, a: usize, b: usize) -> usize {
+    let mut n: usize = 0;
+    for i in 0..h.rows {
+        if is_missing(&h, i, a) && is_missing(&h, i, b) {
+            n = n +% 1;
+        }
+    }
+    n
+}
+
+fn drawn_pairs(t: Theme, h: &Holes, c: &Cells, any: usize, stated: bool) -> Result<Figure, Error>
+    uses alloc
+{
+    let mut f = Figure::new(t);
+    describe_pairs(&mut f, &h, any, c.rows.len(), stated);
+    if c.rows.len() == 0 {
+        blank(&mut f, "No missing values");
+        return Ok(f);
+    }
+    let look = Shading { map: Map::Blue, reversed: true, diverging: false, low: 0.0, high: 1.0 };
+    let written = cells_on(&mut f, &c, look, "Share also missing")?;
+    Ok(f)
+}
+
+pub fn missing_together(h: &Holes, o: MissingOptions) -> Result<Figure, Error> {
+    checked(&h)?;
+    let all = totals(&h)?;
+    let own = chosen(&all, o.most, false)?;
+    let cells = pairs(&h, &own, &all)?;
+    let any = with_any(&all);
+    let mut t = o.theme;
+    if o.grow && own.len() > 8 {
+        t.width = page_width(&t);
+    }
+    let mut f = drawn_pairs(t, &h, &cells, any, o.stated)?;
+    if !o.grow || own.len() == 0 {
+        return Ok(f);
+    }
+    for round in 0..3usize {
+        let changed = squared(&mut f, own.len(), own.len())?;
+        if !changed {
+            return Ok(f);
+        }
+        t = f.theme;
+        f = drawn_pairs(t, &h, &cells, any, o.stated)?;
+    }
+    Ok(f)
+}
+
+fn pairs(h: &Holes, own: &[usize], all: &[usize]) -> Result<Cells, Error>
+    uses alloc
+{
+    let mut out = Cells { rows: vec_new(), cols: vec_new(), values: vec_new(), texts: vec_new() };
+    for a in 0..own.len() {
+        let i = own[a];
+        if i < h.names.len() {
+            let name = brief(&h.names[i], 24)?;
+            let mut b = Buffer::new();
+            b.text(&name);
+            b.text(" (");
+            count(&mut b, of(&all, i));
+            b.text(")");
+            push(&mut out.rows, b.finish()?)?;
+            push(&mut out.cols, name)?;
+        }
+    }
+    for a in 0..own.len() {
+        for c in 0..own.len() {
+            one_pair(&mut out, &h, own[a], own[c], of(&all, own[a]))?;
+        }
+    }
+    Ok(out)
+}
+
+/// Of the `whole` rows that miss `i`, the share that also miss `j`. The diagonal stays empty.
+fn one_pair(out: &mut Cells, h: &Holes, i: usize, j: usize, whole: usize) -> Result<(), Error>
+    uses alloc
+{
+    let mut b = Buffer::new();
+    if i == j {
+        push(&mut out.values, 0.0 / 0.0)?;
+    } else {
+        let part = both(&h, i, j);
+        push(&mut out.values, part as% f64 / max(whole as% f64, 1.0))?;
+        percent_by(&mut b, part, whole, false);
+    }
+    push(&mut out.texts, b.finish()?)
+}
+
+fn describe_pairs(f: &mut Figure, h: &Holes, any: usize, shown: usize, stated: bool)
+    uses alloc
+{
+    let all = h.names.len();
+    if stated {
+        let mut b = Buffer::new();
+        counted(&mut b, h.rows, "row");
+        b.text(", ");
+        count(&mut b, any);
+        b.text(" of ");
+        counted(&mut b, all, "variable");
+        b.text(" with missing values");
+        if shown < any {
+            b.text(", ");
+            count(&mut b, shown);
+            b.text(" shown");
+        }
+        title_from(&mut f, b);
+    }
+    f.y_label("Missing");
+    f.x_label("Also missing");
+    let mut b = Buffer::new();
+    b.text(
+        "Of the rows that miss the variable on the left, the share that also miss the one below. ",
+    );
+    b.text("The numbers after the names are those of the rows that miss the variable. ");
+    count(&mut b, if all >= any { all - any } else { 0 });
+    b.text(" of ");
+    counted(&mut b, all, "variable");
+    b.text(" miss no value and are left out.");
+    if shown < any {
+        b.text(" Of the others, the ");
+        count(&mut b, shown);
+        b.text(" with the most missing values are shown.");
+    }
+    tell_all(&mut f, b);
+}

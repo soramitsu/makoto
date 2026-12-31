@@ -1,0 +1,367 @@
+use learn_sequence_decoder::{Context, Decoder, Head};
+use learn_sequence_rows::Row;
+use learn_sequence_rule::Operand;
+use learn_sequence_test::Test;
+
+// Tests on the current row, the encoder context and the complete position.
+
+/// The absent base of `at_least`.
+pub const ZERO: Operand = Operand { kind: 4, value: 0 };
+
+/// The byte test of a condition that has none.
+pub const UNUSED: Test = Test {
+    kind: 0,
+    a: Operand { kind: 0, value: 0 },
+    b: Operand { kind: 0, value: 0 },
+    bit: 0,
+};
+
+/// No coefficients.
+pub const FLAT: [u8; 12] = [0; 12];
+
+/// The test that the first position passes. Leaves have it too, where it means nothing.
+pub const FIRST: Condition = Condition {
+    kind: 4,
+    byte: UNUSED,
+    feature: ZERO,
+    modulus: 0,
+    remainder: 0,
+    weights: FLAT,
+    offset: 0,
+};
+
+/// One test. `byte`, `modulo`, `deadline`, `at_least`, `at` and `position_bit` make them.
+#[derive(Copy)]
+pub struct Condition {
+    /// 0 for a byte test, 1 for the remainder of a byte, 2 for a deadline that is an affine function
+    /// of the bytes, 3 for a position threshold with one byte or none, 4 for an exact position, and
+    /// 5 for a bit of the full position.
+    pub kind: u8,
+    pub byte: Test,
+    /// The byte with the remainder, or the base of a threshold, which can be `ZERO`.
+    pub feature: Operand,
+    pub modulus: u8,
+    pub remainder: u8,
+    /// The coefficients of a deadline for the four context bytes and then the eight channels.
+    pub weights: [u8; 12],
+    /// What is added to a deadline or to a threshold, the exact position, or the number of the bit.
+    pub offset: usize,
+}
+
+/// A test of bytes. It sees the low byte of the position.
+pub fn byte(test: Test) -> Condition
+    ensures result.kind == 0;
+
+example byte(
+    Test { kind: 0, a: Operand { kind: 1, value: 0 }, b: Operand { kind: 0, value: 7 }, bit: 0 },
+) == Condition {
+    kind: 0,
+    byte: Test {
+        kind: 0,
+        a: Operand { kind: 1, value: 0 },
+        b: Operand { kind: 0, value: 7 },
+        bit: 0,
+    },
+    feature: ZERO,
+    modulus: 0,
+    remainder: 0,
+    weights: FLAT,
+    offset: 0,
+};
+example byte(
+    Test { kind: 0, a: Operand { kind: 1, value: 0 }, b: Operand { kind: 0, value: 7 }, bit: 0 },
+) != Condition {
+    kind: 1,
+    byte: Test {
+        kind: 0,
+        a: Operand { kind: 1, value: 0 },
+        b: Operand { kind: 0, value: 7 },
+        bit: 0,
+    },
+    feature: ZERO,
+    modulus: 0,
+    remainder: 0,
+    weights: FLAT,
+    offset: 0,
+};
+
+/// Stop when a byte of the row or of the context has this remainder.
+pub fn modulo(feature: Operand, modulus: u8, remainder: u8) -> Condition
+    ensures result.kind == 1 && result.modulus == modulus && result.remainder == remainder;
+
+example modulo(Operand { kind: 1, value: 0 }, 7, 3) == Condition {
+    kind: 1,
+    byte: UNUSED,
+    feature: Operand { kind: 1, value: 0 },
+    modulus: 7,
+    remainder: 3,
+    weights: FLAT,
+    offset: 0,
+};
+example modulo(Operand { kind: 1, value: 0 }, 7, 3) != Condition {
+    kind: 1,
+    byte: UNUSED,
+    feature: Operand { kind: 1, value: 0 },
+    modulus: 7,
+    remainder: 4,
+    weights: FLAT,
+    offset: 0,
+};
+
+/// Stop when the full position reaches `offset` plus the weighted bytes. Coefficients beyond the
+/// active widths must be zero.
+pub fn deadline(weights: [u8; 12], offset: usize) -> Condition
+    ensures result.kind == 2 && result.offset == offset;
+
+example deadline([2, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0], 5) == Condition {
+    kind: 2,
+    byte: UNUSED,
+    feature: ZERO,
+    modulus: 0,
+    remainder: 0,
+    weights: [2, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0],
+    offset: 5,
+};
+example deadline([2, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0], 5) != Condition {
+    kind: 2,
+    byte: UNUSED,
+    feature: ZERO,
+    modulus: 0,
+    remainder: 0,
+    weights: [2, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0],
+    offset: 6,
+};
+
+/// Stop when the full position reaches `offset` plus the base.
+pub fn at_least(base: Operand, offset: usize) -> Condition
+    ensures result.kind == 3 && result.offset == offset;
+
+example at_least(Operand { kind: 2, value: 1 }, 5) == Condition {
+    kind: 3,
+    byte: UNUSED,
+    feature: Operand { kind: 2, value: 1 },
+    modulus: 0,
+    remainder: 0,
+    weights: FLAT,
+    offset: 5,
+};
+example at_least(Operand { kind: 2, value: 1 }, 5) != Condition {
+    kind: 3,
+    byte: UNUSED,
+    feature: Operand { kind: 2, value: 1 },
+    modulus: 0,
+    remainder: 0,
+    weights: FLAT,
+    offset: 6,
+};
+
+/// Stop at one position.
+pub fn at(position: usize) -> Condition
+    ensures result.kind == 4 && result.offset == position;
+
+example at(5) == Condition {
+    kind: 4,
+    byte: UNUSED,
+    feature: ZERO,
+    modulus: 0,
+    remainder: 0,
+    weights: FLAT,
+    offset: 5,
+};
+example at(5) != Condition {
+    kind: 4,
+    byte: UNUSED,
+    feature: ZERO,
+    modulus: 0,
+    remainder: 0,
+    weights: FLAT,
+    offset: 6,
+};
+
+/// Stop when a bit of the full position is set.
+pub fn position_bit(i: u8) -> Condition
+    ensures result.kind == 5 && result.offset == i as usize;
+
+example position_bit(5) == Condition {
+    kind: 5,
+    byte: UNUSED,
+    feature: ZERO,
+    modulus: 0,
+    remainder: 0,
+    weights: FLAT,
+    offset: 5,
+};
+example position_bit(5) != Condition {
+    kind: 5,
+    byte: UNUSED,
+    feature: ZERO,
+    modulus: 0,
+    remainder: 0,
+    weights: FLAT,
+    offset: 6,
+};
+
+impl Condition {
+    /// Whether the operands exist for these widths and no deadline exceeds the machine range.
+    pub fn valid(self, width: usize, channels: usize) -> bool
+        ensures self.kind > 5 ==> !result
+        ensures self.kind == 5 && self.offset > 63 ==> !result;
+
+    /// Whether the first positive position can be computed from the initial row alone, for a valid
+    /// test and decoder. A channel may be used if its update is an exact copy, regardless of the
+    /// updates of the others. The context is constant. The low position byte changes and wraps.
+    pub fn can_precompute(self, decoder: &Decoder, width: usize) -> bool
+        ensures self.kind > 5 ==> !result;
+
+    /// The position that a deadline or a threshold names for a row.
+    pub fn due(self, row: Row, context: Context, index: usize) -> usize
+        ensures self.kind > 3 ==> result == self.offset;
+
+    pub fn matches(self, row: Row, context: Context, index: usize) -> bool
+        ensures self.kind > 5 ==> !result
+        ensures self.kind == 4 ==> result == (index == self.offset);
+
+    pub fn same(self, other: Condition) -> bool
+        ensures self.kind != other.kind ==> !result;
+}
+
+example Condition::valid(
+    Condition {
+        kind: 5,
+        byte: UNUSED,
+        feature: ZERO,
+        modulus: 0,
+        remainder: 0,
+        weights: FLAT,
+        offset: 63,
+    },
+    1,
+    1,
+) == true;
+example Condition::valid(
+    Condition {
+        kind: 5,
+        byte: UNUSED,
+        feature: ZERO,
+        modulus: 0,
+        remainder: 0,
+        weights: FLAT,
+        offset: 64,
+    },
+    1,
+    1,
+) != true;
+example Condition::can_precompute(
+    FIRST,
+    Decoder { length: Head { weights: [], bias: 0 }, initial: [], transition: [] },
+    0,
+) == true;
+example Condition::can_precompute(
+    Condition {
+        kind: 6,
+        byte: UNUSED,
+        feature: ZERO,
+        modulus: 0,
+        remainder: 0,
+        weights: FLAT,
+        offset: 0,
+    },
+    Decoder { length: Head { weights: [], bias: 0 }, initial: [], transition: [] },
+    0,
+) != true;
+example Condition::due(
+    Condition {
+        kind: 2,
+        byte: UNUSED,
+        feature: ZERO,
+        modulus: 0,
+        remainder: 0,
+        weights: [2, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0],
+        offset: 5,
+    },
+    Row { bytes: [3, 0, 0, 0, 0, 0, 0, 0], width: 1 },
+    [4, 0, 0, 0],
+    0,
+) == 16;
+example Condition::due(
+    Condition {
+        kind: 4,
+        byte: UNUSED,
+        feature: ZERO,
+        modulus: 0,
+        remainder: 0,
+        weights: FLAT,
+        offset: 5,
+    },
+    Row { bytes: [3, 0, 0, 0, 0, 0, 0, 0], width: 1 },
+    [4, 0, 0, 0],
+    0,
+) != 16;
+example Condition::matches(
+    Condition {
+        kind: 4,
+        byte: UNUSED,
+        feature: ZERO,
+        modulus: 0,
+        remainder: 0,
+        weights: FLAT,
+        offset: 300,
+    },
+    Row { bytes: [3, 0, 0, 0, 0, 0, 0, 0], width: 1 },
+    [0, 0, 0, 0],
+    300,
+) == true;
+example Condition::matches(
+    Condition {
+        kind: 4,
+        byte: UNUSED,
+        feature: ZERO,
+        modulus: 0,
+        remainder: 0,
+        weights: FLAT,
+        offset: 300,
+    },
+    Row { bytes: [3, 0, 0, 0, 0, 0, 0, 0], width: 1 },
+    [0, 0, 0, 0],
+    44,
+) != true;
+example Condition::same(
+    Condition {
+        kind: 4,
+        byte: UNUSED,
+        feature: ZERO,
+        modulus: 0,
+        remainder: 0,
+        weights: FLAT,
+        offset: 5,
+    },
+    Condition {
+        kind: 4,
+        byte: UNUSED,
+        feature: ZERO,
+        modulus: 0,
+        remainder: 0,
+        weights: FLAT,
+        offset: 5,
+    },
+) == true;
+example Condition::same(
+    Condition {
+        kind: 4,
+        byte: UNUSED,
+        feature: ZERO,
+        modulus: 0,
+        remainder: 0,
+        weights: FLAT,
+        offset: 5,
+    },
+    Condition {
+        kind: 5,
+        byte: UNUSED,
+        feature: ZERO,
+        modulus: 0,
+        remainder: 0,
+        weights: FLAT,
+        offset: 5,
+    },
+) != true;

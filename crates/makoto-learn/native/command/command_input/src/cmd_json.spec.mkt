@@ -1,0 +1,152 @@
+use cmd_value::{Node, Value};
+use ml_buffer::Buffer;
+use ml_text::Span;
+
+/// Why a text is not JSON. The names and the positions are those of `serde_json` 1.0.154, whose
+/// messages reach the user.
+#[derive(Copy)]
+pub enum Reason {
+    EndInList,
+    EndInMap,
+    EndInText,
+    EndInValue,
+    Colon,
+    ListComma,
+    MapComma,
+    Word,
+    Something,
+    Escape,
+    Number,
+    Range,
+    Unicode,
+    Control,
+    Key,
+    Surrogate,
+    TrailingComma,
+    Trailing,
+    HexEnd,
+    Depth,
+    /// The text has more values than the caller allows. `serde_json` has no such limit.
+    Count,
+    /// A reservation was refused.
+    Memory,
+}
+
+#[derive(Copy)]
+pub struct Refusal {
+    pub reason: Reason,
+    /// The offset that the line and the column are counted from.
+    pub at: usize,
+    /// How far the column stands before that offset.
+    pub back: usize,
+}
+
+/// Read one JSON text of at most `most` values. The result has the form of a decoded message.
+/// Strings are unescaped. An integer is a `u64` or a negative `i64` where one of them holds it,
+/// and any other number keeps its spelling. A map keeps repeated keys, of which the last one
+/// counts, as in `serde_json`.
+pub fn parse(s: &[u8], most: usize) -> Result<Value, Refusal>
+    uses alloc
+    ensures most == 0 ==> is_err(result);
+
+example parse("[", 9) == Err(Refusal { reason: Reason::EndInList, at: 1, back: 0 });
+example parse("1", 0) != Ok(Value { bytes: [], nodes: [] });
+
+/// `parse` for a caller that reads the spelling of numbers. One like `1e999` is no error here.
+pub fn parse_any(s: &[u8], most: usize) -> Result<Value, Refusal>
+    uses alloc
+    ensures most == 0 ==> is_err(result);
+
+example parse_any("[", 9) == Err(Refusal { reason: Reason::EndInList, at: 1, back: 0 });
+example parse_any("1", 0) != Ok(Value { bytes: [], nodes: [] });
+
+/// What a text has before its first syntax error.
+pub struct Start {
+    /// The finished values, and the lists and maps around the error. The nodes of the latter do
+    /// not know their entries yet.
+    pub value: Value,
+    /// The nodes of the lists and maps around the error, the outermost first.
+    pub open: Vec<usize>,
+    /// The key that was read last, when it still has no value.
+    pub key: Option<Span>,
+}
+
+/// Read a text up to its first syntax error, or up to its end. `serde_json` checks each value as
+/// soon as it has read it, so an error of another kind before that place is the one it reports.
+pub fn start(s: &[u8], most: usize) -> Start
+    uses alloc
+    ensures most == 0 ==> result.value.nodes.len() == 0;
+
+example start("[", 0) == Start { value: Value { bytes: [], nodes: [] }, open: [], key: None };
+example start("[", 0) != Start {
+    value: Value {
+        bytes: [],
+        nodes: [
+            Node {
+                tag: 7,
+                key: Span { start: 0, end: 0 },
+                at: Span { start: 0, end: 0 },
+                count: 0,
+                next: 1,
+            },
+        ],
+    },
+    open: [],
+    key: None,
+};
+
+/// The message of `serde_json` for a refusal of the text `s`.
+pub fn explain(s: &[u8], why: Refusal, b: &mut Buffer)
+    uses alloc
+    ensures b.data.len() >= old(b).data.len();
+
+example explain(
+    "",
+    Refusal { reason: Reason::Colon, at: 0, back: 0 },
+    Buffer { data: [], full: true } => Buffer { data: [], full: true },
+);
+example explain(
+    "",
+    Refusal { reason: Reason::Colon, at: 0, back: 0 },
+    Buffer { data: [65], full: false } => Buffer { data: [], full: false },
+) forbids ();
+
+/// The position after the first `at` bytes of `s` in the form of those messages, as in
+/// ` at line 1 column 3`.
+pub fn place(s: &[u8], at: usize, b: &mut Buffer)
+    uses alloc
+    ensures b.data.len() >= old(b).data.len();
+
+example place("", 0, Buffer { data: [], full: true } => Buffer { data: [], full: true });
+example place(
+    "",
+    0,
+    Buffer { data: [65], full: false } => Buffer { data: [], full: false },
+) forbids ();
+
+/// The value of the last entry `key` of the map at node `k`.
+pub fn member(v: &Value, k: usize, key: &[u8]) -> Option<usize>
+    ensures match result {
+        Some(i) => i < v.nodes.len(),
+        None => true,
+    };
+
+example member(Value { bytes: [], nodes: [] }, 0, "a") == None;
+example member(Value { bytes: [], nodes: [] }, 0, "a") != Some(1);
+
+/// Append the value at node `k` to a message. The entries of a map are sorted, and the last of
+/// several with one key stays. `b` is marked as full when a reservation is refused.
+pub fn put(v: &Value, k: usize, b: &mut Buffer)
+    uses alloc
+    ensures b.data.len() >= old(b).data.len();
+
+example put(
+    Value { bytes: [], nodes: [] },
+    0,
+    Buffer { data: [], full: false } => Buffer { data: [0], full: false },
+);
+example put(
+    Value { bytes: [], nodes: [] },
+    0,
+    Buffer { data: [65], full: false } => Buffer { data: [], full: false },
+) forbids ();

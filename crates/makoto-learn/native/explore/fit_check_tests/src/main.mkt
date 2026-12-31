@@ -1,0 +1,281 @@
+mod ml_error;
+mod ml_fit;
+mod ml_fit_distance;
+mod ml_fit_family;
+mod ml_fit_points;
+mod ml_fit_rank;
+mod ml_fit_result;
+mod ml_fit_sample;
+mod ml_fitness;
+mod ml_infer;
+mod ml_vec;
+
+use ml_error::Error;
+use ml_fit::fit;
+use ml_fit_distance::distances;
+use ml_fit_family::Family;
+use ml_fit_points::{Points, probability_points, quantile_points};
+use ml_fit_rank::{CONTINUOUS, COUNTS, Ranking, rank};
+use ml_fit_result::{Fit, Outcome, Reason};
+use ml_fit_sample::exact;
+use ml_fitness::{Plan, drawn, fitness};
+use ml_infer::{Reference, Test};
+
+/// Answers requests from the standard input until it ends. Each begins with a byte for its kind,
+/// a byte for the family and four numbers `n, a, b, c`, and `n` numbers follow. Every answer
+/// begins with how many numbers it has.
+///
+/// | kind | answer |
+/// |---|---|
+/// | 1 | the three distances from the family with the parameters `a, b, c` |
+/// | 2 | the tests after a fit, with `a` draws and the seed `b` |
+/// | 3 | the quantile points after a fit, with the level `a` |
+/// | 4 | the probability points |
+/// | 5 | the ranking of all continuous families, or of counts for `a = 1` |
+/// | 6 | `a` random numbers from a fit, with the seed `b` |
+fn main() -> u8
+    uses io, alloc
+{
+    for _request in 0..u64::MAX {
+        match read_byte() {
+            None => {
+                return 0;
+            }
+            Some(kind) => {
+                let which = byte();
+                let n = number();
+                let a = number();
+                let b = number();
+                let c = number();
+                match answer(kind, which, n as% u64, [a, b, c]) {
+                    Ok(v) => show_all(&v),
+                    // No answer has this length.
+                    Err(_) => show(-1.0),
+                }
+            }
+        }
+    }
+    0
+}
+
+fn show_all(v: &[f64])
+    uses io
+{
+    show(v.len() as% f64);
+    for i in 0..v.len() {
+        show(v[i]);
+    }
+}
+
+fn answer(kind: u8, which: u8, n: u64, a: [f64; 3]) -> Result<Vec<f64>, Error>
+    uses io, alloc
+{
+    let xs = numbers(n)?;
+    if kind == 1 {
+        let d = distances(family(which), a, &xs)?;
+        let v: [f64; 3] = [d.kolmogorov, d.cramer, d.anderson];
+        return ml_vec::copied(&v);
+    }
+    let s = exact(&xs)?;
+    if kind == 5 {
+        let counts = COUNTS;
+        let continuous = CONTINUOUS;
+        let r = if a[0] == 1.0 {
+            rank(&counts, &s, ml_fit::options())?
+        } else {
+            rank(&continuous, &s, ml_fit::options())?
+        };
+        return ranked(&r);
+    }
+    let f = fit(family(which), &s, ml_fit::options())?;
+    match kind {
+        2 => tested(&f, &xs, Plan { draws: a[0] as% usize, seed: a[1] as% u64, most_steps: 200 }),
+        3 => pointed(quantile_points(&f, &xs, a[0])?),
+        4 => pointed(probability_points(&f, &xs, a[0])?),
+        _ => drawn(&f, a[0] as% usize, a[1] as% u64),
+    }
+}
+
+/// The estimates, the statistics, their probabilities, how many draws were used and how many
+/// failed, and 1 for each test that names random draws as its reference and has its own numbers.
+fn tested(f: &Fit, xs: &[f64], p: Plan) -> Result<Vec<f64>, Error>
+    uses alloc
+{
+    let g = fitness(&f, &xs, p)?;
+    let mut v = ml_vec::copied(&f.estimates)?;
+    ml_vec::push(&mut v, g.kolmogorov.statistic)?;
+    ml_vec::push(&mut v, g.cramer.statistic)?;
+    ml_vec::push(&mut v, g.anderson.statistic)?;
+    ml_vec::push(&mut v, g.kolmogorov.p_value)?;
+    ml_vec::push(&mut v, g.cramer.p_value)?;
+    ml_vec::push(&mut v, g.anderson.p_value)?;
+    ml_vec::push(&mut v, g.draws as% f64)?;
+    ml_vec::push(&mut v, g.failed as% f64)?;
+    ml_vec::push(
+        &mut v,
+        if is_simulated(&g.kolmogorov) && is_simulated(&g.anderson) { 1.0 } else { 0.0 },
+    )?;
+    Ok(v)
+}
+
+fn is_simulated(t: &Test) -> bool {
+    match t.reference {
+        Reference::Simulated => true,
+        _ => false,
+    }
+}
+
+fn pointed(p: Points) -> Result<Vec<f64>, Error>
+    uses alloc
+{
+    let mut v: Vec<f64> = vec_new();
+    ml_vec::extend(&mut v, &p.expected)?;
+    ml_vec::extend(&mut v, &p.seen)?;
+    ml_vec::extend(&mut v, &p.low)?;
+    ml_vec::extend(&mut v, &p.high)?;
+    Ok(v)
+}
+
+/// How many families have estimates and whether the best is hardly better, and for each family its
+/// number, its AIC, the criterion, the difference, the share and 1 if it cannot have the numbers.
+fn ranked(r: &Ranking) -> Result<Vec<f64>, Error>
+    uses alloc
+{
+    let mut v: Vec<f64> = vec_new();
+    ml_vec::push(&mut v, r.ranked as% f64)?;
+    ml_vec::push(&mut v, if r.hardly_better { 1.0 } else { 0.0 })?;
+    for i in 0..r.candidates.len() {
+        if i < r.candidates.len() {
+            let c = r.candidates[i];
+            ml_vec::push(&mut v, number_of(c.fit.family))?;
+            ml_vec::push(&mut v, c.fit.aic)?;
+            ml_vec::push(&mut v, c.criterion)?;
+            ml_vec::push(&mut v, c.difference)?;
+            ml_vec::push(&mut v, c.share)?;
+            ml_vec::push(&mut v, impossible(c.fit.outcome))?;
+        }
+    }
+    Ok(v)
+}
+
+fn impossible(o: Outcome) -> f64 {
+    match o {
+        Outcome::Without(r) => match r {
+            Reason::Impossible => 1.0,
+            _ => 0.0,
+        },
+        _ => 0.0,
+    }
+}
+
+fn number_of(f: Family) -> f64 {
+    match f {
+        Family::Normal => 1.0,
+        Family::LogNormal => 2.0,
+        Family::Exponential => 3.0,
+        Family::Gamma => 4.0,
+        Family::Beta => 5.0,
+        Family::ChiSquared => 6.0,
+        Family::Student => 7.0,
+        Family::Fisher => 8.0,
+        Family::Uniform => 9.0,
+        Family::Binomial(_) => 10.0,
+        Family::Poisson => 11.0,
+        _ => later_number(f),
+    }
+}
+
+fn later_number(f: Family) -> f64 {
+    match f {
+        Family::Weibull => 12.0,
+        Family::Logistic => 13.0,
+        Family::Laplace => 14.0,
+        Family::Gumbel => 15.0,
+        Family::GumbelSmallest => 16.0,
+        Family::Pareto => 17.0,
+        Family::Cauchy => 18.0,
+        Family::InverseGaussian => 19.0,
+        Family::ExtremeValue => 20.0,
+        Family::NegativeBinomial => 21.0,
+        _ => 22.0,
+    }
+}
+
+fn family(which: u8) -> Family {
+    match which {
+        1 => Family::Normal,
+        2 => Family::LogNormal,
+        3 => Family::Exponential,
+        4 => Family::Gamma,
+        5 => Family::Beta,
+        6 => Family::ChiSquared,
+        7 => Family::Student,
+        8 => Family::Fisher,
+        9 => Family::Uniform,
+        10 => Family::Binomial(40),
+        11 => Family::Poisson,
+        12 => Family::Weibull,
+        _ => family_after(which),
+    }
+}
+
+fn family_after(which: u8) -> Family {
+    match which {
+        13 => Family::Logistic,
+        14 => Family::Laplace,
+        15 => Family::Gumbel,
+        16 => Family::GumbelSmallest,
+        17 => Family::Pareto,
+        18 => Family::Cauchy,
+        19 => Family::InverseGaussian,
+        20 => Family::ExtremeValue,
+        21 => Family::NegativeBinomial,
+        _ => Family::Geometric,
+    }
+}
+
+fn numbers(n: u64) -> Result<Vec<f64>, Error>
+    uses io, alloc
+{
+    let mut r: Vec<f64> = vec_new();
+    for _i in 0..n {
+        ml_vec::push(&mut r, number())?;
+    }
+    Ok(r)
+}
+
+fn byte() -> u8
+    uses io
+{
+    match read_byte() {
+        Some(b) => b,
+        None => 0,
+    }
+}
+
+fn word() -> u64
+    uses io
+{
+    let mut b: u64 = 0;
+    for _i in 0..8u32 {
+        b = (b <<% 8) | (byte() as u64);
+    }
+    b
+}
+
+fn number() -> f64
+    uses io
+{
+    f64_from_bits(word())
+}
+
+fn show(x: f64)
+    uses io
+{
+    let b: u64 = f64_to_bits(x);
+    let mut out: [u8; 8] = [0; 8];
+    for i in 0..8usize {
+        out[i] = ((b >> (56 - 8 * (i as u32))) & 0xff) as u8;
+    }
+    print_bytes(&out);
+}

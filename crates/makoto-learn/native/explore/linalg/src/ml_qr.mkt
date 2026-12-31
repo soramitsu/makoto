@@ -1,0 +1,508 @@
+use ml_linalg::{divide, least, negate, rank_tolerance};
+use ml_matrix::{copied, identity, is_valid, take, zeros};
+use ml_matrix_cells::{cell_fits, copy, rows_fit, strip_fits};
+use ml_matrix_columns::{norm_one, scale_rows};
+use ml_matrix_gram::row_gram;
+use ml_matrix_triangular::upper_many;
+use ml_real::{frexp, ldexp};
+use ml_reflect::{fill_columns, form_blocks, reduce};
+use ml_vec::{filled, row_fits};
+use ml_vector::{all_finite, largest_abs, norm};
+
+/// Make the diagonal of `R` positive. Row `j` changes its sign with column `j` of `Q`.
+fn settle_signs(a: &mut [f64], m: usize, n: usize, signs: &mut [f64])
+    requires a.len() == m * n && signs.len() <= m && signs.len() <= n
+{
+    for j in 0..signs.len() {
+        proof {
+            row_fits(j as int, m as int, n as int);
+        }
+        if a[j * n + j] < 0.0 {
+            signs[j] = -1.0;
+            negate(&mut a[j * n + j..j * n + n]);
+        } else {
+            signs[j] = 1.0;
+        }
+    }
+}
+
+fn assembled(
+    factors: Matrix,
+    blocks: Matrix,
+    signs: Vec<f64>,
+    order: Vec<usize>,
+    m: usize,
+    n: usize,
+) -> Result<Qr, Error>
+    requires shaped(factors, m as int, n as int) && order.len() == n
+    requires shaped(blocks, signs.len(), 32) && least_of(signs.len(), m as int, n as int)
+    ensures match result {
+        Ok(f) => factors_of(f, m as int, n as int),
+        Err(_) => true,
+    }
+{
+    if !all_finite(&factors.data) || !all_finite(&blocks.data) {
+        return Err(Error::Domain);
+    }
+    Ok(Qr { factors: factors, blocks: blocks, signs: signs, order: order })
+}
+
+/// `a` is a copy of the matrix.
+fn factored(a: Matrix, m: usize, n: usize, k: usize) -> Result<Qr, Error>
+    uses alloc
+    requires shaped(a, m as int, n as int) && least_of(k as int, m as int, n as int)
+    ensures match result {
+        Ok(f) => factors_of(f, m as int, n as int),
+        Err(_) => true,
+    }
+{
+    let mut r = a;
+    let mut blocks = zeros(k, 32)?;
+    reduce(&mut r.data, m, n, k, &mut blocks.data)?;
+    let mut signs = filled(k, 0.0)?;
+    settle_signs(&mut r.data, m, n, &mut signs);
+    let order = ml_vec::identity(n)?;
+    proof {
+        assert shaped(r, m as int, n as int);
+        assert shaped(blocks, k as int, 32);
+    }
+    assembled(r, blocks, signs, order, m, n)
+}
+
+pub fn factor(a: &Matrix) -> Result<Qr, Error> {
+    if !is_valid(&a) {
+        return Err(Error::Shape);
+    }
+    if !all_finite(&a.data) {
+        return Err(Error::Domain);
+    }
+    let r = copied(&a)?;
+    factored(r, a.rows, a.cols, least(a.rows, a.cols))
+}
+
+fn factored_pivoted(a: Matrix, m: usize, n: usize, k: usize) -> Result<Qr, Error>
+    uses alloc
+    requires shaped(a, m as int, n as int) && least_of(k as int, m as int, n as int)
+    ensures match result {
+        Ok(f) => factors_of(f, m as int, n as int),
+        Err(_) => true,
+    }
+{
+    let mut r = a;
+    let mut order = ml_vec::identity(n)?;
+    let mut taus = filled(k, 0.0)?;
+    ml_qr_pivot::reduce(&mut r.data, m, n, &mut order, &mut taus)?;
+    let mut blocks = zeros(k, 32)?;
+    form_blocks(&r.data, m, n, k, &taus, &mut blocks.data)?;
+    let mut signs = filled(k, 0.0)?;
+    settle_signs(&mut r.data, m, n, &mut signs);
+    proof {
+        assert shaped(r, m as int, n as int);
+        assert shaped(blocks, k as int, 32);
+    }
+    assembled(r, blocks, signs, order, m, n)
+}
+
+pub fn factor_pivoted(a: &Matrix) -> Result<Qr, Error> {
+    if !is_valid(&a) {
+        return Err(Error::Shape);
+    }
+    if !all_finite(&a.data) {
+        return Err(Error::Domain);
+    }
+    let r = copied(&a)?;
+    factored_pivoted(r, a.rows, a.cols, least(a.rows, a.cols))
+}
+
+// Results from the factors
+
+/// Whether the parts of `f` fit together.
+fn sound(f: &Qr) -> bool
+    ensures result ==> factors_of(f, f.factors.rows as int, f.factors.cols as int)
+{
+    if !is_valid(&f.factors) || !is_valid(&f.blocks) {
+        return false;
+    }
+    if f.blocks.cols != 32 || f.signs.len() != f.blocks.rows || f.order.len() != f.factors.cols {
+        return false;
+    }
+    f.blocks.rows == least(f.factors.rows, f.factors.cols)
+}
+
+fn count_above(a: &[f64], m: usize, n: usize, k: usize, tolerance: f64) -> usize
+    requires a.len() == m * n && k <= m && k <= n
+    ensures result <= k
+{
+    if k == 0 {
+        return 0;
+    }
+    let limit = tolerance * a[0];
+    for j in 0..k {
+        proof {
+            cell_fits(j as int, j as int, m as int, n as int);
+        }
+        if !(a[j * n + j] > limit) {
+            return j;
+        }
+    }
+    k
+}
+
+pub fn rank(f: &Qr, tolerance: f64) -> Result<usize, Error> {
+    if !sound(&f) {
+        return Err(Error::Shape);
+    }
+    let (m, n) = (f.factors.rows, f.factors.cols);
+    Ok(count_above(&f.factors.data, m, n, f.blocks.rows, tolerance))
+}
+
+/// Copy the triangle and leave the rest of `r` as it is.
+fn copy_upper(a: &[f64], m: usize, n: usize, r: &mut [f64], k: usize)
+    requires a.len() == m * n && r.len() == k * n && k <= m && k <= n
+{
+    for i in 0..k {
+        proof {
+            strip_fits(i as int, m as int, n as int, i as int, n as int);
+            strip_fits(i as int, k as int, n as int, i as int, n as int);
+        }
+        copy(&a[i * n + i..i * n + n], &mut r[i * n + i..i * n + n]);
+    }
+}
+
+pub fn upper(f: &Qr) -> Result<Matrix, Error> {
+    if !sound(&f) {
+        return Err(Error::Shape);
+    }
+    let (m, n) = (f.factors.rows, f.factors.cols);
+    let k = f.blocks.rows;
+    let mut r = zeros(k, n)?;
+    copy_upper(&f.factors.data, m, n, &mut r.data, k);
+    proof {
+        assert shaped(r, k as int, n as int);
+    }
+    Ok(r)
+}
+
+/// Multiply column `j` by `signs[j]`.
+fn sign_columns(q: &mut [f64], m: usize, signs: &[f64])
+    requires q.len() == m * signs.len()
+{
+    let k = signs.len();
+    for i in 0..m {
+        for j in 0..k {
+            q[i * k + j] = signs[j] * q[i * k + j];
+        }
+    }
+}
+
+pub fn thin_q(f: &Qr) -> Result<Matrix, Error> {
+    if !sound(&f) {
+        return Err(Error::Shape);
+    }
+    let (m, n) = (f.factors.rows, f.factors.cols);
+    let k = f.blocks.rows;
+    let mut q = zeros(m, k)?;
+    fill_columns(&f.factors.data, m, n, k, &f.blocks.data, &mut q.data)?;
+    sign_columns(&mut q.data, m, &f.signs);
+    proof {
+        assert shaped(q, m as int, k as int);
+    }
+    Ok(q)
+}
+
+/// Multiply row `i` by `signs[i]`.
+fn sign_rows(c: &mut [f64], m: usize, p: usize, signs: &[f64])
+    requires c.len() == m * p && signs.len() <= m
+{
+    for i in 0..signs.len() {
+        proof {
+            row_fits(i as int, m as int, p as int);
+        }
+        if signs[i] < 0.0 {
+            negate(&mut c[i * p..i * p + p]);
+        }
+    }
+}
+
+fn product(f: &Qr, b: &Matrix, transposed: bool) -> Result<Matrix, Error>
+    uses alloc
+    ensures match result {
+        Ok(c) => shaped(c, b.rows as int, b.cols as int),
+        Err(_) => true,
+    }
+{
+    let (m, n) = (f.factors.rows, f.factors.cols);
+    if !sound(&f) || !is_valid(&b) || b.rows != m {
+        return Err(Error::Shape);
+    }
+    let k = f.blocks.rows;
+    let p = b.cols;
+    let mut c = copied(&b)?;
+    if !transposed {
+        sign_rows(&mut c.data, m, p, &f.signs);
+    }
+    ml_reflect::multiply(&f.factors.data, m, n, k, &f.blocks.data, transposed, &mut c.data, p)?;
+    if transposed {
+        sign_rows(&mut c.data, m, p, &f.signs);
+    }
+    proof {
+        assert shaped(c, b.rows as int, b.cols as int);
+    }
+    Ok(c)
+}
+
+pub fn multiply(f: &Qr, b: &Matrix) -> Result<Matrix, Error> {
+    product(&f, &b, false)
+}
+
+pub fn multiply_transposed(f: &Qr, b: &Matrix) -> Result<Matrix, Error> {
+    product(&f, &b, true)
+}
+
+/// Bring `v` to norm 1, and return how many times as large as its norm `whole` is, at least 1. 0 when
+/// its last element is at most `tolerance` of its norm.
+fn stands_out(v: &mut [f64], whole: f64, tolerance: f64) -> f64
+    ensures v.len() == old(v).len()
+{
+    let n = v.len();
+    if n == 0 {
+        return 0.0;
+    }
+    // A unit near the largest element, as the norm itself can be too large for a number.
+    let k = frexp(largest_abs(&v)).exponent;
+    for i in 0..n {
+        v[i] = ldexp(v[i], 0 -% k);
+    }
+    let size = norm(&v);
+    if !(v[n - 1] > tolerance * size) {
+        return 0.0;
+    }
+    divide(&mut v, size);
+    let ratio = ldexp(whole, 0 -% k) / size;
+    if ratio > 1.0 { ratio } else { 1.0 }
+}
+
+/// The size of the column of the matrix that is column `j` of the factors.
+fn size_at(sizes: &[f64], order: &[usize], j: usize) -> f64 {
+    if j < order.len() && order[j] < sizes.len() { sizes[order[j]] } else { 0.0 }
+}
+
+/// Fill the `n` by `n` table `out` with the columns of `R` brought to norm 1. False when a
+/// diagonal element does not stand out from its column.
+fn unit_columns(
+    a: &[f64],
+    m: usize,
+    n: usize,
+    tolerance: f64,
+    sizes: &[f64],
+    order: &[usize],
+    spare: &mut [f64],
+    ratios: &mut [f64],
+    out: &mut [f64],
+) -> bool
+    requires a.len() == m * n && n <= m && spare.len() == n && out.len() == n * n
+    requires ratios.len() == n
+    ensures out.len() == old(out).len() && ratios.len() == old(ratios).len()
+{
+    for j in 0..n {
+        for i in 0..j + 1 {
+            proof {
+                cell_fits(i as int, j as int, m as int, n as int);
+            }
+            spare[i] = a[i * n + j];
+        }
+        let whole = size_at(&sizes, &order, j);
+        let ratio = stands_out(&mut spare[0..j + 1], whole, tolerance);
+        if !(ratio > 0.0) {
+            return false;
+        }
+        ratios[j] = ratio;
+        for i in 0..j + 1 {
+            proof {
+                cell_fits(i as int, j as int, n as int, n as int);
+            }
+            out[i * n + j] = spare[i];
+        }
+    }
+    true
+}
+
+pub fn independent(f: &Qr) -> Result<bool, Error> {
+    // No size is below the norm of its column, so these mean the norms.
+    let none = filled(f.factors.cols, 0.0)?;
+    independent_sized(&f, &none)
+}
+
+pub fn independent_sized(f: &Qr, sizes: &[f64]) -> Result<bool, Error> {
+    let (m, n) = (f.factors.rows, f.factors.cols);
+    if !sound(&f) || sizes.len() != n {
+        return Err(Error::Shape);
+    }
+    for j in 0..n {
+        if !(sizes[j] >= 0.0 && sizes[j] <= 1.7976931348623157e308) {
+            return Err(Error::Domain);
+        }
+    }
+    if m < n {
+        return Ok(false);
+    }
+    let tolerance = rank_tolerance(m, n);
+    let mut spare = filled(n, 0.0)?;
+    let mut ratios = filled(n, 1.0)?;
+    let mut table = zeros(n, n)?;
+    let fine = unit_columns(
+        &f.factors.data,
+        m,
+        n,
+        tolerance,
+        &sizes,
+        &f.order,
+        &mut spare,
+        &mut ratios,
+        &mut table.data,
+    );
+    if !fine {
+        return Ok(false);
+    }
+    let mut inverse = upper_inverse(&table.data, n, n)?;
+    scale_rows(&mut inverse, &ratios)?;
+    // Also false for a NaN.
+    Ok(norm_one(&inverse)? * tolerance < 1.0)
+}
+
+/// Row `order[i]` of `x` is row `i` of `y`.
+fn scatter_rows(y: &[f64], n: usize, p: usize, order: &[usize], x: &mut [f64])
+    requires y.len() == n * p && x.len() == n * p && order.len() == n
+{
+    for i in 0..n {
+        let at = order[i];
+        if at < n {
+            proof {
+                row_fits(i as int, n as int, p as int);
+                row_fits(at as int, n as int, p as int);
+            }
+            copy(&y[i * p..i * p + p], &mut x[at * p..at * p + p]);
+        }
+    }
+}
+
+/// Solve `R y = c` for the first `n` rows of `c`, and put the rows in the order of the columns.
+fn back(a: &[f64], m: usize, n: usize, c: &mut [f64], p: usize, order: &[usize], x: &mut [f64])
+    requires a.len() == m * n && n <= m && c.len() == m * p && order.len() == n
+    requires x.len() == n * p
+{
+    proof {
+        rows_fit(0, n as int, m as int, p as int);
+    }
+    upper_many(&a, m, n, false, &mut c[0..n * p], n, p);
+    scatter_rows(&c[0..n * p], n, p, &order, &mut x);
+}
+
+/// Check that a solution exists. The factors and `b` fit together afterwards.
+fn ready(f: &Qr, b: &Matrix) -> Result<(), Error>
+    uses alloc
+    ensures is_ok(result) ==> factors_of(f, f.factors.rows as int, f.factors.cols as int)
+    ensures is_ok(result) ==> f.factors.cols <= f.factors.rows && b.rows == f.factors.rows
+{
+    if !sound(&f) || b.rows != f.factors.rows {
+        return Err(Error::Shape);
+    }
+    if f.factors.rows < f.factors.cols {
+        return Err(Error::Domain);
+    }
+    let fine = independent(&f)?;
+    if !fine {
+        return Err(Error::Domain);
+    }
+    Ok(())
+}
+
+pub fn solve_many(f: &Qr, b: &Matrix) -> Result<Matrix, Error> {
+    ready(&f, &b)?;
+    let mut c = product(&f, &b, true)?;
+    let mut x = zeros(f.factors.cols, b.cols)?;
+    let (m, n) = (f.factors.rows, f.factors.cols);
+    back(&f.factors.data, m, n, &mut c.data, b.cols, &f.order, &mut x.data);
+    proof {
+        assert shaped(x, n as int, b.cols as int);
+    }
+    finished(x, n, b.cols)
+}
+
+/// `x` when it is finite.
+fn finished(x: Matrix, n: usize, p: usize) -> Result<Matrix, Error>
+    requires shaped(x, n as int, p as int)
+    ensures match result {
+        Ok(r) => shaped(r, n as int, p as int),
+        Err(_) => true,
+    }
+{
+    if !all_finite(&x.data) {
+        return Err(Error::Domain);
+    }
+    Ok(x)
+}
+
+pub fn solve(f: &Qr, b: &[f64]) -> Result<Vec<f64>, Error> {
+    let column = ml_matrix::from_vec(ml_vec::copied(&b)?, b.len(), 1)?;
+    let x = solve_many(&f, &column)?;
+    Ok(only_column(x, f.factors.cols))
+}
+
+/// The elements of a matrix with one column.
+fn only_column(x: Matrix, n: usize) -> Vec<f64>
+    requires shaped(x, n as int, 1)
+    ensures result.len() == n
+{
+    let mut m = x;
+    let v = take(&mut m);
+    v
+}
+
+/// Put rows and columns of the symmetric `g` in the order of the columns.
+fn scatter_both(g: &[f64], n: usize, order: &[usize], out: &mut [f64])
+    requires g.len() == n * n && out.len() == n * n && order.len() == n
+{
+    for i in 0..n {
+        for j in 0..n {
+            let (p, q) = (order[i], order[j]);
+            if p < n && q < n {
+                proof {
+                    cell_fits(i as int, j as int, n as int, n as int);
+                    cell_fits(p as int, q as int, n as int, n as int);
+                }
+                out[p * n + q] = g[i * n + j];
+            }
+        }
+    }
+}
+
+/// `R^-1`.
+fn upper_inverse(a: &[f64], m: usize, n: usize) -> Result<Matrix, Error>
+    uses alloc
+    requires a.len() == m * n && n <= m
+    ensures match result {
+        Ok(x) => shaped(x, n as int, n as int),
+        Err(_) => true,
+    }
+{
+    let mut x = identity(n)?;
+    upper_many(&a, m, n, false, &mut x.data, n, n);
+    proof {
+        assert shaped(x, n as int, n as int);
+    }
+    Ok(x)
+}
+
+pub fn gram_inverse(f: &Qr) -> Result<Matrix, Error> {
+    ready(&f, &f.factors)?;
+    let (m, n) = (f.factors.rows, f.factors.cols);
+    let x = upper_inverse(&f.factors.data, m, n)?;
+    let g = row_gram(&x)?;
+    let mut out = zeros(n, n)?;
+    scatter_both(&g.data, n, &f.order, &mut out.data);
+    proof {
+        assert shaped(out, n as int, n as int);
+    }
+    finished(out, n, n)
+}

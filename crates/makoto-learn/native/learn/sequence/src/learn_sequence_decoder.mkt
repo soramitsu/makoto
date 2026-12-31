@@ -1,0 +1,360 @@
+use learn_failure::{cloned, made, put};
+use learn_graph_layer::clip;
+use learn_matrix::{equal, within};
+
+impl Head {
+    pub fn valid(&self, features: usize) -> bool {
+        self.weights.len() == features
+            && -255 <= self.bias
+            && self.bias <= 255
+            && within(&self.weights, 2)
+    }
+
+    pub fn value(&self, features: &[u8]) -> u8 {
+        clip(sum(&self.weights, &features, self.bias))
+    }
+
+    pub fn same(&self, other: &Head) -> bool {
+        self.bias == other.bias && equal(&self.weights, &other.weights)
+    }
+
+    pub fn copied(&self) -> Result<Head, Failure> {
+        let weights = cloned(&self.weights)?;
+        Ok(Head { weights: weights, bias: self.bias })
+    }
+}
+
+// At most 13 products of a weight up to 2 and a byte reach the sum for a valid head.
+fn sum(weights: &[i32], features: &[u8], bias: i32) -> i32
+    ensures features.len() == 0 ==> result == bias
+{
+    let mut total: i32 = bias;
+    for i in 0..features.len()
+        invariant features.len() == 0 ==> total == bias
+    {
+        if i < weights.len() {
+            total = total +% weights[i] *% (features[i] as i32);
+        }
+    }
+    total
+}
+
+pub fn copied(heads: &[Head]) -> Result<Vec<Head>, Failure> {
+    let mut out: Vec<Head> = vec_new();
+    for i in 0..heads.len()
+        invariant out.len() == i
+    {
+        let one = heads[i].copied()?;
+        put(&mut out, one)?;
+    }
+    Ok(out)
+}
+
+pub fn same(a: &[Head], b: &[Head]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    for i in 0..a.len() {
+        if !a[i].same(&b[i]) {
+            return false;
+        }
+    }
+    true
+}
+
+fn all_valid(heads: &[Head], features: usize) -> bool {
+    for i in 0..heads.len() {
+        if !heads[i].valid(features) {
+            return false;
+        }
+    }
+    true
+}
+
+/// Whether a head only adds its bias to feature `at`.
+fn shifts(weights: &[i32], at: usize) -> bool {
+    for i in 0..weights.len() {
+        let want: i32 = if i == at { 1 } else { 0 };
+        if weights[i] != want {
+            return false;
+        }
+    }
+    true
+}
+
+pub fn bank(heads: &[Head]) -> Bank {
+    let mut weights: [[i32; 13]; 8] = [[0; 13]; 8];
+    let mut bias: [i32; 8] = [0; 8];
+    for c in 0..8usize
+        invariant heads.len() == 0 ==> bias == [0, 0, 0, 0, 0, 0, 0, 0]
+    {
+        if c < heads.len() {
+            weights[c] = thirteen(&heads[c].weights);
+            bias[c] = heads[c].bias;
+        }
+    }
+    Bank { weights: weights, bias: bias }
+}
+
+fn thirteen(row: &[i32]) -> [i32; 13] {
+    let mut out: [i32; 13] = [0; 13];
+    for i in 0..13usize {
+        if i < row.len() {
+            out[i] = row[i];
+        }
+    }
+    out
+}
+
+pub fn inputs(context: &[u8]) -> Inputs {
+    let mut out: Inputs = [0; 13];
+    for i in 0..13usize
+        invariant context.len() == 0 ==> out == [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    {
+        if i < context.len() {
+            out[i] = context[i];
+        }
+    }
+    out
+}
+
+fn dot(weights: &[i32; 13], x: &Inputs, bias: i32) -> i32 {
+    let mut total: i32 = bias;
+    for i in 0..13usize {
+        total = total +% weights[i] *% (x[i] as i32);
+    }
+    total
+}
+
+impl Bank {
+    pub fn row(&self, inputs: &Inputs, channels: usize) -> [u8; 8] {
+        let mut out: [u8; 8] = [0; 8];
+        for c in 0..8usize
+            invariant channels == 0 ==> out == [0, 0, 0, 0, 0, 0, 0, 0]
+        {
+            if c < channels {
+                out[c] = clip(dot(&self.weights[c], &inputs, self.bias[c]));
+            }
+        }
+        out
+    }
+}
+
+/// Write one row at its place.
+fn store(out: &mut [u8], i: usize, channels: usize, row: [u8; 8]) {
+    for c in 0..8usize {
+        let at: usize = i *% channels +% c;
+        if c < channels && at < out.len() {
+            out[at] = row[c];
+        }
+    }
+}
+
+// Adjacent outputs can be evaluated independently and without the previous row.
+fn fill(out: &mut [u8], first: [u8; 8], step: [i32; 8], channels: usize, n: usize) {
+    for i in 0..n {
+        let mut row: [u8; 8] = [0; 8];
+        for c in 0..8usize {
+            row[c] = clip((first[c] as i32) +% (i as% i32) *% step[c]);
+        }
+        store(&mut out, i, channels, row);
+    }
+}
+
+#[derive(Copy)]
+struct Update {
+    source: usize,
+    gain: i32,
+    offset: i32,
+    slope: i32,
+}
+
+/// The update of one channel when it reads at most one byte of the previous row.
+fn update(
+    weights: [i32; 13],
+    bias: i32,
+    start: Inputs,
+    width: usize,
+    channels: usize,
+) -> Option<Update> {
+    let mut out = Update { source: 0, gain: 0, offset: bias, slope: 0 };
+    for i in 0..13usize {
+        let w: i32 = weights[i];
+        if i < width {
+            out.offset = out.offset +% w *% (start[i] as i32);
+        } else if i - width < channels {
+            if w != 0 {
+                if out.gain != 0 {
+                    return None;
+                }
+                out.source = i - width;
+                out.gain = w;
+            }
+        } else if i - width == channels {
+            out.slope = w;
+        }
+    }
+    Some(out)
+}
+
+const NO_UPDATE: Update = Update { source: 0, gain: 0, offset: 0, slope: 0 };
+
+/// The updates of all channels, or `None` when one of them reads two bytes of the previous row.
+fn updates(bank: &Bank, start: Inputs, width: usize, channels: usize) -> Option<[Update; 4]> {
+    let mut out: [Update; 4] = [NO_UPDATE; 4];
+    for c in 0..4usize {
+        if c < channels {
+            match update(bank.weights[c], bank.bias[c], start, width, channels) {
+                Some(one) => {
+                    out[c] = one;
+                }
+                None => {
+                    return None;
+                }
+            }
+        }
+    }
+    Some(out)
+}
+
+// Compile maps with at most one predecessor per channel into a gather from the previous row plus
+// a position-dependent offset. Keep the context contribution outside the recurrence without
+// clipping it until the complete update has been evaluated.
+fn sparse(out: &mut [u8], first: [u8; 8], steps: [Update; 4], channels: usize, n: usize) {
+    let mut row: [u8; 8] = first;
+    for i in 0..n {
+        if i > 0 {
+            let previous: [u8; 8] = row;
+            for c in 0..4usize {
+                let s: Update = steps[c];
+                let x: u8 = if s.source < 8 { previous[s.source] } else { 0 };
+                row[c] = clip(s.offset +% s.slope *% (i as% i32) +% s.gain *% (x as i32));
+            }
+        }
+        store(&mut out, i, channels, row);
+    }
+}
+
+fn dense(
+    out: &mut [u8],
+    first: [u8; 8],
+    bank: &Bank,
+    start: Inputs,
+    width: usize,
+    channels: usize,
+    n: usize,
+) {
+    let mut row: [u8; 8] = first;
+    let mut x: Inputs = start;
+    for i in 0..n {
+        if i > 0 {
+            for j in 0..13usize {
+                if j >= width {
+                    let c: usize = j - width;
+                    if c < channels && c < 8 {
+                        x[j] = row[c];
+                    } else if c == channels {
+                        x[j] = i as% u8;
+                    }
+                }
+            }
+            row = bank.row(&x, channels);
+        }
+        store(&mut out, i, channels, row);
+    }
+}
+
+impl Decoder {
+    pub fn valid(&self, width: usize) -> bool {
+        self.length.valid(width) && self.valid_readouts(width)
+    }
+
+    pub fn valid_readouts(&self, width: usize) -> bool {
+        let channels: usize = self.initial.len();
+        if width == 0 || width > 4 || channels == 0 || channels > 8 {
+            return false;
+        }
+        if self.transition.len() != channels || !all_valid(&self.initial, width) {
+            return false;
+        }
+        all_valid(&self.transition, width + channels + 1)
+    }
+
+    pub fn indexable(&self) -> bool {
+        let width: usize = self.length.weights.len();
+        self.valid(width) && self.translations(width)
+    }
+
+    pub fn translations(&self, width: usize) -> bool {
+        for c in 0..self.transition.len() {
+            if !shifts(&self.transition[c].weights, width +% c) {
+                return false;
+            }
+        }
+        true
+    }
+
+    pub fn predict_flat(&self, context: &[u8]) -> Result<Option<Vec<u8>>, Failure> {
+        if !self.valid(context.len()) {
+            return Ok(None);
+        }
+        let out = self.generate(&context)?;
+        Ok(Some(out))
+    }
+
+    pub fn generate(&self, context: &[u8]) -> Result<Vec<u8>, Failure> {
+        self.generate_count(&context, self.length.value(&context))
+    }
+
+    pub fn generate_count(&self, context: &[u8], n: u8) -> Result<Vec<u8>, Failure> {
+        let channels: usize = self.initial.len();
+        if n == 0 || channels == 0 || channels > 8 {
+            return Ok(vec_new());
+        }
+        let count: usize = n as usize;
+        let mut out = made(count * channels, 0u8)?;
+        self.write(&mut out, &context, count);
+        Ok(out)
+    }
+
+    /// The first `n` rows, by the cheapest of three ways that give the same bytes.
+    fn write(&self, out: &mut [u8], context: &[u8], n: usize) {
+        let channels: usize = self.initial.len();
+        let width: usize = context.len();
+        let start: Inputs = inputs(&context);
+        let opening: Bank = bank(&self.initial);
+        let first: [u8; 8] = opening.row(&start, channels);
+        if n == 1 {
+            store(&mut out, 0, channels, first);
+            return;
+        }
+        let next: Bank = bank(&self.transition);
+        if channels <= 2 && self.translations(width) {
+            fill(&mut out, first, next.bias, channels, n);
+            return;
+        }
+        if n >= 8 && channels <= 4 {
+            match updates(&next, start, width, channels) {
+                Some(steps) => {
+                    sparse(&mut out, first, steps, channels, n);
+                    return;
+                }
+                None => {}
+            }
+        }
+        dense(&mut out, first, &next, start, width, channels, n);
+    }
+
+    pub fn same(&self, other: &Decoder) -> bool {
+        self.length.same(&other.length)
+            && learn_sequence_decoder::same(&self.initial, &other.initial)
+            && learn_sequence_decoder::same(&self.transition, &other.transition)
+    }
+
+    pub fn copied(&self) -> Result<Decoder, Failure> {
+        let length = self.length.copied()?;
+        let initial = learn_sequence_decoder::copied(&self.initial)?;
+        let transition = learn_sequence_decoder::copied(&self.transition)?;
+        Ok(Decoder { length: length, initial: initial, transition: transition })
+    }
+}

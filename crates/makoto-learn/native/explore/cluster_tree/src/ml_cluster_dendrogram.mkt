@@ -1,0 +1,134 @@
+use ml_cluster_linkage::check;
+use ml_vec::{copied, extend, filled, identity, push};
+
+fn get(xs: &[usize], i: usize) -> usize {
+    if i < xs.len() { xs[i] } else { 0 }
+}
+
+fn number(xs: &[f64], i: usize) -> f64 {
+    if i < xs.len() { xs[i] } else { 0.0 }
+}
+
+/// What is known of a cluster: its lowest row, its size and its height. A row has the height -1.
+#[derive(Copy)]
+struct Part {
+    low: usize,
+    size: usize,
+    height: f64,
+}
+
+fn part(l: &Linkage, lows: &[usize], c: usize) -> Part {
+    if c < l.rows {
+        return Part { low: c, size: 1, height: -1.0 };
+    }
+    let t = c - l.rows;
+    Part { low: get(&lows, c), size: get(&l.sizes, t), height: number(&l.heights, t) }
+}
+
+/// Whether merge `t` keeps `first` on the left.
+fn keeps(l: &Linkage, lows: &[usize], t: usize) -> bool {
+    let a = part(&l, &lows, get(&l.first, t));
+    let b = part(&l, &lows, get(&l.second, t));
+    if a.height != b.height {
+        return a.height < b.height;
+    }
+    a.low < b.low
+}
+
+/// The parts of merge `t` from left to right.
+#[derive(Copy)]
+struct Sides {
+    left: usize,
+    right: usize,
+}
+
+fn sides(l: &Linkage, lows: &[usize], t: usize) -> Sides {
+    let a = get(&l.first, t);
+    let b = get(&l.second, t);
+    if keeps(&l, &lows, t) { Sides { left: a, right: b } } else { Sides { left: b, right: a } }
+}
+
+fn set(xs: &mut [usize], i: usize, x: usize)
+    ensures xs.len() == old(xs).len()
+{
+    if i < xs.len() {
+        xs[i] = x;
+    }
+}
+
+/// The lowest row of every cluster.
+fn lowest(l: &Linkage) -> Result<Vec<usize>, Error>
+    uses alloc
+{
+    let mut lows = identity(l.rows +% l.first.len())?;
+    for t in 0..l.first.len() {
+        let a = get(&lows, get(&l.first, t));
+        let b = get(&lows, get(&l.second, t));
+        set(&mut lows, l.rows +% t, if a < b { a } else { b });
+    }
+    Ok(lows)
+}
+
+/// The first leaf of every cluster, from the last merge down.
+fn starts(l: &Linkage, lows: &[usize]) -> Result<Vec<usize>, Error>
+    uses alloc
+{
+    let count = l.first.len();
+    let mut at = filled(l.rows +% count, 0usize)?;
+    for back in 0..count {
+        let t = count - 1 - back;
+        let s = sides(&l, &lows, t);
+        let begin = get(&at, l.rows +% t);
+        let left = part(&l, &lows, s.left);
+        set(&mut at, s.left, begin);
+        set(&mut at, s.right, begin +% left.size);
+    }
+    Ok(at)
+}
+
+/// The number of a line's base: the height of a merge, and 0 for a row.
+fn base(p: Part) -> f64 {
+    if p.height < 0.0 { 0.0 } else { p.height }
+}
+
+fn lines(l: &Linkage, lows: &[usize], at: &[usize], d: &mut Dendrogram) -> Result<(), Error>
+    uses alloc
+{
+    // Where the line up from each cluster stands.
+    let mut middle: Vec<f64> = vec_new();
+    for i in 0..l.rows {
+        push(&mut middle, get(&at, i) as% f64)?;
+    }
+    for t in 0..l.first.len() {
+        let s = sides(&l, &lows, t);
+        let x = number(&middle, s.left);
+        let y = number(&middle, s.right);
+        push(&mut middle, 0.5 * (x + y))?;
+        push(&mut d.left, x)?;
+        push(&mut d.right, y)?;
+        push(&mut d.left_base, base(part(&l, &lows, s.left)))?;
+        push(&mut d.right_base, base(part(&l, &lows, s.right)))?;
+    }
+    Ok(())
+}
+
+pub fn dendrogram(l: &Linkage) -> Result<Dendrogram, Error> {
+    check(&l)?;
+    let lows = lowest(&l)?;
+    let at = starts(&l, &lows)?;
+    let mut order = filled(l.rows, 0usize)?;
+    for i in 0..l.rows {
+        set(&mut order, get(&at, i), i);
+    }
+    let mut d = Dendrogram {
+        order: order,
+        left: vec_new(),
+        right: vec_new(),
+        left_base: vec_new(),
+        right_base: vec_new(),
+        heights: vec_new(),
+    };
+    extend(&mut d.heights, &l.heights)?;
+    lines(&l, &lows, &at, &mut d)?;
+    Ok(d)
+}

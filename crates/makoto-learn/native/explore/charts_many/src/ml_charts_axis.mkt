@@ -1,0 +1,52 @@
+use ml_charts_data::present;
+use ml_charts_density::density_of;
+use ml_charts_spread::{Spread, folded, is_log, unfold};
+use ml_real::max;
+use ml_stats::extent;
+use ml_stats_order::sorted;
+use ml_vec::push;
+
+pub fn column_of(x: &Numbers) -> Result<Column, Error> {
+    let all = present(&x)?;
+    let log = !x.dates && is_log(&all, Spread::Automatic)?;
+    let own = folded(&all, log)?;
+    let mut e = Extent { low: 0.0, high: 1.0 };
+    if own.len() > 0 {
+        e = extent(&own)?;
+    }
+    let d = e.high - e.low;
+    let more = if d > 0.0 { 0.05 * d } else if e.low == 0.0 { 1.0 } else { 0.1 * f64_abs(e.low) };
+    Ok(
+        Column {
+            values: folded(&x.values, log)?,
+            log: log,
+            low: e.low,
+            high: e.high,
+            room: Extent { low: e.low - more, high: e.high + more },
+            missing: x.missing +% x.infinite,
+        },
+    )
+}
+
+pub fn reach(c: &Column) -> Extent {
+    Extent { low: unfold(c.room.low, c.log), high: unfold(c.room.high, c.log) }
+}
+
+pub fn curve_of(xs: &[f64], c: &Column, all: usize, a: &mut Account) -> Result<Curve, Error> {
+    let own = sorted(&xs)?;
+    let found = density_of(&own, None, c.room.low, c.room.high, 121, !c.log, &mut a)?;
+    let Some(d) = found else {
+        return Ok(Curve { grid: vec_new(), density: vec_new() });
+    };
+    scaled(&d.grid, &d.values, own.len() as% f64 / max(all as% f64, 1.0))
+}
+
+fn scaled(grid: &[f64], density: &[f64], share: f64) -> Result<Curve, Error>
+    uses alloc
+{
+    let mut out = Curve { grid: ml_vec::copied(&grid)?, density: vec_new() };
+    for i in 0..density.len() {
+        push(&mut out.density, share * density[i])?;
+    }
+    Ok(out)
+}

@@ -1,0 +1,266 @@
+use ml_buffer::Buffer;
+use ml_charts_page::{plain_name, say_counts, tell_all, title_from, y_label_from};
+use ml_charts_text::number;
+use ml_plot_theme::column;
+use ml_real::max;
+use ml_survival_causes::{any_cause, last_cause};
+use ml_survival_chart_parts::{
+    clock,
+    divide,
+    draw_traces,
+    fill_table,
+    numbers_at_risk,
+    taller,
+    time_axis,
+    weight_text,
+};
+use ml_survival_gray::gray;
+use ml_survival_incidence::{group_incidences, incidence_options, incidences};
+use ml_vec::{copied, push};
+
+pub fn incidence_chart() -> IncidenceChart {
+    IncidenceChart {
+        theme: column(),
+        curves: incidence_options(),
+        band: true,
+        table: true,
+        tested: true,
+        until: 0.0,
+        every: 0.0,
+        whole: true,
+        stated: true,
+    }
+}
+
+fn end_of(c: &Incidences) -> f64 {
+    let n = c.times.len();
+    if n > 0 { c.times[n - 1] } else { 0.0 }
+}
+
+pub fn trace_of_cause(c: &Incidences, k: &Incidence, name: &[u8]) -> Result<Trace, Error> {
+    Ok(
+        Trace {
+            name: copied(&name)?,
+            times: copied(&c.times)?,
+            value: copied(&k.value)?,
+            low: copied(&k.low)?,
+            high: copied(&k.high)?,
+            start: 0.0,
+            until: end_of(&c),
+            cut: vec_new(),
+        },
+    )
+}
+
+fn axes(f: &mut Figure, end: f64, event: &[u8], time: &[u8], o: IncidenceChart) -> Result<(), Error>
+    uses alloc
+{
+    let c = clock(end, o.until, o.every)?;
+    time_axis(&mut f, &c, &time);
+    let mut b = Buffer::new();
+    b.text("Cumulative incidence");
+    if event.len() > 0 {
+        b.text(" of ");
+        b.text(&event);
+    }
+    y_label_from(&mut f, b);
+    f.y_range(0.0, if o.whole { 1.0 } else { 0.0 / 0.0 });
+    Ok(())
+}
+
+/// The curve of each cause.
+fn cause_traces(c: &Incidences, ks: &[Incidence], causes: &[Vec<u8>]) -> Result<Vec<Trace>, Error>
+    uses alloc
+{
+    let mut out: Vec<Trace> = vec_new();
+    for k in 0..ks.len() {
+        if k < causes.len() {
+            let t = trace_of_cause(&c, &ks[k], &causes[k])?;
+            push(&mut out, t)?;
+        }
+    }
+    Ok(out)
+}
+
+pub fn causes_on(
+    f: &mut Figure,
+    c: &Incidences,
+    causes: &[Vec<u8>],
+    time: &[u8],
+    o: IncidenceChart,
+) -> Result<(), Error> {
+    if causes.len() != c.causes.len() {
+        return Err(Error::Shape);
+    }
+    axes(&mut f, end_of(&c), b"", &time, o)?;
+    let ts = cause_traces(&c, &c.causes, &causes)?;
+    draw_traces(&mut f, &ts, o.band, false)
+}
+
+/// The curve of the cause in each group.
+fn group_traces(cs: &[Incidences], names: &[Vec<u8>], cause: usize) -> Result<Vec<Trace>, Error>
+    uses alloc
+{
+    let mut out: Vec<Trace> = vec_new();
+    for g in 0..cs.len() {
+        for k in 0..cs[g].causes.len() {
+            if cs[g].causes[k].cause == cause && g < names.len() {
+                let t = trace_of_cause(&cs[g], &cs[g].causes[k], &names[g])?;
+                push(&mut out, t)?;
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// What each curve reaches at its end, for the description of the figure.
+fn tell_ends(f: &mut Figure, ts: &[Trace])
+    uses alloc
+{
+    for i in 0..ts.len() {
+        let mut b = Buffer::new();
+        plain_name(&mut b, &ts[i].name);
+        b.text(" reaches ");
+        number(&mut b, last_of(&ts[i].value), 3);
+        b.text(" at ");
+        number(&mut b, ts[i].until, 4);
+        b.text(".");
+        tell_all(&mut f, b);
+    }
+}
+
+fn last_of(xs: &[f64]) -> f64 {
+    if xs.len() > 0 { xs[xs.len() - 1] } else { 0.0 / 0.0 }
+}
+
+fn events_of(k: &Incidence) -> f64 {
+    ml_sum::sum(&k.events)
+}
+
+pub fn by_cause(r: &Risks, causes: &[Vec<u8>], time: &[u8], o: IncidenceChart) -> Result<
+    Figure,
+    Error,
+> {
+    let c = incidences(&r, causes.len(), o.curves)?;
+    let mut f = Figure::new(if o.table { taller(o.theme, 1) } else { o.theme });
+    if o.table {
+        divide(&mut f, 1);
+    }
+    causes_on(&mut f, &c, &causes, &time, o)?;
+    if o.stated {
+        let mut events = 0.0;
+        for k in 0..c.causes.len() {
+            events = events + events_of(&c.causes[k]);
+        }
+        let mut b = Buffer::new();
+        say_counts(&mut b, c.observations, 0, 0);
+        b.text(", ");
+        weight_text(&mut b, events);
+        b.text(" events");
+        title_from(&mut f, b);
+    }
+    let ts = cause_traces(&c, &c.causes, &causes)?;
+    tell_ends(&mut f, &ts);
+    if o.table {
+        let whole = any_cause(&r)?;
+        let at = clock(end_of(&c), o.until, o.every)?;
+        let none: Vec<usize> = vec_new();
+        let nobody: Vec<Vec<u8>> = vec_new();
+        let n = numbers_at_risk(&whole, &none, &nobody, &at)?;
+        fill_table(&mut f, &at, &n, "Number at risk")?;
+    }
+    Ok(f)
+}
+
+/// The line above for groups.
+fn say(
+    f: &mut Figure,
+    r: &Risks,
+    codes: &[usize],
+    cs: &[Incidences],
+    cause: usize,
+    o: IncidenceChart,
+) -> Result<(), Error>
+    uses alloc
+{
+    let mut b = Buffer::new();
+    if o.stated {
+        let mut n: usize = 0;
+        let mut events = 0.0;
+        for g in 0..cs.len() {
+            n = n +% cs[g].observations;
+            for k in 0..cs[g].causes.len() {
+                if cs[g].causes[k].cause == cause {
+                    events = events + events_of(&cs[g].causes[k]);
+                }
+            }
+        }
+        say_counts(&mut b, n, 0, 0);
+        b.text(", ");
+        weight_text(&mut b, events);
+        b.text(" events");
+    }
+    if o.tested && cs.len() > 1 {
+        let none: [usize; 0] = [];
+        match gray(&r, &codes, cs.len(), &none, cause, 0.0, 0.95) {
+            Ok(t) => {
+                if b.data.len() > 0 {
+                    b.text(", Gray ");
+                } else {
+                    b.text("Gray ");
+                }
+                // The braces keep the number on one line.
+                b.text("\\rm{\\it{p} = ");
+                number(&mut b, t.test.p_value, 2);
+                b.text("}");
+            }
+            Err(e) => {
+                // Late entry, weights that are not counts, or groups that cannot be compared.
+                if e == Error::Memory {
+                    return Err(e);
+                }
+            }
+        }
+    }
+    if b.data.len() > 0 {
+        title_from(&mut f, b);
+    }
+    Ok(())
+}
+
+pub fn by_group(
+    r: &Risks,
+    codes: &[usize],
+    names: &[Vec<u8>],
+    cause: usize,
+    event: &[u8],
+    time: &[u8],
+    o: IncidenceChart,
+) -> Result<Figure, Error> {
+    let groups = names.len();
+    let count = last_cause(&r);
+    if cause == 0 || cause > count {
+        return Err(Error::Domain);
+    }
+    let cs = group_incidences(&r, &codes, groups, count, o.curves)?;
+    let mut end: f64 = 0.0;
+    for g in 0..cs.len() {
+        end = max(end, end_of(&cs[g]));
+    }
+    let mut f = Figure::new(if o.table { taller(o.theme, groups) } else { o.theme });
+    if o.table {
+        divide(&mut f, groups);
+    }
+    axes(&mut f, end, &event, &time, o)?;
+    let ts = group_traces(&cs, &names, cause)?;
+    draw_traces(&mut f, &ts, o.band, false)?;
+    say(&mut f, &r, &codes, &cs, cause, o)?;
+    tell_ends(&mut f, &ts);
+    if o.table {
+        let whole = any_cause(&r)?;
+        let at = clock(end, o.until, o.every)?;
+        let n = numbers_at_risk(&whole, &codes, &names, &at)?;
+        fill_table(&mut f, &at, &n, "Number at risk")?;
+    }
+    Ok(f)
+}

@@ -1,0 +1,337 @@
+use ml_diagram::{Role, Word};
+use ml_font_face::Family;
+use ml_plot_theme::{column, greyscale, page, talk};
+use ml_svg::Letters;
+use ml_typeface::Outcome;
+use ml_typeface_load::{load, relate, replace_family};
+use ml_vec::{copied, push};
+
+pub fn read_input() -> Result<Input, Error> {
+    let mut data: Vec<u8> = vec_new();
+    for _i in 0..u64::MAX {
+        match read_byte() {
+            None => {
+                break;
+            }
+            Some(b) => {
+                push(&mut data, b)?;
+            }
+        }
+    }
+    Ok(Input { data: data, at: 0 })
+}
+
+pub fn at_end(i: &Input) -> bool {
+    i.at >= i.data.len()
+}
+
+fn take_byte(i: &mut Input) -> u8 {
+    if i.at >= i.data.len() {
+        return 0;
+    }
+    let b = i.data[i.at];
+    i.at = i.at + 1;
+    b
+}
+
+fn take_word(i: &mut Input) -> u64 {
+    let mut w: u64 = 0;
+    for _k in 0..8u32 {
+        let b = take_byte(&mut i);
+        w = (w <<% 8) | (b as u64);
+    }
+    w
+}
+
+fn take_counts(i: &mut Input) -> Result<Vec<usize>, Error>
+    uses alloc
+{
+    let n = take_word(&mut i);
+    let mut v: Vec<usize> = vec_new();
+    for _k in 0..n {
+        if at_end(&i) {
+            break;
+        }
+        let x = take_word(&mut i);
+        push(&mut v, x as usize)?;
+    }
+    Ok(v)
+}
+
+fn take_numbers(i: &mut Input) -> Result<Vec<f64>, Error>
+    uses alloc
+{
+    let n = take_word(&mut i);
+    let mut v: Vec<f64> = vec_new();
+    for _k in 0..n {
+        if at_end(&i) {
+            break;
+        }
+        let x = take_word(&mut i);
+        push(&mut v, f64_from_bits(x))?;
+    }
+    Ok(v)
+}
+
+fn take_text(i: &mut Input) -> Result<Vec<u8>, Error>
+    uses alloc
+{
+    let n = take_word(&mut i);
+    let mut v: Vec<u8> = vec_new();
+    for _k in 0..n {
+        if at_end(&i) {
+            break;
+        }
+        let x = take_byte(&mut i);
+        push(&mut v, x)?;
+    }
+    Ok(v)
+}
+
+pub fn take_request(i: &mut Input) -> Result<Request, Error> {
+    let which = take_byte(&mut i);
+    let mut counts: Vec<Vec<usize>> = vec_new();
+    let mut numbers: Vec<Vec<f64>> = vec_new();
+    let mut texts: Vec<Vec<u8>> = vec_new();
+    let a = take_word(&mut i);
+    for _k in 0..a {
+        if at_end(&i) {
+            break;
+        }
+        let v = take_counts(&mut i)?;
+        push(&mut counts, v)?;
+    }
+    let b = take_word(&mut i);
+    for _k in 0..b {
+        if at_end(&i) {
+            break;
+        }
+        let v = take_numbers(&mut i)?;
+        push(&mut numbers, v)?;
+    }
+    let c = take_word(&mut i);
+    for _k in 0..c {
+        if at_end(&i) {
+            break;
+        }
+        let v = take_text(&mut i)?;
+        push(&mut texts, v)?;
+    }
+    Ok(Request { which: which as usize, counts: counts, numbers: numbers, texts: texts })
+}
+
+pub fn count_of(r: &Request, i: usize) -> usize {
+    if r.counts.len() > 0 && i < r.counts[0].len() { r.counts[0][i] } else { 0 }
+}
+
+pub fn number_of(r: &Request, i: usize) -> f64 {
+    if r.numbers.len() > 0 && i < r.numbers[0].len() { r.numbers[0][i] } else { 0.0 }
+}
+
+pub fn counts_of(r: &Request, i: usize) -> Result<Vec<usize>, Error> {
+    if i < r.counts.len() {
+        return copied(&r.counts[i]);
+    }
+    Ok(vec_new())
+}
+
+pub fn numbers_of(r: &Request, i: usize) -> Result<Vec<f64>, Error> {
+    if i < r.numbers.len() {
+        return copied(&r.numbers[i]);
+    }
+    Ok(vec_new())
+}
+
+pub fn text_of(r: &Request, i: usize) -> Result<Vec<u8>, Error> {
+    if i < r.texts.len() {
+        return copied(&r.texts[i]);
+    }
+    Ok(vec_new())
+}
+
+pub fn texts_from(r: &Request, first: usize) -> Result<Vec<Vec<u8>>, Error> {
+    let mut out: Vec<Vec<u8>> = vec_new();
+    for i in 0..r.texts.len() {
+        if i >= first {
+            push(&mut out, copied(&r.texts[i])?)?;
+        }
+    }
+    Ok(out)
+}
+
+pub fn theme_of(k: usize, width: f64, height: f64) -> Theme {
+    let base = if k % 3 == 0 { column() } else { if k % 3 == 1 { page() } else { talk() } };
+    let mut t = if k >= 3 { greyscale(base) } else { base };
+    if width > 0.0 {
+        t.width = width;
+    }
+    if height > 0.0 {
+        t.height = height;
+    }
+    t
+}
+
+pub fn map_of(k: usize) -> Map {
+    if k % 7 == 0 {
+        return Map::Lagoon;
+    }
+    let all = [
+        Map::Lagoon,
+        Map::Ember,
+        Map::Blue,
+        Map::Grey,
+        Map::BlueRed,
+        Map::PurpleGreen,
+        Map::Cycle,
+    ];
+    all[k % 7]
+}
+
+pub fn fonts_of(r: &Request) -> Result<Vec<Loaded>, Error> {
+    let mut fonts: Vec<Loaded> = vec_new();
+    for i in 0..r.texts.len() {
+        push(&mut fonts, load(copied(&r.texts[i])?, 0)?)?;
+    }
+    if fonts.len() == 4 {
+        relate(&mut fonts, [0, 1, 2, 3])?;
+        replace_family(&mut fonts, Family::Helvetica, 0)?;
+    }
+    Ok(fonts)
+}
+
+pub fn show_error(b: &mut Buffer, e: Error) {
+    match e {
+        Error::Memory => b.text("error:memory|"),
+        Error::Shape => b.text("error:shape|"),
+        Error::Domain => b.text("error:domain|"),
+        Error::Limit => b.text("error:limit|"),
+        Error::Format(_) => b.text("error:format|"),
+        _ => b.text("error:other|"),
+    }
+}
+
+pub fn show_numbers(b: &mut Buffer, name: &[u8], v: &[f64]) {
+    b.text(&name);
+    b.byte(58);
+    for i in 0..v.len() {
+        b.hex(f64_to_bits(v[i]), 16);
+        b.byte(44);
+    }
+    b.byte(124);
+}
+
+pub fn show_counts(b: &mut Buffer, name: &[u8], v: &[usize]) {
+    b.text(&name);
+    b.byte(58);
+    for i in 0..v.len()
+        invariant b.data.len() >= old(b).data.len()
+    {
+        b.uint(v[i] as u64);
+        b.byte(44);
+    }
+    b.byte(124);
+}
+
+fn role_number(r: Role) -> usize {
+    match r {
+        Role::Title => 0,
+        Role::Key => 1,
+        Role::Tick => 2,
+        Role::Axis => 3,
+        Role::Name => 4,
+        Role::Value => 5,
+        Role::Note => 6,
+    }
+}
+
+fn show_words(b: &mut Buffer, all: &[Word]) -> Result<(), Error>
+    uses alloc
+{
+    let mut who: Vec<usize> = vec_new();
+    let mut quads: Vec<f64> = vec_new();
+    for i in 0..all.len() {
+        push(&mut who, role_number(all[i].role))?;
+        push(&mut who, all[i].owner)?;
+        let q = all[i].quad;
+        push(&mut quads, q.corner.x)?;
+        push(&mut quads, q.corner.y)?;
+        push(&mut quads, q.width)?;
+        push(&mut quads, q.height)?;
+        push(&mut quads, q.turn.cos)?;
+        push(&mut quads, q.turn.sin)?;
+    }
+    show_counts(&mut b, "who", &who);
+    show_numbers(&mut b, "quads", &quads);
+    Ok(())
+}
+
+fn show_file(b: &mut Buffer, name: &[u8], bytes: &[u8], lost: usize)
+    uses alloc
+{
+    b.text(&name);
+    b.byte(58);
+    b.uint(lost as u64);
+    b.byte(58);
+    for i in 0..bytes.len() {
+        b.hex(bytes[i] as u64, 2);
+    }
+    b.byte(124);
+}
+
+fn show_files(b: &mut Buffer, s: &Sheet, fonts: &[Loaded]) -> Result<(), Error>
+    uses alloc
+{
+    let x = ml_svg::options();
+    let y = ml_pdf::options();
+    let z = ml_eps::options();
+    if s.scene.needs_fonts() {
+        let a = ml_svg::write_in(&s.scene, &fonts, Letters::Embedded, &x)?;
+        show_file(&mut b, "svg", &a.bytes, losses(&a.outcome));
+        let c = ml_pdf::write_in(&s.scene, &fonts, &y)?;
+        show_file(&mut b, "pdf", &c.bytes, losses(&c.outcome));
+        let d = ml_eps::write_in(&s.scene, &fonts, &z)?;
+        show_file(&mut b, "eps", &d.bytes, losses(&d.outcome));
+        return Ok(());
+    }
+    let a = ml_svg::write(&s.scene, &x)?;
+    show_file(&mut b, "svg", &a.bytes, a.lost.len());
+    let c = ml_pdf::write(&s.scene, &y)?;
+    show_file(&mut b, "pdf", &c.bytes, c.lost.len());
+    let d = ml_eps::write(&s.scene, &z)?;
+    show_file(&mut b, "eps", &d.bytes, d.lost.len());
+    Ok(())
+}
+
+/// Losses, and runs of text whose font the file only names.
+fn losses(o: &Outcome) -> usize {
+    o.lost.len() +% o.named.len()
+}
+
+pub fn show_sheet(b: &mut Buffer, s: &Sheet, fonts: &[Loaded], files: bool) {
+    let size = [s.theme.width, s.theme.height];
+    show_numbers(&mut b, "page", &size);
+    show_counts(&mut b, "unnamed", &s.unnamed);
+    show_counts(&mut b, "unnumbered", &s.unnumbered);
+    show_counts(&mut b, "cut", &s.cut);
+    show_counts(&mut b, "reduced", &s.reduced);
+    show_counts(&mut b, "keys", &s.keys);
+    let unlabelled = [if s.unlabelled { 1usize } else { 0usize }];
+    show_counts(&mut b, "unlabelled", &unlabelled);
+    let done = show_words(&mut b, &s.words);
+    if let Err(e) = done {
+        show_error(&mut b, e);
+    }
+    if files {
+        let made = show_files(&mut b, &s, &fonts);
+        if let Err(e) = made {
+            show_error(&mut b, e);
+        }
+    }
+}
+
+pub fn print_line(b: Buffer) -> Result<(), Error> {
+    let v = b.finish()?;
+    print_bytes(&v);
+    println();
+    Ok(())
+}

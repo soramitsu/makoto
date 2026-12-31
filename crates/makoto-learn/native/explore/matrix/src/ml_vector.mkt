@@ -1,0 +1,179 @@
+// How the loops here are written for the C compiler.
+//
+// The checked build keeps a test on every index. The C compiler removes it when it can see
+// that the index is in range, and it uses vector instructions only in a loop without tests.
+// Two forms make that visible:
+//
+//   * A loop over several slices compares their lengths once and leaves when they differ. The
+//     contract says that they are equal, and the comparison tells the C compiler.
+//   * A sum lends eight elements at a time to a function that adds them to eight lanes. The
+//     lengths are then the constant 8, and the loop of eight disappears.
+
+/// The elements per step. The array types below repeat the number.
+const LANES: usize = 8;
+
+fn join(s: &[f64]) -> f64
+    requires s.len() == 8
+{
+    ((s[0] + s[4]) + (s[2] + s[6])) + ((s[1] + s[5]) + (s[3] + s[7]))
+}
+
+fn add_products(s: &mut [f64], x: &[f64], y: &[f64])
+    requires s.len() == 8 && x.len() == 8 && y.len() == 8
+{
+    for j in 0..LANES {
+        s[j] = s[j] + x[j] * y[j];
+    }
+}
+
+pub fn dot(x: &[f64], y: &[f64]) -> f64 {
+    let n = x.len();
+    if y.len() != n {
+        return 0.0;
+    }
+    let mut lanes: [f64; 8] = [0.0; 8];
+    let steps = n / LANES;
+    for k in 0..steps {
+        let i = LANES * k;
+        add_products(&mut lanes, &x[i..i + LANES], &y[i..i + LANES]);
+    }
+    let mut s = join(&lanes);
+    for i in LANES * steps..n {
+        s = s + x[i] * y[i];
+    }
+    s
+}
+
+fn add_square_differences(s: &mut [f64], x: &[f64], y: &[f64])
+    requires s.len() == 8 && x.len() == 8 && y.len() == 8
+{
+    for j in 0..LANES {
+        let d = x[j] - y[j];
+        s[j] = s[j] + d * d;
+    }
+}
+
+pub fn distance_squared(x: &[f64], y: &[f64]) -> f64 {
+    let n = x.len();
+    if y.len() != n {
+        return 0.0;
+    }
+    let mut lanes: [f64; 8] = [0.0; 8];
+    let steps = n / LANES;
+    for k in 0..steps {
+        let i = LANES * k;
+        add_square_differences(&mut lanes, &x[i..i + LANES], &y[i..i + LANES]);
+    }
+    let mut s = join(&lanes);
+    for i in LANES * steps..n {
+        let d = x[i] - y[i];
+        s = s + d * d;
+    }
+    s
+}
+
+fn add_magnitudes(s: &mut [f64], x: &[f64])
+    requires s.len() == 8 && x.len() == 8
+{
+    for j in 0..LANES {
+        s[j] = s[j] + f64_abs(x[j]);
+    }
+}
+
+pub fn sum_abs(x: &[f64]) -> f64 {
+    let n = x.len();
+    let mut lanes: [f64; 8] = [0.0; 8];
+    let steps = n / LANES;
+    for k in 0..steps {
+        let i = LANES * k;
+        add_magnitudes(&mut lanes, &x[i..i + LANES]);
+    }
+    let mut s = join(&lanes);
+    for i in LANES * steps..n {
+        s = s + f64_abs(x[i]);
+    }
+    s
+}
+
+pub fn largest_abs(x: &[f64]) -> f64 {
+    let mut best = 0.0;
+    for i in 0..x.len() {
+        let v = f64_abs(x[i]);
+        // A NaN is larger than nothing. It enters by the second test and then stays.
+        if v > best || v != v {
+            best = v;
+        }
+    }
+    best
+}
+
+/// The sum of `(factor * x[i])^2`, in order.
+fn scaled_squares(x: &[f64], factor: f64) -> f64 {
+    let mut s = 0.0;
+    for i in 0..x.len() {
+        let v = factor * x[i];
+        s = s + v * v;
+    }
+    s
+}
+
+/// 2^600 and 2^-600. Multiplying by them is exact except where the product is subnormal.
+const UP: f64 = 4.149515568880993e180;
+const DOWN: f64 = 2.409919865102884e-181;
+
+pub fn norm(x: &[f64]) -> f64 {
+    let s = dot(&x, &x);
+    if s != s {
+        return s;
+    }
+    if s > 1.7976931348623157e308 {
+        // A scaled square loses digits when its element is below 2^89. One element is above
+        // 2^479, or the sum had not overflowed.
+        return f64_sqrt(scaled_squares(&x, DOWN)) * UP;
+    }
+    // Squares below 2^-1022 lose digits. They do not matter in a sum above 2^-900.
+    if s < 1e-270 {
+        return f64_sqrt(scaled_squares(&x, UP)) * DOWN;
+    }
+    f64_sqrt(s)
+}
+
+/// `v - v` is zero for a finite `v` and NaN otherwise.
+fn add_doubts(s: &mut [f64], x: &[f64])
+    requires s.len() == 8 && x.len() == 8
+{
+    for j in 0..LANES {
+        s[j] = s[j] + (x[j] - x[j]);
+    }
+}
+
+pub fn all_finite(x: &[f64]) -> bool {
+    let n = x.len();
+    let mut lanes: [f64; 8] = [0.0; 8];
+    let steps = n / LANES;
+    for k in 0..steps {
+        let i = LANES * k;
+        add_doubts(&mut lanes, &x[i..i + LANES]);
+    }
+    let mut s = join(&lanes);
+    for i in LANES * steps..n {
+        s = s + (x[i] - x[i]);
+    }
+    s == 0.0
+}
+
+pub fn add_scaled(alpha: f64, x: &[f64], y: &mut [f64]) {
+    let n = y.len();
+    if x.len() != n {
+        return;
+    }
+    for i in 0..n {
+        y[i] = y[i] + alpha * x[i];
+    }
+}
+
+pub fn scale(alpha: f64, x: &mut [f64]) {
+    for i in 0..x.len() {
+        x[i] = alpha * x[i];
+    }
+}

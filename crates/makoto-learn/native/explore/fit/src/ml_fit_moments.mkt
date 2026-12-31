@@ -1,0 +1,427 @@
+use ml_exp::{exp, expm1};
+use ml_extended::{exactly, ln_extended, log1p_extended, negated, times};
+use ml_fit_family::can_have;
+use ml_gamma::{ln_gamma, ln_gamma_one};
+use ml_log::{ln, log1p};
+use ml_real::{INFINITY, NAN, frexp, ldexp};
+use ml_stats::Estimate;
+use ml_stats_moments::{kurtosis, mean, variance};
+use ml_stats_order::sorted;
+use ml_sum::{accumulate_product, pair_add, pair_div, pair_mul, pair_sqrt, total, two_sum};
+
+const EULER: f64 = 0.5772156649015329;
+const LN_2: f64 = 0.6931471805599453;
+const LN_3: f64 = 1.0986122886681098;
+/// `sqrt(6) / pi`, `sqrt(3) / pi`, `sqrt 3` and `sqrt pi`.
+const GUMBEL: f64 = 0.7796968012336761;
+const LOGISTIC: f64 = 0.5513288954217921;
+const ROOT_3: f64 = 1.7320508075688772;
+const ROOT_PI: f64 = 1.772453850905516;
+
+/// `ln gamma(1 + h)`.
+fn ln_factorial(h: f64) -> Pair {
+    if h <= 0.5 { ln_gamma_one(exactly(h)) } else { exactly(ln_gamma(1.0 + h)) }
+}
+
+/// The equations of a shape that have no formula.
+#[derive(Copy)]
+enum Equation {
+    /// The square of the standard deviation over the mean of a Weibull distribution.
+    Weibull,
+    /// The ratio of the first two L-moments of a gamma distribution.
+    Gamma,
+    /// The ratio of the third to the second L-moment of an extreme value distribution, for the
+    /// shape `1 - s`.
+    Extreme,
+}
+
+fn at(e: Equation, s: f64) -> f64 {
+    match e {
+        Equation::Weibull => {
+            let one = ln_factorial(1.0 / s);
+            let d = pair_add(ln_factorial(2.0 / s), Pair { hi: -2.0 * one.hi, lo: -2.0 * one.lo });
+            expm1(d.hi + d.lo)
+        }
+        Equation::Gamma => exp(ln_gamma(s + 0.5) - ln_gamma(s + 1.0)) / ROOT_PI,
+        Equation::Extreme => {
+            let k = 1.0 - s;
+            let r = if f64_abs(k) < 1e-9 { LN_3 / LN_2 } else { expm1(k * LN_3) / expm1(k * LN_2) };
+            2.0 * r - 3.0
+        }
+    }
+}
+
+/// The place between `low` and `high` where a falling function has the value `y`, or NaN.
+fn found(e: Equation, y: f64, low: f64, high: f64) -> f64 {
+    let mut a = ln(low);
+    let mut b = ln(high);
+    if !(at(e, low) >= y && at(e, high) <= y) {
+        return NAN;
+    }
+    for _i in 0..70u32 {
+        let c = 0.5 * (a + b);
+        if at(e, exp(c)) > y {
+            a = c;
+        } else {
+            b = c;
+        }
+    }
+    exp(0.5 * (a + b))
+}
+
+/// The parameters if they are finite numbers.
+fn checked(p: [f64; 3]) -> Option<[f64; 3]> {
+    if f64_abs(p[0]) < INFINITY && f64_abs(p[1]) < INFINITY && f64_abs(p[2]) < INFINITY {
+        Some(p)
+    } else {
+        None
+    }
+}
+
+fn above_zero(a: f64) -> f64 {
+    if a > 0.0 { a } else { NAN }
+}
+
+/// Families with one parameter, whose mean decides.
+fn from_mean(family: Family, m: f64) -> [f64; 3] {
+    match family {
+        Family::Geometric => [1.0 / (1.0 + m), 0.0, 0.0],
+        Family::Binomial(n) => [m / (n as% f64), 0.0, 0.0],
+        _ => [m, 0.0, 0.0],
+    }
+}
+
+/// From the mean `m` and the variance `v` of positive numbers.
+fn positive(family: Family, m: f64, v: f64) -> [f64; 3] {
+    let q = m / v * m;
+    match family {
+        Family::LogNormal => {
+            let s = log1p(1.0 / q);
+            [ln(m) - 0.5 * s, f64_sqrt(s), 0.0]
+        }
+        Family::Gamma => [q, v / m, 0.0],
+        Family::Beta => {
+            let t = above_zero(m * (1.0 - m) / v - 1.0);
+            [m * t, (1.0 - m) * t, 0.0]
+        }
+        Family::Weibull => {
+            let k = found(Equation::Weibull, 1.0 / q, 0.05, 1e6);
+            [k, m * exp(-whole(ln_factorial(1.0 / k))), 0.0]
+        }
+        Family::Pareto => {
+            let k = 1.0 + f64_sqrt(1.0 + q);
+            [k, m * (k - 1.0) / k, 0.0]
+        }
+        Family::Fisher => {
+            // Both moments exist from `b = 4` on.
+            let b = above_zero(2.0 * m / (m - 1.0) - 4.0) + 4.0;
+            let c = v * (b - 2.0) * (b - 2.0) * (b - 4.0) / (2.0 * b * b);
+            [above_zero((b - 2.0) / (c - 1.0)), b, 0.0]
+        }
+        Family::NegativeBinomial => [above_zero(m / (v - m)) * m, m, 0.0],
+        _ => [m, q * m, 0.0],
+    }
+}
+
+fn whole(p: Pair) -> f64 {
+    p.hi + p.lo
+}
+
+/// From the mean and the standard deviation.
+fn located(family: Family, m: f64, s: f64) -> [f64; 3] {
+    match family {
+        Family::Uniform => [m - ROOT_3 * s, m + ROOT_3 * s, 0.0],
+        Family::Logistic => [m, LOGISTIC * s, 0.0],
+        Family::Laplace => [m, s / f64_sqrt(2.0), 0.0],
+        Family::Gumbel => [m - EULER * GUMBEL * s, GUMBEL * s, 0.0],
+        Family::GumbelSmallest => [m + EULER * GUMBEL * s, GUMBEL * s, 0.0],
+        _ => [m, s, 0.0],
+    }
+}
+
+/// How the moments of a family are used.
+#[derive(Copy)]
+enum Way {
+    NotOffered,
+    Mean,
+    Positive,
+    Located,
+    Fourth,
+}
+
+fn way(family: Family) -> Way {
+    match family {
+        Family::Cauchy => Way::NotOffered,
+        Family::ExtremeValue => Way::NotOffered,
+        Family::Student => Way::Fourth,
+        Family::Exponential => Way::Mean,
+        Family::ChiSquared => Way::Mean,
+        Family::Poisson => Way::Mean,
+        Family::Geometric => Way::Mean,
+        Family::Binomial(_) => Way::Mean,
+        Family::Normal => Way::Located,
+        Family::Uniform => Way::Located,
+        Family::Logistic => Way::Located,
+        Family::Laplace => Way::Located,
+        Family::Gumbel => Way::Located,
+        Family::GumbelSmallest => Way::Located,
+        _ => Way::Positive,
+    }
+}
+
+fn all_possible(family: Family, xs: &[f64]) -> Result<bool, Error> {
+    if xs.len() == 0 {
+        return Err(Error::Domain);
+    }
+    let mut possible: bool = true;
+    for i in 0..xs.len() {
+        if !(f64_abs(xs[i]) < INFINITY) {
+            return Err(Error::Domain);
+        }
+        possible = possible && can_have(family, xs[i]);
+    }
+    Ok(possible)
+}
+
+pub fn by_moments(family: Family, xs: &[f64]) -> Result<Option<[f64; 3]>, Error> {
+    if !all_possible(family, &xs)? {
+        return Ok(None);
+    }
+    let m = mean(&xs)?;
+    let v = variance(&xs, Estimate::Population)?;
+    let one: bool = match way(family) {
+        Way::NotOffered => {
+            return Ok(None);
+        }
+        Way::Mean => true,
+        _ => false,
+    };
+    if one {
+        let p = from_mean(family, m);
+        return Ok(if m > 0.0 { checked(p) } else { None });
+    }
+    if !(v > 0.0) {
+        return Ok(None);
+    }
+    match way(family) {
+        Way::Located => Ok(checked(located(family, m, f64_sqrt(v)))),
+        Way::Fourth => {
+            let k = kurtosis(&xs, Estimate::Population)?;
+            let df = 4.0 + 6.0 / above_zero(k);
+            Ok(checked([df, m, f64_sqrt(v * (df - 2.0) / df)]))
+        }
+        _ => Ok(checked(positive(family, m, v))),
+    }
+}
+
+pub fn l_moments(xs: &[f64]) -> Result<[f64; 3], Error> {
+    let _known = all_possible(Family::Normal, &xs)?;
+    let s = sorted(&xs)?;
+    let n = s.len();
+    let c = n as% f64;
+    // Differences from the middle, so that the sums lose nothing to a distant location.
+    let middle = if n / 2 < n { s[n / 2] } else { 0.0 };
+    let mut b0 = Pair { hi: 0.0, lo: 0.0 };
+    let mut b1 = Pair { hi: 0.0, lo: 0.0 };
+    let mut b2 = Pair { hi: 0.0, lo: 0.0 };
+    for i in 0..s.len() {
+        let j = i as% f64;
+        let d = s[i] - middle;
+        accumulate_product(&mut b0, 1.0, d);
+        accumulate_product(&mut b1, 2.0 * j - (c - 1.0), d);
+        // `6 j (j - 1) / ((n - 1) (n - 2)) - 6 j / (n - 1) + 1` times the denominator.
+        accumulate_product(
+            &mut b2,
+            6.0 * j * (j - 1.0) - 6.0 * j * (c - 2.0) + (c - 1.0) * (c - 2.0),
+            d,
+        );
+    }
+    let second = if n > 1 { total(b1) / c / (c - 1.0) } else { 0.0 };
+    let third = if n > 2 { total(b2) / c / ((c - 1.0) * (c - 2.0)) } else { 0.0 };
+    Ok([middle + total(b0) / c, second, third])
+}
+
+/// The extreme value distribution with the given L-moments.
+fn extreme_value(l: [f64; 3]) -> [f64; 3] {
+    // The ratio rises with the shape, from -1 to 1 at the shape 1.
+    let k = 1.0 - found(Equation::Extreme, l[2] / l[1], 1e-6, 1e3);
+    if f64_abs(k) < 1e-9 {
+        return [0.0, l[0] - EULER * l[1] / LN_2, l[1] / LN_2];
+    }
+    // The mean is `location + scale (g - 1) / k`, and the second is `scale g (2^k - 1) / k`.
+    let g = expm1(
+        if k > -0.5 && k < 0.5 { whole(ln_gamma_one(exactly(-k))) } else { ln_gamma(1.0 - k) },
+    );
+    let scale = l[1] * k / ((g + 1.0) * expm1(k * LN_2));
+    [k, l[0] - scale * g / k, scale]
+}
+
+/// Invert a small upper tail from its logarithm, including probabilities
+/// smaller than the least positive binary64 number. At most 2^64 positive
+/// observations give a tail above 2^-2162. The tail at 64 is below e^-2048.
+fn log_normal_tail(log_q: Pair) -> Pair {
+    if log_q.hi >= -750.0 {
+        return ml_erf::normal_quantile_far(log_q);
+    }
+    let mut lo = exactly(0.0);
+    let mut hi = exactly(64.0);
+    for _i in 0..110u32 {
+        let z = times(pair_add(lo, hi), 0.5);
+        let t = ml_erf::normal_tail(z, true);
+        let log_p = pair_add(t.log, ln_extended(t.factor));
+        if pair_add(log_p, negated(log_q)).hi > 0.0 {
+            lo = z;
+        } else {
+            hi = z;
+        }
+    }
+    times(pair_add(lo, hi), 0.5)
+}
+
+/// After normalization the largest summand is at least 1/2.
+/// Even 2^64 observations and weights up to 2^64 cannot bring
+/// terms this small within 700 bits of the sum. Keep products
+/// inside the exponent range of the split-product algorithm.
+fn scaled_value(x: f64, exponent: i32) -> f64 {
+    let v = ldexp(x, 0 -% exponent);
+    if v < 1e-260 { 0.0 } else { v }
+}
+
+/// The log-normal scale is sqrt(2) times the normal quantile with
+/// central probability L2/L1. For sorted positive observations,
+///
+///   L2/L1 = sum((2i-n+1) x_i) / ((n-1) sum(x_i))
+///   (1-L2/L1)/2 = sum((n-1-i) x_i) / ((n-1) sum(x_i)).
+///
+/// The first numerator is unchanged on subtracting the median,
+/// which makes all terms nonnegative. The second omits the largest
+/// value and is scaled separately to keep the upper tail positive.
+fn log_normal_split(s: &[f64]) -> Option<LogNormalLFit> {
+    let n = s.len();
+    if n < 2 {
+        return None;
+    }
+    let mut last = 0.0;
+    let mut before = 0.0;
+    for i in 0..s.len() {
+        before = last;
+        last = s[i];
+    }
+    let high = frexp(last).exponent;
+    let next = frexp(before).exponent;
+    let mid = if n / 2 < n { scaled_value(s[n / 2], high) } else { 0.0 };
+    let count = n as% f64;
+    let mut sum = exactly(0.0);
+    let mut distance = exactly(0.0);
+    let mut lower = exactly(0.0);
+    for i in 0..s.len() {
+        let x = scaled_value(s[i], high);
+        let rank = i as% f64;
+        sum = pair_add(sum, exactly(x));
+        let d = two_sum(x, -mid);
+        let term = pair_mul(d, exactly(2.0 * rank - (count - 1.0)));
+        distance = pair_add(distance, term);
+        if i < n - 1 {
+            let y = scaled_value(s[i], next);
+            let term = pair_mul(exactly(y), exactly(count - 1.0 - rank));
+            lower = pair_add(lower, term);
+        }
+    }
+    if !(distance.hi > 0.0) {
+        return None;
+    }
+    let den = pair_mul(sum, exactly(count - 1.0));
+    let central = times(pair_div(distance, den), 0.5);
+    let two = ln_extended(exactly(2.0));
+    let z = if central.hi < 0.42 {
+        ml_erf::normal_quantile_middle(central)
+    } else {
+        let delta = pair_add(ln_extended(lower), negated(ln_extended(den)));
+        let exponent = (next as% f64) - (high as% f64);
+        log_normal_tail(pair_add(delta, pair_mul(two, exactly(exponent))))
+    };
+    let mean = pair_div(sum, exactly(count));
+    let log_mean = if high >= 0 && high <= 128 {
+        let m = Pair { hi: ldexp(mean.hi, high), lo: ldexp(mean.lo, high) };
+        if m.hi > 0.5 && m.hi < 1.5 {
+            log1p_extended(pair_add(m, exactly(-1.0)))
+        } else {
+            ln_extended(m)
+        }
+    } else {
+        pair_add(ln_extended(mean), pair_mul(two, exactly(high as% f64)))
+    };
+    let scale = whole(pair_mul(pair_sqrt(exactly(2.0)), z));
+    let p = pair_add(log_mean, negated(pair_mul(z, z)));
+    // The sum rounds exactly as in whole(p). Save its residual for narrow samples.
+    let location = two_sum(p.hi, p.lo);
+    if scale > 0.0 && scale < INFINITY && f64_abs(location.hi) < INFINITY {
+        Some(LogNormalLFit { location: location, scale: scale })
+    } else {
+        None
+    }
+}
+
+fn log_normal_ordered(s: &[f64]) -> Option<[f64; 3]> {
+    match log_normal_split(&s) {
+        Some(p) => Some([p.location.hi, p.scale, 0.0]),
+        None => None,
+    }
+}
+
+pub fn log_normal_l_moments(xs: &[f64]) -> Result<Option<LogNormalLFit>, Error> {
+    if !all_possible(Family::LogNormal, &xs)? {
+        return Ok(None);
+    }
+    let ordered = sorted(&xs)?;
+    Ok(log_normal_split(&ordered))
+}
+
+fn from_l_moments(family: Family, l: [f64; 3]) -> [f64; 3] {
+    let t = l[1] / l[0];
+    match family {
+        Family::Normal => [l[0], ROOT_PI * l[1], 0.0],
+        Family::Gamma => {
+            let a = found(Equation::Gamma, t, 1e-3, 1e8);
+            [a, l[0] / a, 0.0]
+        }
+        Family::Weibull => {
+            let k = -LN_2 / log1p(-t);
+            [k, l[0] * exp(-whole(ln_factorial(1.0 / k))), 0.0]
+        }
+        Family::Pareto => {
+            let k = 0.5 * (1.0 / t + 1.0);
+            [k, l[0] * (k - 1.0) / k, 0.0]
+        }
+        Family::Uniform => [l[0] - 3.0 * l[1], l[0] + 3.0 * l[1], 0.0],
+        Family::Logistic => [l[0], l[1], 0.0],
+        Family::Laplace => [l[0], 4.0 * l[1] / 3.0, 0.0],
+        Family::Gumbel => [l[0] - EULER * l[1] / LN_2, l[1] / LN_2, 0.0],
+        Family::GumbelSmallest => [l[0] + EULER * l[1] / LN_2, l[1] / LN_2, 0.0],
+        Family::ExtremeValue => extreme_value(l),
+        Family::Exponential => [l[0], 0.0, 0.0],
+        _ => [NAN, NAN, NAN],
+    }
+}
+
+pub fn by_l_moments(family: Family, xs: &[f64]) -> Result<Option<[f64; 3]>, Error> {
+    if !all_possible(family, &xs)? {
+        return Ok(None);
+    }
+    match family {
+        Family::LogNormal => {
+            let ordered = sorted(&xs)?;
+            return Ok(log_normal_ordered(&ordered));
+        }
+        _ => {}
+    }
+    let l = l_moments(&xs)?;
+    let single: bool = match family {
+        Family::Exponential => true,
+        _ => false,
+    };
+    if !(l[1] > 0.0) && !(single && l[0] > 0.0) {
+        return Ok(None);
+    }
+    Ok(checked(from_l_moments(family, l)))
+}

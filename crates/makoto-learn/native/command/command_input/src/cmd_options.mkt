@@ -1,0 +1,1083 @@
+use ml_text::{equal, is_digit, is_letter, parse_uint};
+
+const MAX_PROBES: u64 = 256;
+const MAX_BAND_PROBES: u64 = 4096;
+const MAX_CLIPPED_PROBES: u64 = 16384;
+
+/// The options as they were read. An index is that of an argument, and 0 stands for none, since a
+/// value never comes first.
+struct Draft {
+    item: usize,
+    examples: usize,
+    target: usize,
+    out: usize,
+    keys: usize,
+    limit: Option<u32>,
+    wide_limit: usize,
+    samples: Option<u64>,
+    inputs: usize,
+    prior: Option<Prior>,
+    shift: Option<[u8; 2]>,
+    probes: Option<u64>,
+    hops: Option<u64>,
+    hidden: Option<Hidden>,
+    architecture: Option<Architecture>,
+    structure: Structure,
+    stop: usize,
+    length: Option<Length>,
+    equivalence: usize,
+    native: Option<bool>,
+    objective: Option<Objective>,
+    policy: Policy,
+    ranking: Option<Ranking>,
+    counterexamples: Option<Checks>,
+    probe_limit: Option<usize>,
+    probe_values: usize,
+    warm: bool,
+}
+
+fn empty() -> Draft {
+    Draft {
+        item: 0,
+        examples: 0,
+        target: 0,
+        out: 0,
+        keys: 0,
+        limit: None,
+        wide_limit: 0,
+        samples: None,
+        inputs: 0,
+        prior: None,
+        shift: None,
+        probes: None,
+        hops: None,
+        hidden: None,
+        architecture: None,
+        structure: Structure::Auto,
+        stop: 0,
+        length: None,
+        equivalence: 0,
+        native: None,
+        objective: None,
+        policy: Policy::Numeric,
+        ranking: None,
+        counterexamples: None,
+        probe_limit: None,
+        probe_values: 0,
+        warm: false,
+    }
+}
+
+/// Whether argument `i` is this text.
+fn is(args: &[Vec<u8>], i: usize, s: &[u8]) -> bool {
+    i < args.len() && equal(&args[i], &s)
+}
+
+fn put_argument(args: &[Vec<u8>], i: usize, b: &mut Buffer)
+    uses alloc
+    ensures b.data.len() >= old(b).data.len()
+{
+    if i < args.len() {
+        b.text(&args[i]);
+    }
+}
+
+/// The three parts of a message about argument `i`.
+fn about(before: &[u8], args: &[Vec<u8>], i: usize, after: &[u8], why: &mut Buffer)
+    uses alloc
+    ensures why.data.len() >= old(why).data.len()
+{
+    why.text(&before);
+    put_argument(&args, i, &mut why);
+    why.text(&after);
+}
+
+/// A decimal number as Rust reads an unsigned integer, with an optional plus sign.
+fn number(s: &[u8]) -> Option<u64> {
+    let n: usize = s.len();
+    if n == 0 {
+        return None;
+    }
+    let from: usize = if s[0] == 43 { 1 } else { 0 };
+    let done = parse_uint(&s[from..n]);
+    match done {
+        Ok(x) => Some(x),
+        Err(_) => None,
+    }
+}
+
+fn number_at(args: &[Vec<u8>], i: usize) -> Option<u64> {
+    if i < args.len() { number(&args[i]) } else { None }
+}
+
+fn between(x: Option<u64>, low: u64, high: u64) -> bool {
+    match x {
+        Some(n) => low <= n && n <= high,
+        None => false,
+    }
+}
+
+fn name(s: &[u8]) -> bool {
+    if s.len() == 0 || is_digit(s[0]) {
+        return false;
+    }
+    for i in 0..s.len() {
+        if !is_digit(s[i]) && !is_letter(s[i]) && s[i] != 95 {
+            return false;
+        }
+    }
+    true
+}
+
+/// The offset of the first `::`, or the length.
+fn colons(s: &[u8]) -> usize
+    ensures result <= s.len()
+{
+    if s.len() == 0 {
+        return 0;
+    }
+    for i in 1..s.len() {
+        if s[i - 1] == 58 && s[i] == 58 {
+            return i - 1;
+        }
+    }
+    s.len()
+}
+
+pub fn qualified(args: &[Vec<u8>], i: usize, why: &mut Buffer) -> bool {
+    if i < args.len() {
+        let n: usize = args[i].len();
+        let at = colons(&args[i]);
+        if n >= 2 && at <= n - 2 && name(&args[i][0..at]) && name(&args[i][at + 2..n]) {
+            return true;
+        }
+    }
+    about("expected MODULE::FN, got `", &args, i, "`", &mut why);
+    false
+}
+
+pub fn value(args: &[Vec<u8>], i: usize) -> bool {
+    if i >= args.len() || args[i].len() == 0 {
+        return false;
+    }
+    args[i].len() < 2 || args[i][0] != 45 || args[i][1] != 45
+}
+
+fn mode(args: &[Vec<u8>], i: usize) -> Policy {
+    if is(&args, i, "--discover") {
+        return Policy::Discover;
+    }
+    if is(&args, i, "--learn-representation") {
+        return Policy::Representation;
+    }
+    if is(&args, i, "--induce") {
+        return Policy::Induce;
+    }
+    if is(&args, i, "--learn-memory") { Policy::Memory } else { Policy::Numeric }
+}
+
+fn put_mode(p: Policy, b: &mut Buffer)
+    uses alloc
+{
+    match p {
+        Policy::Discover => b.text("--discover"),
+        Policy::Representation => b.text("--learn-representation"),
+        Policy::Induce => b.text("--induce"),
+        Policy::Memory => b.text("--learn-memory"),
+        Policy::Numeric => {}
+    }
+}
+
+/// Read every argument in turn.
+fn collect(args: &[Vec<u8>], d: &mut Draft, why: &mut Buffer) -> bool
+    uses alloc
+{
+    let mut warm = false;
+    for i in 0..args.len() {
+        warm = warm || is(&args, i, "--warm-start");
+    }
+    let mut i: usize = 0;
+    while i < args.len()
+        decreases args.len() - i
+    {
+        let policy = mode(&args, i);
+        if is(&args, i, "--warm-start") {
+            if d.warm {
+                why.text("repeated learn option `--warm-start`");
+                return false;
+            }
+            d.warm = true;
+            i += 1;
+        } else if policy != Policy::Numeric {
+            if d.policy == policy {
+                about("repeated learn option `", &args, i, "`", &mut why);
+                return false;
+            }
+            if d.policy != Policy::Numeric {
+                why.text("choose only one of ");
+                put_mode(d.policy, &mut why);
+                about(" and ", &args, i, "", &mut why);
+                return false;
+            }
+            d.policy = policy;
+            i += 1;
+        } else {
+            if args.len() - i < 2 || !value(&args, i + 1) {
+                about("expected a value after `", &args, i, "`", &mut why);
+                return false;
+            }
+            let fine = option(&args, i, i + 1, warm, &mut d, &mut why);
+            if !fine {
+                return false;
+            }
+            i += 2;
+        }
+    }
+    true
+}
+
+/// Take the option `f` with the value `v`. An option that is unknown, repeated or excluded by
+/// another one comes to the end.
+fn option(args: &[Vec<u8>], f: usize, v: usize, warm: bool, d: &mut Draft, why: &mut Buffer) -> bool
+    uses alloc
+{
+    if is(&args, f, "--ranking") && d.ranking == None {
+        if is(&args, v, "size") {
+            d.ranking = Some(Ranking::Size);
+        } else if is(&args, v, "learned") {
+            d.ranking = Some(Ranking::Learned);
+        } else if is(&args, v, "adaptive") {
+            d.ranking = Some(Ranking::Adaptive);
+        } else {
+            why.text("--ranking takes size, learned or adaptive");
+            return false;
+        }
+        return true;
+    }
+    if is(&args, f, "--counterexamples") && d.counterexamples == None {
+        if is(&args, v, "off") {
+            d.counterexamples = Some(Checks::Off);
+        } else if is(&args, v, "auto") {
+            d.counterexamples = Some(Checks::Auto);
+        } else if is(&args, v, "opaque") {
+            d.counterexamples = Some(Checks::Opaque);
+        } else if is(&args, v, "bit") {
+            d.counterexamples = Some(Checks::Bit);
+        } else if is(&args, v, "feedback") {
+            d.counterexamples = Some(Checks::Feedback);
+        } else if is(&args, v, "guided") {
+            d.counterexamples = Some(Checks::Guided);
+        } else if is(&args, v, "exhaustive") {
+            d.counterexamples = Some(Checks::Exhaustive);
+        } else if is(&args, v, "boundary") {
+            d.counterexamples = Some(Checks::Boundary);
+        } else {
+            why.text(
+                "--counterexamples takes off, auto, opaque, bit, feedback, guided, exhaustive or boundary",
+            );
+            return false;
+        }
+        return true;
+    }
+    if is(&args, f, "--probe-limit") && d.probe_limit == None {
+        match number_at(&args, v) {
+            Some(n) => {
+                if n >= 65536 && n <= 131072 {
+                    d.probe_limit = Some(n as usize);
+                    return true;
+                }
+            }
+            None => {}
+        }
+        why.text("--probe-limit takes 65536..=131072");
+        return false;
+    }
+    if is(&args, f, "--probe-values") && d.probe_values == 0 {
+        d.probe_values = v;
+        return true;
+    }
+    let mut taken = names(&args, f, v, &mut d, &mut why);
+    if taken == Taken::Other {
+        taken = limits(&args, f, v, warm, &mut d, &mut why);
+    }
+    if taken == Taken::Other {
+        taken = queries(&args, f, v, &mut d, &mut why);
+    }
+    if taken == Taken::Other {
+        taken = models(&args, f, v, &mut d, &mut why);
+    }
+    if taken == Taken::Other {
+        taken = ways(&args, f, v, &mut d, &mut why);
+    }
+    if taken != Taken::Other {
+        return taken == Taken::Yes;
+    }
+    if is(&args, f, "--keys") || is(&args, f, "--max-error") {
+        why.text("choose exactly one of --max-error and --keys");
+        return false;
+    }
+    about("unexpected or repeated learn option `", &args, f, "`", &mut why);
+    false
+}
+
+/// What became of an option.
+#[derive(Copy)]
+enum Taken {
+    Yes,
+    /// It is wrong, and the reason has been given.
+    No,
+    /// It is another one.
+    Other,
+}
+
+fn no(reason: &[u8], why: &mut Buffer) -> Taken
+    uses alloc
+{
+    why.text(&reason);
+    Taken::No
+}
+
+fn names(args: &[Vec<u8>], f: usize, v: usize, d: &mut Draft, why: &mut Buffer) -> Taken
+    uses alloc
+{
+    if is(&args, f, "--examples") && d.examples == 0 {
+        d.examples = v;
+        return Taken::Yes;
+    }
+    if is(&args, f, "--out") && d.out == 0 {
+        d.out = v;
+        return Taken::Yes;
+    }
+    if is(&args, f, "--prove-equivalent") && d.equivalence == 0 {
+        d.equivalence = v;
+        return Taken::Yes;
+    }
+    let item = is(&args, f, "--item") && d.item == 0;
+    let target = is(&args, f, "--as") && d.target == 0;
+    let stop = is(&args, f, "--stop-predicate") && d.stop == 0;
+    if !item && !target && !stop {
+        return Taken::Other;
+    }
+    let fine = qualified(&args, v, &mut why);
+    if !fine {
+        return Taken::No;
+    }
+    if item {
+        d.item = v;
+    } else if target {
+        d.target = v;
+    } else {
+        d.stop = v;
+    }
+    Taken::Yes
+}
+
+/// The budget as a `u32`, or its largest value for a greater one.
+fn budget(s: &[u8]) -> Option<u32> {
+    let n: usize = s.len();
+    let from: usize = if n > 0 && (s[0] == 43 || s[0] == 45) { 1 } else { 0 };
+    let mut value: u64 = 0;
+    let mut any = false;
+    for i in from..n
+        invariant from <= n && n == s.len()
+        invariant value <= 4294967295
+    {
+        if !is_digit(s[i]) {
+            return None;
+        }
+        any = any || s[i] != 48;
+        let next = value * 10 + ((s[i] -% 48) as u64);
+        value = if next > 4294967295 { 4294967295 } else { next };
+    }
+    if from == n || (any && s[0] == 45) {
+        return None;
+    }
+    Some(value as u32)
+}
+
+fn limits(
+    args: &[Vec<u8>],
+    f: usize,
+    v: usize,
+    warm: bool,
+    d: &mut Draft,
+    why: &mut Buffer,
+) -> Taken
+    uses alloc
+{
+    if is(&args, f, "--keys") && d.keys == 0 && d.limit == None {
+        d.keys = v;
+        return Taken::Yes;
+    }
+    if !is(&args, f, "--max-error") || d.limit != None || d.keys != 0 || v >= args.len() {
+        return Taken::Other;
+    }
+    if warm {
+        d.limit = budget(&args[v]);
+        if d.limit == None {
+            let t = no("--max-error takes a nonnegative decimal integer", &mut why);
+            return t;
+        }
+        d.wide_limit = v;
+        return Taken::Yes;
+    }
+    match number(&args[v]) {
+        Some(n) => {
+            if n <= 4294967295 {
+                d.limit = Some(n as u32);
+            }
+        }
+        None => {}
+    }
+    if d.limit == None {
+        let t = no("--max-error takes a nonnegative u32", &mut why);
+        return t;
+    }
+    Taken::Yes
+}
+
+fn small(s: &[u8]) -> Option<u8> {
+    match number(&s) {
+        Some(n) => if n <= 255 { Some(n as u8) } else { None },
+        None => None,
+    }
+}
+
+/// Two offsets with a comma between them.
+fn pair(s: &[u8]) -> Option<[u8; 2]> {
+    let n: usize = s.len();
+    let mut at: usize = n;
+    for i in 0..n
+        invariant n == s.len()
+        invariant at == n || at < i
+    {
+        if at == n && s[i] == 44 {
+            at = i;
+        }
+    }
+    if at >= n {
+        return None;
+    }
+    match small(&s[0..at]) {
+        Some(x) => match small(&s[at + 1..n]) {
+            Some(y) => Some([x, y]),
+            None => None,
+        },
+        None => None,
+    }
+}
+
+fn queries(args: &[Vec<u8>], f: usize, v: usize, d: &mut Draft, why: &mut Buffer) -> Taken
+    uses alloc
+{
+    let sampled = d.samples != None || d.inputs != 0;
+    if is(&args, f, "--samples") && !sampled {
+        d.samples = number_at(&args, v);
+        if !between(d.samples, 2, 65536) {
+            let t = no("--samples takes 2..=65536", &mut why);
+            return t;
+        }
+        return Taken::Yes;
+    }
+    if is(&args, f, "--inputs") && !sampled {
+        d.inputs = v;
+        return Taken::Yes;
+    }
+    if is(&args, f, "--probe-prior") && d.prior == None {
+        if is(&args, v, "subunit") {
+            d.prior = Some(Prior::Subunit);
+        } else if is(&args, v, "clipped") {
+            d.prior = Some(Prior::Clipped);
+        } else {
+            let t = no("--probe-prior takes subunit or clipped", &mut why);
+            return t;
+        }
+        return Taken::Yes;
+    }
+    if is(&args, f, "--probe-shift") && d.shift == None && v < args.len() {
+        d.shift = pair(&args[v]);
+        if d.shift == None {
+            let t = no("--probe-shift takes two comma-separated offsets in 0..=255", &mut why);
+            return t;
+        }
+        return Taken::Yes;
+    }
+    if is(&args, f, "--probes") && d.probes == None {
+        d.probes = number_at(&args, v);
+        if !between(d.probes, 2, MAX_CLIPPED_PROBES) {
+            let t = no("--probes takes 2..=16384", &mut why);
+            return t;
+        }
+        return Taken::Yes;
+    }
+    Taken::Other
+}
+
+pub fn architecture(s: &[u8]) -> Option<Architecture> {
+    if s.len() == 0 {
+        return None;
+    }
+    if equal(&s, "auto") {
+        return Some(Architecture::Auto);
+    }
+    if equal(&s, "constant") {
+        return Some(Architecture::Constant);
+    }
+    if equal(&s, "affine") {
+        return Some(Architecture::Affine);
+    }
+    if equal(&s, "tree") {
+        return Some(Architecture::Tree);
+    }
+    if equal(&s, "error-tree") {
+        return Some(Architecture::ErrorTree);
+    }
+    if equal(&s, "boosted") {
+        return Some(Architecture::Boosted);
+    }
+    if equal(&s, "relu") {
+        return Some(Architecture::Relu);
+    }
+    if equal(&s, "deep") {
+        return Some(Architecture::Deep);
+    }
+    if equal(&s, "scale") {
+        return Some(Architecture::Scale);
+    }
+    if equal(&s, "geometry") {
+        return Some(Architecture::Geometry);
+    }
+    if equal(&s, "conic") {
+        return Some(Architecture::Conic);
+    }
+    if equal(&s, "radial") { Some(Architecture::Radial) } else { None }
+}
+
+fn models(args: &[Vec<u8>], f: usize, v: usize, d: &mut Draft, why: &mut Buffer) -> Taken
+    uses alloc
+{
+    if is(&args, f, "--hops") && d.hops == None {
+        d.hops = number_at(&args, v);
+        if !between(d.hops, 1, 8) {
+            let t = no("--hops takes a maximum depth of 1..=8", &mut why);
+            return t;
+        }
+        return Taken::Yes;
+    }
+    if is(&args, f, "--hidden-width") && d.hidden == None {
+        if is(&args, v, "auto") {
+            d.hidden = Some(Hidden::Compare);
+            return Taken::Yes;
+        }
+        let width = number_at(&args, v);
+        if !between(width, 1, 4) {
+            let t = no("--hidden-width takes auto or 1..=4", &mut why);
+            return t;
+        }
+        match width {
+            Some(n) => {
+                d.hidden = Some(Hidden::Fixed(n));
+            }
+            None => {}
+        }
+        return Taken::Yes;
+    }
+    if !is(&args, f, "--architecture")
+        || d.architecture != None
+        || d.structure != Structure::Auto
+        || v >= args.len() {
+        return Taken::Other;
+    }
+    if is(&args, v, "bit-tree") {
+        d.structure = Structure::BitTree;
+    } else if is(&args, v, "gnn") {
+        d.structure = Structure::Gnn;
+    } else if is(&args, v, "fold") {
+        d.structure = Structure::Fold;
+    } else {
+        d.architecture = architecture(&args[v]);
+        if d.architecture == None {
+            let t = no(
+                "--architecture takes auto, constant, affine, tree, error-tree, boosted, relu, deep, scale, geometry, conic, radial, bit-tree, gnn or fold",
+                &mut why,
+            );
+            return t;
+        }
+    }
+    Taken::Yes
+}
+
+fn length(args: &[Vec<u8>], v: usize) -> Option<Length> {
+    if is(&args, v, "learned") {
+        return Some(Length::Learned);
+    }
+    if is(&args, v, "sequence") {
+        return Some(Length::Sequence);
+    }
+    if is(&args, v, "stream") {
+        return Some(Length::Stream);
+    }
+    if is(&args, v, "stop") {
+        return Some(Length::Stop);
+    }
+    if is(&args, v, "predicate") {
+        return Some(Length::Predicate);
+    }
+    if is(&args, v, "function") {
+        return Some(Length::Function);
+    }
+    if is(&args, v, "generalize") { Some(Length::Generalize) } else { None }
+}
+
+fn ways(args: &[Vec<u8>], f: usize, v: usize, d: &mut Draft, why: &mut Buffer) -> Taken
+    uses alloc
+{
+    if is(&args, f, "--output-length") && d.length == None {
+        d.length = length(&args, v);
+        if d.length == None {
+            let t = no(
+                "--output-length takes learned, sequence, stream, stop, predicate, function or generalize",
+                &mut why,
+            );
+            return t;
+        }
+        return Taken::Yes;
+    }
+    if is(&args, f, "--selection") && d.native == None {
+        if is(&args, v, "native") {
+            d.native = Some(true);
+        } else if is(&args, v, "static") {
+            d.native = Some(false);
+        } else {
+            let t = no("--selection takes native or static", &mut why);
+            return t;
+        }
+        return Taken::Yes;
+    }
+    if is(&args, f, "--optimize") && d.objective == None {
+        if is(&args, v, "accuracy") {
+            d.objective = Some(Objective::Accuracy);
+        } else if is(&args, v, "latency") {
+            d.objective = Some(Objective::Latency);
+        } else if is(&args, v, "size") {
+            d.objective = Some(Objective::Size);
+        } else {
+            let t = no("--optimize takes latency, accuracy or size", &mut why);
+            return t;
+        }
+        return Taken::Yes;
+    }
+    Taken::Other
+}
+
+/// Whether the architecture is absent or `auto`.
+fn open_family(d: &Draft) -> bool {
+    match d.architecture {
+        None => true,
+        Some(a) => a == Architecture::Auto,
+    }
+}
+
+/// The rules of a warm start, and its defaults.
+fn warmed(d: &mut Draft, why: &mut Buffer) -> bool
+    uses alloc
+{
+    if !d.warm {
+        return true;
+    }
+    let slow = match d.objective {
+        Some(o) => o != Objective::Latency,
+        None => false,
+    };
+    if d.item == 0
+        || d.examples != 0
+        || d.keys != 0
+        || d.policy != Policy::Numeric
+        || d.structure != Structure::Auto
+        || d.length != None
+        || d.hops != None
+        || d.hidden != None
+        || d.stop != 0
+        || d.prior != None
+        || d.equivalence != 0
+        || slow {
+        why.text("--warm-start requires a numeric --item and optimizes complete search latency");
+        return false;
+    }
+    if d.limit == None {
+        d.limit = Some(4294967295);
+    }
+    if d.samples == None && d.inputs == 0 {
+        d.samples = Some(256);
+    }
+    true
+}
+
+fn probed(d: &Draft, why: &mut Buffer) -> bool
+    uses alloc
+{
+    if d.shift != None && d.prior != Some(Prior::Subunit) {
+        why.text("--probe-shift requires --probe-prior subunit");
+        return false;
+    }
+    if d.prior != None && (d.probes == None || d.architecture != Some(Architecture::Radial)) {
+        why.text("--probe-prior requires --architecture radial and --probes N");
+        return false;
+    }
+    let most = match d.prior {
+        None => MAX_PROBES,
+        Some(p) => if p == Prior::Subunit { MAX_BAND_PROBES } else { MAX_CLIPPED_PROBES },
+    };
+    if d.probes != None && !between(d.probes, 0, most) {
+        why.text("--probes takes 2..=");
+        why.uint(most);
+        why.text(" for this sampler");
+        return false;
+    }
+    true
+}
+
+/// Where the data comes from.
+fn sourced(d: &mut Draft, why: &mut Buffer) -> bool
+    uses alloc
+{
+    if (d.item == 0) == (d.examples == 0) {
+        why.text("learn requires exactly one of --item MODULE::FN and --examples FILE");
+        return false;
+    }
+    if d.item != 0 {
+        return true;
+    }
+    if d.keys != 0
+        || d.samples != None
+        || d.inputs != 0
+        || d.probes != None
+        || d.equivalence != 0
+        || d.policy != Policy::Numeric
+        || d.structure != Structure::Auto
+        || d.length != None
+        || d.stop != 0
+        || d.hops != None
+        || d.hidden != None
+        || d.native == Some(true) {
+        why.text(
+            "--examples uses static numeric fitting without teacher queries, sampling, structured modes or equivalence checks",
+        );
+        return false;
+    }
+    d.native = Some(false);
+    if d.limit == None {
+        d.limit = Some(0);
+    }
+    true
+}
+
+/// The rules of the modes that learn a program from whole values.
+fn programmed(d: &Draft, why: &mut Buffer) -> bool
+    uses alloc
+{
+    if d.policy != Policy::Numeric
+        && (d.architecture != None || d.structure != Structure::Auto || d.objective != None) {
+        put_mode(d.policy, &mut why);
+        why.text(" excludes --architecture and --optimize");
+        return false;
+    }
+    if d.policy == Policy::Numeric && d.structure != Structure::BitTree {
+        return true;
+    }
+    let sampled = d.samples != None && d.limit == Some(0);
+    let plain = d.native != Some(true)
+        && d.length == None
+        && d.hops == None
+        && d.hidden == None
+        && d.probes == None;
+    if sampled && plain {
+        return true;
+    }
+    if d.policy == Policy::Numeric {
+        why.text("bit-tree");
+    } else {
+        put_mode(d.policy, &mut why);
+    }
+    if !sampled {
+        why.text(" requires --samples N and --max-error 0");
+    } else {
+        why.text(" uses static selection without structured options or probes");
+    }
+    false
+}
+
+/// The rules between the remaining options. `objective` has its default.
+fn combined(d: &Draft, objective: Objective, why: &mut Buffer) -> bool
+    uses alloc
+{
+    if d.native == Some(true) && objective != Objective::Latency {
+        why.text("--selection native requires the latency objective");
+        return false;
+    }
+    if (d.hops != None || d.hidden != None)
+        && ((d.structure == Structure::Fold && d.hops != None) || !open_family(&d)) {
+        why.text("--hops requires gnn or auto, --hidden-width also accepts fold");
+        return false;
+    }
+    if d.probes != None
+        && (d.keys != 0 || d.structure != Structure::Auto || d.hops != None || d.hidden != None) {
+        why.text("--probes supports numeric models and fixed feature encoders only");
+        return false;
+    }
+    if d.length != None && (d.probes != None || d.keys != 0 || !open_family(&d)) {
+        why.text("--output-length requires a graph or tree vector model");
+        return false;
+    }
+    if d.equivalence != 0 && d.limit != Some(0) {
+        why.text("--prove-equivalent requires --max-error 0");
+        return false;
+    }
+    if d.keys == 0 && d.limit == None {
+        why.text("learn requires --max-error N or --keys FILE");
+        return false;
+    }
+    if d.keys != 0
+        && (objective != Objective::Latency
+            || d.architecture != None
+            || d.samples != None
+            || d.inputs != 0
+            || d.structure != Structure::Auto
+            || d.hops != None
+            || d.hidden != None) {
+        why.text("--keys supports only guarded lookup and --optimize latency");
+        return false;
+    }
+    true
+}
+
+/// `--stop-predicate` chooses its own length.
+fn stopping(d: &mut Draft, why: &mut Buffer) -> bool
+    uses alloc
+{
+    if d.stop == 0 {
+        return true;
+    }
+    if d.length != None && d.length != Some(Length::Predicate) {
+        why.text("--stop-predicate requires --output-length predicate");
+        return false;
+    }
+    d.length = Some(Length::Predicate);
+    true
+}
+
+pub fn parse(args: &[Vec<u8>], why: &mut Buffer) -> Option<Options> {
+    let mut reason = Buffer::new();
+    let o = read(&args, &mut reason);
+    let done = reason.finish();
+    match done {
+        Ok(s) => why.text(&s),
+        Err(_) => {
+            why.full = true;
+        }
+    }
+    o
+}
+
+fn read(args: &[Vec<u8>], why: &mut Buffer) -> Option<Options>
+    uses alloc
+{
+    let mut d = empty();
+    let mut fine = collect(&args, &mut d, &mut why);
+    // Diagnose the counterexample and probe options before ranking in either argument order.
+    if fine && d.counterexamples != None && d.policy != Policy::Induce {
+        why.text("--counterexamples requires --induce");
+        return None;
+    }
+    if fine && d.probe_values != 0 && d.counterexamples != Some(Checks::Opaque) {
+        why.text("--probe-values requires --induce --counterexamples opaque");
+        return None;
+    }
+    if fine
+        && d.probe_limit != None
+        && d.counterexamples != Some(Checks::Opaque)
+        && d.counterexamples != Some(Checks::Bit)
+        && d.counterexamples != Some(Checks::Feedback) {
+        why.text("--probe-limit requires --induce --counterexamples opaque, bit or feedback");
+        return None;
+    }
+    if fine && d.ranking != None && d.policy != Policy::Induce {
+        why.text("--ranking requires --induce");
+        return None;
+    }
+    if fine {
+        fine = warmed(&mut d, &mut why);
+    }
+    if fine {
+        fine = probed(&d, &mut why);
+    }
+    if fine {
+        fine = sourced(&mut d, &mut why);
+    }
+    if !fine {
+        return None;
+    }
+    let objective = match d.objective {
+        Some(o) => o,
+        None => if d.policy != Policy::Numeric { Objective::Accuracy } else { Objective::Latency },
+    };
+    if d.native == None && (objective != Objective::Latency || d.structure == Structure::BitTree) {
+        d.native = Some(false);
+    }
+    fine = stopping(&mut d, &mut why);
+    if fine {
+        fine = programmed(&d, &mut why);
+    }
+    if fine {
+        fine = combined(&d, objective, &mut why);
+    }
+    if !fine {
+        return None;
+    }
+    Some(Options {
+        item: d.item,
+        examples: d.examples,
+        target: d.target,
+        out: d.out,
+        keys: d.keys,
+        max_error: match d.limit {
+            Some(n) => n,
+            None => 0,
+        },
+        wide_error: d.wide_limit,
+        samples: d.samples,
+        inputs: d.inputs,
+        prior: d.prior,
+        shift: match d.shift {
+            Some(x) => x,
+            None => [0, 0],
+        },
+        probes: d.probes,
+        hops: d.hops,
+        hidden: match d.hidden {
+            Some(h) => h,
+            None => Hidden::Adaptive,
+        },
+        architecture: d.architecture,
+        structure: d.structure,
+        stop: d.stop,
+        length: match d.length {
+            Some(x) => x,
+            None => Length::Aligned,
+        },
+        equivalence: d.equivalence,
+        native: d.native,
+        objective: objective,
+        policy: d.policy,
+        ranking: d.ranking,
+        counterexamples: d.counterexamples,
+        probe_limit: d.probe_limit,
+        probe_values: d.probe_values,
+        warm: d.warm,
+    })
+}
+
+pub fn put_target(args: &[Vec<u8>], o: &Options, b: &mut Buffer) {
+    if o.target != 0 {
+        put_argument(&args, o.target, &mut b);
+    } else if o.item != 0 {
+        put_argument(&args, o.item, &mut b);
+        b.text("_learned");
+    } else {
+        b.text("model::predict");
+    }
+}
+
+/// A decimal number of any size, without a sign for less than zero.
+fn natural(s: &[u8]) -> bool {
+    let n: usize = s.len();
+    let from: usize = if n > 0 && (s[0] == 43 || s[0] == 45) { 1 } else { 0 };
+    let mut any = false;
+    for i in from..n
+        invariant from <= n && n == s.len()
+    {
+        if !is_digit(s[i]) {
+            return false;
+        }
+        any = any || s[i] != 48;
+    }
+    from < n && !(any && s[0] == 45)
+}
+
+fn family(args: &[Vec<u8>], v: usize) -> bool {
+    is(&args, v, "auto")
+        || is(&args, v, "constant")
+        || is(&args, v, "affine")
+        || is(&args, v, "polynomial")
+        || is(&args, v, "piecewise")
+        || is(&args, v, "tree")
+        || is(&args, v, "relu")
+        || is(&args, v, "table")
+}
+
+/// The bit of the option at `f`, or 0 when exact learning does not have it with the value at `v`.
+fn exact_option(args: &[Vec<u8>], f: usize, v: usize) -> u32
+    uses alloc
+{
+    let mut why = Buffer::new();
+    if is(&args, f, "--item") || is(&args, f, "--as") {
+        let fine = qualified(&args, v, &mut why);
+        return if !fine { 0 } else if is(&args, f, "--item") { 1 } else { 2 };
+    }
+    if is(&args, f, "--examples") {
+        return 4;
+    }
+    if is(&args, f, "--out") {
+        return 8;
+    }
+    if is(&args, f, "--max-error") {
+        return if v < args.len() && natural(&args[v]) { 16 } else { 0 };
+    }
+    if is(&args, f, "--architecture") {
+        return if family(&args, v) { 32 } else { 0 };
+    }
+    if is(&args, f, "--optimize") {
+        let known = is(&args, v, "accuracy") || is(&args, v, "latency") || is(&args, v, "size");
+        return if known { 64 } else { 0 };
+    }
+    if is(&args, f, "--selection") {
+        return if is(&args, v, "static") { 128 } else { 0 };
+    }
+    if is(&args, f, "--samples") {
+        return if between(number_at(&args, v), 2, 65536) { 256 } else { 0 };
+    }
+    if is(&args, f, "--probes") {
+        return if between(number_at(&args, v), 0, 65536) { 512 } else { 0 };
+    }
+    if is(&args, f, "--inputs") {
+        return 1024;
+    }
+    if is(&args, f, "--bounds") { 2048 } else { 0 }
+}
+
+pub fn exact(args: &[Vec<u8>]) -> bool {
+    if args.len() == 0 {
+        return false;
+    }
+    let mut seen: u32 = 0;
+    let mut i: usize = 0;
+    while i < args.len()
+        decreases args.len() - i
+    {
+        if args.len() - i < 2 || !value(&args, i + 1) {
+            return false;
+        }
+        let bit = exact_option(&args, i, i + 1);
+        if bit == 0 || seen & bit != 0 {
+            return false;
+        }
+        seen = seen | bit;
+        i += 2;
+    }
+    // The bits above 128 ask a function for more rows.
+    let asks = seen & 3840;
+    if seen & 1024 != 0 && seen & 2304 != 0 {
+        return false;
+    }
+    if seen & 5 == 1 { true } else { seen & 5 == 4 && asks == 0 }
+}

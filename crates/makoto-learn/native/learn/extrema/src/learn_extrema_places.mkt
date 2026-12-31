@@ -1,0 +1,129 @@
+use learn_extrema_types::lost;
+use learn_failure::made;
+
+const FREE: usize = 0xffffffffffffffff;
+
+pub fn nowhere() -> Places {
+    Places { keys: vec_new(), values: vec_new(), count: 0 }
+}
+
+/// The first slot to look at, from the high bits of a product.
+fn bucket(key: usize, slots: usize) -> usize
+    requires slots > 0
+    ensures result < slots
+{
+    let mixed: u64 = (key as u64) *% 0x9e3779b97f4a7c15;
+    ((mixed >> 20) as usize) % slots
+}
+
+/// The slot of `key`, or the free one where it belongs. `keys.len()` if there is neither.
+fn slot(keys: &[usize], key: usize) -> usize
+    ensures result <= keys.len()
+{
+    let n: usize = keys.len();
+    if n == 0 {
+        return n;
+    }
+    let mut s: usize = bucket(key, n);
+    for _ in 0..n {
+        if s >= n {
+            s = 0;
+        }
+        if keys[s] == key || keys[s] == FREE {
+            return s;
+        }
+        s = s +% 1;
+    }
+    n
+}
+
+pub fn found(t: &Places, key: usize) -> Option<usize> {
+    let s: usize = slot(&t.keys, key);
+    if s < t.keys.len() && s < t.values.len() && t.keys[s] == key {
+        return Some(t.values[s]);
+    }
+    None
+}
+
+pub fn holds(t: &Places, key: usize) -> bool {
+    let s: usize = slot(&t.keys, key);
+    s < t.keys.len() && t.keys[s] == key
+}
+
+/// Write one entry where `s` says that it belongs, and return the value there before.
+fn write(keys: &mut [usize], values: &mut [usize], s: usize, key: usize, value: usize) -> usize
+    requires s < keys.len() && s < values.len()
+{
+    let before: usize = values[s];
+    keys[s] = key;
+    values[s] = value;
+    before
+}
+
+/// Copy the entries with a key below `limit` into larger arrays. The result is their number.
+fn refill(
+    keys: &mut [usize],
+    values: &mut [usize],
+    from_keys: &[usize],
+    from_values: &[usize],
+    limit: usize,
+) -> usize {
+    let mut n: usize = 0;
+    for i in 0..from_keys.len() {
+        if i < from_values.len() && from_keys[i] < limit && from_keys[i] != FREE {
+            let s: usize = slot(&keys, from_keys[i]);
+            if s < keys.len() && s < values.len() {
+                let before = write(&mut keys, &mut values, s, from_keys[i], from_values[i]);
+                n = n +% 1;
+            }
+        }
+    }
+    n
+}
+
+/// Make room for one more key. The number of slots is a power of two.
+fn grow(t: &mut Places, limit: usize) -> Result<(), Failure>
+    uses alloc
+    ensures is_ok(result) ==> t.keys.len() > 0
+{
+    let n: usize = t.keys.len();
+    let size: usize = if n < 16 { 16 } else if n > 0x1000000000000 { n } else { n * 2 };
+    let mut keys = made(size, FREE)?;
+    let mut values = made(size, 0usize)?;
+    let kept: usize = refill(&mut keys, &mut values, &t.keys, &t.values, limit);
+    t.keys = keys;
+    t.values = values;
+    t.count = kept;
+    Ok(())
+}
+
+/// One entry in a table with a free slot.
+fn enter(t: &mut Places, key: usize, value: usize) -> Result<Option<usize>, Failure>
+    requires t.keys.len() > 0
+    ensures t.keys.len() > 0
+{
+    let s: usize = slot(&t.keys, key);
+    if s >= t.keys.len() || s >= t.values.len() {
+        return Err(lost());
+    }
+    let known: bool = t.keys[s] == key;
+    let before: usize = write(&mut t.keys, &mut t.values, s, key, value);
+    if known {
+        return Ok(Some(before));
+    }
+    t.count = t.count +% 1;
+    Ok(None)
+}
+
+pub fn place(t: &mut Places, key: usize, value: usize, limit: usize) -> Result<
+    Option<usize>,
+    Failure,
+> {
+    if t.count >= t.keys.len() / 2 {
+        grow(&mut t, limit)?;
+    }
+    if t.keys.len() == 0 {
+        return Err(lost());
+    }
+    enter(&mut t, key, value)
+}

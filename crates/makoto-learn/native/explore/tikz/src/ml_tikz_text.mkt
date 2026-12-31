@@ -1,0 +1,521 @@
+use ml_font_encoding::decode;
+
+pub fn put_text(b: &mut Buffer, text: &[u8], raw: bool, own: bool) -> usize {
+    let mut missing: usize = 0;
+    let mut at: usize = 0;
+    // What the last character was: 1 for a space or none, 2 for one that a font may join to the
+    // next, 0 for any other.
+    let mut last: u8 = 1;
+    while at < text.len()
+        invariant b.data.len() >= old(b).data.len()
+        invariant at <= text.len()
+        invariant text.len() == 0 ==> missing == 0
+        decreases text.len() - at
+    {
+        let c = text[at];
+        if c < 128 {
+            at = at + 1;
+            let ends = at >= text.len();
+            if c == 32 {
+                // TeX drops a space at the start or the end and joins two.
+                if last == 1 || ends {
+                    b.text("\\ ");
+                } else {
+                    b.byte(32);
+                }
+                last = 1;
+            } else {
+                let joins = joined(c);
+                if joins && last == 2 {
+                    b.text("\\mlj");
+                }
+                let known = put_ascii(&mut b, c);
+                if !known {
+                    missing = missing +% 1;
+                }
+                last = if joins { 2 } else { 0 };
+            }
+        } else {
+            let from = at;
+            match decode(&text, at) {
+                Ok(d) => {
+                    at = d.next;
+                    if own {
+                        put_code(&mut b, d.scalar);
+                    }
+                    let known = put_sign(&mut b, d.scalar);
+                    if !known {
+                        missing = missing +% 1;
+                        if raw {
+                            b.text(&text[from..at]);
+                        } else {
+                            b.byte(63);
+                        }
+                    }
+                    if own {
+                        b.byte(125);
+                    }
+                }
+                Err(_) => {
+                    // A scene holds UTF-8 only.
+                    at = at + 1;
+                    missing = missing +% 1;
+                    b.byte(63);
+                }
+            }
+            last = 0;
+        }
+    }
+    missing
+}
+
+/// Append `\mlv`, a character as TeX writes its number, and the brace before its LaTeX.
+fn put_code(b: &mut Buffer, scalar: u32)
+    uses alloc
+    ensures b.data.len() >= old(b).data.len()
+{
+    b.text("\\mlv{");
+    let mut digits: [u8; 6] = [0; 6];
+    let mut rest = scalar;
+    for k in 0..6usize {
+        digits[5 - k] = (rest % 16) as u8;
+        rest = rest / 16;
+    }
+    let mut some = false;
+    for k in 0..6usize
+        invariant b.data.len() >= old(b).data.len()
+    {
+        some = some || k >= 2 || digits[k] > 0;
+        if some {
+            b.byte(hexadecimal(digits[k]));
+        }
+    }
+    b.text("}{");
+}
+
+/// TeX reads capital letters only.
+fn hexadecimal(digit: u8) -> u8 {
+    if digit < 10 { 48 +% digit } else { 55 +% digit }
+}
+
+/// Whether fonts may make one glyph of two such characters in a row, as in `--` and `,,`.
+fn joined(c: u8) -> bool {
+    c == 33 || c == 39 || c == 44 || c == 45 || c == 60 || c == 62 || c == 63 || c == 96
+}
+
+/// One character of ASCII that is not a space. Control characters have no LaTeX.
+fn put_ascii(b: &mut Buffer, c: u8) -> bool
+    uses alloc
+    ensures b.data.len() >= old(b).data.len()
+{
+    if c < 32 || c == 127 {
+        b.byte(63);
+        return false;
+    }
+    if c == 34 {
+        b.text("\\mlx{\\textquotedbl}");
+    } else if c == 35 {
+        b.text("\\#");
+    } else if c == 36 {
+        b.text("\\$");
+    } else if c == 37 {
+        b.text("\\%");
+    } else if c == 38 {
+        b.text("\\&");
+    } else if c == 39 {
+        b.text("\\textquotesingle{}");
+    } else if c == 60 {
+        b.text("\\mlx{\\textless}");
+    } else if c == 62 {
+        b.text("\\mlx{\\textgreater}");
+    } else if c == 92 {
+        b.text("\\mlx{\\textbackslash}");
+    } else {
+        put_late(&mut b, c);
+    }
+    true
+}
+
+fn put_late(b: &mut Buffer, c: u8)
+    uses alloc
+    ensures b.data.len() >= old(b).data.len()
+{
+    if c == 94 {
+        b.text("\\mlx{\\textasciicircum}");
+    } else if c == 95 {
+        b.text("\\mlx{\\textunderscore}");
+    } else if c == 96 {
+        b.text("\\textasciigrave{}");
+    } else if c == 123 {
+        b.text("\\mlx{\\textbraceleft}");
+    } else if c == 124 {
+        b.text("\\mlx{\\textbar}");
+    } else if c == 125 {
+        b.text("\\mlx{\\textbraceright}");
+    } else if c == 126 {
+        b.text("\\mlx{\\textasciitilde}");
+    } else {
+        b.byte(c);
+    }
+}
+
+pub fn put_sign(b: &mut Buffer, scalar: u32) -> bool {
+    if scalar < 128 {
+        return false;
+    }
+    if scalar < 0x100 {
+        return put_latin(&mut b, scalar);
+    }
+    if scalar < 0x250 {
+        return put_extended(&mut b, scalar);
+    }
+    if scalar < 0x2000 {
+        return put_greek(&mut b, scalar);
+    }
+    if scalar < 0x2190 {
+        return put_mark(&mut b, scalar);
+    }
+    put_operator(&mut b, scalar)
+}
+
+/// Append the entry of `table` for `scalar`, and return whether there is one. An entry is four
+/// hexadecimal digits, a space, the LaTeX and `|`. A `=` before the LaTeX stands for signs that
+/// readers of a PDF file would take for others, since fonts for mathematics give them the codes of
+/// letters or make them of two glyphs. `\mla` puts the character into the file beside them.
+fn put_entry(b: &mut Buffer, scalar: u32, table: &[u8]) -> bool
+    uses alloc
+    ensures b.data.len() >= old(b).data.len()
+{
+    let mut at: usize = 0;
+    while at < table.len()
+        invariant b.data.len() >= old(b).data.len()
+        decreases table.len() - at
+    {
+        let mut code: u32 = 0;
+        let mut i = at;
+        while i < table.len() && table[i] != 32
+            invariant at <= i && i <= table.len()
+            decreases table.len() - i
+        {
+            code = (code *% 16) +% digit(table[i]);
+            i = i + 1;
+        }
+        let from = if i < table.len() { i + 1 } else { i };
+        let mut to = from;
+        while to < table.len() && table[to] != 124
+            invariant from <= to && to <= table.len()
+            decreases table.len() - to
+        {
+            to = to + 1;
+        }
+        if code == scalar {
+            if from < to && table[from] == 61 {
+                b.text("\\mla{");
+                b.text(&table[at..i]);
+                b.text("}{");
+                b.text(&table[from + 1..to]);
+                b.byte(125);
+            } else {
+                b.text(&table[from..to]);
+            }
+            return true;
+        }
+        if to >= table.len() {
+            return false;
+        }
+        at = to + 1;
+    }
+    false
+}
+
+fn digit(c: u8) -> u32 {
+    if c >= 65 { (c -% 55) as u32 } else { (c -% 48) as u32 }
+}
+
+/// U+0080 to U+00FF.
+fn put_latin(b: &mut Buffer, c: u32) -> bool
+    uses alloc
+    ensures b.data.len() >= old(b).data.len()
+{
+    if c < 0xB0 {
+        let found = put_entry(
+            &mut b,
+            c,
+            "00A0 \\nobreakspace{}|00A1 \\textexclamdown{}|00A2 \\textcent{}|00A3 \\textsterling{}|00A4 \\textcurrency{}|00A5 \\textyen{}|00A6 \\textbrokenbar{}|00A7 \\textsection{}",
+        );
+        if found {
+            return true;
+        }
+        return put_entry(
+            &mut b,
+            c,
+            "00A8 \\textasciidieresis{}|00A9 \\textcopyright{}|00AA \\textordfeminine{}|00AB \\mlx{\\guillemotleft}|00AC \\textlnot{}|00AD -|00AE \\textregistered{}|00AF \\textasciimacron{}",
+        );
+    }
+    if c < 0xC0 {
+        let found = put_entry(
+            &mut b,
+            c,
+            "00B0 \\textdegree{}|00B1 $\\pm$|00B2 \\texttwosuperior{}|00B3 \\textthreesuperior{}|00B4 \\textasciiacute{}|00B5 \\textmu{}|00B6 \\textparagraph{}|00B7 \\textperiodcentered{}",
+        );
+        if found {
+            return true;
+        }
+        return put_entry(
+            &mut b,
+            c,
+            "00B8 {\\fontencoding{T1}\\fontfamily{lmr}\\selectfont\\c{}}|00B9 \\textonesuperior{}|00BA \\textordmasculine{}|00BB \\mlx{\\guillemotright}|00BC \\textonequarter{}|00BD \\textonehalf{}|00BE \\textthreequarters{}|00BF \\textquestiondown{}",
+        );
+    }
+    if c < 0xD8 {
+        let found = put_entry(
+            &mut b,
+            c,
+            "00C0 \\`{A}|00C1 \\'{A}|00C2 \\^{A}|00C3 \\~{A}|00C4 \\\"{A}|00C5 \\r{A}|00C6 \\AE{}|00C7 \\c{C}|00C8 \\`{E}|00C9 \\'{E}|00CA \\^{E}|00CB \\\"{E}",
+        );
+        if found {
+            return true;
+        }
+        return put_entry(
+            &mut b,
+            c,
+            "00CC \\`{I}|00CD \\'{I}|00CE \\^{I}|00CF \\\"{I}|00D0 \\mlx{\\DH}|00D1 \\~{N}|00D2 \\`{O}|00D3 \\'{O}|00D4 \\^{O}|00D5 \\~{O}|00D6 \\\"{O}|00D7 $\\times$",
+        );
+    }
+    if c < 0xEC {
+        let found = put_entry(
+            &mut b,
+            c,
+            "00D8 \\O{}|00D9 \\`{U}|00DA \\'{U}|00DB \\^{U}|00DC \\\"{U}|00DD \\'{Y}|00DE \\mlx{\\TH}|00DF \\ss{}|00E0 \\`{a}|00E1 \\'{a}",
+        );
+        if found {
+            return true;
+        }
+        return put_entry(
+            &mut b,
+            c,
+            "00E2 \\^{a}|00E3 \\~{a}|00E4 \\\"{a}|00E5 \\r{a}|00E6 \\ae{}|00E7 \\c{c}|00E8 \\`{e}|00E9 \\'{e}|00EA \\^{e}|00EB \\\"{e}",
+        );
+    }
+    let found = put_entry(
+        &mut b,
+        c,
+        "00EC \\mlx{\\`{\\i}}|00ED \\mlx{\\'{\\i}}|00EE \\mlx{\\^{\\i}}|00EF \\mlx{\\\"{\\i}}|00F0 \\mlx{\\dh}|00F1 \\~{n}|00F2 \\`{o}|00F3 \\'{o}|00F4 \\^{o}|00F5 \\~{o}",
+    );
+    if found {
+        return true;
+    }
+    put_entry(
+        &mut b,
+        c,
+        "00F6 \\\"{o}|00F7 $\\div$|00F8 \\o{}|00F9 \\`{u}|00FA \\'{u}|00FB \\^{u}|00FC \\\"{u}|00FD \\'{y}|00FE \\mlx{\\th}|00FF \\\"{y}",
+    )
+}
+
+/// Letters of central and northern Europe, U+0100 to U+024F.
+fn put_extended(b: &mut Buffer, c: u32) -> bool
+    uses alloc
+    ensures b.data.len() >= old(b).data.len()
+{
+    if c < 0x120 {
+        let found = put_entry(
+            &mut b,
+            c,
+            "0100 \\={A}|0101 \\={a}|0102 \\u{A}|0103 \\u{a}|0104 \\mlx{\\k{A}}|0105 \\mlx{\\k{a}}|0106 \\'{C}|0107 \\'{c}|0108 \\^{C}|0109 \\^{c}|010A \\.{C}|010B \\.{c}|010C \\v{C}|010D \\v{c}",
+        );
+        if found {
+            return true;
+        }
+        return put_entry(
+            &mut b,
+            c,
+            "010E \\v{D}|010F \\v{d}|0110 \\mlx{\\DJ}|0111 \\mlx{\\dj}|0112 \\={E}|0113 \\={e}|0114 \\u{E}|0115 \\u{e}|0116 \\.{E}|0117 \\.{e}|0118 \\mlx{\\k{E}}|0119 \\mlx{\\k{e}}|011A \\v{E}|011B \\v{e}|011C \\^{G}|011D \\^{g}|011E \\u{G}|011F \\u{g}",
+        );
+    }
+    if c < 0x150 {
+        let found = put_entry(
+            &mut b,
+            c,
+            "0120 \\.{G}|0121 \\.{g}|0122 \\c{G}|0124 \\^{H}|0125 \\^{h}|0127 $\\hbar$|0128 \\~{I}|012A \\={I}|0130 \\.{I}|0131 \\i{}|0136 \\c{K}|0137 \\c{k}|0139 \\'{L}|013A \\'{l}",
+        );
+        if found {
+            return true;
+        }
+        return put_entry(
+            &mut b,
+            c,
+            "013B \\c{L}|013C \\c{l}|013D \\v{L}|013E \\v{l}|0141 \\mlx{\\L}|0142 \\mlx{\\l}|0143 \\'{N}|0144 \\'{n}|0145 \\c{N}|0146 \\c{n}|0147 \\v{N}|0148 \\v{n}|014A \\mlx{\\NG}|014B \\mlx{\\ng}|014C \\={O}|014D \\={o}|014E \\u{O}|014F \\u{o}",
+        );
+    }
+    if c < 0x16A {
+        let found = put_entry(
+            &mut b,
+            c,
+            "0150 \\H{O}|0151 \\H{o}|0152 \\OE{}|0153 \\oe{}|0154 \\'{R}|0155 \\'{r}|0156 \\c{R}|0157 \\c{r}|0158 \\v{R}|0159 \\v{r}|015A \\'{S}|015B \\'{s}|015C \\^{S}|015D \\^{s}",
+        );
+        if found {
+            return true;
+        }
+        return put_entry(
+            &mut b,
+            c,
+            "015E \\c{S}|015F \\c{s}|0160 \\v{S}|0161 \\v{s}|0162 \\c{T}|0163 \\c{t}|0164 \\v{T}|0165 \\v{t}|0168 \\~{U}|0169 \\~{u}",
+        );
+    }
+    put_entry(
+        &mut b,
+        c,
+        "016A \\={U}|016B \\={u}|016C \\u{U}|016D \\u{u}|016E \\r{U}|016F \\r{u}|0170 \\H{U}|0171 \\H{u}|0174 \\^{W}|0175 \\^{w}|0176 \\^{Y}|0177 \\^{y}|0178 \\\"{Y}|0179 \\'{Z}|017A \\'{z}|017B \\.{Z}|017C \\.{z}|017D \\v{Z}|017E \\v{z}|0192 \\textflorin{}",
+    )
+}
+
+/// U+0250 to U+1FFF: Greek letters, and two accents that stand alone. LaTeX has no command for a
+/// Greek capital that looks like a Latin one.
+fn put_greek(b: &mut Buffer, c: u32) -> bool
+    uses alloc
+    ensures b.data.len() >= old(b).data.len()
+{
+    if c < 0x3B1 {
+        let found = put_entry(
+            &mut b,
+            c,
+            "02C6 =\\mlx{\\^{}}|02DC =\\mlx{\\~{}}|0391 =$\\mathrm{A}$|0392 =$\\mathrm{B}$|0393 $\\Gamma$|0394 $\\Delta$|0395 =$\\mathrm{E}$|0396 =$\\mathrm{Z}$|0397 =$\\mathrm{H}$|0398 $\\Theta$|0399 =$\\mathrm{I}$|039A =$\\mathrm{K}$",
+        );
+        if found {
+            return true;
+        }
+        return put_entry(
+            &mut b,
+            c,
+            "039B $\\Lambda$|039C =$\\mathrm{M}$|039D =$\\mathrm{N}$|039E $\\Xi$|039F =$\\mathrm{O}$|03A0 $\\Pi$|03A1 =$\\mathrm{P}$|03A3 $\\Sigma$|03A4 =$\\mathrm{T}$|03A5 $\\Upsilon$|03A6 $\\Phi$|03A7 =$\\mathrm{X}$|03A8 $\\Psi$|03A9 $\\Omega$",
+        );
+    }
+    let found = put_entry(
+        &mut b,
+        c,
+        "03B1 $\\alpha$|03B2 $\\beta$|03B3 $\\gamma$|03B4 $\\delta$|03B5 $\\varepsilon$|03B6 $\\zeta$|03B7 $\\eta$|03B8 $\\theta$|03B9 $\\iota$|03BA $\\kappa$|03BB $\\lambda$|03BC \\textmu{}|03BD $\\nu$|03BE $\\xi$|03BF =$o$|03C0 =$\\pi$",
+    );
+    if found {
+        return true;
+    }
+    put_entry(
+        &mut b,
+        c,
+        "03C1 $\\rho$|03C2 $\\varsigma$|03C3 $\\sigma$|03C4 $\\tau$|03C5 $\\upsilon$|03C6 =$\\phi$|03C7 $\\chi$|03C8 $\\psi$|03C9 $\\omega$|03D1 $\\vartheta$|03D2 $\\Upsilon$|03D5 =$\\varphi$|03D6 =$\\varpi$|03F1 $\\varrho$|03F5 $\\epsilon$",
+    )
+}
+
+/// U+2000 to U+218F: punctuation, small digits, currency and letterlike signs.
+fn put_mark(b: &mut Buffer, c: u32) -> bool
+    uses alloc
+    ensures b.data.len() >= old(b).data.len()
+{
+    if c < 0x2030 {
+        let found = put_entry(
+            &mut b,
+            c,
+            "2009 \\,|2010 -|2011 \\mbox{-}|2013 \\textendash{}|2014 \\textemdash{}|2018 \\textquoteleft{}|2019 \\textquoteright{}|201A \\mlx{\\quotesinglbase}|201C \\textquotedblleft{}",
+        );
+        if found {
+            return true;
+        }
+        return put_entry(
+            &mut b,
+            c,
+            "201D \\textquotedblright{}|201E \\mlx{\\quotedblbase}|2020 \\textdagger{}|2021 \\textdaggerdbl{}|2022 \\textbullet{}|2026 \\textellipsis{}|202F \\,",
+        );
+    }
+    if c < 0x2090 {
+        let found = put_entry(
+            &mut b,
+            c,
+            "2030 \\textperthousand{}|2032 =$'$|2033 =$''$|2039 \\mlx{\\guilsinglleft}|203A \\mlx{\\guilsinglright}|2044 \\textfractionsolidus{}|2070 \\textsuperscript{0}|2074 \\textsuperscript{4}|2075 \\textsuperscript{5}|2076 \\textsuperscript{6}|2077 \\textsuperscript{7}",
+        );
+        if found {
+            return true;
+        }
+        let small = put_entry(
+            &mut b,
+            c,
+            "2078 \\textsuperscript{8}|2079 \\textsuperscript{9}|207A \\textsuperscript{+}|207B \\textsuperscript{$-$}|207F \\textsuperscript{n}|2080 \\textsubscript{0}|2081 \\textsubscript{1}|2082 \\textsubscript{2}",
+        );
+        if small {
+            return true;
+        }
+        return put_entry(
+            &mut b,
+            c,
+            "2083 \\textsubscript{3}|2084 \\textsubscript{4}|2085 \\textsubscript{5}|2086 \\textsubscript{6}|2087 \\textsubscript{7}|2088 \\textsubscript{8}|2089 \\textsubscript{9}|208A \\textsubscript{+}|208B \\textsubscript{$-$}",
+        );
+    }
+    put_entry(
+        &mut b,
+        c,
+        "20AC \\texteuro{}|210F $\\hbar$|2111 =$\\Im$|2113 $\\ell$|2116 \\textnumero{}|2118 $\\wp$|211C =$\\Re$|2122 \\texttrademark{}|2126 $\\Omega$|212A K|212B \\r{A}|2135 $\\aleph$",
+    )
+}
+
+/// U+2190 upward: arrows, operators and shapes.
+fn put_operator(b: &mut Buffer, c: u32) -> bool
+    uses alloc
+    ensures b.data.len() >= old(b).data.len()
+{
+    if c < 0x2210 {
+        let found = put_entry(
+            &mut b,
+            c,
+            "2190 $\\leftarrow$|2191 $\\uparrow$|2192 $\\rightarrow$|2193 $\\downarrow$|2194 $\\leftrightarrow$|21A6 $\\mapsto$|21B5 =$\\hookleftarrow$|21D0 $\\Leftarrow$|21D1 $\\Uparrow$|21D2 $\\Rightarrow$|21D3 $\\Downarrow$|21D4 $\\Leftrightarrow$",
+        );
+        if found {
+            return true;
+        }
+        return put_entry(
+            &mut b,
+            c,
+            "2200 $\\forall$|2202 $\\partial$|2203 $\\exists$|2205 $\\emptyset$|2206 $\\Delta$|2207 $\\nabla$|2208 $\\in$|2209 =$\\notin$|220B =$\\ni$|220F =$\\prod$",
+        );
+    }
+    if c < 0x2240 {
+        let found = put_entry(
+            &mut b,
+            c,
+            "2211 =$\\sum$|2212 $-$|2213 $\\mp$|2215 \\textfractionsolidus{}|2217 $\\ast$|2218 $\\circ$|2219 $\\cdot$|221A $\\surd$|221D $\\propto$|221E $\\infty$|2220 =$\\angle$|2225 $\\parallel$",
+        );
+        if found {
+            return true;
+        }
+        return put_entry(
+            &mut b,
+            c,
+            "2227 $\\wedge$|2228 $\\vee$|2229 $\\cap$|222A $\\cup$|222B =$\\int$|222E $\\oint$|223C $\\sim$",
+        );
+    }
+    if c < 0x2290 {
+        let found = put_entry(
+            &mut b,
+            c,
+            "2243 $\\simeq$|2245 =$\\cong$|2248 $\\approx$|2260 =$\\neq$|2261 $\\equiv$|2264 $\\leq$|2265 $\\geq$|226A $\\ll$|226B $\\gg$",
+        );
+        if found {
+            return true;
+        }
+        return put_entry(
+            &mut b,
+            c,
+            "2282 $\\subset$|2283 $\\supset$|2284 =$\\not\\subset$|2286 $\\subseteq$|2287 $\\supseteq$",
+        );
+    }
+    let found = put_entry(
+        &mut b,
+        c,
+        "2295 $\\oplus$|2297 $\\otimes$|22A5 $\\perp$|22C5 $\\cdot$|22C6 $\\star$|22EF $\\cdots$|2329 =$\\langle$|232A =$\\rangle$",
+    );
+    if found {
+        return true;
+    }
+    put_entry(
+        &mut b,
+        c,
+        "2660 $\\spadesuit$|2663 $\\clubsuit$|2665 $\\heartsuit$|2666 $\\diamondsuit$|27C2 $\\perp$|27E8 =$\\langle$|27E9 =$\\rangle$",
+    )
+}

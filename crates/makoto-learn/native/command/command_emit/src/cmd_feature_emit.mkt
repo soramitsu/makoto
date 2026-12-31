@@ -1,0 +1,613 @@
+use cmd_clip::{activation, add, nearest, project, put_probe, terms};
+use cmd_form::{Words, fill, item, items, made, name, number, references, set, twin, words};
+use cmd_graph_emit::{layer, supported};
+use learn_failure::{cloned, closed, plain, put, refuse};
+use ml_buffer::Buffer;
+
+#[derive(Copy)]
+enum Strategy {
+    Standard,
+    /// Collect the messages of each sender on demand.
+    Gather,
+    /// Clip after each message.
+    Propagate,
+}
+
+/// The parameters of the function, and names for the patterns.
+struct Columns {
+    nodes: Vec<Vec<u8>>,
+    edges: Vec<Vec<u8>>,
+    words: Words,
+}
+
+fn small(weights: &[i32]) -> bool {
+    for i in 0..weights.len() {
+        if weights[i] < -2 || weights[i] > 2 {
+            return false;
+        }
+    }
+    true
+}
+
+pub fn emit(model: &Network, names: &[Vec<u8>], prefix: &[u8], teacher: &[u8]) -> Result<
+    Vec<u8>,
+    Failure,
+> {
+    if names.len() == 0 {
+        return Err(refuse(Error::Domain, "unsupported graph feature dimensions or coefficients"));
+    }
+    render(&model, &names, &prefix, &teacher, Strategy::Standard)
+}
+
+/// Whether every step before the last is the sum of the messages.
+fn sums(model: &Network) -> bool {
+    let n = model.layers.len();
+    for k in 0..n {
+        let l = layer(&model.layers, k);
+        if k +% 1 < n && (l.own != 0 || l.incoming != 1 || l.bias != 0) {
+            return false;
+        }
+    }
+    true
+}
+
+pub fn alternative(model: &Network, names: &[Vec<u8>], prefix: &[u8], teacher: &[u8]) -> Result<
+    Option<Variant>,
+    Failure,
+> {
+    let n = model.layers.len();
+    if n < 2 {
+        return Ok(None);
+    }
+    let gather = n == 2 && layer(&model.layers, 1).own == 0;
+    if !gather && (n == 2 || !sums(&model)) {
+        return Ok(None);
+    }
+    let how = if gather { Strategy::Gather } else { Strategy::Propagate };
+    let label = if gather {
+        cloned::<u8>("small-graph-gather")?
+    } else {
+        cloned::<u8>("saturating-scatter")?
+    };
+    let body = render(&model, &names, &prefix, &teacher, how)?;
+    Ok(Some(Variant { name: label, body: body }))
+}
+
+/// The value at a root without incoming edges that starts with `x`.
+fn isolated(model: &Network, x: i32) -> i32 {
+    let mut y: i32 = x;
+    for k in 0..model.layers.len() {
+        let l = layer(&model.layers, k);
+        y = nearest(l.own *% y +% l.bias);
+    }
+    y
+}
+
+fn render(
+    model: &Network,
+    names: &[Vec<u8>],
+    prefix: &[u8],
+    teacher: &[u8],
+    how: Strategy,
+) -> Result<Vec<u8>, Failure>
+    uses alloc
+{
+    let nodes = model.node_weights.len();
+    let edges = model.edge_weights.len();
+    let n = model.layers.len();
+    if nodes < 1
+        || nodes > 8
+        || edges > 8
+        || names.len() != nodes + edges + 3
+        || n < 1
+        || n > 8
+        || !supported(&model.layers)
+        || !small(&model.node_weights)
+        || !small(&model.edge_weights) {
+        return Err(refuse(Error::Domain, "unsupported graph feature dimensions or coefficients"));
+    }
+    let mut w = words();
+    name(&mut w, "p", &prefix);
+    name(&mut w, "teacher", &teacher);
+    name(&mut w, "base", &names[0]);
+    name(&mut w, "nodes", &names[0]);
+    name(&mut w, "src", &names[nodes]);
+    name(&mut w, "dst", &names[nodes + 1]);
+    name(&mut w, "root", &names[nodes + 2 + edges]);
+    let args = references(&names[0..names.len() - 1])?;
+    name(&mut w, "args", &args);
+    set(&mut w, "fallback", "return {teacher}(&{args}, {root});");
+    let own = items(&names, 0, nodes)?;
+    let features = items(&names, nodes + 2, nodes + 2 + edges)?;
+    let mut c = Columns { nodes: own, edges: features, words: w };
+    composed(&model, &mut c, how)
+}
+
+/// Append the test for a graph that belongs to the teacher.
+fn put_guard(c: &mut Columns, code: &mut Buffer)
+    uses alloc
+{
+    fill(
+        &mut code,
+        "if {base}.len() > 4096 || {src}.len() > 4096 ||
+         ({root} as usize) >= {base}.len() || {src}.len() != {dst}.len()",
+        &c.words,
+    );
+    for i in 0..c.nodes.len() {
+        if i > 0 && i < c.nodes.len() {
+            name(&mut c.words, "name", &c.nodes[i]);
+            fill(&mut code, " || {base}.len() != {name}.len()", &c.words);
+        }
+    }
+    for i in 0..c.edges.len() {
+        if i < c.edges.len() {
+            name(&mut c.words, "name", &c.edges[i]);
+            fill(&mut code, " || {src}.len() != {name}.len()", &c.words);
+        }
+    }
+    fill(&mut code, " {{ {fallback} }}\n", &c.words);
+}
+
+fn composed(model: &Network, c: &mut Columns, how: Strategy) -> Result<Vec<u8>, Failure>
+    uses alloc
+{
+    let n = model.layers.len();
+    if n == 0 {
+        return Err(plain(Error::Domain));
+    }
+    let mut code = Buffer::new();
+    put_guard(&mut c, &mut code);
+    let tiny = how == Strategy::Gather;
+    if how == Strategy::Propagate {
+        // The first sum drops every initial state on an empty list of edges.
+        number(&mut c.words, "y", nearest(layer(&model.layers, n - 1).bias) as i64);
+        fill(&mut code, "if {src}.len() == 0 {{ return {y}u8; }}\n", &c.words);
+    }
+    if tiny {
+        fill(&mut code, "if {src}.len() <= 16 {{\n", &c.words);
+        gather(&model, &c, &mut code, Strategy::Gather)?;
+        fill(&mut code, "}} else {{\n", &c.words);
+    }
+    if n > 1 {
+        fill(&mut code, "if {base}.len() <= 64 {{\n", &c.words);
+        pass(&model, &c, &mut code, 64, how)?;
+        fill(&mut code, "}} else {{\n", &c.words);
+        // Clipped affine maps are monotone, so equal results for the least and the greatest value
+        // of the root are the result for every value.
+        let y = isolated(&model, 0);
+        if y == isolated(&model, 255) {
+            put_probe(&mut code, &c.words, y);
+        }
+        pass(&model, &c, &mut code, 4096, how)?;
+        fill(&mut code, "}}\n", &c.words);
+    } else {
+        pass(&model, &c, &mut code, 4096, how)?;
+    }
+    if tiny {
+        code.byte(125);
+    }
+    closed(code)
+}
+
+/// Append the statement for the clipped sum of columns at `index` with their weights, on top of
+/// `state` unless that is empty. A column without a weight still has to have the right length.
+fn projected(
+    code: &mut Buffer,
+    columns: &[Vec<u8>],
+    weights: &[i32],
+    index: &[u8],
+    state: &[u8],
+    local: &[u8],
+) -> Result<Vec<u8>, Failure>
+    uses alloc
+{
+    let mut t = terms();
+    if state.len() > 0 {
+        add(&mut t, 1, &state);
+    }
+    for i in 0..weights.len() {
+        if i < columns.len() {
+            let mut b = Buffer::new();
+            b.text(&columns[i]);
+            b.byte(91);
+            b.text(&index);
+            b.byte(93);
+            let value = closed(b)?;
+            add(&mut t, weights[i], &value);
+        }
+    }
+    project(&mut code, &t, &local)
+}
+
+/// The state of the vertex at `index` before step `k`.
+fn state(
+    model: &Network,
+    c: &Columns,
+    code: &mut Buffer,
+    k: usize,
+    index: &[u8],
+    local: &[u8],
+) -> Result<Vec<u8>, Failure>
+    uses alloc
+{
+    if k == 0 {
+        return projected(&mut code, &c.nodes, &model.node_weights, &index, "", &local);
+    }
+    let mut w = twin(&c.words);
+    name(&mut w, "index", &index);
+    made("{p}states[{index}]", &w)
+}
+
+/// The message over the edge at `i` from a sender with the state `prior`.
+fn message(
+    model: &Network,
+    c: &Columns,
+    code: &mut Buffer,
+    i: &[u8],
+    prior: &[u8],
+    local: &[u8],
+) -> Result<Vec<u8>, Failure>
+    uses alloc
+{
+    projected(&mut code, &c.edges, &model.edge_weights, &i, &prior, &local)
+}
+
+/// The state of the vertex at `index` after step `k`, whose sum is `sum`.
+fn updated(
+    model: &Network,
+    c: &Columns,
+    code: &mut Buffer,
+    k: usize,
+    index: &[u8],
+    sum: &[u8],
+    local: &[u8],
+) -> Result<Vec<u8>, Failure>
+    uses alloc
+{
+    let l = layer(&model.layers, k);
+    let mut own: Vec<u8> = vec_new();
+    if l.own != 0 {
+        let mut label = Buffer::new();
+        label.text(&local);
+        label.text("own");
+        let label = closed(label)?;
+        own = state(&model, &c, &mut code, k, &index, &label)?;
+    }
+    activation(&mut code, l, &own, &sum, &local)
+}
+
+fn update(
+    model: &Network,
+    c: &Columns,
+    code: &mut Buffer,
+    k: usize,
+    index: &[u8],
+    local: &[u8],
+) -> Result<Vec<u8>, Failure>
+    uses alloc
+{
+    let mut w = twin(&c.words);
+    name(&mut w, "index", &index);
+    let sum = made("{p}sums[{index}]", &w)?;
+    updated(&model, &c, &mut code, k, &index, &sum, &local)
+}
+
+/// For sums of messages no message is negative, so clipping after each addition gives the state.
+/// Two buffers take turns.
+fn propagate(model: &Network, c: &Columns, code: &mut Buffer, capacity: i64) -> Result<(), Failure>
+    uses alloc
+{
+    let n = model.layers.len();
+    let mut w = twin(&c.words);
+    number(&mut w, "capacity", capacity);
+    for k in 0..n {
+        if k +% 1 >= n {
+            break;
+        }
+        number(&mut w, "k", k as% i64);
+        set(&mut w, "i", "{p}i{k}");
+        set(&mut w, "u", "{p}u{k}");
+        set(&mut w, "v", "{p}v{k}");
+        number(&mut w, "slot", (k % 2) as i64);
+        set(&mut w, "target", "{p}pass{slot}");
+        if k < 2 {
+            name(&mut w, "declare", "let mut ");
+        } else {
+            name(&mut w, "declare", "");
+        }
+        fill(
+            &mut code,
+            "
+                {declare}{target} = [0u8; {capacity}];
+                let mut {i}: usize = 0;
+                while {i} < {src}.len()
+                    invariant {i} <= {src}.len()
+                    decreases {src}.len() - {i}
+                {{
+                    let {u} = {src}[{i}] as usize;
+                    let {v} = {dst}[{i}] as usize;
+                    if {u} >= {base}.len() || {v} >= {base}.len() {{ {fallback} }}
+",
+            &w,
+        );
+        let u = made("{u}", &w)?;
+        let i = made("{i}", &w)?;
+        let prior = if k == 0 {
+            let local = made("{p}initial", &w)?;
+            state(&model, &c, &mut code, 0, &u, &local)?
+        } else {
+            number(&mut w, "slot", ((k +% 1) % 2) as i64);
+            made("{p}pass{slot}[{u}]", &w)?
+        };
+        let local = made("{p}edge{k}", &w)?;
+        let text = message(&model, &c, &mut code, &i, &prior, &local)?;
+        name(&mut w, "message", &text);
+        set(&mut w, "sum", "{p}sum{k}");
+        fill(
+            &mut code,
+            "
+                    let {sum} = ({target}[{v}] as u16) + ({message} as u16);
+                    {target}[{v}] = if {sum} > 255 {{ 255u8 }} else {{ {sum} as u8 }};
+                    {i} = {i} + 1;
+                }}
+",
+            &w,
+        );
+    }
+    gather(&model, &c, &mut code, Strategy::Propagate)
+}
+
+fn pass(model: &Network, c: &Columns, code: &mut Buffer, capacity: i64, how: Strategy) -> Result<
+    (),
+    Failure,
+>
+    uses alloc
+{
+    if how == Strategy::Propagate {
+        return propagate(&model, &c, &mut code, capacity);
+    }
+    let n = model.layers.len();
+    let mut w = twin(&c.words);
+    number(&mut w, "capacity", capacity);
+    if n > 1 {
+        fill(&mut code, "let mut {p}sums = [0u16; {capacity}];\n", &w);
+    }
+    if n > 2 {
+        fill(&mut code, "let mut {p}states = [0u8; {capacity}];\n", &w);
+    }
+    for k in 0..n {
+        if k +% 1 >= n {
+            break;
+        }
+        step(&model, &c, &mut code, &mut w, k)?;
+    }
+    gather(&model, &c, &mut code, Strategy::Standard)
+}
+
+/// Step `k` at every vertex. The step before the last leaves the sums as they are.
+fn step(model: &Network, c: &Columns, code: &mut Buffer, w: &mut Words, k: usize) -> Result<
+    (),
+    Failure,
+>
+    uses alloc
+{
+    number(&mut w, "k", k as% i64);
+    set(&mut w, "i", "{p}i{k}");
+    set(&mut w, "u", "{p}u{k}");
+    set(&mut w, "v", "{p}v{k}");
+    set(&mut w, "old", "{p}old{k}");
+    fill(
+        &mut code,
+        "
+                let mut {i}: usize = 0;
+                while {i} < {src}.len()
+                    invariant {i} <= {src}.len()
+                    decreases {src}.len() - {i}
+                {{
+                    let {u} = {src}[{i}] as usize;
+                    let {v} = {dst}[{i}] as usize;
+                    if {u} >= {base}.len() || {v} >= {base}.len() {{ {fallback} }}
+                    let {old} = {p}sums[{v}];
+                    if {old} < 1020 {{
+",
+        &w,
+    );
+    let u = made("{u}", &w)?;
+    let i = made("{i}", &w)?;
+    let local = made("{p}node{k}", &w)?;
+    let prior = state(&model, &c, &mut code, k, &u, &local)?;
+    let local = made("{p}edge{k}", &w)?;
+    let text = message(&model, &c, &mut code, &i, &prior, &local)?;
+    name(&mut w, "message", &text);
+    fill(
+        &mut code,
+        "
+                        {p}sums[{v}] = {old} + ({message} as u16);
+                    }}
+                    {i} = {i} + 1;
+                }}
+",
+        &w,
+    );
+    if k +% 2 == model.layers.len() {
+        return Ok(());
+    }
+    // The states can only change when every message has been read.
+    set(&mut w, "j", "{p}j{k}");
+    fill(
+        &mut code,
+        "
+                let mut {j}: usize = 0;
+                while {j} < {base}.len()
+                    invariant {j} <= {base}.len()
+                    decreases {base}.len() - {j}
+                {{
+",
+        &w,
+    );
+    let j = made("{j}", &w)?;
+    let local = made("{p}next{k}", &w)?;
+    let value = update(&model, &c, &mut code, k, &j, &local)?;
+    name(&mut w, "value", &value);
+    fill(
+        &mut code,
+        "
+                    {p}states[{j}] = {value};
+                    {p}sums[{j}] = 0u16;
+                    {j} = {j} + 1;
+                }}
+",
+        &w,
+    );
+    Ok(())
+}
+
+/// The first step at the vertex `index` alone.
+fn sender(model: &Network, c: &Columns, code: &mut Buffer, index: &[u8], local: &[u8]) -> Result<
+    Vec<u8>,
+    Failure,
+>
+    uses alloc
+{
+    let mut w = twin(&c.words);
+    name(&mut w, "name", &local);
+    name(&mut w, "index", &index);
+    set(&mut w, "i", "{name}edge");
+    set(&mut w, "u", "{name}from");
+    set(&mut w, "sum", "{name}sum");
+    fill(
+        &mut code,
+        "
+            let mut {sum} = 0u32;
+            let mut {i}: usize = 0;
+            while {i} < {src}.len()
+                invariant {i} <= {src}.len()
+                invariant {sum} <= 255 * {i}
+                decreases {src}.len() - {i}
+            {{
+                if ({dst}[{i}] as usize) == {index} {{
+                    let {u} = {src}[{i}] as usize;
+                    if {u} >= {base}.len() {{ {fallback} }}
+",
+        &w,
+    );
+    let u = made("{u}", &w)?;
+    let i = made("{i}", &w)?;
+    let label = made("{name}prior", &w)?;
+    let prior = state(&model, &c, &mut code, 0, &u, &label)?;
+    let label = made("{name}message", &w)?;
+    let text = message(&model, &c, &mut code, &i, &prior, &label)?;
+    name(&mut w, "message", &text);
+    fill(
+        &mut code,
+        "
+                    {sum} = {sum} + ({message} as u32);
+                }}
+                {i} = {i} + 1;
+            }}
+",
+        &w,
+    );
+    let sum = made("{sum}", &w)?;
+    updated(&model, &c, &mut code, 0, &index, &sum, &local)
+}
+
+/// The state of the vertex at `index` before the last step.
+fn before_last(
+    model: &Network,
+    c: &Columns,
+    code: &mut Buffer,
+    index: &[u8],
+    local: &[u8],
+    how: Strategy,
+) -> Result<Vec<u8>, Failure>
+    uses alloc
+{
+    let n = model.layers.len();
+    if how == Strategy::Gather {
+        return sender(&model, &c, &mut code, &index, &local);
+    }
+    if how == Strategy::Propagate {
+        let mut w = twin(&c.words);
+        name(&mut w, "index", &index);
+        number(&mut w, "slot", (n % 2) as i64);
+        return made("{p}pass{slot}[{index}]", &w);
+    }
+    if n < 2 {
+        return state(&model, &c, &mut code, 0, &index, &local);
+    }
+    update(&model, &c, &mut code, n - 2, &index, &local)
+}
+
+/// The last step at the root alone, which needs no buffer.
+fn gather(model: &Network, c: &Columns, code: &mut Buffer, how: Strategy) -> Result<(), Failure>
+    uses alloc
+{
+    let n = model.layers.len();
+    if n == 0 {
+        return Err(plain(Error::Domain));
+    }
+    let mut w = twin(&c.words);
+    set(&mut w, "i", "{p}index");
+    set(&mut w, "u", "{p}from");
+    fill(
+        &mut code,
+        "
+            let mut {p}total = 0u32;
+            let mut {i}: usize = 0;
+            while {i} < {src}.len()
+                invariant {i} <= {src}.len()
+                invariant {p}total <= 255 * {i}
+                decreases {src}.len() - {i}
+            {{
+",
+        &w,
+    );
+    if n == 1 || how == Strategy::Gather {
+        fill(
+            &mut code,
+            "if ({dst}[{i}] as usize) >= {base}.len() ||
+                ({src}[{i}] as usize) >= {base}.len() {{ {fallback} }}
+",
+            &w,
+        );
+    }
+    fill(
+        &mut code,
+        "
+                if {dst}[{i}] == {root} {{
+                    let {u} = {src}[{i}] as usize;
+                    if {u} >= {base}.len() {{ {fallback} }}
+",
+        &w,
+    );
+    let u = made("{u}", &w)?;
+    let i = made("{i}", &w)?;
+    let local = made("{p}source", &w)?;
+    let prior = before_last(&model, &c, &mut code, &u, &local, how)?;
+    let local = made("{p}message", &w)?;
+    let text = message(&model, &c, &mut code, &i, &prior, &local)?;
+    name(&mut w, "message", &text);
+    fill(
+        &mut code,
+        "
+                    {p}total = {p}total + ({message} as u32);
+                }}
+                {i} = {i} + 1;
+            }}
+",
+        &w,
+    );
+    let last = layer(&model.layers, n - 1);
+    let mut own: Vec<u8> = vec_new();
+    if last.own != 0 {
+        let root = made("{root} as usize", &w)?;
+        let local = made("{p}root", &w)?;
+        own = before_last(&model, &c, &mut code, &root, &local, how)?;
+    }
+    let sum = made("{p}total", &w)?;
+    let local = made("{p}answer", &w)?;
+    let value = activation(&mut code, last, &own, &sum, &local)?;
+    code.text(&value);
+    Ok(())
+}

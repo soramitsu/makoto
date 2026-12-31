@@ -1,0 +1,62 @@
+use ml_exp::exp;
+use ml_extended::{exactly, ln_extended};
+use ml_real::{NAN, is_nan, max, min};
+use ml_sum::{pair_add, pair_div, pair_mul, pair_sqrt};
+
+fn rounded(p: Pair) -> f64 {
+    p.hi + p.lo
+}
+
+/// `x exp(u)`, also where `exp(u)` or its inverse overflows and the product does not.
+fn raised(x: f64, u: f64) -> f64 {
+    if f64_abs(u) < 700.0 {
+        return if u < 0.0 { x / exp(-u) } else { x * exp(u) };
+    }
+    let half = exp(0.5 * u);
+    x * half * half
+}
+
+pub fn band(s: Pair, v: Pair, z: f64, scale: Scale) -> Ends {
+    if is_nan(v.hi) || s.hi == 0.0 {
+        return Ends { low: NAN, high: NAN };
+    }
+    if v.hi == 0.0 {
+        return Ends { low: rounded(s), high: rounded(s) };
+    }
+    let e = pair_sqrt(v);
+    match scale {
+        Scale::Plain => {
+            let h = pair_mul(pair_mul(s, e), exactly(z));
+            let low = rounded(pair_add(s, Pair { hi: -h.hi, lo: -h.lo }));
+            Ends { low: max(low, 0.0), high: min(rounded(pair_add(s, h)), 1.0) }
+        }
+        Scale::Log => {
+            let u = z * rounded(e);
+            Ends { low: raised(rounded(s), -u), high: min(raised(rounded(s), u), 1.0) }
+        }
+        Scale::LogLog => {
+            let l = ln_extended(s);
+            let r = exp(z * rounded(pair_div(e, l)));
+            // `l` is negative, so `r` is below 1.
+            Ends { low: exp(rounded(l) / r), high: exp(rounded(l) * r) }
+        }
+    }
+}
+
+pub fn hazard_band(h: Pair, v: Pair, z: f64, scale: Scale) -> Ends {
+    if h.hi == 0.0 {
+        return Ends { low: 0.0, high: 0.0 };
+    }
+    let e = pair_sqrt(v);
+    match scale {
+        Scale::Plain => {
+            let half = pair_mul(e, exactly(z));
+            let low = rounded(pair_add(h, Pair { hi: -half.hi, lo: -half.lo }));
+            Ends { low: max(low, 0.0), high: rounded(pair_add(h, half)) }
+        }
+        _ => {
+            let u = z * rounded(pair_div(e, h));
+            Ends { low: raised(rounded(h), -u), high: raised(rounded(h), u) }
+        }
+    }
+}

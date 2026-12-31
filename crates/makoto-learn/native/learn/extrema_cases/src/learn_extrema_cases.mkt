@@ -1,0 +1,150 @@
+use learn_failure::made;
+
+pub fn mix(z: u64) -> u64 {
+    let a: u64 = z +% 0x9e3779b97f4a7c15;
+    let b: u64 = (a ^ (a >> 30)) *% 0xbf58476d1ce4e5b9;
+    let c: u64 = (b ^ (b >> 27)) *% 0x94d049bb133111eb;
+    c ^ (c >> 31)
+}
+
+pub fn noise(seed: u64, t: usize) -> u64 {
+    mix((seed *% 0xd1342543de82ef95) ^ (t as u64))
+}
+
+pub fn chained(chain: u64, x: u64) -> u64 {
+    mix(chain ^ x)
+}
+
+fn apart(a: usize, b: usize) -> u64 {
+    if a > b { (a - b) as u64 } else { (b - a) as u64 }
+}
+
+fn plain_count(kind: u64, r: u64, t: usize) -> u64 {
+    if kind == 0 {
+        return r % 257;
+    }
+    if kind == 1 {
+        return 100 + r % 57;
+    }
+    if kind == 2 {
+        return if t % 16 == 7 { 200 } else { 128 };
+    }
+    if kind == 3 {
+        return if t % 16 == 7 { 56 } else { 128 };
+    }
+    96 +% apart(t % 128, 64)
+}
+
+fn odd_count(kind: u64, r: u64, t: usize) -> u64 {
+    if kind == 5 {
+        return 127 + r % 3;
+    }
+    if kind == 7 {
+        let at: usize = t % 200;
+        return if at == 3 { 80 } else if at == 11 { 190 } else if at == 27 { 200 } else { 128 };
+    }
+    if r % 97 == 0 { 250 - r / 97 % 3 } else { 120 + r % 16 }
+}
+
+pub fn count(kind: u64, seed: u64, t: usize) -> u16 {
+    if kind == 6 {
+        return 128;
+    }
+    let r: u64 = noise(seed, t);
+    let c: u64 = if kind < 5 { plain_count(kind, r, t) } else { odd_count(kind, r, t) };
+    if c > 256 { 256 } else { c as u16 }
+}
+
+fn real(n: u64) -> f64 {
+    n as% f64
+}
+
+/// Smooth arches of a width and with heights that depend on the seed.
+fn arches(seed: u64, t: usize) -> f64 {
+    let p: usize = 64usize <<% ((seed % 8) as u32);
+    if p == 0 {
+        return 0.0;
+    }
+    let u: usize = t % p;
+    let bump: f64 = real((u *% (p -% u)) as u64) / real((p *% p) as u64);
+    bump * real(1 + noise(seed, t / p) % 9) - 1.0
+}
+
+/// `2^-536`, `2^-538` and `2^-550`.
+fn tiny(i: u64) -> f64 {
+    let exponent: u64 = if i == 0 { 487 } else if i == 1 { 485 } else { 473 };
+    f64_from_bits(exponent <<% 52)
+}
+
+pub fn number(kind: u64, seed: u64, t: usize) -> f64 {
+    let r: u64 = noise(seed, t);
+    if kind == 6 {
+        return arches(seed, t);
+    }
+    if kind == 7 {
+        return arches(seed, t) - real(r % 1024) / 8192.0;
+    }
+    if kind == 8 {
+        // The squares of these are a few units of the smallest number, or zero.
+        return arches(seed, t) * tiny(seed / 8 % 3);
+    }
+    if kind == 0 {
+        return real(r % 10001) * 0.125 - 600.0;
+    }
+    if kind == 1 {
+        return real(r % 5) - 2.0;
+    }
+    if kind == 2 {
+        return real(apart(t % 256, 128)) + real(r % 1024) / 1024.0;
+    }
+    if kind == 3 {
+        return (real(r % 2001) - 1000.0) * 1.7e305;
+    }
+    if kind == 4 {
+        return 1.5;
+    }
+    let small: f64 = -real(r % 700) / 64.0;
+    if r % 50 == 0 { 0.0 / 0.0 } else { small }
+}
+
+impl Reader for Counts {
+    fn read(&mut self, time: usize) -> Result<u16, Failure>
+        uses io, alloc
+    {
+        self.digest = chained(self.digest, time as u64);
+        Ok(count(self.kind, self.seed, time))
+    }
+}
+
+impl Rows for Numbers {
+    fn read(&mut self, index: usize) -> Result<Option<Key>, Failure>
+        uses io, alloc
+    {
+        self.digest = chained(self.digest, index as u64);
+        Ok(learn_extrema_key::number(number(self.kind, self.seed, index)))
+    }
+}
+
+fn fill_counts(v: &mut [u16], kind: u64, seed: u64) {
+    for i in 0..v.len() {
+        v[i] = count(kind, seed, i);
+    }
+}
+
+fn fill_numbers(v: &mut [f64], kind: u64, seed: u64) {
+    for i in 0..v.len() {
+        v[i] = number(kind, seed, i);
+    }
+}
+
+pub fn counts(kind: u64, seed: u64, len: usize) -> Result<Vec<u16>, Failure> {
+    let mut v = made(len, 0u16)?;
+    fill_counts(&mut v, kind, seed);
+    Ok(v)
+}
+
+pub fn numbers(kind: u64, seed: u64, len: usize) -> Result<Vec<f64>, Failure> {
+    let mut v = made(len, 0.0f64)?;
+    fill_numbers(&mut v, kind, seed);
+    Ok(v)
+}

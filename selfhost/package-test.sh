@@ -127,6 +127,22 @@ reject freeze-extra 2 freeze "$app" "$tmp/unused" extra
 echo 'makoto-seed/1 sha256:7e95da44788a856a308a51addf59de893c3c1b3ef781bec72f649280285a8630' | cmp - "$tmp/pin"
 "$package" locked "$app" "$tmp/pin" > "$tmp/locked"
 cmp "$tmp/input" "$tmp/locked"
+# An explicit Lean profile, in the root or in a dependency, has no producer
+# here. Every command must stop without output, also against the earlier lock.
+for owner in "$app" "$leaf"; do
+    cp "$owner/Kamotsu.toml" "$tmp/unprofiled"
+    for profile in saniwa/0.2 saniwa/0.1; do
+        sed "s|^makoto = .*|&\\
+proof_profile = \"$profile\"|" "$tmp/unprofiled" > "$owner/Kamotsu.toml"
+        grep -q "^proof_profile = \"$profile\"" "$owner/Kamotsu.toml" || fail 'profile fixture'
+        invalid "requested $profile"
+        reject "requested $profile" 1 build "$app"
+        reject "requested $profile" 1 build-checked "$app"
+        stale "requested $profile" "$tmp/pin"
+    done
+    cp "$tmp/unprofiled" "$owner/Kamotsu.toml"
+done
+"$package" locked "$app" "$tmp/pin" | cmp - "$tmp/input"
 "$compiler" < "$tmp/input" > "$tmp/standalone.c"
 "$package" build "$app" > "$tmp/build.c"
 "$package" build-locked "$app" "$tmp/pin" > "$tmp/locked.c"

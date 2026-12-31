@@ -1,0 +1,591 @@
+use learn_failure::{made, plain, put, refuse};
+use learn_bits_words::{copy, count, fits, pack, tally, total, words};
+use ml_set::insert;
+use ml_sort::Key;
+use ml_vec::{identity, row_fits};
+
+impl Key for Bit {
+    spec fn le(a: Bit, b: Bit) -> bool {
+        a.column < b.column || (a.column == b.column && a.bit <= b.bit)
+    }
+    fn at_most(&self, other: &Bit) -> bool {
+        self.column < other.column || (self.column == other.column && self.bit <= other.bit)
+    }
+    lemma le_total(a: Bit, b: Bit) {}
+    lemma le_trans(a: Bit, b: Bit, c: Bit) {}
+}
+
+fn moved(node: TreeNode, shift: usize) -> TreeNode {
+    match node {
+        TreeNode::Leaf(v) => TreeNode::Leaf(v),
+        TreeNode::Split { test, low, high } => {
+            TreeNode::Split { test: test, low: low +% shift, high: high +% shift }
+        }
+    }
+}
+
+fn leaf(value: bool) -> Result<Tree, Failure>
+    uses alloc
+{
+    Ok(Tree { nodes: made(1, TreeNode::Leaf(value))? })
+}
+
+/// A split over two trees, whose roots go to positions 1 and `second`.
+fn joined(test: Bit, low: &[TreeNode], high: &[TreeNode], second: usize) -> Result<
+    Vec<TreeNode>,
+    Failure,
+>
+    uses alloc
+    ensures match result {
+        Ok(v) => v.len() == low.len() + high.len() + 1,
+        Err(_) => true,
+    }
+{
+    let root: TreeNode = TreeNode::Split { test: test, low: 1, high: second };
+    let mut nodes = made(1, root)?;
+    for i in 0..low.len()
+        invariant nodes.len() == 1 + i
+    {
+        put(&mut nodes, moved(low[i], 1))?;
+    }
+    for i in 0..high.len()
+        invariant nodes.len() == 1 + low.len() + i
+    {
+        put(&mut nodes, moved(high[i], second))?;
+    }
+    Ok(nodes)
+}
+
+impl Tree {
+    pub fn split(test: Bit, low: &Tree, high: &Tree) -> Result<Tree, Failure> {
+        if low.nodes.len() == 0 || high.nodes.len() == 0 {
+            return Err(plain(Error::Shape));
+        }
+        match joined(test, &low.nodes, &high.nodes, low.nodes.len() +% 1) {
+            Ok(v) => Ok(Tree { nodes: v }),
+            Err(e) => Err(e),
+        }
+    }
+
+    pub fn same(&self, other: &Tree) -> bool {
+        if self.nodes.len() != other.nodes.len() {
+            return false;
+        }
+        for i in 0..self.nodes.len() {
+            if self.nodes[i] != other.nodes[i] {
+                return false;
+            }
+        }
+        true
+    }
+
+    pub fn copied(&self) -> Result<Tree, Failure> {
+        Ok(Tree { nodes: copy(&self.nodes)? })
+    }
+}
+
+/// The value of the leaf that `row` reaches.
+fn follow(nodes: &[TreeNode], row: &[u64]) -> Option<bool> {
+    let mut at: usize = 0;
+    // A path has no more nodes than the tree.
+    for _ in 0..nodes.len() {
+        if at >= nodes.len() {
+            return None;
+        }
+        match nodes[at] {
+            TreeNode::Leaf(v) => {
+                return Some(v);
+            }
+            TreeNode::Split { test, low, high } => {
+                if test.column >= row.len() || test.bit >= 64 {
+                    return None;
+                }
+                at = if (row[test.column] >> test.bit) & 1 == 0 { low } else { high };
+            }
+        }
+    }
+    None
+}
+
+/// Add every tested bit to an ordered set.
+fn visit(nodes: &[TreeNode], bits: &mut Vec<Bit>) -> Result<(), Failure>
+    uses alloc
+    requires run(bits@, 0, bits.len())
+    ensures run(bits@, 0, bits.len())
+{
+    for i in 0..nodes.len()
+        invariant run(bits@, 0, bits.len())
+    {
+        match nodes[i] {
+            TreeNode::Leaf(_) => {}
+            TreeNode::Split { test, low: _, high: _ } => {
+                let slot = insert(&mut bits, test);
+                match slot {
+                    Ok(_) => {}
+                    Err(e) => {
+                        return Err(plain(e));
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+impl Forest {
+    pub fn predict(&self, row: &[u64]) -> Option<u64> {
+        let n: usize = self.trees.len();
+        if n == 0 || n > 64 {
+            return None;
+        }
+        let mut y: u64 = 0;
+        for i in 0..n {
+            if follow(&self.trees[i].nodes, &row)? {
+                y = y | (1 <<% (i as u32));
+            }
+        }
+        Some(y)
+    }
+
+    pub fn active(&self) -> Result<Vec<Bit>, Failure> {
+        let mut bits: Vec<Bit> = vec_new();
+        for i in 0..self.trees.len()
+            invariant run(bits@, 0, bits.len())
+        {
+            visit(&self.trees[i].nodes, &mut bits)?;
+        }
+        Ok(bits)
+    }
+
+    pub fn same(&self, other: &Forest) -> bool {
+        if self.trees.len() != other.trees.len() {
+            return false;
+        }
+        for i in 0..self.trees.len() {
+            if !self.trees[i].same(&other.trees[i]) {
+                return false;
+            }
+        }
+        true
+    }
+
+    pub fn copied(&self) -> Result<Forest, Failure> {
+        let mut trees: Vec<Tree> = vec_new();
+        for i in 0..self.trees.len()
+            invariant trees.len() == i
+        {
+            let t = self.trees[i].copied()?;
+            put(&mut trees, t)?;
+        }
+        Ok(Forest { trees: trees })
+    }
+}
+
+// Fitting
+
+/// What is left for all trees of a forest.
+struct Budget {
+    splits: usize,
+    scans: usize,
+}
+
+/// The gain of one candidate split of a node with `n` rows, `p` of them positive, that sends
+/// `high` rows and `hits` positive rows up. `None` for a split that separates nothing.
+///
+/// Binary Gini reduction up to a factor constant at this node, as a fraction. Its numerator is
+/// `(n * hits - p * high)^2` and its denominator `high * (n - high)`. For n <= 2^16 each fits
+/// 60 bits, so the narrowing below never fails.
+fn gain(n: u64, p: u64, high: u64, hits: u64) -> Option<(u64, u64)> {
+    if high == 0 || high >= n {
+        return None;
+    }
+    let a: u128 = (n as u128) * (hits as u128);
+    let b: u128 = (p as u128) * (high as u128);
+    let d: u128 = if a > b { a - b } else { b - a };
+    let den: u128 = (high as u128) * ((n - high) as u128);
+    if d > 0xffffffff || den > 0xffffffff {
+        return None;
+    }
+    let r: u32 = d as u32;
+    Some(((r as u64) * (r as u64), den as u64))
+}
+
+/// The input position with the largest gain. Prefer balance on ties, then the first bit. A
+/// zero-gain split can expose interactions.
+fn choose(
+    columns: &[u64],
+    size: usize,
+    w: usize,
+    active: &[u64],
+    positive: &[u64],
+    n: u64,
+    p: u64,
+) -> Option<usize>
+    requires columns.len() == size * w && active.len() == w && positive.len() == w
+    ensures match result {
+        Some(j) => j < size,
+        None => true,
+    }
+{
+    let mut best: Option<usize> = None;
+    let mut num: u64 = 0;
+    let mut den: u64 = 0;
+    for j in 0..size
+        invariant match best {
+            Some(k) => k < size,
+            None => true,
+        }
+    {
+        proof {
+            row_fits(j as int, size as int, w as int);
+        }
+        let (high, hits) = tally(&columns[j * w..j * w + w], &active, &positive);
+        match gain(n, p, high, hits) {
+            None => {}
+            Some(g) => {
+                // Compare g.0 / g.1 with num / den by cross-products.
+                let l: u128 = (g.0 as u128) * (den as u128);
+                let r: u128 = (num as u128) * (g.1 as u128);
+                if best == None || l > r || (l == r && g.1 > den) {
+                    best = Some(j);
+                    num = g.0;
+                    den = g.1;
+                }
+            }
+        }
+    }
+    best
+}
+
+fn meet(a: &[u64], b: &[u64], out: &mut [u64])
+    requires a.len() == out.len() && b.len() == out.len()
+{
+    for i in 0..out.len() {
+        out[i] = a[i] & b[i];
+    }
+}
+
+fn divide(active: &[u64], feature: &[u64], low: &mut [u64], high: &mut [u64])
+    requires feature.len() == active.len()
+    requires low.len() == active.len() && high.len() == active.len()
+{
+    for i in 0..active.len() {
+        low[i] = active[i] & !feature[i];
+        high[i] = active[i] & feature[i];
+    }
+}
+
+fn grow(
+    columns: &[u64],
+    bits: &[Bit],
+    size: usize,
+    w: usize,
+    active: &[u64],
+    labels: &[u64],
+    depth: usize,
+    left: &mut Budget,
+) -> Result<Tree, Failure>
+    uses alloc
+    requires columns.len() == size * w && bits.len() == size
+    requires active.len() == w && labels.len() == w && depth <= 32
+    decreases 32 - depth
+{
+    let mut positive = made(w, 0u64)?;
+    meet(&active, &labels, &mut positive);
+    let n: u64 = count(&active);
+    let p: u64 = count(&positive);
+    if p == 0 || p == n {
+        return leaf(p != 0);
+    }
+    if depth == 32 || left.splits == 0 || left.scans < columns.len() {
+        return Err(refuse(Error::Limit, "bit tree exceeded the depth, split or scan budget"));
+    }
+    left.splits = left.splits - 1;
+    left.scans = left.scans - columns.len();
+    if positive.len() != w {
+        return Err(plain(Error::Shape));
+    }
+    let j = match choose(&columns, size, w, &active, &positive, n, p) {
+        Some(j) => j,
+        None => {
+            return Err(refuse(Error::Domain, "identical input rows have conflicting outputs"));
+        }
+    };
+    let mut low = made(w, 0u64)?;
+    let mut high = made(w, 0u64)?;
+    proof {
+        row_fits(j as int, size as int, w as int);
+    }
+    divide(&active, &columns[j * w..j * w + w], &mut low, &mut high);
+    if low.len() != w || high.len() != w {
+        return Err(plain(Error::Shape));
+    }
+    let a = grow(&columns, &bits, size, w, &low, &labels, depth + 1, &mut left)?;
+    let b = grow(&columns, &bits, size, w, &high, &labels, depth + 1, &mut left)?;
+    Tree::split(bits[j], &a, &b)
+}
+
+fn unshaped() -> Failure
+    uses alloc
+{
+    refuse(Error::Shape, "bit trees require 1..=65536 rows and widths in 1..=64")
+}
+
+pub fn check(rows: &[Vec<u64>], widths: &[u32], outputs: &[u64], output_width: u32) -> Result<
+    (),
+    Failure,
+> {
+    if rows.len() == 0
+        || rows.len() > 65536
+        || outputs.len() != rows.len()
+        || output_width == 0
+        || output_width > 64 {
+        return Err(unshaped());
+    }
+    let size = match total(&widths) {
+        Some(n) => n,
+        None => {
+            return Err(unshaped());
+        }
+    };
+    if size > 131072 || size > 8388608 / words(rows.len()) {
+        return Err(
+            refuse(
+                Error::Limit,
+                "bit trees support 131072 input bits and 64 MiB of packed columns",
+            ),
+        );
+    }
+    for i in 0..outputs.len() {
+        if !fits(outputs[i], output_width) {
+            return Err(refuse(Error::Domain, "output exceeds its declared width"));
+        }
+    }
+    for i in 0..rows.len() {
+        if rows[i].len() != widths.len() {
+            return Err(refuse(Error::Shape, "row length disagrees with the declared columns"));
+        }
+        if !narrow(&rows[i], &widths) {
+            return Err(refuse(Error::Domain, "input exceeds its declared width"));
+        }
+    }
+    Ok(())
+}
+
+fn narrow(row: &[u64], widths: &[u32]) -> bool
+    requires row.len() == widths.len()
+{
+    for c in 0..row.len() {
+        if !fits(row[c], widths[c]) {
+            return false;
+        }
+    }
+    true
+}
+
+pub fn layout(widths: &[u32]) -> Result<Vec<Bit>, Failure> {
+    let mut bits: Vec<Bit> = vec_new();
+    for c in 0..widths.len()
+        invariant widths.len() == 0 ==> bits.len() == 0
+    {
+        for b in 0..widths[c]
+            invariant widths.len() > 0
+        {
+            put(&mut bits, Bit { column: c, bit: b })?;
+        }
+    }
+    Ok(bits)
+}
+
+/// The bitmap of output position `bit` over the selected rows. False for a row out of range.
+fn label(outputs: &[u64], indices: &[usize], bit: u32, out: &mut [u64]) -> bool
+    requires bit < 64 && indices.len() <= out.len() * 64
+    ensures out.len() == old(out).len()
+{
+    for i in 0..indices.len()
+        invariant out.len() == old(out).len()
+    {
+        let r: usize = indices[i];
+        if r >= outputs.len() {
+            return false;
+        }
+        out[i / 64] = out[i / 64] | (((outputs[r] >> bit) & 1) <<% ((i % 64) as u32));
+    }
+    true
+}
+
+/// Keep the first `n` bits of a bitmap.
+fn trim(mask: &mut [u64], n: usize)
+    requires mask.len() <= 0xffffffff && n <= mask.len() * 64 && mask.len() * 64 < n + 64
+    ensures mask.len() == old(mask).len()
+{
+    let last: usize = mask.len();
+    if last == 0 {
+        return;
+    }
+    mask[last - 1] = mask[last - 1] >> ((last * 64 - n) as u32);
+}
+
+/// A bitmap whose first `n` bits are set.
+fn full(words: usize, n: usize) -> Result<Vec<u64>, Failure>
+    uses alloc
+    requires words <= 0xffffffff && n <= words * 64 && words * 64 < n + 64
+    ensures match result {
+        Ok(v) => v.len() == words,
+        Err(_) => true,
+    }
+{
+    let mut mask = made(words, 0xffffffffffffffffu64)?;
+    trim(&mut mask, n);
+    Ok(mask)
+}
+
+/// The tree for output position `bit`.
+fn one(
+    columns: &[u64],
+    bits: &[Bit],
+    size: usize,
+    words: usize,
+    outputs: &[u64],
+    bit: u32,
+    indices: &[usize],
+    active: &[u64],
+    left: &mut Budget,
+) -> Result<Tree, Failure>
+    uses alloc
+    requires columns.len() == size * words && bits.len() == size
+    requires active.len() == words
+    requires bit < 64 && indices.len() <= words * 64
+{
+    let mut labels = made(words, 0u64)?;
+    let ok = label(&outputs, &indices, bit, &mut labels);
+    if !ok {
+        return Err(plain(Error::Shape));
+    }
+    grow(&columns, &bits, size, words, &active, &labels, 0, &mut left)
+}
+
+/// One tree for each output bit.
+fn plant(
+    columns: &[u64],
+    bits: &[Bit],
+    size: usize,
+    words: usize,
+    outputs: &[u64],
+    output_width: u32,
+    indices: &[usize],
+) -> Result<Vec<Tree>, Failure>
+    uses alloc
+    requires columns.len() == size * words && bits.len() == size
+    requires words <= 0xffffffff && output_width <= 64
+    requires indices.len() <= words * 64 && words * 64 < indices.len() + 64
+    ensures match result {
+        Ok(v) => v.len() == output_width,
+        Err(_) => true,
+    }
+{
+    let active = full(words, indices.len())?;
+    plot(&columns, &bits, size, words, &outputs, output_width, &indices, &active)
+}
+
+/// `plant` once the bitmap of all rows is known.
+fn plot(
+    columns: &[u64],
+    bits: &[Bit],
+    size: usize,
+    words: usize,
+    outputs: &[u64],
+    output_width: u32,
+    indices: &[usize],
+    active: &[u64],
+) -> Result<Vec<Tree>, Failure>
+    uses alloc
+    requires columns.len() == size * words && bits.len() == size && active.len() == words
+    requires output_width <= 64 && indices.len() <= words * 64
+    ensures match result {
+        Ok(v) => v.len() == output_width,
+        Err(_) => true,
+    }
+{
+    let mut left = Budget { splits: 4096, scans: 1073741824 };
+    let mut trees: Vec<Tree> = vec_new();
+    for bit in 0..output_width
+        invariant trees.len() == bit
+    {
+        let t = one(&columns, &bits, size, words, &outputs, bit, &indices, &active, &mut left)?;
+        put(&mut trees, t)?;
+    }
+    Ok(trees)
+}
+
+pub fn fit(rows: &[Vec<u64>], widths: &[u32], outputs: &[u64], output_width: u32) -> Result<
+    Forest,
+    Failure,
+> {
+    check(&rows, &widths, &outputs, output_width)?;
+    let all = match identity(rows.len()) {
+        Ok(v) => v,
+        Err(e) => {
+            return Err(plain(e));
+        }
+    };
+    fit_checked(&rows, &widths, &outputs, output_width, &all)
+}
+
+pub fn fit_checked(
+    rows: &[Vec<u64>],
+    widths: &[u32],
+    outputs: &[u64],
+    output_width: u32,
+    indices: &[usize],
+) -> Result<Forest, Failure> {
+    let n: usize = indices.len();
+    if n == 0 {
+        return Err(plain(Error::Shape));
+    }
+    if n > 65536 {
+        return Err(plain(Error::Shape));
+    }
+    let bits = layout(&widths)?;
+    match train(&rows, &widths, &outputs, output_width, &indices, &bits) {
+        Ok(v) => Ok(Forest { trees: v }),
+        Err(e) => Err(e),
+    }
+}
+
+/// `fit_checked` once the bits of a record are known.
+fn train(
+    rows: &[Vec<u64>],
+    widths: &[u32],
+    outputs: &[u64],
+    output_width: u32,
+    indices: &[usize],
+    bits: &[Bit],
+) -> Result<Vec<Tree>, Failure>
+    uses alloc
+    requires 1 <= indices.len() && indices.len() <= 65536
+    ensures match result {
+        Ok(v) => v.len() == output_width,
+        Err(_) => true,
+    }
+{
+    let w: usize = words(indices.len());
+    if output_width > 64 {
+        return Err(plain(Error::Shape));
+    }
+    let size: usize = bits.len();
+    if size > 8388608 {
+        return Err(plain(Error::Shape));
+    }
+    let found = pack(&rows, &widths, &indices, size, w)?;
+    match found {
+        Some(columns) => {
+            // Always equal. The proof does not carry the length over two layers of a match.
+            if columns.len() != size * w {
+                return Err(plain(Error::Shape));
+            }
+            plant(&columns, &bits, size, w, &outputs, output_width, &indices)
+        }
+        None => Err(plain(Error::Shape)),
+    }
+}

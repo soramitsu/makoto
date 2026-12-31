@@ -1,0 +1,131 @@
+use ml_charts_curve::{Curve, curve_through};
+use ml_draw::{normal, uniform};
+use ml_random::{Rng, permutation, seeded};
+use ml_real::{clamp, max};
+use ml_stats_order::sorted;
+use ml_vec::push;
+
+fn place(what: Shape, g: &mut Rng) -> f64 {
+    match what {
+        Shape::Bowl => {
+            let z = normal(&mut g);
+            clamp(17.5 + 4.5 * z, 5.0, 30.0)
+        }
+        Shape::Wave => {
+            let u = uniform(&mut g);
+            10.0 * u * f64_sqrt(u)
+        }
+    }
+}
+
+pub fn truth(what: Shape, x: f64) -> f64 {
+    match what {
+        Shape::Bowl => 5.0 + 0.36 * (x - 17.5) * (x - 17.5),
+        Shape::Wave => 20.0 * ml_trig::sin(0.6283185307179586 * x),
+    }
+}
+
+/// The standard deviation of the points about the curve.
+fn noise(what: Shape) -> f64 {
+    match what {
+        Shape::Bowl => 5.0,
+        Shape::Wave => 4.0,
+    }
+}
+
+pub fn planted(what: Shape, n: usize, seed: u64) -> Result<Planted, Error> {
+    let mut g: Rng = seeded(seed);
+    let mut raw: Vec<f64> = vec_new();
+    for i in 0..n {
+        let x = place(what, &mut g);
+        push(&mut raw, x)?;
+    }
+    let xs = sorted(&raw)?;
+    let mut ys: Vec<f64> = vec_new();
+    for i in 0..xs.len() {
+        let z = normal(&mut g);
+        let x = if i < xs.len() { xs[i] } else { 0.0 };
+        push(&mut ys, truth(what, x) + noise(what) * z)?;
+    }
+    Ok(Planted { x: xs, y: ys })
+}
+
+/// The curve minus the truth at the point nearest to `x`, in units of the noise.
+fn error_at(what: Shape, c: &Curve, x: f64) -> f64 {
+    let mut found: f64 = 0.0;
+    let mut least: f64 = 1.0 / 0.0;
+    for i in 0..c.x.len() {
+        if i < c.y.len() && f64_abs(c.x[i] - x) < least {
+            least = f64_abs(c.x[i] - x);
+            found = (c.y[i] - truth(what, c.x[i])) / noise(what);
+        }
+    }
+    found
+}
+
+pub fn bias(what: Shape, samples: usize, share: f64) -> Result<Bias, Error> {
+    let mut first: f64 = 0.0;
+    let mut last: f64 = 0.0;
+    let mut one: f64 = 0.0;
+    let mut two: f64 = 0.0;
+    for k in 0..samples {
+        let p = planted(what, 240, 700 +% k as u64)?;
+        let c = curve_through(&p.x, &p.y, share)?;
+        first = first + error_at(what, &c, -1000.0);
+        last = last + error_at(what, &c, 1000.0);
+        match what {
+            Shape::Bowl => {
+                one = one + error_at(what, &c, 17.5);
+            }
+            Shape::Wave => {
+                one = one + error_at(what, &c, 2.5);
+                two = two + error_at(what, &c, 7.5);
+            }
+        }
+    }
+    let n = max(samples as% f64, 1.0);
+    let far = if f64_abs(two) > f64_abs(one) { two } else { one };
+    Ok(Bias { first: first / n, last: last / n, turn: far / n })
+}
+
+fn taken(xs: &[f64], rows: &[usize]) -> Result<Vec<f64>, Error>
+    uses alloc
+{
+    let mut out: Vec<f64> = vec_new();
+    for i in 0..rows.len() {
+        push(&mut out, if rows[i] < xs.len() { xs[rows[i]] } else { 0.0 })?;
+    }
+    Ok(out)
+}
+
+/// The places rounded to tenths, so that many are equal.
+fn rounded(xs: &[f64]) -> Result<Vec<f64>, Error>
+    uses alloc
+{
+    let mut out: Vec<f64> = vec_new();
+    for i in 0..xs.len() {
+        push(&mut out, f64_floor(10.0 * xs[i]) / 10.0)?;
+    }
+    Ok(out)
+}
+
+pub fn moved(what: Shape, n: usize, seed: u64) -> Result<f64, Error> {
+    let p = planted(what, n, seed)?;
+    let x = rounded(&p.x)?;
+    let mut g: Rng = seeded(seed +% 1);
+    let rows = permutation(x.len(), &mut g)?;
+    let u = taken(&x, &rows)?;
+    let v = taken(&p.y, &rows)?;
+    let a = curve_through(&x, &p.y, 0.0 / 0.0)?;
+    let b = curve_through(&u, &v, 0.0 / 0.0)?;
+    if a.share != b.share || a.x.len() != b.x.len() {
+        return Ok(1.0 / 0.0);
+    }
+    let mut most: f64 = 0.0;
+    for i in 0..a.x.len() {
+        if i < b.x.len() && i < a.y.len() && i < b.y.len() {
+            most = max(most, max(f64_abs(a.x[i] - b.x[i]), f64_abs(a.y[i] - b.y[i])));
+        }
+    }
+    Ok(most)
+}

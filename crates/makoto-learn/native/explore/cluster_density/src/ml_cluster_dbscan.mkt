@@ -1,0 +1,146 @@
+use ml_cluster::renumbered;
+use ml_cluster_range::{Lists, lists, next_count, placed};
+use ml_real::INFINITY;
+use ml_vec::{filled, identity};
+
+/// What is known of the rows so far. Every pair of rows within the radius is looked at when the
+/// later one of the two is visited, because then both are known to be core rows or not.
+struct Growth {
+    visited: Vec<bool>,
+    core: Vec<bool>,
+    /// For a core row a lower row of its cluster, or itself.
+    above: Vec<usize>,
+    /// The nearest core row to each row that is not one, and its distance.
+    nearest: Vec<usize>,
+    distances: Vec<f64>,
+}
+
+fn get(xs: &[usize], i: usize) -> usize {
+    if i < xs.len() { xs[i] } else { usize::MAX }
+}
+
+fn is_set(xs: &[bool], i: usize) -> bool {
+    i < xs.len() && xs[i]
+}
+
+/// The lowest row that is known to be in the cluster of core row `i`. The ways that are walked
+/// are made shorter.
+fn find(above: &mut [usize], i: usize) -> usize {
+    let mut at = i;
+    for _s in 0..above.len()
+        invariant above.len() == old(above).len()
+    {
+        if at >= above.len() || above[at] == at {
+            break;
+        }
+        let next = above[at];
+        if next < above.len() {
+            above[at] = above[next];
+        }
+        at = next;
+    }
+    at
+}
+
+fn unite(above: &mut [usize], i: usize, j: usize) {
+    let x = find(&mut above, i);
+    let y = find(&mut above, j);
+    let a = if x < y { x } else { y };
+    let b = if x < y { y } else { x };
+    if b < above.len() {
+        above[b] = a;
+    }
+}
+
+/// Offer the core row `core` at the distance `d` to row `i`.
+fn offer(g: &mut Growth, i: usize, core: usize, d: f64) {
+    if i < g.nearest.len() && i < g.distances.len() {
+        if d < g.distances[i] || (d == g.distances[i] && core < g.nearest[i]) {
+            g.nearest[i] = core;
+            g.distances[i] = d;
+        }
+    }
+}
+
+/// Visit row `i` with the entries `from` to `to` of `l`.
+fn visit(g: &mut Growth, l: &Lists, from: usize, to: usize, i: usize, least: usize) {
+    let is_core = to >= from && to - from >= least;
+    if i < g.visited.len() && i < g.core.len() {
+        g.visited[i] = true;
+        g.core[i] = is_core;
+    }
+    for t in from..(if to < from { from } else { to }) {
+        if t < l.rows.len() && t < l.distances.len() {
+            let j = l.rows[t];
+            if j != i && is_set(&g.visited, j) {
+                let other = is_set(&g.core, j);
+                if is_core && other {
+                    unite(&mut g.above, i, j);
+                } else if is_core {
+                    offer(&mut g, j, i, l.distances[t]);
+                } else if other {
+                    offer(&mut g, i, j, l.distances[t]);
+                }
+            }
+        }
+    }
+}
+
+/// The lowest core row of each row's cluster, or the number of rows for noise.
+fn name_all(g: &mut Growth, names: &mut [usize])
+    ensures names.len() == old(names).len()
+{
+    let rows = names.len();
+    for i in 0..rows
+        invariant names.len() == rows
+    {
+        let from = if is_set(&g.core, i) { i } else { get(&g.nearest, i) };
+        if from < rows {
+            let x = find(&mut g.above, from);
+            names[i] = if x < rows { x } else { rows };
+        }
+    }
+}
+
+pub fn dbscan(ix: &Index, radius: f64, least: usize) -> Result<Dbscan, Error> {
+    if least == 0 || !(radius >= 0.0) {
+        return Err(Error::Domain);
+    }
+    let p = placed(&ix)?;
+    let rows = p.count;
+    let visited = filled(rows, false)?;
+    let core = filled(rows, false)?;
+    let above = identity(rows)?;
+    let nearest = filled(rows, usize::MAX)?;
+    let distances = filled(rows, INFINITY)?;
+    let mut g = Growth {
+        visited: visited,
+        core: core,
+        above: above,
+        nearest: nearest,
+        distances: distances,
+    };
+    let mut done: usize = 0;
+    let mut count: usize = 16;
+    for _s in 0..rows
+        invariant done <= rows
+    {
+        if done == rows {
+            break;
+        }
+        let now = if count < rows - done { count } else { rows - done };
+        let l = lists(&ix, &p, done, now, radius)?;
+        for t in 0..now {
+            let from = get(&l.offsets, t);
+            let to = get(&l.offsets, t + 1);
+            visit(&mut g, &l, from, to, get(&p.order, done +% t), least);
+        }
+        count = next_count(now, l.rows.len());
+        done = done + now;
+    }
+    let mut names = filled(rows, rows)?;
+    name_all(&mut g, &mut names);
+    let clusters = renumbered(&names, rows)?;
+    let flags = mem_replace(&mut g.core, vec_new());
+    Ok(Dbscan { clusters: clusters, core: flags })
+}

@@ -1,0 +1,135 @@
+use ml_charts_counts::{count_options, period_options};
+use ml_charts_data::{Levels, Numbers, numbers};
+use ml_charts_distribution::distribution_options;
+use ml_charts_ecdf::ecdf_options;
+use ml_charts_groups::group_options;
+use ml_charts_multiples::{Parts, Small, multiple_options, multiples};
+use ml_charts_pairs::pair_options;
+use ml_charts_quantiles::quantile_options;
+use ml_charts_record::{record_codes, record_numbers};
+use ml_charts_samples::{holed, listed, random_levels, shape, times};
+use ml_draw::normal;
+use ml_random::{Rng, seeded};
+use ml_vec::push;
+
+/// `a + b x + c z` with normal `z`, plus `step` for each level of `codes`.
+fn follows(xs: &[f64], a: f64, b: f64, c: f64, codes: &[usize], step: f64, seed: u64) -> Result<
+    Vec<f64>,
+    Error,
+>
+    uses alloc
+{
+    let mut g: Rng = seeded(seed);
+    let mut out: Vec<f64> = vec_new();
+    for i in 0..xs.len() {
+        let z = normal(&mut g);
+        let k = if i < codes.len() { codes[i] } else { 0 };
+        push(&mut out, a + b * xs[i] + c * z + step * k as% f64)?;
+    }
+    Ok(out)
+}
+
+/// One variable that differs a little between the levels.
+fn one_number(n: usize, l: &Levels, b: &mut Buffer) -> Result<Parts, Error>
+    uses alloc
+{
+    let rows = l.codes.len();
+    let kind: usize = if n == 1 { 3 } else { 0 };
+    let base = shape(kind, rows, 41 +% n as u64)?;
+    let moved = follows(&base, 0.0, 1.0, 0.0, &l.codes, if n == 1 { 0.0 } else { 2.5 }, 5)?;
+    let xs = holed(&moved, 50, 6)?;
+    let mut p = Parts { numbers: vec_new(), levels: vec_new() };
+    record_numbers(&mut b, "x", &xs);
+    push(
+        &mut p.numbers,
+        if n == 1 { numbers("Concentration (µg/L)", &xs)? } else { numbers("Height (cm)", &xs)? },
+    )?;
+    Ok(p)
+}
+
+fn other(n: usize, l: &Levels, b: &mut Buffer) -> Result<Parts, Error>
+    uses alloc
+{
+    let rows = l.codes.len();
+    let mut p = Parts { numbers: vec_new(), levels: vec_new() };
+    if n == 5 {
+        let days = times(rows, 51)?;
+        let mut t = numbers("Date of the visit", &days)?;
+        t.dates = true;
+        record_numbers(&mut b, "x", &days);
+        push(&mut p.numbers, t)?;
+        return Ok(p);
+    }
+    if n < 8 {
+        let a = if n == 6 {
+            listed("Outcome", "recovered|improved|unchanged|worse", rows, 30, 52)?
+        } else {
+            random_levels("Diagnosis", rows, 25, 40, 53)?
+        };
+        record_codes(&mut b, "a", &a.codes);
+        push(&mut p.levels, a)?;
+        return Ok(p);
+    }
+    let first = shape(0, rows, 54)?;
+    let ys = follows(&first, -90.0, 0.95, 7.0, &l.codes, 6.0, 55)?;
+    if n == 10 {
+        let a = listed("Treatment", "Placebo|10 mg|20 mg|40 mg", rows, 0, 56)?;
+        let zs = follows(&first, 0.0, 1.0, 0.0, &a.codes, 3.0, 57)?;
+        record_codes(&mut b, "a", &a.codes);
+        record_numbers(&mut b, "y", &zs);
+        push(&mut p.numbers, numbers("Systolic blood pressure (mm Hg)", &zs)?)?;
+        push(&mut p.levels, a)?;
+        return Ok(p);
+    }
+    if n == 11 {
+        let days = times(rows, 58)?;
+        let mut t = numbers("Date of the visit", &days)?;
+        t.dates = true;
+        record_numbers(&mut b, "x", &days);
+        push(&mut p.numbers, t)?;
+        record_numbers(&mut b, "y", &ys);
+        push(&mut p.numbers, numbers("Load (MW)", &ys)?)?;
+        return Ok(p);
+    }
+    record_numbers(&mut b, "x", &first);
+    push(&mut p.numbers, numbers("Height (cm)", &first)?)?;
+    record_numbers(&mut b, "y", &ys);
+    push(&mut p.numbers, numbers("Mass (kg)", &ys)?)?;
+    Ok(p)
+}
+
+fn category(n: usize) -> Result<Levels, Error>
+    uses alloc
+{
+    match n {
+        0 | 6 | 8 => listed("Species", "Adelie|Chinstrap|Gentoo", 700, 35, 61),
+        1 => random_levels("Station", 4000, 8, 0, 62),
+        2 => listed("Region", "North|East|South|West|Centre|Islands", 900, 0, 63),
+        3 | 5 | 11 => listed("Season", "Winter|Spring|Summer|Autumn", 800, 0, 64),
+        4 => listed("Site", "A|B|C|D|E", 260, 20, 65),
+        7 => random_levels("Hospital", 5000, 40, 60, 66),
+        9 => listed("Season", "Winter|Spring|Summer|Autumn", 40000, 0, 67),
+        _ => listed("Sex", "female|male", 600, 45, 68),
+    }
+}
+
+pub fn figure(n: usize, b: &mut Buffer) -> Result<Figure, Error> {
+    if n >= COUNT {
+        return Err(Error::Domain);
+    }
+    let l = category(n)?;
+    record_codes(&mut b, "codes", &l.codes);
+    let p = if n < 5 { one_number(n, &l, &mut b)? } else { other(n, &l, &mut b)? };
+    let what = match n {
+        0 | 1 => Small::Distribution(distribution_options()),
+        2 => Small::Ecdf(ecdf_options()),
+        3 => Small::Quantiles(quantile_options()),
+        4 => Small::Probabilities(quantile_options()),
+        5 => Small::Periods(period_options()),
+        6 | 7 => Small::Counts(count_options()),
+        8 | 9 => Small::Pairs(pair_options()),
+        10 => Small::Grouped(group_options()),
+        _ => Small::Course,
+    };
+    multiples(&p, &l, what, multiple_options())
+}

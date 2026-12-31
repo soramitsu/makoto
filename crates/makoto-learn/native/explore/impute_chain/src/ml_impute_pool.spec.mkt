@@ -1,0 +1,65 @@
+use ml_error::Error;
+use ml_infer::{Options, Test};
+use ml_matrix::Matrix;
+
+/// Rubin's rules: one estimate from the estimates of several filled tables.
+///
+/// Every table gives an estimate and the square of its standard error, as if it had no holes. The mean of the
+/// estimates is the pooled one. Its variance has two parts: the mean `W` of the squared errors, for the chance
+/// in the data, and the variance `B` between the tables, for what the holes leave open. The total is
+/// `T = W + (1 + 1/m) B` for `m` tables.
+///
+/// The rules hold when the holes do not depend on the missing values themselves, given the values that are there,
+/// and when the tables were filled by random draws from a model that is not less rich than the analysis. They do
+/// not hold for `m` copies of a table that was filled without chance, for which `B` is 0.
+
+/// A pooled estimate.
+#[derive(Copy)]
+pub struct Pooled {
+    pub estimate: f64,
+    /// `sqrt(T)`.
+    pub error: f64,
+    /// `W`, `B` and `T`.
+    pub within: f64,
+    pub between: f64,
+    pub total: f64,
+    /// The degrees of freedom of Barnard and Rubin (1999). With `l` for `share`: `1 / df = l^2 / (m - 1) + 1 / o`,
+    /// where `o = (c + 1) / (c + 3) c (1 - l)` for the degrees of freedom `c` that the analysis would have
+    /// without holes. Infinite when `c` is and `B` is 0.
+    pub df: f64,
+    /// `(1 + 1/m) B / W`, the growth of the variance because of the holes.
+    pub increase: f64,
+    /// `(1 + 1/m) B / T`, the share of the variance that comes from the holes.
+    pub share: f64,
+    /// The fraction of missing information, `(r + 2 / (df + 3)) / (r + 1)` for `r = increase`. It rests on the
+    /// variance between few tables, so with less than about 50 tables it is a rough number.
+    pub missing_information: f64,
+    pub tables: usize,
+}
+
+/// Pool one quantity. `variances` are the squares of its standard errors, and `df` the degrees of freedom that it
+/// would have without holes, `ml_real::INFINITY` for a normal distribution.
+///
+/// `Error::Domain` for fewer than two tables, a number that is not finite, a negative variance, a mean variance of 0
+/// or degrees of freedom that are not positive, and `Error::Shape` when the lengths differ.
+pub fn pool(estimates: &[f64], variances: &[f64], df: f64) -> Result<Pooled, Error>;
+
+/// The test that the quantity is `o.null`, with its interval. `statistic` is `(estimate - null) / error`, compared
+/// with Student's t distribution, or the normal distribution for infinite `df`. `groups` is the number of tables.
+/// There is no effect.
+pub fn test(p: Pooled, o: Options) -> Result<Test, Error>;
+
+/// The test that several quantities are all 0, by Li, Raghunathan and Rubin (1991).
+///
+/// `estimates` has a row for each table and a column for each of the `k` quantities, and `covariances` their
+/// covariance matrices one after the other. With the mean `Q` of the estimates, the mean `W` of the covariances, the
+/// covariance `B` of the estimates between the tables and `r = (1 + 1/m) trace(B W^-1) / k`, the statistic is
+/// `Q^T W^-1 Q / (k (1 + r))`. It is compared with the F distribution with `k` and `v` degrees of freedom. For
+/// `t = k (m - 1)` above 4 `v = 4 + (t - 4) (1 + (1 - 2 / t) / r)^2`, and otherwise
+/// `v = t (1 + 1 / k) (1 + 1 / r)^2 / 2`. For `r = 0` it is infinite.
+///
+/// It takes the fraction of missing information to be the same for all quantities, and the degrees of freedom without
+/// holes to be large. `groups` is the number of tables. `Error::Domain` for fewer than two tables, no quantity, a number
+/// that is not finite, and a `W` that is not positive definite.
+pub fn joint(estimates: &Matrix, covariances: &[f64]) -> Result<Test, Error>
+    uses alloc;

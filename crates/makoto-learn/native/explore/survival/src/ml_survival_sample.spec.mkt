@@ -1,0 +1,74 @@
+use ml_error::Error;
+
+/// Times until an event, some of them cut off before it.
+///
+/// The rules of every function in the packages whose names begin with `ml_survival`:
+///
+/// - An observation with the entry `e` and the time `t` is under observation at the times `x`
+///   with `e < x <= t`. So one that was cut off at `x` still counts at an event at `x`, and one
+///   that entered at `x` does not.
+/// - Two times are the same only when the numbers are equal. Times that come from a subtraction
+///   can differ in their last bits where ties were meant: round them first.
+/// - A weight says how many equal observations a row stands for. A row of weight 0 takes part in
+///   nothing. Where a function understands weights in another way it says so.
+/// - `Error::Shape` says that lengths differ. `Error::Domain` says that a time is negative, a NaN
+///   or infinite, that an entry is not before its time, that a weight is neither 0 nor between
+///   1e-30 and 1e30, or that no row has a positive weight. `present` finds the rows without a
+///   NaN.
+pub struct Sample {
+    /// When each observation ended, counted from its origin.
+    pub times: Vec<f64>,
+    /// Whether it ended with the event. Otherwise it was cut off, and the event would have come
+    /// later.
+    pub seen: Vec<bool>,
+    /// When each came under observation, or empty when all were observed from the start. Negative
+    /// infinity is allowed and means the start.
+    pub entries: Vec<f64>,
+    /// The weights, or empty when all are 1.
+    pub weights: Vec<f64>,
+}
+
+/// The parts of `s` belong to `n` observations.
+pub spec fn sized(s: Sample, n: int) -> bool {
+    s.times.len() == n
+        && s.seen.len() == n
+        && (s.entries.len() == n || s.entries.len() == 0)
+        && (s.weights.len() == n || s.weights.len() == 0)
+}
+
+/// Observations from the start with weights of 1.
+pub fn sample(times: Vec<f64>, seen: Vec<bool>) -> Sample
+    ensures result.times.len() == times.len() && result.seen.len() == seen.len();
+
+/// Whether `s` follows the rules above.
+pub fn check(s: &Sample) -> Result<(), Error>
+    ensures is_ok(result) ==> sized(s, s.times.len());
+
+/// The rows whose time, entry and weight are not a NaN. Give an observation whose mark is
+/// missing the time NaN.
+pub fn present(s: &Sample) -> Result<Vec<usize>, Error>
+    uses alloc;
+
+/// The given rows as a sample. A row may be given more than once. `Error::Domain` for a row that
+/// does not exist.
+pub fn chosen(s: &Sample, rows: &[usize]) -> Result<Sample, Error>
+    uses alloc
+    ensures match result {
+        Ok(r) => sized(r, rows.len()),
+        Err(_) => true,
+    };
+
+/// The weight of row `i`.
+pub fn weight(s: &Sample, i: usize) -> f64;
+
+/// The entry of row `i`, negative infinity when all were observed from the start.
+pub fn entry(s: &Sample, i: usize) -> f64;
+
+/// The numbers at risk: for each `x` of `at` the sum of the weights of the observations with
+/// `e < x <= t`. `at` can have any order. A NaN gives a NaN.
+pub fn at_risk(s: &Sample, at: &[f64]) -> Result<Vec<f64>, Error>
+    uses alloc
+    ensures match result {
+        Ok(v) => v.len() == at.len(),
+        Err(_) => true,
+    };

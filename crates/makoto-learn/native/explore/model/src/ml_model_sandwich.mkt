@@ -1,0 +1,223 @@
+use ml_matrix::{is_valid, shaped, zeros};
+use ml_matrix_cells::cell_fits;
+use ml_matrix_parts::take_columns;
+use ml_matrix_product::{apply, whole};
+use ml_model_frame::{frame, is_shaped, near_exponent};
+use ml_model_linear::{is_sized, sized};
+use ml_model_solve::orthogonal;
+use ml_model_statistics::Weighting;
+use ml_real::{NAN, ldexp};
+use ml_vec::{filled, row_fits};
+use ml_vector::largest_abs;
+
+/// How `v_i` follows from the residual.
+#[derive(Copy)]
+struct Rule {
+    /// The power of `1 / (1 - h)`.
+    power: u32,
+    factor: f64,
+    /// Whether the weights are frequencies.
+    copies: bool,
+    /// The residuals are divided by two to this power.
+    exponent: i32,
+}
+
+/// `v_i` for every row of the frame, times its weight in the frame unless that is a frequency.
+/// False when a leverage of 1 leaves one undefined.
+fn variances(f: &Linear, rows: &[usize], weights: &[f64], rule: Rule, out: &mut [f64]) -> bool
+    requires weights.len() == rows.len() && out.len() == rows.len()
+    requires -1000 <= rule.exponent && rule.exponent <= 1000
+    ensures out.len() == old(out).len()
+{
+    let mut fine = true;
+    for i in 0..rows.len() {
+        let at = rows[i];
+        if at < f.residuals.len() && at < f.margin.len() {
+            let e = ldexp(f.residuals[at], -rule.exponent);
+            let rest = f.margin[at];
+            let w = if rule.copies { 1.0 } else { weights[i] };
+            let mut v = w * (e * e) * rule.factor;
+            if rule.power > 0 {
+                fine = fine && rest > 0.0;
+                v = v / rest;
+            }
+            if rule.power > 1 {
+                v = v / rest;
+            }
+            out[i] = v;
+        }
+    }
+    fine
+}
+
+/// Row `i` of `out` is `G q_i` for row `i` of `q`, where `G` is `root`.
+fn spread_rows(q: &[f64], m: usize, k: usize, root: &[f64], out: &mut [f64])
+    requires q.len() == m * k && root.len() == k * k && out.len() == m * k
+    ensures out.len() == old(out).len()
+{
+    for i in 0..m {
+        proof {
+            row_fits(i as int, m as int, k as int);
+        }
+        apply(&root, whole(k), &q[i * k..i * k + k], &mut out[i * k..i * k + k]);
+    }
+}
+
+/// Exponent `j` when it is within the range of a frame.
+fn exponent_at(exponents: &[i32], j: usize) -> i32
+    ensures -1000 <= result && result <= 1000
+{
+    if j < exponents.len() {
+        let e = exponents[j];
+        if e >= -1000 && e <= 1000 {
+            return e;
+        }
+    }
+    0
+}
+
+/// Undo the scales: element `(i, j)` times `2^(e - p_i - p_j)`.
+fn unscale(c: &mut [f64], kept: &[usize], exponents: &[i32], e: i32)
+    requires c.len() == kept.len() * kept.len() && -4000 <= e && e <= 4000
+    ensures c.len() == old(c).len()
+{
+    let k = kept.len();
+    for i in 0..k {
+        let p = exponent_at(&exponents, kept[i]);
+        for j in 0..k {
+            let q = exponent_at(&exponents, kept[j]);
+            proof {
+                cell_fits(i as int, j as int, k as int, k as int);
+            }
+            c[i * k + j] = ldexp(c[i * k + j], e - p - q);
+        }
+    }
+}
+
+/// The standard errors from the scaled covariance, and the ratios.
+fn test(
+    c: &[f64],
+    kept: &[usize],
+    exponents: &[i32],
+    e: i32,
+    coefficients: &[f64],
+    errors: &mut [f64],
+    t: &mut [f64],
+)
+    requires c.len() == kept.len() * kept.len() && -2000 <= e && e <= 2000
+    requires errors.len() == coefficients.len() && t.len() == coefficients.len()
+    ensures errors.len() == old(errors).len()
+    ensures t.len() == old(t).len()
+{
+    let k = kept.len();
+    for l in 0..k {
+        let j = kept[l];
+        proof {
+            cell_fits(l as int, l as int, k as int, k as int);
+        }
+        let v = ldexp(f64_sqrt(c[l * k + l]), e - exponent_at(&exponents, j));
+        if j < coefficients.len() {
+            errors[j] = v;
+            t[j] = if v > 0.0 { coefficients[j] / v } else { NAN };
+        }
+    }
+}
+
+/// The covariance times powers of two, and those powers.
+struct Scaled {
+    covariance: Matrix,
+    exponents: Vec<i32>,
+    exponent: i32,
+}
+
+fn scaled(x: &Matrix, f: &Linear, kind: Kind) -> Result<Scaled, Error>
+    uses alloc
+    ensures match result {
+        Ok(s) => shaped(s.covariance, f.kept.len(), f.kept.len())
+            && -2000 <= s.exponent
+            && s.exponent <= 2000,
+        Err(_) => true,
+    }
+{
+    let s = sandwiched(&x, &f, kind)?;
+    if !is_shaped(&s.covariance, f.kept.len(), f.kept.len()) {
+        return Err(Error::Shape);
+    }
+    if s.exponent < -2000 || s.exponent > 2000 {
+        return Err(Error::Domain);
+    }
+    Ok(s)
+}
+
+fn sandwiched(x: &Matrix, f: &Linear, kind: Kind) -> Result<Scaled, Error>
+    uses alloc
+{
+    let nothing = filled(x.rows, 0.0)?;
+    let own = frame(&x, &nothing, &f.weights)?;
+    let a = take_columns(&own.a, &f.kept)?;
+    let (m, k) = (a.rows, a.cols);
+    let o = orthogonal(&a, &own.roots)?;
+    let mut u = zeros(m, k)?;
+    spread_rows(&o.q.data, m, k, &o.root.data, &mut u.data);
+    let copies = match f.weighting {
+        Weighting::Frequency => true,
+        Weighting::Precision => false,
+    };
+    let df = f.statistics.residual_df;
+    let e = near_exponent(largest_abs(&f.residuals));
+    let (power, factor) = match kind {
+        Kind::Hc0 => (0u32, 1.0),
+        Kind::Hc1 => (0u32, f.statistics.observations / df),
+        Kind::Hc2 => (1u32, 1.0),
+        Kind::Hc3 => (2u32, 1.0),
+    };
+    if !(factor > 0.0 && factor < ml_real::INFINITY) {
+        return Err(Error::Domain);
+    }
+    let rule = Rule { power: power, factor: factor, copies: copies, exponent: e };
+    let mut v = filled(own.rows.len(), 0.0)?;
+    let fine = variances(&f, &own.rows, &own.weights, rule, &mut v);
+    if !fine {
+        return Err(Error::Domain);
+    }
+    let c = ml_matrix_gram::weighted_gram(&u, &v)?;
+    // The inverse of `X^T W X` holds the scale of the weights twice and `X^T W^2 X` twice as
+    // well, but `X^T W X` for copies only once.
+    let g = if copies { near(own.weight_exponent) } else { 0 };
+    let exponents = ml_vec::copied(&own.exponents)?;
+    Ok(Scaled { covariance: c, exponents: exponents, exponent: e - g })
+}
+
+fn near(e: i32) -> i32
+    ensures -1000 <= result && result <= 1000
+{
+    if e >= -1000 && e <= 1000 { e } else { 0 }
+}
+
+pub fn robust(x: &Matrix, f: &Linear, kind: Kind) -> Result<Robust, Error> {
+    let p = x.cols;
+    if !is_sized(&f) || !is_valid(&x) || p != f.coefficients.len() || x.rows != f.weights.len() {
+        return Err(Error::Shape);
+    }
+    let out = tested(&x, &f, kind)?;
+    if out.errors.len() != p || out.t.len() != p {
+        return Err(Error::Shape);
+    }
+    Ok(out)
+}
+
+/// The covariance with the errors and ratios.
+fn tested(x: &Matrix, f: &Linear, kind: Kind) -> Result<Robust, Error>
+    uses alloc
+    requires sized(f, x.rows as int, x.cols as int, f.kept.len())
+{
+    let p = x.cols;
+    let s = scaled(&x, &f, kind)?;
+    let mut errors = filled(p, NAN)?;
+    let mut t = filled(p, NAN)?;
+    let e = s.exponent;
+    test(&s.covariance.data, &f.kept, &s.exponents, e, &f.coefficients, &mut errors, &mut t);
+    let mut c = ml_matrix::copied(&s.covariance)?;
+    unscale(&mut c.data, &f.kept, &s.exponents, 2 * e);
+    Ok(Robust { covariance: c, errors: errors, t: t })
+}

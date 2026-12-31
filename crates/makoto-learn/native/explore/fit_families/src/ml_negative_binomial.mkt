@@ -1,0 +1,105 @@
+use ml_count_search::{done, search, told};
+use ml_extended::{exactly, log1p_extended, logarithm, negated, over, rounded, whole};
+use ml_ibeta::{beta_density, beta_tail, share};
+use ml_igamma::{gamma_density, gamma_tail};
+use ml_real::{INFINITY, NAN};
+use ml_sum::{pair_add, pair_div, pair_mul, two_product};
+
+const TWO_53: u64 = 9007199254740992;
+
+/// The bounds of the mean keep `sf(2^53)` below e^-900, so that no count above 2^53 matters.
+fn valid(size: f64, mean: f64) -> bool {
+    let usual: bool = size >= 1e-10 && size <= 1e24;
+    let some: bool = mean >= 1e-100 && mean <= 1e13 && mean <= 1e13 * size;
+    (usual || size == INFINITY) && (mean == 0.0 || some)
+}
+
+pub fn mass(k: u64, size: f64, mean: f64) -> Tail {
+    if mean == 0.0 || k > TWO_53 {
+        return whole(k == 0);
+    }
+    let a: f64 = k as% f64;
+    if size == INFINITY {
+        if k == 0 {
+            return Tail { log: exactly(-mean), factor: exactly(1.0) };
+        }
+        return over(gamma_density(a, exactly(mean)), a);
+    }
+    if k == 0 {
+        let r = pair_div(exactly(mean), exactly(size));
+        return Tail {
+            log: negated(pair_mul(log1p_extended(r), exactly(size))),
+            factor: exactly(1.0),
+        };
+    }
+    over(beta_density(size, a, share(exactly(size), exactly(mean))), a)
+}
+
+pub fn tail(k: u64, size: f64, mean: f64, upper: bool) -> Tail {
+    if mean == 0.0 || k >= TWO_53 {
+        return whole(!upper);
+    }
+    let b: f64 = (k + 1) as% f64;
+    if size == INFINITY {
+        return gamma_tail(b, exactly(mean), !upper);
+    }
+    beta_tail(size, b, share(exactly(size), exactly(mean)), upper)
+}
+
+pub fn pmf(k: u64, size: f64, mean: f64) -> f64 {
+    if valid(size, mean) { rounded(mass(k, size, mean)) } else { NAN }
+}
+
+pub fn ln_pmf(k: u64, size: f64, mean: f64) -> f64 {
+    if valid(size, mean) { logarithm(mass(k, size, mean)) } else { NAN }
+}
+
+pub fn cdf(k: u64, size: f64, mean: f64) -> f64 {
+    if valid(size, mean) { rounded(tail(k, size, mean, false)) } else { NAN }
+}
+
+pub fn sf(k: u64, size: f64, mean: f64) -> f64 {
+    if valid(size, mean) { rounded(tail(k, size, mean, true)) } else { NAN }
+}
+
+/// The least `k` whose tail is on the right side of `q`.
+fn least(q: f64, size: f64, mean: f64, upper: bool) -> f64 {
+    if !(valid(size, mean) && q >= 0.0 && q <= 1.0) {
+        return NAN;
+    }
+    if q == 0.0 || q == 1.0 || mean == 0.0 {
+        return if mean > 0.0 && (q == 0.0) == upper { INFINITY } else { 0.0 };
+    }
+    // A normal quantile with a correction for the skewness.
+    let z = if upper { ml_normal::sf_quantile(q) } else { ml_normal::quantile(q) };
+    let r = mean / size;
+    let guess = mean + z * f64_sqrt(mean * (1.0 + r)) + (z * z - 1.0) * (1.0 + 2.0 * r) / 6.0;
+    let mut s = search(guess, TWO_53 as f64);
+    for _step in 0..120u32 {
+        if done(s) {
+            break;
+        }
+        let t = rounded(tail(s.at as% u64, size, mean, upper));
+        s = told(s, if upper { t <= q } else { t >= q });
+    }
+    s.at
+}
+
+pub fn quantile(q: f64, size: f64, mean: f64) -> f64 {
+    least(q, size, mean, false)
+}
+
+pub fn sf_quantile(q: f64, size: f64, mean: f64) -> f64 {
+    least(q, size, mean, true)
+}
+
+pub fn variance(size: f64, mean: f64) -> f64 {
+    if !valid(size, mean) {
+        return NAN;
+    }
+    if mean == 0.0 || size == INFINITY {
+        return mean;
+    }
+    let v = pair_add(exactly(mean), pair_div(two_product(mean, mean), exactly(size)));
+    v.hi + v.lo
+}

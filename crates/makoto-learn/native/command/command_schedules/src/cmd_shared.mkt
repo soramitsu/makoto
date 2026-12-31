@@ -1,0 +1,185 @@
+use cmd_draft::{bare, join, propose, put};
+use cmd_path::{Part, fused, pick, saved};
+use cmd_rule::{At, Reads, Write, bind, branch, finish, give, named, negated, when};
+use cmd_site::{Ends, Pair, emit, inverted, scheduled};
+
+/// Add the text that consists of `parts`.
+fn cat<const N: usize>(d: &mut Draft, parts: [usize; N]) -> usize
+    uses alloc
+{
+    join(&mut d, &parts)
+}
+
+/// Propose the body that consists of `parts`.
+fn add<const N: usize>(d: &mut Draft, family: &[u8], parts: [usize; N])
+    uses alloc
+{
+    propose(&mut d, &family, &parts);
+}
+
+/// Propose `parts` behind the lines before the match, and inside the last exit turned around.
+fn give_both<const N: usize>(d: &mut Draft, s: Site, family: &[u8], parts: [usize; N])
+    uses alloc
+{
+    let code = cat(&mut d, parts);
+    emit(&mut d, Some(s), &family, &family, code);
+}
+
+/// Bind the input of the call to the match, whose arms start with `checks`.
+fn chosen(d: &mut Draft, s: Site, checks: usize, reverse: bool) -> usize
+    uses alloc
+{
+    let headers = Pair { first: checks, second: checks };
+    let none = Ends { first: None, second: None };
+    let done = scheduled(&mut d, Some(s), none, reverse, headers, None);
+    match done {
+        Some(k) => { named(&mut d, s.key, k) }
+        None => 0,
+    }
+}
+
+/// Save the first argument of the returned value over the match.
+fn argument(d: &mut Draft, s: Site) -> Reads
+    uses alloc
+{
+    let list = [pick(Some(s), Part::First, At::Match, At::Match)];
+    saved(&mut d, Some(s), &list, "learn_payload")
+}
+
+/// Five ends that return `value` when `test` holds.
+fn five(d: &mut Draft, s: Site, test: usize, commit: usize, value: usize) -> [usize; 5]
+    uses alloc
+{
+    let yes = give(&mut d, value);
+    let mut ends: [usize; 5] = [0; 5];
+    ends[0] = finish(&mut d, Write::Before, test, commit, yes, s.no);
+    ends[1] = finish(&mut d, Write::After, test, commit, yes, s.no);
+    let not = negated(&mut d, test);
+    let leave = when(&mut d, not, s.no);
+    ends[2] = cat(&mut d, [commit, leave, yes]);
+    ends[3] = finish(&mut d, Write::Branches, test, commit, yes, s.no);
+    let either = branch(&mut d, test, value, s.miss);
+    let short = bare(&mut d, either);
+    let held = bind(&mut d, "learn_result", short);
+    let last = put(&mut d, "return learn_result;\n");
+    ends[4] = cat(&mut d, [held, commit, last]);
+    ends
+}
+
+/// The ends that test a copy of the borrowed field, and those that test the field.
+#[derive(Copy)]
+struct Tests {
+    copied: [usize; 5],
+    borrowed: [usize; 5],
+}
+
+/// Copy the field before the call, not at all, or after the call.
+fn each(d: &mut Draft, s: Site, family: &[u8], start: usize, x: Tests)
+    uses alloc
+{
+    for i in 0usize..5 {
+        add(&mut d, &family, [start, s.read, s.copy, s.call, x.copied[i]]);
+        add(&mut d, &family, [start, s.read, s.call, x.borrowed[i]]);
+        add(&mut d, &family, [start, s.read, s.call, s.copy, x.copied[i]]);
+    }
+}
+
+pub fn shared(d: &mut Draft, site: Option<Site>) {
+    let s = match site {
+        Some(s) => s,
+        None => {
+            return;
+        }
+    };
+    if !s.joined || !s.copies || s.count == 0 {
+        return;
+    }
+    let reads = argument(&mut d, s);
+    let early = reads.shared;
+    let copied = five(&mut d, s, s.guard, s.store, reads.returns[0]);
+    let borrowed = five(&mut d, s, s.condition, s.store, reads.returns[0]);
+    let x = Tests { copied: copied, borrowed: borrowed };
+    let entry = cat(&mut d, [s.head, early, s.selected]);
+    each(&mut d, s, "shared-test", entry, x);
+    if s.step.plain && s.step.binary {
+        staged(&mut d, s, reads);
+    }
+    if s.depth == 0 || !s.last.leaves {
+        return;
+    }
+    let stop = s.last.lines;
+    let checked = cat(&mut d, [s.prior, early, stop, s.selected]);
+    each(&mut d, s, "shared-guard", checked, x);
+    for i in 0usize..5 {
+        turned(&mut d, s, early, x.copied[i]);
+    }
+    if !s.place {
+        return;
+    }
+    for turn in 0usize..2 {
+        if turn == 0 || s.reversible {
+            let crossed = chosen(&mut d, s, stop, turn == 1);
+            let start = cat(&mut d, [s.prior, early, crossed]);
+            each(&mut d, s, "shared-order", start, x);
+            if turn == 1 {
+                let plain = chosen(&mut d, s, 0, true);
+                let other = cat(&mut d, [s.head, early, plain]);
+                each(&mut d, s, "shared-order", other, x);
+            }
+            for i in 0usize..5 {
+                let tail = x.copied[i];
+                add(
+                    &mut d,
+                    "shared-order",
+                    [s.prior, early, s.copy, crossed, s.read, s.call, tail],
+                );
+                if s.read != 0 {
+                    add(
+                        &mut d,
+                        "shared-order",
+                        [s.prior, s.read, early, crossed, s.copy, s.call, tail],
+                    );
+                }
+            }
+        }
+    }
+}
+
+/// Compute the next value at each place before the test.
+fn staged(d: &mut Draft, s: Site, reads: Reads)
+    uses alloc
+{
+    let early = reads.shared;
+    let next = s.step.next;
+    let tails = five(&mut d, s, s.guard, s.step.commit, reads.returns[0]);
+    let mut starts: [usize; 5] = [0; 5];
+    starts[0] = cat(&mut d, [early, s.read, next, s.selected, s.copy, s.call]);
+    starts[1] = cat(&mut d, [s.read, next, early, s.selected, s.copy, s.call]);
+    starts[2] = cat(&mut d, [early, s.selected, s.read, next, s.copy, s.call]);
+    starts[3] = cat(&mut d, [early, s.selected, s.read, s.copy, next, s.call]);
+    starts[4] = cat(&mut d, [early, s.selected, s.read, s.copy, s.call, next]);
+    for i in 0usize..5 {
+        for k in 0usize..5 {
+            give_both(&mut d, s, "shared-next", [starts[i], tails[k]]);
+        }
+    }
+}
+
+/// Turn the last exit around, or both of the last two, with the saved argument on either side.
+fn turned(d: &mut Draft, s: Site, early: usize, tail: usize)
+    uses alloc
+{
+    let rest = cat(&mut d, [s.selected, s.read, s.copy, s.call, tail]);
+    let one = inverted(&mut d, s.last, rest);
+    add(&mut d, "shared-guard", [s.prior, early, one]);
+    let own = cat(&mut d, [early, rest]);
+    let two = inverted(&mut d, s.last, own);
+    add(&mut d, "shared-guard", [s.prior, two]);
+    if s.depth > 1 && s.outer.leaves {
+        let gate = fused(&mut d, Some(s));
+        add(&mut d, "shared-guard", [s.earlier, gate, own]);
+        add(&mut d, "shared-guard", [s.earlier, early, gate, rest]);
+        let both = inverted(&mut d, s.outer, two);
+        add(&mut d, "shared-guard", [s.earlier, both]);
+    }
+}

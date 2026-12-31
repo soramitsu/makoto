@@ -1,0 +1,283 @@
+use ml_geometry::{level, point, swing};
+use ml_order_links::{nth, real, set_real};
+use ml_real::{HALF_PI, PI, TAU, max, min, order_key};
+use ml_sort::argsort;
+use ml_trig::{sin_cos, tan};
+use ml_atrig::atan;
+use ml_vec::{filled, push};
+
+pub fn disc(x: f64, y: f64, r: f64) -> Oval {
+    Oval { x: x, y: y, a: r, b: r, turn: level() }
+}
+
+pub fn reach(o: &Oval, p: Point) -> f64 {
+    let dx = p.x - o.x;
+    let dy = p.y - o.y;
+    let u = (dx * o.turn.cos + dy * o.turn.sin) / o.a;
+    let v = (dy * o.turn.cos - dx * o.turn.sin) / o.b;
+    f64_sqrt(u * u + v * v)
+}
+
+/// The point of the edge at an angle.
+fn edge(o: &Oval, t: f64) -> Point {
+    let d = sin_cos(t);
+    let p = swing(o.turn, o.a * d.cos, o.b * d.sin);
+    point(o.x + p.x, o.y + p.y)
+}
+
+/// A polynomial of degree 4 from its constant term on.
+#[derive(Copy)]
+struct Quartic {
+    c0: f64,
+    c1: f64,
+    c2: f64,
+    c3: f64,
+    c4: f64,
+}
+
+fn value(p: Quartic, x: f64) -> f64 {
+    p.c0 + x * (p.c1 + x * (p.c2 + x * (p.c3 + x * p.c4)))
+}
+
+fn slope(p: Quartic) -> Quartic {
+    Quartic { c0: p.c1, c1: 2.0 * p.c2, c2: 3.0 * p.c3, c3: 4.0 * p.c4, c4: 0.0 }
+}
+
+/// The root between two places where `p` has different signs, by Newton's method that never leaves the bracket.
+fn root(p: Quartic, from: f64, to: f64, below: bool) -> f64 {
+    let d = slope(p);
+    let mut lo = from;
+    let mut hi = to;
+    let mut x = 0.5 * (lo + hi);
+    for step in 0..80u32 {
+        let y = value(p, x);
+        if y == 0.0 {
+            return x;
+        }
+        if (y < 0.0) == below {
+            lo = x;
+        } else {
+            hi = x;
+        }
+        let next = x - y / value(d, x);
+        let last = x;
+        x = if next > lo && next < hi { next } else { 0.5 * (lo + hi) };
+        if x == last || hi - lo < 1e-17 {
+            return x;
+        }
+    }
+    x
+}
+
+/// The roots of `p` from -1 to 1, in order. `turns` are those of its slope. The signs at both ends come from `first` and `last`.
+fn roots(p: Quartic, turns: &[f64], first: f64, last: f64) -> Result<Vec<f64>, Error>
+    uses alloc
+{
+    let mut out: Vec<f64> = vec_new();
+    let mut from: f64 = -1.0;
+    let mut below = first < 0.0;
+    for k in 0..turns.len() +% 1 {
+        let inner = k < turns.len();
+        let to = if inner { real(&turns, k) } else { 1.0 };
+        let under = if inner { value(p, to) < 0.0 } else { last < 0.0 };
+        if under != below {
+            push(&mut out, root(p, from, to, below))?;
+        }
+        from = to;
+        below = under;
+    }
+    Ok(out)
+}
+
+/// The roots of a quartic from -1 to 1 whose values at the ends have the signs of `first` and `last`.
+fn all_roots(p: Quartic, first: f64, last: f64) -> Result<Vec<f64>, Error>
+    uses alloc
+{
+    let d1 = slope(p);
+    let d2 = slope(d1);
+    let d3 = slope(d2);
+    let none: Vec<f64> = vec_new();
+    let r3 = roots(d3, &none, value(d3, -1.0), value(d3, 1.0))?;
+    let r2 = roots(d2, &r3, value(d2, -1.0), value(d2, 1.0))?;
+    let r1 = roots(d1, &r2, value(d1, -1.0), value(d1, 1.0))?;
+    roots(p, &r1, first, last)
+}
+
+pub fn crossings(o: &Oval, other: &Oval, out: &mut Vec<f64>) -> Result<(), Error> {
+    // The middle and the half axes of `o` as `other` sees them, which is a circle of radius 1 around the origin then.
+    let dx = o.x - other.x;
+    let dy = o.y - other.y;
+    let c = other.turn.cos;
+    let s = other.turn.sin;
+    let u0 = (dx * c + dy * s) / other.a;
+    let v0 = (dy * c - dx * s) / other.b;
+    let e = swing(o.turn, o.a, 0.0);
+    let f = swing(o.turn, 0.0, o.b);
+    let u1 = (e.x * c + e.y * s) / other.a;
+    let v1 = (e.y * c - e.x * s) / other.b;
+    let u2 = (f.x * c + f.y * s) / other.a;
+    let v2 = (f.y * c - f.x * s) / other.b;
+    // The square of the distance from the origin less 1: a sum of these times 1, cos, sin, cos^2, cos sin and sin^2.
+    let k0 = u0 * u0 + v0 * v0 - 1.0;
+    let k1 = 2.0 * (u0 * u1 + v0 * v1);
+    let k2 = 2.0 * (u0 * u2 + v0 * v2);
+    let k3 = u1 * u1 + v1 * v1;
+    let k4 = 2.0 * (u1 * u2 + v1 * v2);
+    let k5 = u2 * u2 + v2 * v2;
+    // Its values at a quarter turn before and after 0, which both halves of the edge share.
+    let before = k0 - k2 + k5;
+    let after = k0 + k2 + k5;
+    for half in 0..2u32 {
+        let sign: f64 = if half == 0 { 1.0 } else { -1.0 };
+        // In terms of the tangent of half the angle.
+        let p = Quartic {
+            c0: k0 + sign * k1 + k3,
+            c1: 2.0 * (sign * k2 + k4),
+            c2: 2.0 * (k0 - k3 + 2.0 * k5),
+            c3: 2.0 * (sign * k2 - k4),
+            c4: k0 - sign * k1 + k3,
+        };
+        let found = if half == 0 {
+            all_roots(p, before, after)?
+        } else {
+            all_roots(p, after, before)?
+        };
+        for k in 0..found.len() {
+            let t = 2.0 * atan(real(&found, k)) + (if half == 0 { 0.0 } else { PI });
+            push(&mut out, if t < 0.0 { t + TAU } else { t })?;
+        }
+    }
+    Ok(())
+}
+
+pub fn flag(i: usize) -> usize {
+    if i < 64 { 1usize <<% (i as% u32) } else { 0 }
+}
+
+/// Add to a number of a list.
+fn add(xs: &mut [f64], i: usize, x: f64) {
+    if i < xs.len() {
+        xs[i] = xs[i] + x;
+    }
+}
+
+/// Add a piece of an edge to the regions at both sides of it.
+fn add_piece(
+    areas: &mut [f64],
+    slopes: &mut [f64],
+    n: usize,
+    i: usize,
+    others: usize,
+    o: &Oval,
+    t0: f64,
+    t1: f64,
+) {
+    let own: usize = others | flag(i);
+    let p = edge(&o, t0);
+    let q = edge(&o, t1);
+    let turned = t1 - t0;
+    let area = 0.5 * (o.a * o.b * turned + o.x * (q.y - p.y) - o.y * (q.x - p.x));
+    let d0 = sin_cos(t0);
+    let d1 = sin_cos(t1);
+    let twice = 0.5 * (d1.sin * d1.cos - d0.sin * d0.cos);
+    // Shifts along the axes of the ellipse, and then along those of the page.
+    let along = o.b * (d1.sin - d0.sin);
+    let across = o.a * (d0.cos - d1.cos);
+    let moves = [
+        along * o.turn.cos - across * o.turn.sin,
+        along * o.turn.sin + across * o.turn.cos,
+        o.a * o.b * (0.5 * turned + twice),
+        o.a * o.b * (0.5 * turned - twice),
+        0.5 * (o.a * o.a - o.b * o.b) * (d1.sin * d1.sin - d0.sin * d0.sin),
+    ];
+    for side in 0..2u32 {
+        let region = if side == 0 { own } else { others };
+        let sign: f64 = if side == 0 { 1.0 } else { -1.0 };
+        if region > 0 {
+            add(&mut areas, region, sign * area);
+            for k in 0..moves.len() {
+                add(&mut slopes, 5 *% (region *% n +% i) +% k, sign * moves[k]);
+            }
+        }
+    }
+}
+
+pub fn regions(all: &[Oval]) -> Result<Regions, Error> {
+    let n = all.len();
+    if n > 6 {
+        return Err(Error::Limit);
+    }
+    let count: usize = flag(n);
+    let mut areas = filled(count, 0.0)?;
+    let mut slopes = filled(count *% n *% 5, 0.0)?;
+    for i in 0..n {
+        let mut cuts: Vec<f64> = vec_new();
+        for j in 0..n {
+            if j != i {
+                crossings(&all[i], &all[j], &mut cuts)?;
+            }
+        }
+        let mut keys: Vec<i64> = vec_new();
+        for k in 0..cuts.len() {
+            push(&mut keys, order_key(real(&cuts, k)))?;
+        }
+        let order = argsort(&keys)?;
+        let first = if order.len() > 0 { real(&cuts, nth(&order, 0)) } else { 0.0 };
+        let mut t0 = first;
+        for k in 0..order.len() +% 1 {
+            let t1 = if k +% 1 < order.len() {
+                real(&cuts, nth(&order, k +% 1))
+            } else {
+                first + TAU
+            };
+            if k < order.len() || order.len() == 0 {
+                if t1 > t0 {
+                    let middle = edge(&all[i], 0.5 * (t0 + t1));
+                    let mut others: usize = 0;
+                    for j in 0..n {
+                        if j != i && inside(&all, i, j, middle) {
+                            others = others | flag(j);
+                        }
+                    }
+                    add_piece(&mut areas, &mut slopes, n, i, others, &all[i], t0, t1);
+                }
+                t0 = t1;
+            }
+        }
+    }
+    Ok(Regions { areas: areas, slopes: slopes })
+}
+
+/// Whether a point of the edge of ellipse `i` is in ellipse `j`. Of two equal ellipses the first one lies in the second.
+fn inside(all: &[Oval], i: usize, j: usize, p: Point) -> bool {
+    if j >= all.len() || i >= all.len() {
+        return false;
+    }
+    let a = all[i];
+    let b = all[j];
+    if a.x == b.x
+        && a.y == b.y
+        && a.a == b.a
+        && a.b == b.b
+        && a.turn.cos == b.turn.cos
+        && a.turn.sin == b.turn.sin {
+        return i < j;
+    }
+    reach(&all[j], p) < 1.0
+}
+
+pub fn trace(path: &mut Path, o: &Oval) {
+    let start = edge(&o, 0.0);
+    path.move_to(start.x, start.y);
+    let step = HALF_PI / 2.0;
+    let arm = 4.0 / 3.0 * tan(step / 4.0);
+    for k in 0..8usize {
+        let d0 = sin_cos(step * (k as% f64));
+        let d1 = sin_cos(step * (k as% f64 + 1.0));
+        let p = swing(o.turn, o.a * (d0.cos - arm * d0.sin), o.b * (d0.sin + arm * d0.cos));
+        let q = swing(o.turn, o.a * (d1.cos + arm * d1.sin), o.b * (d1.sin - arm * d1.cos));
+        let r = swing(o.turn, o.a * d1.cos, o.b * d1.sin);
+        path.curve_to(o.x + p.x, o.y + p.y, o.x + q.x, o.y + q.y, o.x + r.x, o.y + r.y);
+    }
+    path.close();
+}

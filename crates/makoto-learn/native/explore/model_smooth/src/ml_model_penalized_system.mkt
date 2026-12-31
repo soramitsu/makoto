@@ -1,0 +1,157 @@
+use ml_log::log2;
+use ml_model_band::{add_products, insert, inverse_column, squared_image};
+use ml_model_segments::{PIECES, active, difference_row, position};
+use ml_real::NAN;
+use ml_vec::fill;
+
+pub fn enter(
+    xs: &[f64],
+    sums: &[f64],
+    means: &[f64],
+    low: f64,
+    high: f64,
+    s: Sizes,
+    r: &mut [f64],
+    z: &mut [f64],
+) -> f64 {
+    let mut rest = 0.0;
+    if sums.len() != xs.len() || means.len() != xs.len() || s.narrow > PIECES {
+        return NAN;
+    }
+    for i in 0..xs.len()
+        invariant sums.len() == xs.len() && means.len() == xs.len() && s.narrow <= 6
+        invariant r.len() == old(r).len() && z.len() == old(z).len()
+    {
+        if sums[i] > 0.0 {
+            let a = active(position(xs[i], low, high, s.segments), s.segments, s.degree);
+            let root = f64_sqrt(sums[i]);
+            let mut row: [f64; 6] = [0.0; 6];
+            for k in 0..6usize {
+                row[k] = root * a.values[k];
+            }
+            let left = insert(
+                &mut r,
+                &mut z,
+                s.narrow,
+                &mut row[0..s.narrow],
+                a.first,
+                root * means[i],
+            );
+            rest = rest + left * left;
+        }
+    }
+    rest
+}
+
+/// Row `i` of the triangle of the data, with zeros after it.
+fn data_row(data: &[f64], narrow: usize, i: usize) -> [f64; 6] {
+    let mut row: [f64; 6] = [0.0; 6];
+    for k in 0..6usize {
+        let at = i *% narrow +% k;
+        if k < narrow && at < data.len() {
+            row[k] = data[at];
+        }
+    }
+    row
+}
+
+pub fn combine(
+    data: &[f64],
+    data_z: &[f64],
+    s: Sizes,
+    root: f64,
+    r: &mut [f64],
+    z: &mut [f64],
+) -> f64 {
+    fill(&mut r, 0.0);
+    fill(&mut z, 0.0);
+    let mut rest = 0.0;
+    let factors = difference_row(s.order);
+    if s.wide > PIECES {
+        return NAN;
+    }
+    for i in 0..data_z.len()
+        invariant s.wide <= 6
+        invariant r.len() == old(r).len() && z.len() == old(z).len()
+    {
+        let mut row = data_row(&data, s.narrow, i);
+        let left = insert(&mut r, &mut z, s.wide, &mut row[0..s.wide], i, data_z[i]);
+        rest = rest + left * left;
+        if s.order < data_z.len() - i {
+            let mut own: [f64; 6] = [0.0; 6];
+            for k in 0..6usize {
+                own[k] = root * factors[k];
+            }
+            let more = insert(&mut r, &mut z, s.wide, &mut own[0..s.wide], i, 0.0);
+            rest = rest + more * more;
+        }
+    }
+    rest
+}
+
+pub fn freedom_of(
+    data: &[f64],
+    whole: &[f64],
+    s: Sizes,
+    column: &mut [f64],
+    spread: &mut [f64],
+) -> f64 {
+    fill(&mut spread, 0.0);
+    let mut p = 0.0;
+    for k in 0..column.len()
+        invariant column.len() == old(column).len() && spread.len() == old(spread).len()
+    {
+        inverse_column(&whole, s.wide, k, &mut column);
+        p = p + squared_image(&data, s.narrow, &column, k);
+        add_products(&column, k, s.narrow, &mut spread);
+    }
+    p
+}
+
+pub fn misfit(r: &[f64], z: &[f64], narrow: usize, c: &[f64]) -> f64 {
+    let mut s = 0.0;
+    for i in 0..z.len() {
+        let row = data_row(&r, narrow, i);
+        let mut v = -z[i];
+        for k in 0..6usize {
+            if i < c.len() && k < c.len() - i {
+                v = v + row[k] * c[i + k];
+            }
+        }
+        s = s + v * v;
+    }
+    s
+}
+
+pub fn half_log(r: &[f64], width: usize, count: usize) -> f64 {
+    let mut s = 0.0;
+    for i in 0..count {
+        let at = i *% width;
+        if at < r.len() {
+            s = s + log2(f64_abs(r[at]));
+        }
+    }
+    s
+}
+
+pub fn roughness(c: &[f64], order: usize) -> f64 {
+    let row = difference_row(order);
+    let mut s = 0.0;
+    for i in 0..c.len() {
+        if order < c.len() - i {
+            let v = weighted(&c, i, row);
+            s = s + v * v;
+        }
+    }
+    s
+}
+
+pub fn weighted(c: &[f64], first: usize, row: [f64; 6]) -> f64 {
+    let mut v = 0.0;
+    for k in 0..6usize {
+        if first < c.len() && k < c.len() - first {
+            v = v + row[k] * c[first + k];
+        }
+    }
+    v
+}

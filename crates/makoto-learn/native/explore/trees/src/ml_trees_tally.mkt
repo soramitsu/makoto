@@ -1,0 +1,414 @@
+use ml_log::{ln, log1p};
+use ml_real::{LN_2, ldexp};
+use ml_trees_scan::{count, moment, nothing, scan_entropy, scan_gini, scan_squared, squares, term};
+use ml_trees_units::{quotient, whole_targets};
+use ml_trees_wide::{float, gain, magnitude};
+use ml_vec::{filled, push};
+
+/// The sum of all weights. It is at most 2^53, see `ml_trees_units`.
+fn sum_units(units: &[u64]) -> u64 {
+    let mut s: u64 = 0;
+    for i in 0..units.len() {
+        s = s +% units[i];
+    }
+    s
+}
+
+/// The least power of two that is not below `w ln w`, turned over, times 2^60. With this scale
+/// the terms `x ln x` of a node stay below 2^60 together.
+fn scale_for(w: u64) -> f64 {
+    let x = w as% f64;
+    let most = if w < 3 { 2.0 } else { x * ln(x) };
+    let mut scale = 1152921504606846976.0;
+    for k in 0..64 {
+        if scale * most <= 1152921504606846976.0 {
+            break;
+        }
+        scale = scale / 2.0;
+    }
+    scale
+}
+
+/// Tables are made for weights up to this many times the number of rows.
+const REACH: usize = 4;
+
+fn fill_terms(table: &mut [i64], scale: f64)
+    ensures table.len() == old(table).len()
+{
+    let none: [i64; 1] = [0];
+    for x in 0..table.len()
+        invariant table.len() == old(table).len()
+    {
+        table[x] = term(&none, scale, x as u64);
+    }
+}
+
+/// The table of `x ln x` for whole numbers up to `root`, and only that of 0 for a large `root`.
+fn table_for(root: u64, rows: usize, scale: f64) -> Result<Vec<i64>, Error>
+    uses alloc
+{
+    let mut size: usize = 1;
+    if rows < 0x100000000 && root <= (REACH * rows) as u64 {
+        size = (root as usize) + 1;
+    }
+    let mut table = filled(size, 0i64)?;
+    fill_terms(&mut table, scale);
+    Ok(table)
+}
+
+/// The weights and what depends on them.
+fn put_items(items: &mut [Item], targets: &[i128], units: &[u64])
+    requires items.len() == units.len()
+{
+    for i in 0..items.len() {
+        let mut it = items[i];
+        it.weight = units[i];
+        if i < targets.len() {
+            // At most 2^53 times 2^73.
+            it.sum = targets[i] *% (units[i] as i128);
+        }
+        items[i] = it;
+    }
+}
+
+pub fn reweigh(t: &mut Tally, units: &[u64]) -> Result<(), Error> {
+    if t.items.len() != units.len() {
+        return Err(Error::Shape);
+    }
+    let root = sum_units(&units);
+    if root == 0 {
+        return Err(Error::Domain);
+    }
+    put_items(&mut t.items, &t.targets, &units);
+    t.root = root;
+    match t.criterion {
+        Criterion::Entropy => {
+            let scale = scale_for(root);
+            let table = table_for(root, units.len(), scale)?;
+            t.scale = scale;
+            t.table = table;
+        }
+        Criterion::Gini => {}
+        Criterion::Squared => {}
+    }
+    Ok(())
+}
+
+fn put_classes(items: &mut [Item], labels: &[usize], classes: usize) -> bool
+    requires items.len() == labels.len()
+    ensures items.len() == old(items).len()
+{
+    let mut good: bool = true;
+    for i in 0..labels.len()
+        invariant items.len() == old(items).len()
+    {
+        if labels[i] >= classes {
+            good = false;
+        }
+        items[i] = Item { weight: 0, class: labels[i], sum: 0 };
+    }
+    good
+}
+
+fn no_rows() -> Moment {
+    Moment { weight: 0, sum: 0 }
+}
+
+pub fn of_classes(
+    labels: &[usize],
+    classes: usize,
+    units: &[u64],
+    exponent: i32,
+    entropy: bool,
+) -> Result<Tally, Error> {
+    if labels.len() != units.len() {
+        return Err(Error::Shape);
+    }
+    let blank = Item { weight: 0, class: 0, sum: 0 };
+    let mut items = filled(labels.len(), blank)?;
+    let good = put_classes(&mut items, &labels, classes);
+    if !good {
+        return Err(Error::Domain);
+    }
+    let totals = filled(classes, 0u64)?;
+    let left = filled(classes, 0u64)?;
+    let mut t = Tally {
+        criterion: if entropy { Criterion::Entropy } else { Criterion::Gini },
+        outputs: classes,
+        items: items,
+        targets: vec_new(),
+        target_exponent: 0,
+        exponent: exponent,
+        root: 0,
+        node: no_rows(),
+        totals: totals,
+        left: left,
+        table: vec_new(),
+        scale: 1.0,
+        best: nothing(),
+    };
+    reweigh(&mut t, &units)?;
+    Ok(t)
+}
+
+pub fn of_values(y: &[f64], units: &[u64], exponent: i32) -> Result<Tally, Error> {
+    if y.len() != units.len() {
+        return Err(Error::Shape);
+    }
+    let mut targets = whole_targets(&y, &units)?;
+    let blank = Item { weight: 0, class: 0, sum: 0 };
+    let items = filled(y.len(), blank)?;
+    let target_exponent = targets.exponent;
+    let own = mem_replace(&mut targets.units, vec_new());
+    let mut t = Tally {
+        criterion: Criterion::Squared,
+        outputs: 1,
+        items: items,
+        targets: own,
+        target_exponent: target_exponent,
+        exponent: exponent,
+        root: 0,
+        node: no_rows(),
+        totals: vec_new(),
+        left: vec_new(),
+        table: vec_new(),
+        scale: 1.0,
+        best: nothing(),
+    };
+    reweigh(&mut t, &units)?;
+    Ok(t)
+}
+
+/// Whether the rows of `seg` have one target.
+fn one_target(targets: &[i128], seg: &[u64]) -> bool {
+    let mut first: Option<i128> = None;
+    for i in 0..seg.len() {
+        let row = (seg[i] & 0xffffffff) as usize;
+        if row < targets.len() {
+            match first {
+                Some(y) => {
+                    if targets[row] != y {
+                        return false;
+                    }
+                }
+                None => {
+                    first = Some(targets[row]);
+                }
+            }
+        }
+    }
+    true
+}
+
+/// Whether at most one class has a weight.
+fn one_class(totals: &[u64]) -> bool {
+    let mut seen: bool = false;
+    for c in 0..totals.len() {
+        if totals[c] > 0 {
+            if seen {
+                return false;
+            }
+            seen = true;
+        }
+    }
+    true
+}
+
+pub fn open(t: &mut Tally, seg: &[u64]) -> bool {
+    t.best = nothing();
+    match t.criterion {
+        Criterion::Squared => {
+            t.node = moment(&t.items, &seg);
+            one_target(&t.targets, &seg)
+        }
+        Criterion::Gini => open_classes(&mut t, &seg),
+        Criterion::Entropy => open_classes(&mut t, &seg),
+    }
+}
+
+fn open_classes(t: &mut Tally, seg: &[u64]) -> bool {
+    let w = count(&t.items, &seg, &mut t.totals);
+    t.node = Moment { weight: w, sum: 0 };
+    one_class(&t.totals)
+}
+
+/// The sum of `x ln x` over the classes.
+fn sum_terms(totals: &[u64], table: &[i64], scale: f64) -> i64 {
+    let mut s: i64 = 0;
+    for c in 0..totals.len() {
+        s = s +% term(&table, scale, totals[c]);
+    }
+    s
+}
+
+/// The most that two scores of equal splits can differ by. A term has a relative error below
+/// 2^-51 and is rounded once more. A score has at most two terms for each class and two for
+/// the sides, and the terms of the classes add up to at most those of the sides.
+fn slack_for(classes: usize, whole: i64) -> i64 {
+    let few = (classes as% i64) *% 4;
+    few +% 4 +% (whole >> 47)
+}
+
+pub fn scan(
+    t: &mut Tally,
+    seg: &[u64],
+    known: usize,
+    missing_left: bool,
+    lo: usize,
+    hi: usize,
+) -> usize {
+    let node = t.node;
+    if t.left.len() != t.totals.len() {
+        return 0;
+    }
+    match t.criterion {
+        Criterion::Squared => {
+            scan_squared(&t.items, &seg, known, missing_left, lo, hi, node, &mut t.best)
+        }
+        Criterion::Gini => scan_gini(
+            &t.items,
+            &seg,
+            known,
+            missing_left,
+            lo,
+            hi,
+            node.weight,
+            &t.totals,
+            &mut t.left,
+            &mut t.best,
+        ),
+        Criterion::Entropy => {
+            let slack = slack_for(t.outputs, term(&t.table, t.scale, node.weight));
+            scan_entropy(
+                &t.items,
+                &seg,
+                known,
+                missing_left,
+                lo,
+                hi,
+                node.weight,
+                &t.totals,
+                &mut t.left,
+                &t.table,
+                t.scale,
+                slack,
+                &mut t.best,
+            )
+        }
+    }
+}
+
+pub fn weight(t: &Tally) -> f64 {
+    ldexp(t.node.weight as% f64, t.exponent)
+}
+
+/// `1 - sum p^2` as one quotient of whole numbers.
+fn gini(totals: &[u64], w: u64) -> f64 {
+    let whole = (w as u128) * (w as u128);
+    let x = w as% f64;
+    float(whole -% squares(&totals)) / (x * x)
+}
+
+/// `- sum p log2 p`. A proportion above one half is taken from the weight of the others, which
+/// keeps the logarithm accurate.
+fn entropy(totals: &[u64], w: u64) -> f64 {
+    let x = w as% f64;
+    let mut s = 0.0;
+    for c in 0..totals.len() {
+        let v = totals[c];
+        if v > 0 && v < w {
+            let p = v as% f64 / x;
+            if v > w / 2 {
+                s = s - p * log1p(-((w -% v) as% f64 / x));
+            } else {
+                s = s + p * ln(x / v as% f64);
+            }
+        }
+    }
+    s / LN_2
+}
+
+/// 2^37 and 2^74.
+const HALF: f64 = 137438953472.0;
+const FULL: f64 = 18889465931478580854784.0;
+
+/// The variance about the mean, in squared units. The distances from the whole part of the
+/// mean are at most 2^74. They are cut into two parts of 37 bits, so that the three sums of
+/// weighted products stay below 2^128 and are exact.
+fn variance(items: &[Item], targets: &[i128], node: Moment, seg: &[u64]) -> f64 {
+    if node.weight == 0 {
+        return 0.0;
+    }
+    let w = node.weight as i128;
+    let middle = node.sum / w;
+    let rest = (node.sum -% middle *% w) as% f64;
+    let mut high: u128 = 0;
+    let mut cross: u128 = 0;
+    let mut low: u128 = 0;
+    for i in 0..seg.len() {
+        let row = (seg[i] & 0xffffffff) as usize;
+        if row < targets.len() && row < items.len() {
+            let v = items[row].weight as u128;
+            let d = magnitude(targets[row] -% middle);
+            let a = d >> 37;
+            let b = d & 0x1fffffffff;
+            high = high +% v *% a *% a;
+            cross = cross +% v *% a *% b;
+            low = low +% v *% b *% b;
+        }
+    }
+    let x = node.weight as% f64;
+    let s = float(high) * FULL + float(cross) * (2.0 * HALF) + float(low) - rest * rest / x;
+    if s > 0.0 { s / x } else { 0.0 }
+}
+
+pub fn impurity(t: &Tally, seg: &[u64]) -> f64 {
+    match t.criterion {
+        Criterion::Gini => gini(&t.totals, t.node.weight),
+        Criterion::Entropy => entropy(&t.totals, t.node.weight),
+        Criterion::Squared => {
+            let v = variance(&t.items, &t.targets, t.node, &seg);
+            ldexp(v, 2 *% t.target_exponent)
+        }
+    }
+}
+
+pub fn push_value(t: &Tally, out: &mut Vec<f64>) -> Result<(), Error> {
+    match t.criterion {
+        Criterion::Squared => {
+            let mean = quotient(t.node.sum, t.node.weight);
+            push(&mut out, ldexp(mean, t.target_exponent))
+        }
+        Criterion::Gini => push_proportions(&t.totals, t.node.weight, &mut out),
+        Criterion::Entropy => push_proportions(&t.totals, t.node.weight, &mut out),
+    }
+}
+
+fn push_proportions(totals: &[u64], w: u64, out: &mut Vec<f64>) -> Result<(), Error>
+    uses alloc
+{
+    for c in 0..totals.len() {
+        push(&mut out, totals[c] as% f64 / w as% f64)?;
+    }
+    Ok(())
+}
+
+pub fn decrease(t: &Tally) -> f64 {
+    let root = t.root as% f64;
+    match t.criterion {
+        Criterion::Squared => {
+            let g = gain(t.best.sides, magnitude(t.node.sum), true);
+            ldexp(g / root, 2 *% t.target_exponent)
+        }
+        Criterion::Gini => gain(t.best.sides, squares(&t.totals), false) / root,
+        Criterion::Entropy => {
+            let whole = term(&t.table, t.scale, t.node.weight);
+            let before = sum_terms(&t.totals, &t.table, t.scale) -% whole;
+            let g = t.best.entropy -% before;
+            if g <= slack_for(t.outputs, whole) {
+                return 0.0;
+            }
+            g as% f64 / t.scale / LN_2 / root
+        }
+    }
+}

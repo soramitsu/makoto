@@ -1,0 +1,102 @@
+use learn_extrema::{policy, search, search_refined};
+use learn_extrema_excursion::{Excursion, ExcursionSink, excursions};
+use learn_extrema_key::{as_number, bytes};
+use learn_extrema_series::{Goal, Strategy, plan, search_keys, search_numbers};
+use learn_extrema_tape::tape;
+use learn_extrema_types::{Direction, Target};
+use learn_extrema_window::{WindowExtrema, WindowSink, windows};
+
+fn counted(r: &mut Report) -> Result<(), Failure>
+    uses io, alloc
+{
+    let counts = [130u16, 117, 141, 128];
+    let mut row = tape(&counts)?;
+    let got = search(policy(Direction::Min, 4, Target::Threshold(120)), 4, &mut row)?;
+    r.expect("the least count", got.best.time == 1 && got.best.count == 117);
+    r.expect("below 120", got.threshold_hit == Some(true));
+    let levels = [120u16, 130, 140, 150, 160, 170];
+    let mut other = tape(&levels)?;
+    let mut p = policy(Direction::Max, 5, Target::Best);
+    p.seed = Some(7);
+    let refined = search_refined(p, 6, 2, &mut other)?;
+    r.expect("two uniform calls of five", refined.uniform_calls == 2 && refined.calls == 5);
+    Ok(())
+}
+
+fn measured(r: &mut Report) -> Result<(), Failure>
+    uses io, alloc
+{
+    // Channel 1 of the rows at 08:00 and 08:13.
+    let values = [-0.01f64, -0.015];
+    let mut p = plan(Direction::Min, 2, Goal::Best);
+    p.strategy = Strategy::Sequential;
+    let got = search_numbers(p, &values)?;
+    r.expect("the row at 08:13", got.index == 1 && as_number(got.key) == -0.015);
+    let mut high_bit = [0u8; 32];
+    high_bit[0] = 0x80;
+    let low = [0x7fu8; 32];
+    let keys = [bytes(&low), bytes(&high_bit)];
+    let best = search_keys(plan(Direction::Max, 2, Goal::Best), &keys)?;
+    r.expect("the high bit", best.index == 1 && best.key == bytes(&high_bit));
+    Ok(())
+}
+
+/// Checks the windows and the dips of the examples.
+struct Seen {
+    number: usize,
+    good: bool,
+    /// The sum of the ranges of all windows.
+    ranges: f64,
+}
+
+impl WindowSink for Seen {
+    fn window(&mut self, w: WindowExtrema) -> Result<(), Failure>
+        uses io, alloc
+    {
+        self.good = self.good && w.start == self.number && w.max.time == 1;
+        self.ranges = self.ranges + ((w.max.count -% w.min.count) as% f64);
+        self.number = self.number +% 1;
+        Ok(())
+    }
+}
+
+impl ExcursionSink for Seen {
+    fn excursion(&mut self, e: Excursion) -> Result<(), Failure>
+        uses io, alloc
+    {
+        if e.end >= e.start +% 2 {
+            self.good = self.good
+                && e.start == 1
+                && e.end == 4
+                && e.best.time == 2
+                && e.excess == 2;
+            self.number = self.number +% 1;
+        }
+        Ok(())
+    }
+}
+
+fn scanned(r: &mut Report) -> Result<(), Failure>
+    uses io, alloc
+{
+    let counts = [110u16, 137, 137, 112];
+    let mut row = tape(&counts)?;
+    let mut seen = Seen { number: 0, good: true, ranges: 0.0 };
+    windows(4, 3, &mut row, &mut seen)?;
+    r.expect("two windows", seen.good && seen.number == 2 && seen.ranges == 27.0 + 25.0);
+    let levels = [120u16, 90, 88, 90, 130, 89];
+    let mut other = tape(&levels)?;
+    let mut dips = Seen { number: 0, good: true, ranges: 0.0 };
+    excursions(6, Direction::Min, 90, &mut other, &mut dips)?;
+    r.expect("one dip of two ticks or more", dips.good && dips.number == 1);
+    Ok(())
+}
+
+pub fn documented_tests(r: &mut Report, run: bool) -> Result<bool, Failure> {
+    if run {
+        counted(&mut r)?;
+        measured(&mut r)?;
+        scanned(&mut r)?;
+    }
+    Ok(run)
+}

@@ -1,0 +1,459 @@
+use ml_arrange::{falling, opposite, ordered_rows, ordered_values, raise, table_exponent};
+use ml_decompose_svd::automatic;
+use ml_draw::normal;
+use ml_matrix::{copied, is_valid, transposed, zeros};
+use ml_matrix_columns::{column_norms, scale_columns};
+use ml_matrix_gram::gram;
+use ml_matrix_product::multiply;
+use ml_sum::{Pair, accumulate, sum, sum_squares, total};
+use ml_vec::{filled, push, row_fits};
+use ml_vector::{dot, largest_abs, norm};
+
+/// What counts as rounding for `ml_decompose_svd`, `2^-44`.
+const TOLERANCE: f64 = 5.684341886080802e-14;
+
+/// The passes over the elements of one factor for each product with the data, which costs more.
+const PASSES: usize = 3;
+
+/// The most passes for a new row.
+const LIMIT: usize = 10000;
+
+pub fn defaults(components: usize) -> Config {
+    Config { components: components, start: Start::Singular, tolerance: 1e-10, limit: 2000 }
+}
+
+/// Whether every number is finite and not negative.
+fn usable(x: &[f64]) -> bool {
+    for i in 0..x.len() {
+        if !(x[i] >= 0.0 && x[i] < ml_real::INFINITY) {
+            return false;
+        }
+    }
+    true
+}
+
+// One step
+
+/// Give each of the `k` elements of `s` in turn its best value: `a` is the row of products of the
+/// data with the other factor, and `b` its table of products with itself. The largest change.
+fn settle_row(s: &mut [f64], a: &[f64], b: &[f64], k: usize) -> f64
+    requires s.len() == k && a.len() == k && b.len() == k * k
+    ensures s.len() == old(s).len()
+{
+    let mut most = 0.0;
+    for j in 0..k {
+        proof {
+            row_fits(j as int, k as int, k as int);
+        }
+        let own = b[j * k + j];
+        if own > 0.0 {
+            let v = s[j] + (a[j] - dot(&s, &b[j * k..j * k + k])) / own;
+            let next = if v > 0.0 { v } else { 0.0 };
+            let change = f64_abs(next - s[j]);
+            most = if change > most { change } else { most };
+            s[j] = next;
+        }
+    }
+    most
+}
+
+fn settle_rows(s: &mut [f64], a: &[f64], b: &[f64], rows: usize, k: usize)
+    requires s.len() == rows * k && a.len() == rows * k && b.len() == k * k
+    ensures s.len() == old(s).len()
+{
+    for i in 0..rows {
+        proof {
+            row_fits(i as int, rows as int, k as int);
+        }
+        for _pass in 0..PASSES {
+            settle_row(&mut s[i * k..i * k + k], &a[i * k..i * k + k], &b, k);
+        }
+    }
+}
+
+fn fits(m: &Matrix, rows: usize, cols: usize) -> bool
+    ensures result ==> ml_matrix::shaped(m, rows as int, cols as int)
+{
+    is_valid(&m) && m.rows == rows && m.cols == cols
+}
+
+/// Improve the factor `s` for the products `a` of the data with the factor `other`.
+fn improve(s: &mut Matrix, a: &Matrix, other: &Matrix) -> Result<(), Error>
+    uses alloc
+{
+    let b = gram(&other)?;
+    let (rows, k) = (s.rows, s.cols);
+    if !fits(&s, rows, k) || !fits(&a, rows, k) || !fits(&b, k, k) {
+        return Err(Error::Shape);
+    }
+    settle_rows(&mut s.data, &a.data, &b.data, rows, k);
+    Ok(())
+}
+
+/// The sum of the squares of `x - L s` for one row, where `l` has a row for each element of `x`.
+fn row_loss(x: &[f64], l: &[f64], s: &[f64], k: usize) -> f64
+    requires l.len() == x.len() * k && s.len() == k
+{
+    let m = x.len();
+    let mut t = 0.0;
+    for j in 0..m {
+        proof {
+            row_fits(j as int, m as int, k as int);
+        }
+        let d = x[j] - dot(&l[j * k..j * k + k], &s);
+        t = t + d * d;
+    }
+    t
+}
+
+fn loss_of(x: &[f64], s: &[f64], l: &[f64], rows: usize, cols: usize, k: usize) -> f64
+    requires x.len() == rows * cols && s.len() == rows * k && l.len() == cols * k
+{
+    let mut t = Pair { hi: 0.0, lo: 0.0 };
+    for i in 0..rows {
+        proof {
+            row_fits(i as int, rows as int, cols as int);
+            row_fits(i as int, rows as int, k as int);
+        }
+        accumulate(&mut t, row_loss(&x[i * cols..i * cols + cols], &l, &s[i * k..i * k + k], k));
+    }
+    total(t)
+}
+
+fn loss(x: &Matrix, s: &Matrix, l: &Matrix) -> Result<f64, Error> {
+    let k = s.cols;
+    if !is_valid(&x) || !fits(&s, x.rows, k) || !fits(&l, x.cols, k) {
+        return Err(Error::Shape);
+    }
+    Ok(loss_of(&x.data, &s.data, &l.data, x.rows, x.cols, k))
+}
+
+// The start
+
+struct Factors {
+    s: Matrix,
+    l: Matrix,
+    /// Whether the singular values converged.
+    converged: bool,
+}
+
+/// `out = max(sign x, 0) factor`.
+fn part(x: &[f64], sign: f64, factor: f64, out: &mut [f64])
+    ensures out.len() == old(out).len()
+{
+    for i in 0..out.len() {
+        if i < x.len() {
+            let v = sign * x[i];
+            out[i] = if v > 0.0 { v * factor } else { 0.0 };
+        }
+    }
+}
+
+/// The norm of the elements of `x` with the sign `sign`.
+fn part_norm(x: &[f64], sign: f64) -> f64 {
+    let mut s = 0.0;
+    for i in 0..x.len() {
+        let v = sign * x[i];
+        if v > 0.0 {
+            s = s + v * v;
+        }
+    }
+    f64_sqrt(s)
+}
+
+/// Put the larger parts of the pair `u`, `v` with the singular value `d` into `s` and `l`.
+fn split(u: &[f64], v: &[f64], d: f64, s: &mut [f64], l: &mut [f64])
+    ensures s.len() == old(s).len()
+    ensures l.len() == old(l).len()
+{
+    let (up, vp) = (part_norm(&u, 1.0), part_norm(&v, 1.0));
+    let (un, vn) = (part_norm(&u, -1.0), part_norm(&v, -1.0));
+    let positive = up * vp >= un * vn;
+    let sign = if positive { 1.0 } else { -1.0 };
+    let (a, b) = if positive { (up, vp) } else { (un, vn) };
+    if a > 0.0 && b > 0.0 {
+        let size = f64_sqrt(d * a * b);
+        part(&u, sign, size / a, &mut s);
+        part(&v, sign, size / b, &mut l);
+    }
+}
+
+fn from_singular(x: &Matrix, k: usize, level: f64) -> Result<Factors, Error>
+    uses alloc
+{
+    let f = automatic(&x, TOLERANCE)?;
+    let mut s = ml_matrix::constant(x.rows, k, level)?;
+    let mut l = ml_matrix::constant(x.cols, k, level)?;
+    for j in 0..k {
+        if j < f.values.len() {
+            let u = ml_matrix::column(&f.u, j)?;
+            let v = ml_matrix::column(&f.v, j)?;
+            let mut a = filled(x.rows, 0.0)?;
+            let mut b = filled(x.cols, 0.0)?;
+            split(&u, &v, f.values[j], &mut a, &mut b);
+            ml_matrix_parts::put_column(&mut s, j, &a)?;
+            ml_matrix_parts::put_column(&mut l, j, &b)?;
+        }
+    }
+    Ok(Factors { s: s, l: l, converged: f.converged })
+}
+
+fn fill_random(x: &mut [f64], level: f64, g: &mut Rng) {
+    for i in 0..x.len() {
+        let z = normal(&mut g);
+        x[i] = level * f64_abs(z);
+    }
+}
+
+fn first(x: &Matrix, config: &Config, g: &mut Rng) -> Result<Factors, Error>
+    uses alloc
+{
+    let k = config.components;
+    let mean = sum(&x.data) / (x.data.len() as% f64);
+    let level = f64_sqrt(mean / (k as% f64));
+    match config.start {
+        Start::Singular => from_singular(&x, k, level),
+        Start::Random => {
+            let mut s = zeros(x.rows, k)?;
+            let mut l = zeros(x.cols, k)?;
+            fill_random(&mut s.data, level, &mut g);
+            fill_random(&mut l.data, level, &mut g);
+            Ok(Factors { s: s, l: l, converged: true })
+        }
+    }
+}
+
+// The iteration
+
+struct Descent {
+    f: Factors,
+    loss: Vec<f64>,
+    rise: f64,
+    iterations: usize,
+    converged: bool,
+}
+
+fn descend(x: &Matrix, start: Factors, config: &Config) -> Result<Descent, Error>
+    uses alloc
+{
+    let turned = transposed(&x)?;
+    let size = sum_squares(&x.data);
+    let mut own = start;
+    let mut trace: Vec<f64> = vec_new();
+    let mut before = loss(&x, &own.s, &own.l)?;
+    push(&mut trace, before)?;
+    let mut rise = 0.0;
+    let mut steps = 0usize;
+    let mut done = false;
+    for i in 0..config.limit {
+        if !done {
+            let mut s = copied(&own.s)?;
+            let mut l = copied(&own.l)?;
+            let a = multiply(&x, &l)?;
+            improve(&mut s, &a, &l)?;
+            let b = multiply(&turned, &s)?;
+            improve(&mut l, &b, &s)?;
+            let now = loss(&x, &s, &l)?;
+            push(&mut trace, now)?;
+            steps = i +% 1;
+            if now > before {
+                // Only rounding can do this. The factors before stay.
+                rise = now - before;
+                done = true;
+            } else {
+                own.s = s;
+                own.l = l;
+                done = before - now <= config.tolerance * size;
+                before = now;
+            }
+        }
+    }
+    Ok(Descent { f: own, loss: trace, rise: rise, iterations: steps, converged: done })
+}
+
+// The result
+
+/// How far the elements of one factor are from their best values, with `d` for the derivatives.
+fn worst_slope(s: &[f64], d: &[f64]) -> f64 {
+    let mut most = 0.0;
+    for i in 0..s.len() {
+        if i < d.len() {
+            let v = if s[i] > 0.0 { f64_abs(d[i]) } else { -d[i] };
+            most = if v > most { v } else { most };
+        }
+    }
+    most
+}
+
+/// The derivatives of half the loss by `s`: `(S L^T - X) L`.
+fn slopes(x: &Matrix, s: &Matrix, l: &Matrix) -> Result<Matrix, Error>
+    uses alloc
+{
+    let t = transposed(&l)?;
+    let mut e = multiply(&s, &t)?;
+    subtract(&mut e.data, &x.data);
+    multiply(&e, &l)
+}
+
+fn subtract(x: &mut [f64], y: &[f64]) {
+    for i in 0..x.len() {
+        if i < y.len() {
+            x[i] = x[i] - y[i];
+        }
+    }
+}
+
+fn slope_of(x: &Matrix, s: &Matrix, l: &Matrix) -> Result<f64, Error>
+    uses alloc
+{
+    // Columns of equal norms.
+    let up = column_norms(&s)?;
+    let down = column_norms(&l)?;
+    let mut factors = filled(up.len(), 1.0)?;
+    let mut inverse = filled(up.len(), 1.0)?;
+    balance(&up, &down, &mut factors, &mut inverse);
+    let mut a = copied(&s)?;
+    let mut b = copied(&l)?;
+    scale_columns(&mut a, &factors)?;
+    scale_columns(&mut b, &inverse)?;
+    let d = slopes(&x, &a, &b)?;
+    let turned = transposed(&x)?;
+    let e = slopes(&turned, &b, &a)?;
+    let most = largest_abs(&x.data);
+    let first = worst_slope(&a.data, &d.data);
+    let second = worst_slope(&b.data, &e.data);
+    let larger = if first > second { first } else { second };
+    Ok(larger / (most * f64_sqrt(norm(&x.data))))
+}
+
+fn balance(up: &[f64], down: &[f64], factors: &mut [f64], inverse: &mut [f64]) {
+    for j in 0..up.len() {
+        if j < down.len() && j < factors.len() && j < inverse.len() {
+            if up[j] > 0.0 && down[j] > 0.0 {
+                factors[j] = f64_sqrt(down[j] / up[j]);
+                inverse[j] = f64_sqrt(up[j] / down[j]);
+            }
+        }
+    }
+}
+
+/// One over each number, and 0 for 0.
+fn inverses(x: &[f64]) -> Result<Vec<f64>, Error>
+    uses alloc
+{
+    let mut out = filled(x.len(), 0.0)?;
+    for i in 0..x.len() {
+        if i < out.len() && x[i] > 0.0 {
+            out[i] = 1.0 / x[i];
+        }
+    }
+    Ok(out)
+}
+
+/// The columns of `m` in the order `order`.
+fn sorted(m: &Matrix, order: &[usize]) -> Result<Matrix, Error>
+    uses alloc
+{
+    let t = transposed(&m)?;
+    if !is_valid(&t) || order.len() != t.rows {
+        return Err(Error::Shape);
+    }
+    let rows = ordered_rows(&t.data, t.rows, t.cols, &order)?;
+    transposed(&rows)
+}
+
+pub fn fit(x: &Matrix, config: &Config, g: &mut Rng) -> Result<Nonnegative, Error> {
+    if !is_valid(&x) {
+        return Err(Error::Shape);
+    }
+    if config.components == 0 || !(config.tolerance >= 0.0) || !usable(&x.data) {
+        return Err(Error::Domain);
+    }
+    if !(largest_abs(&x.data) > 0.0) {
+        return Err(Error::Domain);
+    }
+    let exponent = table_exponent(&x.data)?;
+    let mut t = copied(&x)?;
+    raise(&mut t.data, opposite(exponent));
+    let start = first(&t, &config, &mut g)?;
+    let started = start.converged;
+    let mut d = descend(&t, start, &config)?;
+    let slope = slope_of(&t, &d.f.s, &d.f.l)?;
+    // Move the size of each component into its scores.
+    let norms = column_norms(&d.f.l)?;
+    let inverse = inverses(&norms)?;
+    scale_columns(&mut d.f.l, &inverse)?;
+    scale_columns(&mut d.f.s, &norms)?;
+    raise(&mut d.f.s.data, exponent);
+    let sizes = column_norms(&d.f.s)?;
+    let order = falling(&sizes)?;
+    if order.len() != sizes.len() {
+        return Err(Error::Shape);
+    }
+    let ordered = ordered_values(&sizes, &order, 0)?;
+    let s = sorted(&d.f.s, &order)?;
+    let l = sorted(&d.f.l, &order)?;
+    let last = if d.rise > 0.0 { d.loss.len() -% 2 } else { d.loss.len() -% 1 };
+    let end = if last < d.loss.len() { d.loss[last] } else { 0.0 };
+    let error = f64_sqrt(end) / norm(&t.data);
+    let mut trace = mem_replace(&mut d.loss, vec_new());
+    raise(&mut trace, exponent);
+    raise(&mut trace, exponent);
+    let mut rise = [d.rise];
+    raise(&mut rise, exponent);
+    raise(&mut rise, exponent);
+    Ok(
+        Nonnegative {
+            scores: s,
+            loadings: l,
+            sizes: ordered,
+            loss: trace,
+            rise: rise[0],
+            error: error,
+            slope: slope,
+            iterations: d.iterations,
+            converged: d.converged && started,
+        },
+    )
+}
+
+/// Settle every row. The number of rows that did not come to rest.
+fn settle_fully(s: &mut [f64], a: &[f64], b: &[f64], rows: usize, k: usize) -> usize
+    requires s.len() == rows * k && a.len() == rows * k && b.len() == k * k
+{
+    let mut failed = 0usize;
+    for i in 0..rows {
+        proof {
+            row_fits(i as int, rows as int, k as int);
+        }
+        let mut done = false;
+        for _pass in 0..LIMIT {
+            if !done {
+                let change = settle_row(&mut s[i * k..i * k + k], &a[i * k..i * k + k], &b, k);
+                done = change <= 1e-13 * largest_abs(&s[i * k..i * k + k]);
+            }
+        }
+        if !done {
+            failed = failed +% 1;
+        }
+    }
+    failed
+}
+
+pub fn transform(loadings: &Matrix, x: &Matrix) -> Result<Projection, Error> {
+    if !is_valid(&x) || x.cols != loadings.rows {
+        return Err(Error::Shape);
+    }
+    if !usable(&x.data) {
+        return Err(Error::Domain);
+    }
+    let a = multiply(&x, &loadings)?;
+    let b = gram(&loadings)?;
+    let k = loadings.cols;
+    let mut s = zeros(x.rows, k)?;
+    if !fits(&s, x.rows, k) || !fits(&a, x.rows, k) || !fits(&b, k, k) {
+        return Err(Error::Shape);
+    }
+    let failed = settle_fully(&mut s.data, &a.data, &b.data, x.rows, k);
+    Ok(Projection { scores: s, failed: failed })
+}

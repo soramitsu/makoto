@@ -1,0 +1,43 @@
+use ml_error::Error;
+use ml_matrix::Matrix;
+
+/// The function that `ml_decompose_factor` minimizes, with its derivatives.
+///
+/// For uniquenesses `psi` the best loadings follow from the eigenvalues `theta_m` and the
+/// eigenvectors `w_m` of `psi^(-1/2) R psi^(-1/2)`, where `R` is the correlation matrix (Lawley
+/// 1940, Joreskog 1967). With them the discrepancy
+///
+/// ```text
+/// F = ln det S + trace(R S^-1) - ln det R - p,   S = L L^T + diag(psi)
+/// ```
+///
+/// is the sum of `theta - ln theta - 1` over the eigenvalues after the first `k`, and over those
+/// among the first `k` that are below 1. The variables of the search are `x_i = ln psi_i`.
+
+pub struct Profile {
+    pub value: f64,
+    /// The derivative by `x_i`: the sum of `(1 - theta_m) w_im^2` over the same eigenvalues.
+    pub gradient: Vec<f64>,
+    /// The second derivatives. With `P_ij` for the sum of `w_im w_jm` over the same eigenvalues
+    /// and `Q_ij` for that of `theta_m w_im w_jm`, element `(i, j)` is `P_ij Q_ij` plus the sum of
+    /// `(1 - theta_m) (theta_m + theta_n) / (theta_n - theta_m) w_im w_jm w_in w_jn` over the same
+    /// `m` and all other `n`.
+    pub hessian: Matrix,
+    /// `P_ij^2`, which is close to the second derivatives for a model that fits, and never
+    /// indefinite.
+    pub steady: Matrix,
+    /// The eigenvalues, the largest first, and the eigenvectors as columns.
+    pub values: Vec<f64>,
+    pub vectors: Matrix,
+    /// Whether the iteration for the eigenvalues converged.
+    pub converged: bool,
+}
+
+/// The function at `x`. `t` is a matrix with `t^T t = R`. Forming `R` would lose digits.
+/// `Error::Domain` when `R` is singular to working precision.
+pub fn profile(t: &Matrix, x: &[f64], factors: usize) -> Result<Profile, Error>
+    uses alloc
+    ensures match result {
+        Ok(p) => p.gradient.len() == x.len(),
+        Err(_) => true,
+    };

@@ -1,0 +1,342 @@
+use learn_failure::{cloned, made, put};
+use learn_graph_layer::clip;
+use learn_hidden_fold_walk::{Fields, Link, propagate};
+use learn_hidden_readout::{MAX_OUTPUTS, MAX_WIDTH, dot};
+use learn_matrix::{equal, small, within};
+
+fn columns(m: &[Vec<i32>]) -> usize
+    ensures m.len() == 0 ==> result == 0
+{
+    if m.len() == 0 { 0 } else { m[0].len() }
+}
+
+fn valid_links(children: &[Vec<Vec<i32>>], width: usize) -> bool
+    ensures result ==> 0 < children.len() && children.len() <= 2
+{
+    if children.len() == 0 || children.len() > 2 {
+        return false;
+    }
+    for l in 0..children.len() {
+        if !small(&children[l], width, width) {
+            return false;
+        }
+    }
+    true
+}
+
+fn valid_layers(payload: &[Vec<i32>], children: &[Vec<Vec<i32>>], bias: &[i32]) -> bool
+    ensures result ==> 0 < bias.len() && bias.len() <= 4
+    ensures result ==> 0 < children.len() && children.len() <= 2
+{
+    let width: usize = bias.len();
+    if width == 0 || width > MAX_WIDTH {
+        return false;
+    }
+    let fields: usize = columns(&payload);
+    if fields == 0 || fields > 16 {
+        return false;
+    }
+    if !small(&payload, width, fields) || !within(&bias, 255) {
+        return false;
+    }
+    valid_links(&children, width)
+}
+
+fn vector(row: &[i32]) -> Vector {
+    let mut out: Vector = [0, 0, 0, 0];
+    for j in 0..4usize {
+        if j < row.len() {
+            out[j] = row[j];
+        }
+    }
+    out
+}
+
+fn fields(row: &[i32]) -> Fields {
+    let mut out: Fields = [0; 16];
+    for j in 0..16usize {
+        if j < row.len() {
+            out[j] = row[j];
+        }
+    }
+    out
+}
+
+fn link(m: &[Vec<i32>]) -> Link {
+    let mut out: Link = [[0; 4]; 4];
+    for i in 0..4usize {
+        if i < m.len() {
+            out[i] = vector(&m[i]);
+        }
+    }
+    out
+}
+
+/// The state of every node under a network in the form for callers.
+fn settled(
+    nodes: &[Node],
+    payload: &[Vec<i32>],
+    children: &[Vec<Vec<i32>>],
+    bias: &[i32],
+) -> Result<Vec<Vector>, Failure>
+    uses alloc
+    ensures match result {
+        Ok(v) => v.len() == nodes.len(),
+        Err(_) => true,
+    }
+{
+    let mut rows: [Fields; 4] = [[0; 16]; 4];
+    for i in 0..4usize {
+        if i < payload.len() {
+            rows[i] = fields(&payload[i]);
+        }
+    }
+    let mut links: Vec<Link> = vec_new();
+    for l in 0..children.len() {
+        put(&mut links, link(&children[l]))?;
+    }
+    let zero: Vector = [0, 0, 0, 0];
+    let mut states = made(nodes.len(), zero)?;
+    propagate(&mut states, &nodes, bias.len(), &rows, &links, vector(&bias));
+    Ok(states)
+}
+
+fn project(state: Vector, row: &[i32], bias: i32) -> u8 {
+    clip(dot(vector(&row), state) +% bias)
+}
+
+fn same_links(a: &[Vec<Vec<i32>>], b: &[Vec<Vec<i32>>]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    for l in 0..a.len() {
+        if !learn_matrix::same(&a[l], &b[l]) {
+            return false;
+        }
+    }
+    true
+}
+
+fn in_range(row: &[i64]) -> bool {
+    for i in 0..row.len() {
+        if row[i] < -2147483648 || row[i] > 4294967295 {
+            return false;
+        }
+    }
+    true
+}
+
+fn earlier(children: &[Option<usize>], before: usize) -> bool {
+    for l in 0..children.len() {
+        match children[l] {
+            Some(j) => {
+                if j >= before {
+                    return false;
+                }
+            }
+            None => {}
+        }
+    }
+    true
+}
+
+pub fn schema(nodes: &[Node], fields: usize, links: usize) -> bool {
+    for i in 0..nodes.len()
+        invariant i > 0 ==> nodes[0].payload.len() == fields
+        invariant i > 0 ==> nodes[0].children.len() == links
+    {
+        if nodes[i].payload.len() != fields || nodes[i].children.len() != links {
+            return false;
+        }
+        if !in_range(&nodes[i].payload) || !earlier(&nodes[i].children, i) {
+            return false;
+        }
+    }
+    true
+}
+
+impl Network {
+    pub fn valid(&self) -> bool {
+        if self.bias.len() < 2 || !valid_layers(&self.payload, &self.children, &self.bias) {
+            return false;
+        }
+        if self.readout.len() != self.bias.len() || !within(&self.readout, 2) {
+            return false;
+        }
+        self.output_bias >= -255 && self.output_bias <= 255
+    }
+
+    pub fn predict(&self, nodes: &[Node]) -> Result<Option<Vec<u8>>, Failure> {
+        if !self.valid() {
+            return Ok(None);
+        }
+        if !schema(&nodes, columns(&self.payload), self.children.len()) {
+            return Ok(None);
+        }
+        let states = settled(&nodes, &self.payload, &self.children, &self.bias)?;
+        let out = readings(&states, &self.readout, self.output_bias)?;
+        Ok(Some(out))
+    }
+
+    pub fn same(&self, other: &Network) -> bool {
+        if self.output_bias != other.output_bias || !equal(&self.readout, &other.readout) {
+            return false;
+        }
+        if !equal(&self.bias, &other.bias) || !same_links(&self.children, &other.children) {
+            return false;
+        }
+        learn_matrix::same(&self.payload, &other.payload)
+    }
+}
+
+fn readings(states: &[Vector], row: &[i32], bias: i32) -> Result<Vec<u8>, Failure>
+    uses alloc
+{
+    let mut out: Vec<u8> = vec_new();
+    for i in 0..states.len() {
+        put(&mut out, project(states[i], &row, bias))?;
+    }
+    Ok(out)
+}
+
+impl MultiNetwork {
+    pub fn valid(&self) -> bool {
+        if !valid_layers(&self.payload, &self.children, &self.bias) {
+            return false;
+        }
+        let outputs: usize = self.readout.len();
+        if outputs == 0 || outputs > MAX_OUTPUTS || self.output_bias.len() != outputs {
+            return false;
+        }
+        within(&self.output_bias, 255) && small(&self.readout, outputs, self.bias.len())
+    }
+
+    pub fn fields(&self) -> usize {
+        columns(&self.payload)
+    }
+
+    pub fn row(&self, state: Vector, out: &mut Vec<u8>) -> Result<(), Failure> {
+        for i in 0..self.readout.len()
+            invariant out.len() == old(out).len() + i
+        {
+            let bias: i32 = if i < self.output_bias.len() { self.output_bias[i] } else { 0 };
+            put(&mut out, project(state, &self.readout[i], bias))?;
+        }
+        Ok(())
+    }
+
+    pub fn states(&self, nodes: &[Node]) -> Result<Vec<Vector>, Failure> {
+        settled(&nodes, &self.payload, &self.children, &self.bias)
+    }
+
+    /// The states for a valid network and valid nodes.
+    fn checked_states(&self, nodes: &[Node]) -> Result<Option<Vec<Vector>>, Failure>
+        uses alloc
+    {
+        if !self.valid() {
+            return Ok(None);
+        }
+        if !schema(&nodes, self.fields(), self.children.len()) {
+            return Ok(None);
+        }
+        let states = self.states(&nodes)?;
+        Ok(Some(states))
+    }
+
+    fn rows(&self, states: &[Vector]) -> Result<Vec<Vec<u8>>, Failure>
+        uses alloc
+    {
+        let mut out: Vec<Vec<u8>> = vec_new();
+        for i in 0..states.len() {
+            let mut one: Vec<u8> = vec_new();
+            self.row(states[i], &mut one)?;
+            put(&mut out, one)?;
+        }
+        Ok(out)
+    }
+
+    fn flat(&self, states: &[Vector]) -> Result<Vec<u8>, Failure>
+        uses alloc
+    {
+        let mut out: Vec<u8> = vec_new();
+        for i in 0..states.len() {
+            self.row(states[i], &mut out)?;
+        }
+        Ok(out)
+    }
+
+    pub fn predict(&self, nodes: &[Node]) -> Result<Option<Vec<Vec<u8>>>, Failure> {
+        if self.bias.len() == 0 {
+            return Ok(None);
+        }
+        match self.checked_states(&nodes)? {
+            Some(states) => {
+                let out = self.rows(&states)?;
+                Ok(Some(out))
+            }
+            None => Ok(None),
+        }
+    }
+
+    pub fn predict_flat(&self, nodes: &[Node]) -> Result<Option<Vec<u8>>, Failure> {
+        if self.bias.len() == 0 {
+            return Ok(None);
+        }
+        match self.checked_states(&nodes)? {
+            Some(states) => {
+                let out = self.flat(&states)?;
+                Ok(Some(out))
+            }
+            None => Ok(None),
+        }
+    }
+
+    pub fn predict_root(&self, nodes: &[Node]) -> Result<Option<Vec<u8>>, Failure> {
+        if self.bias.len() == 0 || nodes.len() == 0 {
+            return Ok(None);
+        }
+        match self.checked_states(&nodes)? {
+            Some(states) => {
+                if states.len() == 0 {
+                    return Ok(None);
+                }
+                let mut out: Vec<u8> = vec_new();
+                self.row(states[states.len() - 1], &mut out)?;
+                Ok(Some(out))
+            }
+            None => Ok(None),
+        }
+    }
+
+    pub fn same(&self, other: &MultiNetwork) -> bool {
+        if !equal(&self.bias, &other.bias) || !equal(&self.output_bias, &other.output_bias) {
+            return false;
+        }
+        if !learn_matrix::same(&self.readout, &other.readout) {
+            return false;
+        }
+        learn_matrix::same(&self.payload, &other.payload)
+            && same_links(&self.children, &other.children)
+    }
+
+    pub fn copied(&self) -> Result<MultiNetwork, Failure> {
+        let payload = learn_matrix::copied(&self.payload)?;
+        let mut children: Vec<Vec<Vec<i32>>> = vec_new();
+        for l in 0..self.children.len() {
+            let one = learn_matrix::copied(&self.children[l])?;
+            put(&mut children, one)?;
+        }
+        let bias = cloned(&self.bias)?;
+        let readout = learn_matrix::copied(&self.readout)?;
+        let output_bias = cloned(&self.output_bias)?;
+        Ok(
+            MultiNetwork {
+                payload: payload,
+                children: children,
+                bias: bias,
+                readout: readout,
+                output_bias: output_bias,
+            },
+        )
+    }
+}

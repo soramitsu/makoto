@@ -1,0 +1,236 @@
+use ml_buffer::Buffer;
+use ml_charts_axis::{Column, Curve, column_of, curve_of};
+use ml_charts_data::{Split, gathered, occurring, part, split};
+use ml_charts_density::{Account, account, flag_density, tell_density};
+use ml_charts_page::{
+    blank,
+    brief,
+    height_for_rows,
+    plain_name,
+    say_counts,
+    tell_all,
+    title_from,
+    upright_name,
+    x_axis,
+};
+use ml_charts_spread::{folded, unfold, unfolded};
+use ml_charts_text::{count, counted};
+use ml_plot_scale::Scale;
+use ml_plot_theme::{Pattern, column, hue, tint};
+use ml_shapes::Marker;
+use ml_real::max;
+use ml_stats_quantile::median;
+use ml_vec::{filled, push};
+
+pub fn ridge_options() -> RidgeOptions {
+    RidgeOptions {
+        theme: column(),
+        axis: Spread::Automatic,
+        most: 14,
+        overlap: 1.7,
+        grow: true,
+        stated: true,
+    }
+}
+
+pub fn ridges(x: &Numbers, l: &Levels, o: RidgeOptions) -> Result<Figure, Error> {
+    let mut t = o.theme;
+    if o.grow {
+        let there = occurring(&l)?;
+        let n = if there.names.len() < o.most { there.names.len() } else { o.most };
+        t.height = height_for_rows(&t, n, 3.2);
+    }
+    let mut f = Figure::new(t);
+    ridges_on(&mut f, &x, &l, o)?;
+    Ok(f)
+}
+
+/// The curve of each level and the highest density of all.
+struct Curves {
+    each: Vec<Curve>,
+    top: f64,
+}
+
+fn curves_of(s: &Split, c: &Column, n: usize, a: &mut Account) -> Result<Curves, Error>
+    uses alloc
+{
+    let mut out = Curves { each: vec_new(), top: 0.0 };
+    for k in 0..n {
+        let own = part(&s, k)?;
+        let xs = folded(&own, c.log)?;
+        let d = curve_of(&xs, &c, xs.len(), &mut a)?;
+        for i in 0..d.density.len() {
+            out.top = max(out.top, d.density[i]);
+        }
+        push(&mut out.each, d)?;
+    }
+    Ok(out)
+}
+
+pub fn ridges_on(f: &mut Figure, x: &Numbers, l: &Levels, o: RidgeOptions) -> Result<(), Error> {
+    let there = occurring(&l)?;
+    let few = gathered(there, if o.most < 2 { 2 } else { o.most })?;
+    let s = split(&x, &few)?;
+    let n = few.names.len();
+    x_axis(&mut f, &x);
+    let t = f.theme;
+    let name = upright_name(&few.name, &t)?;
+    f.y_label(&name);
+    let used = s.values.len();
+    let gone = s.without_level +% s.without_number +% s.without_both;
+    if used == 0 {
+        state(&mut f, &x, &few, used, gone, account(), o.stated);
+        blank(&mut f, "No values");
+        return Ok(());
+    }
+    // The axis is that of the values with a level.
+    let own = ml_charts_data::numbers(&x.name, &s.values)?;
+    let c = column_of(&own)?;
+    if c.log {
+        f.x_scale(Scale::Log);
+    }
+    let mut a: Account = account();
+    let all = curves_of(&s, &c, n, &mut a)?;
+    state(&mut f, &x, &few, used, gone, a, o.stated);
+    let low = unfold(c.room.low, c.log);
+    let high = unfold(c.room.high, c.log);
+    f.x_range(low, high);
+    f.y_range(-0.15, n as% f64 - 1.0 + max(o.overlap, 0.5) + 0.1);
+    for i in 0..n {
+        if i < few.names.len() {
+            let k: usize = n - 1 - i;
+            name_level(&mut f, &few, &s, k)?;
+        }
+    }
+    for k in 0..n {
+        if k < all.each.len() {
+            let values = part(&s, k)?;
+            let base = (n - 1 - k) as% f64;
+            one(&mut f, &values, &all.each[k], &c, base, o.overlap / max(all.top, 1e-300))?;
+        }
+    }
+    Ok(())
+}
+
+fn name_level(f: &mut Figure, l: &Levels, s: &Split, k: usize) -> Result<(), Error>
+    uses alloc
+{
+    let mut b = Buffer::new();
+    if k < l.names.len() {
+        let name = brief(&l.names[k], 24)?;
+        b.text(&name);
+    }
+    b.text(" (");
+    let own = part(&s, k)?;
+    count(&mut b, own.len());
+    b.text(")");
+    let text = b.finish()?;
+    f.y_name(&text);
+    Ok(())
+}
+
+/// One ridge over the line at `base`, painted over those before it.
+fn one(f: &mut Figure, values: &[f64], d: &Curve, c: &Column, base: f64, scale: f64) -> Result<
+    (),
+    Error,
+>
+    uses alloc
+{
+    let t = f.theme;
+    let color = hue(&t, 0);
+    let n = d.density.len();
+    if values.len() == 0 {
+        return Ok(());
+    }
+    if n == 0 {
+        let at = filled(values.len(), base)?;
+        f.scatter(&values, &at);
+        f.color(color);
+        f.marker(Marker::Circle);
+        return Ok(());
+    }
+    let grid = unfolded(&d.grid, c.log)?;
+    let mut up: Vec<f64> = vec_new();
+    for i in 0..n {
+        push(&mut up, base + scale * d.density[i])?;
+    }
+    let low = filled(n, base)?;
+    let mut opaque = t;
+    opaque.flat = true;
+    f.band(&grid, &low, &up);
+    f.color(tint(&opaque, color, 0.35));
+    f.fade(1.0);
+    f.line(&grid, &up);
+    f.color(color);
+    f.dash(Pattern::Solid);
+    f.width(0.8 * t.line);
+    let xs = folded(&values, c.log)?;
+    let m = median(&xs)?;
+    let from = [unfold(m, c.log)];
+    let bottom = [base];
+    let top = [height_at(&d.grid, &up, m, base)];
+    f.segments(&from, &bottom, &from, &top);
+    f.color(color);
+    f.dash(Pattern::Solid);
+    f.width(0.8 * t.line);
+    Ok(())
+}
+
+/// The curve at `x` by linear interpolation.
+fn height_at(grid: &[f64], up: &[f64], x: f64, base: f64) -> f64 {
+    let mut y = base;
+    for i in 0..grid.len() {
+        if i > 0 && i < up.len() && grid[i - 1] <= x && x <= grid[i] {
+            let d = grid[i] - grid[i - 1];
+            let w = if d > 0.0 { (x - grid[i - 1]) / d } else { 0.0 };
+            y = up[i - 1] + w * (up[i] - up[i - 1]);
+        }
+    }
+    y
+}
+
+/// The line above and the description.
+fn state(
+    f: &mut Figure,
+    x: &Numbers,
+    l: &Levels,
+    used: usize,
+    gone: usize,
+    a: Account,
+    stated: bool,
+)
+    uses alloc
+{
+    if stated {
+        let mut b = Buffer::new();
+        say_counts(&mut b, used, gone, 0);
+        flag_density(&mut b, a);
+        title_from(&mut f, b);
+    }
+    describe(&mut f, &x, &l, used, gone, a);
+}
+
+fn describe(f: &mut Figure, x: &Numbers, l: &Levels, used: usize, gone: usize, a: Account)
+    uses alloc
+{
+    let mut b = Buffer::new();
+    b.text("Density estimates of ");
+    plain_name(&mut b, &x.name);
+    b.text(" for the levels of ");
+    plain_name(&mut b, &l.name);
+    b.text(": ");
+    counted(&mut b, used, "value");
+    if gone > 0 {
+        b.text(", ");
+        counted(&mut b, gone, "row");
+        b.text(" without a number or a level");
+    }
+    b.text(". All ridges have the same area, and lines mark medians.");
+    tell_density(&mut b, a);
+    if l.others > 0 {
+        b.text(" The last ridge holds the ");
+        count(&mut b, l.others);
+        b.text(" levels with the fewest rows.");
+    }
+    tell_all(&mut f, b);
+}

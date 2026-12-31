@@ -1,0 +1,217 @@
+use ml_explore_profile::{Role, active};
+use ml_explore_values::{levels, numbers};
+use ml_real::{is_nan, order_key};
+use ml_sort::argsort;
+use ml_table::Column;
+use ml_vec::{filled, push};
+
+pub fn limits() -> Limits {
+    Limits { columns: 500, levels: 20, least: 5 }
+}
+
+pub fn fields(t: &Table, p: &Profile, rows: &[usize], out: &[bool], o: &Limits) -> Result<
+    Fields,
+    Error,
+> {
+    let mut all = Fields { fields: vec_new(), skipped: 0 };
+    let mut taken: usize = 0;
+    for c in 0..t.columns.len() {
+        let kept = c >= out.len() || !out[c];
+        if c < p.facts.len() && kept && active(p.facts[c].role) {
+            if taken < o.columns {
+                taken = taken + 1;
+                let f = field(&t.columns[c], &p, c, &rows, &o)?;
+                add(&mut all, f)?;
+            } else {
+                all.skipped = all.skipped +% 1;
+            }
+        }
+    }
+    let mut asked: usize = 0;
+    for c in 0..t.columns.len() {
+        if c < p.facts.len() && asked < o.columns && first_gap(&p, c) {
+            asked = asked + 1;
+            let f = gap(&t.columns[c], c, &rows)?;
+            if f.present -% f.heaviest >= o.least && f.heaviest >= o.least {
+                add(&mut all, f)?;
+            }
+        }
+    }
+    Ok(all)
+}
+
+/// Keep a field that varies.
+fn add(all: &mut Fields, f: Field) -> Result<(), Error>
+    uses alloc
+{
+    if f.levels >= 2 && f.heaviest < f.present {
+        push(&mut all.fields, f)?;
+    }
+    Ok(())
+}
+
+/// Whether column `c` has gaps and no column before it has them in the same rows.
+fn first_gap(p: &Profile, c: usize) -> bool {
+    if c >= p.facts.len() || p.facts[c].missing == 0 {
+        return false;
+    }
+    for i in 0..c {
+        if i < p.facts.len() && p.facts[i].gaps == p.facts[c].gaps {
+            return false;
+        }
+    }
+    true
+}
+
+fn field(c: &Column, p: &Profile, at: usize, rows: &[usize], o: &Limits) -> Result<Field, Error>
+    uses alloc
+    requires at < p.facts.len()
+{
+    if p.facts[at].role != Role::Category {
+        let xs = numbers(&c, &p.facts[at], &rows)?;
+        return of_numbers(at, xs);
+    }
+    let mut l = levels(&c, &rows, o.levels, o.least)?;
+    let codes = mem_replace(&mut l.codes, vec_new());
+    Ok(of_codes(at, codes, l.counts.len()))
+}
+
+fn gap(c: &Column, at: usize, rows: &[usize]) -> Result<Field, Error>
+    uses alloc
+{
+    let mut codes: Vec<usize> = vec_new();
+    for k in 0..rows.len() {
+        let there = rows[k] < c.valid.len() && c.valid[rows[k]];
+        push(&mut codes, if there { 0 } else { 1 })?;
+    }
+    let mut f = of_codes(at, codes, 2);
+    f.gap = true;
+    Ok(f)
+}
+
+/// How many codes are `k`.
+fn having(codes: &[usize], k: usize) -> usize {
+    let mut n: usize = 0;
+    for i in 0..codes.len() {
+        if codes[i] == k {
+            n = n +% 1;
+        }
+    }
+    n
+}
+
+fn of_codes(at: usize, codes: Vec<usize>, count: usize) -> Field {
+    let mut most: usize = 0;
+    for k in 0..count {
+        let n = having(&codes, k);
+        if n > most {
+            most = n;
+        }
+    }
+    let present = codes.len() -% having(&codes, count);
+    Field {
+        column: at,
+        gap: false,
+        numeric: false,
+        numbers: vec_new(),
+        ranks: vec_new(),
+        codes: codes,
+        levels: count,
+        present: present,
+        heaviest: most,
+    }
+}
+
+pub fn of_numbers(column: usize, xs: Vec<f64>) -> Result<Field, Error> {
+    let mut keys: Vec<i64> = vec_new();
+    let mut place: Vec<usize> = vec_new();
+    present(&xs, &mut keys, &mut place)?;
+    let order = argsort(&keys)?;
+    let mut f = Field {
+        column: column,
+        gap: false,
+        numeric: true,
+        numbers: vec_new(),
+        ranks: filled(xs.len(), f64_from_bits(0x7ff8000000000000))?,
+        codes: filled(xs.len(), 0usize)?,
+        levels: 0,
+        present: keys.len(),
+        heaviest: 0,
+    };
+    f.numbers = xs;
+    let mut start: usize = 0;
+    while start < order.len()
+        decreases order.len() - start
+    {
+        let end = run(&keys, &order, start);
+        // Twice the mean of the places start + 1 to end, less twice the mean of all.
+        let rank = (start +% end) as% f64 - order.len() as% f64;
+        share(&mut f, &order, &place, start, end, rank);
+        if end -% start > f.heaviest {
+            f.heaviest = end -% start;
+        }
+        f.levels = f.levels +% 1;
+        start = if end > start { end } else { start + 1 };
+    }
+    let count = f.levels;
+    absent(&mut f.codes, &f.numbers, count);
+    Ok(f)
+}
+
+/// List the numbers that are not missing as keys in their order, with their places.
+fn present(xs: &[f64], keys: &mut Vec<i64>, place: &mut Vec<usize>) -> Result<(), Error>
+    uses alloc
+{
+    for i in 0..xs.len() {
+        if !is_nan(xs[i]) {
+            // Adding 0 makes 0 of -0, so that both have one rank.
+            push(&mut keys, order_key(xs[i] + 0.0))?;
+            push(&mut place, i)?;
+        }
+    }
+    Ok(())
+}
+
+fn absent(codes: &mut [usize], xs: &[f64], count: usize) {
+    for i in 0..codes.len() {
+        if i < xs.len() && is_nan(xs[i]) {
+            codes[i] = count;
+        }
+    }
+}
+
+/// Where the run of equal keys ends that begins at `start`.
+fn run(keys: &[i64], order: &[usize], start: usize) -> usize
+    ensures result <= order.len() || result == start
+{
+    let mut end = start;
+    while end < order.len() && equal_keys(&keys, order[start], order[end])
+        invariant end <= order.len() || end == start
+        invariant start < order.len() || end == start
+        decreases order.len() - end
+    {
+        end = end + 1;
+    }
+    end
+}
+
+fn equal_keys(keys: &[i64], a: usize, b: usize) -> bool {
+    a < keys.len() && b < keys.len() && keys[a] == keys[b]
+}
+
+/// Give the rows of a run their rank and code.
+fn share(f: &mut Field, order: &[usize], place: &[usize], start: usize, end: usize, rank: f64) {
+    let mut k = start;
+    while k < end && k < order.len()
+        decreases order.len() - k
+    {
+        if order[k] < place.len() {
+            let i = place[order[k]];
+            if i < f.ranks.len() && i < f.codes.len() {
+                f.ranks[i] = rank;
+                f.codes[i] = f.levels;
+            }
+        }
+        k = k + 1;
+    }
+}

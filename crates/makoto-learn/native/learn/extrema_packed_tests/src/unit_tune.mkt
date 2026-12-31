@@ -1,0 +1,272 @@
+use learn_extrema_key::{Key, above, bytes};
+use learn_extrema_lines::same_claim;
+use learn_extrema_packed::{next, report, tell};
+use learn_extrema_series::Found;
+use learn_extrema_tape::first;
+use learn_extrema_tune::{Pilot, TunedPlan, fit_for_budget, fit_for_budgets};
+use learn_extrema_types::{Claim, Direction};
+use learn_failure::put;
+use unit_data::{Script, alike, all, drawn, inverse, proper, recording, rows_of, trial};
+
+/// Whether a result is a failure.
+fn failed<T>(r: &Result<T, Failure>) -> bool {
+    match r {
+        Ok(_) => false,
+        Err(_) => true,
+    }
+}
+
+/// The first `n` readings of a sawtooth.
+fn saw(n: usize, flip: bool) -> Result<Vec<[u8; 32]>, Failure>
+    uses alloc
+{
+    let mut v: Vec<[u8; 32]> = vec_new();
+    for t in 0..n {
+        let x = all((t % 251) as u8);
+        put(&mut v, if flip { inverse(x) } else { x })?;
+    }
+    Ok(v)
+}
+
+/// Search `len` readings of a row from position `from` on and append the times.
+fn within(
+    p: &TunedPlan,
+    row: &[[u8; 32]],
+    from: usize,
+    len: usize,
+    seed: u64,
+    times: &mut Vec<usize>,
+) -> Result<Found, Failure>
+    uses alloc
+{
+    let mut run = p.begin(Pilot::Uniform, len, Some(seed))?;
+    for _ in 0..usize::MAX {
+        let time = next(&mut run, &p.model)?;
+        match time {
+            None => {
+                break;
+            }
+            Some(t) => {
+                put(&mut times, t)?;
+                let i: usize = t +% from;
+                let value = if i < row.len() { row[i] } else { all(0) };
+                let better = tell(&mut run, &p.model, &value)?;
+            }
+        }
+    }
+    report(&run, &p.model)
+}
+
+fn same_plan(r: &mut Report, a: &TunedPlan, b: &TunedPlan, budget: usize)
+    uses io
+{
+    r.expect("the budget", a.budget == budget && b.budget == budget);
+    r.expect("the pilot", a.pilot_calls(100) == b.pilot_calls(100));
+    r.expect("the bonus", a.allocation.bonus == b.allocation.bonus);
+    r.expect("the score", a.score == b.score);
+}
+
+fn batch_matches_single_fits_and_complementing_reverses_direction(r: &mut Report) -> Result<
+    (),
+    Failure,
+>
+    uses io, alloc
+{
+    let row = saw(512, false)?;
+    let short = saw(400, false)?;
+    let up = rows_of(&row, &short)?;
+    let inverse_row = saw(512, true)?;
+    let inverse_short = saw(400, true)?;
+    let down = rows_of(&inverse_row, &inverse_short)?;
+    let budgets = [19usize, 8];
+    let batch = fit_for_budgets(Direction::Max, &up, &budgets)?;
+    let reversed = fit_for_budgets(Direction::Min, &down, &budgets)?;
+    r.expect("two plans each", batch.len() == 2 && reversed.len() == 2);
+    for i in 0..2usize {
+        let single = fit_for_budget(Direction::Max, &up, budgets[i])?;
+        let mut expected: Vec<usize> = vec_new();
+        let a = within(&single, &row, 160, 100, 123, &mut expected)?;
+        if i < batch.len() && i < reversed.len() {
+            same_plan(&mut r, &batch[i], &single, budgets[i]);
+            same_plan(&mut r, &reversed[i], &single, budgets[i]);
+        }
+        if i < batch.len() {
+            let mut times: Vec<usize> = vec_new();
+            let b = within(&batch[i], &row, 160, 100, 123, &mut times)?;
+            r.expect("the batch", b.index == a.index && first(&times, &expected, expected.len()));
+        }
+        if i < reversed.len() {
+            let mut times: Vec<usize> = vec_new();
+            let c = within(&reversed[i], &inverse_row, 160, 100, 123, &mut times)?;
+            r.expect("reversed", c.index == a.index && first(&times, &expected, expected.len()));
+        }
+    }
+    Ok(())
+}
+
+fn at(v: &[usize], i: usize) -> usize {
+    if i < v.len() { v[i] } else { usize::MAX }
+}
+
+fn seed_of(f: &Found) -> u64 {
+    match f.seed {
+        Some(s) => s,
+        None => 0,
+    }
+}
+
+fn flat_training_uses_fixed_split_and_replays_exact_measured_winners(r: &mut Report) -> Result<
+    (),
+    Failure,
+>
+    uses io, alloc
+{
+    let row = recording(4, 0, 128, false)?;
+    let rows = rows_of(&row, &row)?;
+    let p = fit_for_budget(Direction::Max, &rows, 13)?;
+    r.expect("the fixed bonus", p.allocation.bonus == 2);
+    for i in 0..2usize {
+        let len: usize = if i == 0 { 7 } else { 100 };
+        let cap: usize = if len < 13 { len } else { 13 };
+        let pilot: usize = p.pilot_calls(len);
+        r.expect("half, rounded up", pilot == cap - cap / 2);
+        // The last two observations win by one bit even at saturation.
+        let late = Script::Late(cap -% 2);
+        let mut times: Vec<usize> = vec_new();
+        let mut run = p.begin(Pilot::Uniform, len, None)?;
+        let a = trial(&mut run, &p.model, late, false, &mut times)?;
+        r.expect("the calls", a.calls == cap && a.uniform_calls == pilot);
+        r.expect("times once", times.len() == cap && proper(&times, len));
+        let uniform = drawn(&times, len, seed_of(&a), pilot)?;
+        r.expect("a uniform prefix", uniform);
+        let best = all(255);
+        r.expect("the winner", a.index == at(&times, cap -% 2) && a.key == bytes(&best));
+        let claim = if cap == len { Claim::Deterministic { gap: 0 } } else { Claim::Empirical };
+        r.expect("the claim", same_claim(a.claim, claim));
+        let mut others: Vec<usize> = vec_new();
+        let mut again = p.begin(Pilot::Uniform, len, a.seed)?;
+        let b = trial(&mut again, &p.model, late, false, &mut others)?;
+        r.expect("replay", alike(&a, &b) && first(&others, &times, cap));
+    }
+    Ok(())
+}
+
+fn refused(rows: &[Vec<[u8; 32]>], budgets: &[usize]) -> bool
+    uses alloc
+{
+    let p = fit_for_budgets(Direction::Max, &rows, &budgets);
+    failed(&p)
+}
+
+fn tuning_requires_nonempty_recordings_and_positive_budgets(r: &mut Report) -> Result<(), Failure>
+    uses io, alloc
+{
+    let row = recording(4, 0, 16, false)?;
+    let training = rows_of(&row, &row)?;
+    let eight = [8usize];
+    let mut rows: Vec<Vec<[u8; 32]>> = vec_new();
+    r.expect("no recording", refused(&rows, &eight));
+    let one = recording(4, 0, 16, false)?;
+    put(&mut rows, one)?;
+    r.expect("one recording", refused(&rows, &eight));
+    put(&mut rows, vec_new())?;
+    r.expect("an empty recording", refused(&rows, &eight));
+    let zero = fit_for_budget(Direction::Max, &training, 0);
+    r.expect("no budget", failed(&zero));
+    let none: Vec<usize> = vec_new();
+    r.expect("no budgets", refused(&training, &none));
+    let mixed = [8usize, 0];
+    r.expect("a budget of zero", refused(&training, &mixed));
+    Ok(())
+}
+
+/// The greatest key of the readings at these times.
+fn greatest(row: &[[u8; 32]], times: &[usize]) -> Key {
+    let mut best = Key { high: 0, low: 0 };
+    for i in 0..times.len() {
+        if times[i] < row.len() {
+            let k = bytes(&row[times[i]]);
+            if above(k, best) {
+                best = k;
+            }
+        }
+    }
+    best
+}
+
+fn recurring_peaks_change_both_settings_only_with_enough_support(r: &mut Report) -> Result<
+    (),
+    Failure,
+>
+    uses io, alloc
+{
+    let row = recording(6, 0, 2048, false)?;
+    let rows = rows_of(&row, &row)?;
+    let budgets = [64usize, 256];
+    let plans = fit_for_budgets(Direction::Max, &rows, &budgets)?;
+    if plans.len() != 2 {
+        r.expect("two plans", false);
+        return Ok(());
+    }
+    r.expect("a short pilot", plans[0].pilot_calls(2048) == 24);
+    r.expect("a small bonus", plans[0].allocation.bonus == 1 && plans[0].score > 0.0);
+    // At 256 reads the same lift falls below the required 2B/N margin.
+    r.expect("the fixed pilot", plans[1].pilot_calls(2048) == 128);
+    r.expect("the fixed bonus", plans[1].allocation.bonus == 2 && plans[1].score == 0.0);
+    let mut seen: Vec<usize> = vec_new();
+    let a = within(&plans[0], &row, 0, 2048, 11, &mut seen)?;
+    r.expect("the calls", a.uniform_calls == 24 && a.calls == 64);
+    r.expect("times once", seen.len() == 64 && proper(&seen, 2048));
+    let uniform = drawn(&seen, 2048, 11, 24)?;
+    r.expect("a uniform prefix", uniform);
+    r.expect("the best of the seen", a.key == greatest(&row, &seen));
+    Ok(())
+}
+
+fn peaks(n: usize) -> Result<Vec<[u8; 32]>, Failure>
+    uses alloc
+{
+    let mut v: Vec<[u8; 32]> = vec_new();
+    for i in 0..n {
+        let b: u8 = if i < n / 4 && i % 7 == 3 { 255 } else if i % 2 == 0 { 0x20 } else { 0x40 };
+        put(&mut v, all(b))?;
+    }
+    Ok(v)
+}
+
+fn shortest_recording_limits_support_in_both_validation_directions(r: &mut Report) -> Result<
+    (),
+    Failure,
+>
+    uses io, alloc
+{
+    let short = peaks(2048)?;
+    let long = peaks(8192)?;
+    let budgets = [128usize, 256];
+    for i in 0..2usize {
+        let rows = if i == 0 { rows_of(&short, &long)? } else { rows_of(&long, &short)? };
+        let plans = fit_for_budgets(Direction::Max, &rows, &budgets)?;
+        if plans.len() != 2 {
+            r.expect("two plans", false);
+            return Ok(());
+        }
+        r.expect("the first pilot", plans[0].pilot_calls(1000) == 48);
+        r.expect("the first bonus", plans[0].allocation.bonus == 3);
+        // The long validation row alone would allow switching at 256.
+        // Its lag and section predictions came from only 2048 readings.
+        r.expect("the second pilot", plans[1].pilot_calls(1000) == 128);
+        r.expect("the second bonus", plans[1].allocation.bonus == 2 && plans[1].score == 0.0);
+    }
+    Ok(())
+}
+
+pub fn tune_tests(r: &mut Report, run: bool) -> Result<(), Failure> {
+    if !run {
+        return Ok(());
+    }
+    batch_matches_single_fits_and_complementing_reverses_direction(&mut r)?;
+    flat_training_uses_fixed_split_and_replays_exact_measured_winners(&mut r)?;
+    tuning_requires_nonempty_recordings_and_positive_budgets(&mut r)?;
+    recurring_peaks_change_both_settings_only_with_enough_support(&mut r)?;
+    shortest_recording_limits_support_in_both_validation_directions(&mut r)
+}

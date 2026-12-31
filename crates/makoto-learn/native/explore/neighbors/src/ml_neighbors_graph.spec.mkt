@@ -1,0 +1,56 @@
+use ml_error::Error;
+use ml_neighbors::{Links, Nearest, linked};
+
+// Graphs of neighbours as compressed sparse matrices.
+//
+// A graph is a `Links` whose lists are in increasing order of their indices. Entry `(i, j)`
+// says that `j` is among the neighbours of `i`, and its distance is the weight. The lists of
+// `Links` as a search returns them are in the order of the distances instead.
+
+/// How to make a graph symmetric.
+#[derive(Copy)]
+pub enum Join {
+    /// Keep an edge that either of its ends has.
+    Union,
+    /// Keep an edge that both of its ends have.
+    Mutual,
+}
+
+/// The graph of the `k` nearest neighbours: row `i` holds the neighbours of query `i` among
+/// `points` points. `Error::Shape` when `r` has an index that is not below `points` or lengths
+/// that do not agree.
+pub fn graph(r: &Nearest, points: usize) -> Result<Links, Error>
+    uses alloc
+    ensures match result {
+        Ok(g) => linked(g, r.rows as int, points as int),
+        Err(_) => true,
+    };
+
+/// The graph of the points within a radius, or of any lists. Entries keep their distances. An
+/// index that a list repeats is repeated in the graph.
+pub fn sorted(l: &Links, points: usize) -> Result<Links, Error>
+    uses alloc
+    ensures match result {
+        Ok(g) => linked(g, l.offsets.len() - 1, points as int),
+        Err(_) => true,
+    };
+
+/// The reversed graph: row `j` holds every `i` that has `j` in its list. Rows are in order.
+pub fn reversed(l: &Links, points: usize) -> Result<Links, Error>
+    uses alloc
+    ensures match result {
+        Ok(g) => linked(g, points as int, l.offsets.len() - 1),
+        Err(_) => true,
+    };
+
+/// The symmetric graph on the points of `g`, whose lists are in order without repetition. Both
+/// `(i, j)` and `(j, i)` are in the result or neither is, with the same weight. The weights of
+/// the two directions are the same number when they come from a search in one set of points. If
+/// they differ, `Union` keeps the smaller and `Mutual` the larger. `Error::Shape` when the graph
+/// is not one on its own rows, or when a list is not in order.
+pub fn symmetric(g: &Links, how: Join) -> Result<Links, Error>
+    uses alloc
+    ensures match result {
+        Ok(s) => linked(s, g.offsets.len() - 1, g.offsets.len() - 1),
+        Err(_) => true,
+    };

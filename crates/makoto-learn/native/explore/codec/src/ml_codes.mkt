@@ -1,0 +1,94 @@
+use ml_decode::prepare;
+use ml_reader::{bits, near, symbol};
+use ml_symbols::ORDER;
+
+pub fn dynamic(data: &[u8], r: &mut Reader, literals: &mut Code, distances: &mut Code) -> Result<
+    (),
+    Error,
+> {
+    let more = bits(&mut r, &data, 5)?;
+    let n: usize = (more as usize) + 257;
+    let more = bits(&mut r, &data, 5)?;
+    let m: usize = (more as usize) + 1;
+    if n > 286 || m > 30 {
+        return Err(Error::Format(near(r)));
+    }
+    // The code of the code lengths is used only here, so it borrows the place of another.
+    order(&data, &mut r, &mut literals)?;
+    let mut lens: [u8; 316] = [0; 316];
+    all_lengths(&data, &mut r, &literals, &mut lens, n + m)?;
+    let known = prepare(&mut literals, &lens[0..n], false);
+    let reached = prepare(&mut distances, &lens[n..n + m], false);
+    if !known || !reached || lens[256] == 0 {
+        return Err(Error::Format(near(r)));
+    }
+    Ok(())
+}
+
+/// Read the code of the code lengths.
+fn order(data: &[u8], r: &mut Reader, code: &mut Code) -> Result<(), Error>
+    requires sane(r, data.len())
+    ensures sane(r, data.len())
+    ensures left(r, data.len()) <= left(old(r), data.len())
+{
+    let more = bits(&mut r, &data, 4)?;
+    let mut lens: [u8; 19] = [0; 19];
+    for i in 0..19usize
+        invariant sane(r, data.len())
+        invariant left(r, data.len()) <= left(old(r), data.len())
+    {
+        let s: usize = ORDER[i] as usize;
+        if i < (more as usize) + 4 && s < 19 {
+            let value = bits(&mut r, &data, 3)?;
+            lens[s] = value as% u8;
+        }
+    }
+    let known = prepare(&mut code, &lens, true);
+    if !known {
+        return Err(Error::Format(near(r)));
+    }
+    Ok(())
+}
+
+/// Read `n` code lengths, which cover both codes of the block in one list.
+fn all_lengths(data: &[u8], r: &mut Reader, code: &Code, lens: &mut [u8; 316], n: usize) -> Result<
+    (),
+    Error,
+>
+    requires sane(r, data.len()) && n <= 316
+    ensures sane(r, data.len())
+    ensures left(r, data.len()) <= left(old(r), data.len())
+{
+    let mut i: usize = 0;
+    while i < n
+        invariant sane(r, data.len())
+        invariant left(r, data.len()) <= left(old(r), data.len())
+        decreases n - i
+    {
+        let s = symbol(&mut r, &data, &code)?;
+        let mut value: u8 = 0;
+        let mut count: usize = 1;
+        if s < 16 {
+            value = s as u8;
+        } else if s == 16 {
+            if i == 0 {
+                return Err(Error::Format(near(r)));
+            }
+            value = lens[i - 1];
+            let more = bits(&mut r, &data, 2)?;
+            count = (more as usize) + 3;
+        } else if s == 17 {
+            let more = bits(&mut r, &data, 3)?;
+            count = (more as usize) + 3;
+        } else {
+            let more = bits(&mut r, &data, 7)?;
+            count = (more as usize) + 11;
+        }
+        if count > n - i {
+            return Err(Error::Format(near(r)));
+        }
+        ml_vec::fill(&mut lens[i..i + count], value);
+        i = i + count;
+    }
+    Ok(())
+}

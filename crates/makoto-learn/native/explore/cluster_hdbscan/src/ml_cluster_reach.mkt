@@ -1,0 +1,131 @@
+use ml_cluster_edge::{
+    Edge,
+    NONE,
+    add,
+    before,
+    best_of,
+    by_place,
+    edge,
+    is_built,
+    larger,
+    number,
+    point,
+};
+use ml_cluster_range::{Placed, placed};
+use ml_neighbors::nearest_own;
+use ml_neighbors_scan::measure_row;
+use ml_vec::filled;
+
+/// Write the last of the `least` distances of each row.
+fn keep_last(distances: &[f64], least: usize, core: &mut [f64]) {
+    for i in 0..core.len()
+        invariant core.len() == old(core).len()
+    {
+        core[i] = number(&distances, i *% least +% (least -% 1));
+    }
+}
+
+pub fn core_distances(ix: &Index, least: usize) -> Result<Vec<f64>, Error> {
+    if least == 0 || least > ix.store.count {
+        return Err(Error::Domain);
+    }
+    let r = nearest_own(&ix, least, true)?;
+    let mut core = filled(ix.store.count, 0.0)?;
+    keep_last(&r.distances, least, &mut core);
+    Ok(core)
+}
+
+/// Offer the edges from place `now` to every place that is left, and return the place whose best
+/// edge comes first, or `usize::MAX`.
+fn offer_all(
+    order: &[usize],
+    core: &[f64],
+    distances: &[f64],
+    now: usize,
+    best: &mut [Edge],
+    done: &[bool],
+) -> usize
+    requires best.len() == done.len() && core.len() == done.len() && distances.len() == done.len()
+    ensures best.len() == old(best).len()
+{
+    let count = done.len();
+    let own = number(&core, now);
+    let mut first = NONE;
+    let mut at: usize = usize::MAX;
+    for p in 0..count
+        invariant best.len() == count
+    {
+        if !done[p] {
+            let length = larger(distances[p], larger(own, core[p]));
+            let held = best[p];
+            if length <= held.length {
+                let e = edge(&order, length, now, p);
+                if before(e, held) {
+                    best[p] = e;
+                }
+            }
+            if best[p].length <= first.length && before(best[p], first) {
+                first = best[p];
+                at = p;
+            }
+        }
+    }
+    at
+}
+
+pub fn spanning_plain(ix: &Index, core: &[f64]) -> Result<Merges, Error> {
+    if !is_built(&ix) || core.len() != ix.store.count {
+        return Err(Error::Shape);
+    }
+    let p = placed(&ix)?;
+    let count = p.count;
+    let mut near = filled(count, 0.0)?;
+    by_place(&core, &p.order, &mut near);
+    let q = filled(ix.store.dims, 0.0)?;
+    let distances = filled(count, 0.0)?;
+    let best = filled(count, NONE)?;
+    let done = filled(count, false)?;
+    let mut w = Front { q: q, distances: distances, best: best, done: done };
+    let mut m = Merges { first: vec_new(), second: vec_new(), heights: vec_new() };
+    let mut now: usize = 0;
+    for _s in 1..(if count < 1 { 1 } else { count }) {
+        now = advance(&ix, &p, &near, now, &mut w)?;
+        add(&mut m, best_of(&w.best, now))?;
+    }
+    Ok(m)
+}
+
+/// The work space of Prim's algorithm: a point, its distances, and for each place that is left the
+/// first edge to the tree so far.
+struct Front {
+    q: Vec<f64>,
+    distances: Vec<f64>,
+    best: Vec<Edge>,
+    done: Vec<bool>,
+}
+
+/// Add the place `now` to the tree and return the next one.
+fn advance(ix: &Index, p: &Placed, core: &[f64], now: usize, w: &mut Front) -> Result<
+    usize,
+    Error,
+> {
+    let count = w.done.len();
+    if !is_built(&ix) || w.q.len() != ix.store.dims || now >= count {
+        return Err(Error::Shape);
+    }
+    if w.best.len() != count || w.distances.len() != count || core.len() != count {
+        return Err(Error::Shape);
+    }
+    w.done[now] = true;
+    point(&p, now, &mut w.q);
+    measure_row(&ix.store, &w.q, 0, &mut w.distances);
+    let next = offer_all(&p.order, &core, &w.distances, now, &mut w.best, &w.done);
+    if next == usize::MAX { Err(Error::Domain) } else { Ok(next) }
+}
+
+pub fn spanning(ix: &Index, core: &[f64]) -> Result<Merges, Error> {
+    if ix.tree.nodes == 0 {
+        return spanning_plain(&ix, &core);
+    }
+    ml_cluster_boruvka::joined(&ix, &core)
+}

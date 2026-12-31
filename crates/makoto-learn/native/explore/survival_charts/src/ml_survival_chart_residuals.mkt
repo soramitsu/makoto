@@ -1,0 +1,342 @@
+use ml_buffer::Buffer;
+use ml_charts_data::drawn_rows;
+use ml_charts_labels::label_points;
+use ml_charts_page::{blank, plain_name, tell, tell_all, title_from, x_named, y_label_from};
+use ml_charts_text::{count, number};
+use ml_plot_theme::{Pattern, column, hue};
+use ml_real::{is_finite, max, min};
+use ml_shapes::Marker;
+use ml_stats_lowess::{FRACTION, ROUNDS, SKIP, lowess};
+use ml_stats_order::order;
+use ml_vec::push;
+
+pub fn residual_chart() -> ResidualChart {
+    ResidualChart { theme: column(), smooth: true, most: 1000, stated: true }
+}
+
+fn at(xs: &[f64], i: usize) -> f64 {
+    if i < xs.len() { xs[i] } else { 0.0 / 0.0 }
+}
+
+/// Pairs of finite numbers with their rows.
+struct Points {
+    x: Vec<f64>,
+    y: Vec<f64>,
+    rows: Vec<usize>,
+}
+
+fn nobody() -> Points {
+    Points { x: vec_new(), y: vec_new(), rows: vec_new() }
+}
+
+/// The points of the rows with `marks[i] == mark`, or of all when there are no marks.
+fn points(x: &[f64], y: &[f64], marks: &[bool], mark: bool) -> Result<Points, Error>
+    uses alloc
+{
+    if x.len() != y.len() || (marks.len() != 0 && marks.len() != x.len()) {
+        return Err(Error::Shape);
+    }
+    let mut p = nobody();
+    for i in 0..x.len() {
+        let own = if i < marks.len() { marks[i] == mark } else { true };
+        if own && is_finite(x[i]) && is_finite(at(&y, i)) {
+            push(&mut p.x, x[i])?;
+            push(&mut p.y, at(&y, i))?;
+            push(&mut p.rows, i)?;
+        }
+    }
+    Ok(p)
+}
+
+fn some(xs: &[f64], keep: &[bool]) -> Result<Vec<f64>, Error>
+    uses alloc
+{
+    let mut out: Vec<f64> = vec_new();
+    for i in 0..xs.len() {
+        if i < keep.len() && keep[i] {
+            push(&mut out, xs[i])?;
+        }
+    }
+    Ok(out)
+}
+
+/// Draw at most `most` of the points, smaller and paler the more there are.
+fn cloud(f: &mut Figure, p: &Points, most: usize, slot: usize) -> Result<(), Error>
+    uses alloc
+{
+    let keep = drawn_rows(p.x.len(), most)?;
+    let u = some(&p.x, &keep)?;
+    let v = some(&p.y, &keep)?;
+    let t = f.theme;
+    f.scatter(&u, &v);
+    f.color(hue(&t, slot));
+    f.marker(Marker::Circle);
+    f.size(t.marker * max(0.45, f64_sqrt(f64_sqrt(60.0 / max(u.len() as% f64, 60.0)))));
+    f.fade(if u.len() <= 60 { 1.0 } else { 0.7 });
+    Ok(())
+}
+
+fn level(f: &mut Figure, y: f64)
+    uses alloc
+{
+    let quiet = f.theme.quiet;
+    f.level(y);
+    f.color(quiet);
+    f.dash(Pattern::Dashed);
+}
+
+fn trend(f: &mut Figure, p: &Points) -> Result<(), Error>
+    uses alloc
+{
+    if p.x.len() < 10 {
+        return Ok(());
+    }
+    let s = lowess(&p.x, &p.y, FRACTION, ROUNDS, SKIP)?;
+    let t = f.theme;
+    f.line(&s.xs, &s.values);
+    f.color(hue(&t, 1));
+    f.width(1.2 * t.line);
+    Ok(())
+}
+
+/// How many points there are, and how many of them are drawn.
+fn say(f: &mut Figure, n: usize, most: usize, noun: &[u8])
+    uses alloc
+{
+    let mut b = Buffer::new();
+    if n > most {
+        count(&mut b, most);
+        b.text(" of ");
+    }
+    count(&mut b, n);
+    b.text(" ");
+    b.text(&noun);
+    title_from(&mut f, b);
+}
+
+pub fn ratio_over_time_on(
+    f: &mut Figure,
+    times: &[f64],
+    scaled: &[f64],
+    coefficient: f64,
+    name: &[u8],
+    time: &[u8],
+    o: ResidualChart,
+) -> Result<(), Error> {
+    let none: [bool; 0] = [];
+    let p = points(&times, &scaled, &none, true)?;
+    f.x_label(&time);
+    let mut b = Buffer::new();
+    b.text("Log hazard ratio of ");
+    b.text(&name);
+    y_label_from(&mut f, b);
+    if p.x.len() == 0 {
+        blank(&mut f, "No events");
+        return Ok(());
+    }
+    if o.stated {
+        say(&mut f, p.x.len(), o.most, "events");
+    }
+    level(&mut f, coefficient);
+    cloud(&mut f, &p, o.most, 0)?;
+    if o.smooth {
+        trend(&mut f, &p)?;
+    }
+    let mut d = Buffer::new();
+    b = Buffer::new();
+    b.text("Scaled residuals of Schoenfeld for ");
+    plain_name(&mut b, &name);
+    b.text(" at each event, and the coefficient of the model at ");
+    number(&mut b, coefficient, 3);
+    b.text(".");
+    tell_all(&mut f, b);
+    d.text("A curve that rises or falls says that the hazard ratio changes over time.");
+    tell_all(&mut f, d);
+    Ok(())
+}
+
+pub fn ratio_over_time(
+    times: &[f64],
+    scaled: &[f64],
+    coefficient: f64,
+    name: &[u8],
+    time: &[u8],
+    o: ResidualChart,
+) -> Result<Figure, Error> {
+    let mut f = Figure::new(o.theme);
+    ratio_over_time_on(&mut f, &times, &scaled, coefficient, &name, &time, o)?;
+    Ok(f)
+}
+
+pub fn shape_of_predictor_on(
+    f: &mut Figure,
+    x: &[f64],
+    martingale: &[f64],
+    name: &[u8],
+    o: ResidualChart,
+) -> Result<(), Error> {
+    let none: [bool; 0] = [];
+    let p = points(&x, &martingale, &none, true)?;
+    x_named(&mut f, &name);
+    f.y_label("Martingale residual");
+    if p.x.len() == 0 {
+        blank(&mut f, "No residuals");
+        return Ok(());
+    }
+    if o.stated {
+        say(&mut f, p.x.len(), o.most, "observations");
+    }
+    level(&mut f, 0.0);
+    cloud(&mut f, &p, o.most, 0)?;
+    if o.smooth {
+        trend(&mut f, &p)?;
+    }
+    let mut b = Buffer::new();
+    b.text("Martingale residuals over ");
+    plain_name(&mut b, &name);
+    b.text(".");
+    tell_all(&mut f, b);
+    Ok(())
+}
+
+pub fn shape_of_predictor(x: &[f64], martingale: &[f64], name: &[u8], o: ResidualChart) -> Result<
+    Figure,
+    Error,
+> {
+    let mut f = Figure::new(o.theme);
+    shape_of_predictor_on(&mut f, &x, &martingale, &name, o)?;
+    Ok(f)
+}
+
+/// The first `most` of the places.
+fn leading(all: &[usize], most: usize) -> Result<Vec<usize>, Error>
+    uses alloc
+{
+    let mut out: Vec<usize> = vec_new();
+    for i in 0..all.len() {
+        if i < most {
+            push(&mut out, all[i])?;
+        }
+    }
+    Ok(out)
+}
+
+/// The three points farthest from 0.
+fn farthest(p: &Points) -> Result<Vec<usize>, Error>
+    uses alloc
+{
+    let mut sizes: Vec<f64> = vec_new();
+    for i in 0..p.y.len() {
+        push(&mut sizes, 0.0 - f64_abs(p.y[i]))?;
+    }
+    let all = order(&sizes)?;
+    leading(&all, 3)
+}
+
+fn least(xs: &[f64]) -> f64 {
+    let mut out = 1.0 / 0.0;
+    for i in 0..xs.len() {
+        out = min(out, xs[i]);
+    }
+    out
+}
+
+fn greatest(xs: &[f64]) -> f64 {
+    let mut out = 0.0 - 1.0 / 0.0;
+    for i in 0..xs.len() {
+        out = max(out, xs[i]);
+    }
+    out
+}
+
+/// Ends with a twentieth of the range to both sides, so that they do not move with the labels.
+fn ends(xs: &[f64]) -> (f64, f64) {
+    let a = least(&xs);
+    let b = greatest(&xs);
+    let more = if b > a { 0.05 * (b - a) } else { max(0.1 * f64_abs(a), 0.1) };
+    (a - more, b + more)
+}
+
+fn name_rows(f: &mut Figure, p: &Points, few: &[usize]) -> Result<(), Error>
+    uses alloc
+{
+    let mut us: Vec<f64> = vec_new();
+    let mut vs: Vec<f64> = vec_new();
+    let mut texts: Vec<Vec<u8>> = vec_new();
+    for i in 0..few.len() {
+        let k = few[i];
+        if k < p.rows.len() {
+            let mut b = Buffer::new();
+            b.uint(p.rows[k] as u64 +% 1);
+            let text = b.finish()?;
+            push(&mut us, at(&p.x, k))?;
+            push(&mut vs, at(&p.y, k))?;
+            push(&mut texts, text)?;
+        }
+    }
+    let panel = f.here;
+    let _left_out = label_points(&mut f, panel, &us, &vs, &texts)?;
+    Ok(())
+}
+
+pub fn deviances_on(
+    f: &mut Figure,
+    linear: &[f64],
+    deviance: &[f64],
+    seen: &[bool],
+    o: ResidualChart,
+) -> Result<(), Error> {
+    if seen.len() != linear.len() {
+        return Err(Error::Shape);
+    }
+    let none: [bool; 0] = [];
+    let all = points(&linear, &deviance, &none, true)?;
+    f.x_label("Linear predictor");
+    f.y_label("Deviance residual");
+    if all.x.len() == 0 {
+        blank(&mut f, "No residuals");
+        return Ok(());
+    }
+    let there = points(&linear, &deviance, &seen, true)?;
+    let gone = points(&linear, &deviance, &seen, false)?;
+    let wide = ends(&all.x);
+    f.x_range(wide.0, wide.1);
+    let high = ends(&all.y);
+    f.y_range(high.0, high.1);
+    if o.stated {
+        say(&mut f, all.x.len(), o.most, "observations");
+    }
+    level(&mut f, 0.0);
+    // Each kind gets its share of the points.
+    let half = o.most as% f64 / all.x.len() as% f64;
+    if gone.x.len() > 0 {
+        f.series("Cut off");
+        cloud(&mut f, &gone, share(gone.x.len(), half), 0)?;
+        f.hollow();
+    }
+    if there.x.len() > 0 {
+        f.series("Event");
+        cloud(&mut f, &there, share(there.x.len(), half), 1)?;
+    }
+    let few = farthest(&all)?;
+    name_rows(&mut f, &all, &few)?;
+    tell(
+        &mut f,
+        "Deviance residuals over the linear predictor, for rows with the event and rows cut off.",
+    );
+    Ok(())
+}
+
+/// How many of `n` points are drawn when the part `part` of all is.
+fn share(n: usize, part: f64) -> usize {
+    if part >= 1.0 { n } else { f64_ceil(n as% f64 * part) as% usize }
+}
+
+pub fn deviances(linear: &[f64], deviance: &[f64], seen: &[bool], o: ResidualChart) -> Result<
+    Figure,
+    Error,
+> {
+    let mut f = Figure::new(o.theme);
+    deviances_on(&mut f, &linear, &deviance, &seen, o)?;
+    Ok(f)
+}

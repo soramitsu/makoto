@@ -1,0 +1,83 @@
+use ml_draw::{fill_normal, normal};
+use ml_matrix::zeros;
+use ml_pow::pow;
+use ml_random::below;
+use ml_vec::row_fits;
+
+pub fn normals(rows: usize, cols: usize, g: &mut Rng) -> Result<Matrix, Error> {
+    let mut m = zeros(rows, cols)?;
+    fill_normal(&mut m.data, &mut g);
+    Ok(m)
+}
+
+/// 1 or -1: the sign of the Walsh function `j` at `i`.
+fn walsh(i: usize, j: usize) -> f64 {
+    let mut both = i & j;
+    let mut odd = false;
+    for _k in 0..64u32 {
+        if both & 1 == 1 {
+            odd = !odd;
+        }
+        both = both >> 1;
+    }
+    if odd { -1.0 } else { 1.0 }
+}
+
+fn fill_row(x: &mut [f64], kind: usize, i: usize, g: &mut Rng)
+    ensures x.len() == old(x).len()
+{
+    let n = x.len();
+    let f = normal(&mut g);
+    let width = if n > 1 { (n - 1) as% f64 } else { 1.0 };
+    for j in 0..n {
+        let z = normal(&mut g);
+        let mut v = z + f;
+        if kind == 1 {
+            v = v * pow(10.0, 8.0 - f64_floor(16.0 * (j as% f64) / width));
+        }
+        if kind == 3 {
+            v = 1e9 + v;
+        }
+        if kind == 5 {
+            v = walsh(i, j +% 1);
+        }
+        if kind == 6 {
+            let k = below(&mut g, 7);
+            v = k as% f64 - 3.0;
+        }
+        if kind == 7 {
+            v = v * 1e150;
+        }
+        if kind == 8 {
+            v = v * 1e-150;
+        }
+        if kind == 9 {
+            v = 7.0;
+        }
+        x[j] = v;
+    }
+    if kind == 2 && n > 2 {
+        x[n - 1] = x[0] + x[1] + 1e-9 * x[n - 1];
+    }
+    if kind == 4 && n > 2 {
+        x[n - 1] = 2.0 * x[n - 2];
+        x[0] = 0.1;
+    }
+}
+
+fn fill_rows(x: &mut [f64], rows: usize, cols: usize, kind: usize, g: &mut Rng)
+    requires x.len() == rows * cols
+{
+    for i in 0..rows {
+        proof {
+            row_fits(i as int, rows as int, cols as int);
+        }
+        fill_row(&mut x[i * cols..i * cols + cols], kind, i, &mut g);
+    }
+}
+
+pub fn sample(kind: usize, rows: usize, cols: usize, g: &mut Rng) -> Result<Matrix, Error> {
+    let mut m = zeros(rows, cols)?;
+    fill_rows(&mut m.data, rows, cols, kind, &mut g);
+    Ok(m)
+}

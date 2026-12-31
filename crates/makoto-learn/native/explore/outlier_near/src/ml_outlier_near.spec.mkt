@@ -1,0 +1,105 @@
+use ml_error::Error;
+use ml_matrix::Matrix;
+use ml_neighbors::Method;
+use ml_neighbors_metric::Metric;
+use ml_outlier::{Cut, Flagged, covers};
+
+/// Outliers by their neighbours: the local outlier factor (LOF) of Breunig, Kriegel, Ng and Sander
+/// (2000), and the distance to the `k`-th neighbour as a simpler score beside it.
+///
+/// For a number `k` of neighbours and a row `p`:
+///
+/// - the **k-distance** `D(p)` is the distance to the `k`-th nearest other row. Another row with
+///   the same numbers is another row.
+/// - the **neighbourhood** `N(p)` has every other row at a distance up to `D(p)`. It has more
+///   than `k` rows when several are at that distance.
+/// - the **reachability distance** of `p` from `o` is the larger of `D(o)` and the distance of
+///   `p` and `o`.
+/// - the **local reachability density** is `1 / m(p)`, where `m(p)` is the mean reachability
+///   distance of `p` from the rows of `N(p)`.
+/// - the **local outlier factor** is the mean of `m(p) / m(o)` over the rows `o` of `N(p)`. It is
+///   about 1 for a row in the middle of others, and 3 when the neighbours have three times the
+///   density of the row itself.
+///
+/// A row with `k` or more copies has the density infinity, `m = 0`. The quotient `0 / 0` counts
+/// as 1, because the two densities are equal, so such a row has the factor 1. A row of finite
+/// density has the factor infinity as soon as one of its neighbours has infinite density.
+/// With data that repeat, choose `k` above the number of copies.
+///
+/// The factor has no distribution to test against. The usual threshold of 1.5 is a convention.
+/// What is far depends on the data: in a cluster with very even distances a factor of 1.1 can
+/// stand out.
+///
+/// Both scores depend on the units of the columns, so give the columns comparable scales first.
+/// The search method changes nothing but the time. The sums over a neighbourhood are taken in
+/// the order of the distances and of the rows, in twice the precision.
+
+pub struct Local {
+    pub flagged: Flagged,
+    /// `D(p)`.
+    pub reach: Vec<f64>,
+    /// `1 / m(p)`, perhaps infinite.
+    pub density: Vec<f64>,
+    /// The number of rows in `N(p)`.
+    pub neighbours: Vec<usize>,
+}
+
+/// `At(1.5)` for the local outlier factor.
+pub fn factor_cut_default() -> Cut;
+
+/// The local outlier factor of every row. `Error::Domain` unless `1 <= k < x.rows`, for the cuts
+/// `Each` and `Any`, for a row that the metric refuses, and when a distance overflows.
+///
+/// The memory grows with `n k`, and the time also with the size of the neighbourhoods. When most
+/// rows are copies of a few, each neighbourhood holds many of the `n` rows.
+pub fn local_outlier_factor(x: &Matrix, k: usize, metric: &Metric, how: Method, cut: Cut) -> Result<
+    Local,
+    Error,
+>
+    uses alloc
+    ensures match result {
+        Ok(l) => covers(l.flagged, x.rows as int),
+        Err(_) => true,
+    };
+
+/// The same for the rows without a NaN. The others count as missing. They have NaN in `reach`
+/// and `density` and no neighbours.
+pub fn local_outlier_factor_present(
+    x: &Matrix,
+    k: usize,
+    metric: &Metric,
+    how: Method,
+    cut: Cut,
+) -> Result<Local, Error>
+    uses alloc
+    ensures match result {
+        Ok(l) => covers(l.flagged, x.rows as int),
+        Err(_) => true,
+    };
+
+/// `Share(0.05)` for the distance to a neighbour, which has no scale of its own.
+pub fn distance_cut_default() -> Cut;
+
+/// The k-distance `D(p)` of every row as its score, with the errors of `local_outlier_factor`.
+pub fn neighbour_distance(x: &Matrix, k: usize, metric: &Metric, how: Method, cut: Cut) -> Result<
+    Flagged,
+    Error,
+>
+    uses alloc
+    ensures match result {
+        Ok(f) => covers(f, x.rows as int),
+        Err(_) => true,
+    };
+
+pub fn neighbour_distance_present(
+    x: &Matrix,
+    k: usize,
+    metric: &Metric,
+    how: Method,
+    cut: Cut,
+) -> Result<Flagged, Error>
+    uses alloc
+    ensures match result {
+        Ok(f) => covers(f, x.rows as int),
+        Err(_) => true,
+    };

@@ -1,0 +1,447 @@
+use learn_extrema_combined::CombinedModel;
+use learn_extrema_key::{Key, number};
+use learn_extrema_series::{Goal, Plan, Rows, Strategy, plan};
+use learn_extrema_tape::{Tape, distinct, flat};
+use learn_extrema_types::{Direction, Reader};
+use learn_failure::{cloned, hushed, plain, put, refuse};
+use ml_real::{from_order_key, order_key};
+use ml_sort::sort;
+
+/// The searches that the benchmark compares.
+#[derive(Copy)]
+enum Method {
+    Uniform,
+    Stratified,
+    Refined,
+    Region,
+    Lag,
+    Combined,
+    Tiebreak,
+}
+
+fn method(i: usize) -> Method {
+    let all = [
+        Method::Uniform,
+        Method::Stratified,
+        Method::Refined,
+        Method::Region,
+        Method::Lag,
+        Method::Combined,
+        Method::Tiebreak,
+    ];
+    if i < 7 { all[i] } else { Method::Uniform }
+}
+
+/// Rust `sorted.partition_point(|&v| v < value)`, or with `<=` if `or_equal`.
+fn before(sorted: &[f64], value: f64, or_equal: bool) -> usize {
+    let mut lo: usize = 0;
+    let mut hi: usize = sorted.len();
+    for _ in 0..64usize {
+        if lo >= hi || hi > sorted.len() {
+            break;
+        }
+        let mid: usize = lo + (hi - lo) / 2;
+        let v: f64 = sorted[mid];
+        if v < value || (or_equal && v == value) {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+    lo
+}
+
+// Two levels per percentile. The best two levels cover the 1% tail (including cutoff ties). Start on
+// opposite edges of four-count lag bins so both directions have identical resolution and avoid stops
+// at 0/256.
+fn feature(d: Direction, sorted: &[f64], value: f64) -> u16 {
+    let n: usize = sorted.len();
+    if n == 0 {
+        return 128;
+    }
+    let better: usize = match d {
+        Direction::Min => before(&sorted, value, false),
+        Direction::Max => n -% before(&sorted, value, true),
+    };
+    let rank: u16 = (200 *% better / n) as% u16;
+    match d {
+        Direction::Min => 4 +% rank,
+        Direction::Max => 251 -% rank,
+    }
+}
+
+fn rank_features_preserve_tail_ties_and_reverse_lag_bins(r: &mut Report) -> Result<(), Failure>
+    uses io, alloc
+{
+    let mut sorted: Vec<f64> = vec_new();
+    let mut reversed: Vec<f64> = vec_new();
+    for i in 0..501usize {
+        put(&mut sorted, (i / 4) as% f64)?;
+        let v: f64 = ((500 - i) / 4) as% f64;
+        put(&mut reversed, -v)?;
+    }
+    for i in 0..128usize {
+        let v: f64 = (i as% f64) - 1.0;
+        let low: u16 = feature(Direction::Min, &sorted, v);
+        let high: u16 = feature(Direction::Max, &reversed, -v);
+        r.expect("inside the range", low > 0 && high < 256);
+        r.expect("mirrored bins", low / 4 +% high / 4 == 63);
+        // The tail holds 501 / 100 readings, rounded up.
+        r.expect("the low tail", (low <= 5) == (v <= sorted_at(&sorted, 5)));
+        r.expect("the high tail", (high >= 250) == (low <= 5));
+    }
+    Ok(())
+}
+
+fn sorted_at(v: &[f64], i: usize) -> f64 {
+    if i < v.len() { v[i] } else { 0.0 }
+}
+
+/// The numbers of sorted keys.
+fn numbers(keys: &[i64]) -> Result<Vec<f64>, Failure>
+    uses alloc
+{
+    let mut out: Vec<f64> = vec_new();
+    for i in 0..keys.len() {
+        put(&mut out, from_order_key(keys[i]))?;
+    }
+    Ok(out)
+}
+
+/// The values at the given times.
+fn picked(values: &[f64], times: &[usize]) -> Result<Vec<f64>, Failure>
+    uses alloc
+{
+    let mut out: Vec<f64> = vec_new();
+    for i in 0..times.len() {
+        if times[i] < values.len() {
+            put(&mut out, values[times[i]])?;
+        }
+    }
+    Ok(out)
+}
+
+/// The values in the order of `f64::total_cmp`.
+fn in_order(values: &[f64]) -> Result<Vec<f64>, Failure>
+    uses alloc
+{
+    let mut keys: Vec<i64> = vec_new();
+    for i in 0..values.len() {
+        put(&mut keys, order_key(values[i]))?;
+    }
+    let done = sort(&mut keys);
+    if let Err(e) = done {
+        return Err(plain(e));
+    }
+    numbers(&keys)
+}
+
+/// The search of the benchmark: the models learned from rank features.
+struct Search {
+    direction: Direction,
+    learned: CombinedModel,
+}
+
+fn ranks(d: Direction, row: &[f64]) -> Result<Vec<u16>, Failure>
+    uses alloc
+{
+    let sorted = in_order(&row)?;
+    let mut out: Vec<u16> = vec_new();
+    for i in 0..row.len() {
+        put(&mut out, feature(d, &sorted, row[i]))?;
+    }
+    Ok(out)
+}
+
+fn learn(d: Direction, a: &[f64], b: &[f64]) -> Result<Search, Failure>
+    uses alloc
+{
+    let mut rows: Vec<Vec<u16>> = vec_new();
+    let one = ranks(d, &a)?;
+    put(&mut rows, one)?;
+    let two = ranks(d, &b)?;
+    put(&mut rows, two)?;
+    let learned = CombinedModel::fit(d, &rows)?;
+    Ok(Search { direction: d, learned: learned })
+}
+
+/// A recording of samples that logs its reads.
+struct Samples {
+    values: Vec<f64>,
+    times: Vec<usize>,
+}
+
+fn sample(s: &mut Samples, i: usize) -> Result<f64, Failure>
+    uses alloc
+{
+    put(&mut s.times, i)?;
+    if i < s.values.len() { Ok(s.values[i]) } else { Err(refuse(Error::Domain, "no such time")) }
+}
+
+impl Rows for Samples {
+    fn read(&mut self, index: usize) -> Result<Option<Key>, Failure>
+        uses io, alloc
+    {
+        let got = sample(&mut self, index);
+        match got {
+            Ok(v) => Ok(number(v)),
+            Err(f) => Err(hushed(f)),
+        }
+    }
+}
+
+/// The rank features of samples whose first times were paid for by a pilot.
+struct Ranked {
+    direction: Direction,
+    /// The pilot in its order, with its sorted values.
+    pilot: Vec<usize>,
+    sorted: Vec<f64>,
+    replayed: usize,
+    samples: Samples,
+}
+
+fn observe(s: &mut Ranked, i: usize) -> Result<u16, Failure>
+    uses alloc
+{
+    if s.replayed < s.pilot.len() {
+        if s.pilot[s.replayed] != i || i >= s.samples.values.len() {
+            return Err(refuse(Error::Domain, "model changed its pilot order"));
+        }
+        s.replayed = s.replayed + 1;
+        return Ok(feature(s.direction, &s.sorted, s.samples.values[i]));
+    }
+    let v = sample(&mut s.samples, i)?;
+    Ok(feature(s.direction, &s.sorted, v))
+}
+
+impl Reader for Ranked {
+    fn read(&mut self, time: usize) -> Result<u16, Failure>
+        uses io, alloc
+    {
+        let got = observe(&mut self, time);
+        match got {
+            Ok(c) => Ok(c),
+            Err(f) => Err(hushed(f)),
+        }
+    }
+}
+
+/// The times of a regional search. The model allocates probes by index alone. An interior count
+/// disables the early stop.
+fn regional(s: &Search, len: usize, budget: usize, seed: u64) -> Result<Vec<usize>, Failure>
+    uses io, alloc
+{
+    let mut t = flat(128);
+    let done = learn_extrema_region::search(&s.learned.region, len, budget, Some(seed), &mut t)?;
+    if done.calls != budget {
+        return Err(refuse(Error::Domain, "the regional calls"));
+    }
+    cloned(&t.times)
+}
+
+fn planned(s: &Search, budget: usize, strategy: Strategy, seed: u64) -> Plan {
+    let mut p = plan(s.direction, budget, Goal::Best);
+    p.strategy = strategy;
+    p.seed = Some(seed);
+    p
+}
+
+/// The reads of a series search.
+fn series(s: &Search, p: Plan, values: &[f64]) -> Result<Vec<usize>, Failure>
+    uses io, alloc
+{
+    let copy = cloned(&values)?;
+    let mut t = Samples { values: copy, times: vec_new() };
+    let done = learn_extrema_series::search(p, values.len(), &mut t)?;
+    if done.calls != p.budget {
+        return Err(refuse(Error::Domain, "the calls of a series search"));
+    }
+    cloned(&t.times)
+}
+
+/// The pilot order does not depend on the values. Read the pilot once, then replay it to the
+/// original model with the frozen empirical scale. Follow-up probes use that same scale.
+fn followed(s: &Search, m: Method, values: &[f64], budget: usize, seed: u64) -> Result<
+    Vec<usize>,
+    Failure,
+>
+    uses io, alloc
+{
+    let first: usize = budget - budget / 4;
+    let len: usize = values.len();
+    let level = learn_failure::made(len, 0.0f64)?;
+    let pilot = if m == Method::Combined {
+        regional(&s, len, first, seed)?
+    } else {
+        series(&s, planned(&s, first, Strategy::Uniform, seed), &level)?
+    };
+    let paid = picked(&values, &pilot)?;
+    let sorted = in_order(&paid)?;
+    let times = cloned(&pilot)?;
+    let copy = cloned(&values)?;
+    let mut t = Ranked {
+        direction: s.direction,
+        pilot: pilot,
+        sorted: sorted,
+        replayed: 0,
+        samples: Samples { values: copy, times: times },
+    };
+    let given: Option<u64> = Some(seed);
+    let done = match m {
+        Method::Lag => learn_extrema_lag::search(&s.learned.lag, len, budget, given, &mut t)?,
+        Method::Combined => learn_extrema_combined::search(&s.learned, len, budget, given, &mut t)?,
+        _ => learn_extrema_combined::search_tiebreak(&s.learned, len, budget, given, &mut t)?,
+    };
+    if done.calls != budget || t.replayed != t.pilot.len() {
+        return Err(refuse(Error::Domain, "the calls of a learned search"));
+    }
+    cloned(&t.samples.times)
+}
+
+fn probe(s: &Search, m: Method, values: &[f64], budget: usize) -> Result<Vec<usize>, Failure>
+    uses io, alloc
+{
+    let seed: u64 = 37;
+    match m {
+        Method::Uniform => series(&s, planned(&s, budget, Strategy::Uniform, seed), &values),
+        Method::Stratified => series(&s, planned(&s, budget, Strategy::Stratified, seed), &values),
+        Method::Refined => {
+            let share = Strategy::Refined { uniform_budget: budget - budget / 4 };
+            series(&s, planned(&s, budget, share, seed), &values)
+        }
+        Method::Region => regional(&s, values.len(), budget, seed),
+        _ => followed(&s, m, &values, budget, seed),
+    }
+}
+
+/// Tied readings, negative values and variable lengths.
+fn recording(n: usize, offset: usize) -> Result<Vec<f64>, Failure>
+    uses alloc
+{
+    let mut out: Vec<f64> = vec_new();
+    for i in 0..n {
+        put(&mut out, ((i *% i +% offset *% i) % 113) as% f64 - 45.5)?;
+    }
+    Ok(out)
+}
+
+fn trace(r: &mut Report, s: &Search, m: Method, values: &[f64], budget: usize) -> Result<
+    Vec<usize>,
+    Failure,
+>
+    uses io, alloc
+{
+    let times = probe(&s, m, &values, budget)?;
+    r.expect("one budget", times.len() == budget);
+    r.expect("distinct reads", distinct(&times));
+    Ok(times)
+}
+
+/// Whether both hold the same first `n` times.
+fn alike(a: &[usize], b: &[usize], n: usize) -> bool {
+    if a.len() < n || b.len() < n {
+        return false;
+    }
+    for i in 0..n {
+        if a[i] != b[i] {
+            return false;
+        }
+    }
+    true
+}
+
+fn way(i: usize) -> Direction {
+    if i == 0 { Direction::Min } else { Direction::Max }
+}
+
+fn every_pilot_is_charged_once_and_matches_its_baseline(r: &mut Report) -> Result<(), Failure>
+    uses io, alloc
+{
+    let test = recording(2049, 19)?;
+    let a = recording(1025, 1)?;
+    let b = recording(1371, 5)?;
+    for i in 0..2usize {
+        let model = learn(way(i), &a, &b)?;
+        for j in 0..3usize {
+            let budget: usize = [64usize, 256, 512][j];
+            let pilot: usize = budget *% 3 / 4;
+            let uniform = trace(&mut r, &model, Method::Uniform, &test, pilot)?;
+            let refined = trace(&mut r, &model, Method::Refined, &test, budget)?;
+            r.expect("the refined pilot", alike(&refined, &uniform, pilot));
+            let lag = trace(&mut r, &model, Method::Lag, &test, budget)?;
+            r.expect("the lag pilot", alike(&lag, &uniform, pilot));
+            let tied = trace(&mut r, &model, Method::Tiebreak, &test, budget)?;
+            r.expect("the tiebreak pilot", alike(&tied, &uniform, pilot));
+            let both = trace(&mut r, &model, Method::Combined, &test, budget)?;
+            let region = trace(&mut r, &model, Method::Region, &test, pilot)?;
+            r.expect("the combined pilot", alike(&both, &region, pilot));
+        }
+    }
+    Ok(())
+}
+
+fn scaled(x: &[f64], factor: f64) -> Result<Vec<f64>, Failure>
+    uses alloc
+{
+    let mut out: Vec<f64> = vec_new();
+    for i in 0..x.len() {
+        put(&mut out, x[i] * factor + 0.125)?;
+    }
+    Ok(out)
+}
+
+fn holds(times: &[usize], t: usize) -> bool {
+    for i in 0..times.len() {
+        if times[i] == t {
+            return true;
+        }
+    }
+    false
+}
+
+/// Extreme values at every time that is not among the reads.
+fn altered(x: &[f64], read: &[usize]) -> Result<Vec<f64>, Failure>
+    uses alloc
+{
+    let mut out: Vec<f64> = vec_new();
+    for i in 0..x.len() {
+        let extreme: f64 = if i % 2 == 0 { 1e20 } else { -1e20 };
+        put(&mut out, if holds(&read, i) { x[i] } else { extreme })?;
+    }
+    Ok(out)
+}
+
+fn changing_units_and_unobserved_extremes_preserves_probe_order(r: &mut Report) -> Result<
+    (),
+    Failure,
+>
+    uses io, alloc
+{
+    let a = recording(1127, 9)?;
+    let b = recording(1359, 16)?;
+    let test = recording(2029, 11)?;
+    let a2 = scaled(&a, 1024.0)?;
+    let b2 = scaled(&b, 0.25)?;
+    for i in 0..2usize {
+        let model = learn(way(i), &a, &b)?;
+        let other = learn(way(i), &a2, &b2)?;
+        r.expect("the same feature", model.learned.region.feature == other.learned.region.feature);
+        for j in 0..7usize {
+            let original = trace(&mut r, &model, method(j), &test, 64)?;
+            let larger = scaled(&test, 4.0)?;
+            let changed = altered(&larger, &original)?;
+            let again = trace(&mut r, &other, method(j), &changed, 64)?;
+            r.expect("the same probes", alike(&again, &original, 64));
+        }
+    }
+    Ok(())
+}
+
+pub fn transfer_tests(r: &mut Report, run: bool) -> Result<(), Failure> {
+    if !run {
+        return Ok(());
+    }
+    rank_features_preserve_tail_ties_and_reverse_lag_bins(&mut r)?;
+    every_pilot_is_charged_once_and_matches_its_baseline(&mut r)?;
+    changing_units_and_unobserved_extremes_preserves_probe_order(&mut r)
+}

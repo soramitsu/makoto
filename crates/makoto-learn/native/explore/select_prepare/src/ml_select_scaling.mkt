@@ -1,0 +1,452 @@
+use ml_matrix::{assemble, is_valid, valid};
+use ml_real::{frexp, ldexp, pair_ldexp, power_of_two};
+use ml_select_exact::{pair_subtract, whole};
+use ml_select_transform::{Extents, are_rows, extents, sorted_values};
+use ml_sum::{Pair, pair_add, pair_div, pair_sqrt, two_product, two_square, two_sum};
+use ml_vec::{copied, filled, row_fits, within};
+
+impl Transform for Scaling {
+    spec fn width(s: Scaling) -> int {
+        s.centre.len()
+    }
+    fn transform(&self, x: &Matrix) -> Result<Matrix, Error>
+        uses alloc
+    {
+        if !is_valid(&x) || x.cols != self.centre.len() || x.cols != self.scale.len() {
+            return Err(Error::Shape);
+        }
+        let mut data = copied(&x.data)?;
+        shrink_rows(&mut data, x.rows, x.cols, &self.centre, &self.scale);
+        Ok(assemble(data, x.rows, x.cols))
+    }
+}
+
+/// `x[j] = (x[j] - centre[j]) / scale[j]`.
+fn shrink(x: &mut [f64], centre: &[f64], scale: &[f64]) {
+    let n = x.len();
+    if centre.len() != n || scale.len() != n {
+        return;
+    }
+    for j in 0..n {
+        x[j] = (x[j] - centre[j]) / scale[j];
+    }
+}
+
+fn shrink_rows(a: &mut [f64], rows: usize, cols: usize, centre: &[f64], scale: &[f64])
+    requires a.len() == rows * cols
+    ensures a.len() == old(a).len()
+{
+    for i in 0..rows
+        invariant a.len() == rows * cols
+    {
+        proof {
+            row_fits(i as int, rows as int, cols as int);
+        }
+        shrink(&mut a[i * cols..i * cols + cols], &centre, &scale);
+    }
+}
+
+/// `z[j] = z[j] * scale[j] + centre[j]`.
+fn stretch(z: &mut [f64], centre: &[f64], scale: &[f64]) {
+    let n = z.len();
+    if centre.len() != n || scale.len() != n {
+        return;
+    }
+    for j in 0..n {
+        z[j] = z[j] * scale[j] + centre[j];
+    }
+}
+
+fn stretch_rows(a: &mut [f64], rows: usize, cols: usize, centre: &[f64], scale: &[f64])
+    requires a.len() == rows * cols
+    ensures a.len() == old(a).len()
+{
+    for i in 0..rows
+        invariant a.len() == rows * cols
+    {
+        proof {
+            row_fits(i as int, rows as int, cols as int);
+        }
+        stretch(&mut a[i * cols..i * cols + cols], &centre, &scale);
+    }
+}
+
+impl Scaling {
+    pub fn invert(&self, z: &Matrix) -> Result<Matrix, Error> {
+        if !is_valid(&z) || z.cols != self.centre.len() || z.cols != self.scale.len() {
+            return Err(Error::Shape);
+        }
+        let mut data = copied(&z.data)?;
+        stretch_rows(&mut data, z.rows, z.cols, &self.centre, &self.scale);
+        Ok(assemble(data, z.rows, z.cols))
+    }
+}
+
+/// Whether every column has a value, and an extent that is finite.
+fn usable(e: &Extents) -> Result<(), Error> {
+    for j in 0..e.present.len() {
+        if e.present[j] == 0 {
+            return Err(Error::Domain);
+        }
+    }
+    for j in 0..e.least.len() {
+        if j < e.greatest.len() && e.greatest[j] - e.least[j] == 1.0 / 0.0 {
+            return Err(Error::Limit);
+        }
+    }
+    Ok(())
+}
+
+/// Replace a scale of 0 by 1, and remember where.
+fn mend(scale: &mut [f64], flat: &mut [bool])
+    ensures scale.len() == old(scale).len() && flat.len() == old(flat).len()
+{
+    for j in 0..scale.len()
+        invariant scale.len() == old(scale).len() && flat.len() == old(flat).len()
+    {
+        if scale[j] == 0.0 {
+            scale[j] = 1.0;
+            if j < flat.len() {
+                flat[j] = true;
+            }
+        }
+    }
+}
+
+fn recorded(centre: Vec<f64>, scale: Vec<f64>, flat: Vec<bool>, cols: usize) -> Scaling
+    requires centre.len() == cols && scale.len() == cols && flat.len() == cols
+    ensures scales(result, cols as int)
+{
+    Scaling { centre: centre, scale: scale, flat: flat }
+}
+
+/// The record for these centres and scales.
+fn finished(centre: Vec<f64>, scale: Vec<f64>, cols: usize) -> Result<Scaling, Error>
+    uses alloc
+    ensures match result {
+        Ok(s) => scales(s, cols as int),
+        Err(_) => true,
+    }
+{
+    if centre.len() != cols || scale.len() != cols {
+        return Err(Error::Shape);
+    }
+    let mut own = scale;
+    let mut flat = filled(cols, false)?;
+    mend(&mut own, &mut flat);
+    Ok(recorded(centre, own, flat, cols))
+}
+
+/// `out[j] = a[j] - b[j]`.
+fn differences(a: &[f64], b: &[f64], out: &mut [f64]) {
+    for j in 0..out.len() {
+        if j < a.len() && j < b.len() {
+            out[j] = a[j] - b[j];
+        }
+    }
+}
+
+pub fn unit_range(x: &Matrix, rows: &[usize]) -> Result<Scaling, Error> {
+    let e = extents(&x, &rows)?;
+    usable(&e)?;
+    let centre = copied(&e.least)?;
+    let mut scale = filled(x.cols, 0.0)?;
+    differences(&e.greatest, &e.least, &mut scale);
+    finished(centre, scale, x.cols)
+}
+
+/// Where a quartile lies among sorted values: `share` of the way from position `at` to the next.
+#[derive(Copy)]
+struct Place {
+    at: usize,
+    share: f64,
+}
+
+/// Position `num (n - 1) / 4` of `n` values.
+fn place(n: usize, num: usize) -> Place
+    requires n >= 1 && num <= 4
+{
+    // Without a product that could overflow.
+    let whole_part: usize = (n - 1) / 4;
+    let rest: usize = ((n - 1) % 4) * num;
+    Place { at: whole_part * num + rest / 4, share: (rest % 4) as% f64 * 0.25 }
+}
+
+fn value(x: &[f64], i: usize) -> f64 {
+    if i < x.len() { x[i] } else { 0.0 }
+}
+
+/// The larger size of the two values around a place.
+fn size_around(x: &[f64], p: Place) -> f64 {
+    larger_size(value(&x, p.at), if p.share > 0.0 { value(&x, p.at +% 1) } else { 0.0 })
+}
+
+/// The value at a place times `down`, a power of two that brings the values around it near 1 or
+/// below. The result is an unevaluated sum.
+fn between(x: &[f64], p: Place, down: f64) -> Pair {
+    let low = value(&x, p.at) * down;
+    if p.share > 0.0 {
+        let high = value(&x, p.at +% 1) * down;
+        return pair_add(two_product(low, 1.0 - p.share), two_product(high, p.share));
+    }
+    Pair { hi: low, lo: 0.0 }
+}
+
+/// An exponent that brings numbers up to `largest` near 1. It is kept within 1000 of 0, so that
+/// the power of two is a normal number.
+fn exponent_for(largest: f64) -> i32
+    ensures -1000 <= result && result <= 1000
+{
+    let e = frexp(largest).exponent;
+    if e > 1000 {
+        return 1000;
+    }
+    if e < -1000 { -1000 } else { e }
+}
+
+fn larger_size(a: f64, b: f64) -> f64 {
+    let p = if a < 0.0 { -a } else { a };
+    let q = if b < 0.0 { -b } else { b };
+    if p < q { q } else { p }
+}
+
+/// The median of sorted values.
+fn middle(x: &[f64]) -> f64
+    requires x.len() >= 1
+{
+    let p = place(x.len(), 2);
+    let n: i32 = exponent_for(size_around(&x, p));
+    pair_ldexp(between(&x, p, power_of_two(-n)), n)
+}
+
+/// The third quartile less the first.
+fn quartile_range(x: &[f64]) -> f64
+    requires x.len() >= 1
+{
+    let p = place(x.len(), 1);
+    let q = place(x.len(), 3);
+    let n: i32 = exponent_for(larger_size(size_around(&x, p), size_around(&x, q)));
+    let down = power_of_two(-n);
+    pair_ldexp(pair_subtract(between(&x, q, down), between(&x, p, down)), n)
+}
+
+pub fn robust(x: &Matrix, rows: &[usize]) -> Result<Scaling, Error> {
+    let e = extents(&x, &rows)?;
+    usable(&e)?;
+    let mut centre = filled(x.cols, 0.0)?;
+    let mut scale = filled(x.cols, 0.0)?;
+    for j in 0..x.cols
+        invariant centre.len() == x.cols && scale.len() == x.cols
+    {
+        let v = sorted_values(&x, &rows, j)?;
+        if v.len() > 0 {
+            centre[j] = middle(&v);
+            scale[j] = quartile_range(&v);
+        }
+    }
+    finished(centre, scale, x.cols)
+}
+
+/// Add a row to the running sums `hi + lo` of the columns, each times its factor.
+fn add_row(x: &[f64], factor: &[f64], hi: &mut [f64], lo: &mut [f64])
+    ensures hi.len() == old(hi).len() && lo.len() == old(lo).len()
+{
+    let n = x.len();
+    if factor.len() != n || hi.len() != n || lo.len() != n {
+        return;
+    }
+    for j in 0..n
+        invariant hi.len() == n && lo.len() == n && factor.len() == n && x.len() == n
+    {
+        let v = x[j] * factor[j];
+        if v == v {
+            let t = two_sum(hi[j], v);
+            hi[j] = t.hi;
+            lo[j] = lo[j] + t.lo;
+        }
+    }
+}
+
+/// Add the squared distances of a row from the means `mean + rest`.
+fn add_squares(
+    x: &[f64],
+    factor: &[f64],
+    mean: &[f64],
+    rest: &[f64],
+    hi: &mut [f64],
+    lo: &mut [f64],
+)
+    ensures hi.len() == old(hi).len() && lo.len() == old(lo).len()
+{
+    let n = x.len();
+    if factor.len() != n || hi.len() != n || lo.len() != n || mean.len() != n || rest.len() != n {
+        return;
+    }
+    for j in 0..n
+        invariant hi.len() == n && lo.len() == n && factor.len() == n && x.len() == n
+        invariant mean.len() == n && rest.len() == n
+    {
+        let v = x[j] * factor[j];
+        if v == v {
+            let near = two_sum(v, -mean[j]);
+            // The low part of the mean can be larger than the last place of the difference.
+            let d = two_sum(near.hi, near.lo - rest[j]);
+            let p = two_square(d.hi);
+            let t = two_sum(hi[j], p.hi);
+            hi[j] = t.hi;
+            lo[j] = lo[j] + (t.lo + (p.lo + 2.0 * d.hi * d.lo));
+        }
+    }
+}
+
+/// The sums over the rows, of the numbers or of their squared distances from the means.
+fn add_rows(x: &Matrix, rows: &[usize], factor: &[f64], hi: &mut [f64], lo: &mut [f64])
+    requires valid(x) && within(rows@, x.rows as int)
+    ensures hi.len() == old(hi).len() && lo.len() == old(lo).len()
+{
+    let cols: usize = x.cols;
+    for k in 0..rows.len()
+        invariant x.data.len() == x.rows * cols && within(rows@, x.rows as int)
+        invariant hi.len() == old(hi).len() && lo.len() == old(lo).len()
+    {
+        let i: usize = rows[k];
+        proof {
+            row_fits(i as int, x.rows as int, cols as int);
+        }
+        add_row(&x.data[i * cols..i * cols + cols], &factor, &mut hi, &mut lo);
+    }
+}
+
+fn add_all_squares(
+    x: &Matrix,
+    rows: &[usize],
+    factor: &[f64],
+    mean: &[f64],
+    rest: &[f64],
+    hi: &mut [f64],
+    lo: &mut [f64],
+)
+    requires valid(x) && within(rows@, x.rows as int)
+    ensures hi.len() == old(hi).len() && lo.len() == old(lo).len()
+{
+    let cols: usize = x.cols;
+    for k in 0..rows.len()
+        invariant x.data.len() == x.rows * cols && within(rows@, x.rows as int)
+        invariant hi.len() == old(hi).len() && lo.len() == old(lo).len()
+    {
+        let i: usize = rows[k];
+        proof {
+            row_fits(i as int, x.rows as int, cols as int);
+        }
+        add_squares(&x.data[i * cols..i * cols + cols], &factor, &mean, &rest, &mut hi, &mut lo);
+    }
+}
+
+/// `factor[j]` is the power of two that brings the column near 1.
+fn factors(e: &Extents, out: &mut [f64]) {
+    for j in 0..out.len() {
+        if j < e.least.len() && j < e.greatest.len() {
+            out[j] = power_of_two(-exponent_for(larger_size(e.least[j], e.greatest[j])));
+        }
+    }
+}
+
+/// Turn the sums into means, as unevaluated sums.
+fn to_means(hi: &mut [f64], lo: &mut [f64], present: &[u64])
+    ensures hi.len() == old(hi).len() && lo.len() == old(lo).len()
+{
+    for j in 0..hi.len()
+        invariant hi.len() == old(hi).len() && lo.len() == old(lo).len()
+    {
+        if j < lo.len() && j < present.len() {
+            let m = pair_div(two_sum(hi[j], lo[j]), whole(present[j]));
+            hi[j] = m.hi;
+            lo[j] = m.lo;
+        }
+    }
+}
+
+/// The standard deviation from a sum of squares.
+fn deviation(squares: Pair, n: u64, divisor: Divisor) -> Pair {
+    let m = match divisor {
+        Divisor::Count => n,
+        Divisor::CountLessOne => if n > 1 { n - 1 } else { 1 },
+    };
+    if squares.hi <= 0.0 {
+        return Pair { hi: 0.0, lo: 0.0 };
+    }
+    pair_sqrt(pair_div(squares, whole(m)))
+}
+
+/// `out[j] = (hi[j] + lo[j]) / factor[j]`, for a factor that is a power of two.
+fn undo_factors(hi: &[f64], lo: &[f64], factor: &[f64], out: &mut [f64])
+    ensures out.len() == old(out).len()
+{
+    for j in 0..out.len()
+        invariant out.len() == old(out).len()
+    {
+        if j < hi.len() && j < lo.len() && j < factor.len() {
+            // frexp gives 2^n as 0.5 * 2^(n + 1).
+            let n: i32 = frexp(factor[j]).exponent;
+            if n > -2000 && n < 2000 {
+                out[j] = pair_ldexp(Pair { hi: hi[j], lo: lo[j] }, 1 - n);
+            }
+        }
+    }
+}
+
+/// The standard deviations in place of the sums of squares. 0 for a column of equal values.
+fn to_deviations(e: &Extents, divisor: Divisor, hi: &mut [f64], lo: &mut [f64])
+    ensures hi.len() == old(hi).len() && lo.len() == old(lo).len()
+{
+    for j in 0..hi.len()
+        invariant hi.len() == old(hi).len() && lo.len() == old(lo).len()
+    {
+        if j < lo.len() && j < e.present.len() && j < e.least.len() && j < e.greatest.len() {
+            let mut d = deviation(two_sum(hi[j], lo[j]), e.present[j], divisor);
+            if e.least[j] == e.greatest[j] {
+                d = Pair { hi: 0.0, lo: 0.0 };
+            }
+            hi[j] = d.hi;
+            lo[j] = d.lo;
+        }
+    }
+}
+
+/// `standard` without its contract.
+fn standardized(x: &Matrix, rows: &[usize], divisor: Divisor) -> Result<Scaling, Error>
+    uses alloc
+{
+    if !is_valid(&x) {
+        return Err(Error::Shape);
+    }
+    if !are_rows(&rows, x.rows) {
+        return Err(Error::Domain);
+    }
+    let e = extents(&x, &rows)?;
+    usable(&e)?;
+    let mut factor = filled(x.cols, 1.0)?;
+    factors(&e, &mut factor);
+    let mut mean = filled(x.cols, 0.0)?;
+    let mut rest = filled(x.cols, 0.0)?;
+    add_rows(&x, &rows, &factor, &mut mean, &mut rest);
+    to_means(&mut mean, &mut rest, &e.present);
+    let mut hi = filled(x.cols, 0.0)?;
+    let mut lo = filled(x.cols, 0.0)?;
+    add_all_squares(&x, &rows, &factor, &mean, &rest, &mut hi, &mut lo);
+    to_deviations(&e, divisor, &mut hi, &mut lo);
+    let mut centre = filled(x.cols, 0.0)?;
+    let mut scale = filled(x.cols, 0.0)?;
+    undo_factors(&mean, &rest, &factor, &mut centre);
+    undo_factors(&hi, &lo, &factor, &mut scale);
+    finished(centre, scale, x.cols)
+}
+
+pub fn standard(x: &Matrix, rows: &[usize], divisor: Divisor) -> Result<Scaling, Error> {
+    let s = standardized(&x, &rows, divisor)?;
+    // The test proves the contract. It cannot fail.
+    if s.centre.len() == x.cols && s.scale.len() == x.cols && s.flat.len() == x.cols {
+        return Ok(s);
+    }
+    Err(Error::Shape)
+}

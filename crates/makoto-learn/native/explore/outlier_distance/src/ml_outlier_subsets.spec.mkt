@@ -1,0 +1,46 @@
+use ml_error::Error;
+use ml_matrix::{Matrix, shaped};
+use ml_vec::within;
+
+/// The steps from which the minimum covariance determinant is computed: the mean and covariance of
+/// some rows, distances of all rows from them, and the choice of the closest rows. The columns
+/// should have a common size (`ml_outlier_units`).
+
+/// The mean of some rows, and the Cholesky factor `L` of their covariance matrix `L L^T` with
+/// the number of rows as divisor.
+pub struct Ellipsoid {
+    pub centre: Vec<f64>,
+    pub covariance: Matrix,
+    pub factor: Matrix,
+    /// The logarithm of the determinant of `L L^T`.
+    pub log_determinant: f64,
+}
+
+/// The ellipsoid of the rows `rows`, which must exist. The sums run in the order of `rows`.
+///
+/// `None` when the covariance matrix is singular to working precision. The rule: with `h` rows and
+/// `p` columns, some pivot of the Cholesky factorization is not above `max(h, p) 2^-52` times the
+/// variance of its column. The pivot is the variance that the columns before it leave
+/// unexplained. `ml_cholesky::factor` alone compares with `p 2^-52`, which is too little here: the
+/// rounding errors of the sums over `h` rows can leave more than that of a column that is the sum
+/// of others. The rule does not depend on the units of the columns.
+pub fn ellipsoid(z: &Matrix, rows: &[usize]) -> Result<Option<Ellipsoid>, Error>
+    uses alloc;
+
+/// The squared distance `|L^-1 (z_i - centre)|^2` of every row, and infinity where that
+/// overflows.
+pub fn squared_distances(z: &Matrix, centre: &[f64], factor: &Matrix) -> Result<Vec<f64>, Error>
+    uses alloc
+    ensures match result {
+        Ok(v) => v.len() == z.rows,
+        Err(_) => true,
+    };
+
+/// The rows of the `h` smallest numbers in increasing order of the rows. Of equal numbers the
+/// lowest rows are taken. `Error::Domain` unless `1 <= h <= d.len()`. The numbers are not NaN.
+pub fn closest(d: &[f64], h: usize) -> Result<Vec<usize>, Error>
+    uses alloc
+    ensures match result {
+        Ok(v) => within(v@, d.len()),
+        Err(_) => true,
+    };

@@ -1,0 +1,209 @@
+use ml_buffer::Buffer;
+use ml_text::{Span, equal, is_digit};
+use ml_vec::{copied, push};
+
+/// A selector between two commas.
+#[derive(Copy)]
+struct Selector {
+    /// All of it, and the name before the first `@`.
+    whole: Span,
+    name: Span,
+    /// The number after the `@`, when it has one.
+    ordinal: Option<u64>,
+    /// Whether an `@` is followed by something that is no number.
+    broken: bool,
+}
+
+/// Append `s` as Rust prints a text in quotes for a programmer. Characters outside of ASCII are
+/// taken to be printable.
+fn put_quoted(b: &mut Buffer, s: &[u8])
+    uses alloc
+{
+    b.byte(34);
+    for i in 0..s.len() {
+        let c = s[i];
+        if c == 34 || c == 92 {
+            b.byte(92);
+            b.byte(c);
+        } else if c == 9 {
+            b.text("\\t");
+        } else if c == 10 {
+            b.text("\\n");
+        } else if c == 13 {
+            b.text("\\r");
+        } else if c == 0 {
+            b.text("\\0");
+        } else if c < 32 || c == 127 {
+            b.text("\\u{");
+            b.hex(c as u64, 1);
+            b.byte(125);
+        } else {
+            b.byte(c);
+        }
+    }
+    b.byte(34);
+}
+
+/// The place of the first byte `c` from `from` on, or the end.
+fn find(s: &[u8], from: usize, c: u8) -> usize
+    requires from <= s.len()
+    ensures from <= result && result <= s.len()
+{
+    let mut i = from;
+    while i < s.len() && s[i] != c
+        invariant from <= i && i <= s.len()
+        decreases s.len() - i
+    {
+        i += 1;
+    }
+    i
+}
+
+/// The number that a text of digits stands for.
+fn number(s: &[u8]) -> Option<u64> {
+    if s.len() == 0 {
+        return None;
+    }
+    let mut n: u64 = 0;
+    for i in 0..s.len() {
+        if !is_digit(s[i]) {
+            return None;
+        }
+        let digit = (s[i] & 15) as u64;
+        if n > (u64::MAX - digit) / 10 {
+            return None;
+        }
+        n = n * 10 + digit;
+    }
+    Some(n)
+}
+
+/// The selector that starts at `from`.
+fn selector(list: &[u8], from: usize) -> Selector
+    requires from <= list.len()
+    ensures result.whole.start == from
+        && result.whole.start <= result.name.end
+        && result.name.start == from
+        && result.name.end <= result.whole.end
+        && result.whole.end <= list.len()
+{
+    let end = find(&list, from, 44);
+    let at = find(&list, from, 64);
+    if at >= end {
+        return Selector {
+            whole: Span { start: from, end: end },
+            name: Span { start: from, end: end },
+            ordinal: None,
+            broken: false,
+        };
+    }
+    let n = number(&list[at + 1..end]);
+    Selector {
+        whole: Span { start: from, end: end },
+        name: Span { start: from, end: at },
+        ordinal: n,
+        broken: n == None,
+    }
+}
+
+fn refuse(why: &mut Buffer, before: &[u8], list: &[u8], x: Span)
+    uses alloc
+    requires x.start <= x.end && x.end <= list.len()
+{
+    why.text(&before);
+    put_quoted(&mut why, &list[x.start..x.end]);
+}
+
+/// Mark the proposals of one selector. False when the list is refused.
+fn mark(p: &Proposals, list: &[u8], x: Selector, keep: &mut Vec<bool>, why: &mut Buffer) -> bool
+    uses alloc
+    requires x.whole.start <= x.whole.end
+        && x.whole.end <= list.len()
+        && x.name.start <= x.name.end
+        && x.name.end <= list.len()
+{
+    if x.broken {
+        refuse(&mut why, "invalid schedule ordinal in ", &list, x.whole);
+        return false;
+    }
+    let mut seen: u64 = 0;
+    let mut found = false;
+    for i in 0..p.families.len() {
+        if i < keep.len() && equal(&p.families[i], &list[x.name.start..x.name.end]) {
+            let wanted = match x.ordinal {
+                Some(n) => n == seen,
+                None => true,
+            };
+            if seen < u64::MAX {
+                seen += 1;
+            }
+            if wanted {
+                if keep[i] {
+                    refuse(&mut why, "overlapping schedule selector ", &list, x.whole);
+                    return false;
+                }
+                keep[i] = true;
+                found = true;
+            }
+        }
+    }
+    if !found {
+        refuse(&mut why, "no proposals for schedule family ", &list, x.whole);
+    }
+    found
+}
+
+/// The entries that are kept.
+fn kept(v: &[Vec<u8>], keep: &[bool]) -> Result<Vec<Vec<u8>>, Error>
+    uses alloc
+{
+    let mut out: Vec<Vec<u8>> = vec_new();
+    for i in 0..v.len() {
+        if i < keep.len() && keep[i] {
+            let one: Vec<u8> = copied(&v[i])?;
+            push(&mut out, one)?;
+        }
+    }
+    Ok(out)
+}
+
+pub fn retain(p: &mut Proposals, list: &[u8]) -> Result<Option<Vec<u8>>, Error> {
+    let done = selected(&mut p, &list);
+    match done {
+        Ok(reason) => Ok(reason),
+        Err(_) => Err(Error::Memory),
+    }
+}
+
+fn selected(p: &mut Proposals, list: &[u8]) -> Result<Option<Vec<u8>>, Error>
+    uses alloc
+{
+    let mut keep: Vec<bool> = vec_new();
+    for _ in 0..p.families.len() {
+        push(&mut keep, false)?;
+    }
+    let mut why = Buffer::new();
+    let mut from: usize = 0;
+    let mut more = true;
+    while more
+        invariant from <= list.len()
+        decreases if more { list.len() - from + 1 } else { 0 }
+    {
+        let x = selector(&list, from);
+        let fine = mark(&p, &list, x, &mut keep, &mut why);
+        if !fine {
+            let reason = why.finish()?;
+            return Ok(Some(reason));
+        }
+        if x.whole.end < list.len() {
+            from = x.whole.end + 1;
+        } else {
+            more = false;
+        }
+    }
+    let families = kept(&p.families, &keep)?;
+    let bodies = kept(&p.bodies, &keep)?;
+    p.families = families;
+    p.bodies = bodies;
+    Ok(None)
+}

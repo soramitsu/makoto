@@ -1,0 +1,285 @@
+use ml_draw::uniform_between;
+use ml_exp::exp;
+use ml_log::ln;
+use ml_matrix::{assemble, is_valid};
+use ml_pow::pow;
+use ml_real::is_finite;
+use ml_select_exact::whole;
+use ml_select_measure::larger_is_better;
+use ml_select_validate::validate;
+use ml_sum::{Pair, pair_div};
+use ml_vec::{filled, product, push, row_fits};
+
+const MOST_POINTS: usize = 1048576;
+
+/// Copy the scores of a point to its row, as far as both reach.
+fn put_scores(out: &mut [f64], cols: usize, point: usize, x: &[f64])
+    ensures out.len() == old(out).len()
+{
+    for i in 0..x.len()
+        invariant out.len() == old(out).len()
+    {
+        let at: usize = point *% cols +% i;
+        if i < cols && at < out.len() {
+            out[at] = x[i];
+        }
+    }
+}
+
+/// The best point, with the first of equal ones.
+fn best_of(mean: &[f64], undefined: &[usize], larger: bool) -> Option<usize> {
+    let mut best: Option<usize> = None;
+    let mut most = 0.0;
+    for k in 0..mean.len() {
+        if k < undefined.len() && undefined[k] == 0 && mean[k] == mean[k] {
+            let better = if larger { mean[k] > most } else { mean[k] < most };
+            if is_none(best) || better {
+                best = Some(k);
+                most = mean[k];
+            }
+        }
+    }
+    best
+}
+
+fn is_none(x: Option<usize>) -> bool {
+    match x {
+        None => true,
+        Some(_) => false,
+    }
+}
+
+pub fn search<M: Model + Tunable, P: Plan>(
+    model: &mut M,
+    plan: &P,
+    truth: &[f64],
+    kind: Measure,
+    points: &Matrix,
+) -> Result<Trials, Error> {
+    if !is_valid(&points) {
+        return Err(Error::Shape);
+    }
+    let folds = plan.splits();
+    if points.rows == 0 || folds == 0 {
+        return Err(Error::Domain);
+    }
+    let mut scores: Vec<f64> = match product(points.rows, folds) {
+        None => {
+            return Err(Error::Limit);
+        }
+        Some(n) => filled(n, 0.0)?,
+    };
+    let mut mean: Vec<f64> = vec_new();
+    let mut spread: Vec<f64> = vec_new();
+    let mut undefined: Vec<usize> = vec_new();
+    for k in 0..points.rows {
+        let point = ml_matrix::row(&points, k)?;
+        model.set(&point)?;
+        let v = validate(&mut model, &plan, &truth, kind)?;
+        put_scores(&mut scores, folds, k, &v.scores);
+        push(&mut mean, v.mean)?;
+        push(&mut spread, v.spread)?;
+        push(&mut undefined, v.undefined)?;
+    }
+    let best = best_of(&mean, &undefined, larger_is_better(kind));
+    let m = ml_matrix::from_vec(scores, points.rows, folds)?;
+    Ok(Trials { scores: m, mean: mean, spread: spread, undefined: undefined, best: best })
+}
+
+/// The number of combinations, or one more than the limit when there are more.
+fn combinations(axes: &[Vec<f64>]) -> usize {
+    let mut n: usize = 1;
+    for j in 0..axes.len()
+        invariant n <= 1048576
+    {
+        let m: usize = axes[j].len();
+        if m > MOST_POINTS || n * m > MOST_POINTS {
+            return MOST_POINTS + 1;
+        }
+        n = n * m;
+    }
+    n
+}
+
+/// The values of point `k`: its digits in a number system with the lengths of the axes as bases,
+/// the last one first.
+fn put_point(axes: &[Vec<f64>], k: usize, out: &mut [f64])
+    requires out.len() == axes.len()
+    ensures out.len() == axes.len()
+{
+    let mut rest: usize = k;
+    let n: usize = axes.len();
+    for i in 0..n
+        invariant out.len() == n && axes.len() == n
+    {
+        let j: usize = n - 1 - i;
+        let m: usize = axes[j].len();
+        if m > 0 {
+            out[j] = axes[j][rest % m];
+            rest = rest / m;
+        }
+    }
+}
+
+fn put_points(axes: &[Vec<f64>], rows: usize, out: &mut [f64])
+    requires out.len() == rows * axes.len()
+    ensures out.len() == old(out).len()
+{
+    let cols: usize = axes.len();
+    for k in 0..rows
+        invariant out.len() == rows * cols && cols == axes.len()
+    {
+        proof {
+            row_fits(k as int, rows as int, cols as int);
+        }
+        put_point(&axes, k, &mut out[k * cols..k * cols + cols]);
+    }
+}
+
+/// `assemble`, with what `grid` promises.
+fn as_points(data: Vec<f64>, rows: usize, cols: usize) -> Matrix
+    requires data.len() == rows * cols
+    ensures valid(result)
+    ensures result.cols == cols
+{
+    assemble(data, rows, cols)
+}
+
+/// The matrix of `rows` combinations.
+fn points_of(axes: &[Vec<f64>], rows: usize) -> Result<Matrix, Error>
+    uses alloc
+    ensures match result {
+        Ok(m) => valid(m),
+        Err(_) => true,
+    }
+    ensures match result {
+        Ok(m) => m.cols == axes.len(),
+        Err(_) => true,
+    }
+{
+    match product(rows, axes.len()) {
+        None => Err(Error::Limit),
+        Some(size) => {
+            let mut data = filled(size, 0.0)?;
+            put_points(&axes, rows, &mut data);
+            Ok(as_points(data, rows, axes.len()))
+        }
+    }
+}
+
+pub fn grid(axes: &[Vec<f64>]) -> Result<Matrix, Error> {
+    let rows = combinations(&axes);
+    if rows > MOST_POINTS {
+        return Err(Error::Limit);
+    }
+    points_of(&axes, rows)
+}
+
+/// `low^u high^t`, where `u` and `t` are quotients whose sum is 1.
+fn between(low: f64, high: f64, u: Pair, t: Pair) -> f64 {
+    // The low parts are the errors of rounding the quotients.
+    let v = pow(low, u.hi) * pow(high, t.hi);
+    v + v * (u.lo * ln(low) + t.lo * ln(high))
+}
+
+/// Value `i` of `last + 1`.
+fn step(low: f64, high: f64, logarithmic: bool, i: usize, last: usize) -> f64
+    requires i <= last
+{
+    if i == 0 {
+        return low;
+    }
+    if i == last {
+        return high;
+    }
+    let n = whole(last as u64);
+    let t = pair_div(whole(i as u64), n);
+    let u = pair_div(whole((last - i) as u64), n);
+    if logarithmic { between(low, high, u, t) } else { low * u.hi + high * t.hi }
+}
+
+fn put_steps(low: f64, high: f64, logarithmic: bool, out: &mut [f64])
+    requires out.len() >= 1
+    ensures out.len() == old(out).len()
+{
+    let last: usize = out.len() - 1;
+    for i in 0..out.len()
+        invariant out.len() == last + 1
+    {
+        out[i] = step(low, high, logarithmic, i, last);
+    }
+}
+
+pub fn steps(low: f64, high: f64, count: usize, logarithmic: bool) -> Result<Vec<f64>, Error> {
+    if count < 2 || !is_finite(low) || !is_finite(high) {
+        return Err(Error::Domain);
+    }
+    if logarithmic && !(low > 0.0 && high > 0.0) {
+        return Err(Error::Domain);
+    }
+    let mut out = filled(count, 0.0)?;
+    put_steps(low, high, logarithmic, &mut out);
+    Ok(out)
+}
+
+fn drawable(x: Range) -> bool {
+    let gap = x.high - x.low;
+    x.low < x.high && is_finite(x.low) && is_finite(gap) && (!x.logarithmic || x.low > 0.0)
+}
+
+fn all_drawable(ranges: &[Range]) -> bool {
+    for j in 0..ranges.len() {
+        if !drawable(ranges[j]) {
+            return false;
+        }
+    }
+    true
+}
+
+fn drawn(x: Range, r: &mut Rng) -> f64 {
+    if !x.logarithmic {
+        let u = uniform_between(&mut r, x.low, x.high);
+        return u;
+    }
+    let low = ln(x.low);
+    let high = ln(x.high);
+    if !(low < high) {
+        return x.low;
+    }
+    let l = uniform_between(&mut r, low, high);
+    // The exponential of a rounded logarithm can pass the ends.
+    let v = exp(l);
+    if v < x.low {
+        return x.low;
+    }
+    if v > x.high { x.high } else { v }
+}
+
+fn draw_points(ranges: &[Range], r: &mut Rng, out: &mut [f64])
+    ensures out.len() == old(out).len()
+{
+    let n: usize = ranges.len();
+    if n == 0 {
+        return;
+    }
+    for i in 0..out.len()
+        invariant out.len() == old(out).len() && n == ranges.len() && n > 0
+    {
+        let v = drawn(ranges[i % n], &mut r);
+        out[i] = v;
+    }
+}
+
+pub fn random_points(ranges: &[Range], count: usize, r: &mut Rng) -> Result<Matrix, Error> {
+    if !all_drawable(&ranges) {
+        return Err(Error::Domain);
+    }
+    match product(count, ranges.len()) {
+        None => Err(Error::Limit),
+        Some(size) => {
+            let mut data = filled(size, 0.0)?;
+            draw_points(&ranges, &mut r, &mut data);
+            Ok(assemble(data, count, ranges.len()))
+        }
+    }
+}

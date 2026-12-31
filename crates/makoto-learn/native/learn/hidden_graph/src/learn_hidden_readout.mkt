@@ -1,0 +1,221 @@
+use learn_failure::{plain, put};
+use learn_graph_layer::clip;
+use ml_error::Error;
+use ml_sort::argsort;
+
+const WEIGHTS: [i32; 5] = [0, 1, -1, 2, -2];
+
+pub fn dot(w: Vector, x: Vector) -> i32 {
+    w[0] *% x[0] +% w[1] *% x[1] +% w[2] *% x[2] +% w[3] *% x[3]
+}
+
+fn magnitude(x: i32) -> u32
+    ensures x == 0 ==> result == 0
+{
+    if x < 0 {
+        return (0i32 -% x) as% u32;
+    }
+    x as% u32
+}
+
+pub fn cost(weights: Vector, bias: i32) -> u32 {
+    magnitude(weights[0])
+        +% magnitude(weights[1])
+        +% magnitude(weights[2])
+        +% magnitude(weights[3])
+        +% magnitude(bias)
+}
+
+fn combinations(width: usize) -> usize
+    ensures result <= 625
+{
+    match width {
+        0 => 1,
+        1 => 5,
+        2 => 25,
+        3 => 125,
+        _ => 625,
+    }
+}
+
+/// Combination `i`: digit `c` in base 5 chooses the weight of channel `c`.
+fn combination(i: usize, width: usize) -> Vector {
+    let mut w: Vector = [0, 0, 0, 0];
+    let mut code: usize = i;
+    for c in 0..4usize {
+        if c < width {
+            w[c] = WEIGHTS[code % 5];
+            code = code / 5;
+        }
+    }
+    w
+}
+
+pub fn readouts(width: usize) -> Result<Vec<Vector>, Failure> {
+    if width > MAX_WIDTH {
+        return Err(plain(Error::Domain));
+    }
+    let mut costs: Vec<u64> = vec_new();
+    for i in 0..combinations(width) {
+        put(&mut costs, cost(combination(i, width), 0) as u64)?;
+    }
+    let sorted = match argsort(&costs) {
+        Ok(v) => v,
+        Err(e) => {
+            return Err(plain(e));
+        }
+    };
+    let mut out: Vec<Vector> = vec_new();
+    for k in 0..sorted.len() {
+        if k < sorted.len() {
+            put(&mut out, combination(sorted[k], width))?;
+        }
+    }
+    Ok(out)
+}
+
+fn clamped(x: i32, low: i32, high: i32) -> i32 {
+    if x < low { low } else if x > high { high } else { x }
+}
+
+/// What the targets ask of the bias of one candidate.
+#[derive(Copy)]
+struct Demand {
+    lower: i32,
+    upper: i32,
+    /// The residuals of the targets strictly between 0 and 255, and their number.
+    sum: i64,
+    count: i64,
+}
+
+/// Each interior label determines the bias exactly. Endpoints impose one-sided bounds. `None`
+/// when no bias is exact and `exact` asks for one.
+fn demand(states: &[Vector], labels: &[u8], w: Vector, exact: bool) -> Option<Demand> {
+    let mut lower: i32 = -255;
+    let mut upper: i32 = 255;
+    let mut sum: i64 = 0;
+    let mut count: i64 = 0;
+    for i in 0..states.len() {
+        if i < labels.len() {
+            let y: u8 = labels[i];
+            let residual: i32 = (y as i32) -% dot(w, states[i]);
+            if y > 0 && residual > lower {
+                lower = residual;
+            }
+            if y < 255 && residual < upper {
+                upper = residual;
+            }
+            if lower > upper && exact {
+                return None;
+            }
+            if y > 0 && y < 255 {
+                sum = sum +% (residual as i64);
+                count = count +% 1;
+            }
+        }
+    }
+    Some(Demand { lower: lower, upper: upper, sum: sum, count: count })
+}
+
+/// Zero when some bias is exact, or the mean residual over the unsaturated labels.
+fn offset(d: Demand) -> i32 {
+    if d.count > 0 {
+        let mean: i64 = d.sum / d.count;
+        return if mean < -255 { -255 } else if mean > 255 { 255 } else { mean as i32 };
+    }
+    clamped((d.lower +% d.upper) / 2, -255, 255)
+}
+
+#[derive(Copy)]
+struct Loss {
+    squared: u64,
+    max: u8,
+    cost: u32,
+}
+
+fn less(a: Loss, b: Loss) -> bool
+    ensures b.squared < a.squared ==> !result
+{
+    if a.squared != b.squared {
+        return a.squared < b.squared;
+    }
+    if a.max != b.max {
+        return a.max < b.max;
+    }
+    a.cost < b.cost
+}
+
+/// The loss of one readout. The sum stops when it passes `limit`.
+fn measured(states: &[Vector], labels: &[u8], w: Vector, bias: i32, limit: u64) -> Loss {
+    let mut squared: u64 = 0;
+    let mut max: u8 = 0;
+    for i in 0..states.len() {
+        if i < labels.len() {
+            let y: u8 = clip(dot(w, states[i]) +% bias);
+            let d: u8 = if y < labels[i] { labels[i] - y } else { y - labels[i] };
+            squared = squared +% (d as u64) *% (d as u64);
+            if d > max {
+                max = d;
+            }
+            if squared > limit {
+                break;
+            }
+        }
+    }
+    Loss { squared: squared, max: max, cost: cost(w, bias) }
+}
+
+/// The best readout so far.
+#[derive(Copy)]
+struct Best {
+    loss: Loss,
+    weights: Vector,
+    bias: i32,
+}
+
+/// The better one of a readout and the best so far.
+fn compared(best: Best, states: &[Vector], labels: &[u8], w: Vector, bias: i32) -> Best {
+    let loss = measured(&states, &labels, w, bias, best.loss.squared);
+    if less(loss, best.loss) { Best { loss: loss, weights: w, bias: bias } } else { best }
+}
+
+/// The better one of a candidate with its best bias and the best so far.
+fn tried(best: Best, states: &[Vector], labels: &[u8], w: Vector) -> Best {
+    let d = match demand(&states, &labels, w, best.loss.squared == 0) {
+        Some(v) => v,
+        None => {
+            return best;
+        }
+    };
+    if d.lower <= d.upper {
+        let bias: i32 = clamped(0, d.lower, d.upper);
+        let loss = Loss { squared: 0, max: 0, cost: cost(w, bias) };
+        return if less(loss, best.loss) {
+            Best { loss: loss, weights: w, bias: bias }
+        } else {
+            best
+        };
+    }
+    // For inexact models consider the mean residual and zero.
+    let mean: i32 = offset(d);
+    let first = compared(best, &states, &labels, w, mean);
+    if mean == 0 {
+        return first;
+    }
+    compared(first, &states, &labels, w, 0)
+}
+
+pub fn fit_head(states: &[Vector], labels: &[u8], candidates: &[Vector]) -> Head {
+    let most = Loss { squared: u64::MAX, max: 255, cost: u32::MAX };
+    let mut best = Best { loss: most, weights: [0, 0, 0, 0], bias: 0 };
+    for k in 0..candidates.len()
+        invariant candidates.len() == 0 ==> best.loss.squared == u64::MAX
+    {
+        let w: Vector = candidates[k];
+        if best.loss.squared == 0 && best.loss.cost <= cost(w, 0) {
+            break;
+        }
+        best = tried(best, &states, &labels, w);
+    }
+    Head { weights: best.weights, bias: best.bias, squared: best.loss.squared, max: best.loss.max }
+}

@@ -1,0 +1,495 @@
+// Checks of `ml_series_change`. With an argument the program runs its own checks: refusals, how often
+// planted changes are found and how closely, and how often a series without a change is said to have
+// one. Without an argument it answers the requests of `verify.py`.
+
+mod ml_buffer;
+mod ml_check;
+mod ml_draw;
+mod ml_error;
+mod ml_exp;
+mod ml_extended;
+mod ml_infer;
+mod ml_infer_band;
+mod ml_infer_names;
+mod ml_infer_tail;
+mod ml_log;
+mod ml_random;
+mod ml_real;
+mod ml_series_change;
+mod ml_series_cusum;
+mod ml_series_segments;
+mod ml_series_testing;
+mod ml_stats;
+mod ml_stats_moments;
+mod ml_stats_quantile;
+mod ml_stats_sums;
+mod ml_sum;
+mod ml_vec;
+
+use ml_buffer::Buffer;
+use ml_check::Report;
+use ml_draw::normal;
+use ml_error::Error;
+use ml_infer::{Caution, Kind, Reference, Test};
+use ml_random::{Rng, seeded};
+use ml_real::{INFINITY, NAN};
+use ml_series_change::{Rule, Segments, best_segments, noise_deviation, penalty, split_segments};
+use ml_series_cusum::{Cusum, cusum_mean, cusum_mean_test, cusum_variance, cusum_variance_test};
+use ml_series_segments::Shift;
+use ml_series_testing::{
+    Request,
+    at_end,
+    count_of,
+    number_of,
+    print_line,
+    read_input,
+    show_counts,
+    show_error,
+    show_number,
+    show_numbers,
+    take_request,
+};
+use ml_vec::push;
+
+fn main() -> u8
+    uses io, alloc, env
+{
+    let mut text = [0u8; 1024];
+    let length = os_arg(1, &mut text);
+    if length == -2 {
+        let done = serve();
+        return match done {
+            Ok(_) => 0,
+            Err(_) => 9,
+        };
+    }
+    let mut r = Report::new();
+    let done = checks(&mut r);
+    match done {
+        Ok(_) => {}
+        Err(_) => r.expect("no error", false),
+    }
+    r.finish()
+}
+
+fn serve() -> Result<(), Error>
+    uses io, alloc
+{
+    let mut input = read_input()?;
+    for _k in 0..u64::MAX {
+        if at_end(&input) {
+            break;
+        }
+        let q = take_request(&mut input)?;
+        let mut b = Buffer::new();
+        let done = answer(&mut b, &q);
+        match done {
+            Ok(_) => print_line(b)?,
+            Err(e) => {
+                let mut c = Buffer::new();
+                show_error(&mut c, e);
+                print_line(c)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+// Requests
+
+fn shift_of(k: usize, noise: f64) -> Shift {
+    if k == 0 {
+        return Shift::Mean(noise);
+    }
+    if k == 1 { Shift::Variance } else { Shift::Both }
+}
+
+fn show_segments(b: &mut Buffer, s: &Segments) -> Result<(), Error>
+    uses alloc
+{
+    let mut places: Vec<usize> = vec_new();
+    let mut numbers: Vec<f64> = vec_new();
+    for i in 0..s.segments.len() {
+        let g = s.segments[i];
+        push(&mut places, g.start)?;
+        push(&mut places, g.end)?;
+        push(&mut places, g.count)?;
+        push(&mut numbers, g.mean)?;
+        push(&mut numbers, g.deviation)?;
+    }
+    show_counts(&mut b, &places);
+    show_numbers(&mut b, &numbers);
+    show_number(&mut b, s.cost);
+    Ok(())
+}
+
+fn show_cusum(b: &mut Buffer, c: &Cusum)
+    uses alloc
+{
+    show_numbers(&mut b, &c.path);
+    show_number(&mut b, c.statistic);
+    show_number(&mut b, c.p_value);
+    let place = [c.place];
+    show_counts(&mut b, &place);
+}
+
+/// The name of the test is printed as the number 1 or 2, and another one as 0.
+fn show_shared(b: &mut Buffer, t: &Test)
+    uses alloc
+{
+    let name = match t.kind {
+        Kind::CusumMean => 1.0,
+        Kind::CusumVariance => 2.0,
+        _ => 0.0,
+    };
+    let reference = match t.reference {
+        Reference::Kolmogorov => 1.0,
+        _ => 0.0,
+    };
+    let careful = match t.caution {
+        Caution::Clear => 0.0,
+        Caution::SmallSample => 1.0,
+        _ => 2.0,
+    };
+    let v = [name, t.statistic, t.p_value, t.estimate, reference, careful];
+    show_numbers(&mut b, &v);
+    show_number(&mut b, t.ln_p);
+    let n = [t.first, t.missing];
+    show_counts(&mut b, &n);
+}
+
+fn answer(b: &mut Buffer, q: &Request) -> Result<(), Error>
+    uses alloc
+{
+    let c0 = count_of(&q, 0);
+    let c1 = count_of(&q, 1);
+    let shift = shift_of(c0, number_of(&q, 1));
+    let which = q.which;
+    if which == 1 {
+        let s = best_segments(&q.first, shift, number_of(&q, 0), c1)?;
+        return show_segments(&mut b, &s);
+    }
+    if which == 2 {
+        let s = split_segments(&q.first, shift, number_of(&q, 0), c1, count_of(&q, 2))?;
+        return show_segments(&mut b, &s);
+    }
+    if which == 3 {
+        let c = if c0 == 0 { cusum_mean(&q.first)? } else { cusum_variance(&q.first)? };
+        show_cusum(&mut b, &c);
+        let t = if c0 == 0 { cusum_mean_test(&q.first)? } else { cusum_variance_test(&q.first)? };
+        show_shared(&mut b, &t);
+        return Ok(());
+    }
+    if which == 4 {
+        show_number(&mut b, noise_deviation(&q.first)?);
+        return Ok(());
+    }
+    show_number(&mut b, penalty(Rule::Akaike, shift, c1));
+    show_number(&mut b, penalty(Rule::HannanQuinn, shift, c1));
+    show_number(&mut b, penalty(Rule::Schwarz, shift, c1));
+    Ok(())
+}
+
+// Refusals
+
+/// 0 for a result, 1 for `Domain`, 2 for `Shape` and 3 for another error.
+fn code<T>(r: Result<T, Error>) -> u8 {
+    match r {
+        Ok(_) => 0,
+        Err(e) => match e {
+            Error::Domain => 1,
+            Error::Shape => 2,
+            _ => 3,
+        },
+    }
+}
+
+fn refusals(r: &mut Report) -> Result<(), Error>
+    uses io, alloc
+{
+    let good = [1.0, 2.0, 1.5, 6.0, 7.0, 6.5];
+    let gap = [NAN, 2.0, 1.5, NAN, 7.0, 6.5];
+    let infinite = [1.0, 2.0, 1.5, INFINITY, 7.0, 6.5];
+    let same = [2.0, 2.0, 2.0, NAN];
+    let none: [f64; 0] = [];
+    let one = Shift::Mean(1.0);
+    r.expect("segments", code(best_segments(&good, one, 3.0, 1)) == 0);
+    r.expect("segments with gaps", code(best_segments(&gap, one, 3.0, 1)) == 0);
+    r.expect("no values", code(best_segments(&none, one, 3.0, 1)) == 1);
+    r.expect("an infinity", code(best_segments(&infinite, one, 3.0, 1)) == 1);
+    r.expect("a constant series", code(best_segments(&same, one, 3.0, 1)) == 1);
+    r.expect("no noise", code(best_segments(&good, Shift::Mean(0.0), 3.0, 1)) == 1);
+    r.expect("noise of NaN", code(best_segments(&good, Shift::Mean(NAN), 3.0, 1)) == 1);
+    r.expect("a negative penalty", code(best_segments(&good, one, -1.0, 1)) == 1);
+    r.expect("a penalty of NaN", code(best_segments(&good, one, NAN, 1)) == 1);
+    r.expect("an endless penalty", code(best_segments(&good, one, INFINITY, 1)) == 1);
+    r.expect("segments without values", code(best_segments(&good, one, 3.0, 0)) == 1);
+    r.expect("segments longer than the series", code(best_segments(&good, one, 3.0, 7)) == 1);
+    r.expect("a variance of one value", code(best_segments(&good, Shift::Both, 3.0, 1)) == 1);
+    r.expect("a variance of two values", code(best_segments(&good, Shift::Both, 3.0, 2)) == 0);
+    r.expect("a negative penalty", code(split_segments(&good, one, -1.0, 1, 5)) == 1);
+    r.expect("an infinity", code(split_segments(&infinite, one, 3.0, 1, 5)) == 1);
+    r.expect("splits", code(split_segments(&good, one, 3.0, 1, 5)) == 0);
+    r.expect("sums of an infinity", code(cusum_mean(&infinite)) == 1);
+    r.expect("sums of a constant", code(cusum_mean(&same)) == 1);
+    r.expect("sums of nothing", code(cusum_mean(&none)) == 1);
+    let even = [1.0, -1.0, 1.0, -1.0];
+    r.expect("the same squares", code(cusum_variance(&even)) == 1);
+    r.expect("noise of nothing", code(noise_deviation(&none)) == 1);
+    let alone = [1.0, NAN, 3.0, NAN];
+    r.expect("no neighbours", code(noise_deviation(&alone)) == 1);
+    r.expect("noise of an infinity", code(noise_deviation(&infinite)) == 1);
+    Ok(())
+}
+
+// Planted changes
+
+/// Print a name and a share or another number with four decimals.
+fn tell(name: &[u8], x: f64) -> Result<(), Error>
+    uses io, alloc
+{
+    let mut b = Buffer::new();
+    b.text(&name);
+    b.byte(32);
+    b.fixed(f64_floor(x * 10000.0 + 0.5) as% i64, 4);
+    print_line(b)
+}
+
+/// A series whose mean is `m[j]` and whose deviation is `d[j]` in the part `j` of parts of `size`
+/// steps, with noise that keeps the share `memory` of the last step's.
+fn plant(size: usize, m: &[f64], d: &[f64], memory: f64, g: &mut Rng) -> Result<Vec<f64>, Error>
+    uses alloc
+{
+    let mut out: Vec<f64> = vec_new();
+    let fresh = f64_sqrt(1.0 - memory * memory);
+    let mut e = normal(&mut g);
+    for j in 0..m.len() {
+        for _i in 0..size {
+            let z = normal(&mut g);
+            e = memory * e + fresh * z;
+            push(&mut out, m[j] + (if j < d.len() { d[j] } else { 1.0 }) * e)?;
+        }
+    }
+    Ok(out)
+}
+
+/// What was found of changes at every `size`-th step.
+#[derive(Copy)]
+struct Found {
+    /// Series with exactly as many changes as planted.
+    right: f64,
+    /// Planted changes with one found not more than 5 steps away.
+    near: f64,
+    /// Planted changes found at exactly the right step.
+    exact: f64,
+    /// Changes found that are more than 5 steps from any planted one.
+    false_ones: f64,
+}
+
+fn distance(a: usize, b: usize) -> usize {
+    if a > b { a - b } else { b - a }
+}
+
+fn compare(f: Found, s: &Segments, size: usize, parts: usize) -> Found {
+    let mut out = f;
+    if s.segments.len() == parts {
+        out.right = out.right + 1.0;
+    }
+    for j in 0..parts {
+        let place = j *% size;
+        let mut best = usize::MAX;
+        for i in 0..s.segments.len() {
+            if i > 0 && distance(s.segments[i].start, place) < best {
+                best = distance(s.segments[i].start, place);
+            }
+        }
+        if j > 0 {
+            out.near = out.near + (if best <= 5 { 1.0 } else { 0.0 });
+            out.exact = out.exact + (if best == 0 { 1.0 } else { 0.0 });
+        }
+    }
+    for i in 0..s.segments.len() {
+        let mut best = usize::MAX;
+        for j in 0..parts {
+            if j > 0 && distance(s.segments[i].start, j *% size) < best {
+                best = distance(s.segments[i].start, j *% size);
+            }
+        }
+        if i > 0 && best > 5 {
+            out.false_ones = out.false_ones + 1.0;
+        }
+    }
+    out
+}
+
+/// The shares over `rounds` series.
+fn show_found(name: &[u8], f: Found, rounds: usize, parts: usize) -> Result<Found, Error>
+    uses io, alloc
+{
+    let m = rounds as% f64;
+    let all = m * (parts as% f64 - 1.0);
+    let r = Found {
+        right: f.right / m,
+        near: f.near / all,
+        exact: f.exact / all,
+        false_ones: f.false_ones / m,
+    };
+    title(&name);
+    tell("    series with the right number of changes:", r.right)?;
+    tell("    changes found within 5 steps:", r.near)?;
+    tell("    changes found at the very step:", r.exact)?;
+    tell("    changes found elsewhere, for each series:", r.false_ones)?;
+    Ok(r)
+}
+
+struct Two {
+    best: Found,
+    split: Found,
+}
+
+fn recover(size: usize, m: &[f64], d: &[f64], shift: usize, rounds: usize) -> Result<Two, Error>
+    uses io, alloc
+{
+    let mut g = seeded(101);
+    let none = Found { right: 0.0, near: 0.0, exact: 0.0, false_ones: 0.0 };
+    let mut a = none;
+    let mut b = none;
+    let parts = m.len();
+    for _k in 0..rounds {
+        let xs = plant(size, &m, &d, 0.0, &mut g)?;
+        let s = if shift == 0 { Shift::Mean(noise_deviation(&xs)?) } else { shift_of(shift, 1.0) };
+        let p = penalty(Rule::Schwarz, s, xs.len());
+        let u = best_segments(&xs, s, p, 5)?;
+        let v = split_segments(&xs, s, p, 5, xs.len())?;
+        a = compare(a, &u, size, parts);
+        b = compare(b, &v, size, parts);
+    }
+    let x = show_found("  the best segmentation", a, rounds, parts)?;
+    let y = show_found("  one split after another", b, rounds, parts)?;
+    Ok(Two { best: x, split: y })
+}
+
+/// The shares of series of 200 steps without a change in which one is found.
+fn alarms(r: &mut Report, memory: f64, rounds: usize) -> Result<(), Error>
+    uses io, alloc
+{
+    let mut g = seeded(103);
+    let mut found = [0.0; 9];
+    let mut sums = [0.0; 2];
+    let zero = [0.0];
+    let one = [1.0];
+    for _k in 0..rounds {
+        let xs = plant(200, &zero, &one, memory, &mut g)?;
+        for j in 0..9usize {
+            let s = shift_of(j / 3, 1.0);
+            let s = if j / 3 == 0 { Shift::Mean(noise_deviation(&xs)?) } else { s };
+            let rule = if j % 3 == 0 {
+                Rule::Akaike
+            } else {
+                if j % 3 == 1 { Rule::HannanQuinn } else { Rule::Schwarz }
+            };
+            let c = best_segments(&xs, s, penalty(rule, s, 200), 5)?;
+            if c.segments.len() > 1 {
+                found[j] = found[j] + 1.0;
+            }
+        }
+        if cusum_mean(&xs)?.p_value < 0.05 {
+            sums[0] = sums[0] + 1.0;
+        }
+        if cusum_variance(&xs)?.p_value < 0.05 {
+            sums[1] = sums[1] + 1.0;
+        }
+    }
+    let m = rounds as% f64;
+    tell("  mean, Akaike:", found[0] / m)?;
+    tell("  mean, Hannan and Quinn:", found[1] / m)?;
+    tell("  mean, Schwarz:", found[2] / m)?;
+    tell("  variance, Akaike:", found[3] / m)?;
+    tell("  variance, Hannan and Quinn:", found[4] / m)?;
+    tell("  variance, Schwarz:", found[5] / m)?;
+    tell("  both, Akaike:", found[6] / m)?;
+    tell("  both, Hannan and Quinn:", found[7] / m)?;
+    tell("  both, Schwarz:", found[8] / m)?;
+    tell("  cumulative sums, mean, level 0.05:", sums[0] / m)?;
+    tell("  cumulative sums, variance, level 0.05:", sums[1] / m)?;
+    if memory == 0.0 {
+        r.expect("few alarms of the mean", found[2] / m < 0.12);
+        r.expect("few alarms of the variance", found[5] / m < 0.12);
+        r.expect("few alarms of both", found[8] / m < 0.12);
+        r.expect("the level of the sums", sums[0] / m < 0.055 && sums[1] / m < 0.055);
+        r.expect("the level is used", sums[0] / m > 0.025 && sums[1] / m > 0.02);
+    } else {
+        r.expect("a memory passes for changes", found[2] / m > 0.3);
+    }
+    Ok(())
+}
+
+/// How often cumulative sums find one change in the middle of 200 steps, and how closely.
+fn one_change(r: &mut Report, rounds: usize) -> Result<(), Error>
+    uses io, alloc
+{
+    let mut g = seeded(107);
+    let up = [0.0, 1.0];
+    let same = [1.0, 1.0];
+    let still = [0.0, 0.0];
+    let wide = [1.0, 2.0];
+    let mut a = 0.0;
+    let mut b = 0.0;
+    let mut c = 0.0;
+    let mut d = 0.0;
+    for _k in 0..rounds {
+        let xs = plant(100, &up, &same, 0.0, &mut g)?;
+        let u = cusum_mean(&xs)?;
+        a = a + (if u.p_value < 0.05 { 1.0 } else { 0.0 });
+        b = b + (if distance(u.place, 100) <= 5 { 1.0 } else { 0.0 });
+        let ys = plant(100, &still, &wide, 0.0, &mut g)?;
+        let v = cusum_variance(&ys)?;
+        c = c + (if v.p_value < 0.05 { 1.0 } else { 0.0 });
+        d = d + (if distance(v.place, 100) <= 5 { 1.0 } else { 0.0 });
+    }
+    let m = rounds as% f64;
+    tell("  mean up by 1, found:", a / m)?;
+    tell("  mean up by 1, within 5 steps:", b / m)?;
+    tell("  deviation from 1 to 2, found:", c / m)?;
+    tell("  deviation from 1 to 2, within 5 steps:", d / m)?;
+    r.expect("a change of the mean", a / m > 0.95 && b / m > 0.6);
+    r.expect("a change of the variance", c / m > 0.8 && d / m > 0.4);
+    Ok(())
+}
+
+fn title(text: &[u8])
+    uses io
+{
+    print_bytes(&text);
+    println();
+}
+
+fn checks(r: &mut Report) -> Result<(), Error>
+    uses io, alloc
+{
+    refusals(&mut r)?;
+    let rounds: usize = 2000;
+    title("a change found in 200 independent normal values without one, 2,000 series");
+    alarms(&mut r, 0.0, rounds)?;
+    title("the same when each value keeps 0.3 of the last one");
+    alarms(&mut r, 0.3, rounds)?;
+    title("one change after 100 of 200 steps, cumulative sums, 2,000 series");
+    one_change(&mut r, rounds)?;
+    let ones = [1.0, 1.0, 1.0, 1.0, 1.0];
+    let zeros = [0.0, 0.0, 0.0, 0.0, 0.0];
+    title("means of 0, 2, 0, 3 and 1 in parts of 60 steps, deviation 1, 2,000 series");
+    let means = [0.0, 2.0, 0.0, 3.0, 1.0];
+    let a = recover(60, &means, &ones, 0, rounds)?;
+    title("deviations of 1, 3, 1, 2 and 0.5 in parts of 100 steps, 2,000 series");
+    let wide = [1.0, 3.0, 1.0, 2.0, 0.5];
+    let b = recover(100, &zeros, &wide, 1, rounds)?;
+    title("means of 0, 2, 2, 0 and 0 with deviations of 1, 1, 3, 3 and 1, parts of 100 steps");
+    let other = [0.0, 2.0, 2.0, 0.0, 0.0];
+    let both = [1.0, 1.0, 3.0, 3.0, 1.0];
+    let c = recover(100, &other, &both, 2, rounds)?;
+    r.expect("changes of the mean", a.best.near > 0.95 && a.best.right > 0.85);
+    r.expect("changes of the variance", b.best.near > 0.7 && b.best.right > 0.8);
+    r.expect("changes of both", c.best.near > 0.6 && c.best.right > 0.6);
+    r.expect("the best is not worse", a.best.near >= a.split.near - 0.01);
+    Ok(())
+}

@@ -1,0 +1,319 @@
+use learn_failure::{cloned, plain};
+use learn_minimize_big_shared::word;
+use learn_minimize_block_costs::apart;
+use learn_minimize_block_number::{magnitude, step_size};
+use learn_minimize_block_table::lowered;
+use learn_minimize_neighbor::{lost, nearest_recent, window};
+use ml_real::{INFINITY, round};
+use ml_set::insert_at;
+
+/// Replace the coordinates of `x` by random ones.
+fn scramble(x: &mut [u128], spans: &[u128], rng: &mut u64, subset: bool) {
+    for j in 0..x.len() {
+        if j >= spans.len() {
+            return;
+        }
+        let mut keep: bool = false;
+        if subset {
+            let w: u128 = word(&mut rng);
+            keep = w % 2 == 0;
+        }
+        if !keep {
+            let high: u128 = word(&mut rng);
+            let low: u128 = word(&mut rng);
+            let bits: u128 = (high <<% 64) | low;
+            x[j] = if spans[j] == u128::MAX { bits } else { bits % (spans[j] + 1) };
+        }
+    }
+}
+
+pub fn perturb(model: &Surrogate, best: usize, rng: &mut u64, subset: bool) -> Result<
+    Vec<u128>,
+    Failure,
+> {
+    if best >= model.observations.len() {
+        return Err(lost());
+    }
+    let mut x = cloned(&model.observations[best].input)?;
+    scramble(&mut x, &model.spans, &mut rng, subset);
+    Ok(x)
+}
+
+pub fn explore_box(model: &Surrogate, best: usize, high: u128, rng: &mut u64) -> Result<
+    Option<Vec<u128>>,
+    Failure,
+> {
+    if best >= model.observations.len() {
+        return Err(lost());
+    }
+    let low: u128 = model.observations[best].value;
+    // Periodically use distance alone.
+    let explore: bool = model.observations.len() % 16 == 0;
+    let mut priority = -INFINITY;
+    let mut candidate: Option<Vec<u128>> = None;
+    for trial in 0..8u32 {
+        let x = perturb(&model, best, &mut rng, trial % 2 == 1)?;
+        let neighbor = nearest_recent(&model, best, &x);
+        if neighbor.distance != 0.0 {
+            let score = neighbor.priority(low, high, explore);
+            if score > priority {
+                priority = score;
+                candidate = Some(x);
+            }
+        }
+    }
+    Ok(candidate)
+}
+
+/// A measured cost at a coordinate of a line.
+#[derive(Copy)]
+struct Reading {
+    at: u128,
+    cost: u128,
+}
+
+/// Whether `a` and `b` agree in every coordinate besides `j`.
+fn on_line(a: &[u128], b: &[u128], j: usize) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    for i in 0..a.len() {
+        if i != j && a[i] != b[i] {
+            return false;
+        }
+    }
+    true
+}
+
+/// How many readings come before coordinate `at`.
+fn before(knots: &[Reading], at: u128) -> usize
+    ensures result <= knots.len()
+{
+    let mut n: usize = 0;
+    for i in 0..knots.len()
+        invariant n <= i
+    {
+        if knots[i].at < at {
+            n = n + 1;
+        }
+    }
+    n
+}
+
+/// Enter row `i` if it lies on the line, in the order of the coordinates. No two rows have the
+/// same coordinates.
+fn enter(knots: &mut Vec<Reading>, model: &Surrogate, i: usize, index: usize, j: usize) -> Result<
+    (),
+    Failure,
+>
+    uses alloc
+{
+    if i >= model.observations.len() || index >= model.observations.len() {
+        return Err(lost());
+    }
+    if j >= model.observations[i].input.len() {
+        return Err(lost());
+    }
+    if on_line(&model.observations[i].input, &model.observations[index].input, j) {
+        let at: u128 = model.observations[i].input[j];
+        let k: usize = before(&knots, at);
+        let done = insert_at(&mut knots, k, Reading { at: at, cost: model.observations[i].value });
+        if let Err(e) = done {
+            return Err(plain(e));
+        }
+    }
+    Ok(())
+}
+
+/// The coordinate to try next: an unmeasured end first, then a point between the readings.
+fn between(knots: &[Reading], max: u128, best: u128, low: u128) -> Option<u128> {
+    let n: usize = knots.len();
+    if n == 0 {
+        return None;
+    }
+    if knots[0].at > 0 {
+        return Some(0);
+    }
+    if knots[n - 1].at < max {
+        return Some(max);
+    }
+    propose(&knots, best, low)
+}
+
+/// Move one coordinate.
+fn place(x: &mut [u128], j: usize, to: u128) {
+    if j < x.len() {
+        x[j] = to;
+    }
+}
+
+pub fn line(model: &Surrogate, index: usize, j: usize) -> Result<Option<Vec<u128>>, Failure> {
+    let n: usize = model.observations.len();
+    if index >= n || j >= model.spans.len() {
+        return Err(lost());
+    }
+    let mut x = cloned(&model.observations[index].input)?;
+    if j >= x.len() {
+        return Err(lost());
+    }
+    let here: u128 = x[j];
+    let start: usize = window(n);
+    let mut knots: Vec<Reading> = vec_new();
+    if index < start {
+        enter(&mut knots, &model, index, index, j)?;
+    }
+    for i in start..n {
+        enter(&mut knots, &model, i, index, j)?;
+    }
+    match between(&knots, model.spans[j], here, model.observations[index].value) {
+        Some(to) => {
+            place(&mut x, j, to);
+            Ok(Some(x))
+        }
+        None => Ok(None),
+    }
+}
+
+/// The minimum of the parabola through the incumbent and its two neighbors. Use differences, never
+/// absolute floating positions.
+fn vertex(left: Reading, right: Reading, best: u128, low: u128) -> Option<u128> {
+    if left.at >= best || right.at <= best {
+        return None;
+    }
+    let a: u128 = best - left.at;
+    let b: u128 = right.at - best;
+    let l = magnitude(lowered(left.cost, low)) / magnitude(a);
+    let r = magnitude(lowered(right.cost, low)) / magnitude(b);
+    if l + r > 0.0 {
+        let shift = round((l * magnitude(b) - r * magnitude(a)) / (2.0 * (l + r)));
+        let step: u128 = step_size(f64_abs(shift));
+        if shift < 0.0 {
+            if step > 0 && step < a {
+                return Some(best - step);
+            }
+        } else {
+            if step > 0 && step < b {
+                return Some(best + step);
+            }
+        }
+    }
+    None
+}
+
+/// `vertex` at the reading with coordinate `best`, unless that is the first or the last.
+fn parabola(knots: &[Reading], best: u128, low: u128) -> Option<u128> {
+    if knots.len() < 3 {
+        return None;
+    }
+    for i in 2..knots.len() {
+        if knots[i - 1].at == best {
+            return vertex(knots[i - 2], knots[i], best, low);
+        }
+    }
+    None
+}
+
+/// `x / y` rounded up.
+fn quotient_up(x: u128, y: u128) -> u128 {
+    if y == 0 {
+        return 0;
+    }
+    x / y +% (if x % y == 0 { 0 } else { 1 })
+}
+
+/// Heuristic slope, not a Lipschitz certificate: the steepest one between two neighbors, rounded
+/// up and at least one.
+fn steepest(knots: &[Reading]) -> u128
+    ensures result >= 1
+{
+    let mut k: u128 = 1;
+    if knots.len() < 2 {
+        return k;
+    }
+    for i in 1..knots.len()
+        invariant k >= 1
+    {
+        let rate: u128 = quotient_up(
+            apart(knots[i].cost, knots[i - 1].cost),
+            lowered(knots[i].at, knots[i - 1].at),
+        );
+        if rate > k {
+            k = rate;
+        }
+    }
+    k
+}
+
+/// The least distance over which the cost changes by one, for slopes of at most one, or one when
+/// every cost is the same.
+fn shallowest(knots: &[Reading]) -> u128 {
+    if knots.len() < 2 {
+        return 1;
+    }
+    let mut scale: Option<u128> = None;
+    for i in 1..knots.len() {
+        let rise: u128 = apart(knots[i].cost, knots[i - 1].cost);
+        if rise > 0 {
+            let run: u128 = lowered(knots[i].at, knots[i - 1].at) / rise;
+            let less: bool = match scale {
+                Some(s) => run < s,
+                None => true,
+            };
+            if less {
+                scale = Some(run);
+            }
+        }
+    }
+    match scale {
+        Some(s) => s,
+        None => 1,
+    }
+}
+
+/// In each gap, minimize `max(y_left - k t, y_right - k (width - t))`. From the lower end the
+/// crossing is `(width - |dy| / k) / 2`. For shallow slopes use the reciprocal of an integer
+/// instead of rounding every rate up to one. In this case `|dy| scale <= width` in every gap,
+/// including at full `u128` width.
+fn crossing(knots: &[Reading], low: u128) -> Option<u128> {
+    if knots.len() < 2 {
+        return None;
+    }
+    let k: u128 = steepest(&knots);
+    let scale: u128 = if k == 1 { shallowest(&knots) } else { 1 };
+    let mut candidate: Option<u128> = None;
+    let mut priority = -INFINITY;
+    for i in 1..knots.len() {
+        let a: Reading = knots[i - 1];
+        let b: Reading = knots[i];
+        if b.at > a.at && b.at - a.at > 1 {
+            let width: u128 = b.at - a.at;
+            let step: u128 = lowered(width, apart(a.cost, b.cost) / k *% scale) / 2;
+            let least: u128 = if a.cost < b.cost { a.cost } else { b.cost };
+            let score = magnitude(step)
+                - magnitude(lowered(least, low)) / magnitude(k) * magnitude(scale);
+            if score > priority {
+                priority = score;
+                let at: u128 = if step == 0 {
+                    a.at + width / 2
+                } else if a.cost < b.cost {
+                    a.at + step
+                } else {
+                    b.at - step
+                };
+                candidate = Some(at);
+            }
+        }
+    }
+    candidate
+}
+
+fn propose(knots: &[Reading], best: u128, low: u128) -> Option<u128> {
+    // On smooth bowls also try a parabola through the incumbent and its immediate neighbors.
+    if knots.len() > 3 && knots.len() % 2 == 0 {
+        let bottom: Option<u128> = parabola(&knots, best, low);
+        if let Some(x) = bottom {
+            return Some(x);
+        }
+    }
+    crossing(&knots, low)
+}

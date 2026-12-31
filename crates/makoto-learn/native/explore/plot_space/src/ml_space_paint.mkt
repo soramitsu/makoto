@@ -1,0 +1,460 @@
+use ml_geometry::{Point, level, point};
+use ml_label::{Anchor, Baseline, font_for};
+use ml_markup::markup_in;
+use ml_paint::{Cap, Fill, Join, Rgba, Rule, Style, fill, line, outlined, pen, stroke};
+use ml_path::Path;
+use ml_plot_stage::{color_of, marker_of, pattern_of, width_of};
+use ml_plot_theme::{face, ruled};
+use ml_shapes::marker;
+use ml_space::Shape;
+use ml_space_camera::{seen, solid};
+use ml_space_facet::{Facet, Place, corner_at, facet_at};
+use ml_space_look::dot_style;
+use ml_space_mesh::{Coat, look_of};
+use ml_space_room::{settled, within};
+use ml_space_strand::Stroke;
+use ml_space_strokes::{DROPS, size_in};
+use ml_vec::push;
+
+fn entry(xs: &[usize], i: usize) -> usize {
+    if i < xs.len() { xs[i] } else { 1000000000000 }
+}
+
+fn color_at(xs: &[Rgba], i: usize) -> Rgba {
+    if i < xs.len() { xs[i] } else { ml_paint::grey(0.5) }
+}
+
+fn coat_at(xs: &[Coat], i: usize) -> Coat {
+    if i < xs.len() {
+        xs[i]
+    } else {
+        Coat { edge: 0.0, edge_color: ml_paint::grey(0.0), filled: true }
+    }
+}
+
+fn is_same(a: Place, b: Place) -> bool {
+    a.x == b.x && a.y == b.y
+}
+
+/// Twice the area of a triangle on the page, positive if its corners run counter-clockwise.
+fn turned(o: &Order, a: &Facet) -> f64 {
+    let p = corner_at(&o.facets.corners, a.first);
+    let q = corner_at(&o.facets.corners, a.first +% 1);
+    let r = corner_at(&o.facets.corners, a.first +% 2);
+    (q.x - p.x) * (r.y - p.y) - (q.y - p.y) * (r.x - p.x)
+}
+
+/// Whether two triangles of one cell meet at their diagonal, so that they can be drawn as one outline.
+fn are_halves(o: &Order, a: &Facet, b: &Facet) -> bool {
+    if a.count != 3 || b.count != 3 || a.source != b.source {
+        return false;
+    }
+    // In a cell that is folded on the page both halves lie on the same side of their diagonal, and one outline around
+    // them would leave out what they share.
+    if (turned(&o, &a) > 0.0) != (turned(&o, &b) > 0.0) {
+        return false;
+    }
+    is_same(corner_at(&o.facets.corners, a.first), corner_at(&o.facets.corners, b.first))
+        && is_same(
+            corner_at(&o.facets.corners, a.first +% 2),
+            corner_at(&o.facets.corners, b.first +% 1),
+        )
+}
+
+/// Add a corner of a facet to a path.
+fn go(path: &mut Path, o: &Order, i: usize, first: bool)
+    uses alloc
+{
+    let p = corner_at(&o.facets.corners, i);
+    if first {
+        path.move_to(p.x, p.y);
+    } else {
+        path.line_to(p.x, p.y);
+    }
+}
+
+/// The outline of a facet, with that of the other half of its cell if there is one.
+fn outline(o: &Order, a: &Facet, b: Option<Facet>) -> Path
+    uses alloc
+{
+    let mut path = Path::new();
+    for i in 0..a.count {
+        go(&mut path, &o, a.first +% i, i == 0);
+    }
+    if let Some(x) = b {
+        go(&mut path, &o, x.first +% 2, false);
+    }
+    path.close();
+    path
+}
+
+/// The sides of a facet that are edges of the piece it was cut from.
+fn edges(o: &Order, a: &Facet) -> Path
+    uses alloc
+{
+    let mut path = Path::new();
+    for i in 0..a.count {
+        if i < 32 && a.sides >> i as u32 & 1 == 1 {
+            let next: usize = if i +% 1 < a.count { i +% 1 } else { 0 };
+            go(&mut path, &o, a.first +% i, true);
+            go(&mut path, &o, a.first +% next, false);
+        }
+    }
+    path
+}
+
+/// Whether all sides of a facet are edges.
+fn has_all_edges(a: &Facet) -> bool {
+    let mut all = true;
+    for i in 0..a.count {
+        all = all && i < 32 && a.sides >> i as u32 & 1 == 1;
+    }
+    all
+}
+
+/// The colour that `top` has over the opaque colour `under`, as a page mixes them.
+fn laid(top: Rgba, under: Rgba) -> Rgba {
+    let w = top.a;
+    Rgba {
+        r: w * top.r + (1.0 - w) * under.r,
+        g: w * top.g + (1.0 - w) * under.g,
+        b: w * top.b + (1.0 - w) * under.b,
+        a: 1.0,
+    }
+}
+
+fn paint_facet(s: &mut Scene, o: &Order, m: &Mesh, a: &Facet, b: Option<Facet>)
+    uses alloc
+{
+    let color = color_at(&m.colors, a.source);
+    let coat = coat_at(&m.coats, entry(&m.owners, a.source));
+    let whole = match b {
+        Some(x) => a.sides == 3 && x.sides == 6,
+        None => has_all_edges(&a),
+    };
+    let path = outline(&o, &a, b);
+    // PostScript has no opacity, so an edge on an opaque piece is mixed here.
+    let shade = if color.a < 1.0 { coat.edge_color } else { laid(coat.edge_color, color) };
+    let mut edge = pen(shade, coat.edge);
+    edge.join = Join::Round;
+    edge.cap = Cap::Round;
+    if coat.edge > 0.0 && whole {
+        s.draw(&path, outlined(color, edge));
+        return;
+    }
+    let mut seam = pen(color, SEAM);
+    seam.join = Join::Round;
+    s.draw(&path, if color.a < 1.0 { fill(color) } else { outlined(color, seam) });
+    if coat.edge > 0.0 {
+        let sides = edges(&o, &a);
+        if sides.points.len() > 0 {
+            s.draw(&sides, line(edge));
+        }
+        if let Some(x) = b {
+            let more = edges(&o, &x);
+            if more.points.len() > 0 {
+                s.draw(&more, line(edge));
+            }
+        }
+    }
+}
+
+/// The dots that wait to be drawn together, because they have one look and follow each other.
+struct Tray {
+    body: usize,
+    at: Vec<Point>,
+    sizes: Vec<f64>,
+    colors: Vec<Rgba>,
+}
+
+fn is_plain(sizes: &[f64]) -> bool {
+    for i in 0..sizes.len() {
+        if sizes[i] != 1.0 {
+            return false;
+        }
+    }
+    true
+}
+
+fn is_equal(a: Rgba, b: Rgba) -> bool {
+    a.r == b.r && a.g == b.g && a.b == b.b && a.a == b.a
+}
+
+/// Whether all colours are equal.
+fn is_even(colors: &[Rgba]) -> bool {
+    for i in 0..colors.len() {
+        if !is_equal(colors[i], colors[0]) {
+            return false;
+        }
+    }
+    true
+}
+
+/// The style of the marks of a body.
+fn dots_style(f: &Space, body: usize, color: Rgba, values: Range) -> Style {
+    if body >= f.bodies.len() {
+        return fill(color);
+    }
+    dot_style(&f.flat, f.bodies[body].mark, f.bodies[body].z.len(), color, values)
+}
+
+/// Draw the dots that wait.
+fn empty(s: &mut Scene, f: &Space, tray: &mut Tray, symbols: &[usize], values: Range)
+    uses alloc
+{
+    if tray.at.len() > 0 && tray.body < symbols.len() {
+        let first = color_at(&tray.colors, 0);
+        let style = dots_style(&f, tray.body, first, values);
+        let hollow = match style.fill {
+            Some(x) => !is_equal(x.color, first),
+            None => false,
+        };
+        // Rings have the colour of their line, which a run of marks cannot vary.
+        if is_even(&tray.colors) || !hollow {
+            let none: [f64; 0] = [];
+            let same: [Rgba; 0] = [];
+            let plain = is_plain(&tray.sizes);
+            if is_even(&tray.colors) {
+                if plain {
+                    s.varied(symbols[tray.body], &tray.at, &none, &same, style);
+                } else {
+                    s.varied(symbols[tray.body], &tray.at, &tray.sizes, &same, style);
+                }
+            } else {
+                if plain {
+                    s.varied(symbols[tray.body], &tray.at, &none, &tray.colors, style);
+                } else {
+                    s.varied(symbols[tray.body], &tray.at, &tray.sizes, &tray.colors, style);
+                }
+            }
+        } else {
+            for i in 0..tray.at.len() {
+                if i < tray.sizes.len() {
+                    let own = dots_style(&f, tray.body, color_at(&tray.colors, i), values);
+                    let same: [Rgba; 0] = [];
+                    s.varied(
+                        symbols[tray.body],
+                        &tray.at[i..i + 1],
+                        &tray.sizes[i..i + 1],
+                        &same,
+                        own,
+                    );
+                }
+            }
+        }
+    }
+    tray.at = vec_new();
+    tray.sizes = vec_new();
+    tray.colors = vec_new();
+}
+
+/// The style of the lines of a body, or of lines down to the floor.
+fn line_style(f: &Space, m: &Mesh, body: usize, values: Range) -> Style {
+    let t = f.flat.theme;
+    if body == DROPS || body >= f.bodies.len() || f.bodies[body].mark >= f.flat.marks.len() {
+        return stroke(t.quiet, 0.8 * t.axis);
+    }
+    let mark = f.bodies[body].mark;
+    let on = look_of(&f, mark, values);
+    let wire = match f.bodies[body].shape {
+        Shape::Sheet => true,
+        _ => false,
+    };
+    let coat = coat_at(&m.coats, body);
+    let color = if wire { coat.edge_color } else { color_of(&f.flat.marks[mark], &on, &t, 1.0) };
+    let width = if wire { coat.edge } else { width_of(&f.flat.marks[mark], t.line) };
+    let mut with = ruled(color, width, pattern_of(&f.flat.marks[mark], &on));
+    with.join = Join::Round;
+    if with.dash.count == 0 {
+        with.cap = Cap::Round;
+    }
+    line(with)
+}
+
+fn paint_part(
+    s: &mut Scene,
+    f: &Space,
+    m: &Mesh,
+    l: &Layers,
+    body: usize,
+    first: usize,
+    count: usize,
+    values: Range,
+)
+    uses alloc
+{
+    let mut path = Path::new();
+    for i in 0..count {
+        let p = corner_at(&l.places, first +% i);
+        if i == 0 {
+            path.move_to(p.x, p.y);
+        } else {
+            path.line_to(p.x, p.y);
+        }
+    }
+    s.draw(&path, line_style(&f, &m, body, values));
+}
+
+fn stroke_at(l: &Layers, i: usize) -> Stroke {
+    if i < l.turns.len() { l.turns[i].stroke } else { Stroke::Dot(1000000000000) }
+}
+
+fn paint_stroke(
+    s: &mut Scene,
+    f: &Space,
+    m: &Mesh,
+    l: &Layers,
+    p: &Pens,
+    i: usize,
+    tray: &mut Tray,
+    symbols: &[usize],
+    values: Range,
+) -> Result<(), Error>
+    uses alloc
+{
+    match stroke_at(&l, i) {
+        Stroke::Part { thread, first, count } => {
+            empty(&mut s, &f, &mut tray, &symbols, values);
+            paint_part(&mut s, &f, &m, &l, entry(&p.threads, thread), first, count, values);
+        }
+        Stroke::Dot(n) => {
+            let body = entry(&p.dots, n);
+            if body != tray.body {
+                empty(&mut s, &f, &mut tray, &symbols, values);
+                tray.body = body;
+            }
+            if n < p.strokes.dots.len() && n < p.sizes.len() {
+                let at = p.strokes.dots[n].at;
+                push(&mut tray.at, point(at.x, at.y))?;
+                push(&mut tray.sizes, p.sizes[n])?;
+                push(&mut tray.colors, color_at(&p.colors, n))?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Register the shapes of the marks of all bodies.
+fn shapes(s: &mut Scene, f: &Space, values: Range) -> Result<Vec<usize>, Error>
+    uses alloc
+{
+    let mut out: Vec<usize> = vec_new();
+    for i in 0..f.bodies.len() {
+        let mut n: usize = 0;
+        let points = match f.bodies[i].shape {
+            Shape::Points => true,
+            _ => false,
+        };
+        let mark = f.bodies[i].mark;
+        if points && mark < f.flat.marks.len() {
+            let on = look_of(&f, mark, values);
+            let shape = marker(marker_of(&f.flat.marks[mark], &on), size_in(&f, i));
+            let known = s.symbol(&shape);
+            n = known;
+        }
+        push(&mut out, n)?;
+    }
+    Ok(out)
+}
+
+pub fn paint(
+    s: &mut Scene,
+    f: &Space,
+    k: &Frame,
+    o: &Order,
+    m: &Mesh,
+    l: &Layers,
+    p: &Pens,
+    values: Range,
+) -> Result<(), Error> {
+    let symbols = shapes(&mut s, &f, values)?;
+    let mut tray = Tray { body: 1000000000000, at: vec_new(), sizes: vec_new(), colors: vec_new() };
+    let mut next: usize = 0;
+    let mut skip = false;
+    for i in 0..o.turns.len() {
+        let after = paint_until(&mut s, &f, &m, &l, &p, next, i, &mut tray, &symbols, values)?;
+        next = after;
+        empty(&mut s, &f, &mut tray, &symbols, values);
+        if skip {
+            skip = false;
+        } else {
+            let a = facet_at(&o.facets.all, o.turns[i]);
+            let b = facet_at(&o.facets.all, entry(&o.turns, i +% 1));
+            // A stroke that has to come between the halves keeps them apart.
+            if are_halves(&o, &a, &b) && !(next < l.turns.len() && slot_of(&l, next) == i +% 1) {
+                paint_facet(&mut s, &o, &m, &a, Some(b));
+                skip = true;
+            } else {
+                paint_facet(&mut s, &o, &m, &a, None);
+            }
+        }
+    }
+    let last = o.turns.len();
+    next = paint_until(&mut s, &f, &m, &l, &p, next, last, &mut tray, &symbols, values)?;
+    empty(&mut s, &f, &mut tray, &symbols, values);
+    Ok(())
+}
+
+/// Paint the strokes from `first` on whose slots are at most `slot`, and return the number of the next one.
+fn paint_until(
+    s: &mut Scene,
+    f: &Space,
+    m: &Mesh,
+    l: &Layers,
+    p: &Pens,
+    first: usize,
+    slot: usize,
+    tray: &mut Tray,
+    symbols: &[usize],
+    values: Range,
+) -> Result<usize, Error>
+    uses alloc
+{
+    let mut next = first;
+    let mut left = l.turns.len();
+    while next < l.turns.len() && slot_of(&l, next) <= slot && left > 0
+        decreases left
+    {
+        left = left - 1;
+        paint_stroke(&mut s, &f, &m, &l, &p, next, &mut tray, &symbols, values)?;
+        next = next +% 1;
+    }
+    Ok(next)
+}
+
+fn slot_of(l: &Layers, i: usize) -> usize {
+    if i < l.turns.len() { l.turns[i].slot } else { 0 }
+}
+
+pub fn write_notes(fonts: &[Loaded], s: &mut Scene, f: &Space, k: &Frame) -> Result<(), Error> {
+    let t = f.flat.theme;
+    for i in 0..f.bodies.len() {
+        let note = match f.bodies[i].shape {
+            Shape::Note => true,
+            _ => false,
+        };
+        let mark = f.bodies[i].mark;
+        if note
+            && mark < f.flat.marks.len()
+            && f.bodies[i].x.len() == 1
+            && f.bodies[i].y.len() == 1
+            && f.bodies[i].z.len() == 1 {
+            let q = settled(&k.room, f.bodies[i].x[0], f.bodies[i].y[0], f.bodies[i].z[0]);
+            if within(&k.room, q) {
+                let p = seen(&k.view, q);
+                let l = markup_in(
+                    &fonts,
+                    font_for(&fonts, face(&t)),
+                    t.small,
+                    &f.flat.marks[mark].text,
+                )?;
+                let color = match f.flat.marks[mark].look.color {
+                    Some(c) => c,
+                    None => t.ink,
+                };
+                s.label(&l, point(p.x, p.y), Anchor::Center, Baseline::Middle, level(), color);
+            }
+        }
+    }
+    Ok(())
+}

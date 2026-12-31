@@ -1,0 +1,126 @@
+use ml_charts_labels::label_arrows;
+use ml_charts_page::{brief, laid_out, point_of};
+use ml_real::{is_finite, max, min};
+use ml_stats_order::order;
+use ml_vec::push;
+
+fn at(xs: &[f64], i: usize) -> f64 {
+    if i < xs.len() { xs[i] } else { 0.0 / 0.0 }
+}
+
+pub fn longest(us: &[f64], vs: &[f64], most: usize) -> Result<Vec<usize>, Error> {
+    let mut sizes: Vec<f64> = vec_new();
+    for i in 0..us.len() {
+        let u = at(&us, i);
+        let v = at(&vs, i);
+        let l = u * u + v * v;
+        push(&mut sizes, if is_finite(l) { 0.0 - l } else { 1.0 })?;
+    }
+    let all = order(&sizes)?;
+    leading(&all, &sizes, most)
+}
+
+/// The first `most` positions of `all` that have a negative size.
+fn leading(all: &[usize], sizes: &[f64], most: usize) -> Result<Vec<usize>, Error>
+    uses alloc
+{
+    let mut out: Vec<usize> = vec_new();
+    for i in 0..all.len() {
+        if i < most && at(&sizes, all[i]) < 0.0 {
+            push(&mut out, all[i])?;
+        }
+    }
+    Ok(out)
+}
+
+pub fn no_series(f: &mut Figure) {
+    let h = f.here;
+    if h < f.panels.len() {
+        let row = f.panels[h].row;
+        let col = f.panels[h].col;
+        f.panel(row, col);
+    }
+}
+
+/// The middle of the base of an arrowhead, and half its width along the arrow.
+#[derive(Copy)]
+struct Head {
+    x: f64,
+    y: f64,
+    dx: f64,
+    dy: f64,
+}
+
+/// The head of an arrow from the origin to `(x, y)`, for type of the size `small` in the units of the axes.
+fn head(x: f64, y: f64, small: f64) -> Head {
+    let l = f64_sqrt(x * x + y * y);
+    if !(l > 0.0) {
+        return Head { x: x, y: y, dx: 0.0, dy: 0.0 };
+    }
+    // The head of a short arrow is as long as the arrow.
+    let long = min(0.8 * small, l);
+    let half = 0.36 * long;
+    Head { x: x - long * x / l, y: y - long * y / l, dx: half * x / l, dy: half * y / l }
+}
+
+pub fn arrows_on(
+    f: &mut Figure,
+    u: &[f64],
+    v: &[f64],
+    all_names: &[Vec<u8>],
+    few: &[usize],
+    room: f64,
+) -> Result<usize, Error> {
+    let mut far: f64 = 0.0;
+    for i in 0..few.len() {
+        far = max(far, max(f64_abs(at(&u, few[i])), f64_abs(at(&v, few[i]))));
+    }
+    if !(far > 0.0) {
+        return Ok(0);
+    }
+    let factor = 0.8 * room / far;
+    let mut us: Vec<f64> = vec_new();
+    let mut vs: Vec<f64> = vec_new();
+    let mut names: Vec<Vec<u8>> = vec_new();
+    for i in 0..few.len() {
+        push(&mut us, factor * at(&u, few[i]))?;
+        push(&mut vs, factor * at(&v, few[i]))?;
+        if few[i] < all_names.len() {
+            push(&mut names, brief(&all_names[few[i]], 20)?)?;
+        }
+    }
+    let t = f.theme;
+    no_series(&mut f);
+    let here = f.here;
+    let place = laid_out(&f, here)?;
+    // The mark for arrows would keep half the length of the longest one free around the panel, so these are drawn from
+    // lines and triangles.
+    let unit = point_of(&place, 1.0, 0.0).x - point_of(&place, 0.0, 0.0).x;
+    let nan = 0.0 / 0.0;
+    let mut xs: Vec<f64> = vec_new();
+    let mut ys: Vec<f64> = vec_new();
+    for i in 0..us.len() {
+        let tip = head(at(&us, i), at(&vs, i), t.small / unit);
+        push(&mut xs, 0.0)?;
+        push(&mut ys, 0.0)?;
+        push(&mut xs, tip.x)?;
+        push(&mut ys, tip.y)?;
+        push(&mut xs, nan)?;
+        push(&mut ys, nan)?;
+    }
+    f.line(&xs, &ys);
+    f.color(t.ink);
+    f.width(0.9 * t.line);
+    for i in 0..us.len() {
+        let x = at(&us, i);
+        let y = at(&vs, i);
+        let tip = head(x, y, t.small / unit);
+        let across = [x, tip.x - tip.dy, tip.x + tip.dy];
+        let up = [y, tip.y + tip.dx, tip.y - tip.dx];
+        f.polygon(&across, &up);
+        f.color(t.ink);
+        f.fade(1.0);
+        f.width(0.0);
+    }
+    label_arrows(&mut f, here, &us, &vs, &names)
+}

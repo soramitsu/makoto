@@ -1,0 +1,147 @@
+use ml_extended::{Tail, exactly, ln_extended, logarithm, negated, over, rounded, whole};
+use ml_ibeta::{
+    Share,
+    beta_density,
+    beta_density_near_zero,
+    beta_quantile,
+    beta_tail,
+    beta_tail_near_zero,
+    share,
+};
+use ml_igamma::{gamma_density, gamma_quantile, gamma_tail, gamma_tail_near_zero, shape};
+use ml_real::{INFINITY, NAN, frexp, ldexp};
+use ml_sum::{Pair, pair_add, two_product, two_sum};
+
+/// Where `d1 x / d2` is beyond this or its reciprocal, one end of the distribution is a power.
+const FAR: f64 = 1e150;
+
+fn valid(d1: f64, d2: f64) -> bool {
+    shape(d1) && (shape(d2) || d2 == INFINITY)
+}
+
+/// `ln(d1 x / d2)`.
+fn ln_odds(x: f64, d1: f64, d2: f64) -> Pair {
+    let first = pair_add(ln_extended(exactly(d1)), negated(ln_extended(exactly(d2))));
+    pair_add(first, ln_extended(exactly(x)))
+}
+
+/// The shares of `d1 x` and `d2` in their sum.
+fn parts(x: f64, d1: f64, d2: f64) -> Share {
+    let s = frexp(x);
+    share(two_product(s.fraction, d1), exactly(ldexp(d2, 0 -% s.exponent)))
+}
+
+/// The tail for infinite `d2`, where `a x` for `a = d1 / 2` has the gamma distribution.
+fn limit_tail(x: f64, a: f64, upper: bool) -> Tail {
+    let r = x * a;
+    if r > FAR {
+        return whole(!upper);
+    }
+    if r < 1.0 / FAR {
+        let l = pair_add(ln_extended(exactly(x)), ln_extended(exactly(a)));
+        return gamma_tail_near_zero(a, l, upper);
+    }
+    gamma_tail(a, two_product(x, a), upper)
+}
+
+fn limit_density(x: f64, a: f64) -> Tail {
+    let r = x * a;
+    if r > FAR {
+        return Tail { log: exactly(-r), factor: exactly(1.0) };
+    }
+    if r < 1.0 / FAR {
+        let l = pair_add(ln_extended(exactly(x)), ln_extended(exactly(a)));
+        let t = gamma_tail_near_zero(a, l, false);
+        return over(Tail { log: t.log, factor: exactly(a) }, x);
+    }
+    over(gamma_density(a, two_product(x, a)), x)
+}
+
+fn tail(x: f64, d1: f64, d2: f64, upper: bool) -> Tail {
+    if x <= 0.0 || x == INFINITY {
+        return whole((x <= 0.0) == upper);
+    }
+    let a = 0.5 * d1;
+    let b = 0.5 * d2;
+    if d2 == INFINITY {
+        return limit_tail(x, a, upper);
+    }
+    let odds = x * (d1 / d2);
+    if odds < 1.0 / FAR {
+        return beta_tail_near_zero(a, b, ln_odds(x, d1, d2), upper);
+    }
+    if odds > FAR {
+        return beta_tail_near_zero(b, a, negated(ln_odds(x, d1, d2)), !upper);
+    }
+    beta_tail(a, b, parts(x, d1, d2), upper)
+}
+
+fn density(x: f64, d1: f64, d2: f64) -> Tail {
+    if x < 0.0 || x == INFINITY {
+        return Tail { log: exactly(-INFINITY), factor: exactly(1.0) };
+    }
+    if x == 0.0 {
+        if d1 == 2.0 {
+            return whole(true);
+        }
+        return Tail {
+            log: exactly(if d1 < 2.0 { INFINITY } else { -INFINITY }),
+            factor: exactly(1.0),
+        };
+    }
+    let a = 0.5 * d1;
+    let b = 0.5 * d2;
+    if d2 == INFINITY {
+        return limit_density(x, a);
+    }
+    let odds = x * (d1 / d2);
+    if odds < 1.0 / FAR {
+        return over(beta_density_near_zero(a, b, ln_odds(x, d1, d2)), x);
+    }
+    if odds > FAR {
+        return over(beta_density_near_zero(b, a, negated(ln_odds(x, d1, d2))), x);
+    }
+    over(beta_density(a, b, parts(x, d1, d2)), x)
+}
+
+fn either_quantile(p: f64, d1: f64, d2: f64, upper: bool) -> f64 {
+    if !(valid(d1, d2) && p >= 0.0 && p <= 1.0) {
+        return NAN;
+    }
+    let a = 0.5 * d1;
+    if d2 == INFINITY {
+        let r = gamma_quantile(a, exactly(p), two_sum(1.0, -p), upper);
+        return if r.factor.hi == INFINITY { INFINITY } else { rounded(over(r, a)) };
+    }
+    let odds = beta_quantile(a, 0.5 * d2, exactly(p), two_sum(1.0, -p), upper);
+    if odds.factor.hi == 0.0 || odds.factor.hi == INFINITY {
+        return odds.factor.hi;
+    }
+    // The odds are d1 x / d2.
+    let log = pair_add(ln_extended(exactly(d2)), negated(ln_extended(exactly(d1))));
+    rounded(Tail { log: pair_add(odds.log, log), factor: odds.factor })
+}
+
+pub fn pdf(x: f64, d1: f64, d2: f64) -> f64 {
+    if x != x || !valid(d1, d2) { NAN } else { rounded(density(x, d1, d2)) }
+}
+
+pub fn ln_pdf(x: f64, d1: f64, d2: f64) -> f64 {
+    if x != x || !valid(d1, d2) { NAN } else { logarithm(density(x, d1, d2)) }
+}
+
+pub fn cdf(x: f64, d1: f64, d2: f64) -> f64 {
+    if x != x || !valid(d1, d2) { NAN } else { rounded(tail(x, d1, d2, false)) }
+}
+
+pub fn sf(x: f64, d1: f64, d2: f64) -> f64 {
+    if x != x || !valid(d1, d2) { NAN } else { rounded(tail(x, d1, d2, true)) }
+}
+
+pub fn quantile(p: f64, d1: f64, d2: f64) -> f64 {
+    either_quantile(p, d1, d2, false)
+}
+
+pub fn sf_quantile(q: f64, d1: f64, d2: f64) -> f64 {
+    either_quantile(q, d1, d2, true)
+}

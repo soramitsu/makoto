@@ -1,0 +1,116 @@
+use ml_buffer::Buffer;
+use ml_depend_columns::Column;
+use ml_depend_details::Detail;
+use ml_error::Error;
+use ml_infer::Kind;
+use ml_infer_adjust::Adjustment;
+
+/// Every pair of columns of a table with the measure that suits its kinds, in the order of what was found.
+///
+/// The first pass tests every pair with the tests of `ml_depend_first`, which take a few operations per row. When a pair has two tests, its probability is
+/// twice the smaller one, and `reason` says which test that was. All probabilities are then adjusted for the number of pairs.
+/// The second pass takes the pairs whose adjusted probability is at most `level`, the strongest first and at most `most` of them,
+/// and computes the measures of `ml_depend_details`. They describe a relation and change neither the probabilities nor
+/// the order, so the choice of these pairs does no harm to the adjustment.
+///
+/// With `c` columns and `r` rows, where `r` is the smaller one of the rows of the table and `rows`, the first pass takes a time that
+/// grows as `r c^2`, and the second as `most r ln r`. README.md has the measured times.
+
+#[derive(Copy)]
+pub struct Effort {
+    /// The largest number of rows that are used. From a longer table this many are drawn at random.
+    pub rows: usize,
+    /// The least number of rows in which both columns have a value.
+    pub least: usize,
+    /// The largest number of levels of a category, and the least number of rows of a level. The others are gathered in one.
+    pub levels: usize,
+    pub smallest: usize,
+    pub how: Adjustment,
+    /// The adjusted probability up to which a relation counts as found.
+    pub level: f64,
+    /// The largest number of pairs with details.
+    pub most: usize,
+    /// Where the generator starts that draws the rows.
+    pub seed: u64,
+}
+
+/// 10,000 rows, 20 rows, 20 levels of at least 5 rows, Benjamini and Hochberg at 0.05, 200 pairs, and 1.
+pub fn effort() -> Effort;
+
+/// Why a pair was scored as it was.
+#[derive(Copy)]
+pub enum Reason {
+    /// Two numbers that rise or fall together: Spearman's test had the smaller probability. The strength is `|rho|`.
+    Ranks,
+    /// Two numbers whose relation has another shape: chi-squared for the table of their bins had the smaller probability. The strength
+    /// is Cramér's V of this table.
+    Bins,
+    /// A number whose ranks differ between the levels of a category: the test of Kruskal and Wallis had the smaller
+    /// probability. The strength is the corrected correlation ratio of the ranks.
+    Levels,
+    /// A number whose spread or shape differs between levels: chi-squared for bins and levels had the smaller probability. The strength is Cramér's V.
+    Spread,
+    /// Two categories: chi-squared and Cramér's V.
+    Counts,
+    /// Fewer than `least` rows have both values. There is no test.
+    Few,
+    /// One of the columns does not vary in the rows that have both. There is no test.
+    Constant,
+}
+
+#[derive(Copy)]
+pub struct Scored {
+    /// The positions of the two columns, `first < second`.
+    pub first: usize,
+    pub second: usize,
+    pub reason: Reason,
+    /// From 0 to 1. The scales of two reasons are alike, not equal.
+    pub strength: f64,
+    /// Spearman's correlation of two numbers, for its sign. NaN for other pairs.
+    pub direction: f64,
+    /// The test that `reason` names, with its statistic and degrees of freedom.
+    pub test: Kind,
+    pub statistic: f64,
+    pub freedom: f64,
+    /// Twice the probability of this test when there were two, and at most 1. NaN without a test.
+    pub p_value: f64,
+    pub adjusted: f64,
+    /// The rows in which both have a value.
+    pub rows: usize,
+}
+
+pub struct Screened {
+    /// First the pairs whose adjusted probability is at most `level`, by falling strength. Then the others by rising
+    /// probability, and last those without a test.
+    pub pairs: Vec<Scored>,
+    /// How many pairs are in the first part.
+    pub found: usize,
+    /// `details[k]` belongs to `pairs[k]`.
+    pub details: Vec<Detail>,
+    /// The pairs with a test, which is the number that the adjustment is for, and those without.
+    pub tests: usize,
+    pub untested: usize,
+    /// The rows that were used.
+    pub rows: usize,
+}
+
+/// `Error::Shape` when the columns differ in their lengths, `Error::Domain` for an infinity.
+pub fn screen(columns: &[Column], o: Effort) -> Result<Screened, Error>
+    uses alloc;
+
+/// Append a sentence that says why a pair was scored as it was.
+pub fn say(b: &mut Buffer, r: Reason)
+    uses alloc
+    ensures b.data.len() >= old(b).data.len();
+
+example say(
+    Buffer { data: [], full: false } => Buffer {
+        data: [116, 119, 111, 32, 99, 97, 116, 101, 103, 111, 114, 105, 101, 115],
+        full: false,
+    },
+    Reason::Counts,
+);
+example say(
+    Buffer { data: [65], full: false } => Buffer { data: [], full: false },
+    Reason::Counts,
+) forbids ();

@@ -1,0 +1,387 @@
+use cmd_clip::{activation, put_probe};
+use cmd_form::{Words, fill, made, name, number, set, twin, words};
+use learn_failure::{closed, plain, put, refuse};
+use learn_graph::Graph;
+use learn_sample::Bounds;
+use ml_buffer::Buffer;
+
+const BYTE: Bounds = Bounds { min: 0, max: 255 };
+
+pub fn supported(layers: &[Layer]) -> bool {
+    for k in 0..layers.len() {
+        if !layers[k].valid() {
+            return false;
+        }
+    }
+    true
+}
+
+pub fn layer(layers: &[Layer], k: usize) -> Layer {
+    if k < layers.len() { layers[k] } else { Layer { own: 0, incoming: 0, bias: 0 } }
+}
+
+/// Weight `k` of the readout.
+fn weight(model: &Network, k: usize) -> i64 {
+    if k < model.readout.weights.len() { model.readout.weights[k] } else { 0 }
+}
+
+pub fn final_state_only(model: &Network) -> bool {
+    if model.divisor != 1 || model.readout.bias != 0 {
+        return false;
+    }
+    let n = model.layers.len();
+    for k in 0..n {
+        if weight(&model, k) != 0 {
+            return false;
+        }
+    }
+    weight(&model, n) == 1
+}
+
+/// The result for a root without incoming edges, if it is the same for every value of the root.
+/// Such a root depends on no other vertex. No observation of the teacher has a part in this.
+fn isolated(model: &Network) -> Result<Option<i32>, Failure>
+    uses alloc
+{
+    if model.layers.len() < 2 {
+        return Ok(None);
+    }
+    let mut first: i64 = 0;
+    for x in 0..=255u8 {
+        let mut nodes: Vec<u8> = vec_new();
+        put(&mut nodes, x)?;
+        let graph = Graph { nodes: nodes, edges: vec_new(), root: 0 };
+        let seen = model.predict(&graph, BYTE)?;
+        match seen {
+            Some(y) => {
+                if x == 0 {
+                    first = y;
+                } else if y != first {
+                    return Ok(None);
+                }
+            }
+            None => {
+                return Ok(None);
+            }
+        }
+    }
+    Ok(Some(first as% i32))
+}
+
+pub fn emit(model: &Network, names: &[Vec<u8>], prefix: &[u8], teacher: &[u8]) -> Result<
+    Vec<u8>,
+    Failure,
+> {
+    if names.len() != 4 {
+        return Err(refuse(Error::Domain, "expected four graph arguments"));
+    }
+    let mut w = words();
+    name(&mut w, "nodes", &names[0]);
+    name(&mut w, "src", &names[1]);
+    name(&mut w, "dst", &names[2]);
+    name(&mut w, "root", &names[3]);
+    name(&mut w, "p", &prefix);
+    name(&mut w, "teacher", &teacher);
+    whole(&model, &mut w)
+}
+
+fn whole(model: &Network, w: &mut Words) -> Result<Vec<u8>, Failure>
+    uses alloc
+{
+    let n = model.layers.len();
+    if n < 1 || n > 8 || !supported(&model.layers) || model.readout.weights.len() != n + 1 {
+        return Err(refuse(Error::Domain, "unsupported graph network dimensions or coefficients"));
+    }
+    set(&mut w, "fallback", "return {teacher}(&{nodes}, &{src}, &{dst}, {root});");
+    let mut code = Buffer::new();
+    fill(
+        &mut code,
+        "if {nodes}.len() > 4096 || {src}.len() > 4096
+         || {src}.len() != {dst}.len() || ({root} as usize) >= {nodes}.len() {{ {fallback} }}
+",
+        &w,
+    );
+    // Without edges no buffer is needed. The constant also helps a proof that would have to follow
+    // the state through the arrays.
+    let alone = isolated(&model)?;
+    match alone {
+        Some(y) => {
+            if layer(&model.layers, n - 1).own != 0 || !final_state_only(&model) {
+                number(&mut w, "y", y as i64);
+                fill(&mut code, "if {src}.len() == 0 {{ return {y}u8; }}\n", &w);
+            }
+        }
+        None => {}
+    }
+    // A small graph does not have to clear 4096 cells. Both ways run the same network.
+    let full = pass(&model, &w, 4096, alone)?;
+    if n > 1 {
+        let small = pass(&model, &w, 64, None)?;
+        name(&mut w, "small", &small);
+        name(&mut w, "full", &full);
+        fill(&mut code, "if {nodes}.len() <= 64 {{ {small} }} else {{ {full} }}\n", &w);
+    } else {
+        code.text(&full);
+    }
+    closed(code)
+}
+
+/// An expression for the state before the last step at `index`, whose own value is there.
+fn previous(model: &Network, code: &mut Buffer, w: &Words, index: &[u8], local: &[u8]) -> Result<
+    Vec<u8>,
+    Failure,
+>
+    uses alloc
+{
+    let mut w = twin(&w);
+    name(&mut w, "idx", &index);
+    let own = made("{input}[{idx}]", &w)?;
+    let n = model.layers.len();
+    if n < 2 {
+        return Ok(own);
+    }
+    let sum = made("{sums}[{idx}]", &w)?;
+    activation(&mut code, layer(&model.layers, n - 2), &own, &sum, &local)
+}
+
+/// Step `k` at every vertex: add the messages, and then replace the states unless the last step
+/// comes next.
+fn step(model: &Network, code: &mut Buffer, w: &mut Words, k: usize, last: bool) -> Result<
+    (),
+    Failure,
+>
+    uses alloc
+{
+    number(&mut w, "k", k as% i64);
+    set(&mut w, "i", "{p}i{k}");
+    set(&mut w, "u", "{p}u{k}");
+    set(&mut w, "v", "{p}v{k}");
+    set(&mut w, "old", "{p}old{k}");
+    fill(
+        &mut code,
+        "
+            let mut {i}: usize = 0;
+            while {i} < {src}.len()
+                invariant {i} <= {src}.len()
+                decreases {src}.len() - {i}
+            {{
+                let {u} = {src}[{i}] as usize;
+                let {v} = {dst}[{i}] as usize;
+                if {u} >= {nodes}.len() || {v} >= {nodes}.len() {{ {fallback} }}
+                let {old} = {sums}[{v}];
+                if {old} < 1020 {{
+                    {sums}[{v}] = {old} + ({input}[{u}] as u16);
+                }}
+                {i} = {i} + 1;
+            }}
+",
+        &w,
+    );
+    if last {
+        return Ok(());
+    }
+    // All messages are added before any vertex changes.
+    set(&mut w, "j", "{p}j{k}");
+    fill(
+        &mut code,
+        "
+            let mut {j}: usize = 0;
+            while {j} < {nodes}.len()
+                invariant {j} <= {nodes}.len()
+                decreases {nodes}.len() - {j}
+            {{
+",
+        &w,
+    );
+    let own = made("{input}[{j}]", &w)?;
+    let sum = made("{sums}[{j}]", &w)?;
+    let local = made("{p}x{k}", &w)?;
+    let value = activation(&mut code, layer(&model.layers, k), &own, &sum, &local)?;
+    name(&mut w, "value", &value);
+    fill(
+        &mut code,
+        "
+                {states}[{j}] = {value};
+                {sums}[{j}] = 0u16;
+                {j} = {j} + 1;
+            }}
+",
+        &w,
+    );
+    set(&mut w, "input", "{states}");
+    Ok(())
+}
+
+/// The whole computation with buffers of this size.
+fn pass(model: &Network, given: &Words, capacity: i64, alone: Option<i32>) -> Result<
+    Vec<u8>,
+    Failure,
+>
+    uses alloc
+{
+    let n = model.layers.len();
+    if n == 0 {
+        return Err(plain(Error::Domain));
+    }
+    let mut code = Buffer::new();
+    let mut w = twin(&given);
+    number(&mut w, "capacity", capacity);
+    set(&mut w, "sums", "{p}sums");
+    set(&mut w, "states", "{p}states");
+    set(&mut w, "vertex", "{root} as usize");
+    set(&mut w, "input", "{nodes}");
+    match alone {
+        Some(y) => {
+            put_probe(&mut code, &w, y);
+        }
+        None => {}
+    }
+    if n > 1 {
+        fill(&mut code, "let mut {sums} = [0u16; {capacity}];\n", &w);
+    }
+    if n > 2 {
+        fill(&mut code, "let mut {states} = [0u8; {capacity}];\n", &w);
+    }
+    let mut features: Vec<Vec<u8>> = vec_new();
+    let start = made("({nodes}[{vertex}] as i64)", &w)?;
+    put(&mut features, start)?;
+    for k in 0..n - 1 {
+        let last = k +% 2 == n;
+        step(&model, &mut code, &mut w, k, last)?;
+        if !last {
+            // The readout may use the root after this step.
+            set(&mut w, "name", "{p}skip{k}");
+            if weight(&model, k +% 1) != 0 {
+                fill(&mut code, "let {name} = {input}[{vertex}];\n", &w);
+            }
+            let value = made("({name} as i64)", &w)?;
+            put(&mut features, value)?;
+        }
+    }
+    gathered(&model, &mut code, &mut w, &mut features)?;
+    closed(code)
+}
+
+/// The last step at the root alone, and the readout.
+fn gathered(
+    model: &Network,
+    code: &mut Buffer,
+    w: &mut Words,
+    features: &mut Vec<Vec<u8>>,
+) -> Result<(), Failure>
+    uses alloc
+{
+    let n = model.layers.len();
+    if n == 0 {
+        return Err(plain(Error::Domain));
+    }
+    set(&mut w, "i", "{p}edge");
+    set(&mut w, "u", "{p}from");
+    set(&mut w, "v", "{p}to");
+    set(&mut w, "sum", "{p}total");
+    if n == 1 {
+        set(
+            &mut w,
+            "edge",
+            "let {u} = {src}[{i}] as usize;
+            let {v} = {dst}[{i}];
+            if {u} >= {nodes}.len() || ({v} as usize) >= {nodes}.len() {{ {fallback} }}
+            if {v} == {root} {{",
+        );
+    } else {
+        // The first step has checked every edge. Reading the sender again keeps its proof here.
+        set(
+            &mut w,
+            "edge",
+            "if {dst}[{i}] == {root} {{
+            let {u} = {src}[{i}] as usize;
+            if {u} >= {nodes}.len() {{ {fallback} }}",
+        );
+    }
+    fill(
+        &mut code,
+        "
+        let mut {sum} = 0u32;
+        let mut {i}: usize = 0;
+        while {i} < {src}.len()
+            invariant {i} <= {src}.len()
+            invariant {sum} <= 255 * {i}
+            decreases {src}.len() - {i}
+        {{
+            {edge}
+",
+        &w,
+    );
+    let from = made("{u}", &w)?;
+    let local = made("{p}message", &w)?;
+    let message = previous(&model, &mut code, &w, &from, &local)?;
+    name(&mut w, "message", &message);
+    fill(
+        &mut code,
+        "
+                {sum} = {sum} + ({message} as u32);
+            }}
+            {i} = {i} + 1;
+        }}
+",
+        &w,
+    );
+
+    let last = layer(&model.layers, n - 1);
+    set(&mut w, "own", "{nodes}[{vertex}]");
+    if n > 1 {
+        set(&mut w, "own", "{p}prior");
+        if weight(&model, n - 1) != 0 || last.own != 0 {
+            let vertex = made("{vertex}", &w)?;
+            let local = made("{p}local", &w)?;
+            let value = previous(&model, &mut code, &w, &vertex, &local)?;
+            name(&mut w, "value", &value);
+            fill(&mut code, "let {own} = {value};\n", &w);
+        }
+        let own = made("({own} as i64)", &w)?;
+        put(&mut features, own)?;
+    }
+    let own = made("{own}", &w)?;
+    let sum = made("{sum}", &w)?;
+    let local = made("{p}output", &w)?;
+    let value = activation(&mut code, last, &own, &sum, &local)?;
+    if final_state_only(&model) {
+        code.text(&value);
+        return Ok(());
+    }
+    name(&mut w, "value", &value);
+    let own = made("({value} as i64)", &w)?;
+    put(&mut features, own)?;
+    let head = made("{p}head", &w)?;
+    put_readout(&model, &mut code, &features, &head)
+}
+
+fn put_readout(model: &Network, code: &mut Buffer, features: &[Vec<u8>], head: &[u8]) -> Result<
+    (),
+    Failure,
+>
+    uses alloc
+{
+    let mut inputs: Vec<Bounds> = vec_new();
+    for i in 0..features.len() {
+        put(&mut inputs, BYTE)?;
+    }
+    let shown = model.readout_model()?;
+    let own = match shown {
+        Some(m) => {
+            let done = learn_emit::emit(&m, &features, &inputs, BYTE, &head)?;
+            done
+        }
+        None => None,
+    };
+    match own {
+        Some(e) => {
+            code.text(&e.statements);
+            code.byte(40);
+            code.text(&e.value);
+            code.text(") as u8\n");
+            Ok(())
+        }
+        None => Err(refuse(Error::Domain, "unsafe graph readout")),
+    }
+}

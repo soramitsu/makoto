@@ -1,0 +1,55 @@
+use ml_error::Error;
+use ml_table::{Column, Table, proper};
+
+/// What to do with missing cells on the way to a matrix.
+#[derive(Copy)]
+pub enum Gaps {
+    /// Refuse a table that has any, with `Error::Domain`.
+    Refuse,
+    /// Leave out every row that has one.
+    Drop,
+    /// Put in the mean or the median of the present cells of the column. `Error::Domain` for a
+    /// column without any.
+    Mean,
+    Median,
+    /// Put in this number.
+    Fixed(f64),
+    /// Put in NaN.
+    Keep,
+}
+
+/// A dense matrix, row by row: cell `(r, c)` is `data[r * cols + c]`.
+pub struct Dense {
+    pub rows: usize,
+    pub cols: usize,
+    pub data: Vec<f64>,
+    /// The row of the table that each row comes from. A target column taken at these rows
+    /// stays in step with the matrix.
+    pub kept: Vec<usize>,
+    /// The number of rows of the table with a missing cell in the chosen columns.
+    pub affected: usize,
+}
+
+pub spec fn dense(d: Dense) -> bool {
+    d.data.len() == d.rows * d.cols && d.kept.len() == d.rows
+}
+
+/// The given columns as a matrix, in the numbers of `ml_table_columns::numbers`.
+/// `Error::Domain` when a position is no column, and for categories and texts, which `one_hot`
+/// or `codes` turn into numbers.
+pub fn matrix(t: &Table, columns: &[usize], gaps: Gaps) -> Result<Dense, Error>
+    uses alloc
+    ensures match result {
+        Ok(d) => dense(d) && d.cols == columns.len(),
+        Err(_) => true,
+    };
+
+/// Column `i` with its missing cells filled in by a mean, a median or a fixed number, as real
+/// numbers. `Error::Domain` as for `matrix`, and for `Refuse` when a cell is missing. `Drop` and
+/// `Keep` leave the cells missing.
+pub fn imputed(c: &Column, gaps: Gaps) -> Result<Column, Error>
+    uses alloc
+    ensures match result {
+        Ok(d) => proper(d) && d.valid.len() == c.valid.len(),
+        Err(_) => true,
+    };

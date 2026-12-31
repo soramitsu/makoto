@@ -1,0 +1,124 @@
+use learn_failure::{cloned, made, plain, put};
+use learn_model_int::{checked_add, checked_mul};
+use ml_error::Error;
+use ml_vec::{product, row_fits};
+
+impl Bounds {
+    pub fn contains(&self, value: i64) -> bool {
+        self.min <= value && value <= self.max
+    }
+
+    pub fn supported(&self) -> bool {
+        self.min <= self.max && self.min >= i32::MIN as i64 && self.max <= u32::MAX as i64
+    }
+}
+
+impl Linear {
+    pub fn value(&self, row: &[i64]) -> Option<i64> {
+        if row.len() != self.weights.len() {
+            return None;
+        }
+        let mut s: i64 = self.bias;
+        for i in 0..row.len()
+            invariant i == 0 ==> s == self.bias
+        {
+            let term = checked_mul(self.weights[i], row[i])?;
+            s = checked_add(s, term)?;
+        }
+        Some(s)
+    }
+
+    pub fn same(&self, other: &Linear) -> bool {
+        self.bias == other.bias && equal(&self.weights, &other.weights)
+    }
+
+    pub fn copied(&self) -> Result<Linear, Failure> {
+        let weights = cloned(&self.weights)?;
+        Ok(Linear { bias: self.bias, weights: weights })
+    }
+}
+
+pub fn equal(a: &[i64], b: &[i64]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    for i in 0..a.len()
+        invariant forall |k in 0..i| a[k] == b[k]
+    {
+        if a[i] != b[i] {
+            return false;
+        }
+    }
+    proof {
+        same_values(a@, b@);
+    }
+    true
+}
+
+fn copy_row(out: &mut [i64], row: &[i64])
+    requires out.len() == row.len()
+{
+    for i in 0..row.len() {
+        out[i] = row[i];
+    }
+}
+
+/// Copy each row to its place. False when a row does not have `cols` cells.
+fn lay_out(rows: &[Sample], cols: usize, out: &mut [i64]) -> bool
+    requires out.len() == rows.len() * cols
+{
+    for i in 0..rows.len() {
+        if rows[i].x.len() != cols {
+            return false;
+        }
+        proof {
+            row_fits(i as int, rows.len(), cols as int);
+        }
+        copy_row(&mut out[i * cols..i * cols + cols], &rows[i].x);
+    }
+    true
+}
+
+pub fn table(rows: &[Sample], cols: usize) -> Result<Vec<i64>, Failure> {
+    let n = match product(rows.len(), cols) {
+        Some(n) => n,
+        None => {
+            return Err(plain(Error::Limit));
+        }
+    };
+    let mut out = made(n, 0i64)?;
+    let complete = lay_out(&rows, cols, &mut out);
+    if !complete {
+        return Err(plain(Error::Shape));
+    }
+    Ok(out)
+}
+
+fn take_labels(rows: &[Sample], out: &mut [i64])
+    requires out.len() == rows.len()
+{
+    for i in 0..rows.len() {
+        out[i] = rows[i].y;
+    }
+}
+
+pub fn labels(rows: &[Sample]) -> Result<Vec<i64>, Failure> {
+    let mut out = made(rows.len(), 0i64)?;
+    take_labels(&rows, &mut out);
+    Ok(out)
+}
+
+pub fn chosen(rows: &[Sample], order: &[usize]) -> Result<Vec<Sample>, Failure> {
+    let mut out: Vec<Sample> = vec_new();
+    for i in 0..order.len()
+        invariant out.len() == i
+    {
+        let k: usize = order[i];
+        if k >= rows.len() {
+            return Err(plain(Error::Shape));
+        }
+        let x = cloned(&rows[k].x)?;
+        put(&mut out, Sample { x: x, y: rows[k].y })?;
+    }
+    Ok(out)
+}

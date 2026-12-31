@@ -1,0 +1,300 @@
+// Without an argument the program answers the requests on its standard input, one line for each.
+// With one it checks what the functions refuse and how they agree with each other.
+
+mod ml_buffer;
+mod ml_check;
+mod ml_error;
+mod ml_infer;
+mod ml_infer_friedman;
+mod ml_infer_mcnemar;
+mod ml_infer_page;
+mod ml_infer_quade;
+mod ml_infer_requests;
+mod ml_real;
+
+use ml_buffer::Buffer;
+use ml_check::Report;
+use ml_error::Error;
+use ml_infer::{Alternative, Method, Options, Test, options};
+use ml_infer_friedman::{cochran_q, cochran_q_present, friedman, friedman_present};
+use ml_infer_mcnemar::{
+    mcnemar,
+    mcnemar_boundary,
+    mcnemar_of_codes,
+    mcnemar_of_codes_present,
+    mcnemar_power,
+};
+use ml_infer_page::{page, page_present};
+use ml_infer_quade::{quade, quade_present};
+use ml_infer_requests::{
+    Input,
+    at_end,
+    print_line,
+    read_input,
+    show_test,
+    take_byte,
+    take_count,
+    take_counts,
+    take_numbers,
+    take_options,
+};
+use ml_real::{INFINITY, NAN};
+
+fn main() -> u8
+    uses io, alloc, env
+{
+    let mut text = [0u8; 1024];
+    let length = os_arg(1, &mut text);
+    let mut r = Report::new();
+    let done = if length == -2 { serve() } else { own_checks(&mut r) };
+    match done {
+        Ok(_) => {}
+        Err(_) => r.expect("no error", false),
+    }
+    if length == -2 {
+        return if r.failed { 1 } else { 0 };
+    }
+    r.finish()
+}
+
+fn serve() -> Result<(), Error>
+    uses io, alloc
+{
+    let mut i = read_input()?;
+    for _request in 0..u64::MAX {
+        if at_end(&i) {
+            break;
+        }
+        let mut b = Buffer::new();
+        answer(&mut i, &mut b)?;
+        print_line(b)?;
+    }
+    Ok(())
+}
+
+/// The tests of a table: 0 Friedman, 1 Cochran's Q, 2 Page. With `gaps` those without gaps.
+fn of_table(i: &mut Input, op: usize, gaps: bool) -> Result<Test, Error>
+    uses alloc
+{
+    let columns = take_count(&mut i);
+    if op == 1 {
+        let codes = take_counts(&mut i)?;
+        let o = take_options(&mut i);
+        return if gaps {
+            cochran_q_present(&codes, columns, o)
+        } else {
+            cochran_q(&codes, columns, o)
+        };
+    }
+    let ys = take_numbers(&mut i)?;
+    let o = take_options(&mut i);
+    if op == 0 {
+        return if gaps { friedman_present(&ys, columns, o) } else { friedman(&ys, columns, o) };
+    }
+    if gaps { page_present(&ys, columns, o) } else { page(&ys, columns, o) }
+}
+
+fn answer(i: &mut Input, b: &mut Buffer) -> Result<(), Error>
+    uses alloc
+{
+    let op = take_byte(&mut i);
+    let gap = take_byte(&mut i);
+    if op == 5 {
+        let columns = take_count(&mut i);
+        let ys = take_numbers(&mut i)?;
+        let t = if gap == 1 { quade_present(&ys, columns) } else { quade(&ys, columns) };
+        show_test(&mut b, &t);
+        return Ok(());
+    }
+    if op < 3 {
+        let t = of_table(&mut i, op, gap == 1);
+        show_test(&mut b, &t);
+        return Ok(());
+    }
+    if op == 3 {
+        let both = take_count(&mut i);
+        let first = take_count(&mut i);
+        let second = take_count(&mut i);
+        let neither = take_count(&mut i);
+        let o = take_options(&mut i);
+        let t = if gap == 3 {
+            mcnemar_boundary(both, first, second, neither, o)
+        } else if gap == 2 {
+            mcnemar_power(both, first, second, neither, o)
+        } else {
+            mcnemar(both, first, second, neither, o)
+        };
+        show_test(&mut b, &t);
+        return Ok(());
+    }
+    let xs = take_counts(&mut i)?;
+    let ys = take_counts(&mut i)?;
+    let o = take_options(&mut i);
+    let t = if gap == 1 {
+        mcnemar_of_codes_present(&xs, &ys, o)
+    } else {
+        mcnemar_of_codes(&xs, &ys, o)
+    };
+    show_test(&mut b, &t);
+    Ok(())
+}
+
+fn domain(r: Result<Test, Error>) -> bool {
+    match r {
+        Err(Error::Domain) => true,
+        _ => false,
+    }
+}
+
+fn shape(r: Result<Test, Error>) -> bool {
+    match r {
+        Err(Error::Shape) => true,
+        _ => false,
+    }
+}
+
+fn limit(r: Result<Test, Error>) -> bool {
+    match r {
+        Err(Error::Limit) => true,
+        _ => false,
+    }
+}
+
+fn own_checks(r: &mut Report) -> Result<(), Error>
+    uses io, alloc
+{
+    let test0 = [1.0, 2.0, 3.0, 2.0, 1.0, 3.0];
+    let test1 = [1.0, NAN, 1.0, 1.0, 2.0, 3.0, 2.0, 1.0, 3.0];
+    let test2 = [1.0, 2.0];
+    let test3 = [1.0, 2.0, 1.0, 2.0];
+    let test4 = [1.0, 2.0, 3.0];
+    let test5 = [NAN, INFINITY, 2.0, 0.0, 1.0, 3.0];
+    let a = quade(&test0, 3)?;
+    r.expect("Quade weighted ranks in two equal ranges", a.statistic == 3.0 && a.effect == 0.75);
+    r.expect("Quade probability for F(2,2)", a.p_value == 0.25);
+    let b = quade_present(&test1, 3)?;
+    r.expect("rank only complete rows", b.p_value == a.p_value && b.missing == 1);
+    r.expect("Quade needs two rows", domain(quade(&test2, 2)));
+    r.expect("Quade needs a residual", domain(quade(&test3, 2)));
+    r.expect("Quade refuses unequal row lengths", shape(quade(&test4, 2)));
+    r.expect("Quade refuses infinity even in a gap", domain(quade_present(&test5, 2)));
+    refusals(&mut r);
+    agreements(&mut r)
+}
+
+fn refusals(r: &mut Report)
+    uses io, alloc
+{
+    let ys = [1.0, 2.0, 3.0, 2.0, 1.0, 3.0];
+    let gap = [1.0, NAN, 3.0, 2.0, 1.0, 3.0];
+    let gaps = [1.0, NAN, 3.0, 2.0, 1.0, NAN];
+    let far = [1.0, INFINITY, 3.0, 2.0, 1.0, 3.0];
+    let same = [1.0, 1.0, 1.0, 2.0, 2.0, 2.0];
+    let none = [0.0; 0];
+    let wide = [0.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0, 10.0];
+    let codes: [usize; 4] = [0, 1, 2, 1];
+    let short: [usize; 2] = [0, 1];
+    let mut o = options();
+    r.expect("friedman refuses a shape", shape(friedman(&ys, 4, o)));
+    r.expect("friedman refuses one column", domain(friedman(&ys, 1, o)));
+    r.expect("friedman refuses no column", domain(friedman(&ys, 0, o)));
+    r.expect("friedman refuses no row", domain(friedman(&none, 3, o)));
+    r.expect("friedman refuses a gap", domain(friedman(&gap, 3, o)));
+    r.expect("friedman_present refuses gaps in all rows", domain(friedman_present(&gaps, 3, o)));
+    r.expect("friedman_present refuses an infinite value", domain(friedman_present(&far, 3, o)));
+    r.expect("friedman refuses constant rows", domain(friedman(&same, 3, o)));
+    r.expect("page refuses constant rows", domain(page(&same, 3, o)));
+    r.expect("page refuses a gap", domain(page(&gap, 3, o)));
+    r.expect("cochran_q refuses a code above 1", domain(cochran_q(&codes, 2, o)));
+    r.expect("mcnemar refuses no units", domain(mcnemar(0, 0, 0, 0, o)));
+    r.expect("boundary refuses no units", domain(mcnemar_boundary(0, 0, 0, 0, o)));
+    r.expect("boundary refuses 2^32 units", limit(mcnemar_boundary(0xFFFFFFFF, 1, 0, 0, o)));
+    r.expect("mcnemar refuses 2^32 units", limit(mcnemar(0xFFFFFFFF, 1, 0, 0, o)));
+    r.expect("mcnemar_of_codes refuses two lengths", shape(mcnemar_of_codes(&codes, &short, o)));
+    r.expect(
+        "mcnemar_of_codes refuses a code above 1",
+        domain(mcnemar_of_codes(&codes, &codes, o)),
+    );
+    o.method = Method::Exact;
+    r.expect("friedman has a limit for the exact test", limit(friedman(&wide, 11, o)));
+    r.expect("page has a limit for the exact test", limit(page(&wide, 11, o)));
+    o.level = 1.0;
+    r.expect("mcnemar refuses a level of 1", domain(mcnemar(1, 2, 3, 4, o)));
+    r.expect("boundary refuses a level of 1", domain(mcnemar_boundary(1, 2, 3, 4, o)));
+}
+
+fn agreements(r: &mut Report) -> Result<(), Error>
+    uses io, alloc
+{
+    // For two columns the tests of Friedman, Cochran and McNemar and Page's are the same.
+    let mut o = options();
+    let codes: [usize; 20] = [1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 0, 1, 1, 1, 0, 0, 1, 0, 1, 0];
+    let a = cochran_q(&codes, 2, o)?;
+    let b = mcnemar(1, 7, 1, 1, o)?;
+    r.expect("Cochran's Q for two columns is McNemar's test", a.p_value == b.p_value);
+    let s = mcnemar_power(1, 7, 1, 1, o)?;
+    let interior = mcnemar_boundary(1, 7, 1, 1, o)?;
+    r.expect(
+        "positive cells preserve the limits",
+        interior.low == s.low && interior.high == s.high,
+    );
+    let edge = mcnemar_boundary(0, 9, 1, 0, o)?;
+    let power = mcnemar_power(0, 9, 1, 0, o)?;
+    let other = mcnemar_boundary(0, 1, 9, 0, o)?;
+    r.expect("the power interval misses a sparse design", power.high < 0.9765);
+    r.expect("the guarded interval includes it", edge.low < 0.9765 && edge.high > 0.9765);
+    r.expect(
+        "exchanging groups reflects the limits",
+        edge.low == -other.high && edge.high == -other.low,
+    );
+    r.expect("the probability stays unchanged", edge.p_value == power.p_value);
+    let no_second = mcnemar_boundary(1, 9, 0, 0, o)?;
+    r.expect("one concordant pair", no_second.high > edge.high);
+    let tied = mcnemar_boundary(1, 0, 0, 9, o)?;
+    r.expect("only concordant pairs", tied.low == -tied.high && tied.high > 0.3);
+    r.expect("interval choice preserves p", s.p_value == b.p_value);
+    r.expect("the two interval definitions differ", s.high != b.high);
+    let mirror = mcnemar_power(1, 1, 7, 1, o)?;
+    r.expect(
+        "exchanging groups reflects the interval",
+        mirror.low == -s.high && mirror.high == -s.low,
+    );
+    let mut ys = [0.0; 20];
+    for i in 0..20usize {
+        ys[i] = codes[i] as% f64;
+    }
+    let c = friedman(&ys, 2, o)?;
+    r.expect(
+        "Friedman's test of codes is Cochran's Q",
+        c.p_value == a.p_value && c.statistic == a.statistic,
+    );
+    let d = page(&ys, 2, o)?;
+    r.expect("Page's test for two columns is McNemar's", d.p_value == b.p_value);
+    o.alternative = Alternative::Less;
+    let upper_only = mcnemar_boundary(1, 9, 0, 0, o)?;
+    r.expect("upper limit only", upper_only.low == -1.0 && upper_only.high < no_second.high);
+    let mut quarter = o;
+    quarter.level = 0.25;
+    let crossing = mcnemar_boundary(0, 1, 1, 0, quarter)?;
+    r.expect("balanced upper limit at zero", crossing.high == 0.0);
+    quarter.level = 0.25000000000000006;
+    let near = mcnemar_boundary(0, 1, 1, 0, quarter)?;
+    r.expect("balanced upper limit above zero", near.high == 1.1102230246251565e-16);
+    quarter.level = 0.46424608206242507;
+    let small = mcnemar_boundary(0, 62, 62, 0, quarter)?;
+    r.expect("small central mass residual", small.high == 5.88140606028104e-21);
+    quarter.level = 0.48753609705351025;
+    let large = mcnemar_boundary(0, 512, 512, 0, quarter)?;
+    r.expect("central mass from the expansion", large.high == 1.977685543486825e-18);
+    let e = page(&ys, 2, o)?;
+    o.alternative = Alternative::Greater;
+    let lower_only = mcnemar_boundary(1, 0, 9, 0, o)?;
+    r.expect("lower limit only", lower_only.high == 1.0 && lower_only.low == -upper_only.high);
+    let f = mcnemar(1, 7, 1, 1, o)?;
+    r.expect("a fall is more yes in the first", e.p_value == f.p_value);
+    // One row: 6 orders of 3 columns.
+    let one = [1.0, 2.0, 3.0];
+    let g = page(&one, 3, o)?;
+    r.expect("one row that grows", f64_abs(g.p_value - 1.0 / 6.0) < 1e-16 && g.effect == 1.0);
+    Ok(())
+}

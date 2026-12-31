@@ -1,0 +1,90 @@
+use ml_error::Error;
+use ml_matrix::Matrix;
+use ml_outlier_subsets::Ellipsoid;
+use ml_random::Rng;
+
+/// The search for the minimum covariance determinant (MCD): among all sets of `h` rows, one whose
+/// covariance matrix has the smallest determinant. This is the FAST-MCD procedure of Rousseeuw
+/// and Van Driessen (1999).
+///
+/// A **concentration step** takes the mean and covariance of some rows, computes the distance of
+/// every row from them, and goes on with the `h` closest rows. Its determinant is never larger
+/// than that of the `h` rows before it. Steps that are repeated therefore end, in a set that
+/// another step does not improve. That need not be the best of all sets, so the search begins
+/// from many random ones:
+///
+/// 1. Up to 600 rows: each of `starts` starts draws `p + 1` rows, and one more as long as their
+///    covariance is singular, and makes two concentration steps. The `kept` best sets go on.
+/// 2. Above 600 rows, up to 1500 of them are drawn and divided into groups of 300 or a little
+///    more, at most five. The starts are shared by the groups, and each start makes its two
+///    steps within its group, for a subset of the size `ceil(h m / n)` for `m` rows, at least
+///    `p + 1`. A start that runs into a singular subset of a group is given up. The best `kept`
+///    of each group make two steps on the union of the groups, and the `kept` best of
+///    these go on.
+/// 3. The sets that go on make steps on all rows until a step gives the same rows or does not
+///    lower the determinant, or `limit` steps are done. The smallest determinant wins, and of
+///    equal ones the first.
+///
+/// A row with a number beyond `REACH` is not drawn for a start. It would hide the other columns
+/// in the squares of the covariance, so that a set with it looks singular. Every step measures
+/// it like the others.
+///
+/// Rows with equal distances are taken in the order of their numbers. Two sets with the same
+/// rows count once among the best. The groups are the first rows of a random order: draw `i`
+/// takes the row at `i + below(n - i)` of a list and swaps it to place `i`. The draws of the
+/// starts work in the same way on a list of the rows of the group within reach, which is not put
+/// back in order between the starts.
+
+/// `2^20` units of `ml_outlier_units::prepared`.
+pub const REACH: f64 = 1048576.0;
+
+#[derive(Copy)]
+pub struct Search {
+    /// The number of rows `h`, from `p + 1` to `n`. 0 stands for `usual_size`.
+    pub size: usize,
+    pub starts: usize,
+    pub kept: usize,
+    pub limit: usize,
+}
+
+/// 500 starts, of which 10 are followed to the end, for at most 200 steps.
+pub fn search_default() -> Search
+    ensures result.size == 0;
+
+example search_default() == Search { size: 0, starts: 500, kept: 10, limit: 200 };
+example search_default() != Search { size: 1, starts: 500, kept: 10, limit: 200 };
+
+/// `floor((n + p + 1) / 2)` for `n` rows of `p` columns, the size that stands up to the most
+/// outliers: fewer than `n - h + 1` wild rows cannot carry the estimate away.
+pub fn usual_size(n: usize, p: usize) -> usize
+    ensures p < n ==> result <= n;
+
+example usual_size(100, 5) == 53;
+example usual_size(100, 5) != 101;
+
+/// Rows in increasing order, and their ellipsoid.
+pub struct Subset {
+    pub rows: Vec<usize>,
+    pub fit: Ellipsoid,
+}
+
+pub struct Found {
+    pub best: Subset,
+    /// How many sets were followed to the end, and how many of them ended in these rows. If few
+    /// agree, more starts may find a smaller determinant.
+    pub followed: usize,
+    pub agreeing: usize,
+    /// The concentration steps on all rows, over all sets.
+    pub steps: usize,
+    /// False when the best set was still changing at the limit.
+    pub converged: bool,
+}
+
+/// Search the rows of `z`, whose columns should have a common size (`ml_outlier_units`).
+///
+/// `None` when a set of `h` rows with a singular covariance matrix was found. Its determinant is
+/// 0 and cannot be beaten, but it has no distances: `h` rows lie on a hyperplane, as when a
+/// column has the same value in `h` rows. `Error::Domain` unless `p < h <= n` and there are
+/// `starts` and `kept`.
+pub fn search(z: &Matrix, config: &Search, r: &mut Rng) -> Result<Option<Found>, Error>
+    uses alloc;

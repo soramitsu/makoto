@@ -1,0 +1,286 @@
+use ml_survival_order::arranged;
+use ml_survival_sample::entry;
+use ml_vec::{filled, push};
+
+fn key(codes: &[usize], i: usize) -> usize {
+    if i < codes.len() { codes[i] } else { 0 }
+}
+
+fn time(s: &Sample, i: usize) -> f64 {
+    if i < s.times.len() { s.times[i] } else { 0.0 }
+}
+
+fn is_seen(s: &Sample, i: usize) -> bool {
+    if i < s.seen.len() { s.seen[i] } else { false }
+}
+
+/// The end of the run of `rows` from `from` on that are compared with each other.
+fn group_end(strata: &[usize], levels: &[usize], rows: &[usize], from: usize) -> usize
+    requires from < rows.len()
+    ensures from < result && result <= rows.len()
+{
+    let (g, h) = (key(&strata, rows[from]), key(&levels, rows[from]));
+    let mut end = from + 1;
+    while end < rows.len() && key(&strata, rows[end]) == g && key(&levels, rows[end]) == h
+        invariant from < end && end <= rows.len()
+        decreases rows.len() - end
+    {
+        end = end + 1;
+    }
+    end
+}
+
+/// The end of the run from `from` on with the same time.
+fn run_end(s: &Sample, rows: &[usize], from: usize) -> usize
+    requires from < rows.len()
+    ensures from < result && result <= rows.len()
+{
+    let t = time(&s, rows[from]);
+    let mut end = from + 1;
+    while end < rows.len() && time(&s, rows[end]) == t
+        invariant from < end && end <= rows.len()
+        decreases rows.len() - end
+    {
+        end = end + 1;
+    }
+    end
+}
+
+/// The first of the moments from `low` on whose time is after `t`, or their number. Their times
+/// increase.
+fn first_after(moments: &[Moment], low: usize, t: f64) -> usize {
+    let mut a = low;
+    let mut b = moments.len();
+    while a < b
+        invariant b <= moments.len()
+        decreases b - a
+    {
+        let m = a + (b - a) / 2;
+        if moments[m].time > t {
+            b = m;
+        } else {
+            a = m + 1;
+        }
+    }
+    a
+}
+
+fn count_seen(s: &Sample, rows: &[usize]) -> usize
+    ensures result <= rows.len()
+{
+    let mut n: usize = 0;
+    for k in 0..rows.len()
+        invariant n <= k
+    {
+        if is_seen(&s, rows[k]) {
+            n = n + 1;
+        }
+    }
+    n
+}
+
+/// Add the rows of one run of equal times that have the event, or those that have not. A row that
+/// entered after the last moment is left out.
+fn add_rows(s: &Sample, rows: &[usize], base: usize, seen: bool, l: &mut Layout) -> Result<
+    (),
+    Error,
+>
+    uses alloc
+{
+    for k in 0..rows.len() {
+        let i = rows[k];
+        if is_seen(&s, i) == seen {
+            let since = first_after(&l.moments, base, entry(&s, i));
+            if since < l.moments.len() {
+                push(&mut l.rows, i)?;
+                push(&mut l.since, since)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Add the rows of one stratum, which are in the order of their times.
+fn add_group(s: &Sample, rows: &[usize], stratum: usize, l: &mut Layout) -> Result<(), Error>
+    uses alloc
+{
+    let base = l.moments.len();
+    let mut k: usize = 0;
+    while k < rows.len()
+        invariant k <= rows.len()
+        decreases rows.len() - k
+    {
+        let stop = run_end(&s, &rows, k);
+        let seen = count_seen(&s, &rows[k..stop]);
+        if seen > 0 {
+            let first = l.rows.len();
+            let m = Moment {
+                time: time(&s, rows[k]),
+                stratum: stratum,
+                first: first,
+                seen: first +% seen,
+                end: first,
+                left: 0,
+                until: 0,
+                fresh: false,
+                opening: 0,
+            };
+            push(&mut l.moments, m)?;
+            add_rows(&s, &rows[k..stop], base, true, &mut l)?;
+        }
+        if l.moments.len() > base {
+            add_rows(&s, &rows[k..stop], base, false, &mut l)?;
+        }
+        k = stop;
+    }
+    Ok(())
+}
+
+/// Each moment ends where the next begins.
+fn close(moments: &mut [Moment], places: usize) {
+    let n = moments.len();
+    for e in 0..n
+        invariant moments.len() == n
+    {
+        let end = if e + 1 < n { moments[e + 1].first } else { places };
+        let mut m = moments[e];
+        m.end = end;
+        moments[e] = m;
+    }
+}
+
+fn count_starts(since: &[usize], starts: &mut [usize])
+    ensures starts.len() == old(starts).len()
+{
+    for p in 0..since.len() {
+        let e = since[p];
+        if e < starts.len() {
+            starts[e] = starts[e] +% 1;
+        }
+    }
+}
+
+/// Find the blocks, from the last moment to the first.
+fn mark_blocks(moments: &mut [Moment], starts: &[usize])
+    ensures moments.len() == old(moments).len()
+{
+    let n = moments.len();
+    let mut inside: usize = 0;
+    for k in 0..n
+        invariant moments.len() == n
+    {
+        let e = n - 1 - k;
+        let mut m = moments[e];
+        let begins = if e < starts.len() { starts[e] } else { 0 };
+        inside = inside +% (m.end -% m.first) -% begins;
+        m.fresh = inside == 0;
+        moments[e] = m;
+    }
+}
+
+/// Number the blocks and share out `leaving`. `starts[e]` becomes the place in `leaving` where the
+/// rows of moment `e` go. Returns the length of `leaving`.
+fn share_out(moments: &mut [Moment], starts: &mut [usize]) -> usize
+    ensures moments.len() == old(moments).len()
+    ensures starts.len() == old(starts).len()
+{
+    let mut opening: usize = 0;
+    let mut used: usize = 0;
+    for e in 0..moments.len() {
+        let mut m = moments[e];
+        if m.fresh {
+            opening = e;
+        }
+        m.opening = opening;
+        m.left = used;
+        if e < starts.len() {
+            if !m.fresh {
+                used = used +% starts[e];
+            }
+            starts[e] = m.left;
+        }
+        m.until = used;
+        moments[e] = m;
+    }
+    used
+}
+
+fn list_leaving(moments: &[Moment], since: &[usize], next: &mut [usize], leaving: &mut [usize])
+    ensures leaving.len() == old(leaving).len()
+{
+    for p in 0..since.len() {
+        let e = since[p];
+        if e < moments.len() && e < next.len() && !moments[e].fresh {
+            let at = next[e];
+            if at < leaving.len() {
+                leaving[at] = p;
+                next[e] = at +% 1;
+            }
+        }
+    }
+}
+
+pub fn layout(s: &Sample, strata: &[usize], levels: &[usize], by_time: &[usize]) -> Result<
+    Layout,
+    Error,
+> {
+    let inner = arranged(&s, &levels, &by_time)?;
+    let rows = arranged(&s, &strata, &inner)?;
+    let mut l = Layout {
+        rows: vec_new(),
+        since: vec_new(),
+        moments: vec_new(),
+        leaving: vec_new(),
+    };
+    gather(&s, &strata, &levels, &rows, &mut l)?;
+    let mut starts = filled(l.moments.len(), 0usize)?;
+    count_starts(&l.since, &mut starts);
+    let places = l.rows.len();
+    close(&mut l.moments, places);
+    mark_blocks(&mut l.moments, &starts);
+    let used = share_out(&mut l.moments, &mut starts);
+    if used > places {
+        return Err(Error::Shape);
+    }
+    let mut leaving = filled(used, 0usize)?;
+    list_leaving(&l.moments, &l.since, &mut starts, &mut leaving);
+    l.leaving = leaving;
+    Ok(l)
+}
+
+fn gather(s: &Sample, strata: &[usize], levels: &[usize], rows: &[usize], l: &mut Layout) -> Result<
+    (),
+    Error,
+>
+    uses alloc
+{
+    let mut from: usize = 0;
+    while from < rows.len()
+        invariant from <= rows.len()
+        decreases rows.len() - from
+    {
+        let end = group_end(&strata, &levels, &rows, from);
+        add_group(&s, &rows[from..end], key(&strata, rows[from]), &mut l)?;
+        from = end;
+    }
+    Ok(())
+}
+
+fn name_moments(moments: &[Moment], out: &mut [usize])
+    ensures out.len() == old(out).len()
+{
+    for e in 0..moments.len() {
+        let m = moments[e];
+        if m.first <= m.end && m.end <= out.len() {
+            for p in m.first..m.end {
+                out[p] = e;
+            }
+        }
+    }
+}
+
+pub fn moment_of(l: &Layout) -> Result<Vec<usize>, Error> {
+    let mut out = filled(l.rows.len(), 0usize)?;
+    name_moments(&l.moments, &mut out);
+    Ok(out)
+}

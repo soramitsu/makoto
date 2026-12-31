@@ -1,0 +1,377 @@
+use ml_eps_shape::{corners, is_flat, part_end, points_taken};
+use ml_float_format::{coordinate, general, line_length, plain};
+use ml_paint::{grey, solid};
+use ml_path::{Pen, trace};
+use ml_vec::{pop, push};
+
+pub fn canvas(places: usize) -> Canvas {
+    let kept: usize = if places < 9 { places } else { 9 };
+    Canvas {
+        out: Buffer::new(),
+        places: kept,
+        digits: kept,
+        tools: Tools {
+            color: grey(0.0),
+            width: 1.0,
+            cap: Cap::Butt,
+            join: Join::Miter,
+            miter: 4.0,
+            dash: solid(),
+            face: 13,
+            size: 0.0,
+        },
+        outer: vec_new(),
+    }
+}
+
+/// Decimals that keep `places` decimals on the page where coordinates are magnified by `scale`.
+fn decimals(places: usize, scale: f64) -> usize {
+    let mut n: usize = if places < 9 { places } else { 9 };
+    let mut s = scale;
+    for i in 0..12usize {
+        if s > 1.5 && n < 15 {
+            s = s / 10.0;
+            n = n +% 1;
+        }
+    }
+    for i in 0..9usize {
+        if s <= 0.1 && n > 0 {
+            s = s * 10.0;
+            n = n - 1;
+        }
+    }
+    n
+}
+
+fn same_dash(a: &Dash, b: &Dash) -> bool {
+    if a.count != b.count || a.phase != b.phase {
+        return false;
+    }
+    for i in 0..6usize {
+        if i < a.count && a.lengths[i] != b.lengths[i] {
+            return false;
+        }
+    }
+    true
+}
+
+impl Canvas {
+    pub fn rescale(&mut self, scale: f64) {
+        self.digits = decimals(self.places, scale);
+    }
+
+    pub fn number(&mut self, x: f64) {
+        coordinate(&mut self.out, f64_to_bits(x), self.digits);
+    }
+
+    pub fn pair(&mut self, x: f64, y: f64) {
+        self.number(x);
+        self.out.byte(32);
+        self.number(y);
+        self.out.byte(32);
+    }
+
+    pub fn factor(&mut self, x: f64) {
+        let how = plain();
+        general(&mut self.out, f64_to_bits(x), 9, &how);
+    }
+
+    /// Phase and kerning displacements may round to zero. A positive line width
+    /// must never select the device hairline, even at coarse precision.
+    fn fine(&mut self, x: f64, keep: bool)
+        uses alloc
+    {
+        let places: usize = if self.digits < 3 { 6 } else { self.digits +% 3 };
+        if keep {
+            line_length(&mut self.out, f64_to_bits(x), places);
+        } else {
+            coordinate(&mut self.out, f64_to_bits(x), places);
+        }
+    }
+
+    pub fn save(&mut self) {
+        let done = push(&mut self.outer, self.tools);
+        if let Err(_) = done {
+            self.out.full = true;
+        }
+        self.out.text("q\n");
+    }
+
+    pub fn restore(&mut self) {
+        let last = pop(&mut self.outer);
+        if let Some(t) = last {
+            self.tools = t;
+        }
+        self.out.text("Q\n");
+    }
+
+    pub fn enter(&mut self, m: &Affine) {
+        if m.a == 1.0 && m.b == 0.0 && m.c == 0.0 && m.d == 1.0 {
+            if m.e != 0.0 || m.f != 0.0 {
+                self.pair(m.e, m.f);
+                self.out.text("t\n");
+            }
+            return;
+        }
+        self.out.byte(91);
+        self.factor(m.a);
+        self.out.byte(32);
+        self.factor(m.b);
+        self.out.byte(32);
+        self.factor(m.c);
+        self.out.byte(32);
+        self.factor(m.d);
+        self.out.byte(32);
+        self.number(m.e);
+        self.out.byte(32);
+        self.number(m.f);
+        self.out.text("]cm\n");
+    }
+
+    fn component(&mut self, x: f64)
+        uses alloc
+    {
+        coordinate(&mut self.out, f64_to_bits(x), 4);
+        self.out.byte(32);
+    }
+
+    pub fn tint(&mut self, c: Rgba) {
+        self.component(c.r);
+        if c.r == c.g && c.r == c.b {
+            self.out.text("g");
+            return;
+        }
+        self.component(c.g);
+        self.component(c.b);
+        self.out.text("k");
+    }
+
+    pub fn color(&mut self, c: Rgba) {
+        let t = self.tools.color;
+        if t.r == c.r && t.g == c.g && t.b == c.b {
+            return;
+        }
+        self.tools.color = c;
+        self.tint(c);
+        self.out.byte(10);
+    }
+
+    pub fn line(&mut self, t: &Stroke) {
+        if self.tools.width != t.width {
+            self.tools.width = t.width;
+            self.fine(t.width, true);
+            self.out.text(" w\n");
+        }
+        if self.tools.cap != t.cap {
+            self.tools.cap = t.cap;
+            match t.cap {
+                Cap::Butt => self.out.text("0 J\n"),
+                Cap::Round => self.out.text("1 J\n"),
+                Cap::Square => self.out.text("2 J\n"),
+            }
+        }
+        if self.tools.join != t.join {
+            self.tools.join = t.join;
+            match t.join {
+                Join::Miter => self.out.text("0 j\n"),
+                Join::Round => self.out.text("1 j\n"),
+                Join::Bevel => self.out.text("2 j\n"),
+            }
+        }
+        if t.join == Join::Miter && self.tools.miter != t.miter {
+            self.tools.miter = t.miter;
+            self.factor(t.miter);
+            self.out.text(" M\n");
+        }
+        if !same_dash(&self.tools.dash, &t.dash) {
+            self.tools.dash = t.dash;
+            self.dash(&t.dash);
+        }
+    }
+
+    fn dash(&mut self, d: &Dash)
+        uses alloc
+    {
+        self.out.byte(91);
+        for i in 0..6usize {
+            if i < d.count {
+                if i > 0 {
+                    self.out.byte(32);
+                }
+                self.fine(d.lengths[i], true);
+            }
+        }
+        self.out.byte(93);
+        self.fine(if d.count > 0 { d.phase } else { 0.0 }, false);
+        self.out.text(" d\n");
+    }
+
+    pub fn outline(&mut self, verbs: &[Verb], points: &[Point], flat: bool) {
+        let mut v: usize = 0;
+        let mut p: usize = 0;
+        while v < verbs.len()
+            invariant p <= points.len()
+            decreases verbs.len() - v
+        {
+            let e = part_end(&verbs, v);
+            let n = points_taken(&verbs[v..e], points.len() - p);
+            if flat || !is_flat(&points[p..p + n]) {
+                self.part(&verbs[v..e], &points[p..p + n]);
+            }
+            v = e;
+            p = p + n;
+        }
+    }
+
+    fn part(&mut self, verbs: &[Verb], points: &[Point])
+        uses alloc
+    {
+        match corners(&verbs, &points) {
+            Some(r) => {
+                self.pair(r.left, r.bottom);
+                self.pair(r.right, r.top);
+                self.out.text("r\n");
+            }
+            None => trace(&verbs, &points, &mut self),
+        }
+    }
+
+    pub fn fill(&mut self, rule: Rule) {
+        match rule {
+            Rule::NonZero => self.out.text("f "),
+            Rule::EvenOdd => self.out.text("F "),
+        }
+    }
+
+    pub fn clip(&mut self, rule: Rule) {
+        match rule {
+            Rule::NonZero => self.out.text("W "),
+            Rule::EvenOdd => self.out.text("Y "),
+        }
+    }
+
+    pub fn font(&mut self, face: usize, size: f64) {
+        if self.tools.face == face && self.tools.size == size {
+            return;
+        }
+        self.tools.face = face;
+        self.tools.size = size;
+        if face == 12 {
+            self.out.text("/Symbol ");
+        } else {
+            self.out.text("/f");
+            self.out.uint(face as u64);
+            self.out.byte(32);
+        }
+        self.fine(size, true);
+        self.out.text(" Z\n");
+    }
+
+    pub fn show(&mut self, x: f64, y: f64, glyphs: &[Glyph], size: f64) {
+        self.pair(x, y);
+        self.out.text("m\n");
+        if is_kerned(&glyphs) {
+            self.out.byte(91);
+            self.string(&glyphs, size / 1000.0, true);
+            self.out.text("]T\n");
+        } else {
+            self.string(&glyphs, 0.0, false);
+            self.out.text("S\n");
+        }
+    }
+
+    pub fn cast(&mut self, x: f64, y: f64, press: &Press, run: &Run, size: f64) -> Result<
+        (),
+        Error,
+    > {
+        self.pair(x, y);
+        self.out.text("m\n");
+        // The run selects its font itself.
+        self.tools.face = 13;
+        press.show(&run, &mut self.out, size, self.digits +% 1)
+    }
+
+    /// The strings between kerned pairs with the kerning between them. A long text goes on in
+    /// another line with a new operator.
+    fn string(&mut self, glyphs: &[Glyph], unit: f64, kerned: bool)
+        uses alloc
+    {
+        let mut start = self.out.data.len();
+        self.out.byte(40);
+        for i in 0..glyphs.len() {
+            let g = glyphs[i];
+            put_character(&mut self.out, (g.code % 256) as u8);
+            if glyphs.len() - i > 1 {
+                let k = g.kern as f64 * unit;
+                if kerned && g.kern != 0 {
+                    self.out.byte(41);
+                    self.fine(k, false);
+                    self.out.byte(40);
+                }
+                if self.out.data.len() -% start > 200 {
+                    if kerned {
+                        self.out.text(")]T\n[(");
+                    } else {
+                        self.out.text(")S\n(");
+                    }
+                    start = self.out.data.len();
+                }
+            }
+        }
+        self.out.byte(41);
+    }
+}
+
+fn is_kerned(glyphs: &[Glyph]) -> bool {
+    for i in 0..glyphs.len() {
+        if glyphs[i].kern != 0 && glyphs.len() - i > 1 {
+            return true;
+        }
+    }
+    false
+}
+
+pub fn put_character(b: &mut Buffer, c: u8) {
+    if c < 32 || c > 126 {
+        b.byte(92);
+        b.byte(48 + c / 64);
+        b.byte(48 + c / 8 % 8);
+        b.byte(48 + c % 8);
+        return;
+    }
+    if c == 40 || c == 41 || c == 92 {
+        b.byte(92);
+    }
+    b.byte(c);
+}
+
+impl Pen for Canvas {
+    fn move_to(&mut self, p: Point)
+        uses alloc
+    {
+        self.pair(p.x, p.y);
+        self.out.text("m\n");
+    }
+
+    fn line_to(&mut self, p: Point)
+        uses alloc
+    {
+        self.pair(p.x, p.y);
+        self.out.text("l\n");
+    }
+
+    fn curve_to(&mut self, a: Point, b: Point, c: Point)
+        uses alloc
+    {
+        self.pair(a.x, a.y);
+        self.pair(b.x, b.y);
+        self.pair(c.x, c.y);
+        self.out.text("c\n");
+    }
+
+    fn close(&mut self, at: Point)
+        uses alloc
+    {
+        self.out.text("h\n");
+    }
+}

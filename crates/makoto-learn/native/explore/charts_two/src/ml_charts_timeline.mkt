@@ -1,0 +1,223 @@
+use ml_buffer::Buffer;
+use ml_charts_data::numbers;
+use ml_charts_page::{
+    blank,
+    count_ticks,
+    panels_that_fit,
+    plain_name,
+    say_counts,
+    tell,
+    tell_all,
+    title_from,
+    x_axis,
+    y_axis,
+};
+use ml_charts_text::{count, counted, number};
+use ml_log::log10;
+use ml_plot_scale::Scale;
+use ml_plot_theme::{Pattern, column, hue};
+use ml_shapes::Marker;
+use ml_real::{max, min};
+use ml_stats_autocorrelation::autocorrelation_present;
+use ml_stats_order::order;
+use ml_vec::push;
+
+pub fn timeline_options() -> TimelineOptions {
+    let mut t = column();
+    t.height = 230.0;
+    TimelineOptions { theme: t, lags: 0, stated: true }
+}
+
+/// The rows with a time in the order of their times.
+struct Course {
+    when: Vec<f64>,
+    y: Vec<f64>,
+    /// Rows without a time.
+    lost: usize,
+}
+
+fn value_at(xs: &[f64], i: usize) -> f64 {
+    if i < xs.len() { xs[i] } else { 0.0 / 0.0 }
+}
+
+fn course(when: &Numbers, y: &Numbers) -> Result<Course, Error>
+    uses alloc
+{
+    if when.values.len() != y.values.len() {
+        return Err(Error::Shape);
+    }
+    let mut ts: Vec<f64> = vec_new();
+    let mut ys: Vec<f64> = vec_new();
+    for i in 0..when.values.len() {
+        let t = when.values[i];
+        if t == t {
+            push(&mut ts, t)?;
+            push(&mut ys, value_at(&y.values, i))?;
+        }
+    }
+    let places = order(&ts)?;
+    Ok(
+        Course {
+            when: picked(&ts, &places)?,
+            y: picked(&ys, &places)?,
+            lost: when.values.len() -% ts.len(),
+        },
+    )
+}
+
+fn picked(xs: &[f64], places: &[usize]) -> Result<Vec<f64>, Error>
+    uses alloc
+{
+    let mut out: Vec<f64> = vec_new();
+    for i in 0..places.len() {
+        push(&mut out, value_at(&xs, places[i]))?;
+    }
+    Ok(out)
+}
+
+/// Whether the steps of rising times differ by less than a sixth, as those of months do.
+fn is_even(when: &[f64]) -> bool {
+    let mut low: f64 = 1.0 / 0.0;
+    let mut high: f64 = 0.0;
+    for i in 0..when.len() {
+        if i > 0 {
+            let d = when[i] - when[i - 1];
+            low = min(low, d);
+            high = max(high, d);
+        }
+    }
+    high <= low * 7.0 / 6.0
+}
+
+fn draw_course(f: &mut Figure, when: &Numbers, y: &Numbers, c: &Course, stated: bool)
+    uses alloc
+{
+    x_axis(&mut f, &when);
+    y_axis(&mut f, &y);
+    let mut used: usize = 0;
+    for i in 0..c.y.len() {
+        if c.y[i] == c.y[i] {
+            used = used +% 1;
+        }
+    }
+    if stated {
+        let mut b = Buffer::new();
+        say_counts(&mut b, used, y.values.len() -% used, 0);
+        title_from(&mut f, b);
+    }
+    if used == 0 {
+        if when.dates {
+            f.x_scale(Scale::Linear);
+        }
+        blank(&mut f, "No values");
+        return;
+    }
+    let t = f.theme;
+    f.line(&c.when, &c.y);
+    f.color(hue(&t, 0));
+    f.width(0.8 * t.line);
+    if used <= 60 {
+        f.scatter(&c.when, &c.y);
+        f.color(hue(&t, 0));
+        f.marker(Marker::Circle);
+        f.size(0.7 * t.marker);
+    }
+}
+
+pub fn course_on(f: &mut Figure, when: &Numbers, y: &Numbers, stated: bool) -> Result<(), Error> {
+    let c = course(&when, &y)?;
+    draw_course(&mut f, &when, &y, &c, stated);
+    Ok(())
+}
+
+fn usual_lags(n: usize) -> usize {
+    let most = min(10.0 * log10(max(n as% f64, 1.0)), n as% f64 / 2.0);
+    max(f64_floor(most), 1.0) as% usize
+}
+
+pub fn memory_on(f: &mut Figure, y: &Numbers, lags: usize) -> Result<(), Error> {
+    f.x_label("Lag (observations)");
+    f.y_label("Autocorrelation");
+    let n = y.used;
+    let most = if lags == 0 { usual_lags(n) } else { lags };
+    let found = autocorrelation_present(&y.values, most);
+    match found {
+        Ok(a) => {
+            let bound = 1.96 / f64_sqrt(n as% f64);
+            draw_memory(&mut f, &a.values, bound)
+        }
+        Err(e) => {
+            if e == Error::Memory {
+                return Err(e);
+            }
+            // Constant numbers, or fewer than there are lags.
+            blank(&mut f, "Not defined");
+            Ok(())
+        }
+    }
+}
+
+fn draw_memory(f: &mut Figure, values: &[f64], bound: f64) -> Result<(), Error>
+    uses alloc
+{
+    let t = f.theme;
+    let mut ks: Vec<f64> = vec_new();
+    let mut rs: Vec<f64> = vec_new();
+    for k in 0..values.len() {
+        if k > 0 {
+            push(&mut ks, k as% f64)?;
+            push(&mut rs, values[k])?;
+        }
+    }
+    f.stems(&ks, &rs);
+    f.color(hue(&t, 0));
+    f.size(0.6 * t.marker);
+    f.level(0.0);
+    f.color(t.ink);
+    f.dash(Pattern::Solid);
+    f.width(t.axis);
+    f.level(bound);
+    f.level(0.0 - bound);
+    f.x_range(0.0, 0.0 / 0.0);
+    let ticks = count_ticks(rs.len() as% f64, true)?;
+    f.x_ticks(&ticks);
+    Ok(())
+}
+
+pub fn timeline(when: &Numbers, y: &Numbers, o: TimelineOptions) -> Result<Figure, Error> {
+    let mut f = Figure::new(o.theme);
+    let c = course(&when, &y)?;
+    // Two thirds for the values, and one half on a page that is too low for three rows.
+    let upper: usize = if panels_that_fit(&o.theme, true) >= 3 { 2 } else { 1 };
+    f.panels(upper + 1, 1);
+    f.panel(0, 0);
+    f.spanning(upper, 1);
+    draw_course(&mut f, &when, &y, &c, o.stated);
+    f.panel(upper, 0);
+    let own = numbers(&y.name, &c.y)?;
+    memory_on(&mut f, &own, o.lags)?;
+    let mut b = Buffer::new();
+    plain_name(&mut b, &y.name);
+    b.text(" over ");
+    plain_name(&mut b, &when.name);
+    b.text(": ");
+    counted(&mut b, own.used, "value");
+    if own.missing > 0 {
+        b.text(", ");
+        count(&mut b, own.missing);
+        b.text(" missing");
+    }
+    if c.lost > 0 {
+        b.text(", ");
+        counted(&mut b, c.lost, "row");
+        b.text(" without a time left out");
+    }
+    b.text(". Below, the autocorrelation with the divisor n for each lag. The dashed lines at ");
+    number(&mut b, 1.96 / f64_sqrt(max(own.used as% f64, 1.0)), 2);
+    b.text(" up and down hold 95% of the coefficients of a series without memory.");
+    tell_all(&mut f, b);
+    if !is_even(&c.when) {
+        tell(&mut f, "The observations are not equally far apart, and a lag is a number of them.");
+    }
+    Ok(f)
+}

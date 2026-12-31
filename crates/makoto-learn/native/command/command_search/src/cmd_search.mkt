@@ -1,0 +1,90 @@
+use cmd_claim::{enter, replay};
+use cmd_compare::compare;
+use cmd_comparison::{Action, parse};
+use cmd_host::{Class, Destination, destination, finish, refuse};
+use cmd_refine::refine;
+use cmd_superopt::superoptimize;
+use cmd_synthesis::synthesize;
+use cmd_tune::tune;
+use ml_buffer::Buffer;
+use ml_text::equal;
+
+pub fn search(start: &Hello) -> Result<(), Error> {
+    let done = command(&start);
+    // Only a refused reservation has its own exit status.
+    match done {
+        Ok(_) => Ok(()),
+        Err(e) => if e == Error::Memory { Err(Error::Memory) } else { Err(Error::Io(-5)) },
+    }
+}
+
+/// End the command with a reason that was built in a buffer.
+fn say(message: Buffer) -> Result<(), Error>
+    uses io, alloc
+{
+    let done = message.finish()?;
+    refuse(&done)?;
+    finish(Class::Failure)
+}
+
+fn command(start: &Hello) -> Result<(), Error>
+    uses io, alloc
+{
+    if start.arguments.len() == 0 {
+        return finish(Class::Unported);
+    }
+    if equal(&start.arguments[0], "--check-equivalence")
+        || equal(&start.arguments[0], "--check-refinement") {
+        let stopped = replay()?;
+        return match stopped {
+            Some(class) => finish(class),
+            None => finish(Class::Success),
+        };
+    }
+    let mut action = Action::Superoptimize;
+    if equal(&start.arguments[0], "--compare") {
+        action = Action::Compare;
+    } else if equal(&start.arguments[0], "--synthesize") {
+        action = Action::Synthesize;
+    }
+    let mut why = Buffer::new();
+    let parsed = parse(&start.arguments, action, &start.architecture, &mut why)?;
+    let request = match parsed {
+        Some(r) => r,
+        None => {
+            return say(why);
+        }
+    };
+    let measured = request.inputs != 0;
+    let writes = action == Action::Synthesize;
+    let place = destination()?;
+    let path = match place {
+        Destination::Free(path) => path,
+        Destination::Stopped(class) => {
+            return finish(class);
+        }
+        Destination::Refused(path, reason) => {
+            let mut b = Buffer::new();
+            b.text("invalid output ");
+            b.text(&path);
+            b.text(": ");
+            b.text(&reason);
+            return say(b);
+        }
+    };
+    let stopped = enter()?;
+    match stopped {
+        Some(class) => finish(class),
+        None => if action == Action::Superoptimize {
+            superoptimize(&start.arguments, request, &path)
+        } else if request.refinement && (writes || measured) {
+            refine(&start.arguments, request, &path)
+        } else if writes {
+            synthesize(&start.arguments, request, &path)
+        } else if measured {
+            tune(&start.arguments, request, &path)
+        } else {
+            compare(&start.arguments, request, &path)
+        },
+    }
+}

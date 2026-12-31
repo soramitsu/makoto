@@ -1,0 +1,308 @@
+use ml_impute_classes::{Classes, class_of, draw_classes, fit_classes};
+use ml_impute_design::rows_of;
+use ml_impute_linear::{Regression, draw, regress, widened};
+use ml_impute_match::matched;
+use ml_matrix::{is_valid, zeros};
+use ml_matrix_cells::cell_fits;
+use ml_matrix_gram::gram;
+use ml_vec::{push, row_fits};
+use ml_vector::dot;
+
+// Numbers
+
+/// `g - m`.
+fn less(g: &Matrix, m: &Matrix) -> Result<Matrix, Error>
+    uses alloc
+{
+    let mut out = ml_matrix::copied(&g)?;
+    if m.data.len() != out.data.len() {
+        return Err(Error::Shape);
+    }
+    subtract(&m.data, &mut out.data);
+    Ok(out)
+}
+
+fn subtract(m: &[f64], out: &mut [f64])
+    requires m.len() == out.len()
+    ensures out.len() == old(out).len()
+{
+    for i in 0..out.len() {
+        out[i] = out[i] - m[i];
+    }
+}
+
+/// The products over the rows that have the column. From the fewer rows of the two kinds, directly or by
+/// taking those of the others away from the whole.
+fn products_present(d: &Design, g: &Matrix, s: &Split) -> Result<Matrix, Error>
+    uses alloc
+{
+    if s.absent.len() < s.present.len() {
+        let x = rows_of(&d, &s.absent)?;
+        let m = gram(&x)?;
+        return less(&g, &m);
+    }
+    let x = rows_of(&d, &s.present)?;
+    gram(&x)
+}
+
+/// The predictions `z b` for some rows.
+fn predictions(z: &[f64], n: usize, width: usize, rows: &[usize], b: &[f64]) -> Result<
+    Vec<f64>,
+    Error,
+>
+    uses alloc
+    requires z.len() == n * width && b.len() == width
+{
+    let mut out: Vec<f64> = vec_new();
+    for i in 0..rows.len() {
+        let r = rows[i];
+        if r >= n {
+            return Err(Error::Shape);
+        }
+        proof {
+            row_fits(r as int, n as int, width as int);
+        }
+        push(&mut out, dot(&z[r * width..r * width + width], &b))?;
+    }
+    Ok(out)
+}
+
+fn predicted(d: &Design, rows: &[usize], b: &[f64]) -> Result<Vec<f64>, Error>
+    uses alloc
+{
+    if !is_valid(&d.z) || b.len() != d.z.cols {
+        return Err(Error::Shape);
+    }
+    predictions(&d.z.data, d.z.rows, d.z.cols, &rows, &b)
+}
+
+/// The sum of the squares of what the predictions miss in design column `c`.
+fn missed(z: &[f64], n: usize, width: usize, rows: &[usize], c: usize, p: &[f64]) -> f64
+    requires z.len() == n * width && c < width
+{
+    let mut s = 0.0;
+    for i in 0..rows.len() {
+        let r = rows[i];
+        if r < n && i < p.len() {
+            proof {
+                cell_fits(r as int, c as int, n as int, width as int);
+            }
+            let e = z[r * width + c] - p[i];
+            s = s + e * e;
+        }
+    }
+    s
+}
+
+fn residuals(d: &Design, rows: &[usize], c: usize, p: &[f64]) -> Result<f64, Error> {
+    if !is_valid(&d.z) || c >= d.z.cols {
+        return Err(Error::Shape);
+    }
+    Ok(missed(&d.z.data, d.z.rows, d.z.cols, &rows, c, &p))
+}
+
+/// The fitted regression, its predictions for the rows that have the column, those of the drawn coefficients
+/// for the holes, and the drawn standard deviation.
+struct Numbers {
+    fitted: Vec<f64>,
+    wanted: Vec<f64>,
+    sigma: f64,
+}
+
+fn numbers(d: &Design, g: &Matrix, predictors: &[usize], c: usize, s: &Split, w: &Draws) -> Result<
+    Numbers,
+    Error,
+>
+    uses alloc
+{
+    let own = products_present(&d, &g, &s)?;
+    let r: Regression = regress(&own, &predictors, c)?;
+    let b = widened(&predictors, &r.estimates, d.z.cols)?;
+    let fitted = predicted(&d, &s.present, &b)?;
+    let rss = residuals(&d, &s.present, c, &fitted)?;
+    let o = draw(&r, rss, s.present.len(), w.chance, &w.normals)?;
+    let e = widened(&predictors, &o.coefficients, d.z.cols)?;
+    let wanted = predicted(&d, &s.absent, &e)?;
+    Ok(Numbers { fitted: fitted, wanted: wanted, sigma: o.sigma })
+}
+
+/// The predictions with their errors, in the units of the table.
+fn noisy(n: &Numbers, noise: &[f64], centre: f64, scale: f64) -> Result<Vec<f64>, Error>
+    uses alloc
+{
+    let mut out: Vec<f64> = vec_new();
+    for i in 0..n.wanted.len() {
+        if i >= noise.len() {
+            return Err(Error::Shape);
+        }
+        push(&mut out, centre + scale * (n.wanted[i] + n.sigma * noise[i]))?;
+    }
+    Ok(out)
+}
+
+/// `values` at some places.
+fn taken(values: &[f64], places: &[usize]) -> Result<Vec<f64>, Error>
+    uses alloc
+{
+    let mut out: Vec<f64> = vec_new();
+    for i in 0..places.len() {
+        if places[i] >= values.len() {
+            return Err(Error::Shape);
+        }
+        push(&mut out, values[places[i]])?;
+    }
+    Ok(out)
+}
+
+// Classes
+
+/// The chosen columns of some rows of the design.
+fn chosen(d: &Design, rows: &[usize], columns: &[usize]) -> Result<Matrix, Error>
+    uses alloc
+{
+    let n = rows.len();
+    let k = columns.len();
+    let mut out = zeros(n, k)?;
+    if !is_valid(&d.z) {
+        return Err(Error::Shape);
+    }
+    gather(&d.z.data, d.z.rows, d.z.cols, &rows, &columns, &mut out.data, n, k);
+    Ok(out)
+}
+
+fn gather(
+    z: &[f64],
+    all: usize,
+    width: usize,
+    rows: &[usize],
+    columns: &[usize],
+    out: &mut [f64],
+    n: usize,
+    k: usize,
+)
+    requires z.len() == all * width && rows.len() == n && columns.len() == k && out.len() == n * k
+    ensures out.len() == old(out).len()
+{
+    for i in 0..n {
+        for l in 0..k {
+            let r = rows[i];
+            let c = columns[l];
+            if r < all && c < width {
+                proof {
+                    cell_fits(r as int, c as int, all as int, width as int);
+                    cell_fits(i as int, l as int, n as int, k as int);
+                }
+                out[i * k + l] = z[r * width + c];
+            }
+        }
+    }
+}
+
+fn classes(d: &Design, predictors: &[usize], levels: usize, s: &Split, w: &Draws) -> Result<
+    Vec<f64>,
+    Error,
+>
+    uses alloc
+{
+    let x = chosen(&d, &s.present, &predictors)?;
+    let c = fit_classes(&x, &s.values, levels)?;
+    let b = draw_classes(&c, &w.normals)?;
+    let y = chosen(&d, &s.absent, &predictors)?;
+    drawn_classes(&c, &b, &y, &w.first)
+}
+
+/// A class for each row of `y`.
+fn drawn_classes(c: &Classes, b: &[f64], y: &Matrix, first: &[f64]) -> Result<Vec<f64>, Error>
+    uses alloc
+{
+    let mut out: Vec<f64> = vec_new();
+    if !is_valid(&y) || first.len() != y.rows {
+        return Err(Error::Shape);
+    }
+    for i in 0..y.rows {
+        proof {
+            row_fits(i as int, y.rows as int, y.cols as int);
+        }
+        let v = class_of(&c, &b, &y.data[i * y.cols..i * y.cols + y.cols], first[i])?;
+        push(&mut out, v as% f64)?;
+    }
+    Ok(out)
+}
+
+/// Random observed values.
+fn random(s: &Split, first: &[f64]) -> Result<Vec<f64>, Error>
+    uses alloc
+{
+    let n = s.values.len();
+    if n == 0 {
+        return Err(Error::Domain);
+    }
+    let mut out: Vec<f64> = vec_new();
+    for i in 0..first.len() {
+        let mut at = f64_floor(first[i] * (n as% f64)) as% usize;
+        if at >= n {
+            at = n - 1;
+        }
+        push(&mut out, s.values[at])?;
+    }
+    Ok(out)
+}
+
+fn any_step(
+    d: &Design,
+    g: &Matrix,
+    predictors: &[usize],
+    j: usize,
+    s: &Split,
+    method: Method,
+    w: &Draws,
+) -> Result<Vec<f64>, Error>
+    uses alloc
+{
+    if j >= d.first.len() || j >= d.levels.len() || j >= d.centre.len() || j >= d.scale.len() {
+        return Err(Error::Shape);
+    }
+    if s.values.len() != s.present.len() {
+        return Err(Error::Shape);
+    }
+    let levels = d.levels[j];
+    match method {
+        Method::Linear => {
+            if levels > 0 {
+                return Err(Error::Domain);
+            }
+            let n = numbers(&d, &g, &predictors, d.first[j], &s, &w)?;
+            noisy(&n, &w.first, d.centre[j], d.scale[j])
+        }
+        Method::Matching(k) => {
+            if levels > 0 {
+                return Err(Error::Domain);
+            }
+            let n = numbers(&d, &g, &predictors, d.first[j], &s, &w)?;
+            let at = matched(&n.fitted, &n.wanted, k, &w.first, &w.second)?;
+            taken(&s.values, &at)
+        }
+        Method::Logistic => if levels == 0 {
+            Err(Error::Domain)
+        } else {
+            classes(&d, &predictors, levels, &s, &w)
+        },
+        Method::Random => random(&s, &w.first),
+    }
+}
+
+pub fn step(
+    d: &Design,
+    g: &Matrix,
+    predictors: &[usize],
+    j: usize,
+    s: &Split,
+    method: Method,
+    w: &Draws,
+) -> Result<Vec<f64>, Error> {
+    let v = any_step(&d, &g, &predictors, j, &s, method, &w)?;
+    if v.len() != s.absent.len() {
+        return Err(Error::Shape);
+    }
+    Ok(v)
+}

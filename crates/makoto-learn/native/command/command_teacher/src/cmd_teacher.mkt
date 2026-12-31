@@ -1,0 +1,258 @@
+use cmd_host::{
+    Class,
+    Contents,
+    Described,
+    Destination,
+    Opened,
+    Package,
+    broken,
+    describe,
+    destination,
+    finish,
+    open,
+    read,
+};
+use cmd_lookup::guess;
+use cmd_numbers::numbers;
+use cmd_options::put_target;
+use cmd_steps::{fail, own_name, say};
+use cmd_structure::{Learner, learner, networks};
+use cmd_teach::{Facts, Known, described};
+use cmd_trials::{Contract, Job, Task};
+use cmd_value::Value;
+use cmd_wide::{records, suits};
+use learn_config::Architecture;
+use ml_buffer::Buffer;
+use ml_text::equal;
+use ml_vec::extend;
+
+/// The largest file of keys.
+const KEYS: u64 = 1048576;
+
+pub fn imitate(args: &[Vec<u8>], o: &Options) -> Result<(), Error> {
+    let done = command(&args, &o);
+    match done {
+        Ok(_) => Ok(()),
+        Err(e) => Err(broken(e)),
+    }
+}
+
+fn command(args: &[Vec<u8>], o: &Options) -> Result<(), Error>
+    uses io, alloc
+{
+    if o.item == 0 || o.item >= args.len() || o.warm {
+        return finish(Class::Unported);
+    }
+    let place = destination()?;
+    let path = match place {
+        Destination::Free(path) => path,
+        Destination::Refused(path, reason) => {
+            let mut b = Buffer::new();
+            b.text("invalid output ");
+            b.text(&path);
+            b.text(": ");
+            b.text(&reason);
+            return say(b);
+        }
+        Destination::Stopped(class) => {
+            return finish(class);
+        }
+    };
+    let opened = open()?;
+    match opened {
+        Opened::Stopped(class) => finish(class),
+        Opened::Package(p) => package(&args, &o, p, &path),
+    }
+}
+
+/// Whether both functions are in one module.
+fn neighbors(a: &[u8], b: &[u8]) -> bool {
+    let m = own_name(&a);
+    let n = own_name(&b);
+    if m > a.len() || n > b.len() {
+        return false;
+    }
+    equal(&a[0..m], &b[0..n])
+}
+
+fn package(args: &[Vec<u8>], o: &Options, p: Package, path: &[u8]) -> Result<(), Error>
+    uses io, alloc
+{
+    // The other learner has not printed anything either at this point.
+    if p.exact {
+        return finish(Class::Unported);
+    }
+    let mut name = Buffer::new();
+    put_target(&args, &o, &mut name);
+    let target = name.finish()?;
+    if p.declared {
+        if o.target == 0 {
+            let mut b = Buffer::new();
+            b.text(&target);
+            b.text(" already exists. Choose a target explicitly with --as");
+            return say(b);
+        }
+        let found = describe(&target)?;
+        match found {
+            Described::Refused(reason) => {
+                return fail(&reason);
+            }
+            Described::Function(_) => {}
+        }
+    }
+    if o.item >= args.len() {
+        return finish(Class::Unported);
+    }
+    let mut teacher: Vec<u8> = vec_new();
+    extend(&mut teacher, &args[o.item])?;
+    if equal(&teacher, &target) || !neighbors(&teacher, &target) {
+        return fail("choose two distinct functions in the same module owned by this package");
+    }
+    let known = if p.declared {
+        described(&teacher, &target)?
+    } else {
+        described(&teacher, &teacher)?
+    };
+    match known {
+        Known::Refused(reason) => fail(&reason),
+        Known::Function(v, facts) => {
+            let task = Task {
+                teacher: teacher,
+                target: target,
+                declared: p.declared,
+                contract: Contract::Teacher,
+                objective: if o.keys == 0 { o.objective } else { Objective::Latency },
+                native: match o.native {
+                    Some(x) => x,
+                    None => true,
+                },
+                proved: o.equivalence != 0,
+            };
+            known_teacher(&args, &o, p, task, &path, v, &facts)
+        }
+    }
+}
+
+/// Fit the kind of function that the options and the signature ask for.
+fn known_teacher(
+    args: &[Vec<u8>],
+    o: &Options,
+    p: Package,
+    task: Task,
+    path: &[u8],
+    v: Value,
+    facts: &Facts,
+) -> Result<(), Error>
+    uses io, alloc
+{
+    if !facts.identified {
+        return fail("cannot identify the teacher's executable closure");
+    }
+    if o.keys != 0 {
+        if !facts.same_contract {
+            return fail("guarded lookup needs matching requires and ensures clauses");
+        }
+        let j = at_place(p, &path, v, &facts)?;
+        return lookup(&args, &o, j, task);
+    }
+    let chosen = o.policy != Policy::Numeric || o.structure == Structure::BitTree;
+    if !chosen && ranked(&o) {
+        let found = structure(&o, &v, &task, &facts)?;
+        match found {
+            Learner::Other => {}
+            Learner::Refused(why) => {
+                return fail(&why);
+            }
+            Learner::Graph => {
+                let j = at_place(p, &path, v, &facts)?;
+                return networks(&args, &o, Some(j), task, false);
+            }
+            Learner::Tree => {
+                let j = at_place(p, &path, v, &facts)?;
+                return networks(&args, &o, Some(j), task, true);
+            }
+        }
+    }
+    if chosen || suits(&o, &v) {
+        if facts.signature.len() > 0 {
+            return fail(&facts.signature);
+        }
+        let j = at_place(p, &path, v, &facts)?;
+        if o.probe_values > 0 {
+            if o.probe_values >= args.len() {
+                return Err(Error::Io(-5));
+            }
+            return records(&args[o.probe_values], &o, Some(j), task);
+        }
+        return records("", &o, Some(j), task);
+    }
+    let j = at_place(p, &path, v, &facts)?;
+    numbers(&args, &o, Some(j), task)
+}
+
+/// The learner for a function that a network may imitate. The teacher decides when its signature
+/// is not that of the target.
+fn structure(o: &Options, v: &Value, task: &Task, facts: &Facts) -> Result<Learner, Error>
+    uses io, alloc
+{
+    if facts.signature.len() > 0 {
+        let own = described(&task.teacher, &task.teacher)?;
+        match own {
+            Known::Function(w, _) => {
+                return learner(&o, &w);
+            }
+            Known::Refused(_) => {}
+        }
+    }
+    learner(&o, &v)
+}
+
+fn at_place(p: Package, path: &[u8], v: Value, facts: &Facts) -> Result<Job, Error>
+    uses alloc
+{
+    let mut own: Vec<u8> = vec_new();
+    extend(&mut own, &path)?;
+    let mut signature: Vec<u8> = vec_new();
+    extend(&mut signature, &facts.signature)?;
+    Ok(
+        Job {
+            package: p,
+            path: own,
+            described: v,
+            signature: signature,
+            unique: facts.unique_result,
+        },
+    )
+}
+
+/// Read the file with the keys.
+fn lookup(args: &[Vec<u8>], o: &Options, j: Job, task: Task) -> Result<(), Error>
+    uses io, alloc
+{
+    if o.keys >= args.len() {
+        return finish(Class::Unported);
+    }
+    let file = read(&args[o.keys], KEYS)?;
+    match file {
+        Contents::Bytes(s) => guess(Some(j), task, &s),
+        Contents::Failed(e) => {
+            let mut b = Buffer::new();
+            b.text("cannot read ");
+            b.text(&args[o.keys]);
+            b.text(": ");
+            b.text(&e);
+            say(b)
+        }
+        Contents::Over => fail("--keys exceeds 1 MiB"),
+    }
+}
+
+/// Whether the learners of graphs and trees come first. They do unless the command names a family
+/// or a budget of questions.
+fn ranked(o: &Options) -> bool {
+    let family = match o.architecture {
+        Some(a) => a != Architecture::Auto,
+        None => false,
+    };
+    !family && o.probes == None
+}

@@ -1,0 +1,141 @@
+use ml_infer::{Effect, Reference, blank, options};
+use ml_infer_groups::{About, Parts, grouped, parts, spreads};
+use ml_infer_tail::{fisher, put};
+use ml_real::NAN;
+use ml_stats_sums::{ZERO, collect, difference, number, plain, settled};
+use ml_sum::{Pair, pair_add, pair_div, pair_mul};
+
+fn sum_of(p: Pair) -> f64 {
+    p.hi + p.lo
+}
+
+/// The result of the F test for the groups `s`, whatever stands for their numbers.
+pub fn judged(kind: Kind, s: &[Spread], g: &Grouped) -> Result<Test, Error> {
+    let p = parts(&s);
+    let k = s.len();
+    if k < 2 || p.used <= k || !(p.within.hi > 0.0) {
+        return Err(Error::Domain);
+    }
+    let d1 = number(k -% 1);
+    let d2 = number(p.used -% k);
+    let mut r = described(kind, &p, k, g.missing);
+    r.statistic = sum_of(pair_div(pair_mul(p.between, d2), pair_mul(p.within, d1)));
+    r.df = d1.hi;
+    r.df_within = d2.hi;
+    put(&mut r, fisher(p.between, p.within, d1.hi, d2, true));
+    Ok(r)
+}
+
+fn described(kind: Kind, p: &Parts, k: usize, missing: usize) -> Test {
+    let mut r = blank(kind, options());
+    r.reference = Reference::Fisher;
+    r.effect = sum_of(pair_div(p.between, pair_add(p.between, p.within)));
+    r.effect_kind = Effect::EtaSquared;
+    r.first = p.used;
+    r.groups = k;
+    r.missing = missing;
+    r.level = NAN;
+    r
+}
+
+fn plain_test(codes: &[usize], levels: usize, ys: &[f64], gaps: bool) -> Result<Test, Error>
+    uses alloc
+{
+    let mut g = grouped(&codes, levels, &ys, gaps)?;
+    let s = spreads(&mut g, About::Nothing)?;
+    judged(Kind::OneWay, &s, &g)
+}
+
+pub fn one_way(codes: &[usize], levels: usize, ys: &[f64]) -> Result<Test, Error> {
+    plain_test(&codes, levels, &ys, false)
+}
+
+pub fn one_way_present(codes: &[usize], levels: usize, ys: &[f64]) -> Result<Test, Error> {
+    plain_test(&codes, levels, &ys, true)
+}
+
+/// The sums of Welch's test. `good` is false when a weight is not defined.
+struct Weighted {
+    ratio: Pair,
+    spare: Pair,
+    good: bool,
+}
+
+/// The weight of a group.
+fn weight(s: Spread) -> Pair {
+    pair_div(pair_mul(number(s.size), number(s.size -% 1)), s.squares)
+}
+
+fn weighted(s: &[Spread]) -> Weighted {
+    let mut all = ZERO;
+    let mut sum = ZERO;
+    let mut good = s.len() >= 2;
+    for g in 0..s.len() {
+        if s[g].size < 2 || !(s[g].squares.hi > 0.0) {
+            good = false;
+        } else {
+            let w = weight(s[g]);
+            all = pair_add(all, w);
+            collect(&mut sum, pair_mul(w, s[g].mean));
+        }
+    }
+    let mut ratio = ZERO;
+    let mut spare = ZERO;
+    if good {
+        let centre = pair_div(settled(sum), all);
+        for g in 0..s.len() {
+            let w = weight(s[g]);
+            let d = difference(s[g].mean, centre);
+            ratio = pair_add(ratio, pair_mul(w, pair_mul(d, d)));
+            let less = difference(plain(1.0), pair_div(w, all));
+            spare = pair_add(spare, pair_div(pair_mul(less, less), number(s[g].size -% 1)));
+        }
+    }
+    Weighted { ratio: ratio, spare: spare, good: good }
+}
+
+fn welch_test(codes: &[usize], levels: usize, ys: &[f64], gaps: bool) -> Result<Test, Error>
+    uses alloc
+{
+    let mut g = grouped(&codes, levels, &ys, gaps)?;
+    let s = spreads(&mut g, About::Nothing)?;
+    let w = weighted(&s);
+    if !w.good {
+        return Err(Error::Domain);
+    }
+    let k = number(s.len());
+    let d1 = number(s.len() -% 1);
+    // k^2 - 1.
+    let square = pair_mul(d1, pair_add(k, plain(1.0)));
+    let twice = pair_mul(plain(2.0), pair_add(k, plain(-2.0)));
+    let below = pair_add(plain(1.0), pair_div(pair_mul(twice, w.spare), square));
+    let d2 = pair_div(square, pair_mul(plain(3.0), w.spare));
+    let p = parts(&s);
+    let mut r = described(Kind::WelchOneWay, &p, s.len(), g.missing);
+    r.statistic = sum_of(pair_div(w.ratio, pair_mul(d1, below)));
+    r.df = d1.hi;
+    r.df_within = sum_of(d2);
+    put(&mut r, fisher(w.ratio, pair_mul(below, d2), d1.hi, d2, true));
+    Ok(r)
+}
+
+pub fn one_way_welch(codes: &[usize], levels: usize, ys: &[f64]) -> Result<Test, Error> {
+    welch_test(&codes, levels, &ys, false)
+}
+
+pub fn one_way_welch_present(codes: &[usize], levels: usize, ys: &[f64]) -> Result<Test, Error> {
+    welch_test(&codes, levels, &ys, true)
+}
+
+pub fn omega_squared(t: &Test) -> f64 {
+    let means = match t.kind {
+        Kind::OneWay => true,
+        Kind::WelchOneWay => true,
+        _ => false,
+    };
+    if !means {
+        return NAN;
+    }
+    let a = t.df * (t.statistic - 1.0);
+    a / (a + t.first as% f64)
+}

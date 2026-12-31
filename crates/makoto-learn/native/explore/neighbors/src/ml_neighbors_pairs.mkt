@@ -1,0 +1,239 @@
+use ml_matrix::zeros;
+use ml_matrix_cells::cell_fits;
+use ml_neighbors_metric::{prepared, rule_of};
+use ml_neighbors_scan::measure_row;
+use ml_neighbors_store::{Store, pack, stored};
+use ml_vec::{filled, product, row_fits};
+
+pub fn pair_count(n: usize) -> Option<usize> {
+    if n == 0 {
+        return Some(0);
+    }
+    if n % 2 == 0 {
+        let h: usize = n / 2;
+        proof {
+            halves(n as int, h as int, n - 1);
+        }
+        product(h, n - 1)
+    } else {
+        let h: usize = (n - 1) / 2;
+        proof {
+            halves(n - 1, h as int, n as int);
+        }
+        product(h, n)
+    }
+}
+
+/// The number of pairs whose first member is below `i`.
+fn pairs_before(n: usize, i: usize) -> usize
+    requires i < n && n <= 0x100000000
+    ensures 2 * result == i * (2 * n - i - 1)
+{
+    let m: usize = 2 * n - i - 1;
+    proof {
+        start_fits(n as int, i as int);
+    }
+    if i % 2 == 0 {
+        let h: usize = i / 2;
+        proof {
+            halves(i as int, h as int, m as int);
+        }
+        h * m
+    } else {
+        let h: usize = m / 2;
+        proof {
+            halves(m as int, h as int, i as int);
+        }
+        i * h
+    }
+}
+
+pub fn pair_index(n: usize, i: usize, j: usize) -> usize {
+    proof {
+        last_place(n as int, i as int, j as int);
+    }
+    pairs_before(n, i) + (j - i - 1)
+}
+
+pub fn pair_at(n: usize, k: usize) -> RowPair {
+    if n <= 1 {
+        proof {
+            empty_table(n as int, k as int);
+        }
+        return RowPair { first: 0, second: 1 };
+    }
+    proof {
+        whole_table(n as int, k as int);
+    }
+    // The first member is the last `i` with no more than `k` pairs before its own.
+    let mut lo: usize = 0;
+    let mut hi: usize = n - 1;
+    while hi - lo > 1
+        invariant lo < hi && hi <= n - 1
+        invariant lo * (2 * n - lo - 1) <= 2 * k
+        invariant 2 * k < hi * (2 * n - hi - 1)
+        decreases hi - lo
+    {
+        let mid: usize = lo + (hi - lo) / 2;
+        if pairs_before(n, mid) <= k {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    proof {
+        next_start(n as int, lo as int);
+    }
+    RowPair { first: lo, second: lo + 1 + (k - pairs_before(n, lo)) }
+}
+
+/// The distances from row `i` to the later ones, into their place in `out`.
+fn measure_later(s: &Store, rows: &[f64], n: usize, dims: usize, i: usize, out: &mut [f64])
+    requires stored(s) && dims == s.dims && rows.len() == n * dims
+    requires i + 1 < n && n <= 0x100000000 && 2 * out.len() == n * (n - 1)
+    ensures out.len() == old(out).len()
+{
+    proof {
+        row_fits(i as int, n as int, dims as int);
+        last_place(n as int, i as int, n - 1);
+    }
+    let at = pairs_before(n, i);
+    measure_row(&s, &rows[i * dims..i * dims + dims], i + 1, &mut out[at..at + (n - i - 1)]);
+}
+
+fn measure_pairs(s: &Store, rows: &[f64], n: usize, dims: usize, out: &mut [f64])
+    requires stored(s) && dims == s.dims && rows.len() == n * dims
+    requires n <= 0x100000000 && 2 * out.len() == n * (n - 1)
+    ensures out.len() == old(out).len()
+{
+    for i in 0..n
+        invariant out.len() == old(out).len()
+    {
+        if n - i > 1 {
+            measure_later(&s, &rows, n, dims, i, &mut out);
+        }
+    }
+}
+
+fn twice_filled(c: usize, ghost twice: int) -> Result<Vec<f64>, Error>
+    uses alloc
+    requires 2 * c == twice
+    ensures match result {
+        Ok(v) => 2 * v.len() == twice,
+        Err(_) => true,
+    }
+{
+    let v = filled(c, 0.0)?;
+    proof {
+        assert v.len() == c;
+        assert 2 * v.len() == twice;
+    }
+    Ok(v)
+}
+
+/// A number for each pair of `n` rows.
+fn room(n: usize) -> Result<Vec<f64>, Error>
+    uses alloc
+    ensures match result {
+        Ok(v) => 2 * v.len() == n * (n - 1),
+        Err(_) => true,
+    }
+{
+    let Some(c) = pair_count(n) else {
+        return Err(Error::Limit);
+    };
+    twice_filled(c, n * (n - 1))
+}
+
+/// `pairwise` for prepared rows and the same rows in a store.
+fn condensed_of(s: &Store, rows: &[f64], n: usize, dims: usize) -> Result<Vec<f64>, Error>
+    uses alloc
+    requires stored(s) && dims == s.dims && rows.len() == n * dims && n <= 0x100000000
+    ensures match result {
+        Ok(v) => 2 * v.len() == n * (n - 1),
+        Err(_) => true,
+    }
+{
+    let mut out = room(n)?;
+    measure_pairs(&s, &rows, n, dims, &mut out);
+    Ok(out)
+}
+
+pub fn pairwise(m: &Matrix, metric: &Metric) -> Result<Vec<f64>, Error> {
+    if m.rows > MOST {
+        return Err(Error::Limit);
+    }
+    let measure = rule_of(&metric, m.cols)?;
+    let rows = prepared(&m, &metric)?;
+    let as_given: [usize; 0] = [];
+    let s = pack(&rows.data, m.rows, m.cols, &as_given, measure)?;
+    condensed_of(&s, &rows.data, m.rows, m.cols)
+}
+
+/// Write `x` at the places `(i, j)` and `(j, i)` of a square table.
+fn put_both(out: &mut [f64], n: usize, i: usize, j: usize, x: f64)
+    requires out.len() == n * n && i < n && j < n
+    ensures out.len() == old(out).len()
+{
+    proof {
+        cell_fits(i as int, j as int, n as int, n as int);
+        cell_fits(j as int, i as int, n as int, n as int);
+    }
+    let here = i * n + j;
+    let there = j * n + i;
+    out[here] = x;
+    out[there] = x;
+}
+
+/// Row `i` of the square table from the diagonal on, and the same numbers down column `i`.
+fn unfold(condensed: &[f64], n: usize, i: usize, out: &mut [f64])
+    requires i < n && n <= 0x100000000 && 2 * condensed.len() == n * (n - 1)
+    requires out.len() == n * n
+    ensures out.len() == old(out).len()
+{
+    for j in i + 1..n
+        invariant out.len() == n * n
+    {
+        let x = condensed[pair_index(n, i, j)];
+        put_both(&mut out, n, i, j, x);
+    }
+}
+
+fn unfold_all(condensed: &[f64], n: usize, out: &mut [f64])
+    requires n <= 0x100000000 && 2 * condensed.len() == n * (n - 1) && out.len() == n * n
+    ensures out.len() == old(out).len()
+{
+    for i in 0..n
+        invariant out.len() == old(out).len()
+    {
+        unfold(&condensed, n, i, &mut out);
+    }
+}
+
+pub fn square(condensed: &[f64], n: usize) -> Result<Matrix, Error> {
+    if n > MOST {
+        return Err(Error::Limit);
+    }
+    match pair_count(n) {
+        Some(c) => {
+            if condensed.len() != c {
+                return Err(Error::Shape);
+            }
+        }
+        None => {
+            return Err(Error::Limit);
+        }
+    }
+    let table = zeros(n, n)?;
+    let mut out = table;
+    fill_square(&condensed, n, &mut out);
+    Ok(out)
+}
+
+fn fill_square(condensed: &[f64], n: usize, out: &mut Matrix)
+    requires n <= 0x100000000 && 2 * condensed.len() == n * (n - 1)
+    requires shaped(out, n as int, n as int)
+    ensures shaped(out, n as int, n as int)
+{
+    unfold_all(&condensed, n, &mut out.data);
+}

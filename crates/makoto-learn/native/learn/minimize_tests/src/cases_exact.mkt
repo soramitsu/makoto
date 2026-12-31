@@ -1,0 +1,497 @@
+use cases_land::{BARRIER, Land, TRIGGER, TWIST, explore, land};
+use cases_look::{
+    Look,
+    at,
+    begins,
+    best_of,
+    compute,
+    cost_at,
+    count,
+    equal_points,
+    moved,
+    play,
+    repeated,
+    row,
+    row_is,
+    seen,
+    travel,
+};
+use cases_machine::{Listed, Task, machine};
+use cases_script::{Script, script};
+use learn_failure::{cloned, made, put, refuse};
+use learn_minimize::{Minimum, minimize, minimize_pool};
+use learn_minimize_big_shared::Stop;
+use learn_minimize_neighbor::predict;
+use ml_error::Error;
+use ml_text::equal;
+
+pub fn exact_tests(r: &mut Report, run: bool) -> Result<bool, Failure> {
+    if run {
+        each(&mut r)?;
+    }
+    Ok(run)
+}
+
+fn each(r: &mut Report) -> Result<(), Failure>
+    uses io, alloc
+{
+    exact_full_width_shift_and_stopping(&mut r)?;
+    search_is_anytime_and_uses_outputs_to_select_queries(&mut r)?;
+    small_boxes_exhaust_without_duplicates_even_on_flat_objectives(&mut r)?;
+    cost_order_and_coordinate_distances_survive_large_offsets(&mut r)?;
+    pool_keeps_colliding_feature_rows_separate(&mut r)?;
+    interactions_and_products_wider_than_a_machine_word(&mut r)?;
+    bad_domains_and_oracle_errors_never_produce_a_result(&mut r)?;
+    shallow_slopes_on_wide_intervals_and_pinned_fields(&mut r)?;
+    wide_boxes_keep_the_exact_measured_prefix_and_winner(&mut r)?;
+    wide_boxes_stop_immediately_on_a_late_hit_or_failure(&mut r)?;
+    coupled_pairs_exhaust_the_box_across_pinned_fields(&mut r)?;
+    stalled_blocks_can_cross_a_barrier_or_a_plateau_without_extra_queries(&mut r)?;
+    large_local_changes_keep_probes_near_the_incumbent_after_failed_steps(&mut r)?;
+    equal_distance_keys_do_not_hide_points_or_allow_repeated_queries(&mut r)?;
+    predictions_retain_rows_beyond_the_proposal_window(&mut r)?;
+    joint_steps_follow_small_cost_differences_near_the_type_maximum(&mut r)?;
+    Ok(())
+}
+
+/// A power of two.
+fn pow2(n: u32) -> u128
+    requires n < 128
+{
+    1u128 <<% n
+}
+
+/// Whether the search made `n` measurements, stopped for `stop` and found `value`.
+fn ended(m: &Look, stop: Stop, n: usize, value: u128) -> bool {
+    m.end.stop == stop && m.end.evaluations == n && m.end.value == value
+}
+
+fn exact_shift(r: &mut Report, center: u128) -> Result<(), Failure>
+    uses io, alloc
+{
+    let spans: [u128; 1] = [u128::MAX];
+    let p: [u128; 1] = [center];
+    let m = compute(&mut r, &spans, 8, Some(0), "x0 c0 gap", &p)?;
+    let longer: [u128; 2] = [center, 0];
+    let mut good: bool = equal_points(&m.end.input, &p) && ended(&m, Stop::Target, 4, 0);
+    good = good && equal_points(&m.end.model.spans, &spans);
+    good = good && predict(&m.end.model, &p) == Some(0) && predict(&m.end.model, &longer) == None;
+    r.expect("exact_full_width_shift_and_stopping", good);
+    Ok(())
+}
+
+fn exact_full_width_shift_and_stopping(r: &mut Report) -> Result<(), Failure>
+    uses io, alloc
+{
+    exact_shift(&mut r, 1)?;
+    exact_shift(&mut r, pow2(75) +% 13)?;
+    exact_shift(&mut r, pow2(127) -% 1)?;
+    exact_shift(&mut r, u128::MAX - 61)?;
+    let spans: [u128; 1] = [u128::MAX];
+    let p: [u128; 1] = [pow2(127) +% 37];
+    let a = compute(&mut r, &spans, 100, Some(37), "x0 c0 gap", &p)?;
+    let b = compute(&mut r, &spans, 100, None, "c0 x0 -", &spans)?;
+    let good: bool = ended(&a, Stop::Target, 1, 37) && ended(&b, Stop::LowerBound, 3, 0);
+    r.expect("exact_full_width_shift_and_stopping", good);
+    Ok(())
+}
+
+fn search_is_anytime_and_uses_outputs_to_select_queries(r: &mut Report) -> Result<(), Failure>
+    uses io, alloc
+{
+    let spans: [u128; 1] = [u128::MAX];
+    let x: [u128; 1] = [1234];
+    let y: [u128; 1] = [5678];
+    let a = compute(&mut r, &spans, 17, None, "x0 c0 gap k1 sat", &x)?;
+    let b = compute(&mut r, &spans, 4, None, "x0 c0 gap k1 sat", &x)?;
+    let c = compute(&mut r, &spans, 4, None, "x0 c0 gap k1 sat", &y)?;
+    let again = compute(&mut r, &spans, 17, None, "x0 c0 gap k1 sat", &x)?;
+    let mut good: bool = begins(&b, &a, 4) && ended(&a, Stop::Budget, 17, 1);
+    good = good && equal_points(&a.end.input, &x) && equal_points(&b.end.input, &x);
+    good = good && equal_points(&c.end.input, &y) && begins(&again, &a, 17);
+    good = good && again.end.value == a.end.value && again.end.stop == a.end.stop;
+    r.expect("search_is_anytime_and_uses_outputs_to_select_queries", good);
+    Ok(())
+}
+
+fn small_boxes_exhaust_without_duplicates_even_on_flat_objectives(r: &mut Report) -> Result<
+    (),
+    Failure,
+>
+    uses io, alloc
+{
+    let p: [u128; 1] = [u128::MAX];
+    let mut good: bool = true;
+    for a in 0..5usize {
+        for b in 0..6usize {
+            let spans: [u128; 3] = [a as u128, b as u128, 1];
+            let m = compute(&mut r, &spans, 100, Some(2), "c0", &p)?;
+            good = good && ended(&m, Stop::Exhausted, 2 * (a + 1) * (b + 1), u128::MAX);
+            good = good && row_is(&m, 0, &m.end.input);
+        }
+    }
+    r.expect("small_boxes_exhaust_without_duplicates_even_on_flat_objectives", good);
+    Ok(())
+}
+
+/// Rows with one feature each.
+fn column(x: &[u128]) -> Result<Vec<Vec<u128>>, Failure>
+    uses alloc
+{
+    let mut out: Vec<Vec<u128>> = vec_new();
+    for i in 0..x.len() {
+        let one = made(1, x[i])?;
+        put(&mut out, one)?;
+    }
+    Ok(out)
+}
+
+/// A search over rows whose costs a program gives.
+fn pick(
+    rows: &[Vec<u128>],
+    budget: usize,
+    at_most: Option<u128>,
+    code: &[u8],
+    consts: &[u128],
+) -> Result<Minimum, Failure>
+    uses io, alloc
+{
+    let mut m = machine(&code)?;
+    m.consts = cloned(&consts)?;
+    let mut o: Listed = Listed { m: Some(m) };
+    minimize_pool(&rows, budget, at_most, &mut o)
+}
+
+fn cost_order_and_coordinate_distances_survive_large_offsets(r: &mut Report) -> Result<(), Failure>
+    uses io, alloc
+{
+    let top: u128 = u128::MAX;
+    let x: [u128; 3] = [top - 8, top, top - 1];
+    let rows = column(&x)?;
+    let p: [u128; 1] = [top];
+    let end = pick(&rows, 2, Some(top - 1), "c0 i -", &p)?;
+    let m = seen(end);
+    let first: [u128; 1] = [top - 8];
+    let last: [u128; 1] = [top - 1];
+    let mut good: bool = m.end.stop == Stop::Target && m.end.index == Some(1);
+    good = good && predict(&m.end.model, &last) == Some(top - 1);
+    good = good && predict(&m.end.model, &first) == Some(top);
+    r.expect("cost_order_and_coordinate_distances_survive_large_offsets", good);
+    Ok(())
+}
+
+fn index_at(m: &Look, i: usize) -> Option<usize> {
+    if i < m.end.model.observations.len() { m.end.model.observations[i].index } else { None }
+}
+
+/// How often the search measured row `k`.
+fn visits(m: &Look, k: usize) -> usize {
+    let mut n: usize = 0;
+    for i in 0..count(&m) {
+        if index_at(&m, i) == Some(k) {
+            n = n +% 1;
+        }
+    }
+    n
+}
+
+fn pool_keeps_colliding_feature_rows_separate(r: &mut Report) -> Result<(), Failure>
+    uses io, alloc
+{
+    let x: [u128; 4] = [0, 0, 10, 3];
+    let y: [u128; 4] = [0, 0, 1, 1];
+    let mut rows: Vec<Vec<u128>> = vec_new();
+    for i in 0..4usize {
+        let pair: [u128; 2] = [x[i], y[i]];
+        let v = cloned(&pair)?;
+        put(&mut rows, v)?;
+    }
+    // The costs 999, 1, 222 and 77 by index.
+    let none: Vec<u128> = vec_new();
+    let end = pick(&rows, 100, Some(0), "i i k1 gap i k2 gap k77 k222 if k1 if k999 if", &none)?;
+    let m = seen(end);
+    let mut good: bool = index_at(&m, 0) == Some(0) && index_at(&m, 1) == Some(2);
+    for k in 0..4usize {
+        good = good && visits(&m, k) == 1;
+    }
+    good = good && ended(&m, Stop::Exhausted, 4, 1) && m.end.index == Some(1);
+    let zero: [u128; 2] = [0, 0];
+    good = good && predict(&m.end.model, &zero) == Some(999);
+    r.expect("pool_keeps_colliding_feature_rows_separate", good);
+    Ok(())
+}
+
+fn interactions_and_products_wider_than_a_machine_word(r: &mut Report) -> Result<(), Failure>
+    uses io, alloc
+{
+    let spans: [u128; 3] = [u128::MAX, u128::MAX, u128::MAX];
+    let p: [u128; 3] = [123, u128::MAX - 100, pow2(127)];
+    let a = compute(
+        &mut r,
+        &spans,
+        24,
+        Some(0),
+        "x0 c0 gap k4 / x1 c1 gap k4 / + x2 c2 gap k4 / +",
+        &p,
+    )?;
+    let words: [u128; 2] = [65_535, 65_535];
+    let b = compute(
+        &mut r,
+        &words,
+        64,
+        Some(10_000_000),
+        "x0 k45678 gap dup * x1 x0 k2 / gap dup * +",
+        &p,
+    )?;
+    let good: bool = a.end.value < pow2(125) && b.end.stop == Stop::Target;
+    r.expect("interactions_and_products_wider_than_a_machine_word", good);
+    Ok(())
+}
+
+/// Whether a search failed with this message.
+fn refused(end: &Result<Minimum, Failure>, text: &[u8]) -> bool {
+    match end {
+        Ok(_) => false,
+        Err(f) => equal(&f.text, &text),
+    }
+}
+
+fn bad_domains_and_oracle_errors_never_produce_a_result(r: &mut Report) -> Result<(), Failure>
+    uses io, alloc
+{
+    let none: Vec<u128> = vec_new();
+    let one: [u128; 1] = [1];
+    let mut o: Script = script("*=5", &none)?;
+    let a = minimize(&none, 1, None, &mut o);
+    let b = minimize(&one, 0, None, &mut o);
+    let mut good: bool = refused(
+        &a,
+        "minimization needs a positive budget and at least one coordinate",
+    );
+    good = good
+        && refused(&b, "minimization needs a positive budget and at least one coordinate")
+        && o.calls == 0;
+    let empty: Vec<Vec<u128>> = vec_new();
+    let c = pick(&empty, 1, None, "k5", &none);
+    good = good && refused(&c, "empty minimization pool");
+    let mut uneven: Vec<Vec<u128>> = vec_new();
+    let zero = made(1, 0u128)?;
+    put(&mut uneven, zero)?;
+    put(&mut uneven, vec_new())?;
+    let d = pick(&uneven, 1, None, "k5", &none);
+    good = good && refused(&d, "inconsistent feature dimensions");
+    let ten: [u128; 1] = [10];
+    let mut bad: Script = script("2=! *=42", &none)?;
+    let e = minimize(&ten, 5, None, &mut bad);
+    good = good && refused(&e, "bad data") && bad.calls == 2;
+    r.expect("bad_domains_and_oracle_errors_never_produce_a_result", good);
+    Ok(())
+}
+
+fn shallow_slopes_on_wide_intervals_and_pinned_fields(r: &mut Report) -> Result<(), Failure>
+    uses io, alloc
+{
+    let spans: [u128; 3] = [0, u128::MAX, 0];
+    let p: [u128; 1] = [pow2(124) +% 900_000];
+    let a = compute(&mut r, &spans, 6, Some(1), "x1 c0 gap k100 /", &p)?;
+    let pinned = made(100, 0u128)?;
+    let b = compute(&mut r, &pinned, 64, None, "k1", &p)?;
+    let good: bool = a.end.stop == Stop::Target && ended(&b, Stop::Exhausted, 1, 1);
+    r.expect("shallow_slopes_on_wide_intervals_and_pinned_fields", good);
+    Ok(())
+}
+
+fn kept_prefix(r: &mut Report, spans: &[u128]) -> Result<(), Failure>
+    uses io, alloc
+{
+    let mut o: Land = land(TWIST, 0, 0);
+    let m = explore(&mut r, &spans, 37, None, &mut o)?;
+    let mut good: bool = m.end.stop == Stop::Budget && m.end.evaluations == 37;
+    for i in 0..37usize {
+        let x = row(&m, i)?;
+        let y: u128 = cases_land::height(&o, &x);
+        good = good && cost_at(&m, i) == y && predict(&m.end.model, &x) == Some(y);
+        good = good && m.end.value <= y;
+    }
+    good = good && m.end.value == cases_land::height(&o, &m.end.input);
+    let seven = explore(&mut r, &spans, 7, None, &mut o)?;
+    let nineteen = explore(&mut r, &spans, 19, None, &mut o)?;
+    good = good && begins(&seven, &m, 7) && begins(&nineteen, &m, 19);
+    r.expect("wide_boxes_keep_the_exact_measured_prefix_and_winner", good);
+    Ok(())
+}
+
+fn wide_boxes_keep_the_exact_measured_prefix_and_winner(r: &mut Report) -> Result<(), Failure>
+    uses io, alloc
+{
+    let a = made(17, u128::MAX)?;
+    kept_prefix(&mut r, &a)?;
+    let b = made(65, 1u128)?;
+    kept_prefix(&mut r, &b)?;
+    let some: [u128; 8] = [0, 1, 2, 0, 7, u128::MAX - 1, 0, u128::MAX];
+    let c = repeated(&some, 12)?;
+    kept_prefix(&mut r, &c)
+}
+
+/// Stop at the point that a flat search measures last. The search must stop there at once.
+fn late_hit(
+    r: &mut Report,
+    spans: &[u128],
+    trigger: &[u128],
+    value: u128,
+    at_most: Option<u128>,
+    stop: Stop,
+) -> Result<(), Failure>
+    uses io, alloc
+{
+    let mut o: Land = land(TRIGGER, value, u128::MAX);
+    o.mark = cloned(&trigger)?;
+    let m = explore(&mut r, &spans, 37, at_most, &mut o)?;
+    let good: bool = ended(&m, stop, 19, value) && equal_points(&m.end.input, &trigger);
+    r.expect("wide_boxes_stop_immediately_on_a_late_hit_or_failure", good && o.calls == 19);
+    Ok(())
+}
+
+fn wide_boxes_stop_immediately_on_a_late_hit_or_failure(r: &mut Report) -> Result<(), Failure>
+    uses io, alloc
+{
+    let some: [u128; 4] = [0, u128::MAX, 1, 3];
+    let spans = repeated(&some, 8)?;
+    let p: [u128; 1] = [u128::MAX];
+    // Take the trigger from a flat run, so the test does not fix the order of the proposals.
+    let flat = compute(&mut r, &spans, 19, None, "c0", &p)?;
+    let trigger = row(&flat, 18)?;
+    let near: u128 = u128::MAX - 1;
+    late_hit(&mut r, &spans, &trigger, near, Some(near), Stop::Target)?;
+    late_hit(&mut r, &spans, &trigger, 0, None, Stop::LowerBound)?;
+    let mut o: Land = land(TRIGGER, 0, u128::MAX);
+    o.mark = cloned(&trigger)?;
+    o.fails = true;
+    let text = refuse(Error::Domain, "measurement failed");
+    o.fail = cloned(&text.text)?;
+    let end = minimize(&spans, 37, None, &mut o);
+    let good: bool = refused(&end, "measurement failed") && o.calls == 19;
+    r.expect("wide_boxes_stop_immediately_on_a_late_hit_or_failure", good);
+    Ok(())
+}
+
+fn set(x: &mut [u128], i: usize, v: u128) {
+    if i < x.len() {
+        x[i] = v;
+    }
+}
+
+fn coupled_pairs_exhaust_the_box_across_pinned_fields(r: &mut Report) -> Result<(), Failure>
+    uses io, alloc
+{
+    let mut spans = made(96, 0u128)?;
+    set(&mut spans, 0, 2);
+    set(&mut spans, 95, 2);
+    set(&mut spans, 16, 1);
+    set(&mut spans, 32, 1);
+    // At each matching pair any move of one coordinate is strictly worse.
+    let none: Vec<u128> = vec_new();
+    let m = compute(
+        &mut r,
+        &spans,
+        40,
+        None,
+        "x0 x95 gap x16 x32 gap + k4 x0 k1 gap x16 + k1 + if",
+        &none,
+    )?;
+    let mut winner = made(96, 0u128)?;
+    set(&mut winner, 0, 1);
+    set(&mut winner, 95, 1);
+    let good: bool = ended(&m, Stop::Exhausted, 36, 1) && equal_points(&m.end.input, &winner);
+    r.expect("coupled_pairs_exhaust_the_box_across_pinned_fields", good);
+    Ok(())
+}
+
+fn crossed_barrier(r: &mut Report, near: u128, distance: u128) -> Result<(), Failure>
+    uses io, alloc
+{
+    let spans = made(20, 120u128)?;
+    let mut o: Land = land(BARRIER, distance, near);
+    let m = explore(&mut r, &spans, 14, Some(1), &mut o)?;
+    let prefix = explore(&mut r, &spans, 11, None, &mut o)?;
+    let mut good: bool = m.end.stop == Stop::Target && m.end.value == 1;
+    good = good && cases_land::height(&o, &m.end.input) == 1;
+    good = good && prefix.end.stop == Stop::Budget && begins(&prefix, &m, 11);
+    r.expect("stalled_blocks_can_cross_a_barrier_or_a_plateau_without_extra_queries", good);
+    Ok(())
+}
+
+fn stalled_blocks_can_cross_a_barrier_or_a_plateau_without_extra_queries(r: &mut Report) -> Result<
+    (),
+    Failure,
+>
+    uses io, alloc
+{
+    crossed_barrier(&mut r, 101, 40)?;
+    crossed_barrier(&mut r, 100, 15)
+}
+
+fn large_local_changes_keep_probes_near_the_incumbent_after_failed_steps(r: &mut Report) -> Result<
+    (),
+    Failure,
+>
+    uses io, alloc
+{
+    let spans = made(20, 120u128)?;
+    let center = made(20, 60u128)?;
+    let m = compute(&mut r, &spans, 14, None, "[ x k60 gap ]+ k101 k1 if", &center)?;
+    let good: bool = travel(&m, 13, &center) == 6;
+    r.expect("large_local_changes_keep_probes_near_the_incumbent_after_failed_steps", good);
+    Ok(())
+}
+
+fn equal_distance_keys_do_not_hide_points_or_allow_repeated_queries(r: &mut Report) -> Result<
+    (),
+    Failure,
+>
+    uses io, alloc
+{
+    // Eight bits give 256 points but only 65 possible weighted sums.
+    let spans = made(8, 1u128)?;
+    let m = compute(&mut r, &spans, 257, None, "k1", &spans)?;
+    // A collision caused by wraparound must also compare the whole point.
+    let a: [u128; 2] = [u128::MAX, 1];
+    let b: [u128; 2] = [2, 0];
+    let same: bool = learn_minimize_block_visited::key(&a) == learn_minimize_block_visited::key(&b);
+    let good: bool = ended(&m, Stop::Exhausted, 256, 1) && same;
+    r.expect("equal_distance_keys_do_not_hide_points_or_allow_repeated_queries", good);
+    Ok(())
+}
+
+fn predictions_retain_rows_beyond_the_proposal_window(r: &mut Report) -> Result<(), Failure>
+    uses io, alloc
+{
+    let spans: [u128; 1] = [1000];
+    let m = compute(&mut r, &spans, 150, None, "x0 k1 +", &spans)?;
+    let mut good: bool = count(&m) == 150;
+    for i in 0..150usize {
+        let x: [u128; 1] = [at(&m, i, 0)];
+        good = good && predict(&m.end.model, &x) == Some(cost_at(&m, i));
+    }
+    r.expect("predictions_retain_rows_beyond_the_proposal_window", good);
+    Ok(())
+}
+
+fn joint_steps_follow_small_cost_differences_near_the_type_maximum(r: &mut Report) -> Result<
+    (),
+    Failure,
+>
+    uses io, alloc
+{
+    let target: u128 = u128::MAX - 2_000;
+    let some: [u128; 2] = [20, 80];
+    let center = repeated(&some, 10)?;
+    let spans = made(20, 100u128)?;
+    let p: [u128; 1] = [target];
+    let m = compute(&mut r, &spans, 30, Some(target), "[ x j k2 % k60 * k20 + gap ]+ c0 +", &p)?;
+    let good: bool = m.end.stop == Stop::Target
+        && m.end.value == target
+        && equal_points(&m.end.input, &center);
+    r.expect("joint_steps_follow_small_cost_differences_near_the_type_maximum", good);
+    Ok(())
+}

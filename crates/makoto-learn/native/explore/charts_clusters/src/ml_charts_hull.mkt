@@ -1,0 +1,103 @@
+use ml_real::{is_finite, max};
+use ml_vec::push;
+
+fn at(xs: &[f64], i: usize) -> f64 {
+    if i < xs.len() { xs[i] } else { 0.0 / 0.0 }
+}
+
+pub fn of_level(xs: &[f64], codes: &[usize], level: usize, keep: &[bool]) -> Result<
+    Vec<f64>,
+    Error,
+> {
+    let mut out: Vec<f64> = vec_new();
+    for i in 0..xs.len() {
+        if i < codes.len() && i < keep.len() && codes[i] == level && keep[i] {
+            push(&mut out, xs[i])?;
+        }
+    }
+    Ok(out)
+}
+
+pub fn kept(xs: &[f64], keep: &[bool]) -> Result<Vec<f64>, Error> {
+    let mut out: Vec<f64> = vec_new();
+    for i in 0..xs.len() {
+        if i < keep.len() && keep[i] {
+            push(&mut out, xs[i])?;
+        }
+    }
+    Ok(out)
+}
+
+pub fn weight(n: usize) -> f64 {
+    if n <= 200 { 0.8 } else { if n <= 1000 { 0.6 } else { 0.4 } }
+}
+
+pub fn size_for(marker: f64, n: usize) -> f64 {
+    marker * max(0.4, f64_sqrt(f64_sqrt(60.0 / max(n as% f64, 60.0))))
+}
+
+// By turning a line around the points.
+pub fn hull(xs: &[f64], ys: &[f64]) -> Result<Hull, Error> {
+    let mut out = Hull { x: vec_new(), y: vec_new() };
+    let mut first = none();
+    for i in 0..xs.len() {
+        let q = corner(&xs, &ys, i);
+        if q.there && (!first.there || q.x < first.x || q.x == first.x && q.y < first.y) {
+            first = q;
+        }
+    }
+    if !first.there {
+        return Ok(out);
+    }
+    let mut here = first;
+    for step in 0..xs.len() {
+        push(&mut out.x, here.x)?;
+        push(&mut out.y, here.y)?;
+        let next = turned(&xs, &ys, here);
+        if !next.there || next.x == first.x && next.y == first.y {
+            break;
+        }
+        here = next;
+    }
+    Ok(out)
+}
+
+#[derive(Copy)]
+struct Corner {
+    x: f64,
+    y: f64,
+    there: bool,
+}
+
+fn none() -> Corner {
+    Corner { x: 0.0, y: 0.0, there: false }
+}
+
+fn corner(xs: &[f64], ys: &[f64], i: usize) -> Corner {
+    let x = at(&xs, i);
+    let y = at(&ys, i);
+    Corner { x: x, y: y, there: is_finite(x) && is_finite(y) }
+}
+
+/// The point that has all others on the left of the line to it, and of several the farthest.
+fn turned(xs: &[f64], ys: &[f64], here: Corner) -> Corner {
+    let mut best = none();
+    for i in 0..xs.len() {
+        let q = corner(&xs, &ys, i);
+        if q.there && (q.x != here.x || q.y != here.y) {
+            if !best.there {
+                best = q;
+            } else {
+                let ax = best.x - here.x;
+                let ay = best.y - here.y;
+                let bx = q.x - here.x;
+                let by_ = q.y - here.y;
+                let turn = ax * by_ - ay * bx;
+                if turn < 0.0 || turn == 0.0 && bx * bx + by_ * by_ > ax * ax + ay * ay {
+                    best = q;
+                }
+            }
+        }
+    }
+    best
+}

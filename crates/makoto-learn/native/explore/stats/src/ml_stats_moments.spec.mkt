@@ -1,0 +1,117 @@
+use ml_error::Error;
+use ml_stats::{Estimate, Present};
+use ml_sum::Pair;
+
+/// The mean and the second, third and fourth central moments, from which come variance, standard
+/// deviation, skewness and kurtosis.
+///
+/// A `Moments` is a summary of data that can be made in three ways: from a slice with `moments`,
+/// value by value with `push`, and from two summaries with `merged`. The functions `mean_of`,
+/// `variance_of` and so on read it. All sums are unevaluated pairs of numbers with a relative
+/// rounding error of about 2^-100 for each term, so the three ways agree to the last bit or the
+/// one before it, unless the third moment cancels to less than 2^-40 of its terms.
+///
+/// `stats_tests/verify.py` compares every result with exact rational arithmetic. README.md
+/// gives the largest errors.
+
+/// With `x` for the values and `u = 2^exponent`, `second` is the sum of `((x - mean) / u)^2`,
+/// and `third` and `fourth` are the sums of the third and fourth powers. `mean` is divided by `u`
+/// as well. The exponent is 0 when the largest magnitude lies between 2^-150 and 2^200, so that
+/// no fourth power overflows or loses bits. Otherwise it makes the largest magnitude about 1,
+/// and values below 2^-1000 of the largest count as zero.
+#[derive(Copy)]
+pub struct Moments {
+    pub used: usize,
+    pub missing: usize,
+    pub low: f64,
+    pub high: f64,
+    pub exponent: i32,
+    pub mean: Pair,
+    pub second: Pair,
+    pub third: Pair,
+    pub fourth: Pair,
+}
+
+/// The mean of data before it is rounded, in units of `2^exponent`, and their extent. The
+/// functions that need differences from the mean begin with it.
+#[derive(Copy)]
+pub struct Centre {
+    pub mean: Pair,
+    pub exponent: i32,
+    pub low: f64,
+    pub high: f64,
+}
+
+/// The centre of finite data in two passes. For constant data the mean is exact.
+pub fn centre(xs: &[f64]) -> Result<Centre, Error>;
+
+/// The summary of no values.
+pub fn no_moments() -> Moments;
+
+/// The summary of finite data in two more passes, one for the mean and one for the sums about
+/// it.
+pub fn moments(xs: &[f64]) -> Result<Moments, Error>;
+
+pub fn moments_present(xs: &[f64]) -> Result<Moments, Error>
+    uses alloc;
+
+/// Take one more value into the summary. A NaN only raises `missing`. An infinity is
+/// `Error::Domain` and changes nothing.
+///
+/// Every call costs about as much as 20 values in `moments`. For data that arrive in blocks,
+/// use `merged` on the summary of each block.
+pub fn push(m: &mut Moments, x: f64) -> Result<(), Error>;
+
+/// The summary of the values of `a` and `b` together, by the formulas of Pebay (2008).
+pub fn merged(a: Moments, b: Moments) -> Moments;
+
+/// The sum of the values divided by their number. `Error::Domain` for no values.
+pub fn mean_of(m: Moments) -> Result<f64, Error>;
+
+/// The sum of the squared differences from the mean, divided by `n - 1` for a sample and by `n`
+/// for a population. Infinite when that exceeds the largest number. A sample needs two values.
+pub fn variance_of(m: Moments, estimate: Estimate) -> Result<f64, Error>;
+
+/// The square root of the variance, taken before the variance is rounded. It is finite for all
+/// finite data. The square root of the unbiased variance is not itself an unbiased estimate.
+pub fn standard_deviation_of(m: Moments, estimate: Estimate) -> Result<f64, Error>;
+
+/// With `m_k` for the mean of `(x - mean)^k`: `g1 = m_3 / m_2^(3/2)` for a population, and
+/// `G1 = g1 sqrt(n (n - 1)) / (n - 2)` for a sample, which needs three values. `Error::Domain`
+/// when all values are equal.
+pub fn skewness_of(m: Moments, estimate: Estimate) -> Result<f64, Error>;
+
+/// The excess kurtosis, 0 for a normal distribution: `g2 = m_4 / m_2^2 - 3` for a population,
+/// and `G2 = (n - 1) / ((n - 2) (n - 3)) ((n + 1) g2 + 6)` for a sample, which needs four
+/// values. `Error::Domain` when all values are equal.
+pub fn kurtosis_of(m: Moments, estimate: Estimate) -> Result<f64, Error>;
+
+/// `mean_of` the data, with the same bits, in two passes.
+pub fn mean(xs: &[f64]) -> Result<f64, Error>;
+
+pub fn mean_present(xs: &[f64]) -> Result<Present, Error>
+    uses alloc;
+
+/// `variance_of` the data, with the same bits, without the higher powers.
+pub fn variance(xs: &[f64], estimate: Estimate) -> Result<f64, Error>;
+
+pub fn variance_present(xs: &[f64], estimate: Estimate) -> Result<Present, Error>
+    uses alloc;
+
+/// `standard_deviation_of` the data, with the same bits.
+pub fn standard_deviation(xs: &[f64], estimate: Estimate) -> Result<f64, Error>;
+
+pub fn standard_deviation_present(xs: &[f64], estimate: Estimate) -> Result<Present, Error>
+    uses alloc;
+
+/// `skewness_of` the data.
+pub fn skewness(xs: &[f64], estimate: Estimate) -> Result<f64, Error>;
+
+pub fn skewness_present(xs: &[f64], estimate: Estimate) -> Result<Present, Error>
+    uses alloc;
+
+/// `kurtosis_of` the data.
+pub fn kurtosis(xs: &[f64], estimate: Estimate) -> Result<f64, Error>;
+
+pub fn kurtosis_present(xs: &[f64], estimate: Estimate) -> Result<Present, Error>
+    uses alloc;

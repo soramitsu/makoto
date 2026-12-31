@@ -1,0 +1,512 @@
+// Checks of `ml_cluster_medoids`, `ml_cluster_shift` and `ml_cluster_spectral`.
+//
+// The program records small data sets with their results in `cases.txt`, and `verify.py` works them
+// out again from the definitions. Without a directory it prints a few cases for the interpreter.
+
+mod ml_arrange;
+mod ml_atrig;
+mod ml_beta_distribution;
+mod ml_bidiagonal;
+mod ml_buffer;
+mod ml_check;
+mod ml_cholesky;
+mod ml_cholesky_pivoted;
+mod ml_cluster;
+mod ml_cluster_bounds;
+mod ml_cluster_centres;
+mod ml_cluster_frame;
+mod ml_cluster_hopkins;
+mod ml_cluster_information;
+mod ml_cluster_lanes;
+mod ml_cluster_lloyd;
+mod ml_cluster_means;
+mod ml_cluster_medoids;
+mod ml_cluster_overlap;
+mod ml_cluster_rand;
+mod ml_cluster_ratio;
+mod ml_cluster_samples;
+mod ml_cluster_seeds;
+mod ml_cluster_shift;
+mod ml_cluster_silhouette;
+mod ml_cluster_spectral;
+mod ml_cluster_spread;
+mod ml_cluster_text;
+mod ml_condition;
+mod ml_draw;
+mod ml_eigen;
+mod ml_error;
+mod ml_exp;
+mod ml_extended;
+mod ml_files;
+mod ml_gamma;
+mod ml_ibeta;
+mod ml_jacobi;
+mod ml_least_squares;
+mod ml_linalg;
+mod ml_log;
+mod ml_lu;
+mod ml_matrix;
+mod ml_matrix_cells;
+mod ml_matrix_columns;
+mod ml_matrix_parts;
+mod ml_matrix_product;
+mod ml_matrix_triangular;
+mod ml_neighbors;
+mod ml_neighbors_ball;
+mod ml_neighbors_box;
+mod ml_neighbors_graph;
+mod ml_neighbors_grow;
+mod ml_neighbors_heap;
+mod ml_neighbors_kernel;
+mod ml_neighbors_metric;
+mod ml_neighbors_pairs;
+mod ml_neighbors_scan;
+mod ml_neighbors_search;
+mod ml_neighbors_select;
+mod ml_neighbors_store;
+mod ml_neighbors_tree;
+mod ml_neighbors_walk;
+mod ml_normal;
+mod ml_pow;
+mod ml_qr;
+mod ml_qr_pivot;
+mod ml_random;
+mod ml_real;
+mod ml_reflect;
+mod ml_rotate;
+mod ml_sort;
+mod ml_special_tables;
+mod ml_sum;
+mod ml_svd;
+mod ml_svd_top;
+mod ml_text;
+mod ml_transition;
+mod ml_tridiagonal;
+mod ml_trig;
+mod ml_unfold;
+mod ml_vec;
+mod ml_vector;
+
+use ml_buffer::Buffer;
+use ml_check::Report;
+use ml_cluster_medoids::{Medoids, medoids, medoids_condensed};
+use ml_cluster_samples::{clumps, grid, pick, scattered};
+use ml_cluster_shift::{Shift, mean_shift};
+use ml_cluster_spectral::{Affinity, Spectral, affinities, spectral, spectral_from};
+use ml_cluster_text::{count, counts, floats, same_counts, same_floats};
+use ml_error::{Error, status};
+use ml_files::{argument, write_file};
+use ml_matrix::{Matrix, zeros};
+use ml_matrix_parts::take_rows;
+use ml_neighbors_metric::Metric;
+use ml_random::{Rng, seeded};
+use ml_real::NAN;
+use ml_text::parse_uint;
+use ml_vec::{copied, extend, filled, push};
+
+/// With a second argument the program is the one that `bench.py` times.
+fn main() -> u8
+    uses io, env, fs, alloc
+{
+    let mut r = Report::new();
+    let done = match argument(2) {
+        Ok(_) => bench(),
+        Err(_) => all(&mut r),
+    };
+    match done {
+        Ok(_) => r.finish(),
+        Err(e) => {
+            print_str("stopped by an error, status ");
+            print_uint(status(e) as u64);
+            println();
+            status(e)
+        }
+    }
+}
+
+fn all(r: &mut Report) -> Result<(), Error>
+    uses io, env, fs, alloc
+{
+    let mut b = Buffer::new();
+    match argument(1) {
+        Ok(directory) => {
+            print_str("the full set of cases");
+            println();
+            let mut g = seeded(81);
+            medoid_cases(&mut b, 900, 40, &mut g)?;
+            shift_cases(&mut b, 600, 40, &mut g)?;
+            spectral_cases(&mut b, 200, 30, &mut g)?;
+            refusals(&mut r)?;
+            edges(&mut r)?;
+            symmetries(&mut r)?;
+            rings(&mut r)?;
+            let text = b.finish()?;
+            let mut path = copied(&directory)?;
+            extend(&mut path, "/cases.txt")?;
+            let _n = write_file(&path, &text)?;
+        }
+        Err(_) => {
+            let mut g = seeded(81);
+            medoid_cases(&mut b, 12, 12, &mut g)?;
+            shift_cases(&mut b, 8, 12, &mut g)?;
+            spectral_cases(&mut b, 4, 8, &mut g)?;
+            let text = b.finish()?;
+            print_bytes(&text);
+        }
+    }
+    Ok(())
+}
+
+/// Fill `out` with random numbers below `n`.
+fn draw(out: &mut [usize], n: usize, g: &mut Rng)
+    ensures out.len() == old(out).len()
+{
+    for t in 0..out.len()
+        invariant out.len() == old(out).len()
+    {
+        let x = pick(&mut g, n);
+        out[t] = x;
+    }
+}
+
+/// Whole numbers on a small grid, uniform numbers, clumps, and rows that repeat each other.
+fn data_rows(i: usize, rows: usize, cols: usize, g: &mut Rng) -> Result<Matrix, Error>
+    uses alloc
+{
+    let mut owner = filled(rows, 0usize)?;
+    if i % 4 == 0 {
+        return grid(rows, cols, if cols == 1 { 40 } else { 9 }, &mut g);
+    }
+    if i % 4 == 1 {
+        return scattered(rows, cols, &mut g);
+    }
+    if i % 4 == 2 {
+        return clumps(rows, cols, 4, 1.0, &mut owner, &mut g);
+    }
+    let few = scattered(12, cols, &mut g)?;
+    let mut chosen = filled(rows, 0usize)?;
+    draw(&mut chosen, 12, &mut g);
+    take_rows(&few, &chosen)
+}
+
+/// Every other set has the distances of a grid with whole steps, where sums are exact and often equal.
+fn medoid_cases(b: &mut Buffer, sets: usize, most: usize, g: &mut Rng) -> Result<(), Error>
+    uses alloc
+{
+    for i in 0..sets {
+        let extra = pick(&mut g, most);
+        let rows = extra +% 1;
+        let c = pick(&mut g, 3);
+        let cols = c +% 1;
+        let m = data_rows(if i % 2 == 0 { 0 } else { i }, rows, cols, &mut g)?;
+        let k = pick(&mut g, if rows < 6 { rows } else { 6 });
+        let whole = i % 2 == 0;
+        let metric = if whole { Metric::Manhattan } else { Metric::Euclidean };
+        // A small limit stops some runs early.
+        let most_swaps: usize = if i % 9 == 0 { 1 } else { 100 };
+        let f = medoids(&m, &metric, k +% 1, most_swaps)?;
+        b.text("case medoids\n");
+        count(&mut b, "cols", cols);
+        count(&mut b, "whole", if whole { 1 } else { 0 });
+        count(&mut b, "clusters", k +% 1);
+        count(&mut b, "most", most_swaps);
+        floats(&mut b, "rows", &m.data);
+        put_medoids(&mut b, &f);
+    }
+    Ok(())
+}
+
+fn put_medoids(b: &mut Buffer, f: &Medoids)
+    uses alloc
+{
+    counts(&mut b, "labels", &f.clusters.labels);
+    counts(&mut b, "medoids", &f.medoids);
+    let total = [f.total];
+    floats(&mut b, "total", &total);
+    count(&mut b, "swaps", f.swaps);
+    count(&mut b, "converged", if f.converged { 1 } else { 0 });
+}
+
+fn shift_cases(b: &mut Buffer, sets: usize, most: usize, g: &mut Rng) -> Result<(), Error>
+    uses alloc
+{
+    for i in 0..sets {
+        let extra = pick(&mut g, most);
+        let rows = extra +% 1;
+        let c = pick(&mut g, 3);
+        let cols = c +% 1;
+        let m = data_rows(i, rows, cols, &mut g)?;
+        let u = pick(&mut g, 5);
+        let step = (u +% 1) as% f64;
+        // Between a grid of whole numbers and a radius in quarters there are ties.
+        let radius = match i % 4 {
+            0 => 0.5 * step + 0.5,
+            2 => step,
+            _ => 0.15 * step * cols as% f64,
+        };
+        let steps: usize = if i % 9 == 0 { 2 } else { 200 };
+        let f = mean_shift(&m, radius, steps)?;
+        b.text("case shift\n");
+        count(&mut b, "cols", cols);
+        floats(&mut b, "rows", &m.data);
+        let settings = [radius, steps as% f64];
+        floats(&mut b, "settings", &settings);
+        put_shift(&mut b, &f);
+    }
+    Ok(())
+}
+
+fn put_shift(b: &mut Buffer, f: &Shift)
+    uses alloc
+{
+    counts(&mut b, "labels", &f.clusters.labels);
+    count(&mut b, "count", f.clusters.count);
+    floats(&mut b, "modes", &f.modes.data);
+    counts(&mut b, "weights", &f.weights);
+    count(&mut b, "iterations", f.iterations);
+    count(&mut b, "converged", if f.converged { 1 } else { 0 });
+}
+
+fn spectral_cases(b: &mut Buffer, sets: usize, most: usize, g: &mut Rng) -> Result<(), Error>
+    uses alloc
+{
+    for i in 0..sets {
+        let extra = pick(&mut g, most);
+        let rows = extra +% 6;
+        let c = pick(&mut g, 3);
+        let cols = c +% 1;
+        let mut owner = filled(rows, 0usize)?;
+        let m = clumps(rows, cols, 3, 1.0, &mut owner, &mut g)?;
+        let k = pick(&mut g, 3);
+        let near = pick(&mut g, 3);
+        let gaussian = i % 2 == 0;
+        let a = if gaussian {
+            Affinity::Gaussian(1.0 + near as% f64)
+        } else {
+            Affinity::Neighbors(near +% 2)
+        };
+        let w = affinities(&m, a)?;
+        let f = spectral(&m, a, k +% 1, &mut g)?;
+        b.text("case spectral\n");
+        count(&mut b, "cols", cols);
+        count(&mut b, "gaussian", if gaussian { 1 } else { 0 });
+        count(&mut b, "near", if gaussian { near +% 1 } else { near +% 2 });
+        count(&mut b, "clusters", k +% 1);
+        floats(&mut b, "rows", &m.data);
+        floats(&mut b, "affinities", &w.data);
+        put_spectral(&mut b, &f);
+    }
+    Ok(())
+}
+
+fn put_spectral(b: &mut Buffer, f: &Spectral)
+    uses alloc
+{
+    counts(&mut b, "labels", &f.clusters.labels);
+    floats(&mut b, "eigenvalues", &f.eigenvalues);
+    floats(&mut b, "embedding", &f.embedding.data);
+    let inertia = [f.inertia];
+    floats(&mut b, "inertia", &inertia);
+}
+
+// Refusals and special cases
+
+fn is_domain<T>(x: Result<T, Error>) -> bool {
+    match x {
+        Ok(_) => false,
+        Err(e) => status(e) == status(Error::Domain),
+    }
+}
+
+fn refusals(r: &mut Report) -> Result<(), Error>
+    uses io, alloc
+{
+    let mut g = seeded(82);
+    let m = scattered(10, 2, &mut g)?;
+    let metric = Metric::Euclidean;
+    r.expect("no medoids are refused", is_domain(medoids(&m, &metric, 0, 9)));
+    r.expect("more medoids than rows are refused", is_domain(medoids(&m, &metric, 11, 9)));
+    let odd = [1.0, 2.0, NAN];
+    r.expect("the distance NaN is refused", is_domain(medoids_condensed(&odd, 3, 1, 9)));
+    let below = [1.0, 2.0, -1.0];
+    r.expect("a negative distance is refused", is_domain(medoids_condensed(&below, 3, 1, 9)));
+    r.expect("a radius of 0 is refused", is_domain(mean_shift(&m, 0.0, 9)));
+    r.expect("the radius NaN is refused", is_domain(mean_shift(&m, NAN, 9)));
+    r.expect("no steps are refused", is_domain(mean_shift(&m, 1.0, 0)));
+    r.expect("a width of 0 is refused", is_domain(affinities(&m, Affinity::Gaussian(0.0))));
+    r.expect("no neighbours are refused", is_domain(affinities(&m, Affinity::Neighbors(0))));
+    r.expect("too many neighbours are refused", is_domain(affinities(&m, Affinity::Neighbors(10))));
+    let mut bad = scattered(10, 2, &mut g)?;
+    if bad.data.len() > 3 {
+        bad.data[3] = NAN;
+    }
+    r.expect("medoids refuse a NaN", is_domain(medoids(&bad, &metric, 2, 9)));
+    r.expect("mean shift refuses a NaN", is_domain(mean_shift(&bad, 1.0, 9)));
+    r.expect("affinities refuse a NaN", is_domain(affinities(&bad, Affinity::Gaussian(1.0))));
+    let mut w = affinities(&m, Affinity::Gaussian(1.0))?;
+    let none = spectral_from(&w, 0, &mut g);
+    r.expect("no spectral clusters are refused", is_domain(none));
+    let many = spectral_from(&w, 11, &mut g);
+    r.expect("more spectral clusters than rows are refused", is_domain(many));
+    if w.data.len() > 10 {
+        w.data[10] = -1.0;
+    }
+    let negative = spectral_from(&w, 2, &mut g);
+    r.expect("a negative affinity is refused", is_domain(negative));
+    Ok(())
+}
+
+fn edges(r: &mut Report) -> Result<(), Error>
+    uses io, alloc
+{
+    let mut g = seeded(83);
+    let metric = Metric::Euclidean;
+    let one = zeros(1, 2)?;
+    let own = ml_vec::identity(12)?;
+    let zero = filled(12, 0usize)?;
+    let x = medoids(&one, &metric, 1, 9)?;
+    r.expect("one row is its medoid", x.total == 0.0 && x.converged && x.medoids.len() == 1);
+    let y = mean_shift(&one, 1.0, 9)?;
+    r.expect("one row is a mode", y.clusters.count == 1 && y.converged);
+    let m = scattered(12, 2, &mut g)?;
+    let each = medoids(&m, &metric, 12, 9)?;
+    r.expect("every row can be a medoid", same_counts(&each.clusters.labels, &own));
+    let flat = zeros(12, 2)?;
+    let same = medoids(&flat, &metric, 3, 9)?;
+    let first = ml_vec::identity(3)?;
+    r.expect("equal rows have the first medoids", same_counts(&same.medoids, &first));
+    let mode = mean_shift(&flat, 1.0, 9)?;
+    r.expect("equal rows have one mode", same_counts(&mode.clusters.labels, &zero));
+    let small = mean_shift(&m, 1e-9, 9)?;
+    r.expect("a small radius makes every row a mode", same_counts(&small.clusters.labels, &own));
+    let large = mean_shift(&m, 100.0, 9)?;
+    r.expect("a large radius makes one mode", same_counts(&large.clusters.labels, &zero));
+    let whole = spectral(&m, Affinity::Gaussian(1.0), 1, &mut g)?;
+    r.expect("one spectral cluster has all rows", same_counts(&whole.clusters.labels, &zero));
+    Ok(())
+}
+
+/// The labels `x` for the rows in another order.
+fn picked(x: &[usize], order: &[usize], out: &mut [usize])
+    ensures out.len() == old(out).len()
+{
+    for i in 0..out.len()
+        invariant out.len() == old(out).len()
+    {
+        if i < order.len() && order[i] < x.len() {
+            out[i] = x[order[i]];
+        }
+    }
+}
+
+/// Another order of the rows and another unit.
+fn symmetries(r: &mut Report) -> Result<(), Error>
+    uses io, alloc
+{
+    let mut g = seeded(84);
+    let metric = Metric::Euclidean;
+    let mut order_kept: bool = true;
+    let mut unit_kept: bool = true;
+    let mut ties_kept: bool = true;
+    for i in 0..200usize {
+        let m = scattered(50, 2, &mut g)?;
+        let order = ml_random::permutation(50, &mut g)?;
+        let m2 = take_rows(&m, &order)?;
+        let mut larger = ml_matrix::copied(&m)?;
+        let four = filled(2, 4.0)?;
+        ml_matrix_columns::scale_columns(&mut larger, &four)?;
+        let a = medoids(&m, &metric, 2 + i % 4, 100)?;
+        let b = medoids(&m2, &metric, 2 + i % 4, 100)?;
+        let mut x = filled(50, 0usize)?;
+        picked(&a.clusters.labels, &order, &mut x);
+        let p = ml_cluster::renumbered(&x, a.clusters.count)?;
+        let q = ml_cluster::renumbered(&b.clusters.labels, b.clusters.count)?;
+        order_kept = order_kept && same_counts(&p.labels, &q.labels);
+        let c = medoids(&larger, &metric, 2 + i % 4, 100)?;
+        unit_kept = unit_kept && same_counts(&a.medoids, &c.medoids) && c.total == 4.0 * a.total;
+        // Many clusters have two rows, either of which can be the medoid. Times 3 all distances
+        // round anew.
+        let mut other = ml_matrix::copied(&m)?;
+        let three = filled(2, 3.0)?;
+        ml_matrix_columns::scale_columns(&mut other, &three)?;
+        let many = medoids(&m, &metric, 10 + i % 20, 100)?;
+        let again = medoids(&other, &metric, 10 + i % 20, 100)?;
+        ties_kept = ties_kept && same_counts(&many.medoids, &again.medoids);
+        let d = mean_shift(&m, 0.4, 100)?;
+        let e = mean_shift(&larger, 1.6, 100)?;
+        unit_kept = unit_kept && same_counts(&d.clusters.labels, &e.clusters.labels);
+    }
+    r.expect("medoids do not depend on the order of the rows", order_kept);
+    r.expect("medoids and modes do not depend on the unit", unit_kept);
+    r.expect("rounding does not decide between equal exchanges", ties_kept);
+    Ok(())
+}
+
+/// Two rings, one inside the other: no two centres divide them, and a graph does.
+fn rings(r: &mut Report) -> Result<(), Error>
+    uses io, alloc
+{
+    let mut data: Vec<f64> = vec_new();
+    let mut owner: Vec<usize> = vec_new();
+    let mut g = seeded(85);
+    for i in 0..200usize {
+        // A random direction from two normal numbers.
+        let x = ml_draw::normal(&mut g);
+        let y = ml_draw::normal(&mut g);
+        let size = f64_sqrt(x * x + y * y);
+        let far = if i % 2 == 0 { 1.0 } else { 3.0 };
+        push(&mut data, far * x / size)?;
+        push(&mut data, far * y / size)?;
+        push(&mut owner, i % 2)?;
+    }
+    let m = ml_matrix::from_vec(data, 200, 2)?;
+    let kinds = [Affinity::Neighbors(10), Affinity::Gaussian(0.25)];
+    for t in 0..2usize {
+        let s = spectral(&m, kinds[t], 2, &mut g)?;
+        let named = ml_cluster::renumbered(&s.clusters.labels, 2)?;
+        r.expect("spectral clustering divides two rings", same_counts(&named.labels, &owner));
+    }
+    let k = ml_cluster_means::fit_usual(&m, 2, &mut g)?;
+    let named = ml_cluster::renumbered(&k.clusters.labels, 2)?;
+    r.expect("k-means does not", !same_counts(&named.labels, &owner));
+    Ok(())
+}
+
+fn number(i: usize) -> Result<usize, Error>
+    uses env, alloc
+{
+    let text = argument(i)?;
+    let n = parse_uint(&text)?;
+    Ok(n as% usize)
+}
+
+/// `bench.py` calls the program with an unused first argument, the number of the task and the numbers of
+/// rows and columns.
+fn bench() -> Result<(), Error>
+    uses io, env, fs, alloc
+{
+    let task = number(2)?;
+    let rows = number(3)?;
+    let cols = number(4)?;
+    let mut g = seeded(1);
+    let mut owner = filled(rows, 0usize)?;
+    let m = clumps(rows, cols, 10, 1.0, &mut owner, &mut g)?;
+    let metric = Metric::Euclidean;
+    let mut b = Buffer::new();
+    if task == 1 {
+        let f = medoids(&m, &metric, 10, 1000)?;
+        count(&mut b, "exchanges", f.swaps);
+    }
+    if task == 2 {
+        let f = mean_shift(&m, 3.0, 1000)?;
+        count(&mut b, "modes", f.clusters.count);
+    }
+    if task == 3 {
+        let f = spectral(&m, Affinity::Neighbors(10), 10, &mut g)?;
+        count(&mut b, "clusters", f.clusters.count);
+    }
+    let text = b.finish()?;
+    print_bytes(&text);
+    println();
+    Ok(())
+}

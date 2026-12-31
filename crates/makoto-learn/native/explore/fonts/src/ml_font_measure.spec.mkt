@@ -1,0 +1,95 @@
+use ml_error::Error;
+use ml_font_face::Face;
+
+/// The size of a line of text.
+#[derive(Copy)]
+pub struct Extent {
+    /// Sum of the advance widths and of the kerning, in units of 1/1000 of the font size. This
+    /// is where the next text would start. The ink can reach a little past both ends.
+    pub advance: u64,
+    /// How many characters have no glyph and are measured as `?`.
+    pub missing: usize,
+}
+
+/// The advance of a UTF-8 text on one line, set in `face`. Characters that the face lacks are
+/// measured in Symbol, and characters that neither has as `?` of the face. `kerned` adds the
+/// kerning between adjacent glyphs of one font. Symbol has none.
+///
+/// Bytes that are not UTF-8 give `Error::Format` with their position, and texts of 4 GiB or more
+/// `Error::Limit`. An empty text has advance 0.
+pub fn measure(face: Face, text: &[u8], kerned: bool) -> Result<Extent, Error>
+    ensures match result {
+        Ok(e) => e.advance <= 2560 * text.len() && e.missing <= text.len(),
+        Err(_) => true,
+    };
+
+example measure(Face::Helvetica, [65, 86], true) == Ok(Extent { advance: 1264, missing: 0 });
+example measure(Face::Helvetica, [65, 86], true) != Ok(Extent { advance: 9999, missing: 0 });
+
+/// Neighbouring characters that are drawn from one font.
+#[derive(Copy)]
+pub struct Run {
+    /// The face of the text, or `Face::Symbol`.
+    pub face: Face,
+    /// The codes of the run are `codes[start..end]` of its `Layout`.
+    pub start: usize,
+    pub end: usize,
+    /// The characters of the run are the bytes `from..to` of the text.
+    pub from: usize,
+    pub to: usize,
+    /// Advance of the run, kerning included. The next run starts here.
+    pub advance: u64,
+    /// How many of the codes are a `?` for a character without a glyph.
+    pub missing: usize,
+}
+
+/// A line of text prepared for drawing.
+pub struct Layout {
+    /// One code for each character, in the encoding of the run that it belongs to.
+    pub codes: Vec<u8>,
+    /// What to add to the advance width of each code before the next one, in units of 1/1000 of
+    /// the font size. The last code of a run has 0. The operator `TJ` of PDF subtracts its
+    /// numbers, so it takes these with the opposite sign.
+    pub kerns: Vec<i16>,
+    pub runs: Vec<Run>,
+    pub advance: u64,
+    pub missing: usize,
+}
+
+/// A run lies within `codes` codes and a text of `bytes` bytes.
+pub spec fn placed(r: Run, codes: int, bytes: int) -> bool {
+    r.start < r.end && r.end <= codes && r.from < r.to && r.to <= bytes
+}
+
+/// Every run lies within `codes` codes and a text of `bytes` bytes.
+pub spec fn all_placed(runs: Seq<Run>, codes: int, bytes: int) -> bool {
+    forall |i in 0..runs.len()| placed(runs[i], codes, bytes)
+}
+
+/// Split a UTF-8 text into runs of one font and encode them, by the rules of `measure`. The
+/// advance and the number of missing characters are those that `measure` returns, and so are
+/// the errors. The runs are not empty, follow each other in the text and cover it.
+///
+/// That the two functions agree and that the runs cover the text is tested. The contract has
+/// what a writer needs to slice the vectors.
+pub fn layout(face: Face, text: &[u8], kerned: bool) -> Result<Layout, Error>
+    uses alloc
+    ensures match result {
+        Ok(l) => l.kerns.len() == l.codes.len() && l.codes.len() <= text.len(),
+        Err(_) => true,
+    }
+    ensures match result {
+        Ok(l) => all_placed(l.runs@, l.codes.len(), text.len()),
+        Err(_) => true,
+    }
+    ensures match result {
+        Ok(l) => l.advance <= 2560 * text.len() && l.missing <= text.len(),
+        Err(_) => true,
+    };
+
+example layout(Face::Helvetica, [], true) == Ok(
+    Layout { codes: [], kerns: [], runs: [], advance: 0, missing: 0 },
+);
+example layout(Face::Helvetica, [65, 86], true) != Ok(
+    Layout { codes: [65, 86], kerns: [], runs: [], advance: 1264, missing: 0 },
+);

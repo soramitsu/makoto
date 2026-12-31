@@ -1,0 +1,477 @@
+use cmd_integer::decimal;
+use cmd_json::{Reason, explain};
+use cmd_kind::{put_kind, range};
+use cmd_raw::{check, is, members, part, put_invalid, put_shown, starts, string};
+use cmd_set::{insert, none, position};
+use cmd_utf8::valid;
+use learn_failure::Failure;
+use ml_text::is_digit;
+use ml_vec::push;
+
+/// `2^200000` has 60206 digits. A longer number is more likely a broken file.
+const MAX_DIGITS: usize = 65536;
+
+pub fn relay(inner: Buffer, why: &mut Buffer) {
+    why.text(&inner.data);
+    if inner.full {
+        why.full = true;
+    }
+}
+
+/// Keep `x` in `v`, or mark `why` as full.
+fn keep<T>(v: &mut Vec<T>, x: T, why: &mut Buffer) -> bool
+    ensures why.data.len() == old(why).data.len()
+    ensures result ==> v.len() == old(v).len() + 1
+    ensures !result ==> v.len() == old(v).len()
+    uses alloc
+{
+    let kept = push(&mut v, x);
+    match kept {
+        Ok(_) => true,
+        Err(_) => {
+            why.full = true;
+            false
+        }
+    }
+}
+
+/// The ranges that a failure stands for, which can only be a refused reservation.
+fn spans(r: Result<Vec<Span>, Failure>, why: &mut Buffer) -> Option<Vec<Span>>
+    ensures why.data.len() == old(why).data.len()
+{
+    match r {
+        Ok(v) => Some(v),
+        Err(_) => {
+            why.full = true;
+            None
+        }
+    }
+}
+
+/// The integer with these digits.
+fn whole(digits: &[u8], quoted: bool, s: &[u8], at: Span, why: &mut Buffer) -> Option<Cell>
+    uses alloc
+    ensures why.data.len() >= old(why).data.len()
+{
+    if digits.len() > MAX_DIGITS {
+        why.text("an integer has more than 65536 digits");
+        return None;
+    }
+    match decimal(&digits) {
+        Some(n) => {
+            return Some(Cell::Whole(n, quoted));
+        }
+        None => {}
+    }
+    let number = at.start < s.len() && (s[at.start] == 45 || is_digit(s[at.start]));
+    if number {
+        put_shown(&s, at, &mut why);
+        why.text(" is not an exact integer. Write all of its digits, ");
+        why.text("in a string if a tool rounds large numbers");
+    } else {
+        why.text("expected an integer, a decimal string or a boolean, got ");
+        put_shown(&s, at, &mut why);
+    }
+    None
+}
+
+pub fn cell(s: &[u8], at: Span, why: &mut Buffer) -> Option<Cell> {
+    if is(&s, at, "true") {
+        return Some(Cell::Truth(true));
+    }
+    if is(&s, at, "false") {
+        return Some(Cell::Truth(false));
+    }
+    if starts(&s, at, 34) {
+        let text = string(&s, at.start, at, &mut why);
+        return match text {
+            Some(t) => whole(&t, true, &s, at, &mut why),
+            None => None,
+        };
+    }
+    if at.start > at.end || at.end > s.len() {
+        return None;
+    }
+    whole(&s[at.start..at.end], false, &s, at, &mut why)
+}
+
+/// The value of a cell for one coordinate. `i` counts the coordinates from 1.
+fn coordinate(c: Cell, k: Kind, i: usize, why: &mut Buffer) -> Option<BigInt>
+    uses alloc
+    ensures why.data.len() >= old(why).data.len()
+{
+    let mut n: BigInt = 0;
+    match c {
+        Cell::Truth(b) => {
+            if k != Kind::Bool {
+                why.text("coordinate ");
+                why.uint(i as u64);
+                why.text(" needs ");
+                put_kind(k, &mut why);
+                return None;
+            }
+            n = if b { 1 } else { 0 };
+        }
+        Cell::Whole(x, _) => {
+            n = x;
+        }
+    }
+    let whole = range(k);
+    if !whole.contains(n) {
+        why.text("coordinate ");
+        why.uint(i as u64);
+        why.text(" is outside the range of ");
+        put_kind(k, &mut why);
+        return None;
+    }
+    Some(n)
+}
+
+/// The cells of a row. A scalar stands for a row with one coordinate.
+fn cells(s: &[u8], at: Span, why: &mut Buffer) -> Option<Vec<Cell>>
+    uses alloc
+    ensures why.data.len() >= old(why).data.len()
+{
+    let mut out: Vec<Cell> = vec_new();
+    if !starts(&s, at, 91) {
+        let one = cell(&s, at, &mut why);
+        match one {
+            Some(c) => {
+                let kept = keep(&mut out, c, &mut why);
+                return if kept { Some(out) } else { None };
+            }
+            None => {
+                return None;
+            }
+        }
+    }
+    let parts = spans(members(&s, at), &mut why);
+    match parts {
+        Some(v) => {
+            let fine = each(&s, &v, &mut out, &mut why);
+            if fine { Some(out) } else { None }
+        }
+        None => None,
+    }
+}
+
+/// Append the cells at these places.
+fn each(s: &[u8], places: &[Span], out: &mut Vec<Cell>, why: &mut Buffer) -> bool
+    uses alloc
+    ensures why.data.len() >= old(why).data.len()
+{
+    for i in 0..places.len()
+        invariant why.data.len() >= old(why).data.len()
+    {
+        let one = cell(&s, places[i], &mut why);
+        let kept = match one {
+            Some(c) => keep(&mut out, c, &mut why),
+            None => false,
+        };
+        if !kept {
+            return false;
+        }
+    }
+    true
+}
+
+pub fn typed(kinds: &[Kind], s: &[u8], at: Span, why: &mut Buffer) -> Option<Vec<BigInt>> {
+    let row = cells(&s, at, &mut why);
+    match row {
+        Some(v) => {
+            if v.len() != kinds.len() {
+                why.text("expected ");
+                why.uint(kinds.len() as u64);
+                why.text(" input coordinates, got ");
+                why.uint(v.len() as u64);
+                return None;
+            }
+            fitted(&kinds, &v, &mut why)
+        }
+        None => None,
+    }
+}
+
+fn fitted(kinds: &[Kind], row: &[Cell], why: &mut Buffer) -> Option<Vec<BigInt>>
+    uses alloc
+    ensures why.data.len() >= old(why).data.len()
+{
+    let mut out: Vec<BigInt> = vec_new();
+    let n: usize = if row.len() < kinds.len() { row.len() } else { kinds.len() };
+    for i in 0..n
+        invariant why.data.len() >= old(why).data.len()
+    {
+        let x = coordinate(row[i], kinds[i], i + 1, &mut why);
+        let kept = match x {
+            Some(n) => keep(&mut out, n, &mut why),
+            None => false,
+        };
+        if !kept {
+            return None;
+        }
+    }
+    Some(out)
+}
+
+pub fn sound(s: &[u8], flag: &[u8], why: &mut Buffer) -> bool {
+    let encoded = valid(&s) == s.len();
+    let mut inner = Buffer::new();
+    if encoded {
+        let checked = check(&s);
+        match checked {
+            Ok(_) => {
+                return true;
+            }
+            Err(e) => {
+                if e.reason == Reason::Memory {
+                    inner.full = true;
+                } else {
+                    explain(&s, e, &mut inner);
+                }
+            }
+        }
+    } else {
+        put_invalid(&s, &mut inner);
+    }
+    why.text("invalid ");
+    why.text(&flag);
+    why.text(" JSON: ");
+    relay(inner, &mut why);
+    false
+}
+
+/// Read each of the rows at `places`.
+fn listed(kinds: &[Kind], s: &[u8], places: &[Span], why: &mut Buffer) -> Option<Vec<Vec<BigInt>>>
+    uses alloc
+    ensures why.data.len() >= old(why).data.len()
+{
+    let mut out: Vec<Vec<BigInt>> = vec_new();
+    for i in 0..places.len()
+        invariant why.data.len() >= old(why).data.len()
+    {
+        let mut inner = Buffer::new();
+        let one = typed(&kinds, &s, places[i], &mut inner);
+        let kept = match one {
+            Some(row) => keep(&mut out, row, &mut why),
+            None => {
+                why.text("input row ");
+                why.uint(i as u64);
+                why.text(": ");
+                relay(inner, &mut why);
+                false
+            }
+        };
+        if !kept {
+            return None;
+        }
+    }
+    Some(out)
+}
+
+/// Whether no row occurs twice.
+fn distinct(rows: &[Vec<BigInt>], why: &mut Buffer) -> bool
+    uses alloc
+    ensures why.data.len() >= old(why).data.len()
+{
+    let mut seen = none();
+    for i in 0..rows.len()
+        invariant why.data.len() >= old(why).data.len()
+    {
+        match position(&seen, &rows, &rows[i]) {
+            Some(first) => {
+                why.text("duplicate --inputs rows ");
+                why.uint(first as u64);
+                why.text(" and ");
+                why.uint(i as u64);
+                return false;
+            }
+            None => {}
+        }
+        let kept = insert(&mut seen, &rows, i);
+        match kept {
+            Ok(_) => {}
+            Err(_) => {
+                why.full = true;
+                return false;
+            }
+        }
+    }
+    true
+}
+
+pub fn rows(kinds: &[Kind], s: &[u8], why: &mut Buffer) -> Option<Vec<Vec<BigInt>>> {
+    let fine = sound(&s, "--inputs", &mut why);
+    if !fine {
+        return None;
+    }
+    let all = part(&s, Span { start: 0, end: s.len() });
+    if !starts(&s, all, 91) {
+        why.text("--inputs: expected an array of rows");
+        return None;
+    }
+    let places = spans(members(&s, all), &mut why);
+    match places {
+        Some(v) => {
+            if v.len() == 0 || v.len() > MAX_ROWS {
+                why.text("--inputs needs 1..=65536 rows");
+                return None;
+            }
+            let read = listed(&kinds, &s, &v, &mut why);
+            match read {
+                Some(rows) => {
+                    let fine = distinct(&rows, &mut why);
+                    if fine { Some(rows) } else { None }
+                }
+                None => None,
+            }
+        }
+        None => None,
+    }
+}
+
+pub fn row(kinds: &[Kind], s: &[u8], why: &mut Buffer) -> Option<Vec<BigInt>> {
+    let fine = sound(&s, "--input", &mut why);
+    if !fine {
+        return None;
+    }
+    let all = part(&s, Span { start: 0, end: s.len() });
+    let mut inner = Buffer::new();
+    let read = typed(&kinds, &s, all, &mut inner);
+    match read {
+        Some(x) => Some(x),
+        None => {
+            why.text("--input: ");
+            relay(inner, &mut why);
+            None
+        }
+    }
+}
+
+fn expected(why: &mut Buffer)
+    uses alloc
+    ensures why.data.len() >= old(why).data.len()
+{
+    why.text("--bounds expects a JSON array of [min, max] pairs");
+}
+
+fn about(i: usize, why: &mut Buffer)
+    uses alloc
+    ensures why.data.len() >= old(why).data.len()
+{
+    why.text("--bounds pair ");
+    why.uint(i as u64);
+    why.text(": ");
+}
+
+/// One end of the pair `i`. `null` stands for `open`.
+fn end(
+    kind: Kind,
+    s: &[u8],
+    at: Span,
+    open: Option<BigInt>,
+    i: usize,
+    why: &mut Buffer,
+) -> Option<Option<BigInt>>
+    uses alloc
+    ensures why.data.len() >= old(why).data.len()
+{
+    if is(&s, at, "null") {
+        return Some(open);
+    }
+    let kinds: [Kind; 1] = [kind];
+    let mut inner = Buffer::new();
+    let read = typed(&kinds, &s, at, &mut inner);
+    match read {
+        Some(v) => if v.len() > 0 { Some(Some(v[0])) } else { None },
+        None => {
+            about(i, &mut why);
+            relay(inner, &mut why);
+            None
+        }
+    }
+}
+
+/// The pair `i` at `at`.
+fn pair(kind: Kind, s: &[u8], at: Span, i: usize, why: &mut Buffer) -> Option<Axis>
+    uses alloc
+    ensures why.data.len() >= old(why).data.len()
+{
+    if !starts(&s, at, 91) {
+        expected(&mut why);
+        return None;
+    }
+    let found = spans(members(&s, at), &mut why);
+    let sides = match found {
+        Some(v) => v,
+        None => {
+            return None;
+        }
+    };
+    if sides.len() != 2 {
+        expected(&mut why);
+        return None;
+    }
+    let whole = range(kind);
+    let low = end(kind, &s, sides[0], whole.min, i, &mut why);
+    let low = match low {
+        Some(x) => x,
+        None => {
+            return None;
+        }
+    };
+    let high = end(kind, &s, sides[1], whole.max, i, &mut why);
+    let high = match high {
+        Some(x) => x,
+        None => {
+            return None;
+        }
+    };
+    let axis = Axis { min: low, max: high };
+    if axis.is_empty() {
+        about(i, &mut why);
+        why.text("the minimum exceeds the maximum");
+        return None;
+    }
+    Some(axis)
+}
+
+pub fn bounds(kinds: &[Kind], s: &[u8], why: &mut Buffer) -> Option<Vec<Axis>> {
+    let all = part(&s, Span { start: 0, end: s.len() });
+    let mut inner = Buffer::new();
+    let fine = sound(&s, "--bounds", &mut inner);
+    if !fine || !starts(&s, all, 91) {
+        if inner.full {
+            why.full = true;
+        }
+        expected(&mut why);
+        return None;
+    }
+    let found = spans(members(&s, all), &mut why);
+    let pairs = match found {
+        Some(v) => v,
+        None => {
+            return None;
+        }
+    };
+    if pairs.len() != kinds.len() {
+        why.text("expected ");
+        why.uint(kinds.len() as u64);
+        why.text(" pairs in --bounds");
+        return None;
+    }
+    let mut out: Vec<Axis> = vec_new();
+    for i in 0..kinds.len()
+        invariant pairs.len() == kinds.len()
+        invariant why.data.len() >= old(why).data.len()
+    {
+        let one = pair(kinds[i], &s, pairs[i], i, &mut why);
+        let kept = match one {
+            Some(a) => keep(&mut out, a, &mut why),
+            None => false,
+        };
+        if !kept {
+            return None;
+        }
+    }
+    Some(out)
+}

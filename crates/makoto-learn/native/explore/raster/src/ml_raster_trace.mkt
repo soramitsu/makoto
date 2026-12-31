@@ -1,0 +1,115 @@
+use ml_raster_band::WIDE;
+use ml_raster_fill::fill_edges;
+use ml_raster_stroke::stroke_edges;
+use ml_raster_blend::fill_mask;
+use ml_vec::{filled, product};
+
+fn send(verbs: &[Verb], points: &[Point], place: &Place, job: &Job, sheet: Window, band: &mut Band)
+    uses alloc
+{
+    match job {
+        Job::Inside(_) => fill_edges(&verbs, &points, &place, &mut band),
+        Job::Line(s) => stroke_edges(&verbs, &points, &place, &s, sheet, &mut band),
+    }
+}
+
+pub fn trace<S: Sheet>(
+    verbs: &[Verb],
+    points: &[Point],
+    place: &Place,
+    job: &Job,
+    frame: &Frame,
+    band: &mut Band,
+    out: &mut S,
+) {
+    let odd: bool = match job {
+        Job::Inside(o) => o,
+        Job::Line(_) => false,
+    };
+    band.aim(frame.block, frame.window);
+    send(&verbs, &points, &place, &job, frame.sheet, &mut band);
+    if !band.is_over() {
+        show(odd, &mut band, &mut out);
+        return;
+    }
+    band.count();
+    send(&verbs, &points, &place, &job, frame.sheet, &mut band);
+    let rows = frame.block.rows;
+    let mut row: usize = 0;
+    while row < rows
+        decreases rows - row
+    {
+        let end = band.take(row);
+        if end > row && end <= rows {
+            send(&verbs, &points, &place, &job, frame.sheet, &mut band);
+            show(odd, &mut band, &mut out);
+            row = end;
+        } else {
+            for k in 0..frame.block.cols / WIDE + 1 {
+                let col = k *% WIDE;
+                band.tally(row, col);
+                send(&verbs, &points, &place, &job, frame.sheet, &mut band);
+                band.settled(odd, col);
+            }
+            out.row(row, &band.stretches, band.many);
+            row = row + 1;
+        }
+    }
+}
+
+/// Work out the rows for which there are edges.
+fn show<S: Sheet>(odd: bool, band: &mut Band, out: &mut S)
+    uses alloc
+{
+    let last = band.last();
+    let mut row = band.first();
+    while row < last
+        decreases last - row
+    {
+        band.sweep(odd, row);
+        out.row(row, &band.stretches, band.many);
+        row = row + 1;
+    }
+}
+
+impl Sheet for Brush {
+    fn row(&mut self, row: usize, stretches: &[Stretch], many: usize) {
+        let own = self.ink;
+        self.layer.paint(row, &stretches, many, own);
+    }
+}
+
+impl Sheet for Cover {
+    fn row(&mut self, row: usize, stretches: &[Stretch], many: usize) {
+        let at = self.at +% row *% self.cols;
+        fill_mask(&mut self.cells, at, self.cols, &stretches, many);
+    }
+}
+
+pub fn table(cols: usize, rows: usize) -> Result<Table, Error> {
+    let Some(n) = product(cols, rows) else {
+        return Err(Error::Limit);
+    };
+    let cells = filled(n, 0.0)?;
+    Ok(Table { cols: cols, cells: cells })
+}
+
+impl Sheet for Table {
+    fn row(&mut self, row: usize, stretches: &[Stretch], many: usize) {
+        for i in 0..many {
+            if i < stretches.len() {
+                let s = stretches[i];
+                let at = row *% self.cols;
+                spread(&mut self.cells, at +% s.from, at +% s.to, s.cover);
+            }
+        }
+    }
+}
+
+fn spread(cells: &mut [f64], from: usize, to: usize, x: f64) {
+    if from <= to && to <= cells.len() {
+        for i in from..to {
+            cells[i] = x;
+        }
+    }
+}

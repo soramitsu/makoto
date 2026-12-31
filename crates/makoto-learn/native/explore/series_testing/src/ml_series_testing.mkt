@@ -1,0 +1,153 @@
+use ml_vec::push;
+
+pub fn read_input() -> Result<Input, Error> {
+    let mut data: Vec<u8> = vec_new();
+    for _i in 0..u64::MAX {
+        match read_byte() {
+            None => {
+                break;
+            }
+            Some(b) => {
+                push(&mut data, b)?;
+            }
+        }
+    }
+    Ok(Input { data: data, at: 0 })
+}
+
+pub fn at_end(i: &Input) -> bool {
+    i.at >= i.data.len()
+}
+
+fn take_byte(i: &mut Input) -> u8
+    ensures i.data.len() == old(i).data.len()
+{
+    if i.at >= i.data.len() {
+        return 0;
+    }
+    let b = i.data[i.at];
+    i.at = i.at + 1;
+    b
+}
+
+fn take_word(i: &mut Input) -> u64
+    ensures i.data.len() == old(i).data.len()
+{
+    let mut w: u64 = 0;
+    for _k in 0..8u32
+        invariant i.data.len() == old(i).data.len()
+    {
+        let b = take_byte(&mut i);
+        w = (w <<% 8) | (b as u64);
+    }
+    w
+}
+
+fn take_words(i: &mut Input) -> Result<Vec<u64>, Error>
+    uses alloc
+{
+    let n = take_word(&mut i);
+    let mut v: Vec<u64> = vec_new();
+    for _k in 0..n {
+        if i.at >= i.data.len() {
+            break;
+        }
+        let x = take_word(&mut i);
+        push(&mut v, x)?;
+    }
+    Ok(v)
+}
+
+fn as_numbers(words: &[u64]) -> Result<Vec<f64>, Error>
+    uses alloc
+{
+    let mut v: Vec<f64> = vec_new();
+    for k in 0..words.len() {
+        push(&mut v, f64_from_bits(words[k]))?;
+    }
+    Ok(v)
+}
+
+fn as_counts(words: &[u64]) -> Result<Vec<usize>, Error>
+    uses alloc
+{
+    let mut v: Vec<usize> = vec_new();
+    for k in 0..words.len() {
+        push(&mut v, words[k] as usize)?;
+    }
+    Ok(v)
+}
+
+pub fn take_request(i: &mut Input) -> Result<Request, Error> {
+    let which = take_byte(&mut i);
+    let counts = take_words(&mut i)?;
+    let numbers = take_words(&mut i)?;
+    let first = take_words(&mut i)?;
+    let second = take_words(&mut i)?;
+    Ok(
+        Request {
+            which: which as usize,
+            counts: as_counts(&counts)?,
+            numbers: as_numbers(&numbers)?,
+            first: as_numbers(&first)?,
+            second: as_numbers(&second)?,
+        },
+    )
+}
+
+pub fn count_of(r: &Request, i: usize) -> usize {
+    if i < r.counts.len() { r.counts[i] } else { 0 }
+}
+
+pub fn number_of(r: &Request, i: usize) -> f64 {
+    if i < r.numbers.len() { r.numbers[i] } else { 0.0 }
+}
+
+pub fn show_error(b: &mut Buffer, e: Error) {
+    match e {
+        Error::Memory => b.text("!memory"),
+        Error::Shape => b.text("!shape"),
+        Error::Domain => b.text("!domain"),
+        Error::Limit => b.text("!limit"),
+        _ => b.text("!other"),
+    }
+}
+
+pub fn show_number(b: &mut Buffer, x: f64) {
+    b.uint(f64_to_bits(x));
+    b.byte(44);
+    b.byte(124);
+}
+
+pub fn show_numbers(b: &mut Buffer, v: &[f64]) {
+    for i in 0..v.len() {
+        b.uint(f64_to_bits(v[i]));
+        b.byte(44);
+    }
+    b.byte(124);
+}
+
+pub fn show_counts(b: &mut Buffer, v: &[usize]) {
+    b.byte(35);
+    for i in 0..v.len()
+        invariant b.data.len() >= old(b).data.len()
+    {
+        b.uint(v[i] as u64);
+        b.byte(44);
+    }
+    b.byte(124);
+}
+
+pub fn show_result(b: &mut Buffer, r: &Result<Vec<f64>, Error>) {
+    match r {
+        Ok(v) => show_numbers(&mut b, &v),
+        Err(e) => show_error(&mut b, e),
+    }
+}
+
+pub fn print_line(b: Buffer) -> Result<(), Error> {
+    let v = b.finish()?;
+    print_bytes(&v);
+    println();
+    Ok(())
+}

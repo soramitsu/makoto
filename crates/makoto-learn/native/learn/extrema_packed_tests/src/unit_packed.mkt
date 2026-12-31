@@ -1,0 +1,416 @@
+use learn_extrema_code::feature;
+use learn_extrema_key::{Key, bytes};
+use learn_extrema_lines::same_claim;
+use learn_extrema_packed::{PackedModel, Readings, Strategy, begin, next, search, tell};
+use learn_extrema_series::Found;
+use learn_extrema_tape::first;
+use learn_extrema_types::{Claim, Direction, StopReason};
+use learn_failure::put;
+use ml_text::equal;
+use unit_data::{
+    Device,
+    Script,
+    alike,
+    all,
+    drawn,
+    inverse,
+    proper,
+    recording,
+    rows_of,
+    scripted,
+    trial,
+};
+
+/// Whether a result is a failure.
+fn failed<T>(r: &Result<T, Failure>) -> bool {
+    match r {
+        Ok(_) => false,
+        Err(_) => true,
+    }
+}
+
+/// Whether a result is a failure with this message.
+fn says<T>(r: &Result<T, Failure>, text: &[u8]) -> bool {
+    match r {
+        Ok(_) => false,
+        Err(f) => equal(&f.text, &text),
+    }
+}
+
+fn way(d: usize) -> Direction {
+    if d == 0 { Direction::Max } else { Direction::Min }
+}
+
+fn strategy(i: usize) -> Strategy {
+    if i == 0 {
+        return Strategy::Region;
+    }
+    if i == 1 {
+        return Strategy::Lag;
+    }
+    if i == 2 {
+        return Strategy::Combined;
+    }
+    if i == 3 {
+        return Strategy::Tiebreak;
+    }
+    if i == 4 { Strategy::Weighted } else { Strategy::HalfLag }
+}
+
+/// Four bytes of a word followed by zeros.
+fn prefixed(p: u32) -> [u8; 32] {
+    let mut x = [0u8; 32];
+    x[0] = (p >> 24) as% u8;
+    x[1] = (p >> 16) as% u8;
+    x[2] = (p >> 8) as% u8;
+    x[3] = p as% u8;
+    x
+}
+
+fn feature_is_monotone_at_every_bin_edge_and_saturates(r: &mut Report)
+    uses io
+{
+    let mut start: u32 = 0;
+    for code in 0..256u32 {
+        // Sixteen equal intervals per octave of remaining headroom.
+        let width: u32 = 1u32 <<% (27 -% code / 16);
+        for end in 0..2u32 {
+            let x = prefixed(if end == 0 { start } else { start +% width -% 1 });
+            r.expect("a code", feature(Direction::Max, &x) as u32 == code);
+            let y = inverse(x);
+            r.expect("the same code", feature(Direction::Min, &y) as u32 == code);
+        }
+        start = start +% width;
+    }
+    let high = all(255);
+    let low = all(0);
+    r.expect("the highest", feature(Direction::Max, &high) == 255);
+    r.expect("the lowest", feature(Direction::Min, &low) == 255);
+}
+
+/// A model of two recordings of one reading each.
+fn tiny(d: Direction, a: [u8; 32], b: [u8; 32]) -> Result<PackedModel, Failure>
+    uses alloc
+{
+    let first: [[u8; 32]; 1] = [a];
+    let second: [[u8; 32]; 1] = [b];
+    let rows = rows_of(&first, &second)?;
+    PackedModel::fit(d, &rows)
+}
+
+fn at(times: &[usize], i: usize) -> usize {
+    if i < times.len() { times[i] } else { usize::MAX }
+}
+
+fn saturated_probes_use_the_last_bit_then_keep_the_first_exact_tie(r: &mut Report) -> Result<
+    (),
+    Failure,
+>
+    uses io, alloc
+{
+    let low = scripted(Script::Saturated, 1, 0, false);
+    let winner = scripted(Script::Saturated, 7, 0, false);
+    for d in 0..2usize {
+        let model = tiny(way(d), low, winner)?;
+        let best = scripted(Script::Saturated, 7, 0, d == 1);
+        for i in 0..6usize {
+            let mut times: Vec<usize> = vec_new();
+            let mut run = begin(&model, strategy(i), 100, 8, Some(19))?;
+            let found = trial(&mut run, &model, Script::Saturated, d == 1, &mut times)?;
+            r.expect("eight calls", times.len() == 8 && found.calls == 8);
+            r.expect("the first of the best", found.index == at(&times, 6));
+            r.expect("its value", found.key == bytes(&best));
+            r.expect("empirical", same_claim(found.claim, Claim::Empirical));
+        }
+    }
+    Ok(())
+}
+
+fn shared(
+    r: &mut Report,
+    model: &PackedModel,
+    s: Strategy,
+    len: usize,
+    budget: usize,
+    flip: bool,
+) -> Result<(), Failure>
+    uses io, alloc
+{
+    let mut times: Vec<usize> = vec_new();
+    let mut run = begin(&model, s, len, budget, None)?;
+    let found = trial(&mut run, &model, Script::Level(255), flip, &mut times)?;
+    let cap: usize = if budget < len { budget } else { len };
+    let uniform: usize = if s == Strategy::Lag || s == Strategy::Tiebreak {
+        cap - cap / 4
+    } else if s == Strategy::Weighted || s == Strategy::HalfLag {
+        cap - cap / 2
+    } else {
+        0
+    };
+    r.expect("all calls", times.len() == cap && found.calls == cap);
+    r.expect("the uniform calls", found.uniform_calls == uniform);
+    r.expect("times once", proper(&times, len));
+    r.expect("the first tie", found.index == at(&times, 0));
+    if cap == len {
+        r.expect("exhausted", found.stop == StopReason::Exhausted);
+        r.expect("certain", same_claim(found.claim, Claim::Deterministic { gap: 0 }));
+    } else {
+        r.expect("the budget", found.stop == StopReason::BudgetReached);
+        r.expect("empirical", same_claim(found.claim, Claim::Empirical));
+    }
+    match found.seed {
+        Some(seed) => {
+            let prefix = drawn(&times, len, seed, uniform)?;
+            r.expect("a uniform prefix", prefix);
+        }
+        None => {
+            r.expect("a seed", false);
+        }
+    }
+    let mut others: Vec<usize> = vec_new();
+    let mut again = begin(&model, s, len, budget, found.seed)?;
+    let same = trial(&mut again, &model, Script::Level(255), flip, &mut others)?;
+    r.expect("replay", alike(&found, &same) && first(&others, &times, times.len()));
+    Ok(())
+}
+
+fn distinct_calls_share_one_budget_and_replay_seed(r: &mut Report) -> Result<(), Failure>
+    uses io, alloc
+{
+    let lens = [1usize, 17, 17, 17, 18446744073709551615];
+    let budgets = [1usize, 3, 11, 20, 8];
+    for d in 0..2usize {
+        let model = tiny(way(d), all(0), all(255))?;
+        for i in 0..6usize {
+            for k in 0..5usize {
+                shared(&mut r, &model, strategy(i), lens[k], budgets[k], d == 1)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The byte at time `t` of a recording whose 32 tail events are in the first four sections. Their
+/// spacing makes +8 the only lag that leads from either marker to a tail event.
+fn marker(t: usize, extra_miss: bool) -> u8 {
+    // Every lag from this marker is a miss.
+    if t == 1000 {
+        return 0x60;
+    }
+    if t == 2000 && extra_miss {
+        return 0x40;
+    }
+    if t >= 10 && t < 10 + 19 * 32 {
+        let i: usize = (t - 10) / 19;
+        let p: usize = (t - 10) % 19;
+        if p == 8 {
+            return 255;
+        }
+        if p == 0 && i < 5 {
+            return 0x10;
+        }
+        if p == 0 && i < 9 {
+            return 0x40;
+        }
+    }
+    0x80
+}
+
+fn marker_model(d: Direction, extra_miss: bool) -> Result<PackedModel, Failure>
+    uses alloc
+{
+    let mut row: Vec<[u8; 32]> = vec_new();
+    for t in 0..3200usize {
+        let x = all(marker(t, extra_miss));
+        put(&mut row, if d == Direction::Min { inverse(x) } else { x })?;
+    }
+    let rows = rows_of(&row, &row)?;
+    PackedModel::fit(d, &rows)
+}
+
+fn is_row(times: &[usize], a: usize, b: usize, c: usize, d: usize) -> bool {
+    at(&times, 0) == a
+        && at(&times, 1) == b
+        && at(&times, 2) == c
+        && at(&times, 3) == d
+        && times.len() == 4
+}
+
+fn positive_lag_lift_gets_a_quarter_bonus_at_the_source_only(r: &mut Report) -> Result<(), Failure>
+    uses io, alloc
+{
+    for k in 0..4usize {
+        let d = way(k / 2);
+        let extra_miss: bool = k % 2 == 1;
+        let model = marker_model(d, extra_miss)?;
+        // Seed 10 starts outside, then inside. Both proposed targets
+        // lie outside, so a target-based bonus cannot reverse the order.
+        r.expect("sections", !model.sections.prefers(202, 256) && model.sections.prefers(59, 256));
+        r.expect("targets", !model.sections.prefers(210, 256) && !model.sections.prefers(67, 256));
+        let mut plain: Vec<usize> = vec_new();
+        let mut half = begin(&model, Strategy::HalfLag, 256, 4, Some(10))?;
+        let a = trial(&mut half, &model, Script::Sources, k / 2 == 1, &mut plain)?;
+        r.expect("the lag ranking", is_row(&plain, 202, 59, 210, 67));
+        // Lift is (hits - 0.01 * n) / (4096 + n). The ratio between
+        // the 5/5 marker and the 4/4 marker is just below 1.25.
+        // One extra miss (4/5) puts the ratio just above 1.25.
+        let mut times: Vec<usize> = vec_new();
+        let mut run = begin(&model, Strategy::Weighted, 256, 4, Some(10))?;
+        let b = trial(&mut run, &model, Script::Sources, k / 2 == 1, &mut times)?;
+        if extra_miss {
+            r.expect("no reversal", is_row(&times, 202, 59, 210, 67));
+        } else {
+            r.expect("a reversal", is_row(&times, 202, 59, 67, 210));
+        }
+    }
+    Ok(())
+}
+
+fn negative_lag_lift_keeps_measurement_order_across_sections(r: &mut Report) -> Result<(), Failure>
+    uses io, alloc
+{
+    let model = marker_model(Direction::Max, false)?;
+    r.expect("inside", model.sections.prefers(54, 256));
+    r.expect("outside", !model.sections.prefers(137, 256));
+    for i in 0..2usize {
+        let mut times: Vec<usize> = vec_new();
+        let mut run = begin(&model, strategy(5 - i), 256, 4, Some(8))?;
+        let found = trial(&mut run, &model, Script::Level(0x60), false, &mut times)?;
+        // Multiplying negative scores at preferred sources would push
+        // the first observation behind the second one.
+        r.expect("the first two", at(&times, 0) == 54 && at(&times, 1) == 137);
+        r.expect("the first observation", at(&times, 2) == 53);
+    }
+    Ok(())
+}
+
+fn holds(times: &[usize], t: usize) -> bool {
+    for i in 0..times.len() {
+        if times[i] == t {
+            return true;
+        }
+    }
+    false
+}
+
+/// The first time whose follow-ups at 8 and 24 are free.
+fn source_of(times: &[usize], len: usize) -> usize {
+    for i in 0..times.len() {
+        let t: usize = times[i];
+        if t +% 24 < len && !holds(&times, t +% 8) && !holds(&times, t +% 24) {
+            return t;
+        }
+    }
+    0
+}
+
+fn a_regional_marker_predicts_two_successive_lag_probes(r: &mut Report) -> Result<(), Failure>
+    uses io, alloc
+{
+    // The two highest values are in the top 1%. Only the first of
+    // those is reachable in one allowed offset from the marker.
+    for d in 0..2usize {
+        let mut short: Vec<[u8; 32]> = vec_new();
+        let mut long: Vec<[u8; 32]> = vec_new();
+        for t in 0..1000usize {
+            let p: usize = t % 200;
+            let x = all(
+                if p == 3 { 16 } else if p == 11 { 240 } else if p == 27 { 255 } else { 128 },
+            );
+            let y = if d == 1 { inverse(x) } else { x };
+            if t < 200 {
+                put(&mut short, y)?;
+            }
+            put(&mut long, y)?;
+        }
+        let rows = rows_of(&short, &long)?;
+        let model = PackedModel::fit(way(d), &rows)?;
+        let len: usize = 10000;
+        // The least code everywhere.
+        let mut expected: Vec<usize> = vec_new();
+        let mut regional = begin(&model, Strategy::Region, len, 6, Some(1234))?;
+        let e = trial(&mut regional, &model, Script::Level(0), d == 1, &mut expected)?;
+        let source: usize = source_of(&expected, len);
+        put(&mut expected, source +% 8)?;
+        put(&mut expected, source +% 24)?;
+        let mut actual: Vec<usize> = vec_new();
+        let mut run = begin(&model, Strategy::Combined, len, 8, Some(1234))?;
+        let found = trial(&mut run, &model, Script::Marker(source), d == 1, &mut actual)?;
+        r.expect("both follow-ups", first(&actual, &expected, 8));
+        let best = scripted(Script::Marker(source), 1, source +% 24, d == 1);
+        r.expect("the best", found.index == source +% 24 && found.key == bytes(&best));
+    }
+    Ok(())
+}
+
+fn unfit(rows: &[Vec<[u8; 32]>]) -> bool
+    uses alloc
+{
+    let m = PackedModel::fit(Direction::Max, &rows);
+    failed(&m)
+}
+
+fn invalid_inputs_and_failed_probes_never_spend_an_extra_call(r: &mut Report) -> Result<(), Failure>
+    uses io, alloc
+{
+    let mut rows: Vec<Vec<[u8; 32]>> = vec_new();
+    r.expect("no recording", unfit(&rows));
+    let one = recording(4, 0, 10, false)?;
+    put(&mut rows, one)?;
+    r.expect("one recording", unfit(&rows));
+    put(&mut rows, vec_new())?;
+    r.expect("an empty recording", unfit(&rows));
+    let row = recording(4, 0, 10, false)?;
+    let good = rows_of(&row, &row)?;
+    let model = PackedModel::fit(Direction::Max, &good)?;
+    for i in 0..6usize {
+        let mut idle = Device { failing: 0, calls: 0, level: 0.0 };
+        let a = search(&model, strategy(i), 0, 8, None, &mut idle);
+        r.expect("no time", failed(&a) && idle.calls == 0);
+        let b = search(&model, strategy(i), 20, 0, None, &mut idle);
+        r.expect("no budget", failed(&b) && idle.calls == 0);
+        for k in 0..2usize {
+            let n: usize = if k == 0 { 1 } else { 7 };
+            let mut device = Device { failing: n, calls: 0, level: 0.0 };
+            let c = search(&model, strategy(i), 20, 8, Some(2), &mut device);
+            r.expect("the message", says(&c, "device"));
+            r.expect("the calls", device.calls == n);
+        }
+    }
+    Ok(())
+}
+
+/// The example in the documentation of the Rust module.
+fn documented(r: &mut Report) -> Result<(), Failure>
+    uses io, alloc
+{
+    let past: [[u8; 32]; 3] = [all(0x10), all(0x80), all(0x70)];
+    let other: [[u8; 32]; 3] = [all(0x11), all(0xf0), all(0x71)];
+    let rows = rows_of(&past, &other)?;
+    let model = PackedModel::fit(Direction::Max, &rows)?;
+    let fresh: [[u8; 32]; 4] = [all(1), all(0x90), all(5), all(0x20)];
+    let found = learn_extrema_packed::search_readings(
+        &model,
+        Strategy::Combined,
+        &fresh,
+        4,
+        Some(42),
+    )?;
+    let best = all(0x90);
+    r.expect("the documented search", found.index == 1 && found.key == bytes(&best));
+    Ok(())
+}
+
+pub fn packed_tests(r: &mut Report, run: bool) -> Result<(), Failure> {
+    if !run {
+        return Ok(());
+    }
+    feature_is_monotone_at_every_bin_edge_and_saturates(&mut r);
+    saturated_probes_use_the_last_bit_then_keep_the_first_exact_tie(&mut r)?;
+    distinct_calls_share_one_budget_and_replay_seed(&mut r)?;
+    positive_lag_lift_gets_a_quarter_bonus_at_the_source_only(&mut r)?;
+    negative_lag_lift_keeps_measurement_order_across_sections(&mut r)?;
+    a_regional_marker_predicts_two_successive_lag_probes(&mut r)?;
+    invalid_inputs_and_failed_probes_never_spend_an_extra_call(&mut r)?;
+    documented(&mut r)
+}

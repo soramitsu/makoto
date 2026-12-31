@@ -1,0 +1,635 @@
+use cmd_draft::{bare, join, propose, put};
+use cmd_path::fused;
+use cmd_rule::{At, Pick, Write, bind, branch, capture, finish, give, named, negated, when};
+use cmd_site::{Ends, Pair, Stop, inverted, scheduled};
+
+/// Add the text that consists of `parts`.
+fn cat<const N: usize>(d: &mut Draft, parts: [usize; N]) -> usize
+    uses alloc
+{
+    join(&mut d, &parts)
+}
+
+/// Propose the body that consists of `parts`.
+fn add<const N: usize>(d: &mut Draft, family: &[u8], parts: [usize; N])
+    uses alloc
+{
+    propose(&mut d, &family, &parts);
+}
+
+/// The match with these ends of its arms.
+fn fork(
+    d: &mut Draft,
+    s: Site,
+    first: Option<usize>,
+    second: Option<usize>,
+    reverse: bool,
+    header: usize,
+) -> usize
+    uses alloc
+{
+    let headers = Pair { first: header, second: header };
+    let done = scheduled(
+        &mut d,
+        Some(s),
+        Ends { first: first, second: second },
+        reverse,
+        headers,
+        None,
+    );
+    match done {
+        Some(k) => k,
+        None => 0,
+    }
+}
+
+/// The lines after the call in their order.
+fn after(d: &mut Draft, s: Site) -> usize
+    uses alloc
+{
+    cat(&mut d, [s.store, s.test, s.no])
+}
+
+/// The end `if TEST { WRITE YES } else { WRITE NO }`.
+fn sunk(d: &mut Draft, s: Site, condition: usize) -> usize
+    uses alloc
+{
+    finish(&mut d, Write::Branches, condition, s.store, s.yes, s.no)
+}
+
+/// The end that binds the test before the write.
+fn tested(d: &mut Draft, s: Site, condition: usize) -> usize
+    uses alloc
+{
+    finish(&mut d, Write::After, condition, s.store, s.yes, s.no)
+}
+
+/// The end with the branches exchanged, whose write stands at `write`.
+fn turned(d: &mut Draft, write: Write, s: Site, condition: usize) -> usize
+    uses alloc
+{
+    match write {
+        Write::After => {
+            let test = bind(&mut d, "learn_test", condition);
+            let not = put(&mut d, "!learn_test");
+            let end = branch(&mut d, not, s.no, s.yes);
+            cat(&mut d, [test, s.store, end])
+        }
+        _ => {
+            let not = negated(&mut d, condition);
+            finish(&mut d, write, not, s.store, s.no, s.yes)
+        }
+    }
+}
+
+/// One end of the body with the name of its rule.
+#[derive(Copy)]
+struct Tail {
+    family: usize,
+    code: usize,
+}
+
+pub fn continuations(d: &mut Draft, site: Option<Site>) {
+    let s = match site {
+        Some(s) => s,
+        None => {
+            return;
+        }
+    };
+    let mut tails = [Tail { family: 0, code: 0 }; 6];
+    let mut count: usize = 5;
+    tails[0].code = after(&mut d, s);
+    let last = Stop { leaves: true, lines: s.test, condition: s.condition, block: s.yes };
+    let back = inverted(&mut d, last, s.no);
+    tails[1].code = cat(&mut d, [s.store, back]);
+    tails[2].code = sunk(&mut d, s, s.condition);
+    tails[3].code = turned(&mut d, Write::Branches, s, s.condition);
+    tails[4].code = tested(&mut d, s, s.condition);
+    add(&mut d, "invert-sink", [s.before, s.call, tails[3].code]);
+    add(&mut d, "bind-test", [s.before, s.call, tails[4].code]);
+    if s.returns {
+        let choice = branch(&mut d, s.condition, s.hit, s.miss);
+        let short = bare(&mut d, choice);
+        let held = bind(&mut d, "learn_result", short);
+        let name = put(&mut d, "learn_result");
+        let end = give(&mut d, name);
+        tails[5].code = cat(&mut d, [held, s.store, end]);
+        count = 6;
+        add(&mut d, "join-result", [s.before, s.call, tails[5].code]);
+    }
+    if s.copies {
+        let early = finish(&mut d, Write::Before, s.guard, s.store, s.yes, s.no);
+        let late = sunk(&mut d, s, s.guard);
+        add(&mut d, "snapshot-field", [s.before, s.call, s.copy, early]);
+        add(&mut d, "snapshot-before-call", [s.before, s.copy, s.call, early]);
+        add(&mut d, "snapshot-sink", [s.before, s.copy, s.call, late]);
+    }
+    if !s.joined {
+        extend(&mut d, s);
+        return;
+    }
+    let made = fork(&mut d, s, Some(s.produced), Some(s.produced), false, 0);
+    let bound = named(&mut d, s.name, made);
+    for i in 0..count {
+        if i < 6 {
+            let tail = tails[i].code;
+            add(&mut d, "join-after-call", [s.head, s.read, bound, tail]);
+            if i != 0 {
+                split(&mut d, "split-exits", s, tail, tail);
+                if s.read != 0 {
+                    add(&mut d, "hoist-exits", [s.head, s.read, s.selected, s.call, tail]);
+                }
+            }
+        }
+    }
+    for i in 2usize..4 {
+        split(&mut d, "split-first", s, tails[i].code, tails[0].code);
+        split(&mut d, "split-second", s, tails[0].code, tails[i].code);
+    }
+    extend(&mut d, s);
+    if s.copies {
+        copies(&mut d, s, bound, tails[4].code);
+    }
+}
+
+/// Give each arm the read, the call and an end of its own.
+fn split(d: &mut Draft, family: &[u8], s: Site, first: usize, second: usize)
+    uses alloc
+{
+    let a = cat(&mut d, [s.read, s.call, first]);
+    let z = cat(&mut d, [s.read, s.call, second]);
+    let whole = fork(&mut d, s, Some(a), Some(z), false, 0);
+    let end = put(&mut d, "\n");
+    add(&mut d, &family, [s.head, whole, end]);
+}
+
+/// Rewrites of the straight line from the call on, first with the test itself and then with a copy
+/// of the field that it borrows.
+fn extend(d: &mut Draft, s: Site)
+    uses alloc
+{
+    straight(&mut d, s, 0, s.condition);
+    if s.copies {
+        straight(&mut d, s, s.copy, s.guard);
+    }
+}
+
+fn straight(d: &mut Draft, s: Site, copy: usize, guard: usize)
+    uses alloc
+{
+    let test = bind(&mut d, "learn_test", guard);
+    let name = put(&mut d, "learn_test");
+    let not = put(&mut d, "!learn_test");
+    let forward = branch(&mut d, name, s.yes, s.no);
+    let backward = branch(&mut d, not, s.no, s.yes);
+    let other = negated(&mut d, guard);
+    let direct = branch(&mut d, other, s.no, s.yes);
+    let head = cat(&mut d, [s.before, copy, s.call]);
+    add(&mut d, "invert-bound", [head, test, s.store, backward]);
+    if copy != 0 {
+        add(&mut d, "snapshot-invert", [head, s.store, direct]);
+        add(&mut d, "snapshot-bind", [head, test, s.store, forward]);
+        add(&mut d, "bind-late-snapshot", [s.before, s.call, copy, test, s.store, forward]);
+        add(&mut d, "snapshot-after-write", [s.before, s.call, s.store, copy, direct]);
+    }
+    if s.step.plain && !s.step.constant {
+        let start = cat(&mut d, [s.before, copy, s.step.next, s.call]);
+        let end = branch(&mut d, guard, s.yes, s.no);
+        add(&mut d, "stage-write", [start, s.step.commit, end]);
+        add(&mut d, "stage-bind", [start, test, s.step.commit, forward]);
+        add(&mut d, "stage-invert", [start, test, s.step.commit, backward]);
+    }
+}
+
+/// Vary how long the copy of the field lives, apart from where the arms join. `bound` binds the
+/// result of the call in both arms, and `direct` is the end that binds the test itself.
+fn copies(d: &mut Draft, s: Site, bound: usize, direct: usize)
+    uses alloc
+{
+    let early = finish(&mut d, Write::Before, s.guard, s.store, s.yes, s.no);
+    let held = tested(&mut d, s, s.guard);
+    let mut orders: [usize; 6] = [early; 6];
+    orders[1] = turned(&mut d, Write::Before, s, s.guard);
+    orders[2] = held;
+    orders[3] = turned(&mut d, Write::After, s, s.guard);
+    orders[4] = sunk(&mut d, s, s.guard);
+    orders[5] = turned(&mut d, Write::Branches, s, s.guard);
+    let common = cat(&mut d, [s.read, s.copy, s.call]);
+    let normal = cat(&mut d, [common, early]);
+    let end = put(&mut d, "\n");
+    for i in 0usize..6 {
+        let tail = orders[i];
+        add(&mut d, "snapshot-before-match", [s.head, s.copy, s.selected, s.read, s.call, tail]);
+        add(&mut d, "snapshot-join", [s.head, s.read, s.copy, bound, tail]);
+        let plain = cat(&mut d, [s.read, s.call, tail]);
+        let both = fork(&mut d, s, Some(plain), Some(plain), false, 0);
+        add(&mut d, "snapshot-split", [s.head, s.copy, both, end]);
+        let local = cat(&mut d, [common, tail]);
+        let own = fork(&mut d, s, Some(local), Some(local), false, 0);
+        add(&mut d, "split-snapshot", [s.head, own, end]);
+        if i > 0 {
+            let first = fork(&mut d, s, Some(local), None, false, 0);
+            let one = named(&mut d, s.key, first);
+            add(&mut d, "peel-first", [s.head, one, normal]);
+            let second = fork(&mut d, s, None, Some(local), false, 0);
+            let two = named(&mut d, s.key, second);
+            add(&mut d, "peel-second", [s.head, two, normal]);
+        }
+    }
+    let plain = finish(&mut d, Write::Before, s.condition, s.store, s.yes, s.no);
+    for i in 0usize..2 {
+        let captured = cat(&mut d, [common, if i == 0 { early } else { held }]);
+        for k in 0usize..2 {
+            let borrowed = cat(&mut d, [s.read, s.call, if k == 0 { plain } else { direct }]);
+            let one = fork(&mut d, s, Some(captured), Some(borrowed), false, 0);
+            add(&mut d, "mixed-borrow", [s.head, one, end]);
+            let two = fork(&mut d, s, Some(borrowed), Some(captured), false, 0);
+            add(&mut d, "mixed-borrow", [s.head, two, end]);
+        }
+    }
+    if s.read != 0 {
+        for i in 0usize..2 {
+            let tail = if i == 0 { early } else { held };
+            add(&mut d, "hoist-before-copy", [s.head, s.read, s.selected, s.copy, s.call, tail]);
+            add(&mut d, "hoist-with-copy", [s.head, s.read, s.copy, s.selected, s.call, tail]);
+        }
+    }
+    if s.exits {
+        for i in 0usize..2 {
+            let tail = if i == 0 { early } else { held };
+            let tree = cat(&mut d, [s.selected, s.read, s.copy, s.call, tail]);
+            nested(&mut d, "nested-snapshot", s, tree);
+        }
+    }
+}
+
+/// Turn the exits before the match around, from the last one to the first.
+fn nested(d: &mut Draft, family: &[u8], s: Site, inside: usize)
+    uses alloc
+{
+    let mut tree = inside;
+    let mut i = s.depth;
+    while i > 0
+        decreases i
+    {
+        i -= 1;
+        if i < 8 {
+            tree = inverted(&mut d, s.stops[i], tree);
+            let mut head: usize = 0;
+            for k in 0..i {
+                if k < 8 {
+                    head = cat(&mut d, [head, s.stops[k].lines]);
+                }
+            }
+            add(&mut d, &family, [head, tree]);
+        }
+    }
+}
+
+/// Reads of some arguments of the returned value, and the value that uses them.
+#[derive(Copy)]
+struct Variant {
+    reads: usize,
+    value: usize,
+}
+
+/// The first argument alone, the second alone, or both, for the numbers 1 to 3.
+fn variant(d: &mut Draft, s: Site, mask: usize) -> Variant
+    uses alloc
+{
+    let first = if mask == 2 { At::Return } else { At::Match };
+    let second = if mask == 1 { At::Return } else { At::Match };
+    let all = [
+        Pick { at: s.fields[0].at, first: first, second: first },
+        Pick { at: s.fields[1].at, first: second, second: second },
+    ];
+    if s.count == 1 {
+        let reads = capture(&mut d, s.hit, &all[0..1], "learn_payload");
+        return Variant { reads: reads.shared, value: reads.returns[0] };
+    }
+    let reads = capture(&mut d, s.hit, &all, "learn_payload");
+    Variant { reads: reads.shared, value: reads.returns[0] }
+}
+
+/// The number of variants.
+fn variants(s: Site) -> usize {
+    if s.count == 0 { 0 } else if s.count == 1 { 1 } else { 3 }
+}
+
+pub fn payload(d: &mut Draft, site: Option<Site>) {
+    let s = match site {
+        Some(s) => s,
+        None => {
+            return;
+        }
+    };
+    for mask in 1usize..4 {
+        if mask <= variants(s) {
+            let v = variant(&mut d, s, mask);
+            let yes = give(&mut d, v.value);
+            let direct = branch(&mut d, s.condition, yes, s.no);
+            let test = bind(&mut d, "learn_test", s.condition);
+            let name = put(&mut d, "learn_test");
+            let held = branch(&mut d, name, yes, s.no);
+            add(&mut d, "hoist-payload", [s.before, v.reads, s.call, s.store, direct]);
+            add(&mut d, "hoist-payload-bind", [s.before, v.reads, s.call, test, s.store, held]);
+        }
+    }
+}
+
+pub fn forks(d: &mut Draft, site: Option<Site>) {
+    let s = match site {
+        Some(s) => s,
+        None => {
+            return;
+        }
+    };
+    if !s.joined {
+        return;
+    }
+    let direct = after(&mut d, s);
+    let low = sunk(&mut d, s, s.condition);
+    let held = tested(&mut d, s, s.condition);
+    let end = put(&mut d, "\n");
+    for arm in 0usize..2 {
+        let locals = [low, direct, low, held];
+        let shared = [direct, low, held, low];
+        for i in 0usize..4 {
+            let early = cat(&mut d, [s.call, locals[i]]);
+            let first = if arm == 0 { early } else { s.produced };
+            let second = if arm == 0 { s.produced } else { early };
+            let made = fork(&mut d, s, Some(first), Some(second), false, 0);
+            let bound = named(&mut d, s.name, made);
+            add(&mut d, "partial-join", [s.head, s.read, bound, shared[i]]);
+            let full = cat(&mut d, [s.read, early]);
+            let one = if arm == 0 { Some(full) } else { None };
+            let two = if arm == 0 { None } else { Some(full) };
+            let kept = fork(&mut d, s, one, two, false, 0);
+            let input = named(&mut d, s.key, kept);
+            add(&mut d, "partial-input", [s.head, input, s.read, s.call, shared[i]]);
+        }
+    }
+    orders(&mut d, s, direct, low, held);
+    if s.step.plain && s.step.binary {
+        let made = fork(&mut d, s, Some(s.produced), Some(s.produced), false, 0);
+        let bound = named(&mut d, s.name, made);
+        let stop = finish(&mut d, Write::Branches, s.condition, s.step.commit, s.yes, s.no);
+        add(&mut d, "stage-join", [s.head, s.read, s.step.next, bound, stop]);
+        add(&mut d, "stage-join", [s.head, s.read, bound, s.step.next, stop]);
+        let late = cat(&mut d, [s.call, stop]);
+        let early = cat(&mut d, [s.call, s.step.commit, s.test, s.no]);
+        let one = fork(&mut d, s, Some(late), Some(early), false, 0);
+        add(&mut d, "stage-split", [s.head, s.read, s.step.next, one, end]);
+        let two = fork(&mut d, s, Some(early), Some(late), false, 0);
+        add(&mut d, "stage-split", [s.head, s.read, s.step.next, two, end]);
+    }
+    if s.exits {
+        let made = fork(&mut d, s, Some(s.produced), Some(s.produced), false, 0);
+        let bound = named(&mut d, s.name, made);
+        let joined = cat(&mut d, [s.read, bound, low]);
+        nested(&mut d, "guard-join", s, joined);
+        let first = cat(&mut d, [s.read, s.call, low]);
+        let second = cat(&mut d, [s.read, s.call, direct]);
+        let both = fork(&mut d, s, Some(first), Some(second), false, 0);
+        let own = cat(&mut d, [both, end]);
+        nested(&mut d, "guard-split", s, own);
+    }
+    kept(&mut d, s, direct, low);
+}
+
+/// Exchange the ends of the arms and the arms themselves, and read the input of the call before the
+/// match.
+fn orders(d: &mut Draft, s: Site, direct: usize, low: usize, held: usize)
+    uses alloc
+{
+    let end = put(&mut d, "\n");
+    let lefts = [low, direct, low, held, direct, held];
+    let rights = [direct, low, held, low, held, direct];
+    for turn in 0usize..2 {
+        let reverse = turn == 1;
+        if !reverse || s.reversible {
+            for lift in 0usize..2 {
+                if lift == 0 || s.read != 0 {
+                    let before = if lift == 1 { s.read } else { 0 };
+                    let inside = if lift == 1 { 0 } else { s.read };
+                    for i in 0usize..6 {
+                        // The plain split already has both orders of the first two ends.
+                        if reverse || lift == 1 || i > 1 {
+                            let a = cat(&mut d, [inside, s.call, lefts[i]]);
+                            let z = cat(&mut d, [inside, s.call, rights[i]]);
+                            let both = fork(&mut d, s, Some(a), Some(z), reverse, 0);
+                            if reverse {
+                                add(&mut d, "reverse-split", [s.head, before, both, end]);
+                            } else if lift == 1 {
+                                add(&mut d, "lift-split", [s.head, before, both, end]);
+                            } else {
+                                add(&mut d, "bind-split", [s.head, before, both, end]);
+                            }
+                        }
+                    }
+                }
+            }
+            if reverse {
+                let made = fork(&mut d, s, Some(s.produced), Some(s.produced), true, 0);
+                let bound = named(&mut d, s.name, made);
+                add(&mut d, "reverse-join", [s.head, s.read, bound, direct]);
+                add(&mut d, "reverse-join", [s.head, s.read, bound, low]);
+                add(&mut d, "reverse-join", [s.head, s.read, bound, held]);
+            }
+        }
+    }
+}
+
+/// Keep an argument of the returned value over the call, in one arm, in both, or at the join.
+fn kept(d: &mut Draft, s: Site, direct: usize, low: usize)
+    uses alloc
+{
+    let end = put(&mut d, "\n");
+    let made = fork(&mut d, s, Some(s.produced), Some(s.produced), false, 0);
+    let bound = named(&mut d, s.name, made);
+    for mask in 1usize..4 {
+        if mask <= variants(s) {
+            let v = variant(&mut d, s, mask);
+            let hit = give(&mut d, v.value);
+            let late = finish(&mut d, Write::Branches, s.condition, s.store, hit, s.no);
+            let early = finish(&mut d, Write::Before, s.condition, s.store, hit, s.no);
+            let left = cat(&mut d, [s.read, s.call, low]);
+            let right = cat(&mut d, [s.read, s.call, direct]);
+            let captured_left = cat(&mut d, [s.read, v.reads, s.call, late]);
+            let captured_right = cat(&mut d, [s.read, v.reads, s.call, early]);
+            let firsts = [captured_left, left, captured_left];
+            let seconds = [right, captured_right, captured_right];
+            for i in 0usize..3 {
+                let both = fork(&mut d, s, Some(firsts[i]), Some(seconds[i]), false, 0);
+                add(&mut d, "payload-split", [s.head, both, end]);
+            }
+            let a = cat(&mut d, [s.read, s.call, late]);
+            let z = cat(&mut d, [s.read, s.call, early]);
+            let both = fork(&mut d, s, Some(a), Some(z), false, 0);
+            add(&mut d, "payload-lift", [s.head, v.reads, both, end]);
+            add(&mut d, "payload-join", [s.head, s.read, v.reads, bound, late]);
+            add(&mut d, "payload-join", [s.head, s.read, bound, v.reads, late]);
+        }
+    }
+}
+
+pub fn guards(d: &mut Draft, site: Option<Site>) {
+    let s = match site {
+        Some(s) => s,
+        None => {
+            return;
+        }
+    };
+    if !s.joined || !s.exits || !s.place {
+        return;
+    }
+    let direct = after(&mut d, s);
+    let low = sunk(&mut d, s, s.condition);
+    let held = tested(&mut d, s, s.condition);
+    let mut tails: [usize; 4] = [0; 4];
+    tails[0] = cat(&mut d, [s.read, s.call, direct]);
+    tails[1] = cat(&mut d, [s.read, s.call, low]);
+    tails[2] = cat(&mut d, [s.read, s.call, held]);
+    let mut count: usize = 3;
+    if s.copies {
+        let early = finish(&mut d, Write::Before, s.guard, s.store, s.yes, s.no);
+        tails[3] = cat(&mut d, [s.read, s.copy, s.call, early]);
+        count = 4;
+    }
+    checked(&mut d, s, s.prior, s.last.lines, tails, count);
+    if s.depth > 1 {
+        let both = cat(&mut d, [s.outer.lines, s.last.lines]);
+        checked(&mut d, s, s.earlier, both, tails, count);
+        let once = fused(&mut d, site);
+        checked(&mut d, s, s.earlier, once, tails, count);
+    }
+}
+
+/// Put the exits `checks` at the start of both arms, with one of the ends `tails`.
+fn checked(d: &mut Draft, s: Site, head: usize, checks: usize, tails: [usize; 4], count: usize)
+    uses alloc
+{
+    let end = put(&mut d, "\n");
+    let made = fork(&mut d, s, None, None, false, checks);
+    let bound = named(&mut d, s.key, made);
+    for i in 0..count {
+        if i < 4 {
+            let tail = tails[i];
+            add(&mut d, "arm-guard-join", [head, bound, tail]);
+            let one = fork(&mut d, s, Some(tail), Some(tails[0]), false, checks);
+            add(&mut d, "arm-guard-split", [head, one, end]);
+            if i > 0 {
+                let two = fork(&mut d, s, Some(tails[0]), Some(tail), false, checks);
+                add(&mut d, "arm-guard-split", [head, two, end]);
+            }
+        }
+    }
+}
+
+pub fn exits(d: &mut Draft, site: Option<Site>) {
+    let s = match site {
+        Some(s) => s,
+        None => {
+            return;
+        }
+    };
+    if !s.joined {
+        return;
+    }
+    carried(&mut d, s, 0, s.condition);
+    if !s.copies {
+        return;
+    }
+    carried(&mut d, s, s.copy, s.guard);
+    let direct = after(&mut d, s);
+    let right = cat(&mut d, [s.read, s.call, direct]);
+    let made = fork(&mut d, s, Some(s.produced), Some(s.produced), false, 0);
+    let bound = named(&mut d, s.name, made);
+    let end = put(&mut d, "\n");
+    if s.step.plain && s.step.binary {
+        let next = s.step.next;
+        let writes = [Write::Before, Write::Branches, Write::After];
+        for i in 0usize..3 {
+            let tail = finish(&mut d, writes[i], s.guard, s.step.commit, s.yes, s.no);
+            add(&mut d, "stage-snapshot", [s.head, s.selected, s.read, next, s.copy, s.call, tail]);
+            add(&mut d, "stage-snapshot", [s.head, s.read, next, s.selected, s.copy, s.call, tail]);
+            add(&mut d, "stage-snapshot", [s.head, s.read, next, s.copy, bound, tail]);
+            add(&mut d, "stage-snapshot", [s.head, s.read, s.copy, bound, next, tail]);
+            let staged = cat(&mut d, [s.read, next, s.copy, s.call, tail]);
+            arms(&mut d, "stage-arm", s, staged, right, end);
+        }
+    }
+    for mask in 1usize..4 {
+        if mask <= variants(s) {
+            let v = variant(&mut d, s, mask);
+            let hit = give(&mut d, v.value);
+            let writes = [Write::Before, Write::Branches];
+            for i in 0usize..2 {
+                let tail = finish(&mut d, writes[i], s.guard, s.store, hit, s.no);
+                let reads = v.reads;
+                add(
+                    &mut d,
+                    "payload-snapshot",
+                    [s.head, s.selected, s.read, reads, s.copy, s.call, tail],
+                );
+                add(
+                    &mut d,
+                    "payload-snapshot",
+                    [s.head, s.selected, s.read, s.copy, reads, s.call, tail],
+                );
+                add(
+                    &mut d,
+                    "payload-snapshot",
+                    [s.head, reads, s.selected, s.read, s.copy, s.call, tail],
+                );
+                add(&mut d, "payload-snapshot", [s.head, s.read, s.copy, reads, bound, tail]);
+                let captured = cat(&mut d, [s.read, s.copy, reads, s.call, tail]);
+                arms(&mut d, "payload-arm", s, captured, right, end);
+            }
+        }
+    }
+}
+
+/// Give `own` to the first arm, to the second, and to both, and `other` to the arm that is left.
+fn arms(d: &mut Draft, family: &[u8], s: Site, own: usize, other: usize, end: usize)
+    uses alloc
+{
+    let one = fork(&mut d, s, Some(own), Some(other), false, 0);
+    add(&mut d, &family, [s.head, one, end]);
+    let two = fork(&mut d, s, Some(other), Some(own), false, 0);
+    add(&mut d, &family, [s.head, two, end]);
+    let both = fork(&mut d, s, Some(own), Some(own), false, 0);
+    add(&mut d, &family, [s.head, both, end]);
+}
+
+/// Return from an arm when the test fails, and carry the result of the call to a shared end.
+fn carried(d: &mut Draft, s: Site, copy: usize, guard: usize)
+    uses alloc
+{
+    let not = negated(&mut d, guard);
+    for delay in 0usize..2 {
+        let before = if delay == 1 { 0 } else { s.store };
+        let behind = if delay == 1 { s.store } else { 0 };
+        let miss = cat(&mut d, [behind, s.no]);
+        let hit = cat(&mut d, [behind, s.yes]);
+        let leave = when(&mut d, not, miss);
+        let local = cat(&mut d, [copy, s.call, before, leave, s.name]);
+        let end = branch(&mut d, guard, hit, miss);
+        let whole = cat(&mut d, [copy, s.call, before, end]);
+        let firsts = [local, whole, local];
+        let seconds = [local, local, whole];
+        for i in 0usize..3 {
+            for turn in 0usize..2 {
+                if turn == 0 || s.reversible {
+                    let made = fork(&mut d, s, Some(firsts[i]), Some(seconds[i]), turn == 1, 0);
+                    let bound = named(&mut d, s.name, made);
+                    if delay == 1 {
+                        add(&mut d, "defer-hit-store", [s.head, s.read, bound, behind, s.yes]);
+                    } else {
+                        add(&mut d, "join-hit", [s.head, s.read, bound, behind, s.yes]);
+                    }
+                }
+            }
+        }
+    }
+}

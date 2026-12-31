@@ -1,0 +1,480 @@
+use ml_arrange::settle_columns;
+use ml_decompose_centre::{apply, nothing, prepare};
+use ml_decompose_factor_profile::{Profile, profile};
+use ml_draw::uniform;
+use ml_exp::exp;
+use ml_log::ln;
+use ml_matrix::{copied, is_valid, transposed, zeros};
+use ml_matrix_columns::{scale_columns, scale_rows};
+use ml_matrix_gram::gram;
+use ml_matrix_parts::block;
+use ml_matrix_product::multiply;
+use ml_qr::{factor, upper};
+use ml_sum::sum_squares;
+use ml_vec::{filled, push};
+use ml_vector::{dot, scale};
+
+/// The part by which rounding can change the objective, `2^-46`.
+const ROUNDING: f64 = 1.4210854715202004e-14;
+
+pub fn defaults(factors: usize) -> Config {
+    Config { factors: factors, starts: 1, floor: 0.005, tolerance: 1e-10, limit: 500 }
+}
+
+// Points of the search
+
+struct Point {
+    x: Vec<f64>,
+    p: Profile,
+    /// The largest derivative that the floor does not hold.
+    slope: f64,
+}
+
+/// Whether the floor holds variable `i`.
+fn held(x: f64, g: f64, low: f64) -> bool {
+    x <= low && g > 0.0
+}
+
+fn slope_of(x: &[f64], g: &[f64], low: f64) -> f64 {
+    let mut most = 0.0;
+    for i in 0..x.len() {
+        if i < g.len() && !held(x[i], g[i], low) {
+            let s = f64_abs(g[i]);
+            most = if s > most { s } else { most };
+        }
+    }
+    most
+}
+
+fn point(t: &Matrix, x: Vec<f64>, factors: usize, low: f64) -> Result<Point, Error>
+    uses alloc
+{
+    let p = profile(&t, &x, factors)?;
+    let s = slope_of(&x, &p.gradient, low);
+    if !(s < ml_real::INFINITY) || p.value != p.value {
+        return Err(Error::Domain);
+    }
+    Ok(Point { x: x, p: p, slope: s })
+}
+
+// A step
+
+/// Replace the row and the column of every variable that the floor holds by those of the
+/// identity, and add `ridge` to the diagonal.
+fn hold(h: &mut [f64], n: usize, x: &[f64], g: &[f64], low: f64, ridge: f64)
+    requires h.len() == n * n && x.len() == n && g.len() == n
+    ensures h.len() == old(h).len()
+{
+    for i in 0..n {
+        for j in 0..n {
+            proof {
+                ml_matrix_cells::cell_fits(i as int, j as int, n as int, n as int);
+            }
+            let at = i * n + j;
+            if held(x[i], g[i], low) || held(x[j], g[j], low) {
+                h[at] = if i == j { 1.0 } else { 0.0 };
+            } else {
+                if i == j {
+                    h[at] = h[at] + ridge;
+                }
+            }
+        }
+    }
+}
+
+/// Minus the gradient, with 0 for a variable that the floor holds.
+fn downhill(x: &[f64], g: &[f64], low: f64) -> Result<Vec<f64>, Error>
+    uses alloc
+{
+    let mut d = filled(x.len(), 0.0)?;
+    for i in 0..x.len() {
+        if i < d.len() && i < g.len() && !held(x[i], g[i], low) {
+            d[i] = -g[i];
+        }
+    }
+    Ok(d)
+}
+
+/// The solution of `h d = down`, or no numbers when `h` is not positive definite.
+fn solution(h: &Matrix, at: &Point, low: f64, ridge: f64, down: &[f64]) -> Result<Vec<f64>, Error>
+    uses alloc
+{
+    let n = at.x.len();
+    let mut own = copied(&h)?;
+    if !is_valid(&own) || own.rows != n || own.cols != n || at.p.gradient.len() != n {
+        return Err(Error::Shape);
+    }
+    hold(&mut own.data, n, &at.x, &at.p.gradient, low, ridge);
+    let factored = ml_cholesky::factor(&own);
+    match factored {
+        Ok(l) => ml_cholesky::solve(&l, &down),
+        Err(e) => match e {
+            Error::Domain => Ok(vec_new()),
+            _ => Err(e),
+        },
+    }
+}
+
+/// Newton's direction, or that with the steady second derivatives, or straight down.
+fn direction(at: &Point, low: f64) -> Result<Vec<f64>, Error>
+    uses alloc
+{
+    let down = downhill(&at.x, &at.p.gradient, low)?;
+    let first = solution(&at.p.hessian, &at, low, 0.0, &down)?;
+    if first.len() == down.len() && dot_of(&first, &down) > 0.0 {
+        return Ok(first);
+    }
+    let second = solution(&at.p.steady, &at, low, 1e-6, &down)?;
+    if second.len() == down.len() && dot_of(&second, &down) > 0.0 {
+        return Ok(second);
+    }
+    Ok(down)
+}
+
+fn dot_of(x: &[f64], y: &[f64]) -> f64 {
+    if x.len() == y.len() { dot(&x, &y) } else { 0.0 }
+}
+
+/// `x + t d`, and not below `low`.
+fn moved(x: &[f64], d: &[f64], t: f64, low: f64) -> Result<Vec<f64>, Error>
+    uses alloc
+{
+    let mut y = filled(x.len(), 0.0)?;
+    for i in 0..x.len() {
+        if i < y.len() && i < d.len() {
+            let v = x[i] + t * d[i];
+            y[i] = if v > low { v } else { low };
+        }
+    }
+    Ok(y)
+}
+
+/// Whether `next` is better than `now`: a smaller objective, or one that is equal up to rounding
+/// with half the slope.
+fn better(next: &Point, now: &Point) -> bool {
+    if next.p.value < now.p.value {
+        return true;
+    }
+    next.p.value <= now.p.value + ROUNDING * (1.0 + now.p.value) && next.slope < 0.5 * now.slope
+}
+
+struct Search {
+    end: Point,
+    trace: Vec<f64>,
+    rise: f64,
+    iterations: usize,
+}
+
+fn search(t: &Matrix, start: Vec<f64>, config: &Config, low: f64) -> Result<Search, Error>
+    uses alloc
+{
+    let mut at = point(&t, start, config.factors, low)?;
+    let mut trace: Vec<f64> = vec_new();
+    let mut rise = 0.0;
+    let mut steps = 0usize;
+    push(&mut trace, at.p.value)?;
+    for i in 0..config.limit {
+        if at.slope <= config.tolerance {
+            return Ok(Search { end: at, trace: trace, rise: rise, iterations: steps });
+        }
+        let d = direction(&at, low)?;
+        let far = ml_vector::largest_abs(&d);
+        // No step changes a uniqueness by more than a factor of about 20.
+        let mut size = if far > 3.0 { 3.0 / far } else { 1.0 };
+        let mut found = false;
+        for _half in 0..50u32 {
+            if !found {
+                let y = moved(&at.x, &d, size, low)?;
+                let next = point(&t, y, config.factors, low)?;
+                if better(&next, &at) {
+                    let up = next.p.value - at.p.value;
+                    rise = if up > rise { up } else { rise };
+                    at = next;
+                    found = true;
+                }
+                size = 0.5 * size;
+            }
+        }
+        if !found {
+            return Ok(Search { end: at, trace: trace, rise: rise, iterations: steps });
+        }
+        push(&mut trace, at.p.value)?;
+        steps = i +% 1;
+    }
+    Ok(Search { end: at, trace: trace, rise: rise, iterations: steps })
+}
+
+// The starts
+
+/// The logarithms of `part` over the diagonal of the inverse of `t^T t`, between the floor and 1.
+fn usual_start(t: &Matrix, part: f64, low: f64) -> Result<Vec<f64>, Error>
+    uses alloc
+{
+    let n = t.cols;
+    let mut x = filled(n, 0.0)?;
+    let f = ml_decompose_svd::accurate(&t, 4.0 * ROUNDING)?;
+    if f.values.len() != n {
+        return Err(Error::Domain);
+    }
+    let mut v = copied(&f.v)?;
+    ml_matrix_columns::divide_columns(&mut v, &f.values)?;
+    for i in 0..n {
+        let r = ml_matrix::row(&v, i)?;
+        let y = ln(part / sum_squares(&r));
+        if i < x.len() {
+            x[i] = if y > low { y } else { low };
+        }
+    }
+    Ok(x)
+}
+
+fn random_start(n: usize, low: f64, g: &mut Rng) -> Result<Vec<f64>, Error>
+    uses alloc
+{
+    let mut x = filled(n, 0.0)?;
+    fill_random(&mut x, low, &mut g);
+    Ok(x)
+}
+
+fn fill_random(x: &mut [f64], low: f64, g: &mut Rng) {
+    for i in 0..x.len() {
+        let u = uniform(&mut g);
+        let y = ln(0.05 + 0.9 * u);
+        x[i] = if y > low { y } else { low };
+    }
+}
+
+struct Best {
+    search: Search,
+    finals: Vec<f64>,
+}
+
+fn best_of(t: &Matrix, config: &Config, low: f64, g: &mut Rng) -> Result<Best, Error>
+    uses alloc
+{
+    let n = t.cols;
+    let part = 1.0 - (config.factors as% f64) / (2.0 * n as% f64);
+    let start = usual_start(&t, part, low)?;
+    let first = search(&t, start, &config, low)?;
+    let mut finals: Vec<f64> = vec_new();
+    push(&mut finals, first.end.p.value)?;
+    let mut best = Best { search: first, finals: vec_new() };
+    for i in 0..config.starts {
+        if i > 0 {
+            let other = random_start(n, low, &mut g)?;
+            let s = search(&t, other, &config, low)?;
+            push(&mut finals, s.end.p.value)?;
+            // An end that is the same up to rounding does not replace an earlier one.
+            if s.end.p.value < best.search.end.p.value - 1e-9 {
+                best.search = s;
+            }
+        }
+    }
+    best.finals = finals;
+    Ok(best)
+}
+
+// The result
+
+fn exponentials(x: &[f64], factor: f64) -> Result<Vec<f64>, Error>
+    uses alloc
+{
+    let mut out = filled(x.len(), 0.0)?;
+    for i in 0..x.len() {
+        if i < out.len() {
+            out[i] = exp(factor * x[i]);
+        }
+    }
+    Ok(out)
+}
+
+/// `sqrt(theta - 1)` for the first `k` eigenvalues, and 0 for one below 1.
+fn extents(theta: &[f64], k: usize) -> Result<Vec<f64>, Error>
+    uses alloc
+{
+    let mut out = filled(k, 0.0)?;
+    for m in 0..k {
+        if m < theta.len() && m < out.len() && theta[m] > 1.0 {
+            out[m] = f64_sqrt(theta[m] - 1.0);
+        }
+    }
+    Ok(out)
+}
+
+fn row_squares(m: &Matrix) -> Result<Vec<f64>, Error>
+    uses alloc
+{
+    let mut out = filled(m.rows, 0.0)?;
+    for i in 0..m.rows {
+        let r = ml_matrix::row(&m, i)?;
+        if i < out.len() {
+            out[i] = sum_squares(&r);
+        }
+    }
+    Ok(out)
+}
+
+fn count_low(x: &[f64], low: f64) -> usize {
+    let mut n = 0usize;
+    for i in 0..x.len() {
+        if x[i] <= low {
+            n = n +% 1;
+        }
+    }
+    n
+}
+
+/// Whether `k` factors of `p` variables leave the model with degrees of freedom, and how many.
+fn freedom(p: usize, k: usize) -> Result<usize, Error> {
+    if k == 0 || k >= p || p > 1000000 {
+        return Err(Error::Domain);
+    }
+    let left = (p - k) as u64;
+    let both = (p as u64) + (k as u64);
+    let square = left *% left;
+    if square < both {
+        return Err(Error::Domain);
+    }
+    Ok(((square - both) / 2) as usize)
+}
+
+/// `T` with `T^T T` the correlation matrix.
+fn triangle(table: &Matrix, divisor: f64) -> Result<Matrix, Error>
+    uses alloc
+{
+    let q = factor(&table)?;
+    let mut t = upper(&q)?;
+    scale(1.0 / f64_sqrt(divisor), &mut t.data);
+    Ok(t)
+}
+
+pub fn fit(x: &Matrix, config: &Config, g: &mut Rng) -> Result<Factors, Error> {
+    let k = config.factors;
+    let degrees = freedom(x.cols, k)?;
+    if config.starts == 0 {
+        return Err(Error::Limit);
+    }
+    if !(config.floor > 0.0 && config.floor < 1.0) || !(config.tolerance >= 0.0) {
+        return Err(Error::Domain);
+    }
+    if x.rows <= x.cols {
+        return Err(Error::Domain);
+    }
+    let divisor = (x.rows -% 1) as% f64;
+    let mut ready = prepare(&x, true, true, divisor)?;
+    if ready.constant > 0 {
+        return Err(Error::Domain);
+    }
+    let t = triangle(&ready.table, divisor)?;
+    let low = ln(config.floor);
+    let mut b = best_of(&t, &config, low, &mut g)?;
+    let extent = extents(&b.search.end.p.values, k)?;
+    let mut loadings = block(&b.search.end.p.vectors, 0, 0, x.cols, k)?;
+    scale_columns(&mut loadings, &extent)?;
+    let roots = exponentials(&b.search.end.x, 0.5)?;
+    scale_rows(&mut loadings, &roots)?;
+    let mut spare = zeros(0, k)?;
+    settle_columns(&mut loadings, &mut spare)?;
+    let unique = exponentials(&b.search.end.x, 1.0)?;
+    let communalities = row_squares(&loadings)?;
+    let columns = transposed(&loadings)?;
+    let sizes = row_squares(&columns)?;
+    let value = b.search.end.p.value;
+    let slope = b.search.end.slope;
+    let (n, p) = (x.rows as% f64, x.cols as% f64);
+    let weight = n - 1.0 - (2.0 * p + 5.0) / 6.0 - 2.0 * (k as% f64) / 3.0;
+    let centring = mem_replace(&mut ready.centring, nothing());
+    let trace = mem_replace(&mut b.search.trace, vec_new());
+    let finals = mem_replace(&mut b.finals, vec_new());
+    Ok(
+        Factors {
+            rows: x.rows,
+            cols: x.cols,
+            centring: centring,
+            loadings: loadings,
+            unique: unique,
+            communalities: communalities,
+            sizes: sizes,
+            objective: trace,
+            rise: b.search.rise,
+            finals: finals,
+            iterations: b.search.iterations,
+            converged: slope <= config.tolerance && b.search.end.p.converged,
+            slope: slope,
+            at_floor: count_low(&b.search.end.x, low),
+            statistic: weight * value,
+            degrees: degrees,
+        },
+    )
+}
+
+/// `x[i] = 1 / sqrt(x[i])`.
+fn inverse_roots(x: &[f64]) -> Result<Vec<f64>, Error>
+    uses alloc
+{
+    let mut out = filled(x.len(), 0.0)?;
+    for i in 0..x.len() {
+        if i < out.len() {
+            out[i] = 1.0 / f64_sqrt(x[i]);
+        }
+    }
+    Ok(out)
+}
+
+fn add_one(a: &mut [f64], n: usize)
+    requires a.len() == n * n
+    ensures a.len() == old(a).len()
+{
+    for i in 0..n {
+        proof {
+            ml_matrix_cells::cell_fits(i as int, i as int, n as int, n as int);
+        }
+        a[i * n + i] = a[i * n + i] + 1.0;
+    }
+}
+
+/// Whether `m = B^T B` of `rows` rows shows independent columns. That it has a triangular factor
+/// does not show it, because a rounded singular matrix can have one.
+fn apart(m: &Matrix, rows: usize) -> Result<bool, Error>
+    uses alloc
+{
+    let sizes = ml_matrix::diagonal_of(&m)?;
+    let roots = inverse_roots(&sizes)?;
+    let mut ones = copied(&m)?;
+    scale_columns(&mut ones, &roots)?;
+    scale_rows(&mut ones, &roots)?;
+    let p = ml_cholesky_pivoted::factor(&ones, ml_linalg::rank_tolerance(rows, m.cols))?;
+    Ok(p.rank == m.cols)
+}
+
+pub fn scores(f: &Factors, loadings: &Matrix, x: &Matrix, kind: Scores) -> Result<Matrix, Error> {
+    if !is_valid(&loadings) || loadings.rows != f.cols {
+        return Err(Error::Shape);
+    }
+    // With `B = psi^(-1/2) L` and `Z` the standardized rows over `sqrt(psi)`, the result is
+    // `Z B (B^T B)^-1`, or with the identity added to `B^T B`.
+    let inverse = inverse_roots(&f.unique)?;
+    let mut b = copied(&loadings)?;
+    scale_rows(&mut b, &inverse)?;
+    let mut z = apply(&f.centring, &x)?;
+    scale_columns(&mut z, &inverse)?;
+    let mut m = gram(&b)?;
+    let k = loadings.cols;
+    if !is_valid(&m) || m.rows != k || m.cols != k {
+        return Err(Error::Shape);
+    }
+    match kind {
+        Scores::Regression => add_one(&mut m.data, k),
+        Scores::Bartlett => {
+            let clear = apart(&m, b.rows)?;
+            if !clear {
+                return Err(Error::Domain);
+            }
+        }
+    }
+    let l = ml_cholesky::factor(&m)?;
+    let y = multiply(&z, &b)?;
+    let turned = transposed(&y)?;
+    let s = ml_cholesky::solve_many(&l, &turned)?;
+    transposed(&s)
+}

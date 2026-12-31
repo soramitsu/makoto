@@ -1,0 +1,328 @@
+use learn_exact_compact::within;
+use learn_exact_directions::{crossing, middle};
+use learn_exact_grid::{along, cell, chosen, picked};
+use learn_exact_model::{Cut, MAX_LEAVES, Monomial, monomials};
+use learn_exact_order::{levels, ranking};
+use learn_failure::{cloned, made, plain, put, refuse};
+use ml_error::Error;
+
+/// The tree over consecutive intervals with a cut in the middle.
+fn balanced(cuts: &[Cut], pieces: &[Formula]) -> Result<Model, Failure>
+    uses alloc
+    requires pieces.len() == cuts.len() + 1
+    decreases cuts.len()
+{
+    let n: usize = cuts.len();
+    if n == 0 {
+        let f = pieces[0].copied()?;
+        return Model::whole(f);
+    }
+    let half: usize = n / 2;
+    let weights = cloned(&cuts[half].weights)?;
+    let cut = Cut { weights: weights, limit: cuts[half].limit, gap: cuts[half].gap };
+    let below = balanced(&cuts[0..half], &pieces[0..half + 1])?;
+    let above = balanced(&cuts[half + 1..n], &pieces[half + 1..n + 1])?;
+    Model::split(cut, below, above)
+}
+
+/// What a search along one direction works on.
+struct Track {
+    /// The rows by their values, then by position.
+    order: Vec<usize>,
+    /// The value of each row.
+    values: Vec<BigInt>,
+    /// Where an interval can end. Equal values cannot be separated in this direction.
+    ends: Vec<usize>,
+    features: Vec<Monomial>,
+}
+
+/// The positions in `order` where the value changes, and its length.
+fn breaks(order: &[usize], values: &[BigInt]) -> Result<Vec<usize>, Failure>
+    uses alloc
+{
+    let mut ends: Vec<usize> = vec_new();
+    for k in 0..order.len() {
+        if k > 0 {
+            if order[k - 1] >= values.len() || order[k] >= values.len() {
+                return Err(plain(Error::Shape));
+            }
+            if values[order[k - 1]] != values[order[k]] {
+                put(&mut ends, k)?;
+            }
+        }
+    }
+    put(&mut ends, order.len())?;
+    Ok(ends)
+}
+
+fn track(rows: &Grid, w: &[BigInt], degree: u8) -> Result<Track, Failure>
+    uses alloc
+    requires full(rows)
+{
+    let features = monomials(w.len(), degree)?;
+    let mut values: Vec<BigInt> = vec_new();
+    for i in 0..rows.rows {
+        put(&mut values, along(&rows, i, &w))?;
+    }
+    let order = ranking(&values)?;
+    let ends = breaks(&order, &values)?;
+    Ok(Track { order: order, values: values, ends: ends, features: features })
+}
+
+/// The shortest formula for the rows from position `start` to the end number `k`.
+fn fitted(
+    rows: &Grid,
+    labels: &[BigInt],
+    config: &Config,
+    t: &Track,
+    start: usize,
+    k: usize,
+) -> Result<Option<Formula>, Failure>
+    uses alloc
+    requires full(rows)
+{
+    if k >= t.ends.len() || t.features.len() == usize::MAX {
+        return Err(plain(Error::Shape));
+    }
+    let end: usize = t.ends[k];
+    if start > end || end > t.order.len() {
+        return Err(plain(Error::Shape));
+    }
+    let part = chosen(&rows, &t.order[start..end])?;
+    let answers = picked(&labels, &t.order[start..end])?;
+    if answers.len() != part.rows {
+        return Err(plain(Error::Shape));
+    }
+    within(&part, &answers, &t.features, &config)
+}
+
+/// A fitted interval and the number of its end.
+struct Reach {
+    end: usize,
+    formula: Formula,
+}
+
+/// The longest interval from position `start` that one formula fits. Its first possible end is
+/// number `first`. The steps double until a fit fails, and bisection follows.
+fn longest(
+    rows: &Grid,
+    labels: &[BigInt],
+    config: &Config,
+    t: &Track,
+    start: usize,
+    first: usize,
+) -> Result<Option<Reach>, Failure>
+    uses alloc
+    requires full(rows)
+{
+    let opening = fitted(&rows, &labels, &config, &t, start, first)?;
+    match opening {
+        None => Ok(None),
+        Some(f) => {
+            let count: usize = t.ends.len();
+            let mut formula = f;
+            let mut good: usize = first;
+            let mut bad: usize = count;
+            let mut step: usize = t.features.len() +% 1;
+            while good < bad && bad - good > 1
+                decreases if good < bad { bad - good } else { 0 }
+            {
+                let mut next: usize = good + (bad - good) / 2;
+                if bad == count {
+                    next = if step >= 1 && step < bad - good { good + step } else { bad - 1 };
+                }
+                let found = fitted(&rows, &labels, &config, &t, start, next)?;
+                match found {
+                    Some(g) => {
+                        formula = g;
+                        good = next;
+                    }
+                    None => {
+                        bad = next;
+                    }
+                }
+                step = if step > usize::MAX / 2 { usize::MAX } else { step * 2 };
+            }
+            Ok(Some(Reach { end: good, formula: formula }))
+        }
+    }
+}
+
+/// The cut between the interval before position `start` and the one from there on.
+fn boundary(t: &Track, w: &[BigInt], start: usize, previous: &Formula, next: &Formula) -> Result<
+    Cut,
+    Failure,
+>
+    uses alloc
+{
+    if start == 0 || start >= t.order.len() {
+        return Err(plain(Error::Shape));
+    }
+    let a: usize = t.order[start - 1];
+    let b: usize = t.order[start];
+    if a >= t.values.len() || b >= t.values.len() || t.values[a] >= t.values[b] {
+        return Err(plain(Error::Shape));
+    }
+    let low: BigInt = t.values[a];
+    let high: BigInt = t.values[b];
+    let met = crossing(&w, low, high, &previous, &next)?;
+    let limit: BigInt = match met {
+        Some(x) => x,
+        None => middle(low, high),
+    };
+    let weights = cloned(&w)?;
+    Ok(Cut { weights: weights, limit: limit, gap: (low, high) })
+}
+
+pub fn segments(
+    rows: &Grid,
+    labels: &[BigInt],
+    config: &Config,
+    w: &[BigInt],
+    degree: u8,
+) -> Result<Option<Model>, Failure> {
+    if rows.rows == 0 {
+        return Ok(None);
+    }
+    let t = track(&rows, &w, degree)?;
+    let mut cuts: Vec<Cut> = vec_new();
+    let mut pieces: Vec<Formula> = vec_new();
+    let mut start: usize = 0;
+    let mut first: usize = 0;
+    while start < t.order.len()
+        decreases t.order.len() - start
+    {
+        let found = longest(&rows, &labels, &config, &t, start, first)?;
+        match found {
+            None => {
+                return Ok(None);
+            }
+            Some(given) => {
+                let mut r = given;
+                if r.end >= t.ends.len() || t.ends[r.end] <= start {
+                    return Err(plain(Error::Shape));
+                }
+                if pieces.len() > 0 {
+                    let last: usize = pieces.len() - 1;
+                    let c = boundary(&t, &w, start, &pieces[last], &r.formula)?;
+                    put(&mut cuts, c)?;
+                }
+                first = r.end + 1;
+                start = t.ends[r.end];
+                let f = mem_replace(&mut r.formula, Formula::constant(0));
+                put(&mut pieces, f)?;
+                if pieces.len() > MAX_LEAVES {
+                    return Ok(None);
+                }
+            }
+        }
+    }
+    if pieces.len() < 2 {
+        return Ok(None);
+    }
+    if pieces.len() - 1 != cuts.len() {
+        return Err(plain(Error::Shape));
+    }
+    let m = balanced(&cuts, &pieces)?;
+    Ok(Some(m))
+}
+
+/// The input with the most different values among some rows, the first of equals, and them.
+struct Spread {
+    axis: usize,
+    values: Vec<BigInt>,
+}
+
+fn widest(rows: &Grid, order: &[usize]) -> Result<Spread, Failure>
+    uses alloc
+    requires full(rows)
+{
+    let mut best = Spread { axis: 0, values: vec_new() };
+    for j in 0..rows.cols {
+        let values = levels(&rows, &order, j)?;
+        if values.len() > best.values.len() {
+            best = Spread { axis: j, values: values };
+        }
+    }
+    Ok(best)
+}
+
+/// The rows whose value on an axis lies below `limit`, or the others.
+fn part(rows: &Grid, order: &[usize], axis: usize, limit: BigInt, below: bool) -> Result<
+    Vec<usize>,
+    Failure,
+>
+    uses alloc
+    requires full(rows) && axis < rows.cols
+{
+    let mut out: Vec<usize> = vec_new();
+    for k in 0..order.len() {
+        if order[k] >= rows.rows {
+            return Err(plain(Error::Shape));
+        }
+        if (cell(&rows, order[k], axis) < limit) == below {
+            put(&mut out, order[k])?;
+        }
+    }
+    Ok(out)
+}
+
+/// The label that all of some rows share.
+fn shared(labels: &[BigInt], order: &[usize]) -> Result<Option<BigInt>, Failure> {
+    if order.len() == 0 {
+        return Err(plain(Error::Shape));
+    }
+    for k in 0..order.len() {
+        if order[k] >= labels.len() || order[0] >= labels.len() {
+            return Err(plain(Error::Shape));
+        }
+        if labels[order[k]] != labels[order[0]] {
+            return Ok(None);
+        }
+    }
+    if order[0] >= labels.len() {
+        return Err(plain(Error::Shape));
+    }
+    Ok(Some(labels[order[0]]))
+}
+
+fn divided(rows: &Grid, labels: &[BigInt], order: &[usize]) -> Result<Model, Failure>
+    uses alloc
+    requires full(rows) && labels.len() == rows.rows
+    decreases order.len()
+{
+    let one = shared(&labels, &order)?;
+    if let Some(y) = one {
+        return Model::whole(Formula::constant(y));
+    }
+    let s = widest(&rows, &order)?;
+    let n: usize = s.values.len();
+    if n < 2 {
+        return Err(refuse(Error::Domain, "a table model needs distinct inputs"));
+    }
+    let low: BigInt = s.values[n / 2 - 1];
+    let high: BigInt = s.values[n / 2];
+    if s.axis >= rows.cols || low >= high {
+        return Err(plain(Error::Shape));
+    }
+    let left = part(&rows, &order, s.axis, high, true)?;
+    let right = part(&rows, &order, s.axis, high, false)?;
+    if left.len() >= order.len() || right.len() >= order.len() {
+        return Err(plain(Error::Shape));
+    }
+    let mut weights = made(rows.cols, 0BigInt)?;
+    if s.axis < weights.len() {
+        weights[s.axis] = 1;
+    }
+    let cut = Cut { weights: weights, limit: middle(low, high), gap: (low, high) };
+    let below = divided(&rows, &labels, &left)?;
+    let above = divided(&rows, &labels, &right)?;
+    Model::split(cut, below, above)
+}
+
+pub fn table(rows: &Grid, labels: &[BigInt], order: &[usize]) -> Result<Model, Failure> {
+    if order.len() == 0 {
+        return Err(plain(Error::Shape));
+    }
+    divided(&rows, &labels, &order)
+}

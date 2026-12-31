@@ -1,0 +1,197 @@
+use learn_case_draw::Forest;
+use learn_failure::Failure;
+use learn_feature_graph::Graph;
+use learn_fold_node::Node;
+use learn_sequence_decoder::{Decoder, Head};
+use ml_error::Error;
+
+// Seeded cases for the sequence models. `differential/src/task.rs` draws the same ones in the
+// same order.
+
+/// A number between 1 and `most`.
+pub fn size(state: &mut u64, most: u64) -> usize
+    requires most > 0
+    ensures result > 0;
+
+example size(5 => 14816632086413376816, 10) == 3;
+example size(5 => 14816632086413376816, 10) != 0;
+
+/// A decoder whose rows often only move by a constant step. `Error::Domain` without a context
+/// or a channel.
+pub fn decoder(state: &mut u64, width: usize, channels: usize) -> Result<Decoder, Failure>
+    uses alloc
+    ensures width == 0 || channels == 0 ==> is_err(result);
+
+example decoder(1 => 1, 0, 1) == Err(Failure { kind: Error::Domain, text: [] });
+example decoder(1 => 1, 0, 1) != Ok(
+    Decoder { length: Head { weights: [], bias: 0 }, initial: [], transition: [] },
+);
+
+/// Break one part of a decoder. False for the kinds past 4, which leave it alone.
+pub fn spoil(d: &mut Decoder, kind: u64) -> Result<bool, Failure>
+    uses alloc
+    ensures kind > 4
+        ==> match result {
+            Ok(broken) => !broken,
+            Err(_) => false,
+        };
+
+example spoil(
+    Decoder { length: Head { weights: [], bias: 0 }, initial: [], transition: [] } => Decoder {
+        length: Head { weights: [], bias: 0 },
+        initial: [],
+        transition: [],
+    },
+    5,
+) == Ok(false);
+example spoil(
+    Decoder { length: Head { weights: [], bias: 0 }, initial: [], transition: [] } => Decoder {
+        length: Head { weights: [], bias: 0 },
+        initial: [],
+        transition: [],
+    },
+    5,
+) != Ok(true);
+
+/// An encoder like those that the search tries, with `depth` layers. `Error::Domain` for a
+/// width of zero.
+pub fn graph_encoder(
+    state: &mut u64,
+    node_width: usize,
+    edge_width: usize,
+    width: usize,
+    depth: usize,
+) -> Result<learn_hidden_graph::MultiNetwork, Failure>
+    uses alloc
+    ensures width == 0 ==> is_err(result);
+
+example graph_encoder(1 => 1, 1, 1, 0, 1) == Err(Failure { kind: Error::Domain, text: [] });
+example graph_encoder(1 => 1, 1, 1, 0, 1) != Ok(
+    learn_hidden_graph::MultiNetwork {
+        node_weights: [],
+        edge_weights: [],
+        layers: [],
+        readout: [],
+        bias: [],
+    },
+);
+
+/// An encoder like those that the search tries. `Error::Domain` for a width of zero.
+pub fn tree_encoder(state: &mut u64, fields: usize, links: usize, width: usize) -> Result<
+    learn_hidden_fold::MultiNetwork,
+    Failure,
+>
+    uses alloc
+    ensures width == 0 ==> is_err(result);
+
+example tree_encoder(1 => 1, 1, 1, 0) == Err(Failure { kind: Error::Domain, text: [] });
+example tree_encoder(1 => 1, 1, 1, 0) != Ok(
+    learn_hidden_fold::MultiNetwork {
+        payload: [],
+        children: [],
+        bias: [],
+        readout: [],
+        output_bias: [],
+    },
+);
+
+/// A graph with small features, so that sequences stay short. `Error::Domain` for a `most` of
+/// zero.
+pub fn graph(state: &mut u64, most: u64, node_width: usize, edge_width: usize) -> Result<
+    Graph,
+    Failure,
+>
+    uses alloc
+    ensures most == 0 ==> is_err(result);
+
+example graph(1 => 1, 0, 1, 0) == Err(Failure { kind: Error::Domain, text: [] });
+example graph(1 => 1, 0, 1, 0) != Ok(Graph { nodes: [], edges: [], edge_features: [], root: 0 });
+
+/// `trees` postorder trees with up to `most` nodes each. With `signed` some payloads are
+/// negative or large. `Error::Domain` for a `most` of zero.
+pub fn forest(
+    state: &mut u64,
+    trees: usize,
+    most: u64,
+    fields: usize,
+    links: usize,
+    signed: bool,
+) -> Result<Forest, Failure>
+    uses alloc
+    ensures most == 0 ==> is_err(result);
+
+example forest(1 => 1, 1, 0, 1, 1, false) == Err(Failure { kind: Error::Domain, text: [] });
+example forest(1 => 1, 1, 0, 1, 1, false) != Ok(Forest { nodes: [], roots: [] });
+
+/// The nodes of one tree with indices of its own.
+pub fn single(nodes: &[Node], roots: &[usize], i: usize) -> Result<Vec<Node>, Failure>
+    uses alloc
+    ensures nodes.len() == 0
+        ==> match result {
+            Ok(v) => v.len() == 0,
+            Err(_) => true,
+        };
+
+example single([], [], 0) == Ok([]);
+example single([], [], 0) != Ok([Node { payload: [1], children: [] }]);
+
+/// Break the links or the payload of a forest. The kinds past 4 leave it alone.
+pub fn spoil_forest(nodes: &mut Vec<Node>, roots: &mut Vec<usize>, kind: u64) -> Result<(), Failure>
+    uses alloc
+    ensures kind > 4 ==> is_ok(result);
+
+example spoil_forest([] => [], [] => [], 5) == Ok(());
+example spoil_forest([] => [], [] => [], 5) != Err(Failure { kind: Error::Memory, text: [] });
+
+/// Change labels that a teacher gave. The kinds past 3 leave them alone.
+pub fn disturb(state: &mut u64, labels: &mut Vec<Vec<Vec<u8>>>, kind: u64) -> Result<(), Failure>
+    uses alloc
+    ensures old(labels).len() == 0 ==> is_err(result);
+
+example disturb(1 => 1, [] => [], 0) == Err(Failure { kind: Error::Domain, text: [] });
+example disturb(1 => 1, [] => [], 0) != Ok(());
+
+/// The shape of the arguments of a learner, sometimes with one that it refuses.
+#[derive(Copy)]
+pub struct Shape {
+    pub node_width: usize,
+    pub edge_width: usize,
+    pub hops: usize,
+    pub width: usize,
+    pub channels: usize,
+}
+
+/// Change one argument in some cases. `long` is the length of a sequence that is too long.
+pub fn misfit(
+    state: &mut u64,
+    shape: &mut Shape,
+    labels: &mut Vec<Vec<Vec<u8>>>,
+    long: usize,
+) -> Result<(), Failure>
+    uses alloc
+    ensures old(labels).len() == 0 ==> is_err(result);
+
+example misfit(
+    1 => 1,
+    Shape { node_width: 1, edge_width: 1, hops: 1, width: 1, channels: 1 } => Shape {
+        node_width: 1,
+        edge_width: 1,
+        hops: 1,
+        width: 1,
+        channels: 1,
+    },
+    [] => [],
+    256,
+) == Err(Failure { kind: Error::Domain, text: [] });
+example misfit(
+    1 => 1,
+    Shape { node_width: 1, edge_width: 1, hops: 1, width: 1, channels: 1 } => Shape {
+        node_width: 1,
+        edge_width: 1,
+        hops: 1,
+        width: 1,
+        channels: 1,
+    },
+    [] => [],
+    256,
+) != Ok(());

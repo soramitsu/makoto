@@ -1,0 +1,642 @@
+use learn_failure::{hushed, made, plain, put, refuse};
+use learn_geometry::Always;
+use learn_radial::domain;
+use learn_radial_axis::{Axis, Data, Frame, Profile, Reading, classify};
+use learn_radial_bands::{Bank, Phase, spot, wanted};
+use learn_radial_frontier::{Frontier, LIMIT, disagreement};
+
+fn place(x: u8, y: u8) -> u16 {
+    (x as u16) + 256 * (y as u16)
+}
+
+/// The position of a place along x and y.
+fn sides(v: u16) -> (u8, u8) {
+    ((v % 256) as u8, (v / 256) as u8)
+}
+
+/// The start of the trained order, each place moved by `offset`.
+fn shift(offset: [u8; 2], out: &mut [u16]) {
+    for i in 0..out.len() {
+        if i < 4096 {
+            let (x, y) = sides(learn_radial_order::ORDER[i]);
+            out[i] = place(x +% offset[0], y +% offset[1]);
+        }
+    }
+}
+
+fn shifted(offset: [u8; 2], count: usize) -> Result<Vec<u16>, Failure>
+    uses alloc
+{
+    let total: usize = if count < MAX_BAND_PROBES { count } else { MAX_BAND_PROBES };
+    let mut out = made(total, 0u16)?;
+    shift(offset, &mut out);
+    Ok(out)
+}
+
+fn muted(found: Result<Vec<u16>, Failure>) -> Result<Vec<u16>, Failure>
+    ensures match result {
+        Ok(_) => true,
+        Err(e) => silent(e),
+    }
+{
+    match found {
+        Ok(v) => Ok(v),
+        Err(e) => Err(hushed(e)),
+    }
+}
+
+pub fn subunit_order(offset: [u8; 2], count: usize) -> Result<Vec<u16>, Failure> {
+    muted(shifted(offset, count))
+}
+
+example subunit_order([0, 1], 2) == Ok([32895, 639]);
+example subunit_order([0, 1], 1) != Err(Failure { kind: Error::Memory, text: [65] });
+
+/// Add a place that is not there yet.
+fn insert(points: &mut Vec<u16>, seen: &mut [bool], v: u16) -> Result<(), Failure>
+    uses alloc
+{
+    let k: usize = v as usize;
+    if k < seen.len() {
+        if !seen[k] {
+            seen[k] = true;
+            put(&mut points, v)?;
+        }
+    }
+    Ok(())
+}
+
+fn turned(v: u16, rotations: usize) -> u16 {
+    let (x, y) = sides(v);
+    let mut p: [u8; 2] = [x, y];
+    for _ in 0..rotations {
+        p = [255 - p[1], p[0]];
+    }
+    place(p[0], p[1])
+}
+
+fn clipped(count: usize) -> Result<Vec<u16>, Failure>
+    uses alloc
+{
+    let total: usize = if count < MAX_CLIPPED_PROBES { count } else { MAX_CLIPPED_PROBES };
+    let mut points: Vec<u16> = vec_new();
+    if total == 0 {
+        return Ok(points);
+    }
+    let mut seen = made(65536, false)?;
+    for rotations in 0..4usize {
+        for i in 0..4096usize {
+            if points.len() >= total {
+                return Ok(points);
+            }
+            insert(&mut points, &mut seen, turned(learn_radial_clipped::ORDER[i], rotations))?;
+        }
+    }
+    for i in 0..65536u32 {
+        if points.len() >= total {
+            return Ok(points);
+        }
+        insert(&mut points, &mut seen, (i *% 40503) as% u16)?;
+    }
+    Ok(points)
+}
+
+pub fn clipped_order(count: usize) -> Result<Vec<u16>, Failure> {
+    muted(clipped(count))
+}
+
+example clipped_order(0) == Ok([]);
+example clipped_order(0) != Err(Failure { kind: Error::Memory, text: [65] });
+
+fn stray() -> Failure
+    uses alloc
+{
+    refuse(Error::Domain, "subunit needs two coordinates within the declared bounds")
+}
+
+/// The row at each place of the square.
+fn grid(rows: &[Vec<i64>], inputs: &[Bounds]) -> Result<Vec<usize>, Failure>
+    uses alloc
+{
+    if rows.len() != 65536 || inputs.len() != 2 {
+        return Err(refuse(Error::Domain, "subunit needs a complete 256 by 256 grid"));
+    }
+    if inputs[0].max -% inputs[0].min != 255 || inputs[1].max -% inputs[1].min != 255 {
+        return Err(refuse(Error::Domain, "subunit needs a complete 256 by 256 grid"));
+    }
+    let mut pool = made(65536, usize::MAX)?;
+    fill(&rows, &inputs, &mut pool)?;
+    Ok(pool)
+}
+
+fn fill(rows: &[Vec<i64>], inputs: &[Bounds], pool: &mut [usize]) -> Result<(), Failure>
+    uses alloc
+    requires inputs.len() == 2 && pool.len() == 65536
+{
+    for index in 0..rows.len()
+        invariant inputs.len() == 2 && pool.len() == 65536
+    {
+        if rows[index].len() != 2 {
+            return Err(stray());
+        }
+        let x: i64 = rows[index][0];
+        let y: i64 = rows[index][1];
+        if !inputs[0].contains(x) || !inputs[1].contains(y) {
+            return Err(stray());
+        }
+        let h: i64 = x -% inputs[0].min;
+        let v: i64 = y -% inputs[1].min;
+        if h < 0 || h > 255 || v < 0 || v > 255 {
+            return Err(stray());
+        }
+        let k: usize = (h + 256 * v) as usize;
+        if pool[k] != usize::MAX {
+            return Err(refuse(Error::Domain, "subunit needs distinct rows"));
+        }
+        pool[k] = index;
+    }
+    Ok(())
+}
+
+fn distinct(order: &[u16]) -> Result<bool, Failure>
+    uses alloc
+{
+    let mut seen = made(65536, false)?;
+    for i in 0..order.len() {
+        let k: usize = order[i] as usize;
+        if k < seen.len() {
+            if seen[k] {
+                return Ok(false);
+            }
+            seen[k] = true;
+        }
+    }
+    Ok(true)
+}
+
+fn spots(full: &mut [[i64; 2]]) {
+    for i in 0..full.len() {
+        full[i] = spot(i);
+    }
+}
+
+/// Every place of the square.
+fn square() -> Result<Vec<[i64; 2]>, Failure>
+    uses alloc
+{
+    let zero: [i64; 2] = [0, 0];
+    let mut full = made(65536, zero)?;
+    spots(&mut full);
+    Ok(full)
+}
+
+fn reverse(points: &mut [Reading]) {
+    let n: usize = points.len();
+    for i in 0..n / 2 {
+        let other = points[n - 1 - i];
+        points[n - 1 - i] = points[i];
+        points[i] = other;
+    }
+}
+
+/// A place to measure, with the reason.
+#[derive(Copy)]
+struct Pick {
+    place: usize,
+    step: BandStep,
+}
+
+fn basic(place: usize, kind: Phase) -> Pick {
+    Pick { place: place, step: BandStep { kind: kind, candidates: 0, votes: 0, scale: 0 } }
+}
+
+/// The state of a search between two queries. `bank.scale` is zero while there is no bank.
+struct Hunt {
+    seen: Vec<bool>,
+    data: Data,
+    bank: Bank,
+    front: Frontier,
+    general: bool,
+    full: Vec<[i64; 2]>,
+}
+
+/// A place where some hypotheses of a large frontier disagree. A subsample is insufficient to
+/// establish agreement. Compare each chunk to a common reference profile.
+fn split(axes: &[Axis], points: &[Reading], full: &[[i64; 2]], seen: &[bool]) -> Result<
+    Option<usize>,
+    Failure,
+>
+    uses alloc
+{
+    if axes.len() == 0 {
+        return Ok(None);
+    }
+    let reference = Profile::new(axes[0], &points);
+    let mut start: usize = 1;
+    while start < axes.len()
+        invariant start >= 1
+        decreases axes.len() - start
+    {
+        let end: usize = if axes.len() - start > LIMIT - 1 {
+            start + (LIMIT - 1)
+        } else {
+            axes.len()
+        };
+        let mut profiles: Vec<Profile> = vec_new();
+        for k in start..end {
+            put(&mut profiles, Profile::new(axes[k], &points))?;
+        }
+        put(&mut profiles, reference)?;
+        match disagreement(&full, &seen, &profiles) {
+            Some(i) => {
+                return Ok(Some(i));
+            }
+            None => {}
+        }
+        start = end;
+    }
+    Ok(None)
+}
+
+impl Hunt {
+    /// Give up the thin bands, and ask the unrestricted radial models from now on.
+    fn generalize(&mut self) -> Result<(), Failure>
+        uses alloc
+    {
+        self.general = true;
+        self.bank = Bank::empty();
+        self.full = square()?;
+        Ok(())
+    }
+
+    /// The query of the unrestricted radial models. `None` when they agree on the square.
+    fn fitted(&mut self, frame: Frame) -> Result<Option<Pick>, Failure>
+        uses alloc
+    {
+        self.front.update(frame, &self.data.points)?;
+        match self.front.choose(&self.full, &self.seen, &self.data.points, frame.middle)? {
+            Some(i) => {
+                return Ok(Some(basic(i, Phase::Fit)));
+            }
+            None => {}
+        }
+        if self.front.axes.len() <= LIMIT {
+            return Ok(None);
+        }
+        match split(&self.front.axes, &self.data.points, &self.full, &self.seen)? {
+            Some(i) => Ok(Some(basic(i, Phase::Fit))),
+            None => Ok(None),
+        }
+    }
+
+    /// The query of the bank, after a finer one replaced an empty coarse one.
+    fn banded(&mut self) -> Result<Option<Pick>, Failure>
+        uses alloc
+    {
+        if !self.general && self.bank.scale == 0 {
+            self.bank = Bank::new(4, &self.data.points)?;
+        }
+        if self.bank.scale == 4 && self.bank.live.len() == 0 {
+            self.bank = Bank::new(16, &self.data.points)?;
+        }
+        match wanted(&self.bank.live, &self.bank.votes, self.bank.outside, &self.seen) {
+            Some(q) => {
+                let step = BandStep {
+                    kind: q.kind,
+                    candidates: self.bank.live.len(),
+                    votes: q.votes,
+                    scale: self.bank.scale,
+                };
+                Ok(Some(Pick { place: q.place, step: step }))
+            }
+            None => Ok(None),
+        }
+    }
+
+    fn next(&mut self, planned: usize, frame: Frame) -> Result<Option<Pick>, Failure>
+        uses alloc
+    {
+        if self.data.values.len() < 2 {
+            return Ok(Some(basic(planned, Phase::Cover)));
+        }
+        let thin = self.banded()?;
+        match thin {
+            Some(p) => {
+                return Ok(Some(p));
+            }
+            None => {}
+        }
+        if !self.general {
+            self.generalize()?;
+            // Keep informative rows at the front for prefix pruning.
+            reverse(&mut self.data.points);
+        }
+        let pick = self.fitted(frame);
+        pick
+    }
+
+    fn record(&mut self, place: usize, label: &[i64]) -> Result<(), Failure>
+        uses alloc
+    {
+        if label.len() != 1 {
+            return Err(refuse(Error::Shape, "subunit requires a single output"));
+        }
+        let class = classify(&mut self.data.values, label[0])?;
+        match class {
+            Some(k) => {
+                put(&mut self.data.points, Reading { at: spot(place), class: k })?;
+                if self.data.values.len() > 2 {
+                    return Err(
+                        refuse(Error::Domain, "subunit expects two distinct responses at most"),
+                    );
+                }
+                self.bank.update(place, k);
+            }
+            None => {
+                return Err(refuse(Error::Domain, "too many distinct responses for radial"));
+            }
+        }
+        if place < self.seen.len() {
+            self.seen[place] = true;
+        }
+        Ok(())
+    }
+}
+
+fn unready(budget: usize, order: &[u16]) -> bool {
+    budget < 2 || budget > MAX_CLIPPED_PROBES || budget > order.len() || order.len() > 65536
+}
+
+fn hunted<T: Teacher>(
+    rows: &[Vec<i64>],
+    inputs: &[Bounds],
+    budget: usize,
+    order: &[u16],
+    teacher: &mut T,
+) -> Result<BandTrace, Failure>
+    uses io, alloc
+{
+    domain(&inputs)?;
+    if unready(budget, &order) {
+        return Err(
+            refuse(
+                Error::Limit,
+                "expected 2..=16384 probes and an order covering the budget with at most 65536 entries",
+            ),
+        );
+    }
+    let pool = grid(&rows, &inputs)?;
+    if !distinct(&order)? {
+        return Err(refuse(Error::Domain, "duplicate subunit order entry"));
+    }
+    let side = Bounds { min: 0, max: 255 };
+    let box: [Bounds; 2] = [side, side];
+    let frame = Frame::new(&box);
+    let mut hunt = Hunt {
+        seen: made(65536, false)?,
+        data: Data { points: vec_new(), values: vec_new() },
+        bank: Bank::empty(),
+        front: Frontier { axes: vec_new(), cuts: 0 },
+        general: false,
+        full: vec_new(),
+    };
+    let mut indices: Vec<usize> = vec_new();
+    let mut labels: Vec<Vec<i64>> = vec_new();
+    let mut steps: Vec<BandStep> = vec_new();
+    let mut stop = Stop::Budget;
+    for t in 0..budget {
+        if t >= order.len() {
+            break;
+        }
+        let next = hunt.next(order[t] as usize, frame)?;
+        match next {
+            Some(p) => {
+                if p.place >= pool.len() {
+                    return Err(plain(Error::Shape));
+                }
+                let row: usize = pool[p.place];
+                let label = teacher.measure(row)?;
+                hunt.record(p.place, &label)?;
+                put(&mut indices, row)?;
+                put(&mut labels, label)?;
+                put(&mut steps, p.step)?;
+            }
+            None => {
+                stop = Stop::MinimalAgreement;
+                break;
+            }
+        }
+    }
+    let samples = learn_geometry::Trace { indices: indices, labels: labels };
+    Ok(BandTrace { samples: samples, steps: steps, stop: stop })
+}
+
+fn quiet(r: Result<BandTrace, Failure>) -> Result<BandTrace, Failure>
+    ensures match result {
+        Ok(_) => true,
+        Err(e) => silent(e),
+    }
+{
+    match r {
+        Ok(t) => Ok(t),
+        Err(e) => Err(hushed(e)),
+    }
+}
+
+/// `hunted` with the order of the library.
+fn trained<T: Teacher>(
+    rows: &[Vec<i64>],
+    inputs: &[Bounds],
+    budget: usize,
+    teacher: &mut T,
+) -> Result<BandTrace, Failure>
+    uses io, alloc
+{
+    domain(&inputs)?;
+    let order = shifted([0, 0], MAX_BAND_PROBES)?;
+    let found = hunted(&rows, &inputs, budget, &order, &mut teacher);
+    found
+}
+
+pub fn probe_subunit<T: Teacher>(
+    rows: &[Vec<i64>],
+    inputs: &[Bounds],
+    budget: usize,
+    teacher: &mut T,
+) -> Result<BandTrace, Failure> {
+    let done = trained(&rows, &inputs, budget, &mut teacher);
+    quiet(done)
+}
+
+example probe_subunit([], [], 2, Always { answer: 5 } => Always { answer: 5 }) == Err(
+    Failure {
+        kind: Error::Domain,
+        text: [
+            114,
+            97,
+            100,
+            105,
+            97,
+            108,
+            32,
+            114,
+            101,
+            113,
+            117,
+            105,
+            114,
+            101,
+            115,
+            32,
+            116,
+            119,
+            111,
+            32,
+            105,
+            110,
+            116,
+            101,
+            103,
+            101,
+            114,
+            32,
+            102,
+            101,
+            97,
+            116,
+            117,
+            114,
+            101,
+            115,
+            32,
+            119,
+            105,
+            116,
+            104,
+            32,
+            97,
+            116,
+            32,
+            109,
+            111,
+            115,
+            116,
+            32,
+            50,
+            53,
+            54,
+            32,
+            118,
+            97,
+            108,
+            117,
+            101,
+            115,
+            32,
+            101,
+            97,
+            99,
+            104,
+        ],
+    },
+);
+example probe_subunit([], [], 2, Always { answer: 5 } => Always { answer: 5 }) != Err(
+    Failure { kind: Error::Memory, text: [65] },
+);
+
+pub fn probe_subunit_with_order<T: Teacher>(
+    rows: &[Vec<i64>],
+    inputs: &[Bounds],
+    budget: usize,
+    order: &[u16],
+    teacher: &mut T,
+) -> Result<BandTrace, Failure> {
+    let done = hunted(&rows, &inputs, budget, &order, &mut teacher);
+    quiet(done)
+}
+
+example probe_subunit_with_order(
+    [],
+    [],
+    2,
+    [],
+    Always { answer: 5 } => Always { answer: 5 },
+) == Err(
+    Failure {
+        kind: Error::Domain,
+        text: [
+            114,
+            97,
+            100,
+            105,
+            97,
+            108,
+            32,
+            114,
+            101,
+            113,
+            117,
+            105,
+            114,
+            101,
+            115,
+            32,
+            116,
+            119,
+            111,
+            32,
+            105,
+            110,
+            116,
+            101,
+            103,
+            101,
+            114,
+            32,
+            102,
+            101,
+            97,
+            116,
+            117,
+            114,
+            101,
+            115,
+            32,
+            119,
+            105,
+            116,
+            104,
+            32,
+            97,
+            116,
+            32,
+            109,
+            111,
+            115,
+            116,
+            32,
+            50,
+            53,
+            54,
+            32,
+            118,
+            97,
+            108,
+            117,
+            101,
+            115,
+            32,
+            101,
+            97,
+            99,
+            104,
+        ],
+    },
+);
+example probe_subunit_with_order(
+    [],
+    [],
+    2,
+    [],
+    Always { answer: 5 } => Always { answer: 5 },
+) != Err(Failure { kind: Error::Memory, text: [65] });

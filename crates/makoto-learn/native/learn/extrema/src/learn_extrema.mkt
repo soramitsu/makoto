@@ -1,0 +1,152 @@
+use learn_extrema_key::{as_unsigned, unsigned};
+use learn_extrema_series::{Goal, Strategy, begin_with, finish, next, plan, tell};
+use learn_extrema_types::{MAX_COUNT, Observation, checked_read, lost, score};
+use learn_failure::refuse;
+use ml_error::Error;
+
+pub fn policy(direction: Direction, budget: usize, target: Target) -> Policy {
+    Policy { direction: direction, budget: budget, target: target, seed: None }
+}
+
+pub fn calibrated(rule: &Calibration) -> Policy {
+    policy(rule.direction, rule.budget, Target::Threshold(rule.threshold))
+}
+
+fn bad(text: &[u8]) -> Failure
+    uses alloc
+{
+    refuse(Error::Domain, &text)
+}
+
+fn usable(policy: Policy, len: usize) -> Result<(), Failure>
+    uses alloc
+{
+    if len == 0 || policy.budget == 0 {
+        return Err(bad("extrema search needs a nonempty recording and a positive budget"));
+    }
+    match policy.target {
+        Target::Threshold(t) => {
+            if t > MAX_COUNT {
+                return Err(bad("count threshold must be in 0..=256"));
+            }
+            Ok(())
+        }
+        Target::Bounded { max_change, gap } => {
+            if max_change > MAX_COUNT || gap > MAX_COUNT {
+                return Err(bad("maximum change and count gap must be in 0..=256"));
+            }
+            Ok(())
+        }
+        _ => Ok(()),
+    }
+}
+
+/// The goal of a target over counts. `None` for a bounded one, which uses intervals.
+fn goal(target: Target) -> Option<Goal> {
+    match target {
+        Target::Best => Some(Goal::Best),
+        Target::Threshold(t) => Some(Goal::Threshold(Some(unsigned(t as u128)))),
+        Target::Rank { fraction, confidence } => {
+            Some(Goal::Rank { fraction: fraction, confidence: confidence })
+        }
+        Target::Bounded { max_change, gap } => None,
+    }
+}
+
+pub fn begin_counts(policy: Policy, len: usize, uniform_budget: Option<usize>) -> Result<
+    Run,
+    Failure,
+> {
+    usable(policy, len)?;
+    let mut p = match goal(policy.target) {
+        Some(g) => plan(policy.direction, policy.budget, g),
+        None => {
+            return Err(lost());
+        }
+    };
+    p.seed = policy.seed;
+    if let Some(n) = uniform_budget {
+        p.strategy = Strategy::Refined { uniform_budget: n };
+    }
+    let limit: u16 = score(policy.direction, 256);
+    begin_with(p, len, Some(unsigned(limit as u128)), 1)
+}
+
+pub fn tell_count(run: &mut Run, count: u16) -> Result<bool, Failure> {
+    tell(&mut run, Some(unsigned(count as u128)))
+}
+
+pub fn report(run: &Run) -> Result<Report, Failure> {
+    let found = finish(&run)?;
+    Ok(
+        Report {
+            best: Observation { time: found.index, count: as_unsigned(found.key) as% u16 },
+            calls: found.calls,
+            uniform_calls: found.uniform_calls,
+            stop: found.stop,
+            threshold_hit: found.threshold_hit,
+            claim: found.claim,
+            seed: found.seed,
+        },
+    )
+}
+
+fn measure<T: Reader>(
+    policy: Policy,
+    len: usize,
+    uniform_budget: Option<usize>,
+    read: &mut T,
+) -> Result<Report, Failure>
+    uses io, alloc
+{
+    let mut run = begin_counts(policy, len, uniform_budget)?;
+    for _ in 0..usize::MAX {
+        let row = next(&mut run)?;
+        match row {
+            None => {
+                break;
+            }
+            Some(time) => {
+                let count = checked_read(&mut read, time)?;
+                let better = tell_count(&mut run, count)?;
+            }
+        }
+    }
+    report(&run)
+}
+
+pub fn search<T: Reader>(policy: Policy, len: usize, read: &mut T) -> Result<Report, Failure> {
+    match policy.target {
+        Target::Bounded { max_change, gap } => {
+            usable(policy, len)?;
+            if len == 0 || max_change > 256 {
+                return Err(lost());
+            }
+            learn_extrema_bounded::search(
+                len,
+                policy.direction,
+                policy.budget,
+                max_change,
+                gap,
+                &mut read,
+            )
+        }
+        _ => measure(policy, len, None, &mut read),
+    }
+}
+
+pub fn search_refined<T: Reader>(
+    policy: Policy,
+    len: usize,
+    uniform_budget: usize,
+    read: &mut T,
+) -> Result<Report, Failure> {
+    let bounded: bool = match policy.target {
+        Target::Bounded { max_change, gap } => true,
+        _ => false,
+    };
+    if uniform_budget == 0 || bounded {
+        return Err(bad("refinement needs a positive uniform budget and a uniform target"));
+    }
+    measure(policy, len, Some(uniform_budget), &mut read)
+}

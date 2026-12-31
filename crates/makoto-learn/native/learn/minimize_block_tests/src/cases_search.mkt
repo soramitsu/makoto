@@ -1,0 +1,431 @@
+use learn_failure::{cloned, made, plain, put};
+use learn_minimize_big_shared::{SEED, word};
+use learn_minimize_block::Blocks;
+use learn_minimize_block_model::{Observation, Point, Surrogate, record};
+use learn_minimize_block_visited::{Visited, key, point};
+use ml_buffer::Buffer;
+
+const STRIDE: u64 = 0x9e3779b97f4a7c15;
+
+pub fn mix(x: u64) -> u64 {
+    if x == 0 {
+        return 0;
+    }
+    let a: u64 = (x ^ (x >> 30)) *% 0xbf58476d1ce4e5b9;
+    let b: u64 = (a ^ (a >> 27)) *% 0x94d049bb133111eb;
+    b ^ (b >> 31)
+}
+
+pub fn chain(d: u64, x: u64) -> u64 {
+    if d == x {
+        // The first word of the generator with state 0.
+        return 0xe220a8397b1dcdaf;
+    }
+    mix((d ^ x) +% STRIDE)
+}
+
+fn chain_wide(d: u64, x: u128) -> u64 {
+    chain(chain(d, x as% u64), (x >> 64) as% u64)
+}
+
+/// A search case: `Task` of the Rust harness.
+#[derive(Copy)]
+struct Task {
+    dims: usize,
+    budget: usize,
+    span: u128,
+    mixed: u64,
+    seed: u64,
+    kind: u64,
+    center: u64,
+    shape: u64,
+    offset: u128,
+    scale: u128,
+    mode: u64,
+}
+
+fn hash(t: Task, j: usize) -> u64 {
+    mix(t.seed +% ((j as u64) +% 1) *% STRIDE)
+}
+
+/// Byte `i` of the shape, as a shift below 64.
+fn shift_of(t: Task, i: u32) -> u32
+    ensures result < 64
+{
+    let b: u64 = (t.shape >> ((8 *% i) % 64)) % 64;
+    b as u32
+}
+
+fn bit(kind: u64, i: u32) -> bool {
+    (kind >> (i % 64)) % 2 == 1
+}
+
+fn span_of(t: Task, j: usize) -> u128 {
+    let h: u64 = hash(t, j) >> 40;
+    if t.mixed == 0 {
+        return t.span;
+    }
+    if t.mixed == 1 {
+        return if j % 7 == 3 { 0 } else { t.span };
+    }
+    if t.mixed == 2 {
+        return t.span >> ((h % 8) as u32);
+    }
+    let r: u64 = h % 5;
+    if r < 3 {
+        return (r +% 1) as u128;
+    }
+    if r == 3 && t.span > 1000 { 1000 } else { t.span }
+}
+
+fn target_of(t: Task, j: usize, m: u128) -> u128 {
+    if m == 0 {
+        return 0;
+    }
+    let r: u64 = mix(hash(t, j) ^ 1);
+    let wide: u128 = ((r as u128) << 64) | (mix(r) as u128);
+    let near: u128 = wide % (m / 64 + 1);
+    if t.center == 0 {
+        return wide % m;
+    }
+    if t.center == 1 {
+        return m / 2 -% m / 32 +% wide % (m / 16 + 1);
+    }
+    if t.center == 2 {
+        return near;
+    }
+    if t.center == 3 {
+        return m -% near;
+    }
+    if t.center == 4 {
+        return 0;
+    }
+    if t.center == 5 {
+        return m;
+    }
+    if t.center == 7 {
+        return m / 2 + m % 2;
+    }
+    if r % 2 == 0 { near } else { m -% near }
+}
+
+/// How far to shift a coordinate for 28 significant bits.
+fn scale_of(m: u128) -> u32
+    ensures result < 128
+{
+    let mut k: u32 = 0;
+    let mut rest: u128 = m >> 28;
+    for _bit in 0..100u32
+        invariant k <= _bit
+    {
+        if rest == 0 {
+            return k;
+        }
+        rest = rest / 2;
+        k = k + 1;
+    }
+    k
+}
+
+/// The magnitude of a signed number.
+fn size(x: u64) -> u64 {
+    if x >> 63 == 1 { 0u64 -% x } else { x }
+}
+
+/// `x` shifted right by `64 - bits`, as the harness does for up to 63 bits.
+fn top(x: u64, bits: u32) -> u64 {
+    let k: u32 = if bits < 1 { 63 } else { 64 -% bits };
+    x >> (k % 64)
+}
+
+fn cost(t: Task, spans: &[u128], targets: &[u128], x: &[u128]) -> u128 {
+    let mut total: u64 = 0;
+    let mut before: u64 = 0;
+    let mut most: u64 = 0;
+    let mut groups = [0u64; 8];
+    let spread: u64 = 1 + (t.shape >> 40) % 256;
+    for j in 0..x.len() {
+        if j < spans.len() && j < targets.len() {
+            let h: u64 = hash(t, j);
+            let k: u32 = scale_of(spans[j]);
+            let u: u64 = (x[j] >> k) as% u64;
+            let v: u64 = (targets[j] >> k) as% u64;
+            let a: u64 = u -% v;
+            let n: u64 = if u >= v { u -% v } else { v -% u };
+            let mut w: u64 = 1 +% (h >> 32) % spread;
+            if bit(t.kind, 8) && h % 8 != 0 {
+                w = 0;
+            }
+            if bit(t.kind, 0) {
+                total = total +% w *% n;
+            }
+            if bit(t.kind, 1) {
+                total = total +% w *% ((n *% n) >> 20);
+            }
+            if bit(t.kind, 2) {
+                total = total +% top(mix(h ^ (n >> shift_of(t, 0))), shift_of(t, 2));
+            }
+            if bit(t.kind, 3) {
+                total = total +% size(a +% before);
+                before = a;
+            }
+            if bit(t.kind, 4) {
+                let g: usize = ((h >> 8) % 8) as usize;
+                let step: u64 = if (h >> 12) % 2 == 1 { a } else { 0u64 -% a };
+                groups[g] = groups[g] +% step;
+            }
+            most = if n > most { n } else { most };
+        }
+    }
+    for g in 0..8usize {
+        total = total +% size(groups[g]);
+    }
+    if bit(t.kind, 5) {
+        total = total +% (most <<% 4);
+    }
+    if bit(t.kind, 6) {
+        total = total +% top(mix(t.seed ^ (total >> shift_of(t, 1))), shift_of(t, 3));
+    }
+    total = total >> shift_of(t, 4);
+    t.offset +% (total as u128) *% t.scale
+}
+
+fn perturb(spans: &[u128], rng: &mut u64) -> Result<Vec<u128>, Failure>
+    uses alloc
+{
+    let mut x = made(spans.len(), 0u128)?;
+    for j in 0..spans.len() {
+        let a: u128 = word(&mut rng);
+        let b: u128 = word(&mut rng);
+        let bits: u128 = (a <<% 64) | b;
+        if j < x.len() {
+            x[j] = if spans[j] < u128::MAX { bits % (spans[j] + 1) } else { bits };
+        }
+    }
+    Ok(x)
+}
+
+/// Move to the next point of the box in counting order. False after the last one.
+fn count_up(x: &mut [u128], spans: &[u128]) -> bool
+    ensures x.len() == old(x).len()
+{
+    for j in 0..x.len()
+        invariant x.len() == old(x).len()
+    {
+        if j < spans.len() && x[j] < spans[j] {
+            x[j] = x[j] +% 1;
+            return true;
+        }
+        x[j] = 0;
+    }
+    false
+}
+
+fn same_spans(spans: &[u128]) -> bool {
+    for j in 0..spans.len() {
+        if spans[j] != spans[0] {
+            return false;
+        }
+    }
+    spans.len() > 0 && spans[0] <= 0xffffffffffffffff
+}
+
+/// What a caller like `regions` asks of the blocks before a step.
+fn script(t: Task, blocks: &mut Blocks, n: usize, best: usize, d: u64, passes: &mut u64) -> u64 {
+    let mut digest: u64 = d;
+    if (t.mode >> 1) % 2 == 1 {
+        let last = blocks.probed(n, best);
+        match last {
+            Some(p) => {
+                digest = chain(digest, (p.anchor as u64) +% 1);
+                digest = chain(digest, (p.axis as u64) +% 1);
+            }
+            None => {
+                digest = chain(chain(digest, 0), 0);
+            }
+        }
+        digest = chain(digest, if blocks.pass_over() { 1 } else { 0 });
+        digest = chain(digest, blocks.count() as u64);
+    }
+    if (t.mode >> 2) % 2 == 1 && blocks.pass_over() {
+        passes = passes +% 1;
+        if passes % 2 == 0 {
+            let to: u64 = mix(t.seed ^ passes) % 12;
+            let left: usize = blocks.reopen(to as usize);
+            digest = chain(digest, left as u64);
+        }
+    }
+    digest
+}
+
+/// Turn the spans in `x` into the midpoint of the box, its lower or its upper corner.
+fn place_at(x: &mut [u128], n: usize) {
+    for j in 0..x.len() {
+        let m: u128 = x[j];
+        x[j] = if n == 0 { m / 2 + m % 2 } else if n == 1 { 0 } else { m };
+    }
+}
+
+/// The first three points of every search.
+fn opening(spans: &[u128], n: usize) -> Result<Point, Failure>
+    uses alloc
+{
+    let mut x = cloned(&spans)?;
+    place_at(&mut x, n);
+    Ok(point(x))
+}
+
+/// The columns are those of `trace` in the harness.
+fn print_step(n: usize, d: u64, value: u128)
+    uses io, alloc
+{
+    let mut b = Buffer::new();
+    b.uint(n as u64);
+    b.text(" ");
+    b.hex(d, 16);
+    b.text(" ");
+    b.hex((value >> 64) as% u64, 16);
+    b.hex(value as% u64, 16);
+    b.text("\n");
+    print_bytes(&b.data);
+}
+
+fn run(t: Task, trace: bool) -> Result<Found, Failure>
+    uses io, alloc
+{
+    let mut spans: Vec<u128> = vec_new();
+    let mut targets: Vec<u128> = vec_new();
+    let mut active: Vec<usize> = vec_new();
+    for j in 0..t.dims {
+        let m: u128 = span_of(t, j);
+        put(&mut spans, m)?;
+        put(&mut targets, target_of(t, j, m))?;
+        if m != 0 {
+            put(&mut active, j)?;
+        }
+    }
+    let count: usize = active.len();
+    let made_up = Blocks::new(&mut active, count, same_spans(&spans));
+    let mut blocks: Blocks = match made_up {
+        Some(b) => b,
+        None => {
+            return Err(plain(Error::Domain));
+        }
+    };
+    let mut model: Surrogate = Surrogate::new(cloned(&spans)?);
+    let mut seen: Visited = Visited::new(t.budget)?;
+    let mut cursor = made(t.dims, 0u128)?;
+    let mut rng: u64 = SEED;
+    let mut passes: u64 = 0;
+    let mut best: usize = 0;
+    let mut out = Found { evaluations: 0, value: u128::MAX, digest: t.seed, keyed: true };
+    for n in 0..t.budget {
+        let mut candidate: Option<Point> = None;
+        if n < 3 {
+            candidate = Some(opening(&spans, n)?);
+        } else {
+            let d: u64 = script(t, &mut blocks, n, best, out.digest, &mut passes);
+            out.digest = d;
+            let proposed: Option<Point> = blocks.next(&model, best, &mut rng, &seen)?;
+            candidate = proposed;
+        }
+        let mut x: Vec<u128> = vec_new();
+        let mut fresh: bool = false;
+        if let Some(p) = candidate {
+            if key(&p.input) != p.key {
+                out.keyed = false;
+            }
+            fresh = seen.insert(&model.observations, &p.input, p.key)?;
+            x = cloned(&p.input)?;
+        }
+        if !fresh {
+            blocks.restart();
+            x = perturb(&spans, &mut rng)?;
+            fresh = seen.insert(&model.observations, &x, key(&x))?;
+        }
+        let mut more: bool = true;
+        for _step in 0..t.budget {
+            if fresh {
+                break;
+            }
+            fresh = seen.insert(&model.observations, &cursor, key(&cursor))?;
+            if fresh {
+                x = cloned(&cursor)?;
+            } else {
+                more = count_up(&mut cursor, &spans);
+                if !more {
+                    break;
+                }
+            }
+        }
+        if !fresh || !more {
+            break;
+        }
+        let mut d: u64 = out.digest;
+        for j in 0..x.len() {
+            d = chain_wide(d, x[j]);
+        }
+        let value: u128 = cost(t, &spans, &targets, &x);
+        d = chain_wide(d, value);
+        out.digest = d;
+        out.evaluations = n + 1;
+        if trace {
+            print_step(n + 1, d, value);
+        }
+        if n == 0 || value < out.value {
+            out.value = value;
+            best = n;
+        }
+        let row = Observation { input: x, value: value, index: None };
+        record(&mut model.observations, &mut model.costs, row, value)?;
+        if value == 0 {
+            break;
+        }
+    }
+    Ok(out)
+}
+
+pub fn search(fields: &[u128], trace: bool) -> Result<Found, Failure> {
+    if fields.len() < 11 {
+        return Err(plain(Error::Domain));
+    }
+    let t = Task {
+        dims: fields[0] as% usize,
+        budget: fields[1] as% usize,
+        span: fields[2],
+        mixed: fields[3] as% u64,
+        seed: fields[4] as% u64,
+        kind: fields[5] as% u64,
+        center: fields[6] as% u64,
+        shape: fields[7] as% u64,
+        offset: fields[8],
+        scale: fields[9],
+        mode: fields[10] as% u64,
+    };
+    run(t, trace)
+}
+
+pub fn workload(n: usize) -> Result<u64, Failure> {
+    let mut d: u64 = 0;
+    if n == 0 {
+        return Ok(0);
+    }
+    for i in 0..n {
+        let t = Task {
+            dims: 600,
+            budget: 900,
+            span: 65535,
+            mixed: 0,
+            seed: 1000 +% (i as u64),
+            kind: 1,
+            center: 0,
+            shape: 0,
+            offset: 1,
+            scale: 1,
+            mode: 0,
+        };
+        let found: Found = run(t, false)?;
+        d = chain(d, found.digest);
+    }
+    Ok(d)
+}

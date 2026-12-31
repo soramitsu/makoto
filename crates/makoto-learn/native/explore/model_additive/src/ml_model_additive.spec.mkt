@@ -1,0 +1,290 @@
+use ml_error::Error;
+use ml_matrix::Matrix;
+use ml_model_additive_dependence::Dependence;
+use ml_model_additive_effects::TermTest;
+use ml_model_choice::Band;
+use ml_model_family::{Family, Link};
+use ml_model_terms::{Grid, Layout, Part};
+
+/// Additive models: the linear predictor of a response is a constant plus a sum of parts, each a
+/// straight line, a level for each category, a smooth curve of one variable, or a smooth surface
+/// over two (Hastie and Tibshirani). The families and links are those of `ml_model_family`.
+///
+/// Curves are penalized B-splines as in `ml_model_penalized`, and surfaces are products of two
+/// such bases with a penalty for each direction (Eilers and Marx). A penalty multiplies the sum of
+/// the squared differences of the coefficients of the B-splines, so a model with a single curve is
+/// that of `ml_model_penalized` with the same penalty.
+///
+/// The penalties are those with the greatest restricted likelihood, for all parts together. See
+/// `ml_model_additive_state` for the score and `ml_model_additive_search` for the search.
+///
+/// The covariances are Bayesian: the differences of the coefficients are taken as independent
+/// normal numbers with the variance of the dispersion over the penalty. A band made of them
+/// covers a true curve about as often as its level says *on the average over the curve*, not at
+/// every place: less often where the curve turns sharply and more often elsewhere. The penalties
+/// are taken as known.
+
+#[derive(Copy)]
+pub struct Options {
+    pub family: Family,
+    pub link: Link,
+    pub grid: Grid,
+    /// Whether the dispersion is estimated. Otherwise it is 1.
+    pub estimated: bool,
+}
+
+/// The usual link, an estimated dispersion for the normal and the gamma family, 20 segments for a
+/// curve and 8 for each side of a surface, the degree 3 and differences of order 2.
+pub fn defaults(family: Family) -> Options
+    ensures match family {
+        Family::Gaussian => result == plain(family, Link::Identity, true),
+        Family::Binomial => result == plain(family, Link::Logit, false),
+        Family::Poisson => result == plain(family, Link::Log, false),
+        Family::Gamma => result == plain(family, Link::Inverse, true),
+    };
+
+example defaults(Family::Poisson) == Options {
+    family: Family::Poisson,
+    link: Link::Log,
+    grid: Grid { segments: 20, sides: 8, degree: 3, order: 2 },
+    estimated: false,
+};
+example defaults(Family::Gamma) != Options {
+    family: Family::Gamma,
+    link: Link::Inverse,
+    grid: Grid { segments: 20, sides: 8, degree: 3, order: 2 },
+    estimated: false,
+};
+
+spec fn plain(family: Family, link: Link, estimated: bool) -> Options {
+    Options {
+        family: family,
+        link: link,
+        grid: Grid { segments: 20, sides: 8, degree: 3, order: 2 },
+        estimated: estimated,
+    }
+}
+
+#[derive(Copy)]
+pub struct Statistics {
+    /// The number of rows of positive weight, `n`.
+    pub observations: usize,
+    /// The effective degrees of freedom of the whole model with the constant, `p`.
+    pub freedom: f64,
+    /// `n - p`.
+    pub residual_freedom: f64,
+    /// 1, or the sum of `w (y - m)^2 / V(m)` over `n - p` when it is estimated. NaN without
+    /// residual degrees of freedom.
+    pub dispersion: f64,
+    pub deviance: f64,
+    /// The deviance of the best constant linear predictor plus the offset, as in `ml_model_glm`.
+    pub null_deviance: f64,
+    /// The sum of the penalties times what they measure.
+    pub penalty: f64,
+    /// The score that the penalties make least: `-2` times the logarithm of their restricted
+    /// likelihood, up to a constant that does not depend on the penalties. Infinite for a penalty
+    /// of 0.
+    pub restricted: f64,
+    /// The largest derivative of that score in the logarithm of a finite penalty. It is close to
+    /// 0 at a minimum.
+    pub slope: f64,
+    /// How many sets of penalties were tried, and how many linear systems were solved.
+    pub trials: usize,
+    pub solutions: usize,
+    /// Whether the search for the penalties ended at a minimum.
+    pub settled: bool,
+    /// Whether the fit for the final penalties converged. It does not when a straight line or a
+    /// category tells all successes from all failures: then no finite coefficients are best, and
+    /// `ml_model_glm` says more.
+    pub converged: bool,
+    /// Whether a penalty ended at the lower end of its range, so that a curve follows the data as
+    /// closely as its segments allow.
+    pub edge: bool,
+}
+
+pub struct Additive {
+    pub layout: Layout,
+    /// The number of variables of the table.
+    pub variables: usize,
+    /// The constant, and then the coefficients of the B-splines of each part, the slope of a line,
+    /// or the levels of the categories. Every part has the mean 0 over the rows, so the constant is
+    /// the mean of the linear predictor without the offset. See `Block::raw` for their places.
+    pub coefficients: Vec<f64>,
+    /// Their covariances, with a row and a column for each.
+    pub covariance: Matrix,
+    /// One for each part, and one for each category of the part `Curves`.
+    pub effects: Vec<TermTest>,
+    /// One for each curve and two for each surface. `Block::penalty` is the place of the first.
+    /// Infinite for a curve that came out as a straight line.
+    pub penalties: Vec<f64>,
+    /// The effective degrees of freedom of the columns with that penalty.
+    pub penalty_freedom: Vec<f64>,
+    /// The linear predictors with the offset, the means, `y` minus those, and the leverages, with
+    /// a number for each row.
+    pub linear: Vec<f64>,
+    pub fitted: Vec<f64>,
+    pub residuals: Vec<f64>,
+    pub leverages: Vec<f64>,
+    pub family: Family,
+    pub link: Link,
+    pub estimated: bool,
+    pub statistics: Statistics,
+}
+
+/// Fit the parts to the rows of the table `x` and the response `y`.
+///
+/// `weights` and `offset` have a number for each row or are empty, as in `ml_model_glm`. So has
+/// `penalties`: a number for each penalty in the order of the parts, from 0 to infinity, or empty
+/// to have them chosen.
+///
+/// `Error::Shape` when the lengths differ or a variable is not in the table, and `Error::Domain`
+/// for the reasons that `ml_model_terms::lay` lists, for a response that the family does not have,
+/// and when the parts do not determine each other: a line that is the sum of two others, a line and a
+/// curve of the same variable, a curve and a surface over the same variable, a category that follows
+/// from another. That is so when a column without a penalty, or with one of 0, is a combination of
+/// the others up to a millionth of its size. Penalties above 0 so small that they do not settle a
+/// column within rounding are refused too. **After `Error::Domain` call `dependences` with the same
+/// arguments.** It names the parts that depend on each other, so that one of them can be left out.
+///
+/// More than 10000 coefficients give `Error::Limit`. Their number matters for the time, which grows
+/// with its cube.
+pub fn fit(
+    parts: &[Part],
+    x: &Matrix,
+    y: &[f64],
+    weights: &[f64],
+    offset: &[f64],
+    penalties: &[f64],
+    o: &Options,
+) -> Result<Additive, Error>
+    uses alloc;
+
+/// Which parts do not determine each other, for the arguments of a fit that ended with `Error::Domain`.
+///
+/// The list comes from the same decision as the refusal, and names for each column that is a
+/// combination of others its part and the parts that give it. Leave out one of these. An empty list
+/// says that the refusal had another reason, such as a response that the family does not have. Where
+/// the data themselves are at fault this function returns the same error as `fit`.
+pub fn dependences(
+    parts: &[Part],
+    x: &Matrix,
+    y: &[f64],
+    weights: &[f64],
+    offset: &[f64],
+    penalties: &[f64],
+    o: &Options,
+) -> Result<Vec<Dependence>, Error>
+    uses alloc;
+
+/// Predictions, with a number for each row.
+pub struct Prediction {
+    pub linear: Vec<f64>,
+    /// The standard errors of `linear`.
+    pub linear_error: Vec<f64>,
+    /// The means of the response, and their standard errors to first order.
+    pub mean: Vec<f64>,
+    pub mean_error: Vec<f64>,
+    /// The number of rows outside the range of a curve or with a new category. Their numbers are
+    /// NaN.
+    pub outside: usize,
+}
+
+/// Predict for the rows of a table with the same variables.
+pub fn predict(f: &Additive, x: &Matrix, offset: &[f64]) -> Result<Prediction, Error>
+    uses alloc;
+
+/// The curve, or the straight line, of effect `k` at the places `xs`, with limits of this level such
+/// as 0.95.
+///
+/// The curve is centred, so it says nothing of the constant. With `whole` the constant is added:
+/// the curve is then the linear predictor when all other parts are at their mean, and its limits
+/// hold the error of the constant too. `Error::Domain` for an effect that is not a curve or a line.
+pub fn curve(f: &Additive, k: usize, xs: &[f64], level: f64, whole: bool) -> Result<Band, Error>
+    uses alloc;
+
+/// The same pointwise Wald band as `curve`, with a first-order correction to
+/// the small-sample bias of the binomial logit estimates. Use `x` from the
+/// original fit, unchanged and in the same row order. This is a regression
+/// spline with a prespecified basis, known dispersion 1 and zero penalties.
+/// Subtract the estimated coefficient bias `V X^T (h * (p - 1/2))` where
+/// V is the ordinary coefficient covariance, h the leverages and p the fitted
+/// probabilities. Keep V for the leading-order variance. Neither the model
+/// nor its predictions, effect tests or covariance are modified.
+///
+/// `Error::Shape` for incompatible dimensions. `Error::Domain` for the
+/// reasons of `curve`, for another family or link, estimated dispersion,
+/// positive penalties, a fit that did not converge or settle, leverage one,
+/// a probability or its separately evaluated complement equal to zero,
+/// disagreement between logits and fitted values, or nonfinite inputs to
+/// the adjustment. This correction does not solve separation.
+pub fn bias_corrected_logit_curve(
+    f: &Additive,
+    x: &Matrix,
+    k: usize,
+    xs: &[f64],
+    level: f64,
+    whole: bool,
+) -> Result<Band, Error>
+    uses alloc;
+
+/// Two estimates of the same centred logit effect. Both bands come
+/// from the same fixed cubic basis and use its coefficient covariance.
+/// The statistics describe the ordinary unpenalized fit.
+pub struct FixedLogitCurve {
+    pub segments: usize,
+    pub statistics: Statistics,
+    pub ordinary: Band,
+    pub corrected: Band,
+}
+
+/// Split each curve into ceil(n^(1/4)) equal segments before fitting.
+/// Zero denotes a row count outside 1 through 100,000,000.
+pub fn logit_segments(n: usize) -> usize
+    ensures n == 0 || n > 100000000 ==> result == 0
+    ensures n > 0 && n <= 100000000 ==> result > 0 && result <= 100;
+
+example logit_segments(0) == 0;
+example logit_segments(200) == 4;
+example logit_segments(256) == 4;
+example logit_segments(257) == 5;
+example logit_segments(1000) == 6;
+example logit_segments(100000001) != 1;
+
+/// Pointwise limits on the centred contribution of curve k. Fit
+/// binary data with unit weights, known dispersion one and no offset.
+/// Use logit_segments(x.rows), cubic pieces and zero penalties. Apply
+/// bias_corrected_logit_curve to that fit on the same rows. Return
+/// its ordinary band too. Neither band includes the intercept.
+///
+/// Specify the method before inspecting outcomes. The fixed basis
+/// avoids selecting a straight line by smoothing. It may still miss
+/// sharp changes or have poorly determined coefficients. The first
+/// order correction is approximate and does not solve separation.
+///
+/// Accept lines, groups and individual curves. Error::Shape for an
+/// invalid matrix or response length. Error::Limit above 100,000,000
+/// rows. Error::Domain for other terms, a non-curve target, nonbinary
+/// responses, an empty sample or a level outside (0,1). Propagate
+/// errors of fit, curve and bias_corrected_logit_curve, including a
+/// dependent design or unsettled fit. Outside the observed range
+/// the values are undefined, as for curve.
+pub fn fixed_logit_curve(
+    parts: &[Part],
+    x: &Matrix,
+    y: &[f64],
+    k: usize,
+    xs: &[f64],
+    level: f64,
+) -> Result<FixedLogitCurve, Error>
+    uses alloc;
+
+/// The surface of effect `k` at the places `(xs[i], ys[i])`, with limits.
+pub fn surface(f: &Additive, k: usize, xs: &[f64], ys: &[f64], level: f64, whole: bool) -> Result<
+    Band,
+    Error,
+>
+    uses alloc;
+
+/// The levels of the categories of effect `k`, with limits. Their mean over the rows is 0.
+pub fn levels(f: &Additive, k: usize, level: f64, whole: bool) -> Result<Band, Error>
+    uses alloc;

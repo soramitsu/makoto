@@ -1,0 +1,598 @@
+use ml_geometry::Point;
+use ml_paint::{Cap, Dash};
+use ml_raster_fill::NEAR;
+use ml_raster_line::{Nib, Stand, Trail, corner, end, go, nib, swing, unbegun, unseen};
+use ml_real::fmod;
+
+/// The largest coordinate of a point in pixels, and the largest number that is still used.
+const FAR: f64 = 1000000000000.0;
+const HUGE: f64 = 1.0e100;
+
+/// A line along a path that is being drawn.
+struct Walk {
+    /// The picture, in pixels. What is out of its reach is passed over. This is not the window of
+    /// the band: dashes must fall on the same places in every part of the picture.
+    sheet: Window,
+    nib: Nib,
+    dash: Dash,
+    /// The largest coordinate of a point, in the units of the line.
+    most: f64,
+    /// The largest number of patterns in one straight part.
+    many: f64,
+    /// The length of the pattern, with every entry once, or 0 for a solid line.
+    whole: f64,
+    /// The present entry of the pattern, what is left of it, and whether it is drawn.
+    entry: usize,
+    left: f64,
+    on: bool,
+    trail: Trail,
+    /// Whether the present part of the path is closed, and the beginning of its first dash.
+    closed: bool,
+    home: Trail,
+    /// The first and the present point of the part, and whether anything but a move came.
+    start: Point,
+    now: Point,
+    drawn: bool,
+    /// Whether a line with a length came.
+    long: bool,
+}
+
+pub fn density(place: &Place, stroke: &Stroke) -> f64 {
+    let n = nib(&stroke, &place.map);
+    let whole = total(&stroke.dash);
+    if whole == 0.0 || whole * n.scale >= FINE {
+        return 1.0;
+    }
+    let mut on: f64 = 0.0;
+    let mut dots: f64 = 0.0;
+    let count = entries(&stroke.dash);
+    for i in 0..count {
+        if i < 6 && i % 2 == 0 {
+            on += stroke.dash.lengths[i];
+            dots += 1.0;
+        }
+    }
+    let part = on / whole;
+    // An odd pattern has its gaps drawn on every other pass.
+    let mean = if stroke.dash.count % 2 == 1 { 0.5 } else { part };
+    let with = if stroke.cap == Cap::Butt { mean } else { mean + dots * stroke.width / whole };
+    if with < 1.0 { with } else { 1.0 }
+}
+
+fn entries(d: &Dash) -> usize {
+    if d.count > 6 { 6 } else { d.count }
+}
+
+fn total(d: &Dash) -> f64 {
+    let mut sum: f64 = 0.0;
+    for i in 0..entries(&d) {
+        if i < 6 {
+            sum += d.lengths[i];
+        }
+    }
+    sum
+}
+
+fn entry_of(d: &Dash, i: usize) -> f64 {
+    let n = entries(&d);
+    if n > 0 {
+        let k = i % n;
+        if k < 6 {
+            return d.lengths[k];
+        }
+    }
+    0.0
+}
+
+pub fn stroke_edges(
+    verbs: &[Verb],
+    points: &[Point],
+    place: &Place,
+    stroke: &Stroke,
+    sheet: Window,
+    band: &mut Band,
+) {
+    let n = nib(&stroke, &place.map);
+    let whole = total(&stroke.dash);
+    if !(n.scale < HUGE) {
+        // The map is beyond all numbers, so nothing of the line is near the picture.
+        return;
+    }
+    let zero = Point { x: 0.0, y: 0.0 };
+    let most = FAR / n.scale;
+    let across = sheet.right - sheet.left;
+    let down = sheet.bottom - sheet.top;
+    let mut w = Walk {
+        sheet: sheet,
+        nib: n,
+        dash: stroke.dash,
+        most: if most < HUGE { most } else { HUGE },
+        many: 64.0 * (across + down) + 1024.0,
+        whole: if whole * n.scale < FINE { 0.0 } else { whole },
+        entry: 0,
+        left: 0.0,
+        on: true,
+        trail: unbegun(),
+        closed: false,
+        home: unbegun(),
+        start: zero,
+        now: zero,
+        drawn: false,
+        long: false,
+    };
+    // The verb behind the present part of the path.
+    let mut part: usize = 0;
+    let mut p: usize = 0;
+    for i in 0..verbs.len()
+        invariant p <= points.len()
+    {
+        if i >= part && verbs[i] != Verb::Move {
+            // A part that goes on behind a `Close`.
+            part = part_end(&verbs, i);
+            let again = w.start;
+            w.begin(again, closes(&verbs, part));
+        }
+        match verbs[i] {
+            Verb::Move => {
+                if points.len() - p >= 1 {
+                    w.finish(&mut band);
+                    part = part_end(&verbs, i + 1);
+                    let first = w.put(&place, points[p]);
+                    w.begin(first, closes(&verbs, part));
+                    p = p + 1;
+                }
+            }
+            Verb::Line => {
+                if points.len() - p >= 1 {
+                    let to = w.put(&place, points[p]);
+                    w.line(to, &mut band);
+                    p = p + 1;
+                }
+            }
+            Verb::Curve => {
+                if points.len() - p >= 3 {
+                    let b = w.put(&place, points[p]);
+                    let c = w.put(&place, points[p + 1]);
+                    let d = w.put(&place, points[p + 2]);
+                    w.curve(b, c, d, &mut band);
+                    p = p + 3;
+                }
+            }
+            Verb::Close => {
+                let back = w.start;
+                w.line(back, &mut band);
+                w.finish(&mut band);
+            }
+        }
+    }
+    w.finish(&mut band);
+}
+
+/// The place behind the last verb of the part that begins or goes on at verb `i`.
+fn part_end(verbs: &[Verb], i: usize) -> usize {
+    for k in 0..verbs.len() {
+        if k >= i {
+            if verbs[k] == Verb::Close {
+                return k + 1;
+            }
+            if verbs[k] == Verb::Move {
+                return k;
+            }
+        }
+    }
+    verbs.len()
+}
+
+fn closes(verbs: &[Verb], end: usize) -> bool {
+    if end > 0 && end <= verbs.len() {
+        return verbs[end - 1] == Verb::Close;
+    }
+    false
+}
+
+fn between(p: Point, q: Point, f: f64) -> Point {
+    Point { x: p.x + f * (q.x - p.x), y: p.y + f * (q.y - p.y) }
+}
+
+fn length(p: Point, q: Point) -> f64 {
+    let x = q.x - p.x;
+    let y = q.y - p.y;
+    f64_sqrt(x * x + y * y)
+}
+
+/// The unit vector to the left of the way from `p` to `q`, `far` apart.
+fn left_of(p: Point, q: Point, far: f64) -> Point {
+    Point { x: -((q.y - p.y) / far), y: (q.x - p.x) / far }
+}
+
+/// `x`, or the nearest number within `most`, or 0 for NaN.
+fn within(x: f64, most: f64) -> f64 {
+    if x > most {
+        return most;
+    }
+    if x < 0.0 - most {
+        return 0.0 - most;
+    }
+    if x == x { x } else { 0.0 }
+}
+
+impl Walk {
+    /// A point of the path in the coordinates of the line.
+    fn put(&self, place: &Place, q: Point) -> Point {
+        Point {
+            x: within(place.at.x + place.size * q.x, self.most),
+            y: within(place.at.y + place.size * q.y, self.most),
+        }
+    }
+
+    /// Begin a part of the path at `p`.
+    fn begin(&mut self, p: Point, closed: bool) {
+        self.start = p;
+        self.now = p;
+        self.closed = closed;
+        self.drawn = false;
+        self.long = false;
+        self.trail = unbegun();
+        self.home = unbegun();
+        self.on = true;
+        if self.whole > 0.0 {
+            self.entry = 0;
+            self.left = entry_of(&self.dash, 0);
+            let phase = self.dash.phase;
+            self.skip(phase);
+        }
+    }
+
+    /// Go on in the pattern without drawing.
+    fn skip(&mut self, by_: f64) {
+        // Twice the pattern is an even number of entries.
+        let mut rest = fmod(by_, 2.0 * self.whole);
+        if rest < 0.0 {
+            rest += 2.0 * self.whole;
+        }
+        for tries in 0..14u32 {
+            if rest > 0.0 && rest >= self.left {
+                rest = rest - self.left;
+                self.next();
+            }
+        }
+        self.left = if rest < self.left { self.left - rest } else { 0.0 };
+    }
+
+    fn next(&mut self) {
+        self.entry = self.entry +% 1;
+        self.left = entry_of(&self.dash, self.entry);
+        self.on = !self.on;
+    }
+
+    fn line(&mut self, q: Point, band: &mut Band)
+        uses alloc
+    {
+        self.drawn = true;
+        let p = self.now;
+        let far = length(p, q);
+        self.now = q;
+        if far > 0.0 {
+            let n = left_of(p, q, far);
+            self.part(Stand { p: p, n: n }, Stand { p: q, n: n }, far, false, &mut band);
+        }
+    }
+
+    /// Draw one straight part, in dashes if there is a pattern. It counts as `far` long.
+    fn part(&mut self, a: Stand, b: Stand, far: f64, smooth: bool, band: &mut Band)
+        uses alloc
+    {
+        self.long = true;
+        if self.whole == 0.0 {
+            go(&mut self.trail, &self.nib, a, b, smooth, &mut band);
+            return;
+        }
+        let mut done: f64 = 0.0;
+        let mut from = a;
+        let mut to = far;
+        let mut joined = smooth;
+        // Of a part that is long against its pattern, only what can be seen is cut into dashes.
+        if far > 64.0 * self.whole {
+            let s = seen(&self.nib, a.p, b.p, self.sheet);
+            if s.from > 0.0 || s.to < 1.0 {
+                done = if s.from < s.to { s.from * far } else { far };
+                to = if s.from < s.to { s.to * far } else { far };
+                // A dash that goes round the corner before is not cut where this part is seen at once.
+                if done > 0.0 {
+                    self.cut(&mut band);
+                    self.skip(done);
+                    from = self.on_way(a, b, done / far);
+                }
+            }
+        }
+        // A pattern is not shorter than 1/32 pixel. More patterns than this are within reach only if
+        // the line is much wider than the picture, and then their gaps are not drawn.
+        let count = (to - done) / self.whole + 2.0;
+        let solid = !(count < self.many);
+        let limit: usize = if solid { 0 } else { count as% usize *% 14 };
+        for tries in 0..limit {
+            if done + self.left < to {
+                done += self.left;
+                let at = self.on_way(a, b, done / far);
+                if self.on {
+                    // A dash that ends at a corner has no corner.
+                    if self.left > 0.0 || !self.trail.open {
+                        go(&mut self.trail, &self.nib, from, at, joined, &mut band);
+                    }
+                    self.cut(&mut band);
+                }
+                joined = false;
+                from = at;
+                self.next();
+            } else {
+                break;
+            }
+        }
+        if (self.on || solid) && done < to {
+            let at = self.on_way(a, b, to / far);
+            go(&mut self.trail, &self.nib, from, at, joined, &mut band);
+        }
+        if solid {
+            self.skip(to - done);
+        } else {
+            self.left = self.left - (to - done);
+        }
+        if to < far {
+            self.cut(&mut band);
+            self.skip(far - to);
+        }
+    }
+
+    /// The place at a share of the way along a part.
+    fn on_way(&self, a: Stand, b: Stand, f: f64) -> Stand {
+        if !(f < 1.0) {
+            return b;
+        }
+        let p = between(a.p, b.p, f);
+        if a.n.x == b.n.x && a.n.y == b.n.y {
+            return Stand { p: p, n: a.n };
+        }
+        let n = between(a.n, b.n, f);
+        let size = f64_sqrt(n.x * n.x + n.y * n.y);
+        if size > 0.0 { Stand { p: p, n: Point { x: n.x / size, y: n.y / size } } } else { a }
+    }
+
+    /// End the present dash.
+    fn cut(&mut self, band: &mut Band)
+        uses alloc
+    {
+        if !self.trail.open {
+            return;
+        }
+        end(&self.nib, self.trail.last, false, &mut band);
+        let first = self.trail.first;
+        if self.closed
+            && !self.home.open
+            && first.p.x == self.start.x
+            && first.p.y == self.start.y {
+            // The last dash may come to the beginning of this one.
+            self.home = self.trail;
+        } else {
+            end(&self.nib, first, true, &mut band);
+        }
+        self.trail = unbegun();
+    }
+
+    /// End the present part of the path.
+    fn finish(&mut self, band: &mut Band)
+        uses alloc
+    {
+        if self.drawn && !self.long {
+            self.dot(&mut band);
+        }
+        self.drawn = false;
+        let mut t = self.trail;
+        self.trail = unbegun();
+        if self.home.open {
+            let home = self.home.first;
+            self.home = unbegun();
+            if t.open && self.closed && self.on {
+                end(&self.nib, t.first, true, &mut band);
+                corner(&self.nib, t.last, home, false, &mut band);
+            } else {
+                end(&self.nib, home, true, &mut band);
+                if t.open {
+                    end(&self.nib, t.last, false, &mut band);
+                    end(&self.nib, t.first, true, &mut band);
+                }
+            }
+            return;
+        }
+        if !t.open {
+            return;
+        }
+        if self.closed && t.first.p.x == self.start.x && t.first.p.y == self.start.y {
+            corner(&self.nib, t.last, t.first, false, &mut band);
+        } else {
+            end(&self.nib, t.last, false, &mut band);
+            end(&self.nib, t.first, true, &mut band);
+        }
+    }
+
+    /// A part without a length.
+    fn dot(&mut self, band: &mut Band)
+        uses alloc
+    {
+        if self.nib.cap == Cap::Round && self.on {
+            let at = Stand { p: self.start, n: Point { x: 0.0, y: 1.0 } };
+            end(&self.nib, at, false, &mut band);
+            end(&self.nib, at, true, &mut band);
+        }
+    }
+
+    fn curve(&mut self, b: Point, c: Point, d: Point, band: &mut Band)
+        uses alloc
+    {
+        self.drawn = true;
+        let whole = Cubic { a: self.now, b: b, c: c, d: d };
+        self.now = d;
+        let mut stack: [Cubic; 25] = [whole; 25];
+        let mut n: usize = 1;
+        let mut smooth = false;
+        let mut left: usize = 100000000;
+        while n > 0 && left > 0
+            invariant n <= 25
+            decreases left
+        {
+            left = left - 1;
+            n = n - 1;
+            let k = stack[n];
+            let hidden = self.is_hidden(k);
+            // Dashes are measured along the curve. The length of one that is nearly flat is the mean
+            // of those of its chord and of its polygon.
+            let far = length(k.a, k.d);
+            let size = length(k.a, k.b) + length(k.b, k.c) + length(k.c, k.d);
+            let way = 0.5 * (far + size);
+            if hidden && self.whole > 0.0 && (n >= 24 || self.is_measured(far, size)) {
+                self.cut(&mut band);
+                self.skip(way);
+                self.long = true;
+            } else if n >= 24 || (hidden && self.whole == 0.0) || (!hidden && self.is_flat(k)) {
+                if far > 0.0 {
+                    let chord = left_of(k.a, k.d, far);
+                    let from = Stand { p: k.a, n: leaving(k, chord) };
+                    let to = Stand { p: k.d, n: arriving(k, chord) };
+                    let along = from.n.x * to.n.x + from.n.y * to.n.y;
+                    let across = f64_abs(from.n.x * to.n.y - from.n.y * to.n.x);
+                    if along > 0.0 && across <= 1.5 * self.nib.step * along {
+                        self.part(from, to, way, smooth, &mut band);
+                    } else {
+                        // A turn that is too small to have a shape. The rim of the line goes round it.
+                        self.part(from, Stand { p: k.d, n: from.n }, way, smooth, &mut band);
+                        if self.trail.open {
+                            swing(&self.nib, self.trail.last, to, &mut band);
+                            self.trail.last = to;
+                        }
+                    }
+                    smooth = true;
+                }
+            } else {
+                let ab = between(k.a, k.b, 0.5);
+                let bc = between(k.b, k.c, 0.5);
+                let cd = between(k.c, k.d, 0.5);
+                let l = between(ab, bc, 0.5);
+                let r = between(bc, cd, 0.5);
+                let m = between(l, r, 0.5);
+                stack[n] = Cubic { a: m, b: r, c: cd, d: k.d };
+                stack[n + 1] = Cubic { a: k.a, b: ab, c: l, d: m };
+                n = n + 2;
+            }
+        }
+    }
+
+    /// Whether the mean of the chord and of the polygon is the length of a curve to about 1/10000
+    /// of a pixel, or to 1/10000000 of it.
+    fn is_measured(&self, chord: f64, polygon: f64) -> bool {
+        (polygon - chord) * self.nib.scale <= 0.002 || polygon - chord <= 0.000001 * polygon
+    }
+
+    /// Whether one straight part stands for a curve: the curve is within `NEAR` of it and turns
+    /// by no more than a step of the nib, or it is too short to matter.
+    fn is_flat(&self, k: Cubic) -> bool {
+        let s = self.nib.scale;
+        let size = length(k.a, k.b) + length(k.b, k.c) + length(k.c, k.d);
+        if !(size * s > 0.25 * NEAR) {
+            return true;
+        }
+        let px = k.a.x - 2.0 * k.b.x + k.c.x;
+        let py = k.a.y - 2.0 * k.b.y + k.c.y;
+        let qx = k.b.x - 2.0 * k.c.x + k.d.x;
+        let qy = k.b.y - 2.0 * k.c.y + k.d.y;
+        let p = f64_sqrt(px * px + py * py);
+        let q = f64_sqrt(qx * qx + qy * qy);
+        let far = (if p > q { p } else { q }) * s;
+        if 0.75 * far <= NEAR {
+            let most = 0.5 * self.nib.step;
+            if turns(k.a, k.b, k.b, k.c, most)
+                && turns(k.b, k.c, k.c, k.d, most)
+                && turns(k.a, k.b, k.c, k.d, 2.0 * most) {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Whether a curve and its line lie above or below the picture.
+    fn is_hidden(&self, k: Cubic) -> bool {
+        unseen(&self.nib, k.a, k.b, self.sheet)
+            && unseen(&self.nib, k.b, k.c, self.sheet)
+            && unseen(&self.nib, k.c, k.d, self.sheet)
+    }
+}
+
+/// Whether the way from `p` to `q` and that from `r` to `s` differ by at most about `most` radians. A
+/// way without a length differs from none.
+fn turns(p: Point, q: Point, r: Point, s: Point, most: f64) -> bool {
+    let ux = q.x - p.x;
+    let uy = q.y - p.y;
+    let vx = s.x - r.x;
+    let vy = s.y - r.y;
+    let along = ux * vx + uy * vy;
+    let across = f64_abs(ux * vy - uy * vx);
+    (along > 0.0 && across <= most * along) || (ux == 0.0 && uy == 0.0) || (vx == 0.0 && vy == 0.0)
+}
+
+#[derive(Copy)]
+struct Cubic {
+    a: Point,
+    b: Point,
+    c: Point,
+    d: Point,
+}
+
+/// The unit vector to the left of a curve at its beginning, or `chord` if it has none.
+fn leaving(k: Cubic, chord: Point) -> Point {
+    let one = length(k.a, k.b);
+    if one > 0.0 {
+        return left_of(k.a, k.b, one);
+    }
+    let two = length(k.a, k.c);
+    if two > 0.0 { left_of(k.a, k.c, two) } else { chord }
+}
+
+fn arriving(k: Cubic, chord: Point) -> Point {
+    let one = length(k.c, k.d);
+    if one > 0.0 {
+        return left_of(k.c, k.d, one);
+    }
+    let two = length(k.b, k.d);
+    if two > 0.0 { left_of(k.b, k.d, two) } else { chord }
+}
+
+#[derive(Copy)]
+struct Seen {
+    from: f64,
+    to: f64,
+}
+
+/// The share of the way from `p` to `q` that is within reach of the window. `from` is not below `to`
+/// if nothing is.
+fn seen(nib: &Nib, p: Point, q: Point, view: Window) -> Seen {
+    let m = nib.map;
+    let x0 = m.a * p.x + m.c * p.y + m.e;
+    let y0 = m.b * p.x + m.d * p.y + m.f;
+    let x1 = m.a * q.x + m.c * q.y + m.e;
+    let y1 = m.b * q.x + m.d * q.y + m.f;
+    let whole = Seen { from: 0.0, to: 1.0 };
+    let s = narrowed(whole, x0, x1, view.left - nib.reach, view.right + nib.reach);
+    narrowed(s, y0, y1, view.top - nib.reach, view.bottom + nib.reach)
+}
+
+fn narrowed(s: Seen, a: f64, b: f64, low: f64, high: f64) -> Seen {
+    if a == b {
+        return if a < low || a > high { Seen { from: 1.0, to: 0.0 } } else { s };
+    }
+    let u = (low - a) / (b - a);
+    let v = (high - a) / (b - a);
+    let near = if u < v { u } else { v };
+    let far = if u < v { v } else { u };
+    Seen {
+        from: if near > s.from { near } else { s.from },
+        to: if far < s.to { far } else { s.to },
+    }
+}

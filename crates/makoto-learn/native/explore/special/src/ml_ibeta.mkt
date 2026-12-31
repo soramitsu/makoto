@@ -1,0 +1,420 @@
+use ml_erf::normal_start;
+use ml_exp::{exp, expm1};
+use ml_extended::{
+    complement,
+    exactly,
+    expm1_extended,
+    ln_extended,
+    log1p_extended,
+    negated,
+    rounded,
+    value,
+};
+use ml_gamma::{ln_beta_pair, ln_gamma_one, ln_gamma_pair, stirling};
+use ml_igamma::shape;
+use ml_log::{ln, log1p};
+use ml_real::{INFINITY, NAN, clamp, frexp, ldexp};
+use ml_special_tables::{ROOT_TAU_INVERSE, STIRLING_LARGE};
+use ml_sum::{fast_two_sum, pair_add, pair_div, pair_mul, pair_sqrt, two_sum};
+use ml_transition::{deviance, first_correction, middle, near_middle, scaled_odds_series};
+
+/// Below it an exponent belongs to the power series.
+const NEAR: f64 = 1.5;
+
+/// Above it the twentieth power of the skewness is close to the end of the range of binary64.
+const STEEP: f64 = 1e16;
+
+pub fn share(u: Pair, v: Pair) -> Share {
+    let n = pair_add(u, v);
+    Share { x: pair_div(u, n), y: pair_div(v, n) }
+}
+
+fn swapped(s: Share) -> Share {
+    Share { x: s.y, y: s.x }
+}
+
+/// The density, the deviance in its exponent and `a y - b x`.
+struct Density {
+    value: Tail,
+    deviance: Pair,
+    lead: Pair,
+    // The sum of Stirling's remainders for a and b, less that for a + b.
+    rest: Pair,
+}
+
+fn density(a: f64, b: f64, s: Share) -> Density {
+    let n = two_sum(a, b);
+    let lead = pair_add(pair_mul(exactly(a), s.y), negated(pair_mul(exactly(b), s.x)));
+    let e = pair_add(
+        deviance(exactly(a), pair_mul(n, s.x), lead),
+        deviance(exactly(b), pair_mul(n, s.y), negated(lead)),
+    );
+    let rest = pair_add(pair_add(stirling(exactly(a)), stirling(exactly(b))), negated(stirling(n)));
+    // The smaller of a and b times a number of at least 1/2.
+    let size = if a < b {
+        pair_mul(exactly(a), pair_div(exactly(b), n))
+    } else {
+        pair_mul(exactly(b), pair_div(exactly(a), n))
+    };
+    let root = pair_mul(pair_sqrt(size), Pair { hi: ROOT_TAU_INVERSE[0], lo: ROOT_TAU_INVERSE[1] });
+    Density {
+        value: Tail { log: negated(pair_add(e, rest)), factor: root },
+        deviance: e,
+        lead: lead,
+        rest: rest,
+    }
+}
+
+pub fn beta_density(a: f64, b: f64, s: Share) -> Tail {
+    density(a, b, s).value
+}
+
+/// `s(b + a) - s(b)` for Stirling's remainder `s` and `b >= 10`, as a divided difference.
+fn remainder_rise(b: f64, a: f64) -> f64 {
+    let t = 1.0 / b;
+    let u = 1.0 / (b + a);
+    let w = t * t;
+    let z = u * u;
+    let mut p: f64 = 0.0;
+    let mut q: f64 = 0.0;
+    for k in 0..7usize {
+        q = q * w + p;
+        p = p * z + STIRLING_LARGE[6 - k];
+    }
+    -(a * t * u) * (p + t * (t + u) * q)
+}
+
+pub fn ln_rise(b: f64, a: f64) -> Pair {
+    // Move b up to 10. `less` is the product of the 1 + a / (b + i), minus 1.
+    let mut c = exactly(b);
+    let mut less = exactly(0.0);
+    for _k in 0..10u32 {
+        if c.hi < 10.0 {
+            let r = pair_div(exactly(a), c);
+            less = pair_add(less, pair_add(r, pair_mul(less, r)));
+            c = pair_add(c, exactly(1.0));
+        }
+    }
+    // (c - 1/2) ln(1 + a / c) + a ln(c + a) - a.
+    let first = pair_mul(pair_add(c, exactly(-0.5)), log1p_extended(pair_div(exactly(a), c)));
+    let second = pair_mul(
+        exactly(a),
+        pair_add(ln_extended(pair_add(c, exactly(a))), exactly(-1.0)),
+    );
+    let above = pair_add(pair_add(first, second), exactly(remainder_rise(c.hi, a)));
+    pair_add(above, negated(log1p_extended(less)))
+}
+
+/// `ln(a beta(a, b))`, for small `a` with an error that is small also when compared with `a`.
+fn ln_scale(a: f64, b: f64) -> Pair {
+    if a >= NEAR {
+        return pair_add(ln_extended(exactly(a)), ln_beta_pair(a, b));
+    }
+    let g = if a <= 0.5 { ln_gamma_one(exactly(a)) } else { ln_gamma_pair(two_sum(1.0, a)) };
+    pair_add(g, negated(ln_rise(b, a)))
+}
+
+/// The sum over `n >= 1` of `(1 - b) (2 - b) .. (n - b) x^n / (n! (a + n))`, evaluated from its
+/// end as `r1 (1 / (a + 1) + r2 (1 / (a + 2) + ..))` with `rn = (n - b) x / n`.
+fn series(a: f64, b: f64, x: Pair) -> Pair {
+    let mut last: f64 = 5.0;
+    let mut size: f64 = 1.0;
+    for k in 1..90u32 {
+        let n = k as f64;
+        size = size * ((n - b) * x.hi / n);
+        if n > 5.0 {
+            last = n;
+            if f64_abs(size) < 2e-20 {
+                break;
+            }
+        }
+    }
+    let mut s: f64 = 0.0;
+    let mut n = last;
+    for _k in 0..90u32 {
+        if n > 5.0 {
+            s = (n - b) * x.hi / n * (1.0 / (a + n) + s);
+            n = n - 1.0;
+        }
+    }
+    let mut p = exactly(s);
+    for k in 0..5u32 {
+        let m = (5 - k) as f64;
+        let r = pair_div(pair_mul(two_sum(m, -b), x), exactly(m));
+        p = pair_mul(r, pair_add(pair_div(exactly(1.0), two_sum(a, m)), p));
+    }
+    p
+}
+
+/// A tail from `e^l = x^a / (a beta(a, b))` and `I = e^l (1 + rest)`.
+fn from_power(l: Pair, rest: Pair, upper: bool) -> Tail {
+    if !upper {
+        return Tail { log: l, factor: pair_add(exactly(1.0), rest) };
+    }
+    let less = expm1_extended(l);
+    let whole = pair_mul(pair_add(exactly(1.0), less), rest);
+    Tail { log: exactly(0.0), factor: negated(pair_add(less, whole)) }
+}
+
+/// The tails by the power series, for `a < 1.5`, `x <= 1/2` and `b x <= 1.5`.
+fn near_zero(a: f64, b: f64, x: Pair, upper: bool) -> Tail {
+    let l = pair_add(pair_mul(exactly(a), ln_extended(x)), negated(ln_scale(a, b)));
+    from_power(l, pair_mul(exactly(a), series(a, b, x)), upper)
+}
+
+/// How many steps of the fraction are taken with pairs.
+const PAIRS: u32 = 8;
+
+/// The sum of a fraction stops where a step changes it by less than `2^-60`. The steps after
+/// it add up to a few times as much.
+const ENOUGH: f64 = 8.673617379884035e-19;
+
+/// Step `n` of the fraction, `a1 / (b1 + a2 / (b2 + ..))` after `b0`.
+struct Step {
+    a: Pair,
+    b: Pair,
+}
+
+/// With `q = x / (a + 2 n - 1)` these are `(a + n - 1) (a + b + n - 1) n (b - n) q^2` and
+/// `n + n (b - n) q + (a + n) (lead + 1 + n (1 + y)) / (a + 2 n + 1)`.
+fn step(a: f64, b: f64, s: Share, lead: Pair, n: f64) -> Step {
+    let over = pair_mul(exactly(n), pair_add(exactly(1.0), s.y));
+    let last = pair_div(
+        pair_mul(two_sum(a, n), pair_add(pair_add(lead, exactly(1.0)), over)),
+        two_sum(a, 2.0 * n + 1.0),
+    );
+    if n == 0.0 {
+        return Step { a: exactly(0.0), b: last };
+    }
+    let q = pair_div(s.x, two_sum(a, 2.0 * n - 1.0));
+    let r = pair_mul(pair_mul(exactly(n), two_sum(b, -n)), q);
+    let all = pair_mul(pair_add(two_sum(a, b), exactly(n - 1.0)), q);
+    Step {
+        a: pair_mul(pair_mul(two_sum(a, n - 1.0), all), r),
+        b: pair_add(pair_add(exactly(n), r), last),
+    }
+}
+
+/// The reciprocal of the fraction from the step `PAIRS` on, by Steed's method, which turns it
+/// into a sum whose terms have a small relative error.
+fn end(a: f64, b: f64, x: f64, y: f64, lead: f64) -> f64 {
+    let c = a + b;
+    let mut n = PAIRS as f64;
+    let first = n * (b - n) * (x / (a + 2.0 * n - 1.0));
+    let mut last = 1.0
+        / (n + first + (a + n) * ((lead + 1.0 + n * (1.0 + y)) / (a + 2.0 * n + 1.0)));
+    let mut term = last;
+    let mut sum = last;
+    for _step in 0..400u32 {
+        n = n + 1.0;
+        let q = x / (a + 2.0 * n - 1.0);
+        let r = n * (b - n) * q;
+        let p = (a + n - 1.0) * ((c + n - 1.0) * q) * r * last;
+        last = 1.0 / (n + r + (a + n) * ((lead + 1.0 + n * (1.0 + y)) / (a + 2.0 * n + 1.0)) + p);
+        term = -(p * last) * term;
+        sum = sum + term;
+        if f64_abs(term) < ENOUGH * f64_abs(sum) {
+            break;
+        }
+    }
+    sum
+}
+
+/// `density / I` for `lead = a y - b x >= 0`.
+fn fraction(a: f64, b: f64, s: Share, lead: Pair) -> Pair {
+    let mut f = exactly(end(a, b, s.x.hi, s.y.hi, lead.hi));
+    let mut p = step(a, b, s, lead, PAIRS as f64).a;
+    for k in 0..PAIRS {
+        let t = step(a, b, s, lead, (PAIRS - 1 - k) as f64);
+        let q = pair_add(t.b, pair_mul(p, f));
+        f = if k + 1 < PAIRS { pair_div(exactly(1.0), q) } else { q };
+        p = t.a;
+    }
+    f
+}
+
+/// Whether the power series at 0 applies.
+fn close(a: f64, b: f64, x: f64) -> bool {
+    a < NEAR && x <= 0.5 && b * x <= 1.5
+}
+
+pub fn beta_tail(a: f64, b: f64, s: Share, upper: bool) -> Tail {
+    if s.x.hi <= 0.0 || s.y.hi <= 0.0 {
+        let one: bool = (s.x.hi <= 0.0) == upper;
+        return Tail { log: exactly(0.0), factor: exactly(if one { 1.0 } else { 0.0 }) };
+    }
+    if close(a, b, s.x.hi) {
+        return near_zero(a, b, s.x, upper);
+    }
+    if close(b, a, s.y.hi) {
+        return near_zero(b, a, s.y, !upper);
+    }
+    let p = density(a, b, s);
+    let above: bool = p.lead.hi < 0.0;
+    if near_middle(if a < b { a } else { b }, p.deviance) {
+        let s = (b - a) / f64_sqrt(a) / f64_sqrt(b);
+        // A power of two, so that no result with a factor of 1 has other bits with this one.
+        let w = if f64_abs(s) > STEEP { ldexp(1.0, 0 -% frexp(s).exponent) } else { 1.0 };
+        let g = scaled_odds_series(s, w);
+        // At most 2e300.
+        let part = pair_mul(exactly(a), pair_mul(exactly(b), two_sum(a, b)));
+        let first = first_correction(two_sum(b, -a), part);
+        return middle(p.deviance, above, (a + b) * w * w, &g, first, p.rest.hi, upper);
+    }
+    let f = if above {
+        fraction(b, a, swapped(s), negated(p.lead))
+    } else {
+        fraction(a, b, s, p.lead)
+    };
+    let t = Tail { log: p.value.log, factor: pair_div(p.value.factor, f) };
+    if above == upper { t } else { complement(t) }
+}
+
+pub fn beta_tail_near_zero(a: f64, b: f64, ln_x: Pair, upper: bool) -> Tail {
+    let l = pair_add(pair_mul(exactly(a), ln_x), negated(ln_scale(a, b)));
+    from_power(l, exactly(0.0), upper)
+}
+
+pub fn beta_density_near_zero(a: f64, b: f64, ln_x: Pair) -> Tail {
+    let l = pair_add(pair_mul(exactly(a), ln_x), negated(ln_beta_pair(a, b)));
+    Tail { log: l, factor: exactly(1.0) }
+}
+
+fn inside(a: f64, b: f64, x: f64) -> bool {
+    shape(a) && shape(b) && x >= 0.0 && x <= 1.0
+}
+
+pub fn beta_p(a: f64, b: f64, x: f64) -> f64 {
+    if !inside(a, b, x) {
+        return NAN;
+    }
+    rounded(beta_tail(a, b, Share { x: exactly(x), y: two_sum(1.0, -x) }, false))
+}
+
+pub fn beta_q(a: f64, b: f64, x: f64) -> f64 {
+    if !inside(a, b, x) {
+        return NAN;
+    }
+    rounded(beta_tail(a, b, Share { x: exactly(x), y: two_sum(1.0, -x) }, true))
+}
+
+/// The logarithm of a first guess for the odds, where the wanted tail is `e^l`.
+fn start(a: f64, b: f64, l: f64, upper: bool) -> f64 {
+    let other = log1p(-exp(l));
+    if a < NEAR {
+        // I is close to x^a / (a beta(a, b)).
+        let w = ((if upper { other } else { l }) + ln_scale(a, b).hi) / a;
+        if w < -0.7 && b * exp(w) < 1.0 {
+            return w - log1p(-exp(w));
+        }
+    }
+    if b < NEAR {
+        let w = ((if upper { l } else { other }) + ln_scale(b, a).hi) / b;
+        if w < -0.7 && a * exp(w) < 1.0 {
+            return log1p(-exp(w)) - w;
+        }
+    }
+    if a >= NEAR && b >= NEAR {
+        // Carter's approximation for the logarithm of a number with the F distribution.
+        let z = normal_start(l);
+        let c = 1.0 / (2.0 * a - 1.0);
+        let d = 1.0 / (2.0 * b - 1.0);
+        let h = 2.0 / (c + d);
+        let m = (z * z - 3.0) / 6.0;
+        let e = (c - d) * (m + 0.8333333333333334 - 2.0 / (3.0 * h));
+        let r = z * f64_sqrt(h + m) / h;
+        return ln(a / b) + 2.0 * (if upper { r - e } else { -r - e });
+    }
+    // The small end of a tail whose exponent is not small.
+    let w = if upper {
+        (l + ln(b) + ln_beta_pair(a, b).hi) / b
+    } else {
+        (l + ln(a) + ln_beta_pair(a, b).hi) / a
+    };
+    if w < -1e-300 {
+        let odds = w - ln(-expm1(w));
+        return if upper { -odds } else { odds };
+    }
+    ln(a / b)
+}
+
+/// The logarithm of the small end of the interval beyond which the tail lies, for `x` so small
+/// that `I` is `x^a / (a beta(a, b))`.
+fn power_law(a: f64, b: f64, l: Pair, upper: bool) -> Pair {
+    let p = if upper {
+        log1p_extended(negated(value(Tail { log: l, factor: exactly(1.0) })))
+    } else {
+        l
+    };
+    pair_div(pair_add(p, ln_scale(a, b)), exactly(a))
+}
+
+/// The odds at which the tail is `e^l`, for `l <= ln(1/2)` or a little more. The logarithm of
+/// the tail is a concave function of that of the odds, so Newton's method converges from every
+/// start. Near the solution each step takes the curvature into account, and the error of the
+/// last one is of third order.
+fn solve(a: f64, b: f64, l: Pair, upper: bool) -> Tail {
+    let mut w = start(a, b, l.hi, upper);
+    let sign = if upper { -1.0 } else { 1.0 };
+    for _step in 0..200u32 {
+        if w < -650.0 {
+            return Tail { log: power_law(a, b, l, upper), factor: exactly(1.0) };
+        }
+        if w > 650.0 {
+            return Tail { log: negated(power_law(b, a, l, !upper)), factor: exactly(1.0) };
+        }
+        let r = exp(w);
+        let s = share(exactly(r), exactly(1.0));
+        let t = beta_tail(a, b, s, upper);
+        let p = density(a, b, s);
+        let miss = pair_add(pair_add(t.log, ln_extended(t.factor)), negated(l)).hi;
+        // The tail divided by the density.
+        let m = exp(pair_add(t.log, negated(p.value.log)).hi) * (t.factor.hi / p.value.factor.hi);
+        let u = sign * m * miss;
+        let bend = 0.5 * (p.lead.hi - sign / m) * u * u;
+        // For small `a` and `b` the step is much larger than the miss.
+        if f64_abs(miss) < 1e-7 && f64_abs(u) < 1e-6 {
+            let d = -u - bend;
+            return Tail { log: exactly(0.0), factor: fast_two_sum(r, r * (d + 0.5 * d * d)) };
+        }
+        let change = -u - (if f64_abs(miss) < 0.5 { bend } else { 0.0 });
+        w = w + clamp(change, -4.0, 4.0);
+    }
+    Tail { log: exactly(0.0), factor: exactly(exp(w)) }
+}
+
+pub fn beta_quantile(a: f64, b: f64, p: Pair, rest: Pair, upper: bool) -> Tail {
+    if p.hi <= 0.0 || rest.hi <= 0.0 {
+        let odds = if (p.hi <= 0.0) == upper { INFINITY } else { 0.0 };
+        return Tail { log: exactly(0.0), factor: exactly(odds) };
+    }
+    // The smaller probability decides.
+    if p.hi <= 0.5 {
+        solve(a, b, ln_extended(p), upper)
+    } else {
+        solve(a, b, ln_extended(rest), !upper)
+    }
+}
+
+fn inverse(a: f64, b: f64, p: f64, upper: bool) -> f64 {
+    if !inside(a, b, p) {
+        return NAN;
+    }
+    let r = beta_quantile(a, b, exactly(p), two_sum(1.0, -p), upper);
+    if r.log.hi > 0.0 || r.factor.hi > 1e200 {
+        return 1.0;
+    }
+    if r.log.hi < 0.0 || r.factor.hi < 1e-200 {
+        return rounded(r);
+    }
+    let x = share(r.factor, exactly(1.0)).x;
+    x.hi + x.lo
+}
+
+pub fn beta_p_inv(a: f64, b: f64, p: f64) -> f64 {
+    inverse(a, b, p, false)
+}
+
+pub fn beta_q_inv(a: f64, b: f64, q: f64) -> f64 {
+    inverse(a, b, q, true)
+}

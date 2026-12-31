@@ -1,0 +1,481 @@
+use ml_diagram::{has_room, inside};
+use ml_diagram_curve::{boxed, clock, on_clock, sector, sweep};
+use ml_diagram_place::{crowd, take, take_disc};
+use ml_diagram_text::{Type, small_type};
+use ml_geometry::{Point, Rect, level, point, quarter};
+use ml_order_links::{nth, real, set_real};
+use ml_paint::{Rgba, outlined, pen};
+use ml_path::Path;
+use ml_plot_flow::{Arrange, band_color, thing_color};
+use ml_plot_flow_names::{Most, Seat, name_beside, name_size};
+use ml_plot_flow_ports::{Ports, Ties, ports, ties};
+use ml_real::{clamp, max, min};
+use ml_sort::argsort;
+use ml_vec::{filled, push};
+
+fn is_untangled(o: &FlowOptions) -> bool {
+    match o.arrange {
+        Arrange::Untangled => true,
+        Arrange::Given => false,
+    }
+}
+
+fn has_flow(p: &Ports, i: usize) -> bool {
+    i < p.used.len() && p.used[i]
+}
+
+fn sum_of(xs: &[f64]) -> f64 {
+    let mut sum: f64 = 0.0;
+    for i in 0..xs.len() {
+        sum += xs[i];
+    }
+    sum
+}
+
+/// Where each thing begins, if they stand in their order from `first` on, `gap` apart, and a total of 1 has the length `scale`.
+fn begins(n: usize, p: &Ports, first: f64, gap: f64, scale: f64) -> Result<Vec<f64>, Error>
+    uses alloc
+{
+    let mut out = filled(n, 0.0)?;
+    let mut at = first;
+    for k in 0..p.order.len() {
+        let i = p.order[k];
+        set_real(&mut out, i, at);
+        at += real(&p.totals, i) * scale + gap;
+    }
+    Ok(out)
+}
+
+/// The bands from the longest to the shortest by a measure.
+fn falling(xs: &[f64]) -> Result<Vec<usize>, Error>
+    uses alloc
+{
+    let mut keys: Vec<i64> = vec_new();
+    for k in 0..xs.len() {
+        push(&mut keys, ml_real::order_key(0.0 - xs[k]))?;
+    }
+    argsort(&keys)
+}
+
+/// The colour of a band: that of a flow in the direction of its larger one.
+fn tie_color(o: &FlowOptions, t: &Ties, k: usize) -> Rgba {
+    let a = nth(&t.from, k);
+    let b = nth(&t.to, k);
+    if real(&t.starts, k) >= real(&t.ends, k) { band_color(&o, a, b) } else { band_color(&o, b, a) }
+}
+
+/// The number of a thing: its total in the unit of the flows.
+fn number_of(t: &Ties, p: &Ports, i: usize) -> f64 {
+    real(&p.totals, i) * t.unit
+}
+
+pub fn chord(fonts: &[Loaded], f: &Flows, title: &[u8], o: &FlowOptions) -> Result<Sheet, Error> {
+    let t = ties(&f, o.directed)?;
+    let n = f.names.len();
+    let p = ports(n, &t, is_untangled(&o))?;
+    let mut s = Sheet::new(&o.theme);
+    let area = ml_diagram_key::title(&mut s, &fonts, inside(&o.theme), &title)?;
+    if !has_room(area) {
+        return Err(Error::Limit);
+    }
+    let ty = small_type(&fonts, &o.theme, o.markup);
+    let count = p.order.len() as% f64;
+    let gap = if count < 2.0 { 0.0 } else { min(0.01, 0.2 / count) };
+    let scale = (1.0 - gap * count) / sum_of(&p.totals);
+    let from = begins(n, &p, 0.5 * gap, gap, scale)?;
+    let most = Most { wide: 0.24 * (area.right - area.left), high: 2.4 * ty.size };
+    let r = radius_for(&fonts, ty, &f, &t, &p, &from, scale, area, most, &o)?;
+    if r < 2.0 * ty.size {
+        return Err(Error::Limit);
+    }
+    let middle = point(0.5 * (area.left + area.right), 0.5 * (area.bottom + area.top));
+    let ring = clamp(0.07 * r, 2.0, 1.5 * ty.size);
+    draw_chords(&mut s, &t, &p, &from, scale, middle, r - ring, &o)?;
+    let mut page = crowd(area, 10.0)?;
+    take_disc(&mut page, middle.x, middle.y, r)?;
+    for k in 0..p.order.len() {
+        let i = p.order[k];
+        let u = real(&from, i);
+        if real(&p.totals, i) > 0.0 {
+            let mut path = Path::new();
+            sector(&mut path, middle, r - ring, r, u, u + real(&p.totals, i) * scale);
+            s.scene.draw(&path, ml_paint::fill(thing_color(&o, i)));
+        }
+    }
+    let largest = falling(&p.totals)?;
+    for k in 0..largest.len() {
+        let i = nth(&largest, k);
+        if i < f.names.len() && has_flow(&p, i) {
+            let u = real(&from, i) + 0.5 * real(&p.totals, i) * scale;
+            let seat = Seat {
+                at: on_clock(middle, r + 0.4 * ty.size, u),
+                out: clock(u),
+                upward: false,
+            };
+            name_beside(
+                &mut s,
+                &mut page,
+                &fonts,
+                ty,
+                &f.names[i],
+                number_of(&t, &p, i),
+                i,
+                seat,
+                most,
+                &o,
+            )?;
+        }
+    }
+    s.sound()?;
+    Ok(s)
+}
+
+/// The largest radius with which all names have room beside the circle, but at least six tenths of what it would be without names.
+fn radius_for(
+    fonts: &[Loaded],
+    ty: Type,
+    f: &Flows,
+    t: &Ties,
+    p: &Ports,
+    from: &[f64],
+    scale: f64,
+    area: Rect,
+    most: Most,
+    o: &FlowOptions,
+) -> Result<f64, Error>
+    uses alloc
+{
+    let wide = 0.5 * (area.right - area.left);
+    let high = 0.5 * (area.top - area.bottom);
+    let mut r = min(wide, high);
+    let least = 0.6 * r;
+    let gap = 0.4 * ty.size;
+    for i in 0..f.names.len() {
+        if has_flow(&p, i) && f.names[i].len() > 0 {
+            let d = clock(real(&from, i) + 0.5 * real(&p.totals, i) * scale);
+            let b = name_size(&fonts, ty, &f.names[i], number_of(&t, &p, i), most, &o)?;
+            let c = f64_abs(d.cos);
+            let e = f64_abs(d.sin);
+            // How far the middle of the name is from the circle.
+            let far = gap + 0.5 * (c * b.wide + e * b.high);
+            if c > 1e-6 {
+                r = min(r, (wide - 0.5 * b.wide) / c - far);
+            }
+            if e > 1e-6 {
+                r = min(r, (high - 0.5 * b.high) / e - far);
+            }
+        }
+    }
+    Ok(max(r, least))
+}
+
+fn draw_chords(
+    s: &mut Sheet,
+    t: &Ties,
+    p: &Ports,
+    from: &[f64],
+    scale: f64,
+    middle: Point,
+    r: f64,
+    o: &FlowOptions,
+) -> Result<(), Error>
+    uses alloc
+{
+    let mut thick: Vec<f64> = vec_new();
+    for k in 0..t.starts.len() {
+        push(&mut thick, max(t.starts[k], real(&t.ends, k)))?;
+    }
+    let order = falling(&thick)?;
+    let near = 0.985 * r;
+    let far = if o.directed { 0.93 * r } else { near };
+    for at in 0..order.len() {
+        let k = order[at];
+        let a0 = real(&from, nth(&t.from, k)) + scale * real(&p.at, 2 *% k);
+        let b0 = real(&from, nth(&t.to, k)) + scale * real(&p.at, 2 *% k +% 1);
+        let a1 = a0 + scale * real(&t.starts, k);
+        let b1 = b0 + scale * real(&t.ends, k);
+        let mut path = Path::new();
+        sweep(&mut path, middle, near, a0, a1, false);
+        through(&mut path, middle, on_clock(middle, near, a1), on_clock(middle, far, b0));
+        sweep(&mut path, middle, far, b0, b1, true);
+        through(&mut path, middle, on_clock(middle, far, b1), on_clock(middle, near, a0));
+        path.close();
+        let line = min(0.4, 0.15 * TAU_OF * near * scale * real(&thick, k));
+        s.scene.draw(&path, outlined(tie_color(&o, &t, k), pen(s.theme.paper, line)));
+    }
+    Ok(())
+}
+
+const TAU_OF: f64 = 6.283185307179586;
+
+/// Continue a path from `a` to `b` by the curve of second degree whose arms meet in the middle of the circle.
+fn through(path: &mut Path, middle: Point, a: Point, b: Point)
+    uses alloc
+{
+    let third = 1.0 / 3.0;
+    path.curve_to(
+        a.x + 2.0 * third * (middle.x - a.x),
+        a.y + 2.0 * third * (middle.y - a.y),
+        b.x + 2.0 * third * (middle.x - b.x),
+        b.y + 2.0 * third * (middle.y - b.y),
+        b.x,
+        b.y,
+    );
+}
+
+// Arcs on a line
+
+/// The line of an arc diagram.
+#[derive(Copy)]
+struct Line {
+    left: f64,
+    y: f64,
+    thick: f64,
+    scale: f64,
+    gap: f64,
+    /// The height of an arc as a part of half its length.
+    flat: f64,
+}
+
+pub fn arcs(fonts: &[Loaded], f: &Flows, title: &[u8], o: &FlowOptions) -> Result<Sheet, Error> {
+    let t = ties(&f, o.directed)?;
+    let n = f.names.len();
+    let p = ports(n, &t, is_untangled(&o))?;
+    let mut s = Sheet::new(&o.theme);
+    let area = ml_diagram_key::title(&mut s, &fonts, inside(&o.theme), &title)?;
+    let ty = small_type(&fonts, &o.theme, o.markup);
+    let count = p.order.len() as% f64;
+    let wide = area.right - area.left;
+    let high = area.top - area.bottom;
+    if !has_room(area) || high < 5.0 * ty.size {
+        return Err(Error::Limit);
+    }
+    let gap = if count < 2.0 { 0.0 } else { min(1.2 * ty.size, 0.35 * wide / (count - 1.0)) };
+    let scale = (wide - gap * (count - 1.0)) / sum_of(&p.totals);
+    let upward = one_is_wider(&fonts, ty, &f, &p, &t, scale, gap, &o)?;
+    let below = names_height(&fonts, ty, &f, &p, &t, scale, gap, 0.4 * high, upward, &o)?;
+    let thick = 0.8 * ty.size;
+    let mut l = Line {
+        left: area.left,
+        y: area.bottom + below + 0.4 * ty.size,
+        thick: thick,
+        scale: scale,
+        gap: gap,
+        flat: 1.0,
+    };
+    let from = begins(n, &p, l.left, gap, scale)?;
+    let feet = feet_of(&t, &p, &from, scale)?;
+    let stand = if o.directed { 0.5 * ty.size } else { 0.0 };
+    let room = area.top - l.y - l.thick - 1.0 - stand;
+    let longest = widest_arc(&feet);
+    if !(room > 0.0) {
+        return Err(Error::Limit);
+    }
+    l.flat = if longest > room { room / longest } else { 1.0 };
+    draw_arcs(&mut s, &t, &feet, l, stand, &o)?;
+    let mut page = crowd(area, 10.0)?;
+    for k in 0..p.order.len() {
+        let i = p.order[k];
+        let x = real(&from, i);
+        let own = Rect {
+            left: x,
+            bottom: l.y,
+            right: x + scale * real(&p.totals, i),
+            top: l.y + l.thick,
+        };
+        if real(&p.totals, i) > 0.0 {
+            let outline = boxed(own);
+            s.scene.draw(&outline, ml_paint::fill(thing_color(&o, i)));
+        }
+    }
+    let bar = ml_diagram::Quad {
+        corner: point(area.left, l.y),
+        width: wide,
+        height: l.thick,
+        turn: level(),
+    };
+    take(&mut page, bar, false)?;
+    let largest = falling(&p.totals)?;
+    for k in 0..largest.len() {
+        let i = nth(&largest, k);
+        if i < f.names.len() && has_flow(&p, i) {
+            let own = scale * real(&p.totals, i);
+            let seat = Seat {
+                at: point(real(&from, i) + 0.5 * own, l.y - 0.35 * ty.size),
+                out: quarter(3),
+                upward: upward,
+            };
+            let most = if upward {
+                Most { wide: below, high: own + gap }
+            } else {
+                Most { wide: own + 0.9 * gap, high: 3.6 * ty.size }
+            };
+            name_beside(
+                &mut s,
+                &mut page,
+                &fonts,
+                ty,
+                &f.names[i],
+                number_of(&t, &p, i),
+                i,
+                seat,
+                most,
+                &o,
+            )?;
+        }
+    }
+    s.sound()?;
+    Ok(s)
+}
+
+/// Whether a name on one line is wider than its thing and the gap beside it.
+fn one_is_wider(
+    fonts: &[Loaded],
+    ty: Type,
+    f: &Flows,
+    p: &Ports,
+    t: &Ties,
+    scale: f64,
+    gap: f64,
+    o: &FlowOptions,
+) -> Result<bool, Error>
+    uses alloc
+{
+    let free = Most { wide: 1e6, high: 1e6 };
+    for i in 0..f.names.len() {
+        if has_flow(&p, i) && f.names[i].len() > 0 {
+            let b = name_size(&fonts, ty, &f.names[i], number_of(&t, &p, i), free, &o)?;
+            if b.wide > scale * real(&p.totals, i) + 0.9 * gap {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
+}
+
+/// The height that the names take, up to `limit`.
+fn names_height(
+    fonts: &[Loaded],
+    ty: Type,
+    f: &Flows,
+    p: &Ports,
+    t: &Ties,
+    scale: f64,
+    gap: f64,
+    limit: f64,
+    upward: bool,
+    o: &FlowOptions,
+) -> Result<f64, Error>
+    uses alloc
+{
+    let mut most: f64 = 0.0;
+    for i in 0..f.names.len() {
+        if has_flow(&p, i) && f.names[i].len() > 0 {
+            let own = scale * real(&p.totals, i) + gap;
+            let room = Most { wide: limit, high: if upward { own } else { 3.6 * ty.size } };
+            let b = name_size(&fonts, ty, &f.names[i], number_of(&t, &p, i), room, &o)?;
+            most = max(most, if upward { b.wide } else { b.high });
+        }
+    }
+    Ok(min(most * 1.0001, limit))
+}
+
+/// The two feet of an arc, from the left to the right on the line, and whether the left one is the end that a flow leaves.
+#[derive(Copy)]
+struct Feet {
+    a0: f64,
+    a1: f64,
+    b0: f64,
+    b1: f64,
+    forward: bool,
+}
+
+fn feet_of(t: &Ties, p: &Ports, from: &[f64], scale: f64) -> Result<Vec<Feet>, Error>
+    uses alloc
+{
+    let mut out: Vec<Feet> = vec_new();
+    for k in 0..t.from.len() {
+        let a = real(&from, t.from[k]) + scale * real(&p.at, 2 *% k);
+        let b = real(&from, nth(&t.to, k)) + scale * real(&p.at, 2 *% k +% 1);
+        let x = scale * real(&t.starts, k);
+        let y = scale * real(&t.ends, k);
+        push(
+            &mut out,
+            if a <= b {
+                Feet { a0: a, a1: a + x, b0: b, b1: b + y, forward: true }
+            } else {
+                Feet { a0: b, a1: b + y, b0: a, b1: a + x, forward: false }
+            },
+        )?;
+    }
+    Ok(out)
+}
+
+/// Half the length of the longest arc.
+fn widest_arc(all: &[Feet]) -> f64 {
+    let mut most: f64 = 0.0;
+    for k in 0..all.len() {
+        most = max(most, 0.5 * (all[k].b1 - all[k].a0));
+    }
+    most
+}
+
+fn draw_arcs(s: &mut Sheet, t: &Ties, all: &[Feet], l: Line, stand: f64, o: &FlowOptions) -> Result<
+    (),
+    Error,
+>
+    uses alloc
+{
+    let mut spans: Vec<f64> = vec_new();
+    for k in 0..all.len() {
+        push(&mut spans, all[k].b1 - all[k].a0)?;
+    }
+    let order = falling(&spans)?;
+    // A line of the paper between the boxes and the arcs.
+    let low = l.y + l.thick + 1.0;
+    for at in 0..order.len() {
+        let k = order[at];
+        if k < all.len() {
+            let e = all[k];
+            let mut path = Path::new();
+            half_ring(&mut path, e, low, stand, l.flat);
+            let thin = min(e.a1 - e.a0, e.b1 - e.b0);
+            let line = min(0.4, 0.15 * max(thin, 0.0));
+            s.scene.draw(&path, outlined(tie_color(&o, &t, k), pen(s.theme.paper, line)));
+        }
+    }
+    Ok(())
+}
+
+/// A band on two feet. Both of its edges are half ellipses of the same flatness that begin `stand` above the line `low`. The foot of the
+/// end that a flow leaves goes down to the line.
+fn half_ring(path: &mut Path, e: Feet, low: f64, stand: f64, flat: f64)
+    uses alloc
+{
+    let y = low + stand;
+    path.move_to(e.a0, y);
+    over(&mut path, e.a0, e.b1, y, flat);
+    if stand > 0.0 && !e.forward {
+        path.line_to(e.b1, low);
+        path.line_to(e.b0, low);
+    }
+    path.line_to(e.b0, y);
+    over(&mut path, e.b0, e.a1, y, flat);
+    if stand > 0.0 && e.forward {
+        path.line_to(e.a1, low);
+        path.line_to(e.a0, low);
+    }
+    path.close();
+}
+
+/// Continue a path from `(x0, y)` to `(x1, y)` over half an ellipse, in two cubic pieces that leave it by less than 0.0003 of its half axes.
+fn over(path: &mut Path, x0: f64, x1: f64, y: f64, flat: f64)
+    uses alloc
+{
+    let rx = 0.5 * (x1 - x0);
+    let ry = f64_abs(rx) * flat;
+    let m = 0.5 * (x0 + x1);
+    let k: f64 = 0.5522847498307936;
+    path.curve_to(x0, y + k * ry, m - k * rx, y + ry, m, y + ry);
+    path.curve_to(m + k * rx, y + ry, x1, y + k * ry, x1, y);
+}

@@ -1,0 +1,116 @@
+use ml_font_encoding::decode;
+
+pub fn put_escaped(b: &mut Buffer, s: &[u8], fixed: bool) {
+    let mut at: usize = 0;
+    while at < s.len()
+        invariant b.data.len() >= old(b).data.len()
+        decreases s.len() - at
+    {
+        let x = s[at];
+        let mut next = at + 1;
+        if !fixed && (x == 9 || x == 10) {
+            b.byte(x);
+        } else if x < 32 {
+            b.byte(63);
+        } else if x == 32 && fixed && is_loose(&s, at) {
+            b.byte(0xC2);
+            b.byte(0xA0);
+        } else if x == 38 {
+            b.text("&amp;");
+        } else if x == 60 {
+            b.text("&lt;");
+        } else if x == 62 {
+            b.text("&gt;");
+        } else if x < 128 {
+            b.byte(x);
+        } else {
+            match decode(&s, at) {
+                Ok(d) => {
+                    if d.scalar == 0xFFFE || d.scalar == 0xFFFF {
+                        b.byte(63);
+                    } else {
+                        b.text(&s[at..d.next]);
+                    }
+                    next = d.next;
+                }
+                Err(_) => {
+                    b.byte(0xEF);
+                    b.byte(0xBF);
+                    b.byte(0xBD);
+                }
+            }
+        }
+        at = next;
+    }
+}
+
+/// Whether what stands at `i` is at an end or follows a space.
+fn is_loose(s: &[u8], i: usize) -> bool {
+    if i == 0 || i >= s.len() {
+        return true;
+    }
+    s.len() - i == 1 || s[i - 1] == 32
+}
+
+pub fn put_family(b: &mut Buffer, face: Face) {
+    match face {
+        Face::Helvetica => put_sans(&mut b),
+        Face::HelveticaBold => put_sans(&mut b),
+        Face::HelveticaOblique => put_sans(&mut b),
+        Face::HelveticaBoldOblique => put_sans(&mut b),
+        Face::TimesRoman => put_serif(&mut b),
+        Face::TimesBold => put_serif(&mut b),
+        Face::TimesItalic => put_serif(&mut b),
+        Face::TimesBoldItalic => put_serif(&mut b),
+        Face::Courier => put_mono(&mut b),
+        Face::CourierBold => put_mono(&mut b),
+        Face::CourierOblique => put_mono(&mut b),
+        Face::CourierBoldOblique => put_mono(&mut b),
+        Face::Symbol => b.text("Symbol,Standard Symbols PS,Times New Roman,serif"),
+    }
+}
+
+fn put_sans(b: &mut Buffer)
+    uses alloc
+    ensures b.data.len() >= old(b).data.len()
+{
+    b.text("Helvetica,Arial,Liberation Sans,Nimbus Sans,sans-serif");
+}
+
+fn put_serif(b: &mut Buffer)
+    uses alloc
+    ensures b.data.len() >= old(b).data.len()
+{
+    b.text("Times,Times New Roman,Liberation Serif,Nimbus Roman,serif");
+}
+
+fn put_mono(b: &mut Buffer)
+    uses alloc
+    ensures b.data.len() >= old(b).data.len()
+{
+    b.text("Courier,Courier New,Liberation Mono,Nimbus Mono PS,monospace");
+}
+
+pub fn is_bold(face: Face) -> bool {
+    match face {
+        Face::HelveticaBold => true,
+        Face::HelveticaBoldOblique => true,
+        Face::TimesBold => true,
+        Face::TimesBoldItalic => true,
+        Face::CourierBold => true,
+        Face::CourierBoldOblique => true,
+        _ => false,
+    }
+}
+
+pub fn is_slanted(face: Face) -> bool {
+    match face {
+        Face::HelveticaOblique => true,
+        Face::HelveticaBoldOblique => true,
+        Face::TimesItalic => true,
+        Face::TimesBoldItalic => true,
+        Face::CourierOblique => true,
+        Face::CourierBoldOblique => true,
+        _ => false,
+    }
+}

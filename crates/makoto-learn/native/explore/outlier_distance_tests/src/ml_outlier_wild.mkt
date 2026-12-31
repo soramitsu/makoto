@@ -1,0 +1,92 @@
+use ml_draw::normal;
+use ml_matrix::{Matrix, is_valid, put, zeros};
+use ml_outlier::Cut;
+use ml_outlier_robust::{Robust, robust};
+use ml_outlier_samples::pick;
+use ml_outlier_search::Search;
+use ml_outlier_text::same_counts;
+use ml_random::{Rng, seeded};
+
+/// `rows` rows that share a part, of which the first `many` have `wild` or its negative in every
+/// column.
+fn table_with(rows: usize, cols: usize, many: usize, wild: f64, r: &mut Rng) -> Result<
+    Matrix,
+    Error,
+>
+    uses alloc
+{
+    let mut x = zeros(rows, cols)?;
+    for i in 0..rows {
+        let common = normal(&mut r);
+        for j in 0..cols {
+            let own = normal(&mut r);
+            let far = if j % 3 == 1 { -wild } else { wild };
+            if is_valid(&x) && i < x.rows && j < x.cols {
+                put(&mut x, i, j, if i < many { far } else { own + 0.5 * common });
+            }
+        }
+    }
+    Ok(x)
+}
+
+/// Whether the rows from `many` have the same scores to the bit.
+fn same_rest(a: &[f64], b: &[f64], many: usize) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    for i in 0..a.len() {
+        if i < b.len() && i >= many && f64_to_bits(a[i]) != f64_to_bits(b[i]) {
+            return false;
+        }
+    }
+    true
+}
+
+fn all_flagged(flags: &[bool], many: usize) -> bool {
+    if flags.len() < many {
+        return false;
+    }
+    for i in 0..flags.len() {
+        if i < many && !flags[i] {
+            return false;
+        }
+    }
+    true
+}
+
+fn answer(rows: usize, cols: usize, many: usize, wild: f64, k: usize) -> Result<Robust, Error>
+    uses alloc
+{
+    let mut g = seeded(k as u64 +% 90000);
+    let x = table_with(rows, cols, many, wild, &mut g)?;
+    let config = Search { size: 0, starts: 50, kept: 5, limit: 200 };
+    robust(&x, &config, Cut::Each(0.025), &mut g)
+}
+
+pub fn wild_rows(r: &mut Report, count: usize, mild: f64) -> Result<(), Error> {
+    let wilds = [1e10f64, 1e17, 3.4e38, 1e155, 1e200, 1e300, 1.7976931348623157e308];
+    for k in 0..count {
+        let mut g = seeded(k as u64 +% 80000);
+        let more = pick(&mut g, 60);
+        let rows = more +% 40;
+        let cols = 1 + k % 5;
+        let few = pick(&mut g, 4);
+        let many = few +% 1;
+        let a = answer(rows, cols, many, mild, k)?;
+        r.expect("wild rows are flagged", all_flagged(&a.flagged.flags, many));
+        for i in 0..7usize {
+            let b = answer(rows, cols, many, wilds[i], k)?;
+            r.expect("wilder rows are flagged", all_flagged(&b.flagged.flags, many));
+            r.expect("the same rows beside wilder ones", same_counts(&a.subset, &b.subset));
+            r.expect(
+                "the same scores beside wilder rows",
+                same_rest(&a.flagged.scores, &b.flagged.scores, many),
+            );
+            r.expect(
+                "the same flags beside wilder rows",
+                same_counts(&a.flagged.rows, &b.flagged.rows),
+            );
+        }
+    }
+    Ok(())
+}

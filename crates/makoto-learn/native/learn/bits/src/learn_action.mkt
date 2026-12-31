@@ -1,0 +1,384 @@
+use learn_bit_tree::{check, layout};
+use learn_failure::{made, plain, put, refuse};
+use learn_bits_words::{copy, words};
+use learn_discover::learn;
+use learn_config::{Architecture, Config, Objective};
+use learn_model::Model;
+use learn_sample::{Bounds, Sample};
+
+/// Whether a test holds, or `None` when `row` lacks its column.
+fn evaluate(t: Test, row: &[u64]) -> Option<bool> {
+    match t {
+        Test::Bit(b) => {
+            if b.column >= row.len() || b.bit >= 64 {
+                return None;
+            }
+            Some((row[b.column] >> b.bit) & 1 != 0)
+        }
+        Test::AtLeast { column, value } => {
+            if column >= row.len() {
+                return None;
+            }
+            Some(row[column] >= value)
+        }
+    }
+}
+
+impl Action {
+    pub fn predict(&self, row: &[u64]) -> Option<u64> {
+        let mut at: usize = 0;
+        // A path has no more nodes than the tree.
+        for _ in 0..self.nodes.len() {
+            if at >= self.nodes.len() {
+                return None;
+            }
+            match self.nodes[at] {
+                ActionNode::Leaf(label) => {
+                    return Some(label);
+                }
+                ActionNode::Split { test, low, high } => {
+                    at = if evaluate(test, &row)? { high } else { low };
+                }
+            }
+        }
+        None
+    }
+
+    pub fn same(&self, other: &Action) -> bool {
+        if self.nodes.len() != other.nodes.len() {
+            return false;
+        }
+        for i in 0..self.nodes.len() {
+            if self.nodes[i] != other.nodes[i] {
+                return false;
+            }
+        }
+        true
+    }
+
+    pub fn copied(&self) -> Result<Action, Failure> {
+        match copy(&self.nodes) {
+            Ok(v) => Ok(Action { nodes: v }),
+            Err(e) => Err(e),
+        }
+    }
+}
+
+// Candidate tests
+
+/// Every set bit of `x` and all below the highest, so bit i means x >= 2^i.
+fn thermometer(x: u64) -> u64 {
+    let mut y: u64 = x;
+    y = y | (y >> 1);
+    y = y | (y >> 2);
+    y = y | (y >> 4);
+    y = y | (y >> 8);
+    y = y | (y >> 16);
+    y | (y >> 32)
+}
+
+/// Set the bits of `x` in one word of a record. A position past the end is ignored.
+fn blend(out: &mut [u64], at: usize, x: u64)
+    ensures out.len() == old(out).len()
+{
+    if at < out.len() {
+        out[at] = out[at] | x;
+    }
+}
+
+/// Write a thermometer word for each column in `counters`.
+fn thermometers(row: &[u64], counters: &[usize], out: &mut [u64])
+    ensures out.len() == old(out).len()
+{
+    for i in 0..counters.len()
+        invariant out.len() == old(out).len()
+    {
+        if counters[i] < row.len() {
+            blend(&mut out, i, thermometer(row[counters[i]]));
+        }
+    }
+}
+
+/// Write all fields of a record next to each other, from word `first` on.
+fn squeeze(row: &[u64], widths: &[u32], first: usize, out: &mut [u64])
+    requires widths.len() == row.len()
+    ensures out.len() == old(out).len()
+{
+    let mut at: usize = first;
+    let mut shift: u32 = 0;
+    for c in 0..row.len()
+        invariant out.len() == old(out).len()
+        invariant shift < 64
+    {
+        blend(&mut out, at, row[c] <<% shift);
+        let width: u32 = if widths[c] < 64 { widths[c] } else { 64 };
+        let end: u32 = shift + width;
+        if end > 64 {
+            blend(&mut out, at +% 1, row[c] >> (64 - shift));
+        }
+        if end >= 64 {
+            at = at +% 1;
+            shift = end - 64;
+        } else {
+            shift = end;
+        }
+    }
+}
+
+/// The records that the discovery reads: `size` words each, thermometers first.
+fn records(rows: &[Vec<u64>], widths: &[u32], counters: &[usize], size: usize) -> Result<
+    Vec<Vec<u64>>,
+    Failure,
+>
+    uses alloc
+{
+    let mut packed: Vec<Vec<u64>> = vec_new();
+    for i in 0..rows.len() {
+        if rows[i].len() != widths.len() {
+            return Err(plain(Error::Shape));
+        }
+        let mut data = made(size, 0u64)?;
+        thermometers(&rows[i], &counters, &mut data);
+        squeeze(&rows[i], &widths, counters.len(), &mut data);
+        put(&mut packed, data)?;
+    }
+    Ok(packed)
+}
+
+fn wide_columns(widths: &[u32]) -> Result<Vec<usize>, Failure>
+    uses alloc
+{
+    let mut counters: Vec<usize> = vec_new();
+    for c in 0..widths.len() {
+        if widths[c] == 64 {
+            put(&mut counters, c)?;
+        }
+    }
+    Ok(counters)
+}
+
+fn plain_tests(active: &[Bit]) -> Result<Vec<Test>, Failure>
+    uses alloc
+{
+    let mut tests: Vec<Test> = vec_new();
+    for i in 0..active.len() {
+        put(&mut tests, Test::Bit(active[i]))?;
+    }
+    Ok(tests)
+}
+
+/// The test of the original record that bit `b` of a packed one stands for. `raw` lists the
+/// bits of the original.
+fn original(b: Bit, counters: &[usize], raw: &[Bit]) -> Option<Test> {
+    if b.bit >= 64 {
+        return None;
+    }
+    if b.column < counters.len() {
+        return Some(Test::AtLeast { column: counters[b.column], value: 1u64 <<% b.bit });
+    }
+    let at: usize = (b.column - counters.len()) *% 64 +% (b.bit as usize);
+    if at >= raw.len() {
+        return None;
+    }
+    Some(Test::Bit(raw[at]))
+}
+
+fn originals(active: &[Bit], counters: &[usize], raw: &[Bit]) -> Result<Vec<Test>, Failure>
+    uses alloc
+{
+    let mut tests: Vec<Test> = vec_new();
+    for i in 0..active.len() {
+        match original(active[i], &counters, &raw) {
+            Some(t) => {
+                put(&mut tests, t)?;
+            }
+            None => {
+                return Err(plain(Error::Shape));
+            }
+        }
+    }
+    Ok(tests)
+}
+
+/// The candidate tests on which the labels depend.
+///
+/// Prepend one thermometer word per 64-bit field. Bit i means x >= 2^i. Prefer these monotone
+/// tests on ties. Pack the original fields together so a record of booleans or bytes doesn't
+/// need a second wide allocation.
+fn support(rows: &[Vec<u64>], widths: &[u32], labels: &[u64]) -> Result<Vec<Test>, Failure>
+    uses alloc
+{
+    let counters = wide_columns(&widths)?;
+    if counters.len() == 0 {
+        let graph = learn(&rows, &widths, &labels, 8)?;
+        let active = graph.active()?;
+        return plain_tests(&active);
+    }
+    check(&rows, &widths, &labels, 8)?;
+    let raw = layout(&widths)?;
+    if raw.len() > 8388608 || counters.len() > 131072 {
+        return Err(plain(Error::Shape));
+    }
+    let size: usize = counters.len() + words(raw.len());
+    let packed = records(&rows, &widths, &counters, size)?;
+    let wide = made(size, 64u32)?;
+    let graph = learn(&packed, &wide, &labels, 8)?;
+    let active = graph.active()?;
+    originals(&active, &counters, &raw)
+}
+
+/// The answers of all tests for one row, as a number whose most significant bit is test 0.
+fn project(tests: &[Test], row: &[u64]) -> Option<usize> {
+    let mut x: usize = 0;
+    for j in 0..tests.len() {
+        x = x *% 2;
+        if evaluate(tests[j], &row)? {
+            x = x | 1;
+        }
+    }
+    Some(x)
+}
+
+/// The label of each distinct projection, plus one. Zero marks a projection without rows. A
+/// later row replaces an earlier one.
+fn record(rows: &[Vec<u64>], labels: &[u64], tests: &[Test], seen: &mut [u64]) -> bool
+    requires labels.len() == rows.len()
+{
+    for i in 0..rows.len()
+        invariant seen.len() == old(seen).len()
+    {
+        let x: usize = match project(&tests, &rows[i]) {
+            Some(x) => x,
+            None => {
+                return false;
+            }
+        };
+        if x >= seen.len() {
+            return false;
+        }
+        seen[x] = labels[i] +% 1;
+    }
+    true
+}
+
+/// Iterate codes in numeric order. Test zero occupies the high bit, so
+/// this is the lexicographic order of the distinct binary feature rows.
+fn projected(seen: &[u64], width: usize) -> Result<Vec<Sample>, Failure>
+    uses alloc
+{
+    let mut rows: Vec<Sample> = vec_new();
+    for code in 0..seen.len() {
+        if seen[code] != 0 {
+            let mut x: Vec<i64> = vec_new();
+            for j in 0..width {
+                let shift = width - 1 - j;
+                if shift >= 64 {
+                    return Err(plain(Error::Shape));
+                }
+                put(&mut x, ((code >> (shift as u32)) & 1) as% i64)?;
+            }
+            put(&mut rows, Sample { x: x, y: (seen[code] - 1) as% i64 })?;
+        }
+    }
+    Ok(rows)
+}
+
+/// The general search stores both trees in preorder. A right offset is
+/// relative to its parent, whereas an action stores both absolute indices.
+fn lower(model: &Model, tests: &[Test]) -> Result<Option<Action>, Failure>
+    uses alloc
+{
+    match model {
+        Model::Tree(tree) => {
+            let mut nodes: Vec<ActionNode> = vec_new();
+            for i in 0..tree.nodes.len() {
+                let node = tree.nodes[i];
+                if node.right == 0 {
+                    if node.value < 0 || node.value > 255 {
+                        return Err(refuse(Error::Domain, "invalid binary action tree"));
+                    }
+                    put(&mut nodes, ActionNode::Leaf(node.value as% u64))?;
+                } else {
+                    if node.feature >= tests.len()
+                        || node.value != 0
+                        || node.right < 2
+                        || node.right >= tree.nodes.len() - i {
+                        return Err(refuse(Error::Domain, "invalid binary action tree"));
+                    }
+                    put(
+                        &mut nodes,
+                        ActionNode::Split {
+                            test: tests[node.feature],
+                            low: i + 1,
+                            high: i + node.right,
+                        },
+                    )?;
+                }
+            }
+            Ok(Some(Action { nodes: nodes }))
+        }
+        _ => Ok(None),
+    }
+}
+
+/// Keep the size objective, validation split, and all-row bounded fit
+/// identical to a direct tree search over the distinct projections.
+fn search(seen: &[u64], tests: &[Test]) -> Result<Option<Action>, Failure>
+    uses alloc
+{
+    let rows = projected(&seen, tests.len())?;
+    let mut inputs: Vec<Bounds> = vec_new();
+    for _ in 0..tests.len() {
+        put(&mut inputs, Bounds { min: 0, max: 1 })?;
+    }
+    let output = Bounds { min: 0, max: 255 };
+    let config = Config {
+        architecture: Architecture::Tree,
+        objective: Objective::Size,
+        max_error: 0,
+    };
+    let found = learn_general::search(&rows, &inputs, output, config)?;
+    if found.ranked.len() == 0 {
+        return Ok(None);
+    }
+    lower(&found.ranked[0].model, &tests)
+}
+
+fn replays(a: &Action, rows: &[Vec<u64>], labels: &[u64]) -> bool
+    requires labels.len() == rows.len()
+{
+    for i in 0..rows.len() {
+        if a.predict(&rows[i]) != Some(labels[i]) {
+            return false;
+        }
+    }
+    true
+}
+
+pub fn fit(rows: &[Vec<u64>], widths: &[u32], labels: &[u64]) -> Result<Action, Failure> {
+    let tests = support(&rows, &widths, &labels)?;
+    if rows.len() == 0 || labels.len() != rows.len() || widths.len() == 0 {
+        return Err(plain(Error::Shape));
+    }
+    if tests.len() == 0 {
+        return Ok(Action { nodes: made(1, ActionNode::Leaf(labels[0]))? });
+    }
+    if tests.len() > 16 {
+        return Err(refuse(Error::Limit, "action tree needs more than 16 tests"));
+    }
+    let mut seen = made(1usize <<% (tests.len() as u32), 0u64)?;
+    let ok = record(&rows, &labels, &tests, &mut seen);
+    if !ok {
+        return Err(refuse(Error::Domain, "invalid action test"));
+    }
+    let action = match search(&seen, &tests)? {
+        Some(a) => a,
+        None => {
+            return Err(refuse(Error::Domain, "no exact action tree within search bounds"));
+        }
+    };
+    if !replays(&action, &rows, &labels) {
+        return Err(refuse(Error::Domain, "action tree failed observation replay"));
+    }
+    Ok(action)
+}

@@ -1,0 +1,165 @@
+use ml_font_face::styled;
+use ml_paint::{Cap, Dash, Join, dashed, faded, grey, hex, pen, rgb};
+
+pub fn column() -> Theme {
+    Theme {
+        width: 252.0,
+        height: 187.0,
+        family: Family::Helvetica,
+        size: 8.0,
+        small: 7.0,
+        letter: 10.0,
+        ink: grey(0.1),
+        quiet: grey(0.55),
+        paper: grey(1.0),
+        painted: true,
+        axis: 0.5,
+        tick: 3.0,
+        line: 1.0,
+        marker: 4.5,
+        offset: 4.0,
+        margin: 3.0,
+        frame: Frame::Open,
+        grid: Grid::Off,
+        minor: false,
+        colors: [
+            hex(0x0072B2),
+            hex(0xE58606),
+            hex(0x009E73),
+            hex(0xA6341B),
+            hex(0xBB92E8),
+            hex(0x8E2A78),
+            hex(0x6A5AE0),
+            hex(0x7A7A00),
+        ],
+        count: 8,
+        patterns: false,
+        flat: false,
+    }
+}
+
+pub fn page() -> Theme {
+    let mut t = column();
+    t.width = 504.0;
+    t.height = 346.0;
+    t
+}
+
+pub fn talk() -> Theme {
+    let mut t = column();
+    t.width = 720.0;
+    t.height = 405.0;
+    t.size = 20.0;
+    t.small = 17.0;
+    t.letter = 22.0;
+    t.axis = 1.25;
+    t.tick = 7.0;
+    t.line = 2.75;
+    t.marker = 10.0;
+    t.offset = 9.0;
+    t.margin = 12.0;
+    t
+}
+
+pub fn greyscale(t: Theme) -> Theme {
+    let mut out = t;
+    out.colors = [
+        grey(0.0),
+        grey(0.5),
+        grey(0.25),
+        grey(0.65),
+        grey(0.0),
+        grey(0.5),
+        grey(0.25),
+        grey(0.65),
+    ];
+    out.count = 4;
+    out.patterns = true;
+    out
+}
+
+pub fn face(t: &Theme) -> Face {
+    styled(t.family, false, false)
+}
+
+pub fn heavy(t: &Theme) -> Face {
+    styled(t.family, true, false)
+}
+
+/// `n` in the first `count` of `most` places, over and over.
+fn turn_of(n: usize, count: usize, most: usize) -> usize
+    requires 1 <= most
+    ensures result < most
+{
+    if count == 0 || count > most {
+        return n % most;
+    }
+    n % count
+}
+
+pub fn hue(t: &Theme, slot: usize) -> Rgba {
+    let colors = t.colors;
+    colors[turn_of(slot, t.count, 8)]
+}
+
+pub fn shape(slot: usize) -> Marker {
+    match slot % 8 {
+        0 => Marker::Circle,
+        1 => Marker::Up,
+        2 => Marker::Square,
+        3 => Marker::Diamond,
+        4 => Marker::Down,
+        5 => Marker::Pentagon,
+        6 => Marker::Star,
+        _ => Marker::Hexagon,
+    }
+}
+
+pub fn trace(t: &Theme, slot: usize) -> Pattern {
+    let round: usize = if t.count == 0 { slot / 8 } else { slot / t.count };
+    match if t.patterns { slot % 5 } else { round % 5 } {
+        0 => Pattern::Solid,
+        1 => Pattern::Dashed,
+        2 => Pattern::Dotted,
+        3 => Pattern::DashDot,
+        _ => Pattern::Long,
+    }
+}
+
+pub fn ruled(color: Rgba, width: f64, pattern: Pattern) -> Stroke {
+    let mut p = pen(color, width);
+    p.join = Join::Round;
+    let w = width;
+    match pattern {
+        Pattern::Solid => {}
+        Pattern::Dashed => {
+            p.dash = lengths(4.0 * w, 2.2 * w, 4.0 * w, 2.2 * w);
+        }
+        Pattern::Dotted => {
+            // Round caps make the dots. A butt cap would leave a dash without a length to the viewer.
+            p.cap = Cap::Round;
+            p.dash = lengths(0.0, 2.2 * w, 0.0, 2.2 * w);
+        }
+        Pattern::DashDot => {
+            p.dash = lengths(5.0 * w, 2.0 * w, 1.2 * w, 2.0 * w);
+        }
+        Pattern::Long => {
+            p.dash = lengths(8.0 * w, 2.5 * w, 8.0 * w, 2.5 * w);
+        }
+    }
+    p
+}
+
+fn lengths(a: f64, b: f64, c: f64, d: f64) -> Dash {
+    let all: [f64; 4] = [a, b, c, d];
+    dashed(&all, 0.0)
+}
+
+pub fn tint(t: &Theme, color: Rgba, a: f64) -> Rgba {
+    if !t.flat {
+        return faded(color, color.a * a);
+    }
+    let w = color.a * a;
+    let p = t.paper;
+    rgb(w * color.r + (1.0 - w) * p.r, w * color.g + (1.0 - w) * p.g, w * color.b + (1.0 - w) * p.b)
+}

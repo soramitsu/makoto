@@ -1,0 +1,139 @@
+use ml_erf::normal_tail;
+use ml_extended::{Tail, exactly, value};
+use ml_infer_spread::{at_unit, common_unit, spread};
+use ml_normal::{pdf, sf_quantile};
+use ml_real::{NAN, power_of_two};
+use ml_stats::{extent, present};
+use ml_stats_order::order;
+use ml_stats_sums::{difference, number, plain};
+use ml_special_tables::ROOT_TAU_INVERSE;
+use ml_sum::{pair_add, pair_div, pair_mul, pair_sqrt};
+use ml_vec::push;
+
+/// The number of values that are cut off at each end.
+fn cut_off(n: usize, cut: f64) -> Result<usize, Error> {
+    if !(cut >= 0.0 && cut < 0.5) {
+        return Err(Error::Domain);
+    }
+    let g = f64_floor(cut * number(n).hi + 1e-9) as% usize;
+    // Rounding must not take everything.
+    Ok(if 2 *% g >= n { (n -% 1) / 2 } else { g })
+}
+
+/// The values from the place `g` in their order to the one as far from the end.
+struct Sorted {
+    places: Vec<usize>,
+    cut: usize,
+}
+
+fn sorted(xs: &[f64], cut: f64) -> Result<Sorted, Error>
+    uses alloc
+{
+    if xs.len() == 0 {
+        return Err(Error::Domain);
+    }
+    let g = cut_off(xs.len(), cut)?;
+    let places = order(&xs)?;
+    Ok(Sorted { places: places, cut: g })
+}
+
+/// The value at the place `i` of the order.
+fn at(xs: &[f64], places: &[usize], i: usize) -> f64 {
+    if i < places.len() {
+        let j = places[i];
+        if j < xs.len() {
+            return xs[j];
+        }
+    }
+    0.0
+}
+
+pub fn winsorized(xs: &[f64], cut: f64) -> Result<Vec<f64>, Error> {
+    let s = sorted(&xs, cut)?;
+    let low = at(&xs, &s.places, s.cut);
+    let high = at(&xs, &s.places, xs.len() -% 1 -% s.cut);
+    let mut out: Vec<f64> = vec_new();
+    for i in 0..xs.len() {
+        let x = xs[i];
+        push(&mut out, if x < low { low } else { if x > high { high } else { x } })?;
+    }
+    Ok(out)
+}
+
+pub fn parts(xs: &[f64], cut: f64, factor: f64) -> Result<Parts, Error> {
+    let s = sorted(&xs, cut)?;
+    let mut middle: Vec<f64> = vec_new();
+    for i in 0..xs.len() {
+        if i >= s.cut && i < xs.len() -% s.cut {
+            push(&mut middle, at(&xs, &s.places, i))?;
+        }
+    }
+    let w = winsorized(&xs, cut)?;
+    let m = spread(&middle, factor);
+    Ok(Parts { kept: middle.len(), mean: m.mean, winsorized: spread(&w, factor) })
+}
+
+/// The root of `squares / divisor`, in units of `2^k`.
+fn root(squares: Pair, divisor: Pair, k: i32) -> f64 {
+    let q = pair_div(squares, divisor);
+    if q.hi > 0.0 { at_unit(pair_sqrt(q), k) } else { 0.0 }
+}
+
+pub fn trimmed(xs: &[f64], cut: f64) -> Result<Trimmed, Error> {
+    let e = extent(&xs)?;
+    let k = common_unit(e, 0.0);
+    let p = parts(&xs, cut, power_of_two(0 -% k))?;
+    let n = xs.len();
+    let h = p.kept;
+    let mut t = Trimmed {
+        size: n,
+        kept: h,
+        mean: at_unit(p.mean, k),
+        winsorized_mean: at_unit(p.winsorized.mean, k),
+        winsorized_deviation: NAN,
+        error: NAN,
+    };
+    if n > 1 {
+        t.winsorized_deviation = root(p.winsorized.squares, number(n -% 1), k);
+    }
+    if h > 1 {
+        let divisor = pair_mul(number(h), number(h -% 1));
+        t.error = root(p.winsorized.squares, divisor, k);
+    }
+    Ok(t)
+}
+
+pub fn trimmed_present(xs: &[f64], cut: f64) -> Result<Trimmed, Error> {
+    let p = present(&xs)?;
+    trimmed(&p.values, cut)
+}
+
+pub fn normal_deviation(cut: f64) -> f64 {
+    if !(cut >= 0.0 && cut < 0.5) {
+        return NAN;
+    }
+    // Below this the deviation is 1 to the last place.
+    if cut < 1e-20 {
+        return 1.0;
+    }
+    // The quantile, with one step to put back what its rounding took.
+    let start = sf_quantile(cut);
+    let missed = difference(value(normal_tail(exactly(start), true)), plain(cut));
+    let z = pair_add(plain(start), plain(missed.hi / pdf(start)));
+    let square = pair_mul(z, z);
+    let density = value(
+        Tail {
+            log: pair_mul(square, plain(-0.5)),
+            factor: Pair { hi: ROOT_TAU_INVERSE[0], lo: ROOT_TAU_INVERSE[1] },
+        },
+    );
+    // `(1 - 2 cut) - 2 z phi(z) + 2 cut z^2`
+    let middle = difference(plain(1.0), plain(2.0 * cut));
+    let ends = difference(
+        pair_mul(square, plain(2.0 * cut)),
+        pair_mul(pair_mul(z, density), plain(2.0)),
+    );
+    let variance = pair_add(middle, ends);
+    let d = pair_sqrt(variance);
+    d.hi + d.lo
+}

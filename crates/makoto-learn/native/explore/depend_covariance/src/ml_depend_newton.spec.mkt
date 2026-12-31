@@ -1,0 +1,50 @@
+use ml_eigen::Eigen;
+use ml_error::Error;
+use ml_matrix::{Matrix, shaped};
+
+/// The search behind `ml_depend_nearest::same_diagonal`.
+///
+/// For a symmetric `R` let `P(y)` be the semidefinite part of `R + Diag(y)`, that is with its
+/// negative eigenvalues put to 0. The function `f(y) = |P(y)|^2 / 2 - goal (y_1 + .. + y_n)` is
+/// convex, and its slopes are `P(y)_ii - goal`. Where they are all 0, `P(y)` is the semidefinite
+/// matrix with `goal` on its diagonal that is nearest to `R`.
+
+pub struct Found {
+    pub y: Vec<f64>,
+    /// The decomposition of `R + Diag(y)`, how many of its eigenvalues are negative, the value of
+    /// `f` and its slopes.
+    pub e: Eigen,
+    pub negative: usize,
+    pub value: f64,
+    pub slopes: Vec<f64>,
+    /// The least eigenvalue of `R`.
+    pub least: f64,
+    /// Decompositions after the first one.
+    pub iterations: usize,
+}
+
+pub spec fn eigen_of(e: Eigen, n: int) -> bool {
+    e.values.len() == n && shaped(e.vectors, n, n)
+}
+
+pub spec fn found_for(f: Found, n: int) -> bool {
+    f.y.len() == n && f.slopes.len() == n && f.negative <= n && eigen_of(f.e, n)
+}
+
+/// How many of the numbers are below `floor`.
+pub fn below(d: &[f64], floor: f64) -> usize
+    ensures result <= d.len();
+
+/// Add `y` to the diagonal of the square matrix `r`.
+pub fn add_diagonal(r: &mut [f64], n: usize, y: &[f64])
+    requires r.len() == n * n && y.len() == n
+    ensures r.len() == old(r).len();
+
+/// Newton's method from `y = 0`, until no slope is beyond `tolerance` or `limit` steps are done. It
+/// also ends when a step brings nothing.
+pub fn search(r: &Matrix, goal: f64, tolerance: f64, limit: usize) -> Result<Found, Error>
+    uses alloc
+    ensures match result {
+        Ok(f) => found_for(f, r.rows as int),
+        Err(_) => true,
+    };

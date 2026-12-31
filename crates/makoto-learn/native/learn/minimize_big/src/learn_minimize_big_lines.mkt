@@ -1,0 +1,415 @@
+use learn_minimize_big_int::{clamp, nth, shl};
+use learn_minimize_big_knots::{Aim, Knot};
+use learn_minimize_big_path::{axis, axis_of, level, limits, raise, step};
+use learn_minimize_big_run::{admit, input, probe, value};
+use learn_minimize_big_shared::{add, lost, same};
+
+/// How many coordinates of two rows differ.
+fn changed(a: &[BigInt], b: &[BigInt]) -> usize {
+    let mut n: usize = 0;
+    for i in 0..a.len() {
+        if i < b.len() && a[i] != b[i] {
+            n = n +% 1;
+        }
+    }
+    n
+}
+
+/// How many of the lines leave their base to reach `x`.
+fn moving(paths: &[Path], x: &[BigInt]) -> Result<usize, Halt> {
+    let mut n: usize = 0;
+    for i in 0..paths.len() {
+        let j = axis_of(&paths[i])?;
+        if nth(&paths[i].base, j) != nth(&x, j) {
+            n = n +% 1;
+        }
+    }
+    Ok(n)
+}
+
+/// The position and value of `x` on every line, or nothing if some line does not know it.
+fn places(paths: &[Path], x: &[BigInt]) -> Result<Option<Vec<Knot>>, Halt>
+    uses alloc
+{
+    let mut out: Vec<Knot> = vec_new();
+    for i in 0..paths.len() {
+        let j = axis_of(&paths[i])?;
+        let t: BigInt = nth(&x, j) - nth(&paths[i].base, j);
+        match paths[i].line.at(t) {
+            Some(y) => {
+                add(&mut out, Knot { t: t, y: y })?;
+            }
+            None => {
+                return Ok(None);
+            }
+        }
+    }
+    Ok(Some(out))
+}
+
+/// What the lines together predict from their positions.
+fn sum(places: &[Knot], base: BigInt) -> BigInt {
+    let mut y: BigInt = base;
+    for i in 0..places.len() {
+        y = y + places[i].y - base;
+    }
+    y
+}
+
+fn move_to(
+    paths: &mut Vec<Path>,
+    x: &[BigInt],
+    places: &[Knot],
+    y: BigInt,
+    level: BigInt,
+) -> Result<(), Halt>
+    uses alloc
+{
+    for i in 0..places.len() {
+        if i >= paths.len() {
+            return Err(lost());
+        }
+        let k: Knot = places[i];
+        let base = same(&x)?;
+        paths[i].base = base;
+        paths[i].line.shift(k.t, y - k.y, level);
+    }
+    Ok(())
+}
+
+pub fn recenter(r: &Run, paths: &mut Vec<Path>, to: usize) -> Result<bool, Halt> {
+    if paths.len() == 0 {
+        return Ok(true);
+    }
+    let x = input(&r, to)?;
+    let count = moving(&paths, &x)?;
+    if changed(&paths[0].base, &x) != count {
+        return Ok(false);
+    }
+    let base: BigInt = match paths[0].line.at(0) {
+        Some(y) => y,
+        None => {
+            return Ok(false);
+        }
+    };
+    let found = places(&paths, &x)?;
+    let there: Vec<Knot> = match found {
+        Some(k) => k,
+        None => {
+            return Ok(false);
+        }
+    };
+    let y = value(&r, to)?;
+    if sum(&there, base) != y {
+        return Ok(false);
+    }
+    let toward = level(&r)?;
+    move_to(&mut paths, &x, &there, y, toward)?;
+    Ok(true)
+}
+
+fn all_flat(paths: &[Path]) -> bool {
+    for i in 0..paths.len() {
+        if !paths[i].line.is_flat() {
+            return false;
+        }
+    }
+    true
+}
+
+/// Whether axis number `i` goes up in step `k`. Try both diagonals, then alternate signs.
+fn rises(k: u32, i: usize) -> bool {
+    match k % 4 {
+        0 => true,
+        1 => false,
+        2 => i % 2 == 0,
+        _ => i % 2 == 1,
+    }
+}
+
+/// Double the exponent of a joint step until the value changes.
+fn scale<O: Objective>(r: &mut Run, o: &mut O, from: usize, axes: &[usize]) -> Result<(), Halt>
+    uses io, alloc
+{
+    let base = value(&r, from)?;
+    for k in 0..17u32 {
+        let size: BigInt = shl(1, (1u64 << k) >> 1);
+        let mut x = input(&r, from)?;
+        for i in 0..axes.len() {
+            raise(&mut x, axes[i], if rises(k, i) { size } else { -size })?;
+        }
+        admit(&r, &mut x)?;
+        let i = probe(&mut r, &mut o, x)?;
+        let y = value(&r, i)?;
+        if y != base {
+            r.grain = size;
+            break;
+        }
+    }
+    Ok(())
+}
+
+/// Measure along a line until it has three knots and some change.
+fn begin<O: Objective>(r: &mut Run, o: &mut O, p: &mut Path) -> Result<(), Halt>
+    uses io, alloc
+{
+    if p.line.is_flat() && r.grain != 1 {
+        p.line.start(r.grain);
+    }
+    for _ in 0..u64::MAX {
+        if p.line.knots.len() >= 3 && !p.line.is_flat() {
+            return Ok(());
+        }
+        let more = step(&mut r, &mut o, &mut p)?;
+        if !more {
+            return Ok(());
+        }
+    }
+    Err(lost())
+}
+
+pub fn survey<O: Objective>(r: &mut Run, o: &mut O, from: usize, axes: &[usize]) -> Result<
+    Vec<Path>,
+    Halt,
+> {
+    let mut paths: Vec<Path> = vec_new();
+    if axes.len() == 0 {
+        return Ok(paths);
+    }
+    for i in 0..axes.len() {
+        let mut path = axis(&r, from, axes[i])?;
+        if path.line.knots.len() < 2 {
+            step(&mut r, &mut o, &mut path)?;
+        }
+        add(&mut paths, path)?;
+    }
+    // If nothing changes, look for the scale of the objective by moving every axis at once.
+    if all_flat(&paths) {
+        scale(&mut r, &mut o, from, &axes)?;
+    }
+    for i in 0..axes.len() {
+        if i >= paths.len() {
+            return Err(lost());
+        }
+        begin(&mut r, &mut o, &mut paths[i])?;
+    }
+    Ok(paths)
+}
+
+/// Where a joint move takes one axis, and whether that is legal without a limit.
+#[derive(Copy)]
+struct Offer {
+    axis: usize,
+    inside: bool,
+    t: BigInt,
+    y: BigInt,
+}
+
+/// The minimum of the model that a joint move follows, if it is lower than every measurement.
+fn offer(r: &Run, p: &mut Path, other: bool) -> Result<Offer, Halt> {
+    let low: Knot = p.line.lowest();
+    let mut aim: Option<Aim> = None;
+    if other {
+        aim = p.line.alternative();
+        if aim == None {
+            aim = p.line.aim();
+        }
+    } else {
+        aim = p.line.aim();
+    }
+    let mut t: BigInt = low.t;
+    let mut y: BigInt = low.y;
+    if let Some(a) = aim {
+        if a.y < low.y {
+            t = a.t;
+            y = a.y;
+        }
+    }
+    let w = limits(&r, &p.base, &p.dir)?;
+    let j = axis_of(&p)?;
+    Ok(Offer { axis: j, inside: w.lo <= t && t <= w.hi, t: clamp(t, w.lo, w.hi), y: y })
+}
+
+fn accept(paths: &mut Vec<Path>, offers: &[Offer]) -> Result<(), Halt>
+    uses alloc
+{
+    for i in 0..offers.len() {
+        if i >= paths.len() {
+            return Err(lost());
+        }
+        let a: Offer = offers[i];
+        if a.inside {
+            paths[i].line.assume_at(a.t, a.y)?;
+        }
+    }
+    Ok(())
+}
+
+pub fn jump<O: Objective>(
+    r: &mut Run,
+    o: &mut O,
+    from: usize,
+    paths: &mut Vec<Path>,
+    other: bool,
+) -> Result<Option<bool>, Halt> {
+    let n: usize = paths.len();
+    if n == 0 {
+        return Ok(None);
+    }
+    let base = value(&r, from)?;
+    let mut x = input(&r, from)?;
+    let mut expected: BigInt = base;
+    let mut moved: bool = false;
+    let mut offers: Vec<Offer> = vec_new();
+    for i in 0..n {
+        if i >= paths.len() {
+            return Err(lost());
+        }
+        let a = offer(&r, &mut paths[i], other)?;
+        if a.t != 0 {
+            moved = true;
+        }
+        raise(&mut x, a.axis, a.t)?;
+        expected = expected + a.y - base;
+        add(&mut offers, a)?;
+    }
+    if !moved {
+        return Ok(None);
+    }
+    let i = probe(&mut r, &mut o, x)?;
+    let y = value(&r, i)?;
+    if y == expected {
+        accept(&mut paths, &offers)?;
+    }
+    Ok(Some(y == expected))
+}
+
+/// The first lowest knot away from the origin.
+fn lowest_away(k: &[Knot]) -> Option<Knot> {
+    let mut low: Option<Knot> = None;
+    for i in 0..k.len() {
+        if k[i].t != 0 {
+            let better: bool = match low {
+                Some(l) => k[i].y < l.y,
+                None => true,
+            };
+            if better {
+                low = Some(k[i]);
+            }
+        }
+    }
+    low
+}
+
+pub fn corner<O: Objective>(r: &mut Run, o: &mut O, from: usize, paths: &[Path]) -> Result<
+    Option<Corner>,
+    Halt,
+> {
+    if paths.len() == 0 {
+        return Ok(None);
+    }
+    let base = value(&r, from)?;
+    let mut x = input(&r, from)?;
+    let mut expected: BigInt = base;
+    let mut offsets: Vec<BigInt> = vec_new();
+    let mut count: usize = 0;
+    for i in 0..paths.len() {
+        match lowest_away(&paths[i].line.knots) {
+            Some(k) => {
+                let j = axis_of(&paths[i])?;
+                raise(&mut x, j, k.t)?;
+                expected = expected + k.y - base;
+                add(&mut offsets, k.t)?;
+                count = count +% 1;
+            }
+            None => {
+                add(&mut offsets, 0)?;
+            }
+        }
+    }
+    if count < 2 {
+        return Ok(None);
+    }
+    let i = probe(&mut r, &mut o, x)?;
+    let y = value(&r, i)?;
+    Ok(Some(Corner { offsets: offsets, gap: y - expected }))
+}
+
+/// Follow one line until its model is confirmed or settled. True if it was measured.
+fn finish<O: Objective>(r: &mut Run, o: &mut O, p: &mut Path) -> Result<bool, Halt>
+    uses io, alloc
+{
+    let mut busy: bool = false;
+    for _ in 0..12u32 {
+        let sure: bool = p.line.confirmed();
+        if sure {
+            break;
+        }
+        let more = step(&mut r, &mut o, &mut p)?;
+        if !more {
+            break;
+        }
+        busy = true;
+        let aim = p.line.aim();
+        let settled: bool = match aim {
+            Some(a) => a.settled,
+            None => false,
+        };
+        if settled {
+            break;
+        }
+    }
+    Ok(busy)
+}
+
+fn all_confirmed(paths: &mut Vec<Path>) -> bool {
+    for i in 0..paths.len() {
+        if i < paths.len() {
+            let sure: bool = paths[i].line.confirmed();
+            if !sure {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+pub fn separate<O: Objective>(r: &mut Run, o: &mut O, from: usize, paths: Vec<Path>) -> Result<
+    Option<Vec<Path>>,
+    Halt,
+> {
+    if paths.len() == 0 {
+        return Ok(Some(paths));
+    }
+    let mut lines: Vec<Path> = paths;
+    for _ in 0..12u32 {
+        let mut busy: bool = false;
+        for i in 0..lines.len() {
+            if i >= lines.len() {
+                return Err(lost());
+            }
+            let worked = finish(&mut r, &mut o, &mut lines[i])?;
+            if worked {
+                busy = true;
+            }
+        }
+        let explained = jump(&mut r, &mut o, from, &mut lines, false)?;
+        if !busy {
+            break;
+        }
+        if explained == Some(true) {
+            let done: bool = all_confirmed(&mut lines);
+            if done {
+                break;
+            }
+        }
+    }
+    let end = corner(&mut r, &mut o, from, &lines)?;
+    if let Some(c) = end {
+        if c.gap != 0 {
+            return Ok(None);
+        }
+    }
+    let ok = recenter(&r, &mut lines, r.best)?;
+    if ok { Ok(Some(lines)) } else { Ok(None) }
+}

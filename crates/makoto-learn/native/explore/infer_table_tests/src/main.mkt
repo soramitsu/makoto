@@ -1,0 +1,353 @@
+// Checks of `ml_infer_table`. With an argument the program runs its own checks: what the tests
+// refuse, the agreement with `ml_stats_category`, and the coverage of the exact intervals. Without
+// one it answers the requests of `verify.py` from the standard input, as `ml_infer_requests`
+// describes them.
+
+mod ml_buffer;
+mod ml_check;
+mod ml_draw;
+mod ml_error;
+mod ml_infer;
+mod ml_infer_binomial;
+mod ml_infer_chi;
+mod ml_infer_fisher;
+mod ml_infer_requests;
+mod ml_infer_sign;
+mod ml_random;
+mod ml_real;
+mod ml_stats_category;
+
+use ml_buffer::Buffer;
+use ml_check::Report;
+use ml_draw::chance;
+use ml_error::Error;
+use ml_infer::{Options, Test, options};
+use ml_infer_binomial::binomial;
+use ml_infer_chi::{expected, fit, fit_equal, independence, residuals, tabulated};
+use ml_infer_fisher::{fisher_exact, fisher_of_table};
+use ml_infer_requests::{
+    Input,
+    at_end,
+    print_line,
+    read_input,
+    show_number,
+    show_numbers,
+    show_test,
+    take_byte,
+    take_count,
+    take_counts,
+    take_number,
+    take_numbers,
+    take_options,
+};
+use ml_infer_sign::{sign, sign_pairs, sign_pairs_present, sign_present};
+use ml_random::{Rng, below, seeded};
+use ml_real::{INFINITY, NAN, next_up};
+use ml_stats_category::{Contingency, chi_squared, contingency_present, cramers_v};
+
+fn main() -> u8
+    uses io, alloc, env
+{
+    let mut text = [0u8; 1024];
+    let length = os_arg(1, &mut text);
+    let mut r = Report::new();
+    let done = if length == -2 { serve() } else { own_checks(&mut r) };
+    match done {
+        Ok(_) => {}
+        Err(_) => r.expect("no error", false),
+    }
+    if length == -2 {
+        return if r.failed { 1 } else { 0 };
+    }
+    r.finish()
+}
+
+fn serve() -> Result<(), Error>
+    uses io, alloc
+{
+    let mut i = read_input()?;
+    for _request in 0..u64::MAX {
+        if at_end(&i) {
+            break;
+        }
+        let op = take_byte(&mut i);
+        let mut b = Buffer::new();
+        if op < 10 {
+            of_signs(op, &mut i, &mut b)?;
+        } else {
+            if op < 20 {
+                of_tables(op, &mut i, &mut b)?;
+            } else {
+                of_counts(op, &mut i, &mut b)?;
+            }
+        }
+        print_line(b)?;
+    }
+    Ok(())
+}
+
+fn of_signs(op: usize, i: &mut Input, b: &mut Buffer) -> Result<(), Error>
+    uses alloc
+{
+    let o = take_options(&mut i);
+    let xs = take_numbers(&mut i)?;
+    let ys = take_numbers(&mut i)?;
+    let r = match op {
+        0 => sign(&xs, o),
+        1 => sign_present(&xs, o),
+        2 => sign_pairs(&xs, &ys, o),
+        _ => sign_pairs_present(&xs, &ys, o),
+    };
+    show_test(&mut b, &r);
+    Ok(())
+}
+
+fn of_tables(op: usize, i: &mut Input, b: &mut Buffer) -> Result<(), Error>
+    uses alloc
+{
+    let extra = take_count(&mut i);
+    let rows = take_count(&mut i);
+    let cols = take_count(&mut i);
+    let counts = take_counts(&mut i)?;
+    if op == 10 {
+        let shares = take_numbers(&mut i)?;
+        let r = if extra == 1000 { fit_equal(&counts) } else { fit(&counts, &shares, extra) };
+        show_test(&mut b, &r);
+        return Ok(());
+    }
+    let t = tabulated(&counts, rows, cols)?;
+    if op == 11 {
+        let r = independence(&t, extra == 1);
+        show_test(&mut b, &r);
+        return Ok(());
+    }
+    let r = if extra == 0 { expected(&t) } else { residuals(&t, extra == 2) };
+    show_numbers(&mut b, &r);
+    Ok(())
+}
+
+fn of_counts(op: usize, i: &mut Input, b: &mut Buffer) -> Result<(), Error>
+    uses alloc
+{
+    let o = take_options(&mut i);
+    let a = take_count(&mut i);
+    let c = take_count(&mut i);
+    if op == 20 {
+        let p0 = take_number(&mut i);
+        let r = binomial(a, c, p0, o);
+        show_test(&mut b, &r);
+        return Ok(());
+    }
+    let d = take_count(&mut i);
+    let e = take_count(&mut i);
+    if op == 21 {
+        let r = fisher_exact(a, c, d, e, o);
+        show_test(&mut b, &r);
+        return Ok(());
+    }
+    // Repeated work, for its processor time.
+    let times = take_count(&mut i);
+    let mut s = 0.0;
+    for _k in 0..times {
+        s = s + fisher_exact(a, c, d, e, o)?.high;
+    }
+    show_number(&mut b, s);
+    Ok(())
+}
+
+/// Whether the result is this error.
+fn is_refused(t: Result<Test, Error>, wanted: Error) -> bool {
+    match t {
+        Ok(_) => false,
+        Err(e) => match e {
+            Error::Domain => match wanted {
+                Error::Domain => true,
+                _ => false,
+            },
+            Error::Shape => match wanted {
+                Error::Shape => true,
+                _ => false,
+            },
+            Error::Limit => match wanted {
+                Error::Limit => true,
+                _ => false,
+            },
+            _ => false,
+        },
+    }
+}
+
+fn own_checks(r: &mut Report) -> Result<(), Error>
+    uses io, alloc
+{
+    refusals(&mut r)?;
+    missing_categories(&mut r)?;
+    agreement(&mut r)?;
+    coverage(&mut r)
+}
+
+/// Whether two numbers are equal or neighbours.
+fn same(a: f64, b: f64) -> bool {
+    a == b || next_up(a) == b || next_up(b) == a
+}
+
+fn fill_counts(counts: &mut [usize], most: u64, g: &mut Rng)
+    ensures counts.len() == old(counts).len()
+{
+    for i in 0..counts.len() {
+        if most > 0 {
+            let c = below(&mut g, most);
+            counts[i] = c as% usize;
+        }
+    }
+}
+
+/// `ml_infer_chi` keeps the statistic as a pair for the probability. The rounded number and the
+/// effect must be those of `ml_stats_category`.
+fn agreement(r: &mut Report) -> Result<(), Error>
+    uses io, alloc
+{
+    let mut g = seeded(43);
+    let mut counts = [0usize; 12];
+    let mut statistics = true;
+    let mut effects = true;
+    for k in 0..300usize {
+        fill_counts(&mut counts, if k % 3 == 0 { 20 } else { 100000 }, &mut g);
+        let t = tabulated(&counts, 3, 4)?;
+        let i = independence(&t, false)?;
+        statistics = statistics && same(i.statistic, chi_squared(&t)?);
+        effects = effects && same(i.effect, cramers_v(&t)?);
+    }
+    r.expect("the statistic is that of ml_stats_category", statistics);
+    r.expect("the effect is that of ml_stats_category", effects);
+    Ok(())
+}
+
+fn refusals(r: &mut Report) -> Result<(), Error>
+    uses io, alloc
+{
+    let o = options();
+    let counts = [3usize, 4, 5];
+    let none = [0usize, 0, 0];
+    let huge = [0x100000000usize, 1, 1];
+    let shares = [0.2, 0.3, 0.5];
+    let negative = [0.2, -0.3, 0.5];
+    let zero = [0.0, 0.5, 0.5];
+    let wild = [0.2, INFINITY, 0.5];
+    let two = [0.5, 0.5];
+    r.expect("no counts", is_refused(fit(&none, &shares, 0), Error::Domain));
+    r.expect("a negative share", is_refused(fit(&counts, &negative, 0), Error::Domain));
+    r.expect("a count where none can be", is_refused(fit(&counts, &zero, 0), Error::Domain));
+    r.expect("an infinite share", is_refused(fit(&counts, &wild, 0), Error::Domain));
+    r.expect("shares of another length", is_refused(fit(&counts, &two, 0), Error::Shape));
+    r.expect("no degree of freedom", is_refused(fit(&counts, &shares, 2), Error::Domain));
+    r.expect("too many fitted parameters", is_refused(fit(&counts, &shares, 9), Error::Domain));
+    r.expect("too many observations", is_refused(fit_equal(&huge), Error::Limit));
+    let flat = [3usize, 4, 0, 0];
+    let t = tabulated(&flat, 2, 2)?;
+    r.expect("an empty row", is_refused(independence(&t, true), Error::Domain));
+    let mut broken = tabulated(&flat, 2, 2)?;
+    broken.used = 9;
+    r.expect("a broken table", is_refused(independence(&broken, true), Error::Shape));
+    r.expect("a broken table for Fisher", is_refused(fisher_of_table(&broken, o), Error::Shape));
+    let wide = tabulated(&counts, 1, 3)?;
+    r.expect("a table that is not 2 by 2", is_refused(fisher_of_table(&wide, o), Error::Shape));
+    r.expect("an empty table", is_refused(fisher_exact(0, 0, 0, 0, o), Error::Domain));
+    r.expect(
+        "a table that is too large",
+        is_refused(fisher_exact(0xFFFFFFFF, 1, 0, 0, o), Error::Limit),
+    );
+    r.expect("no trials", is_refused(binomial(0, 0, 0.5, o), Error::Domain));
+    r.expect("more successes than trials", is_refused(binomial(4, 3, 0.5, o), Error::Domain));
+    r.expect("a probability of 1", is_refused(binomial(2, 3, 1.0, o), Error::Domain));
+    r.expect("a probability that is no number", is_refused(binomial(2, 3, NAN, o), Error::Domain));
+    r.expect("too many trials", is_refused(binomial(2, 0x100000000, 0.5, o), Error::Limit));
+    let zeros = [0.0, 0.0];
+    let hole = [1.0, NAN];
+    r.expect("nothing but zeros", is_refused(sign(&zeros, o), Error::Domain));
+    r.expect("a missing value", is_refused(sign(&hole, o), Error::Domain));
+    r.expect("pairs of other lengths", is_refused(sign_pairs(&zeros, &shares, o), Error::Shape));
+    let mut wrong = options();
+    wrong.level = 0.0;
+    r.expect("a level of 0", is_refused(binomial(2, 3, 0.5, wrong), Error::Domain));
+    r.expect("a level of 0 for Fisher", is_refused(fisher_exact(1, 2, 3, 4, wrong), Error::Domain));
+    // The null value belongs to other tests, so any is allowed here.
+    wrong.level = 0.95;
+    wrong.null = NAN;
+    r.expect(
+        "a null value that is ignored",
+        !is_refused(binomial(2, 3, 0.5, wrong), Error::Domain),
+    );
+    Ok(())
+}
+
+fn missing_categories(r: &mut Report) -> Result<(), Error>
+    uses io, alloc
+{
+    let a = [0usize, 1, 2, 0, 1, 1];
+    let b = [0usize, 1, 0, 2, 0, 1];
+    let t = contingency_present(&a, 2, &b, 2)?;
+    let f = fisher_of_table(&t, options())?;
+    r.expect("missing categories for Fisher", f.missing == 2 && f.first == 4);
+    let c = independence(&t, false)?;
+    r.expect("missing categories", c.missing == 2 && c.first == 4 && c.groups == 4);
+    Ok(())
+}
+
+/// How many of `n` draws have the property with the probability `p`.
+fn successes(n: usize, p: f64, g: &mut Rng) -> usize {
+    let mut k: usize = 0;
+    for _i in 0..n {
+        let hit = chance(&mut g, p);
+        if hit {
+            k = k +% 1;
+        }
+    }
+    k
+}
+
+/// Report the share of intervals that contain the true value. An exact interval contains it
+/// with at least the probability `level`.
+fn enough(r: &mut Report, name: &[u8], hits: usize, rounds: usize, level: f64)
+    uses io, alloc
+{
+    let n = rounds as% f64;
+    let share = hits as% f64 / n;
+    r.expect(&name, share >= level - 4.0 * f64_sqrt(level * (1.0 - level) / n));
+    let mut b = Buffer::new();
+    b.text("coverage ");
+    b.text(&name);
+    b.text(" ");
+    b.fixed((share * 10000.0 + 0.5) as% i64, 4);
+    match print_line(b) {
+        Ok(_) => {}
+        Err(_) => r.expect("no memory", false),
+    }
+}
+
+fn coverage(r: &mut Report) -> Result<(), Error>
+    uses io, alloc
+{
+    let rounds: usize = 4000;
+    let mut g = seeded(2028);
+    let mut o: Options = options();
+    o.level = 0.9;
+    let mut proportion: usize = 0;
+    let mut odds: usize = 0;
+    let true_odds = 0.6 / 0.4 / (0.35 / 0.65);
+    for _k in 0..rounds {
+        let a = successes(30, 0.6, &mut g);
+        let c = successes(25, 0.35, &mut g);
+        let p = binomial(a, 30, 0.5, o)?;
+        if p.low <= 0.6 && 0.6 <= p.high {
+            proportion = proportion +% 1;
+        }
+        let f = fisher_exact(a, 30 -% a, c, 25 -% c, o)?;
+        if f.low <= true_odds && true_odds <= f.high {
+            odds = odds +% 1;
+        }
+    }
+    enough(&mut r, "proportion", proportion, rounds, 0.9);
+    enough(&mut r, "ratio of odds", odds, rounds, 0.9);
+    Ok(())
+}

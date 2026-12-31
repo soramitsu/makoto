@@ -1,0 +1,82 @@
+use learn_failure::Failure;
+
+/// The greatest number of propagation steps of a graph model.
+pub const MAX_HOPS: usize = 8;
+
+/// The greatest number of vertices of a graph, and the greatest number of its edges.
+pub const MAX_LEN: usize = 4096;
+
+/// The byte nearest to a number.
+pub spec fn clipped(x: i32) -> u8 {
+    if x < 0 { 0u8 } else if x > 255 { 255u8 } else { x as u8 }
+}
+
+/// The byte nearest to a number.
+pub fn clip(x: i32) -> u8
+    ensures result == clipped(x);
+
+example clip(-3) == 0;
+example clip(300) != 44;
+
+/// One synchronous step. The next state at each vertex is
+/// `clamp(own * state + incoming * sum_of_sender_states + bias, 0, 255)`.
+/// The two weights range from -2 through 2, with a nonzero message
+/// coefficient. The bias ranges from -255 through 255.
+#[derive(Copy)]
+pub struct Layer {
+    pub own: i32,
+    pub incoming: i32,
+    pub bias: i32,
+}
+
+impl Layer {
+    /// Whether the weights and the bias are in their ranges.
+    pub fn valid(&self) -> bool
+        ensures result
+            == (-2 <= self.own
+                && self.own <= 2
+                && -2 <= self.incoming
+                && self.incoming <= 2
+                && self.incoming != 0
+                && -255 <= self.bias
+                && self.bias <= 255);
+
+    /// The next state for a state and the sum of the incoming ones.
+    ///
+    /// Even with all 4096 edges incident on one vertex, the intermediate magnitude is bounded by
+    /// 2 * (4096 + 1) * 255 + 255 for a valid layer. No operation wraps then.
+    pub fn activate(&self, own: u8, incoming: i32) -> u8
+        ensures result
+            == clipped(self.own *% (own as i32) +% self.incoming *% incoming +% self.bias);
+
+    /// Whether this layer comes before another: by `own`, then `incoming`, then `bias`.
+    pub fn before(&self, other: Layer) -> bool
+        ensures self.own > other.own ==> !result
+        ensures self.own < other.own ==> result;
+}
+
+example Layer::valid(Layer { own: 2, incoming: -1, bias: 255 }) == true;
+example Layer::valid(Layer { own: 2, incoming: 0, bias: 255 }) != true;
+example Layer::activate(Layer { own: 2, incoming: -1, bias: 13 }, 10, 3) == 30;
+example Layer::activate(Layer { own: 2, incoming: -1, bias: 13 }, 10, 3) != 13;
+example Layer::before(
+    Layer { own: 1, incoming: 1, bias: 0 },
+    Layer { own: 1, incoming: 2, bias: -3 },
+) == true;
+example Layer::before(
+    Layer { own: 2, incoming: 1, bias: 0 },
+    Layer { own: 1, incoming: 2, bias: -3 },
+) != true;
+
+/// A copy of a list of layers, or `Error::Memory`.
+pub fn copied(layers: &[Layer]) -> Result<Vec<Layer>, Failure>
+    uses alloc
+    ensures match result {
+        Ok(v) => v.len() == layers.len(),
+        Err(_) => true,
+    };
+
+example copied([Layer { own: 1, incoming: 1, bias: 0 }]) == Ok(
+    [Layer { own: 1, incoming: 1, bias: 0 }],
+);
+example copied([Layer { own: 1, incoming: 1, bias: 0 }]) != Ok([]);

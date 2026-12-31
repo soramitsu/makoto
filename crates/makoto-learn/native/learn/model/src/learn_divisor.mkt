@@ -1,0 +1,238 @@
+use learn_failure::{described, made, plain, put, refuse};
+use ml_buffer::Buffer;
+use ml_sort::sort;
+
+// Inclusive positive u32 divisors d for which low <= floor(x / d) <= high.
+// A reversed interval is empty. Widen before adding one at the u32 boundary.
+fn divisors(x: u32, low: u32, high: u32) -> (u64, u64)
+    ensures 1 <= result.0 && result.0 <= x + 1 && result.1 <= u32::MAX
+{
+    let first: u64 = (x as u64) / ((high as u64) + 1) + 1;
+    let last: u32 = if low == 0 { u32::MAX } else { x / low };
+    (first, last as u64)
+}
+
+/// The divisors from 256 that keep every observation within `max_error`.
+fn feasible(samples: &[(u16, u8)], max_error: u8) -> (u64, u64)
+    ensures 256 <= result.0 && result.0 <= 65536 && result.1 <= u16::MAX
+{
+    let mut lo: u64 = 256;
+    let mut hi: u64 = u16::MAX as u64;
+    for i in 0..samples.len()
+        invariant 256 <= lo && lo <= 65536
+        invariant hi <= u16::MAX
+    {
+        let (x, y) = samples[i];
+        let low: u8 = if y > max_error { y - max_error } else { 0 };
+        let high: u8 = if y > u8::MAX - max_error { u8::MAX } else { y + max_error };
+        let (first, last) = divisors(x as u32, low as u32, high as u32);
+        if first > lo {
+            lo = first;
+        }
+        if last < hi {
+            hi = last;
+        }
+    }
+    (lo, hi)
+}
+
+/// Total absolute error of the predictions `x / d`.
+fn total_error(samples: &[(u16, u8)], d: u16) -> u128
+    requires d > 0
+{
+    let mut sum: u128 = 0;
+    for i in 0..samples.len()
+        invariant sum <= i * 65535
+    {
+        let (x, y) = samples[i];
+        let p: u16 = x / d;
+        let error: u16 = if p >= y as u16 { p - (y as u16) } else { (y as u16) - p };
+        sum = sum + (error as u128);
+    }
+    sum
+}
+
+/// The power of two in `lo..=hi` with the least total error, the smallest on ties, or 0 when
+/// the range has none.
+fn best_shift(samples: &[(u16, u8)], lo: u16, hi: u16) -> u16
+    requires lo >= 256
+    ensures result == 0 || result >= 256
+{
+    let mut best: u16 = 0;
+    let mut least: u128 = 0;
+    let mut d: u32 = 256;
+    for bits in 8..16u32
+        invariant 256 <= d && d <= 65536
+        invariant best == 0 || best >= 256
+    {
+        if d <= u16::MAX as u32 {
+            if lo as u32 <= d && d <= hi as u32 {
+                let total = total_error(&samples, d as u16);
+                if best == 0 || total < least {
+                    best = d as u16;
+                    least = total;
+                }
+            }
+            if d <= 32768 {
+                d = d * 2;
+            }
+        }
+    }
+    best
+}
+
+/// Add the changes of one observation's error to `delta`, whose entry `k` is for the divisor
+/// `lo + k`. False when a change falls outside, which cannot happen for `delta.len()` equal to
+/// `hi - lo + 1`.
+fn mark(delta: &mut [i128], x: u16, y: u8, lo: u16, hi: u16) -> bool
+    requires 0 < lo && lo <= hi
+{
+    let first: u32 = ((x / hi) as u32) + 1;
+    let end: u32 = ((x / lo) as u32) + 1;
+    if first >= end {
+        return true;
+    }
+    for q in first..end {
+        let at: u32 = (x as u32) / q + 1;
+        if at < lo as u32 {
+            return false;
+        }
+        let offset: usize = (at - (lo as u32)) as usize;
+        if offset >= delta.len() {
+            return false;
+        }
+        // A cell counts changes of one, so its size stays below 256 times the number of
+        // observations and cannot reach the limits of the type.
+        if q > y as u32 {
+            delta[offset] = delta[offset] -% 1;
+        } else {
+            delta[offset] = delta[offset] +% 1;
+        }
+    }
+    true
+}
+
+/// Turn changes into running sums and return the position of the first least one.
+fn lowest(delta: &mut [i128]) -> usize
+    requires delta.len() > 0
+    ensures result < delta.len() && delta.len() == old(delta).len()
+{
+    let mut best: usize = 0;
+    for i in 1..delta.len()
+        invariant best < delta.len() && delta.len() == old(delta).len()
+    {
+        delta[i] = delta[i] +% delta[i - 1];
+        if delta[i] < delta[best] {
+            best = i;
+        }
+    }
+    best
+}
+
+fn out_of_reach(max_error: u8) -> Failure
+    uses alloc
+{
+    let mut b = Buffer::new();
+    b.text("no divisor in 256..=65535 fits every preview observation within ");
+    b.uint(max_error as u64);
+    described(Error::Domain, b)
+}
+
+pub fn fit_scale(samples: &[(u16, u8)], max_error: u8) -> Result<u16, Failure> {
+    if samples.len() == 0 {
+        return Err(refuse(Error::Domain, "preview fitting needs at least one observation"));
+    }
+    let (first, last) = feasible(&samples, max_error);
+    if first > last {
+        return Err(out_of_reach(max_error));
+    }
+    let lo: u16 = first as u16;
+    let hi: u16 = last as u16;
+    let shift = best_shift(&samples, lo, hi);
+    if shift > 0 {
+        return Ok(shift);
+    }
+    // Score every remaining candidate without rescanning the observations
+    // at each divisor. At d = floor(x/q) + 1 the prediction drops below q.
+    // Its absolute error changes by one, toward y if q > y and away otherwise.
+    // Each observation contributes at most 255 changes regardless of range.
+    let mut delta = made(((hi - lo) as usize) + 1, 0i128)?;
+    let best = scan(&samples, &mut delta, lo, hi);
+    if best > (hi - lo) as usize {
+        return Err(plain(Error::Domain));
+    }
+    Ok(lo + (best as u16))
+}
+
+/// The position in `delta` of the best divisor, or its length if a change fell outside.
+fn scan(samples: &[(u16, u8)], delta: &mut [i128], lo: u16, hi: u16) -> usize
+    requires 0 < lo && lo <= hi && delta.len() > 0
+{
+    for i in 0..samples.len()
+        invariant delta.len() == old(delta).len()
+    {
+        let (x, y) = samples[i];
+        let inside = mark(&mut delta, x, y, lo, hi);
+        if !inside {
+            return delta.len();
+        }
+    }
+    lowest(&mut delta)
+}
+
+/// The ends of the interval of strides that predict each observed rank. An event is twice its
+/// position, plus one where an interval starts. In ascending order removals therefore come
+/// first at equal positions, so adjacent intervals never count as overlapping.
+fn endpoints(samples: &[(u32, usize)]) -> Result<Vec<u64>, Failure>
+    uses alloc
+{
+    let mut events: Vec<u64> = vec_new();
+    for i in 0..samples.len() {
+        let (target, rank) = samples[i];
+        if rank > u32::MAX as usize {
+            continue;
+        }
+        let (first, last) = divisors(target, rank as u32, rank as u32);
+        if first <= last {
+            put(&mut events, first * 2 + 1)?;
+            put(&mut events, (last + 1) * 2)?;
+        }
+    }
+    let sorted = sort(&mut events);
+    match sorted {
+        Ok(_) => Ok(events),
+        Err(e) => Err(plain(e)),
+    }
+}
+
+/// The first position where most intervals overlap, or 0 without intervals. A winning
+/// position always starts an interval, so it is a `u32`.
+fn densest(events: &[u64]) -> u32 {
+    let mut active: i64 = 0;
+    let mut most: i64 = 0;
+    let mut best: u32 = 0;
+    for i in 0..events.len() {
+        // The counts stay between zero and the number of events.
+        let position: u64 = events[i] / 2;
+        active = if events[i] % 2 == 1 { active +% 1 } else { active -% 1 };
+        if active > most && position <= u32::MAX as u64 {
+            most = active;
+            best = position as u32;
+        }
+    }
+    best
+}
+
+pub fn fit_stride(samples: &[(u32, usize)]) -> Result<u32, Failure> {
+    if samples.len() == 0 {
+        return Err(refuse(Error::Domain, "lookup fitting needs at least one observed rank"));
+    }
+    // Every achievable rank contributes one interval. A sweep of its
+    // endpoints finds the highest overlap in O(n log n), even at u32::MAX.
+    let events = endpoints(&samples)?;
+    let best = densest(&events);
+    if best == 0 {
+        return Err(refuse(Error::Domain, "no positive u32 stride predicts any observed rank"));
+    }
+    Ok(best)
+}

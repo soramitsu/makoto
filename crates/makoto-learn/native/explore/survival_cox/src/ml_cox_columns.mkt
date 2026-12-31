@@ -1,0 +1,287 @@
+use ml_cox_layout::Moment;
+use ml_matrix::{is_valid, zeros};
+use ml_matrix_parts::take_columns;
+use ml_model_columns::{Choice, choose_sized};
+use ml_model_solve::orthogonal;
+use ml_sum::{Pair, accumulate, accumulate_product, total};
+use ml_vec::{filled, row_fits};
+
+const ZERO: Pair = Pair { hi: 0.0, lo: 0.0 };
+
+/// The end of the block that begins with moment `e`.
+fn block_end(moments: &[Moment], e: usize) -> usize
+    requires e < moments.len()
+    ensures e < result && result <= moments.len()
+{
+    let mut end = e + 1;
+    while end < moments.len() && !moments[end].fresh
+        invariant e < end && end <= moments.len()
+        decreases moments.len() - end
+    {
+        end = end + 1;
+    }
+    end
+}
+
+fn copy_row(row: &[f64], out: &mut [f64])
+    ensures out.len() == old(out).len()
+{
+    for j in 0..out.len() {
+        if j < row.len() {
+            out[j] = row[j];
+        }
+    }
+}
+
+fn add_differences(row: &[f64], from: &[f64], w: f64, sums: &mut [Pair])
+    ensures sums.len() == old(sums).len()
+{
+    for j in 0..sums.len() {
+        if j < row.len() && j < from.len() {
+            let mut s = sums[j];
+            accumulate_product(&mut s, w, row[j] - from[j]);
+            sums[j] = s;
+        }
+    }
+}
+
+fn clear(sums: &mut [Pair])
+    ensures sums.len() == old(sums).len()
+{
+    for j in 0..sums.len() {
+        sums[j] = ZERO;
+    }
+}
+
+/// `centre = centre + sums / all`.
+fn move_centre(centre: &mut [f64], sums: &[Pair], all: f64)
+    ensures centre.len() == old(centre).len()
+{
+    for j in 0..centre.len() {
+        if j < sums.len() {
+            centre[j] = centre[j] + total(sums[j]) / all;
+        }
+    }
+}
+
+fn subtract(row: &mut [f64], centre: &[f64])
+    ensures row.len() == old(row).len()
+{
+    for j in 0..row.len() {
+        if j < centre.len() {
+            row[j] = row[j] - centre[j];
+        }
+    }
+}
+
+/// Centre the rows `from..end` of the table `a`.
+fn centre_rows(
+    a: &mut [f64],
+    m: usize,
+    p: usize,
+    weights: &[f64],
+    from: usize,
+    end: usize,
+    centre: &mut [f64],
+    sums: &mut [Pair],
+)
+    requires a.len() == m * p && weights.len() == m && from < end && end <= m
+    ensures a.len() == old(a).len()
+    ensures centre.len() == old(centre).len()
+    ensures sums.len() == old(sums).len()
+{
+    proof {
+        row_fits(from as int, m as int, p as int);
+    }
+    copy_row(&a[from * p..from * p + p], &mut centre);
+    clear(&mut sums);
+    let mut all = ZERO;
+    for i in from..end
+        invariant a.len() == m * p
+        invariant centre.len() == old(centre).len() && sums.len() == old(sums).len()
+    {
+        proof {
+            row_fits(i as int, m as int, p as int);
+        }
+        accumulate(&mut all, weights[i]);
+        add_differences(&a[i * p..i * p + p], &centre, weights[i], &mut sums);
+    }
+    move_centre(&mut centre, &sums, total(all));
+    for i in from..end
+        invariant a.len() == m * p
+        invariant centre.len() == old(centre).len() && sums.len() == old(sums).len()
+    {
+        proof {
+            row_fits(i as int, m as int, p as int);
+        }
+        subtract(&mut a[i * p..i * p + p], &centre);
+    }
+}
+
+fn centre_all(
+    a: &mut [f64],
+    m: usize,
+    p: usize,
+    weights: &[f64],
+    moments: &[Moment],
+    centre: &mut [f64],
+    sums: &mut [Pair],
+)
+    requires a.len() == m * p && weights.len() == m
+    ensures a.len() == old(a).len()
+{
+    let mut e: usize = 0;
+    while e < moments.len()
+        invariant a.len() == m * p && e <= moments.len()
+        decreases moments.len() - e
+    {
+        let next = block_end(&moments, e);
+        let (from, end) = (moments[e].first, moments[next - 1].end);
+        if from < end && end <= m {
+            centre_rows(&mut a, m, p, &weights, from, end, &mut centre, &mut sums);
+        }
+        e = next;
+    }
+}
+
+pub fn centre_blocks(a: &mut Matrix, l: &Layout, weights: &[f64]) -> Result<(), Error> {
+    let (m, p) = (a.rows, a.cols);
+    if !is_valid(&a) || weights.len() != m {
+        return Err(Error::Shape);
+    }
+    let mut centre = filled(p, 0.0)?;
+    let mut sums = filled(p, ZERO)?;
+    centre_all(&mut a.data, m, p, &weights, &l.moments, &mut centre, &mut sums);
+    Ok(())
+}
+
+/// The triangle of the factorization of `a` with its rows times `roots`.
+fn triangle(a: &Matrix, roots: &[f64]) -> Result<Matrix, Error>
+    uses alloc
+{
+    let mut t = ml_matrix::copied(&a)?;
+    ml_matrix_columns::scale_rows(&mut t, &roots)?;
+    let f = ml_qr::factor(&t)?;
+    ml_qr::upper(&f)
+}
+
+fn size_of(sizes: &[f64], columns: &[usize], l: usize) -> f64 {
+    if l < columns.len() && columns[l] < sizes.len() { sizes[columns[l]] } else { 0.0 }
+}
+
+/// Set a factor to 0 whose term is below the tolerance beside the column and all terms together: they
+/// decide about the rounding.
+fn drop_in_row(f: &mut [f64], kept: &[usize], own: f64, sizes: &[f64], tolerance: f64)
+    ensures f.len() == old(f).len()
+{
+    let mut whole = own;
+    for l in 0..f.len() {
+        whole = whole + f64_abs(f[l]) * size_of(&sizes, &kept, l);
+    }
+    for l in 0..f.len() {
+        if f64_abs(f[l]) * size_of(&sizes, &kept, l) <= tolerance * whole {
+            f[l] = 0.0;
+        }
+    }
+}
+
+fn drop_small(
+    f: &mut [f64],
+    rows: usize,
+    k: usize,
+    kept: &[usize],
+    aliased: &[usize],
+    sizes: &[f64],
+    tolerance: f64,
+)
+    requires f.len() == rows * k
+    ensures f.len() == old(f).len()
+{
+    for i in 0..rows
+        invariant f.len() == rows * k
+    {
+        proof {
+            row_fits(i as int, rows as int, k as int);
+        }
+        let own = size_of(&sizes, &aliased, i);
+        drop_in_row(&mut f[i * k..i * k + k], &kept, own, &sizes, tolerance);
+    }
+}
+
+/// The factors of the aliased columns. `q` holds the kept columns times `root`, with the rows times
+/// `roots`.
+fn factors(
+    a: &Matrix,
+    roots: &[f64],
+    c: &Choice,
+    q: &Matrix,
+    root: &Matrix,
+    sizes: &[f64],
+    tolerance: f64,
+) -> Result<Matrix, Error>
+    uses alloc
+{
+    let mut others = take_columns(&a, &c.aliased)?;
+    ml_matrix_columns::scale_rows(&mut others, &roots)?;
+    let parts = ml_matrix_gram::cross(&q, &others)?;
+    let f = ml_matrix_product::multiply(&root, &parts)?;
+    let mut t = ml_matrix::transposed(&f)?;
+    let (rows, k) = (t.rows, t.cols);
+    if !is_valid(&t) {
+        return Err(Error::Shape);
+    }
+    drop_small(&mut t.data, rows, k, &c.kept, &c.aliased, &sizes, tolerance);
+    Ok(t)
+}
+
+pub fn columns(a: &Matrix, roots: &[f64], sizes: &[f64], tolerance: f64) -> Result<Columns, Error> {
+    let r = triangle(&a, &roots)?;
+    let c = choose_sized(&r, &sizes, a.rows, tolerance)?;
+    let kept = ml_vec::copied(&c.kept)?;
+    let aliased = ml_vec::copied(&c.aliased)?;
+    if kept.len() == 0 {
+        let aliases = zeros(aliased.len(), 0)?;
+        let root = zeros(0, 0)?;
+        return Ok(Columns { kept: kept, aliased: aliased, aliases: aliases, root: root });
+    }
+    let own = take_columns(&a, &c.kept)?;
+    let o = orthogonal(&own, &roots)?;
+    let aliases = factors(&a, &roots, &c, &o.q, &o.root, &sizes, tolerance)?;
+    let root = ml_matrix::copied(&o.root)?;
+    Ok(Columns { kept: kept, aliased: aliased, aliases: aliases, root: root })
+}
+
+pub fn null_near(a: &Matrix, step: &[f64], sizes: &[f64], tolerance: f64) -> Result<
+    Option<Vec<f64>>,
+    Error,
+> {
+    if step.len() != a.cols {
+        return Err(Error::Shape);
+    }
+    if a.rows == 0 {
+        return Ok(Some(ml_vec::copied(&step)?));
+    }
+    let f = ml_qr::factor(&a)?;
+    let r = ml_qr::upper(&f)?;
+    let c = choose_sized(&r, &sizes, a.rows, tolerance)?;
+    if c.aliased.len() == 0 {
+        return Ok(None);
+    }
+    // The free columns keep their numbers. The others undo what those do to the rows.
+    let mut g = filled(step.len(), 0.0)?;
+    let mut free = filled(c.aliased.len(), 0.0)?;
+    ml_model_row::gather(&step, &c.aliased, &mut free);
+    ml_model_row::scatter(&free, &c.aliased, &mut g);
+    if c.kept.len() > 0 {
+        let moving = take_columns(&a, &c.aliased)?;
+        let mut right = ml_matrix_product::multiply_vector(&moving, &free)?;
+        ml_vector::scale(-1.0, &mut right);
+        let fixed = take_columns(&a, &c.kept)?;
+        let h = ml_qr::factor(&fixed)?;
+        let x = ml_qr::solve(&h, &right)?;
+        if x.len() == c.kept.len() {
+            ml_model_row::scatter(&x, &c.kept, &mut g);
+        }
+    }
+    Ok(Some(g))
+}

@@ -1,0 +1,77 @@
+use ml_log::ln;
+use ml_real::{ldexp, max};
+use ml_stats::Estimate;
+use ml_stats_moments::variance;
+use ml_stats_sums::unit;
+use ml_vec::{filled, push};
+
+/// The exponent of a unit in which the variances of `a` and `b` are normal numbers.
+fn unit_of(a: &[f64], b: &[f64]) -> i32 {
+    let mut m = 0.0;
+    for i in 0..a.len() {
+        m = max(m, f64_abs(a[i]));
+    }
+    for i in 0..b.len() {
+        if b[i] == b[i] {
+            m = max(m, f64_abs(b[i]));
+        }
+    }
+    unit(m)
+}
+
+/// The variance of `ln` or the value itself of `a[i]` and `b[i]` together where the rest `b` is
+/// present, or of `b` alone, in the unit `2^k`.
+fn spread(a: &[f64], b: &[f64], k: i32, both: bool, product: bool) -> Result<f64, Error>
+    uses alloc
+{
+    let mut out: Vec<f64> = vec_new();
+    for i in 0..b.len() {
+        if b[i] == b[i] && i < a.len() {
+            let x = if !both {
+                if product { ln(b[i]) } else { ldexp(b[i], 0 -% k) }
+            } else {
+                if product {
+                    ln(a[i]) + ln(b[i])
+                } else {
+                    ldexp(a[i], 0 -% k) + ldexp(b[i], 0 -% k)
+                }
+            };
+            push(&mut out, x)?;
+        }
+    }
+    variance(&out, Estimate::Sample)
+}
+
+fn strong(a: &[f64], rest: &[f64], product: bool) -> Result<f64, Error>
+    uses alloc
+{
+    let k = unit_of(&a, &rest);
+    let alone = spread(&a, &rest, k, false, product)?;
+    let together = spread(&a, &rest, k, true, product)?;
+    Ok(if together > 0.0 { max(0.0, 1.0 - alone / together) } else { 0.0 / 0.0 })
+}
+
+pub fn strength(p: &Parted) -> Result<Strength, Error> {
+    let trend = strong(&p.trend, &p.rest, p.product)?;
+    let mut seasons: Vec<f64> = vec_new();
+    for k in 0..p.seasons.len() {
+        push(&mut seasons, strong(&p.seasons[k], &p.rest, p.product)?)?;
+    }
+    Ok(Strength { trend: trend, seasons: seasons })
+}
+
+fn join(out: &mut [f64], a: &[f64], b: &[f64], product: bool)
+    ensures out.len() == old(out).len()
+{
+    for i in 0..out.len() {
+        if i < a.len() && i < b.len() {
+            out[i] = if product { a[i] * b[i] } else { a[i] + b[i] };
+        }
+    }
+}
+
+pub fn adjusted(p: &Parted) -> Result<Vec<f64>, Error> {
+    let mut out = filled(p.trend.len(), 0.0)?;
+    join(&mut out, &p.trend, &p.rest, p.product);
+    Ok(out)
+}

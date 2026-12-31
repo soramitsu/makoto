@@ -1,0 +1,113 @@
+use cmd_call::{lost, text_at};
+use cmd_host::{finish, refuse, request, stopped};
+use cmd_value::{contents, field, put_key, put_map, put_text};
+use learn_failure::{cloned, described};
+
+fn heard<T>(r: Result<T, Error>) -> Result<T, End> {
+    match r {
+        Ok(x) => Ok(x),
+        Err(e) => Err(End::Broken(e)),
+    }
+}
+
+fn fitted<T>(r: Result<T, Failure>) -> Result<T, End> {
+    match r {
+        Ok(x) => Ok(x),
+        Err(f) => Err(End::Refused(f)),
+    }
+}
+
+pub fn reason(why: Buffer) -> Failure {
+    let kind = if why.full { Error::Memory } else { Error::Domain };
+    described(kind, why)
+}
+
+pub fn refused(why: Buffer) -> End {
+    let f = reason(why);
+    End::Refused(f)
+}
+
+pub fn said(text: &[u8]) -> End {
+    let mut why = Buffer::new();
+    why.text(&text);
+    refused(why)
+}
+
+pub fn over(e: End) -> Result<(), Error> {
+    match e {
+        End::Stopped(class) => finish(class),
+        End::Broken(e) => Err(e),
+        End::Refused(f) => {
+            if f.kind == Error::Memory {
+                return Err(Error::Memory);
+            }
+            if f.text.len() == 0 {
+                refuse("the search met data that it cannot have")?;
+                return finish(Class::Infrastructure);
+            }
+            refuse(&f.text)?;
+            finish(Class::Failure)
+        }
+    }
+}
+
+pub fn granted(v: Value) -> Result<Value, End> {
+    if v.nodes.len() == 0 {
+        return Ok(v);
+    }
+    match stopped(&v) {
+        Some(class) => {
+            return Err(End::Stopped(class));
+        }
+        None => {}
+    }
+    let reason = heard(text_at(&v, "error"))?;
+    match reason {
+        Some(s) => Err(End::Refused(Failure { kind: Error::Domain, text: s })),
+        None => Ok(v),
+    }
+}
+
+pub fn simple(kind: u8, mode: &[u8]) -> Result<Value, End> {
+    let mut b = Buffer::new();
+    put_map(&mut b, 1);
+    put_key(&mut b, "mode");
+    put_text(&mut b, &mode);
+    match request(kind, b) {
+        Ok(v) => Ok(v),
+        Err(e) => Err(End::Broken(e)),
+    }
+}
+
+pub fn missing() -> End {
+    let e = lost();
+    End::Broken(e)
+}
+
+pub fn need(v: &Value, k: usize, key: &[u8]) -> Result<usize, End> {
+    if k >= v.nodes.len() {
+        let e = missing();
+        return Err(e);
+    }
+    match field(&v, k, &key) {
+        Some(i) => Ok(i),
+        None => {
+            let e = missing();
+            Err(e)
+        }
+    }
+}
+
+pub fn text_of(v: &Value, k: usize) -> Result<Vec<u8>, End> {
+    if k >= v.nodes.len() {
+        let e = missing();
+        return Err(e);
+    }
+    match contents(&v, k) {
+        Some(at) => fitted(cloned::<u8>(&v.bytes[at.start..at.end])),
+        None => {
+            let e = missing();
+            Err(e)
+        }
+    }
+}

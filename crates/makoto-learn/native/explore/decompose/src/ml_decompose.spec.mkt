@@ -1,0 +1,162 @@
+use ml_decompose_centre::{Centring, centring_of};
+use ml_error::Error;
+use ml_matrix::{Matrix, shaped};
+
+/// Principal components from the singular value decomposition of the centred data,
+/// `(X - centre) / scale = U D V^T`. The covariance matrix is never formed, so a component whose
+/// standard deviation is `c` times the largest loses the digits of `c`, not those of `c^2`.
+///
+/// With `n` rows, divisor `n - 1` (or `n`), and component `k`:
+///
+/// | Field | Definition |
+/// | --- | --- |
+/// | `loadings` | column `k` of `V`, of norm 1: the weights of the variables |
+/// | `scores` | column `k` of `U D`: the centred and scaled rows times the loadings |
+/// | `values` | `d_k`, the singular value |
+/// | `variances` | `d_k^2 / divisor`, the variance of the scores |
+/// | `ratios` | the variance over `total_variance` |
+///
+/// **Signs.** The leading element of every column of loadings is positive. It is the first one
+/// whose magnitude is at least `1 - 2^-20` times the largest. Every method of the `decompose`
+/// packages follows this rule for its loadings, or for its coordinates where it has none.
+/// **Order.** The variances fall. Components of equal variance have no order and no direction
+/// of their own: any rotation among them is as good.
+///
+/// **Rank.** A component that rounding could have made does not appear. There are at most `rank`
+/// components, and `rank` is at most the number of columns that are not constant, and at most
+/// `n - 1` for centred data. A constant column has loadings of 0. Data without any variation
+/// have rank 0 and no components. The two solvers count differently. `Accurate` does not count
+/// singular values. It counts the diagonal elements of a pivoted QR factorization of the columns
+/// scaled to similar norms that exceed `tolerance` times the first. So the units of the columns
+/// do not matter, and a small component of a column in small units stays. `Fast` takes
+/// `ml_svd::rank`, the singular values above `tolerance` times the largest.
+
+/// How the singular values are computed. See `ml_decompose_svd`.
+#[derive(Copy)]
+pub enum Solver {
+    /// `Accurate` when the smaller side of the table is at most 256, and `Fast` otherwise.
+    Automatic,
+    /// The error of each value is relative to that value. It keeps small components of columns
+    /// in different units.
+    Accurate,
+    /// The error of each value is relative to the largest one.
+    Fast,
+}
+
+#[derive(Copy)]
+pub struct Config {
+    /// The most components to return, or 0 for all of them.
+    pub components: usize,
+    /// Subtract the mean of each column.
+    pub centre: bool,
+    /// Divide each column by its standard deviation, which makes the variances the eigenvalues
+    /// of the correlation matrix. Do this when the columns have different units.
+    pub scale: bool,
+    /// Divide sums of squares by `n` and not by `n - 1`.
+    pub population: bool,
+    pub solver: Solver,
+    /// What counts as rounding. For `Accurate` a column is taken as a combination of others when
+    /// at most this part of it is left without them, and for `Fast` a singular value counts as 0
+    /// when it is at most this part of the largest.
+    pub tolerance: f64,
+}
+
+/// All components, centred and not scaled, with the divisor `n - 1`, the automatic solver and
+/// the tolerance `2^-44`, about 5.7e-14.
+pub fn defaults() -> Config;
+
+pub struct Pca {
+    pub rows: usize,
+    pub cols: usize,
+    /// What was done to the columns before.
+    pub centring: Centring,
+    pub scaled: bool,
+    /// `n - 1`, or `n`.
+    pub divisor: f64,
+    /// A row for each variable and a column for each component.
+    pub loadings: Matrix,
+    /// A row for each observation and a column for each component.
+    pub scores: Matrix,
+    /// The singular values, the largest first.
+    pub values: Vec<f64>,
+    pub variances: Vec<f64>,
+    pub ratios: Vec<f64>,
+    /// The running sums of `ratios`, at most 1.
+    pub running: Vec<f64>,
+    /// The sum of the variances of all variables, whether or not all components were asked for.
+    pub total_variance: f64,
+    /// The variance of each variable after scaling.
+    pub spread: Vec<f64>,
+    /// The number of components that the data have, by the rule of the solver above.
+    pub rank: usize,
+    /// The number of constant columns.
+    pub constant: usize,
+    /// `Accurate` or `Fast`, as it was used.
+    pub solver: Solver,
+    /// The sweeps of the iteration for the singular values.
+    pub iterations: usize,
+    /// False when that iteration stopped at its limit. Then the result is an approximation.
+    pub converged: bool,
+    /// What the iteration left. See `ml_decompose_svd::Factors`.
+    pub off_diagonal: f64,
+}
+
+/// The parts of `p` fit `k` components of a table with `n` rows and `m` columns.
+pub spec fn pca_of(p: Pca, n: int, m: int, k: int) -> bool {
+    shaped(p.loadings, m, k)
+        && shaped(p.scores, n, k)
+        && centring_of(p.centring, m)
+        && p.values.len() == k
+        && p.variances.len() == k
+        && p.ratios.len() == k
+        && p.running.len() == k
+        && p.spread.len() == m
+}
+
+/// The principal components of the rows of `x`.
+///
+/// `Error::Domain` for an infinity or a NaN (`ml_decompose_missing` takes gaps), for no rows,
+/// for a single row with the divisor `n - 1`, and when a variance overflows. `Error::Shape` for
+/// a matrix that does not hold `rows * cols` elements.
+pub fn fit(x: &Matrix, config: &Config) -> Result<Pca, Error>
+    uses alloc
+    ensures match result {
+        Ok(p) => pca_of(p, x.rows as int, x.cols as int, p.values.len()),
+        Err(_) => true,
+    };
+
+/// The scores of new rows: centred and scaled with the numbers of the fit, times the loadings.
+/// `Error::Shape` when the columns differ in number.
+pub fn transform(p: &Pca, x: &Matrix) -> Result<Matrix, Error>
+    uses alloc
+    ensures match result {
+        Ok(s) => s.rows == x.rows,
+        Err(_) => true,
+    };
+
+/// The rows that have these scores: `S V^T`, with the scale and the centre put back. With all
+/// components this gives the data of the fit up to rounding, and with fewer their best
+/// approximation of that rank.
+pub fn inverse(p: &Pca, scores: &Matrix) -> Result<Matrix, Error>
+    uses alloc
+    ensures match result {
+        Ok(x) => x.rows == scores.rows,
+        Err(_) => true,
+    };
+
+/// The scores divided by the standard deviations of the components, so that those of the fit
+/// have the variance 1.
+pub fn whiten(p: &Pca, scores: &Matrix) -> Result<Matrix, Error>
+    uses alloc
+    ensures match result {
+        Ok(w) => w.rows == scores.rows,
+        Err(_) => true,
+    };
+
+/// Undo `whiten`.
+pub fn colour(p: &Pca, whitened: &Matrix) -> Result<Matrix, Error>
+    uses alloc
+    ensures match result {
+        Ok(s) => s.rows == whitened.rows,
+        Err(_) => true,
+    };

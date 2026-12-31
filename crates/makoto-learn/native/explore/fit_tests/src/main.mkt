@@ -1,0 +1,360 @@
+mod ml_buffer;
+mod ml_error;
+mod ml_exp;
+mod ml_extended;
+mod ml_fit;
+mod ml_fit_drift;
+mod ml_fit_family;
+mod ml_fit_law;
+mod ml_fit_moments;
+mod ml_fit_names;
+mod ml_fit_result;
+mod ml_fit_sample;
+mod ml_fit_terms;
+mod ml_gamma;
+mod ml_log;
+mod ml_real;
+mod ml_special_tables;
+mod ml_sum;
+mod ml_trig;
+mod ml_vec;
+
+use ml_buffer::Buffer;
+use ml_error::Error;
+use ml_fit::{Options, fit};
+use ml_fit_family::Family;
+use ml_fit_moments::{by_l_moments, by_moments, l_moments, log_normal_l_moments};
+use ml_fit_names::{family_name, parameter_name};
+use ml_fit_result::{Basis, Fit, Outcome, Reason};
+use ml_fit_sample::{Sample, between, exact, truncated, weighted};
+use ml_fit_terms::{held, terms};
+
+/// Answers requests from the standard input until it ends. Each begins with a byte that says what
+/// follows, a second byte and four numbers: 1 for a function inside the package, 2 for the terms of
+/// a density, which are ten numbers, 3 for a fit. The four numbers of a fit are the number of
+/// observations, a sum of 1 for upper limits, 2 for weights and 4 for truncated data, and the
+/// range of the latter. The lower limits follow, then the upper limits and the weights. The answer
+/// is 32 numbers. Larger kinds are at `show_named`. The numbers of outcomes, reasons and bases are those in `verify.py`.
+fn main() -> u8
+    uses io, alloc
+{
+    for _request in 0..u64::MAX {
+        match read_byte() {
+            None => {
+                return 0;
+            }
+            Some(kind) => {
+                let which = byte();
+                let a = number();
+                let b = number();
+                let c = number();
+                let d = number();
+                if kind == 1 {
+                    show(inner(which, a, b));
+                } else if kind == 2 {
+                    show_terms(which, a, [b, c, d]);
+                } else if kind > 3 {
+                    show_named(kind, family(which), a as% u64);
+                } else {
+                    match answered(which, a as% u64, b as% u64, c, d) {
+                        Ok(f) => show_fit(&f),
+                        Err(_) => refused(),
+                    }
+                }
+            }
+        }
+    }
+    0
+}
+
+fn family(which: u8) -> Family {
+    match which {
+        1 => Family::Normal,
+        2 => Family::LogNormal,
+        3 => Family::Exponential,
+        4 => Family::Gamma,
+        5 => Family::Beta,
+        6 => Family::ChiSquared,
+        7 => Family::Student,
+        8 => Family::Fisher,
+        9 => Family::Uniform,
+        10 => Family::Binomial(40),
+        11 => Family::Poisson,
+        12 => Family::Weibull,
+        _ => family_after(which),
+    }
+}
+
+fn family_after(which: u8) -> Family {
+    match which {
+        13 => Family::Logistic,
+        14 => Family::Laplace,
+        15 => Family::Gumbel,
+        16 => Family::GumbelSmallest,
+        17 => Family::Pareto,
+        18 => Family::Cauchy,
+        19 => Family::InverseGaussian,
+        20 => Family::ExtremeValue,
+        21 => Family::NegativeBinomial,
+        _ => Family::Geometric,
+    }
+}
+
+fn numbers(n: u64) -> Result<Vec<f64>, Error>
+    uses io, alloc
+{
+    let mut r: Vec<f64> = vec_new();
+    for _i in 0..n {
+        ml_vec::push(&mut r, number())?;
+    }
+    Ok(r)
+}
+
+fn answered(which: u8, n: u64, flags: u64, from: f64, to: f64) -> Result<Fit, Error>
+    uses io, alloc
+{
+    let lower = numbers(n)?;
+    let upper = numbers(if flags & 1 == 1 { n } else { 0 })?;
+    let weights = numbers(if flags & 2 == 2 { n } else { 0 })?;
+    let mut s = if flags & 1 == 1 { between(&lower, &upper)? } else { exact(&lower)? };
+    if flags & 2 == 2 {
+        s = weighted(s, &weights)?;
+    }
+    if flags & 4 == 4 {
+        s = truncated(s, from, to)?;
+    }
+    fit(family(which), &s, Options { most_steps: 200 })
+}
+
+/// 4 for estimates by moments, 5 for those by L-moments, 6 for the L-moments, each with a 1 in
+/// front if there are any, 7 for the functions of a family by its name at the first number with the
+/// others as parameters, 8 for a line with the names and 9 for the split log-normal fit.
+fn show_named(kind: u8, f: Family, n: u64)
+    uses io, alloc
+{
+    if kind == 8 {
+        match names(f) {
+            Ok(b) => print_bytes(&b),
+            Err(_) => {}
+        }
+        return;
+    }
+    match numbers(n) {
+        Ok(xs) => {
+            if kind == 7 {
+                show_law(f, &xs);
+            } else if kind == 9 {
+                match f {
+                    Family::LogNormal => show_estimates(split(&xs)),
+                    _ => show_estimates(Err(Error::Domain)),
+                }
+            } else {
+                let r = if kind == 4 {
+                    by_moments(f, &xs)
+                } else if kind == 5 {
+                    by_l_moments(f, &xs)
+                } else {
+                    some(l_moments(&xs))
+                };
+                show_estimates(r);
+            }
+        }
+        Err(_) => show_estimates(Err(Error::Memory)),
+    }
+}
+
+/// Keep the location and scale in the same places as in kind 5.
+fn split(xs: &[f64]) -> Result<Option<[f64; 3]>, Error>
+    uses alloc
+{
+    match log_normal_l_moments(&xs)? {
+        Some(p) => Ok(Some([p.location.hi, p.scale, p.location.lo])),
+        None => Ok(None),
+    }
+}
+
+fn some(r: Result<[f64; 3], Error>) -> Result<Option<[f64; 3]>, Error> {
+    match r {
+        Ok(p) => Ok(Some(p)),
+        Err(e) => Err(e),
+    }
+}
+
+fn show_estimates(r: Result<Option<[f64; 3]>, Error>)
+    uses io
+{
+    let mut there: f64 = -1.0;
+    let mut p: [f64; 3] = [0.0; 3];
+    if let Ok(o) = r {
+        there = 0.0;
+        if let Some(q) = o {
+            there = 1.0;
+            p = q;
+        }
+    }
+    show(there);
+    for i in 0..3usize {
+        show(p[i]);
+    }
+}
+
+fn show_law(f: Family, xs: &[f64])
+    uses io
+{
+    let mut p: [f64; 3] = [0.0; 3];
+    for i in 0..3usize {
+        if i +% 1 < xs.len() {
+            p[i] = xs[i +% 1];
+        }
+    }
+    let x = if xs.len() > 0 { xs[0] } else { 0.0 };
+    show(ml_fit_law::pdf(f, p, x));
+    show(ml_fit_law::ln_pdf(f, p, x));
+    show(ml_fit_law::cdf(f, p, x));
+    show(ml_fit_law::sf(f, p, x));
+    show(ml_fit_law::quantile(f, p, ml_fit_law::cdf(f, p, x)));
+}
+
+fn names(f: Family) -> Result<Vec<u8>, Error>
+    uses alloc
+{
+    let mut b = Buffer::new();
+    family_name(&mut b, f);
+    for i in 0..ml_fit_family::parameters(f) {
+        if i == 0 {
+            b.text(": ");
+        } else {
+            b.text(", ");
+        }
+        parameter_name(&mut b, f, i);
+    }
+    b.text("\n");
+    b.finish()
+}
+
+/// An outcome that no fit has.
+fn refused()
+    uses io
+{
+    show(-1.0);
+    for _i in 0..31u32 {
+        show(0.0);
+    }
+}
+
+fn show_fit(f: &Fit)
+    uses io
+{
+    let o = outcome(f.outcome);
+    show(o[0]);
+    show(o[1]);
+    show(o[2]);
+    show(
+        match f.basis {
+            Basis::Observed => 0.0,
+            Basis::Expected => 1.0,
+            Basis::Extremes => 2.0,
+            Basis::Absent => 3.0,
+        },
+    );
+    for i in 0..3usize {
+        show(f.estimates[i]);
+    }
+    for i in 0..3usize {
+        show(f.errors[i]);
+    }
+    for i in 0..9usize {
+        show(f.covariance[i]);
+    }
+    show(f.ln_likelihood);
+    show(f.aic);
+    show(f.bic);
+    show(f.used as% f64);
+    show(f.weight);
+    for i in 0..3usize {
+        show(f.start[i]);
+    }
+    show(f.steps as% f64);
+    show(f.distance);
+    show(0.0);
+    show(0.0);
+    show(0.0);
+}
+
+fn outcome(o: Outcome) -> [f64; 3] {
+    match o {
+        Outcome::Maximum => [0.0, 0.0, 0.0],
+        Outcome::LocalMaximum => [1.0, 0.0, 0.0],
+        Outcome::AtEnd => [2.0, 0.0, 0.0],
+        Outcome::Stopped => [3.0, 0.0, 0.0],
+        Outcome::Without(r) => match r {
+            Reason::Impossible => [4.0, 0.0, 0.0],
+            Reason::AllEqual => [4.0, 1.0, 0.0],
+            Reason::Tied => [4.0, 2.0, 0.0],
+            Reason::Grows(i) => [4.0, 3.0, i as% f64],
+            Reason::Falls(i) => [4.0, 4.0, i as% f64],
+            Reason::NotOffered => [4.0, 5.0, 0.0],
+            Reason::Flat => [4.0, 6.0, 0.0],
+        },
+    }
+}
+
+fn show_terms(which: u8, x: f64, at: [f64; 3])
+    uses io
+{
+    let t = terms(held(family(which), at), x);
+    show(t.value);
+    for i in 0..3usize {
+        show(t.slope[i]);
+    }
+    for i in 0..6usize {
+        show(t.bend[i]);
+    }
+}
+
+fn inner(which: u8, a: f64, b: f64) -> f64 {
+    match which {
+        0 => ml_gamma::trigamma(a),
+        1 => ml_fit_drift::delta(a),
+        2 => ml_fit_drift::tau(a),
+        3 => ml_fit_drift::drift(a, b),
+        4 => ml_fit_drift::drift_of_tau(a, b),
+        _ => ml_fit_drift::gap(a),
+    }
+}
+
+fn byte() -> u8
+    uses io
+{
+    match read_byte() {
+        Some(b) => b,
+        None => 0,
+    }
+}
+
+fn word() -> u64
+    uses io
+{
+    let mut b: u64 = 0;
+    for _i in 0..8u32 {
+        b = (b <<% 8) | (byte() as u64);
+    }
+    b
+}
+
+fn number() -> f64
+    uses io
+{
+    f64_from_bits(word())
+}
+
+fn show(x: f64)
+    uses io
+{
+    let b: u64 = f64_to_bits(x);
+    let mut out: [u8; 8] = [0; 8];
+    for i in 0..8usize {
+        out[i] = ((b >> (56 - 8 * (i as u32))) & 0xff) as u8;
+    }
+    print_bytes(&out);
+}

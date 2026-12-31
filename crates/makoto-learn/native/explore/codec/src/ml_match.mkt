@@ -1,0 +1,216 @@
+/// No match, in the place of one.
+fn nothing(at: usize) -> Walk
+    ensures result.at == at && result.len == 0
+{
+    Walk { at: at, len: 0, dist: 0 }
+}
+
+/// A 15-bit hash of three bytes.
+fn hash(data: &[u8], i: usize) -> usize
+    requires i + 3 <= data.len()
+    ensures result < WINDOW
+{
+    let three: u32 = (data[i] as u32) | ((data[i + 1] as u32) << 8) | ((data[i + 2] as u32) << 16);
+    (((three *% 0x9e3779b1) >> 17) & 32767) as usize
+}
+
+/// Make `i` the first position of its chain and return the one that was first. Positions are
+/// kept modulo 2^32. An entry never written reads as position 0, which costs a comparison and
+/// does no harm, because every candidate is compared with the text.
+fn insert(data: &[u8], i: usize, head: &mut [u32], prev: &mut [u32]) -> u32
+    requires i + 3 <= data.len() && head.len() == WINDOW && prev.len() == WINDOW
+    ensures head.len() == WINDOW && prev.len() == WINDOW
+{
+    let h = hash(&data, i);
+    let earlier: u32 = head[h];
+    prev[i % WINDOW] = earlier;
+    head[h] = i as% u32;
+    earlier
+}
+
+/// Insert the positions `from..to` that have three bytes left.
+fn insert_all(data: &[u8], from: usize, to: usize, head: &mut [u32], prev: &mut [u32])
+    requires head.len() == WINDOW && prev.len() == WINDOW
+    ensures head.len() == WINDOW && prev.len() == WINDOW
+{
+    if data.len() < 3 {
+        return;
+    }
+    let end: usize = if to < data.len() - 2 { to } else { data.len() - 2 };
+    if from >= end {
+        return;
+    }
+    for i in from..end
+        invariant head.len() == WINDOW && prev.len() == WINDOW
+    {
+        let earlier = insert(&data, i, &mut head, &mut prev);
+    }
+}
+
+/// How many of the `limit` bytes at `a` and at `b` agree before the first difference.
+fn agreement(data: &[u8], a: usize, b: usize, limit: usize) -> usize
+    requires a <= b && b + limit <= data.len()
+    ensures result <= limit
+    ensures forall |k in 0..result| data[a + k] == data[b + k]
+{
+    for k in 0..limit
+        invariant forall |j in 0..k| data[a + j] == data[b + j]
+    {
+        if data[a + k] != data[b + k] {
+            return k;
+        }
+    }
+    limit
+}
+
+/// Insert position `i`, and find the longest earlier copy of the bytes there that is longer
+/// than `floor`. Among equally long copies the nearest wins.
+fn look(
+    data: &[u8],
+    i: usize,
+    floor: usize,
+    head: &mut [u32],
+    prev: &mut [u32],
+    effort: &Effort,
+) -> Walk
+    requires i <= data.len() && head.len() == WINDOW && prev.len() == WINDOW
+    ensures head.len() == WINDOW && prev.len() == WINDOW
+    ensures result.at == i && placed(result, data.len())
+    ensures result.len == 0 || result.len > floor
+{
+    if data.len() - i < SHORTEST {
+        return nothing(i);
+    }
+    let first = insert(&data, i, &mut head, &mut prev);
+    let rest: usize = data.len() - i;
+    let limit: usize = if rest < FULL { rest } else { FULL };
+    let tries: u32 = if floor < effort.good { effort.tries } else { effort.tries / 4 };
+    let found = search(&data, i, limit, &prev, first, tries, floor, effort.nice);
+    // A distant match of three bytes takes more bits than three literals mostly do.
+    if found.len == SHORTEST && found.dist > 4096 {
+        return nothing(i);
+    }
+    found
+}
+
+/// Follow the chain that starts at `first`.
+fn search(
+    data: &[u8],
+    i: usize,
+    limit: usize,
+    prev: &[u32],
+    first: u32,
+    tries: u32,
+    floor: usize,
+    nice: usize,
+) -> Walk
+    requires i + limit <= data.len() && SHORTEST <= limit && limit <= FULL && prev.len() == WINDOW
+    ensures result.at == i && placed(result, data.len())
+    ensures result.len == 0 || result.len > floor
+{
+    let mut found = nothing(i);
+    let mut gap: usize = 0;
+    let mut candidate: u32 = first;
+    for t in 0..tries
+        invariant found.at == i && placed(found, data.len())
+        invariant found.len == 0 || found.len > floor
+    {
+        let back: usize = ((i as% u32) -% candidate) as usize;
+        // Each link leads farther back. One that does not was overwritten by a later position.
+        if back <= gap || back > WINDOW || back > i {
+            break;
+        }
+        gap = back;
+        found = longer(&data, found, floor, back, limit);
+        if found.len >= nice || found.len >= limit {
+            break;
+        }
+        candidate = prev[(i - back) % WINDOW];
+    }
+    found
+}
+
+/// The match at the distance `back` if it is longer than `found` and `floor`, or else `found`.
+fn longer(data: &[u8], found: Walk, floor: usize, back: usize, limit: usize) -> Walk
+    requires found.at + limit <= data.len() && limit <= FULL && placed(found, data.len())
+    requires 1 <= back && back <= WINDOW && back <= found.at
+    requires found.len == 0 || found.len > floor
+    ensures result.at == found.at && placed(result, data.len())
+    ensures result.len == 0 || result.len > floor
+{
+    let i: usize = found.at;
+    let mut best: usize = if found.len > floor { found.len } else { floor };
+    if best < 2 {
+        best = 2;
+    }
+    if best >= limit {
+        return found;
+    }
+    // A copy longer than `best` agrees in this byte too. Most candidates do not.
+    if data[i - back + best] != data[i + best] {
+        return found;
+    }
+    let n = agreement(&data, i - back, i, limit);
+    if n <= best {
+        return found;
+    }
+    Walk { at: i, len: n, dist: back }
+}
+
+pub fn begin(data: &[u8], head: &mut [u32], prev: &mut [u32]) -> Walk {
+    insert_all(&data, 0, 1, &mut head, &mut prev);
+    nothing(0)
+}
+
+pub fn scan(
+    data: &[u8],
+    walk: &mut Walk,
+    head: &mut [u32],
+    prev: &mut [u32],
+    effort: &Effort,
+    tokens: &mut [u32],
+) -> usize {
+    let mut n: usize = 0;
+    while n < tokens.len() && walk.at < data.len()
+        invariant head.len() == WINDOW && prev.len() == WINDOW
+        invariant tokens.len() == old(tokens).len()
+        invariant placed(walk, data.len())
+        invariant n <= tokens.len()
+        invariant old(walk).at <= walk.at
+        invariant n > 0 ==> walk.at > old(walk).at
+        decreases data.len() - walk.at
+    {
+        tokens[n] = step(&data, &mut walk, &mut head, &mut prev, &effort);
+        n = n + 1;
+    }
+    n
+}
+
+/// Give out one literal or match and move behind it.
+fn step(data: &[u8], walk: &mut Walk, head: &mut [u32], prev: &mut [u32], effort: &Effort) -> u32
+    requires head.len() == WINDOW && prev.len() == WINDOW
+    requires placed(walk, data.len()) && walk.at < data.len()
+    ensures head.len() == WINDOW && prev.len() == WINDOW
+    ensures placed(walk, data.len())
+    ensures walk.at > old(walk).at
+{
+    let i: usize = walk.at;
+    let here = walk;
+    if here.len == 0 {
+        walk = look(&data, i + 1, 0, &mut head, &mut prev, &effort);
+        return data[i] as u32;
+    }
+    let mut known: usize = i + 1;
+    if here.len < effort.lazy {
+        let next = look(&data, i + 1, here.len, &mut head, &mut prev, &effort);
+        if next.len > here.len {
+            walk = next;
+            return data[i] as u32;
+        }
+        known = i + 2;
+    }
+    let end: usize = i + here.len;
+    insert_all(&data, known, end, &mut head, &mut prev);
+    walk = look(&data, end, 0, &mut head, &mut prev, &effort);
+    (here.dist as u32) * 65536 + ((here.len - 3) as u32)
+}

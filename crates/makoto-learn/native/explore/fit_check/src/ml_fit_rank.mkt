@@ -1,0 +1,98 @@
+use ml_exp::exp;
+use ml_fit::fit;
+use ml_fit_family::is_count;
+use ml_real::NAN;
+use ml_vec::push;
+
+/// A difference in AIC below which two families are about equally good.
+const CLOSE: f64 = 2.0;
+
+/// AIC with the second charge for an end of the range that is an observation.
+fn criterion(f: &Fit) -> f64 {
+    match f.family {
+        Family::Uniform => f.aic + 4.0,
+        Family::Pareto => f.aic + 2.0,
+        _ => f.aic,
+    }
+}
+
+fn has_estimates(f: &Fit) -> bool {
+    f.aic == f.aic
+}
+
+/// Whether the list has families of one kind only, and any at all.
+fn is_uniform(families: &[Family]) -> bool {
+    for i in 0..families.len() {
+        if is_count(families[i]) != is_count(families[0]) {
+            return false;
+        }
+    }
+    families.len() > 0
+}
+
+/// Whether `a` comes after `b`. Equal ones keep their order.
+fn is_after(a: &Fit, b: &Fit) -> bool {
+    if !has_estimates(&b) { false } else { !has_estimates(&a) || criterion(&a) > criterion(&b) }
+}
+
+/// Puts the last fit in its place among the others.
+fn settle(fits: &mut [Fit]) {
+    let n = fits.len();
+    for k in 0..n {
+        let j = n - k;
+        if j >= 2 && j <= fits.len() {
+            let a = fits[j - 2];
+            let b = fits[j - 1];
+            if is_after(&a, &b) {
+                fits[j - 2] = b;
+                fits[j - 1] = a;
+            }
+        }
+    }
+}
+
+pub fn rank(families: &[Family], s: &Sample, o: Options) -> Result<Ranking, Error> {
+    if !is_uniform(&families) {
+        return Err(Error::Domain);
+    }
+    let mut fits: Vec<Fit> = vec_new();
+    for i in 0..families.len() {
+        if i < families.len() {
+            let f = fit(families[i], &s, o)?;
+            push(&mut fits, f)?;
+            settle(&mut fits);
+        }
+    }
+    compared(&fits)
+}
+
+fn compared(fits: &[Fit]) -> Result<Ranking, Error>
+    uses alloc
+{
+    let best = if fits.len() > 0 { criterion(&fits[0]) } else { NAN };
+    let mut sum = 0.0;
+    let mut ranked: usize = 0;
+    for i in 0..fits.len() {
+        if fits[i].aic == fits[i].aic {
+            sum = sum + exp(0.5 * (best - criterion(&fits[i])));
+            ranked = ranked +% 1;
+        }
+    }
+    let mut r = Ranking { candidates: vec_new(), ranked: ranked, hardly_better: false };
+    for i in 0..fits.len() {
+        if i < fits.len() {
+            let f = fits[i];
+            let own = criterion(&f);
+            let d = own - best;
+            let share = if d == d { exp(-0.5 * d) / sum } else { 0.0 };
+            push(
+                &mut r.candidates,
+                Candidate { fit: f, criterion: own, difference: d, share: share },
+            )?;
+            if i == 1 {
+                r.hardly_better = d < CLOSE;
+            }
+        }
+    }
+    Ok(r)
+}

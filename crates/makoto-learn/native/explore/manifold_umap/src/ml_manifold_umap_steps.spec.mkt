@@ -1,0 +1,67 @@
+use ml_error::Error;
+use ml_neighbors::Links;
+use ml_random::Rng;
+
+/// The inside of `ml_manifold_umap`: the epochs of the descent, and the objective.
+
+/// The settings of the descent.
+#[derive(Copy)]
+pub struct Plan {
+    /// The curve `1 / (1 + a x^(2 b))`.
+    pub a: f64,
+    pub b: f64,
+    /// The rate of the first epoch.
+    pub rate: f64,
+    /// The weight of the repulsion.
+    pub strength: f64,
+    /// How many other points each attraction draws.
+    pub negatives: usize,
+    pub epochs: usize,
+}
+
+/// The edge with the share `r` of the largest weight acts in epoch `e = 1, 2, ..` when
+/// `floor(e r)` is above `floor((e - 1) r)`, both products rounded. So in `N` epochs it acts
+/// `floor(N r)` times, evenly spread.
+pub fn acts(r: f64, e: usize) -> bool;
+
+/// Do the epochs `from + 1` to `to` on the places `y`, `n` rows of `dims`, for a symmetric graph.
+///
+/// An epoch visits the entries `(i, j)` of the graph by rows and then by columns, so each edge
+/// comes up in both directions. When the entry acts, with `alpha = rate (1 - (e - 1) / epochs)`:
+///
+/// 1. With `D = |y_i - y_j|^2 > 0`, `y_i` moves by `alpha` times the clipped
+///    `-2 a b D^(b - 1) / (1 + a D^b) (y_i - y_j)`, and `y_j` by the opposite.
+/// 2. `negatives` times a point `m` is drawn with `ml_random::below(r, n)`. Unless `m` is `i`, `y_i`
+///    moves by `alpha` times the clipped
+///    `strength 2 b / ((0.001 + D) (1 + a D^b)) (y_i - y_m)` with `D = |y_i - y_m|^2`.
+///
+/// Every move uses the places as they are at that moment. Clipping limits each coordinate to 4
+/// in magnitude. `D^b` is computed as `exp(b ln D)`.
+pub fn descend(
+    y: &mut [f64],
+    n: usize,
+    dims: usize,
+    g: &Links,
+    plan: Plan,
+    from: usize,
+    to: usize,
+    r: &mut Rng,
+)
+    ensures y.len() == old(y).len();
+
+/// The loss whose slope the moves of an epoch follow on average (after Damrich and Hamprecht,
+/// 2021). With the weight `w` of a pair from the graph, 0 where it has no entry, the sum `s_i` of
+/// the weights at point `i`, and `v = 1 / (1 + a D^b)` from the map, it is the sum over all pairs of
+/// `-2 w ln v - strength negatives (s_i + s_j) / (2 n) ln(1 - v)`.
+///
+/// Drawn points push point `i` with the weight `s_i` and not the mean of `s_i` and `s_j`, so this is
+/// the average for pairs with equal sums. As in the repulsion, 0.001 is added to `D` in `1 - v`,
+/// which keeps the number finite for equal places. The graph has its lists in order.
+pub fn sampled_loss(y: &[f64], n: usize, dims: usize, g: &Links, plan: Plan) -> Result<f64, Error>
+    uses alloc;
+
+/// The cross entropy of the memberships, `w ln(w / v) + (1 - w) ln((1 - w) / (1 - v))` summed over
+/// all pairs, with the same `1 - v`. UMAP is often said to lower this number. The few draws give
+/// the repulsion a much smaller weight than `1 - w`, so it can go up while `sampled_loss` falls.
+pub fn cross_entropy(y: &[f64], n: usize, dims: usize, g: &Links, plan: Plan) -> Result<f64, Error>
+    uses alloc;

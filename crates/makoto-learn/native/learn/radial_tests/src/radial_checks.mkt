@@ -1,0 +1,408 @@
+use learn_failure::{cloned, hushed, made, put};
+use learn_model::Model;
+use learn_radial::fit;
+use learn_radial_axis::{Scored, changes};
+use cases::{Table, pair, power, ranges};
+use learn_radial_cut::{Cut, MAX_CUTS};
+use learn_radial_audit::Kind;
+use learn_radial_queries::{Check, Stop, Trace, probe};
+use learn_sample::{Bounds, Sample};
+
+pub fn run(r: &mut Report, all: bool) -> Result<(), Failure> {
+    if !all {
+        return Ok(());
+    }
+    let done = checked(&mut r);
+    match done {
+        Ok(_) => Ok(()),
+        Err(e) => Err(hushed(e)),
+    }
+}
+
+fn checked(r: &mut Report) -> Result<(), Failure>
+    uses io, alloc
+{
+    changes_match(&mut r)?;
+    sixth_power(&mut r)?;
+    overflow(&mut r)?;
+    equal_cover(&mut r)?;
+    invalid(&mut r)?;
+    Ok(())
+}
+
+/// The changes of the items in order of their scores, found by looking at every pair of
+/// neighbors. `None` when one score has two classes.
+fn sorted_changes(items: &[Scored]) -> Option<usize> {
+    if items.len() == 0 {
+        return None;
+    }
+    let mut count: usize = 0;
+    for i in 0..items.len() {
+        for k in 0..items.len() {
+            let a = items[i];
+            let b = items[k];
+            if a.score == b.score && a.class != b.class {
+                return None;
+            }
+        }
+        // The item with the next greater score, if any, has the class that follows.
+        let next = after(&items, items[i].score);
+        match next {
+            Some(b) => {
+                if b.class != items[i].class && first(&items, i) {
+                    count = count +% 1;
+                }
+            }
+            None => {}
+        }
+    }
+    Some(count)
+}
+
+fn after(items: &[Scored], score: i64) -> Option<Scored> {
+    let mut best: Option<Scored> = None;
+    for k in 0..items.len() {
+        let b = items[k];
+        let nearer = match best {
+            Some(c) => b.score < c.score,
+            None => true,
+        };
+        if b.score > score && nearer {
+            best = Some(b);
+        }
+    }
+    best
+}
+
+/// Whether no item before `i` has its score.
+fn first(items: &[Scored], i: usize) -> bool {
+    for k in 0..i {
+        if k < items.len() && i < items.len() {
+            if items[k].score == items[i].score {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+/// The scores with the digits of `code` to base 3 as their classes.
+fn labeled(scores: [i64; 5], code: usize) -> Result<Vec<Scored>, Failure>
+    uses alloc
+{
+    let mut items: Vec<Scored> = vec_new();
+    let mut rest: usize = code;
+    for k in 0..5usize {
+        put(&mut items, Scored { score: scores[k], class: rest % 3 })?;
+        rest = rest / 3;
+    }
+    Ok(items)
+}
+
+/// `changes_matches_sorted_three_class_runs_and_collisions`.
+fn changes_match(r: &mut Report) -> Result<(), Failure>
+    uses io, alloc
+{
+    let none: [Scored; 0] = [];
+    r.expect("changes: none without items", changes(&none, MAX_CUTS) == None);
+    let scores: [[i64; 5]; 3] = [[2, 0, 4, 1, 3], [2, 0, 2, 3, 1], [1, 1, 1, 1, 1]];
+    let mut same: bool = true;
+    for s in 0..3usize {
+        for code in 0..243usize {
+            let items = labeled(scores[s], code)?;
+            let expected = sorted_changes(&items);
+            for limit in 0..MAX_CUTS + 1 {
+                let wanted = match expected {
+                    Some(n) => if n <= limit { Some(n) } else { None },
+                    None => None,
+                };
+                if changes(&items, limit) != wanted {
+                    same = false;
+                }
+            }
+        }
+    }
+    r.expect("changes: 243 labelings of three score lists with 7 limits", same);
+    Ok(())
+}
+
+/// `full_grid_identifies_sixth_power_and_four_cuts`. The point (6,6) is inside the last
+/// boundary and (7,0) outside, reversing their order under either a second or a fourth power.
+fn sixth_power(r: &mut Report) -> Result<(), Failure>
+    uses io, alloc
+{
+    let inputs = ranges(-6, 8, 1, 15);
+    let mut rows: Vec<Sample> = vec_new();
+    for x in -6..9i64 {
+        for y in 1..16i64 {
+            let z: i64 = power(x -% 1, 2) +% power(y -% 8, 2);
+            let label: i64 = if z == 0 {
+                8
+            } else if z == 1 {
+                -3
+            } else if z <= 64 {
+                20
+            } else if z <= 93312 {
+                4
+            } else {
+                -7
+            };
+            put(&mut rows, Sample { x: pair(x, y)?, y: label })?;
+        }
+    }
+    let model = fit(&rows, &inputs)?;
+    let output = Bounds { min: -7, max: 20 };
+    match model {
+        Some(m) => {
+            r.expect("fit: the center, the degree and four cuts", sixth(&m));
+            r.expect("fit: every row is predicted", predicted(&m, &rows, output)?);
+            let names = named()?;
+            let code = learn_emit::emit(&m, &names, &inputs, output, "r")?;
+            r.expect("fit: the model has a source", !missing(&code));
+        }
+        None => r.expect("fit: a model", false),
+    }
+    Ok(())
+}
+
+/// Whether the model gives every row its label.
+fn predicted(m: &Model, rows: &[Sample], output: Bounds) -> Result<bool, Failure>
+    uses alloc
+{
+    for i in 0..rows.len() {
+        if m.predict(&rows[i].x, output)? != Some(rows[i].y) {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+fn sixth(m: &Model) -> bool {
+    let ends: [i64; 4] = [0, 1, 64, 93312];
+    let values: [i64; 5] = [8, -3, 20, 4, -7];
+    match m {
+        Model::Radial(cut) => {
+            cut.center == [1, 8]
+                && cut.degree == 6
+                && learn_sample::equal(&cut.thresholds, &ends)
+                && learn_sample::equal(&cut.values, &values)
+        }
+        _ => false,
+    }
+}
+
+fn missing(code: &Option<learn_emit::Expression>) -> bool {
+    match code {
+        Some(_) => false,
+        None => true,
+    }
+}
+
+/// The names `a` and `b`.
+fn named() -> Result<Vec<Vec<u8>>, Failure>
+    uses alloc
+{
+    let mut out: Vec<Vec<u8>> = vec_new();
+    put(&mut out, made(1, 97u8)?)?;
+    put(&mut out, made(1, 98u8)?)?;
+    Ok(out)
+}
+
+/// `prediction_and_emission_reject_overflow_in_offset_power_or_sum`. 2^10 raised to the sixth
+/// fits, 2^11 does not. Each 1400^6 fits separately but their sum exceeds i64::MAX.
+fn overflow(r: &mut Report) -> Result<(), Failure>
+    uses io, alloc
+{
+    let output = Bounds { min: 0, max: 1 };
+    let names = named()?;
+    for k in 0..3usize {
+        let h: i64 = if k == 0 { i64::MIN } else { 0 };
+        let max: i64 = if k == 0 { 1 } else if k == 1 { 2048 } else { 1400 };
+        let mut values = made(1, 1i64)?;
+        put(&mut values, 0)?;
+        let m = Model::Radial(
+            Cut { center: [h, 0], degree: 6, thresholds: made(1, 0i64)?, values: values },
+        );
+        let inputs = ranges(0, max, 0, max);
+        let row = pair(max, max)?;
+        r.expect("overflow: no prediction", m.predict(&row, output)? == None);
+        let code = learn_emit::emit(&m, &names, &inputs, output, "r")?;
+        r.expect("overflow: no source", missing(&code));
+    }
+    Ok(())
+}
+
+/// A search on `rows` whose teacher answers `label` for every row.
+fn constant(rows: &[Vec<i64>], inputs: &[Bounds], budget: usize, label: i64) -> Result<
+    Trace,
+    Failure,
+>
+    uses io, alloc
+{
+    let mut teacher = Table {
+        cells: made(rows.len(), label)?,
+        width: 1,
+        stop: usize::MAX,
+        counting: false,
+        asked: 0,
+    };
+    let found = probe(&rows, &inputs, budget, &mut teacher);
+    found
+}
+
+/// Whether check `j` is the cover step of query `j + 10` with fewer alternatives than the one
+/// before it.
+fn step(c: Check, j: usize, before: usize, predicted: i64) -> bool {
+    let cover = match c.kind {
+        Kind::Cover => true,
+        _ => false,
+    };
+    cover
+        && c.query == j +% 10
+        && c.predicted == predicted
+        && c.alternatives > 0
+        && c.alternatives < before
+}
+
+fn whole_cover(t: &Trace, predicted: i64) -> bool {
+    let mut before: usize = usize::MAX;
+    for j in 0..t.checks.len() {
+        let c = t.checks[j];
+        if !step(c, j, before, predicted) {
+            return false;
+        }
+        let at: usize = j +% 9;
+        if at >= t.samples.indices.len() {
+            return false;
+        }
+        if t.samples.indices[at] != c.index {
+            return false;
+        }
+        before = c.alternatives;
+    }
+    true
+}
+
+fn all(v: &[usize], n: usize) -> bool {
+    for i in 0..v.len() {
+        if v[i] != n {
+            return false;
+        }
+    }
+    true
+}
+
+fn distinct(v: &[usize]) -> bool {
+    for i in 0..v.len() {
+        for k in 0..i {
+            if k < v.len() {
+                if v[k] == v[i] {
+                    return false;
+                }
+            }
+        }
+    }
+    true
+}
+
+fn prefix(a: &[usize], b: &[usize]) -> bool {
+    if a.len() > b.len() {
+        return false;
+    }
+    for i in 0..a.len() {
+        if a[i] != b[i] {
+            return false;
+        }
+    }
+    true
+}
+
+/// `all_equal_cover_is_a_unique_budget_prefix_on_translated_reordered_grids`.
+fn equal_cover(r: &mut Report) -> Result<(), Failure>
+    uses io, alloc
+{
+    let inputs = ranges(-149, 106, 300, 555);
+    let mut pool: Vec<Vec<i64>> = vec_new();
+    for k in 0..65536i64 {
+        let i: i64 = 65535 - k;
+        put(&mut pool, pair(i % 256 - 149, i / 256 + 300)?)?;
+    }
+    let t = constant(&pool, &inputs, 256, -7)?;
+    let ended = match t.stop {
+        Stop::Budget => true,
+        Stop::MinimalAgreement => false,
+    };
+    r.expect("equal cover: the budget ends it", ended && t.samples.indices.len() == 256);
+    r.expect("equal cover: no cuts", t.cuts.len() == 256 && all(&t.cuts, 0));
+    r.expect(
+        "equal cover: every choice remains",
+        t.remaining.len() == 256 && all(&t.remaining, 196608),
+    );
+    r.expect("equal cover: 247 steps", t.checks.len() == 247 && whole_cover(&t, -7));
+    r.expect("equal cover: no row is asked for twice", distinct(&t.samples.indices));
+    let at: usize = if t.checks.len() > 0 { t.checks[0].index } else { 0 };
+    let first = at < pool.len() && pool[at].len() == 2 && pool[at][0] == 103 && pool[at][1] == 432;
+    r.expect("equal cover: the first step", first);
+    let budgets: [usize; 5] = [9, 10, 31, 127, 255];
+    for k in 0..5usize {
+        let n: usize = budgets[k];
+        let shorter = constant(&pool, &inputs, n, 23)?;
+        let same = shorter.samples.indices.len() == n
+            && prefix(&shorter.samples.indices, &t.samples.indices)
+            && shorter.checks.len() +% 9 == n
+            && whole_cover(&shorter, 23);
+        r.expect("equal cover: a smaller budget gives a prefix", same);
+    }
+    if pool.len() > 1 {
+        let second = cloned(&pool[1])?;
+        pool[0] = second;
+    }
+    let doubled = constant(&pool, &inputs, 10, 0)?;
+    r.expect("equal cover: no plan with a repeated row", doubled.checks.len() == 0);
+    if pool.len() > 1 {
+        let short = constant(&pool[1..pool.len()], &inputs, 10, 0)?;
+        r.expect("equal cover: no plan with a missing row", short.checks.len() == 0);
+    }
+    Ok(())
+}
+
+/// Whether a search on three rows with this budget is refused without asking.
+fn refused(inputs: &[Bounds], budget: usize) -> Result<bool, Failure>
+    uses io, alloc
+{
+    let mut rows: Vec<Vec<i64>> = vec_new();
+    for i in 0..3i64 {
+        put(&mut rows, pair(i, i)?)?;
+    }
+    let mut teacher = Table {
+        cells: made(3, 0i64)?,
+        width: 1,
+        stop: usize::MAX,
+        counting: false,
+        asked: 0,
+    };
+    let found = probe(&rows, &inputs, budget, &mut teacher);
+    let failed = match found {
+        Ok(_) => false,
+        Err(_) => true,
+    };
+    Ok(failed && teacher.asked == 0)
+}
+
+/// The first half of `invalid_probe_arguments_and_contradictory_labels_are_rejected`. The
+/// texts of all refusals are in `golden/probes.txt`.
+fn invalid(r: &mut Report) -> Result<(), Failure>
+    uses io, alloc
+{
+    let side = ranges(0, 2, 0, 2);
+    let one: [Bounds; 1] = [side[0]];
+    r.expect("invalid: one range", refused(&one, 2)?);
+    let long = ranges(0, 256, 0, 256);
+    r.expect("invalid: 257 values", refused(&long, 2)?);
+    let short = ranges(0, 1, 0, 1);
+    r.expect("invalid: a row out of range", refused(&short, 2)?);
+    r.expect("invalid: no probes", refused(&side, 0)?);
+    r.expect("invalid: one probe", refused(&side, 1)?);
+    r.expect("invalid: more probes than rows", refused(&side, 4)?);
+    Ok(())
+}

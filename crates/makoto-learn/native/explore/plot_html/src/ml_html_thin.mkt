@@ -1,0 +1,306 @@
+use ml_geometry::{Point, Rect};
+use ml_paint::Rgba;
+use ml_plot_maps::{ramp, shade};
+use ml_plot_marks::draw;
+use ml_plot_model::Kind;
+use ml_plot_stage::{color_of, marker_of, size_of, spot, visible};
+use ml_real::{clamp, is_finite};
+use ml_scene::{Image, Pixels};
+use ml_shapes::{Marker, is_open, marker};
+use ml_vec::{filled, push};
+
+pub fn crowded(m: &Mark, on: &Stage, most: usize) -> bool {
+    if m.x.len() <= most {
+        return false;
+    }
+    m.kind == Kind::Scatter && !m.look.hollow && !is_open(marker_of(&m, &on))
+}
+
+/// Phases of a point within a sample, along each side.
+const PHASES: usize = 4;
+
+/// The most samples along a side of an image.
+const WIDEST: f64 = 12000.0;
+
+/// How much of each sample a shape covers, for each of its phases. `wide` samples are a row.
+struct Stamp {
+    wide: usize,
+    cover: Vec<f64>,
+}
+
+/// The samples of an image, with colours multiplied by the opacity.
+struct Canvas {
+    wide: usize,
+    high: usize,
+    r: Vec<f64>,
+    g: Vec<f64>,
+    b: Vec<f64>,
+    a: Vec<f64>,
+}
+
+pub fn draw_or_image(
+    s: &mut Scene,
+    m: &Mark,
+    on: &Stage,
+    t: &Theme,
+    faint: bool,
+    most: usize,
+) -> Result<(), Error> {
+    if crowded(&m, &on, most) {
+        return image_of(&mut s, &m, &on, &t);
+    }
+    draw(&mut s, &m, &on, &t, faint)
+}
+
+pub fn image_of(s: &mut Scene, m: &Mark, on: &Stage, t: &Theme) -> Result<(), Error> {
+    let n = m.x.len();
+    if n != m.y.len() || m.u.len() != 0 && m.u.len() != n || m.z.len() != 0 && m.z.len() != n {
+        return Err(Error::Shape);
+    }
+    let mut size = size_of(&m, t.marker, n);
+    if m.u.len() > 0 {
+        size = match m.look.size {
+            Some(x) => x,
+            None => 2.6 * size,
+        };
+    }
+    let fine = FINE as f64;
+    let edge = size + 1.0;
+    let r = Rect {
+        left: on.plot.left - edge,
+        bottom: on.plot.bottom - edge,
+        right: on.plot.right + edge,
+        top: on.plot.top + edge,
+    };
+    let across = f64_ceil((r.right - r.left) * fine);
+    let up = f64_ceil((r.top - r.bottom) * fine);
+    if !(across >= 1.0) || !(up >= 1.0) || !(across <= WIDEST) || !(up <= WIDEST) {
+        return Err(Error::Limit);
+    }
+    let wide: usize = across as% usize;
+    let high: usize = up as% usize;
+    let Some(total) = ml_vec::product(wide, high) else {
+        return Err(Error::Limit);
+    };
+    let mut c = Canvas {
+        wide: wide,
+        high: high,
+        r: filled(total, 0.0)?,
+        g: filled(total, 0.0)?,
+        b: filled(total, 0.0)?,
+        a: filled(total, 0.0)?,
+    };
+    paint(&mut c, &m, &on, &t, size, r)?;
+    let samples = plain(&c.r, &c.g, &c.b, &c.a)?;
+    let place = Rect {
+        left: r.left,
+        bottom: r.top - up / fine,
+        right: r.left + across / fine,
+        top: r.top,
+    };
+    s.image(
+        Image { width: wide, height: high, pixels: Pixels::Rgba, place: place, smooth: true },
+        &samples,
+    );
+    Ok(())
+}
+
+/// The samples as bytes, with the colours no longer multiplied by the opacity.
+fn plain(r: &[f64], g: &[f64], b: &[f64], a: &[f64]) -> Result<Vec<u8>, Error>
+    uses alloc
+{
+    let mut out: Vec<u8> = vec_new();
+    if r.len() != a.len() || g.len() != a.len() || b.len() != a.len() {
+        return Err(Error::Shape);
+    }
+    for i in 0..a.len() {
+        let w = a[i];
+        let part = if w > 0.0 { 1.0 / w } else { 0.0 };
+        push(&mut out, byte(r[i] * part))?;
+        push(&mut out, byte(g[i] * part))?;
+        push(&mut out, byte(b[i] * part))?;
+        push(&mut out, byte(w))?;
+    }
+    Ok(out)
+}
+
+fn byte(x: f64) -> u8 {
+    let n: i64 = f64_floor(x * 255.0 + 0.5) as% i64;
+    if n < 0 {
+        return 0;
+    }
+    if n > 255 { 255 } else { n as u8 }
+}
+
+fn paint(c: &mut Canvas, m: &Mark, on: &Stage, t: &Theme, size: f64, r: Rect) -> Result<(), Error>
+    uses alloc
+{
+    let own = color_of(&m, &on, &t, 1.0);
+    let kind = marker_of(&m, &on);
+    let colors = ramp(&m, &on)?;
+    let mut most: f64 = 0.0;
+    for i in 0..m.u.len() {
+        if is_finite(m.u[i]) && m.u[i] > most {
+            most = m.u[i];
+        }
+    }
+    let fine = FINE as f64;
+    let whole = stamp(kind, size * fine)?;
+    for i in 0..m.x.len() {
+        let p = if i < m.y.len() {
+            spot(&on, m.x[i], m.y[i])
+        } else {
+            Point { x: 0.0 / 0.0, y: 0.0 }
+        };
+        if visible(&on, p) {
+            let mut color = own;
+            let mut known = true;
+            if i < m.z.len() {
+                match shade(&colors, m.z[i]) {
+                    Some(x) => {
+                        color = x;
+                    }
+                    None => {
+                        known = false;
+                    }
+                }
+            }
+            let x = (p.x - r.left) * fine;
+            let y = (r.top - p.y) * fine;
+            if known {
+                if i < m.u.len() {
+                    let scale = if m.u[i] > 0.0 && most > 0.0 {
+                        f64_sqrt(m.u[i] / most)
+                    } else {
+                        0.0
+                    };
+                    if scale > 0.0 {
+                        let one = stamp(kind, size * fine * scale)?;
+                        press(&mut c, &one, x, y, color);
+                    }
+                } else {
+                    press(&mut c, &whole, x, y, color);
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The cover of a marker of `size` samples, centred in the middle sample or a part of one further.
+fn stamp(kind: Marker, size: f64) -> Result<Stamp, Error>
+    uses alloc
+{
+    let reach: usize = clamp(f64_ceil(size * 0.9) + 1.0, 1.0, 4000.0) as% usize;
+    let wide: usize = 2 *% reach +% 1;
+    let mut out = Stamp { wide: wide, cover: vec_new() };
+    let path = marker(kind, size);
+    let round = kind == Marker::Circle;
+    for phase in 0..PHASES * PHASES {
+        let dx = (phase % PHASES) as f64 / PHASES as f64;
+        let dy = (phase / PHASES) as f64 / PHASES as f64;
+        for row in 0..wide {
+            for col in 0..wide {
+                let x = col as% f64 - reach as% f64 - dx;
+                let y = row as% f64 - reach as% f64 - dy;
+                push(&mut out.cover, covered(&path.points, round, size / 2.0, x, y))?;
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// How much of the sample with the upper left corner `(x, y)` a shape covers. `y` points down.
+fn covered(corners: &[Point], round: bool, radius: f64, x: f64, y: f64) -> f64 {
+    let mut n: f64 = 0.0;
+    for i in 0..6usize {
+        for k in 0..6usize {
+            let p = Point { x: x + (k as f64 + 0.5) / 6.0, y: -(y + (i as f64 + 0.5) / 6.0) };
+            let inside = if round {
+                p.x * p.x + p.y * p.y <= radius * radius
+            } else {
+                surrounds(&corners, p)
+            };
+            if inside {
+                n += 1.0;
+            }
+        }
+    }
+    n / 36.0
+}
+
+/// Whether a polygon has a point inside.
+fn surrounds(corners: &[Point], p: Point) -> bool {
+    let n = corners.len();
+    if n == 0 {
+        return false;
+    }
+    let mut inside = false;
+    let mut last = corners[n - 1];
+    for i in 0..n {
+        let q = corners[i];
+        if (q.y > p.y) != (last.y > p.y) {
+            let cut = q.x + (p.y - q.y) / (last.y - q.y) * (last.x - q.x);
+            if p.x < cut {
+                inside = !inside;
+            }
+        }
+        last = q;
+    }
+    inside
+}
+
+/// Paint a stamp over the image around the sample position `(x, y)`.
+fn press(c: &mut Canvas, s: &Stamp, x: f64, y: f64, color: Rgba) {
+    // To the nearest phase, which can be the first one of the next sample.
+    let fx = f64_floor(x * PHASES as f64 + 0.5);
+    let fy = f64_floor(y * PHASES as f64 + 0.5);
+    if !(fx >= 0.0) || !(fy >= 0.0) || !(fx < 1e9) || !(fy < 1e9) {
+        return;
+    }
+    let ix: usize = fx as% usize;
+    let iy: usize = fy as% usize;
+    let phase: usize = (iy % PHASES) * PHASES + ix % PHASES;
+    let wide = s.wide;
+    let reach: usize = wide / 2;
+    let col: usize = ix / PHASES;
+    let row: usize = iy / PHASES;
+    let first: usize = phase *% wide *% wide;
+    let cells = c.wide;
+    let high = c.high;
+    for i in 0..wide {
+        let line: usize = row +% i;
+        if line >= reach && line - reach < high {
+            let into: usize = (line - reach) *% cells;
+            let from: usize = first +% i *% wide;
+            for k in 0..wide {
+                let at: usize = col +% k;
+                if at >= reach && at - reach < cells {
+                    let n: usize = from +% k;
+                    let part = if n < s.cover.len() { s.cover[n] } else { 0.0 };
+                    if part > 0.0 {
+                        blend(
+                            &mut c.r,
+                            &mut c.g,
+                            &mut c.b,
+                            &mut c.a,
+                            into +% (at - reach),
+                            color,
+                            part * color.a,
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn blend(r: &mut [f64], g: &mut [f64], b: &mut [f64], a: &mut [f64], i: usize, c: Rgba, w: f64) {
+    if i < r.len() && i < g.len() && i < b.len() && i < a.len() {
+        let rest = 1.0 - w;
+        r[i] = r[i] * rest + c.r * w;
+        g[i] = g[i] * rest + c.g * w;
+        b[i] = b[i] * rest + c.b * w;
+        a[i] = a[i] * rest + w;
+    }
+}

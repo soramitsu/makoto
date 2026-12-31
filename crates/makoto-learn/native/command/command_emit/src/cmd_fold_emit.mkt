@@ -1,0 +1,966 @@
+use cmd_clip::nearest;
+use cmd_count_emit::tree_count;
+use cmd_form::{Words, fill, item, joined, made, name, number, set, twin, words};
+use cmd_guard_emit::Guard;
+use cmd_rows_emit::{Rows, append, name_rows, row};
+use cmd_sequence_end::{counting, End, Readout, optimization, positions, put_sequence};
+use cmd_table::Type;
+use learn_failure::{cloned, closed, plain, put};
+use learn_length_gate::Gate;
+use learn_sequence_decoder::Head;
+use ml_buffer::Buffer;
+
+/// What all steps of a network share.
+struct Plan {
+    /// Which channels of the state have an influence on the result.
+    live: Vec<bool>,
+    fields: Vec<Vec<u8>>,
+    kinds: Vec<Option<Type>>,
+    links: Vec<Vec<u8>>,
+    /// Whether the state is a sum of bytes. Then the sums are wide, and each is clipped once.
+    unsigned: bool,
+    /// The state in which every byte is 255, if a step can end there early, or 0.
+    full: u64,
+    /// The rows that each node appends, if any.
+    rows: Option<Rows>,
+    gate: Option<Gate>,
+    /// The names `p`, `helper`, `packed_ty`, `extra` and `full`.
+    words: Words,
+}
+
+fn flags(live: &[bool]) -> Result<Vec<bool>, Failure>
+    uses alloc
+{
+    let mut out: Vec<bool> = vec_new();
+    for i in 0..live.len() {
+        put(&mut out, live[i])?;
+    }
+    Ok(out)
+}
+
+/// Follow the influence from the results through the matrices of the children. A channel without
+/// one at the root can still feed a visible channel of a parent.
+fn influence(net: &MultiNetwork) -> Result<Vec<bool>, Failure>
+    uses alloc
+{
+    let width = net.bias.len();
+    let mut live: Vec<bool> = vec_new();
+    for i in 0..width {
+        let mut used = false;
+        for r in 0..net.readout.len() {
+            used = used || weight(&net.readout[r], i) != 0;
+        }
+        put(&mut live, used)?;
+    }
+    // Every pass but the last one finds a channel.
+    for _ in 0..width {
+        let before = flags(&live)?;
+        for j in 0..net.children.len() {
+            for i in 0..before.len() {
+                if before[i] {
+                    for c in 0..live.len()
+                        invariant j < net.children.len() && i < before.len()
+                    {
+                        if c < live.len() && child(&net, j, i, c) != 0 {
+                            live[c] = true;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    Ok(live)
+}
+
+fn weight(row: &[i32], i: usize) -> i32 {
+    if i < row.len() { row[i] } else { 0 }
+}
+
+/// The weight of channel `c` of child `j` for channel `i`.
+fn child(net: &MultiNetwork, j: usize, i: usize, c: usize) -> i32 {
+    if j < net.children.len() {
+        if i < net.children[j].len() {
+            return weight(&net.children[j][i], c);
+        }
+    }
+    0
+}
+
+/// The weight of field `c` for channel `i`.
+fn own(net: &MultiNetwork, i: usize, c: usize) -> i32 {
+    if i < net.payload.len() { weight(&net.payload[i], c) } else { 0 }
+}
+
+/// The only value of a sum that is a copy of it.
+fn projection(weights: &[i32], bias: i32) -> Option<usize> {
+    let mut found: Option<usize> = None;
+    if bias != 0 {
+        return None;
+    }
+    for i in 0..weights.len() {
+        if weights[i] != 0 {
+            if weights[i] != 1 || found != None {
+                return None;
+            }
+            found = Some(i);
+        }
+    }
+    found
+}
+
+fn binary(m: &[Vec<i32>]) -> bool {
+    for i in 0..m.len() {
+        for j in 0..m[i].len()
+            invariant i < m.len()
+        {
+            if m[i][j] != 0 && m[i][j] != 1 {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+/// Whether the state is a sum of unsigned bytes.
+fn additive(net: &MultiNetwork, kinds: &[Option<Type>]) -> bool {
+    for i in 0..kinds.len() {
+        if kinds[i] != Some(Type::U8) {
+            return false;
+        }
+    }
+    for i in 0..net.bias.len() {
+        if net.bias[i] != 0 {
+            return false;
+        }
+    }
+    for j in 0..net.children.len() {
+        if !binary(&net.children[j]) {
+            return false;
+        }
+    }
+    binary(&net.payload)
+}
+
+fn everywhere(live: &[bool]) -> bool {
+    for i in 0..live.len() {
+        if !live[i] {
+            return false;
+        }
+    }
+    true
+}
+
+fn power(i: usize) -> u64 {
+    let mut x: u64 = 1;
+    for _ in 0..i {
+        x = x *% 256;
+    }
+    x
+}
+
+fn learned(r: &Readout) -> bool {
+    match r.end {
+        End::Guarded(g) => match g {
+            Guard::Learned(_) => true,
+            _ => false,
+        },
+        End::Byte => false,
+        End::Count(_) => false,
+    }
+}
+
+fn plan(t: &Tree, net: &MultiNetwork, harvest: &Harvest) -> Result<Plan, Failure>
+    uses alloc
+{
+    let mut fields: Vec<Vec<u8>> = vec_new();
+    let mut kinds: Vec<Option<Type>> = vec_new();
+    let mut links: Vec<Vec<u8>> = vec_new();
+    for i in 0..t.fields.len() {
+        let label = cloned::<u8>(&t.fields[i].name)?;
+        if t.fields[i].link {
+            put(&mut links, label)?;
+        } else {
+            put(&mut fields, label)?;
+            put(&mut kinds, t.fields[i].kind)?;
+        }
+    }
+    let live = influence(&net)?;
+    let mut w = words();
+    name(&mut w, "p", &t.prefix);
+    set(&mut w, "helper", "{p}fold");
+    name(&mut w, "packed_ty", "u32");
+    name(&mut w, "extra", "");
+    let mut unsigned = false;
+    let mut full: u64 = 0;
+    let mut rows: Option<Rows> = None;
+    let mut gate: Option<Gate> = None;
+    match harvest {
+        Harvest::Rows(l) => {
+            name(&mut w, "packed_ty", "u64");
+            gate = l.gate;
+            let mut ends = false;
+            let mut searched = false;
+            match l.end {
+                Some(r) => {
+                    ends = true;
+                    searched = learned(&r);
+                }
+                None => {
+                    rows = Some(l.rows);
+                    name(&mut w, "extra", ", &mut output");
+                }
+            }
+            unsigned = (ends || l.gate != None) && additive(&net, &kinds);
+            // A sum of bytes is final as soon as every channel has reached 255. A proof for all
+            // trees and the rows of all nodes need the whole traversal.
+            if unsigned && searched && !l.total && everywhere(&live) {
+                full = power(net.payload.len()) -% 1;
+            }
+        }
+        _ => {}
+    }
+    number(&mut w, "full", full as% i64);
+    Ok(
+        Plan {
+            live: live,
+            fields: fields,
+            kinds: kinds,
+            links: links,
+            unsigned: unsigned,
+            full: full,
+            rows: rows,
+            gate: gate,
+            words: w,
+        },
+    )
+}
+
+/// Expressions for the fields of the node `arg`.
+fn payload(plan: &Plan, w: &Words) -> Result<Vec<Vec<u8>>, Failure>
+    uses alloc
+{
+    let mut w = twin(&w);
+    let mut out: Vec<Vec<u8>> = vec_new();
+    for i in 0..plan.fields.len() {
+        name(&mut w, "name", &plan.fields[i]);
+        let text = if i < plan.kinds.len() && plan.kinds[i] == Some(Type::Bool) {
+            made("(if {arg}.{name} {{ 1i64 }} else {{ 0i64 }})", &w)?
+        } else if plan.unsigned {
+            made("({arg}.{name} as u64)", &w)?
+        } else {
+            made("({arg}.{name} as i64)", &w)?
+        };
+        put(&mut out, text)?;
+    }
+    Ok(out)
+}
+
+/// Append a return for a node whose own fields already saturate the state.
+fn put_saturated(plan: &Plan, net: &MultiNetwork, code: &mut Buffer, w: &Words) -> Result<
+    (),
+    Failure,
+>
+    uses alloc
+{
+    let mut w = twin(&w);
+    let mut test = Buffer::new();
+    for c in 0..net.payload.len() {
+        if projection(&net.payload[c], 0) == None {
+            return Ok(());
+        }
+    }
+    for i in 0..plan.fields.len() {
+        let mut used = false;
+        for c in 0..net.payload.len() {
+            used = used || projection(&net.payload[c], 0) == Some(i);
+        }
+        if used {
+            if test.data.len() > 0 {
+                test.text(" && ");
+            }
+            name(&mut w, "field", &plan.fields[i]);
+            fill(&mut test, "{arg}.{field} == 255u8", &w);
+        }
+    }
+    let text = closed(test)?;
+    name(&mut w, "test", &text);
+    fill(&mut code, "if {test} {{ return {full}u64; }}\n", &w);
+    Ok(())
+}
+
+/// Whether a visible channel depends on child `j`.
+fn matters(plan: &Plan, net: &MultiNetwork, j: usize) -> bool {
+    for i in 0..plan.live.len() {
+        if plan.live[i] {
+            for c in 0..net.bias.len() {
+                if child(&net, j, i, c) != 0 {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Whether each channel gets at least one byte of child `j`.
+fn fills(net: &MultiNetwork, j: usize) -> bool {
+    for i in 0..net.bias.len() {
+        let mut found = false;
+        for c in 0..net.bias.len() {
+            found = found || child(&net, j, i, c) == 1;
+        }
+        if !found {
+            return false;
+        }
+    }
+    true
+}
+
+/// Append the calls for the children, and return expressions for the channels of all of them.
+fn put_children(plan: &Plan, net: &MultiNetwork, code: &mut Buffer, w: &Words) -> Result<
+    Vec<Vec<u8>>,
+    Failure,
+>
+    uses alloc
+{
+    let mut w = twin(&w);
+    let each = plan.rows != None;
+    let mut out: Vec<Vec<u8>> = vec_new();
+    for j in 0..plan.links.len() {
+        number(&mut w, "j", j as% i64);
+        name(&mut w, "link", &plan.links[j]);
+        set(&mut w, "packed", "{p}child{j}");
+        if each || matters(&plan, &net, j) {
+            fill(
+                &mut code,
+                "let {packed} = match {arg}.{link} {{
+                    Some({p}next) => {helper}(&(*{p}next), {fuel}{extra}), None => 0{packed_ty},
+                }};
+",
+                &w,
+            );
+            if each {
+                fill(&mut code, "if {packed} == u64::MAX {{ return u64::MAX; }}\n", &w);
+            }
+            // The other children can only be skipped when every channel gets a byte of this one.
+            if plan.full > 0 && j +% 1 < plan.links.len() && fills(&net, j) {
+                fill(&mut code, "if {packed} == {full}u64 {{ return {full}u64; }}\n", &w);
+            }
+        }
+        for i in 0..net.bias.len() {
+            if i == 0 {
+                set(&mut w, "shift", "{packed}");
+            } else {
+                number(&mut w, "bits", 8 *% (i as% i64));
+                set(&mut w, "shift", "({packed} >> {bits})");
+            }
+            let text = if plan.unsigned {
+                made("({shift} & 255u64)", &w)?
+            } else {
+                made("(({shift} & 255{packed_ty}) as i64)", &w)?
+            };
+            put(&mut out, text)?;
+        }
+    }
+    Ok(out)
+}
+
+/// Add a term to a sum. Without `signed` the weights are 0 and 1.
+fn put_term(sum: &mut Buffer, x: &[u8], weight: i32)
+    uses alloc
+{
+    if weight == 0 {
+        return;
+    }
+    if sum.data.len() > 0 {
+        sum.text(" + ");
+    }
+    if weight == 1 {
+        sum.text(&x);
+        return;
+    }
+    let mut w = words();
+    name(&mut w, "x", &x);
+    number(&mut w, "w", weight as i64);
+    fill(&mut sum, "({x}) * ({w}i64)", &w);
+    if w.full {
+        sum.full = true;
+    }
+}
+
+/// Append the statements that clip a sum of signed terms, and return an expression for the byte.
+fn put_clipped(code: &mut Buffer, local: &[u8], sum: Buffer, bias: i32) -> Result<Vec<u8>, Failure>
+    uses alloc
+{
+    let mut w = words();
+    name(&mut w, "name", &local);
+    number(&mut w, "bias", bias as i64);
+    let mut text = closed(sum)?;
+    if text.len() == 0 {
+        number(&mut w, "bias", nearest(bias) as i64);
+        return made("{bias}u8", &w);
+    }
+    if bias != 0 {
+        name(&mut w, "sum", &text);
+        set(&mut w, "last", "({bias}i64)");
+        text = made("{sum} + {last}", &w)?;
+    }
+    name(&mut w, "sum", &text);
+    fill(
+        &mut code,
+        "let {name} = {sum}; let {name}byte = if {name} < 0 {{ 0u8 }} else if {name} > 255 {{ 255u8 }} else {{ {name} as u8 }};\n",
+        &w,
+    );
+    made("{name}byte", &w)
+}
+
+/// Append the statements for the new state, and return expressions for its bytes.
+fn put_state(
+    plan: &Plan,
+    net: &MultiNetwork,
+    code: &mut Buffer,
+    w: &Words,
+    values: &[Vec<u8>],
+    children: &[Vec<u8>],
+) -> Result<Vec<Vec<u8>>, Failure>
+    uses alloc
+{
+    let mut w = twin(&w);
+    let width = net.bias.len();
+    let mut state: Vec<Vec<u8>> = vec_new();
+    let mut clips = Buffer::new();
+    for i in 0..net.bias.len() {
+        let mut sum = Buffer::new();
+        if i < plan.live.len() {
+            if plan.live[i] {
+                for c in 0..values.len() {
+                    put_term(&mut sum, &values[c], own(&net, i, c));
+                }
+                for k in 0..children.len() {
+                    if width > 0 {
+                        put_term(&mut sum, &children[k], child(&net, k / width, i, k % width));
+                    }
+                }
+            }
+        }
+        number(&mut w, "i", i as% i64);
+        set(&mut w, "name", "{p}channel{i}");
+        let local = made("{name}", &w)?;
+        let seen = i < plan.live.len() && plan.live[i];
+        if !seen || (plan.unsigned && sum.data.len() == 0) {
+            let zero = cloned::<u8>("0u8")?;
+            put(&mut state, zero)?;
+        } else if plan.unsigned {
+            let text = closed(sum)?;
+            name(&mut w, "sum", &text);
+            fill(&mut code, "let {name} = {sum};\n", &w);
+            fill(
+                &mut clips,
+                "let {name}byte = if {name} > 255 {{255u8}} else {{{name} as u8}};\n",
+                &w,
+            );
+            let byte = made("{name}byte", &w)?;
+            put(&mut state, byte)?;
+        } else {
+            let byte = put_clipped(&mut code, &local, sum, net.bias[i])?;
+            put(&mut state, byte)?;
+        }
+    }
+    let text = closed(clips)?;
+    code.text(&text);
+    Ok(state)
+}
+
+/// The two channels of a sum that is a difference of bytes, or the same channel twice for a copy.
+struct Short {
+    more: usize,
+    less: usize,
+}
+
+fn short(weights: &[i32]) -> Option<Short> {
+    let mut more: Option<usize> = None;
+    let mut less: Option<usize> = None;
+    for i in 0..weights.len() {
+        if weights[i] == 1 && more == None {
+            more = Some(i);
+        } else if weights[i] == -1 && less == None {
+            less = Some(i);
+        } else if weights[i] != 0 {
+            return None;
+        }
+    }
+    match more {
+        Some(a) => match less {
+            Some(b) => Some(Short { more: a, less: b }),
+            None => Some(Short { more: a, less: a }),
+        },
+        None => None,
+    }
+}
+
+/// Append the statements for the results at a node, and return expressions for them. A byte or the
+/// positive difference of two bytes needs no wide sum.
+fn put_values(net: &MultiNetwork, code: &mut Buffer, w: &Words, state: &[Vec<u8>]) -> Result<
+    Vec<Vec<u8>>,
+    Failure,
+>
+    uses alloc
+{
+    let mut w = twin(&w);
+    let mut out: Vec<Vec<u8>> = vec_new();
+    for i in 0..net.readout.len() {
+        let bias = weight(&net.output_bias, i);
+        number(&mut w, "i", i as% i64);
+        let brief = if bias == 0 { short(&net.readout[i]) } else { None };
+        match brief {
+            Some(s) => {
+                let x = item(&state, s.more)?;
+                if s.more == s.less {
+                    put(&mut out, x)?;
+                } else {
+                    let y = item(&state, s.less)?;
+                    set(&mut w, "name", "{p}result{i}byte");
+                    name(&mut w, "x", &x);
+                    name(&mut w, "y", &y);
+                    fill(
+                        &mut code,
+                        "let {name} = if {x} > {y} {{ {x} - {y} }} else {{ 0u8 }};\n",
+                        &w,
+                    );
+                    let local = made("{name}", &w)?;
+                    put(&mut out, local)?;
+                }
+            }
+            None => {
+                let mut sum = Buffer::new();
+                for c in 0..state.len() {
+                    name(&mut w, "v", &state[c]);
+                    let x = made("({v} as i64)", &w)?;
+                    put_term(&mut sum, &x, weight(&net.readout[i], c));
+                }
+                let local = made("{p}result{i}", &w)?;
+                let byte = put_clipped(&mut code, &local, sum, bias)?;
+                put(&mut out, byte)?;
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// Append the result of the function from its values.
+fn put_result(harvest: &Harvest, code: &mut Buffer, values: &[Vec<u8>]) -> Result<(), Failure>
+    uses alloc
+{
+    let mut w = words();
+    match harvest {
+        Harvest::Byte => {
+            let y = item(&values, 0)?;
+            code.text(&y);
+        }
+        Harvest::Array => {
+            let list = joined(&values)?;
+            name(&mut w, "list", &list);
+            fill(&mut code, "[{list}]", &w);
+        }
+        Harvest::Named(r) => {
+            let mut pairs: Vec<Vec<u8>> = vec_new();
+            for i in 0..r.fields.len() {
+                if i < values.len() {
+                    name(&mut w, "k", &r.fields[i]);
+                    name(&mut w, "v", &values[i]);
+                    let pair = made("{k}: {v}", &w)?;
+                    put(&mut pairs, pair)?;
+                }
+            }
+            let list = joined(&pairs)?;
+            name(&mut w, "pairs", &list);
+            name(&mut w, "name", &r.ty);
+            fill(&mut code, "{name} {{ {pairs} }}", &w);
+        }
+        Harvest::Rows(_) => {
+            return Err(plain(Error::Shape));
+        }
+    }
+    Ok(())
+}
+
+/// Append the statements that add the row of a node to the output.
+fn put_row(
+    plan: &Plan,
+    code: &mut Buffer,
+    w: &Words,
+    rows: Rows,
+    values: &[Vec<u8>],
+    inputs: &[Vec<u8>],
+) -> Result<(), Failure>
+    uses alloc
+{
+    let mut w = twin(&w);
+    let line = row(rows, &values)?;
+    match plan.gate {
+        Some(g) => {
+            let mut feature = item(&inputs, g.feature)?;
+            if plan.unsigned {
+                let field = item(&plan.fields, g.feature)?;
+                name(&mut w, "field", &field);
+                feature = made("{arg}.{field}", &w)?;
+            }
+            let p = made("{p}", &w)?;
+            let text = append(g, &feature, &line, "output", "u64::MAX", &p, "")?;
+            code.text(&text);
+        }
+        None => {
+            name(&mut w, "row", &line);
+            fill(
+                &mut code,
+                "let ready = vec_try_reserve(&mut output, 1);
+                    if !ready {{ return u64::MAX; }}
+                    vec_push(&mut output, {row});
+",
+                &w,
+            );
+        }
+    }
+    Ok(())
+}
+
+/// Append the state as one integer.
+fn put_packed(plan: &Plan, code: &mut Buffer, w: &Words, state: &[Vec<u8>])
+    uses alloc
+{
+    let mut w = twin(&w);
+    let mut any = false;
+    for i in 0..state.len() {
+        if i < plan.live.len() {
+            if plan.live[i] {
+                if any {
+                    code.text(" + ");
+                }
+                name(&mut w, "v", &state[i]);
+                number(&mut w, "scale", power(i) as% i64);
+                if i == 0 && plan.unsigned {
+                    fill(&mut code, "({v} as {packed_ty})", &w);
+                } else {
+                    fill(&mut code, "({v} as {packed_ty}) * {scale}{packed_ty}", &w);
+                }
+                any = true;
+            }
+        }
+    }
+    if !any {
+        fill(&mut code, "0{packed_ty}", &w);
+    }
+}
+
+/// The code for one node, whose variable is `arg`. At the root it ends with the result and in the
+/// helper with the state. `fuel` is the measure for the children.
+fn step(
+    plan: &Plan,
+    net: &MultiNetwork,
+    harvest: &Harvest,
+    arg: &[u8],
+    fuel: &[u8],
+    root: bool,
+) -> Result<Vec<u8>, Failure>
+    uses alloc
+{
+    let mut code = Buffer::new();
+    let mut w = twin(&plan.words);
+    name(&mut w, "arg", &arg);
+    name(&mut w, "fuel", &fuel);
+    let inputs = payload(&plan, &w)?;
+    if plan.full > 0 {
+        put_saturated(&plan, &net, &mut code, &w)?;
+    }
+    let children = put_children(&plan, &net, &mut code, &w)?;
+    let state = put_state(&plan, &net, &mut code, &w, &inputs, &children)?;
+    if root {
+        let values = put_values(&net, &mut code, &w, &state)?;
+        put_result(&harvest, &mut code, &values)?;
+        return closed(code);
+    }
+    match plan.rows {
+        Some(r) => {
+            let values = put_values(&net, &mut code, &w, &state)?;
+            put_row(&plan, &mut code, &w, r, &values, &inputs)?;
+        }
+        None => {}
+    }
+    put_packed(&plan, &mut code, &w, &state);
+    closed(code)
+}
+
+/// The helper with its recursion. `param` is another parameter and `effect` its effects.
+fn recursion(
+    plan: &Plan,
+    net: &MultiNetwork,
+    harvest: &Harvest,
+    w: &Words,
+    param: &[u8],
+    effect: &[u8],
+) -> Result<Vec<u8>, Failure>
+    uses alloc
+{
+    let text = step(&plan, &net, &harvest, "node", "remaining - 1", false)?;
+    let mut w = twin(&w);
+    name(&mut w, "param", &param);
+    name(&mut w, "effect", &effect);
+    name(&mut w, "recursive", &text);
+    made(
+        "fn {helper}(node: &{record}, remaining:u64{param}) -> {packed_ty}
+        {effect} decreases remaining
+        {{ if remaining == 0 {{return 0{packed_ty};}} {recursive} }}",
+        &w,
+    )
+}
+
+pub fn emit_fold(t: &Tree, net: &MultiNetwork, harvest: &Harvest, hint: usize) -> Result<
+    Folded,
+    Failure,
+> {
+    if t.args.len() == 0 {
+        return Err(plain(Error::Shape));
+    }
+    let shared = plan(&t, &net, &harvest)?;
+    let mut w = twin(&shared.words);
+    name(&mut w, "record", &t.ty);
+    name(&mut w, "arg", &t.args[0]);
+    match harvest {
+        Harvest::Rows(l) => match l.end {
+            Some(_) => {
+                return ended(&t, &shared, &net, &harvest, &l.end, l.rows, l.total, &w);
+            }
+            None => {
+                return listed(&shared, &net, &harvest, l.rows, hint, &w);
+            }
+        },
+        _ => {}
+    }
+    let body = step(&shared, &net, &harvest, &t.args[0], "u64::MAX", true)?;
+    let helper = recursion(&shared, &net, &harvest, &w, "", "")?;
+    Ok(Folded { body: body, helper: helper, variant: None })
+}
+
+/// Rows of all nodes. A refused reservation leaves nothing behind of a walk that is not complete,
+/// and no state is as great as the sign for it.
+fn listed(
+    plan: &Plan,
+    net: &MultiNetwork,
+    harvest: &Harvest,
+    rows: Rows,
+    hint: usize,
+    w: &Words,
+) -> Result<Folded, Failure>
+    uses alloc
+{
+    let mut w = twin(&w);
+    name_rows(&mut w, rows);
+    set(&mut w, "output", "{p}output");
+    if rows.fallible {
+        set(&mut w, "success", "Ok({output})");
+    } else {
+        set(&mut w, "success", "{output}");
+    }
+    let mut leaf = Buffer::new();
+    put_leaf(&plan, &mut leaf, &w);
+    let text = closed(leaf)?;
+    name(&mut w, "leaf", &text);
+    match plan.gate {
+        Some(g) => {
+            number(&mut w, "most", (if g.above > g.below { g.above } else { g.below }) as i64);
+            set(&mut w, "wrong_leaf", "> {most}");
+        }
+        None => {
+            name(&mut w, "wrong_leaf", "!= 1");
+        }
+    }
+    let mut variant: Option<Variant> = None;
+    if hint > 1 {
+        // When the reservation fails, the tree can still fit with the usual growth.
+        number(&mut w, "hint", hint as% i64);
+        set(&mut w, "reserve", "let {p}hint = vec_try_reserve(&mut {output}, {hint});");
+        let body = made(
+            "let mut {output}: {ty} = vec_new();
+            {reserve}
+            let {p}state = {helper}(&{arg}, u64::MAX, &mut {output});
+            if {p}state == u64::MAX {{return {failure};}}
+            if {leaf} && {output}.len() {wrong_leaf} {{return {failure};}}
+            {success}",
+            &w,
+        )?;
+        let label = cloned::<u8>("reserve-tree-output")?;
+        variant = Some(Variant { name: label, body: body });
+    }
+    name(&mut w, "reserve", "");
+    let body = made(
+        "let mut {output}: {ty} = vec_new();
+            {reserve}
+            let {p}state = {helper}(&{arg}, u64::MAX, &mut {output});
+            if {p}state == u64::MAX {{return {failure};}}
+            if {leaf} && {output}.len() {wrong_leaf} {{return {failure};}}
+            {success}",
+        &w,
+    )?;
+    let param = made(", output: &mut {ty}", &w)?;
+    let helper = recursion(&plan, &net, &harvest, &w, &param, "uses alloc")?;
+    Ok(Folded { body: body, helper: helper, variant: variant })
+}
+
+/// Append a test for a root without children.
+fn put_leaf(plan: &Plan, b: &mut Buffer, w: &Words)
+    uses alloc
+{
+    let mut w = twin(&w);
+    for j in 0..plan.links.len() {
+        if j > 0 {
+            b.text(" && ");
+        }
+        name(&mut w, "link", &plan.links[j]);
+        fill(&mut b, "(match {arg}.{link} {{ Some(_) => false, None => true, }})", &w);
+    }
+}
+
+/// Append a return for a leaf without rows. A leaf has no states of children, so a length that is a
+/// copy of one of its fields needs no traversal.
+fn put_empty(plan: &Plan, net: &MultiNetwork, length: &Head, code: &mut Buffer, w: &Words)
+    uses alloc
+{
+    let found = projection(&length.weights, length.bias);
+    let channel: usize = match found {
+        Some(c) => c,
+        None => {
+            return;
+        }
+    };
+    if channel >= net.payload.len() {
+        return;
+    }
+    let found = projection(&net.payload[channel], weight(&net.bias, channel));
+    let field: usize = match found {
+        Some(c) => c,
+        None => {
+            return;
+        }
+    };
+    if field >= plan.fields.len() || field >= plan.kinds.len() {
+        return;
+    }
+    if plan.kinds[field] == Some(Type::Bool) || plan.kinds[field] == None {
+        return;
+    }
+    let mut w = twin(&w);
+    name(&mut w, "name", &plan.fields[field]);
+    fill(&mut code, "if {arg}.{name} == 0", &w);
+    for j in 0..plan.links.len() {
+        name(&mut w, "link", &plan.links[j]);
+        fill(&mut code, " && (match {arg}.{link} {{ Some(_) => false, None => true, }})", &w);
+    }
+    fill(&mut code, " {{ return {empty}; }}\n", &w);
+}
+
+/// Whether a request for no rows has none, whatever the tree is.
+fn bounded(r: &Option<Readout>) -> bool {
+    match r {
+        Some(own) => match own.end {
+            End::Byte => false,
+            End::Count(rule) => rule.source.kind == 0 && rule.bias <= 0 && rule.scale == 1,
+            End::Guarded(_) => own.limit.len() > 0,
+        },
+        None => false,
+    }
+}
+
+/// The rows of a sequence. The number of rows can depend on the tree while the rows only depend on
+/// the position. Then the states are not necessary, unless a proof for all trees follows.
+fn ended(
+    t: &Tree,
+    plan: &Plan,
+    net: &MultiNetwork,
+    harvest: &Harvest,
+    r: &Option<Readout>,
+    rows: Rows,
+    total: bool,
+    w: &Words,
+) -> Result<Folded, Failure>
+    uses alloc
+{
+    let mut w = twin(&w);
+    name_rows(&mut w, rows);
+    let alone = positions(&r);
+    let omit = alone && !total;
+    let width = net.payload.len();
+    let mut start = Buffer::new();
+    match r {
+        Some(own) => match own.end {
+            End::Byte => {
+                put_empty(&plan, &net, &own.decoder.length, &mut start, &w);
+            }
+            End::Count(_) => {}
+            End::Guarded(_) => {}
+        },
+        None => {}
+    }
+    let mut context: Vec<Vec<u8>> = vec_new();
+    if !omit {
+        fill(&mut start, "let {p}state = {helper}(&{arg}, u64::MAX);\n", &w);
+    }
+    for i in 0..width {
+        if omit {
+            let zero = cloned::<u8>("0u8")?;
+            put(&mut context, zero)?;
+        } else {
+            number(&mut w, "i", i as% i64);
+            set(&mut w, "name", "{p}context{i}");
+            if i == 0 {
+                set(&mut w, "bits", "{p}state");
+            } else {
+                number(&mut w, "shift", 8 *% (i as% i64));
+                set(&mut w, "bits", "({p}state >> {shift})");
+            }
+            fill(&mut start, "let {name} = ({bits} & 255u64) as u8;\n", &w);
+            let own = made("{name}", &w)?;
+            put(&mut context, own)?;
+        }
+    }
+    let start = closed(start)?;
+    let mut counted = Buffer::new();
+    let mut helper = Buffer::new();
+    let count = match counting(&r) {
+        Some(rule) => tree_count(&mut counted, &mut helper, &w, rule, &t.args, &t.fields, &t.ty)?,
+        None => vec_new(),
+    };
+    let counted = closed(counted)?;
+    let method = optimization(&r)?;
+    let mut variant: Option<Variant> = None;
+    if method.len() > 0 {
+        let mut fast = Buffer::new();
+        if bounded(&r) {
+            let steps = item(&t.args, 1)?;
+            name(&mut w, "steps", &steps);
+            fill(&mut fast, "if {steps}==0 {{return {empty};}}\n", &w);
+        }
+        if !alone {
+            fast.text(&start);
+        }
+        fast.text(&counted);
+        put_sequence(&mut fast, &r, &w, rows, &context, &count, true)?;
+        let body = closed(fast)?;
+        variant = Some(Variant { name: method, body: body });
+    }
+    let mut code = Buffer::new();
+    code.text(&start);
+    code.text(&counted);
+    put_sequence(&mut code, &r, &w, rows, &context, &count, false)?;
+    let body = closed(code)?;
+    if omit {
+        let own = closed(helper)?;
+        return Ok(Folded { body: body, helper: own, variant: variant });
+    }
+    let own = recursion(&plan, &net, &harvest, &w, "", "")?;
+    let more = closed(helper)?;
+    let mut text = Buffer::new();
+    text.text(&own);
+    text.text(&more);
+    let source = closed(text)?;
+    Ok(Folded { body: body, helper: source, variant: variant })
+}

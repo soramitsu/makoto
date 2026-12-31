@@ -1,0 +1,315 @@
+use learn_minimize_big_int::{abs, round};
+use learn_minimize_big_shared::{lost, many, same};
+
+/// An eliminated system of `n` rows and `n + 1` columns. Row `k` starts at the variable
+/// `order[k]`.
+struct Triangle {
+    rows: Vec<BigInt>,
+    order: Vec<usize>,
+}
+
+pub fn positive(m: &[BigInt], r: &[BigInt]) -> Result<Option<Solution>, Halt> {
+    let n: usize = r.len();
+    if n == 0 || n > 0xffff {
+        return Ok(None);
+    }
+    let mut a = joined(&m, &r, n, n + 1)?;
+    let mut order = many(n, 0usize)?;
+    let done: bool = eliminate(&mut a, &mut order, n, n + 1, true);
+    if !done {
+        return Ok(None);
+    }
+    // With the determinant as denominator, back substitution stays integral.
+    let det: BigInt = a[(n - 1) * (n + 1) + (n - 1)];
+    let mut x = many(n, 0BigInt)?;
+    substitute(&a, &order, n, n + 1, Some(det), &mut x);
+    Ok(Some(Solution { x: x, det: det }))
+}
+
+pub fn nearest(m: &[BigInt], r: &[BigInt], definite: bool) -> Result<Option<Vec<BigInt>>, Halt> {
+    let n: usize = r.len();
+    if n > 0xffff {
+        return Ok(None);
+    }
+    let mut a = joined(&m, &r, n, n + 1)?;
+    let mut order = many(n, 0usize)?;
+    let done: bool = eliminate(&mut a, &mut order, n, n + 1, definite);
+    if !done {
+        return Ok(None);
+    }
+    let mut x = many(n, 0BigInt)?;
+    substitute(&a, &order, n, n + 1, None, &mut x);
+    Ok(Some(x))
+}
+
+/// The rows of `m`, each followed by its right side.
+fn joined(m: &[BigInt], r: &[BigInt], n: usize, w: usize) -> Result<Vec<BigInt>, Halt>
+    uses alloc
+    requires m.len() == n * n && r.len() == n && w == n + 1 && n <= 0xffff
+    ensures match result {
+        Ok(a) => a.len() == n * w,
+        Err(_) => true,
+    }
+{
+    let mut a = many(n * w, 0BigInt)?;
+    augment(&m, &r, &mut a, n, w);
+    Ok(a)
+}
+
+/// Write the rows of `m`, each followed by its right side.
+fn augment(m: &[BigInt], r: &[BigInt], a: &mut [BigInt], n: usize, w: usize)
+    requires m.len() == n * n && r.len() == n && w == n + 1 && a.len() == n * w
+    ensures a.len() == old(a).len()
+{
+    for i in 0..n
+        invariant a.len() == n * w && a.len() == old(a).len()
+    {
+        for j in 0..n
+            invariant a.len() == n * w && a.len() == old(a).len()
+        {
+            a[i * w + j] = m[i * n + j];
+        }
+        a[i * w + n] = r[i];
+    }
+}
+
+fn cell(a: &[BigInt], n: usize, w: usize, i: usize, j: usize) -> BigInt
+    requires a.len() == n * w && i < n && j < w
+{
+    a[i * w + j]
+}
+
+fn set(a: &mut [BigInt], n: usize, w: usize, i: usize, j: usize, x: BigInt)
+    requires a.len() == n * w && i < n && j < w
+    ensures a.len() == old(a).len()
+{
+    a[i * w + j] = x;
+}
+
+fn swap_cells(a: &mut [BigInt], n: usize, w: usize, i: usize, j: usize, p: usize, q: usize)
+    requires a.len() == n * w && i < n && j < w && p < n && q < w
+    ensures a.len() == old(a).len()
+{
+    let x: BigInt = cell(&a, n, w, i, j);
+    let y: BigInt = cell(&a, n, w, p, q);
+    set(&mut a, n, w, i, j, y);
+    set(&mut a, n, w, p, q, x);
+}
+
+/// Exchange variables `k` and `p` in the rows and in the columns.
+fn exchange(a: &mut [BigInt], n: usize, w: usize, k: usize, p: usize)
+    requires a.len() == n * w && w == n + 1 && k < n && p < n
+    ensures a.len() == old(a).len()
+{
+    for j in 0..w
+        invariant a.len() == n * w && a.len() == old(a).len()
+    {
+        swap_cells(&mut a, n, w, k, j, p, j);
+    }
+    for i in 0..n
+        invariant a.len() == n * w && a.len() == old(a).len()
+    {
+        swap_cells(&mut a, n, w, i, k, i, p);
+    }
+}
+
+/// The first remaining diagonal entry of least magnitude. Unless `definite`, skip zeros.
+fn pivot(a: &[BigInt], n: usize, w: usize, k: usize, definite: bool) -> Option<usize>
+    requires a.len() == n * w && w == n + 1 && k < n
+    ensures match result {
+        Some(p) => k <= p && p < n,
+        None => true,
+    }
+{
+    let mut low: Option<usize> = None;
+    let mut size: BigInt = 0;
+    for i in k..n
+        invariant match low {
+            Some(p) => k <= p && p < n,
+            None => true,
+        }
+    {
+        let x: BigInt = abs(cell(&a, n, w, i, i));
+        if definite || x != 0 {
+            let better: bool = match low {
+                Some(_) => x < size,
+                None => true,
+            };
+            if better {
+                low = Some(i);
+                size = x;
+            }
+        }
+    }
+    low
+}
+
+/// Clear column `k` below row `k`. Bareiss: the divisions are exact.
+fn reduce(a: &mut [BigInt], n: usize, w: usize, k: usize, previous: BigInt)
+    requires a.len() == n * w && w == n + 1 && k < n && previous != 0
+    ensures a.len() == old(a).len()
+{
+    let head: BigInt = cell(&a, n, w, k, k);
+    for i in k + 1..n
+        invariant a.len() == n * w && a.len() == old(a).len()
+    {
+        let f: BigInt = cell(&a, n, w, i, k);
+        for j in k + 1..w
+            invariant a.len() == n * w && a.len() == old(a).len()
+        {
+            let x: BigInt = cell(&a, n, w, i, j) * head - f * cell(&a, n, w, k, j);
+            a[i * w + j] = x / previous;
+        }
+        a[i * w + k] = 0;
+    }
+}
+
+/// Fraction-free elimination with the smallest remaining diagonal as pivot. False when no pivot
+/// qualifies.
+fn eliminate(a: &mut [BigInt], order: &mut [usize], n: usize, w: usize, definite: bool) -> bool
+    requires a.len() == n * w && w == n + 1 && order.len() == n
+    ensures a.len() == old(a).len() && order.len() == old(order).len()
+{
+    for i in 0..n
+        invariant order.len() == n && order.len() == old(order).len()
+    {
+        order[i] = i;
+    }
+    let mut previous: BigInt = 1;
+    for k in 0..n
+        invariant a.len() == n * w && a.len() == old(a).len()
+        invariant order.len() == n && order.len() == old(order).len()
+        invariant previous != 0
+    {
+        let p: usize = match pivot(&a, n, w, k, definite) {
+            Some(i) => i,
+            None => {
+                return false;
+            }
+        };
+        let head: BigInt = cell(&a, n, w, p, p);
+        if head == 0 || (definite && head < 0) {
+            return false;
+        }
+        exchange(&mut a, n, w, k, p);
+        let name: usize = order[k];
+        order[k] = order[p];
+        order[p] = name;
+        reduce(&mut a, n, w, k, previous);
+        previous = head;
+    }
+    true
+}
+
+/// Back substitution, exact over the denominator `det` or rounded in every step without one.
+fn substitute(
+    a: &[BigInt],
+    order: &[usize],
+    n: usize,
+    w: usize,
+    det: Option<BigInt>,
+    x: &mut [BigInt],
+)
+    requires a.len() == n * w && w == n + 1 && order.len() == n && x.len() == n
+    ensures x.len() == old(x).len()
+{
+    for d in 0..n
+        invariant x.len() == n && x.len() == old(x).len()
+    {
+        let i: usize = n - 1 - d;
+        let mut known: BigInt = 0;
+        for j in i + 1..n {
+            let v: usize = order[j];
+            if v < x.len() {
+                known = known + cell(&a, n, w, i, j) * x[v];
+            }
+        }
+        let side: BigInt = cell(&a, n, w, i, n);
+        let head: BigInt = cell(&a, n, w, i, i);
+        let v: usize = order[i];
+        if v < x.len() && head != 0 {
+            x[v] = match det {
+                Some(t) => (side * t - known) / head,
+                None => round(side - known, head),
+            };
+        }
+    }
+}
+
+/// Enlarge the diagonal by a fraction `1 / 2^shift` of itself, or by its whole row.
+fn enlarge(m: &mut [BigInt], n: usize, shift: Option<u32>)
+    requires m.len() == n * n
+    ensures m.len() == old(m).len()
+{
+    for i in 0..n
+        invariant m.len() == n * n && m.len() == old(m).len()
+    {
+        // Turn a negative curvature around before adding to it.
+        let size: BigInt = abs(m[i * n + i]);
+        let extra: BigInt = match shift {
+            Some(k) => size >> k,
+            None => weight(&m, n, i),
+        };
+        m[i * n + i] = size + extra + 1;
+    }
+}
+
+/// The sum of the magnitudes in row `i`.
+fn weight(m: &[BigInt], n: usize, i: usize) -> BigInt
+    requires m.len() == n * n && i < n
+{
+    let mut sum: BigInt = 0;
+    for j in 0..n {
+        sum = sum + abs(m[i * n + j]);
+    }
+    sum
+}
+
+fn blank(m: &[BigInt]) -> bool {
+    for i in 0..m.len() {
+        if m[i] != 0 {
+            return false;
+        }
+    }
+    true
+}
+
+fn try_damped(m: &[BigInt], r: &[BigInt], shift: Option<u32>) -> Result<Option<Vec<BigInt>>, Halt>
+    uses alloc
+    requires m.len() == r.len() * r.len()
+    ensures match result {
+        Ok(Some(x)) => x.len() == r.len(),
+        _ => true,
+    }
+{
+    let mut a = same(&m)?;
+    enlarge(&mut a, r.len(), shift);
+    nearest(&a, &r, true)
+}
+
+/// A solution of a system of `n` equations.
+fn kept(x: Vec<BigInt>, n: usize) -> Result<Option<Vec<BigInt>>, Halt>
+    ensures match result {
+        Ok(Some(v)) => v.len() == n,
+        _ => true,
+    }
+{
+    if x.len() != n {
+        return Err(lost());
+    }
+    Ok(Some(x))
+}
+
+pub fn damped(m: &[BigInt], r: &[BigInt]) -> Result<Option<Vec<BigInt>>, Halt> {
+    if blank(&m) {
+        return Ok(None);
+    }
+    let shifts: [u32; 4] = [20, 8, 2, 0];
+    for i in 0..4usize {
+        let found = try_damped(&m, &r, Some(shifts[i]))?;
+        if let Some(x) = found {
+            return kept(x, r.len());
+        }
+    }
+    try_damped(&m, &r, None)
+}

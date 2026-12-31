@@ -1,0 +1,313 @@
+use cmd_json::{Reason, explain, member, parse};
+use cmd_row::put_integer;
+use cmd_sha256::put_source;
+use cmd_table::{greatest, least};
+use cmd_value::{after, contents, count, signed, tag, unsigned};
+use learn_failure::{closed, described, join, put, refuse};
+use ml_text::{before, equal};
+
+/// JSON values in the file. One of 16 MiB cannot hold more.
+const VALUES: usize = 8388608;
+/// One more than the levels of lists and maps that the parser reads.
+const LEVELS: usize = 129;
+
+pub fn index(state: &mut u64, n: u64) -> u64 {
+    let mut s = state;
+    s = s ^ (s <<% 13);
+    s = s ^ (s >> 7);
+    s = s ^ (s <<% 17);
+    state = s;
+    if n > 0 { s % n } else { 0 }
+}
+
+pub fn seed() -> u64 {
+    120265181721711
+}
+
+pub fn scalar(state: &mut u64, t: Type) -> i64 {
+    if t == Type::Bool {
+        let x = index(&mut state, 2);
+        return if x == 1 { 1 } else { 0 };
+    }
+    let low = least(t);
+    let x = index(&mut state, (greatest(t) -% low) as% u64 +% 1);
+    low +% x as% i64
+}
+
+pub fn listed(s: &[u8]) -> Result<Value, Failure> {
+    if s.len() == 0 {
+        let e = refuse(
+            Error::Format(0),
+            "invalid --inputs JSON: EOF while parsing a value at line 1 column 0",
+        );
+        return Err(e);
+    }
+    let done = parse(&s, VALUES);
+    let v = match done {
+        Ok(v) => v,
+        Err(e) => {
+            if e.reason == Reason::Memory {
+                return Err(learn_failure::plain(Error::Memory));
+            }
+            let mut b = Buffer::new();
+            b.text("invalid --inputs JSON: ");
+            explain(&s, e, &mut b);
+            let f = described(Error::Format(0), b);
+            return Err(f);
+        }
+    };
+    let n = count(&v, 0);
+    if tag(&v, 0) != 7 || n < 2 || n > ROWS {
+        let e = refuse(Error::Shape, "expected 2..=4096 dynamic input rows");
+        return Err(e);
+    }
+    Ok(v)
+}
+
+fn outside(t: Type) -> Failure
+    uses alloc
+{
+    let mut b = Buffer::new();
+    b.text("expected an element in ");
+    b.sint(least(t));
+    b.text("..=");
+    b.sint(greatest(t));
+    described(Error::Domain, b)
+}
+
+/// The element at node `k`, if it has this type.
+fn element(v: &Value, k: usize, t: Type) -> Option<i64> {
+    if t == Type::Bool && tag(&v, k) == 2 {
+        return Some(1);
+    }
+    if t == Type::Bool && tag(&v, k) == 1 {
+        return Some(0);
+    }
+    match signed(&v, k) {
+        Some(x) => if least(t) <= x && x <= greatest(t) { Some(x) } else { None },
+        None => None,
+    }
+}
+
+pub fn elements(v: &Value, k: usize, t: Type, left: &mut usize) -> Result<Vec<i64>, Failure> {
+    let mut out: Vec<i64> = vec_new();
+    if tag(&v, k) != 7 {
+        let e = refuse(Error::Shape, "expected an array of scalar values");
+        return Err(e);
+    }
+    let n = count(&v, k);
+    if n > LENGTH || n > left {
+        let e = refuse(
+            Error::Limit,
+            "maximum length 4096, maximum of 262144 elements across all rows",
+        );
+        return Err(e);
+    }
+    left -= n;
+    let mut at = k +% 1;
+    for i in 0..n
+        invariant out.len() == i
+    {
+        match element(&v, at, t) {
+            Some(x) => put(&mut out, x)?,
+            None => {
+                let e = outside(t);
+                return Err(e);
+            }
+        }
+        at = after(&v, at);
+    }
+    Ok(out)
+}
+
+/// Whether the entries at nodes `a` and `b` have one key.
+fn alike(v: &Value, a: usize, b: usize) -> bool {
+    if a >= v.nodes.len() || b >= v.nodes.len() {
+        return false;
+    }
+    let x = v.nodes[a].key;
+    let y = v.nodes[b].key;
+    if x.start > x.end || x.end > v.bytes.len() || y.start > y.end || y.end > v.bytes.len() {
+        return false;
+    }
+    equal(&v.bytes[x.start..x.end], &v.bytes[y.start..y.end])
+}
+
+pub fn keys(v: &Value, k: usize, most: usize) -> Result<usize, Failure> {
+    let mut found: Vec<usize> = vec_new();
+    if tag(&v, k) != 8 {
+        return Ok(0);
+    }
+    let mut at = k +% 1;
+    let n = count(&v, k);
+    for i in 0..n
+        invariant found.len() <= most && most < 1000000
+    {
+        let mut again = false;
+        for j in 0..found.len() {
+            again = again || alike(&v, found[j], at);
+        }
+        if !again {
+            if found.len() == most {
+                return Ok(most + 1);
+            }
+            put(&mut found, at)?;
+        }
+        at = after(&v, at);
+    }
+    Ok(found.len())
+}
+
+/// The entry of the map at node `k` with the smallest key after that of entry `last`, or the
+/// smallest of all for a `last` of 0. Of several entries with one key it is the last one.
+fn following(v: &Value, k: usize, last: usize) -> Option<usize> {
+    let mut best: Option<usize> = None;
+    let mut at = k +% 1;
+    for i in 0..count(&v, k) {
+        if at < v.nodes.len() && (last == 0 || smaller(&v, last, at)) {
+            best = match best {
+                Some(b) => if smaller(&v, b, at) { Some(b) } else { Some(at) },
+                None => Some(at),
+            };
+        }
+        at = after(&v, at);
+    }
+    best
+}
+
+/// Whether the key of the entry at node `a` comes before that at node `b`.
+fn smaller(v: &Value, a: usize, b: usize) -> bool {
+    if a >= v.nodes.len() || b >= v.nodes.len() {
+        return false;
+    }
+    let x = v.nodes[a].key;
+    let y = v.nodes[b].key;
+    if x.start > x.end || x.end > v.bytes.len() || y.start > y.end || y.end > v.bytes.len() {
+        return false;
+    }
+    before(&v.bytes[x.start..x.end], &v.bytes[y.start..y.end])
+}
+
+/// Append one of two texts.
+fn either(first: bool, a: &[u8], b: &[u8], out: &mut Vec<u8>) -> Result<(), Failure>
+    uses alloc
+{
+    if first { join(&mut out, &a) } else { join(&mut out, &b) }
+}
+
+/// Append the shortest JSON text of the value at node `k`. A key has no character to escape.
+fn put_json(v: &Value, k: usize, fuel: usize, out: &mut Vec<u8>) -> Result<(), Failure>
+    uses alloc
+    decreases fuel
+{
+    if fuel == 0 {
+        return Err(learn_failure::plain(Error::Limit));
+    }
+    let kind = tag(&v, k);
+    if kind == 7 {
+        let mut at = k +% 1;
+        for i in 0..count(&v, k) {
+            either(i > 0, ",", "[", &mut out)?;
+            put_json(&v, at, fuel - 1, &mut out)?;
+            at = after(&v, at);
+        }
+        return either(count(&v, k) > 0, "]", "[]", &mut out);
+    }
+    if kind == 8 {
+        let mut last: usize = 0;
+        for i in 0..count(&v, k) {
+            match following(&v, k, last) {
+                Some(at) => {
+                    either(last > 0, ",\"", "{\"", &mut out)?;
+                    if at < v.nodes.len() {
+                        let x = v.nodes[at].key;
+                        if x.start <= x.end && x.end <= v.bytes.len() {
+                            join(&mut out, &v.bytes[x.start..x.end])?;
+                        }
+                    }
+                    join(&mut out, "\":")?;
+                    put_json(&v, at, fuel - 1, &mut out)?;
+                    last = at;
+                }
+                None => {}
+            }
+        }
+        return either(last > 0, "}", "{}", &mut out);
+    }
+    let mut b = Buffer::new();
+    match unsigned(&v, k) {
+        Some(x) => b.uint(x),
+        None => match signed(&v, k) {
+            Some(x) => b.sint(x),
+            None => if kind == 1 {
+                b.text("false");
+            } else if kind == 2 {
+                b.text("true");
+            } else {
+                b.text("null");
+            },
+        },
+    }
+    let text = closed(b)?;
+    join(&mut out, &text)
+}
+
+pub fn put_name(v: &Value, b: &mut Buffer) {
+    let mut text: Vec<u8> = vec_new();
+    let done = put_json(&v, 0, LEVELS, &mut text);
+    match done {
+        Ok(_) => put_source(&text, &mut b),
+        Err(_) => {
+            b.full = true;
+        }
+    }
+}
+
+pub fn size(t: Type) -> usize {
+    match t {
+        Type::Bool => 1,
+        Type::U8 => 1,
+        Type::I8 => 1,
+        Type::U16 => 2,
+        Type::I16 => 2,
+        Type::U32 => 4,
+        Type::I32 => 4,
+    }
+}
+
+pub fn put_slice(xs: &[i64], t: Type, out: &mut Vec<u8>) -> Result<(), Failure> {
+    let mut head = Buffer::new();
+    put_integer(&mut head, xs.len() as% i64, 4);
+    let head = closed(head)?;
+    join(&mut out, &head)?;
+    let mut from: usize = 0;
+    while from < xs.len()
+        invariant from <= xs.len() && out.len() >= old(out).len()
+        decreases xs.len() - from
+    {
+        // The interpreter copies a buffer for each addition, so a long slice grows in parts.
+        let to: usize = if xs.len() - from > 32 { from + 32 } else { xs.len() };
+        let mut part = Buffer::new();
+        for i in from..to
+            invariant to <= xs.len()
+        {
+            put_integer(&mut part, xs[i], size(t));
+        }
+        let part = closed(part)?;
+        join(&mut out, &part)?;
+        from = to;
+    }
+    Ok(())
+}
+
+pub fn put_wide(x: &[u8], t: Type, b: &mut Buffer) {
+    if t == Type::Bool {
+        b.text("(if ");
+        b.text(&x);
+        b.text(" { 1i64 } else { 0i64 })");
+    } else {
+        b.byte(40);
+        b.text(&x);
+        b.text(" as i64)");
+    }
+}

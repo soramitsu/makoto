@@ -1,0 +1,327 @@
+use ml_bounds::{bounds_of, mapped, union};
+use ml_eps_ink::{Ink, ink_of};
+use ml_eps_shape::{part_end, points_taken};
+use ml_geometry::{apply, compose, rect, shifted, turned};
+use ml_label::Font;
+use ml_paint::{Cap, Join};
+use ml_path::{Pen, trace};
+use ml_scene::origin;
+use ml_sort::argsort;
+use ml_vec::push;
+
+pub fn margin(stroke: &Stroke, form: &Shape, map: &Affine) -> Margin {
+    let half = 0.5 * stroke.width;
+    if form.square {
+        // The point of each corner lies half a width from both sides.
+        return Margin {
+            x: half * (f64_abs(map.a) + f64_abs(map.c)),
+            y: half * (f64_abs(map.b) + f64_abs(map.d)),
+        };
+    }
+    let mut factor: f64 = 1.0;
+    if stroke.cap == Cap::Square {
+        factor = 1.4142135623730952;
+    }
+    if stroke.join == Join::Miter {
+        let point = if form.point < stroke.miter { form.point } else { stroke.miter };
+        if point > factor {
+            factor = point;
+        }
+    }
+    Margin {
+        x: half * factor * f64_sqrt(map.a * map.a + map.c * map.c),
+        y: half * factor * f64_sqrt(map.b * map.b + map.d * map.d),
+    }
+}
+
+pub fn style_margin(style: &Style, form: &Shape, map: &Affine) -> Margin {
+    match style.stroke {
+        Some(t) => margin(&t, &form, &map),
+        None => Margin { x: 0.0, y: 0.0 },
+    }
+}
+
+pub fn widened(r: Rect, by_: Margin) -> Rect {
+    Rect {
+        left: r.left - by_.x,
+        bottom: r.bottom - by_.y,
+        right: r.right + by_.x,
+        top: r.top + by_.y,
+    }
+}
+
+/// Collects the boxes along a path.
+struct Tracer {
+    map: Affine,
+    margin: Margin,
+    boxes: Vec<Rect>,
+    full: bool,
+    /// The current point, mapped.
+    from: Point,
+    /// Whether each segment counts, and not each part.
+    fine: bool,
+    /// How many of them share a box, and how many the present box has.
+    share: usize,
+    count: usize,
+    area: Rect,
+}
+
+impl Tracer {
+    /// Add `r` to the present box, or to a new one when `next` begins what gets a box.
+    fn put(&mut self, r: Rect, next: bool)
+        uses alloc
+    {
+        if next {
+            if self.count >= self.share {
+                self.flush();
+            }
+            self.count = self.count +% 1;
+            if self.count == 1 {
+                self.area = r;
+                return;
+            }
+        }
+        self.area = union(self.area, r);
+    }
+
+    fn segment(&mut self, r: Rect)
+        uses alloc
+    {
+        let fine = self.fine;
+        self.put(r, fine);
+    }
+
+    fn flush(&mut self)
+        uses alloc
+    {
+        if self.count > 0 {
+            let r = widened(self.area, self.margin);
+            let done = push(&mut self.boxes, r);
+            if let Err(_) = done {
+                self.full = true;
+            }
+        }
+        self.count = 0;
+    }
+}
+
+fn around(a: Point, b: Point) -> Rect {
+    rect(a.x, a.y, b.x, b.y)
+}
+
+impl Pen for Tracer {
+    fn move_to(&mut self, p: Point)
+        uses alloc
+    {
+        self.from = apply(self.map, p);
+        if !self.fine {
+            let r = around(self.from, self.from);
+            self.put(r, true);
+        }
+    }
+
+    fn line_to(&mut self, p: Point)
+        uses alloc
+    {
+        let to = apply(self.map, p);
+        let r = around(self.from, to);
+        self.segment(r);
+        self.from = to;
+    }
+
+    fn curve_to(&mut self, a: Point, b: Point, c: Point)
+        uses alloc
+    {
+        let steps = [Verb::Move, Verb::Curve];
+        let to = apply(self.map, c);
+        let line = [self.from, apply(self.map, a), apply(self.map, b), to];
+        if let Some(r) = bounds_of(&steps, &line) {
+            self.segment(r);
+        }
+        self.from = to;
+    }
+
+    fn close(&mut self, at: Point)
+        uses alloc
+    {
+        let to = apply(self.map, at);
+        let r = around(self.from, to);
+        self.segment(r);
+        self.from = to;
+    }
+}
+
+pub fn path_boxes(
+    style: &Style,
+    form: &Shape,
+    verbs: &[Verb],
+    points: &[Point],
+    map: &Affine,
+) -> Result<Vec<Rect>, Error> {
+    let fine: bool = match style.fill {
+        Some(_) => false,
+        None => true,
+    };
+    let mut n: usize = 0;
+    for i in 0..verbs.len() {
+        if (verbs[i] == Verb::Move) != fine {
+            n = n +% 1;
+        }
+    }
+    let mut t = Tracer {
+        map: map,
+        margin: style_margin(&style, &form, &map),
+        boxes: vec_new(),
+        full: false,
+        from: Point { x: 0.0, y: 0.0 },
+        fine: fine,
+        share: 1 +% n / PIECES,
+        count: 0,
+        area: form.area,
+    };
+    trace(&verbs, &points, &mut t);
+    t.flush();
+    if t.full {
+        return Err(Error::Memory);
+    }
+    let boxes = mem_replace(&mut t.boxes, vec_new());
+    Ok(boxes)
+}
+
+pub fn label_map(text: &Text, map: &Affine) -> Affine {
+    let o = origin(&text);
+    compose(turned(text.turn), compose(shifted(o.x, o.y), map))
+}
+
+pub fn span_box(span: &Span, glyphs: &[Glyph], map: &Affine) -> Rect {
+    let k = match span.font {
+        Font::Standard(face) => ink_of(face, &glyphs),
+        Font::Loaded(_) => Ink { left: 0, bottom: 0, right: 0, top: 0 },
+    };
+    let unit = span.size / 1000.0;
+    let r = Rect {
+        left: span.x - unit * k.left as f64,
+        bottom: span.y - unit * k.bottom as f64,
+        right: span.x + span.width + unit * k.right as f64,
+        top: span.y + unit * k.top as f64,
+    };
+    mapped(r, map)
+}
+
+pub fn is_drawn(form: &Shape, size: f64) -> bool {
+    size > 0.0 && (form.reach == 0.0 || size * form.reach >= 1e-4)
+}
+
+pub fn mark_box(form: &Shape, ink: Margin, at: Point, size: f64, map: &Affine) -> Rect {
+    let a = form.area;
+    let r = Rect {
+        left: at.x + size * a.left,
+        bottom: at.y + size * a.bottom,
+        right: at.x + size * a.right,
+        top: at.y + size * a.top,
+    };
+    widened(mapped(r, map), ink)
+}
+
+pub fn magnification(m: &Affine) -> f64 {
+    let x = f64_abs(m.a) + f64_abs(m.c);
+    let y = f64_abs(m.b) + f64_abs(m.d);
+    if x < y { y } else { x }
+}
+
+const TOUCH: f64 = 1e-6;
+
+pub fn overlap(a: &Rect, b: &Rect) -> bool {
+    a.left + TOUCH < b.right
+        && b.left + TOUCH < a.right
+        && a.bottom + TOUCH < b.top
+        && b.bottom + TOUCH < a.top
+}
+
+pub fn holds(a: &Rect, b: &Rect) -> bool {
+    a.left <= b.left + TOUCH
+        && a.bottom <= b.bottom + TOUCH
+        && b.right <= a.right + TOUCH
+        && b.top <= a.top + TOUCH
+}
+
+pub fn crowded(boxes: &[Rect]) -> bool {
+    let sides = left_sides(&boxes);
+    let Ok(keys) = sides else {
+        return true;
+    };
+    let sorted = argsort(&keys);
+    match sorted {
+        Ok(order) => meets(&boxes, &order),
+        Err(_) => true,
+    }
+}
+
+/// The left sides of the boxes in units of 1/1024 point.
+fn left_sides(boxes: &[Rect]) -> Result<Vec<i64>, Error>
+    uses alloc
+{
+    let mut keys: Vec<i64> = vec_new();
+    for i in 0..boxes.len() {
+        push(&mut keys, f64_floor(boxes[i].left * 1024.0) as% i64)?;
+    }
+    Ok(keys)
+}
+
+/// `crowded` for boxes that are visited from left to right.
+fn meets(boxes: &[Rect], order: &[usize]) -> bool {
+    let mut left: u32 = 8000000;
+    for i in 0..order.len() {
+        let a = order[i];
+        if a < boxes.len() {
+            let r = boxes[a];
+            for j in i + 1..order.len() {
+                let b = order[j];
+                if b < boxes.len() {
+                    let q = boxes[b];
+                    // The order is that of rounded sides.
+                    if q.left > r.right + 0.001 {
+                        break;
+                    }
+                    if left == 0 || overlap(&r, &q) {
+                        return true;
+                    }
+                    left = left - 1;
+                }
+            }
+        }
+    }
+    false
+}
+
+pub fn is_faint(style: &Style) -> bool {
+    if let Some(f) = style.fill {
+        if f.color.a < 1.0 {
+            return true;
+        }
+    }
+    if let Some(t) = style.stroke {
+        if t.color.a < 1.0 {
+            return true;
+        }
+    }
+    false
+}
+
+pub fn face_index(face: Face) -> usize {
+    match face {
+        Face::Helvetica => 0,
+        Face::HelveticaBold => 1,
+        Face::HelveticaOblique => 2,
+        Face::HelveticaBoldOblique => 3,
+        Face::TimesRoman => 4,
+        Face::TimesBold => 5,
+        Face::TimesItalic => 6,
+        Face::TimesBoldItalic => 7,
+        Face::Courier => 8,
+        Face::CourierBold => 9,
+        Face::CourierOblique => 10,
+        Face::CourierBoldOblique => 11,
+        Face::Symbol => 12,
+    }
+}

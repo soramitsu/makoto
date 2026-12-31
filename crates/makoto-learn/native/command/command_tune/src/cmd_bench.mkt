@@ -1,0 +1,181 @@
+use cmd_claim::entry;
+use cmd_host::{incomplete, request};
+use cmd_value::{Value, field, float_bits, put_bool, put_key, put_map, put_text, put_uint, unsigned};
+use ml_buffer::Buffer;
+
+const BENCH: u8 = 15;
+
+/// Start a request with `kind` and `n` other entries.
+fn begin(b: &mut Buffer, n: usize)
+    uses alloc
+    requires n < 8
+{
+    put_map(&mut b, n + 1);
+}
+
+fn put_kind(b: &mut Buffer, kind: &[u8])
+    uses alloc
+{
+    put_key(&mut b, "kind");
+    put_text(&mut b, &kind);
+}
+
+fn put_number(b: &mut Buffer, key: &[u8], n: u64)
+    uses alloc
+{
+    put_key(&mut b, &key);
+    put_uint(&mut b, n);
+}
+
+fn number(v: &Value, key: &[u8]) -> Option<u64> {
+    match field(&v, 0, &key) {
+        Some(k) => unsigned(&v, k),
+        None => None,
+    }
+}
+
+fn float(v: &Value, key: &[u8]) -> Option<u64> {
+    match field(&v, 0, &key) {
+        Some(k) => float_bits(&v, k),
+        None => None,
+    }
+}
+
+/// The library that an answer names.
+fn built(v: &Value) -> Result<Build, Error>
+    uses io, alloc
+    ensures match result {
+        Ok(_) => true,
+        Err(e) => match e {
+            Error::Shape => false,
+            _ => true,
+        },
+    }
+{
+    match number(&v, "build") {
+        Some(n) => match number(&v, "representative") {
+            Some(first) => {
+                return Ok(Build { number: n, representative: first });
+            }
+            None => {}
+        },
+        None => {}
+    }
+    let why = incomplete();
+    Err(why)
+}
+
+pub fn prepare(tie_rows: &mut u64) -> Result<Result<Build, Vec<u8>>, Error> {
+    let mut b = Buffer::new();
+    begin(&mut b, 0);
+    put_kind(&mut b, "prepare");
+    let v = request(BENCH, b)?;
+    let refused = entry(&v, "error")?;
+    match refused {
+        Some(s) => {
+            return Ok(Err(s));
+        }
+        None => {}
+    }
+    match number(&v, "tie_rows") {
+        Some(n) => {
+            tie_rows = n;
+        }
+        None => {
+            let why = incomplete();
+            return Err(why);
+        }
+    }
+    let build = built(&v)?;
+    Ok(Ok(build))
+}
+
+pub fn retune(unroll: u64, inline: u64) -> Result<Result<Build, Vec<u8>>, Error> {
+    let mut b = Buffer::new();
+    begin(&mut b, 2);
+    put_number(&mut b, "inline", inline);
+    put_kind(&mut b, "retune");
+    put_number(&mut b, "unroll", unroll);
+    let v = request(BENCH, b)?;
+    let refused = entry(&v, "error")?;
+    match refused {
+        Some(s) => {
+            return Ok(Err(s));
+        }
+        None => {}
+    }
+    let build = built(&v)?;
+    Ok(Ok(build))
+}
+
+/// The bits of the float that an answer has under `key`.
+fn figure(v: &Value, key: &[u8]) -> Result<Result<u64, Vec<u8>>, Error>
+    uses io, alloc
+    ensures match result {
+        Ok(_) => true,
+        Err(e) => match e {
+            Error::Shape => false,
+            _ => true,
+        },
+    }
+{
+    let refused = entry(&v, "error")?;
+    match refused {
+        Some(s) => {
+            return Ok(Err(s));
+        }
+        None => {}
+    }
+    match float(&v, &key) {
+        Some(x) => Ok(Ok(x)),
+        None => {
+            let why = incomplete();
+            Err(why)
+        }
+    }
+}
+
+pub fn measure(build: u64) -> Result<Result<Screening, Vec<u8>>, Error> {
+    let mut b = Buffer::new();
+    begin(&mut b, 1);
+    put_number(&mut b, "build", build);
+    put_kind(&mut b, "measure");
+    let v = request(BENCH, b)?;
+    let time = figure(&v, "p05_ns")?;
+    let ratio = figure(&v, "speedup")?;
+    let all = figure(&v, "pooled_speedup")?;
+    match time {
+        Ok(p05) => match ratio {
+            Ok(speedup) => match all {
+                Ok(pooled) => Ok(Ok(Screening { p05: p05, speedup: speedup, pooled: pooled })),
+                Err(reason) => Ok(Err(reason)),
+            },
+            Err(reason) => Ok(Err(reason)),
+        },
+        Err(reason) => Ok(Err(reason)),
+    }
+}
+
+pub fn sample(build: u64, reverse: bool, tie: bool) -> Result<Option<Vec<u8>>, Error> {
+    let mut b = Buffer::new();
+    begin(&mut b, 3);
+    put_number(&mut b, "build", build);
+    put_kind(&mut b, "sample");
+    put_key(&mut b, "reverse");
+    put_bool(&mut b, reverse);
+    put_key(&mut b, "tie");
+    put_bool(&mut b, tie);
+    let v = request(BENCH, b)?;
+    entry(&v, "error")
+}
+
+pub fn summarize(build: u64, tie: bool) -> Result<Result<u64, Vec<u8>>, Error> {
+    let mut b = Buffer::new();
+    begin(&mut b, 2);
+    put_number(&mut b, "build", build);
+    put_kind(&mut b, "summarize");
+    put_key(&mut b, "tie");
+    put_bool(&mut b, tie);
+    let v = request(BENCH, b)?;
+    figure(&v, "pooled_speedup")
+}

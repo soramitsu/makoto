@@ -1,0 +1,87 @@
+use ml_error::Error;
+
+/// Where a table lies in a file: `len` bytes from `at` on. A table that the font lacks has no
+/// bytes.
+#[derive(Copy)]
+pub struct Part {
+    pub at: u32,
+    pub len: u32,
+}
+
+/// The table ends within a file of `n` bytes.
+pub spec fn inside(p: Part, n: int) -> bool {
+    p.at + p.len <= n
+}
+
+/// The places of the tables in `Tables::parts`.
+pub const HEAD: usize = 0;
+pub const HHEA: usize = 1;
+pub const MAXP: usize = 2;
+pub const HMTX: usize = 3;
+pub const CMAP: usize = 4;
+pub const OS2: usize = 5;
+pub const POST: usize = 6;
+pub const NAME: usize = 7;
+pub const KERN: usize = 8;
+pub const GPOS: usize = 9;
+pub const LOCA: usize = 10;
+pub const GLYF: usize = 11;
+pub const CFF: usize = 12;
+
+/// The tables that this package and those beside it read.
+#[derive(Copy)]
+pub struct Tables {
+    /// The first four bytes of the font: 0x00010000 or `true` for TrueType, `OTTO` for CFF.
+    pub kind: u32,
+    pub parts: [Part; 13],
+}
+
+/// Every table ends within a file of `n` bytes.
+pub spec fn all_inside(parts: Seq<Part>, n: int) -> bool {
+    forall |i in 0..parts.len()| inside(parts[i], n)
+}
+
+/// Whether the table ends within a file of `n` bytes.
+pub fn lies(p: Part, n: usize) -> bool
+    ensures result == inside(p, n as int);
+
+example lies(Part { at: 2, len: 3 }, 5) == true;
+example lies(Part { at: 2, len: 3 }, 4) != true;
+
+/// How many fonts a file holds: 1, or the number that a collection states. The first four bytes
+/// decide what the file is. Anything but TrueType, OpenType and their collections, such as WOFF,
+/// is `Error::Format(0)`.
+pub fn fonts(d: &[u8]) -> Result<usize, Error>
+    ensures d.len() < 12 ==> is_err(result);
+
+example fonts([0, 1, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0]) == Ok(1);
+example fonts([0, 1, 0, 0]) != Ok(1);
+
+/// The tables of the font `index` of a file, counted from 0. Every one lies in the file.
+///
+/// `Error::Format` holds the position of a table's entry that leads out of the file or occurs
+/// twice, and that of the font's own beginning when `head`, `hhea`, `maxp`, `hmtx`, `cmap` or the
+/// outlines are missing. The outlines are `loca` with `glyf`, or `CFF `. The order of the entries
+/// and the checksums are not tested, since many fonts in use have them wrong. `Error::Domain`
+/// means that there is no such font, and `Error::Limit` a file of 4 GiB or more.
+pub fn tables(d: &[u8], index: usize) -> Result<Tables, Error>
+    ensures match result {
+        Ok(t) => all_inside(t.parts@, d.len()),
+        Err(_) => true,
+    }
+    ensures d.len() < 12 ==> is_err(result);
+
+example tables([0, 1, 0, 0], 0) == Err(Error::Format(0));
+example tables([0, 1, 0, 0], 0) != Ok(Tables { kind: 65536, parts: [Part { at: 0, len: 0 }; 13] });
+
+/// The table named by the four letters of `tag` in the font that begins at `start`, or a part
+/// without bytes when there is none.
+pub fn find(d: &[u8], start: usize, tag: u32) -> Result<Part, Error>
+    requires start <= 0xffffffff
+    ensures match result {
+        Ok(p) => inside(p, d.len()),
+        Err(_) => true,
+    };
+
+example find([0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0], 0, 7) == Ok(Part { at: 0, len: 0 });
+example find([0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0], 0, 7) != Ok(Part { at: 9, len: 9 });

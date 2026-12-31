@@ -1,0 +1,271 @@
+use ml_buffer::Buffer;
+use ml_float_format::{plain, shortest};
+use ml_json_text::put_quoted;
+use ml_table::{Cell, Column, Values, cell};
+use ml_table_columns::distinct_names;
+use ml_texts::{Texts, append, none, span};
+use ml_unicode::first_invalid;
+
+pub fn layout() -> TableLayout {
+    TableLayout { shape: Shape::Records, ascii: false, extended: false }
+}
+
+fn valid_texts(t: &Texts, valid: &[bool]) -> bool {
+    for i in 0..t.spans.len() {
+        if i >= valid.len() || valid[i] {
+            let at = span(&t, i);
+            if first_invalid(&t.bytes[at.start..at.end], 0) < at.end - at.start {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+fn finite(x: &[f64], valid: &[bool]) -> bool {
+    for i in 0..x.len() {
+        if i < valid.len()
+            && valid[i]
+            && f64_to_bits(x[i]) & 0x7fffffffffffffff == 0x7ff0000000000000 {
+            return false;
+        }
+    }
+    true
+}
+
+/// Whether a column can be written.
+fn writable(c: &Column, extended: bool) -> bool {
+    if first_invalid(&c.name, 0) < c.name.len() {
+        return false;
+    }
+    match c.values {
+        Values::Real(x) => extended || finite(&x, &c.valid),
+        Values::Text(x) => valid_texts(&x, &c.valid),
+        Values::Category(k) => {
+            let every: [bool; 0] = [];
+            valid_texts(&k.labels, &every)
+        }
+        _ => true,
+    }
+}
+
+fn put_real(b: &mut Buffer, x: f64)
+    uses alloc
+{
+    let bits: u64 = f64_to_bits(x);
+    if x != x {
+        b.text("null");
+    } else if bits == 0x7ff0000000000000 {
+        b.text("Infinity");
+    } else if bits == 0xfff0000000000000 {
+        b.text("-Infinity");
+    } else {
+        let mut f = plain();
+        f.point = true;
+        f.zero_sign = true;
+        shortest(&mut b, bits, &f);
+    }
+}
+
+/// The names in quotes, and those behind them.
+struct Heads {
+    names: Texts,
+    /// The labels of the categories in quotes, one column after the other, and where each column
+    /// begins.
+    labels: Texts,
+    starts: Vec<usize>,
+}
+
+fn quoted(s: &[u8], ascii: bool) -> Result<Vec<u8>, Error>
+    uses alloc
+{
+    let mut b = Buffer::new();
+    put_quoted(&mut b, &s, ascii);
+    b.finish()
+}
+
+fn add_labels(out: &mut Texts, c: &Column, ascii: bool) -> Result<(), Error>
+    uses alloc
+{
+    match c.values {
+        Values::Category(k) => {
+            for i in 0..k.labels.spans.len() {
+                let at = span(&k.labels, i);
+                let q = quoted(&k.labels.bytes[at.start..at.end], ascii)?;
+                append(&mut out, &q)?;
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+fn heads(t: &Table, ascii: bool) -> Result<Heads, Error>
+    uses alloc
+{
+    let mut h = Heads { names: none(), labels: none(), starts: vec_new() };
+    for c in 0..t.columns.len() {
+        let q = quoted(&t.columns[c].name, ascii)?;
+        append(&mut h.names, &q)?;
+        ml_vec::push(&mut h.starts, h.labels.spans.len())?;
+        add_labels(&mut h.labels, &t.columns[c], ascii)?;
+    }
+    Ok(h)
+}
+
+fn put_part(b: &mut Buffer, t: &Texts, i: usize)
+    uses alloc
+{
+    let at = span(&t, i);
+    b.text(&t.bytes[at.start..at.end]);
+}
+
+fn put_cell(b: &mut Buffer, t: &Table, h: &Heads, c: usize, row: usize, ascii: bool)
+    uses alloc
+{
+    match cell(&t, c, row) {
+        Cell::Missing => b.text("null"),
+        Cell::Real(x) => put_real(&mut b, x),
+        Cell::Integer(x) => b.sint(x),
+        Cell::Boolean(x) => {
+            if x {
+                b.text("true");
+            } else {
+                b.text("false");
+            }
+        }
+        Cell::Label(i) => {
+            if c < h.starts.len() {
+                put_part(&mut b, &h.labels, h.starts[c] +% i);
+            }
+        }
+        Cell::Text(i) => {
+            if c < t.columns.len() {
+                put_text(&mut b, &t.columns[c].values, i, ascii);
+            }
+        }
+    }
+}
+
+fn put_text(b: &mut Buffer, v: &Values, i: usize, ascii: bool)
+    uses alloc
+{
+    match v {
+        Values::Text(x) => {
+            let at = span(&x, i);
+            put_quoted(&mut b, &x.bytes[at.start..at.end], ascii);
+        }
+        _ => {}
+    }
+}
+
+fn put_record(b: &mut Buffer, t: &Table, h: &Heads, row: usize, ascii: bool)
+    uses alloc
+{
+    b.byte(123);
+    for c in 0..t.columns.len() {
+        if c > 0 {
+            b.byte(44);
+        }
+        put_part(&mut b, &h.names, c);
+        b.byte(58);
+        put_cell(&mut b, &t, &h, c, row, ascii);
+    }
+    b.byte(125);
+}
+
+fn put_row(b: &mut Buffer, t: &Table, h: &Heads, row: usize, ascii: bool)
+    uses alloc
+{
+    b.byte(91);
+    for c in 0..t.columns.len() {
+        if c > 0 {
+            b.byte(44);
+        }
+        put_cell(&mut b, &t, &h, c, row, ascii);
+    }
+    b.byte(93);
+}
+
+/// An array with an entry on each line. For rows the names come first.
+fn put_array(b: &mut Buffer, t: &Table, h: &Heads, rows: bool, ascii: bool)
+    uses alloc
+{
+    b.byte(91);
+    if rows {
+        b.text("\n[");
+        for c in 0..t.columns.len() {
+            if c > 0 {
+                b.byte(44);
+            }
+            put_part(&mut b, &h.names, c);
+        }
+        b.byte(93);
+    }
+    for i in 0..t.rows {
+        if i > 0 || rows {
+            b.byte(44);
+        }
+        b.byte(10);
+        if rows {
+            put_row(&mut b, &t, &h, i, ascii);
+        } else {
+            put_record(&mut b, &t, &h, i, ascii);
+        }
+    }
+    b.text("\n]\n");
+}
+
+fn put_columns(b: &mut Buffer, t: &Table, h: &Heads, ascii: bool)
+    uses alloc
+{
+    b.byte(123);
+    for c in 0..t.columns.len() {
+        if c > 0 {
+            b.byte(44);
+        }
+        b.byte(10);
+        put_part(&mut b, &h.names, c);
+        b.text(":[");
+        for i in 0..t.rows {
+            if i > 0 {
+                b.byte(44);
+            }
+            put_cell(&mut b, &t, &h, c, i, ascii);
+        }
+        b.byte(93);
+    }
+    b.text("\n}\n");
+}
+
+fn is_rows(s: Shape) -> bool {
+    match s {
+        Shape::Rows => true,
+        _ => false,
+    }
+}
+
+pub fn write(t: &Table, l: &TableLayout) -> Result<Vec<u8>, Error> {
+    for c in 0..t.columns.len() {
+        if !writable(&t.columns[c], l.extended) {
+            return Err(Error::Domain);
+        }
+    }
+    if !is_rows(l.shape) && !distinct_names(&t) {
+        return Err(Error::Domain);
+    }
+    let h = heads(&t, l.ascii)?;
+    let mut b = Buffer::new();
+    match l.shape {
+        Shape::Lines => {
+            for i in 0..t.rows {
+                put_record(&mut b, &t, &h, i, l.ascii);
+                b.byte(10);
+            }
+        }
+        Shape::Columns => put_columns(&mut b, &t, &h, l.ascii),
+        Shape::Rows => put_array(&mut b, &t, &h, true, l.ascii),
+        _ => put_array(&mut b, &t, &h, false, l.ascii),
+    }
+    b.finish()
+}

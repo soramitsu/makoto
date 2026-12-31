@@ -1,0 +1,658 @@
+use cmd_draft::{bare, join, propose, put};
+use cmd_path::{Part, ending, fork, kept, pick, saved};
+use cmd_rule::{At, Pick, Reads, Write, bind, branch, give, named, negated, when};
+use cmd_site::{Ends, Pair, Slot, emit, inverted, scheduled};
+
+/// Add the text that consists of `parts`.
+fn cat<const N: usize>(d: &mut Draft, parts: [usize; N]) -> usize
+    uses alloc
+{
+    join(&mut d, &parts)
+}
+
+/// Propose the body that consists of `parts`.
+fn add<const N: usize>(d: &mut Draft, family: &[u8], parts: [usize; N])
+    uses alloc
+{
+    propose(&mut d, &family, &parts);
+}
+
+/// Propose `parts` behind the lines before the match, and inside the last exit turned around.
+fn give_both<const N: usize>(d: &mut Draft, s: Site, family: &[u8], parts: [usize; N])
+    uses alloc
+{
+    let code = cat(&mut d, parts);
+    emit(&mut d, Some(s), &family, &family, code);
+}
+
+pub fn paths(d: &mut Draft, site: Option<Site>) {
+    let s = match site {
+        Some(s) => s,
+        None => {
+            return;
+        }
+    };
+    if !s.joined || s.count == 0 {
+        return;
+    }
+    path(&mut d, s, "split-paths", [pick(site, Part::First, At::Return, At::Return); 2], 0, true);
+    let firsts = [At::Match, At::Before, At::Before, At::After, At::After];
+    let seconds = [At::Match, At::Before, At::Return, At::Return, At::After];
+    let parts = [At::Match, At::Before, At::Before, At::After];
+    let others = [At::Match, At::Before, At::Return, At::Return];
+    for i in 0usize..2 {
+        if i < s.count {
+            let which = if i == 0 { Part::First } else { Part::Second };
+            for k in 0usize..5 {
+                let one = pick(site, which, firsts[k], seconds[k]);
+                path(&mut d, s, "path-read", [one; 2], 1, k < 2);
+            }
+            if s.fields[i].binary {
+                for side in 0usize..2 {
+                    let at = if side == 0 { s.fields[i].left } else { s.fields[i].right };
+                    for k in 0usize..4 {
+                        let one = Pick { at: at, first: parts[k], second: others[k] };
+                        path(&mut d, s, "path-operand", [one; 2], 1, false);
+                    }
+                }
+            }
+        }
+    }
+    if s.count == 2 {
+        let left_first = [At::Match, At::Before, At::Return];
+        let left_second = [At::Match, At::Return, At::Before];
+        let right_first = [At::Before, At::Before, At::Return, At::After];
+        let right_second = [At::Before, At::Return, At::Before, At::After];
+        for i in 0usize..3 {
+            for k in 0usize..4 {
+                let a = pick(site, Part::First, left_first[i], left_second[i]);
+                let z = pick(site, Part::Second, right_first[k], right_second[k]);
+                path(&mut d, s, "path-pair", [a, z], 2, false);
+            }
+        }
+    }
+}
+
+/// Save the first `count` picks. One arm writes in its branches or after its test, and the other
+/// one before its test. `checks` also moves the last exits.
+fn path(d: &mut Draft, s: Site, family: &[u8], picks: [Pick; 2], count: usize, checks: bool)
+    uses alloc
+{
+    if count > 2 {
+        return;
+    }
+    let reads = saved(&mut d, Some(s), &picks[0..count], "learn_payload");
+    let firsts = [Write::Branches, Write::Before];
+    let seconds = [Write::Before, Write::After];
+    for i in 0usize..2 {
+        let one = ending(&mut d, Some(s), firsts[i], s.condition, s.store, reads.returns[0]);
+        let two = ending(&mut d, Some(s), seconds[i], s.condition, s.store, reads.returns[1]);
+        let a = cat(&mut d, [s.read, reads.before[0], s.call, reads.after[0], one]);
+        let z = cat(&mut d, [s.read, reads.before[1], s.call, reads.after[1], two]);
+        let both = fork(&mut d, Some(s), a, z);
+        let whole = cat(&mut d, [reads.shared, both]);
+        add(&mut d, &family, [s.head, whole]);
+        if checks {
+            if s.last.leaves {
+                let inside = inverted(&mut d, s.last, whole);
+                add(&mut d, "nest-paths", [s.prior, inside]);
+            }
+            if reads.shared == 0 && s.field && s.depth > 0 && s.depth <= 8 && s.last.leaves {
+                checked(&mut d, s, s.prior, s.last.lines, a, z);
+                if s.depth > 1 && s.outer.leaves {
+                    let last = cat(&mut d, [s.outer.lines, s.last.lines]);
+                    checked(&mut d, s, s.earlier, last, a, z);
+                }
+            }
+        }
+    }
+}
+
+/// Put the exits `checks` at the start of both arms.
+fn checked(d: &mut Draft, s: Site, head: usize, checks: usize, a: usize, z: usize)
+    uses alloc
+{
+    let both = Pair { first: checks, second: checks };
+    let whole = arms(&mut d, s, Some(a), Some(z), false, both);
+    add(&mut d, "guard-arms", [head, whole]);
+}
+
+/// The match with these ends and headers, and a line feed.
+fn arms(
+    d: &mut Draft,
+    s: Site,
+    a: Option<usize>,
+    z: Option<usize>,
+    reverse: bool,
+    headers: Pair,
+) -> usize
+    uses alloc
+{
+    let done = scheduled(&mut d, Some(s), Ends { first: a, second: z }, reverse, headers, None);
+    let end = put(&mut d, "\n");
+    match done {
+        Some(k) => { cat(&mut d, [k, end]) }
+        None => 0,
+    }
+}
+
+/// Three pairs of orders for the writes of the arms.
+fn crossed(d: &mut Draft, s: Site, family: &[u8], reads: Reads)
+    uses alloc
+{
+    let firsts = [Write::Branches, Write::Branches, Write::Before];
+    let seconds = [Write::After, Write::Before, Write::After];
+    for i in 0usize..3 {
+        let one = ending(&mut d, Some(s), firsts[i], s.condition, s.store, reads.returns[0]);
+        let two = ending(&mut d, Some(s), seconds[i], s.condition, s.store, reads.returns[1]);
+        let a = cat(&mut d, [s.read, reads.before[0], s.call, one]);
+        let z = cat(&mut d, [s.read, reads.before[1], s.call, two]);
+        let both = fork(&mut d, Some(s), a, z);
+        let code = cat(&mut d, [reads.shared, both]);
+        emit(&mut d, Some(s), &family, "nested-crossover", code);
+    }
+}
+
+pub fn crossover(d: &mut Draft, site: Option<Site>) {
+    let s = match site {
+        Some(s) => s,
+        None => {
+            return;
+        }
+    };
+    if !s.joined || s.count != 2 || !s.fields[0].binary {
+        return;
+    }
+    let sides = [Part::Left, Part::Right];
+    for side in 0usize..2 {
+        let uses_second = [At::Return, At::Match];
+        let other_first = [At::Return, At::Before, At::Return];
+        let other_second = [At::Before, At::Before, At::Return];
+        for u in 0usize..2 {
+            for o in 0usize..3 {
+                let a = pick(site, sides[side], At::Match, uses_second[u]);
+                let z = pick(site, Part::Second, other_first[o], other_second[o]);
+                let list = [a, z];
+                let reads = saved(&mut d, site, &list, "learn_payload");
+                crossed(&mut d, s, "operand-crossover", reads);
+            }
+        }
+        peeled(&mut d, s, sides[side]);
+    }
+    for side in 0usize..2 {
+        let a = pick(site, sides[side], At::Before, At::Return);
+        let z = pick(site, Part::Second, At::Return, At::Before);
+        let list = [a, z];
+        let reads = saved(&mut d, site, &list, "learn_payload");
+        crossed(&mut d, s, "arm-crossover", reads);
+    }
+}
+
+/// End one arm inside the match, or share only the return of the last value.
+fn peeled(d: &mut Draft, s: Site, side: Part)
+    uses alloc
+{
+    let site = Some(s);
+    let list = [
+        pick(site, side, At::Match, At::Return),
+        pick(site, Part::Second, At::Return, At::Before),
+    ];
+    let reads = saved(&mut d, site, &list, "learn_payload");
+    let one = ending(&mut d, site, Write::Branches, s.condition, s.store, reads.returns[0]);
+    let two = ending(&mut d, site, Write::After, s.condition, s.store, reads.returns[1]);
+    let start = cat(&mut d, [s.read, reads.before[0], s.call]);
+    let other = cat(&mut d, [s.read, reads.before[1], s.call]);
+    let a = cat(&mut d, [start, one]);
+    let z = cat(&mut d, [other, two]);
+    let first = kept(&mut d, site, 0, a);
+    let bound = named(&mut d, s.key, first);
+    let code = cat(&mut d, [reads.shared, bound, z]);
+    emit(&mut d, site, "peel-crossover", "nested-crossover", code);
+    let second = kept(&mut d, site, 1, z);
+    let held = named(&mut d, s.key, second);
+    let turned = cat(&mut d, [reads.shared, held, a]);
+    emit(&mut d, site, "peel-crossover", "nested-crossover", turned);
+    if s.plain_miss {
+        let yes = give(&mut d, reads.returns[0]);
+        let stored = cat(&mut d, [s.store, yes]);
+        let taken = when(&mut d, s.condition, stored);
+        let left = cat(&mut d, [start, taken, s.store]);
+        let test = bind(&mut d, "learn_test", s.condition);
+        let name = put(&mut d, "learn_test");
+        let hit = give(&mut d, reads.returns[1]);
+        let last = when(&mut d, name, hit);
+        let right = cat(&mut d, [other, test, s.store, last]);
+        let both = fork(&mut d, site, left, right);
+        let shared = cat(&mut d, [reads.shared, both, s.no]);
+        emit(&mut d, site, "share-miss", "nested-crossover", shared);
+    }
+}
+
+pub fn mixed(d: &mut Draft, site: Option<Site>) {
+    let s = match site {
+        Some(s) => s,
+        None => {
+            return;
+        }
+    };
+    if !s.joined || s.count != 2 || !s.fields[0].binary {
+        return;
+    }
+    let sides = [Part::Left, Part::Right];
+    let firsts = [At::Match, At::Match, At::Before, At::After];
+    let seconds = [At::Before, At::After, At::After, At::Before];
+    for side in 0usize..2 {
+        for k in 0usize..4 {
+            resolved(&mut d, s, "mixed-operand", pick(site, sides[side], firsts[k], seconds[k]));
+        }
+    }
+}
+
+/// One saved part, with the write of the first arm in its branches and that of the second arm
+/// after its test.
+fn resolved(d: &mut Draft, s: Site, family: &[u8], part: Pick)
+    uses alloc
+{
+    let list = [part];
+    let reads = saved(&mut d, Some(s), &list, "learn_payload");
+    let one = ending(&mut d, Some(s), Write::Branches, s.condition, s.store, reads.returns[0]);
+    let two = ending(&mut d, Some(s), Write::After, s.condition, s.store, reads.returns[1]);
+    let a = cat(&mut d, [s.read, reads.before[0], s.call, reads.after[0], one]);
+    let z = cat(&mut d, [s.read, reads.before[1], s.call, reads.after[1], two]);
+    let both = fork(&mut d, Some(s), a, z);
+    give_both(&mut d, s, &family, [reads.shared, both]);
+}
+
+/// A pattern of the staged rules: the left operand, the right one, or the second argument, which
+/// each arm saves on its own.
+#[derive(Copy)]
+struct Pattern {
+    reads: Reads,
+    write: Write,
+}
+
+fn pattern(d: &mut Draft, s: Site, i: usize) -> Pattern
+    uses alloc
+{
+    let mut list = [pick(Some(s), Part::Second, At::Before, At::Before)];
+    if i == 0 {
+        list[0] = pick(Some(s), Part::Left, At::Match, At::Match);
+    }
+    if i == 1 {
+        list[0] = pick(Some(s), Part::Right, At::Match, At::Match);
+    }
+    let reads = saved(&mut d, Some(s), &list, "learn_payload");
+    Pattern { reads: reads, write: if i < 2 { Write::Branches } else { Write::Before } }
+}
+
+pub fn staged(d: &mut Draft, site: Option<Site>) {
+    let s = match site {
+        Some(s) => s,
+        None => {
+            return;
+        }
+    };
+    if !s.joined || s.count != 2 || !s.fields[0].binary {
+        return;
+    }
+    for i in 0usize..3 {
+        around(&mut d, s, i);
+    }
+    late(&mut d, s, Part::Left, Part::Right);
+    late(&mut d, s, Part::Left, Part::Second);
+    late(&mut d, s, Part::Right, Part::Left);
+    late(&mut d, s, Part::Right, Part::Second);
+    let parts = [Part::Left, Part::Right, Part::Second];
+    let firsts = [At::Before, At::After, At::Before, At::After, At::Return, At::Return];
+    let seconds = [At::Before, At::After, At::Return, At::Return, At::Before, At::After];
+    for i in 0usize..3 {
+        for k in 0usize..6 {
+            resolved(&mut d, s, "local-return", pick(site, parts[i], firsts[k], seconds[k]));
+        }
+    }
+    if s.copies {
+        for i in 0usize..3 {
+            predicates(&mut d, s, i);
+        }
+    }
+}
+
+/// Move the read before the call out of the arms, or into the first statements of the second one,
+/// and exchange the branches of its test.
+fn around(d: &mut Draft, s: Site, i: usize)
+    uses alloc
+{
+    let site = Some(s);
+    let p = pattern(&mut d, s, i);
+    let shared = p.reads.shared;
+    let one = ending(&mut d, site, p.write, s.condition, s.store, p.reads.returns[0]);
+    let first = cat(&mut d, [p.reads.before[0], s.call, one]);
+    let start = cat(&mut d, [p.reads.before[1], s.call]);
+    let two = ending(&mut d, site, Write::After, s.condition, s.store, p.reads.returns[1]);
+    let last = cat(&mut d, [start, two]);
+    let left = cat(&mut d, [s.read, first]);
+    if s.read != 0 {
+        let both = fork(&mut d, site, first, last);
+        give_both(&mut d, s, "lift-read", [s.read, shared, both]);
+        give_both(&mut d, s, "lift-read", [shared, s.read, both]);
+        for at in 0usize..2 {
+            let slot = Slot { arm: 1, at: at, text: s.read };
+            slotted(&mut d, s, "arm-read", shared, left, last, slot);
+            if i < 2 {
+                let end = ending(
+                    &mut d,
+                    site,
+                    Write::Before,
+                    s.condition,
+                    s.store,
+                    p.reads.returns[1],
+                );
+                let early = cat(&mut d, [start, end]);
+                slotted(&mut d, s, "arm-read", shared, left, early, slot);
+            }
+        }
+    }
+    let yes = give(&mut d, p.reads.returns[1]);
+    let not = put(&mut d, "!learn_test");
+    let test = bind(&mut d, "learn_test", s.condition);
+    let turned = branch(&mut d, not, s.no, yes);
+    let right = cat(&mut d, [s.read, start, test, s.store, turned]);
+    let whole = fork(&mut d, site, left, right);
+    give_both(&mut d, s, "reverse-test", [shared, whole]);
+    let other = negated(&mut d, s.condition);
+    let held = bind(&mut d, "learn_test", other);
+    let name = put(&mut d, "learn_test");
+    let back = branch(&mut d, name, s.no, yes);
+    let second = cat(&mut d, [s.read, start, held, s.store, back]);
+    let all = fork(&mut d, site, left, second);
+    give_both(&mut d, s, "reverse-test", [shared, all]);
+}
+
+/// Propose the match with a text in front of a statement of one arm, if the arm has that place.
+fn slotted(d: &mut Draft, s: Site, family: &[u8], shared: usize, a: usize, z: usize, slot: Slot)
+    uses alloc
+{
+    let none = Pair { first: 0, second: 0 };
+    let ends = Ends { first: Some(a), second: Some(z) };
+    let done = scheduled(&mut d, Some(s), ends, false, none, Some(slot));
+    match done {
+        Some(k) => {
+            let end = put(&mut d, "\n");
+            give_both(&mut d, s, &family, [shared, k, end]);
+        }
+        None => {}
+    }
+}
+
+/// Save `common` before the match, and read `other` in the second arm after the call, the test, the
+/// write, or in its true branch.
+fn late(d: &mut Draft, s: Site, common: Part, other: Part)
+    uses alloc
+{
+    let site = Some(s);
+    let a = pick(site, common, At::Match, At::Match);
+    let z = pick(site, other, At::Return, At::After);
+    let list = if a.at.start < z.at.start { [a, z] } else { [z, a] };
+    let reads = saved(&mut d, site, &list, "learn_payload");
+    let cached = ending(&mut d, site, Write::Branches, s.condition, s.store, reads.returns[0]);
+    let left = cat(&mut d, [s.read, s.call, cached]);
+    let yes = give(&mut d, reads.returns[1]);
+    let load = reads.after[1];
+    let test = bind(&mut d, "learn_test", s.condition);
+    let name = put(&mut d, "learn_test");
+    for at in 0usize..4 {
+        let mut slots: [usize; 4] = [0; 4];
+        slots[at] = load;
+        let hit = cat(&mut d, [slots[3], yes]);
+        let end = branch(&mut d, name, hit, s.no);
+        let right = cat(&mut d, [s.read, s.call, slots[0], test, slots[1], s.store, slots[2], end]);
+        let whole = fork(&mut d, site, left, right);
+        give_both(&mut d, s, "late-return", [reads.shared, whole]);
+    }
+}
+
+/// Copy the field that the test borrows, before or after the call, in one arm or in both.
+fn predicates(d: &mut Draft, s: Site, i: usize)
+    uses alloc
+{
+    let site = Some(s);
+    let p = pattern(&mut d, s, i);
+    let on_first = [false, true, true];
+    let on_second = [true, false, true];
+    for k in 0usize..3 {
+        for point in 0usize..2 {
+            let one = checked_arm(&mut d, s, p, 0, on_first[k], point == 0);
+            let two = checked_arm(&mut d, s, p, 1, on_second[k], point == 0);
+            let both = fork(&mut d, site, one, two);
+            give_both(&mut d, s, "path-predicate", [p.reads.shared, both]);
+        }
+    }
+}
+
+fn checked_arm(d: &mut Draft, s: Site, p: Pattern, arm: usize, copies: bool, early: bool) -> usize
+    uses alloc
+{
+    if arm > 1 {
+        return 0;
+    }
+    let before = if copies && early { s.copy } else { 0 };
+    let after = if copies && !early { s.copy } else { 0 };
+    let test = if copies { s.guard } else { s.condition };
+    let write = if arm == 0 { p.write } else { Write::After };
+    let end = ending(&mut d, Some(s), write, test, s.store, p.reads.returns[arm]);
+    cat(&mut d, [s.read, p.reads.before[arm], before, s.call, after, end])
+}
+
+pub fn guarded(d: &mut Draft, site: Option<Site>) {
+    let s = match site {
+        Some(s) => s,
+        None => {
+            return;
+        }
+    };
+    if !s.joined || s.depth == 0 || !s.last.leaves || !s.place || !s.copies || s.count == 0 {
+        return;
+    }
+    let across = At::Match;
+    let first = pick(site, Part::First, across, across);
+    let second = pick(site, Part::Second, across, across);
+    group(&mut d, s, [first, first], 1);
+    if s.count == 2 {
+        group(&mut d, s, [second, second], 1);
+        group(&mut d, s, [first, second], 2);
+    }
+    if s.fields[0].binary {
+        let left = pick(site, Part::Left, across, across);
+        let right = pick(site, Part::Right, across, across);
+        group(&mut d, s, [left, left], 1);
+        group(&mut d, s, [right, right], 1);
+    }
+}
+
+/// Keep the first `count` picks over the match.
+fn group(d: &mut Draft, s: Site, picks: [Pick; 2], count: usize)
+    uses alloc
+{
+    if count > 2 {
+        return;
+    }
+    let site = Some(s);
+    let reads = saved(&mut d, site, &picks[0..count], "learn_payload");
+    let early = reads.shared;
+    let stop = s.last.lines;
+    let both = Pair { first: stop, second: stop };
+    let none = Pair { first: 0, second: 0 };
+    let made = arms(&mut d, s, None, None, false, both);
+    let joined = held(&mut d, s, made);
+    let writes = [Write::Before, Write::After];
+    for i in 0usize..2 {
+        let tail = ending(&mut d, site, writes[i], s.guard, s.store, reads.returns[0]);
+        capture_all(&mut d, s, early, joined, tail);
+        let local = cat(&mut d, [s.read, s.copy, s.call, tail]);
+        for outside in 0usize..2 {
+            let before = if outside == 1 { stop } else { 0 };
+            let headers = if outside == 1 { none } else { both };
+            let one = arms(&mut d, s, Some(local), None, false, headers);
+            let kept_second = held(&mut d, s, one);
+            add(&mut d, "peel-capture", [s.prior, before, early, kept_second, local]);
+            let two = arms(&mut d, s, None, Some(local), false, headers);
+            let kept_first = held(&mut d, s, two);
+            add(&mut d, "peel-capture", [s.prior, before, early, kept_first, local]);
+        }
+        let end = ending(&mut d, site, Write::Before, s.condition, s.store, reads.returns[0]);
+        let borrowed = cat(&mut d, [s.read, s.call, end]);
+        let left = arms(&mut d, s, Some(local), Some(borrowed), false, both);
+        add(&mut d, "guarded-borrow", [s.prior, early, left]);
+        let right = arms(&mut d, s, Some(borrowed), Some(local), false, both);
+        add(&mut d, "guarded-borrow", [s.prior, early, right]);
+    }
+}
+
+/// Bind the input of the call to a match that ends in a line feed.
+fn held(d: &mut Draft, s: Site, made: usize) -> usize
+    uses alloc
+{
+    let whole = bare(&mut d, made);
+    named(&mut d, s.key, whole)
+}
+
+/// Vary which values cross the match.
+fn capture_all(d: &mut Draft, s: Site, early: usize, joined: usize, tail: usize)
+    uses alloc
+{
+    let stop = s.last.lines;
+    add(&mut d, "guarded-capture", [s.prior, early, joined, s.read, s.copy, s.call, tail]);
+    add(&mut d, "guarded-capture", [s.prior, s.copy, early, joined, s.read, s.call, tail]);
+    add(&mut d, "guarded-capture", [s.prior, early, s.read, joined, s.copy, s.call, tail]);
+    add(
+        &mut d,
+        "guarded-capture",
+        [s.prior, stop, early, s.copy, s.selected, s.read, s.call, tail],
+    );
+    add(
+        &mut d,
+        "guarded-capture",
+        [s.prior, stop, early, s.read, s.selected, s.copy, s.call, tail],
+    );
+}
+
+pub fn separate(d: &mut Draft, site: Option<Site>) {
+    let s = match site {
+        Some(s) => s,
+        None => {
+            return;
+        }
+    };
+    if !s.joined || s.count == 0 || !s.fields[0].binary {
+        return;
+    }
+    let sides = [Part::Left, Part::Right];
+    let lates = [Part::Left, Part::Right, Part::First];
+    for i in 0usize..2 {
+        for k in 0usize..3 {
+            for turn in 0usize..2 {
+                if turn == 0 || s.reversible {
+                    apart(&mut d, s, sides[i], lates[k], turn == 1);
+                }
+            }
+        }
+    }
+    for i in 0usize..2 {
+        after_test(&mut d, s, sides[i], sides[1 - i]);
+    }
+}
+
+/// Save `early` for the first arm, and read `other` in the second one after the call.
+fn apart(d: &mut Draft, s: Site, early: Part, other: Part, reverse: bool)
+    uses alloc
+{
+    let site = Some(s);
+    let one = [pick(site, early, At::Match, At::Return)];
+    let left = saved(&mut d, site, &one, "learn_payload");
+    let save = left.shared;
+    let done = ending(&mut d, site, Write::Branches, s.condition, s.store, left.returns[0]);
+    let local = cat(&mut d, [s.call, done]);
+    let first = cat(&mut d, [s.read, local]);
+    let two = [pick(site, other, At::Return, At::After)];
+    let right = saved(&mut d, site, &two, "learn_late");
+    let yes = give(&mut d, right.returns[1]);
+    let load = right.after[1];
+    let end = ending(&mut d, site, Write::After, s.condition, s.store, right.returns[1]);
+    let second = cat(&mut d, [s.read, s.call, load, end]);
+    if s.last.leaves && s.field {
+        let stop = s.last.lines;
+        let before = cat(&mut d, [save, stop]);
+        let behind = cat(&mut d, [stop, save]);
+        let a = arms(
+            &mut d,
+            s,
+            Some(first),
+            Some(second),
+            reverse,
+            Pair { first: before, second: stop },
+        );
+        add(&mut d, "guarded-operand", [s.prior, a]);
+        let z = arms(
+            &mut d,
+            s,
+            Some(first),
+            Some(second),
+            reverse,
+            Pair { first: behind, second: stop },
+        );
+        add(&mut d, "guarded-operand", [s.prior, z]);
+    }
+    let test = bind(&mut d, "learn_test", s.condition);
+    let not = put(&mut d, "!learn_test");
+    let leave = when(&mut d, not, s.no);
+    let carry = cat(&mut d, [s.call, test, s.store, leave, s.name]);
+    for inside in 0usize..2 {
+        let shared = if inside == 1 { 0 } else { save };
+        let header = Pair { first: if inside == 1 { save } else { 0 }, second: 0 };
+        let whole = arms(&mut d, s, Some(first), Some(second), reverse, header);
+        let code = cat(&mut d, [shared, whole]);
+        emit(&mut d, site, "separate-operand", "nested-operand", code);
+        let made = arms(&mut d, s, Some(local), Some(carry), reverse, header);
+        let value = bare(&mut d, made);
+        let bound = named(&mut d, s.name, value);
+        add(&mut d, "single-hit", [s.head, shared, s.read, bound, load, yes]);
+    }
+}
+
+/// Read `other` in the second arm after the call, the test, the write, or in the true branch.
+fn after_test(d: &mut Draft, s: Site, early: Part, other: Part)
+    uses alloc
+{
+    let site = Some(s);
+    let one = [pick(site, early, At::Match, At::Return)];
+    let left = saved(&mut d, site, &one, "learn_payload");
+    let save = left.shared;
+    let two = [pick(site, other, At::Return, At::After)];
+    let right = saved(&mut d, site, &two, "learn_late");
+    let done = ending(&mut d, site, Write::Branches, s.condition, s.store, left.returns[0]);
+    let first = cat(&mut d, [s.read, s.call, done]);
+    let value = give(&mut d, right.returns[1]);
+    let test = bind(&mut d, "learn_test", s.condition);
+    let name = put(&mut d, "learn_test");
+    for at in 0usize..4 {
+        let mut slots: [usize; 4] = [0; 4];
+        slots[at] = right.after[1];
+        let yes = cat(&mut d, [slots[3], value]);
+        let end = branch(&mut d, name, yes, s.no);
+        let second = cat(
+            &mut d,
+            [s.read, s.call, slots[0], test, slots[1], s.store, slots[2], end],
+        );
+        let whole = fork(&mut d, site, first, second);
+        if at == 0 {
+            if s.last.leaves {
+                add(&mut d, "before-guard", [s.prior, save, s.last.lines, whole]);
+                let bare = bare(&mut d, whole);
+                let inside = inverted(&mut d, s.last, bare);
+                add(&mut d, "before-guard", [s.prior, save, inside]);
+            }
+        } else {
+            give_both(&mut d, s, "late-operand", [save, whole]);
+        }
+    }
+}

@@ -1,0 +1,171 @@
+use ml_order_links::{Neighbours, nth, onward, part_of, set};
+use ml_vec::{copied, filled, push};
+
+fn known(n: usize, from: &[usize], to: &[usize]) -> bool
+    ensures from.len() != to.len() ==> !result
+{
+    if from.len() != to.len() {
+        return false;
+    }
+    for k in 0..from.len() {
+        if from[k] >= n || nth(&to, k) >= n {
+            return false;
+        }
+    }
+    true
+}
+
+/// The things in an order in which every link leads to a later one, or fewer of them if there is a cycle.
+fn sorted(n: usize, next: &Neighbours) -> Result<Vec<usize>, Error>
+    uses alloc
+{
+    let mut open = filled(n, 0usize)?;
+    for k in 0..next.others.len() {
+        let j = next.others[k];
+        let more: usize = nth(&open, j) +% 1;
+        set(&mut open, j, more);
+    }
+    let mut out: Vec<usize> = vec_new();
+    for i in 0..n {
+        if nth(&open, i) == 0 {
+            push(&mut out, i)?;
+        }
+    }
+    for at in 0..n {
+        if at >= out.len() {
+            break;
+        }
+        let p = part_of(&next, nth(&out, at));
+        release(&mut out, &mut open, &next.others, p.first, p.end)?;
+    }
+    Ok(out)
+}
+
+/// Note that one link into each of `others[first..end]` is done, and append those without a further one.
+fn release(
+    out: &mut Vec<usize>,
+    open: &mut [usize],
+    others: &[usize],
+    first: usize,
+    end: usize,
+) -> Result<(), Error>
+    uses alloc
+{
+    if first > end || end > others.len() {
+        return Ok(());
+    }
+    for k in first..end {
+        let j = others[k];
+        let left: usize = nth(&open, j) -% 1;
+        set(&mut open, j, left);
+        if left == 0 {
+            push(&mut out, j)?;
+        }
+    }
+    Ok(())
+}
+
+pub fn longest(n: usize, from: &[usize], to: &[usize], pulled: bool) -> Result<Vec<usize>, Error> {
+    if !known(n, &from, &to) {
+        return Err(Error::Shape);
+    }
+    let next = onward(n, &from, &to)?;
+    let order = sorted(n, &next)?;
+    if order.len() < n {
+        return Err(Error::Domain);
+    }
+    let mut layers = filled(n, 0usize)?;
+    for at in 0..order.len() {
+        let i = order[at];
+        let p = part_of(&next, i);
+        let deep: usize = nth(&layers, i) +% 1;
+        lift(&mut layers, &next.others, p.first, p.end, deep);
+    }
+    if pulled {
+        for back in 0..order.len() {
+            let i = order[order.len() - 1 - back];
+            let p = part_of(&next, i);
+            if p.first < p.end {
+                let first = least(&layers, &next.others, p.first, p.end);
+                set(&mut layers, i, first -% 1);
+            }
+        }
+    }
+    Ok(layers)
+}
+
+/// Raise the layers of `others[first..end]` to `deep` at least.
+fn lift(layers: &mut [usize], others: &[usize], first: usize, end: usize, deep: usize) {
+    if first > end || end > others.len() {
+        return;
+    }
+    for k in first..end {
+        if nth(&layers, others[k]) < deep {
+            set(&mut layers, others[k], deep);
+        }
+    }
+}
+
+fn least(layers: &[usize], others: &[usize], first: usize, end: usize) -> usize {
+    let mut m = usize::MAX;
+    if first <= end && end <= others.len() {
+        for k in first..end {
+            let l = nth(&layers, others[k]);
+            if l < m {
+                m = l;
+            }
+        }
+    }
+    m
+}
+
+pub fn cut(layers: &[usize], from: &[usize], to: &[usize]) -> Result<Layered, Error> {
+    let n = layers.len();
+    if !known(n, &from, &to) {
+        return Err(Error::Shape);
+    }
+    let mut deepest: usize = 0;
+    for i in 0..n {
+        if layers[i] > deepest {
+            deepest = layers[i];
+        }
+    }
+    let mut out = Layered {
+        count: n,
+        real: n,
+        layers: copied(&layers)?,
+        depth: deepest,
+        from: vec_new(),
+        to: vec_new(),
+        whole: vec_new(),
+    };
+    for k in 0..from.len() {
+        chain(&mut out, from[k], nth(&to, k), k)?;
+    }
+    out.count = out.layers.len();
+    Ok(out)
+}
+
+/// Add the pieces of one link.
+fn chain(out: &mut Layered, from: usize, to: usize, link: usize) -> Result<(), Error>
+    uses alloc
+{
+    let first = nth(&out.layers, from);
+    let last = nth(&out.layers, to);
+    if first >= last {
+        return Err(Error::Domain);
+    }
+    let mut a = from;
+    for l in first..last {
+        let deeper: usize = l +% 1;
+        let b = if deeper == last { to } else { out.layers.len() };
+        if deeper < last {
+            push(&mut out.layers, deeper)?;
+        }
+        push(&mut out.from, a)?;
+        push(&mut out.to, b)?;
+        push(&mut out.whole, link)?;
+        a = b;
+    }
+    Ok(())
+}

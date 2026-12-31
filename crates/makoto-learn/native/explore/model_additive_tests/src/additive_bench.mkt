@@ -1,0 +1,48 @@
+use additive_data::response;
+use ml_draw::uniform;
+use ml_model_additive::{defaults, fit};
+use ml_model_family::Family;
+use ml_model_terms::Part;
+use ml_random::seeded;
+use ml_trig::sin;
+use ml_vec::push;
+use additive_show::show_numbers;
+
+pub fn bench(kind: usize, rows: usize, curves: usize, noise: f64) -> Result<(), Error> {
+    let mut g = seeded(5);
+    let family = if kind == 1 { Family::Binomial } else { Family::Gaussian };
+    let mut table: Vec<f64> = vec_new();
+    let mut y: Vec<f64> = vec_new();
+    for _i in 0..rows {
+        let mut u = 0.0;
+        for j in 0..curves {
+            let x = uniform(&mut g);
+            push(&mut table, x)?;
+            u = u + sin(6.0 * x + j as% f64) / (1.0 + j as% f64);
+        }
+        let m = if kind == 1 { 1.0 / (1.0 + ml_exp::exp(-u)) } else { u };
+        let v = response(family, m, noise, &mut g);
+        push(&mut y, v)?;
+    }
+    if kind == 2 {
+        return Ok(());
+    }
+    let x = ml_matrix::from_vec(table, rows, curves)?;
+    let mut parts: Vec<Part> = vec_new();
+    for j in 0..curves {
+        push(&mut parts, Part::Curve(j))?;
+    }
+    let none: [f64; 0] = [];
+    let o = defaults(family);
+    let f = fit(&parts, &x, &y, &none, &none, &none, &o)?;
+    let s = f.statistics;
+    let line = [
+        s.freedom,
+        s.dispersion,
+        s.slope,
+        s.trials as% f64,
+        s.solutions as% f64,
+        if s.settled && s.converged { 1.0 } else { 0.0 },
+    ];
+    show_numbers("bench", &line)
+}

@@ -1,0 +1,379 @@
+use learn_extrema_code::{TAIL, gap};
+use learn_extrema_phase::{KEEP, PARTS, PERIOD, phases, population, rank};
+use learn_extrema_phase_weights::fit_weights;
+use learn_failure::{made, put};
+use ml_exp::exp;
+use ml_pow::hypot;
+
+const PERIODS: usize = 6;
+const COUNTS: usize = 4;
+
+fn period_of(i: usize) -> usize
+    ensures result > 0
+{
+    if i == 1 {
+        return 128;
+    }
+    if i == 2 {
+        return 256;
+    }
+    if i == 3 {
+        return 512;
+    }
+    if i == 4 {
+        return 2048;
+    }
+    if i == 5 { 4096 } else { PERIOD }
+}
+
+fn count_of(i: usize) -> usize {
+    if i == 1 {
+        return 4;
+    }
+    if i == 2 {
+        return 16;
+    }
+    if i == 3 { 32 } else { KEEP }
+}
+
+pub fn tail_hits(direction: Direction, readings: &[[u8; 32]], codes: &[u16]) -> Result<
+    Vec<Hit>,
+    Failure,
+> {
+    let mut hits: Vec<Hit> = vec_new();
+    for t in 0..codes.len() {
+        if t < readings.len() && codes[t] >= TAIL {
+            put(&mut hits, Hit { time: t, gap: gap(direction, &readings[t]) })?;
+        }
+    }
+    Ok(hits)
+}
+
+/// The share of the times of a recording at a phase.
+fn exposure(len: usize, period: usize, phase: usize) -> f64 {
+    (population(len, phase, period) as% f64) / (len as% f64)
+}
+
+fn count_hits(bins: &mut [f64], hits: &[Hit]) {
+    for i in 0..hits.len() {
+        if bins.len() > 0 {
+            let at: usize = hits[i].time % bins.len();
+            bins[at] = bins[at] + 1.0;
+        }
+    }
+}
+
+fn less_exposure(bins: &mut [f64], hits: usize, len: usize) {
+    let period: usize = bins.len();
+    for i in 0..bins.len() {
+        bins[i] = bins[i] / (hits as% f64) - exposure(len, period, i);
+    }
+}
+
+/// Match the fixed policy's per-recording, exposure-adjusted histogram.
+fn profile(hits: &[Hit], len: usize, period: usize) -> Result<Vec<f64>, Failure>
+    uses alloc
+{
+    let mut bins = made(period, 0.0f64)?;
+    count_hits(&mut bins, &hits);
+    less_exposure(&mut bins, hits.len(), len);
+    Ok(bins)
+}
+
+fn at(v: &[f64], i: usize) -> f64 {
+    if i < v.len() { v[i] } else { 0.0 }
+}
+
+/// The sum of all profiles except `omit`, even for near-ties.
+fn pooled(profiles: &[Vec<f64>], period: usize, omit: usize) -> Result<Vec<f64>, Failure>
+    uses alloc
+{
+    let mut out: Vec<f64> = vec_new();
+    for i in 0..period {
+        let mut sum: f64 = -0.0;
+        for j in 0..profiles.len() {
+            if j != omit {
+                sum = sum + at(&profiles[j], i);
+            }
+        }
+        put(&mut out, sum)?;
+    }
+    Ok(out)
+}
+
+/// The lift of a set of phases, summed over the recordings that were held out.
+#[derive(Copy)]
+struct Estimate {
+    rows: usize,
+    sum: f64,
+    variance: f64,
+}
+
+fn error(e: Estimate) -> f64 {
+    f64_sqrt(e.variance) / (e.rows as% f64)
+}
+
+/// The sum of the weights of a recording and the sum of their squares.
+#[derive(Copy)]
+struct Sums {
+    sum: f64,
+    squares: f64,
+}
+
+/// The weights of a recording by phase.
+struct Mass {
+    bins: Vec<f64>,
+    of: Sums,
+}
+
+/// One unit per endpoint byte stabilizes the estimate when only a handful of readings matter to the
+/// maximum. The extra unit places more weight near the endpoint at scale 1/budget, as in the lag
+/// allocation objective.
+fn weigh(bins: &mut [f64], hits: &[Hit], budget: usize) -> Sums {
+    let mut sum: f64 = 0.0;
+    let mut squares: f64 = 0.0;
+    for i in 0..hits.len() {
+        let w: f64 = 1.0 + exp(-(budget as% f64) * hits[i].gap);
+        if bins.len() > 0 {
+            let at: usize = hits[i].time % bins.len();
+            bins[at] = bins[at] + w;
+        }
+        sum = sum + w;
+        squares = squares + w * w;
+    }
+    Sums { sum: sum, squares: squares }
+}
+
+fn mass(hits: &[Hit], period: usize, budget: usize) -> Result<Mass, Failure>
+    uses alloc
+{
+    let mut bins = made(period, 0.0f64)?;
+    let sums = weigh(&mut bins, &hits, budget);
+    Ok(Mass { bins: bins, of: sums })
+}
+
+/// Estimate tail density relative to uniform for one set of phases.
+fn validated(e: Estimate, m: &Mass, len: usize, period: usize, mask: &[usize]) -> Estimate {
+    let mut f: f64 = -0.0;
+    for i in 0..mask.len() {
+        f = f + exposure(len, period, mask[i]);
+    }
+    if f == 0.0 || f == 1.0 {
+        return e;
+    }
+    let mut captured: f64 = -0.0;
+    for i in 0..mask.len() {
+        captured = captured + at(&m.bins, mask[i]);
+    }
+    // Null variance of weighted mass / f for independent events with probability f. Used as a
+    // scale, not a confidence interval.
+    Estimate {
+        rows: e.rows +% 1,
+        sum: e.sum + (captured / (m.of.sum * f) - 1.0),
+        variance: e.variance + (1.0 - f) / f * m.of.squares / (m.of.sum * m.of.sum),
+    }
+}
+
+/// Add one held-out recording to the estimates of all four sets.
+fn validate(
+    before: [Estimate; 4],
+    m: &Mass,
+    len: usize,
+    period: usize,
+    order: &[usize],
+) -> [Estimate; 4] {
+    let mut e: [Estimate; 4] = before;
+    for c in 0..4usize {
+        let count: usize = count_of(c);
+        if count <= order.len() {
+            e[c] = validated(e[c], &m, len, period, &order[0..count]);
+        }
+    }
+    e
+}
+
+fn score_of(p: &Option<Phases>) -> f64 {
+    match p {
+        Some(x) => x.score,
+        None => 0.0,
+    }
+}
+
+/// Take the shares of a set of phases that improve on the choice so far. `cost` is the margin for
+/// changing the established geometry.
+fn improve(
+    best: &mut Option<Phases>,
+    period: usize,
+    positions: &[usize],
+    e: Estimate,
+    cost: f64,
+) -> Result<(), Failure>
+    uses alloc
+{
+    let error: f64 = error(e);
+    let lift: f64 = e.sum / (e.rows as% f64) - cost;
+    for share in 1..15usize {
+        let s: f64 = (share as% f64) / (PARTS as% f64);
+        // Shrink the split toward half when omitting a recording gives a noisy estimate of lift.
+        let off: f64 = s - 0.5;
+        let score: f64 = s * lift - 2.0 * error * (off * off);
+        if score > score_of(&best) + 1e-12 {
+            let p = phases(period, &positions, share, score)?;
+            best = Some(p);
+        }
+    }
+    Ok(())
+}
+
+/// Compare the four sets of phases of one cycle for one budget.
+fn choose(
+    best: &mut Option<Phases>,
+    reference: f64,
+    period: usize,
+    order: &[usize],
+    choices: [Estimate; 4],
+    rows: usize,
+) -> Result<f64, Failure>
+    uses alloc
+{
+    let mut base: f64 = reference;
+    for c in 0..4usize {
+        let count: usize = count_of(c);
+        let e = choices[c];
+        if e.rows == rows && count <= order.len() {
+            let mut cost: f64 = 0.0;
+            if period == PERIOD && count == KEEP {
+                base = error(e);
+            } else {
+                cost = hypot(error(e), base);
+            }
+            improve(&mut best, period, &order[0..count], e, cost)?;
+        }
+    }
+    Ok(base)
+}
+
+fn no_estimates() -> [Estimate; 4] {
+    [Estimate { rows: 0, sum: 0.0, variance: 0.0 }; 4]
+}
+
+fn estimates_of(all: &[[Estimate; 4]], k: usize) -> [Estimate; 4] {
+    if k < all.len() { all[k] } else { no_estimates() }
+}
+
+/// The estimates of one cycle for every budget.
+fn estimated(
+    all: &[Vec<Hit>],
+    codes: &[Vec<u16>],
+    budgets: &[usize],
+    period: usize,
+    profiles: &[Vec<f64>],
+) -> Result<Vec<[Estimate; 4]>, Failure>
+    uses alloc
+{
+    let mut out: Vec<[Estimate; 4]> = vec_new();
+    let mut orders: Vec<Vec<usize>> = vec_new();
+    for held in 0..all.len() {
+        let others = pooled(&profiles, period, held)?;
+        let order = rank(&others)?;
+        put(&mut orders, order)?;
+    }
+    for k in 0..budgets.len() {
+        let mut e = no_estimates();
+        for held in 0..all.len() {
+            if held < codes.len() && held < orders.len() {
+                let m = mass(&all[held], period, budgets[k])?;
+                e = validate(e, &m, codes[held].len(), period, &orders[held]);
+            }
+        }
+        put(&mut out, e)?;
+    }
+    Ok(out)
+}
+
+/// Fit the weights of a selected set.
+fn weighted(p: Option<Phases>, budget: usize, codes: &[Vec<u16>], hits: &[Vec<Hit>]) -> Result<
+    Option<Phases>,
+    Failure,
+>
+    uses alloc
+{
+    match p {
+        Some(x) => {
+            let mut y = x;
+            fit_weights(&mut y, budget, &codes, &hits)?;
+            Ok(Some(y))
+        }
+        None => Ok(None),
+    }
+}
+
+/// Compare the sets of one cycle for every budget.
+fn cycle(
+    best: &mut Vec<Option<Phases>>,
+    reference: &mut Vec<f64>,
+    all: &[Vec<Hit>],
+    codes: &[Vec<u16>],
+    budgets: &[usize],
+    period: usize,
+) -> Result<(), Failure>
+    uses alloc
+{
+    let mut profiles: Vec<Vec<f64>> = vec_new();
+    for i in 0..all.len() {
+        if i < codes.len() {
+            let row = profile(&all[i], codes[i].len(), period)?;
+            put(&mut profiles, row)?;
+        }
+    }
+    let sum = pooled(&profiles, period, usize::MAX)?;
+    let order = rank(&sum)?;
+    let estimates = estimated(&all, &codes, &budgets, period, &profiles)?;
+    for k in 0..estimates.len() {
+        if k < best.len() && k < reference.len() {
+            let choices = estimates_of(&estimates, k);
+            let before: f64 = reference[k];
+            let base = choose(&mut best[k], before, period, &order, choices, all.len())?;
+            if k < reference.len() {
+                reference[k] = base;
+            }
+        }
+    }
+    Ok(())
+}
+
+pub fn fit_phases(
+    direction: Direction,
+    training: &[Vec<[u8; 32]>],
+    codes: &[Vec<u16>],
+    budgets: &[usize],
+) -> Result<Vec<Option<Phases>>, Failure> {
+    let mut best: Vec<Option<Phases>> = vec_new();
+    for _ in 0..budgets.len() {
+        put(&mut best, None)?;
+    }
+    let mut all: Vec<Vec<Hit>> = vec_new();
+    for i in 0..training.len() {
+        if i < codes.len() {
+            let hits = tail_hits(direction, &training[i], &codes[i])?;
+            if hits.len() == 0 || hits.len() == training[i].len() {
+                return Ok(best);
+            }
+            put(&mut all, hits)?;
+        }
+    }
+    let mut reference = made(budgets.len(), 0.0f64)?;
+    for i in 0..PERIODS {
+        cycle(&mut best, &mut reference, &all, &codes, &budgets, period_of(i))?;
+    }
+    for k in 0..budgets.len() {
+        if k < best.len() {
+            let taken = mem_replace(&mut best[k], None);
+            let p = weighted(taken, budgets[k], &codes, &all)?;
+            if k < best.len() {
+                best[k] = p;
+            }
+        }
+    }
+    Ok(best)
+}

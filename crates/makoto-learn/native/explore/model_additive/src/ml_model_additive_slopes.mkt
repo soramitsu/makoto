@@ -1,0 +1,244 @@
+use ml_model_additive_rows::{Which, gather, information, quadratics};
+use ml_model_additive_state::{cell, image, invert};
+use ml_model_additive_sums::{dot_part, inward, inward_vector, outward};
+use ml_model_curvature::is_usual;
+use ml_model_terms::NONE;
+use ml_real::INFINITY;
+use ml_vec::{copied, filled};
+
+fn add(x: &mut [f64], i: usize, v: f64)
+    ensures x.len() == old(x).len()
+{
+    if i < x.len() {
+        x[i] = x[i] + v;
+    }
+}
+
+fn table(rows: usize, cols: usize) -> Result<Vec<f64>, Error>
+    uses alloc
+{
+    match ml_vec::product(rows, cols) {
+        Some(n) => filled(n, 0.0),
+        None => Err(Error::Limit),
+    }
+}
+
+/// The share of a column in one of its two penalties.
+#[derive(Copy)]
+struct Share {
+    /// `NONE` when there is none, or when the column is not in use.
+    penalty: usize,
+    /// The penalty times the weight.
+    ridge: f64,
+}
+
+fn share(m: &Model, penalties: &[f64], j: usize, k: usize) -> Share {
+    let i = 2 *% j +% k;
+    if i < m.layout.owners.len() && cell(&m.ridge, j) < INFINITY {
+        let o = m.layout.owners[i];
+        if o != NONE {
+            return Share { penalty: o, ridge: cell(&penalties, o) * cell(&m.layout.factors, i) };
+        }
+    }
+    Share { penalty: NONE, ridge: 0.0 }
+}
+
+/// What the change of the information adds.
+struct Turning {
+    /// `sum over the rows of the change of w, times x^T H^-1 x, times x`.
+    z: Vec<f64>,
+    /// The inverse of the table with the observed information, times `z`.
+    v: Vec<f64>,
+}
+
+fn turning(m: &Model, x: &Matrix) -> Result<Turning, Error>
+    uses alloc
+{
+    let p = m.g.len();
+    let q = m.layout.raws;
+    let n = m.linear.len();
+    let mut z = filled(p, 0.0)?;
+    let mut v = filled(p, 0.0)?;
+    if m.plain {
+        return Ok(Turning { z: z, v: v });
+    }
+    let mut work = table(q, p)?;
+    let mut raw = table(q, q)?;
+    outward(&m.layout, &m.inverse, &mut work, &mut raw);
+    let mut spread = filled(n, 0.0)?;
+    quadratics(&m.layout, &x, &raw, &mut spread)?;
+    let mut ws = filled(n, 0.0)?;
+    let mut scores = filled(n, 0.0)?;
+    information(&m.response, &m.linear, Which::Change, &mut ws, &mut scores);
+    for i in 0..n {
+        if i < scores.len() {
+            let w = cell(&ws, i);
+            scores[i] = if w != 0.0 { w * cell(&spread, i) } else { 0.0 };
+        }
+    }
+    let zeros = filled(n, 0.0)?;
+    let mut none: Vec<f64> = vec_new();
+    let mut vector = filled(q, 0.0)?;
+    gather(&m.layout, &x, &zeros, &scores, &mut none, &mut vector)?;
+    inward_vector(&m.layout, &vector, &mut z);
+    if is_usual(m.response.family, m.response.link) {
+        image(&m.inverse, &z, &mut v);
+        return Ok(Turning { z: z, v: v });
+    }
+    information(&m.response, &m.linear, Which::Observed, &mut ws, &mut scores);
+    gather(&m.layout, &x, &ws, &scores, &mut raw, &mut vector)?;
+    let mut gram = table(p, p)?;
+    inward(&m.layout, &raw, &mut work, &mut gram);
+    let mut inverse = table(p, p)?;
+    let logs = invert(&gram, &m.ridge, &mut inverse)?;
+    let good = match logs {
+        Some(_) => true,
+        None => false,
+    };
+    // Without a proper minimum of the deviance the expected information has to serve.
+    if good {
+        image(&inverse, &z, &mut v);
+    } else {
+        image(&m.inverse, &z, &mut v);
+    }
+    Ok(Turning { z: z, v: v })
+}
+
+/// The factor of the deviance in the score, and what its change adds to the second derivatives.
+#[derive(Copy)]
+struct Fit {
+    factor: f64,
+    turn: f64,
+}
+
+fn fit_of(m: &Model) -> Fit {
+    if m.known || m.used <= m.free {
+        return Fit { factor: 1.0, turn: 0.0 };
+    }
+    let left = (m.used - m.free) as% f64;
+    let f = left / (m.deviance + m.penalty);
+    Fit { factor: f, turn: f * f / left }
+}
+
+pub fn slopes(m: &Model, x: &Matrix, penalties: &[f64]) -> Result<Slopes, Error> {
+    let p = m.g.len();
+    let count = m.layout.penalties;
+    let f = fit_of(&m);
+    let t = turning(&m, &x)?;
+    let mut first = filled(count, 0.0)?;
+    let mut fits = filled(count, 0.0)?;
+    let mut second = table(count, count)?;
+    let mut freedom = filled(count, 0.0)?;
+    for j in 0..p {
+        let g = cell(&m.g, j);
+        let v = cell(&m.inverse, j *% p +% j);
+        let s = cell(&m.ridge, j);
+        for k in 0..2usize {
+            let a = share(&m, &penalties, j, k);
+            if a.penalty != NONE && a.ridge > 0.0 {
+                let part = a.ridge * g * g;
+                add(&mut fits, a.penalty, part);
+                let steady = f.factor * part + a.ridge * v - a.ridge / s;
+                add(&mut first, a.penalty, steady - a.ridge * cell(&t.v, j) * g);
+                add(&mut second, a.penalty *% count +% a.penalty, steady);
+                add(&mut freedom, a.penalty, 1.0 - s * v);
+                for r in 0..2usize {
+                    let b = share(&m, &penalties, j, r);
+                    if b.penalty != NONE {
+                        let both = a.ridge / s * (b.ridge / s);
+                        add(&mut second, a.penalty *% count +% b.penalty, both);
+                    }
+                }
+            }
+        }
+    }
+    for i in 0..p {
+        for k in 0..2usize {
+            let a = share(&m, &penalties, i, k);
+            if a.penalty != NONE && a.ridge > 0.0 {
+                second_row(&m, &penalties, i, a, f.factor, &mut second);
+            }
+        }
+    }
+    for a in 0..count {
+        for b in 0..count {
+            add(&mut second, a *% count +% b, -f.turn * cell(&fits, a) * cell(&fits, b));
+        }
+    }
+    let release = released(&m, &penalties, &t, f.factor)?;
+    Ok(Slopes { first: first, second: second, freedom: freedom, release: release })
+}
+
+/// The part of the second derivatives that belongs to row `i` of the inverse.
+fn second_row(m: &Model, penalties: &[f64], i: usize, a: Share, factor: f64, second: &mut [f64])
+    ensures second.len() == old(second).len()
+{
+    let p = m.g.len();
+    let count = m.layout.penalties;
+    let g = cell(&m.g, i);
+    for j in 0..p {
+        let v = cell(&m.inverse, i *% p +% j);
+        for r in 0..2usize {
+            let b = share(&m, &penalties, j, r);
+            if b.penalty != NONE {
+                let both = v * (v + 2.0 * factor * g * cell(&m.g, j));
+                add(&mut second, a.penalty *% count +% b.penalty, -a.ridge * b.ridge * both);
+            }
+        }
+    }
+}
+
+/// The derivatives of the score in the inverses of the infinite penalties.
+fn released(m: &Model, penalties: &[f64], t: &Turning, factor: f64) -> Result<Vec<f64>, Error>
+    uses alloc
+{
+    let p = m.g.len();
+    let mut out = filled(m.layout.penalties, 0.0)?;
+    let mut column = filled(p, 0.0)?;
+    let mut moved = filled(p, 0.0)?;
+    // The numbers of the fit from where the score was summed.
+    let mut d = copied(&m.g)?;
+    if m.plain {
+        add(&mut d, 0, -m.base);
+    }
+    for j in 0..p {
+        let o = held_by(&m, &penalties, j);
+        if o.penalty != NONE {
+            for i in 0..p {
+                if i < column.len() {
+                    column[i] = cell(&m.gram, i *% p +% j);
+                }
+            }
+            image(&m.inverse, &column, &mut moved);
+            let along = dot_part(&column, 0, &moved, 0, p);
+            let score = if m.plain {
+                cell(&m.score, j) - dot_part(&column, 0, &d, 0, p)
+            } else {
+                cell(&m.score, j)
+            };
+            let turn = cell(&t.z, j) - dot_part(&column, 0, &t.v, 0, p);
+            let own = cell(&m.gram, j *% p +% j) - along - factor * score * score + score * turn;
+            add(&mut out, o.penalty, own / o.ridge);
+        }
+    }
+    Ok(out)
+}
+
+/// The only infinite penalty of a column, and the weight of the column in it. `NONE` for a column
+/// in use and one with two infinite penalties.
+fn held_by(m: &Model, penalties: &[f64], j: usize) -> Share {
+    let mut out = Share { penalty: NONE, ridge: 0.0 };
+    for k in 0..2usize {
+        let i = 2 *% j +% k;
+        if i < m.layout.owners.len() {
+            let o = m.layout.owners[i];
+            if o != NONE && !(cell(&penalties, o) < INFINITY) {
+                if out.penalty != NONE {
+                    return Share { penalty: NONE, ridge: 0.0 };
+                }
+                out = Share { penalty: o, ridge: cell(&m.layout.factors, i) };
+            }
+        }
+    }
+    out
+}

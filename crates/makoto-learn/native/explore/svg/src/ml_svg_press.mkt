@@ -1,0 +1,221 @@
+use ml_base64::base64;
+use ml_fontfile_svg::put_line;
+use ml_fontfile_whole::whole;
+use ml_svg_text::put_escaped;
+use ml_typeface::{cast, empty, run_at, subsets};
+use ml_vec::{copied, filled, push};
+
+pub fn press(scene: &Scene, fonts: &[Loaded], letters: bool) -> Result<Press, Error> {
+    let mut p = Press {
+        cast: empty(),
+        subsets: vec_new(),
+        letters: letters,
+        shaped: vec_new(),
+        next: 0,
+        item: 0,
+        named: vec_new(),
+    };
+    cast(&mut p.cast, &scene, &fonts)?;
+    if fonts.len() == 0 {
+        return Ok(p);
+    }
+    p.subsets = subsets(&p.cast, &fonts)?;
+    p.shaped = filled(p.subsets.len(), !letters)?;
+    if letters {
+        mark(&mut p.shaped, &p.cast.runs);
+    }
+    Ok(p)
+}
+
+/// Note the fonts with runs that text cannot show.
+fn mark(shaped: &mut [bool], runs: &[Run]) {
+    for i in 0..runs.len() {
+        let k = runs[i].font -% 1;
+        if k < shaped.len() && !runs[i].known {
+            shaped[k] = true;
+        }
+    }
+}
+
+/// `f`, the series and the number of a font.
+fn put_name(b: &mut Buffer, series: u32, font: usize)
+    uses alloc
+{
+    b.byte(102);
+    if series != 0 {
+        b.uint(series as u64);
+        b.byte(45);
+    }
+    b.uint(font as u64);
+}
+
+/// What the identifiers of the glyphs of a font begin with.
+fn prefix(series: u32, font: usize) -> Buffer
+    uses alloc
+{
+    let mut b = Buffer::new();
+    put_name(&mut b, series, font);
+    b.byte(45);
+    b
+}
+
+/// Append a font as a file of its own.
+fn put_face(b: &mut Buffer, s: &Subset, characters: &[u32], series: u32, font: usize) -> Result<
+    (),
+    Error,
+>
+    uses alloc
+{
+    let mut shown: Vec<u32> = vec_new();
+    let mut glyphs: Vec<u16> = vec_new();
+    let mut space: u16 = 0;
+    let mut fixed = false;
+    for i in 0..characters.len() {
+        let c = characters[i];
+        // Glyph 0 stands for no character.
+        if i > 0 {
+            push(&mut shown, c)?;
+            push(&mut glyphs, (i % 65536) as u16)?;
+        }
+        if c == 32 {
+            space = (i % 65536) as u16;
+        }
+        fixed = fixed || c == 160;
+    }
+    // Spaces that a viewer could drop are written as no-break spaces.
+    if space != 0 && !fixed {
+        push(&mut shown, 160)?;
+        push(&mut glyphs, space)?;
+    }
+    let file = whole(&s, &shown, &glyphs)?;
+    b.text("@font-face{font-family:");
+    put_name(&mut b, series, font);
+    b.text(";src:url(data:font/otf;base64,");
+    base64(&mut b, &file);
+    b.text(")}\n");
+    Ok(())
+}
+
+impl Press {
+    pub fn put_head(&self, b: &mut Buffer, series: u32) -> Result<(), Error> {
+        for i in 0..self.subsets.len() {
+            if i < self.shaped.len() && self.shaped[i] {
+                let id = prefix(series, i);
+                b.text("<defs>\n");
+                ml_fontfile_svg::put_shapes(&mut b, &self.subsets[i], &id.data)?;
+                b.text("</defs>\n");
+            }
+        }
+        if !self.letters || self.subsets.len() == 0 {
+            return Ok(());
+        }
+        b.text("<style type=\"text/css\">\n");
+        for i in 0..self.subsets.len() {
+            if i < self.cast.used.len() {
+                put_face(&mut b, &self.subsets[i], &self.cast.used[i].characters, series, i)?;
+            }
+        }
+        b.text("</style>\n");
+        Ok(())
+    }
+
+    pub fn begin(&mut self, item: usize, spans: usize) -> Form {
+        self.item = item;
+        let mut out = Form::Named;
+        for i in 0..spans {
+            let run = run_at(&self.cast, self.next +% i);
+            match self.form(&run) {
+                Form::Named => {}
+                Form::Letters => {
+                    if out == Form::Named {
+                        out = Form::Letters;
+                    }
+                }
+                Form::Shapes => {
+                    out = Form::Shapes;
+                }
+            }
+        }
+        out
+    }
+
+    pub fn put_text(&self, b: &mut Buffer, spans: usize) {
+        for i in 0..spans {
+            let run = run_at(&self.cast, self.next +% i);
+            if run.from <= run.to && run.to <= self.cast.letters.len() {
+                put_escaped(&mut b, &self.cast.letters[run.from..run.to], false);
+            }
+        }
+    }
+
+    pub fn take(&mut self) -> Run {
+        let run = run_at(&self.cast, self.next);
+        self.next = self.next +% 1;
+        run
+    }
+
+    pub fn form(&self, run: &Run) -> Form {
+        if run.font == 0 {
+            Form::Named
+        } else if self.letters && run.known {
+            Form::Letters
+        } else {
+            Form::Shapes
+        }
+    }
+
+    pub fn name(&mut self, run: &Run, face: Face, characters: usize) -> Result<(), Error> {
+        let n = Named { item: self.item, face: face, characters: characters, lacks: run.lacks };
+        push(&mut self.named, n)
+    }
+
+    pub fn unit(&self, run: &Run) -> f64 {
+        let k = run.font -% 1;
+        if k < self.cast.units.len() { 1.0 / self.cast.units[k] as% f64 } else { 0.0 }
+    }
+
+    pub fn shift(&self, run: &Run) -> f64 {
+        run.shift * self.unit(&run)
+    }
+
+    pub fn put_font(&self, run: &Run, b: &mut Buffer, series: u32) {
+        put_name(&mut b, series, run.font -% 1);
+    }
+
+    pub fn put_shapes(&self, run: &Run, b: &mut Buffer, series: u32) -> Result<(), Error> {
+        let k = run.font -% 1;
+        if k >= self.subsets.len() || run.start > run.end {
+            return Err(Error::Domain);
+        }
+        if run.end > self.cast.glyphs.len() || run.end > self.cast.kerns.len() {
+            return Err(Error::Domain);
+        }
+        let id = prefix(series, k);
+        put_line(
+            &mut b,
+            &self.subsets[k],
+            &id.data,
+            &self.cast.glyphs[run.start..run.end],
+            &self.cast.kerns[run.start..run.end],
+        )
+    }
+
+    pub fn kern(&self, run: &Run, i: usize) -> f64 {
+        let at = run.start +% i;
+        if i > 0 && at > 0 && at < run.end && at <= self.cast.kerns.len() {
+            self.cast.kerns[at - 1] as% f64
+        } else {
+            0.0
+        }
+    }
+
+    pub fn kerned(&self, run: &Run) -> usize {
+        let mut n: usize = 0;
+        for i in 0..run.end -% run.start {
+            if self.kern(&run, i) != 0.0 {
+                n = i +% 1;
+            }
+        }
+        n
+    }
+}

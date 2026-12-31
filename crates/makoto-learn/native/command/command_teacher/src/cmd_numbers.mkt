@@ -1,0 +1,1110 @@
+use cmd_batch::{BATCH, Measure, check, encode, put_digest};
+use cmd_columns::mark;
+use cmd_dynamic::{Faster, faster, form, lead, load, put_faster};
+use cmd_encoding::{Features, Form, Kind, put_kind};
+use cmd_entries::{Entries, add, add_all, add_text, none, put_entries};
+use cmd_generate::{Interface, Wanted, given};
+use cmd_host::{Package, alive, broken, freeze, freeze_existing};
+use cmd_interface::{Files, seal, signed};
+use cmd_numeric::{Lead, choices, fit, put_family, put_model};
+use cmd_observe::{Observed, Probing, Rows, observe};
+use cmd_pool::{Mode, Pool, drawn, spread};
+use cmd_rows::listed;
+use cmd_shape::{Shape, around, declared, ranges, reduced};
+use cmd_source::{source, text};
+use cmd_steps::{Body, body, fail, own_name, put_count, reason, say, stop, window};
+use cmd_table::{Table, Type};
+use cmd_teach::compare;
+use cmd_trials::{Cases, Compared, Fitted, Measured, Proposal, put_score, settle};
+use cmd_value::{Value, field, put_bool, put_key, put_list, put_map, put_null, put_text, put_uint};
+use learn_config::{Architecture, Config};
+use learn_failure::{Failure, cloned, put};
+use learn_general::Search;
+use learn_sample::Bounds;
+use ml_buffer::Buffer;
+use ml_vec::{extend, push};
+
+/// Rows for a measurement of time.
+const CASES: usize = 256;
+/// The same when an encoder computes the features.
+const ENCODED: usize = 64;
+/// Bodies that are offered to the host.
+const ATTEMPTS: usize = 16;
+
+/// The rows, and what computes them when they are features.
+struct Given {
+    rows: Rows,
+    encoder: Option<Encoder>,
+}
+
+/// What a report and the code of a model need from an encoder.
+struct Encoder {
+    explicit_fold: bool,
+    /// Always there.
+    features: Option<Features>,
+    kind: Kind,
+    names: Vec<Vec<u8>>,
+    digest: Vec<u8>,
+    /// Whether the contract admits a single result.
+    unique: bool,
+    /// The function to imitate, without its module.
+    teacher: Vec<u8>,
+}
+
+/// The rows, or `None` when the command is over.
+fn rows(
+    args: &[Vec<u8>],
+    o: &Options,
+    task: &Task,
+    v: &Value,
+    signature: &[u8],
+    unique: bool,
+) -> Result<Option<Given>, Error>
+    uses io, alloc
+{
+    let kind = form(&v);
+    let own = match kind {
+        Ok(x) => x,
+        Err(f) => {
+            stop(f)?;
+            return Ok(None);
+        }
+    };
+    match own {
+        Some(x) => encoded(&args, &o, &task, &v, &signature, unique, x),
+        None => plain(&args, &o, &v, &signature),
+    }
+}
+
+/// Rows whose arguments have any size.
+fn encoded(
+    args: &[Vec<u8>],
+    o: &Options,
+    task: &Task,
+    v: &Value,
+    signature: &[u8],
+    unique: bool,
+    kind: Form,
+) -> Result<Option<Given>, Error>
+    uses io, alloc
+{
+    let found = source(&args, &o)?;
+    let from = match found {
+        Some(x) => x,
+        None => {
+            return Ok(None);
+        }
+    };
+    let form_kind = kind.kind;
+    let made = load(Some(kind), from);
+    let mut own = match made {
+        Ok(x) => x,
+        Err(f) => {
+            stop(f)?;
+            return Ok(None);
+        }
+    };
+    if signature.len() > 0 {
+        fail(&signature)?;
+        return Ok(None);
+    }
+    let shape = reduced(&v, &own.features.names);
+    let s = match shape {
+        Ok(x) => x,
+        Err(f) => {
+            stop(f)?;
+            return Ok(None);
+        }
+    };
+    let mut bounds: Vec<Bounds> = vec_new();
+    let mut names: Vec<Vec<u8>> = vec_new();
+    let width = own.features.bounds.len();
+    for i in 0..width
+        invariant width == own.features.bounds.len()
+    {
+        push(&mut bounds, own.features.bounds[i])?;
+        if i < own.features.names.len() {
+            let mut name: Vec<u8> = vec_new();
+            extend(&mut name, &own.features.names[i])?;
+            push(&mut names, name)?;
+        }
+    }
+    let mut teacher: Vec<u8> = vec_new();
+    let start = own_name(&task.teacher);
+    extend(&mut teacher, &task.teacher[start..task.teacher.len()])?;
+    let pool = mem_replace(
+        &mut own.pool,
+        Pool { cells: vec_new(), count: 0, mode: Mode::Provided, exhaustive: false },
+    );
+    let arguments = mem_replace(&mut own.arguments, vec_new());
+    let digest = mem_replace(&mut own.digest, vec_new());
+    let features = mem_replace(&mut own.features, no_features());
+    let encoder = Encoder {
+        explicit_fold: o.structure == Structure::Fold,
+        features: Some(features),
+        kind: form_kind,
+        names: names,
+        digest: digest,
+        unique: unique,
+        teacher: teacher,
+    };
+    let rows = Rows { shape: s, bounds: bounds, pool: pool, arguments: arguments };
+    let given = Given { rows: rows, encoder: Some(encoder) };
+    Ok(Some(given))
+}
+
+/// What stands in the place of features that were moved.
+fn no_features() -> Features
+    uses alloc
+{
+    Features {
+        form: Form { kind: Kind::Record, element: Type::Bool, fields: vec_new() },
+        bounds: vec_new(),
+        names: vec_new(),
+        routes: vec_new(),
+    }
+}
+
+/// Rows of scalars.
+fn plain(args: &[Vec<u8>], o: &Options, v: &Value, signature: &[u8]) -> Result<Option<Given>, Error>
+    uses io, alloc
+{
+    if signature.len() > 0 {
+        fail(&signature)?;
+        return Ok(None);
+    }
+    let made = declared(&v);
+    let s = match made {
+        Ok(s) => s,
+        Err(f) => {
+            stop(f)?;
+            return Ok(None);
+        }
+    };
+    let found = ranges(&s.inputs);
+    let bounds = match found {
+        Ok(b) => b,
+        Err(f) => {
+            stop(f)?;
+            return Ok(None);
+        }
+    };
+    if o.inputs == 0 {
+        let rows = drawn(&bounds, o.samples);
+        return match rows {
+            Ok(x) => {
+                let own = Rows { shape: s, bounds: bounds, pool: x, arguments: vec_new() };
+                Ok(Some(Given { rows: own, encoder: None }))
+            }
+            Err(f) => {
+                stop(f)?;
+                Ok(None)
+            }
+        };
+    }
+    let found = text(&args, o.inputs)?;
+    let own = match found {
+        Some(x) => x,
+        None => {
+            return Ok(None);
+        }
+    };
+    let mut why = Buffer::new();
+    let rows = listed(&own, &bounds, &mut why);
+    match rows {
+        Some(x) => {
+            let own = Rows { shape: s, bounds: bounds, pool: x, arguments: vec_new() };
+            Ok(Some(Given { rows: own, encoder: None }))
+        }
+        None => {
+            stop(reason(why))?;
+            Ok(None)
+        }
+    }
+}
+
+pub fn numbers(args: &[Vec<u8>], o: &Options, job: Option<Job>, task: Task) -> Result<(), Error> {
+    let done = match job {
+        Some(j) => inputs(&args, &o, &j, task),
+        None => Err(Error::Io(-5)),
+    };
+    match done {
+        Ok(_) => Ok(()),
+        Err(e) => Err(broken(e)),
+    }
+}
+
+/// Choose the family and measure the teacher.
+fn inputs(args: &[Vec<u8>], o: &Options, j: &Job, task: Task) -> Result<(), Error>
+    uses io, alloc
+{
+    let found = rows(&args, &o, &task, &j.described, &j.signature, j.unique)?;
+    let given = match found {
+        Some(x) => x,
+        None => {
+            return Ok(());
+        }
+    };
+    let family = match o.architecture {
+        Some(a) => a,
+        None => if o.structure == Structure::Fold {
+            Architecture::Affine
+        } else if o.probes == None
+            && given.rows.shape.channel
+            && o.objective == Objective::Latency
+            && o.samples == None
+            && o.inputs == 0 {
+            // A command for a channel without any other wish means a scale.
+            Architecture::Scale
+        } else {
+            Architecture::Auto
+        },
+    };
+    let fine = suits(family, &given.rows.shape, &given.rows.bounds);
+    match fine {
+        Ok(_) => {}
+        Err(f) => {
+            return stop(f);
+        }
+    }
+    let probing = match o.probes {
+        Some(n) => Some(Probing { budget: n, family: family, prior: o.prior, shift: o.shift }),
+        None => None,
+    };
+    let config = Config { architecture: family, objective: o.objective, max_error: o.max_error };
+    let mut given = given;
+    let encoder = mem_replace(&mut given.encoder, None);
+    let seen = observe(own_rows(given), &task.teacher, probing);
+    match seen {
+        Ok(x) => models(&j, task, config, x, encoder),
+        Err(f) => if f.kind == Error::Io(-5) { Err(Error::Io(-5)) } else { stop(f) },
+    }
+}
+
+fn own_rows(g: Given) -> Option<Rows>
+    uses alloc
+{
+    let mut g = g;
+    let rows = mem_replace(&mut g.rows, no_rows());
+    Some(rows)
+}
+
+/// What stands in the place of rows that were moved.
+fn no_rows() -> Rows
+    uses alloc
+{
+    Rows {
+        shape: Shape {
+            names: vec_new(),
+            inputs: vec_new(),
+            outputs: vec_new(),
+            pieces: vec_new(),
+            channel: false,
+        },
+        bounds: vec_new(),
+        pool: Pool { cells: vec_new(), count: 0, mode: Mode::Provided, exhaustive: false },
+        arguments: vec_new(),
+    }
+}
+
+/// Whether a family can have a model of this shape.
+fn suits(a: Architecture, s: &Shape, inputs: &[Bounds]) -> Result<(), Failure>
+    uses alloc
+{
+    if a == Architecture::Scale && !s.channel {
+        let e = learn_failure::refuse(Error::Shape, "scale expects fn(u16) -> u8");
+        return Err(e);
+    }
+    if a != Architecture::Radial && a != Architecture::Conic {
+        return Ok(());
+    }
+    if s.outputs.len() != 1 {
+        let mut b = Buffer::new();
+        a.name(&mut b);
+        b.text(" requires a single output");
+        return Err(reason(b));
+    }
+    if a == Architecture::Radial {
+        learn_radial::domain(&inputs)
+    } else {
+        learn_conic::domain(&inputs)
+    }
+}
+
+/// The rows, the results of the teacher and the models that were fitted to them.
+struct Numbers {
+    /// The measured rows, whose cells are in the table.
+    rows: Rows,
+    table: Table,
+    steps: u64,
+    probes: Vec<u8>,
+    config: Config,
+    searches: Vec<Search>,
+    encoder: Option<Encoder>,
+    /// The ranks of the models in each body.
+    order: Vec<Vec<usize>>,
+    /// The faster code of each body, if it has one.
+    fast: Vec<Option<Faster>>,
+    proved: bool,
+    /// The target, for a message.
+    name: Vec<u8>,
+}
+
+/// The bodies in the order in which they are tried.
+struct Bodies {
+    order: Vec<Vec<usize>>,
+    fast: Vec<Option<Faster>>,
+}
+
+/// Put the faster code of a choice in front of its usual code.
+fn bodies(searches: &[Search], order: Vec<Vec<usize>>, encoder: &Option<Encoder>) -> Result<
+    Bodies,
+    Failure,
+>
+    uses alloc
+{
+    let mut out = Bodies { order: vec_new(), fast: vec_new() };
+    let n = order.len();
+    for i in 0..n
+        invariant n == order.len()
+    {
+        let ranks = cloned::<usize>(&order[i])?;
+        match quicker(&searches, &order[i], &encoder) {
+            Some(x) => if out.order.len() < ATTEMPTS {
+                let own = cloned::<usize>(&order[i])?;
+                put(&mut out.order, own)?;
+                put(&mut out.fast, Some(x))?;
+            },
+            None => {}
+        }
+        if out.order.len() < ATTEMPTS {
+            put(&mut out.order, ranks)?;
+            put(&mut out.fast, None)?;
+        }
+    }
+    Ok(out)
+}
+
+/// The faster code of a choice, which only a single output can have.
+fn quicker(searches: &[Search], ranks: &[usize], encoder: &Option<Encoder>) -> Option<Faster>
+    uses alloc
+{
+    if searches.len() != 1 || ranks.len() != 1 || ranks[0] >= searches[0].ranked.len() {
+        return None;
+    }
+    match encoder {
+        Some(e) => match e.features {
+            Some(f) => faster(
+                f.form.kind,
+                f.names.len(),
+                f.bounds.len() > 2 && f.bounds[2].min == 0,
+                &searches[0].ranked[ranks[0]].model,
+                e.unique,
+            ),
+            None => None,
+        },
+        None => None,
+    }
+}
+
+/// The features that the models of a choice read.
+fn active(searches: &[Search], ranks: &[usize], width: usize) -> Result<Vec<bool>, Failure>
+    uses alloc
+{
+    let mut used = learn_failure::made(width, false)?;
+    for i in 0..searches.len() {
+        if i < ranks.len() && ranks[i] < searches[i].ranked.len() {
+            mark(&searches[i].ranked[ranks[i]].model, &mut used);
+        }
+    }
+    Ok(used)
+}
+
+fn sequence(encoder: &Option<Encoder>) -> bool {
+    match encoder {
+        Some(e) => e.kind == Kind::Slice || e.kind == Kind::Vector,
+        None => false,
+    }
+}
+
+fn models(j: &Job, task: Task, config: Config, seen: Observed, encoder: Option<Encoder>) -> Result<
+    (),
+    Error,
+>
+    uses io, alloc
+{
+    // The search can take a while.
+    alive()?;
+    let mut seen = seen;
+    let mut rows = mem_replace(&mut seen.rows, no_rows());
+    let found = ranges(&rows.shape.outputs);
+    let outputs = match found {
+        Ok(b) => b,
+        Err(f) => {
+            return stop(f);
+        }
+    };
+    let folds = sequence(&encoder);
+    let fitted = fit(&rows.pool.cells, &seen.labels, &rows.bounds, &outputs, config, folds);
+    let searches = match fitted {
+        Ok(x) => x,
+        Err(f) => {
+            return stop(f);
+        }
+    };
+    let labels = mem_replace(&mut seen.labels, vec_new());
+    let probes = mem_replace(&mut seen.probes, vec_new());
+    let cells = mem_replace(&mut rows.pool.cells, vec_new());
+    let table = Table {
+        count: rows.pool.count,
+        inputs: rows.shape.inputs.len(),
+        outputs: rows.shape.outputs.len(),
+        rows: cells,
+        labels: labels,
+        types: vec_new(),
+        declared_inputs: false,
+        declared_output: false,
+    };
+    let ranked = choices(&searches);
+    let order = match ranked {
+        Ok(v) => v,
+        Err(f) => {
+            return stop(f);
+        }
+    };
+    let planned = bodies(&searches, order, &encoder);
+    let mut plan = match planned {
+        Ok(x) => x,
+        Err(_) => {
+            return Err(Error::Memory);
+        }
+    };
+    let mut name: Vec<u8> = vec_new();
+    extend(&mut name, &task.target)?;
+    let ranks = mem_replace(&mut plan.order, vec_new());
+    let fast = mem_replace(&mut plan.fast, vec_new());
+    let n = Numbers {
+        rows: rows,
+        table: table,
+        steps: seen.steps,
+        probes: probes,
+        config: config,
+        searches: searches,
+        encoder: encoder,
+        order: ranks,
+        fast: fast,
+        proved: task.proved,
+        name: name,
+    };
+    interface(&j, task, &outputs, n)
+}
+
+/// The interface of a new function, or the reason why there is none.
+enum Made {
+    Interface(Interface),
+    Bad(Failure),
+}
+
+/// Write the interface of a new function with a budget for errors.
+fn written(p: &Package, task: &mut Task, v: &Value, outputs: &[Bounds], n: &Numbers) -> Result<
+    Made,
+    Error,
+>
+    uses io, alloc
+{
+    let from = own_name(&task.target);
+    let mut name: Vec<u8> = vec_new();
+    extend(&mut name, &task.target[from..task.target.len()])?;
+    let mut implementation: Vec<u8> = vec_new();
+    extend(&mut implementation, &p.implementation)?;
+    let mut specification: Vec<u8> = vec_new();
+    extend(&mut specification, &p.specification)?;
+    let files = Files { implementation: implementation, specification: specification };
+    let mut why = Buffer::new();
+    let formula = outputs.len() == 1 && outputs[0].max != 1;
+    let done = signed(&files, &task.teacher, &name, formula, &mut why)?;
+    let mut own = match done {
+        Some(x) => x,
+        None => {
+            return Ok(Made::Bad(reason(why)));
+        }
+    };
+    let pieces = around(&v);
+    match pieces {
+        Ok(x) => {
+            own.around = x;
+        }
+        Err(f) => {
+            return Ok(Made::Bad(f));
+        }
+    }
+    if own.formula.len() > 0 {
+        task.contract = Contract::Formula;
+    } else {
+        task.contract = Contract::Observations;
+    }
+    let w = Wanted {
+        name: name,
+        max_error: n.config.max_error,
+        positive: p.positive_examples,
+        negative: p.negative_examples,
+    };
+    let built = given(&n.table, &n.rows.shape, &own, &n.searches, &w, &mut why);
+    Ok(
+        match built {
+            Some(i) => Made::Interface(i),
+            None => Made::Bad(reason(why)),
+        },
+    )
+}
+
+/// Fix the interface, then try the models.
+fn interface(j: &Job, task: Task, outputs: &[Bounds], n: Numbers) -> Result<(), Error>
+    uses io, alloc
+{
+    let mut task = task;
+    let copied = match n.encoder {
+        Some(_) => true,
+        None => n.config.max_error == 0,
+    };
+    if task.declared || copied {
+        let sealed = seal(&j.package, task)?;
+        return match sealed {
+            Some(own) => {
+                let tried = Tried { fit: Some(n) };
+                settle(&own, &j.path, &tried)
+            }
+            None => Ok(()),
+        };
+    }
+    let made = written(&j.package, &mut task, &j.described, &outputs, &n)?;
+    let own = match made {
+        Made::Interface(i) => i,
+        Made::Bad(f) => {
+            return stop(f);
+        }
+    };
+    let frozen = freeze(&own.implementation, &own.specification)?;
+    match frozen {
+        Some(class) => cmd_host::finish(class),
+        None => {
+            let tried = Tried { fit: Some(n) };
+            settle(&task, &j.path, &tried)
+        }
+    }
+}
+
+/// A failure of a comparison, or how a candidate did.
+enum Score {
+    Fine(Measure),
+    Bad(Failure),
+}
+
+/// Compare a candidate with its teacher on all rows.
+fn scored(n: &Numbers, i: usize, number: u64, name: &[u8]) -> Result<Score, Error>
+    uses io, alloc
+{
+    let mut sum = Measure { exact: 0, worst: 0, total: 0, steps: 0 };
+    let count = n.table.count;
+    if i >= n.order.len() {
+        return Err(Error::Io(-5));
+    }
+    let mut from: usize = 0;
+    while from < count
+        invariant from <= count
+        decreases count - from
+    {
+        let to: usize = if count - from > BATCH { from + BATCH } else { count };
+        let cells = window(&n.table.rows, from, to, n.table.inputs)?;
+        let labels = window(&n.table.labels, from, to, n.table.outputs)?;
+        let mut sent: Vec<u8> = vec_new();
+        if n.rows.arguments.len() >= count {
+            for k in from..to
+                invariant to <= n.rows.arguments.len()
+            {
+                extend(&mut sent, &n.rows.arguments[k])?;
+            }
+        } else {
+            let encoded = encode(&cells, &n.rows.shape, &mut sent);
+            match encoded {
+                Ok(_) => {}
+                Err(f) => {
+                    return Ok(Score::Bad(f));
+                }
+            }
+        }
+        let results = compare(number, (to - from) as u64, &sent)?;
+        let done = check(
+            &cells,
+            &labels,
+            &n.rows.shape,
+            &n.searches,
+            &n.order[i],
+            from,
+            &results.candidate,
+            &name,
+            &mut sum,
+        );
+        match done {
+            Ok(_) => {}
+            Err(f) => {
+                return Ok(Score::Bad(f));
+            }
+        }
+        from = to;
+    }
+    Ok(Score::Fine(sum))
+}
+
+fn put_mode(n: &Numbers, b: &mut Buffer)
+    uses alloc
+{
+    if n.probes.len() > 0 {
+        put_text(&mut b, "adaptive");
+        return;
+    }
+    match n.rows.pool.mode {
+        Mode::Exhaustive => put_text(&mut b, "exhaustive"),
+        Mode::Generated => put_text(&mut b, "generated"),
+        Mode::Provided => put_text(&mut b, "provided"),
+    }
+}
+
+fn put_validation(n: &Numbers, sum: Measure, b: &mut Buffer)
+    uses alloc
+{
+    let probed = n.probes.len() > 0;
+    let mut size: usize = if probed { 10 } else { 9 };
+    match n.encoder {
+        Some(_) => {
+            size = size +% 1;
+        }
+        None => {}
+    }
+    put_map(&mut b, size);
+    put_count(&mut b, "candidate_steps", sum.steps);
+    put_count(&mut b, "exact", sum.exact);
+    put_key(&mut b, "exhaustive");
+    put_bool(&mut b, n.rows.pool.exhaustive);
+    put_count(&mut b, "inputs", n.table.count as u64);
+    match n.encoder {
+        Some(e) => {
+            put_key(&mut b, "inputs_digest");
+            put_text(&mut b, &e.digest);
+        }
+        None => {}
+    }
+    put_count(&mut b, "max_error", sum.worst);
+    if probed {
+        put_key(&mut b, "probes");
+        b.text(&n.probes);
+    }
+    put_key(&mut b, "rows_digest");
+    put_digest(&n.table.rows, n.table.inputs, &mut b);
+    put_key(&mut b, "sampling");
+    put_mode(&n, &mut b);
+    put_count(&mut b, "teacher_steps", n.steps);
+    put_count(&mut b, "total_error", sum.total);
+}
+
+/// The number of rows in the pool of a query search.
+fn pool_size(n: &Numbers) -> Result<u64, Error>
+    uses alloc
+{
+    let mut bytes: Vec<u8> = vec_new();
+    extend(&mut bytes, &n.probes)?;
+    let read = cmd_value::decode(bytes);
+    Ok(
+        match read {
+            Ok(v) => match field(&v, 0, "pool_size") {
+                Some(k) => match cmd_value::unsigned(&v, k) {
+                    Some(n) => n,
+                    None => 0,
+                },
+                None => 0,
+            },
+            Err(_) => 0,
+        },
+    )
+}
+
+/// Append the lines about the rows for a person.
+fn put_lines(n: &Numbers, sum: Measure, b: &mut Buffer) -> Result<(), Error>
+    uses alloc
+{
+    if n.probes.len() > 0 {
+        let size = pool_size(&n)?;
+        b.text("Adaptively queried ");
+        b.uint(n.table.count as u64);
+        b.text(" of ");
+        b.uint(size);
+        b.text(" pool rows for fitting.\n");
+    }
+    let rows = n.table.count as u64;
+    put_score(&mut b, sum.exact, rows, sum.worst, n.rows.pool.exhaustive, n.proved);
+    Ok(())
+}
+
+fn compared(n: &Numbers, i: usize, number: u64, name: &[u8]) -> Result<Compared, Error>
+    uses io, alloc
+{
+    let score = scored(&n, i, number, &name)?;
+    let sum = match score {
+        Score::Fine(x) => x,
+        Score::Bad(f) => {
+            return Ok(Compared::Bad(f));
+        }
+    };
+    let mut b = Buffer::new();
+    put_validation(&n, sum, &mut b);
+    let validation = b.finish()?;
+    let mut b = Buffer::new();
+    put_lines(&n, sum, &mut b)?;
+    let text = b.finish()?;
+    Ok(
+        Compared::Fine(
+            Measured {
+                validation: validation,
+                text: text,
+                teacher_steps: n.steps,
+                steps: sum.steps,
+            },
+        ),
+    )
+}
+
+/// A few rows for a measurement of time.
+fn timed(n: &Numbers) -> Result<Option<Cases>, Error>
+    uses alloc
+{
+    let most: usize = if n.rows.arguments.len() > 0 { ENCODED } else { CASES };
+    let chosen = spread(n.table.count, most);
+    let rows = match chosen {
+        Ok(v) => v,
+        Err(_) => {
+            return Err(Error::Memory);
+        }
+    };
+    let mut cells: Vec<i64> = vec_new();
+    let mut sent: Vec<u8> = vec_new();
+    let count = rows.len();
+    for i in 0..count
+        invariant count == rows.len()
+    {
+        if rows[i] < n.rows.arguments.len() {
+            extend(&mut sent, &n.rows.arguments[rows[i]])?;
+            continue;
+        }
+        let row = window(&n.table.rows, rows[i], rows[i] +% 1, n.table.inputs)?;
+        extend(&mut cells, &row)?;
+    }
+    let encoded = encode(&cells, &n.rows.shape, &mut sent);
+    match encoded {
+        Ok(_) => Ok(Some(Cases { count: rows.len() as u64, rows: sent })),
+        Err(_) => Err(Error::Memory),
+    }
+}
+
+/// Write body `i`.
+fn written_body(n: &Numbers, i: usize) -> Result<Body, Error>
+    uses io, alloc
+{
+    if i >= n.order.len() {
+        return Err(Error::Io(-5));
+    }
+    match n.encoder {
+        Some(e) => {
+            let found = active(&n.searches, &n.order[i], e.names.len());
+            let used = match found {
+                Ok(x) => x,
+                Err(_) => {
+                    return Err(Error::Memory);
+                }
+            };
+            let fast = i < n.fast.len() && quick(n.fast[i]);
+            let made = lead(&e.features, &n.rows.shape.names, &e.teacher, &used, fast);
+            match made {
+                Ok(x) => {
+                    let first = Some(x);
+                    body(&n.rows.shape, &n.searches, &n.order[i], &first)
+                }
+                Err(f) => Ok(Body::Bad(f)),
+            }
+        }
+        None => {
+            let scalars: Option<Lead> = None;
+            body(&n.rows.shape, &n.searches, &n.order[i], &scalars)
+        }
+    }
+}
+
+fn quick(x: Option<Faster>) -> bool {
+    match x {
+        Some(_) => true,
+        None => false,
+    }
+}
+
+fn failed(done: Result<(), Error>) -> bool {
+    match done {
+        Ok(_) => false,
+        Err(_) => true,
+    }
+}
+
+fn put_optimization(x: Option<Faster>, b: &mut Buffer)
+    uses alloc
+    ensures b.data.len() >= old(b).data.len()
+{
+    match x {
+        Some(own) => {
+            let mut name = Buffer::new();
+            put_faster(own, &mut name);
+            put_text(&mut b, &name.data);
+            if name.full {
+                b.full = true;
+            }
+        }
+        None => put_null(&mut b),
+    }
+}
+
+/// Append a text to a list.
+fn put_word(s: &[u8], out: &mut Buffer)
+    uses alloc
+{
+    put_text(&mut out, &s);
+}
+
+/// The entries of the model and those of its encoder.
+fn put_encoded(n: &Numbers, e: &Encoder, i: usize, b: &mut Buffer) -> Result<(), Error>
+    uses alloc
+{
+    if i >= n.order.len() {
+        return Err(Error::Io(-5));
+    }
+    let mut own = Buffer::new();
+    put_model(&n.searches, &n.order[i], n.config, n.table.count, e.explicit_fold, &mut own);
+    let mut all = none();
+    add_all(&mut all, own)?;
+    let mut kind = Buffer::new();
+    put_kind(e.kind, &mut kind);
+    let kind = kind.finish()?;
+    add_text(&mut all, "encoder", &kind)?;
+    let width = e.names.len();
+    let found = active(&n.searches, &n.order[i], width);
+    let used = match found {
+        Ok(x) => x,
+        Err(_) => {
+            return Err(Error::Memory);
+        }
+    };
+    let mut names = Buffer::new();
+    let mut some = Buffer::new();
+    put_list(&mut names, width);
+    let mut count: usize = 0;
+    for k in 0..used.len() {
+        if used[k] {
+            count = count +% 1;
+        }
+    }
+    put_list(&mut some, count);
+    for k in 0..width
+        invariant width == e.names.len()
+    {
+        put_word(&e.names[k], &mut names);
+        if k < used.len() && used[k] {
+            put_word(&e.names[k], &mut some);
+        }
+    }
+    add(&mut all, "features", names)?;
+    add(&mut all, "active_features", some)?;
+    put_entries(&all, &mut b);
+    Ok(())
+}
+
+/// What the trials ask. There is always a fit.
+struct Tried {
+    fit: Option<Numbers>,
+}
+
+impl Fitted for Tried {
+    fn count(&self) -> usize {
+        match self.fit {
+            Some(n) => { if n.order.len() < 16 { n.order.len() } else { 16 } }
+            None => 0,
+        }
+    }
+
+    fn propose(&self, i: usize) -> Result<Proposal, Error>
+        uses io, alloc
+    {
+        match self.fit {
+            Some(n) => {
+                if i >= n.order.len() {
+                    return Err(Error::Io(-5));
+                }
+                let made = written_body(&n, i);
+                match made {
+                    Ok(x) => Ok(
+                        match x {
+                            Body::Text(text) => Proposal::Text { body: text, helper: vec_new() },
+                            Body::Bad(f) => Proposal::Bad(f),
+                        },
+                    ),
+                    Err(e) => {
+                        if e == Error::Memory {
+                            return Err(Error::Memory);
+                        }
+                        return Err(Error::Io(-5));
+                    }
+                }
+            }
+            None => Err(Error::Io(-5)),
+        }
+    }
+
+    fn measure(&self, i: usize, number: u64) -> Result<Compared, Error>
+        uses io, alloc
+    {
+        match self.fit {
+            Some(n) => {
+                let made = compared(&n, i, number, &n.name);
+                match made {
+                    Ok(x) => {
+                        return Ok(x);
+                    }
+                    Err(e) => {
+                        if e == Error::Memory {
+                            return Err(Error::Memory);
+                        }
+                        return Err(Error::Io(-5));
+                    }
+                }
+            }
+            None => Err(Error::Io(-5)),
+        }
+    }
+
+    fn cases(&self) -> Result<Option<Cases>, Error>
+        uses io, alloc
+    {
+        match self.fit {
+            Some(n) => {
+                let made = timed(&n);
+                match made {
+                    Ok(x) => {
+                        return Ok(x);
+                    }
+                    Err(e) => {
+                        if e == Error::Memory {
+                            return Err(Error::Memory);
+                        }
+                        return Err(Error::Io(-5));
+                    }
+                }
+            }
+            None => Ok(None),
+        }
+    }
+
+    fn put_choice(&self, i: usize, b: &mut Buffer)
+        uses alloc
+    {
+        match self.fit {
+            Some(n) => {
+                put_key(&mut b, "optimization");
+                put_optimization(if i < n.fast.len() { n.fast[i] } else { None }, &mut b);
+                put_key(&mut b, "ranks");
+                let outputs = n.searches.len();
+                put_list(&mut b, outputs);
+                for k in 0..outputs
+                    invariant b.data.len() >= old(b).data.len()
+                {
+                    let rank: usize = if i < n.order.len() && k < n.order[i].len() {
+                        n.order[i][k]
+                    } else {
+                        0
+                    };
+                    put_uint(&mut b, rank as u64);
+                }
+            }
+            None => {},
+        }
+    }
+
+    fn put_model(&self, i: usize, b: &mut Buffer)
+        uses alloc
+    {
+        match self.fit {
+            Some(n) => {
+                match n.encoder {
+                    Some(e) => {
+                        let mut own = Buffer::new();
+                        let done = put_encoded(&n, &e, i, &mut own);
+                        b.text(&own.data);
+                        if own.full || failed(done) {
+                            b.full = true;
+                        }
+                    }
+                    None => if i < n.order.len() {
+                        put_model(&n.searches, &n.order[i], n.config, n.table.count, false, &mut b);
+                    },
+                }
+            }
+            None => {},
+        }
+    }
+
+    fn put_family(&self, i: usize, b: &mut Buffer)
+        uses alloc
+    {
+        match self.fit {
+            Some(n) => {
+                if i < n.order.len() {
+                    put_family(&n.searches, &n.order[i], &mut b);
+                }
+            }
+            None => {},
+        }
+    }
+}
+
+example Tried::count(Tried { fit: None }) == 0;
+example Tried::count(Tried { fit: None }) != 17;
+example Tried::propose(Tried { fit: None }, 0) == Err(Error::Io(-5));
+example Tried::propose(Tried { fit: None }, 0) != Err(Error::Shape);
+example Tried::measure(Tried { fit: None }, 0, 0) == Err(Error::Io(-5));
+example Tried::measure(Tried { fit: None }, 0, 0) != Err(Error::Shape);
+example Tried::cases(Tried { fit: None }) == Ok(None);
+example Tried::cases(Tried { fit: None }) != Err(Error::Shape);
+example Tried::put_choice(
+    Tried { fit: None },
+    0,
+    Buffer { data: [7], full: false } => Buffer { data: [7], full: false },
+);
+example Tried::put_choice(
+    Tried { fit: None },
+    0,
+    Buffer { data: [7], full: false } => Buffer { data: [], full: false },
+) forbids ();
+example Tried::put_model(
+    Tried { fit: None },
+    0,
+    Buffer { data: [7], full: false } => Buffer { data: [7], full: false },
+);
+example Tried::put_model(
+    Tried { fit: None },
+    0,
+    Buffer { data: [7], full: false } => Buffer { data: [], full: false },
+) forbids ();
+example Tried::put_family(
+    Tried { fit: None },
+    0,
+    Buffer { data: [7], full: false } => Buffer { data: [7], full: false },
+);
+example Tried::put_family(
+    Tried { fit: None },
+    0,
+    Buffer { data: [7], full: false } => Buffer { data: [], full: false },
+) forbids ();

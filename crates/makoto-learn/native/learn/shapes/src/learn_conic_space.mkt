@@ -1,0 +1,259 @@
+use learn_failure::put;
+use learn_model_int::{max, middle, min};
+use ml_vec::pop;
+
+pub fn value(form: [i64; 3], p: [i64; 2]) -> i64 {
+    let x: i64 = p[0];
+    let y: i64 = p[1];
+    if x == 0 && y == 0 {
+        return 0;
+    }
+    form[0] *% x *% x +% form[1] *% x *% y +% form[2] *% y *% y
+}
+
+pub fn difference(p: [i64; 2], c: [i64; 2]) -> [i64; 2] {
+    [p[0] -% c[0], p[1] -% c[1]]
+}
+
+pub fn midpoint(inputs: &[Bounds]) -> [i64; 2] {
+    if inputs.len() != 2 {
+        return [0, 0];
+    }
+    let x = middle(inputs[0].min, inputs[0].max);
+    let y = middle(inputs[1].min, inputs[1].max);
+    [x, y]
+}
+
+fn size(n: i64) -> i64
+    requires -6 <= n && n <= 6
+    ensures 0 <= result && result <= 6
+{
+    if n < 0 { -n } else { n }
+}
+
+/// Whether a number from 2 to 6 divides all three.
+fn common(a: i64, b: i64, c: i64) -> bool {
+    for k in 2..7i64 {
+        if a % k == 0 && b % k == 0 && c % k == 0 {
+            return true;
+        }
+    }
+    false
+}
+
+/// The place of a form in the order of preference, or `None` for one that is left out. Lower is
+/// earlier: circles, then the sum of the magnitudes, then the magnitude of the product term.
+fn preference(a: i64, b: i64, c: i64) -> Option<i64>
+    requires -6 <= a && a <= 6 && -6 <= b && b <= 6 && -6 <= c && c <= 6
+{
+    let norm: i64 = size(a) + size(b) + size(c);
+    if norm > 6 || 4 * a * c == b * b {
+        return None;
+    }
+    if common(a, b, c) {
+        return None;
+    }
+    let tilted: i64 = if a != c || b != 0 { 1 } else { 0 };
+    Some(tilted * 100 + norm * 10 + size(b))
+}
+
+/// Every curvature that the search tries. Prefer isotropic coordinates first, followed by low
+/// integer complexity. Both signs are needed because the first label can be on either side.
+fn forms() -> Result<Vec<[i64; 3]>, Failure>
+    uses alloc
+{
+    let mut all: Vec<[i64; 3]> = vec_new();
+    // One pass per key keeps the forms of equal preference in their order of enumeration.
+    for key in 0..170i64 {
+        collect(&mut all, key)?;
+    }
+    Ok(all)
+}
+
+fn collect(all: &mut Vec<[i64; 3]>, key: i64) -> Result<(), Failure>
+    uses alloc
+{
+    for a in -6..7i64 {
+        for b in -6..7i64 {
+            for c in -6..7i64 {
+                if preference(a, b, c) == Some(key) {
+                    put(&mut all, [a, b, c])?;
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// `a / b` rounded toward negative infinity.
+fn floor(a: i64, b: i64) -> i64
+    requires b > 0
+{
+    let q: i64 = a / b;
+    if a % b < 0 { q -% 1 } else { q }
+}
+
+impl Strip {
+    pub fn centers(&self) -> usize {
+        if self.lo > self.hi {
+            return 0;
+        }
+        let n: i64 = self.hi -% self.lo +% 1;
+        if n < 0 { 0 } else { n as usize }
+    }
+
+    // Move the origin to (self.x, self.lo). For h = center_y - self.lo,
+    // z(v) - z(u) = difference_at_origin - h * slope. Strict integer
+    // separation is equivalent to h * slope <= difference_at_origin - 1.
+    pub fn restrict(&mut self, lower: [i64; 2], upper: [i64; 2]) -> bool {
+        let origin: [i64; 2] = [self.x, self.lo];
+        let u = difference(lower, origin);
+        let v = difference(upper, origin);
+        let bound: i64 = value(self.form, v) -% value(self.form, u) -% 1;
+        let slope: i64 = self.form[1] *% (v[0] -% u[0]) +% 2i64 *% self.form[2] *% (v[1] -% u[1]);
+        if slope > 0 {
+            self.hi = min(self.hi, self.lo +% floor(bound, slope));
+        } else if slope < 0 && slope > i64::MIN {
+            self.lo = self.lo +% max(0i64 -% floor(bound, -slope), 0);
+        } else if bound < 0 {
+            return false;
+        }
+        self.lo <= self.hi
+    }
+}
+
+impl Space {
+    pub fn new(inputs: &[Bounds]) -> Result<Space, Failure> {
+        let strips = columns(&inputs)?;
+        Ok(Space { strips: strips, first: vec_new(), second: vec_new() })
+    }
+
+    pub fn count(&self) -> usize {
+        let mut n: usize = 0;
+        for i in 0..self.strips.len()
+            invariant self.strips.len() == 0 ==> n == 0
+        {
+            n = n +% self.strips[i].centers();
+        }
+        n
+    }
+}
+
+pub fn observe(strips: &mut Vec<Strip>, others: &[[i64; 2]], p: [i64; 2], class: usize) {
+    for i in 0..others.len()
+        invariant strips.len() <= old(strips).len()
+    {
+        if strips.len() > 0 {
+            if class == 0 {
+                clip(&mut strips, p, others[i]);
+            } else {
+                clip(&mut strips, others[i], p);
+            }
+        }
+    }
+}
+
+/// One strip per form and column of the box, forms in their order of preference.
+fn columns(inputs: &[Bounds]) -> Result<Vec<Strip>, Failure>
+    uses alloc
+{
+    let mut strips: Vec<Strip> = vec_new();
+    if inputs.len() != 2 {
+        return Ok(strips);
+    }
+    let shapes = forms()?;
+    for i in 0..shapes.len() {
+        if i < shapes.len() {
+            across(&mut strips, shapes[i], inputs[0], inputs[1])?;
+        }
+    }
+    Ok(strips)
+}
+
+/// The strips of one form.
+fn across(strips: &mut Vec<Strip>, form: [i64; 3], column: Bounds, row: Bounds) -> Result<
+    (),
+    Failure,
+>
+    uses alloc
+{
+    if column.min > column.max || column.max == i64::MAX {
+        return Ok(());
+    }
+    for x in column.min..column.max + 1 {
+        put(&mut strips, Strip { form: form, x: x, lo: row.min, hi: row.max })?;
+    }
+    Ok(())
+}
+
+/// Keep the centers that put `low` strictly below `high`, and drop the strips without any.
+fn clip(strips: &mut Vec<Strip>, low: [i64; 2], high: [i64; 2])
+    ensures strips.len() <= old(strips).len()
+{
+    let mut kept: usize = 0;
+    for i in 0..strips.len()
+        invariant kept <= i
+    {
+        if i < strips.len() {
+            let mut strip = strips[i];
+            let some = strip.restrict(low, high);
+            if some && kept < strips.len() {
+                strips[kept] = strip;
+                kept = kept + 1;
+            }
+        }
+    }
+    while strips.len() > kept
+        decreases strips.len()
+    {
+        pop(&mut strips);
+    }
+}
+
+impl Gap {
+    pub fn new(form: [i64; 3], center: [i64; 2], space: &Space) -> Gap {
+        let mut lo: i64 = i64::MIN;
+        for i in 0..space.first.len()
+            invariant space.first.len() == 0 ==> lo == i64::MIN
+        {
+            lo = max(lo, value(form, difference(space.first[i], center)));
+        }
+        let mut hi: i64 = i64::MAX;
+        for i in 0..space.second.len() {
+            hi = min(hi, value(form, difference(space.second[i], center)));
+        }
+        Gap { form: form, center: center, lo: lo, hi: hi }
+    }
+}
+
+example Space::count(
+    Space { strips: [Strip { form: [1, 0, 1], x: 0, lo: 3, hi: 5 }], first: [], second: [] },
+) == 3;
+example Space::count(Space { strips: [], first: [], second: [] }) != 3;
+example Gap::new(
+    [1, 0, 1],
+    [0, 0],
+    Space { strips: [], first: [[1, 1]], second: [[2, 2]] },
+) == Gap { form: [1, 0, 1], center: [0, 0], lo: 2, hi: 8 };
+example Gap::new([1, 0, 1], [0, 0], Space { strips: [], first: [], second: [] }) != Gap {
+    form: [1, 0, 1],
+    center: [0, 0],
+    lo: 2,
+    hi: 8,
+};
+example observe(
+    [Strip { form: [1, 0, 1], x: 0, lo: 0, hi: 9 }] => [
+        Strip { form: [1, 0, 1], x: 0, lo: 0, hi: 1 },
+    ],
+    [[0, 4]],
+    [0, 0],
+    0,
+);
+example observe(
+    [] => [Strip { form: [1, 0, 1], x: 0, lo: 0, hi: 1 }],
+    [[0, 4]],
+    [0, 0],
+    0,
+) forbids ();
+example Space::new([]) == Ok(Space { strips: [], first: [], second: [] });
+example Space::new([]) != Ok(Space { strips: [], first: [[1, 1]], second: [] });

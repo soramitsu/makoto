@@ -1,0 +1,267 @@
+mod ml_buffer;
+mod ml_check;
+mod ml_draw;
+mod ml_error;
+mod ml_files;
+mod ml_geometry;
+mod ml_plot_contour;
+mod ml_plot_reduce;
+mod ml_plot_swarm;
+mod ml_pow;
+mod ml_random;
+mod ml_vec;
+
+use ml_buffer::Buffer;
+use ml_check::Report;
+use ml_draw::{normal, uniform};
+use ml_error::{Error, status};
+use ml_files::{argument, write_file};
+use ml_geometry::Point;
+use ml_plot_contour::{Lines, level_lines, level_regions};
+use ml_plot_reduce::gathered;
+use ml_plot_swarm::{scattered, swarmed};
+use ml_random::{Rng, below, seeded};
+use ml_vec::push;
+
+/// Write contours, swarms and thinned lines for seeded data into the folder that argument 1 names.
+/// `verify.py` checks them. Numbers are the bits of a binary64 in hexadecimal.
+fn main() -> u8
+    uses io, env, fs, alloc
+{
+    let mut r = Report::new();
+    let done = all();
+    if let Err(e) = done {
+        print_str("error ");
+        print_uint(status(e) as u64);
+        println();
+        return status(e);
+    }
+    refusals(&mut r);
+    r.finish()
+}
+
+fn all() -> Result<(), Error>
+    uses env, fs, alloc
+{
+    let folder = argument(1)?;
+    let a = contours()?;
+    save(&folder, "contours.txt", &a)?;
+    let b = swarms()?;
+    save(&folder, "swarms.txt", &b)?;
+    let c = lines()?;
+    save(&folder, "lines.txt", &c)?;
+    Ok(())
+}
+
+fn save(folder: &[u8], name: &[u8], text: &[u8]) -> Result<(), Error>
+    uses fs, alloc
+{
+    let mut b = Buffer::new();
+    b.text(&folder);
+    b.byte(47);
+    b.text(&name);
+    let path = b.finish()?;
+    write_file(&path, &text)?;
+    Ok(())
+}
+
+fn number(b: &mut Buffer, x: f64)
+    uses alloc
+{
+    b.hex(f64_to_bits(x), 16);
+    b.byte(32);
+}
+
+fn numbers(b: &mut Buffer, xs: &[f64])
+    uses alloc
+{
+    for i in 0..xs.len() {
+        number(&mut b, xs[i]);
+    }
+    b.byte(10);
+}
+
+fn whole(b: &mut Buffer, n: usize)
+    uses alloc
+{
+    b.uint(n as u64);
+    b.byte(32);
+}
+
+/// The kinds of fields: a plane, the distance from a point, a saddle, noise with few different
+/// values so that levels meet nodes, noise with missing cells, and a surface with several tops.
+fn field(kind: u64, g: &mut Rng, rows: usize, cols: usize) -> Result<Vec<f64>, Error>
+    uses alloc
+{
+    let mut z: Vec<f64> = vec_new();
+    for row in 0..rows {
+        for col in 0..cols {
+            let x = col as% f64;
+            let y = row as% f64;
+            let few = below(&mut g, 7);
+            let u = uniform(&mut g);
+            let v = normal(&mut g);
+            let value = match kind {
+                0 => 0.7 * x - 0.4 * y + 0.3,
+                1 => ml_pow::hypot(x - 14.2, y - 11.7),
+                2 => (x - 12.3) * (y - 9.6),
+                3 => few as% f64,
+                4 => if u < 0.06 { if few < 3 { 1.0 / 0.0 } else { 0.0 / 0.0 } } else { v },
+                _ => ml_trig::sin(0.45 * x) * ml_trig::cos(0.31 * y) + 0.05 * x,
+            };
+            push(&mut z, value)?;
+        }
+    }
+    Ok(z)
+}
+
+fn contours() -> Result<Vec<u8>, Error>
+    uses alloc
+{
+    let mut b = Buffer::new();
+    let mut g: Rng = seeded(11);
+    for i in 0..48u64 {
+        let kind: u64 = i % 6;
+        let rows: usize = if i < 24 { 24 } else { 9 };
+        let cols: usize = if i < 24 { 30 } else { 13 };
+        let z = field(kind, &mut g, rows, cols)?;
+        let levels: [f64; 3] = match kind {
+            0 => [0.3, 4.05, 9.9],
+            1 => [3.5, 8.0, 11.2],
+            2 => [-20.0, 0.0, 31.7],
+            3 => [1.0, 2.5, 5.0],
+            4 => [-0.8, 0.0, 0.9],
+            _ => [-0.4, 0.55, 1.2],
+        };
+        whole(&mut b, kind as% usize);
+        whole(&mut b, rows);
+        whole(&mut b, cols);
+        b.byte(10);
+        numbers(&mut b, &z);
+        for k in 0..3usize {
+            number(&mut b, levels[k]);
+            b.byte(10);
+            let l = level_lines(&z, rows, cols, levels[k])?;
+            shown(&mut b, &l);
+            let r = level_regions(&z, rows, cols, levels[k])?;
+            shown(&mut b, &r);
+        }
+    }
+    b.finish()
+}
+
+/// Write lines in one row: for each its form and its points.
+fn shown(b: &mut Buffer, l: &Lines)
+    uses alloc
+{
+    let mut from: usize = 0;
+    for i in 0..l.ends.len() {
+        let to = l.ends[i];
+        if i < l.closed.len() {
+            b.byte(if l.closed[i] { 67 } else { 79 });
+            b.byte(32);
+        }
+        points(&mut b, &l.points, from, to);
+        from = to;
+        b.byte(9);
+    }
+    b.byte(10);
+}
+
+fn points(b: &mut Buffer, all: &[Point], from: usize, to: usize)
+    uses alloc
+{
+    if from <= to && to <= all.len() {
+        for i in from..to {
+            number(&mut b, all[i].x);
+            number(&mut b, all[i].y);
+        }
+    }
+}
+
+fn swarms() -> Result<Vec<u8>, Error>
+    uses alloc
+{
+    let mut b = Buffer::new();
+    let mut g: Rng = seeded(12);
+    for i in 0..60u64 {
+        let n: usize = 1 + (i * 7) as usize;
+        let mut along: Vec<f64> = vec_new();
+        for k in 0..n {
+            let z = normal(&mut g);
+            let d = 20.0 * z;
+            // Rounded values give many equal positions.
+            push(&mut along, if i % 3 == 0 { f64_floor(d) } else { d })?;
+        }
+        if i == 50 {
+            push(&mut along, 0.0 / 0.0)?;
+            push(&mut along, 1.0 / 0.0)?;
+        }
+        let size = 2.0 + (i % 4) as% f64;
+        let most: f64 = if i % 5 == 0 { 9.0 } else { 60.0 };
+        number(&mut b, size);
+        number(&mut b, most);
+        b.byte(10);
+        numbers(&mut b, &along);
+        let shifts = swarmed(&along, size, most)?;
+        numbers(&mut b, &shifts);
+        let plain = scattered(n, most)?;
+        numbers(&mut b, &plain);
+    }
+    b.finish()
+}
+
+fn lines() -> Result<Vec<u8>, Error>
+    uses alloc
+{
+    let mut b = Buffer::new();
+    let mut g: Rng = seeded(13);
+    for i in 0..40u64 {
+        let n: usize = (i * i) as usize;
+        let mut at: Vec<Point> = vec_new();
+        let mut x: f64 = 0.0;
+        for k in 0..n {
+            let u = uniform(&mut g);
+            let z = normal(&mut g);
+            x += 0.05 * u * (1 + i % 4) as% f64;
+            let y = if u < 0.01 { 0.0 / 0.0 } else { if u > 0.99 { 1.0 / 0.0 } else { z } };
+            // Every tenth line runs back and forth.
+            push(&mut at, Point { x: if i % 10 == 9 { 0.3 * z } else { x }, y: y })?;
+        }
+        points(&mut b, &at, 0, n);
+        b.byte(10);
+        let few = gathered(&at, 0.1)?;
+        points(&mut b, &few, 0, few.len());
+        b.byte(10);
+    }
+    b.finish()
+}
+
+fn refusals(r: &mut Report)
+    uses io, alloc
+{
+    let z = [1.0, 2.0, 3.0];
+    let wrong = level_lines(&z, 2, 2, 1.5);
+    r.expect("a grid of another size", failed(&wrong));
+    let thin = level_lines(&z, 1, 3, 1.5);
+    r.expect("a grid of one row has no lines", empty(&thin));
+    let none = level_regions(&z, 3, 1, 1.5);
+    r.expect("nor has one of one column", empty(&none));
+    let square = [1.0, 2.0, 3.0, 4.0];
+    let nothing = level_lines(&square, 2, 2, 0.0 / 0.0);
+    r.expect("a level that is no number", empty(&nothing));
+}
+
+fn failed(l: &Result<Lines, Error>) -> bool {
+    match l {
+        Ok(_) => false,
+        Err(_) => true,
+    }
+}
+
+fn empty(l: &Result<Lines, Error>) -> bool {
+    match l {
+        Ok(v) => v.points.len() == 0,
+        Err(_) => false,
+    }
+}

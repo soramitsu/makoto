@@ -1,0 +1,101 @@
+/// A measured position on a line and its value.
+#[derive(Copy)]
+pub struct Knot {
+    pub t: BigInt,
+    pub y: BigInt,
+}
+
+/// Where a model expects the lowest value, and the value it expects.
+#[derive(Copy)]
+pub struct Aim {
+    pub t: BigInt,
+    pub y: BigInt,
+    /// The model determines the point. Otherwise it relies on a guess, such as equal slopes on
+    /// both sides of a kink.
+    pub settled: bool,
+}
+
+/// A gap `(start, end)` between two knots, and where the straight pieces entering it meet.
+/// Without an aim, the gap may hide a lower kink but reveals nothing about its position.
+#[derive(Copy)]
+pub struct Kink {
+    pub start: usize,
+    pub end: usize,
+    pub aim: Option<Aim>,
+}
+
+/// The first position in ascending knots that is not before `t`: the place of `t`, or where to
+/// insert it.
+pub fn find(k: &[Knot], t: BigInt) -> usize
+    ensures result <= k.len();
+
+example find([Knot { t: 1, y: 0 }, Knot { t: 3, y: 0 }], 2) == 1;
+example find([Knot { t: 1, y: 0 }], 2) != 2;
+
+/// The value at `t`, if some knot is there.
+pub fn at(k: &[Knot], t: BigInt) -> Option<BigInt>
+    ensures k.len() == 0 ==> result == None;
+
+example at([Knot { t: 1, y: 7 }], 1) == Some(7);
+example at([], 1) != Some(7);
+
+/// Whether some knot is at `t`.
+pub fn has(k: &[Knot], t: BigInt) -> bool
+    ensures k.len() == 0 ==> !result;
+
+example has([Knot { t: 1, y: 7 }], 1) == true;
+example has([], 1) != true;
+
+/// The lowest knot. Among adjacent ties choose the middle one. 0 without knots.
+pub fn best(k: &[Knot]) -> usize
+    ensures k.len() > 0 ==> result < k.len();
+
+example best([Knot { t: 1, y: 7 }, Knot { t: 2, y: 5 }]) == 1;
+example best([Knot { t: 1, y: 7 }]) != 1;
+
+/// All knots have the same value.
+pub fn is_flat(k: &[Knot]) -> bool
+    ensures k.len() <= 1 ==> result;
+
+example is_flat([Knot { t: 1, y: 7 }, Knot { t: 2, y: 5 }]) == false;
+example is_flat([Knot { t: 1, y: 7 }]) != false;
+
+/// The value at `t` on the straight pieces near it. Beyond the knots this extends the outermost
+/// piece. Between them it is the larger of the pieces that enter the gap. `None` at a knot, and
+/// where no piece is known.
+pub fn straight(k: &[Knot], t: BigInt, coarse: bool) -> Option<BigInt>
+    ensures k.len() < 2 ==> result == None;
+
+example straight([Knot { t: 1, y: 7 }, Knot { t: 2, y: 5 }], 4, false) == Some(1);
+example straight([Knot { t: 1, y: 7 }], 4, false) != Some(1);
+
+/// The gap next to the lowest knots where straight pieces leave the most room. An undetermined
+/// gap comes first. The lowest plateau itself can hide a lower step, so treat it as a gap until
+/// its center is known. `b` is the position of a lowest knot.
+pub fn kink(k: &[Knot], b: usize, coarse: bool) -> Option<Kink>
+    ensures match result {
+        Some(x) => x.start < x.end && x.end < k.len(),
+        None => true,
+    };
+
+example kink(
+    [Knot { t: 0, y: 4 }, Knot { t: 4, y: 0 }, Knot { t: 5, y: 1 }],
+    1,
+    false,
+) == Some(Kink { start: 0, end: 1, aim: None });
+example kink([Knot { t: 0, y: 4 }], 0, false) != Some(Kink { start: 1, end: 0, aim: None });
+
+/// Before relying on the pieces around a gap, measure the slope at any end where it is only a
+/// secant. Start with the lower end.
+pub fn slope(k: &[Knot], start: usize, end: usize, b: usize, coarse: bool) -> Option<BigInt>
+    ensures coarse ==> result == None;
+
+example slope([Knot { t: 0, y: 0 }, Knot { t: 1000000, y: 0 }], 0, 1, 0, false) == None;
+example slope([Knot { t: 0, y: 0 }, Knot { t: 1000000, y: 0 }], 0, 1, 0, true) != Some(16);
+
+/// The middle of the wider gap next to the lowest knots, unless it was measured.
+pub fn halve(k: &[Knot], b: usize) -> Option<BigInt>
+    ensures b >= k.len() ==> result == None;
+
+example halve([Knot { t: 0, y: 0 }, Knot { t: 10, y: 4 }], 0) == Some(5);
+example halve([Knot { t: 0, y: 0 }], 1) != Some(5);

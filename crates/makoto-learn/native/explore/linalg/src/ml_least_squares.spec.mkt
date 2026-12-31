@@ -1,0 +1,63 @@
+use ml_error::Error;
+use ml_matrix::{Matrix, shaped};
+
+/// Least squares for a matrix of any shape and rank: the `x` that minimizes the norm of
+/// `b - A x`, and among several of them the one with the smallest norm.
+///
+/// 1. Each column of `A` is multiplied by the power of two that brings its norm to at least 1/2
+///    and below 1, which rounds nothing. So the rank does not depend on the units of the
+///    variables.
+/// 2. `ml_qr::factor_pivoted` factors the scaled matrix. The rank is the number of leading
+///    diagonal elements of `R` above `tolerance` times the first. These elements follow the
+///    singular values of the scaled matrix up to a factor like the square root of the number of
+///    columns. A gap between the singular values of `A` itself can close when it is scaled.
+/// 3. At full rank, `x` comes from `R` and `Q^T b`. Below it, the first `rank` rows of `R`, with
+///    the scales taken out, are factored once more as `(Q_2 R_2)^T`. This gives the solution of
+///    smallest norm in the units of the caller.
+
+pub struct Fit {
+    /// The solutions, with a row for each column of `A` and a column for each right side.
+    pub x: Matrix,
+    /// The number of independent columns.
+    pub rank: usize,
+    /// The columns of `A` in the order in which they were taken. The first `rank` of them are
+    /// independent, and each other one is a combination of these up to the tolerance.
+    pub order: Vec<usize>,
+    /// The norm of `b - A x` for each right side, from the elements of `Q^T b` after the first
+    /// `rank`. Its error is a few times `2^-53 (|A| |x| + |b|)`, so a value of that size means
+    /// only that the fit is exact as far as can be told.
+    pub residuals: Vec<f64>,
+    /// The last diagonal element of `R` that counted, relative to the first. 0 at rank 0.
+    pub kept: f64,
+    /// The first one that did not count, relative to the first. 0 when all counted. The rank is
+    /// clear when this is far below `kept`.
+    pub dropped: f64,
+}
+
+/// Fit every column of `b`. `ml_linalg::rank_tolerance(a.rows, a.cols)` is the usual tolerance.
+///
+/// `Error::Shape` when `a` and `b` differ in their rows. `Error::Domain` for an infinity or a
+/// NaN in either, for a tolerance that is negative or a NaN, and when a solution overflows.
+/// Without rows, or with columns of zeros only, the rank is 0 and the solution is 0.
+pub fn fit(a: &Matrix, b: &Matrix, tolerance: f64) -> Result<Fit, Error>
+    uses alloc
+    ensures match result {
+        Ok(f) => shaped(f.x, a.cols as int, b.cols as int) && f.rank <= a.cols,
+        Err(_) => true,
+    }
+    ensures match result {
+        Ok(f) => f.order.len() == a.cols && f.residuals.len() == b.cols,
+        Err(_) => true,
+    };
+
+/// `fit` for one right side. The solution is `x.data`.
+pub fn fit_vector(a: &Matrix, b: &[f64], tolerance: f64) -> Result<Fit, Error>
+    uses alloc
+    ensures match result {
+        Ok(f) => shaped(f.x, a.cols as int, 1) && f.rank <= a.cols,
+        Err(_) => true,
+    }
+    ensures match result {
+        Ok(f) => f.order.len() == a.cols && f.residuals.len() == 1,
+        Err(_) => true,
+    };

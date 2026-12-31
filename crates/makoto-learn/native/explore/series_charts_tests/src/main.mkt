@@ -1,0 +1,134 @@
+// Draws the figures of `ml_series_charts` into the folder that argument 1 names, with the records that
+// `verify.py` reads, and random ones of which only the layout is recorded.
+
+mod figures;
+mod ml_buffer;
+mod ml_charts_page;
+mod ml_charts_record;
+mod ml_charts_samples;
+mod ml_charts_text;
+mod ml_check;
+mod ml_draw;
+mod ml_error;
+mod ml_files;
+mod ml_plot;
+mod ml_plot_theme;
+mod ml_random;
+mod ml_real;
+mod ml_series_change;
+mod ml_series_chart_course;
+mod ml_series_chart_cycles;
+mod ml_series_chart_memory;
+mod ml_series_chart_parts;
+mod ml_series_forecast;
+mod ml_series_parted;
+mod ml_series_periods;
+mod ml_series_portmanteau;
+mod ml_series_segments;
+mod ml_series_smoothing;
+mod ml_series_spectrum;
+mod ml_series_stl;
+mod ml_series_tapers;
+mod ml_trig;
+mod ml_vec;
+
+use figures::{COUNT, figure, random_figure};
+use ml_buffer::Buffer;
+use ml_charts_record::{record_data, record_layout, save_figure, save_text};
+use ml_check::Report;
+use ml_error::{Error, status};
+use ml_files::argument;
+
+/// The random figures have the numbers from 1000 on.
+const RANDOM: usize = 60;
+
+fn main() -> u8
+    uses io, env, fs, alloc
+{
+    let given = argument(1);
+    let folder = match given {
+        Ok(v) => v,
+        Err(e) => {
+            return stop(e);
+        }
+    };
+    let mut r = Report::new();
+    let mut layout = Buffer::new();
+    let mut data = Buffer::new();
+    let mut inputs = Buffer::new();
+    for n in 0..COUNT {
+        let done = draw(&folder, n, &mut layout, &mut data, &mut inputs);
+        match done {
+            Ok(bad) => r.expect("the layout keeps its rules", bad == 0),
+            Err(e) => told(&mut r, n, e),
+        }
+    }
+    for k in 0..RANDOM {
+        let done = draw_random(1000 +% k, &mut layout, &mut data, &mut inputs);
+        match done {
+            Ok(_) => {}
+            Err(e) => told(&mut r, 1000 +% k, e),
+        }
+    }
+    let kept = keep(&folder, layout, data, inputs);
+    if let Err(e) = kept {
+        return stop(e);
+    }
+    r.finish()
+}
+
+fn told(r: &mut Report, n: usize, e: Error)
+    uses io
+{
+    print_str("figure ");
+    print_uint(n as u64);
+    print_str(": ");
+    stop(e);
+    r.expect("a figure is drawn", false);
+}
+
+fn draw(
+    folder: &[u8],
+    n: usize,
+    layout: &mut Buffer,
+    data: &mut Buffer,
+    inputs: &mut Buffer,
+) -> Result<usize, Error>
+    uses io, fs, alloc
+{
+    let f = figure(n, &mut inputs)?;
+    save_figure(&folder, n, &f, &mut layout, &mut data)
+}
+
+fn draw_random(n: usize, layout: &mut Buffer, data: &mut Buffer, inputs: &mut Buffer) -> Result<
+    (),
+    Error,
+>
+    uses alloc
+{
+    let f = random_figure(n, &mut inputs)?;
+    let d = f.drawn()?;
+    record_layout(&mut layout, &d, n, &f)?;
+    record_data(&mut data, &f, n);
+    Ok(())
+}
+
+fn keep(folder: &[u8], layout: Buffer, data: Buffer, inputs: Buffer) -> Result<usize, Error>
+    uses fs, alloc
+{
+    let a = layout.finish()?;
+    save_text(&folder, "layout.txt", &a)?;
+    let b = data.finish()?;
+    save_text(&folder, "data.txt", &b)?;
+    let c = inputs.finish()?;
+    save_text(&folder, "inputs.txt", &c)
+}
+
+fn stop(e: Error) -> u8
+    uses io
+{
+    print_str("error ");
+    print_uint(status(e) as u64);
+    println();
+    status(e)
+}

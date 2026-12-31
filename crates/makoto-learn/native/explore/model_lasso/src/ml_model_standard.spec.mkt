@@ -1,0 +1,65 @@
+use ml_error::Error;
+use ml_matrix::{Matrix, shaped};
+
+/// A design for penalized fits: every column that varies, centred and brought to unit length.
+///
+/// When the design has a constant column, the columns and the response are taken about their
+/// weighted means, which removes that column from the problem. It gets its coefficient at the
+/// end. Constant columns are never penalized. The first one that is not 0 takes the whole
+/// constant, and any others have the coefficient 0.
+
+pub struct Standard {
+    /// `sqrt(w_i / W) (x_ij - m_j) / c_j`, with a row for each observation of positive weight
+    /// and a column for each column that varies. `W` is the sum of the weights, `m_j` the mean
+    /// or 0 without a constant column, and `c_j` makes the sum of the squares 1.
+    pub z: Matrix,
+    /// `sqrt(w_i / W) (y_i - m)` in units of `2^response_exponent`.
+    pub y: Vec<f64>,
+    /// Where the columns of `z` are in the design, and the number of its columns.
+    pub used: Vec<usize>,
+    pub columns: usize,
+    /// `m_j` and `c_j` in units of `2^exponents[j]`.
+    pub means: Vec<f64>,
+    pub scales: Vec<f64>,
+    pub exponents: Vec<i32>,
+    /// What an absolute penalty of 1 for the coefficient, or for the coefficient times its
+    /// standard deviation, is for the coefficient of the column of `z`.
+    pub factors: Vec<f64>,
+    /// The position of the constant column, and the mean response over its value.
+    pub constant: Option<usize>,
+    pub level: f64,
+    /// The value of the constant column.
+    pub unit: f64,
+    pub response_exponent: i32,
+    /// The sum of the weights.
+    pub weight: f64,
+}
+
+/// Prepare the data. `weights` is empty for weights of 1. With `standardize` the penalty is on
+/// the coefficients times the standard deviations of their columns. A column is constant when
+/// its deviations from its mean are at most the share `tolerance` of its norm.
+///
+/// `Error::Shape` when the lengths differ. `Error::Domain` for an infinity, a NaN or a negative
+/// weight, and when no observation has a positive weight.
+pub fn standard(
+    x: &Matrix,
+    y: &[f64],
+    weights: &[f64],
+    standardize: bool,
+    tolerance: Option<f64>,
+) -> Result<Standard, Error>
+    uses alloc;
+
+/// Whether the parts of `s` belong together.
+pub fn is_standard(s: &Standard) -> bool
+    ensures result
+        == (shaped(s.z, s.y.len(), s.used.len())
+            && s.means.len() == s.used.len()
+            && s.scales.len() == s.used.len()
+            && s.exponents.len() == s.used.len()
+            && s.factors.len() == s.used.len());
+
+/// Write the coefficients for the design from those for `z` into `out`, which has an element for
+/// each column of the design.
+pub fn recover(s: &Standard, b: &[f64], out: &mut [f64])
+    ensures out.len() == old(out).len();

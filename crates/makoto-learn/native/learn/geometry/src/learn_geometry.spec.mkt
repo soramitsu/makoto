@@ -1,0 +1,46 @@
+use learn_failure::{Failure, silent};
+use ml_error::Error;
+
+/// Maximum number of sequential queries in one search.
+pub const MAX_PROBES: usize = learn_oblique::MAX_PROBES;
+
+/// Labels one row of a pool, given its position. This is the
+/// `impl FnMut(usize) -> Result<Vec<i64>, String>` of the Rust searches, and their only source
+/// of labels. The method may use the console, so that a teacher in another process can be asked
+/// through standard input and output.
+pub trait Teacher {
+    fn measure(&mut self, index: usize) -> Result<Vec<i64>, Failure>
+        uses io, alloc
+        ensures match result {
+            Ok(_) => true,
+            Err(e) => silent(e),
+        };
+}
+
+/// A teacher with one answer for every row.
+pub struct Always {
+    pub answer: i64,
+}
+
+example Always::measure(Always { answer: 5 } => Always { answer: 5 }, 1) == Ok([5]);
+example Always::measure(Always { answer: 5 } => Always { answer: 5 }, 1) != Err(
+    Failure { kind: Error::Memory, text: [65] },
+);
+
+/// Acquisition order and outcomes. The Rust type has a third field `views`, the final weights of
+/// the interpolating views as `f64`. The searches ported so far leave it empty, and it comes
+/// with the interpolating search.
+pub struct Trace {
+    pub indices: Vec<usize>,
+    pub labels: Vec<Vec<i64>>,
+}
+
+/// Refuse a pool outside 2..=65536 rows of 1..=16 features each, and a budget outside
+/// 2..=`MAX_PROBES` or above the number of rows.
+pub fn validate(rows: &[Vec<i64>], budget: usize) -> Result<(), Failure>
+    uses alloc
+    ensures is_ok(result) ==> 2 <= rows.len() && rows.len() <= 65536
+    ensures is_ok(result) ==> 2 <= budget && budget <= MAX_PROBES;
+
+example validate([[1], [2]], 2) == Ok(());
+example validate([], 2) != Ok(());

@@ -1,0 +1,101 @@
+use ml_error::Error;
+use ml_vec::within;
+
+/// Clusterings as every package named `cluster_..` returns them and every score takes them.
+///
+/// A clustering of `n` rows into `count` clusters is a vector of `n` labels. A label below
+/// `count` names a cluster. The label `count` itself marks noise, a row that belongs to no
+/// cluster, and larger labels are refused with `Error::Domain`. A cluster may be empty. This is
+/// also how `ml_stats_category::contingency_present` marks a missing category, so labels can go
+/// there as they are.
+///
+/// Noise is not a cluster. Every score leaves such rows out and says how many it left out. To
+/// count noise in another way, relabel it first with `noise_together` or `noise_apart`.
+
+/// A clustering.
+pub struct Clusters {
+    pub labels: Vec<usize>,
+    /// The number of clusters, which is also the label of noise.
+    pub count: usize,
+}
+
+/// `c` has a label for each of `rows` rows, and none above the label of noise.
+pub spec fn labelled(c: Clusters, rows: int) -> bool {
+    c.labels.len() == rows && within(c.labels@, c.count + 1)
+}
+
+/// Whether no label is above `count`, the label of noise.
+pub fn is_labelling(labels: &[usize], count: usize) -> bool
+    ensures result == within(labels@, count + 1);
+
+example is_labelling([0, 2, 1], 2) == true;
+example is_labelling([0, 3, 1], 2) != true;
+
+/// The number of rows in each cluster, and after these the number of noise rows.
+pub fn sizes(labels: &[usize], count: usize) -> Result<Vec<usize>, Error>
+    uses alloc
+    ensures match result {
+        Ok(v) => v.len() == count + 1,
+        Err(_) => true,
+    };
+
+example sizes([0, 2, 0], 2) == Ok([2, 0, 1]);
+example sizes([0, 2, 0], 2) != Ok([2, 0]);
+
+/// The rows of each cluster. The rows with label `j`, lowest first, are the entries `offsets[j]`
+/// to `offsets[j + 1]` of `rows`, and noise is the label `count`.
+pub struct Members {
+    pub offsets: Vec<usize>,
+    pub rows: Vec<usize>,
+}
+
+/// `m` lists `rows` rows for `count` clusters and noise.
+pub spec fn listed(m: Members, rows: int, count: int) -> bool {
+    m.offsets.len() == count + 2 && m.rows.len() == rows && within(m.rows@, rows)
+}
+
+/// The rows of each cluster and the noise rows.
+pub fn members(labels: &[usize], count: usize) -> Result<Members, Error>
+    uses alloc
+    ensures match result {
+        Ok(m) => listed(m, labels.len(), count as int),
+        Err(_) => true,
+    };
+
+example members([1, 0, 1], 2) == Ok(Members { offsets: [0, 1, 3, 3], rows: [1, 0, 2] });
+example members([1, 0, 1], 2) != Ok(Members { offsets: [0, 1, 3], rows: [1, 0, 2] });
+
+/// The same clustering with the clusters numbered in the order of their lowest rows and
+/// without empty ones. Noise stays noise.
+pub fn renumbered(labels: &[usize], count: usize) -> Result<Clusters, Error>
+    uses alloc
+    ensures match result {
+        Ok(c) => labelled(c, labels.len()),
+        Err(_) => true,
+    };
+
+example renumbered([3, 4, 1, 3], 4) == Ok(Clusters { labels: [0, 2, 1, 0], count: 2 });
+example renumbered([3, 4, 1, 3], 4) != Ok(Clusters { labels: [0, 3, 1, 0], count: 2 });
+
+/// The same clustering with the noise rows as one more cluster, the last one. Without noise it
+/// is empty.
+pub fn noise_together(labels: &[usize], count: usize) -> Result<Clusters, Error>
+    uses alloc
+    ensures match result {
+        Ok(c) => labelled(c, labels.len()) && c.count == count + 1,
+        Err(_) => true,
+    };
+
+example noise_together([0, 1, 1], 1) == Ok(Clusters { labels: [0, 1, 1], count: 2 });
+example noise_together([0, 1, 1], 1) != Ok(Clusters { labels: [0, 1, 1], count: 1 });
+
+/// The same clustering with a new cluster for each noise row, in the order of the rows.
+pub fn noise_apart(labels: &[usize], count: usize) -> Result<Clusters, Error>
+    uses alloc
+    ensures match result {
+        Ok(c) => labelled(c, labels.len()) && c.count >= count,
+        Err(_) => true,
+    };
+
+example noise_apart([1, 0, 1], 1) == Ok(Clusters { labels: [1, 0, 2], count: 3 });
+example noise_apart([1, 0, 1], 1) != Ok(Clusters { labels: [1, 0, 1], count: 0 });

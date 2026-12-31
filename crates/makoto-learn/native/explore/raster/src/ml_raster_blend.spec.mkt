@@ -1,0 +1,85 @@
+use ml_error::Error;
+use ml_paint::Rgba;
+use ml_raster_band::{Block, Stretch};
+
+/// A part of the picture in the making. A pixel is red, green, blue and opacity with 16 bits
+/// each, red in the lowest. The colours are multiplied by the opacity.
+///
+/// Paint with the colour `s`, the opacity `a` and the coverage `c` turns the colour `d` that is
+/// there into `s a c + d (1 - a c)`, in the numbers of sRGB as they are and not in amounts of
+/// light. PDF files whose blending space is DeviceRGB, SVG and browsers do the same.
+pub struct Layer {
+    pub block: Block,
+    pub pixels: Vec<u64>,
+}
+
+/// A colour to paint with, and its opacity.
+#[derive(Copy)]
+pub struct Ink {
+    pub color: u64,
+    pub opacity: f64,
+}
+
+/// The ink of a colour whose components are between 0 and 1.
+pub fn ink(color: Rgba) -> Ink;
+
+impl Layer {
+    /// Paint the stretches of a row of the block.
+    pub fn paint(&mut self, row: usize, stretches: &[Stretch], many: usize, ink: Ink);
+
+    /// Paint through a part of a table of masks: `rows` rows of `cols` pixels from `cover[at]`. The
+    /// upper left pixel of the mask lies in column `col` and row `row` of the picture. Pixels
+    /// outside the block are left out.
+    pub fn stamp(
+        &mut self,
+        cover: &[u16],
+        at: usize,
+        cols: usize,
+        rows: usize,
+        col: i64,
+        row: i64,
+        ink: Ink,
+    );
+
+    /// Paint one pixel with a colour whose components are multiplied by the opacity `a`, all
+    /// from 0 to 1.
+    pub fn dot(&mut self, col: usize, row: usize, r: f64, g: f64, b: f64, a: f64);
+
+    /// Paint another layer on this one, by the weight `opacity` and, where `mask` is as large as
+    /// `above`, by the coverage in it.
+    pub fn join(&mut self, above: &Layer, mask: &[u16], opacity: f64);
+}
+
+/// A layer that is transparent everywhere.
+pub fn clear(block: Block) -> Result<Layer, Error>
+    uses alloc
+    ensures match result {
+        Ok(l) => l.pixels.len() == block.cols * block.rows,
+        Err(_) => true,
+    };
+
+example clear(Block { col: 0, row: 3, cols: 2, rows: 1 }) == Ok(
+    Layer { block: Block { col: 0, row: 3, cols: 2, rows: 1 }, pixels: [0, 0] },
+);
+example clear(Block { col: 0, row: 3, cols: 2, rows: 1 }) != Ok(
+    Layer { block: Block { col: 0, row: 3, cols: 2, rows: 1 }, pixels: [0] },
+);
+
+/// Set the pixels of a table of coverage to a row of stretches. The table has rows of `cols`.
+pub fn fill_mask(cover: &mut [u16], at: usize, cols: usize, stretches: &[Stretch], many: usize);
+
+/// Write pixels as red, green, blue and, with 4 `channels`, opacity, in 8 bits each. The colours are
+/// then not multiplied by the opacity. The answer is `false`, and nothing is written, if `out` does
+/// not have the right length.
+pub fn put_bytes(pixels: &[u64], channels: usize, out: &mut [u8]) -> bool
+    ensures result ==> channels == 3 || channels == 4;
+
+example put_bytes([0xffff0000ffff0101], 4, [0, 0, 0, 0] => [1, 255, 0, 255]) == true;
+example put_bytes([], 5, [] => []) != true;
+
+/// The same with 16 bits and always with the opacity.
+pub fn put_words(pixels: &[u64], out: &mut [u16]) -> bool
+    ensures result ==> out.len() / 4 == pixels.len();
+
+example put_words([0xffff0000ffff0101], [0, 0, 0, 0] => [257, 65535, 0, 65535]) == true;
+example put_words([1], [] => []) != true;

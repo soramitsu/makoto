@@ -1,0 +1,70 @@
+use ml_error::Error;
+use ml_sum::Pair;
+
+/// The likelihood of the parameter of a power transformation, and its maximum. `ml_select_power`
+/// calls these functions for each column. Call them to draw the likelihood over lambda.
+///
+/// Both transformations are `y = expm1(m t) / m` in a logarithm `t`: `ln x` with `m = lambda`, or for
+/// Yeo and Johnson `sign(x) ln(1 + |x|)` with `m = lambda` for `t >= 0` and `m = lambda - 2` for
+/// `t < 0`. When all values are on one side of 0, `t` is taken from its mean. That changes `y`
+/// by a factor and a shift, which the likelihood allows for, and it keeps the digits of
+/// data far from 1.
+
+/// Which transformation. `ln` is the natural logarithm.
+#[derive(Copy)]
+pub enum Family {
+    /// Box and Cox, for values above 0: `(x^lambda - 1) / lambda`, and `ln x` for a lambda of 0.
+    BoxCox,
+    /// Yeo and Johnson, for any values. For `x >= 0` it is the function of Box and Cox at `1 + x`.
+    /// For `x < 0` it is minus that function at `1 - x` with `2 - lambda` in place of `lambda`. A
+    /// lambda of 1 changes nothing.
+    YeoJohnson,
+}
+
+/// How the search for one lambda ended.
+#[derive(Copy)]
+pub struct Search {
+    /// Whether the maximum was enclosed in an interval of width `2^-40 max(1, |lambda|)`. False for a
+    /// column of equal values, which has no maximum and gets a lambda of 1.
+    pub converged: bool,
+    /// The number of times the slope was computed.
+    pub steps: usize,
+    /// The slope of the log-likelihood at the chosen lambda, divided by the number of values.
+    pub slope: f64,
+}
+
+/// The logarithms of the values of a column.
+pub struct Sample {
+    /// `t`, less the mean of all when `centred`.
+    pub t: Vec<f64>,
+    /// How many values at the start of `t` have `m = lambda - 2`.
+    pub below: usize,
+    pub centred: bool,
+    /// The mean of the logarithms.
+    pub mean: f64,
+}
+
+/// The logarithms of ascending values without a NaN. `Error::Domain` for no values, and for
+/// `BoxCox` when one is not above 0.
+pub fn sample(sorted: &[f64], family: Family) -> Result<Sample, Error>
+    uses alloc;
+
+/// The log-likelihood of `lambda`, without the constant `-n/2 (1 + ln(2 pi))`. Infinite for a
+/// column of equal values.
+pub fn log_likelihood(s: &Sample, lambda: f64) -> Result<f64, Error>
+    uses alloc;
+
+/// The derivative of `log_likelihood` divided by the number of values. It falls as `lambda` grows.
+pub fn slope(s: &Sample, lambda: f64) -> Result<f64, Error>
+    uses alloc;
+
+/// A parameter and how it was found.
+#[derive(Copy)]
+pub struct Best {
+    pub lambda: f64,
+    pub search: Search,
+}
+
+/// The parameter with the greatest likelihood.
+pub fn best(s: &Sample) -> Result<Best, Error>
+    uses alloc;

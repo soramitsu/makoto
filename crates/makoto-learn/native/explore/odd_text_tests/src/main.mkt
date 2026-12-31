@@ -1,0 +1,262 @@
+mod ml_buffer;
+mod ml_check;
+mod ml_eps;
+mod ml_eps_comment;
+mod ml_error;
+mod ml_files;
+mod ml_font_face;
+mod ml_geometry;
+mod ml_label;
+mod ml_paint;
+mod ml_pdf;
+mod ml_pdf_file;
+mod ml_scene;
+mod ml_scene_text;
+mod ml_svg;
+mod ml_svg_text;
+mod ml_text;
+mod ml_vec;
+
+use ml_buffer::Buffer;
+use ml_check::Report;
+use ml_eps_comment::{put_about, put_title};
+use ml_error::{Error, status};
+use ml_files::{argument, read_file, write_file};
+use ml_font_face::Face;
+use ml_geometry::{Point, level};
+use ml_label::{Anchor, Baseline, plain};
+use ml_paint::hex;
+use ml_pdf::Document;
+use ml_pdf_file::put_text;
+use ml_scene::Scene;
+use ml_scene_text::put_mended;
+use ml_svg_text::put_escaped;
+use ml_text::{equal, parse_uint};
+use ml_vec::{copied, push};
+
+/// Titles, descriptions and labels that are not good UTF-8 or that a format cannot hold.
+///
+/// Without further arguments this makes a few checks of its own. `verify.py` starts the program
+/// again with a file of texts as argument 2 and a number as argument 3. For each text, `texts.out`
+/// in the directory of argument 1 then has what each function of the writers makes of it, and as
+/// many of the first texts as the number says become the titles of files.
+fn main() -> u8
+    uses io, env, fs, alloc
+{
+    let mut r = Report::new();
+    let done = all(&mut r);
+    match done {
+        Ok(_) => r.finish(),
+        Err(e) => {
+            print_str("stopped by an error, status ");
+            print_uint(status(e) as u64);
+            println();
+            status(e)
+        }
+    }
+}
+
+fn all(r: &mut Report) -> Result<(), Error>
+    uses io, env, fs, alloc
+{
+    match argument(2) {
+        Ok(path) => {
+            print_str("texts from a file");
+            println();
+            let d = argument(1)?;
+            let n = argument(3)?;
+            let count = parse_uint(&n)?;
+            serve(&d, &path, count as usize)
+        }
+        Err(e) => {
+            match e {
+                Error::Io(n) => {
+                    if n != -2 {
+                        return Err(Error::Io(n));
+                    }
+                }
+                _ => {
+                    return Err(e);
+                }
+            }
+            print_str("checks of the program itself");
+            println();
+            own_checks(&mut r)
+        }
+    }
+}
+
+fn own_checks(r: &mut Report) -> Result<(), Error>
+    uses io, alloc
+{
+    let mut b = Buffer::new();
+    put_mended(&mut b, "good text \xC3\xA9");
+    let same = b.finish()?;
+    r.expect("good text stays", equal(&same, "good text \xC3\xA9"));
+    let mut c = Buffer::new();
+    put_mended(&mut c, "a\xFF");
+    let other = c.finish()?;
+    r.expect("a stray byte is replaced", equal(&other, "a\xEF\xBF\xBD"));
+    let refused = match plain(Face::Helvetica, 10.0, "a\xFF", true) {
+        Ok(_) => false,
+        Err(e) => match e {
+            Error::Format(at) => at == 1,
+            _ => false,
+        },
+    };
+    r.expect("a label refuses a stray byte", refused);
+    Ok(())
+}
+
+/// Append the length of some bytes in four bytes, the highest first, and the bytes.
+fn put_part(out: &mut Buffer, part: Buffer) -> Result<(), Error>
+    uses alloc
+{
+    let data = part.finish()?;
+    put_length(&mut out, data.len());
+    out.text(&data);
+    Ok(())
+}
+
+fn put_length(out: &mut Buffer, n: usize)
+    uses alloc
+{
+    out.byte((n / 16777216 % 256) as u8);
+    out.byte((n / 65536 % 256) as u8);
+    out.byte((n / 256 % 256) as u8);
+    out.byte((n % 256) as u8);
+}
+
+/// Every text of the file begins with its length in four bytes.
+fn serve(directory: &[u8], path: &[u8], files: usize) -> Result<(), Error>
+    uses io, fs, alloc
+{
+    let data = read_file(&path)?;
+    let mut out = Buffer::new();
+    let mut at: usize = 0;
+    let mut k: usize = 0;
+    while at < data.len()
+        decreases data.len() - at
+    {
+        if data.len() - at < 4 {
+            return Err(Error::Format(at));
+        }
+        let n = (data[at] as usize) * 16777216
+            + (data[at + 1] as usize) * 65536
+            + (data[at + 2] as usize) * 256
+            + (data[at + 3] as usize);
+        let from = at + 4;
+        if data.len() - from < n {
+            return Err(Error::Format(at));
+        }
+        let text = copied::<u8>(&data[from..from + n])?;
+        functions(&mut out, &text)?;
+        if k < files {
+            write_all(&directory, &text, k)?;
+        }
+        at = from + n;
+        k = k +% 1;
+    }
+    let all_ = out.finish()?;
+    save(&directory, "texts", ".out", &all_)
+}
+
+/// What each function makes of a text, and where a label refuses it: 0, or 1 and the position.
+fn functions(out: &mut Buffer, text: &[u8]) -> Result<(), Error>
+    uses alloc
+{
+    let mut a = Buffer::new();
+    put_mended(&mut a, &text);
+    put_part(&mut out, a)?;
+    let mut b = Buffer::new();
+    put_escaped(&mut b, &text, false);
+    put_part(&mut out, b)?;
+    let mut c = Buffer::new();
+    put_escaped(&mut c, &text, true);
+    put_part(&mut out, c)?;
+    let mut d = Buffer::new();
+    put_text(&mut d, &text);
+    put_part(&mut out, d)?;
+    let mut e = Buffer::new();
+    put_title(&mut e, &text);
+    put_part(&mut out, e)?;
+    let mut f = Buffer::new();
+    put_about(&mut f, &text);
+    put_part(&mut out, f)?;
+    let mut g = Buffer::new();
+    if text.len() <= SHORT {
+        match plain(Face::Helvetica, 10.0, &text, true) {
+            Ok(_) => g.byte(0),
+            Err(x) => match x {
+                Error::Format(at) => {
+                    g.byte(1);
+                    put_length(&mut g, at);
+                }
+                _ => {
+                    return Err(x);
+                }
+            },
+        }
+    }
+    put_part(&mut out, g)
+}
+
+/// The length of a text that becomes a label too.
+const SHORT: usize = 200;
+
+/// Three files with the text as their title and description, and a document with it in all places
+/// of a document.
+fn write_all(directory: &[u8], text: &[u8], k: usize) -> Result<(), Error>
+    uses fs, alloc
+{
+    let mut s = Scene::new(200.0, 60.0);
+    s.describe(&text, &text);
+    let ink = hex(0x000000);
+    if text.len() <= SHORT {
+        // A label made by hand, whose text nobody has looked at.
+        let mut l = plain(Face::Helvetica, 10.0, "abc", true)?;
+        l.text = copied(&text)?;
+        for i in 0..l.spans.len() {
+            if i < l.spans.len() {
+                l.spans[i].to = text.len();
+            }
+        }
+        s.label(&l, Point { x: 10.0, y: 30.0 }, Anchor::Left, Baseline::Base, level(), ink);
+    }
+    let good = plain(Face::Helvetica, 10.0, "control", true)?;
+    s.label(&good, Point { x: 10.0, y: 10.0 }, Anchor::Left, Baseline::Base, level(), ink);
+    let mut name = Buffer::new();
+    name.uint(k as u64);
+    let number = name.finish()?;
+    let svg = ml_svg::options();
+    let a = ml_svg::write(&s, &svg)?;
+    save(&directory, &number, ".svg", &a.bytes)?;
+    let pdf = ml_pdf::options();
+    let b = ml_pdf::write(&s, &pdf)?;
+    save(&directory, &number, ".pdf", &b.bytes)?;
+    let eps = ml_eps::options();
+    let c = ml_eps::write(&s, &eps)?;
+    save(&directory, &number, ".eps", &c.bytes)?;
+    let mut d = Document::new(&pdf);
+    d.describe(&text, &text, &text);
+    d.add(&s)?;
+    d.entry(&text, 0, 60.0);
+    let e = d.finish()?;
+    save(&directory, &number, "-book.pdf", &e)
+}
+
+fn save(directory: &[u8], name: &[u8], ending: &[u8], data: &[u8]) -> Result<(), Error>
+    uses fs, alloc
+{
+    let mut b = Buffer::new();
+    b.text(&directory);
+    b.byte(47);
+    b.text(&name);
+    b.text(&ending);
+    let path = b.finish()?;
+    let written = write_file(&path, &data)?;
+    if written != data.len() {
+        return Err(Error::Limit);
+    }
+    Ok(())
+}

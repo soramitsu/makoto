@@ -1,0 +1,124 @@
+use ml_real::{pair_ldexp, power_of_two};
+use ml_stats::{PresentPairs, present_pairs};
+use ml_stats_moments::{Centre, centre};
+use ml_stats_rank::{Ties, ranks};
+use ml_stats_sums::{ZERO, collect, deviation, number, settled};
+use ml_sum::{pair_div, pair_mul, pair_sqrt, two_product};
+
+pub fn product(a: Pair, b: Pair) -> Pair {
+    let p = two_product(a.hi, b.hi);
+    Pair { hi: p.hi, lo: p.lo + (a.hi * b.lo + a.lo * b.hi) }
+}
+
+pub fn coefficient(xy: Pair, xx: Pair, yy: Pair) -> f64 {
+    let q = pair_div(xy, pair_sqrt(pair_mul(xx, yy)));
+    let r = q.hi + q.lo;
+    if r > 1.0 { 1.0 } else { if r < -1.0 { -1.0 } else { r } }
+}
+
+/// The sums of the products of the differences, in units of `2^exponent` for each factor.
+struct Products {
+    xx: Pair,
+    yy: Pair,
+    xy: Pair,
+}
+
+fn products(xs: &[f64], ys: &[f64], x: Centre, y: Centre) -> Products {
+    let by_x = power_of_two(0 -% x.exponent);
+    let by_y = power_of_two(0 -% y.exponent);
+    let mut xx = ZERO;
+    let mut yy = ZERO;
+    let mut xy = ZERO;
+    let n = xs.len();
+    if ys.len() == n {
+        for i in 0..n {
+            let a = deviation(by_x * xs[i], x.mean);
+            let b = deviation(by_y * ys[i], y.mean);
+            collect(&mut xx, product(a, a));
+            collect(&mut yy, product(b, b));
+            collect(&mut xy, product(a, b));
+        }
+    }
+    Products { xx: settled(xx), yy: settled(yy), xy: settled(xy) }
+}
+
+pub fn covariance(xs: &[f64], ys: &[f64], estimate: Estimate) -> Result<f64, Error> {
+    let n = xs.len();
+    if ys.len() != n {
+        return Err(Error::Shape);
+    }
+    let x = centre(&xs)?;
+    let y = centre(&ys)?;
+    let divisor: usize = match estimate {
+        Estimate::Sample => n -% 1,
+        Estimate::Population => n,
+    };
+    if n == 0 || divisor == 0 {
+        return Err(Error::Domain);
+    }
+    if x.low == x.high || y.low == y.high {
+        return Ok(0.0);
+    }
+    let s = products(&xs, &ys, x, y);
+    Ok(pair_ldexp(pair_div(s.xy, number(divisor)), x.exponent +% y.exponent) + 0.0)
+}
+
+fn noted(value: f64, p: &PresentPairs) -> Present {
+    Present { value: value, used: p.used, missing: p.missing }
+}
+
+pub fn covariance_present(xs: &[f64], ys: &[f64], estimate: Estimate) -> Result<Present, Error> {
+    let p = present_pairs(&xs, &ys)?;
+    let v = covariance(&p.first, &p.second, estimate)?;
+    Ok(noted(v, &p))
+}
+
+pub fn pearson(xs: &[f64], ys: &[f64]) -> Result<f64, Error> {
+    if ys.len() != xs.len() {
+        return Err(Error::Shape);
+    }
+    let x = centre(&xs)?;
+    let y = centre(&ys)?;
+    if x.low == x.high || y.low == y.high {
+        return Err(Error::Domain);
+    }
+    let s = products(&xs, &ys, x, y);
+    Ok(coefficient(s.xy, s.xx, s.yy) + 0.0)
+}
+
+pub fn pearson_present(xs: &[f64], ys: &[f64]) -> Result<Present, Error> {
+    let p = present_pairs(&xs, &ys)?;
+    let v = pearson(&p.first, &p.second)?;
+    Ok(noted(v, &p))
+}
+
+fn double_and_centre(r: &mut [f64])
+    ensures r.len() == old(r).len()
+{
+    // Twice the mean rank is `n + 1`.
+    let twice = r.len() as% f64 + 1.0;
+    for i in 0..r.len() {
+        r[i] = 2.0 * r[i] - twice;
+    }
+}
+
+pub fn centred_ranks(xs: &[f64]) -> Result<Vec<f64>, Error> {
+    let mut r = ranks(&xs, Ties::Average)?;
+    double_and_centre(&mut r);
+    Ok(r)
+}
+
+pub fn spearman(xs: &[f64], ys: &[f64]) -> Result<f64, Error> {
+    if ys.len() != xs.len() {
+        return Err(Error::Shape);
+    }
+    let a = centred_ranks(&xs)?;
+    let b = centred_ranks(&ys)?;
+    pearson(&a, &b)
+}
+
+pub fn spearman_present(xs: &[f64], ys: &[f64]) -> Result<Present, Error> {
+    let p = present_pairs(&xs, &ys)?;
+    let v = spearman(&p.first, &p.second)?;
+    Ok(noted(v, &p))
+}

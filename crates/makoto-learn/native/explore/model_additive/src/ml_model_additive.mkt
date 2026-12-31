@@ -1,0 +1,720 @@
+use ml_matrix::{from_vec, is_valid};
+use ml_model_additive_effects::{effects, freedom_at};
+use ml_model_additive_dependence::{among_all, among_bare};
+use ml_model_additive_rows::{Response, Which, information, linear_of, quadratics};
+use ml_model_additive_search::{Path, choose, given};
+use ml_model_additive_state::{Model, assess, begin, cell, is_resolved, null_deviance, refine};
+use ml_model_additive_sums::{outward, outward_vector};
+use ml_model_choice::{around, factor};
+use ml_model_family::{point, surplus, usual_link, variance};
+use ml_model_terms::{Block, TermKind, NONE, enter_block, lay};
+use ml_real::{INFINITY, NAN};
+use ml_vec::{copied, filled};
+
+pub fn defaults(family: Family) -> Options {
+    let estimated = match family {
+        Family::Gaussian => true,
+        Family::Gamma => true,
+        _ => false,
+    };
+    Options {
+        family: family,
+        link: usual_link(family),
+        grid: Grid { segments: 20, sides: 8, degree: 3, order: 2 },
+        estimated: estimated,
+    }
+}
+
+fn table(rows: usize, cols: usize) -> Result<Vec<f64>, Error>
+    uses alloc
+{
+    match ml_vec::product(rows, cols) {
+        Some(n) => filled(n, 0.0),
+        None => Err(Error::Limit),
+    }
+}
+
+/// The vector, or `n` copies of `x` for an empty one.
+fn given_or(v: &[f64], n: usize, x: f64) -> Result<Vec<f64>, Error>
+    uses alloc
+{
+    if v.len() == 0 {
+        return filled(n, x);
+    }
+    if v.len() != n {
+        return Err(Error::Shape);
+    }
+    copied(&v)
+}
+
+/// What the rows give at the end.
+struct Rows {
+    fitted: Vec<f64>,
+    residuals: Vec<f64>,
+    leverages: Vec<f64>,
+    /// The sum of `w (y - m)^2 / V(m)`.
+    pearson: f64,
+}
+
+fn rows_of(m: &Model, x: &Matrix, covariance: &[f64]) -> Result<Rows, Error>
+    uses alloc
+{
+    let n = m.linear.len();
+    let mut fitted = filled(n, 0.0)?;
+    let mut residuals = filled(n, 0.0)?;
+    let mut leverages = filled(n, 0.0)?;
+    let mut ws = filled(n, 0.0)?;
+    let mut scores = filled(n, 0.0)?;
+    quadratics(&m.layout, &x, &covariance, &mut leverages)?;
+    information(&m.response, &m.linear, Which::Expected, &mut ws, &mut scores);
+    let mut pearson = 0.0;
+    for i in 0..n {
+        let p = point(m.response.family, m.response.link, cell(&m.linear, i));
+        let r = surplus(cell(&m.response.y, i), p);
+        if i < fitted.len() && i < residuals.len() && i < leverages.len() {
+            fitted[i] = p.mean;
+            residuals[i] = r;
+            leverages[i] = leverages[i] * cell(&ws, i);
+        }
+        let w = cell(&m.response.weights, i);
+        if w > 0.0 {
+            pearson = pearson + w * r * r / variance(m.response.family, p);
+        }
+    }
+    Ok(Rows { fitted: fitted, residuals: residuals, leverages: leverages, pearson: pearson })
+}
+
+fn response_of(x: &Matrix, y: &[f64], weights: &[f64], offset: &[f64], o: &Options) -> Result<
+    Response,
+    Error,
+>
+    uses alloc
+{
+    let n = x.rows;
+    if !is_valid(&x) || y.len() != n {
+        return Err(Error::Shape);
+    }
+    let ws = given_or(&weights, n, 1.0)?;
+    let os = given_or(&offset, n, 0.0)?;
+    let ys = copied(&y)?;
+    Ok(Response { y: ys, weights: ws, offset: os, family: o.family, link: o.link })
+}
+
+fn layout_of(parts: &[Part], x: &Matrix, weights: &[f64], penalties: &[f64], o: &Options) -> Result<
+    Layout,
+    Error,
+>
+    uses alloc
+{
+    let l = lay(&parts, &x, &weights, &o.grid)?;
+    if penalties.len() != 0 && penalties.len() != l.penalties {
+        return Err(Error::Shape);
+    }
+    for k in 0..penalties.len() {
+        if !(penalties[k] >= 0.0) {
+            return Err(Error::Domain);
+        }
+    }
+    Ok(l)
+}
+
+pub fn dependences(
+    parts: &[Part],
+    x: &Matrix,
+    y: &[f64],
+    weights: &[f64],
+    offset: &[f64],
+    penalties: &[f64],
+    o: &Options,
+) -> Result<Vec<Dependence>, Error> {
+    let r = response_of(&x, &y, &weights, &offset, &o)?;
+    let l = layout_of(&parts, &x, &r.weights, &penalties, &o)?;
+    let list = among_bare(&l, &x, &r.weights, &penalties)?;
+    if list.len() > 0 {
+        return Ok(list);
+    }
+    let mut m = begin(l, r, &x, !o.estimated)?;
+    if penalties.len() == 0 {
+        return Ok(list);
+    }
+    let _score = assess(&mut m, &x, &penalties)?;
+    if m.found && (!m.converged || is_resolved(&m)?) {
+        return Ok(list);
+    }
+    among_all(&m, &x)
+}
+
+pub fn fit(
+    parts: &[Part],
+    x: &Matrix,
+    y: &[f64],
+    weights: &[f64],
+    offset: &[f64],
+    penalties: &[f64],
+    o: &Options,
+) -> Result<Additive, Error> {
+    let r = response_of(&x, &y, &weights, &offset, &o)?;
+    let l = layout_of(&parts, &x, &r.weights, &penalties, &o)?;
+    let list = among_bare(&l, &x, &r.weights, &penalties)?;
+    if list.len() > 0 {
+        return Err(Error::Domain);
+    }
+    let mut m = begin(l, r, &x, !o.estimated)?;
+    let null = null_deviance(&m)?;
+    let path = if penalties.len() == 0 {
+        choose(&mut m, &x)?
+    } else {
+        given(&mut m, &x, &penalties)?
+    };
+    if m.plain {
+        refine(&mut m, &x)?;
+    }
+    concluded(m, path, &x, null, o.estimated, penalties.len() == 0)
+}
+
+/// For an unpenalized fit the leverages sum to the number of columns.
+/// Compare the defect with the rounding accumulated over the rows.
+fn refine_information(m: &Model, rows: &Rows) -> bool {
+    if !m.converged || !m.known {
+        return false;
+    }
+    match m.response.family {
+        Family::Binomial => {}
+        _ => {
+            return false;
+        }
+    }
+    match m.response.link {
+        Link::Logit => {}
+        _ => {
+            return false;
+        }
+    }
+    for i in 0..m.ridge.len() {
+        if m.ridge[i] != 0.0 {
+            return false;
+        }
+    }
+    let p = m.layout.columns as% f64;
+    let e = (m.used as% f64) * 1.1102230246251565e-16;
+    f64_abs(ml_sum::sum(&rows.leverages) - p) > p * e / (1.0 - e)
+}
+
+/// One Newton step for the inverse, V + (V - V X' W X V).
+/// Rebuild the product from individual rows to avoid the rounding in X' W X.
+/// For the inverse in fitted columns the work table holds B V, where B
+/// maps to the raw basis. For the reported covariance use B V B' directly.
+fn refined_gram(m: &Model, x: &Matrix, work: &[f64], base: &[f64], p: usize) -> Result<
+    Vec<f64>,
+    Error,
+>
+    uses alloc
+{
+    let mut at = filled(m.layout.slots, 0usize)?;
+    let mut values = filled(m.layout.slots, 0.0)?;
+    let mut row = filled(p, 0.0)?;
+    let mut ws = filled(x.rows, 0.0)?;
+    let mut scores = filled(x.rows, 0.0)?;
+    information(&m.response, &m.linear, Which::Expected, &mut ws, &mut scores);
+    let zero = ml_sum::Pair { hi: 0.0, lo: 0.0 };
+    let mut gram = filled(base.len(), zero)?;
+    for i in 0..ws.len() {
+        let w = cell(&ws, i);
+        if w > 0.0 {
+            let k = ml_model_terms::enter(&m.layout, &x.data, i *% x.cols, &mut at, &mut values);
+            if k == NONE || k > at.len() || k > values.len() {
+                return Err(Error::Domain);
+            }
+            let weight = f64_sqrt(w);
+            for j in 0..row.len() {
+                let mut s = zero;
+                for r in 0..k {
+                    ml_sum::accumulate(&mut s, values[r] * cell(&work, at[r] *% p +% j));
+                }
+                if j < row.len() {
+                    row[j] = weight * ml_sum::total(s);
+                }
+            }
+            for a in 0..row.len() {
+                for b in 0..row.len() {
+                    let q = a *% p +% b;
+                    if q < gram.len() {
+                        let mut entry = gram[q];
+                        ml_sum::accumulate(&mut entry, row[a] * row[b]);
+                        gram[q] = entry;
+                    }
+                }
+            }
+        }
+    }
+    let mut next = copied(&base)?;
+    for q in 0..next.len() {
+        if q < gram.len() && q < next.len() {
+            let before = next[q];
+            next[q] = before + (before - ml_sum::total(gram[q]));
+        }
+    }
+    Ok(next)
+}
+
+fn refined_inverse(m: &Model, x: &Matrix, work: &[f64]) -> Result<Option<Vec<f64>>, Error>
+    uses alloc
+{
+    let p = m.layout.columns;
+    let next = refined_gram(&m, &x, &work, &m.inverse, p)?;
+    let mut checked = from_vec(next, p, p)?;
+    match ml_cholesky::factor(&checked) {
+        Ok(_) => {
+            let checked_data = mem_replace(&mut checked.data, vec_new());
+            Ok(Some(checked_data))
+        }
+        Err(Error::Domain) => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
+fn concluded(
+    model: Model,
+    path: Path,
+    x: &Matrix,
+    null: f64,
+    estimated: bool,
+    searched: bool,
+) -> Result<Additive, Error>
+    uses alloc
+{
+    let mut m = model;
+    let mut end = path;
+    let (p, q) = (m.layout.columns, m.layout.raws);
+    let mut work = table(q, p)?;
+    let mut covariance = table(q, q)?;
+    outward(&m.layout, &m.inverse, &mut work, &mut covariance);
+    let mut rows = rows_of(&m, &x, &covariance)?;
+    if refine_information(&m, &rows) {
+        match refined_inverse(&m, &x, &work)? {
+            Some(v) => {
+                // Reprojection can itself lose precision in the poorly
+                // determined direction. Apply the same update in raw units.
+                let candidate = refined_gram(&m, &x, &covariance, &covariance, q)?;
+                let check = rows_of(&m, &x, &candidate)?;
+                let before = f64_abs(ml_sum::sum(&rows.leverages) - (p as% f64));
+                let after = f64_abs(ml_sum::sum(&check.leverages) - (p as% f64));
+                if after < before {
+                    m.inverse = v;
+                    covariance = candidate;
+                    rows = check;
+                }
+            }
+            None => {}
+        }
+    }
+    let mut freedom = 0.0;
+    for j in 0..p {
+        freedom = freedom + freedom_at(&m, j);
+    }
+    let left = m.used as% f64 - freedom;
+    let some = left > 1e-9 * (m.used as% f64);
+    let dispersion = if estimated { if some { rows.pearson / left } else { NAN } } else { 1.0 };
+    let list = effects(&m, dispersion, if estimated { left } else { INFINITY }, searched)?;
+    let mut coefficients = filled(q, 0.0)?;
+    outward_vector(&m.layout, &m.g, &mut coefficients);
+    ml_vector::scale(dispersion, &mut covariance);
+    let whole = from_vec(covariance, q, q)?;
+    let statistics = Statistics {
+        observations: m.used,
+        freedom: freedom,
+        residual_freedom: if some { left } else { 0.0 },
+        dispersion: dispersion,
+        deviance: m.deviance,
+        null_deviance: null,
+        penalty: m.penalty,
+        restricted: end.score,
+        slope: end.slope,
+        trials: end.trials,
+        solutions: m.solutions,
+        settled: end.settled,
+        converged: m.converged,
+        edge: end.edge,
+    };
+    let (family, link) = (m.response.family, m.response.link);
+    let linear = mem_replace(&mut m.linear, vec_new());
+    let penalties = mem_replace(&mut end.penalties, vec_new());
+    let penalty_freedom = mem_replace(&mut end.freedom, vec_new());
+    let fitted = mem_replace(&mut rows.fitted, vec_new());
+    let residuals = mem_replace(&mut rows.residuals, vec_new());
+    let leverages = mem_replace(&mut rows.leverages, vec_new());
+    let layout = taken(&mut m);
+    Ok(
+        Additive {
+            layout: layout,
+            variables: x.cols,
+            coefficients: coefficients,
+            covariance: whole,
+            effects: list,
+            penalties: penalties,
+            penalty_freedom: penalty_freedom,
+            linear: linear,
+            fitted: fitted,
+            residuals: residuals,
+            leverages: leverages,
+            family: family,
+            link: link,
+            estimated: estimated,
+            statistics: statistics,
+        },
+    )
+}
+
+/// The layout, taken out of the model.
+fn taken(m: &mut Model) -> Layout {
+    let blocks = mem_replace(&mut m.layout.blocks, vec_new());
+    let turns = mem_replace(&mut m.layout.turns, vec_new());
+    let owners = mem_replace(&mut m.layout.owners, vec_new());
+    let factors = mem_replace(&mut m.layout.factors, vec_new());
+    Layout {
+        blocks: blocks,
+        degree: m.layout.degree,
+        order: m.layout.order,
+        raws: m.layout.raws,
+        columns: m.layout.columns,
+        penalties: m.layout.penalties,
+        slots: m.layout.slots,
+        turns: turns,
+        owners: owners,
+        factors: factors,
+    }
+}
+
+fn root(v: f64) -> f64 {
+    if v > 0.0 { f64_sqrt(v) } else { if v == v { 0.0 } else { v } }
+}
+
+pub fn predict(f: &Additive, x: &Matrix, offset: &[f64]) -> Result<Prediction, Error> {
+    let n = x.rows;
+    if !is_valid(&x) || x.cols != f.variables {
+        return Err(Error::Shape);
+    }
+    let os = given_or(&offset, n, 0.0)?;
+    let mut linear = filled(n, 0.0)?;
+    let mut linear_error = filled(n, 0.0)?;
+    let mut mean = filled(n, 0.0)?;
+    let mut mean_error = filled(n, 0.0)?;
+    let outside = linear_of(&f.layout, &x, &f.coefficients, &mut linear)?;
+    quadratics(&f.layout, &x, &f.covariance.data, &mut linear_error)?;
+    for i in 0..n {
+        if i < linear.len() && i < linear_error.len() && i < mean.len() && i < mean_error.len() {
+            linear[i] = linear[i] + cell(&os, i);
+            linear_error[i] = root(linear_error[i]);
+            let p = point(f.family, f.link, cell(&linear, i));
+            mean[i] = p.mean;
+            mean_error[i] = f64_abs(p.slope) * cell(&linear_error, i);
+        }
+    }
+    Ok(
+        Prediction {
+            linear: linear,
+            linear_error: linear_error,
+            mean: mean,
+            mean_error: mean_error,
+            outside: outside,
+        },
+    )
+}
+
+/// The factor of the standard errors for limits of this level.
+fn factor_of(f: &Additive, level: f64) -> f64 {
+    if f.estimated { factor(level, f.statistics.residual_freedom) } else { factor(level, INFINITY) }
+}
+
+/// A band of one block at rows that hold only its variables.
+fn band_of(
+    f: &Additive,
+    coefficients: &[f64],
+    b: Block,
+    rows: &[f64],
+    level: f64,
+    whole: bool,
+) -> Result<Band, Error>
+    uses alloc
+{
+    if !(level > 0.0 && level < 1.0) {
+        return Err(Error::Domain);
+    }
+    let width = f.variables;
+    if width == 0 {
+        return Err(Error::Domain);
+    }
+    let n = rows.len() / width;
+    let mut values = filled(n, 0.0)?;
+    let mut errors = filled(n, 0.0)?;
+    let mut at = filled(f.layout.slots, 0usize)?;
+    let mut factors = filled(f.layout.slots, 0.0)?;
+    for i in 0..n {
+        let mut k: usize = 0;
+        if whole && at.len() > 0 && factors.len() > 0 {
+            at[0] = 0;
+            factors[0] = 1.0;
+            k = 1;
+        }
+        let end = enter_block(&f.layout, b, &rows, i *% width, &mut at, &mut factors, k);
+        let mut v = NAN;
+        let mut e = NAN;
+        if end != NONE {
+            v = 0.0;
+            e = 0.0;
+            for r in 0..end {
+                if r < at.len() {
+                    v = v + cell(&factors, r) * cell(&coefficients, at[r]);
+                    e = e + cell(&factors, r) * against(&f, &at, &factors, end, at[r]);
+                }
+            }
+        }
+        if i < values.len() && i < errors.len() {
+            values[i] = v;
+            errors[i] = root(e);
+        }
+    }
+    around(values, &errors, factor_of(&f, level))
+}
+
+/// The sum of the covariances of coefficient `j` with the first `end` entries, times their factors.
+fn against(f: &Additive, at: &[usize], factors: &[f64], end: usize, j: usize) -> f64 {
+    let mut s = 0.0;
+    for r in 0..end {
+        if r < at.len() {
+            s = s + cell(&factors, r) * cell(&f.covariance.data, j *% f.covariance.cols +% at[r]);
+        }
+    }
+    s
+}
+
+fn block_of(f: &Additive, k: usize) -> Result<Block, Error> {
+    if k < f.layout.blocks.len() { Ok(f.layout.blocks[k]) } else { Err(Error::Domain) }
+}
+
+/// Write `v` into column `j` of row `i` of a table with `width` columns.
+fn write(rows: &mut [f64], i: usize, width: usize, j: usize, v: f64)
+    ensures rows.len() == old(rows).len()
+{
+    let at = i *% width +% j;
+    if at < rows.len() {
+        rows[at] = v;
+    }
+}
+
+pub fn curve(f: &Additive, k: usize, xs: &[f64], level: f64, whole: bool) -> Result<Band, Error> {
+    curve_at(&f, &f.coefficients, k, &xs, level, whole)
+}
+
+pub fn logit_segments(n: usize) -> usize {
+    if n == 0 || n > 100000000 {
+        return 0;
+    }
+    for k in 1..101usize {
+        if k *% k *% k *% k >= n {
+            return k;
+        }
+    }
+    100
+}
+
+pub fn fixed_logit_curve(
+    parts: &[Part],
+    x: &Matrix,
+    y: &[f64],
+    k: usize,
+    xs: &[f64],
+    level: f64,
+) -> Result<FixedLogitCurve, Error> {
+    if !is_valid(&x) || x.rows != y.len() {
+        return Err(Error::Shape);
+    }
+    if x.rows == 0 || k >= parts.len() || !(level > 0.0 && level < 1.0) {
+        return Err(Error::Domain);
+    }
+    let segments = logit_segments(x.rows);
+    if segments == 0 {
+        return Err(Error::Limit);
+    }
+    match parts[k] {
+        Part::Curve(_) => {}
+        _ => {
+            return Err(Error::Domain);
+        }
+    }
+    let mut penalties: Vec<f64> = vec_new();
+    for j in 0..parts.len() {
+        match parts[j] {
+            Part::Line(_) => {}
+            Part::Groups(_) => {}
+            Part::Curve(_) => {
+                ml_vec::push(&mut penalties, 0.0)?;
+            }
+            _ => {
+                return Err(Error::Domain);
+            }
+        }
+    }
+    for i in 0..y.len() {
+        if y[i] != 0.0 && y[i] != 1.0 {
+            return Err(Error::Domain);
+        }
+    }
+    let mut o = defaults(Family::Binomial);
+    o.grid.segments = segments;
+    let none: [f64; 0] = [];
+    let fitted = fit(&parts, &x, &y, &none, &none, &penalties, &o)?;
+    let corrected = bias_corrected_logit_curve(&fitted, &x, k, &xs, level, false)?;
+    let ordinary = curve(&fitted, k, &xs, level, false)?;
+    Ok(
+        FixedLogitCurve {
+            segments: segments,
+            statistics: fitted.statistics,
+            ordinary: ordinary,
+            corrected: corrected,
+        },
+    )
+}
+
+pub fn bias_corrected_logit_curve(
+    f: &Additive,
+    x: &Matrix,
+    k: usize,
+    xs: &[f64],
+    level: f64,
+    whole: bool,
+) -> Result<Band, Error> {
+    match f.family {
+        Family::Binomial => {}
+        _ => {
+            return Err(Error::Domain);
+        }
+    }
+    match f.link {
+        Link::Logit => {}
+        _ => {
+            return Err(Error::Domain);
+        }
+    }
+    if f.estimated || !f.statistics.converged || !f.statistics.settled {
+        return Err(Error::Domain);
+    }
+    for i in 0..f.penalties.len() {
+        if f.penalties[i] != 0.0 {
+            return Err(Error::Domain);
+        }
+    }
+    let p = f.layout.raws;
+    if !is_valid(&x)
+        || x.cols != f.variables
+        || x.rows != f.fitted.len()
+        || x.rows != f.linear.len()
+        || x.rows != f.leverages.len()
+        || f.coefficients.len() != p
+        || !is_valid(&f.covariance)
+        || f.covariance.rows != p
+        || f.covariance.cols != p {
+        return Err(Error::Shape);
+    }
+    // With V = (X' W X)^-1, E[(x_i (b_hat-b))^2] to first order
+    // is x_i V x_i' = h_i / W_i. The quadratic term of the
+    // logistic score thus gives the adjustment h_i (1/2 - p_i).
+    let mut terms = filled(x.rows, 0.0)?;
+    for i in 0..terms.len() {
+        let h = cell(&f.leverages, i);
+        let mean = cell(&f.fitted, i);
+        // The mean can round to one while the complementary probability
+        // used by the fit is still positive. Recompute both from the logit.
+        let p = point(f.family, f.link, cell(&f.linear, i));
+        if !(h >= 0.0 && h < 1.0 && mean == p.mean && p.mean > 0.0 && p.rest > 0.0) {
+            return Err(Error::Domain);
+        }
+        if i < terms.len() {
+            terms[i] = h * (if mean == 1.0 { p.rest - 0.5 } else { 0.5 - mean });
+        }
+    }
+    let mut score = filled(p, 0.0)?;
+    let zeros = filled(x.rows, 0.0)?;
+    let mut none: [f64; 0] = [];
+    ml_model_additive_rows::gather(&f.layout, &x, &zeros, &terms, &mut none, &mut score)?;
+    let mut corrected = filled(p, 0.0)?;
+    ml_model_additive_state::image(&f.covariance.data, &score, &mut corrected);
+    for i in 0..corrected.len() {
+        let value = cell(&corrected, i) + cell(&f.coefficients, i);
+        if !ml_real::is_finite(value) {
+            return Err(Error::Domain);
+        }
+        if i < corrected.len() {
+            corrected[i] = value;
+        }
+    }
+    curve_at(&f, &corrected, k, &xs, level, whole)
+}
+
+fn curve_at(
+    f: &Additive,
+    coefficients: &[f64],
+    k: usize,
+    xs: &[f64],
+    level: f64,
+    whole: bool,
+) -> Result<Band, Error>
+    uses alloc
+{
+    let b = block_of(&f, k)?;
+    let good = match b.kind {
+        TermKind::Line => true,
+        TermKind::Curve => true,
+        _ => false,
+    };
+    if !good {
+        return Err(Error::Domain);
+    }
+    let mut rows = table(xs.len(), f.variables)?;
+    for i in 0..xs.len() {
+        write(&mut rows, i, f.variables, b.first.variable, xs[i]);
+        if b.category != NONE {
+            write(&mut rows, i, f.variables, b.category, b.level as% f64);
+        }
+    }
+    band_of(&f, &coefficients, b, &rows, level, whole)
+}
+
+pub fn surface(f: &Additive, k: usize, xs: &[f64], ys: &[f64], level: f64, whole: bool) -> Result<
+    Band,
+    Error,
+> {
+    let b = block_of(&f, k)?;
+    let good = match b.kind {
+        TermKind::Surface => true,
+        _ => false,
+    };
+    if !good {
+        return Err(Error::Domain);
+    }
+    if xs.len() != ys.len() {
+        return Err(Error::Shape);
+    }
+    let mut rows = table(xs.len(), f.variables)?;
+    for i in 0..xs.len() {
+        write(&mut rows, i, f.variables, b.first.variable, xs[i]);
+        write(&mut rows, i, f.variables, b.second.variable, cell(&ys, i));
+    }
+    band_of(&f, &f.coefficients, b, &rows, level, whole)
+}
+
+pub fn levels(f: &Additive, k: usize, level: f64, whole: bool) -> Result<Band, Error> {
+    let b = block_of(&f, k)?;
+    let good = match b.kind {
+        TermKind::Groups => true,
+        _ => false,
+    };
+    if !good {
+        return Err(Error::Domain);
+    }
+    let mut rows = table(b.levels, f.variables)?;
+    for i in 0..b.levels {
+        write(&mut rows, i, f.variables, b.category, i as% f64);
+    }
+    band_of(&f, &f.coefficients, b, &rows, level, whole)
+}

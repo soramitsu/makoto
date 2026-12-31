@@ -1,0 +1,288 @@
+use ml_vec::filled;
+
+/// Room for the heights of `EXACT` events, both ends of as many pieces and all crossings of these.
+const CUTS: usize = 640;
+
+pub fn room() -> Result<Work, Error> {
+    let cuts = filled(CUTS, 0.0)?;
+    let marks = filled(EXACT, Cross { x: 0.0, turn: 0 })?;
+    let grid = filled(GRID, 0i32)?;
+    let lines = filled(LINES, 0i32)?;
+    Ok(Work { cuts: cuts, marks: marks, grid: grid, lines: lines })
+}
+
+pub fn inside(odd: bool, turn: i32) -> bool {
+    if odd {
+        return ((turn as% u32) & 1) == 1;
+    }
+    turn != 0
+}
+
+pub fn side(odd: bool, base: i32, events: &[Event]) -> f64 {
+    let mut turn = base;
+    let mut from: f64 = 0.0;
+    let mut sum: f64 = 0.0;
+    for i in 0..events.len() {
+        if inside(odd, turn) {
+            sum += events[i].y - from;
+        }
+        from = events[i].y;
+        turn = turn +% events[i].turn;
+    }
+    if inside(odd, turn) {
+        sum += 1.0 - from;
+    }
+    sum
+}
+
+pub fn area(odd: bool, base: i32, events: &[Event], pieces: &[Piece], w: &mut Work) -> f64 {
+    if pieces.len() == 1 && events.len() == 0 {
+        return single(odd, base, pieces[0]);
+    }
+    if pieces.len() > EXACT || events.len() > EXACT {
+        return measured(odd, base, &events, &pieces, &mut w.lines, &mut w.grid);
+    }
+    let n = heights(&events, &pieces, &mut w.cuts);
+    sort(&mut w.cuts, n);
+    strips(odd, base, &events, &pieces, &w.cuts, n, &mut w.marks)
+}
+
+fn turn_of(p: Piece) -> i32 {
+    if (p.tag & 1) == 1 { -1 } else { 1 }
+}
+
+/// One edge in a pixel with one winding number down its left side.
+fn single(odd: bool, base: i32, p: Piece) -> f64 {
+    let beyond = (p.yb - p.ya) * (1.0 - 0.5 * (p.xa + p.xb));
+    let left = inside(odd, base);
+    let right = inside(odd, base +% turn_of(p));
+    if left { if right { 1.0 } else { 1.0 - beyond } } else { if right { beyond } else { 0.0 } }
+}
+
+fn set(cuts: &mut [f64], n: usize, y: f64) -> usize {
+    if cuts.len() > 1 && n < cuts.len() - 1 && y > 0.0 && y < 1.0 {
+        cuts[n] = y;
+        return n + 1;
+    }
+    n
+}
+
+/// Collect the heights within the pixel at which the order of the edges can change.
+fn heights(events: &[Event], pieces: &[Piece], cuts: &mut [f64]) -> usize {
+    let mut n: usize = 0;
+    for i in 0..events.len() {
+        n = set(&mut cuts, n, events[i].y);
+    }
+    for i in 0..pieces.len() {
+        let p = pieces[i];
+        n = set(&mut cuts, n, p.ya);
+        n = set(&mut cuts, n, p.yb);
+        for j in 0..i {
+            let y = crossing(p, pieces[j]);
+            n = set(&mut cuts, n, y);
+        }
+    }
+    n
+}
+
+/// The horizontal place of an edge at a height between its ends.
+fn at(p: Piece, y: f64) -> f64 {
+    p.xa + (y - p.ya) * ((p.xb - p.xa) / (p.yb - p.ya))
+}
+
+/// The height at which two edges cross, or 0 if they do not.
+fn crossing(p: Piece, q: Piece) -> f64 {
+    let from = if p.ya > q.ya { p.ya } else { q.ya };
+    let to = if p.yb < q.yb { p.yb } else { q.yb };
+    if !(from < to) {
+        return 0.0;
+    }
+    let first = at(p, from) - at(q, from);
+    let last = at(p, to) - at(q, to);
+    if (first < 0.0 && last > 0.0) || (first > 0.0 && last < 0.0) {
+        return from + (to - from) * (first / (first - last));
+    }
+    0.0
+}
+
+/// Sort `v[0..n]` upward. Most lists have a few entries.
+fn sort(v: &mut [f64], n: usize) {
+    if n > v.len() {
+        return;
+    }
+    let mut gap: usize = if n > 24 { 57 } else { 1 };
+    while gap > 0
+        invariant n <= v.len()
+        decreases gap
+    {
+        for i in 0..n
+            invariant n <= v.len()
+        {
+            let x = v[i];
+            let mut k = i;
+            while k >= gap && gap > 0 && k < n && v[k - gap] > x
+                invariant n <= v.len()
+                invariant i < n
+                invariant k <= i
+                decreases k
+            {
+                v[k] = v[k - gap];
+                k = k - gap;
+            }
+            v[k] = x;
+        }
+        gap = if gap > 23 {
+            23
+        } else {
+            if gap > 10 { 10 } else { if gap > 4 { 4 } else { if gap > 1 { 1 } else { 0 } } }
+        };
+    }
+}
+
+/// The sum over the strips between the heights `cuts[0..n]`.
+fn strips(
+    odd: bool,
+    base: i32,
+    events: &[Event],
+    pieces: &[Piece],
+    cuts: &[f64],
+    n: usize,
+    marks: &mut [Cross],
+) -> f64 {
+    let mut sum: f64 = 0.0;
+    let mut from: f64 = 0.0;
+    let mut turn = base;
+    let mut next: usize = 0;
+    for i in 0..cuts.len() {
+        if i > n {
+            return sum;
+        }
+        let to: f64 = if i < n && i < cuts.len() { cuts[i] } else { 1.0 };
+        if from < to {
+            while next < events.len() && events[next].y <= from
+                decreases events.len() - next
+            {
+                turn = turn +% events[next].turn;
+                next = next + 1;
+            }
+            let k = crossed(&pieces, from, to, &mut marks);
+            sum += (to - from) * width(odd, turn, &marks, k);
+            from = to;
+        }
+    }
+    sum
+}
+
+/// Where the edges that pass through the strip cross its middle, from left to right.
+fn crossed(pieces: &[Piece], from: f64, to: f64, marks: &mut [Cross]) -> usize {
+    let mut k: usize = 0;
+    let middle = 0.5 * (from + to);
+    for i in 0..pieces.len()
+        invariant k <= i
+    {
+        let p = pieces[i];
+        if p.ya <= from && p.yb >= to && k < marks.len() {
+            let x = at(p, middle);
+            let mut j = k;
+            while j > 0 && marks[j - 1].x > x
+                invariant j <= k && k < marks.len()
+                decreases j
+            {
+                marks[j] = marks[j - 1];
+                j = j - 1;
+            }
+            marks[j] = Cross { x: x, turn: turn_of(p) };
+            k = k + 1;
+        }
+    }
+    k
+}
+
+/// How much of a line across the pixel is inside.
+fn width(odd: bool, base: i32, marks: &[Cross], k: usize) -> f64 {
+    let mut turn = base;
+    let mut from: f64 = 0.0;
+    let mut sum: f64 = 0.0;
+    for i in 0..k {
+        if i < marks.len() {
+            let x = marks[i].x;
+            if inside(odd, turn) {
+                sum += x - from;
+            }
+            from = x;
+            turn = turn +% marks[i].turn;
+        }
+    }
+    if inside(odd, turn) {
+        sum += 1.0 - from;
+    }
+    sum
+}
+
+fn measured(
+    odd: bool,
+    base: i32,
+    events: &[Event],
+    pieces: &[Piece],
+    lines: &mut [i32],
+    grid: &mut [i32],
+) -> f64 {
+    let mut turn = base;
+    let mut next: usize = 0;
+    for j in 0..lines.len() {
+        let y = (j as% f64 + 0.5) / 32.0;
+        while next < events.len() && events[next].y <= y
+            decreases events.len() - next
+        {
+            turn = turn +% events[next].turn;
+            next = next + 1;
+        }
+        lines[j] = turn;
+    }
+    for i in 0..pieces.len() {
+        let p = pieces[i];
+        // The lines from the first at or below the upper end to the last above the lower end.
+        let first = f64_ceil(p.ya * 32.0 - 0.5) as% usize;
+        let last = f64_ceil(p.yb * 32.0 - 0.5) as% usize;
+        if first < last && last <= LINES {
+            for j in first..last {
+                let x = at(p, (j as% f64 + 0.5) / 32.0);
+                let k = (x * 64.0 + 0.5) as% usize;
+                if k < STEPS {
+                    note(&mut grid, j * STEPS + k, turn_of(p));
+                }
+            }
+        }
+    }
+    settle(odd, &mut lines, &mut grid)
+}
+
+fn note(grid: &mut [i32], i: usize, turn: i32) {
+    if i < grid.len() {
+        grid[i] = grid[i] +% turn;
+    }
+}
+
+pub fn settle(odd: bool, lines: &mut [i32], grid: &mut [i32]) -> f64 {
+    let mut full: usize = 0;
+    if lines.len() != LINES || grid.len() != GRID {
+        return 0.0;
+    }
+    for j in 0..LINES
+        invariant lines.len() == LINES && grid.len() == GRID
+    {
+        let mut turn = lines[j];
+        for k in 0..STEPS
+            invariant grid.len() == GRID
+            invariant j < LINES
+        {
+            turn = turn +% grid[j * STEPS + k];
+            grid[j * STEPS + k] = 0;
+            if inside(odd, turn) {
+                full = full +% 1;
+            }
+        }
+        lines[j] = turn;
+    }
+    full as% f64 / 2048.0
+}

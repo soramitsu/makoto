@@ -1,0 +1,368 @@
+use ml_buffer::Buffer;
+use ml_category::Category;
+use ml_table::{
+    Values,
+    boolean_column,
+    category,
+    find,
+    fitted,
+    index,
+    integer_column,
+    real_column,
+    sealed,
+    text_column,
+};
+use ml_table_columns::{distinct_names, numbers, others};
+use ml_table_group::{Groups, crossed, members, ranked};
+use ml_table_rows::{copied_mask, gather, narrowed, take};
+use ml_texts::{Texts, append, none, same, span};
+use ml_vec::{copied, extend, filled, push};
+
+/// The elements of `a` and then those of `b`.
+fn both<T: Copy>(a: &[T], b: &[T]) -> Result<Vec<T>, Error>
+    uses alloc
+    ensures match result {
+        Ok(v) => v.len() == a.len() + b.len(),
+        Err(_) => true,
+    }
+{
+    let mut out: Vec<T> = copied(&a)?;
+    extend(&mut out, &b)?;
+    Ok(out)
+}
+
+fn same_labels(a: &Texts, b: &Texts) -> bool {
+    if a.spans.len() != b.spans.len() {
+        return false;
+    }
+    for i in 0..a.spans.len() {
+        if !same(&a, i, &b, i) {
+            return false;
+        }
+    }
+    true
+}
+
+/// Append the texts of a column, with an empty one for a missing cell.
+fn put_texts(out: &mut Texts, c: &Column) -> Result<bool, Error>
+    uses alloc
+{
+    for i in 0..c.valid.len() {
+        let mut from = ml_text::Span { start: 0, end: 0 };
+        match c.values {
+            Values::Text(x) => {
+                if c.valid[i] {
+                    from = span(&x, i);
+                }
+                append(&mut out, &x.bytes[from.start..from.end])?;
+            }
+            Values::Category(k) => {
+                if c.valid[i] && i < k.codes.len() {
+                    from = span(&k.labels, k.codes[i] as usize);
+                }
+                append(&mut out, &k.labels.bytes[from.start..from.end])?;
+            }
+            _ => {
+                return Ok(false);
+            }
+        }
+    }
+    Ok(true)
+}
+
+fn stacked_texts(name: Vec<u8>, a: &Column, b: &Column, valid: Vec<bool>) -> Result<Column, Error>
+    uses alloc
+{
+    let mut x = none();
+    let first = put_texts(&mut x, &a)?;
+    let second = put_texts(&mut x, &b)?;
+    if !first || !second || x.spans.len() != valid.len() || !ml_texts::checked(&x) {
+        return Err(Error::Domain);
+    }
+    Ok(text_column(name, x, valid))
+}
+
+fn stacked_numbers(name: Vec<u8>, a: &Column, b: &Column, valid: Vec<bool>) -> Result<Column, Error>
+    uses alloc
+{
+    let x = numbers(&a)?;
+    let y = numbers(&b)?;
+    let z = both(&x, &y)?;
+    if z.len() != valid.len() {
+        return Err(Error::Shape);
+    }
+    Ok(real_column(name, z, valid))
+}
+
+/// Whether a column holds numbers, which truth values are not here.
+fn numeric(c: &Column) -> bool {
+    match c.values {
+        Values::Real(_) => true,
+        Values::Integer(_) => true,
+        _ => false,
+    }
+}
+
+/// Stack two columns of the same kind without a change of it, or return `None`.
+fn alike(a: &Column, b: &Column, valid: &[bool]) -> Result<Option<Column>, Error>
+    uses alloc
+{
+    let mask = copied_mask(&valid)?;
+    let name = copied(&a.name)?;
+    match a.values {
+        Values::Integer(x) => match b.values {
+            Values::Integer(y) => {
+                let z = both(&x, &y)?;
+                if z.len() != mask.len() {
+                    return Err(Error::Shape);
+                }
+                Ok(Some(integer_column(name, z, mask)))
+            }
+            _ => Ok(None),
+        },
+        Values::Boolean(x) => match b.values {
+            Values::Boolean(y) => {
+                let z = both_masks(&x, &y)?;
+                if z.len() != mask.len() {
+                    return Err(Error::Shape);
+                }
+                Ok(Some(boolean_column(name, z, mask)))
+            }
+            _ => Ok(None),
+        },
+        Values::Category(x) => match b.values {
+            Values::Category(y) => {
+                if !same_labels(&x.labels, &y.labels) {
+                    return Ok(None);
+                }
+                let z = both(&x.codes, &y.codes)?;
+                let all = ml_vec::identity(x.labels.spans.len())?;
+                let labels = ml_texts::picked(&x.labels, &all)?;
+                let c = category(name, Category { codes: z, labels: labels }, mask)?;
+                Ok(Some(c))
+            }
+            _ => Ok(None),
+        },
+        _ => Ok(None),
+    }
+}
+
+fn put_masks(a: &[bool], b: &[bool], out: &mut [bool])
+    ensures out.len() == old(out).len()
+{
+    for i in 0..out.len()
+        invariant out.len() == old(out).len()
+    {
+        let j: usize = i -% a.len();
+        out[i] = if i < a.len() { a[i] } else { j < b.len() && b[j] };
+    }
+}
+
+/// The masks of both columns, one after the other.
+fn both_masks(a: &[bool], b: &[bool]) -> Result<Vec<bool>, Error>
+    uses alloc
+    ensures match result {
+        Ok(v) => v.len() == a.len() + b.len(),
+        Err(_) => true,
+    }
+{
+    if a.len() > usize::MAX - b.len() {
+        return Err(Error::Limit);
+    }
+    let mut out = filled(a.len() + b.len(), false)?;
+    put_masks(&a, &b, &mut out);
+    Ok(out)
+}
+
+pub fn stacked(a: &Column, b: &Column) -> Result<Column, Error> {
+    let valid = both_masks(&a.valid, &b.valid)?;
+    let rows: usize = valid.len();
+    let c = piled(&a, &b, valid)?;
+    fitted(c, rows)
+}
+
+fn piled(a: &Column, b: &Column, valid: Vec<bool>) -> Result<Column, Error>
+    uses alloc
+{
+    match alike(&a, &b, &valid)? {
+        Some(c) => Ok(c),
+        None => {
+            let name = copied(&a.name)?;
+            if numeric(&a) && numeric(&b) {
+                stacked_numbers(name, &a, &b, valid)
+            } else {
+                stacked_texts(name, &a, &b, valid)
+            }
+        }
+    }
+}
+
+/// The groups of the keys over the rows of `a` and then those of `b`, and which rows have all
+/// keys.
+struct Matched {
+    groups: Groups,
+    present: Vec<bool>,
+}
+
+fn matched(a: &Table, b: &Table, a_keys: &[usize], b_keys: &[usize]) -> Result<Matched, Error>
+    uses alloc
+{
+    if a_keys.len() != b_keys.len() {
+        return Err(Error::Shape);
+    }
+    if a_keys.len() == 0 || a_keys[0] >= a.columns.len() || b_keys[0] >= b.columns.len() {
+        return Err(Error::Domain);
+    }
+    let first = stacked(&a.columns[a_keys[0]], &b.columns[b_keys[0]])?;
+    let mut g = ranked(&first)?;
+    let mut present = copied_mask(&first.valid)?;
+    for i in 1..a_keys.len()
+        invariant a_keys.len() == b_keys.len()
+    {
+        let j: usize = a_keys[i];
+        let k: usize = b_keys[i];
+        if j >= a.columns.len() || k >= b.columns.len() {
+            return Err(Error::Domain);
+        }
+        let c = stacked(&a.columns[j], &b.columns[k])?;
+        let next = ranked(&c)?;
+        g = crossed(&g, &next)?;
+        present = narrowed(&present, &c.valid)?;
+    }
+    Ok(Matched { groups: g, present: present })
+}
+
+/// The rows of both tables that go together. A right row of `usize::MAX` is a missing one.
+struct Pairs {
+    left: Vec<usize>,
+    right: Vec<usize>,
+}
+
+fn pairs(m: &Matched, rows: usize, how: Join) -> Result<Pairs, Error>
+    uses alloc
+{
+    let by_group = members(&m.groups)?;
+    let mut out = Pairs { left: vec_new(), right: vec_new() };
+    for r in 0..rows {
+        let mut found = false;
+        if r < m.present.len() && r < m.groups.codes.len() && m.present[r] {
+            let g: usize = m.groups.codes[r];
+            let part = bounds(&by_group.starts, g, by_group.rows.len());
+            found = pair_group(&mut out, r, &by_group.rows[part.start..part.end], rows)?;
+        }
+        let all = match how {
+            Join::Left => true,
+            Join::Inner => false,
+        };
+        if !found && all {
+            push(&mut out.left, r)?;
+            push(&mut out.right, usize::MAX)?;
+        }
+    }
+    Ok(out)
+}
+
+/// The entries of group `g`, as a range below `n`.
+fn bounds(starts: &[usize], g: usize, n: usize) -> ml_text::Span
+    ensures result.start <= result.end && result.end <= n
+{
+    if g < starts.len() && g + 1 < starts.len() {
+        let from: usize = starts[g];
+        let to: usize = starts[g + 1];
+        if from <= to && to <= n {
+            return ml_text::Span { start: from, end: to };
+        }
+    }
+    ml_text::Span { start: 0, end: 0 }
+}
+
+/// Pair row `r` with the rows of `group` from `rows` on, which are those of the right table.
+fn pair_group(out: &mut Pairs, r: usize, group: &[usize], rows: usize) -> Result<bool, Error>
+    uses alloc
+{
+    let mut found = false;
+    // The left rows of a group come first and may be many, so they are skipped by halving.
+    let mut low: usize = 0;
+    let mut high: usize = group.len();
+    while low < high
+        invariant low <= high && high <= group.len()
+        decreases high - low
+    {
+        let middle: usize = low + (high - low) / 2;
+        if group[middle] < rows {
+            low = middle + 1;
+        } else {
+            high = middle;
+        }
+    }
+    for i in low..group.len() {
+        let s: usize = group[i];
+        if s >= rows {
+            push(&mut out.left, r)?;
+            push(&mut out.right, s - rows)?;
+            found = true;
+        }
+    }
+    Ok(found)
+}
+
+/// Append the columns of `b` at `columns` with new names where `out` has them already.
+fn add_right(out: &mut Table, b: &Table, columns: &[usize], rows: &[usize]) -> Result<(), Error>
+    uses alloc
+{
+    for i in 0..columns.len() {
+        let c: usize = columns[i];
+        if c >= b.columns.len() {
+            return Err(Error::Domain);
+        }
+        let mut d = gather(&b.columns[c], &rows)?;
+        let taken = match find(&out, &d.name) {
+            Some(_) => true,
+            None => false,
+        };
+        if taken {
+            let mut n = Buffer::new();
+            n.text(&d.name);
+            n.text("_right");
+            let name = n.finish()?;
+            d.name = name;
+        }
+        push(&mut out.columns, d)?;
+    }
+    Ok(())
+}
+
+pub fn join(a: &Table, b: &Table, a_keys: &[usize], b_keys: &[usize], how: Join) -> Result<
+    Table,
+    Error,
+> {
+    let m = matched(&a, &b, &a_keys, &b_keys)?;
+    let p = pairs(&m, a.rows, how)?;
+    let rest = others(&b, &b_keys)?;
+    let mut out = take(&a, &p.left)?;
+    add_right(&mut out, &b, &rest, &p.right)?;
+    sealed(out)
+}
+
+/// Append the columns of `a` with the rows of `b` under them.
+fn append_columns(a: &Table, b: &Table, out: &mut Vec<Column>) -> Result<(), Error>
+    uses alloc
+{
+    for i in 0..a.columns.len() {
+        let k = index(&b, &a.columns[i].name)?;
+        let c = stacked(&a.columns[i], &b.columns[k])?;
+        push(&mut out, c)?;
+    }
+    Ok(())
+}
+
+pub fn append_rows(a: &Table, b: &Table) -> Result<Table, Error> {
+    let same_width = a.columns.len() == b.columns.len();
+    if !same_width || !distinct_names(&a) || !distinct_names(&b) {
+        return Err(Error::Domain);
+    }
+    let mut out: Vec<Column> = vec_new();
+    append_columns(&a, &b, &mut out)?;
+    let rows: usize = if out.len() > 0 { out[0].valid.len() } else { 0 };
+    sealed(Table { rows: rows, columns: out })
+}

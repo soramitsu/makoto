@@ -1,0 +1,361 @@
+use ml_infer::{Caution, Effect, Kind, Reference, blank, options};
+use ml_infer_tail::{chi_squared, put};
+use ml_real::{NAN, frexp, is_finite, power_of_two};
+use ml_stats_category::is_table;
+use ml_stats_kendall::exact;
+use ml_stats_sums::{ZERO, collect, difference, larger, number, plain, settled};
+use ml_sum::{Pair, accumulate, pair_add, pair_div, pair_mul, pair_sqrt};
+use ml_vec::{copied, filled};
+
+/// The largest number of observations plus 1. Products of two counts stay below 2^64.
+const LIMIT: usize = 0x100000000;
+
+/// How many expected counts there are, and how many are small.
+struct Sizes {
+    cells: usize,
+    below_five: usize,
+    below_one: usize,
+}
+
+fn weigh(s: &mut Sizes, e: f64) {
+    s.cells = s.cells +% 1;
+    if e < 5.0 {
+        s.below_five = s.below_five +% 1;
+    }
+    if e < 1.0 {
+        s.below_one = s.below_one +% 1;
+    }
+}
+
+fn caution(s: &Sizes) -> Caution {
+    if s.below_one > 0 || s.below_five *% 5 > s.cells {
+        return Caution::SmallExpected;
+    }
+    Caution::Clear
+}
+
+fn no_sizes() -> Sizes {
+    Sizes { cells: 0, below_five: 0, below_one: 0 }
+}
+
+fn root(p: Pair) -> f64 {
+    if !(p.hi > 0.0) {
+        return 0.0;
+    }
+    let r = pair_sqrt(p);
+    r.hi + r.lo
+}
+
+/// A result with the statistic `x` before it is rounded.
+fn judged(kind: Kind, x: Pair, df: usize) -> Test {
+    let mut r = blank(kind, options());
+    let d = df as% f64;
+    r.reference = Reference::ChiSquared;
+    r.level = NAN;
+    r.statistic = x.hi + x.lo;
+    r.df = d;
+    put(&mut r, chi_squared(x, d));
+    r
+}
+
+/// The sum of the counts, or `LIMIT` when it is at least that.
+fn total(counts: &[usize]) -> usize {
+    let mut n: usize = 0;
+    for i in 0..counts.len() {
+        if counts[i] >= LIMIT {
+            return LIMIT;
+        }
+        n = n +% counts[i];
+        if n >= LIMIT {
+            return LIMIT;
+        }
+    }
+    n
+}
+
+pub fn fit(counts: &[usize], shares: &[f64], fitted: usize) -> Result<Test, Error> {
+    if counts.len() != shares.len() {
+        return Err(Error::Shape);
+    }
+    let n = total(&counts);
+    if n == LIMIT {
+        return Err(Error::Limit);
+    }
+    let mut most = 0.0;
+    for i in 0..shares.len() {
+        let w = shares[i];
+        if !is_finite(w) || w < 0.0 || (w == 0.0 && i < counts.len() && counts[i] > 0) {
+            return Err(Error::Domain);
+        }
+        most = larger(most, w);
+    }
+    if n == 0 {
+        return Err(Error::Domain);
+    }
+    // In a unit near the largest share the products stay in range.
+    let factor = power_of_two(0 -% frexp(most).exponent);
+    let mut sum = ZERO;
+    for i in 0..shares.len() {
+        accumulate(&mut sum, shares[i] * factor);
+    }
+    let whole = settled(sum);
+    let size = number(n);
+    let mut x = ZERO;
+    let mut sizes = no_sizes();
+    for i in 0..shares.len() {
+        let w = shares[i] * factor;
+        if w > 0.0 && i < counts.len() {
+            let e = pair_div(pair_mul(size, plain(w)), whole);
+            weigh(&mut sizes, e.hi);
+            let d = difference(number(counts[i]), e);
+            collect(&mut x, pair_div(pair_mul(d, d), e));
+        }
+    }
+    if fitted >= sizes.cells || sizes.cells -% fitted < 2 {
+        return Err(Error::Domain);
+    }
+    let statistic = settled(x);
+    let mut r = judged(Kind::ChiSquaredFit, statistic, sizes.cells -% fitted -% 1);
+    r.effect = root(pair_div(statistic, size));
+    r.effect_kind = Effect::CohenW;
+    r.first = n;
+    r.groups = sizes.cells;
+    r.caution = caution(&sizes);
+    Ok(r)
+}
+
+pub fn fit_equal(counts: &[usize]) -> Result<Test, Error> {
+    let shares = filled(counts.len(), 1.0)?;
+    fit(&counts, &shares, 0)
+}
+
+fn occupied(v: &[usize]) -> usize {
+    let mut n: usize = 0;
+    for i in 0..v.len() {
+        if v[i] > 0 {
+            n = n +% 1;
+        }
+    }
+    n
+}
+
+/// `count * n - row total * column total`, which is exact because all are below 2^32.
+fn excess(count: usize, n: usize, row: usize, col: usize) -> Pair {
+    let seen = (count as% u64) *% (n as% u64);
+    let mean = (row as% u64) *% (col as% u64);
+    if seen >= mean {
+        return exact(seen -% mean);
+    }
+    let p = exact(mean -% seen);
+    Pair { hi: -p.hi, lo: -p.lo }
+}
+
+fn checked(t: &Contingency) -> Result<(), Error> {
+    if !is_table(&t) {
+        return Err(Error::Shape);
+    }
+    if t.used == 0 {
+        return Err(Error::Domain);
+    }
+    Ok(())
+}
+
+/// The statistic, and the one with the correction.
+struct Squares {
+    plain: Pair,
+    corrected: Pair,
+}
+
+fn squares(t: &Contingency, sizes: &mut Sizes) -> Squares {
+    let n = number(t.used);
+    let mut s = ZERO;
+    let mut c = ZERO;
+    let mut at: usize = 0;
+    for i in 0..t.row_totals.len() {
+        for j in 0..t.col_totals.len() {
+            let row = t.row_totals[i];
+            let col = t.col_totals[j];
+            if row > 0 && col > 0 && at < t.counts.len() {
+                // Everything here is `n` times as large, and at the end divided by `n^2 e`.
+                let mean = exact((row as% u64) *% (col as% u64));
+                weigh(&mut sizes, pair_div(mean, n).hi);
+                let mut d = excess(t.counts[at], t.used, row, col);
+                collect(&mut s, pair_div(pair_mul(d, d), mean));
+                if d.hi < 0.0 {
+                    d = Pair { hi: -d.hi, lo: -d.lo };
+                }
+                let less = difference(d, plain(0.5 * n.hi));
+                if less.hi > 0.0 {
+                    collect(&mut c, pair_div(pair_mul(less, less), mean));
+                }
+            }
+            at = at +% 1;
+        }
+    }
+    Squares { plain: pair_div(settled(s), n), corrected: pair_div(settled(c), n) }
+}
+
+pub fn independence(t: &Contingency, continuity: bool) -> Result<Test, Error> {
+    checked(&t)?;
+    let rows = occupied(&t.row_totals);
+    let cols = occupied(&t.col_totals);
+    if rows < 2 || cols < 2 {
+        return Err(Error::Domain);
+    }
+    let mut sizes = no_sizes();
+    let s = squares(&t, &mut sizes);
+    let corrected = continuity && rows == 2 && cols == 2;
+    let x = if corrected { s.corrected } else { s.plain };
+    let mut r = judged(Kind::ChiSquaredIndependence, x, (rows -% 1) *% (cols -% 1));
+    let least = if rows < cols { rows -% 1 } else { cols -% 1 };
+    r.effect = root(pair_div(s.plain, pair_mul(number(t.used), number(least))));
+    r.effect_kind = Effect::CramerV;
+    r.first = t.used;
+    r.groups = sizes.cells;
+    r.missing = t.missing;
+    r.continuity = corrected;
+    r.caution = caution(&sizes);
+    Ok(r)
+}
+
+fn add_at(v: &mut [usize], i: usize, x: usize)
+    ensures v.len() == old(v).len()
+{
+    if i < v.len() {
+        v[i] = v[i] +% x;
+    }
+}
+
+fn totals(counts: &[usize], row_totals: &mut [usize], col_totals: &mut [usize])
+    ensures row_totals.len() == old(row_totals).len()
+    ensures col_totals.len() == old(col_totals).len()
+{
+    let cols = col_totals.len();
+    let mut i: usize = 0;
+    let mut j: usize = 0;
+    for at in 0..counts.len()
+        invariant row_totals.len() == old(row_totals).len()
+        invariant col_totals.len() == old(col_totals).len()
+    {
+        add_at(&mut row_totals, i, counts[at]);
+        add_at(&mut col_totals, j, counts[at]);
+        j = j +% 1;
+        if j >= cols {
+            j = 0;
+            i = i +% 1;
+        }
+    }
+}
+
+pub fn tabulated(counts: &[usize], rows: usize, cols: usize) -> Result<Contingency, Error> {
+    let size: usize = match ml_vec::product(rows, cols) {
+        Some(s) => s,
+        None => {
+            return Err(Error::Limit);
+        }
+    };
+    if counts.len() != size {
+        return Err(Error::Shape);
+    }
+    let n = total(&counts);
+    if n == LIMIT {
+        return Err(Error::Limit);
+    }
+    let mut row_totals = filled(rows, 0usize)?;
+    let mut col_totals = filled(cols, 0usize)?;
+    totals(&counts, &mut row_totals, &mut col_totals);
+    let v = copied(&counts)?;
+    let t = Contingency {
+        counts: v,
+        rows: rows,
+        cols: cols,
+        row_totals: row_totals,
+        col_totals: col_totals,
+        used: n,
+        missing: 0,
+    };
+    proof {
+        assert sized(t, rows as int, cols as int);
+    }
+    Ok(t)
+}
+
+/// What a cell of a table is turned into.
+#[derive(Copy)]
+enum Cell {
+    Expected,
+    Residual,
+    Adjusted,
+}
+
+fn cell(count: usize, n: usize, row: usize, col: usize, what: Cell) -> f64 {
+    let mean = exact((row as% u64) *% (col as% u64));
+    let size = number(n);
+    match what {
+        Cell::Expected => {
+            let e = pair_div(mean, size);
+            e.hi + e.lo
+        }
+        Cell::Residual => over_root(excess(count, n, row, col), pair_mul(mean, size)),
+        Cell::Adjusted => {
+            let rest = exact((n -% row) as% u64 *% ((n -% col) as% u64));
+            over_root(excess(count, n, row, col), pair_div(pair_mul(mean, rest), size))
+        }
+    }
+}
+
+/// `d / sqrt(square)`.
+fn over_root(d: Pair, square: Pair) -> f64 {
+    if !(square.hi > 0.0) {
+        return NAN;
+    }
+    let q = pair_div(d, pair_sqrt(square));
+    q.hi + q.lo
+}
+
+fn fill(
+    v: &mut [f64],
+    counts: &[usize],
+    row_totals: &[usize],
+    col_totals: &[usize],
+    n: usize,
+    what: Cell,
+)
+    ensures v.len() == old(v).len()
+{
+    let mut i: usize = 0;
+    let mut j: usize = 0;
+    for at in 0..counts.len()
+        invariant v.len() == old(v).len()
+    {
+        if at < v.len() && i < row_totals.len() && j < col_totals.len() {
+            v[at] = cell(counts[at], n, row_totals[i], col_totals[j], what);
+        }
+        j = j +% 1;
+        if j >= col_totals.len() {
+            j = 0;
+            i = i +% 1;
+        }
+    }
+}
+
+fn cells(t: &Contingency, what: Cell) -> Result<Vec<f64>, Error>
+    uses alloc
+    ensures match result {
+        Ok(v) => v.len() == t.counts.len(),
+        Err(_) => true,
+    }
+{
+    checked(&t)?;
+    let mut v = filled(t.counts.len(), 0.0)?;
+    fill(&mut v, &t.counts, &t.row_totals, &t.col_totals, t.used, what);
+    Ok(v)
+}
+
+pub fn expected(t: &Contingency) -> Result<Vec<f64>, Error> {
+    cells(&t, Cell::Expected)
+}
+
+pub fn residuals(t: &Contingency, adjusted: bool) -> Result<Vec<f64>, Error> {
+    cells(&t, if adjusted { Cell::Adjusted } else { Cell::Residual })
+}

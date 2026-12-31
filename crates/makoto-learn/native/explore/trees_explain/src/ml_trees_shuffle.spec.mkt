@@ -1,0 +1,73 @@
+use ml_error::Error;
+use ml_matrix::Matrix;
+use ml_random::Rng;
+use ml_trees_model::Model;
+
+/// The importance of a column by permutation (Breiman): how much the error of a model rises
+/// when the values of the column are put in a random order and all others stay.
+///
+/// On training rows this says what the model uses, and on other rows what helps it to
+/// generalize. A column that the model does not use has exactly 0. When two columns carry the
+/// same information, a model can do with one of them, and each may look unimportant alone.
+
+/// The error that is measured, a weighted mean over the rows.
+#[derive(Copy)]
+pub enum Measure {
+    /// `(y - p)^2` and `|y - p|`, for numbers.
+    Squared,
+    Absolute,
+    /// 1 when the class with the largest probability, the lowest among equals, is not the
+    /// row's, and 0 otherwise.
+    Wrong,
+    /// `-ln p` for the probability `p` of the class of the row, or `53 ln 2` when `p` is below
+    /// 2^-53.
+    LogLoss,
+}
+
+pub struct Shuffled {
+    /// The error on the data as they are.
+    pub base: f64,
+    pub repeats: usize,
+    /// The rise of the error for each column and each repeat: `repeats` numbers for column 0,
+    /// then those for column 1, and so on.
+    pub rises: Vec<f64>,
+    /// Their mean for each column, and their standard deviation with the divisor `repeats - 1`,
+    /// which is NaN for one repeat. The standard error of the mean is the latter divided by the
+    /// root of `repeats`. It tells how much the shuffles vary, and not the data.
+    pub mean: Vec<f64>,
+    pub spread: Vec<f64>,
+}
+
+/// The error of the predictions `p` for the targets `y`, or for labels as numbers. `weights` is
+/// empty for weights of 1. `Error::Shape` when the sizes do not go together, and
+/// `Error::Domain` for a label without a column.
+pub fn error_of(measure: Measure, p: &Matrix, y: &[f64], weights: &[f64]) -> Result<f64, Error>;
+
+/// Shuffle every column of `x` in turn, `repeats` times, for a model of numbers and the
+/// measures `Squared` and `Absolute`.
+///
+/// One number is taken from `r`, and `ml_random::seeded` of it makes the draws: one
+/// `ml_random::permutation` of the rows for each repeat of column 0, then of column 1, and so
+/// on. Row `i` gets the value of the row at place `i` of the permutation.
+pub fn shuffle_values(
+    m: &Model,
+    x: &Matrix,
+    y: &[f64],
+    weights: &[f64],
+    measure: Measure,
+    repeats: usize,
+    r: &mut Rng,
+) -> Result<Shuffled, Error>
+    uses alloc;
+
+/// The same for a model of classes and the measures `Wrong` and `LogLoss`.
+pub fn shuffle_classes(
+    m: &Model,
+    x: &Matrix,
+    labels: &[usize],
+    weights: &[f64],
+    measure: Measure,
+    repeats: usize,
+    r: &mut Rng,
+) -> Result<Shuffled, Error>
+    uses alloc;

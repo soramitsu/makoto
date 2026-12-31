@@ -1,0 +1,74 @@
+use learn_extrema_types::{Direction, Level, Observation, Reader};
+use learn_failure::{Failure, silent};
+use ml_error::Error;
+
+/// One maximal run of consecutive times meeting an inclusive threshold.
+#[derive(Copy)]
+pub struct Excursion {
+    /// First time of the run.
+    pub start: usize,
+    /// The time after its last one. The duration in ticks is `end - start`.
+    pub end: usize,
+    /// First occurrence of the most extreme count in the run.
+    pub best: Observation,
+    /// Sum of distances from the threshold in count-ticks. A reading exactly at the threshold
+    /// contributes to duration but adds zero here.
+    pub excess: u128,
+}
+
+/// Where the runs go: the closure `emit` of Rust `excursions`, which cannot fail. A failure here
+/// ends the scan.
+pub trait ExcursionSink {
+    fn excursion(&mut self, e: Excursion) -> Result<(), Failure>
+        uses io, alloc
+        ensures match result {
+            Ok(_) => true,
+            Err(e) => silent(e),
+        };
+}
+
+/// Scan once in chronological order with constant working space. Emit each run at or above
+/// `threshold` for Max or at or below it for Min, including runs touching either end of the
+/// recording. Filter by duration in the sink.
+///
+/// An empty recording or invalid threshold fails before any read. On a failed or invalid read, only
+/// previously completed runs have been emitted.
+pub fn excursions<T: Reader, S: ExcursionSink>(
+    len: usize,
+    direction: Direction,
+    threshold: u16,
+    read: &mut T,
+    emit: &mut S,
+) -> Result<(), Failure>
+    uses io, alloc
+    ensures len == 0 ==> is_err(result);
+
+/// The last run, for examples.
+#[derive(Copy)]
+pub struct LastRun {
+    pub start: usize,
+    pub end: usize,
+}
+
+example LastRun::excursion(
+    LastRun { start: 0, end: 0 } => LastRun { start: 1, end: 3 },
+    Excursion { start: 1, end: 3, best: Observation { time: 1, count: 5 }, excess: 0 },
+) == Ok(());
+example LastRun::excursion(
+    LastRun { start: 0, end: 0 } => LastRun { start: 0, end: 0 },
+    Excursion { start: 1, end: 3, best: Observation { time: 1, count: 5 }, excess: 0 },
+) != Err(Failure { kind: Error::Memory, text: [65] });
+example excursions(
+    3,
+    Direction::Max,
+    5,
+    Level { count: 5 } => Level { count: 5 },
+    LastRun { start: 0, end: 0 } => LastRun { start: 0, end: 3 },
+) == Ok(());
+example excursions(
+    0,
+    Direction::Max,
+    5,
+    Level { count: 5 } => Level { count: 5 },
+    LastRun { start: 0, end: 0 } => LastRun { start: 0, end: 0 },
+) != Ok(());

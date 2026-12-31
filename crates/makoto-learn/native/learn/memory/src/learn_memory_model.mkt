@@ -1,0 +1,152 @@
+use learn_failure::{made, put};
+use learn_interventions::limit;
+use learn_interventions_wide::plus;
+
+impl Model {
+    pub fn predict(&self, row: &[u64]) -> Result<Option<u64>, Failure> {
+        let mut local: Vec<u64> = vec_new();
+        for i in 0..self.axes.len() {
+            if self.axes[i].column >= row.len() {
+                return Ok(None);
+            }
+            put(&mut local, row[self.axes[i].column])?;
+        }
+        self.lookup(&local)
+    }
+
+    pub fn lookup(&self, values: &[u64]) -> Result<Option<u64>, Failure> {
+        seek(&self.axes, self.output, &self.blocks, self.root, self.base, &values)
+    }
+}
+
+pub fn seek(
+    axes: &[Axis],
+    output: u32,
+    blocks: &[Block],
+    root: usize,
+    base: i128,
+    values: &[u64],
+) -> Result<Option<u64>, Failure> {
+    if output < 1 || output > 64 || !inside(&axes, &values) {
+        return Ok(None);
+    }
+    let mut lows = made(values.len(), 0u64)?;
+    let mut highs = made(values.len(), 0u64)?;
+    open(&axes, &mut highs);
+    let sum = descend(&blocks, root, base, &values, &mut lows, &mut highs);
+    Ok(ranged(sum, output))
+}
+
+/// Whether there is one value within its width for each axis.
+fn inside(axes: &[Axis], values: &[u64]) -> bool {
+    if values.len() != axes.len() {
+        return false;
+    }
+    for i in 0..axes.len() {
+        if axes[i].width < 1 || axes[i].width > 64 || values[i] > limit(axes[i].width) {
+            return false;
+        }
+    }
+    true
+}
+
+fn open(axes: &[Axis], highs: &mut [u64]) {
+    for i in 0..highs.len() {
+        if i < axes.len() {
+            highs[i] = limit(axes[i].width);
+        }
+    }
+}
+
+fn ranged(sum: Option<i128>, output: u32) -> Option<u64> {
+    let v = sum?;
+    if v < 0 || v > limit(output) as i128 {
+        return None;
+    }
+    Some(v as u64)
+}
+
+/// Follow the splits down to a block that holds the answer.
+fn descend(
+    blocks: &[Block],
+    root: usize,
+    base: i128,
+    values: &[u64],
+    lows: &mut [u64],
+    highs: &mut [u64],
+) -> Option<i128>
+    requires lows.len() == values.len() && highs.len() == values.len()
+{
+    let mut node: usize = root;
+    let mut sum: i128 = base;
+    // A split only refers to earlier blocks.
+    for steps in 0..=blocks.len()
+        invariant lows.len() == values.len() && highs.len() == values.len()
+    {
+        if node >= blocks.len() {
+            return None;
+        }
+        match blocks[node] {
+            Block::Flat => {
+                return Some(sum);
+            }
+            Block::Table(entries) => {
+                let at = address(&values, &lows, &highs)?;
+                if at >= entries.len() {
+                    return None;
+                }
+                return plus(sum, entries[at]);
+            }
+            Block::Split { axis, cut, low, high, delta } => {
+                if axis >= values.len() || low >= node || high >= node {
+                    return None;
+                }
+                let lo: u64 = lows[axis];
+                let hi: u64 = highs[axis];
+                if hi < lo || cut == 0 || cut > hi - lo {
+                    return None;
+                }
+                let pivot: u64 = lo + cut;
+                if values[axis] < pivot {
+                    highs[axis] = pivot - 1;
+                    node = low;
+                } else {
+                    lows[axis] = pivot;
+                    sum = plus(sum, delta)?;
+                    node = high;
+                }
+            }
+        }
+    }
+    None
+}
+
+/// The place of a point in the table of its box.
+fn address(values: &[u64], lows: &[u64], highs: &[u64]) -> Option<usize>
+    requires lows.len() == values.len() && highs.len() == values.len()
+{
+    let mut at: usize = 0;
+    for i in 0..values.len() {
+        let lo: u64 = lows[i];
+        let hi: u64 = highs[i];
+        let v: u64 = values[i];
+        if hi < lo || v < lo || hi - lo == u64::MAX {
+            return None;
+        }
+        at = shifted(at, (hi - lo + 1) as usize, (v - lo) as usize)?;
+    }
+    Some(at)
+}
+
+/// `at * n + v`, or `None` when it leaves the type.
+fn shifted(at: usize, n: usize, v: usize) -> Option<usize> {
+    let p: u128 = (at as u128) * (n as u128);
+    if p > usize::MAX as u128 {
+        return None;
+    }
+    let q: usize = p as usize;
+    if v > usize::MAX - q {
+        return None;
+    }
+    Some(q + v)
+}

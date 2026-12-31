@@ -1,0 +1,78 @@
+use ml_diagram_ink::tinted;
+use ml_plot_theme::{column, hue};
+use ml_real::is_finite;
+use ml_vec::{copied, push};
+
+impl Flows {
+    pub fn new() -> Flows {
+        Flows { names: vec_new(), from: vec_new(), to: vec_new(), sizes: vec_new() }
+    }
+
+    pub fn node(&mut self, name: &[u8]) -> Result<usize, Error> {
+        let n = self.names.len();
+        push(&mut self.names, copied(&name)?)?;
+        Ok(n)
+    }
+
+    pub fn flow(&mut self, from: usize, to: usize, size: f64) -> Result<(), Error> {
+        let n = self.names.len();
+        if from >= n || to >= n {
+            return Err(Error::Shape);
+        }
+        push(&mut self.from, from)?;
+        push(&mut self.to, to)?;
+        push(&mut self.sizes, size)
+    }
+}
+
+pub fn flow_options() -> FlowOptions {
+    FlowOptions {
+        theme: column(),
+        markup: false,
+        numbers: false,
+        digits: 3,
+        least: 0.7,
+        tint: Tint::From,
+        arrange: Arrange::Untangled,
+        pulled: true,
+        directed: true,
+    }
+}
+
+pub fn unit_of(f: &Flows) -> Result<f64, Error> {
+    if f.from.len() != f.sizes.len() || f.to.len() != f.sizes.len() {
+        return Err(Error::Shape);
+    }
+    let n = f.names.len();
+    let mut most: f64 = 0.0;
+    for k in 0..f.sizes.len() {
+        if f.from[k] >= n || f.to[k] >= n {
+            return Err(Error::Shape);
+        }
+        let x = f.sizes[k];
+        if !is_finite(x) || x < 0.0 {
+            return Err(Error::Domain);
+        }
+        if x > most {
+            most = x;
+        }
+    }
+    if most > 0.0 { Ok(most) } else { Err(Error::Domain) }
+}
+
+/// The place of thing `i` in the colours of the theme.
+fn slot(o: &FlowOptions, i: usize) -> usize {
+    if o.theme.count == 0 { 0 } else { i % o.theme.count }
+}
+
+pub fn thing_color(o: &FlowOptions, i: usize) -> Rgba {
+    tinted(&o.theme, hue(&o.theme, slot(&o, i)), 0.9)
+}
+
+pub fn band_color(o: &FlowOptions, from: usize, to: usize) -> Rgba {
+    match o.tint {
+        Tint::From => tinted(&o.theme, hue(&o.theme, slot(&o, from)), 0.4),
+        Tint::To => tinted(&o.theme, hue(&o.theme, slot(&o, to)), 0.4),
+        Tint::Quiet => tinted(&o.theme, o.theme.quiet, 0.4),
+    }
+}

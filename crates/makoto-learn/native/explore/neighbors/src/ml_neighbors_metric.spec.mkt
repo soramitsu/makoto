@@ -1,0 +1,62 @@
+use ml_error::Error;
+use ml_matrix::{Matrix, shaped};
+use ml_neighbors_kernel::Measure;
+
+/// How far two rows `x` and `y` of `n` coordinates are from each other.
+///
+/// Three of the metrics are defined through *prepared* rows. The preparation of a row depends
+/// on that row alone, so a distance is always a function of two rows and of nothing else in
+/// the data. Rows with an infinite or missing (NaN) coordinate are refused.
+pub enum Metric {
+    /// `sqrt(sum (x[j] - y[j])^2)`. The sum is scaled when it overflows or underflows.
+    Euclidean,
+    /// `sum |x[j] - y[j]|`.
+    Manhattan,
+    /// `max |x[j] - y[j]|`.
+    Chebyshev,
+    /// `(sum |x[j] - y[j]|^p)^(1/p)` for `p >= 1`. For 1, 2 and infinity this is the
+    /// Manhattan, Euclidean and Chebyshev distance, to the bit. A `p` below 1 or NaN is
+    /// refused, because the triangle inequality fails.
+    Minkowski(f64),
+    /// 1 less the cosine of the angle between `x` and `y`, from 0 to 2, computed as half the
+    /// squared Euclidean distance of the unit vectors `x / |x|` and `y / |y|`. That keeps the
+    /// digits of small distances, which `1 - cos` cancels. A row of zeros is refused. This is
+    /// not a metric: the triangle inequality fails.
+    Cosine,
+    /// 1 less the correlation of `x` and `y`: the cosine distance after each row has lost its
+    /// own mean. A constant row is refused, and so is every row of one coordinate. Not a metric.
+    Correlation,
+    /// `sqrt((x - y)^T S^-1 (x - y))` for `S = L L^T`, where the payload is `L`, lower
+    /// triangular, `n` by `n`. What lies above its diagonal is not read. It is computed as the
+    /// Euclidean distance of `L^-1 x` and `L^-1 y`. The rounding error of `L^-1 x` grows with
+    /// the size of `x`, so centre the columns first when their means are large against their
+    /// spread. That does not change the distance.
+    Mahalanobis(Matrix),
+}
+
+/// The first row of `m` that `metric` cannot use: one with an infinite or missing coordinate,
+/// for `Cosine` a row of zeros, and for `Correlation` a row whose elements are all equal.
+/// `None` when every row can be used, or when `m` is not valid.
+pub fn unusable(m: &Matrix, metric: &Metric) -> Option<usize>
+    ensures match result {
+        Some(i) => i < m.rows,
+        None => true,
+    };
+
+/// A copy of `metric`.
+pub fn copied(metric: &Metric) -> Result<Metric, Error>
+    uses alloc;
+
+/// The computation for `metric` on prepared rows of `dims` coordinates. `Error::Domain` for an
+/// exponent below 1 or NaN.
+pub fn rule_of(metric: &Metric, dims: usize) -> Result<Measure, Error>;
+
+/// The prepared rows. `Error::Shape` when `m` is not valid or the factor of `Mahalanobis` does
+/// not fit it, and `Error::Domain` when a row is unusable, when the factor has a zero or an
+/// infinity on its diagonal, or when a prepared coordinate overflows.
+pub fn prepared(m: &Matrix, metric: &Metric) -> Result<Matrix, Error>
+    uses alloc
+    ensures match result {
+        Ok(r) => shaped(r, m.rows as int, m.cols as int),
+        Err(_) => true,
+    };

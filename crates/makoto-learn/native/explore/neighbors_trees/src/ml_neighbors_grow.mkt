@@ -1,0 +1,341 @@
+use ml_neighbors_ball::{along, write_ball};
+use ml_neighbors_box::{widest, write_box};
+use ml_neighbors_select::select;
+use ml_neighbors_store::table;
+use ml_neighbors_tree::{shape, width_of};
+use ml_vec::{filled, row_fits};
+
+/// The most panels in a leaf of a k-d tree and of a ball tree.
+const BOX_LEAF: usize = 4;
+const BALL_LEAF: usize = 8;
+
+/// A node with children: its candidates are the entries `low` to `high` of the order, and the
+/// first child gets those before `middle`.
+#[derive(Copy)]
+struct Cut {
+    low: usize,
+    middle: usize,
+    high: usize,
+    child: usize,
+}
+
+/// The cut of node `i`, or `None` for a leaf.
+fn cut_of(t: &Tree, i: usize, count: usize) -> Option<Cut>
+    requires grown(t)
+    ensures match result {
+        Some(c) => c.low <= c.middle && c.middle <= c.high && c.high <= count && c.child > 0,
+        None => true,
+    }
+    ensures match result {
+        Some(c) => (c.child - 1) / 2 < t.pairs,
+        None => true,
+    }
+{
+    if i >= t.nodes {
+        return None;
+    }
+    let child = t.child[i];
+    if child == 0 || child >= t.nodes || (child - 1) / 2 >= t.pairs {
+        return None;
+    }
+    let low = 8 *% t.from[i];
+    let middle = 8 *% t.to[child];
+    let end = 8 *% t.to[i];
+    let high = if end < count { end } else { count };
+    if low > middle || middle > high {
+        return None;
+    }
+    Some(Cut { low: low, middle: middle, high: high, child: child })
+}
+
+/// Coordinate `j` of the rows `ids`.
+fn read_keys(rows: &[f64], count: usize, dims: usize, ids: &[usize], j: usize, keys: &mut [f64])
+    requires rows.len() == count * dims && ids.len() == keys.len()
+    ensures keys.len() == old(keys).len()
+{
+    if j >= dims {
+        return;
+    }
+    for t in 0..ids.len()
+        invariant keys.len() == old(keys).len()
+    {
+        let i = ids[t];
+        if i < count {
+            keys[t] = rows[i * dims + j];
+        }
+    }
+}
+
+/// The numbers of a node that is child `side` of a pair, for the rows `ids`.
+fn write_bound(
+    m: Measure,
+    rows: &[f64],
+    count: usize,
+    dims: usize,
+    ids: &[usize],
+    round: bool,
+    side: usize,
+    pair: &mut [f64],
+    centre: &mut [f64],
+)
+    requires rows.len() == count * dims && centre.len() == dims && side < 2
+    requires round ==> pair.len() == 2 * dims + 2
+    requires !round ==> pair.len() == 4 * dims
+    ensures pair.len() == old(pair).len()
+    ensures centre.len() == old(centre).len()
+{
+    if round {
+        write_ball(m, &rows, count, dims, &ids, side, &mut pair, &mut centre);
+    } else {
+        write_box(&rows, count, dims, &ids, side, &mut pair);
+    }
+}
+
+/// The numbers by which the candidates of a node are ordered, from its own numbers.
+fn write_keys(
+    m: Measure,
+    rows: &[f64],
+    count: usize,
+    dims: usize,
+    ids: &[usize],
+    round: bool,
+    side: usize,
+    pair: &[f64],
+    centre: &mut [f64],
+    keys: &mut [f64],
+)
+    requires rows.len() == count * dims && centre.len() == dims && side < 2
+    requires ids.len() == keys.len()
+    requires round ==> pair.len() == 2 * dims + 2
+    requires !round ==> pair.len() == 4 * dims
+    ensures keys.len() == old(keys).len()
+    ensures centre.len() == old(centre).len()
+{
+    if round {
+        along(m, &rows, count, dims, &ids, side, &pair, &mut centre, &mut keys);
+    } else {
+        read_keys(&rows, count, dims, &ids, widest(&pair, side), &mut keys);
+    }
+}
+
+/// Order the candidates of a node by their keys as far as the cut needs it, and write the
+/// numbers of the two parts.
+fn cut_node(
+    m: Measure,
+    rows: &[f64],
+    count: usize,
+    dims: usize,
+    ids: &mut [usize],
+    keys: &mut [f64],
+    nth: usize,
+    round: bool,
+    pair: &mut [f64],
+    centre: &mut [f64],
+)
+    requires rows.len() == count * dims && ids.len() == keys.len() && nth <= ids.len()
+    requires centre.len() == dims
+    requires round ==> pair.len() == 2 * dims + 2
+    requires !round ==> pair.len() == 4 * dims
+    ensures ids.len() == old(ids).len()
+    ensures keys.len() == old(keys).len()
+    ensures pair.len() == old(pair).len()
+    ensures centre.len() == old(centre).len()
+{
+    select(&mut keys, &mut ids, nth);
+    let n = ids.len();
+    write_bound(m, &rows, count, dims, &ids[0..nth], round, 0, &mut pair, &mut centre);
+    write_bound(m, &rows, count, dims, &ids[nth..n], round, 1, &mut pair, &mut centre);
+}
+
+/// `write_keys` for node `i`, whose own numbers are in `root` or in those of a pair.
+fn keys_of(
+    m: Measure,
+    rows: &[f64],
+    count: usize,
+    dims: usize,
+    ids: &[usize],
+    round: bool,
+    i: usize,
+    root: &[f64],
+    bounds: &[f64],
+    pairs: usize,
+    width: usize,
+    centre: &mut [f64],
+    keys: &mut [f64],
+)
+    requires rows.len() == count * dims && centre.len() == dims && ids.len() == keys.len()
+    requires bounds.len() == pairs * width && root.len() == width
+    requires round ==> width == 2 * dims + 2
+    requires !round ==> width == 4 * dims
+    ensures keys.len() == old(keys).len()
+    ensures centre.len() == old(centre).len()
+{
+    if i == 0 {
+        write_keys(m, &rows, count, dims, &ids, round, 0, &root, &mut centre, &mut keys);
+        return;
+    }
+    let p = (i - 1) / 2;
+    if p < pairs {
+        proof {
+            row_fits(p as int, pairs as int, width as int);
+        }
+        write_keys(
+            m,
+            &rows,
+            count,
+            dims,
+            &ids,
+            round,
+            (i - 1) % 2,
+            &bounds[p * width..p * width + width],
+            &mut centre,
+            &mut keys,
+        );
+    }
+}
+
+/// Make all cuts, from the root down.
+fn cut_all(
+    t: &Tree,
+    m: Measure,
+    rows: &[f64],
+    count: usize,
+    dims: usize,
+    round: bool,
+    root: &[f64],
+    ids: &mut [usize],
+    keys: &mut [f64],
+    centre: &mut [f64],
+    bounds: &mut [f64],
+    width: usize,
+)
+    requires grown(t) && rows.len() == count * dims && ids.len() == count && keys.len() == count
+    requires bounds.len() == t.pairs * width && root.len() == width && centre.len() == dims
+    requires round ==> width == 2 * dims + 2
+    requires !round ==> width == 4 * dims
+    ensures bounds.len() == old(bounds).len()
+    ensures ids.len() == old(ids).len()
+{
+    let pairs = t.pairs;
+    for i in 0..t.nodes
+        invariant ids.len() == count
+        invariant ids.len() == old(ids).len()
+        invariant keys.len() == count
+        invariant centre.len() == dims
+        invariant bounds.len() == pairs * width
+        invariant bounds.len() == old(bounds).len()
+    {
+        match cut_of(&t, i, count) {
+            Some(c) => {
+                keys_of(
+                    m,
+                    &rows,
+                    count,
+                    dims,
+                    &ids[c.low..c.high],
+                    round,
+                    i,
+                    &root,
+                    &bounds,
+                    pairs,
+                    width,
+                    &mut centre,
+                    &mut keys[c.low..c.high],
+                );
+                let p = (c.child - 1) / 2;
+                proof {
+                    row_fits(p as int, pairs as int, width as int);
+                }
+                cut_node(
+                    m,
+                    &rows,
+                    count,
+                    dims,
+                    &mut ids[c.low..c.high],
+                    &mut keys[c.low..c.high],
+                    c.middle - c.low,
+                    round,
+                    &mut bounds[p * width..p * width + width],
+                    &mut centre,
+                );
+            }
+            None => {}
+        }
+    }
+}
+
+/// The tree `t` with its numbers.
+fn bounded(t: Tree, bounds: Vec<f64>, ghost dims: int) -> Tree
+    requires fits(t, dims) && bounds.len() == t.pairs * t.width
+    ensures fits(result, dims)
+{
+    let mut own = t;
+    own.bounds = bounds;
+    own
+}
+
+/// The panels of a leaf.
+fn leaf_of(round: bool) -> usize {
+    if round { BALL_LEAF } else { BOX_LEAF }
+}
+
+/// `t` with the numbers for its nodes.
+fn filled_tree(
+    t: Tree,
+    m: Measure,
+    rows: &[f64],
+    count: usize,
+    dims: usize,
+    round: bool,
+    width: usize,
+    order: &mut [usize],
+) -> Result<Tree, Error>
+    uses alloc
+    requires grown(t) && t.width == width && t.round == round
+    requires round ==> width == 2 * dims + 2
+    requires !round ==> width == 4 * dims
+    requires rows.len() == count * dims && order.len() == count
+    ensures match result {
+        Ok(r) => fits(r, dims as int),
+        Err(_) => true,
+    }
+    ensures order.len() == old(order).len()
+{
+    let mut keys = filled(count, 0.0)?;
+    let mut centre = filled(dims, 0.0)?;
+    let mut root = filled(width, 0.0)?;
+    write_bound(m, &rows, count, dims, &order, round, 0, &mut root, &mut centre);
+    let mut bounds = table(t.pairs, width, 0.0)?;
+    cut_all(
+        &t,
+        m,
+        &rows,
+        count,
+        dims,
+        round,
+        &root,
+        &mut order,
+        &mut keys,
+        &mut centre,
+        &mut bounds,
+        width,
+    );
+    Ok(bounded(t, bounds, dims as int))
+}
+
+pub fn grow(
+    m: Measure,
+    rows: &[f64],
+    count: usize,
+    dims: usize,
+    round: bool,
+    order: &mut [usize],
+) -> Result<Tree, Error> {
+    if dims > usize::MAX / 8 {
+        return Err(Error::Limit);
+    }
+    let width = width_of(round, dims);
+    let panels: usize = if count % 8 == 0 { count / 8 } else { count / 8 + 1 };
+    let t = shape(panels, leaf_of(round), width, round)?;
+    filled_tree(t, m, &rows, count, dims, round, width, &mut order)
+}

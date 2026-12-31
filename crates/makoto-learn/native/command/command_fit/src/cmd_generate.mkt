@@ -1,0 +1,404 @@
+use cmd_numeric::predict;
+use cmd_shape::{Column, put_condition, put_literal, ranges};
+use cmd_table::{output, put_type};
+use learn_failure::{Failure, closed, described, plain, put};
+use learn_sample::Bounds;
+use ml_error::Error;
+
+/// The rows that the contract states when the examples do not need more.
+const CLAUSES: usize = 4;
+
+fn put_result_type(t: &Table, b: &mut Buffer)
+    uses alloc
+{
+    if t.outputs == 1 {
+        put_type(output(&t), &mut b);
+    } else {
+        b.byte(91);
+        put_type(output(&t), &mut b);
+        b.text("; ");
+        b.uint(t.outputs as u64);
+        b.byte(93);
+    }
+}
+
+fn put_signature(t: &Table, s: &Shape, name: &[u8], b: &mut Buffer)
+    uses alloc
+{
+    b.text("pub fn ");
+    b.text(&name);
+    b.byte(40);
+    for i in 0..s.inputs.len() {
+        if i > 0 {
+            b.text(", ");
+        }
+        b.text(&s.inputs[i].path);
+        b.text(": ");
+        put_type(s.inputs[i].kind, &mut b);
+    }
+    b.text(") -> ");
+    put_result_type(&t, &mut b);
+}
+
+/// The feature `k` of row `i`, or 0 when there is none.
+fn feature(t: &Table, i: usize, k: usize) -> i64 {
+    let x: usize = i *% t.inputs +% k;
+    if x < t.rows.len() { t.rows[x] } else { 0 }
+}
+
+fn label(t: &Table, i: usize, k: usize) -> i64 {
+    let x: usize = i *% t.outputs +% k;
+    if x < t.labels.len() { t.labels[x] } else { 0 }
+}
+
+/// Append the condition that all inputs are those of row `i`.
+fn put_guard(t: &Table, s: &Shape, i: usize, b: &mut Buffer)
+    uses alloc
+{
+    for k in 0..s.inputs.len() {
+        if k > 0 {
+            b.text(" && ");
+        }
+        put_condition(&s.inputs[k], feature(&t, i, k), &mut b);
+    }
+}
+
+/// Append what the contract says of an output with the label `y`.
+fn put_claim(path: &[u8], y: i64, range: Bounds, budget: i64, b: &mut Buffer)
+    uses alloc
+{
+    if range.max != 1 && budget != 0 {
+        let low: i64 = y -% budget;
+        let high: i64 = y +% budget;
+        b.sint(if low > range.min { low } else { range.min });
+        b.text(" <= ");
+        b.text(&path);
+        b.text(" <= ");
+        b.sint(if high < range.max { high } else { range.max });
+        return;
+    }
+    b.text(&path);
+    b.text(" == ");
+    if range.max != 1 {
+        b.sint(y);
+    } else if y == 0 {
+        b.text("false");
+    } else {
+        b.text("true");
+    }
+}
+
+/// The row for the clause or example `j` of `n`, spread over the table.
+fn spread(j: usize, n: usize, rows: usize) -> usize {
+    if n < 2 || rows == 0 {
+        return 0;
+    }
+    let steps: usize = n - 1;
+    j *% (rows - 1) / steps
+}
+
+/// Append scalars with the text around them. Without `pieces` they form a list.
+fn put_values(columns: &[Column], pieces: &[Vec<u8>], values: &[i64], b: &mut Buffer)
+    uses alloc
+{
+    for k in 0..values.len() {
+        if k < pieces.len() {
+            b.text(&pieces[k]);
+        } else if k > 0 {
+            b.text(", ");
+        }
+        if k < columns.len() {
+            put_literal(columns[k].kind, values[k], &mut b);
+        }
+    }
+    if values.len() < pieces.len() {
+        b.text(&pieces[values.len()]);
+    }
+}
+
+fn put_call(
+    t: &Table,
+    s: &Shape,
+    name: &[u8],
+    around: &[Vec<u8>],
+    i: usize,
+    b: &mut Buffer,
+) -> Result<(), Failure>
+    uses alloc
+{
+    let mut row: Vec<i64> = vec_new();
+    for k in 0..s.inputs.len() {
+        put(&mut row, feature(&t, i, k))?;
+    }
+    b.text("\nexample ");
+    b.text(&name);
+    b.byte(40);
+    put_values(&s.inputs, &around, &row, &mut b);
+    b.byte(41);
+    Ok(())
+}
+
+/// An answer that the contract allows and one that it forbids.
+struct Pair {
+    good: Vec<i64>,
+    bad: Vec<i64>,
+}
+
+/// The answers for row `i` that need no further clause. A budget can allow the whole type, and
+/// then there are none.
+fn labels(t: &Table, i: usize, range: Bounds, budget: i64) -> Result<Option<Pair>, Failure>
+    uses alloc
+{
+    let first = label(&t, i, 0);
+    let error: i64 = if range.max == 1 { 0 } else { budget };
+    let other: i64 = if first -% error > range.min {
+        range.min
+    } else if first +% error < range.max {
+        range.max
+    } else {
+        return Ok(None);
+    };
+    let mut good: Vec<i64> = vec_new();
+    let mut bad: Vec<i64> = vec_new();
+    for k in 0..t.outputs {
+        let y = label(&t, i, k);
+        put(&mut good, y)?;
+        put(&mut bad, if k == 0 { other } else { y })?;
+    }
+    Ok(Some(Pair { good: good, bad: bad }))
+}
+
+/// The answers for row `i` by the first models, whose value the contract then has to state.
+fn predicted(t: &Table, searches: &[Search], ranges: &[Bounds], i: usize) -> Result<Pair, Failure>
+    uses alloc
+{
+    let mut row: Vec<i64> = vec_new();
+    for k in 0..t.inputs {
+        put(&mut row, feature(&t, i, k))?;
+    }
+    let best: [usize; 1] = [0];
+    let mut good: Vec<i64> = vec_new();
+    let mut bad: Vec<i64> = vec_new();
+    for k in 0..ranges.len() {
+        let range = ranges[k];
+        let y = predict(&searches, &best, k, &row, range)?;
+        match y {
+            Some(y) => {
+                put(&mut good, y)?;
+                let other: i64 = if y == range.min { range.max } else { range.min };
+                put(&mut bad, if k == 0 { other } else { y })?;
+            }
+            None => {
+                let mut b = Buffer::new();
+                b.text("cannot predict output ");
+                b.uint(k as u64);
+                let e = described(Error::Domain, b);
+                return Err(e);
+            }
+        }
+    }
+    Ok(Pair { good: good, bad: bad })
+}
+
+/// The examples to write and the rows they are spread over.
+#[derive(Copy)]
+struct Plan {
+    positives: usize,
+    negatives: usize,
+    rows: usize,
+}
+
+fn plan(count: usize, w: &Wanted) -> Result<Plan, Failure>
+    uses alloc
+{
+    let positives: u64 = if w.positive > 1 { w.positive } else { 1 };
+    let negatives: u64 = if w.negative > 1 { w.negative } else { 1 };
+    let required: u64 = if positives > negatives { positives } else { negatives };
+    if (count as u64) < required {
+        let mut b = Buffer::new();
+        b.text("generating contract examples for this package requires at least ");
+        b.uint(required);
+        b.text(" observations");
+        let e = described(Error::Domain, b);
+        return Err(e);
+    }
+    let least: usize = if required as usize > CLAUSES { required as usize } else { CLAUSES };
+    let rows: usize = if count < least { count } else { least };
+    Ok(Plan { positives: positives as usize, negatives: negatives as usize, rows: rows })
+}
+
+fn put_clauses(t: &Table, s: &Shape, ranges: &[Bounds], p: Plan, budget: i64, b: &mut Buffer)
+    uses alloc
+{
+    for j in 0..p.rows {
+        let i = spread(j, p.rows, t.count);
+        for k in 0..s.outputs.len() {
+            if k < ranges.len() {
+                b.text("\n    ensures ");
+                put_guard(&t, &s, i, &mut b);
+                b.text(" ==> ");
+                let y = label(&t, i, k);
+                put_claim(&s.outputs[k].path, y, ranges[k], budget, &mut b);
+            }
+        }
+    }
+}
+
+/// Append the examples to `out`, and a clause to `b` where the budget forbids nothing.
+fn put_examples(
+    t: &Table,
+    s: &Shape,
+    searches: &[Search],
+    w: &Wanted,
+    p: Plan,
+    around: &[Vec<u8>],
+    b: &mut Buffer,
+    out: &mut Buffer,
+) -> Result<(), Failure>
+    uses alloc
+{
+    let ranges = ranges(&s.outputs)?;
+    if ranges.len() == 0 || s.outputs.len() == 0 {
+        return Err(plain(Error::Shape));
+    }
+    let range = ranges[0];
+    let required: usize = if p.positives > p.negatives { p.positives } else { p.negatives };
+    for j in 0..required {
+        let i = spread(j, p.rows, t.count);
+        let found = labels(&t, i, range, w.max_error as i64)?;
+        let pair = match found {
+            Some(pair) => pair,
+            None => {
+                if j >= p.negatives {
+                    // Only the label itself is written.
+                    let own = labelled(&t, i)?;
+                    own
+                } else {
+                    let own = predicted(&t, &searches, &ranges, i)?;
+                    b.text("\n    ensures ");
+                    put_guard(&t, &s, i, &mut b);
+                    b.text(" ==> ");
+                    b.text(&s.outputs[0].path);
+                    b.text(" == ");
+                    if own.good.len() > 0 {
+                        b.sint(own.good[0]);
+                    }
+                    own
+                }
+            }
+        };
+        if j < p.positives {
+            put_call(&t, &s, &w.name, &around, i, &mut out)?;
+            out.text(" admits ");
+            put_values(&s.outputs, &s.pieces, &pair.good, &mut out);
+            out.byte(59);
+        }
+        if j < p.negatives {
+            put_call(&t, &s, &w.name, &around, i, &mut out)?;
+            out.text(" forbids ");
+            put_values(&s.outputs, &s.pieces, &pair.bad, &mut out);
+            out.byte(59);
+        }
+    }
+    Ok(())
+}
+
+/// The labels of row `i` on both sides.
+fn labelled(t: &Table, i: usize) -> Result<Pair, Failure>
+    uses alloc
+{
+    let mut good: Vec<i64> = vec_new();
+    for k in 0..t.outputs {
+        put(&mut good, label(&t, i, k))?;
+    }
+    Ok(Pair { good: good, bad: vec_new() })
+}
+
+pub fn declare(
+    t: &Table,
+    s: &Shape,
+    searches: &[Search],
+    w: &Wanted,
+    why: &mut Buffer,
+) -> Option<Interface> {
+    if t.count == 0 {
+        return None;
+    }
+    let own = scalar(&t, &s, &w);
+    given(&t, &s, &own, &searches, &w, &mut why)
+}
+
+/// The declaration of a function of scalars.
+fn scalar(t: &Table, s: &Shape, w: &Wanted) -> Signature
+    uses alloc
+{
+    let mut b = Buffer::new();
+    put_signature(&t, &s, &w.name, &mut b);
+    let done = closed(b);
+    // Without a text the declaration is refused for want of memory.
+    let text: Vec<u8> = match done {
+        Ok(v) => v,
+        Err(_) => vec_new(),
+    };
+    Signature { text: text, around: vec_new(), formula: vec_new() }
+}
+
+pub fn given(
+    t: &Table,
+    s: &Shape,
+    own: &Signature,
+    searches: &[Search],
+    w: &Wanted,
+    why: &mut Buffer,
+) -> Option<Interface> {
+    if t.count == 0 || own.text.len() == 0 {
+        why.full = why.full || t.count > 0;
+        return None;
+    }
+    let built = interface(&t, &s, &own, &searches, &w);
+    match built {
+        Ok(i) => Some(i),
+        Err(f) => {
+            why.text(&f.text);
+            if f.kind == Error::Memory {
+                why.full = true;
+            }
+            None
+        }
+    }
+}
+
+fn interface(t: &Table, s: &Shape, own: &Signature, searches: &[Search], w: &Wanted) -> Result<
+    Interface,
+    Failure,
+>
+    uses alloc
+{
+    let p = plan(t.count, &w)?;
+    let outputs = ranges(&s.outputs)?;
+    let mut b = Buffer::new();
+    b.text(&own.text);
+    let mut stub = Buffer::new();
+    stub.text(&b.data);
+    stub.text(" { unreachable }");
+    if own.formula.len() > 0 {
+        b.text("\n    ensures result <= (");
+        b.text(&own.formula);
+        b.text(") + ");
+        b.uint(w.max_error as u64);
+        b.text("\n    ensures (");
+        b.text(&own.formula);
+        b.text(") <= result + ");
+        b.uint(w.max_error as u64);
+    } else {
+        put_clauses(&t, &s, &outputs, p, w.max_error as i64, &mut b);
+    }
+    let mut examples = Buffer::new();
+    put_examples(&t, &s, &searches, &w, p, &own.around, &mut b, &mut examples)?;
+    b.text(";\n");
+    let examples = closed(examples)?;
+    b.text(&examples);
+    let specification = closed(b)?;
+    let implementation = closed(stub)?;
+    Ok(Interface { implementation: implementation, specification: specification })
+}

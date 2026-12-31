@@ -1,0 +1,387 @@
+// Checks of `ml_decompose_factor` and `ml_decompose_rotation`. The program writes its data and
+// results as bits, and `verify.py` checks them against the definitions in 50 digits.
+//
+// With an argument, a directory, it runs all cases and writes them to `results.txt` there.
+// Without one it runs a few and prints them, which the interpreter can do as well.
+
+mod ml_arrange;
+mod ml_atrig;
+mod ml_bidiagonal;
+mod ml_buffer;
+mod ml_check;
+mod ml_cholesky;
+mod ml_decompose_centre;
+mod ml_decompose_factor;
+mod ml_decompose_factor_profile;
+mod ml_decompose_print;
+mod ml_decompose_samples;
+mod ml_decompose_rotation;
+mod ml_decompose_svd;
+mod ml_decompose_turn;
+mod ml_draw;
+mod ml_error;
+mod ml_exp;
+mod ml_files;
+mod ml_linalg;
+mod ml_log;
+mod ml_matrix;
+mod ml_matrix_cells;
+mod ml_matrix_columns;
+mod ml_matrix_gram;
+mod ml_matrix_parts;
+mod ml_matrix_product;
+mod ml_matrix_triangular;
+mod ml_pow;
+mod ml_qr;
+mod ml_qr_pivot;
+mod ml_random;
+mod ml_real;
+mod ml_reflect;
+mod ml_rotate;
+mod ml_sort;
+mod ml_sum;
+mod ml_svd;
+mod ml_tridiagonal;
+mod ml_trig;
+mod ml_unfold;
+mod ml_vec;
+mod ml_vector;
+
+use ml_buffer::Buffer;
+use ml_check::Report;
+use ml_decompose_factor::{Config, Factors, Scores, defaults, fit, scores};
+use ml_decompose_print::{begin, count, list, number, table};
+use ml_decompose_rotation::{Rotation, varimax};
+use ml_decompose_samples::normals;
+use ml_error::Error;
+use ml_files::{argument, write_file};
+use ml_matrix::{Matrix, copied, zeros};
+use ml_matrix_parts::block;
+use ml_matrix_product::multiply;
+use ml_random::{Rng, seeded};
+use ml_real::{INFINITY, NAN};
+use ml_vec::filled;
+
+fn main() -> u8
+    uses io, alloc, env, fs
+{
+    let mut r = Report::new();
+    let path = argument(1);
+    let done = match path {
+        Ok(p) => run_all(&mut r, &p),
+        Err(e) => match e {
+            Error::Io(code) => if code == -2 { run_few(&mut r) } else { Err(e) },
+            _ => Err(e),
+        },
+    };
+    match done {
+        Ok(_) => {}
+        Err(_) => r.expect("no error", false),
+    }
+    r.finish()
+}
+
+fn run_few(r: &mut Report) -> Result<(), Error>
+    uses io, alloc
+{
+    print_str("cases: a few, because there is no argument");
+    println();
+    let mut b = Buffer::new();
+    put_case(&mut b, 0, 12, 4, 1, 0)?;
+    let text = b.finish()?;
+    print_bytes(&text);
+    edges(&mut r)?;
+    dependent(&mut r)
+}
+
+fn run_all(r: &mut Report, directory: &[u8]) -> Result<(), Error>
+    uses io, alloc, fs
+{
+    print_str("cases: all");
+    println();
+    let mut b = Buffer::new();
+    put_case(&mut b, 0, 12, 4, 1, 0)?;
+    let rows = [40usize, 100, 30, 200, 25, 60, 50];
+    let cols = [6usize, 8, 4, 10, 6, 9, 3];
+    let parts = [2usize, 3, 1, 3, 1, 4, 1];
+    for i in 0..7usize {
+        for kind in 0..2usize {
+            for option in 0..3usize {
+                put_case(&mut b, kind, rows[i], cols[i], parts[i], option)?;
+            }
+        }
+    }
+    put_planted(&mut b)?;
+    let text = b.finish()?;
+    let mut name = Buffer::new();
+    name.text(&directory);
+    name.text("/results.txt");
+    let full = name.finish()?;
+    write_file(&full, &text)?;
+    edges(&mut r)?;
+    dependent(&mut r)
+}
+
+/// Kind 0 has `parts` factors and noise, and kind 1 only noise.
+fn drawn(kind: usize, rows: usize, cols: usize, parts: usize, g: &mut Rng) -> Result<Matrix, Error>
+    uses alloc
+{
+    let f = normals(rows, parts, &mut g)?;
+    let l = normals(parts, cols, &mut g)?;
+    let e = normals(rows, cols, &mut g)?;
+    let mut x = multiply(&f, &l)?;
+    let share = if kind == 0 { 1.0 } else { 0.0 };
+    mix(&mut x.data, &e.data, share);
+    Ok(x)
+}
+
+fn mix(x: &mut [f64], e: &[f64], share: f64) {
+    for i in 0..x.len() {
+        if i < e.len() {
+            x[i] = share * x[i] + e[i];
+        }
+    }
+}
+
+fn put_fit(b: &mut Buffer, x: &Matrix, f: &Factors) -> Result<(), Error>
+    uses alloc
+{
+    table(&mut b, "data", &x);
+    table(&mut b, "loadings", &f.loadings);
+    list(&mut b, "unique", &f.unique);
+    list(&mut b, "communalities", &f.communalities);
+    list(&mut b, "sizes", &f.sizes);
+    list(&mut b, "objective", &f.objective);
+    list(&mut b, "finals", &f.finals);
+    number(&mut b, "rise", f.rise);
+    number(&mut b, "slope", f.slope);
+    number(&mut b, "statistic", f.statistic);
+    count(&mut b, "degrees", f.degrees);
+    count(&mut b, "at_floor", f.at_floor);
+    count(&mut b, "iterations", f.iterations);
+    count(&mut b, "converged", if f.converged { 1 } else { 0 });
+    let few = block(&x, 0, 0, 4, x.cols)?;
+    let s = scores(&f, &f.loadings, &few, Scores::Regression)?;
+    table(&mut b, "regression", &s);
+    // Two factors can be dependent when one of them explains nothing.
+    let bartlett = scores(&f, &f.loadings, &few, Scores::Bartlett);
+    match bartlett {
+        Ok(t) => table(&mut b, "bartlett", &t),
+        Err(_) => count(&mut b, "no_bartlett", 1),
+    }
+    let plain = varimax(&f.loadings, false)?;
+    put_rotation(&mut b, "plain", &plain)?;
+    let kaiser = varimax(&f.loadings, true)?;
+    put_rotation(&mut b, "kaiser", &kaiser)
+}
+
+fn named(first: &[u8], second: &[u8]) -> Result<Vec<u8>, Error>
+    uses alloc
+{
+    let mut name = Buffer::new();
+    name.text(&first);
+    name.byte(95);
+    name.text(&second);
+    name.finish()
+}
+
+fn put_rotation(b: &mut Buffer, name: &[u8], r: &Rotation) -> Result<(), Error>
+    uses alloc
+{
+    let loadings = named(&name, "loadings")?;
+    table(&mut b, &loadings, &r.loadings);
+    let turn = named(&name, "turn")?;
+    table(&mut b, &turn, &r.turn);
+    let sizes = named(&name, "sizes")?;
+    list(&mut b, &sizes, &r.sizes);
+    let criterion = named(&name, "criterion")?;
+    list(&mut b, &criterion, &r.criterion);
+    let converged = named(&name, "converged")?;
+    count(&mut b, &converged, if r.converged { 1 } else { 0 });
+    Ok(())
+}
+
+/// Options 0 and 2 have one start and option 1 has 12. The columns of option 2 have the units
+/// 1e-6, 1e-3, 1, 1e3 and so on, and an offset.
+fn put_case(
+    b: &mut Buffer,
+    kind: usize,
+    rows: usize,
+    cols: usize,
+    parts: usize,
+    option: usize,
+) -> Result<(), Error>
+    uses alloc
+{
+    let seed = (kind as u64) *% 1000003 +% (rows as u64) *% 1009 +% cols as u64;
+    let mut g = seeded(seed);
+    let mut x = drawn(kind, rows, cols, parts, &mut g)?;
+    if option == 2 {
+        let mut units = filled(cols, 1.0)?;
+        fill_units(&mut units);
+        ml_matrix_columns::scale_columns(&mut x, &units)?;
+    }
+    let mut o = defaults(parts);
+    if option == 1 {
+        o.starts = 12;
+    }
+    begin(&mut b, "factors", kind as u64, rows as u64, cols as u64, option as u64);
+    let f = fit(&x, &o, &mut g)?;
+    put_fit(&mut b, &x, &f)
+}
+
+fn fill_units(units: &mut [f64]) {
+    for j in 0..units.len() {
+        units[j] = ml_pow::pow(10.0, 3.0 * ((j % 5) as% f64) - 6.0);
+    }
+}
+
+/// 4000 rows of two factors, each of which loads on three of six variables of its own.
+fn put_planted(b: &mut Buffer) -> Result<(), Error>
+    uses alloc
+{
+    let mut g = seeded(17);
+    let f = normals(4000, 2, &mut g)?;
+    let e = normals(4000, 6, &mut g)?;
+    let mut l = zeros(2, 6)?;
+    fill_planted(&mut l.data);
+    let mut x = multiply(&f, &l)?;
+    let mut own = copied(&e)?;
+    // The uniquenesses that make every variance 1.
+    let parts = [0.6, 0.51, 0.64, 0.8, 0.6, 0.71];
+    ml_matrix_columns::scale_columns(&mut own, &parts)?;
+    mix(&mut x.data, &own.data, 1.0);
+    let o = defaults(2);
+    let s = fit(&x, &o, &mut g)?;
+    let r = varimax(&s.loadings, true)?;
+    begin(&mut b, "planted", 0, 4000, 6, 0);
+    table(&mut b, "loadings", &r.loadings);
+    list(&mut b, "unique", &s.unique);
+    number(&mut b, "statistic", s.statistic);
+    count(&mut b, "degrees", s.degrees);
+    count(&mut b, "converged", if s.converged && r.converged { 1 } else { 0 });
+    Ok(())
+}
+
+/// 0.8, 0.86, 0.77 on the first three and 0.6, 0.8, 0.7 on the others.
+fn fill_planted(l: &mut [f64]) {
+    let values = [0.8, 0.86, 0.77, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.6, 0.8, 0.7];
+    for i in 0..12usize {
+        if i < l.len() {
+            l[i] = values[i];
+        }
+    }
+}
+
+// Inputs that are refused
+
+/// The status of the error of a fit, or 0.
+fn failure(x: &Matrix, config: &Config, g: &mut Rng) -> u8
+    uses alloc
+{
+    let f = fit(&x, &config, &mut g);
+    match f {
+        Ok(_) => 0,
+        Err(e) => ml_error::status(e),
+    }
+}
+
+fn edges(r: &mut Report) -> Result<(), Error>
+    uses io, alloc
+{
+    let mut g = seeded(6);
+    let x = drawn(0, 15, 4, 1, &mut g)?;
+    let one = defaults(1);
+    let none = defaults(0);
+    let status = failure(&x, &none, &mut g);
+    r.expect("no factors are refused", status == 6);
+    let two = defaults(2);
+    let status = failure(&x, &two, &mut g);
+    r.expect("two factors of four variables are refused", status == 6);
+    let mut still = one;
+    still.starts = 0;
+    let status = failure(&x, &still, &mut g);
+    r.expect("no starts are refused", status == 7);
+    let few = block(&x, 0, 0, 4, 4)?;
+    let status = failure(&few, &one, &mut g);
+    r.expect("no more rows than columns are refused", status == 6);
+    let mut bad = copied(&x)?;
+    bad.data = filled(60, 1.0)?;
+    let status = failure(&bad, &one, &mut g);
+    r.expect("constant columns are refused", status == 6);
+    bad.data = filled(60, NAN)?;
+    let status = failure(&bad, &one, &mut g);
+    r.expect("a NaN is refused", status == 6);
+    let mut short = one;
+    short.limit = 1;
+    let s = fit(&x, &short, &mut g)?;
+    r.expect("a search that is cut off is reported", !s.converged && s.iterations == 1);
+    let mut wild = zeros(3, 2)?;
+    wild.data = filled(6, INFINITY)?;
+    let v = varimax(&wild, true);
+    r.expect("an infinite loading is refused", is_error(v));
+    let flat = zeros(3, 2)?;
+    let z = varimax(&flat, true)?;
+    r.expect("loadings of 0 stay", z.converged && z.iterations == 0);
+    Ok(())
+}
+
+/// Three columns of whole loadings, of which the first is the sum of the others.
+fn with_sum(rows: usize, g: &mut Rng) -> Result<Matrix, Error>
+    uses alloc
+{
+    let mut v: Vec<f64> = vec_new();
+    for _row in 0..rows {
+        let first = ml_draw::uniform(&mut g);
+        let second = ml_draw::uniform(&mut g);
+        let small = f64_floor(9.0 * first) - 4.0;
+        let large = 30.0 * (f64_floor(9.0 * second) - 4.0);
+        ml_vec::push(&mut v, small + large)?;
+        ml_vec::push(&mut v, large)?;
+        ml_vec::push(&mut v, small)?;
+    }
+    ml_matrix::from_vec(v, rows, 3)
+}
+
+/// Dependent loadings have no weighted least squares, but the regression has an answer.
+fn dependent(r: &mut Report) -> Result<(), Error>
+    uses io, alloc
+{
+    let mut g = seeded(41);
+    let x = drawn(0, 40, 8, 2, &mut g)?;
+    let two = defaults(2);
+    let f = fit(&x, &two, &mut g)?;
+    let own = scores(&f, &f.loadings, &x, Scores::Bartlett)?;
+    r.expect("independent loadings have scores", own.cols == 2);
+    let mut found: usize = 0;
+    let mut refused: usize = 0;
+    let mut kept: usize = 0;
+    for _table in 0..60usize {
+        let l = with_sum(8, &mut g)?;
+        let s = scores(&f, &l, &x, Scores::Bartlett);
+        match s {
+            Ok(_) => {
+                found = found +% 1;
+            }
+            Err(e) => {
+                if ml_error::status(e) == ml_error::status(Error::Domain) {
+                    refused = refused +% 1;
+                }
+            }
+        }
+        let t = scores(&f, &l, &x, Scores::Regression)?;
+        if t.cols == 3 {
+            kept = kept +% 1;
+        }
+    }
+    r.expect("dependent loadings are refused", found == 0 && refused == 60);
+    r.expect("dependent loadings have a regression", kept == 60);
+    Ok(())
+}
+
+fn is_error(x: Result<Rotation, Error>) -> bool {
+    match x {
+        Ok(_) => false,
+        Err(_) => true,
+    }
+}

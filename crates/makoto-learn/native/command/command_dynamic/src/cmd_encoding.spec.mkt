@@ -1,0 +1,81 @@
+use cmd_pool::Pool;
+use cmd_table::Type;
+use learn_sample::Bounds;
+use ml_buffer::Buffer;
+
+// A model reads a fixed number of features. This is what they are for a function whose arguments
+// have no fixed size.
+
+#[derive(Copy)]
+pub enum Kind {
+    /// `&[T]`
+    Slice,
+    /// `&Vec<T>`
+    Vector,
+    /// `&[T], &[u32], &[u32], u32`: the values of the nodes, the edges, and a node.
+    Graph,
+    /// `&S` for a struct with one or two links to itself.
+    Record,
+    /// `&Box<S>`
+    Boxed,
+    /// `&Option<Box<S>>`
+    Optional,
+}
+
+/// Append the name that a report gives to the encoder.
+pub fn put_kind(k: Kind, b: &mut Buffer)
+    uses alloc
+    ensures b.data.len() >= old(b).data.len();
+
+example put_kind(Kind::Slice, Buffer { data: [], full: true } => Buffer { data: [], full: true });
+example put_kind(
+    Kind::Slice,
+    Buffer { data: [9], full: true } => Buffer { data: [], full: true },
+) forbids ();
+
+/// A field of a record.
+pub struct Field {
+    pub name: Vec<u8>,
+    /// The type of a scalar, or `None` for a link and for a type that no model reads.
+    pub kind: Option<Type>,
+    pub link: bool,
+}
+
+/// The arguments of a function.
+pub struct Form {
+    pub kind: Kind,
+    /// The type of the elements. A record has none, and this is then `Type::Bool`.
+    pub element: Type,
+    /// The fields of a record.
+    pub fields: Vec<Field>,
+}
+
+/// The features of all rows.
+pub struct Features {
+    pub form: Form,
+    pub bounds: Vec<Bounds>,
+    pub names: Vec<Vec<u8>>,
+    /// For records, the paths to the nodes that some row has, in increasing order. A path is the
+    /// list of the fields to follow.
+    pub routes: Vec<Vec<usize>>,
+}
+
+pub struct Encoded {
+    pub features: Features,
+    /// The name of the original rows.
+    pub digest: Vec<u8>,
+    /// The features of each row.
+    pub pool: Pool,
+    /// The arguments of each row, as the host reads them.
+    pub arguments: Vec<Vec<u8>>,
+}
+
+/// The range of the sum of up to 4096 elements, if it fits in an `i32`.
+pub fn sum(t: Type) -> Option<Bounds>
+    ensures match result {
+        Some(b) => b.min <= 0 && b.max > 0,
+        None => t == Type::U32 || t == Type::I32,
+    };
+
+example sum(Type::U8) == Some(Bounds { min: 0, max: 1044480 });
+example sum(Type::U8) != None;

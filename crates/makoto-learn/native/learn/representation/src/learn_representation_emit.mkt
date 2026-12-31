@@ -1,0 +1,1004 @@
+use learn_failure::{closed, join, made, put, refuse};
+use learn_interventions::limit;
+use learn_interventions_choice::{choice, uniform};
+use learn_interventions_index::Index;
+use learn_interventions_wide::{minus, plus, times};
+use ml_buffer::Buffer;
+use ml_error::Error;
+use ml_set::Slot;
+
+/// The longest expression.
+const SOURCE: usize = 262144;
+/// The most work to spend on a repeated word operation.
+const WORK: usize = 1048576;
+/// More steps than that work pays for.
+const STEPS: usize = 4194304;
+
+/// A sum of products of digits that are 0 or 1. Sequence `i` of `keys` has the columns of
+/// product `i` in increasing order. A coefficient of 0 stands for no product.
+struct Polynomial {
+    keys: Index,
+    coefficients: Vec<i128>,
+}
+
+fn nothing() -> Polynomial {
+    Polynomial { keys: Index::new(), coefficients: vec_new() }
+}
+
+/// Add a product. The result is false when its coefficient exceeds `i128`.
+fn add(p: &mut Polynomial, vars: &[u64], coefficient: i128) -> Result<bool, Failure>
+    uses alloc
+{
+    let slot = p.keys.insert(&vars)?;
+    match slot {
+        Slot::Found(i) => {
+            let good = increase(&mut p.coefficients, i, coefficient);
+            Ok(good)
+        }
+        Slot::Added(_) => {
+            put(&mut p.coefficients, coefficient)?;
+            Ok(true)
+        }
+    }
+}
+
+fn increase(coefficients: &mut [i128], i: usize, x: i128) -> bool {
+    if i >= coefficients.len() {
+        return false;
+    }
+    match plus(coefficients[i], x) {
+        Some(y) => {
+            coefficients[i] = y;
+            true
+        }
+        None => false,
+    }
+}
+
+/// The columns of product `i`, without the first `skip`.
+fn columns(p: &Polynomial, i: usize, skip: usize) -> Result<Vec<u64>, Failure>
+    uses alloc
+{
+    let mut vars: Vec<u64> = vec_new();
+    if i < p.keys.ends.len() {
+        let start: usize = if i == 0 { 0 } else { p.keys.ends[i - 1] };
+        let end: usize = p.keys.ends[i];
+        if start <= end && end <= p.keys.words.len() && skip <= end - start {
+            join(&mut vars, &p.keys.words[start + skip..end])?;
+        }
+    }
+    Ok(vars)
+}
+
+fn width(widths: &[u32], column: u64) -> u32 {
+    if column < widths.len() as u64 { widths[column as usize] } else { 0 }
+}
+
+/// Whether the places are the bits of a word.
+fn binary(scales: &[u64], width: u32) -> bool {
+    if scales.len() != width as usize {
+        return false;
+    }
+    for i in 0..scales.len() {
+        if i >= 64 || scales[i] != 1 <<% ((i % 64) as u32) {
+            return false;
+        }
+    }
+    true
+}
+
+/// Whether every axis is a `bool` or the bits of a word as wide as the answer.
+fn aligned(axes: &[Axis], output: u32, widths: &[u32]) -> bool {
+    for a in 0..axes.len() {
+        let w: u32 = width(&widths, axes[a].column as u64);
+        if w != 1 && (w != output || !binary(&axes[a].scales, w)) {
+            return false;
+        }
+    }
+    true
+}
+
+/// The columns of a term, which digits of one place have.
+struct Product {
+    /// The place, or `None` when every factor is a `bool`.
+    place: Option<usize>,
+    vars: Vec<u64>,
+}
+
+/// The columns of a term in increasing order, or `None` when its places differ. The digits here
+/// are 0 or 1, so a repeated column counts once.
+fn collected(axes: &[Axis], term: &Term, widths: &[u32]) -> Result<Option<Product>, Failure>
+    uses alloc
+{
+    let mut place: Option<usize> = None;
+    let mut vars: Vec<u64> = vec_new();
+    for k in 0..term.factors.len() {
+        let (a, i) = term.factors[k];
+        if a >= axes.len() {
+            return Ok(None);
+        }
+        let column: u64 = axes[a].column as u64;
+        if width(&widths, column) != 1 {
+            if place != None && place != Some(i) {
+                return Ok(None);
+            }
+            place = Some(i);
+        }
+        enter(&mut vars, column)?;
+    }
+    Ok(Some(Product { place: place, vars: vars }))
+}
+
+/// Insert a column in increasing order, unless it is there.
+fn enter(vars: &mut Vec<u64>, x: u64) -> Result<(), Failure>
+    uses alloc
+{
+    for k in 0..vars.len() {
+        if vars[k] == x {
+            return Ok(());
+        }
+    }
+    put(&mut vars, x)?;
+    settle(&mut vars);
+    Ok(())
+}
+
+/// Move the last word down to its place among the others.
+fn settle(vars: &mut [u64]) {
+    let n: usize = vars.len();
+    if n == 0 {
+        return;
+    }
+    for step in 1..n
+        invariant vars.len() == n
+    {
+        let k: usize = n - step;
+        if vars[k - 1] <= vars[k] {
+            break;
+        }
+        let x: u64 = vars[k];
+        vars[k] = vars[k - 1];
+        vars[k - 1] = x;
+    }
+}
+
+/// Add a term to the products of its place, or to the common ones. In `placed` the number of
+/// the place comes first. The result is false when no word operation has this term.
+fn sorted_in(
+    product: &Product,
+    coefficient: i128,
+    unit: i128,
+    common: &mut Polynomial,
+    placed: &mut Polynomial,
+) -> Result<bool, Failure>
+    uses alloc
+    requires unit > 0
+{
+    match product.place {
+        Some(i) => {
+            if i >= 64 {
+                return Ok(false);
+            }
+            let weight: i128 = 1 <<% ((i % 64) as u32);
+            if weight <= 0 || coefficient % weight != 0 {
+                return Ok(false);
+            }
+            let mut key: Vec<u64> = vec_new();
+            put(&mut key, i as u64)?;
+            join(&mut key, &product.vars)?;
+            add(&mut placed, &key, coefficient / weight)
+        }
+        None => {
+            if coefficient % unit != 0 {
+                return Ok(false);
+            }
+            add(&mut common, &product.vars, coefficient / unit)
+        }
+    }
+}
+
+/// Each variable stands for the digit at the current place. A scalar Boolean has the same value
+/// at every place. The result is the polynomial of every place, or `None` when they differ.
+fn common_place(
+    axes: &[Axis],
+    terms: &[Term],
+    intercept: i128,
+    output: u32,
+    widths: &[u32],
+) -> Result<Option<Polynomial>, Failure>
+    uses alloc
+{
+    let unit: i128 = limit(output) as i128;
+    if unit <= 0 || !aligned(&axes, output, &widths) || intercept % unit != 0 {
+        return Ok(None);
+    }
+    let mut common = nothing();
+    let mut placed = nothing();
+    let none: Vec<u64> = vec_new();
+    add(&mut common, &none, intercept / unit)?;
+    for t in 0..terms.len() {
+        let product = collected(&axes, &terms[t], &widths)?;
+        let product: Product = match product {
+            Some(p) => p,
+            None => {
+                return Ok(None);
+            }
+        };
+        let good = sorted_in(&product, terms[t].coefficient, unit, &mut common, &mut placed)?;
+        if !good {
+            return Ok(None);
+        }
+    }
+    let same = repeated(&placed, output)?;
+    if !same {
+        return Ok(None);
+    }
+    let good = merged(&placed, output, &mut common)?;
+    if !good {
+        return Ok(None);
+    }
+    Ok(Some(common))
+}
+
+/// Whether every place has the products of the last one, and it has some.
+fn repeated(placed: &Polynomial, output: u32) -> Result<bool, Failure>
+    uses alloc
+{
+    let mut counts = made(output as usize, 0usize)?;
+    let last: u64 = (output as u64) -% 1;
+    for i in 0..placed.coefficients.len() {
+        let place: u64 = placed.keys.word(i, 0);
+        if placed.coefficients[i] != 0 {
+            if place >= counts.len() as u64 {
+                return Ok(false);
+            }
+            counts[place as usize] = counts[place as usize] +% 1;
+            let mut key = columns(&placed, i, 0)?;
+            if key.len() > 0 {
+                key[0] = last;
+            }
+            if amount(&placed, &key) != placed.coefficients[i] {
+                return Ok(false);
+            }
+        }
+    }
+    Ok(level(&counts))
+}
+
+/// The coefficient of a product.
+fn amount(p: &Polynomial, key: &[u64]) -> i128 {
+    match p.keys.find(&key) {
+        Some(i) => if i < p.coefficients.len() { p.coefficients[i] } else { 0 },
+        None => 0,
+    }
+}
+
+/// Whether all counts are the same and not 0.
+fn level(counts: &[usize]) -> bool {
+    for i in 0..counts.len() {
+        if counts[i] == 0 || counts[i] != counts[0] {
+            return false;
+        }
+    }
+    counts.len() > 0
+}
+
+/// Add the products of the last place to the common ones.
+fn merged(placed: &Polynomial, output: u32, common: &mut Polynomial) -> Result<bool, Failure>
+    uses alloc
+{
+    let last: u64 = (output as u64) -% 1;
+    for i in 0..placed.coefficients.len() {
+        if placed.coefficients[i] != 0 && placed.keys.word(i, 0) == last {
+            let vars = columns(&placed, i, 1)?;
+            let good = add(&mut common, &vars, placed.coefficients[i])?;
+            if !good {
+                return Ok(false);
+            }
+        }
+    }
+    Ok(true)
+}
+
+enum Step {
+    Visit(Polynomial),
+    Combine(u64),
+}
+
+/// The state of the expansion: what is left to do, the texts that are not yet combined, and the
+/// work that is left.
+struct Desk {
+    todo: Vec<Step>,
+    values: Vec<Vec<u8>>,
+    work: usize,
+}
+
+impl Desk {
+    fn pay(&mut self, n: usize) -> bool {
+        if n > self.work {
+            return false;
+        }
+        self.work = self.work - n;
+        true
+    }
+
+    /// Pay for a text and keep it.
+    fn finish(&mut self, text: Vec<u8>) -> Result<bool, Failure>
+        uses alloc
+    {
+        let paid = self.pay(text.len());
+        if !paid {
+            return Ok(false);
+        }
+        put(&mut self.values, text)?;
+        Ok(true)
+    }
+}
+
+/// Take the last element, which need not be a `Copy` value.
+fn popped<T>(v: &mut Vec<T>) -> Option<T> {
+    let n: usize = v.len();
+    if n == 0 {
+        return None;
+    }
+    let last = vec_remove(&mut v, n - 1);
+    Some(last)
+}
+
+/// Cofactor the sparse polynomial by setting a variable to 0 and 1. The work budget bounds
+/// expansion, with no dependency or recursion limit.
+fn packed(p: Polynomial, output: u32, names: &[Vec<u8>], widths: &[u32]) -> Result<
+    Option<Vec<u8>>,
+    Failure,
+>
+    uses alloc
+{
+    let mut desk = Desk { todo: vec_new(), values: vec_new(), work: WORK };
+    put(&mut desk.todo, Step::Visit(p))?;
+    for tries in 0..STEPS {
+        let step = popped(&mut desk.todo);
+        let step: Step = match step {
+            Some(s) => s,
+            None => {
+                break;
+            }
+        };
+        let good = perform(&mut desk, step, output, &names, &widths)?;
+        if !good {
+            return Ok(None);
+        }
+    }
+    let text = popped(&mut desk.values);
+    if long(&text) {
+        return Ok(None);
+    }
+    Ok(text)
+}
+
+fn perform(desk: &mut Desk, step: Step, output: u32, names: &[Vec<u8>], widths: &[u32]) -> Result<
+    bool,
+    Failure,
+>
+    uses alloc
+{
+    match step {
+        Step::Visit(p) => visit(&mut desk, &p, output, &widths),
+        Step::Combine(column) => combine(&mut desk, column, output, &names, &widths),
+    }
+}
+
+fn long(text: &Option<Vec<u8>>) -> bool {
+    match text {
+        Some(s) => s.len() > SOURCE,
+        None => false,
+    }
+}
+
+/// The variable to expand first: a `bool` before a word, and then the first column.
+fn lowest(p: &Polynomial, widths: &[u32]) -> Option<u64> {
+    let mut best: Option<u64> = None;
+    let mut start: usize = 0;
+    for i in 0..p.keys.ends.len() {
+        let end: usize = p.keys.ends[i];
+        if i < p.coefficients.len()
+            && p.coefficients[i] != 0
+            && start <= end
+            && end <= p.keys.words.len() {
+            best = first(best, &p.keys.words[start..end], &widths);
+        }
+        start = end;
+    }
+    best
+}
+
+fn first(best: Option<u64>, vars: &[u64], widths: &[u32]) -> Option<u64> {
+    let mut found: Option<u64> = best;
+    for k in 0..vars.len() {
+        found = earlier(found, vars[k], &widths);
+    }
+    found
+}
+
+fn earlier(best: Option<u64>, column: u64, widths: &[u32]) -> Option<u64> {
+    match best {
+        Some(b) => {
+            let first: u32 = width(&widths, b);
+            let next: u32 = width(&widths, column);
+            if next < first || (next == first && column < b) { Some(column) } else { best }
+        }
+        None => Some(column),
+    }
+}
+
+/// Replace a polynomial by its two cofactors, or by its text when it has no variable. The
+/// result is false when the work is spent or the value is neither 0 nor 1.
+fn visit(desk: &mut Desk, p: &Polynomial, output: u32, widths: &[u32]) -> Result<bool, Failure>
+    uses alloc
+{
+    match lowest(&p, &widths) {
+        Some(column) => {
+            let mut lo = nothing();
+            let mut hi = nothing();
+            let good = halve(&mut desk, &p, column, &mut lo, &mut hi)?;
+            if !good {
+                return Ok(false);
+            }
+            put(&mut desk.todo, Step::Combine(column))?;
+            put(&mut desk.todo, Step::Visit(hi))?;
+            put(&mut desk.todo, Step::Visit(lo))?;
+            Ok(true)
+        }
+        None => {
+            let none: Vec<u64> = vec_new();
+            let x: i128 = amount(&p, &none);
+            if x != 0 && x != 1 {
+                return Ok(false);
+            }
+            let text = uniform(x == 1, output)?;
+            desk.finish(text)
+        }
+    }
+}
+
+fn halve(
+    desk: &mut Desk,
+    p: &Polynomial,
+    column: u64,
+    lo: &mut Polynomial,
+    hi: &mut Polynomial,
+) -> Result<bool, Failure>
+    uses alloc
+{
+    for i in 0..p.coefficients.len() {
+        if p.coefficients[i] != 0 {
+            let vars = columns(&p, i, 0)?;
+            let paid = desk.pay(vars.len() +% 1);
+            if !paid {
+                return Ok(false);
+            }
+            let rest = without(&vars, column)?;
+            if rest.len() == vars.len() {
+                add(&mut lo, &vars, p.coefficients[i])?;
+            }
+            let good = add(&mut hi, &rest, p.coefficients[i])?;
+            if !good {
+                return Ok(false);
+            }
+        }
+    }
+    Ok(true)
+}
+
+fn without(vars: &[u64], column: u64) -> Result<Vec<u64>, Failure>
+    uses alloc
+{
+    let mut rest: Vec<u64> = vec_new();
+    for k in 0..vars.len() {
+        if vars[k] != column {
+            put(&mut rest, vars[k])?;
+        }
+    }
+    Ok(rest)
+}
+
+/// Join the texts of the two cofactors.
+fn combine(desk: &mut Desk, column: u64, output: u32, names: &[Vec<u8>], widths: &[u32]) -> Result<
+    bool,
+    Failure,
+>
+    uses alloc
+{
+    let hi = popped(&mut desk.values);
+    let lo = popped(&mut desk.values);
+    match hi {
+        Some(hi) => match lo {
+            Some(lo) => {
+                if column >= names.len() as u64 {
+                    return Ok(false);
+                }
+                let guard: bool = width(&widths, column) == 1;
+                let text = choice(&names[column as usize], &lo, &hi, guard, output)?;
+                desk.finish(text)
+            }
+            None => Ok(false),
+        },
+        None => Ok(false),
+    }
+}
+
+/// The columns and places of each term, one term after the other.
+struct Keys {
+    words: Vec<u64>,
+    ends: Vec<usize>,
+}
+
+fn keys(axes: &[Axis], terms: &[Term]) -> Result<Keys, Failure>
+    uses alloc
+{
+    let mut all = Keys { words: vec_new(), ends: vec_new() };
+    for t in 0..terms.len() {
+        spell(&axes, &terms[t], &mut all.words)?;
+        let end: usize = all.words.len();
+        put(&mut all.ends, end)?;
+    }
+    Ok(all)
+}
+
+fn spell(axes: &[Axis], term: &Term, words: &mut Vec<u64>) -> Result<(), Failure>
+    uses alloc
+{
+    for k in 0..term.factors.len() {
+        let (a, i) = term.factors[k];
+        if a < axes.len() {
+            put(&mut words, axes[a].column as u64)?;
+            put(&mut words, i as u64)?;
+        }
+    }
+    Ok(())
+}
+
+/// Whether term `a` has a smaller key than term `b`. The first difference decides, and a key
+/// comes before its extensions.
+fn smaller(words: &[u64], ends: &[usize], a: usize, b: usize) -> bool {
+    if a >= ends.len() || b >= ends.len() {
+        return false;
+    }
+    let left: usize = if a == 0 { 0 } else { ends[a - 1] };
+    let right: usize = if b == 0 { 0 } else { ends[b - 1] };
+    if left > ends[a] || right > ends[b] || ends[a] > words.len() || ends[b] > words.len() {
+        return false;
+    }
+    let n: usize = ends[a] - left;
+    let m: usize = ends[b] - right;
+    for k in 0..n {
+        if k >= m {
+            return false;
+        }
+        if words[left + k] != words[right + k] {
+            return words[left + k] < words[right + k];
+        }
+    }
+    n < m
+}
+
+/// The terms with a coefficient, in the order of their keys. Equal keys keep their order.
+fn arranged(axes: &[Axis], terms: &[Term]) -> Result<Vec<usize>, Failure>
+    uses alloc
+{
+    let all = keys(&axes, &terms)?;
+    let mut order: Vec<usize> = vec_new();
+    for t in 0..terms.len() {
+        if terms[t].coefficient != 0 {
+            put(&mut order, t)?;
+        }
+    }
+    let mut spare = made(order.len(), 0usize)?;
+    let mut run: usize = 1;
+    for doubling in 0..64u8 {
+        if run >= order.len() {
+            break;
+        }
+        merge(&all.words, &all.ends, &order, &mut spare, run);
+        let merged = mem_replace(&mut spare, vec_new());
+        spare = mem_replace(&mut order, merged);
+        run = run *% 2;
+    }
+    Ok(order)
+}
+
+/// Merge neighbouring runs of `run` terms.
+fn merge(words: &[u64], ends: &[usize], from: &[usize], to: &mut [usize], run: usize) {
+    let mut start: usize = 0;
+    for pairs in 0..from.len() {
+        if start >= from.len() {
+            break;
+        }
+        let mid: usize = ahead(start, run, from.len());
+        let end: usize = ahead(mid, run, from.len());
+        join_runs(&words, &ends, &from, &mut to, start, mid, end);
+        start = end;
+    }
+}
+
+fn ahead(at: usize, run: usize, most: usize) -> usize
+    ensures result <= most
+{
+    if at >= most || run >= most - at { most } else { at + run }
+}
+
+fn join_runs(
+    words: &[u64],
+    ends: &[usize],
+    from: &[usize],
+    to: &mut [usize],
+    start: usize,
+    mid: usize,
+    end: usize,
+) {
+    let mut a: usize = start;
+    let mut b: usize = mid;
+    if start > end || end > to.len() {
+        return;
+    }
+    for k in start..end
+        invariant end <= to.len()
+    {
+        let right: bool = b < end && (a >= mid || later(&words, &ends, &from, a, b));
+        if right {
+            to[k] = pick(&from, b);
+            b = b +% 1;
+        } else {
+            to[k] = pick(&from, a);
+            a = a +% 1;
+        }
+    }
+}
+
+fn pick(from: &[usize], i: usize) -> usize {
+    if i < from.len() { from[i] } else { 0 }
+}
+
+/// Whether the term at `a` must come after the one at `b`.
+fn later(words: &[u64], ends: &[usize], from: &[usize], a: usize, b: usize) -> bool {
+    smaller(&words, &ends, pick(&from, b), pick(&from, a))
+}
+
+/// The least and the greatest sum of the terms so far.
+struct Range {
+    low: i128,
+    high: i128,
+}
+
+/// Bound each product and every partial sum over the declared input domain. A negative
+/// coefficient becomes a subtraction. Reject the expression if the independent intervals do not
+/// establish safety for the result type.
+fn arithmetic(
+    axes: &[Axis],
+    terms: &[Term],
+    intercept: i128,
+    output: u32,
+    names: &[Vec<u8>],
+    widths: &[u32],
+) -> Result<Option<Vec<u8>>, Failure>
+    uses alloc
+{
+    if intercept < 0 || intercept > limit(output) as i128 {
+        return Ok(None);
+    }
+    let mut range = Range { low: intercept, high: intercept };
+    let mut text = Buffer::new();
+    if intercept != 0 {
+        literal(&mut text, intercept, output);
+    }
+    let order = arranged(&axes, &terms)?;
+    let good = summed(&axes, &terms, &order, output, &names, &widths, &mut range, &mut text)?;
+    if !good {
+        return Ok(None);
+    }
+    if text.data.len() == 0 {
+        literal(&mut text, 0, output);
+    }
+    let s = closed(text)?;
+    Ok(Some(s))
+}
+
+/// Append the terms in the given order. The result is false when the sum may leave the result
+/// type or the text becomes too long.
+fn summed(
+    axes: &[Axis],
+    terms: &[Term],
+    order: &[usize],
+    output: u32,
+    names: &[Vec<u8>],
+    widths: &[u32],
+    range: &mut Range,
+    text: &mut Buffer,
+) -> Result<bool, Failure>
+    uses alloc
+{
+    for k in 0..order.len() {
+        let t: usize = order[k];
+        if t >= terms.len() {
+            return Ok(false);
+        }
+        let good = append(&axes, &terms[t], output, &names, &widths, &mut range, &mut text)?;
+        if !good || text.data.len() > SOURCE {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+/// Append a nonnegative number of the result type.
+fn literal(out: &mut Buffer, x: i128, output: u32)
+    uses alloc
+{
+    out.wide(x as% u128);
+    out.text("u");
+    out.uint(output as u64);
+}
+
+/// Append a term. The result is false when its bound or the sum may leave the result type.
+fn append(
+    axes: &[Axis],
+    term: &Term,
+    output: u32,
+    names: &[Vec<u8>],
+    widths: &[u32],
+    range: &mut Range,
+    text: &mut Buffer,
+) -> Result<bool, Failure>
+    uses alloc
+{
+    let mut parts = Buffer::new();
+    let bound = factors(&axes, &term, output, &names, &widths, &mut parts);
+    let bound: i128 = match bound {
+        Some(x) => x,
+        None => {
+            return Ok(false);
+        }
+    };
+    let inside = widen(&mut range, bound, term.coefficient < 0, limit(output) as i128);
+    if !inside {
+        return Ok(false);
+    }
+    if term.coefficient < 0 {
+        text.text(" - ");
+    } else if text.data.len() > 0 {
+        text.text(" + ");
+    }
+    let product = closed(parts)?;
+    text.text(&product);
+    Ok(true)
+}
+
+fn widen(range: &mut Range, bound: i128, negative: bool, most: i128) -> bool {
+    let end = if negative { minus(range.low, bound) } else { plus(range.high, bound) };
+    match end {
+        Some(x) => {
+            if negative {
+                range.low = x;
+            } else {
+                range.high = x;
+            }
+            range.low >= 0 && range.high <= most
+        }
+        None => false,
+    }
+}
+
+/// Write the product of a term and return its largest value.
+fn factors(
+    axes: &[Axis],
+    term: &Term,
+    output: u32,
+    names: &[Vec<u8>],
+    widths: &[u32],
+    out: &mut Buffer,
+) -> Option<i128>
+    uses alloc
+{
+    let mut bound: i128 = if term.coefficient < 0 {
+        minus(0, term.coefficient)?
+    } else {
+        term.coefficient
+    };
+    let n: usize = term.factors.len();
+    let mut some = false;
+    if bound != 1 || n == 0 {
+        literal(&mut out, bound, output);
+        some = true;
+    }
+    for k in 0..n {
+        let (a, i) = term.factors[k];
+        if a >= axes.len() || axes[a].column >= names.len() {
+            return None;
+        }
+        let column: usize = axes[a].column;
+        let w: u32 = width(&widths, column as u64);
+        let place = placed_at(&axes[a].scales, i, w)?;
+        bound = times(bound, place.most as i128)?;
+        if some {
+            out.text(" * ");
+        }
+        factor(&names[column], w, output, place, some || n > 1, &mut out);
+        some = true;
+    }
+    Some(bound)
+}
+
+/// One place of a field: its scale, the number of its digits unless it is the last place, and
+/// its largest digit.
+#[derive(Copy)]
+struct Place {
+    scale: u64,
+    radix: Option<u64>,
+    most: u64,
+}
+
+fn placed_at(scales: &[u64], i: usize, w: u32) -> Option<Place> {
+    if i >= scales.len() {
+        return None;
+    }
+    let scale: u64 = scales[i];
+    if scale == 0 {
+        return None;
+    }
+    if i + 1 < scales.len() {
+        let radix: u64 = scales[i + 1] / scale;
+        return Some(Place { scale: scale, radix: Some(radix), most: radix -% 1 });
+    }
+    Some(Place { scale: scale, radix: None, most: limit(w) / scale })
+}
+
+/// Write one digit. `several` says that the product has something else too.
+fn factor(name: &[u8], w: u32, output: u32, place: Place, several: bool, out: &mut Buffer)
+    uses alloc
+{
+    if w == 1 {
+        out.text("(if ");
+        out.text(&name);
+        out.text(" { 1u");
+        out.uint(output as u64);
+        out.text(" } else { 0u");
+        out.uint(output as u64);
+        out.text(" })");
+        return;
+    }
+    let split: bool = place.scale > 1 || place.radix != None;
+    let nested: bool = split && (w != output || several);
+    if w != output {
+        out.text("(");
+    }
+    if nested {
+        out.text("(");
+    }
+    digit_text(&name, place, &mut out);
+    if nested {
+        out.text(")");
+    }
+    if w != output {
+        out.text(" as u");
+        out.uint(output as u64);
+        out.text(")");
+    }
+}
+
+fn digit_text(name: &[u8], place: Place, out: &mut Buffer)
+    uses alloc
+{
+    out.text(&name);
+    if place.scale > 1 {
+        out.text(" / ");
+        out.uint(place.scale);
+    }
+    match place.radix {
+        Some(r) => {
+            out.text(" % ");
+            out.uint(r);
+        }
+        None => {}
+    }
+}
+
+fn word(width: u32) -> bool {
+    width == 8 || width == 16 || width == 32 || width == 64
+}
+
+/// Whether the scales begin with 1, each is a larger multiple of the one before, and the last
+/// is a value of the field.
+fn places(scales: &[u64], most: u64) -> bool {
+    if scales.len() == 0 || scales[0] != 1 {
+        return false;
+    }
+    for i in 1..scales.len() {
+        if scales[i - 1] == 0 || scales[i] <= scales[i - 1] || scales[i] % scales[i - 1] != 0 {
+            return false;
+        }
+    }
+    scales[scales.len() - 1] <= most
+}
+
+fn grounded(axes: &[Axis], term: &Term) -> bool {
+    for k in 0..term.factors.len() {
+        let (a, i) = term.factors[k];
+        if a >= axes.len() || i >= axes[a].scales.len() {
+            return false;
+        }
+    }
+    true
+}
+
+/// Whether every field has a type, every axis a field and proper places, and every factor a
+/// place.
+fn valid(axes: &[Axis], terms: &[Term], output: u32, widths: &[u32]) -> bool {
+    if !word(output) {
+        return false;
+    }
+    for j in 0..widths.len() {
+        if widths[j] != 1 && !word(widths[j]) {
+            return false;
+        }
+    }
+    for a in 0..axes.len() {
+        if axes[a].column >= widths.len()
+            || !places(&axes[a].scales, limit(width(&widths, axes[a].column as u64))) {
+            return false;
+        }
+    }
+    for t in 0..terms.len() {
+        if !grounded(&axes, &terms[t]) {
+            return false;
+        }
+    }
+    true
+}
+
+pub fn lowered(
+    axes: &[Axis],
+    terms: &[Term],
+    intercept: i128,
+    output: u32,
+    names: &[Vec<u8>],
+    widths: &[u32],
+) -> Result<Vec<u8>, Failure> {
+    if output < 8 || names.len() != widths.len() || !valid(&axes, &terms, output, &widths) {
+        return Err(refuse(Error::Domain, "invalid numeric representation layout"));
+    }
+    emitted(&axes, &terms, intercept, output, &names, &widths)
+}
+
+fn emitted(
+    axes: &[Axis],
+    terms: &[Term],
+    intercept: i128,
+    output: u32,
+    names: &[Vec<u8>],
+    widths: &[u32],
+) -> Result<Vec<u8>, Failure>
+    uses alloc
+{
+    let common = common_place(&axes, &terms, intercept, output, &widths)?;
+    match common {
+        Some(p) => {
+            let text = packed(p, output, &names, &widths)?;
+            match text {
+                Some(s) => {
+                    return Ok(s);
+                }
+                None => {}
+            }
+        }
+        None => {}
+    }
+    let sum = arithmetic(&axes, &terms, intercept, output, &names, &widths)?;
+    match sum {
+        Some(s) => Ok(s),
+        None => Err(
+            refuse(
+                Error::Limit,
+                "cannot safely emit the fitted arithmetic within the source budget",
+            ),
+        ),
+    }
+}

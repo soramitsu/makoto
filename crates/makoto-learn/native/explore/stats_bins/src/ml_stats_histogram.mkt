@@ -1,0 +1,289 @@
+use ml_stats::{extent, present, present_pairs};
+use ml_stats_edges::{Placement, are_edges, bin_edges, place};
+use ml_stats_sums::{ZERO, collect, plain, settled};
+use ml_sum::Pair;
+use ml_vec::{copied, filled, push};
+
+/// The values outside the edges.
+struct Outside {
+    below: usize,
+    above: usize,
+}
+
+fn count(xs: &[f64], edges: &[f64], counts: &mut [usize]) -> Outside
+    requires edges.len() >= 2 && counts.len() + 1 == edges.len()
+    ensures counts.len() == old(counts).len()
+{
+    let mut out = Outside { below: 0, above: 0 };
+    for i in 0..xs.len() {
+        match place(&edges, xs[i]) {
+            Placement::Below => {
+                out.below = out.below +% 1;
+            }
+            Placement::Bin(b) => {
+                counts[b] = counts[b] +% 1;
+            }
+            Placement::Above => {
+                out.above = out.above +% 1;
+            }
+        }
+    }
+    out
+}
+
+fn counted(xs: &[f64], edges: Vec<f64>, capped: bool) -> Result<Histogram, Error>
+    uses alloc
+{
+    if !are_edges(&edges) || edges.len() < 2 {
+        return Err(Error::Domain);
+    }
+    if xs.len() > 0 {
+        extent(&xs)?;
+    }
+    let mut counts = filled(edges.len() - 1, 0usize)?;
+    if counts.len() + 1 != edges.len() {
+        return Err(Error::Limit);
+    }
+    let out = count(&xs, &edges, &mut counts);
+    Ok(
+        Histogram {
+            edges: edges,
+            counts: counts,
+            below: out.below,
+            above: out.above,
+            capped: capped,
+            used: xs.len(),
+            missing: 0,
+        },
+    )
+}
+
+pub fn histogram(xs: &[f64], rule: Rule) -> Result<Histogram, Error> {
+    let mut e = bin_edges(&xs, rule)?;
+    let edges = mem_replace(&mut e.edges, vec_new());
+    counted(&xs, edges, e.capped)
+}
+
+pub fn histogram_present(xs: &[f64], rule: Rule) -> Result<Histogram, Error> {
+    let p = present(&xs)?;
+    let mut h = histogram(&p.values, rule)?;
+    h.missing = p.missing;
+    Ok(h)
+}
+
+pub fn histogram_within(xs: &[f64], edges: &[f64]) -> Result<Histogram, Error> {
+    let e = copied(&edges)?;
+    counted(&xs, e, false)
+}
+
+pub fn histogram_within_present(xs: &[f64], edges: &[f64]) -> Result<Histogram, Error> {
+    let p = present(&xs)?;
+    let mut h = histogram_within(&p.values, &edges)?;
+    h.missing = p.missing;
+    Ok(h)
+}
+
+/// `share / (b - a)`, also when the difference is too large for a number.
+fn height(share: f64, a: f64, b: f64) -> f64 {
+    let width = b - a;
+    if width - width == 0.0 { share / width } else { 0.5 * share / (0.5 * b - 0.5 * a) }
+}
+
+pub fn densities(h: &Histogram) -> Result<Vec<f64>, Error> {
+    let mut placed: usize = 0;
+    for i in 0..h.counts.len() {
+        placed = placed +% h.counts[i];
+    }
+    if placed == 0 || h.edges.len() != h.counts.len() +% 1 {
+        return Err(Error::Domain);
+    }
+    let n = placed as% f64;
+    let mut v: Vec<f64> = vec_new();
+    for i in 0..h.counts.len() {
+        if i + 1 < h.edges.len() {
+            // The share first, as the count over a very small width can overflow.
+            let share = h.counts[i] as% f64 / n;
+            push(&mut v, height(share, h.edges[i], h.edges[i + 1]))?;
+        }
+    }
+    Ok(v)
+}
+
+/// The running sums of the weights below, in each bin and above.
+fn weigh(xs: &[f64], ws: &[f64], edges: &[f64], sums: &mut [Pair])
+    requires edges.len() >= 2
+    ensures sums.len() == old(sums).len()
+{
+    for i in 0..xs.len() {
+        if i < ws.len() {
+            let at: usize = match place(&edges, xs[i]) {
+                Placement::Below => 0,
+                Placement::Bin(b) => b + 1,
+                Placement::Above => edges.len(),
+            };
+            if at < sums.len() {
+                let mut s = sums[at];
+                collect(&mut s, plain(ws[i]));
+                sums[at] = s;
+            }
+        }
+    }
+}
+
+fn value(sums: &[Pair], i: usize) -> f64 {
+    if i >= sums.len() {
+        return 0.0;
+    }
+    let s = settled(sums[i]);
+    let v = s.hi + s.lo;
+    // The weights are not negative, so only a sum beyond the largest number is not finite.
+    if v - v == 0.0 { v } else { 1.0 / 0.0 }
+}
+
+pub fn weighted_histogram(xs: &[f64], ws: &[f64], edges: &[f64]) -> Result<
+    WeightedHistogram,
+    Error,
+> {
+    if xs.len() != ws.len() {
+        return Err(Error::Shape);
+    }
+    if !are_edges(&edges) || edges.len() < 2 {
+        return Err(Error::Domain);
+    }
+    if xs.len() > 0 {
+        extent(&xs)?;
+        let e = extent(&ws)?;
+        if e.low < 0.0 {
+            return Err(Error::Domain);
+        }
+    }
+    let bins = edges.len() - 1;
+    let mut sums = filled(edges.len() +% 1, ZERO)?;
+    weigh(&xs, &ws, &edges, &mut sums);
+    let mut weights: Vec<f64> = vec_new();
+    for i in 0..bins {
+        push(&mut weights, value(&sums, i + 1))?;
+    }
+    let e = copied(&edges)?;
+    Ok(
+        WeightedHistogram {
+            edges: e,
+            weights: weights,
+            below: value(&sums, 0),
+            above: value(&sums, edges.len()),
+            used: xs.len(),
+            missing: 0,
+        },
+    )
+}
+
+pub fn weighted_histogram_present(xs: &[f64], ws: &[f64], edges: &[f64]) -> Result<
+    WeightedHistogram,
+    Error,
+> {
+    let p = present_pairs(&xs, &ws)?;
+    let mut h = weighted_histogram(&p.first, &p.second, &edges)?;
+    h.missing = p.missing;
+    Ok(h)
+}
+
+/// Count the observations in the cells, and return how many lie outside.
+fn count_pairs(xs: &[f64], ys: &[f64], a: &[f64], b: &[f64], counts: &mut [usize]) -> usize
+    requires a.len() >= 2 && b.len() >= 2
+    ensures counts.len() == old(counts).len()
+{
+    let across = b.len() - 1;
+    let mut outside: usize = 0;
+    for i in 0..xs.len() {
+        if i < ys.len() {
+            let mut at: usize = counts.len();
+            match place(&a, xs[i]) {
+                Placement::Bin(p) => match place(&b, ys[i]) {
+                    Placement::Bin(q) => {
+                        at = p *% across +% q;
+                    }
+                    _ => {}
+                },
+                _ => {}
+            }
+            if at < counts.len() {
+                counts[at] = counts[at] +% 1;
+            } else {
+                outside = outside +% 1;
+            }
+        }
+    }
+    outside
+}
+
+fn paired(xs: &[f64], ys: &[f64], a: Vec<f64>, b: Vec<f64>, capped: bool) -> Result<
+    PairHistogram,
+    Error,
+>
+    uses alloc
+{
+    if xs.len() != ys.len() {
+        return Err(Error::Shape);
+    }
+    if !are_edges(&a) || !are_edges(&b) || a.len() < 2 || b.len() < 2 {
+        return Err(Error::Domain);
+    }
+    if xs.len() > 0 {
+        extent(&xs)?;
+        extent(&ys)?;
+    }
+    let size: usize = match ml_vec::product(a.len() - 1, b.len() - 1) {
+        Some(s) => s,
+        None => {
+            return Err(Error::Limit);
+        }
+    };
+    let mut counts = filled(size, 0usize)?;
+    let outside = count_pairs(&xs, &ys, &a, &b, &mut counts);
+    Ok(
+        PairHistogram {
+            x_edges: a,
+            y_edges: b,
+            counts: counts,
+            outside: outside,
+            capped: capped,
+            used: xs.len(),
+            missing: 0,
+        },
+    )
+}
+
+pub fn histogram_of_pairs(xs: &[f64], ys: &[f64], x_rule: Rule, y_rule: Rule) -> Result<
+    PairHistogram,
+    Error,
+> {
+    if xs.len() != ys.len() {
+        return Err(Error::Shape);
+    }
+    let mut a = bin_edges(&xs, x_rule)?;
+    let mut b = bin_edges(&ys, y_rule)?;
+    let x_edges = mem_replace(&mut a.edges, vec_new());
+    let y_edges = mem_replace(&mut b.edges, vec_new());
+    paired(&xs, &ys, x_edges, y_edges, a.capped || b.capped)
+}
+
+pub fn histogram_of_pairs_present(xs: &[f64], ys: &[f64], x_rule: Rule, y_rule: Rule) -> Result<
+    PairHistogram,
+    Error,
+> {
+    let p = present_pairs(&xs, &ys)?;
+    let mut h = histogram_of_pairs(&p.first, &p.second, x_rule, y_rule)?;
+    h.missing = p.missing;
+    Ok(h)
+}
+
+pub fn histogram_of_pairs_within(
+    xs: &[f64],
+    ys: &[f64],
+    x_edges: &[f64],
+    y_edges: &[f64],
+) -> Result<PairHistogram, Error> {
+    let a = copied(&x_edges)?;
+    let b = copied(&y_edges)?;
+    paired(&xs, &ys, a, b, false)
+}

@@ -1,0 +1,132 @@
+use ml_cluster_lanes::{nearest, squared};
+use ml_real::INFINITY;
+use ml_vec::{fill, row_fits};
+
+/// Far more than the squares of differences that become 0 can take away from a distance.
+const TINY: f64 = 3.054936363499605e-151;
+
+/// A little more and a little less than 1, against the rounding of one sum.
+const UP: f64 = 1.0000000000000004;
+
+const DOWN: f64 = 0.9999999999999996;
+
+pub fn margin(cols: usize) -> f64 {
+    (cols as% f64 + 16.0) * 8.881784197001252e-16
+}
+
+/// A number above the distance whose computed square is `q`.
+fn above(q: f64, slack: f64) -> f64 {
+    f64_sqrt(q) * (1.0 + slack) + TINY
+}
+
+/// A number below the distance whose computed square is `q`, or 0.
+fn below(q: f64, slack: f64) -> f64 {
+    let x = f64_sqrt(q) * (1.0 - slack) - TINY;
+    if x > 0.0 { x } else { 0.0 }
+}
+
+fn lower_to(v: &mut [f64], j: usize, x: f64)
+    ensures v.len() == old(v).len()
+{
+    if j < v.len() && x < v[j] {
+        v[j] = x;
+    }
+}
+
+pub fn half_gaps(centres: &[f64], count: usize, cols: usize, slack: f64, half: &mut [f64]) {
+    fill(&mut half, INFINITY);
+    for i in 0..count
+        invariant half.len() == count
+    {
+        for j in 0..i
+            invariant half.len() == count
+        {
+            proof {
+                row_fits(i as int, count as int, cols as int);
+                row_fits(j as int, count as int, cols as int);
+            }
+            let q = squared(
+                &centres[i * cols..i * cols + cols],
+                &centres[j * cols..j * cols + cols],
+            );
+            let h = 0.5 * below(q, slack);
+            lower_to(&mut half, i, h);
+            lower_to(&mut half, j, h);
+        }
+    }
+}
+
+pub fn place(
+    x: &[f64],
+    panels: &[f64],
+    centres: &[f64],
+    count: usize,
+    cols: usize,
+    half: &[f64],
+    slack: f64,
+    p: Placed,
+) -> Placed {
+    let mut tried: usize = 0;
+    if p.label < count {
+        let own = half[p.label];
+        let gap = (if own > p.lower { own } else { p.lower }) * (1.0 - slack);
+        if p.upper < gap {
+            return Placed { label: p.label, upper: p.upper, lower: p.lower, evaluations: 0 };
+        }
+        proof {
+            row_fits(p.label as int, count as int, cols as int);
+        }
+        let q = squared(&centres[p.label * cols..p.label * cols + cols], &x);
+        let near = above(q, slack);
+        if near < gap {
+            return Placed { label: p.label, upper: near, lower: p.lower, evaluations: 1 };
+        }
+        tried = 1;
+    }
+    let n = nearest(&panels, &x);
+    Placed {
+        label: n.at,
+        upper: above(n.first, slack),
+        lower: below(n.second, slack),
+        evaluations: count +% tried,
+    }
+}
+
+pub fn drifts(before: &[f64], now: &[f64], count: usize, cols: usize, drift: &mut [f64]) {
+    let slack = margin(cols);
+    for j in 0..count
+        invariant drift.len() == count
+    {
+        proof {
+            row_fits(j as int, count as int, cols as int);
+        }
+        let q = squared(&before[j * cols..j * cols + cols], &now[j * cols..j * cols + cols]);
+        drift[j] = above(q, slack);
+    }
+}
+
+pub fn widen(labels: &[usize], drift: &[f64], upper: &mut [f64], lower: &mut [f64]) {
+    let mut at: usize = 0;
+    let mut first: f64 = 0.0;
+    let mut second: f64 = 0.0;
+    for j in 0..drift.len() {
+        if drift[j] > first {
+            second = first;
+            first = drift[j];
+            at = j;
+        } else if drift[j] > second {
+            second = drift[j];
+        }
+    }
+    for i in 0..labels.len()
+        invariant upper.len() == labels.len()
+        invariant lower.len() == labels.len()
+    {
+        let j = labels[i];
+        if j < drift.len() {
+            upper[i] = (upper[i] + drift[j]) * UP;
+        }
+        let x = (lower[i] - (if j == at { second } else { first })) * DOWN;
+        lower[i] = if x > 0.0 { x } else { 0.0 };
+    }
+}

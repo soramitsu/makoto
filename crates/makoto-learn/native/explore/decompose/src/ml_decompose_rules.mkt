@@ -1,0 +1,360 @@
+use ml_decompose::{Config, defaults, fit};
+use ml_decompose_centre::prepare;
+use ml_draw::{normal, uniform};
+use ml_linalg::least;
+use ml_log::ln;
+use ml_matrix::{is_valid, transposed, zeros};
+use ml_matrix_cells::cell_fits;
+use ml_matrix_columns::{column_norms, divide_columns};
+use ml_matrix_parts::take_columns;
+use ml_random::permutation;
+use ml_real::{from_order_key, order_key};
+use ml_sum::sum;
+use ml_vec::{filled, push, row_fits};
+
+/// `1 + 2^-40`.
+const MARGIN: f64 = 1.0000000000009095;
+
+fn above(x: f64, limit: f64) -> bool {
+    x > limit * MARGIN
+}
+
+pub fn kaiser(p: &Pca) -> usize {
+    let varied = p.cols -% p.constant;
+    let average = p.total_variance / varied as% f64;
+    for k in 0..p.variances.len() {
+        if !above(p.variances[k], average) {
+            return k;
+        }
+    }
+    p.variances.len()
+}
+
+pub fn reaching(p: &Pca, share: f64) -> usize {
+    for k in 0..p.running.len() {
+        if p.running[k] >= share {
+            return k + 1;
+        }
+    }
+    p.running.len()
+}
+
+/// The tails of the harmonic sum, from the smallest term on.
+fn stick_shares(q: usize, out: &mut [f64]) {
+    let mut s = 0.0;
+    for i in 0..q {
+        let k = q - 1 - i;
+        s = s + 1.0 / ((k as% f64) + 1.0);
+        if k < out.len() {
+            out[k] = s / q as% f64;
+        }
+    }
+}
+
+fn leading(xs: &[f64], limits: &[f64]) -> usize {
+    for k in 0..xs.len() {
+        if k >= limits.len() || !above(xs[k], limits[k]) {
+            return k;
+        }
+    }
+    xs.len()
+}
+
+pub fn broken_stick(p: &Pca) -> Result<Stick, Error> {
+    let mut expected = filled(p.ratios.len(), 0.0)?;
+    stick_shares(p.rank, &mut expected);
+    let count = leading(&p.ratios, &expected);
+    Ok(Stick { count: count, expected: expected })
+}
+
+pub fn parallel_defaults() -> ParallelConfig {
+    ParallelConfig { repeats: 200, quantile: 0.95, noise: Noise::Normal }
+}
+
+/// Half a chi-squared number for a shape of at least 1.
+fn gamma(shape: f64, g: &mut Rng) -> f64 {
+    let d = shape - 1.0 / 3.0;
+    let c = 1.0 / f64_sqrt(9.0 * d);
+    // More than 95 of 100 tries succeed.
+    for _tries in 0..256u32 {
+        let x = normal(&mut g);
+        let u = uniform(&mut g);
+        let w = 1.0 + c * x;
+        let v = w * w * w;
+        if v > 0.0 && ln(1.0 - u) < 0.5 * x * x + d - d * v + d * ln(v) {
+            return d * v;
+        }
+    }
+    d
+}
+
+pub fn chi_squared(degrees: usize, g: &mut Rng) -> f64 {
+    if degrees > 6 {
+        let half = gamma(0.5 * degrees as% f64, &mut g);
+        return 2.0 * half;
+    }
+    let mut s = 0.0;
+    for _i in 0..degrees {
+        let x = normal(&mut g);
+        s = s + x * x;
+    }
+    s
+}
+
+/// Draw the triangle for `freedom` degrees of freedom into the `k` by `q` table `r`.
+fn draw_triangle(r: &mut [f64], k: usize, q: usize, freedom: usize, g: &mut Rng)
+    requires r.len() == k * q && k <= q && k <= freedom
+    ensures r.len() == old(r).len()
+{
+    for i in 0..k {
+        for j in i..q {
+            proof {
+                cell_fits(i as int, j as int, k as int, q as int);
+            }
+            if i == j {
+                let v = chi_squared(freedom - i, &mut g);
+                r[i * q + j] = f64_sqrt(v);
+            } else {
+                r[i * q + j] = normal(&mut g);
+            }
+        }
+    }
+}
+
+/// A table with the same correlations as normal data with `freedom + 1` rows and `q` columns.
+fn normal_table(k: usize, q: usize, freedom: usize, g: &mut Rng) -> Result<Matrix, Error>
+    uses alloc
+{
+    if k > q || k > freedom {
+        return Err(Error::Shape);
+    }
+    let mut r = zeros(k, q)?;
+    draw_triangle(&mut r.data, k, q, freedom, &mut g);
+    let norms = column_norms(&r)?;
+    divide_columns(&mut r, &norms)?;
+    Ok(r)
+}
+
+/// Put each row of `t` in a random order. The rows are the variables here.
+fn permute_rows(t: &mut [f64], rows: usize, cols: usize, g: &mut Rng) -> Result<(), Error>
+    uses alloc
+    requires t.len() == rows * cols
+    ensures t.len() == old(t).len()
+{
+    for i in 0..rows {
+        let order = permutation(cols, &mut g)?;
+        let mut spare = filled(cols, 0.0)?;
+        proof {
+            row_fits(i as int, rows as int, cols as int);
+        }
+        permute(&mut t[i * cols..i * cols + cols], &order, &mut spare);
+    }
+    Ok(())
+}
+
+fn permute(x: &mut [f64], order: &[usize], spare: &mut [f64])
+    ensures x.len() == old(x).len()
+{
+    let n = x.len();
+    if order.len() != n || spare.len() != n {
+        return;
+    }
+    for i in 0..n {
+        spare[i] = x[i];
+    }
+    for i in 0..n {
+        if order[i] < n {
+            x[i] = spare[order[i]];
+        }
+    }
+}
+
+/// Copy the squares of `values` over `divisor` into column `at` of the table `out` of `repeats`
+/// columns. Values that are missing at the end stay 0.
+fn record(values: &[f64], divisor: f64, out: &mut [f64], rows: usize, repeats: usize, at: usize)
+    requires out.len() == rows * repeats && at < repeats
+    ensures out.len() == old(out).len()
+{
+    for k in 0..rows {
+        if k < values.len() {
+            proof {
+                cell_fits(k as int, at as int, rows as int, repeats as int);
+            }
+            out[k * repeats + at] = values[k] * values[k] / divisor;
+        }
+    }
+}
+
+struct Draws {
+    /// Row `k` has the variances of component `k` in the tables without structure.
+    all: Matrix,
+    /// The tables whose singular values did not converge.
+    failed: usize,
+}
+
+fn draws(table: &Matrix, freedom: usize, k: usize, config: &ParallelConfig, g: &mut Rng) -> Result<
+    Draws,
+    Error,
+>
+    uses alloc
+{
+    let mut failed = 0usize;
+    let mut all = zeros(k, config.repeats)?;
+    let mut columns = transposed(&table)?;
+    for at in 0..config.repeats {
+        match config.noise {
+            Noise::Normal => {
+                let t = normal_table(k, table.cols, freedom, &mut g)?;
+                let s = ml_svd::values(&t)?;
+                keep(&s.values, 1.0, &mut all, at)?;
+                if !s.converged {
+                    failed = failed +% 1;
+                }
+            }
+            Noise::Permuted => {
+                permute_table(&mut columns, &mut g)?;
+                let s = ml_svd::values(&columns)?;
+                keep(&s.values, freedom as% f64, &mut all, at)?;
+                if !s.converged {
+                    failed = failed +% 1;
+                }
+            }
+        }
+    }
+    Ok(Draws { all: all, failed: failed })
+}
+
+fn permute_table(columns: &mut Matrix, g: &mut Rng) -> Result<(), Error>
+    uses alloc
+{
+    if !is_valid(&columns) {
+        return Err(Error::Shape);
+    }
+    let (rows, cols) = (columns.rows, columns.cols);
+    permute_rows(&mut columns.data, rows, cols, &mut g)
+}
+
+fn keep(values: &[f64], divisor: f64, all: &mut Matrix, at: usize) -> Result<(), Error> {
+    if !is_valid(&all) || at >= all.cols {
+        return Err(Error::Shape);
+    }
+    let (rows, cols) = (all.rows, all.cols);
+    record(&values, divisor, &mut all.data, rows, cols, at);
+    Ok(())
+}
+
+/// The keys of a slice, sorted.
+fn sorted_keys(xs: &[f64]) -> Result<Vec<i64>, Error>
+    uses alloc
+{
+    let mut keys = filled(xs.len(), 0i64)?;
+    write_keys(&xs, &mut keys);
+    ml_sort::sort(&mut keys)?;
+    Ok(keys)
+}
+
+fn write_keys(xs: &[f64], keys: &mut [i64]) {
+    for i in 0..xs.len() {
+        if i < keys.len() {
+            keys[i] = order_key(xs[i]);
+        }
+    }
+}
+
+/// The value at `p (n - 1)` among sorted values, between two of them in proportion.
+fn quantile_of(keys: &[i64], p: f64) -> f64 {
+    let n = keys.len();
+    if n == 0 {
+        return 0.0;
+    }
+    let place = p * (n - 1) as% f64;
+    let low = f64_floor(place) as% usize;
+    if low >= n - 1 {
+        return from_order_key(keys[n - 1]);
+    }
+    let a = from_order_key(keys[low]);
+    let b = from_order_key(keys[low + 1]);
+    a + (place - f64_floor(place)) * (b - a)
+}
+
+/// The mean and the quantile of each row of `all`.
+fn summarize(
+    all: &[f64],
+    rows: usize,
+    cols: usize,
+    p: f64,
+    means: &mut Vec<f64>,
+    limits: &mut Vec<f64>,
+) -> Result<(), Error>
+    uses alloc
+    requires all.len() == rows * cols
+{
+    for k in 0..rows {
+        proof {
+            row_fits(k as int, rows as int, cols as int);
+        }
+        push(&mut means, sum(&all[k * cols..k * cols + cols]) / cols as% f64)?;
+        let keys = sorted_keys(&all[k * cols..k * cols + cols])?;
+        push(&mut limits, quantile_of(&keys, p))?;
+    }
+    Ok(())
+}
+
+/// The positions of the columns that are not constant.
+fn varied(spread: &[f64]) -> Result<Vec<usize>, Error>
+    uses alloc
+{
+    let mut out: Vec<usize> = vec_new();
+    for j in 0..spread.len() {
+        if spread[j] > 0.0 {
+            push(&mut out, j)?;
+        }
+    }
+    Ok(out)
+}
+
+fn copy_start(from: &[f64], to: &mut [f64]) {
+    for i in 0..from.len() {
+        if i < to.len() {
+            to[i] = from[i];
+        }
+    }
+}
+
+pub fn parallel(x: &Matrix, config: &ParallelConfig, g: &mut Rng) -> Result<Parallel, Error> {
+    if config.repeats == 0 {
+        return Err(Error::Limit);
+    }
+    if x.rows < 2 || !(config.quantile >= 0.0 && config.quantile <= 1.0) {
+        return Err(Error::Domain);
+    }
+    let freedom = x.rows - 1;
+    let mut o: Config = defaults();
+    o.scale = true;
+    let p = fit(&x, &o)?;
+    let own = varied(&p.spread)?;
+    let k = least(freedom, own.len());
+    let mut observed = filled(k, 0.0)?;
+    copy_start(&p.variances, &mut observed);
+    let ready = prepare(&x, true, true, freedom as% f64)?;
+    let table = take_columns(&ready.table, &own)?;
+    let d = draws(&table, freedom, k, &config, &mut g)?;
+    if !is_valid(&d.all) {
+        return Err(Error::Shape);
+    }
+    let mut means: Vec<f64> = vec_new();
+    let mut limits: Vec<f64> = vec_new();
+    summarize(&d.all.data, d.all.rows, d.all.cols, config.quantile, &mut means, &mut limits)?;
+    let count = leading(&observed, &limits);
+    Ok(
+        Parallel {
+            count: count,
+            observed: observed,
+            means: means,
+            limits: limits,
+            repeats: config.repeats,
+            failed: d.failed,
+            converged: p.converged && d.failed == 0,
+        },
+    )
+}

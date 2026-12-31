@@ -1,0 +1,156 @@
+use ml_bounds::{bounds_of, common, grown, union};
+use ml_geometry::Point;
+use ml_label::{Glyph, Span};
+use ml_paint::{Rgba, Style};
+use ml_path::Verb;
+use ml_scene::{Device, Group, Image, Page, Text, play};
+use ml_vec::{pop, push};
+
+struct Extents {
+    boxes: Vec<Rect>,
+    clips: Vec<Rect>,
+    symbols: Vec<Rect>,
+    full: bool,
+}
+
+const NOTHING: Rect = Rect { left: 0.0, bottom: 0.0, right: 0.0, top: 0.0 };
+
+fn or_nothing(r: Option<Rect>) -> Rect {
+    match r {
+        Some(q) => q,
+        None => NOTHING,
+    }
+}
+
+fn half_of(style: &Style) -> f64 {
+    match style.stroke {
+        Some(p) => p.width / 2.0,
+        None => 0.0,
+    }
+}
+
+impl Extents {
+    fn checked(&mut self, r: Result<(), Error>) {
+        if let Err(_) = r {
+            self.full = true;
+        }
+    }
+
+    fn take(&mut self, r: Rect)
+        uses alloc
+    {
+        let n = self.clips.len();
+        let seen = if n > 0 { common(r, self.clips[n - 1]) } else { Some(r) };
+        if let Some(q) = seen {
+            let done = push(&mut self.boxes, q);
+            self.checked(done);
+        }
+    }
+}
+
+impl Device for Extents {
+    fn start(&mut self, page: &Page, title: &[u8], about: &[u8])
+        uses alloc
+    {}
+
+    fn symbol(&mut self, index: usize, verbs: &[Verb], points: &[Point])
+        uses alloc
+    {
+        let done = push(&mut self.symbols, or_nothing(bounds_of(&verbs, &points)));
+        self.checked(done);
+    }
+
+    fn path(&mut self, item: usize, style: &Style, verbs: &[Verb], points: &[Point])
+        uses alloc
+    {
+        let b = bounds_of(&verbs, &points);
+        if let Some(r) = b {
+            self.take(grown(r, half_of(&style)));
+        }
+    }
+
+    fn marks(
+        &mut self,
+        item: usize,
+        symbol: usize,
+        style: &Style,
+        at: &[Point],
+        sizes: &[f64],
+        colors: &[Rgba],
+    )
+        uses alloc
+    {
+        let s = if symbol < self.symbols.len() { self.symbols[symbol] } else { NOTHING };
+        let half = half_of(&style);
+        let mut all: Option<Rect> = None;
+        for i in 0..at.len() {
+            let k = if i < sizes.len() { sizes[i] } else { 1.0 };
+            let r = Rect {
+                left: at[i].x + k * s.left - half,
+                bottom: at[i].y + k * s.bottom - half,
+                right: at[i].x + k * s.right + half,
+                top: at[i].y + k * s.top + half,
+            };
+            all = match all {
+                Some(q) => Some(union(q, r)),
+                None => Some(r),
+            };
+        }
+        if let Some(r) = all {
+            self.take(r);
+        }
+    }
+
+    fn image(&mut self, item: usize, image: &Image, samples: &[u8])
+        uses alloc
+    {
+        self.take(image.place);
+    }
+
+    fn text(&mut self, item: usize, text: &Text)
+        uses alloc
+    {}
+
+    fn span(&mut self, text: &Text, span: &Span, glyphs: &[Glyph], letters: &[u8])
+        uses alloc
+    {}
+
+    fn end_text(&mut self, text: &Text)
+        uses alloc
+    {}
+
+    fn group(&mut self, item: usize, group: &Group, verbs: &[Verb], points: &[Point])
+        uses alloc
+    {
+        let n = self.clips.len();
+        let mut r = Rect { left: -1e9, bottom: -1e9, right: 1e9, top: 1e9 };
+        if n > 0 {
+            r = self.clips[n - 1];
+        }
+        if group.clip != None {
+            r = or_nothing(common(r, or_nothing(bounds_of(&verbs, &points))));
+        }
+        let done = push(&mut self.clips, r);
+        self.checked(done);
+    }
+
+    fn end_group(&mut self, group: &Group)
+        uses alloc
+    {
+        let last = pop(&mut self.clips);
+    }
+
+    fn finish(&mut self, page: &Page)
+        uses alloc
+    {}
+}
+
+pub fn extents(s: &Scene) -> Result<Vec<Rect>, Error> {
+    let mut e = Extents { boxes: vec_new(), clips: vec_new(), symbols: vec_new(), full: false };
+    play(&s, &mut e)?;
+    if e.full {
+        return Err(Error::Memory);
+    }
+    let boxes = mem_replace(&mut e.boxes, vec_new());
+    Ok(boxes)
+}

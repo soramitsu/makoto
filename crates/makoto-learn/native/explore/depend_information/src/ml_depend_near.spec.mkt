@@ -1,0 +1,82 @@
+use ml_error::Error;
+
+/// Mutual information of numbers from the distances to near neighbours, in nats.
+///
+/// `information_near` is the first estimator of Kraskov, Stögbauer and Grassberger (2004):
+///
+///     I = psi(k) + psi(n) - mean(psi(a_i + 1) + psi(b_i + 1)).
+///
+/// `d_i` is the distance of pair `i` to its `k`-th nearest neighbour, where the distance of two pairs is the larger one of `|x - x'|` and
+/// `|y - y'|`. `a_i` is the number of other pairs with `|x - x_i| < d_i`, and `b_i` the same for `y`. `psi` is the digamma
+/// function, whose values at whole numbers are harmonic numbers less a constant that cancels here.
+///
+/// `information_between` is the estimator of Ross (2014) for a category and a number:
+///
+///     I = psi(k) + psi(n) - mean(psi(n_i) + psi(m_i)),
+///
+/// where `n_i` is the size of the category of observation `i`, `d_i` the distance to its `k`-th nearest neighbour in that
+/// category, and `m_i` the number of all observations with `|y - y_i| < d_i`, itself included.
+///
+/// Neither has a parameter for the shape of the relation. Both can be below 0 by chance. The estimate falls short for
+/// relations so strong that the density changes within the distance to the `k`-th neighbour.
+///
+/// *Values that occur often.* Where the `k`-th neighbour is at the distance 0, the pair lies on a point with a probability of its own and
+/// there is no density. Its terms are then those for shares: `psi(c_i)` with the number `c_i` of pairs at this point takes the
+/// place of `psi(k)`, and `a_i + 1`, `b_i + 1` or `m_i` count the equal values, always with pair `i` itself. Data with a few different values so
+/// get about the mutual information of their table of counts. `tied` says how many pairs were treated in this way. Whole numbers of which few occur more than `k` times
+/// lie between the two cases, and the estimate is too large for them. Take `information_cells` or a table of counts there.
+
+/// What to do with the numbers before distances are taken. The mutual information of the population is the same.
+#[derive(Copy)]
+pub enum Scale {
+    /// Divide by the standard deviation.
+    Deviation,
+    /// Replace the value with the rank `r` by the quantile `(r - 1/2) / n` of the normal distribution. The estimate then depends on the
+    /// ranks alone, and far values have no effect. Equal values stay equal.
+    Normal,
+}
+
+#[derive(Copy)]
+pub struct Near {
+    /// The number of neighbours. A larger one varies less and is further from the truth for strong relations.
+    pub k: usize,
+    pub scale: Scale,
+}
+
+/// 3 neighbours and `Normal`.
+pub fn near_default() -> Near
+    ensures result.k > 0;
+
+example near_default() == Near { k: 3, scale: Scale::Normal };
+example near_default() != Near { k: 0, scale: Scale::Normal };
+
+#[derive(Copy)]
+pub struct Shared {
+    /// The estimate, which can be below 0.
+    pub information: f64,
+    /// `sqrt(1 - exp(-2 I))`, and 0 for an estimate below 0: the magnitude of the correlation of two normal
+    /// variables with this mutual information (Linfoot, 1957).
+    pub correlation: f64,
+    /// Observations whose `k`-th neighbour is at the distance 0.
+    pub tied: usize,
+    pub used: usize,
+    pub missing: usize,
+}
+
+/// `Error::Shape` when the lengths differ. `Error::Domain` for a NaN or an infinity, when `k` is 0 or not below the
+/// number of pairs, and with `Deviation` for a constant variable.
+pub fn information_near(xs: &[f64], ys: &[f64], o: Near) -> Result<Shared, Error>
+    uses alloc;
+
+/// The same for the pairs without a missing value.
+pub fn information_near_present(xs: &[f64], ys: &[f64], o: Near) -> Result<Shared, Error>
+    uses alloc;
+
+/// `codes[i]` is any number that names the category of `ys[i]`. A category with `k` observations or fewer uses all of its others. One with
+/// a single observation says nothing about the relation and is left out, and `missing` counts it. The result does not depend on
+/// the scale of `ys`. `Error::Domain` for a NaN or an infinity, for `k = 0`, and when nothing is left.
+pub fn information_between(codes: &[usize], ys: &[f64], k: usize) -> Result<Shared, Error>
+    uses alloc;
+
+/// `sqrt(1 - exp(-2 i))`, and 0 for `i` below 0.
+pub fn informational_correlation(i: f64) -> f64;

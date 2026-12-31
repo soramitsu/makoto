@@ -1,0 +1,158 @@
+use ml_vec::extend;
+use ml_vec::push;
+
+impl Buffer {
+    pub fn new() -> Buffer {
+        Buffer { data: vec_new(), full: false }
+    }
+
+    pub fn text(&mut self, s: &[u8]) {
+        let done = extend(&mut self.data, &s);
+        match done {
+            Ok(_) => {}
+            Err(_) => {
+                self.full = true;
+                return;
+            }
+        }
+    }
+
+    pub fn byte(&mut self, b: u8) {
+        let done = push(&mut self.data, b);
+        match done {
+            Ok(_) => {}
+            Err(_) => {
+                self.full = true;
+                return;
+            }
+        }
+    }
+
+    pub fn repeat(&mut self, b: u8, count: usize) {
+        for i in 0..count
+            invariant self.data.len() >= old(self).data.len()
+        {
+            self.byte(b);
+        }
+    }
+
+    pub fn uint(&mut self, n: u64) {
+        let mut digits: [u8; 20] = [48; 20];
+        let first = decimal(n, &mut digits);
+        self.text(&digits[first..20]);
+    }
+
+    pub fn sint(&mut self, n: i64) {
+        if n < 0 {
+            self.byte(45);
+        }
+        self.uint(magnitude(n));
+    }
+
+    pub fn wide(&mut self, n: u128) {
+        let mut digits: [u8; 39] = [48; 39];
+        let first = wide_decimal(n, &mut digits);
+        self.text(&digits[first..39]);
+    }
+
+    pub fn padded(&mut self, n: u64, width: usize) {
+        let mut digits: [u8; 20] = [48; 20];
+        let first = decimal(n, &mut digits);
+        let count: usize = 20 - first;
+        if count < width {
+            self.repeat(48, width - count);
+        }
+        self.text(&digits[first..20]);
+    }
+
+    pub fn aligned(&mut self, n: u64, width: usize) {
+        let mut digits: [u8; 20] = [48; 20];
+        let first = decimal(n, &mut digits);
+        let count: usize = 20 - first;
+        if count < width {
+            self.repeat(32, width - count);
+        }
+        self.text(&digits[first..20]);
+    }
+
+    pub fn fixed(&mut self, n: i64, places: usize) {
+        if n < 0 {
+            self.byte(45);
+        }
+        let mut digits: [u8; 20] = [48; 20];
+        let first = decimal(magnitude(n), &mut digits);
+        // The unused leading cells hold zeros, so a short value gets its leading `0.`.
+        let point: usize = 20 - places;
+        let start: usize = if first < point { first } else { point - 1 };
+        self.text(&digits[start..point]);
+        if places > 0 {
+            self.byte(46);
+            self.text(&digits[point..20]);
+        }
+    }
+
+    pub fn hex(&mut self, n: u64, width: usize) {
+        let mut digits: [u8; 16] = [48; 16];
+        let mut first: usize = 15;
+        let mut rest: u64 = n;
+        for k in 0..16usize
+            invariant first <= 15
+        {
+            let d: u8 = (rest % 16) as u8;
+            digits[15 - k] = if d < 10 { 48 + d } else { 87 + d };
+            rest = rest / 16;
+            first = 15 - k;
+            if rest == 0 {
+                break;
+            }
+        }
+        let count: usize = 16 - first;
+        if count < width {
+            self.repeat(48, width - count);
+        }
+        self.text(&digits[first..16]);
+    }
+
+    pub fn finish(self) -> Result<Vec<u8>, Error> {
+        if self.full {
+            return Err(Error::Memory);
+        }
+        let mut whole = self;
+        let data = mem_replace(&mut whole.data, vec_new());
+        Ok(data)
+    }
+}
+
+/// Write the decimal digits of `n` at the end of `out` and return the index of the first.
+fn decimal(n: u64, out: &mut [u8; 20]) -> usize
+    ensures result <= 19
+{
+    let mut rest: u64 = n;
+    for k in 0..20usize {
+        out[19 - k] = 48 + ((rest % 10) as u8);
+        rest = rest / 10;
+        if rest == 0 {
+            return 19 - k;
+        }
+    }
+    0
+}
+
+fn wide_decimal(n: u128, out: &mut [u8; 39]) -> usize
+    ensures result <= 38
+{
+    let mut rest: u128 = n;
+    for k in 0..39usize {
+        out[38 - k] = 48 + ((rest % 10) as u8);
+        rest = rest / 10;
+        if rest == 0 {
+            return 38 - k;
+        }
+    }
+    0
+}
+
+/// The absolute value, which for the least `i64` does not fit an `i64`.
+fn magnitude(n: i64) -> u64 {
+    if n < 0 { ((-(n + 1)) as u64) + 1 } else { n as u64 }
+}

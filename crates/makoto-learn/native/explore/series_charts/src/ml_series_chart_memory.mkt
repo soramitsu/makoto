@@ -1,0 +1,223 @@
+use ml_buffer::Buffer;
+use ml_charts_page::{plain_name, tell, tell_all, title_from};
+use ml_charts_text::{counted, decimals, number};
+use ml_log::log10;
+use ml_plot::Share;
+use ml_plot_theme::{Pattern, hue};
+use ml_real::{max, min};
+use ml_series_chart_parts::{check_chart, has_values};
+use ml_series_partial::partial_from;
+use ml_series_portmanteau::{band, partial_band};
+use ml_stats_autocorrelation::{Autocorrelation, autocorrelation_present};
+use ml_vec::{filled, push};
+
+pub fn usual_lags(n: usize) -> usize {
+    let m = n as% f64;
+    let k = f64_floor(min(10.0 * log10(max(m, 1.0)), m / 2.0)) as% usize;
+    if k < 1 { 1 } else { k }
+}
+
+fn has_gap(xs: &[f64]) -> bool {
+    for i in 0..xs.len() {
+        if xs[i] != xs[i] {
+            return true;
+        }
+    }
+    false
+}
+
+fn found(xs: &[f64], lags: usize, level: f64, o: SeriesChart) -> Result<Autocorrelation, Error>
+    uses alloc
+{
+    check_chart(o)?;
+    if !has_values(&xs) || !(level > 0.0 && level < 1.0) {
+        return Err(Error::Domain);
+    }
+    let a = autocorrelation_present(&xs, if lags == 0 { usual_lags(xs.len()) } else { lags })?;
+    if has_gap(&a.values) {
+        return Err(Error::Domain);
+    }
+    Ok(a)
+}
+
+/// The coefficients from the lag 1 on, over an area of the half width `wide` at each lag.
+fn draw(f: &mut Figure, values: &[f64], wide: &[f64], o: SeriesChart) -> Result<(), Error>
+    uses alloc
+{
+    let t = f.theme;
+    let mut ks: Vec<f64> = vec_new();
+    let mut rs: Vec<f64> = vec_new();
+    let mut low: Vec<f64> = vec_new();
+    let mut high: Vec<f64> = vec_new();
+    for k in 0..values.len() {
+        if k > 0 && k < wide.len() {
+            push(&mut ks, k as% f64 * o.step)?;
+            push(&mut rs, values[k])?;
+            push(&mut low, 0.0 - wide[k])?;
+            push(&mut high, wide[k])?;
+        }
+    }
+    f.band(&ks, &low, &high);
+    f.color(t.quiet);
+    f.stems(&ks, &rs);
+    f.color(hue(&t, 0));
+    f.size(0.6 * t.marker);
+    f.level(0.0);
+    f.color(t.ink);
+    f.dash(Pattern::Solid);
+    f.width(t.axis);
+    f.x_range(0.0, 0.0 / 0.0);
+    Ok(())
+}
+
+fn say_lag(f: &mut Figure, o: SeriesChart)
+    uses alloc
+{
+    if o.step == 1.0 {
+        f.x_label("Lag (steps)");
+    } else {
+        f.x_label("Lag");
+    }
+}
+
+pub fn autocorrelation_on(
+    f: &mut Figure,
+    xs: &[f64],
+    lags: usize,
+    level: f64,
+    assumed: Band,
+    o: SeriesChart,
+) -> Result<(), Error> {
+    let a = found(&xs, lags, level, o)?;
+    say_lag(&mut f, o);
+    f.y_label("Autocorrelation");
+    let wide = band(&a, level, assumed)?;
+    draw(&mut f, &a.values, &wide, o)
+}
+
+pub fn partial_on(f: &mut Figure, xs: &[f64], lags: usize, level: f64, o: SeriesChart) -> Result<
+    (),
+    Error,
+> {
+    let a = found(&xs, lags, level, o)?;
+    say_lag(&mut f, o);
+    f.y_label("Partial");
+    let p = partial_from(&a.values)?;
+    let wide = filled(p.values.len(), partial_band(a.used, level))?;
+    draw(&mut f, &p.values, &wide, o)
+}
+
+pub fn correlogram(xs: &[f64], lags: usize, level: f64, assumed: Band, o: SeriesChart) -> Result<
+    Figure,
+    Error,
+> {
+    let mut t = o.theme;
+    t.height = 1.2 * t.height;
+    let mut f = Figure::new(t);
+    f.panels(2, 1);
+    f.share_x(Share::Grid);
+    f.share_y(Share::All);
+    f.panel(0, 0);
+    autocorrelation_on(&mut f, &xs, lags, level, assumed, o)?;
+    f.panel(1, 0);
+    partial_on(&mut f, &xs, lags, level, o)?;
+    let mut b = Buffer::new();
+    b.text("Above, the autocorrelations of ");
+    counted(&mut b, xs.len(), "step");
+    b.text(
+        ". Below, the partial ones, without what the smaller lags explain. The tinted area holds ",
+    );
+    number(&mut b, 100.0 * level, 3);
+    b.text("% of the coefficients of a series ");
+    match assumed {
+        Band::White => b.text("without memory"),
+        Band::Bartlett => b.text("whose memory ends before the lag"),
+    }
+    b.text(".");
+    tell_all(&mut f, b);
+    Ok(f)
+}
+
+// Pairs
+
+fn pairs_on(f: &mut Figure, xs: &[f64], lag: usize, r: f64, o: SeriesChart) -> Result<(), Error>
+    uses alloc
+{
+    let mut x: Vec<f64> = vec_new();
+    let mut y: Vec<f64> = vec_new();
+    let n = xs.len();
+    for i in 0..n {
+        let j = i +% lag;
+        if j < n && xs[i] == xs[i] && xs[j] == xs[j] {
+            push(&mut x, xs[i])?;
+            push(&mut y, xs[j])?;
+        }
+    }
+    if x.len() == 0 {
+        return Err(Error::Domain);
+    }
+    let t = f.theme;
+    f.slope(0.0, 1.0);
+    f.scatter(&x, &y);
+    f.color(hue(&t, 0));
+    f.fade(0.6);
+    f.size(0.7 * t.marker);
+    let mut b = Buffer::new();
+    b.text("Lag ");
+    number(&mut b, lag as% f64 * o.step, 4);
+    b.text(": ");
+    decimals(&mut b, r, 2);
+    title_from(&mut f, b);
+    Ok(())
+}
+
+pub fn lag_chart(xs: &[f64], lags: &[usize], name: &[u8], o: SeriesChart) -> Result<Figure, Error> {
+    check_chart(o)?;
+    let count = lags.len();
+    if count == 0 || count > 16 || !has_values(&xs) {
+        return Err(Error::Domain);
+    }
+    let mut most: usize = 0;
+    for k in 0..count {
+        if lags[k] == 0 || lags[k] >= xs.len() {
+            return Err(Error::Domain);
+        }
+        if lags[k] > most {
+            most = lags[k];
+        }
+    }
+    let a = autocorrelation_present(&xs, most)?;
+    // As many columns as leave each panel at least 70 points.
+    let mut cols: usize = 1;
+    for c in 0..5usize {
+        if c > 0 && c <= count && o.theme.width >= 70.0 * c as% f64 {
+            cols = c;
+        }
+    }
+    if cols == 0 {
+        return Err(Error::Domain);
+    }
+    let rows = (count +% cols -% 1) / cols;
+    let mut t = o.theme;
+    t.height = (t.width - 5.0 * t.size) / cols as% f64 * rows as% f64
+        + 5.0 * t.size
+        + 1.6 * t.size * rows as% f64;
+    let mut f = Figure::new(t);
+    f.panels(rows, cols);
+    f.share_x(Share::All);
+    f.share_y(Share::All);
+    for k in 0..count {
+        f.panel(k / cols, k % cols);
+        f.x_label("Earlier value");
+        f.y_label("Value");
+        let r = if lags[k] < a.values.len() { a.values[lags[k]] } else { 0.0 / 0.0 };
+        pairs_on(&mut f, &xs, lags[k], r, o)?;
+    }
+    let mut b = Buffer::new();
+    b.text("Each value of ");
+    plain_name(&mut b, &name);
+    b.text(" against the one some steps before it, with the line where both are equal.");
+    tell_all(&mut f, b);
+    tell(&mut f, "The number after each lag is the autocorrelation.");
+    Ok(f)
+}

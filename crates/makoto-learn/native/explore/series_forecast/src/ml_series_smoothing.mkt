@@ -1,0 +1,854 @@
+use ml_exp::exp;
+use ml_log::ln;
+use ml_real::{INFINITY, NAN, is_infinite, ldexp};
+use ml_stats_sums::unit;
+use ml_vec::{copied, filled, push};
+
+// The recursion
+
+/// The weights of the error in the three parts.
+#[derive(Copy)]
+struct Gains {
+    level: f64,
+    slope: f64,
+    season: f64,
+    damping: f64,
+}
+
+fn gains(p: Parts, w: Weights) -> Gains {
+    let sloped = has_slope(p);
+    Gains {
+        level: w.level,
+        slope: if sloped { w.level * w.slope } else { 0.0 },
+        season: if p.period > 0 { (1.0 - w.level) * w.season } else { 0.0 },
+        damping: match p.slope {
+            Slope::Level => 0.0,
+            Slope::Steady => 1.0,
+            Slope::Damped => w.damping,
+        },
+    }
+}
+
+/// The level and the slope of one series of states.
+#[derive(Copy)]
+struct State {
+    level: f64,
+    slope: f64,
+}
+
+/// Go through the series from the state `start` and the season in `season`. `fitted` takes the
+/// forecasts and `errors` the errors.
+fn walk(
+    ys: &[f64],
+    g: Gains,
+    start: State,
+    season: &mut [f64],
+    fitted: &mut [f64],
+    errors: &mut [f64],
+) -> State
+    ensures season.len() == old(season).len()
+    ensures fitted.len() == old(fitted).len()
+    ensures errors.len() == old(errors).len()
+{
+    let m = season.len();
+    let mut s = start;
+    let mut place: usize = 0;
+    for t in 0..ys.len()
+        invariant season.len() == m
+        invariant fitted.len() == old(fitted).len()
+        invariant errors.len() == old(errors).len()
+    {
+        if place >= m {
+            place = 0;
+        }
+        let own = if place < m { season[place] } else { 0.0 };
+        let base = s.level + g.damping * s.slope;
+        let f = base + own;
+        let e = if ys[t] == ys[t] { ys[t] - f } else { 0.0 };
+        if t < fitted.len() && t < errors.len() {
+            fitted[t] = f;
+            errors[t] = if ys[t] == ys[t] { e } else { NAN };
+        }
+        s = State { level: base + g.level * e, slope: g.damping * s.slope + g.slope * e };
+        put(&mut season, place, own + g.season * e);
+        place = place +% 1;
+    }
+    s
+}
+
+// The numbers before the first step
+
+/// One column of states for each unknown number, beginning with 1 for it and 0 for the others.
+/// The unknown numbers are the level, the slope if there is one, and all of the season but the last.
+struct Columns {
+    count: usize,
+    sloped: bool,
+    levels: Vec<f64>,
+    slopes: Vec<f64>,
+    /// `count` numbers for each place of the period.
+    seasons: Vec<f64>,
+    /// The forecast of each column at the present step.
+    row: Vec<f64>,
+}
+
+fn at(xs: &[f64], i: usize) -> f64 {
+    if i < xs.len() { xs[i] } else { 0.0 }
+}
+
+fn put(xs: &mut [f64], i: usize, x: f64)
+    ensures xs.len() == old(xs).len()
+{
+    if i < xs.len() {
+        xs[i] = x;
+    }
+}
+
+fn unknowns(p: Parts) -> usize {
+    let sloped: usize = match p.slope {
+        Slope::Level => 0,
+        _ => 1,
+    };
+    1 +% sloped +% (if p.period > 0 { p.period - 1 } else { 0 })
+}
+
+fn columns(p: Parts) -> Result<Columns, Error>
+    uses alloc
+{
+    let k = unknowns(p);
+    let sloped = has_slope(p);
+    let mut c = Columns {
+        count: k,
+        sloped: sloped,
+        levels: filled(k, 0.0)?,
+        slopes: filled(k, 0.0)?,
+        seasons: filled(k *% p.period, 0.0)?,
+        row: filled(k, 0.0)?,
+    };
+    put(&mut c.levels, 0, 1.0);
+    let first: usize = if sloped { 2 } else { 1 };
+    if sloped {
+        put(&mut c.slopes, 1, 1.0);
+    }
+    for j in 0..k {
+        if j >= first {
+            put(&mut c.seasons, (j -% first) *% k +% j, 1.0);
+            put(&mut c.seasons, (p.period -% 1) *% k +% j, -1.0);
+        }
+    }
+    Ok(c)
+}
+
+/// The forecasts of all columns for a step at this place of the period. The result is the largest
+/// magnitude in them.
+fn forecasts(
+    row: &mut [f64],
+    levels: &[f64],
+    slopes: &[f64],
+    seasons: &[f64],
+    place: usize,
+    damping: f64,
+) -> f64
+    ensures row.len() == old(row).len()
+{
+    let k = row.len();
+    let mut most = 0.0;
+    for j in 0..k {
+        if j < levels.len() && j < slopes.len() {
+            let x = levels[j] + damping * slopes[j] + at(&seasons, place *% k +% j);
+            row[j] = x;
+            if f64_abs(x) > most {
+                most = f64_abs(x);
+            }
+        }
+    }
+    most
+}
+
+/// The new states of all columns, whose values are 0 and whose errors are `-row`, or 0 in a gap.
+fn advance(
+    row: &[f64],
+    levels: &mut [f64],
+    slopes: &mut [f64],
+    seasons: &mut [f64],
+    place: usize,
+    g: Gains,
+    present: bool,
+)
+    ensures levels.len() == old(levels).len()
+    ensures slopes.len() == old(slopes).len()
+    ensures seasons.len() == old(seasons).len()
+{
+    let k = row.len();
+    for j in 0..k
+        invariant levels.len() == old(levels).len()
+        invariant slopes.len() == old(slopes).len()
+        invariant seasons.len() == old(seasons).len()
+    {
+        if j < levels.len() && j < slopes.len() {
+            let e = if present { 0.0 - row[j] } else { 0.0 };
+            let b = g.damping * slopes[j];
+            levels[j] = levels[j] + b + g.level * e;
+            slopes[j] = b + g.slope * e;
+            let i = place *% k +% j;
+            if i < seasons.len() {
+                seasons[i] = seasons[i] + g.season * e;
+            }
+        }
+    }
+}
+
+/// Add a row to the normal equations `a x = b`, of which the lower triangle is used.
+fn collect_row(a: &mut [f64], b: &mut [f64], row: &[f64], y: f64)
+    ensures a.len() == old(a).len()
+    ensures b.len() == old(b).len()
+{
+    let k = row.len();
+    for i in 0..k
+        invariant a.len() == old(a).len()
+        invariant b.len() == old(b).len()
+    {
+        let x = row[i];
+        for j in 0..i +% 1
+            invariant a.len() == old(a).len()
+            invariant b.len() == old(b).len()
+        {
+            let place = i *% k +% j;
+            if place < a.len() && j < k {
+                a[place] = a[place] + x * row[j];
+            }
+        }
+        if i < b.len() {
+            b[i] = b[i] + x * y;
+        }
+    }
+}
+
+/// `a[i, j]` less the products of the columns before `j`.
+fn reduced(a: &[f64], k: usize, i: usize, j: usize) -> f64 {
+    let mut s = at(&a, i *% k +% j);
+    for l in 0..j {
+        s = s - at(&a, i *% k +% l) * at(&a, j *% k +% l);
+    }
+    s
+}
+
+/// Solve the normal equations by Cholesky's method. A number whose pivot is nothing but rounding
+/// becomes 0. `b` takes the solution.
+fn solve(a: &mut [f64], b: &mut [f64])
+    ensures b.len() == old(b).len()
+{
+    let k = b.len();
+    for j in 0..k
+        invariant b.len() == k
+    {
+        let whole = at(&a, j *% k +% j);
+        let rest = reduced(&a, k, j, j);
+        let root = if rest > 1e-11 * whole { f64_sqrt(rest) } else { 0.0 };
+        for i in j..k
+            invariant b.len() == k
+        {
+            let x = if root == 0.0 {
+                0.0
+            } else {
+                if i == j { root } else { reduced(&a, k, i, j) / root }
+            };
+            put(&mut a, i *% k +% j, x);
+        }
+    }
+    for i in 0..k
+        invariant b.len() == k
+    {
+        let mut s = b[i];
+        for l in 0..i {
+            s = s - at(&a, i *% k +% l) * at(&b, l);
+        }
+        let d = at(&a, i *% k +% i);
+        put(&mut b, i, if d > 0.0 { s / d } else { 0.0 });
+    }
+    for r in 0..k
+        invariant b.len() == k
+    {
+        let i = k - 1 - r;
+        let mut s = b[i];
+        for l in 0..k {
+            if l > i {
+                s = s - at(&a, l *% k +% i) * at(&b, l);
+            }
+        }
+        let d = at(&a, i *% k +% i);
+        put(&mut b, i, if d > 0.0 { s / d } else { 0.0 });
+    }
+}
+
+/// The numbers before the first step with the smallest sum of squared errors. `errors` are those of
+/// the walk from zeros.
+fn starts(ys: &[f64], errors: &[f64], p: Parts, g: Gains) -> Result<Vec<f64>, Error>
+    uses alloc
+{
+    let mut c = columns(p)?;
+    let k = c.count;
+    let mut a = filled(k *% k, 0.0)?;
+    let mut b = filled(k, 0.0)?;
+    let mut place: usize = 0;
+    for t in 0..ys.len() {
+        if place >= p.period {
+            place = 0;
+        }
+        let most = forecasts(&mut c.row, &c.levels, &c.slopes, &c.seasons, place, g.damping);
+        let present = ys[t] == ys[t] && t < errors.len();
+        if present {
+            collect_row(&mut a, &mut b, &c.row, at(&errors, t));
+        }
+        advance(&c.row, &mut c.levels, &mut c.slopes, &mut c.seasons, place, g, present);
+        place = place +% 1;
+        // Once a whole period has faded the later steps say nothing about the beginning.
+        if most < 1e-14 && faded(&c.levels, &c.slopes, &c.seasons) {
+            break;
+        }
+    }
+    solve(&mut a, &mut b);
+    Ok(b)
+}
+
+fn faded(levels: &[f64], slopes: &[f64], seasons: &[f64]) -> bool {
+    small(&levels) && small(&slopes) && small(&seasons)
+}
+
+fn small(xs: &[f64]) -> bool {
+    for i in 0..xs.len() {
+        if f64_abs(xs[i]) >= 1e-14 {
+            return false;
+        }
+    }
+    true
+}
+
+/// The season for all places from the unknown numbers after the first `from`.
+fn whole_season(season: &mut [f64], b: &[f64], from: usize) {
+    let mut s = 0.0;
+    let m = season.len();
+    for i in 0..m {
+        if i +% 1 < m {
+            season[i] = at(&b, from +% i);
+            s = s + season[i];
+        } else {
+            season[i] = 0.0 - s;
+        }
+    }
+}
+
+// Smoothing
+
+fn sum_squares(xs: &[f64]) -> f64 {
+    let mut s = 0.0;
+    for i in 0..xs.len() {
+        if xs[i] == xs[i] {
+            s = s + xs[i] * xs[i];
+        }
+    }
+    s
+}
+
+/// One smoothing of prepared values.
+fn smoothed(ys: &[f64], p: Parts, w: Weights, count: usize, more: usize) -> Result<Smoothing, Error>
+    uses alloc
+{
+    let g = gains(p, w);
+    let mut fitted = filled(ys.len(), 0.0)?;
+    let mut errors = filled(ys.len(), 0.0)?;
+    let mut season = filled(p.period, 0.0)?;
+    let zero = State { level: 0.0, slope: 0.0 };
+    let _end = walk(&ys, g, zero, &mut season, &mut fitted, &mut errors);
+    let b = starts(&ys, &errors, p, g)?;
+    let sloped = has_slope(p);
+    let first = State { level: at(&b, 0), slope: if sloped { at(&b, 1) } else { 0.0 } };
+    whole_season(&mut season, &b, if sloped { 2 } else { 1 });
+    let first_season = copied(&season)?;
+    let end = walk(&ys, g, first, &mut season, &mut fitted, &mut errors);
+    let squares = sum_squares(&errors);
+    let numbers = unknowns(p) +% more;
+    Ok(
+        Smoothing {
+            parts: p,
+            weights: w,
+            first_level: first.level,
+            first_slope: first.slope,
+            first_season: first_season,
+            level: end.level,
+            slope: end.slope,
+            season: turned(&season, ys.len())?,
+            squares: squares,
+            deviation: if count > numbers {
+                f64_sqrt(squares / (count - numbers) as% f64)
+            } else {
+                NAN
+            },
+            fitted: fitted,
+            errors: errors,
+            count: count,
+            fitted_numbers: numbers,
+        },
+    )
+}
+
+/// The season in the order of the steps to come, after `n` steps.
+fn turned(season: &[f64], n: usize) -> Result<Vec<f64>, Error>
+    uses alloc
+{
+    let mut out: Vec<f64> = vec_new();
+    let m = season.len();
+    for i in 0..m {
+        push(&mut out, season[(i +% n % m) % m])?;
+    }
+    Ok(out)
+}
+
+/// The values or their logarithms in the unit `2^k`.
+struct Ready {
+    ys: Vec<f64>,
+    k: i32,
+    count: usize,
+}
+
+fn ready(xs: &[f64], product: bool) -> Result<Ready, Error>
+    uses alloc
+{
+    let mut ys: Vec<f64> = vec_new();
+    let mut most = 0.0;
+    let mut count: usize = 0;
+    for i in 0..xs.len() {
+        let x = xs[i];
+        if is_infinite(x) || (product && x <= 0.0) {
+            return Err(Error::Domain);
+        }
+        let y = if product { ln(x) } else { x };
+        if y == y {
+            count = count +% 1;
+            if f64_abs(y) > most {
+                most = f64_abs(y);
+            }
+        }
+        push(&mut ys, y)?;
+    }
+    let k = unit(most);
+    scale(&mut ys, 0 -% k);
+    Ok(Ready { ys: ys, k: k, count: count })
+}
+
+fn scale(xs: &mut [f64], k: i32) {
+    if k == 0 {
+        return;
+    }
+    for i in 0..xs.len() {
+        xs[i] = ldexp(xs[i], k);
+    }
+}
+
+fn exponentials(xs: &mut [f64]) {
+    for i in 0..xs.len() {
+        xs[i] = exp(xs[i]);
+    }
+}
+
+/// The result in the unit of the data.
+fn restored(r: Smoothing, k: i32) -> Smoothing {
+    let mut s = r;
+    s.first_level = ldexp(s.first_level, k);
+    s.first_slope = ldexp(s.first_slope, k);
+    s.level = ldexp(s.level, k);
+    s.slope = ldexp(s.slope, k);
+    s.squares = ldexp(ldexp(s.squares, k), k);
+    s.deviation = ldexp(s.deviation, k);
+    scale(&mut s.first_season, k);
+    scale(&mut s.season, k);
+    scale(&mut s.fitted, k);
+    scale(&mut s.errors, k);
+    if s.parts.product {
+        exponentials(&mut s.fitted);
+    }
+    s
+}
+
+fn share(x: f64) -> bool {
+    x >= 0.0 && x <= 1.0
+}
+
+fn suits(p: Parts, w: Weights) -> bool {
+    p.period != 1 && share(w.level) && share(w.slope) && share(w.season) && share(w.damping)
+}
+
+pub fn smooth(xs: &[f64], parts: Parts, weights: Weights) -> Result<Smoothing, Error> {
+    if !suits(parts, weights) || parts.period > xs.len() {
+        return Err(Error::Domain);
+    }
+    let r = ready(&xs, parts.product)?;
+    if r.count <= unknowns(parts) {
+        return Err(Error::Domain);
+    }
+    let s = smoothed(&r.ys, parts, weights, r.count, 0)?;
+    Ok(restored(s, r.k))
+}
+
+// The best weights
+
+/// A point of the search: the three weights, and the damping as a share of its range. A part that is
+/// not there has 0.
+#[derive(Copy)]
+struct Corner {
+    level: f64,
+    slope: f64,
+    season: f64,
+    damping: f64,
+    height: f64,
+}
+
+fn into_range(x: f64) -> f64 {
+    if x < 0.0 {
+        return 0.0;
+    }
+    if x > 1.0 { 1.0 } else { x }
+}
+
+fn beyond(x: f64) -> f64 {
+    f64_abs(x - into_range(x))
+}
+
+/// The weights of a point, each taken into its range.
+fn weights_of(c: Corner, p: Parts) -> Weights {
+    Weights {
+        level: into_range(c.level),
+        slope: into_range(c.slope),
+        season: into_range(c.season),
+        damping: if is_damped(p) { 0.8 + 0.18 * into_range(c.damping) } else { 1.0 },
+    }
+}
+
+/// The point with its sum of squares, which is raised beyond the range.
+fn measured(ys: &[f64], p: Parts, c: Corner, count: usize) -> Result<Corner, Error>
+    uses alloc
+{
+    let s = smoothed(&ys, p, weights_of(c, p), count, 0)?;
+    let far = beyond(c.level) + beyond(c.slope) + beyond(c.season) + beyond(c.damping);
+    let mut out = c;
+    out.height = s.squares * (1.0 + far);
+    Ok(out)
+}
+
+/// `a + t (b - a)`.
+fn along(a: Corner, b: Corner, t: f64) -> Corner {
+    Corner {
+        level: a.level + t * (b.level - a.level),
+        slope: a.slope + t * (b.slope - a.slope),
+        season: a.season + t * (b.season - a.season),
+        damping: a.damping + t * (b.damping - a.damping),
+        height: 0.0,
+    }
+}
+
+/// Order the corners by their heights.
+fn order(xs: &mut [Corner])
+    ensures xs.len() == old(xs).len()
+{
+    let n = xs.len();
+    for _r in 0..n
+        invariant xs.len() == n
+    {
+        for i in 0..n
+            invariant xs.len() == n
+        {
+            if i > 0 && xs[i].height < xs[i - 1].height {
+                let a = xs[i];
+                xs[i] = xs[i - 1];
+                xs[i - 1] = a;
+            }
+        }
+    }
+}
+
+/// The middle of all corners but the last.
+fn middle(xs: &[Corner]) -> Corner {
+    let mut m = Corner { level: 0.0, slope: 0.0, season: 0.0, damping: 0.0, height: 0.0 };
+    let n = xs.len();
+    if n < 2 {
+        return m;
+    }
+    let share = 1.0 / (n - 1) as% f64;
+    for i in 0..n {
+        if i +% 1 < n {
+            m.level = m.level + share * xs[i].level;
+            m.slope = m.slope + share * xs[i].slope;
+            m.season = m.season + share * xs[i].season;
+            m.damping = m.damping + share * xs[i].damping;
+        }
+    }
+    m
+}
+
+fn distance(a: Corner, b: Corner) -> f64 {
+    f64_abs(a.level - b.level)
+        + f64_abs(a.slope - b.slope)
+        + f64_abs(a.season - b.season)
+        + f64_abs(a.damping - b.damping)
+}
+
+/// One step of Nelder and Mead on ordered corners.
+fn improve(ys: &[f64], p: Parts, count: usize, xs: &mut [Corner]) -> Result<(), Error>
+    uses alloc
+    ensures xs.len() == old(xs).len()
+{
+    let n = xs.len();
+    if n < 2 {
+        return Ok(());
+    }
+    let m = middle(&xs);
+    let last = xs[n - 1];
+    let turned = measured(&ys, p, along(last, m, 2.0), count)?;
+    if turned.height < xs[0].height {
+        let far = measured(&ys, p, along(last, m, 3.0), count)?;
+        xs[n - 1] = if far.height < turned.height { far } else { turned };
+        return Ok(());
+    }
+    if turned.height < xs[n - 2].height {
+        xs[n - 1] = turned;
+        return Ok(());
+    }
+    let near = if turned.height < last.height {
+        measured(&ys, p, along(last, m, 1.5), count)?
+    } else {
+        measured(&ys, p, along(last, m, 0.5), count)?
+    };
+    if near.height < last.height && near.height <= turned.height {
+        xs[n - 1] = near;
+        return Ok(());
+    }
+    let best = xs[0];
+    for i in 0..n
+        invariant xs.len() == n
+    {
+        if i > 0 {
+            xs[i] = measured(&ys, p, along(best, xs[i], 0.5), count)?;
+        }
+    }
+    Ok(())
+}
+
+/// A coordinate moved by 0.2 towards the middle of the range.
+fn inward(x: f64) -> f64 {
+    if x > 0.5 { x - 0.2 } else { x + 0.2 }
+}
+
+/// One descent from a start, until the corners are within `apart`.
+fn descend(ys: &[f64], p: Parts, count: usize, start: Corner, apart: f64) -> Result<Corner, Error>
+    uses alloc
+{
+    let mut xs: Vec<Corner> = vec_new();
+    push(&mut xs, start)?;
+    let mut c = start;
+    c.level = inward(c.level);
+    push(&mut xs, measured(&ys, p, c, count)?)?;
+    if has_slope(p) {
+        c = start;
+        c.slope = inward(c.slope);
+        push(&mut xs, measured(&ys, p, c, count)?)?;
+    }
+    if p.period > 0 {
+        c = start;
+        c.season = inward(c.season);
+        push(&mut xs, measured(&ys, p, c, count)?)?;
+    }
+    if is_damped(p) {
+        c = start;
+        c.damping = inward(c.damping);
+        push(&mut xs, measured(&ys, p, c, count)?)?;
+    }
+    for _k in 0..400u32 {
+        order(&mut xs);
+        let n = xs.len();
+        if n == 0 || distance(xs[0], xs[n - 1]) < apart {
+            break;
+        }
+        improve(&ys, p, count, &mut xs)?;
+    }
+    order(&mut xs);
+    Ok(if xs.len() > 0 { xs[0] } else { start })
+}
+
+/// The point taken into the range, with its own sum of squares.
+fn inside(ys: &[f64], p: Parts, count: usize, c: Corner) -> Result<Corner, Error>
+    uses alloc
+{
+    let mut d = c;
+    d.level = into_range(c.level);
+    d.slope = into_range(c.slope);
+    d.season = into_range(c.season);
+    d.damping = into_range(c.damping);
+    measured(&ys, p, d, count)
+}
+
+/// The point with one coordinate moved by `step`, within the range.
+fn moved(c: Corner, which: usize, step: f64) -> Corner {
+    let mut d = c;
+    if which == 0 {
+        d.level = into_range(c.level + step);
+    }
+    if which == 1 {
+        d.slope = into_range(c.slope + step);
+    }
+    if which == 2 {
+        d.season = into_range(c.season + step);
+    }
+    if which == 3 {
+        d.damping = into_range(c.damping + step);
+    }
+    d
+}
+
+/// Try steps along each weight, first long ones and then ever shorter ones, and take each that
+/// lowers the sum. At the end no step of 0.4, 0.2 .. 2e-7 along one weight does.
+fn probe(ys: &[f64], p: Parts, count: usize, start: Corner) -> Result<Corner, Error>
+    uses alloc
+{
+    let mut best = start;
+    let mut step = 0.4;
+    for _k in 0..22u32 {
+        for i in 0..8usize {
+            let which = i / 2;
+            if (which == 1 && !has_slope(p))
+                || (which == 2 && p.period == 0)
+                || (which == 3 && !is_damped(p)) {
+                continue;
+            }
+            let c = moved(best, which, if i % 2 == 0 { step } else { 0.0 - step });
+            if distance(c, best) > 0.0 {
+                let d = measured(&ys, p, c, count)?;
+                if d.height < best.height {
+                    best = d;
+                }
+            }
+        }
+        step = 0.5 * step;
+    }
+    Ok(best)
+}
+
+/// Descend to the end and probe, and again from the place that was reached, because the corners can
+/// meet on an edge of the range that is no minimum. At most 6 times, until the sum falls by less
+/// than one part in 10^10.
+fn settle(ys: &[f64], p: Parts, count: usize, start: Corner) -> Result<Corner, Error>
+    uses alloc
+{
+    let mut best = start;
+    for _k in 0..6u32 {
+        let c = inside(&ys, p, count, descend(&ys, p, count, best, 1e-8)?)?;
+        let d = probe(&ys, p, count, if c.height < best.height { c } else { best })?;
+        let enough = !(d.height < best.height * (1.0 - 1e-10));
+        best = d;
+        if enough {
+            break;
+        }
+    }
+    Ok(best)
+}
+
+fn has_slope(p: Parts) -> bool {
+    match p.slope {
+        Slope::Level => false,
+        _ => true,
+    }
+}
+
+fn is_damped(p: Parts) -> bool {
+    match p.slope {
+        Slope::Damped => true,
+        _ => false,
+    }
+}
+
+/// The `k`-th of the three values from which a weight starts.
+fn third(k: usize) -> f64 {
+    if k == 0 {
+        return 0.05;
+    }
+    if k == 1 { 0.4 } else { 0.9 }
+}
+
+/// The best start among those with these weights of the level and the slope.
+fn best_start(ys: &[f64], p: Parts, count: usize, level: f64, slope: f64) -> Result<Corner, Error>
+    uses alloc
+{
+    let mut best = Corner {
+        level: level,
+        slope: slope,
+        season: 0.0,
+        damping: 0.0,
+        height: INFINITY,
+    };
+    for i in 0..6usize {
+        let season = i % 3;
+        let late = i / 3 == 1;
+        // A part that is not there needs one start only.
+        if (season > 0 && p.period == 0) || (late && !is_damped(p)) {
+            continue;
+        }
+        let c = Corner {
+            level: level,
+            slope: slope,
+            season: if p.period > 0 { third(season) } else { 0.0 },
+            damping: if is_damped(p) { if late { 0.8 } else { 0.3 } } else { 0.0 },
+            height: 0.0,
+        };
+        let d = measured(&ys, p, c, count)?;
+        if d.height < best.height {
+            best = d;
+        }
+    }
+    Ok(best)
+}
+
+fn weight_count(p: Parts) -> usize {
+    let slope: usize = match p.slope {
+        Slope::Level => 0,
+        Slope::Steady => 1,
+        Slope::Damped => 2,
+    };
+    1 +% slope +% (if p.period > 0 { 1usize } else { 0 })
+}
+
+pub fn fit_smoothing(xs: &[f64], parts: Parts) -> Result<Smoothing, Error> {
+    if parts.period == 1 || parts.period > xs.len() {
+        return Err(Error::Domain);
+    }
+    let r = ready(&xs, parts.product)?;
+    if r.count <= unknowns(parts) +% weight_count(parts) {
+        return Err(Error::Domain);
+    }
+    let nowhere = Corner { level: 0.0, slope: 0.0, season: 0.0, damping: 0.0, height: INFINITY };
+    let mut first = nowhere;
+    let mut second = nowhere;
+    for i in 0..12usize {
+        let k = i % 4;
+        let steep = i / 4;
+        if steep > 0 && !has_slope(parts) {
+            continue;
+        }
+        let level = if k == 0 { 0.02 } else { if k == 1 { 0.15 } else { third(k - 1) } };
+        let slope = if has_slope(parts) { third(steep) } else { 0.0 };
+        let start = best_start(&r.ys, parts, r.count, level, slope)?;
+        let c = inside(&r.ys, parts, r.count, descend(&r.ys, parts, r.count, start, 0.01)?)?;
+        if c.height < first.height {
+            second = first;
+            first = c;
+        } else {
+            if c.height < second.height {
+                second = c;
+            }
+        }
+    }
+    let mut best = settle(&r.ys, parts, r.count, first)?;
+    let other = settle(&r.ys, parts, r.count, second)?;
+    if other.height < best.height {
+        best = other;
+    }
+    let s = smoothed(&r.ys, parts, weights_of(best, parts), r.count, weight_count(parts))?;
+    Ok(restored(s, r.k))
+}

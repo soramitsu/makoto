@@ -1,0 +1,124 @@
+use ml_buffer::Buffer;
+use ml_charts_loadings::loadings;
+use ml_charts_page::title_from;
+use ml_charts_parts::{biplot, biplot_by, scree};
+use ml_charts_text::{count, decimals};
+use ml_decompose_rules::kaiser;
+use ml_matrix::column;
+use ml_real::min;
+use ml_vec::{copied, push};
+
+pub fn plane_of(p: &Pca, names: &[Vec<u8>]) -> Result<Biplot, Error> {
+    if p.ratios.len() < 2 {
+        return Err(Error::Domain);
+    }
+    let mut own: Vec<Vec<u8>> = vec_new();
+    for i in 0..names.len() {
+        push(&mut own, copied::<u8>(&names[i])?)?;
+    }
+    Ok(
+        Biplot {
+            x: column(&p.scores, 0)?,
+            y: column(&p.scores, 1)?,
+            names: own,
+            u: column(&p.loadings, 0)?,
+            v: column(&p.loadings, 1)?,
+            first: 1,
+            second: 2,
+            first_ratio: p.ratios[0],
+            second_ratio: p.ratios[1],
+        },
+    )
+}
+
+pub fn component_shares(p: &Pca, o: PartOptions) -> Result<Figure, Error> {
+    scree(&p.ratios, o)
+}
+
+fn at(xs: &[f64], i: usize) -> f64 {
+    if i < xs.len() { xs[i] } else { 0.0 / 0.0 }
+}
+
+pub fn matrix_loadings(m: &Matrix, names: &[Vec<u8>], kind: &[u8]) -> Result<Loadings, Error> {
+    if names.len() != m.rows {
+        return Err(Error::Shape);
+    }
+    let mut l = Loadings {
+        variables: vec_new(),
+        parts: vec_new(),
+        parts_name: copied::<u8>(&kind)?,
+        values: copied::<f64>(&m.data)?,
+    };
+    for i in 0..names.len() {
+        push(&mut l.variables, copied::<u8>(&names[i])?)?;
+    }
+    for j in 0..m.cols {
+        let mut b = Buffer::new();
+        b.uint(j as u64 +% 1);
+        push(&mut l.parts, b.finish()?)?;
+    }
+    Ok(l)
+}
+
+/// How many components to show.
+fn shown(p: &Pca, count: usize) -> usize {
+    let all = p.loadings.cols;
+    let own = if count > 0 { count } else { kaiser(&p) };
+    if own > all { all } else { if own < 1 && all > 0 { 1 } else { own } }
+}
+
+pub fn loadings_of(p: &Pca, names: &[Vec<u8>], count: usize) -> Result<Loadings, Error> {
+    let k = shown(&p, count);
+    let all = p.loadings.cols;
+    let mut data: Vec<f64> = vec_new();
+    for i in 0..p.loadings.rows {
+        let own = f64_sqrt(at(&p.spread, i));
+        for j in 0..k {
+            let place: usize = i *% all +% j;
+            let r = at(&p.loadings.data, place) * f64_sqrt(at(&p.variances, j)) / own;
+            push(&mut data, if own > 0.0 { r } else { 0.0 / 0.0 })?;
+        }
+    }
+    let m = ml_matrix::from_vec(data, p.loadings.rows, k)?;
+    matrix_loadings(&m, &names, "Component")
+}
+
+pub fn component_loadings(p: &Pca, names: &[Vec<u8>], count: usize, o: LoadingOptions) -> Result<
+    Figure,
+    Error,
+> {
+    let l = loadings_of(&p, &names, count)?;
+    let mut f = loadings(&l, o)?;
+    let k = l.parts.len();
+    if o.stated && k > 0 && k <= o.most_parts && l.variables.len() <= o.most {
+        say_share(&mut f, &p, k);
+    }
+    Ok(f)
+}
+
+/// The number of components and their share of the variance.
+fn say_share(f: &mut Figure, p: &Pca, k: usize)
+    uses alloc
+{
+    let mut b = Buffer::new();
+    count(&mut b, k);
+    b.text(" of ");
+    count(&mut b, p.loadings.cols);
+    b.text(" components, ");
+    decimals(&mut b, 100.0 * min(at(&p.running, k -% 1), 1.0), 1);
+    b.text("% of the variance");
+    title_from(&mut f, b);
+}
+
+pub fn component_plane(p: &Pca, names: &[Vec<u8>], o: PartOptions) -> Result<Figure, Error> {
+    let b = plane_of(&p, &names)?;
+    biplot(&b, o)
+}
+
+pub fn component_plane_by(p: &Pca, names: &[Vec<u8>], l: &Levels, o: PartOptions) -> Result<
+    Figure,
+    Error,
+> {
+    let b = plane_of(&p, &names)?;
+    biplot_by(&b, &l, o)
+}

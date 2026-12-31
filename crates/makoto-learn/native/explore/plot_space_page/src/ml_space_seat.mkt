@@ -1,0 +1,266 @@
+use ml_label::{Anchor, Baseline, Label};
+use ml_plot_axes::{draw_side, value_side};
+use ml_plot_bar::{reach, write_bar_in};
+use ml_plot_cover::cover;
+use ml_plot_key::{Key, Seat, draw_samples, extent, keys_in, length, rows, write_key};
+use ml_plot_maps::fill_bar;
+use ml_plot_names::broken_in;
+use ml_plot_plan::{Role, duplicate, straight_spot, thick, write};
+use ml_plot_scale::Scale;
+use ml_plot_steps::Held;
+use ml_plot_theme::heavy;
+use ml_plot_ticks::fall;
+use ml_plot_vacancy::vacancy;
+use ml_real::min;
+use ml_scene::play;
+
+/// A needed range of values, for the functions of a flat figure that draw colour bars and samples.
+fn need_of(range: Range, valued: usize) -> Need {
+    let held = Held { low: true, high: true };
+    Need {
+        x: range,
+        y: range,
+        x_held: held,
+        y_held: held,
+        x_tight: true,
+        y_tight: true,
+        pad: 0.0,
+        step: 1.0,
+        lanes: 0,
+        histograms: 0,
+        peak: 0.0,
+        values: range,
+        valued: valued,
+    }
+}
+
+pub fn blank_cell(t: &Theme, plot: Rect) -> Result<Cell, Error> {
+    let unit = Range { low: 0.0, high: 1.0 };
+    let none: [f64; 0] = [];
+    Ok(
+        Cell {
+            panel: 0,
+            plot: plot,
+            x: value_side(&t, unit, Scale::Linear, &none, 100.0)?,
+            y: value_side(&t, unit, Scale::Linear, &none, 100.0)?,
+            texts: vec_new(),
+            bar: None,
+            scale: vec_new(),
+            samples: vec_new(),
+            key: None,
+        },
+    )
+}
+
+/// Write the lines of a title below each other.
+fn write_lines(texts: &mut Vec<Written>, lines: &[Label], x: f64, top: f64, size: f64) -> Result<
+    (),
+    Error,
+>
+    uses alloc
+{
+    for i in 0..lines.len() {
+        let y = top - lines[0].ascent - fall(&lines, 0, i, size);
+        let spot = straight_spot(x, y, Anchor::Center, Baseline::Base);
+        write(&mut texts, Role::Title, duplicate(&lines[i])?, spot)?;
+    }
+    Ok(())
+}
+
+/// Append copies of texts.
+fn append(texts: &mut Vec<Written>, more: &[Written]) -> Result<(), Error>
+    uses alloc
+{
+    for i in 0..more.len() {
+        write(&mut texts, more[i].role, duplicate(&more[i].label)?, more[i].spot)?;
+    }
+    Ok(())
+}
+
+/// Write a title over a rectangle and return its lower end.
+fn write_title(fonts: &[Loaded], texts: &mut Vec<Written>, f: &Figure, area: Rect) -> Result<
+    f64,
+    Error,
+>
+    uses alloc
+{
+    let t = f.theme;
+    if f.panels.len() == 0 || f.panels[0].title.len() == 0 {
+        return Ok(area.top);
+    }
+    let lines = broken_in(
+        &fonts,
+        &f.panels[0].title,
+        heavy(&t),
+        t.size,
+        area.right - area.left,
+        3,
+    )?;
+    write_lines(&mut texts, &lines, (area.left + area.right) / 2.0, area.top, t.size)?;
+    Ok(area.top - thick(&lines, t.size) - 0.4 * t.size)
+}
+
+/// Place the colour bar at the right side of a rectangle, and return where the room for the box ends.
+fn place_bar(fonts: &[Loaded], c: &mut Cell, f: &Figure, need: &Need, area: Rect) -> Result<
+    f64,
+    Error,
+>
+    uses alloc
+{
+    if need.valued >= f.marks.len() || f.panels.len() == 0 || !f.panels[0].bar {
+        return Ok(area.right);
+    }
+    let high = area.top - area.bottom;
+    let plot = Rect {
+        left: 0.0,
+        bottom: area.bottom + 0.16 * high,
+        right: 0.0,
+        top: area.top - 0.16 * high,
+    };
+    let mut trial = blank_cell(&f.theme, plot)?;
+    write_bar_in(&fonts, &mut trial, &f, &need)?;
+    let least = match trial.bar {
+        Some(r) => r.right,
+        None => 0.0,
+    };
+    let wide = reach(&trial.texts, false, least);
+    c.plot = Rect { left: area.left, bottom: plot.bottom, right: area.right - wide, top: plot.top };
+    // The texts of the bar keep away from others that are already there, so it starts with none.
+    let before = mem_replace(&mut c.texts, vec_new());
+    write_bar_in(&fonts, &mut c, &f, &need)?;
+    append(&mut c.texts, &before)?;
+    Ok(area.right - wide)
+}
+
+/// Write the legend above a rectangle, in rows, and return its lower end.
+fn place_key(c: &mut Cell, t: &Theme, k: &Key, area: Rect) -> Result<f64, Error>
+    uses alloc
+{
+    let wide = area.right - area.left;
+    let long = min(length(&t, &k), wide);
+    let x = area.left + (wide - long) / 2.0;
+    let low = write_key(&mut c.texts, &mut c.samples, &t, &k, x, area.top, wide)?;
+    Ok(min(low, area.top - rows(&t, &k, wide)) - 0.3 * t.size)
+}
+
+/// Whether a legend is wanted, and whether it may stand in a corner.
+fn is_wanted(k: &Key) -> bool {
+    if k.entries.len() == 0 {
+        return false;
+    }
+    match k.seat {
+        Seat::Nowhere => false,
+        _ => true,
+    }
+}
+
+pub fn write_all(s: &mut Scene, texts: &[Written], t: &Theme) {
+    for i in 0..texts.len() {
+        let k = texts[i].spot;
+        s.label(&texts[i].label, k.at, k.anchor, k.baseline, k.turn, t.ink);
+    }
+}
+
+/// Draw the colour bar, the legend and the title.
+fn finish(s: &mut Scene, f: &Figure, c: &Cell, need: &Need) -> Result<(), Error>
+    uses alloc
+{
+    let t = f.theme;
+    if let Some(r) = c.bar {
+        if need.valued < f.marks.len() {
+            let mark = need.valued;
+            fill_bar(&mut s, &f.marks[mark], need.values.low, need.values.high, r)?;
+        }
+        if c.scale.len() > 0 {
+            draw_side(&mut s, &t, &c.scale[0], r, true);
+        }
+    }
+    draw_samples(&mut s, &f, &c, &need)?;
+    write_all(&mut s, &c.texts, &t);
+    Ok(())
+}
+
+pub fn page_area(t: &Theme) -> Rect {
+    Rect { left: t.margin, bottom: t.margin, right: t.width - t.margin, top: t.height - t.margin }
+}
+
+pub fn started(f: &Figure) -> Scene {
+    let mut s = Scene::new(f.theme.width, f.theme.height);
+    if f.theme.painted {
+        s.background(f.theme.paper);
+    }
+    s.describe(&f.title, &f.about);
+    s
+}
+
+pub fn seated(
+    fonts: &[Loaded],
+    f: &Figure,
+    area: Rect,
+    values: Range,
+    valued: usize,
+    corner: bool,
+) -> Result<Seating, Error> {
+    let t = f.theme;
+    let need = need_of(values, valued);
+    let all = keys_in(&fonts, &f)?;
+    let wanted = all.len() > 0 && is_wanted(&all[0]);
+    let mut left = area;
+    let mut c = blank_cell(&t, area)?;
+    let title = write_title(&fonts, &mut c.texts, &f, left)?;
+    left.top = title;
+    if wanted && !corner {
+        let low = place_key(&mut c, &t, &all[0], left)?;
+        left.top = low;
+    }
+    let end = place_bar(&fonts, &mut c, &f, &need, left)?;
+    left.right = end;
+    Ok(Seating { cell: c, room: left, need: need, waiting: wanted && corner })
+}
+
+/// Draw the legend that waits. False if there is no place for it.
+fn draw_waiting(
+    fonts: &[Loaded],
+    s: &mut Scene,
+    f: &Figure,
+    p: &mut Seating,
+    before: usize,
+) -> Result<bool, Error>
+    uses alloc
+{
+    let t = f.theme;
+    let all = keys_in(&fonts, &f)?;
+    if all.len() == 0 {
+        return Ok(true);
+    }
+    let mut table = cover(s.page().width, s.page().height, before)?;
+    play(&s, &mut table)?;
+    if table.full {
+        return Err(Error::Memory);
+    }
+    let size = extent(&t, &all[0]);
+    let Some(r) = vacancy(&table, p.room, size.x, size.y, 0.5 * t.small) else {
+        return Ok(false);
+    };
+    let mut own = blank_cell(&t, p.room)?;
+    write_key(&mut own.texts, &mut own.samples, &t, &all[0], r.left, r.top, 0.0)?;
+    draw_samples(&mut s, &f, &own, &p.need)?;
+    write_all(&mut s, &own.texts, &t);
+    p.cell.key = Some(r);
+    append(&mut p.cell.texts, &own.texts)?;
+    Ok(true)
+}
+
+pub fn furnish(
+    fonts: &[Loaded],
+    s: &mut Scene,
+    f: &Figure,
+    p: &mut Seating,
+    before: usize,
+) -> Result<bool, Error> {
+    finish(&mut s, &f, &p.cell, &p.need)?;
+    if p.waiting {
+        return draw_waiting(&fonts, &mut s, &f, &mut p, before);
+    }
+    Ok(true)
+}

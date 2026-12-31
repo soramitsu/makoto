@@ -1,0 +1,489 @@
+use ml_bounds::{common, grown, mapped, union};
+use ml_geometry::{Affine, Point, Rect, apply, compose, unmoved};
+use ml_label::{Anchor, Glyph, Span};
+use ml_paint::{Rgba, Style};
+use ml_path::Verb;
+use ml_scene::{Device, Group, Image, Page, Text, origin, play};
+use ml_tikz_place::{margin_of, meets, reach_of, within};
+use ml_vec::{pop, push};
+
+/// The work above which only labels and the page bound a label: labels times other things.
+const PAIRS: usize = 400000000;
+
+/// The marks of a run that count one by one.
+const SINGLE: usize = 200;
+
+/// A label on the page. Its text begins at `at`. `along` is the way of the baseline and `up` the
+/// way upward, both for one point of the label.
+#[derive(Copy)]
+struct Strip {
+    at: Point,
+    along: Point,
+    up: Point,
+    width: f64,
+    /// How much of the growth goes to the left: none, half or all.
+    lead: f64,
+    low: f64,
+    high: f64,
+    size: f64,
+    /// Around the label at its greatest width.
+    reach: Rect,
+}
+
+/// Something else on the page. A frame is a box that labels can stand in.
+#[derive(Copy)]
+struct Thing {
+    area: Rect,
+    frame: bool,
+}
+
+/// The coordinates around a group, and what its clip leaves.
+#[derive(Copy)]
+struct Around {
+    map: Affine,
+    window: Rect,
+}
+
+struct Survey {
+    strips: Vec<Strip>,
+    things: Vec<Thing>,
+    symbols: Vec<Rect>,
+    outer: Vec<Around>,
+    now: Around,
+    page: Rect,
+    full: bool,
+}
+
+pub fn rooms(scene: &Scene) -> Result<Vec<f64>, Error> {
+    let page = scene.page();
+    let sheet = Rect { left: 0.0, bottom: 0.0, right: page.width, top: page.height };
+    let mut s = Survey {
+        strips: vec_new(),
+        things: vec_new(),
+        symbols: vec_new(),
+        outer: vec_new(),
+        now: Around { map: unmoved(), window: sheet },
+        page: sheet,
+        full: false,
+    };
+    play(&scene, &mut s)?;
+    if s.full {
+        return Err(Error::Memory);
+    }
+    let mut factors = edge_rooms(&s.strips, &s.page)?;
+    if s.strips.len() > 0 {
+        if s.things.len() <= PAIRS / s.strips.len() {
+            for i in 0..s.strips.len() {
+                let f = things_room(&s.strips[i], &s.things);
+                lower(&mut factors, i, f);
+            }
+        }
+    }
+    for i in 0..s.strips.len() {
+        for j in 0..i {
+            if meets(&s.strips[i].reach, &s.strips[j].reach) {
+                let f = pair_room(&s.strips[i], &s.strips[j]);
+                lower(&mut factors, i, f);
+                lower(&mut factors, j, f);
+            }
+        }
+    }
+    Ok(factors)
+}
+
+fn lower(factors: &mut [f64], i: usize, f: f64) {
+    if i < factors.len() {
+        if f < factors[i] {
+            factors[i] = f;
+        }
+    }
+}
+
+/// The corners of a label whose width is `f` times as large, with `side` points more at its ends.
+fn corners(s: &Strip, f: f64, side: f64) -> [Point; 4] {
+    let more = s.width * (f - 1.0);
+    let left = -s.lead * more - side;
+    let right = s.width + (1.0 - s.lead) * more + side;
+    [spot(&s, left, s.low), spot(&s, right, s.low), spot(&s, right, s.high), spot(&s, left, s.high)]
+}
+
+fn spot(s: &Strip, x: f64, y: f64) -> Point {
+    Point { x: s.at.x + x * s.along.x + y * s.up.x, y: s.at.y + x * s.along.y + y * s.up.y }
+}
+
+fn around(c: &[Point; 4]) -> Rect {
+    let map = unmoved();
+    reach_of(&map, &c[0..4])
+}
+
+fn lies(c: &[Point; 4], r: &Rect) -> bool {
+    let own = around(&c);
+    within(&own, &r)
+}
+
+/// Whether a line along a side of `a` separates the two boxes.
+fn parts(a: &[Point; 4], b: &[Point; 4]) -> bool {
+    for i in 0..4usize {
+        let p = a[i];
+        let q = a[(i +% 1) % 4];
+        let x = q.y - p.y;
+        let y = p.x - q.x;
+        // The box lies on one side of its own side. See whether the other lies on the other.
+        let own = (a[(i +% 2) % 4].x - p.x) * x + (a[(i +% 2) % 4].y - p.y) * y;
+        let mut apart = own != 0.0;
+        for j in 0..4usize {
+            let other = (b[j].x - p.x) * x + (b[j].y - p.y) * y;
+            if other * own > 0.0 {
+                apart = false;
+            }
+        }
+        if apart {
+            return true;
+        }
+    }
+    false
+}
+
+fn touch(a: &[Point; 4], b: &[Point; 4]) -> bool {
+    !parts(&a, &b) && !parts(&b, &a)
+}
+
+/// The space that stays free beside a label.
+fn space(s: &Strip) -> f64 {
+    0.12 * s.size
+}
+
+fn edge_rooms(strips: &[Strip], page: &Rect) -> Result<Vec<f64>, Error>
+    uses alloc
+{
+    let mut factors: Vec<f64> = vec_new();
+    for i in 0..strips.len() {
+        let f = edge_room(&strips[i], &page);
+        push(&mut factors, f)?;
+    }
+    Ok(factors)
+}
+
+/// How far a label may grow inside the page.
+fn edge_room(s: &Strip, page: &Rect) -> f64 {
+    inside_room(&s, &page, 0.0)
+}
+
+/// How far a label may grow inside a rectangle, with `side` points to spare.
+fn inside_room(s: &Strip, r: &Rect, side: f64) -> f64 {
+    let widest = corners(&s, MOST, side);
+    if lies(&widest, &r) {
+        return MOST;
+    }
+    let first = corners(&s, 1.0, side);
+    if !lies(&first, &r) {
+        return 1.0;
+    }
+    let mut low: f64 = 1.0;
+    let mut high = MOST;
+    for i in 0..20usize {
+        let f = 0.5 * (low + high);
+        let c = corners(&s, f, side);
+        if lies(&c, &r) {
+            low = f;
+        } else {
+            high = f;
+        }
+    }
+    low
+}
+
+fn box_of(r: &Rect) -> [Point; 4] {
+    [
+        Point { x: r.left, y: r.bottom },
+        Point { x: r.right, y: r.bottom },
+        Point { x: r.right, y: r.top },
+        Point { x: r.left, y: r.top },
+    ]
+}
+
+/// How far a label may grow beside the other things. One that it touches already does not count,
+/// except a frame around it.
+fn things_room(s: &Strip, things: &[Thing]) -> f64 {
+    let mut f = MOST;
+    let side = space(&s);
+    for i in 0..things.len() {
+        let t = things[i];
+        if meets(&t.area, &s.reach) {
+            let g = thing_room(&s, &t, side, f);
+            if g < f {
+                f = g;
+            }
+        }
+    }
+    f
+}
+
+fn thing_room(s: &Strip, t: &Thing, side: f64, most: f64) -> f64 {
+    let first = corners(&s, 1.0, 0.0);
+    let other = box_of(&t.area);
+    if touch(&first, &other) {
+        if t.frame && lies(&first, &t.area) {
+            return inside_room(&s, &t.area, side);
+        }
+        return most;
+    }
+    let widest = corners(&s, most, side);
+    if !touch(&widest, &other) {
+        return most;
+    }
+    let mut low: f64 = 1.0;
+    let mut high = most;
+    for i in 0..20usize {
+        let f = 0.5 * (low + high);
+        let c = corners(&s, f, side);
+        if touch(&c, &other) {
+            high = f;
+        } else {
+            low = f;
+        }
+    }
+    low
+}
+
+/// Whether two labels touch when both are `f` times as wide, with space at their ends.
+fn meet_at(a: &Strip, b: &Strip, f: f64, x: f64, y: f64) -> bool {
+    let p = corners(&a, f, x);
+    let q = corners(&b, f, y);
+    touch(&p, &q)
+}
+
+/// By how much two labels may both grow. Labels that overlap in the scene do not grow.
+fn pair_room(a: &Strip, b: &Strip) -> f64 {
+    let x = space(&a);
+    let y = space(&b);
+    let mut low: f64 = 1.0;
+    let mut high = MOST;
+    if !meet_at(&a, &b, high, x, y) {
+        return MOST;
+    }
+    if meet_at(&a, &b, low, x, y) {
+        return 1.0;
+    }
+    for i in 0..20usize {
+        let f = 0.5 * (low + high);
+        if meet_at(&a, &b, f, x, y) {
+            high = f;
+        } else {
+            low = f;
+        }
+    }
+    low
+}
+
+impl Survey {
+    fn check(&mut self, done: Result<(), Error>) {
+        if let Err(_) = done {
+            self.full = true;
+        }
+    }
+
+    /// Note something that covers `area` of the page.
+    fn note(&mut self, area: Rect, frame: bool)
+        uses alloc
+    {
+        if let Some(r) = common(area, self.now.window) {
+            let done = push(&mut self.things, Thing { area: r, frame: frame });
+            self.check(done);
+        }
+    }
+
+    /// What a style adds around a path, on the page. The point of a corner does not count.
+    fn margin(&self, style: &Style) -> f64 {
+        let Some(t) = style.stroke else {
+            return 0.0;
+        };
+        let mut line = t;
+        line.miter = 1.0;
+        margin_of(&line, &self.now.map)
+    }
+}
+
+impl Device for Survey {
+    fn start(&mut self, page: &Page, title: &[u8], about: &[u8])
+        uses alloc
+    {}
+
+    fn symbol(&mut self, index: usize, verbs: &[Verb], points: &[Point])
+        uses alloc
+    {
+        let map = unmoved();
+        let r = reach_of(&map, &points);
+        let done = push(&mut self.symbols, r);
+        self.check(done);
+    }
+
+    fn path(&mut self, item: usize, style: &Style, verbs: &[Verb], points: &[Point])
+        uses alloc
+    {
+        let r = reach_of(&self.now.map, &points);
+        let m = self.now.map;
+        let straight = (m.b == 0.0 && m.c == 0.0) || (m.a == 0.0 && m.d == 0.0);
+        let frame = straight && is_box(&verbs, &points);
+        let d = self.margin(&style);
+        self.note(if frame { r } else { grown(r, d) }, frame);
+    }
+
+    fn marks(
+        &mut self,
+        item: usize,
+        symbol: usize,
+        style: &Style,
+        at: &[Point],
+        sizes: &[f64],
+        colors: &[Rgba],
+    )
+        uses alloc
+    {
+        if symbol >= self.symbols.len() || at.len() == 0 {
+            return;
+        }
+        let shape = self.symbols[symbol];
+        let d = self.margin(&style);
+        let mut whole = Rect { left: 0.0, bottom: 0.0, right: 0.0, top: 0.0 };
+        for i in 0..at.len() {
+            let size: f64 = if i < sizes.len() { sizes[i] } else { 1.0 };
+            let own = Affine { a: size, b: 0.0, c: 0.0, d: size, e: at[i].x, f: at[i].y };
+            let r = grown(mapped(shape, compose(own, self.now.map)), d);
+            if at.len() <= SINGLE {
+                self.note(r, false);
+            } else {
+                whole = if i == 0 { r } else { union(whole, r) };
+            }
+        }
+        if at.len() > SINGLE {
+            self.note(whole, false);
+        }
+    }
+
+    fn image(&mut self, item: usize, image: &Image, samples: &[u8])
+        uses alloc
+    {
+        let area = mapped(image.place, self.now.map);
+        self.note(area, true);
+    }
+
+    fn text(&mut self, item: usize, text: &Text)
+        uses alloc
+    {
+        let m = self.now.map;
+        let t = text.turn;
+        let lead: f64 = match text.anchor {
+            Anchor::Left => 0.0,
+            Anchor::Center => 0.5,
+            Anchor::Right => 1.0,
+        };
+        let s = Strip {
+            at: apply(m, origin(&text)),
+            along: Point { x: m.a * t.cos + m.c * t.sin, y: m.b * t.cos + m.d * t.sin },
+            up: Point { x: m.c * t.cos - m.a * t.sin, y: m.d * t.cos - m.b * t.sin },
+            width: text.width,
+            lead: lead,
+            low: 0.0,
+            high: 0.0,
+            size: 0.0,
+            reach: Rect { left: 0.0, bottom: 0.0, right: 0.0, top: 0.0 },
+        };
+        let done = push(&mut self.strips, s);
+        self.check(done);
+    }
+
+    fn span(&mut self, text: &Text, span: &Span, glyphs: &[Glyph], letters: &[u8])
+        uses alloc
+    {
+        let n = self.strips.len();
+        if n > 0 {
+            let mut s = self.strips[n - 1];
+            let low = span.y - 0.21 * span.size;
+            let high = span.y + 0.72 * span.size;
+            if low < s.low {
+                s.low = low;
+            }
+            if high > s.high {
+                s.high = high;
+            }
+            if span.size > s.size {
+                s.size = span.size;
+            }
+            put_strip(&mut self.strips, n - 1, s);
+        }
+    }
+
+    fn end_text(&mut self, text: &Text)
+        uses alloc
+    {
+        let n = self.strips.len();
+        if n > 0 {
+            let mut s = self.strips[n - 1];
+            let widest = corners(&s, MOST, space(&s));
+            s.reach = around(&widest);
+            put_strip(&mut self.strips, n - 1, s);
+        }
+    }
+
+    fn group(&mut self, item: usize, group: &Group, verbs: &[Verb], points: &[Point])
+        uses alloc
+    {
+        let done = push(&mut self.outer, self.now);
+        self.check(done);
+        self.now.map = compose(group.transform, self.now.map);
+        if let Some(_) = group.clip {
+            let r = reach_of(&self.now.map, &points);
+            match common(r, self.now.window) {
+                Some(w) => {
+                    self.now.window = w;
+                }
+                None => {
+                    // Nothing shows. An empty window far away meets no label.
+                    self.now.window = Rect { left: -9e9, bottom: -9e9, right: -9e9, top: -9e9 };
+                }
+            }
+        }
+    }
+
+    fn end_group(&mut self, group: &Group)
+        uses alloc
+    {
+        let last = pop(&mut self.outer);
+        if let Some(a) = last {
+            self.now = a;
+        }
+    }
+
+    fn finish(&mut self, page: &Page)
+        uses alloc
+    {}
+}
+
+fn put_strip(strips: &mut [Strip], i: usize, s: Strip) {
+    if i < strips.len() {
+        strips[i] = s;
+    }
+}
+
+/// Whether the path is a rectangle along the axes, with or without round corners.
+fn is_box(verbs: &[Verb], points: &[Point]) -> bool {
+    if points.len() < 4 || verbs.len() < 5 {
+        return false;
+    }
+    if points.len() > 24 || verbs[verbs.len() - 1] != Verb::Close {
+        return false;
+    }
+    let map = unmoved();
+    let r = reach_of(&map, &points);
+    let slack = 1e-6 * (r.right - r.left + r.top - r.bottom);
+    for i in 0..points.len() {
+        let p = points[i];
+        let x = p.x - r.left <= slack || r.right - p.x <= slack;
+        let y = p.y - r.bottom <= slack || r.top - p.y <= slack;
+        if !x && !y {
+            return false;
+        }
+    }
+    true
+}

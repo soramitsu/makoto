@@ -1,0 +1,272 @@
+use ml_error::Error;
+
+/// Tests of hypotheses, with one record for the result of every test and one for its options.
+///
+/// The rules of every test in the packages whose names begin with `ml_infer`:
+///
+/// - `f(xs, o)` takes finite numbers and answers `Error::Domain` for a NaN or an infinity.
+///   `f_present(xs, o)` leaves the missing values out, which are the NaN, computes the same
+///   from the rest and sets `missing`. Of pairs it leaves out those in which either is missing.
+/// - `Error::Domain` also says that the data do not define the statistic: too few values, or no
+///   variation where it is divided by. `Error::Shape` says that lengths disagree.
+/// - The probability is computed from the exact statistic of the data, or one with a relative
+///   error of about 2^-90, and rounded once. It is not computed from the rounded `statistic`,
+///   which would cost a probability of 1e-200 some 400 units in the last place.
+/// - Each function says which interval it gives and for what quantity.
+
+/// Which departures from the hypothesis count.
+#[derive(Copy)]
+pub enum Alternative {
+    /// Those in both directions.
+    TwoSided,
+    /// The quantity is less than under the hypothesis. For two samples that means that the
+    /// first has the smaller values.
+    Less,
+    /// It is greater.
+    Greater,
+}
+
+/// How a rank test finds its probability. The other tests ignore it.
+#[derive(Copy)]
+pub enum Method {
+    /// Exact up to the size that the test states, and from the limiting distribution above it.
+    Automatic,
+    /// Exact. `Error::Limit` above that size.
+    Exact,
+    /// From the limiting distribution at every size.
+    Asymptotic,
+}
+
+/// What a test may be told. `options` gives the defaults.
+#[derive(Copy)]
+pub struct Options {
+    pub alternative: Alternative,
+    /// The confidence of the interval, above 0 and below 1.
+    pub level: f64,
+    /// The value of the mean, the difference or the shift under the hypothesis.
+    pub null: f64,
+    pub method: Method,
+    /// Whether a statistic with whole steps is moved half a step toward its mean before a
+    /// continuous distribution is applied to it. Tests of numbers ignore it.
+    pub continuity: bool,
+}
+
+/// `TwoSided`, a level of 0.95, a null value of 0, `Automatic`, and a continuity correction.
+pub fn options() -> Options;
+
+/// The test that was made. Those from `LogRank` on are tests of other packages, which return the
+/// same record. `ml_infer_names::kind` writes the name.
+#[derive(Copy)]
+pub enum Kind {
+    OneSampleT,
+    PairedT,
+    PooledT,
+    WelchT,
+    OneWay,
+    WelchOneWay,
+    VarianceRatio,
+    Levene,
+    BrownForsythe,
+    Bartlett,
+    ChiSquaredFit,
+    ChiSquaredIndependence,
+    FisherExact,
+    Binomial,
+    Sign,
+    MannWhitney,
+    SignedRank,
+    KruskalWallis,
+    KolmogorovOneSample,
+    SmirnovTwoSample,
+    Pearson,
+    Spearman,
+    Kendall,
+    JarqueBera,
+    DAgostinoPearson,
+    ShapiroFrancia,
+    Permutation,
+    LogRank,
+    WeightedLogRank,
+    LogRankTrend,
+    /// The three general tests of the parameters of a fitted model.
+    LikelihoodRatio,
+    Wald,
+    Score,
+    ProportionalHazards,
+    /// Of the cumulative incidence of competing events.
+    Gray,
+    PartialCorrelation,
+    SemipartialCorrelation,
+    ChatterjeeXi,
+    /// Of values that are missing completely at random.
+    Little,
+    /// From here to `CommonVarianceT`: comparisons of pairs of groups.
+    Tukey,
+    TukeyKramer,
+    GamesHowell,
+    Dunn,
+    CommonVarianceT,
+    /// From here to `Page`: the same subjects under several conditions.
+    Friedman,
+    CochranQ,
+    McNemar,
+    Page,
+    /// From here to `WeightedKappa`: tables of counts.
+    CochranMantelHaenszel,
+    BreslowDay,
+    CochranArmitage,
+    FreemanHalton,
+    Kappa,
+    WeightedKappa,
+    /// From here to `OneSampleTrimmedT`: means without the most extreme values.
+    Yuen,
+    PairedYuen,
+    OneSampleTrimmedT,
+    Equivalence,
+    /// Of one estimate that is pooled over several imputed tables.
+    Imputed,
+    /// Of several of them at once.
+    ImputedJoint,
+    RobustWald,
+    /// From here to `CusumVariance`: time series.
+    LjungBox,
+    BoxPierce,
+    FisherPeriodicity,
+    CusumMean,
+    CusumVariance,
+    /// Of a table of counts. `LikelihoodRatio` is for fitted models.
+    LikelihoodRatioIndependence,
+    /// From here to `AndersonDarlingFitted`: a distribution with parameters that come from the
+    /// same values. `KolmogorovOneSample` assumes one that is known in advance.
+    KolmogorovFitted,
+    CramerVonMisesFitted,
+    AndersonDarlingFitted,
+    /// Weighted ranks in complete blocks.
+    Quade,
+    /// Two-sided comparisons between treatments and a common control.
+    Dunnett,
+}
+
+/// Where the probability comes from.
+#[derive(Copy)]
+pub enum Reference {
+    /// Student's t distribution with `df` degrees of freedom.
+    Student,
+    /// The F distribution with `df` and `df_within` degrees of freedom.
+    Fisher,
+    ChiSquared,
+    Normal,
+    Kolmogorov,
+    /// The exact distribution of the statistic under the hypothesis, given the ties.
+    Exact,
+    /// Random draws from that distribution.
+    Simulated,
+    /// The distribution of the range of several means, divided by their standard error.
+    StudentizedRange,
+    /// Maximum absolute t in comparisons to one control group.
+    Dunnett,
+}
+
+/// What the number `effect` is. `ml_infer_names::effect` writes the name. The test that gives an
+/// effect states its formula.
+#[derive(Copy)]
+pub enum Effect {
+    /// The test has none.
+    Absent,
+    CohenD,
+    CohenDz,
+    CohenDAverage,
+    EtaSquared,
+    VarianceRatio,
+    CohenW,
+    CramerV,
+    OddsRatio,
+    Proportion,
+    Superiority,
+    RankBiserial,
+    EpsilonSquared,
+    LargestDistance,
+    Correlation,
+    Skewness,
+    StraightnessW,
+    Statistic,
+    HazardRatio,
+    KendallW,
+    ProportionDifference,
+    CommonOddsRatio,
+    ProportionSlope,
+    Kappa,
+    WeightedKappa,
+    TrimmedD,
+    AccelerationFactor,
+    VarianceShare,
+    PartialCorrelation,
+    SemipartialCorrelation,
+    ChatterjeeXi,
+    HoeffdingD,
+    MutualInformation,
+    MaximalCorrelation,
+}
+
+/// A reason for care with the probability.
+#[derive(Copy)]
+pub enum Caution {
+    /// Nothing to note.
+    Clear,
+    /// An expected count is below 1, or more than a fifth of them are below 5 (Cochran's rule).
+    SmallExpected,
+    /// The limiting distribution was used for a sample smaller than the test recommends.
+    SmallSample,
+    /// The data have ties, and the probability or the interval holds for data without them.
+    Ties,
+}
+
+/// The result of a test. A number that a test does not have is a NaN, and a count is 0.
+#[derive(Copy)]
+pub struct Test {
+    pub kind: Kind,
+    pub statistic: f64,
+    /// The degrees of freedom, and those of the denominator for an F distribution.
+    pub df: f64,
+    pub df_within: f64,
+    /// The probability under the hypothesis of a statistic at least as extreme as this one.
+    pub p_value: f64,
+    /// Its natural logarithm, which stays finite when `p_value` is below the least number.
+    pub ln_p: f64,
+    pub alternative: Alternative,
+    pub reference: Reference,
+    pub effect: f64,
+    pub effect_kind: Effect,
+    /// The quantity in question and its confidence interval. For a one-sided alternative one
+    /// end of the interval is the end of the possible values.
+    pub estimate: f64,
+    pub low: f64,
+    pub high: f64,
+    pub level: f64,
+    /// How many observations were used, of the first sample or of all, and of the second.
+    pub first: usize,
+    pub second: usize,
+    /// How many groups or cells there are, for tests of more than two samples.
+    pub groups: usize,
+    /// How many observations were left out because a value was missing.
+    pub missing: usize,
+    /// How many observations share their value with another, for tests of ranks. The variance
+    /// of the statistic, or its exact distribution, takes the ties into account.
+    pub tied: usize,
+    /// How many observations equal the null value and were left out for that.
+    pub zeros: usize,
+    /// Whether the continuity correction was applied.
+    pub continuity: bool,
+    pub caution: Caution,
+}
+
+/// A result without numbers, for a test to fill in.
+pub fn blank(kind: Kind, o: Options) -> Test;
+
+/// `Error::Domain` unless `level` lies between 0 and 1 and `null` is finite.
+pub fn check_options(o: Options) -> Result<(), Error>;
+
+/// The probability in each tail that an interval with these options leaves out:
+/// `(1 - level) / 2` for `TwoSided` and `1 - level` otherwise. It is exact for levels from 0.5
+/// on, and rounded for lower ones.
+pub fn left_out(o: Options) -> f64;

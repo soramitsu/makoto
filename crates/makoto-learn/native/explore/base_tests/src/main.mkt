@@ -1,0 +1,707 @@
+mod ml_buffer;
+mod ml_check;
+mod ml_error;
+mod ml_files;
+mod ml_random;
+mod ml_set;
+mod ml_sort;
+mod ml_text;
+mod ml_vec;
+
+use ml_buffer::Buffer;
+use ml_check::Report;
+use ml_error::{Error, status};
+use ml_files::{argument, read_file, write_file};
+use ml_random::{Rng, below, next, permutation, sample, seeded, shuffle, split_mix};
+use ml_set::{Slot, insert, insert_at, position};
+use ml_sort::{argsort, lower_bound, sort, upper_bound};
+use ml_text::{
+    Span,
+    before,
+    equal,
+    find,
+    fits,
+    inside,
+    is_digit,
+    is_letter,
+    is_space,
+    lower,
+    parse_sint,
+    parse_uint,
+    split,
+    trim,
+};
+use ml_vec::{copied, extend, fill, filled, identity, pop, push};
+
+/// Run every check. With a directory as argument 1, also test files there and write the
+/// tables that `verify.py` compares with its own computation.
+fn main() -> u8
+    uses io, env, fs, alloc
+{
+    let mut r = Report::new();
+    let done = all(&mut r);
+    match done {
+        Ok(_) => r.finish(),
+        Err(e) => {
+            print_str("stopped by an error, status ");
+            print_uint(status(e) as u64);
+            println();
+            status(e)
+        }
+    }
+}
+
+fn all(r: &mut Report) -> Result<(), Error>
+    uses io, env, fs, alloc
+{
+    check_vec(&mut r)?;
+    check_buffer(&mut r)?;
+    check_text(&mut r)?;
+    check_random(&mut r)?;
+    check_sort(&mut r)?;
+    check_set(&mut r)?;
+    match argument(1) {
+        Ok(directory) => {
+            check_files(&mut r, &directory)?;
+        }
+        Err(_) => {}
+    }
+    Ok(())
+}
+
+// vec
+
+#[derive(Copy)]
+struct Point {
+    x: u64,
+    y: i64,
+}
+
+/// An element type that owns memory, so moves are exercised as well as copies.
+struct Row {
+    cells: Vec<u64>,
+}
+
+fn check_vec(r: &mut Report) -> Result<(), Error>
+    uses io, alloc
+{
+    let mut v = filled(3, 7u64)?;
+    let ok = lists(&v, "7 7 7 ")?;
+    r.expect("vec: filled", ok);
+    push(&mut v, 8)?;
+    let more: [u64; 2] = [9, 10];
+    extend(&mut v, &more)?;
+    let ok = lists(&v, "7 7 7 8 9 10 ")?;
+    r.expect("vec: push and extend", ok);
+    let last = pop(&mut v);
+    let ok = lists(&v, "7 7 7 8 9 ")?;
+    r.expect("vec: pop", ok && last == Some(10));
+    fill(&mut v, 1);
+    let ok = lists(&v, "1 1 1 1 1 ")?;
+    r.expect("vec: fill", ok);
+    let w = copied(&v)?;
+    let ok = lists(&w, "1 1 1 1 1 ")?;
+    r.expect("vec: copied", ok);
+    let order = identity(4)?;
+    r.expect("vec: identity", order.len() == 4 && order[0] == 0 && order[3] == 3);
+
+    let mut ends: Vec<Point> = vec_new();
+    push(&mut ends, Point { x: 1, y: -1 })?;
+    push(&mut ends, Point { x: 2, y: -2 })?;
+    let last = pop(&mut ends);
+    r.expect("vec: pop a record", last == Some(Point { x: 2, y: -2 }) && ends.len() == 1);
+    let first = pop(&mut ends);
+    let none = pop(&mut ends);
+    r.expect("vec: pop from nothing", first == Some(Point { x: 1, y: -1 }) && none == None);
+
+    let mut rows: Vec<Row> = vec_new();
+    for i in 0..100usize {
+        push(&mut rows, Row { cells: filled(i, i as u64)? })?;
+    }
+    r.expect("vec: owned rows", rows.len() == 100);
+    if rows.len() == 100 {
+        r.expect("vec: a row", lists(&rows[3].cells, "3 3 3 ")?);
+    }
+    Ok(())
+}
+
+/// Whether `v` prints as `text`, with a space after each value.
+fn lists(v: &[u64], text: &[u8]) -> Result<bool, Error>
+    uses alloc
+{
+    let mut b = Buffer::new();
+    for i in 0..v.len() {
+        b.uint(v[i]);
+        b.byte(32);
+    }
+    let bytes = b.finish()?;
+    Ok(equal(&bytes, &text))
+}
+
+// buffer
+
+fn check_buffer(r: &mut Report) -> Result<(), Error>
+    uses io, alloc
+{
+    let mut b = Buffer::new();
+    b.text("<g id=\"");
+    b.byte(65);
+    b.text("\">");
+    b.text("");
+    b.repeat(46, 3);
+    let bytes = b.finish()?;
+    r.expect("buffer: text, byte and repeat", equal(&bytes, "<g id=\"A\">..."));
+
+    let mut b = Buffer::new();
+    b.uint(0);
+    b.byte(32);
+    b.uint(9);
+    b.byte(32);
+    b.uint(10);
+    b.byte(32);
+    b.uint(u64::MAX);
+    b.byte(32);
+    b.sint(-1);
+    b.byte(32);
+    b.sint(i64::MIN);
+    b.byte(32);
+    b.sint(i64::MAX);
+    let bytes = b.finish()?;
+    r.expect(
+        "buffer: uint and sint",
+        equal(&bytes, "0 9 10 18446744073709551615 -1 -9223372036854775808 9223372036854775807"),
+    );
+
+    let mut b = Buffer::new();
+    b.wide(0);
+    b.byte(32);
+    b.wide(u128::MAX);
+    let bytes = b.finish()?;
+    r.expect("buffer: wide", equal(&bytes, "0 340282366920938463463374607431768211455"));
+
+    let mut b = Buffer::new();
+    b.padded(42, 10);
+    b.byte(32);
+    b.padded(12345, 3);
+    b.byte(32);
+    b.padded(0, 0);
+    b.byte(124);
+    b.aligned(42, 5);
+    b.byte(32);
+    b.aligned(12345, 3);
+    b.byte(124);
+    b.padded(1, 24);
+    let bytes = b.finish()?;
+    r.expect(
+        "buffer: padded and aligned",
+        equal(&bytes, "0000000042 12345 0|   42 12345|000000000000000000000001"),
+    );
+
+    let mut b = Buffer::new();
+    b.fixed(-1205, 2);
+    b.byte(32);
+    b.fixed(5, 3);
+    b.byte(32);
+    b.fixed(0, 2);
+    b.byte(32);
+    b.fixed(7, 0);
+    b.byte(32);
+    b.fixed(i64::MIN, 18);
+    b.byte(32);
+    b.fixed(i64::MAX, 0);
+    b.byte(32);
+    b.fixed(-5, 1);
+    let bytes = b.finish()?;
+    r.expect(
+        "buffer: fixed",
+        equal(&bytes, "-12.05 0.005 0.00 7 -9.223372036854775808 9223372036854775807 -0.5"),
+    );
+
+    let mut b = Buffer::new();
+    b.hex(0, 0);
+    b.byte(32);
+    b.hex(255, 6);
+    b.byte(32);
+    b.hex(0xdeadbeef, 4);
+    b.byte(32);
+    b.hex(u64::MAX, 16);
+    let bytes = b.finish()?;
+    r.expect("buffer: hex", equal(&bytes, "0 0000ff deadbeef ffffffffffffffff"));
+    Ok(())
+}
+
+// text
+
+fn check_text(r: &mut Report) -> Result<(), Error>
+    uses io, alloc
+{
+    let mut digits: usize = 0;
+    let mut letters: usize = 0;
+    let mut spaces: usize = 0;
+    let mut lowered: usize = 0;
+    for b in 0..=255u8 {
+        if is_digit(b) {
+            digits = digits +% 1;
+        }
+        if is_letter(b) {
+            letters = letters +% 1;
+        }
+        if is_space(b) {
+            spaces = spaces +% 1;
+        }
+        if lower(b) != b {
+            lowered = lowered +% 1;
+        }
+    }
+    r.expect("text: classes", digits == 10 && letters == 52 && spaces == 6 && lowered == 26);
+
+    r.expect("text: equal", equal("abc", "abc") && !equal("abc", "abd") && !equal("abc", "ab"));
+    r.expect("text: before", before("ab", "abc") && before("abc", "abd") && !before("b", "abc"));
+    r.expect("text: before is strict", !before("abc", "abc") && !before("", "") && before("", "a"));
+    r.expect("text: find", find("a,b,c", 44, 2) == 3 && find("abc", 44, 0) == 3);
+
+    let line: [u8; 9] = [32, 49, 32, 44, 44, 32, 45, 50, 32];
+    let fields = split(&line, 44)?;
+    r.expect("text: split count", fields.len() == 3);
+    if fields.len() == 3 {
+        check_fields(&mut r, &line, &fields);
+    }
+    let nothing = split("", 44)?;
+    r.expect("text: split of nothing", nothing.len() == 1);
+
+    r.expect("text: parse_uint", parse_uint("0") == Ok(0) && parse_uint("007") == Ok(7));
+    r.expect("text: greatest uint", parse_uint("18446744073709551615") == Ok(u64::MAX));
+    r.expect("text: uint overflow", parse_uint("18446744073709551616") == Err(Error::Limit));
+    r.expect(
+        "text: long uint overflow",
+        parse_uint("99999999999999999999999") == Err(Error::Limit),
+    );
+    r.expect(
+        "text: uint faults",
+        parse_uint("") == Err(Error::Format(0))
+            && parse_uint("12a4") == Err(Error::Format(2))
+            && parse_uint("-1") == Err(Error::Format(0)),
+    );
+    r.expect("text: parse_sint", parse_sint("-7") == Ok(-7) && parse_sint("+7") == Ok(7));
+    r.expect("text: least sint", parse_sint("-9223372036854775808") == Ok(i64::MIN));
+    r.expect("text: greatest sint", parse_sint("9223372036854775807") == Ok(i64::MAX));
+    r.expect(
+        "text: sint overflow",
+        parse_sint("9223372036854775808") == Err(Error::Limit)
+            && parse_sint("-9223372036854775809") == Err(Error::Limit),
+    );
+    r.expect(
+        "text: sint faults",
+        parse_sint("-") == Err(Error::Format(1))
+            && parse_sint("--1") == Err(Error::Format(1))
+            && parse_sint("") == Err(Error::Format(0)),
+    );
+    Ok(())
+}
+
+/// The fields of ` 1 ,, -2 `.
+fn check_fields(r: &mut Report, line: &[u8], fields: &[Span])
+    uses io
+    requires fields.len() == 3 && inside(fields@, line.len())
+{
+    let first = trim(&line, fields[0]);
+    let second = trim(&line, fields[1]);
+    let third = trim(&line, fields[2]);
+    r.expect("text: first field", first == Span { start: 1, end: 2 });
+    r.expect("text: empty field", second == Span { start: 4, end: 4 });
+    r.expect("text: third field", third == Span { start: 6, end: 8 });
+    r.expect("text: value of a field", field_value(&line, fields[2]) == Ok(-2));
+}
+
+fn field_value(line: &[u8], at: Span) -> Result<i64, Error>
+    requires fits(at, line.len())
+{
+    let part = trim(&line, at);
+    parse_sint(&line[part.start..part.end])
+}
+
+// random
+
+fn check_random(r: &mut Report) -> Result<(), Error>
+    uses io, alloc
+{
+    // The xoshiro256++ reference outputs for the state 1, 2, 3, 4.
+    let wanted: [u64; 10] = [
+        41943041,
+        58720359,
+        3588806011781223,
+        3591011842654386,
+        9228616714210784205,
+        9973669472204895162,
+        14011001112246962877,
+        12406186145184390807,
+        15849039046786891736,
+        10450023813501588000,
+    ];
+    let mut g = Rng { a: 1, b: 2, c: 3, d: 4 };
+    let ok = stream(&mut g, &wanted);
+    r.expect("random: reference outputs", ok);
+
+    // The outputs of `rand` 0.9 for `Xoshiro256PlusPlus::seed_from_u64(0)`.
+    let wanted: [u64; 10] = [
+        5987356902031041503,
+        7051070477665621255,
+        6633766593972829180,
+        211316841551650330,
+        9136120204379184874,
+        379361710973160858,
+        15813423377499357806,
+        15596884590815070553,
+        5439680534584881407,
+        1369371744833522710,
+    ];
+    let mut g = seeded(0);
+    let ok = stream(&mut g, &wanted);
+    r.expect("random: seeded outputs", ok);
+
+    let wanted: [u64; 10] = [
+        1985237415132408290,
+        2979275885539914483,
+        13511426838097143398,
+        8488337342461049707,
+        15141737807933549159,
+        17093170987380407015,
+        16389528042912955399,
+        13177319091862933652,
+        10841969400225389492,
+        17094824097954834098,
+    ];
+    let mut state: u64 = 1477776061723855037;
+    let mut same = true;
+    for i in 0..10usize {
+        let x = split_mix(&mut state);
+        if x != wanted[i] {
+            same = false;
+        }
+    }
+    r.expect("random: SplitMix64 outputs", same);
+
+    let mut g = seeded(7);
+    let mut counts = filled(6, 0u64)?;
+    tally(&mut g, &mut counts, 60000);
+    r.expect("random: below is even", even(&counts));
+    let one = below(&mut g, 1);
+    r.expect("random: below one", one == 0);
+
+    let p = permutation(1000, &mut g)?;
+    let sorted = is_identity(&p);
+    r.expect("random: permutation moves entries", !sorted);
+    let mut empty = identity(0)?;
+    shuffle(&mut empty, &mut g, 0);
+    r.expect("random: shuffle of nothing", empty.len() == 0);
+    let s = sample(1000, 10, &mut g)?;
+    let all = sample(5, 5, &mut g)?;
+    let none = sample(5, 0, &mut g)?;
+    r.expect("random: sample sizes", s.len() == 10 && all.len() == 5 && none.len() == 0);
+    Ok(())
+}
+
+fn stream(g: &mut Rng, wanted: &[u64]) -> bool {
+    for i in 0..wanted.len() {
+        let x = next(&mut g);
+        if x != wanted[i] {
+            return false;
+        }
+    }
+    true
+}
+
+fn tally(g: &mut Rng, counts: &mut [u64], draws: u32)
+    requires counts.len() == 6
+{
+    for i in 0..draws {
+        let x = below(&mut g, 6);
+        counts[x as usize] = counts[x as usize] +% 1;
+    }
+}
+
+/// 60000 rolls give each face 10000 times with a standard deviation of 91.
+fn even(counts: &[u64]) -> bool {
+    for i in 0..counts.len() {
+        if counts[i] < 9500 || counts[i] > 10500 {
+            return false;
+        }
+    }
+    true
+}
+
+fn is_identity(p: &[usize]) -> bool {
+    for i in 0..p.len() {
+        if p[i] != i {
+            return false;
+        }
+    }
+    true
+}
+
+// sort
+
+fn check_sort(r: &mut Report) -> Result<(), Error>
+    uses io, alloc
+{
+    let mut g = seeded(11);
+    for n in 0..40usize {
+        let mut keys = filled(n, 0u64)?;
+        // Few distinct keys, so ties are common.
+        draw(&mut keys, &mut g, 8);
+        let total = digest(&keys);
+        let order = argsort(&keys)?;
+        r.expect("sort: argsort is stable", is_stable_order(&keys, &order));
+        sort(&mut keys)?;
+        r.expect("sort: same elements", digest(&keys) == total);
+        r.expect("sort: in order", is_ascending(&keys));
+        r.expect("sort: agrees with argsort", keys.len() == order.len());
+        for x in 0..9u64 {
+            check_bounds(&mut r, &keys, x);
+        }
+    }
+
+    let mut signed: [i64; 6] = [3, -1, i64::MIN, 0, i64::MAX, -1];
+    sort(&mut signed)?;
+    r.expect("sort: signed", signed == [i64::MIN, -1, -1, 0, 3, i64::MAX]);
+
+    let mut large = filled(20000, 0u64)?;
+    draw(&mut large, &mut g, u64::MAX);
+    let total = digest(&large);
+    sort(&mut large)?;
+    r.expect("sort: 20000 keys", is_ascending(&large) && digest(&large) == total);
+    Ok(())
+}
+
+fn draw(keys: &mut [u64], g: &mut Rng, bound: u64)
+    requires bound >= 1
+{
+    for i in 0..keys.len() {
+        let x = below(&mut g, bound);
+        keys[i] = x;
+    }
+}
+
+/// A value that does not depend on the order of the keys.
+fn digest(keys: &[u64]) -> u64 {
+    let mut total: u64 = 0;
+    for i in 0..keys.len() {
+        let x: u64 = keys[i] +% 0x9e3779b97f4a7c15;
+        total = total +% (x ^ (x >> 31)) *% (x | 1);
+    }
+    total
+}
+
+fn is_ascending(keys: &[u64]) -> bool {
+    for i in 1..=keys.len() {
+        if i < keys.len() && keys[i - 1] > keys[i] {
+            return false;
+        }
+    }
+    true
+}
+
+/// Ascending keys, with ascending indices where the keys are equal. The indices are then all
+/// different, so the order is the one stable permutation.
+fn is_stable_order(keys: &[u64], order: &[usize]) -> bool {
+    if order.len() != keys.len() {
+        return false;
+    }
+    for i in 0..order.len() {
+        if order[i] >= keys.len() {
+            return false;
+        }
+        if i > 0 {
+            let a: usize = order[i - 1];
+            let b: usize = order[i];
+            if a >= keys.len() || b >= keys.len() {
+                return false;
+            }
+            if keys[a] > keys[b] || (keys[a] == keys[b] && a >= b) {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+fn check_bounds(r: &mut Report, keys: &[u64], x: u64)
+    uses io
+    requires ml_sort::run(keys@, 0, keys.len())
+{
+    let mut below: usize = 0;
+    let mut upto: usize = 0;
+    for i in 0..keys.len() {
+        if keys[i] < x {
+            below = below +% 1;
+        }
+        if keys[i] <= x {
+            upto = upto +% 1;
+        }
+    }
+    r.expect("sort: lower_bound", lower_bound(&keys, &x) == below);
+    r.expect("sort: upper_bound", upper_bound(&keys, &x) == upto);
+}
+
+// set
+
+fn check_set(r: &mut Report) -> Result<(), Error>
+    uses io, alloc
+{
+    let mut g = seeded(5);
+    let mut set: Vec<u64> = vec_new();
+    let mut seen = filled(50, false)?;
+    let mut agree = true;
+    for i in 0..300u32
+        invariant ml_sort::run(set@, 0, set.len())
+    {
+        let x = below(&mut g, 50);
+        let k: usize = x as usize;
+        let slot = insert(&mut set, x)?;
+        let at: usize = match slot {
+            Slot::Found(p) => p,
+            Slot::Added(p) => p,
+        };
+        if k < seen.len() {
+            let known = match slot {
+                Slot::Found(_) => true,
+                Slot::Added(_) => false,
+            };
+            if seen[k] != known {
+                agree = false;
+            }
+            seen[k] = true;
+        }
+        if at >= set.len() || set[at] != x {
+            agree = false;
+        }
+        if position(&set, &x) != Some(at) {
+            agree = false;
+        }
+    }
+    r.expect("set: insert agrees with a table", agree);
+    r.expect("set: every value was drawn", set.len() == 50);
+    let missing: u64 = 77;
+    r.expect("set: position of a missing value", position(&set, &missing) == None);
+    let mut v: Vec<u64> = vec_new();
+    insert_at(&mut v, 0, 5u64)?;
+    if v.len() == 1 {
+        insert_at(&mut v, 1, 7u64)?;
+        if v.len() == 2 {
+            insert_at(&mut v, 1, 6u64)?;
+        }
+    }
+    let ok = lists(&v, "5 6 7 ")?;
+    r.expect("set: insert_at", ok);
+    let big: usize = 4294967296;
+    r.expect(
+        "vec: product",
+        ml_vec::product(big, 4294967295) == Some(18446744069414584320)
+            && ml_vec::product(big, big) == None,
+    );
+    Ok(())
+}
+
+// files
+
+/// Files in `directory`, which must be new. `verify.py` reads the ones that stay.
+fn check_files(r: &mut Report, directory: &[u8]) -> Result<(), Error>
+    uses io, fs, alloc
+{
+    let path = join(&directory, "/replaced.txt")?;
+    let n = write_file(&path, "a longer first version\n")?;
+    r.expect("files: length written", n == 23);
+    let n = write_file(&path, "second\n")?;
+    let back = read_file(&path)?;
+    r.expect("files: replaced", n == 7 && equal(&back, "second\n"));
+
+    let empty = join(&directory, "/empty")?;
+    let n = write_file(&empty, "")?;
+    let back = read_file(&empty)?;
+    r.expect("files: empty", n == 0 && back.len() == 0);
+
+    let missing = join(&directory, "/missing")?;
+    let gone = match read_file(&missing) {
+        Ok(_) => false,
+        Err(e) => e == Error::Io(-2),
+    };
+    r.expect("files: missing", gone);
+    let nowhere = join(&directory, "/missing/file")?;
+    let refused = match write_file(&nowhere, "x") {
+        Ok(_) => false,
+        Err(_) => true,
+    };
+    r.expect("files: no directory", refused);
+
+    // More than two read chunks.
+    let large = join(&directory, "/large")?;
+    let mut data = filled(200000, 0u8)?;
+    pattern(&mut data);
+    let n = write_file(&large, &data)?;
+    let back = read_file(&large)?;
+    r.expect("files: 200000 bytes", n == 200000 && equal(&back, &data));
+
+    tables(&directory)
+}
+
+fn join(directory: &[u8], name: &[u8]) -> Result<Vec<u8>, Error>
+    uses alloc
+{
+    let mut path = copied(&directory)?;
+    extend(&mut path, &name)?;
+    Ok(path)
+}
+
+fn pattern(data: &mut [u8]) {
+    for i in 0..data.len() {
+        data[i] = (i % 251) as u8;
+    }
+}
+
+/// Values for `verify.py` to recompute, one table per line.
+fn tables(directory: &[u8]) -> Result<(), Error>
+    uses fs, alloc
+{
+    let mut g = seeded(2026);
+    let mut b = Buffer::new();
+    let p = permutation(50, &mut g)?;
+    b.text("permutation");
+    indices(&mut b, &p);
+    let s = sample(1000, 20, &mut g)?;
+    b.text("sample");
+    indices(&mut b, &s);
+    let mut keys = filled(3000, 0u64)?;
+    draw(&mut keys, &mut g, 500);
+    b.text("keys");
+    values(&mut b, &keys);
+    let order = argsort(&keys)?;
+    b.text("argsort");
+    indices(&mut b, &order);
+    sort(&mut keys)?;
+    b.text("sort");
+    values(&mut b, &keys);
+    let bytes = b.finish()?;
+    let path = join(&directory, "/tables.txt")?;
+    let n = write_file(&path, &bytes)?;
+    Ok(())
+}
+
+fn indices(b: &mut Buffer, v: &[usize])
+    uses alloc
+{
+    for i in 0..v.len() {
+        b.byte(32);
+        b.uint(v[i] as u64);
+    }
+    b.byte(10);
+}
+
+fn values(b: &mut Buffer, v: &[u64])
+    uses alloc
+{
+    for i in 0..v.len() {
+        b.byte(32);
+        b.uint(v[i]);
+    }
+    b.byte(10);
+}

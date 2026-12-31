@@ -1,0 +1,329 @@
+use ml_category::encode;
+use ml_sort::argsort;
+use ml_table::Values;
+use ml_table_order::keys;
+use ml_table_rows::all_below;
+use ml_vec::{filled, push};
+
+/// Number the rows of `order` in turn, with a new group whenever the key changes. All rows of
+/// `k` have to be in `order`, equal keys side by side.
+fn numbered(k: &[u64], order: &[usize]) -> Result<Groups, Error>
+    uses alloc
+    requires order.len() == k.len() && within(order@, k.len())
+{
+    let mut codes = filled(k.len(), 0usize)?;
+    let mut firsts: Vec<usize> = vec_new();
+    let mut last: u64 = 0;
+    for i in 0..order.len()
+        invariant codes.len() == k.len()
+    {
+        let r: usize = order[i];
+        if firsts.len() == 0 || k[r] != last {
+            push(&mut firsts, r)?;
+            last = k[r];
+        }
+        codes[r] = firsts.len() -% 1;
+    }
+    Ok(Groups { codes: codes, firsts: firsts })
+}
+
+/// `g` itself when it is `grouped` and has `rows` rows.
+fn tested(g: Groups, rows: usize) -> Result<Groups, Error>
+    ensures match result {
+        Ok(r) => grouped(r),
+        Err(_) => true,
+    }
+    ensures match result {
+        Ok(r) => r.codes.len() == rows,
+        Err(_) => true,
+    }
+{
+    if g.codes.len() != rows
+        || !all_below(&g.codes, g.firsts.len())
+        || !all_below(&g.firsts, rows) {
+        return Err(Error::Shape);
+    }
+    Ok(g)
+}
+
+/// The first place of each number in `k`. The other entries of `first` stay as they are.
+fn put_firsts(k: &[usize], first: &mut [usize])
+    ensures first.len() == old(first).len()
+{
+    for i in 0..k.len()
+        invariant first.len() == old(first).len()
+    {
+        let c: usize = k[i];
+        if c < first.len() && first[c] == usize::MAX {
+            first[c] = i;
+        }
+    }
+}
+
+/// Move the entries of `first` that are not `usize::MAX` to `firsts`, and put their new places
+/// there instead.
+fn close_gaps(first: &mut [usize], firsts: &mut Vec<usize>) -> Result<(), Error>
+    uses alloc
+    ensures first.len() == old(first).len()
+{
+    for c in 0..first.len()
+        invariant first.len() == old(first).len()
+    {
+        let row: usize = first[c];
+        if row != usize::MAX {
+            first[c] = firsts.len();
+            push(&mut firsts, row)?;
+        }
+    }
+    Ok(())
+}
+
+/// Replace each number of `k` by its entry in `place`.
+fn put_places(k: &[usize], place: &[usize], out: &mut [usize])
+    ensures out.len() == old(out).len()
+{
+    for i in 0..out.len()
+        invariant out.len() == old(out).len()
+    {
+        if i < k.len() && k[i] < place.len() {
+            out[i] = place[k[i]];
+        }
+    }
+}
+
+/// The groups of equal numbers in `k`, all of them below `count`, found by counting.
+fn counted(k: &[usize], count: usize) -> Result<Groups, Error>
+    uses alloc
+{
+    let mut first = filled(count, usize::MAX)?;
+    put_firsts(&k, &mut first);
+    let mut firsts: Vec<usize> = vec_new();
+    close_gaps(&mut first, &mut firsts)?;
+    let mut codes = filled(k.len(), 0usize)?;
+    put_places(&k, &first, &mut codes);
+    Ok(Groups { codes: codes, firsts: firsts })
+}
+
+/// The groups of equal numbers in `k`, all of them below `count`.
+fn dense(k: &[usize], count: usize) -> Result<Groups, Error>
+    uses alloc
+{
+    if count / 4 <= k.len() {
+        return counted(&k, count);
+    }
+    let mut wide = filled(k.len(), 0u64)?;
+    for i in 0..k.len()
+        invariant wide.len() == k.len()
+    {
+        wide[i] = k[i] as u64;
+    }
+    let order = argsort(&wide)?;
+    numbered(&wide, &order)
+}
+
+/// Group a column of numbers. The rows without a value go last.
+fn by_key(c: &Column) -> Result<Groups, Error>
+    uses alloc
+{
+    let k = keys(&c)?;
+    let order = argsort(&k)?;
+    let g = numbered(&k, &order)?;
+    aside(g, &c.valid)
+}
+
+/// Give the missing rows the number `count`. The result tells whether there are any.
+fn put_aside(codes: &mut [usize], valid: &[bool], count: usize) -> bool
+    ensures codes.len() == old(codes).len()
+{
+    let mut gaps = false;
+    for i in 0..codes.len()
+        invariant codes.len() == old(codes).len()
+    {
+        if i < valid.len() && !valid[i] {
+            codes[i] = count;
+            gaps = true;
+        }
+    }
+    gaps
+}
+
+/// Move the missing rows to a last group.
+fn aside(g: Groups, valid: &[bool]) -> Result<Groups, Error>
+    uses alloc
+{
+    let count: usize = g.firsts.len();
+    let mut out = g;
+    let gaps = put_aside(&mut out.codes, &valid, count);
+    if !gaps {
+        return Ok(out);
+    }
+    if count == usize::MAX {
+        return Err(Error::Limit);
+    }
+    dense(&out.codes, count + 1)
+}
+
+/// Group a category by its codes.
+fn by_code(codes: &[u32], valid: &[bool], labels: usize) -> Result<Groups, Error>
+    uses alloc
+{
+    let mut k = filled(codes.len(), labels)?;
+    for i in 0..codes.len()
+        invariant k.len() == codes.len()
+    {
+        if i < valid.len() && valid[i] {
+            k[i] = codes[i] as usize;
+        }
+    }
+    if labels == usize::MAX {
+        return Err(Error::Limit);
+    }
+    dense(&k, labels + 1)
+}
+
+pub fn ranked(c: &Column) -> Result<Groups, Error> {
+    let g = match c.values {
+        Values::Category(k) => by_code(&k.codes, &c.valid, k.labels.spans.len())?,
+        Values::Text(x) => {
+            let k = encode(&x, &c.valid)?;
+            by_code(&k.codes, &c.valid, k.labels.spans.len())?
+        }
+        _ => by_key(&c)?,
+    };
+    tested(g, c.valid.len())
+}
+
+pub fn crossed(a: &Groups, b: &Groups) -> Result<Groups, Error> {
+    let n: usize = a.codes.len();
+    if b.codes.len() != n {
+        return Err(Error::Shape);
+    }
+    let width: usize = b.firsts.len();
+    let mut k = filled(n, 0usize)?;
+    match ml_vec::product(a.firsts.len(), width) {
+        None => {
+            return Err(Error::Limit);
+        }
+        Some(count) => {
+            for i in 0..n
+                invariant k.len() == n
+            {
+                k[i] = (a.codes[i] *% width) +% b.codes[i];
+            }
+            let g = dense(&k, count)?;
+            tested(g, n)
+        }
+    }
+}
+
+/// All rows in one group, or no group when there are none.
+fn whole(rows: usize) -> Result<Groups, Error>
+    uses alloc
+    ensures match result {
+        Ok(g) => grouped(g),
+        Err(_) => true,
+    }
+    ensures match result {
+        Ok(g) => g.codes.len() == rows,
+        Err(_) => true,
+    }
+{
+    let codes = filled(rows, 0usize)?;
+    let firsts = filled(if rows > 0 { 1 } else { 0 }, 0usize)?;
+    tested(Groups { codes: codes, firsts: firsts }, rows)
+}
+
+/// `g` divided further by the cells of `c`, or `c` alone at first.
+fn divided(g: Groups, c: &Column, first: bool, rows: usize) -> Result<Groups, Error>
+    uses alloc
+    ensures match result {
+        Ok(r) => grouped(r),
+        Err(_) => true,
+    }
+    ensures match result {
+        Ok(r) => r.codes.len() == rows,
+        Err(_) => true,
+    }
+{
+    let next = ranked(&c)?;
+    if first {
+        return tested(next, rows);
+    }
+    let both = crossed(&g, &next)?;
+    tested(both, rows)
+}
+
+pub fn group(t: &Table, columns: &[usize]) -> Result<Groups, Error> {
+    let mut g = whole(t.rows)?;
+    for i in 0..columns.len()
+        invariant grouped(g)
+        invariant g.codes.len() == t.rows
+    {
+        let c: usize = columns[i];
+        if c >= t.columns.len() {
+            return Err(Error::Domain);
+        }
+        g = divided(g, &t.columns[c], i == 0, t.rows)?;
+    }
+    Ok(g)
+}
+
+pub fn sizes(g: &Groups) -> Result<Vec<usize>, Error> {
+    let mut out = filled(g.firsts.len(), 0usize)?;
+    for i in 0..g.codes.len()
+        invariant out.len() == g.firsts.len()
+    {
+        let c: usize = g.codes[i];
+        if c < out.len() {
+            out[c] = out[c] +% 1;
+        }
+    }
+    Ok(out)
+}
+
+/// The sums of the entries of `n` before each place.
+fn put_starts(n: &[usize], starts: &mut [usize])
+    ensures starts.len() == old(starts).len()
+{
+    let mut sum: usize = 0;
+    for i in 0..starts.len()
+        invariant starts.len() == old(starts).len()
+    {
+        starts[i] = sum;
+        if i < n.len() {
+            sum = sum +% n[i];
+        }
+    }
+}
+
+/// Put each row behind the ones of its group that came before. `next` starts as zeros.
+fn put_members(codes: &[usize], starts: &[usize], next: &mut [usize], rows: &mut [usize])
+    ensures rows.len() == old(rows).len()
+{
+    for i in 0..codes.len()
+        invariant rows.len() == old(rows).len()
+    {
+        let c: usize = codes[i];
+        if c < next.len() && c < starts.len() {
+            let at: usize = starts[c] +% next[c];
+            next[c] = next[c] +% 1;
+            if at < rows.len() {
+                rows[at] = i;
+            }
+        }
+    }
+}
+
+pub fn members(g: &Groups) -> Result<Members, Error> {
+    let count: usize = g.firsts.len();
+    if count == usize::MAX {
+        return Err(Error::Limit);
+    }
+    let n = sizes(&g)?;
+    let mut starts = filled(count + 1, 0usize)?;
+    put_starts(&n, &mut starts);
+    let mut next = filled(count, 0usize)?;
+    let mut rows = filled(g.codes.len(), 0usize)?;
+    put_members(&g.codes, &starts, &mut next, &mut rows);
+    Ok(Members { rows: rows, starts: starts })
+}

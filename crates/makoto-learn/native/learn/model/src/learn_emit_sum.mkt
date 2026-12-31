@@ -1,0 +1,134 @@
+use learn_failure::{closed, plain, put};
+use learn_model_int::{checked_add, checked_mul, max, min};
+
+pub fn unsafe_model() -> Failure {
+    plain(Error::Domain)
+}
+
+pub fn fitting(x: Option<i64>) -> Result<i64, Failure> {
+    match x {
+        Some(v) => Ok(v),
+        None => Err(unsafe_model()),
+    }
+}
+
+pub fn named(prefix: &[u8], tag: &[u8], i: usize) -> Result<Vec<u8>, Failure> {
+    let mut b = Buffer::new();
+    b.text(&prefix);
+    b.text(&tag);
+    b.uint(i as u64);
+    let name = closed(b)?;
+    if name.len() == 0 {
+        return Err(unsafe_model());
+    }
+    Ok(name)
+}
+
+pub fn paste(out: &mut Buffer, from: &Buffer) {
+    let refused = out.full || from.full;
+    out.text(&from.data);
+    if refused {
+        out.full = true;
+    }
+}
+
+/// The range after adding `weight` times a value within `input`.
+fn widened(range: Bounds, input: Bounds, weight: i64) -> Option<Bounds> {
+    let a = checked_mul(input.min, weight)?;
+    let b = checked_mul(input.max, weight)?;
+    let low = checked_add(range.min, min(a, b))?;
+    let high = checked_add(range.max, max(a, b))?;
+    Some(Bounds { min: low, max: high })
+}
+
+pub fn product(sum: &mut Sum, value: &[u8], bounds: Bounds, weight: i64) -> Result<(), Failure> {
+    if weight == 0 {
+        return Ok(());
+    }
+    let range = match widened(sum.range, bounds, weight) {
+        Some(r) => r,
+        None => {
+            return Err(unsafe_model());
+        }
+    };
+    sum.range = range;
+    let first = sum.text.data.len() == 0;
+    if weight == -1 && !first {
+        sum.text.text(" - ");
+        sum.text.text(&value);
+        sum.cost = sum.cost +% 1;
+        return Ok(());
+    }
+    if !first {
+        sum.text.text(" + ");
+        sum.cost = sum.cost +% 1;
+    }
+    sum.text.text(&value);
+    if weight != 1 {
+        sum.text.text(" * (");
+        sum.text.sint(weight);
+        sum.text.text("i64)");
+        sum.cost = sum.cost +% 1;
+    }
+    Ok(())
+}
+
+/// Add the terms whose weight has the wanted sign. Zero counts as positive and adds nothing.
+fn terms(
+    sum: &mut Sum,
+    form: &Linear,
+    features: &[Vec<u8>],
+    inputs: &[Bounds],
+    negative: bool,
+) -> Result<(), Failure>
+    uses alloc
+{
+    for i in 0..form.weights.len() {
+        if i >= features.len() || i >= inputs.len() {
+            return Err(unsafe_model());
+        }
+        if (form.weights[i] < 0) == negative {
+            product(&mut sum, &features[i], inputs[i], form.weights[i])?;
+        }
+    }
+    Ok(())
+}
+
+pub fn linear(form: &Linear, features: &[Vec<u8>], inputs: &[Bounds]) -> Result<Sum, Failure> {
+    if form.weights.len() != inputs.len() {
+        return Err(unsafe_model());
+    }
+    let mut sum = Sum {
+        text: Buffer::new(),
+        range: Bounds { min: form.bias, max: form.bias },
+        cost: 0,
+    };
+    if form.bias != 0 {
+        sum.text.sint(form.bias);
+        sum.text.text("i64");
+    }
+    // Emit differences directly. Check the partial sums in emitted order.
+    terms(&mut sum, &form, &features, &inputs, false)?;
+    terms(&mut sum, &form, &features, &inputs, true)?;
+    if sum.text.data.len() == 0 {
+        sum.text.text("0i64");
+    }
+    Ok(sum)
+}
+
+fn combined(a: i64, b: i64, weight: i64) -> Result<i64, Failure> {
+    let scaled = fitting(checked_mul(weight, b))?;
+    fitting(checked_add(a, scaled))
+}
+
+pub fn plus_scaled(a: &Linear, b: &Linear, weight: i64) -> Result<Linear, Failure> {
+    if a.weights.len() != b.weights.len() {
+        return Err(unsafe_model());
+    }
+    let bias = combined(a.bias, b.bias, weight)?;
+    let mut weights: Vec<i64> = vec_new();
+    for i in 0..a.weights.len() {
+        put(&mut weights, combined(a.weights[i], b.weights[i], weight)?)?;
+    }
+    Ok(Linear { bias: bias, weights: weights })
+}

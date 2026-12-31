@@ -1,0 +1,1025 @@
+use cmd_end::reason;
+use cmd_integer::put_fixed;
+use cmd_kind::{Kind, put_kind, put_scalar, range};
+use cmd_fields::kind_at;
+use cmd_space::{blank, identify, listed};
+use cmd_types::{definition, head, says};
+use cmd_value::{after, contents, count, field, signed, tag, unsigned};
+use learn_failure::{closed, cloned, made, plain, put, refuse};
+use ml_buffer::Buffer;
+use ml_text::{before, equal};
+
+/// The most elements of a sequence, and of all rows together.
+const LONGEST: usize = 4096;
+const TOTAL: usize = 262144;
+/// The most coordinates of a tree.
+const WIDEST: usize = 16;
+/// More nodes inside each other than a tree can have.
+const DEEPEST: usize = 20;
+
+fn need(v: &Value, k: usize, key: &[u8]) -> Result<usize, Failure> {
+    match field(&v, k, &key) {
+        Some(i) => Ok(i),
+        None => Err(plain(Error::Shape)),
+    }
+}
+
+/// The type of the parameter at node `at`, if it has this mode.
+fn passed(v: &Value, at: usize, mode: &[u8]) -> Option<usize> {
+    match field(&v, at, "mode") {
+        Some(k) => if says(&v, k, &mode) { field(&v, at, "type") } else { None },
+        None => None,
+    }
+}
+
+/// The type inside of a type of this kind.
+fn inner(v: &Value, k: usize, kind: &[u8]) -> Option<usize> {
+    if tag(&v, k) != 7 || !says(&v, head(k), &kind) {
+        return None;
+    }
+    Some(after(&v, head(k)))
+}
+
+/// The type of the elements of a shared slice at parameter `at`, or of a vector there.
+fn elements(v: &Value, at: usize, vector: bool) -> Option<usize> {
+    match passed(&v, at, "ref") {
+        Some(k) => match inner(&v, k, "slice") {
+            Some(t) => Some(t),
+            None => if vector { inner(&v, k, "vec") } else { None },
+        },
+        None => None,
+    }
+}
+
+/// Whether the type of elements has at most 32 bits.
+fn small(v: &Value, k: usize) -> bool {
+    match kind_at(&v, k) {
+        Some(kind) => narrow(kind),
+        None => false,
+    }
+}
+
+fn narrow(kind: Kind) -> bool {
+    match kind {
+        Kind::Bool => true,
+        Kind::U8 => true,
+        Kind::U16 => true,
+        Kind::U32 => true,
+        Kind::I8 => true,
+        Kind::I16 => true,
+        Kind::I32 => true,
+        _ => false,
+    }
+}
+
+fn is_index(v: &Value, k: Option<usize>) -> bool {
+    match k {
+        Some(k) => kind_at(&v, k) == Some(Kind::U32),
+        None => false,
+    }
+}
+
+/// Whether the parameters from `at` on are nodes, two lists of indices and an index.
+fn is_graph(v: &Value, at: usize) -> bool {
+    let from = after(&v, at);
+    let to = after(&v, from);
+    elements(&v, at, false) != None
+        && is_index(&v, elements(&v, from, false))
+        && is_index(&v, elements(&v, to, false))
+        && is_index(&v, passed(&v, after(&v, to), "value"))
+}
+
+/// How a tree of records with links to their own type is held.
+#[derive(Copy)]
+enum Root {
+    Direct,
+    Boxed,
+    Optional,
+}
+
+/// A record with one or two links to its own type.
+#[derive(Copy)]
+struct Record {
+    root: Root,
+    /// The definition and the list of its fields.
+    definition: usize,
+    fields: usize,
+    links: usize,
+}
+
+/// The definition of the struct in a box.
+fn boxed(v: &Value, types: usize, k: usize) -> Option<usize> {
+    match inner(&v, k, "box") {
+        Some(t) => if tag(&v, t) == 7 && says(&v, head(t), "struct") {
+            definition(&v, types, head(t))
+        } else {
+            None
+        },
+        None => None,
+    }
+}
+
+/// The definition of the struct in an optional box.
+fn linked(v: &Value, types: usize, k: usize) -> Option<usize> {
+    match inner(&v, k, "option") {
+        Some(t) => boxed(&v, types, t),
+        None => None,
+    }
+}
+
+/// The definition at the root and how it is held.
+fn rooted(v: &Value, types: usize, k: usize) -> Option<(usize, Root)> {
+    if tag(&v, k) == 7 && says(&v, head(k), "struct") {
+        return match definition(&v, types, head(k)) {
+            Some(d) => Some((d, Root::Direct)),
+            None => None,
+        };
+    }
+    match linked(&v, types, k) {
+        Some(d) => {
+            return Some((d, Root::Optional));
+        }
+        None => {}
+    }
+    match boxed(&v, types, k) {
+        Some(d) => Some((d, Root::Boxed)),
+        None => None,
+    }
+}
+
+/// The type of the field at node `at`, which is a list of its name and its type.
+fn field_type(v: &Value, at: usize) -> usize {
+    after(&v, head(at))
+}
+
+fn record(v: &Value, f: usize) -> Option<Record> {
+    let params = field(&v, f, "params")?;
+    let types = field(&v, f, "types")?;
+    if count(&v, params) != 1 {
+        return None;
+    }
+    let k = passed(&v, head(params), "ref")?;
+    let at = rooted(&v, types, k)?;
+    let fields = field(&v, at.0, "fields")?;
+    let mut links: usize = 0;
+    let mut one = head(fields);
+    for i in 0..count(&v, fields) {
+        if linked(&v, types, field_type(&v, one)) == Some(at.0) {
+            links = links +% 1;
+        }
+        one = after(&v, one);
+    }
+    if links != 1 && links != 2 {
+        return None;
+    }
+    Some(Record { root: at.1, definition: at.0, fields: fields, links: links })
+}
+
+/// The answer for a list of elements with this type.
+fn of_elements(v: &Value, k: Option<usize>, form: Form) -> Result<Form, Failure>
+    uses alloc
+{
+    match k {
+        Some(t) => if small(&v, t) {
+            return Ok(form);
+        },
+        None => {}
+    }
+    let e = refuse(Error::Domain, "elements must be boolean or 8/16/32-bit integers");
+    Err(e)
+}
+
+pub fn form(v: &Value, f: usize) -> Result<Form, Failure> {
+    if f >= v.nodes.len() {
+        return Err(plain(Error::Shape));
+    }
+    let params = need(&v, f, "params")?;
+    let at = head(params);
+    let n = count(&v, params);
+    if n == 1 {
+        let t = elements(&v, at, true);
+        if t != None {
+            return of_elements(&v, t, Form::Sequence);
+        }
+    }
+    if n == 4 && is_graph(&v, at) {
+        return of_elements(&v, elements(&v, at, false), Form::Graph);
+    }
+    match record(&v, f) {
+        Some(_) => Ok(Form::Recursive),
+        None => Ok(Form::Box),
+    }
+}
+
+/// The least and the greatest value of a small type.
+#[derive(Copy)]
+struct Ends {
+    low: BigInt,
+    high: BigInt,
+}
+
+fn ends(kind: Kind) -> Ends {
+    let r = range(kind);
+    let low = match r.min {
+        Some(n) => n,
+        None => 0,
+    };
+    let high = match r.max {
+        Some(n) => n,
+        None => 0,
+    };
+    Ends { low: low, high: high }
+}
+
+/// Whether the elements are added up. The generated code of the other modes does so in 32 bits.
+fn summed(kind: Kind) -> bool {
+    kind != Kind::U32 && kind != Kind::I32
+}
+
+/// The value of an element at node `k`.
+fn element(j: &Value, k: usize, kind: Kind, e: Ends) -> Option<BigInt> {
+    if kind == Kind::Bool {
+        let t = tag(&j, k);
+        if t == 1 {
+            return Some(0);
+        }
+        if t == 2 {
+            return Some(1);
+        }
+    }
+    match signed(&j, k) {
+        Some(n) => {
+            let n = n as BigInt;
+            if n >= e.low && n <= e.high { Some(n) } else { None }
+        }
+        None => None,
+    }
+}
+
+fn refused_element(e: Ends) -> Failure
+    uses alloc
+{
+    let mut b = Buffer::new();
+    b.text("expected an element in ");
+    b.sint(small_int(e.low));
+    b.text("..=");
+    b.sint(small_int(e.high));
+    reason(b)
+}
+
+fn small_int(n: BigInt) -> i64 {
+    if n >= -4294967296 && n <= 4294967296 { n as i64 } else { 0 }
+}
+
+/// The elements of the list at node `k`, of which all rows together have at most `left`.
+fn values(j: &Value, k: Option<usize>, kind: Kind, left: usize) -> Result<Vec<BigInt>, Failure>
+    uses alloc
+{
+    let k = match k {
+        Some(k) => k,
+        None => usize::MAX,
+    };
+    if tag(&j, k) != 7 {
+        let e = refuse(Error::Domain, "expected an array of scalar values");
+        return Err(e);
+    }
+    let n = count(&j, k);
+    if n > LONGEST || n > left {
+        let e = refuse(
+            Error::Domain,
+            "maximum length 4096, maximum of 262144 elements across all rows",
+        );
+        return Err(e);
+    }
+    let e = ends(kind);
+    let mut out: Vec<BigInt> = vec_new();
+    let mut at = head(k);
+    for i in 0..n {
+        match element(&j, at, kind, e) {
+            Some(x) => put(&mut out, x)?,
+            None => {
+                let f = refused_element(e);
+                return Err(f);
+            }
+        }
+        at = after(&j, at);
+    }
+    Ok(out)
+}
+
+/// Append elements in the form of the host.
+fn put_elements(x: &[BigInt], kind: Kind, b: &mut Buffer)
+    uses alloc
+{
+    put_fixed(x.len() as BigInt, 4, &mut b);
+    for i in 0..x.len() {
+        put_scalar(kind, x[i], &mut b);
+    }
+}
+
+fn add_name(s: &mut Space, name: &[u8], least: BigInt) -> Result<(), Failure>
+    uses alloc
+{
+    let own = cloned::<u8>(&name)?;
+    put(&mut s.names, own)?;
+    put(&mut s.least, least)
+}
+
+/// Add a row by the values of its features.
+fn add_row(s: &mut Space, features: &[BigInt], bytes: Buffer) -> Result<(), Failure>
+    uses alloc
+{
+    let row = shifted(&features, &s.least)?;
+    put(&mut s.rows, row)?;
+    let bytes = closed(bytes)?;
+    put(&mut s.encoded, bytes)
+}
+
+/// The features of a sequence.
+fn reduced(x: &[BigInt], kind: Kind) -> Result<Vec<BigInt>, Failure>
+    uses alloc
+{
+    let mut low: BigInt = if x.len() > 0 { x[0] } else { 0 };
+    let mut high: BigInt = low;
+    let mut nonzero: BigInt = 0;
+    let mut sum: BigInt = 0;
+    for i in 0..x.len() {
+        if x[i] < low {
+            low = x[i];
+        }
+        if x[i] > high {
+            high = x[i];
+        }
+        if x[i] != 0 {
+            nonzero = nonzero + 1;
+        }
+        sum = sum + x[i];
+    }
+    let mut out: Vec<BigInt> = vec_new();
+    put(&mut out, x.len() as BigInt)?;
+    put(&mut out, if x.len() > 0 { x[0] } else { 0 })?;
+    put(&mut out, if x.len() > 0 { x[x.len() - 1] } else { 0 })?;
+    put(&mut out, low)?;
+    put(&mut out, high)?;
+    put(&mut out, nonzero)?;
+    if summed(kind) {
+        put(&mut out, sum)?;
+    }
+    Ok(out)
+}
+
+fn sequences(j: &Value, kind: Kind) -> Result<Space, Failure>
+    uses alloc
+{
+    let mut s = blank(Form::Sequence);
+    let low = ends(kind).low;
+    add_name(&mut s, "length", 0)?;
+    add_name(&mut s, "first", low)?;
+    add_name(&mut s, "last", low)?;
+    add_name(&mut s, "min", low)?;
+    add_name(&mut s, "max", low)?;
+    add_name(&mut s, "nonzero", 0)?;
+    if summed(kind) {
+        add_name(&mut s, "sum", low * 4096)?;
+    }
+    let mut left = TOTAL;
+    let mut at: usize = 1;
+    for i in 0..count(&j, 0) {
+        let x = values(&j, Some(at), kind, left)?;
+        left = left -% x.len();
+        let mut b = Buffer::new();
+        put_elements(&x, kind, &mut b);
+        let features = reduced(&x, kind)?;
+        add_row(&mut s, &features, b)?;
+        at = after(&j, at);
+    }
+    Ok(s)
+}
+
+/// The message about row `i` of a file of graphs.
+fn on_row(text: &[u8], i: usize) -> Failure
+    uses alloc
+{
+    let mut b = Buffer::new();
+    b.text(&text);
+    b.text(" on graph row ");
+    b.uint(i as u64);
+    reason(b)
+}
+
+/// The node of a graph that a number at node `k` names.
+fn vertex(j: &Value, k: Option<usize>, n: usize, row: usize) -> Result<usize, Failure>
+    uses alloc
+{
+    let found = match k {
+        Some(k) => unsigned(&j, k),
+        None => None,
+    };
+    match found {
+        Some(x) => if x < n as u64 {
+            return Ok(x as usize);
+        },
+        None => {}
+    }
+    let e = on_row("invalid vertex", row);
+    Err(e)
+}
+
+/// The two ends of each edge, one after the other.
+fn edges(j: &Value, k: Option<usize>, n: usize, left: usize, row: usize) -> Result<
+    Vec<usize>,
+    Failure,
+>
+    uses alloc
+{
+    let k = match k {
+        Some(k) => k,
+        None => usize::MAX,
+    };
+    if tag(&j, k) != 7 {
+        let e = refuse(Error::Domain, "expected an array of directed edges");
+        return Err(e);
+    }
+    let m = count(&j, k);
+    if m > LONGEST || m * 2 > left {
+        let e = refuse(Error::Domain, "graph exceeds edge or total input limit");
+        return Err(e);
+    }
+    let mut out: Vec<usize> = vec_new();
+    let mut at = head(k);
+    for i in 0..m {
+        if tag(&j, at) != 7 || count(&j, at) != 2 {
+            let e = refuse(Error::Domain, "expected [source, destination] for each edge");
+            return Err(e);
+        }
+        let from = vertex(&j, Some(head(at)), n, row)?;
+        let to = vertex(&j, Some(after(&j, head(at))), n, row)?;
+        put(&mut out, from)?;
+        put(&mut out, to)?;
+        at = after(&j, at);
+    }
+    Ok(out)
+}
+
+/// The number of node `i`, or nothing outside of the graph.
+fn at_node(nodes: &[BigInt], i: usize) -> BigInt {
+    if i < nodes.len() { nodes[i] } else { 0 }
+}
+
+/// The features of a graph seen from its root.
+fn around(nodes: &[BigInt], ends: &[usize], root: usize, sums: bool) -> Result<Vec<BigInt>, Failure>
+    uses alloc
+{
+    let mut out: BigInt = 0;
+    let mut into: BigInt = 0;
+    let mut loops: BigInt = 0;
+    let mut sent: BigInt = 0;
+    let mut received: BigInt = 0;
+    let m = ends.len() / 2;
+    for i in 0..m
+        invariant m * 2 <= ends.len()
+    {
+        let u = ends[2 * i];
+        let w = ends[2 * i + 1];
+        if u == root {
+            out = out + 1;
+            sent = sent + at_node(&nodes, w);
+        }
+        if w == root {
+            into = into + 1;
+            received = received + at_node(&nodes, u);
+        }
+        if u == root && w == root {
+            loops = loops + 1;
+        }
+    }
+    let mut row: Vec<BigInt> = vec_new();
+    put(&mut row, nodes.len() as BigInt)?;
+    put(&mut row, m as BigInt)?;
+    put(&mut row, at_node(&nodes, root))?;
+    put(&mut row, out)?;
+    put(&mut row, into)?;
+    put(&mut row, loops)?;
+    if sums {
+        put(&mut row, sent)?;
+        put(&mut row, received)?;
+    }
+    Ok(row)
+}
+
+/// Append one end of every edge, the first with `side` 0 and the second with 1.
+fn put_side(ends: &[usize], side: usize, b: &mut Buffer)
+    uses alloc
+{
+    put_fixed((ends.len() / 2) as BigInt, 4, &mut b);
+    for i in 0..ends.len() {
+        if i % 2 == side {
+            put_fixed(ends[i] as BigInt, 4, &mut b);
+        }
+    }
+}
+
+fn graphs(j: &Value, kind: Kind) -> Result<Space, Failure>
+    uses alloc
+{
+    let mut s = blank(Form::Graph);
+    let low = ends(kind).low;
+    add_name(&mut s, "node_count", 0)?;
+    add_name(&mut s, "edge_count", 0)?;
+    add_name(&mut s, "root_value", low)?;
+    add_name(&mut s, "out_degree", 0)?;
+    add_name(&mut s, "in_degree", 0)?;
+    add_name(&mut s, "self_loops", 0)?;
+    if summed(kind) {
+        add_name(&mut s, "out_sum", low * 4096)?;
+        add_name(&mut s, "in_sum", low * 4096)?;
+    }
+    let mut left = TOTAL;
+    let mut at: usize = 1;
+    for i in 0..count(&j, 0) {
+        if tag(&j, at) != 8 || count(&j, at) != 3 {
+            let e = on_row("expected nodes, edges and root", i);
+            return Err(e);
+        }
+        let nodes = values(&j, field(&j, at, "nodes"), kind, left)?;
+        left = left -% nodes.len();
+        let root = vertex(&j, field(&j, at, "root"), nodes.len(), i)?;
+        let pairs = edges(&j, field(&j, at, "edges"), nodes.len(), left, i)?;
+        left = left -% pairs.len();
+        let mut b = Buffer::new();
+        put_elements(&nodes, kind, &mut b);
+        put_side(&pairs, 0, &mut b);
+        put_side(&pairs, 1, &mut b);
+        put_fixed(root as BigInt, 4, &mut b);
+        let features = around(&nodes, &pairs, root, summed(kind))?;
+        add_row(&mut s, &features, b)?;
+        at = after(&j, at);
+    }
+    Ok(s)
+}
+
+/// The nodes of a tree. A route has the number of the field for each step from the root.
+struct Tree {
+    routes: Vec<Vec<u8>>,
+    /// The scalars of each node, after a one if the node could be absent.
+    payloads: Vec<Vec<BigInt>>,
+}
+
+/// The number of columns of a node that can be absent.
+fn width(v: &Value, r: Record) -> usize {
+    (count(&v, r.fields) -% r.links) +% 1
+}
+
+/// Refuse more nodes than the columns allow.
+fn fitting(v: &Value, r: Record, nodes: usize) -> Result<(), Failure>
+    uses alloc
+{
+    let most = if r.root == Root::Optional { WIDEST } else { WIDEST + 1 };
+    if nodes as BigInt * width(&v, r) as BigInt > most as BigInt {
+        let e = refuse(
+            Error::Domain,
+            "recursive records exceed 16 coordinates across their observed paths",
+        );
+        return Err(e);
+    }
+    Ok(())
+}
+
+/// Append the name of the field at node `at`.
+fn put_field(v: &Value, at: usize, b: &mut Buffer)
+    uses alloc
+{
+    match contents(&v, head(at)) {
+        Some(x) => b.text(&v.bytes[x.start..x.end]),
+        None => {}
+    }
+}
+
+/// The message about the field at node `at` of the definition.
+fn about(v: &Value, text: &[u8], at: usize, rest: &[u8]) -> Failure
+    uses alloc
+{
+    let mut b = Buffer::new();
+    b.text(&text);
+    put_field(&v, at, &mut b);
+    b.text(&rest);
+    reason(b)
+}
+
+fn is_link(v: &Value, types: usize, r: Record, at: usize) -> bool {
+    linked(&v, types, field_type(&v, at)) == Some(r.definition)
+}
+
+/// The scalar at node `k` of the rows for the field at node `at`.
+fn scalar(v: &Value, at: usize, j: &Value, k: usize) -> Result<BigInt, Failure>
+    uses alloc
+{
+    let kind = match kind_at(&v, field_type(&v, at)) {
+        Some(kind) => kind,
+        None => {
+            return Err(plain(Error::Shape));
+        }
+    };
+    if kind == Kind::Bool {
+        let t = tag(&j, k);
+        if t == 1 || t == 2 {
+            return Ok(if t == 2 { 1 } else { 0 });
+        }
+        let e = about(&v, "expected bool for field ", at, "");
+        return Err(e);
+    }
+    match element(&j, k, kind, ends(kind)) {
+        Some(x) => Ok(x),
+        None => {
+            let mut b = Buffer::new();
+            b.text("expected ");
+            put_kind(kind, &mut b);
+            b.text(" for field ");
+            put_field(&v, at, &mut b);
+            let e = reason(b);
+            Err(e)
+        }
+    }
+}
+
+/// The node of the entry of the map at `k` that has the name of the field at node `at`.
+fn entry(v: &Value, at: usize, j: &Value, k: usize) -> Result<usize, Failure>
+    uses alloc
+{
+    match contents(&v, head(at)) {
+        Some(x) => match field(&j, k, &v.bytes[x.start..x.end]) {
+            Some(i) => {
+                return Ok(i);
+            }
+            None => {}
+        },
+        None => {}
+    }
+    let e = about(&v, "missing field ", at, "");
+    Err(e)
+}
+
+/// The route to a link of a node.
+fn further(route: &[u8], i: usize) -> Result<Vec<u8>, Failure>
+    uses alloc
+{
+    let mut next = cloned::<u8>(&route)?;
+    put(&mut next, (i % 256) as u8)?;
+    Ok(next)
+}
+
+/// Read the node at `k` of the rows, and append it in the form of the host.
+fn node(
+    v: &Value,
+    types: usize,
+    r: Record,
+    j: &Value,
+    k: usize,
+    route: &[u8],
+    fuel: usize,
+    t: &mut Tree,
+    b: &mut Buffer,
+) -> Result<(), Failure>
+    uses alloc
+    decreases fuel
+{
+    if fuel == 0 {
+        return Err(plain(Error::Shape));
+    }
+    let optional = route.len() > 0 || r.root == Root::Optional;
+    if optional {
+        if tag(&j, k) == 0 {
+            b.byte(0);
+            return Ok(());
+        }
+        b.byte(1);
+    }
+    fitting(&v, r, t.routes.len() +% 1)?;
+    if tag(&j, k) != 8 {
+        let e = refuse(Error::Domain, "expected a node object");
+        return Err(e);
+    }
+    let n = count(&v, r.fields);
+    if count(&j, k) != n {
+        let e = refuse(Error::Domain, "wrong number of node fields");
+        return Err(e);
+    }
+    let place = t.routes.len();
+    let own = cloned::<u8>(&route)?;
+    put(&mut t.routes, own)?;
+    put(&mut t.payloads, vec_new())?;
+    let mut payload: Vec<BigInt> = vec_new();
+    if optional {
+        put(&mut payload, 1)?;
+    }
+    let mut at = head(r.fields);
+    for i in 0..n {
+        let given = entry(&v, at, &j, k)?;
+        if is_link(&v, types, r, at) {
+            let next = further(&route, i)?;
+            node(&v, types, r, &j, given, &next, fuel - 1, &mut t, &mut b)?;
+        } else {
+            let x = scalar(&v, at, &j, given)?;
+            put(&mut payload, x)?;
+            match kind_at(&v, field_type(&v, at)) {
+                Some(kind) => put_scalar(kind, x, &mut b),
+                None => {}
+            }
+        }
+        at = after(&v, at);
+    }
+    if place < t.payloads.len() {
+        let gone = mem_replace(&mut t.payloads[place], payload);
+    }
+    Ok(())
+}
+
+/// Refuse a record with a field that is neither a link nor a small scalar.
+fn plain_fields(v: &Value, types: usize, r: Record) -> Result<(), Failure>
+    uses alloc
+{
+    let mut at = head(r.fields);
+    for i in 0..count(&v, r.fields) {
+        if !is_link(&v, types, r, at) && !small(&v, field_type(&v, at)) {
+            let e = about(&v, "recursive field ", at, " must be bool or an 8/16/32-bit integer");
+            return Err(e);
+        }
+        at = after(&v, at);
+    }
+    Ok(())
+}
+
+/// The position of a route in a list.
+fn position(routes: &[Vec<u8>], route: &[u8]) -> Option<usize> {
+    for i in 0..routes.len() {
+        if equal(&routes[i], &route) {
+            return Some(i);
+        }
+    }
+    None
+}
+
+/// Add the routes of a tree to those of all rows.
+fn unite(all: &mut Vec<Vec<u8>>, t: &Tree) -> Result<(), Failure>
+    uses alloc
+{
+    for i in 0..t.routes.len() {
+        if position(&all, &t.routes[i]) == None {
+            let own = cloned::<u8>(&t.routes[i])?;
+            put(&mut all, own)?;
+        }
+    }
+    Ok(())
+}
+
+/// The first route in byte order after `last`. A node comes before those that it links to.
+fn following(routes: &[Vec<u8>], last: Option<usize>) -> Option<usize> {
+    let mut best: Option<usize> = None;
+    for i in 0..routes.len() {
+        let later = match last {
+            Some(k) => k < routes.len() && before(&routes[k], &routes[i]),
+            None => true,
+        };
+        let better = match best {
+            Some(k) => k < routes.len() && before(&routes[i], &routes[k]),
+            None => true,
+        };
+        if later && better {
+            best = Some(i);
+        }
+    }
+    best
+}
+
+/// The field with number `i` of the record.
+fn numbered(v: &Value, r: Record, i: u8) -> usize {
+    let mut at = head(r.fields);
+    for k in 0..i {
+        at = after(&v, at);
+    }
+    at
+}
+
+/// Name the columns of the node at the end of a route.
+fn name_node(v: &Value, types: usize, r: Record, route: &[u8], s: &mut Space) -> Result<(), Failure>
+    uses alloc
+{
+    let mut path = Buffer::new();
+    path.text("root");
+    for i in 0..route.len() {
+        path.byte(46);
+        put_field(&v, numbered(&v, r, route[i]), &mut path);
+    }
+    if route.len() > 0 || r.root == Root::Optional {
+        let mut name = Buffer::new();
+        name.text(&path.data);
+        name.byte(63);
+        let name = closed(name)?;
+        add_name(&mut s, &name, 0)?;
+    }
+    let mut at = head(r.fields);
+    for i in 0..count(&v, r.fields) {
+        if !is_link(&v, types, r, at) {
+            let mut name = Buffer::new();
+            name.text(&path.data);
+            name.byte(46);
+            put_field(&v, at, &mut name);
+            let name = closed(name)?;
+            let low = match kind_at(&v, field_type(&v, at)) {
+                Some(kind) => ends(kind).low,
+                None => 0,
+            };
+            add_name(&mut s, &name, low)?;
+        }
+        at = after(&v, at);
+    }
+    Ok(())
+}
+
+/// Append the columns of a node, or zeros up to `upto` columns.
+fn fill(t: &Tree, route: &[u8], upto: usize, row: &mut Vec<BigInt>) -> Result<(), Failure>
+    uses alloc
+{
+    match position(&t.routes, &route) {
+        Some(k) => {
+            if k < t.payloads.len() {
+                for i in 0..t.payloads[k].len() {
+                    put(&mut row, t.payloads[k][i])?;
+                }
+            }
+        }
+        None => {
+            for i in 0..upto {
+                if row.len() < upto {
+                    put(&mut row, 0)?;
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The columns of one tree. `ends` has their number up to the end of each route of `order`.
+fn filled(t: &Tree, routes: &[Vec<u8>], order: &[usize], ends: &[usize]) -> Result<
+    Vec<BigInt>,
+    Failure,
+>
+    uses alloc
+{
+    let mut row: Vec<BigInt> = vec_new();
+    for i in 0..order.len() {
+        if i < ends.len() && order[i] < routes.len() {
+            fill(&t, &routes[order[i]], ends[i], &mut row)?;
+        }
+    }
+    Ok(row)
+}
+
+/// The features counted from their least possible values.
+fn shifted(features: &[BigInt], least: &[BigInt]) -> Result<Vec<BigInt>, Failure>
+    uses alloc
+{
+    let mut row: Vec<BigInt> = vec_new();
+    for j in 0..features.len() {
+        if j < least.len() {
+            put(&mut row, features[j] - least[j])?;
+        }
+    }
+    Ok(row)
+}
+
+/// Put a number and a reason before the text of a failure.
+fn on_input(i: usize, f: Failure) -> Failure
+    uses alloc
+{
+    if f.kind != Error::Domain {
+        return f;
+    }
+    let mut b = Buffer::new();
+    b.text("recursive input row ");
+    b.uint(i as u64);
+    b.text(": ");
+    b.text(&f.text);
+    reason(b)
+}
+
+/// The columns of all rows from the trees.
+fn columns(
+    v: &Value,
+    types: usize,
+    r: Record,
+    trees: &[Tree],
+    routes: &[Vec<u8>],
+    bytes: Vec<Vec<u8>>,
+) -> Result<Space, Failure>
+    uses alloc
+{
+    let mut s = blank(Form::Recursive);
+    let mut order: Vec<usize> = vec_new();
+    let mut ends: Vec<usize> = vec_new();
+    let mut last: Option<usize> = None;
+    for step in 0..routes.len() {
+        last = following(&routes, last);
+        let k = match last {
+            Some(k) => k,
+            None => {
+                return Err(plain(Error::Shape));
+            }
+        };
+        if k >= routes.len() {
+            return Err(plain(Error::Shape));
+        }
+        name_node(&v, types, r, &routes[k], &mut s)?;
+        put(&mut order, k)?;
+        put(&mut ends, s.names.len())?;
+    }
+    if s.names.len() == 0 {
+        let e = refuse(Error::Domain, "recursive samples expose no fields");
+        return Err(e);
+    }
+    for i in 0..trees.len() {
+        let row = filled(&trees[i], &routes, &order, &ends)?;
+        let row = shifted(&row, &s.least)?;
+        put(&mut s.rows, row)?;
+    }
+    let gone = mem_replace(&mut s.encoded, bytes);
+    Ok(s)
+}
+
+fn trees(v: &Value, f: usize, j: &Value) -> Result<Space, Failure>
+    uses alloc
+{
+    let types = need(&v, f, "types")?;
+    let r = match record(&v, f) {
+        Some(r) => r,
+        None => {
+            return Err(plain(Error::Shape));
+        }
+    };
+    plain_fields(&v, types, r)?;
+    let mut all: Vec<Tree> = vec_new();
+    let mut routes: Vec<Vec<u8>> = vec_new();
+    let mut bytes: Vec<Vec<u8>> = vec_new();
+    let mut at: usize = 1;
+    for i in 0..count(&j, 0) {
+        let mut t = Tree { routes: vec_new(), payloads: vec_new() };
+        let mut b = Buffer::new();
+        let done = node(&v, types, r, &j, at, "", DEEPEST, &mut t, &mut b);
+        match done {
+            Ok(_) => {}
+            Err(e) => {
+                let e = on_input(i, e);
+                return Err(e);
+            }
+        }
+        unite(&mut routes, &t)?;
+        fitting(&v, r, routes.len())?;
+        put(&mut all, t)?;
+        let b = closed(b)?;
+        put(&mut bytes, b)?;
+        at = after(&j, at);
+    }
+    columns(&v, types, r, &all, &routes, bytes)
+}
+
+/// The type of the elements of the first parameter.
+fn first(v: &Value, f: usize) -> Result<Kind, Failure> {
+    let params = need(&v, f, "params")?;
+    let kind = match elements(&v, head(params), true) {
+        Some(t) => kind_at(&v, t),
+        None => None,
+    };
+    match kind {
+        Some(k) => Ok(k),
+        None => Err(plain(Error::Shape)),
+    }
+}
+
+/// `encode` without the name of the file's contents.
+fn rows(v: &Value, f: usize, form: Form, j: &Value) -> Result<Space, Failure>
+    uses alloc
+{
+    match form {
+        Form::Sequence => {
+            let kind = first(&v, f)?;
+            sequences(&j, kind)
+        }
+        Form::Graph => {
+            let kind = first(&v, f)?;
+            graphs(&j, kind)
+        }
+        Form::Recursive => trees(&v, f, &j),
+        _ => Err(plain(Error::Shape)),
+    }
+}
+
+pub fn encode(v: &Value, f: usize, form: Form, text: &[u8]) -> Result<Space, Failure> {
+    if f >= v.nodes.len() {
+        return Err(plain(Error::Shape));
+    }
+    let j = listed(&text)?;
+    let mut s = rows(&v, f, form, &j)?;
+    let name = identify(&j)?;
+    let gone = mem_replace(&mut s.digest, name);
+    Ok(s)
+}

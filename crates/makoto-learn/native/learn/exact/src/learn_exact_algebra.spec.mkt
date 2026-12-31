@@ -1,0 +1,85 @@
+use learn_exact_grid::{Grid, full};
+use learn_exact_integer::Positive;
+use learn_failure::Failure;
+
+/// Rows with linearly independent minors, and the matching columns in ascending order.
+pub struct Independent {
+    pub rows: Vec<usize>,
+    pub columns: Vec<usize>,
+}
+
+/// The first rows and matching columns with linearly independent minors, in the given row order,
+/// at most `columns` of them. Ranks are computed modulo a prime. A coincidence can only drop a
+/// usable row. Every fit is checked in integers afterwards.
+pub fn independent(matrix: &Grid, order: &[usize], columns: usize) -> Result<Independent, Failure>
+    uses alloc
+    requires full(matrix)
+    ensures match result {
+        Ok(found) => found.rows.len() <= columns,
+        Err(_) => true,
+    };
+
+example independent(Grid { data: [1, 2, 2, 4, 0, 1], rows: 3, cols: 2 }, [0, 1, 2], 2) == Ok(
+    Independent { rows: [0, 2], columns: [0, 1] },
+);
+example independent(Grid { data: [1, 2, 2, 4], rows: 2, cols: 2 }, [1, 0], 2) == Ok(
+    Independent { rows: [1], columns: [0] },
+);
+example independent(Grid { data: [1, 2, 2, 4], rows: 2, cols: 2 }, [1, 0], 0) != Ok(
+    Independent { rows: [1], columns: [0] },
+);
+
+/// Solve `a * x = b * d` for each column of `b`, where `d` is the absolute determinant of the
+/// square matrix `a`. The solution replaces `b`, and `a` is used up: its diagonal ends as `d` or
+/// `-d` and the rest as 0. The result is `d`, or `None` for a singular matrix. Elimination
+/// divides exactly at every step, so entries stay determinants of the original matrix instead
+/// of growing twice as long at each pivot.
+pub fn solve(a: &mut Grid, b: &mut Grid) -> Result<Option<Positive>, Failure>
+    uses alloc
+    requires full(a) && full(b)
+    requires a.rows == a.cols && b.rows == a.rows
+    ensures full(b)
+    ensures b.rows == old(b).rows
+    ensures b.cols == old(b).cols;
+
+example solve(
+    Grid { data: [2, 1, 1, 3], rows: 2, cols: 2 } => Grid {
+        data: [-5, 0, 0, -5],
+        rows: 2,
+        cols: 2,
+    },
+    Grid { data: [3, 5], rows: 2, cols: 1 } => Grid { data: [4, 7], rows: 2, cols: 1 },
+) == Ok(Some(5));
+example solve(
+    Grid { data: [2, 1, 1, 3], rows: 2, cols: 2 } => Grid {
+        data: [-5, 0, 0, -5],
+        rows: 2,
+        cols: 2,
+    },
+    Grid { data: [3, 5], rows: 2, cols: 1 } => Grid { data: [4, 7], rows: 1, cols: 2 },
+) != Ok(Some(5));
+
+/// Numerators over one positive denominator.
+pub struct Solution {
+    pub x: Vec<BigInt>,
+    pub divisor: Positive,
+}
+
+/// Exact least squares. `None` when the columns are dependent or there is no row.
+pub fn least_squares(matrix: &Grid, labels: &[BigInt]) -> Result<Option<Solution>, Failure>
+    uses alloc
+    requires full(matrix) && labels.len() == matrix.rows
+    ensures match result {
+        Ok(found) => match found {
+            Some(s) => s.x.len() == matrix.cols,
+            None => true,
+        },
+        Err(_) => true,
+    };
+
+example least_squares(Grid { data: [1, 0, 1, 1, 1, 2], rows: 3, cols: 2 }, [1, 2, 6]) == Ok(
+    Some(Solution { x: [3, 15], divisor: 6 }),
+);
+example least_squares(Grid { data: [1, 0, 1, 1, 1, 2], rows: 3, cols: 2 }, [1, 2, 6]) != Ok(
+    Some(Solution { x: [3], divisor: 6 }),
+);

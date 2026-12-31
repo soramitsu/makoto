@@ -1,0 +1,234 @@
+use ml_date_moment::Unit;
+use ml_date_scan::Detail;
+use ml_date_text::{Order, Reading};
+use ml_error::Error;
+use ml_text::Span;
+
+/// Dates and times from a column of texts.
+///
+/// `infer` reads every text in every order and says what it found. The rule for the order: it is
+/// the one in which all texts can be read that can be read at all. When several orders do that and
+/// give the same days, any of them is right. When they give different days, the column is
+/// `Ambiguous`, and nothing here picks one. One text such as `31/03/2024` settles a column, since
+/// there is no month 31. Two-digit years need more: `15/03/24` can also be 24 March 2015, so a
+/// column of such dates is `Ambiguous` unless a day or a year above 31 is in it.
+///
+/// Texts are given as a block of bytes and the place of each text in it, as `ml_texts::Texts`
+/// holds them. A place that does not lie in the block counts as an empty text.
+
+/// What a column of texts is.
+#[derive(Copy)]
+pub enum Verdict {
+    /// No text is present.
+    Empty,
+    /// No text can be read as a date or a time.
+    Nothing,
+    /// `order` reads every text that any order reads, and there is no doubt about the days.
+    Clear,
+    /// Several orders do, and they give different days. They are in `orders`.
+    Ambiguous,
+    /// No order does: some texts can be read in one order only, and others only in another.
+    Mixed,
+}
+
+/// What `infer` found in the texts that are present. Counts are numbers of rows.
+#[derive(Copy)]
+pub struct Found {
+    pub verdict: Verdict,
+    /// The order to read with when the verdict is `Clear`. Otherwise the one that reads the most
+    /// texts, and the first of these in the order of `Order`.
+    pub order: Order,
+    /// The orders that read every text that can be read, as the sum of `ml_date_text::bit`.
+    pub orders: u8,
+    pub present: usize,
+    /// Texts that no order reads, and the row of the first one, or the number of rows.
+    pub unread: usize,
+    pub first_unread: usize,
+    /// Texts that each order reads.
+    pub year_first: usize,
+    pub day_first: usize,
+    pub month_first: usize,
+    pub clock_only: usize,
+    /// Texts with a time of day, and those of them with an offset from UTC. When only some have
+    /// one, the times cannot be compared, whatever the verdict.
+    pub clocks: usize,
+    pub zoned: usize,
+    /// Texts with a two-digit year, and dates that name no day but a week, a month or a quarter.
+    pub short: usize,
+    pub coarse: usize,
+    /// The most digits that a fraction of a second has.
+    pub digits: usize,
+    /// Which pairs of orders gave different days for the same text: 1 for year and day first, 2
+    /// for year and month first, 4 for day and month first.
+    pub differ: u8,
+    /// The orders that read each text so far, before `concluded` decides.
+    pub common: u8,
+}
+
+/// What was found in a column of dates with the year first and nothing remarkable: `present`
+/// texts, of which the first unread one is in row `first`, and `read` ones that were read.
+pub spec fn simply(v: Verdict, present: usize, first: usize, read: usize, common: u8) -> Found
+    requires read <= present
+{
+    Found {
+        verdict: v,
+        order: Order::YearFirst,
+        orders: if read == 0 { 0 } else { common },
+        present: present,
+        unread: (present - read) as usize,
+        first_unread: first,
+        year_first: read,
+        day_first: 0,
+        month_first: 0,
+        clock_only: 0,
+        clocks: 0,
+        zoned: 0,
+        short: 0,
+        coarse: 0,
+        digits: 0,
+        differ: 0,
+        common: common,
+    }
+}
+
+/// Nothing found yet, in a column of `rows` rows.
+pub fn unseen(rows: usize) -> Found
+    ensures result.present == 0 && result.first_unread == rows;
+
+example unseen(3) == simply(Verdict::Empty, 0, 3, 0, 15);
+example unseen(3) != simply(Verdict::Empty, 1, 3, 1, 15);
+
+/// Add the reading of one text to what was found. The text stands in `count` rows, of which `row`
+/// is the first.
+pub fn noted(f: Found, r: Reading, row: usize, count: usize) -> Found
+    ensures count == 0 ==> result.present == f.present;
+
+example noted(
+    simply(Verdict::Empty, 0, 3, 0, 15),
+    Reading {
+        found: true,
+        orders: 1,
+        year_first: 7,
+        day_first: 0,
+        month_first: 0,
+        detail: Detail::Day,
+        short: false,
+        clock: false,
+        nano: 0,
+        digits: 0,
+        zoned: false,
+        offset: 0,
+        next: 0,
+    },
+    0,
+    0,
+) == simply(Verdict::Empty, 0, 3, 0, 15);
+example noted(
+    simply(Verdict::Empty, 0, 3, 0, 15),
+    Reading {
+        found: true,
+        orders: 1,
+        year_first: 7,
+        day_first: 0,
+        month_first: 0,
+        detail: Detail::Day,
+        short: false,
+        clock: false,
+        nano: 0,
+        digits: 0,
+        zoned: false,
+        offset: 0,
+        next: 0,
+    },
+    0,
+    0,
+) != simply(Verdict::Empty, 1, 3, 1, 1);
+
+/// The same with its verdict, after the last text.
+pub fn concluded(f: Found) -> Found
+    ensures result.present == f.present;
+
+example concluded(simply(Verdict::Empty, 2, 3, 2, 1)) == simply(Verdict::Clear, 2, 3, 2, 1);
+example concluded(simply(Verdict::Empty, 2, 3, 2, 1)) != simply(Verdict::Clear, 1, 3, 1, 1);
+
+/// Find out how a column writes its dates. Rows whose `valid` is false are left out. `century` is
+/// as in `ml_date_text::reading`. `Error::Shape` when the lengths differ.
+pub fn infer(bytes: &[u8], spans: &[Span], valid: &[bool], century: i32) -> Result<Found, Error>
+    ensures spans.len() != valid.len() ==> is_err(result);
+
+example infer([], [], [], 1969) == Ok(simply(Verdict::Empty, 0, 0, 0, 15));
+example infer([], [], [true], 1969) != Ok(simply(Verdict::Empty, 0, 0, 0, 15));
+
+/// Whether some times have an offset from UTC and others have none, or stand beside dates alone.
+pub fn zones_mixed(f: &Found) -> bool
+    ensures f.zoned == 0 ==> !result;
+
+example zones_mixed(simply(Verdict::Clear, 2, 3, 2, 1)) == false;
+example zones_mixed(simply(Verdict::Clear, 2, 3, 2, 1)) != true;
+
+/// How to read a column.
+#[derive(Copy)]
+pub struct Form {
+    pub order: Order,
+    /// The first of the hundred years that two digits stand for.
+    pub century: i32,
+    /// Whether to keep the time that a clock with an offset showed. It is converted to UTC
+    /// otherwise.
+    pub local: bool,
+    /// What the numbers count.
+    pub unit: Unit,
+}
+
+/// The form that suits what `infer` found: its order and the coarsest unit that holds every time,
+/// which is a day when there is no time of day. Whether that form is right is for the verdict to
+/// say.
+pub fn form_of(f: &Found, century: i32) -> Form
+    ensures result.century == century && !result.local;
+
+example form_of(simply(Verdict::Clear, 2, 3, 2, 1), 1969) == Form {
+    order: Order::YearFirst,
+    century: 1969,
+    local: false,
+    unit: Unit::Day,
+};
+example form_of(simply(Verdict::Clear, 2, 3, 2, 1), 1969) != Form {
+    order: Order::YearFirst,
+    century: 1970,
+    local: false,
+    unit: Unit::Day,
+};
+
+/// A column of moments. `counts` are units after the beginning of 1970, in UTC where the text had
+/// an offset, and 0 where `valid` is false.
+pub struct Times {
+    pub unit: Unit,
+    pub counts: Vec<i64>,
+    pub valid: Vec<bool>,
+    /// Texts that were present and could not be read in this form, and the row of the first one,
+    /// or the number of rows. They are not valid. The reasons are a text that is no date in this
+    /// order, a day that the calendar does not have, a time finer than the unit, and a moment
+    /// beyond the range of an `i64` in this unit.
+    pub refused: usize,
+    pub first_refused: usize,
+}
+
+/// Read a column of texts in a form. `Error::Shape` when the lengths differ.
+pub fn read(bytes: &[u8], spans: &[Span], valid: &[bool], form: &Form) -> Result<Times, Error>
+    uses alloc
+    ensures match result {
+        Ok(t) => t.counts.len() == spans.len() && t.valid.len() == spans.len(),
+        Err(_) => true,
+    };
+
+example read(
+    [],
+    [],
+    [],
+    Form { order: Order::YearFirst, century: 1969, local: false, unit: Unit::Day },
+) == Ok(Times { unit: Unit::Day, counts: [], valid: [], refused: 0, first_refused: 0 });
+example read(
+    [],
+    [],
+    [],
+    Form { order: Order::YearFirst, century: 1969, local: false, unit: Unit::Day },
+) != Ok(Times { unit: Unit::Day, counts: [7], valid: [], refused: 0, first_refused: 0 });

@@ -1,0 +1,240 @@
+use learn_failure::{made, plain, put};
+use learn_graph_layer::MAX_HOPS;
+use ml_error::Error;
+
+/// The senders of every vertex, in the order of the edges.
+struct Incoming {
+    offsets: Vec<usize>,
+    senders: Vec<usize>,
+}
+
+/// Turn the counts of `offsets[v + 1]` into the first position after vertex `v`.
+fn accumulate(offsets: &mut [usize]) {
+    let mut total: usize = 0;
+    for i in 0..offsets.len() {
+        total = total +% offsets[i];
+        offsets[i] = total;
+    }
+}
+
+fn incoming(graph: &Graph) -> Result<Incoming, Failure>
+    uses alloc
+{
+    let n: usize = graph.nodes.len();
+    // `cursor[v]` starts at the first sender of `v` and ends at the first one of `v + 1`.
+    let mut cursor: Vec<usize> = made(n +% 1, 0usize)?;
+    for i in 0..graph.edges.len() {
+        let v: usize = graph.edges[i][1];
+        if v < n && v +% 1 < cursor.len() {
+            cursor[v +% 1] = cursor[v +% 1] +% 1;
+        }
+    }
+    accumulate(&mut cursor);
+    let offsets = learn_failure::cloned(&cursor)?;
+    let mut senders: Vec<usize> = made(graph.edges.len(), 0usize)?;
+    for i in 0..graph.edges.len() {
+        let v: usize = graph.edges[i][1];
+        if v < cursor.len() {
+            let p: usize = cursor[v];
+            if p < senders.len() {
+                senders[p] = graph.edges[i][0];
+            }
+            cursor[v] = p +% 1;
+        }
+    }
+    Ok(Incoming { offsets: offsets, senders: senders })
+}
+
+/// The breadth-first order that is being built. `ids[v]` is the place of vertex `v` in it, or
+/// the number of vertices for one that was not reached.
+struct Order {
+    ids: Vec<usize>,
+    order: Vec<usize>,
+    offsets: Vec<usize>,
+    senders: Vec<usize>,
+}
+
+/// Append the senders of the vertex at place `i`, and those vertices that are new.
+fn visit(found: &mut Order, into: &Incoming, i: usize) -> Result<(), Failure>
+    uses alloc
+{
+    if i < found.order.len() {
+        let v: usize = found.order[i];
+        if v < into.offsets.len() && v +% 1 < into.offsets.len() {
+            let low: usize = into.offsets[v];
+            let high: usize = into.offsets[v +% 1];
+            if low < high {
+                for p in low..high {
+                    if p < into.senders.len() {
+                        follow(&mut found, into.senders[p])?;
+                    }
+                }
+            }
+        }
+    }
+    let count: usize = found.senders.len();
+    put(&mut found.offsets, count)
+}
+
+/// Visit the places from `low` to `high`.
+fn visit_all(found: &mut Order, into: &Incoming, low: usize, high: usize) -> Result<(), Failure>
+    uses alloc
+{
+    if low < high {
+        for i in low..high {
+            visit(&mut found, &into, i)?;
+        }
+    }
+    Ok(())
+}
+
+fn follow(found: &mut Order, u: usize) -> Result<(), Failure>
+    uses alloc
+{
+    if u >= found.ids.len() {
+        return Ok(());
+    }
+    let mut id: usize = found.ids[u];
+    if id >= found.ids.len() {
+        id = found.order.len();
+        found.ids[u] = id;
+        put(&mut found.order, u)?;
+    }
+    put(&mut found.senders, id)
+}
+
+/// The values of some vertices.
+fn picked(nodes: &[u8], order: &[usize]) -> Result<Vec<u8>, Failure>
+    uses alloc
+{
+    let mut out: Vec<u8> = vec_new();
+    for i in 0..order.len() {
+        let v: usize = order[i];
+        if v < nodes.len() {
+            put(&mut out, nodes[v])?;
+        }
+    }
+    Ok(out)
+}
+
+/// The sum of the states of the senders of vertex `row`.
+fn sum(offsets: &[usize], senders: &[usize], row: usize, state: &[u8]) -> i32 {
+    let mut total: i32 = 0;
+    if row < offsets.len() && row +% 1 < offsets.len() {
+        let low: usize = offsets[row];
+        let high: usize = offsets[row +% 1];
+        if low < high {
+            for p in low..high {
+                if p < senders.len() {
+                    let u: usize = senders[p];
+                    if u < state.len() {
+                        total = total +% (state[u] as i32);
+                    }
+                }
+            }
+        }
+    }
+    total
+}
+
+/// Write the next states of the first `width` vertices.
+fn step(
+    next: &mut [u8],
+    state: &[u8],
+    offsets: &[usize],
+    senders: &[usize],
+    layer: Layer,
+    width: usize,
+) {
+    for i in 0..width {
+        if i < next.len() && i < state.len() {
+            next[i] = layer.activate(state[i], sum(&offsets, &senders, i, &state));
+        }
+    }
+}
+
+fn first(state: &[u8]) -> u8 {
+    if state.len() == 0 { 0 } else { state[0] }
+}
+
+impl Neighborhood {
+    pub fn new(graph: &Graph, max_hops: usize) -> Result<Neighborhood, Failure> {
+        let n: usize = graph.nodes.len();
+        if graph.root >= n {
+            return Err(plain(Error::Domain));
+        }
+        if !graph.valid() || max_hops > MAX_HOPS {
+            return Err(plain(Error::Domain));
+        }
+        let into = incoming(&graph)?;
+        let ids = made(n, n)?;
+        let mut found = Order {
+            ids: ids,
+            order: vec_new(),
+            offsets: vec_new(),
+            senders: vec_new(),
+        };
+        put(&mut found.order, graph.root)?;
+        put(&mut found.offsets, 0)?;
+        if graph.root < found.ids.len() {
+            found.ids[graph.root] = 0;
+        }
+        let mut through: [usize; 9] = [0; 9];
+        // Include one extra ring for scoring a tentative next layer.
+        let mut done: usize = 0;
+        for h in 0..9usize {
+            if h <= max_hops {
+                let width: usize = found.order.len();
+                through[h] = width;
+                visit_all(&mut found, &into, done, width)?;
+                done = width;
+            }
+        }
+        let initial = picked(&graph.nodes, &found.order)?;
+        let offsets = mem_replace(&mut found.offsets, vec_new());
+        let senders = mem_replace(&mut found.senders, vec_new());
+        Ok(Neighborhood { initial: initial, offsets: offsets, senders: senders, through: through })
+    }
+
+    pub fn evaluate(&self, layers: &[Layer], state: &mut [u8], next: &mut [u8]) -> Result<
+        Walk,
+        Failure,
+    > {
+        let n: usize = self.initial.len();
+        if n == 0 || state.len() < n {
+            return Err(plain(Error::Shape));
+        }
+        if next.len() < n || layers.len() > 8 {
+            return Err(plain(Error::Shape));
+        }
+        for i in 0..n {
+            if i < state.len() {
+                state[i] = self.initial[i];
+            }
+        }
+        let mut roots: Vec<i64> = vec_new();
+        put(&mut roots, self.initial[0] as i64)?;
+        // The layers write to the two buffers in turn.
+        let mut swapped = false;
+        for k in 0..layers.len() {
+            // The last step still needs to supply the root's direct
+            // senders, for the next layer's input projection.
+            let hop: usize = layers.len() - k;
+            let width: usize = if hop < 9 { self.through[hop] } else { 0 };
+            if swapped {
+                step(&mut state, &next, &self.offsets, &self.senders, layers[k], width);
+                put(&mut roots, first(&state) as i64)?;
+            } else {
+                step(&mut next, &state, &self.offsets, &self.senders, layers[k], width);
+                put(&mut roots, first(&next) as i64)?;
+            }
+            swapped = !swapped;
+        }
+        if swapped {
+            let total: i32 = sum(&self.offsets, &self.senders, 0, &next);
+            return Ok(Walk { roots: roots, own: first(&next), incoming: total });
+        }
+        let total: i32 = sum(&self.offsets, &self.senders, 0, &state);
+        Ok(Walk { roots: roots, own: first(&state), incoming: total })
+    }
+}

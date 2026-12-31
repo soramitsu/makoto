@@ -1,0 +1,53 @@
+use ml_plot_tree::{at, kids_of};
+use ml_vec::filled;
+
+pub fn intervals(p: &Plan) -> Result<Vec<Interval>, Error> {
+    let n = p.totals.len();
+    let mut out = filled(n, Interval { from: 0.0, to: 1.0 })?;
+    for i in 0..n {
+        let k = kids_of(&p, i);
+        divide(&mut out, &p.totals, &p.kids, i, k.first, k.end);
+    }
+    Ok(out)
+}
+
+/// Divide the interval of node `i` among its children.
+fn divide(
+    out: &mut [Interval],
+    totals: &[f64],
+    kids: &[usize],
+    i: usize,
+    first: usize,
+    end: usize,
+) {
+    if i >= out.len() || first > end || end > kids.len() {
+        return;
+    }
+    let own = out[i];
+    let mut all: f64 = 0.0;
+    for k in first..end {
+        all += at(&totals, kids[k]);
+    }
+    let mut sum: f64 = 0.0;
+    let mut from = own.from;
+    for k in first..end {
+        sum += at(&totals, kids[k]);
+        let to = if sum >= all { own.to } else { own.from + sum / all * (own.to - own.from) };
+        let child = kids[k];
+        if child < out.len() {
+            out[child] = Interval { from: from, to: to };
+        }
+        from = to;
+    }
+}
+
+pub fn ring(k: usize, deepest: usize, core: f64, r: f64, equal: bool) -> f64 {
+    if k >= deepest {
+        return r;
+    }
+    let share = k as% f64 / deepest as% f64;
+    if equal {
+        return f64_sqrt(core * core + share * (r * r - core * core));
+    }
+    core + share * (r - core)
+}

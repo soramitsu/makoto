@@ -1,0 +1,60 @@
+use learn_failure::{Failure, silent};
+use learn_geometry::Teacher;
+use ml_buffer::Buffer;
+
+// Binary cut queries on a finite pool. Initial directions vote once per distinct gap. Inferred
+// directions count possible integer offsets.
+
+/// Why a search ended. The Rust field is one of the strings that `name` appends.
+#[derive(Copy)]
+pub enum Stop {
+    Budget,
+    Agreement,
+    /// No cut is left. General probing goes on.
+    Interpolation,
+}
+
+impl Stop {
+    /// Append `budget`, `agreement` or `interpolation`.
+    pub fn name(&self, out: &mut Buffer)
+        uses alloc
+        ensures out.data.len() >= old(out).data.len();
+}
+
+example Stop::name(
+    Stop::Budget,
+    Buffer { data: [], full: false } => Buffer { data: [98, 117, 100, 103, 101, 116], full: false },
+);
+example Stop::name(
+    Stop::Budget,
+    Buffer { data: [65], full: false } => Buffer { data: [], full: false },
+) forbids ();
+
+/// The queries of one search and what they left.
+pub struct Trace {
+    pub samples: learn_geometry::Trace,
+    /// Surviving oriented gaps after each query through the cut phase.
+    pub remaining: Vec<usize>,
+    /// Number of additional queries made to distinguish inferred normals.
+    pub refinements: usize,
+    pub stop: Stop,
+}
+
+/// Use at most `budget` labels to distinguish projected cuts on a pool.
+/// Stop early only after seeing two responses and resolving every remaining
+/// disagreement in this finite hypothesis class.
+/// Agreement neither identifies the true formula nor guarantees an unseen label.
+///
+/// A third response or no possible cut ends this phase with `Stop::Interpolation`. The whole
+/// search is `learn_oblique_views::probe`, which then goes on from the recorded labels with
+/// ordinary adaptive interpolation and the same budget. It is in another package because it needs
+/// floating point.
+pub fn cut_phase<T: Teacher>(rows: &[Vec<i64>], budget: usize, teacher: &mut T) -> Result<
+    Trace,
+    Failure,
+>
+    uses io, alloc
+    ensures match result {
+        Ok(_) => true,
+        Err(e) => silent(e),
+    };

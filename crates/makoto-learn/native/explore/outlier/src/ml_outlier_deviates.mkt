@@ -1,0 +1,280 @@
+use ml_outlier::{Cut, Limits, Rule, recorded};
+use ml_outlier_single::{Measured, measured};
+use ml_outlier_steps::{Trial, compare, critical_value, tried};
+use ml_real::{INFINITY, power_of_two};
+use ml_stats::Estimate;
+use ml_stats_moments::{Moments, moments};
+use ml_stats_sums::deviation;
+use ml_vec::{filled, push};
+
+pub fn usual_most(n: usize) -> usize {
+    let tenth = n / 10;
+    if tenth < 1 {
+        return 1;
+    }
+    if tenth > 100 { 100 } else { tenth }
+}
+
+fn mark(gone: &mut [bool], row: usize)
+    ensures gone.len() == old(gone).len()
+{
+    if row < gone.len() {
+        gone[row] = true;
+    }
+}
+
+fn mark_steps(steps: &[Step], count: usize, flags: &mut [bool])
+    ensures flags.len() == old(flags).len()
+{
+    for i in 0..steps.len()
+        invariant flags.len() == old(flags).len()
+    {
+        if i < count {
+            mark(&mut flags, steps[i].row);
+        }
+    }
+}
+
+/// Scores on the side of the mean that is not tested become 0. The mean is not rounded.
+fn one_sided(xs: &[f64], m: Moments, side: Side, scores: &mut [f64])
+    ensures scores.len() == old(scores).len()
+{
+    let factor = power_of_two(0 -% m.exponent);
+    for i in 0..scores.len()
+        invariant scores.len() == old(scores).len()
+    {
+        if i < xs.len() {
+            let d = deviation(xs[i] * factor, m.mean);
+            let other = match side {
+                Side::Both => false,
+                Side::Low => d.hi >= 0.0,
+                Side::High => d.hi <= 0.0,
+            };
+            if other {
+                scores[i] = 0.0;
+            }
+        }
+    }
+}
+
+/// `n` is the number of rows.
+fn joined(f: Flagged, steps: Vec<Step>, full: bool, n: usize) -> Deviates
+    requires covers(f, n as int)
+    ensures covers(result.flagged, n as int)
+{
+    Deviates { flagged: f, steps: steps, full: full }
+}
+
+/// Everything a record needs but its rows.
+struct Judged {
+    rule: Rule,
+    scores: Vec<f64>,
+    flags: Vec<bool>,
+    alpha: f64,
+    threshold: f64,
+    limits: Limits,
+    steps: Vec<Step>,
+    full: bool,
+}
+
+/// The record of rows that are judged. `n` is their number.
+fn finished(j: Judged, n: usize) -> Result<Deviates, Error>
+    uses alloc
+    requires j.scores.len() == n
+    ensures match result {
+        Ok(d) => covers(d.flagged, n as int),
+        Err(_) => true,
+    }
+{
+    let mut own = j;
+    let scores = mem_replace(&mut own.scores, vec_new());
+    let flags = mem_replace(&mut own.flags, vec_new());
+    let steps = mem_replace(&mut own.steps, vec_new());
+    let limits = Some(own.limits);
+    match recorded(own.rule, scores, flags, Cut::Any(own.alpha), own.threshold, limits) {
+        Ok(f) => Ok(joined(f, steps, own.full, n)),
+        Err(e) => Err(e),
+    }
+}
+
+/// Flags for `n` rows from the first `count` steps.
+fn flags_of(steps: &[Step], count: usize, n: usize) -> Result<Vec<bool>, Error>
+    uses alloc
+{
+    let mut flags = filled(n, false)?;
+    mark_steps(&steps, count, &mut flags);
+    Ok(flags)
+}
+
+/// The scores and limits from the mean and the deviation of `values`, for the side that is tested.
+fn beside(xs: &[f64], values: &[f64], side: Side, threshold: f64) -> Result<Measured, Error>
+    uses alloc
+    ensures match result {
+        Ok(r) => r.scores.len() == xs.len(),
+        Err(_) => true,
+    }
+{
+    let m = moments(&values)?;
+    let mut r = measured(&xs, m, Estimate::Sample, threshold)?;
+    one_sided(&xs, m, side, &mut r.scores);
+    r.limits = open(r.limits, side);
+    Ok(r)
+}
+
+/// No limit on the side that is not tested.
+fn open(limits: Limits, side: Side) -> Limits {
+    let mut l = limits;
+    match side {
+        Side::Both => {}
+        Side::Low => {
+            l.high_fence = INFINITY;
+        }
+        Side::High => {
+            l.low_fence = -INFINITY;
+        }
+    }
+    l
+}
+
+fn judge_one(xs: &[f64], gaps: bool, side: Side, alpha: f64) -> Result<Judged, Error>
+    uses alloc
+    ensures match result {
+        Ok(j) => j.scores.len() == xs.len(),
+        Err(_) => true,
+    }
+{
+    let mut t = tried(&xs, gaps, 1, side, alpha)?;
+    let n = t.values.len();
+    let count = compare(&mut t.steps, n, alpha, side);
+    let threshold = critical_value(n, alpha, side);
+    let mut r = beside(&xs, &t.values, side, threshold)?;
+    let scores = mem_replace(&mut r.scores, vec_new());
+    let flags = flags_of(&t.steps, count, xs.len())?;
+    let steps = mem_replace(&mut t.steps, vec_new());
+    Ok(
+        Judged {
+            rule: Rule::Grubbs(side),
+            scores: scores,
+            flags: flags,
+            alpha: alpha,
+            threshold: threshold,
+            limits: r.limits,
+            steps: steps,
+            full: count == 1,
+        },
+    )
+}
+
+fn grubbs_with(xs: &[f64], gaps: bool, side: Side, alpha: f64) -> Result<Deviates, Error>
+    uses alloc
+    ensures match result {
+        Ok(d) => covers(d.flagged, xs.len()),
+        Err(_) => true,
+    }
+{
+    match judge_one(&xs, gaps, side, alpha) {
+        Ok(j) => finished(j, xs.len()),
+        Err(e) => Err(e),
+    }
+}
+
+pub fn grubbs(xs: &[f64], side: Side, alpha: f64) -> Result<Deviates, Error> {
+    grubbs_with(&xs, false, side, alpha)
+}
+
+pub fn grubbs_present(xs: &[f64], side: Side, alpha: f64) -> Result<Deviates, Error> {
+    grubbs_with(&xs, true, side, alpha)
+}
+
+/// The values that are neither missing nor flagged.
+fn clean(xs: &[f64], flags: &[bool]) -> Result<Vec<f64>, Error>
+    uses alloc
+{
+    let mut v: Vec<f64> = vec_new();
+    let ok = vec_try_reserve(&mut v, xs.len());
+    if !ok {
+        return Err(Error::Memory);
+    }
+    for i in 0..xs.len() {
+        if i < flags.len() && !flags[i] && xs[i] == xs[i] {
+            push(&mut v, xs[i])?;
+        }
+    }
+    Ok(v)
+}
+
+/// The scores from the mean and the deviation of the rows without a flag.
+fn beside_clean(xs: &[f64], flags: &[bool], threshold: f64) -> Result<Measured, Error>
+    uses alloc
+    ensures match result {
+        Ok(r) => r.scores.len() == xs.len(),
+        Err(_) => true,
+    }
+{
+    let kept = clean(&xs, &flags)?;
+    beside(&xs, &kept, Side::Both, threshold)
+}
+
+fn judge_many(xs: &[f64], gaps: bool, most: usize, alpha: f64) -> Result<Judged, Error>
+    uses alloc
+    ensures match result {
+        Ok(j) => j.scores.len() == xs.len(),
+        Err(_) => true,
+    }
+{
+    match tried(&xs, gaps, most, Side::Both, alpha) {
+        Ok(t) => judge_trial(&xs, t, most, alpha),
+        Err(e) => Err(e),
+    }
+}
+
+fn judge_trial(xs: &[f64], trial: Trial, most: usize, alpha: f64) -> Result<Judged, Error>
+    uses alloc
+    ensures match result {
+        Ok(j) => j.scores.len() == xs.len(),
+        Err(_) => true,
+    }
+{
+    let mut t = trial;
+    let n = t.values.len();
+    let count = compare(&mut t.steps, n, alpha, Side::Both);
+    let flags = flags_of(&t.steps, count, xs.len())?;
+    // As many rows are flagged as steps count.
+    let threshold = critical_value(n -% count, alpha, Side::Both);
+    let mut r = beside_clean(&xs, &flags, threshold)?;
+    let scores = mem_replace(&mut r.scores, vec_new());
+    let steps = mem_replace(&mut t.steps, vec_new());
+    Ok(
+        Judged {
+            rule: Rule::ExtremeDeviates(most),
+            scores: scores,
+            flags: flags,
+            alpha: alpha,
+            threshold: threshold,
+            limits: r.limits,
+            steps: steps,
+            full: count == most,
+        },
+    )
+}
+
+fn deviates_with(xs: &[f64], gaps: bool, most: usize, alpha: f64) -> Result<Deviates, Error>
+    uses alloc
+    ensures match result {
+        Ok(d) => covers(d.flagged, xs.len()),
+        Err(_) => true,
+    }
+{
+    match judge_many(&xs, gaps, most, alpha) {
+        Ok(j) => finished(j, xs.len()),
+        Err(e) => Err(e),
+    }
+}
+
+pub fn extreme_deviates(xs: &[f64], most: usize, alpha: f64) -> Result<Deviates, Error> {
+    deviates_with(&xs, false, most, alpha)
+}
+
+pub fn extreme_deviates_present(xs: &[f64], most: usize, alpha: f64) -> Result<Deviates, Error> {
+    deviates_with(&xs, true, most, alpha)
+}

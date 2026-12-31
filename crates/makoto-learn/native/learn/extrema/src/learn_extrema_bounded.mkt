@@ -1,0 +1,238 @@
+use learn_extrema_heap::{dequeue, enqueue};
+use learn_extrema_types::{MAX_COUNT, checked_read, lost, score};
+use learn_failure::described;
+use ml_buffer::Buffer;
+use ml_error::Error;
+
+impl Above for Interval {
+    spec fn over(a: Interval, b: Interval) -> bool {
+        a.upper > b.upper
+            || (a.upper == b.upper && a.width > b.width)
+            || (a.upper == b.upper && a.width == b.width && a.time > b.time)
+    }
+    fn above(&self, other: &Interval) -> bool {
+        self.upper > other.upper
+            || (self.upper == other.upper && self.width > other.width)
+            || (self.upper == other.upper && self.width == other.width && self.time > other.time)
+    }
+}
+
+/// Where in an interval of `n` times two bounds meet, and how high.
+#[derive(Copy)]
+struct Peak {
+    offset: usize,
+    upper: u16,
+}
+
+/// The highest score that `n` times can hold between a score `l` before them and `r` after them
+/// when neighbors differ by at most `step`.
+fn peak(n: usize, step: u16, l: u16, r: u16) -> Peak
+    requires n > 0 && step <= 256 && l <= 256 && r <= 256
+    ensures result.offset < n && result.upper <= 256
+{
+    // At offset x the two bounds are l + step*(x+1) and r + step*(n-x). Their minimum peaks at the
+    // nearest integer to their intersection. Round before clamping and widen before multiplying by
+    // the row length.
+    let wide: i128 = (n as i128) * (step as i128);
+    let meet: i128 = if step == 0 {
+        (n / 2) as i128
+    } else {
+        (wide + (r as i128) - (l as i128)) / (2 * (step as i128))
+    };
+    let x: usize = if meet < 0 {
+        0
+    } else if meet > (n - 1) as i128 {
+        n - 1
+    } else {
+        meet as usize
+    };
+    let rise: u128 = (l as u128) + (step as u128) * ((x as u128) + 1);
+    let fall: u128 = (r as u128) + (step as u128) * ((n - x) as u128);
+    let least: u128 = if rise < fall { rise } else { fall };
+    Peak { offset: x, upper: if least > 256 { 256 } else { least as u16 } }
+}
+
+pub fn interval(
+    len: usize,
+    change: u16,
+    left: Option<Point>,
+    right: Option<Point>,
+) -> Option<Interval> {
+    let mut start: usize = 0;
+    let mut l: u16 = MAX_COUNT;
+    if let Some(p) = left {
+        if p.time >= len || p.score > MAX_COUNT {
+            return None;
+        }
+        start = p.time + 1;
+        l = p.score;
+    }
+    let mut end: usize = len;
+    let mut r: u16 = MAX_COUNT;
+    if let Some(p) = right {
+        if p.time > len || p.score > MAX_COUNT {
+            return None;
+        }
+        end = p.time;
+        r = p.score;
+    }
+    if end <= start {
+        return None;
+    }
+    let top: Peak = peak(end - start, change, l, r);
+    let found = Interval {
+        upper: top.upper,
+        width: end - start,
+        time: start + top.offset,
+        left: left,
+        right: right,
+    };
+    Some(found)
+}
+
+fn distance(a: usize, b: usize) -> usize {
+    if a > b { a - b } else { b - a }
+}
+
+/// Whether the scores of two readings are closer than the change limit allows.
+fn consistent(time: usize, s: u16, other: Option<Point>, change: u16) -> bool {
+    if let Some(p) = other {
+        let far: usize = distance(time, p.time);
+        let apart: u16 = if s > p.score { s - p.score } else { p.score - s };
+        return (apart as u128) <= (far as u128) * (change as u128);
+    }
+    true
+}
+
+fn violation(other: Option<Point>, time: usize, change: u16) -> Failure
+    uses alloc
+{
+    let t: usize = match other {
+        Some(p) => p.time,
+        None => 0,
+    };
+    let mut b = Buffer::new();
+    b.text("readings at ");
+    b.uint(t as u64);
+    b.text(" and ");
+    b.uint(time as u64);
+    b.text(" violate the per-tick change limit ");
+    b.uint(change as u64);
+    described(Error::Domain, b)
+}
+
+fn agree(at: &Interval, s: u16, change: u16) -> Result<(), Failure>
+    uses alloc
+{
+    if !consistent(at.time, s, at.left, change) {
+        return Err(violation(at.left, at.time, change));
+    }
+    if !consistent(at.time, s, at.right, change) {
+        return Err(violation(at.right, at.time, change));
+    }
+    Ok(())
+}
+
+/// Queue what a reading leaves unread of an interval.
+fn split(pending: &mut Vec<Interval>, len: usize, at: Interval, s: u16, change: u16) -> Result<
+    (),
+    Failure,
+>
+    uses alloc
+    requires change <= 256
+{
+    let point: Option<Point> = Some(Point { time: at.time, score: s });
+    if let Some(i) = interval(len, change, at.left, point) {
+        enqueue(&mut pending, i)?;
+    }
+    if let Some(i) = interval(len, change, point, at.right) {
+        enqueue(&mut pending, i)?;
+    }
+    Ok(())
+}
+
+/// How far the best score is below what an unread time can hold.
+fn remaining(pending: &[Interval], best: u16) -> u16 {
+    if pending.len() == 0 || pending[0].upper <= best {
+        return 0;
+    }
+    pending[0].upper - best
+}
+
+fn stopped(
+    s: u16,
+    calls: usize,
+    len: usize,
+    left: u16,
+    gap: u16,
+    budget: usize,
+) -> Option<StopReason> {
+    if s == MAX_COUNT {
+        return Some(StopReason::PhysicalLimit);
+    }
+    if calls == len {
+        return Some(StopReason::Exhausted);
+    }
+    if left <= gap {
+        return Some(StopReason::GapCertified);
+    }
+    if calls >= budget {
+        return Some(StopReason::BudgetReached);
+    }
+    None
+}
+
+fn reported(best: Observation, calls: usize, stop: StopReason, gap: u16) -> Report {
+    Report {
+        best: best,
+        calls: calls,
+        uniform_calls: 0,
+        stop: stop,
+        threshold_hit: None,
+        claim: Claim::Deterministic { gap: gap },
+        seed: None,
+    }
+}
+
+pub fn search<T: Reader>(
+    len: usize,
+    direction: Direction,
+    budget: usize,
+    max_change: u16,
+    gap: u16,
+    read: &mut T,
+) -> Result<Report, Failure> {
+    let mut at: Interval = match interval(len, max_change, None, None) {
+        Some(i) => i,
+        None => {
+            return Err(lost());
+        }
+    };
+    let mut pending: Vec<Interval> = vec_new();
+    let mut best = Observation { time: 0, count: 0 };
+    let mut top: u16 = 0;
+    for done in 0..usize::MAX {
+        let count = checked_read(&mut read, at.time)?;
+        let s: u16 = score(direction, count);
+        agree(&at, s, max_change)?;
+        if done == 0 || s > top {
+            best = Observation { time: at.time, count: count };
+            top = s;
+        }
+        split(&mut pending, len, at, s, max_change)?;
+        let left: u16 = remaining(&pending, top);
+        if let Some(stop) = stopped(s, done + 1, len, left, gap, budget) {
+            return Ok(reported(best, done + 1, stop, left));
+        }
+        let following = dequeue(&mut pending);
+        match following {
+            Some(i) => {
+                at = i;
+            }
+            None => {
+                return Err(lost());
+            }
+        }
+    }
+    Err(lost())
+}

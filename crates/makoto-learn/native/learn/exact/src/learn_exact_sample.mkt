@@ -1,0 +1,394 @@
+use learn_exact_integer::{bits, magnitude};
+use learn_failure::{cloned, plain, put, refuse};
+use ml_error::Error;
+use ml_random::split_mix;
+
+impl Axis {
+    pub fn contains(&self, n: BigInt) -> bool {
+        if let Some(lo) = self.min {
+            if n < lo {
+                return false;
+            }
+        }
+        if let Some(hi) = self.max {
+            if n > hi {
+                return false;
+            }
+        }
+        true
+    }
+
+    pub fn len(&self) -> Option<BigInt> {
+        match self.min {
+            Some(lo) => match self.max {
+                Some(hi) => Some(hi - lo + 1),
+                None => None,
+            },
+            None => None,
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        match Axis::len(&self) {
+            Some(n) => n <= 0,
+            None => false,
+        }
+    }
+}
+
+/// A draw from `0..n`, and 0 for `n == 0`.
+fn below(state: &mut u64, n: u64) -> u64
+    ensures n >= 1 ==> result < n
+    ensures result <= n
+{
+    let word = split_mix(&mut state);
+    if n == 0 { 0 } else { word % n }
+}
+
+/// 2^e.
+fn power_of_two(e: u64) -> Result<BigInt, Failure> {
+    if e > u32::MAX as u64 {
+        return Err(plain(Error::Limit));
+    }
+    Ok(1BigInt << (e as u32))
+}
+
+/// Uniform in `0..2^bits`, from words drawn in ascending place value.
+fn random(state: &mut u64, bits: u64) -> Result<BigInt, Failure>
+    uses alloc
+{
+    if bits > u32::MAX as u64 {
+        return Err(plain(Error::Limit));
+    }
+    let mut words: Vec<BigInt> = vec_new();
+    for i in 0..(bits + 63) / 64 {
+        let word = split_mix(&mut state);
+        put(&mut words, word as BigInt)?;
+    }
+    let n = joined(&mut words);
+    Ok(n & ((1BigInt << (bits as u32)) - 1))
+}
+
+/// The number whose digits in base 2^64 are `words`, least significant first. Joining pairs of
+/// equal width keeps the cost near linear.
+fn joined(words: &mut [BigInt]) -> BigInt {
+    let mut left: usize = words.len();
+    let mut width: u32 = 64;
+    if left == 0 {
+        return 0;
+    }
+    while left > 1
+        invariant 1 <= left && left <= words.len()
+        decreases left
+    {
+        let half: usize = left / 2;
+        for i in 0..half {
+            words[i] = words[2 * i] + (words[2 * i + 1] << width);
+        }
+        if left % 2 == 1 {
+            words[half] = words[left - 1];
+        }
+        left = left - half;
+        width = width *% 2;
+    }
+    words[0]
+}
+
+fn small(state: &mut u64) -> BigInt {
+    let n = below(&mut state, 33);
+    (n as BigInt) - 16
+}
+
+/// The position of the leading bit of `n`, and 0 for `n == 0`.
+fn octave(n: u64) -> u64
+    ensures result <= 63
+{
+    let mut rest: u64 = n;
+    let mut k: u64 = 0;
+    for step in 0..63u64
+        invariant k <= step
+    {
+        if rest < 2 {
+            break;
+        }
+        rest = rest / 2;
+        k = k + 1;
+    }
+    k
+}
+
+/// Grow the exponent geometrically, so that a few draws cover each octave.
+fn exponent(state: &mut u64, limit: u64) -> u64 {
+    let octaves: u64 = octave(if limit < 2 { 2 } else { limit });
+    let k = below(&mut state, octaves + 1);
+    // `k` is at most 63, so the base and an offset below it fit a word.
+    let base: u64 = 1u64 <<% ((k % 64) as u32);
+    let offset = below(&mut state, base);
+    let e: u64 = base +% offset;
+    if e < limit { e } else { limit }
+}
+
+fn magnitude_up_to(state: &mut u64, limit: u64) -> Result<BigInt, Failure>
+    uses alloc
+{
+    let kind = below(&mut state, 4);
+    if kind == 0 {
+        let n = small(&mut state);
+        return Ok(n);
+    }
+    let e = exponent(&mut state, limit);
+    if kind == 1 {
+        let base = power_of_two(e)?;
+        let offset = below(&mut state, 3);
+        return Ok(base + (offset as BigInt) - 1);
+    }
+    random(&mut state, e)
+}
+
+/// The longest magnitude to draw on an axis.
+fn reach(axis: &Axis, open: u64) -> u64 {
+    match axis.min {
+        Some(lo) => match axis.max {
+            Some(hi) => bits(hi - lo),
+            None => open,
+        },
+        None => open,
+    }
+}
+
+fn coordinate(state: &mut u64, axis: &Axis, anchors: &[BigInt], open: u64) -> Result<
+    BigInt,
+    Failure,
+>
+    uses alloc
+{
+    let width = reach(&axis, open);
+    let mut n: BigInt = 0;
+    let mut anchored: bool = false;
+    if anchors.len() != 0 {
+        let k = below(&mut state, 4);
+        anchored = k == 0;
+    }
+    if anchored {
+        let k = below(&mut state, anchors.len() as u64);
+        let offset = small(&mut state);
+        let at: usize = k as usize;
+        if at < anchors.len() {
+            n = anchors[at] + offset;
+        }
+    } else {
+        n = magnitude_up_to(&mut state, width)?;
+    }
+    let sign = below(&mut state, 2);
+    if sign != 0 {
+        n = -n;
+    }
+    if axis.contains(n) {
+        let keep = below(&mut state, 4);
+        if keep != 0 {
+            return Ok(n);
+        }
+    }
+    folded(&mut state, &axis, n)
+}
+
+/// Measure from an endpoint. A folded offset always lies in range.
+fn folded(state: &mut u64, axis: &Axis, n: BigInt) -> Result<BigInt, Failure> {
+    let offset: BigInt = magnitude(n);
+    match axis.min {
+        Some(lo) => match axis.max {
+            Some(hi) => {
+                let count: BigInt = hi - lo + 1;
+                if count == 0 {
+                    return Err(plain(Error::Domain));
+                }
+                let end = below(&mut state, 2);
+                if end == 0 { Ok(lo + offset % count) } else { Ok(hi - offset % count) }
+            }
+            None => Ok(lo + offset),
+        },
+        None => match axis.max {
+            Some(hi) => Ok(hi - offset),
+            None => Ok(n),
+        },
+    }
+}
+
+/// Independent draws rarely have nearly equal coordinates or differ in only one, where
+/// comparisons and separate effects are visible. Move some coordinates next to one of them.
+fn gather(state: &mut u64, axes: &[Axis], row: &mut [BigInt])
+    requires axes.len() == row.len() && row.len() > 1
+{
+    let k = below(&mut state, row.len() as u64);
+    let source: usize = k as usize;
+    if source >= row.len() {
+        return;
+    }
+    for j in 0..row.len() {
+        if j != source {
+            let move_it = below(&mut state, 2);
+            if move_it == 0 {
+                let offset = small(&mut state);
+                let near: BigInt = row[source] + offset;
+                if axes[j].contains(near) {
+                    row[j] = near;
+                }
+            }
+        }
+    }
+}
+
+/// `n` moved to an endpoint when it lies outside. The lower one is tried first.
+fn inside(a: &Axis, n: BigInt) -> BigInt {
+    if let Some(lo) = a.min {
+        if n < lo {
+            return lo;
+        }
+    }
+    if let Some(hi) = a.max {
+        if n > hi {
+            return hi;
+        }
+    }
+    n
+}
+
+/// The endpoint on one side, or else the other one, or else 0.
+fn end(a: &Axis, high: bool) -> BigInt {
+    if high {
+        if let Some(hi) = a.max {
+            return hi;
+        }
+    }
+    if let Some(lo) = a.min {
+        return lo;
+    }
+    if let Some(hi) = a.max {
+        return hi;
+    }
+    0
+}
+
+fn all_inside(axes: &[Axis], n: BigInt) -> Result<Vec<BigInt>, Failure>
+    uses alloc
+{
+    let mut row: Vec<BigInt> = vec_new();
+    for j in 0..axes.len() {
+        put(&mut row, inside(&axes[j], n))?;
+    }
+    Ok(row)
+}
+
+fn ends(axes: &[Axis], high: bool) -> Result<Vec<BigInt>, Failure>
+    uses alloc
+{
+    let mut row: Vec<BigInt> = vec_new();
+    for j in 0..axes.len() {
+        put(&mut row, end(&axes[j], high))?;
+    }
+    Ok(row)
+}
+
+fn draws(state: &mut u64, axes: &[Axis], anchors: &[BigInt], open: u64) -> Result<
+    Vec<BigInt>,
+    Failure,
+>
+    uses alloc
+    ensures match result {
+        Ok(v) => v.len() == axes.len(),
+        Err(_) => true,
+    }
+{
+    let mut row: Vec<BigInt> = vec_new();
+    for j in 0..axes.len()
+        invariant row.len() == j
+    {
+        let n = coordinate(&mut state, &axes[j], &anchors, open)?;
+        put(&mut row, n)?;
+    }
+    Ok(row)
+}
+
+/// A copy of the axes. `cloned` would need a fact about vectors of axes that the checker does
+/// not prove.
+fn copied(axes: &[Axis]) -> Result<Vec<Axis>, Failure>
+    uses alloc
+    ensures match result {
+        Ok(v) => v.len() == axes.len(),
+        Err(_) => true,
+    }
+{
+    let mut all: Vec<Axis> = vec_new();
+    for j in 0..axes.len()
+        invariant all.len() == j
+    {
+        put(&mut all, axes[j])?;
+    }
+    Ok(all)
+}
+
+impl Sampler {
+    pub fn new(axes: &[Axis], anchors: &[BigInt], bits: u64, seed: u64) -> Result<
+        Sampler,
+        Failure,
+    > {
+        let own = copied(&axes)?;
+        let marks = cloned(&anchors)?;
+        let most: u64 = if bits < 8 { 8 } else { bits };
+        Ok(Sampler { axes: own, anchors: marks, bits: most, state: seed })
+    }
+
+    pub fn row(&mut self) -> Result<Vec<BigInt>, Failure> {
+        let mut row = draws(&mut self.state, &self.axes, &self.anchors, self.bits)?;
+        if row.len() > 1 {
+            let k = below(&mut self.state, 3);
+            if k == 0 {
+                gather(&mut self.state, &self.axes, &mut row);
+            }
+        }
+        Ok(row)
+    }
+
+    pub fn corners(&self) -> Result<Vec<Vec<BigInt>>, Failure> {
+        let mut rows: Vec<Vec<BigInt>> = vec_new();
+        put(&mut rows, all_inside(&self.axes, 0)?)?;
+        put(&mut rows, all_inside(&self.axes, 1)?)?;
+        put(&mut rows, all_inside(&self.axes, -1)?)?;
+        put(&mut rows, ends(&self.axes, false)?)?;
+        put(&mut rows, ends(&self.axes, true)?)?;
+        Ok(rows)
+    }
+}
+
+/// Add `x` with coordinate `j` replaced by `y`, if the axis has that value.
+fn neighbor(all: &mut Vec<Vec<BigInt>>, axis: &Axis, x: &[BigInt], j: usize, y: BigInt) -> Result<
+    (),
+    Failure,
+>
+    uses alloc
+    requires j < x.len()
+    ensures all.len() >= old(all).len()
+{
+    if !axis.contains(y) {
+        return Ok(());
+    }
+    let mut row = cloned(&x)?;
+    row[j] = y;
+    put(&mut all, row)
+}
+
+pub fn stencil(axes: &[Axis], x: &[BigInt]) -> Result<Vec<Vec<BigInt>>, Failure> {
+    if axes.len() < x.len() {
+        return Err(refuse(Error::Shape, "an input has more coordinates than there are axes"));
+    }
+    let mut all: Vec<Vec<BigInt>> = vec_new();
+    let same = cloned(&x)?;
+    put(&mut all, same)?;
+    for j in 0..x.len()
+        invariant all.len() >= 1
+    {
+        neighbor(&mut all, &axes[j], &x, j, x[j] - 1)?;
+        neighbor(&mut all, &axes[j], &x, j, x[j] + 1)?;
+    }
+    Ok(all)
+}

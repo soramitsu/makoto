@@ -1,0 +1,180 @@
+use learn_failure::{Failure, silent};
+use learn_sample::Bounds;
+use ml_error::Error;
+
+// What the radial fit and the radial query searches share: centers with a degree, the readings
+// taken so far, and the cuts that a center needs to separate them. Callers of the library need
+// only `learn_radial`, `learn_radial_queries` and `learn_radial_subunit`.
+//
+// `domain` in `learn_radial` limits both coordinates to 256 values, so every offset is at most
+// 255 in magnitude and a score is at most `2 * 255^6`, which is below 2^50. The operators that
+// wrap are used for that reason, and they never do wrap.
+
+/// The degrees that every search tries, in this order.
+pub const DEGREES: [u32; 3] = [2, 4, 6];
+
+/// The number of a response, in order of first appearance.
+pub type Class = usize where self <= 6;
+
+/// One more than the largest `Class`.
+pub const CLASSES: usize = 7;
+
+/// A center with the power of the offsets from it.
+#[derive(Copy)]
+pub struct Axis {
+    pub center: [i64; 2],
+    pub degree: u32,
+}
+
+impl Axis {
+    /// `(x - center[0])^degree + (y - center[1])^degree` for the point `p = [x, y]`. A degree
+    /// other than 2 and 4 counts as 6.
+    pub fn score(&self, p: [i64; 2]) -> i64
+        ensures p[0] == self.center[0] && p[1] == self.center[1] ==> result == 0;
+}
+
+example Axis::score(Axis { center: [1, 2], degree: 4 }, [3, 1]) == 17;
+example Axis::score(Axis { center: [1, 2], degree: 4 }, [1, 2]) != 1;
+
+/// A number of centers along one coordinate.
+pub type Side = usize where self <= 256;
+
+/// The declared box: its lower corner, the number of values along each side, and the middle,
+/// rounded toward the lower corner.
+#[derive(Copy)]
+pub struct Frame {
+    pub low: [i64; 2],
+    pub width: Side,
+    pub height: Side,
+    pub middle: [i64; 2],
+}
+
+impl Frame {
+    /// The box of two ranges. It has no centers when `domain` refuses the ranges.
+    pub fn new(inputs: &[Bounds]) -> Frame
+        ensures inputs.len() != 2 ==> result.width == 0;
+
+    /// The number of centers and degrees to choose from.
+    pub fn axes(&self) -> usize
+        ensures self.width == 0 ==> result == 0
+        ensures result <= 196608;
+
+    /// Choice `k` of `axes`: all centers for the first degree, then the next. The second
+    /// coordinate runs fastest.
+    pub fn axis(&self, k: usize) -> Axis
+        ensures result.degree == 2 || result.degree == 4 || result.degree == 6;
+}
+
+example Frame::new([Bounds { min: 1, max: 4 }, Bounds { min: 0, max: 1 }]) == Frame {
+    low: [1, 0],
+    width: 4,
+    height: 2,
+    middle: [2, 0],
+};
+example Frame::new([]) != Frame { low: [0, 0], width: 1, height: 0, middle: [0, 0] };
+example Frame::axes(Frame { low: [1, 0], width: 4, height: 2, middle: [2, 0] }) == 24;
+example Frame::axes(Frame { low: [1, 0], width: 0, height: 2, middle: [2, 0] }) != 24;
+example Frame::axis(Frame { low: [1, 0], width: 4, height: 2, middle: [2, 0] }, 11) == Axis {
+    center: [2, 1],
+    degree: 4,
+};
+example Frame::axis(Frame { low: [1, 0], width: 4, height: 2, middle: [2, 0] }, 11) != Axis {
+    center: [2, 1],
+    degree: 3,
+};
+
+/// A measured point and the class of its response.
+#[derive(Copy)]
+pub struct Reading {
+    pub at: [i64; 2],
+    pub class: Class,
+}
+
+/// The readings in the order in which they were taken, and the response of each class.
+pub struct Data {
+    pub points: Vec<Reading>,
+    pub values: Vec<i64>,
+}
+
+/// The class of the response `y`, which is added to `values` when it is new. `None`, without
+/// adding it, for an eighth response: that is more than `MAX_CUTS` thresholds can separate.
+pub fn classify(values: &mut Vec<i64>, y: i64) -> Result<Option<Class>, Failure>
+    uses alloc
+    ensures match result {
+        Ok(_) => true,
+        Err(e) => silent(e),
+    };
+
+example classify([4] => [4, 9], 9) == Ok(Some(1));
+example classify([4] => [4, 9], 9) != Err(Failure { kind: Error::Memory, text: [65] });
+
+/// The score of a reading on one axis, with its class.
+#[derive(Copy)]
+pub struct Scored {
+    pub score: i64,
+    pub class: usize,
+}
+
+/// The number of label changes in ascending score order. `None` when two classes share a score
+/// that matters, when there are more than `limit` changes, and without items.
+///
+/// Finds successive changes without sorting the rows for each center. Starting at the minimum,
+/// it jumps to the least score of a different label at or above the current score. A jump of
+/// length zero is a contradiction.
+pub fn changes(items: &[Scored], limit: usize) -> Option<usize>
+    ensures items.len() == 0 ==> result == None
+    ensures match result {
+        Some(n) => n <= limit,
+        None => true,
+    };
+
+example changes(
+    [Scored { score: 4, class: 0 }, Scored { score: 1, class: 1 }, Scored { score: 2, class: 1 }],
+    6,
+) == Some(1);
+example changes([], 6) != Some(0);
+
+/// `changes` for all readings scored on `axis`. `scratch` is working storage.
+pub fn cost(axis: Axis, points: &[Reading], limit: usize, scratch: &mut [Scored]) -> Option<usize>
+    requires scratch.len() >= points.len()
+    ensures scratch.len() == old(scratch).len()
+    ensures points.len() == 0 ==> result == None
+    ensures match result {
+        Some(n) => n <= limit,
+        None => true,
+    };
+
+example cost(
+    Axis { center: [0, 0], degree: 2 },
+    [Reading { at: [1, 1], class: 0 }],
+    6,
+    [Scored { score: 0, class: 0 }] => [Scored { score: 2, class: 0 }],
+) == Some(0);
+example cost(Axis { center: [0, 0], degree: 2 }, [], 6, [] => []) != Some(0);
+
+/// Two neighboring classes on one axis: `lo` is the greatest score of the run with the class
+/// `left`, and `hi` the least score of the next run, with the class `right`.
+#[derive(Copy)]
+pub struct Gap {
+    pub lo: i64,
+    pub hi: i64,
+    pub left: Class,
+    pub right: Class,
+}
+
+/// The runs of classes along one axis, from the center out.
+#[derive(Copy)]
+pub struct Profile {
+    pub axis: Axis,
+    /// The class at the least score.
+    pub first: Class,
+    /// How many entries of `gaps` are in use.
+    pub count: Class,
+    pub gaps: [Gap; 6],
+}
+
+impl Profile {
+    /// The runs of the readings, which `cost` must accept with at most `MAX_CUTS` changes.
+    pub fn new(axis: Axis, points: &[Reading]) -> Profile
+        ensures points.len() == 0 ==> result.count == 0;
+}

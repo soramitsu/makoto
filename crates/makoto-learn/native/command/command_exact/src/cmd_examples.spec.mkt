@@ -1,0 +1,107 @@
+use cmd_kind::Kind;
+use ml_buffer::Buffer;
+use ml_text::Span;
+
+/// The cells of one example: the inputs at `start..middle` and the outputs at `middle..end`.
+#[derive(Copy)]
+pub struct Pair {
+    pub start: usize,
+    pub middle: usize,
+    pub end: usize,
+}
+
+/// A labeled table before choosing its types. The spans mark parts of the text of the file.
+pub struct Table {
+    /// The names in `input_types` when the file has them.
+    pub declared: bool,
+    pub inputs: Vec<Vec<u8>>,
+    /// The name in `output_type` when the file has it.
+    pub named: bool,
+    pub output: Vec<u8>,
+    pub cells: Vec<Span>,
+    pub rows: Vec<Pair>,
+}
+
+/// Typed observations. All outputs of a row have one type.
+pub struct Examples {
+    pub inputs: Vec<Kind>,
+    pub output: Kind,
+    pub outputs: usize,
+    pub rows: Vec<Vec<BigInt>>,
+    pub labels: Vec<Vec<BigInt>>,
+}
+
+/// Read the text of a file for `--examples`. A refusal appends its reason to `why`, in the words
+/// of the learner written in Rust, and `why` is full when a reservation was refused.
+pub fn table(s: &[u8], why: &mut Buffer) -> Option<Table>
+    uses alloc
+    ensures why.data.len() >= old(why).data.len();
+
+example table("", Buffer { data: [], full: true } => Buffer { data: [], full: true }) == None;
+example table(
+    "",
+    Buffer { data: [9], full: false } => Buffer { data: [], full: false },
+) forbids None;
+
+/// Whether the 32-bit learner cannot represent this table. Quoted integers ask for exact handling
+/// even when they are small.
+pub fn wants_exact(s: &[u8], t: &Table) -> bool
+    uses alloc
+    ensures t.cells.len() == 0 && t.inputs.len() == 0 && t.output.len() == 0 ==> !result;
+
+example wants_exact(
+    "",
+    Table { declared: false, inputs: [], named: false, output: [], cells: [], rows: [] },
+) == false;
+example wants_exact(
+    "",
+    Table { declared: false, inputs: [], named: false, output: [], cells: [], rows: [] },
+) != true;
+
+/// The values of the table and the types of its columns.
+pub fn observed(s: &[u8], t: &Table, why: &mut Buffer) -> Option<Examples>
+    uses alloc
+    ensures why.data.len() >= old(why).data.len()
+    ensures t.rows.len() == 0 ==> result == None;
+
+example observed(
+    "",
+    Table { declared: false, inputs: [], named: false, output: [], cells: [], rows: [] },
+    Buffer { data: [], full: true } => Buffer { data: [], full: true },
+) == None;
+example observed(
+    "",
+    Table { declared: false, inputs: [], named: false, output: [], cells: [], rows: [] },
+    Buffer { data: [9], full: false } => Buffer { data: [], full: false },
+) forbids None;
+
+/// Whether the types and the values fit an existing target. `declared` and `named` are those of
+/// the table.
+pub fn suits(
+    declared: bool,
+    named: bool,
+    x: &Examples,
+    inputs: &[Kind],
+    outputs: &[Kind],
+    why: &mut Buffer,
+) -> bool
+    uses alloc
+    ensures why.data.len() >= old(why).data.len()
+    ensures x.outputs != outputs.len() ==> !result;
+
+example suits(
+    false,
+    false,
+    Examples { inputs: [], output: Kind::U8, outputs: 1, rows: [], labels: [] },
+    [],
+    [],
+    Buffer { data: [], full: true } => Buffer { data: [], full: true },
+) == false;
+example suits(
+    false,
+    false,
+    Examples { inputs: [], output: Kind::U8, outputs: 1, rows: [], labels: [] },
+    [],
+    [],
+    Buffer { data: [9], full: false } => Buffer { data: [], full: false },
+) forbids true;

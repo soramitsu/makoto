@@ -1,0 +1,460 @@
+use ml_charts_common::{logs, one_colouring, one_range, pair_ranges, period_of, width_of};
+use ml_charts_counts::{counts_on, periods_on};
+use ml_charts_data::{by_count, gathered, levels, numbers, occurring, present, reordered};
+use ml_charts_distribution::distribution_on;
+use ml_charts_ecdf::ecdf_on;
+use ml_charts_groups::grouped_on;
+use ml_charts_headings::{describe, heading, name_panel, outlined, title_lines};
+use ml_charts_page::{Plot, all_laid_out, blank, grid_length, note_width, panels_that_fit, row_name};
+use ml_charts_pairs::pairs_on;
+use ml_charts_quantiles::{probabilities_on, quantiles_on};
+use ml_charts_spread::Spread;
+use ml_charts_timeline::course_on;
+use ml_plot::{Place, Share};
+use ml_plot_theme::page;
+use ml_real::{max, min};
+use ml_vec::{copied, push};
+
+pub fn multiple_options() -> MultipleOptions {
+    MultipleOptions { theme: page(), most: 12, cols: 0, apart: false, grow: true, stated: true }
+}
+
+/// The numbers in the rows of level `k`.
+fn of_level(all: &[Numbers], i: usize, among: &Levels, k: usize) -> Result<Numbers, Error>
+    uses alloc
+{
+    if i >= all.len() {
+        return Err(Error::Shape);
+    }
+    let mut own: Vec<f64> = vec_new();
+    for r in 0..all[i].values.len() {
+        if r < among.codes.len() && among.codes[r] == k {
+            push(&mut own, all[i].values[r])?;
+        }
+    }
+    let mut out = numbers(&all[i].name, &own)?;
+    out.dates = all[i].dates;
+    Ok(out)
+}
+
+/// The rows of level `k` of another category, which keeps all its levels.
+fn levels_of(all: &[Levels], i: usize, among: &Levels, k: usize) -> Result<Levels, Error>
+    uses alloc
+{
+    if i >= all.len() {
+        return Err(Error::Shape);
+    }
+    let mut own: Vec<usize> = vec_new();
+    for r in 0..all[i].codes.len() {
+        if r < among.codes.len() && among.codes[r] == k {
+            push(&mut own, all[i].codes[r])?;
+        }
+    }
+    let mut names: Vec<Vec<u8>> = vec_new();
+    for j in 0..all[i].names.len() {
+        push(&mut names, copied::<u8>(&all[i].names[j])?)?;
+    }
+    let mut out = levels(&all[i].name, names, &own)?;
+    out.others = all[i].others;
+    Ok(out)
+}
+
+/// The variables of a chart, with the levels of another category gathered and ordered once for all panels.
+fn ready(p: &Parts, what: Small) -> Result<Parts, Error>
+    uses alloc
+{
+    let mut out = Parts { numbers: vec_new(), levels: vec_new() };
+    let mut most: usize = 0;
+    let mut ordered = false;
+    if let Small::Counts(o) = what {
+        most = o.most;
+        ordered = o.ordered;
+    }
+    if let Small::Grouped(o) = what {
+        most = o.most;
+    }
+    if most == 0 {
+        return Ok(out);
+    }
+    if p.levels.len() == 0 {
+        return Err(Error::Shape);
+    }
+    let there = occurring(&p.levels[0])?;
+    let few = gathered(there, if most < 2 { 2 } else { most })?;
+    if ordered && few.others == 0 {
+        let own = by_count(&few)?;
+        push(&mut out.levels, reordered(&few, &own)?)?;
+    } else {
+        push(&mut out.levels, few)?;
+    }
+    Ok(out)
+}
+
+/// The chart with everything settled that the data of all panels decide together.
+fn settled(p: &Parts, what: Small, panels: usize) -> Result<Small, Error>
+    uses alloc
+{
+    match what {
+        Small::Distribution(o) => {
+            let mut own = o;
+            own.axis = logs(&p.numbers, 0, o.axis)?;
+            let log = match own.axis {
+                Spread::Log => true,
+                _ => false,
+            };
+            own.bins = width_of(&p.numbers, o, log)?;
+            own.boxed = false;
+            if p.numbers.len() > 0 && p.numbers[0].used > o.rug {
+                own.rug = 0;
+            }
+            Ok(Small::Distribution(own))
+        }
+        Small::Ecdf(o) => {
+            let mut own = o;
+            own.axis = logs(&p.numbers, 0, o.axis)?;
+            Ok(Small::Ecdf(own))
+        }
+        Small::Periods(o) => {
+            let mut own = o;
+            own.period = period_of(&p.numbers, o, panels)?;
+            Ok(Small::Periods(own))
+        }
+        Small::Counts(o) => {
+            let mut own = o;
+            own.ordered = false;
+            own.empty = true;
+            Ok(Small::Counts(own))
+        }
+        Small::Pairs(o) => {
+            let mut own = o;
+            own.x_axis = logs(&p.numbers, 0, o.x_axis)?;
+            own.y_axis = logs(&p.numbers, 1, o.y_axis)?;
+            Ok(Small::Pairs(own))
+        }
+        Small::Grouped(o) => {
+            let mut own = o;
+            own.axis = logs(&p.numbers, 0, o.axis)?;
+            own.ordered = false;
+            own.empty = true;
+            Ok(Small::Grouped(own))
+        }
+        _ => Ok(what),
+    }
+}
+
+/// Draw the chart for the rows of level `k` into the present panel.
+fn one(f: &mut Figure, p: &Parts, q: &Parts, among: &Levels, k: usize, what: Small) -> Result<
+    (),
+    Error,
+>
+    uses alloc
+{
+    match what {
+        Small::Distribution(o) => {
+            let x = of_level(&p.numbers, 0, &among, k)?;
+            distribution_on(&mut f, &x, o)
+        }
+        Small::Ecdf(o) => {
+            let x = of_level(&p.numbers, 0, &among, k)?;
+            ecdf_on(&mut f, &x, o)
+        }
+        Small::Quantiles(o) => {
+            let x = of_level(&p.numbers, 0, &among, k)?;
+            quantiles_on(&mut f, &x, o)
+        }
+        Small::Probabilities(o) => {
+            let x = of_level(&p.numbers, 0, &among, k)?;
+            probabilities_on(&mut f, &x, o)
+        }
+        Small::Periods(o) => {
+            let x = of_level(&p.numbers, 0, &among, k)?;
+            periods_on(&mut f, &x, o)
+        }
+        _ => one_of_two(&mut f, &p, &q, &among, k, what),
+    }
+}
+
+fn one_of_two(
+    f: &mut Figure,
+    p: &Parts,
+    q: &Parts,
+    among: &Levels,
+    k: usize,
+    what: Small,
+) -> Result<(), Error>
+    uses alloc
+{
+    match what {
+        Small::Counts(o) => {
+            let l = levels_of(&q.levels, 0, &among, k)?;
+            counts_on(&mut f, &l, o)
+        }
+        Small::Pairs(o) => {
+            let x = of_level(&p.numbers, 0, &among, k)?;
+            let y = of_level(&p.numbers, 1, &among, k)?;
+            pairs_on(&mut f, &x, &y, o)
+        }
+        Small::Grouped(o) => {
+            let y = of_level(&p.numbers, 0, &among, k)?;
+            let l = levels_of(&q.levels, 0, &among, k)?;
+            grouped_on(&mut f, &y, &l, o)
+        }
+        _ => {
+            let x = of_level(&p.numbers, 0, &among, k)?;
+            let y = of_level(&p.numbers, 1, &among, k)?;
+            course_on(&mut f, &x, &y, true)
+        }
+    }
+}
+
+/// Panels beside each other: few rows, and none that is nearly empty.
+fn columns_for(n: usize, o: MultipleOptions) -> usize {
+    let fit = panels_that_fit(&o.theme, false);
+    // A panel is at least 11 times as wide as small type is high.
+    let wide = f64_floor(o.theme.width / (17.0 * o.theme.small));
+    let most = if wide < fit as% f64 { max(wide, 1.0) as% usize } else { fit };
+    let own: usize = if o.cols > 0 {
+        o.cols
+    } else {
+        match n {
+            0 | 1 => 1,
+            2 | 4 => 2,
+            7 | 8 | 10 | 11 | 12 => 4,
+            _ => 3,
+        }
+    };
+    let k = if own > most { most } else { own };
+    if k < 1 { 1 } else { k }
+}
+
+/// The height of the plot of a panel that is `wide` points wide.
+fn plot_height(what: Small, q: &Parts, wide: f64, small: f64) -> f64 {
+    let bars = if q.levels.len() > 0 { q.levels[0].names.len() as% f64 } else { 0.0 };
+    match what {
+        Small::Counts(_) => 1.7 * small * max(bars, 4.0),
+        Small::Grouped(_) => max(0.7 * wide, 1.7 * small * max(bars, 4.0)),
+        Small::Quantiles(_) => 0.9 * wide,
+        Small::Probabilities(_) => 0.9 * wide,
+        _ => 0.7 * wide,
+    }
+}
+
+/// The page, whose height goes with the number of rows of panels if it grows.
+fn page_for(among: &Levels, cols: usize, what: Small, q: &Parts, o: MultipleOptions) -> Result<
+    Theme,
+    Error,
+>
+    uses alloc
+{
+    let mut t = o.theme;
+    let n = among.names.len();
+    if o.grow && cols > 0 {
+        let rows = ((n +% cols -% 1) / cols) as% f64;
+        let wide = (t.width - 2.0 * t.margin) / cols as% f64 - 4.0 * t.small;
+        let each = plot_height(what, &q, wide, t.small)
+            + 2.0 * t.size
+            + 1.2 * t.size * title_lines(&among, title_room(&t, &q, what, cols)?, t.size);
+        t.height = max(rows * each + 9.0 * t.small, grid_length(&t, rows as% usize, true));
+    }
+    Ok(t)
+}
+
+/// Whether the panels must know where they stand to place their texts and symbols.
+fn is_placed(what: Small) -> bool {
+    match what {
+        Small::Counts(_) => true,
+        Small::Pairs(_) => true,
+        _ => false,
+    }
+}
+
+/// The width of a panel for its title, less the names of the bars or groups beside the first one.
+fn title_room(t: &Theme, q: &Parts, what: Small, cols: usize) -> Result<f64, Error>
+    uses alloc
+{
+    let beside = match what {
+        Small::Counts(_) => true,
+        Small::Grouped(_) => true,
+        _ => false,
+    };
+    let mut names: f64 = 0.0;
+    if beside && q.levels.len() > 0 {
+        for k in 0..q.levels[0].names.len() {
+            let name = row_name(&q.levels[0].names[k], &t)?;
+            names = max(names, note_width(&t, &name)?);
+        }
+    }
+    let wide = (t.width - 2.0 * t.margin - names) / max(cols as% f64, 1.0) - 4.0 * t.small;
+    Ok(max(wide, 6.0 * t.size))
+}
+
+fn begun(t: Theme, n: usize, cols: usize, o: MultipleOptions) -> Figure
+    uses alloc
+{
+    let mut f = Figure::new(t);
+    if cols > 0 {
+        f.panels((n +% cols -% 1) / cols, cols);
+    }
+    f.share_x(Share::All);
+    f.share_y(if o.apart { Share::Apart } else { Share::All });
+    f
+}
+
+fn draw_all(
+    f: &mut Figure,
+    p: &Parts,
+    q: &Parts,
+    among: &Levels,
+    what: Small,
+    cols: usize,
+    stated: bool,
+    apart: bool,
+) -> Result<(), Error>
+    uses alloc
+{
+    let t = f.theme;
+    let wide = title_room(&t, &q, what, cols)?;
+    for k in 0..among.names.len() {
+        if cols > 0 {
+            f.panel(k / cols, k % cols);
+            f.legend(Place::Hidden);
+            if let Small::Pairs(o) = what {
+                pair_ranges(&mut f, &p.numbers, o, apart)?;
+            }
+            one(&mut f, &p, &q, &among, k, what)?;
+            name_panel(&mut f, &among.names[k], wide, stated);
+        }
+    }
+    if let Small::Pairs(_) = what {
+        one_colouring(&mut f);
+    }
+    one_range(&mut f, false);
+    if !apart {
+        one_range(&mut f, true);
+    }
+    Ok(())
+}
+
+fn fits(p: &Parts, rows: usize) -> bool {
+    for i in 0..p.numbers.len() {
+        if p.numbers[i].values.len() != rows {
+            return false;
+        }
+    }
+    for i in 0..p.levels.len() {
+        if p.levels[i].codes.len() != rows {
+            return false;
+        }
+    }
+    true
+}
+
+pub fn multiples(p: &Parts, among: &Levels, what: Small, o: MultipleOptions) -> Result<
+    Figure,
+    Error,
+> {
+    let rows = among.codes.len();
+    if !fits(&p, rows) {
+        return Err(Error::Shape);
+    }
+    let there = occurring(&among)?;
+    let few = gathered(there, if o.most < 2 { 2 } else { o.most })?;
+    let q = ready(&p, what)?;
+    let own = settled(&p, what, few.names.len())?;
+    let n = few.names.len();
+    if n == 0 {
+        let mut f = Figure::new(o.theme);
+        heading(&mut f, &few, rows);
+        describe(&mut f, &few, rows);
+        blank(&mut f, "No levels");
+        return Ok(f);
+    }
+    let most = columns_for(n, o);
+    let steps: usize = if o.grow { 4 } else { 1 };
+    // Where the texts of the panels have no room, a higher page helps, or fewer panels beside each other.
+    for less in 0..most {
+        let cols: usize = most -% less;
+        let mut t = page_for(&few, cols, own, &q, o)?;
+        for step in 0..steps {
+            let found = attempt(&p, &q, &few, own, cols, t, o)?;
+            if let Some(f) = found {
+                let mut g = f;
+                describe(&mut g, &few, rows);
+                return Ok(g);
+            }
+            t.height = 1.3 * t.height;
+        }
+    }
+    Err(Error::Limit)
+}
+
+/// The panels with `cols` of them beside each other on the page of `t`, or nothing if their texts have no room there.
+fn attempt(
+    p: &Parts,
+    q: &Parts,
+    few: &Levels,
+    what: Small,
+    cols: usize,
+    t: Theme,
+    o: MultipleOptions,
+) -> Result<Option<Figure>, Error>
+    uses alloc
+{
+    let drawn = placed(&p, &q, &few, what, cols, t, o);
+    match drawn {
+        Ok(f) => Ok(Some(f)),
+        Err(e) => if e == Error::Limit { Ok(None) } else { Err(e) },
+    }
+}
+
+fn bars_in(q: &Parts) -> usize {
+    if q.levels.len() > 0 { q.levels[0].names.len() } else { 0 }
+}
+
+/// Whether bars are so thin that `counts_on` leaves out their numbers.
+fn is_tight(places: &[Plot], bars: usize, small: f64, what: Small) -> bool {
+    if let Small::Counts(_) = what {
+        for i in 0..places.len() {
+            let high = places[i].area.top - places[i].area.bottom;
+            if high < 1.2 * small * max(bars as% f64, 4.0) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn placed(
+    p: &Parts,
+    q: &Parts,
+    few: &Levels,
+    what: Small,
+    cols: usize,
+    t: Theme,
+    o: MultipleOptions,
+) -> Result<Figure, Error>
+    uses alloc
+{
+    let rows = few.codes.len();
+    let n = few.names.len();
+    let mut f = begun(t, n, cols, o);
+    if o.stated {
+        heading(&mut f, &few, rows);
+    }
+    draw_all(&mut f, &p, &q, &few, what, cols, o.stated, o.apart)?;
+    let places = all_laid_out(&f)?;
+    if !is_placed(what) {
+        return Ok(f);
+    }
+    let mut g = begun(t, n, cols, o);
+    if o.stated {
+        heading(&mut g, &few, rows);
+    }
+    outlined(&mut g, &f, &places, cols);
+    draw_all(&mut g, &p, &q, &few, what, cols, o.stated, o.apart)?;
+    let ends = all_laid_out(&g)?;
+    if o.grow && is_tight(&ends, bars_in(&q), t.small, what) {
+        return Err(Error::Limit);
+    }
+    Ok(g)
+}

@@ -1,0 +1,315 @@
+use ml_clip::clip_line;
+use ml_colormap::{colors, pick};
+use ml_geometry::{Point, rect, unmoved};
+use ml_paint::{Rule, Style, fill, line};
+use ml_path::Path;
+use ml_plot_contour::{Lines, level_lines, level_regions};
+use ml_plot_hexagon::outline;
+use ml_plot_model::Kind;
+use ml_plot_scale::{mapping, place};
+use ml_plot_stage::{block, color_of, laid, pattern_of, visible, width_of, x_end, y_end};
+use ml_plot_theme::ruled;
+use ml_real::{INFINITY, clamp, is_finite};
+use ml_scene::{Image, Pixels};
+use ml_vec::push;
+
+pub fn ramp(m: &Mark, on: &Stage) -> Result<Ramp, Error> {
+    ramp_of(&m, on.low, on.high)
+}
+
+fn ramp_of(m: &Mark, low: f64, high: f64) -> Result<Ramp, Error>
+    uses alloc
+{
+    let banded = match m.kind {
+        Kind::Regions => true,
+        _ => false,
+    };
+    let n: usize = if banded { m.u.len() +% 1 } else { 256 };
+    let mut table = colors(m.look.map, n)?;
+    if m.look.backwards {
+        turn_around(&mut table);
+    }
+    Ok(Ramp { table: table, map: mapping(m.look.scale, low, high) })
+}
+
+fn turn_around(table: &mut [Rgba]) {
+    let n = table.len();
+    for i in 0..n / 2 {
+        let c = table[i];
+        table[i] = table[n - 1 - i];
+        table[n - 1 - i] = c;
+    }
+}
+
+pub fn shade(r: &Ramp, x: f64) -> Option<Rgba> {
+    if x != x {
+        return None;
+    }
+    match r.map {
+        Some(p) => pick(&r.table, place(&p, x)),
+        // All values are equal.
+        None => pick(&r.table, 0.5),
+    }
+}
+
+pub fn fill_bar(s: &mut Scene, m: &Mark, low: f64, high: f64, r: Rect) -> Result<(), Error> {
+    let k = ramp_of(&m, low, high)?;
+    let banded = match m.kind {
+        Kind::Regions => true,
+        _ => false,
+    };
+    let long = r.top - r.bottom;
+    let n: usize = clamp(f64_ceil(long), 2.0, 256.0) as% usize;
+    let parts: usize = if banded { m.u.len() +% 1 } else { n };
+    // Each part reaches to the upper end, and the next one is painted over it.
+    for i in 0..parts {
+        let at = if banded { band_start(&k, &m.u, i) } else { i as% f64 / parts as% f64 };
+        let c = if banded {
+            band_color(&k.table, i)
+        } else {
+            pick(&k.table, at + 0.5 / parts as% f64)
+        };
+        if at == at && at < 1.0 {
+            if let Some(x) = c {
+                let mut path = Path::new();
+                path.rect(rect(r.left, r.bottom + clamp(at, 0.0, 1.0) * long, r.right, r.top));
+                s.draw(&path, fill(x));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Where band `i` between the levels begins on the bar.
+fn band_start(k: &Ramp, levels: &[f64], i: usize) -> f64 {
+    if i == 0 || i > levels.len() {
+        return 0.0;
+    }
+    match k.map {
+        Some(p) => place(&p, levels[i - 1]),
+        None => 0.0,
+    }
+}
+
+fn band_color(table: &[Rgba], i: usize) -> Option<Rgba> {
+    if i < table.len() { Some(table[i]) } else { None }
+}
+
+fn value_at(xs: &[f64], i: usize) -> f64 {
+    if i < xs.len() { xs[i] } else { 0.0 / 0.0 }
+}
+
+pub fn draw_heat(s: &mut Scene, m: &Mark, on: &Stage, t: &Theme) -> Result<(), Error> {
+    let cols = m.cols;
+    if m.x.len() < 2 || m.y.len() < 2 || cols != m.x.len() - 1 {
+        return Err(Error::Shape);
+    }
+    let rows: usize = m.y.len() - 1;
+    if ml_vec::product(rows, cols) != Some(m.z.len()) {
+        return Err(Error::Shape);
+    }
+    let mut a: Vec<f64> = vec_new();
+    for i in 0..m.x.len() {
+        push(&mut a, x_end(&on, m.x[i]))?;
+    }
+    let mut b: Vec<f64> = vec_new();
+    for i in 0..m.y.len() {
+        push(&mut b, y_end(&on, m.y[i]))?;
+    }
+    let r = ramp(&m, &on)?;
+    if m.z.len() > 4096 && even(&a) && even(&b) {
+        return heat_image(&mut s, &m, &on, &r, &a, &b);
+    }
+    for row in 0..rows {
+        heat_row(&mut s, &m, &on, &r, &a, &b, row);
+    }
+    Ok(())
+}
+
+/// Whether steps between page coordinates are equal to a hundredth of a point.
+fn even(at: &[f64]) -> bool {
+    let n = at.len();
+    if n < 2 {
+        return false;
+    }
+    let first = at[0];
+    let step = (at[n - 1] - first) / (n - 1) as% f64;
+    for i in 0..n {
+        if !(f64_abs(at[i] - first - i as% f64 * step) < 0.01) {
+            return false;
+        }
+    }
+    true
+}
+
+/// How far a cell extends under its neighbours, so that no gap shows between them on a screen: a point, which
+/// is a pixel or more, unless the neighbour is smaller.
+fn under(at: &[f64], i: usize) -> f64 {
+    let d = value_at(&at, i +% 1) - value_at(&at, i);
+    clamp(d, -1.0, 1.0)
+}
+
+/// Draw the cells of a row, those of one colour in one piece.
+fn heat_row(s: &mut Scene, m: &Mark, on: &Stage, r: &Ramp, a: &[f64], b: &[f64], row: usize)
+    uses alloc
+{
+    let cols = m.cols;
+    let rows: usize = m.y.len() -% 1;
+    let mut from: usize = 0;
+    while from < cols
+        decreases cols - from
+    {
+        let first = shade(&r, value_at(&m.z, row *% cols +% from));
+        let mut to: usize = from + 1;
+        while to < cols && alike(first, shade(&r, value_at(&m.z, row *% cols +% to)))
+            invariant from < to && to <= cols
+            decreases cols - to
+        {
+            to = to + 1;
+        }
+        if let Some(c) = first {
+            let mut a1 = value_at(&a, to);
+            let mut b1 = value_at(&b, row +% 1);
+            let mut over = to;
+            // The next cells are painted over this extra strip.
+            if to < cols && is_finite(value_at(&m.z, row *% cols +% to)) {
+                a1 += under(&a, to);
+                over = to + 1;
+            }
+            if row +% 1 < rows && covered(&m, row +% 1, from, over) {
+                b1 += under(&b, row +% 1);
+            }
+            let part = block(&on, value_at(&a, from), a1, value_at(&b, row), b1);
+            if let Some(q) = part {
+                let mut path = Path::new();
+                path.rect(q);
+                s.draw(&path, fill(c));
+            }
+        }
+        from = to;
+    }
+}
+
+/// Whether all cells of a stretch have a value.
+fn covered(m: &Mark, row: usize, from: usize, to: usize) -> bool {
+    if from > to {
+        return false;
+    }
+    for i in from..to {
+        if !is_finite(value_at(&m.z, row *% m.cols +% i)) {
+            return false;
+        }
+    }
+    true
+}
+
+fn alike(a: Option<Rgba>, b: Option<Rgba>) -> bool {
+    match a {
+        Some(x) => match b {
+            Some(y) => x.r == y.r && x.g == y.g && x.b == y.b,
+            None => false,
+        },
+        None => match b {
+            Some(_) => false,
+            None => true,
+        },
+    }
+}
+
+fn byte(x: f64) -> u8 {
+    let n: i64 = f64_floor(x * 255.0 + 0.5) as% i64;
+    if n < 0 {
+        return 0;
+    }
+    if n > 255 { 255 } else { n as u8 }
+}
+
+fn heat_image(s: &mut Scene, m: &Mark, on: &Stage, r: &Ramp, a: &[f64], b: &[f64]) -> Result<
+    (),
+    Error,
+>
+    uses alloc
+{
+    let cols = m.cols;
+    let rows: usize = m.y.len() -% 1;
+    let a0 = value_at(&a, 0);
+    let a1 = value_at(&a, cols);
+    let b0 = value_at(&b, 0);
+    let b1 = value_at(&b, rows);
+    let p = laid(&on, a0, b0);
+    let q = laid(&on, a1, b1);
+    let wide: usize = if on.turned { rows } else { cols };
+    let high: usize = if on.turned { cols } else { rows };
+    let mut samples: Vec<u8> = vec_new();
+    for i in 0..high {
+        // Rows of the image from the top of the page, columns from its left side.
+        for j in 0..wide {
+            let up: usize = if q.y >= p.y { high -% 1 -% i } else { i };
+            let along: usize = if q.x >= p.x { j } else { wide -% 1 -% j };
+            let k: usize = if on.turned { along *% cols +% up } else { up *% cols +% along };
+            let c = shade(&r, value_at(&m.z, k));
+            match c {
+                Some(x) => {
+                    push(&mut samples, byte(x.r))?;
+                    push(&mut samples, byte(x.g))?;
+                    push(&mut samples, byte(x.b))?;
+                    push(&mut samples, 255u8)?;
+                }
+                None => {
+                    for l in 0..4usize {
+                        push(&mut samples, if l == 3 { 0u8 } else { 255u8 })?;
+                    }
+                }
+            }
+        }
+    }
+    let mut frame = Path::new();
+    frame.rect(on.plot);
+    s.begin_clip(unmoved(), 1.0, &frame, Rule::NonZero);
+    s.image(
+        Image {
+            width: wide,
+            height: high,
+            pixels: Pixels::Rgba,
+            place: rect(p.x, p.y, q.x, q.y),
+            smooth: false,
+        },
+        &samples,
+    );
+    s.end();
+    Ok(())
+}
+
+pub fn draw_hexagons(s: &mut Scene, m: &Mark, on: &Stage, t: &Theme) -> Result<(), Error> {
+    let n = m.x.len();
+    if n != m.y.len() || n != m.z.len() || m.u.len() != 2 {
+        return Err(Error::Shape);
+    }
+    let rx = m.u[0];
+    let ry = m.u[1];
+    let r = ramp(&m, &on)?;
+    let mut frame = Path::new();
+    frame.rect(on.plot);
+    s.begin_clip(unmoved(), 1.0, &frame, Rule::NonZero);
+    for i in 0..n {
+        let c = shade(&r, value_at(&m.z, i));
+        if let Some(x) = c {
+            let corners = outline(&on, m.x[i], value_at(&m.y, i), rx, ry)?;
+            if corners.len() < 3 {
+                continue;
+            }
+            let mut path = Path::new();
+            path.polygon(&corners);
+            // A line in the same colour closes the gap to the neighbours.
+            s.draw(
+                &path,
+                Style {
+                    fill: Some(ml_paint::Fill { color: x, rule: Rule::NonZero }),
+                    stroke: Some(ml_paint::pen(x, 0.2)),
+                },
+            );
+        }
+    }
+    s.end();
+    Ok(())
+}

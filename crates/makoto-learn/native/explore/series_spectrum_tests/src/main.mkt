@@ -1,0 +1,536 @@
+// Checks of `ml_series_spectrum`. With an argument the program runs its own checks: refusals, and
+// how often tests and intervals are right on series drawn from known models. Without one it answers
+// the requests of `verify.py`.
+
+mod ml_buffer;
+mod ml_check;
+mod ml_chi_squared;
+mod ml_draw;
+mod ml_error;
+mod ml_exp;
+mod ml_infer;
+mod ml_infer_names;
+mod ml_log;
+mod ml_random;
+mod ml_real;
+mod ml_series_fisher;
+mod ml_series_fourier;
+mod ml_series_periods;
+mod ml_series_spectrum;
+mod ml_series_tapers;
+mod ml_series_testing;
+mod ml_series_turns;
+mod ml_stats;
+mod ml_stats_sums;
+mod ml_sum;
+mod ml_trig;
+mod ml_vec;
+
+use ml_buffer::Buffer;
+use ml_check::Report;
+use ml_draw::normal;
+use ml_error::Error;
+use ml_infer::{Effect, Kind, Reference};
+use ml_random::{Rng, seeded};
+use ml_real::{INFINITY, NAN};
+use ml_series_fisher::{any_of, fisher_p, ln_fisher_p, local_p, share_p};
+use ml_series_fourier::{Complex, fourier, fourier_real, inverse_fourier, plan, transform};
+use ml_series_periods::{Cycles, Noise, cycles, fisher_test};
+use ml_series_spectrum::{
+    Segments,
+    Spectrum,
+    Trend,
+    averaged,
+    halves,
+    interval,
+    periodogram,
+    smoothed,
+};
+use ml_series_tapers::{Taper, taper};
+use ml_series_testing::{
+    Request,
+    at_end,
+    count_of,
+    number_of,
+    print_line,
+    read_input,
+    show_counts,
+    show_error,
+    show_number,
+    show_numbers,
+    show_result,
+    take_request,
+};
+use ml_series_turns::turn;
+use ml_trig::cos;
+use ml_vec::{filled, push};
+
+fn main() -> u8
+    uses io, alloc, env
+{
+    let mut text = [0u8; 1024];
+    let length = os_arg(1, &mut text);
+    if length == -2 {
+        let done = serve();
+        return match done {
+            Ok(_) => 0,
+            Err(_) => 9,
+        };
+    }
+    let mut r = Report::new();
+    let done = checks(&mut r);
+    match done {
+        Ok(_) => {}
+        Err(_) => r.expect("no error", false),
+    }
+    r.finish()
+}
+
+fn serve() -> Result<(), Error>
+    uses io, alloc
+{
+    let mut input = read_input()?;
+    for _k in 0..u64::MAX {
+        if at_end(&input) {
+            break;
+        }
+        let q = take_request(&mut input)?;
+        let mut b = Buffer::new();
+        let done = answer(&mut b, &q);
+        match done {
+            Ok(_) => print_line(b)?,
+            Err(e) => {
+                let mut c = Buffer::new();
+                show_error(&mut c, e);
+                print_line(c)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+// Requests
+
+fn kind_of(k: usize, share: f64) -> Taper {
+    if k == 0 {
+        return Taper::Flat;
+    }
+    if k == 1 {
+        return Taper::Hann;
+    }
+    if k == 2 {
+        return Taper::Hamming;
+    }
+    if k == 3 { Taper::Blackman } else { Taper::Cosine(share) }
+}
+
+fn trend_of(k: usize) -> Trend {
+    if k == 0 {
+        return Trend::Keep;
+    }
+    if k == 1 { Trend::Mean } else { Trend::Line }
+}
+
+fn show_spectrum(b: &mut Buffer, s: &Spectrum, level: f64) -> Result<(), Error>
+    uses alloc
+{
+    show_numbers(&mut b, &s.power);
+    show_numbers(&mut b, &s.shared);
+    let i = interval(&s, level)?;
+    let v = [s.df, s.segments as% f64, i.low, i.high];
+    show_numbers(&mut b, &v);
+    Ok(())
+}
+
+fn show_cycles(b: &mut Buffer, c: &Cycles) -> Result<(), Error>
+    uses alloc
+{
+    let mut v: Vec<f64> = vec_new();
+    for k in 0..c.found.len() {
+        let w = c.found[k];
+        push(&mut v, w.frequency)?;
+        push(&mut v, w.period)?;
+        push(&mut v, w.amplitude)?;
+        push(&mut v, w.phase)?;
+        push(&mut v, w.share)?;
+        push(&mut v, w.p_named)?;
+        push(&mut v, w.p_searched)?;
+    }
+    show_numbers(&mut b, &v);
+    show_number(&mut b, c.next_searched);
+    show_number(&mut b, c.mean);
+    show_numbers(&mut b, &c.rest);
+    Ok(())
+}
+
+fn tail_of(xs: &[usize], from: usize) -> Result<Vec<usize>, Error>
+    uses alloc
+{
+    let mut out: Vec<usize> = vec_new();
+    for k in 0..xs.len() {
+        if k >= from {
+            push(&mut out, xs[k])?;
+        }
+    }
+    Ok(out)
+}
+
+fn answer(b: &mut Buffer, q: &Request) -> Result<(), Error>
+    uses alloc
+{
+    let c0 = count_of(&q, 0);
+    let c1 = count_of(&q, 1);
+    let x0 = number_of(&q, 0);
+    let which = q.which;
+    if which == 1 {
+        let t = turn(c0, c1);
+        show_number(&mut b, t.sin);
+        show_number(&mut b, t.cos);
+        return Ok(());
+    }
+    if which == 2 {
+        let t = if c0 == 0 {
+            fourier(&q.first, &q.second)?
+        } else {
+            inverse_fourier(&q.first, &q.second)?
+        };
+        show_numbers(&mut b, &t.re);
+        show_numbers(&mut b, &t.im);
+        return Ok(());
+    }
+    if which == 3 {
+        let w = taper(kind_of(c0, x0), c1);
+        show_result(&mut b, &w);
+        return Ok(());
+    }
+    if which == 4 {
+        let s = averaged(
+            &q.first,
+            Segments { width: count_of(&q, 2), step: count_of(&q, 3) },
+            kind_of(c0, x0),
+            trend_of(c1),
+        )?;
+        let level = number_of(&q, 1);
+        show_spectrum(&mut b, &s, level)?;
+        let wide = tail_of(&q.counts, 4)?;
+        let t = smoothed(&s, &wide)?;
+        return show_spectrum(&mut b, &t, level);
+    }
+    if which == 5 {
+        show_number(&mut b, fisher_p(x0, c0));
+        show_number(&mut b, local_p(number_of(&q, 1), c0));
+        show_number(&mut b, any_of(x0, c0));
+        show_number(&mut b, share_p(x0, c0));
+        show_number(&mut b, ln_fisher_p(x0, c0));
+        return Ok(());
+    }
+    let noise = if c0 == 0 { Noise::White } else { Noise::Local(c0) };
+    let c = cycles(&q.first, noise, x0, c1)?;
+    show_cycles(&mut b, &c)?;
+    let t = fisher_test(&q.first)?;
+    let named = match t.kind {
+        Kind::FisherPeriodicity => match t.effect_kind {
+            Effect::VarianceShare => match t.reference {
+                Reference::Exact => 1.0,
+                _ => 0.0,
+            },
+            _ => 0.0,
+        },
+        _ => 0.0,
+    };
+    let v = [named, t.statistic, t.p_value, t.ln_p, t.effect, t.estimate, t.first as% f64];
+    show_numbers(&mut b, &v);
+    Ok(())
+}
+
+// Refusals
+
+/// 0 for a result, 1 for `Domain`, 2 for `Shape` and 3 for another error.
+fn code<T>(r: Result<T, Error>) -> u8 {
+    match r {
+        Ok(_) => 0,
+        Err(e) => match e {
+            Error::Domain => 1,
+            Error::Shape => 2,
+            _ => 3,
+        },
+    }
+}
+
+fn refusals(r: &mut Report) -> Result<(), Error>
+    uses io, alloc
+{
+    let good = [1.0, 2.0, 4.0, 3.0, 2.5, 1.0, 0.0, 2.0, 3.0];
+    let same = [2.0, 2.0, 2.0, 2.0, 2.0, 2.0, 2.0, 2.0, 2.0];
+    let gap = [1.0, NAN, 4.0, 3.0, 2.5, 1.0, 0.0, 2.0, 3.0];
+    let infinite = [1.0, 2.0, INFINITY, 3.0, 2.5, 1.0, 0.0, 2.0, 3.0];
+    let one = [1.0];
+    let none: [f64; 0] = [];
+    r.expect("a transform of nothing", code(fourier_real(&none)) == 1);
+    r.expect("parts of different lengths", code(fourier(&good, &one)) == 2);
+    let p = plan(5)?;
+    r.expect("a plan for another length", code(transform(&p, &good, &good)) == 2);
+    r.expect("too long a plan", code(plan(2147483649)) == 3);
+    r.expect("a share above 1", code(taper(Taper::Cosine(1.5), 8)) == 1);
+    r.expect("a share of NaN", code(taper(Taper::Cosine(NAN), 8)) == 1);
+    r.expect("a spectrum with a gap", code(periodogram(&gap, Taper::Flat, Trend::Mean)) == 1);
+    r.expect(
+        "a spectrum with an infinity",
+        code(periodogram(&infinite, Taper::Flat, Trend::Mean)) == 1,
+    );
+    r.expect("a spectrum of one value", code(periodogram(&one, Taper::Flat, Trend::Mean)) == 1);
+    let s = periodogram(&good, Taper::Flat, Trend::Mean)?;
+    let wide = [3usize, 2];
+    let fits = [3usize, 1];
+    r.expect("a window wider than the spectrum", code(smoothed(&s, &wide)) == 1);
+    r.expect("a window as wide as the spectrum", code(smoothed(&s, &fits)) == 0);
+    r.expect("an interval of 1", code(interval(&s, 1.0)) == 1);
+    let still = Segments { width: 4, step: 0 };
+    let long = Segments { width: 10, step: 1 };
+    r.expect("a step of 0", code(averaged(&good, still, Taper::Hann, Trend::Mean)) == 1);
+    r.expect("too wide a stretch", code(averaged(&good, long, Taper::Hann, Trend::Mean)) == 1);
+    r.expect("cycles with a gap", code(cycles(&gap, Noise::White, 0.05, 3)) == 1);
+    r.expect("cycles with an infinity", code(cycles(&infinite, Noise::White, 0.05, 3)) == 1);
+    r.expect("cycles of a constant", code(cycles(&same, Noise::White, 0.05, 3)) == 1);
+    r.expect("a level of NaN", code(cycles(&good, Noise::White, NAN, 3)) == 1);
+    r.expect("too many neighbours", code(cycles(&good, Noise::Local(4), 0.05, 3)) == 1);
+    r.expect("a test with a gap", code(fisher_test(&gap)) == 1);
+    r.expect("a test of a constant", code(fisher_test(&same)) == 1);
+    r.expect("a test", code(fisher_test(&good)) == 0);
+    r.expect("cycles", code(cycles(&good, Noise::White, 0.05, 3)) == 0);
+    r.expect("a share that is not one", !(fisher_p(1.5, 4) == fisher_p(1.5, 4)));
+    r.expect("no powers", !(fisher_p(0.5, 0) == fisher_p(0.5, 0)));
+    r.expect("a share above 1 of one power", !(share_p(1.5, 4) == share_p(1.5, 4)));
+    Ok(())
+}
+
+// Known models
+
+/// Print a name and a share or another number with four decimals.
+fn tell(name: &[u8], x: f64) -> Result<(), Error>
+    uses io, alloc
+{
+    let mut b = Buffer::new();
+    b.text(&name);
+    b.byte(32);
+    b.fixed(f64_floor(x * 10000.0 + 0.5) as% i64, 4);
+    print_line(b)
+}
+
+/// `x[i] = f x[i - 1] + e[i]` for normal `e`, after 300 steps from zero.
+fn autoregression(n: usize, f: f64, g: &mut Rng) -> Result<Vec<f64>, Error>
+    uses alloc
+{
+    let mut xs: Vec<f64> = vec_new();
+    let mut x = 0.0;
+    for i in 0..n +% 300 {
+        let e = normal(&mut g);
+        x = f * x + e;
+        if i >= 300 {
+            push(&mut xs, x)?;
+        }
+    }
+    Ok(xs)
+}
+
+/// The share of series without a cycle in which one is found at the level 0.05.
+fn alarms(name: &[u8], n: usize, f: f64, noise: Noise, rounds: usize) -> Result<f64, Error>
+    uses io, alloc
+{
+    let mut g = seeded(61 +% n as u64);
+    let mut found: usize = 0;
+    for _k in 0..rounds {
+        let xs = autoregression(n, f, &mut g)?;
+        let c = cycles(&xs, noise, 0.05, 1)?;
+        if c.found.len() > 0 {
+            found = found +% 1;
+        }
+    }
+    let share = found as% f64 / rounds as% f64;
+    tell(&name, share)?;
+    Ok(share)
+}
+
+/// `amplitude cos(2 pi (i / period - phase))` for each step.
+fn plant(xs: &mut [f64], period: f64, amplitude: f64, phase: f64) {
+    for i in 0..xs.len() {
+        xs[i] = xs[i] + amplitude * cos(6.283185307179586 * (i as% f64 / period - phase));
+    }
+}
+
+fn frequency_at(c: &Cycles, k: usize) -> f64 {
+    if k < c.found.len() { c.found[k].frequency } else { NAN }
+}
+
+/// Two cycles in white noise: how often both are found and no third, and the errors of their
+/// frequencies against the smallest standard deviation an unbiased estimate can have,
+/// `sqrt(6) s / (pi A n^1.5)`.
+fn planted(r: &mut Report, n: usize, rounds: usize) -> Result<(), Error>
+    uses io, alloc
+{
+    let mut g = seeded(67);
+    let mut both: usize = 0;
+    let mut more: usize = 0;
+    let mut first = 0.0;
+    let mut second = 0.0;
+    let size = n as% f64;
+    let base = 0.7796968012336761 / (size * f64_sqrt(size));
+    for _k in 0..rounds {
+        let mut xs = autoregression(n, 0.0, &mut g)?;
+        plant(&mut xs, 23.7, 1.5, 0.3);
+        plant(&mut xs, 9.1, 1.0, 0.8);
+        let c = cycles(&xs, Noise::White, 0.05, 6)?;
+        if c.found.len() > 2 {
+            more = more +% 1;
+        }
+        let a = (frequency_at(&c, 0) - 1.0 / 23.7) / (base / 1.5);
+        let b = (frequency_at(&c, 1) - 1.0 / 9.1) / base;
+        if f64_abs(a) < 6.0 && f64_abs(b) < 6.0 {
+            both = both +% 1;
+            first = first + a * a;
+            second = second + b * b;
+        }
+    }
+    let share = both as% f64 / rounds as% f64;
+    let extra = more as% f64 / rounds as% f64;
+    tell("  both found, within six standard deviations:", share)?;
+    tell("  a third found:", extra)?;
+    let u = f64_sqrt(first / both as% f64);
+    let v = f64_sqrt(second / both as% f64);
+    tell("  root mean square error of the first frequency, over the least possible:", u)?;
+    tell("  the same for the second:", v)?;
+    r.expect("both cycles", share > 0.98);
+    r.expect("no third cycle", extra < 0.08);
+    r.expect("the errors of the frequencies", u < 1.15 && v < 1.15);
+    Ok(())
+}
+
+/// The density of the autoregression at the frequency `f`.
+fn density(f: f64, a: f64) -> f64 {
+    2.0 / (1.0 + a * a - 2.0 * a * cos(6.283185307179586 * f))
+}
+
+fn covered(s: &Spectrum, a: f64, level: f64, from: usize, to: usize) -> Result<f64, Error> {
+    let i = interval(&s, level)?;
+    let mut inside: usize = 0;
+    let mut all: usize = 0;
+    for k in 0..s.power.len() {
+        if k >= from && k < to && k < s.frequencies.len() {
+            let d = density(s.frequencies[k], a);
+            all = all +% 1;
+            if s.power[k] * i.low <= d && d <= s.power[k] * i.high {
+                inside = inside +% 1;
+            }
+        }
+    }
+    Ok(inside as% f64 / all as% f64)
+}
+
+/// How often intervals with the level 0.95 contain the true density, for a series of 1024 steps.
+fn intervals(r: &mut Report, a: f64, rounds: usize) -> Result<(), Error>
+    uses io, alloc
+{
+    let mut g = seeded(71);
+    let mut raw = 0.0;
+    let mut wide = 0.0;
+    let mut mean = 0.0;
+    let mut both = 0.0;
+    let spans = [4usize, 6];
+    let few = [2usize];
+    for _k in 0..rounds {
+        let xs = autoregression(1024, a, &mut g)?;
+        let s = periodogram(&xs, Taper::Cosine(0.2), Trend::Mean)?;
+        let t = smoothed(&s, &spans)?;
+        let w = averaged(&xs, halves(128), Taper::Hann, Trend::Mean)?;
+        let v = smoothed(&w, &few)?;
+        raw = raw + covered(&s, a, 0.95, 12, 500)?;
+        wide = wide + covered(&t, a, 0.95, 12, 500)?;
+        mean = mean + covered(&w, a, 0.95, 4, 60)?;
+        both = both + covered(&v, a, 0.95, 4, 60)?;
+    }
+    let m = rounds as% f64;
+    tell("  one transform:", raw / m)?;
+    tell("  smoothed over half widths of 4 and 6:", wide / m)?;
+    tell("  averaged over stretches of 128 with a taper of Hann:", mean / m)?;
+    tell("  the same, smoothed over a half width of 2:", both / m)?;
+    r.expect("the interval of one transform", raw / m > 0.94 && raw / m < 0.96);
+    r.expect("the interval when smoothed", wide / m > 0.93 && wide / m < 0.97);
+    r.expect("the interval when averaged", mean / m > 0.93 && mean / m < 0.97);
+    r.expect("the interval when averaged and smoothed", both / m > 0.92 && both / m < 0.98);
+    Ok(())
+}
+
+fn apart(xs: &[f64], ys: &[f64]) -> f64 {
+    let mut s = 0.0;
+    let mut t = 0.0;
+    for i in 0..xs.len() {
+        if i < ys.len() {
+            s = s + (xs[i] - ys[i]) * (xs[i] - ys[i]);
+            t = t + xs[i] * xs[i];
+        }
+    }
+    f64_sqrt(s / t)
+}
+
+/// Forth and back again for long series.
+fn round_trips(r: &mut Report) -> Result<(), Error>
+    uses io, alloc
+{
+    let sizes = [65536usize, 100000, 59049, 99991, 131071, 262144, 1000000, 1000003];
+    let mut g = seeded(73);
+    for k in 0..8usize {
+        let n = sizes[k];
+        let xs = autoregression(n, 0.0, &mut g)?;
+        let t = fourier_real(&xs)?;
+        let back = inverse_fourier(&t.re, &t.im)?;
+        let e = apart(&xs, &back.re);
+        let mut b = Buffer::new();
+        b.text("  ");
+        b.uint(n as u64);
+        b.text(" steps, relative error in units of 2^-53:");
+        print_line(b)?;
+        tell("   ", e * 9007199254740992.0)?;
+        r.expect("the way back", e < 4e-15);
+    }
+    Ok(())
+}
+
+fn title(text: &[u8])
+    uses io
+{
+    print_bytes(&text);
+    println();
+}
+
+fn checks(r: &mut Report) -> Result<(), Error>
+    uses io, alloc
+{
+    refusals(&mut r)?;
+    title("transforms and their inverses");
+    round_trips(&mut r)?;
+    let rounds: usize = 20000;
+    title("series of independent values in which a cycle is found at the level 0.05");
+    let a = alarms("  n = 50:", 50, 0.0, Noise::White, rounds)?;
+    let b = alarms("  n = 101:", 101, 0.0, Noise::White, rounds)?;
+    let c = alarms("  n = 500:", 500, 0.0, Noise::White, rounds)?;
+    let d = alarms("  n = 500, 8 neighbours on each side:", 500, 0.0, Noise::Local(8), rounds)?;
+    r.expect("Fisher's test, n = 50", a > 0.044 && a < 0.056);
+    r.expect("Fisher's test, n = 101", b > 0.044 && b < 0.056);
+    r.expect("Fisher's test, n = 500", c > 0.044 && c < 0.056);
+    r.expect("the test against neighbours", d > 0.035 && d < 0.056);
+    title("the same for an autoregression with the coefficient 0.5, n = 500");
+    let e = alarms("  against white noise:", 500, 0.5, Noise::White, rounds)?;
+    let f = alarms("  8 neighbours on each side:", 500, 0.5, Noise::Local(8), rounds)?;
+    r.expect("noise with a memory passes for a cycle", e > 0.3);
+    r.expect("the test against neighbours", f < 0.07);
+    title("with the coefficient 0.9");
+    let h = alarms("  8 neighbours on each side:", 500, 0.9, Noise::Local(8), rounds)?;
+    r.expect("the test against neighbours", h < 0.2);
+    title("two cycles in noise with the deviation 1, n = 400, 5,000 series");
+    title("periods 23.7 and 9.1, amplitudes 1.5 and 1");
+    planted(&mut r, 400, 5000)?;
+    title("0.95 intervals around the density, n = 1024, 1,000 independent series");
+    intervals(&mut r, 0.0, 1000)?;
+    title("the same for an autoregression with the coefficient 0.5");
+    intervals(&mut r, 0.5, 1000)
+}

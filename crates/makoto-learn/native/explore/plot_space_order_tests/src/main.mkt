@@ -1,0 +1,332 @@
+mod ml_buffer;
+mod ml_check;
+mod ml_draw;
+mod ml_error;
+mod ml_files;
+mod ml_geometry;
+mod ml_random;
+mod ml_real;
+mod ml_space_bins;
+mod ml_space_cut;
+mod ml_space_facet;
+mod ml_space_order;
+mod ml_space_relation;
+mod ml_space_sight;
+mod ml_space_strand;
+mod ml_space_tear;
+mod ml_trig;
+mod ml_vec;
+mod scenes;
+
+use ml_buffer::Buffer;
+use ml_check::Report;
+use ml_draw::{chance, uniform_between};
+use ml_error::{Error, status};
+use ml_files::{argument, write_file};
+use ml_random::{Rng, below, seeded};
+use ml_space_facet::{Facets, NOBODY, Place, add, corner_at, no_facets, place};
+use ml_space_order::{Order, ordered};
+use ml_space_sight::{Screen, screen, sight, stretches};
+use ml_space_strand::{Dot, Layers, Stroke, Strokes, Thread, layered};
+use ml_vec::push;
+use scenes::{Scene3, bits, scene};
+
+/// Order the facets of seeded scenes, look for hidden points and lines in them, and order lines and dots. The
+/// results go into the folder that argument 1 names, where `verify.py` compares them with a store of depths. Without
+/// a folder, print a few small ones, for the comparison of the interpreter with native code.
+fn main() -> u8
+    uses io, env, fs, alloc
+{
+    let mut r = Report::new();
+    let folder = argument(1);
+    let done = match folder {
+        Ok(f) => all(&mut r, &f),
+        Err(_) => few(),
+    };
+    if let Err(e) = done {
+        print_str("error ");
+        print_uint(status(e) as u64);
+        println();
+        return status(e);
+    }
+    refusals(&mut r);
+    r.finish()
+}
+
+/// How many scenes and how many drawings of lines there are.
+const SCENES: u64 = 450;
+const DRAWINGS: u64 = 300;
+
+fn all(r: &mut Report, folder: &[u8]) -> Result<(), Error>
+    uses io, fs, alloc
+{
+    let mut b = Buffer::new();
+    for n in 0..SCENES {
+        let wrong = one_scene(&mut b, n)?;
+        r.expect("no pair is painted in the wrong order", wrong == 0);
+    }
+    save(&folder, "scenes.txt", b)?;
+    let mut c = Buffer::new();
+    for n in 0..DRAWINGS {
+        drawing(&mut c, n)?;
+    }
+    save(&folder, "strokes.txt", c)
+}
+
+fn few() -> Result<(), Error>
+    uses io, alloc
+{
+    let mut b = Buffer::new();
+    let chosen = [2u64, 1, 11, 6];
+    for i in 0..4usize {
+        let wrong = one_scene(&mut b, chosen[i])?;
+    }
+    drawing(&mut b, 3)?;
+    let text = b.finish()?;
+    print_bytes(&text);
+    Ok(())
+}
+
+fn save(folder: &[u8], name: &[u8], text: Buffer) -> Result<(), Error>
+    uses fs, alloc
+{
+    let mut b = Buffer::new();
+    b.text(&folder);
+    b.byte(47);
+    b.text(&name);
+    let path = b.finish()?;
+    let bytes = text.finish()?;
+    write_file(&path, &bytes)?;
+    Ok(())
+}
+
+fn count(b: &mut Buffer, n: usize)
+    uses alloc
+{
+    b.uint(n as u64);
+    b.byte(32);
+}
+
+fn three(b: &mut Buffer, p: Place)
+    uses alloc
+{
+    bits(&mut b, p.x);
+    bits(&mut b, p.y);
+    bits(&mut b, p.z);
+}
+
+/// Order one scene and return how many pairs are wrong.
+fn one_scene(b: &mut Buffer, n: u64) -> Result<usize, Error>
+    uses alloc
+{
+    let mut s = scene(n)?;
+    let facets = mem_replace(&mut s.facets, no_facets());
+    let o = ordered(facets)?;
+    b.text("s ");
+    b.uint(n);
+    b.byte(32);
+    count(&mut b, s.count);
+    count(&mut b, s.thin);
+    count(&mut b, o.crossings);
+    count(&mut b, o.circles);
+    count(&mut b, o.wrong);
+    b.byte(10);
+    b.text(&s.given.data);
+    for i in 0..o.turns.len() {
+        part(&mut b, &o, i);
+    }
+    let mut see = screen(&o)?;
+    let mut r = seeded(n +% 77);
+    for i in 0..40u64 {
+        let p = random_place(&mut r);
+        point(&mut b, &o, &see, p);
+    }
+    for i in 0..12u64 {
+        let p = random_place(&mut r);
+        let q = random_place(&mut r);
+        segment(&mut b, &o, &mut see, p, q)?;
+    }
+    Ok(o.wrong)
+}
+
+fn random_place(r: &mut Rng) -> Place {
+    let x = uniform_between(&mut r, 40.0, 260.0);
+    let y = uniform_between(&mut r, 40.0, 260.0);
+    let z = uniform_between(&mut r, -100.0, 100.0);
+    place(x, y, z)
+}
+
+/// The facet painted at place `i`: its source, its sides, whether its mate follows, and its corners.
+fn part(b: &mut Buffer, o: &Order, i: usize)
+    uses alloc
+{
+    if i >= o.turns.len() {
+        return;
+    }
+    let k = o.turns[i];
+    if k >= o.facets.all.len() {
+        return;
+    }
+    let f = o.facets.all[k];
+    b.text("o ");
+    count(&mut b, f.source);
+    count(&mut b, f.sides as usize);
+    let next: usize = i +% 1;
+    let mut follows = false;
+    if next < o.turns.len() {
+        follows = o.turns[next] == f.mate && f.mate != NOBODY;
+    }
+    count(&mut b, if follows { 1 } else { 0 });
+    for j in 0..f.count {
+        three(&mut b, corner_at(&o.facets.corners, f.first +% j));
+    }
+    b.byte(10);
+}
+
+const LIFT: f64 = 0.5;
+
+fn point(b: &mut Buffer, o: &Order, s: &Screen, p: Place)
+    uses alloc
+{
+    let v = sight(&o, &s, p, LIFT);
+    b.text("p ");
+    three(&mut b, p);
+    count(&mut b, if v.hidden { 1 } else { 0 });
+    count(&mut b, v.slot);
+    b.byte(10);
+}
+
+fn segment(b: &mut Buffer, o: &Order, s: &mut Screen, p: Place, q: Place) -> Result<(), Error>
+    uses alloc
+{
+    let v = stretches(&o, &mut s, p, q, LIFT)?;
+    b.text("l ");
+    three(&mut b, p);
+    three(&mut b, q);
+    for i in 0..v.len() {
+        bits(&mut b, v[i].from);
+        bits(&mut b, v[i].to);
+        count(&mut b, if v[i].hidden { 1 } else { 0 });
+        count(&mut b, v[i].slot);
+    }
+    b.byte(10);
+    Ok(())
+}
+
+/// Order a few random lines and dots. Of every third drawing, two lines have a common look, and dots lie on
+/// the corners of a line.
+fn drawing(b: &mut Buffer, n: u64) -> Result<(), Error>
+    uses alloc
+{
+    let mut r = seeded(n +% 5000);
+    let mut s = Strokes { places: vec_new(), threads: vec_new(), dots: vec_new() };
+    let lines_more = below(&mut r, 5);
+    let lines: usize = 2 +% lines_more as% usize;
+    b.text("d ");
+    b.uint(n);
+    b.byte(10);
+    for i in 0..lines {
+        let first = s.places.len();
+        let corners_more = below(&mut r, 9);
+        let corners: usize = 2 +% corners_more as% usize;
+        for k in 0..corners {
+            let corner = random_place(&mut r);
+            push(&mut s.places, corner)?;
+        }
+        let look: usize = if n % 3 == 0 && i == 1 { 0 } else { i };
+        let slot_drawn = below(&mut r, 2);
+        let slot: usize = slot_drawn as% usize;
+        push(&mut s.threads, Thread { first: first, count: corners, look: look, slot: slot })?;
+        b.text("t ");
+        count(&mut b, look);
+        count(&mut b, slot);
+        for k in 0..corners {
+            three(&mut b, corner_at(&s.places, first +% k));
+        }
+        b.byte(10);
+    }
+    let dots = below(&mut r, 12);
+    for i in 0..dots {
+        let mut p = random_place(&mut r);
+        if n % 3 == 0 && s.places.len() > 0 {
+            let k_drawn = below(&mut r, s.places.len() as u64);
+            let k: usize = k_drawn as% usize;
+            p = corner_at(&s.places, k);
+        }
+        let reach = uniform_between(&mut r, 2.0, 15.0);
+        let slot_drawn = below(&mut r, 2);
+        let slot: usize = slot_drawn as% usize;
+        push(&mut s.dots, Dot { at: p, reach: reach, slot: slot })?;
+        b.text("c ");
+        count(&mut b, slot);
+        three(&mut b, p);
+        bits(&mut b, reach);
+        b.byte(10);
+    }
+    let l = layered(s)?;
+    strokes(&mut b, &l);
+    Ok(())
+}
+
+fn strokes(b: &mut Buffer, l: &Layers)
+    uses alloc
+{
+    for i in 0..l.turns.len() {
+        let slot = l.turns[i].slot;
+        match l.turns[i].stroke {
+            Stroke::Part { thread, first, count } => {
+                b.text("w ");
+                b.uint(slot as u64);
+                b.byte(32);
+                b.uint(thread as u64);
+                b.byte(32);
+                for k in 0..count {
+                    three(&mut b, corner_at(&l.places, first +% k));
+                }
+            }
+            Stroke::Dot(k) => {
+                b.text("m ");
+                b.uint(slot as u64);
+                b.byte(32);
+                b.uint(k as u64);
+            }
+        }
+        b.byte(10);
+    }
+}
+
+/// What a caller must not give comes back as an error.
+fn refusals(r: &mut Report)
+    uses io, alloc
+{
+    let mut f = no_facets();
+    let two = [place(0.0, 0.0, 0.0), place(1.0, 0.0, 0.0)];
+    let a = add(&mut f, &two, 0, 0, false);
+    r.expect("two corners are refused", is(a, Error::Shape));
+    let many = [place(0.0, 0.0, 0.0); 17];
+    let b = add(&mut f, &many, 0, 0, false);
+    r.expect("seventeen corners are refused", is(b, Error::Shape));
+    let bad = [place(0.0, 0.0, 0.0), place(1.0, 0.0, 0.0), place(0.0, 0.0 / 0.0, 0.0)];
+    let c = add(&mut f, &bad, 0, 0, false);
+    r.expect("a NaN is refused", is(c, Error::Domain));
+    let flat = [place(0.0, 0.0, 0.0), place(1.0, 0.0, 5.0), place(2.0, 0.0, 9.0)];
+    let d = add(&mut f, &flat, 0, 0, false);
+    let kept = match d {
+        Ok(k) => k,
+        Err(_) => true,
+    };
+    r.expect("a facet seen from its edge is left out", !kept && f.all.len() == 0);
+    let e = ordered(f);
+    let empty = match e {
+        Ok(o) => o.turns.len() == 0 && o.wrong == 0,
+        Err(_) => false,
+    };
+    r.expect("nothing has an order", empty);
+}
+
+fn is(x: Result<bool, Error>, e: Error) -> bool {
+    match x {
+        Ok(_) => false,
+        Err(f) => f == e,
+    }
+}

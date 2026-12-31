@@ -1,0 +1,293 @@
+use ml_linalg::{negate, points_down};
+use ml_manifold_lanczos::{Operator, largest};
+use ml_matrix_cells::copy;
+use ml_neighbors::is_linked;
+use ml_sum::sum;
+use ml_vec::{extend, filled, push};
+use ml_vector::norm;
+
+/// The power of `(I + A) / 2`.
+const POWER: usize = 16;
+
+/// `((I + A) / 2)^16` for the weights `ws`, where `roots[i]` is `1 / sqrt(d_i)`.
+struct Walk {
+    offsets: Vec<usize>,
+    indices: Vec<usize>,
+    ws: Vec<f64>,
+    n: usize,
+}
+
+/// `sum ws[t] x[list[t]]`.
+fn gather(list: &[usize], ws: &[f64], x: &[f64]) -> f64 {
+    let mut s = 0.0;
+    if ws.len() != list.len() {
+        return s;
+    }
+    for t in 0..list.len() {
+        let j = list[t];
+        if j < x.len() {
+            s = s + ws[t] * x[j];
+        }
+    }
+    s
+}
+
+/// `y = A x` for a table in compressed rows.
+fn product_rows(offsets: &[usize], indices: &[usize], ws: &[f64], x: &[f64], y: &mut [f64])
+    ensures y.len() == old(y).len()
+{
+    if offsets.len() == 0 || offsets.len() - 1 != y.len() || ws.len() != indices.len() {
+        return;
+    }
+    for i in 0..y.len()
+        invariant y.len() == old(y).len() && offsets.len() == y.len() + 1
+        invariant ws.len() == indices.len()
+    {
+        let from = offsets[i];
+        let end = offsets[i + 1];
+        if from <= end && end <= indices.len() {
+            y[i] = gather(&indices[from..end], &ws[from..end], &x);
+        }
+    }
+}
+
+/// `x = (x + y) / 2`.
+fn halve(x: &mut [f64], y: &[f64])
+    ensures x.len() == old(x).len()
+{
+    for i in 0..x.len()
+        invariant x.len() == old(x).len()
+    {
+        if i < y.len() {
+            x[i] = 0.5 * (x[i] + y[i]);
+        }
+    }
+}
+
+impl Operator for Walk {
+    fn apply(&self, x: &[f64], y: &mut [f64]) -> Result<(), Error>
+        uses alloc
+    {
+        let mut z = filled(y.len(), 0.0)?;
+        copy(&x, &mut y);
+        for _k in 0..POWER
+            invariant y.len() == old(y).len()
+        {
+            product_rows(&self.offsets, &self.indices, &self.ws, &y, &mut z);
+            halve(&mut y, &z);
+        }
+        Ok(())
+    }
+}
+
+fn usable(ws: &[f64]) -> bool {
+    for t in 0..ws.len() {
+        if !(ws[t] > 0.0 && ws[t] <= 1.7976931348623157e308) {
+            return false;
+        }
+    }
+    true
+}
+
+/// The sum of each row, compensated.
+fn degrees(g: &Links, n: usize) -> Result<Vec<f64>, Error>
+    uses alloc
+{
+    let mut out: Vec<f64> = vec_new();
+    for i in 0..n {
+        if i >= g.offsets.len() || g.offsets.len() - i < 2 {
+            return Err(Error::Shape);
+        }
+        let from = g.offsets[i];
+        let end = g.offsets[i + 1];
+        if from > end || end > g.distances.len() {
+            return Err(Error::Shape);
+        }
+        let d = sum(&g.distances[from..end]);
+        if !(d > 0.0 && d <= 1.7976931348623157e308) {
+            return Err(Error::Domain);
+        }
+        push(&mut out, d)?;
+    }
+    Ok(out)
+}
+
+/// `ws[t] / (sqrt(d_i) sqrt(d_j))` for every entry.
+fn normalized(g: &Links, roots: &[f64], out: &mut [f64])
+    ensures out.len() == old(out).len()
+{
+    if g.offsets.len() == 0 {
+        return;
+    }
+    for i in 0..g.offsets.len() - 1
+        invariant out.len() == old(out).len()
+    {
+        for t in g.offsets[i]..later(g.offsets[i], g.offsets[i + 1])
+            invariant out.len() == old(out).len()
+        {
+            if t < out.len() && t < g.indices.len() && t < g.distances.len() {
+                let j = g.indices[t];
+                if i < roots.len() && j < roots.len() {
+                    out[t] = g.distances[t] / (roots[i] * roots[j]);
+                }
+            }
+        }
+    }
+}
+
+fn later(a: usize, b: usize) -> usize
+    ensures result >= a
+{
+    if a < b { b } else { a }
+}
+
+fn roots_of(ds: &[f64]) -> Result<Vec<f64>, Error>
+    uses alloc
+{
+    let mut out: Vec<f64> = vec_new();
+    for i in 0..ds.len() {
+        push(&mut out, f64_sqrt(ds[i]))?;
+    }
+    Ok(out)
+}
+
+/// The unit vector along the roots.
+fn trivial(roots: &[f64]) -> Result<Vec<f64>, Error>
+    uses alloc
+{
+    let size = norm(&roots);
+    let mut out: Vec<f64> = vec_new();
+    for i in 0..roots.len() {
+        push(&mut out, roots[i] / size)?;
+    }
+    Ok(out)
+}
+
+/// The eigenvalue that belongs to `f`, by the formula of the specification.
+fn quotient(g: &Links, ds: &[f64], f: &[f64]) -> f64 {
+    let mut top = 0.0;
+    let mut under = 0.0;
+    if g.offsets.len() == 0 {
+        return 0.0;
+    }
+    for i in 0..g.offsets.len() - 1 {
+        if i < f.len() && i < ds.len() {
+            under = under + ds[i] * f[i] * f[i];
+            for t in g.offsets[i]..later(g.offsets[i], g.offsets[i + 1]) {
+                if t < g.indices.len() && t < g.distances.len() {
+                    let j = g.indices[t];
+                    if j < f.len() && j < i {
+                        let v = f[i] - f[j];
+                        top = top + g.distances[t] * v * v;
+                    }
+                }
+            }
+        }
+    }
+    top / under
+}
+
+/// The norm of `A u - (1 - value) u`.
+fn miss(w: &Walk, u: &[f64], value: f64) -> Result<f64, Error>
+    uses alloc
+{
+    let mut y = filled(u.len(), 0.0)?;
+    product_rows(&w.offsets, &w.indices, &w.ws, &u, &mut y);
+    take_off(&mut y, 1.0 - value, &u);
+    Ok(norm(&y))
+}
+
+fn take_off(y: &mut [f64], a: f64, u: &[f64])
+    ensures y.len() == old(y).len()
+{
+    for i in 0..y.len()
+        invariant y.len() == old(y).len()
+    {
+        if i < u.len() {
+            y[i] = y[i] - a * u[i];
+        }
+    }
+}
+
+/// `f` from the unit vector `u`, with its sign and scale.
+fn spread(u: &[f64], roots: &[f64], size: f64) -> Result<Vec<f64>, Error>
+    uses alloc
+{
+    let mut f: Vec<f64> = vec_new();
+    for i in 0..u.len() {
+        if i < roots.len() {
+            push(&mut f, u[i] * size / roots[i])?;
+        }
+    }
+    if points_down(&f) {
+        negate(&mut f);
+    }
+    Ok(f)
+}
+
+fn part(v: &[f64], at: usize, n: usize) -> Result<Vec<f64>, Error>
+    uses alloc
+{
+    if at > v.len() || v.len() - at < n {
+        return Err(Error::Shape);
+    }
+    ml_vec::copied::<f64>(&v[at..at + n])
+}
+
+fn walk_of(g: &Links, roots: &[f64], n: usize) -> Result<Walk, Error>
+    uses alloc
+{
+    let mut ws = filled(g.distances.len(), 0.0)?;
+    normalized(&g, &roots, &mut ws);
+    Ok(
+        Walk {
+            offsets: ml_vec::copied::<usize>(&g.offsets)?,
+            indices: ml_vec::copied::<usize>(&g.indices)?,
+            ws: ws,
+            n: n,
+        },
+    )
+}
+
+pub fn harmonics(g: &Links, count: usize, effort: Effort, r: &mut Rng) -> Result<Harmonics, Error> {
+    if g.offsets.len() == 0 {
+        return Err(Error::Shape);
+    }
+    let n = g.offsets.len() - 1;
+    if !is_linked(&g, n) {
+        return Err(Error::Shape);
+    }
+    let mut out = Harmonics {
+        values: vec_new(),
+        vectors: vec_new(),
+        residual: 0.0,
+        products: 0,
+        converged: true,
+    };
+    if n < 2 || count == 0 {
+        return Ok(out);
+    }
+    if !usable(&g.distances) {
+        return Err(Error::Domain);
+    }
+    let ds = degrees(&g, n)?;
+    let roots = roots_of(&ds)?;
+    let w = walk_of(&g, &roots, n)?;
+    let known = trivial(&roots)?;
+    let e = largest(&w, n, count, &known, effort, &mut r)?;
+    let size = f64_sqrt(sum(&ds));
+    out.products = e.products;
+    out.converged = e.converged;
+    for a in 0..e.values.len() {
+        let u = part(&e.vectors, a *% n, n)?;
+        let f = spread(&u, &roots, size)?;
+        let value = quotient(&g, &ds, &f);
+        let wrong = miss(&w, &u, value)?;
+        if wrong > out.residual {
+            out.residual = wrong;
+        }
+        push(&mut out.values, value)?;
+        extend(&mut out.vectors, &f)?;
+    }
+    Ok(out)
+}

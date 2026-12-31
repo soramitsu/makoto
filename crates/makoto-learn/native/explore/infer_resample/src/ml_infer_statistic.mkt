@@ -1,0 +1,105 @@
+use ml_infer_spread::{common_unit, spread, squared_error};
+use ml_real::{INFINITY, NAN, power_of_two};
+use ml_stats::{Estimate, extent};
+use ml_stats_moments::{mean, standard_deviation};
+use ml_stats_pearson::{covariance, pearson};
+use ml_stats_quantile::median;
+use ml_stats_sums::difference;
+use ml_sum::{pair_add, pair_div, pair_sqrt};
+
+/// A NaN in place of an error about the data.
+fn or_nan(r: Result<f64, Error>) -> Result<f64, Error> {
+    match r {
+        Ok(x) => Ok(x),
+        Err(e) => match e {
+            Error::Domain => Ok(NAN),
+            _ => Err(e),
+        },
+    }
+}
+
+impl Statistic for Mean {
+    fn of(&mut self, xs: &[f64]) -> Result<f64, Error>
+        uses alloc
+    {
+        or_nan(mean(&xs))
+    }
+}
+
+impl Statistic for Median {
+    fn of(&mut self, xs: &[f64]) -> Result<f64, Error>
+        uses alloc
+    {
+        or_nan(median(&xs))
+    }
+}
+
+impl Statistic for Deviation {
+    fn of(&mut self, xs: &[f64]) -> Result<f64, Error>
+        uses alloc
+    {
+        or_nan(standard_deviation(&xs, Estimate::Sample))
+    }
+}
+
+impl PairStatistic for Correlation {
+    fn of_pairs(&mut self, xs: &[f64], ys: &[f64]) -> Result<f64, Error>
+        uses alloc
+    {
+        or_nan(pearson(&xs, &ys))
+    }
+}
+
+impl PairStatistic for Slope {
+    fn of_pairs(&mut self, xs: &[f64], ys: &[f64]) -> Result<f64, Error>
+        uses alloc
+    {
+        let both = or_nan(covariance(&xs, &ys, Estimate::Population))?;
+        let first = or_nan(covariance(&xs, &xs, Estimate::Population))?;
+        Ok(if first > 0.0 { both / first } else { NAN })
+    }
+}
+
+impl TwoSampleStatistic for MeanDifference {
+    fn of_two(&mut self, xs: &[f64], ys: &[f64]) -> Result<f64, Error>
+        uses alloc
+    {
+        Ok(or_nan(mean(&xs))? - or_nan(mean(&ys))?)
+    }
+}
+
+impl TwoSampleStatistic for MedianDifference {
+    fn of_two(&mut self, xs: &[f64], ys: &[f64]) -> Result<f64, Error>
+        uses alloc
+    {
+        Ok(or_nan(median(&xs))? - or_nan(median(&ys))?)
+    }
+}
+
+/// The difference of the means over its standard error, with the error of one rounding.
+fn studentized(xs: &[f64], ys: &[f64]) -> Result<f64, Error> {
+    if xs.len() < 2 || ys.len() < 2 {
+        return Ok(NAN);
+    }
+    let a = extent(&xs)?;
+    let b = extent(&ys)?;
+    let unit = common_unit(a, if f64_abs(b.low) > f64_abs(b.high) { b.low } else { b.high });
+    let factor = power_of_two(0 -% unit);
+    let first = spread(&xs, factor);
+    let second = spread(&ys, factor);
+    let d = difference(first.mean, second.mean);
+    let v = pair_add(squared_error(first), squared_error(second));
+    if !(v.hi > 0.0) {
+        return Ok(if d.hi > 0.0 { INFINITY } else { if d.hi < 0.0 { -INFINITY } else { NAN } });
+    }
+    let t = pair_div(d, pair_sqrt(v));
+    Ok(t.hi + t.lo)
+}
+
+impl TwoSampleStatistic for Studentized {
+    fn of_two(&mut self, xs: &[f64], ys: &[f64]) -> Result<f64, Error>
+        uses alloc
+    {
+        or_nan(studentized(&xs, &ys))
+    }
+}

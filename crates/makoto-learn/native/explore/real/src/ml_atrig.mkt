@@ -1,0 +1,204 @@
+use ml_real::{NAN, copy_sign, frexp, is_negative, ldexp};
+use ml_sum::{Pair, fast_two_sum, pair_div, two_square, two_sum};
+
+/// `2^-27`. Below it `x - x^3 / 3` and `x + x^3 / 6` are within a fifth of a unit of `x`.
+const TINY: f64 = 7.450580596923828e-9;
+
+/// `2^60`. Quotients beyond it, or below its inverse, need no arc tangent.
+const HUGE: f64 = 1152921504606846976.0;
+
+const PI: f64 = 3.141592653589793;
+const PI_REST: f64 = 1.2246467991473532e-16;
+const HALF_PI: f64 = 1.5707963267948966;
+const HALF_PI_REST: f64 = 6.123233995736766e-17;
+const QUARTER_PI: f64 = 0.7853981633974483;
+const QUARTER_PI_REST: f64 = 3.061616997868383e-17;
+const ATAN_HALF: f64 = 0.4636476090008061;
+const ATAN_HALF_REST: f64 = 2.2698777452961687e-17;
+const ATAN_1_5: f64 = 0.982793723247329;
+const ATAN_1_5_REST: f64 = 1.3903311031230998e-17;
+
+// atan t = t + t z (A1 + A2 z + ..) with z = t^2. The fit is within 2^-65 of t.
+const A1: f64 = -0.3333333333333333;
+const A2: f64 = 0.1999999999999927;
+const A3: f64 = -0.1428571428561385;
+const A4: f64 = 0.11111111104132877;
+const A5: f64 = -0.09090908804453555;
+const A6: f64 = 0.07692300118051448;
+const A7: f64 = -0.06666530903749543;
+const A8: f64 = 0.058806532138466275;
+const A9: f64 = -0.05248069938893421;
+const A10: f64 = 0.04666710747598671;
+const A11: f64 = -0.03925051559503189;
+const A12: f64 = 0.027080585052619628;
+const A13: f64 = -0.010801809975135948;
+
+// asin t = t + t z (G1 + G2 z + ..) with z = t^2. The fit is within 2^-63 of t.
+const G1: f64 = 0.1666666666666666;
+const G2: f64 = 0.07500000000002403;
+const G3: f64 = 0.04464285713979445;
+const G4: f64 = 0.030381944639967372;
+const G5: f64 = 0.02237215173080503;
+const G6: f64 = 0.017352942934970066;
+const G7: f64 = 0.01396190393313402;
+const G8: f64 = 0.011585699815812183;
+const G9: f64 = 0.009483752447297829;
+const G10: f64 = 0.010011423533881042;
+const G11: f64 = 0.0006743145809571681;
+const G12: f64 = 0.02484808374828448;
+const G13: f64 = -0.026182665786003565;
+const G14: f64 = 0.033665596144626574;
+
+/// `atan(t) - t` for `|t| <= 7/16`.
+fn atan_tail(t: f64) -> f64 {
+    let z = t * t;
+    let w = z * z;
+    let v = w * w;
+    let low = (A1 + z * A2) + w * (A3 + z * A4);
+    let mid = (A5 + z * A6) + w * (A7 + z * A8);
+    let high = (A9 + z * A10) + w * (A11 + z * A12);
+    t * (z * (low + v * (mid + v * (high + v * A13))))
+}
+
+/// `asin(t) - t` for `|t| <= 1/2`, from `t` and its square.
+fn asin_tail(t: f64, z: f64) -> f64 {
+    let w = z * z;
+    let v = w * w;
+    let low = (G1 + z * G2) + w * (G3 + z * G4);
+    let mid = (G5 + z * G6) + w * (G7 + z * G8);
+    let high = (G9 + z * G10) + w * (G11 + z * G12);
+    t * (z * (low + v * (mid + v * (high + v * (G13 + z * G14)))))
+}
+
+/// `center + atan(top / bottom)` as a leading part and a rest.
+fn turned(center: Pair, top: Pair, bottom: Pair) -> Pair {
+    let t = pair_div(top, bottom);
+    let s = fast_two_sum(center.hi, t.hi);
+    // The derivative of the arc tangent is 1 - t^2 + ..
+    let rest = (t.lo - t.lo * (t.hi * t.hi)) + atan_tail(t.hi);
+    Pair { hi: s.hi, lo: s.lo + (center.lo + rest) }
+}
+
+/// The angle of the point `(x, y)` with both coordinates positive and far from the limits of
+/// the exponent.
+fn angle(y: f64, x: f64) -> Pair {
+    let q = 16.0 * y;
+    if q < 7.0 * x {
+        return turned(Pair { hi: 0.0, lo: 0.0 }, Pair { hi: y, lo: 0.0 }, Pair { hi: x, lo: 0.0 });
+    }
+    if q < 11.0 * x {
+        let center = Pair { hi: ATAN_HALF, lo: ATAN_HALF_REST };
+        return turned(center, two_sum(y, -0.5 * x), two_sum(x, 0.5 * y));
+    }
+    if q < 19.0 * x {
+        let center = Pair { hi: QUARTER_PI, lo: QUARTER_PI_REST };
+        return turned(center, two_sum(y, -x), two_sum(x, y));
+    }
+    if q < 39.0 * x {
+        let center = Pair { hi: ATAN_1_5, lo: ATAN_1_5_REST };
+        let a = two_sum(y, -x);
+        let b = two_sum(a.hi, -0.5 * x);
+        let c = two_sum(x, y);
+        let d = two_sum(c.hi, 0.5 * y);
+        return turned(center, fast_two_sum(b.hi, b.lo + a.lo), fast_two_sum(d.hi, d.lo + c.lo));
+    }
+    let center = Pair { hi: HALF_PI, lo: HALF_PI_REST };
+    turned(center, Pair { hi: -x, lo: 0.0 }, Pair { hi: y, lo: 0.0 })
+}
+
+pub fn atan(x: f64) -> f64 {
+    let a = f64_abs(x);
+    if a < 0.4375 {
+        return if a < TINY { x } else { x + atan_tail(x) };
+    }
+    if x != x {
+        return x;
+    }
+    if a > HUGE {
+        return copy_sign(HALF_PI, x);
+    }
+    let p = angle(a, 1.0);
+    copy_sign(p.hi + p.lo, x)
+}
+
+pub fn atan2(y: f64, x: f64) -> f64 {
+    if x != x || y != y {
+        return NAN;
+    }
+    copy_sign(upper_angle(f64_abs(y), x), y)
+}
+
+/// The angle from 0 to `pi` of the point `(x, y)` with `y >= 0`.
+fn upper_angle(y: f64, x: f64) -> f64 {
+    let a = f64_abs(x);
+    let left: bool = is_negative(x);
+    if a == y && (y == 0.0 || y - y != 0.0) {
+        // The corners: both zero, which counts as the axis of `x`, or both infinite.
+        if y == 0.0 {
+            return if left { PI } else { 0.0 };
+        }
+        return if left { 3.0 * QUARTER_PI } else { QUARTER_PI };
+    }
+    // Divisions by a zero or of an infinity are right here, and none of a NaN is left.
+    let q = y / a;
+    if q > HUGE {
+        return HALF_PI;
+    }
+    if q < 1.0 / HUGE {
+        return if left { PI } else { q };
+    }
+    let larger = if a > y { a } else { y };
+    let mut p = Pair { hi: 0.0, lo: 0.0 };
+    if larger > 1e200 || larger < 1e-200 {
+        let e: i32 = 0 -% frexp(larger).exponent;
+        p = angle(ldexp(y, e), ldexp(a, e));
+    } else {
+        p = angle(y, a);
+    }
+    if left {
+        let s = fast_two_sum(PI, -p.hi);
+        return s.hi + (s.lo + (PI_REST - p.lo));
+    }
+    p.hi + p.lo
+}
+
+/// `asin(sqrt(z))` for `z` from 0 to 1/4.
+fn asin_root(z: f64) -> Pair {
+    if z == 0.0 {
+        return Pair { hi: 0.0, lo: 0.0 };
+    }
+    let s = f64_sqrt(z);
+    let q = two_square(s);
+    let c = ((z - q.hi) - q.lo) / (2.0 * s);
+    Pair { hi: s, lo: c + asin_tail(s, z) }
+}
+
+pub fn asin(x: f64) -> f64 {
+    let a = f64_abs(x);
+    if a <= 0.5 {
+        return if a < TINY { x } else { x + asin_tail(x, x * x) };
+    }
+    if !(a <= 1.0) {
+        return NAN;
+    }
+    let p = asin_root(0.5 * (1.0 - a));
+    let s = fast_two_sum(HALF_PI, -2.0 * p.hi);
+    copy_sign(s.hi + (s.lo + (HALF_PI_REST - 2.0 * p.lo)), x)
+}
+
+pub fn acos(x: f64) -> f64 {
+    let a = f64_abs(x);
+    if a <= 0.5 {
+        let s = fast_two_sum(HALF_PI, -x);
+        return s.hi + (s.lo + (HALF_PI_REST - asin_tail(x, x * x)));
+    }
+    if !(a <= 1.0) {
+        return NAN;
+    }
+    let p = asin_root(0.5 * (1.0 - a));
+    if x > 0.0 {
+        return 2.0 * (p.hi + p.lo);
+    }
+    let s = fast_two_sum(PI, -2.0 * p.hi);
+    s.hi + (s.lo + (PI_REST - 2.0 * p.lo))
+}

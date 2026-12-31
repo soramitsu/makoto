@@ -1,0 +1,60 @@
+/// The most symbols that `lengths` accepts, enough for every DEFLATE alphabet.
+pub const SYMBOLS: usize = 288;
+/// The longest code that `lengths` and `codes` handle.
+pub const LONGEST: usize = 15;
+
+/// No code of `lens` is longer than `limit` bits.
+pub spec fn capped(lens: Seq<u8>, limit: int) -> bool {
+    forall |i in 0..lens.len()| lens[i] <= limit
+}
+
+/// Give symbol `i`, which occurs `freq[i]` times, a code of `lens[i]` bits, so that the coded
+/// text is as short as a prefix code without codes above `limit` bits can make it. A symbol
+/// that does not occur gets length 0. When fewer than two symbols occur, the first ones that
+/// do not are treated as occurring once, because decoders expect two codes.
+///
+/// The algorithm is package-merge (Larmore and Hirschberg 1990). Ties go to the lower symbol.
+/// The bound on the lengths is proved. That the code is complete and optimal is tested.
+pub fn lengths(freq: &[u32], limit: usize, lens: &mut [u8])
+    requires 2 <= freq.len() && freq.len() <= SYMBOLS && lens.len() == freq.len()
+    requires 1 <= limit && limit <= LONGEST
+    ensures lens.len() == old(lens).len()
+    ensures capped(lens@, limit as int);
+
+example lengths([5, 1, 1, 0], 15, [0, 0, 0, 0] => [1, 2, 2, 0]);
+example lengths([5, 1, 1, 0], 15, [0, 0, 0, 0] => [1, 16, 2, 0]) forbids ();
+
+/// Every entry of `table` holds the matching length above its lowest 16 bits.
+pub spec fn measured(table: Seq<u32>, lens: Seq<u8>) -> bool
+    requires table.len() == lens.len()
+{
+    forall |i in 0..table.len()| table[i] / 65536 == lens[i]
+}
+
+/// The canonical code of RFC 1951 for the code lengths `lens`. Each entry is the length times
+/// 65536 plus the code with its first bit lowest, which is the order of the stream. Symbols
+/// without a code get 0.
+pub fn codes(lens: &[u8], table: &mut [u32])
+    requires table.len() == lens.len() && capped(lens@, LONGEST as int)
+    ensures table.len() == old(table).len()
+    ensures measured(table@, lens@);
+
+example codes([1, 2, 2, 0], [0, 0, 0, 0] => [65536, 131073, 131075, 0]);
+example codes([1, 2, 2, 0], [0, 0, 0, 0] => [65536, 65536, 131075, 0]) forbids ();
+
+/// Write the code lengths `lens` with the repeat symbols 16, 17 and 18 of RFC 1951, 3.2.7. An
+/// entry is the symbol plus 32 times its extra bits. The result is the number of entries.
+pub fn shorten(lens: &[u8], runs: &mut [u16]) -> usize
+    requires runs.len() == lens.len()
+    ensures runs.len() == old(runs).len()
+    ensures result <= lens.len();
+
+example shorten([0, 0, 0, 5, 5], [0, 0, 0, 0, 0] => [17, 5, 5, 0, 0]) == 3;
+example shorten([0, 0, 0, 5, 5], [0, 0, 0, 0, 0] => [17, 5, 5, 0, 0]) != 6;
+
+/// The number of extra bits of a symbol of the code length code.
+pub fn run_extra(s: u32) -> u32
+    ensures result <= 7;
+
+example run_extra(18) == 7;
+example run_extra(18) != 8;

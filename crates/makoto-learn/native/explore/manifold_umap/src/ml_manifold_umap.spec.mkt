@@ -1,0 +1,105 @@
+use ml_error::Error;
+use ml_manifold::Embedding;
+use ml_manifold_curve::Curve;
+use ml_matrix::Matrix;
+use ml_neighbors_metric::Metric;
+use ml_random::Rng;
+
+/// UMAP (McInnes, Healy and Melville, 2018): a map whose fuzzy graph of neighbours is like that
+/// of the data.
+///
+/// 1. `ml_neighbors::nearest_own` finds the `neighbours` nearest others of each point, all others
+///    when there are fewer. The point itself is not counted.
+/// 2. `ml_manifold_fuzzy::fuzzy` turns the distances into a symmetric graph of memberships. Before
+///    the two directions are joined, those of a point add up to `log2` of its number of
+///    neighbours, so to `log2 neighbours` when there are enough points. `unmatched` counts the
+///    points for which no width gives that sum.
+/// 3. `ml_manifold_curve::curve` fits the curve of the map to `closest` and `spread`.
+/// 4. The start is made, see `Begin`.
+/// 5. `ml_manifold_umap_steps::descend` moves places together for one entry of the graph at a time
+///    and apart from randomly drawn ones. The generator is used for the start first and then for
+///    the draws, in the order that is stated there. The work is done in one thread, so a seed
+///    gives the same bits every time.
+/// 6. The means of the coordinates are subtracted.
+///
+/// The result depends on the order of the rows, because the entries act one after the other and
+/// the draws name rows.
+///
+/// Other implementations are said to count the point itself among its neighbours, and may take the
+/// logarithm of that larger number. This is a recollection that was not checked against a copy of
+/// any of them. So do not expect the results of another program for the same number of neighbours.
+
+pub enum Begin {
+    /// The first eigenvectors of the normalized Laplacian of the memberships by
+    /// `ml_manifold_laplacian::harmonics`, with the tolerance 1e-4, at most 200 products and one
+    /// pass, whether or not they met the tolerance. When the graph is not connected, or has not
+    /// more points than axes + 1, the start is `Principal` instead.
+    Spectral,
+    /// `ml_manifold::principal`.
+    Principal,
+    /// `ml_manifold::random`.
+    Random,
+    /// These places as they are.
+    Given(Matrix),
+}
+
+// The first three are scaled as a whole so that the largest coordinate has the magnitude 10.
+// Then a normal number times 1e-4 is added to each coordinate, row by row.
+
+pub struct UmapConfig {
+    /// The number of axes, 2 by default.
+    pub dims: usize,
+    /// 15 by default, at least 2.
+    pub neighbours: usize,
+    /// Euclidean by default.
+    pub metric: Metric,
+    /// How far places that belong together keep apart, 0.1 by default. `umap-learn` calls it
+    /// `min_dist`.
+    pub closest: f64,
+    /// The scale of the map, 1 by default.
+    pub spread: f64,
+    /// Which positive distance counts as belonging fully, 1 by default.
+    pub connectivity: usize,
+    /// The number of epochs. 0, the default, stands for 500 up to 10,000 points and 200 above.
+    pub epochs: usize,
+    /// The rate of the first epoch, 1 by default. It falls to 0 along a line.
+    pub rate: f64,
+    /// Draws for each attraction, 5 by default.
+    pub negatives: usize,
+    /// The weight of the repulsion, 1 by default.
+    pub strength: f64,
+    /// `Spectral` by default.
+    pub start: Begin,
+    /// The loss is computed at the start, after every so many epochs, and at the end, 50 by
+    /// default. It takes all pairs, so it is left out above 2,048 points, or with 0.
+    pub every: usize,
+}
+
+pub struct Umap {
+    /// The objective is `ml_manifold_umap_steps::sampled_loss`, or empty. `converged` says that
+    /// `moved` is at most 0.2. The rate falls to 0 in any case, so this only tells that the map had
+    /// settled before.
+    pub embedding: Embedding,
+    pub curve: Curve,
+    /// The distance and the width of each point, see `ml_manifold_fuzzy`.
+    pub rho: Vec<f64>,
+    pub sigma: Vec<f64>,
+    pub unmatched: usize,
+    /// The number of entries of the graph.
+    pub entries: usize,
+    /// The number of connected parts of the graph. Distances between parts mean nothing.
+    pub parts: usize,
+    /// Whether the start came from the spectrum.
+    pub spectral: bool,
+    /// The root of the mean squared move of the places in the last quarter of the epochs, relative
+    /// to that of their distance from the centre.
+    pub moved: f64,
+}
+
+pub fn umap_default() -> UmapConfig;
+
+/// Embed the rows of `x`. `Error::Domain` when a setting is out of its range, when `x` holds a
+/// number that is not finite or the metric refuses a row, and when a coordinate stops being
+/// finite. No rows give no places, and one row is placed at 0.
+pub fn umap(x: &Matrix, c: &UmapConfig, r: &mut Rng) -> Result<Umap, Error>
+    uses alloc;

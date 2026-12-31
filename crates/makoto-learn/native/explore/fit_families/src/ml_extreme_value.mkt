@@ -1,0 +1,258 @@
+use ml_extended::{
+    exactly,
+    expm1_extended,
+    ln_extended,
+    log1p_extended,
+    logarithm,
+    negated,
+    over,
+    rounded,
+    times,
+    whole,
+};
+use ml_family_parts::{
+    arrival,
+    enlarged,
+    is_place,
+    ln_gamma_above,
+    ln_minus_ln,
+    ln_minus_log1p,
+    located,
+    located_tail,
+    power,
+    power_variance,
+    standard,
+    survival,
+};
+use ml_family_tables::EULER;
+use ml_real::{INFINITY, NAN};
+use ml_sum::{Pair, pair_add, pair_div, pair_mul, two_product, two_sum};
+
+/// Below it `shape z` changes nothing.
+const NEAR: f64 = 1e-40;
+
+/// 2^-400.
+const DOWN: f64 = 3.8725919148493183e-121;
+
+/// 2^-512.
+const DOWN_512: f64 = 7.458340731200207e-155;
+
+/// The shape, or 0 for one that is too close to 0 to differ from it.
+fn used(shape: f64) -> f64 {
+    if f64_abs(shape) < 1e-200 { 0.0 } else { shape }
+}
+
+fn valid(shape: f64, location: f64, scale: f64) -> bool {
+    f64_abs(shape) <= 1e6 && is_place(location) && ml_igamma::shape(scale)
+}
+
+/// `scale + shape d` with a small relative error also when the terms cancel.
+fn end_distance(d: Pair, shape: f64, scale: f64) -> Pair {
+    let p = two_product(d.hi, shape);
+    let q = two_product(d.lo, shape);
+    pair_add(two_sum(scale, p.hi), pair_add(exactly(p.lo), q))
+}
+
+/// Whether all of `scale + shape d` cancels but the product with `d.lo`, which can then be too
+/// small for a number. That happens next to the end of the support.
+fn is_rest(d: Pair, shape: f64, scale: f64) -> bool {
+    let p = two_product(d.hi, shape);
+    d.lo != 0.0 && pair_add(two_sum(scale, p.hi), exactly(p.lo)).hi == 0.0
+}
+
+/// `ln t`: infinite below the support, and negative infinity from its upper end on.
+fn ln_hazard(x: f64, given: f64, location: f64, scale: f64) -> Pair {
+    let shape = used(given);
+    if f64_abs(x) == INFINITY {
+        return exactly(-x);
+    }
+    let huge: bool = f64_abs(x) > 1e200;
+    // The product with a small shape first, because the quotient can overflow.
+    let v = if !huge {
+        (x - location) / scale * shape
+    } else if f64_abs(shape) < 1.0 {
+        x * shape / scale
+    } else {
+        x / scale * shape
+    };
+    if f64_abs(v) < NEAR {
+        return negated(standard(x, location, scale));
+    }
+    // Both scaled by the same power of two when the products would overflow.
+    let d = if huge { exactly(x * DOWN) } else { two_sum(x, -location) };
+    let s = if huge { scale * DOWN } else { scale };
+    if f64_abs(v) < 0.5 {
+        let w = pair_div(pair_mul(d, exactly(shape)), exactly(s));
+        return negated(pair_div(log1p_extended(w), exactly(shape)));
+    }
+    let n = end_distance(d, shape, s);
+    let rest: bool = is_rest(d, shape, s);
+    if if rest { (d.lo > 0.0) != (shape > 0.0) } else { n.hi <= 0.0 } {
+        return exactly(if shape > 0.0 { INFINITY } else { -INFINITY });
+    }
+    if rest {
+        let product = pair_add(
+            ln_extended(exactly(f64_abs(d.lo))),
+            ln_extended(exactly(f64_abs(shape))),
+        );
+        return negated(
+            pair_div(pair_add(product, negated(ln_extended(exactly(s)))), exactly(shape)),
+        );
+    }
+    let l = if f64_abs(v) > 1e250 {
+        pair_add(ln_extended(n), negated(ln_extended(exactly(s))))
+    } else {
+        ln_extended(pair_div(n, exactly(s)))
+    };
+    negated(pair_div(l, exactly(shape)))
+}
+
+/// Whether `x` is the upper end itself.
+fn at_end(x: f64, shape: f64, location: f64, scale: f64) -> bool {
+    let d = two_sum(x, -location);
+    shape < 0.0
+        && f64_abs(x) <= 1e200
+        && end_distance(d, shape, scale).hi == 0.0
+        && !is_rest(d, shape, scale)
+}
+
+pub fn density(x: f64, shape: f64, location: f64, scale: f64) -> Tail {
+    let l = ln_hazard(x, shape, location, scale);
+    if f64_abs(l.hi) == INFINITY {
+        let some: bool = shape <= -1.0 && at_end(x, shape, location, scale);
+        if some && shape == -1.0 {
+            return over(whole(true), scale);
+        }
+        return Tail { log: exactly(if some { INFINITY } else { -INFINITY }), factor: exactly(1.0) };
+    }
+    let t = power(l);
+    if t.hi == INFINITY {
+        return Tail { log: exactly(-INFINITY), factor: exactly(1.0) };
+    }
+    let sum = two_sum(1.0, shape);
+    if l.hi < -1e200 {
+        // `t` is 0. The product is taken where it cannot overflow.
+        let log = enlarged(pair_mul(sum, times(l, DOWN_512)));
+        return Tail { log: log, factor: exactly(1.0) };
+    }
+    over(Tail { log: pair_add(pair_mul(sum, l), negated(t)), factor: exactly(1.0) }, scale)
+}
+
+pub fn tail(x: f64, shape: f64, location: f64, scale: f64, upper: bool) -> Tail {
+    let l = ln_hazard(x, shape, location, scale);
+    if f64_abs(l.hi) == INFINITY {
+        return whole((l.hi > 0.0) == upper);
+    }
+    let t = power(l);
+    if upper { arrival(t, l) } else { survival(t) }
+}
+
+pub fn pdf(x: f64, shape: f64, location: f64, scale: f64) -> f64 {
+    if x != x || !valid(shape, location, scale) {
+        NAN
+    } else {
+        rounded(density(x, shape, location, scale))
+    }
+}
+
+pub fn ln_pdf(x: f64, shape: f64, location: f64, scale: f64) -> f64 {
+    if x != x || !valid(shape, location, scale) {
+        NAN
+    } else {
+        logarithm(density(x, shape, location, scale))
+    }
+}
+
+pub fn cdf(x: f64, shape: f64, location: f64, scale: f64) -> f64 {
+    if x != x || !valid(shape, location, scale) {
+        NAN
+    } else {
+        rounded(tail(x, shape, location, scale, false))
+    }
+}
+
+pub fn sf(x: f64, shape: f64, location: f64, scale: f64) -> f64 {
+    if x != x || !valid(shape, location, scale) {
+        NAN
+    } else {
+        rounded(tail(x, shape, location, scale, true))
+    }
+}
+
+/// `location - scale / shape`.
+fn end(shape: f64, location: f64, scale: f64) -> f64 {
+    let s = scale / shape;
+    if !(f64_abs(s) < 1e200) {
+        return -s;
+    }
+    let p = pair_add(exactly(location), negated(pair_div(exactly(scale), exactly(shape))));
+    p.hi + p.lo
+}
+
+/// The place where `t` is `e^l`.
+fn place(l: Pair, shape: f64, location: f64, scale: f64) -> f64 {
+    if f64_abs(l.hi * shape) < NEAR {
+        return located(location, scale, negated(l));
+    }
+    let w = negated(pair_mul(l, exactly(shape)));
+    if w.hi > 600.0 {
+        // The 1 leaves no trace.
+        let below: bool = shape < 0.0;
+        let f = pair_div(exactly(1.0), exactly(f64_abs(shape)));
+        return located_tail(location, scale, Tail { log: w, factor: f }, below);
+    }
+    located(location, scale, pair_div(expm1_extended(w), exactly(shape)))
+}
+
+fn either_quantile(q: f64, given: f64, location: f64, scale: f64, upper: bool) -> f64 {
+    let shape = used(given);
+    if !(valid(shape, location, scale) && q >= 0.0 && q <= 1.0) {
+        return NAN;
+    }
+    if q == 0.0 || q == 1.0 {
+        if (q == 0.0) == upper {
+            return if shape < 0.0 { end(shape, location, scale) } else { INFINITY };
+        }
+        return if shape > 0.0 { end(shape, location, scale) } else { -INFINITY };
+    }
+    place(if upper { ln_minus_log1p(q) } else { ln_minus_ln(q) }, shape, location, scale)
+}
+
+pub fn quantile(p: f64, shape: f64, location: f64, scale: f64) -> f64 {
+    either_quantile(p, shape, location, scale, false)
+}
+
+pub fn sf_quantile(q: f64, shape: f64, location: f64, scale: f64) -> f64 {
+    either_quantile(q, shape, location, scale, true)
+}
+
+pub fn mean(shape: f64, location: f64, scale: f64) -> f64 {
+    if !valid(shape, location, scale) {
+        return NAN;
+    }
+    if shape >= 1.0 {
+        return INFINITY;
+    }
+    if f64_abs(shape) < NEAR {
+        return located(location, scale, Pair { hi: EULER[0], lo: EULER[1] });
+    }
+    let l = ln_gamma_above(exactly(-shape));
+    if l.hi > 600.0 {
+        let f = pair_div(exactly(1.0), exactly(f64_abs(shape)));
+        return located_tail(location, scale, Tail { log: l, factor: f }, shape < 0.0);
+    }
+    located(location, scale, pair_div(expm1_extended(l), exactly(shape)))
+}
+
+pub fn variance(shape: f64, location: f64, scale: f64) -> f64 {
+    if !valid(shape, location, scale) || shape >= 1.0 {
+        return NAN;
+    }
+    if shape >= 0.5 {
+        return INFINITY;
+    }
+    let v = power_variance(exactly(-shape));
+    rounded(
+        Tail { log: pair_add(v.log, times(ln_extended(exactly(scale)), 2.0)), factor: v.factor },
+    )
+}

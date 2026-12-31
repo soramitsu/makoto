@@ -1,0 +1,288 @@
+use cmd_edit::Subject;
+use cmd_expression::Signature;
+use cmd_frontier::{Explored, explore};
+use cmd_host::{Class, finish, publish, refuse};
+use cmd_node::{definition, span};
+use cmd_paired::{CONFIRMATIONS, Candidate, SCREEN_BAND, announce, confirm, finalists};
+use cmd_proposed::proposals;
+use cmd_rename::{Names, parameters, rename};
+use cmd_subject::read;
+use cmd_told::{Selected, describe};
+use cmd_trial::{Frozen, freeze};
+use cmd_validate::{Final, conclude, significant, validate};
+use cmd_value::{
+    Value,
+    field,
+    put_bool,
+    put_float,
+    put_key,
+    put_list,
+    put_map,
+    put_text,
+    put_uint,
+    unsigned,
+};
+use ml_buffer::Buffer;
+use ml_vec::{copied, push};
+
+pub fn superoptimize(args: &[Vec<u8>], r: Request, path: &[u8]) -> Result<(), Error> {
+    let done = command(&args, r, &path);
+    match done {
+        Ok(_) => Ok(()),
+        Err(e) => if e == Error::Memory { Err(Error::Memory) } else { Err(Error::Io(-5)) },
+    }
+}
+
+fn argument(args: &[Vec<u8>], i: usize) -> Result<Vec<u8>, Error>
+    uses alloc
+{
+    if i < args.len() {
+        return copied(&args[i]);
+    }
+    Ok(vec_new())
+}
+
+/// End the command with this reason.
+fn fail(before: &[u8], reason: &[u8]) -> Result<(), Error>
+    uses io, alloc
+{
+    let mut b = Buffer::new();
+    b.text(&before);
+    b.text(&reason);
+    let text = b.finish()?;
+    refuse(&text)?;
+    finish(Class::Failure)
+}
+
+fn number(v: &Value, key: &[u8]) -> u64 {
+    match field(&v, 0, &key) {
+        Some(k) => match unsigned(&v, k) {
+            Some(n) => n,
+            None => 0,
+        },
+        None => 0,
+    }
+}
+
+/// The body of the first function with the parameters of the second one.
+fn original(s: &Subject) -> Result<Vec<u8>, Error>
+    uses io, alloc
+{
+    let block = match definition(&s.tree, s.base) {
+        Some(k) => k,
+        None => {
+            return Ok(vec_new());
+        }
+    };
+    let at = span(&s.tree, block, &s.source);
+    let text = copied::<u8>(&s.source[at.start..at.end])?;
+    let before = parameters(&s.tree, s.base)?;
+    let after = parameters(&s.tree, s.student)?;
+    let names = Names { before: before, after: after };
+    rename(text, &s.tree, &names)
+}
+
+/// The end of the search.
+struct Decision {
+    /// The attempt whose body is published, and its speed relative to the original.
+    attempt: usize,
+    speedup: u64,
+    /// The attempts that were confirmed.
+    finalists: Vec<usize>,
+}
+
+/// The candidate with the lowest score that is not the original.
+fn nominee(scores: &[Candidate]) -> Option<Candidate> {
+    let mut found: Option<Candidate> = None;
+    for i in 0..scores.len() {
+        if scores[i].attempt != 0 {
+            let better = match found {
+                Some(c) => f64_from_bits(scores[i].score) < f64_from_bits(c.score),
+                None => true,
+            };
+            if better {
+                found = Some(scores[i]);
+            }
+        }
+    }
+    found
+}
+
+/// Confirm the fastest libraries and the original. Then name one candidate and let only that one
+/// run on the rows that were kept for it. The inner error is the reason why there are no times.
+fn decide(p: &Explored, confidence: u8) -> Result<Result<Decision, Vec<u8>>, Error>
+    uses io, alloc
+{
+    let mut close: Vec<Candidate> = vec_new();
+    let best = finalists(&p.pool)?;
+    if p.pool.len() > 0 && (best.len() == 0 || best[0].attempt != 0) {
+        push(&mut close, p.pool[0])?;
+    }
+    for i in 0..best.len() {
+        if i < best.len() {
+            push(&mut close, best[i])?;
+        }
+    }
+    announce(close.len(), p.pool.len())?;
+    let confirmed = confirm(&close, false)?;
+    let scores = match confirmed {
+        Ok(v) => v,
+        Err(reason) => {
+            return Ok(Err(reason));
+        }
+    };
+    let mut d = Decision { attempt: 0, speedup: f64_to_bits(1.0), finalists: vec_new() };
+    for i in 0..close.len() {
+        if i < close.len() {
+            push(&mut d.finalists, close[i].attempt)?;
+        }
+    }
+    match nominee(&scores) {
+        Some(c) => {
+            let runs = validate(c.build)?;
+            match runs {
+                Ok(v) => {
+                    let improved = significant(v.wins, confidence)
+                        && f64_from_bits(v.speedup) > 1.0
+                        && f64_from_bits(c.speedup) > 1.0;
+                    if improved {
+                        d.attempt = c.attempt;
+                        d.speedup = v.speedup;
+                    }
+                }
+                Err(reason) => {
+                    return Ok(Err(reason));
+                }
+            }
+        }
+        None => {}
+    }
+    Ok(Ok(d))
+}
+
+fn command(args: &[Vec<u8>], r: Request, path: &[u8]) -> Result<(), Error>
+    uses io, alloc
+{
+    let begun = freeze()?;
+    let answer = match begun {
+        Frozen::Package(v) => v,
+        Frozen::Stopped(class) => {
+            return finish(class);
+        }
+    };
+    let item = argument(&args, r.item)?;
+    let target = argument(&args, r.target)?;
+    let opened = read(&answer, &item, &target, true)?;
+    let subject = match opened {
+        Ok(s) => s,
+        Err(reason) => {
+            return fail("", &reason);
+        }
+    };
+    let at = match field(&answer, 0, "function") {
+        Some(k) => k,
+        None => 0,
+    };
+    let types = Signature { answer: answer, at: at };
+    let seeds = proposals(&types, &subject)?;
+    let body = original(&subject)?;
+    let p = explore(r.budget as% usize, r.tuned, body, &seeds)?;
+    match p.stop {
+        Some(reason) => {
+            return fail("", &reason);
+        }
+        None => {}
+    }
+    let decided = decide(&p, r.confidence)?;
+    let d = match decided {
+        Ok(d) => d,
+        Err(reason) => {
+            return fail("native selection failed: ", &reason);
+        }
+    };
+    let proved = conclude(d.attempt)?;
+    let sentence = match proved {
+        Final::Proved(s) => s,
+        Final::Stopped(class) => {
+            return finish(class);
+        }
+    };
+    let mut selected = Selected {
+        attempt: d.attempt,
+        total: p.families.len(),
+        family: vec_new(),
+        sentence: sentence,
+        rows: number(&types.answer, "count"),
+        speedup: d.speedup,
+    };
+    if d.attempt < p.families.len() {
+        selected.family = copied::<u8>(&p.families[d.attempt])?;
+    }
+    let text = describe(&item, &target, &path, &selected)?;
+    let report = report(&p, &d, r, number(&types.answer, "tie_rows"))?;
+    let stopped = publish(d.attempt as u64, &report, &text)?;
+    match stopped {
+        Some(class) => finish(class),
+        None => finish(Class::Success),
+    }
+}
+
+fn put_number(b: &mut Buffer, key: &[u8], n: u64)
+    uses alloc
+{
+    put_key(&mut b, &key);
+    put_uint(&mut b, n);
+}
+
+fn put_word(b: &mut Buffer, key: &[u8], word: &[u8])
+    uses alloc
+{
+    put_key(&mut b, &key);
+    put_text(&mut b, &word);
+}
+
+/// The part of `synthesis.json` that says how the bodies came about and how one was selected. The
+/// host adds the bodies with their proofs, all times, and what the validation showed.
+fn report(p: &Explored, d: &Decision, r: Request, tie_rows: u64) -> Result<Vec<u8>, Error>
+    uses alloc
+{
+    let mut b = Buffer::new();
+    put_map(&mut b, 3);
+    put_key(&mut b, "attempts");
+    put_list(&mut b, p.families.len());
+    for i in 0..p.families.len() {
+        put_map(&mut b, if i == 0 { 1 } else { 2 });
+        put_word(&mut b, "family", &p.families[i]);
+        if i > 0 && i < p.parents.len() {
+            put_number(&mut b, "parent", p.parents[i] as u64);
+        }
+    }
+    put_word(
+        &mut b,
+        "objective",
+        "median paired teacher_ns / candidate_ns over all confirmation pairs",
+    );
+    put_key(&mut b, "selection_rule");
+    put_map(&mut b, 10);
+    put_number(&mut b, "baseline", 0);
+    put_number(&mut b, "budget", r.budget);
+    if r.tuned {
+        put_word(&mut b, "compiler_profile", "auto");
+    } else {
+        put_word(&mut b, "compiler_profile", "release");
+    }
+    put_number(&mut b, "confidence_percent", r.confidence as u64);
+    put_number(&mut b, "confirmation_runs", CONFIRMATIONS as u64);
+    put_key(&mut b, "finalists");
+    put_list(&mut b, d.finalists.len());
+    for i in 0..d.finalists.len() {
+        put_uint(&mut b, d.finalists[i] as u64);
+    }
+    put_word(&mut b, "method", "proof-guided-latency-v1");
+    put_key(&mut b, "opaque_callees");
+    put_bool(&mut b, true);
+    put_key(&mut b, "screen_band");
+    put_float(&mut b, f64_to_bits(SCREEN_BAND));
+    put_number(&mut b, "tie_rows", tie_rows);
+    b.finish()
+}

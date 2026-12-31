@@ -1,0 +1,651 @@
+// Checks of `ml_depend_screen`. The program draws tables of numbers and categories with gaps from seeds and writes
+// them with every pair to the directory named by argument 1. `verify.py` computes the tests again from the
+// definitions in fractions and in 50 digits. The simulations show how often a table without relations gives a
+// false one, and which of eight planted relations are found at each number of rows.
+//
+// Without an argument the program prints a few cases, for the interpreter.
+
+mod ml_buffer;
+mod ml_check;
+mod ml_chi_squared;
+mod ml_depend_columns;
+mod ml_depend_counts;
+mod ml_depend_details;
+mod ml_depend_first;
+mod ml_depend_near;
+mod ml_depend_screen;
+mod ml_depend_text;
+mod ml_depend_xi;
+mod ml_draw;
+mod ml_erf;
+mod ml_error;
+mod ml_exp;
+mod ml_extended;
+mod ml_files;
+mod ml_gamma;
+mod ml_gamma_distribution;
+mod ml_ibeta;
+mod ml_igamma;
+mod ml_infer;
+mod ml_infer_adjust;
+mod ml_infer_tail;
+mod ml_log;
+mod ml_matrix;
+mod ml_matrix_cells;
+mod ml_matrix_gram;
+mod ml_matrix_product;
+mod ml_matrix_triangular;
+mod ml_neighbors;
+mod ml_neighbors_ball;
+mod ml_neighbors_box;
+mod ml_neighbors_grow;
+mod ml_neighbors_heap;
+mod ml_neighbors_kernel;
+mod ml_neighbors_metric;
+mod ml_neighbors_scan;
+mod ml_neighbors_search;
+mod ml_neighbors_select;
+mod ml_neighbors_store;
+mod ml_neighbors_tree;
+mod ml_neighbors_walk;
+mod ml_normal;
+mod ml_pow;
+mod ml_random;
+mod ml_real;
+mod ml_sort;
+mod ml_special_tables;
+mod ml_stats;
+mod ml_stats_category;
+mod ml_stats_distance;
+mod ml_stats_groups;
+mod ml_stats_kendall;
+mod ml_stats_moments;
+mod ml_stats_order;
+mod ml_stats_pearson;
+mod ml_stats_rank;
+mod ml_stats_sums;
+mod ml_student;
+mod ml_sum;
+mod ml_transition;
+mod ml_trig;
+mod ml_vec;
+mod ml_vector;
+
+use ml_buffer::Buffer;
+use ml_check::Report;
+use ml_depend_columns::{Column, of_codes, of_numbers};
+use ml_depend_details::{Detail, details};
+use ml_depend_screen::{Effort, Reason, Scored, Screened, effort, screen};
+use ml_depend_text::{counts, floats, same_bits};
+use ml_draw::{normal, uniform, uniform_between};
+use ml_error::Error;
+use ml_files::write_file;
+use ml_infer_adjust::Adjustment;
+use ml_random::{Rng, below, seeded};
+use ml_real::{INFINITY, NAN};
+use ml_vec::{filled, push};
+
+fn main() -> u8
+    uses io, alloc, env, fs
+{
+    let mut text = [0u8; 1024];
+    let length = os_arg(1, &mut text);
+    let mut r = Report::new();
+    // A missing argument is -2. Any other error would run the small set unseen.
+    if length < 0 && length != -2 {
+        r.expect("argument 1 can be read", false);
+        return r.finish();
+    }
+    let done = if length > 0 { full(&mut r) } else { small(&mut r) };
+    match done {
+        Ok(_) => {}
+        Err(_) => r.expect("no error", false),
+    }
+    r.finish()
+}
+
+fn write(name: &[u8], b: Buffer, r: &mut Report) -> Result<(), Error>
+    uses io, alloc, env, fs
+{
+    let mut own = b;
+    let text = own.finish()?;
+    let mut place = ml_files::argument(1)?;
+    ml_vec::extend(&mut place, &name)?;
+    let n = write_file(&place, &text)?;
+    r.expect("the file is written", n == text.len());
+    Ok(())
+}
+
+fn full(r: &mut Report) -> Result<(), Error>
+    uses io, alloc, env, fs
+{
+    print_bytes("the full set\n");
+    let mut a = Buffer::new();
+    for k in 0..220usize {
+        table_case(&mut a, k)?;
+    }
+    write("/tables.txt", a, &mut r)?;
+    for k in 0..30usize {
+        wiring(&mut r, k)?;
+    }
+    edges(&mut r)?;
+    sampled(&mut r)?;
+    let mut b = Buffer::new();
+    unrelated(&mut b, 60, 2000)?;
+    unrelated(&mut b, 300, 1000)?;
+    planted(&mut b, 200)?;
+    write("/simulated.txt", b, &mut r)
+}
+
+fn small(r: &mut Report) -> Result<(), Error>
+    uses io, alloc
+{
+    print_bytes("the small set\n");
+    let mut b = Buffer::new();
+    for k in 0..8usize {
+        table_case(&mut b, k)?;
+    }
+    let text = b.finish()?;
+    print_bytes(&text);
+    wiring(&mut r, 1)?;
+    edges(&mut r)
+}
+
+fn pick(r: &mut Rng, n: usize) -> usize {
+    if n == 0 {
+        return 0;
+    }
+    let k = below(&mut r, n as u64);
+    k as% usize
+}
+
+// ---- Tables ----
+
+/// 3, 2 and 1, and then zeros.
+fn first_rows(i: usize) -> f64 {
+    if i < 3 { 3.0 - i as% f64 } else { 0.0 }
+}
+
+const KINDS: usize = 12;
+
+/// Numbers: 0 normal, 1 whole numbers up to 4, 2 mostly zeros, 3 the common number with noise, 4 its square, 5 constant, 10 zero except in
+/// the first rows, which are the same ones in every such column.
+fn numbers(kind: usize, common: &[f64], gaps: bool, g: &mut Rng) -> Result<Vec<f64>, Error>
+    uses alloc
+{
+    let mut out: Vec<f64> = vec_new();
+    for i in 0..common.len() {
+        let z = normal(&mut g);
+        let c = pick(&mut g, 5);
+        let u = uniform(&mut g);
+        let w = common[i];
+        let v = if kind == 1 {
+            c as% f64
+        } else {
+            if kind == 2 {
+                if u < 0.9 { 0.0 } else { z }
+            } else {
+                if kind == 3 {
+                    w + 0.5 * z
+                } else {
+                    if kind == 4 {
+                        w * w + 0.3 * z
+                    } else {
+                        if kind == 5 { 2.5 } else { if kind == 10 { first_rows(i) } else { z } }
+                    }
+                }
+            }
+        };
+        let hole = uniform(&mut g);
+        push(&mut out, if gaps && hole < 0.15 { NAN } else { v })?;
+    }
+    Ok(out)
+}
+
+/// Codes: 6 three levels, 7 the common number in four levels, 8 thirty unequal levels, 9 two levels, one of them rare, 11 one level
+/// except in the first rows.
+fn codes(kind: usize, common: &[f64], gaps: bool, g: &mut Rng) -> Result<Vec<usize>, Error>
+    uses alloc
+{
+    let mut out: Vec<usize> = vec_new();
+    for i in 0..common.len() {
+        let c = pick(&mut g, 3);
+        let d = pick(&mut g, 30);
+        let e = pick(&mut g, 30);
+        let u = uniform(&mut g);
+        let w = common[i] + u - 0.5;
+        let k = if kind == 6 {
+            c
+        } else {
+            if kind == 7 {
+                if w < -0.7 {
+                    0
+                } else {
+                    if w < 0.0 { 1 } else { if w < 0.7 { 2 } else { 3usize } }
+                }
+            } else {
+                if kind == 8 {
+                    if d < e { d } else { e }
+                } else {
+                    if kind == 11 {
+                        if i < 3 { 1 } else { 0usize }
+                    } else {
+                        if u < 0.03 { 1 } else { 0usize }
+                    }
+                }
+            }
+        };
+        let hole = uniform(&mut g);
+        push(&mut out, if gaps && hole < 0.15 { 30usize } else { k })?;
+    }
+    Ok(out)
+}
+
+fn normals(n: usize, g: &mut Rng) -> Result<Vec<f64>, Error>
+    uses alloc
+{
+    let mut out: Vec<f64> = vec_new();
+    for _i in 0..n {
+        let z = normal(&mut g);
+        push(&mut out, z)?;
+    }
+    Ok(out)
+}
+
+/// `cols` columns of random kinds that share one hidden number.
+fn mixed(rows: usize, cols: usize, gaps: bool, g: &mut Rng) -> Result<Vec<Column>, Error>
+    uses alloc
+{
+    let common = normals(rows, &mut g)?;
+    let mut out: Vec<Column> = vec_new();
+    for _j in 0..cols {
+        let kind = pick(&mut g, KINDS);
+        let holes = pick(&mut g, 3);
+        if kind < 6 || kind == 10 {
+            let v = numbers(kind, &common, gaps && holes == 0, &mut g)?;
+            push(&mut out, of_numbers(v))?;
+        } else {
+            let v = codes(kind, &common, gaps && holes == 0, &mut g)?;
+            push(&mut out, of_codes(v, 30))?;
+        }
+    }
+    Ok(out)
+}
+
+fn reason_number(r: Reason) -> usize {
+    match r {
+        Reason::Ranks => 0,
+        Reason::Bins => 1,
+        Reason::Levels => 2,
+        Reason::Spread => 3,
+        Reason::Counts => 4,
+        Reason::Few => 5,
+        Reason::Constant => 6,
+    }
+}
+
+fn put_pairs(b: &mut Buffer, s: &Screened)
+    uses alloc
+{
+    let head = [s.found, s.tests, s.untested, s.rows, s.details.len()];
+    counts(&mut b, "screened", &head);
+    for k in 0..s.pairs.len() {
+        let p = s.pairs[k];
+        let c = [p.first, p.second, reason_number(p.reason), p.rows];
+        counts(&mut b, "pair", &c);
+        let v = [p.strength, p.direction, p.statistic, p.freedom, p.p_value, p.adjusted];
+        floats(&mut b, "scores", &v);
+    }
+}
+
+fn effort_of(k: usize) -> Effort {
+    let mut o = effort();
+    if k % 4 == 1 {
+        o.least = 5;
+        o.smallest = 1;
+        o.levels = 6;
+    }
+    if k % 4 == 2 {
+        o.how = Adjustment::Holm;
+        o.level = 0.2;
+    }
+    o
+}
+
+fn table_case(b: &mut Buffer, k: usize) -> Result<(), Error>
+    uses alloc
+{
+    let mut g = seeded(k as u64 +% 100);
+    let sizes = [18usize, 44, 60, 100, 130, 300];
+    let rows = sizes[k % 6];
+    let more = pick(&mut g, 5);
+    let cols = 2 +% more;
+    let t = mixed(rows, cols, k % 2 == 1, &mut g)?;
+    let o = effort_of(k);
+    let head = [k, rows, cols, o.least, o.smallest, o.levels, if k % 4 == 2 { 1 } else { 0 }];
+    counts(&mut b, "case", &head);
+    let level = [o.level];
+    floats(&mut b, "level", &level);
+    for j in 0..t.len() {
+        if t[j].numeric {
+            floats(&mut b, "numbers", &t[j].numbers);
+        } else {
+            counts(&mut b, "codes", &t[j].codes);
+        }
+    }
+    let s = screen(&t, o)?;
+    put_pairs(&mut b, &s);
+    Ok(())
+}
+
+// ---- Properties ----
+
+fn listed(d: &Detail) -> [f64; 9] {
+    [
+        d.pearson,
+        d.spearman,
+        d.distance,
+        d.forward,
+        d.backward,
+        d.ratio,
+        d.cramer,
+        d.information,
+        d.correlation,
+    ]
+}
+
+/// The details belong to their pairs, and the order of the rows and of the columns changes nothing but the names.
+fn wiring(r: &mut Report, k: usize) -> Result<(), Error>
+    uses io, alloc
+{
+    let mut g = seeded(k as u64 +% 900);
+    let t = mixed(150, 6, k % 2 == 1, &mut g)?;
+    let mut o = effort();
+    o.most = 4;
+    let s = screen(&t, o)?;
+    let mut at: Vec<usize> = vec_new();
+    for i in 0..150usize {
+        push(&mut at, i)?;
+    }
+    r.expect(
+        "as many details as asked for",
+        s.details.len() == if s.found < 4 { s.found } else { 4 },
+    );
+    for i in 0..s.details.len() {
+        if i < s.pairs.len() && i < s.details.len() {
+            let (a, b) = (s.pairs[i].first, s.pairs[i].second);
+            if a < t.len() && b < t.len() {
+                let d = details(&t[a], &t[b], &at)?;
+                let (u, v) = (listed(&d), listed(&s.details[i]));
+                r.expect("the details of the pair", same_bits(&u, &v));
+            }
+        }
+    }
+    r.expect("every pair once", s.pairs.len() == 15 && s.tests +% s.untested == 15);
+    let again = screen(&t, o)?;
+    r.expect("the same again", alike(&s, &again));
+    Ok(())
+}
+
+fn alike(a: &Screened, b: &Screened) -> bool {
+    if a.pairs.len() != b.pairs.len() {
+        return false;
+    }
+    for k in 0..a.pairs.len() {
+        let (p, q) = (a.pairs[k], b.pairs[k]);
+        let (u, v) = ([p.strength, p.p_value, p.adjusted], [q.strength, q.p_value, q.adjusted]);
+        if p.first != q.first || p.second != q.second || !same_bits(&u, &v) {
+            return false;
+        }
+    }
+    true
+}
+
+fn refused(s: Result<Screened, Error>) -> bool {
+    match s {
+        Ok(_) => false,
+        Err(_) => true,
+    }
+}
+
+fn edges(r: &mut Report) -> Result<(), Error>
+    uses io, alloc
+{
+    let o = effort();
+    let none: Vec<Column> = vec_new();
+    let a = screen(&none, o)?;
+    r.expect("no columns", a.pairs.len() == 0 && a.tests == 0);
+    let mut one: Vec<Column> = vec_new();
+    push(&mut one, of_numbers(filled(30, 1.0)?))?;
+    let b = screen(&one, o)?;
+    r.expect("one column", b.pairs.len() == 0);
+    push(&mut one, of_numbers(filled(29, 1.0)?))?;
+    r.expect("other lengths", refused(screen(&one, o)));
+    let mut far: Vec<Column> = vec_new();
+    push(&mut far, of_numbers(filled(30, INFINITY)?))?;
+    push(&mut far, of_numbers(filled(30, 1.0)?))?;
+    r.expect("an infinity", refused(screen(&far, o)));
+    let mut empty: Vec<Column> = vec_new();
+    push(&mut empty, of_numbers(vec_new()))?;
+    push(&mut empty, of_codes(vec_new(), 3))?;
+    let c = screen(&empty, o)?;
+    r.expect("no rows", c.pairs.len() == 1 && c.tests == 0 && c.untested == 1);
+    let mut lost: Vec<Column> = vec_new();
+    push(&mut lost, of_numbers(filled(40, NAN)?))?;
+    push(&mut lost, of_codes(filled(40, 9usize)?, 3))?;
+    push(&mut lost, of_numbers(filled(40, 2.0)?))?;
+    push(&mut lost, of_codes(filled(40, 1usize)?, 3))?;
+    let d = screen(&lost, o)?;
+    r.expect("columns without values, and constant ones", d.pairs.len() == 6 && d.tests == 0);
+    // A column and its copy, its negative and a rising change of it.
+    let mut g = seeded(3);
+    let x = normals(200, &mut g)?;
+    let mut y: Vec<f64> = vec_new();
+    let mut z: Vec<f64> = vec_new();
+    for i in 0..x.len() {
+        if i < x.len() {
+            push(&mut y, -x[i])?;
+            push(&mut z, ml_exp::exp(x[i]))?;
+        }
+    }
+    let mut same: Vec<Column> = vec_new();
+    push(&mut same, of_numbers(x))?;
+    push(&mut same, of_numbers(y))?;
+    push(&mut same, of_numbers(z))?;
+    let e = screen(&same, o)?;
+    r.expect("three found", e.found == 3 && e.details.len() == 3);
+    for k in 0..e.pairs.len() {
+        r.expect("a strength of 1", e.pairs[k].strength == 1.0 && e.pairs[k].p_value < 1e-30);
+        let against = e.pairs[k].first == 1 || e.pairs[k].second == 1;
+        r.expect("the direction", e.pairs[k].direction == if against { -1.0 } else { 1.0 });
+    }
+    Ok(())
+}
+
+/// A table with more rows than are used.
+fn sampled(r: &mut Report) -> Result<(), Error>
+    uses io, alloc
+{
+    let mut g = seeded(11);
+    let t = mixed(5000, 8, true, &mut g)?;
+    let mut o = effort();
+    o.rows = 700;
+    let a = screen(&t, o)?;
+    r.expect("the rows that were drawn", a.rows == 700);
+    let b = screen(&t, o)?;
+    r.expect("the same rows again", alike(&a, &b));
+    o.seed = 2;
+    let c = screen(&t, o)?;
+    r.expect("other rows for another seed", !alike(&a, &c));
+    Ok(())
+}
+
+// ---- Simulation ----
+
+/// Tables of 20 unrelated columns: ten normal, two with few values, two mostly zero, and six categories. How many tables have a pair that
+/// counts as found, and how many pairs do, for the adjustment of Benjamini and Hochberg and for that of Holm.
+fn unrelated(b: &mut Buffer, rows: usize, tables: usize) -> Result<(), Error>
+    uses alloc
+{
+    let kinds = [0usize, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 2, 2, 6, 6, 8, 8, 9, 9];
+    for way in 0..2usize {
+        let mut g = seeded(rows as u64 *% 10 +% way as u64);
+        let mut any: usize = 0;
+        let mut pairs: usize = 0;
+        let mut o = effort();
+        o.most = 0;
+        if way == 1 {
+            o.how = Adjustment::Holm;
+        }
+        for _t in 0..tables {
+            let mut c: Vec<Column> = vec_new();
+            for j in 0..20usize {
+                let common = normals(rows, &mut g)?;
+                if kinds[j] < 6 {
+                    let v = numbers(kinds[j], &common, false, &mut g)?;
+                    push(&mut c, of_numbers(v))?;
+                } else {
+                    let v = codes(kinds[j], &common, false, &mut g)?;
+                    push(&mut c, of_codes(v, 30))?;
+                }
+            }
+            let s = screen(&c, o)?;
+            any = if s.found > 0 { any +% 1 } else { any };
+            pairs = pairs +% s.found;
+        }
+        let line = [rows, way, tables, any, pairs];
+        counts(&mut b, "unrelated", &line);
+    }
+    Ok(())
+}
+
+const RELATIONS: usize = 8;
+
+/// Two columns with a relation: 0 a correlation of 0.5, 1 a parabola with noise 0.3, 2 a circle with noise 0.2, 3 three levels with means
+/// 0, 0.5 and 1, 4 two levels with the deviations 1 and 2, 5 two categories that agree in 40 of 100 rows beyond chance, 6 a sine with noise
+/// 0.5, 7 a correlation of 0.2.
+fn relation(which: usize, rows: usize, c: &mut Vec<Column>, g: &mut Rng) -> Result<(), Error>
+    uses alloc
+{
+    let mut x: Vec<f64> = vec_new();
+    let mut y: Vec<f64> = vec_new();
+    let mut a: Vec<usize> = vec_new();
+    let mut d: Vec<usize> = vec_new();
+    for _i in 0..rows {
+        let u = normal(&mut g);
+        let v = normal(&mut g);
+        let w = uniform_between(&mut g, -1.0, 1.0);
+        let k = pick(&mut g, 3);
+        let m = pick(&mut g, 3);
+        let same = uniform(&mut g);
+        let half = 3.141592653589793 * w;
+        let first = if which == 0 || which == 7 {
+            u
+        } else {
+            if which == 2 { ml_trig::cos(half) + 0.2 * u } else { w }
+        };
+        let second = if which == 0 {
+            0.5 * u + 0.8660254037844386 * v
+        } else {
+            if which == 7 {
+                0.2 * u + 0.9797958971132712 * v
+            } else {
+                if which == 1 {
+                    2.0 * w * w - 1.0 + 0.3 * v
+                } else {
+                    if which == 2 {
+                        ml_trig::sin(half) + 0.2 * v
+                    } else {
+                        if which == 3 {
+                            v + 0.5 * (k as% f64)
+                        } else {
+                            if which == 4 {
+                                if k == 0 { v } else { 2.0 * v }
+                            } else {
+                                ml_trig::sin(2.0 * half) + 0.5 * v
+                            }
+                        }
+                    }
+                }
+            }
+        };
+        push(&mut x, first)?;
+        push(&mut y, second)?;
+        push(&mut a, if which == 4 && k > 1 { 1 } else { k })?;
+        push(&mut d, if same < 0.4 { k } else { m })?;
+    }
+    if which == 3 || which == 4 {
+        push(&mut c, of_codes(a, 3))?;
+        return push(&mut c, of_numbers(y));
+    }
+    if which == 5 {
+        push(&mut c, of_codes(a, 3))?;
+        return push(&mut c, of_codes(d, 3));
+    }
+    push(&mut c, of_numbers(x))?;
+    push(&mut c, of_numbers(y))
+}
+
+/// The eight relations among 30 columns, of which 14 have none. How many tables show each relation, with which reason, and
+/// how many other pairs count as found.
+fn planted(b: &mut Buffer, tables: usize) -> Result<(), Error>
+    uses alloc
+{
+    let sizes = [50usize, 100, 200, 500, 1000];
+    for n in 0..5usize {
+        let mut g = seeded(n as u64 +% 7000);
+        let mut found: Vec<usize> = filled(RELATIONS, 0usize)?;
+        let mut other_reason: Vec<usize> = filled(RELATIONS, 0usize)?;
+        let mut others: usize = 0;
+        let mut o = effort();
+        o.most = 0;
+        for _t in 0..tables {
+            let mut c: Vec<Column> = vec_new();
+            for w in 0..RELATIONS {
+                relation(w, sizes[n], &mut c, &mut g)?;
+            }
+            for _j in 0..14usize {
+                let v = normals(sizes[n], &mut g)?;
+                push(&mut c, of_numbers(v))?;
+            }
+            let s = screen(&c, o)?;
+            for k in 0..s.pairs.len() {
+                if k < s.found {
+                    let p = s.pairs[k];
+                    let w = p.first / 2;
+                    if p.second == p.first +% 1 && p.first % 2 == 0 && w < RELATIONS {
+                        add(&mut found, w);
+                        if !expected(w, p.reason) {
+                            add(&mut other_reason, w);
+                        }
+                    } else {
+                        others = others +% 1;
+                    }
+                }
+            }
+        }
+        let head = [sizes[n], tables, others];
+        counts(&mut b, "planted", &head);
+        counts(&mut b, "found", &found);
+        counts(&mut b, "otherwise", &other_reason);
+    }
+    Ok(())
+}
+
+fn add(v: &mut Vec<usize>, k: usize) {
+    if k < v.len() {
+        v[k] = v[k] +% 1;
+    }
+}
+
+/// The reason that fits a relation.
+fn expected(which: usize, r: Reason) -> bool {
+    let n = reason_number(r);
+    if which == 0 || which == 7 {
+        return n == 0;
+    }
+    if which == 3 {
+        return n == 2;
+    }
+    if which == 4 { n == 3 } else { if which == 5 { n == 4 } else { n == 1 } }
+}

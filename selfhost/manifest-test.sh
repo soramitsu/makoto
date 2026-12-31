@@ -238,6 +238,14 @@ reject "$base
 makoto = '0.2.0'"
 reject "$base
 proof_profile = 'makoto-linear/3'"
+# A request that this driver cannot serve must be refused. It never selects
+# another checker. Only the native profiles of the language version pass.
+for profile in saniwa/0.1 saniwa/0.2 saniwa/0.3 makoto-linear/1 makoto-linear/2 \
+    makoto-linear/6 makoto-linear/4x Makoto-linear/4 ''; do
+    reject "$base
+proof_profile = '$profile'"
+done
+printf '%s\nproof_profile = "makoto-linear/5"\n' "$base" | accept 'app'
 reject "$base
 [verification]
 verified_codegen=true"

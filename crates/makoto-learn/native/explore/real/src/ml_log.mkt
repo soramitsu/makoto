@@ -1,0 +1,164 @@
+use ml_real::{INFINITY, LEAST_NORMAL, NAN};
+use ml_sum::{fast_two_sum, two_product, two_sum};
+
+/// `2^54`, which makes any subnormal number normal.
+const TWO_54: f64 = 18014398509481984.0;
+
+/// `2^-54`. Below it `ln(1 + x)` is within a quarter of a unit of `x`.
+const TINY: f64 = 5.551115123125783e-17;
+
+/// `63 / 64` of `2^-53`, for `log1p_pair`.
+const SQUARE: f64 = 1.0928757898653885e-16;
+
+// ln 2 = LN2_HIGH + LN2_LOW, with 33 bits in the first part.
+const LN2_HIGH: f64 = 0.6931471804855391;
+const LN2_LOW: f64 = 7.440617110012397e-11;
+
+const LOG2_E: f64 = 1.4426950408889634;
+const LOG2_E_REST: f64 = 2.0355273740931033e-17;
+const LOG10_E: f64 = 0.4342944819032518;
+const LOG10_E_REST: f64 = 1.098319650216765e-17;
+
+// The logarithm of 2 to the base 10, with 32 bits in the first part.
+const LOG10_2_HIGH: f64 = 0.3010299955494702;
+const LOG10_2_LOW: f64 = 1.1451100898021838e-10;
+
+// ln((1 + s) / (1 - s)) = 2 s + s z (L1 + L2 z + ..) with z = s^2. The fit is within 2^-65 of
+// s.
+const L1: f64 = 0.6666666666666666;
+const L2: f64 = 0.40000000000004954;
+const L3: f64 = 0.2857142856939588;
+const L4: f64 = 0.22222222609819556;
+const L5: f64 = 0.1818177809593777;
+const L6: f64 = 0.1538700121008097;
+const L7: f64 = 0.1325185178833613;
+const L8: f64 = 0.1323759895713118;
+
+/// A positive number as `2^k m` with `m` from 0.70710 to 1.41421.
+struct Split {
+    k: f64,
+    m: f64,
+}
+
+/// The top bits of `sqrt(1/2)`.
+const ROOT_HALF: u64 = 0x3fe6a09e00000000;
+
+/// For finite `x > 0`.
+fn split(x: f64) -> Split {
+    let small: bool = x < LEAST_NORMAL;
+    // Adding the distance from `sqrt(1/2)` to 1 carries into the exponent just when the
+    // fraction is at least that of `sqrt(1/2)`.
+    let b: u64 = f64_to_bits(if small { x * TWO_54 } else { x })
+        +% (0x3ff0000000000000 - ROOT_HALF);
+    let k: i32 = ((b >> 52) & 0xfff) as i32 - (if small { 1077 } else { 1023 });
+    Split { k: k as f64, m: f64_from_bits((b & 0xfffffffffffff) +% ROOT_HALF) }
+}
+
+/// `k ln 2 + ln(1 + f) + d` for `1 + f` from 0.7071 to 1.4143 and a tiny `d`.
+fn logarithm(k: f64, f: f64, d: f64) -> Pair {
+    let s = f / (2.0 + f);
+    let z = s * s;
+    let w = z * z;
+    let r = z * (((L1 + z * L2) + w * (L3 + z * L4)) + w * w * ((L5 + z * L6) + w * (L7 + z * L8)));
+    // The first 26 bits of `f` have an exact square.
+    let h = f64_from_bits(f64_to_bits(f) & 0xfffffffff8000000);
+    let a = 0.5 * (h * h);
+    let b = 0.5 * ((f - h) * (f + h));
+    let t = fast_two_sum(k * LN2_HIGH, f);
+    let u = fast_two_sum(t.hi, -a);
+    let rest = (t.lo + (k * LN2_LOW + d)) + (s * ((a + b) + r) - b);
+    Pair { hi: u.hi, lo: u.lo + rest }
+}
+
+/// The result for an argument without a finite logarithm: negative, zero, infinite or a NaN.
+fn special(x: f64) -> f64 {
+    if x == 0.0 {
+        return -INFINITY;
+    }
+    if x > 0.0 { x } else { NAN }
+}
+
+fn regular(x: f64) -> bool {
+    x > 0.0 && x < INFINITY
+}
+
+pub fn ln_pair(x: f64) -> Pair {
+    let q = split(x);
+    let p = logarithm(q.k, q.m - 1.0, 0.0);
+    fast_two_sum(p.hi, p.lo)
+}
+
+pub fn ln(x: f64) -> f64 {
+    if !regular(x) {
+        return special(x);
+    }
+    let q = split(x);
+    let p = logarithm(q.k, q.m - 1.0, 0.0);
+    p.hi + p.lo
+}
+
+/// `ln x + d` for finite `x > 0` that is not next to 1, and a small `d`.
+fn displaced(x: f64, d: f64) -> Pair {
+    let q = split(x);
+    logarithm(q.k, q.m - 1.0, d)
+}
+
+pub fn log1p_pair(p: Pair) -> Pair {
+    let x = p.hi;
+    if x > -0.29 && x < 0.41 {
+        let l = logarithm(0.0, x, p.lo / (1.0 + x));
+        return fast_two_sum(l.hi, l.lo);
+    }
+    let u = two_sum(1.0, x);
+    let rest = u.lo + p.lo;
+    let d = rest / u.hi;
+    let l = displaced(u.hi, d);
+    // `ln(1 + d)` is `d` up to `d^2 / 2`, which is negligible unless `x` is next to -1, where
+    // `1 + x` can be as small as `p.lo`. When it comes to 2^-54 of the result, `1 + x + p.lo`
+    // is rounded first, which leaves a `d` of at most 2^-53.
+    if d * d > f64_abs(l.hi) * SQUARE {
+        let v = two_sum(u.hi, rest);
+        let m = displaced(v.hi, v.lo / v.hi);
+        return fast_two_sum(m.hi, m.lo);
+    }
+    fast_two_sum(l.hi, l.lo)
+}
+
+pub fn log1p(x: f64) -> f64 {
+    if f64_abs(x) < TINY {
+        return x;
+    }
+    if !(x > -1.0 && x < INFINITY) {
+        return special(1.0 + x);
+    }
+    let p = log1p_pair(Pair { hi: x, lo: 0.0 });
+    p.hi + p.lo
+}
+
+/// `p` times the constant `c + rest`.
+fn times(p: Pair, c: f64, rest: f64) -> Pair {
+    let m = two_product(p.hi, c);
+    Pair { hi: m.hi, lo: m.lo + (p.lo * c + p.hi * rest) }
+}
+
+pub fn log2(x: f64) -> f64 {
+    if !regular(x) {
+        return special(x);
+    }
+    let q = split(x);
+    let l = logarithm(0.0, q.m - 1.0, 0.0);
+    let p = times(fast_two_sum(l.hi, l.lo), LOG2_E, LOG2_E_REST);
+    let s = fast_two_sum(q.k, p.hi);
+    s.hi + (s.lo + p.lo)
+}
+
+pub fn log10(x: f64) -> f64 {
+    if !regular(x) {
+        return special(x);
+    }
+    let q = split(x);
+    let l = logarithm(0.0, q.m - 1.0, 0.0);
+    let p = times(fast_two_sum(l.hi, l.lo), LOG10_E, LOG10_E_REST);
+    let s = fast_two_sum(q.k * LOG10_2_HIGH, p.hi);
+    s.hi + (s.lo + (p.lo + q.k * LOG10_2_LOW))
+}

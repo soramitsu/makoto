@@ -1,0 +1,491 @@
+use ml_real::INFINITY;
+use ml_trees::{LEAF, is_even};
+use ml_vec::{filled, pop, push, row_fits};
+
+/// What the subtree below each node amounts to at present. A child has a higher number than
+/// its parent, so one pass from the end fills these.
+struct Below {
+    parent: Vec<usize>,
+    /// The sum of `decrease` over the splits, their number, and the risk of the leaves.
+    drop: Vec<f64>,
+    splits: Vec<usize>,
+    risk: Vec<f64>,
+    /// The risk of the node as a leaf.
+    own: Vec<f64>,
+}
+
+fn is_split(feature: &[usize], left: &[usize], right: &[usize], i: usize) -> bool {
+    if i >= feature.len() || i >= left.len() || i >= right.len() {
+        return false;
+    }
+    feature[i] != LEAF
+        && left[i] > i
+        && right[i] > i
+        && left[i] < feature.len()
+        && right[i] < feature.len()
+}
+
+/// Set the sums of a divided node from those of its children.
+fn combine(
+    i: usize,
+    l: usize,
+    r: usize,
+    decrease: &[f64],
+    drop: &mut [f64],
+    splits: &mut [usize],
+    risk: &mut [f64],
+)
+    requires i < decrease.len() && l < decrease.len() && r < decrease.len()
+    requires drop.len() == decrease.len()
+    requires splits.len() == decrease.len() && risk.len() == decrease.len()
+    ensures drop.len() == old(drop).len()
+    ensures splits.len() == old(splits).len()
+    ensures risk.len() == old(risk).len()
+{
+    drop[i] = decrease[i] + (drop[l] + drop[r]);
+    splits[i] = 1 +% splits[l] +% splits[r];
+    risk[i] = risk[l] + risk[r];
+}
+
+fn combine_all(
+    feature: &[usize],
+    left: &[usize],
+    right: &[usize],
+    decrease: &[f64],
+    parent: &mut [usize],
+    drop: &mut [f64],
+    splits: &mut [usize],
+    risk: &mut [f64],
+)
+    requires left.len() == feature.len() && right.len() == feature.len()
+    requires decrease.len() == feature.len() && parent.len() == feature.len()
+    requires drop.len() == feature.len() && splits.len() == feature.len()
+    requires risk.len() == feature.len()
+{
+    let n = feature.len();
+    for k in 0..n {
+        let i = n - 1 - k;
+        if is_split(&feature, &left, &right, i) {
+            let l = left[i];
+            let r = right[i];
+            if l < n && r < n {
+                parent[l] = i;
+                parent[r] = i;
+                combine(i, l, r, &decrease, &mut drop, &mut splits, &mut risk);
+            }
+        }
+    }
+}
+
+fn weigh_risks(impurity: &[f64], weight: &[f64], out: &mut [f64])
+    requires impurity.len() == out.len() && weight.len() == out.len()
+{
+    for i in 0..out.len() {
+        out[i] = impurity[i] * (weight[i] / weight[0]);
+    }
+}
+
+fn below(t: &Tree, n: usize) -> Result<Below, Error>
+    uses alloc
+    requires n == t.feature.len()
+{
+    let mut own = filled(n, 0.0)?;
+    let mut risk = filled(n, 0.0)?;
+    let mut parent = filled(n, LEAF)?;
+    let mut drop = filled(n, 0.0)?;
+    let mut splits = filled(n, 0usize)?;
+    if t.impurity.len() != n || t.weight.len() != n || t.decrease.len() != n {
+        return Err(Error::Shape);
+    }
+    if t.left.len() != n || t.right.len() != n {
+        return Err(Error::Shape);
+    }
+    weigh_risks(&t.impurity, &t.weight, &mut own);
+    weigh_risks(&t.impurity, &t.weight, &mut risk);
+    combine_all(
+        &t.feature,
+        &t.left,
+        &t.right,
+        &t.decrease,
+        &mut parent,
+        &mut drop,
+        &mut splits,
+        &mut risk,
+    );
+    Ok(Below { parent: parent, drop: drop, splits: splits, risk: risk, own: own })
+}
+
+// The least worth among the splits is kept in a tournament: element `size + i` is that of node
+// `i`, infinite for a leaf, and element `k` below `size` is the smaller of `2 k` and `2 k + 1`.
+
+fn smaller(a: f64, b: f64) -> f64 {
+    if b < a { b } else { a }
+}
+
+/// Set the worth of one node.
+fn play(keys: &mut [f64], size: usize, i: usize, x: f64)
+    requires keys.len() == 2 * size
+    ensures keys.len() == old(keys).len()
+{
+    if i >= size {
+        return;
+    }
+    let mut k: usize = size + i;
+    keys[k] = x;
+    while k > 1
+        invariant keys.len() == 2 * size
+        invariant k < 2 * size
+        decreases k
+    {
+        k = k / 2;
+        keys[k] = smaller(keys[2 * k], keys[2 * k + 1]);
+    }
+}
+
+/// The lowest node with the least worth.
+fn weakest(keys: &[f64], size: usize) -> usize
+    requires keys.len() == 2 * size
+{
+    let mut k: usize = 1;
+    while k < size
+        invariant k >= 1
+        decreases 2 * size - k
+    {
+        k = if keys[2 * k] <= keys[2 * k + 1] { 2 * k } else { 2 * k + 1 };
+    }
+    k -% size
+}
+
+fn worth(drop: &[f64], splits: &[usize], i: usize) -> f64 {
+    if i < drop.len() && i < splits.len() && splits[i] > 0 {
+        return drop[i] / (splits[i] as% f64);
+    }
+    INFINITY
+}
+
+fn first_keys(keys: &mut [f64], size: usize, drop: &[f64], splits: &[usize])
+    requires keys.len() == 2 * size && size >= 1
+{
+    for i in 0..size {
+        keys[size + i] = worth(&drop, &splits, i);
+    }
+    for j in 1..size {
+        let k = size - j;
+        keys[k] = smaller(keys[2 * k], keys[2 * k + 1]);
+    }
+}
+
+/// Make node `at` a leaf, and forget the splits below it. `waiting` is storage.
+fn collapse(
+    t: &Tree,
+    at: usize,
+    alpha: f64,
+    b: &mut Below,
+    keys: &mut [f64],
+    size: usize,
+    critical: &mut [f64],
+    waiting: &mut Vec<usize>,
+) -> Result<(), Error>
+    uses alloc
+    requires keys.len() == 2 * size
+    ensures keys.len() == old(keys).len()
+    ensures critical.len() == old(critical).len()
+{
+    push(&mut waiting, at)?;
+    // Every node is taken from the list at most once in all, because `splits` is then 0.
+    for step in 0..size
+        invariant keys.len() == 2 * size
+        invariant critical.len() == old(critical).len()
+    {
+        let top = pop(&mut waiting);
+        let Some(i) = top else {
+            break;
+        };
+        if i < critical.len() && splits_at(&b.splits, i) > 0 {
+            critical[i] = alpha;
+            play(&mut keys, size, i, INFINITY);
+            put_index(&mut b.splits, i, 0);
+            put_number(&mut b.drop, i, 0.0);
+            push(&mut waiting, splits_at(&t.left, i))?;
+            push(&mut waiting, splits_at(&t.right, i))?;
+        }
+    }
+    let own = number_at(&b.own, at);
+    put_number(&mut b.risk, at, own);
+    Ok(())
+}
+
+fn splits_at(v: &[usize], i: usize) -> usize {
+    if i < v.len() { v[i] } else { 0 }
+}
+
+fn number_at(v: &[f64], i: usize) -> f64 {
+    if i < v.len() { v[i] } else { 0.0 }
+}
+
+fn put_index(v: &mut [usize], i: usize, x: usize) {
+    if i < v.len() {
+        v[i] = x;
+    }
+}
+
+fn put_number(v: &mut [f64], i: usize, x: f64) {
+    if i < v.len() {
+        v[i] = x;
+    }
+}
+
+/// Add up the ancestors of `at` again.
+fn refresh(
+    left: &[usize],
+    right: &[usize],
+    decrease: &[f64],
+    parent: &[usize],
+    drop: &mut [f64],
+    splits: &mut [usize],
+    risk: &mut [f64],
+    at: usize,
+    keys: &mut [f64],
+    size: usize,
+)
+    requires keys.len() == 2 * size
+    ensures keys.len() == old(keys).len()
+{
+    let n = decrease.len();
+    if left.len() != n || right.len() != n || parent.len() != n || at >= n {
+        return;
+    }
+    if drop.len() != n || splits.len() != n || risk.len() != n {
+        return;
+    }
+    let mut i: usize = at;
+    while parent[i] < i
+        invariant i < n
+        invariant drop.len() == n
+        invariant splits.len() == n
+        invariant risk.len() == n
+        invariant keys.len() == 2 * size
+        decreases i
+    {
+        i = parent[i];
+        let l = left[i];
+        let r = right[i];
+        if l < n && r < n {
+            combine(i, l, r, &decrease, &mut drop, &mut splits, &mut risk);
+            play(&mut keys, size, i, worth(&drop, &splits, i));
+        }
+    }
+}
+
+fn record(s: &mut Sequence, b: &Below, alpha: f64) -> Result<(), Error>
+    uses alloc
+{
+    push(&mut s.alphas, alpha)?;
+    push(&mut s.leaves, splits_at(&b.splits, 0) +% 1)?;
+    push(&mut s.risks, number_at(&b.risk, 0))
+}
+
+/// 1 + 2^-40.
+const NEAR: f64 = 1.0000000000009095;
+
+/// Cut every split whose worth is at most `limit`.
+fn cut_until(
+    t: &Tree,
+    limit: f64,
+    alpha: f64,
+    b: &mut Below,
+    keys: &mut [f64],
+    size: usize,
+    critical: &mut [f64],
+    waiting: &mut Vec<usize>,
+) -> Result<(), Error>
+    uses alloc
+    requires keys.len() == 2 * size && size >= 1
+    ensures keys.len() == old(keys).len()
+    ensures critical.len() == old(critical).len()
+{
+    for step in 0..size
+        invariant keys.len() == 2 * size
+        invariant critical.len() == old(critical).len()
+    {
+        if !(keys[1] <= limit) {
+            break;
+        }
+        let at = weakest(&keys, size);
+        collapse(&t, at, alpha, &mut b, &mut keys, size, &mut critical, &mut waiting)?;
+        refresh(
+            &t.left,
+            &t.right,
+            &t.decrease,
+            &b.parent,
+            &mut b.drop,
+            &mut b.splits,
+            &mut b.risk,
+            at,
+            &mut keys,
+            size,
+        );
+    }
+    Ok(())
+}
+
+/// The least power of two that is not below `n`.
+fn power(n: usize) -> usize
+    requires n <= 0x4000000000000000
+    ensures result >= 1
+    ensures result <= 0x4000000000000000
+{
+    let mut p: usize = 1;
+    while p < n
+        invariant p >= 1
+        invariant p <= 0x4000000000000000
+        decreases 0x4000000000000000 - p
+    {
+        if p > 0x2000000000000000 {
+            break;
+        }
+        p = 2 * p;
+    }
+    p
+}
+
+fn cut_all(
+    t: &Tree,
+    b: &mut Below,
+    keys: &mut [f64],
+    size: usize,
+    critical: &mut [f64],
+    s: &mut Sequence,
+) -> Result<(), Error>
+    uses alloc
+    requires keys.len() == 2 * size && size >= 1
+    ensures critical.len() == old(critical).len()
+{
+    let mut waiting: Vec<usize> = vec_new();
+    let mut alpha = 0.0;
+    for step in 0..size
+        invariant keys.len() == 2 * size
+        invariant critical.len() == old(critical).len()
+    {
+        cut_until(&t, alpha * NEAR, alpha, &mut b, &mut keys, size, &mut critical, &mut waiting)?;
+        record(&mut s, &b, alpha)?;
+        if !(keys[1] < INFINITY) {
+            break;
+        }
+        alpha = keys[1];
+    }
+    Ok(())
+}
+
+pub fn sequence(t: &Tree) -> Result<Sequence, Error> {
+    let n = t.feature.len();
+    if !is_even(&t) {
+        return Err(Error::Shape);
+    }
+    if n > 0x4000000000000000 {
+        return Err(Error::Limit);
+    }
+    let size = power(n);
+    let mut b = below(&t, n)?;
+    let mut keys = filled(2 * size, INFINITY)?;
+    let mut critical = filled(n, 0.0)?;
+    first_keys(&mut keys, size, &b.drop, &b.splits);
+    let mut s = Sequence {
+        alphas: vec_new(),
+        leaves: vec_new(),
+        risks: vec_new(),
+        critical: vec_new(),
+    };
+    cut_all(&t, &mut b, &mut keys, size, &mut critical, &mut s)?;
+    s.critical = critical;
+    Ok(s)
+}
+
+/// A node of the old tree that waits to be copied under `parent` of the new one.
+#[derive(Copy)]
+struct Waiting {
+    node: usize,
+    parent: usize,
+    left: bool,
+}
+
+fn flag_at(v: &[bool], i: usize) -> bool {
+    if i < v.len() { v[i] } else { false }
+}
+
+/// Append a copy of node `i`, as a leaf unless `split` holds.
+fn copy_node(t: &Tree, i: usize, split: bool, out: &mut Tree) -> Result<(), Error>
+    uses alloc
+{
+    let gone = 0.0 / 0.0;
+    push(&mut out.feature, if split { splits_at(&t.feature, i) } else { LEAF })?;
+    push(&mut out.threshold, if split { number_at(&t.threshold, i) } else { gone })?;
+    push(&mut out.missing_left, split && flag_at(&t.missing_left, i))?;
+    push(&mut out.left, LEAF)?;
+    push(&mut out.right, LEAF)?;
+    push(&mut out.rows, splits_at(&t.rows, i))?;
+    push(&mut out.weight, number_at(&t.weight, i))?;
+    push(&mut out.impurity, number_at(&t.impurity, i))?;
+    push(&mut out.decrease, if split { number_at(&t.decrease, i) } else { 0.0 })?;
+    copy_value(&t.value, i, t.outputs, &mut out.value)
+}
+
+fn copy_value(value: &[f64], i: usize, outputs: usize, out: &mut Vec<f64>) -> Result<(), Error>
+    uses alloc
+{
+    for c in 0..outputs {
+        let at = (i as u128) *% (outputs as u128) +% (c as u128);
+        let x = if at < value.len() as u128 { value[at as usize] } else { 0.0 };
+        push(&mut out, x)?;
+    }
+    Ok(())
+}
+
+pub fn prune(t: &Tree, s: &Sequence, alpha: f64) -> Result<Tree, Error> {
+    let n = t.feature.len();
+    if !is_even(&t) || s.critical.len() != n {
+        return Err(Error::Shape);
+    }
+    if alpha != alpha {
+        return Err(Error::Domain);
+    }
+    let mut out = Tree {
+        features: t.features,
+        outputs: t.outputs,
+        feature: vec_new(),
+        threshold: vec_new(),
+        missing_left: vec_new(),
+        left: vec_new(),
+        right: vec_new(),
+        rows: vec_new(),
+        weight: vec_new(),
+        impurity: vec_new(),
+        decrease: vec_new(),
+        value: vec_new(),
+    };
+    let mut waiting: Vec<Waiting> = vec_new();
+    let first = Waiting { node: 0, parent: LEAF, left: true };
+    push(&mut waiting, first)?;
+    for step in 0..n {
+        let top = pop(&mut waiting);
+        let Some(w) = top else {
+            break;
+        };
+        let at = out.feature.len();
+        let split = is_split(&t.feature, &t.left, &t.right, w.node)
+            && number_at(&s.critical, w.node) > alpha;
+        copy_node(&t, w.node, split, &mut out)?;
+        if w.left {
+            put_index(&mut out.left, w.parent, at);
+        } else {
+            put_index(&mut out.right, w.parent, at);
+        }
+        if split {
+            let r = Waiting { node: splits_at(&t.right, w.node), parent: at, left: false };
+            push(&mut waiting, r)?;
+            let l = Waiting { node: splits_at(&t.left, w.node), parent: at, left: true };
+            push(&mut waiting, l)?;
+        }
+    }
+    Ok(out)
+}

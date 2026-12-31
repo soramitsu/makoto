@@ -1,0 +1,168 @@
+use ml_model_additive_sums::mirror;
+use ml_model_curvature::curvature;
+use ml_model_family::{deviance, point, valid};
+use ml_model_terms::{NONE, enter};
+use ml_real::{INFINITY, NAN};
+use ml_vec::{fill, filled};
+
+fn cell(x: &[f64], i: usize) -> f64 {
+    if i < x.len() { x[i] } else { NAN }
+}
+
+/// The sum of `values[r] c[at[r]]` over the first `k` entries.
+fn picked(at: &[usize], values: &[f64], k: usize, c: &[f64]) -> f64 {
+    let mut s = 0.0;
+    if k <= at.len() && k <= values.len() {
+        for r in 0..k {
+            let j = at[r];
+            if j < c.len() {
+                s = s + values[r] * c[j];
+            }
+        }
+    }
+    s
+}
+
+pub fn linear_of(l: &Layout, x: &Matrix, c: &[f64], out: &mut [f64]) -> Result<usize, Error> {
+    let mut at = filled(l.slots, 0usize)?;
+    let mut values = filled(l.slots, 0.0)?;
+    let mut outside: usize = 0;
+    for i in 0..out.len() {
+        let k = enter(&l, &x.data, i *% x.cols, &mut at, &mut values);
+        if k == NONE {
+            out[i] = NAN;
+            outside = outside +% 1;
+        } else {
+            out[i] = picked(&at, &values, k, &c);
+        }
+    }
+    Ok(outside)
+}
+
+/// `row[at[r]] = row[at[r]] + f values[r]`.
+fn add_entries(f: f64, at: &[usize], values: &[f64], row: &mut [f64])
+    ensures row.len() == old(row).len()
+{
+    for r in 0..at.len() {
+        let j = at[r];
+        if j < row.len() && r < values.len() {
+            row[j] = row[j] + f * values[r];
+        }
+    }
+}
+
+/// Add `w x x^T` for the first `k` entries, on and above the diagonal.
+fn add_square(w: f64, at: &[usize], values: &[f64], k: usize, gram: &mut [f64], width: usize)
+    ensures gram.len() == old(gram).len()
+{
+    if k <= at.len() && k <= values.len() {
+        for r in 0..k {
+            let i = at[r];
+            let begin = i *% width;
+            if begin <= gram.len() && width <= gram.len() - begin {
+                add_entries(
+                    w * values[r],
+                    &at[r..k],
+                    &values[r..k],
+                    &mut gram[begin..begin + width],
+                );
+            }
+        }
+    }
+}
+
+pub fn gather(
+    l: &Layout,
+    x: &Matrix,
+    ws: &[f64],
+    scores: &[f64],
+    gram: &mut [f64],
+    score: &mut [f64],
+) -> Result<(), Error> {
+    let mut at = filled(l.slots, 0usize)?;
+    let mut values = filled(l.slots, 0.0)?;
+    fill(&mut gram, 0.0);
+    fill(&mut score, 0.0);
+    for i in 0..x.rows {
+        let (w, s) = (cell(&ws, i), cell(&scores, i));
+        if w != 0.0 || s != 0.0 {
+            let k = enter(&l, &x.data, i *% x.cols, &mut at, &mut values);
+            if k == NONE || k > at.len() || k > values.len() {
+                return Err(Error::Domain);
+            }
+            add_entries(s, &at[0..k], &values[0..k], &mut score);
+            if gram.len() > 0 {
+                add_square(w, &at, &values, k, &mut gram, l.raws);
+            }
+        }
+    }
+    if gram.len() > 0 {
+        mirror(&mut gram, l.raws);
+    }
+    Ok(())
+}
+
+/// `x^T a x` for the first `k` entries and a symmetric table.
+fn quadratic(at: &[usize], values: &[f64], k: usize, a: &[f64], width: usize) -> f64 {
+    let mut s = 0.0;
+    if k <= at.len() && k <= values.len() {
+        for r in 0..k {
+            let begin = at[r] *% width;
+            if begin <= a.len() && width <= a.len() - begin {
+                let v = values[r];
+                let above = picked(&at[r..k], &values[r..k], k - r, &a[begin..begin + width]);
+                s = s + v * (2.0 * above - v * cell(&a, begin +% at[r]));
+            }
+        }
+    }
+    s
+}
+
+pub fn quadratics(l: &Layout, x: &Matrix, a: &[f64], out: &mut [f64]) -> Result<(), Error> {
+    let mut at = filled(l.slots, 0usize)?;
+    let mut values = filled(l.slots, 0.0)?;
+    for i in 0..out.len() {
+        let k = enter(&l, &x.data, i *% x.cols, &mut at, &mut values);
+        out[i] = if k == NONE { NAN } else { quadratic(&at, &values, k, &a, l.raws) };
+    }
+    Ok(())
+}
+
+pub fn deviance_at(r: &Response, u: &[f64]) -> f64 {
+    let mut s = ml_sum::Pair { hi: 0.0, lo: 0.0 };
+    for i in 0..u.len() {
+        let w = cell(&r.weights, i);
+        if w > 0.0 {
+            let p = point(r.family, r.link, u[i]);
+            if !valid(r.family, r.link, u[i], p) {
+                return INFINITY;
+            }
+            ml_sum::accumulate(&mut s, w * deviance(r.family, cell(&r.y, i), p));
+        }
+    }
+    let d = ml_sum::total(s);
+    if d == d { d } else { INFINITY }
+}
+
+pub fn information(r: &Response, u: &[f64], which: Which, ws: &mut [f64], scores: &mut [f64]) {
+    for i in 0..u.len() {
+        let w = cell(&r.weights, i);
+        let mut a = 0.0;
+        let mut b = 0.0;
+        if w > 0.0 {
+            let p = point(r.family, r.link, u[i]);
+            let c = curvature(r.family, r.link, u[i], cell(&r.y, i), p);
+            b = w * c.score;
+            a = w
+                * match which {
+                    Which::Expected => c.expected,
+                    Which::Observed => c.observed,
+                    Which::Change => c.change,
+                };
+        }
+        if i < ws.len() && i < scores.len() {
+            ws[i] = a;
+            scores[i] = b;
+        }
+    }
+}

@@ -1,0 +1,340 @@
+use ml_extended::exactly;
+use ml_normal::sf_quantile;
+use ml_real::{NAN, is_nan};
+use ml_stats_sums::ZERO;
+use ml_sum::{Pair, pair_add, pair_div, pair_mul, pair_sqrt};
+use ml_survival_band::{band, hazard_band};
+use ml_survival_sample::{check, chosen};
+use ml_survival_spread::{Quantity, counted, sampled};
+use ml_survival_steps::{Step, Steps, steps};
+use ml_vec::{filled, push};
+
+pub fn curve_options() -> CurveOptions {
+    CurveOptions { level: 0.95, scale: Scale::LogLog, robust: false }
+}
+
+pub fn is_lined(c: &Curve) -> bool {
+    let n = c.times.len();
+    if c.at_risk.len() != n || c.events.len() != n || c.cut.len() != n {
+        return false;
+    }
+    if c.survival.len() != n || c.error.len() != n || c.low.len() != n || c.high.len() != n {
+        return false;
+    }
+    if c.hazard.len() != n || c.hazard_error.len() != n {
+        return false;
+    }
+    c.hazard_low.len() == n && c.hazard_high.len() == n
+}
+
+fn rounded(p: Pair) -> f64 {
+    p.hi + p.lo
+}
+
+/// The survival after each step.
+fn products(steps: &[Step], out: &mut [Pair])
+    ensures out.len() == old(out).len()
+{
+    let mut s = exactly(1.0);
+    for k in 0..out.len() {
+        if k < steps.len() && steps[k].events.hi > 0.0 {
+            let x = steps[k];
+            s = if x.staying.hi > 0.0 { pair_mul(s, pair_div(x.staying, x.risk)) } else { ZERO };
+        }
+        out[k] = s;
+    }
+}
+
+fn sums(steps: &[Step], out: &mut [Pair])
+    ensures out.len() == old(out).len()
+{
+    let mut h = ZERO;
+    for k in 0..out.len() {
+        if k < steps.len() && steps[k].events.hi > 0.0 {
+            h = pair_add(h, pair_div(steps[k].events, steps[k].risk));
+        }
+        out[k] = h;
+    }
+}
+
+/// One of the numbers of a step.
+#[derive(Copy)]
+enum Part {
+    Time,
+    Risk,
+    Events,
+    Cut,
+}
+
+fn parts(steps: &[Step], p: Part) -> Result<Vec<f64>, Error>
+    uses alloc
+    ensures match result {
+        Ok(v) => v.len() == steps.len(),
+        Err(_) => true,
+    }
+{
+    let mut out = filled(steps.len(), 0.0)?;
+    fill_parts(&steps, p, &mut out);
+    Ok(out)
+}
+
+fn fill_parts(steps: &[Step], p: Part, out: &mut [f64])
+    ensures out.len() == old(out).len()
+{
+    for k in 0..out.len() {
+        if k < steps.len() {
+            let x = steps[k];
+            out[k] = match p {
+                Part::Time => x.time,
+                Part::Risk => rounded(x.risk),
+                Part::Events => rounded(x.events),
+                Part::Cut => rounded(x.cut),
+            };
+        }
+    }
+}
+
+fn fill_values(v: &[Pair], out: &mut [f64])
+    ensures out.len() == old(out).len()
+{
+    for k in 0..out.len() {
+        if k < v.len() {
+            out[k] = rounded(v[k]);
+        }
+    }
+}
+
+fn fill_error(v: &[Pair], variance: &[Pair], q: Quantity, out: &mut [f64])
+    ensures out.len() == old(out).len()
+{
+    for k in 0..out.len() {
+        if k < v.len() && k < variance.len() && !is_nan(variance[k].hi) {
+            let e = pair_sqrt(variance[k]);
+            out[k] = match q {
+                Quantity::LogSurvival => rounded(pair_mul(v[k], e)),
+                Quantity::Hazard => rounded(e),
+            };
+        }
+    }
+}
+
+fn fill_ends(
+    v: &[Pair],
+    variance: &[Pair],
+    z: f64,
+    scale: Scale,
+    q: Quantity,
+    low: &mut [f64],
+    high: &mut [f64],
+)
+    ensures low.len() == old(low).len()
+    ensures high.len() == old(high).len()
+{
+    for k in 0..low.len() {
+        if k < v.len() && k < variance.len() && k < high.len() {
+            let e = match q {
+                Quantity::LogSurvival => band(v[k], variance[k], z, scale),
+                Quantity::Hazard => hazard_band(v[k], variance[k], z, scale),
+            };
+            low[k] = e.low;
+            high[k] = e.high;
+        }
+    }
+}
+
+/// The estimate `q` with its error and interval, a number for each step in each.
+fn estimate(
+    s: &Sample,
+    x: &Steps,
+    q: Quantity,
+    o: CurveOptions,
+    value: &mut [f64],
+    error: &mut [f64],
+    low: &mut [f64],
+    high: &mut [f64],
+) -> Result<(), Error>
+    uses alloc
+    ensures value.len() == old(value).len()
+    ensures error.len() == old(error).len()
+    ensures low.len() == old(low).len()
+    ensures high.len() == old(high).len()
+{
+    let mut v = filled(x.steps.len(), ZERO)?;
+    match q {
+        Quantity::LogSurvival => products(&x.steps, &mut v),
+        Quantity::Hazard => sums(&x.steps, &mut v),
+    }
+    let variance = if o.robust { sampled(&s, &x, q)? } else { counted(&x, q)? };
+    let z = sf_quantile(0.5 * (1.0 - o.level));
+    fill_values(&v, &mut value);
+    fill_error(&v, &variance, q, &mut error);
+    fill_ends(&v, &variance, z, o.scale, q, &mut low, &mut high);
+    Ok(())
+}
+
+/// Whether the survival is 0 before the last step.
+fn early_end(s: &[f64]) -> bool {
+    let n = s.len();
+    n > 1 && s[n - 2] == 0.0
+}
+
+/// A curve for the steps without its estimates.
+fn prepared(x: &Steps, o: CurveOptions) -> Result<Curve, Error>
+    uses alloc
+{
+    let n = x.steps.len();
+    Ok(
+        Curve {
+            times: parts(&x.steps, Part::Time)?,
+            at_risk: parts(&x.steps, Part::Risk)?,
+            events: parts(&x.steps, Part::Events)?,
+            cut: parts(&x.steps, Part::Cut)?,
+            survival: filled(n, 0.0)?,
+            error: filled(n, NAN)?,
+            low: filled(n, NAN)?,
+            high: filled(n, NAN)?,
+            hazard: filled(n, 0.0)?,
+            hazard_error: filled(n, NAN)?,
+            hazard_low: filled(n, NAN)?,
+            hazard_high: filled(n, NAN)?,
+            level: o.level,
+            robust: o.robust,
+            observations: x.rows.len(),
+            emptied: false,
+        },
+    )
+}
+
+fn drawn(s: &Sample, o: CurveOptions) -> Result<Curve, Error>
+    uses alloc
+{
+    if !(o.level > 0.0 && o.level < 1.0) {
+        return Err(Error::Domain);
+    }
+    let x = steps(&s)?;
+    let mut c = prepared(&x, o)?;
+    estimate(
+        &s,
+        &x,
+        Quantity::LogSurvival,
+        o,
+        &mut c.survival,
+        &mut c.error,
+        &mut c.low,
+        &mut c.high,
+    )?;
+    estimate(
+        &s,
+        &x,
+        Quantity::Hazard,
+        o,
+        &mut c.hazard,
+        &mut c.hazard_error,
+        &mut c.hazard_low,
+        &mut c.hazard_high,
+    )?;
+    c.emptied = early_end(&c.survival);
+    Ok(c)
+}
+
+pub fn curve(s: &Sample, o: CurveOptions) -> Result<Curve, Error> {
+    let c = drawn(&s, o)?;
+    if !is_lined(&c) {
+        return Err(Error::Shape);
+    }
+    Ok(c)
+}
+
+/// The rows with the code `level`.
+fn members(codes: &[usize], level: usize) -> Result<Vec<usize>, Error>
+    uses alloc
+{
+    let mut rows: Vec<usize> = vec_new();
+    for i in 0..codes.len() {
+        if codes[i] == level {
+            push(&mut rows, i)?;
+        }
+    }
+    Ok(rows)
+}
+
+fn coded(codes: &[usize], levels: usize) -> bool {
+    let mut ok = true;
+    for i in 0..codes.len() {
+        if codes[i] >= levels {
+            ok = false;
+        }
+    }
+    ok
+}
+
+pub fn curves(s: &Sample, codes: &[usize], levels: usize, o: CurveOptions) -> Result<
+    Vec<Curve>,
+    Error,
+> {
+    check(&s)?;
+    if codes.len() != s.times.len() {
+        return Err(Error::Shape);
+    }
+    if !coded(&codes, levels) {
+        return Err(Error::Domain);
+    }
+    let mut out: Vec<Curve> = vec_new();
+    for g in 0..levels {
+        let rows = members(&codes, g)?;
+        let part = chosen(&s, &rows)?;
+        let c = curve(&part, o)?;
+        push(&mut out, c)?;
+    }
+    Ok(out)
+}
+
+/// The number of times up to `x`.
+fn steps_to(times: &[f64], x: f64) -> usize
+    ensures result <= times.len()
+{
+    let mut lo: usize = 0;
+    let mut hi = times.len();
+    while lo < hi
+        invariant lo <= hi && hi <= times.len()
+        decreases hi - lo
+    {
+        let mid = lo + (hi - lo) / 2;
+        if times[mid] <= x {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+    lo
+}
+
+fn value_at(times: &[f64], s: &[f64], x: f64) -> f64 {
+    if is_nan(x) || s.len() != times.len() {
+        return NAN;
+    }
+    let k = steps_to(&times, x);
+    if k == 0 {
+        return if times.len() == 0 { NAN } else { 1.0 };
+    }
+    if k == times.len() && times[k - 1] < x && s[k - 1] > 0.0 {
+        return NAN;
+    }
+    s[k - 1]
+}
+
+fn fill_at(times: &[f64], s: &[f64], at: &[f64], out: &mut [f64])
+    ensures out.len() == old(out).len()
+{
+    for i in 0..out.len() {
+        if i < at.len() {
+            out[i] = value_at(&times, &s, at[i]);
+        }
+    }
+}
+
+pub fn survival_at(c: &Curve, at: &[f64]) -> Result<Vec<f64>, Error> {
+    let mut out = filled(at.len(), NAN)?;
+    fill_at(&c.times, &c.survival, &at, &mut out);
+    Ok(out)
+}

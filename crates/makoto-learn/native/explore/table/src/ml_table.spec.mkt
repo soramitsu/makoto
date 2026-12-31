@@ -1,0 +1,296 @@
+use ml_category::{Category, coded, consistent};
+use ml_error::Error;
+use ml_texts::{Texts, readable};
+
+/// The cells of a column. A `match` on `t.columns[i].values` lends the vector inside.
+pub enum Values {
+    Real(Vec<f64>),
+    Integer(Vec<i64>),
+    Boolean(Vec<bool>),
+    Category(Category),
+    Text(Texts),
+}
+
+/// The kind of a column without its cells.
+#[derive(Copy)]
+pub enum Kind {
+    Real,
+    Integer,
+    Boolean,
+    Category,
+    Text,
+}
+
+/// A named column. Row `i` is missing when `valid[i]` is false. Its cell in `values` can then hold
+/// anything, also the value from before `masked` took it out, so read `valid` before `values`.
+/// `reals` marks every NaN as missing. `real_column` takes the mask as it is given.
+pub struct Column {
+    pub name: Vec<u8>,
+    pub values: Values,
+    pub valid: Vec<bool>,
+}
+
+/// Columns of `rows` cells each. Names are bytes, normally UTF-8, and may repeat. A column is
+/// known by its position, which `find` gives for a name.
+pub struct Table {
+    pub rows: usize,
+    pub columns: Vec<Column>,
+}
+
+/// `v` has one cell for each entry of `valid`, codes name labels, and texts lie in their bytes.
+pub spec fn fitting(v: Values, valid: Seq<bool>) -> bool {
+    match v {
+        Values::Real(x) => x.len() == valid.len(),
+        Values::Integer(x) => x.len() == valid.len(),
+        Values::Boolean(x) => x.len() == valid.len(),
+        Values::Category(k) => {
+            k.codes.len() == valid.len()
+                && readable(k.labels)
+                && coded(k.codes@, valid, k.labels.spans.len())
+        }
+        Values::Text(x) => x.spans.len() == valid.len() && readable(x),
+    }
+}
+
+/// The invariant of a column by itself.
+pub spec fn proper(c: Column) -> bool {
+    fitting(c.values, c.valid@)
+}
+
+/// The invariant of a column in a table of `rows` rows.
+pub spec fn belongs(c: Column, rows: int) -> bool {
+    c.valid.len() == rows && proper(c)
+}
+
+/// The invariant of a table. Every function that returns a table ensures it. `add`, `rename`,
+/// `replace` and the others that change a table in place require it, and those that only read one
+/// do not. `verified` establishes it at run time for a table of unknown origin.
+pub spec fn sound(t: Table) -> bool {
+    forall |i in 0..t.columns.len()| belongs(t.columns[i], t.rows as int)
+}
+
+/// A table without columns. The first column added gives it its rows.
+pub fn empty() -> Table
+    ensures sound(result)
+    ensures result.columns.len() == 0;
+
+/// Add a column at the right. `Error::Shape` when it has another number of rows than the
+/// columns before it. `t` is unchanged on failure.
+pub fn add(t: &mut Table, c: Column) -> Result<(), Error>
+    uses alloc
+    requires sound(t) && proper(c)
+    ensures sound(t)
+    ensures is_ok(result) ==> t.columns.len() == old(t).columns.len() + 1
+    ensures is_err(result) ==> t.columns.len() == old(t).columns.len()
+    ensures old(t).columns.len() > 0 ==> t.rows == old(t).rows
+    ensures is_ok(result) ==> t.rows == c.valid.len();
+
+// `add` with a constructor in one call. Its contract says only that the table stays sound, so
+// that a function which adds many columns keeps few facts.
+
+/// Add a column of numbers. NaN means missing.
+pub fn add_reals(t: &mut Table, name: &[u8], values: Vec<f64>) -> Result<(), Error>
+    uses alloc
+    requires sound(t)
+    ensures sound(t);
+
+pub fn add_integers(t: &mut Table, name: &[u8], values: Vec<i64>) -> Result<(), Error>
+    uses alloc
+    requires sound(t)
+    ensures sound(t);
+
+pub fn add_booleans(t: &mut Table, name: &[u8], values: Vec<bool>) -> Result<(), Error>
+    uses alloc
+    requires sound(t)
+    ensures sound(t);
+
+pub fn add_texts(t: &mut Table, name: &[u8], values: Texts) -> Result<(), Error>
+    uses alloc
+    requires sound(t) && readable(values)
+    ensures sound(t);
+
+/// Whether `v` fits `valid`, found by reading every code and span.
+pub fn holds(v: &Values, valid: &[bool]) -> bool
+    ensures result ==> fitting(v, valid@);
+
+/// `t` itself after `verified`, or `Error::Shape`. As the last expression of a function it
+/// proves the postcondition of a long body.
+pub fn sealed(t: Table) -> Result<Table, Error>
+    ensures match result {
+        Ok(r) => sound(r),
+        Err(_) => true,
+    }
+    ensures match result {
+        Ok(r) => r.rows == t.rows && r.columns.len() == t.columns.len(),
+        Err(_) => true,
+    };
+
+/// `c` itself after a test that it is `proper` and has `rows` rows, or `Error::Shape`. As the
+/// last expression of a function it proves the postcondition of a long body.
+pub fn fitted(c: Column, rows: usize) -> Result<Column, Error>
+    ensures match result {
+        Ok(d) => proper(d) && d.valid.len() == rows,
+        Err(_) => true,
+    };
+
+/// Give column `i` another name. `Error::Domain` when `t` has no such column.
+pub fn rename(t: &mut Table, i: usize, name: &[u8]) -> Result<(), Error>
+    uses alloc
+    requires sound(t)
+    ensures sound(t);
+
+/// Put `c` in the place of column `i`. `Error::Domain` when `t` has no such column, and
+/// `Error::Shape` when `c` has another number of rows.
+pub fn replace(t: &mut Table, i: usize, c: Column) -> Result<(), Error>
+    requires sound(t) && proper(c)
+    ensures sound(t);
+
+/// A column of numbers. NaN means missing, here and in every function that makes a column.
+pub fn reals(name: &[u8], values: Vec<f64>) -> Result<Column, Error>
+    uses alloc
+    ensures match result {
+        Ok(c) => proper(c),
+        Err(_) => true,
+    }
+    ensures match result {
+        Ok(c) => c.valid.len() == values.len(),
+        Err(_) => true,
+    };
+
+/// A column of integers, none of them missing. `masked` takes some out.
+pub fn integers(name: &[u8], values: Vec<i64>) -> Result<Column, Error>
+    uses alloc
+    ensures match result {
+        Ok(c) => proper(c),
+        Err(_) => true,
+    }
+    ensures match result {
+        Ok(c) => c.valid.len() == values.len(),
+        Err(_) => true,
+    };
+
+/// A column of truth values, none of them missing.
+pub fn booleans(name: &[u8], values: Vec<bool>) -> Result<Column, Error>
+    uses alloc
+    ensures match result {
+        Ok(c) => proper(c),
+        Err(_) => true,
+    }
+    ensures match result {
+        Ok(c) => c.valid.len() == values.len(),
+        Err(_) => true,
+    };
+
+/// A column of texts, none of them missing. An empty text is not a missing one.
+pub fn texts(name: &[u8], values: Texts) -> Result<Column, Error>
+    uses alloc
+    requires readable(values)
+    ensures match result {
+        Ok(c) => proper(c),
+        Err(_) => true,
+    }
+    ensures match result {
+        Ok(c) => c.valid.len() == values.spans.len(),
+        Err(_) => true,
+    };
+
+/// A category from codes and labels. A code without a label makes the row missing.
+pub fn categories(name: &[u8], codes: Vec<u32>, labels: Texts) -> Result<Column, Error>
+    uses alloc
+    requires readable(labels)
+    ensures match result {
+        Ok(c) => proper(c),
+        Err(_) => true,
+    }
+    ensures match result {
+        Ok(c) => c.valid.len() == codes.len(),
+        Err(_) => true,
+    };
+
+// A column from its parts, without a copy. The number of rows is that of the mask. A NaN with a
+// true entry in the mask stays a valid cell, which `reals` avoids.
+
+pub fn real_column(name: Vec<u8>, x: Vec<f64>, valid: Vec<bool>) -> Column
+    requires x.len() == valid.len()
+    ensures proper(result)
+    ensures result.valid.len() == x.len();
+
+pub fn integer_column(name: Vec<u8>, x: Vec<i64>, valid: Vec<bool>) -> Column
+    requires x.len() == valid.len()
+    ensures proper(result)
+    ensures result.valid.len() == x.len();
+
+pub fn boolean_column(name: Vec<u8>, x: Vec<bool>, valid: Vec<bool>) -> Column
+    requires x.len() == valid.len()
+    ensures proper(result)
+    ensures result.valid.len() == x.len();
+
+pub fn text_column(name: Vec<u8>, x: Texts, valid: Vec<bool>) -> Column
+    requires x.spans.len() == valid.len() && readable(x)
+    ensures proper(result)
+    ensures result.valid.len() == x.spans.len();
+
+/// A category column from its parts. `Error::Shape` when `k` is not `consistent` with `valid`.
+pub fn category(name: Vec<u8>, k: Category, valid: Vec<bool>) -> Result<Column, Error>
+    ensures match result {
+        Ok(c) => proper(c),
+        Err(_) => true,
+    }
+    ensures match result {
+        Ok(c) => c.valid.len() == valid.len(),
+        Err(_) => true,
+    };
+
+/// `c` with every row missing for which `keep` is false. The values of those rows stay in
+/// `values`. `Error::Shape` when the lengths differ.
+pub fn masked(c: Column, keep: &[bool]) -> Result<Column, Error>
+    requires proper(c)
+    ensures match result {
+        Ok(d) => proper(d) && d.valid.len() == keep.len(),
+        Err(_) => true,
+    };
+
+pub fn kind(c: &Column) -> Kind
+    ensures (result == Kind::Text)
+        == (match c.values {
+            Values::Text(_) => true,
+            _ => false,
+        });
+
+/// The number of missing rows.
+pub fn missing(c: &Column) -> usize
+    ensures result <= c.valid.len();
+
+/// The first column with this name, or `None`.
+pub fn find(t: &Table, name: &[u8]) -> Option<usize>
+    ensures match result {
+        Some(i) => i < t.columns.len(),
+        None => true,
+    };
+
+/// `find` with `Error::Domain` for a name that no column has.
+pub fn index(t: &Table, name: &[u8]) -> Result<usize, Error>
+    ensures match result {
+        Ok(i) => i < t.columns.len(),
+        Err(_) => true,
+    };
+
+/// Whether `t` satisfies `sound`, found by reading every length, code and span.
+pub fn verified(t: &Table) -> bool
+    ensures result ==> sound(t);
+
+/// One cell. A `Label` is the position of the label in the dictionary and a `Text` the row,
+/// both to be read with `ml_texts::span`.
+#[derive(Copy)]
+pub enum Cell {
+    Missing,
+    Real(f64),
+    Integer(i64),
+    Boolean(bool),
+    Label(usize),
+    Text(usize),
+}
+
+/// The cell at a column and a row. It is `Missing` when the table has no such place.
+pub fn cell(t: &Table, column: usize, row: usize) -> Cell
+    ensures row >= t.rows && sound(t) ==> result == Cell::Missing;

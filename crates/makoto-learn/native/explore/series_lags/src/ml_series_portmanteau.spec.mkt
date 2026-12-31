@@ -1,0 +1,81 @@
+use ml_error::Error;
+use ml_infer::Test;
+use ml_stats_autocorrelation::Autocorrelation;
+
+/// Whether autocorrelations are larger than those of a series without any memory: one test for
+/// many lags, and bands for the coefficients one by one.
+///
+/// Below, `n` is the number of steps, `m` the number of values and `p[k]` the number of pairs at the
+/// lag `k`, as `ml_stats_autocorrelation` gives them, and `n[k] = p[k] + k`. Without gaps `m` and
+/// every `n[k]` are `n`, and the formulas are the published ones. With gaps they are what the same
+/// argument gives: the coefficient at the lag `k` of independent values has a variance near
+/// `p[k] / n[k]^2`. `../series_lags_tests` measures all of this on simulated series, and README.md
+/// has the figures.
+
+#[derive(Copy)]
+pub struct Portmanteau {
+    pub statistic: f64,
+    /// The degrees of freedom of the chi-squared distribution that it is compared with.
+    pub df: f64,
+    pub p_value: f64,
+    pub lags: usize,
+}
+
+/// The test of Ljung and Box (1978) that all autocorrelations at the lags 1 to `lags` are 0:
+/// `Q = n (n + 2) sum r[k]^2 / (n - k)`, and with gaps
+/// `Q = (1 + 2 / m) sum r[k]^2 n[k]^2 / p[k]`. The degrees of freedom are `lags - fitted`, where
+/// `fitted` is how many coefficients of an autoregression or a moving average were fitted if the
+/// series holds the residuals of one, and else 0.
+///
+/// The p-value is the probability of a larger `Q` for independent values from a normal
+/// distribution, by an approximation for large `n`. With 10 lags, 5 of 100 such series should have
+/// a p-value below 0.05, and 5.3 have one for `n = 500`, 6.0 for 100 and 7.7 for 30.
+///
+/// `Error::Domain` when `lags` is 0, not above `fitted`, or beyond the lags in `a`, and for a lag
+/// without any pair of values.
+pub fn ljung_box(a: &Autocorrelation, lags: usize, fitted: usize) -> Result<Portmanteau, Error>;
+
+/// The older test of Box and Pierce (1970), `Q = n sum r[k]^2`, and with gaps the sum of the
+/// `n[k] r[k]^2`. Its p-values are too large: 2.3 of 100 series of 30 independent values and 4.1 of
+/// 100 values are below 0.05 with 10 lags.
+pub fn box_pierce(a: &Autocorrelation, lags: usize, fitted: usize) -> Result<Portmanteau, Error>;
+
+/// The same two tests in the record that all tests of this library share. The statistic, the degrees of
+/// freedom and the p-value are those above, bit for bit, `first` is the number of values and
+/// `missing` the number of gaps. There is no effect size. `Caution::SmallSample` below 100 values,
+/// where the p-values are off as stated above. The number of lags is `df` plus `fitted`.
+pub fn ljung_box_test(a: &Autocorrelation, lags: usize, fitted: usize) -> Result<Test, Error>;
+pub fn box_pierce_test(a: &Autocorrelation, lags: usize, fitted: usize) -> Result<Test, Error>;
+
+/// The p-value of `ljung_box` for every number of lags up to those in `a`. Element `k` belongs to
+/// the lags 1 to `k`. It is a NaN up to the lag `fitted`, and from a lag without any pair on.
+pub fn ljung_box_by_lag(a: &Autocorrelation, fitted: usize) -> Result<Vec<f64>, Error>
+    uses alloc;
+
+/// What a band assumes.
+#[derive(Copy)]
+pub enum Band {
+    /// That the series has no memory at all. The half width is `z / sqrt(n)` for each lag, a
+    /// little too wide for large lags.
+    White,
+    /// That the series has the memory seen at the smaller lags and none from this lag on, as a
+    /// moving average has: `z sqrt((1 + 2 (r[1]^2 + .. + r[k-1]^2)) / n)`, by the formula of
+    /// Bartlett (1946). With gaps the 1 is divided by `n[k]` in place of `n`.
+    Bartlett,
+}
+
+/// The half width of a band around 0 for each autocorrelation in `a`, 0 for the lag 0. A
+/// coefficient of a series as assumed lies within it with the probability `level`, for large `n`. On
+/// average one lag in 20 is outside a band of 0.95 when there is nothing to find. With gaps `White`
+/// has `n[k]` in place of `n`. `Error::Domain` unless `0 < level < 1`.
+pub fn band(a: &Autocorrelation, level: f64, assumed: Band) -> Result<Vec<f64>, Error>
+    uses alloc
+    ensures match result {
+        Ok(v) => v.len() == a.values.len(),
+        Err(_) => true,
+    };
+
+/// The half width of the band for partial autocorrelations beyond the order of an
+/// autoregression, `z / sqrt(n)` (Quenouille, 1949). A NaN for a `level` outside 0 to 1 or no
+/// values.
+pub fn partial_band(n: usize, level: f64) -> f64;

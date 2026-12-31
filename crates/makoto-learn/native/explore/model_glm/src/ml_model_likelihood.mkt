@@ -1,0 +1,112 @@
+use ml_exp::exp;
+use ml_gamma::{digamma, ln_gamma};
+use ml_log::ln;
+use ml_sum::{Pair, accumulate, sum, total};
+
+/// `a ln a`, 0 for 0.
+fn self_log(a: f64) -> f64 {
+    if a > 0.0 { a * ln(a) } else { 0.0 }
+}
+
+/// The log-likelihood of one observation at the mean `y`, without the parts that the callers
+/// add.
+fn best(family: Family, y: f64, w: f64) -> f64 {
+    match family {
+        Family::Binomial => {
+            if w == 1.0 && (y == 0.0 || y == 1.0) {
+                return 0.0;
+            }
+            let (a, b) = (w * y, w * (1.0 - y));
+            let ways = ln_gamma(w + 1.0) - ln_gamma(a + 1.0) - ln_gamma(b + 1.0);
+            ways + w * (self_log(y) + self_log(1.0 - y))
+        }
+        Family::Poisson => w * (self_log(y) - y - ln_gamma(y + 1.0)),
+        Family::Gaussian => 0.5 * ln(w),
+        Family::Gamma => -ln(y),
+    }
+}
+
+pub fn log_likelihood(family: Family, y: &[f64], w: &[f64], deviance: f64) -> f64 {
+    let mut s = Pair { hi: 0.0, lo: 0.0 };
+    for i in 0..y.len() {
+        accumulate(&mut s, best(family, y[i], w[i]));
+    }
+    let n = y.len() as% f64;
+    match family {
+        Family::Gaussian => {
+            // At `D = 0` the logarithm is minus infinity.
+            total(s) - 0.5 * n * (ln(ml_real::TAU) + ln(deviance / n) + 1.0)
+        }
+        Family::Gamma => {
+            let v = gamma_shape(&w, deviance);
+            if v == ml_real::INFINITY {
+                return v;
+            }
+            for i in 0..w.len() {
+                let a = w[i] * v;
+                accumulate(&mut s, a * ln(a) - a - ln_gamma(a));
+            }
+            total(s) - 0.5 * v * deviance
+        }
+        _ => total(s) - 0.5 * deviance,
+    }
+}
+
+/// `sum w (ln(w v) - digamma(w v))`, which falls from infinity to 0 as `v` grows.
+fn spare(w: &[f64], v: f64) -> f64 {
+    let mut same = true;
+    for i in 0..w.len() {
+        if w[i] != w[0] {
+            same = false;
+        }
+    }
+    if same && w.len() > 0 {
+        let a = w[0] * v;
+        return w.len() as% f64 * (w[0] * (ln(a) - digamma(a)));
+    }
+    let mut s = Pair { hi: 0.0, lo: 0.0 };
+    for i in 0..w.len() {
+        let a = w[i] * v;
+        accumulate(&mut s, w[i] * (ln(a) - digamma(a)));
+    }
+    total(s)
+}
+
+pub fn gamma_shape(w: &[f64], deviance: f64) -> f64 {
+    if !(deviance > 0.0) {
+        return if deviance == 0.0 { ml_real::INFINITY } else { ml_real::NAN };
+    }
+    let want = 0.5 * deviance;
+    // `ln a - digamma(a)` lies between `1 / (2 a)` and `1 / a`, so the sum lies between
+    // `n / (2 v)` and `n / v`, and the solution between these.
+    let n = w.len() as% f64;
+    let mut lo = ln(0.5 * n / want);
+    let mut hi = ln(n / want);
+    let mut f_lo = ln(spare(&w, exp(lo)) / want);
+    let mut f_hi = ln(spare(&w, exp(hi)) / want);
+    let mut t = lo;
+    // The logarithm of the sum is close to a line in `ln v`. The secant with the end that stays
+    // halved (Illinois) keeps the solution between the ends.
+    for i in 0..60usize {
+        let next = if f_lo > f_hi {
+            lo + (hi - lo) * (f_lo / (f_lo - f_hi))
+        } else {
+            0.5 * (lo + hi)
+        };
+        if f64_abs(next - t) <= 4.440892098500626e-16 * (1.0 + f64_abs(t)) {
+            return exp(next);
+        }
+        t = next;
+        let f = ln(spare(&w, exp(t)) / want);
+        if f >= 0.0 {
+            lo = t;
+            f_lo = f;
+            f_hi = 0.5 * f_hi;
+        } else {
+            hi = t;
+            f_hi = f;
+            f_lo = 0.5 * f_lo;
+        }
+    }
+    exp(t)
+}

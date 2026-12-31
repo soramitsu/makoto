@@ -1,0 +1,78 @@
+use ml_infer::Kind;
+use ml_stats_sums::{number, plain};
+use ml_sum::{Pair, pair_add, pair_div, pair_mul, pair_sqrt};
+
+fn finite(x: f64) -> bool {
+    x - x == 0.0
+}
+
+/// A number over the root of `n`.
+fn over_root(x: f64, n: Pair) -> f64 {
+    let q = pair_div(plain(x), pair_sqrt(n));
+    q.hi + q.lo
+}
+
+pub fn interval_of_d(t: &Test, level: f64) -> Result<Interval, Error> {
+    if !(level > 0.0 && level < 1.0) {
+        return Err(Error::Domain);
+    }
+    let two = match t.kind {
+        Kind::OneSampleT => false,
+        Kind::PairedT => false,
+        Kind::PooledT => true,
+        Kind::CommonVarianceT => true,
+        _ => {
+            return Err(Error::Domain);
+        }
+    };
+    let m = number(t.first);
+    let n = number(t.second);
+    // The square of the noncentrality for `d = 1`.
+    let size = if two { pair_div(pair_mul(m, n), pair_add(m, n)) } else { m };
+    if !(size.hi > 0.0) || !finite(t.statistic) {
+        return Err(Error::Domain);
+    }
+    let q = 0.5 * (1.0 - level);
+    let low = ml_noncentral_student::sf_noncentrality(q, t.statistic, t.df);
+    let high = ml_noncentral_student::noncentrality(q, t.statistic, t.df);
+    if low != low || high != high {
+        return Err(Error::Limit);
+    }
+    Ok(
+        Interval {
+            estimate: t.effect,
+            low: over_root(low, size),
+            high: over_root(high, size),
+            level: level,
+        },
+    )
+}
+
+/// `x / (x + n)`
+fn share(x: f64, n: Pair) -> f64 {
+    let q = pair_div(plain(x), pair_add(plain(x), n));
+    q.hi + q.lo
+}
+
+pub fn interval_of_eta_squared(t: &Test, level: f64) -> Result<Interval, Error> {
+    if !(level > 0.0 && level < 1.0) {
+        return Err(Error::Domain);
+    }
+    match t.kind {
+        Kind::OneWay => {}
+        _ => {
+            return Err(Error::Domain);
+        }
+    }
+    if !finite(t.statistic) {
+        return Err(Error::Domain);
+    }
+    let q = 0.5 * (1.0 - level);
+    let low = ml_noncentral_fisher::sf_noncentrality(q, t.statistic, t.df, t.df_within);
+    let high = ml_noncentral_fisher::noncentrality(q, t.statistic, t.df, t.df_within);
+    if low != low || high != high {
+        return Err(Error::Limit);
+    }
+    let n = plain(t.df + t.df_within + 1.0);
+    Ok(Interval { estimate: t.effect, low: share(low, n), high: share(high, n), level: level })
+}

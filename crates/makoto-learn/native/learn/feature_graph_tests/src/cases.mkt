@@ -1,0 +1,214 @@
+use learn_case_draw::{below, bias, graph, weights};
+use learn_case_part::mine;
+use learn_case_show::{failure, ints, number, title};
+use learn_failure::put;
+use learn_feature_graph::{Graph, Network};
+use learn_feature_graph_fit::fit;
+use learn_graph_layer::Layer;
+
+fn layer(state: &mut u64) -> Layer {
+    let own = below(&mut state, 5);
+    let k = below(&mut state, 4);
+    let b = bias(&mut state);
+    let incoming: i32 = match k {
+        0 => -2,
+        1 => -1,
+        2 => 1,
+        _ => 2,
+    };
+    Layer { own: (own as% i32) -% 2, incoming: incoming, bias: b }
+}
+
+fn network(state: &mut u64, node_width: usize, edge_width: usize) -> Result<Network, Failure>
+    uses alloc
+{
+    let node_weights = weights(&mut state, node_width)?;
+    let edge_weights = weights(&mut state, edge_width)?;
+    let depth = below(&mut state, 3);
+    let mut layers: Vec<Layer> = vec_new();
+    for k in 0..depth + 1 {
+        let one = layer(&mut state);
+        put(&mut layers, one)?;
+    }
+    Ok(Network { node_weights: node_weights, edge_weights: edge_weights, layers: layers })
+}
+
+fn spoil(net: &mut Network, kind: u64) -> Result<(), Failure>
+    uses alloc
+{
+    match kind {
+        0 => {
+            put(&mut net.node_weights, 0i32)?;
+        }
+        1 => {
+            if net.layers.len() > 0 {
+                net.layers[0].incoming = 0;
+            }
+        }
+        2 => {
+            if net.layers.len() > 0 {
+                net.layers[0].bias = 256;
+            }
+        }
+        3 => {
+            put(&mut net.edge_weights, 3i32)?;
+        }
+        4 => {
+            net.layers = vec_new();
+        }
+        5 => {
+            if net.node_weights.len() > 0 {
+                net.node_weights[0] = 3;
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+fn show(nets: &[Network])
+    uses io
+{
+    for i in 0..nets.len() {
+        print_str(" net");
+        ints(&nets[i].node_weights);
+        ints(&nets[i].edge_weights);
+        for k in 0..nets[i].layers.len() {
+            let l = nets[i].layers[k];
+            let row: [i32; 3] = [l.own, l.incoming, l.bias];
+            ints(&row);
+        }
+    }
+}
+
+fn prediction(state: &mut u64, i: u64, on: bool) -> Result<(), Failure>
+    uses io, alloc
+{
+    let n = below(&mut state, 3);
+    let node_width: usize = (n as% usize) +% 1;
+    let e = below(&mut state, 4);
+    let edge_width: usize = e as% usize;
+    let g = graph(&mut state, 24, node_width, edge_width, true)?;
+    let mut net = network(&mut state, node_width, edge_width)?;
+    let kind = below(&mut state, 24);
+    spoil(&mut net, kind)?;
+    if !on {
+        return Ok(());
+    }
+    title("predict", i);
+    match net.predict(&g)? {
+        Some(y) => number(y as i64),
+        None => print_str(" none"),
+    }
+    println();
+    Ok(())
+}
+
+struct Task {
+    graphs: Vec<Graph>,
+    labels: Vec<i64>,
+    node_width: usize,
+    edge_width: usize,
+}
+
+fn task(state: &mut u64, count: u64, most: u64, node_width: usize, edge_width: usize) -> Result<
+    Task,
+    Failure,
+>
+    uses alloc
+{
+    let teacher = network(&mut state, node_width, edge_width)?;
+    let kind = below(&mut state, 3);
+    let mut graphs: Vec<Graph> = vec_new();
+    let mut labels: Vec<i64> = vec_new();
+    for i in 0..count {
+        let g = graph(&mut state, most, node_width, edge_width, false)?;
+        let noise = below(&mut state, 256);
+        let mut y: i64 = noise as% i64;
+        if kind < 2 {
+            match teacher.predict(&g)? {
+                Some(v) => {
+                    y = v as i64;
+                }
+                None => {}
+            }
+        }
+        put(&mut graphs, g)?;
+        put(&mut labels, y)?;
+    }
+    Ok(Task { graphs: graphs, labels: labels, node_width: node_width, edge_width: edge_width })
+}
+
+fn fitted(state: &mut u64, i: u64, on: bool) -> Result<(), Failure>
+    uses io, alloc
+{
+    let n = below(&mut state, 3);
+    let node_width: usize = (n as% usize) +% 1;
+    let e = below(&mut state, 3);
+    let edge_width: usize = e as% usize;
+    let h = below(&mut state, 3);
+    let mut hops: usize = (h as% usize) +% 1;
+    let count = below(&mut state, 20);
+    let mut t = task(&mut state, count + 1, 7, node_width, edge_width)?;
+    let kind = below(&mut state, 14);
+    match kind {
+        0 => {
+            if t.labels.len() > 0 {
+                t.labels[0] = 256;
+            }
+        }
+        1 => {
+            put(&mut t.labels, 0i64)?;
+        }
+        2 => {
+            hops = 0;
+        }
+        3 => {
+            t.node_width = t.node_width +% 1;
+        }
+        4 => {
+            hops = 9;
+        }
+        _ => {}
+    }
+    if !on {
+        return Ok(());
+    }
+    title("fit", i);
+    match fit(&t.graphs, &t.labels, t.node_width, t.edge_width, hops) {
+        Ok(nets) => show(&nets),
+        Err(e) => failure(&e),
+    }
+    println();
+    Ok(())
+}
+
+fn time() -> Result<(), Failure>
+    uses io, alloc
+{
+    let mut state: u64 = 7;
+    for i in 0..300u64 {
+        let t = task(&mut state, 96, 60, 3, 2)?;
+        let nets = fit(&t.graphs, &t.labels, 3, 2, 3)?;
+        show(&nets);
+        println();
+    }
+    Ok(())
+}
+
+pub fn run(part: u64) -> Result<(), Failure> {
+    if part > TIME {
+        return Ok(());
+    }
+    if part == TIME {
+        return time();
+    }
+    let mut state: u64 = 20260917;
+    for i in 0..800u64 {
+        prediction(&mut state, i, mine(part, i))?;
+    }
+    for i in 0..120u64 {
+        fitted(&mut state, i, mine(part, i))?;
+    }
+    Ok(())
+}

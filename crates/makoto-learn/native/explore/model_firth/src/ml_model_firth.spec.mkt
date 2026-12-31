@@ -1,0 +1,57 @@
+use ml_error::Error;
+use ml_matrix::Matrix;
+use ml_model_choice::Band;
+use ml_model_terms::{Grid, Layout, Part};
+
+/// Firth's mean bias reduction for an unweighted binomial logit with a
+/// prespecified design. The objective is the ordinary log likelihood plus
+/// half the log determinant of the expected information. This is distinct
+/// from a smoothing penalty. No smoothing parameters are estimated.
+pub struct ReducedLogit {
+    pub layout: Layout,
+    pub variables: usize,
+    /// Raw coefficients, with the intercept first. Each part is centred.
+    pub coefficients: Vec<f64>,
+    /// Leading covariance from the ordinary information at the adjusted fit.
+    pub covariance: Matrix,
+    pub linear: Vec<f64>,
+    pub probabilities: Vec<f64>,
+    pub leverages: Vec<f64>,
+    pub iterations: usize,
+    /// Squared length of the adjusted score in units of inverse information.
+    pub decrement: f64,
+}
+
+/// Ceiling of the fourth root of the sample size. One prespecified way to
+/// let the number of cubic spline segments grow with the amount of data.
+/// Returns zero for an empty sample or more than 100 million observations.
+pub fn segments(n: usize) -> usize
+    ensures n == 0 || n > 100000000 ==> result == 0
+    ensures n > 0 && n <= 100000000 ==> result > 0 && result <= 100;
+
+example segments(0) == 0;
+example segments(200) == 4;
+example segments(1000) == 6;
+example segments(100000001) != 1;
+
+/// Fit the specified additive terms to zero or one responses. Weights are
+/// one and offsets zero. The grid chooses the basis. All coefficients are
+/// free subject to the centring constraints. The layout and dependence
+/// checks are those of an unpenalized additive model.
+///
+/// Zero rows, invalid responses, dependent columns or failure to find a
+/// finite step give Error::Domain. A length mismatch gives Error::Shape.
+/// At most 240 iterations and 64 halvings per iteration are attempted.
+/// Error::Limit for a problem with over 10000 coefficients or exhaustion
+/// of the outer iterations. Convergence is local and does not establish
+/// uniqueness of the maximum.
+pub fn fit(parts: &[Part], x: &Matrix, y: &[f64], grid: &Grid) -> Result<ReducedLogit, Error>
+    uses alloc;
+
+/// A pointwise normal interval on the logit scale for a line or curve.
+/// Use the block index k in the layout. Include the intercept with whole.
+/// As for the ordinary additive fit, a point outside a spline's range
+/// has no value. Error::Domain for another kind of block, a missing
+/// block or a level outside the open unit interval.
+pub fn curve(f: &ReducedLogit, k: usize, xs: &[f64], level: f64, whole: bool) -> Result<Band, Error>
+    uses alloc;

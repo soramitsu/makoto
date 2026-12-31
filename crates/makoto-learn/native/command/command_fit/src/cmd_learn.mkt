@@ -1,0 +1,470 @@
+use cmd_batch::{BATCH, Measure, check, encode, put_digest};
+use cmd_generate::{Wanted, declare};
+use cmd_host::{
+    Class,
+    Contents,
+    Destination,
+    Described,
+    Opened,
+    Package,
+    Tried,
+    alive,
+    attempt,
+    describe,
+    destination,
+    finish,
+    freeze,
+    freeze_existing,
+    open,
+    publish,
+    read,
+    refuse,
+    run,
+    status,
+    usage,
+};
+use cmd_numeric::{Lead, choices, fit, put_family, put_model};
+use cmd_options::{Options, parse, put_target};
+use cmd_shape::{Shape, agrees, declared, ranges, scalars};
+use cmd_steps::{Body, body, fail, own_name, put_built, put_count, reason, say, stop, window};
+use cmd_table::{Table, decode};
+use cmd_value::{Value, put_bool, put_key, put_list, put_map, put_null, put_text, put_uint};
+use learn_config::{Architecture, Config};
+use learn_failure::Failure;
+use learn_general::Search;
+use ml_buffer::Buffer;
+use ml_vec::copied;
+
+/// The largest file of examples.
+const LIMIT: u64 = 16777216;
+pub fn learn(args: &[Vec<u8>]) -> Result<(), Error> {
+    let done = command(&args);
+    // Only a refused reservation has its own exit status.
+    let failed: u8 = match done {
+        Ok(_) => 0,
+        Err(e) => if e == Error::Memory { 1 } else { 2 },
+    };
+    if failed == 0 {
+        return Ok(());
+    }
+    if failed == 1 {
+        return Err(Error::Memory);
+    }
+    Err(Error::Io(-5))
+}
+
+fn command(args: &[Vec<u8>]) -> Result<(), Error>
+    uses io, alloc
+{
+    let mut why = Buffer::new();
+    let parsed = parse(&args, &mut why);
+    match parsed {
+        Some(o) => table(&args, &o),
+        None => {
+            let reason = why.finish()?;
+            usage(&reason)
+        }
+    }
+}
+
+/// Fit the labeled table that the options name.
+fn table(args: &[Vec<u8>], o: &Options) -> Result<(), Error>
+    uses io, alloc
+{
+    let family = match o.architecture {
+        Some(a) => a,
+        None => Architecture::Auto,
+    };
+    if o.examples == 0 || o.examples >= args.len() || o.equivalence != 0 {
+        return finish(Class::Unported);
+    }
+    let file = read(&args[o.examples], LIMIT)?;
+    // A file that cannot be read is reported after the checks of the package.
+    let mut trouble = Buffer::new();
+    let bytes: Vec<u8> = match file {
+        Contents::Bytes(s) => s,
+        Contents::Failed(e) => {
+            trouble.text("cannot read --examples ");
+            trouble.text(&args[o.examples]);
+            trouble.text(": ");
+            trouble.text(&e);
+            vec_new()
+        }
+        Contents::Over => {
+            trouble.text("--examples exceeds 16 MiB");
+            vec_new()
+        }
+    };
+    let trouble = trouble.finish()?;
+    // Exact learning already had the complete request. A large integer by itself
+    // cannot select it. Keep the usual destination, package and table error order.
+    let place = destination()?;
+    let path = match place {
+        Destination::Free(path) => path,
+        Destination::Refused(path, reason) => {
+            let mut b = Buffer::new();
+            b.text("invalid output ");
+            b.text(&path);
+            b.text(": ");
+            b.text(&reason);
+            return say(b);
+        }
+        Destination::Stopped(class) => {
+            return finish(class);
+        }
+    };
+    let config = Config { architecture: family, objective: o.objective, max_error: o.max_error };
+    let opened = open()?;
+    match opened {
+        Opened::Stopped(class) => finish(class),
+        Opened::Package(p) => package(&args, &o, &p, &trouble, &bytes, config, &path),
+    }
+}
+
+/// Read the interface of the target if it has one, and the examples.
+fn package(
+    args: &[Vec<u8>],
+    o: &Options,
+    p: &Package,
+    trouble: &[u8],
+    bytes: &[u8],
+    config: Config,
+    path: &[u8],
+) -> Result<(), Error>
+    uses io, alloc
+{
+    let mut name = Buffer::new();
+    put_target(&args, &o, &mut name);
+    let target = name.finish()?;
+    let mut known: Option<Value> = None;
+    if p.declared {
+        if o.target == 0 {
+            let mut b = Buffer::new();
+            b.text(&target);
+            b.text(" already exists. Choose a target explicitly with --as");
+            return say(b);
+        }
+        let found = describe(&target)?;
+        match found {
+            Described::Refused(reason) => {
+                return fail(&reason);
+            }
+            Described::Function(v) => {
+                known = Some(v);
+            }
+        }
+    }
+    if trouble.len() > 0 {
+        return fail(&trouble);
+    }
+    let mut why = Buffer::new();
+    let decoded = decode(&bytes, &mut why);
+    let t = match decoded {
+        Some(t) => t,
+        None => {
+            let reason = why.finish()?;
+            let mut b = Buffer::new();
+            b.text("--examples: ");
+            b.text(&reason);
+            return say(b);
+        }
+    };
+    let made = shape(&t, &known);
+    let s = match made {
+        Ok(s) => s,
+        Err(f) => {
+            return stop(f);
+        }
+    };
+    let task = Task { target: target, config: config, declared: p.declared };
+    // The search can take a while.
+    alive()?;
+    let fitted = searched(&t, &s, config);
+    match fitted {
+        Ok(searches) => interface(&task, &p, &t, &s, &searches, &path),
+        Err(f) => stop(f),
+    }
+}
+
+fn searched(t: &Table, s: &Shape, config: Config) -> Result<Vec<Search>, Failure>
+    uses alloc
+{
+    if config.architecture == Architecture::Scale && !s.channel {
+        let e = learn_failure::refuse(Error::Shape, "scale expects fn(u16) -> u8");
+        return Err(e);
+    }
+    let inputs = ranges(&s.inputs)?;
+    let outputs = ranges(&s.outputs)?;
+    fit(&t.rows, &t.labels, &inputs, &outputs, config, false)
+}
+
+/// What stays the same from the fit to the report.
+struct Task {
+    target: Vec<u8>,
+    config: Config,
+    /// Whether the target had an interface.
+    declared: bool,
+}
+
+fn shape(t: &Table, known: &Option<Value>) -> Result<Shape, Failure>
+    uses alloc
+{
+    match known {
+        Some(v) => {
+            let s = declared(&v)?;
+            agrees(&t, &s)?;
+            Ok(s)
+        }
+        None => scalars(&t),
+    }
+}
+
+/// Fix the interface, then try the models.
+fn interface(
+    task: &Task,
+    p: &Package,
+    t: &Table,
+    s: &Shape,
+    searches: &[Search],
+    path: &[u8],
+) -> Result<(), Error>
+    uses io, alloc
+{
+    let ranked = choices(&searches);
+    let order = match ranked {
+        Ok(v) => v,
+        Err(f) => {
+            return stop(f);
+        }
+    };
+    let mut frozen: Option<Class> = None;
+    if task.declared {
+        frozen = freeze_existing()?;
+    } else {
+        let from = own_name(&task.target);
+        let name = copied::<u8>(&task.target[from..task.target.len()])?;
+        let w = Wanted {
+            name: name,
+            max_error: task.config.max_error,
+            positive: p.positive_examples,
+            negative: p.negative_examples,
+        };
+        let mut why = Buffer::new();
+        let made = declare(&t, &s, &searches, &w, &mut why);
+        match made {
+            Some(i) => {
+                frozen = freeze(&i.implementation, &i.specification)?;
+            }
+            None => {
+                return stop(reason(why));
+            }
+        }
+    }
+    match frozen {
+        Some(class) => finish(class),
+        None => candidates(&task, &t, &s, &searches, &order, &path),
+    }
+}
+
+/// Try the models in their order. The first one that passes every check of the host is published.
+fn candidates(
+    task: &Task,
+    t: &Table,
+    s: &Shape,
+    searches: &[Search],
+    order: &[Vec<usize>],
+    path: &[u8],
+) -> Result<(), Error>
+    uses io, alloc
+{
+    let lead: Option<Lead> = None;
+    for i in 0..order.len() {
+        let last = order.len() - i == 1;
+        let made = body(&s, &searches, &order[i], &lead)?;
+        let text = match made {
+            Body::Text(x) => x,
+            Body::Bad(f) => {
+                return stop(f);
+            }
+        };
+        let tried = attempt(&text, "", last)?;
+        match tried {
+            Tried::Candidate(n) => {
+                return measured(&task, &t, &s, &searches, &order, n, &path);
+            }
+            Tried::Stopped(class) => {
+                if last {
+                    return finish(class);
+                }
+                if class != Class::Failure {
+                    // The tools failed. Once more, so that the host reports it.
+                    let again = attempt(&text, "", true)?;
+                    return finish(
+                        match again {
+                            Tried::Candidate(_) => class,
+                            Tried::Stopped(other) => other,
+                        },
+                    );
+                }
+                status("candidate rejected during verification")?;
+            }
+        }
+    }
+    fail("no feasible architecture")
+}
+
+/// Run an accepted candidate on every example and publish it.
+fn measured(
+    task: &Task,
+    t: &Table,
+    s: &Shape,
+    searches: &[Search],
+    order: &[Vec<usize>],
+    number: u64,
+    path: &[u8],
+) -> Result<(), Error>
+    uses io, alloc
+{
+    if number as usize >= order.len() {
+        refuse("the host accepted a candidate that was not tried")?;
+        return finish(Class::Infrastructure);
+    }
+    let own = number as usize;
+    let mut sum = Measure { exact: 0, worst: 0, total: 0, steps: 0 };
+    let mut from: usize = 0;
+    while from < t.count
+        invariant from <= t.count
+        decreases t.count - from
+    {
+        let to: usize = if t.count - from > BATCH { from + BATCH } else { t.count };
+        let cells = window(&t.rows, from, to, t.inputs)?;
+        let labels = window(&t.labels, from, to, t.outputs)?;
+        let mut sent: Vec<u8> = vec_new();
+        let encoded = encode(&cells, &s, &mut sent);
+        match encoded {
+            Ok(_) => {}
+            Err(f) => {
+                return stop(f);
+            }
+        }
+        let results = run(number, (to - from) as u64, &sent)?;
+        let done = check(
+            &cells,
+            &labels,
+            &s,
+            &searches,
+            &order[own],
+            from,
+            &results,
+            &task.target,
+            &mut sum,
+        );
+        match done {
+            Ok(_) => {}
+            Err(f) => {
+                return stop(f);
+            }
+        }
+        from = to;
+    }
+    let mut b = Buffer::new();
+    put_report(&task, &t, &searches, &order, number, sum, &mut b);
+    let report = b.finish()?;
+    let mut b = Buffer::new();
+    b.text("examples → ");
+    b.text(&task.target);
+    b.text(" using ");
+    put_family(&searches, &order[own], &mut b);
+    b.byte(10);
+    b.uint(sum.exact);
+    b.text(" exact out of ");
+    b.uint(t.count as u64);
+    b.text(" inputs, maximum error ");
+    b.uint(sum.worst);
+    b.text(". Measured on labeled examples only.\nChecked package and learn.json written to ");
+    b.text(&path);
+    b.byte(10);
+    let text = b.finish()?;
+    let stopped = publish(number, &report, &text)?;
+    match stopped {
+        Some(class) => finish(class),
+        None => finish(Class::Success),
+    }
+}
+
+/// Append the attempts up to the accepted one.
+fn put_attempts(order: &[Vec<usize>], number: u64, outputs: usize, b: &mut Buffer)
+    uses alloc
+{
+    let n: usize = if (number as usize) < order.len() { number as usize + 1 } else { 0 };
+    put_key(&mut b, "attempts");
+    put_list(&mut b, n);
+    for i in 0..n
+        invariant n <= order.len()
+    {
+        put_map(&mut b, 3);
+        put_key(&mut b, "accepted");
+        put_bool(&mut b, i as u64 == number);
+        put_key(&mut b, "optimization");
+        put_null(&mut b);
+        put_key(&mut b, "ranks");
+        put_list(&mut b, outputs);
+        for k in 0..outputs {
+            put_uint(&mut b, if k < order[i].len() { order[i][k] as u64 } else { 0 });
+        }
+    }
+}
+
+/// Append the report, an encoded map with ascending keys.
+fn put_report(
+    task: &Task,
+    t: &Table,
+    searches: &[Search],
+    order: &[Vec<usize>],
+    number: u64,
+    sum: Measure,
+    b: &mut Buffer,
+)
+    uses alloc
+{
+    put_map(&mut b, if task.declared { 6 } else { 7 });
+    put_attempts(&order, number, searches.len(), &mut b);
+    if !task.declared {
+        put_key(&mut b, "generated_target");
+        put_map(&mut b, 1);
+        put_key(&mut b, "contract");
+        put_text(&mut b, "observations");
+    }
+    put_key(&mut b, "model");
+    if (number as usize) < order.len() {
+        put_model(&searches, &order[number as usize], task.config, t.count, false, &mut b);
+    }
+    put_key(&mut b, "optimize");
+    let mut objective = Buffer::new();
+    task.config.objective.name(&mut objective);
+    put_built(&objective, &mut b);
+    put_count(&mut b, "selected_attempt", number);
+    put_key(&mut b, "selection");
+    put_text(&mut b, "static");
+    put_key(&mut b, "validation");
+    put_validation(&t, sum, &mut b);
+}
+
+fn put_validation(t: &Table, sum: Measure, b: &mut Buffer)
+    uses alloc
+{
+    put_map(&mut b, 9);
+    put_count(&mut b, "candidate_steps", sum.steps);
+    put_count(&mut b, "exact", sum.exact);
+    put_key(&mut b, "exhaustive");
+    put_bool(&mut b, false);
+    put_count(&mut b, "inputs", t.count as u64);
+    put_key(&mut b, "labels_digest");
+    put_digest(&t.labels, t.outputs, &mut b);
+    put_count(&mut b, "max_error", sum.worst);
+    put_key(&mut b, "rows_digest");
+    put_digest(&t.rows, t.inputs, &mut b);
+    put_key(&mut b, "sampling");
+    put_text(&mut b, "examples");
+    put_count(&mut b, "total_error", sum.total);
+}

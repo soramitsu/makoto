@@ -1,0 +1,125 @@
+use ml_charts_page::{Hold, Plot, laid_out, note_width, write_at};
+use ml_real::{max, min};
+use ml_vec::push;
+
+/// The value of row `i` from the top in column `j`.
+fn value_of(values: &[f64], cols: usize, i: usize, j: usize) -> f64 {
+    let k: usize = i *% cols +% j;
+    if k < values.len() { values[k] } else { 0.0 / 0.0 }
+}
+
+/// The values from the lowest row up.
+fn upward(values: &[f64], rows: usize, cols: usize) -> Result<Vec<f64>, Error>
+    uses alloc
+{
+    let mut out: Vec<f64> = vec_new();
+    for i in 0..rows {
+        for j in 0..cols {
+            push(&mut out, value_of(&values, cols, rows - 1 - i, j))?;
+        }
+    }
+    Ok(out)
+}
+
+fn widest(f: &Figure, texts: &[Vec<u8>]) -> Result<f64, Error>
+    uses alloc
+{
+    let mut wide: f64 = 0.0;
+    for i in 0..texts.len() {
+        wide = max(wide, note_width(&f.theme, &texts[i])?);
+    }
+    Ok(wide)
+}
+
+pub fn cells_on(f: &mut Figure, c: &Cells, s: Shading, values: &[u8]) -> Result<bool, Error> {
+    let rows = c.rows.len();
+    let cols = c.cols.len();
+    if rows == 0 || cols == 0 || c.values.len() != rows *% cols {
+        return Err(Error::Shape);
+    }
+    let z = upward(&c.values, rows, cols)?;
+    for i in 0..rows {
+        f.y_name(&c.rows[rows - 1 - i]);
+    }
+    for j in 0..cols {
+        f.x_name(&c.cols[j]);
+    }
+    f.heat(&z, cols);
+    f.map(s.map);
+    if s.reversed {
+        f.map_reversed();
+    }
+    f.map_range(s.low, s.high);
+    f.no_bar();
+    let p = laid_out(&f, f.here)?;
+    let wide = (p.area.right - p.area.left) / cols as% f64;
+    let high = (p.area.top - p.area.bottom) / rows as% f64;
+    let small = f.theme.small;
+    let need = widest(&f, &c.texts)?;
+    if c.texts.len() == c.values.len() && need + 0.5 * small <= wide && 1.2 * small <= high {
+        pale(&mut f, s);
+        write_all(&mut f, &p, &c);
+        return Ok(true);
+    }
+    explain(&mut f, &values);
+    Ok(false)
+}
+
+/// Move the ends of the range away, so that the values have the paler colours.
+fn pale(f: &mut Figure, s: Shading) {
+    let d = s.high - s.low;
+    if s.diverging {
+        f.map_range(s.low - 0.45 * d, s.high + 0.45 * d);
+    } else {
+        f.map_range(s.low, s.high + 0.9 * d);
+    }
+}
+
+fn explain(f: &mut Figure, values: &[u8])
+    uses alloc
+{
+    if f.here < f.panels.len() {
+        f.panels[f.here].bar = true;
+    }
+    f.bar_label(&values);
+}
+
+fn write_all(f: &mut Figure, p: &Plot, c: &Cells)
+    uses alloc
+{
+    let rows = c.rows.len();
+    let cols = c.cols.len();
+    if cols == 0 {
+        return;
+    }
+    for k in 0..c.texts.len() {
+        let i = k / cols;
+        let j = k % cols;
+        if c.texts[k].len() > 0 && i < rows {
+            let x = j as% f64;
+            let y = (rows - 1 - i) as% f64;
+            write_at(&mut f, &p, x, y, 0.0, 0.0, Hold::Middle, &c.texts[k]);
+        }
+    }
+}
+
+pub fn squared(f: &mut Figure, across: usize, down: usize) -> Result<bool, Error> {
+    let p = laid_out(&f, f.here)?;
+    let wide = p.area.right - p.area.left;
+    let high = p.area.top - p.area.bottom;
+    let cell = wide / max(across as% f64, 1.0);
+    let mut changed = false;
+    // Names stand 1.2 lines apart.
+    let small = f.theme.small;
+    let fits = max(min(small, cell / 1.25), 4.0);
+    if fits < small {
+        f.theme.small = fits;
+        changed = true;
+    }
+    let more = cell * down as% f64 - high;
+    if f64_abs(more) > 0.5 {
+        f.theme.height = max(f.theme.height + more, 60.0);
+        changed = true;
+    }
+    Ok(changed)
+}

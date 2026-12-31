@@ -1,0 +1,266 @@
+use ml_arrange::{falling, ordered_rows, ordered_values, settle_columns};
+use ml_atrig::atan2;
+use ml_matrix::{copied, identity, is_valid, transposed};
+use ml_matrix_columns::scale_columns;
+use ml_matrix_product::multiply;
+use ml_pow::hypot;
+use ml_trig::{cos, sin};
+use ml_vec::{filled, push, row_fits};
+use ml_vector::{all_finite, norm};
+
+/// The sweeps after which the method stops.
+const LIMIT: usize = 500;
+
+/// The sine of the smallest turn, `2^-48`.
+const SMALL: f64 = 3.552713678800501e-15;
+
+/// The sums that decide the angle for one pair of factors.
+#[derive(Copy)]
+struct Sums {
+    num: f64,
+    den: f64,
+}
+
+fn pair_sums(x: &[f64], y: &[f64]) -> Sums {
+    let p = x.len();
+    let mut s = Sums { num: 0.0, den: 0.0 };
+    if y.len() != p {
+        return s;
+    }
+    let mut a = 0.0;
+    let mut b = 0.0;
+    let mut c = 0.0;
+    let mut d = 0.0;
+    for i in 0..p {
+        let u = (x[i] - y[i]) * (x[i] + y[i]);
+        let v = 2.0 * x[i] * y[i];
+        a = a + u;
+        b = b + v;
+        c = c + (u - v) * (u + v);
+        d = d + 2.0 * u * v;
+    }
+    let n = p as% f64;
+    s.num = d - 2.0 * a * b / n;
+    s.den = c - (a - b) * (a + b) / n;
+    s
+}
+
+/// `x = c x + s y` and `y = c y - s x`.
+fn turn(x: &mut [f64], y: &mut [f64], c: f64, s: f64)
+    ensures x.len() == old(x).len()
+    ensures y.len() == old(y).len()
+{
+    let n = x.len();
+    if y.len() != n {
+        return;
+    }
+    for i in 0..n {
+        let a = x[i];
+        let b = y[i];
+        x[i] = c * a + s * b;
+        y[i] = c * b - s * a;
+    }
+}
+
+fn turn_rows(a: &mut [f64], k: usize, p: usize, i: usize, j: usize, c: f64, s: f64)
+    requires a.len() == k * p && i < j && j < k
+    ensures a.len() == old(a).len()
+{
+    proof {
+        row_fits(i as int, j as int, p as int);
+        row_fits(j as int, k as int, p as int);
+    }
+    turn(&mut a[i * p..i * p + p], &mut a[j * p..j * p + p], c, s);
+}
+
+fn sums_of(a: &[f64], k: usize, p: usize, i: usize, j: usize) -> Sums
+    requires a.len() == k * p && i < k && j < k
+{
+    proof {
+        row_fits(i as int, k as int, p as int);
+        row_fits(j as int, k as int, p as int);
+    }
+    pair_sums(&a[i * p..i * p + p], &a[j * p..j * p + p])
+}
+
+/// Turn every pair of the rows of `a` once, and the rows of `z` with them. The largest sine.
+fn sweep(a: &mut [f64], z: &mut [f64], k: usize, p: usize) -> f64
+    requires a.len() == k * p && z.len() == k * k
+    ensures a.len() == old(a).len()
+    ensures z.len() == old(z).len()
+{
+    let mut most = 0.0;
+    for i in 0..k {
+        for j in i + 1..k {
+            let t = sums_of(&a, k, p, i, j);
+            let size = hypot(t.num, t.den);
+            if size > 0.0 {
+                let angle = 0.25 * atan2(t.num, t.den);
+                let s = sin(angle);
+                if f64_abs(s) > SMALL {
+                    let c = cos(angle);
+                    turn_rows(&mut a, k, p, i, j, c, s);
+                    turn_rows(&mut z, k, k, i, j, c, s);
+                    most = if f64_abs(s) > most { f64_abs(s) } else { most };
+                }
+            }
+        }
+    }
+    most
+}
+
+/// The variance of the squares of one factor.
+fn unevenness(x: &[f64]) -> f64 {
+    let n = x.len() as% f64;
+    let mut mean = 0.0;
+    for i in 0..x.len() {
+        mean = mean + x[i] * x[i];
+    }
+    mean = mean / n;
+    let mut s = 0.0;
+    for i in 0..x.len() {
+        let d = x[i] * x[i] - mean;
+        s = s + d * d;
+    }
+    s / n
+}
+
+fn criterion(a: &[f64], k: usize, p: usize) -> f64
+    requires a.len() == k * p
+{
+    let mut s = 0.0;
+    for i in 0..k {
+        proof {
+            row_fits(i as int, k as int, p as int);
+        }
+        s = s + unevenness(&a[i * p..i * p + p]);
+    }
+    s
+}
+
+/// The norm of each row, or 1 for a row of zeros.
+fn row_norms(a: &Matrix) -> Result<Vec<f64>, Error>
+    uses alloc
+{
+    let mut out = filled(a.rows, 1.0)?;
+    if !is_valid(&a) || out.len() != a.rows {
+        return Err(Error::Shape);
+    }
+    fill_norms(&a.data, a.rows, a.cols, &mut out);
+    Ok(out)
+}
+
+fn fill_norms(a: &[f64], rows: usize, cols: usize, out: &mut [f64])
+    requires a.len() == rows * cols && out.len() == rows
+    ensures out.len() == old(out).len()
+{
+    for i in 0..rows {
+        proof {
+            row_fits(i as int, rows as int, cols as int);
+        }
+        let size = norm(&a[i * cols..i * cols + cols]);
+        out[i] = if size > 0.0 { 1.0 / size } else { 1.0 };
+    }
+}
+
+struct Turned {
+    turn: Matrix,
+    trace: Vec<f64>,
+    iterations: usize,
+    converged: bool,
+}
+
+/// Turn the columns of the normalized loadings `t`, given by rows of the transpose.
+fn iterate(t: Matrix) -> Result<Turned, Error>
+    uses alloc
+{
+    let mut a = t;
+    let (k, p) = (a.rows, a.cols);
+    let mut z = identity(k)?;
+    let mut trace: Vec<f64> = vec_new();
+    let mut sweeps = 0usize;
+    let mut done = false;
+    if !is_valid(&a) || !is_valid(&z) || z.rows != k || z.cols != k {
+        return Err(Error::Shape);
+    }
+    let start = criterion(&a.data, k, p);
+    push(&mut trace, start)?;
+    for i in 0..LIMIT {
+        if !done && a.data.len() == k * p && z.data.len() == k * k {
+            let most = sweep(&mut a.data, &mut z.data, k, p);
+            let now = criterion(&a.data, k, p);
+            if most == 0.0 {
+                done = true;
+            } else {
+                push(&mut trace, now)?;
+                sweeps = i +% 1;
+            }
+        }
+    }
+    let turn = transposed(&z)?;
+    Ok(Turned { turn: turn, trace: trace, iterations: sweeps, converged: done })
+}
+
+/// The sum of the squares of each row.
+fn row_squares(a: &Matrix) -> Result<Vec<f64>, Error>
+    uses alloc
+{
+    let norms = row_norms(&a)?;
+    let mut out = filled(norms.len(), 0.0)?;
+    for i in 0..norms.len() {
+        if i < out.len() {
+            let r = ml_matrix::row(&a, i)?;
+            out[i] = ml_sum::sum_squares(&r);
+        }
+    }
+    Ok(out)
+}
+
+fn sorted(a: &Matrix, order: &[usize]) -> Result<Matrix, Error>
+    uses alloc
+{
+    if !is_valid(&a) || order.len() != a.rows {
+        return Err(Error::Shape);
+    }
+    let rows = ordered_rows(&a.data, a.rows, a.cols, &order)?;
+    transposed(&rows)
+}
+
+pub fn varimax(loadings: &Matrix, kaiser: bool) -> Result<Rotation, Error> {
+    if !is_valid(&loadings) {
+        return Err(Error::Shape);
+    }
+    if !all_finite(&loadings.data) {
+        return Err(Error::Domain);
+    }
+    let mut even = transposed(&loadings)?;
+    if kaiser {
+        let inverse = row_norms(&loadings)?;
+        scale_columns(&mut even, &inverse)?;
+    }
+    let mut r = iterate(even)?;
+    // The factors in falling order, as rows.
+    let raw = multiply(&loadings, &r.turn)?;
+    let by_rows = transposed(&raw)?;
+    let sizes = row_squares(&by_rows)?;
+    let order = falling(&sizes)?;
+    if order.len() != sizes.len() {
+        return Err(Error::Shape);
+    }
+    let ordered = ordered_values(&sizes, &order, 0)?;
+    let turns = transposed(&r.turn)?;
+    let mut turned = sorted(&by_rows, &order)?;
+    let mut turn = sorted(&turns, &order)?;
+    settle_columns(&mut turned, &mut turn)?;
+    let trace = mem_replace(&mut r.trace, vec_new());
+    Ok(
+        Rotation {
+            loadings: turned,
+            turn: turn,
+            sizes: ordered,
+            criterion: trace,
+            iterations: r.iterations,
+            converged: r.converged,
+        },
+    )
+}

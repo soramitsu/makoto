@@ -1,0 +1,757 @@
+// Checks of `ml_cluster`: the labels, the scores that compare two clusterings, and the scores
+// that judge one against the data.
+//
+// The program draws cases from a seed, computes every score and writes the inputs and the
+// results to `cases.txt` in the directory that `run_tests.py` gives it. `verify.py` computes
+// them again from the definitions, exactly where they are rational and to 50 digits elsewhere.
+// Without a directory the program prints a small set of cases, which `verify.py` asks of the
+// interpreter.
+
+mod ml_atrig;
+mod ml_beta_distribution;
+mod ml_buffer;
+mod ml_check;
+mod ml_cluster;
+mod ml_cluster_frame;
+mod ml_cluster_hopkins;
+mod ml_cluster_information;
+mod ml_cluster_overlap;
+mod ml_cluster_rand;
+mod ml_cluster_ratio;
+mod ml_cluster_samples;
+mod ml_cluster_silhouette;
+mod ml_cluster_spread;
+mod ml_cluster_text;
+mod ml_draw;
+mod ml_error;
+mod ml_exp;
+mod ml_extended;
+mod ml_files;
+mod ml_gamma;
+mod ml_ibeta;
+mod ml_log;
+mod ml_matrix;
+mod ml_matrix_cells;
+mod ml_matrix_columns;
+mod ml_matrix_parts;
+mod ml_matrix_product;
+mod ml_matrix_triangular;
+mod ml_neighbors;
+mod ml_neighbors_ball;
+mod ml_neighbors_box;
+mod ml_neighbors_graph;
+mod ml_neighbors_grow;
+mod ml_neighbors_heap;
+mod ml_neighbors_kernel;
+mod ml_neighbors_metric;
+mod ml_neighbors_pairs;
+mod ml_neighbors_scan;
+mod ml_neighbors_search;
+mod ml_neighbors_select;
+mod ml_neighbors_store;
+mod ml_neighbors_tree;
+mod ml_neighbors_walk;
+mod ml_normal;
+mod ml_pow;
+mod ml_random;
+mod ml_real;
+mod ml_sort;
+mod ml_special_tables;
+mod ml_sum;
+mod ml_text;
+mod ml_transition;
+mod ml_trig;
+mod ml_vec;
+mod ml_vector;
+
+use ml_buffer::Buffer;
+use ml_check::Report;
+use ml_cluster::{Clusters, noise_apart, noise_together, renumbered, sizes};
+use ml_cluster_hopkins::hopkins;
+use ml_cluster_information::{Information, information, information_of};
+use ml_cluster_overlap::{Overlap, overlap, same_partition};
+use ml_cluster_rand::{PairAgreement, pair_agreement, pair_agreement_of};
+use ml_cluster_ratio::{ratio, ratio_less};
+use ml_cluster_samples::{clumps, grid, labels, pick, scattered};
+use ml_cluster_silhouette::{Silhouettes, silhouettes, silhouettes_condensed};
+use ml_cluster_spread::{calinski_harabasz, davies_bouldin, spread};
+use ml_cluster_text::{count, counts, floats, same_counts, same_floats};
+use ml_error::{Error, status};
+use ml_files::{argument, write_file};
+use ml_matrix::{Matrix, from_vec, zeros};
+use ml_neighbors_metric::Metric;
+use ml_neighbors_pairs::pairwise;
+use ml_random::{Rng, next, seeded};
+use ml_real::{INFINITY, NAN};
+use ml_text::parse_uint;
+use ml_vec::{copied, filled};
+
+/// With a second argument the program is the one that `bench.py` times.
+fn main() -> u8
+    uses io, env, fs, alloc
+{
+    let mut r = Report::new();
+    let done = match argument(2) {
+        Ok(_) => bench(),
+        Err(_) => all(&mut r),
+    };
+    match done {
+        Ok(_) => r.finish(),
+        Err(e) => {
+            print_str("stopped by an error, status ");
+            print_uint(status(e) as u64);
+            println();
+            status(e)
+        }
+    }
+}
+
+fn all(r: &mut Report) -> Result<(), Error>
+    uses io, env, fs, alloc
+{
+    let mut b = Buffer::new();
+    match argument(1) {
+        Ok(directory) => {
+            print_str("the full set of cases");
+            println();
+            cases(&mut b, 1500, 600, 60, true)?;
+            large_tables(&mut b)?;
+            quotients(&mut b, 20000)?;
+            refusals(&mut r)?;
+            unrelated(&mut r)?;
+            symmetries(&mut r)?;
+            let text = b.finish()?;
+            let mut path = ml_vec::copied(&directory)?;
+            ml_vec::extend(&mut path, "/cases.txt")?;
+            let _n = write_file(&path, &text)?;
+        }
+        Err(_) => {
+            cases(&mut b, 6, 8, 2, false)?;
+            quotients(&mut b, 20)?;
+            let text = b.finish()?;
+            print_bytes(&text);
+        }
+    }
+    Ok(())
+}
+
+// The recorded cases
+
+fn cases(b: &mut Buffer, pairs: usize, data: usize, draws: usize, wide: bool) -> Result<(), Error>
+    uses alloc
+{
+    let mut g = seeded(20261225);
+    for i in 0..pairs {
+        pair_case(&mut b, i, wide, &mut g)?;
+    }
+    for i in 0..data {
+        data_case(&mut b, i, wide, &mut g)?;
+    }
+    for i in 0..draws {
+        draw_case(&mut b, i, wide, &mut g)?;
+    }
+    Ok(())
+}
+
+fn put_information(b: &mut Buffer, x: Information)
+    uses alloc
+{
+    let v = [x.mutual, x.expected, x.first_entropy, x.second_entropy, x.normalized, x.adjusted];
+    floats(&mut b, "information", &v);
+}
+
+/// Two random clusterings of the same rows, and every eighth time a clustering with itself
+/// under other names.
+fn pair_case(b: &mut Buffer, i: usize, wide: bool, g: &mut Rng) -> Result<(), Error>
+    uses alloc
+{
+    let most: usize = if wide { 40 } else { 10 };
+    let n = pick(&mut g, most);
+    let rows = n +% 1;
+    let p = pick(&mut g, 8);
+    let q = pick(&mut g, 8);
+    let first_noise = pick(&mut g, 2);
+    let second_noise = pick(&mut g, 2);
+    let mut a_count = p +% 1;
+    let mut b_count = q +% 1;
+    let mut x = labels(rows, a_count, first_noise == 1, &mut g)?;
+    let mut y = labels(rows, b_count, second_noise == 1, &mut g)?;
+    if i % 8 == 7 {
+        // Clusters in reverse order, with noise kept as noise.
+        y = turned(&x, a_count)?;
+        b_count = a_count;
+    }
+    if i % 32 == 1 {
+        x = ml_vec::identity(rows)?;
+        a_count = rows;
+    }
+    if i % 64 == 3 {
+        y = filled(rows, 0usize)?;
+        b_count = 1;
+    }
+    b.text("case pair\n");
+    counts(&mut b, "a", &x);
+    count(&mut b, "a_count", a_count);
+    counts(&mut b, "b", &y);
+    count(&mut b, "b_count", b_count);
+    let t = overlap(&x, a_count, &y, b_count)?;
+    counts(&mut b, "first", &t.first);
+    counts(&mut b, "second", &t.second);
+    counts(&mut b, "common", &t.common);
+    counts(&mut b, "first_sizes", &t.first_sizes);
+    counts(&mut b, "second_sizes", &t.second_sizes);
+    count(&mut b, "same", if same_partition(&t) { 1 } else { 0 });
+    if t.used > 0 {
+        let s = pair_agreement(&x, a_count, &y, b_count)?;
+        let v = [s.rand, s.adjusted];
+        floats(&mut b, "pairs", &v);
+        let rest = [s.used, s.left_out];
+        counts(&mut b, "used", &rest);
+        put_information(&mut b, information(&x, a_count, &y, b_count)?);
+    }
+    let c = renumbered(&x, a_count)?;
+    counts(&mut b, "renumbered", &c.labels);
+    count(&mut b, "renumbered_count", c.count);
+    let together = noise_together(&x, a_count)?;
+    counts(&mut b, "together", &together.labels);
+    let apart = noise_apart(&x, a_count)?;
+    counts(&mut b, "apart", &apart.labels);
+    count(&mut b, "apart_count", apart.count);
+    Ok(())
+}
+
+fn turn(x: &[usize], n: usize, y: &mut [usize])
+    ensures y.len() == old(y).len()
+{
+    for i in 0..y.len()
+        invariant y.len() == old(y).len()
+    {
+        if i < x.len() && x[i] < n {
+            y[i] = n - 1 - x[i];
+        }
+    }
+}
+
+fn turned(x: &[usize], n: usize) -> Result<Vec<usize>, Error>
+    uses alloc
+{
+    let mut y = filled(x.len(), n)?;
+    turn(&x, n, &mut y);
+    Ok(y)
+}
+
+/// Rows of three kinds: whole numbers on a small grid, uniform numbers, and clumps, some of
+/// them far from the origin.
+fn data_rows(i: usize, rows: usize, cols: usize, g: &mut Rng) -> Result<Matrix, Error>
+    uses alloc
+{
+    let mut owner = filled(rows, 0usize)?;
+    if i % 3 == 0 {
+        return grid(rows, cols, 4, &mut g);
+    }
+    if i % 3 == 1 {
+        return scattered(rows, cols, &mut g);
+    }
+    let mut m = clumps(rows, cols, 3, 0.5, &mut owner, &mut g)?;
+    if i % 6 == 5 {
+        let far = filled(cols, -1000000.0)?;
+        ml_matrix_columns::centre(&mut m, &far)?;
+    }
+    Ok(m)
+}
+
+fn data_case(b: &mut Buffer, i: usize, wide: bool, g: &mut Rng) -> Result<(), Error>
+    uses alloc
+{
+    let most: usize = if wide { 28 } else { 8 };
+    let n = pick(&mut g, most);
+    let rows = n +% 2;
+    let c = pick(&mut g, 4);
+    let cols = c +% 1;
+    let m = data_rows(i, rows, cols, &mut g)?;
+    let k = pick(&mut g, 6);
+    let groups = k +% 1;
+    let noise = pick(&mut g, 2);
+    let x = labels(rows, groups, noise == 1, &mut g)?;
+    b.text("case data\n");
+    count(&mut b, "cols", cols);
+    floats(&mut b, "rows", &m.data);
+    counts(&mut b, "labels", &x);
+    count(&mut b, "count", groups);
+    let manhattan = Metric::Manhattan;
+    let euclidean = Metric::Euclidean;
+    silhouette_lines(&mut b, "manhattan", &m, &manhattan, &x, groups)?;
+    silhouette_lines(&mut b, "euclidean", &m, &euclidean, &x, groups)?;
+    match spread(&m, &x, groups) {
+        Ok(s) => {
+            floats(&mut b, "centres", &s.centres.data);
+            counts(&mut b, "sizes", &s.sizes);
+            floats(&mut b, "distances", &s.distances);
+            floats(&mut b, "squares", &s.squares);
+            floats(&mut b, "ratios", &s.ratios);
+            let v = [s.within, s.between];
+            floats(&mut b, "sums", &v);
+            match davies_bouldin(&s) {
+                Ok(d) => {
+                    let one = [d];
+                    floats(&mut b, "davies_bouldin", &one);
+                }
+                Err(_) => {}
+            }
+            match calinski_harabasz(&s) {
+                Ok(d) => {
+                    let one = [d];
+                    floats(&mut b, "calinski_harabasz", &one);
+                }
+                Err(_) => {}
+            }
+        }
+        Err(_) => {}
+    }
+    Ok(())
+}
+
+/// The silhouettes from the rows, under names that begin with `prefix`, and whether condensed
+/// distances give the same bits.
+fn silhouette_lines(
+    b: &mut Buffer,
+    prefix: &[u8],
+    m: &Matrix,
+    metric: &Metric,
+    x: &[usize],
+    groups: usize,
+) -> Result<(), Error>
+    uses alloc
+{
+    let found = silhouettes(&m, &metric, &x, groups);
+    let condensed = pairwise(&m, &metric)?;
+    let other = silhouettes_condensed(&condensed, &x, groups);
+    match found {
+        Ok(s) => {
+            b.text(&prefix);
+            floats(&mut b, "_values", &s.values);
+            b.text(&prefix);
+            counts(&mut b, "_nearest", &s.nearest);
+            b.text(&prefix);
+            floats(&mut b, "_means", &s.cluster_means);
+            let one = [s.mean];
+            b.text(&prefix);
+            floats(&mut b, "_mean", &one);
+            let rest = [s.used, s.left_out];
+            b.text(&prefix);
+            counts(&mut b, "_used", &rest);
+            b.text(&prefix);
+            match other {
+                Ok(t) => count(&mut b, "_condensed", if same_silhouettes(&s, &t) { 1 } else { 0 }),
+                Err(_) => count(&mut b, "_condensed", 0),
+            }
+        }
+        Err(_) => {}
+    }
+    Ok(())
+}
+
+fn same_silhouettes(a: &Silhouettes, b: &Silhouettes) -> bool {
+    let p = [a.mean];
+    let q = [b.mean];
+    same_floats(&a.values, &b.values)
+        && same_counts(&a.nearest, &b.nearest)
+        && same_floats(&a.cluster_means, &b.cluster_means)
+        && same_floats(&p, &q)
+        && a.used == b.used
+}
+
+fn draw_uniform(v: &mut [f64], g: &mut Rng)
+    ensures v.len() == old(v).len()
+{
+    for i in 0..v.len()
+        invariant v.len() == old(v).len()
+    {
+        let u = ml_draw::uniform(&mut g);
+        v[i] = u;
+    }
+}
+
+/// The statistic of Hopkins with the rows and the numbers that it drew.
+fn draw_case(b: &mut Buffer, i: usize, wide: bool, g: &mut Rng) -> Result<(), Error>
+    uses alloc
+{
+    let most: usize = if wide { 60 } else { 10 };
+    let n = pick(&mut g, most);
+    let rows = n +% 3;
+    let c = pick(&mut g, 4);
+    let cols = c +% 1;
+    let mut m = data_rows(i, rows, cols, &mut g)?;
+    if i % 5 == 4 {
+        // A constant column, which does not count as a dimension.
+        let flat = filled(rows, 7.0)?;
+        ml_matrix_parts::put_column(&mut m, 0, &flat)?;
+    }
+    let half = pick(&mut g, rows / 2);
+    let sampled = half +% 1;
+    let mut again = g;
+    let found = hopkins(&m, sampled, &mut g);
+    match found {
+        Ok(h) => {
+            if sampled <= rows {
+                let chosen = ml_random::sample(rows, sampled, &mut again)?;
+                let mut u = filled(sampled *% cols, 0.0)?;
+                draw_uniform(&mut u, &mut again);
+                b.text("case hopkins\n");
+                count(&mut b, "cols", cols);
+                floats(&mut b, "rows", &m.data);
+                counts(&mut b, "chosen", &chosen);
+                floats(&mut b, "uniform", &u);
+                let v = [h.statistic, h.p_value];
+                floats(&mut b, "hopkins", &v);
+                count(&mut b, "dimensions", h.dimensions);
+                let one = next(&mut again);
+                let other = next(&mut g);
+                count(&mut b, "drawn_alike", if one == other { 1 } else { 0 });
+            }
+        }
+        Err(_) => {}
+    }
+    Ok(())
+}
+
+fn table_lines(b: &mut Buffer, t: &Overlap) -> Result<(), Error>
+    uses alloc
+{
+    b.text("case table\n");
+    counts(&mut b, "first", &t.first);
+    counts(&mut b, "second", &t.second);
+    counts(&mut b, "common", &t.common);
+    counts(&mut b, "first_sizes", &t.first_sizes);
+    counts(&mut b, "second_sizes", &t.second_sizes);
+    let s = pair_agreement_of(&t)?;
+    let v = [s.rand, s.adjusted];
+    floats(&mut b, "pairs", &v);
+    put_information(&mut b, information_of(&t)?);
+    Ok(())
+}
+
+/// Clusterings of many rows, recorded by their tables alone.
+fn large_tables(b: &mut Buffer) -> Result<(), Error>
+    uses alloc
+{
+    let mut g = seeded(77);
+    let x = labels(100000, 6, true, &mut g)?;
+    let mut y = labels(100000, 7, false, &mut g)?;
+    let unrelated = overlap(&x, 6, &y, 7)?;
+    table_lines(&mut b, &unrelated)?;
+    follow(&x, &mut y);
+    let related = overlap(&x, 6, &y, 7)?;
+    table_lines(&mut b, &related)?;
+    let first: [usize; 4] = [0, 0, 1, 1];
+    let second: [usize; 4] = [0, 1, 0, 1];
+    let common: [usize; 4] = [2000, 298000, 498000, 202000];
+    let first_sizes: [usize; 2] = [300000, 700000];
+    let second_sizes: [usize; 2] = [500000, 500000];
+    let unequal = Overlap {
+        first: copied(&first)?,
+        second: copied(&second)?,
+        common: copied(&common)?,
+        first_sizes: copied(&first_sizes)?,
+        second_sizes: copied(&second_sizes)?,
+        used: 1000000,
+        left_out: 0,
+    };
+    table_lines(&mut b, &unequal)?;
+    Ok(())
+}
+
+/// Make every second label of `y` that of `x`.
+fn follow(x: &[usize], y: &mut [usize])
+    ensures y.len() == old(y).len()
+{
+    for i in 0..y.len()
+        invariant y.len() == old(y).len()
+    {
+        if i % 2 == 0 && i < x.len() {
+            y[i] = x[i];
+        }
+    }
+}
+
+/// Quotients of whole numbers of up to 127 bits, each number as its upper and lower half.
+fn quotients(b: &mut Buffer, n: usize) -> Result<(), Error>
+    uses alloc
+{
+    let mut g = seeded(3);
+    let mut parts: Vec<usize> = vec_new();
+    let mut plain: Vec<f64> = vec_new();
+    let mut less: Vec<f64> = vec_new();
+    for _i in 0..n {
+        let p = wide(&mut g);
+        let q = wide(&mut g);
+        let s = wide(&mut g);
+        ml_vec::push(&mut parts, (p >> 64) as% usize)?;
+        ml_vec::push(&mut parts, p as% usize)?;
+        ml_vec::push(&mut parts, (q >> 64) as% usize)?;
+        ml_vec::push(&mut parts, q as% usize)?;
+        ml_vec::push(&mut parts, (s >> 64) as% usize)?;
+        ml_vec::push(&mut parts, s as% usize)?;
+        ml_vec::push(&mut plain, ratio(p, q))?;
+        ml_vec::push(&mut less, ratio_less(p, s, q))?;
+    }
+    b.text("case quotients\n");
+    counts(&mut b, "parts", &parts);
+    floats(&mut b, "ratio", &plain);
+    floats(&mut b, "ratio_less", &less);
+    Ok(())
+}
+
+/// A number of up to 127 random bits, never 0.
+fn wide(g: &mut Rng) -> u128 {
+    let high = next(&mut g);
+    let low = next(&mut g);
+    let cut = pick(&mut g, 126);
+    let x: u128 = ((high as u128) <<% 63) ^ (low as u128);
+    let by_bits: u32 = if cut < 127 { cut as u32 } else { 0 };
+    let y = (x & 0x7fffffffffffffffffffffffffffffff) >> by_bits;
+    if y == 0 { 1 } else { y }
+}
+
+// Checks inside the program
+
+fn is_domain<T>(x: Result<T, Error>) -> bool {
+    match x {
+        Ok(_) => false,
+        Err(e) => status(e) == status(Error::Domain),
+    }
+}
+
+fn is_shape<T>(x: Result<T, Error>) -> bool {
+    match x {
+        Ok(_) => false,
+        Err(e) => status(e) == status(Error::Shape),
+    }
+}
+
+fn refusals(r: &mut Report) -> Result<(), Error>
+    uses io, alloc
+{
+    let x: [usize; 4] = [0, 0, 1, 1];
+    let high: [usize; 4] = [0, 0, 3, 1];
+    let noise: [usize; 4] = [2, 2, 2, 2];
+    let short: [usize; 3] = [0, 0, 1];
+    r.expect("sizes refuse a label above noise", is_domain(sizes(&high, 2)));
+    r.expect("overlap refuses a label above noise", is_domain(overlap(&x, 2, &high, 2)));
+    r.expect("overlap refuses two lengths", is_shape(overlap(&x, 2, &short, 2)));
+    r.expect("pairs need a row", is_domain(pair_agreement(&x, 2, &noise, 2)));
+    r.expect("information needs a row", is_domain(information(&x, 2, &noise, 2)));
+    let m_values: [f64; 4] = [0.0, 1.0, 5.0, 6.0];
+    let m = from_vec(copied(&m_values)?, 4, 1)?;
+    let bad_values: [f64; 4] = [0.0, NAN, 5.0, 6.0];
+    let bad = from_vec(copied(&bad_values)?, 4, 1)?;
+    let endless_values: [f64; 4] = [0.0, INFINITY, 5.0, 6.0];
+    let endless = from_vec(copied(&endless_values)?, 4, 1)?;
+    let huge_values: [f64; 4] = [0.0, 1e300, -1e300, 6.0];
+    let huge = from_vec(copied(&huge_values)?, 4, 1)?;
+    let same = zeros(4, 1)?;
+    let metric = Metric::Euclidean;
+    r.expect("silhouettes refuse a NaN", is_domain(silhouettes(&bad, &metric, &x, 2)));
+    r.expect("silhouettes refuse infinity", is_domain(silhouettes(&endless, &metric, &x, 2)));
+    r.expect("silhouettes need two clusters", is_domain(silhouettes(&m, &metric, &noise, 3)));
+    r.expect("silhouettes refuse only noise", is_domain(silhouettes(&m, &metric, &noise, 2)));
+    r.expect("silhouettes refuse two lengths", is_shape(silhouettes(&m, &metric, &short, 2)));
+    r.expect("spread refuses a NaN", is_domain(spread(&bad, &x, 2)));
+    r.expect("spread refuses infinity", is_domain(spread(&endless, &x, 2)));
+    r.expect("spread refuses an overflow", is_domain(spread(&huge, &x, 2)));
+    r.expect("spread refuses only noise", is_domain(spread(&m, &noise, 2)));
+    r.expect("spread refuses two lengths", is_shape(spread(&m, &short, 2)));
+    let one = spread(&m, &noise, 3)?;
+    r.expect("Davies-Bouldin needs two clusters", is_domain(davies_bouldin(&one)));
+    r.expect("Calinski-Harabasz needs two clusters", is_domain(calinski_harabasz(&one)));
+    let flat = spread(&same, &x, 2)?;
+    r.expect("Calinski-Harabasz refuses equal rows", is_domain(calinski_harabasz(&flat)));
+    let worst = davies_bouldin(&flat)?;
+    r.expect("equal centres are infinitely bad", worst == INFINITY);
+    let each = ml_vec::identity(4)?;
+    let own = spread(&m, &each, 4)?;
+    r.expect("Calinski-Harabasz refuses k = n", is_domain(calinski_harabasz(&own)));
+    let mut g = seeded(1);
+    let h1 = hopkins(&bad, 1, &mut g);
+    r.expect("Hopkins refuses a NaN", is_domain(h1));
+    let h2 = hopkins(&same, 1, &mut g);
+    r.expect("Hopkins refuses equal rows", is_domain(h2));
+    let h3 = hopkins(&m, 0, &mut g);
+    r.expect("Hopkins refuses no draws", is_domain(h3));
+    let h4 = hopkins(&m, 5, &mut g);
+    r.expect("Hopkins refuses more draws than rows", is_domain(h4));
+    Ok(())
+}
+
+/// The mean over unrelated clusterings beside its standard error.
+struct Average {
+    n: f64,
+    sum: f64,
+    squares: f64,
+}
+
+fn add(a: &mut Average, x: f64) {
+    a.n = a.n + 1.0;
+    a.sum = a.sum + x;
+    a.squares = a.squares + x * x;
+}
+
+/// Whether the mean is within 4 standard errors of 0.
+fn near_zero(a: &Average) -> bool {
+    let mean = a.sum / a.n;
+    let variance = (a.squares / a.n - mean * mean) / a.n;
+    mean * mean <= 16.0 * variance
+}
+
+/// Random clusterings that have nothing to do with each other. For given sizes the adjusted
+/// scores have the mean 0 exactly, so their average is 0 within its error.
+fn unrelated(r: &mut Report) -> Result<(), Error>
+    uses io, alloc
+{
+    let mut g = seeded(5);
+    let mut rand = Average { n: 0.0, sum: 0.0, squares: 0.0 };
+    let mut mutual = Average { n: 0.0, sum: 0.0, squares: 0.0 };
+    for _i in 0..20000u32 {
+        let x = labels(30, 4, false, &mut g)?;
+        let y = labels(30, 3, false, &mut g)?;
+        let s = pair_agreement(&x, 4, &y, 3)?;
+        let t = information(&x, 4, &y, 3)?;
+        add(&mut rand, s.adjusted);
+        add(&mut mutual, t.adjusted);
+    }
+    r.expect("the adjusted Rand index averages 0", near_zero(&rand));
+    r.expect("the adjusted information averages 0", near_zero(&mutual));
+    Ok(())
+}
+
+fn all_near(a: &[f64], b: &[f64], order: &[usize], slack: f64) -> bool {
+    for i in 0..a.len() {
+        if i < order.len() && order[i] < b.len() {
+            let x = a[i];
+            let y = b[order[i]];
+            if x == x && !(f64_abs(x - y) <= slack) {
+                return false;
+            }
+        }
+    }
+    a.len() == b.len()
+}
+
+fn picked(x: &[usize], order: &[usize], out: &mut [usize])
+    ensures out.len() == old(out).len()
+{
+    for i in 0..out.len()
+        invariant out.len() == old(out).len()
+    {
+        if i < order.len() && order[i] < x.len() {
+            out[i] = x[order[i]];
+        }
+    }
+}
+
+/// Another order of the rows, another unit and another origin.
+fn symmetries(r: &mut Report) -> Result<(), Error>
+    uses io, alloc
+{
+    let mut g = seeded(9);
+    let metric = Metric::Euclidean;
+    let mut order_kept: bool = true;
+    let mut unit_kept: bool = true;
+    let mut origin_kept: bool = true;
+    for i in 0..300usize {
+        let m = data_rows(i, 40, 3, &mut g)?;
+        let x = labels(40, 4, true, &mut g)?;
+        let y = labels(40, 3, true, &mut g)?;
+        let s = silhouettes(&m, &metric, &x, 4)?;
+        let p = spread(&m, &x, 4)?;
+        let order = ml_random::permutation(40, &mut g)?;
+        let mut x2 = filled(40, 0usize)?;
+        let mut y2 = filled(40, 0usize)?;
+        picked(&x, &order, &mut x2);
+        picked(&y, &order, &mut y2);
+        let m2 = ml_matrix_parts::take_rows(&m, &order)?;
+        let s2 = silhouettes(&m2, &metric, &x2, 4)?;
+        let a = pair_agreement(&x, 4, &y, 3)?;
+        let a2 = pair_agreement(&x2, 4, &y2, 3)?;
+        let t = information(&x, 4, &y, 3)?;
+        let t2 = information(&x2, 4, &y2, 3)?;
+        order_kept = order_kept && a.adjusted == a2.adjusted && a.rand == a2.rand;
+        order_kept = order_kept && t.adjusted == t2.adjusted && t.expected == t2.expected;
+        order_kept = order_kept && all_near(&s2.values, &s.values, &order, 1e-13);
+        let mut larger = ml_matrix::copied(&m)?;
+        let four = filled(3, 4.0)?;
+        ml_matrix_columns::scale_columns(&mut larger, &four)?;
+        let s3 = silhouettes(&larger, &metric, &x, 4)?;
+        let p3 = spread(&larger, &x, 4)?;
+        unit_kept = unit_kept && same_floats(&s3.values, &s.values);
+        unit_kept = unit_kept && davies_bouldin(&p3)? == davies_bouldin(&p)?;
+        unit_kept = unit_kept && calinski_harabasz(&p3)? == calinski_harabasz(&p)?;
+        if i % 3 == 0 {
+            // Whole numbers stay whole and so do their distances. Means are rounded, and they
+            // can be measured from another value of the column.
+            let mut far = ml_matrix::copied(&m)?;
+            let away = filled(3, 1048576.0)?;
+            ml_matrix_columns::centre(&mut far, &away)?;
+            let s4 = silhouettes(&far, &metric, &x, 4)?;
+            let p4 = spread(&far, &x, 4)?;
+            origin_kept = origin_kept && same_floats(&s4.values, &s.values);
+            let a4 = davies_bouldin(&p4)?;
+            let b4 = davies_bouldin(&p)?;
+            origin_kept = origin_kept && f64_abs(a4 - b4) <= 1e-13 * b4;
+            let c4 = calinski_harabasz(&p4)?;
+            let d4 = calinski_harabasz(&p)?;
+            origin_kept = origin_kept && f64_abs(c4 - d4) <= 1e-13 * d4;
+        }
+    }
+    r.expect("the scores do not depend on the order of the rows", order_kept);
+    r.expect("the scores do not depend on the unit", unit_kept);
+    r.expect("the scores do not depend on the origin", origin_kept);
+    Ok(())
+}
+
+fn number(i: usize) -> Result<usize, Error>
+    uses env, alloc
+{
+    let text = argument(i)?;
+    let n = parse_uint(&text)?;
+    Ok(n as% usize)
+}
+
+/// `bench.py` calls the program with an unused first argument, the number of the task, and the
+/// numbers of rows, columns and clusters.
+fn bench() -> Result<(), Error>
+    uses io, env, fs, alloc
+{
+    let task = number(2)?;
+    let rows = number(3)?;
+    let cols = number(4)?;
+    let k = number(5)?;
+    let mut g = seeded(1);
+    let mut owner = filled(rows, 0usize)?;
+    let m = clumps(rows, cols, k, 1.0, &mut owner, &mut g)?;
+    let mut out: f64 = 0.0;
+    if task == 1 {
+        let metric = Metric::Euclidean;
+        let s = silhouettes(&m, &metric, &owner, k)?;
+        out = s.mean;
+    }
+    if task == 2 {
+        let s = spread(&m, &owner, k)?;
+        out = davies_bouldin(&s)?;
+    }
+    if task == 3 {
+        let h = hopkins(&m, rows / 10, &mut g)?;
+        out = h.statistic;
+    }
+    if task == 4 {
+        let other = labels(rows, k, true, &mut g)?;
+        let s = information(&owner, k, &other, k)?;
+        out = s.expected;
+    }
+    let mut b = Buffer::new();
+    let one = [out];
+    floats(&mut b, "out", &one);
+    let text = b.finish()?;
+    print_bytes(&text);
+    Ok(())
+}

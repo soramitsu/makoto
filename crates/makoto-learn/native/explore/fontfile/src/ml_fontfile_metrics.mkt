@@ -1,0 +1,109 @@
+use ml_fontfile_bytes::{i16_at, u16_at, u32_at};
+use ml_fontfile_container::{HHEA, HMTX, MAXP, OS2, POST};
+
+pub fn metrics(d: &[u8], t: &Tables) -> Result<Metrics, Error> {
+    if t.parts[HEAD].len < 54 {
+        return Err(Error::Format(t.parts[HEAD].at as usize));
+    }
+    let m = gather(&d, &t)?;
+    if m.units < 16 || m.units > 16384 || m.advances < 1 || m.advances > m.glyphs {
+        return Err(Error::Format(t.parts[MAXP].at as usize));
+    }
+    Ok(m)
+}
+
+fn gather(d: &[u8], t: &Tables) -> Result<Metrics, Error> {
+    let head = t.parts[HEAD].at as usize;
+    let hhea = t.parts[HHEA].at as usize;
+    let maxp = t.parts[MAXP].at as usize;
+    // The magic number of the table.
+    if u32_at(&d, head + 12) != 0x5F0F3CF5 {
+        return Err(Error::Format(head + 12));
+    }
+    let units = u16_at(&d, head + 18);
+    if units < 16 || units > 16384 {
+        return Err(Error::Format(head + 18));
+    }
+    let form = u16_at(&d, head + 50);
+    if form > 1 {
+        return Err(Error::Format(head + 50));
+    }
+    if t.parts[HHEA].len < 36 {
+        return Err(Error::Format(hhea));
+    }
+    if t.parts[MAXP].len < 6 {
+        return Err(Error::Format(maxp));
+    }
+    let glyphs = u16_at(&d, maxp + 4);
+    if glyphs == 0 {
+        return Err(Error::Format(maxp + 4));
+    }
+    let advances = u16_at(&d, hhea + 34);
+    if advances == 0 || advances > glyphs {
+        return Err(Error::Format(hhea + 34));
+    }
+    // The advance and the left bearing of each glyph with an advance of its own.
+    if t.parts[HMTX].len < 4 * (advances as u32) {
+        return Err(Error::Format(t.parts[HMTX].at as usize));
+    }
+    let style = u16_at(&d, head + 44);
+    let mut m = Metrics {
+        units: units,
+        glyphs: glyphs,
+        advances: advances,
+        ascent: i16_at(&d, hhea + 4),
+        descent: i16_at(&d, hhea + 6),
+        gap: i16_at(&d, hhea + 8),
+        line_ascent: i16_at(&d, hhea + 4),
+        line_descent: i16_at(&d, hhea + 6),
+        line_gap: i16_at(&d, hhea + 8),
+        cap: 0,
+        x_height: 0,
+        angle: 0,
+        left: i16_at(&d, head + 36),
+        bottom: i16_at(&d, head + 38),
+        right: i16_at(&d, head + 40),
+        top: i16_at(&d, head + 42),
+        weight: 0,
+        bold: style % 2 == 1,
+        slanted: style / 2 % 2 == 1,
+        fixed: false,
+        embedding: 0,
+        long_offsets: form == 1,
+    };
+    windows(&mut m, &d, t.parts[OS2].at as usize, t.parts[OS2].len);
+    postscript(&mut m, &d, t.parts[POST].at as usize, t.parts[POST].len);
+    Ok(m)
+}
+
+/// Add what the table `OS/2` states. Its first version ends in different places.
+fn windows(m: &mut Metrics, d: &[u8], at: usize, len: u32)
+    requires at <= 0xffffffff
+{
+    if len < 68 {
+        return;
+    }
+    m.weight = u16_at(&d, at + 4);
+    m.embedding = u16_at(&d, at + 8);
+    if len < 74 {
+        return;
+    }
+    m.ascent = i16_at(&d, at + 68);
+    m.descent = i16_at(&d, at + 70);
+    m.gap = i16_at(&d, at + 72);
+    if u16_at(&d, at) >= 2 && len >= 90 {
+        m.x_height = i16_at(&d, at + 86);
+        m.cap = i16_at(&d, at + 88);
+    }
+}
+
+fn postscript(m: &mut Metrics, d: &[u8], at: usize, len: u32)
+    requires at <= 0xffffffff
+{
+    if len < 16 {
+        return;
+    }
+    let high = i16_at(&d, at + 4) as i32;
+    m.angle = high * 65536 + (u16_at(&d, at + 6) as i32);
+    m.fixed = u32_at(&d, at + 12) != 0;
+}

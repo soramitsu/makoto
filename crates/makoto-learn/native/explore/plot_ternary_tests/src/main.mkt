@@ -1,0 +1,447 @@
+mod ml_buffer;
+mod ml_check;
+mod ml_draw;
+mod ml_eps;
+mod ml_error;
+mod ml_exp;
+mod ml_files;
+mod ml_font_face;
+mod ml_geometry;
+mod ml_label_fonts;
+mod ml_paint;
+mod ml_pdf;
+mod ml_plot_fonts;
+mod ml_plot_plan;
+mod ml_plot_theme;
+mod ml_random;
+mod ml_scene;
+mod ml_svg;
+mod ml_ternary;
+mod ml_ternary_axes;
+mod ml_ternary_compose;
+mod ml_ternary_density;
+mod ml_ternary_marks;
+mod ml_vec;
+
+use ml_buffer::Buffer;
+use ml_check::Report;
+use ml_draw::{normal, uniform_between};
+use ml_error::{Error, status};
+use ml_exp::exp;
+use ml_files::{argument, write_file};
+use ml_font_face::Family;
+use ml_geometry::Point;
+use ml_label_fonts::Loaded;
+use ml_paint::hex;
+use ml_plot_fonts::read_fonts;
+use ml_plot_plan::{Role, Written, quad};
+use ml_plot_theme::{Theme, column};
+use ml_random::seeded;
+use ml_scene::Scene;
+use ml_ternary::Ternary;
+use ml_ternary_axes::{place, shares};
+use ml_ternary_density::{density, level_for};
+use ml_vec::push;
+
+/// Draw figures of three shares, and write into the folder that argument 1 names what `verify.py` compares. Without a folder, print a
+/// few small results, for the comparison of the interpreter with native code. Arguments 2 to 6 are the files of a family of fonts and of
+/// one for further signs; the labels are then laid out in them, and nothing else is written.
+fn main() -> u8
+    uses io, env, fs, alloc
+{
+    let mut r = Report::new();
+    let folder = argument(1);
+    let family = argument(2);
+    let done = match folder {
+        Ok(f) => match family {
+            Ok(regular) => lent(&f, &regular),
+            Err(_) => all(&f),
+        },
+        Err(_) => few(),
+    };
+    if let Err(e) = done {
+        print_str("error ");
+        print_uint(status(e) as u64);
+        println();
+        return status(e);
+    }
+    refusals(&mut r);
+    r.finish()
+}
+
+fn bits(b: &mut Buffer, x: f64)
+    uses alloc
+{
+    b.hex(f64_to_bits(x), 16);
+    b.byte(32);
+}
+
+fn sized(width: f64) -> Theme {
+    let mut t = column();
+    t.width = width;
+    t.height = 0.8 * width;
+    t
+}
+
+fn number(xs: &[f64], i: usize) -> f64 {
+    if i < xs.len() { xs[i] } else { 0.0 / 0.0 }
+}
+
+struct Amounts {
+    a: Vec<f64>,
+    b: Vec<f64>,
+    c: Vec<f64>,
+}
+
+/// `n` amounts whose logarithms are normal, `wide` times as wide for the first one.
+fn amounts(seed: u64, n: usize, wide: f64) -> Result<Amounts, Error>
+    uses alloc
+{
+    let mut r = seeded(seed);
+    let mut out = Amounts { a: vec_new(), b: vec_new(), c: vec_new() };
+    for i in 0..n {
+        let x = normal(&mut r);
+        let y = normal(&mut r);
+        let z = normal(&mut r);
+        push(&mut out.a, exp(wide * x))?;
+        push(&mut out.b, exp(0.6 * y))?;
+        push(&mut out.c, exp(0.6 * z + 0.3))?;
+    }
+    Ok(out)
+}
+
+/// The kinds of figures.
+const KINDS: usize = 5;
+
+fn chart(kind: usize, width: f64) -> Result<Ternary, Error>
+    uses alloc
+{
+    let mut t = Ternary::new(sized(width));
+    let some = amounts(3 +% kind as u64, 60, 0.7)?;
+    if kind == 0 {
+        t.scatter(&some.a, &some.b, &some.c);
+    }
+    if kind == 1 {
+        t.percent();
+        t.labels("Clay (%)", "Sand (%)", "Silt (%)");
+        t.title("A title");
+        t.series("First");
+        t.scatter(&some.a, &some.b, &some.c);
+        t.series("Second");
+        t.line(&some.a, &some.b, &some.c);
+    }
+    if kind == 2 {
+        t.corners("SiO_2", "Na_2O", "CaO");
+        t.labels("Share of silica", "Share of soda", "Share of lime");
+        t.scatter(&some.a, &some.b, &some.c);
+        t.values(&some.a);
+        t.values_label("Melting point (K)");
+    }
+    if kind == 3 {
+        t.no_grid();
+        let levels = [0.5, 0.9];
+        t.shades(&some.a, &some.b, &some.c, &levels);
+        t.density(&some.a, &some.b, &some.c, &levels);
+        t.corners("First", "Second", "Third");
+    }
+    if kind == 4 {
+        // Two parts of the triangle, a third with a hollow, and a gap for a missing amount.
+        let one = [1.0, 0.5, 0.5];
+        let two = [0.0, 0.5, 0.0];
+        let three = [0.0, 0.0, 0.5];
+        t.region(&one, &two, &three);
+        t.color(hex(0x112233));
+        t.region(&three, &one, &two);
+        t.color(hex(0x445566));
+        let a = [0.4, 0.4, 0.05, 0.2, 0.05];
+        let b = [0.4, 0.1, 0.1, 0.3, 0.55];
+        let c = [0.2, 0.5, 0.85, 0.5, 0.4];
+        t.region(&a, &b, &c);
+        t.color(hex(0x778899));
+        let few = [0.2, -1.0, 0.0, 3.0];
+        let other = [0.3, 1.0, 0.0, 0.0 / 0.0];
+        t.scatter(&few, &other, &few);
+        t.labels("A", "B", "C");
+    }
+    Ok(t)
+}
+
+fn write_texts(b: &mut Buffer, texts: &[Written], mine: bool)
+    uses alloc
+{
+    for i in 0..texts.len() {
+        let q = quad(&texts[i].label, texts[i].spot);
+        let role: u64 = match texts[i].role {
+            Role::Below => 0,
+            _ => 1,
+        };
+        b.text("text ");
+        b.uint(if mine { role } else { 2 });
+        b.byte(32);
+        bits(&mut b, q.corner.x);
+        bits(&mut b, q.corner.y);
+        bits(&mut b, q.width);
+        bits(&mut b, q.height);
+        bits(&mut b, q.turn.cos);
+        bits(&mut b, q.turn.sin);
+        b.byte(10);
+    }
+}
+
+/// The labels of a figure: `figure KIND WIDTH HEIGHT OMITTED STEP CORNER SIDE`, and one line for each text.
+fn labels(b: &mut Buffer, fonts: &[Loaded], kind: usize, width: f64) -> Result<(), Error>
+    uses alloc
+{
+    let t = chart(kind, width)?;
+    let d = t.drawn_in(&fonts)?;
+    b.text("figure ");
+    b.uint(kind as u64);
+    b.byte(32);
+    bits(&mut b, width);
+    bits(&mut b, 0.8 * width);
+    b.uint(d.report.omitted as u64);
+    b.byte(32);
+    bits(&mut b, d.triangle.step);
+    bits(&mut b, d.triangle.corner.x);
+    bits(&mut b, d.triangle.corner.y);
+    bits(&mut b, d.triangle.side);
+    b.byte(10);
+    write_texts(&mut b, &d.triangle.texts, true);
+    write_texts(&mut b, &d.cell.texts, false);
+    Ok(())
+}
+
+fn sizes(b: &mut Buffer, fonts: &[Loaded]) -> Result<(), Error>
+    uses alloc
+{
+    for kind in 0..KINDS {
+        for i in 0..90usize {
+            labels(&mut b, &fonts, kind, 130.0 + 3.7 * i as% f64)?;
+        }
+    }
+    Ok(())
+}
+
+/// Random amounts in the triangle of a figure: `place CORNER SIDE AMOUNTS PLACE`.
+fn places(b: &mut Buffer, n: usize, seed: u64, far: f64) -> Result<(), Error>
+    uses alloc
+{
+    let t = chart(0, 252.0)?;
+    let d = t.drawn()?;
+    let mut r = seeded(seed);
+    for i in 0..n {
+        let x = uniform_between(&mut r, 0.0 - far, far);
+        let y = uniform_between(&mut r, 0.0 - far, far);
+        let z = uniform_between(&mut r, 0.0 - far, far);
+        let a = if i % 7 == 0 { 0.0 } else { exp(x) };
+        let c = if i % 5 == 0 { 0.0 } else { exp(z) };
+        let s = shares(a, exp(y), c);
+        let p = place(&d.triangle, s.y, s.x);
+        b.text("place ");
+        bits(&mut b, d.triangle.corner.x);
+        bits(&mut b, d.triangle.corner.y);
+        bits(&mut b, d.triangle.side);
+        bits(&mut b, a);
+        bits(&mut b, exp(y));
+        bits(&mut b, c);
+        bits(&mut b, p.x);
+        bits(&mut b, p.y);
+        b.byte(10);
+    }
+    Ok(())
+}
+
+/// The density of `n` points: `density SPREAD GIVEN`, `amounts`, `node` with the values, and `level SHARE VALUE`.
+fn densities(b: &mut Buffer, seed: u64, n: usize, spread: f64) -> Result<(), Error>
+    uses alloc
+{
+    let some = amounts(seed, n, 0.9)?;
+    let mut at: Vec<Point> = vec_new();
+    for i in 0..n {
+        push(&mut at, shares(number(&some.a, i), number(&some.b, i), number(&some.c, i)))?;
+    }
+    let d = density(&at, spread)?;
+    b.text("density ");
+    bits(&mut b, d.spread);
+    bits(&mut b, spread);
+    b.byte(10);
+    for i in 0..n {
+        b.text("amounts ");
+        bits(&mut b, number(&some.a, i));
+        bits(&mut b, number(&some.b, i));
+        bits(&mut b, number(&some.c, i));
+        b.byte(10);
+    }
+    b.text("nodes ");
+    for i in 0..d.values.len() {
+        bits(&mut b, d.values[i]);
+    }
+    b.byte(10);
+    let levels = [0.2, 0.5, 0.8, 0.95];
+    for i in 0..4usize {
+        b.text("level ");
+        bits(&mut b, levels[i]);
+        let x = level_for(&d, levels[i]);
+        bits(&mut b, x);
+        b.byte(10);
+    }
+    Ok(())
+}
+
+fn path(folder: &[u8], name: &[u8], n: usize, ending: &[u8]) -> Result<Vec<u8>, Error>
+    uses alloc
+{
+    let mut b = Buffer::new();
+    b.text(&folder);
+    b.byte(47);
+    b.text(&name);
+    b.uint(n as u64);
+    b.text(&ending);
+    b.finish()
+}
+
+fn files(folder: &[u8], name: &[u8], n: usize, s: &Scene) -> Result<(), Error>
+    uses fs, alloc
+{
+    let o = ml_svg::options();
+    let one = ml_svg::write(&s, &o)?;
+    let first = path(&folder, &name, n, ".svg")?;
+    write_file(&first, &one.bytes)?;
+    let p = ml_pdf::options();
+    let two = ml_pdf::write(&s, &p)?;
+    let at = path(&folder, &name, n, ".pdf")?;
+    write_file(&at, &two.bytes)?;
+    let e = ml_eps::options();
+    let three = ml_eps::write(&s, &e)?;
+    let to = path(&folder, &name, n, ".eps")?;
+    write_file(&to, &three.bytes)?;
+    Ok(())
+}
+
+fn write_text(folder: &[u8], n: usize, b: Buffer) -> Result<(), Error>
+    uses fs, alloc
+{
+    let text = b.finish()?;
+    let at = path(&folder, "results", n, ".txt")?;
+    write_file(&at, &text)?;
+    Ok(())
+}
+
+/// Lines around the parts with some shares of the points, and nothing else in the triangle: `cloud CORNER SIDE`.
+fn outlined(b: &mut Buffer, folder: &[u8], n: usize) -> Result<(), Error>
+    uses fs, alloc
+{
+    let some = amounts(40 +% n as u64, 150 +% 50 *% n, 0.4 + 0.2 * n as% f64)?;
+    let levels = [0.3, 0.6, 0.9];
+    let mut t = Ternary::new(sized(252.0));
+    t.no_grid();
+    t.density(&some.a, &some.b, &some.c, &levels);
+    t.color(hex(0x123456));
+    let d = t.drawn()?;
+    files(&folder, "cloud", n, &d.scene)?;
+    b.text("cloud ");
+    bits(&mut b, d.triangle.corner.x);
+    bits(&mut b, d.triangle.corner.y);
+    bits(&mut b, d.triangle.side);
+    b.byte(10);
+    for i in 0..some.a.len() {
+        b.text("member ");
+        bits(&mut b, some.a[i]);
+        bits(&mut b, number(&some.b, i));
+        bits(&mut b, number(&some.c, i));
+        b.byte(10);
+    }
+    Ok(())
+}
+
+fn all(folder: &[u8]) -> Result<(), Error>
+    uses fs, alloc
+{
+    let none: Vec<Loaded> = vec_new();
+    let mut b = Buffer::new();
+    places(&mut b, 1500, 1, 12.0)?;
+    sizes(&mut b, &none)?;
+    densities(&mut b, 31, 40, 0.0)?;
+    densities(&mut b, 32, 200, 0.0)?;
+    densities(&mut b, 33, 100, 0.05)?;
+    densities(&mut b, 34, 25, 0.001)?;
+    for i in 0..KINDS {
+        let t = chart(i, 252.0)?;
+        let d = t.drawn()?;
+        files(&folder, "view", i, &d.scene)?;
+        b.text("report ");
+        b.uint(i as u64);
+        b.byte(32);
+        b.uint(d.report.points as u64);
+        b.byte(32);
+        b.uint(d.report.missing as u64);
+        b.byte(10);
+    }
+    for i in 0..4usize {
+        outlined(&mut b, &folder, i)?;
+    }
+    write_text(&folder, 0, b)
+}
+
+/// The labels once more, in fonts that are read from files.
+fn lent(folder: &[u8], regular: &[u8]) -> Result<(), Error>
+    uses env, fs, alloc
+{
+    let bold = argument(3)?;
+    let italic = argument(4)?;
+    let both = argument(5)?;
+    let further = argument(6)?;
+    let fonts = read_fonts(Family::Helvetica, &regular, &bold, &italic, &both, &further)?;
+    let mut b = Buffer::new();
+    sizes(&mut b, &fonts)?;
+    write_text(&folder, 1, b)
+}
+
+fn few() -> Result<(), Error>
+    uses io, alloc
+{
+    let none: Vec<Loaded> = vec_new();
+    let mut b = Buffer::new();
+    places(&mut b, 5, 7, 3.0)?;
+    labels(&mut b, &none, 1, 200.0)?;
+    labels(&mut b, &none, 4, 160.0)?;
+    densities(&mut b, 35, 4, 0.1)?;
+    let text = b.finish()?;
+    print_bytes(&text);
+    Ok(())
+}
+
+fn is(r: Result<Scene, Error>, e: Error) -> bool {
+    match r {
+        Ok(_) => false,
+        Err(x) => x == e,
+    }
+}
+
+/// What must not be drawn.
+fn refusals(r: &mut Report)
+    uses io, alloc
+{
+    let two = [1.0, 2.0];
+    let three = [1.0, 2.0, 3.0];
+    let mut a = Ternary::new(sized(252.0));
+    a.line(&two, &three, &two);
+    r.expect("columns of different lengths are refused", is(a.scene(), Error::Shape));
+    let mut b = Ternary::new(sized(252.0));
+    let levels = [0.5];
+    b.density(&two, &two, &two, &levels);
+    r.expect("a density of two points is refused", is(b.scene(), Error::Shape));
+    let mut c = Ternary::new(sized(252.0));
+    let more = [1.5];
+    c.density(&three, &three, &three, &more);
+    r.expect("a share above 1 is refused", is(c.scene(), Error::Domain));
+    let mut d = Ternary::new(sized(252.0));
+    d.density(&three, &three, &three, &levels);
+    r.expect("a density of equal points is refused", is(d.scene(), Error::Domain));
+    let mut e = Ternary::new(sized(30.0));
+    e.scatter(&two, &two, &two);
+    r.expect("a page without room is refused", is(e.scene(), Error::Limit));
+    let mut f = Ternary::new(sized(252.0));
+    f.values(&two);
+    r.expect("values without points are refused", is(f.scene(), Error::Domain));
+}

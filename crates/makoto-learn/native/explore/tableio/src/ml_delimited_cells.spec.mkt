@@ -1,0 +1,172 @@
+use ml_delimited::Dialect;
+use ml_error::Error;
+use ml_texts::Texts;
+
+/// The kind that the cells of a column agree on so far.
+#[derive(Copy)]
+pub enum Guess {
+    Unknown,
+    Boolean,
+    Integer,
+    Real,
+    Text,
+}
+
+/// What was seen in a column. The kind of the column follows from the counts.
+#[derive(Copy)]
+pub struct Notes {
+    /// Cells that read as numbers without a loss.
+    pub numbers: usize,
+    /// Integers among them that fit no `i64`.
+    pub large: usize,
+    /// Numbers among them with a point or an exponent, and infinities.
+    pub reals: usize,
+    /// Cells of digits that a number would not give back, such as `00501`.
+    pub codes: usize,
+    pub booleans: usize,
+    /// Cells that read as nothing else.
+    pub words: usize,
+    /// Empty cells and words for a missing value, quoted or not.
+    pub missing: usize,
+    /// Those of them in quotes. In a text column they are texts.
+    pub quoted: usize,
+    /// Texts that are not UTF-8. Their bytes are kept.
+    pub invalid: usize,
+    /// The row, counted from 1, of the first number and of the first word or code, or 0.
+    pub first_number: usize,
+    pub first_word: usize,
+    /// Whether the name was empty or a repetition and got a suffix.
+    pub renamed: bool,
+}
+
+/// A column while it is read. All numbers are kept in 64 bits: an integer as it is, a real as
+/// its bits, and a truth value as 0 or 1.
+pub struct Cells {
+    pub guess: Guess,
+    pub numbers: Vec<u64>,
+    pub valid: Vec<bool>,
+    pub texts: Texts,
+    /// Whether the column turned out to be text after some cells were read as something else.
+    /// A second pass over the file collects its texts.
+    pub again: bool,
+    pub notes: Notes,
+}
+
+/// How cells become values.
+#[derive(Copy)]
+pub struct Policy {
+    /// Whether kinds are inferred. Every column is text otherwise.
+    pub infer: bool,
+    /// Whether a quoted cell is a text whatever it holds.
+    pub quoted_text: bool,
+    /// Whether a quoted cell is missing in a text column when it is empty or a missing word.
+    pub quoted_missing: bool,
+    /// Whether a short row is filled with missing cells, and empty cells beyond the last column
+    /// are dropped.
+    pub fill: bool,
+}
+
+// What is wrong with a file. These are numbers, because the checker cannot follow an example
+// whose outcome holds an enum beside a vector of records with an enum.
+
+pub const SOUND: u8 = 0;
+
+/// A quote is never closed.
+pub const OPEN_QUOTE: u8 = 1;
+
+/// Something follows a closing quote in the same cell.
+pub const AFTER_QUOTE: u8 = 2;
+
+/// A row has fewer cells than the file has columns.
+pub const SHORT_ROW: u8 = 3;
+
+/// A row has more cells.
+pub const LONG_ROW: u8 = 4;
+
+/// The first problem of a file, or `SOUND`. `row` counts rows of data from 1. For a row of the
+/// wrong length `position` is where the row starts, and `found` and `expected` are the counts.
+#[derive(Copy)]
+pub struct Fault {
+    pub what: u8,
+    pub position: usize,
+    pub row: usize,
+    pub found: usize,
+    pub expected: usize,
+}
+
+/// Counts over all rows.
+#[derive(Copy)]
+pub struct Tally {
+    pub rows: usize,
+    /// Empty lines, which are no rows.
+    pub blank: usize,
+    /// Rows that were filled, and rows that lost empty cells beyond the last column.
+    pub filled: usize,
+    pub cut: usize,
+    pub fault: Fault,
+}
+
+/// A tally of nothing.
+pub fn no_rows() -> Tally
+    ensures result == empty_tally();
+
+pub spec fn empty_tally() -> Tally {
+    Tally {
+        rows: 0,
+        blank: 0,
+        filled: 0,
+        cut: 0,
+        fault: Fault { what: 0, position: 0, row: 0, found: 0, expected: 0 },
+    }
+}
+
+example no_rows() == empty_tally();
+example no_rows() != Tally {
+    rows: 1,
+    blank: 0,
+    filled: 0,
+    cut: 0,
+    fault: Fault { what: 0, position: 0, row: 0, found: 0, expected: 0 },
+};
+
+/// The columns of a file, and the counts over its rows. After a fault the columns are those of
+/// the rows before it.
+pub struct Reading {
+    pub columns: Vec<Cells>,
+    pub tally: Tally,
+}
+
+/// Read the rows of `s` from `from` to its end into `count` columns. `missing` lists the words
+/// for a missing value as `ml_delimited_look::words` takes them. A malformed file is no error
+/// here: `tally.fault` describes its first problem.
+pub fn cells(
+    s: &[u8],
+    from: usize,
+    count: usize,
+    d: &Dialect,
+    missing: &[u8],
+    p: &Policy,
+) -> Result<Reading, Error>
+    uses alloc
+    requires from <= s.len()
+    ensures match result {
+        Ok(r) => r.columns.len() == count,
+        Err(_) => true,
+    };
+
+example cells(
+    [],
+    0,
+    0,
+    Dialect { delimiter: 44, quote: 34, skip_spaces: false },
+    [],
+    Policy { infer: true, quoted_text: false, quoted_missing: false, fill: false },
+) == Ok(Reading { columns: [], tally: empty_tally() });
+example cells(
+    [],
+    0,
+    1,
+    Dialect { delimiter: 44, quote: 34, skip_spaces: false },
+    [],
+    Policy { infer: true, quoted_text: false, quoted_missing: false, fill: false },
+) != Ok(Reading { columns: [], tally: empty_tally() });

@@ -1,0 +1,230 @@
+// The probes of one batch of the projection search: Rust `Projection::{columns, signs, narrow,
+// choices, keys}` and the part of `prepare` that needs no floats.
+//
+// Every axis belongs to a column of a 16 by 16 Walsh matrix. Column `c` stands for matrix column
+// `c / 2`, with all signs flipped when `c` is odd. Row `r` of the batch puts the axis at its
+// upper endpoint, or at its lower one if bit `r` of its signs is set. A fixed axis has the span
+// zero, so its column makes no difference.
+//
+// The slices are parallel, with one element for each coordinate, and `keys` has one for each row.
+
+/// The rows of one batch: Rust `PROBES`.
+pub const PROBES: usize = 16;
+
+/// The signs of a column: bit `r` is the parity of `(2 r + 1) & column`. Rust
+/// `Projection::SIGNS`.
+pub fn signs_of(column: usize) -> u16
+    ensures column == 0 ==> result == 0;
+
+example signs_of(2) == 43690;
+example signs_of(0) != 1;
+
+/// Spread the shuffled axes evenly over the nonconstant columns. Across a cycle, a second Walsh
+/// pattern given by `phase` flips signs within a column so the same axes need not move together.
+/// `seed` starts the random signs.
+pub fn balance(columns: &mut [u8], axes: &[usize], phase: usize, seed: u64)
+    ensures columns.len() == old(columns).len()
+    ensures axes.len() == 0 ==> columns@ == old(columns)@;
+
+example balance([0, 0, 0] => [3, 4, 7], [0, 1, 2], 0, 0);
+example balance([0, 0, 0] => [1, 0, 0], [], 0, 0) forbids ();
+
+/// Give every axis a random signed column, with one draw for each axis in the order of `axes`.
+pub fn scatter(columns: &mut [u8], axes: &[usize], rng: &mut u64)
+    ensures columns.len() == old(columns).len()
+    ensures axes.len() == 0 ==> rng == old(rng);
+
+example scatter([0, 0] => [2, 27], [1, 0], 0 => 0x3c6ef372fe94f82a);
+example scatter([0, 0] => [0, 0], [], 0 => 1) forbids ();
+
+/// `x + step`, or `max` when that is less.
+pub fn raised(x: u128, step: u128, max: u128) -> u128
+    ensures result <= max;
+
+example raised(5, 3, 7) == 7;
+example raised(5, 3, 7) != 8;
+
+/// `x - step`, or 0 when that is less.
+pub fn lowered(x: u128, step: u128) -> u128
+    ensures result <= x;
+
+example lowered(5, 3) == 2;
+example lowered(5, 3) != 6;
+
+/// Set the endpoints and row keys around `origin` for a box where every span is `span`, which
+/// fits in a word. The steps must not exceed the span.
+///
+/// The answer is whether the endpoints and signs of every axis fit together in one word. Then
+/// `upper` holds the endpoint in its high 48 bits and the signs below them, `signs` is not
+/// written, and the rows come from `unpack`. Otherwise they come from `select`.
+pub fn narrow(
+    columns: &[u8],
+    origin: &[u128],
+    span: u64,
+    step: u64,
+    signs: &mut [u16],
+    upper: &mut [u64],
+    lower: &mut [u64],
+    keys: &mut [u128],
+) -> bool
+    requires keys.len() == 16 && signs.len() == columns.len()
+    requires origin.len() == columns.len() && upper.len() == columns.len()
+    requires lower.len() == columns.len()
+    ensures span > 0xffffffffffff ==> !result
+    ensures upper.len() == old(upper).len() && lower.len() == old(lower).len()
+    ensures signs.len() == old(signs).len() && keys.len() == old(keys).len();
+
+example narrow(
+    [2],
+    [5],
+    10,
+    3,
+    [0] => [0],
+    [0] => [567978],
+    [0] => [2],
+    [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0] => [
+        8,
+        2,
+        8,
+        2,
+        8,
+        2,
+        8,
+        2,
+        8,
+        2,
+        8,
+        2,
+        8,
+        2,
+        8,
+        2,
+    ],
+) == true;
+example narrow(
+    [2],
+    [5],
+    0x1000000000000,
+    3,
+    [0] => [0],
+    [0] => [0],
+    [0] => [0],
+    [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0] => [
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+    ],
+) != true;
+
+/// `narrow` for coordinates of any size and spans that differ. On entry `high` holds the step of
+/// each axis. The rows come from `select_wide`.
+pub fn widen(
+    columns: &[u8],
+    origin: &[u128],
+    spans: &[u128],
+    signs: &mut [u16],
+    high: &mut [u128],
+    low: &mut [u128],
+    keys: &mut [u128],
+)
+    requires keys.len() == 16 && signs.len() == columns.len()
+    requires origin.len() == columns.len() && spans.len() == columns.len()
+    requires high.len() == columns.len() && low.len() == columns.len()
+    ensures high.len() == old(high).len() && low.len() == old(low).len()
+    ensures signs.len() == old(signs).len() && keys.len() == old(keys).len()
+    ensures forall |i in 0..low.len()| low[i] <= origin[i];
+
+example widen(
+    [3],
+    [5],
+    [7],
+    [0] => [21845],
+    [3] => [7],
+    [0] => [2],
+    [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0] => [
+        2,
+        7,
+        2,
+        7,
+        2,
+        7,
+        2,
+        7,
+        2,
+        7,
+        2,
+        7,
+        2,
+        7,
+        2,
+        7,
+    ],
+);
+example widen(
+    [3],
+    [5],
+    [7],
+    [0] => [21845],
+    [3] => [7],
+    [0] => [6],
+    [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0] => [
+        2,
+        7,
+        2,
+        7,
+        2,
+        7,
+        2,
+        7,
+        2,
+        7,
+        2,
+        7,
+        2,
+        7,
+        2,
+        7,
+    ],
+) forbids ();
+
+/// Write row `row` of packed endpoints to `out`.
+pub fn unpack(upper: &[u64], lower: &[u64], row: usize, out: &mut [u128])
+    requires row < 16 && upper.len() == out.len() && lower.len() == out.len()
+    ensures out.len() == old(out).len()
+    ensures forall |i in 0..out.len()| out[i] <= 0xffffffffffffffff;
+
+example unpack([567978], [2], 1, [0] => [2]);
+example unpack([567978], [2], 1, [0] => [0x10000000000000000]) forbids ();
+
+/// Write row `row` of endpoints in words to `out`.
+pub fn select(upper: &[u64], lower: &[u64], signs: &[u16], row: usize, out: &mut [u128])
+    requires row < 16 && upper.len() == out.len() && lower.len() == out.len()
+    requires signs.len() == out.len()
+    ensures out.len() == old(out).len()
+    ensures forall |i in 0..out.len()| out[i] <= 0xffffffffffffffff;
+
+example select([8], [2], [43690], 0, [0] => [8]);
+example select([8], [2], [43690], 0, [0] => [0x10000000000000000]) forbids ();
+
+/// Write row `row` of endpoints of any size to `out`. An axis with equal endpoints stays there.
+pub fn select_wide(high: &[u128], low: &[u128], signs: &[u16], row: usize, out: &mut [u128])
+    requires row < 16 && high.len() == out.len() && low.len() == out.len()
+    requires signs.len() == out.len()
+    ensures out.len() == old(out).len()
+    ensures forall |i in 0..out.len()| high[i] == low[i] ==> out[i] == low[i];
+
+example select_wide([8], [2], [43690], 0, [0] => [8]);
+example select_wide([8], [8], [43690], 0, [0] => [3]) forbids ();

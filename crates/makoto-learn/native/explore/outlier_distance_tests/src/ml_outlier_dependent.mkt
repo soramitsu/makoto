@@ -1,0 +1,194 @@
+use ml_buffer::Buffer;
+use ml_draw::normal;
+use ml_matrix::{Matrix, at, is_valid, put, zeros};
+use ml_matrix_parts::take_columns;
+use ml_outlier::Cut;
+use ml_outlier_distance::mahalanobis;
+use ml_outlier_robust::robust;
+use ml_outlier_samples::pick;
+use ml_outlier_search::Search;
+use ml_random::{Rng, seeded};
+use ml_vec::push;
+
+/// How a column is made from the others.
+const WAYS: usize = 5;
+
+fn fill(x: &mut Matrix, r: &mut Rng) {
+    let (n, p) = (x.rows, x.cols);
+    for i in 0..n {
+        for j in 0..p {
+            // Units from 1e-3 to 1e3, and means that are not 0.
+            let unit = match j % 3 {
+                0 => 1e-3,
+                1 => 1.0,
+                _ => 1e3,
+            };
+            let v = normal(&mut r);
+            if is_valid(&x) && i < x.rows && j < x.cols {
+                put(&mut x, i, j, unit * (v + 2.0));
+            }
+        }
+    }
+}
+
+/// Column `at_column` of row `i` from the others, without its own part.
+fn combined(x: &Matrix, i: usize, at_column: usize, way: usize) -> f64 {
+    let mut sum = 0.0;
+    let mut seen: usize = 0;
+    for j in 0..x.cols {
+        if j != at_column && is_valid(&x) && i < x.rows && j < x.cols {
+            let v = at(&x, i, j);
+            if way == 0 && seen == 0 {
+                sum = v;
+            }
+            if way == 1 && seen == 1 {
+                sum = 3.7 * v;
+            }
+            if way == 2 && seen < 2 {
+                sum = sum + v;
+            }
+            if way == 3 && seen < 2 {
+                sum = v - sum;
+            }
+            if way == 4 {
+                sum = sum + v;
+            }
+            seen = seen +% 1;
+        }
+    }
+    sum
+}
+
+/// Make a column depend on the others in the first `rows` rows. `own` is the size of its own part
+/// relative to the column.
+fn bind(x: &mut Matrix, column: usize, way: usize, rows: usize, own: f64, r: &mut Rng) {
+    for i in 0..rows {
+        let v = combined(&x, i, column, way);
+        let e = normal(&mut r);
+        if is_valid(&x) && i < x.rows && column < x.cols {
+            put(&mut x, i, column, v + own * v * e);
+        }
+    }
+}
+
+fn classical_works(x: &Matrix) -> bool
+    uses alloc
+{
+    match mahalanobis(&x, Cut::Each(0.025)) {
+        Ok(_) => true,
+        Err(_) => false,
+    }
+}
+
+fn robust_works(x: &Matrix, r: &mut Rng) -> bool
+    uses alloc
+{
+    let config = Search { size: 0, starts: 4, kept: 2, limit: 50 };
+    let d = robust(&x, &config, Cut::Each(0.025), &mut r);
+    match d {
+        Ok(_) => true,
+        Err(_) => false,
+    }
+}
+
+fn others(p: usize, column: usize) -> Result<Vec<usize>, Error>
+    uses alloc
+{
+    let mut v: Vec<usize> = vec_new();
+    for j in 0..p {
+        if j != column {
+            push(&mut v, j)?;
+        }
+    }
+    Ok(v)
+}
+
+/// How often each distance did what it must.
+struct Tally {
+    classical: usize,
+    robust: usize,
+    without: usize,
+    apart: usize,
+    partly: usize,
+    found: usize,
+}
+
+fn one_case(t: &mut Tally, k: usize, own: f64) -> Result<(), Error>
+    uses alloc
+{
+    let mut r = seeded(9000 +% (k as u64));
+    let wider = pick(&mut r, 12);
+    let p = 13 + wider;
+    let more = pick(&mut r, 500);
+    let n = 5 * p + more;
+    let column = pick(&mut r, p);
+    let way = k % WAYS;
+    let mut x = zeros(n, p)?;
+    fill(&mut x, &mut r);
+    // A part of its own of a thousandth is enough for both.
+    let mut free = ml_matrix::copied(&x)?;
+    bind(&mut free, column, way, n, own, &mut r);
+    let a = classical_works(&free);
+    let b = robust_works(&free, &mut r);
+    if a && b {
+        t.apart = t.apart +% 1;
+    }
+    // Dependent in three quarters of the rows: only the robust distance has no answer.
+    let mut partly = ml_matrix::copied(&x)?;
+    bind(&mut partly, column, way, n - n / 4, 0.0, &mut r);
+    let c = classical_works(&partly);
+    let d = robust_works(&partly, &mut r);
+    if c {
+        t.partly = t.partly +% 1;
+    }
+    if !d {
+        t.found = t.found +% 1;
+    }
+    bind(&mut x, column, way, n, 0.0, &mut r);
+    if !classical_works(&x) {
+        t.classical = t.classical +% 1;
+    }
+    let e = robust_works(&x, &mut r);
+    if !e {
+        t.robust = t.robust +% 1;
+    }
+    let rest = others(p, column)?;
+    let y = take_columns(&x, &rest)?;
+    let f = classical_works(&y);
+    let g = robust_works(&y, &mut r);
+    if f && g {
+        t.without = t.without +% 1;
+    }
+    Ok(())
+}
+
+pub fn dependent_columns(r: &mut Report, count: usize, own: f64) -> Result<(), Error> {
+    let mut t = Tally { classical: 0, robust: 0, without: 0, apart: 0, partly: 0, found: 0 };
+    for k in 0..count {
+        one_case(&mut t, k, own)?;
+    }
+    let mut b = Buffer::new();
+    b.uint(count as u64);
+    b.text(" tables of 13 to 24 columns with a dependent one: refused by the classical distance ");
+    b.uint(t.classical as u64);
+    b.text(", by the robust one ");
+    b.uint(t.robust as u64);
+    b.text("; accepted by both without the column ");
+    b.uint(t.without as u64);
+    b.text(", and with a small part of its own ");
+    b.uint(t.apart as u64);
+    b.text("; dependent in three quarters of the rows: accepted by the classical distance ");
+    b.uint(t.partly as u64);
+    b.text(", refused by the robust one, whose search found the flat rows from 4 starts, ");
+    b.uint(t.found as u64);
+    b.text("\n");
+    let text = b.finish()?;
+    print_bytes(&text);
+    r.expect("the classical distance refuses dependent columns", t.classical == count);
+    r.expect("the robust distance refuses dependent columns", t.robust == count);
+    r.expect("both accept the table without the column", t.without == count);
+    r.expect("both accept a column with a part of its own", t.apart == count);
+    r.expect("rows on a hyperplane do not stop the classical distance", t.partly == count);
+    r.expect("the search finds most sets of flat rows", 2 *% t.found > count);
+    Ok(())
+}

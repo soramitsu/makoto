@@ -1,0 +1,496 @@
+use learn_exact_integer::{bits, magnitude, raised};
+use learn_failure::{cloned, made, plain, put};
+use ml_error::Error;
+
+impl Family {
+    pub fn name(self) -> Result<Vec<u8>, Failure> {
+        match self {
+            Family::Auto => cloned("auto"),
+            Family::Constant => cloned("constant"),
+            Family::Affine => cloned("affine"),
+            Family::Polynomial => cloned("polynomial"),
+            Family::Piecewise => cloned("piecewise"),
+            Family::Table => cloned("table"),
+        }
+    }
+}
+
+pub fn dot(a: &[BigInt], b: &[BigInt]) -> BigInt {
+    let mut sum: BigInt = 0;
+    let n: usize = if a.len() < b.len() { a.len() } else { b.len() };
+    for i in 0..n
+        invariant a.len() == 0 ==> sum == 0
+    {
+        if a[i] != 0 {
+            sum = sum + a[i] * b[i];
+        }
+    }
+    sum
+}
+
+pub fn power(exponents: &[u8], x: &[BigInt]) -> BigInt {
+    let mut product: BigInt = 1;
+    let n: usize = if exponents.len() < x.len() { exponents.len() } else { x.len() };
+    for i in 0..n
+        invariant exponents.len() == 0 ==> product == 1
+    {
+        if exponents[i] != 0 {
+            product = product * raised(x[i], exponents[i]);
+        }
+    }
+    product
+}
+
+/// A sum of prices, which no value in memory can bring to the limit.
+fn plus(a: u64, b: u64) -> u64
+    ensures result >= a && result >= b
+    ensures a <= u64::MAX - b ==> result == a + b
+{
+    if a > u64::MAX - b { u64::MAX } else { a + b }
+}
+
+pub fn cost(n: BigInt) -> u64 {
+    plus(bits(n), 1)
+}
+
+/// The total degree of a monomial.
+fn total(powers: &[u8]) -> u32 {
+    let mut sum: u32 = 0;
+    for i in 0..powers.len() {
+        sum = sum +% (powers[i] as u32);
+    }
+    sum
+}
+
+fn same_bytes(a: &[u8], b: &[u8]) -> bool
+    ensures result ==> a.len() == b.len()
+{
+    if a.len() != b.len() {
+        return false;
+    }
+    for i in 0..a.len() {
+        if a[i] != b[i] {
+            return false;
+        }
+    }
+    true
+}
+
+fn same_values(a: &[BigInt], b: &[BigInt]) -> bool
+    ensures result ==> a.len() == b.len()
+{
+    if a.len() != b.len() {
+        return false;
+    }
+    for i in 0..a.len() {
+        if a[i] != b[i] {
+            return false;
+        }
+    }
+    true
+}
+
+impl Formula {
+    pub fn constant(value: BigInt) -> Formula {
+        Formula { terms: vec_new(), constant: value, divisor: 1 }
+    }
+
+    pub fn numerator(&self, x: &[BigInt]) -> BigInt {
+        let mut sum: BigInt = self.constant;
+        for i in 0..self.terms.len()
+            invariant self.terms.len() == 0 ==> sum == self.constant
+        {
+            sum = sum + self.terms[i].1 * power(&self.terms[i].0, &x);
+        }
+        sum
+    }
+
+    pub fn predict(&self, x: &[BigInt]) -> BigInt {
+        let n = self.numerator(&x);
+        if self.divisor == 1 {
+            return n;
+        }
+        n / self.divisor
+    }
+
+    pub fn degree(&self) -> u32 {
+        let mut most: u32 = 0;
+        for i in 0..self.terms.len()
+            invariant self.terms.len() == 0 ==> most == 0
+        {
+            let d = total(&self.terms[i].0);
+            if d > most {
+                most = d;
+            }
+        }
+        most
+    }
+
+    pub fn size(&self) -> u64 {
+        let mut sum: u64 = cost(self.constant);
+        if self.divisor != 1 {
+            sum = plus(sum, plus(cost(self.divisor), 16));
+        }
+        for i in 0..self.terms.len()
+            invariant sum >= 1
+        {
+            let d: u64 = (total(&self.terms[i].0) as u64) *% 8;
+            sum = plus(sum, plus(cost(self.terms[i].1), d));
+        }
+        sum
+    }
+
+    pub fn same(&self, other: &Formula) -> bool {
+        if self.constant != other.constant || self.divisor != other.divisor {
+            return false;
+        }
+        if self.terms.len() != other.terms.len() {
+            return false;
+        }
+        for i in 0..self.terms.len() {
+            if self.terms[i].1 != other.terms[i].1 {
+                return false;
+            }
+            if !same_bytes(&self.terms[i].0, &other.terms[i].0) {
+                return false;
+            }
+        }
+        true
+    }
+
+    pub fn copied(&self) -> Result<Formula, Failure> {
+        let mut terms: Vec<(Monomial, BigInt)> = vec_new();
+        for i in 0..self.terms.len() {
+            let powers = cloned(&self.terms[i].0)?;
+            put(&mut terms, (powers, self.terms[i].1))?;
+        }
+        Ok(Formula { terms: terms, constant: self.constant, divisor: self.divisor })
+    }
+}
+
+impl Cut {
+    pub fn value(&self, x: &[BigInt]) -> BigInt {
+        dot(&self.weights, &x)
+    }
+
+    pub fn below(&self, x: &[BigInt]) -> bool {
+        self.value(&x) < self.limit
+    }
+}
+
+fn copied_cut(cut: &Cut) -> Result<Cut, Failure>
+    uses alloc
+{
+    Ok(Cut { weights: cloned(&cut.weights)?, limit: cut.limit, gap: cut.gap })
+}
+
+fn same_cut(a: &Cut, b: &Cut) -> bool {
+    a.limit == b.limit
+        && a.gap.0 == b.gap.0
+        && a.gap.1 == b.gap.1
+        && same_values(&a.weights, &b.weights)
+}
+
+fn copied_branches(from: &[Branch]) -> Result<Vec<Branch>, Failure>
+    uses alloc
+    ensures match result {
+        Ok(v) => v.len() == from.len(),
+        Err(_) => true,
+    }
+{
+    let mut all: Vec<Branch> = vec_new();
+    for i in 0..from.len()
+        invariant all.len() == i
+    {
+        let cut = copied_cut(&from[i].cut)?;
+        put(&mut all, Branch { cut: cut, below: from[i].below, above: from[i].above })?;
+    }
+    Ok(all)
+}
+
+fn copied_formulas(from: &[Formula]) -> Result<Vec<Formula>, Failure>
+    uses alloc
+    ensures match result {
+        Ok(v) => v.len() == from.len(),
+        Err(_) => true,
+    }
+{
+    let mut all: Vec<Formula> = vec_new();
+    for i in 0..from.len()
+        invariant all.len() == i
+    {
+        let f = from[i].copied()?;
+        put(&mut all, f)?;
+    }
+    Ok(all)
+}
+
+/// How a side of a part of a new tree reads in the whole. The part has `inner` branches. They
+/// follow `branches` others, of `all`, and its leaves follow `leaves` others.
+#[derive(Copy)]
+struct Shift {
+    inner: usize,
+    branches: usize,
+    all: usize,
+    leaves: usize,
+}
+
+fn shifted(side: usize, shift: &Shift) -> usize {
+    if side < shift.inner {
+        side +% shift.branches
+    } else {
+        side -% shift.inner +% shift.all +% shift.leaves
+    }
+}
+
+/// Move branches to the end of `to`.
+fn graft(to: &mut Vec<Branch>, from: &mut [Branch], shift: &Shift) -> Result<(), Failure>
+    uses alloc
+    ensures to.len() >= old(to).len()
+{
+    for i in 0..from.len()
+        invariant to.len() >= old(to).len()
+    {
+        let none = Cut { weights: vec_new(), limit: 0, gap: (0, 0) };
+        let cut = mem_replace(&mut from[i].cut, none);
+        let below = shifted(from[i].below, &shift);
+        let above = shifted(from[i].above, &shift);
+        put(&mut to, Branch { cut: cut, below: below, above: above })?;
+    }
+    Ok(())
+}
+
+/// The branches of a tree from its root and its two parts.
+fn united(
+    first: Branch,
+    lower: &mut [Branch],
+    low: &Shift,
+    upper: &mut [Branch],
+    high: &Shift,
+) -> Result<Vec<Branch>, Failure>
+    uses alloc
+{
+    let mut all: Vec<Branch> = vec_new();
+    put(&mut all, first)?;
+    graft(&mut all, &mut lower, &low)?;
+    graft(&mut all, &mut upper, &high)?;
+    Ok(all)
+}
+
+/// Append copies of formulas.
+fn gather(to: &mut Vec<Formula>, from: &[Formula]) -> Result<(), Failure>
+    uses alloc
+{
+    for i in 0..from.len() {
+        let f = from[i].copied()?;
+        put(&mut to, f)?;
+    }
+    Ok(())
+}
+
+impl Model {
+    pub fn whole(f: Formula) -> Result<Model, Failure> {
+        let mut leaves: Vec<Formula> = vec_new();
+        put(&mut leaves, f)?;
+        Ok(Model { branches: vec_new(), leaves: leaves })
+    }
+
+    pub fn split(cut: Cut, below: Model, above: Model) -> Result<Model, Failure> {
+        let left: usize = below.branches.len();
+        let right: usize = above.branches.len();
+        let all: usize = left +% right +% 1;
+        let low = Shift { inner: left, branches: 1, all: all, leaves: 0 };
+        let high = Shift {
+            inner: right,
+            branches: 1 +% left,
+            all: all,
+            leaves: below.leaves.len(),
+        };
+        let first = Branch { cut: cut, below: shifted(0, &low), above: shifted(0, &high) };
+        let mut lower = below;
+        let mut upper = above;
+        let branches = united(first, &mut lower.branches, &low, &mut upper.branches, &high)?;
+        if branches.len() == 0 {
+            return Err(plain(Error::Shape));
+        }
+        let mut leaves: Vec<Formula> = vec_new();
+        gather(&mut leaves, &lower.leaves)?;
+        gather(&mut leaves, &upper.leaves)?;
+        Ok(Model { branches: branches, leaves: leaves })
+    }
+
+    pub fn leaf(&self, x: &[BigInt]) -> Option<usize> {
+        let mut at: usize = 0;
+        while at < self.branches.len()
+            decreases self.branches.len() - at
+        {
+            let next: usize = if self.branches[at].cut.below(&x) {
+                self.branches[at].below
+            } else {
+                self.branches[at].above
+            };
+            if next <= at {
+                return None;
+            }
+            at = next;
+        }
+        let i: usize = at - self.branches.len();
+        if i < self.leaves.len() { Some(i) } else { None }
+    }
+
+    pub fn predict(&self, x: &[BigInt]) -> BigInt {
+        match self.leaf(&x) {
+            Some(i) => self.leaves[i].predict(&x),
+            None => 0,
+        }
+    }
+
+    pub fn size(&self) -> u64 {
+        let mut sum: u64 = 0;
+        for i in 0..self.branches.len() {
+            sum = plus(sum, plus(16, cost(self.branches[i].cut.limit)));
+            sum = plus(sum, prices(&self.branches[i].cut.weights));
+        }
+        for i in 0..self.leaves.len()
+            invariant i > 0 ==> sum >= 1
+        {
+            sum = plus(sum, self.leaves[i].size());
+        }
+        sum
+    }
+
+    pub fn same(&self, other: &Model) -> bool {
+        if self.branches.len() != other.branches.len() || self.leaves.len() != other.leaves.len() {
+            return false;
+        }
+        for i in 0..self.branches.len() {
+            if self.branches[i].below != other.branches[i].below {
+                return false;
+            }
+            if self.branches[i].above != other.branches[i].above {
+                return false;
+            }
+            if !same_cut(&self.branches[i].cut, &other.branches[i].cut) {
+                return false;
+            }
+        }
+        for i in 0..self.leaves.len() {
+            if !self.leaves[i].same(&other.leaves[i]) {
+                return false;
+            }
+        }
+        true
+    }
+
+    pub fn copied(&self) -> Result<Model, Failure> {
+        let branches = copied_branches(&self.branches)?;
+        let leaves = copied_formulas(&self.leaves)?;
+        Ok(Model { branches: branches, leaves: leaves })
+    }
+}
+
+/// The price of the nonzero weights of a cut.
+fn prices(weights: &[BigInt]) -> u64 {
+    let mut sum: u64 = 0;
+    for i in 0..weights.len() {
+        if weights[i] != 0 {
+            sum = plus(sum, plus(cost(weights[i]), 8));
+        }
+    }
+    sum
+}
+
+impl Range {
+    pub fn open() -> Range {
+        Range { min: None, max: None }
+    }
+
+    pub fn clamp(&self, n: BigInt) -> BigInt {
+        let mut m: BigInt = n;
+        if let Some(lo) = self.min {
+            if m < lo {
+                m = lo;
+            }
+        }
+        if let Some(hi) = self.max {
+            if m > hi {
+                m = hi;
+            }
+        }
+        m
+    }
+
+    pub fn contains(&self, n: BigInt) -> bool {
+        if let Some(lo) = self.min {
+            if n < lo {
+                return false;
+            }
+        }
+        if let Some(hi) = self.max {
+            if n > hi {
+                return false;
+            }
+        }
+        true
+    }
+}
+
+pub fn score(model: &Model, range: &Range, rows: &[Vec<BigInt>], labels: &[BigInt]) -> Score {
+    let mut exact: usize = 0;
+    let mut most: BigInt = 0;
+    let mut sum: BigInt = 0;
+    let n: usize = if rows.len() < labels.len() { rows.len() } else { labels.len() };
+    for i in 0..n
+        invariant exact <= i
+        invariant 0 <= most && most <= sum
+    {
+        let error = magnitude(range.clamp(model.predict(&rows[i])) - labels[i]);
+        if error == 0 {
+            exact = exact + 1;
+        }
+        sum = sum + error;
+        if error > most {
+            most = error;
+        }
+    }
+    Score { exact: exact, max_error: most, total_error: sum }
+}
+
+pub fn monomials(arity: usize, degree: u8) -> Result<Vec<Monomial>, Failure> {
+    let mut all: Vec<Monomial> = vec_new();
+    if arity == 0 {
+        return Ok(all);
+    }
+    let mut row = made(arity, 0u8)?;
+    for d in 0..degree
+        invariant row.len() == arity
+    {
+        spread(&mut row, 0, d + 1, &mut all)?;
+    }
+    Ok(all)
+}
+
+/// Append every way to spread a degree over the inputs from `axis` on, larger exponents of
+/// earlier inputs first. The entries from `axis` on are 0 before and after.
+fn spread(row: &mut [u8], axis: usize, left: u8, all: &mut Vec<Monomial>) -> Result<(), Failure>
+    uses alloc
+    requires axis < row.len()
+    ensures row.len() == old(row).len()
+    decreases row.len() - axis
+{
+    if axis + 1 == row.len() {
+        row[axis] = left;
+        let one = cloned(&row)?;
+        put(&mut all, one)?;
+        row[axis] = 0;
+        return Ok(());
+    }
+    for k in 0..=left
+        invariant row.len() == old(row).len()
+    {
+        row[axis] = left - k;
+        spread(&mut row, axis + 1, k, &mut all)?;
+    }
+    row[axis] = 0;
+    Ok(())
+}

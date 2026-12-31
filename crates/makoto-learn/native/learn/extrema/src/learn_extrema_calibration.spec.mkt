@@ -1,0 +1,193 @@
+use learn_extrema_types::{Direction, Level, MAX_COUNT, Reader};
+use learn_failure::{Failure, silent};
+use ml_error::Error;
+
+/// Bin `c` counts the time positions with exactly `c` active sensors.
+pub type Histogram = [usize; 257];
+
+/// Count active-sensor frequencies in one complete recording for `calibrate`. Reads each time
+/// once in increasing order, rejecting empty recordings, read failures and counts outside
+/// `0..=256`.
+pub fn histogram<T: Reader>(len: usize, read: &mut T) -> Result<Histogram, Failure>
+    uses io, alloc
+    ensures match result {
+        Ok(_) => len > 0,
+        Err(e) => silent(e),
+    };
+
+// The text is "a histogram needs a nonempty recording".
+example histogram(0, Level { count: 5 } => Level { count: 5 }) == Err(
+    Failure {
+        kind: Error::Domain,
+        text: [
+            97,
+            32,
+            104,
+            105,
+            115,
+            116,
+            111,
+            103,
+            114,
+            97,
+            109,
+            32,
+            110,
+            101,
+            101,
+            100,
+            115,
+            32,
+            97,
+            32,
+            110,
+            111,
+            110,
+            101,
+            109,
+            112,
+            116,
+            121,
+            32,
+            114,
+            101,
+            99,
+            111,
+            114,
+            100,
+            105,
+            110,
+            103,
+        ],
+    },
+);
+example histogram(0, Level { count: 5 } => Level { count: 5 }) != Err(
+    Failure { kind: Error::Memory, text: [65] },
+);
+
+/// `histogram` of a recording in memory.
+pub fn histogram_of(row: &[u16]) -> Result<Histogram, Failure>
+    uses alloc
+    ensures match result {
+        Ok(_) => row.len() > 0,
+        Err(e) => silent(e),
+    };
+
+example histogram_of([]) == Err(
+    Failure {
+        kind: Error::Domain,
+        text: [
+            97,
+            32,
+            104,
+            105,
+            115,
+            116,
+            111,
+            103,
+            114,
+            97,
+            109,
+            32,
+            110,
+            101,
+            101,
+            100,
+            115,
+            32,
+            97,
+            32,
+            110,
+            111,
+            110,
+            101,
+            109,
+            112,
+            116,
+            121,
+            32,
+            114,
+            101,
+            99,
+            111,
+            114,
+            100,
+            105,
+            110,
+            103,
+        ],
+    },
+);
+example histogram_of([]) != Err(Failure { kind: Error::Memory, text: [65] });
+
+/// The most extreme part of a recording.
+#[derive(Copy)]
+pub struct Tail {
+    /// The least score in it.
+    pub cutoff: u16,
+    /// The number of times in it.
+    pub hits: usize,
+}
+
+/// The most extreme 1% of a training recording, including all ties: the cutoff in score units,
+/// and the number of qualifying times.
+pub fn tail(direction: Direction, row: &[u16]) -> Result<Tail, Failure>
+    uses alloc
+    ensures match result {
+        Ok(t) => row.len() > 0 && t.cutoff <= 256,
+        Err(e) => silent(e),
+    };
+
+example tail(Direction::Max, [7, 5]) == Ok(Tail { cutoff: 7, hits: 1 });
+example tail(Direction::Max, [7, 5]) != Ok(Tail { cutoff: 300, hits: 1 });
+
+/// An empirical stopping rule fitted to whole recordings.
+pub struct Calibration {
+    pub direction: Direction,
+    pub threshold: u16,
+    pub budget: usize,
+    /// Requested hit probability on **each** training recording.
+    pub probability: f64,
+    /// Training results, in input order.
+    pub recordings: Vec<CalibrationRow>,
+}
+
+/// What a stopping rule does on one recording.
+#[derive(Copy)]
+pub struct CalibrationRow {
+    pub length: usize,
+    /// Number of positions meeting the inclusive threshold.
+    pub qualifying: usize,
+    pub hit_probability: f64,
+    /// Mean calls up to the first hit, including capped misses.
+    pub expected_calls: f64,
+}
+
+/// Fit the highest attainable threshold for maxima or the lowest for minima. The probability is
+/// for uniform draws without replacement on each fixed training recording. It does not transfer
+/// automatically to a new recording.
+///
+/// `learn_extrema::policy` turns the result into a search. Whether a threshold attains the
+/// probability is a comparison with `hit_probability`, so the last digits of that function decide
+/// a threshold right at the requested rate.
+pub fn calibrate(
+    direction: Direction,
+    histograms: &[Histogram],
+    budget: usize,
+    probability: f64,
+) -> Result<Calibration, Failure>
+    uses alloc;
+
+impl Calibration {
+    /// Evaluate the frozen threshold on another complete recording.
+    pub fn evaluate(&self, histogram: &Histogram) -> Result<CalibrationRow, Failure>
+        uses alloc;
+}
+
+/// The chance that `budget` uniform draws without replacement from `n` positions meet one of `k`
+/// qualifying ones: `1 - C(n-k, budget) / C(n, budget)`, and 1 only when a hit is certain.
+///
+/// The probability is a quotient of exact integers while they fit 128 bits. Beyond that it goes
+/// through `ln(1 + x)` and `e^x - 1`, and its last digits can differ from those of the Rust crate.
+pub fn hit_probability(n: usize, k: usize, budget: usize) -> f64
+    requires k <= n;

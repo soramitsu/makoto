@@ -1,0 +1,172 @@
+use ml_html_dark::dressed;
+use ml_html_data::data_of;
+use ml_html_parts::composed;
+use ml_html_script::{script, script_hash, style};
+use ml_html_text::{put_plain, put_text};
+
+pub fn options() -> Options {
+    Options { scale: 1.75, most: 20000 }
+}
+
+pub fn put_style(b: &mut Buffer) {
+    style(&mut b);
+}
+
+pub fn put_script(b: &mut Buffer) {
+    script(&mut b);
+}
+
+pub fn put_script_hash(b: &mut Buffer) {
+    script_hash(&mut b);
+}
+
+pub fn html(f: &Figure, o: &Options) -> Result<Vec<u8>, Error> {
+    let mut p = Page::new(&f.title, &o);
+    p.figure(&f);
+    p.finish()
+}
+
+pub fn fragment(f: &Figure, rows: &[Rows], number: u32, o: &Options) -> Result<Vec<u8>, Error> {
+    let mut c = composed(&f, o.most)?;
+    if c.scene.needs_fonts() {
+        // The script has the widths of the standard fonts only, and would write new ticks in another font.
+        return Err(Error::Domain);
+    }
+    // `Figure::describe` takes any bytes, and `ml_svg` writes them as they are.
+    let mut title = Buffer::new();
+    put_plain(&mut title, &f.title);
+    let mut about = Buffer::new();
+    put_plain(&mut about, &f.about);
+    c.scene.describe(&title.data, &about.data);
+    let mut choice = ml_svg::options();
+    choice.declaration = false;
+    choice.series = number;
+    let drawing = ml_svg::write(&c.scene, &choice)?;
+    let mut name = Buffer::new();
+    name.text("ml-f");
+    name.uint(number as u64);
+    let dress = dressed(&drawing.bytes, &c.parts, &f, &name.data)?;
+    let data = data_of(&f, &c, &dress.swaps, &rows)?;
+    let mut b = Buffer::new();
+    b.text("<section class=\"ml-figure ");
+    b.text(&name.data);
+    b.text("\" id=\"");
+    b.text(&name.data);
+    b.text("\">\n<div class=\"ml-stage\" style=\"width:");
+    let wide = f.theme.width * if o.scale > 0.0 && o.scale < 100.0 { o.scale } else { 1.0 };
+    b.uint(f64_floor(wide + 0.5) as% u64);
+    b.text("pt\">\n");
+    b.text(&dress.markup);
+    b.text("</div>\n<script type=\"application/json\" class=\"ml-data\">");
+    b.text(&data);
+    b.text("</script>\n</section>\n");
+    b.finish()
+}
+
+impl Page {
+    pub fn new(title: &[u8], o: &Options) -> Page {
+        let mut b = Buffer::new();
+        b.text(&title);
+        let copy = mem_replace(&mut b.data, vec_new());
+        Page {
+            title: copy,
+            body: Buffer::new(),
+            options: o,
+            count: 0,
+            row: false,
+            fault: if b.full { Some(Error::Memory) } else { None },
+        }
+    }
+
+    /// End the row of figures that is open.
+    fn below(&mut self)
+        uses alloc
+    {
+        if self.row {
+            self.body.text("</div>\n");
+            self.row = false;
+        }
+    }
+
+    pub fn heading(&mut self, text: &[u8]) {
+        self.below();
+        self.body.text("<h2>");
+        put_text(&mut self.body, &text);
+        self.body.text("</h2>\n");
+    }
+
+    pub fn text(&mut self, text: &[u8]) {
+        self.below();
+        self.body.text("<p>");
+        put_text(&mut self.body, &text);
+        self.body.text("</p>\n");
+    }
+
+    pub fn figure(&mut self, f: &Figure) {
+        let none: Vec<Rows> = vec_new();
+        self.figure_of(&f, &none);
+    }
+
+    pub fn figure_of(&mut self, f: &Figure, rows: &[Rows]) {
+        if let Some(_) = self.fault {
+            return;
+        }
+        self.count = self.count +% 1;
+        let made = fragment(&f, &rows, self.count, &self.options);
+        match made {
+            Ok(v) => {
+                if !self.row {
+                    self.body.text("<div class=\"ml-row\">\n");
+                    self.row = true;
+                }
+                self.body.text(&v);
+            }
+            Err(e) => {
+                self.fault = Some(e);
+            }
+        }
+    }
+
+    pub fn finish(self) -> Result<Vec<u8>, Error> {
+        let mut p = self;
+        if let Some(e) = p.fault {
+            return Err(e);
+        }
+        p.below();
+        let mut b = Buffer::new();
+        b.text("<!DOCTYPE html>\n<html xmlns=\"http://www.w3.org/1999/xhtml\">\n<head>\n");
+        b.text("<meta charset=\"utf-8\"/>\n");
+        b.text(
+            "<meta http-equiv=\"Content-Security-Policy\" content=\"default-src 'none'; script-src '",
+        );
+        script_hash(&mut b);
+        b.text(
+            "'; style-src 'unsafe-inline'; img-src data: blob:; font-src data:; form-action 'none'; ",
+        );
+        b.text("base-uri 'none'\"/>\n");
+        b.text(
+            "<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\"/>\n<title>",
+        );
+        if p.title.len() == 0 {
+            b.text("Figure");
+        } else {
+            put_text(&mut b, &p.title);
+        }
+        b.text("</title>\n<style>");
+        style(&mut b);
+        b.text("</style>\n</head>\n<body class=\"ml-page\">\n<main>\n");
+        if p.count > 1 && p.title.len() > 0 {
+            b.text("<h1>");
+            put_text(&mut b, &p.title);
+            b.text("</h1>\n");
+        }
+        b.text(&p.body.data);
+        if p.body.full {
+            b.full = true;
+        }
+        b.text("</main>\n<script>");
+        script(&mut b);
+        b.text("</script>\n</body>\n</html>\n");
+        b.finish()
+    }
+}

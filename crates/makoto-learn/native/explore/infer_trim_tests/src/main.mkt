@@ -1,0 +1,203 @@
+// Without an argument the program answers the requests on its standard input, one line for each.
+// With one it checks what the functions refuse, and that a cut of 0 gives the t tests.
+
+mod ml_buffer;
+mod ml_check;
+mod ml_error;
+mod ml_infer;
+mod ml_infer_requests;
+mod ml_infer_t;
+mod ml_infer_trimmed;
+mod ml_infer_yuen;
+mod ml_real;
+
+use ml_buffer::Buffer;
+use ml_check::Report;
+use ml_error::Error;
+use ml_infer::{Alternative, Options, Test, options};
+use ml_infer_requests::{
+    Input,
+    at_end,
+    print_line,
+    read_input,
+    show_error,
+    show_number,
+    show_test,
+    take_byte,
+    take_number,
+    take_numbers,
+    take_options,
+};
+use ml_infer_t::{one_sample, paired, welch};
+use ml_infer_trimmed::{Trimmed, normal_deviation, trimmed, trimmed_present};
+use ml_infer_yuen::{
+    one_sample_trimmed,
+    one_sample_trimmed_present,
+    paired_yuen,
+    paired_yuen_present,
+    yuen,
+    yuen_present,
+};
+use ml_real::{INFINITY, NAN};
+
+fn main() -> u8
+    uses io, alloc, env
+{
+    let mut text = [0u8; 1024];
+    let length = os_arg(1, &mut text);
+    let mut r = Report::new();
+    let done = if length == -2 { serve() } else { own_checks(&mut r) };
+    match done {
+        Ok(_) => {}
+        Err(_) => r.expect("no error", false),
+    }
+    if length == -2 {
+        return if r.failed { 1 } else { 0 };
+    }
+    r.finish()
+}
+
+fn serve() -> Result<(), Error>
+    uses io, alloc
+{
+    let mut i = read_input()?;
+    for _request in 0..u64::MAX {
+        if at_end(&i) {
+            break;
+        }
+        let mut b = Buffer::new();
+        answer(&mut i, &mut b)?;
+        print_line(b)?;
+    }
+    Ok(())
+}
+
+fn show_trimmed(b: &mut Buffer, t: &Result<Trimmed, Error>)
+    uses alloc
+{
+    match t {
+        Ok(s) => {
+            b.uint(s.size as% u64);
+            b.byte(124);
+            b.uint(s.kept as% u64);
+            let numbers = [s.mean, s.winsorized_mean, s.winsorized_deviation, s.error];
+            for i in 0..4usize {
+                b.byte(124);
+                show_number(&mut b, numbers[i]);
+            }
+        }
+        Err(e) => show_error(&mut b, e),
+    }
+}
+
+fn answer(i: &mut Input, b: &mut Buffer) -> Result<(), Error>
+    uses alloc
+{
+    let op = take_byte(&mut i);
+    let gap = take_byte(&mut i);
+    let cut = take_number(&mut i);
+    let xs = take_numbers(&mut i)?;
+    let ys = take_numbers(&mut i)?;
+    let o = take_options(&mut i);
+    let gaps = gap == 1;
+    if op == 3 {
+        let t = if gaps { trimmed_present(&xs, cut) } else { trimmed(&xs, cut) };
+        show_trimmed(&mut b, &t);
+        return Ok(());
+    }
+    if op == 4 {
+        show_number(&mut b, normal_deviation(cut));
+        return Ok(());
+    }
+    let t = match op {
+        0 => if gaps {
+            one_sample_trimmed_present(&xs, cut, o)
+        } else {
+            one_sample_trimmed(&xs, cut, o)
+        },
+        1 => if gaps { yuen_present(&xs, &ys, cut, o) } else { yuen(&xs, &ys, cut, o) },
+        _ => if gaps {
+            paired_yuen_present(&xs, &ys, cut, o)
+        } else {
+            paired_yuen(&xs, &ys, cut, o)
+        },
+    };
+    show_test(&mut b, &t);
+    Ok(())
+}
+
+fn domain(r: Result<Test, Error>) -> bool {
+    match r {
+        Err(Error::Domain) => true,
+        _ => false,
+    }
+}
+
+fn shape(r: Result<Test, Error>) -> bool {
+    match r {
+        Err(Error::Shape) => true,
+        _ => false,
+    }
+}
+
+fn no_summary(r: Result<Trimmed, Error>) -> bool {
+    match r {
+        Err(Error::Domain) => true,
+        _ => false,
+    }
+}
+
+fn same(a: Test, b: Test) -> bool {
+    a.p_value == b.p_value
+        && a.ln_p == b.ln_p
+        && a.statistic == b.statistic
+        && a.df == b.df
+        && a.low == b.low
+        && a.high == b.high
+        && a.estimate == b.estimate
+}
+
+fn own_checks(r: &mut Report) -> Result<(), Error>
+    uses io, alloc
+{
+    let xs = [2.5, 1.0, 7.25, 3.0, 4.5, 100.0, 2.0];
+    let ys = [1.5, 1.25, 9.0, -30.0, 5.0, 6.0, 3.5];
+    let gap = [2.5, NAN, 7.25];
+    let far = [2.5, INFINITY, 7.25];
+    let equal = [1.0, 3.0, 3.0, 3.0, 9.0];
+    let none = [0.0; 0];
+    let mut o = options();
+    r.expect("a cut below 1/2", domain(one_sample_trimmed(&xs, 0.5, o)));
+    r.expect("a cut from 0 on", domain(one_sample_trimmed(&xs, -0.1, o)));
+    r.expect("a cut that is a number", domain(yuen(&xs, &ys, NAN, o)));
+    r.expect("two values are left", domain(one_sample_trimmed(&xs, 0.45, o)));
+    r.expect("no gap", domain(one_sample_trimmed(&gap, 0.1, o)));
+    r.expect("no infinite value", domain(one_sample_trimmed_present(&far, 0.1, o)));
+    r.expect("no empty sample", domain(yuen(&none, &ys, 0.2, o)));
+    r.expect("a standard error", domain(one_sample_trimmed(&equal, 0.2, o)));
+    r.expect("pairs have equal lengths", shape(paired_yuen(&xs, &ys[..5], 0.2, o)));
+    r.expect("a summary needs values", no_summary(trimmed(&none, 0.2)));
+    r.expect("a summary needs a cut", no_summary(trimmed(&xs, 0.7)));
+    r.expect("no deviation for a cut of 1/2", normal_deviation(0.5) != normal_deviation(0.5));
+    let one = trimmed(&xs[..1], 0.2)?;
+    r.expect("one value has a mean and no error", one.mean == 2.5 && one.error != one.error);
+    for side in 0..3usize {
+        o.alternative = match side {
+            0 => Alternative::TwoSided,
+            1 => Alternative::Less,
+            _ => Alternative::Greater,
+        };
+        o.null = 0.75 * (side as% f64);
+        let a = one_sample_trimmed(&xs, 0.0, o)?;
+        r.expect("a cut of 0 is the t test", same(a, one_sample(&xs, o)?));
+        let b = yuen(&xs, &ys, 0.0, o)?;
+        r.expect("a cut of 0 is Welch's test", same(b, welch(&xs, &ys, o)?));
+        let c = paired_yuen(&xs, &ys, 0.0, o)?;
+        let d = paired(&xs, &ys, o)?;
+        r.expect(
+            "a cut of 0 is the paired test",
+            c.p_value == d.p_value && c.statistic == d.statistic && c.df == d.df,
+        );
+    }
+    Ok(())
+}

@@ -218,6 +218,50 @@ fn lex_number(s: &[u8], start: usize) -> usize {
     return stop;
 }
 
+// The digits of a fraction or exponent cannot introduce a radix prefix.
+fn decimal_group(s: &[u8], start: usize) -> usize {
+    if start >= s.len() || !digit(s[start]) { return 0; }
+    let mut i: usize = start + 1;
+    while i < s.len()
+        invariant start < i && i <= s.len()
+        decreases s.len() - i
+    {
+        if s[i] == 95 {
+            if s.len() - i < 2 || !digit(s[i + 1]) { return 0; }
+            i += 2;
+        } else if digit(s[i]) { i += 1; }
+        else { return i; }
+    }
+    return i;
+}
+
+// Only callers with a preceding token can join a fraction across a dot.
+pub fn numeric_end(s: &[u8], start: usize, after_dot: bool) -> usize {
+    if start >= s.len() || !digit(s[start]) { return 0; }
+    if after_dot || number_start(&s, start) != start { return lex_number(&s, start); }
+    let mut i: usize = number_end(&s, start);
+    if i <= start || i > s.len() { return 0; }
+    let whole: usize = i;
+    if i < s.len() && s[i] == 46 && digit(ch(&s, i + 1)) {
+        i = decimal_group(&s, i + 1);
+        if i == 0 { return 0; }
+    }
+    if i < s.len() && (s[i] == 101 || s[i] == 69) {
+        i += 1;
+        if i < s.len() && (s[i] == 43 || s[i] == 45) { i += 1; }
+        i = decimal_group(&s, i);
+        if i == 0 { return 0; }
+    }
+    if s.len() - i >= 3 && s[i] == 102 && s[i + 1] == 54 && s[i + 2] == 52 {
+        i += 3;
+    } else if i == whole {
+        return lex_number(&s, start);
+    }
+    if i <= start || i > s.len() { return 0; }
+    if i < s.len() && (lex_letter(s[i]) || digit(s[i])) { return 0; }
+    return i;
+}
+
 fn lex_punct(c: u8) -> bool {
     return c == 33 || c == 35 || c == 37 || c == 38 || (c >= 40 && c <= 47)
         || (c >= 58 && c <= 64) || c == 91 || c == 93 || c == 94
@@ -266,7 +310,13 @@ pub fn end(s: &[u8], start: usize) -> usize {
     let c: u8 = s[start];
     if c == 34 { return lex_string(&s, start, false); }
     if c == 98 && ch(&s, start + 1) == 34 { return lex_string(&s, start + 1, true); }
-    if digit(c) { return lex_number(&s, start); }
+    if digit(c) {
+        // Preserve every existing integer boundary, including tuple fields.
+        // A standalone exponent or f64 suffix must survive token traversal.
+        let integer = lex_number(&s, start);
+        if integer != 0 { return integer; }
+        return numeric_end(&s, start, false);
+    }
     if !lex_letter(c) { return lex_operator(&s, start); }
     let mut i: usize = start + 1;
     while i < s.len()

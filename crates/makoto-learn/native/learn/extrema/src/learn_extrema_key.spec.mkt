@@ -1,0 +1,81 @@
+use learn_extrema_types::Direction;
+
+/// A totally ordered measurement of up to 256 bits, compared by `high` and then by `low`.
+///
+/// This takes the place of the Rust trait `series::Value` and its `Key`. A search orders its rows
+/// by such keys and never sees the values themselves, so the caller keeps values and records of
+/// any type and reads the winner back by its row. Equal keys tie. An invalid measurement has no
+/// key: a search takes an `Option<Key>` and refuses `None`.
+///
+/// The keys of one search must come from one of the functions below. A custom scale is any
+/// function into keys that keeps its order.
+#[derive(Copy)]
+pub struct Key {
+    pub high: u128,
+    pub low: u128,
+}
+
+/// Whether `a` is above `b`.
+pub fn above(a: Key, b: Key) -> bool
+    ensures result == (a.high > b.high || (a.high == b.high && a.low > b.low));
+
+example above(Key { high: 1, low: 0 }, Key { high: 0, low: 9 }) == true;
+example above(Key { high: 1, low: 0 }, Key { high: 0, low: 9 }) != false;
+
+/// Whether two keys tie.
+pub fn same(a: Key, b: Key) -> bool
+    ensures result == (a.high == b.high && a.low == b.low);
+
+example same(Key { high: 1, low: 0 }, Key { high: 1, low: 0 }) == true;
+example same(Key { high: 1, low: 0 }, Key { high: 1, low: 9 }) != true;
+
+/// The key of an unsigned integer. Widen with `as u128`.
+pub fn unsigned(x: u128) -> Key
+    ensures result.high == 0 && result.low == x;
+
+example unsigned(7) == Key { high: 0, low: 7 };
+example unsigned(7) != Key { high: 0, low: 8 };
+
+/// The key of a signed integer. Widen with `as i128`.
+pub fn signed(x: i128) -> Key
+    ensures result.high == 0
+    ensures x >= 0 ==> result.low >= 0x80000000000000000000000000000000
+    ensures x < 0 ==> result.low < 0x80000000000000000000000000000000;
+
+example signed(1) == Key { high: 0, low: 0x80000000000000000000000000000001 };
+example signed(1) != Key { high: 0, low: 1 };
+
+/// The unsigned integer with this key, for a key that `unsigned` made.
+pub fn as_unsigned(key: Key) -> u128
+    ensures result == key.low;
+
+example as_unsigned(Key { high: 0, low: 7 }) == 7;
+example as_unsigned(Key { high: 0, low: 7 }) != 8;
+
+/// The signed integer with this key, for a key that `signed` made.
+pub fn as_signed(key: Key) -> i128
+    ensures (key.low >= 0x80000000000000000000000000000000) == (result >= 0);
+
+example as_signed(Key { high: 0, low: 0x80000000000000000000000000000001 }) == 1;
+example as_signed(Key { high: 0, low: 0x80000000000000000000000000000001 }) != -1;
+
+/// The key of a finite number, and `None` for an infinity or a NaN. The two signed zeros tie.
+pub fn number(x: f64) -> Option<Key>;
+
+/// The number with this key, for a key that `number` made. Both zeros come back as 0.
+pub fn as_number(key: Key) -> f64;
+
+/// The key of an unsigned 256-bit integer with its most significant byte first. Every bit takes
+/// part in the order.
+pub fn bytes(x: &[u8; 32]) -> Key
+    ensures result.high >= (x[15] as u128) && result.low >= (x[31] as u128);
+
+example bytes([0u8; 32]) == Key { high: 0, low: 0 };
+example bytes([1u8; 32]) != Key { high: 0, low: 0 };
+
+/// The key that is larger when `key` is better: itself for Max, and its complement for Min.
+pub fn oriented(direction: Direction, key: Key) -> Key
+    ensures direction == Direction::Max ==> result.high == key.high && result.low == key.low;
+
+example oriented(Direction::Max, Key { high: 1, low: 2 }) == Key { high: 1, low: 2 };
+example oriented(Direction::Max, Key { high: 1, low: 2 }) != Key { high: 1, low: 3 };

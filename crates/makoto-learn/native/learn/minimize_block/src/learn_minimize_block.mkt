@@ -1,0 +1,846 @@
+use learn_failure::{cloned, plain, put};
+use learn_minimize_big_shared::word;
+use learn_minimize_block_costs::{apart, at};
+use learn_minimize_block_cycles::{
+    BLOCK,
+    DELAYED,
+    EARLY_CHECK,
+    FITTED,
+    RECHECK,
+    RECOVERY,
+    THIRD_WINDOW,
+    WINDOW,
+};
+use learn_minimize_block_model::Observation;
+use learn_minimize_block_number::{delta, magnitude, shifted};
+use learn_minimize_block_order::shuffle;
+use learn_minimize_block_strategy::{Stride, alternative, coordinate_step};
+use learn_minimize_block_table::lowered;
+use learn_minimize_block_visited::{point, term};
+use learn_minimize_block_walsh::{direction, orthogonal, root_mean_square};
+use ml_error::Error;
+use ml_real::max;
+
+const RAY_TRIALS: usize = 256;
+
+/// The most axes in a group of `Orthogonal` and in the first of `CornerSweep`.
+const MIXED: usize = 63;
+const SWEPT: usize = 127;
+
+/// `2^64`, which is also what `u64::MAX` rounds to.
+const WORDS: f64 = 18446744073709551616.0;
+
+/// A position that no search reaches.
+fn lost() -> Failure {
+    plain(Error::Limit)
+}
+
+fn is_local(s: Strategy) -> bool {
+    match s {
+        Strategy::Local => true,
+        _ => false,
+    }
+}
+
+fn is_ray(s: Strategy) -> bool {
+    match s {
+        Strategy::Ray => true,
+        _ => false,
+    }
+}
+
+fn is_coordinate(s: Strategy) -> bool {
+    match s {
+        Strategy::Coordinate => true,
+        _ => false,
+    }
+}
+
+fn is_sweep(s: Strategy) -> bool {
+    match s {
+        Strategy::CornerSweep => true,
+        _ => false,
+    }
+}
+
+fn is_orthogonal(s: Strategy) -> bool {
+    match s {
+        Strategy::Orthogonal => true,
+        _ => false,
+    }
+}
+
+/// Append the axes `0..n` to an empty list.
+fn enumerate(axes: &mut Vec<usize>, n: usize) -> Result<(), Failure>
+    uses alloc
+{
+    for j in 0..n {
+        put(&mut axes, j)?;
+    }
+    Ok(())
+}
+
+/// The bits of `x` in reverse order.
+fn reversed(x: u64) -> u64 {
+    let mut y: u64 = 0;
+    let mut rest: u64 = x;
+    for _bit in 0..64u32 {
+        y = (y <<% 1) | (rest % 2);
+        rest = rest / 2;
+    }
+    y
+}
+
+/// `2^level`, for the eight scales of a group.
+fn power(level: usize) -> f64 {
+    let p: u64 = 1 <<% ((level % 8) as u32);
+    p as% f64
+}
+
+/// The least power of two above `n`, for a group of axes.
+fn rows_for(n: usize) -> usize {
+    let mut p: usize = 1;
+    for _ in 0..62u32 {
+        if p > n {
+            break;
+        }
+        p = p *% 2;
+    }
+    p
+}
+
+/// What the one-sided differences of a group say.
+#[derive(Copy)]
+struct Response {
+    plateau: bool,
+    peak: f64,
+    norm: f64,
+}
+
+/// Normalize both gradient and displacement by the axis spans. Keep deltas exact until after
+/// subtraction, even near the largest `u128`.
+fn respond(
+    axes: &[usize],
+    spans: &[u128],
+    probes: &[Observation],
+    x: &[u128],
+    value: u128,
+    gradient: &mut [f64],
+) -> Response
+    ensures gradient.len() == old(gradient).len()
+{
+    let mut r = Response { plateau: false, peak: 0.0, norm: 0.0 };
+    for k in 0..axes.len()
+        invariant gradient.len() == old(gradient).len()
+    {
+        let j: usize = axes[k];
+        if k < gradient.len() && k < probes.len() && j < spans.len() && j < x.len() {
+            if j < probes[k].input.len() {
+                if probes[k].value == value {
+                    r.plateau = true;
+                }
+                let change = delta(probes[k].value, value);
+                r.peak = max(r.peak, f64_abs(change));
+                let g = change * magnitude(spans[j]) / delta(probes[k].input[j], x[j]);
+                gradient[k] = g;
+                r.norm = max(r.norm, f64_abs(g));
+            }
+        }
+    }
+    r
+}
+
+/// Step against the gradient. The answer is the predicted change of the cost.
+fn descend(
+    x: &mut [u128],
+    axes: &[usize],
+    spans: &[u128],
+    origin: &[u128],
+    gradient: &[f64],
+    norm: f64,
+    radius: f64,
+) -> f64
+    ensures x.len() == old(x).len()
+{
+    let mut slope = 0.0;
+    for k in 0..axes.len()
+        invariant x.len() == old(x).len()
+    {
+        let j: usize = axes[k];
+        if k < gradient.len() && j < x.len() && j < spans.len() && j < origin.len() {
+            let g = gradient[k];
+            let width = magnitude(spans[j]);
+            let y: u128 = shifted(x[j], spans[j], -radius * (g / norm) * width);
+            x[j] = y;
+            slope = slope + g * delta(y, origin[j]) / width;
+        }
+    }
+    slope
+}
+
+/// Fit `f(t) - f(0) = slope t + curvature t^2` using the measured step at `t = 1`. A nearly linear
+/// slice suggests trying its bounds.
+fn extend(
+    x: &mut [u128],
+    axes: &[usize],
+    spans: &[u128],
+    trial: &[u128],
+    slope: f64,
+    curvature: f64,
+)
+    ensures x.len() == old(x).len()
+{
+    let straight: bool = f64_abs(curvature) <= -0.01 * slope;
+    let scale = if curvature < 0.0 { 1.5 } else { ml_real::min(-0.5 * slope / curvature, 2.0) };
+    for k in 0..axes.len()
+        invariant x.len() == old(x).len()
+    {
+        let j: usize = axes[k];
+        if j < x.len() && j < spans.len() && j < trial.len() {
+            let to: u128 = trial[j];
+            if straight {
+                if to < x[j] {
+                    x[j] = 0;
+                } else if to > x[j] {
+                    x[j] = spans[j];
+                }
+            } else {
+                let step = delta(to, x[j]);
+                x[j] = shifted(x[j], spans[j], scale * step);
+            }
+        }
+    }
+}
+
+/// Step down the ray by `step` of the span along its steepest axis.
+fn follow(x: &mut [u128], axes: &[usize], spans: &[u128], ray: &[f64], step: f64)
+    ensures x.len() == old(x).len()
+{
+    for k in 0..axes.len()
+        invariant x.len() == old(x).len()
+    {
+        let j: usize = axes[k];
+        if k < ray.len() && j < x.len() && j < spans.len() {
+            x[j] = shifted(x[j], spans[j], -step * ray[k] * magnitude(spans[j]));
+        }
+    }
+}
+
+/// Copy the coordinates of `axes` from `from`, or their midpoints.
+fn hold(x: &mut [u128], axes: &[usize], from: &[u128], center: bool)
+    ensures x.len() == old(x).len()
+{
+    for k in 0..axes.len()
+        invariant x.len() == old(x).len()
+    {
+        let j: usize = axes[k];
+        if j < x.len() && j < from.len() {
+            x[j] = if center { from[j] / 2 + from[j] % 2 } else { from[j] };
+        }
+    }
+}
+
+/// The key of `x`, given the key of `origin`, from which it differs in `axes` only. Weight the
+/// change once. Distributivity holds modulo 2^128.
+fn moved_key(key: u128, axes: &[usize], x: &[u128], origin: &[u128]) -> u128 {
+    let mut sum: u128 = key;
+    for k in 0..axes.len() {
+        let j: usize = axes[k];
+        if j < x.len() && j < origin.len() {
+            sum = sum +% term(j, x[j] -% origin[j]);
+        }
+    }
+    sum
+}
+
+/// Whether the reviews of the projection search look at this many costs.
+fn considers(count: usize) -> bool {
+    count == WINDOW
+        || count == RECHECK
+        || count == THIRD_WINDOW
+        || count == EARLY_CHECK
+        || count == RECOVERY
+}
+
+impl Blocks {
+    pub fn new(axes: &mut Vec<usize>, count: usize, uniform_word: bool) -> Option<Blocks> {
+        if count <= 1 {
+            return None;
+        }
+        let taken = mem_replace(&mut axes, vec_new());
+        Some(Blocks {
+            axes: taken,
+            uniform_word: uniform_word,
+            slow_decay: None,
+            first: 0,
+            until: count,
+            pass: 0,
+            strategy: Strategy::Local,
+            alternative: Strategy::Local,
+            failed_descent: false,
+            plateau: false,
+            allow_wide: false,
+            probe_peak: 0.0,
+            anchor: 0,
+            start: None,
+            slope: 0.0,
+            ray: vec_new(),
+            projection: None,
+        })
+    }
+
+    pub fn count(&self) -> usize {
+        if self.axes.len() > self.until { self.axes.len() } else { self.until }
+    }
+
+    pub fn pass_over(&self) -> bool {
+        self.start == None && self.pass > 0 && self.until == self.axes.len()
+    }
+
+    pub fn reopen(&mut self, pass: usize) -> usize {
+        self.restart();
+        let old_pass: usize = self.pass;
+        self.switch(Strategy::Local);
+        self.pass = pass;
+        old_pass
+    }
+
+    pub fn probed(&self, count: usize, best: usize) -> Option<Probe> {
+        let start: usize = match self.start {
+            Some(s) => s,
+            None => {
+                return None;
+            }
+        };
+        if count == 0 || count - 1 < start {
+            return None;
+        }
+        let i: usize = count - 1 - start;
+        let anchor: usize = match self.strategy {
+            Strategy::Local => self.anchor,
+            Strategy::Coordinate => best,
+            _ => {
+                return None;
+            }
+        };
+        if self.first >= self.until || self.until > self.axes.len() {
+            return None;
+        }
+        if i >= self.until - self.first || self.first + i >= self.axes.len() {
+            return None;
+        }
+        Some(Probe { anchor: anchor, axis: self.axes[self.first + i] })
+    }
+
+    pub fn restart(&mut self) {
+        // Never use a fallback measurement as a row of a balanced batch.
+        let begun: bool = match self.projection {
+            Some(p) => p.columns.len() > 0,
+            None => false,
+        };
+        if begun {
+            self.projection = None;
+            self.switch(Strategy::Local);
+        }
+        // A missing finite difference invalidates the entire direction.
+        if is_ray(self.strategy) {
+            self.switch(Strategy::Local);
+        }
+        self.start = None;
+        self.failed_descent = false;
+    }
+
+    fn switch(&mut self, strategy: Strategy) {
+        self.strategy = strategy;
+        self.alternative = Strategy::Local;
+        self.until = self.axes.len();
+        self.pass = 0;
+    }
+
+    pub fn review(&mut self, model: &Surrogate, best: usize) {
+        // Try one mixed group. If it failed to improve the anchor, resume the local search
+        // without spending another sweep on this model.
+        if is_orthogonal(self.strategy) {
+            if self.pass == 1 && self.first == 0 && best == self.anchor {
+                self.switch(Strategy::Local);
+            }
+            return;
+        }
+        if !is_local(self.strategy) {
+            return;
+        }
+        let n: usize = model.costs.len();
+        let origin: u128 = at(&model.costs, self.anchor);
+        let gain = delta(origin, at(&model.costs, best));
+        // Keep a productive local fit. Only the first group may initiate the offset sweep.
+        if is_sweep(self.alternative) {
+            self.alternative = Strategy::Local;
+            if gain <= 4.0 * self.probe_peak {
+                self.switch(Strategy::CornerSweep);
+            }
+        }
+        if gain > 3.0 * self.probe_peak {
+            self.allow_wide = false;
+        }
+        // Reconsider even after an early strong step. A successful line refinement keeps the
+        // local fit unless responses were extreme.
+        if self.failed_descent && !self.plateau && n <= 3 + 6 * (BLOCK + 2) && n > 0 {
+            let refined: u128 = model.costs[n - 1];
+            match self.alternative {
+                Strategy::Ray => {
+                    if best == 0 {
+                        self.switch(Strategy::Ray);
+                    }
+                }
+                Strategy::Orthogonal => {
+                    if refined >= origin {
+                        self.switch(Strategy::Orthogonal);
+                    }
+                }
+                Strategy::Coordinate => {
+                    if gain <= self.probe_peak {
+                        self.strategy = Strategy::Coordinate;
+                    }
+                }
+                _ => {}
+            }
+        }
+        self.failed_descent = false;
+    }
+
+    pub fn begin(&mut self, best: usize, count: usize, rng: &mut u64, dimension: usize) -> Result<
+        (),
+        Failure,
+    > {
+        let mut first: usize = self.until;
+        if first >= self.axes.len() {
+            if self.axes.len() == 0 {
+                enumerate(&mut self.axes, dimension)?;
+            }
+            shuffle(&mut self.axes, &mut rng);
+            first = 0;
+            self.pass = self.pass +% 1;
+        }
+        // Cover the box quickly, then use smaller groups for refinement.
+        let n: usize = self.axes.len();
+        let width: usize = match self.strategy {
+            Strategy::Orthogonal => MIXED,
+            Strategy::Ray => n,
+            Strategy::CornerSweep => if self.pass == 1 { SWEPT } else { BLOCK },
+            _ => if self.pass == 1 { BLOCK } else { BLOCK / 2 },
+        };
+        self.first = first;
+        self.until = if first >= n || n - first <= width { n } else { first + width };
+        self.anchor = best;
+        self.start = Some(count);
+        Ok(())
+    }
+
+    /// The next trial along the direction of steepest descent of all axes.
+    fn ray_trial(&mut self, model: &Surrogate, start: usize, seen: &Visited) -> Result<
+        Option<Point>,
+        Failure,
+    >
+        uses alloc
+    {
+        let n: usize = model.observations.len();
+        let anchor: usize = self.anchor;
+        if anchor >= n || start > n || anchor >= seen.keys.len() {
+            return Err(lost());
+        }
+        let measured: usize = n - start;
+        let mut x = cloned(&model.observations[anchor].input)?;
+        // Use small one-sided readings to estimate a full direction, then cover progressively
+        // finer intervals on its downhill ray.
+        if measured < self.axes.len() {
+            let j: usize = self.axes[measured];
+            if j >= x.len() || j >= model.spans.len() {
+                return Err(lost());
+            }
+            // The anchor is the upper midpoint. Move toward the lower corner by roughly the
+            // square root of the machine precision times the half span.
+            let step: u128 = model.spans[j] >> 27;
+            let before: u128 = x[j];
+            let after: u128 = lowered(before, if step < 1 { 1 } else { step });
+            x[j] = after;
+            let key: u128 = seen.keys[anchor] +% term(j, after -% before);
+            return Ok(Some(Point { input: x, key: key }));
+        }
+        let trial: usize = measured - self.axes.len();
+        if trial == 0 {
+            let ray = direction(
+                &self.axes,
+                &model.spans,
+                &model.observations[start..n],
+                &model.observations[anchor].input,
+                model.observations[anchor].value,
+            )?;
+            match ray {
+                Some(g) => {
+                    self.ray = g;
+                }
+                None => {
+                    return Ok(None);
+                }
+            }
+        }
+        // The binary radical inverse gives 1/2, 1/4, 3/4, 1/8, and so on.
+        let step = (reversed((trial +% 1) as u64) as% f64) / WORDS * 0.25;
+        follow(&mut x, &self.axes, &model.spans, &self.ray, step);
+        if trial +% 1 == RAY_TRIALS {
+            self.switch(Strategy::Local);
+            self.start = None;
+        }
+        Ok(Some(point(x)))
+    }
+
+    /// The start of the projection search, or 0 without one.
+    fn planned(&self) -> usize {
+        match self.projection {
+            Some(p) => p.start,
+            None => 0,
+        }
+    }
+
+    /// Ask the projection search, if there is one and its time has come. The answer is whether
+    /// it has replaced the search by blocks.
+    fn projects(&mut self, model: &Surrogate, best: usize) -> Result<bool, Failure>
+        uses alloc
+    {
+        let count: usize = model.costs.len();
+        let blocks: bool = is_local(self.strategy) || is_coordinate(self.strategy);
+        let mut planned: usize = self.planned();
+        if planned == 0 && considers(count) && self.axes.len() >= PROJECTED && blocks {
+            let made_up = Projection::consider(&model, self.axes.len(), self.uniform_word)?;
+            self.projection = made_up;
+            planned = self.planned();
+        }
+        if planned == DELAYED && count == RECOVERY && self.axes.len() > 2 * RECOVERY {
+            let taken = mem_replace(&mut self.projection, None);
+            if let Some(p) = taken {
+                let mut own = p;
+                own.review_wait(&model, best)?;
+                planned = own.start;
+                self.projection = Some(own);
+            }
+        }
+        Ok(planned > 0 && planned <= count)
+    }
+
+    pub fn next(&mut self, model: &Surrogate, best: usize, rng: &mut u64, seen: &Visited) -> Result<
+        Option<Point>,
+        Failure,
+    > {
+        let count: usize = model.costs.len();
+        if count < 3 || model.observations.len() != count || seen.keys.len() != count {
+            return Err(lost());
+        }
+        if best >= count {
+            return Err(lost());
+        }
+        let projecting: bool = self.projects(&model, best)?;
+        if projecting {
+            let taken = mem_replace(&mut self.projection, None);
+            if let Some(p) = taken {
+                let mut own = p;
+                let found = own.next(&model, best, &self.axes, &mut rng, &seen);
+                self.projection = Some(own);
+                return found;
+            }
+        }
+        if self.start == None {
+            self.review(&model, best);
+            self.begin(best, count, &mut rng, model.spans.len())?;
+        }
+        let start: usize = match self.start {
+            Some(s) => s,
+            None => {
+                return Err(lost());
+            }
+        };
+        if start > count {
+            return Err(lost());
+        }
+        if is_ray(self.strategy) {
+            return self.ray_trial(&model, start, &seen);
+        }
+        if self.first > self.until || self.until > self.axes.len() {
+            return Err(lost());
+        }
+        let measured: usize = count - start;
+        let size: usize = self.until - self.first;
+        if is_orthogonal(self.strategy) || (is_sweep(self.strategy) && self.pass == 1) {
+            return self.mix(&model, start, measured, &seen);
+        }
+        if measured < size {
+            return self.probe(&model, best, &mut rng, start, measured, &seen);
+        }
+        self.fit(&model, start, measured == size, &seen)
+    }
+
+    /// The scale of the present sweep. Exact ties suggest steps too small to cross a plateau. Give
+    /// each scale two sweeps in that case. Reopen after eight scales.
+    fn level(&self) -> usize
+        ensures result < 8
+    {
+        if is_sweep(self.strategy) {
+            return if self.pass < 2 { 0 } else { (self.pass - 2) % 8 };
+        }
+        let done: usize = if self.pass == 0 { 0 } else { self.pass - 1 };
+        if self.plateau { (done / 2) % 8 } else { done % 8 }
+    }
+
+    /// The next row or the final step of a group on balanced directions.
+    fn mix(&mut self, model: &Surrogate, start: usize, measured: usize, seen: &Visited) -> Result<
+        Option<Point>,
+        Failure,
+    >
+        uses alloc
+    {
+        let n: usize = model.observations.len();
+        let first: usize = self.first;
+        let until: usize = self.until;
+        if first > until || until > self.axes.len() || start > n || model.costs.len() != n {
+            return Err(lost());
+        }
+        let sweep: bool = is_sweep(self.strategy);
+        let rows: usize = rows_for(until - first);
+        // Reuse the first probe's inactive coordinates and key for the remaining rows. Apply the
+        // final direction at the incumbent.
+        let anchor: usize = if sweep && measured > 0 && measured < rows {
+            start
+        } else {
+            self.anchor
+        };
+        if anchor >= n || anchor >= seen.keys.len() || n < 3 {
+            return Err(lost());
+        }
+        let mut x = cloned(&model.observations[anchor].input)?;
+        if sweep && measured < rows {
+            hold(&mut x, &self.axes[first..until], &model.spans, true);
+            if measured == 0 {
+                // Holding unvisited coordinates at the better measured corner can distinguish
+                // directions near a symmetric center.
+                let corner: usize = if model.costs[1] < model.costs[2] { 1 } else { 2 };
+                hold(
+                    &mut x,
+                    &self.axes[until..self.axes.len()],
+                    &model.observations[corner].input,
+                    false,
+                );
+            }
+        }
+        if measured == rows {
+            self.start = None;
+        }
+        let level: usize = self.level();
+        let found: bool = orthogonal(
+            &mut x,
+            &self.axes[first..until],
+            &model.spans,
+            &model.costs[start..n],
+            rows,
+            level,
+            sweep,
+        );
+        if !found {
+            return Ok(None);
+        }
+        if sweep && measured == 0 {
+            return Ok(Some(point(x)));
+        }
+        let key: u128 = moved_key(
+            seen.keys[anchor],
+            &self.axes[first..until],
+            &x,
+            &model.observations[anchor].input,
+        );
+        Ok(Some(Point { input: x, key: key }))
+    }
+
+    /// Move one axis of the group, with a random sign where both fit.
+    fn probe(
+        &mut self,
+        model: &Surrogate,
+        best: usize,
+        rng: &mut u64,
+        start: usize,
+        measured: usize,
+        seen: &Visited,
+    ) -> Result<Option<Point>, Failure>
+        uses alloc
+    {
+        let coordinate: bool = is_coordinate(self.strategy);
+        let anchor: usize = if coordinate { best } else { self.anchor };
+        if anchor >= model.observations.len() || anchor >= seen.keys.len() {
+            return Err(lost());
+        }
+        if self.first > self.until || self.until > self.axes.len() {
+            return Err(lost());
+        }
+        if measured >= self.until - self.first {
+            return Err(lost());
+        }
+        let j: usize = self.axes[self.first + measured];
+        let mut x = cloned(&model.observations[anchor].input)?;
+        if j >= x.len() || j >= model.spans.len() {
+            return Err(lost());
+        }
+        let limit: u128 = model.spans[j];
+        let mut step: u128 = 1;
+        if is_sweep(self.strategy) {
+            step = limit / 10000;
+        } else if coordinate {
+            // Keep each improvement immediately. Try several scales per sweep, bounding the time
+            // spent at the largest distances.
+            if measured + 1 == self.until - self.first {
+                self.start = None;
+            }
+            let s: Stride = coordinate_step(limit, self.axes.len(), &model.costs, self.slow_decay);
+            self.slow_decay = s.slow;
+            step = s.step;
+        } else {
+            // Try a wider slice early if neither of the last two trials became the incumbent.
+            // This replaces a probe and costs no calls.
+            let wide: bool = self.allow_wide
+                && self.pass <= 2
+                && start > self.anchor
+                && start - self.anchor > 2;
+            step = if self.plateau { limit / 8 } else { if wide { limit / 3 } else { limit / 20 } };
+            step = step >> (self.level() as u32);
+        }
+        if step < 1 {
+            step = 1;
+        }
+        // Evaluate both bounds before selecting a sign. The step fits in the chosen direction.
+        // Its signed residue updates the weighted key with one product, even for full spans.
+        let w: u128 = word(&mut rng);
+        let here: u128 = x[j];
+        let room: bool = here <= limit && limit - here >= step;
+        let change: u128 = if (w % 2 == 0 && room) || here < step { step } else { 0u128 -% step };
+        x[j] = here +% change;
+        let key: u128 = seen.keys[anchor] +% term(j, change);
+        Ok(Some(Point { input: x, key: key }))
+    }
+
+    /// Fit the probes of a group and step against their gradient, or refine that step by the
+    /// curvature it showed.
+    fn fit(&mut self, model: &Surrogate, start: usize, whole: bool, seen: &Visited) -> Result<
+        Option<Point>,
+        Failure,
+    >
+        uses alloc
+    {
+        let n: usize = model.observations.len();
+        let first: usize = self.first;
+        let until: usize = self.until;
+        // The coordinate search measures at the incumbent and never fits.
+        let anchor: usize = self.anchor;
+        if first > until || until > self.axes.len() || start >= n || anchor >= n {
+            return Err(lost());
+        }
+        if anchor >= seen.keys.len() || model.costs.len() != n {
+            return Err(lost());
+        }
+        let value: u128 = model.observations[anchor].value;
+        let mut x = cloned(&model.observations[anchor].input)?;
+        if whole {
+            let found: bool = self.descend_group(&model, start, value, &mut x);
+            if !found {
+                return Ok(None);
+            }
+        } else {
+            self.start = None;
+            let trial: u128 = model.observations[n - 1].value;
+            self.failed_descent = trial >= value;
+            let curvature = delta(trial, value) - self.slope;
+            extend(
+                &mut x,
+                &self.axes[first..until],
+                &model.spans,
+                &model.observations[n - 1].input,
+                self.slope,
+                curvature,
+            );
+        }
+        let key: u128 = moved_key(
+            seen.keys[anchor],
+            &self.axes[first..until],
+            &x,
+            &model.observations[anchor].input,
+        );
+        Ok(Some(Point { input: x, key: key }))
+    }
+
+    /// Step against the gradient of a fully probed group. The answer is false when no probe
+    /// changed the cost.
+    fn descend_group(
+        &mut self,
+        model: &Surrogate,
+        start: usize,
+        value: u128,
+        x: &mut [u128],
+    ) -> bool
+        ensures x.len() == old(x).len()
+        ensures self.axes.len() == old(self).axes.len()
+    {
+        let first: usize = self.first;
+        let until: usize = self.until;
+        let n: usize = model.observations.len();
+        if first > until || until > self.axes.len() || start > n || self.anchor >= n {
+            return false;
+        }
+        // The scale of this group was settled before its ties were seen.
+        let level: usize = self.level();
+        let mut gradient = [0.0; 8];
+        let r: Response = respond(
+            &self.axes[first..until],
+            &model.spans,
+            &model.observations[start..n],
+            &x,
+            value,
+            &mut gradient,
+        );
+        if r.plateau {
+            self.plateau = true;
+        }
+        self.probe_peak = r.peak;
+        if start == 3 {
+            self.size_up(&model.costs, value, &gradient, r);
+        }
+        if r.norm == 0.0 {
+            return false;
+        }
+        let mut norm = r.norm;
+        let mut radius = 0.30 / power(level);
+        if is_sweep(self.strategy) {
+            norm = root_mean_square(&gradient, until - first);
+            radius = 0.006 / power(level);
+        }
+        let slope = descend(
+            &mut x,
+            &self.axes[first..until],
+            &model.spans,
+            &model.observations[self.anchor].input,
+            &gradient,
+            norm,
+            radius,
+        );
+        self.slope = slope;
+        true
+    }
+
+    /// Compare the first block's response per coordinate with the scale already measured at the
+    /// two opposite corners.
+    fn size_up(&mut self, costs: &[u128], value: u128, gradient: &[f64], r: Response)
+        ensures self.axes.len() == old(self).axes.len()
+        ensures self.anchor == old(self).anchor
+    {
+        let one: u128 = apart(at(&costs, 1), value);
+        let two: u128 = apart(at(&costs, 2), value);
+        let corner: u128 = if one > two { one } else { two };
+        let d: usize = self.axes.len();
+        self.allow_wide = r.peak * (d as% f64) <= 0.5 * magnitude(corner);
+        self.alternative = alternative(d, &costs, self.anchor, &gradient, r.norm, r.peak, corner);
+    }
+}

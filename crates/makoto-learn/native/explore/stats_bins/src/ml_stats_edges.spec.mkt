@@ -1,0 +1,81 @@
+use ml_error::Error;
+
+/// Edges of histogram bins, and the bin of a value.
+///
+/// `edges` with `k + 1` increasing numbers make `k` bins. Bin `i` holds the values with
+/// `edges[i] <= x < edges[i + 1]`, and the last bin holds its upper edge too. Every placement
+/// goes by comparison with these edges, so a histogram never contradicts the edges it shows.
+
+/// How many bins. Below, `n` is the number of values, `s` their standard deviation with the
+/// divisor `n - 1`, `q` their interquartile range with quartiles of type 7 (`Method::Linear`),
+/// and `w` the largest value less the smallest. A rule that states a width `h` gives
+/// `ceil(w / h)` bins.
+#[derive(Copy)]
+pub enum Rule {
+    /// This number of bins.
+    Count(usize),
+    /// Bins of about this width: `ceil(w / width)` bins, whose width is then `w` divided by
+    /// that number.
+    Width(f64),
+    /// `ceil(sqrt(n))`.
+    SquareRoot,
+    /// `ceil(log2(n)) + 1` (Sturges, 1926).
+    Sturges,
+    /// `h = (24 sqrt(pi) / n)^(1/3) s` (Scott, 1979), which is best for normal data.
+    Scott,
+    /// `h = 2 q / n^(1/3)` (Freedman and Diaconis, 1981), or Scott's when `q` is 0.
+    FreedmanDiaconis,
+    /// `ceil(1 + log2(n) + log2(1 + |g| / t))` with the skewness `g = m3 / m2^(3/2)` and
+    /// `t = sqrt(6 (n - 2) / ((n + 1) (n + 3)))` (Doane, 1976). Sturges' for fewer than three
+    /// values.
+    Doane,
+    /// The larger of the numbers of Sturges and of Freedman and Diaconis. Only that of Sturges
+    /// when `q` is 0.
+    Automatic,
+}
+
+/// The most bins that a rule other than `Count` gives. A single value far from the others asks
+/// for a great many bins of the width that suits the rest.
+pub const MOST_BINS: usize = 10000;
+
+pub struct Edges {
+    pub edges: Vec<f64>,
+    /// Whether the rule asked for more than `MOST_BINS`.
+    pub capped: bool,
+}
+
+/// Equally spaced edges from the smallest to the largest of the finite numbers `xs`. Each is its
+/// place, computed to about 100 bits and rounded once. When so few numbers lie between the ends
+/// that two edges would be equal, the number of bins is halved until they differ.
+///
+/// Constant data `c` has no width. Its bins reach from `c - d` to `c + d` with `d` 0.5, or
+/// `|c| / 2^20` when `|c|` is above 2^40, and every rule but `Count` gives one bin.
+/// `Error::Domain` for no values, no bins, and a width that is not positive.
+pub fn bin_edges(xs: &[f64], rule: Rule) -> Result<Edges, Error>
+    uses alloc;
+
+/// `bins + 1` equally spaced edges from `low` to `high`, for finite `low < high`, or fewer as
+/// above.
+pub fn equal_edges(low: f64, high: f64, bins: usize) -> Result<Vec<f64>, Error>
+    uses alloc;
+
+/// Whether there are at least two edges and they are finite and increase strictly. The
+/// functions that take edges answer `Error::Domain` when not.
+pub fn are_edges(edges: &[f64]) -> bool;
+
+/// Where a value belongs.
+#[derive(Copy)]
+pub enum Placement {
+    Below,
+    Bin(usize),
+    Above,
+}
+
+/// The place of a finite number among edges for which `are_edges` is true. For equally spaced
+/// edges this takes a few comparisons, and for others about `log2 k`.
+pub fn place(edges: &[f64], x: f64) -> Placement
+    requires edges.len() >= 2
+    ensures match result {
+        Placement::Bin(i) => i + 1 < edges.len(),
+        _ => true,
+    };

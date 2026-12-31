@@ -1,0 +1,78 @@
+use ml_error::Error;
+use ml_manifold::Embedding;
+use ml_manifold_graph::{Broken, Reach};
+use ml_manifold_links::Parts;
+use ml_matrix::Matrix;
+use ml_neighbors_metric::Metric;
+use ml_random::Rng;
+
+/// Isomap (Tenenbaum, de Silva and Langford, 2000): places whose plain distances approximate the
+/// lengths of the shortest paths along the data.
+///
+/// 1. `ml_manifold_graph::joined` joins neighbours.
+/// 2. `ml_manifold_paths::paths` gives the table `D` of path lengths `d(i, j)`.
+/// 3. Classical scaling: `B = -J S J / 2` with `s(i, j) = d(i, j)^2` and `J = I - 1 1^T / n`. Its
+///    largest eigenvalues `v_1, v_2, ..` come from `ml_manifold_lanczos::largest` with the
+///    tolerance 1e-10, at most 300 products in a pass, and further passes.
+/// 4. Coordinate `a` of point `i` is `sqrt(v_a)` times component `i` of the unit eigenvector.
+///    An eigenvalue that is not above `n 2^-52` times the largest gives a column of zeros.
+///
+/// The axes are in falling order of the eigenvalues, and each has the sign for which its
+/// largest component is positive (`ml_linalg::points_down`). Axes with equal eigenvalues can be
+/// turned against each other, and the start of the iteration decides how.
+
+pub struct IsomapConfig {
+    /// The number of axes, 2 by default.
+    pub dims: usize,
+    /// `Nearest(10)` by default. Too few neighbours tear the graph, and too many join sheets of
+    /// the surface that are close in space.
+    pub reach: Reach,
+    /// Euclidean by default.
+    pub metric: Metric,
+    /// `Refuse` by default.
+    pub broken: Broken,
+}
+
+pub struct Isomap {
+    /// Without an objective. `iterations` counts the products of the eigenvalue problem, and
+    /// `converged` says that the graph was connected, or `Largest` was asked for, and that the
+    /// eigenvalues were found to the tolerance.
+    pub embedding: Embedding,
+    /// The row of the data that each embedded point is.
+    pub rows: Vec<usize>,
+    /// The parts of the graph on all rows.
+    pub parts: Parts,
+    /// The table of path lengths between the embedded points.
+    pub paths: Matrix,
+    /// The eigenvalues of the axes. One that is not positive means that the paths have no such
+    /// direction.
+    pub values: Vec<f64>,
+    /// Element `a` is `1 - R^2` for the first `a + 1` axes, where `R` is Pearson's correlation
+    /// between the path lengths and the distances in the embedding, over all pairs. The number
+    /// of axes after which it stops falling is an estimate of the dimension of the surface. NaN
+    /// when all lengths or all distances are equal.
+    pub residual_variances: Vec<f64>,
+}
+
+pub fn isomap_default() -> IsomapConfig;
+
+/// Embed the rows of `x`. At most 2^14 points, or `Error::Limit`. The errors are those of
+/// `joined`, and `Error::Domain` when a path length or its square is not finite, or `dims` is 0.
+pub fn isomap(x: &Matrix, c: &IsomapConfig, r: &mut Rng) -> Result<Isomap, Error>
+    uses alloc;
+
+/// Classical scaling of any table of distances between `d.rows` points, steps 3 and 4 alone. Only
+/// the shape and finiteness of `d` are tested, not its symmetry.
+pub struct Scaling {
+    pub points: Matrix,
+    pub values: Vec<f64>,
+    pub products: usize,
+    pub converged: bool,
+}
+
+pub fn scaling(d: &Matrix, dims: usize, r: &mut Rng) -> Result<Scaling, Error>
+    uses alloc;
+
+/// `1 - R^2` for the first 1, 2, .. axes of `y` against the distances `d`.
+pub fn residual_variances(d: &Matrix, y: &Matrix) -> Result<Vec<f64>, Error>
+    uses alloc;

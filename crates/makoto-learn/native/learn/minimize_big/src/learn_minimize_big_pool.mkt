@@ -1,0 +1,602 @@
+use learn_failure::{plain, refuse};
+use learn_minimize_big_int::{abs, ascending, bits, max, min, nth, shl};
+use learn_minimize_big_line::Line;
+use learn_minimize_big_shared::{Halt, add, lost, many, same, settled};
+use learn_minimize_big_types::{Guidance, Observation};
+
+fn order(a: BigInt, b: BigInt) -> i8
+    ensures -1 <= result && result <= 1
+{
+    if a > b { 1 } else if a < b { -1 } else { 0 }
+}
+
+pub fn compare(a: Distance, b: Distance) -> i8 {
+    if a.delta == 0 || b.delta == 0 {
+        return order(a.delta, b.delta);
+    }
+    let p: BigInt = (bits(a.delta) as BigInt) - (a.scale as BigInt);
+    let q: BigInt = (bits(b.delta) as BigInt) - (b.scale as BigInt);
+    if p != q {
+        return order(p, q);
+    }
+    if a.scale > b.scale {
+        return order(a.delta, shl(b.delta, a.scale - b.scale));
+    }
+    order(shl(a.delta, b.scale - a.scale), b.delta)
+}
+
+/// An observation and a coordinate.
+#[derive(Copy)]
+struct Neighbor {
+    at: usize,
+    axis: usize,
+}
+
+/// The state of the selection. Store the nearest observation of every row and the axis realizing
+/// its maximum normalized distance. Recompute just that one difference instead of retaining an
+/// arbitrarily large integer per row.
+struct Choice {
+    used: Vec<bool>,
+    nearest: Vec<Option<Neighbor>>,
+    spans: Vec<u64>,
+    /// With a single feature, three of four choices are the rows nearest to where the line models
+    /// point.
+    linear: bool,
+    line: Line,
+    lo: BigInt,
+    hi: BigInt,
+}
+
+/// A row that may be chosen next, with the value of its nearest observation and the distance.
+#[derive(Copy)]
+struct Entry {
+    row: usize,
+    value: BigInt,
+    distance: Distance,
+}
+
+/// The least and greatest value of feature `j`.
+fn limits(rows: &[Vec<BigInt>], j: usize) -> (BigInt, BigInt) {
+    let mut lo: BigInt = 0;
+    let mut hi: BigInt = 0;
+    for i in 0..rows.len() {
+        let x: BigInt = nth(&rows[i], j);
+        lo = if i == 0 { x } else { min(lo, x) };
+        hi = if i == 0 { x } else { max(hi, x) };
+    }
+    (lo, hi)
+}
+
+fn choice(rows: &[Vec<BigInt>], width: usize) -> Result<Choice, Halt>
+    uses alloc
+{
+    let mut spans: Vec<u64> = vec_new();
+    for j in 0..width {
+        let (lo, hi) = limits(&rows, j);
+        add(&mut spans, bits(hi - lo))?;
+    }
+    let (lo, hi) = limits(&rows, 0);
+    let used = many(rows.len(), false)?;
+    let none: Option<Neighbor> = None;
+    let nearest = many(rows.len(), none)?;
+    let line = Line::new(vec_new())?;
+    Ok(
+        Choice {
+            used: used,
+            nearest: nearest,
+            spans: spans,
+            linear: width == 1,
+            line: line,
+            lo: lo,
+            hi: hi,
+        },
+    )
+}
+
+fn is_used(c: &Choice, i: usize) -> bool {
+    i < c.used.len() && c.used[i]
+}
+
+/// The distance of a row to observation `k` along axis `j`.
+fn component(c: &Choice, history: &[Observation], row: &[BigInt], k: usize, j: usize) -> Distance {
+    if k >= history.len() || j >= c.spans.len() {
+        return Distance { delta: 0, scale: 0 };
+    }
+    Distance { delta: abs(nth(&row, j) - nth(&history[k].input, j)), scale: c.spans[j] }
+}
+
+/// The last axis with the largest distance to observation `k`.
+fn farthest(c: &Choice, history: &[Observation], row: &[BigInt], k: usize) -> usize {
+    if row.len() == 0 {
+        return 0;
+    }
+    let mut axis: usize = 0;
+    let mut most: Distance = component(&c, &history, &row, k, 0);
+    for j in 1..row.len() {
+        let d: Distance = component(&c, &history, &row, k, j);
+        if compare(d, most) >= 0 {
+            most = d;
+            axis = j;
+        }
+    }
+    axis
+}
+
+fn put(v: &mut [Option<Neighbor>], i: usize, x: Neighbor) {
+    if i < v.len() {
+        v[i] = Some(x);
+    }
+}
+
+/// Compare a row with the latest observation, and return the nearest one of all.
+fn renew(c: &mut Choice, history: &[Observation], row: &[BigInt], i: usize) -> Neighbor {
+    let last: usize = history.len() -% 1;
+    let axis: usize = farthest(&c, &history, &row, last);
+    let fresh: Neighbor = Neighbor { at: last, axis: axis };
+    let stored: Option<Neighbor> = if i < c.nearest.len() { c.nearest[i] } else { None };
+    if let Some(n) = stored {
+        let near: Distance = component(&c, &history, &row, n.at, n.axis);
+        if compare(component(&c, &history, &row, last, axis), near) >= 0 {
+            return n;
+        }
+    }
+    put(&mut c.nearest, i, fresh);
+    fresh
+}
+
+/// Whether `a` ranks above `b`: a lower predicted cost, then a larger distance. An exploring step
+/// goes by distance alone.
+fn above(a: Entry, b: Entry, explore: bool) -> bool {
+    if !explore && a.value != b.value {
+        return a.value < b.value;
+    }
+    compare(a.distance, b.distance) > 0
+}
+
+/// The unused row that ranks first.
+fn ranked(
+    c: &mut Choice,
+    rows: &[Vec<BigInt>],
+    history: &[Observation],
+    explore: bool,
+) -> Option<usize> {
+    let mut best: Option<Entry> = None;
+    for i in 0..rows.len() {
+        if !is_used(&c, i) {
+            let n: Neighbor = renew(&mut c, &history, &rows[i], i);
+            let value: BigInt = if n.at < history.len() { history[n.at].value } else { 0 };
+            let e: Entry = Entry {
+                row: i,
+                value: value,
+                distance: component(&c, &history, &rows[i], n.at, n.axis),
+            };
+            let better: bool = match best {
+                Some(b) => above(e, b, explore),
+                None => true,
+            };
+            if better {
+                best = Some(e);
+            }
+        }
+    }
+    match best {
+        Some(e) => Some(e.row),
+        None => None,
+    }
+}
+
+/// The unused row nearest to `t`. A second row with the same feature says nothing new about the
+/// line.
+fn nearest_to(c: &Choice, rows: &[Vec<BigInt>], t: BigInt) -> Option<usize> {
+    let mut best: Option<usize> = None;
+    let mut least: BigInt = 0;
+    for i in 0..rows.len() {
+        let x: BigInt = nth(&rows[i], 0);
+        if !is_used(&c, i) && c.line.at(x) == None {
+            let d: BigInt = abs(x - t);
+            if best == None || d < least {
+                best = Some(i);
+                least = d;
+            }
+        }
+    }
+    best
+}
+
+/// An unmeasured row. There must be one.
+fn next(c: &mut Choice, rows: &[Vec<BigInt>], history: &[Observation]) -> Result<usize, Halt> {
+    if history.len() == 0 {
+        return Ok(0);
+    }
+    let explore: bool = history.len() % 4 == 0;
+    let first: Option<usize> = ranked(&mut c, &rows, &history, explore);
+    let index: usize = match first {
+        Some(i) => i,
+        None => {
+            return Err(lost());
+        }
+    };
+    if explore || !c.linear {
+        return Ok(index);
+    }
+    let place = c.line.next(c.lo, c.hi);
+    match place {
+        Some(t) => match nearest_to(&c, &rows, t) {
+            Some(i) => Ok(i),
+            None => Ok(index),
+        },
+        None => Ok(index),
+    }
+}
+
+fn mark(v: &mut [bool], i: usize) {
+    if i < v.len() {
+        v[i] = true;
+    }
+}
+
+/// Learn from the value of row `index`, whose first feature is `t`.
+fn record(c: &mut Choice, index: usize, t: BigInt, value: BigInt) -> Result<(), Halt>
+    uses alloc
+{
+    mark(&mut c.used, index);
+    if c.linear {
+        c.line.expect(t);
+        c.line.record(t, value)?;
+    }
+    Ok(())
+}
+
+fn refused(kind: Error, text: &[u8]) -> Halt
+    uses alloc
+{
+    Halt::Failed(refuse(kind, &text))
+}
+
+/// The measurements of an earlier search that this one has not used.
+struct Stock {
+    values: Vec<Option<BigInt>>,
+    count: usize,
+}
+
+fn put_value(v: &mut [Option<BigInt>], i: usize, x: Option<BigInt>) {
+    if i < v.len() {
+        v[i] = x;
+    }
+}
+
+fn holds(s: &Stock, i: usize) -> bool {
+    i < s.values.len() && s.values[i] != None
+}
+
+fn stock(prior: &[(usize, BigInt)], n: usize) -> Result<Stock, Halt>
+    uses alloc
+{
+    let none: Option<BigInt> = None;
+    let mut values = many(n, none)?;
+    for k in 0..prior.len() {
+        let (i, y) = prior[k];
+        if i >= values.len() {
+            return Err(refused(Error::Domain, "a prior measurement is not in the pool"));
+        }
+        if values[i] != None {
+            return Err(refused(Error::Domain, "a prior measurement is repeated"));
+        }
+        put_value(&mut values, i, Some(y));
+    }
+    Ok(Stock { values: values, count: prior.len() })
+}
+
+/// Remove and return the value of row `i`.
+fn withdraw(s: &mut Stock, i: usize) -> Option<BigInt> {
+    if i >= s.values.len() {
+        return None;
+    }
+    let y: Option<BigInt> = s.values[i];
+    if y != None {
+        put_value(&mut s.values, i, None);
+        s.count = s.count -% 1;
+    }
+    y
+}
+
+/// The rows that the guide knows, in the order of its values and then of the rows.
+fn guided<O: IndexObjective>(o: &mut O, n: usize) -> Result<Vec<usize>, Halt>
+    uses io, alloc
+{
+    let mut known: Vec<usize> = vec_new();
+    let mut keys: Vec<BigInt> = vec_new();
+    for i in 0..n {
+        let y = o.guide(i);
+        if let Some(v) = y {
+            add(&mut known, i)?;
+            add(&mut keys, v)?;
+        }
+    }
+    let order = ascending(&keys)?;
+    let mut out: Vec<usize> = vec_new();
+    for k in 0..order.len() {
+        if k < order.len() && order[k] < known.len() {
+            add(&mut out, known[order[k]])?;
+        }
+    }
+    Ok(out)
+}
+
+fn first_unused(c: &Choice, ranks: &[usize]) -> Option<usize> {
+    for k in 0..ranks.len() {
+        if !is_used(&c, ranks[k]) {
+            return Some(ranks[k]);
+        }
+    }
+    None
+}
+
+fn answered(
+    prior: &[(usize, BigInt)],
+    target: Option<BigInt>,
+    floor: Option<BigInt>,
+) -> Option<Stop> {
+    if let Some(t) = target {
+        for i in 0..prior.len() {
+            if prior[i].1 <= t {
+                return Some(Stop::Target);
+            }
+        }
+    }
+    if let Some(f) = floor {
+        for i in 0..prior.len() {
+            if prior[i].1 == f {
+                return Some(Stop::LowerBound);
+            }
+        }
+    }
+    None
+}
+
+/// Everything that a search over a list keeps between two choices.
+struct Hunt {
+    budget: usize,
+    target: Option<BigInt>,
+    floor: Option<BigInt>,
+    prior: Vec<(usize, BigInt)>,
+    /// The first place in `prior` that a replay has not looked at, once it has begun.
+    queue: Option<usize>,
+    done: Option<Stop>,
+    stock: Stock,
+    ranks: Vec<usize>,
+    choice: Choice,
+    observations: Vec<Observation>,
+    best: usize,
+    fresh: usize,
+    guidance: Guidance,
+}
+
+/// Why the search ends before another choice.
+fn ended(h: &Hunt, n: usize) -> Option<Stop> {
+    if h.done != None && h.stock.count == 0 {
+        return h.done;
+    }
+    if h.observations.len() == n {
+        return Some(Stop::Exhausted);
+    }
+    if h.fresh == h.budget && h.stock.count == 0 {
+        return Some(Stop::Budget);
+    }
+    None
+}
+
+/// The next stored measurement of a replay, in the original order.
+fn dequeue(h: &mut Hunt) -> Option<usize> {
+    let from: usize = h.queue?;
+    if from > h.prior.len() {
+        return None;
+    }
+    for k in from..h.prior.len() {
+        if k < h.prior.len() && holds(&h.stock, h.prior[k].0) {
+            h.queue = Some(k +% 1);
+            return Some(h.prior[k].0);
+        }
+    }
+    h.queue = None;
+    None
+}
+
+/// Choose a row, learn its value and enter it. The reason to stop, if its value is one.
+fn turn<O: IndexObjective>(h: &mut Hunt, rows: &[Vec<BigInt>], o: &mut O) -> Result<
+    Option<Stop>,
+    Halt,
+>
+    uses io, alloc
+{
+    let turn: usize = h.observations.len();
+    let hint: Option<usize> = if turn % 2 == 0 { first_unused(&h.choice, &h.ranks) } else { None };
+    let own = next(&mut h.choice, &rows, &h.observations)?;
+    let mut index: usize = match hint {
+        Some(i) => i,
+        None => own,
+    };
+    if h.stock.count > 0 && h.queue == None && (h.done != None || !holds(&h.stock, index)) {
+        // Another version chose differently. Learn from all of its measurements before spending a
+        // call.
+        h.queue = Some(0);
+    }
+    let queued = dequeue(&mut h);
+    if let Some(i) = queued {
+        index = i;
+    }
+    let stored = withdraw(&mut h.stock, index);
+    let y: BigInt = match stored {
+        Some(y) => y,
+        None => {
+            h.fresh = h.fresh +% 1;
+            if hint != None {
+                h.guidance.proposals = h.guidance.proposals +% 1;
+            }
+            let measured = o.measure(index);
+            match measured {
+                Ok(y) => y,
+                Err(f) => {
+                    return Err(Halt::Failed(f));
+                }
+            }
+        }
+    };
+    if index >= rows.len() {
+        return Err(lost());
+    }
+    record(&mut h.choice, index, nth(&rows[index], 0), y)?;
+    let better: bool = turn == 0
+        || (h.best < h.observations.len() && y < h.observations[h.best].value);
+    let x = same(&rows[index])?;
+    add(&mut h.observations, Observation { input: x, value: y, index: Some(index) })?;
+    if better {
+        h.best = turn;
+        if turn > 0 && hint == Some(index) {
+            h.guidance.improvements = h.guidance.improvements +% 1;
+        }
+        if h.done == None {
+            return Ok(settled(y, h.target, h.floor));
+        }
+    }
+    Ok(None)
+}
+
+fn hunt<O: IndexObjective>(h: &mut Hunt, rows: &[Vec<BigInt>], o: &mut O) -> Result<Stop, Halt>
+    uses io, alloc
+{
+    for _ in 0..u64::MAX {
+        if let Some(stop) = ended(&h, rows.len()) {
+            return Ok(stop);
+        }
+        let end = turn(&mut h, &rows, &mut o)?;
+        if let Some(stop) = end {
+            return Ok(stop);
+        }
+    }
+    Err(lost())
+}
+
+/// Every row has `width` features.
+fn regular(rows: &[Vec<BigInt>], width: usize) -> bool {
+    for i in 0..rows.len() {
+        if rows[i].len() != width {
+            return false;
+        }
+    }
+    true
+}
+
+fn attempt<O: IndexObjective>(s: Candidates, rows: &[Vec<BigInt>], o: &mut O) -> Result<
+    Minimum,
+    Halt,
+>
+    uses io, alloc
+    ensures s.budget == 0 ==> is_err(result)
+{
+    if rows.len() == 0 {
+        return Err(refused(Error::Domain, "empty minimization pool"));
+    }
+    let width: usize = rows[0].len();
+    if !regular(&rows, width) {
+        return Err(refused(Error::Shape, "inconsistent feature dimensions"));
+    }
+    if s.budget == 0 || width == 0 {
+        return Err(
+            refused(
+                Error::Domain,
+                "minimization needs a positive budget and at least one coordinate",
+            ),
+        );
+    }
+    let left = stock(&s.prior, rows.len())?;
+    let mut guidance: Guidance = Guidance {
+        evaluations: 0,
+        start: None,
+        proposals: 0,
+        improvements: 0,
+    };
+    let mut ranks: Vec<usize> = vec_new();
+    if s.guide {
+        ranks = guided(&mut o, rows.len())?;
+        guidance.evaluations = rows.len();
+        if ranks.len() > 0 && ranks[0] < rows.len() {
+            guidance.start = Some(same(&rows[ranks[0]])?);
+        }
+    }
+    let picks = choice(&rows, width)?;
+    let mut h: Hunt = Hunt {
+        budget: s.budget,
+        target: s.target,
+        floor: s.floor,
+        prior: same(&s.prior)?,
+        queue: None,
+        done: answered(&s.prior, s.target, s.floor),
+        stock: left,
+        ranks: ranks,
+        choice: picks,
+        observations: vec_new(),
+        best: 0,
+        fresh: 0,
+        guidance: guidance,
+    };
+    let stop = hunt(&mut h, &rows, &mut o)?;
+    let seen: Vec<Observation> = mem_replace(&mut h.observations, vec_new());
+    let work: Guidance = mem_replace(
+        &mut h.guidance,
+        Guidance { evaluations: 0, start: None, proposals: 0, improvements: 0 },
+    );
+    let count: usize = seen.len();
+    Ok(
+        Minimum {
+            best: h.best,
+            observations: seen,
+            stop: stop,
+            reused: count -% h.fresh,
+            descent: None,
+            guidance: if s.guide { Some(work) } else { None },
+        },
+    )
+}
+
+pub fn minimize_pool<O: IndexObjective>(
+    rows: &[Vec<BigInt>],
+    budget: usize,
+    target: Option<BigInt>,
+    floor: Option<BigInt>,
+    o: &mut O,
+) -> Result<Minimum, Failure> {
+    let s: Candidates = Candidates {
+        budget: budget,
+        target: target,
+        floor: floor,
+        prior: vec_new(),
+        guide: false,
+    };
+    run(s, &rows, &mut o)
+}
+
+impl Candidates {
+    pub fn new(budget: usize) -> Candidates {
+        Candidates { budget: budget, target: None, floor: None, prior: vec_new(), guide: false }
+    }
+}
+
+pub fn run<O: IndexObjective>(s: Candidates, rows: &[Vec<BigInt>], o: &mut O) -> Result<
+    Minimum,
+    Failure,
+> {
+    let end = attempt(s, &rows, &mut o);
+    match end {
+        Ok(m) => Ok(m),
+        Err(h) => Err(failure(h)),
+    }
+}
+
+/// The failure that ended a search. Only a mistake here would let a normal end arrive.
+fn failure(h: Halt) -> Failure {
+    match h {
+        Halt::Failed(f) => f,
+        Halt::Stop(_) => plain(Error::Limit),
+    }
+}

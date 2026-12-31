@@ -1,0 +1,77 @@
+use ml_error::Error;
+use ml_matrix::Matrix;
+use ml_select_transform::Transform;
+
+/// Products of columns, for models that are linear in their columns.
+
+/// Which products to form.
+#[derive(Copy)]
+pub struct Terms {
+    /// The most factors of a product, at least 1.
+    pub degree: usize,
+    /// Leave out products with a repeated column, such as squares.
+    pub distinct: bool,
+    /// Begin with a column of ones. Leave it out for a model that has its own intercept.
+    pub ones: bool,
+}
+
+/// The list of products. It depends on nothing but the number of columns, so there is nothing to
+/// learn. `transform` (from `Transform`) computes the products, with one rounding for each factor
+/// after the first. A product with a missing factor is missing.
+pub struct Polynomial {
+    /// The number of columns of the matrices it applies to.
+    pub columns: usize,
+    /// The number of products.
+    pub terms: usize,
+    /// `exponents[t * columns + j]` is the power of column `j` in product `t`.
+    pub exponents: Vec<u32>,
+    /// The product without its last factor, a smaller number than the product's own, or the
+    /// product itself for one with fewer than two factors.
+    pub parent: Vec<usize>,
+    /// The column of the last factor, or `columns` for the ones.
+    pub last: Vec<usize>,
+}
+
+/// The products of `columns` columns in the order of their degree. Products of one degree follow
+/// the order of their columns: `a, b, a^2, a b, b^2` for two. `Error::Domain` for a degree of 0,
+/// and `Error::Limit` for more than 65536 products.
+pub fn polynomial(columns: usize, which: Terms) -> Result<Polynomial, Error>
+    uses alloc
+    ensures match result {
+        Ok(p) => p.columns == columns,
+        Err(_) => true,
+    };
+
+example polynomial(2, Terms { degree: 2, distinct: true, ones: true }) == Ok(
+    Polynomial {
+        columns: 2,
+        terms: 4,
+        exponents: [0, 0, 1, 0, 0, 1, 1, 1],
+        parent: [0, 1, 2, 1],
+        last: [2, 0, 1, 1],
+    },
+);
+example polynomial(1, Terms { degree: 1, distinct: false, ones: false }) != Ok(
+    Polynomial { columns: 2, terms: 1, exponents: [1], parent: [0], last: [0] },
+);
+
+/// The name of product `t`, made from the names of the columns, such as `width height^2`. It is
+/// `1` for the ones. `Error::Shape` when there are not as many names as columns, and
+/// `Error::Domain` when there is no such product.
+pub fn term_name(p: &Polynomial, t: usize, names: &[Vec<u8>]) -> Result<Vec<u8>, Error>
+    uses alloc
+    ensures match result {
+        Ok(_) => names.len() == p.columns && t < p.terms,
+        Err(_) => true,
+    };
+
+example term_name(
+    Polynomial { columns: 1, terms: 1, exponents: [2], parent: [0], last: [0] },
+    0,
+    [[97]],
+) == Ok([97, 94, 50]);
+example term_name(
+    Polynomial { columns: 1, terms: 1, exponents: [2], parent: [0], last: [0] },
+    1,
+    [[97]],
+) != Ok([97]);

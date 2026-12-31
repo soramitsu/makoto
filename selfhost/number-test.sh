@@ -33,3 +33,41 @@ for compiler do
     done
 done
 echo 'Radix, digit separator, suffix and overflow controls passed.'
+
+# The decimal lexer and exact converter are also Makoto modules.
+here=$(CDPATH='' cd "$(dirname "$0")" && pwd)
+mkdir "$tmp/decimal"
+for unit in lex number; do
+    cp "$here/src/$unit.mkt" "$here/src/$unit.spec.mkt" "$tmp/decimal/"
+done
+for name in decimal-tokens decimal-bits; do
+    cp "$here/tests/$name.mkt" "$tmp/decimal/main.mkt"
+    sh "$here/input.sh" "$tmp/decimal" lex number >"$tmp/$name"
+done
+# Text-dependent refusals of the type readers have no closed contract.
+mkdir "$tmp/shapes"
+for unit in scan modules symbols tokens number emit lex; do
+    cp "$here/src/$unit.mkt" "$here/src/$unit.spec.mkt" "$tmp/shapes/"
+done
+cp "$here/tests/compiler-shapes.mkt" "$tmp/shapes/main.mkt"
+sh "$here/input.sh" "$tmp/shapes" scan modules symbols tokens number emit lex >"$tmp/compiler-shapes"
+cp "$here/tests/decimal-returns.mkt" "$tmp/decimal-returns"
+cp "$here/tests/decimal-locals.mkt" "$tmp/decimal-locals"
+for compiler do
+    for name in decimal-tokens decimal-bits compiler-shapes decimal-returns decimal-locals; do
+        "$compiler" <"$tmp/$name" >"$tmp/example.c"
+        "${CC:-cc}" -std=c11 -Werror=return-type -O0 "$tmp/example.c" -o "$tmp/example"
+        "$tmp/example" >"$tmp/out" 2>"$tmp/diag"
+        test ! -s "$tmp/out" && test ! -s "$tmp/diag" || exit 1
+    done
+    for literal in '1.0e' '1_.1' '1.0e-2_' '1.0f64a' '1.7976931348623159e308' '-1e9999'; do
+        printf 'fn value() -> f64 { %s } fn main() {}\n' "$literal" >"$tmp/bad"
+        rc=0
+        "$compiler" <"$tmp/bad" >"$tmp/unused" 2>"$tmp/diag" || rc=$?
+        if [ "$rc" != 1 ]; then
+            printf 'Expected rejection for %s, got %d\n' "$literal" "$rc" >&2
+            exit 1
+        fi
+    done
+done
+echo 'Decimal spelling, exact binary64 words, signed zero and overflow controls passed.'

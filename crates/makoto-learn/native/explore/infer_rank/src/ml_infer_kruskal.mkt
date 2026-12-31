@@ -1,0 +1,142 @@
+use ml_infer::{Caution, Effect, Kind, Reference, blank, options};
+use ml_infer_counts::wide;
+use ml_infer_groups::grouped;
+use ml_infer_tail::{chi_squared, put};
+use ml_real::NAN;
+use ml_stats_order::order;
+use ml_stats_sums::{ZERO, collect, difference, number, plain, settled};
+use ml_sum::{Pair, pair_div, pair_mul};
+use ml_vec::filled;
+
+const LIMIT: usize = 0x100000000;
+
+struct Ties {
+    cubes: u128,
+    tied: usize,
+}
+
+/// Put twice the rank of each value at its index in `out`. `places` sorts the values.
+fn double_ranks(v: &[f64], places: &[usize], out: &mut [u64]) -> Ties
+    ensures out.len() == old(out).len()
+{
+    let mut ties = Ties { cubes: 0, tied: 0 };
+    let n = places.len();
+    let mut lo: usize = 0;
+    for _group in 0..n {
+        if lo >= n {
+            break;
+        }
+        let x = at(&v, places[lo]);
+        let mut hi = lo + 1;
+        for k in lo + 1..n
+            invariant hi <= n
+            invariant lo < hi
+        {
+            if at(&v, places[k]) != x {
+                break;
+            }
+            hi = k + 1;
+        }
+        for k in lo..hi {
+            if k < places.len() {
+                let i = places[k];
+                if i < out.len() {
+                    out[i] = (lo +% hi +% 1) as% u64;
+                }
+            }
+        }
+        let t = hi -% lo;
+        if t > 1 {
+            let c = t as% u128;
+            ties.tied = ties.tied +% t;
+            ties.cubes = ties.cubes +% (c *% c *% c -% c);
+        }
+        lo = hi;
+    }
+    ties
+}
+
+fn at(v: &[f64], i: usize) -> f64 {
+    if i < v.len() { v[i] } else { 0.0 }
+}
+
+/// The sum over the groups of `(2 R - m (N + 1))^2 / m`, and the size of the least group.
+struct Between {
+    sum: Pair,
+    least: usize,
+}
+
+fn between(ranks: &[u64], starts: &[usize]) -> Between {
+    let n = ranks.len();
+    let mut s = Between { sum: ZERO, least: n };
+    for g in 0..starts.len() {
+        let lo = starts[g];
+        let hi = if g + 1 < starts.len() { starts[g + 1] } else { lo };
+        if lo < hi && hi <= ranks.len() {
+            let mut twice: u128 = 0;
+            for i in lo..hi {
+                twice = twice +% (ranks[i] as% u128);
+            }
+            let m = hi - lo;
+            let mean = (m as% u128) *% ((n as% u128) +% 1);
+            let d = wide(if twice > mean { twice -% mean } else { mean -% twice });
+            collect(&mut s.sum, pair_div(pair_mul(d, d), number(m)));
+            if m < s.least {
+                s.least = m;
+            }
+        }
+    }
+    s.sum = settled(s.sum);
+    s
+}
+
+fn judged(codes: &[usize], levels: usize, ys: &[f64], gaps: bool) -> Result<Test, Error>
+    uses alloc
+{
+    let g = grouped(&codes, levels, &ys, gaps)?;
+    let n = g.values.len();
+    if n >= LIMIT {
+        return Err(Error::Limit);
+    }
+    if g.groups < 2 {
+        return Err(Error::Domain);
+    }
+    let places = order(&g.values)?;
+    let mut ranks = filled(n, 0u64)?;
+    let ties = double_ranks(&g.values, &places, &mut ranks);
+    let b = between(&ranks, &g.starts);
+    let size = n as% u128;
+    // `N^3 - N` less the ties. It is 0 when all values are equal.
+    let spare = size *% size *% size -% size -% ties.cubes;
+    if spare == 0 {
+        return Err(Error::Domain);
+    }
+    // `H = 3 (N - 1) sum / (N^3 - N - ties)`.
+    let h = pair_div(pair_mul(b.sum, wide(3 *% (size -% 1))), wide(spare));
+    let df = (g.groups -% 1) as% f64;
+    let mut r = blank(Kind::KruskalWallis, options());
+    r.level = NAN;
+    r.reference = Reference::ChiSquared;
+    r.statistic = h.hi + h.lo;
+    r.df = df;
+    put(&mut r, chi_squared(h, df));
+    let share = pair_div(pair_mul(b.sum, plain(3.0)), wide(spare));
+    r.effect = share.hi + share.lo;
+    r.effect_kind = Effect::EpsilonSquared;
+    r.first = n;
+    r.groups = g.groups;
+    r.missing = g.missing;
+    r.tied = ties.tied;
+    if b.least < 5 {
+        r.caution = Caution::SmallSample;
+    }
+    Ok(r)
+}
+
+pub fn kruskal_wallis(codes: &[usize], levels: usize, ys: &[f64]) -> Result<Test, Error> {
+    judged(&codes, levels, &ys, false)
+}
+
+pub fn kruskal_wallis_present(codes: &[usize], levels: usize, ys: &[f64]) -> Result<Test, Error> {
+    judged(&codes, levels, &ys, true)
+}

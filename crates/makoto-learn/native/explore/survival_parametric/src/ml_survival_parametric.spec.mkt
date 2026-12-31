@@ -1,0 +1,147 @@
+use ml_aft_shapes::Life;
+use ml_aft_table::Spans;
+use ml_error::Error;
+use ml_infer::Test;
+use ml_matrix::{Matrix, shaped};
+use ml_model_basis::{Basis, based};
+use ml_model_glm::Separation;
+use ml_survival_sample::Sample;
+
+/// Accelerated failure time models: the logarithm of the time until the event is `x b + s e`, where
+/// the error `e` has the distribution that `Life` names. A coefficient `b` multiplies every time by
+/// `exp(b)`: above 0 the event comes later. This is the opposite direction to that of a hazard ratio.
+///
+/// Times may be known exactly, only from below (cut off), only from above, or to lie between two.
+/// The chance of being cut off must not depend on what the event time would have been.
+///
+/// The design needs a column of ones for a location, as `ml_matrix_parts::with_ones` adds it.
+
+/// The spans of a sample: exact where the event was seen, and infinite above where it was cut off.
+/// `Error::Domain` for a sample against the rules, and with late entry, which is not supported here.
+pub fn spans(s: &Sample) -> Result<Spans, Error>
+    uses alloc;
+
+#[derive(Copy)]
+pub struct ParametricOptions {
+    pub life: Life,
+    /// The fit ends when a step would change no parameter by more than this share of its standard
+    /// error. That step is still taken. A number below 1e-13 counts as 1e-13.
+    pub tolerance: f64,
+    /// The most iterations. For separated data it holds for each of the fits in turn.
+    pub limit: usize,
+    /// A column of which less than this share is left after the columns before it is aliased.
+    /// `None` stands for `ml_linalg::rank_tolerance` of the design.
+    pub dependence: Option<f64>,
+}
+
+/// The tolerance 1e-10 and at most 100 iterations.
+pub fn parametric_options(life: Life) -> ParametricOptions;
+
+#[derive(Copy)]
+pub struct ParametricStatistics {
+    /// The rows that say something and have a positive weight, and how many of them are of each kind.
+    pub observations: usize,
+    pub exact: usize,
+    /// Cut off: the event came later.
+    pub after: usize,
+    /// The event came before a time.
+    pub before: usize,
+    pub between: usize,
+    /// The number of independent columns, and of parameters with the scale.
+    pub rank: usize,
+    pub parameters: usize,
+    /// The logarithm of the likelihood of the times, with the density for those that are exact.
+    pub likelihood: f64,
+    /// The same with the column of ones alone. NaN when the columns do not give a constant.
+    pub null_likelihood: f64,
+    /// `2 parameters - 2 likelihood`, and `parameters ln(sum of weights) - 2 likelihood`.
+    pub aic: f64,
+    pub bic: f64,
+}
+
+/// A fitted model for `n` rows and `p` predictors. All numbers are in the units of the caller.
+pub struct Parametric {
+    pub life: Life,
+    /// NaN for a column that depends on others, and for one that is not determined once a separation
+    /// was taken into account. Infinite when the likelihood rises for ever along it.
+    pub coefficients: Vec<f64>,
+    /// From the inverse of the second derivatives of the likelihood at the maximum. NaN where the
+    /// coefficient is not finite.
+    pub errors: Vec<f64>,
+    /// `coefficients / errors`.
+    pub ratios: Vec<f64>,
+    /// The scale `s`, 1 for `Life::Exponential`. The shape of a Weibull distribution is `1 / s`.
+    pub scale: f64,
+    /// The standard error of `ln s`, and 0 for `Life::Exponential`.
+    pub scale_error: f64,
+    pub kept: Vec<usize>,
+    pub aliased: Vec<usize>,
+    /// Row `i` gives column `aliased[i]` from the columns in `kept`.
+    pub aliases: Matrix,
+    /// The last fit. Without a separation it has the same columns and coefficients.
+    pub basis: Basis,
+    /// `R` with `R R'` the covariance of the coefficients of `basis.kept` and of `ln s`, which has
+    /// the last row. Any factor of the same covariance represents the same uncertainty.
+    pub root: Matrix,
+    /// A refined fit keeps the residuals of the rounded coefficients in the order
+    /// of `basis.kept`, followed by ln(internal scale / scale). Empty otherwise.
+    /// Clear these digits if replacing point estimates by hand.
+    pub rounding: Vec<f64>,
+    /// Difference of the low parts of the fitted and constant log likelihoods.
+    /// Set this to zero if replacing the reported likelihoods by hand.
+    pub overall_rounding: f64,
+    /// `x b` for each row, the location of the logarithm of its time. Infinite for a row that a
+    /// separation moves, and NaN for one that the fit does not determine.
+    pub linear: Vec<f64>,
+    pub statistics: ParametricStatistics,
+    pub dependence: f64,
+    pub separation: Separation,
+    /// False when the iterations ran out, and when the likelihood is so flat about its maximum that
+    /// doubles do not show where it is. Then the numbers above are not to be used.
+    pub converged: bool,
+    pub iterations: usize,
+    pub halvings: usize,
+}
+
+/// The parts of `f` belong to `p` predictors.
+pub spec fn fitted(f: Parametric, p: int) -> bool {
+    f.coefficients.len() == p
+        && f.errors.len() == p
+        && f.ratios.len() == p
+        && based(f.basis, p)
+        && shaped(f.root, f.basis.kept.len() + 1, f.root.cols as int)
+}
+
+pub fn is_fitted(f: &Parametric) -> bool
+    ensures result == fitted(f, f.coefficients.len());
+
+/// Fit the model.
+///
+/// `Error::Shape` when lengths differ. `Error::Domain` for spans against the rules of
+/// `ml_aft_table::observations`, for a predictor that is not finite, without an observation, and when
+/// the likelihood has no maximum in the scale: exact times that the predictors give without a rest,
+/// intervals that they separate, times that are all bounds at one time, and bounds of which the
+/// later ones have the fewer events.
+pub fn parametric(design: &Matrix, s: &Spans, o: &ParametricOptions) -> Result<Parametric, Error>
+    uses alloc
+    ensures match result {
+        Ok(f) => fitted(f, design.cols as int) && f.linear.len() == design.rows,
+        Err(_) => true,
+    };
+
+/// Twice the difference between the likelihood and that of the column of ones alone, against the
+/// chi-squared distribution. Subtract before rounding the two likelihoods to binary64.
+/// `Error::Domain` without a constant or another column.
+pub fn overall(f: &Parametric) -> Result<Test, Error>;
+
+/// Wald's test that the coefficients of `columns` are 0, given the others in the model. For one column
+/// the effect is its acceleration factor `exp(b)`: the times are longer by this factor for a
+/// difference of 1. It has an interval for `level`. The errors are those of `ml_survival_term`.
+pub fn term(f: &Parametric, columns: &[usize], level: f64) -> Result<Test, Error>
+    uses alloc;
+
+/// Twice the difference of the likelihoods of two models of one family for the same observations,
+/// where the columns of `small` are combinations of those of `large`. `Life::Exponential` is also
+/// nested in `Life::Weibull`. The caller answers for the columns. `Error::Domain` when `large` has no
+/// more parameters, when one did not converge, and for other families or observations.
+pub fn nested(small: &Parametric, large: &Parametric) -> Result<Test, Error>;

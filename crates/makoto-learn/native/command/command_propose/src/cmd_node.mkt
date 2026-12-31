@@ -1,0 +1,250 @@
+use cmd_tree::{is, is_list, next, part, place, stop};
+use ml_text::{equal, is_digit, is_letter};
+use ml_vec::push;
+
+/// Whether `s` holds the byte `b`.
+fn holds(s: &[u8], b: u8) -> bool {
+    for x in &s {
+        if x == b {
+            return true;
+        }
+    }
+    false
+}
+
+/// Whether the literal `s`, which starts with a digit, is a float. The suffix of an integer has
+/// no `e` after a digit and no `f`.
+fn is_float(s: &[u8]) -> bool {
+    if s.len() < 2 || (s[0] == 48 && s[1] == 120) {
+        return false;
+    }
+    for i in 1..s.len() {
+        if s[i] == 46 || s[i] == 102 || (s[i] == 101 && is_digit(s[i - 1])) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Whether `s` is a bound of an integer type, as in `u8::MAX`.
+fn is_bound(s: &[u8]) -> bool {
+    if s.len() < 7 || (s[0] != 105 && s[0] != 117) {
+        return false;
+    }
+    let at = s.len() - 5;
+    if !equal(&s[at..], "::MAX") && !equal(&s[at..], "::MIN") {
+        return false;
+    }
+    if equal(&s[1..at], "size") {
+        return true;
+    }
+    for i in 1..at {
+        if !is_digit(s[i]) {
+            return false;
+        }
+    }
+    true
+}
+
+fn atom(s: &[u8]) -> Form {
+    if s.len() == 0 {
+        return Form::Other;
+    }
+    if is_digit(s[0]) {
+        return if is_float(&s) { Form::Other } else { Form::Integer };
+    }
+    if equal(&s, "true") || equal(&s, "false") {
+        return Form::Truth;
+    }
+    if equal(&s, "None") {
+        return Form::Nothing;
+    }
+    let known = equal(&s, "unreachable") || equal(&s, "result") || equal(&s, "self");
+    let named = is_letter(s[0]) || (s[0] == 95 && s.len() > 1);
+    if !named || known || is_bound(&s) || holds(&s, 34) || holds(&s, 40) {
+        return Form::Other;
+    }
+    Form::Name
+}
+
+fn is_binary(s: &[u8]) -> bool {
+    if s.len() == 0 || s.len() > 4 || is_letter(s[0]) || s[0] == 95 {
+        return false;
+    }
+    // Lists with a mark for their head that are not operators.
+    !(equal(&s, ".")
+        || equal(&s, "?")
+        || equal(&s, "@")
+        || equal(&s, ":")
+        || equal(&s, "=>")
+        || equal(&s, "..")
+        || equal(&s, "..=")
+        || equal(&s, "&mut"))
+}
+
+/// Whether `s` is a compound assignment.
+fn is_update(s: &[u8]) -> bool {
+    if s.len() < 2 || s.len() > 3 || s[s.len() - 1] != 61 {
+        return false;
+    }
+    if s.len() == 3 {
+        return (s[0] == 60 && s[1] == 60) || (s[0] == 62 && s[1] == 62);
+    }
+    holds("+-*/%&|^", s[0])
+}
+
+fn list(s: &[u8], parts: usize) -> Form {
+    if equal(&s, ".") {
+        Form::Field
+    } else if equal(&s, "call") {
+        Form::Call
+    } else if equal(&s, "match") {
+        Form::Match
+    } else if equal(&s, "if") {
+        Form::If
+    } else if equal(&s, "block") {
+        Form::Block
+    } else if equal(&s, "let") {
+        Form::Let
+    } else if equal(&s, "expr") || equal(&s, "expr-nosemi") {
+        Form::Expression
+    } else if equal(&s, "return") {
+        Form::Return
+    } else if equal(&s, "=") {
+        Form::Assign
+    } else if is_update(&s) {
+        Form::Update
+    } else if equal(&s, "&") && parts == 1 {
+        Form::Borrow
+    } else if parts == 2 && is_binary(&s) {
+        Form::Binary
+    } else {
+        Form::Other
+    }
+}
+
+/// The number of parts of node `i`, counted up to 3.
+fn parts(t: &Tree, i: usize) -> usize {
+    let mut count: usize = 0;
+    let end = stop(&t, i);
+    let mut k = i;
+    while count < 3
+        invariant count <= 3
+        decreases 3 - count
+    {
+        if k >= end {
+            return count;
+        }
+        k = if count == 0 { k + 1 } else { next(&t, k) };
+        if k >= end {
+            return count;
+        }
+        count += 1;
+    }
+    count
+}
+
+pub fn form(t: &Tree, i: usize) -> Form {
+    if i >= t.nodes.len() {
+        return Form::Other;
+    }
+    let x = t.nodes[i].word;
+    if x.start > x.end || x.end > t.bytes.len() {
+        return Form::Other;
+    }
+    if t.nodes[i].list {
+        list(&t.bytes[x.start..x.end], parts(&t, i))
+    } else {
+        atom(&t.bytes[x.start..x.end])
+    }
+}
+
+pub fn first(t: &Tree, i: usize) -> Option<usize> {
+    let end = stop(&t, i);
+    if i < end && end - i > 1 { Some(i + 1) } else { None }
+}
+
+pub fn following(t: &Tree, i: usize, k: usize) -> Option<usize> {
+    let end = stop(&t, i);
+    if k >= end {
+        return None;
+    }
+    let n = next(&t, k);
+    if n < end { Some(n) } else { None }
+}
+
+pub fn span(t: &Tree, i: usize, source: &[u8]) -> Span {
+    let at = place(&t, i);
+    if at.start <= at.end && at.end <= source.len() { at } else { Span { start: 0, end: 0 } }
+}
+
+pub fn body(t: &Tree, i: usize) -> Result<Body, Error> {
+    let mut statements: Vec<usize> = vec_new();
+    let mut tail: Option<usize> = None;
+    let end = stop(&t, i);
+    if i < end {
+        let mut k = i + 1;
+        while k < end
+            invariant end <= t.nodes.len()
+            decreases end - k
+        {
+            if is(&t, k, "tail") && is_list(&t, k) {
+                tail = first(&t, k);
+            } else {
+                let added = push(&mut statements, k);
+                match added {
+                    Ok(_) => {}
+                    Err(_) => {
+                        return Err(Error::Memory);
+                    }
+                }
+            }
+            k = next(&t, k);
+        }
+    }
+    Ok(Body { statements: statements, tail: tail })
+}
+
+pub fn definition(t: &Tree, f: usize) -> Option<usize> {
+    match part(&t, f, "body") {
+        Some(k) => first(&t, k),
+        None => None,
+    }
+}
+
+pub fn branch(t: &Tree, i: usize) -> Option<Branch> {
+    if form(&t, i) != Form::If {
+        return None;
+    }
+    let start = match first(&t, i) {
+        Some(k) => k,
+        None => {
+            return None;
+        }
+    };
+    let pattern = is(&t, start, "let") && is_list(&t, start);
+    let mut condition = start;
+    if pattern {
+        condition = match following(&t, i, start) {
+            Some(k) => k,
+            None => {
+                return None;
+            }
+        };
+    }
+    let block = match following(&t, i, condition) {
+        Some(k) => k,
+        None => {
+            return None;
+        }
+    };
+    let otherwise = match following(&t, i, block) {
+        Some(k) => first(&t, k),
+        None => None,
+    };
+    Some(Branch { pattern: pattern, condition: condition, block: block, otherwise: otherwise })
+}
+
+pub fn returned(t: &Tree, i: usize) -> Option<usize> {
+    if form(&t, i) == Form::Return { first(&t, i) } else { None }
+}

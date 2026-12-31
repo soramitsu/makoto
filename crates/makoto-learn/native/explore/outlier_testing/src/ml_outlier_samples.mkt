@@ -1,0 +1,97 @@
+use ml_draw::{exponential, normal, uniform};
+use ml_random::below;
+use ml_real::{LARGEST, NAN, ldexp};
+use ml_vec::filled;
+
+pub fn pick(r: &mut Rng, n: usize) -> usize {
+    if n == 0 {
+        return 0;
+    }
+    let k = below(&mut r, n as u64);
+    k as usize
+}
+
+/// A whole number below `n` as a real one.
+fn whole(r: &mut Rng, n: usize) -> f64 {
+    let k = pick(&mut r, n);
+    k as% f64
+}
+
+fn one(kind: usize, i: usize, before: f64, level: f64, r: &mut Rng) -> f64 {
+    if kind == 1 {
+        let k = whole(&mut r, 6);
+        return k;
+    }
+    if kind == 3 {
+        return level;
+    }
+    if kind == 7 {
+        let k = whole(&mut r, 10);
+        return 1e15 + k;
+    }
+    if kind == 8 {
+        let e = exponential(&mut r);
+        return e;
+    }
+    if kind == 9 {
+        let k = whole(&mut r, 40);
+        return k / 10.0;
+    }
+    if kind == 10 {
+        let k = whole(&mut r, 9);
+        return if i % 2 == 1 { 0.0 - before } else { k };
+    }
+    if kind == 11 {
+        let u = uniform(&mut r);
+        return LARGEST * (2.0 * (u - 0.5));
+    }
+    let x = normal(&mut r);
+    let k = pick(&mut r, 30);
+    if kind == 2 && k < 2 {
+        return 20.0 * x;
+    }
+    if kind == 4 && k >= 10 {
+        return 0.0;
+    }
+    if kind == 5 {
+        return ldexp(x, 1000);
+    }
+    if kind == 6 {
+        return ldexp(x, -1060);
+    }
+    if kind == 12 && k < 12 {
+        return 100.0 + x;
+    }
+    x
+}
+
+fn fill_kind(kind: usize, xs: &mut [f64], r: &mut Rng)
+    ensures xs.len() == old(xs).len()
+{
+    let level = normal(&mut r);
+    let mut before = 0.0;
+    for i in 0..xs.len()
+        invariant xs.len() == old(xs).len()
+    {
+        let x = one(kind, i, before, level, &mut r);
+        xs[i] = x;
+        before = x;
+    }
+}
+
+pub fn column(kind: usize, n: usize, r: &mut Rng) -> Result<Vec<f64>, Error> {
+    let mut v = filled(n, 0.0)?;
+    fill_kind(kind, &mut v, &mut r);
+    Ok(v)
+}
+
+pub fn punch(xs: &mut [f64], rate: usize, r: &mut Rng) {
+    for i in 0..xs.len()
+        invariant xs.len() == old(xs).len()
+    {
+        let k = pick(&mut r, rate);
+        if k == 0 {
+            xs[i] = NAN;
+        }
+    }
+}

@@ -1,0 +1,183 @@
+use learn_failure::{plain, put};
+use learn_graph_layer::copied;
+use ml_error::Error;
+
+pub fn bias(j: usize) -> i32 {
+    if j == 0 {
+        return -255;
+    }
+    if j >= 16 {
+        return 255;
+    }
+    32 * ((j as% i32) - 8)
+}
+
+fn layer_cost(l: Layer) -> i32 {
+    let a: i32 = if l.own != 0 { 1 } else { 0 };
+    let b: i32 = if l.own > 1 || l.own < -1 { 1 } else { 0 };
+    let c: i32 = if l.incoming != 1 { 1 } else { 0 };
+    let d: i32 = if l.bias != 0 { 1 } else { 0 };
+    a +% b +% c +% d
+}
+
+pub fn cost(layers: &[Layer]) -> i32 {
+    let mut sum: i32 = 0;
+    for i in 0..layers.len()
+        invariant layers.len() == 0 ==> sum == 0
+    {
+        sum = sum +% layer_cost(layers[i]);
+    }
+    sum
+}
+
+pub fn before(a: &[Layer], b: &[Layer]) -> bool {
+    for i in 0..a.len() {
+        if i >= b.len() {
+            return false;
+        }
+        if a[i].before(b[i]) {
+            return true;
+        }
+        if b[i].before(a[i]) {
+            return false;
+        }
+    }
+    a.len() < b.len()
+}
+
+fn pass(own: i32) -> Layer {
+    Layer { own: own, incoming: 1, bias: 0 }
+}
+
+/// Add up incoming states with one weight of the old state up to `split`, and with the other
+/// one after it.
+fn switched(n: usize, split: usize, first: i32) -> Result<Vec<Layer>, Failure>
+    uses alloc
+{
+    let mut out: Vec<Layer> = vec_new();
+    for i in 0..n {
+        put(&mut out, pass(if i < split { first } else { 1 -% first }))?;
+    }
+    Ok(out)
+}
+
+fn alternating(n: usize, first: i32) -> Result<Vec<Layer>, Failure>
+    uses alloc
+{
+    let mut out: Vec<Layer> = vec_new();
+    for i in 0..n {
+        put(&mut out, pass(if i % 2 == 0 { first } else { 1 -% first }))?;
+    }
+    Ok(out)
+}
+
+/// Insert a list at its place unless it is there.
+fn insert(paths: &mut Vec<Vec<Layer>>, layers: Vec<Layer>) -> Result<(), Failure>
+    uses alloc
+{
+    let mut low: usize = 0;
+    let mut high: usize = paths.len();
+    while low < high
+        invariant high <= paths.len()
+        decreases high - low
+    {
+        let middle: usize = low + (high - low) / 2;
+        if before(&paths[middle], &layers) {
+            low = middle + 1;
+        } else {
+            high = middle;
+        }
+    }
+    if low < paths.len() {
+        if !before(&layers, &paths[low]) {
+            return Ok(());
+        }
+    }
+    put(&mut paths, layers)?;
+    let mut k: usize = paths.len() - 1;
+    while k > low
+        invariant k < paths.len()
+        decreases k
+    {
+        swap(&mut paths, k);
+        k = k - 1;
+    }
+    Ok(())
+}
+
+/// Swap the lists `k - 1` and `k`.
+fn swap(paths: &mut [Vec<Layer>], k: usize) {
+    if k > 0 && k < paths.len() {
+        let moved = mem_replace(&mut paths[k], vec_new());
+        let other = mem_replace(&mut paths[k - 1], moved);
+        let nothing = mem_replace(&mut paths[k], other);
+    }
+}
+
+/// Insert constant and alternating propagation, plus every
+/// possible single switch between an incoming-only and a residual
+/// layer. This covers every binary prefix through depth four. Beyond
+/// that the extra paths grow linearly instead of doubling at each hop.
+fn insert_passes(paths: &mut Vec<Vec<Layer>>, n: usize) -> Result<(), Failure>
+    uses alloc
+{
+    for first in 0..2i32 {
+        for split in 0..n {
+            insert(&mut paths, switched(n, split, first)?)?;
+        }
+        insert(&mut paths, alternating(n, first)?)?;
+    }
+    Ok(())
+}
+
+fn insert_all(paths: &mut Vec<Vec<Layer>>, others: &[Vec<Layer>]) -> Result<(), Failure>
+    uses alloc
+{
+    for i in 0..others.len() {
+        insert(&mut paths, copied(&others[i])?)?;
+    }
+    Ok(())
+}
+
+pub fn seeds(previous: &[Vec<Layer>], depth: usize) -> Result<Vec<Vec<Layer>>, Failure> {
+    let mut paths: Vec<Vec<Layer>> = vec_new();
+    insert_all(&mut paths, &previous)?;
+    insert_passes(&mut paths, if depth == 0 { 0 } else { depth - 1 })?;
+    // Also keep all signed unit directions from the first layer. This lets
+    // the second hop discover a threshold that affects only non-root nodes.
+    if depth == 2 {
+        insert_units(&mut paths)?;
+    }
+    if paths.len() == 0 {
+        return Err(plain(Error::Shape));
+    }
+    Ok(paths)
+}
+
+fn insert_units(paths: &mut Vec<Vec<Layer>>) -> Result<(), Failure>
+    uses alloc
+{
+    unit(&mut paths, -1)?;
+    unit(&mut paths, 0)?;
+    unit(&mut paths, 1)
+}
+
+/// Insert every single layer with this weight of the old state and a message weight of one or
+/// minus one.
+fn unit(paths: &mut Vec<Vec<Layer>>, own: i32) -> Result<(), Failure>
+    uses alloc
+{
+    for j in 0..17usize {
+        insert(&mut paths, single(own, -1, bias(j))?)?;
+        insert(&mut paths, single(own, 1, bias(j))?)?;
+    }
+    Ok(())
+}
+
+fn single(own: i32, incoming: i32, bias: i32) -> Result<Vec<Layer>, Failure>
+    uses alloc
+{
+    let mut out: Vec<Layer> = vec_new();
+    put(&mut out, Layer { own: own, incoming: incoming, bias: bias })?;
+    Ok(out)
+}

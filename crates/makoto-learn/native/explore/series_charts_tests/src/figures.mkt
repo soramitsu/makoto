@@ -1,0 +1,534 @@
+use ml_charts_record::{record_codes, record_numbers};
+use ml_charts_samples::{Look, look, roomy};
+use ml_draw::{normal, uniform};
+use ml_exp::exp;
+use ml_plot_theme::{column, greyscale, page, talk};
+use ml_random::{Rng, seeded};
+use ml_real::NAN;
+use ml_series_change::{Rule, Segments, best_segments, noise_deviation, penalty};
+use ml_series_chart_course::{change_chart, changes_on, decomposition, forecast_chart, forecasts_on};
+use ml_series_chart_cycles::{season_chart, season_on, spectrum_chart, spectrum_on};
+use ml_series_chart_memory::{autocorrelation_on, correlogram, lag_chart};
+use ml_series_chart_parts::{SeriesChart, series_chart};
+use ml_series_forecast::{Forecast, forecast};
+use ml_series_parted::Parted;
+use ml_series_periods::{Cycle, Noise, cycles};
+use ml_series_portmanteau::Band;
+use ml_series_segments::Shift;
+use ml_series_smoothing::{Parts, Slope, fit_smoothing};
+use ml_series_spectrum::{Spectrum, Trend, averaged, halves, periodogram, smoothed};
+use ml_series_stl::{Season, advised, several, stl};
+use ml_series_tapers::Taper;
+use ml_trig::sin;
+use ml_vec::{copied, push};
+
+const TURN: f64 = 6.283185307179586;
+
+// Series
+
+/// A level that rises and bends, a season that is no sine wave, and noise.
+fn seasonal(n: usize, period: usize, noise: f64, g: &mut Rng) -> Result<Vec<f64>, Error>
+    uses alloc
+{
+    let mut out: Vec<f64> = vec_new();
+    if period == 0 {
+        return Err(Error::Domain);
+    }
+    let p = period as% f64;
+    for i in 0..n {
+        let t = i as% f64;
+        let u = (i % period) as% f64 / p;
+        let season = 6.0 * sin(TURN * u) + 3.0 * sin(2.0 * TURN * u + 1.0);
+        let trend = 50.0 + 0.12 * t + 5.0 * sin(TURN * t / (0.9 * n as% f64));
+        let e = normal(&mut g);
+        push(&mut out, trend + season + noise * e)?;
+    }
+    Ok(out)
+}
+
+fn autoregression(n: usize, a: f64, g: &mut Rng) -> Result<Vec<f64>, Error>
+    uses alloc
+{
+    let mut out: Vec<f64> = vec_new();
+    let mut x = 0.0;
+    for i in 0..n +% 50 {
+        let e = normal(&mut g);
+        x = a * x + e;
+        if i >= 50 {
+            push(&mut out, x)?;
+        }
+    }
+    Ok(out)
+}
+
+/// Take away a share of the values.
+fn pierce(xs: &mut [f64], share: f64, g: &mut Rng)
+    ensures xs.len() == old(xs).len()
+{
+    for i in 0..xs.len()
+        invariant xs.len() == old(xs).len()
+    {
+        let u = uniform(&mut g);
+        if u < share {
+            put(&mut xs, i, NAN);
+        }
+    }
+}
+
+/// `xs[i] = xs[i] - ys[i]`.
+fn subtract(xs: &mut [f64], ys: &[f64]) {
+    for i in 0..xs.len() {
+        if i < ys.len() {
+            xs[i] = xs[i] - ys[i];
+        }
+    }
+}
+
+fn scale(xs: &mut [f64], factor: f64) {
+    for i in 0..xs.len() {
+        xs[i] = factor * xs[i];
+    }
+}
+
+/// Put zeros into gaps.
+fn fill(xs: &mut [f64]) {
+    for i in 0..xs.len() {
+        if xs[i] != xs[i] {
+            xs[i] = 0.0;
+        }
+    }
+}
+
+fn add_waves(xs: &mut [f64]) {
+    for i in 0..xs.len() {
+        let t = i as% f64;
+        xs[i] = xs[i] + 1.5 * sin(TURN * t / 24.0) + 0.9 * sin(TURN * t / 7.3 + 1.0);
+    }
+}
+
+fn put(xs: &mut [f64], i: usize, x: f64)
+    ensures xs.len() == old(xs).len()
+{
+    if i < xs.len() {
+        xs[i] = x;
+    }
+}
+
+/// Months of twelve years from January 2001 on, with a gap and three outliers.
+fn monthly() -> Result<Vec<f64>, Error>
+    uses alloc
+{
+    let mut g = seeded(21);
+    let mut xs = seasonal(144, 12, 0.8, &mut g)?;
+    for i in 70..76usize {
+        put(&mut xs, i, NAN);
+    }
+    put(&mut xs, 30, 78.0);
+    put(&mut xs, 101, 45.0);
+    put(&mut xs, 120, 90.0);
+    Ok(xs)
+}
+
+fn yearly() -> SeriesChart {
+    let mut o = series_chart();
+    o.start = 2001.0;
+    o.step = 1.0 / 12.0;
+    o
+}
+
+fn months() -> Result<Vec<Vec<u8>>, Error>
+    uses alloc
+{
+    let text = b"JanFebMarAprMayJunJulAugSepOctNovDec";
+    let mut out: Vec<Vec<u8>> = vec_new();
+    for k in 0..12usize {
+        let mut one: Vec<u8> = vec_new();
+        for i in 0..3usize {
+            let at = 3 *% k +% i;
+            if at < text.len() {
+                push(&mut one, text[at])?;
+            }
+        }
+        push(&mut out, one)?;
+    }
+    Ok(out)
+}
+
+// Records of what the figures were given
+
+fn keep_parts(b: &mut Buffer, xs: &[f64], p: &Parted) -> Result<(), Error>
+    uses alloc
+{
+    record_numbers(&mut b, "x", &xs);
+    record_numbers(&mut b, "trend", &p.trend);
+    for k in 0..p.seasons.len() {
+        if k == 0 {
+            record_numbers(&mut b, "season0", &p.seasons[k]);
+        } else {
+            record_numbers(&mut b, "season1", &p.seasons[k]);
+        }
+    }
+    record_numbers(&mut b, "rest", &p.rest);
+    record_numbers(&mut b, "weights", &p.weights);
+    record_codes(&mut b, "periods", &p.periods);
+    Ok(())
+}
+
+fn keep_segments(b: &mut Buffer, xs: &[f64], s: &Segments) -> Result<(), Error>
+    uses alloc
+{
+    let mut starts: Vec<usize> = vec_new();
+    for k in 0..s.segments.len() {
+        push(&mut starts, s.segments[k].start)?;
+    }
+    record_numbers(&mut b, "x", &xs);
+    record_codes(&mut b, "starts", &starts);
+    Ok(())
+}
+
+fn keep_forecast(b: &mut Buffer, xs: &[f64], f: &Forecast)
+    uses alloc
+{
+    record_numbers(&mut b, "x", &xs);
+    record_numbers(&mut b, "middle", &f.middle);
+    record_numbers(&mut b, "low", &f.low);
+    record_numbers(&mut b, "high", &f.high);
+}
+
+fn keep_spectrum(b: &mut Buffer, s: &Spectrum, peaks: &[Cycle]) -> Result<(), Error>
+    uses alloc
+{
+    let mut periods: Vec<f64> = vec_new();
+    for k in 0..peaks.len() {
+        push(&mut periods, peaks[k].period)?;
+    }
+    record_numbers(&mut b, "frequencies", &s.frequencies);
+    record_numbers(&mut b, "power", &s.power);
+    record_numbers(&mut b, "peaks", &periods);
+    let df = [s.df];
+    record_numbers(&mut b, "df", &df);
+    Ok(())
+}
+
+// Figures
+
+fn robust(b: &mut Buffer) -> Result<Figure, Error>
+    uses alloc
+{
+    let xs = monthly()?;
+    let p = stl(&xs, 12, advised(12, Season::Fixed, true))?;
+    keep_parts(&mut b, &xs, &p)?;
+    decomposition(&xs, &p, "Output (t)", "Year", yearly())
+}
+
+fn factors(b: &mut Buffer) -> Result<Figure, Error>
+    uses alloc
+{
+    let mut g = seeded(22);
+    let mut xs: Vec<f64> = vec_new();
+    for i in 0..120usize {
+        let season = 0.25 * sin(TURN * (i % 12) as% f64 / 12.0);
+        let e = normal(&mut g);
+        push(&mut xs, exp(4.0 + 0.015 * i as% f64 + season + 0.05 * e))?;
+    }
+    let mut c = advised(12, Season::Span(9), false);
+    c.product = true;
+    let p = stl(&xs, 12, c)?;
+    keep_parts(&mut b, &xs, &p)?;
+    decomposition(&xs, &p, "Passengers (thousands)", "Year", yearly())
+}
+
+/// Hours of six weeks with a season of a day and one of a week.
+fn hourly(b: &mut Buffer) -> Result<Figure, Error>
+    uses alloc
+{
+    let mut g = seeded(23);
+    let mut xs: Vec<f64> = vec_new();
+    for i in 0..1008usize {
+        let day = 3.0 * sin(TURN * (i % 24) as% f64 / 24.0);
+        let week = if i / 24 % 7 >= 5 { -4.0 } else { 1.6 };
+        let e = normal(&mut g);
+        push(&mut xs, 20.0 + 0.004 * i as% f64 + day + week + 0.6 * e)?;
+    }
+    let periods = [24usize, 168];
+    let p = several(&xs, &periods, Season::Fixed, false, 2)?;
+    keep_parts(&mut b, &xs, &p)?;
+    let mut o = series_chart();
+    o.theme = page();
+    o.theme.height = 0.7 * o.theme.height;
+    o.step = 1.0 / 24.0;
+    decomposition(&xs, &p, "Load (MW)", "Day", o)
+}
+
+fn memory(assumed: Band, holes: bool, o: SeriesChart, b: &mut Buffer) -> Result<Figure, Error>
+    uses alloc
+{
+    let mut g = seeded(24);
+    let mut xs = autoregression(200, 0.7, &mut g)?;
+    if holes {
+        pierce(&mut xs, 0.15, &mut g);
+    }
+    record_numbers(&mut b, "x", &xs);
+    correlogram(&xs, 0, 0.95, assumed, o)
+}
+
+fn two_cycles(n: usize) -> Result<Vec<f64>, Error>
+    uses alloc
+{
+    let mut g = seeded(25);
+    let mut xs = autoregression(n, 0.5, &mut g)?;
+    add_waves(&mut xs);
+    Ok(xs)
+}
+
+fn raw_spectrum(b: &mut Buffer) -> Result<Figure, Error>
+    uses alloc
+{
+    let xs = two_cycles(480)?;
+    let c = cycles(&xs, Noise::Local(12), 0.01, 4)?;
+    let s = periodogram(&xs, Taper::Hann, Trend::Mean)?;
+    keep_spectrum(&mut b, &s, &c.found)?;
+    spectrum_chart(&s, &c.found, 0.95, series_chart())
+}
+
+fn even_spectrum(b: &mut Buffer) -> Result<Figure, Error>
+    uses alloc
+{
+    let xs = two_cycles(4096)?;
+    let s = averaged(&xs, halves(512), Taper::Hann, Trend::Mean)?;
+    let none: Vec<Cycle> = vec_new();
+    keep_spectrum(&mut b, &s, &none)?;
+    let mut o = series_chart();
+    o.step = 0.5;
+    spectrum_chart(&s, &none, 0.95, o)
+}
+
+fn steps(n: usize) -> Result<Vec<f64>, Error>
+    uses alloc
+{
+    let mut g = seeded(26);
+    let mut xs: Vec<f64> = vec_new();
+    for i in 0..n {
+        let k = 5 *% i / n;
+        let mean = if k == 1 || k == 4 { 4.0 } else { if k == 2 { 1.0 } else { 0.0 } };
+        let size = if k == 2 { 2.5 } else { 0.8 };
+        let e = normal(&mut g);
+        push(&mut xs, mean + size * e)?;
+    }
+    Ok(xs)
+}
+
+fn segments_of(xs: &[f64], shift: Shift) -> Result<Segments, Error>
+    uses alloc
+{
+    best_segments(&xs, shift, penalty(Rule::Schwarz, shift, xs.len()), 8)
+}
+
+fn changes(n: usize, o: SeriesChart, b: &mut Buffer) -> Result<Figure, Error>
+    uses alloc
+{
+    let mut xs = steps(n)?;
+    put(&mut xs, 20, NAN);
+    put(&mut xs, 22, NAN);
+    let s = segments_of(&xs, Shift::Both)?;
+    keep_segments(&mut b, &xs, &s)?;
+    change_chart(&xs, &s, "Flow (m^3/s)", "Day", o)
+}
+
+/// The changes of a series of 20,000 steps, whose line is an outline.
+fn long_changes(b: &mut Buffer) -> Result<Figure, Error>
+    uses alloc
+{
+    let mut g = seeded(27);
+    let mut xs: Vec<f64> = vec_new();
+    for i in 0..20000usize {
+        let e = normal(&mut g);
+        push(&mut xs, (if i / 4000 % 2 == 0 { 0.0 } else { 2.0 }) + e)?;
+    }
+    for i in 9000..9400usize {
+        put(&mut xs, i, NAN);
+    }
+    let shift = Shift::Mean(noise_deviation(&xs)?);
+    let s = segments_of(&xs, shift)?;
+    keep_segments(&mut b, &xs, &s)?;
+    let mut o = series_chart();
+    o.theme = page();
+    o.theme.height = 0.45 * o.theme.height;
+    change_chart(&xs, &s, "Signal", "Step", o)
+}
+
+fn by_month(b: &mut Buffer) -> Result<Figure, Error>
+    uses alloc
+{
+    let xs = monthly()?;
+    let p = stl(&xs, 12, advised(12, Season::Span(11), true))?;
+    let mut ys = copied(&xs)?;
+    subtract(&mut ys, &p.trend);
+    record_numbers(&mut b, "x", &ys);
+    let names = months()?;
+    season_chart(&ys, 12, &names, "Output less its trend (t)", yearly())
+}
+
+fn by_hour(b: &mut Buffer) -> Result<Figure, Error>
+    uses alloc
+{
+    let mut g = seeded(28);
+    let xs = seasonal(24 * 21, 24, 1.5, &mut g)?;
+    record_numbers(&mut b, "x", &xs);
+    let none: Vec<Vec<u8>> = vec_new();
+    let mut o = series_chart();
+    o.theme = talk();
+    season_chart(&xs, 24, &none, "Load (MW)", o)
+}
+
+fn pairs(b: &mut Buffer) -> Result<Figure, Error>
+    uses alloc
+{
+    let xs = monthly()?;
+    let lags = [1usize, 2, 3, 6, 9, 12];
+    record_numbers(&mut b, "x", &xs);
+    record_codes(&mut b, "lags", &lags);
+    lag_chart(&xs, &lags, "Output (t)", series_chart())
+}
+
+fn ahead(product: bool, shown: usize, o: SeriesChart, b: &mut Buffer) -> Result<Figure, Error>
+    uses alloc
+{
+    let mut g = seeded(29);
+    let xs = seasonal(120, 12, 1.2, &mut g)?;
+    let s = fit_smoothing(&xs, Parts { slope: Slope::Damped, period: 12, product: product })?;
+    let f = forecast(&s, 24, 0.95)?;
+    keep_forecast(&mut b, &xs, &f);
+    forecast_chart(&xs, &f, 0.95, shown, "Output (t)", "Year", o)
+}
+
+/// Four panels of the parts that can stand in the panels of another figure.
+fn together(b: &mut Buffer) -> Result<Figure, Error>
+    uses alloc
+{
+    let xs = two_cycles(240)?;
+    let mut o = series_chart();
+    o.theme = page();
+    let mut f = Figure::new(o.theme);
+    f.panels(2, 2);
+    f.letters();
+    f.panel(0, 0);
+    f.x_label("Step");
+    f.y_label("Value");
+    let s = segments_of(&xs, Shift::Variance)?;
+    changes_on(&mut f, &xs, &s, o)?;
+    f.panel(0, 1);
+    autocorrelation_on(&mut f, &xs, 60, 0.95, Band::Bartlett, o)?;
+    f.panel(1, 0);
+    let wide = [2usize];
+    let raw = periodogram(&xs, Taper::Hann, Trend::Mean)?;
+    let even = smoothed(&raw, &wide)?;
+    let none: Vec<Cycle> = vec_new();
+    spectrum_on(&mut f, &even, &none, 0.95, o)?;
+    f.panel(1, 1);
+    f.x_label("Hour");
+    f.y_label("Value");
+    let names: Vec<Vec<u8>> = vec_new();
+    season_on(&mut f, &xs, 24, &names, o)?;
+    record_numbers(&mut b, "x", &xs);
+    Ok(f)
+}
+
+pub fn figure(n: usize, inputs: &mut Buffer) -> Result<Figure, Error> {
+    inputs.text("figure ");
+    inputs.uint(n as u64);
+    inputs.text("\n");
+    let mut grey = series_chart();
+    grey.theme = greyscale(column());
+    match n {
+        0 => robust(&mut inputs),
+        1 => factors(&mut inputs),
+        2 => hourly(&mut inputs),
+        3 => memory(Band::White, false, series_chart(), &mut inputs),
+        4 => memory(Band::Bartlett, true, yearly(), &mut inputs),
+        5 => raw_spectrum(&mut inputs),
+        6 => even_spectrum(&mut inputs),
+        7 => changes(300, series_chart(), &mut inputs),
+        8 => long_changes(&mut inputs),
+        9 => by_month(&mut inputs),
+        10 => by_hour(&mut inputs),
+        11 => pairs(&mut inputs),
+        12 => ahead(false, 0, yearly(), &mut inputs),
+        13 => ahead(true, 48, yearly(), &mut inputs),
+        14 => changes(150, grey, &mut inputs),
+        _ => together(&mut inputs),
+    }
+}
+
+// Random figures
+
+fn random_series(l: Look, least: usize) -> Result<Vec<f64>, Error>
+    uses alloc
+{
+    let mut g = seeded(l.seed);
+    let n = least +% l.rows % 700;
+    let mut xs = seasonal(n, 12, 2.0, &mut g)?;
+    let z = normal(&mut g);
+    let unit = exp(12.0 * z);
+    let holes = if l.choice % 3 == 0 { 0.1 } else { 0.0 };
+    scale(&mut xs, unit);
+    pierce(&mut xs, holes, &mut g);
+    Ok(xs)
+}
+
+fn drawn_at_random(l: Look) -> Result<Figure, Error>
+    uses alloc
+{
+    let xs = random_series(l, 40)?;
+    let mut o = series_chart();
+    o.theme = l.theme;
+    if l.choice % 2 == 0 {
+        o.start = 1990.0;
+        o.step = 1.0 / 12.0;
+    }
+    match l.choice % 7 {
+        0 => {
+            let p = stl(&xs, 12, advised(12, Season::Fixed, l.choice % 5 == 0))?;
+            decomposition(&xs, &p, "Value (unit)", "Time", o)
+        }
+        1 => correlogram(&xs, 0, 0.95, Band::Bartlett, o),
+        2 => {
+            let s = segments_of(&xs, Shift::Both)?;
+            change_chart(&xs, &s, "Value (unit)", "Time", o)
+        }
+        3 => {
+            let names: Vec<Vec<u8>> = vec_new();
+            season_chart(&xs, 12, &names, "Value (unit)", o)
+        }
+        4 => {
+            let lags = [1usize, 2, 12];
+            lag_chart(&xs, &lags, "Value (unit)", o)
+        }
+        5 => {
+            let s = fit_smoothing(&xs, Parts { slope: Slope::Level, period: 12, product: false })?;
+            let f = forecast(&s, 12, 0.9)?;
+            forecast_chart(&xs, &f, 0.9, 0, "Value (unit)", "Time", o)
+        }
+        _ => {
+            let mut ys = copied(&xs)?;
+            fill(&mut ys);
+            let c = cycles(&ys, Noise::White, 0.05, 3)?;
+            let s = periodogram(&ys, Taper::Flat, Trend::Line)?;
+            spectrum_chart(&s, &c.found, 0.95, o)
+        }
+    }
+}
+
+pub fn random_figure(n: usize, inputs: &mut Buffer) -> Result<Figure, Error> {
+    inputs.text("figure ");
+    inputs.uint(n as u64);
+    inputs.text("\n");
+    let l = look(n);
+    let f = drawn_at_random(l)?;
+    let tried = f.drawn();
+    match tried {
+        Ok(_) => Ok(f),
+        // A page without room for this chart. The same one with more room must do.
+        Err(_) => drawn_at_random(roomy(l)),
+    }
+}

@@ -1,0 +1,170 @@
+use ml_extended::{complement, exactly, ln_extended, negated, over, rounded, times, whole};
+use ml_noncentral_mixture::{Law, Weights, mixed, mixed_density};
+use ml_noncentral_root::{Curve, score, sides, solved};
+use ml_real::{INFINITY, NAN};
+use ml_sum::{pair_add, pair_mul, two_square};
+
+/// The least `x / 2` that is used. Below it the distribution is a power.
+const NEAR: f64 = 1e-60;
+
+/// The largest `x / 2` at which anything is left.
+const FAR: f64 = 1e40;
+
+const MOST: f64 = 1e8;
+
+fn valid(df: f64, lambda: f64) -> bool {
+    df >= 1.0 && df <= 1e15 && lambda >= 0.0 && lambda <= MOST
+}
+
+fn law(y: Pair, df: f64) -> Law {
+    Law { beta: false, a: 0.5 * df, b: 0.0, x: y, y: exactly(1.0) }
+}
+
+/// `t` times `(y / NEAR)^a`.
+fn power(t: Tail, y: Pair, a: f64) -> Tail {
+    let l = pair_add(ln_extended(y), negated(ln_extended(exactly(NEAR))));
+    Tail { log: pair_add(t.log, pair_mul(exactly(a), l)), factor: t.factor }
+}
+
+pub fn reading(x: Pair, df: f64, lambda: Pair, upper: bool) -> Reading {
+    let y = times(x, 0.5);
+    let w = Weights { mu: times(lambda, 0.5), c: 0.0 };
+    if y.hi > FAR {
+        return Reading { tail: whole(!upper), slope: whole(false) };
+    }
+    if y.hi < NEAR {
+        let m = mixed(w, law(exactly(NEAR), df), false);
+        let t = power(m.sum, y, 0.5 * df);
+        let s = power(m.slope, y, 0.5 * df);
+        return Reading { tail: if upper { complement(t) } else { t }, slope: times_half(s) };
+    }
+    let m = mixed(w, law(y, df), upper);
+    Reading { tail: m.sum, slope: times_half(m.slope) }
+}
+
+fn times_half(t: Tail) -> Tail {
+    Tail { log: t.log, factor: times(t.factor, 0.5) }
+}
+
+fn tail(x: f64, df: f64, lambda: f64, upper: bool) -> f64 {
+    if x != x || !valid(df, lambda) {
+        return NAN;
+    }
+    if x <= 0.0 {
+        return if upper { 1.0 } else { 0.0 };
+    }
+    rounded(reading(exactly(x), df, exactly(lambda), upper).tail)
+}
+
+pub fn cdf(x: f64, df: f64, lambda: f64) -> f64 {
+    tail(x, df, lambda, false)
+}
+
+pub fn sf(x: f64, df: f64, lambda: f64) -> f64 {
+    tail(x, df, lambda, true)
+}
+
+pub fn pdf(x: f64, df: f64, lambda: f64) -> f64 {
+    if x != x || !valid(df, lambda) {
+        return NAN;
+    }
+    if x < 0.0 {
+        return 0.0;
+    }
+    if x == 0.0 {
+        if df == 2.0 {
+            // e^(-lambda / 2) / 2.
+            return rounded(Tail { log: exactly(-0.5 * lambda), factor: exactly(0.5) });
+        }
+        return if df < 2.0 { INFINITY } else { 0.0 };
+    }
+    rounded(over(density(exactly(x), df, lambda), x))
+}
+
+pub fn density(x: Pair, df: f64, lambda: f64) -> Tail {
+    let y = times(x, 0.5);
+    if y.hi > FAR {
+        return whole(false);
+    }
+    let w = Weights { mu: exactly(0.5 * lambda), c: 0.0 };
+    if y.hi < NEAR {
+        return power(mixed_density(w, law(exactly(NEAR), df)), y, 0.5 * df);
+    }
+    mixed_density(w, law(y, df))
+}
+
+/// The probability as a function of `r`, where `lambda = r^2 - shift`.
+struct Rooted {
+    x: Pair,
+    df: f64,
+    shift: f64,
+    upper: bool,
+}
+
+impl Curve for Rooted {
+    fn read(&self, place: f64) -> Reading {
+        let l = pair_add(two_square(place), exactly(-self.shift));
+        let r = reading(self.x, self.df, if l.hi > 0.0 { l } else { exactly(0.0) }, self.upper);
+        Reading { tail: r.tail, slope: scaled(r.slope, 2.0 * place) }
+    }
+}
+
+fn scaled(t: Tail, x: f64) -> Tail {
+    Tail { log: t.log, factor: pair_mul(t.factor, exactly(x)) }
+}
+
+/// `lambda` from the normal approximation of the root of the noncentral number.
+fn start(z: f64, x: f64, df: f64) -> f64 {
+    let mut l = 0.0;
+    for _k in 0..3u32 {
+        let deviation = f64_sqrt((df + 2.0 * l) / (2.0 * (df + l)));
+        let m = f64_sqrt(x) - z * deviation;
+        l = if m > 0.0 { m * m - df + 0.5 } else { 0.0 };
+        if !(l > 0.0) {
+            l = 0.0;
+        }
+    }
+    l
+}
+
+pub fn noncentrality_pair(p: Pair, x: Pair, df: f64, upper: bool) -> Pair {
+    let s = sides(p);
+    let side: bool = upper == s.first;
+    let none = reading(x, df, exactly(0.0), side).tail;
+    let at_none = pair_add(ln_extended(s.small), negated(ln_or_less(none)));
+    // The upper tail grows with `lambda`.
+    if (at_none.hi > 0.0) != side || at_none.hi == 0.0 {
+        return exactly(0.0);
+    }
+    let z = if side { score(s.small) } else { -score(s.small) };
+    let shift = 0.5 * df;
+    let curve = Rooted { x: x, df: df, shift: shift, upper: side };
+    let first = f64_sqrt(start(z, x.hi, df) + shift);
+    let r = solved(&curve, s.small, first, side, f64_sqrt(shift), f64_sqrt(MOST + shift));
+    let l = pair_add(pair_mul(r, r), exactly(-shift));
+    if l.hi < 0.0 { exactly(0.0) } else { l }
+}
+
+/// The logarithm of a tail, and a very small number for 0.
+fn ln_or_less(t: Tail) -> Pair {
+    if t.factor.hi > 0.0 { pair_add(t.log, ln_extended(t.factor)) } else { exactly(-1e300) }
+}
+
+fn inverse(p: f64, x: f64, df: f64, upper: bool) -> f64 {
+    if !(p > 0.0 && p < 1.0 && x >= 0.0 && x < INFINITY && valid(df, 0.0)) {
+        return NAN;
+    }
+    if x == 0.0 {
+        return 0.0;
+    }
+    let l = noncentrality_pair(exactly(p), exactly(x), df, upper);
+    l.hi + l.lo
+}
+
+pub fn noncentrality(p: f64, x: f64, df: f64) -> f64 {
+    inverse(p, x, df, false)
+}
+
+pub fn sf_noncentrality(q: f64, x: f64, df: f64) -> f64 {
+    inverse(q, x, df, true)
+}

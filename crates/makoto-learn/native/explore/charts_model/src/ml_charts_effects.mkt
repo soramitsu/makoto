@@ -1,0 +1,472 @@
+use ml_buffer::Buffer;
+use ml_charts_data::drawn_rows;
+use ml_charts_page::{
+    blank,
+    brief,
+    height_for_rows,
+    plain_name,
+    tell_all,
+    title_from,
+    x_named,
+    y_named,
+};
+use ml_charts_ratios::{intervals_on, magnitudes, reach_of};
+use ml_charts_text::{count, counted};
+use ml_plot_theme::{Pattern, column, hue};
+use ml_shapes::Marker;
+use ml_stats_order::order;
+use ml_vec::{copied, filled, push};
+
+pub fn effect_options() -> EffectOptions {
+    EffectOptions {
+        theme: column(),
+        most: 25,
+        most_curves: 100,
+        ordered: true,
+        ratios: false,
+        grow: true,
+        stated: true,
+    }
+}
+
+fn at(xs: &[f64], i: usize) -> f64 {
+    if i < xs.len() { xs[i] } else { 0.0 / 0.0 }
+}
+
+fn is_number(x: f64) -> bool {
+    f64_abs(x) < 1.0 / 0.0
+}
+
+fn checked(e: &Effects) -> Result<(), Error> {
+    let n = e.names.len();
+    if e.values.len() != n || e.low.len() != n || e.high.len() != n {
+        return Err(Error::Shape);
+    }
+    Ok(())
+}
+
+/// The rows that are drawn, from the top down: the `most` with the largest magnitudes, in the order of their
+/// values from the greatest one, or in that of the data. A NaN counts as the smallest magnitude.
+fn chosen(xs: &[f64], most: usize, ordered: bool) -> Result<Vec<usize>, Error>
+    uses alloc
+{
+    let mut sizes: Vec<f64> = vec_new();
+    for i in 0..xs.len() {
+        push(&mut sizes, if is_number(xs[i]) { 0.0 - f64_abs(xs[i]) } else { 1e308 })?;
+    }
+    let first = order(&sizes)?;
+    let mut keys = filled(xs.len(), 1.7e308)?;
+    rank(&mut keys, &first, &xs, most, ordered);
+    let places = order(&keys)?;
+    kept(&places, &keys)
+}
+
+fn kept(places: &[usize], keys: &[f64]) -> Result<Vec<usize>, Error>
+    uses alloc
+{
+    let mut out: Vec<usize> = vec_new();
+    for i in 0..places.len() {
+        if at(&keys, places[i]) < 1.7e308 {
+            push(&mut out, places[i])?;
+        }
+    }
+    Ok(out)
+}
+
+/// Give the rows that are drawn the key by which they are ordered.
+fn rank(keys: &mut [f64], first: &[usize], xs: &[f64], most: usize, ordered: bool) {
+    for i in 0..first.len() {
+        let k = first[i];
+        if i < most && k < keys.len() && k < xs.len() {
+            keys[k] = if !ordered {
+                k as% f64
+            } else if is_number(xs[k]) {
+                0.0 - xs[k]
+            } else {
+                1.6e308
+            };
+        }
+    }
+}
+
+fn grown(o: EffectOptions, n: usize) -> Theme {
+    let mut t = o.theme;
+    let rows = if n < o.most { n } else { o.most };
+    if o.grow {
+        t.height = height_for_rows(&t, rows, 1.75);
+    }
+    t
+}
+
+fn names_into(f: &mut Figure, names: &[Vec<u8>], own: &[usize]) -> Result<(), Error>
+    uses alloc
+{
+    for i in 0..own.len() {
+        if own[i] < names.len() {
+            let name = brief(&names[own[i]], 34)?;
+            f.x_name(&name);
+        }
+    }
+    Ok(())
+}
+
+/// Columns of the rows that are drawn, with those apart that have no interval.
+struct Points {
+    at: Vec<f64>,
+    y: Vec<f64>,
+    low: Vec<f64>,
+    high: Vec<f64>,
+    bare_at: Vec<f64>,
+    bare_y: Vec<f64>,
+    /// How many rows have no value.
+    absent: usize,
+}
+
+/// The ends of an interval. Those of a ratio can be 0 and infinite.
+fn is_interval(a: f64, b: f64, ratios: bool) -> bool {
+    if ratios { a >= 0.0 && b > 0.0 } else { is_number(a) && is_number(b) }
+}
+
+fn points_of(e: &Effects, own: &[usize], ratios: bool) -> Result<Points, Error>
+    uses alloc
+{
+    let mut p = Points {
+        at: vec_new(),
+        y: vec_new(),
+        low: vec_new(),
+        high: vec_new(),
+        bare_at: vec_new(),
+        bare_y: vec_new(),
+        absent: 0,
+    };
+    for i in 0..own.len() {
+        let y = at(&e.values, own[i]);
+        let a = at(&e.low, own[i]);
+        let b = at(&e.high, own[i]);
+        if ratios && (y == 0.0 || y == 1.0 / 0.0) {
+            // The line above names this row.
+        } else if !is_number(y) {
+            p.absent = p.absent +% 1;
+        } else if is_interval(a, b, ratios) {
+            push(&mut p.at, i as% f64)?;
+            push(&mut p.y, y)?;
+            push(&mut p.low, a)?;
+            push(&mut p.high, b)?;
+        } else {
+            push(&mut p.bare_at, i as% f64)?;
+            push(&mut p.bare_y, y)?;
+        }
+    }
+    Ok(p)
+}
+
+fn comma(b: &mut Buffer)
+    uses alloc
+{
+    if b.data.len() > 0 {
+        b.text(", ");
+    }
+}
+
+/// The line above: how many of the rows are shown, and how many have no interval or no value.
+fn say(f: &mut Figure, extremes: Buffer, shown: usize, all: usize, bare: usize, absent: usize)
+    uses alloc
+{
+    let mut b = extremes;
+    if shown < all {
+        comma(&mut b);
+        count(&mut b, shown);
+        b.text(" largest of ");
+        count(&mut b, all);
+    }
+    if bare > 0 {
+        comma(&mut b);
+        count(&mut b, bare);
+        b.text(" without an interval");
+    }
+    if absent > 0 {
+        comma(&mut b);
+        count(&mut b, absent);
+        b.text(" not estimated");
+    }
+    if b.data.len() > 0 {
+        title_from(&mut f, b);
+    }
+}
+
+/// The names of the drawn rows whose ratio is infinite, and of those where it is 0.
+fn extremes(e: &Effects, own: &[usize]) -> Result<Buffer, Error>
+    uses alloc
+{
+    let mut b = Buffer::new();
+    extreme(&mut b, &e, &own, 1.0 / 0.0)?;
+    extreme(&mut b, &e, &own, 0.0)?;
+    Ok(b)
+}
+
+/// The first two names of the rows with one of these values, and how many more there are.
+fn extreme(b: &mut Buffer, e: &Effects, own: &[usize], value: f64) -> Result<(), Error>
+    uses alloc
+{
+    let mut found: usize = 0;
+    for i in 0..own.len() {
+        let k = own[i];
+        if at(&e.values, k) == value && k < e.names.len() {
+            if found == 0 {
+                comma(&mut b);
+                if value > 0.0 {
+                    b.text("Infinite for ");
+                } else {
+                    b.text("0 for ");
+                }
+            }
+            if found == 1 {
+                b.text(" and ");
+            }
+            if found < 2 {
+                let name = brief(&e.names[k], 20)?;
+                b.text(&name);
+            }
+            found = found +% 1;
+        }
+    }
+    if found > 2 {
+        b.text(" and ");
+        count(&mut b, found -% 2);
+        b.text(" more");
+    }
+    Ok(())
+}
+
+pub fn coefficients_on(f: &mut Figure, e: &Effects, what: &[u8], o: EffectOptions) -> Result<
+    (),
+    Error,
+> {
+    checked(&e)?;
+    f.sideways();
+    f.y_label(&what);
+    let sizes = if o.ratios { magnitudes(&e.values)? } else { copied(&e.values)? };
+    let own = chosen(&sizes, o.most, o.ordered)?;
+    let n = e.names.len();
+    if n == 0 {
+        blank(&mut f, "No coefficients");
+        return Ok(());
+    }
+    names_into(&mut f, &e.names, &own)?;
+    let p = points_of(&e, &own, o.ratios)?;
+    if o.stated {
+        let named = if o.ratios { extremes(&e, &own)? } else { Buffer::new() };
+        say(&mut f, named, own.len(), n, p.bare_at.len(), p.absent);
+    }
+    let t = f.theme;
+    let c = hue(&t, 0);
+    f.x_range(-0.6, own.len() as% f64 - 0.4);
+    let mut cut: usize = 0;
+    if o.ratios {
+        let mut all = copied(&p.y)?;
+        for i in 0..p.bare_y.len() {
+            push(&mut all, at(&p.bare_y, i))?;
+        }
+        cut = intervals_on(&mut f, reach_of(&all, &p.low, &p.high), &p.at, &p.low, &p.high)?;
+    } else {
+        f.level(0.0);
+        f.color(t.quiet);
+        f.dash(Pattern::Dashed);
+        f.errors_between(&p.at, &p.low, &p.high);
+        f.color(c);
+    }
+    f.scatter(&p.at, &p.y);
+    f.color(c);
+    f.marker(Marker::Circle);
+    f.scatter(&p.bare_at, &p.bare_y);
+    f.color(c);
+    f.marker(Marker::Circle);
+    f.hollow();
+    tell_rows(&mut f, &p, own.len(), n, o.ratios, cut);
+    Ok(())
+}
+
+fn tell_rows(f: &mut Figure, p: &Points, shown: usize, all: usize, ratios: bool, cut: usize)
+    uses alloc
+{
+    let mut b = Buffer::new();
+    counted(&mut b, shown, "coefficient");
+    if shown < all {
+        b.text(" with the largest magnitudes of ");
+        count(&mut b, all);
+    }
+    b.text(", with the interval of each and a line at ");
+    if ratios {
+        b.text("1, on a logarithmic axis.");
+    } else {
+        b.text("0.");
+    }
+    if cut > 0 {
+        b.byte(32);
+        counted(&mut b, cut, "interval");
+        b.text(" beyond the axis, with an arrow at its end.");
+    }
+    if p.bare_at.len() > 0 {
+        b.byte(32);
+        counted(&mut b, p.bare_at.len(), "coefficient");
+        b.text(" without an interval drawn as rings.");
+    }
+    if p.absent > 0 {
+        b.byte(32);
+        counted(&mut b, p.absent, "row");
+        b.text(" without an estimate.");
+    }
+    tell_all(&mut f, b);
+}
+
+pub fn coefficients(e: &Effects, what: &[u8], o: EffectOptions) -> Result<Figure, Error> {
+    let mut f = Figure::new(grown(o, e.names.len()));
+    coefficients_on(&mut f, &e, &what, o)?;
+    Ok(f)
+}
+
+/// The numbers at some positions.
+fn taken(xs: &[f64], own: &[usize]) -> Result<Vec<f64>, Error>
+    uses alloc
+{
+    let mut out: Vec<f64> = vec_new();
+    for i in 0..own.len() {
+        push(&mut out, at(&xs, own[i]))?;
+    }
+    Ok(out)
+}
+
+pub fn importances_on(f: &mut Figure, e: &Effects, what: &[u8], o: EffectOptions) -> Result<
+    (),
+    Error,
+> {
+    checked(&e)?;
+    f.sideways();
+    f.y_label(&what);
+    let own = chosen(&e.values, o.most, o.ordered)?;
+    let n = e.names.len();
+    if n == 0 {
+        blank(&mut f, "No variables");
+        return Ok(());
+    }
+    names_into(&mut f, &e.names, &own)?;
+    let p = points_of(&e, &own, false)?;
+    if o.stated {
+        say(&mut f, Buffer::new(), own.len(), n, 0, p.absent);
+    }
+    let t = f.theme;
+    let heights = taken(&e.values, &own)?;
+    f.bars(&heights);
+    f.color(hue(&t, 0));
+    f.fade(0.75);
+    f.errors_between(&p.at, &p.low, &p.high);
+    f.color(t.ink);
+    f.width(0.8 * t.line);
+    let mut b = Buffer::new();
+    counted(&mut b, own.len(), "variable");
+    if own.len() < n {
+        b.text(" with the largest importances of ");
+        count(&mut b, n);
+    }
+    b.text(". Lines over the bars are their spread.");
+    if p.bare_at.len() > 0 {
+        b.byte(32);
+        counted(&mut b, p.bare_at.len(), "bar");
+        b.text(" without a spread.");
+    }
+    tell_all(&mut f, b);
+    Ok(())
+}
+
+pub fn importances(e: &Effects, what: &[u8], o: EffectOptions) -> Result<Figure, Error> {
+    let mut f = Figure::new(grown(o, e.names.len()));
+    importances_on(&mut f, &e, &what, o)?;
+    Ok(f)
+}
+
+/// The curves that are drawn as one line with gaps between them.
+struct Threads {
+    x: Vec<f64>,
+    y: Vec<f64>,
+    drawn: usize,
+}
+
+fn threads(d: &Dependence, keep: &[bool]) -> Result<Threads, Error>
+    uses alloc
+{
+    let mut out = Threads { x: vec_new(), y: vec_new(), drawn: 0 };
+    let k = d.grid.len();
+    for r in 0..keep.len() {
+        if keep[r] {
+            out.drawn = out.drawn +% 1;
+            for i in 0..k {
+                push(&mut out.x, at(&d.grid, i))?;
+                push(&mut out.y, at(&d.curves, r *% k +% i))?;
+            }
+            push(&mut out.x, 0.0 / 0.0)?;
+            push(&mut out.y, 0.0 / 0.0)?;
+        }
+    }
+    Ok(out)
+}
+
+pub fn dependence_on(f: &mut Figure, d: &Dependence, o: EffectOptions) -> Result<(), Error> {
+    let k = d.grid.len();
+    if d.mean.len() != k || k == 0 && d.curves.len() > 0 {
+        return Err(Error::Shape);
+    }
+    x_named(&mut f, &d.name);
+    y_named(&mut f, &d.prediction);
+    if k == 0 {
+        blank(&mut f, "No values");
+        return Ok(());
+    }
+    if d.curves.len() % k != 0 {
+        return Err(Error::Shape);
+    }
+    let t = f.theme;
+    let rows = d.curves.len() / k;
+    let keep = drawn_rows(rows, o.most_curves)?;
+    let p = threads(&d, &keep)?;
+    if rows > 0 {
+        f.line(&p.x, &p.y);
+        f.color(t.quiet);
+        f.width(0.5 * t.line);
+        f.fade(if p.drawn <= 30 { 0.9 } else { 0.55 });
+    }
+    f.line(&d.grid, &d.mean);
+    f.color(hue(&t, 0));
+    f.width(1.6 * t.line);
+    if o.stated && rows > 0 {
+        let mut b = Buffer::new();
+        b.text("Mean of ");
+        counted(&mut b, rows, "row");
+        if p.drawn < rows {
+            b.text(", ");
+            count(&mut b, p.drawn);
+            b.text(" shown");
+        }
+        title_from(&mut f, b);
+    }
+    let mut b = Buffer::new();
+    b.text("Mean prediction over ");
+    plain_name(&mut b, &d.name);
+    b.text(" with the other variables as they are");
+    if rows > 0 {
+        b.text(", and thinly the predictions for ");
+        counted(&mut b, p.drawn, "row");
+        if p.drawn < rows {
+            b.text(", a random sample of ");
+            count(&mut b, rows);
+        }
+    }
+    b.byte(46);
+    tell_all(&mut f, b);
+    Ok(())
+}
+
+pub fn dependence(d: &Dependence, o: EffectOptions) -> Result<Figure, Error> {
+    let mut f = Figure::new(o.theme);
+    dependence_on(&mut f, &d, o)?;
+    Ok(f)
+}

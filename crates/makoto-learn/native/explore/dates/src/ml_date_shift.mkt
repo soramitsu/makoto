@@ -1,0 +1,391 @@
+use ml_date::{Date, FIRST_DAY, LAST_DAY, date_of, month_days, month_number, month_start};
+use ml_date_moment::later;
+use ml_text::is_digit;
+
+pub fn add_months(day: i64, months: i64, rule: MonthEnd) -> Result<i64, Error> {
+    if !within(day) {
+        return Err(Error::Domain);
+    }
+    let d = date_of(day)?;
+    if months < -60000000000 || months > 60000000000 {
+        return Err(Error::Domain);
+    }
+    let first: i64 = month_start(month_number(d) + months)?;
+    let to = date_of(first)?;
+    let length: u8 = month_days(to.year, to.month);
+    let n: i64 = if d.day <= length {
+        first + d.day as i64 - 1
+    } else {
+        match rule {
+            MonthEnd::Last => first + length as i64 - 1,
+            MonthEnd::Spill => first + d.day as i64 - 1,
+            MonthEnd::Refuse => {
+                return Err(Error::Domain);
+            }
+        }
+    };
+    if n > LAST_DAY {
+        return Err(Error::Domain);
+    }
+    Ok(n)
+}
+
+pub fn add_years(day: i64, years: i64, rule: MonthEnd) -> Result<i64, Error> {
+    if years < -5000000000 || years > 5000000000 {
+        return Err(Error::Domain);
+    }
+    add_months(day, years * 12, rule)
+}
+
+/// Whether `n` is the number of a day.
+fn within(n: i64) -> bool
+    ensures result == (-784353015833 <= n && n <= 784351576776)
+{
+    n >= FIRST_DAY && n <= LAST_DAY
+}
+
+pub fn apart(from: i64, to: i64) -> Result<Apart, Error> {
+    if !within(from) || !within(to) {
+        return Err(Error::Domain);
+    }
+    if from > to {
+        let a = forward(to, from)?;
+        return Ok(Apart { months: 0 - a.months, days: 0 - a.days });
+    }
+    forward(from, to)
+}
+
+/// `apart` for a `to` that is not before `from`.
+fn forward(from: i64, to: i64) -> Result<Apart, Error>
+    ensures match result {
+        Ok(a) => -60000000000 <= a.months && a.months <= 60000000000,
+        Err(_) => true,
+    }
+    ensures match result {
+        Ok(a) => -2000000000000 <= a.days && a.days <= 2000000000000,
+        Err(_) => true,
+    }
+{
+    if !within(from) || !within(to) {
+        return Err(Error::Domain);
+    }
+    let a = date_of(from)?;
+    let b = date_of(to)?;
+    let months: i64 = month_number(b) - month_number(a);
+    // The day arrived at lies in the month of `to`, so it is at most one month too far.
+    let reached: i64 = add_months(from, months, MonthEnd::Last)?;
+    if reached <= to {
+        return settled(months, reached, to);
+    }
+    let before: i64 = add_months(from, months - 1, MonthEnd::Last)?;
+    settled(months - 1, before, to)
+}
+
+fn settled(months: i64, reached: i64, to: i64) -> Result<Apart, Error>
+    ensures match result {
+        Ok(a) => -60000000000 <= a.months && a.months <= 60000000000,
+        Err(_) => true,
+    }
+    ensures match result {
+        Ok(a) => -2000000000000 <= a.days && a.days <= 2000000000000,
+        Err(_) => true,
+    }
+{
+    if !within(reached) || !within(to) || months < -60000000000 || months > 60000000000 {
+        return Err(Error::Domain);
+    }
+    Ok(Apart { months: months, days: to - reached })
+}
+
+pub fn add(m: Moment, d: Duration, rule: MonthEnd) -> Result<Moment, Error> {
+    let day = if d.months == 0 { Ok(m.day) } else { add_months(m.day, d.months, rule) };
+    if m.nano < 0 || m.nano >= 86400000000000 {
+        return Err(Error::Domain);
+    }
+    match day {
+        Ok(n) => moved(n as i128 + d.days as i128, m.nano, d.nanos),
+        Err(e) => Err(e),
+    }
+}
+
+/// The moment `nanos` after a time of day.
+fn moved(day: i128, nano: i64, nanos: i64) -> Result<Moment, Error>
+    ensures match result {
+        Ok(n) => clocked(n),
+        Err(_) => true,
+    }
+{
+    if day < FIRST_DAY as i128 || day > LAST_DAY as i128 {
+        return Err(Error::Domain);
+    }
+    match later(Moment { day: day as i64, nano: nano }, nanos) {
+        Some(n) => {
+            if within(n.day) {
+                return Ok(n);
+            }
+            Err(Error::Domain)
+        }
+        None => Err(Error::Domain),
+    }
+}
+
+/// A number, the position after it, and its fraction in billionths.
+#[derive(Copy)]
+struct Number {
+    value: i64,
+    nano: i64,
+    fraction: bool,
+    next: usize,
+}
+
+/// The digits at `from`, with a fraction if they have one.
+fn read_number(s: &[u8], from: usize) -> Result<Number, Error>
+    requires from <= s.len()
+    ensures match result {
+        Ok(n) => from < n.next && n.next <= s.len(),
+        Err(_) => true,
+    }
+    ensures match result {
+        Ok(n) => 0 <= n.value && 0 <= n.nano && n.nano <= 999999999,
+        Err(_) => true,
+    }
+{
+    if from >= s.len() || !is_digit(s[from]) {
+        return Err(Error::Format(from));
+    }
+    let mut value: i64 = 0;
+    let mut at: usize = from;
+    while at < s.len() && is_digit(s[at])
+        invariant from <= at && at <= s.len() && 0 <= value
+        decreases s.len() - at
+    {
+        value = raised((s[at] - 48) as i64, value, 10)?;
+        at = at + 1;
+    }
+    if at == from {
+        return Err(Error::Format(from));
+    }
+    if at >= s.len() || (s[at] != 46 && s[at] != 44) {
+        return Ok(Number { value: value, nano: 0, fraction: false, next: at });
+    }
+    fraction(&s, at + 1, value)
+}
+
+/// The rest of a number whose fraction starts at `from`.
+fn fraction(s: &[u8], from: usize, value: i64) -> Result<Number, Error>
+    requires from <= s.len() && 0 <= value
+    ensures match result {
+        Ok(n) => from < n.next && n.next <= s.len(),
+        Err(_) => true,
+    }
+    ensures match result {
+        Ok(n) => 0 <= n.value && 0 <= n.nano && n.nano <= 999999999,
+        Err(_) => true,
+    }
+{
+    let mut nano: i64 = 0;
+    let mut unit: i64 = 100000000;
+    let mut at: usize = from;
+    while at < s.len() && is_digit(s[at])
+        invariant from <= at && at <= s.len()
+        decreases s.len() - at
+    {
+        if at - from >= 9 {
+            return Err(Error::Format(at));
+        }
+        nano = nano +% unit *% (s[at] - 48) as i64;
+        unit = unit / 10;
+        at = at + 1;
+    }
+    if at == from {
+        return Err(Error::Format(from));
+    }
+    if nano < 0 || nano > 999999999 {
+        return Err(Error::Limit);
+    }
+    Ok(Number { value: value, nano: nano, fraction: true, next: at })
+}
+
+/// `total + n * size` when it fits.
+fn raised(total: i64, n: i64, size: i64) -> Result<i64, Error>
+    ensures match result {
+        Ok(sum) => 0 <= sum,
+        Err(_) => true,
+    }
+{
+    let sum: i128 = total as i128 + n as i128 * size as i128;
+    if sum > i64::MAX as i128 || sum < 0 {
+        return Err(Error::Limit);
+    }
+    Ok(sum as i64)
+}
+
+/// The places of the letters in their order. The time has places from 5 on.
+fn place(letter: u8, clock: bool) -> u32 {
+    if clock {
+        if letter == 72 {
+            return 5;
+        }
+        if letter == 77 {
+            return 6;
+        }
+        return if letter == 83 { 7 } else { 0 };
+    }
+    if letter == 89 {
+        return 1;
+    }
+    if letter == 77 {
+        return 2;
+    }
+    if letter == 87 {
+        return 3;
+    }
+    if letter == 68 { 4 } else { 0 }
+}
+
+/// Add a number with its letter to `d`.
+fn take(d: Duration, n: Number, place: u32) -> Result<Duration, Error> {
+    let mut r = d;
+    if place == 1 {
+        r.months = raised(d.months, n.value, 12)?;
+    } else if place == 2 {
+        r.months = raised(d.months, n.value, 1)?;
+    } else if place == 3 {
+        r.days = raised(d.days, n.value, 7)?;
+    } else if place == 4 {
+        r.days = raised(d.days, n.value, 1)?;
+    } else if place == 5 {
+        r.nanos = raised(d.nanos, n.value, 3600000000000)?;
+    } else if place == 6 {
+        r.nanos = raised(d.nanos, n.value, 60000000000)?;
+    } else {
+        let whole = raised(d.nanos, n.value, 1000000000)?;
+        r.nanos = raised(whole, n.nano, 1)?;
+    }
+    Ok(r)
+}
+
+pub fn parse_duration(s: &[u8]) -> Result<Duration, Error> {
+    if s.len() < 3 {
+        return Err(Error::Format(s.len()));
+    }
+    let signed = s[0] == 45 || s[0] == 43;
+    let start: usize = if signed { 1 } else { 0 };
+    if s[start] != 80 {
+        return Err(Error::Format(start));
+    }
+    let d = parts(&s, start + 1)?;
+    if s[0] == 45 {
+        return Ok(Duration { months: 0 -% d.months, days: 0 -% d.days, nanos: 0 -% d.nanos });
+    }
+    Ok(d)
+}
+
+/// The parts of a duration from `from` to the end.
+fn parts(s: &[u8], from: usize) -> Result<Duration, Error>
+    requires from <= s.len()
+{
+    let mut d = Duration { months: 0, days: 0, nanos: 0 };
+    let mut at: usize = from;
+    let mut last: u32 = 0;
+    let mut clock = false;
+    while at < s.len()
+        invariant from <= at && at <= s.len()
+        decreases s.len() - at
+    {
+        if s[at] == 84 && !clock {
+            clock = true;
+            at = at + 1;
+        }
+        let n = read_number(&s, at)?;
+        if n.next >= s.len() {
+            return Err(Error::Format(s.len()));
+        }
+        let p = place(s[n.next], clock);
+        if p <= last || (n.fraction && p != 7) {
+            return Err(Error::Format(n.next));
+        }
+        d = take(d, n, p)?;
+        last = p;
+        at = n.next + 1;
+    }
+    if last == 0 {
+        return Err(Error::Format(s.len()));
+    }
+    Ok(d)
+}
+
+/// The magnitude of a number.
+fn size(n: i64) -> u64 {
+    if n < 0 { 0 -% (n as% u64) } else { n as% u64 }
+}
+
+pub fn write_duration(b: &mut Buffer, d: Duration) -> Result<(), Error> {
+    let below = d.months < 0 || d.days < 0 || d.nanos < 0;
+    let above = d.months > 0 || d.days > 0 || d.nanos > 0;
+    if below && above {
+        return Err(Error::Domain);
+    }
+    if below {
+        b.byte(45);
+    }
+    b.byte(80);
+    if d.months != 0 {
+        b.uint(size(d.months));
+        b.byte(77);
+    }
+    if d.days != 0 {
+        b.uint(size(d.days));
+        b.byte(68);
+    }
+    if d.nanos != 0 || !(below || above) {
+        put_time(&mut b, size(d.nanos));
+    }
+    Ok(())
+}
+
+/// Append hours, minutes and seconds.
+fn put_time(b: &mut Buffer, nanos: u64)
+    uses alloc
+    ensures b.data.len() >= old(b).data.len()
+{
+    let seconds: u64 = nanos / 1000000000;
+    let nano: u64 = nanos % 1000000000;
+    b.byte(84);
+    if seconds >= 3600 {
+        b.uint(seconds / 3600);
+        b.byte(72);
+    }
+    let minutes: u64 = seconds % 3600 / 60;
+    if minutes > 0 {
+        b.uint(minutes);
+        b.byte(77);
+    }
+    if seconds % 60 > 0 || nano > 0 || nanos == 0 {
+        b.uint(seconds % 60);
+        put_fraction(&mut b, nano);
+        b.byte(83);
+    }
+}
+
+/// Append a point and the digits of a fraction, given in billionths, without zeros at the end.
+fn put_fraction(b: &mut Buffer, nano: u64)
+    uses alloc
+    ensures b.data.len() >= old(b).data.len()
+{
+    if nano == 0 {
+        return;
+    }
+    let mut n: u64 = nano;
+    let mut places: usize = 9;
+    for _i in 0..8usize
+        invariant 1 <= places && places <= 9
+    {
+        if n % 10 == 0 && places > 1 {
+            n = n / 10;
+            places = places - 1;
+        }
+    }
+    b.byte(46);
+    b.padded(n, places);
+}

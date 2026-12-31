@@ -1,0 +1,114 @@
+use cmd_encoding::{Encoded, Features, Form, Kind};
+use cmd_numeric::Lead;
+use cmd_table::Type;
+use cmd_value::Value;
+use learn_failure::Failure;
+use learn_model::Model;
+use ml_buffer::Buffer;
+use ml_error::Error;
+
+/// How the arguments of the described function become features, or `None` when they have a fixed
+/// number of scalars or a shape that no encoder reads.
+pub fn form(v: &Value) -> Result<Option<Form>, Failure>
+    uses alloc
+    ensures v.nodes.len() == 0 ==> is_ok(result);
+
+example form(Value { bytes: [], nodes: [] }) admits Ok(None);
+example form(Value { bytes: [], nodes: [] }) forbids Err(Failure { kind: Error::Shape, text: [] });
+
+/// A record with one or two links to a further record of the same kind.
+pub struct Tree {
+    pub form: Form,
+    /// The name of its type, without the module.
+    pub name: Vec<u8>,
+}
+
+/// The record whose reference is the only parameter of the described function. With `steps` one
+/// more parameter follows.
+pub fn tree(v: &Value, steps: bool) -> Result<Option<Tree>, Failure>
+    uses alloc
+    ensures v.nodes.len() == 0 ==> result == Ok(None);
+
+example tree(Value { bytes: [], nodes: [] }, false) == Ok(None);
+example tree(Value { bytes: [], nodes: [] }, false) != Err(
+    Failure { kind: Error::Memory, text: [] },
+);
+
+/// Where the rows come from.
+pub enum Source {
+    /// The text of the file of `--inputs`.
+    Text(Vec<u8>),
+    /// The number of `--samples`.
+    Drawn(u64),
+    Neither,
+}
+
+/// The rows with their features. No form is an error.
+pub fn load(form: Option<Form>, from: Source) -> Result<Encoded, Failure>
+    uses alloc
+    ensures form == None
+        ==> match result {
+            Ok(_) => false,
+            Err(e) => e.kind == Error::Shape,
+        };
+
+example load(None, Source::Neither) admits Err(Failure { kind: Error::Shape, text: [] });
+example load(None, Source::Neither) forbids Err(Failure { kind: Error::Memory, text: [] });
+
+/// Code for the features that is faster than the usual one and needs a proof of its own.
+#[derive(Copy)]
+pub enum Faster {
+    /// Read a record without a test for nodes that no row had.
+    Fields,
+    /// Read only the ends of a slice.
+    Endpoints,
+    /// Add two sums with one weight in one variable.
+    Reductions,
+}
+
+/// The faster code for a model of a single output. `unique` says that the contract admits one
+/// result only. The encoder supplies its kind, the feature count and whether the graph
+/// degree starts at zero. These are the only properties used in selection.
+pub fn faster(kind: Kind, count: usize, reducible: bool, m: &Model, unique: bool) -> Option<Faster>
+    uses alloc
+    ensures match result {
+        Some(x) => x == Faster::Fields ==> unique,
+        None => true,
+    };
+
+example faster(Kind::Record, 0, false, Model::Constant(1), false) == None;
+example faster(Kind::Record, 0, false, Model::Constant(1), false) != Some(Faster::Fields);
+
+/// Append the name of the faster code in a report.
+pub fn put_faster(x: Faster, b: &mut Buffer)
+    uses alloc
+    ensures b.data.len() >= old(b).data.len();
+
+example put_faster(
+    Faster::Fields,
+    Buffer { data: [], full: true } => Buffer { data: [], full: true },
+);
+example put_faster(
+    Faster::Fields,
+    Buffer { data: [9], full: true } => Buffer { data: [], full: true },
+) forbids ();
+
+/// The statements that compute the used features, and what the code of a model reads. `names` are
+/// the parameters, and `teacher` is the function that takes every other argument. Its name has no
+/// module. There is always a feature, so none at all is a failure.
+pub fn lead(
+    f: &Option<Features>,
+    names: &[Vec<u8>],
+    teacher: &[u8],
+    used: &[bool],
+    fast: bool,
+) -> Result<Lead, Failure>
+    uses alloc
+    ensures used.len() == 0
+        ==> match result {
+            Ok(_) => false,
+            Err(e) => e.kind == Error::Shape,
+        };
+
+example lead(None, [], "f", [], false) admits Err(Failure { kind: Error::Shape, text: [] });
+example lead(None, [], "f", [], false) forbids Err(Failure { kind: Error::Memory, text: [] });

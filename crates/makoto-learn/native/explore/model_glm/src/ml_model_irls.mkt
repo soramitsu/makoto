@@ -1,0 +1,354 @@
+use ml_matrix::is_valid;
+use ml_model_family::{
+    deviance,
+    first_mean,
+    information,
+    point,
+    predictor,
+    surplus,
+    tendency,
+    valid,
+};
+use ml_model_predictor::{is_small, moved, predict_rows, weighted_square};
+use ml_model_separation::find;
+use ml_sum::{Pair, accumulate, accumulate_product, total};
+use ml_vec::{filled, row_fits};
+use ml_vector::largest_abs;
+
+pub fn is_posed(p: &Problem) -> bool {
+    let m = p.a.rows;
+    if !is_valid(&p.a) || p.y.len() != m {
+        return false;
+    }
+    p.weights.len() == m && p.offset.len() == m
+}
+
+pub fn working_roots(p: &Problem, u: &[f64], out: &mut [f64]) {
+    for i in 0..u.len() {
+        let at = point(p.family, p.link, u[i]);
+        out[i] = f64_sqrt(p.weights[i] * information(p.family, p.link, at));
+    }
+}
+
+/// The deviance at `u`, or a NaN when a mean is not one that the family can have.
+fn deviance_at(p: &Problem, u: &[f64]) -> f64
+    requires posed(p) && u.len() == p.y.len()
+{
+    let mut s = Pair { hi: 0.0, lo: 0.0 };
+    for i in 0..u.len() {
+        let at = point(p.family, p.link, u[i]);
+        if !valid(p.family, p.link, u[i], at) {
+            return ml_real::NAN;
+        }
+        accumulate_product(&mut s, p.weights[i], deviance(p.family, p.y[i], at));
+    }
+    total(s)
+}
+
+/// `out = a b + offset`, compensated.
+fn predict_all(p: &Problem, b: &[f64], out: &mut [f64])
+    requires posed(p) && b.len() == p.a.cols && out.len() == p.y.len()
+    ensures out.len() == old(out).len()
+{
+    predict_rows(&p.a.data, p.a.rows, p.a.cols, &p.offset, &b, &mut out);
+}
+
+/// The square roots of the working weights and the working residuals times them, at `u`.
+fn working(p: &Problem, u: &[f64], roots: &mut [f64], right: &mut [f64])
+    requires posed(p) && u.len() == p.y.len()
+    requires roots.len() == p.y.len() && right.len() == p.y.len()
+    ensures roots.len() == old(roots).len()
+    ensures right.len() == old(right).len()
+{
+    for i in 0..u.len() {
+        let at = point(p.family, p.link, u[i]);
+        let root = f64_sqrt(p.weights[i] * information(p.family, p.link, at));
+        roots[i] = root;
+        right[i] = if root > 0.0 { root * (surplus(p.y[i], at) / at.slope) } else { 0.0 };
+    }
+}
+
+/// The least squares solution of `roots a x = right`, or nothing when the columns times `roots`
+/// are dependent.
+fn solution(a: &Matrix, roots: &[f64], right: &[f64]) -> Result<Option<Vec<f64>>, Error>
+    uses alloc
+{
+    let mut t = ml_matrix::copied(&a)?;
+    ml_matrix_columns::scale_rows(&mut t, &roots)?;
+    let f = ml_qr::factor(&t)?;
+    match ml_qr::solve(&f, &right) {
+        Ok(x) => {
+            if ml_vector::all_finite(&x) && x.len() == a.cols {
+                return Ok(Some(x));
+            }
+            Ok(None)
+        }
+        Err(e) => if e == Error::Memory { Err(e) } else { Ok(None) },
+    }
+}
+
+/// The first linear predictors less the offset, and the working weights there.
+fn first_targets(p: &Problem, u: &mut [f64], roots: &mut [f64])
+    requires posed(p) && u.len() == p.y.len() && roots.len() == p.y.len()
+    ensures u.len() == old(u).len()
+    ensures roots.len() == old(roots).len()
+{
+    for i in 0..p.y.len()
+        invariant u.len() == p.y.len() && roots.len() == p.y.len()
+    {
+        let m = first_mean(p.family, p.y[i], p.weights[i]);
+        let v = predictor(p.link, m);
+        let at = point(p.family, p.link, v);
+        let root = f64_sqrt(p.weights[i] * information(p.family, p.link, at));
+        roots[i] = root;
+        let step = if root > 0.0 { (p.y[i] - at.mean) / at.slope } else { 0.0 };
+        u[i] = root * (v + step - p.offset[i]);
+    }
+}
+
+/// The predictor of the mean response less the offset for every observation.
+fn level_targets(p: &Problem, u: &mut [f64], roots: &mut [f64])
+    requires posed(p) && u.len() == p.y.len() && roots.len() == p.y.len()
+    ensures u.len() == old(u).len()
+    ensures roots.len() == old(roots).len()
+{
+    let mut s = Pair { hi: 0.0, lo: 0.0 };
+    let mut n = Pair { hi: 0.0, lo: 0.0 };
+    for i in 0..p.y.len() {
+        accumulate_product(&mut s, p.weights[i], p.y[i]);
+        accumulate(&mut n, p.weights[i]);
+    }
+    let level = predictor(p.link, total(s) / total(n));
+    for i in 0..p.y.len()
+        invariant u.len() == p.y.len() && roots.len() == p.y.len()
+    {
+        roots[i] = 1.0;
+        u[i] = level - p.offset[i];
+    }
+}
+
+/// Coefficients to begin with, for which `deviance_at` is a number. `u` receives their linear
+/// predictors.
+fn begin(p: &Problem, u: &mut [f64], roots: &mut [f64]) -> Result<Vec<f64>, Error>
+    uses alloc
+    requires posed(p) && u.len() == p.y.len() && roots.len() == p.y.len()
+    ensures u.len() == old(u).len()
+    ensures roots.len() == old(roots).len()
+{
+    for way in 0..3usize
+        invariant u.len() == p.y.len() && roots.len() == p.y.len()
+    {
+        if way == 0 {
+            first_targets(&p, &mut u, &mut roots);
+        } else if way == 1 {
+            level_targets(&p, &mut u, &mut roots);
+        }
+        let b = if way < 2 { solution(&p.a, &roots, &u)? } else { Some(filled(p.a.cols, 0.0)?) };
+        match b {
+            Some(x) => {
+                if x.len() == p.a.cols {
+                    predict_all(&p, &x, &mut u);
+                    if deviance_at(&p, &u) < ml_real::INFINITY {
+                        return Ok(x);
+                    }
+                }
+            }
+            None => {}
+        }
+    }
+    Err(Error::Domain)
+}
+
+/// How much the deviance may rise by rounding alone.
+fn noise(p: &Problem, now: f64) -> f64
+    requires posed(p)
+{
+    let mut s = 0.0;
+    for i in 0..p.y.len() {
+        s = s
+            + match p.family {
+                Family::Gaussian => p.weights[i] * p.y[i] * p.y[i],
+                _ => p.weights[i],
+            };
+    }
+    9.313225746154785e-10 * now + 8.881784197001252e-16 * s
+}
+
+/// The dispersion by which steps are measured.
+fn unit(p: &Problem, now: f64) -> f64 {
+    match p.family {
+        Family::Binomial => 1.0,
+        Family::Poisson => 1.0,
+        _ => now / p.y.len() as% f64,
+    }
+}
+
+/// The arrays that an iteration works with.
+struct Work {
+    roots: Vec<f64>,
+    right: Vec<f64>,
+    /// The next linear predictors and coefficients.
+    u: Vec<f64>,
+    b: Vec<f64>,
+}
+
+spec fn fits(w: Work, m: int, k: int) -> bool {
+    w.roots.len() == m && w.right.len() == m && w.u.len() == m && w.b.len() == k
+}
+
+/// Take the step `d`, halved until the deviance does not rise. Returns the number of halvings,
+/// 41 when no part of the step helped.
+fn advance(p: &Problem, path: &mut Path, w: &mut Work, d: &[f64]) -> usize
+    requires posed(p) && fits(w, p.y.len(), p.a.cols as int)
+    requires path.b.len() == p.a.cols && path.u.len() == p.y.len() && d.len() == p.a.cols
+    ensures fits(w, p.y.len(), p.a.cols as int)
+    ensures path.b.len() == p.a.cols && path.u.len() == p.y.len() && result <= 41
+{
+    let most = path.deviance + noise(&p, path.deviance);
+    let mut t = 1.0;
+    for h in 0..41usize
+        invariant fits(w, p.y.len(), p.a.cols as int)
+        invariant path.b.len() == p.a.cols && path.u.len() == p.y.len()
+    {
+        moved(&path.b, t, &d, &mut w.b);
+        predict_all(&p, &w.b, &mut w.u);
+        let now = deviance_at(&p, &w.u);
+        if now <= most {
+            path.deviance = now;
+            ml_matrix_cells::copy(&w.b, &mut path.b);
+            ml_matrix_cells::copy(&w.u, &mut path.u);
+            return h;
+        }
+        t = 0.5 * t;
+    }
+    41
+}
+
+/// One iteration. Returns whether the path goes on.
+fn iterate(p: &Problem, sides: &[f64], tolerance: f64, path: &mut Path, w: &mut Work) -> Result<
+    bool,
+    Error,
+>
+    uses alloc
+    requires posed(p) && fits(w, p.y.len(), p.a.cols as int)
+    requires path.b.len() == p.a.cols && path.u.len() == p.y.len()
+    ensures fits(w, p.y.len(), p.a.cols as int)
+    ensures path.b.len() == p.a.cols && path.u.len() == p.y.len()
+{
+    working(&p, &path.u, &mut w.roots, &mut w.right);
+    let d = match solution(&p.a, &w.roots, &w.right)? {
+        Some(x) => x,
+        None => {
+            return Ok(false);
+        }
+    };
+    let v = ml_matrix_product::multiply_vector(&p.a, &d)?;
+    if d.len() != p.a.cols || v.len() != p.y.len() {
+        return Err(Error::Shape);
+    }
+    match find(&p.a, &sides, &d, &v)? {
+        Some(f) => {
+            path.separated = true;
+            path.direction = ml_vec::copied(&f.direction)?;
+            path.still = ml_vec::copied(&f.still)?;
+            return Ok(false);
+        }
+        None => {}
+    }
+    let length = weighted_square(&w.roots, &v);
+    // Steps below 2^-48 of the linear predictors are rounding.
+    let least = 1.262177448353619e-29 * weighted_square(&w.roots, &path.u);
+    let short = length <= tolerance * tolerance * unit(&p, path.deviance) + least;
+    let small = is_small(&v, &path.u);
+    let h = advance(&p, &mut path, &mut w, &d);
+    if path.iterations < usize::MAX {
+        path.iterations = path.iterations + 1;
+    }
+    if h > 40 {
+        // Nothing lowers the deviance. That is as it should be at the best point.
+        path.converged = short && small;
+        return Ok(false);
+    }
+    if path.halvings < usize::MAX - 41 {
+        path.halvings = path.halvings + h;
+    }
+    path.converged = short && small && h == 0;
+    Ok(!path.converged)
+}
+
+fn sides_of(p: &Problem) -> Result<Vec<f64>, Error>
+    uses alloc
+    requires posed(p)
+{
+    let mut out: Vec<f64> = vec_new();
+    for i in 0..p.y.len() {
+        ml_vec::push(&mut out, tendency(p.family, p.link, p.y[i]))?;
+    }
+    Ok(out)
+}
+
+pub fn follow(p: &Problem, tolerance: f64, limit: usize) -> Result<Path, Error> {
+    if !is_posed(&p) {
+        return Err(Error::Shape);
+    }
+    let (m, k) = (p.a.rows, p.a.cols);
+    let sides = sides_of(&p)?;
+    let mut u = filled(m, 0.0)?;
+    let mut roots = filled(m, 0.0)?;
+    let b = begin(&p, &mut u, &mut roots)?;
+    let first = deviance_at(&p, &u);
+    let mut path = Path {
+        b: b,
+        u: u,
+        deviance: first,
+        iterations: 0,
+        halvings: 0,
+        converged: k == 0,
+        separated: false,
+        direction: vec_new(),
+        still: vec_new(),
+    };
+    let mut w = Work {
+        roots: roots,
+        right: filled(m, 0.0)?,
+        u: filled(m, 0.0)?,
+        b: filled(k, 0.0)?,
+    };
+    if path.b.len() != k || path.u.len() != m || w.roots.len() != m || w.right.len() != m {
+        return Err(Error::Shape);
+    }
+    if k == 0 {
+        return Ok(path);
+    }
+    walk(&p, &sides, tolerance, limit, &mut path, &mut w)?;
+    Ok(path)
+}
+
+fn walk(
+    p: &Problem,
+    sides: &[f64],
+    tolerance: f64,
+    limit: usize,
+    path: &mut Path,
+    w: &mut Work,
+) -> Result<(), Error>
+    uses alloc
+    requires posed(p) && path.b.len() == p.a.cols && path.u.len() == p.y.len()
+{
+    if w.roots.len() != p.y.len() || w.right.len() != p.y.len() || w.u.len() != p.y.len() {
+        return Err(Error::Shape);
+    }
+    if w.b.len() != p.a.cols {
+        return Err(Error::Shape);
+    }
+    for i in 0..limit
+        invariant fits(w, p.y.len(), p.a.cols as int)
+        invariant path.b.len() == p.a.cols && path.u.len() == p.y.len()
+    {
+        let more = iterate(&p, &sides, tolerance, &mut path, &mut w)?;
+        if !more {
+            return Ok(());
+        }
+    }
+    Ok(())
+}

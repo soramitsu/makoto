@@ -1,0 +1,270 @@
+use ml_buffer::Buffer;
+use ml_charts_data::drawn_rows;
+use ml_charts_page::{blank, height_for_rows, tell_all, x_named, y_named};
+use ml_charts_text::{count, counted};
+use ml_depend_measure::{measured, name};
+use ml_depend_near::informational_correlation;
+use ml_plot::Place;
+use ml_plot_theme::hue;
+use ml_random::{Rng, permutation, seeded};
+use ml_real::{NAN, clamp};
+use ml_shapes::Marker;
+use ml_vec::{filled, push};
+
+const MEASURES: usize = 8;
+
+fn measure_of(k: usize) -> Measure {
+    match k {
+        0 => Measure::Pearson,
+        1 => Measure::Spearman,
+        2 => Measure::Distance,
+        3 => Measure::Xi,
+        4 => Measure::Hoeffding,
+        5 => Measure::Near(3),
+        6 => Measure::Cells,
+        _ => Measure::Maximal(5),
+    }
+}
+
+pub fn strength(value: f64, m: Measure) -> f64 {
+    if value != value {
+        return NAN;
+    }
+    let v = match m {
+        Measure::Pearson => f64_abs(value),
+        Measure::Spearman => f64_abs(value),
+        Measure::Distance => if value > 0.0 { f64_sqrt(value) } else { 0.0 },
+        Measure::Near(_) => informational_correlation(value),
+        Measure::Cells => informational_correlation(value),
+        _ => value,
+    };
+    clamp(v, 0.0, 1.0)
+}
+
+/// The rows of two variables that have both numbers.
+struct Both {
+    x: Vec<f64>,
+    y: Vec<f64>,
+}
+
+fn both(x: &Numbers, y: &Numbers) -> Result<Both, Error>
+    uses alloc
+{
+    if x.values.len() != y.values.len() {
+        return Err(Error::Shape);
+    }
+    let mut out = Both { x: vec_new(), y: vec_new() };
+    for i in 0..x.values.len() {
+        if i < x.values.len() && i < y.values.len() {
+            let (a, b) = (x.values[i], y.values[i]);
+            if a == a && b == b {
+                push(&mut out.x, a)?;
+                push(&mut out.y, b)?;
+            }
+        }
+    }
+    Ok(out)
+}
+
+fn some(b: &Both, most: usize) -> Result<Both, Error>
+    uses alloc
+{
+    let kept = drawn_rows(b.x.len(), most)?;
+    let mut out = Both { x: vec_new(), y: vec_new() };
+    for i in 0..kept.len() {
+        if i < kept.len() && kept[i] && i < b.x.len() && i < b.y.len() {
+            push(&mut out.x, b.x[i])?;
+            push(&mut out.y, b.y[i])?;
+        }
+    }
+    Ok(out)
+}
+
+/// All measures of one pair of columns, on the scale of `strength`.
+fn scored(xs: &[f64], ys: &[f64]) -> Result<Vec<f64>, Error>
+    uses alloc
+{
+    let mut out: Vec<f64> = vec_new();
+    for k in 0..MEASURES {
+        let m = measure_of(k);
+        let v = measured(&xs, &ys, m)?;
+        push(&mut out, strength(v, m))?;
+    }
+    Ok(out)
+}
+
+fn turned(ys: &[f64], g: &mut Rng) -> Result<Vec<f64>, Error>
+    uses alloc
+{
+    let order = permutation(ys.len(), &mut g)?;
+    let mut out: Vec<f64> = vec_new();
+    for i in 0..order.len() {
+        let k = if i < order.len() { order[i] } else { 0 };
+        if k < ys.len() {
+            push(&mut out, ys[k])?;
+        }
+    }
+    Ok(out)
+}
+
+/// For each measure, the value at the place `0.95 (n + 1)` of its `n` sorted values. A larger one has a probability of at most 0.05.
+fn limits(all: &[f64], orders: usize) -> Result<Vec<f64>, Error>
+    uses alloc
+{
+    let mut out: Vec<f64> = vec_new();
+    let place = (orders +% 1) *% 19 / 20;
+    for k in 0..MEASURES {
+        let mut own: Vec<f64> = vec_new();
+        for t in 0..orders {
+            let at = t *% MEASURES +% k;
+            if at < all.len() {
+                push(&mut own, all[at])?;
+            }
+        }
+        let sorted = ml_stats_order::sorted(&own)?;
+        let at = place -% 1;
+        push(&mut out, if place > 0 && at < sorted.len() { sorted[at] } else { NAN })?;
+    }
+    Ok(out)
+}
+
+pub fn strengths(x: &Numbers, y: &Numbers, o: DependOptions) -> Result<Strengths, Error> {
+    let whole = both(&x, &y)?;
+    let own = some(&whole, o.rows)?;
+    let mut names: Vec<Measure> = vec_new();
+    for k in 0..MEASURES {
+        push(&mut names, measure_of(k))?;
+    }
+    if own.x.len() < 5 {
+        return Ok(
+            Strengths {
+                measures: names,
+                values: filled(MEASURES, NAN)?,
+                limits: filled(MEASURES, NAN)?,
+                used: own.x.len(),
+                all: whole.x.len(),
+            },
+        );
+    }
+    let values = scored(&own.x, &own.y)?;
+    let mut g = seeded(1);
+    let mut all: Vec<f64> = vec_new();
+    for _t in 0..o.orders {
+        let z = turned(&own.y, &mut g)?;
+        let v = scored(&own.x, &z)?;
+        ml_vec::extend(&mut all, &v)?;
+    }
+    Ok(
+        Strengths {
+            measures: names,
+            values: values,
+            limits: limits(&all, o.orders)?,
+            used: own.x.len(),
+            all: whole.x.len(),
+        },
+    )
+}
+
+/// The first letter of the name of a measure in upper case, except for xi.
+fn title_of(m: Measure) -> Result<Vec<u8>, Error>
+    uses alloc
+{
+    let mut b = Buffer::new();
+    match m {
+        Measure::Distance => b.text("Distance correlation"),
+        Measure::Xi => b.text("Chatterjee's xi"),
+        Measure::Near(_) => b.text("Information, neighbours"),
+        Measure::Cells => b.text("Information, cells"),
+        Measure::Maximal(_) => b.text("Maximal correlation"),
+        _ => name(&mut b, m),
+    }
+    b.finish()
+}
+
+fn draw_strengths(f: &mut Figure, s: &Strengths) -> Result<(), Error>
+    uses alloc
+{
+    f.sideways();
+    let n = s.measures.len();
+    let mut at: Vec<f64> = vec_new();
+    let mut zero: Vec<f64> = vec_new();
+    let mut v: Vec<f64> = vec_new();
+    let mut w: Vec<f64> = vec_new();
+    // The first measure is the uppermost, and the axis counts from below.
+    for k in 0..n {
+        let i = n -% 1 -% k;
+        if i < s.measures.len() && i < s.values.len() && i < s.limits.len() {
+            let text = title_of(s.measures[i])?;
+            f.x_name(&text);
+            push(&mut at, k as% f64)?;
+            push(&mut zero, 0.0)?;
+            push(&mut v, s.values[i])?;
+            push(&mut w, s.limits[i])?;
+        }
+    }
+    let (quiet, own) = (f.theme.quiet, hue(&f.theme, 0));
+    f.series("95% of random orders");
+    f.errors_between(&at, &zero, &w);
+    f.color(quiet);
+    f.series("This pair");
+    f.scatter(&at, &v);
+    f.color(own);
+    f.marker(Marker::Circle);
+    f.x_range(-0.6, n as% f64 - 0.4);
+    f.y_range(0.0, 1.0);
+    f.y_label("Strength");
+    f.legend(Place::Above);
+    Ok(())
+}
+
+fn say(f: &mut Figure, s: &Strengths, o: DependOptions)
+    uses alloc
+{
+    let mut b = Buffer::new();
+    b.text("\\it{n} = ");
+    count(&mut b, s.all);
+    if s.used < s.all {
+        b.text(", strengths from ");
+        count(&mut b, s.used);
+        b.text(" of them");
+    }
+    match b.finish() {
+        Ok(text) => if o.stated {
+            f.heading(&text);
+        },
+        Err(e) => f.failed(e),
+    }
+    let mut d = Buffer::new();
+    d.text("Two variables, and the strength of their relation under eight measures from ");
+    counted(&mut d, s.used, "row");
+    d.text(". Each bar reaches from 0 to the value that 95% of ");
+    counted(&mut d, o.orders, "random order");
+    d.text(
+        " of the second variable do not exceed. A point beyond its bar is more than unrelated data show.",
+    );
+    tell_all(&mut f, d);
+}
+
+pub fn measures_panel(x: &Numbers, y: &Numbers, o: DependOptions) -> Result<Figure, Error> {
+    let s = strengths(&x, &y, o)?;
+    let mut t = o.theme;
+    if o.grow {
+        t.height = height_for_rows(&t, MEASURES +% 3, 2.0);
+    }
+    let mut f = Figure::new(t);
+    f.panels(1, 2);
+    say(&mut f, &s, o);
+    f.panel(0, 0);
+    x_named(&mut f, &x.name);
+    y_named(&mut f, &y.name);
+    if s.used < 5 {
+        blank(&mut f, "Fewer than five pairs");
+        return Ok(f);
+    }
+    let whole = both(&x, &y)?;
+    let shown = some(&whole, 2000)?;
+    f.scatter(&shown.x, &shown.y);
+    f.panel(0, 1);
+    draw_strengths(&mut f, &s)?;
+    Ok(f)
+}

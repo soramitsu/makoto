@@ -1,0 +1,308 @@
+use learn_failure::{cloned, made, plain, put};
+use learn_model_int::abs_diff;
+use ml_error::Error;
+use ml_real::order_key;
+use ml_sort::argsort;
+
+const INFINITY: f64 = 1.0 / 0.0;
+
+pub fn dot(x: &[f64], y: &[f64]) -> f64 {
+    let mut sum: f64 = -0.0;
+    for i in 0..x.len() {
+        if i < y.len() {
+            sum = sum + x[i] * y[i];
+        }
+    }
+    sum
+}
+
+pub fn normalize(rows: &[Vec<i64>]) -> Result<Vec<Vec<f64>>, Failure> {
+    let mut out: Vec<Vec<f64>> = vec_new();
+    if rows.len() == 0 {
+        return Ok(out);
+    }
+    let mut low = cloned::<i64>(&rows[0])?;
+    let mut high = cloned::<i64>(&rows[0])?;
+    for i in 0..rows.len() {
+        widen(&mut low, &mut high, &rows[i]);
+    }
+    for i in 0..rows.len() {
+        let row = scaled(&rows[i], &low, &high)?;
+        put(&mut out, row)?;
+    }
+    Ok(out)
+}
+
+fn widen(low: &mut [i64], high: &mut [i64], row: &[i64]) {
+    for i in 0..row.len() {
+        if i < low.len() && i < high.len() {
+            if row[i] < low[i] {
+                low[i] = row[i];
+            }
+            if row[i] > high[i] {
+                high[i] = row[i];
+            }
+        }
+    }
+}
+
+fn scaled(row: &[i64], low: &[i64], high: &[i64]) -> Result<Vec<f64>, Failure>
+    uses alloc
+{
+    let mut out: Vec<f64> = vec_new();
+    for i in 0..row.len() {
+        if i < low.len() && i < high.len() {
+            let width = abs_diff(high[i], low[i]);
+            let least: u64 = if width > 1 { width } else { 1 };
+            put(&mut out, (abs_diff(row[i], low[i]) as% f64) / (least as% f64))?;
+        }
+    }
+    Ok(out)
+}
+
+/// The mean of one output.
+fn mean(labels: &[Vec<f64>], j: usize) -> f64 {
+    let mut sum: f64 = -0.0;
+    for k in 0..labels.len() {
+        if j < labels[k].len() {
+            sum = sum + labels[k][j];
+        }
+    }
+    sum / (labels.len() as% f64)
+}
+
+/// Add `x` times `delta`.
+fn add(cov: &mut [f64], x: &[f64], delta: f64) {
+    for i in 0..cov.len() {
+        if i < x.len() {
+            cov[i] = cov[i] + x[i] * delta;
+        }
+    }
+}
+
+pub fn projection(pool: &[Vec<f64>], indices: &[usize], labels: &[Vec<f64>]) -> Result<
+    Vec<f64>,
+    Failure,
+> {
+    if pool.len() == 0 || labels.len() == 0 {
+        return Err(plain(Error::Shape));
+    }
+    let mut direction = made(pool[0].len(), 0.0)?;
+    let mut best: f64 = 0.0;
+    for j in 0..labels[0].len() {
+        let middle = mean(&labels, j);
+        let mut cov = made(pool[0].len(), 0.0)?;
+        for k in 0..labels.len() {
+            if k < indices.len() && j < labels[k].len() {
+                if indices[k] < pool.len() {
+                    add(&mut cov, &pool[indices[k]], labels[k][j] - middle);
+                }
+            }
+        }
+        let energy = dot(&cov, &cov);
+        if energy > best {
+            best = energy;
+            direction = cov;
+        }
+    }
+    Ok(direction)
+}
+
+fn point(a: usize) -> Blend {
+    Blend { a: a, b: a, p: 0.0 }
+}
+
+impl Blend {
+    pub fn moments(&self, y: &[Vec<f64>], j: usize) -> Moments {
+        if self.a >= y.len() || self.b >= y.len() {
+            return Moments { first: 0.0, square: 0.0 };
+        }
+        if j >= y[self.a].len() || j >= y[self.b].len() {
+            return Moments { first: 0.0, square: 0.0 };
+        }
+        let a: f64 = y[self.a][j];
+        let b: f64 = y[self.b][j];
+        Moments { first: a + self.p * (b - a), square: a * a + self.p * (b * b - a * a) }
+    }
+}
+
+impl Neighbors {
+    pub fn none() -> Neighbors {
+        Neighbors { distance: INFINITY, slot: 0, next_distance: INFINITY, next_slot: 0 }
+    }
+
+    pub fn insert(&mut self, distance: f64, slot: usize) {
+        if distance < self.next_distance {
+            if distance < self.distance {
+                self.next_distance = self.distance;
+                self.next_slot = self.slot;
+                self.distance = distance;
+                self.slot = slot;
+            } else {
+                self.next_distance = distance;
+                self.next_slot = slot;
+            }
+        }
+    }
+
+    pub fn blend(&self) -> Blend {
+        let u: f64 = self.distance;
+        let v: f64 = self.next_distance;
+        if u == 0.0 || v == INFINITY {
+            return point(self.slot);
+        }
+        Blend { a: self.slot, b: self.next_slot, p: u / (u + v) }
+    }
+}
+
+/// Whether a direction is zero, which makes its view fall back to the nearest rows.
+fn flat(direction: &[f64]) -> bool {
+    for i in 0..direction.len() {
+        if direction[i] != 0.0 {
+            return false;
+        }
+    }
+    true
+}
+
+impl View {
+    /// The position of `x` on the line of this view.
+    fn coordinate(&self, x: &[f64]) -> f64 {
+        match self.geometry {
+            Geometry::Joint => 0.0,
+            Geometry::Axis(j) => if j < x.len() { x[j] } else { 0.0 },
+            Geometry::Projection(direction) => dot(&direction, &x),
+        }
+    }
+
+    pub fn refresh(&mut self, pool: &[Vec<f64>], indices: &[usize], labels: &[Vec<f64>]) -> Result<
+        (),
+        Failure,
+    > {
+        self.knots = vec_new();
+        let kind = match self.geometry {
+            Geometry::Joint => 0u8,
+            Geometry::Axis(_) => 1u8,
+            Geometry::Projection(_) => 2u8,
+        };
+        if kind == 0 {
+            return Ok(());
+        }
+        if kind == 2 {
+            let direction = projection(&pool, &indices, &labels)?;
+            let none = flat(&direction);
+            self.geometry = Geometry::Projection(direction);
+            if none {
+                return Ok(());
+            }
+        }
+        let mut at: Vec<f64> = vec_new();
+        let mut keys: Vec<i64> = vec_new();
+        for slot in 0..indices.len() {
+            if indices[slot] >= pool.len() {
+                return Err(plain(Error::Shape));
+            }
+            let z = self.coordinate(&pool[indices[slot]]);
+            put(&mut at, z)?;
+            put(&mut keys, order_key(z))?;
+        }
+        self.knots = distinct(&at, &keys)?;
+        Ok(())
+    }
+
+    pub fn predict(&self, x: &[f64], nearest: Neighbors) -> Blend {
+        let size: usize = self.knots.len();
+        if size == 0 {
+            return nearest.blend();
+        }
+        let q = self.coordinate(&x);
+        let i = below(&self.knots, q);
+        if i == 0 {
+            return point(self.knots[0].slot);
+        }
+        if i >= size {
+            return point(self.knots[size - 1].slot);
+        }
+        let left = self.knots[i - 1];
+        let right = self.knots[i];
+        Blend { a: left.slot, b: right.slot, p: (q - left.at) / (right.at - left.at) }
+    }
+}
+
+/// The knots in order.
+///
+/// A projection may collapse distinct rows. Keep the earliest label
+/// at each knot and let subsequent errors penalize that view.
+fn distinct(at: &[f64], keys: &[i64]) -> Result<Vec<Knot>, Failure>
+    uses alloc
+{
+    let order = match argsort(&keys) {
+        Ok(v) => v,
+        Err(e) => {
+            return Err(plain(e));
+        }
+    };
+    let mut out: Vec<Knot> = vec_new();
+    let mut last: f64 = 0.0;
+    for i in 0..order.len() {
+        if i >= order.len() {
+            break;
+        }
+        let slot: usize = order[i];
+        if slot < at.len() {
+            let z: f64 = at[slot];
+            if out.len() == 0 || z != last {
+                put(&mut out, Knot { at: z, slot: slot })?;
+                last = z;
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// How many knots lie below `q`. The knots are sorted.
+fn below(knots: &[Knot], q: f64) -> usize {
+    let mut lo: usize = 0;
+    let mut hi: usize = knots.len();
+    for step in 0..64u32 {
+        if lo >= hi {
+            break;
+        }
+        let mid: usize = lo + (hi - lo) / 2;
+        if mid >= knots.len() {
+            break;
+        }
+        if knots[mid].at < q {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+    lo
+}
+
+pub fn priority(
+    views: &[View],
+    x: &[f64],
+    nearest: Neighbors,
+    labels: &[Vec<f64>],
+    coverage: f64,
+) -> f64 {
+    let width: usize = if labels.len() > 0 { labels[0].len() } else { 0 };
+    let mut mean: [f64; 8] = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0];
+    let mut second: f64 = 0.0;
+    for k in 0..views.len() {
+        let blend = views[k].predict(&x, nearest);
+        let weight: f64 = views[k].weight;
+        for j in 0..width {
+            if j < 8 {
+                let m = blend.moments(&labels, j);
+                mean[j] = mean[j] + weight * m.first;
+                second = second + weight * m.square;
+            }
+        }
+    }
+    let variance: f64 = second - dot(&mean, &mean);
+    let positive: f64 = if variance > 0.0 { variance } else { 0.0 };
+    positive / (width as% f64) + 0.005 * coverage
+}

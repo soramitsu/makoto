@@ -1,0 +1,746 @@
+use cmd_code::{Exit, binding, exit, line, lines, words};
+use cmd_draft::{block, join, propose, put};
+use cmd_node::{Body, Form, body, first, following, form};
+use cmd_rule::{bind, negated};
+use cmd_tree::{is, place};
+use ml_text::equal;
+
+/// Add the text that consists of `parts`.
+fn cat<const N: usize>(d: &mut Draft, parts: [usize; N]) -> usize
+    uses alloc
+    ensures d.bodies.len() == old(d).bodies.len()
+{
+    join(&mut d, &parts)
+}
+
+/// Add the block with the lines of one text.
+fn boxed(d: &mut Draft, inside: usize) -> usize
+    uses alloc
+    ensures d.bodies.len() == old(d).bodies.len()
+{
+    let parts = [inside];
+    block(&mut d, &parts)
+}
+
+/// Whether the node `i` is a field of a place, whose variable is not `output`.
+fn reads(t: &Tree, i: usize, output: usize) -> bool {
+    if form(&t, i) != Form::Field {
+        return false;
+    }
+    match root(&t, i) {
+        Some(k) => form(&t, k) == Form::Name && !same_name(&t, k, output),
+        None => false,
+    }
+}
+
+/// What the fields in the node `i` are fields of.
+fn root(t: &Tree, i: usize) -> Option<usize> {
+    let mut k = i;
+    let limit: usize = t.nodes.len();
+    for _ in 0..limit {
+        if form(&t, k) != Form::Field {
+            return Some(k);
+        }
+        k = match first(&t, k) {
+            Some(next) => next,
+            None => {
+                return None;
+            }
+        };
+    }
+    None
+}
+
+/// Whether the last part of the path `i` is the name `name`.
+fn same_name(t: &Tree, i: usize, name: usize) -> bool {
+    if i >= t.nodes.len() || name >= t.nodes.len() {
+        return false;
+    }
+    let x = t.nodes[i].word;
+    let y = t.nodes[name].word;
+    if x.start > x.end || x.end > t.bytes.len() || y.start > y.end || y.end > t.bytes.len() {
+        return false;
+    }
+    let mut from = x.start;
+    for k in x.start..x.end
+        invariant x.start <= from && from <= x.end && x.end <= t.bytes.len()
+    {
+        if t.bytes[k] == 58 {
+            from = k + 1;
+        }
+    }
+    equal(&t.bytes[from..x.end], &t.bytes[y.start..y.end])
+}
+
+/// Whether the node `i` is an operation that always has a value.
+fn total(t: &Tree, i: usize) -> bool {
+    form(&t, i) == Form::Binary
+        && (is(&t, i, "&")
+            || is(&t, i, "|")
+            || is(&t, i, "^")
+            || is(&t, i, "+%")
+            || is(&t, i, "-%")
+            || is(&t, i, "*%"))
+}
+
+/// Where the node `k` stands in the text of the node `i`.
+fn inside(t: &Tree, i: usize, k: usize) -> Span {
+    let whole = place(&t, i);
+    let x = place(&t, k);
+    if whole.start <= x.start && x.start <= x.end {
+        Span { start: x.start - whole.start, end: x.end - whole.start }
+    } else {
+        Span { start: 0, end: 0 }
+    }
+}
+
+/// The argument `k` of the value `hit`, when it only reads fields.
+fn field(t: &Tree, hit: usize, k: usize, output: usize) -> Option<Field> {
+    let none = Span { start: 0, end: 0 };
+    let at = inside(&t, hit, k);
+    if !total(&t, k) {
+        return if reads(&t, k, output) {
+            Some(Field { at: at, binary: false, left: none, right: none })
+        } else {
+            None
+        };
+    }
+    let left = match first(&t, k) {
+        Some(x) => x,
+        None => {
+            return None;
+        }
+    };
+    let right = match following(&t, k, left) {
+        Some(x) => x,
+        None => {
+            return None;
+        }
+    };
+    if !reads(&t, left, output) || !reads(&t, right, output) {
+        return None;
+    }
+    Some(Field { at: at, binary: true, left: inside(&t, hit, left), right: inside(&t, hit, right) })
+}
+
+/// The first two arguments of the call `hit` that only read fields. The function has a prefix, as
+/// in `Event::Hit`.
+fn arguments(t: &Tree, hit: usize, output: usize, s: &mut Site) {
+    if form(&t, hit) != Form::Call {
+        return;
+    }
+    let callee = match first(&t, hit) {
+        Some(k) => k,
+        None => {
+            return;
+        }
+    };
+    if !prefixed(&t, callee) {
+        return;
+    }
+    let mut at = following(&t, hit, callee);
+    let limit: usize = t.nodes.len();
+    for _ in 0..limit {
+        let k = match at {
+            Some(k) => k,
+            None => {
+                return;
+            }
+        };
+        if s.count >= 2 {
+            return;
+        }
+        match field(&t, hit, k, output) {
+            Some(f) => {
+                let n = s.count;
+                s.fields[n] = f;
+                s.count = n + 1;
+            }
+            None => {}
+        }
+        at = following(&t, hit, k);
+    }
+}
+
+/// Whether the path `i` has a prefix.
+fn prefixed(t: &Tree, i: usize) -> bool {
+    if i >= t.nodes.len() {
+        return false;
+    }
+    let x = t.nodes[i].word;
+    if x.start > x.end || x.end > t.bytes.len() {
+        return false;
+    }
+    for k in x.start..x.end {
+        if t.bytes[k] == 58 {
+            return true;
+        }
+    }
+    false
+}
+
+/// The first field that the test `condition` borrows.
+fn borrowed(t: &Tree, condition: usize) -> Option<usize> {
+    if form(&t, condition) != Form::Call {
+        return None;
+    }
+    let mut at = first(&t, condition);
+    let limit: usize = t.nodes.len();
+    for _ in 0..limit {
+        let k = match at {
+            Some(k) => k,
+            None => {
+                return None;
+            }
+        };
+        if form(&t, k) == Form::Borrow {
+            match first(&t, k) {
+                Some(x) => if form(&t, x) == Form::Field {
+                    return Some(x);
+                },
+                None => {}
+            }
+        }
+        at = following(&t, condition, k);
+    }
+    None
+}
+
+/// The statement `i` before the match.
+fn stop(d: &mut Draft, t: &Tree, source: &[u8], i: usize) -> Result<Stop, Error>
+    uses alloc
+    ensures d.bodies.len() == old(d).bodies.len()
+{
+    let whole = line(&mut d, &t, &source, i);
+    match exit(&t, i) {
+        Some(x) => {
+            let condition = words(&mut d, &t, &source, x.condition);
+            let b = body(&t, x.block)?;
+            let count = b.statements.len();
+            let inner = lines(&mut d, &t, &source, &b.statements, 0, count);
+            Ok(Stop { leaves: true, lines: whole, condition: condition, block: inner })
+        }
+        None => Ok(Stop { leaves: false, lines: whole, condition: 0, block: 0 }),
+    }
+}
+
+/// The arm `i` of the match, unless it is a block without a value.
+fn arm(d: &mut Draft, t: &Tree, source: &[u8], i: usize) -> Result<Option<Arm>, Error>
+    uses alloc
+    ensures d.bodies.len() == old(d).bodies.len()
+{
+    let pattern = match first(&t, i) {
+        Some(k) => k,
+        None => {
+            return Ok(None);
+        }
+    };
+    let inner = match following(&t, i, pattern) {
+        Some(k) => k,
+        None => {
+            return Ok(None);
+        }
+    };
+    let name = words(&mut d, &t, &source, pattern);
+    let whole = words(&mut d, &t, &source, inner);
+    if form(&t, inner) != Form::Block {
+        return Ok(
+            Some(Arm {
+                pattern: name,
+                whole: whole,
+                block: false,
+                count: 0,
+                lines: 0,
+                first: 0,
+                others: 0,
+                value: whole,
+            }),
+        );
+    }
+    let b = body(&t, inner)?;
+    let tail = match b.tail {
+        Some(k) => k,
+        None => {
+            return Ok(None);
+        }
+    };
+    let count = b.statements.len();
+    let one: usize = if count > 0 { 1 } else { 0 };
+    let start = lines(&mut d, &t, &source, &b.statements, 0, one);
+    let others = lines(&mut d, &t, &source, &b.statements, one, count);
+    let all = cat(&mut d, [start, others]);
+    let value = words(&mut d, &t, &source, tail);
+    Ok(
+        Some(Arm {
+            pattern: name,
+            whole: whole,
+            block: true,
+            count: count,
+            lines: all,
+            first: start,
+            others: others,
+            value: value,
+        }),
+    )
+}
+
+/// Read the statement `choice`, a match with two arms, into `s`. False when it is something else.
+fn choose(d: &mut Draft, t: &Tree, source: &[u8], choice: usize, s: &mut Site) -> Result<
+    bool,
+    Error,
+>
+    uses alloc
+    ensures d.bodies.len() == old(d).bodies.len()
+{
+    let bound = match binding(&t, choice) {
+        Some(b) => b,
+        None => {
+            return Ok(false);
+        }
+    };
+    if !bound.plain || form(&t, bound.value) != Form::Match {
+        return Ok(false);
+    }
+    let input = match first(&t, bound.value) {
+        Some(k) => k,
+        None => {
+            return Ok(false);
+        }
+    };
+    let left = match following(&t, bound.value, input) {
+        Some(k) => k,
+        None => {
+            return Ok(false);
+        }
+    };
+    let right = match following(&t, bound.value, left) {
+        Some(k) => k,
+        None => {
+            return Ok(false);
+        }
+    };
+    if following(&t, bound.value, right) != None {
+        return Ok(false);
+    }
+    let one = arm(&mut d, &t, &source, left)?;
+    let two = arm(&mut d, &t, &source, right)?;
+    let first_arm = match one {
+        Some(a) => a,
+        None => {
+            return Ok(false);
+        }
+    };
+    let second_arm = match two {
+        Some(a) => a,
+        None => {
+            return Ok(false);
+        }
+    };
+    s.arms = [first_arm, second_arm];
+    s.key = words(&mut d, &t, &source, bound.name);
+    s.input = words(&mut d, &t, &source, input);
+    s.selected = line(&mut d, &t, &source, choice);
+    s.reversible = !anything(&t, left) && !anything(&t, right);
+    s.field = form(&t, input) == Form::Field || form(&t, input) == Form::Name;
+    s.place = match root(&t, input) {
+        Some(k) => form(&t, k) == Form::Name,
+        None => false,
+    };
+    Ok(true)
+}
+
+pub fn choice(d: &mut Draft, t: &Tree, source: &[u8], i: usize) -> Result<Option<Site>, Error> {
+    let mut s = nothing();
+    let fits = choose(&mut d, &t, &source, i, &mut s)?;
+    Ok(if fits { Some(s) } else { None })
+}
+
+/// Whether the arm `i` takes every value.
+fn anything(t: &Tree, i: usize) -> bool {
+    match first(&t, i) {
+        Some(k) => is(&t, k, "_"),
+        None => false,
+    }
+}
+
+/// Read the first `depth` statements into `s`.
+fn prefix(
+    d: &mut Draft,
+    t: &Tree,
+    source: &[u8],
+    list: &[usize],
+    depth: usize,
+    s: &mut Site,
+) -> Result<(), Error>
+    uses alloc
+    ensures d.bodies.len() == old(d).bodies.len()
+{
+    s.depth = depth;
+    s.head = lines(&mut d, &t, &source, &list, 0, depth);
+    if depth == 0 || depth > list.len() {
+        return Ok(());
+    }
+    s.prior = lines(&mut d, &t, &source, &list, 0, depth - 1);
+    s.last = stop(&mut d, &t, &source, list[depth - 1])?;
+    if depth > 1 {
+        s.earlier = lines(&mut d, &t, &source, &list, 0, depth - 2);
+        s.outer = stop(&mut d, &t, &source, list[depth - 2])?;
+    }
+    if depth > 8 {
+        return Ok(());
+    }
+    let mut all = true;
+    for i in 0..depth
+        invariant depth <= 8 && depth <= list.len()
+        invariant d.bodies.len() == old(d).bodies.len()
+    {
+        let one = stop(&mut d, &t, &source, list[i])?;
+        s.stops[i] = one;
+        all = all && one.leaves;
+    }
+    s.exits = all;
+    Ok(())
+}
+
+/// The last assignment, if the statement `i` is one.
+fn step(d: &mut Draft, t: &Tree, source: &[u8], i: usize, output: usize) -> Option<Step>
+    uses alloc
+    ensures d.bodies.len() == old(d).bodies.len()
+{
+    let kind = form(&t, i);
+    if kind != Form::Assign && kind != Form::Update {
+        return None;
+    }
+    let target = match first(&t, i) {
+        Some(k) => k,
+        None => {
+            return None;
+        }
+    };
+    let value = match following(&t, i, target) {
+        Some(k) => k,
+        None => {
+            return None;
+        }
+    };
+    let what = form(&t, value);
+    let old_place = words(&mut d, &t, &source, target);
+    let new_value = words(&mut d, &t, &source, value);
+    let next = bind(&mut d, "learn_next", new_value);
+    let is_next = put(&mut d, " = learn_next;\n");
+    let commit = cat(&mut d, [old_place, is_next]);
+    Some(Step {
+        plain: kind == Form::Assign,
+        constant: what == Form::Integer || what == Form::Truth || what == Form::Nothing,
+        binary: what == Form::Binary,
+        local: what == Form::Binary && counts(&t, value, output),
+        next: next,
+        commit: commit,
+    })
+}
+
+/// Whether the operation `i` takes a variable other than `output` and an integer.
+fn counts(t: &Tree, i: usize, output: usize) -> bool {
+    let left = match first(&t, i) {
+        Some(k) => k,
+        None => {
+            return false;
+        }
+    };
+    let right = match following(&t, i, left) {
+        Some(k) => k,
+        None => {
+            return false;
+        }
+    };
+    form(&t, left) == Form::Name && !same_name(&t, left, output) && form(&t, right) == Form::Integer
+}
+
+/// A site without anything.
+fn nothing() -> Site {
+    let none = Span { start: 0, end: 0 };
+    let part = Field { at: none, binary: false, left: none, right: none };
+    let end = Stop { leaves: false, lines: 0, condition: 0, block: 0 };
+    let side = Arm {
+        pattern: 0,
+        whole: 0,
+        block: false,
+        count: 0,
+        lines: 0,
+        first: 0,
+        others: 0,
+        value: 0,
+    };
+    let assigned = Step {
+        plain: false,
+        constant: false,
+        binary: false,
+        local: false,
+        next: 0,
+        commit: 0,
+    };
+    Site {
+        before: 0,
+        call: 0,
+        store: 0,
+        test: 0,
+        condition: 0,
+        yes: 0,
+        no: 0,
+        miss: 0,
+        plain_miss: false,
+        name: 0,
+        produced: 0,
+        step: assigned,
+        copies: false,
+        copy: 0,
+        guard: 0,
+        returns: false,
+        hit: 0,
+        fields: [part, part],
+        count: 0,
+        joined: false,
+        selected: 0,
+        key: 0,
+        input: 0,
+        arms: [side, side],
+        read: 0,
+        reversible: false,
+        place: false,
+        field: false,
+        depth: 0,
+        head: 0,
+        prior: 0,
+        earlier: 0,
+        last: end,
+        outer: end,
+        exits: false,
+        stops: [end; 8],
+    }
+}
+
+pub fn site(d: &mut Draft, t: &Tree, source: &[u8], entry: usize) -> Result<Option<Site>, Error> {
+    let b = body(&t, entry)?;
+    let n = b.statements.len();
+    let tail = match b.tail {
+        Some(k) => k,
+        None => {
+            return Ok(None);
+        }
+    };
+    if n < 3 {
+        return Ok(None);
+    }
+    let produce = b.statements[n - 3];
+    let write = b.statements[n - 2];
+    let test = b.statements[n - 1];
+    let output = match binding(&t, produce) {
+        Some(x) => x,
+        None => {
+            return Ok(None);
+        }
+    };
+    let leave = match exit(&t, test) {
+        Some(x) => x,
+        None => {
+            return Ok(None);
+        }
+    };
+    if form(&t, output.value) != Form::Call {
+        return Ok(None);
+    }
+    let assigned = step(&mut d, &t, &source, write, output.name);
+    let mut s = nothing();
+    match assigned {
+        Some(x) => {
+            s.step = x;
+        }
+        None => {
+            return Ok(None);
+        }
+    }
+    s.before = lines(&mut d, &t, &source, &b.statements, 0, n - 3);
+    s.call = line(&mut d, &t, &source, produce);
+    s.store = line(&mut d, &t, &source, write);
+    s.test = line(&mut d, &t, &source, test);
+    s.name = words(&mut d, &t, &source, output.name);
+    s.produced = words(&mut d, &t, &source, output.value);
+    s.miss = words(&mut d, &t, &source, tail);
+    s.plain_miss = form(&t, tail) == Form::Name;
+    ending(&mut d, &t, &source, leave, output.name, &mut s)?;
+    if !output.plain || n < 4 {
+        return Ok(Some(s));
+    }
+    // A read may stand between the match and the call.
+    let mut choice = n - 4;
+    if n > 4 {
+        match binding(&t, b.statements[n - 4]) {
+            Some(x) => if form(&t, x.value) == Form::Field || form(&t, x.value) == Form::Name {
+                choice = n - 5;
+                s.read = line(&mut d, &t, &source, b.statements[n - 4]);
+            },
+            None => {}
+        }
+    }
+    s.joined = choose(&mut d, &t, &source, b.statements[choice], &mut s)?;
+    if s.joined {
+        prefix(&mut d, &t, &source, &b.statements, choice, &mut s)?;
+    }
+    Ok(Some(s))
+}
+
+/// Read the last test and what it returns into `s`.
+fn ending(
+    d: &mut Draft,
+    t: &Tree,
+    source: &[u8],
+    leave: Exit,
+    output: usize,
+    s: &mut Site,
+) -> Result<(), Error>
+    uses alloc
+    ensures d.bodies.len() == old(d).bodies.len()
+{
+    s.condition = words(&mut d, &t, &source, leave.condition);
+    let b = body(&t, leave.block)?;
+    let count = b.statements.len();
+    s.yes = lines(&mut d, &t, &source, &b.statements, 0, count);
+    let start = put(&mut d, "return ");
+    let end = put(&mut d, ";\n");
+    s.no = cat(&mut d, [start, s.miss, end]);
+    if count == 1 && form(&t, b.statements[0]) == Form::Return {
+        match first(&t, b.statements[0]) {
+            Some(hit) => {
+                s.returns = true;
+                s.hit = words(&mut d, &t, &source, hit);
+                arguments(&t, hit, output, &mut s);
+            }
+            None => {}
+        }
+    }
+    match borrowed(&t, leave.condition) {
+        Some(k) => {
+            let copied = words(&mut d, &t, &source, k);
+            let whole = place(&t, leave.condition);
+            let x = place(&t, k);
+            if whole.start <= x.start
+                && x.start <= x.end
+                && x.end <= whole.end
+                && whole.end <= source.len() {
+                let left = put(&mut d, &source[whole.start..x.start]);
+                let name = put(&mut d, "learn_input");
+                let right = put(&mut d, &source[x.end..whole.end]);
+                s.copies = true;
+                s.copy = bind(&mut d, "learn_input", copied);
+                s.guard = cat(&mut d, [left, name, right]);
+            }
+        }
+        None => {}
+    }
+    Ok(())
+}
+
+/// The lines of an arm with the text of a slot. There are none when the arm has too few.
+fn filled(d: &mut Draft, arm: Arm, slot: Slot) -> Option<usize>
+    uses alloc
+    ensures d.bodies.len() == old(d).bodies.len()
+{
+    if !arm.block || slot.at > arm.count || slot.at > 1 {
+        return None;
+    }
+    if slot.at == 0 {
+        let start = cat(&mut d, [slot.text, arm.lines]);
+        return Some(start);
+    }
+    let split = cat(&mut d, [arm.first, slot.text, arm.others]);
+    Some(split)
+}
+
+pub fn scheduled(
+    d: &mut Draft,
+    site: Option<Site>,
+    ends: Ends,
+    reverse: bool,
+    headers: Pair,
+    slot: Option<Slot>,
+) -> Option<usize> {
+    let s = match site {
+        Some(s) => s,
+        None => {
+            return None;
+        }
+    };
+    let arrow = put(&mut d, " => ");
+    let comma = put(&mut d, ",\n");
+    let start = put(&mut d, "let ");
+    let is_value = put(&mut d, " = ");
+    let end = put(&mut d, ";\n");
+    let mut arms: usize = 0;
+    for k in 0usize..2
+        invariant d.bodies.len() == old(d).bodies.len()
+    {
+        let i = if reverse { 1 - k } else { k };
+        let arm = s.arms[i];
+        let header = if i == 0 { headers.first } else { headers.second };
+        let mut inner = arm.whole;
+        match if i == 0 { ends.first } else { ends.second } {
+            Some(rest) => {
+                let mut before = arm.lines;
+                match slot {
+                    Some(x) => if x.arm == i {
+                        let with = filled(&mut d, arm, x);
+                        before = match with {
+                            Some(y) => y,
+                            None => {
+                                return None;
+                            }
+                        };
+                    },
+                    None => {}
+                }
+                let code = cat(
+                    &mut d,
+                    [header, before, start, s.key, is_value, arm.value, end, rest],
+                );
+                inner = boxed(&mut d, code);
+            }
+            None => if header != 0 {
+                let code = cat(&mut d, [header, arm.whole]);
+                inner = boxed(&mut d, code);
+            },
+        }
+        arms = cat(&mut d, [arms, arm.pattern, arrow, inner, comma]);
+    }
+    let head = put(&mut d, "match ");
+    let space = put(&mut d, " ");
+    let all = boxed(&mut d, arms);
+    let whole = cat(&mut d, [head, s.input, space, all]);
+    Some(whole)
+}
+
+pub fn emit(d: &mut Draft, site: Option<Site>, family: &[u8], nested: &[u8], code: usize) {
+    let s = match site {
+        Some(s) => s,
+        None => {
+            return;
+        }
+    };
+    let whole = [s.head, code];
+    propose(&mut d, &family, &whole);
+    if s.last.leaves {
+        let inside = inverted(&mut d, s.last, code);
+        let turned = [s.prior, inside];
+        propose(&mut d, &nested, &turned);
+    }
+}
+
+pub fn inverted(d: &mut Draft, stop: Stop, rest: usize) -> usize {
+    let start = put(&mut d, "if ");
+    let condition = negated(&mut d, stop.condition);
+    let space = put(&mut d, " ");
+    let left = boxed(&mut d, rest);
+    let otherwise = put(&mut d, " else ");
+    let taken = boxed(&mut d, stop.block);
+    let end = put(&mut d, "\n");
+    cat(&mut d, [start, condition, space, left, otherwise, taken, end])
+}

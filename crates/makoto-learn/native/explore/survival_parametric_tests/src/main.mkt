@@ -1,0 +1,359 @@
+// Checks of `ml_survival_parametric`. With an argument the program runs its own checks: what the
+// functions refuse, and how close the estimates come to planted ones in simulated samples. Without
+// one it answers the requests of `verify.py` from the standard input.
+
+mod ml_aft_shapes;
+mod ml_aft_table;
+mod ml_buffer;
+mod ml_check;
+mod ml_draw;
+mod ml_error;
+mod ml_infer;
+mod ml_infer_requests;
+mod ml_matrix;
+mod ml_matrix_product;
+mod ml_model_glm;
+mod ml_normal;
+mod ml_random;
+mod ml_real;
+mod ml_survival_lives;
+mod ml_survival_parametric;
+mod ml_survival_requests;
+mod ml_survival_sample;
+mod ml_vec;
+mod trials;
+
+use ml_aft_shapes::{Double, Life, Single, above, below, between, density};
+use ml_aft_table::Spans;
+use ml_buffer::Buffer;
+use ml_check::Report;
+use ml_error::Error;
+use ml_infer::Test;
+use ml_infer_requests::{
+    Input,
+    at_end,
+    print_line,
+    read_input,
+    show_error,
+    take_byte,
+    take_count,
+    take_counts,
+    take_number,
+    take_numbers,
+};
+use ml_matrix::{Matrix, from_vec};
+use ml_model_glm::Separation;
+use ml_survival_lives::{cumulative_hazards, hazard_ratios, life_curves, life_quantiles};
+use ml_survival_parametric::{
+    Parametric,
+    ParametricOptions,
+    overall,
+    parametric,
+    parametric_options,
+    term,
+};
+use ml_survival_requests::{field, field_count, fields, fields_of_test};
+use trials::{own_checks, timed};
+
+fn main() -> u8
+    uses io, alloc, env
+{
+    let mut text = [0u8; 1024];
+    let length = os_arg(1, &mut text);
+    let mut r = Report::new();
+    let done = if length == -2 { serve() } else { own_checks(&mut r, 0.95) };
+    match done {
+        Ok(_) => {}
+        Err(_) => r.expect("no error", false),
+    }
+    if length == -2 {
+        return if r.failed { 1 } else { 0 };
+    }
+    r.finish()
+}
+
+fn serve() -> Result<(), Error>
+    uses io, alloc
+{
+    let mut i = read_input()?;
+    for _request in 0..u64::MAX {
+        if at_end(&i) {
+            break;
+        }
+        let op = take_byte(&mut i);
+        let mut b = Buffer::new();
+        if op == 20 {
+            shapes(&mut i, &mut b);
+        } else if op == 21 {
+            let family = take_byte(&mut i);
+            let life = life_of(family);
+            let n = take_count(&mut i);
+            let p = take_count(&mut i);
+            let times = take_count(&mut i);
+            let t = timed(life, n, p, times)?;
+            b.text("sum");
+            field(&mut b, t.sum);
+            field_count(&mut b, t.steps);
+        } else {
+            of_fits(op, &mut i, &mut b)?;
+        }
+        print_line(b)?;
+    }
+    Ok(())
+}
+
+fn life_of(k: usize) -> Life {
+    match k {
+        0 => Life::Exponential,
+        1 => Life::Weibull,
+        2 => Life::LogNormal,
+        _ => Life::LogLogistic,
+    }
+}
+
+// The distributions
+
+fn show_single(b: &mut Buffer, s: Single)
+    uses alloc
+{
+    field(&mut b, s.value);
+    field(&mut b, s.slope);
+    field(&mut b, s.curve);
+}
+
+fn show_double(b: &mut Buffer, d: Double)
+    uses alloc
+{
+    field(&mut b, d.value);
+    field(&mut b, d.z);
+    field(&mut b, d.h);
+    field(&mut b, d.zz);
+    field(&mut b, d.zh);
+    field(&mut b, d.hh);
+}
+
+fn shapes(i: &mut Input, b: &mut Buffer)
+    uses alloc
+{
+    let family = take_byte(&mut i);
+    let life = life_of(family);
+    let z = take_number(&mut i);
+    let h = take_number(&mut i);
+    b.text("shapes");
+    show_single(&mut b, density(life, z));
+    show_single(&mut b, above(life, z));
+    show_single(&mut b, below(life, z));
+    show_double(&mut b, between(life, z, h));
+    field(&mut b, ml_aft_shapes::survival(life, z));
+}
+
+// Fits
+
+struct Request {
+    design: Matrix,
+    spans: Spans,
+    options: ParametricOptions,
+}
+
+/// The family, the columns, the design by rows, the bounds, the weights, tolerance and limit.
+fn take_request(i: &mut Input) -> Result<Request, Error>
+    uses alloc
+{
+    let family = take_byte(&mut i);
+    let life = life_of(family);
+    let p = take_count(&mut i);
+    let x = take_numbers(&mut i)?;
+    let low = take_numbers(&mut i)?;
+    let high = take_numbers(&mut i)?;
+    let weights = take_numbers(&mut i)?;
+    let mut o = parametric_options(life);
+    o.tolerance = take_number(&mut i);
+    o.limit = take_count(&mut i);
+    let design = from_vec(x, low.len(), p)?;
+    Ok(
+        Request {
+            design: design,
+            spans: Spans { low: low, high: high, weights: weights },
+            options: o,
+        },
+    )
+}
+
+fn field_list(b: &mut Buffer, xs: &[usize])
+    uses alloc
+{
+    field_count(&mut b, xs.len());
+    for k in 0..xs.len() {
+        field_count(&mut b, xs[k]);
+    }
+}
+
+fn number_of(s: Separation) -> usize {
+    match s {
+        Separation::Absent => 0,
+        Separation::Quasi => 1,
+        Separation::Complete => 2,
+    }
+}
+
+fn show_fit(b: &mut Buffer, f: &Parametric) -> Result<(), Error>
+    uses alloc
+{
+    b.text("fit");
+    field_list(&mut b, &f.kept);
+    field_list(&mut b, &f.basis.kept);
+    fields(&mut b, &f.basis.coefficients);
+    field(&mut b, f.scale);
+    fields(&mut b, &f.aliases.data);
+    fields(&mut b, &f.coefficients);
+    fields(&mut b, &f.errors);
+    fields(&mut b, &f.ratios);
+    field(&mut b, f.scale_error);
+    let t = ml_matrix::transposed(&f.root)?;
+    let v = ml_matrix_product::multiply(&f.root, &t)?;
+    fields(&mut b, &v.data);
+    fields(&mut b, &f.linear);
+    let s = f.statistics;
+    field_count(&mut b, s.observations);
+    field_count(&mut b, s.exact);
+    field_count(&mut b, s.after);
+    field_count(&mut b, s.before);
+    field_count(&mut b, s.between);
+    field_count(&mut b, s.rank);
+    field_count(&mut b, s.parameters);
+    field(&mut b, s.likelihood);
+    field(&mut b, s.null_likelihood);
+    field(&mut b, s.aic);
+    field(&mut b, s.bic);
+    field_count(&mut b, number_of(f.separation));
+    field_count(&mut b, if f.converged { 1 } else { 0 });
+    field_count(&mut b, f.iterations);
+    field_count(&mut b, f.halvings);
+    Ok(())
+}
+
+/// The kept columns, the coefficients of the last fit and the scale, at which the reference starts.
+fn show_start(b: &mut Buffer, f: &Parametric)
+    uses alloc
+{
+    field_list(&mut b, &f.basis.kept);
+    fields(&mut b, &f.basis.coefficients);
+    field(&mut b, f.scale);
+}
+
+fn show_curves(b: &mut Buffer, i: &mut Input, f: &Parametric, x: &Matrix) -> Result<(), Error>
+    uses alloc
+{
+    let times = take_numbers(&mut i)?;
+    let level = take_number(&mut i);
+    let all = life_curves(&f, &x, &times, level)?;
+    b.text("curves");
+    show_start(&mut b, &f);
+    for k in 0..all.len() {
+        fields(&mut b, &all[k].survival);
+        fields(&mut b, &all[k].low);
+        fields(&mut b, &all[k].high);
+        fields(&mut b, &all[k].hazard);
+    }
+    Ok(())
+}
+
+fn show_quantiles(b: &mut Buffer, i: &mut Input, f: &Parametric, x: &Matrix) -> Result<(), Error>
+    uses alloc
+{
+    let share = take_number(&mut i);
+    let level = take_number(&mut i);
+    let all = life_quantiles(&f, &x, share, level)?;
+    b.text("quantiles");
+    show_start(&mut b, &f);
+    for k in 0..all.len() {
+        field(&mut b, all[k].estimate);
+        field(&mut b, all[k].low);
+        field(&mut b, all[k].high);
+    }
+    Ok(())
+}
+
+fn show_test(b: &mut Buffer, t: Result<Test, Error>)
+    uses alloc
+{
+    match t {
+        Ok(t) => fields_of_test(&mut b, &t),
+        Err(e) => show_error(&mut b, e),
+    }
+}
+
+fn show_ratios(b: &mut Buffer, f: &Parametric)
+    uses alloc
+{
+    match hazard_ratios(&f) {
+        Ok(h) => {
+            b.text("ratios");
+            show_start(&mut b, &f);
+            fields(&mut b, &h.coefficients);
+            fields(&mut b, &h.errors);
+        }
+        Err(e) => show_error(&mut b, e),
+    }
+}
+
+fn show_term(b: &mut Buffer, f: &Parametric, columns: &[usize], level: f64)
+    uses alloc
+{
+    b.text("term");
+    show_start(&mut b, &f);
+    b.byte(124);
+    show_test(&mut b, term(&f, &columns, level));
+}
+
+fn show_residuals(b: &mut Buffer, f: &Parametric, r: &Request) -> Result<(), Error>
+    uses alloc
+{
+    let s = cumulative_hazards(&f, &r.design, &r.spans)?;
+    b.text("residuals");
+    show_start(&mut b, &f);
+    fields(&mut b, &s.low);
+    fields(&mut b, &s.high);
+    Ok(())
+}
+
+fn skip(op: usize, i: &mut Input) -> Result<(), Error>
+    uses alloc
+{
+    if op == 2 {
+        take_numbers(&mut i)?;
+        take_number(&mut i);
+    } else if op == 3 {
+        take_number(&mut i);
+        take_number(&mut i);
+    }
+    Ok(())
+}
+
+fn of_fits(op: usize, i: &mut Input, b: &mut Buffer) -> Result<(), Error>
+    uses alloc
+{
+    let r = take_request(&mut i)?;
+    let mut columns: Vec<usize> = vec_new();
+    let mut level = 0.95;
+    if op == 6 {
+        columns = take_counts(&mut i)?;
+        level = take_number(&mut i);
+    }
+    match parametric(&r.design, &r.spans, &r.options) {
+        Ok(f) => match op {
+            0 => show_fit(&mut b, &f)?,
+            1 => show_test(&mut b, overall(&f)),
+            2 => show_curves(&mut b, &mut i, &f, &r.design)?,
+            3 => show_quantiles(&mut b, &mut i, &f, &r.design)?,
+            4 => show_ratios(&mut b, &f),
+            5 => show_residuals(&mut b, &f, &r)?,
+            _ => show_term(&mut b, &f, &columns, level),
+        },
+        Err(e) => {
+            show_error(&mut b, e);
+            skip(op, &mut i)?;
+        }
+    }
+    Ok(())
+}

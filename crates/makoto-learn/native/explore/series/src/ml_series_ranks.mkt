@@ -1,0 +1,205 @@
+use ml_real::NAN;
+use ml_series::between;
+use ml_stats::present;
+use ml_stats_order::{order, sorted};
+use ml_stats_sums::plain;
+use ml_sum::{Pair, fast_two_sum, two_product};
+use ml_vec::{filled, push};
+
+/// The rank of a gap.
+const NONE: usize = 18446744073709551615;
+
+/// Count a rank in the tree, or take it out. Element `j` of the tree holds the number of ranks
+/// below `j` and not below `j` less its lowest bit.
+fn count(tree: &mut [u32], rank: usize, enter: bool)
+    ensures tree.len() == old(tree).len()
+{
+    let mut j = rank +% 1;
+    for _bit in 0..64u32 {
+        if j == 0 || j >= tree.len() {
+            break;
+        }
+        tree[j] = if enter { tree[j] +% 1 } else { tree[j] -% 1 };
+        j = j +% (j & (0 -% j));
+    }
+}
+
+/// The rank with `k` smaller ones in the tree. `top` is the largest power of two below its
+/// length.
+fn find(tree: &[u32], top: usize, k: usize) -> usize {
+    let mut at: usize = 0;
+    let mut rest = k;
+    let mut step = top;
+    for _bit in 0..64u32 {
+        if step == 0 {
+            break;
+        }
+        let next = at +% step;
+        if next < tree.len() && tree[next] as usize <= rest {
+            at = next;
+            rest = rest -% tree[next] as usize;
+        }
+        step = step / 2;
+    }
+    at
+}
+
+/// The ranks in a window.
+struct Inside {
+    tree: Vec<u32>,
+    /// The largest power of two that is an index of the tree.
+    top: usize,
+    size: usize,
+}
+
+fn start(m: usize) -> Result<Inside, Error>
+    uses alloc
+{
+    let tree = filled(m +% 1, 0u32)?;
+    let mut top: usize = 1;
+    for _bit in 0..64u32 {
+        if top > m / 2 {
+            break;
+        }
+        top = 2 *% top;
+    }
+    Ok(Inside { tree: tree, top: top, size: 0 })
+}
+
+/// Count the ranks from place `from` up to `end`, or take them out.
+fn pass(s: &mut Inside, ranks: &[usize], from: usize, end: usize, enter: bool) {
+    if from <= end && end <= ranks.len() {
+        for j in from..end {
+            if ranks[j] != NONE {
+                count(&mut s.tree, ranks[j], enter);
+                s.size = if enter { s.size +% 1 } else { s.size -% 1 };
+            }
+        }
+    }
+}
+
+/// The place of the quantile among `n` sorted values, counted from 0, and the weight of the value
+/// after it. `(n - 1) p` is an exact pair.
+#[derive(Copy)]
+struct Place {
+    size: usize,
+    lower: usize,
+    weight: Pair,
+}
+
+fn place(n: usize, p: f64) -> Place
+    requires n > 0
+{
+    let h = two_product((n - 1) as% f64, p);
+    let mut whole = f64_floor(h.hi);
+    if whole == h.hi && h.lo < 0.0 {
+        whole = whole - 1.0;
+    }
+    let lower: usize = whole as% usize;
+    if lower >= n - 1 {
+        return Place { size: n, lower: n - 1, weight: plain(0.0) };
+    }
+    Place { size: n, lower: lower, weight: fast_two_sum(h.hi - whole, h.lo) }
+}
+
+fn value_at(s: &Inside, sorted: &[f64], k: usize) -> f64 {
+    let r = find(&s.tree, s.top, k);
+    if r < sorted.len() { sorted[r] } else { NAN }
+}
+
+fn quantile_at(s: &Inside, sorted: &[f64], q: Place) -> f64 {
+    let a = value_at(&s, &sorted, q.lower);
+    if q.weight.hi == 0.0 {
+        return a;
+    }
+    between(a, value_at(&s, &sorted, q.lower +% 1), q.weight)
+}
+
+fn least_of(a: usize, b: usize) -> usize
+    ensures result <= a && result <= b
+{
+    if a < b { a } else { b }
+}
+
+/// The quantiles of the windows, given the rank of each place.
+fn visit(
+    ranks: &[usize],
+    sorted: &[f64],
+    reach: Reach,
+    least: usize,
+    p: f64,
+    out: &mut [f64],
+) -> Result<(), Error>
+    uses alloc
+    ensures out.len() == old(out).len()
+{
+    let mut s = start(sorted.len())?;
+    let mut q = place(1, p);
+    // The places from `left` up to `right` are counted. Both ends only move forward.
+    let mut left: usize = 0;
+    let mut right: usize = 0;
+    let n = ranks.len();
+    for i in 0..n
+        invariant out.len() == old(out).len()
+    {
+        let low = i - least_of(i, reach.before);
+        let end = i + least_of(n - 1 - i, reach.after) + 1;
+        pass(&mut s, &ranks, right, end, true);
+        pass(&mut s, &ranks, left, low, false);
+        right = end;
+        left = low;
+        if i < out.len() && s.size > 0 && s.size >= least {
+            if s.size != q.size {
+                q = place(s.size, p);
+            }
+            out[i] = quantile_at(&s, &sorted, q);
+        }
+    }
+    Ok(())
+}
+
+/// Turn the places of the present values into ranks: `ranks[place] = r` for the `r`-th smallest.
+fn assign(kept: &[usize], places: &[usize], ranks: &mut [usize])
+    ensures ranks.len() == old(ranks).len()
+{
+    for r in 0..places.len() {
+        if places[r] < kept.len() {
+            let i = kept[places[r]];
+            if i < ranks.len() {
+                ranks[i] = r;
+            }
+        }
+    }
+}
+
+fn ranks_of(xs: &[f64], places: &[usize]) -> Result<Vec<usize>, Error>
+    uses alloc
+{
+    let mut kept: Vec<usize> = vec_new();
+    for i in 0..xs.len() {
+        if xs[i] == xs[i] {
+            push(&mut kept, i)?;
+        }
+    }
+    let mut ranks = filled(xs.len(), NONE)?;
+    assign(&kept, &places, &mut ranks);
+    Ok(ranks)
+}
+
+pub fn slide_quantile(xs: &[f64], reach: Reach, least: usize, p: f64, out: &mut [f64]) -> Result<
+    (),
+    Error,
+> {
+    if !(p >= 0.0 && p <= 1.0) {
+        return Err(Error::Domain);
+    }
+    let own = present(&xs)?;
+    // The counts of the tree have 32 bits.
+    if own.used > 4294967295 {
+        return Err(Error::Limit);
+    }
+    let places = order(&own.values)?;
+    let ordered = sorted(&own.values)?;
+    let ranks = ranks_of(&xs, &places)?;
+    visit(&ranks, &ordered, reach, least, p, &mut out)
+}

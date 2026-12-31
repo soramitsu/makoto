@@ -1,0 +1,321 @@
+use ml_buffer::Buffer;
+use ml_draw::{exponential, uniform};
+use ml_exp::exp;
+use ml_infer_requests::print_line;
+use ml_random::seeded;
+use ml_real::NAN;
+use ml_survival_band::Scale;
+use ml_survival_causes::{any_cause, one_cause, risks};
+use ml_survival_compare::{Comparison, compare};
+use ml_survival_curve::{curve, curve_options};
+use ml_survival_gray::gray;
+use ml_survival_incidence::{
+    IncidenceAt,
+    IncidenceOptions,
+    group_incidences,
+    incidence_at,
+    incidence_options,
+    incidences,
+};
+use ml_survival_weighting::Weighting;
+use ml_vec::{extend, filled, push};
+
+fn is_domain<T>(t: Result<T, Error>) -> bool {
+    match t {
+        Ok(_) => false,
+        Err(e) => match e {
+            Error::Domain => true,
+            _ => false,
+        },
+    }
+}
+
+fn is_shape<T>(t: Result<T, Error>) -> bool {
+    match t {
+        Ok(_) => false,
+        Err(e) => match e {
+            Error::Shape => true,
+            _ => false,
+        },
+    }
+}
+
+pub fn drawn(n: usize, p: f64, other: f64, cut: f64, g: &mut Rng) -> Result<Risks, Error> {
+    let mut times: Vec<f64> = vec_new();
+    let mut causes: Vec<usize> = vec_new();
+    for _i in 0..n {
+        let u = uniform(&mut g);
+        let e = exponential(&mut g);
+        let c = exponential(&mut g);
+        let own = u < p;
+        let t = if own { e } else { e / other };
+        let end = if cut > 0.0 { c / cut } else { t };
+        push(&mut times, if t <= end { t } else { end })?;
+        push(&mut causes, if t > end { 0 } else if own { 1 } else { 2 })?;
+    }
+    Ok(risks(times, causes))
+}
+
+pub fn joined(a: &Risks, b: &Risks) -> Result<Risks, Error> {
+    let mut times: Vec<f64> = vec_new();
+    let mut causes: Vec<usize> = vec_new();
+    extend(&mut times, &a.times)?;
+    extend(&mut times, &b.times)?;
+    extend(&mut causes, &a.causes)?;
+    extend(&mut causes, &b.causes)?;
+    Ok(risks(times, causes))
+}
+
+/// `a` rows of group 0 and then `b` rows of group 1.
+fn two_groups(a: usize, b: usize) -> Result<Vec<usize>, Error>
+    uses alloc
+{
+    let mut out = filled(a, 0usize)?;
+    let more = filled(b, 1usize)?;
+    extend(&mut out, &more)?;
+    Ok(out)
+}
+
+fn put_time(x: &mut [f64], v: f64)
+    ensures x.len() == old(x).len()
+{
+    if x.len() > 0 {
+        x[0] = v;
+    }
+}
+
+fn put_code(x: &mut [usize], v: usize)
+    ensures x.len() == old(x).len()
+{
+    if x.len() > 0 {
+        x[0] = v;
+    }
+}
+
+fn refusals(r: &mut Report, level: f64) -> Result<(), Error>
+    uses io, alloc
+{
+    let mut g = seeded(1);
+    let none: [usize; 0] = [];
+    let s = drawn(40, 0.5, 1.0, 0.3, &mut g)?;
+    let codes = two_groups(20, 20)?;
+    let t = gray(&s, &codes, 2, &none, 1, 0.0, level)?;
+    r.expect("two groups have one degree of freedom", t.test.df == 1.0);
+    r.expect("the cause 0", is_domain(gray(&s, &codes, 2, &none, 0, 0.0, level)));
+    r.expect("no event of the cause", is_domain(gray(&s, &codes, 2, &none, 7, 0.0, level)));
+    r.expect("a group beyond the levels", is_domain(gray(&s, &codes, 1, &none, 1, 0.0, level)));
+    r.expect("a negative rho", is_domain(gray(&s, &codes, 2, &none, 1, -1.0, level)));
+    r.expect("a level of 1", is_domain(gray(&s, &codes, 2, &none, 1, 0.0, 1.0)));
+    let short = two_groups(20, 10)?;
+    r.expect("codes that are too few", is_shape(gray(&s, &short, 2, &none, 1, 0.0, level)));
+    let one = filled(40, 0usize)?;
+    r.expect("one group", is_domain(gray(&s, &one, 2, &none, 1, 0.0, level)));
+    r.expect("a cause without a curve", is_domain(incidences(&s, 1, incidence_options())));
+    let c = incidences(&s, 2, incidence_options())?;
+    r.expect("the incidence of cause 3", is_domain(incidence_at(&c, 3, 0.5)));
+    r.expect("the incidence at a NaN", is_domain(incidence_at(&c, 1, NAN)));
+    let mut o = incidence_options();
+    o.level = 0.0;
+    r.expect("a level of 0", is_domain(incidences(&s, 2, o)));
+    r.expect("an empty group", is_domain(group_incidences(&s, &codes, 3, 2, incidence_options())));
+    let mut late = drawn(40, 0.5, 1.0, 0.3, &mut g)?;
+    late.entries = filled(40, 0.0)?;
+    r.expect("late entry", is_domain(gray(&late, &codes, 2, &none, 1, 0.0, level)));
+    let mut half = drawn(40, 0.5, 1.0, 0.3, &mut g)?;
+    half.weights = filled(40, 0.5)?;
+    r.expect("weights that are not whole", is_domain(gray(&half, &codes, 2, &none, 1, 0.0, level)));
+    let mut bad = drawn(40, 0.5, 1.0, 0.3, &mut g)?;
+    put_time(&mut bad.times, -1.0);
+    r.expect("a negative time", is_domain(incidences(&bad, 2, incidence_options())));
+    let mut few = drawn(40, 0.5, 1.0, 0.3, &mut g)?;
+    few.causes = filled(3, 1usize)?;
+    r.expect("causes that are too few", is_shape(any_cause(&few)));
+    put_code(&mut few.causes, 0);
+    r.expect("the hazard of the cause 0", is_domain(one_cause(&s, 0)));
+    Ok(())
+}
+
+/// Without other causes the incidence is 1 less the survival, and the score of Gray's test is that of
+/// the log-rank test.
+fn relations(r: &mut Report, level: f64) -> Result<(), Error>
+    uses io, alloc
+{
+    let mut g = seeded(2);
+    let none: [usize; 0] = [];
+    let s = drawn(300, 1.0, 1.0, 0.4, &mut g)?;
+    let codes = two_groups(100, 200)?;
+    let only = one_cause(&s, 1)?;
+    let c = incidences(&s, 1, incidence_options())?;
+    let k = curve(&only, curve_options())?;
+    let mut largest = 0.0;
+    if c.causes.len() == 1 {
+        for i in 0..k.survival.len() {
+            if i < c.causes[0].value.len() && i < c.causes[0].error.len() && i < k.error.len() {
+                let d = f64_abs(c.causes[0].value[i] + k.survival[i] - 1.0);
+                let e = f64_abs(c.causes[0].error[i] - k.error[i]);
+                largest = if d > largest { d } else { largest };
+                largest = if e > largest { e } else { largest };
+            }
+        }
+    }
+    r.expect("one cause gives 1 less the survival", c.causes.len() == 1 && largest <= 2.3e-16);
+    let a = gray(&s, &codes, 2, &none, 1, 0.0, level)?;
+    let b = compare(&only, &codes, 2, &none, Weighting::LogRank, level)?;
+    let near = f64_abs(first(&a.score) - first(&b.score));
+    r.expect("one cause gives the score of the log-rank test", near <= 1.0e-13);
+    let ratio = a.test.statistic / b.test.statistic;
+    r.expect("and about its statistic", ratio > 0.8 && ratio < 1.25);
+    Ok(())
+}
+
+fn first(x: &[f64]) -> f64 {
+    if x.len() > 0 { x[0] } else { NAN }
+}
+
+fn share_line(name: &[u8], hits: usize, rounds: usize) -> Result<f64, Error>
+    uses io, alloc
+{
+    let share = hits as% f64 / rounds as% f64;
+    let mut b = Buffer::new();
+    b.text("share ");
+    b.text(&name);
+    b.text(" ");
+    b.fixed((share * 10000.0 + 0.5) as% i64, 4);
+    print_line(b)?;
+    Ok(share)
+}
+
+/// How often the interval at the time 1 holds the true incidence.
+fn coverage(r: &mut Report, name: &[u8], n: usize, scale: Scale, level: f64, slack: f64) -> Result<
+    (),
+    Error,
+>
+    uses io, alloc
+{
+    let rounds: usize = 10000;
+    let mut g = seeded(100 +% n as% u64);
+    let truth = 0.4 * (1.0 - exp(-1.0));
+    let o = IncidenceOptions { level: level, scale: scale };
+    let mut held: usize = 0;
+    let mut used: usize = 0;
+    for _k in 0..rounds {
+        let s = drawn(n, 0.4, 0.8, 0.3, &mut g)?;
+        let c = incidences(&s, 2, o)?;
+        match incidence_at(&c, 1, 1.0) {
+            Ok(x) => {
+                used = used +% 1;
+                if holds(x, truth) {
+                    held = held +% 1;
+                }
+            }
+            Err(e) => {
+                // The sample ends before the time 1 with a survival above 0.
+                if e != Error::Domain {
+                    return Err(e);
+                }
+            }
+        }
+    }
+    let share = share_line(&name, held, used)?;
+    r.expect("few samples end early", rounds -% used <= 20);
+    r.expect("the interval holds", f64_abs(share - level) <= 0.0088 + slack);
+    Ok(())
+}
+
+fn holds(x: IncidenceAt, truth: f64) -> bool {
+    x.low <= truth && truth <= x.high
+}
+
+/// How groups are drawn: the chance of the first cause, the rate of the second, and that of being
+/// cut off.
+#[derive(Copy)]
+struct Setting {
+    n: usize,
+    p: f64,
+    other: f64,
+    cut: f64,
+}
+
+/// How often the tests reject, and whether the variance of the score is right on average.
+fn sizes(
+    r: &mut Report,
+    name: &[u8],
+    a: Setting,
+    b: Setting,
+    rho: f64,
+    level: f64,
+    equal: bool,
+) -> Result<(), Error>
+    uses io, alloc
+{
+    let rounds: usize = 10000;
+    let mut g = seeded(500 +% a.n as% u64);
+    let none: [usize; 0] = [];
+    let codes = two_groups(a.n, b.n)?;
+    let mut grays: usize = 0;
+    let mut logs: usize = 0;
+    let mut squares = 0.0;
+    let mut variances = 0.0;
+    for _k in 0..rounds {
+        let one = drawn(a.n, a.p, a.other, a.cut, &mut g)?;
+        let two = drawn(b.n, b.p, b.other, b.cut, &mut g)?;
+        let s = joined(&one, &two)?;
+        let t = gray(&s, &codes, 2, &none, 1, rho, level)?;
+        let only = one_cause(&s, 1)?;
+        let l = compare(&only, &codes, 2, &none, Weighting::LogRank, level)?;
+        grays = grays +% rejects(&t, level);
+        logs = logs +% rejects(&l, level);
+        squares = squares + first(&t.score) * first(&t.score);
+        variances = variances + first(&t.covariance.data);
+    }
+    let mut title = Buffer::new();
+    title.text(&name);
+    title.text(", Gray's test below the level");
+    let share = share_line(&title.data, grays, rounds)?;
+    let mut other = Buffer::new();
+    other.text(&name);
+    other.text(", log-rank test of the hazard of the cause");
+    let hazard = share_line(&other.data, logs, rounds)?;
+    if equal {
+        r.expect("the size of Gray's test", f64_abs(share - (1.0 - level)) <= 0.0088 + 0.006);
+        let ratio = squares / variances;
+        r.expect("the variance of the score", f64_abs(ratio - 1.0) <= 0.07);
+        let mut line = Buffer::new();
+        line.text("mean square of the score over its mean variance ");
+        line.fixed((ratio * 10000.0 + 0.5) as% i64, 4);
+        print_line(line)?;
+        if a.other == b.other {
+            r.expect("the size of the log-rank test", f64_abs(hazard - (1.0 - level)) <= 0.0148);
+        } else {
+            r.expect("the log-rank test finds other hazards", hazard > 0.5);
+        }
+    } else {
+        r.expect("Gray's test finds the difference", share > 0.5);
+    }
+    Ok(())
+}
+
+fn rejects(c: &Comparison, level: f64) -> usize {
+    if c.test.p_value < 1.0 - level { 1 } else { 0 }
+}
+
+pub fn own_checks(r: &mut Report, level: f64) -> Result<(), Error> {
+    refusals(&mut r, level)?;
+    relations(&mut r, level)?;
+    coverage(&mut r, b"incidence, 100, log-log", 100, Scale::LogLog, level, 0.006)?;
+    coverage(&mut r, b"incidence, 100, log", 100, Scale::Log, level, 0.012)?;
+    coverage(&mut r, b"incidence, 100, plain", 100, Scale::Plain, level, 0.012)?;
+    coverage(&mut r, b"incidence, 30, log-log", 30, Scale::LogLog, level, 0.03)?;
+    let a = Setting { n: 100, p: 0.4, other: 1.0, cut: 0.3 };
+    sizes(&mut r, b"alike", a, a, 0.0, level, true)?;
+    // The same incidence of the first cause, but the second comes much earlier in one group.
+    let fast = Setting { n: 100, p: 0.4, other: 6.0, cut: 0.3 };
+    sizes(&mut r, b"another rate of the second cause", a, fast, 0.0, level, true)?;
+    let cut = Setting { n: 60, p: 0.4, other: 1.0, cut: 1.2 };
+    sizes(&mut r, b"other cut-off times and sizes", a, cut, 0.0, level, true)?;
+    sizes(&mut r, b"rho = 1", a, fast, 1.0, level, true)?;
+    let small = Setting { n: 25, p: 0.4, other: 1.0, cut: 0.3 };
+    sizes(&mut r, b"25 in each group", small, small, 0.0, level, true)?;
+    let more = Setting { n: 100, p: 0.65, other: 1.0, cut: 0.3 };
+    sizes(&mut r, b"incidences of 0.4 and 0.65", a, more, 0.0, level, false)
+}

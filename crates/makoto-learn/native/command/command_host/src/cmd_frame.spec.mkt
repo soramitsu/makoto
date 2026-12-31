@@ -1,0 +1,61 @@
+use cmd_fault::Fault;
+
+/// Bytes of one payload.
+pub const MAX_PAYLOAD: usize = 67108864;
+/// The answer to a request of kind `k` has the kind `k + ANSWER`.
+pub const ANSWER: u8 = 128;
+
+/// One message: a kind, the length of the payload in four bytes, the payload and a line feed.
+/// Requests have the kinds 1 to 17 in the order of the host's `frame.rs`.
+pub struct Frame {
+    pub kind: u8,
+    pub payload: Vec<u8>,
+}
+
+/// Where messages come from: standard input, or bytes in memory for tests. In the second case the
+/// next byte is `data[at]`.
+pub struct Input {
+    pub live: bool,
+    pub data: Vec<u8>,
+    pub at: usize,
+}
+
+/// Standard input.
+pub fn console() -> Input
+    ensures result.live && result.at == 0;
+
+example console() == Input { live: true, data: [], at: 0 };
+example console() != Input { live: false, data: [], at: 0 };
+
+/// The bytes of `data`, and then the end of the stream.
+pub fn replay(data: Vec<u8>) -> Input
+    ensures !result.live && result.at == 0;
+
+example replay([7]) == Input { live: false, data: [7], at: 0 };
+example replay([7]) != Input { live: true, data: [7], at: 0 };
+
+/// Read one message. Memory grows with the bytes that arrive, so a length alone reserves nothing.
+pub fn receive(from: &mut Input) -> Result<Frame, Fault>
+    uses io, alloc
+    ensures match result {
+        Ok(f) => f.kind != 0,
+        Err(_) => true,
+    };
+
+example receive(
+    Input { live: false, data: [], at: 0 } => Input { live: false, data: [], at: 0 },
+) == Err(Fault::Closed);
+example receive(
+    Input { live: false, data: [], at: 0 } => Input { live: false, data: [], at: 0 },
+) != Ok(Frame { kind: 0, payload: [] });
+
+/// Write one message to standard output and flush it.
+pub fn send(kind: u8, payload: &[u8]) -> Result<(), Fault>
+    uses io, alloc
+    ensures match result {
+        Ok(_) => true,
+        Err(e) => e == Fault::Length || e == Fault::Memory,
+    };
+
+example send(2, [0]) == Ok(());
+example send(2, [0]) != Err(Fault::Tag);

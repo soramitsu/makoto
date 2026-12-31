@@ -1,0 +1,436 @@
+use learn_minimize_block_costs::{
+    above,
+    apart,
+    at,
+    below,
+    fourfold,
+    high,
+    is_last,
+    less,
+    low,
+    lowest,
+    max,
+    min,
+    records,
+    twice,
+    widest,
+};
+use learn_minimize_block_cycles::{
+    BLOCK,
+    DELAYED,
+    EARLY_CHECK,
+    EXTENDED,
+    FITTED,
+    LONG_CYCLE,
+    RECHECK,
+    RECOVERY,
+    RECOVERY_DIRECTIONS,
+    REGROUP,
+    THIRD_WINDOW,
+    WIDE_HALF_CYCLE,
+    WINDOW,
+};
+
+pub fn opening(costs: &[u128]) -> Opening {
+    if costs.len() == 0 {
+        return Opening { initial: 0, spread: 0, peak: 0, joint: 0 };
+    }
+    let initial: u128 = low(&costs, 0, 3);
+    Opening {
+        initial: initial,
+        spread: less(high(&costs, 0, 3), initial),
+        peak: widest(&costs, 3, 3 + BLOCK, initial),
+        joint: min(at(&costs, 3 + BLOCK), at(&costs, 4 + BLOCK)),
+    }
+}
+
+/// Whether there are more than `limit` records per 25 rows.
+fn frequent(records: usize, rows: u128) -> bool {
+    (records as u128) * 25 > rows
+}
+
+/// The records and setbacks in one window. `first` and `last` are offsets in the window.
+#[derive(Copy)]
+struct Run {
+    best: u128,
+    wins: usize,
+    first: usize,
+    last: usize,
+}
+
+/// Read a window after `wins` earlier records with the least cost `best`.
+fn run(rows: &[u128], best: u128, wins: usize) -> Run {
+    let mut r = Run { best: best, wins: wins, first: rows.len(), last: 0 };
+    for i in 0..rows.len() {
+        if rows[i] < r.best {
+            r.best = rows[i];
+            r.wins = r.wins +% 1;
+            if i < r.first {
+                r.first = i;
+            }
+            r.last = i;
+        }
+    }
+    r
+}
+
+/// Whether the window has records at least one block apart and not too many of them. Consecutive
+/// wins can come from a single productive group.
+fn spaced(r: Run) -> bool {
+    r.last >= r.first && r.last - r.first >= BLOCK && !frequent(r.wins, 128)
+}
+
+/// A few strong records mixed with large setbacks can justify a joint search even before the
+/// wider 256-call review. Require progress and setbacks in both windows so that an isolated jump
+/// cannot suffice.
+fn sparse_progress(costs: &[u128], initial: u128, peak: u128) -> bool {
+    let n: usize = costs.len();
+    if n < WINDOW {
+        return false;
+    }
+    let best: u128 = low(&costs, 0, FITTED);
+    let first: Run = run(&costs[FITTED..WINDOW], best, 0);
+    if above(&costs, FITTED, WINDOW, initial, peak) == 0 || !spaced(first) {
+        return false;
+    }
+    let second: Run = run(&costs[WINDOW..n], first.best, first.wins);
+    if above(&costs, WINDOW, n, initial, peak) == 0 || !spaced(second) {
+        return false;
+    }
+    less(initial, second.best) > peak
+}
+
+/// A corner can be the better anchor. Require a downhill probe as large as any setback on the
+/// other axes. If it beat both joint trials and held through the first window, wait for a new low
+/// before spending any balanced probes.
+fn resumes(costs: &[u128], o: Opening, gain: u128, strong: bool) -> bool {
+    let n: usize = costs.len();
+    if gain > o.peak && !strong {
+        // A productive corner can hide a rough surface. Require two setbacks larger than the
+        // entire first window's range bound, so one outlier cannot interrupt a good sweep.
+        let limit: u128 = fourfold(o.peak);
+        let least: u128 = low(&costs, FITTED, WINDOW);
+        if less(high(&costs, FITTED, WINDOW), least) > limit {
+            return false;
+        }
+        return low(&costs, WINDOW, n) < least && above(&costs, WINDOW, n, o.initial, limit) >= 2;
+    }
+    let probe: u128 = low(&costs, 3, 3 + BLOCK);
+    if probe >= min(o.initial, o.joint) || less(o.initial, probe) != o.peak {
+        return false;
+    }
+    if low(&costs, FITTED, WINDOW) < probe || high(&costs, FITTED, WINDOW) <= at(&costs, 0) {
+        return false;
+    }
+    low(&costs, WINDOW, n) < probe
+}
+
+/// A weak joint fit followed by a useful but incomplete sweep can stall before the 256-call
+/// review. Look for a slowdown across the third window, while the full range still exceeds four
+/// times the peak.
+fn slows(costs: &[u128], dimension: usize, o: Opening, gain: u128) -> bool {
+    if dimension > DELAYED || gain == 0 || gain > o.peak {
+        return false;
+    }
+    let best: u128 = low(&costs, 0, RECHECK);
+    let early: u128 = less(o.initial, best);
+    // Keep a sweep that already gained the whole corner spread.
+    if early <= twice(o.peak) || early >= o.spread {
+        return false;
+    }
+    let wins: usize = records(&costs, RECHECK, costs.len(), best);
+    (wins as u128) * 25 < WINDOW as u128
+}
+
+/// A move that reversed after a productive joint fit.
+#[derive(Copy)]
+struct Reversal {
+    found: bool,
+    confirmed: bool,
+}
+
+/// A narrow first window can hide a rough surface. Recheck a productive joint move after a full
+/// probe setback. Distinguish one isolated win from several measurements confirming one low.
+fn reversal(costs: &[u128], o: Opening) -> Reversal {
+    let none = Reversal { found: false, confirmed: false };
+    let n: usize = costs.len();
+    let range: u128 = less(high(&costs, FITTED, WINDOW), low(&costs, FITTED, WINDOW));
+    if range > fourfold(o.peak) || above(&costs, WINDOW, n, o.initial, o.peak) == 0 {
+        return none;
+    }
+    let best: u128 = low(&costs, 0, WINDOW);
+    let isolated: bool = below(&costs, WINDOW, n, best) < 2;
+    // Ending the first window at its low can make several later samples look productive even when
+    // only one sets a record. Keep half the winning displacement.
+    let confirmed: bool = !isolated
+        && at(&costs, WINDOW - 1) == best
+        && records(&costs, WINDOW, n, best) == 1;
+    Reversal { found: isolated || confirmed, confirmed: confirmed }
+}
+
+/// An inconclusive first window may hide a rough surface. Require setbacks in both windows
+/// despite a useful first joint step. Give a joint gain above the best probe response a full
+/// extra window to pay off, and a weaker fit half a window.
+fn unsettled(costs: &[u128], o: Opening, gain: u128) -> bool {
+    let n: usize = costs.len();
+    if o.initial != at(&costs, 0) || gain <= o.peak / 2 {
+        return false;
+    }
+    if above(&costs, FITTED, WINDOW, o.initial, o.peak / 2) == 0 {
+        return false;
+    }
+    if above(&costs, WINDOW, n, o.initial, o.peak / 2) == 0 {
+        return false;
+    }
+    (n == RECHECK) == (gain > o.peak)
+}
+
+/// What to do after a joint fit that gained more than eight times the largest probe response.
+#[derive(Copy)]
+enum Fit {
+    /// Keep the search by blocks.
+    Leave,
+    /// Restart at the midpoint.
+    Restart,
+    /// Wait a block before moving halfway toward the measured winner.
+    Extend,
+    /// Trust a better measured center.
+    Follow,
+}
+
+fn strong_start(costs: &[u128], wide: bool, o: Opening, gain: u128) -> Fit {
+    let n: usize = costs.len();
+    if n != WINDOW {
+        return Fit::Leave;
+    }
+    let winner: u128 = low(&costs, 0, WINDOW / 2);
+    // A strong fit followed by a complete reversal restarts at the midpoint. Otherwise trust a
+    // better measured center when the joint gain dominates the initial corner spread.
+    if wide && low(&costs, WINDOW / 2, n) >= winner && high(&costs, WINDOW / 2, n) >= o.initial {
+        return Fit::Restart;
+    }
+    let least: u128 = low(&costs, FITTED, n);
+    if wide && gain <= o.spread / 2 && above(&costs, FITTED, n, o.initial, o.peak) > 0 {
+        // Only later trials gained half the corner spread, with a setback beyond the original
+        // probes. Keep smooth downhill runs on the existing path.
+        if less(o.initial, least) > o.spread / 2 {
+            return Fit::Extend;
+        }
+    }
+    if gain > o.spread / 2 && least < o.joint {
+        return Fit::Follow;
+    }
+    Fit::Leave
+}
+
+/// One unusually good axis can mask a rough window. Only discount it if it still beats both joint
+/// trials and every later measurement, despite setbacks above the midpoint.
+fn masked(costs: &[u128], o: Opening, least: u128, most: u128) -> bool {
+    if costs.len() != WINDOW || o.initial != at(&costs, 0) || most <= o.initial {
+        return false;
+    }
+    let mut axis: usize = 3;
+    for i in 3..3 + BLOCK {
+        if at(&costs, i) < at(&costs, axis) {
+            axis = i;
+        }
+    }
+    let winner: u128 = at(&costs, axis);
+    if winner >= min(o.joint, least) || less(o.initial, winner) != o.peak {
+        return false;
+    }
+    // The usual fourfold range test must hold against all remaining responses. Reject ties and
+    // sparse signals.
+    let mut second: u128 = 0;
+    for i in 3..3 + BLOCK {
+        if i != axis {
+            second = max(second, apart(at(&costs, i), o.initial));
+        }
+    }
+    second != 0 && o.peak > twice(second) && less(most, least) > fourfold(second)
+}
+
+/// A wide search can run out of records after a weak joint fit. Require a deep improvement and a
+/// larger setback from the midpoint, then a full window without a win.
+fn stalls(costs: &[u128], wide: bool, o: Opening, gain: u128, least: u128, most: u128) -> bool {
+    if !wide || o.initial != at(&costs, 0) || gain > o.peak / 2 {
+        return false;
+    }
+    if less(o.initial, least) <= twice(o.peak) || less(most, o.initial) <= fourfold(o.peak) {
+        return false;
+    }
+    low(&costs, 0, THIRD_WINDOW) <= least
+}
+
+/// The findings that decide the start, the center and the directions, in the order of the Rust
+/// variables.
+#[derive(Copy)]
+struct Findings {
+    sparse: bool,
+    resumed: bool,
+    slowing: bool,
+    reversal: bool,
+    confirmed: bool,
+    extend: bool,
+    follow: bool,
+    strong: bool,
+    isolated: bool,
+    trapped: bool,
+    stalled: bool,
+}
+
+fn starting_cycle(f: Findings, wide: bool, start: usize) -> Option<Cycle> {
+    if f.trapped || f.confirmed {
+        return Some(RECOVERY_DIRECTIONS);
+    }
+    if f.resumed {
+        return Some(LONG_CYCLE);
+    }
+    if f.sparse {
+        return Some(Cycle { radius: 50, stride: 120, period: 16 });
+    }
+    if f.isolated || f.extend || f.slowing || f.reversal {
+        return Some(REGROUP);
+    }
+    if f.follow {
+        if wide {
+            return Some(Cycle { radius: 50, stride: 140, period: 16 });
+        }
+        return Some(Cycle { radius: 15, stride: 90, period: 16 });
+    }
+    if f.stalled {
+        return Some(WIDE_HALF_CYCLE);
+    }
+    if start == RECOVERY || f.strong {
+        return Some(RECOVERY_DIRECTIONS);
+    }
+    None
+}
+
+/// After most of a sweep, retain half the displacement from the midpoint. Earlier switches have
+/// sampled fewer axes.
+fn starting_center(costs: &[u128], f: Findings, dimension: usize) -> Place {
+    let best: usize = lowest(&costs);
+    if f.follow && !f.confirmed {
+        return Place { from: best, to: best, halvings: 0 };
+    }
+    let late: bool = costs.len() == RECOVERY && dimension <= DELAYED;
+    if f.confirmed || f.resumed || f.stalled || f.slowing || late {
+        return Place { from: best, to: 0, halvings: 1 };
+    }
+    Place { from: 0, to: 0, halvings: 0 }
+}
+
+pub fn consider(costs: &[u128], dimension: usize, o: Opening) -> Option<Plan> {
+    let n: usize = costs.len();
+    if n < WINDOW {
+        return None;
+    }
+    let gain: u128 = less(o.initial, o.joint);
+    let strong: bool = gain > twice(fourfold(o.peak));
+    let wide: bool = dimension > 2 * RECOVERY;
+    let mut f = Findings {
+        sparse: false,
+        resumed: false,
+        slowing: n == THIRD_WINDOW,
+        reversal: false,
+        confirmed: false,
+        extend: false,
+        follow: false,
+        strong: strong,
+        isolated: false,
+        trapped: false,
+        stalled: false,
+    };
+    if n == RECHECK {
+        if dimension <= DELAYED && !strong {
+            f.sparse = sparse_progress(&costs, o.initial, o.peak);
+            if gain > twice(o.peak) {
+                let r: Reversal = reversal(&costs, o);
+                f.reversal = r.found;
+                f.confirmed = r.confirmed;
+            }
+        }
+        if wide && o.initial < at(&costs, 0) {
+            f.resumed = resumes(&costs, o, gain, strong);
+        }
+    }
+    if f.slowing && !slows(&costs, dimension, o, gain) {
+        return None;
+    }
+    if f.sparse || f.reversal {
+        f.follow = true;
+    } else if !f.resumed && (n == RECHECK || n == EARLY_CHECK) {
+        if !wide || strong || !unsettled(&costs, o, gain) {
+            return None;
+        }
+        f.follow = true;
+    } else if !f.resumed && strong {
+        match strong_start(&costs, wide, o, gain) {
+            Fit::Leave => {
+                return None;
+            }
+            Fit::Restart => {}
+            Fit::Extend => {
+                f.extend = true;
+            }
+            Fit::Follow => {
+                f.follow = true;
+            }
+        }
+    }
+    planned(&costs, dimension, o, f)
+}
+
+/// The rest of `consider`, once the first findings are in.
+fn planned(costs: &[u128], dimension: usize, o: Opening, found: Findings) -> Option<Plan> {
+    let mut f = found;
+    let n: usize = costs.len();
+    let gain: u128 = less(o.initial, o.joint);
+    let wide: bool = dimension > 2 * RECOVERY;
+    let least: u128 = low(&costs, FITTED, n);
+    let most: u128 = high(&costs, FITTED, n);
+    let range: u128 = less(most, least);
+    f.isolated = !f.sparse && range <= fourfold(o.peak);
+    // A corner can appear locally optimal when every axis and joint trial is uphill. If later
+    // trials both gain and lose more than the largest axis response, test joint directions away
+    // from it.
+    f.trapped = f.isolated
+        && wide
+        && n == WINDOW
+        && o.initial < at(&costs, 0)
+        && less(o.initial, least) > o.peak
+        && less(most, o.initial) > o.peak
+        && low(&costs, 3, FITTED) > o.initial;
+    if f.isolated && !f.trapped {
+        if !masked(&costs, o, least, most) {
+            return None;
+        }
+        f.follow = true;
+    }
+    let mut start: usize = WINDOW;
+    if f.extend {
+        start = EXTENDED;
+    } else if f.trapped || f.follow || f.resumed || f.slowing {
+        start = n;
+    } else if n == RECOVERY {
+        // The first window may have been too short to reveal the variation. Require sustained
+        // progress as well, so isolated outliers in a longer window cannot trigger a switch.
+        let wins: usize = records(&costs, FITTED, n, low(&costs, 0, FITTED));
+        if (wins as u128) * 25 < (RECOVERY - FITTED) as u128 {
+            if !stalls(&costs, wide, o, gain, least, most) {
+                return None;
+            }
+            f.stalled = true;
+        }
+        start = RECOVERY;
+    } else if less(at(&costs, 0), most) > range / 3 {
+        // Allow a productive coordinate search four intervals. If that cannot cover all axes,
+        // shorten the wait unless the initial fit gained more than twice the largest probe
+        // response.
+        start = if dimension > DELAYED && gain <= twice(o.peak) { RECOVERY } else { DELAYED };
+    }
+    let center: Place = starting_center(&costs, f, dimension);
+    let cycle: Option<Cycle> = starting_cycle(f, wide, start);
+    Some(Plan { start: start, center: center, cycle: cycle })
+}

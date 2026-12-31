@@ -1,0 +1,97 @@
+use ml_cox_stage::study;
+use ml_cox_sums::Ties;
+use ml_draw::normal;
+use ml_exp::exp;
+use ml_infer_requests::{take_byte, take_count, take_counts, take_number, take_numbers};
+use ml_matrix::from_vec;
+use ml_survival_cox::cox_options;
+use ml_survival_requests::{exponential_sample, take_sample};
+use ml_vec::{filled, push};
+
+pub fn take_request(i: &mut Input) -> Result<Request, Error> {
+    let p = take_count(&mut i);
+    let x = take_numbers(&mut i)?;
+    let s = take_sample(&mut i)?;
+    let strata = take_counts(&mut i)?;
+    let offset = take_numbers(&mut i)?;
+    let ties = take_byte(&mut i);
+    let tolerance = take_number(&mut i);
+    let limit = take_count(&mut i);
+    let design = from_vec(x, s.times.len(), p)?;
+    let mut o = cox_options();
+    o.ties = if ties == 0 { Ties::Breslow } else { Ties::Efron };
+    o.tolerance = tolerance;
+    o.limit = limit;
+    Ok(
+        Request {
+            study: Study { design: design, sample: s, strata: strata, offset: offset },
+            options: o,
+        },
+    )
+}
+
+/// A design with normal columns, of which every second is rounded to 0 or 1.
+fn simulated_design(n: usize, p: usize, g: &mut Rng) -> Result<Vec<f64>, Error>
+    uses alloc
+{
+    let mut x: Vec<f64> = vec_new();
+    for _i in 0..n {
+        for j in 0..p {
+            let z = normal(&mut g);
+            push(&mut x, if j % 2 == 0 { z } else if z > 0.0 { 1.0 } else { 0.0 })?;
+        }
+    }
+    Ok(x)
+}
+
+fn rates_of(x: &[f64], n: usize, p: usize, b: &[f64], out: &mut [f64])
+    requires x.len() == n * p && b.len() == p && out.len() == n
+    ensures out.len() == old(out).len()
+{
+    for i in 0..n
+        invariant out.len() == n
+    {
+        proof {
+            ml_vec::row_fits(i as int, n as int, p as int);
+        }
+        out[i] = exp(sum_of(&x[i * p..i * p + p], &b));
+    }
+}
+
+fn sum_of(x: &[f64], b: &[f64]) -> f64
+    requires x.len() == b.len()
+{
+    let mut s = 0.0;
+    for j in 0..b.len() {
+        s = s + x[j] * b[j];
+    }
+    s
+}
+
+pub fn simulated(n: usize, b: &[f64], cut: f64, g: &mut Rng) -> Result<Study, Error> {
+    let p = b.len();
+    let x = simulated_design(n, p, &mut g)?;
+    let mut rates = filled(n, 0.0)?;
+    if x.len() / (if p == 0 { 1 } else { p }) != n {
+        return Err(Error::Shape);
+    }
+    match ml_vec::product(n, p) {
+        Some(m) => {
+            if x.len() != m {
+                return Err(Error::Shape);
+            }
+        }
+        None => {
+            return Err(Error::Limit);
+        }
+    }
+    rates_of(&x, n, p, &b, &mut rates);
+    let s = exponential_sample(&rates, cut, &mut g)?;
+    Ok(study(from_vec(x, n, p)?, s))
+}
+
+pub fn coarse(xs: &mut [f64]) {
+    for i in 0..xs.len() {
+        xs[i] = f64_ceil(64.0 * xs[i]) / 64.0;
+    }
+}

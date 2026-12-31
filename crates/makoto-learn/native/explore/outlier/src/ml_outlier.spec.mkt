@@ -1,0 +1,252 @@
+use ml_buffer::Buffer;
+use ml_error::Error;
+use ml_matrix::Matrix;
+use ml_stats::Estimate;
+use ml_stats_quantile::Method;
+use ml_vec::within;
+
+/// What every outlier rule returns, and how its threshold is chosen.
+///
+/// A rule gives each row a score, at least 0, and flags the rows whose score is above a
+/// threshold. The record says which definition made the score, which threshold was used and
+/// where the threshold came from, so that a reader can repeat the decision with nothing else.
+/// A missing value has the score NaN and is never flagged.
+
+/// Which values Grubbs' test looks at.
+#[derive(Copy)]
+pub enum Side {
+    /// The value farthest from the mean on either side.
+    Both,
+    /// The smallest value.
+    Low,
+    /// The largest value.
+    High,
+}
+
+/// The rule that made a record, with the choices that belong to its definition.
+#[derive(Copy)]
+pub enum Rule {
+    /// Distance from the mean in standard deviations, with this divisor.
+    ZScore(Estimate),
+    /// Distance from the median in median absolute deviations, times `z(3/4)`.
+    ModifiedZ,
+    /// The same score as `ModifiedZ` with the usual threshold of Hampel's identifier.
+    Hampel,
+    /// Distance outside the quartiles in interquartile ranges, with quartiles by this
+    /// definition.
+    Tukey(Method),
+    /// Grubbs' test for one outlier.
+    Grubbs(Side),
+    /// The generalized extreme studentized deviate procedure for at most this many outliers.
+    ExtremeDeviates(usize),
+    /// Mahalanobis distance from the mean with the sample covariance.
+    Mahalanobis,
+    /// Mahalanobis distance with the minimum covariance determinant for subsets of this size.
+    RobustMahalanobis(usize),
+    /// Local outlier factor with this many neighbours.
+    LocalOutlierFactor(usize),
+    /// Distance to the neighbour of this rank.
+    NeighbourDistance(usize),
+    /// Isolation forest with this many trees.
+    IsolationForest(usize),
+}
+
+/// Where a threshold comes from. A row is flagged when its score is above the threshold, and
+/// a score equal to it is not.
+#[derive(Copy)]
+pub enum Cut {
+    /// This number. A convention, not a test.
+    At(f64),
+    /// The score that one observation exceeds with this probability when there are no outliers
+    /// and the data are normal. Of `n` clean rows about `n p` are flagged.
+    Each(f64),
+    /// The score that the largest of `n` independent observations exceeds with this probability
+    /// under the same assumption: `Each(1 - (1 - p)^(1 / n))`, by Sidak. Clean data give any
+    /// flag at all with probability `p`, apart from the error of the estimates of location and
+    /// scale.
+    Any(f64),
+    /// The score that `floor(p n)` rows exceed, or fewer when rows have equal scores there.
+    /// The rows are flagged for their rank and not because they are far away.
+    Share(f64),
+}
+
+/// The numbers behind a rule on one variable. The score of `x` is 0 from `lower` to `upper` and
+/// outside its distance to the nearer of the two divided by `scale`. The numbers are rounded
+/// for people and for figures. The flags come from the scores.
+#[derive(Copy)]
+pub struct Limits {
+    /// Both the mean or the median, or the two quartiles.
+    pub lower: f64,
+    pub upper: f64,
+    pub scale: f64,
+    /// `lower - threshold * scale` and `upper + threshold * scale`. Values outside are flagged.
+    pub low_fence: f64,
+    pub high_fence: f64,
+}
+
+/// The outcome of a rule.
+pub struct Flagged {
+    pub rule: Rule,
+    /// One for each row, at least 0 and perhaps infinite. NaN for a missing value.
+    pub scores: Vec<f64>,
+    /// One for each row.
+    pub flags: Vec<bool>,
+    /// The indices of the flagged rows in increasing order.
+    pub rows: Vec<usize>,
+    pub threshold: f64,
+    pub cut: Cut,
+    /// `None` for a rule on several variables.
+    pub limits: Option<Limits>,
+    /// The rows with a score, and those that were left out for missing values.
+    pub used: usize,
+    pub missing: usize,
+}
+
+/// The entries of `s` increase strictly.
+pub spec fn rising(s: Seq<usize>) -> bool {
+    forall |i in 0..s.len() - 1| s[i] < s[i + 1]
+}
+
+/// `f` speaks about `n` rows.
+pub spec fn covers(f: Flagged, n: int) -> bool {
+    f.scores.len() == n
+        && f.flags.len() == n
+        && within(f.rows@, n)
+        && rising(f.rows@)
+        && f.used + f.missing == n
+}
+
+/// The indices of the elements that are true, in increasing order.
+pub fn listed(flags: &[bool]) -> Result<Vec<usize>, Error>
+    uses alloc
+    ensures match result {
+        Ok(v) => within(v@, flags.len()),
+        Err(_) => true,
+    }
+    ensures match result {
+        Ok(v) => rising(v@),
+        Err(_) => true,
+    };
+
+example listed([false, true, true]) == Ok([1, 2]);
+example listed([false, true, true]) != Ok([2, 1]);
+
+/// The record for scores that are ready, with a flag where a score is above `threshold`. A NaN
+/// counts as missing.
+pub fn above(
+    rule: Rule,
+    scores: Vec<f64>,
+    cut: Cut,
+    threshold: f64,
+    limits: Option<Limits>,
+) -> Result<Flagged, Error>
+    uses alloc
+    ensures match result {
+        Ok(f) => covers(f, scores.len()),
+        Err(_) => true,
+    };
+
+/// The record for scores and flags that are ready. `Error::Shape` when their numbers differ.
+/// The flag of a NaN is removed.
+pub fn recorded(
+    rule: Rule,
+    scores: Vec<f64>,
+    flags: Vec<bool>,
+    cut: Cut,
+    threshold: f64,
+    limits: Option<Limits>,
+) -> Result<Flagged, Error>
+    uses alloc
+    ensures match result {
+        Ok(f) => covers(f, scores.len()),
+        Err(_) => true,
+    };
+
+/// The threshold of `Cut::Share(share)`: the score of rank `floor(share n) + 1` from the top,
+/// among those that are not NaN. `Error::Domain` unless `0 <= share < 1`, and for no scores.
+pub fn share_threshold(scores: &[f64], share: f64) -> Result<f64, Error>
+    uses alloc;
+
+/// The threshold for scores whose distribution on clean data is not known: that of `At` or of
+/// `Share`. `Error::Domain` for `Each` and `Any`, and for a negative or NaN threshold.
+pub fn given_threshold(cut: Cut, scores: &[f64]) -> Result<f64, Error>
+    uses alloc;
+
+/// The probability for one row that `Each(p)` or `Any(p)` with `n` rows means. `Error::Domain`
+/// for the other two, and unless `0 < p < 1`.
+pub fn chance_of_one(cut: Cut, n: usize) -> Result<f64, Error>;
+
+/// The record of a rule that ran on the rows `kept` of a table of `n` rows. The other rows were
+/// left out for missing values: they get the score NaN and count as missing. `Error::Shape`
+/// when `kept` has not one row for each score, or a row outside the table.
+pub fn spread(f: &Flagged, kept: &[usize], n: usize) -> Result<Flagged, Error>
+    uses alloc
+    ensures match result {
+        Ok(g) => covers(g, n as int),
+        Err(_) => true,
+    };
+
+/// The rows of a table without a NaN, in increasing order. The rules on several variables run on
+/// these when values are missing, and `spread` lays their result over all rows again.
+pub fn complete_rows(x: &Matrix) -> Result<Vec<usize>, Error>
+    uses alloc
+    ensures match result {
+        Ok(v) => within(v@, x.rows as int),
+        Err(_) => true,
+    }
+    ensures match result {
+        Ok(v) => rising(v@),
+        Err(_) => true,
+    };
+
+/// Append the name of a rule and its definition as a phrase without a full stop, such as
+/// `distance from the mean in standard deviations (divisor n - 1)`.
+pub fn describe(b: &mut Buffer, rule: Rule)
+    uses alloc
+    ensures !b.full ==> b.data.len() > old(b).data.len();
+
+// The bytes of `Grubbs test of the largest value`.
+example describe(
+    Buffer { data: [], full: false } => Buffer {
+        data: [
+            71,
+            114,
+            117,
+            98,
+            98,
+            115,
+            32,
+            116,
+            101,
+            115,
+            116,
+            32,
+            111,
+            102,
+            32,
+            116,
+            104,
+            101,
+            32,
+            108,
+            97,
+            114,
+            103,
+            101,
+            115,
+            116,
+            32,
+            118,
+            97,
+            108,
+            117,
+            101,
+        ],
+        full: false,
+    },
+    Rule::Grubbs(Side::High),
+);
+example describe(
+    Buffer { data: [], full: false } => Buffer { data: [], full: false },
+    Rule::Grubbs(Side::High),
+) forbids ();

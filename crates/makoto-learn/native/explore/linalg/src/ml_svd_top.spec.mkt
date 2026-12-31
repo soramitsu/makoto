@@ -1,0 +1,56 @@
+use ml_error::Error;
+use ml_matrix::{Matrix, shaped};
+use ml_random::Rng;
+
+/// The largest singular values with their vectors, without the others, by subspace iteration
+/// from a random start. For a few values of a large matrix this is faster than `ml_svd`.
+///
+/// `p` is `count + 10`, or the smaller side of the matrix if that is less. The matrix is scaled
+/// like in `ml_svd`. The first subspace is spanned by a table of `n` rows and `p` columns of
+/// normal numbers, which `ml_draw::fill_normal` draws row by row. A step then
+///
+/// 1. multiplies the matrix with the basis of the subspace and orthogonalizes the product, `Q`,
+///    with `ml_qr::factor`,
+/// 2. decomposes `A^T Q` with `ml_svd::decompose`, which gives the values, new vectors `V` for
+///    the next step, and `U`,
+/// 3. and measures how far the first `count` triples are from being exact, by the largest norm
+///    of `A v - s u` over them. This needs the product that the next step begins with.
+///
+/// It ends when this residual is at most `tolerance` times the largest value, or after `limit`
+/// steps. A step reduces the error of a vector by about the square of the ratio of the value
+/// after the first `p` to its own.
+
+pub struct Top {
+    /// A row for each row of the matrix, and `count` columns.
+    pub u: Matrix,
+    /// The values, the largest first.
+    pub values: Vec<f64>,
+    /// A row for each column of the matrix, and `count` columns, with the sign rule applied.
+    pub v: Matrix,
+    /// The largest norm of `A v - s u`, relative to the largest value. Every value has an exact
+    /// singular value of the matrix at most this far from it. That these are the largest ones
+    /// is as good as certain for a random start, but not proved.
+    pub residual: f64,
+    pub iterations: usize,
+    /// Whether the residual reached the tolerance.
+    pub converged: bool,
+}
+
+/// `t` holds `count` triples of a matrix with `m` rows and `n` columns.
+pub spec fn holds(t: Top, m: int, n: int, count: int) -> bool {
+    shaped(t.u, m, count) && shaped(t.v, n, count) && t.values.len() == count
+}
+
+/// The `count` largest singular values. `1e-10` is a good tolerance, and `1e-14` is about the
+/// least that can be reached. `Error::Shape` when `count` exceeds the smaller side.
+/// `Error::Domain` for an infinity or a NaN in the matrix, a tolerance that is negative or a
+/// NaN, and when a value overflows. `Error::Limit` for a `limit` of 0.
+pub fn decompose(a: &Matrix, count: usize, tolerance: f64, limit: usize, g: &mut Rng) -> Result<
+    Top,
+    Error,
+>
+    uses alloc
+    ensures match result {
+        Ok(r) => holds(r, a.rows as int, a.cols as int, count as int),
+        Err(_) => true,
+    };

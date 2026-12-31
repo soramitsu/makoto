@@ -1,0 +1,422 @@
+use ml_eigen::decompose;
+use ml_matrix::{copied, is_valid, zeros};
+use ml_matrix_cells::cell_fits;
+use ml_matrix_gram::fill_cross;
+use ml_matrix_product::{Strip, add_product};
+use ml_real::min;
+use ml_sum::{Pair, accumulate, total};
+use ml_vec::{filled, row_fits};
+use ml_vector::{add_scaled, dot, largest_abs};
+
+pub fn below(d: &[f64], floor: f64) -> usize {
+    let mut k: usize = 0;
+    for i in 0..d.len()
+        invariant k <= i
+    {
+        if d[i] < floor {
+            k = k + 1;
+        }
+    }
+    k
+}
+
+pub fn add_diagonal(r: &mut [f64], n: usize, y: &[f64]) {
+    for i in 0..n
+        invariant r.len() == n * n
+    {
+        proof {
+            cell_fits(i as int, i as int, n as int, n as int);
+        }
+        r[i * n + i] = r[i * n + i] + y[i];
+    }
+}
+
+/// The diagonal of the semidefinite part less `goal`: `m_ii + sum |d_k| v_ik^2 - goal` over the
+/// negative eigenvalues.
+fn slopes_of(m: &[f64], n: usize, d: &[f64], v: &[f64], goal: f64, g: &mut [f64])
+    requires m.len() == n * n && v.len() == n * n && d.len() == n && g.len() == n
+    ensures g.len() == old(g).len()
+{
+    for i in 0..n
+        invariant g.len() == n
+    {
+        proof {
+            cell_fits(i as int, i as int, n as int, n as int);
+        }
+        let mut s = m[i * n + i] - goal;
+        for k in 0..n {
+            proof {
+                cell_fits(i as int, k as int, n as int, n as int);
+            }
+            if d[k] < 0.0 {
+                s = s - d[k] * (v[i * n + k] * v[i * n + k]);
+            }
+        }
+        g[i] = s;
+    }
+}
+
+/// Half the sum of the squares of the positive eigenvalues, less `goal` times the sum of `y`.
+fn value_of(d: &[f64], y: &[f64], goal: f64) -> f64 {
+    let mut s = Pair { hi: 0.0, lo: 0.0 };
+    for k in 0..d.len() {
+        if d[k] > 0.0 {
+            accumulate(&mut s, 0.5 * (d[k] * d[k]));
+        }
+    }
+    for i in 0..y.len() {
+        accumulate(&mut s, -(goal * y[i]));
+    }
+    total(s)
+}
+
+fn joined(y: Vec<f64>, e: Eigen, g: Vec<f64>, goal: f64, n: usize) -> Found
+    requires y.len() == n && g.len() == n && eigen_of(e, n as int)
+    ensures found_for(result, n as int)
+{
+    let negative = below(&e.values, 0.0);
+    let value = value_of(&e.values, &y, goal);
+    let least = if n == 0 { 0.0 } else { e.values[n - 1] };
+    Found { y: y, e: e, negative: negative, value: value, slopes: g, least: least, iterations: 0 }
+}
+
+fn fitting(e: &Eigen, n: usize) -> bool
+    ensures result ==> eigen_of(e, n as int)
+{
+    e.values.len() == n && e.vectors.rows == n && e.vectors.cols == n && is_valid(&e.vectors)
+}
+
+/// The search at the place `y`.
+fn point(r: &Matrix, y: Vec<f64>, goal: f64, n: usize) -> Result<Found, Error>
+    uses alloc
+    requires shaped(r, n as int, n as int) && y.len() == n
+    ensures match result {
+        Ok(f) => found_for(f, n as int),
+        Err(_) => true,
+    }
+{
+    let mut m = copied(&r)?;
+    add_diagonal(&mut m.data, n, &y);
+    let e = decompose(&m)?;
+    if !fitting(&e, n) {
+        return Err(Error::Shape);
+    }
+    let mut g = filled(n, 0.0)?;
+    slopes_of(&m.data, n, &e.values, &e.vectors.data, goal, &mut g);
+    Ok(joined(y, e, g, goal, n))
+}
+
+/// The last `k` columns of `v`.
+fn tail_columns(v: &[f64], n: usize, k: usize, u: &mut [f64])
+    requires v.len() == n * n && u.len() == n * k && k <= n
+    ensures u.len() == old(u).len()
+{
+    for i in 0..n
+        invariant u.len() == n * k
+    {
+        for j in 0..k
+            invariant u.len() == n * k
+        {
+            proof {
+                cell_fits(i as int, n as int - k as int + j as int, n as int, n as int);
+                cell_fits(i as int, j as int, n as int, k as int);
+            }
+            u[i * k + j] = v[i * n + (n - k + j)];
+        }
+    }
+}
+
+/// `a[i][j] = h[i] u[i][j]`.
+fn scaled_rows(u: &[f64], n: usize, k: usize, h: &[f64], a: &mut [f64])
+    requires u.len() == n * k && a.len() == n * k && h.len() == n
+    ensures a.len() == old(a).len()
+{
+    for i in 0..n
+        invariant a.len() == n * k
+    {
+        for j in 0..k
+            invariant a.len() == n * k
+        {
+            proof {
+                cell_fits(i as int, j as int, n as int, k as int);
+            }
+            a[i * k + j] = h[i] * u[i * k + j];
+        }
+    }
+}
+
+/// Multiply the products of eigenvectors `i` and `n - k + j` by twice the share
+/// `|d_j| / (d_i + |d_j|)`, or by 1 when both eigenvalues are negative.
+fn weigh(b: &mut [f64], n: usize, k: usize, d: &[f64])
+    requires b.len() == n * k && d.len() == n && k <= n
+    ensures b.len() == old(b).len()
+{
+    for i in 0..n
+        invariant b.len() == n * k
+    {
+        for j in 0..k
+            invariant b.len() == n * k
+        {
+            proof {
+                cell_fits(i as int, j as int, n as int, k as int);
+            }
+            let low = -d[n - k + j];
+            if d[i] >= 0.0 {
+                b[i * k + j] = b[i * k + j] * (2.0 * low / (d[i] + low));
+            }
+        }
+    }
+}
+
+fn clear(a: &mut [f64])
+    ensures a.len() == old(a).len()
+{
+    for i in 0..a.len()
+        invariant a.len() == old(a).len()
+    {
+        a[i] = 0.0;
+    }
+}
+
+/// `out[i] = (1 + 1e-12) h[i] - c_i u_i` for the rows of `c` and `u`.
+fn finish(c: &[f64], u: &[f64], n: usize, k: usize, h: &[f64], out: &mut [f64])
+    requires c.len() == n * k && u.len() == n * k && h.len() == n && out.len() == n
+    ensures out.len() == old(out).len()
+{
+    for i in 0..n
+        invariant out.len() == n
+    {
+        proof {
+            row_fits(i as int, n as int, k as int);
+        }
+        out[i] = h[i] * (1.0 + 1e-12) - dot(&c[i * k..i * k + k], &u[i * k..i * k + k]);
+    }
+}
+
+/// The product of the second derivative with `h`: the diagonal of `V (W o V^T Diag(h) V) V^T`,
+/// where `W` has the slopes of the semidefinite part. It is computed as `h` less the same with
+/// `1 - W`, which is 0 for two eigenvalues that are not negative.
+fn curvature(
+    v: &[f64],
+    u: &[f64],
+    d: &[f64],
+    n: usize,
+    k: usize,
+    h: &[f64],
+    a: &mut [f64],
+    b: &mut [f64],
+    c: &mut [f64],
+    out: &mut [f64],
+)
+    requires v.len() == n * n && u.len() == n * k && d.len() == n && k <= n
+    requires a.len() == n * k && b.len() == n * k && c.len() == n * k
+    requires h.len() == n && out.len() == n
+    ensures a.len() == old(a).len()
+    ensures b.len() == old(b).len()
+    ensures c.len() == old(c).len()
+    ensures out.len() == old(out).len()
+{
+    scaled_rows(&u, n, k, &h, &mut a);
+    fill_cross(&v, n, &a, k, n, &mut b);
+    weigh(&mut b, n, k, &d);
+    clear(&mut c);
+    let whole = Strip { cols: n, left: 0 };
+    let part = Strip { cols: k, left: 0 };
+    add_product(1.0, &v, whole, &b, part, &mut c, part, n, n, k);
+    finish(&c, &u, n, k, &h, &mut out);
+}
+
+/// `x = r + beta x`.
+fn renew(x: &mut [f64], beta: f64, r: &[f64])
+    requires r.len() == x.len()
+    ensures x.len() == old(x).len()
+{
+    for i in 0..x.len()
+        invariant x.len() == old(x).len()
+    {
+        x[i] = r[i] + beta * x[i];
+    }
+}
+
+fn solve_step(
+    v: &[f64],
+    u: &[f64],
+    d: &[f64],
+    n: usize,
+    k: usize,
+    a: &mut [f64],
+    b: &mut [f64],
+    c: &mut [f64],
+    r: &mut [f64],
+    x: &mut [f64],
+    share: f64,
+) -> Result<(), Error>
+    uses alloc
+    requires v.len() == n * n && u.len() == n * k && d.len() == n && k <= n
+    requires a.len() == n * k && b.len() == n * k && c.len() == n * k
+    requires r.len() == n && x.len() == n
+    ensures x.len() == old(x).len()
+{
+    let mut h = filled(n, 0.0)?;
+    let mut w = filled(n, 0.0)?;
+    add_scaled(1.0, &r, &mut h);
+    let mut now = dot(&r, &r);
+    let goal = share * share * now;
+    for _i in 0..200usize
+        invariant a.len() == n * k && b.len() == n * k && c.len() == n * k
+        invariant r.len() == n && x.len() == n
+        invariant h.len() == n && w.len() == n
+    {
+        if !(now > goal) {
+            return Ok(());
+        }
+        curvature(&v, &u, &d, n, k, &h, &mut a, &mut b, &mut c, &mut w);
+        let bent = dot(&h, &w);
+        if !(bent > 0.0) {
+            return Ok(());
+        }
+        let far = now / bent;
+        add_scaled(far, &h, &mut x);
+        add_scaled(-far, &w, &mut r);
+        let next = dot(&r, &r);
+        renew(&mut h, next / now, &r);
+        now = next;
+    }
+    Ok(())
+}
+
+/// The place `y + s x`.
+fn moved(y: &[f64], s: f64, x: &[f64]) -> Result<Vec<f64>, Error>
+    uses alloc
+    ensures match result {
+        Ok(z) => z.len() == y.len(),
+        Err(_) => true,
+    }
+{
+    let mut z = ml_vec::copied(&y)?;
+    if x.len() == z.len() {
+        add_scaled(s, &x, &mut z);
+    }
+    Ok(z)
+}
+
+/// Solve for `x` with the residual `r` at `x = 0`.
+fn stepped(f: &Found, n: usize, r: &mut [f64], x: &mut [f64], share: f64) -> Result<(), Error>
+    uses alloc
+    requires found_for(f, n as int) && r.len() == n && x.len() == n
+    ensures x.len() == old(x).len()
+{
+    let k = f.negative;
+    let mut t = zeros(n, k)?;
+    let mut a = zeros(n, k)?;
+    let mut b = zeros(n, k)?;
+    let mut c = zeros(n, k)?;
+    tail_columns(&f.e.vectors.data, n, k, &mut t.data);
+    solve_step(
+        &f.e.vectors.data,
+        &t.data,
+        &f.e.values,
+        n,
+        k,
+        &mut a.data,
+        &mut b.data,
+        &mut c.data,
+        &mut r,
+        &mut x,
+        share,
+    )
+}
+
+/// The step by conjugate gradients, until the rest is `share` of the slopes.
+fn step(f: &Found, n: usize, share: f64) -> Result<Vec<f64>, Error>
+    uses alloc
+    requires found_for(f, n as int)
+    ensures match result {
+        Ok(x) => x.len() == n,
+        Err(_) => true,
+    }
+{
+    let mut r = filled(n, 0.0)?;
+    add_scaled(-1.0, &f.slopes, &mut r);
+    let mut x = filled(n, 0.0)?;
+    stepped(&f, n, &mut r, &mut x, share)?;
+    Ok(x)
+}
+
+/// Whether the function fell enough at `g` for a step of the length `s` whose slope is `fall`, or
+/// the slopes did when rounding hides the function.
+fn better(f: &Found, g: &Found, s: f64, fall: f64) -> bool {
+    let noise = 1e-14 * (1.0 + f64_abs(f.value));
+    let near = g.value <= f.value + noise && largest_abs(&g.slopes) < largest_abs(&f.slopes);
+    near || g.value <= f.value + 1e-4 * s * fall
+}
+
+fn noted(g: Found, least: f64, iterations: usize, n: usize) -> Found
+    requires found_for(g, n as int)
+    ensures found_for(result, n as int)
+{
+    let mut own = g;
+    own.least = least;
+    own.iterations = iterations;
+    own
+}
+
+/// One step with the lengths 1, 1/2, 1/4, .. until the place is better.
+fn advance(r: &Matrix, goal: f64, f: Found, n: usize) -> Result<Found, Error>
+    uses alloc
+    requires shaped(r, n as int, n as int) && found_for(f, n as int)
+    ensures match result {
+        Ok(g) => found_for(g, n as int),
+        Err(_) => true,
+    }
+{
+    let x = step(&f, n, min(0.1, largest_abs(&f.slopes)))?;
+    let fall = dot(&f.slopes, &x);
+    let mut s = 1.0;
+    for i in 0..40usize
+        invariant found_for(f, n as int) && x.len() == n
+    {
+        let z = moved(&f.y, s, &x)?;
+        let g = point(&r, z, goal, n)?;
+        if better(&f, &g, s, fall) {
+            return Ok(noted(g, f.least, f.iterations +% 1 +% i, n));
+        }
+        s = 0.5 * s;
+    }
+    Ok(f)
+}
+
+fn pursued(r: &Matrix, goal: f64, start: Found, tolerance: f64, limit: usize, n: usize) -> Result<
+    Found,
+    Error,
+>
+    uses alloc
+    requires shaped(r, n as int, n as int) && found_for(start, n as int)
+    ensures match result {
+        Ok(f) => found_for(f, n as int),
+        Err(_) => true,
+    }
+{
+    let mut f = start;
+    let mut open = true;
+    for _i in 0..limit
+        invariant found_for(f, n as int)
+    {
+        let most = largest_abs(&f.slopes);
+        if open && most > tolerance {
+            f = advance(&r, goal, f, n)?;
+            open = largest_abs(&f.slopes) != most;
+        }
+    }
+    Ok(f)
+}
+
+pub fn search(r: &Matrix, goal: f64, tolerance: f64, limit: usize) -> Result<Found, Error> {
+    if !is_valid(&r) || r.rows != r.cols {
+        return Err(Error::Shape);
+    }
+    let n = r.rows;
+    let start = filled(n, 0.0)?;
+    let f = point(&r, start, goal, n)?;
+    pursued(&r, goal, f, tolerance, limit, n)
+}

@@ -1,0 +1,80 @@
+use learn_failure::{hushed, put};
+use learn_regression_basis::{Fit, dot};
+use learn_regression_weights::readout;
+use learn_sample::Linear;
+
+pub fn affine(train: &[Sample], output: Bounds) -> Result<Option<Model>, Failure> {
+    let done = fitted(&train, output);
+    match done {
+        Ok(m) => Ok(m),
+        Err(e) => Err(hushed(e)),
+    }
+}
+
+fn fitted(train: &[Sample], output: Bounds) -> Result<Option<Model>, Failure>
+    uses alloc
+{
+    match Fit::new(&train, output)? {
+        Some(fit) => match readout(&fit, &train, output, fit.dim)? {
+            Some(r) => {
+                let mut own = r;
+                let weights = mem_replace(&mut own.weights, vec_new());
+                let linear = Linear { weights: weights, bias: own.bias };
+                Ok(Some(Model::Affine { linear: linear, divisor: own.divisor }))
+            }
+            None => Ok(None),
+        },
+        None => Ok(None),
+    }
+}
+
+pub fn incremental_loss(train: &[Sample], output: Bounds) -> Result<Option<Incremental>, Failure> {
+    match Fit::new(&train, output)? {
+        Some(fit) => {
+            let base: f64 = fit.loss();
+            if base < 1e-10 * (train.len() as% f64) {
+                return Ok(None);
+            }
+            let mut own = fit;
+            let mut basis: Vec<Vec<f64>> = vec_new();
+            for k in 0..own.basis.len() {
+                if k < own.basis.len() {
+                    let q = mem_replace(&mut own.basis[k].q, vec_new());
+                    put(&mut basis, q)?;
+                }
+            }
+            let residual = mem_replace(&mut own.residual, vec_new());
+            Ok(Some(Incremental { base: base, residual: residual, basis: basis }))
+        }
+        None => Ok(None),
+    }
+}
+
+impl Incremental {
+    pub fn loss(&self, column: &[f64]) -> Option<f64> {
+        let mut sum: f64 = -0.0;
+        for i in 0..column.len() {
+            sum = sum + column[i];
+        }
+        let mean: f64 = sum / (column.len() as% f64);
+        let mut scale: f64 = -0.0;
+        for i in 0..column.len() {
+            let off: f64 = column[i] - mean;
+            scale = scale + off * off;
+        }
+        let mut rest: f64 = scale;
+        for k in 0..self.basis.len() {
+            let d: f64 = dot(&column, &self.basis[k]);
+            rest = rest - d * d;
+        }
+        if rest <= scale * 1e-12 {
+            return None;
+        }
+        let along: f64 = dot(&column, &self.residual);
+        let remaining: f64 = self.base - along * along / rest;
+        if remaining <= self.base * 1e-12 {
+            return Some(0.0);
+        }
+        Some(remaining)
+    }
+}

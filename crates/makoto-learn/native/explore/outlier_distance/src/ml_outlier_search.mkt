@@ -1,0 +1,452 @@
+use ml_matrix::{is_valid, row};
+use ml_matrix_parts::take_rows;
+use ml_outlier_subsets::{closest, ellipsoid, squared_distances};
+use ml_random::below;
+use ml_vec::{copied, filled, identity, push};
+
+/// Up to this many rows are searched as one group.
+const SMALL: usize = 600;
+
+/// The least size of a group, and the most groups.
+const GROUP: usize = 300;
+const GROUPS: usize = 5;
+
+/// Concentration steps in a group and in the union of the groups.
+const FEW: usize = 2;
+
+pub fn search_default() -> Search {
+    Search { size: 0, starts: 500, kept: 10, limit: 200 }
+}
+
+pub fn usual_size(n: usize, p: usize) -> usize {
+    if p >= n {
+        return n;
+    }
+    // (n + p + 1) / 2 without overflow.
+    let more = n - p;
+    p + more / 2 + more % 2
+}
+
+fn same(a: &[usize], b: &[usize]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    for i in 0..a.len() {
+        if i < b.len() && a[i] != b[i] {
+            return false;
+        }
+    }
+    true
+}
+
+/// Move the element at `i + below(n - i)` to place `i`.
+fn draw(list: &mut [usize], i: usize, r: &mut Rng)
+    requires i < list.len()
+    ensures list.len() == old(list).len()
+{
+    let k = below(&mut r, (list.len() - i) as u64);
+    let j = i + (k as usize);
+    let x = list[j];
+    list[j] = list[i];
+    list[i] = x;
+}
+
+/// The ellipsoid of `p + 1` random rows, or of more when these are singular. `None` when all rows
+/// together are.
+fn begin(z: &Matrix, list: &mut [usize], r: &mut Rng) -> Result<Option<Ellipsoid>, Error>
+    uses alloc
+{
+    for i in 0..list.len()
+        invariant list.len() == old(list).len()
+    {
+        draw(&mut list, i, &mut r);
+        if i >= z.cols {
+            let e = ellipsoid(&z, &list[0..i + 1])?;
+            let singular = match e {
+                Some(_) => false,
+                None => true,
+            };
+            if !singular {
+                return Ok(e);
+            }
+        }
+    }
+    Ok(None)
+}
+
+/// One concentration step.
+fn step(z: &Matrix, h: usize, from: &Ellipsoid) -> Result<Option<Subset>, Error>
+    uses alloc
+{
+    let d = squared_distances(&z, &from.centre, &from.factor)?;
+    let rows = closest(&d, h)?;
+    let e = ellipsoid(&z, &rows)?;
+    match e {
+        Some(f) => Ok(Some(Subset { rows: rows, fit: f })),
+        None => Ok(None),
+    }
+}
+
+/// `FEW` concentration steps.
+fn steps(z: &Matrix, h: usize, from: &Ellipsoid) -> Result<Option<Subset>, Error>
+    uses alloc
+{
+    let first = step(&z, h, &from)?;
+    let mut c = match first {
+        Some(one) => one,
+        None => {
+            return Ok(None);
+        }
+    };
+    for _i in 1..FEW {
+        let next = step(&z, h, &c.fit)?;
+        match next {
+            Some(one) => {
+                c = one;
+            }
+            None => {
+                return Ok(None);
+            }
+        }
+    }
+    Ok(Some(c))
+}
+
+/// The place of the largest determinant, the last of equal ones.
+fn worst(pool: &[Subset]) -> usize {
+    let mut at: usize = 0;
+    let mut most = -ml_real::INFINITY;
+    for i in 0..pool.len() {
+        if pool[i].fit.log_determinant >= most {
+            most = pool[i].fit.log_determinant;
+            at = i;
+        }
+    }
+    at
+}
+
+fn has(pool: &[Subset], c: &Subset) -> bool {
+    for i in 0..pool.len() {
+        if pool[i].fit.log_determinant == c.fit.log_determinant && same(&pool[i].rows, &c.rows) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Take `c` into the pool of the `kept` best sets when it is new and good enough.
+fn offer(pool: &mut Vec<Subset>, c: Subset, kept: usize) -> Result<(), Error>
+    uses alloc
+{
+    let known = has(&pool, &c);
+    if known {
+        return Ok(());
+    }
+    if pool.len() < kept {
+        return push(&mut pool, c);
+    }
+    let at = worst(&pool);
+    if at < pool.len() && c.fit.log_determinant < pool[at].fit.log_determinant {
+        pool[at] = c;
+    }
+    Ok(())
+}
+
+/// The rows with no number beyond `REACH`, in order.
+fn within_reach(z: &Matrix) -> Result<Vec<usize>, Error>
+    uses alloc
+{
+    let mut rows: Vec<usize> = vec_new();
+    for i in 0..z.rows {
+        let xs = row(&z, i)?;
+        let good = all_near(&xs);
+        if good {
+            push(&mut rows, i)?;
+        }
+    }
+    Ok(rows)
+}
+
+fn all_near(xs: &[f64]) -> bool {
+    for j in 0..xs.len() {
+        if !(f64_abs(xs[j]) <= REACH) {
+            return false;
+        }
+    }
+    true
+}
+
+/// The best sets of a group from random starts. A start that runs into a singular set is given
+/// up when the group is a part of the rows. `None` for a singular set when it is all of them.
+fn explore(z: &Matrix, h: usize, starts: usize, kept: usize, part: bool, r: &mut Rng) -> Result<
+    Option<Vec<Subset>>,
+    Error,
+>
+    uses alloc
+{
+    let mut pool: Vec<Subset> = vec_new();
+    let mut list = within_reach(&z)?;
+    for _i in 0..starts {
+        let first = begin(&z, &mut list, &mut r)?;
+        match first {
+            Some(e) => {
+                let c = steps(&z, h, &e)?;
+                match c {
+                    Some(one) => {
+                        offer(&mut pool, one, kept)?;
+                    }
+                    None => {
+                        if !part {
+                            return Ok(None);
+                        }
+                    }
+                }
+            }
+            None => {
+                return Ok(if part { Some(pool) } else { None });
+            }
+        }
+    }
+    Ok(Some(pool))
+}
+
+/// How following a set ended.
+#[derive(Copy)]
+struct End {
+    steps: usize,
+    converged: bool,
+}
+
+/// Concentration steps until nothing changes. `None` for a singular set.
+fn follow(z: &Matrix, h: usize, from: &Ellipsoid, limit: usize, end: &mut End) -> Result<
+    Option<Subset>,
+    Error,
+>
+    uses alloc
+{
+    let first = step(&z, h, &from)?;
+    let mut c = match first {
+        Some(one) => one,
+        None => {
+            return Ok(None);
+        }
+    };
+    for i in 0..limit {
+        let next = step(&z, h, &c.fit)?;
+        match next {
+            Some(one) => {
+                // Equal rows have equal determinants. Rounding can raise one by a unit.
+                if !(one.fit.log_determinant < c.fit.log_determinant) {
+                    end.steps = i +% 2;
+                    end.converged = true;
+                    return Ok(Some(c));
+                }
+                c = one;
+            }
+            None => {
+                return Ok(None);
+            }
+        }
+    }
+    end.steps = limit +% 1;
+    end.converged = false;
+    Ok(Some(c))
+}
+
+/// Follow every set of the pool on all rows and keep the best end.
+fn finish(z: &Matrix, h: usize, pool: &[Subset], limit: usize) -> Result<Option<Found>, Error>
+    uses alloc
+{
+    let mut best: Option<Subset> = None;
+    let mut done: usize = 0;
+    let mut agreeing: usize = 0;
+    let mut settled = false;
+    let mut least = ml_real::INFINITY;
+    for i in 0..pool.len() {
+        let mut end = End { steps: 0, converged: false };
+        let answer = follow(&z, h, &pool[i].fit, limit, &mut end)?;
+        match answer {
+            Some(last) => {
+                done = done +% end.steps;
+                let v = last.fit.log_determinant;
+                let equal = v == least && matches(&best, &last.rows);
+                if equal {
+                    agreeing = agreeing +% 1;
+                }
+                if v < least {
+                    least = v;
+                    agreeing = 1;
+                    settled = end.converged;
+                    best = Some(last);
+                }
+            }
+            None => {
+                return Ok(None);
+            }
+        }
+    }
+    match best {
+        Some(s) => {
+            let count = pool.len();
+            let f = Found {
+                best: s,
+                followed: count,
+                agreeing: agreeing,
+                steps: done,
+                converged: settled,
+            };
+            Ok(Some(f))
+        }
+        None => Ok(None),
+    }
+}
+
+fn matches(best: &Option<Subset>, rows: &[usize]) -> bool {
+    match best {
+        Some(b) => same(&b.rows, &rows),
+        None => false,
+    }
+}
+
+/// `ceil(h m / n)`, at least `p + 1` and at most `m`.
+fn share_of(h: usize, m: usize, n: usize, p: usize) -> usize
+    requires n > 0
+    ensures result <= m
+{
+    let exact = ((h as u128) * (m as u128) + ((n - 1) as u128)) / (n as u128);
+    let mut size = exact as% usize;
+    if size <= p {
+        size = p +% 1;
+    }
+    if size > m { m } else { size }
+}
+
+/// Copy `from[at..]` over `out`.
+fn copy_from(from: &[usize], at: usize, out: &mut [usize]) {
+    for i in 0..out.len() {
+        let k = at +% i;
+        if k < from.len() {
+            out[i] = from[k];
+        }
+    }
+}
+
+fn rows_from(z: &Matrix, order: &[usize], at: usize, count: usize) -> Result<Matrix, Error>
+    uses alloc
+{
+    let mut rows = filled(count, 0usize)?;
+    copy_from(&order, at, &mut rows);
+    take_rows(&z, &rows)
+}
+
+/// The first `count` elements of a random order.
+fn shuffled(n: usize, count: usize, r: &mut Rng) -> Result<Vec<usize>, Error>
+    uses alloc
+{
+    let mut list = identity(n)?;
+    draw_all(&mut list, count, &mut r);
+    Ok(list)
+}
+
+fn draw_all(list: &mut [usize], count: usize, r: &mut Rng) {
+    for i in 0..list.len() {
+        if i < count {
+            draw(&mut list, i, &mut r);
+        }
+    }
+}
+
+/// Go on with the sets of a group on the union of the groups.
+fn carry(union: &Matrix, h: usize, some: &[Subset], kept: usize, pool: &mut Vec<Subset>) -> Result<
+    (),
+    Error,
+>
+    uses alloc
+{
+    for i in 0..some.len() {
+        let c = steps(&union, h, &some[i].fit)?;
+        match c {
+            Some(one) => {
+                offer(&mut pool, one, kept)?;
+            }
+            None => {}
+        }
+    }
+    Ok(())
+}
+
+/// The sets to follow on all rows when there are more than `SMALL` of them.
+fn by_groups(z: &Matrix, h: usize, config: &Search, r: &mut Rng) -> Result<Vec<Subset>, Error>
+    uses alloc
+{
+    let n = z.rows;
+    let mut pool: Vec<Subset> = vec_new();
+    if n < SMALL {
+        return Ok(pool);
+    }
+    let groups: usize = if n / GROUP > GROUPS { GROUPS } else { n / GROUP };
+    let total: usize = if n > GROUP * GROUPS { GROUP * GROUPS } else { n };
+    let order = shuffled(n, total, &mut r)?;
+    let union = rows_from(&z, &order, 0, total)?;
+    let whole = share_of(h, total, n, z.cols);
+    if groups == 0 {
+        return Ok(pool);
+    }
+    let share = config.starts / groups;
+    let mut at: usize = 0;
+    for g in 0..groups {
+        // The first groups take the remainder.
+        let more: usize = if g < total % groups { 1 } else { 0 };
+        let size = total / groups +% more;
+        let part = rows_from(&z, &order, at, size)?;
+        at = at +% size;
+        let own = share_of(h, size, n, z.cols);
+        let starts = if share == 0 { 1 } else { share };
+        let answer = explore(&part, own, starts, config.kept, true, &mut r)?;
+        let some = match answer {
+            Some(list) => list,
+            None => vec_new(),
+        };
+        carry(&union, whole, &some, config.kept, &mut pool)?;
+    }
+    Ok(pool)
+}
+
+pub fn search(z: &Matrix, config: &Search, r: &mut Rng) -> Result<Option<Found>, Error> {
+    if !is_valid(&z) {
+        return Err(Error::Shape);
+    }
+    let n = z.rows;
+    let h = if config.size == 0 { usual_size(n, z.cols) } else { config.size };
+    if n == 0 || z.cols == 0 || h <= z.cols || h > n || config.starts == 0 || config.kept == 0 {
+        return Err(Error::Domain);
+    }
+    let mut pool: Vec<Subset> = vec_new();
+    if n > SMALL {
+        pool = by_groups(&z, h, &config, &mut r)?;
+    } else {
+        let answer = explore(&z, h, config.starts, config.kept, false, &mut r)?;
+        match answer {
+            Some(list) => {
+                pool = list;
+            }
+            None => {
+                return Ok(None);
+            }
+        }
+    }
+    if pool.len() == 0 {
+        // Every start in a group ran into a singular set. All rows together are the last start.
+        let all = within_reach(&z)?;
+        let e = ellipsoid(&z, &all)?;
+        match e {
+            Some(f) => {
+                push(&mut pool, Subset { rows: all, fit: f })?;
+            }
+            None => {
+                return Ok(None);
+            }
+        }
+    }
+    finish(&z, h, &pool, config.limit)
+}

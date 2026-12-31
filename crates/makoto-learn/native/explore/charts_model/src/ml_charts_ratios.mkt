@@ -1,0 +1,134 @@
+use ml_exp::{exp, exp2};
+use ml_log::{ln, log2};
+use ml_plot_scale::Scale;
+use ml_plot_theme::{Pattern, hue};
+use ml_real::{clamp, is_finite, max, min};
+use ml_shapes::Marker;
+use ml_vec::push;
+
+fn number_at(xs: &[f64], i: usize) -> f64 {
+    if i < xs.len() { xs[i] } else { 0.0 / 0.0 }
+}
+
+/// The logarithm of a ratio, with an end for 0 and infinity.
+fn magnitude(x: f64) -> f64 {
+    if x == 0.0 {
+        return -1e300;
+    }
+    if is_finite(x) { ln(x) } else if x > 0.0 { 1e300 } else { x }
+}
+
+pub fn magnitudes(ratios: &[f64]) -> Result<Vec<f64>, Error> {
+    let mut out: Vec<f64> = vec_new();
+    for i in 0..ratios.len() {
+        if ratios[i] < 0.0 {
+            return Err(Error::Domain);
+        }
+        push(&mut out, magnitude(ratios[i]))?;
+    }
+    Ok(out)
+}
+
+pub fn reach_of(values: &[f64], low: &[f64], high: &[f64]) -> Reach {
+    let mut least: f64 = 0.0;
+    let mut most: f64 = 0.0;
+    for i in 0..values.len() {
+        let v = magnitude(values[i]);
+        least = min(least, v);
+        most = max(most, v);
+    }
+    let room = max(most - least, ln(4.0));
+    let mut from = least;
+    let mut to = most;
+    for i in 0..low.len() {
+        from = min(from, max(magnitude(low[i]), least - room));
+    }
+    for i in 0..high.len() {
+        to = max(to, min(magnitude(high[i]), most + room));
+    }
+    if to - from < 1e-9 {
+        from = from - ln(2.0);
+        to = to + ln(2.0);
+    }
+    // A little room beyond the last mark.
+    let edge = 0.03 * (to - from);
+    Reach { from: exp(from - edge), to: exp(to + edge) }
+}
+
+pub fn ratio_ticks(r: Reach) -> Result<Vec<f64>, Error> {
+    let mut out: Vec<f64> = vec_new();
+    let first = f64_ceil(log2(r.from));
+    let last = f64_floor(log2(r.to));
+    let there = last - first + 1.0;
+    if !(there >= 3.0) || r.to / r.from >= 1000.0 {
+        return Ok(out);
+    }
+    let step = f64_ceil(there / 7.0);
+    for i in 0..15usize {
+        let k = (i as% f64 - 7.0) * step;
+        if k >= first && k <= last {
+            push(&mut out, exp2(k))?;
+        }
+    }
+    Ok(out)
+}
+
+pub fn intervals_on(f: &mut Figure, r: Reach, at: &[f64], low: &[f64], high: &[f64]) -> Result<
+    usize,
+    Error,
+> {
+    let t = f.theme;
+    let c = hue(&t, 0);
+    f.y_scale(Scale::Log);
+    f.y_range(r.from, r.to);
+    let ticks = ratio_ticks(r)?;
+    if ticks.len() > 0 {
+        f.y_ticks(&ticks);
+    }
+    f.level(1.0);
+    f.color(t.quiet);
+    f.dash(Pattern::Dashed);
+    // Beyond the axis nothing is drawn, so an interval that is cut has no bar at its end.
+    let mut from: Vec<f64> = vec_new();
+    let mut to: Vec<f64> = vec_new();
+    let mut left: Vec<f64> = vec_new();
+    let mut right: Vec<f64> = vec_new();
+    let mut cut: usize = 0;
+    for i in 0..at.len() {
+        let a = number_at(&low, i);
+        let b = number_at(&high, i);
+        push(&mut from, clamp(a, 0.5 * r.from, 2.0 * r.to))?;
+        push(&mut to, clamp(b, 0.5 * r.from, 2.0 * r.to))?;
+        if a < r.from {
+            push(&mut left, at[i])?;
+        }
+        if b > r.to {
+            push(&mut right, at[i])?;
+        }
+        if a < r.from || b > r.to {
+            cut = cut +% 1;
+        }
+    }
+    f.errors_between(&at, &from, &to);
+    f.color(c);
+    // The arrows stay within the axis.
+    let inward = exp(0.015 * ln(r.to / r.from));
+    let starts = ml_vec::filled(left.len(), r.from * inward)?;
+    arrows(&mut f, &left, &starts, Marker::Left);
+    let ends = ml_vec::filled(right.len(), r.to / inward)?;
+    arrows(&mut f, &right, &ends, Marker::Right);
+    Ok(cut)
+}
+
+fn arrows(f: &mut Figure, at: &[f64], ends: &[f64], shape: Marker)
+    uses alloc
+{
+    if at.len() > 0 {
+        let t = f.theme;
+        f.scatter(&at, &ends);
+        f.color(hue(&t, 0));
+        f.marker(shape);
+        f.size(1.1 * t.marker);
+        f.fade(1.0);
+    }
+}

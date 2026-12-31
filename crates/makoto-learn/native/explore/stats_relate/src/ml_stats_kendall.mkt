@@ -1,0 +1,306 @@
+use ml_real::NAN;
+use ml_stats::present_pairs;
+use ml_stats_order::order;
+use ml_stats_rank::{Ties, ranks};
+use ml_stats_sums::difference;
+use ml_sum::{Pair, fast_two_sum, pair_div, pair_mul, pair_sqrt};
+use ml_vec::filled;
+
+/// Runs of this length are sorted by insertion.
+const SHORT: usize = 16;
+
+/// Sort a short run and count the moves.
+fn insertion_counting(a: &mut [u32]) -> u64
+    ensures a.len() == old(a).len()
+{
+    let mut moves: u64 = 0;
+    for i in 0..a.len() {
+        let x = a[i];
+        let mut j: usize = i;
+        while j > 0 && a[j - 1] > x
+            invariant j <= i
+            decreases j
+        {
+            a[j] = a[j - 1];
+            j = j - 1;
+            moves = moves +% 1;
+        }
+        a[j] = x;
+    }
+    moves
+}
+
+fn copy(from: &[u32], to: &mut [u32])
+    requires from.len() == to.len()
+    ensures to.len() == old(to).len()
+{
+    for i in 0..to.len() {
+        to[i] = from[i];
+    }
+}
+
+/// Merge two sorted runs and count the pairs in which the element of `right` is the smaller.
+fn merge_counting(left: &[u32], right: &[u32], out: &mut [u32]) -> u64
+    requires out.len() == left.len() + right.len()
+    ensures out.len() == old(out).len()
+{
+    let n = left.len();
+    let m = right.len();
+    let mut i: usize = 0;
+    let mut j: usize = 0;
+    let mut count: u64 = 0;
+    // No branch depends on the data here, which would be wrong half of the time.
+    while i < n && j < m
+        invariant i <= n && j <= m
+        decreases (n - i) + (m - j)
+    {
+        let x = left[i];
+        let y = right[j];
+        if y < x {
+            out[i + j] = y;
+            count = count +% ((n - i) as% u64);
+            j = j + 1;
+        } else {
+            out[i + j] = x;
+            i = i + 1;
+        }
+    }
+    copy(&left[i..n], &mut out[i + j..n + j]);
+    copy(&right[j..m], &mut out[n + j..n + m]);
+    count
+}
+
+/// Merge the runs of length `width` of `a` two by two into `out`.
+fn merge_pass(a: &[u32], out: &mut [u32], width: usize) -> u64
+    requires out.len() == a.len() && width > 0
+    ensures out.len() == old(out).len()
+{
+    let n = a.len();
+    let mut count: u64 = 0;
+    let mut lo: usize = 0;
+    while lo < n
+        invariant lo <= n
+        decreases n - lo
+    {
+        let mid = if n - lo > width { lo + width } else { n };
+        let hi = if n - mid > width { mid + width } else { n };
+        let c = merge_counting(&a[lo..mid], &a[mid..hi], &mut out[lo..hi]);
+        count = count +% c;
+        lo = hi;
+    }
+    count
+}
+
+fn sort_runs(a: &mut [u32]) -> u64
+    ensures a.len() == old(a).len()
+{
+    let n = a.len();
+    let mut count: u64 = 0;
+    let mut lo: usize = 0;
+    while lo < n
+        invariant lo <= n
+        decreases n - lo
+    {
+        let hi = if n - lo > SHORT { lo + SHORT } else { n };
+        let c = insertion_counting(&mut a[lo..hi]);
+        count = count +% c;
+        lo = hi;
+    }
+    count
+}
+
+pub fn sort_counting(a: &mut [u32], spare: &mut [u32]) -> u64 {
+    let n = a.len();
+    if spare.len() != n {
+        return 0;
+    }
+    let mut count = sort_runs(&mut a);
+    let mut width: usize = SHORT;
+    // Two passes at a time, so that the result ends in `a`.
+    for _step in 0..32u32
+        invariant width > 0
+    {
+        if width >= n {
+            break;
+        }
+        let first = merge_pass(&a, &mut spare, width);
+        let wide = if width > n { n } else { width *% 2 };
+        if wide == 0 {
+            break;
+        }
+        let second = merge_pass(&spare, &mut a, wide);
+        count = count +% first +% second;
+        width = if wide > n { n +% 1 } else { wide *% 2 };
+        if width == 0 {
+            break;
+        }
+    }
+    count
+}
+
+/// `n (n - 1) / 2` for `n` below 2^32.
+fn pairs(n: usize) -> u64 {
+    let m = n as% u64;
+    (m *% (m -% 1)) / 2
+}
+
+/// The pairs of equal neighbours in a sorted slice.
+fn tied(a: &[u32]) -> u64 {
+    let mut count: u64 = 0;
+    let mut run: usize = 0;
+    for i in 0..a.len() {
+        run = if i > 0 && a[i] == a[i - 1] { run +% 1 } else { 0 };
+        count = count +% (run as% u64);
+    }
+    count
+}
+
+fn gather(values: &[u32], order: &[usize], out: &mut [u32])
+    ensures out.len() == old(out).len()
+{
+    let n = out.len();
+    if order.len() != n {
+        return;
+    }
+    for i in 0..n {
+        let k = order[i];
+        if k < values.len() {
+            out[i] = values[k];
+        }
+    }
+}
+
+/// The pairs tied in one variable or in both.
+struct Tied {
+    first: u64,
+    both: u64,
+}
+
+/// Sort `work` within each run of equal ranks of the first variable, so that the pairs tied
+/// there are not taken for discordant ones, and count these ties.
+fn settle_ties(order: &[usize], first: &[u32], work: &mut [u32], spare: &mut [u32]) -> Tied
+    requires work.len() == order.len() && spare.len() == work.len()
+    ensures work.len() == old(work).len()
+    ensures spare.len() == old(spare).len()
+{
+    let n = order.len();
+    let mut t = Tied { first: 0, both: 0 };
+    let mut from: usize = 0;
+    while from < n
+        invariant from <= n
+        decreases n - from
+    {
+        let end = run_end(&order, &first, from);
+        if end - from > 1 {
+            sort_counting(&mut work[from..end], &mut spare[from..end]);
+            t.first = t.first +% pairs(end - from);
+            t.both = t.both +% tied(&work[from..end]);
+        }
+        from = end;
+    }
+    t
+}
+
+fn run_end(order: &[usize], first: &[u32], from: usize) -> usize
+    requires from < order.len()
+    ensures from < result && result <= order.len()
+{
+    let mut end = from + 1;
+    let start = order[from];
+    if start >= first.len() {
+        return end;
+    }
+    let rank = first[start];
+    while end < order.len() && order[end] < first.len() && first[order[end]] == rank
+        invariant from < end && end <= order.len()
+        decreases order.len() - end
+    {
+        end = end + 1;
+    }
+    end
+}
+
+pub fn exact(v: u64) -> Pair {
+    fast_two_sum((v >> 32) as% f64 * 4294967296.0, (v & 0xffffffff) as% f64)
+}
+
+pub fn kendall_of_ranks(
+    order: &[usize],
+    first: &[u32],
+    second: &[u32],
+    work: &mut [u32],
+    spare: &mut [u32],
+) -> Kendall {
+    let n = order.len();
+    let mut k = Kendall {
+        tau: NAN,
+        concordant: 0,
+        discordant: 0,
+        tied_first: 0,
+        tied_second: 0,
+        tied_both: 0,
+        used: n,
+        missing: 0,
+    };
+    if work.len() != n || spare.len() != n || first.len() != second.len() {
+        return k;
+    }
+    gather(&second, &order, &mut work);
+    let t = settle_ties(&order, &first, &mut work, &mut spare);
+    k.tied_first = t.first;
+    k.tied_both = t.both;
+    k.discordant = sort_counting(&mut work, &mut spare);
+    k.tied_second = tied(&work);
+    let all = pairs(n);
+    k.concordant = all -% k.tied_first -% k.tied_second +% k.tied_both -% k.discordant;
+    let apart = pair_mul(exact(all -% k.tied_first), exact(all -% k.tied_second));
+    if apart.hi > 0.0 {
+        let s = difference(exact(k.concordant), exact(k.discordant));
+        let q = pair_div(s, pair_sqrt(apart));
+        k.tau = q.hi + q.lo + 0.0;
+    }
+    k
+}
+
+fn as_ranks(r: &[f64], out: &mut [u32])
+    ensures out.len() == old(out).len()
+{
+    for i in 0..r.len() {
+        if i < out.len() {
+            out[i] = r[i] as% u32;
+        }
+    }
+}
+
+pub fn dense_ranks(xs: &[f64]) -> Result<Vec<u32>, Error> {
+    if xs.len() as% u64 > 0xffffffff {
+        return Err(Error::Limit);
+    }
+    let r = ranks(&xs, Ties::Dense)?;
+    let mut out = filled(xs.len(), 0u32)?;
+    as_ranks(&r, &mut out);
+    Ok(out)
+}
+
+pub fn kendall(xs: &[f64], ys: &[f64]) -> Result<Kendall, Error> {
+    if ys.len() != xs.len() {
+        return Err(Error::Shape);
+    }
+    let first = dense_ranks(&xs)?;
+    let second = dense_ranks(&ys)?;
+    let visit = order(&xs)?;
+    let mut work = filled(xs.len(), 0u32)?;
+    let mut spare = filled(xs.len(), 0u32)?;
+    let k = kendall_of_ranks(&visit, &first, &second, &mut work, &mut spare);
+    if k.tau != k.tau {
+        return Err(Error::Domain);
+    }
+    Ok(k)
+}
+
+pub fn kendall_present(xs: &[f64], ys: &[f64]) -> Result<Kendall, Error> {
+    let p = present_pairs(&xs, &ys)?;
+    let mut k = kendall(&p.first, &p.second)?;
+    k.missing = p.missing;
+    Ok(k)
+}

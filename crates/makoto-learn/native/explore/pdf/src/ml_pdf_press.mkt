@@ -1,0 +1,143 @@
+use ml_fontfile_pdf::{
+    glyph_set,
+    put_descendant,
+    put_descriptor,
+    put_font,
+    put_line,
+    put_program_entries,
+    unicode_map,
+};
+use ml_fontfile_subset::{Subset, program};
+use ml_typeface::{empty, run_at, subsets};
+use ml_vec::push;
+
+pub fn press() -> Press {
+    Press { cast: empty(), next: 0, objects: vec_new(), item: 0, named: vec_new() }
+}
+
+fn none() -> Numbers {
+    Numbers { font: 0, descendant: 0, descriptor: 0, program: 0, unicode: 0, set: 0 }
+}
+
+impl Press {
+    pub fn turn(&mut self) {
+        self.next = self.cast.runs.len();
+    }
+
+    pub fn begin(&mut self, item: usize) {
+        self.item = item;
+    }
+
+    pub fn take(&mut self) -> Run {
+        let run = run_at(&self.cast, self.next);
+        self.next = self.next +% 1;
+        run
+    }
+
+    pub fn name(&mut self, run: &Run, face: Face, characters: usize) -> Result<(), Error> {
+        let n = Named { item: self.item, face: face, characters: characters, lacks: run.lacks };
+        push(&mut self.named, n)
+    }
+
+    pub fn object(&mut self, run: &Run, file: &mut File) -> Result<usize, Error> {
+        if run.font == 0 || run.font > self.cast.fonts.len() {
+            return Err(Error::Domain);
+        }
+        let k = run.font - 1;
+        while self.objects.len() <= k
+            decreases k + 1 - self.objects.len()
+        {
+            push(&mut self.objects, none())?;
+        }
+        if k >= self.objects.len() {
+            return Err(Error::Domain);
+        }
+        let old_ = self.objects[k].font;
+        if old_ != 0 {
+            return Ok(old_);
+        }
+        let font = file.reserve();
+        let descendant = file.reserve();
+        let descriptor = file.reserve();
+        let program = file.reserve();
+        let unicode = file.reserve();
+        let set = file.reserve();
+        self.objects[k] = Numbers {
+            font: font,
+            descendant: descendant,
+            descriptor: descriptor,
+            program: program,
+            unicode: unicode,
+            set: set,
+        };
+        Ok(font)
+    }
+
+    pub fn shift(&self, run: &Run) -> f64 {
+        if run.font == 0 || run.font > self.cast.units.len() {
+            return 0.0;
+        }
+        run.shift / self.cast.units[run.font - 1] as% f64
+    }
+
+    pub fn show(&self, run: &Run, b: &mut Buffer) -> Result<(), Error> {
+        if run.font == 0 || run.font > self.cast.units.len() || run.start > run.end {
+            return Err(Error::Domain);
+        }
+        if run.end > self.cast.glyphs.len() || run.end > self.cast.kerns.len() {
+            return Err(Error::Domain);
+        }
+        put_line(
+            &mut b,
+            &self.cast.glyphs[run.start..run.end],
+            &self.cast.kerns[run.start..run.end],
+            self.cast.units[run.font - 1],
+        )
+    }
+
+    pub fn is_used(&self) -> bool {
+        self.objects.len() > 0
+    }
+
+    pub fn put_fonts(&self, file: &mut File, fonts: &[Loaded], level: Level) -> Result<(), Error> {
+        if self.objects.len() == 0 {
+            return Ok(());
+        }
+        let all = subsets(&self.cast, &fonts)?;
+        for i in 0..self.objects.len() {
+            if i < all.len() && i < self.cast.used.len() && self.objects[i].font > 0 {
+                let n = self.objects[i];
+                put_objects(&mut file, &all[i], &self.cast.used[i].characters, n, level)?;
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Write the six objects of a font.
+fn put_objects(file: &mut File, s: &Subset, characters: &[u32], n: Numbers, level: Level) -> Result<
+    (),
+    Error,
+>
+    uses alloc
+{
+    file.begin(n.font);
+    put_font(&mut file.out, &s, n)?;
+    file.end();
+    file.begin(n.descendant);
+    put_descendant(&mut file.out, &s, n)?;
+    file.end();
+    file.begin(n.descriptor);
+    put_descriptor(&mut file.out, &s, n)?;
+    file.end();
+    let data = program(&s)?;
+    let mut e = Buffer::new();
+    put_program_entries(&mut e, &s, &data);
+    let entries = e.finish()?;
+    file.stream(n.program, &entries, &data, level);
+    let map = unicode_map(&characters)?;
+    file.stream(n.unicode, "", &map, level);
+    let set = glyph_set(&s)?;
+    file.stream(n.set, "", &set, level);
+    Ok(())
+}

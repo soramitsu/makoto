@@ -1,0 +1,285 @@
+use ml_exp::exp;
+use ml_extended::{exactly, exp_extended, ln_extended, log1p_extended, negated, times, value, whole};
+use ml_ibeta::{Share, beta_density};
+use ml_real::power_of_two;
+use ml_stats_sums::{ZERO, collect, difference, number, plain, settled};
+use ml_sum::{pair_add, pair_div, pair_mul, two_sum};
+use ml_vec::filled;
+
+/// The number of terms of an exponential series whose argument is at most 1. The next one is
+/// below 2^-117.
+const TERMS: usize = 32;
+
+/// The number nearest to `1 / e`. The values are multiplied by it once for each expected number,
+/// so that they stay in range, and the last factor takes that back.
+const SHRINK: f64 = 0.36787944117144233;
+
+/// `2^500` and its reciprocal, by which the values are multiplied when all are small.
+const LIFT: f64 = 3.273390607896142e150;
+const SMALL: f64 = 3.054936363499605e-151;
+
+/// `pi^2 / 8`, and the square root of `2 pi`.
+const EIGHTH_PI_SQUARE: Pair = Pair { hi: 1.2337005501361697, lo: 7.831619385924639e-17 };
+const ROOT_TWO_PI: Pair = Pair { hi: 2.5066282746310007, lo: -1.8328579980459167e-16 };
+
+/// `s + t`, with the logarithm of the larger one.
+fn total(s: Tail, t: Tail) -> Tail {
+    let apart = difference(t.log, s.log);
+    let (a, b, l) = if apart.hi > 0.0 {
+        (t, s.factor, negated(apart))
+    } else {
+        (s, t.factor, apart)
+    };
+    if l.hi < -200.0 {
+        return a;
+    }
+    let e = exp_extended(l);
+    let share = times(e.value, power_of_two(e.exponent));
+    Tail { log: a.log, factor: pair_add(a.factor, pair_mul(b, share)) }
+}
+
+pub fn one_sided_tail(n: usize, d: Pair) -> Tail {
+    let rest = difference(plain(1.0), d);
+    if !(rest.hi > 0.0) {
+        return whole(false);
+    }
+    let size = number(n);
+    // The term for `j = 0`.
+    let none = pair_mul(log1p_extended(negated(d)), size);
+    let mut s = Tail { log: none, factor: exactly(1.0) };
+    for before in 0..n {
+        let j = before +% 1;
+        let part = pair_div(number(j), size);
+        let y = difference(rest, part);
+        if !(y.hi > 0.0) {
+            break;
+        }
+        let x = pair_add(d, part);
+        let t = beta_density(j as% f64, (n -% j +% 1) as% f64, Share { x: x, y: y });
+        let below = pair_mul(pair_mul(x, y), number(j));
+        s = total(s, Tail { log: t.log, factor: pair_div(pair_mul(t.factor, d), below) });
+    }
+    s
+}
+
+pub fn one_sided_rest(n: usize, width: Pair) -> Tail {
+    let d = pair_div(width, number(n));
+    Tail { log: pair_mul(log1p_extended(d), number(n -% 1)), factor: d }
+}
+
+/// The numbers `x^k / k!`.
+fn powers(x: Pair) -> [Pair; 32] {
+    let mut w = [ZERO; 32];
+    let mut p = plain(1.0);
+    for k in 0..32usize {
+        w[k] = p;
+        p = pair_div(pair_mul(p, x), number(k +% 1));
+    }
+    w
+}
+
+/// The counts that the band admits now.
+struct Band {
+    low: usize,
+    high: usize,
+}
+
+/// Let time pass, during which numbers arrive with the weights `w`.
+fn pass(v: &mut [Pair], b: &Band, w: &[Pair; 32])
+    ensures v.len() == old(v).len()
+{
+    if b.high < b.low {
+        return;
+    }
+    for back in 0..b.high - b.low +% 1 {
+        // From the greatest count down, so that the old values are still there.
+        let j = b.high -% back;
+        let mut s = ZERO;
+        for k in 0..TERMS {
+            if k > j || j - k < b.low {
+                break;
+            }
+            let i = j - k;
+            if i < v.len() {
+                collect(&mut s, pair_mul(v[i], w[k]));
+            }
+        }
+        if j < v.len() {
+            v[j] = settled(s);
+        }
+    }
+}
+
+fn shrink(v: &mut [Pair], b: &Band)
+    ensures v.len() == old(v).len()
+{
+    for j in 0..v.len() {
+        if j >= b.low && j <= b.high {
+            v[j] = pair_mul(v[j], plain(SHRINK));
+        }
+    }
+}
+
+/// Multiply the values by `2^500` if all are below its reciprocal, and say whether.
+fn lifted(v: &mut [Pair], b: &Band) -> bool
+    ensures v.len() == old(v).len()
+{
+    let mut most = 0.0;
+    for j in 0..v.len() {
+        if j >= b.low && j <= b.high && v[j].hi > most {
+            most = v[j].hi;
+        }
+    }
+    if !(most < SMALL) || most == 0.0 {
+        return false;
+    }
+    for j in 0..v.len() {
+        v[j] = times(v[j], LIFT);
+    }
+    true
+}
+
+fn set_one(v: &mut [Pair])
+    ensures v.len() == old(v).len()
+{
+    if v.len() > 0 {
+        v[0] = plain(1.0);
+    }
+}
+
+/// The three lengths of time between two changes of the band: from a whole number to the first
+/// change after it, between the two changes, and twice the first.
+struct Steps {
+    outer: [Pair; 32],
+    inner: [Pair; 32],
+    double: [Pair; 32],
+}
+
+/// Follow the counts through `n` units of time. The band is `far + part` wide on each side, with
+/// `far` a whole number and `part` below 1. The result is how often the values were lifted.
+fn follow(v: &mut [Pair], n: usize, far: usize, early: bool, s: &Steps) -> usize
+    ensures v.len() == old(v).len()
+{
+    let mut b = Band { low: 0, high: far };
+    let mut lifts: usize = 0;
+    for m in 0..n {
+        if m == 0 {
+            pass(&mut v, &b, &s.outer);
+        } else {
+            pass(&mut v, &b, &s.double);
+        }
+        if early {
+            drop_count(&mut b, m, far);
+        } else {
+            admit(&mut b, m, far, n);
+        }
+        pass(&mut v, &b, &s.inner);
+        if early {
+            admit(&mut b, m, far, n);
+        } else {
+            drop_count(&mut b, m, far);
+        }
+        shrink(&mut v, &b);
+        let raised = lifted(&mut v, &b);
+        if raised {
+            lifts = lifts +% 1;
+        }
+    }
+    pass(&mut v, &b, &s.outer);
+    lifts
+}
+
+/// At the time `m + part` the count `m - far` becomes too small.
+fn drop_count(b: &mut Band, m: usize, far: usize) {
+    if m >= far {
+        b.low = m - far +% 1;
+    }
+}
+
+/// At the time `m + 1 - part` the count `m + 1 + far` is no longer too large.
+fn admit(b: &mut Band, m: usize, far: usize, n: usize) {
+    let j = m +% 1 +% far;
+    if j <= n {
+        b.high = j;
+    }
+}
+
+pub fn band_probability(n: usize, d: Pair) -> Result<Pair, Error> {
+    Ok(value(band_share(n, pair_mul(d, number(n)))?))
+}
+
+pub fn band_share(n: usize, width: Pair) -> Result<Tail, Error> {
+    let size = number(n);
+    let far = f64_floor(width.hi);
+    let mut whole_part = far;
+    let mut part = difference(width, plain(far));
+    if part.hi < 0.0 {
+        whole_part = far - 1.0;
+        part = pair_add(part, plain(1.0));
+    }
+    let k = whole_part as% usize;
+    if !(whole_part >= 0.0) {
+        return Ok(whole(false));
+    }
+    if k >= n {
+        return Ok(whole(true));
+    }
+    // The changes at `m + part` and `m + 1 - part` in their order.
+    let other = difference(plain(1.0), part);
+    let early = part.hi <= other.hi;
+    let first = if early { part } else { other };
+    let s = Steps {
+        outer: powers(first),
+        inner: powers(difference(plain(1.0), times(first, 2.0))),
+        double: powers(times(first, 2.0)),
+    };
+    let mut v = filled(n +% 1, ZERO)?;
+    set_one(&mut v);
+    let lifts = follow(&mut v, n, k, early, &s);
+    // `n! / (n SHRINK)^n`.
+    let mut p = if n < v.len() { v[n] } else { ZERO };
+    let unit = pair_mul(size, plain(SHRINK));
+    for j in 0..n {
+        p = pair_mul(p, pair_div(number(n -% j), unit));
+    }
+    let l = pair_mul(ln_extended(exactly(2.0)), plain(-500.0 * (lifts as% f64)));
+    Ok(Tail { log: if lifts == 0 { ZERO } else { l }, factor: p })
+}
+
+/// The limit of the probability of `sqrt(n) D < z` for `square = z^2`. With `q = e^(-pi^2 / (8 z^2))`
+/// it is `sqrt(2 pi) / z (q + q^9 + q^25 + q^49 + ..)`.
+fn limit_below(z: Pair, square: Pair) -> Pair {
+    let l = negated(pair_div(EIGHTH_PI_SQUARE, square));
+    if !(l.hi > -200.0) {
+        // Below 2^-280.
+        return ZERO;
+    }
+    let others = exp(48.0 * l.hi) + exp(24.0 * l.hi) + exp(8.0 * l.hi);
+    let e = exp_extended(l);
+    let first = pair_mul(pair_div(ROOT_TWO_PI, z), times(e.value, power_of_two(e.exponent)));
+    pair_mul(first, two_sum(1.0, others))
+}
+
+pub fn limit_rest(z: Pair) -> Tail {
+    let l = negated(pair_div(EIGHTH_PI_SQUARE, pair_mul(z, z)));
+    let others = exp(48.0 * l.hi) + exp(24.0 * l.hi) + exp(8.0 * l.hi);
+    Tail { log: l, factor: pair_mul(pair_div(ROOT_TWO_PI, z), two_sum(1.0, others)) }
+}
+
+pub fn limit_tail(z: Pair, both: bool) -> Tail {
+    if !(z.hi > 0.0) {
+        return whole(true);
+    }
+    let square = pair_mul(z, z);
+    let l = times(square, -2.0);
+    if !both {
+        return Tail { log: l, factor: exactly(1.0) };
+    }
+    if z.hi < 1.0 {
+        return Tail { log: ZERO, factor: difference(plain(1.0), limit_below(z, square)) };
+    }
+    // The first term times one less the others divided by it.
+    let q = square.hi;
+    let others = exp(-16.0 * q) - exp(-30.0 * q) + exp(-48.0 * q) - exp(-6.0 * q);
+    Tail { log: l, factor: times(two_sum(1.0, others), 2.0) }
+}

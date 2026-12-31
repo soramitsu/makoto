@@ -1,0 +1,771 @@
+use ml_aft_shapes::quantile;
+use ml_aft_table::Spans;
+use ml_buffer::Buffer;
+use ml_draw::{normal, uniform};
+use ml_exp::exp;
+use ml_infer_requests::print_line;
+use ml_matrix::{Matrix, from_vec};
+use ml_model_glm::Separation;
+use ml_normal::sf_quantile;
+use ml_random::{Rng, seeded};
+use ml_real::{INFINITY, NAN, is_nan};
+use ml_survival_lives::{cumulative_hazards, hazard_ratios, life_curves, life_quantiles};
+use ml_survival_parametric::{
+    Parametric,
+    ParametricOptions,
+    nested,
+    overall,
+    parametric,
+    parametric_options,
+    spans,
+    term,
+};
+use ml_survival_sample::sample;
+use ml_vec::{copied, filled, push};
+
+fn is_domain<T>(t: Result<T, Error>) -> bool {
+    match t {
+        Ok(_) => false,
+        Err(e) => match e {
+            Error::Domain => true,
+            _ => false,
+        },
+    }
+}
+
+fn is_shape<T>(t: Result<T, Error>) -> bool {
+    match t {
+        Ok(_) => false,
+        Err(e) => match e {
+            Error::Shape => true,
+            _ => false,
+        },
+    }
+}
+
+fn numbers2(a: f64, b: f64) -> Result<Vec<f64>, Error>
+    uses alloc
+{
+    let mut v: Vec<f64> = vec_new();
+    push(&mut v, a)?;
+    push(&mut v, b)?;
+    Ok(v)
+}
+
+fn numbers4(a: f64, b: f64, c: f64, d: f64) -> Result<Vec<f64>, Error>
+    uses alloc
+{
+    let mut v = numbers2(a, b)?;
+    push(&mut v, c)?;
+    push(&mut v, d)?;
+    Ok(v)
+}
+
+/// A column of ones and one of zeros and ones.
+fn halves() -> Result<Matrix, Error>
+    uses alloc
+{
+    let mut x = numbers4(1.0, 0.0, 1.0, 1.0)?;
+    let y = numbers4(1.0, 0.0, 1.0, 1.0)?;
+    ml_vec::extend(&mut x, &y)?;
+    from_vec(x, 4, 2)
+}
+
+/// Two known times, one cut off, and one between two times.
+fn four() -> Result<Spans, Error>
+    uses alloc
+{
+    Ok(
+        Spans {
+            low: numbers4(1.0, 2.0, 2.5, 4.0)?,
+            high: numbers4(1.0, 2.0, INFINITY, 6.0)?,
+            weights: vec_new(),
+        },
+    )
+}
+
+fn refused(r: &mut Report, name: &[u8], x: &Matrix, s: &Spans, o: &ParametricOptions)
+    uses io, alloc
+{
+    r.expect(&name, is_domain(parametric(&x, &s, &o)));
+}
+
+fn refusals(r: &mut Report) -> Result<(), Error>
+    uses io, alloc
+{
+    let o = parametric_options(Life::Weibull);
+    let x = halves()?;
+    let good = four()?;
+    let f = parametric(&x, &good, &o)?;
+    r.expect("four rows are fitted", f.converged);
+    let mut s = four()?;
+    s.low = numbers4(-1.0, 2.0, 2.5, 4.0)?;
+    refused(&mut r, b"a negative time", &x, &s, &o);
+    s.low = numbers4(NAN, 2.0, 2.5, 4.0)?;
+    refused(&mut r, b"a missing time", &x, &s, &o);
+    s.low = numbers4(1.0, 2.0, 2.5, 7.0)?;
+    refused(&mut r, b"bounds in the wrong order", &x, &s, &o);
+    s.low = numbers4(1.0, 2.0, INFINITY, 4.0)?;
+    refused(&mut r, b"an infinite time", &x, &s, &o);
+    s.low = numbers2(1.0, 2.0)?;
+    r.expect("bounds that are too few", is_shape(parametric(&x, &s, &o)));
+    let mut z = four()?;
+    z.low = numbers4(0.0, 2.0, 2.5, 4.0)?;
+    z.high = numbers4(0.0, 2.0, INFINITY, 6.0)?;
+    refused(&mut r, b"an event at 0", &x, &z, &o);
+    let mut w = four()?;
+    w.weights = numbers4(1.0, 1.0, -1.0, 1.0)?;
+    refused(&mut r, b"a negative weight", &x, &w, &o);
+    w.weights = numbers4(0.0, 0.0, 0.0, 0.0)?;
+    refused(&mut r, b"no weight", &x, &w, &o);
+    let mut y = halves()?;
+    y.data = filled(8, NAN)?;
+    refused(&mut r, b"a missing predictor", &y, &good, &o);
+    let mut q = parametric_options(Life::Weibull);
+    q.tolerance = 0.0;
+    refused(&mut r, b"a tolerance of 0", &x, &good, &q);
+    r.expect("a model is not nested in itself", is_domain(nested(&f, &f)));
+    let g = fit(&x, &good, Life::LogNormal)?;
+    r.expect("other families are not nested", is_domain(nested(&g, &f)));
+    r.expect("no hazard ratios for a normal model", is_domain(hazard_ratios(&g)));
+    r.expect("a level of 1", is_domain(life_quantiles(&f, &x, 0.5, 1.0)));
+    r.expect("a share of 0", is_domain(life_quantiles(&f, &x, 0.0, 0.95)));
+    let bad = numbers2(1.0, -1.0)?;
+    r.expect("a curve at a negative time", is_domain(life_curves(&f, &x, &bad, 0.95)));
+    Ok(())
+}
+
+/// The test of the second column, and what `term` refuses.
+fn terms(r: &mut Report, x: &Matrix, s: &Spans, level: f64) -> Result<(), Error>
+    uses io, alloc
+{
+    let f = fit(&x, &s, Life::LogLogistic)?;
+    let second: [usize; 1] = [1];
+    let third: [usize; 1] = [2];
+    let nothing: [usize; 0] = [];
+    let t = term(&f, &second, level)?;
+    let z = at(&f.ratios, 1);
+    r.expect("the statistic of one column", f64_abs(t.statistic - z * z) <= 1.0e-14 * z * z);
+    r.expect("a factor lies in its interval", t.low < t.effect && t.effect < t.high);
+    r.expect("a column that does not exist", is_domain(term(&f, &third, level)));
+    r.expect("a term without a column", is_domain(term(&f, &nothing, level)));
+    r.expect("a term at the level 1", is_domain(term(&f, &second, 1.0)));
+    Ok(())
+}
+
+/// Every row of the second group was cut off, so its times are endless in the limit. The tails of the
+/// four distributions differ much, and all must give the same answer.
+fn one_group_cut(r: &mut Report, level: f64) -> Result<(), Error>
+    uses io, alloc
+{
+    let x = halves()?;
+    let s = Spans {
+        low: numbers4(1.0, 2.0, 1.5, 4.0)?,
+        high: numbers4(1.0, INFINITY, 1.5, INFINITY)?,
+        weights: vec_new(),
+    };
+    let all = Spans {
+        low: numbers4(1.0, 2.0, 1.5, 4.0)?,
+        high: filled(4, INFINITY)?,
+        weights: vec_new(),
+    };
+    for k in 0..4usize {
+        let life = match k {
+            0 => Life::Exponential,
+            1 => Life::Weibull,
+            2 => Life::LogNormal,
+            _ => Life::LogLogistic,
+        };
+        let f = fit(&x, &s, life)?;
+        let quasi = match f.separation {
+            Separation::Quasi => true,
+            _ => false,
+        };
+        r.expect("a group that was cut off is separated", quasi && f.converged);
+        r.expect("its times are endless", at(&f.coefficients, 1) == INFINITY);
+        r.expect("without a standard error", is_nan(at(&f.errors, 1)));
+        let second: [usize; 1] = [1];
+        r.expect("and without a test", is_domain(term(&f, &second, level)));
+        let complete = fit(&x, &all, life)?;
+        let h = cumulative_hazards(&complete, &x, &all)?;
+        for i in 0..4usize {
+            r.expect("all cut off, no hazard before the cut", at(&h.low, i) == 0.0);
+            r.expect("no upper bound", at(&h.high, i) == INFINITY);
+        }
+    }
+    Ok(())
+}
+
+fn fit(x: &Matrix, s: &Spans, l: Life) -> Result<Parametric, Error>
+    uses alloc
+{
+    let o = parametric_options(l);
+    parametric(&x, &s, &o)
+}
+
+/// A sample with the first event known from the marks.
+fn of_samples(r: &mut Report) -> Result<(), Error>
+    uses io, alloc
+{
+    let times = numbers4(1.0, 2.0, 3.0, 4.0)?;
+    let mut seen: Vec<bool> = vec_new();
+    for k in 0..4usize {
+        push(&mut seen, k % 2 == 0)?;
+    }
+    let mut s = sample(times, seen);
+    let t = spans(&s)?;
+    let mut right = t.high.len() == 4;
+    for k in 0..t.high.len() {
+        let wanted = if k % 2 == 0 { k as% f64 + 1.0 } else { INFINITY };
+        right = right && t.high[k] == wanted;
+    }
+    r.expect("the marks give the upper bounds", right);
+    s.entries = filled(4, 0.0)?;
+    r.expect("late entry is refused", is_domain(spans(&s)));
+    Ok(())
+}
+
+// Simulated samples
+
+/// How the times of a trial are known.
+#[derive(Copy)]
+enum Seen {
+    /// Exact, or cut off at an exponential time.
+    Cut,
+    /// Between two whole multiples of 1/2, as when visits are regular.
+    Visits,
+}
+
+struct Trial {
+    design: Matrix,
+    spans: Spans,
+}
+
+/// Rows with the columns 1, a normal number and others, and `ln t = 1 + b x + s e`.
+fn trial(
+    life: Life,
+    n: usize,
+    p: usize,
+    b: f64,
+    s: f64,
+    how: Seen,
+    rate: f64,
+    g: &mut Rng,
+) -> Result<Trial, Error>
+    uses alloc
+{
+    let mut x: Vec<f64> = vec_new();
+    let mut low: Vec<f64> = vec_new();
+    let mut high: Vec<f64> = vec_new();
+    for _i in 0..n {
+        push(&mut x, 1.0)?;
+        let mut u = 1.0;
+        for j in 0..p {
+            let v = normal(&mut g);
+            push(&mut x, v)?;
+            if j == 0 {
+                u = u + b * v;
+            }
+        }
+        let share = uniform(&mut g);
+        let t = exp(u + s * quantile(life, if share > 0.0 { share } else { 0.5 }));
+        match how {
+            Seen::Cut => {
+                let e = ml_draw::exponential(&mut g);
+                let c = e / rate;
+                push(&mut low, if t <= c { t } else { c })?;
+                push(&mut high, if t <= c { t } else { INFINITY })?;
+            }
+            Seen::Visits => {
+                let k = f64_floor(2.0 * t);
+                push(&mut low, 0.5 * k)?;
+                push(&mut high, 0.5 * k + 0.5)?;
+            }
+        }
+    }
+    Ok(
+        Trial {
+            design: from_vec(x, n, p +% 1)?,
+            spans: Spans { low: low, high: high, weights: vec_new() },
+        },
+    )
+}
+
+pub fn timed(life: Life, n: usize, p: usize, times: usize) -> Result<Timed, Error> {
+    let mut g = seeded(11);
+    let t = trial(life, n, p, 0.5, 0.7, Seen::Cut, 0.1, &mut g)?;
+    let o = parametric_options(life);
+    let mut out = Timed { sum: 0.0, steps: 0 };
+    for _k in 0..times {
+        let f = parametric(&t.design, &t.spans, &o)?;
+        out.sum = out.sum + f.statistics.likelihood;
+        out.steps = f.iterations;
+    }
+    Ok(out)
+}
+
+fn at(x: &[f64], i: usize) -> f64 {
+    if i < x.len() { x[i] } else { NAN }
+}
+
+#[derive(Copy)]
+struct Tally {
+    rounds: usize,
+    bias: f64,
+    inside: usize,
+    scale: f64,
+    median: usize,
+    small: usize,
+    refused: usize,
+    separated: usize,
+}
+
+fn count_fit(
+    t: &mut Tally,
+    f: &Parametric,
+    row: &Matrix,
+    b: f64,
+    s: f64,
+    median: f64,
+    level: f64,
+) -> Result<(), Error>
+    uses alloc
+{
+    let e = at(&f.errors, 1);
+    let x = at(&f.coefficients, 1);
+    if is_nan(e) {
+        t.separated = t.separated +% 1;
+        return Ok(());
+    }
+    t.rounds = t.rounds +% 1;
+    t.bias = t.bias + (x - b);
+    t.scale = t.scale + f.scale / s;
+    if f64_abs(x - b) <= sf_quantile(0.5 * (1.0 - level)) * e {
+        t.inside = t.inside +% 1;
+    }
+    let q = life_quantiles(&f, &row, 0.5, level)?;
+    if q.len() > 0 && q[0].low <= median && median <= q[0].high {
+        t.median = t.median +% 1;
+    }
+    let p = overall(&f)?;
+    if p.p_value < 1.0 - level {
+        t.small = t.small +% 1;
+    }
+    Ok(())
+}
+
+fn share_of(k: usize, n: usize) -> f64 {
+    k as% f64 / n as% f64
+}
+
+fn signed(b: &mut Buffer, name: &[u8], x: f64)
+    uses alloc
+{
+    b.text(&name);
+    if x < 0.0 {
+        b.text("-");
+    }
+    b.fixed((f64_abs(x) * 10000.0 + 0.5) as% i64, 4);
+}
+
+/// Fits of `rounds` samples. The bounds of the shares allow four standard errors and `slack` for the
+/// normal approximation of the intervals.
+fn setting(
+    r: &mut Report,
+    name: &[u8],
+    life: Life,
+    n: usize,
+    b: f64,
+    s: f64,
+    how: Seen,
+    level: f64,
+    slack: f64,
+) -> Result<(), Error>
+    uses io, alloc
+{
+    let rounds: usize = 4000;
+    let mut g = seeded(77 +% n as% u64);
+    let mut t = Tally {
+        rounds: 0,
+        bias: 0.0,
+        inside: 0,
+        scale: 0.0,
+        median: 0,
+        small: 0,
+        refused: 0,
+        separated: 0,
+    };
+    let o = parametric_options(life);
+    // The median at x = 1.
+    let row = from_vec(numbers2(1.0, 1.0)?, 1, 2)?;
+    let median = exp(1.0 + b + s * quantile(life, 0.5));
+    for _k in 0..rounds {
+        let d = trial(life, n, 1, b, s, how, 0.12, &mut g)?;
+        match parametric(&d.design, &d.spans, &o) {
+            Ok(f) => count_fit(&mut t, &f, &row, b, s, median, level)?,
+            Err(e) => {
+                if e != Error::Domain {
+                    return Err(e);
+                }
+                t.refused = t.refused +% 1;
+            }
+        }
+    }
+    let m = t.rounds as% f64;
+    let mut line = Buffer::new();
+    line.text(&name);
+    line.text(", n = ");
+    line.uint(n as% u64);
+    signed(&mut line, b": bias ", t.bias / m);
+    signed(&mut line, b", coverage ", share_of(t.inside, t.rounds));
+    signed(&mut line, b", of the median ", share_of(t.median, t.rounds));
+    signed(&mut line, b", mean ratio of the scale ", t.scale / m);
+    signed(&mut line, b", p < 0.05 ", share_of(t.small, t.rounds));
+    line.text(", refused ");
+    line.uint(t.refused as% u64);
+    line.text(", separated ");
+    line.uint(t.separated as% u64);
+    print_line(line)?;
+    let chance = 4.0 * f64_sqrt(level * (1.0 - level) / m);
+    r.expect("few samples are left out", t.refused +% t.separated <= 40);
+    r.expect("the interval holds", f64_abs(share_of(t.inside, t.rounds) - level) <= chance + slack);
+    r.expect(
+        "the interval of the median holds",
+        f64_abs(share_of(t.median, t.rounds) - level) <= chance + slack,
+    );
+    r.expect("small bias", f64_abs(t.bias / m) <= 0.02);
+    r.expect("the scale", f64_abs(t.scale / m - 1.0) <= 3.0 / n as% f64 + 0.01);
+    if b == 0.0 {
+        r.expect(
+            "the size of the test",
+            f64_abs(share_of(t.small, t.rounds) - (1.0 - level)) <= chance + slack,
+        );
+    }
+    Ok(())
+}
+
+/// The exponential model is the Weibull model with the scale 1.
+fn relations(r: &mut Report) -> Result<(), Error>
+    uses io, alloc
+{
+    let mut g = seeded(5);
+    let d = trial(Life::Weibull, 60, 1, 0.4, 0.6, Seen::Cut, 0.1, &mut g)?;
+    let small = fit(&d.design, &d.spans, Life::Exponential)?;
+    let large = fit(&d.design, &d.spans, Life::Weibull)?;
+    let t = nested(&small, &large)?;
+    r.expect("the exponential model has one parameter less", t.df == 1.0);
+    r.expect(
+        "nested is twice the difference",
+        t.statistic == 2.0 * (large.statistics.likelihood - small.statistics.likelihood),
+    );
+    r.expect("the scale of 0.6 is not 1", t.p_value < 0.05);
+    r.expect("the exponential scale is 1", small.scale == 1.0 && small.scale_error == 0.0);
+    let absent = match large.separation {
+        Separation::Absent => true,
+        _ => false,
+    };
+    r.expect("nothing is separated", absent);
+    // Weights of 2 are rows that appear twice.
+    let mut twice = trial(Life::Weibull, 60, 1, 0.4, 0.6, Seen::Cut, 0.1, &mut g)?;
+    twice.spans.low = copied(&d.spans.low)?;
+    twice.spans.high = copied(&d.spans.high)?;
+    twice.spans.weights = filled(60, 2.0)?;
+    let f = fit(&d.design, &twice.spans, Life::Weibull)?;
+    let a = at(&f.coefficients, 1);
+    let b = at(&large.coefficients, 1);
+    r.expect("weights do not move the estimate", f64_abs(a - b) <= 1.0e-12 * f64_abs(b));
+    let e = at(&f.errors, 1) * f64_sqrt(2.0) / at(&large.errors, 1);
+    r.expect("they shrink its error", f64_abs(e - 1.0) <= 1.0e-12);
+    Ok(())
+}
+
+fn early_hazard(f: &Parametric, x: &Matrix) -> Result<f64, Error>
+    uses alloc
+{
+    let times: [f64; 1] = [0.001953125];
+    let curves = life_curves(&f, &x, &times, 0.95)?;
+    if curves.len() != 4 {
+        return Err(Error::Shape);
+    }
+    Ok(at(&curves[0].hazard, 0))
+}
+
+/// With an intercept alone and times 1, 2, 4 and 8, the log-normal
+/// maximum has b = (3/2) ln 2 and s = sqrt(5/4) ln 2. At t = 1/512
+/// the standardized log time z is below -9. The bounds
+/// 1 - phi(z)/abs(z) < S(z) < 1 give the same rounded hazard.
+///
+/// Changing the orientation or shape of a covariance factor must
+/// leave the fitted point unchanged, even at this small hazard.
+fn factor_forms(r: &mut Report) -> Result<(), Error>
+    uses io, alloc
+{
+    let x = from_vec(filled(4, 1.0)?, 4, 1)?;
+    let s = Spans {
+        low: numbers4(1.0, 2.0, 4.0, 8.0)?,
+        high: numbers4(1.0, 2.0, 4.0, 8.0)?,
+        weights: vec_new(),
+    };
+    let mut f = fit(&x, &s, Life::LogNormal)?;
+    if f.root.rows != 2 || f.root.cols != 4 || f.root.data.len() != 8 {
+        return Err(Error::Shape);
+    }
+    let b = at(&f.basis.coefficients, 0);
+    r.expect(
+        "rounded intercept and scale",
+        b == 1.0397207708399179 && f.scale == 0.7749621070721793,
+    );
+    let original = early_hazard(&f, &x)?;
+    r.expect("hazard with the fitted factor", original == 1.855721961021927e-17);
+    let mut swapped = copied(&f.root.data)?;
+    if swapped.len() != 8 {
+        return Err(Error::Shape);
+    }
+    for i in 0..2usize {
+        let h = i *% 4 +% 2;
+        let d = i *% 4 +% 3;
+        if d < swapped.len() && h < swapped.len() {
+            let temp = swapped[h];
+            swapped[h] = swapped[d];
+            swapped[d] = temp;
+        }
+    }
+    if f.root.data.len() != 8 {
+        return Err(Error::Shape);
+    }
+    f.root.data[3] = -f.root.data[3];
+    if f.root.data.len() != 8 {
+        return Err(Error::Shape);
+    }
+    f.root.data[7] = -f.root.data[7];
+    let reversed = early_hazard(&f, &x)?;
+    r.expect("reversing a factor column leaves the hazard unchanged", reversed == original);
+    f.root = from_vec(swapped, 2, 4)?;
+    let permuted = early_hazard(&f, &x)?;
+    r.expect("permuting factor columns leaves the hazard unchanged", permuted == original);
+    f.root = from_vec(numbers4(0.38748105353608964, 0.0, 0.0, 0.3535533905932738)?, 2, 2)?;
+    let square = early_hazard(&f, &x)?;
+    r.expect("a square factor leaves the hazard unchanged", square == original);
+    if f.rounding.len() != 2 {
+        return Err(Error::Shape);
+    }
+    f.rounding[0] = -f.rounding[0];
+    if f.rounding.len() != 2 {
+        return Err(Error::Shape);
+    }
+    f.rounding[1] = -f.rounding[1];
+    let changed = early_hazard(&f, &x)?;
+    r.expect(
+        "changing the point estimate changes the hazard",
+        changed == 1.8557219610219508e-17 && changed != original,
+    );
+    f.rounding = filled(2, 1.0)?;
+    let large = early_hazard(&f, &x)?;
+    r.expect("large values are not displacements", large == 1.855721961021939e-17);
+    f.rounding = filled(1, 0.0)?;
+    let malformed = early_hazard(&f, &x)?;
+    r.expect("wrong length gives rounded estimates", malformed == large);
+    f.rounding = vec_new();
+    let rounded = early_hazard(&f, &x)?;
+    r.expect("empty residuals use rounded estimates", rounded == large && rounded != original);
+    Ok(())
+}
+
+/// Two independent closed forms. Both are sensitive to early rounding.
+fn likelihood_digits(r: &mut Report) -> Result<(), Error>
+    uses io, alloc
+{
+    let x = halves()?;
+    let cuts = Spans {
+        low: numbers4(1.0, 2.0, 1.5, 4.0)?,
+        high: filled(4, INFINITY)?,
+        weights: filled(4, 2.0)?,
+    };
+    let cut = fit(&x, &cuts, Life::LogLogistic)?;
+    // The limiting likelihood is one. Two columns and a scale give 3 ln 8.
+    r.expect("complete separation keeps the penalty", cut.statistics.bic == 6.238324625039508);
+    // 3 ln 12 rounds down. Rounding the leading product before adding
+    // the low word of the logarithm gives the next larger binary64 value.
+    let heavier = Spans {
+        low: numbers4(1.0, 2.0, 1.5, 4.0)?,
+        high: filled(4, INFINITY)?,
+        weights: filled(4, 3.0)?,
+    };
+    let weighted = fit(&x, &heavier, Life::LogLogistic)?;
+    r.expect("the weighted penalty rounds once", weighted.statistics.bic == 7.454719949364001);
+    // Two exponential groups have means one and one plus d, where d = 2^-26.
+    // The statistic is 8 ln(1 + d/2) - 4 ln(1 + d). Both log likelihoods
+    // round to the same binary64 number.
+    let t = 1.0000000149011612;
+    let exact = Spans {
+        low: numbers4(1.0, t, 1.0, t)?,
+        high: numbers4(1.0, t, 1.0, t)?,
+        weights: vec_new(),
+    };
+    let mut f = fit(&x, &exact, Life::Exponential)?;
+    let test = overall(&f)?;
+    r.expect(
+        "both displayed likelihoods agree",
+        f.statistics.likelihood == f.statistics.null_likelihood,
+    );
+    r.expect(
+        "the likelihood ratio still detects a difference",
+        f64_abs(test.statistic / 2.220446016163089e-16 - 1.0) <= 1.0e-12,
+    );
+    f.overall_rounding = 0.0;
+    let rounded = overall(&f)?;
+    f.overall_rounding = 1.0;
+    let changed = overall(&f)?;
+    r.expect(
+        "an impossible residual does not add evidence",
+        rounded.statistic == 0.0 && changed.statistic == 0.0,
+    );
+    Ok(())
+}
+
+/// Neither column on its own separates both observed rows. Moving along
+/// (1, 1) takes both probabilities to one at every fixed positive scale.
+fn separated_groups(r: &mut Report) -> Result<(), Error>
+    uses io, alloc
+{
+    let mut rows = numbers4(0.0, 1.0, 0.0, 1.0)?;
+    let other = numbers4(1.0, 0.0, 1.0, 0.0)?;
+    ml_vec::extend(&mut rows, &other)?;
+    let x = from_vec(rows, 4, 2)?;
+    let data = Spans {
+        low: numbers4(2.0, 1.0, 0.5, 0.5)?,
+        high: numbers4(2.0, INFINITY, INFINITY, INFINITY)?,
+        weights: numbers4(0.0, 1.0, 1.0, 0.0)?,
+    };
+    let f = fit(&x, &data, Life::LogLogistic)?;
+    let complete = match f.separation {
+        Separation::Complete => true,
+        _ => false,
+    };
+    r.expect("both observed groups separate at fixed scale", complete && f.converged);
+    r.expect(
+        "zero weight on the only exact time",
+        f.statistics.observations == 2 && f.statistics.exact == 0,
+    );
+    r.expect(
+        "each retained row moves upwards",
+        at(&f.linear, 1) == INFINITY && at(&f.linear, 2) == INFINITY,
+    );
+    let opposite = Spans {
+        low: numbers4(0.0, 1.0, 0.0, 1.0)?,
+        high: numbers4(1.0, INFINITY, 1.0, INFINITY)?,
+        weights: vec_new(),
+    };
+    let o = parametric_options(Life::LogLogistic);
+    refused(&mut r, b"opposite bounds at the same time have no strict margin", &x, &opposite, &o);
+    Ok(())
+}
+
+/// The last column is three times the third minus the first. No cut on a
+/// single predictor separates both later events from the five earlier ones.
+/// The dot products with (-4, 12, -5, 0) have the required strict signs.
+fn both_sides(r: &mut Report) -> Result<(), Error>
+    uses io, alloc
+{
+    let mut rows = numbers4(1.0, -2.0, -1.0, -4.0)?;
+    let b = numbers4(1.0, 0.0, 0.0, -1.0)?;
+    let c = numbers4(1.0, 1.0, 2.0, 5.0)?;
+    let d = numbers4(1.0, 1.0, 1.0, 2.0)?;
+    let e = numbers4(1.0, 0.0, -2.0, -7.0)?;
+    let f = numbers4(1.0, -2.0, 1.0, 2.0)?;
+    let g = numbers4(1.0, 0.0, 1.0, 2.0)?;
+    ml_vec::extend(&mut rows, &b)?;
+    ml_vec::extend(&mut rows, &c)?;
+    ml_vec::extend(&mut rows, &d)?;
+    ml_vec::extend(&mut rows, &e)?;
+    ml_vec::extend(&mut rows, &f)?;
+    ml_vec::extend(&mut rows, &g)?;
+    let design = from_vec(rows, 7, 4)?;
+    let mut low = numbers4(0.0, 0.0, 0.0, 1.2686467123096141)?;
+    push(&mut low, 1.1248658278448516)?;
+    push(&mut low, 0.0)?;
+    push(&mut low, 0.0)?;
+    let mut high = numbers4(6.178032896563198, 8.195675352329728, 0.8575421401852081, INFINITY)?;
+    push(&mut high, INFINITY)?;
+    push(&mut high, 1.0860926137753208)?;
+    push(&mut high, 1.2322701363573714)?;
+    let mut weights = numbers4(4.0, 1.0, 4.0, 1.0)?;
+    push(&mut weights, 3.0)?;
+    push(&mut weights, 3.0)?;
+    push(&mut weights, 3.0)?;
+    let s = Spans { low: low, high: high, weights: weights };
+    let m = fit(&design, &s, Life::LogNormal)?;
+    let complete = match m.separation {
+        Separation::Complete => true,
+        _ => false,
+    };
+    r.expect("a joint direction separates both types of bounds", complete && m.converged);
+    for i in 0..7usize {
+        let sign = if i == 3 || i == 4 { 1.0 } else { -1.0 };
+        r.expect("the direction strictly moves this bound", sign * at(&m.linear, i) == INFINITY);
+    }
+    Ok(())
+}
+
+pub fn own_checks(r: &mut Report, level: f64) -> Result<(), Error> {
+    refusals(&mut r)?;
+    let x = halves()?;
+    let s = four()?;
+    terms(&mut r, &x, &s, level)?;
+    one_group_cut(&mut r, level)?;
+    of_samples(&mut r)?;
+    relations(&mut r)?;
+    factor_forms(&mut r)?;
+    likelihood_digits(&mut r)?;
+    separated_groups(&mut r)?;
+    both_sides(&mut r)?;
+    setting(&mut r, b"Weibull, cut", Life::Weibull, 100, 0.5, 0.7, Seen::Cut, level, 0.015)?;
+    setting(&mut r, b"Weibull, cut", Life::Weibull, 400, 0.5, 0.7, Seen::Cut, level, 0.005)?;
+    setting(&mut r, b"Weibull, no effect", Life::Weibull, 200, 0.0, 1.3, Seen::Cut, level, 0.01)?;
+    setting(
+        &mut r,
+        b"exponential, cut",
+        Life::Exponential,
+        100,
+        0.5,
+        1.0,
+        Seen::Cut,
+        level,
+        0.015,
+    )?;
+    setting(&mut r, b"log-normal, cut", Life::LogNormal, 100, 0.5, 0.7, Seen::Cut, level, 0.015)?;
+    setting(
+        &mut r,
+        b"log-logistic, cut",
+        Life::LogLogistic,
+        100,
+        0.5,
+        0.5,
+        Seen::Cut,
+        level,
+        0.015,
+    )?;
+    setting(&mut r, b"Weibull, visits", Life::Weibull, 100, 0.5, 0.7, Seen::Visits, level, 0.015)?;
+    setting(
+        &mut r,
+        b"log-normal, visits",
+        Life::LogNormal,
+        100,
+        0.0,
+        0.7,
+        Seen::Visits,
+        level,
+        0.015,
+    )?;
+    setting(
+        &mut r,
+        b"log-logistic, visits",
+        Life::LogLogistic,
+        100,
+        0.5,
+        0.5,
+        Seen::Visits,
+        level,
+        0.015,
+    )
+}

@@ -1,0 +1,310 @@
+use ml_extended::Tail;
+use ml_infer::{Alternative, Caution, Effect, Kind, Method, Reference, blank, options};
+use ml_infer_blocks::{Blocks, blocks, copy_row, sums};
+use ml_infer_counts::{put_normal, wide};
+use ml_infer_tail::{next_to_one, put, put_rest};
+use ml_real::NAN;
+use ml_stats_sums::{ZERO, plain};
+use ml_sum::{Pair, pair_add, pair_div, pair_mul, two_product};
+use ml_vec::{fill, filled, push};
+
+/// The binary logarithms of `k!`, rounded up.
+const BITS: [f64; 11] = [0.0, 0.0, 1.0, 2.585, 4.585, 6.907, 9.492, 12.3, 15.3, 18.47, 21.792];
+
+pub fn exact_sizes(rows: usize, columns: usize) -> bool {
+    let bits = BITS;
+    if columns < 2 || columns > 10 || rows > 1000 {
+        return false;
+    }
+    (rows as f64) * bits[columns] <= 1000.0
+}
+
+/// The number of orders of a row for each value of twice its part of `L`, from `first` on.
+struct Part {
+    first: usize,
+    ways: Vec<u64>,
+}
+
+fn read(v: &[u64], i: usize) -> u64 {
+    if i < v.len() { v[i] } else { 0 }
+}
+
+fn add_at(v: &mut [u64], i: usize, n: u64)
+    ensures v.len() == old(v).len()
+{
+    if i < v.len() {
+        v[i] = v[i] +% n;
+    }
+}
+
+/// Count the orders by the set of ranks that the first columns have taken. `ways` holds a line of
+/// `width` numbers for each set.
+fn fill_sets(ways: &mut [u64], r: &[u64], width: usize)
+    ensures ways.len() == old(ways).len()
+{
+    let k = r.len();
+    if k > 10 {
+        return;
+    }
+    add_at(&mut ways, 0, 1);
+    for set in 0..1usize << (k as% u32 & 15) {
+        let mut column: usize = 1;
+        for e in 0..k {
+            column = column +% ((set >> (e as% u32)) & 1);
+        }
+        for e in 0..k {
+            let bit = 1usize << (e as% u32 & 15);
+            if set & bit == 0 {
+                let step = column *% (r[e] as% usize);
+                let from = set *% width;
+                let to = (set | bit) *% width;
+                for s in 0..width -% step {
+                    let n = read(&ways, from +% s);
+                    if n != 0 {
+                        add_at(&mut ways, to +% s +% step, n);
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn part(r: &[u64]) -> Result<Part, Error>
+    uses alloc
+{
+    let k = r.len();
+    // Twice the sum of the squares, which no order exceeds, and 1.
+    let mut width: usize = 1;
+    for j in 0..k {
+        width = width +% 2 *% (j +% 1) *% (j +% 1);
+    }
+    let sets = 1usize << (k as% u32 & 15);
+    let mut ways = filled(sets *% width, 0u64)?;
+    fill_sets(&mut ways, &r, width);
+    let start = (sets -% 1) *% width;
+    let mut first = width;
+    let mut last: usize = 0;
+    for s in 0..width {
+        if read(&ways, start +% s) != 0 {
+            if first > s {
+                first = s;
+            }
+            last = s;
+        }
+    }
+    let mut out: Vec<u64> = vec_new();
+    for s in 0..width {
+        if s >= first && s <= last {
+            push(&mut out, read(&ways, start +% s))?;
+        }
+    }
+    Ok(Part { first: first, ways: out })
+}
+
+/// `to[i + shift] += times * from[i]`.
+fn add_shifted(to: &mut [Pair], from: &[Pair], shift: usize, times: f64)
+    ensures to.len() == old(to).len()
+{
+    let end = to.len();
+    for i in 0..from.len() {
+        let j = i +% shift;
+        let x = from[i];
+        if j < end && x.hi != 0.0 {
+            let p = two_product(x.hi, times);
+            to[j] = pair_add(to[j], Pair { hi: p.hi, lo: p.lo + x.lo * times });
+        }
+    }
+}
+
+/// The numbers of arrangements for each value of twice `L`, from the least on. Those below 2^106
+/// are exact.
+struct Whole {
+    ways: Vec<Pair>,
+    /// The place of the value that was seen.
+    at: usize,
+}
+
+fn same(a: &[u64], b: &[u64]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    for i in 0..a.len() {
+        if a[i] != b[i] {
+            return false;
+        }
+    }
+    true
+}
+
+/// The ranks of a row in increasing order.
+fn sorted(r: &[u64]) -> Result<Vec<u64>, Error>
+    uses alloc
+{
+    let mut v: Vec<u64> = vec_new();
+    for x in 0..2 *% r.len() +% 1 {
+        for i in 0..r.len() {
+            if r[i] == (x as% u64) {
+                push(&mut v, r[i])?;
+            }
+        }
+    }
+    Ok(v)
+}
+
+fn constant(r: &[u64]) -> bool {
+    for i in 0..r.len() {
+        if r[i] != r[0] {
+            return false;
+        }
+    }
+    true
+}
+
+/// Twice the part of a row in `L`.
+fn weight(r: &[u64]) -> usize {
+    let mut s: usize = 0;
+    for j in 0..r.len() {
+        s = s +% (j +% 1) *% (r[j] as% usize);
+    }
+    s
+}
+
+fn whole(b: &Blocks) -> Result<Whole, Error>
+    uses alloc
+{
+    let mut now = filled(1, plain(1.0))?;
+    let mut at: usize = 0;
+    let mut kind: Vec<u64> = vec_new();
+    let mut p = Part { first: 0, ways: vec_new() };
+    let mut r = filled(b.columns, 0u64)?;
+    for i in 0..b.rows {
+        copy_row(&mut r, &b.ranks, i);
+        if !constant(&r) {
+            let s = sorted(&r)?;
+            if !same(&s, &kind) {
+                p = part(&s)?;
+                kind = s;
+            }
+            at = at +% (weight(&r) -% p.first);
+            let mut next = filled(now.len() +% p.ways.len() -% 1, ZERO)?;
+            for w in 0..p.ways.len() {
+                if p.ways[w] != 0 {
+                    add_shifted(&mut next, &now, w, p.ways[w] as% f64);
+                }
+            }
+            now = next;
+        }
+    }
+    Ok(Whole { ways: now, at: at })
+}
+
+/// Twice the distance from the middle of a list of `n` elements.
+fn distance(n: usize, i: usize) -> usize {
+    let a = 2 *% i;
+    let b = n -% 1;
+    if a > b { a -% b } else { b -% a }
+}
+
+/// The share of the arrangements that are as extreme as the one that was seen, or of the others.
+fn share(w: &Whole, side: Alternative, others: bool) -> Tail {
+    let mut all = ZERO;
+    let mut part = ZERO;
+    let n = w.ways.len();
+    let far = distance(n, w.at);
+    for i in 0..n {
+        all = pair_add(all, w.ways[i]);
+        let extreme = match side {
+            Alternative::Less => i <= w.at,
+            Alternative::Greater => i >= w.at,
+            Alternative::TwoSided => distance(n, i) >= far,
+        };
+        if extreme != others {
+            part = pair_add(part, w.ways[i]);
+        }
+    }
+    Tail { log: ZERO, factor: pair_div(part, all) }
+}
+
+fn sum_of(p: Pair) -> f64 {
+    p.hi + p.lo
+}
+
+/// `2 l - m` for whole numbers.
+fn less(l: u128, m: u128) -> Pair {
+    let d = 2 *% l;
+    if d >= m {
+        return wide(d -% m);
+    }
+    let p = wide(m -% d);
+    Pair { hi: -p.hi, lo: -p.lo }
+}
+
+fn judged(b: &Blocks, o: Options) -> Result<Test, Error>
+    uses alloc
+{
+    let mut s = [0u128; 2];
+    sums(&mut s, &b.ranks, b.columns)?;
+    if s[1] == 0 {
+        return Err(Error::Domain);
+    }
+    let fits = exact_sizes(b.mixed, b.columns);
+    let exact = match o.method {
+        Method::Asymptotic => false,
+        _ => fits,
+    };
+    match o.method {
+        Method::Exact => {
+            if !fits {
+                return Err(Error::Limit);
+            }
+        }
+        _ => {}
+    }
+    let mut twice: u128 = 0;
+    let mut own = filled(b.columns, 0u64)?;
+    for i in 0..b.rows {
+        copy_row(&mut own, &b.ranks, i);
+        twice = twice +% (weight(&own) as% u128);
+    }
+    let k = b.columns as% u128;
+    let n = b.rows as% u128;
+    // Four times the distance of L from its mean.
+    let d = less(twice, n *% k *% (k +% 1) *% (k +% 1));
+    let mut settled = options();
+    settled.alternative = o.alternative;
+    settled.continuity = o.continuity;
+    let mut r = blank(Kind::Page, settled);
+    r.level = NAN;
+    r.statistic = sum_of(pair_div(wide(twice), plain(2.0)));
+    r.effect = sum_of(pair_div(pair_mul(d, plain(3.0)), wide(n *% k *% (k *% k -% 1)))) + 0.0;
+    r.effect_kind = Effect::Correlation;
+    r.first = b.rows;
+    r.groups = b.columns;
+    r.missing = b.missing;
+    r.tied = b.tied;
+    if exact {
+        let w = whole(&b)?;
+        r.reference = Reference::Exact;
+        put(&mut r, share(&w, o.alternative, false));
+        if next_to_one(&r) {
+            put_rest(&mut r, share(&w, o.alternative, true));
+        }
+        return Ok(r);
+    }
+    let variance = pair_div(wide(k *% (k +% 1) *% s[1]), plain(48.0));
+    put_normal(&mut r, pair_div(d, plain(4.0)), variance, settled);
+    if b.rows < 10 {
+        r.caution = Caution::SmallSample;
+    }
+    Ok(r)
+}
+
+pub fn page(ys: &[f64], columns: usize, o: Options) -> Result<Test, Error> {
+    let b = blocks(&ys, columns, false)?;
+    judged(&b, o)
+}
+
+pub fn page_present(ys: &[f64], columns: usize, o: Options) -> Result<Test, Error> {
+    let b = blocks(&ys, columns, true)?;
+    judged(&b, o)
+}

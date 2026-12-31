@@ -1,0 +1,107 @@
+use ml_draw::{fill_normal, uniform};
+use ml_hyper::asinh;
+use ml_matrix::from_vec;
+use ml_random::permutation;
+use ml_real::{PI, TAU};
+use ml_trig::sin_cos;
+use ml_vec::{filled, product, push};
+
+/// Add `gap` to coordinate `i % groups` of row `i`, and note the group.
+fn shift(x: &mut [f64], cols: usize, groups: usize, gap: f64, label: &mut [usize])
+    requires groups > 0
+    ensures x.len() == old(x).len()
+    ensures label.len() == old(label).len()
+{
+    for i in 0..label.len()
+        invariant x.len() == old(x).len()
+        invariant label.len() == old(label).len()
+    {
+        let g = i % groups;
+        let at = i *% cols +% g;
+        if at < x.len() {
+            x[at] = x[at] + gap;
+        }
+        label[i] = g;
+    }
+}
+
+pub fn clusters(rows: usize, groups: usize, cols: usize, gap: f64, r: &mut Rng) -> Result<
+    Sample,
+    Error,
+> {
+    if groups == 0 || groups > cols {
+        return Err(Error::Domain);
+    }
+    let Some(n) = product(rows, cols) else {
+        return Err(Error::Limit);
+    };
+    let mut x = filled(n, 0.0)?;
+    fill_normal(&mut x, &mut r);
+    let mut label = filled(rows, 0usize)?;
+    shift(&mut x, cols, groups, gap, &mut label);
+    let table = from_vec(x, rows, cols)?;
+    let hidden = ml_matrix::zeros(rows, 0)?;
+    Ok(Sample { x: table, label: label, hidden: hidden })
+}
+
+/// Rows of three coordinates that were made from rows of `cols` hidden ones.
+fn surface(x: Vec<f64>, hidden: Vec<f64>, rows: usize, cols: usize) -> Result<Sample, Error>
+    uses alloc
+{
+    let table = from_vec(x, rows, 3)?;
+    let under = from_vec(hidden, rows, cols)?;
+    let label = filled(rows, 0usize)?;
+    Ok(Sample { x: table, label: label, hidden: under })
+}
+
+fn put(v: &mut Vec<f64>, a: f64, b: f64, c: f64) -> Result<(), Error>
+    uses alloc
+{
+    push(&mut v, a)?;
+    push(&mut v, b)?;
+    push(&mut v, c)
+}
+
+pub fn roll(rows: usize, r: &mut Rng) -> Result<Sample, Error> {
+    let mut x: Vec<f64> = vec_new();
+    let mut hidden: Vec<f64> = vec_new();
+    for _i in 0..rows {
+        let u = uniform(&mut r);
+        let v = uniform(&mut r);
+        let t = 1.5 * PI * (1.0 + 2.0 * u);
+        let h = 21.0 * v;
+        let turn = sin_cos(t);
+        put(&mut x, t * turn.cos, h, t * turn.sin)?;
+        push(&mut hidden, (t * f64_sqrt(1.0 + t * t) + asinh(t)) / 2.0)?;
+        push(&mut hidden, h)?;
+    }
+    surface(x, hidden, rows, 2)
+}
+
+pub fn circle(rows: usize, r: &mut Rng) -> Result<Sample, Error> {
+    let order = permutation(rows, &mut r)?;
+    let mut x: Vec<f64> = vec_new();
+    let mut hidden: Vec<f64> = vec_new();
+    for i in 0..order.len() {
+        let step = if i < order.len() { order[i] } else { 0 };
+        let a = TAU * (step as% f64) / (rows as% f64);
+        let turn = sin_cos(a);
+        put(&mut x, turn.cos, 0.6 * turn.sin, 0.8 * turn.sin)?;
+        push(&mut hidden, a)?;
+    }
+    surface(x, hidden, rows, 1)
+}
+
+pub fn sheet(rows: usize, r: &mut Rng) -> Result<Sample, Error> {
+    let mut x: Vec<f64> = vec_new();
+    let mut hidden: Vec<f64> = vec_new();
+    for _i in 0..rows {
+        let a = uniform(&mut r);
+        let half = uniform(&mut r);
+        let b = 2.0 * half;
+        put(&mut x, 0.6 * a, 0.8 * a, b)?;
+        push(&mut hidden, a)?;
+        push(&mut hidden, b)?;
+    }
+    surface(x, hidden, rows, 2)
+}

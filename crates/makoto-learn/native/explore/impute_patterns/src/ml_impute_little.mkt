@@ -1,0 +1,180 @@
+use ml_impute_normal::{arranged_rows, fit_patterns, normal_options};
+use ml_impute_normal_step::{conditional, distances, expect};
+use ml_impute_patterns::{holes, is_arranged, patterns};
+use ml_infer::{Caution, Kind, Reference, blank, options};
+use ml_infer_tail::{chi_squared, put};
+use ml_matrix::is_valid;
+use ml_real::NAN;
+use ml_sum::{Pair, accumulate, total};
+use ml_vec::{filled, product, row_fits};
+use ml_vector::{add_scaled, dot, scale};
+
+/// The mean of the rows `from` to `to`, with a NaN where they have holes.
+fn mean_of_rows(t: &[f64], rows: usize, p: usize, from: usize, to: usize, out: &mut [f64])
+    requires t.len() == rows * p && from <= to && to <= rows && out.len() == p
+    ensures out.len() == old(out).len()
+{
+    for i in from..to {
+        proof {
+            row_fits(i as int, rows as int, p as int);
+        }
+        add_scaled(1.0, &t[i * p..i * p + p], &mut out);
+    }
+    scale(1.0 / ((to - from) as% f64), &mut out);
+}
+
+/// `r^T K r`.
+fn quadratic(k: &[f64], p: usize, r: &[f64]) -> f64
+    requires k.len() == p * p && r.len() == p
+{
+    let mut s = Pair { hi: 0.0, lo: 0.0 };
+    for i in 0..p {
+        proof {
+            row_fits(i as int, p as int, p as int);
+        }
+        accumulate(&mut s, r[i] * dot(&k[i * p..i * p + p], &r));
+    }
+    total(s)
+}
+
+/// The part of a pattern: `(m_g - m_O)^T (S_OO)^-1 (m_g - m_O)`. Put in the holes what is expected
+/// there, and it is the same form with the whole inverse.
+fn part(t: &[f64], rows: usize, f: &Normal, missing: &[bool], from: usize, to: usize) -> Result<
+    f64,
+    Error,
+>
+    uses alloc
+{
+    let p = missing.len();
+    let mut m = filled(p, 0.0)?;
+    let mut r = filled(p, 0.0)?;
+    if !is_product(t.len(), rows, p) || from > to || to > rows {
+        return Err(Error::Shape);
+    }
+    mean_of_rows(&t, rows, p, from, to, &mut m);
+    distances(&m, &f.unit_mean, &mut r);
+    let c = conditional(&f.unit_inverse, &missing)?;
+    expect(&c, &mut r);
+    if !is_product(f.unit_inverse.data.len(), p, p) || r.len() != p {
+        return Err(Error::Shape);
+    }
+    Ok(quadratic(&f.unit_inverse.data, p, &r))
+}
+
+fn is_product(n: usize, a: usize, b: usize) -> bool
+    ensures result ==> n == a * b
+{
+    match product(a, b) {
+        Some(k) => n == k,
+        None => false,
+    }
+}
+
+#[derive(Copy)]
+struct Tally {
+    statistic: Pair,
+    seen: usize,
+    patterns: usize,
+    rows: usize,
+    /// The rows in patterns with fewer rows than columns.
+    thin: usize,
+}
+
+fn part_of(t: &[f64], p: &Patterns, f: &Normal, g: usize, from: usize, to: usize) -> Result<
+    f64,
+    Error,
+>
+    uses alloc
+{
+    if !is_product(p.missing.len(), p.count, p.cols) || g >= p.count {
+        return Err(Error::Shape);
+    }
+    proof {
+        row_fits(g as int, p.count as int, p.cols as int);
+    }
+    part_of_row(&t, p.rows, &p.missing, p.count, p.cols, &f, g, from, to)
+}
+
+fn part_of_row(
+    t: &[f64],
+    rows: usize,
+    missing: &[bool],
+    count: usize,
+    p: usize,
+    f: &Normal,
+    g: usize,
+    from: usize,
+    to: usize,
+) -> Result<f64, Error>
+    uses alloc
+    requires missing.len() == count * p && g < count
+{
+    proof {
+        row_fits(g as int, count as int, p as int);
+    }
+    part(&t, rows, &f, &missing[g * p..g * p + p], from, to)
+}
+
+fn tally(t: &[f64], p: &Patterns, f: &Normal) -> Result<Tally, Error>
+    uses alloc
+{
+    let mut s = Tally {
+        statistic: Pair { hi: 0.0, lo: 0.0 },
+        seen: 0,
+        patterns: 0,
+        rows: 0,
+        thin: 0,
+    };
+    for g in 0..p.count {
+        if g < p.holes.len() && g +% 1 < p.starts.len() && p.holes[g] < p.cols {
+            let from = p.starts[g];
+            let to = p.starts[g +% 1];
+            let q = part_of(&t, &p, &f, g, from, to)?;
+            let n = to -% from;
+            let mut sum = s.statistic;
+            accumulate(&mut sum, q * (n as% f64));
+            s.statistic = sum;
+            s.seen = s.seen +% (p.cols -% p.holes[g]);
+            s.patterns = s.patterns +% 1;
+            s.rows = s.rows +% n;
+            if n < p.cols {
+                s.thin = s.thin +% n;
+            }
+        }
+    }
+    Ok(s)
+}
+
+pub fn little_of(x: &Matrix, p: &Patterns, f: &Normal) -> Result<Test, Error> {
+    if !is_valid(&x) || !is_arranged(&p) || p.rows != x.rows || p.cols != x.cols {
+        return Err(Error::Shape);
+    }
+    let t = arranged_rows(&x, &p, &f.centre, &f.scale)?;
+    let s = tally(&t.data, &p, &f)?;
+    if s.patterns < 2 || s.seen <= p.cols {
+        return Err(Error::Domain);
+    }
+    let n = s.rows as% f64;
+    let statistic = total(s.statistic) * ((n - 1.0) / n);
+    let df = (s.seen -% p.cols) as% f64;
+    let mut r = blank(Kind::Little, options());
+    r.reference = Reference::ChiSquared;
+    r.level = NAN;
+    r.statistic = statistic;
+    r.df = df;
+    put(&mut r, chi_squared(Pair { hi: statistic, lo: 0.0 }, df));
+    r.first = s.rows;
+    r.groups = s.patterns;
+    r.missing = p.rows -% s.rows;
+    if s.thin >= s.rows / 5 {
+        r.caution = Caution::SmallSample;
+    }
+    Ok(r)
+}
+
+pub fn little(x: &Matrix) -> Result<Test, Error> {
+    let h = holes(&x)?;
+    let p = patterns(&h)?;
+    let f = fit_patterns(&x, &p, normal_options())?;
+    little_of(&x, &p, &f)
+}

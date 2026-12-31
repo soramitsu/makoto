@@ -1,0 +1,111 @@
+use learn_failure::Failure;
+use learn_sample::Bounds;
+
+// Exact constraints on the unknown center and curvature of a conic. The query search and the
+// final fit share them. Callers of the library need only `learn_conic` and `learn_conic_queries`.
+//
+// For a fixed curvature and two points u, v from opposite classes, the condition
+// Q(u - center) < Q(v - center) is linear in the unknown center. Keep exact integer intervals
+// for its second coordinate.
+//
+// `domain` in `learn_conic` limits both coordinates to 256 values. So all offsets are at most
+// 255, and with |a|+|b|+|c| <= 6 no product or sum here comes near the ends of an i64. The
+// operators that wrap are used for that reason, and they never do wrap.
+
+/// `a*x^2 + b*x*y + c*y^2` for the coefficients `[a, b, c]` and the point `[x, y]`.
+pub fn value(form: [i64; 3], p: [i64; 2]) -> i64
+    ensures p[0] == 0 && p[1] == 0 ==> result == 0;
+
+example value([1, 2, 3], [4, 5]) == 131;
+example value([1, 2, 3], [0, 0]) != 1;
+
+/// The vector from `c` to `p`.
+pub fn difference(p: [i64; 2], c: [i64; 2]) -> [i64; 2]
+    ensures p[0] == c[0] ==> result[0] == 0
+    ensures p[1] == c[1] ==> result[1] == 0;
+
+example difference([5, 7], [2, 3]) == [3, 4];
+example difference([5, 7], [5, 7]) != [1, 0];
+
+/// The middle of the declared box, rounded toward its lower corner. Zero without two inputs.
+pub fn midpoint(inputs: &[Bounds]) -> [i64; 2]
+    ensures inputs.len() != 2 ==> result[0] == 0;
+
+example midpoint([Bounds { min: 0, max: 31 }, Bounds { min: 4, max: 8 }]) == [15, 6];
+example midpoint([]) != [1, 0];
+
+/// Every y in lo..=hi gives a feasible center with this x and curvature.
+#[derive(Copy)]
+pub struct Strip {
+    pub form: [i64; 3],
+    pub x: i64,
+    pub lo: i64,
+    pub hi: i64,
+}
+
+impl Strip {
+    /// The number of centers, `len` in Rust. It is zero when the interval is empty.
+    pub fn centers(&self) -> usize
+        ensures self.lo > self.hi ==> result == 0;
+
+    /// Keep the centers that put `lower` strictly below `upper`. False when none is left.
+    pub fn restrict(&mut self, lower: [i64; 2], upper: [i64; 2]) -> bool
+        ensures result ==> self.lo <= self.hi;
+}
+
+example Strip::centers(Strip { form: [1, 0, 1], x: 0, lo: 3, hi: 5 }) == 3;
+example Strip::centers(Strip { form: [1, 0, 1], x: 0, lo: 5, hi: 3 }) != 1;
+example Strip::restrict(
+    Strip { form: [1, 0, 1], x: 0, lo: 0, hi: 9 } => Strip { form: [1, 0, 1], x: 0, lo: 0, hi: 1 },
+    [0, 0],
+    [0, 4],
+) == true;
+example Strip::restrict(
+    Strip { form: [1, 0, 1], x: 0, lo: 0, hi: 9 } => Strip { form: [1, 0, 1], x: 0, lo: 2, hi: 1 },
+    [0, 0],
+    [0, 4],
+) != true;
+
+/// The feasible centers and curvatures after some observations. The signed form places the first
+/// response strictly below the second.
+pub struct Space {
+    pub strips: Vec<Strip>,
+    pub first: Vec<[i64; 2]>,
+    pub second: Vec<[i64; 2]>,
+}
+
+impl Space {
+    /// All curvatures with all centers in the box. Without two inputs there are none.
+    pub fn new(inputs: &[Bounds]) -> Result<Space, Failure>
+        uses alloc
+        ensures match result {
+            Ok(s) => s.first.len() == 0 && s.second.len() == 0,
+            Err(_) => true,
+        };
+
+    /// The number of feasible forms and centers.
+    pub fn count(&self) -> usize
+        ensures self.strips.len() == 0 ==> result == 0;
+}
+
+/// Drop what a new point `p` of a class rules out, given the points of the other class. Class 0
+/// is the first response and 1 the second. The caller then adds `p` to its class, which makes
+/// `Space::observe` in Rust.
+pub fn observe(strips: &mut Vec<Strip>, others: &[[i64; 2]], p: [i64; 2], class: usize)
+    ensures strips.len() <= old(strips).len();
+
+/// The gap that one form and center leaves between the two classes.
+#[derive(Copy)]
+pub struct Gap {
+    pub form: [i64; 3],
+    pub center: [i64; 2],
+    /// The greatest value over the first class and the least over the second.
+    pub lo: i64,
+    pub hi: i64,
+}
+
+impl Gap {
+    /// Measure both classes. An empty one leaves its end at the end of the type.
+    pub fn new(form: [i64; 3], center: [i64; 2], space: &Space) -> Gap
+        ensures space.first.len() == 0 ==> result.lo == i64::MIN;
+}

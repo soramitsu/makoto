@@ -1,0 +1,86 @@
+use ml_cox_layout::Layout;
+use ml_error::Error;
+use ml_matrix::{Matrix, shaped};
+use ml_sum::Pair;
+
+/// The partial likelihood with its derivatives, in one sweep over the rows.
+///
+/// At a moment with the deaths `D` among the rows at risk `R` let `r` be the hazard of a row over
+/// that of a row with the predictor 0, times its weight, and `W` the weight of `D`. The moment adds
+/// one *term* for Breslow's treatment of ties, with the weight `W` and the sum `S` of `r` over `R`.
+/// For Efron's it adds one for each of the `d` deaths, with the weight `W / d` and the sums over
+/// `R` less `0, 1 / d, .., (d - 1) / d` of the sum over `D`. Every term subtracts its weight times
+/// `ln S`.
+
+#[derive(Copy)]
+pub enum Ties {
+    /// The exact likelihood when the events fell one after the other in every order alike, to a
+    /// good approximation.
+    Efron,
+    /// Simpler, and too small in magnitude with many ties. A weight of 2 is the same as two rows.
+    Breslow,
+}
+
+/// The rows in the order of a layout.
+pub struct Table {
+    /// `2 k` columns: those whose coefficients are sought, and then the same in the coordinates in
+    /// which the information is summed.
+    pub wide: Matrix,
+    pub weights: Vec<f64>,
+    pub k: usize,
+    pub ties: Ties,
+}
+
+/// `t` has `m` rows.
+pub spec fn tabled(t: Table, m: int) -> bool {
+    shaped(t.wide, m, 2 * t.k) && t.weights.len() == m
+}
+
+pub fn is_tabled(t: &Table) -> bool
+    ensures result == tabled(t, t.wide.rows as int);
+
+pub struct Value {
+    /// The logarithm of the partial likelihood, a NaN when a sum vanished or overflowed.
+    pub likelihood: Pair,
+    /// The sum of the magnitudes that were added up for it.
+    pub size: f64,
+    /// Its derivatives by the `k` coefficients. With a clock they are followed by those of the
+    /// coefficients of the columns times the clock.
+    pub score: Vec<Pair>,
+    /// The information in the second coordinates: the triangle on and below the diagonal, row by
+    /// row. With a clock `c` two more follow, with the parts of the moments times `c` and `c^2`.
+    pub information: Vec<Pair>,
+}
+
+/// What each moment gives. The hazards are those of a row with the predictor `shift`.
+pub struct Trace {
+    pub shift: f64,
+    /// The sum over the terms of weight over `S`, the step of the cumulative hazard.
+    pub hazard: Vec<f64>,
+    /// The same sum with each term times the share in which the deaths count in it.
+    pub shared: Vec<f64>,
+    /// The sum of weight over `S^2`.
+    pub squares: Vec<f64>,
+    /// The mean over the terms of the mean of the first `k` columns over the rows at risk, `k`
+    /// numbers for each moment.
+    pub means: Vec<f64>,
+    /// The sum of these means times weight over `S`, and the same with the shares.
+    pub moved: Vec<f64>,
+    pub moved_shared: Vec<f64>,
+}
+
+/// A trace that nothing is written to.
+pub fn no_trace() -> Trace
+    ensures result.hazard.len() == 0;
+
+/// Room for `moments` moments and `k` columns.
+pub fn trace_for(moments: usize, k: usize) -> Result<Trace, Error>
+    uses alloc;
+
+/// Sum over all moments, where `linear` has the linear predictor of each row and `clock` a number
+/// for each moment or nothing.
+pub fn sweep(t: &Table, l: &Layout, linear: &[f64], clock: &[f64], trace: &mut Trace) -> Result<
+    Value,
+    Error,
+>
+    uses alloc;

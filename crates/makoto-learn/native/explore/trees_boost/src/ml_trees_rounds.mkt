@@ -1,0 +1,387 @@
+use ml_matrix::is_valid;
+use ml_random::below;
+use ml_real::power_of_two;
+use ml_trees::leaf_of;
+use ml_trees_cells::{Entry, Rules};
+use ml_trees_fixed::{even_mean, in_units, median, peak, unit_for};
+use ml_trees_leaves::{Leaf, Shape, grow_leaves};
+use ml_trees_loss::{loss_of, slope_of, softmax, softmax_loss};
+use ml_vec::{copied, filled, push, row_fits};
+
+/// The loss of row `i` of a part with the scores `f`.
+fn row_loss(loss: Loss, delta: f64, y: f64, f: &[f64]) -> f64 {
+    match loss {
+        Loss::Softmax => softmax_loss(&f, y as% usize),
+        Loss::Squared => first_loss(loss, delta, y, &f),
+        Loss::Absolute => first_loss(loss, delta, y, &f),
+        Loss::Huber => first_loss(loss, delta, y, &f),
+        Loss::Logistic => first_loss(loss, delta, y, &f),
+    }
+}
+
+fn first_loss(loss: Loss, delta: f64, y: f64, f: &[f64]) -> f64 {
+    if f.len() == 0 { 0.0 } else { loss_of(loss, delta, y, f[0]) }
+}
+
+fn put_losses(loss: Loss, delta: f64, y: &[f64], f: &[f64], outputs: usize, out: &mut [f64])
+    requires out.len() == y.len() && f.len() == y.len() * outputs
+{
+    let n = y.len();
+    for i in 0..n
+        invariant out.len() == n
+    {
+        proof {
+            row_fits(i as int, n as int, outputs as int);
+        }
+        out[i] = row_loss(loss, delta, y[i], &f[i * outputs..i * outputs + outputs]);
+    }
+}
+
+/// The weighted mean of the losses.
+pub fn mean_loss(loss: Loss, delta: f64, part: &Rows, f: &[f64], outputs: usize) -> Result<
+    f64,
+    Error,
+> {
+    let n = part.y.len();
+    if f.len() as u128 != (n as u128) * (outputs as u128) {
+        return Err(Error::Shape);
+    }
+    let mut out = filled(n, 0.0)?;
+    put_losses(loss, delta, &part.y, &f, outputs, &mut out);
+    even_mean(&out, &part.w)
+}
+
+/// Write the derivatives for one score, times the weights.
+fn put_slopes(
+    loss: Loss,
+    delta: f64,
+    part: &Rows,
+    f: &[f64],
+    first: &mut [f64],
+    second: &mut [f64],
+) {
+    for i in 0..first.len() {
+        if i < f.len() && i < part.y.len() && i < part.w.len() && i < second.len() {
+            let s = slope_of(loss, delta, part.y[i], f[i]);
+            first[i] = s.first * part.w[i];
+            second[i] = s.second * part.w[i];
+        }
+    }
+}
+
+/// Write the derivatives for class `k`, times the weights. `p` holds the probabilities.
+fn put_class_slopes(
+    part: &Rows,
+    p: &[f64],
+    outputs: usize,
+    k: usize,
+    first: &mut [f64],
+    second: &mut [f64],
+) {
+    for i in 0..first.len() {
+        let at = (i as u128) * (outputs as u128) + (k as u128);
+        if at < p.len() as u128 && i < part.y.len() && i < part.w.len() && i < second.len() {
+            let q = p[at as usize];
+            let own = if part.y[i] as% usize == k { 1.0 } else { 0.0 };
+            first[i] = (q - own) * part.w[i];
+            second[i] = q * (1.0 - q) * part.w[i];
+        }
+    }
+}
+
+/// Turn every row of scores into probabilities.
+pub fn soften(f: &mut [f64], rows: usize, outputs: usize) {
+    for i in 0..rows
+        invariant f.len() == rows * outputs
+        invariant f.len() == old(f).len()
+    {
+        proof {
+            row_fits(i as int, rows as int, outputs as int);
+        }
+        softmax(&mut f[i * outputs..i * outputs + outputs]);
+    }
+}
+
+/// The number of elements that a share of `n` stands for.
+fn portion(share: f64, n: usize) -> usize {
+    if share >= 1.0 {
+        return n;
+    }
+    let k = f64_floor(share * (n as% f64)) as% usize;
+    if k == 0 { 1 } else if k > n { n } else { k }
+}
+
+/// `count` of the numbers below `n` in increasing order, drawn when they are not all.
+fn sample(n: usize, count: usize, r: &mut Rng) -> Result<Vec<usize>, Error>
+    uses alloc
+{
+    let mut list = ml_vec::identity(n)?;
+    if count >= n {
+        return Ok(list);
+    }
+    let mut chosen = filled(n, false)?;
+    draw(&mut list, &mut chosen, count, &mut r);
+    marked(&chosen)
+}
+
+fn marked(chosen: &[bool]) -> Result<Vec<usize>, Error>
+    uses alloc
+{
+    let mut out: Vec<usize> = vec_new();
+    for i in 0..chosen.len() {
+        if chosen[i] {
+            push(&mut out, i)?;
+        }
+    }
+    Ok(out)
+}
+
+fn draw(list: &mut [usize], chosen: &mut [bool], count: usize, r: &mut Rng) {
+    let n = list.len();
+    for i in 0..count
+        invariant list.len() == n
+    {
+        if i >= n {
+            break;
+        }
+        let step = below(&mut r, (n - i) as u64);
+        let j = i + (step as usize);
+        let x = list[j];
+        list[j] = list[i];
+        list[i] = x;
+        if x < chosen.len() {
+            chosen[x] = true;
+        }
+    }
+}
+
+/// The entries of the rows `at`.
+fn entries_of(
+    first: &[f64],
+    second: &[f64],
+    at: &[usize],
+    first_unit: i32,
+    second_unit: i32,
+) -> Result<Vec<Entry>, Error>
+    uses alloc
+{
+    let mut out: Vec<Entry> = vec_new();
+    for k in 0..at.len() {
+        let i = at[k];
+        if i < first.len() && i < second.len() {
+            let e = Entry {
+                first: in_units(first[i], first_unit),
+                second: in_units(second[i], second_unit),
+                row: i as u64,
+            };
+            push(&mut out, e)?;
+        }
+    }
+    Ok(out)
+}
+
+/// The values `y - f` of the entries of a leaf, and their weights in units.
+fn put_rests(
+    entries: &[Entry],
+    y: &[f64],
+    f: &[f64],
+    units: &[u64],
+    out: &mut [f64],
+    own: &mut [u64],
+) {
+    for k in 0..entries.len() {
+        let i = entries[k].row as usize;
+        if i < y.len() && i < f.len() && i < units.len() && k < out.len() && k < own.len() {
+            out[k] = y[i] - f[i];
+            own[k] = units[i];
+        }
+    }
+}
+
+/// Give every leaf `rate` times the median of `y - f`.
+fn use_medians(
+    t: &mut Tree,
+    leaves: &[Leaf],
+    entries: &[Entry],
+    y: &[f64],
+    f: &[f64],
+    units: &[u64],
+    rate: f64,
+) -> Result<(), Error>
+    uses alloc
+{
+    for k in 0..leaves.len() {
+        let l = leaves[k];
+        if l.start < l.end && l.end <= entries.len() {
+            let n = l.end - l.start;
+            let mut rest = filled(n, 0.0)?;
+            let mut own = filled(n, 0u64)?;
+            put_rests(&entries[l.start..l.end], &y, &f, &units, &mut rest, &mut own);
+            let m = median(&rest, &own)?;
+            if l.node < t.value.len() {
+                t.value[l.node] = rate * m;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Add the values of a tree to column `k` of the scores of all rows.
+fn add_tree(
+    t: &Tree,
+    data: &[f64],
+    rows: usize,
+    cols: usize,
+    f: &mut [f64],
+    outputs: usize,
+    k: usize,
+)
+    requires data.len() == rows * cols && f.len() == rows * outputs && k < outputs
+    ensures f.len() == old(f).len()
+{
+    for i in 0..rows
+        invariant f.len() == rows * outputs
+        invariant f.len() == old(f).len()
+    {
+        proof {
+            row_fits(i as int, rows as int, cols as int);
+            row_fits(i as int, rows as int, outputs as int);
+        }
+        let leaf = leaf_of(&t, &data[i * cols..i * cols + cols]);
+        if leaf < t.value.len() {
+            f[i * outputs + k] = f[i * outputs + k] + t.value[leaf];
+        }
+    }
+}
+
+pub fn add_step(t: &Tree, x: &Matrix, f: &mut [f64], outputs: usize, k: usize) -> Result<
+    (),
+    Error,
+> {
+    if !is_valid(&x) || k >= outputs || f.len() as u128 != (x.rows as u128) * (outputs as u128) {
+        return Err(Error::Shape);
+    }
+    add_tree(&t, &x.data, x.rows, x.cols, &mut f, outputs, k);
+    Ok(())
+}
+
+/// Grow the tree for the derivatives `first` and `second`.
+fn one_tree(
+    job: &Job,
+    c: &BoostConfig,
+    first: &[f64],
+    second: &[f64],
+    at: &[usize],
+    f: &[f64],
+    own: &mut Rng,
+) -> Result<Tree, Error>
+    uses alloc
+{
+    let n = first.len();
+    let top = peak(&first);
+    let bend = peak(&second);
+    if top != top || bend != bend {
+        return Err(Error::Domain);
+    }
+    let first_unit = unit_for(top, n);
+    let second_unit = unit_for(bend, n);
+    let cols = job.bins.cols;
+    let chosen = sample(cols, portion(c.cols_share, cols), &mut own)?;
+    let mut entries = entries_of(&first, &second, &at, first_unit, second_unit)?;
+    let rules = Rules {
+        min_leaf: c.min_leaf,
+        min_curvature: c.min_curvature,
+        l2: c.l2,
+        min_gain: c.min_gain,
+        first_unit: power_of_two(first_unit),
+        second_unit: power_of_two(second_unit),
+    };
+    let shape = Shape { max_leaves: c.max_leaves, max_depth: c.max_depth, rate: c.rate };
+    let mut leaves: Vec<Leaf> = vec_new();
+    let mut t = grown(&job.bins, &mut entries, &chosen, &shape, &rules, &mut leaves)?;
+    if is_absolute(job.loss) {
+        use_medians(&mut t, &leaves, &entries, &job.train.y, &f, &job.units, c.rate)?;
+    }
+    Ok(t)
+}
+
+fn grown(
+    b: &Bins,
+    entries: &mut [Entry],
+    chosen: &[usize],
+    shape: &Shape,
+    rules: &Rules,
+    leaves: &mut Vec<Leaf>,
+) -> Result<Tree, Error>
+    uses alloc
+{
+    if b.codes.len() as u128 != (b.cols as u128) * (b.rows as u128) {
+        return Err(Error::Shape);
+    }
+    grow_leaves(&b, &mut entries, &chosen, &shape, &rules, &mut leaves)
+}
+
+/// Grow the trees of a round at the training scores `f`.
+pub fn one_round(
+    job: &Job,
+    c: &BoostConfig,
+    f: &[f64],
+    own: &mut Rng,
+    trees: &mut Vec<Tree>,
+) -> Result<(), Error> {
+    let n = job.train.y.len();
+    let at = sample(n, portion(c.rows_share, n), &mut own)?;
+    let mut first = filled(n, 0.0)?;
+    let mut second = filled(n, 0.0)?;
+    if !is_softmax(job.loss) {
+        put_slopes(job.loss, c.delta, &job.train, &f, &mut first, &mut second);
+        let t = one_tree(&job, &c, &first, &second, &at, &f, &mut own)?;
+        return push(&mut trees, t);
+    }
+    let mut p = copied(&f)?;
+    if p.len() as u128 != (n as u128) * (job.outputs as u128) {
+        return Err(Error::Shape);
+    }
+    soften(&mut p, n, job.outputs);
+    for k in 0..job.outputs {
+        put_class_slopes(&job.train, &p, job.outputs, k, &mut first, &mut second);
+        let t = one_tree(&job, &c, &first, &second, &at, &f, &mut own)?;
+        push(&mut trees, t)?;
+    }
+    Ok(())
+}
+
+pub fn is_softmax(loss: Loss) -> bool {
+    match loss {
+        Loss::Softmax => true,
+        Loss::Squared => false,
+        Loss::Absolute => false,
+        Loss::Huber => false,
+        Loss::Logistic => false,
+    }
+}
+
+fn is_absolute(loss: Loss) -> bool {
+    match loss {
+        Loss::Absolute => true,
+        Loss::Squared => false,
+        Loss::Softmax => false,
+        Loss::Huber => false,
+        Loss::Logistic => false,
+    }
+}
+
+/// Add the last `outputs` trees to the scores of a part.
+pub fn add_round(trees: &[Tree], x: &Matrix, f: &mut [f64], outputs: usize) -> Result<(), Error> {
+    let all = trees.len();
+    if all < outputs {
+        return Err(Error::Shape);
+    }
+    let from = all - outputs;
+    for k in 0..outputs
+        invariant f.len() == old(f).len()
+    {
+        add_step(&trees[from + k], &x, &mut f, outputs, k)?;
+    }
+    Ok(())
+}

@@ -1,0 +1,79 @@
+use ml_sort::argsort;
+use ml_table::Column;
+use ml_vec::{filled, push};
+
+/// One step of a digest.
+fn mix(h: u64, x: u64) -> u64 {
+    let mut z = h *% 0x9e3779b97f4a7c15 +% x +% 0xd1b54a32d192ed03;
+    z = (z ^ z >> 30) *% 0xbf58476d1ce4e5b9;
+    z = (z ^ z >> 27) *% 0x94d049bb133111eb;
+    z ^ z >> 31
+}
+
+pub fn gaps(t: &Table, most: usize) -> Result<Gaps, Error> {
+    let mut g = Gaps { cells: 0, complete: 0, patterns: vec_new(), different: 0 };
+    let mut marks: Vec<u64> = filled(t.rows, 1u64)?;
+    let mut holes: Vec<usize> = filled(t.rows, 0usize)?;
+    for c in 0..t.columns.len() {
+        note(&mut marks, &mut holes, &t.columns[c], c as u64 +% 1);
+    }
+    for i in 0..holes.len() {
+        g.cells = g.cells +% holes[i];
+        if holes[i] == 0 {
+            g.complete = g.complete +% 1;
+        }
+    }
+    let order = argsort(&marks)?;
+    let mut all: Vec<Pattern> = vec_new();
+    let mut rows: usize = 0;
+    for k in 0..order.len() {
+        rows = rows +% 1;
+        let i = if k < order.len() { order[k] } else { 0 };
+        let last = k + 1 == order.len() || k + 1 < order.len() && differ(&marks, i, order[k + 1]);
+        if last && i < holes.len() {
+            push(&mut all, Pattern { row: i, rows: rows, holes: holes[i] })?;
+            rows = 0;
+        }
+    }
+    g.different = all.len();
+    commonest(&mut g, &all, most)?;
+    Ok(g)
+}
+
+fn differ(marks: &[u64], a: usize, b: usize) -> bool {
+    a < marks.len() && b < marks.len() && marks[a] != marks[b]
+}
+
+/// Add the gaps of a column to the digests and counts of the rows.
+fn note(marks: &mut [u64], holes: &mut [usize], c: &Column, number: u64)
+    ensures marks.len() == old(marks).len()
+    ensures holes.len() == old(holes).len()
+{
+    for i in 0..c.valid.len()
+        invariant marks.len() == old(marks).len()
+        invariant holes.len() == old(holes).len()
+    {
+        if !c.valid[i] && i < marks.len() && i < holes.len() {
+            marks[i] = mix(marks[i], number);
+            holes[i] = holes[i] +% 1;
+        }
+    }
+}
+
+fn commonest(g: &mut Gaps, all: &[Pattern], most: usize) -> Result<(), Error>
+    uses alloc
+{
+    let mut keys: Vec<u64> = vec_new();
+    for i in 0..all.len() {
+        // Common patterns first, and of equally common ones that with fewer gaps.
+        let rare = 0xffffffff -% (all[i].rows as u64 & 0xffffffff);
+        push(&mut keys, rare << 32 | all[i].holes as u64 & 0xffffffff)?;
+    }
+    let order = argsort(&keys)?;
+    for k in 0..order.len() {
+        if k < most && k < order.len() && order[k] < all.len() {
+            push(&mut g.patterns, all[order[k]])?;
+        }
+    }
+    Ok(())
+}

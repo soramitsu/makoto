@@ -1,0 +1,149 @@
+use ml_sum::Pair;
+
+/// Helpers on binary64 numbers: constants, classification, order, neighbours, exponents,
+/// rounding and integer powers. Every result is the same on every host.
+///
+/// `f64_sqrt`, `f64_floor`, `f64_ceil`, `f64_trunc` and `f64_abs` belong to the language and are
+/// not repeated here. The other methods of `f64` in Rust are here under the same name, or as
+///
+///   total_cmp -> compare                  copysign -> copy_sign        `%` -> fmod
+///   exp, exp2 -> ml_exp                   exp_m1 -> ml_exp::expm1
+///   ln, log2, log10 -> ml_log             ln_1p -> ml_log::log1p
+///   powf -> ml_pow::pow                   cbrt, hypot -> ml_pow
+///   sin, cos, tan, sin_cos -> ml_trig     asin, acos, atan, atan2 -> ml_atrig
+///   sinh, cosh, tanh, asinh, acosh, atanh -> ml_hyper
+
+pub const INFINITY: f64 = 1.0 / 0.0;
+
+/// The one NaN. It is not equal to itself, so test with `is_nan`.
+pub const NAN: f64 = 0.0 / 0.0;
+
+/// The largest finite number, `2^1024 - 2^971`.
+pub const LARGEST: f64 = 1.7976931348623157e308;
+
+/// The least positive normal number, `2^-1022`.
+pub const LEAST_NORMAL: f64 = 2.2250738585072014e-308;
+
+/// The least positive number, `2^-1074`.
+pub const LEAST: f64 = 5e-324;
+
+/// The distance from 1 to the next number, `2^-52`.
+pub const EPSILON: f64 = 2.220446049250313e-16;
+
+pub const PI: f64 = 3.141592653589793;
+
+/// `2 pi`.
+pub const TAU: f64 = 6.283185307179586;
+
+/// `pi / 2`.
+pub const HALF_PI: f64 = 1.5707963267948966;
+
+/// The base of the natural logarithm.
+pub const E: f64 = 2.718281828459045;
+
+pub const SQRT_2: f64 = 1.4142135623730951;
+
+/// The natural logarithm of 2.
+pub const LN_2: f64 = 0.6931471805599453;
+
+/// The natural logarithm of 10.
+pub const LN_10: f64 = 2.302585092994046;
+
+#[derive(Copy)]
+pub enum Class {
+    Zero,
+    Subnormal,
+    Normal,
+    Infinite,
+    Nan,
+}
+
+/// The kind of number that `x` is, whatever its sign.
+pub fn classify(x: f64) -> Class;
+
+pub fn is_nan(x: f64) -> bool;
+
+/// Whether `x` is neither infinite nor a NaN.
+pub fn is_finite(x: f64) -> bool;
+
+/// Whether `x` is one of the two infinities.
+pub fn is_infinite(x: f64) -> bool;
+
+/// Whether the sign bit is set. That holds for -0 and not for the NaN.
+pub fn is_negative(x: f64) -> bool;
+
+/// 1 with the sign of `x`, also for zeros: 1 for 0 and -1 for -0. A NaN gives a NaN.
+pub fn signum(x: f64) -> f64;
+
+/// The magnitude of `x` with the sign of `sign`. A NaN for `sign` counts as positive.
+pub fn copy_sign(x: f64, sign: f64) -> f64;
+
+/// The smaller of two numbers, where -0 is below 0. A NaN is ignored: the result is the other
+/// argument, and a NaN only when both are.
+pub fn min(x: f64, y: f64) -> f64;
+
+/// The larger of two numbers, where 0 is above -0. A NaN is ignored as in `min`.
+pub fn max(x: f64, y: f64) -> f64;
+
+/// `x` moved to the nearest end of `lo` to `hi` when it lies outside. A NaN for `x` stays, and
+/// a NaN for an end leaves that side open. If `lo > hi` the result is `hi`.
+pub fn clamp(x: f64, lo: f64, hi: f64) -> f64;
+
+/// An integer whose order is the order of the numbers: negative infinity, the negative
+/// numbers, -0, 0, the positive numbers, infinity and then the NaN. Different numbers have
+/// different keys. Sort floats by sorting these keys with `ml_sort`.
+pub fn order_key(x: f64) -> i64;
+
+/// The number with the given key. Keys above that of infinity give the NaN, and so do keys
+/// below that of negative infinity.
+pub fn from_order_key(key: i64) -> f64;
+
+/// -1, 0 or 1 as `x` comes before `y`, is the same number or comes after it, in the order of
+/// `order_key`.
+pub fn compare(x: f64, y: f64) -> i32;
+
+/// The least number above `x`. Infinity and the NaN give themselves, and both zeros give the
+/// least positive number.
+pub fn next_up(x: f64) -> f64;
+
+/// The greatest number below `x`.
+pub fn next_down(x: f64) -> f64;
+
+/// `x = fraction * 2^exponent` with `0.5 <= |fraction| < 1`.
+#[derive(Copy)]
+pub struct Scaled {
+    pub fraction: f64,
+    pub exponent: i32,
+}
+
+/// Split `x` exactly. Zeros, infinities and the NaN keep their value as the fraction and have
+/// the exponent 0.
+pub fn frexp(x: f64) -> Scaled;
+
+/// `x * 2^n`, rounded once. The rounding matters only for a subnormal result.
+pub fn ldexp(x: f64, n: i32) -> f64;
+
+/// `(p.hi + p.lo) * 2^n`, rounded once, for a pair in which `lo` is at most half a unit in the
+/// last place of `hi`.
+pub fn pair_ldexp(p: Pair, n: i32) -> f64;
+
+/// `2^n`, which is 0 below `n = -1074` and infinite above `n = 1023`.
+pub fn power_of_two(n: i32) -> f64;
+
+/// `x` to the nearest integer, halves away from zero, like `round` in C and Rust. The sign of
+/// a zero result is that of `x`.
+pub fn round(x: f64) -> f64;
+
+/// `x` to the nearest integer, halves to the even one. The sign of a zero result is that of
+/// `x`.
+pub fn round_even(x: f64) -> f64;
+
+/// The remainder of `x / y` after the quotient is truncated, with the sign of `x`. It is
+/// exact. A NaN when `x` is infinite or `y` is zero.
+pub fn fmod(x: f64, y: f64) -> f64;
+
+/// `x` to an integer power. `powi(x, 0)` is 1 for every `x`, a NaN included.
+///
+/// The powers are multiplied as unevaluated pairs of numbers with a separate exponent, so
+/// nothing overflows or loses bits before the end.
+pub fn powi(x: f64, n: i32) -> f64;

@@ -97,6 +97,7 @@ for suite in test kernel-test library-test extra-test host-test inventory-test m
     "$here/$suite.sh" "$work/makoto-seed"
 done
 "$here/number-test.sh" "$work/makoto-seed" "$work/makoto-checked"
+"$here/finite-test.sh" "$work/makoto-seed" "$work/makoto-checked"
 "$here/wide-test.sh" "$work/makoto-seed" "$work/makoto-checked"
 "$here/result-test.sh" "$work/makoto-seed" "$work/makoto-checked"
 "$here/recipe-test.sh" "$work/makoto-package"

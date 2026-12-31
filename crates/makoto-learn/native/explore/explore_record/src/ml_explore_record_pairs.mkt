@@ -1,0 +1,234 @@
+use ml_buffer::Buffer;
+use ml_explore_chances::{careful, name_caution, name_reference, name_test};
+use ml_explore_copies::{Copy, put_link};
+use ml_explore_pairs::{Pair, Sort};
+use ml_real::{is_nan, order_key};
+use ml_sort::argsort;
+use ml_vec::{copied, push};
+
+pub fn strongest(s: &Survey) -> Result<Vec<usize>, Error> {
+    let mut keys: Vec<i64> = vec_new();
+    for i in 0..s.pairs.pairs.len() {
+        push(&mut keys, order_key(0.0 - s.pairs.pairs[i].strength))?;
+    }
+    argsort(&keys)
+}
+
+/// The name of the column of a field.
+fn name_of(j: &mut Json, t: &Table, s: &Survey, field: usize)
+    uses alloc
+{
+    if field < s.fields.fields.len() && s.fields.fields[field].column < t.columns.len() {
+        j.text(&t.columns[s.fields.fields[field].column].name);
+    } else {
+        j.nothing();
+    }
+}
+
+fn gap(s: &Survey, field: usize) -> bool {
+    field < s.fields.fields.len() && s.fields.fields[field].gap
+}
+
+pub fn pairs(j: &mut Json, t: &Table, s: &Survey, most: usize) -> Result<(), Error> {
+    j.name("associations");
+    j.object();
+    j.whole_of("rows", s.rows.len());
+    j.flag_of("sampled", s.rows.len() < t.rows);
+    j.whole_of("variables", s.fields.fields.len());
+    j.whole_of("columns_left_out", s.fields.skipped);
+    j.whole_of("tests", s.pairs.tests);
+    j.whole_of("untested", s.pairs.untested);
+    j.text_of("adjustment", "Benjamini-Hochberg");
+    j.whole_of("distance_rows", s.pairs.distance_rows);
+    let order = strongest(&s)?;
+    j.name("pairs");
+    j.array();
+    for k in 0..order.len() {
+        if k < most && k < order.len() && order[k] < s.pairs.pairs.len() {
+            pair(&mut j, &t, &s, &s.pairs.pairs[order[k]]);
+        }
+    }
+    j.close();
+    j.close();
+    Ok(())
+}
+
+/// A number unless it does not belong to the pair.
+fn known(j: &mut Json, name: &[u8], x: f64)
+    uses alloc
+{
+    if !is_nan(x) {
+        j.real_of(&name, x);
+    }
+}
+
+/// The names of the test, of its distribution, and of what it says about its probability.
+fn named(j: &mut Json, p: &Pair)
+    uses alloc
+{
+    let mut a = Buffer::new();
+    name_test(&mut a, p.test);
+    j.text_of("test", &a.data);
+    let mut b = Buffer::new();
+    name_reference(&mut b, p.reference);
+    j.text_of("reference", &b.data);
+    if careful(p.caution) {
+        let mut c = Buffer::new();
+        name_caution(&mut c, p.caution);
+        j.text_of("caution", &c.data);
+    }
+}
+
+fn pair(j: &mut Json, t: &Table, s: &Survey, p: &Pair)
+    uses alloc
+{
+    j.object();
+    j.name("a");
+    name_of(&mut j, &t, &s, p.a);
+    if gap(&s, p.a) {
+        j.flag_of("a_missing", true);
+    }
+    j.name("b");
+    name_of(&mut j, &t, &s, p.b);
+    if gap(&s, p.b) {
+        j.flag_of("b_missing", true);
+    }
+    match p.sort {
+        Sort::Numbers => j.text_of("sort", "numbers"),
+        Sort::Categories => j.text_of("sort", "categories"),
+        Sort::Mixed => j.text_of("sort", "category and number"),
+    }
+    j.whole_of("rows", p.rows);
+    known(&mut j, "pearson", p.pearson);
+    known(&mut j, "spearman", p.spearman);
+    known(&mut j, "spearman_low", p.low);
+    known(&mut j, "spearman_high", p.high);
+    known(&mut j, "distance_squared", p.distance);
+    if p.distance_rows > 0 {
+        j.whole_of("distance_rows", p.distance_rows);
+    }
+    known(&mut j, "ratio", p.ratio);
+    known(&mut j, "ratio_corrected", p.ratio_corrected);
+    known(&mut j, "cramer", p.cramer);
+    known(&mut j, "statistic", p.statistic);
+    known(&mut j, "freedom", p.freedom);
+    j.real_of("p", p.chance);
+    j.real_of("p_adjusted", p.adjusted);
+    if p.from_table {
+        j.flag_of("p_of_the_table", true);
+    }
+    named(&mut j, &p);
+    j.real_of("p_test", p.tested);
+    // It is -inf for a perfect correlation.
+    if p.tested == 0.0 && p.ln_tested > -1e300 {
+        known(&mut j, "ln_p_test", p.ln_tested);
+    }
+    known(&mut j, "p_distance", p.of_distance);
+    j.real_of("strength", p.strength);
+    j.close();
+}
+
+pub fn weighed(j: &mut Json, t: &Table, s: &Survey) {
+    j.name("influence");
+    j.array();
+    for i in 0..s.weighed.len() {
+        let k = s.weighed[i].pair;
+        if k < s.pairs.pairs.len() {
+            j.object();
+            j.name("a");
+            name_of(&mut j, &t, &s, s.pairs.pairs[k].a);
+            j.name("b");
+            name_of(&mut j, &t, &s, s.pairs.pairs[k].b);
+            j.real_of("pearson", s.weighed[i].influence.all);
+            j.whole_of("rows", s.weighed[i].influence.used);
+            j.name("without");
+            j.array();
+            for r in 0..s.weighed[i].influence.rows.len() {
+                let at = s.weighed[i].influence.rows[r];
+                if at < s.rows.len() {
+                    j.whole(s.rows[at] +% 1);
+                }
+            }
+            j.close();
+            j.reals_of("pearson_without", &s.weighed[i].influence.without);
+            j.whole_of("carried_by", s.weighed[i].carried);
+            j.close();
+        }
+    }
+    j.close();
+}
+
+pub fn copies(j: &mut Json, t: &Table, s: &Survey) {
+    j.name("follows");
+    j.array();
+    for i in 0..s.copies.len() {
+        copy(&mut j, &t, &s.copies[i], false);
+    }
+    for i in 0..s.sums.len() {
+        copy(&mut j, &t, &s.sums[i], true);
+    }
+    j.close();
+}
+
+fn copy(j: &mut Json, t: &Table, c: &Copy, two: bool)
+    uses alloc
+{
+    j.object();
+    let mut b = Buffer::new();
+    put_link(&mut b, c.link);
+    j.text_of("link", &b.data);
+    if c.y < t.columns.len() {
+        j.text_of("column", &t.columns[c.y].name);
+    }
+    if c.x < t.columns.len() {
+        j.text_of("from", &t.columns[c.x].name);
+    }
+    if two && c.z < t.columns.len() {
+        j.text_of("and", &t.columns[c.z].name);
+    }
+    if !two {
+        j.real_of("slope", c.slope);
+        j.real_of("offset", c.offset);
+    }
+    j.whole_of("rows", c.rows);
+    j.real_of("largest_difference", c.worst);
+    j.close();
+}
+
+pub fn blocks(j: &mut Json, t: &Table, s: &Survey) {
+    j.name("blocks");
+    j.array();
+    for i in 0..s.blocks.len() {
+        j.object();
+        j.name("columns");
+        j.array();
+        for k in 0..s.blocks[i].fields.len() {
+            name_of(&mut j, &t, &s, s.blocks[i].fields[k]);
+        }
+        j.close();
+        j.name("against");
+        j.array();
+        for k in 0..s.blocks[i].against.len() {
+            name_of(&mut j, &t, &s, s.blocks[i].against[k]);
+        }
+        j.close();
+        j.real_of("least", s.blocks[i].least);
+        j.real_of("most", s.blocks[i].most);
+        j.real_of("p_adjusted", s.blocks[i].adjusted);
+        j.close();
+    }
+    j.close();
+}
+
+pub fn field_names(t: &Table, s: &Survey) -> Result<Vec<Vec<u8>>, Error> {
+    let mut v: Vec<Vec<u8>> = vec_new();
+    for i in 0..s.fields.fields.len() {
+        let c = s.fields.fields[i].column;
+        if c < t.columns.len() {
+            push(&mut v, copied(&t.columns[c].name)?)?;
+        } else {
+            push(&mut v, vec_new())?;
+        }
+    }
+    Ok(v)
+}

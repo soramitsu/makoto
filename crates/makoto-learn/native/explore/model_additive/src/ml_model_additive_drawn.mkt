@@ -1,0 +1,137 @@
+use ml_draw::normal;
+use ml_model_additive::{Additive, fit};
+use ml_model_additive_random::{binomial, gamma, poisson};
+use ml_model_additive_state::cell;
+use ml_model_family::Family;
+use ml_random::{Rng, seeded};
+use ml_real::NAN;
+use ml_vec::{filled, push};
+
+/// The least `chance` of the effects that belong to the part. NaN when one of them is.
+fn least_chance(f: &Additive, part: usize) -> f64 {
+    let mut out = 2.0;
+    for k in 0..f.effects.len() {
+        if f.effects[k].block.part == part {
+            let v = f.effects[k].chance;
+            if !(v >= out) {
+                out = v;
+            }
+        }
+    }
+    if out <= 1.0 { out } else { NAN }
+}
+
+/// Whether the family can be drawn with this dispersion and these weights.
+fn can_draw(o: &Options, weights: &[f64]) -> bool {
+    match o.family {
+        Family::Gaussian => true,
+        Family::Gamma => true,
+        Family::Poisson => !o.estimated,
+        Family::Binomial => {
+            let mut good = !o.estimated;
+            for i in 0..weights.len() {
+                let w = weights[i];
+                if !(w >= 0.0 && w <= 1e15 && f64_floor(w) == w) {
+                    good = false;
+                }
+            }
+            good
+        }
+    }
+}
+
+/// A response with this mean, dispersion and weight.
+fn drawn(family: Family, mean: f64, dispersion: f64, w: f64, g: &mut Rng) -> f64 {
+    if !(w > 0.0) {
+        return mean;
+    }
+    match family {
+        Family::Gaussian => {
+            let e = normal(&mut g);
+            mean + f64_sqrt(dispersion / w) * e
+        }
+        Family::Gamma => {
+            let shape = w / dispersion;
+            let v = gamma(shape, &mut g);
+            mean * v / shape
+        }
+        Family::Poisson => {
+            let k = poisson(w * mean, &mut g);
+            k / w
+        }
+        Family::Binomial => {
+            let k = binomial(w as% u64, mean, &mut g);
+            k / w
+        }
+    }
+}
+
+pub fn drawn_test(
+    parts: &[Part],
+    x: &Matrix,
+    y: &[f64],
+    weights: &[f64],
+    offset: &[f64],
+    o: &Options,
+    part: usize,
+    draws: usize,
+    seed: u64,
+) -> Result<DrawnTest, Error> {
+    if part >= parts.len() || draws < 19 || draws > 1000000 || !can_draw(&o, &weights) {
+        return Err(Error::Domain);
+    }
+    let none: [f64; 0] = [];
+    let whole = fit(&parts, &x, &y, &weights, &offset, &none, &o)?;
+    let approximate = least_chance(&whole, part);
+    let mut others: Vec<Part> = vec_new();
+    for k in 0..parts.len() {
+        if k != part {
+            push(&mut others, parts[k])?;
+        }
+    }
+    let without = fit(&others, &x, &y, &weights, &offset, &none, &o)?;
+    let dispersion = without.statistics.dispersion;
+    if !(approximate <= 1.0 && dispersion > 0.0) {
+        return Err(Error::Domain);
+    }
+    let mut g = seeded(seed);
+    let n = without.fitted.len();
+    let mut sample = filled(n, 0.0)?;
+    let mut reached: usize = 0;
+    let mut failed: usize = 0;
+    for _draw in 0..draws {
+        for i in 0..n {
+            let w = if weights.len() == 0 { 1.0 } else { cell(&weights, i) };
+            let v = drawn(o.family, cell(&without.fitted, i), dispersion, w, &mut g);
+            if i < sample.len() {
+                sample[i] = v;
+            }
+        }
+        let c = match fit(&parts, &x, &sample, &weights, &offset, &none, &o) {
+            Ok(f) => least_chance(&f, part),
+            Err(e) => match e {
+                Error::Memory => {
+                    return Err(e);
+                }
+                _ => NAN,
+            },
+        };
+        if !(c > approximate) {
+            reached = reached +% 1;
+        }
+        if c != c {
+            failed = failed +% 1;
+        }
+    }
+    let share = (reached as% f64 + 1.0) / (draws as% f64 + 1.0);
+    Ok(
+        DrawnTest {
+            part: part,
+            approximate: approximate,
+            draws: draws,
+            reached: reached,
+            failed: failed,
+            chance: share,
+        },
+    )
+}

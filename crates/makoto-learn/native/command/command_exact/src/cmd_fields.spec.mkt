@@ -1,0 +1,98 @@
+use cmd_kind::Kind;
+use cmd_value::Value;
+use learn_failure::Failure;
+use ml_buffer::Buffer;
+use ml_error::Error;
+
+/// The scalars of the arguments or of the result, in the order of parameters, fields and
+/// indices.
+pub struct Side {
+    pub kinds: Vec<Kind>,
+    /// The place of each scalar, as in `point.x[2]`.
+    pub paths: Vec<Vec<u8>>,
+    /// The source text before each scalar of an expression for its value.
+    pub before: Vec<Vec<u8>>,
+    /// The source text after the last scalar of each value.
+    pub after: Vec<Vec<u8>>,
+    /// The number of scalars up to the end of each value.
+    pub ends: Vec<usize>,
+}
+
+/// The signature of a function. Its result is the only value of `outputs`.
+pub struct Layout {
+    pub names: Vec<Vec<u8>>,
+    pub inputs: Side,
+    pub outputs: Side,
+}
+
+/// The scalar type at node `k` of the host's description of a function.
+pub fn kind_at(v: &Value, k: usize) -> Option<Kind>
+    ensures k >= v.nodes.len() ==> result == None;
+
+example kind_at(Value { bytes: [], nodes: [] }, 0) == None;
+example kind_at(Value { bytes: [], nodes: [] }, 0) != Some(Kind::Bool);
+
+/// The layout of the function that the host describes at node `f`, with at most `most` inputs
+/// and `returned` outputs. A failure has the message of the learner written in Rust.
+pub fn declared(v: &Value, f: usize, most: usize, returned: usize) -> Result<Layout, Failure>
+    uses alloc
+    ensures f >= v.nodes.len() ==> is_err(result);
+
+example declared(Value { bytes: [], nodes: [] }, 0, 16, 8) != Ok(
+    Layout {
+        names: [],
+        inputs: Side { kinds: [], paths: [], before: [], after: [], ends: [] },
+        outputs: Side { kinds: [], paths: [], before: [], after: [], ends: [] },
+    },
+);
+example declared(Value { bytes: [], nodes: [] }, 0, 16, 8) == Err(
+    Failure { kind: Error::Shape, text: [] },
+);
+
+/// One parameter for each input column, `x0`, `x1` and so on. Several outputs form an array.
+pub fn columns(inputs: &[Kind], output: Kind, outputs: usize) -> Result<Layout, Failure>
+    uses alloc
+    ensures outputs == 0 ==> is_err(result);
+
+example columns([], Kind::Bool, 0) == Err(Failure { kind: Error::Shape, text: [] });
+example columns([], Kind::Bool, 0) != Ok(
+    Layout {
+        names: [],
+        inputs: Side { kinds: [], paths: [], before: [], after: [], ends: [] },
+        outputs: Side { kinds: [], paths: [], before: [], after: [], ends: [] },
+    },
+);
+
+/// Append an expression for value `i`, with the text of each scalar from `scalars`.
+pub fn put_expression(side: &Side, i: usize, scalars: &[Vec<u8>], b: &mut Buffer)
+    uses alloc
+    ensures b.data.len() >= old(b).data.len();
+
+example put_expression(
+    Side { kinds: [], paths: [], before: [], after: [], ends: [] },
+    0,
+    [],
+    Buffer { data: [], full: false } => Buffer { data: [], full: false },
+);
+example put_expression(
+    Side { kinds: [], paths: [], before: [], after: [], ends: [] },
+    0,
+    [],
+    Buffer { data: [9], full: false } => Buffer { data: [], full: false },
+) forbids ();
+
+/// Append the scalars of a row in the form of the host.
+pub fn put_scalars(kinds: &[Kind], row: &[BigInt], b: &mut Buffer)
+    uses alloc
+    ensures b.data.len() >= old(b).data.len();
+
+example put_scalars(
+    [Kind::Bool, Kind::U8],
+    [1, 7],
+    Buffer { data: [], full: false } => Buffer { data: [1, 7], full: false },
+);
+example put_scalars(
+    [Kind::Bool, Kind::U8],
+    [1, 7],
+    Buffer { data: [9], full: false } => Buffer { data: [], full: false },
+) forbids ();

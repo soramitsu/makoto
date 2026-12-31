@@ -1,0 +1,64 @@
+use ml_cluster::Clusters;
+use ml_cluster_linkage::Linkage;
+use ml_error::Error;
+
+/// The condensed tree of a single linkage (Campello, Moulavi and Sander 2013).
+///
+/// The height `h` of a merge stands for the density `1 / h`, which is infinite for the height 0.
+/// Read from the top, a cluster at density `1 / h` falls apart into the parts that merges below
+/// `h` alone hold together. All merges of the same height are undone at once, so the tree depends only on
+/// which rows are connected at each height, not on which of several equal edges connect them.
+///
+/// Of the parts, those with at least `least` rows count as clusters:
+///
+/// * With two or more of them, the cluster ends here and each of them is a new cluster, a child.
+/// * With one, the cluster goes on with it. The rows of the other parts leave.
+/// * With none, the cluster ends and all its rows leave.
+///
+/// Cluster 0 has all rows and begins at the density 0. The children of a cluster follow each other
+/// in the order of their lowest rows, and every cluster has a larger number than its parent.
+pub struct Condensed {
+    /// For each cluster its parent, `usize::MAX` for cluster 0.
+    pub parents: Vec<usize>,
+    /// The densities at which each cluster begins and ends.
+    pub begins: Vec<f64>,
+    pub ends: Vec<f64>,
+    /// The number of rows at the beginning.
+    pub sizes: Vec<usize>,
+    /// The sum over the rows of the density at which they leave the cluster, or at which it ends,
+    /// less the density at which it begins. It is infinite when a row leaves at an infinite one.
+    pub stabilities: Vec<f64>,
+    /// For each row the last cluster that it is in, and the density at which it leaves that one.
+    pub last: Vec<usize>,
+    pub leaves: Vec<f64>,
+}
+
+/// The tree of a linkage whose heights are not negative. `Error::Domain` when `least` is below 2.
+pub fn condensed(l: &Linkage, least: usize) -> Result<Condensed, Error>
+    uses alloc;
+
+/// The clusters with the largest sum of stabilities such that no row is in two of them (excess
+/// of mass). Going up from the clusters without children, a cluster takes the place of the best
+/// choice below it unless that has a larger sum. The sum counts as larger when it exceeds the
+/// stability by more than 2^-40 of it, so that rounding does not decide between equal ones.
+///
+/// Cluster 0 can be chosen only if `whole` holds. Otherwise there are no clusters when it has no
+/// children.
+pub fn chosen(t: &Condensed, whole: bool) -> Result<Vec<bool>, Error>
+    uses alloc;
+
+/// Clusters of rows, and how strongly each row belongs to its cluster.
+pub struct Belonging {
+    pub clusters: Clusters,
+    /// The density at which the row leaves its cluster over the density at which the cluster
+    /// ends, from 0 to 1. It is 1 for the rows that stay to the end and 0 for noise. In a cluster that
+    /// ends at an infinite density, which has `least` or more equal rows, all other rows have 0.
+    pub strengths: Vec<f64>,
+    /// The number of each cluster in the tree.
+    pub numbers: Vec<usize>,
+}
+
+/// The rows of the clusters that `choice` marks. A row belongs to the marked cluster that it is in at
+/// any density, and to none otherwise. Clusters are numbered by their lowest rows.
+pub fn belonging(t: &Condensed, choice: &[bool]) -> Result<Belonging, Error>
+    uses alloc;

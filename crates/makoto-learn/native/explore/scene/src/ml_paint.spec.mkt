@@ -1,0 +1,125 @@
+/// An sRGB colour with opacity. Components run from 0 to 1, and `a` 0 is transparent.
+#[derive(Copy)]
+pub struct Rgba {
+    pub r: f64,
+    pub g: f64,
+    pub b: f64,
+    pub a: f64,
+}
+
+/// Which points a path surrounds: those with a winding number other than zero, or an odd one.
+#[derive(Copy)]
+pub enum Rule {
+    NonZero,
+    EvenOdd,
+}
+
+#[derive(Copy)]
+pub struct Fill {
+    pub color: Rgba,
+    pub rule: Rule,
+}
+
+/// The end of an open line and of a dash.
+#[derive(Copy)]
+pub enum Cap {
+    Butt,
+    Round,
+    Square,
+}
+
+/// The corner between two segments.
+#[derive(Copy)]
+pub enum Join {
+    Miter,
+    Round,
+    Bevel,
+}
+
+/// The first `count` lengths are a dash, a gap, a dash and so on, repeated along the line. An
+/// odd count changes the parts of dash and gap at each repetition. The line begins `phase`
+/// points into the pattern. A count of 0 is a solid line.
+#[derive(Copy)]
+pub struct Dash {
+    pub lengths: [f64; 6],
+    pub count: usize,
+    pub phase: f64,
+}
+
+#[derive(Copy)]
+pub struct Stroke {
+    pub color: Rgba,
+    /// In points of the coordinates in which the path is given. A line of width 0 is not drawn.
+    pub width: f64,
+    pub cap: Cap,
+    pub join: Join,
+    /// A corner of `Join::Miter` whose point is longer than this many line widths is beveled.
+    pub miter: f64,
+    pub dash: Dash,
+}
+
+/// How a path is painted: the inside first and then the line over it, each with its own
+/// opacity, so that a translucent line shows the inner half of its width over the fill.
+#[derive(Copy)]
+pub struct Style {
+    pub fill: Option<Fill>,
+    pub stroke: Option<Stroke>,
+}
+
+/// An opaque colour from components between 0 and 1.
+pub fn rgb(r: f64, g: f64, b: f64) -> Rgba
+    ensures result.r == r && result.g == g && result.b == b;
+
+/// An opaque colour from the usual number for a web page, as in `0x0072B2`. Bits above the
+/// lowest 24 are ignored.
+pub fn hex(code: u32) -> Rgba;
+
+/// An opaque grey, 0 for black to 1 for white, in the sRGB scale and not in lightness.
+pub fn grey(level: f64) -> Rgba
+    ensures result.r == level && result.g == level && result.b == level;
+
+/// `color` with the opacity `a`.
+pub fn faded(color: Rgba, a: f64) -> Rgba
+    ensures result.r == color.r && result.g == color.g && result.b == color.b && result.a == a;
+
+/// A solid line with butt ends and mitered corners up to a miter limit of 4.
+pub fn pen(color: Rgba, width: f64) -> Stroke
+    ensures result.color == color && result.width == width;
+
+/// A solid line.
+pub fn solid() -> Dash
+    ensures result.count == 0;
+
+/// A pattern of at most six lengths. Further ones are ignored.
+pub fn dashed(lengths: &[f64], phase: f64) -> Dash
+    ensures result.count <= 6 && result.count <= lengths.len()
+    ensures lengths.len() <= 6 ==> result.count == lengths.len();
+
+/// Only a fill, by the nonzero rule.
+pub fn fill(color: Rgba) -> Style
+    ensures result.stroke == None;
+
+/// Only a line, drawn by `pen(color, width)`.
+pub fn stroke(color: Rgba, width: f64) -> Style
+    ensures result.fill == None;
+
+/// Only a line.
+pub fn line(with: Stroke) -> Style
+    ensures result.fill == None && result.stroke == Some(with);
+
+/// A fill by the nonzero rule and a line over it.
+pub fn outlined(inside: Rgba, with: Stroke) -> Style
+    ensures result.stroke == Some(with);
+
+/// The style as a scene stores it, or `None` if a number in it is NaN, infinite or, where that
+/// has no meaning, negative. Components of colours are brought into 0 to 1. What cannot be seen
+/// is left out: paint of opacity 0, a line of width 0. A miter limit below 1 becomes 1, a dash
+/// pattern of total length below 0.001 a solid line, and a phase the equal one within the first
+/// repetition.
+pub fn cleaned(style: Style) -> Option<Style>;
+
+/// `color` with every component between 0 and 1, or `None` if one is NaN.
+pub fn clamped(color: Rgba) -> Option<Rgba>;
+
+/// Whether two styles have the same numbers and choices.
+pub fn same(a: &Style, b: &Style) -> bool;

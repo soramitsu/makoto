@@ -1,0 +1,169 @@
+use ml_infer::{Alternative, Effect, Kind, Reference, blank, check_options, left_out, options};
+use ml_infer_counts::wide;
+use ml_infer_tail::{normal, put};
+use ml_normal::sf_quantile;
+use ml_stats_sums::{ZERO, difference, number, plain};
+use ml_sum::{Pair, pair_add, pair_div, pair_mul, pair_sqrt};
+
+const LIMIT: usize = 0x100000000;
+
+fn sum_of(p: Pair) -> f64 {
+    p.hi + p.lo
+}
+
+fn read(v: &[usize], i: usize) -> u128 {
+    if i < v.len() { v[i] as% u128 } else { 0 }
+}
+
+fn distance(apart: Distance, i: usize, j: usize) -> u128 {
+    let d = (if i > j { i -% j } else { j -% i }) as% u128;
+    match apart {
+        Distance::Equal => if d == 0 { 0 } else { 1 },
+        Distance::Linear => d,
+        Distance::Squared => d *% d,
+    }
+}
+
+/// The sum of the distances from category `i` to those of the other rater's units.
+fn from_totals(totals: &[usize], apart: Distance, i: usize) -> u128 {
+    let mut s: u128 = 0;
+    for j in 0..totals.len() {
+        s = s +% distance(apart, i, j) *% (totals[j] as% u128);
+    }
+    s
+}
+
+/// `seen` is the sum of the distances over the units, and `chance` the one over all pairs of a unit
+/// of the first rater and one of the second.
+struct Distances {
+    seen: u128,
+    chance: u128,
+}
+
+fn distances(t: &Contingency, apart: Distance) -> Distances {
+    let mut d = Distances { seen: 0, chance: 0 };
+    for i in 0..t.rows {
+        d.chance = d.chance +% read(&t.row_totals, i) *% from_totals(&t.col_totals, apart, i);
+        for j in 0..t.cols {
+            d.seen = d.seen +% distance(apart, i, j) *% read(&t.counts, i *% t.cols +% j);
+        }
+    }
+    d
+}
+
+/// The variance of kappa, or with `chance` the one for independent raters.
+///
+/// With the mean distances `o` over the units and `e` over the pairs, kappa is `1 - o / e`. One more
+/// unit with the categories `i` and `j` changes it, apart from a constant and in the first order, by
+/// `(o (r + c) / e - v) / e` for its distance `v` and the mean distances `r` from `i` and `c` from
+/// `j` to the units of the other rater. The mean of this is `o / e`.
+fn variance(t: &Contingency, apart: Distance, d: &Distances, chance: bool) -> Pair {
+    let n = number(t.used);
+    let e = pair_div(wide(d.chance), pair_mul(n, n));
+    let o = if chance { e } else { pair_div(wide(d.seen), n) };
+    let ratio = pair_div(o, e);
+    let mut sum = ZERO;
+    for i in 0..t.rows {
+        let r = from_totals(&t.col_totals, apart, i);
+        for j in 0..t.cols {
+            let share = if chance {
+                pair_div(wide(read(&t.row_totals, i) *% read(&t.col_totals, j)), pair_mul(n, n))
+            } else {
+                pair_div(wide(read(&t.counts, i *% t.cols +% j)), n)
+            };
+            if share.hi > 0.0 {
+                let c = from_totals(&t.row_totals, apart, j);
+                let both = pair_div(wide(r +% c), n);
+                let part = difference(pair_mul(ratio, both), wide(distance(apart, i, j)));
+                let far = difference(pair_div(part, e), ratio);
+                sum = pair_add(sum, pair_mul(share, pair_mul(far, far)));
+            }
+        }
+    }
+    pair_div(sum, n)
+}
+
+/// The number of totals that are not 0.
+fn several(totals: &[usize]) -> usize {
+    let mut n: usize = 0;
+    for i in 0..totals.len() {
+        if totals[i] > 0 {
+            n = n +% 1;
+        }
+    }
+    n
+}
+
+fn consistent(t: &Contingency) -> bool {
+    if t.rows != t.cols || t.row_totals.len() != t.rows || t.col_totals.len() != t.cols {
+        return false;
+    }
+    let mut all: usize = 0;
+    for i in 0..t.rows {
+        let mut row: usize = 0;
+        let mut column: usize = 0;
+        for j in 0..t.cols {
+            row = row +% (read(&t.counts, i *% t.cols +% j) as% usize);
+            column = column +% (read(&t.counts, j *% t.cols +% i) as% usize);
+        }
+        if row != t.row_totals[i] || (i < t.col_totals.len() && column != t.col_totals[i]) {
+            return false;
+        }
+        all = all +% row;
+    }
+    all == t.used
+}
+
+pub fn kappa(t: &Contingency, apart: Distance, o: Options) -> Result<Test, Error> {
+    let mut kept = options();
+    kept.alternative = o.alternative;
+    kept.level = o.level;
+    check_options(kept)?;
+    if t.rows > 1000 || t.used >= LIMIT {
+        return Err(Error::Limit);
+    }
+    if !consistent(&t) {
+        return Err(Error::Shape);
+    }
+    let d = distances(&t, apart);
+    if several(&t.row_totals) < 2 || several(&t.col_totals) < 2 || d.chance == 0 {
+        return Err(Error::Domain);
+    }
+    let of_units = pair_mul(wide(d.seen), number(t.used));
+    let k = pair_div(difference(wide(d.chance), of_units), wide(d.chance));
+    let z = pair_div(k, pair_sqrt(variance(&t, apart, &d, true)));
+    let own = variance(&t, apart, &d, false);
+    let error = if own.hi > 0.0 { pair_sqrt(own) } else { ZERO };
+    let half = pair_mul(error, plain(sf_quantile(left_out(kept))));
+    let weighted = match apart {
+        Distance::Equal => false,
+        _ => true,
+    };
+    let mut r = blank(if weighted { Kind::WeightedKappa } else { Kind::Kappa }, kept);
+    r.reference = Reference::Normal;
+    r.statistic = sum_of(z) + 0.0;
+    put(&mut r, normal(z, o.alternative));
+    r.effect = sum_of(k) + 0.0;
+    r.effect_kind = if weighted { Effect::WeightedKappa } else { Effect::Kappa };
+    r.estimate = r.effect;
+    r.low = -1.0;
+    r.high = 1.0;
+    match o.alternative {
+        Alternative::Less => {}
+        _ => {
+            let end = sum_of(difference(k, half));
+            r.low = if end > -1.0 { end } else { -1.0 };
+        }
+    }
+    match o.alternative {
+        Alternative::Greater => {}
+        _ => {
+            let end = sum_of(pair_add(k, half));
+            r.high = if end < 1.0 { end } else { 1.0 };
+        }
+    }
+    r.first = t.used;
+    r.groups = t.rows;
+    r.missing = t.missing;
+    Ok(r)
+}

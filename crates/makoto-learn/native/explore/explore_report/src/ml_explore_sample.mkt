@@ -1,0 +1,119 @@
+use ml_buffer::Buffer;
+use ml_random::{Rng, below, next, seeded};
+
+/// A uniform number from 0 to 1.
+fn uniform(r: &mut Rng) -> f64 {
+    let x = next(&mut r);
+    (x >> 11) as% f64 / 9007199254740992.0
+}
+
+/// A number near the normal distribution, from twelve uniform ones.
+fn bell(r: &mut Rng) -> f64 {
+    let mut s: f64 = -6.0;
+    for i in 0..12usize {
+        let u = uniform(&mut r);
+        s = s + u;
+    }
+    s
+}
+
+/// Append a number with the given decimals.
+fn fixed(b: &mut Buffer, x: f64, places: usize)
+    uses alloc
+{
+    let mut scale: u64 = 1;
+    for i in 0..places {
+        scale = scale *% 10;
+    }
+    let size = (f64_abs(x) * (scale as% f64) + 0.5) as% u64;
+    if x < 0.0 && size > 0 {
+        b.byte(45);
+    }
+    if scale > 0 {
+        b.uint(size / scale);
+        if places > 0 {
+            b.byte(46);
+            let mut unit = scale / 10;
+            for i in 0..places {
+                if unit > 0 {
+                    b.byte(48 + (size / unit % 10) as u8);
+                    unit = unit / 10;
+                }
+            }
+        }
+    }
+}
+
+pub fn sample(plots: usize) -> Result<Vec<u8>, Error> {
+    let mut b = Buffer::new();
+    b.text("plot,planted,variety,temperature,rain_mm,rain_cm,soil_ph,pests,yield_kg,loss_kg\n");
+    let mut r = seeded(2024);
+    for i in 0..plots {
+        row(&mut b, &mut r, i);
+    }
+    let v = b.finish()?;
+    if v.len() == 0 {
+        return Err(Error::Memory);
+    }
+    Ok(v)
+}
+
+fn row(b: &mut Buffer, r: &mut Rng, i: usize)
+    uses alloc
+{
+    b.text("P");
+    b.uint(1001 +% i as u64);
+    let month = below(&mut r, 3);
+    b.text(",2024-0");
+    b.uint(3 +% month);
+    b.text("-");
+    let day = below(&mut r, 20);
+    b.uint(10 +% day);
+    b.byte(44);
+    let u = uniform(&mut r);
+    let mut shift: f64 = 0.0;
+    if u < 0.4 {
+        b.text("Amber");
+    } else if u < 0.7 {
+        b.text("Birch");
+        shift = 4.0;
+    } else if u < 0.9 {
+        b.text("Cedar");
+        shift = 8.0;
+    } else {
+        b.text("Dune");
+        shift = -3.0;
+    }
+    b.byte(44);
+    let warm = bell(&mut r);
+    fixed(&mut b, 18.0 + 4.0 * warm, 1);
+    b.byte(44);
+    let wet = bell(&mut r);
+    let tenths = (600.0 + 150.0 * wet) as% i64;
+    let least: i64 = if tenths < 50 { 50 } else { tenths };
+    let rain = least as% f64 / 10.0;
+    fixed(&mut b, rain, 1);
+    b.byte(44);
+    fixed(&mut b, rain / 10.0, 2);
+    b.byte(44);
+    let gone = uniform(&mut r);
+    let acid = bell(&mut r);
+    if gone > (if rain > 68.0 { 0.45 } else { 0.05 }) {
+        fixed(&mut b, 6.5 + 0.4 * acid, 2);
+    }
+    b.byte(44);
+    let some = bell(&mut r);
+    let pests = 5.0 + 6.0 * warm * warm + 2.0 * some;
+    fixed(&mut b, if pests > 0.0 { pests } else { 0.0 }, 0);
+    b.byte(44);
+    let luck = bell(&mut r);
+    fixed(&mut b, 30.0 + 0.25 * (rain - 60.0) + shift + 2.5 * luck, 1);
+    b.byte(44);
+    let lost = bell(&mut r);
+    let mut loss = f64_abs(1.5 + 0.5 * lost);
+    if i == 57 || i == 130 || i == 201 {
+        loss = 40.0 + i as% f64 / 10.0;
+    }
+    fixed(&mut b, loss, 2);
+    b.byte(10);
+}

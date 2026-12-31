@@ -1,0 +1,432 @@
+mod hostile;
+mod lent;
+mod ml_buffer;
+mod ml_check;
+mod ml_error;
+mod ml_files;
+mod ml_float_format;
+mod ml_font_encoding;
+mod ml_font_face;
+mod ml_fontfile;
+mod ml_fontfile_characters;
+mod ml_fontfile_container;
+mod ml_fontfile_seal;
+mod ml_geometry;
+mod ml_label;
+mod ml_label_fonts;
+mod ml_markup;
+mod ml_paint;
+mod ml_path;
+mod ml_pdf;
+mod ml_random;
+mod ml_samples;
+mod ml_scene;
+mod ml_text;
+mod ml_tikz;
+mod ml_tikz_label;
+mod ml_tikz_writer;
+mod ml_vec;
+
+use hostile::{Sheet, anchors, pairs, random, signs, singles};
+use lent::{alone, invented, lent};
+use ml_buffer::Buffer;
+use ml_check::Report;
+use ml_error::{Error, status};
+use ml_files::{argument, write_file};
+use ml_float_format::coordinate;
+use ml_font_face::Face;
+use ml_geometry::{level, point, rect, shifted, unmoved};
+use ml_label::{Anchor, Baseline, plain};
+use ml_paint::{Rule, grey, stroke};
+use ml_path::Path;
+use ml_scene::{Image, Lost, Pixels, Scene};
+use ml_text::equal;
+use ml_tikz::{Files, Options, document, document_in, font_lines, options, write, write_in};
+use ml_tikz_label::holds;
+use ml_vec::copied;
+
+/// Write every scene of `ml_samples`, and scenes of difficult labels, into the folder that
+/// argument 1 names. For each there is the figure `NAME.tex`, a document of its own
+/// `NAME-doc.tex`, the images, and `NAME-ref.pdf` by the PDF writer. `index.txt` has a line for
+/// each: the name, the sides of the page, the two amounts of memory, and the losses as the
+/// letters o, g and s. `verify.py` gives them to LaTeX.
+fn main() -> u8
+    uses io, env, fs, alloc
+{
+    let mut r = Report::new();
+    let given = argument(1);
+    let folder = match given {
+        Ok(v) => v,
+        Err(e) => {
+            return stop(e);
+        }
+    };
+    let done = all(&mut r, &folder);
+    if let Err(e) = done {
+        return stop(e);
+    }
+    r.finish()
+}
+
+fn stop(e: Error) -> u8
+    uses io
+{
+    print_str("error ");
+    print_uint(status(e) as u64);
+    println();
+    status(e)
+}
+
+fn all(r: &mut Report, folder: &[u8]) -> Result<(), Error>
+    uses io, fs, alloc
+{
+    let mut index = Buffer::new();
+    for i in 0..ml_samples::COUNT {
+        let mut name = Buffer::new();
+        ml_samples::put_name(&mut name, i);
+        let scene = ml_samples::build(i)?;
+        samples(&mut r, &folder, &name.data, &scene, i, &mut index)?;
+    }
+    sheets(&mut r, &folder, &mut index)?;
+    let text = index.finish()?;
+    save(&folder, "index", ".txt", &text)?;
+    choices(&mut r, &folder)?;
+    faults(&mut r)?;
+    loans(&mut r, &folder)?;
+    heavy(&mut r, &folder)
+}
+
+fn save(folder: &[u8], name: &[u8], ending: &[u8], bytes: &[u8]) -> Result<(), Error>
+    uses fs, alloc
+{
+    let mut b = Buffer::new();
+    b.text(&folder);
+    b.byte(47);
+    b.text(&name);
+    b.text(&ending);
+    let path = b.finish()?;
+    let n = write_file(&path, &bytes)?;
+    Ok(())
+}
+
+fn save_images(folder: &[u8], f: &Files) -> Result<(), Error>
+    uses fs, alloc
+{
+    for i in 0..f.pictures.len() {
+        save(&folder, &f.pictures[i].name, "", &f.pictures[i].bytes)?;
+    }
+    Ok(())
+}
+
+fn named(name: &[u8]) -> Result<Options, Error>
+    uses alloc
+{
+    let mut o = options()?;
+    o.name = copied::<u8>(&name)?;
+    o.postscript = true;
+    Ok(o)
+}
+
+fn put_line(b: &mut Buffer, name: &[u8], scene: &Scene, f: &Files)
+    uses alloc
+{
+    b.text(&name);
+    b.byte(32);
+    let page = scene.page();
+    coordinate(&mut b, f64_to_bits(page.width), 6);
+    b.byte(32);
+    coordinate(&mut b, f64_to_bits(page.height), 6);
+    b.byte(32);
+    b.uint(f.pdftex);
+    b.byte(32);
+    b.uint(f.xetex);
+    b.text(" -");
+    for i in 0..f.lost.len() {
+        b.byte(
+            match f.lost[i].what {
+                Lost::Opacity => 111,
+                Lost::Glyph => 103,
+                Lost::Smoothing => 115,
+            },
+        );
+    }
+    b.byte(10);
+}
+
+/// The files of one scene. The same scene gives the same files.
+fn draw(r: &mut Report, folder: &[u8], name: &[u8], scene: &Scene, index: &mut Buffer) -> Result<
+    Files,
+    Error,
+>
+    uses io, fs, alloc
+{
+    let o = named(&name)?;
+    let f = write(&scene, &o)?;
+    let again = write(&scene, &o)?;
+    r.expect("equal files", equal(&f.text, &again.text));
+    save(&folder, &name, ".tex", &f.text)?;
+    save_images(&folder, &f)?;
+    let none: [u8; 0] = [];
+    let d = document(&scene, &none, &o)?;
+    save(&folder, &name, "-doc.tex", &d.text)?;
+    let choice = ml_pdf::options();
+    let reference = ml_pdf::write(&scene, &choice)?;
+    save(&folder, &name, "-ref.pdf", &reference.bytes)?;
+    put_line(&mut index, &name, &scene, &f);
+    Ok(f)
+}
+
+fn samples(
+    r: &mut Report,
+    folder: &[u8],
+    name: &[u8],
+    scene: &Scene,
+    n: usize,
+    index: &mut Buffer,
+) -> Result<(), Error>
+    uses io, fs, alloc
+{
+    let f = draw(&mut r, &folder, &name, &scene, &mut index)?;
+    // The images of the scenes that have any, each as PNG and as EPS.
+    let images: usize = match n {
+        5 => 6,
+        _ => f.pictures.len(),
+    };
+    r.expect("the images", f.pictures.len() == images);
+    for i in 0..f.lost.len() {
+        r.expect(
+            "the kind of a loss",
+            match f.lost[i].what {
+                Lost::Glyph => n == 3,
+                Lost::Smoothing => n != 3,
+                Lost::Opacity => f.pictures.len() > 0,
+            },
+        );
+    }
+    Ok(())
+}
+
+/// Scenes of labels whose characters are known. `NAME.txt` has them, a line for each label.
+fn sheets(r: &mut Report, folder: &[u8], index: &mut Buffer) -> Result<(), Error>
+    uses io, fs, alloc
+{
+    let one = singles()?;
+    sheet(&mut r, &folder, "singles", &one, &mut index)?;
+    let two = pairs()?;
+    sheet(&mut r, &folder, "pairs", &two, &mut index)?;
+    let all = signs()?;
+    sheet(&mut r, &folder, "signs", &all, &mut index)?;
+    let many = random(2000)?;
+    sheet(&mut r, &folder, "random", &many, &mut index)?;
+    let turned = anchors()?;
+    sheet(&mut r, &folder, "anchors", &turned, &mut index)
+}
+
+fn sheet(r: &mut Report, folder: &[u8], name: &[u8], s: &Sheet, index: &mut Buffer) -> Result<
+    (),
+    Error,
+>
+    uses io, fs, alloc
+{
+    r.expect("no fault", s.scene.fault() == None);
+    let f = draw(&mut r, &folder, &name, &s.scene, &mut index)?;
+    r.expect("every character has LaTeX", f.lost.len() == 0);
+    save(&folder, &name, ".txt", &s.text)
+}
+
+fn is_error(done: &Result<Files, Error>, e: Error) -> bool {
+    match done {
+        Ok(_) => false,
+        Err(x) => x == e,
+    }
+}
+
+/// Every option once.
+fn choices(r: &mut Report, folder: &[u8]) -> Result<(), Error>
+    uses io, fs, alloc
+{
+    // Labels in the sizes of the document, and labels that do not shrink.
+    let texts = ml_samples::build(3)?;
+    let mut o = named("texts")?;
+    o.document_sizes = true;
+    let sized = write(&texts, &o)?;
+    save(&folder, "texts", "-sizes.tex", &sized.text)?;
+    o.document_sizes = false;
+    o.fit = false;
+    let free = write(&texts, &o)?;
+    save(&folder, "texts", "-free.tex", &free.text)?;
+    // Characters that only a font of the document has.
+    let mut s = Scene::new(200.0, 40.0);
+    let l = plain(Face::Helvetica, 10.0, "Жизнь ﬀ", false)?;
+    s.label(&l, point(10.0, 15.0), Anchor::Left, Baseline::Base, level(), grey(0.0));
+    let mut raw = named("raw")?;
+    let marked = write(&s, &raw)?;
+    r.expect("a loss for a label", marked.lost.len() == 1);
+    raw.raw = true;
+    let kept = write(&s, &raw)?;
+    r.expect("the loss is still there", kept.lost.len() == 1);
+    save(&folder, "raw", ".tex", &kept.text)?;
+    // Images in a directory that the caller names.
+    let pictures = ml_samples::build(16)?;
+    let mut o = named("Fig. 2_b")?;
+    o.folder = copied::<u8>("figures/")?;
+    o.postscript = false;
+    let f = write(&pictures, &o)?;
+    save(&folder, "elsewhere", ".tex", &f.text)?;
+    r.expect("a plain name", f.pictures.len() == 9 && equal(&f.pictures[0].name, "Fig--2-b-1.png"));
+    save_images(&folder, &f)?;
+    o.folder = copied::<u8>("a%b/")?;
+    let refused = write(&pictures, &o);
+    r.expect("a folder that LaTeX cannot read", is_error(&refused, Error::Format(1)));
+    Ok(())
+}
+
+/// A scene with a fault never becomes a file.
+fn faults(r: &mut Report) -> Result<(), Error>
+    uses io, alloc
+{
+    let o = options()?;
+    let wide = Scene::new(0.0 / 0.0, 10.0);
+    let a = write(&wide, &o);
+    r.expect("a page without a width", is_error(&a, Error::Domain));
+    let mut open = Scene::new(10.0, 10.0);
+    open.begin(shifted(1.0, 1.0), 1.0);
+    let b = write(&open, &o);
+    r.expect("a group without an end", is_error(&b, Error::Shape));
+    Ok(())
+}
+
+/// Text in loaded fonts. `lent.txt` has the characters of the labels in `lent.tex`.
+fn loans(r: &mut Report, folder: &[u8]) -> Result<(), Error>
+    uses io, fs, alloc
+{
+    let fonts = invented(7)?;
+    let mut words: Vec<u8> = vec_new();
+    let s = lent(&fonts, &mut words)?;
+    let o = named("lent")?;
+    let without = write(&s, &o);
+    r.expect("loaded fonts that are not lent", is_error(&without, Error::Domain));
+    let most = invented(6)?;
+    let few = write_in(&s, &most, &o);
+    r.expect("a list without the last font", is_error(&few, Error::Domain));
+    let mut hidden = Scene::new(50.0, 20.0);
+    let nothing = Path::new();
+    hidden.begin_clip(unmoved(), 1.0, &nothing, Rule::NonZero);
+    let l = alone(&fonts, 0, "nobody sees it")?;
+    hidden.label(&l, point(1.0, 5.0), Anchor::Left, Baseline::Base, level(), grey(0.0));
+    hidden.end();
+    let unseen = write(&hidden, &o);
+    r.expect("a font of a label that nothing shows", is_error(&unseen, Error::Domain));
+
+    let f = write_in(&s, &fonts, &o)?;
+    let again = write_in(&s, &fonts, &o)?;
+    r.expect("equal files with fonts", equal(&f.text, &again.text));
+    r.expect("nothing is lost with fonts", f.lost.len() == 0);
+    // Four labels of one run, six runs, four runs, and three labels of one.
+    r.expect("a record for each run", f.named.len() == 17);
+    let mut characters: usize = 0;
+    let mut fixed: usize = 0;
+    for i in 0..f.named.len() {
+        characters = characters +% f.named[i].characters;
+        if f.named[i].face == Face::Courier {
+            fixed = fixed +% f.named[i].characters;
+        }
+    }
+    r.expect("their characters", characters == 4 * 24 + 29 + 10 + 9 + 5 + 8);
+    r.expect("the face whose place a font takes", fixed == 9);
+    r.expect("the regular font", holds(&f.text, "\\makotofontA{}Dose"));
+    r.expect("the bold font", holds(&f.text, "\\makotofontA\\bfseries{}Dose"));
+    r.expect("the italic font", holds(&f.text, "\\makotofontA\\itshape{}Dose"));
+    r.expect("the bold italic font", holds(&f.text, "\\makotofontA\\bfseries\\itshape{}Dose"));
+    r.expect("a bold word", holds(&f.text, "\\textbf{bold}"));
+    r.expect("a second font in a label", holds(&f.text, "{\\makotofontA{}\\textbf{"));
+    r.expect("a font in the place of Courier", holds(&f.text, "\\makotofontC{}ACGT"));
+    r.expect("whose stand-in is a typewriter", holds(&f.text, "\\def\\makotofontC{\\ttfamily}"));
+    r.expect("no font in the place of Times", holds(&f.text, "\\itshape{}Times"));
+    r.expect("a sign with its number", holds(&f.text, "\\mlv{2264}{$\\leq$}"));
+    r.expect(
+        "the names of the fonts",
+        holds(
+            &f.text,
+            "% \\newfontfamily\\makotofontA{TeXGyreHeros-Regular}[BoldFont=TeXGyreHeros-Bold,ItalicFont=",
+        ),
+    );
+    r.expect("a name that LaTeX would not read", !holds(&f.text, "No}Name"));
+    save(&folder, "lent", ".tex", &f.text)?;
+    save(&folder, "lent", ".txt", &words)?;
+    let lines = font_lines(&fonts)?;
+    r.expect("a preamble without that name", !holds(&lines, "No}Name"));
+    let d = document_in(&s, &fonts, &lines, &o)?;
+    save(&folder, "lent", "-doc.tex", &d.text)?;
+    whole(&mut r)?;
+    unused(&mut r)
+}
+
+/// A family that takes the place of all three standard ones is no typewriter face.
+fn whole(r: &mut Report) -> Result<(), Error>
+    uses io, alloc
+{
+    let mut fonts = invented(1)?;
+    if fonts.len() > 0 {
+        fonts[0].instead = [true; 12];
+    }
+    let mut s = Scene::new(50.0, 20.0);
+    let l = alone(&fonts, 0, "Dose")?;
+    s.label(&l, point(1.0, 5.0), Anchor::Left, Baseline::Base, level(), grey(0.0));
+    let o = named("whole")?;
+    let f = write_in(&s, &fonts, &o)?;
+    r.expect(
+        "the font of the document for a family of all",
+        holds(&f.text, "\\def\\makotofontA{}"),
+    );
+    Ok(())
+}
+
+/// Fonts that no label uses change nothing.
+fn unused(r: &mut Report) -> Result<(), Error>
+    uses io, alloc
+{
+    let fonts = invented(5)?;
+    let o = named("unused")?;
+    let mut same = true;
+    for i in 0..ml_samples::COUNT {
+        let scene = ml_samples::build(i)?;
+        let without = write(&scene, &o)?;
+        let with = write_in(&scene, &fonts, &o)?;
+        same = same && equal(&without.text, &with.text);
+    }
+    r.expect("the same files with fonts that no label uses", same);
+    Ok(())
+}
+
+/// A line of `n` points, which cannot be divided.
+fn long_line(n: usize) -> Result<Scene, Error>
+    uses alloc
+{
+    let mut s = Scene::new(252.0, 187.0);
+    let mut p = Path::new();
+    p.move_to(0.0, 90.0);
+    for i in 0..n {
+        let x = i as% f64 / n as% f64 * 252.0;
+        p.line_to(x, 90.0 + 80.0 * (x * 37.0 - f64_floor(x * 37.0)));
+    }
+    s.draw(&p, stroke(grey(0.0), 0.2));
+    Ok(s)
+}
+
+/// Lines on both sides of what pdfTeX can hold.
+fn heavy(r: &mut Report, folder: &[u8]) -> Result<(), Error>
+    uses io, fs, alloc
+{
+    let mut o = named("heavy")?;
+    let small = long_line(100000)?;
+    let f = write(&small, &o)?;
+    save(&folder, "line-100000", ".tex", &f.text)?;
+    let large = long_line(300000)?;
+    let refused = write(&large, &o);
+    r.expect("a line that pdfTeX cannot hold", is_error(&refused, Error::Limit));
+    o.heavy = true;
+    let g = write(&large, &o)?;
+    r.expect("the memory is told", g.pdftex > ml_tikz::MEMORY);
+    save(&folder, "line-300000", ".tex", &g.text)
+}

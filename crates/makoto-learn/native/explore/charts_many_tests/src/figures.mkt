@@ -1,0 +1,232 @@
+use ml_charts_correlations::{correlation_map, correlation_options};
+use ml_charts_data::{Levels, Numbers, numbers};
+use ml_charts_missing::{Holes, missing_map, missing_options, missing_together};
+use ml_charts_parallel::{parallel, parallel_by, parallel_options};
+use ml_charts_record::{record_codes, record_numbers};
+use ml_charts_ridges::{ridge_options, ridges};
+use ml_charts_samples::{holed, listed, random_levels, random_numbers, shape};
+use ml_charts_scatters::{scatters, scatters_by, scatters_options};
+use ml_draw::{normal, uniform};
+use ml_random::{Rng, seeded};
+use ml_stats_products::Measure;
+use ml_vec::{copied, push};
+
+/// The parts of a text between `|`.
+fn parted(names: &[u8]) -> Result<Vec<Vec<u8>>, Error>
+    uses alloc
+{
+    let parts = ml_text::split(&names, 124)?;
+    let mut all: Vec<Vec<u8>> = vec_new();
+    for i in 0..parts.len() {
+        if i < parts.len() {
+            let p = parts[i];
+            if p.start <= p.end && p.end <= names.len() {
+                let own = copied::<u8>(&names[p.start..p.end])?;
+                push(&mut all, own)?;
+            }
+        }
+    }
+    Ok(all)
+}
+
+/// Variables that share two hidden ones, with a step for each level and missing values in every third one.
+fn table(names: &[Vec<u8>], rows: usize, codes: &[usize], b: &mut Buffer) -> Result<
+    Vec<Numbers>,
+    Error,
+>
+    uses alloc
+{
+    let first = shape(0, rows, 71)?;
+    let second = shape(0, rows, 72)?;
+    let mut out: Vec<Numbers> = vec_new();
+    let mut g: Rng = seeded(73);
+    for j in 0..names.len() {
+        let u = uniform(&mut g);
+        let v = uniform(&mut g);
+        let w = uniform(&mut g);
+        let mut xs: Vec<f64> = vec_new();
+        for i in 0..rows {
+            let z = normal(&mut g);
+            let step = if i < codes.len() { codes[i] as% f64 } else { 0.0 };
+            let f1 = if i < first.len() { (first[i] - 170.0) / 9.0 } else { 0.0 };
+            let f2 = if i < second.len() { (second[i] - 170.0) / 9.0 } else { 0.0 };
+            let at = 2.4 * (u - 0.5) * f1 + 2.0 * (v - 0.5) * f2 + 0.5 * z + 1.6 * (w - 0.3) * step;
+            push(&mut xs, if j % 5 == 4 { ml_exp::exp(1.7 * at) } else { 10.0 * j as% f64 + at })?;
+        }
+        let own = holed(&xs, if j % 3 == 2 { 15 } else { 0 }, 74 +% j as u64)?;
+        record_numbers(&mut b, "x", &own);
+        push(&mut out, numbers(&names[j], &own)?)?;
+    }
+    Ok(out)
+}
+
+fn body(rows: usize, b: &mut Buffer) -> Result<Vec<Numbers>, Error>
+    uses alloc
+{
+    let names = parted(
+        "Bill length (mm)|Bill depth (mm)|Flipper length (mm)|Body mass (g)|Clutch size",
+    )?;
+    let none: Vec<usize> = vec_new();
+    table(&names, rows, &none, &mut b)
+}
+
+/// Variables with short made-up names.
+fn many(count: usize, rows: usize, b: &mut Buffer) -> Result<Vec<Numbers>, Error>
+    uses alloc
+{
+    let mut names: Vec<Vec<u8>> = vec_new();
+    for j in 0..count {
+        let mut n = Buffer::new();
+        n.text("gene_");
+        n.uint(1000 +% 37 *% j as u64);
+        push(&mut names, n.finish()?)?;
+    }
+    let none: Vec<usize> = vec_new();
+    table(&names, rows, &none, &mut b)
+}
+
+fn species(rows: usize, b: &mut Buffer) -> Result<Levels, Error>
+    uses alloc
+{
+    let l = listed("Species", "Adelie|Chinstrap|Gentoo", rows, 40, 75)?;
+    record_codes(&mut b, "codes", &l.codes);
+    Ok(l)
+}
+
+fn with_species(rows: usize, b: &mut Buffer) -> Result<Vec<Numbers>, Error>
+    uses alloc
+{
+    let l = listed("Species", "Adelie|Chinstrap|Gentoo", rows, 40, 75)?;
+    let names = parted("Bill length (mm)|Bill depth (mm)|Flipper length (mm)|Body mass (g)")?;
+    table(&names, rows, &l.codes, &mut b)
+}
+
+/// Missing values of which some go together, and some come from a row on.
+fn holes(cols: usize, rows: usize, b: &mut Buffer) -> Result<Holes, Error>
+    uses alloc
+{
+    let mut names: Vec<Vec<u8>> = vec_new();
+    let mut g: Rng = seeded(81);
+    let mut gaps: Vec<bool> = vec_new();
+    let mut codes: Vec<usize> = vec_new();
+    for j in 0..cols {
+        let x = random_numbers(0, 300 +% j as u64)?;
+        push(&mut names, copied::<u8>(&x.name)?)?;
+    }
+    for i in 0..rows {
+        let visit = uniform(&mut g);
+        for j in 0..cols {
+            let own = uniform(&mut g);
+            let gone = match j % 5 {
+                0 => false,
+                1 => visit < 0.2,
+                2 => visit < 0.2 && own < 0.8 || own < 0.02,
+                3 => i > rows / 3 * 2,
+                _ => own < 0.07,
+            };
+            push(&mut gaps, gone)?;
+            push(&mut codes, if gone { 1 } else { 0 })?;
+        }
+    }
+    record_codes(&mut b, "gaps", &codes);
+    Ok(Holes { names: names, rows: rows, missing: gaps })
+}
+
+fn maps(n: usize, b: &mut Buffer) -> Result<Figure, Error>
+    uses alloc
+{
+    let mut o = correlation_options();
+    if n == 1 {
+        o.measure = Measure::Spearman;
+        let xs = many(24, 60, &mut b)?;
+        return correlation_map(&xs, o);
+    }
+    if n == 2 {
+        let xs = many(60, 400, &mut b)?;
+        return correlation_map(&xs, o);
+    }
+    let xs = body(if n == 0 { 333 } else { 12 }, &mut b)?;
+    correlation_map(&xs, o)
+}
+
+pub fn figure(n: usize, b: &mut Buffer) -> Result<Figure, Error> {
+    if n < 4 {
+        return maps(n, &mut b);
+    }
+    if n < 6 {
+        let h = holes(if n == 4 { 9 } else { 52 }, if n == 4 { 120 } else { 5000 }, &mut b)?;
+        return missing_map(&h, missing_options());
+    }
+    if n == 6 {
+        let h = holes(9, 700, &mut b)?;
+        return missing_together(&h, missing_options());
+    }
+    if n < 10 {
+        return lines(n, &mut b);
+    }
+    if n < 12 {
+        return hills(n, &mut b);
+    }
+    match n {
+        12 => {
+            let xs = body(333, &mut b)?;
+            scatters(&xs, scatters_options())
+        }
+        13 => {
+            let l = species(333, &mut b)?;
+            let xs = with_species(333, &mut b)?;
+            scatters_by(&xs, &l, scatters_options())
+        }
+        14 => {
+            let xs = many(8, 30000, &mut b)?;
+            scatters(&xs, scatters_options())
+        }
+        15 => {
+            let xs = many(11, 90, &mut b)?;
+            scatters(&xs, scatters_options())
+        }
+        _ => Err(Error::Domain),
+    }
+}
+
+fn lines(n: usize, b: &mut Buffer) -> Result<Figure, Error>
+    uses alloc
+{
+    let o = parallel_options();
+    if n == 7 {
+        let l = species(333, &mut b)?;
+        let xs = with_species(333, &mut b)?;
+        return parallel_by(&xs, &l, o);
+    }
+    if n == 8 {
+        let xs = many(16, 5000, &mut b)?;
+        return parallel(&xs, o);
+    }
+    let xs = body(40, &mut b)?;
+    parallel(&xs, o)
+}
+
+fn hills(n: usize, b: &mut Buffer) -> Result<Figure, Error>
+    uses alloc
+{
+    let l: Levels = if n == 10 {
+        listed("Month", "January|February|March|April|May|June|July|August", 2400, 0, 91)?
+    } else {
+        random_levels("Station", 6000, 31, 100, 92)?
+    };
+    record_codes(&mut b, "codes", &l.codes);
+    let base = shape(if n == 10 { 0 } else { 3 }, l.codes.len(), 93)?;
+    let mut ys: Vec<f64> = vec_new();
+    for i in 0..base.len() {
+        let k = if i < l.codes.len() { l.codes[i] as% f64 } else { 0.0 };
+        let v = if i < base.len() { base[i] } else { 0.0 };
+        push(&mut ys, if n == 10 { (v - 170.0) / 3.0 + 2.6 * k } else { v })?;
+    }
+    record_numbers(&mut b, "x", &ys);
+    let x = if n == 10 {
+        numbers("Temperature (°C)", &ys)?
+    } else {
+        numbers("Rainfall (mm)", &ys)?
+    };
+    ridges(&x, &l, ridge_options())
+}

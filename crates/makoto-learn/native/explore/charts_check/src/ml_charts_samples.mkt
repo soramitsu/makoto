@@ -1,0 +1,232 @@
+use ml_buffer::Buffer;
+use ml_charts_data::{levels, numbers};
+use ml_draw::{exponential, normal, uniform};
+use ml_font_face::Family;
+use ml_plot_theme::{column, greyscale, page, talk};
+use ml_random::{Rng, below, seeded};
+use ml_vec::{copied, push};
+
+pub fn shape(kind: usize, n: usize, seed: u64) -> Result<Vec<f64>, Error> {
+    let mut g: Rng = seeded(seed);
+    let mut out: Vec<f64> = vec_new();
+    for i in 0..n {
+        let z = normal(&mut g);
+        let e = exponential(&mut g);
+        let u = uniform(&mut g);
+        let x = match kind {
+            0 => 170.0 + 9.0 * z,
+            1 => if u < 0.4 { 2.0 + 0.5 * z } else { 6.0 + 0.8 * z },
+            2 => 35.0 * e,
+            3 => ml_exp::exp(2.0 + 3.0 * z),
+            4 => f64_floor(60.0 + 15.0 * z),
+            5 => f64_floor(1.4 * e),
+            6 => f64_floor(10.0 * (7.0 + 0.6 * z)) / 10.0,
+            7 => 4.25,
+            8 => if u < 0.01 { 900.0 * z } else { z },
+            _ => 1e9 + z,
+        };
+        push(&mut out, x)?;
+    }
+    Ok(out)
+}
+
+pub fn holed(xs: &[f64], every: u64, seed: u64) -> Result<Vec<f64>, Error> {
+    let mut g: Rng = seeded(seed);
+    let mut out: Vec<f64> = vec_new();
+    for i in 0..xs.len() {
+        let k = if every > 0 { below(&mut g, every) } else { 1 };
+        let gone = k == 0;
+        push(&mut out, if gone { 0.0 / 0.0 } else { xs[i] })?;
+    }
+    Ok(out)
+}
+
+pub fn times(n: usize, seed: u64) -> Result<Vec<f64>, Error> {
+    let mut g: Rng = seeded(seed);
+    let mut out: Vec<f64> = vec_new();
+    for i in 0..n {
+        let z = normal(&mut g);
+        let u = uniform(&mut g);
+        let day = if u < 0.4 { 18800.0 + 90.0 * z } else { 19300.0 + 150.0 * z };
+        push(&mut out, f64_floor(day))?;
+    }
+    Ok(out)
+}
+
+/// Codes of `count` levels, where level `k` is about `1 / (k + 1)` as frequent as the first, and some rows
+/// without one.
+fn codes(n: usize, count: usize, every: u64, seed: u64) -> Result<Vec<usize>, Error>
+    uses alloc
+{
+    let mut g: Rng = seeded(seed);
+    let mut sums: Vec<f64> = vec_new();
+    let mut sum: f64 = 0.0;
+    for k in 0..count {
+        sum += 1.0 / (k as% f64 + 1.0);
+        push(&mut sums, sum)?;
+    }
+    let mut out: Vec<usize> = vec_new();
+    for i in 0..n {
+        let v = uniform(&mut g);
+        let u = v * sum;
+        let mut code = first_above(&sums, u);
+        let k = if every > 0 { below(&mut g, every) } else { 1 };
+        if k == 0 {
+            code = count;
+        }
+        push(&mut out, code)?;
+    }
+    Ok(out)
+}
+
+fn first_above(sums: &[f64], u: f64) -> usize {
+    for i in 0..sums.len() {
+        if u < sums[i] {
+            return i;
+        }
+    }
+    0
+}
+
+/// Append a word of small letters.
+fn word(b: &mut Buffer, g: &mut Rng, letters: usize)
+    uses alloc
+{
+    for i in 0..letters {
+        let k = below(&mut g, 26);
+        b.byte(97u8 +% (k % 26) as% u8);
+    }
+}
+
+/// A name of one to six words, or now and then a long one without a space.
+fn random_name(g: &mut Rng) -> Result<Vec<u8>, Error>
+    uses alloc
+{
+    let mut b = Buffer::new();
+    let how = below(&mut g, 8);
+    if how == 0 {
+        for i in 0..5usize {
+            let long = below(&mut g, 9);
+            word(&mut b, &mut g, 3 +% long as% usize);
+            b.byte(95);
+        }
+    } else {
+        for i in 0..how {
+            if i < 6 {
+                if i > 0 {
+                    b.byte(32);
+                }
+                let long = below(&mut g, 9);
+                word(&mut b, &mut g, 1 +% long as% usize);
+            }
+        }
+    }
+    let plain = b.finish()?;
+    ml_charts_text::shown(&plain, ml_charts_text::LONGEST, ml_charts_text::RUN)
+}
+
+/// The parts of a text between `|`.
+fn parted(names: &[u8]) -> Result<Vec<Vec<u8>>, Error>
+    uses alloc
+{
+    let parts = ml_text::split(&names, 124)?;
+    let mut all: Vec<Vec<u8>> = vec_new();
+    for i in 0..parts.len() {
+        if i < parts.len() {
+            let p = parts[i];
+            if p.start <= p.end && p.end <= names.len() {
+                let own = copied::<u8>(&names[p.start..p.end])?;
+                push(&mut all, own)?;
+            }
+        }
+    }
+    Ok(all)
+}
+
+pub fn listed(name: &[u8], names: &[u8], n: usize, every: u64, seed: u64) -> Result<Levels, Error> {
+    let all = parted(&names)?;
+    let own = codes(n, all.len(), every, seed)?;
+    levels(&name, all, &own)
+}
+
+pub fn random_levels(name: &[u8], n: usize, count: usize, every: u64, seed: u64) -> Result<
+    Levels,
+    Error,
+> {
+    let mut g: Rng = seeded(seed +% 77);
+    let mut names: Vec<Vec<u8>> = vec_new();
+    for k in 0..count {
+        let own = random_name(&mut g)?;
+        push(&mut names, own)?;
+    }
+    let all = codes(n, count, every, seed)?;
+    levels(&name, names, &all)
+}
+
+/// A number below `n`.
+fn pick(g: &mut Rng, n: u64) -> usize
+    requires n >= 1
+{
+    let k = below(&mut g, n);
+    k as% usize
+}
+
+pub fn random_numbers(n: usize, seed: u64) -> Result<Numbers, Error> {
+    let mut g: Rng = seeded(seed +% 31);
+    let kind = pick(&mut g, 10);
+    let full = shape(kind, n, seed)?;
+    let gaps = pick(&mut g, 4);
+    let every: u64 = match gaps {
+        0 => 3,
+        1 => 20,
+        _ => 0,
+    };
+    let xs = holed(&full, every, seed +% 5)?;
+    let title = random_name(&mut g)?;
+    numbers(&title, &xs)
+}
+
+fn rows(g: &mut Rng) -> usize {
+    let which = pick(&mut g, 12);
+    let few = pick(&mut g, 12);
+    let some = pick(&mut g, 400);
+    match which {
+        0 => 0,
+        1 => 1,
+        2 => 2,
+        3 => 3,
+        4 => few,
+        5 => 2000,
+        _ => if some < 400 { 5 + some } else { 5 },
+    }
+}
+
+pub fn look(k: usize) -> Look {
+    let seed = 9000u64 +% k as u64;
+    let mut g: Rng = seeded(seed);
+    let which = pick(&mut g, 6);
+    let mut t = match which {
+        0 => page(),
+        1 => talk(),
+        2 => greyscale(column()),
+        _ => column(),
+    };
+    let wide = pick(&mut g, 60);
+    let high = pick(&mut g, 60);
+    t.width = t.width * (0.75 + 0.01 * wide as% f64);
+    t.height = t.height * (0.8 + 0.01 * high as% f64);
+    let face = pick(&mut g, 4);
+    if face == 0 {
+        t.family = Family::Times;
+    }
+    let n = rows(&mut g);
+    let choice = pick(&mut g, 1000);
+    Look { theme: t, rows: n, seed: seed, choice: choice }
+}
+
+pub fn roomy(l: Look) -> Look {
+    let mut out = l;
+    out.theme.width = 1.4 * l.theme.width;
+    out.theme.height = 1.6 * l.theme.height;
+    out
+}

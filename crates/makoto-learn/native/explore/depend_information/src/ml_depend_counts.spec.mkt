@@ -1,0 +1,37 @@
+use ml_error::Error;
+use ml_infer::Test;
+use ml_stats_category::Contingency;
+
+/// Mutual information of two categories from a table of counts, in nats, with four corrections of its bias.
+///
+/// The plug-in estimate `I = sum p_ij ln(p_ij / (p_i p_j))` with the observed shares is never below 0 and too large in the mean.
+/// `ml_stats_category::information` gives it with the correction of Miller and Madow. README.md derives the corrections:
+///
+/// - `miller`: `I - (cells - r - c + 1) / (2 n)` for the `cells` counts and `r` and `c` totals that are not 0. It takes out the bias of the order
+///   `1 / n`. It is off when many cells of the population are empty in the sample.
+/// - `jackknife`: `n I - (n - 1) mean(I_-i)`, where `I_-i` is the plug-in estimate without observation `i`. It takes out the same
+///   order without the number of cells.
+/// - `chance` is the exact mean of `I` over all tables with these totals, which is its value for independent
+///   categories. `I - chance` has the mean 0 for them, exactly, for every `n`.
+/// - `adjusted` is `(I - chance) / (m - chance)` with `m` for the smaller of the two entropies, which `I` cannot exceed: 0 in the mean
+///   for independent categories, and 1 when one category determines the other. A NaN when `m` is `chance`.
+pub struct Counted {
+    pub plugin: f64,
+    pub miller: f64,
+    pub jackknife: f64,
+    pub chance: f64,
+    pub adjusted: f64,
+    /// The smaller of the two plug-in entropies.
+    pub most: f64,
+    pub used: usize,
+    pub missing: usize,
+}
+
+/// The time for `chance` grows as the sum of `min(row total, column total)` over the cells, at most `n min(r, c)`.
+/// `Error::Shape` for a table whose totals are wrong, `Error::Domain` for an empty one.
+pub fn counted(t: &Contingency) -> Result<Counted, Error>;
+
+/// The likelihood ratio test of independence: `2 n I` against the chi-squared distribution with `(r - 1) (c - 1)` degrees of
+/// freedom. `effect` and `estimate` are `I`. `caution` follows Cochran's rule for the expected counts, as in the
+/// chi-squared test. `Error::Domain` for fewer than two rows or columns that are not empty.
+pub fn counted_test(t: &Contingency) -> Result<Test, Error>;

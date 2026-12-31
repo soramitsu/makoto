@@ -1,0 +1,75 @@
+use ml_exp::expm1;
+use ml_real::{LN_2, NAN, is_finite, pair_ldexp, power_of_two};
+use ml_series::magnitude;
+use ml_stats_sums::{ZERO, difference, plain};
+use ml_sum::{Pair, pair_add, pair_div, pair_mul, two_sum};
+use ml_vec::filled;
+
+/// Above `2^900` means are taken in units of `2^64`, and below `2^-600` in units of `2^-300`. In
+/// between, sums do not overflow and products lose no bits.
+const LARGE: f64 = 8.452712498170644e270;
+const SMALL: f64 = 2.409919865102884e-181;
+
+fn unit_for(largest: f64) -> i32 {
+    if largest > LARGE {
+        return 64;
+    }
+    if largest < SMALL { -300 } else { 0 }
+}
+
+fn run(xs: &[f64], alpha: f64, first: Pair, k: i32, out: &mut [f64])
+    ensures out.len() == old(out).len()
+{
+    let factor = power_of_two(0 -% k);
+    let fade = two_sum(1.0, -alpha);
+    let mut mean = ZERO;
+    // The sum of the weights, 0 before the first value.
+    let mut weight = ZERO;
+    let mut found = false;
+    for i in 0..xs.len() {
+        weight = pair_mul(weight, fade);
+        if xs[i] == xs[i] {
+            let x = plain(factor * xs[i]);
+            if found {
+                // The share of the new value in the new sum of the weights.
+                weight = pair_add(weight, plain(1.0));
+                mean = pair_add(mean, pair_div(difference(x, mean), weight));
+            } else {
+                found = true;
+                mean = x;
+                weight = first;
+            }
+        }
+        if found && i < out.len() {
+            out[i] = pair_ldexp(mean, k) + 0.0;
+        }
+    }
+}
+
+pub fn exponential_means(xs: &[f64], alpha: f64, beginning: Beginning) -> Result<Vec<f64>, Error> {
+    let largest = magnitude(&xs)?;
+    if !(alpha >= 1e-100 && alpha <= 1.0) {
+        return Err(Error::Domain);
+    }
+    let first = match beginning {
+        Beginning::Even => plain(1.0),
+        Beginning::Settled => pair_div(plain(1.0), plain(alpha)),
+    };
+    let mut out = filled(xs.len(), NAN)?;
+    run(&xs, alpha, first, unit_for(largest), &mut out);
+    Ok(out)
+}
+
+pub fn alpha_of_half_life(steps: f64) -> f64 {
+    if !(steps > 0.0) || !is_finite(steps) {
+        return NAN;
+    }
+    0.0 - expm1(-LN_2 / steps)
+}
+
+pub fn alpha_of_width(width: f64) -> f64 {
+    if !(width >= 1.0) || !is_finite(width) {
+        return NAN;
+    }
+    2.0 / (width + 1.0)
+}

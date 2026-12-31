@@ -1,0 +1,160 @@
+use ml_extended::{Tail, exactly, exp_extended, ln_extended, log1p_extended, times, whole};
+use ml_infer::{Caution, Effect, Kind, Reference, blank, options};
+use ml_infer_spread::{common_unit, spread};
+use ml_infer_tail::put;
+use ml_real::{INFINITY, NAN, power_of_two};
+use ml_stats::{extent, present};
+use ml_stats_sums::{ZERO, collect, deviation, difference, number, plain, settled};
+use ml_sum::{pair_add, pair_div, pair_mul, pair_sqrt};
+
+pub fn shape_of(xs: &[f64]) -> Result<Shape, Error> {
+    let e = extent(&xs)?;
+    if e.low == e.high {
+        return Err(Error::Domain);
+    }
+    let factor = power_of_two(0 -% common_unit(e, 0.0));
+    let s = spread(&xs, factor);
+    let mut third = ZERO;
+    let mut fourth = ZERO;
+    for i in 0..xs.len() {
+        let d = deviation(factor * xs[i], s.mean);
+        let square = pair_mul(d, d);
+        collect(&mut third, pair_mul(square, d));
+        collect(&mut fourth, pair_mul(square, square));
+    }
+    if !(s.squares.hi > 0.0) {
+        return Err(Error::Domain);
+    }
+    let n = number(xs.len());
+    let square = pair_mul(s.squares, s.squares);
+    let root = pair_sqrt(pair_div(n, s.squares));
+    Ok(
+        Shape {
+            skewness: pair_mul(pair_div(settled(third), s.squares), root),
+            kurtosis: pair_div(pair_mul(settled(fourth), n), square),
+        },
+    )
+}
+
+fn result_of(kind: Kind, xs: &[f64], s: &Shape, x: Pair, least: usize) -> Test {
+    let mut o = options();
+    o.level = NAN;
+    let mut r = blank(kind, o);
+    r.reference = Reference::ChiSquared;
+    r.df = 2.0;
+    r.first = xs.len();
+    r.statistic = x.hi + x.lo;
+    r.effect = s.skewness.hi + s.skewness.lo + 0.0;
+    r.effect_kind = Effect::Skewness;
+    if x.hi < INFINITY {
+        put(&mut r, Tail { log: times(x, -0.5), factor: exactly(1.0) });
+    } else {
+        put(&mut r, whole(false));
+    }
+    if xs.len() < least {
+        r.caution = Caution::SmallSample;
+    }
+    r
+}
+
+pub fn jarque_bera(xs: &[f64]) -> Result<Test, Error> {
+    let s = shape_of(&xs)?;
+    let more = difference(s.kurtosis, plain(3.0));
+    let first = pair_mul(s.skewness, s.skewness);
+    let second = times(pair_mul(more, more), 0.25);
+    let x = pair_mul(pair_add(first, second), pair_div(number(xs.len()), plain(6.0)));
+    Ok(result_of(Kind::JarqueBera, &xs, &s, x, 2000))
+}
+
+/// `(n + c)` for a whole number `c` that may be negative.
+fn plus(n: Pair, c: f64) -> Pair {
+    pair_add(n, plain(c))
+}
+
+/// `p c`, also when the products of its parts are not exact.
+fn scaled(p: Pair, c: f64) -> Pair {
+    pair_mul(p, plain(c))
+}
+
+/// The square of the normal number for the skewness.
+fn for_skewness(g: Pair, n: Pair) -> Pair {
+    // `6 (n - 2) / ((n + 1) (n + 3))`.
+    let outer = pair_mul(plus(n, 1.0), plus(n, 3.0));
+    let variance = pair_div(scaled(plus(n, -2.0), 6.0), outer);
+    // `3 (n^2 + 27 n - 70) (n + 1) (n + 3) / ((n - 2) (n + 5) (n + 7) (n + 9))`.
+    let top = pair_mul(plus(pair_mul(n, plus(n, 27.0)), -70.0), outer);
+    let one = pair_mul(plus(n, -2.0), plus(n, 5.0));
+    let two = pair_mul(plus(n, 7.0), plus(n, 9.0));
+    let kurtosis = pair_div(scaled(top, 3.0), pair_mul(one, two));
+    // `w^2 - 1 = sqrt(4 + 2 e) - 2` for the kurtosis `3 + e`.
+    let twice = times(difference(kurtosis, plain(3.0)), 2.0);
+    let root = pair_sqrt(pair_add(plain(4.0), twice));
+    let above = pair_div(twice, pair_add(root, plain(2.0)));
+    let square = pair_div(pair_mul(pair_mul(g, g), above), times(variance, 2.0));
+    // `asinh(t) = ln(1 + t + t^2 / (1 + sqrt(1 + t^2)))`.
+    let rest = pair_add(plain(1.0), pair_sqrt(pair_add(plain(1.0), square)));
+    let t = if square.hi > 0.0 { pair_sqrt(square) } else { ZERO };
+    let l = log1p_extended(pair_add(t, pair_div(square, rest)));
+    pair_div(times(pair_mul(l, l), 2.0), log1p_extended(above))
+}
+
+/// The square of the normal number for the kurtosis.
+fn for_kurtosis(b: Pair, n: Pair) -> Pair {
+    let next = plus(n, 1.0);
+    let mean = pair_div(scaled(plus(n, -1.0), 3.0), next);
+    // `24 n (n - 2) (n - 3) / ((n + 1)^2 (n + 3) (n + 5))`.
+    let lower = pair_mul(n, pair_mul(plus(n, -2.0), plus(n, -3.0)));
+    let upper = pair_mul(plus(n, 3.0), plus(n, 5.0));
+    let variance = pair_div(scaled(lower, 24.0), pair_mul(pair_mul(next, next), upper));
+    // The skewness is `6 (n^2 - 5 n + 2) / ((n + 7) (n + 9)) sqrt(6 (n + 3) (n + 5) / (n (n - 2) (n - 3)))`.
+    let part = pair_div(
+        scaled(plus(pair_mul(n, plus(n, -5.0)), 2.0), 6.0),
+        pair_mul(plus(n, 7.0), plus(n, 9.0)),
+    );
+    let g = pair_mul(part, pair_sqrt(pair_div(scaled(upper, 6.0), lower)));
+    // `A = 6 + 8 / g (2 / g + sqrt(1 + 4 / g^2))`.
+    let two = pair_div(plain(2.0), g);
+    let inner = pair_add(two, pair_sqrt(pair_add(plain(1.0), pair_mul(two, two))));
+    let a = pair_add(plain(6.0), times(pair_mul(two, inner), 4.0));
+    let x = pair_div(difference(b, mean), pair_sqrt(variance));
+    let step = pair_sqrt(pair_div(plain(2.0), plus(a, -4.0)));
+    let below = pair_add(plain(1.0), pair_mul(x, step));
+    if !(below.hi > 0.0) {
+        return plain(INFINITY);
+    }
+    let share = pair_div(difference(plain(1.0), pair_div(plain(2.0), a)), below);
+    let root = exp_extended(pair_div(ln_extended(share), plain(3.0)));
+    let cube = times(root.value, power_of_two(root.exponent));
+    let centre = difference(plain(1.0), pair_div(plain(2.0), scaled(a, 9.0)));
+    let z = difference(centre, cube);
+    pair_mul(pair_mul(z, z), scaled(a, 4.5))
+}
+
+pub fn dagostino_pearson(xs: &[f64]) -> Result<Test, Error> {
+    let s = shape_of(&xs)?;
+    if xs.len() < 8 {
+        return Err(Error::Domain);
+    }
+    let n = number(xs.len());
+    let second = for_kurtosis(s.kurtosis, n);
+    let x = if second.hi < INFINITY {
+        pair_add(for_skewness(s.skewness, n), second)
+    } else {
+        second
+    };
+    Ok(result_of(Kind::DAgostinoPearson, &xs, &s, x, 20))
+}
+
+pub fn jarque_bera_present(xs: &[f64]) -> Result<Test, Error> {
+    let p = present(&xs)?;
+    let mut r = jarque_bera(&p.values)?;
+    r.missing = p.missing;
+    Ok(r)
+}
+
+pub fn dagostino_pearson_present(xs: &[f64]) -> Result<Test, Error> {
+    let p = present(&xs)?;
+    let mut r = dagostino_pearson(&p.values)?;
+    r.missing = p.missing;
+    Ok(r)
+}

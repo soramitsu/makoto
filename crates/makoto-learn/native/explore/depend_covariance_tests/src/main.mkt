@@ -1,0 +1,803 @@
+// Checks of `ml_depend_covariance`. The program draws tables from seeds and writes them with every
+// result to the directory named by argument 1. `verify.py` computes the same in exact fractions and
+// in 60 digits. Properties that need no reference are checked here, and simulated tables show how
+// far each estimate is from the covariance that they were drawn with.
+//
+// Without an argument the program prints a few cases, for the interpreter.
+
+mod ml_arrange;
+mod ml_buffer;
+mod ml_check;
+mod ml_cholesky;
+mod ml_condition;
+mod ml_depend_centred;
+mod ml_depend_covariance;
+mod ml_depend_nearest;
+mod ml_depend_newton;
+mod ml_depend_pairwise;
+mod ml_depend_samples;
+mod ml_depend_text;
+mod ml_depend_weight;
+mod ml_draw;
+mod ml_eigen;
+mod ml_error;
+mod ml_files;
+mod ml_linalg;
+mod ml_log;
+mod ml_matrix;
+mod ml_matrix_cells;
+mod ml_matrix_columns;
+mod ml_matrix_gram;
+mod ml_matrix_parts;
+mod ml_matrix_product;
+mod ml_matrix_triangular;
+mod ml_random;
+mod ml_real;
+mod ml_reflect;
+mod ml_rotate;
+mod ml_sort;
+mod ml_stats;
+mod ml_stats_correlation;
+mod ml_stats_kendall;
+mod ml_stats_moments;
+mod ml_stats_pairwise;
+mod ml_stats_pearson;
+mod ml_stats_products;
+mod ml_stats_rank;
+mod ml_stats_order;
+mod ml_stats_sums;
+mod ml_sum;
+mod ml_trig;
+mod ml_tridiagonal;
+mod ml_unfold;
+mod ml_vec;
+mod ml_vector;
+
+use ml_buffer::Buffer;
+use ml_check::Report;
+use ml_depend_covariance::{
+    Covariance,
+    Shrinkage,
+    Spectrum,
+    correlation,
+    correlation_present,
+    covariance,
+    covariance_present,
+    shrinkage_default,
+    spectrum,
+};
+use ml_depend_nearest::{Nearest, Search, same_diagonal, search_default, semidefinite};
+use ml_depend_pairwise::{Pairwise, Repair, pairwise, repair_default};
+use ml_depend_samples::{MODELS, model, normal_rows, squared_error};
+use ml_depend_text::{counts, decimal, floats, gap, same_bits};
+use ml_depend_weight::{Rule, Target};
+use ml_draw::{normal, uniform, uniform_between};
+use ml_error::Error;
+use ml_files::write_file;
+use ml_matrix::{Matrix, constant, copied, from_vec, zeros};
+use ml_random::{Rng, below, seeded};
+use ml_real::{INFINITY, NAN, power_of_two};
+use ml_stats::Estimate;
+use ml_vec::filled;
+
+fn main() -> u8
+    uses io, alloc, env, fs
+{
+    let mut text = [0u8; 1024];
+    let length = os_arg(1, &mut text);
+    let mut r = Report::new();
+    // A missing argument is -2. Any other error would run the small set unseen.
+    if length < 0 && length != -2 {
+        r.expect("argument 1 can be read", false);
+        return r.finish();
+    }
+    let done = if length > 0 { full(&mut r) } else { small(&mut r) };
+    match done {
+        Ok(_) => {}
+        Err(_) => r.expect("no error", false),
+    }
+    r.finish()
+}
+
+fn write(name: &[u8], b: Buffer, r: &mut Report) -> Result<(), Error>
+    uses io, alloc, env, fs
+{
+    let mut own = b;
+    let text = own.finish()?;
+    let mut place = ml_files::argument(1)?;
+    ml_vec::extend(&mut place, &name)?;
+    let n = write_file(&place, &text)?;
+    r.expect("the file is written", n == text.len());
+    Ok(())
+}
+
+fn full(r: &mut Report) -> Result<(), Error>
+    uses io, alloc, env, fs
+{
+    print_bytes("the full set\n");
+    let mut b = Buffer::new();
+    for k in 0..2400usize {
+        shrunk_case(&mut b, k)?;
+    }
+    write("/shrunk.txt", b, &mut r)?;
+    let mut c = Buffer::new();
+    for k in 0..240usize {
+        nearest_case(&mut c, k)?;
+    }
+    write("/nearest.txt", c, &mut r)?;
+    let mut d = Buffer::new();
+    for k in 0..200usize {
+        pairwise_case(&mut d, k)?;
+    }
+    write("/pairwise.txt", d, &mut r)?;
+    for k in 0..200usize {
+        properties(&mut r, k)?;
+    }
+    refusals(&mut r)?;
+    edges(&mut r)?;
+    large(&mut r)?;
+    let mut e = Buffer::new();
+    risks(&mut e, 4000)?;
+    write("/risks.txt", e, &mut r)
+}
+
+fn small(r: &mut Report) -> Result<(), Error>
+    uses io, alloc
+{
+    print_bytes("the small set\n");
+    let mut b = Buffer::new();
+    for k in 0..36usize {
+        shrunk_case(&mut b, k *% 7)?;
+    }
+    for k in 0..6usize {
+        nearest_case(&mut b, k)?;
+    }
+    for k in 0..4usize {
+        pairwise_case(&mut b, k)?;
+    }
+    let text = b.finish()?;
+    print_bytes(&text);
+    refusals(&mut r)?;
+    edges(&mut r)
+}
+
+fn pick(r: &mut Rng, n: usize) -> usize {
+    if n == 0 {
+        return 0;
+    }
+    let k = below(&mut r, n as u64);
+    k as% usize
+}
+
+// ---- Tables ----
+
+const KINDS: usize = 10;
+
+/// One number of a table. `common` belongs to the row.
+fn number(kind: usize, i: usize, j: usize, common: f64, r: &mut Rng) -> f64 {
+    let z = normal(&mut r);
+    let k = pick(&mut r, 5);
+    let w = k as% f64;
+    if kind == 1 {
+        return common + 0.5 * z;
+    }
+    if kind == 2 {
+        return w;
+    }
+    if kind == 3 {
+        let e: i32 = if j % 3 == 0 { -200 } else { if j % 3 == 1 { 0 } else { 200 } };
+        return z * power_of_two(e);
+    }
+    if kind == 4 {
+        return 1e9 + w / 16.0;
+    }
+    if kind == 5 {
+        return if i % 7 == 3 { 40.0 * z } else { z };
+    }
+    if kind == 6 {
+        return if j == 1 { 3.0 } else { z };
+    }
+    if kind == 7 {
+        return z * power_of_two(-530);
+    }
+    if kind == 8 {
+        return z * power_of_two(505);
+    }
+    if kind == 9 {
+        // Two columns that repeat each other.
+        return if j < 2 { common } else { z };
+    }
+    z
+}
+
+fn fill_table(kind: usize, cols: usize, x: &mut [f64], r: &mut Rng) {
+    if cols == 0 {
+        return;
+    }
+    let mut common = 0.0;
+    for k in 0..x.len() {
+        if k % cols == 0 {
+            common = normal(&mut r);
+        }
+        let v = number(kind, k / cols, k % cols, common, &mut r);
+        x[k] = v;
+    }
+}
+
+fn table(kind: usize, rows: usize, cols: usize, r: &mut Rng) -> Result<Matrix, Error>
+    uses alloc
+{
+    let mut data = filled(rows *% cols, 0.0)?;
+    fill_table(kind, cols, &mut data, &mut r);
+    from_vec(data, rows, cols)
+}
+
+// ---- Cases for the script ----
+
+fn target_of(k: usize) -> Target {
+    if k == 0 {
+        return Target::Identity;
+    }
+    if k == 1 { Target::Diagonal } else { Target::Correlation }
+}
+
+fn rule_of(k: usize) -> Rule {
+    if k == 0 {
+        return Rule::LedoitWolf;
+    }
+    if k == 1 { Rule::Oracle } else { Rule::Fixed(0.3) }
+}
+
+fn spectrum_line(b: &mut Buffer, name: &[u8], s: Spectrum)
+    uses alloc
+{
+    let v = [s.least, s.largest, s.condition];
+    floats(&mut b, &name, &v);
+}
+
+fn shrunk_lines(b: &mut Buffer, d: &Result<Covariance, Error>)
+    uses alloc
+{
+    match d {
+        Ok(c) => {
+            let good = [1usize];
+            counts(&mut b, "result", &good);
+            floats(&mut b, "values", &c.values.data);
+            floats(&mut b, "means", &c.means);
+            let v = [c.shrinkage, c.wanted, c.level];
+            floats(&mut b, "weights", &v);
+            spectrum_line(&mut b, "spectrum", c.spectrum);
+            let n = [c.used, c.missing, if c.spectrum.converged { 1usize } else { 0 }];
+            counts(&mut b, "seen", &n);
+        }
+        Err(_) => {
+            let bad = [0usize];
+            counts(&mut b, "result", &bad);
+        }
+    }
+}
+
+fn shrunk_case(b: &mut Buffer, k: usize) -> Result<(), Error>
+    uses alloc
+{
+    let mut g = seeded(k as u64 +% 100);
+    let kind = k % KINDS;
+    let target = (k / KINDS) % 3;
+    let rule = (k / (3 * KINDS)) % 3;
+    let mode = (k / (9 * KINDS)) % 3;
+    let more = pick(&mut g, 30);
+    let rows = if k % 11 == 0 { 2 } else { 2 +% more };
+    let wide = pick(&mut g, 6);
+    let cols = 1 +% wide;
+    let x = table(kind, rows, cols, &mut g)?;
+    let head = [k, kind, rows, cols, target, rule, mode];
+    counts(&mut b, "case", &head);
+    floats(&mut b, "x", &x.data);
+    let o = Shrinkage { target: target_of(target), rule: rule_of(rule), standardized: mode == 1 };
+    let d = if mode == 2 { correlation(&x, o) } else { covariance(&x, o) };
+    shrunk_lines(&mut b, &d);
+    Ok(())
+}
+
+/// Symmetric matrices that are not semidefinite, as a rule.
+fn crooked(kind: usize, n: usize, r: &mut Rng) -> Result<Matrix, Error>
+    uses alloc
+{
+    let mut m = zeros(n, n)?;
+    if n == 0 || m.data.len() != n *% n {
+        return Ok(m);
+    }
+    for i in 0..n {
+        for j in 0..i + 1 {
+            let u = uniform_between(&mut r, -1.0, 1.0);
+            let s = [1.0, 1.0, 7.0, power_of_two(300)];
+            let t = if kind == 2 || kind == 3 { s[(i +% j) % 4] } else { 1.0 };
+            let v = if i == j {
+                if kind == 1 { u } else { 1.0 }
+            } else {
+                if kind == 4 { if u > 0.0 { 1.0 } else { -1.0 } } else { u }
+            };
+            put(&mut m, i, j, if kind == 2 && i != j { 1.5 * v } else { v });
+            put(&mut m, j, i, if kind == 2 && i != j { 1.5 * v } else { v });
+            if kind == 3 && i == j {
+                put(&mut m, i, i, t * t);
+            }
+        }
+    }
+    Ok(m)
+}
+
+fn put(m: &mut Matrix, i: usize, j: usize, v: f64) {
+    if ml_matrix::is_valid(&m) && i < m.rows && j < m.cols {
+        ml_matrix::put(&mut m, i, j, v);
+    }
+}
+
+fn nearest_lines(b: &mut Buffer, name: &[u8], d: &Result<Nearest, Error>)
+    uses alloc
+{
+    match d {
+        Ok(c) => {
+            let good = [
+                1usize,
+                c.iterations,
+                if c.changed { 1 } else { 0 },
+                if c.converged { 1 } else { 0 },
+            ];
+            counts(&mut b, &name, &good);
+            floats(&mut b, "values", &c.values.data);
+            let v = [c.distance, c.least, c.residual];
+            floats(&mut b, "found", &v);
+        }
+        Err(_) => {
+            let bad = [0usize];
+            counts(&mut b, &name, &bad);
+        }
+    }
+}
+
+fn nearest_case(b: &mut Buffer, k: usize) -> Result<(), Error>
+    uses alloc
+{
+    let mut g = seeded(k as u64 +% 9000);
+    let kind = k % 5;
+    let more = pick(&mut g, 5);
+    let n = 2 +% more;
+    let a = crooked(kind, n, &mut g)?;
+    let head = [k, kind, n];
+    counts(&mut b, "case", &head);
+    floats(&mut b, "a", &a.data);
+    let floor = if k % 3 == 0 { 0.0 } else { 0.01 };
+    let f = [floor];
+    floats(&mut b, "floor", &f);
+    let c = semidefinite(&a, floor);
+    nearest_lines(&mut b, "semidefinite", &c);
+    let mut o = search_default();
+    o.floor = floor;
+    let d = same_diagonal(&a, o);
+    nearest_lines(&mut b, "diagonal", &d);
+    Ok(())
+}
+
+fn pierce(x: &mut [f64], rate: usize, r: &mut Rng) {
+    for i in 0..x.len() {
+        let u = pick(&mut r, rate);
+        if u == 0 {
+            x[i] = NAN;
+        }
+    }
+}
+
+fn pairwise_lines(b: &mut Buffer, d: &Result<Pairwise, Error>)
+    uses alloc
+{
+    match d {
+        Ok(c) => {
+            let good = [
+                1usize,
+                c.fewest,
+                c.unknown,
+                c.iterations,
+                if c.changed { 1 } else { 0 },
+                if c.converged { 1 } else { 0 },
+            ];
+            counts(&mut b, "result", &good);
+            floats(&mut b, "values", &c.values.data);
+            counts(&mut b, "counts", &c.counts);
+            spectrum_line(&mut b, "before", c.before);
+            spectrum_line(&mut b, "spectrum", c.spectrum);
+            let v = [c.distance];
+            floats(&mut b, "distance", &v);
+        }
+        Err(_) => {
+            let bad = [0usize];
+            counts(&mut b, "result", &bad);
+        }
+    }
+}
+
+fn pairwise_case(b: &mut Buffer, k: usize) -> Result<(), Error>
+    uses alloc
+{
+    let mut g = seeded(k as u64 +% 12000);
+    let kinds = [0usize, 1, 2, 5, 9];
+    let more = pick(&mut g, 12);
+    let rows = 4 +% more;
+    let wide = pick(&mut g, 5);
+    let cols = 1 +% wide;
+    let mut x = table(kinds[k % 5], rows, cols, &mut g)?;
+    pierce(&mut x.data, 3, &mut g);
+    let way = (k / 5) % 3;
+    let head = [k, rows, cols, way];
+    counts(&mut b, "case", &head);
+    floats(&mut b, "x", &x.data);
+    let repair = if way == 0 {
+        Repair::Keep
+    } else {
+        if way == 1 { Repair::Semidefinite } else { repair_default() }
+    };
+    let d = pairwise(&x, repair);
+    pairwise_lines(&mut b, &d);
+    Ok(())
+}
+
+// ---- Properties ----
+
+fn enlarge(x: &mut [f64], cols: usize, r: &mut Rng, same: bool, most: i32) {
+    if cols == 0 {
+        return;
+    }
+    let shared = pick(&mut r, 2 *% (most as% usize) +% 1);
+    let first = shared as% i32 -% most;
+    for j in 0..cols {
+        let one = pick(&mut r, 2 *% (most as% usize) +% 1);
+        let own = one as% i32 -% most;
+        let f = power_of_two(if same { first } else { own });
+        for i in 0..x.len() {
+            if i % cols == j {
+                x[i] = x[i] * f;
+            }
+        }
+    }
+}
+
+/// The columns of `x` in the opposite order.
+fn turned(x: &Matrix) -> Result<Matrix, Error>
+    uses alloc
+{
+    let mut order: Vec<usize> = vec_new();
+    for j in 0..x.cols {
+        ml_vec::push(&mut order, x.cols -% 1 -% j)?;
+    }
+    ml_matrix_parts::take_columns(&x, &order)
+}
+
+fn properties(r: &mut Report, k: usize) -> Result<(), Error>
+    uses io, alloc
+{
+    let mut g = seeded(k as u64 +% 20000);
+    let more = pick(&mut g, 40);
+    let wide = pick(&mut g, 12);
+    let rows = 3 +% more;
+    let cols = 2 +% wide;
+    let x = table(k % 2, rows, cols, &mut g)?;
+    let target = target_of(k % 3);
+    let rule = if k % 3 < 2 { rule_of((k / 3) % 2) } else { Rule::LedoitWolf };
+    let o = Shrinkage { target: target, rule: rule, standardized: true };
+    let a = correlation(&x, o)?;
+    // Powers of two as units, different for each column.
+    let mut y = copied(&x)?;
+    enlarge(&mut y.data, cols, &mut g, false, 900);
+    let b = correlation(&y, o)?;
+    r.expect("units do not change a correlation", same_bits(&a.values.data, &b.values.data));
+    r.expect("units do not change the weight", f64_to_bits(a.wanted) == f64_to_bits(b.wanted));
+    // One unit for all columns.
+    let own = Shrinkage { target: target, rule: rule, standardized: false };
+    let c = covariance(&x, own)?;
+    let mut z = copied(&x)?;
+    enlarge(&mut z.data, cols, &mut g, true, 400);
+    let d = covariance(&z, own)?;
+    r.expect("one unit does not change the weight", f64_to_bits(c.wanted) == f64_to_bits(d.wanted));
+    // Columns in another order.
+    let t = turned(&x)?;
+    let e = covariance(&t, own)?;
+    let back = turned(&e.values)?;
+    let again = ml_matrix::transposed(&back)?;
+    let last = turned(&again)?;
+    r.expect(
+        "the order of the columns",
+        gap(&c.values.data, &last.data) < 1e-12 * c.spectrum.largest,
+    );
+    r.expect(
+        "the weight for another order",
+        f64_abs(c.wanted - e.wanted) < 1e-12 * (1.0 + f64_abs(c.wanted)),
+    );
+    r.expect("a weight from 0 to 1", c.shrinkage >= 0.0 && c.shrinkage <= 1.0);
+    r.expect("symmetric to the bit", ml_linalg::asymmetry(&c.values)? == 0.0);
+    // Shrinking can only bring the eigenvalues together for the identity.
+    let mut plain_options = own;
+    plain_options.rule = Rule::Fixed(0.0);
+    let s = covariance(&x, plain_options)?;
+    if k % 3 == 0 {
+        let less = c.spectrum.condition <= s.spectrum.condition * (1.0 + 1e-9);
+        r.expect("the condition number falls", less);
+    }
+    // The sample covariance is that of `ml_stats_correlation`.
+    let f = ml_stats_correlation::covariances(&x, Estimate::Sample)?;
+    let near = gap(&s.values.data, &f.values.data) <= 1e-14 * s.spectrum.largest;
+    r.expect("the sample covariance", near);
+    gaps(&mut r, &x, &mut g, own)
+}
+
+/// Rows with missing numbers change nothing for the others.
+fn gaps(r: &mut Report, x: &Matrix, g: &mut Rng, o: Shrinkage) -> Result<(), Error>
+    uses io, alloc
+{
+    let a = covariance(&x, o)?;
+    let empty = constant(3, x.cols, NAN)?;
+    let mut rows = ml_matrix_parts::stack(&empty, &x)?;
+    let b = covariance_present(&rows, o)?;
+    r.expect("missing rows", same_bits(&a.values.data, &b.values.data) && b.missing == 3);
+    r.expect("rows used", b.used == x.rows);
+    let c = correlation_present(&rows, o)?;
+    let d = correlation(&x, o)?;
+    r.expect("missing rows of a correlation", same_bits(&c.values.data, &d.values.data));
+    // Without gaps the pairwise covariance is the sample covariance and needs no repair.
+    let p = pairwise(&x, Repair::Keep)?;
+    let f = ml_stats_correlation::covariances(&x, Estimate::Sample)?;
+    r.expect("pairs of complete rows", same_bits(&p.values.data, &f.values.data));
+    pierce(&mut rows.data, 4, &mut g);
+    let q = pairwise(&rows, repair_default());
+    match q {
+        Ok(t) => {
+            let floor = -1e-14 * (x.cols as% f64) * t.spectrum.largest;
+            r.expect("a repaired matrix is semidefinite", t.spectrum.least >= floor);
+            r.expect("the search for the nearest matrix ends", t.converged);
+        }
+        // A column can be left with one value.
+        Err(_) => {}
+    }
+    Ok(())
+}
+
+fn refused(d: Result<Covariance, Error>) -> bool {
+    match d {
+        Ok(_) => false,
+        Err(_) => true,
+    }
+}
+
+fn refusals(r: &mut Report) -> Result<(), Error>
+    uses io, alloc
+{
+    let o = shrinkage_default();
+    let mut g = seeded(3);
+    let one = table(0, 1, 3, &mut g)?;
+    r.expect("one row", refused(covariance(&one, o)));
+    let none = zeros(0, 3)?;
+    r.expect("no rows", refused(covariance(&none, o)));
+    r.expect("no rows with gaps", refused(covariance_present(&none, o)));
+    let mut torn = table(0, 5, 2, &mut g)?;
+    put(&mut torn, 3, 1, NAN);
+    r.expect("a missing number", refused(covariance(&torn, o)));
+    r.expect("a missing number in a correlation", refused(correlation(&torn, o)));
+    put(&mut torn, 3, 1, INFINITY);
+    r.expect("an infinity", refused(covariance(&torn, o)));
+    r.expect("an infinity among gaps", refused(covariance_present(&torn, o)));
+    let flat = constant(6, 2, 1.5)?;
+    r.expect("constant columns have no correlation", refused(correlation(&flat, o)));
+    let mut bad = o;
+    bad.rule = Rule::Fixed(1.5);
+    let good = table(0, 5, 2, &mut g)?;
+    r.expect("a weight above 1", refused(covariance(&good, bad)));
+    bad.rule = Rule::Fixed(NAN);
+    r.expect("a weight that is no number", refused(covariance(&good, bad)));
+    bad.rule = Rule::Oracle;
+    bad.target = Target::Correlation;
+    r.expect("no oracle for one correlation", refused(covariance(&good, bad)));
+    let mut far = copied(&good)?;
+    enlarge(&mut far.data, 2, &mut g, true, 0);
+    for i in 0..5usize {
+        put(&mut far, i, 0, 1e200 * (i as% f64));
+    }
+    r.expect("a variance above the largest number", refused(covariance(&far, o)));
+    r.expect("its correlation", !refused(correlation(&far, o)));
+    let mut wrong = zeros(2, 2)?;
+    wrong.rows = 3;
+    r.expect("a matrix that is not valid", refused(covariance(&wrong, o)));
+    r.expect("the same with gaps", refused(covariance_present(&wrong, o)));
+    let mut minus = ml_matrix::identity(3)?;
+    put(&mut minus, 1, 1, -1.0);
+    r.expect("a negative variance", unusable(same_diagonal(&minus, search_default())));
+    put(&mut minus, 1, 1, 0.0);
+    r.expect("a variance of 0 alone", !unusable(same_diagonal(&minus, search_default())));
+    put(&mut minus, 2, 1, 0.5);
+    r.expect(
+        "a variance of 0 beside a covariance",
+        unusable(same_diagonal(&minus, search_default())),
+    );
+    put(&mut minus, 2, 1, NAN);
+    r.expect("a matrix with a NaN", unusable(semidefinite(&minus, 0.0)));
+    let long = zeros(2, 3)?;
+    r.expect("a matrix that is not square", unusable(semidefinite(&long, 0.0)));
+    let mut s = search_default();
+    s.floor = 1.0;
+    let unit = ml_matrix::identity(2)?;
+    r.expect("a floor of 1", unusable(same_diagonal(&unit, s)));
+    Ok(())
+}
+
+fn unusable(d: Result<Nearest, Error>) -> bool {
+    match d {
+        Ok(_) => false,
+        Err(_) => true,
+    }
+}
+
+fn edges(r: &mut Report) -> Result<(), Error>
+    uses io, alloc
+{
+    let o = shrinkage_default();
+    let none = zeros(4, 0)?;
+    let a = covariance(&none, o)?;
+    r.expect("no columns", a.values.data.len() == 0 && a.spectrum.condition == 1.0);
+    let flat = constant(6, 2, 1.5)?;
+    let b = covariance(&flat, o)?;
+    r.expect(
+        "constant columns",
+        ml_vector::largest_abs(&b.values.data) == 0.0 && b.shrinkage == 0.0,
+    );
+    let mut g = seeded(9);
+    let single = table(0, 8, 1, &mut g)?;
+    let c = covariance(&single, o)?;
+    r.expect("one column has no weight", c.shrinkage == 0.0 && c.spectrum.condition == 1.0);
+    // Two rows: the products of both rows are the same, so their variance is 0.
+    let two = table(0, 2, 4, &mut g)?;
+    let d = covariance(&two, o)?;
+    r.expect("two rows by Ledoit and Wolf", d.shrinkage < 1e-14);
+    let e = covariance(
+        &two,
+        Shrinkage { target: Target::Identity, rule: Rule::Oracle, standardized: false },
+    )?;
+    r.expect("two rows by the oracle", e.shrinkage > 0.1 && e.spectrum.least > 0.0);
+    // The ends of the range: the least and the largest numbers in the columns of one table.
+    let mut far = table(0, 9, 3, &mut g)?;
+    for i in 0..9usize {
+        let u = uniform(&mut g);
+        put(&mut far, i, 0, ml_real::LARGEST * (2.0 * u - 1.0));
+        put(&mut far, i, 1, 5e-324 * ml_real::round(20.0 * u));
+    }
+    let f = correlation(&far, o)?;
+    r.expect("numbers at both ends of the range", ml_vector::all_finite(&f.values.data));
+    let near = if f.values.data.len() > 1 { f.values.data[1] } else { NAN };
+    r.expect("they are nearly on a line", near > 0.9 * (1.0 - f.shrinkage));
+    // One correlation of -1 for all pairs of two columns leaves nothing positive.
+    let empty = zeros(0, 0)?;
+    let h = semidefinite(&empty, 0.0)?;
+    r.expect("no matrix to repair", h.values.data.len() == 0 && !h.changed);
+    let i = same_diagonal(&empty, search_default())?;
+    r.expect("no matrix to repair with its diagonal", i.values.data.len() == 0 && i.converged);
+    Ok(())
+}
+
+/// Wider matrices, with the conditions of the nearest matrix tested in rounded numbers.
+fn large(r: &mut Report) -> Result<(), Error>
+    uses io, alloc
+{
+    let sizes = [20usize, 60, 150];
+    for t in 0..3usize {
+        let n = sizes[t];
+        let mut g = seeded(t as u64 +% 500);
+        let a = crooked(0, n, &mut g)?;
+        let d = same_diagonal(&a, search_default())?;
+        let s = spectrum(&d.values)?;
+        let mut b = Buffer::new();
+        b.text("nearest correlation matrix, ");
+        b.uint(n as u64);
+        b.text(" variables: ");
+        b.uint(d.iterations as u64);
+        b.text(" decompositions, distance ");
+        decimal(&mut b, d.distance, 3);
+        b.text("\n");
+        let text = b.finish()?;
+        print_bytes(&text);
+        r.expect("a wide matrix converges", d.converged);
+        r.expect("a wide matrix is semidefinite", s.least > -1e-13 * s.largest);
+        let diagonal = ml_matrix::diagonal_of(&d.values)?;
+        let ones = filled(n, 1.0)?;
+        r.expect("a wide matrix keeps its diagonal", same_bits(&diagonal, &ones));
+        r.expect("rows and columns", ml_linalg::asymmetry(&d.values)? == 0.0);
+    }
+    Ok(())
+}
+
+// ---- Simulation ----
+
+/// Sums over the simulated tables of one setting.
+struct Losses {
+    sample: f64,
+    sample_square: f64,
+    /// For each estimate the sums of its squared error, of the square of the difference from that of
+    /// the sample, and of the weight.
+    errors: Vec<f64>,
+    squares: Vec<f64>,
+    weights: Vec<f64>,
+}
+
+fn choice(k: usize) -> Shrinkage {
+    let target = if k == 0 || k == 3 { 0usize } else { if k == 1 || k == 4 { 1 } else { 2 } };
+    Shrinkage {
+        target: target_of(target),
+        rule: rule_of(if k < 3 { 0 } else { 1 }),
+        standardized: false,
+    }
+}
+
+fn add_at(v: &mut [f64], k: usize, x: f64) {
+    if k < v.len() {
+        v[k] = v[k] + x;
+    }
+}
+
+fn one_table(l: &Matrix, c: &Matrix, rows: usize, g: &mut Rng, sums: &mut Losses) -> Result<
+    (),
+    Error,
+>
+    uses alloc
+{
+    let x = normal_rows(&l, rows, &mut g)?;
+    let s = covariance(
+        &x,
+        Shrinkage { target: Target::Diagonal, rule: Rule::Fixed(0.0), standardized: false },
+    )?;
+    let own = squared_error(&s.values, &c);
+    sums.sample = sums.sample + own;
+    sums.sample_square = sums.sample_square + own * own;
+    for k in 0..5usize {
+        let e = covariance(&x, choice(k))?;
+        let loss = squared_error(&e.values, &c);
+        add_at(&mut sums.errors, k, loss);
+        add_at(&mut sums.squares, k, (loss - own) * (loss - own));
+        add_at(&mut sums.weights, k, e.shrinkage);
+    }
+    Ok(())
+}
+
+/// One line for each population and size: the mean squared errors of the sample covariance and of the five
+/// estimates, the sums of squares of the differences, and the mean weights.
+fn risks(b: &mut Buffer, work: usize) -> Result<(), Error>
+    uses io, alloc
+{
+    let rows = [5usize, 10, 20, 50, 200];
+    let cols = [5usize, 20, 50];
+    for kind in 0..MODELS {
+        for j in 0..3usize {
+            let p = cols[j];
+            let c = model(kind, p)?;
+            let l = ml_cholesky::factor(&c)?;
+            for i in 0..5usize {
+                let n = rows[i];
+                let tables = if p > 20 { work / 10 } else { if p > 5 { work / 4 } else { work } };
+                let mut g = seeded((kind *% 100 +% j *% 10 +% i) as u64 +% 70000);
+                let mut sums = Losses {
+                    sample: 0.0,
+                    sample_square: 0.0,
+                    errors: filled(5, 0.0)?,
+                    squares: filled(5, 0.0)?,
+                    weights: filled(5, 0.0)?,
+                };
+                for _t in 0..tables {
+                    one_table(&l, &c, n, &mut g, &mut sums)?;
+                }
+                let head = [kind, n, p, tables];
+                counts(&mut b, "risk", &head);
+                let v = [sums.sample, sums.sample_square];
+                floats(&mut b, "sample", &v);
+                floats(&mut b, "errors", &sums.errors);
+                floats(&mut b, "squares", &sums.squares);
+                floats(&mut b, "weights", &sums.weights);
+            }
+        }
+    }
+    Ok(())
+}

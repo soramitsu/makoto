@@ -1,0 +1,170 @@
+use ml_cox_stage::{Stage, Study};
+use ml_cox_sums::{Ties, Trace};
+use ml_error::Error;
+use ml_infer::Test;
+use ml_matrix::{Matrix, shaped};
+use ml_model_basis::{Basis, based};
+use ml_model_glm::Separation;
+
+/// Cox's proportional hazards model: the hazard of a row is that of its stratum at the same time
+/// multiplied by `exp(x b + offset)`.
+///
+/// The coefficients maximize the partial likelihood, which leaves the hazard of the strata open. For
+/// some data no finite coefficients are best: a predictor that orders the events perfectly, such
+/// as a group without an event, makes its coefficient grow without end. `ml_cox_recession` detects
+/// this, and the record says so and holds the limit of the fit: infinite coefficients where they
+/// grow for ever, the finite limits of the others, and the limit of the likelihood.
+
+#[derive(Copy)]
+pub struct CoxOptions {
+    pub ties: Ties,
+    /// The fit ends when a step would change no coefficient by more than this share of its
+    /// standard error. That step is still taken, so the error that is left is about the square
+    /// of this. A number below 1e-13 counts as 1e-13.
+    pub tolerance: f64,
+    /// The most iterations. For separated data it holds for each of the fits in turn.
+    pub limit: usize,
+    /// A column of which less than this share is left after the columns before it is aliased.
+    /// `None` stands for `ml_linalg::rank_tolerance` of the design.
+    pub dependence: Option<f64>,
+}
+
+/// Efron's treatment of ties, the tolerance 1e-10 and at most 100 iterations.
+pub fn cox_options() -> CoxOptions;
+
+#[derive(Copy)]
+pub struct CoxStatistics {
+    /// The number of rows of positive weight, and how many of them have the event.
+    pub observations: usize,
+    pub events: usize,
+    /// The number of independent columns, the degrees of freedom of the three tests.
+    pub rank: usize,
+    /// The logarithm of the partial likelihood at the estimates, or its limit, and with all
+    /// coefficients 0.
+    pub likelihood: f64,
+    pub null_likelihood: f64,
+    /// `b' V^-1 b`. A NaN when a coefficient is infinite.
+    pub wald: f64,
+    /// `u' I^-1 u` with the score and the information for the coefficients 0.
+    pub score: f64,
+}
+
+/// A fitted model for `n` rows and `p` predictors. All numbers are in the units of the caller.
+pub struct Cox {
+    /// The logarithms of the hazard ratios for a difference of 1. NaN for a column that depends
+    /// on others, and also for one that is not determined once a separation was taken into
+    /// account. Infinite when the likelihood rises for ever along it.
+    pub coefficients: Vec<f64>,
+    /// The roots of the diagonal of the inverse information, NaN where the coefficient is not
+    /// finite. With a separation they are those of the last fit.
+    pub errors: Vec<f64>,
+    /// `coefficients / errors`.
+    pub ratios: Vec<f64>,
+    /// The columns that are not combinations of columns before them and of numbers that are
+    /// constant where rows are compared, in order.
+    pub kept: Vec<usize>,
+    pub aliased: Vec<usize>,
+    /// Row `i` gives column `aliased[i]` from the columns in `kept`, up to such numbers.
+    pub aliases: Matrix,
+    /// The last fit. Without a separation it has the same columns and coefficients.
+    pub basis: Basis,
+    /// The inverse information, a row and a column for each of `basis.kept`.
+    pub covariance: Matrix,
+    /// The weighted mean of each predictor.
+    pub centres: Vec<f64>,
+    /// `(x - centres) b + offset` for each row, without the columns that `basis` leaves out. The
+    /// larger, the earlier the event.
+    pub linear: Vec<f64>,
+    /// 0 for every row without a separation. With one, a row at a higher level has a hazard that
+    /// is infinitely larger in the limit, and `linear` compares rows of the same level.
+    pub levels: Vec<usize>,
+    /// The events of each row, 1 or 0, less the number expected from the model. NaN for a row of
+    /// weight 0. Times the weights they add up to 0 in every stratum.
+    pub martingale: Vec<f64>,
+    /// The deviance residuals, `sign(m) sqrt(-2 (m + d ln(d - m)))` for the martingale residual
+    /// `m` and `d` events.
+    pub deviances: Vec<f64>,
+    pub statistics: CoxStatistics,
+    pub ties: Ties,
+    /// The tolerance for dependent columns that was used.
+    pub dependence: f64,
+    /// `Complete` when in the limit only rows with the event are left to compare at each of their
+    /// times, so that the predictors say who has it, and `Quasi` when others are left too.
+    pub separation: Separation,
+    /// Whether the last step was within the tolerance. Without it the numbers are those of the
+    /// last iteration and not of the maximum.
+    pub converged: bool,
+    pub iterations: usize,
+    /// How often a step was halved.
+    pub halvings: usize,
+}
+
+/// The parts of `f` belong to `p` predictors.
+pub spec fn fitted(f: Cox, p: int) -> bool {
+    f.coefficients.len() == p
+        && f.errors.len() == p
+        && f.ratios.len() == p
+        && f.centres.len() == p
+        && based(f.basis, p)
+        && shaped(f.covariance, f.basis.kept.len(), f.basis.kept.len())
+}
+
+/// `f` has a number for each of `n` rows.
+pub spec fn lined(f: Cox, n: int) -> bool {
+    f.linear.len() == n && f.levels.len() == n && f.martingale.len() == n && f.deviances.len() == n
+}
+
+pub fn is_fitted(f: &Cox) -> bool
+    ensures result == fitted(f, f.coefficients.len());
+
+/// Fit the model. A weight multiplies the part of a row in the likelihood. With Breslow's treatment
+/// of ties a whole weight is the same as that many equal rows, and with Efron's it is not when
+/// events are tied.
+///
+/// `Error::Shape` and `Error::Domain` as for `ml_cox_stage::check_study`, and `Error::Domain` for a
+/// tolerance that is not positive.
+pub fn cox(s: &Study, o: &CoxOptions) -> Result<Cox, Error>
+    uses alloc
+    ensures match result {
+        Ok(f) => fitted(f, s.design.cols as int) && lined(f, s.sample.times.len()),
+        Err(_) => true,
+    };
+
+/// The three tests that all coefficients are 0. They agree for many events. The first holds also
+/// when a coefficient is infinite, and `wald` answers `Error::Domain` then. Each answers
+/// `Error::Domain` for a model without an independent column.
+///
+/// Twice the difference of the two likelihoods.
+pub fn likelihood_ratio(f: &Cox) -> Result<Test, Error>;
+
+pub fn wald(f: &Cox) -> Result<Test, Error>;
+
+pub fn score(f: &Cox) -> Result<Test, Error>;
+
+/// Wald's test that the coefficients of `columns` are 0, given the others in the model. For one column
+/// the effect is its hazard ratio for a difference of 1, with an interval for `level`. The errors are
+/// those of `ml_survival_term`. For a column with an infinite coefficient use `nested`.
+pub fn term(f: &Cox, columns: &[usize], level: f64) -> Result<Test, Error>
+    uses alloc;
+
+/// Twice the difference of the likelihoods of two models for the same rows, where the columns of
+/// `small` are combinations of those of `large`, compared with the chi-squared distribution. The
+/// caller answers for that. `Error::Domain` when `large` has no more independent columns, when one
+/// did not converge, and when they differ in the number of rows or events or in the treatment of
+/// ties.
+pub fn nested(small: &Cox, large: &Cox) -> Result<Test, Error>;
+
+/// The tables of the last fit again, for what else is computed from it.
+pub struct Resumed {
+    pub stage: Stage,
+    /// The linear predictors at the places, up to a number that is constant where rows are
+    /// compared.
+    pub linear: Vec<f64>,
+    pub trace: Trace,
+    /// The exponents of the scaled design.
+    pub exponents: Vec<i32>,
+}
+
+/// `Error::Shape` when `f` is not a fit of `s`.
+pub fn resume(s: &Study, f: &Cox) -> Result<Resumed, Error>
+    uses alloc;

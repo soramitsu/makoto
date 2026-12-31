@@ -1,0 +1,570 @@
+use learn_extrema_places::{found, nowhere, place};
+use learn_extrema_types::validate_probability;
+use learn_failure::refuse;
+use ml_error::Error;
+use ml_exp::{expm1, expm1_pair};
+use ml_log::log1p;
+use ml_random::split_mix;
+use ml_real::{min, next_down, next_up};
+use ml_sum::{Pair, pair_add, pair_div, pair_mul, two_product, two_sum};
+
+/// The number just below 1.
+const ALMOST_ONE: f64 = 0.9999999999999999;
+
+/// Recompute -ln(1-p) for a decision close to an integer. Scale the miss
+/// probability into [sqrt(1/2), sqrt(2)] without losing the low bits of 1-p.
+/// For p in (0, 1) the smallest possible miss probability is 2^-53.
+fn refined_loss(p: f64) -> f64 {
+    // Below 2^-54 the quadratic term cannot change the rounded answer.
+    // Forming the half argument below could lose a subnormal bit.
+    if p < 5.551115123125783e-17 {
+        return p;
+    }
+    let mut miss = two_sum(1.0, -p);
+    let mut shifts = 0.0;
+    for _ in 0..53usize {
+        if miss.hi >= 0.7071067811865476 {
+            break;
+        }
+        miss = Pair { hi: miss.hi * 2.0, lo: miss.lo * 2.0 };
+        shifts = shifts + 1.0;
+    }
+    // ln(miss) = 2 atanh(s). With |s| below 0.172, the tail after
+    // s^31/31 is bounded by |s|^33 / (33 (1-s^2)).
+    let s = pair_div(
+        pair_add(miss, Pair { hi: -1.0, lo: 0.0 }),
+        pair_add(miss, Pair { hi: 1.0, lo: 0.0 }),
+    );
+    let z = pair_mul(s, s);
+    let mut term = s;
+    let mut sum = s;
+    for i in 1..16usize {
+        term = pair_mul(term, z);
+        let odd = Pair { hi: 2.0 * (i as% f64) + 1.0, lo: 0.0 };
+        sum = pair_add(sum, pair_div(term, odd));
+    }
+    let ln_two = Pair { hi: 0.6931471805599453, lo: 2.3190468138462996e-17 };
+    let base = pair_mul(Pair { hi: shifts, lo: 0.0 }, ln_two);
+    let loss = pair_add(base, Pair { hi: -2.0 * sum.hi, lo: -2.0 * sum.lo });
+    loss.hi + loss.lo
+}
+
+/// Inputs are upper bounds in [2^-53, 1], so all products and split
+/// terms stay in the normal range. Keep a floor at the smallest positive
+/// miss probability that a binary64 request below one can require.
+fn upper_miss_product(a: f64, b: f64) -> f64 {
+    let product = two_product(a, b);
+    if product.hi < 1.1102230246251565e-16 {
+        return 1.1102230246251565e-16;
+    }
+    if product.lo > 0.0 {
+        return next_up(product.hi);
+    }
+    product.hi
+}
+
+/// In [2^-12, 1) every binary64 probability is a positive integer
+/// multiple of 2^-64. Multiplication by the power of two is exact.
+/// Taking the two's complement gives the scaled miss probability.
+fn miss_units(p: f64) -> u64 {
+    0u64 -% ((p * 18446744073709551616.0) as% u64)
+}
+
+/// Upper bound the miss probability in units of 2^-64. Round up every
+/// time. With B = 2^64 the largest numerator is (B-1)^2 + B-1, which
+/// fits in u128. Shifting by 64 produces a value at most B-1.
+fn enough_short(fraction: f64, confidence: f64, draws: usize) -> bool {
+    if draws == 0 || draws > 64 {
+        return false;
+    }
+    let factor = miss_units(fraction);
+    let mut upper = factor;
+    for i in 1..draws {
+        let product = (upper as u128) *% (factor as u128);
+        upper = ((product +% (u64::MAX as u128)) >> 64) as% u64;
+    }
+    upper <= miss_units(confidence)
+}
+
+/// Certify a proposed reduction using the geometric bound alone. Round
+/// the miss probability upward at each multiplication and compare it
+/// with the exact difference 1-confidence. An inconclusive comparison
+/// leaves the original ceiling in force.
+fn enough_draws(fraction: f64, confidence: f64, draws: usize) -> bool {
+    if fraction >= 0.000244140625
+        && fraction < confidence
+        && confidence < 1.0
+        && draws <= 64
+        && enough_short(fraction, confidence, draws) {
+        return true;
+    }
+    let miss = two_sum(1.0, -fraction);
+    let mut power = if miss.lo > 0.0 { next_up(miss.hi) } else { miss.hi };
+    let mut bound = 1.0;
+    let mut count = draws;
+    for _ in 0..64usize {
+        if count == 0 {
+            break;
+        }
+        if count % 2 == 1 {
+            bound = upper_miss_product(bound, power);
+        }
+        count = count / 2;
+        power = upper_miss_product(power, power);
+    }
+    let limit = two_sum(1.0, -confidence);
+    count == 0 && (bound < limit.hi || (bound == limit.hi && limit.lo >= 0.0))
+}
+
+/// For a recording of length L with K qualifying positions, the
+/// conditional hit probability after one miss is K / (L-1). After
+/// later misses it only increases. With K >= pL the increment over
+/// p is at least p/L. Round that increment down in units of 2^-64.
+fn enough_distinct(len: usize, fraction: f64, confidence: f64, draws: usize) -> bool {
+    if draws < 2 || draws >= len || draws > 64 || len == 0 {
+        return false;
+    }
+    if !(fraction >= 0.000244140625 && fraction < confidence && confidence < 0.5) {
+        return false;
+    }
+    let first = miss_units(fraction);
+    let gain = (0u64 -% first) / (len as u64);
+    if gain == 0 {
+        return false;
+    }
+    if gain >= first {
+        return true;
+    }
+    let later = first -% gain;
+    let mut upper = first;
+    for i in 1..draws {
+        let product = (upper as u128) *% (later as u128);
+        upper = ((product +% (u64::MAX as u128)) >> 64) as% u64;
+    }
+    upper <= miss_units(confidence)
+}
+
+/// Single rounding of x + a*b for small normal corrections.
+/// The product has finer spacing than the sum in these calls.
+fn rounded_correction(x: f64, a: f64, b: f64) -> f64 {
+    let correction = two_product(a, b);
+    let sum = two_sum(x, correction.hi);
+    // The halfway points next to sum.hi lie on the grid of the
+    // product. Its retained tail can change only a tie.
+    if correction.lo > 0.0 && sum.lo == (next_up(sum.hi) - sum.hi) * 0.5 {
+        return next_up(sum.hi);
+    }
+    if correction.lo < 0.0 && sum.lo == (next_down(sum.hi) - sum.hi) * 0.5 {
+        return next_down(sum.hi);
+    }
+    sum.hi
+}
+
+/// Model the small negative argument to log1p on ARM64 Darwin.
+fn tiny_loss(p: f64) -> f64 {
+    rounded_correction(p, 0.5 * p, p)
+}
+
+fn tiny_argument(p: f64) -> bool {
+    p >= 1.1102230246251565e-16 && p < 9.094947017729282e-13
+}
+
+fn decision_loss(p: f64) -> f64 {
+    if tiny_argument(p) { tiny_loss(p) } else { refined_loss(p) }
+}
+
+/// If rounding a logarithm can change the ceiling, refine both logarithms.
+/// Near large quotients a representable step can span several draws.
+fn rank_ratio(fraction: f64, confidence: f64, len: usize) -> f64 {
+    let a = -log1p(-confidence);
+    let b = -log1p(-fraction);
+    let original = a / b;
+    if next_down(b) > 0.0
+        && f64_ceil(next_down(a) / next_up(b)) != f64_ceil(next_up(a) / next_down(b)) {
+        let refined = decision_loss(confidence) / decision_loss(fraction);
+        let smaller = f64_ceil(refined) as% usize;
+        if smaller < len
+            && smaller < (f64_ceil(original) as% usize)
+            && !enough_draws(fraction, confidence, smaller)
+            && !(enough_distinct(len, fraction, confidence, smaller)
+                && rank_confidence(fraction, smaller) >= confidence) {
+            return original;
+        }
+        return refined;
+    }
+    original
+}
+
+/// Exact ceil(len*p) from the binary64 encoding of 0 < p < 1.
+/// A length fits in 64 bits and the significand has 53 bits. For
+/// p below 2^-64 exactly one qualifying position suffices.
+fn qualifying(len: usize, p: f64) -> u128 {
+    let bits = f64_to_bits(p);
+    let exponent = (bits >> 52) as% u32;
+    if exponent < 959 {
+        return 1;
+    }
+    if exponent > 1022 {
+        return len as u128;
+    }
+    let mantissa = (bits & 0xfffffffffffff) | 0x10000000000000;
+    let product = (len as u128) *% (mantissa as u128);
+    let shift = 1075u32 -% exponent;
+    if shift >= 128 {
+        return 1;
+    }
+    ((product -% 1) >> shift) +% 1
+}
+
+/// floor((1-c)*2^128) = 2^128 - ceil(c*2^128), for 0 < c < 1.
+fn allowed_miss(c: f64) -> u128 {
+    let bits = f64_to_bits(c);
+    let exponent = (bits >> 52) as% u32;
+    let mantissa = ((bits & 0xfffffffffffff) | 0x10000000000000) as u128;
+    if exponent <= 894 {
+        return u128::MAX;
+    }
+    if exponent >= 947 {
+        let offset = exponent -% 947;
+        if offset >= 128 {
+            return 0;
+        }
+        return 0u128 -% (mantissa <<% offset);
+    }
+    let shift = 947u32 -% exponent;
+    if shift >= 128 {
+        return 0;
+    }
+    0u128 -% (((mantissa -% 1) >> shift) +% 1)
+}
+
+/// ceil(a*b / 2^128). Each intermediate product uses two 64-bit
+/// operands. The sum of three low words fits in 66 bits. The ceiling
+/// cannot exceed 2^128-1 even at the largest representable operands.
+fn rounded_miss(a: u128, b: u128) -> u128 {
+    let mask = u64::MAX as u128;
+    let low = (a & mask) *% (b & mask);
+    let left = (a >> 64) *% (b & mask);
+    let right = (b >> 64) *% (a & mask);
+    let mid = (low >> 64) +% (left & mask) +% (right & mask);
+    let high = (a >> 64) *% (b >> 64);
+    let whole = high +% (left >> 64) +% (right >> 64) +% (mid >> 64);
+    if (low & mask) == 0 && (mid & mask) == 0 { whole } else { whole +% 1 }
+}
+
+/// With n positions and m qualifying, the miss probability is a product
+/// of b factors 1-m/(n-i). Their geometric mean is no larger than
+/// their arithmetic mean, which is at most 1-2m/(2n-b+1) by convexity
+/// of the reciprocal. Round the bound upwards, including every square.
+fn finite_sufficient(n: u128, m: u128, b: usize, limit: u128) -> bool {
+    if m == 0 || m > n || b == 0 {
+        return false;
+    }
+    if (b as u128) > n -% m {
+        return true;
+    }
+    let den = n +% n -% (b as u128) +% 1;
+    if den == 0 {
+        return false;
+    }
+    let mut rem = den -% m -% m;
+    let mut factor = 0u128;
+    // The denominator has at most 65 bits, leaving room for 60 bits
+    // per digit. The quotient is below one by at least 2 / den.
+    for i in 0..3usize {
+        let width = if i == 2 { 8u32 } else { 60u32 };
+        let wide = rem <<% width;
+        factor = (factor <<% width) | (wide / den);
+        rem = wide % den;
+    }
+    if rem != 0 {
+        factor = factor +% 1;
+    }
+    let mut count = b;
+    let mut started = false;
+    let mut bound = 0u128;
+    for i in 0..64usize {
+        if count & 1 != 0 {
+            bound = if started { rounded_miss(bound, factor) } else { factor };
+            started = true;
+        }
+        count = count >> 1;
+        if count == 0 {
+            return started && bound <= limit;
+        }
+        factor = rounded_miss(factor, factor);
+    }
+    false
+}
+
+/// Preserve the reference count whenever it is certified. Otherwise
+/// first try one additional draw, then bisect toward the full scan.
+/// The upper endpoint always has a certificate, including exhaustion.
+fn safe_count(len: usize, p: f64, c: f64, draws: usize) -> usize {
+    if draws >= len {
+        return len;
+    }
+    let n = len as u128;
+    let m = qualifying(len, p);
+    let limit = allowed_miss(c);
+    if finite_sufficient(n, m, draws, limit) {
+        return draws;
+    }
+    let mut lo = draws + 1;
+    if finite_sufficient(n, m, lo, limit) {
+        return lo;
+    }
+    let mut hi = len;
+    for i in 0..64usize {
+        if lo >= hi || hi - lo <= 1 {
+            break;
+        }
+        let mid = lo +% (hi - lo) / 2;
+        if finite_sufficient(n, m, mid, limit) {
+            hi = mid;
+        } else {
+            lo = mid;
+        }
+    }
+    hi
+}
+
+pub fn rank_budget(len: usize, fraction: f64, confidence: f64) -> Result<usize, Failure> {
+    if len == 0 {
+        return Err(refuse(Error::Domain, "rank search needs a nonempty recording"));
+    }
+    validate_probability(fraction)?;
+    validate_probability(confidence)?;
+    if confidence <= fraction {
+        return Ok(1);
+    }
+    if confidence == 1.0 {
+        return Ok(len);
+    }
+    let draws: f64 = rank_ratio(fraction, confidence, len);
+    let whole: usize = f64_ceil(draws) as% usize;
+    let cap: usize = if whole < 1 { 1 } else if whole > len { len } else { whole };
+    // The logarithm ratio can round down to the preceding integer.
+    if cap < len && short_of(len, fraction, cap, confidence) {
+        return Ok(safe_count(len, fraction, confidence, cap + 1));
+    }
+    Ok(safe_count(len, fraction, confidence, cap))
+}
+
+/// A degree-five approximation to (exp(t) - 1 - t) / t².
+/// Start with the nonzero roots of T7(32t) and correct the rounded
+/// coefficients for the reference evaluation. Round the square first.
+fn small_attained(x: f64) -> f64 {
+    let fifth = 0.00019841848707288586;
+    let fourth = rounded_correction(0.0013889312794986832, -x, fifth);
+    let third = rounded_correction(0.008333333329394604, -x, fourth);
+    let second = rounded_correction(0.04166666664596574, -x, third);
+    let first = rounded_correction(0.16666666666666768, -x, second);
+    let coefficient = rounded_correction(0.5000000000000026, -x, first);
+    rounded_correction(x, -(x * x), coefficient)
+}
+
+/// Verify that even the revised lower estimate is at least the geometric
+/// confidence. With 2^-12 <= p < c < 1/2 both miss factors are exact in
+/// units of 2^-64. Discarding the low word rounds the miss product down.
+fn below_estimate(fraction: f64, estimate: f64, draws: usize) -> bool {
+    if !(fraction >= 0.000244140625 && fraction < estimate && estimate < 0.5)
+        || draws < 2
+        || draws > 64 {
+        return false;
+    }
+    let factor = miss_units(fraction);
+    let mut lower = factor;
+    for i in 1..draws {
+        let product = (lower as u128) *% (factor as u128);
+        lower = (product >> 64) as% u64;
+    }
+    lower >= miss_units(estimate)
+}
+
+/// Sum exp(t)-1 without adding the constant term. For |t| <= 0.51
+/// the truncation error after degree 21 is below 0.51^22 * 2 / 22!.
+fn loss_series(t: Pair) -> Pair {
+    let mut term = t;
+    let mut sum = t;
+    for i in 2..22usize {
+        term = pair_div(pair_mul(term, t), Pair { hi: i as% f64, lo: 0.0 });
+        sum = pair_add(sum, term);
+    }
+    sum
+}
+
+/// Refine an ambiguous last bit of 1-exp(-x). Split exp(-x) at
+/// a = round(exp(-k log(2)/128)). The difference from a is small.
+/// Require agreement after rounding its absolute value, its relative
+/// value, and the sum of the two relative corrections with their cross term.
+fn attained(fraction: f64, draws: usize, x: f64) -> f64 {
+    if !(x >= 0.03125 && x < 0.5) {
+        return -expm1(-x);
+    }
+    let raw = expm1_pair(-x);
+    let prior = -(raw.hi + raw.lo);
+    let step = next_up(prior) - prior;
+    if f64_abs(raw.lo) < 0.25 * step {
+        return prior;
+    }
+    let k = f64_ceil(x * 184.6649652337873);
+    let z = pair_mul(
+        Pair { hi: k / 128.0, lo: 0.0 },
+        Pair { hi: 0.6931471805599453, lo: 2.3190468138462996e-17 },
+    );
+    let anchor = pair_add(Pair { hi: 1.0, lo: 0.0 }, loss_series(Pair { hi: -z.hi, lo: -z.lo }));
+    let a = anchor.hi;
+    let base = 1.0 - a;
+    let r = loss_series(pair_add(z, Pair { hi: -x, lo: 0.0 }));
+    let tail = anchor.lo / a;
+    let correction = pair_add(pair_mul(anchor, r), Pair { hi: anchor.lo, lo: 0.0 });
+    let direct = base - correction.hi;
+    if prior == direct || f64_abs(direct - prior) > step {
+        return prior;
+    }
+    let relative = pair_div(correction, Pair { hi: a, lo: 0.0 });
+    // Rounding the multiplication before the subtraction, or changing
+    // the order of the two small terms, must give the same answer.
+    let cross = r.hi * tail;
+    let split = (r.hi + tail) + cross;
+    let nested = r.hi + (tail + cross);
+    if rounded_correction(base, -a, relative.hi) != direct
+        || base - a * relative.hi != direct
+        || rounded_correction(base, -a, split) != direct
+        || rounded_correction(base, -a, nested) != direct {
+        return prior;
+    }
+    if direct < prior && !below_estimate(fraction, direct, draws) {
+        return prior;
+    }
+    direct
+}
+
+/// Keep both rounded stages of the reference decision separate.
+/// The public estimate uses the same midrange rounding test.
+fn short_of(len: usize, fraction: f64, draws: usize, confidence: f64) -> bool {
+    if draws == 1 {
+        return fraction < confidence;
+    }
+    let unit = if tiny_argument(fraction) { tiny_loss(fraction) } else { -log1p(-fraction) };
+    let x = unit * (draws as% f64);
+    if tiny_argument(x) {
+        // The square rounds first. Compare after the final fused addition.
+        let attained = rounded_correction(x, -(x * x), 0.5000000000000026 - x / 6.0);
+        return attained < confidence;
+    }
+    // Only request a further draw. A higher estimate cannot cancel
+    // a shortfall found by the ordinary high-precision calculation.
+    if x >= 9.094947017729282e-13 && x < 0.03125 && small_attained(x) < confidence {
+        return true;
+    }
+    let estimate = min(attained(fraction, draws, x), ALMOST_ONE);
+    if estimate < confidence {
+        return true;
+    }
+    // Never remove a draw solely on the strength of a rounded estimate.
+    if x >= 0.03125 && x < 0.5 && -expm1(-x) < confidence {
+        return !enough_draws(fraction, confidence, draws)
+            && !enough_distinct(len, fraction, confidence, draws);
+    }
+    false
+}
+
+pub fn rank_confidence(fraction: f64, draws: usize) -> f64 {
+    // Preserve the exact one-draw boundary. For longer runs a positive miss probability can round
+    // away, so keep the bound below certainty.
+    if draws == 1 {
+        return fraction;
+    }
+    min(attained(fraction, draws, -log1p(-fraction) * draws as% f64), ALMOST_ONE)
+}
+
+/// A sampling claim is a lower bound for this recording. Retain
+/// the original rounded estimate whenever the finite miss bound
+/// certifies it. Even a single draw already certifies the fraction.
+pub fn reported_confidence(len: usize, fraction: f64, draws: usize) -> f64 {
+    if draws == 0 || len == 0 {
+        return 0.0;
+    }
+    if draws == 1 {
+        return fraction;
+    }
+    let estimate = rank_confidence(fraction, draws);
+    if estimate <= fraction {
+        return estimate;
+    }
+    let n = len as u128;
+    let m = qualifying(len, fraction);
+    // Any one qualifying position is drawn with probability draws/len.
+    // This is exact for a single qualifying position, even at usize::MAX.
+    if qualifying(len, estimate) <= (draws as u128) {
+        return estimate;
+    }
+    if finite_sufficient(n, m, draws, allowed_miss(estimate)) {
+        return estimate;
+    }
+    // Only round toward smaller supported claims. Try the immediate
+    // predecessor first. If necessary, bisect among positive encodings,
+    // keeping the lower endpoint certified throughout.
+    let lower = next_down(estimate);
+    if lower <= fraction || finite_sufficient(n, m, draws, allowed_miss(lower)) {
+        return lower;
+    }
+    let mut lo = f64_to_bits(fraction);
+    let mut hi = f64_to_bits(lower);
+    for i in 0..64usize {
+        if lo >= hi || hi - lo <= 1 {
+            break;
+        }
+        let mid = lo +% (hi - lo) / 2;
+        if finite_sufficient(n, m, draws, allowed_miss(f64_from_bits(mid))) {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    f64_from_bits(lo)
+}
+
+// Reject the excess 2^64 mod n words before reducing modulo n.
+pub fn below(n: usize, state: &mut u64) -> usize {
+    let size: u64 = n as u64;
+    let skip: u64 = (0u64 -% size) % size;
+    let mut x: u64 = split_mix(&mut state);
+    for _ in 0..usize::MAX {
+        if x >= skip {
+            break;
+        }
+        x = split_mix(&mut state);
+    }
+    (x % size) as usize
+}
+
+pub fn times(len: usize, seed: u64) -> Times {
+    Times { left: len, state: seed, slots: nowhere() }
+}
+
+// Lazy Fisher-Yates. Only displaced slots in the unqueried prefix need storage. Pop the last slot
+// and move its value to the sampled slot.
+pub fn draw(t: &mut Times) -> Result<Option<usize>, Failure> {
+    if t.left == 0 {
+        return Ok(None);
+    }
+    let last: usize = t.left - 1;
+    t.left = last;
+    let j: usize = below(last + 1, &mut t.state);
+    let tail: usize = match found(&t.slots, last) {
+        Some(v) => v,
+        None => last,
+    };
+    if j == last {
+        return Ok(Some(tail));
+    }
+    // No later draw asks for a slot from `last` on.
+    let before = place(&mut t.slots, j, tail, last)?;
+    match before {
+        Some(v) => Ok(Some(v)),
+        None => Ok(Some(j)),
+    }
+}

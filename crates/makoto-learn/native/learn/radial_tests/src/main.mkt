@@ -1,0 +1,140 @@
+mod cases;
+mod cases_band;
+mod cases_probe;
+mod learn_emit;
+mod learn_failure;
+mod learn_geometry;
+mod learn_model;
+mod learn_radial;
+mod learn_radial_audit;
+mod learn_radial_axis;
+mod learn_radial_bands;
+mod learn_radial_cut;
+mod learn_radial_queries;
+mod learn_radial_subunit;
+mod learn_sample;
+mod ml_buffer;
+mod ml_check;
+mod ml_error;
+mod ml_files;
+mod ml_text;
+mod radial_checks;
+mod subunit_checks;
+
+use cases::power;
+use learn_failure::{Failure, cloned, closed, join, plain};
+use learn_radial_audit::radius;
+use learn_radial_axis::{Axis, DEGREES};
+use ml_buffer::Buffer;
+use ml_check::Report;
+use ml_error::status;
+use ml_files::{argument, write_file};
+use ml_text::equal;
+
+/// The random state at the first box, after the shares and the orders.
+const BOXES: u64 = 11390092226438787405;
+
+/// Run every check. With a directory as argument 1, also write the cases there that `golden/`
+/// holds as computed by the Rust library, and to `radii.txt` every distance that an audit can
+/// compute. With `part` as argument 1, only print the searches of the first 8 boxes.
+fn main() -> u8
+    uses io, env, fs, alloc
+{
+    let mut r = Report::new();
+    let done = all(&mut r);
+    match done {
+        Ok(_) => r.finish(),
+        Err(e) => {
+            print_str("stopped by an error, status ");
+            print_uint(status(e.kind) as u64);
+            println();
+            status(e.kind)
+        }
+    }
+}
+
+fn all(r: &mut Report) -> Result<(), Failure>
+    uses io, env, fs, alloc
+{
+    let directory = match argument(1) {
+        Ok(d) => d,
+        Err(_) => {
+            checks(&mut r)?;
+            return Ok(());
+        }
+    };
+    if equal(&directory, "part") {
+        return part();
+    }
+    checks(&mut r)?;
+    let mut state: u64 = 20260917;
+    let mut cases = Buffer::new();
+    let mut probes = Buffer::new();
+    cases_probe::audited(&mut r, &mut probes, true)?;
+    cases_probe::refusals(&mut probes, true)?;
+    cases_band::band_refusals(&mut cases, true)?;
+    cases_band::shares(&mut cases, &mut state, 40)?;
+    cases_band::orders(&mut cases, &mut state, 12)?;
+    r.expect("the boxes begin at the state of the part", state == BOXES);
+    cases_probe::probes(&mut probes, &mut state, 1200)?;
+    cases_probe::squares(&mut probes, &mut state, 24)?;
+    cases_band::bands(&mut cases, &mut state, 60)?;
+    save(&directory, "/probes.txt", probes)?;
+    save(&directory, "/cases.txt", cases)?;
+    let distances = radii()?;
+    save(&directory, "/radii.txt", distances)?;
+    Ok(())
+}
+
+fn checks(r: &mut Report) -> Result<(), Failure>
+    uses io, alloc
+{
+    radial_checks::run(&mut r, true)?;
+    subunit_checks::run(&mut r, true)?;
+    Ok(())
+}
+
+fn part() -> Result<(), Failure>
+    uses io, alloc
+{
+    let mut state: u64 = BOXES;
+    let mut lines = Buffer::new();
+    cases_probe::probes(&mut lines, &mut state, 8)?;
+    print_bytes(&lines.data);
+    Ok(())
+}
+
+fn save(directory: &[u8], name: &[u8], text: Buffer) -> Result<(), Failure>
+    uses fs, alloc
+{
+    let data = closed(text)?;
+    let mut path = cloned(&directory)?;
+    join(&mut path, &name)?;
+    match write_file(&path, &data) {
+        Ok(_) => Ok(()),
+        Err(e) => Err(plain(e)),
+    }
+}
+
+/// A line with the degree, the score and the bits of the distance, for each degree and all
+/// offsets from 0 to 255 whose first is not the smaller one.
+fn radii() -> Result<Buffer, Failure>
+    uses alloc
+{
+    let mut out = Buffer::new();
+    for d in 0..3usize {
+        let axis = Axis { center: [0, 0], degree: DEGREES[d] };
+        for x in 0..256i64 {
+            for y in 0..x + 1 {
+                let z: i64 = power(x, d as u64) +% power(y, d as u64);
+                out.uint(DEGREES[d] as u64);
+                out.text(" ");
+                out.sint(z);
+                out.text(" ");
+                out.uint(f64_to_bits(radius(axis, z)));
+                out.text("\n");
+            }
+        }
+    }
+    Ok(out)
+}

@@ -1,0 +1,119 @@
+use ml_exp::{exp, expm1};
+use ml_extended::{Tail, ln_extended, log1p_extended, negated, rounded};
+use ml_log::{ln, log1p};
+use ml_stats_sums::{ZERO, collect, difference, number, plain, settled};
+use ml_sum::{Pair, pair_div, pair_mul, two_product};
+
+/// `x^n` by repeated squares.
+fn power(x: Pair, n: usize) -> Pair {
+    let mut out = plain(1.0);
+    let mut square = x;
+    let mut rest = n;
+    for _k in 0..64u32 {
+        if rest == 0 {
+            break;
+        }
+        if rest % 2 == 1 {
+            out = pair_mul(out, square);
+        }
+        rest = rest / 2;
+        if rest > 0 {
+            square = pair_mul(square, square);
+        }
+    }
+    out
+}
+
+/// Keep the low part for the logarithm, which can be very close to zero.
+fn fisher_pair(g: f64, m: usize) -> Pair {
+    if m == 0 || !(g >= 0.0 && g <= 1.0) {
+        return plain(0.0 / 0.0);
+    }
+    if g * m as% f64 <= 1.0 {
+        return plain(1.0);
+    }
+    // All shares are below g with at most the probability exp(-expected), for the shares of a sum
+    // are negatively associated.
+    let expected = m as% f64 * exp((m -% 1) as% f64 * log1p(0.0 - g));
+    if expected > 40.0 {
+        return plain(1.0);
+    }
+    let mut s = ZERO;
+    let mut choices = plain(1.0);
+    for k in 0..m {
+        let j = k +% 1;
+        choices = pair_div(pair_mul(choices, number(m -% k)), number(j));
+        let left = difference(plain(1.0), two_product(g, j as% f64));
+        if left.hi <= 0.0 {
+            break;
+        }
+        let t = pair_mul(choices, power(left, m -% 1));
+        collect(&mut s, if j % 2 == 1 { t } else { Pair { hi: 0.0 - t.hi, lo: 0.0 - t.lo } });
+        // From here on the terms fall at least by a factor each.
+        if j as% f64 > 2.0 * expected && t.hi < 1e-40 * s.hi {
+            break;
+        }
+    }
+    let p = settled(s);
+    if p.hi > 1.0 || p.hi == 1.0 && p.lo > 0.0 {
+        return plain(1.0);
+    }
+    if p.hi < 0.0 { ZERO } else { p }
+}
+
+pub fn fisher_p(g: f64, m: usize) -> f64 {
+    fisher_pair(g, m).hi
+}
+
+pub fn ln_fisher_p(g: f64, m: usize) -> f64 {
+    let p = fisher_pair(g, m);
+    if p.hi > 1e-290 {
+        return ln_extended(p).hi;
+    }
+    if !(p.hi >= 0.0) {
+        return p.hi;
+    }
+    // The other terms are less than the first one times itself.
+    ln(m as% f64) + (m -% 1) as% f64 * log1p(0.0 - g)
+}
+
+pub fn share_p(g: f64, m: usize) -> f64 {
+    if m == 0 || !(g >= 0.0 && g <= 1.0) {
+        return 0.0 / 0.0;
+    }
+    if m == 1 {
+        return 1.0;
+    }
+    if g == 1.0 {
+        return 0.0;
+    }
+    let x = log1p_extended(plain(0.0 - g));
+    rounded(Tail { log: pair_mul(number(m -% 1), x), factor: plain(1.0) })
+}
+
+pub fn local_p(ratio: f64, others: usize) -> f64 {
+    if others == 0 || !(ratio >= 0.0) {
+        return 0.0 / 0.0;
+    }
+    if others == 1 {
+        return 1.0 / (1.0 + ratio);
+    }
+    // For at least two comparisons the probability decreases with their number.
+    // Above this ratio even the case of two rounds to zero.
+    if ratio > 1e170 {
+        return 0.0;
+    }
+    let n = number(others);
+    let x = log1p_extended(pair_div(plain(ratio), n));
+    rounded(Tail { log: negated(pair_mul(n, x)), factor: plain(1.0) })
+}
+
+pub fn any_of(p: f64, m: usize) -> f64 {
+    if !(p >= 0.0 && p <= 1.0) {
+        return 0.0 / 0.0;
+    }
+    if p == 1.0 {
+        return if m == 0 { 0.0 } else { 1.0 };
+    }
+    0.0 - expm1(m as% f64 * log1p(0.0 - p))
+}

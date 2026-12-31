@@ -1,0 +1,64 @@
+use ml_error::Error;
+
+/// Where the gaps of a series are, and rules to fill them.
+///
+/// A filled value is a guess. Statistics computed from a filled series, above all variances and
+/// autocorrelations, count it as an observation. So fill where a method needs a value for every
+/// step, and say so with the result.
+
+/// Steps without a value, from `start` on, that have a value or an end of the series on both
+/// sides.
+#[derive(Copy)]
+pub struct Gap {
+    pub start: usize,
+    pub length: usize,
+}
+
+/// All gaps in their order.
+pub fn gaps(xs: &[f64]) -> Result<Vec<Gap>, Error>
+    uses alloc;
+
+/// What takes the place of a missing value.
+#[derive(Copy)]
+pub enum Fill {
+    /// The last value before the gap.
+    Previous,
+    /// The first value after the gap.
+    Next,
+    /// The nearer of the two, and the earlier one at equal distances.
+    Nearest,
+    /// The straight line between the values on both sides, computed with twice the precision and
+    /// rounded once.
+    Linear,
+    /// The straight line between the nearest values before and after that are whole multiples of
+    /// this period away, so that a season is kept. A period of 1 is `Linear`.
+    Season(usize),
+    /// This number.
+    Constant(f64),
+    /// The mean of all values, which flattens the series and its variance.
+    Mean,
+    Median,
+}
+
+/// `longest` for no limit.
+pub const ANY_LENGTH: usize = 18446744073709551615;
+
+pub struct Filled {
+    pub values: Vec<f64>,
+    /// How many values were filled, and how many steps are still missing.
+    pub filled: usize,
+    pub left: usize,
+}
+
+/// Fill gaps of at most `longest` steps, and leave longer ones as they are. A rule that finds no
+/// value on a side it needs leaves the step missing: nothing is continued beyond the first and the
+/// last value, except by `Previous`, `Next` and `Nearest`, which need one side only.
+///
+/// `Error::Domain` for a period of 0, for a constant that is not finite, and for the mean or the
+/// median of no values.
+pub fn fill_gaps(xs: &[f64], rule: Fill, longest: usize) -> Result<Filled, Error>
+    uses alloc
+    ensures match result {
+        Ok(f) => f.values.len() == xs.len(),
+        Err(_) => true,
+    };

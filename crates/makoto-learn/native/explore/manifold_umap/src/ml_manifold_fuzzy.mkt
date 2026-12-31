@@ -1,0 +1,168 @@
+use ml_exp::exp;
+use ml_log::log2;
+use ml_manifold_links::{Blend, blended};
+use ml_neighbors_graph::graph;
+use ml_vec::{filled, product, row_fits};
+use ml_vector::all_finite;
+
+/// The least membership.
+const FAINT: f64 = 1e-300;
+
+fn mean(ds: &[f64]) -> f64 {
+    let mut s = 0.0;
+    for j in 0..ds.len() {
+        s = s + ds[j];
+    }
+    if ds.len() > 0 { s / (ds.len() as% f64) } else { 0.0 }
+}
+
+/// The positive distance number `connectivity`, or the last one.
+fn reach(ds: &[f64], connectivity: usize) -> f64 {
+    let mut found: usize = 0;
+    let mut last = 0.0;
+    for j in 0..ds.len() {
+        if ds[j] > 0.0 && found < connectivity {
+            found = found + 1;
+            last = ds[j];
+        }
+    }
+    last
+}
+
+/// What is left of a distance beyond `rho`.
+fn beyond(d: f64, rho: f64) -> f64 {
+    if d > rho { d - rho } else { 0.0 }
+}
+
+/// The width of a point.
+#[derive(Copy)]
+struct Width {
+    sigma: f64,
+    matched: bool,
+}
+
+/// Solve for the width. `least` is the smallest one allowed.
+fn width(ds: &[f64], rho: f64, least: f64) -> Width {
+    let k = ds.len() as% f64;
+    let goal = log2(k);
+    let mut s = 0.0;
+    let mut matched = false;
+    for _step in 0..200usize {
+        let mut sum = 0.0;
+        let mut slope = 0.0;
+        for j in 0..ds.len() {
+            let e = beyond(ds[j], rho);
+            let v = exp(-s * e);
+            sum = sum + v;
+            slope = slope + e * v;
+        }
+        if f64_abs(sum - goal) <= TOLERANCE {
+            matched = true;
+            break;
+        }
+        // Below the goal only by rounding, or with no point beyond `rho` left to give way.
+        if sum < goal || !(slope > 0.0) || s * least >= 1.0 {
+            break;
+        }
+        s = s + (sum - goal) / slope;
+    }
+    if !matched || s == 0.0 || s * least > 1.0 {
+        return Width { sigma: least, matched: false };
+    }
+    Width { sigma: 1.0 / s, matched: true }
+}
+
+fn write(ds: &[f64], rho: f64, sigma: f64, out: &mut [f64])
+    ensures out.len() == old(out).len()
+{
+    for j in 0..ds.len()
+        invariant out.len() == old(out).len()
+    {
+        if j < out.len() {
+            let v = if sigma > 0.0 { exp(-beyond(ds[j], rho) / sigma) } else { 1.0 };
+            out[j] = if v < FAINT { FAINT } else { v };
+        }
+    }
+}
+
+fn each(
+    ds: &[f64],
+    rows: usize,
+    k: usize,
+    connectivity: usize,
+    out: &mut [f64],
+    rho: &mut [f64],
+    sigma: &mut [f64],
+) -> usize
+    requires ds.len() == rows * k && out.len() == rows * k
+    requires rho.len() == rows && sigma.len() == rows
+    ensures out.len() == old(out).len()
+    ensures rho.len() == old(rho).len()
+    ensures sigma.len() == old(sigma).len()
+{
+    let everywhere = mean(&ds);
+    let mut missed: usize = 0;
+    for i in 0..rows
+        invariant out.len() == rows * k && rho.len() == rows && sigma.len() == rows
+    {
+        proof {
+            row_fits(i as int, rows as int, k as int);
+        }
+        let r = reach(&ds[i * k..i * k + k], connectivity);
+        let own = if r > 0.0 { mean(&ds[i * k..i * k + k]) } else { everywhere };
+        let w = width(&ds[i * k..i * k + k], r, 1e-3 * own);
+        write(&ds[i * k..i * k + k], r, w.sigma, &mut out[i * k..i * k + k]);
+        rho[i] = r;
+        sigma[i] = w.sigma;
+        if !w.matched {
+            missed = missed +% 1;
+        }
+    }
+    missed
+}
+
+/// `each` for lists whose lengths are tested here.
+fn fill_all(
+    near: &Nearest,
+    connectivity: usize,
+    out: &mut [f64],
+    rho: &mut [f64],
+    sigma: &mut [f64],
+) -> Result<usize, Error>
+    ensures out.len() == old(out).len()
+    ensures rho.len() == old(rho).len()
+    ensures sigma.len() == old(sigma).len()
+{
+    if product(near.rows, near.k) != Some(near.distances.len())
+        || out.len() != near.distances.len() {
+        return Err(Error::Shape);
+    }
+    if rho.len() != near.rows || sigma.len() != near.rows {
+        return Err(Error::Shape);
+    }
+    let missed = each(
+        &near.distances,
+        near.rows,
+        near.k,
+        connectivity,
+        &mut out,
+        &mut rho,
+        &mut sigma,
+    );
+    Ok(missed)
+}
+
+pub fn fuzzy(near: &Nearest, connectivity: usize) -> Result<Fuzzy, Error> {
+    if connectivity == 0 || !all_finite(&near.distances) {
+        return Err(Error::Domain);
+    }
+    let mut ws = filled(near.distances.len(), 0.0)?;
+    let mut rho = filled(near.rows, 0.0)?;
+    let mut sigma = filled(near.rows, 0.0)?;
+    let missed = fill_all(&near, connectivity, &mut ws, &mut rho, &mut sigma)?;
+    let indices = ml_vec::copied::<usize>(&near.indices)?;
+    let one_way = Nearest { rows: near.rows, k: near.k, indices: indices, distances: ws };
+    let g = graph(&one_way, near.rows)?;
+    let both = blended(&g, Blend::Fuzzy)?;
+    Ok(Fuzzy { graph: both, rho: rho, sigma: sigma, unmatched: missed })
+}

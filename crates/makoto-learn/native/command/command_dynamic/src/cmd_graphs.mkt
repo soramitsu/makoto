@@ -1,0 +1,613 @@
+use cmd_encoding::{Features, sum};
+use cmd_items::{
+    ELEMENTS,
+    LENGTH,
+    elements,
+    index,
+    keys,
+    put_name,
+    put_slice,
+    put_wide,
+    scalar,
+    seed,
+};
+use cmd_json::member;
+use cmd_pool::{Mode, Pool};
+use cmd_row::put_integer;
+use cmd_table::{greatest, least};
+use cmd_value::{after, count, tag, unsigned};
+use learn_failure::{closed, described, join, plain, put, refuse};
+
+/// The text of graph `i`, with the comma before it. The numbers are drawn in the order of the Rust learner: the values, the
+/// root, the number of edges, and the ends of each edge.
+fn put_graph(t: Type, i: u64, state: &mut u64) -> Result<Vec<u8>, Failure>
+    uses alloc
+{
+    let mut n: u64 = 1;
+    if i > 0 {
+        let more = index(&mut state, 14);
+        n = 2 +% more;
+    }
+    let mut nodes = Buffer::new();
+    for k in 0..n {
+        if k > 0 {
+            nodes.byte(44);
+        }
+        let x = scalar(&mut state, t);
+        nodes.sint(x);
+    }
+    let root = index(&mut state, n);
+    let mut edges: u64 = 0;
+    if i > 0 {
+        edges = index(&mut state, 2 *% n +% 1);
+    }
+    let mut out = Buffer::new();
+    if i > 0 {
+        out.byte(44);
+    }
+    out.text("{\"edges\":[");
+    for j in 0..edges {
+        let mut from = root;
+        let mut to = root;
+        if j % 4 != 0 {
+            from = index(&mut state, n);
+        }
+        if j % 4 != 1 {
+            to = index(&mut state, n);
+        }
+        if j > 0 {
+            out.byte(44);
+        }
+        out.byte(91);
+        out.uint(from);
+        out.byte(44);
+        out.uint(to);
+        out.byte(93);
+    }
+    out.text("],\"nodes\":[");
+    let nodes = closed(nodes)?;
+    out.text(&nodes);
+    out.text("],\"root\":");
+    out.uint(root);
+    out.byte(125);
+    closed(out)
+}
+
+pub fn graphs(t: Type, n: u64) -> Result<Vec<u8>, Failure> {
+    let mut state = seed();
+    let mut out: Vec<u8> = vec_new();
+    put(&mut out, 91)?;
+    for i in 0..n
+        invariant out.len() > 0
+    {
+        let row = put_graph(t, i, &mut state)?;
+        join(&mut out, &row)?;
+    }
+    put(&mut out, 93)?;
+    Ok(out)
+}
+
+/// A refusal that ends in the number of a graph.
+fn refused(s: &[u8], i: usize) -> Failure
+    uses alloc
+{
+    let mut b = Buffer::new();
+    b.text(&s);
+    b.uint(i as u64);
+    described(Error::Shape, b)
+}
+
+/// The number of a node.
+fn vertex(v: &Value, k: usize, nodes: usize, i: usize) -> Result<usize, Failure>
+    uses alloc
+    ensures match result {
+        Ok(x) => x < nodes,
+        Err(_) => true,
+    }
+{
+    match unsigned(&v, k) {
+        Some(x) => if x < nodes as u64 {
+            return Ok(x as usize);
+        },
+        None => {}
+    }
+    let e = refused("invalid vertex on graph row ", i);
+    Err(e)
+}
+
+/// The entry `key`, or a node that the message does not have.
+fn entry(v: &Value, k: usize, key: &[u8]) -> usize {
+    match member(&v, k, &key) {
+        Some(x) => x,
+        None => usize::MAX,
+    }
+}
+
+/// What the edges at the root add up to.
+#[derive(Copy)]
+struct Sums {
+    out: i64,
+    into: i64,
+    loops: i64,
+    out_sum: i64,
+    in_sum: i64,
+}
+
+/// One graph: its features and its arguments.
+fn graph(v: &Value, k: usize, i: usize, t: Type, left: &mut usize, cells: &mut Vec<i64>) -> Result<
+    Vec<u8>,
+    Failure,
+>
+    uses alloc
+{
+    let own = keys(&v, k, 3)?;
+    if own != 3 {
+        let e = refused("expected nodes, edges and root on graph row ", i);
+        return Err(e);
+    }
+    let nodes = elements(&v, entry(&v, k, "nodes"), t, &mut left)?;
+    let root = vertex(&v, entry(&v, k, "root"), nodes.len(), i)?;
+    let list = entry(&v, k, "edges");
+    if tag(&v, list) != 7 {
+        let e = refuse(Error::Shape, "expected an array of directed edges");
+        return Err(e);
+    }
+    let edges = count(&v, list);
+    if edges > LENGTH || edges *% 2 > left {
+        let e = refuse(Error::Limit, "graph exceeds edge or total input limit");
+        return Err(e);
+    }
+    left = left -% 2 *% edges;
+    let mut from: Vec<i64> = vec_new();
+    let mut to: Vec<i64> = vec_new();
+    let mut s = Sums { out: 0, into: 0, loops: 0, out_sum: 0, in_sum: 0 };
+    let mut at = list +% 1;
+    for j in 0..edges
+        invariant root < nodes.len()
+    {
+        if tag(&v, at) != 7 || count(&v, at) != 2 {
+            let e = refuse(Error::Shape, "expected [source, destination] for each edge");
+            return Err(e);
+        }
+        let a = vertex(&v, at +% 1, nodes.len(), i)?;
+        let b = vertex(&v, at +% 2, nodes.len(), i)?;
+        put(&mut from, a as% i64)?;
+        put(&mut to, b as% i64)?;
+        if a == root {
+            s.out = s.out +% 1;
+            s.out_sum = s.out_sum +% nodes[b];
+        }
+        if b == root {
+            s.into = s.into +% 1;
+            s.in_sum = s.in_sum +% nodes[a];
+        }
+        if a == root && b == root {
+            s.loops = s.loops +% 1;
+        }
+        at = after(&v, at);
+    }
+    put(&mut cells, nodes.len() as% i64)?;
+    put(&mut cells, edges as% i64)?;
+    put(&mut cells, nodes[root])?;
+    put(&mut cells, s.out)?;
+    put(&mut cells, s.into)?;
+    put(&mut cells, s.loops)?;
+    match sum(t) {
+        Some(_) => {
+            put(&mut cells, s.out_sum)?;
+            put(&mut cells, s.in_sum)?;
+        }
+        None => {}
+    }
+    let mut row: Vec<u8> = vec_new();
+    put_slice(&nodes, t, &mut row)?;
+    put_slice(&from, Type::U32, &mut row)?;
+    put_slice(&to, Type::U32, &mut row)?;
+    let mut last = Buffer::new();
+    put_integer(&mut last, root as% i64, 4);
+    let last = closed(last)?;
+    join(&mut row, &last)?;
+    Ok(row)
+}
+
+fn word(s: &[u8], names: &mut Vec<Vec<u8>>) -> Result<(), Failure>
+    uses alloc
+{
+    let own = learn_failure::cloned::<u8>(&s)?;
+    put(&mut names, own)
+}
+
+fn features(form: Form) -> Result<Features, Failure>
+    uses alloc
+{
+    let length = Bounds { min: 0, max: 4096 };
+    let own = Bounds { min: least(form.element), max: greatest(form.element) };
+    let mut names: Vec<Vec<u8>> = vec_new();
+    word("node_count", &mut names)?;
+    word("edge_count", &mut names)?;
+    word("root_value", &mut names)?;
+    word("out_degree", &mut names)?;
+    word("in_degree", &mut names)?;
+    word("self_loops", &mut names)?;
+    let mut bounds: Vec<Bounds> = vec_new();
+    for i in 0..6u32 {
+        put(&mut bounds, if i == 2 { own } else { length })?;
+    }
+    match sum(form.element) {
+        Some(b) => {
+            word("out_sum", &mut names)?;
+            word("in_sum", &mut names)?;
+            put(&mut bounds, b)?;
+            put(&mut bounds, b)?;
+        }
+        None => {}
+    }
+    Ok(Features { form: form, bounds: bounds, names: names, routes: vec_new() })
+}
+
+fn read(v: &Value, form: Form) -> Result<Encoded, Failure>
+    uses alloc
+{
+    let mut cells: Vec<i64> = vec_new();
+    let mut arguments: Vec<Vec<u8>> = vec_new();
+    let mut left: usize = ELEMENTS;
+    let mut at: usize = 1;
+    let rows = count(&v, 0);
+    for i in 0..rows {
+        let row = graph(&v, at, i, form.element, &mut left, &mut cells)?;
+        put(&mut arguments, row)?;
+        at = after(&v, at);
+    }
+    let own = features(form)?;
+    let mut name = Buffer::new();
+    put_name(&v, &mut name);
+    let name = closed(name)?;
+    let pool = Pool { cells: cells, count: rows, mode: Mode::Provided, exhaustive: false };
+    Ok(Encoded { features: own, digest: name, pool: pool, arguments: arguments })
+}
+
+pub fn aggregates(v: &Value, t: Type) -> Result<Encoded, Failure> {
+    if v.nodes.len() == 0 {
+        return Err(Failure { kind: Error::Shape, text: vec_new() });
+    }
+    let form = Form { kind: Kind::Graph, element: t, fields: vec_new() };
+    read(&v, form)
+}
+
+/// Append `add`, a text that was built apart.
+fn append(b: &mut Buffer, add: &Buffer)
+    uses alloc
+{
+    b.text(&add.data);
+    if add.full {
+        b.full = true;
+    }
+}
+
+/// `prefix` with the rest of a name.
+fn name(prefix: &[u8], rest: &[u8]) -> Result<Vec<u8>, Failure>
+    uses alloc
+{
+    let mut b = Buffer::new();
+    b.text(&prefix);
+    b.text(&rest);
+    closed(b)
+}
+
+/// The names in the loop.
+struct Loop {
+    i: Vec<u8>,
+    u: Vec<u8>,
+    v: Vec<u8>,
+    /// The call of the teacher.
+    fallback: Vec<u8>,
+    invariants: Buffer,
+    updates: Buffer,
+}
+
+/// The bounds of the number of edges so far.
+fn put_counted(var: &[u8], l: &mut Loop)
+    uses alloc
+{
+    l.invariants.text("invariant 0 <= ");
+    l.invariants.text(&var);
+    l.invariants.text(" <= ");
+    l.invariants.text(&l.i);
+    l.invariants.byte(10);
+}
+
+/// The bounds of a sum of values.
+fn put_summed(var: &[u8], t: Type, l: &mut Loop)
+    uses alloc
+{
+    l.invariants.text("invariant ");
+    l.invariants.text(&l.i);
+    l.invariants.text(" * (");
+    l.invariants.sint(least(t));
+    l.invariants.text(") <= ");
+    l.invariants.text(&var);
+    l.invariants.text(" <= ");
+    l.invariants.text(&l.i);
+    l.invariants.text(" * ");
+    l.invariants.sint(greatest(t));
+    l.invariants.byte(10);
+}
+
+fn put_test(j: usize, root: &[u8], l: &mut Loop)
+    uses alloc
+{
+    l.updates.text("if ");
+    if j == 3 || j == 6 {
+        l.updates.text(&l.u);
+    } else if j == 4 || j == 7 {
+        l.updates.text(&l.v);
+    } else {
+        l.updates.text(&l.u);
+        l.updates.text(" == ");
+        l.updates.text(&root);
+        l.updates.text(" && ");
+        l.updates.text(&l.v);
+    }
+    l.updates.text(" == ");
+    l.updates.text(&root);
+    l.updates.text(" { ");
+}
+
+/// What an edge adds to feature `j`.
+fn put_message(j: usize, t: Type, nodes: &[u8], l: &mut Loop)
+    uses alloc
+{
+    if j < 6 {
+        l.updates.text("1i32");
+        return;
+    }
+    let mut read = Buffer::new();
+    read.text(&nodes);
+    read.byte(91);
+    if j == 6 {
+        read.text(&l.v);
+    } else {
+        read.text(&l.u);
+    }
+    read.text(" as usize]");
+    let mut value = Buffer::new();
+    put_wide(&read.data, t, &mut value);
+    value.full = value.full || read.full;
+    l.updates.byte(40);
+    append(&mut l.updates, &value);
+    l.updates.text(" as i32)");
+}
+
+/// The loop over the edges. The size of a structured candidate counts the bytes of this text before
+/// it is formatted, so its spaces are those of the Rust learner.
+fn put_loop(nodes: &[u8], from: &[u8], to: &[u8], l: &Loop, code: &mut Buffer)
+    uses alloc
+{
+    code.text("let mut ");
+    code.text(&l.i);
+    code.text(": usize = 0;\n        while ");
+    code.text(&l.i);
+    code.text(" < ");
+    code.text(&from);
+    code.text(".len()\n            invariant ");
+    code.text(&l.i);
+    code.text(" <= ");
+    code.text(&from);
+    code.text(".len()\n            ");
+    append(&mut code, &l.invariants);
+    code.text("\n            decreases ");
+    code.text(&from);
+    code.text(".len() - ");
+    code.text(&l.i);
+    code.text("\n        {\n            let ");
+    code.text(&l.u);
+    code.text(" = ");
+    code.text(&from);
+    code.byte(91);
+    code.text(&l.i);
+    code.text("];\n            let ");
+    code.text(&l.v);
+    code.text(" = ");
+    code.text(&to);
+    code.byte(91);
+    code.text(&l.i);
+    code.text("];\n            if (");
+    code.text(&l.u);
+    code.text(" as usize) >= ");
+    code.text(&nodes);
+    code.text(".len() || (");
+    code.text(&l.v);
+    code.text(" as usize) >= ");
+    code.text(&nodes);
+    code.text(".len() { ");
+    code.text(&l.fallback);
+    code.text(" }\n            ");
+    append(&mut code, &l.updates);
+    code.text("\n            ");
+    code.text(&l.i);
+    code.text(" = ");
+    code.text(&l.i);
+    code.text(" + 1;\n        }\n");
+}
+
+/// The call of the teacher with the same arguments.
+fn fallback(names: &[Vec<u8>], teacher: &[u8]) -> Result<Vec<u8>, Failure>
+    uses alloc
+{
+    let mut b = Buffer::new();
+    b.text("return ");
+    b.text(&teacher);
+    b.byte(40);
+    for i in 0..names.len() {
+        if i > 0 {
+            b.text(", ");
+        }
+        if i < 3 {
+            b.byte(38);
+        }
+        b.text(&names[i]);
+    }
+    b.text(");");
+    closed(b)
+}
+
+/// The test for a graph that the features describe.
+fn put_guard(names: &[Vec<u8>], call: &[u8], code: &mut Buffer)
+    uses alloc
+{
+    if names.len() != 4 {
+        return;
+    }
+    code.text("if ");
+    code.text(&names[0]);
+    code.text(".len() > 4096 || ");
+    code.text(&names[1]);
+    code.text(".len() > 4096\n        || ");
+    code.text(&names[1]);
+    code.text(".len() != ");
+    code.text(&names[2]);
+    code.text(".len() || (");
+    code.text(&names[3]);
+    code.text(" as usize) >= ");
+    code.text(&names[0]);
+    code.text(".len() { ");
+    code.text(&call);
+    code.text(" }\n");
+}
+
+/// The expressions for the first three features.
+fn first(t: Type, names: &[Vec<u8>], columns: &mut Vec<Vec<u8>>) -> Result<(), Failure>
+    uses alloc
+{
+    if names.len() != 4 {
+        return Err(plain(Error::Shape));
+    }
+    for i in 0..2usize
+        invariant names.len() == 4
+    {
+        let mut b = Buffer::new();
+        b.byte(40);
+        b.text(&names[i]);
+        b.text(".len() as i64)");
+        let size = closed(b)?;
+        put(&mut columns, size)?;
+    }
+    let mut read = Buffer::new();
+    read.text(&names[0]);
+    read.byte(91);
+    read.text(&names[3]);
+    read.text(" as usize]");
+    let read = closed(read)?;
+    let mut b = Buffer::new();
+    put_wide(&read, t, &mut b);
+    let own = closed(b)?;
+    put(&mut columns, own)
+}
+
+fn built(
+    t: Type,
+    names: &[Vec<u8>],
+    prefix: &[u8],
+    used: &[bool],
+    teacher: &[u8],
+    fused: bool,
+    code: &mut Buffer,
+) -> Result<Vec<Vec<u8>>, Failure>
+    uses alloc
+{
+    let mut columns: Vec<Vec<u8>> = vec_new();
+    first(t, &names, &mut columns)?;
+    if names.len() != 4 {
+        return Err(plain(Error::Shape));
+    }
+    let call = fallback(&names, &teacher)?;
+    put_guard(&names, &call, &mut code);
+    let i = name(&prefix, "i")?;
+    let u = name(&prefix, "u")?;
+    let v = name(&prefix, "v")?;
+    let total = name(&prefix, "total")?;
+    let mut l = Loop {
+        i: i,
+        u: u,
+        v: v,
+        fallback: call,
+        invariants: Buffer::new(),
+        updates: Buffer::new(),
+    };
+    // The most that an edge adds to the one sum.
+    let mut most: i64 = 0;
+    for j in 0..used.len()
+        invariant names.len() == 4
+    {
+        if j < 3 {
+            continue;
+        }
+        let mut own = Buffer::new();
+        if fused {
+            own.text(&total);
+        } else {
+            own.text(&prefix);
+            own.byte(102);
+            own.uint(j as u64);
+        }
+        let own = closed(own)?;
+        let mut column = Buffer::new();
+        if fused && most > 0 {
+            column.text("0i64");
+        } else {
+            column.byte(40);
+            column.text(&own);
+            column.text(" as i64)");
+        }
+        let column = closed(column)?;
+        put(&mut columns, column)?;
+        if !used[j] {
+            continue;
+        }
+        if !fused || most == 0 {
+            code.text("let mut ");
+            code.text(&own);
+            code.text(" = 0i32;\n");
+        }
+        if fused {
+            most = most +% (if j < 6 { 1 } else { greatest(t) });
+        } else if j < 6 {
+            put_counted(&own, &mut l);
+        } else {
+            put_summed(&own, t, &mut l);
+        }
+        put_test(j, &names[3], &mut l);
+        l.updates.text(&own);
+        l.updates.text(" = ");
+        l.updates.text(&own);
+        l.updates.text(" + ");
+        put_message(j, t, &names[0], &mut l);
+        l.updates.text("; }\n");
+    }
+    if fused {
+        l.invariants.text("invariant 0 <= ");
+        l.invariants.text(&total);
+        l.invariants.text(" <= ");
+        l.invariants.text(&l.i);
+        l.invariants.text(" * ");
+        l.invariants.sint(most);
+        l.invariants.byte(10);
+    }
+    put_loop(&names[0], &names[1], &names[2], &l, &mut code);
+    Ok(columns)
+}
+
+pub fn put_aggregates(
+    t: Type,
+    names: &[Vec<u8>],
+    prefix: &[u8],
+    used: &[bool],
+    teacher: &[u8],
+    fused: bool,
+    code: &mut Buffer,
+) -> Result<Vec<Vec<u8>>, Failure> {
+    if names.len() != 4 {
+        return Err(plain(Error::Shape));
+    }
+    built(t, &names, &prefix, &used, &teacher, fused, &mut code)
+}

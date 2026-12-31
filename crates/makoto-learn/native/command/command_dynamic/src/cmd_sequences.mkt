@@ -1,0 +1,545 @@
+use cmd_encoding::sum;
+use cmd_items::{ELEMENTS, elements, index, put_name, put_slice, put_wide, scalar, seed};
+use cmd_pool::{Mode, Pool};
+use cmd_table::{greatest, least};
+use cmd_value::{after, count};
+use learn_failure::{closed, join, put};
+use learn_ordered::summarize;
+
+/// The text of row `i`.
+fn put_row(t: Type, i: u64, state: &mut u64, b: &mut Buffer)
+    uses alloc
+{
+    let mut n: u64 = if i == 0 { 0 } else { 1 };
+    if i > 2 {
+        let more = index(&mut state, 62);
+        n = 2 +% more;
+    }
+    b.byte(91);
+    for k in 0..n {
+        if k > 0 {
+            b.byte(44);
+        }
+        if i == 1 {
+            b.sint(least(t));
+        } else if i == 2 {
+            b.sint(greatest(t));
+        } else {
+            let x = scalar(&mut state, t);
+            b.sint(x);
+        }
+    }
+    b.byte(93);
+}
+
+pub fn sequences(t: Type, n: u64) -> Result<Vec<u8>, Failure> {
+    let mut state = seed();
+    let mut out: Vec<u8> = vec_new();
+    put(&mut out, 91)?;
+    for i in 0..n
+        invariant out.len() > 0
+    {
+        let mut b = Buffer::new();
+        if i > 0 {
+            b.byte(44);
+        }
+        put_row(t, i, &mut state, &mut b);
+        let row = closed(b)?;
+        join(&mut out, &row)?;
+    }
+    put(&mut out, 93)?;
+    Ok(out)
+}
+
+// Keep the order of the names and the emitted loops in sync with learn_ordered.
+fn ordered(xs: &[i64], cells: &mut Vec<i64>) -> Result<(), Failure>
+    uses alloc
+{
+    let folds = summarize(&xs);
+    for i in 0..folds.len() {
+        put(&mut cells, folds[i])?;
+    }
+    Ok(())
+}
+
+/// Append the features of one row.
+fn put_features(xs: &[i64], t: Type, cells: &mut Vec<i64>) -> Result<(), Failure>
+    uses alloc
+{
+    let n = xs.len();
+    let mut low: i64 = 0;
+    let mut high: i64 = 0;
+    let mut present: i64 = 0;
+    let mut total: i64 = 0;
+    for i in 0..n
+        invariant n == xs.len()
+    {
+        let x = xs[i];
+        low = if i == 0 || x < low { x } else { low };
+        high = if i == 0 || x > high { x } else { high };
+        if x != 0 {
+            present = present +% 1;
+        }
+        total = total +% x;
+    }
+    put(&mut cells, n as% i64)?;
+    put(&mut cells, if n > 0 { xs[0] } else { 0 })?;
+    put(&mut cells, if n > 0 { xs[n - 1] } else { 0 })?;
+    put(&mut cells, low)?;
+    put(&mut cells, high)?;
+    put(&mut cells, present)?;
+    match sum(t) {
+        Some(_) => {
+            put(&mut cells, total)?;
+        }
+        None => {}
+    }
+    ordered(&xs, &mut cells)
+}
+
+fn word(s: &[u8], names: &mut Vec<Vec<u8>>) -> Result<(), Failure>
+    uses alloc
+{
+    let own = learn_failure::cloned::<u8>(&s)?;
+    put(&mut names, own)
+}
+
+/// The names and the ranges of the features.
+fn features(form: Form) -> Result<Features, Failure>
+    uses alloc
+{
+    let length = Bounds { min: 0, max: 4096 };
+    let own = Bounds { min: least(form.element), max: greatest(form.element) };
+    let mut names: Vec<Vec<u8>> = vec_new();
+    word("length", &mut names)?;
+    word("first", &mut names)?;
+    word("last", &mut names)?;
+    word("min", &mut names)?;
+    word("max", &mut names)?;
+    word("nonzero", &mut names)?;
+    let mut bounds: Vec<Bounds> = vec_new();
+    put(&mut bounds, length)?;
+    for i in 0..4u32 {
+        put(&mut bounds, own)?;
+    }
+    put(&mut bounds, length)?;
+    match sum(form.element) {
+        Some(b) => {
+            word("sum", &mut names)?;
+            put(&mut bounds, b)?;
+        }
+        None => {}
+    }
+    word("rises", &mut names)?;
+    word("drops", &mut names)?;
+    word("changes", &mut names)?;
+    word("equal_pairs", &mut names)?;
+    word("nondecreasing_pairs", &mut names)?;
+    word("nonincreasing_pairs", &mut names)?;
+    word("nonzero_runs", &mut names)?;
+    word("longest_nonzero", &mut names)?;
+    word("longest_equal", &mut names)?;
+    for j in 0..9usize {
+        put(&mut bounds, length)?;
+    }
+    Ok(Features { form: form, bounds: bounds, names: names, routes: vec_new() })
+}
+
+fn read(v: &Value, form: Form) -> Result<Encoded, Failure>
+    uses alloc
+{
+    let t = form.element;
+    let mut cells: Vec<i64> = vec_new();
+    let mut arguments: Vec<Vec<u8>> = vec_new();
+    let mut left: usize = ELEMENTS;
+    let mut at: usize = 1;
+    let rows = count(&v, 0);
+    for i in 0..rows {
+        let xs = elements(&v, at, t, &mut left)?;
+        put_features(&xs, t, &mut cells)?;
+        let mut own: Vec<u8> = vec_new();
+        put_slice(&xs, t, &mut own)?;
+        put(&mut arguments, own)?;
+        at = after(&v, at);
+    }
+    let own = features(form)?;
+    let mut name = Buffer::new();
+    put_name(&v, &mut name);
+    let name = closed(name)?;
+    let pool = Pool { cells: cells, count: rows, mode: Mode::Provided, exhaustive: false };
+    Ok(Encoded { features: own, digest: name, pool: pool, arguments: arguments })
+}
+
+pub fn reductions(v: &Value, k: Kind, t: Type) -> Result<Encoded, Failure> {
+    if v.nodes.len() == 0 {
+        return Err(Failure { kind: Error::Shape, text: vec_new() });
+    }
+    let form = Form { kind: k, element: t, fields: vec_new() };
+    read(&v, form)
+}
+
+/// `x[at]` as an `i64`.
+fn put_element(t: Type, x: &[u8], at: &[u8], b: &mut Buffer)
+    uses alloc
+{
+    let mut own = Buffer::new();
+    own.text(&x);
+    own.byte(91);
+    own.text(&at);
+    own.byte(93);
+    put_wide(&own.data, t, &mut b);
+    b.full = b.full || own.full;
+}
+
+/// An end of the slice, or 0 when it is empty.
+fn put_end(t: Type, x: &[u8], at: &[u8], b: &mut Buffer)
+    uses alloc
+{
+    b.text("(if ");
+    b.text(&x);
+    b.text(".len() == 0 { 0i64 } else { ");
+    put_element(t, &x, &at, &mut b);
+    b.text(" })");
+}
+
+/// Append `add`, a text that was built apart.
+fn append(b: &mut Buffer, add: &Buffer)
+    uses alloc
+    ensures b.data.len() >= old(b).data.len()
+{
+    b.text(&add.data);
+    if add.full {
+        b.full = true;
+    }
+}
+
+/// The parts of the loop.
+struct Loop {
+    invariants: Buffer,
+    updates: Buffer,
+}
+
+/// `prefix` with `f` and the number of a feature.
+fn variable(prefix: &[u8], j: usize) -> Result<Vec<u8>, Failure>
+    uses alloc
+{
+    let mut b = Buffer::new();
+    b.text(&prefix);
+    b.byte(102);
+    b.uint(j as u64);
+    closed(b)
+}
+
+/// Compute feature `j` in the loop. `i` and `v` are its index and its element.
+fn put_update(t: Type, j: usize, var: &[u8], i: &[u8], v: &[u8], l: &mut Loop)
+    uses alloc
+{
+    if j < 5 {
+        l.invariants.text("invariant ");
+        l.invariants.sint(least(t));
+        l.invariants.text(" <= ");
+        l.invariants.text(&var);
+        l.invariants.text(" <= ");
+        l.invariants.sint(greatest(t));
+        l.invariants.byte(10);
+        l.updates.text("if ");
+        l.updates.text(&v);
+        if j == 3 {
+            l.updates.text(" < ");
+        } else {
+            l.updates.text(" > ");
+        }
+        l.updates.text(&var);
+        l.updates.text(" { ");
+        l.updates.text(&var);
+        l.updates.text(" = ");
+        l.updates.text(&v);
+        l.updates.text("; }\n");
+    } else if j == 5 {
+        l.invariants.text("invariant 0 <= ");
+        l.invariants.text(&var);
+        l.invariants.text(" <= ");
+        l.invariants.text(&i);
+        l.invariants.byte(10);
+        l.updates.text("if ");
+        l.updates.text(&v);
+        l.updates.text(" != 0 { ");
+        l.updates.text(&var);
+        l.updates.text(" = ");
+        l.updates.text(&var);
+        l.updates.text(" + 1; }\n");
+    } else {
+        l.invariants.text("invariant ");
+        l.invariants.text(&i);
+        l.invariants.text(" * (");
+        l.invariants.sint(least(t));
+        l.invariants.text(") <= ");
+        l.invariants.text(&var);
+        l.invariants.text(" <= ");
+        l.invariants.text(&i);
+        l.invariants.text(" * ");
+        l.invariants.sint(greatest(t));
+        l.invariants.byte(10);
+        l.updates.text(&var);
+        l.updates.text(" = ");
+        l.updates.text(&var);
+        l.updates.text(" + (");
+        l.updates.text(&v);
+        l.updates.text(" as i32);\n");
+    }
+}
+
+fn invariant_count(b: &mut Buffer, name: &[u8], i: &[u8])
+    uses alloc
+{
+    b.text("invariant 0 <= ");
+    b.text(&name);
+    b.text(" <= ");
+    b.text(&i);
+    b.byte(10);
+}
+
+fn increment(b: &mut Buffer, name: &[u8])
+    uses alloc
+{
+    b.text(" { ");
+    b.text(&name);
+    b.text(" = ");
+    b.text(&name);
+    b.text(" + 1; }");
+}
+
+fn put_ordered(
+    fold: usize,
+    var: &[u8],
+    i: &[u8],
+    v: &[u8],
+    prev: &[u8],
+    l: &mut Loop,
+    code: &mut Buffer,
+) -> Result<(), Failure>
+    uses alloc
+{
+    invariant_count(&mut l.invariants, &var, &i);
+    l.updates.text("if ");
+    if fold >= 7 {
+        let mut run = Buffer::new();
+        run.text(&var);
+        run.text("run");
+        let run = closed(run)?;
+        code.text("let mut ");
+        code.text(&run);
+        code.text(" = 0i32;\n");
+        invariant_count(&mut l.invariants, &run, &i);
+        l.updates.text(&v);
+        if fold == 7 {
+            l.updates.text(" != 0");
+        } else {
+            l.updates.text(" == ");
+            l.updates.text(&prev);
+        }
+        increment(&mut l.updates, &run);
+        l.updates.text(" else { ");
+        l.updates.text(&run);
+        if fold == 7 {
+            l.updates.text(" = 0; }\n");
+        } else {
+            l.updates.text(" = 1; }\n");
+        }
+        l.updates.text("if ");
+        l.updates.text(&run);
+        l.updates.text(" > ");
+        l.updates.text(&var);
+        l.updates.text(" { ");
+        l.updates.text(&var);
+        l.updates.text(" = ");
+        l.updates.text(&run);
+        l.updates.text("; }\n");
+        return Ok(());
+    }
+    if fold == 6 {
+        l.updates.text(&prev);
+        l.updates.text(" == 0 && ");
+        l.updates.text(&v);
+        l.updates.text(" != 0");
+    } else {
+        l.updates.text(&i);
+        l.updates.text(" > 0 && ");
+        l.updates.text(&prev);
+        if fold == 0 {
+            l.updates.text(" < ");
+        } else if fold == 1 {
+            l.updates.text(" > ");
+        } else if fold == 2 {
+            l.updates.text(" != ");
+        } else if fold == 3 {
+            l.updates.text(" == ");
+        } else if fold == 4 {
+            l.updates.text(" <= ");
+        } else {
+            l.updates.text(" >= ");
+        }
+        l.updates.text(&v);
+    }
+    increment(&mut l.updates, &var);
+    l.updates.byte(10);
+    Ok(())
+}
+
+fn put_loop(t: Type, x: &[u8], i: &[u8], v: &[u8], l: &Loop, code: &mut Buffer)
+    uses alloc
+{
+    code.text("let mut ");
+    code.text(&i);
+    code.text(": usize = 0;\nwhile ");
+    code.text(&i);
+    code.text(" < ");
+    code.text(&x);
+    code.text(".len()\ninvariant ");
+    code.text(&i);
+    code.text(" <= ");
+    code.text(&x);
+    code.text(".len()\n");
+    append(&mut code, &l.invariants);
+    code.text("decreases ");
+    code.text(&x);
+    code.text(".len() - ");
+    code.text(&i);
+    code.text("\n{\nlet ");
+    code.text(&v);
+    code.text(" = ");
+    put_element(t, &x, &i, &mut code);
+    code.text(";\n");
+    append(&mut code, &l.updates);
+    // The formatter keeps an empty line, and Rust writes one here.
+    code.byte(10);
+    code.text(&i);
+    code.text(" = ");
+    code.text(&i);
+    code.text(" + 1;\n}\n");
+}
+
+fn built(
+    t: Type,
+    x: &[u8],
+    prefix: &[u8],
+    used: &[bool],
+    teacher: &[u8],
+    ends: bool,
+    code: &mut Buffer,
+) -> Result<Vec<Vec<u8>>, Failure>
+    uses alloc
+{
+    if !ends {
+        code.text("if ");
+        code.text(&x);
+        code.text(".len() > 4096 { return ");
+        code.text(&teacher);
+        code.text("(&");
+        code.text(&x);
+        code.text("); }\n");
+    }
+    let mut columns: Vec<Vec<u8>> = vec_new();
+    let mut size = Buffer::new();
+    size.byte(40);
+    size.text(&x);
+    size.text(".len() as i64)");
+    let size = closed(size)?;
+    put(&mut columns, size)?;
+    let mut first = Buffer::new();
+    put_end(t, &x, "0", &mut first);
+    let first = closed(first)?;
+    let mut start = Buffer::new();
+    start.text(&first);
+    put(&mut columns, first)?;
+    let mut last = Buffer::new();
+    last.text(&x);
+    last.text(".len() - 1");
+    let last = closed(last)?;
+    let mut end = Buffer::new();
+    put_end(t, &x, &last, &mut end);
+    let end = closed(end)?;
+    put(&mut columns, end)?;
+    let mut i = Buffer::new();
+    i.text(&prefix);
+    i.byte(105);
+    let i = closed(i)?;
+    let mut v = Buffer::new();
+    v.text(&prefix);
+    v.byte(118);
+    let v = closed(v)?;
+    let mut l = Loop { invariants: Buffer::new(), updates: Buffer::new() };
+    let first_fold: usize = match sum(t) {
+        Some(_) => 7,
+        None => 6,
+    };
+    let mut previous = Buffer::new();
+    previous.text(&prefix);
+    previous.text("prev");
+    let prev = closed(previous)?;
+    let mut need_prev = false;
+    let mut any = false;
+    for j in 0..used.len() {
+        if j < 3 {
+            continue;
+        }
+        let var = variable(&prefix, j)?;
+        let mut column = Buffer::new();
+        if j < 5 {
+            column.text(&var);
+        } else {
+            column.byte(40);
+            column.text(&var);
+            column.text(" as i64)");
+        }
+        let column = closed(column)?;
+        put(&mut columns, column)?;
+        if used[j] {
+            any = true;
+            code.text("let mut ");
+            code.text(&var);
+            code.text(" = ");
+            if j < 5 {
+                append(&mut code, &start);
+            } else {
+                code.text("0i32");
+            }
+            code.text(";\n");
+            if j < first_fold {
+                put_update(t, j, &var, &i, &v, &mut l);
+            } else {
+                let fold = j - first_fold;
+                need_prev = need_prev || fold != 7;
+                put_ordered(fold, &var, &i, &v, &prev, &mut l, &mut code)?;
+            }
+        }
+    }
+    if need_prev {
+        code.text("let mut ");
+        code.text(&prev);
+        code.text(" = 0i64;\n");
+        l.updates.text(&prev);
+        l.updates.text(" = ");
+        l.updates.text(&v);
+        l.updates.text(";\n");
+    }
+    if any {
+        put_loop(t, &x, &i, &v, &l, &mut code);
+    }
+    Ok(columns)
+}
+
+pub fn put_reductions(
+    t: Type,
+    x: &[u8],
+    prefix: &[u8],
+    used: &[bool],
+    teacher: &[u8],
+    ends: bool,
+    code: &mut Buffer,
+) -> Result<Vec<Vec<u8>>, Failure> {
+    let mut own = Buffer::new();
+    let made = built(t, &x, &prefix, &used, &teacher, ends, &mut own);
+    append(&mut code, &own);
+    made
+}

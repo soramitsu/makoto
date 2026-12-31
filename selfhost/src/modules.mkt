@@ -336,6 +336,53 @@ fn blocked_vertex(edges: &[u64; 65535], count: usize, vertices: usize) -> usize 
     return 0;
 }
 
+// Move a closed trait contract only when every referenced identifier
+// has the same resolution in both companions. Keep the normal checker
+// responsible for exports, bindings, types and contract expressions.
+pub fn trait_destination(s: &[u8], source: usize, target: usize, begin: usize, stop: usize) -> usize {
+    if source >= s.len() || target >= s.len() || begin >= stop || stop > s.len()
+        || source == target || same_token(&s, source, target) { return s.len(); }
+    let empty: [u64;1] = [0;1];
+    let file = interface(&empty[0..0], &s, source, false);
+    let before = interface(&empty[0..0], &s, source, true);
+    let after = interface(&empty[0..0], &s, target, true);
+    if file >= s.len() || before >= begin || after >= s.len() { return s.len(); }
+    let mut p = begin;
+    while p < stop
+        decreases stop - p
+    {
+        if at(&s, p, b"::") || at(&s, p, b"Self") { return s.len(); }
+        if ident(&s, p) {
+            // A local constant, model or type could capture the name.
+            // This path requires dependencies to be explicit imports.
+            if local_item(&s, file, p) || local_item(&s, target, p)
+                || local_item(&s, before, p) || local_item(&s, after, p) { return s.len(); }
+            if import_module(&s, next(&s, file), p) < s.len()
+                || import_module(&s, next(&s, target), p) < s.len() { return s.len(); }
+            let a = import_module(&s, next(&s, before), p);
+            let b = import_module(&s, next(&s, after), p);
+            if a < s.len() || b < s.len() {
+                if a >= s.len() || b >= s.len() || !same_token(&s, a, b) { return s.len(); }
+            }
+        }
+        let step = next(&s, p);
+        if step <= p { return s.len(); }
+        p = step;
+    }
+    p = next(&s, after);
+    while p < s.len() && at(&s, p, b"use")
+        invariant p <= s.len()
+        decreases s.len() - p
+    {
+        let item = imported_name(&s, p);
+        let end = next(&s, item);
+        let step = next(&s, end);
+        if step <= p || !at(&s, end, b";") { return s.len(); }
+        p = step;
+    }
+    return p;
+}
+
 pub fn acyclic(s: &[u8]) -> bool {
     let mut p: usize = skip(&s, 0);
     if !at(&s, p, b"mod") { return true; }

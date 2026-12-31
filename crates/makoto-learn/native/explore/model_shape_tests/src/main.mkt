@@ -1,0 +1,199 @@
+// Checks of `ml_model_shape`.
+//
+// The program prints small problems with every shape, and `verify.py` proves for each that it is the
+// best one and compares the numbers. With a directory as its argument it goes on to trials with
+// planted curves, 40 of each kind or as many as a second argument says.
+
+mod ml_buffer;
+mod ml_check;
+mod ml_draw;
+mod ml_erf;
+mod ml_error;
+mod ml_exp;
+mod ml_extended;
+mod ml_gamma;
+mod ml_ibeta;
+mod ml_igamma;
+mod ml_linalg;
+mod ml_log;
+mod ml_matrix;
+mod ml_matrix_cells;
+mod ml_matrix_columns;
+mod ml_matrix_gram;
+mod ml_matrix_product;
+mod ml_matrix_triangular;
+mod ml_model_band;
+mod ml_model_choice;
+mod ml_model_columns;
+mod ml_model_cone;
+mod ml_model_penalized;
+mod ml_model_penalized_system;
+mod ml_model_points;
+mod ml_model_segments;
+mod ml_model_shape;
+mod ml_model_shape_basis;
+mod ml_model_smooth;
+mod ml_model_smooth_pass;
+mod ml_model_smooth_piece;
+mod ml_model_tune;
+mod ml_normal;
+mod ml_pow;
+mod ml_qr;
+mod ml_qr_pivot;
+mod ml_random;
+mod ml_real;
+mod ml_reflect;
+mod ml_sort;
+mod ml_special_tables;
+mod ml_stats;
+mod ml_stats_order;
+mod ml_stats_quantile;
+mod ml_stats_sums;
+mod ml_student;
+mod ml_sum;
+mod ml_transition;
+mod ml_trig;
+mod ml_vec;
+mod ml_vector;
+mod shape_ranks;
+mod shape_show;
+mod shape_trials;
+
+use ml_check::Report;
+use ml_draw::{normal, uniform};
+use ml_error::Error;
+use ml_model_choice::Smoothing;
+use ml_model_shape_basis::CurveShape;
+use ml_random::seeded;
+use ml_vec::push;
+use shape_ranks::ranks;
+use shape_show::{show_data, show_shape};
+use shape_trials::trial;
+
+fn main() -> u8
+    uses io, alloc, env
+{
+    let mut text = [0u8; 1024];
+    let mut second = [0u8; 1024];
+    let length = os_arg(1, &mut text);
+    let more = os_arg(2, &mut second);
+    let mut r = Report::new();
+    let done = all(&mut r, length > 0, if more > 0 { number(&second) } else { 40 });
+    match done {
+        Ok(_) => {}
+        Err(_) => r.expect("no error", false),
+    }
+    r.finish()
+}
+
+/// The number that the digits at the start of `text` stand for.
+fn number(text: &[u8]) -> usize {
+    let mut n: usize = 0;
+    for i in 0..text.len() {
+        if text[i] < 48 || text[i] > 57 {
+            break;
+        }
+        n = n *% 10 +% (text[i] - 48) as usize;
+    }
+    n
+}
+
+fn all(r: &mut Report, more: bool, runs: usize) -> Result<(), Error>
+    uses io, alloc
+{
+    small(1, 12, 1, 0)?;
+    refusals(&mut r)?;
+    if more {
+        ranks(500, 1.0)?;
+        sparse(100, 6)?;
+        small(10, 40, 4, 100)?;
+        for truth in 0..3usize {
+            trial(truth, 30, 0.3, runs, 11 +% truth as u64)?;
+            trial(truth, 100, 0.3, runs, 21 +% truth as u64)?;
+            trial(truth, 100, 1.0, runs, 31 +% truth as u64)?;
+        }
+    }
+    r.expect("the end is reached", true);
+    Ok(())
+}
+
+/// Fits that have to end with an error.
+fn refusals(r: &mut Report) -> Result<(), Error>
+    uses io, alloc
+{
+    let xs = [0.0, 1.0, 2.0, 3.0];
+    let ys = [0.0, 1.0, 0.5, 3.0];
+    let none: [f64; 0] = [];
+    let mut o = ml_model_shape::defaults();
+    o.choice = Smoothing::Penalty(-1.0);
+    let refused = match ml_model_shape::fit(&xs, &ys, &none, CurveShape::Rising, &o) {
+        Ok(_) => false,
+        Err(e) => e == Error::Domain,
+    };
+    r.expect("a penalty below 0 is refused", refused);
+    o.choice = Smoothing::Penalty(1.0);
+    let c = ml_model_shape::fit(&xs, &ys, &none, CurveShape::Rising, &o)?;
+    let few = match ml_model_shape::band(&c, &xs, 0.95, 19, 1) {
+        Ok(_) => false,
+        Err(e) => e == Error::Domain,
+    };
+    r.expect("19 draws are refused", few);
+    Ok(())
+}
+
+/// `sets` sets of `n` rows with weights, and all shapes for each.
+fn small(first: usize, n: usize, sets: usize, draws: usize) -> Result<(), Error>
+    uses io, alloc
+{
+    for k in 0..sets {
+        let id = first +% k;
+        let mut g = seeded(id as u64);
+        let mut xs: Vec<f64> = vec_new();
+        let mut ys: Vec<f64> = vec_new();
+        let mut ws: Vec<f64> = vec_new();
+        for i in 0..n {
+            let x = uniform(&mut g);
+            let e = normal(&mut g);
+            let w = uniform(&mut g);
+            push(&mut xs, x)?;
+            push(&mut ys, 2.0 * x * x - 0.7 * x * (k as% f64) + 0.2 * e)?;
+            push(&mut ws, if i % 5 == 4 && k == 1 { 0.0 } else { 0.5 + w })?;
+        }
+        show_data(id, &xs, &ys, &ws)?;
+        for kind in 0..8usize {
+            show_shape(id, &xs, &ys, &ws, kind, 3, Smoothing::Penalty(0.01), draws)?;
+            show_shape(id, &xs, &ys, &ws, kind, 2, Smoothing::Likelihood, 0)?;
+        }
+    }
+    Ok(())
+}
+
+/// Fewer different predictors than B-splines, with penalties down to the least one. The data leave
+/// some B-splines to the penalty alone.
+fn sparse(first: usize, sets: usize) -> Result<(), Error>
+    uses io, alloc
+{
+    for k in 0..sets {
+        let id = first +% k;
+        let mut g = seeded(id as u64);
+        let mut xs: Vec<f64> = vec_new();
+        let mut ys: Vec<f64> = vec_new();
+        let mut ws: Vec<f64> = vec_new();
+        for i in 0..14usize {
+            let u = uniform(&mut g);
+            let e = normal(&mut g);
+            let x = if i % 7 == 0 { 0.0 } else { 0.125 * f64_floor(8.0 * u) };
+            push(&mut xs, x)?;
+            push(&mut ys, 2.0 * x * x + 0.3 * e)?;
+            push(&mut ws, 1.0)?;
+        }
+        show_data(id, &xs, &ys, &ws)?;
+        for kind in 0..8usize {
+            show_shape(id, &xs, &ys, &ws, kind, 3, Smoothing::Penalty(0.0), 0)?;
+            show_shape(id, &xs, &ys, &ws, kind, 3, Smoothing::Penalty(1e-9), 0)?;
+            show_shape(id, &xs, &ys, &ws, kind, 2, Smoothing::Penalty(1e-5), 0)?;
+            show_shape(id, &xs, &ys, &ws, kind, 3, Smoothing::Likelihood, 0)?;
+        }
+    }
+    Ok(())
+}

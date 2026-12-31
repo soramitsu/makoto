@@ -1,0 +1,307 @@
+use ml_geometry::{Point, point};
+use ml_paint::{Rgba, Style, fill, line, outlined, pen, stroke};
+use ml_path::Path;
+use ml_plot_maps::{Ramp, ramp, shade};
+use ml_plot_model::Kind;
+use ml_plot_stage::{
+    color_of,
+    foot,
+    laid,
+    marker_of,
+    size_of,
+    spot,
+    spots,
+    visible,
+    width_of,
+    x_at,
+    x_end,
+    y_at,
+    y_end,
+};
+use ml_plot_theme::ruled;
+use ml_real::{is_finite, max, min};
+use ml_shapes::{arrow, is_open, marker};
+use ml_vec::push;
+
+/// The style of the marks of `m`, of which there are `n`.
+fn style_of(m: &Mark, on: &Stage, t: &Theme, n: usize) -> Style {
+    let c = color_of(&m, &on, &t, 1.0);
+    if is_open(marker_of(&m, &on)) {
+        return stroke(c, width_of(&m, 0.8 * t.line));
+    }
+    if m.look.hollow {
+        return outlined(t.paper, pen(c, width_of(&m, 0.8 * t.line)));
+    }
+    let bare = match m.look.width {
+        Some(w) => w <= 0.0,
+        None => false,
+    };
+    // A fine edge in the colour of the paper keeps neighbours apart. A crowd is better without.
+    if n <= 400 && c.a == 1.0 && !bare { outlined(c, pen(t.paper, 0.4 * t.line)) } else { fill(c) }
+}
+
+pub fn dot(s: &mut Scene, m: &Mark, on: &Stage, t: &Theme, at: &[Point], size: f64) {
+    if at.len() == 0 {
+        return;
+    }
+    let shape = marker(marker_of(&m, &on), size);
+    let k = s.symbol(&shape);
+    s.marks(k, &at, style_of(&m, &on, &t, at.len()));
+}
+
+pub fn draw_scatter(s: &mut Scene, m: &Mark, on: &Stage, t: &Theme) -> Result<(), Error> {
+    let n = m.x.len();
+    if n != m.y.len() || m.u.len() != 0 && m.u.len() != n || m.z.len() != 0 && m.z.len() != n {
+        return Err(Error::Shape);
+    }
+    let all = spots(&on, &m.x, &m.y)?;
+    let mut size = size_of(&m, t.marker, n);
+    if m.u.len() == 0 && m.z.len() == 0 {
+        let at = seen(&on, &all)?;
+        dot(&mut s, &m, &on, &t, &at, size);
+        return Ok(());
+    }
+    // The largest area of a sized mark has 2.6 times the usual diameter.
+    let most = largest(&m.u);
+    if m.u.len() > 0 {
+        size = match m.look.size {
+            Some(x) => x,
+            None => 2.6 * size,
+        };
+    }
+    let r = ramp(&m, &on)?;
+    let mut at: Vec<Point> = vec_new();
+    let mut sizes: Vec<f64> = vec_new();
+    let mut colors: Vec<Rgba> = vec_new();
+    for i in 0..n {
+        let p = if i < all.len() { all[i] } else { on_nothing() };
+        let mut scale: f64 = 1.0;
+        if i < m.u.len() {
+            scale = if m.u[i] > 0.0 && most > 0.0 { f64_sqrt(m.u[i] / most) } else { 0.0 };
+        }
+        let c = if i < m.z.len() { shade(&r, m.z[i]) } else { None };
+        // A mark whose value is missing is not drawn.
+        let known = m.z.len() == 0 || is_some(c);
+        if visible(&on, p) && scale > 0.0 && known {
+            push(&mut at, p)?;
+            push(&mut sizes, scale)?;
+            if let Some(x) = c {
+                push(&mut colors, x)?;
+            }
+        }
+    }
+    if at.len() == 0 {
+        return Ok(());
+    }
+    let shape = marker(marker_of(&m, &on), size);
+    let k = s.symbol(&shape);
+    let mut style = style_of(&m, &on, &t, at.len());
+    if m.z.len() > 0 && at.len() <= 400 && !is_open(marker_of(&m, &on)) && !m.look.hollow {
+        // The edge parts a pale colour from the paper.
+        style.stroke = Some(pen(t.ink, 0.25 * t.line));
+    }
+    if m.u.len() == 0 {
+        sizes = vec_new();
+    }
+    s.varied(k, &at, &sizes, &colors, style);
+    Ok(())
+}
+
+fn on_nothing() -> Point {
+    Point { x: 0.0 / 0.0, y: 0.0 }
+}
+
+fn is_some(c: Option<Rgba>) -> bool {
+    match c {
+        Some(_) => true,
+        None => false,
+    }
+}
+
+fn largest(xs: &[f64]) -> f64 {
+    let mut most: f64 = 0.0;
+    for i in 0..xs.len() {
+        if is_finite(xs[i]) && xs[i] > most {
+            most = xs[i];
+        }
+    }
+    most
+}
+
+/// The points within the plot.
+fn seen(on: &Stage, all: &[Point]) -> Result<Vec<Point>, Error>
+    uses alloc
+{
+    let mut out: Vec<Point> = vec_new();
+    for i in 0..all.len() {
+        if visible(&on, all[i]) {
+            push(&mut out, all[i])?;
+        }
+    }
+    Ok(out)
+}
+
+pub fn draw_errors(s: &mut Scene, m: &Mark, on: &Stage, t: &Theme) -> Result<(), Error> {
+    let upright = match m.kind {
+        Kind::Errors => true,
+        _ => false,
+    };
+    let mut path = Path::new();
+    if upright {
+        whiskers(&m.x, &m.u, &m.v, &on, true, t.marker / 3.0, &mut path)?;
+    } else {
+        whiskers(&m.y, &m.u, &m.v, &on, false, t.marker / 3.0, &mut path)?;
+    }
+    s.draw(&path, stroke(color_of(&m, &on, &t, 1.0), width_of(&m, 0.65 * t.line)));
+    Ok(())
+}
+
+/// Add a line from `low` to `high` at each of `at`, with a short line across each end that lies in
+/// the plot.
+fn whiskers(
+    at: &[f64],
+    low: &[f64],
+    high: &[f64],
+    on: &Stage,
+    upright: bool,
+    half: f64,
+    path: &mut Path,
+) -> Result<(), Error>
+    uses alloc
+{
+    if at.len() != low.len() || at.len() != high.len() {
+        return Err(Error::Shape);
+    }
+    for i in 0..at.len() {
+        // Page coordinates along the axis of `at` and along the other.
+        let a = if upright { x_at(&on, at[i]) + on.shift } else { y_at(&on, at[i]) };
+        let b = if upright { y_end(&on, low[i]) } else { x_end(&on, low[i]) };
+        let c = if upright { y_end(&on, high[i]) } else { x_end(&on, high[i]) };
+        // The part of the plot along the bar.
+        let flat = upright == on.turned;
+        let first = if flat { on.plot.left } else { on.plot.bottom };
+        let last = if flat { on.plot.right } else { on.plot.top };
+        let from = max(min(b, c), first);
+        let to = min(max(b, c), last);
+        let center = if flat { Point { x: first, y: a } } else { Point { x: a, y: first } };
+        if b == b && c == c && from <= to && visible(&on, center) {
+            bar(&mut path, a, from, to, half, flat, min(b, c) >= first, max(b, c) <= last);
+        }
+    }
+    Ok(())
+}
+
+fn bar(path: &mut Path, a: f64, from: f64, to: f64, half: f64, flat: bool, low: bool, high: bool)
+    uses alloc
+{
+    if flat {
+        path.move_to(from, a);
+        path.line_to(to, a);
+    } else {
+        path.move_to(a, from);
+        path.line_to(a, to);
+    }
+    let ends = [from, to];
+    let capped = [low, high];
+    for i in 0..2usize {
+        if capped[i] {
+            if flat {
+                path.move_to(ends[i], a - half);
+                path.line_to(ends[i], a + half);
+            } else {
+                path.move_to(a - half, ends[i]);
+                path.line_to(a + half, ends[i]);
+            }
+        }
+    }
+}
+
+pub fn draw_stems(s: &mut Scene, m: &Mark, on: &Stage, t: &Theme) -> Result<(), Error> {
+    let all = spots(&on, &m.x, &m.y)?;
+    let at = seen(&on, &all)?;
+    let base = foot(&on, 0.0);
+    let mut path = Path::new();
+    for i in 0..at.len() {
+        path.move_to(at[i].x, at[i].y);
+        if on.turned {
+            path.line_to(max(min(base, on.plot.right), on.plot.left), at[i].y);
+        } else {
+            path.line_to(at[i].x, max(min(base, on.plot.top), on.plot.bottom));
+        }
+    }
+    s.draw(&path, stroke(color_of(&m, &on, &t, 1.0), width_of(&m, 0.75 * t.line)));
+    dot(&mut s, &m, &on, &t, &at, size_of(&m, 0.85 * t.marker, at.len()));
+    Ok(())
+}
+
+pub fn draw_rug(s: &mut Scene, m: &Mark, on: &Stage, t: &Theme) -> Result<(), Error> {
+    let mut path = Path::new();
+    let foot = y_at(&on, on.y.from);
+    let up: f64 = if y_at(&on, on.y.to) >= foot { 1.2 * t.tick } else { -1.2 * t.tick };
+    for i in 0..m.x.len() {
+        let a = x_at(&on, m.x[i]);
+        let p = laid(&on, a, foot);
+        if visible(&on, p) {
+            let q = laid(&on, a, foot + up);
+            path.move_to(p.x, p.y);
+            path.line_to(q.x, q.y);
+        }
+    }
+    let faint = if m.x.len() > 100 { 0.5 } else { 0.8 };
+    s.draw(&path, stroke(color_of(&m, &on, &t, faint), width_of(&m, 0.5 * t.line)));
+    Ok(())
+}
+
+pub fn draw_arrows(s: &mut Scene, m: &Mark, on: &Stage, t: &Theme) -> Result<(), Error> {
+    let n = m.x.len();
+    if n != m.y.len() || n != m.u.len() || n != m.v.len() {
+        return Err(Error::Shape);
+    }
+    let mut most: f64 = 0.0;
+    for i in 0..n {
+        most = max(most, longest(&m, i));
+    }
+    if !(most > 0.0) || !is_finite(most) {
+        return Ok(());
+    }
+    let wide = on.plot.right - on.plot.left;
+    let high = on.plot.top - on.plot.bottom;
+    let apart = 0.95 * f64_sqrt(max(wide * high, 0.0) / n as% f64);
+    let long = match m.look.size {
+        Some(x) => x,
+        None => min(apart, 40.0),
+    };
+    let mut path = Path::new();
+    for i in 0..n {
+        shaft(&mut path, &m, i, &on, long / most);
+    }
+    let c = color_of(&m, &on, &t, 1.0);
+    s.draw(&path, outlined(c, pen(c, width_of(&m, 0.6 * t.line))));
+    Ok(())
+}
+
+/// The length of arrow `i` in the units of the data, or 0 where it is missing.
+fn longest(m: &Mark, i: usize) -> f64 {
+    if i >= m.u.len() || i >= m.v.len() {
+        return 0.0;
+    }
+    let d = ml_pow::hypot(m.u[i], m.v[i]);
+    if is_finite(d) { d } else { 0.0 }
+}
+
+fn shaft(path: &mut Path, m: &Mark, i: usize, on: &Stage, scale: f64)
+    uses alloc
+{
+    if i >= m.x.len() || i >= m.y.len() || i >= m.u.len() || i >= m.v.len() {
+        return;
+    }
+    let p = spot(&on, m.x[i], m.y[i]);
+    let long = longest(&m, i) * scale;
+    if !visible(&on, p) || !(long > 0.2) {
+        return;
+    }
+    let dx = m.u[i] * scale / 2.0;
+    let dy = m.v[i] * scale / 2.0;
+    let head = min(3.6, 0.4 * long);
+    arrow(&mut path, point(p.x - dx, p.y - dy), point(p.x + dx, p.y + dy), head, 0.7 * head);
+}

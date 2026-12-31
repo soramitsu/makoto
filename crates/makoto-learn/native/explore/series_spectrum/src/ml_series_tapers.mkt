@@ -1,0 +1,53 @@
+use ml_series_turns::turn;
+use ml_stats_sums::plain;
+use ml_sum::{Pair, pair_div, pair_mul};
+use ml_trig::sin_cos;
+use ml_vec::filled;
+
+const PI: Pair = Pair { hi: 3.141592653589793, lo: 1.2246467991473532e-16 };
+
+/// The weight of the step `j`, for `j` in the first half.
+fn weight(kind: Taper, j: usize, n: usize) -> f64 {
+    // The half angle avoids subtracting cosines near one at the ends.
+    let s = turn(2 *% j +% 1, 4 *% n).sin;
+    let h = s * s;
+    match kind {
+        Taper::Flat => 1.0,
+        Taper::Hann => h,
+        Taper::Hamming => 0.08 + 0.92 * h,
+        Taper::Blackman => h * (0.36 + 0.64 * h),
+        Taper::Cosine(share) => {
+            let u = pair_div(plain(j as% f64 + 0.5), plain(n as% f64));
+            if u.hi >= share / 2.0 {
+                return 1.0;
+            }
+            let a = pair_mul(PI, pair_div(u, plain(share)));
+            let t = sin_cos(a.hi);
+            let v = t.sin + t.cos * a.lo;
+            v * v
+        },
+    }
+}
+
+fn weigh(kind: Taper, w: &mut [f64])
+    ensures w.len() == old(w).len()
+{
+    let n = w.len();
+    for j in 0..n {
+        let other = n - 1 - j;
+        w[j] = weight(kind, if other < j { other } else { j }, n);
+    }
+}
+
+pub fn taper(kind: Taper, n: usize) -> Result<Vec<f64>, Error> {
+    let share = match kind {
+        Taper::Cosine(s) => s,
+        _ => 0.0,
+    };
+    if !(share >= 0.0 && share <= 1.0) {
+        return Err(Error::Domain);
+    }
+    let mut w = filled(n, 1.0)?;
+    weigh(kind, &mut w);
+    Ok(w)
+}

@@ -1,0 +1,65 @@
+use ml_error::Error;
+use ml_matrix::{Matrix, shaped};
+
+/// The centres of clusters, how far their rows are from them, and two scores made from these.
+///
+/// All of it is about Euclidean geometry: the centre of a cluster is the mean of its rows, and
+/// distances are Euclidean. Rows that are noise are left out, also from the mean of all rows. A
+/// cluster of one row has its centre at the row and the distance 0. Empty clusters do not count.
+pub struct Spread {
+    /// The centre of cluster `j` is row `j`. The centre of an empty cluster is a row of NaN.
+    pub centres: Matrix,
+    /// The number of rows in each cluster.
+    pub sizes: Vec<usize>,
+    /// The mean distance of the rows of each cluster to its centre, 0 for an empty one.
+    pub distances: Vec<f64>,
+    /// The sum of the squared distances of the rows of each cluster to its centre.
+    pub squares: Vec<f64>,
+    /// For each cluster the largest `(s_i + s_j) / |c_i - c_j|` over the other clusters `j`, where
+    /// `s` is the mean distance to the centre `c`. It is infinite when another cluster has the
+    /// same centre, and 0 for an empty cluster and for the only one that has rows.
+    pub ratios: Vec<f64>,
+    /// The sum of `squares`, which is what k-means makes small.
+    pub within: f64,
+    /// The sum of the squared distance of each centre to the mean of all rows, times the number
+    /// of rows of the cluster. `within + between` is the sum of squares about the common mean.
+    pub between: f64,
+    /// The number of clusters that have rows.
+    pub occupied: usize,
+    /// The number of rows that were counted and of those that were left out as noise.
+    pub used: usize,
+    pub left_out: usize,
+}
+
+/// `s` describes `count` clusters.
+pub spec fn spreads(s: Spread, count: int, cols: int) -> bool {
+    shaped(s.centres, count, cols)
+        && s.sizes.len() == count
+        && s.distances.len() == count
+        && s.squares.len() == count
+        && s.ratios.len() == count
+}
+
+/// The centres of the clusters and the spread of the rows of `points` about them.
+///
+/// Coordinates are measured from one of the values of their column that is near its mean, and
+/// means and sums are compensated, so a shift of the data changes little even when it is large
+/// against the spread. `Error::Domain` when no row is counted, for a number that is not finite,
+/// and when a square overflows. `Error::Shape` when there is not one label for each row.
+pub fn spread(points: &Matrix, labels: &[usize], count: usize) -> Result<Spread, Error>
+    uses alloc
+    ensures match result {
+        Ok(s) => spreads(s, count as int, points.cols as int),
+        Err(_) => true,
+    };
+
+/// The score of Davies and Bouldin (1979), lower for better separated clusters: the mean of
+/// `ratios` over the clusters with rows. It is infinite when two clusters have the same centre.
+/// `Error::Domain` for fewer than two clusters with rows.
+pub fn davies_bouldin(s: &Spread) -> Result<f64, Error>;
+
+/// The score of Calinski and Harabasz (1974), higher for better separated clusters:
+/// `(between / (k - 1)) / (within / (n - k))` for `k` clusters with rows and `n` counted rows. It is
+/// infinite when every row is at its centre. `Error::Domain` for fewer than two clusters, when
+/// there are as many clusters as rows, and when all rows are equal.
+pub fn calinski_harabasz(s: &Spread) -> Result<f64, Error>;

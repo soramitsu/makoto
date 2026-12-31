@@ -1,0 +1,107 @@
+use cmd_measure::{advise, measure};
+use learn_failure::{hushed, plain};
+use learn_minimize_big_types::{IndexObjective, Objective};
+
+/// The function over scalars.
+struct Line {
+    meter: Meter,
+}
+
+impl Objective for Line {
+    fn measure(&mut self, x: &[BigInt]) -> Result<BigInt, Failure>
+        uses io, alloc
+    {
+        let r = measure(&mut self.meter, &x, None);
+        match r {
+            Ok(y) => Ok(y),
+            Err(f) => Err(hushed(f)),
+        }
+    }
+
+    fn guide(&mut self, x: &[BigInt]) -> Option<BigInt>
+        uses io, alloc
+    {
+        if x.len() == 0 {
+            return None;
+        }
+        advise(&mut self.meter, &x, None)
+    }
+}
+
+example Line::measure(
+    Line { meter: Meter { state: None } } => Line { meter: Meter { state: None } },
+    [],
+) == Err(Failure { kind: Error::Shape, text: [] });
+example Line::measure(
+    Line { meter: Meter { state: None } } => Line { meter: Meter { state: None } },
+    [],
+) != Err(Failure { kind: Error::Memory, text: [65] });
+example Line::guide(
+    Line { meter: Meter { state: None } } => Line { meter: Meter { state: None } },
+    [],
+) == None;
+example Line::guide(
+    Line { meter: Meter { state: None } } => Line { meter: Meter { state: None } },
+    [],
+) != Some(3);
+
+/// The function over numbered inputs.
+struct Listed {
+    meter: Meter,
+}
+
+impl IndexObjective for Listed {
+    fn measure(&mut self, index: usize) -> Result<BigInt, Failure>
+        uses io, alloc
+    {
+        let none: Vec<BigInt> = vec_new();
+        let r = measure(&mut self.meter, &none, Some(index));
+        match r {
+            Ok(y) => Ok(y),
+            Err(f) => Err(hushed(f)),
+        }
+    }
+
+    fn guide(&mut self, index: usize) -> Option<BigInt>
+        uses io, alloc
+    {
+        if index == usize::MAX {
+            return None;
+        }
+        let none: Vec<BigInt> = vec_new();
+        advise(&mut self.meter, &none, Some(index))
+    }
+}
+
+example Listed::measure(
+    Listed { meter: Meter { state: None } } => Listed { meter: Meter { state: None } },
+    0,
+) == Err(Failure { kind: Error::Shape, text: [] });
+example Listed::measure(
+    Listed { meter: Meter { state: None } } => Listed { meter: Meter { state: None } },
+    0,
+) != Err(Failure { kind: Error::Memory, text: [65] });
+example Listed::guide(
+    Listed { meter: Meter { state: None } } => Listed { meter: Meter { state: None } },
+    usize::MAX,
+) == None;
+example Listed::guide(
+    Listed { meter: Meter { state: None } } => Listed { meter: Meter { state: None } },
+    usize::MAX,
+) != Some(3);
+
+pub fn over_box(m: Meter, s: Search) -> Result<Minimum, Failure> {
+    if s.budget == 0 {
+        return Err(plain(Error::Shape));
+    }
+    let mut line = Line { meter: m };
+    learn_minimize_big::run(s, &mut line)
+}
+
+pub fn over_rows(m: Meter, s: Candidates, rows: &[Vec<BigInt>]) -> Result<Minimum, Failure> {
+    if s.budget == 0 {
+        return Err(plain(Error::Shape));
+    }
+    let mut listed = Listed { meter: m };
+    learn_minimize_big_pool::run(s, &rows, &mut listed)
+}

@@ -1,0 +1,93 @@
+use ml_random::permutation;
+use ml_select::divided;
+use ml_select_folds::by_class;
+use ml_vec::filled;
+
+pub fn share_of(rows: usize, share: f64) -> usize {
+    if rows < 2 || share != share {
+        return 0;
+    }
+    let n = f64_floor(rows as% f64 * share + 0.5) as% usize;
+    if n < 1 {
+        return 1;
+    }
+    if n > rows - 1 { rows - 1 } else { n }
+}
+
+/// Mark the rows at the first `test` places of `order`.
+fn mark_first(order: &[usize], test: usize, out: &mut [usize])
+    ensures out.len() == old(out).len()
+{
+    for j in 0..order.len()
+        invariant out.len() == old(out).len()
+    {
+        if j < test && order[j] < out.len() {
+            out[order[j]] = 1;
+        }
+    }
+}
+
+/// `floor(j test / n)`.
+fn quota(j: usize, test: usize, n: usize) -> u128
+    requires n >= 1
+{
+    (j as u128) * (test as u128) / (n as u128)
+}
+
+/// Mark `test` rows at places spread evenly over `order`.
+fn mark_evenly(order: &[usize], test: usize, out: &mut [usize])
+    ensures out.len() == old(out).len()
+{
+    let n: usize = order.len();
+    for j in 0..n
+        invariant out.len() == old(out).len()
+        invariant n == order.len()
+    {
+        if quota(j + 1, test, n) > quota(j, test, n) && order[j] < out.len() {
+            out[order[j]] = 1;
+        }
+    }
+}
+
+/// The division that tests the marked rows, after a test of their number, which cannot fail.
+fn of_marks(marks: &[usize], test: usize) -> Result<Split, Error>
+    uses alloc
+    ensures match result {
+        Ok(s) => clean(s, marks.len()),
+        Err(_) => true,
+    }
+    ensures match result {
+        Ok(s) => s.test.len() == test,
+        Err(_) => true,
+    }
+    ensures match result {
+        Ok(s) => s.train.len() + s.test.len() == marks.len(),
+        Err(_) => true,
+    }
+{
+    let s = divided(&marks, 1)?;
+    if s.test.len() == test {
+        return Ok(s);
+    }
+    Err(Error::Shape)
+}
+
+pub fn holdout(rows: usize, test: usize, r: &mut Rng) -> Result<Split, Error> {
+    if test == 0 || test >= rows {
+        return Err(Error::Domain);
+    }
+    let order = permutation(rows, &mut r)?;
+    let mut marks = filled(rows, 0usize)?;
+    mark_first(&order, test, &mut marks);
+    of_marks(&marks, test)
+}
+
+pub fn stratified_holdout(classes: &[usize], test: usize, r: &mut Rng) -> Result<Split, Error> {
+    if test == 0 || test >= classes.len() {
+        return Err(Error::Domain);
+    }
+    let order = by_class(&classes, &mut r)?;
+    let mut marks = filled(classes.len(), 0usize)?;
+    mark_evenly(&order, test, &mut marks);
+    of_marks(&marks, test)
+}

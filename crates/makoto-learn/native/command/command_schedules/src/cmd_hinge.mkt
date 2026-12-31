@@ -1,0 +1,251 @@
+use cmd_draft::{join, put};
+use cmd_path::{Part, ending, halves, operands, pick, placed, saved};
+use cmd_rule::{At, Pick, Reads, Write, bind, branch, give};
+use cmd_site::Pair;
+
+/// Add the text that consists of `parts`.
+fn cat<const N: usize>(d: &mut Draft, parts: [usize; N]) -> usize
+    uses alloc
+{
+    join(&mut d, &parts)
+}
+
+/// `a` if `first` holds, or `z`.
+fn either(first: bool, a: At, z: At) -> At {
+    if first { a } else { z }
+}
+
+/// Bind the test of the last exit.
+fn tested(d: &mut Draft, s: Site) -> usize
+    uses alloc
+{
+    bind(&mut d, "learn_test", s.condition)
+}
+
+/// Return `value` when the bound test holds, or the last value.
+fn decided(d: &mut Draft, s: Site, value: usize) -> usize
+    uses alloc
+{
+    let name = put(&mut d, "learn_test");
+    let yes = give(&mut d, value);
+    branch(&mut d, name, yes, s.no)
+}
+
+/// One choice of the operands.
+#[derive(Copy)]
+struct Hinge {
+    save: usize,
+    load: usize,
+    /// The left arm, and what the second one starts with and has behind its first statement.
+    left: usize,
+    pre: usize,
+    mid: usize,
+    /// The argument that is computed on success, or 0, and the value to return with it.
+    calc: usize,
+    made_value: usize,
+    /// The second argument read by the second arm after its call.
+    second: usize,
+    both: usize,
+    with_field: usize,
+    after_test: usize,
+}
+
+pub fn hinge_independent(d: &mut Draft, site: Option<Site>) {
+    let s = match site {
+        Some(s) => s,
+        None => {
+            return;
+        }
+    };
+    if !s.joined || s.count != 2 || !s.fields[0].binary {
+        return;
+    }
+    hinged(&mut d, s, false);
+}
+
+pub fn hinge_crossed(d: &mut Draft, site: Option<Site>) {
+    let s = match site {
+        Some(s) => s,
+        None => {
+            return;
+        }
+    };
+    if !s.joined || s.count != 2 || !s.fields[0].binary {
+        return;
+    }
+    hinged(&mut d, s, true);
+}
+
+/// The first arm. It runs `steps` on success before the write.
+fn first(
+    d: &mut Draft,
+    s: Site,
+    load: usize,
+    before: usize,
+    after: usize,
+    steps: usize,
+    value: usize,
+) -> usize
+    uses alloc
+{
+    let last = give(&mut d, value);
+    let yes = cat(&mut d, [steps, s.store, last]);
+    let fail = cat(&mut d, [s.store, s.no]);
+    let exit = branch(&mut d, s.condition, yes, fail);
+    cat(&mut d, [s.read, before, s.call, load, after, exit])
+}
+
+/// Compute the first argument from these operands, and the value that returns it.
+fn computed(d: &mut Draft, s: Site, list: [Pick; 2]) -> Pair
+    uses alloc
+{
+    let expr = operands(&mut d, Some(s), &list, "learn_payload");
+    let one = [pick(Some(s), Part::First, At::After, At::Return)];
+    let ready = saved(&mut d, Some(s), &one, "learn_arg");
+    let calc = bind(&mut d, "learn_arg0", expr.returns[0]);
+    Pair { first: calc, second: ready.returns[0] }
+}
+
+/// Save the operands and the second argument.
+fn three(d: &mut Draft, s: Site, list: [Pick; 2], first: At, second: At) -> Reads
+    uses alloc
+{
+    let all = [list[0], list[1], pick(Some(s), Part::Second, first, second)];
+    saved(&mut d, Some(s), &all, "learn_payload")
+}
+
+fn hinged(d: &mut Draft, s: Site, crossed: bool)
+    uses alloc
+{
+    let site = Some(s);
+    for i in 0usize..2 {
+        for k in 0usize..2 {
+            let early: usize = 1 - i;
+            let on_hit = k == 0;
+            let late = if on_hit { At::Return } else { At::After };
+            let list = halves(
+                site,
+                [either(early == 0, At::Match, late), either(early == 1, At::Match, late)],
+                [
+                    either(early == 0, At::Return, At::Before),
+                    either(early == 1, At::Return, At::Before),
+                ],
+            );
+            let pair = saved(&mut d, site, &list, "learn_payload");
+            let ready = computed(&mut d, s, list);
+            let calc = if on_hit { ready.first } else { 0 };
+            let made_value = if on_hit { ready.second } else { pair.returns[0] };
+            let load = pair.after[0];
+            let left = first(&mut d, s, load, 0, 0, calc, made_value);
+            let fill = pair.before[1];
+            let both = three(&mut d, s, list, At::After, At::After);
+            let test = tested(&mut d, s);
+            let last = decided(&mut d, s, both.returns[1]);
+            let second = both.after[1];
+            let with_field = cat(&mut d, [s.read, s.call, second, test, s.store, last]);
+            let after_test = cat(&mut d, [s.read, s.call, test, second, s.store, last]);
+            let x = Hinge {
+                save: pair.shared,
+                load: load,
+                left: left,
+                pre: if on_hit { 0 } else { fill },
+                mid: if on_hit { fill } else { 0 },
+                calc: calc,
+                made_value: made_value,
+                second: second,
+                both: both.returns[1],
+                with_field: with_field,
+                after_test: after_test,
+            };
+            if crossed {
+                let a = Pair { first: left, second: with_field };
+                placed(&mut d, site, "cross-field", x.save, a, x.mid, x.pre);
+                let b = Pair { first: left, second: after_test };
+                placed(&mut d, site, "cross-field", x.save, b, x.mid, x.pre);
+                let steps = if on_hit { 0 } else { ready.first };
+                let value = if on_hit { pair.returns[0] } else { ready.second };
+                let other = first(&mut d, s, load, 0, 0, steps, value);
+                let c = Pair { first: other, second: with_field };
+                placed(&mut d, site, "cross-result", x.save, c, x.pre, x.mid);
+                placed(&mut d, site, "cross-result", x.save, c, x.mid, x.pre);
+            } else {
+                filled(&mut d, s, x, pair.returns[1]);
+                let mut value: usize = 0;
+                let mut shown: usize = 0;
+                if on_hit {
+                    let own = [
+                        pick(site, Part::First, At::After, At::Return),
+                        pick(site, Part::Second, At::Before, At::Return),
+                    ];
+                    let reads = saved(&mut d, site, &own, "learn_arg");
+                    value = reads.before[0];
+                    shown = reads.returns[0];
+                } else {
+                    let reads = three(&mut d, s, list, At::Before, At::Return);
+                    value = reads.before[0];
+                    shown = reads.returns[0];
+                }
+                let done = ending(
+                    &mut d,
+                    site,
+                    Write::After,
+                    s.condition,
+                    s.store,
+                    pair.returns[1],
+                );
+                let right = cat(&mut d, [s.read, s.call, done]);
+                for at in 0usize..3 {
+                    let mut slots: [usize; 3] = [0; 3];
+                    slots[at] = value;
+                    let steps = cat(&mut d, [slots[2], x.calc]);
+                    let arm = first(&mut d, s, load, slots[0], slots[1], steps, shown);
+                    let ends = Pair { first: arm, second: right };
+                    placed(&mut d, site, "hit-field", x.save, ends, x.pre, x.mid);
+                }
+            }
+        }
+    }
+}
+
+/// Read `value` at the start of the second arm, behind its first statement, and after its call.
+fn stage(d: &mut Draft, s: Site, family: &[u8], x: Hinge, value: usize, tail: usize)
+    uses alloc
+{
+    let site = Some(s);
+    let right = cat(&mut d, [s.read, s.call, tail]);
+    let ends = Pair { first: x.left, second: right };
+    let pre = cat(&mut d, [x.pre, value]);
+    placed(&mut d, site, &family, x.save, ends, pre, x.mid);
+    let mid = cat(&mut d, [x.mid, value]);
+    placed(&mut d, site, &family, x.save, ends, x.pre, mid);
+    let after = cat(&mut d, [s.read, s.call, value, tail]);
+    placed(&mut d, site, &family, x.save, Pair { first: x.left, second: after }, x.pre, x.mid);
+}
+
+/// Move the second argument and the field of the test in the second arm. `plain` is the value it
+/// returns without the second argument saved.
+fn filled(d: &mut Draft, s: Site, x: Hinge, plain: usize)
+    uses alloc
+{
+    let site = Some(s);
+    let tail = ending(&mut d, site, Write::After, s.condition, s.store, x.both);
+    stage(&mut d, s, "fill-field", x, x.second, tail);
+    if s.copies {
+        let own = ending(&mut d, site, Write::After, s.guard, s.store, plain);
+        stage(&mut d, s, "fill-predicate", x, s.copy, own);
+    }
+    let last = Pair { first: x.left, second: x.after_test };
+    placed(&mut d, site, "fill-field", x.save, last, x.pre, x.mid);
+    if s.copies {
+        let end = ending(&mut d, site, Write::After, s.guard, s.store, x.both);
+        let right = cat(&mut d, [s.read, s.call, end]);
+        let ends = Pair { first: x.left, second: right };
+        for i in 0usize..2 {
+            let a = if i == 0 { s.copy } else { x.second };
+            let z = if i == 0 { x.second } else { s.copy };
+            let pre = cat(&mut d, [x.pre, a]);
+            let mid = cat(&mut d, [x.mid, z]);
+            placed(&mut d, site, "fill-pair", x.save, ends, pre, mid);
+        }
+    }
+}

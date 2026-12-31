@@ -1,0 +1,201 @@
+use ml_beta_distribution::sf;
+use ml_draw::uniform;
+use ml_matrix::{assemble, is_valid};
+use ml_matrix_parts::take_rows;
+use ml_neighbors::{Index, Method, build, nearest};
+use ml_neighbors_metric::Metric;
+use ml_random::sample;
+use ml_real::{INFINITY, powi};
+use ml_sum::{Pair, accumulate, total};
+use ml_vec::{filled, product, row_fits};
+use ml_vector::all_finite;
+
+/// Widen the box from `lo` to `hi` so that it holds the row `x`.
+fn widen(x: &[f64], lo: &mut [f64], hi: &mut [f64])
+    requires lo.len() == x.len() && hi.len() == x.len()
+    ensures lo.len() == old(lo).len()
+    ensures hi.len() == old(hi).len()
+{
+    for j in 0..x.len()
+        invariant lo.len() == x.len()
+        invariant hi.len() == x.len()
+    {
+        if x[j] < lo[j] {
+            lo[j] = x[j];
+        }
+        if x[j] > hi[j] {
+            hi[j] = x[j];
+        }
+    }
+}
+
+fn bound(data: &[f64], rows: usize, cols: usize, lo: &mut [f64], hi: &mut [f64])
+    requires data.len() == rows * cols && lo.len() == cols && hi.len() == cols
+    ensures lo.len() == old(lo).len()
+    ensures hi.len() == old(hi).len()
+{
+    for i in 0..rows
+        invariant lo.len() == cols
+        invariant hi.len() == cols
+    {
+        proof {
+            row_fits(i as int, rows as int, cols as int);
+        }
+        widen(&data[i * cols..i * cols + cols], &mut lo, &mut hi);
+    }
+}
+
+/// A uniform place in the box, `lo + u (hi - lo)`, but not above `hi`.
+fn place(lo: &[f64], hi: &[f64], out: &mut [f64], r: &mut Rng)
+    requires lo.len() == out.len() && hi.len() == out.len()
+    ensures out.len() == old(out).len()
+{
+    for j in 0..out.len()
+        invariant out.len() == old(out).len()
+    {
+        let u = uniform(&mut r);
+        let x = lo[j] + u * (hi[j] - lo[j]);
+        out[j] = if x > hi[j] { hi[j] } else { x };
+    }
+}
+
+fn places(lo: &[f64], hi: &[f64], out: &mut [f64], rows: usize, cols: usize, r: &mut Rng)
+    requires out.len() == rows * cols && lo.len() == cols && hi.len() == cols
+    ensures out.len() == old(out).len()
+{
+    for i in 0..rows
+        invariant out.len() == rows * cols
+    {
+        proof {
+            row_fits(i as int, rows as int, cols as int);
+        }
+        place(&lo, &hi, &mut out[i * cols..i * cols + cols], &mut r);
+    }
+}
+
+/// The number of columns in which the box is wider than 0.
+fn width(lo: &[f64], hi: &[f64]) -> usize
+    requires lo.len() == hi.len()
+{
+    let mut d: usize = 0;
+    for j in 0..lo.len() {
+        if hi[j] > lo[j] {
+            d = d +% 1;
+        }
+    }
+    d
+}
+
+/// The largest number at the places `last`, `last + step`, ..
+fn largest(xs: &[f64], last: usize, step: usize) -> f64 {
+    let mut most: f64 = 0.0;
+    for i in 0..xs.len() {
+        if step > 0 && i % step == last && xs[i] > most {
+            most = xs[i];
+        }
+    }
+    most
+}
+
+/// The sum of `(x / unit)^d` over these places.
+fn powers(xs: &[f64], last: usize, step: usize, unit: f64, d: i32) -> f64 {
+    let mut s = Pair { hi: 0.0, lo: 0.0 };
+    for i in 0..xs.len() {
+        if step > 0 && i % step == last {
+            accumulate(&mut s, powi(xs[i] / unit, d));
+        }
+    }
+    total(s)
+}
+
+/// The statistic from the distances of the drawn rows to the nearest two rows, the first of
+/// which is the row or a copy of it, and of the drawn places to the nearest row. The distances
+/// are divided by the largest one, so that no power overflows.
+fn statistic(near: &[f64], step: usize, far: &[f64], d: usize) -> Option<f64>
+    requires step > 0
+{
+    let a = largest(&near, step - 1, step);
+    let b = largest(&far, 0, 1);
+    let unit = if a > b { a } else { b };
+    if !(unit > 0.0) || unit == INFINITY || d > 0x7fffffff {
+        return None;
+    }
+    let w = powers(&near, step - 1, step, unit, d as i32);
+    let u = powers(&far, 0, 1, unit, d as i32);
+    Some(u / (u + w))
+}
+
+/// The box around the rows.
+struct Around {
+    lo: Vec<f64>,
+    hi: Vec<f64>,
+}
+
+fn around_rows(points: &Matrix) -> Result<Around, Error>
+    uses alloc
+    requires points.data.len() == points.rows * points.cols
+    ensures match result {
+        Ok(a) => a.lo.len() == points.cols && a.hi.len() == points.cols,
+        Err(_) => true,
+    }
+{
+    let mut lo = filled(points.cols, INFINITY)?;
+    let mut hi = filled(points.cols, 0.0 - INFINITY)?;
+    bound(&points.data, points.rows, points.cols, &mut lo, &mut hi);
+    Ok(Around { lo: lo, hi: hi })
+}
+
+fn drawn(a: &Around, rows: usize, cols: usize, r: &mut Rng) -> Result<Matrix, Error>
+    uses alloc
+    requires a.lo.len() == cols && a.hi.len() == cols
+{
+    let Some(size) = product(rows, cols) else {
+        return Err(Error::Limit);
+    };
+    let mut out = filled(size, 0.0)?;
+    places(&a.lo, &a.hi, &mut out, rows, cols, &mut r);
+    Ok(assemble(out, rows, cols))
+}
+
+/// A tree of boxes is the faster search in few dimensions.
+fn method_for(cols: usize) -> Method {
+    if cols <= 12 { Method::KdTree } else { Method::Brute }
+}
+
+fn hopkins_of(points: &Matrix, sampled: usize, r: &mut Rng) -> Result<Hopkins, Error>
+    uses alloc
+    requires points.data.len() == points.rows * points.cols && sampled <= points.rows
+{
+    let a = around_rows(&points)?;
+    let d = width(&a.lo, &a.hi);
+    if d == 0 {
+        return Err(Error::Domain);
+    }
+    let chosen = sample(points.rows, sampled, &mut r)?;
+    let uniform_places = drawn(&a, sampled, points.cols, &mut r)?;
+    let rows = take_rows(&points, &chosen)?;
+    let metric = Metric::Euclidean;
+    let ix = build(&points, &metric, method_for(points.cols))?;
+    let near = nearest(&ix, &rows, 2)?;
+    let far = nearest(&ix, &uniform_places, 1)?;
+    match statistic(&near.distances, 2, &far.distances, d) {
+        Some(h) => {
+            let m = sampled as% f64;
+            Ok(Hopkins { statistic: h, p_value: sf(h, m, m), sampled: sampled, dimensions: d })
+        }
+        None => Err(Error::Domain),
+    }
+}
+
+pub fn hopkins(points: &Matrix, sampled: usize, r: &mut Rng) -> Result<Hopkins, Error> {
+    if !is_valid(&points) {
+        return Err(Error::Shape);
+    }
+    if points.rows < 2 || sampled == 0 || sampled > points.rows {
+        return Err(Error::Domain);
+    }
+    if !all_finite(&points.data) {
+        return Err(Error::Domain);
+    }
+    hopkins_of(&points, sampled, &mut r)
+}

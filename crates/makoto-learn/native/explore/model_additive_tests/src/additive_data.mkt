@@ -1,0 +1,114 @@
+use ml_draw::{exponential, normal, uniform};
+use ml_exp::exp;
+use ml_matrix::assemble;
+use ml_random::seeded;
+use ml_vec::push;
+
+/// A count with the Poisson distribution: how many exponential numbers fit below the mean.
+fn count(mean: f64, g: &mut Rng) -> f64 {
+    let mut k = 0.0;
+    let mut t = 0.0;
+    for _draw in 0..1000usize {
+        let e = exponential(&mut g);
+        t = t + e;
+        if t > mean {
+            break;
+        }
+        k = k + 1.0;
+    }
+    k
+}
+
+pub fn response(family: Family, mean: f64, noise: f64, g: &mut Rng) -> f64 {
+    match family {
+        Family::Gaussian => {
+            let e = normal(&mut g);
+            mean + noise * e
+        }
+        Family::Binomial => {
+            let u = uniform(&mut g);
+            if u < mean { 1.0 } else { 0.0 }
+        }
+        Family::Poisson => {
+            let k = count(mean, &mut g);
+            k
+        }
+        // The mean of four exponential numbers, whose dispersion is 1/4.
+        Family::Gamma => {
+            let a = exponential(&mut g);
+            let b = exponential(&mut g);
+            let c = exponential(&mut g);
+            let d = exponential(&mut g);
+            0.25 * mean * (a + b + c + d) + 1e-9
+        }
+    }
+}
+
+/// A mean that suits the family, from a linear predictor of about -2 to 2.
+fn mean_of(family: Family, u: f64) -> f64 {
+    match family {
+        Family::Gaussian => u,
+        Family::Binomial => 1.0 / (1.0 + exp(-u)),
+        _ => exp(0.5 * u + 1.0),
+    }
+}
+
+/// `x` with 20 binary digits after the point, so that fractions stay short.
+fn short(x: f64) -> f64 {
+    f64_floor(x * 1048576.0) / 1048576.0
+}
+
+pub fn drawn(n: usize, family: Family, weighing: usize, seed: u64) -> Result<Data, Error> {
+    let mut g = seeded(seed);
+    let mut table: Vec<f64> = vec_new();
+    let mut y: Vec<f64> = vec_new();
+    let mut weights: Vec<f64> = vec_new();
+    let mut offset: Vec<f64> = vec_new();
+    let share = match family {
+        Family::Binomial => true,
+        _ => false,
+    };
+    for i in 0..n {
+        let a = uniform(&mut g);
+        let b = uniform(&mut g);
+        let c = uniform(&mut g);
+        let d = uniform(&mut g);
+        let x1 = short(b);
+        let x2 = short(10.0 * (0.4 * b + 0.6 * c));
+        let x3 = short(d * d - 0.5);
+        let z = short(3.0 * a + 100.0);
+        let k = i % 3;
+        push(&mut table, z)?;
+        push(&mut table, x1)?;
+        push(&mut table, x2)?;
+        push(&mut table, x3)?;
+        push(&mut table, k as% f64)?;
+        let u = 0.5 * (z - 101.5)
+            + 8.0 * (x1 - 0.5) * (x1 - 0.5)
+            - 0.7
+            + 0.05 * (x2 - 5.0) * (x2 - 5.0)
+            - 0.4
+            + 0.3 * (k as% f64 - 1.0);
+        let w = uniform(&mut g);
+        let trials = f64_floor(4.0 * w) + 1.0;
+        let m = mean_of(family, u);
+        let v = response(family, m, 0.3, &mut g);
+        if weighing > 0 && share {
+            // A share of several trials.
+            let e = uniform(&mut g);
+            push(&mut y, f64_floor((0.5 * v + 0.5 * e) * trials + 0.5) / trials)?;
+        } else {
+            push(&mut y, short(v + 1e-6))?;
+        }
+        if weighing > 0 {
+            push(&mut weights, if i % 7 == 5 { 0.0 } else { trials })?;
+        }
+        if weighing > 1 {
+            push(&mut offset, short(0.3 * w))?;
+        }
+    }
+    if n > 100000000 || table.len() != n * COLUMNS {
+        return Err(Error::Shape);
+    }
+    Ok(Data { x: assemble(table, n, COLUMNS), y: y, weights: weights, offset: offset })
+}

@@ -1,0 +1,289 @@
+use ml_linalg::rank_tolerance;
+use ml_matrix::zeros;
+use ml_matrix_cells::{read_column, write_column};
+use ml_model_frame::{Frame, frame, framed, is_framed, is_shaped};
+use ml_model_statistics::spread;
+use ml_real::ldexp;
+use ml_sum::{Pair, accumulate, accumulate_product, sum, total};
+use ml_vec::{filled, push};
+use ml_vector::norm;
+
+pub fn is_standard(s: &Standard) -> bool {
+    let k = s.used.len();
+    if !is_shaped(&s.z, s.y.len(), k) || s.means.len() != k || s.scales.len() != k {
+        return false;
+    }
+    s.exponents.len() == k && s.factors.len() == k
+}
+
+/// `x - m` with the weighted mean `m`, which is taken twice so that what is left has the mean 0
+/// up to one rounding. Returns `m`.
+fn centre(x: &mut [f64], w: &[f64]) -> f64
+    requires w.len() == x.len()
+    ensures x.len() == old(x).len()
+{
+    let first = mean(&x, &w);
+    subtract(&mut x, first);
+    let rest = mean(&x, &w);
+    subtract(&mut x, rest);
+    first + rest
+}
+
+fn subtract(x: &mut [f64], m: f64)
+    ensures x.len() == old(x).len()
+{
+    for i in 0..x.len() {
+        x[i] = x[i] - m;
+    }
+}
+
+fn mean(x: &[f64], w: &[f64]) -> f64
+    requires w.len() == x.len()
+{
+    let mut s = Pair { hi: 0.0, lo: 0.0 };
+    let mut n = Pair { hi: 0.0, lo: 0.0 };
+    for i in 0..x.len() {
+        accumulate_product(&mut s, w[i], x[i]);
+        accumulate(&mut n, w[i]);
+    }
+    total(s) / total(n)
+}
+
+/// `x[i] = x[i] r[i] / d`.
+fn weigh(x: &mut [f64], r: &[f64], d: f64)
+    requires r.len() == x.len()
+    ensures x.len() == old(x).len()
+{
+    for i in 0..x.len() {
+        x[i] = x[i] * r[i] / d;
+    }
+}
+
+/// The columns that vary, and the first constant one that is not 0.
+struct Kinds {
+    used: Vec<usize>,
+    constant: Option<usize>,
+}
+
+fn kinds(f: &Frame, tolerance: f64) -> Result<Kinds, Error>
+    uses alloc
+    requires framed(f, f.a.rows as int, f.a.cols as int)
+{
+    let (m, p) = (f.a.rows, f.a.cols);
+    let mut out = Kinds { used: vec_new(), constant: None };
+    let mut column = filled(m, 0.0)?;
+    let mut found = false;
+    for j in 0..p
+        invariant column.len() == m && framed(f, m as int, p as int)
+    {
+        read_column(&f.a.data, m, p, j, &mut column);
+        let left = f64_sqrt(spread(&column, &f.weights));
+        ml_model_frame::multiply_each(&mut column, &f.roots);
+        let size = norm(&column);
+        if left > tolerance * size {
+            push(&mut out.used, j)?;
+        } else if size > 0.0 && !found {
+            out.constant = Some(j);
+            found = true;
+        }
+    }
+    Ok(out)
+}
+
+/// The numbers of one column of `z`.
+#[derive(Copy)]
+struct Measure {
+    mean: f64,
+    scale: f64,
+    factor: f64,
+}
+
+/// Turn the column into one of `z`.
+fn standardized(
+    column: &mut [f64],
+    f: &Frame,
+    weight: f64,
+    centred: bool,
+    deviations: bool,
+    exponent: i32,
+) -> Measure
+    requires column.len() == f.weights.len() && f.roots.len() == f.weights.len()
+    ensures column.len() == old(column).len()
+{
+    let deviation = f64_sqrt(spread(&column, &f.weights) / weight);
+    let middle = if centred { centre(&mut column, &f.weights) } else { 0.0 };
+    weigh(&mut column, &f.roots, f64_sqrt(weight));
+    let scale = norm(&column);
+    for i in 0..column.len() {
+        column[i] = column[i] / scale;
+    }
+    let factor = if !deviations {
+        ldexp(1.0 / scale, if exponent > -1024 && exponent < 1024 { -exponent } else { 0 })
+    } else if centred {
+        1.0
+    } else {
+        deviation / scale
+    };
+    Measure { mean: middle, scale: scale, factor: factor }
+}
+
+pub fn standard(
+    x: &Matrix,
+    y: &[f64],
+    weights: &[f64],
+    standardize: bool,
+    tolerance: Option<f64>,
+) -> Result<Standard, Error> {
+    let f = frame(&x, &y, &weights)?;
+    let share = match tolerance {
+        Some(v) => v,
+        None => rank_tolerance(f.a.rows, f.a.cols),
+    };
+    if !(share >= 0.0) {
+        return Err(Error::Domain);
+    }
+    if !is_framed(&f) {
+        return Err(Error::Shape);
+    }
+    let k = kinds(&f, share)?;
+    let s = built(&f, &k, standardize)?;
+    if !is_standard(&s) {
+        return Err(Error::Shape);
+    }
+    Ok(s)
+}
+
+fn built(f: &Frame, k: &Kinds, deviations: bool) -> Result<Standard, Error>
+    uses alloc
+{
+    let m = f.a.rows;
+    let weight = sum(&f.weights);
+    let centred = match k.constant {
+        Some(_) => true,
+        None => false,
+    };
+    let mut y = ml_vec::copied(&f.b)?;
+    let level = centre_response(&mut y, &f, weight, centred);
+    let mut s = Standard {
+        z: zeros(m, k.used.len())?,
+        y: y,
+        used: ml_vec::copied(&k.used)?,
+        columns: f.a.cols,
+        means: vec_new(),
+        scales: vec_new(),
+        exponents: vec_new(),
+        factors: vec_new(),
+        constant: k.constant,
+        level: level,
+        unit: match k.constant {
+            Some(j) => constant_value(&f, j),
+            None => 1.0,
+        },
+        response_exponent: f.response_exponent,
+        weight: ldexp(weight, exponent_of(f.weight_exponent)),
+    };
+    let mut column = filled(m, 0.0)?;
+    for c in 0..k.used.len() {
+        put_standardized(&f, k.used[c], c, weight, centred, deviations, &mut column, &mut s)?;
+    }
+    Ok(s)
+}
+
+/// Twice an exponent of the frame.
+fn exponent_of(e: i32) -> i32 {
+    if e >= -1000 && e <= 1000 { 2 * e } else { 0 }
+}
+
+fn centre_response(y: &mut [f64], f: &Frame, weight: f64, centred: bool) -> f64 {
+    if y.len() != f.weights.len() || f.roots.len() != f.weights.len() {
+        return ml_real::NAN;
+    }
+    let level = if centred { centre(&mut y, &f.weights) } else { 0.0 };
+    weigh(&mut y, &f.roots, f64_sqrt(weight));
+    level
+}
+
+/// The value of the constant column `j` in the units of the caller.
+fn constant_value(f: &Frame, j: usize) -> f64 {
+    if !is_framed(&f) || f.a.rows == 0 || j >= f.a.cols {
+        return ml_real::NAN;
+    }
+    let mut mean_of = Pair { hi: 0.0, lo: 0.0 };
+    let mut n = Pair { hi: 0.0, lo: 0.0 };
+    for i in 0..f.a.rows {
+        accumulate_product(&mut mean_of, f.weights[i], ml_matrix::at(&f.a, i, j));
+        accumulate(&mut n, f.weights[i]);
+    }
+    let e = f.exponents[j];
+    ldexp(total(mean_of) / total(n), if e > -1024 && e < 1024 { e } else { 0 })
+}
+
+/// Column `j` of the frame becomes column `c` of `z`.
+fn put_standardized(
+    f: &Frame,
+    j: usize,
+    c: usize,
+    weight: f64,
+    centred: bool,
+    deviations: bool,
+    column: &mut [f64],
+    s: &mut Standard,
+) -> Result<(), Error>
+    uses alloc
+{
+    if !is_framed(&f) || column.len() != f.a.rows || j >= f.a.cols {
+        return Err(Error::Shape);
+    }
+    if !is_shaped(&s.z, f.a.rows, s.used.len()) || c >= s.used.len() {
+        return Err(Error::Shape);
+    }
+    read_column(&f.a.data, f.a.rows, f.a.cols, j, &mut column);
+    let e = f.exponents[j];
+    let v = standardized(&mut column, &f, weight, centred, deviations, e);
+    let k = s.used.len();
+    write_column(&mut s.z.data, f.a.rows, k, c, &column);
+    push(&mut s.means, v.mean)?;
+    push(&mut s.scales, v.scale)?;
+    push(&mut s.exponents, e)?;
+    push(&mut s.factors, v.factor)
+}
+
+/// `b 2^e`, for any `e` of a frame.
+fn shifted(b: f64, e: i32) -> f64 {
+    if e >= -2000 && e <= 2000 { ldexp(b, e) } else { ml_real::NAN }
+}
+
+/// `x - y` for the exponents of a frame, which are far from the ends of the type.
+fn difference(x: i32, y: i32) -> i32 {
+    if x >= -1000 && x <= 1000 && y >= -1000 && y <= 1000 { x - y } else { 5000 }
+}
+
+pub fn recover(s: &Standard, b: &[f64], out: &mut [f64]) {
+    for j in 0..out.len() {
+        out[j] = 0.0;
+    }
+    if !is_standard(&s) || b.len() != s.used.len() {
+        return;
+    }
+    let mut level = Pair { hi: s.level, lo: 0.0 };
+    for c in 0..b.len()
+        invariant s.used.len() == b.len() && s.scales.len() == b.len()
+        invariant s.means.len() == b.len() && s.exponents.len() == b.len()
+    {
+        if b[c] != 0.0 {
+            let v = b[c] / s.scales[c];
+            accumulate_product(&mut level, -v, s.means[c]);
+            if s.used[c] < out.len() {
+                out[s.used[c]] = shifted(v, difference(s.response_exponent, s.exponents[c]));
+            }
+        }
+    }
+    match s.constant {
+        Some(j) => {
+            if j < out.len() {
+                out[j] = shifted(total(level), difference(s.response_exponent, 0)) / s.unit;
+            }
+        }
+        None => {}
+    }
+}

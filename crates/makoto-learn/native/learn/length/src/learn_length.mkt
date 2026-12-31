@@ -1,0 +1,228 @@
+use learn_failure::put;
+use learn_graph_layer::clip;
+use learn_hidden_fold::schema;
+use learn_hidden_readout::{Vector, dot};
+use learn_matrix::is_identity;
+
+fn vector(row: &[i32]) -> Vector {
+    let mut out: Vector = [0, 0, 0, 0];
+    for j in 0..4usize {
+        if j < row.len() {
+            out[j] = row[j];
+        }
+    }
+    out
+}
+
+/// The readouts of a model in arrays. `direct` marks a prefix readout, whose outputs are bytes
+/// of the state. A rectangular projection with extra output rows still needs the normal path to
+/// produce the trailing zeros.
+#[derive(Copy)]
+struct Head {
+    weights: [Vector; 8],
+    bias: [i32; 8],
+    channels: usize,
+    direct: bool,
+}
+
+fn plain_bias(bias: &[i32]) -> bool {
+    for i in 0..bias.len() {
+        if bias[i] != 0 {
+            return false;
+        }
+    }
+    true
+}
+
+fn head(readout: &[Vec<i32>], bias: &[i32]) -> Head {
+    let mut weights: [Vector; 8] = [[0; 4]; 8];
+    let mut offsets: [i32; 8] = [0; 8];
+    for c in 0..8usize {
+        if c < readout.len() {
+            weights[c] = vector(&readout[c]);
+        }
+        if c < bias.len() {
+            offsets[c] = bias[c];
+        }
+    }
+    let width: usize = if readout.len() == 0 { 0 } else { readout[0].len() };
+    Head {
+        weights: weights,
+        bias: offsets,
+        channels: readout.len(),
+        direct: readout.len() <= width && is_identity(&readout) && plain_bias(&bias),
+    }
+}
+
+fn row(head: &Head, state: Vector) -> [u8; 8] {
+    let mut out: [u8; 8] = [0; 8];
+    for c in 0..8usize {
+        if c < head.channels {
+            out[c] = if head.direct && c < 4 {
+                clip(state[c])
+            } else {
+                clip(dot(head.weights[c], state) +% head.bias[c])
+            };
+        }
+    }
+    out
+}
+
+fn append(out: &mut Vec<u8>, row: [u8; 8], channels: usize) -> Result<(), Failure>
+    uses alloc
+{
+    for c in 0..8usize {
+        if c < channels {
+            put(&mut out, row[c])?;
+        }
+    }
+    Ok(())
+}
+
+/// Compute only the readouts needed for output, once per selected node. `copies` has the number
+/// of rows of each node.
+fn emit(copies: &[u8], states: &[Vector], head: &Head) -> Result<Vec<u8>, Failure>
+    uses alloc
+{
+    let mut out: Vec<u8> = vec_new();
+    for i in 0..copies.len() {
+        if copies[i] != 0 && i < states.len() {
+            let bytes = row(&head, states[i]);
+            for c in 0..copies[i] {
+                append(&mut out, bytes, head.channels)?;
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// Cut a buffer into rows of `width` bytes.
+fn cut(flat: &[u8], width: usize) -> Result<Vec<Vec<u8>>, Failure>
+    uses alloc
+{
+    let mut out: Vec<Vec<u8>> = vec_new();
+    let mut one: Vec<u8> = vec_new();
+    for i in 0..flat.len() {
+        put(&mut one, flat[i])?;
+        if one.len() >= width {
+            put(&mut out, one)?;
+            one = vec_new();
+        }
+    }
+    Ok(out)
+}
+
+fn silent(copies: &[u8]) -> bool {
+    for i in 0..copies.len() {
+        if copies[i] != 0 {
+            return false;
+        }
+    }
+    true
+}
+
+fn vertex_copies(gate: Gate, nodes: &[Vec<u8>]) -> Result<Vec<u8>, Failure>
+    uses alloc
+{
+    let mut out: Vec<u8> = vec_new();
+    for i in 0..nodes.len() {
+        let mut copies: usize = 0;
+        if gate.feature < nodes[i].len() {
+            copies = gate.count(nodes[i][gate.feature] as i64);
+        }
+        put(&mut out, copies as% u8)?;
+    }
+    Ok(out)
+}
+
+fn node_copies(gate: Gate, nodes: &[Node]) -> Result<Vec<u8>, Failure>
+    uses alloc
+{
+    let mut out: Vec<u8> = vec_new();
+    for i in 0..nodes.len() {
+        let mut copies: usize = 0;
+        if gate.feature < nodes[i].payload.len() {
+            copies = gate.count(nodes[i].payload[gate.feature]);
+        }
+        put(&mut out, copies as% u8)?;
+    }
+    Ok(out)
+}
+
+fn same_gate(a: Gate, b: Gate) -> bool
+    ensures a.below != b.below ==> !result
+{
+    a.feature == b.feature && a.threshold == b.threshold && a.below == b.below && a.above == b.above
+}
+
+impl GraphModel {
+    pub fn predict_flat(&self, graph: &Graph) -> Result<Option<Vec<u8>>, Failure> {
+        let vertex: usize = self.network.node_width();
+        let edge: usize = self.network.edge_width();
+        if !graph.valid(vertex, edge) || !self.network.valid() || !self.gate.valid(vertex) {
+            return Ok(None);
+        }
+        let copies = vertex_copies(self.gate, &graph.nodes)?;
+        if silent(&copies) {
+            return Ok(Some(vec_new()));
+        }
+        let states = self.network.vertex_states(&graph)?;
+        let one = head(&self.network.readout, &self.network.bias);
+        let out = emit(&copies, &states, &one)?;
+        Ok(Some(out))
+    }
+
+    pub fn predict(&self, graph: &Graph) -> Result<Option<Vec<Vec<u8>>>, Failure> {
+        if graph.root >= graph.nodes.len() {
+            return Ok(None);
+        }
+        match self.predict_flat(&graph)? {
+            Some(flat) => {
+                let rows = cut(&flat, self.network.readout.len())?;
+                Ok(Some(rows))
+            }
+            None => Ok(None),
+        }
+    }
+
+    pub fn same(&self, other: &GraphModel) -> bool {
+        same_gate(self.gate, other.gate) && self.network.same(&other.network)
+    }
+}
+
+impl TreeModel {
+    pub fn predict_flat(&self, nodes: &[Node]) -> Result<Option<Vec<u8>>, Failure> {
+        let fields: usize = self.network.fields();
+        if !self.network.valid() || !self.gate.valid(fields) {
+            return Ok(None);
+        }
+        if !schema(&nodes, fields, self.network.children.len()) {
+            return Ok(None);
+        }
+        let copies = node_copies(self.gate, &nodes)?;
+        if silent(&copies) {
+            return Ok(Some(vec_new()));
+        }
+        let states = self.network.states(&nodes)?;
+        let one = head(&self.network.readout, &self.network.output_bias);
+        let out = emit(&copies, &states, &one)?;
+        Ok(Some(out))
+    }
+
+    pub fn predict(&self, nodes: &[Node]) -> Result<Option<Vec<Vec<u8>>>, Failure> {
+        if self.network.bias.len() == 0 {
+            return Ok(None);
+        }
+        match self.predict_flat(&nodes)? {
+            Some(flat) => {
+                let rows = cut(&flat, self.network.readout.len())?;
+                Ok(Some(rows))
+            }
+            None => Ok(None),
+        }
+    }
+
+    pub fn same(&self, other: &TreeModel) -> bool {
+        same_gate(self.gate, other.gate) && self.network.same(&other.network)
+    }
+}

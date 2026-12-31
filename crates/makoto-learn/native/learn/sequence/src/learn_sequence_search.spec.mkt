@@ -1,0 +1,130 @@
+use learn_failure::Failure;
+use learn_sequence_decoder::{Context, Decoder};
+
+// Compare complete autoregressive rollouts of the decoders for several encoders. Exact row
+// counts are a condition of admission, even for approximate fits.
+
+/// The greatest error of a byte, then the sum of the squared errors, compared in that order.
+#[derive(Copy)]
+pub struct Loss {
+    pub max: u8,
+    pub squared: u64,
+}
+
+impl Loss {
+    /// Whether this loss is the smaller one.
+    pub fn less(&self, other: Loss) -> bool
+        ensures self.max < other.max ==> result
+        ensures self.max > other.max ==> !result;
+
+    /// The loss with two more bytes compared.
+    pub fn with(&self, a: u8, b: u8) -> Loss
+        ensures result.max >= self.max;
+}
+
+example Loss::less(Loss { max: 3, squared: 9 }, Loss { max: 4, squared: 1 }) == true;
+example Loss::less(Loss { max: 5, squared: 9 }, Loss { max: 4, squared: 1 }) != true;
+example Loss::with(Loss { max: 3, squared: 9 }, 7, 5) == Loss { max: 3, squared: 13 };
+example Loss::with(Loss { max: 3, squared: 9 }, 7, 5) != Loss { max: 2, squared: 13 };
+
+/// More than the loss of any decoder.
+pub const WORST: Loss = Loss { max: 255, squared: 18446744073709551615 };
+
+/// What became of an encoder.
+#[derive(Copy)]
+pub struct Verdict {
+    /// Its decoder is the best one now. The caller keeps the encoder then.
+    pub improved: bool,
+    /// Its decoder reproduces every sequence, so no other encoder is needed.
+    pub exact: bool,
+}
+
+/// A search over encoders, which the caller proposes one after another.
+pub struct Search {
+    pub width: usize,
+    pub channels: usize,
+    /// Whether the caller has established a machine-sized length for each sequence. The head of
+    /// the length is unused then.
+    pub streaming: bool,
+    pub best_error: Loss,
+    /// The contexts of all encoders so far, except those without a length.
+    pub seen: Vec<Vec<Context>>,
+    pub best: Option<Decoder>,
+}
+
+impl Search {
+    pub fn new(width: usize, channels: usize, streaming: bool) -> Search
+        ensures result.width == width && result.channels == channels
+        ensures result.streaming == streaming;
+
+    /// Fit a decoder to the contexts that an encoder gives for the training inputs. Two encoders
+    /// with identical contexts induce the same decoder search, so only the first is fitted.
+    pub fn consider(&mut self, labels: &[Vec<Vec<u8>>], contexts: Vec<Context>) -> Result<
+        Verdict,
+        Failure,
+    >
+        uses alloc
+        ensures self.width == old(self).width && self.channels == old(self).channels;
+}
+
+example Search::new(1, 2, false) == Search {
+    width: 1,
+    channels: 2,
+    streaming: false,
+    best_error: Loss { max: 255, squared: 18446744073709551615 },
+    seen: [],
+    best: None,
+};
+example Search::new(1, 2, false) != Search {
+    width: 1,
+    channels: 2,
+    streaming: true,
+    best_error: Loss { max: 255, squared: 18446744073709551615 },
+    seen: [],
+    best: None,
+};
+example Search::consider(
+    Search {
+        width: 1,
+        channels: 1,
+        streaming: false,
+        best_error: Loss { max: 0, squared: 0 },
+        seen: [[]],
+        best: None,
+    } => Search {
+        width: 1,
+        channels: 1,
+        streaming: false,
+        best_error: Loss { max: 0, squared: 0 },
+        seen: [[]],
+        best: None,
+    },
+    [],
+    [],
+) == Ok(Verdict { improved: false, exact: false });
+example Search::consider(
+    Search {
+        width: 1,
+        channels: 1,
+        streaming: false,
+        best_error: Loss { max: 0, squared: 0 },
+        seen: [[]],
+        best: None,
+    } => Search {
+        width: 2,
+        channels: 1,
+        streaming: false,
+        best_error: Loss { max: 0, squared: 0 },
+        seen: [[]],
+        best: None,
+    },
+    [],
+    [],
+) != Ok(Verdict { improved: false, exact: false });
+
+/// Whether a list of contexts is among others.
+pub fn contains(seen: &[Vec<Context>], contexts: &[Context]) -> bool
+    ensures seen.len() == 0 ==> !result;
+
+example contains([[[1, 0, 0, 0]]], [[1, 0, 0, 0]]) == true;
+example contains([], [[1, 0, 0, 0]]) != true;

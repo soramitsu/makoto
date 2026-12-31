@@ -1,0 +1,447 @@
+use ml_cluster_edge::{
+    Edge,
+    NONE,
+    add,
+    before,
+    best_of,
+    by_place,
+    edge,
+    get,
+    is_built,
+    larger,
+    number,
+    point,
+};
+use ml_cluster_range::{Placed, placed};
+use ml_neighbors_ball::ball_totals;
+use ml_neighbors_box::box_totals;
+use ml_neighbors_kernel::{Measure, reach};
+use ml_neighbors_scan::measure_row;
+use ml_neighbors_store::{Store, stored};
+use ml_neighbors_tree::{Tree, fits};
+use ml_real::INFINITY;
+use ml_vec::{filled, identity, push, row_fits};
+
+fn set(xs: &mut [usize], i: usize, x: usize) {
+    if i < xs.len() {
+        xs[i] = x;
+    }
+}
+
+fn set_number(xs: &mut [f64], i: usize, x: f64) {
+    if i < xs.len() {
+        xs[i] = x;
+    }
+}
+
+fn set_edge(xs: &mut [Edge], i: usize, e: Edge) {
+    if i < xs.len() {
+        xs[i] = e;
+    }
+}
+
+/// What the search knows about the places and the nodes.
+struct Known {
+    /// The core distance and the component of each place. A component has the number of one of its
+    /// places.
+    core: Vec<f64>,
+    part: Vec<usize>,
+    /// For each node the component of all its places, or `usize::MAX` for several, and the least
+    /// core distance.
+    whole: Vec<usize>,
+    least: Vec<f64>,
+}
+
+/// The nodes to look at, with the bound of each.
+struct Stack {
+    depth: usize,
+    nodes: [usize; 64],
+    lows: [f64; 64],
+}
+
+/// Put a node on the stack. False when there is no room.
+fn put(stack: &mut Stack, node: usize, low: f64) -> bool {
+    let at = stack.depth;
+    if at >= 64 {
+        return false;
+    }
+    stack.nodes[at] = node;
+    stack.lows[at] = low;
+    stack.depth = at + 1;
+    true
+}
+
+/// The bounds of the children of pair `p`, and the numbers that tell the nearer one.
+fn bounds_of(
+    m: Measure,
+    bounds: &[f64],
+    pairs: usize,
+    width: usize,
+    p: usize,
+    q: &[f64],
+    limit: f64,
+    round: bool,
+    low: &mut [f64],
+    near: &mut [f64],
+)
+    requires bounds.len() == pairs * width && low.len() == 2 && near.len() == 2
+    requires round ==> width == 2 * q.len() + 2
+    requires !round ==> width == 4 * q.len()
+    ensures low.len() == old(low).len()
+    ensures near.len() == old(near).len()
+{
+    if p < pairs {
+        proof {
+            row_fits(p as int, pairs as int, width as int);
+        }
+        if round {
+            ball_totals(m, &bounds[p * width..p * width + width], &q, &mut low, &mut near);
+        } else {
+            box_totals(m, &bounds[p * width..p * width + width], &q, limit, &mut low);
+            near[0] = low[0];
+            near[1] = low[1];
+        }
+    }
+}
+
+/// Whether a node can have a place for an edge of at most `length` from component `part`.
+fn may_have(k: &Known, node: usize, part: usize, length: f64) -> bool {
+    get(&k.whole, node) != part && number(&k.least, node) <= length
+}
+
+/// Put the children of a node on the stack that may have such a place, the nearer one last.
+fn open(
+    t: &Tree,
+    m: Measure,
+    k: &Known,
+    child: usize,
+    part: usize,
+    q: &[f64],
+    length: f64,
+    stack: &mut Stack,
+) -> bool
+    requires fits(t, q.len() as int) && t.nodes > 0
+{
+    let mut low: [f64; 2] = [0.0; 2];
+    let mut near: [f64; 2] = [0.0; 2];
+    let limit = reach(m, length);
+    bounds_of(
+        m,
+        &t.bounds,
+        t.pairs,
+        t.width,
+        (child -% 1) / 2,
+        &q,
+        limit,
+        t.round,
+        &mut low,
+        &mut near,
+    );
+    let far: usize = if near[1] < near[0] { 0 } else { 1 };
+    let mut good: bool = true;
+    for s in 0..2usize {
+        let side = if s == 0 { far } else { 1 - far };
+        let bound = if side == 0 { low[0] } else { low[1] };
+        if !(bound > limit) && may_have(&k, child +% side, part, length) {
+            let room = put(&mut stack, child +% side, bound);
+            good = good && room;
+        }
+    }
+    good
+}
+
+/// Offer the places from `first` on to the best edge from place `p`.
+fn offer_places(
+    order: &[usize],
+    k: &Known,
+    p: usize,
+    part: usize,
+    first: usize,
+    distances: &[f64],
+    best: Edge,
+) -> Edge {
+    let own = number(&k.core, p);
+    let mut found = best;
+    for t in 0..distances.len() {
+        let q = first +% t;
+        let length = larger(distances[t], larger(own, number(&k.core, q)));
+        if length <= found.length && get(&k.part, q) != part && q < k.part.len() {
+            let e = edge(&order, length, p, q);
+            if before(e, found) {
+                found = e;
+            }
+        }
+    }
+    found
+}
+
+/// The first edge from place `p` to another component, if it comes before `best`, and otherwise
+/// `best`. `room` is for the distances to the places of a leaf.
+fn search(
+    t: &Tree,
+    s: &Store,
+    k: &Known,
+    p: usize,
+    q: &[f64],
+    best: Edge,
+    room: &mut [f64],
+) -> Result<Edge, Error>
+    requires stored(s) && fits(t, s.dims as int) && q.len() == s.dims && t.nodes > 0
+    ensures room.len() == old(room).len()
+{
+    let m = s.measure;
+    let part = get(&k.part, p);
+    let mut found = best;
+    let mut stack = Stack { depth: 1, nodes: [0; 64], lows: [0.0; 64] };
+    for _step in 0..t.nodes
+        invariant room.len() == old(room).len()
+    {
+        if stack.depth == 0 || stack.depth > 64 {
+            break;
+        }
+        let at = stack.depth - 1;
+        stack.depth = at;
+        let i = stack.nodes[at];
+        if i < t.nodes && !(stack.lows[at] > reach(m, found.length)) {
+            let child = t.child[i];
+            if child == 0 {
+                let from = t.from[i];
+                let size = 8 *% (t.to[i] -% from);
+                if size > room.len() {
+                    return Err(Error::Shape);
+                }
+                measure_row(&s, &q, 8 *% from, &mut room[0..size]);
+                found = offer_places(&s.order, &k, p, part, 8 *% from, &room[0..size], found);
+            } else {
+                let good = open(&t, m, &k, child, part, &q, found.length, &mut stack);
+                if !good {
+                    return Err(Error::Limit);
+                }
+            }
+        }
+    }
+    if stack.depth == 0 { Ok(found) } else { Err(Error::Limit) }
+}
+
+/// The component of the places `from` to `to`, or `usize::MAX`, and their least core distance.
+fn leaf_of(k: &Known, from: usize, to: usize) -> (usize, f64) {
+    let part = get(&k.part, from);
+    let mut one: bool = true;
+    let mut least = INFINITY;
+    for p in from..(if to < from { from } else { to }) {
+        if p < k.part.len() {
+            one = one && get(&k.part, p) == part;
+            let c = number(&k.core, p);
+            least = if c < least { c } else { least };
+        }
+    }
+    (if one { part } else { usize::MAX }, least)
+}
+
+/// Find again what is known of the nodes, from the last one to the first. Children have larger
+/// numbers than their parents.
+fn look_over(t: &Tree, k: &mut Known) {
+    let nodes = k.whole.len();
+    for s in 0..nodes {
+        let i = nodes -% 1 -% s;
+        let child = get(&t.child, i);
+        let (part, least) = if child == 0 {
+            leaf_of(&k, 8 *% get(&t.from, i), 8 *% get(&t.to, i))
+        } else {
+            both_of(&k, i, child)
+        };
+        set(&mut k.whole, i, part);
+        set_number(&mut k.least, i, least);
+    }
+}
+
+/// The same for the node `i` with the children `child` and `child + 1`.
+fn both_of(k: &Known, i: usize, child: usize) -> (usize, f64) {
+    if child <= i {
+        return (usize::MAX, 0.0);
+    }
+    let a = get(&k.whole, child);
+    let b = get(&k.whole, child +% 1);
+    let x = number(&k.least, child);
+    let y = number(&k.least, child +% 1);
+    (if a == b { a } else { usize::MAX }, if x < y { x } else { y })
+}
+
+/// The first place of the component of `p` in the forest `above`. The ways are made shorter.
+fn find(above: &mut [usize], p: usize) -> usize {
+    let mut at = p;
+    for _s in 0..above.len()
+        invariant above.len() == old(above).len()
+    {
+        if at >= above.len() || above[at] == at {
+            break;
+        }
+        let next = above[at];
+        if next < above.len() {
+            above[at] = above[next];
+        }
+        at = next;
+    }
+    at
+}
+
+/// The edges that the search has found.
+struct Found {
+    /// The first edge from each component, by the number of the component.
+    best: Vec<Edge>,
+    /// For each place the first edge to a component that was another one when it was found, and
+    /// a length that no such edge of the place is below.
+    held: Vec<Edge>,
+    lower: Vec<f64>,
+}
+
+fn offer_part(best: &mut [Edge], part: usize, e: Edge)
+    ensures best.len() == old(best).len()
+{
+    if part < best.len() && before(e, best[part]) {
+        best[part] = e;
+    }
+}
+
+/// Begin a round with the edges that still lead to other components.
+fn offer_held(k: &Known, f: &mut Found) {
+    ml_vec::fill(&mut f.best, NONE);
+    for p in 0..f.held.len() {
+        let e = best_of(&f.held, p);
+        let part = get(&k.part, p);
+        if e.low != usize::MAX {
+            if get(&k.part, e.q) == part {
+                set_edge(&mut f.held, p, NONE);
+            } else {
+                offer_part(&mut f.best, part, e);
+            }
+        }
+    }
+}
+
+/// The best edge of every component.
+fn search_all(
+    ix: &Index,
+    p: &Placed,
+    k: &Known,
+    f: &mut Found,
+    q: &mut [f64],
+    room: &mut [f64],
+) -> Result<(), Error>
+    requires stored(ix.store) && fits(ix.tree, ix.store.dims as int) && ix.tree.nodes > 0
+    requires q.len() == ix.store.dims
+    ensures q.len() == old(q).len()
+{
+    for i in 0..p.count
+        invariant q.len() == ix.store.dims
+    {
+        let part = get(&k.part, i);
+        let limit = best_of(&f.best, part);
+        let has_none = best_of(&f.held, i).low == usize::MAX;
+        if has_none && number(&f.lower, i) <= limit.length && number(&k.core, i) <= limit.length {
+            point(&p, i, &mut q);
+            let e = search(&ix.tree, &ix.store, &k, i, &q, limit, &mut room)?;
+            note(&mut f, part, i, e);
+        }
+    }
+    Ok(())
+}
+
+/// Note the result of the search from place `i`. An edge from another place is only a limit.
+fn note(f: &mut Found, part: usize, i: usize, e: Edge) {
+    set_number(&mut f.lower, i, e.length);
+    if e.p == i {
+        set_edge(&mut f.held, i, e);
+        offer_part(&mut f.best, part, e);
+    }
+}
+
+/// Join the components along their best edges.
+fn join(above: &mut [usize], f: &Found, m: &mut Merges) -> Result<(), Error>
+    uses alloc
+    ensures above.len() == old(above).len()
+{
+    for c in 0..f.best.len()
+        invariant above.len() == old(above).len()
+    {
+        let e = f.best[c];
+        if e.low != usize::MAX {
+            let a = find(&mut above, e.p);
+            let b = find(&mut above, e.q);
+            if a != b && a < above.len() {
+                above[a] = b;
+                add(&mut m, e)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn name_parts(above: &mut [usize], part: &mut [usize]) {
+    for p in 0..part.len()
+        invariant part.len() == old(part).len()
+    {
+        part[p] = find(&mut above, p);
+    }
+}
+
+/// The most places in a leaf.
+fn largest_leaf(t: &Tree) -> usize {
+    let mut most: usize = 0;
+    for i in 0..t.child.len() {
+        let size = 8 *% (get(&t.to, i) -% get(&t.from, i));
+        if get(&t.child, i) == 0 && size > most {
+            most = size;
+        }
+    }
+    most
+}
+
+/// Do rounds until one component is left. Each round at least halves their number.
+fn connect(ix: &Index, p: &Placed, k: &mut Known, f: &mut Found, m: &mut Merges) -> Result<
+    (),
+    Error,
+>
+    uses alloc
+{
+    if !is_built(&ix) || ix.tree.nodes == 0 {
+        return Err(Error::Shape);
+    }
+    let mut above = identity(p.count)?;
+    let mut q = filled(ix.store.dims, 0.0)?;
+    let mut room = filled(largest_leaf(&ix.tree), 0.0)?;
+    for _round in 0..64u32
+        invariant q.len() == ix.store.dims
+    {
+        if m.first.len() +% 1 >= p.count {
+            return Ok(());
+        }
+        name_parts(&mut above, &mut k.part);
+        look_over(&ix.tree, &mut k);
+        offer_held(&k, &mut f);
+        search_all(&ix, &p, &k, &mut f, &mut q, &mut room)?;
+        join(&mut above, &f, &mut m)?;
+    }
+    Err(Error::Domain)
+}
+
+pub fn joined(ix: &Index, core: &[f64]) -> Result<Merges, Error> {
+    if !is_built(&ix) || ix.tree.nodes == 0 || core.len() != ix.store.count {
+        return Err(Error::Shape);
+    }
+    let p = placed(&ix)?;
+    let count = p.count;
+    let mut near = filled(count, 0.0)?;
+    by_place(&core, &p.order, &mut near);
+    let part = identity(count)?;
+    let whole = filled(ix.tree.nodes, usize::MAX)?;
+    let least = filled(ix.tree.nodes, 0.0)?;
+    let mut k = Known { core: near, part: part, whole: whole, least: least };
+    let best = filled(count, NONE)?;
+    let held = filled(count, NONE)?;
+    let lower = filled(count, 0.0)?;
+    let mut f = Found { best: best, held: held, lower: lower };
+    let mut m = Merges { first: vec_new(), second: vec_new(), heights: vec_new() };
+    connect(&ix, &p, &mut k, &mut f, &mut m)?;
+    Ok(m)
+}

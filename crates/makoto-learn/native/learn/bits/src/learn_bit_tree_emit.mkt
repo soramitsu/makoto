@@ -1,0 +1,438 @@
+use learn_bit_tree::{Bit, Tree, TreeNode};
+use learn_failure::{closed, cloned, made, put, refuse};
+use ml_buffer::Buffer;
+use ml_text::equal;
+
+/// The node at `at`. `sound` rules the other case out.
+fn node(nodes: &[TreeNode], at: usize) -> TreeNode {
+    if at >= nodes.len() {
+        return TreeNode::Leaf(false);
+    }
+    nodes[at]
+}
+
+/// Whether `nodes` is a tree: every child lies after its parent and within the list.
+fn sound(nodes: &[TreeNode]) -> bool {
+    for i in 0..nodes.len() {
+        match nodes[i] {
+            TreeNode::Leaf(_) => {}
+            TreeNode::Split { test: _, low, high } => {
+                if low <= i || high <= i || low >= nodes.len() || high >= nodes.len() {
+                    return false;
+                }
+            }
+        }
+    }
+    nodes.len() > 0
+}
+
+fn leaf(value: bool) -> Result<Tree, Failure>
+    uses alloc
+{
+    Ok(Tree { nodes: made(1, TreeNode::Leaf(value))? })
+}
+
+fn tests(nodes: &[TreeNode], bit: &Bit) -> bool {
+    for i in 0..nodes.len() {
+        match nodes[i] {
+            TreeNode::Leaf(_) => {}
+            TreeNode::Split { test, low: _, high: _ } => {
+                if test == bit {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+/// The tree below `at` once `bit` is known to be `value`. Hoisting a shared input test makes
+/// different tree orders comparable.
+fn restrict(nodes: &[TreeNode], at: usize, bit: Bit, value: bool) -> Result<Tree, Failure>
+    uses alloc
+    requires at < nodes.len()
+    decreases nodes.len() - at
+{
+    match nodes[at] {
+        TreeNode::Leaf(v) => leaf(v),
+        TreeNode::Split { test, low, high } => {
+            if low <= at || high <= at || low >= nodes.len() || high >= nodes.len() {
+                return leaf(false);
+            }
+            if test == bit {
+                let next: usize = if value { high } else { low };
+                return restrict(&nodes, next, bit, value);
+            }
+            let a = restrict(&nodes, low, bit, value)?;
+            let b = restrict(&nodes, high, bit, value)?;
+            if a.same(&b) {
+                return Ok(a);
+            }
+            Tree::split(test, &a, &b)
+        }
+    }
+}
+
+/// Whether every tree is a leaf with the value `v` at its position.
+fn constant(trees: &[Tree], at: &[usize], v: bool) -> bool
+    requires at.len() == trees.len()
+{
+    for i in 0..trees.len() {
+        match node(&trees[i].nodes, at[i]) {
+            TreeNode::Leaf(w) => {
+                if w != v {
+                    return false;
+                }
+            }
+            TreeNode::Split { test: _, low: _, high: _ } => {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+/// The column that all trees test, tree `i` at bit `i`. The children go to `lows` and `highs`.
+fn aligned(trees: &[Tree], at: &[usize], lows: &mut [usize], highs: &mut [usize]) -> Option<usize>
+    requires at.len() == trees.len() && lows.len() == trees.len() && highs.len() == trees.len()
+{
+    let mut column: usize = 0;
+    for i in 0..trees.len() {
+        match node(&trees[i].nodes, at[i]) {
+            TreeNode::Leaf(_) => {
+                return None;
+            }
+            TreeNode::Split { test, low, high } => {
+                if i == 0 {
+                    column = test.column;
+                }
+                if test.column != column || test.bit as usize != i {
+                    return None;
+                }
+                lows[i] = low;
+                highs[i] = high;
+            }
+        }
+    }
+    Some(column)
+}
+
+/// Text around a mask name and one or two arms.
+fn select(mask: &[u8], low: &[u8], high: &[u8], zero: &[u8], ones: &[u8]) -> Result<
+    Vec<u8>,
+    Failure,
+>
+    uses alloc
+{
+    // Simplify the standard mask select when one or both arms are constant.
+    let mut b = Buffer::new();
+    if equal(&low, &high) {
+        b.text(&low);
+    } else if equal(&low, &zero) && equal(&high, &ones) {
+        b.text(&mask);
+    } else if equal(&low, &ones) && equal(&high, &zero) {
+        b.text("(!");
+        b.text(&mask);
+        b.text(")");
+    } else if equal(&low, &zero) {
+        b.text("(");
+        b.text(&mask);
+        b.text(" & ");
+        b.text(&high);
+        b.text(")");
+    } else if equal(&high, &zero) {
+        b.text("((!");
+        b.text(&mask);
+        b.text(") & ");
+        b.text(&low);
+        b.text(")");
+    } else {
+        b.text("((");
+        b.text(&mask);
+        b.text(" & ");
+        b.text(&high);
+        b.text(") | ((!");
+        b.text(&mask);
+        b.text(") & ");
+        b.text(&low);
+        b.text("))");
+    }
+    closed(b)
+}
+
+/// The word that the trees below `at` compute together, if one mask operation per level does.
+///
+/// A packed split is valid only if every tree tests its own position in the same source word. A
+/// mask then implements all the ifs in parallel. `fuel` is at least the length of a path.
+fn packed(
+    trees: &[Tree],
+    at: &[usize],
+    names: &[Vec<u8>],
+    widths: &[u32],
+    zero: &[u8],
+    ones: &[u8],
+    fuel: usize,
+) -> Result<Option<Vec<u8>>, Failure>
+    uses alloc
+    requires at.len() == trees.len() && names.len() == widths.len()
+    decreases fuel
+{
+    if constant(&trees, &at, false) {
+        return Ok(Some(cloned(&zero)?));
+    }
+    if constant(&trees, &at, true) {
+        return Ok(Some(cloned(&ones)?));
+    }
+    let n: usize = trees.len();
+    let mut lows = made(n, 0usize)?;
+    let mut highs = made(n, 0usize)?;
+    let found = aligned(&trees, &at, &mut lows, &mut highs);
+    let column = match found {
+        Some(c) => c,
+        None => {
+            return Ok(None);
+        }
+    };
+    if fuel == 0 || column >= widths.len() || lows.len() != n || highs.len() != n {
+        return Ok(None);
+    }
+    if widths[column] as usize != n {
+        return Ok(None);
+    }
+    let low = match packed(&trees, &lows, &names, &widths, &zero, &ones, fuel - 1)? {
+        Some(s) => s,
+        None => {
+            return Ok(None);
+        }
+    };
+    let high = match packed(&trees, &highs, &names, &widths, &zero, &ones, fuel - 1)? {
+        Some(s) => s,
+        None => {
+            return Ok(None);
+        }
+    };
+    Ok(Some(select(&names[column], &low, &high, &zero, &ones)?))
+}
+
+/// `packed` from the roots.
+fn whole(trees: &[Tree], names: &[Vec<u8>], widths: &[u32], zero: &[u8], ones: &[u8]) -> Result<
+    Option<Vec<u8>>,
+    Failure,
+>
+    uses alloc
+    requires names.len() == widths.len() && trees.len() > 0
+{
+    let roots = made(trees.len(), 0usize)?;
+    packed(&trees, &roots, &names, &widths, &zero, &ones, trees[0].nodes.len())
+}
+
+/// Append the value of output bit `index` below `at`, as a word with only that bit.
+fn bit(
+    nodes: &[TreeNode],
+    at: usize,
+    index: u32,
+    width: u64,
+    names: &[Vec<u8>],
+    widths: &[u32],
+    out: &mut Buffer,
+)
+    uses alloc
+    requires at < nodes.len() && names.len() == widths.len()
+    decreases nodes.len() - at
+{
+    match nodes[at] {
+        TreeNode::Leaf(v) => {
+            if v && index < 64 {
+                out.uint(1u64 <<% index);
+            } else {
+                out.uint(0);
+            }
+            out.text("u");
+            out.uint(width);
+        }
+        TreeNode::Split { test, low, high } => {
+            // `sound` and the layout check rule this out.
+            if low <= at
+                || high <= at
+                || low >= nodes.len()
+                || high >= nodes.len()
+                || test.column >= widths.len()
+                || test.bit >= 64 {
+                return;
+            }
+            out.text("(if ");
+            if widths[test.column] == 1 {
+                out.text(&names[test.column]);
+            } else {
+                out.text("(");
+                out.text(&names[test.column]);
+                out.text(" & ");
+                out.uint(1u64 <<% test.bit);
+                out.text(") != 0");
+            }
+            out.text(" { ");
+            bit(&nodes, high, index, width, &names, &widths, &mut out);
+            out.text(" } else { ");
+            bit(&nodes, low, index, width, &names, &widths, &mut out);
+            out.text(" })");
+        }
+    }
+}
+
+fn invalid() -> Failure
+    uses alloc
+{
+    refuse(Error::Shape, "invalid bit-tree emission layout")
+}
+
+/// Whether a bool or a Makoto unsigned integer has `w` bits.
+fn lane(w: u32) -> bool {
+    w == 1 || w == 8 || w == 16 || w == 32 || w == 64
+}
+
+/// Whether the forest and the columns have a layout that can be emitted.
+fn emits(trees: &[Tree], active: &[Bit], widths: &[u32]) -> bool {
+    let n: usize = trees.len();
+    if n != 8 && n != 16 && n != 32 && n != 64 {
+        return false;
+    }
+    for c in 0..widths.len() {
+        if !lane(widths[c]) {
+            return false;
+        }
+    }
+    for i in 0..active.len() {
+        let b: Bit = active[i];
+        if b.column >= widths.len() || b.bit >= widths[b.column] {
+            return false;
+        }
+    }
+    for i in 0..n {
+        if !sound(&trees[i].nodes) {
+            return false;
+        }
+    }
+    true
+}
+
+/// The first Boolean input that every tree tests.
+fn guard(trees: &[Tree], active: &[Bit], widths: &[u32]) -> Option<Bit> {
+    for k in 0..active.len() {
+        let b: Bit = active[k];
+        if b.column < widths.len() && widths[b.column] == 1 {
+            let mut all: bool = true;
+            for i in 0..trees.len() {
+                if !tests(&trees[i].nodes, &b) {
+                    all = false;
+                    break;
+                }
+            }
+            if all {
+                return Some(b);
+            }
+        }
+    }
+    None
+}
+
+/// The trees once `b` is known to be `value`, packed.
+fn branch(
+    trees: &[Tree],
+    b: Bit,
+    value: bool,
+    names: &[Vec<u8>],
+    widths: &[u32],
+    zero: &[u8],
+    ones: &[u8],
+) -> Result<Option<Vec<u8>>, Failure>
+    uses alloc
+    requires names.len() == widths.len()
+{
+    let mut rest: Vec<Tree> = vec_new();
+    for i in 0..trees.len() {
+        if trees[i].nodes.len() == 0 {
+            return Err(invalid());
+        }
+        let t = restrict(&trees[i].nodes, 0, b, value)?;
+        put(&mut rest, t)?;
+    }
+    if rest.len() == 0 {
+        return Err(invalid());
+    }
+    whole(&rest, &names, &widths, &zero, &ones)
+}
+
+impl Forest {
+    pub fn expression(&self, names: &[Vec<u8>], widths: &[u32]) -> Result<Vec<u8>, Failure> {
+        let n: usize = self.trees.len();
+        let active = self.active()?;
+        if names.len() != widths.len() || n < 8 || !emits(&self.trees, &active, &widths) {
+            return Err(invalid());
+        }
+        let width: u64 = n as u64;
+        let mut b = Buffer::new();
+        b.text("0u");
+        b.uint(width);
+        let zero = closed(b)?;
+        let mut b = Buffer::new();
+        b.text("u");
+        b.uint(width);
+        b.text("::MAX");
+        let ones = closed(b)?;
+        // Try moving a shared Boolean test to the top before vectorizing. If the subtrees do not
+        // align, preserve the original decisions.
+        match guard(&self.trees, &active, &widths) {
+            None => {}
+            Some(g) => {
+                let yes = branch(&self.trees, g, true, &names, &widths, &zero, &ones)?;
+                let no = branch(&self.trees, g, false, &names, &widths, &zero, &ones)?;
+                match yes {
+                    None => {}
+                    Some(yes) => match no {
+                        None => {}
+                        Some(no) => {
+                            if g.column >= names.len() {
+                                return Err(invalid());
+                            }
+                            let mut b = Buffer::new();
+                            b.text("if ");
+                            b.text(&names[g.column]);
+                            b.text(" { ");
+                            b.text(&yes);
+                            b.text(" } else { ");
+                            b.text(&no);
+                            b.text(" }");
+                            return closed(b);
+                        }
+                    },
+                }
+            }
+        }
+        match whole(&self.trees, &names, &widths, &zero, &ones)? {
+            Some(word) => {
+                return Ok(word);
+            }
+            None => {}
+        }
+        terms(&self.trees, width, &names, &widths)
+    }
+}
+
+/// One term for each output bit that is not always zero.
+fn terms(trees: &[Tree], width: u64, names: &[Vec<u8>], widths: &[u32]) -> Result<Vec<u8>, Failure>
+    uses alloc
+    requires names.len() == widths.len()
+{
+    let mut b = Buffer::new();
+    let mut some: bool = false;
+    for i in 0..trees.len() {
+        if i < 64 && trees[i].nodes.len() > 0 && trees[i].nodes[0] != TreeNode::Leaf(false) {
+            if some {
+                b.text(" | ");
+            }
+            some = true;
+            bit(&trees[i].nodes, 0, i as u32, width, &names, &widths, &mut b);
+        }
+    }
+    closed(b)
+}

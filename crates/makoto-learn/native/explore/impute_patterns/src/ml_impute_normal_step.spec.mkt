@@ -1,0 +1,67 @@
+use ml_error::Error;
+use ml_impute_patterns::Patterns;
+use ml_matrix::{Matrix, shaped};
+
+/// What a normal distribution says about the missing numbers of a row, given those that are there,
+/// and the sums that a step of the EM algorithm needs.
+///
+/// With `K` for the inverse of the covariance, `M` for the missing columns of a row and `O` for
+/// the others, the numbers in `M` are normal given those in `O`: their distances from the mean
+/// have the expectation `-(K_MM)^-1 K_MO r_O` for the distances `r_O`, and the covariance
+/// `(K_MM)^-1`.
+
+/// The distribution of the missing numbers for one pattern of holes.
+pub struct Conditional {
+    /// The missing columns, in increasing order.
+    pub holes: Vec<usize>,
+    /// `-(K_MM)^-1 K_MO`, with a row for each entry of `holes` and a column for each column of the
+    /// data. The columns in `holes` are 0.
+    pub weights: Matrix,
+    /// The lower triangle `L` with `L L^T = K_MM`.
+    pub lower: Matrix,
+    /// The covariance `(K_MM)^-1`.
+    pub covariance: Matrix,
+    /// `ln det K_MM`.
+    pub log_det: f64,
+}
+
+/// The distribution for a row of `missing` marks. `k` is the inverse of the covariance.
+/// `Error::Domain` when `K_MM` is not positive definite to working precision.
+pub fn conditional(k: &Matrix, missing: &[bool]) -> Result<Conditional, Error>
+    uses alloc;
+
+/// Put the expected distances from the mean in the holes of `r`, which holds distances from the
+/// mean and 0 in its holes.
+pub fn expect(c: &Conditional, r: &mut [f64])
+    ensures r.len() == old(r).len();
+
+/// The sums of one step over all rows that have a number.
+pub struct Sums {
+    /// The number of rows.
+    pub rows: f64,
+    /// The number of numbers.
+    pub numbers: f64,
+    /// The sum of the distances from the mean, with the expected ones in the holes.
+    pub distances: Vec<f64>,
+    /// The sum of their products.
+    pub products: Matrix,
+    /// The sum of the covariances of the missing numbers.
+    pub spread: Matrix,
+    /// The sum of `ln det K_MM`.
+    pub log_dets: f64,
+}
+
+/// The rows of `t` are in the order of `p.order`, with a NaN in every hole. `mean` and `k` are the
+/// mean and the inverse of the covariance.
+pub fn sums(t: &Matrix, p: &Patterns, mean: &[f64], k: &Matrix) -> Result<Sums, Error>
+    uses alloc
+    ensures match result {
+        Ok(s) => s.distances.len() == t.cols
+            && shaped(s.products, t.cols as int, t.cols as int)
+            && shaped(s.spread, t.cols as int, t.cols as int),
+        Err(_) => true,
+    };
+
+/// `out = row - mean`, with 0 for a missing number.
+pub fn distances(row: &[f64], mean: &[f64], out: &mut [f64])
+    ensures out.len() == old(out).len();

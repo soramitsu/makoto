@@ -1,0 +1,138 @@
+use ml_plot_theme::{column, hue};
+use ml_real::is_finite;
+use ml_vec::push;
+
+pub fn series_chart() -> SeriesChart {
+    SeriesChart { theme: column(), start: 0.0, step: 1.0 }
+}
+
+pub fn check_chart(o: SeriesChart) -> Result<(), Error> {
+    if is_finite(o.start) && is_finite(o.step) && o.step > 0.0 {
+        return Ok(());
+    }
+    Err(Error::Domain)
+}
+
+pub fn place(o: SeriesChart, i: usize) -> f64 {
+    o.start + o.step * i as% f64
+}
+
+pub fn places(o: SeriesChart, from: usize, count: usize) -> Result<Vec<f64>, Error> {
+    let mut out: Vec<f64> = vec_new();
+    for i in 0..count {
+        push(&mut out, place(o, from +% i))?;
+    }
+    Ok(out)
+}
+
+pub fn has_values(xs: &[f64]) -> bool {
+    let mut some = false;
+    for i in 0..xs.len() {
+        if is_finite(xs[i]) {
+            some = true;
+        } else {
+            if xs[i] == xs[i] {
+                return false;
+            }
+        }
+    }
+    some
+}
+
+/// Points of a line.
+struct Points {
+    x: Vec<f64>,
+    y: Vec<f64>,
+}
+
+fn add(p: &mut Points, x: f64, y: f64) -> Result<(), Error>
+    uses alloc
+{
+    push(&mut p.x, x)?;
+    push(&mut p.y, y)
+}
+
+/// The least and the greatest value of each run of `width` steps, in the order of their places. A run
+/// without a value is a gap.
+fn outline(xs: &[f64], from: usize, width: usize, o: SeriesChart) -> Result<Points, Error>
+    uses alloc
+{
+    let mut out = Points { x: vec_new(), y: vec_new() };
+    let mut low: usize = 0;
+    let mut high: usize = 0;
+    let mut some = false;
+    let mut since: usize = 0;
+    for i in 0..xs.len() {
+        let x = xs[i];
+        if x == x {
+            if !some {
+                low = i;
+                high = i;
+                some = true;
+            }
+            if low < xs.len() && x < xs[low] {
+                low = i;
+            }
+            if high < xs.len() && x > xs[high] {
+                high = i;
+            }
+        }
+        since = since +% 1;
+        if since >= width || i +% 1 == xs.len() {
+            let a = if low < high { low } else { high };
+            let b = if low < high { high } else { low };
+            if some && a < xs.len() && b < xs.len() {
+                add(&mut out, place(o, from +% a), xs[a])?;
+                if b != a {
+                    add(&mut out, place(o, from +% b), xs[b])?;
+                }
+            } else {
+                add(&mut out, place(o, from +% i), 0.0 / 0.0)?;
+            }
+            some = false;
+            since = 0;
+        }
+    }
+    Ok(out)
+}
+
+fn is_there(xs: &[f64], i: usize) -> bool {
+    i < xs.len() && xs[i] == xs[i]
+}
+
+/// The values with a gap on both sides, or an end.
+fn lone(p: &Points) -> Result<Points, Error>
+    uses alloc
+{
+    let mut out = Points { x: vec_new(), y: vec_new() };
+    for i in 0..p.y.len() {
+        let before = i > 0 && is_there(&p.y, i -% 1);
+        if is_there(&p.y, i) && !before && !is_there(&p.y, i +% 1) && i < p.x.len() {
+            add(&mut out, p.x[i], p.y[i])?;
+        }
+    }
+    Ok(out)
+}
+
+pub fn course(f: &mut Figure, xs: &[f64], from: usize, slot: usize, o: SeriesChart) {
+    let n = xs.len();
+    let made = outline(&xs, from, if n > 4000 { n / 2000 } else { 1 }, o);
+    match made {
+        Ok(p) => {
+            let t = f.theme;
+            f.line(&p.x, &p.y);
+            f.color(hue(&t, slot));
+            f.width(if n > 200 { 0.6 * t.line } else { 0.8 * t.line });
+            let few = lone(&p);
+            match few {
+                Ok(q) => if q.x.len() > 0 {
+                    f.scatter(&q.x, &q.y);
+                    f.color(hue(&t, slot));
+                    f.size(0.4 * t.marker);
+                },
+                Err(e) => f.failed(e),
+            }
+        }
+        Err(e) => f.failed(e),
+    }
+}

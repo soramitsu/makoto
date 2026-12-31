@@ -1,0 +1,58 @@
+use learn_config::{Architecture, Config, Objective};
+use learn_failure::{made, put};
+use learn_general::{Search, search};
+use learn_model::Model;
+use learn_sample::{Bounds, Sample, equal};
+
+pub fn run(r: &mut Report, all: bool) -> Result<(), Failure> {
+    if !all {
+        return Ok(());
+    }
+    check_refit(&mut r)?;
+    Ok(())
+}
+
+fn fourth(v: i64) -> i64 {
+    v *% v *% v *% v
+}
+
+/// `radial_refit_keeps_boundary_rows_beyond_the_training_subset`.
+fn check_refit(r: &mut Report) -> Result<(), Failure>
+    uses io, alloc
+{
+    let mut rows: Vec<Sample> = vec_new();
+    for i in 0..5184i64 {
+        let x: i64 = i % 72;
+        let y: i64 = i / 72;
+        let z: i64 = fourth(x - 40) +% fourth(y - 26);
+        let mut at = made(1, x)?;
+        put(&mut at, y)?;
+        put(&mut rows, Sample { x: at, y: if 20736 < z && z <= 331776 { 1 } else { 0 } })?;
+    }
+    let side = Bounds { min: 0, max: 71 };
+    let inputs: [Bounds; 2] = [side, side];
+    let config = Config {
+        architecture: Architecture::Radial,
+        objective: Objective::Accuracy,
+        max_error: 0,
+    };
+    let found = search(&rows, &inputs, Bounds { min: 0, max: 1 }, config)?;
+    r.expect("radial: 4096 rows are split", found.training_rows +% found.validation_rows == 4096);
+    r.expect("radial: every row is in the refit", found.refit_rows == 5184);
+    r.expect("radial: the center, the degree and both edges", frame(&found));
+    Ok(())
+}
+
+fn frame(found: &Search) -> bool {
+    if found.ranked.len() == 0 {
+        return false;
+    }
+    let ends: [i64; 2] = [20736, 331776];
+    match found.ranked[0].model {
+        Model::Radial(cut) => {
+            let center: [i64; 2] = [40, 26];
+            cut.center == center && cut.degree == 4 && equal(&cut.thresholds, &ends)
+        }
+        _ => false,
+    }
+}

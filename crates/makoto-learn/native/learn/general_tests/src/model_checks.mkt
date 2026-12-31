@@ -1,0 +1,389 @@
+use cases_draw::contains;
+use learn_config::{Architecture, Config, Objective};
+use learn_emit::emit;
+use learn_failure::{made, put};
+use learn_general::{Search, search};
+use learn_model::Model;
+use learn_sample::{Bounds, Linear, Sample};
+use learn_tree::Tree;
+use ml_text::equal;
+
+pub fn run(r: &mut Report, all: bool) -> Result<(), Failure> {
+    if !all {
+        return Ok(());
+    }
+    check_byte_map(&mut r)?;
+    check_xor(&mut r)?;
+    check_refusals(&mut r)?;
+    check_nested(&mut r)?;
+    check_arithmetic(&mut r)?;
+    check_neuron(&mut r)?;
+    check_layers(&mut r)?;
+    Ok(())
+}
+
+fn byte() -> Bounds {
+    Bounds { min: 0, max: 255 }
+}
+
+fn bit() -> Bounds {
+    Bounds { min: 0, max: 1 }
+}
+
+fn exact(architecture: Architecture) -> Config {
+    Config { architecture: architecture, objective: Objective::Latency, max_error: 0 }
+}
+
+fn row(a: i64, b: Option<i64>, y: i64) -> Result<Sample, Failure>
+    uses alloc
+{
+    let mut x = made(1, a)?;
+    match b {
+        Some(v) => {
+            put(&mut x, v)?;
+        }
+        None => {}
+    }
+    Ok(Sample { x: x, y: y })
+}
+
+/// Whether the best model of a search predicts every row.
+fn learned(found: &Search, rows: &[Sample], output: Bounds) -> Result<bool, Failure>
+    uses alloc
+{
+    if found.ranked.len() == 0 {
+        return Ok(false);
+    }
+    for i in 0..rows.len() {
+        let y = found.ranked[0].model.predict(&rows[i].x, output)?;
+        if y != Some(rows[i].y) {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+fn check_byte_map(r: &mut Report) -> Result<(), Failure>
+    uses io, alloc
+{
+    let mut rows: Vec<Sample> = vec_new();
+    for x in 0..256i64 {
+        put(&mut rows, row(x, None, (x * 73 + 41) % 256)?)?;
+    }
+    let inputs: [Bounds; 1] = [byte()];
+    let found = search(&rows, &inputs, byte(), exact(Architecture::Tree))?;
+    r.expect("tree: an arbitrary byte map", learned(&found, &rows, byte())?);
+    Ok(())
+}
+
+fn check_xor(r: &mut Report) -> Result<(), Failure>
+    uses io, alloc
+{
+    let mut rows: Vec<Sample> = vec_new();
+    for i in 0..4i64 {
+        let a: i64 = i / 2;
+        let b: i64 = i % 2;
+        put(&mut rows, row(a, Some(b), if a == b { 0 } else { 1 })?)?;
+    }
+    let inputs: [Bounds; 2] = [bit(), bit()];
+    let found = search(&rows, &inputs, bit(), exact(Architecture::Tree))?;
+    r.expect("tree: xor", learned(&found, &rows, bit())?);
+    let mut depth: usize = 0;
+    if found.ranked.len() > 0 && found.ranked[0].trial < found.trials.len() {
+        depth = found.trials[found.ranked[0].trial].capacity;
+    }
+    r.expect("tree: xor has depth 2", depth == 2);
+    Ok(())
+}
+
+fn refused(r: &mut Report, name: &[u8], rows: &[Sample])
+    uses io, alloc
+{
+    let inputs: [Bounds; 1] = [byte()];
+    match search(&rows, &inputs, byte(), exact(Architecture::Auto)) {
+        Ok(_) => r.expect(&name, false),
+        Err(e) => r.expect(
+            &name,
+            equal(&e.text, "expected 1..=65536 bounded observations with 1..=16 integer features"),
+        ),
+    }
+}
+
+fn check_refusals(r: &mut Report) -> Result<(), Failure>
+    uses io, alloc
+{
+    let mut rows: Vec<Sample> = vec_new();
+    refused(&mut r, "search: no rows", &rows);
+    put(&mut rows, Sample { x: vec_new(), y: 1 })?;
+    refused(&mut r, "search: a row without features", &rows);
+    rows[0] = row(0, None, -1)?;
+    refused(&mut r, "search: a label below the range", &rows);
+    rows[0] = row(256, None, 0)?;
+    refused(&mut r, "search: a feature above the range", &rows);
+    rows[0] = row(1, Some(2), 3)?;
+    refused(&mut r, "search: a feature too many", &rows);
+    Ok(())
+}
+
+fn affine(bias: i64, weight: i64, divisor: i64) -> Result<Model, Failure>
+    uses alloc
+{
+    let weights = made(1, weight)?;
+    Ok(Model::Affine { linear: Linear { bias: bias, weights: weights }, divisor: divisor })
+}
+
+fn predicts(r: &mut Report, name: &[u8], m: &Model, x: i64, want: Option<i64>) -> Result<
+    (),
+    Failure,
+>
+    uses io, alloc
+{
+    let cells: [i64; 1] = [x];
+    let y = m.predict(&cells, byte())?;
+    r.expect(&name, y == want);
+    Ok(())
+}
+
+fn nested(second: usize) -> Result<Tree, Failure>
+    uses alloc
+{
+    let eight = Tree::constant(8)?;
+    let five = Tree::constant(5)?;
+    let nine = Tree::constant(9)?;
+    let right = Tree::split(second, 3, &five, &nine)?;
+    Tree::split(0, 3, &eight, &right)
+}
+
+fn check_nested(r: &mut Report) -> Result<(), Failure>
+    uses io, alloc
+{
+    let inputs: [Bounds; 2] = [byte(), byte()];
+    let mut names: Vec<Vec<u8>> = vec_new();
+    put(&mut names, made(1, 120u8)?)?;
+    put(&mut names, made(1, 121u8)?)?;
+    let simple = Model::Tree(nested(1)?);
+    match emit(&simple, &names, &inputs, byte(), "fit")? {
+        Some(code) => {
+            r.expect("nested branches", equal(&code.value, "if x <= 3i64 { 8i64 } else { if y <= 3i64 { 5i64 } else { 9i64 } }"));
+            r.expect("longest path", code.cost == 6 && code.statements.len() == 0);
+        }
+        None => r.expect("missing tree expression", false),
+    }
+    let mut trees: Vec<Tree> = vec_new();
+    put(&mut trees, nested(1)?)?;
+    put(&mut trees, Tree::constant(-2)?)?;
+    let boosted = Model::Boosted { bias: 0, trees: trees };
+    match emit(&boosted, &names, &inputs, byte(), "fit")? {
+        Some(code) => {
+            r.expect("zero bias", equal(&code.value, "(if x <= 3i64 { 8i64 } else { if y <= 3i64 { 5i64 } else { 9i64 } }) + (-2i64)"));
+            r.expect("one addition", code.cost == 7 && code.statements.len() == 0);
+        }
+        None => r.expect("missing boosted expression", false),
+    }
+    let good = nested(1)?;
+    let missing = nested(2)?;
+    let invalid = Model::Tree(Tree::split(0, 3, &good, &missing)?);
+    let refused = match emit(&invalid, &names, &inputs, byte(), "fit")? {
+        Some(_) => false,
+        None => true,
+    };
+    r.expect("unknown feature after a valid branch", refused);
+    // Each final result fits. Both intermediate sums overflow.
+    for i in 0..2usize {
+        let high = i == 0;
+        let bias = if high { i64::MAX } else { i64::MIN };
+        let mut terms: Vec<Tree> = vec_new();
+        put(&mut terms, Tree::constant(if high { 1 } else { -1 })?)?;
+        put(&mut terms, Tree::constant(if high { -1 } else { 1 })?)?;
+        let invalid = Model::Boosted { bias: bias, trees: terms };
+        let refused = match emit(&invalid, &names, &inputs, byte(), "fit")? {
+            Some(_) => false,
+            None => true,
+        };
+        r.expect("boosted prefix must fit before cancellation", refused);
+    }
+    Ok(())
+}
+
+fn check_arithmetic(r: &mut Report) -> Result<(), Failure>
+    uses io, alloc
+{
+    let bad = affine(i64::MAX, 1, i64::MAX)?;
+    predicts(&mut r, "predict: the greatest sum", &bad, 0, Some(1))?;
+    predicts(&mut r, "predict: a sum that does not fit", &bad, 1, None)?;
+    let inputs: [Bounds; 1] = [byte()];
+    let mut names: Vec<Vec<u8>> = vec_new();
+    put(&mut names, made(1, 120u8)?)?;
+    match emit(&bad, &names, &inputs, byte(), "k")? {
+        Some(_) => r.expect("emit: a sum that may not fit", false),
+        None => r.expect("emit: a sum that may not fit", true),
+    }
+    let mixed = affine(-20, 7, 3)?;
+    predicts(&mut r, "predict: below the range", &mixed, 0, Some(0))?;
+    predicts(&mut r, "predict: above the range", &mixed, 255, Some(255))?;
+    predicts(&mut r, "predict: a truncating division", &mixed, 4, Some(2))?;
+    match emit(&mixed, &names, &inputs, byte(), "k")? {
+        Some(code) => {
+            r.expect("emit: clamp from below", contains(&code.value, "kraw < 0i64"));
+            r.expect("emit: clamp from above", contains(&code.value, "kraw > 255i64"));
+        }
+        None => r.expect("emit: signed affine", false),
+    }
+    Ok(())
+}
+
+fn pair(a: i64, b: i64) -> Result<Linear, Failure>
+    uses alloc
+{
+    let mut weights = made(1, a)?;
+    put(&mut weights, b)?;
+    Ok(Linear { bias: 0, weights: weights })
+}
+
+/// `sign * |a - b|` as one rectified unit.
+fn distance(sign: i64) -> Result<Model, Failure>
+    uses alloc
+    requires -1 <= sign && sign <= 1
+{
+    let linear = pair(-sign, sign)?;
+    let unit = pair(1, -1)?;
+    let mut hidden: Vec<(Linear, i64)> = vec_new();
+    put(&mut hidden, (unit, 2 * sign))?;
+    Ok(Model::Relu { linear: linear, hidden: hidden, divisor: 1 })
+}
+
+fn check_neuron(r: &mut Report) -> Result<(), Failure>
+    uses io, alloc
+{
+    let mut names: Vec<Vec<u8>> = vec_new();
+    put(&mut names, made(1, 97u8)?)?;
+    put(&mut names, made(1, 98u8)?)?;
+    let inputs: [Bounds; 2] = [byte(), byte()];
+    let down = Bounds { min: -255, max: 0 };
+    let plus = distance(1)?;
+    let minus = distance(-1)?;
+    match emit(&plus, &names, &inputs, byte(), "net")? {
+        Some(code) => {
+            r.expect("emit: no bindings", code.statements.len() == 0);
+            r.expect(
+                "emit: greater branch",
+                equal(&code.value, "(if a >= b { a - b } else { b - a })"),
+            );
+        }
+        None => r.expect("emit: distance", false),
+    }
+    match emit(&minus, &names, &inputs, down, "net")? {
+        Some(code) => {
+            r.expect("emit: no bindings", code.statements.len() == 0);
+            r.expect(
+                "emit: smaller branch",
+                equal(&code.value, "(if a >= b { b - a } else { a - b })"),
+            );
+        }
+        None => r.expect("emit: negated distance", false),
+    }
+    let mut right = true;
+    for a in 0..256i64 {
+        for b in 0..256i64 {
+            let cells: [i64; 2] = [a, b];
+            let gap: i64 = if a > b { a - b } else { b - a };
+            let up = plus.predict(&cells, byte())?;
+            let low = minus.predict(&cells, down)?;
+            if up != Some(gap) || low != Some(-gap) {
+                right = false;
+            }
+        }
+    }
+    r.expect("predict: every distance of two bytes", right);
+    Ok(())
+}
+
+/// One row of a layer without a bias.
+fn linear(a: i64, more: &[i64]) -> Result<Linear, Failure>
+    uses alloc
+{
+    let mut weights = made(1, a)?;
+    for i in 0..more.len() {
+        put(&mut weights, more[i])?;
+    }
+    Ok(Linear { bias: 0, weights: weights })
+}
+
+/// `-|x| / 3` when `second` is `[0, 1, 1]`, over the units `max(0, x)` and `max(0, -x)`.
+fn chain(second: &[i64]) -> Result<Model, Failure>
+    uses alloc
+{
+    let none: [i64; 0] = [];
+    let tail: [i64; 3] = [0, 0, -1];
+    let mut first: Vec<Linear> = vec_new();
+    let up = linear(1, &none)?;
+    let down = linear(-1, &none)?;
+    put(&mut first, up)?;
+    put(&mut first, down)?;
+    let mut last: Vec<Linear> = vec_new();
+    let folded = linear(0, &second)?;
+    put(&mut last, folded)?;
+    let mut layers: Vec<Vec<Linear>> = vec_new();
+    put(&mut layers, first)?;
+    put(&mut layers, last)?;
+    let readout = linear(0, &tail)?;
+    Ok(Model::Deep { layers: layers, readout: readout, divisor: 3 })
+}
+
+/// Whether a model has no source for one signed byte `x`.
+fn silenced(m: &Model) -> Result<bool, Failure>
+    uses alloc
+{
+    let mut names: Vec<Vec<u8>> = vec_new();
+    put(&mut names, made(1, 120u8)?)?;
+    let small = Bounds { min: -128, max: 127 };
+    let inputs: [Bounds; 1] = [small];
+    match emit(&m, &names, &inputs, small, "unit")? {
+        Some(_) => Ok(false),
+        None => Ok(true),
+    }
+}
+
+/// A test of `src/regression/deep.rs` that needs no fit.
+fn check_layers(r: &mut Report) -> Result<(), Failure>
+    uses io, alloc
+{
+    let small = Bounds { min: -128, max: 127 };
+    let sum: [i64; 2] = [1, 1];
+    let model = chain(&sum)?;
+    let mut names: Vec<Vec<u8>> = vec_new();
+    put(&mut names, made(1, 120u8)?)?;
+    let inputs: [Bounds; 1] = [small];
+    match emit(&model, &names, &inputs, small, "unit")? {
+        Some(code) => r.expect(
+            "layers: a binding of the first layer",
+            contains(&code.statements, "unith0"),
+        ),
+        None => r.expect("layers: emission", false),
+    }
+    let mut right = true;
+    for i in -128..128i64 {
+        let cells: [i64; 1] = [i];
+        let size: i64 = if i < 0 { -i } else { i };
+        let y = model.predict(&cells, small)?;
+        if y != Some((0 - size) / 3) {
+            right = false;
+        }
+    }
+    r.expect("layers: a negative magnitude over 3", right);
+    let zero: [i64; 1] = [0];
+    let two: [i64; 1] = [-2];
+    let wide: [i64; 3] = [1, 1, 2];
+    let bad = chain(&wide)?;
+    let mut y = bad.predict(&zero, small)?;
+    r.expect("layers: a unit of a later layer has no value", y == None);
+    r.expect("layers: a unit of a later layer has no source", silenced(&bad)?);
+    let steep: [i64; 2] = [1, i64::MAX];
+    let overflow = chain(&steep)?;
+    y = overflow.predict(&zero, small)?;
+    r.expect("layers: a value within 64 bits", y == Some(0));
+    y = overflow.predict(&two, small)?;
+    r.expect("layers: a product past 64 bits has no value", y == None);
+    r.expect("layers: a product past 64 bits has no source", silenced(&overflow)?);
+    Ok(())
+}

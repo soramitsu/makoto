@@ -1,0 +1,142 @@
+use ml_geometry::apply;
+use ml_vec::{extend, push};
+
+impl Path {
+    pub fn new() -> Path {
+        Path { verbs: vec_new(), points: vec_new(), full: false }
+    }
+
+    pub fn move_to(&mut self, x: f64, y: f64) {
+        self.step(Verb::Move);
+        self.point(Point { x: x, y: y });
+    }
+
+    pub fn line_to(&mut self, x: f64, y: f64) {
+        self.step(Verb::Line);
+        self.point(Point { x: x, y: y });
+    }
+
+    pub fn curve_to(&mut self, x1: f64, y1: f64, x2: f64, y2: f64, x: f64, y: f64) {
+        self.step(Verb::Curve);
+        self.point(Point { x: x1, y: y1 });
+        self.point(Point { x: x2, y: y2 });
+        self.point(Point { x: x, y: y });
+    }
+
+    pub fn close(&mut self) {
+        self.step(Verb::Close);
+    }
+
+    pub fn rect(&mut self, r: Rect) {
+        self.move_to(r.left, r.bottom);
+        self.line_to(r.right, r.bottom);
+        self.line_to(r.right, r.top);
+        self.line_to(r.left, r.top);
+        self.close();
+    }
+
+    pub fn polyline(&mut self, points: &[Point]) {
+        for i in 0..points.len() {
+            self.step(if i == 0 { Verb::Move } else { Verb::Line });
+        }
+        let done = extend(&mut self.points, &points);
+        if let Err(_) = done {
+            self.full = true;
+        }
+    }
+
+    pub fn polygon(&mut self, points: &[Point]) {
+        if points.len() == 0 {
+            return;
+        }
+        self.polyline(&points);
+        self.close();
+    }
+
+    pub fn add(&mut self, other: &Path, map: Affine) {
+        if other.full {
+            self.full = true;
+        }
+        let done = extend(&mut self.verbs, &other.verbs);
+        if let Err(_) = done {
+            self.full = true;
+        }
+        for i in 0..other.points.len() {
+            self.point(apply(map, other.points[i]));
+        }
+    }
+
+    fn step(&mut self, v: Verb)
+        uses alloc
+    {
+        let done = push(&mut self.verbs, v);
+        if let Err(_) = done {
+            self.full = true;
+        }
+    }
+
+    fn point(&mut self, p: Point)
+        uses alloc
+    {
+        let done = push(&mut self.points, p);
+        if let Err(_) = done {
+            self.full = true;
+        }
+    }
+}
+
+pub fn trace<P: Pen>(verbs: &[Verb], points: &[Point], pen: &mut P) {
+    let mut from = Point { x: 0.0, y: 0.0 };
+    let mut p: usize = 0;
+    for i in 0..verbs.len()
+        invariant p <= points.len()
+    {
+        match verbs[i] {
+            Verb::Move => {
+                if points.len() - p >= 1 {
+                    from = points[p];
+                    pen.move_to(from);
+                    p = p + 1;
+                }
+            }
+            Verb::Line => {
+                if points.len() - p >= 1 {
+                    pen.line_to(points[p]);
+                    p = p + 1;
+                }
+            }
+            Verb::Curve => {
+                if points.len() - p >= 3 {
+                    pen.curve_to(points[p], points[p + 1], points[p + 2]);
+                    p = p + 3;
+                }
+            }
+            Verb::Close => pen.close(from),
+        }
+    }
+}
+
+pub fn complete(verbs: &[Verb], points: &[Point]) -> bool {
+    if verbs.len() == 0 {
+        return points.len() == 0;
+    }
+    if verbs[0] != Verb::Move {
+        return false;
+    }
+    let mut p: usize = 0;
+    for i in 0..verbs.len()
+        invariant p <= points.len()
+    {
+        let takes: usize = match verbs[i] {
+            Verb::Move => 1,
+            Verb::Line => 1,
+            Verb::Curve => 3,
+            Verb::Close => 0,
+        };
+        if takes > points.len() - p {
+            return false;
+        }
+        p = p + takes;
+    }
+    p == points.len()
+}

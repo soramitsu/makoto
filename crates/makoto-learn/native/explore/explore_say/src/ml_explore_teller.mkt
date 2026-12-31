@@ -1,0 +1,120 @@
+use ml_explore_words::{bold, chance, cited, count, counted, day, decimals, number, percent};
+use ml_real::is_finite;
+use ml_vec::{copied, push};
+
+impl Teller {
+    pub fn new() -> Teller {
+        Teller { text: Buffer::new(), numbers: vec_new() }
+    }
+
+    pub fn say(&mut self, words: &[u8]) {
+        self.text.text(&words);
+    }
+
+    pub fn either(&mut self, yes: bool, a: &[u8], b: &[u8]) {
+        if yes {
+            self.say(&a);
+        } else {
+            self.say(&b);
+        }
+    }
+
+    pub fn column(&mut self, name: &[u8]) {
+        bold(&mut self.text, &name);
+    }
+
+    pub fn cell(&mut self, value: &[u8]) {
+        cited(&mut self.text, &value);
+    }
+
+    fn note(&mut self, name: &[u8], x: f64, whole: bool)
+        uses alloc
+    {
+        let own = copied(&name);
+        match own {
+            Ok(v) => {
+                let done = push(&mut self.numbers, Number { name: v, value: x, whole: whole });
+                if let Err(_) = done {
+                    self.text.full = true;
+                }
+            }
+            Err(_) => {
+                self.text.full = true;
+            }
+        }
+    }
+
+    pub fn count(&mut self, name: &[u8], n: usize) {
+        self.note(&name, n as% f64, true);
+        count(&mut self.text, n);
+    }
+
+    pub fn counted(&mut self, name: &[u8], n: usize, noun: &[u8]) {
+        self.note(&name, n as% f64, true);
+        counted(&mut self.text, n, &noun);
+    }
+
+    pub fn percent(&mut self, name: &[u8], part: usize, whole: usize) {
+        self.note(&name, part as% f64 / whole as% f64, false);
+        percent(&mut self.text, part, whole);
+    }
+
+    pub fn number(&mut self, name: &[u8], x: f64) {
+        self.note(&name, x, false);
+        number(&mut self.text, x);
+    }
+
+    pub fn portion(&mut self, name: &[u8], x: f64) {
+        self.note(&name, x, false);
+        decimals(&mut self.text, 100.0 * x, 1);
+        self.text.text("%");
+    }
+    pub fn coefficient(&mut self, name: &[u8], x: f64) {
+        self.note(&name, x, false);
+        let a = f64_abs(x);
+        if a >= 0.995 && a < 1.0 {
+            let cut = f64_floor(a * 10000.0) / 10000.0;
+            decimals(&mut self.text, if x < 0.0 { -cut } else { cut }, 4);
+            return;
+        }
+        if a > 0.0 && a < 0.005 {
+            number(&mut self.text, x);
+            return;
+        }
+        decimals(&mut self.text, x, 2);
+    }
+
+    pub fn chance(&mut self, name: &[u8], p: f64) {
+        self.note(&name, p, false);
+        self.text.text("p ");
+        chance(&mut self.text, p);
+    }
+
+    pub fn day(&mut self, name: &[u8], x: f64) {
+        self.note(&name, x, false);
+        day(&mut self.text, x);
+    }
+
+    pub fn keep(&mut self, name: &[u8], x: f64) {
+        self.note(&name, x, false);
+    }
+
+    pub fn taken(&mut self) -> Result<Vec<u8>, Error> {
+        let made = mem_replace(&mut self.text, Buffer::new());
+        made.finish()
+    }
+}
+
+pub fn numbers_of(j: &mut Json, name: &[u8], v: &[Number]) {
+    j.name(&name);
+    j.object();
+    for i in 0..v.len() {
+        j.name(&v[i].name);
+        if v[i].whole && is_finite(v[i].value) && v[i].value >= 0.0 {
+            j.whole(v[i].value as% usize);
+        } else {
+            j.real(v[i].value);
+        }
+    }
+    j.close();
+}

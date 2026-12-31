@@ -1,0 +1,35 @@
+use ml_cluster_condensed::{belonging, chosen, condensed};
+use ml_cluster_linkage::spanned;
+use ml_cluster_reach::{core_distances, spanning};
+use ml_real::INFINITY;
+use ml_vec::filled;
+
+pub fn hdbscan(ix: &Index, plan: Plan) -> Result<Hdbscan, Error> {
+    let rows = ix.store.count;
+    if plan.size < 2 || plan.least == 0 || rows == 0 {
+        return Err(Error::Domain);
+    }
+    let core = if plan.least <= rows {
+        core_distances(&ix, plan.least)?
+    } else {
+        filled(rows, INFINITY)?
+    };
+    let edges = spanning(&ix, &core)?;
+    let linkage = spanned(rows, &edges)?;
+    let tree = condensed(&linkage, plan.size)?;
+    let choice = chosen(&tree, plan.whole && plan.least <= rows)?;
+    let mut b = belonging(&tree, &choice)?;
+    let count = b.clusters.count;
+    let labels = mem_replace(&mut b.clusters.labels, vec_new());
+    let strengths = mem_replace(&mut b.strengths, vec_new());
+    let numbers = mem_replace(&mut b.numbers, vec_new());
+    Ok(
+        Hdbscan {
+            clusters: Clusters { labels: labels, count: count },
+            strengths: strengths,
+            core_distances: core,
+            tree: tree,
+            numbers: numbers,
+        },
+    )
+}

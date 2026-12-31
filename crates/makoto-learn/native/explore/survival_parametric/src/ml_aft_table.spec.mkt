@@ -1,0 +1,100 @@
+use ml_aft_shapes::Life;
+use ml_error::Error;
+use ml_matrix::Matrix;
+
+/// The observations of an accelerated failure time model as rows of numbers.
+///
+/// An observation is known by one or two *bounds*. A bound at the time `t` of a row with the
+/// predictors `x` has the standardized place `z = a ln t - x c` for `a = 1 / s` and `c = b / s`, where
+/// `s` is the scale and `b` the coefficients. In `(c, a)` the logarithm of the likelihood is concave
+/// for every family (Burridge), so it has one maximum at most, and Newton's method finds it.
+
+/// When the events of the rows happened.
+pub struct Spans {
+    /// The event came after `low`, and at `high` or before. It came exactly at `low` when both are
+    /// equal. `high` is infinite for an observation that was cut off at `low`, and `low` is 0 when
+    /// the event is only known to have come by `high`.
+    pub low: Vec<f64>,
+    pub high: Vec<f64>,
+    /// How many equal observations each row stands for, or empty when all are 1. A row of weight 0
+    /// takes part in nothing.
+    pub weights: Vec<f64>,
+}
+
+#[derive(Copy)]
+pub enum Known {
+    Exact,
+    After,
+    Before,
+    Between,
+}
+
+#[derive(Copy)]
+pub struct Observation {
+    /// The row of the design.
+    pub row: usize,
+    pub known: Known,
+    /// The logarithm of the time, or of `low`, or of `high` for `Before`.
+    pub place: f64,
+    /// `ln(high / low)` for `Between`, and 0 otherwise.
+    pub width: f64,
+    pub weight: f64,
+}
+
+/// `Error::Shape` when lengths differ. `Error::Domain` for a negative time, a NaN, a `low` that is
+/// infinite or above `high`, an event exactly at 0, and a weight that is neither 0 nor between 1e-30
+/// and 1e30. Rows of weight 0, and those from 0 to infinity, which say nothing, are left out.
+pub fn observations(s: &Spans) -> Result<Vec<Observation>, Error>
+    uses alloc;
+
+/// A copy.
+pub fn same(o: &[Observation]) -> Result<Vec<Observation>, Error>
+    uses alloc;
+
+/// One fit: the bounds with the columns that tell them apart.
+pub struct Problem {
+    pub life: Life,
+    /// Whether the scale is estimated. Then the last column is that of `a`.
+    pub scaled: bool,
+    pub observations: Vec<Observation>,
+    /// The first bound of each observation. `Between` has a second after it.
+    pub first: Vec<usize>,
+    /// A row for each bound: the kept columns times -1, and then `ln t` when `scaled`.
+    pub table: Matrix,
+    /// `ln t` of each bound when it is not in the table, and 0 otherwise.
+    pub offset: Vec<f64>,
+    /// `table` times `root`, whose columns are orthonormal with the weights.
+    pub turned: Matrix,
+    pub root: Matrix,
+    /// The side to which each bound gains: 1, -1, or 0 for an exact time.
+    pub sides: Vec<f64>,
+    /// Whether every observation has one bound, above or below, so that the likelihood has a value
+    /// for `a <= 0` too, where it says nothing about a model.
+    pub one_sided: bool,
+    /// The sum of the weights of the exact times.
+    pub exact: f64,
+    /// The sum of all weights.
+    pub whole: f64,
+}
+
+/// The kept columns of the design among the observations, and the others with their factors.
+pub struct Kept {
+    pub kept: Vec<usize>,
+    pub aliased: Vec<usize>,
+    pub aliases: Matrix,
+}
+
+/// Which columns of `design` the observations tell apart.
+pub fn choose(design: &Matrix, o: &[Observation], tolerance: f64) -> Result<Kept, Error>
+    uses alloc;
+
+/// `Error::Domain` when the times are a combination of the columns, so that the scale has no
+/// estimate.
+pub fn problem(
+    life: Life,
+    design: &Matrix,
+    kept: &[usize],
+    o: &[Observation],
+    tolerance: f64,
+) -> Result<Problem, Error>
+    uses alloc;

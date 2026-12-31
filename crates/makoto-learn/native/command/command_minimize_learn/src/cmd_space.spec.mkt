@@ -1,0 +1,185 @@
+use cmd_kind::Kind;
+use cmd_value::Value;
+use learn_failure::Failure;
+use ml_buffer::Buffer;
+use ml_error::Error;
+
+/// An inclusive interval, possibly without a least or a greatest value.
+pub type Bound = (Option<BigInt>, Option<BigInt>);
+
+/// What the inputs of a search are.
+#[derive(Copy)]
+pub enum Form {
+    /// Every combination of scalars inside of an interval for each.
+    Box,
+    /// The rows of a file, which list the scalars of the arguments.
+    Numeric,
+    /// The rows of a file, which are a sequence, a graph or a tree each.
+    Sequence,
+    Graph,
+    Recursive,
+}
+
+/// The inputs of a search.
+pub struct Space {
+    pub form: Form,
+    /// The scalars of the arguments of a box or of numeric rows.
+    pub kinds: Vec<Kind>,
+    /// The intervals of a box.
+    pub bounds: Vec<Bound>,
+    /// The scalars of each numeric row, or the features of each other row, counted from their
+    /// least possible values.
+    pub rows: Vec<Vec<BigInt>>,
+    /// The names of the features.
+    pub names: Vec<Vec<u8>>,
+    /// The least possible value of each feature.
+    pub least: Vec<BigInt>,
+    /// The arguments of each row with features, in the form of the host.
+    pub encoded: Vec<Vec<u8>>,
+    /// The name of the contents of the file.
+    pub digest: Vec<u8>,
+}
+
+/// Inputs without anything in them.
+pub fn blank(form: Form) -> Space
+    ensures result.form == form;
+
+example blank(Form::Box) == Space {
+    form: Form::Box,
+    kinds: [],
+    bounds: [],
+    rows: [],
+    names: [],
+    least: [],
+    encoded: [],
+    digest: [],
+};
+example blank(Form::Box) != Space {
+    form: Form::Graph,
+    kinds: [],
+    bounds: [],
+    rows: [],
+    names: [],
+    least: [],
+    encoded: [],
+    digest: [],
+};
+
+/// Whether the rows have features in place of the scalars of the arguments.
+pub fn featured(form: Form) -> bool
+    ensures form == Form::Box ==> !result;
+
+example featured(Form::Graph) == true;
+example featured(Form::Box) != true;
+
+/// Append an integer as a decimal text.
+pub fn put_digits(n: BigInt, b: &mut Buffer)
+    uses alloc
+    ensures b.data.len() >= old(b).data.len();
+
+example put_digits(3, Buffer { data: [], full: true } => Buffer { data: [], full: true });
+example put_digits(
+    3,
+    Buffer { data: [9], full: true } => Buffer { data: [], full: true },
+) forbids ();
+
+/// Append a list of decimal texts.
+pub fn put_row(x: &[BigInt], b: &mut Buffer)
+    uses alloc
+    ensures b.data.len() >= old(b).data.len();
+
+example put_row([], Buffer { data: [], full: true } => Buffer { data: [], full: true });
+example put_row([], Buffer { data: [9], full: true } => Buffer { data: [], full: true }) forbids ();
+
+/// Append the description of the inputs that reports and saved searches have. A box has
+/// `bounds`, and rows have the other arguments. Only rows with features have `names`.
+pub fn put_domain(
+    form: Form,
+    bounds: &[Bound],
+    names: &[Vec<u8>],
+    least: &[BigInt],
+    digest: &[u8],
+    rows: usize,
+    b: &mut Buffer,
+)
+    uses alloc
+    ensures b.data.len() >= old(b).data.len();
+
+example put_domain(
+    Form::Box,
+    [],
+    [],
+    [],
+    [],
+    0,
+    Buffer { data: [], full: true } => Buffer { data: [], full: true },
+);
+example put_domain(
+    Form::Box,
+    [],
+    [],
+    [],
+    [],
+    0,
+    Buffer { data: [9], full: true } => Buffer { data: [], full: true },
+) forbids ();
+
+/// Append the width of each interval, which is null where it has no end.
+pub fn put_widths(bounds: &[Bound], b: &mut Buffer)
+    uses alloc
+    ensures b.data.len() >= old(b).data.len();
+
+example put_widths([], Buffer { data: [], full: true } => Buffer { data: [], full: true });
+example put_widths(
+    [],
+    Buffer { data: [9], full: true } => Buffer { data: [], full: true },
+) forbids ();
+
+/// Append the difference between the greatest and the least number of each column.
+pub fn put_spreads(rows: &[Vec<BigInt>], b: &mut Buffer)
+    uses alloc
+    ensures b.data.len() >= old(b).data.len();
+
+example put_spreads([], Buffer { data: [], full: true } => Buffer { data: [], full: true });
+example put_spreads(
+    [],
+    Buffer { data: [9], full: true } => Buffer { data: [], full: true },
+) forbids ();
+
+/// Append the value at node `k` as compact JSON text. The maps of `v` have sorted keys.
+pub fn put_json(v: &Value, k: usize, b: &mut Buffer)
+    uses alloc
+    ensures b.data.len() >= old(b).data.len();
+
+example put_json(
+    Value { bytes: [], nodes: [] },
+    0,
+    Buffer { data: [], full: true } => Buffer { data: [], full: true },
+);
+example put_json(
+    Value { bytes: [], nodes: [] },
+    0,
+    Buffer { data: [9], full: true } => Buffer { data: [], full: true },
+) forbids ();
+
+/// The rows in the text of a file for `--inputs`, which are the list at the root. The maps have
+/// sorted keys. A failure has the message of the learner written in Rust.
+pub fn listed(text: &[u8]) -> Result<Value, Failure>
+    uses alloc
+    ensures text.len() == 0 ==> is_err(result);
+
+example listed("") admits Err(Failure { kind: Error::Memory, text: [] });
+example listed("") != Ok(Value { bytes: [], nodes: [] });
+
+/// The name of the contents of a file with these rows, as in `sha256:0a1b…`.
+pub fn identify(rows: &Value) -> Result<Vec<u8>, Failure>
+    uses alloc
+    ensures match result {
+        Ok(_) => true,
+        Err(f) => f.kind == Error::Memory,
+    };
+
+example identify(Value { bytes: [], nodes: [] }) admits Err(
+    Failure { kind: Error::Memory, text: [] },
+);
+example identify(Value { bytes: [], nodes: [] }) != Err(Failure { kind: Error::Domain, text: [] });

@@ -1,0 +1,324 @@
+use learn_failure::{cloned, made, put, refuse};
+use learn_interventions::ask;
+use learn_interventions_wide::{minus, times};
+use ml_error::Error;
+
+/// The answers of one context: the one at 0, and the change that one unit of the current scale
+/// makes.
+#[derive(Copy)]
+struct Line {
+    base: i128,
+    delta: i128,
+}
+
+/// What the units of a context say.
+#[derive(Copy)]
+enum Unit {
+    /// Two units change the answer by twice the change of one.
+    Straight(Line),
+    Broken,
+}
+
+fn get(v: &[u64], i: usize) -> u64 {
+    if i < v.len() { v[i] } else { 0 }
+}
+
+fn set(v: &mut [u64], i: usize, x: u64)
+    ensures v.len() == old(v).len()
+{
+    if i < v.len() {
+        v[i] = x;
+    }
+}
+
+/// Whether every context has a value of the field, and none exceeds `most`.
+fn valid(field: usize, most: u64, contexts: &[Vec<u64>]) -> bool {
+    for i in 0..contexts.len() {
+        if field >= contexts[i].len() || contexts[i][field] > most {
+            return false;
+        }
+    }
+    contexts.len() > 0
+}
+
+/// The answer at a row less `base`, or `None` when that exceeds `i128`.
+fn change<T: Teacher, M: Monitor>(
+    probe: &[u64],
+    base: i128,
+    teacher: &mut T,
+    monitor: &mut M,
+) -> Result<Option<i128>, Failure>
+    uses io, alloc
+{
+    let y = ask(&mut teacher, &mut monitor, &probe)?;
+    Ok(minus(y, base))
+}
+
+/// Compare one and two units of scale `p` in one context. The origin is asked for once and
+/// reused across all scales.
+fn unit<T: Teacher, M: Monitor>(
+    row: &[u64],
+    field: usize,
+    p: u64,
+    origin: &mut Option<i128>,
+    teacher: &mut T,
+    monitor: &mut M,
+) -> Result<Unit, Failure>
+    uses io, alloc
+{
+    let mut probe = cloned(&row)?;
+    let base: i128 = match origin {
+        Some(b) => b,
+        None => {
+            set(&mut probe, field, 0);
+            let b = ask(&mut teacher, &mut monitor, &probe)?;
+            origin = Some(b);
+            b
+        }
+    };
+    set(&mut probe, field, p);
+    let one = change(&probe, base, &mut teacher, &mut monitor)?;
+    set(&mut probe, field, p *% 2);
+    let two = change(&probe, base, &mut teacher, &mut monitor)?;
+    Ok(judged(base, one, two))
+}
+
+fn judged(base: i128, one: Option<i128>, two: Option<i128>) -> Unit {
+    match one {
+        Some(delta) => {
+            let twice = times(delta, 2);
+            if two != None && twice == two {
+                Unit::Straight(Line { base: base, delta: delta })
+            } else {
+                Unit::Broken
+            }
+        }
+        None => Unit::Broken,
+    }
+}
+
+/// Probe the earliest possible break first across contexts. One counterexample suffices, and
+/// the result is then false.
+fn units<T: Teacher, M: Monitor>(
+    contexts: &[Vec<u64>],
+    field: usize,
+    p: u64,
+    origins: &mut [Option<i128>],
+    lines: &mut Vec<Line>,
+    teacher: &mut T,
+    monitor: &mut M,
+) -> Result<bool, Failure>
+    uses io, alloc
+{
+    for i in 0..contexts.len() {
+        if i >= origins.len() {
+            return Ok(false);
+        }
+        let mut origin: Option<i128> = origins[i];
+        let u = unit(&contexts[i], field, p, &mut origin, &mut teacher, &mut monitor)?;
+        keep(&mut origins, i, origin);
+        match u {
+            Unit::Straight(line) => {
+                put(&mut lines, line)?;
+            }
+            Unit::Broken => {
+                return Ok(false);
+            }
+        }
+    }
+    Ok(true)
+}
+
+fn keep(origins: &mut [Option<i128>], i: usize, x: Option<i128>) {
+    if i < origins.len() {
+        origins[i] = x;
+    }
+}
+
+/// Whether `q` units still change the answer by `q` times the change of one.
+fn agrees<T: Teacher, M: Monitor>(
+    probe: &mut [u64],
+    field: usize,
+    p: u64,
+    q: u64,
+    line: Line,
+    teacher: &mut T,
+    monitor: &mut M,
+) -> Result<bool, Failure>
+    uses io, alloc
+{
+    set(&mut probe, field, p *% q);
+    let observed = change(&probe, line.base, &mut teacher, &mut monitor)?;
+    Ok(observed != None && observed == times(line.delta, q as i128))
+}
+
+/// Two units have already agreed with the extrapolation. Check nearby multiples, a sampled
+/// value rounded down to this scale and the endpoint. Bisection finds the first break for a
+/// monotone loss of agreement.
+fn breakpoint<T: Teacher, M: Monitor>(
+    most: u64,
+    sample: u64,
+    probe: &mut [u64],
+    field: usize,
+    p: u64,
+    line: Line,
+    teacher: &mut T,
+    monitor: &mut M,
+) -> Result<Option<u64>, Failure>
+    uses io, alloc
+{
+    let mut low: u64 = 2;
+    for k in 0..4u8 {
+        let high: u64 = match k {
+            0 => 3,
+            1 => 4,
+            2 => sample,
+            _ => most,
+        };
+        if high > low && high <= most {
+            let fine = agrees(&mut probe, field, p, high, line, &mut teacher, &mut monitor)?;
+            if !fine {
+                let q = bisect(low, high, &mut probe, field, p, line, &mut teacher, &mut monitor)?;
+                return Ok(Some(q));
+            }
+            low = high;
+        }
+    }
+    Ok(None)
+}
+
+/// The first break after `from`, given one at `to`.
+fn bisect<T: Teacher, M: Monitor>(
+    from: u64,
+    to: u64,
+    probe: &mut [u64],
+    field: usize,
+    p: u64,
+    line: Line,
+    teacher: &mut T,
+    monitor: &mut M,
+) -> Result<u64, Failure>
+    uses io, alloc
+    requires from < to
+{
+    let mut low: u64 = from;
+    let mut high: u64 = to;
+    while high - low > 1
+        invariant low < high
+        decreases high - low
+    {
+        let mid: u64 = low + (high - low) / 2;
+        let fine = agrees(&mut probe, field, p, mid, line, &mut teacher, &mut monitor)?;
+        if fine {
+            low = mid;
+        } else {
+            high = mid;
+        }
+    }
+    Ok(high)
+}
+
+/// The earliest break over all contexts, in units of scale `p`.
+fn radix<T: Teacher, M: Monitor>(
+    contexts: &[Vec<u64>],
+    field: usize,
+    most: u64,
+    p: u64,
+    lines: &[Line],
+    teacher: &mut T,
+    monitor: &mut M,
+) -> Result<Option<u64>, Failure>
+    uses io, alloc
+    requires p > 0
+{
+    let mut next: Option<u64> = None;
+    for i in 0..contexts.len() {
+        if i >= lines.len() {
+            break;
+        }
+        let mut probe = cloned(&contexts[i])?;
+        let end: u64 = match next {
+            Some(q) => q -% 1,
+            None => most / p,
+        };
+        let sample: u64 = get(&contexts[i], field) / p;
+        let found = breakpoint(
+            end,
+            sample,
+            &mut probe,
+            field,
+            p,
+            lines[i],
+            &mut teacher,
+            &mut monitor,
+        )?;
+        if found != None {
+            next = found;
+        }
+        if found == Some(3) {
+            break;
+        }
+    }
+    Ok(next)
+}
+
+pub fn infer<T: Teacher, M: Monitor>(
+    field: usize,
+    most: u64,
+    contexts: &[Vec<u64>],
+    teacher: &mut T,
+    monitor: &mut M,
+) -> Result<Vec<u64>, Failure> {
+    if contexts.len() == 0 || !valid(field, most, &contexts) {
+        return Err(refuse(Error::Domain, "invalid numeric place contexts"));
+    }
+    let mut scales: Vec<u64> = vec_new();
+    put(&mut scales, 1u64)?;
+    search(field, most, &contexts, &mut scales, &mut teacher, &mut monitor)?;
+    Ok(scales)
+}
+
+fn search<T: Teacher, M: Monitor>(
+    field: usize,
+    most: u64,
+    contexts: &[Vec<u64>],
+    scales: &mut Vec<u64>,
+    teacher: &mut T,
+    monitor: &mut M,
+) -> Result<(), Failure>
+    uses io, alloc
+{
+    let none: Option<i128> = None;
+    let mut origins = made(contexts.len(), none)?;
+    let mut p: u64 = 1;
+    // Every step at least doubles the scale.
+    for step in 0..64u8 {
+        if p == 0 || most / p < 2 {
+            break;
+        }
+        let mut lines: Vec<Line> = vec_new();
+        let straight = units(
+            &contexts,
+            field,
+            p,
+            &mut origins,
+            &mut lines,
+            &mut teacher,
+            &mut monitor,
+        )?;
+        let mut next: Option<u64> = Some(2);
+        if straight {
+            next = radix(&contexts, field, most, p, &lines, &mut teacher, &mut monitor)?;
+        }
+        match next {
+            Some(q) => {
+                p = p *% q;
+                put(&mut scales, p)?;
+            }
+            None => {
+                break;
+            }
+        }
+    }
+    Ok(())
+}

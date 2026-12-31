@@ -1,0 +1,217 @@
+use ml_cox_columns::Columns;
+use ml_cox_path::{follow, inverse_root};
+use ml_cox_ranked::{pair_ranks, ranks};
+use ml_cox_stage::stage;
+use ml_matrix::{is_valid, zeros};
+use ml_sum::{Pair, accumulate_product, total};
+use ml_vec::{copied, filled, row_fits};
+
+/// The rounding of a product of a row with a direction, relative to the sum of its terms.
+const NOISE: f64 = 9.094947017729282e-13;
+
+/// What was found in the rounds so far.
+struct Progress {
+    /// The levels as the search needs them, which say nothing for rows that are compared with
+    /// none.
+    inner: Vec<usize>,
+    /// The levels of all rows.
+    levels: Vec<usize>,
+    directions: Matrix,
+    iterations: usize,
+    halvings: usize,
+}
+
+fn plus(a: usize, b: usize) -> usize {
+    if a <= usize::MAX - b { a + b } else { usize::MAX }
+}
+
+/// `out[at[l]] = x[l]`.
+fn spread(x: &[f64], at: &[usize], out: &mut [f64])
+    ensures out.len() == old(out).len()
+{
+    for l in 0..at.len()
+        invariant out.len() == old(out).len()
+    {
+        if l < x.len() && at[l] < out.len() {
+            out[at[l]] = x[l];
+        }
+    }
+}
+
+fn product_of(row: &[f64], g: &[f64]) -> f64
+    requires row.len() == g.len()
+{
+    let mut s = Pair { hi: 0.0, lo: 0.0 };
+    for j in 0..g.len() {
+        accumulate_product(&mut s, row[j], g[j]);
+    }
+    total(s)
+}
+
+fn magnitude_of(row: &[f64], g: &[f64]) -> f64
+    requires row.len() == g.len()
+{
+    let mut s = 0.0;
+    for j in 0..g.len() {
+        s = s + f64_abs(row[j] * g[j]);
+    }
+    s
+}
+
+/// The products of the rows with `g`, and the largest sum of magnitudes in one, which is returned.
+fn move_all(a: &[f64], n: usize, p: usize, g: &[f64], out: &mut [f64]) -> f64
+    requires a.len() == n * p && g.len() == p && out.len() == n
+    ensures out.len() == old(out).len()
+{
+    let mut most = 0.0;
+    for i in 0..n
+        invariant out.len() == n
+    {
+        proof {
+            row_fits(i as int, n as int, p as int);
+        }
+        out[i] = product_of(&a[i * p..i * p + p], &g);
+        let s = magnitude_of(&a[i * p..i * p + p], &g);
+        if s > most {
+            most = s;
+        }
+    }
+    most
+}
+
+/// The levels refined by how far the direction moves each row of the design.
+fn refined(design: &Matrix, levels: &[usize], g: &[f64]) -> Result<Vec<usize>, Error>
+    uses alloc
+{
+    let (n, p) = (design.rows, design.cols);
+    if !is_valid(&design) || g.len() != p {
+        return Err(Error::Shape);
+    }
+    let mut v = filled(n, 0.0)?;
+    let most = move_all(&design.data, n, p, &g, &mut v);
+    let r = ranks(&v, 2.0 * NOISE * most)?;
+    pair_ranks(&levels, &r)
+}
+
+/// A table with one more row.
+fn extended(m: &Matrix, row: &[f64]) -> Result<Matrix, Error>
+    uses alloc
+{
+    let one = ml_matrix::from_vec(copied(&row)?, 1, m.cols)?;
+    ml_matrix_parts::stack(&m, &one)
+}
+
+/// Take a direction into account.
+fn descend(g: &mut Progress, path: &Path, kept: &[usize], d: &Scaled) -> Result<(), Error>
+    uses alloc
+{
+    let mut whole = filled(d.design.cols, 0.0)?;
+    spread(&path.direction, &kept, &mut whole);
+    let wider = extended(&g.directions, &whole)?;
+    g.directions = wider;
+    let inner = copied(&path.levels)?;
+    g.inner = inner;
+    let levels = refined(&d.design, &g.levels, &whole)?;
+    g.levels = levels;
+    Ok(())
+}
+
+struct Whole {
+    kept: Vec<usize>,
+    aliased: Vec<usize>,
+    aliases: Matrix,
+    start: f64,
+    first: f64,
+}
+
+fn whole_of(c: &Columns, path: &Path) -> Result<Whole, Error>
+    uses alloc
+{
+    let kept = copied(&c.kept)?;
+    let aliased = copied(&c.aliased)?;
+    let aliases = ml_matrix::copied(&c.aliases)?;
+    Ok(
+        Whole {
+            kept: kept,
+            aliased: aliased,
+            aliases: aliases,
+            start: path.start,
+            first: path.first,
+        },
+    )
+}
+
+/// The record of the last round.
+fn limit_of(w: &Whole, c: &Columns, root: Matrix, path: &Path, g: &Progress) -> Result<Limit, Error>
+    uses alloc
+{
+    let deviance = -2.0 * total(path.value.likelihood);
+    Ok(
+        Limit {
+            whole_kept: copied(&w.kept)?,
+            whole_aliased: copied(&w.aliased)?,
+            whole_aliases: ml_matrix::copied(&w.aliases)?,
+            kept: copied(&c.kept)?,
+            aliased: copied(&c.aliased)?,
+            aliases: ml_matrix::copied(&c.aliases)?,
+            b: copied(&path.b)?,
+            root: root,
+            u: vec_new(),
+            leverage: vec_new(),
+            directions: ml_matrix::copied(&g.directions)?,
+            deviance: deviance,
+            iterations: g.iterations,
+            halvings: g.halvings,
+            converged: path.converged,
+            centred: false,
+            remaining: path.linear.len(),
+        },
+    )
+}
+
+fn finished(w: &Whole, stage: Stage, path: Path, g: &Progress) -> Result<Summit, Error>
+    uses alloc
+{
+    let root = inverse_root(&stage, &path.value)?;
+    let limit = limit_of(&w, &stage.columns, root, &path, &g)?;
+    let levels = copied(&g.levels)?;
+    Ok(
+        Summit {
+            limit: limit,
+            stage: stage,
+            path: path,
+            levels: levels,
+            start: w.start,
+            first: w.first,
+        },
+    )
+}
+
+pub fn maximize(s: &Study, d: &Scaled, o: Search) -> Result<Summit, Error> {
+    let (n, p) = (d.design.rows, d.design.cols);
+    let mut g = Progress {
+        inner: filled(n, 0usize)?,
+        levels: filled(n, 0usize)?,
+        directions: zeros(0, p)?,
+        iterations: 0,
+        halvings: 0,
+    };
+    let mut own = stage(&s, &d, &g.inner, o.ties, o.dependence)?;
+    let mut path = follow(&s, &d, &g.inner, &own, o.tolerance, o.limit)?;
+    let w = whole_of(&own.columns, &path)?;
+    // Each direction takes at least one from the rank of what is left.
+    for _round in 0..p {
+        g.iterations = plus(g.iterations, path.iterations);
+        g.halvings = plus(g.halvings, path.halvings);
+        if path.direction.len() == 0 {
+            return finished(&w, own, path, &g);
+        }
+        descend(&mut g, &path, &own.columns.kept, &d)?;
+        own = stage(&s, &d, &g.inner, o.ties, o.dependence)?;
+        path = follow(&s, &d, &g.inner, &own, o.tolerance, o.limit)?;
+    }
+    if path.direction.len() != 0 {
+        return Err(Error::Shape);
+    }
+    finished(&w, own, path, &g)
+}

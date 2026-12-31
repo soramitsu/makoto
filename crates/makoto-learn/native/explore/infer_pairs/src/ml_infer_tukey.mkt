@@ -1,0 +1,275 @@
+use ml_extended::{Tail, complement, ln_extended, rounded, times};
+use ml_infer::{Effect, Kind, Reference, Test, blank, options};
+use ml_infer_groups::{About, Grouped, grouped, parts, spreads};
+use ml_infer_pairs::{codes_used, pairs_of};
+use ml_infer_spread::{Spread, put_interval, squared_error};
+use ml_infer_tail::{next_to_one, put, put_rest};
+use ml_log::ln;
+use ml_stats_sums::{difference, number, plain};
+use ml_studentized_range::{Smaller, density, sf_quantile_pair, smaller};
+use ml_sum::{Pair, pair_add, pair_div, pair_mul, pair_sqrt};
+use ml_vec::push;
+
+/// `ml_studentized_range` takes no more groups.
+const MOST: usize = 1000;
+
+/// `2^-20`, the relative step for a derivative by the degrees of freedom.
+const STEP: f64 = 9.5367431640625e-7;
+
+fn sum_of(p: Pair) -> f64 {
+    p.hi + p.lo
+}
+
+fn good_level(level: f64) -> bool {
+    level > 0.0 && level < 1.0
+}
+
+/// What the comparison of two groups is made of, in units of `2^exponent`.
+#[derive(Copy)]
+struct Between {
+    centre: Pair,
+    /// The estimated variance of the difference of the means.
+    squared: Pair,
+    df: Pair,
+    /// The square of the unit of the effect.
+    unit: Pair,
+    /// The quantile of the range.
+    critical: Pair,
+}
+
+/// `q`, the size of the difference in units of `sqrt(squared / 2)`.
+fn statistic(b: &Between) -> Pair {
+    let d = if b.centre.hi < 0.0 { difference(plain(0.0), b.centre) } else { b.centre };
+    if d.hi == 0.0 { d } else { pair_div(d, pair_sqrt(times(b.squared, 0.5))) }
+}
+
+/// The tail for degrees of freedom that are not a single number, right to first order.
+fn refined(t: Smaller, q: Pair, k: f64, df: Pair) -> Tail {
+    if df.lo == 0.0 || !(t.tail.factor.hi > 0.0) {
+        return t.tail;
+    }
+    let next = df.hi + df.hi * STEP;
+    let s = ml_studentized_range::tail(q, k, next, t.upper, 1.0);
+    let logs = (s.log.hi - t.tail.log.hi) + (s.log.lo - t.tail.log.lo);
+    let change = logs + ln_extended(pair_div(s.factor, t.tail.factor)).hi;
+    let part = change / (next - df.hi) * df.lo;
+    Tail { log: t.tail.log, factor: pair_add(t.tail.factor, times(t.tail.factor, part)) }
+}
+
+fn put_range(r: &mut Test, q: Pair, k: f64, df: Pair) {
+    if q.hi == 0.0 {
+        r.p_value = 1.0;
+        r.ln_p = 0.0;
+        return;
+    }
+    let t = smaller(q, k, df.hi);
+    let tail = refined(t, q, k, df);
+    if t.upper {
+        put(&mut r, tail);
+        return;
+    }
+    put(&mut r, complement(tail));
+    if next_to_one(&r) {
+        put_rest(&mut r, tail);
+    }
+}
+
+fn judged(kind: Kind, b: &Between, g: &Grouped, first: usize, second: usize, level: f64) -> Test {
+    let mut o = options();
+    o.level = level;
+    let mut r = blank(kind, o);
+    let q = statistic(&b);
+    let k = number(g.groups).hi;
+    r.reference = Reference::StudentizedRange;
+    r.statistic = sum_of(q);
+    r.df = sum_of(b.df);
+    put_range(&mut r, q, k, b.df);
+    let margin = pair_mul(b.critical, pair_sqrt(times(b.squared, 0.5)));
+    put_interval(&mut r, o, b.centre, margin, g.exponent);
+    r.effect = sum_of(pair_div(b.centre, pair_sqrt(b.unit)));
+    r.effect_kind = Effect::CohenD;
+    r.first = first;
+    r.second = second;
+    r.groups = g.groups;
+    r.missing = g.missing;
+    r
+}
+
+fn compared(codes: &[usize], i: usize, j: usize, t: Test) -> Comparison {
+    let one = if i < codes.len() { codes[i] } else { 0 };
+    let other = if j < codes.len() { codes[j] } else { 0 };
+    Comparison { one: one, other: other, test: t, adjusted: t.p_value }
+}
+
+/// The quantile of the range that is exceeded with the probability `1 - level`. For few degrees of
+/// freedom it changes fast with their number, so what rounding took from that is put back.
+fn quantile(level: f64, groups: usize, df: Pair) -> Pair {
+    let p = 1.0 - level;
+    let q = sf_quantile_pair(p, groups, df.hi);
+    if df.lo == 0.0 {
+        return q;
+    }
+    let k = number(groups).hi;
+    let next = df.hi + df.hi * STEP;
+    let s = smaller(q, k, next);
+    // The logarithmic derivatives of the tail that was summed, by `df` and by `q`.
+    let wanted = if s.upper { p } else { level };
+    let by_df = ln(rounded(s.tail) / wanted) / (next - df.hi);
+    let by_q = rounded(density(q, k, df.hi, 1.0)) / wanted;
+    let change = by_df * df.lo / (if s.upper { by_q } else { -by_q });
+    pair_add(q, times(q, change))
+}
+
+/// Whether all groups have the same size.
+fn balanced(s: &[Spread]) -> bool {
+    for i in 0..s.len() {
+        if s[i].size != s[0].size {
+            return false;
+        }
+    }
+    true
+}
+
+fn by_all(codes: &[usize], levels: usize, ys: &[f64], level: f64, gaps: bool) -> Result<
+    Vec<Comparison>,
+    Error,
+>
+    uses alloc
+{
+    let mut g = grouped(&codes, levels, &ys, gaps)?;
+    let s = spreads(&mut g, About::Nothing)?;
+    let p = parts(&s);
+    let k = s.len();
+    if k > MOST {
+        return Err(Error::Limit);
+    }
+    if !good_level(level) || k < 2 || p.used <= k || !(p.within.hi > 0.0) {
+        return Err(Error::Domain);
+    }
+    let names = codes_used(&codes, levels, &ys)?;
+    let df = number(p.used -% k);
+    let variance = pair_div(p.within, df);
+    let critical = quantile(level, k, df);
+    let kind = if balanced(&s) { Kind::Tukey } else { Kind::TukeyKramer };
+    let mut out: Vec<Comparison> = vec_new();
+    for i in 0..k {
+        for j in 0..k {
+            if i < j && i < s.len() && j < s.len() {
+                let m = s[i].size;
+                let n = s[j].size;
+                let share = pair_div(number(m +% n), pair_mul(number(m), number(n)));
+                let b = Between {
+                    centre: difference(s[i].mean, s[j].mean),
+                    squared: pair_mul(variance, share),
+                    df: df,
+                    unit: variance,
+                    critical: critical,
+                };
+                push(&mut out, compared(&names, i, j, judged(kind, &b, &g, m, n, level)))?;
+            }
+        }
+    }
+    Ok(out)
+}
+
+pub fn tukey(codes: &[usize], levels: usize, ys: &[f64], level: f64) -> Result<
+    Vec<Comparison>,
+    Error,
+> {
+    by_all(&codes, levels, &ys, level, false)
+}
+
+pub fn tukey_present(codes: &[usize], levels: usize, ys: &[f64], level: f64) -> Result<
+    Vec<Comparison>,
+    Error,
+> {
+    by_all(&codes, levels, &ys, level, true)
+}
+
+/// Welch's degrees of freedom for the squared errors `a` and `b`.
+fn satterthwaite(a: Pair, b: Pair, m: usize, n: usize) -> Pair {
+    let whole = pair_add(a, b);
+    let f = pair_div(a, whole);
+    let g = pair_div(b, whole);
+    let sum = pair_add(
+        pair_div(pair_mul(f, f), number(m -% 1)),
+        pair_div(pair_mul(g, g), number(n -% 1)),
+    );
+    pair_div(plain(1.0), sum)
+}
+
+/// The comparison of two groups of two values or more, of which one has a variance.
+fn by_two(s: Spread, t: Spread, k: usize, level: f64) -> Between {
+    let a = squared_error(s);
+    let b = squared_error(t);
+    let df = satterthwaite(a, b, s.size, t.size);
+    let variances = pair_add(
+        pair_div(s.squares, number(s.size -% 1)),
+        pair_div(t.squares, number(t.size -% 1)),
+    );
+    Between {
+        centre: difference(s.mean, t.mean),
+        squared: pair_add(a, b),
+        df: df,
+        unit: times(variances, 0.5),
+        critical: quantile(level, k, df),
+    }
+}
+
+/// Whether every group has two values, and at most one has no variance.
+fn fit(s: &[Spread]) -> bool {
+    let mut still: usize = 0;
+    for i in 0..s.len() {
+        if s[i].size < 2 {
+            return false;
+        }
+        if !(s[i].squares.hi > 0.0) {
+            still = still +% 1;
+        }
+    }
+    still < 2
+}
+
+fn by_pair(codes: &[usize], levels: usize, ys: &[f64], level: f64, gaps: bool) -> Result<
+    Vec<Comparison>,
+    Error,
+>
+    uses alloc
+{
+    let mut g = grouped(&codes, levels, &ys, gaps)?;
+    let s = spreads(&mut g, About::Nothing)?;
+    let k = s.len();
+    if k > MOST {
+        return Err(Error::Limit);
+    }
+    if !good_level(level) || k < 2 || !fit(&s) {
+        return Err(Error::Domain);
+    }
+    let names = codes_used(&codes, levels, &ys)?;
+    let mut out: Vec<Comparison> = vec_new();
+    for i in 0..k {
+        for j in 0..k {
+            if i < j && i < s.len() && j < s.len() {
+                let b = by_two(s[i], s[j], k, level);
+                let mut t = judged(Kind::GamesHowell, &b, &g, s[i].size, s[j].size, level);
+                t.effect_kind = Effect::CohenDAverage;
+                push(&mut out, compared(&names, i, j, t))?;
+            }
+        }
+    }
+    Ok(out)
+}
+
+pub fn games_howell(codes: &[usize], levels: usize, ys: &[f64], level: f64) -> Result<
+    Vec<Comparison>,
+    Error,
+> {
+    by_pair(&codes, levels, &ys, level, false)
+}
+
+pub fn games_howell_present(codes: &[usize], levels: usize, ys: &[f64], level: f64) -> Result<
+    Vec<Comparison>,
+    Error,
+> {
+    by_pair(&codes, levels, &ys, level, true)
+}

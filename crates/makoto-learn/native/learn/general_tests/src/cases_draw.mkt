@@ -1,0 +1,255 @@
+use learn_failure::plain;
+use learn_model::Coordinate;
+use learn_sample::Linear;
+use learn_tree::Tree;
+use ml_text::equal;
+
+pub fn next(state: &mut u64) -> u64 {
+    state = state *% 6364136223846793005 +% 1442695040888963407;
+    let high: u64 = state >> 33;
+    if high < 2147483648 { high } else { 0 }
+}
+
+pub fn below(state: &mut u64, n: u64) -> u64 {
+    let v = next(&mut state);
+    v % n
+}
+
+pub fn signed(state: &mut u64, span: i64) -> i64 {
+    let v = below(&mut state, 2 * (span as u64) + 1);
+    (v as i64) - span
+}
+
+pub fn number(state: &mut u64, size: u64) -> i64 {
+    if size == 0 {
+        let v = signed(&mut state, 9);
+        return v;
+    }
+    if size == 1 {
+        let v = signed(&mut state, 1000);
+        return v;
+    }
+    if size == 2 {
+        let high = signed(&mut state, 1073741824);
+        return high * 2147483648;
+    }
+    let k = below(&mut state, 6);
+    match k {
+        0 => 0,
+        1 => 1,
+        2 => -1,
+        3 => i64::MAX,
+        4 => i64::MIN,
+        _ => 0x4000000000000000,
+    }
+}
+
+pub fn size(state: &mut u64) -> u64 {
+    let k = below(&mut state, 40);
+    if k < 30 { 0 } else if k < 37 { 1 } else { k - 35 }
+}
+
+pub fn text(out: &mut Buffer, s: &[u8]) {
+    let mut own = Buffer::new();
+    if s.len() > 400 {
+        digest(&mut own, &s);
+    } else {
+        escaped(&mut own, &s);
+    }
+    out.text(&own.data);
+    if own.full {
+        out.full = true;
+    }
+}
+
+fn digest(out: &mut Buffer, s: &[u8])
+    uses alloc
+{
+    let mut h: u64 = 0xcbf29ce484222325;
+    for i in 0..s.len() {
+        h = (h ^ (s[i] as u64)) *% 0x100000001b3;
+    }
+    out.text(" #");
+    out.uint(s.len() as u64);
+    out.text(":");
+    out.uint(h);
+}
+
+fn escaped(out: &mut Buffer, s: &[u8])
+    uses alloc
+{
+    out.text(" [");
+    for i in 0..s.len() {
+        if s[i] == 10 {
+            out.text("\\n");
+        } else {
+            out.byte(s[i]);
+        }
+    }
+    out.text("]");
+}
+
+fn linear_text(out: &mut Buffer, f: &Linear)
+    uses alloc
+{
+    out.text("(");
+    out.sint(f.bias);
+    for i in 0..f.weights.len() {
+        out.text(" ");
+        out.sint(f.weights[i]);
+    }
+    out.text(")");
+}
+
+/// The nodes in preorder, which is the order of the arena.
+fn tree_text(out: &mut Buffer, t: &Tree)
+    uses alloc
+{
+    for i in 0..t.nodes.len() {
+        out.text(" ");
+        if t.nodes[i].right != 0 {
+            out.text("x");
+            out.uint(t.nodes[i].feature as u64);
+            out.text("<=");
+        }
+        out.sint(t.nodes[i].value);
+    }
+}
+
+fn divisor_text(out: &mut Buffer, divisor: i64)
+    uses alloc
+{
+    out.text("/");
+    out.sint(divisor);
+}
+
+fn layers_text(out: &mut Buffer, layers: &[Vec<Linear>])
+    uses alloc
+{
+    for i in 0..layers.len() {
+        out.text("[");
+        for k in 0..layers[i].len() {
+            linear_text(&mut out, &layers[i][k]);
+        }
+        out.text("]");
+    }
+}
+
+fn numbers(out: &mut Buffer, v: &[i64])
+    uses alloc
+{
+    for i in 0..v.len() {
+        out.text(" ");
+        out.sint(v[i]);
+    }
+}
+
+fn conic_text(out: &mut Buffer, c: &learn_conic_cut::Cut)
+    uses alloc
+{
+    out.text(" conic");
+    numbers(&mut out, &c.center);
+    numbers(&mut out, &c.weights);
+    out.text(" ");
+    out.sint(c.threshold);
+    out.text(" ");
+    out.sint(c.below);
+    out.text(" ");
+    out.sint(c.above);
+}
+
+fn coordinates_text(out: &mut Buffer, coordinates: &[Coordinate])
+    uses alloc
+{
+    for i in 0..coordinates.len() {
+        linear_text(&mut out, &coordinates[i].first);
+        match coordinates[i].second {
+            Some(b) => {
+                out.text("|");
+                linear_text(&mut out, &b);
+            }
+            None => {}
+        }
+    }
+}
+
+pub fn model_text(out: &mut Buffer, m: &Model) {
+    let mut own = Buffer::new();
+    whole_text(&mut own, &m);
+    out.text(&own.data);
+    if own.full {
+        out.full = true;
+    }
+}
+
+fn whole_text(out: &mut Buffer, m: &Model)
+    uses alloc
+{
+    match m {
+        Model::Constant(c) => {
+            out.text(" constant ");
+            out.sint(c);
+        }
+        Model::Affine { linear, divisor } => {
+            out.text(" affine ");
+            linear_text(&mut out, &linear);
+            divisor_text(&mut out, divisor);
+        }
+        Model::Relu { linear, hidden, divisor } => {
+            out.text(" relu ");
+            linear_text(&mut out, &linear);
+            for i in 0..hidden.len() {
+                linear_text(&mut out, &hidden[i].0);
+                out.text("*");
+                out.sint(hidden[i].1);
+            }
+            divisor_text(&mut out, divisor);
+        }
+        Model::Deep { layers, readout, divisor } => {
+            out.text(" deep ");
+            layers_text(&mut out, &layers);
+            linear_text(&mut out, &readout);
+            divisor_text(&mut out, divisor);
+        }
+        Model::Tree(t) => {
+            out.text(" tree");
+            tree_text(&mut out, &t);
+        }
+        Model::Boosted { bias, trees } => {
+            out.text(" boosted ");
+            out.sint(bias);
+            for i in 0..trees.len() {
+                tree_text(&mut out, &trees[i]);
+            }
+        }
+        Model::Conic(c) => conic_text(&mut out, &c),
+        Model::Radial(c) => {
+            out.text(" radial");
+            numbers(&mut out, &c.center);
+            out.text(" ");
+            out.uint(c.degree as u64);
+            out.text(":");
+            numbers(&mut out, &c.thresholds);
+            out.text(":");
+            numbers(&mut out, &c.values);
+        }
+        Model::Geometry { coordinates, tree } => {
+            out.text(" geometry ");
+            coordinates_text(&mut out, &coordinates);
+            tree_text(&mut out, &tree);
+        }
+    }
+}
+
+pub fn broken() -> Failure {
+    plain(Error::Shape)
+}
+
+pub fn contains(source: &[u8], part: &[u8]) -> bool {
+    for i in 0..source.len() {
+        if part.len() <= source.len() - i && equal(&source[i..i + part.len()], &part) {
+            return true;
+        }
+    }
+    false
+}

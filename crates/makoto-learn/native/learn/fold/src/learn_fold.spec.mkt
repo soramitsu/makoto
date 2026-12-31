@@ -1,0 +1,49 @@
+use learn_failure::Failure;
+use learn_fold_node::Node;
+use learn_model::Model;
+use learn_sample::Bounds;
+
+// A tree fold uses one shared integer model for every node. Training uses teacher results on
+// subtrees. Inference feeds back the model's own results.
+
+/// Replace `x` with the inputs of the model at one node: the payload, the results of all
+/// children and a presence bit for each. Missing links have value zero. False when a child has
+/// no result yet. The storage is kept when it has the right length.
+pub fn features(node: &Node, results: &[i64], x: &mut Vec<i64>) -> Result<bool, Failure>
+    uses alloc
+    ensures match result {
+        Ok(b) => b ==> x.len() == node.payload.len() + 2 * node.children.len(),
+        Err(_) => true,
+    };
+
+example features(
+    Node { payload: [5], children: [Some(0), None] },
+    [7],
+    [] => [5, 7, 0, 1, 0],
+) == Ok(true);
+example features(Node { payload: [5], children: [Some(0), None] }, [7], [] => [5, 7, 0]) != Ok(
+    true,
+);
+
+/// Iterative evaluation requires one scalar per node and no depth-dependent
+/// call stack. Missing links have value zero and a separate presence bit.
+///
+/// `None` when a child does not come before its parent or the model has no value at a node. The
+/// error is a refused allocation.
+pub fn predict(nodes: &[Node], model: &Model, output: Bounds) -> Result<Option<Vec<i64>>, Failure>
+    uses alloc
+    ensures match result {
+        Ok(Some(v)) => v.len() == nodes.len(),
+        _ => true,
+    };
+
+example predict(
+    [Node { payload: [5], children: [] }],
+    Model::Constant(3),
+    Bounds { min: 0, max: 255 },
+) == Ok(Some([3]));
+example predict(
+    [Node { payload: [5], children: [] }],
+    Model::Constant(3),
+    Bounds { min: 0, max: 255 },
+) != Ok(Some([]));

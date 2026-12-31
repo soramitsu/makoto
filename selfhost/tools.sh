@@ -212,6 +212,14 @@ build_tool replay
 for item in graph direct prove audit source; do
     if [ "$item" = source ]; then
         prepare source execution ordering formula truncation sequence affine goals search branches witness resolver standard manifest digest files "$@"
+        # Reuse the silent projection built for validation. The source
+        # checker calls its ordinary entry point on the locked bytes.
+        cp "$here/tools/source_frontend.mkt" "$root/src/"
+        for unit in compiler statements expr storage scan modules symbols emit; do
+            for ext in mkt spec.mkt; do
+                cp "$tmp/validation/src/check_$unit.$ext" "$root/src/"
+            done
+        done
     elif [ "$item" = audit ]; then
         prepare audit records search branches binding claim logic reduce statement variant witness inventory bundle digest files lex
     elif [ "$item" = prove ]; then

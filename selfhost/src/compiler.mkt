@@ -40,8 +40,10 @@ use symbols::owned_pair;
 use symbols::byte_width;
 use symbols::array_len_in;
 use modules::acyclic;
+use modules::trait_destination;
 use modules::declaration_module;
 use symbols::import_module;
+use symbols::section_named;
 use modules::scalar_end;
 use modules::constant;
 use modules::qualified;
@@ -70,6 +72,8 @@ use emit::runtime;
 use emit::emit_literal;
 use lex::end;
 use lex::number_end;
+use lex::numeric_end;
+use number::decimal_body_end;
 use lex::literal_next;
 use emit::emit_type;
 use emit::row_key;
@@ -119,6 +123,8 @@ use modules::root_items;
 use statements::block;
 use statements::rejected;
 use symbols::body_start;
+use symbols::clauses_start;
+use symbols::local_end;
 use symbols::body_start_in;
 use symbols::after_type_in;
 use symbols::after_effects;
@@ -341,7 +347,7 @@ fn forward_params(catalog: &[u64], s: &[u8], name: usize, post: usize, pass: usi
                 print_str(" = ");
                 variable(&s, binding);
                 if t == 16 || t == 55 || t == 57 || t == 90 || t == 98 || series_kind(t) == 4 { print_str("->len;\n"); } else { print_str(".len;\n"); }
-                if t == 16 || t == 57 || t == 90 || series_kind(t) == 4 {
+                if t == 16 || t == 57 || t == 90 || t == 98 || series_kind(t) == 4 {
                     print_str("m_usize old_cap_");
                     variable(&s, binding);
                     print_str(" = ");
@@ -3512,7 +3518,7 @@ fn paired_outcome(code: usize) uses io {
     print_str("\n#define M_RECORD_RESULT_");
     print_uint(code as u64);
     print_str("\ntypedef struct {m_bool some; ");
-    if ok >= 100 || ok == 15 || ok == 56 { emit_type(ok); } else { print_str("m_u128 "); }
+    if ok >= 100 || ok == 15 || ok == 56 || ok == 91 { emit_type(ok); } else { print_str("m_u128 "); }
     print_str("value; ");
     emit_type(err);
     print_str("error; } ");
@@ -3528,7 +3534,8 @@ fn paired_outcome(code: usize) uses io {
         print_str("same_");
         print_uint(ok as u64);
         print_str("(a.value,b.value)");
-    } else if ok == 56 {
+    } else if ok == 56 || ok == 91 {
+        // Equality compares the stored bits of each 64-bit slot.
         print_str("equal(WORDS(a.value),WORDS(b.value))");
     } else if ok == 15 {
         print_str("same_bytes((m_parts){view(a.value)},(m_parts){view(b.value)})");
@@ -3888,19 +3895,55 @@ fn index_records(s: &[u8], dst: &mut [u64;16384], start: usize) -> usize {
 // The resolver may lock a module containing words the emitter cannot
 // represent. Reject them before an array length or a constant can be
 // mistaken for zero. The same check covers unexecuted branches.
-fn supported_numbers(s: &[u8]) -> bool {
+// 0 rejects the source, 1 preserves integer-only emission, and 2 needs
+// a distinct value carrier. Mode 3 also needs the finite operation helpers.
+fn supported_numbers(s: &[u8]) -> u8 {
     let mut p: usize = skip(&s, 0);
+    let mut previous = s.len();
+    let mut second = s.len();
+    let mut third = s.len();
+    let mut fourth = s.len();
+    let mut mode: u8 = 1;
     while p < s.len()
         decreases s.len() - p
     {
-        // Unbounded unsuffixed magnitudes are checked in the expression
-        // context. A suffixed machine word must always fit its own type.
-        if digit(s[p]) && expression_number(&s, p) == 0 && number_end(&s, p) != end(&s, p) && big_literal(&s, p) == 0 { return false; }
-        let step: usize = next(&s, p);
-        if step <= p { return false; }
+        let mut step: usize = next(&s, p);
+        if digit(s[p]) {
+            let dot = at(&s, previous, b".");
+            if dot && numeric_end(&s, p, true) == 0 { return 0; }
+            if decimal_body_end(&s, p, dot) != 0 {
+                let mut before = previous;
+                let mut older = second;
+                let mut oldest = third;
+                if at(&s, before, b"-") { before = second; older = third; oldest = fourth; }
+                let observe = at(&s, before, b"(") && at(&s, older, b"f64_to_bits");
+                let tail = at(&s, before, b"{") && at(&s, older, b"f64");
+                let early = at(&s, before, b"return") && at(&s, older, b"{") && at(&s, oldest, b"f64");
+                // An explicit annotation admits an initializer. A standalone
+                // store still needs the exact mutable target in statements.
+                let local = at(&s, before, b"=") && at(&s, older, b"f64") && at(&s, oldest, b":");
+                let store = at(&s, before, b"=") && ident(&s, older)
+                    && (at(&s, oldest, b"{") || at(&s, oldest, b"}") || at(&s, oldest, b";"));
+                let divisor = at(&s, before, b"/") && ident(&s, older)
+                    && (at(&s, oldest, b"=") || at(&s, oldest, b"("));
+                step = skip(&s, numeric_end(&s, p, false));
+                if !(observe && at(&s, step, b")")) && !(tail && at(&s, step, b"}"))
+                    && !(divisor && (at(&s, step, b";") || at(&s, step, b")")))
+                    && !((early || local || store) && at(&s, step, b";")) { return 0; }
+                if divisor { mode = 3; } else if mode < 2 { mode = 2; }
+            } else if expression_number(&s, p) == 0 && number_end(&s, p) != end(&s, p) && big_literal(&s, p) == 0 {
+                // A suffixed machine word must always fit its own type.
+                return 0;
+            }
+        }
+        if step <= p { return 0; }
+        fourth = third;
+        third = second;
+        second = previous;
+        previous = p;
         p = step;
     }
-    return true;
+    return mode;
 }
 
 // Lower inherent methods to functions in the record's defining module.
@@ -4683,6 +4726,619 @@ fn trait_expand(s: &[u8], first: usize, dst: &mut Vec<u8>) -> bool uses alloc {
     return rest;
 }
 
+// Expand only flat, explicit imports. The ordinary module checker still
+// resolves each item, including private names and duplicate bindings.
+fn flat_imports(s: &[u8], dst: &mut Vec<u8>) -> bool uses alloc {
+    let mut p = skip(&s, 0);
+    let mut begin: usize = 0;
+    while p < s.len()
+        decreases s.len() - p
+    {
+        let prior = p;
+        let path = next(&s, p);
+        if at(&s, p, b"use") && ident(&s, path) && at(&s, next(&s, path), b"::")
+            && at(&s, next(&s, next(&s, path)), b"{") {
+            let open = next(&s, next(&s, path));
+            let close = closing(&s, open);
+            let semi = next(&s, close);
+            let mut name = next(&s, open);
+            if name >= close || !at(&s, semi, b";") || begin > p || p > open || open > s.len() { return false; }
+            let leading = method_bytes(&mut dst, &s[begin..p]);
+            if !leading { return false; }
+            while name < close
+                decreases close - name
+            {
+                if !ident(&s, name) { return false; }
+                let head = method_bytes(&mut dst, &s[p..open]);
+                if !head { return false; }
+                let bound = method_token(&mut dst, &s, name);
+                if !bound { return false; }
+                let newline = method_bytes(&mut dst, b";\n");
+                if !newline { return false; }
+                let comma = next(&s, name);
+                if comma <= name || comma > close { return false; }
+                if comma == close { name = close; }
+                else {
+                    if !at(&s, comma, b",") { return false; }
+                    name = next(&s, comma);
+                    if name <= comma || name > close { return false; }
+                }
+            }
+            begin = end(&s, semi);
+            p = next(&s, semi);
+        } else if opener(&s, p) { p = next(&s, closing(&s, p)); }
+        else { p = path; }
+        if p <= prior || p > s.len() { return false; }
+    }
+    if begin > s.len() { return false; }
+    let tail = method_bytes(&mut dst, &s[begin..s.len()]);
+    return tail;
+}
+
+// Ordinary builds omit postcondition code. Resolve a payload predicate
+// in both modules now, so a missing name cannot disappear in that mode.
+fn result_guard_arm(s: &[u8], source: usize, target: usize, kind: usize, tag: usize) -> usize {
+    let good = at(&s, tag, b"Ok");
+    let payload = result_payload(kind, good);
+    if payload == 0 || (!good && !at(&s, tag, b"Err")) { return s.len(); }
+    let open = next(&s, tag);
+    let binder = next(&s, open);
+    let close = next(&s, binder);
+    let arrow = next(&s, close);
+    let pred = next(&s, arrow);
+    if !at(&s, open, b"(") || !at(&s, close, b")") || !at(&s, arrow, b"=>") { return s.len(); }
+    if at(&s, pred, b"true") || at(&s, pred, b"false") {
+        if !at(&s, binder, b"_") && !ident(&s, binder) { return s.len(); }
+        return next(&s, pred);
+    }
+    let left = next(&s, pred);
+    let arg = next(&s, left);
+    let right = next(&s, arg);
+    if !ident(&s, pred) || !ident(&s, binder) || same_token(&s, binder, pred)
+        || !at(&s, left, b"(") || !same_token(&s, arg, binder) || !at(&s, right, b")") { return s.len(); }
+    let empty: [u64;1] = [0;1];
+    let model = spec_target(&empty[0..0], &s, source, pred);
+    if model >= s.len() || spec_target(&empty[0..0], &s, target, pred) != model
+        || param_type_in(&empty[0..0], &s, model, 0) != payload
+        || param_type_in(&empty[0..0], &s, model, 1) != 0
+        || result_type_in(&empty[0..0], &s, model) != 2 { return s.len(); }
+    return next(&s, right);
+}
+
+fn closed_postcondition(s: &[u8], source: usize, target: usize, clause: usize, semi: usize) -> bool {
+    if clause == semi { return true; }
+    if !at(&s, clause, b"ensures") { return false; }
+    let body = next(&s, clause);
+    if at(&s, body, b"true") || at(&s, body, b"false") { return next(&s, body) == semi; }
+    let result_name = next(&s, body);
+    let brace = next(&s, result_name);
+    if !at(&s, body, b"match") || !at(&s, result_name, b"result") || !at(&s, brace, b"{") { return false; }
+    let finish = closing(&s, brace);
+    let arrow = next(&s, closing(&s, next(&s, source)));
+    if !at(&s, arrow, b"->") || finish >= semi || next(&s, finish) != semi { return false; }
+    let empty: [u64;1] = [0;1];
+    let kind = type_code_in(&empty[0..0], &s, next(&s, arrow));
+    let first = next(&s, brace);
+    let comma = result_guard_arm(&s, source, target, kind, first);
+    if comma >= finish || !at(&s, comma, b",") { return false; }
+    let second = next(&s, comma);
+    if same_token(&s, first, second) { return false; }
+    let last = result_guard_arm(&s, source, target, kind, second);
+    return last == finish || (at(&s, last, b",") && next(&s, last) == finish);
+}
+
+// Accept a single visible obligation with one corresponding concrete
+// body. The method header, including the receiver loan, parameter names,
+// result and effects, must match token for token. Keep every contract.
+fn closed_method(s: &[u8], ty: usize, block: usize, decl: usize) -> bool {
+    if !at(&s, block, b"{") || !at(&s, decl, b"{") { return false; }
+    let actual = next(&s, block);
+    let signature = next(&s, decl);
+    let name = next(&s, signature);
+    let open = next(&s, name);
+    let loan = next(&s, open);
+    let mut receiver = next(&s, loan);
+    if at(&s, receiver, b"mut") { receiver = next(&s, receiver); }
+    if !at(&s, signature, b"fn") || !ident(&s, name) || !at(&s, open, b"(")
+        || !at(&s, loan, b"&") || !at(&s, receiver, b"self") { return false; }
+    let body = trait_find(&s, actual, b"{");
+    let finish = closing(&s, block);
+    if body >= finish || next(&s, closing(&s, body)) != finish { return false; }
+    let end_decl = closing(&s, decl);
+    let mut p = next(&s, closing(&s, open));
+    while p < end_decl && !at(&s, p, b";") && !at(&s, p, b"requires") && !at(&s, p, b"ensures")
+        decreases end_decl - p
+    {
+        if at(&s, p, b"{") { return false; }
+        let after = next(&s, p);
+        if after <= p { return false; }
+        p = after;
+    }
+    if p >= end_decl || !trait_matches(&s, ty, signature, p, actual, body) { return false; }
+    let semi = trait_find(&s, p, b";");
+    return semi < end_decl && next(&s, semi) == end_decl
+        && closed_postcondition(&s, name, next(&s, actual), p, semi);
+}
+
+// Every non-import use must be an implementation on a distinct local
+// record, in either the importing module or the trait provider. In
+// particular a generic bound cannot vanish with the declaration.
+fn closed_receivers(s: &[u8], first: usize, limit: usize, imported: usize, declared: usize,
+    file: usize, provider: usize) -> bool {
+    let name = next(&s, first);
+    let empty: [u64;1] = [0;1];
+    let mut p = skip(&s, 0);
+    let mut prior = s.len();
+    while p < s.len()
+        decreases s.len() - p
+    {
+        if p != imported && p != declared && same_token(&s, p, name) {
+            if prior < first || prior >= limit || !at(&s, prior, b"impl") { return false; }
+            let here = declaration_module(&empty[0..0], &s, prior);
+            if here != file && here != provider { return false; }
+            let keyword = next(&s, p);
+            let ty = next(&s, keyword);
+            if !at(&s, keyword, b"for") || !method_type(&s, ty, true)
+                || !closed_method(&s, ty, next(&s, ty), next(&s, declared)) { return false; }
+            let mut q = first;
+            while q < prior
+                decreases prior - q
+            {
+                let member = next(&s, q);
+                if at(&s, q, b"impl") && same_token(&s, member, name)
+                    && same_token(&s, next(&s, next(&s, member)), ty) { return false; }
+                let mut step = member;
+                if opener(&s, q) { step = next(&s, closing(&s, q)); }
+                if step <= q { return false; }
+                q = step;
+            }
+            if q != prior { return false; }
+        }
+        let after = next(&s, p);
+        if after <= p { return false; }
+        prior = p;
+        p = after;
+    }
+    return true;
+}
+
+// A whole-body match on a direct call needs a single owner for the
+// result until the selected arm returns. Introduce a reserved local
+// at the original evaluation point, before normal ownership checking.
+fn concrete_body(dst: &mut Vec<u8>, s: &[u8], ty: usize, stop: usize) -> bool uses alloc {
+    if ty > stop || stop > s.len() { return false; }
+    let block = next(&s, ty);
+    let body = trait_find(&s, next(&s, block), b"{");
+    let item = next(&s, body);
+    let callee = next(&s, item);
+    let open = next(&s, callee);
+    if at(&s, item, b"match") && ident(&s, callee) && at(&s, open, b"(") {
+        let brace = next(&s, closing(&s, open));
+        if at(&s, brace, b"{") && next(&s, closing(&s, brace)) == closing(&s, body)
+            && item > ty && callee < brace && brace < stop {
+            let prefix = method_bytes(&mut dst, &s[ty..item]);
+            if !prefix { return false; }
+            let bind = method_bytes(&mut dst, b"let __mk_subject = ");
+            if !bind { return false; }
+            let expression = method_bytes(&mut dst, &s[callee..brace]);
+            if !expression { return false; }
+            let select = method_bytes(&mut dst, b"; match __mk_subject ");
+            if !select { return false; }
+            let rest = method_bytes(&mut dst, &s[brace..stop]);
+            return rest;
+        }
+    }
+    let plain = method_bytes(&mut dst, &s[ty..stop]);
+    return plain;
+}
+
+// Emit concrete bodies once, preserving all intervening declarations.
+// On a companion pass emit only the signatures for that module.
+fn concrete_methods(dst: &mut Vec<u8>, s: &[u8], first: usize, limit: usize, decl: usize, file: usize) -> bool uses alloc {
+    let empty: [u64;1] = [0;1];
+    let name = next(&s, first);
+    let bodies = file == s.len();
+    let mut p = first;
+    let mut from = first;
+    while p < limit
+        decreases limit - p
+    {
+        let prior = p;
+        let member = next(&s, p);
+        if at(&s, p, b"impl") && same_token(&s, member, name) {
+            let ty = next(&s, next(&s, member));
+            let close = closing(&s, next(&s, ty));
+            let stop = end(&s, close);
+            if close >= limit || stop > limit || ty >= stop { return false; }
+            if bodies {
+                if from > p || p > s.len() { return false; }
+                let leading = method_bytes(&mut dst, &s[from..p]);
+                if !leading { return false; }
+                let header = method_bytes(&mut dst, b"impl ");
+                if !header { return false; }
+                let written = concrete_body(&mut dst, &s, ty, stop);
+                if !written { return false; }
+                from = stop;
+            } else if declaration_module(&empty[0..0], &s, p) == file {
+                let header = method_bytes(&mut dst, b"\nimpl ");
+                if !header { return false; }
+                let target = method_token(&mut dst, &s, ty);
+                if !target { return false; }
+                let finish = end(&s, closing(&s, decl));
+                if decl > finish || finish > s.len() { return false; }
+                let contract = method_bytes(&mut dst, &s[decl..finish]);
+                if !contract { return false; }
+                let newline = method_bytes(&mut dst, b"\n");
+                if !newline { return false; }
+            }
+            p = next(&s, close);
+        } else if opener(&s, p) { p = next(&s, closing(&s, p)); }
+        else { p = member; }
+        if p <= prior || p > limit { return false; }
+    }
+    if !bodies { return true; }
+    if from > limit || limit > s.len() { return false; }
+    let rest = method_bytes(&mut dst, &s[from..limit]);
+    return rest;
+}
+
+fn closed_import(s: &[u8], file: usize, name: usize) -> usize {
+    let mut p = next(&s, file);
+    while p < s.len() && at(&s, p, b"use")
+        decreases s.len() - p
+    {
+        let path = next(&s, p);
+        let sep = next(&s, path);
+        let item = next(&s, sep);
+        let semi = next(&s, item);
+        if !ident(&s, path) || !at(&s, sep, b"::") || !ident(&s, item) || !at(&s, semi, b";") { return s.len(); }
+        if same_token(&s, name, item) { return p; }
+        let after = next(&s, semi);
+        if after <= p { return s.len(); }
+        p = after;
+    }
+    return s.len();
+}
+
+// The imported trait may also have receivers in its provider. Each
+// receiver gets the original contract in its own defining module.
+fn closed_trait(s: &[u8], dst: &mut Vec<u8>) -> bool uses alloc {
+    let first = trait_site(&s, s.len(), true);
+    let empty: [u64;1] = [0;1];
+    let file = declaration_module(&empty[0..0], &s, first);
+    if file >= s.len() { return false; }
+    let name = next(&s, first);
+    if !ident(&s, name) { return false; }
+    let used = closed_import(&s, file, name);
+    if used >= first { return false; }
+    let path = next(&s, used);
+    let member = next(&s, next(&s, path));
+    let resume = next(&s, next(&s, member));
+    let base = trait_site(&s, path, false);
+    let declared = next(&s, next(&s, base));
+    if base <= first || base >= s.len() || !same_token(&s, name, declared) || resume > first { return false; }
+    let decl = next(&s, declared);
+    if !at(&s, decl, b"{") { return false; }
+    let finish = closing(&s, decl);
+    if finish >= s.len() { return false; }
+    let stop = end(&s, finish);
+    let provider = section_named(&empty[0..0], &s, path, b"file");
+    let insert = trait_destination(&s, path, file, next(&s, decl), finish);
+    if provider >= s.len() || insert <= first || insert >= s.len() || (insert >= base && insert < stop)
+        || first > s.len() || base > stop || stop > s.len() { return false; }
+    let mut limit = base;
+    if insert < base { limit = insert; }
+    if !closed_receivers(&s, first, limit, member, declared, file, provider) || !acyclic(&s) { return false; }
+    let leading = method_bytes(&mut dst, &s[0..used]);
+    if !leading { return false; }
+    let prior = method_bytes(&mut dst, &s[resume..first]);
+    if !prior { return false; }
+    let bodies = concrete_methods(&mut dst, &s, first, limit, decl, s.len());
+    if !bodies { return false; }
+    let mut from = stop;
+    if base < insert {
+        let local = concrete_methods(&mut dst, &s, first, limit, decl, provider);
+        if !local { return false; }
+        let between = method_bytes(&mut dst, &s[stop..insert]);
+        if !between { return false; }
+        from = insert;
+    }
+    let imported = concrete_methods(&mut dst, &s, first, limit, decl, file);
+    if !imported { return false; }
+    if insert < base {
+        let between = method_bytes(&mut dst, &s[insert..base]);
+        if !between { return false; }
+        let local = concrete_methods(&mut dst, &s, first, limit, decl, provider);
+        if !local { return false; }
+    }
+    let rest = method_bytes(&mut dst, &s[from..s.len()]);
+    return rest;
+}
+
+// A shared loan of a Copy record with word fields may be read by value
+// when both arguments only occur as bases of field projections. Keep
+// the executable and the model as independent, fully checked bodies.
+fn order_reads(s: &[u8], open: usize, model: bool) -> bool {
+    if open >= s.len() || !at(&s, open, b"{") { return false; }
+    let limit = closing(&s, open);
+    let mut p = next(&s, open);
+    if p >= limit || limit >= s.len() { return false; }
+    while p < limit
+        decreases limit - p
+    {
+        let prior = p;
+        let left = (model && at(&s, p, b"a")) || (!model && at(&s, p, b"self"));
+        let right = (model && at(&s, p, b"b")) || (!model && at(&s, p, b"other"));
+        if left || right {
+            let dot = next(&s, p);
+            let member = next(&s, dot);
+            if !at(&s, dot, b".") || !ident(&s, member) || at(&s, next(&s, member), b"(") { return false; }
+            p = next(&s, member);
+        } else {
+            if !at(&s, p, b"(") && !at(&s, p, b")") && !at(&s, p, b"<") && !at(&s, p, b"<=")
+                && !at(&s, p, b">") && !at(&s, p, b">=") && !at(&s, p, b"==") && !at(&s, p, b"!=")
+                && !at(&s, p, b"&&") && !at(&s, p, b"||") { return false; }
+            p = next(&s, p);
+        }
+        if p <= prior { return false; }
+    }
+    return p == limit;
+}
+
+// Match a closed total-order signature. All names in its contracts
+// refer to parameters, the result or the trait's own pure operation.
+// Moving such a contract cannot capture a free name in the receiver.
+fn order_header(s: &[u8], first: usize, pattern: &[u8]) -> usize {
+    let mut p = first;
+    let mut q: usize = 0;
+    while q < pattern.len()
+        decreases pattern.len() - q
+    {
+        let stop = end(&pattern, q);
+        if q > stop || stop > pattern.len() { return 0; }
+        if p >= s.len() || !at(&s, p, &pattern[q..stop]) { return 0; }
+        let follow = next(&pattern, q);
+        let step = next(&s, p);
+        if follow <= q || step <= p { return 0; }
+        p = step;
+        q = follow;
+    }
+    return p;
+}
+
+fn order_record(s: &[u8], ty: usize, first: usize) -> usize {
+    let empty: [u64; 1] = [0; 1];
+    let name = order_header(&s, first, b"#[derive(Copy)] pub struct");
+    let code = type_code_in(&empty[0..0], &s, ty);
+    if name == 0 || name >= s.len() || !same_token(&s, name, ty) || !same_module(&empty[0..0], &s, name, ty)
+        || code < 100 || code - 100 != name || !scalar_record(&s, code) { return 0; }
+    let block = next(&s, name);
+    if !at(&s, block, b"{") { return 0; }
+    let finish = closing(&s, block);
+    if finish >= s.len() { return 0; }
+    let mut p = next(&s, block);
+    while p < finish
+        decreases finish - p
+    {
+        let member = next(&s, p);
+        let colon = next(&s, member);
+        let word = next(&s, colon);
+        let comma = next(&s, word);
+        if !at(&s, p, b"pub") || !ident(&s, member) || !at(&s, colon, b":")
+            || scalar_word(&s, word) == 0 || !at(&s, comma, b",") { return 0; }
+        let step = next(&s, comma);
+        if step <= p { return 0; }
+        p = step;
+    }
+    if p != finish { return 0; }
+    return next(&s, finish);
+}
+
+// This path specializes one imported interface and one local record.
+// Reject every other use of the trait, including hidden generic bounds.
+// The general method path remains separate.
+fn order_scope(s: &[u8], first: usize, imported: usize, declared: usize, ty: usize, file: usize) -> bool {
+    let empty: [u64; 1] = [0; 1];
+    let name = next(&s, first);
+    let mut p = skip(&s, 0);
+    while p < s.len()
+        decreases s.len() - p
+    {
+        if same_token(&s, p, name) && p != name && p != imported && p != declared { return false; }
+        if at(&s, p, b"impl") && p != first { return false; }
+        if same_token(&s, p, ty) && at(&s, next(&s, p), b"::") {
+            let receiver = declaration_module(&empty[0..0], &s, p);
+            let method = next(&s, next(&s, p));
+            if p < first || receiver >= s.len() || !same_token(&s, receiver, file)
+                || !at(&s, method, b"at_most") || !at(&s, next(&s, method), b"(") { return false; }
+        }
+        let step = next(&s, p);
+        if step <= p { return false; }
+        p = step;
+    }
+    return true;
+}
+
+// Only value examples may follow the specialized declarations.
+// A bare Self outside its implementation has no owner. Reject it
+// before using the value-level argument writer for examples.
+fn order_examples(s: &[u8], start: usize, ty: usize) -> bool {
+    let mut p = start;
+    while p < s.len()
+        decreases s.len() - p
+    {
+        if !at(&s, p, b"example") { return false; }
+        let item = next(&s, p);
+        let sep = next(&s, item);
+        let name = next(&s, sep);
+        let open = next(&s, name);
+        if !same_token(&s, ty, item) || !at(&s, sep, b"::") || !at(&s, name, b"at_most")
+            || !at(&s, open, b"(") { return false; }
+        let close = closing(&s, open);
+        if close >= s.len() { return false; }
+        let mut q = next(&s, open);
+        while q < close
+            decreases close - q
+        {
+            if at(&s, q, b"self") || at(&s, q, b"Self") || at(&s, q, b"#") || at(&s, q, b";")
+                || at(&s, q, b"::") || at(&s, q, b"(") || at(&s, q, b"&") { return false; }
+            let step = next(&s, q);
+            if step <= q { return false; }
+            q = step;
+        }
+        let op = next(&s, close);
+        let flag = next(&s, op);
+        let semi = next(&s, flag);
+        if q != close || (!at(&s, op, b"==") && !at(&s, op, b"!="))
+            || (!at(&s, flag, b"true") && !at(&s, flag, b"false")) || !at(&s, semi, b";") { return false; }
+        let step = next(&s, semi);
+        if step <= p { return false; }
+        p = step;
+    }
+    return p == s.len();
+}
+
+// A record or a record selected by one scalar index. The index may
+// itself read a scalar from a named table, as in keys[order[i]].
+// Keep calls, arithmetic and additional projections out of this path.
+// The ordinary type checker resolves all names, types and loans.
+fn order_last(s: &[u8], name: usize) -> usize {
+    if !ident(&s, name) { return s.len(); }
+    let open: usize = next(&s, name);
+    if !at(&s, open, b"[") { return name; }
+    let index: usize = next(&s, open);
+    if !ident(&s, index) && number_type(&s, index) == 0 { return s.len(); }
+    let mut close: usize = next(&s, index);
+    if at(&s, close, b"[") {
+        let slot: usize = next(&s, close);
+        let stop: usize = next(&s, slot);
+        if !ident(&s, index) || (!ident(&s, slot) && number_type(&s, slot) == 0)
+            || !at(&s, stop, b"]") || closing(&s, close) != stop { return s.len(); }
+        close = next(&s, stop);
+    }
+    if !at(&s, close, b"]") || closing(&s, open) != close { return s.len(); }
+    return close;
+}
+
+// A unique imported order for a local Copy record has a pure shared
+// binary operation. Evaluate each place once in receiver-first order.
+// Both reads, with their original indices, go into the checked call.
+// No mutable or escaping borrow is translated by this path.
+fn order_calls(dst: &mut Vec<u8>, s: &[u8], ty: usize, file: usize, begin: usize, limit: usize) -> bool uses alloc {
+    if begin > limit || limit > s.len() { return false; }
+    let empty: [u64; 1] = [0; 1];
+    let mut first: usize = begin;
+    let mut p: usize = begin;
+    let mut chained: bool = false;
+    while p < limit
+        invariant first <= p
+        decreases limit - p
+    {
+        let prior: usize = p;
+        let last: usize = order_last(&s, p);
+        let dot: usize = next(&s, last);
+        let method: usize = next(&s, dot);
+        let open: usize = next(&s, method);
+        if last < limit && at(&s, dot, b".") && at(&s, method, b"at_most") && at(&s, open, b"(") {
+            let module: usize = declaration_module(&empty[0..0], &s, p);
+            if chained || module >= s.len() || !same_token(&s, module, file) { return false; }
+            let marker: usize = next(&s, open);
+            let argument: usize = next(&s, marker);
+            let tail: usize = order_last(&s, argument);
+            let close: usize = next(&s, tail);
+            if !at(&s, marker, b"&") || at(&s, argument, b"mut") || close >= limit
+                || !at(&s, close, b")") || closing(&s, open) != close { return false; }
+            let left: usize = end(&s, last);
+            let right: usize = end(&s, tail);
+            if prior >= left || left > dot || left > s.len()
+                || argument >= right || right > close || close >= s.len() { return false; }
+            let lead: bool = trait_code(&mut dst, &s, ty, file, first, prior, false, false);
+            if !lead { return false; }
+            let target: bool = method_name(&mut dst, &s, ty, method);
+            if !target { return false; }
+            let start: bool = method_bytes(&mut dst, b"(");
+            if !start { return false; }
+            let receiver: bool = method_bytes(&mut dst, &s[prior..left]);
+            if !receiver { return false; }
+            let comma: bool = method_bytes(&mut dst, b", ");
+            if !comma { return false; }
+            let other: bool = method_bytes(&mut dst, &s[argument..right]);
+            if !other { return false; }
+            let finish: bool = method_bytes(&mut dst, b") ");
+            if !finish { return false; }
+            p = next(&s, close);
+            first = p;
+            chained = false;
+        } else {
+            chained = at(&s, p, b".") || at(&s, p, b"::");
+            p = next(&s, p);
+        }
+        if p <= prior || p > limit { return false; }
+    }
+    let rest: bool = trait_code(&mut dst, &s, ty, file, first, limit, false, false);
+    return rest;
+}
+
+fn order_trait(s: &[u8], dst: &mut Vec<u8>) -> bool uses alloc {
+    let empty: [u64; 1] = [0; 1];
+    let first = trait_site(&s, s.len(), true);
+    if first >= s.len() { return false; }
+    let file = declaration_module(&empty[0..0], &s, first);
+    let name = next(&s, first);
+    let keyword = next(&s, name);
+    let ty = next(&s, keyword);
+    let block = next(&s, ty);
+    if file >= s.len() || !ident(&s, name) || !at(&s, keyword, b"for") || !ident(&s, ty) || !at(&s, block, b"{") { return false; }
+    let used = closed_import(&s, file, name);
+    if used >= first { return false; }
+    let path = next(&s, used);
+    let member = next(&s, next(&s, path));
+    let resume = next(&s, next(&s, member));
+    if resume > first || same_token(&s, path, file) || !acyclic(&s) { return false; }
+    let provider = section_named(&empty[0..0], &s, path, b"file");
+    let base = trait_site(&s, path, false);
+    let declared = next(&s, next(&s, base));
+    let decl = next(&s, declared);
+    let target = section_named(&empty[0..0], &s, file, b"spec");
+    if provider >= s.len() || base <= first || base >= s.len() || !same_token(&s, declared, name)
+        || target <= base || target >= s.len() || !order_scope(&s, first, member, declared, ty, file) { return false; }
+    let stop = order_header(&s, decl,
+        b"{ spec fn le(a: Self, b: Self) -> bool; fn at_most(&self, other: &Self) -> bool ensures result == Self::le(self, other); lemma le_total(a: Self, b: Self) ensures Self::le(a, b) || Self::le(b, a); lemma le_trans(a: Self, b: Self, c: Self) requires Self::le(a, b) && Self::le(b, c) ensures Self::le(a, c); }");
+    if stop == 0 || !at(&s, stop, b"#") || !at(&s, next(&s, stop), b"spec") || next(&s, next(&s, stop)) != target { return false; }
+    let insert = order_record(&s, ty, next(&s, target));
+    if insert == 0 || stop > insert || insert > s.len() || !order_examples(&s, insert, ty) { return false; }
+    let left = trait_find(&s, next(&s, block), b"{");
+    if !order_reads(&s, left, true) { return false; }
+    let right = trait_find(&s, next(&s, closing(&s, left)), b"{");
+    if !order_reads(&s, right, false) { return false; }
+    let after = next(&s, closing(&s, block));
+    if after <= first || after > base { return false; }
+    let leading = method_bytes(&mut dst, &s[0..used]);
+    if !leading { return false; }
+    let prior = method_bytes(&mut dst, &s[resume..first]);
+    if !prior { return false; }
+    let mut specs: Vec<u8> = vec_new();
+    let mut proofs: Vec<u8> = vec_new();
+    let ok = trait_members(&s, ty, file, decl, block, &mut dst, &mut specs, &mut proofs);
+    if !ok || proofs.len() == 0 { return false; }
+    let calls = order_calls(&mut dst, &s, ty, file, after, base);
+    if !calls { return false; }
+    let record = method_bytes(&mut dst, &s[stop..insert]);
+    if !record { return false; }
+    let signatures = method_bytes(&mut dst, &specs);
+    if !signatures { return false; }
+    let examples = trait_code(&mut dst, &s, ty, file, insert, s.len(), false, true);
+    if !examples { return false; }
+    let tag = method_bytes(&mut dst, b"\n#proof ");
+    if !tag { return false; }
+    let module = method_token(&mut dst, &s, file);
+    if !module { return false; }
+    let terms = method_bytes(&mut dst, &proofs);
+    if !terms { return false; }
+    let newline = method_bytes(&mut dst, b"\n");
+    return newline;
+}
+
 fn compile_methods(s: &[u8], checked: bool, legacy: bool) -> u8 uses io, alloc
     ensures result == 0 || result == 1
 {
@@ -4692,6 +5348,23 @@ fn compile_methods(s: &[u8], checked: bool, legacy: bool) -> u8 uses io, alloc
     let mut out: Vec<u8> = vec_new();
     let first = trait_site(&s, s.len(), true);
     if first < s.len() && at(&s, next(&s, next(&s, first)), b"for") {
+        let ty = next(&s, next(&s, next(&s, first)));
+        if scalar_word(&s, ty) == 0 {
+            let mut flat: Vec<u8> = vec_new();
+            let normalized = flat_imports(&s, &mut flat);
+            if normalized {
+                let mut ordered: Vec<u8> = vec_new();
+                let recognized = order_trait(&flat, &mut ordered);
+                if recognized { return compile_source(&ordered, checked, legacy); }
+                let mut lowered: Vec<u8> = vec_new();
+                let closed = closed_trait(&flat, &mut lowered);
+                if closed {
+                    let methods = expand_methods(&lowered, &mut out);
+                    if !methods { return 1; }
+                    return compile_receivers(&out, checked, legacy);
+                }
+            }
+        }
         let static_dispatch = trait_expand(&s, first, &mut out);
         if !static_dispatch { return 1; }
         return compile_source(&out, checked, legacy);
@@ -4699,6 +5372,347 @@ fn compile_methods(s: &[u8], checked: bool, legacy: bool) -> u8 uses io, alloc
     let expanded = expand_methods(&s, &mut out);
     if !expanded { return 1; }
     compile_receivers(&out, checked, legacy)
+}
+
+// One demand-driven scalar instance in a linked module. Its producer
+// returns a vector result and the final argument carries the element.
+// Check the original headers and all uses before erasing any bounds.
+fn element_parameter(s: &[u8], name: usize) -> usize {
+    let angle = next(&s, name);
+    let ty = next(&s, angle);
+    if !at(&s, angle, b"<") || !formal(&s, ty) || same_token(&s, ty, name) { return s.len(); }
+    let mut close = next(&s, ty);
+    if at(&s, close, b":") {
+        let bound = next(&s, close);
+        if !at(&s, bound, b"Copy") { return s.len(); }
+        close = next(&s, bound);
+    }
+    if !at(&s, close, b">") || !at(&s, next(&s, close), b"(") { return s.len(); }
+    return ty;
+}
+
+fn element_open(s: &[u8], ty: usize) -> usize {
+    let mut close = next(&s, ty);
+    if at(&s, close, b":") { close = next(&s, next(&s, close)); }
+    return next(&s, close);
+}
+
+// A braced result match in an interface contract is not an item body.
+fn element_finish(s: &[u8], name: usize, companion: bool) -> usize {
+    let ty = element_parameter(&s, name);
+    if ty >= s.len() { return s.len(); }
+    let mut p = next(&s, closing(&s, element_open(&s, ty)));
+    while p < s.len()
+        decreases s.len() - p
+    {
+        let prior = p;
+        if at(&s, p, b"#") || at(&s, p, b"fn") || at(&s, p, b"lemma") { return s.len(); }
+        if at(&s, p, b";") {
+            if !companion { return s.len(); }
+            return p;
+        }
+        if at(&s, p, b"{") {
+            if companion { return s.len(); }
+            return closing(&s, p);
+        }
+        if at(&s, p, b"match") {
+            let value = next(&s, p);
+            let brace = next(&s, value);
+            if !at(&s, value, b"result") || !at(&s, brace, b"{") { return s.len(); }
+            p = closing(&s, brace);
+        }
+        p = next(&s, p);
+        if p <= prior { return s.len(); }
+    }
+    return s.len();
+}
+
+fn element_source(s: &[u8], name: usize) -> usize {
+    let ty = element_parameter(&s, name);
+    if ty >= s.len() { return s.len(); }
+    let open = element_open(&s, ty);
+    let close = closing(&s, open);
+    let mut p = next(&s, open);
+    while p < close && close < s.len()
+        decreases close - p
+    {
+        let step = next(&s, p);
+        let item = next(&s, step);
+        if ident(&s, p) && at(&s, step, b":") && same_token(&s, item, ty)
+            && next(&s, item) == close { return p; }
+        if step <= p { return s.len(); }
+        p = step;
+    }
+    return s.len();
+}
+
+// This initial subset requires the same source signature on both
+// sides. Substitution alone could mask a mismatched concrete argument.
+fn element_result(s: &[u8], start: usize, ty: usize) -> usize {
+    if !at(&s, start, b"Result") || !at(&s, next(&s, start), b"<") { return s.len(); }
+    let vector = next(&s, next(&s, start));
+    let open = next(&s, vector);
+    let arg = next(&s, open);
+    if !at(&s, vector, b"Vec") || !at(&s, open, b"<") || !same_token(&s, arg, ty) { return s.len(); }
+    let close = next(&s, arg);
+    let comma = next(&s, close);
+    let error = next(&s, comma);
+    let stop = next(&s, error);
+    if !at(&s, close, b">") || !at(&s, comma, b",") || !ident(&s, error) || !at(&s, stop, b">") { return s.len(); }
+    return stop;
+}
+
+fn element_interface(s: &[u8], name: usize, declaration: usize) -> bool {
+    let ty = element_parameter(&s, name);
+    if ty >= s.len() || !at(&s, next(&s, ty), b":") { return false; }
+    let arrow = next(&s, closing(&s, element_open(&s, ty)));
+    if !at(&s, arrow, b"->") { return false; }
+    let stop = element_result(&s, next(&s, arrow), ty);
+    if stop >= s.len() { return false; }
+    let mut p = name;
+    let mut q = declaration;
+    while p < s.len() && p <= stop
+        decreases s.len() - p
+    {
+        if q >= s.len() || !same_token(&s, p, q) { return false; }
+        let step = next(&s, p);
+        if step <= p { return false; }
+        p = step;
+        q = next(&s, q);
+    }
+    return true;
+}
+
+// Positions 0..3 identify the producer, its public interface, an
+// optional private callee, and an optional lemma respectively. Entry
+// four holds the unique declaring module. All positions exceed zero.
+fn element_items(s: &[u8], target: usize, ids: &mut [u64; 5]) -> bool {
+    let mut frame: usize = 0;
+    let mut module = s.len();
+    let mut p = skip(&s, 0);
+    while p < s.len()
+        decreases s.len() - p
+    {
+        let before = p;
+        let name = next(&s, p);
+        if at(&s, p, b"#") && !at(&s, name, b"[") {
+            if at(&s, name, b"file") { frame = 1; }
+            else if at(&s, name, b"spec") { frame = 2; }
+            else if at(&s, name, b"proof") { frame = 3; }
+            else { return false; }
+            module = next(&s, name);
+            if !ident(&s, module) { return false; }
+        }
+        if (at(&s, p, b"fn") || at(&s, p, b"lemma")) && at(&s, next(&s, name), b"<") {
+            let ty = element_parameter(&s, name);
+            if frame == 0 || ty >= s.len() || !ident(&s, name) || element_source(&s, name) >= s.len() { return false; }
+            if ids[4] == 0 { ids[4] = module as u64; }
+            if !same_token(&s, module, ids[4] as usize) { return false; }
+            let mut slot: usize = 0;
+            if at(&s, next(&s, ty), b":") {
+                if !at(&s, p, b"fn") || !same_token(&s, name, target) || frame > 2 { return false; }
+                if frame == 2 { slot = 1; }
+            } else if at(&s, p, b"lemma") && frame == 3 { slot = 3; }
+            else if at(&s, p, b"fn") && frame == 1 { slot = 2; }
+            else { return false; }
+            if ids[slot] != 0 { return false; }
+            ids[slot] = name as u64;
+            p = element_finish(&s, name, slot == 1);
+            if p >= s.len() { return false; }
+        } else if at(&s, p, b"{") {
+            p = closing(&s, p);
+            if p >= s.len() { return false; }
+        }
+        p = next(&s, p);
+        if p <= before { return false; }
+    }
+    if ids[0] == 0 || ids[1] == 0 || (ids[2] == 0 && ids[3] != 0) { return false; }
+    if ids[2] != 0 && same_token(&s, target, ids[2] as usize) { return false; }
+    if ids[3] != 0 && (same_token(&s, target, ids[3] as usize)
+        || same_token(&s, ids[2] as usize, ids[3] as usize)) { return false; }
+    return element_interface(&s, ids[0] as usize, ids[1] as usize);
+}
+
+// Only an immediately assigned, explicitly typed result creates an
+// initial demand. This frontend has a complete proof view for i64.
+// Reject implicit defaults and competing concrete demands.
+fn element_demand(s: &[u8], decl: usize, target: usize) -> usize {
+    let key = next(&s, decl);
+    let colon = next(&s, key);
+    if !ident(&s, key) || !at(&s, colon, b":") { return s.len(); }
+    let output = next(&s, colon);
+    if !at(&s, output, b"Result") { return s.len(); }
+    let actual = next(&s, next(&s, next(&s, next(&s, output))));
+    if !at(&s, actual, b"i64") { return s.len(); }
+    let finish = element_result(&s, output, actual);
+    if finish >= s.len() { return s.len(); }
+    let eq = next(&s, finish);
+    let call = next(&s, eq);
+    let open = next(&s, call);
+    if !at(&s, eq, b"=") || !same_token(&s, call, target) || !at(&s, open, b"(")
+        || !at(&s, next(&s, closing(&s, open)), b";") { return s.len(); }
+    return call;
+}
+
+// The trailing argument must be the enclosing instance's element,
+// or, for a lemma, a previously declared proof copy of that element.
+fn element_passed(s: &[u8], call: usize, source: usize, saved: usize) -> bool {
+    let open = next(&s, call);
+    if !at(&s, open, b"(") { return false; }
+    let close = closing(&s, open);
+    let mut p = next(&s, open);
+    while p < close && close < s.len()
+        decreases close - p
+    {
+        let sep = boundary(&s, p, close);
+        if sep == close {
+            if !ident(&s, p) || next(&s, p) != close { return false; }
+            return same_token(&s, p, source) || (saved < call && same_token(&s, p, saved));
+        }
+        if sep <= p || !at(&s, sep, b",") { return false; }
+        let step = next(&s, sep);
+        if step <= p { return false; }
+        p = step;
+    }
+    return false;
+}
+
+fn element_copy(s: &[u8], p: usize, source: usize) -> usize {
+    let keyword = next(&s, p);
+    let key = next(&s, keyword);
+    let eq = next(&s, key);
+    let value = next(&s, eq);
+    if !at(&s, keyword, b"let") || !ident(&s, key) || !at(&s, eq, b"=")
+        || !same_token(&s, value, source) || !at(&s, next(&s, value), b";") { return s.len(); }
+    return key;
+}
+
+// All occurrences must resolve to this module and this acyclic chain.
+// The expanded program still undergoes normal lookup, type, loan,
+// contract, proof and effect checking. Do not hide another overload.
+fn element_calls(s: &[u8], ids: &[u64]) -> usize {
+    if ids.len() != 5 { return s.len(); }
+    let target = ids[0] as usize;
+    let declaration = ids[1] as usize;
+    let callee = ids[2] as usize;
+    let law = ids[3] as usize;
+    let mut imported = s.len();
+    let mut direct = s.len();
+    let mut actual = s.len();
+    let mut root = true;
+    let mut owner: usize = 0;
+    let mut finish: usize = 0;
+    let mut source = s.len();
+    let mut saved = s.len();
+    let mut invoked = callee == 0;
+    let mut proved = law == 0;
+    let mut p = skip(&s, 0);
+    while p < s.len()
+        decreases s.len() - p
+    {
+        let step = next(&s, p);
+        if step <= p { return s.len(); }
+        if p >= finish { owner = 0; }
+        if at(&s, p, b"#") && !at(&s, step, b"[") { root = false; }
+        if root && at(&s, p, b"use") && same_token(&s, step, ids[4] as usize) {
+            let member = next(&s, next(&s, step));
+            if same_token(&s, member, target) {
+                if imported < s.len() || !at(&s, next(&s, step), b"::")
+                    || !at(&s, next(&s, member), b";") { return s.len(); }
+                imported = member;
+            }
+        }
+        if root && at(&s, p, b"let") && imported < p {
+            direct = element_demand(&s, p, target);
+            if direct < s.len() {
+                let output = next(&s, next(&s, step));
+                actual = next(&s, next(&s, next(&s, next(&s, output))));
+            }
+        }
+        if p == target || (callee != 0 && p == callee) {
+            owner = p;
+            source = element_source(&s, p);
+            finish = element_finish(&s, p, false);
+            if source >= finish || finish >= s.len() { return s.len(); }
+        } else if same_token(&s, p, target) {
+            if p != imported && p != direct && p != declaration { return s.len(); }
+        } else if callee != 0 && same_token(&s, p, callee) {
+            if owner != target || !element_passed(&s, p, source, s.len()) { return s.len(); }
+            invoked = true;
+        } else if law != 0 && p != law && same_token(&s, p, law) {
+            if owner != callee || !element_passed(&s, p, source, saved) { return s.len(); }
+            proved = true;
+        } else if callee != 0 && owner == callee && at(&s, p, b"ghost") {
+            if saved < s.len() { return s.len(); }
+            saved = element_copy(&s, p, source);
+            if saved >= s.len() { return s.len(); }
+        }
+        p = step;
+    }
+    if !invoked || !proved { return s.len(); }
+    return actual;
+}
+
+// Only the final scalar parameter and elements of Vec or Seq bind
+// this formal. Reject all other occurrences. Outside the removed
+// parameter lists and rewritten type tokens, copy every source byte.
+fn element_rewrite(s: &[u8], ids: &[u64], actual: usize, dst: &mut Vec<u8>) -> bool uses alloc {
+    if ids.len() != 5 || !at(&s, actual, b"i64") { return false; }
+    let target = ids[0] as usize;
+    let declaration = ids[1] as usize;
+    let callee = ids[2] as usize;
+    let law = ids[3] as usize;
+    let mut p = skip(&s, 0);
+    let mut from: usize = 0;
+    let mut prior = s.len();
+    let mut previous = s.len();
+    let mut ty = s.len();
+    let mut scalar = s.len();
+    let mut finish: usize = 0;
+    while p < s.len()
+        decreases s.len() - p
+    {
+        let mut step = next(&s, p);
+        if p == target || p == declaration || (callee != 0 && p == callee)
+            || (law != 0 && p == law) {
+            if p < finish { return false; }
+            ty = element_parameter(&s, p);
+            scalar = next(&s, next(&s, element_source(&s, p)));
+            finish = element_finish(&s, p, p == declaration);
+            let stop = end(&s, p);
+            if stop < from || stop >= s.len() || ty >= finish || scalar >= finish || finish >= s.len() { return false; }
+            let prefix = method_bytes(&mut dst, &s[from..stop]);
+            if !prefix { return false; }
+            step = element_open(&s, ty);
+            from = step;
+        } else if p < finish && same_token(&s, p, ty) {
+            if p != scalar && (!at(&s, previous, b"<") || !at(&s, step, b">")
+                || (!at(&s, prior, b"Vec") && !at(&s, prior, b"Seq"))) { return false; }
+            if from > p { return false; }
+            let before = method_bytes(&mut dst, &s[from..p]);
+            if !before { return false; }
+            let word = method_token(&mut dst, &s, actual);
+            if !word { return false; }
+            from = end(&s, p);
+        }
+        if step <= p { return false; }
+        prior = previous;
+        previous = p;
+        p = step;
+    }
+    if from > s.len() { return false; }
+    let suffix = method_bytes(&mut dst, &s[from..s.len()]);
+    return suffix;
+}
+
+fn specialize_elements(s: &[u8], head: usize, dst: &mut Vec<u8>) -> bool uses alloc {
+    let mut ids: [u64; 5] = [0u64; 5];
+    let scanned = element_items(&s, next(&s, head), &mut ids);
+    if !scanned { return false; }
+    let actual = element_calls(&s, &ids[0..5]);
+    if actual >= s.len() { return false; }
+    let written = element_rewrite(&s, &ids[0..5], actual, &mut dst);
+    return written;
 }
 
 // Resolve a single closed specialization of a nominal record. The
@@ -4713,6 +5727,10 @@ fn generic_site(s: &[u8], decl: usize) -> usize {
         if q <= p { return s.len(); }
         if decl == s.len() {
             if s[p] == 115 && at(&s, p, b"struct") && at(&s, next(&s, q), b"<") { return q; }
+            if s[p] == 102 && at(&s, p, b"fn") && at(&s, next(&s, q), b"<") {
+                let ty = element_parameter(&s, q);
+                if ty < s.len() && at(&s, next(&s, ty), b":") { return p; }
+            }
         } else if s[p] == 105 && at(&s, p, b"impl") && same_token(&s, q, decl) { return q; }
         p = q;
     }
@@ -4874,6 +5892,14 @@ fn compile_specialized(s: &[u8], checked: bool, legacy: bool) -> u8 uses io, all
     if decl >= s.len() { return compile_methods(&s, checked, legacy); }
     if legacy || !valid_source(&s) { return 1; }
     let mut stream: Vec<u8> = vec_new();
+    if at(&s, decl, b"fn") {
+        let complete = specialize_elements(&s, decl, &mut stream);
+        if !complete {
+            let stopped = rejected(&s, decl);
+            return 1;
+        }
+        return compile_methods(&stream, checked, legacy);
+    }
     let expanded = specialize(&s, decl, &mut stream);
     if !expanded { return 1; }
     compile_methods(&stream, checked, legacy)
@@ -4888,6 +5914,42 @@ fn compile_mode(s: &[u8], checked: bool) -> u8 {
     return compile_specialized(&s, checked, false);
 }
 
+// Bind or release the private spelling of one embedded function.
+fn magnitude_name(s: &[u8], name: usize, bind: bool, body: bool) uses io {
+    if bind { print_str("#define "); } else { print_str("#undef "); }
+    if body { print_str("body_"); } else { print_str("f_"); }
+    if !at(&s, name, b"main") { print_uint(name as u64); print_str("_"); }
+    token(&s, name);
+    if bind {
+        if body { print_str(" mk_body_"); } else { print_str(" mk_"); }
+        token(&s, name);
+    }
+    print_str("\n");
+}
+
+// The position after one item of an embedded source, or 0 for a refusal.
+// Shared arithmetic sources may declare private scalar constants, which
+// have no function symbol. Translation checks each declaration.
+fn magnitude_item(s: &[u8], first: usize, bind: bool) -> usize uses io {
+    if at(&s, first, b"const") {
+        let semi = local_end(&s, first);
+        if !at(&s, semi, b";") { return 0; }
+        return next(&s, semi);
+    }
+    let mut head = first;
+    if at(&s, first, b"pub") { head = next(&s, first); }
+    let name: usize = next(&s, head);
+    if !at(&s, head, b"fn") || !ident(&s, name) { return 0; }
+    magnitude_name(&s, name, bind, false);
+    // A checked inline contract also emits a private implementation.
+    // User source can have the same name at the same byte offset.
+    let clause = clauses_start(&s, name);
+    if at(&s, clause, b"requires") || at(&s, clause, b"ensures") || at(&s, clause, b"decreases") {
+        magnitude_name(&s, name, bind, true);
+    }
+    return next(&s, closing(&s, body_start(&s, name)));
+}
+
 // Compile the arithmetic library through the same translation as its users.
 // Isolate the private names for this pass, including its empty entry point.
 fn magnitude_names(s: &[u8], bind: bool) -> bool uses io {
@@ -4895,15 +5957,7 @@ fn magnitude_names(s: &[u8], bind: bool) -> bool uses io {
     while p < s.len()
         decreases s.len() - p
     {
-        let name: usize = next(&s, p);
-        if !at(&s, p, b"fn") || !ident(&s, name) { return false; }
-        if bind { print_str("#define "); } else { print_str("#undef "); }
-        print_str("f_");
-        if !at(&s, name, b"main") { print_uint(name as u64); print_str("_"); }
-        token(&s, name);
-        if bind { print_str(" mk_"); token(&s, name); }
-        print_str("\n");
-        let step: usize = next(&s, closing(&s, body_start(&s, name)));
+        let step: usize = magnitude_item(&s, p, bind);
         if step <= p { return false; }
         p = step;
     }
@@ -5200,7 +6254,9 @@ fn failed_translation() -> u8
 }
 
 fn compile_source(s: &[u8], checked: bool, legacy: bool) -> u8 {
-    if !valid_source(&s) || !supported_numbers(&s) {
+    let mut numbers: u8 = 0;
+    if valid_source(&s) { numbers = supported_numbers(&s); }
+    if numbers == 0 {
         eprint_bytes(b"makoto-seed: invalid token, comment or string\n");
         return 1;
     }
@@ -5221,10 +6277,18 @@ fn compile_source(s: &[u8], checked: bool, legacy: bool) -> u8 {
         count += 1;
     }
     let lookup = needs_builtin(&s, b"env_lookup");
-    let math: bool = lookup || needs_math(&s);
+    let finite_ops = numbers == 3 || (numbers == 2 && needs_builtin(&s, b"f64_abs"));
+    // std/binary64.mkt checks its result contract in both compiler modes.
+    let math: bool = lookup || finite_ops || needs_math(&s);
     if math { print_str("#define MAKOTO_MODEL_INTEGER 1\n"); }
     let net = needs_net(&s, false);
     runtime(net, legacy, net && needs_net(&s, true));
+    if numbers >= 2 { print_str("typedef struct { m_u64 bits; } m_f64;\n"); }
+    if finite_ops {
+        print_str("#define mk_main mk_finite_main\n");
+        if !magnitude_runtime(b"// Finite IEEE 754 binary64 carried as bits. Arithmetic uses at most 109\n// significant bits. Round once at the end, including gradual underflow.\nconst SIGN: u64 = 0x8000000000000000;\nconst MASK: u64 = 0x7fffffffffffffff;\nconst INF: u64 = 0x7ff0000000000000;\nconst UNIT: u128 = 4503599627370496;\n\nfn exponent(bits: u64) -> i32 {\n    let e = ((bits & MASK) >> 52) as% i32;\n    if e == 0 { 1 } else { e }\n}\n\nfn significand(bits: u64) -> u128 {\n    let n = (bits & 0xfffffffffffff) as u128;\n    if (bits & MASK) < 4503599627370496 { n } else { n | UNIT }\n}\n\n// Value is (-1)^sign * n * 2^(e - 1023 - 52). The guard bit is the\n// last discarded bit and sticky records any nonzero bits below that.\nfn rounded(sign: u64, n: u128, e: i32) -> Option<u64> {\n    if n == 0 || e < -127 {\n        return Some(sign);\n    }\n    let mut m = n;\n    let mut k = e;\n    let mut guard = false;\n    let mut sticky = false;\n    for i in 0usize..128 {\n        if m < 9007199254740992 && k >= 1 {\n            break;\n        }\n        sticky = sticky || guard;\n        guard = m % 2 == 1;\n        m = m >> 1;\n        k = k +% 1;\n    }\n    for i in 0usize..52 {\n        if m >= UNIT || k <= 1 {\n            break;\n        }\n        m = m <<% 1;\n        k = k -% 1;\n    }\n    if guard && (sticky || m % 2 == 1) {\n        m = m +% 1;\n    }\n    if k >= 2047 {\n        return None;\n    }\n    // This addition carries through the exponent on a rounded power of two.\n    let mag = (((k -% 1) as% u64) <<% 52) +% (m as% u64);\n    if mag >= INF {\n        return None;\n    }\n    Some(sign | mag)\n}\n\npub fn from_u64(value: u64) -> u64 {\n    if value == 0 {\n        return 0;\n    }\n    match rounded(0, value as u128, 1075) {\n        Some(x) => x,\n        None => 0,\n    }\n}\n\nfn combine(a: u64, b: u64) -> Option<u64> {\n    let swap = (a & MASK) < (b & MASK);\n    let x = if swap { b } else { a };\n    let y = if swap { a } else { b };\n    if (x & MASK) >= INF {\n        return None;\n    }\n    let distance = exponent(x) -% exponent(y);\n    // Even at a binade boundary y is now less than half an ulp.\n    if distance < 0 || distance > 54 {\n        return Some(x);\n    }\n    let left = significand(x) <<% (distance as u32);\n    let right = significand(y);\n    if (x & SIGN) == (y & SIGN) {\n        return rounded(x & SIGN, left +% right, exponent(y));\n    }\n    if left == right {\n        return Some(0);\n    }\n    rounded(x & SIGN, left -% right, exponent(y))\n}\n\npub fn add(a: u64, b: u64) -> Option<u64> {\n    finite(combine(a, b))\n}\n\npub fn sub(a: u64, b: u64) -> Option<u64> {\n    finite(combine(a, b ^ SIGN))\n}\n\nfn multiply(a: u64, b: u64) -> Option<u64> {\n    if (a & MASK) >= INF || (b & MASK) >= INF {\n        return None;\n    }\n    let product = significand(a) *% significand(b);\n    rounded((a ^ b) & SIGN, product, exponent(a) +% exponent(b) -% 1075)\n}\n\nfn divide(a: u64, b: u64) -> Option<u64> {\n    if (a & MASK) >= INF || (b & MASK) >= INF || (b & MASK) == 0 {\n        return None;\n    }\n    let sign = (a ^ b) & SIGN;\n    if (a & MASK) == 0 {\n        return Some(sign);\n    }\n    let mut x = significand(a);\n    let mut y = significand(b);\n    let mut e = exponent(a) -% exponent(b) +% 1019;\n    // Normalize subnormals so the quotient has at least three spare bits.\n    for i in 0usize..52 {\n        if x >= UNIT {\n            break;\n        }\n        x = x <<% 1;\n        e = e -% 1;\n    }\n    for i in 0usize..52 {\n        if y >= UNIT {\n            break;\n        }\n        y = y <<% 1;\n        e = e +% 1;\n    }\n    if y == 0 {\n        return None;\n    }\n    let wide = x <<% 56;\n    let mut q = wide / y;\n    if wide % y != 0 {\n        q = q | 1;\n    }\n    rounded(sign, q, e)\n}\n\nfn finite(value: Option<u64>) -> Option<u64>\n    ensures match result {\n        Some(x) => x < 0x7ff0000000000000 || (x >= SIGN && x < 0xfff0000000000000),\n        None => true,\n    }\n{\n    match value {\n        Some(x) => {\n            if x < INF || (x >= SIGN && x < 0xfff0000000000000) {\n                return Some(x);\n            }\n            None\n        },\n        None => None,\n    }\n}\n\npub fn mul(a: u64, b: u64) -> Option<u64> {\n    finite(multiply(a, b))\n}\n\npub fn div(a: u64, b: u64) -> Option<u64> {\n    finite(divide(a, b))\n}\n\nfn number(value_or_error: Option<u64>) -> u64 {\n    match value_or_error {\n        Some(value) => value,\n        None => { assert false; 0 },\n    }\n}\npub fn abs(a: u64) -> u64 { a & 0x7fffffffffffffff }\n\n// Append to the exact std/binary64.mkt source and the existing number\n// and abs helpers from selfhost/learn/real.mkt before runtime/source.mkt.\n// No second rounding rule or host floating-point representation is needed.\nfn finite_absolute(word: u64) -> u64 {\n    let magnitude = abs(word);\n    assert magnitude < INF;\n    magnitude\n}\n\nfn finite_quotient(left: u64, right: u64) -> u64 {\n    // A divisor at least one in magnitude preserves the finite domain.\n    assert abs(right) >= 0x3ff0000000000000;\n    number(div(left, right))\n}\n\nfn main() {}\n") { return 1; }
+        print_str("#undef mk_main\n");
+    }
     if needs_builtin(&s, b"os_bls_sign") { bls_runtime(); }
     let cells = needs_cells(&s);
     if cells { gate_runtime(); }

@@ -1,0 +1,1297 @@
+use cmd_call::{inquire, text_at};
+use cmd_cell::{bounds, rows};
+use cmd_end::{End, granted, missing, need, over, refused, said, simple, text_of};
+use cmd_emit::{Emitted, Signature, emit, put_agreement, reserved, signature};
+use cmd_examples::{Table, observed, suits, table, wants_exact};
+use cmd_explore::{Data, Explored, Found, Problem, explore, kinds};
+use cmd_host::{Class, Contents, finish, read, request, status, usage};
+use cmd_integer::{decimal, put_decimal};
+use cmd_kind::{Kind, range, wide};
+use cmd_fields::{Layout, columns, declared, put_scalars};
+use cmd_options::parse;
+use cmd_request::{Request, put_target, requested};
+use cmd_samples::{Sample, candidates, predictions, put_example};
+use cmd_value::{
+    Value,
+    after,
+    count,
+    field,
+    put_bool,
+    put_bytes,
+    put_key,
+    put_list,
+    put_map,
+    put_null,
+    put_text,
+    put_uint,
+    unsigned,
+};
+use cmd_words::{largest, put_error, put_errors, put_family, put_kind_of, put_models};
+use learn_exact_model::{Candidate, Family, MAX_TABLE, Model};
+use learn_exact_sample::Axis;
+use learn_failure::{Failure, cloned, closed, put};
+use ml_buffer::Buffer;
+use ml_text::{equal, find};
+use ml_vec::extend;
+
+const DESTINATION: u8 = 6;
+const OPEN: u8 = 7;
+const DESCRIBE: u8 = 8;
+const FREEZE: u8 = 9;
+const TRY: u8 = 10;
+const PROVE: u8 = 11;
+const PUBLISH: u8 = 17;
+
+/// The largest file of examples or rows.
+const LIMIT: u64 = 16777216;
+/// The most scalars of a function on each side.
+const INPUTS: usize = 16;
+const OUTPUTS: usize = 8;
+
+fn heard<T>(r: Result<T, Error>) -> Result<T, End> {
+    match r {
+        Ok(x) => Ok(x),
+        Err(e) => Err(End::Broken(e)),
+    }
+}
+
+fn fitted<T>(r: Result<T, Failure>) -> Result<T, End> {
+    match r {
+        Ok(x) => Ok(x),
+        Err(f) => Err(End::Refused(f)),
+    }
+}
+
+fn number(v: &Value, key: &[u8]) -> Result<u64, End>
+    uses io, alloc
+{
+    let k = need(&v, 0, &key)?;
+    match unsigned(&v, k) {
+        Some(n) => Ok(n),
+        None => {
+            let e = missing();
+            Err(e)
+        }
+    }
+}
+
+/// Whether the entry `key` is true. The host's booleans are the only values with tag 2.
+fn truth(v: &Value, key: &[u8]) -> Result<bool, End>
+    uses io, alloc
+{
+    let k = need(&v, 0, &key)?;
+    Ok(cmd_value::tag(&v, k) == 2)
+}
+
+/// The texts of the list at node `k`.
+fn texts(v: &Value, k: usize) -> Result<Vec<Vec<u8>>, End>
+    uses io, alloc
+{
+    let mut out: Vec<Vec<u8>> = vec_new();
+    let mut at = k +% 1;
+    for i in 0..count(&v, k) {
+        let s = text_of(&v, at)?;
+        let kept = put(&mut out, s);
+        fitted(kept)?;
+        at = after(&v, at);
+    }
+    Ok(out)
+}
+
+/// What the host knows about the function to write.
+struct Scene {
+    /// The place of the package.
+    path: Vec<u8>,
+    /// The function to write, as in `model::predict`.
+    target: Vec<u8>,
+    present: bool,
+    /// The contract examples that the package's policy demands.
+    admits: u64,
+    forbids: u64,
+    /// The names in the files of its module.
+    names: Vec<Vec<u8>>,
+}
+
+fn open(args: &[Vec<u8>], r: &Request) -> Result<Scene, End>
+    uses io, alloc
+{
+    let v = simple(DESTINATION, "exact")?;
+    let k = need(&v, 0, "path")?;
+    let path = text_of(&v, k)?;
+    let reason = heard(text_at(&v, "error"))?;
+    match reason {
+        Some(s) => {
+            let mut why = Buffer::new();
+            why.text("invalid output ");
+            why.text(&path);
+            why.text(": ");
+            why.text(&s);
+            return Err(refused(why));
+        }
+        None => {}
+    }
+    let mut name = Buffer::new();
+    put_target(&args, &r, &mut name);
+    let target = fitted(closed(name))?;
+    let v = granted(simple(OPEN, "exact")?)?;
+    let present = truth(&v, "exists")?;
+    if present && r.target == 0 {
+        let mut why = Buffer::new();
+        why.text(&target);
+        why.text(" already exists. Choose a target explicitly with --as");
+        return Err(refused(why));
+    }
+    faultless(&v)?;
+    let k = need(&v, 0, "names")?;
+    let names = texts(&v, k)?;
+    let admits = number(&v, "positive_examples")?;
+    let forbids = number(&v, "negative_examples")?;
+    Ok(
+        Scene {
+            path: path,
+            target: target,
+            present: present,
+            admits: admits,
+            forbids: forbids,
+            names: names,
+        },
+    )
+}
+
+/// End the command for a fault that the host found while it collected the answer.
+fn faultless(v: &Value) -> Result<(), End>
+    uses alloc
+{
+    let fault = heard(text_at(&v, "fault"))?;
+    match fault {
+        Some(s) => Err(End::Refused(Failure { kind: Error::Domain, text: s })),
+        None => Ok(()),
+    }
+}
+
+/// The scalars of a function and how it is written.
+struct Shape {
+    l: Layout,
+    s: Signature,
+}
+
+fn layout_in(v: &Value) -> Result<Layout, End>
+    uses io, alloc
+{
+    let k = need(&v, 0, "function")?;
+    fitted(declared(&v, k, INPUTS, OUTPUTS))
+}
+
+fn signature_in(v: &Value) -> Result<Signature, End>
+    uses io, alloc
+{
+    let k = need(&v, 0, "signature")?;
+    match field(&v, k, "error") {
+        Some(at) => {
+            let s = text_of(&v, at)?;
+            return Err(End::Refused(Failure { kind: Error::Domain, text: s }));
+        }
+        None => {}
+    }
+    let at = need(&v, k, "names")?;
+    let names = texts(&v, at)?;
+    let at = need(&v, k, "parameters")?;
+    let parameters = text_of(&v, at)?;
+    let at = need(&v, k, "result")?;
+    let returned = text_of(&v, at)?;
+    Ok(Signature { parameters: parameters, returned: returned, names: names })
+}
+
+fn existing() -> Result<Shape, End>
+    uses io, alloc
+{
+    let v = granted(heard(inquire(DESCRIBE, "exact", "of", "target"))?)?;
+    let l = layout_in(&v)?;
+    let s = signature_in(&v)?;
+    Ok(Shape { l: l, s: s })
+}
+
+/// Where the observations come from. All fields are empty for a table.
+struct Origin {
+    live: bool,
+    /// The function to learn from, as in `model::price`.
+    name: Vec<u8>,
+    demands: Vec<Vec<u8>>,
+    promises: u64,
+    examples: u64,
+}
+
+fn alike(a: &[Kind], b: &[Kind]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    for j in 0..a.len() {
+        if a[j] != b[j] {
+            return false;
+        }
+    }
+    true
+}
+
+/// Whether two functions are in the same module and differ.
+fn neighbors(a: &[u8], b: &[u8]) -> bool {
+    let i = find(&a, 58, 0);
+    let k = find(&b, 58, 0);
+    i <= a.len() && k <= b.len() && equal(&a[0..i], &b[0..k]) && !equal(&a, &b)
+}
+
+/// The name of a function without its module.
+fn short(name: &[u8]) -> Result<Vec<u8>, End>
+    uses alloc
+{
+    let i = find(&name, 58, 0);
+    let from: usize = if i < name.len() && name.len() - i >= 2 { i + 2 } else { 0 };
+    fitted(cloned::<u8>(&name[from..name.len()]))
+}
+
+fn decimals(digits: &[Vec<u8>]) -> Result<Vec<BigInt>, End>
+    uses io, alloc
+{
+    let mut out: Vec<BigInt> = vec_new();
+    for i in 0..digits.len() {
+        match decimal(&digits[i]) {
+            Some(n) => {
+                let kept = put(&mut out, n);
+                fitted(kept)?;
+            }
+            None => {
+                let e = missing();
+                return Err(e);
+            }
+        }
+    }
+    Ok(out)
+}
+
+fn numbers_in(v: &Value) -> Result<Vec<BigInt>, End>
+    uses io, alloc
+{
+    let k = need(&v, 0, "constants")?;
+    let digits = texts(&v, k)?;
+    decimals(&digits)
+}
+
+/// The rows of `--inputs`.
+fn provided(args: &[Vec<u8>], r: &Request, kinds: &[Kind]) -> Result<Vec<Vec<BigInt>>, End>
+    uses io, alloc
+{
+    if r.inputs == 0 || r.inputs >= args.len() {
+        return Ok(vec_new());
+    }
+    let mut why = Buffer::new();
+    let file = heard(read(&args[r.inputs], LIMIT))?;
+    let found = match file {
+        Contents::Bytes(s) => rows(&kinds, &s, &mut why),
+        Contents::Failed(e) => {
+            why.text("cannot read --inputs ");
+            why.text(&args[r.inputs]);
+            why.text(": ");
+            why.text(&e);
+            None
+        }
+        Contents::Over => {
+            why.text("--inputs exceeds 16 MiB");
+            None
+        }
+    };
+    match found {
+        Some(all) => Ok(all),
+        None => Err(refused(why)),
+    }
+}
+
+/// The inputs that the search may ask about.
+fn domain(args: &[Vec<u8>], r: &Request, kinds: &[Kind]) -> Result<Vec<Axis>, End>
+    uses alloc
+{
+    if r.bounds != 0 && r.bounds < args.len() {
+        let mut why = Buffer::new();
+        let found = bounds(&kinds, &args[r.bounds], &mut why);
+        return match found {
+            Some(all) => Ok(all),
+            None => Err(refused(why)),
+        };
+    }
+    let mut out: Vec<Axis> = vec_new();
+    for j in 0..kinds.len() {
+        let whole = range(kinds[j]);
+        let kept = put(&mut out, Axis { min: whole.min, max: whole.max });
+        fitted(kept)?;
+    }
+    Ok(out)
+}
+
+/// Learn from a function.
+fn taught(args: &[Vec<u8>], r: &Request, human: bool) -> Result<(), End>
+    uses io, alloc
+{
+    if r.item >= args.len() {
+        return Err(End::Broken(Error::Domain));
+    }
+    let scene = open(&args, &r)?;
+    let own: Option<Shape> = if scene.present { Some(existing()?) } else { None };
+    if !neighbors(&args[r.item], &scene.target) {
+        return Err(said("choose two distinct functions in the same module owned by this package"));
+    }
+    let v = granted(heard(inquire(DESCRIBE, "exact", "of", "teacher"))?)?;
+    let l = layout_in(&v)?;
+    faultless(&v)?;
+    let shape = match own {
+        Some(o) => {
+            if !alike(&o.l.inputs.kinds, &l.inputs.kinds)
+                || !alike(&o.l.outputs.kinds, &l.outputs.kinds) {
+                return Err(said("learning needs matching parameter and result types"));
+            }
+            o
+        }
+        None => {
+            let s = signature_in(&v)?;
+            Shape { l: l, s: s }
+        }
+    };
+    let k = need(&v, 0, "requires")?;
+    let demands = texts(&v, k)?;
+    let promises = number(&v, "ensures")?;
+    let examples = number(&v, "examples")?;
+    let anchors = numbers_in(&v)?;
+    let given = provided(&args, &r, &shape.l.inputs.kinds)?;
+    let axes = domain(&args, &r, &shape.l.inputs.kinds)?;
+    let p = Problem {
+        live: true,
+        total: demands.len() == 0,
+        name: fitted(cloned::<u8>(&args[r.item]))?,
+        inputs: fitted(kinds(&shape.l.inputs.kinds))?,
+        outputs: fitted(kinds(&shape.l.outputs.kinds))?,
+        given: r.inputs != 0,
+        rows: given,
+        axes: axes,
+        anchors: anchors,
+        samples: r.samples,
+        probes: r.probes,
+        family: r.family,
+        accurate: r.accurate,
+        max_error: r.max_error,
+    };
+    let origin = Origin {
+        live: true,
+        name: fitted(cloned::<u8>(&args[r.item]))?,
+        demands: demands,
+        promises: promises,
+        examples: examples,
+    };
+    learn(&r, human, &scene, &shape, &origin, p)
+}
+
+/// Learn from a labeled table.
+fn labeled(args: &[Vec<u8>], r: &Request, human: bool, bytes: &[u8], t: &Table) -> Result<(), End>
+    uses io, alloc
+{
+    let scene = open(&args, &r)?;
+    let own: Option<Shape> = if scene.present { Some(existing()?) } else { None };
+    let mut why = Buffer::new();
+    let found = observed(&bytes, &t, &mut why);
+    let x = match found {
+        Some(x) => x,
+        None => {
+            return Err(refused(why));
+        }
+    };
+    let shape = match own {
+        Some(o) => {
+            let fine = suits(
+                t.declared,
+                t.named,
+                &x,
+                &o.l.inputs.kinds,
+                &o.l.outputs.kinds,
+                &mut why,
+            );
+            if !fine {
+                return Err(refused(why));
+            }
+            o
+        }
+        None => {
+            let l = fitted(columns(&x.inputs, x.output, x.outputs))?;
+            let s = fitted(signature(&l.inputs.kinds, &l.outputs.kinds))?;
+            Shape { l: l, s: s }
+        }
+    };
+    let given = fitted(joined(&x.rows, &x.labels))?;
+    let p = Problem {
+        live: false,
+        total: true,
+        name: vec_new(),
+        inputs: fitted(kinds(&shape.l.inputs.kinds))?,
+        outputs: fitted(kinds(&shape.l.outputs.kinds))?,
+        given: false,
+        rows: given,
+        axes: vec_new(),
+        anchors: vec_new(),
+        samples: None,
+        probes: None,
+        family: r.family,
+        accurate: r.accurate,
+        max_error: r.max_error,
+    };
+    let origin = Origin {
+        live: false,
+        name: vec_new(),
+        demands: vec_new(),
+        promises: 0,
+        examples: 0,
+    };
+    learn(&r, human, &scene, &shape, &origin, p)
+}
+
+/// The rows of a table with their labels at the end.
+fn joined(rows: &[Vec<BigInt>], labels: &[Vec<BigInt>]) -> Result<Vec<Vec<BigInt>>, Failure>
+    uses alloc
+{
+    let mut out: Vec<Vec<BigInt>> = vec_new();
+    for i in 0..rows.len() {
+        let mut row = cloned::<BigInt>(&rows[i])?;
+        if i < labels.len() {
+            for j in 0..labels[i].len() {
+                put(&mut row, labels[i][j])?;
+            }
+        }
+        put(&mut out, row)?;
+    }
+    Ok(out)
+}
+
+/// Append the family of the largest model.
+fn put_largest(models: &[Candidate], b: &mut Buffer)
+    uses alloc
+{
+    let k = largest(&models);
+    if k < models.len() {
+        put_kind_of(models[k].family, &models[k].model.leaves, &mut b);
+    }
+}
+
+/// The reason for a search without a model in the budget.
+fn hopeless(r: &Request, live: bool, e: &Explored) -> End
+    uses alloc
+{
+    let mut why = Buffer::new();
+    why.text("no model ");
+    if r.max_error == 0 {
+        why.text("reproduces every observation exactly");
+    } else {
+        why.text("stays within --max-error ");
+        put_error(r.max_error, &mut why);
+    }
+    why.text(". ");
+    if e.hit {
+        why.text("The best one found is ");
+        put_largest(&e.found.models, &mut why);
+        why.text(" with maximum error ");
+        put_error(e.found.training.max_error, &mut why);
+        why.text(" on ");
+        why.uint(e.found.train.rows.len() as u64);
+        why.text(" inputs. To accept that error, rerun with --max-error ");
+        put_decimal(e.budget, &mut why);
+    } else {
+        match e.missed {
+            Some(m) => {
+                why.text("The closest ");
+                put_family(m.family, &mut why);
+                why.text(" model still misses some of ");
+                why.uint(m.rows as u64);
+                why.text(" inputs");
+            }
+            None => {}
+        }
+    }
+    if live && r.bounds == 0 && r.inputs == 0 {
+        why.text(". Restrict the inputs with --bounds or --inputs to learn a smaller domain");
+    }
+    if r.family != Family::Table && e.size <= MAX_TABLE {
+        why.text(". Use --architecture table to repeat the observations without generalizing");
+    }
+    why.text(". Nothing was written");
+    refused(why)
+}
+
+/// Tell the user which models were found.
+fn announce(models: &[Candidate]) -> Result<(), End>
+    uses io, alloc
+{
+    for k in 0..models.len() {
+        let mut b = Buffer::new();
+        b.text("fitted ");
+        put_kind_of(models[k].family, &models[k].model.leaves, &mut b);
+        heard(status(&b.data))?;
+    }
+    Ok(())
+}
+
+fn learn(
+    r: &Request,
+    human: bool,
+    scene: &Scene,
+    shape: &Shape,
+    origin: &Origin,
+    p: Problem,
+) -> Result<(), End>
+    uses io, alloc
+{
+    let done = explore(p);
+    let e = match done {
+        Ok(e) => e,
+        Err(f) => {
+            return Err(End::Refused(f));
+        }
+    };
+    if e.missed != None {
+        return Err(hopeless(&r, origin.live, &e));
+    }
+    if !e.hit {
+        return Err(End::Broken(Error::Domain));
+    }
+    announce(&e.found.models)?;
+    let exact = e.found.training.max_error == 0 && e.found.validation.max_error == 0;
+    let bound: BigInt = if exact { 0 } else { r.max_error };
+    let predicted = fitted(
+        predictions(&e.found.models, &shape.l.outputs.kinds, &e.found.train.rows),
+    )?;
+    let held = fitted(predictions(&e.found.models, &shape.l.outputs.kinds, &e.found.holdout.rows))?;
+    freeze(&scene, &shape, &origin, &e.found, bound, e.exhaustive, &predicted, &held)?;
+    let choice = if scene.present {
+        Choice { taken: vec_new(), candidates: 0, unproved: 0, derived: 0 }
+    } else {
+        illustrate(&scene, &shape, &origin, &e.found, &predicted)?
+    };
+    let best = search(&scene, &origin, &choice, exact)?;
+    let out = if human {
+        summary(&scene, &origin, &e.found, e.exhaustive, &choice, &best, bound)?
+    } else {
+        vec_new()
+    };
+    let derived = if best.original { 0 } else { choice.derived };
+    publish(&shape, &e.found, derived, &out)?;
+    heard(finish(Class::Success))
+}
+
+/// Append a finished part to a long message. In the interpreter, a `Buffer` in a record is copied
+/// whenever it is lent, so long messages are not built in one.
+fn join(out: &mut Vec<u8>, part: Buffer) -> Result<(), End>
+    uses alloc
+{
+    if part.full {
+        return Err(End::Broken(Error::Memory));
+    }
+    let done = extend(&mut out, &part.data);
+    heard(done)
+}
+
+/// Append a list of numbers.
+fn join_numbers(out: &mut Vec<u8>, all: &[u64]) -> Result<(), End>
+    uses alloc
+{
+    let mut b = Buffer::new();
+    put_list(&mut b, all.len());
+    for i in 0..all.len() {
+        put_uint(&mut b, all[i]);
+        if b.data.len() > 1024 {
+            let part = mem_replace(&mut b, Buffer::new());
+            join(&mut out, part)?;
+        }
+    }
+    join(&mut out, b)
+}
+
+/// Append the encoded scalars of some rows.
+fn join_rows(out: &mut Vec<u8>, kinds: &[Kind], rows: &[Vec<BigInt>]) -> Result<(), End>
+    uses alloc
+{
+    for i in 0..rows.len() {
+        let mut b = Buffer::new();
+        put_scalars(&kinds, &rows[i], &mut b);
+        join(&mut out, b)?;
+    }
+    Ok(())
+}
+
+/// The source of the function for the models.
+struct Written {
+    e: Emitted,
+    /// The function that compares both versions, or nothing for a table.
+    agreement: Vec<u8>,
+}
+
+fn write(
+    scene: &Scene,
+    shape: &Shape,
+    origin: &Origin,
+    models: &[Candidate],
+    bound: BigInt,
+) -> Result<Written, End>
+    uses alloc
+{
+    let mut taken: Vec<Vec<u8>> = vec_new();
+    for i in 0..scene.names.len() {
+        let name = fitted(cloned::<u8>(&scene.names[i]))?;
+        let kept = put(&mut taken, name);
+        fitted(kept)?;
+    }
+    for i in 0..shape.s.names.len() {
+        let name = fitted(cloned::<u8>(&shape.s.names[i]))?;
+        let kept = put(&mut taken, name);
+        fitted(kept)?;
+    }
+    let mut plain: Vec<Model> = vec_new();
+    for k in 0..models.len() {
+        let m = fitted(models[k].model.copied())?;
+        let kept = put(&mut plain, m);
+        fitted(kept)?;
+    }
+    let name = short(&scene.target)?;
+    let e = emit(&shape.l, &shape.s, &name, &mut taken, &plain);
+    let e = fitted(e)?;
+    if !origin.live {
+        return Ok(Written { e: e, agreement: vec_new() });
+    }
+    let from = short(&origin.name)?;
+    let names = reserved(&mut taken, &name);
+    let names = fitted(names)?;
+    let mut b = Buffer::new();
+    put_agreement(&shape.l, &shape.s, &names, &from, &name, &origin.demands, bound, &mut b);
+    let text = fitted(closed(b))?;
+    Ok(Written { e: e, agreement: text })
+}
+
+/// Fix the observations, what the models say about them, and the source of the function.
+fn freeze(
+    scene: &Scene,
+    shape: &Shape,
+    origin: &Origin,
+    f: &Found,
+    bound: BigInt,
+    exhaustive: bool,
+    predicted: &[Vec<BigInt>],
+    held: &[Vec<BigInt>],
+) -> Result<(), End>
+    uses io, alloc
+{
+    let w = write(&scene, &shape, &origin, &f.models, bound)?;
+    let mut out: Vec<u8> = vec_new();
+    let mut b = Buffer::new();
+    put_map(&mut b, 9);
+    put_key(&mut b, "agreement");
+    if origin.live {
+        put_text(&mut b, &w.agreement);
+    } else {
+        put_null(&mut b);
+    }
+    put_key(&mut b, "body");
+    put_text(&mut b, &w.e.body);
+    put_key(&mut b, "clauses");
+    put_list(&mut b, w.e.clauses.len());
+    for i in 0..w.e.clauses.len() {
+        put_text(&mut b, &w.e.clauses[i]);
+    }
+    put_key(&mut b, "exhaustive");
+    put_bool(&mut b, exhaustive);
+    put_key(&mut b, "helpers");
+    put_text(&mut b, &w.e.helpers);
+    put_key(&mut b, "holdout");
+    join(&mut out, b)?;
+    join_numbers(&mut out, &f.holdout.numbers)?;
+    let mut b = Buffer::new();
+    put_key(&mut b, "mode");
+    put_text(&mut b, "exact");
+    put_key(&mut b, "predictions");
+    join(&mut out, b)?;
+    let mut said: Vec<u8> = vec_new();
+    join_rows(&mut said, &shape.l.outputs.kinds, &predicted)?;
+    join_rows(&mut said, &shape.l.outputs.kinds, &held)?;
+    let mut b = Buffer::new();
+    put_bytes(&mut b, &said);
+    put_key(&mut b, "training");
+    join(&mut out, b)?;
+    join_numbers(&mut out, &f.train.numbers)?;
+    let v = heard(request(FREEZE, Buffer { data: out, full: false }))?;
+    let done = granted(v)?;
+    Ok(())
+}
+
+/// The contract examples that the checker accepts.
+struct Choice {
+    /// Their numbers among the candidates.
+    taken: Vec<u64>,
+    candidates: u64,
+    unproved: u64,
+    /// How many of them nobody observed.
+    derived: u64,
+}
+
+/// Append the goals of one side that the checker leaves open.
+fn put_open(open: &[Vec<u8>], side: usize, b: &mut Buffer)
+    uses alloc
+{
+    let mut any = false;
+    for i in 0..open.len() {
+        if i % 2 == side && open[i].len() > 0 {
+            if any {
+                b.text("; ");
+            }
+            b.text(&open[i]);
+            any = true;
+        }
+    }
+}
+
+/// The reason for a function without enough proved examples.
+fn unproved(scene: &Scene, open: &[Vec<u8>], side: usize, minimum: u64, kept: u64) -> End
+    uses alloc
+{
+    let mut why = Buffer::new();
+    why.text("cannot publish ");
+    why.text(&scene.target);
+    why.text(" because its contract examples do not prove. The policy requires ");
+    why.uint(minimum);
+    if side == 0 { why.text(" `admits`") } else { why.text(" `forbids`") }
+    why.text(" examples, and the proof checker accepts ");
+    why.uint(kept);
+    why.text(" of ");
+    why.uint((open.len() / 2) as u64);
+    why.text(" candidates. Open obligations: ");
+    put_open(&open, side, &mut why);
+    why.text(". Functions with one integer output have the widest support, so learning each ");
+    why.text("output separately can help. Nothing was written");
+    refused(why)
+}
+
+/// Ask the checker about the candidates. The answer has an empty text for each one that it
+/// accepts, and the open goal for the others.
+fn questions(scene: &Scene, l: &Layout, samples: &[Sample]) -> Result<Vec<Vec<u8>>, End>
+    uses io, alloc
+{
+    let name = short(&scene.target)?;
+    let mut b = Buffer::new();
+    put_map(&mut b, 2);
+    put_key(&mut b, "examples");
+    put_list(&mut b, samples.len() *% 2);
+    for i in 0..samples.len() {
+        let mut one = Buffer::new();
+        put_example(&name, &l, &samples[i], true, &mut one);
+        put_text(&mut b, &one.data);
+        let mut other = Buffer::new();
+        put_example(&name, &l, &samples[i], false, &mut other);
+        put_text(&mut b, &other.data);
+        b.full = b.full || one.full || other.full;
+    }
+    put_key(&mut b, "mode");
+    put_text(&mut b, "exact");
+    let v = heard(request(PROVE, b))?;
+    let reason = heard(text_at(&v, "error"))?;
+    match reason {
+        Some(s) => {
+            let mut why = Buffer::new();
+            why.text("the generated function did not compile: ");
+            why.text(&s);
+            return Err(refused(why));
+        }
+        None => {}
+    }
+    let k = need(&v, 0, "open")?;
+    let mut out: Vec<Vec<u8>> = vec_new();
+    let mut at = k +% 1;
+    for i in 0..count(&v, k) {
+        let goal = if cmd_value::tag(&v, at) == 0 { vec_new() } else { text_of(&v, at)? };
+        let kept = put(&mut out, goal);
+        fitted(kept)?;
+        at = after(&v, at);
+    }
+    if out.len() != samples.len() *% 2 {
+        return Err(said("the generated contract examples did not compile"));
+    }
+    Ok(out)
+}
+
+/// The checker cannot evaluate every example with large values. Ask it about several before
+/// proposing the ones that it accepts.
+fn illustrate(
+    scene: &Scene,
+    shape: &Shape,
+    origin: &Origin,
+    f: &Found,
+    predicted: &[Vec<BigInt>],
+) -> Result<Choice, End>
+    uses io, alloc
+{
+    let samples = fitted(candidates(&f.models, &shape.l, &f.train, &predicted, !origin.live))?;
+    let open = questions(&scene, &shape.l, &samples)?;
+    let mut choice = Choice {
+        taken: vec_new(),
+        candidates: open.len() as u64,
+        unproved: 0,
+        derived: 0,
+    };
+    for i in 0..open.len() {
+        if open[i].len() > 0 {
+            choice.unproved = choice.unproved +% 1;
+        }
+    }
+    side(&scene, &samples, &open, 0, &mut choice)?;
+    side(&scene, &samples, &open, 1, &mut choice)?;
+    Ok(choice)
+}
+
+/// Take the first accepted examples of one side: 0 for `admits`, 1 for `forbids`.
+fn side(
+    scene: &Scene,
+    samples: &[Sample],
+    open: &[Vec<u8>],
+    which: usize,
+    choice: &mut Choice,
+) -> Result<(), End>
+    uses alloc
+{
+    let minimum = if which == 0 { scene.admits } else { scene.forbids };
+    let usual: u64 = if which == 0 { 2 } else { 1 };
+    let wanted = if minimum > usual { minimum } else { usual };
+    let mut kept: u64 = 0;
+    for i in 0..samples.len() {
+        let at = i *% 2 +% which;
+        if kept < wanted && at < open.len() && open[at].len() == 0 {
+            let done = put(&mut choice.taken, at as u64);
+            fitted(done)?;
+            kept = kept +% 1;
+            if !samples[i].observed {
+                choice.derived = choice.derived +% 1;
+            }
+        }
+    }
+    if kept < minimum {
+        return Err(unproved(&scene, &open, which, minimum, kept));
+    }
+    Ok(())
+}
+
+/// The proof of the published function.
+struct Best {
+    /// Whether its contract has the examples of the original function.
+    original: bool,
+    profile: bool,
+    complete: bool,
+    obligations: u64,
+    proved: u64,
+    /// Whether the error bound against the original function is proved.
+    bound: bool,
+}
+
+/// What the host answers about a proposal.
+enum Verdict {
+    Proved(Best),
+    /// The reason, and whether the contract itself was rejected.
+    Rejected(bool, Vec<u8>),
+}
+
+/// The contracts in the order of the search: that of an existing function, the original
+/// function's results with its examples, the same with new examples, and the formula alone.
+const PROPOSALS: usize = 4;
+
+fn applies(scene: &Scene, origin: &Origin, exact: bool, kind: usize) -> bool {
+    if kind == 0 || scene.present {
+        return kind == 0 && scene.present;
+    }
+    if kind == 3 {
+        return true;
+    }
+    exact && origin.live && origin.promises > 0 && (kind == 2 || origin.examples > 0)
+}
+
+fn attempt(choice: &Choice, kind: usize, compared: bool) -> Result<Verdict, End>
+    uses io, alloc
+{
+    let mut b = Buffer::new();
+    put_map(&mut b, 4);
+    put_key(&mut b, "compared");
+    put_bool(&mut b, compared);
+    put_key(&mut b, "contract");
+    if kind == 0 {
+        put_text(&mut b, "declared");
+    } else if kind == 3 {
+        put_text(&mut b, "formula");
+    } else {
+        put_text(&mut b, "formula+teacher");
+    }
+    put_key(&mut b, "examples");
+    if kind == 0 {
+        put_null(&mut b);
+    } else if kind == 1 {
+        put_text(&mut b, "original");
+    } else {
+        put_list(&mut b, choice.taken.len());
+        for i in 0..choice.taken.len() {
+            put_uint(&mut b, choice.taken[i]);
+        }
+    }
+    put_key(&mut b, "mode");
+    put_text(&mut b, "exact");
+    let v = granted(heard(request(TRY, b))?)?;
+    let reason = heard(text_at(&v, "rejected"))?;
+    match reason {
+        Some(s) => {
+            let contract = truth(&v, "contract")?;
+            return Ok(Verdict::Rejected(contract, s));
+        }
+        None => {}
+    }
+    let bound = truth(&v, "bound")?;
+    let complete = truth(&v, "complete")?;
+    let profile = truth(&v, "profile")?;
+    let obligations = number(&v, "obligations")?;
+    let proved = number(&v, "proved")?;
+    let best = Best {
+        original: kind == 1,
+        profile: profile,
+        complete: complete,
+        obligations: obligations,
+        proved: proved,
+        bound: bound,
+    };
+    Ok(Verdict::Proved(best))
+}
+
+/// Propose one contract after the other until the host accepts a package.
+fn search(scene: &Scene, origin: &Origin, choice: &Choice, exact: bool) -> Result<Best, End>
+    uses io, alloc
+{
+    let mut last: Vec<u8> = vec_new();
+    // The comparison with the original comes first. Without a proof of it the published package
+    // does not contain it.
+    let mut hopeless = PROPOSALS;
+    for i in 0..PROPOSALS * 2 {
+        let kind = i / 2;
+        let compared = i % 2 == 0;
+        let skipped = kind == hopeless || (compared && !origin.live);
+        if !skipped && applies(&scene, &origin, exact, kind) {
+            match attempt(&choice, kind, compared)? {
+                Verdict::Proved(b) => {
+                    return Ok(b);
+                }
+                Verdict::Rejected(contract, reason) => {
+                    last = reason;
+                    if contract {
+                        hopeless = kind;
+                    }
+                }
+            }
+        }
+    }
+    let mut why = Buffer::new();
+    why.text("no generated interface passed the checks. The last one was rejected: ");
+    why.text(&last);
+    why.text(". Nothing was written");
+    Err(refused(why))
+}
+
+/// Append what was measured.
+fn put_measured(f: &Found, exhaustive: bool, b: &mut Buffer)
+    uses alloc
+{
+    if exhaustive {
+        put_errors("All inputs", f.train.rows.len(), f.training, &mut b);
+        return;
+    }
+    put_errors("Training", f.train.rows.len(), f.training, &mut b);
+    if f.holdout.rows.len() == 0 {
+        b.text("Holdout: none, there are too few observations to set any aside.\n");
+    } else {
+        put_errors("Holdout", f.holdout.rows.len(), f.validation, &mut b);
+    }
+}
+
+/// Append what was proved about the contract.
+fn put_proof(scene: &Scene, origin: &Origin, p: &Best, b: &mut Buffer)
+    uses alloc
+{
+    if !p.profile {
+        b.text("The package's own proof profile checked the contract. Run kamotsu prove to list ");
+        b.text("its obligations.\n");
+    } else if scene.present {
+        b.text("Proved the declared contract of ");
+        b.text(&scene.target);
+        b.text(" (");
+        b.uint(p.obligations);
+        b.text(" obligations). It does not state the generated formula.\n");
+    } else if p.complete {
+        b.text("Proved for every input of the declared types");
+        if origin.demands.len() > 0 {
+            b.text(" that satisfies requires");
+        }
+        b.text(": the result equals the generated formula (");
+        b.uint(p.obligations);
+        b.text(" obligations).\n");
+    } else {
+        b.text("Proof: ");
+        b.uint(p.proved);
+        b.text(" of ");
+        b.uint(p.obligations);
+        b.text(" obligations accepted, so the contract is not established yet.\n");
+    }
+}
+
+/// Append where the contract examples come from.
+fn put_kept(origin: &Origin, choice: &Choice, p: &Best, b: &mut Buffer)
+    uses alloc
+{
+    b.text("Contract examples: kept ");
+    if p.original {
+        b.uint(origin.examples);
+        b.text(" of ");
+        b.uint(origin.examples);
+        b.text(" candidates from the original contract");
+    } else {
+        b.uint(choice.taken.len() as u64);
+        b.text(" of ");
+        b.uint(choice.candidates);
+        b.text(" candidates from observations");
+        if choice.unproved != 0 {
+            b.text(", ");
+            b.uint(choice.unproved);
+            b.text(" did not prove");
+        }
+    }
+    b.text(".\n");
+}
+
+/// Append what is known about the error against the original function.
+fn put_bound(origin: &Origin, p: &Best, bound: BigInt, b: &mut Buffer)
+    uses alloc
+{
+    if p.bound {
+        b.text("Proved error bound against ");
+        b.text(&origin.name);
+        b.text(": ");
+        put_decimal(bound, &mut b);
+        b.text(".\n");
+        return;
+    }
+    b.text("Error bound against ");
+    b.text(&origin.name);
+    b.text(": not established. The errors above are measurements.");
+    if origin.promises == 0 {
+        b.text(" A proof needs an `ensures` clause that states its result.");
+    }
+    b.byte(10);
+}
+
+/// The text for people.
+fn summary(
+    scene: &Scene,
+    origin: &Origin,
+    f: &Found,
+    exhaustive: bool,
+    choice: &Choice,
+    p: &Best,
+    bound: BigInt,
+) -> Result<Vec<u8>, End>
+    uses alloc
+{
+    let mut b = Buffer::new();
+    if origin.live { b.text(&origin.name) } else { b.text("examples") }
+    b.text(" → ");
+    b.text(&scene.target);
+    b.text(" using ");
+    put_largest(&f.models, &mut b);
+    b.byte(10);
+    put_measured(&f, exhaustive, &mut b);
+    put_proof(&scene, &origin, &p, &mut b);
+    if !scene.present {
+        put_kept(&origin, &choice, &p, &mut b);
+    }
+    if origin.live {
+        put_bound(&origin, &p, bound, &mut b);
+    }
+    b.text("Checked package and learn.json written to ");
+    b.text(&scene.path);
+    b.byte(10);
+    fitted(closed(b))
+}
+
+/// Hand over what only this program knows about the function.
+fn publish(shape: &Shape, f: &Found, derived: u64, text: &[u8]) -> Result<(), End>
+    uses io, alloc
+{
+    let mut b = Buffer::new();
+    put_map(&mut b, 3);
+    put_key(&mut b, "mode");
+    put_text(&mut b, "exact");
+    put_key(&mut b, "report");
+    put_map(&mut b, 6);
+    put_key(&mut b, "boundary_budget_exhausted");
+    put_bool(&mut b, f.exhausted);
+    put_key(&mut b, "boundary_queries");
+    put_uint(&mut b, f.boundary_queries);
+    put_key(&mut b, "counterexamples_added");
+    put_uint(&mut b, f.counterexamples);
+    put_key(&mut b, "derived_from_formula");
+    put_uint(&mut b, derived);
+    put_key(&mut b, "models");
+    put_models(&f.models, &shape.l.outputs, &mut b);
+    put_key(&mut b, "rounds");
+    put_uint(&mut b, f.rounds);
+    put_key(&mut b, "text");
+    put_text(&mut b, &text);
+    let v = heard(request(PUBLISH, b))?;
+    let done = granted(v)?;
+    Ok(())
+}
+
+/// Whether the values of a function need this learner.
+fn large(l: &Layout) -> bool {
+    any_big(&l.inputs.kinds) || any_big(&l.outputs.kinds)
+}
+
+fn any_big(kinds: &[Kind]) -> bool {
+    for j in 0..kinds.len() {
+        if kinds[j] == Kind::BigInt || kinds[j] == Kind::BigUint {
+            return true;
+        }
+    }
+    false
+}
+
+fn any_wide(l: &Layout) -> bool {
+    for j in 0..l.inputs.kinds.len() {
+        if wide(l.inputs.kinds[j]) {
+            return true;
+        }
+    }
+    for j in 0..l.outputs.kinds.len() {
+        if wide(l.outputs.kinds[j]) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Whether this learner takes the function of `--item`. `strict` says that the other one reads
+/// the same options.
+fn takes(strict: bool) -> Result<bool, End>
+    uses io, alloc
+{
+    let v = granted(heard(inquire(DESCRIBE, "exact", "of", "early"))?)?;
+    let k = match field(&v, 0, "function") {
+        Some(k) => k,
+        None => {
+            return Ok(false);
+        }
+    };
+    let l = match declared(&v, k, INPUTS, OUTPUTS) {
+        Ok(l) => l,
+        Err(f) => {
+            return if f.kind == Error::Memory { Err(End::Refused(f)) } else { Ok(false) };
+        }
+    };
+    let tree = truth(&v, "bit_tree")?;
+    Ok(large(&l) || !strict || (any_wide(&l) && !tree))
+}
+
+fn function(args: &[Vec<u8>], r: &Request, strict: bool, human: bool) -> Result<bool, End>
+    uses io, alloc
+{
+    let taken = takes(strict)?;
+    if taken {
+        taught(&args, &r, human)?;
+    }
+    Ok(taken)
+}
+
+fn examples(args: &[Vec<u8>], r: &Request, strict: bool, human: bool) -> Result<bool, End>
+    uses io, alloc
+{
+    if r.examples >= args.len() {
+        return Ok(false);
+    }
+    let file = heard(read(&args[r.examples], LIMIT))?;
+    let bytes = match file {
+        Contents::Bytes(s) => s,
+        _ => {
+            return Ok(false);
+        }
+    };
+    let mut why = Buffer::new();
+    let found = table(&bytes, &mut why);
+    let t = match found {
+        Some(t) => t,
+        None => {
+            // The other learner reports the fault, unless memory ran out.
+            return if why.full { Err(End::Broken(Error::Memory)) } else { Ok(false) };
+        }
+    };
+    if strict && !wants_exact(&bytes, &t) {
+        return Ok(false);
+    }
+    labeled(&args, &r, human, &bytes, &t)?;
+    Ok(true)
+}
+
+fn serve(args: &[Vec<u8>], human: bool) -> Result<bool, Error>
+    uses io, alloc
+{
+    if !cmd_options::exact(&args) {
+        return Ok(false);
+    }
+    let r = requested(&args);
+    let mut why = Buffer::new();
+    let other = parse(&args, &mut why);
+    let strict = match other {
+        Some(_) => true,
+        None => false,
+    };
+    if !strict && why.full {
+        return Err(Error::Memory);
+    }
+    let done = if r.examples != 0 {
+        examples(&args, &r, strict, human)
+    } else {
+        function(&args, &r, strict, human)
+    };
+    match done {
+        Ok(taken) => {
+            if taken || strict {
+                return Ok(taken);
+            }
+            usage(&why.data)?;
+            Ok(true)
+        }
+        Err(e) => {
+            over(e)?;
+            Ok(true)
+        }
+    }
+}
+
+pub fn exact(args: &[Vec<u8>], human: bool) -> Result<bool, Error> {
+    let done = serve(&args, human);
+    let mut taken = false;
+    let mut failed: u8 = 0;
+    match done {
+        Ok(t) => {
+            taken = t;
+        }
+        // Only a refused reservation has its own exit status.
+        Err(e) => {
+            failed = if e == Error::Memory { 1 } else { 2 };
+        }
+    }
+    if failed == 1 {
+        return Err(Error::Memory);
+    }
+    if failed == 2 {
+        return Err(Error::Io(-5));
+    }
+    Ok(taken)
+}

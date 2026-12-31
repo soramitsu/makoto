@@ -1,0 +1,149 @@
+use ml_plot_ruler::{over, row, standing};
+use ml_plot_scale::place;
+use ml_real::max;
+use ml_vec::push;
+
+pub fn unmarked(range: Range) -> Ticks {
+    Ticks {
+        range: range,
+        ticks: vec_new(),
+        labels: vec_new(),
+        minor: vec_new(),
+        power: 0,
+        degrees: 0.0,
+    }
+}
+
+pub fn mark(t: &mut Ticks, value: f64, label: Label) -> Result<(), Error> {
+    let at = t.labels.len();
+    push(&mut t.labels, label)?;
+    push(&mut t.ticks, Tick { value: value, first: at, lines: 1 })
+}
+
+pub fn fall(lines: &[Label], first: usize, i: usize, size: f64) -> f64 {
+    let mut down: f64 = 0.0;
+    for k in 0..i {
+        let a: usize = first +% k;
+        let b: usize = a +% 1;
+        let mut step = LEADING * size;
+        if a < lines.len() && b < lines.len() {
+            step = max(step, lines[a].descent + lines[b].ascent + 0.05 * size);
+        }
+        down += step;
+    }
+    down
+}
+
+pub fn below(t: &mut Ticks, label: Label) -> Result<(), Error> {
+    push(&mut t.labels, label)?;
+    longer(&mut t.ticks);
+    Ok(())
+}
+
+fn longer(ticks: &mut [Tick]) {
+    let n = ticks.len();
+    if n > 0 {
+        ticks[n - 1].lines = ticks[n - 1].lines +% 1;
+    }
+}
+
+/// The height of a label of some lines beside an axis, where the middle of its capitals stands at the
+/// tick. Letters that are raised high count, and the usual ones do not.
+fn tall(all: &[Label], first: usize, lines: usize, size: f64) -> f64 {
+    let last: usize = first +% lines -% 1;
+    if lines == 0 || first >= all.len() || last >= all.len() {
+        return 0.0;
+    }
+    let cap = all[first].cap;
+    let up = max(all[first].ascent - cap - 0.1 * size, 0.0);
+    let down = max(all[last].descent - 0.25 * size, 0.0);
+    cap + fall(&all, first, lines - 1, size) + 2.0 * max(up, down)
+}
+
+pub fn apart(t: &Ticks, ruler: &Ruler) -> bool {
+    let map = over(&ruler, t.range);
+    let Some(m) = map else {
+        return t.ticks.len() <= 1;
+    };
+    let mut most: usize = 0;
+    for i in 0..t.ticks.len() {
+        if t.ticks[i].lines > most {
+            most = t.ticks[i].lines;
+        }
+    }
+    // More than a few lines do not occur.
+    let lines: usize = if !ruler.across { 1 } else { if most > 8 { 8 } else { most } };
+    for line in 0..lines {
+        let mut r = row();
+        for i in 0..t.ticks.len() {
+            let k = t.ticks[i];
+            let at: usize = k.first +% line;
+            if line < k.lines && at < t.labels.len() {
+                let size = if ruler.across {
+                    t.labels[at].width
+                } else {
+                    tall(&t.labels, k.first, k.lines, ruler.size)
+                };
+                r = standing(r, ruler.length * place(&m, k.value), size, ruler.gap);
+            }
+        }
+        if !r.clear {
+            return false;
+        }
+    }
+    true
+}
+
+/// How far a label of some lines reaches above its middle, or below it.
+fn half(t: &Ticks, k: Tick, up: bool, size: f64) -> f64 {
+    let last: usize = k.first +% k.lines -% 1;
+    if k.lines == 0 || k.first >= t.labels.len() || last >= t.labels.len() {
+        return 0.0;
+    }
+    let block = fall(&t.labels, k.first, k.lines - 1, size) / 2.0;
+    if up {
+        block + t.labels[k.first].ascent - t.labels[k.first].cap / 2.0
+    } else {
+        block + t.labels[last].descent + t.labels[last].cap / 2.0
+    }
+}
+
+/// The distance that two turned labels need, `a` being the one to the left. A label of several lines hangs
+/// lower by half of them, so that its first line stays off the axis.
+fn between(t: &Ticks, a: Tick, b: Tick, size: f64, sin: f64) -> f64 {
+    let lines_a = fall(&t.labels, a.first, a.lines -% 1, size);
+    let lines_b = fall(&t.labels, b.first, b.lines -% 1, size);
+    let lower = (lines_a - lines_b) / 2.0 * (1.0 - sin * sin);
+    half(&t, a, false, size) + half(&t, b, true, size) + lower
+}
+
+pub fn apart_turned(t: &Ticks, ruler: &Ruler, sin: f64) -> bool {
+    let map = over(&ruler, t.range);
+    let Some(m) = map else {
+        return t.ticks.len() <= 1;
+    };
+    for i in 1..max_count(t.ticks.len()) {
+        if i < t.ticks.len() {
+            let a = t.ticks[i - 1];
+            let b = t.ticks[i];
+            let d = ruler.length * (place(&m, b.value) - place(&m, a.value)) * sin;
+            // The upper side of a label looks to the left.
+            let need = if d >= 0.0 {
+                between(&t, a, b, ruler.size, sin)
+            } else {
+                between(&t, b, a, ruler.size, sin)
+            };
+            if !(f64_abs(d) >= need) {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+/// `n`, and 1 instead of 0.
+fn max_count(n: usize) -> usize
+    ensures result >= 1
+{
+    if n >= 1 { n } else { 1 }
+}

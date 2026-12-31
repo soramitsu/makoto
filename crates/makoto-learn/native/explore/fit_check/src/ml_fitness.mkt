@@ -1,0 +1,144 @@
+use ml_draw::uniform;
+use ml_fit::{Options, fit};
+use ml_fit_distance::{Distances, distances};
+use ml_fit_law::quantile;
+use ml_fit_sample::exact;
+use ml_fit_result::Basis;
+use ml_infer::{Caution, Effect, Kind, Reference, blank};
+use ml_log::ln;
+use ml_random::{Rng, seeded};
+use ml_real::{INFINITY, NAN};
+use ml_vec::push;
+
+pub fn plan() -> Plan {
+    Plan { draws: 999, seed: 1, most_steps: 200 }
+}
+
+/// Half of the distance between two results of `uniform`, so that none is 0.
+const HALF_STEP: f64 = 5.551115123125783e-17;
+
+fn draw(f: &Fit, n: usize, r: &mut Rng) -> Result<Vec<f64>, Error>
+    uses alloc
+{
+    let mut xs: Vec<f64> = vec_new();
+    for _i in 0..n {
+        let u = uniform(&mut r);
+        push(&mut xs, quantile(f.family, f.estimates, u + HALF_STEP))?;
+    }
+    Ok(xs)
+}
+
+pub fn drawn(f: &Fit, n: usize, seed: u64) -> Result<Vec<f64>, Error> {
+    let mut r = seeded(seed);
+    draw(&f, n, &mut r)
+}
+
+/// Whether an estimate is the least or the greatest observation.
+fn touches_the_data(f: &Fit) -> bool {
+    match f.basis {
+        Basis::Extremes => true,
+        _ => false,
+    }
+}
+
+fn has_estimates(f: &Fit) -> bool {
+    f.estimates[0] == f.estimates[0]
+}
+
+/// How many samples were at least as far away.
+#[derive(Copy)]
+struct Larger {
+    kolmogorov: usize,
+    cramer: usize,
+    anderson: usize,
+    draws: usize,
+    failed: usize,
+}
+
+/// One more for a statistic `d` of a sample beside the one of the data.
+fn counted(n: usize, d: f64, seen: f64) -> usize {
+    if d >= seen { n +% 1 } else { n }
+}
+
+fn compared(l: Larger, d: Distances, seen: Distances) -> Larger {
+    Larger {
+        kolmogorov: counted(l.kolmogorov, d.kolmogorov, seen.kolmogorov),
+        cramer: counted(l.cramer, d.cramer, seen.cramer),
+        anderson: counted(l.anderson, d.anderson, seen.anderson),
+        draws: l.draws +% 1,
+        failed: l.failed,
+    }
+}
+
+/// The distances of one more sample from its own fit, or `None` if that has no estimates.
+fn another(f: &Fit, n: usize, r: &mut Rng, o: Options) -> Result<Option<Distances>, Error>
+    uses alloc
+{
+    let xs = draw(&f, n, &mut r)?;
+    let s = exact(&xs)?;
+    let g = fit(f.family, &s, o)?;
+    if !has_estimates(&g) {
+        return Ok(None);
+    }
+    let d = distances(f.family, g.estimates, &xs)?;
+    Ok(Some(d))
+}
+
+fn test(kind: Kind, statistic: f64, larger: usize, l: Larger, n: usize) -> Test {
+    let mut t = blank(kind, ml_infer::options());
+    t.statistic = statistic;
+    t.first = n;
+    t.reference = Reference::Simulated;
+    if statistic == statistic {
+        let p = (1.0 + larger as% f64) / (1.0 + l.draws as% f64);
+        t.p_value = p;
+        t.ln_p = ln(p);
+    }
+    t.caution = Caution::Clear;
+    t
+}
+
+fn is_finite(xs: &[f64]) -> bool {
+    for i in 0..xs.len() {
+        if !(f64_abs(xs[i]) < INFINITY) {
+            return false;
+        }
+    }
+    true
+}
+
+pub fn fitness(f: &Fit, xs: &[f64], p: Plan) -> Result<Fitness, Error> {
+    let n = xs.len();
+    if n == 0 || n != f.used || p.draws == 0 || !has_estimates(&f) || !is_finite(&xs) {
+        return Err(Error::Domain);
+    }
+    let mut seen = distances(f.family, f.estimates, &xs)?;
+    if touches_the_data(&f) {
+        seen.anderson = NAN;
+    }
+    let mut r = seeded(p.seed);
+    let mut l = Larger { kolmogorov: 0, cramer: 0, anderson: 0, draws: 0, failed: 0 };
+    for _i in 0..p.draws {
+        let e = another(&f, n, &mut r, Options { most_steps: p.most_steps })?;
+        match e {
+            None => {
+                l.failed = l.failed +% 1;
+            }
+            Some(d) => {
+                l = compared(l, d, seen);
+            }
+        }
+    }
+    let mut first = test(Kind::KolmogorovFitted, seen.kolmogorov, l.kolmogorov, l, n);
+    first.effect = seen.kolmogorov;
+    first.effect_kind = Effect::LargestDistance;
+    Ok(
+        Fitness {
+            kolmogorov: first,
+            cramer: test(Kind::CramerVonMisesFitted, seen.cramer, l.cramer, l, n),
+            anderson: test(Kind::AndersonDarlingFitted, seen.anderson, l.anderson, l, n),
+            draws: l.draws,
+            failed: l.failed,
+        },
+    )
+}

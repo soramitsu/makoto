@@ -1,0 +1,160 @@
+use ml_matrix::{assemble, is_valid};
+use ml_matrix_cells::{cell_fits, write_column};
+use ml_real::{INFINITY, NAN};
+use ml_table::{Column, Values};
+use ml_vec::{filled, product, push};
+
+pub fn is_typed(d: &Data) -> bool {
+    is_valid(&d.x) && d.levels.len() == d.x.cols
+}
+
+/// Whether `v` is missing, or can stand in a column with this entry in `levels`.
+fn fits(v: f64, levels: usize) -> bool {
+    if v != v {
+        return true;
+    }
+    if levels == 0 {
+        return v < INFINITY && v > -INFINITY;
+    }
+    v >= 0.0 && v < levels as% f64 && f64_floor(v) == v
+}
+
+fn all_fit(x: &[f64], rows: usize, cols: usize, levels: &[usize]) -> bool
+    requires x.len() == rows * cols && levels.len() == cols
+{
+    for i in 0..rows {
+        for j in 0..cols {
+            proof {
+                cell_fits(i as int, j as int, rows as int, cols as int);
+            }
+            if !fits(x[i * cols + j], levels[j]) {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+pub fn numbers(x: Matrix) -> Result<Data, Error> {
+    if !is_valid(&x) {
+        return Err(Error::Shape);
+    }
+    let levels = filled(x.cols, 0usize)?;
+    mixed(x, levels)
+}
+
+pub fn mixed(x: Matrix, levels: Vec<usize>) -> Result<Data, Error> {
+    let d = Data { x: x, levels: levels };
+    match check(&d) {
+        Ok(_) => Ok(d),
+        Err(e) => Err(e),
+    }
+}
+
+pub fn check(d: &Data) -> Result<(), Error> {
+    if !is_typed(&d) {
+        return Err(Error::Shape);
+    }
+    if !all_fit(&d.x.data, d.x.rows, d.x.cols, &d.levels) {
+        return Err(Error::Domain);
+    }
+    Ok(())
+}
+
+/// The codes of a category as numbers, NaN for a missing one.
+fn codes(codes: &[u32], valid: &[bool]) -> Result<Vec<f64>, Error>
+    uses alloc
+    ensures match result {
+        Ok(v) => v.len() == codes.len(),
+        Err(_) => true,
+    }
+{
+    let mut out = filled(codes.len(), NAN)?;
+    put_codes(&codes, &valid, &mut out);
+    Ok(out)
+}
+
+fn put_codes(codes: &[u32], valid: &[bool], out: &mut [f64])
+    requires out.len() == codes.len()
+    ensures out.len() == old(out).len()
+{
+    for i in 0..codes.len() {
+        if i < valid.len() && valid[i] {
+            out[i] = codes[i] as f64;
+        }
+    }
+}
+
+/// The cells of a column as numbers or codes.
+fn cells(c: &Column) -> Result<Vec<f64>, Error>
+    uses alloc
+{
+    match c.values {
+        Values::Category(k) => codes(&k.codes, &c.valid),
+        Values::Text(_) => Err(Error::Domain),
+        _ => ml_table_columns::numbers(&c),
+    }
+}
+
+fn levels_of(c: &Column) -> usize {
+    match c.values {
+        Values::Boolean(_) => 2,
+        // A category without a label has missing cells only.
+        Values::Category(k) => if k.labels.spans.len() > 0 { k.labels.spans.len() } else { 1 },
+        _ => 0,
+    }
+}
+
+/// Write the chosen columns side by side.
+fn place(t: &Table, columns: &[usize], data: &mut [f64], levels: &mut Vec<usize>) -> Result<
+    (),
+    Error,
+>
+    uses alloc
+    requires data.len() == t.rows * columns.len()
+    ensures data.len() == old(data).len()
+{
+    let cols = columns.len();
+    for j in 0..cols {
+        let from = columns[j];
+        if from >= t.columns.len() {
+            return Err(Error::Domain);
+        }
+        let v = cells(&t.columns[from])?;
+        if v.len() != t.rows {
+            return Err(Error::Shape);
+        }
+        write_column(&mut data, t.rows, cols, j, &v);
+        push(&mut levels, levels_of(&t.columns[from]))?;
+    }
+    Ok(())
+}
+
+pub fn from_table(t: &Table, columns: &[usize]) -> Result<Data, Error> {
+    let cols = columns.len();
+    let size = match product(t.rows, cols) {
+        Some(n) => n,
+        None => {
+            return Err(Error::Limit);
+        }
+    };
+    let mut data = filled(size, NAN)?;
+    let mut levels: Vec<usize> = vec_new();
+    place(&t, &columns, &mut data, &mut levels)?;
+    if data.len() != size {
+        return Err(Error::Shape);
+    }
+    sealed(assemble(data, t.rows, cols), levels, cols)
+}
+
+fn sealed(x: Matrix, levels: Vec<usize>, cols: usize) -> Result<Data, Error>
+    ensures match result {
+        Ok(d) => typed(d) && d.x.cols == cols,
+        Err(_) => true,
+    }
+{
+    if x.cols != cols {
+        return Err(Error::Shape);
+    }
+    mixed(x, levels)
+}

@@ -1,0 +1,159 @@
+use ml_buffer::Buffer;
+use ml_explore_words::{LONGEST, cited, count, counted, decimals, shown};
+
+pub fn method(
+    b: &mut Book,
+    t: &Table,
+    from: &Source,
+    s: &Survey,
+    o: &Choices,
+    paged: usize,
+) -> Result<(), Error> {
+    b.chapter("How this report was made", "method");
+    let mut m = Buffer::new();
+    m.text("Makoto Learn (ml\\_explore) read ");
+    cited(&mut m, &from.name);
+    m.text(", ");
+    counted(&mut m, from.bytes, "byte");
+    m.text(". See summary.json for full precision and figures for PDF, EPS and SVG files.");
+    b.text_from(m);
+    b.section("Kinds of columns", "kinds");
+    b.item(
+        "A numeric column with two distinct values is categorical, as are truth values. Nearly unique integers or text count as identifiers.",
+    );
+    b.item(
+        "Quantiles use Hyndman and Fan type 7. Standard deviations use n − 1. Skewness and kurtosis include bias corrections. Infinite values are omitted.",
+    );
+    b.section("Associations", "measures");
+    b.item(
+        "For numeric pairs with both tests we double the smaller p-value from Spearman's correlation and the chi-squared bound for bias-corrected distance correlation of ranks.",
+    );
+    b.item(
+        "Spearman p-values are exact through 12 rows, including ties. Beyond that we use Student's t approximation. At 12 rows it gives 0.78 to 1.00 times the exact p-value above 0.01 and 0.36 to 0.76 times it from 0.0001 to 0.01.",
+    );
+    b.item(
+        "For numeric groups we use the Kruskal and Wallis test and compute η on the original values.",
+    );
+    b.item(
+        "For two categories we use Pearson's chi-squared test and Bergsma's correction to Cramér's V.",
+    );
+    b.item(
+        "Small tables and many ties can distort approximations. The probability of the observed table given its margins sets a lower bound on p.",
+    );
+    b.item(
+        "Local regression uses three robust iterations. Of eight spans from 2/3 to 1/16 we take the widest within 0.25 standard errors of the minimum five-fold validation error. See the caption. At bends near the ends, flattening can be as large as the scatter.",
+    );
+    let mut l = Buffer::new();
+    l.text("A category has at most ");
+    count(&mut l, o.limits.levels);
+    l.text(" levels of at least ");
+    count(&mut l, o.limits.least);
+    l.text(" rows here. The rarer ones are gathered as (others).");
+    b.item_from(l);
+    b.section("Peaks, rows and groups", "whole");
+    b.item(
+        "We compare the Hartigan dip with uniform draws and adjust for the column count. We randomize within rounding intervals and omit columns where one value exceeds 10% of rows.",
+    );
+    b.item(
+        "Seven related rules rank rows by flag count. This count has no probability interpretation. Rule 5 searches from random starts for the half with minimum covariance determinant and can miss it above 500 rows.",
+    );
+    b.item(
+        "Each correlation matrix component must exceed 95% of its counterparts in 200 same-size tables of independent normal draws.",
+    );
+    b.item(
+        "We test the first three components for a single peak. If three times the smallest p-value is at most 0.05, mean silhouette selects 2 to 8 k-means groups. The gap statistic uses up to 500 rows, 8 groups and 20 uniform tables.",
+    );
+    let mut c = Buffer::new();
+    c.text("K-means, the forest, robust distance, uniform tables and row sampling use seed ");
+    count(&mut c, o.seed as% usize);
+    c.text(
+        ". Identical inputs and options reproduce the report. Reordering rows can change groups.",
+    );
+    b.item_from(c);
+    b.section("Limits", "limits");
+    let mut r = Buffer::new();
+    if s.rows.len() < t.rows {
+        r.text("Associations are from ");
+        counted(&mut r, s.rows.len(), "row");
+        r.text(" drawn without repetition from ");
+        count(&mut r, t.rows);
+        r.text(", with the seed ");
+        count(&mut r, o.seed as% usize);
+        r.text(". Every other number is from all rows.");
+    } else {
+        r.text("All rows were used for everything");
+        if s.pairs.distance_rows > 0 && s.pairs.distance_rows < s.rows.len() {
+            r.text(" but the distance correlation, which is from ");
+            counted(&mut r, s.pairs.distance_rows, "row");
+            r.text(" drawn with the seed ");
+            count(&mut r, o.seed as% usize);
+        }
+        r.text(".");
+    }
+    b.item_from(r);
+    if s.pairs.distance_rows == 0 && s.pairs.tests > 0 {
+        b.item(
+            "The distance correlation was not computed, because there are too few rows or too many pairs. Relations between numbers that rise and fall may be missed.",
+        );
+    }
+    if s.fields.skipped > 0 {
+        let mut k = Buffer::new();
+        counted(&mut k, s.fields.skipped, "column");
+        k.text(" beyond the first ");
+        count(&mut k, o.limits.columns);
+        k.text(" took no part in the search for associations.");
+        b.item_from(k);
+    }
+    if paged < t.columns.len() {
+        let mut k = Buffer::new();
+        count(&mut k, paged);
+        k.text(" of ");
+        counted(&mut k, t.columns.len(), "column");
+        k.text(" have a section of their own. The option --pages changes the number.");
+        b.item_from(k);
+    }
+    b.item(
+        "Tests assume independent rows. Serial or group dependence can make p-values too small.",
+    );
+    b.item(
+        "Components, groups and robust distance use complete rows in the first 50 numeric columns with at least 80% of values present.",
+    );
+    b.item("Only sums, products and components address relations among three or more columns.");
+    typeset(&mut b)
+}
+
+/// Which fonts the files have.
+fn typeset(b: &mut Book) -> Result<(), Error>
+    uses alloc
+{
+    if b.sheets.fonts.len() == 0 {
+        b.item(
+            "PDF and EPS rely on local Helvetica and Symbol. Unsupported letters appear as ?. Use --font to embed fonts, or view the web page with your browser's fonts.",
+        );
+        return Ok(());
+    }
+    let mut named: usize = 0;
+    for i in 0..b.plates.len() {
+        named = named +% b.plates[i].named;
+    }
+    let mut m = Buffer::new();
+    m.text("The report and its figures are set in ");
+    for i in 0..b.sheets.fonts.len() {
+        if i > 0 {
+            m.text(", ");
+        }
+        let name = shown(&b.sheets.fonts[i].file.name, 63)?;
+        m.text(&name);
+    }
+    if named == 0 {
+        m.text(
+            ". Every file contains the letters that it shows. A character that these fonts lack is an empty box.",
+        );
+    } else {
+        m.text(". Some files also name a font that they do not contain, for ");
+        counted(&mut m, named, "text");
+        m.text(". The file summary.json says which.");
+    }
+    b.item_from(m);
+    Ok(())
+}

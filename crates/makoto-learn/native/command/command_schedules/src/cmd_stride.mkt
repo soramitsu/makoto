@@ -1,0 +1,183 @@
+use cmd_draft::{join, put};
+use cmd_path::{Part, halves, operands, pick, placed, saved};
+use cmd_rule::{At, bind, branch, give};
+use cmd_site::Pair;
+
+/// Add the text that consists of `parts`.
+fn cat<const N: usize>(d: &mut Draft, parts: [usize; N]) -> usize
+    uses alloc
+{
+    join(&mut d, &parts)
+}
+
+/// `a` if `first` holds, or `z`.
+fn either(first: bool, a: At, z: At) -> At {
+    if first { a } else { z }
+}
+
+/// Bind the test of the last exit.
+fn tested(d: &mut Draft, s: Site) -> usize
+    uses alloc
+{
+    bind(&mut d, "learn_test", s.condition)
+}
+
+/// Return `value` when the bound test holds, or the last value.
+fn decided(d: &mut Draft, s: Site, value: usize) -> usize
+    uses alloc
+{
+    let name = put(&mut d, "learn_test");
+    let yes = give(&mut d, value);
+    branch(&mut d, name, yes, s.no)
+}
+
+/// Run `steps`, write and return `value` when the test holds, or write and return the last value.
+fn written(d: &mut Draft, s: Site, steps: usize, value: usize) -> usize
+    uses alloc
+{
+    let last = give(&mut d, value);
+    let yes = cat(&mut d, [steps, s.store, last]);
+    let fail = cat(&mut d, [s.store, s.no]);
+    branch(&mut d, s.condition, yes, fail)
+}
+
+pub fn stride_separate(d: &mut Draft, site: Option<Site>) {
+    let s = match site {
+        Some(s) => s,
+        None => {
+            return;
+        }
+    };
+    if !s.joined || s.count != 2 || !s.fields[0].binary {
+        return;
+    }
+    strided(&mut d, s, false);
+}
+
+pub fn stride_placement(d: &mut Draft, site: Option<Site>) {
+    let s = match site {
+        Some(s) => s,
+        None => {
+            return;
+        }
+    };
+    if !s.joined || s.count != 2 || !s.fields[0].binary {
+        return;
+    }
+    strided(&mut d, s, true);
+}
+
+fn strided(d: &mut Draft, s: Site, placement: bool)
+    uses alloc
+{
+    for i in 0usize..2 {
+        for k in 0usize..2 {
+            for l in 0usize..2 {
+                if !placement || i != l {
+                    stride(&mut d, s, placement, 1 - i, k == 0, 1 - l);
+                }
+            }
+        }
+    }
+}
+
+/// The operand `early` crosses the match, and the second arm reads the operand `local` itself.
+fn stride(d: &mut Draft, s: Site, placement: bool, early: usize, on_hit: bool, local: usize)
+    uses alloc
+{
+    let site = Some(s);
+    let late = if on_hit { At::Return } else { At::After };
+    let firsts = [either(early == 0, At::Match, late), either(early == 1, At::Match, late)];
+    let seconds = [
+        either(local == 0, At::Before, At::Return),
+        either(local == 1, At::Before, At::Return),
+    ];
+    let list = halves(site, firsts, seconds);
+    let pair = saved(&mut d, site, &list, "learn_payload");
+    let save = pair.shared;
+    let fill = pair.before[1];
+    let expr = operands(&mut d, site, &list, "learn_payload");
+    let one = [pick(site, Part::First, At::After, At::After)];
+    let made_value = saved(&mut d, site, &one, "learn_arg");
+    let start = cat(&mut d, [s.read, s.call, pair.after[0]]);
+    let calc = bind(&mut d, "learn_arg0", expr.returns[0]);
+    let again = bind(&mut d, "learn_arg0", expr.returns[1]);
+    let combine = if on_hit { calc } else { 0 };
+    let value = if on_hit { made_value.returns[0] } else { pair.returns[0] };
+    let end = written(&mut d, s, combine, value);
+    let left = cat(&mut d, [start, end]);
+    let three = [list[0], list[1], pick(site, Part::Second, At::Before, At::After)];
+    let both = saved(&mut d, site, &three, "learn_payload");
+    let load = both.after[1];
+    let test = tested(&mut d, s);
+    let done = decided(&mut d, s, both.returns[1]);
+    let tail = cat(&mut d, [s.call, load, test, s.store, done]);
+    let right = cat(&mut d, [s.read, tail]);
+    let two = [
+        pick(site, Part::First, At::After, At::After),
+        pick(site, Part::Second, At::Before, At::Before),
+    ];
+    let own = saved(&mut d, site, &two, "learn_arg");
+    if placement {
+        let shared = halves(
+            site,
+            firsts,
+            [either(early == 0, At::Match, seconds[0]), either(early == 1, At::Match, seconds[1])],
+        );
+        let all = [shared[0], shared[1], pick(site, Part::Second, At::Return, At::After)];
+        let together = saved(&mut d, site, &all, "learn_payload");
+        let last = decided(&mut d, s, together.returns[1]);
+        let other = cat(&mut d, [s.read, s.call, load, test, s.store, last]);
+        let inside = cat(&mut d, [save, left]);
+        for at in 0usize..2 {
+            let pre = if at == 0 { fill } else { 0 };
+            let mid = if at == 0 { 0 } else { fill };
+            placed(&mut d, site, "arm-field", 0, Pair { first: inside, second: right }, pre, mid);
+            placed(
+                &mut d,
+                site,
+                "shared-field",
+                save,
+                Pair { first: left, second: other },
+                pre,
+                mid,
+            );
+        }
+        let shown = decided(&mut d, s, own.returns[1]);
+        for at in 0usize..2 {
+            let steps = cat(&mut d, if at == 0 { [again, test] } else { [test, again] });
+            let arm = cat(&mut d, [s.read, s.call, own.before[1], steps, s.store, shown]);
+            placed(&mut d, site, "field-result", save, Pair { first: left, second: arm }, 0, fill);
+        }
+        return;
+    }
+    if early == local {
+        let after = cat(&mut d, [s.read, s.call, test, load, s.store, done]);
+        for at in 0usize..2 {
+            let ends = Pair { first: left, second: if at == 0 { right } else { after } };
+            placed(&mut d, site, "repeat-operand", save, ends, fill, 0);
+            placed(&mut d, site, "repeat-operand", save, ends, 0, fill);
+        }
+    }
+    let copy = if on_hit { own.before[0] } else { both.before[0] };
+    let shown = if on_hit { own.returns[0] } else { both.returns[0] };
+    let plain = written(&mut d, s, combine, shown);
+    let a = cat(&mut d, [start, copy, plain]);
+    placed(&mut d, site, "both-fields", save, Pair { first: a, second: right }, 0, fill);
+    let steps = cat(&mut d, [copy, combine]);
+    let inner = written(&mut d, s, steps, shown);
+    let b = cat(&mut d, [start, inner]);
+    placed(&mut d, site, "both-fields", save, Pair { first: b, second: right }, 0, fill);
+    let loaded = written(&mut d, s, load, both.returns[1]);
+    let c = cat(&mut d, [s.read, s.call, loaded]);
+    placed(&mut d, site, "fill-success", save, Pair { first: left, second: c }, 0, fill);
+    let made = written(&mut d, s, again, own.returns[1]);
+    let e = cat(&mut d, [s.read, s.call, own.before[1], made]);
+    placed(&mut d, site, "fill-success", save, Pair { first: left, second: e }, 0, fill);
+    if s.read != 0 {
+        let ends = Pair { first: left, second: tail };
+        placed(&mut d, site, "fill-scalar", save, ends, s.read, fill);
+        let behind = cat(&mut d, [fill, s.read]);
+        placed(&mut d, site, "fill-scalar", save, ends, 0, behind);
+    }
+}

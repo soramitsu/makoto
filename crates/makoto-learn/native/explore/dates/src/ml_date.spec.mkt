@@ -1,0 +1,169 @@
+use ml_error::Error;
+
+/// The proleptic Gregorian calendar: the present rules hold for all years, also for those before
+/// 1582, when they were made. A day is known by its number. Day 0 is 1 January 1970.
+
+/// A day by its place in the calendar. The year before year 1 is year 0, and year -43 is 44 BC.
+#[derive(Copy)]
+pub struct Date {
+    pub year: i32,
+    /// From 1 to 12.
+    pub month: u8,
+    /// From 1 to the length of the month.
+    pub day: u8,
+}
+
+/// The numbers of 1 January of the first year and of 31 December of the last year that an `i32`
+/// holds.
+pub const FIRST_DAY: i64 = -784353015833;
+pub const LAST_DAY: i64 = 784351576776;
+
+/// The rule for years that are not negative: every fourth year is a leap year, except the full
+/// centuries that 400 does not divide.
+pub spec fn leap(year: int) -> bool {
+    year % 4 == 0 && (year % 100 != 0 || year % 400 == 0)
+}
+
+/// Whether a year has a 29 February. The rule repeats after 400 years, so 5368710 times 400 years
+/// are added to have a year that is not negative.
+pub fn is_leap(year: i32) -> bool
+    ensures result == leap(year + 2147484000);
+
+example is_leap(2000) == true;
+example is_leap(1900) != true;
+
+/// The number of days of a month, or 0 for a month that is not from 1 to 12.
+pub fn month_days(year: i32, month: u8) -> u8
+    ensures result <= 31
+    ensures 1 <= month && month <= 12 ==> result >= 28
+    ensures month == 0 || month > 12 ==> result == 0;
+
+example month_days(2024, 2) == 29;
+example month_days(2024, 2) != 32;
+
+/// Whether the calendar has this day.
+pub fn occurs(d: Date) -> bool
+    ensures result ==> 1 <= d.month && d.month <= 12 && 1 <= d.day && d.day <= 31;
+
+example occurs(Date { year: 2023, month: 2, day: 28 }) == true;
+example occurs(Date { year: 2023, month: 13, day: 1 }) != true;
+
+/// The number of a day, or `Error::Domain` for one that the calendar does not have.
+pub fn number(d: Date) -> Result<i64, Error>
+    ensures match result {
+        Ok(n) => -784400000000 <= n && n <= 784400000000,
+        Err(_) => true,
+    }
+    ensures d.month == 0 || d.month > 12 ==> is_err(result);
+
+example number(Date { year: 2000, month: 3, day: 1 }) == Ok(11017);
+example number(Date { year: 2000, month: 13, day: 1 }) != Ok(11323);
+
+/// The day with a number, or `Error::Domain` for a number that is not from `FIRST_DAY` to
+/// `LAST_DAY`.
+pub fn date_of(day: i64) -> Result<Date, Error>
+    ensures match result {
+        Ok(d) => 1 <= d.month && d.month <= 12 && 1 <= d.day && d.day <= 31,
+        Err(_) => true,
+    }
+    ensures is_ok(result) ==> -784353015833 <= day && day <= 784351576776;
+
+example date_of(11016) == Ok(Date { year: 2000, month: 2, day: 29 });
+example date_of(11016) != Ok(Date { year: 2000, month: 0, day: 1 });
+
+/// The day of the week by the numbers of ISO 8601: 1 for Monday to 7 for Sunday.
+pub fn weekday(day: i64) -> u8
+    ensures 1 <= result && result <= 7;
+
+example weekday(0) == 4;
+example weekday(0) != 0;
+
+/// The quarter of a month: 1 for January to March. 0 for a month that is not from 1 to 12.
+pub fn quarter(month: u8) -> u8
+    ensures result <= 4
+    ensures 1 <= month && month <= 12 ==> result == (month - 1) / 3 + 1;
+
+example quarter(6) == 2;
+example quarter(6) != 3;
+
+/// The day of the year from 1 to 366, or 0 for a day that the calendar does not have.
+pub fn year_day(d: Date) -> u16
+    ensures result <= 366;
+
+example year_day(Date { year: 2024, month: 12, day: 31 }) == 366;
+example year_day(Date { year: 2024, month: 12, day: 31 }) != 367;
+
+/// The number of day `day` of a year, or `Error::Domain` for a day that the year does not have.
+pub fn of_year_day(year: i32, day: u16) -> Result<i64, Error>
+    ensures day == 0 || day > 366 ==> is_err(result);
+
+example of_year_day(1970, 32) == Ok(31);
+example of_year_day(1970, 367) != Ok(366);
+
+/// A day by its week. The weeks of ISO 8601 go from Monday to Sunday and belong to the year that
+/// holds their Thursday, so that week 1 is the one with 4 January. The first days of January can
+/// lie in the last week of the year before, and the last ones of December in week 1 of the next.
+#[derive(Copy)]
+pub struct WeekDate {
+    pub year: i64,
+    /// From 1 to 52 or 53.
+    pub week: u8,
+    /// From 1 for Monday to 7 for Sunday.
+    pub weekday: u8,
+}
+
+/// The week of a day, or `Error::Domain` for a number that is not from `FIRST_DAY` to `LAST_DAY`.
+pub fn week_date(day: i64) -> Result<WeekDate, Error>
+    ensures match result {
+        Ok(w) => 1 <= w.week && w.week <= 53 && 1 <= w.weekday && w.weekday <= 7,
+        Err(_) => true,
+    };
+
+example week_date(0) == Ok(WeekDate { year: 1970, week: 1, weekday: 4 });
+example week_date(0) != Ok(WeekDate { year: 1970, week: 54, weekday: 4 });
+
+/// The number of weeks of a year in the sense of `WeekDate`: 53 when it begins on a Thursday, or
+/// on a Wednesday and is a leap year, and 52 otherwise.
+pub fn weeks(year: i32) -> u8
+    ensures 52 <= result && result <= 53;
+
+example weeks(2020) == 53;
+example weeks(2020) != 54;
+
+/// The number of the day at a place in a week, or `Error::Domain` for a week that the year does
+/// not have, a weekday that is not from 1 to 7, a year beyond an `i32`, and a day beyond
+/// `FIRST_DAY` or `LAST_DAY`.
+pub fn of_week_date(w: WeekDate) -> Result<i64, Error>
+    ensures w.week == 0 || w.week > 53 || w.weekday == 0 || w.weekday > 7 ==> is_err(result);
+
+example of_week_date(WeekDate { year: 1970, week: 1, weekday: 4 }) == Ok(0);
+example of_week_date(WeekDate { year: 1970, week: 54, weekday: 4 }) != Ok(371);
+
+/// The number of the first day of a month, where months are counted from January of year 0: month
+/// `m` of year `y` is number `12 y + m - 1`. `Error::Domain` for a month of a year beyond an
+/// `i32`.
+pub fn month_start(month: i64) -> Result<i64, Error>
+    ensures match result {
+        Ok(n) => -784400000000 <= n && n <= 784400000000,
+        Err(_) => true,
+    }
+    ensures is_ok(result) ==> -25769803776 <= month && month <= 25769803775;
+
+example month_start(23641) == Ok(31);
+example month_start(25769803776) != Ok(0);
+
+/// The month of a date, counted as in `month_start`.
+pub fn month_number(d: Date) -> i64
+    requires 1 <= d.month && d.month <= 12
+    ensures result == d.year * 12 + d.month - 1;
+
+example month_number(Date { year: 1970, month: 2, day: 1 }) == 23641;
+example month_number(Date { year: 1970, month: 2, day: 1 }) != 23640;
+
+/// `a / b` rounded down, where `/` alone rounds toward zero.
+pub fn floored(a: i64, b: i64) -> i64
+    requires b > 0
+    ensures result * b <= a && a < result * b + b;
+
+example floored(-1, 7) == -1;
+example floored(-1, 7) != 0;

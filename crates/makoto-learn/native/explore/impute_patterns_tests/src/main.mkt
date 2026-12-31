@@ -1,0 +1,844 @@
+// Checks of `ml_impute_patterns`. With an argument the program runs its own checks: what the
+// functions refuse, tables, and how often Little's test rejects in simulations. Without one it
+// answers the requests of `verify.py` from the standard input, as `ml_infer_requests` describes
+// them. The fields of an answer have a bar between them, and the numbers of a list a comma after
+// each.
+
+mod ml_buffer;
+mod ml_check;
+mod ml_draw;
+mod ml_error;
+mod ml_exp;
+mod ml_impute_data;
+mod ml_impute_little;
+mod ml_impute_normal;
+mod ml_impute_normal_step;
+mod ml_impute_patterns;
+mod ml_impute_related;
+mod ml_infer;
+mod ml_infer_adjust;
+mod ml_infer_requests;
+mod ml_matrix;
+mod ml_random;
+mod ml_real;
+mod ml_table;
+mod ml_texts;
+mod ml_vec;
+
+use ml_buffer::Buffer;
+use ml_check::Report;
+use ml_draw::{chance, normal};
+use ml_error::Error;
+use ml_exp::exp;
+use ml_impute_data::{Data, check, from_table, mixed, numbers};
+use ml_impute_little::little;
+use ml_impute_normal::{NormalOptions, fit, normal_options};
+use ml_impute_normal_step::conditional;
+use ml_impute_patterns::{Holes, both_present, holes, holes_of_table, patterns};
+use ml_impute_related::{Comparison, Related, RelatedOptions, related, related_options};
+use ml_infer::Test;
+use ml_infer_adjust::Adjustment;
+use ml_infer_requests::{
+    Input,
+    at_end,
+    print_line,
+    read_input,
+    show_error,
+    show_number,
+    show_test,
+    take_byte,
+    take_count,
+    take_counts,
+    take_number,
+    take_numbers,
+};
+use ml_matrix::{Matrix, from_vec, zeros};
+use ml_random::{Rng, seeded};
+use ml_real::{INFINITY, NAN};
+use ml_table::{Table, add, boolean_column, empty, integer_column, real_column, text_column};
+use ml_vec::{filled, push};
+
+fn main() -> u8
+    uses io, alloc, env
+{
+    let mut text = [0u8; 1024];
+    let length = os_arg(1, &mut text);
+    let mut r = Report::new();
+    let done = if length == -2 { serve() } else { own_checks(&mut r) };
+    match done {
+        Ok(_) => {}
+        Err(_) => r.expect("no error", false),
+    }
+    if length == -2 {
+        return if r.failed { 1 } else { 0 };
+    }
+    r.finish()
+}
+
+// Requests
+
+fn serve() -> Result<(), Error>
+    uses io, alloc
+{
+    let mut i = read_input()?;
+    for _request in 0..u64::MAX {
+        if at_end(&i) {
+            break;
+        }
+        let op = take_byte(&mut i);
+        let mut b = Buffer::new();
+        if op == 5 {
+            of_conditional(&mut i, &mut b)?;
+        } else {
+            if op == 6 {
+                of_work(&mut i, &mut b)?;
+            } else {
+                of_matrix(op, &mut i, &mut b)?;
+            }
+        }
+        print_line(b)?;
+    }
+    Ok(())
+}
+
+fn of_matrix(op: usize, i: &mut Input, b: &mut Buffer) -> Result<(), Error>
+    uses alloc
+{
+    let rows = take_count(&mut i);
+    let cols = take_count(&mut i);
+    let data = take_numbers(&mut i)?;
+    let x = from_vec(data, rows, cols)?;
+    if op == 1 {
+        return answer_patterns(&x, &mut b);
+    }
+    if op == 2 {
+        return answer_related(x, &mut i, &mut b);
+    }
+    if op == 3 {
+        return answer_fit(&x, &mut i, &mut b);
+    }
+    let r = little(&x);
+    show_test(&mut b, &r);
+    Ok(())
+}
+
+fn bar(b: &mut Buffer)
+    uses alloc
+{
+    b.byte(124);
+}
+
+fn show_counts(b: &mut Buffer, v: &[usize])
+    uses alloc
+{
+    for k in 0..v.len() {
+        b.uint(v[k] as% u64);
+        b.byte(44);
+    }
+}
+
+fn show_marks(b: &mut Buffer, v: &[bool])
+    uses alloc
+{
+    for k in 0..v.len() {
+        b.uint(if v[k] { 1 } else { 0 });
+        b.byte(44);
+    }
+}
+
+fn show_list(b: &mut Buffer, v: &[f64])
+    uses alloc
+{
+    for k in 0..v.len() {
+        show_number(&mut b, v[k]);
+        b.byte(44);
+    }
+}
+
+fn show_count(b: &mut Buffer, n: usize)
+    uses alloc
+{
+    b.uint(n as% u64);
+}
+
+fn answer_patterns(x: &Matrix, b: &mut Buffer) -> Result<(), Error>
+    uses alloc
+{
+    let h = holes(&x)?;
+    let p = patterns(&h)?;
+    let pairs = both_present(&h)?;
+    show_count(&mut b, p.count);
+    bar(&mut b);
+    show_marks(&mut b, &p.missing);
+    bar(&mut b);
+    show_counts(&mut b, &p.sizes);
+    bar(&mut b);
+    show_counts(&mut b, &p.holes);
+    bar(&mut b);
+    show_counts(&mut b, &p.of);
+    bar(&mut b);
+    show_counts(&mut b, &p.order);
+    bar(&mut b);
+    show_counts(&mut b, &p.starts);
+    bar(&mut b);
+    show_counts(&mut b, &p.by_column);
+    bar(&mut b);
+    b.uint(if p.monotone { 1 } else { 0 });
+    bar(&mut b);
+    show_count(&mut b, p.complete);
+    bar(&mut b);
+    show_count(&mut b, p.gaps);
+    bar(&mut b);
+    show_counts(&mut b, &pairs);
+    Ok(())
+}
+
+fn adjustment_of(code: usize) -> Adjustment {
+    match code {
+        0 => Adjustment::Bonferroni,
+        1 => Adjustment::Holm,
+        2 => Adjustment::Hochberg,
+        3 => Adjustment::BenjaminiHochberg,
+        _ => Adjustment::BenjaminiYekutieli,
+    }
+}
+
+/// The lists, or with `which` below their length one of the tests.
+fn answer_related(x: Matrix, i: &mut Input, b: &mut Buffer) -> Result<(), Error>
+    uses alloc
+{
+    let levels = take_counts(&mut i)?;
+    let ranks = take_count(&mut i);
+    let how = take_count(&mut i);
+    let level = take_number(&mut i);
+    let which = take_count(&mut i);
+    let d = mixed(x, levels)?;
+    let o = RelatedOptions {
+        comparison: if ranks == 1 { Comparison::Ranks } else { Comparison::Means },
+        adjustment: adjustment_of(how),
+        level: level,
+    };
+    let r = related(&d, o)?;
+    if which < r.tests.len() {
+        let t: Result<Test, Error> = Ok(r.tests[which]);
+        show_test(&mut b, &t);
+        return Ok(());
+    }
+    show_related(&r, &mut b);
+    Ok(())
+}
+
+fn show_related(r: &Related, b: &mut Buffer)
+    uses alloc
+{
+    show_counts(&mut b, &r.holes);
+    bar(&mut b);
+    show_counts(&mut b, &r.values);
+    bar(&mut b);
+    show_list(&mut b, &r.adjusted);
+    bar(&mut b);
+    show_count(&mut b, r.untested);
+}
+
+fn answer_fit(x: &Matrix, i: &mut Input, b: &mut Buffer) -> Result<(), Error>
+    uses alloc
+{
+    let tolerance = take_number(&mut i);
+    let limit = take_count(&mut i);
+    let r = fit(&x, NormalOptions { tolerance: tolerance, limit: limit });
+    match r {
+        Ok(f) => {
+            show_list(&mut b, &f.mean);
+            bar(&mut b);
+            show_list(&mut b, &f.covariance.data);
+            bar(&mut b);
+            show_number(&mut b, f.log_likelihood);
+            bar(&mut b);
+            show_number(&mut b, f.remaining);
+            bar(&mut b);
+            show_number(&mut b, f.rate);
+            bar(&mut b);
+            show_count(&mut b, f.rows);
+            bar(&mut b);
+            show_count(&mut b, f.numbers);
+            bar(&mut b);
+            show_count(&mut b, f.iterations);
+            bar(&mut b);
+            b.uint(if f.converged { 1 } else { 0 });
+        }
+        Err(e) => show_error(&mut b, e),
+    }
+    Ok(())
+}
+
+fn marks_of(codes: &[usize]) -> Result<Vec<bool>, Error>
+    uses alloc
+{
+    let mut out: Vec<bool> = vec_new();
+    for k in 0..codes.len() {
+        push(&mut out, codes[k] == 1)?;
+    }
+    Ok(out)
+}
+
+fn of_conditional(i: &mut Input, b: &mut Buffer) -> Result<(), Error>
+    uses alloc
+{
+    let p = take_count(&mut i);
+    let k = take_numbers(&mut i)?;
+    let codes = take_counts(&mut i)?;
+    let missing = marks_of(&codes)?;
+    let m = from_vec(k, p, p)?;
+    let r = conditional(&m, &missing);
+    match r {
+        Ok(c) => {
+            show_counts(&mut b, &c.holes);
+            bar(&mut b);
+            show_list(&mut b, &c.weights.data);
+            bar(&mut b);
+            show_list(&mut b, &c.lower.data);
+            bar(&mut b);
+            show_list(&mut b, &c.covariance.data);
+            bar(&mut b);
+            show_number(&mut b, c.log_det);
+        }
+        Err(e) => show_error(&mut b, e),
+    }
+    Ok(())
+}
+
+/// Work on drawn data, for its processor time: 0 for the data alone, 1 for the patterns and the
+/// pairs of columns, 2 for the related columns, 3 for the fit and 4 for the test.
+fn of_work(i: &mut Input, b: &mut Buffer) -> Result<(), Error>
+    uses alloc
+{
+    let what = take_count(&mut i);
+    let rows = take_count(&mut i);
+    let cols = take_count(&mut i);
+    let share = take_number(&mut i);
+    let mut g = seeded(rows as% u64);
+    let x = drawn(rows, cols, share, Shape::Normal, &mut g)?;
+    if what == 1 {
+        let h = holes(&x)?;
+        show_count(&mut b, patterns(&h)?.count);
+        show_count(&mut b, both_present(&h)?.len());
+    }
+    if what == 2 {
+        let d = numbers(x)?;
+        show_count(&mut b, related(&d, related_options())?.untested);
+        return Ok(());
+    }
+    if what == 3 {
+        show_count(&mut b, fit(&x, normal_options())?.iterations);
+    }
+    if what == 4 {
+        show_count(&mut b, little(&x)?.groups);
+    }
+    Ok(())
+}
+
+// Drawn data
+
+#[derive(Copy)]
+enum Shape {
+    Normal,
+    /// The exponential function of normal numbers.
+    Skewed,
+    /// Normal rows divided by the root of a chi-squared number with 3 degrees of freedom over 3.
+    Heavy,
+}
+
+/// The factor for a row of the heavy-tailed data.
+fn stretch(g: &mut Rng) -> f64 {
+    let a = normal(&mut g);
+    let b = normal(&mut g);
+    let c = normal(&mut g);
+    1.0 / f64_sqrt((a * a + b * b + c * c) / 3.0)
+}
+
+/// A row whose columns have a correlation of 1/2 with each other.
+fn draw_row(out: &mut [f64], shape: Shape, g: &mut Rng)
+    ensures out.len() == old(out).len()
+{
+    let common = normal(&mut g);
+    let factor = match shape {
+        Shape::Heavy => stretch(&mut g),
+        _ => 1.0,
+    };
+    for j in 0..out.len() {
+        let own = normal(&mut g);
+        let z = (common + own) * f64_sqrt(0.5) * factor;
+        out[j] = match shape {
+            Shape::Skewed => exp(z),
+            _ => z,
+        };
+    }
+}
+
+fn punch(row: &mut [f64], share: f64, g: &mut Rng)
+    ensures row.len() == old(row).len()
+{
+    for j in 0..row.len() {
+        let gone = chance(&mut g, share);
+        if gone {
+            row[j] = NAN;
+        }
+    }
+}
+
+fn draw_all(out: &mut [f64], cols: usize, share: f64, shape: Shape, g: &mut Rng)
+    ensures out.len() == old(out).len()
+{
+    let mut at: usize = 0;
+    let n = out.len();
+    while cols > 0 && at <= n && cols <= n - at
+        invariant out.len() == n
+        decreases n + 1 - at
+    {
+        draw_row(&mut out[at..at + cols], shape, &mut g);
+        punch(&mut out[at..at + cols], share, &mut g);
+        at = at + cols;
+    }
+}
+
+/// Data with a share of holes completely at random.
+fn drawn(rows: usize, cols: usize, share: f64, shape: Shape, g: &mut Rng) -> Result<Matrix, Error>
+    uses alloc
+{
+    let mut x = zeros(rows, cols)?;
+    draw_all(&mut x.data, cols, share, shape, &mut g);
+    Ok(x)
+}
+
+// Own checks
+
+fn own_checks(r: &mut Report) -> Result<(), Error>
+    uses io, alloc
+{
+    refusals(&mut r)?;
+    tables(&mut r)?;
+    simulations(&mut r)
+}
+
+fn is_domain(e: Error) -> bool {
+    match e {
+        Error::Domain => true,
+        _ => false,
+    }
+}
+
+fn is_shape(e: Error) -> bool {
+    match e {
+        Error::Shape => true,
+        _ => false,
+    }
+}
+
+/// Whether the fit and the test both refuse the numbers with `Error::Domain`.
+fn both_refuse(data: Vec<f64>, rows: usize, cols: usize) -> Result<bool, Error>
+    uses alloc
+{
+    let x = from_vec(data, rows, cols)?;
+    let a = match fit(&x, normal_options()) {
+        Ok(_) => false,
+        Err(e) => is_domain(e),
+    };
+    let b = match little(&x) {
+        Ok(_) => false,
+        Err(e) => is_domain(e),
+    };
+    Ok(a && b)
+}
+
+fn copied_of(x: &[f64]) -> Result<Vec<f64>, Error>
+    uses alloc
+{
+    let mut v: Vec<f64> = vec_new();
+    for i in 0..x.len() {
+        push(&mut v, x[i])?;
+    }
+    Ok(v)
+}
+
+fn refusals(r: &mut Report) -> Result<(), Error>
+    uses io, alloc
+{
+    let constant = [1.0, 2.0, 1.0, 5.0, 1.0, NAN, 1.0, 7.0];
+    r.expect("a constant column", both_refuse(copied_of(&constant)?, 4, 2)?);
+    let single = [3.0, 2.0, NAN, 5.0, NAN, 4.0, NAN, 7.0];
+    r.expect("a column with one number", both_refuse(copied_of(&single)?, 4, 2)?);
+    let empty_column = [NAN, 2.0, NAN, 5.0, NAN, 4.0, NAN, 7.0];
+    r.expect("a column without numbers", both_refuse(copied_of(&empty_column)?, 4, 2)?);
+    let wild = [3.0, 2.0, INFINITY, 5.0, 1.0, 4.0, NAN, 7.0];
+    r.expect("an infinity", both_refuse(copied_of(&wild)?, 4, 2)?);
+    let twice = [1.0, 2.0, 2.0, 4.0, 3.0, 6.0, NAN, 8.0, 5.0, 10.0];
+    r.expect("a column that is twice another", both_refuse(copied_of(&twice)?, 5, 2)?);
+    let whole = [1.0, 2.0, 2.0, 3.0, 3.0, 9.0, 0.0, 1.0];
+    let x = from_vec(copied_of(&whole)?, 4, 2)?;
+    let one_pattern = match little(&x) {
+        Ok(_) => false,
+        Err(e) => is_domain(e),
+    };
+    r.expect("one pattern has nothing to compare", one_pattern);
+    let short = Holes { rows: 2, cols: 2, missing: filled(3, true)? };
+    let a = match patterns(&short) {
+        Ok(_) => false,
+        Err(e) => is_shape(e),
+    };
+    let b = match both_present(&short) {
+        Ok(_) => false,
+        Err(e) => is_shape(e),
+    };
+    r.expect("marks that do not fit", a && b);
+    classes_refused(&mut r)
+}
+
+fn refused(rows: usize, cols: usize, data: &[f64], levels: &[usize]) -> Result<bool, Error>
+    uses alloc
+{
+    let x = from_vec(copied_of(&data)?, rows, cols)?;
+    let mut l: Vec<usize> = vec_new();
+    for i in 0..levels.len() {
+        push(&mut l, levels[i])?;
+    }
+    let d = Data { x: x, levels: l };
+    let mut o = related_options();
+    let a = match check(&d) {
+        Ok(_) => false,
+        Err(_) => true,
+    };
+    let b = match related(&d, o) {
+        Ok(_) => false,
+        Err(_) => true,
+    };
+    Ok(a && b)
+}
+
+fn classes_refused(r: &mut Report) -> Result<(), Error>
+    uses io, alloc
+{
+    let data = [0.0, 1.0, 1.0, NAN, 2.0, 0.5];
+    let numbers_and_classes = [3usize, 0];
+    let few = [2usize, 0];
+    let broken = [3usize, 2];
+    let one = [3usize];
+    r.expect("three classes and numbers", !refused(3, 2, &data, &numbers_and_classes)?);
+    r.expect("a class out of range", refused(3, 2, &data, &few)?);
+    r.expect("a class that is not whole", refused(3, 2, &data, &broken)?);
+    r.expect("no entry for a column", refused(3, 2, &data, &one)?);
+    let minus = [-1.0, 0.0];
+    let two = [2usize];
+    r.expect("a class below 0", refused(2, 1, &minus, &two)?);
+    let d = numbers(from_vec(copied_of(&data)?, 3, 2)?)?;
+    let mut o = related_options();
+    o.level = 1.0;
+    let level = match related(&d, o) {
+        Ok(_) => false,
+        Err(e) => is_domain(e),
+    };
+    r.expect("a level of 1", level);
+    Ok(())
+}
+
+fn letter(name: &[u8]) -> Result<Vec<u8>, Error>
+    uses alloc
+{
+    ml_vec::copied(&name)
+}
+
+fn flags(x: &[bool]) -> Result<Vec<bool>, Error>
+    uses alloc
+{
+    let mut v: Vec<bool> = vec_new();
+    for i in 0..x.len() {
+        push(&mut v, x[i])?;
+    }
+    Ok(v)
+}
+
+fn put_reals(t: &mut Table, name: &[u8], x: &[f64], there: &[bool]) -> Result<(), Error>
+    uses alloc
+    requires ml_table::sound(t)
+    ensures ml_table::sound(t)
+{
+    let own = ml_vec::copied(&x)?;
+    let valid = flags(&there)?;
+    let label = letter(&name)?;
+    if own.len() != valid.len() {
+        return Err(Error::Shape);
+    }
+    add(&mut t, real_column(label, own, valid))
+}
+
+fn put_integers(t: &mut Table, name: &[u8], x: &[i64], there: &[bool]) -> Result<(), Error>
+    uses alloc
+    requires ml_table::sound(t)
+    ensures ml_table::sound(t)
+{
+    let own = ml_vec::copied(&x)?;
+    let valid = flags(&there)?;
+    let label = letter(&name)?;
+    if own.len() != valid.len() {
+        return Err(Error::Shape);
+    }
+    add(&mut t, integer_column(label, own, valid))
+}
+
+fn put_booleans(t: &mut Table, name: &[u8], x: &[bool], there: &[bool]) -> Result<(), Error>
+    uses alloc
+    requires ml_table::sound(t)
+    ensures ml_table::sound(t)
+{
+    let own = flags(&x)?;
+    let valid = flags(&there)?;
+    let label = letter(&name)?;
+    if own.len() != valid.len() {
+        return Err(Error::Shape);
+    }
+    add(&mut t, boolean_column(label, own, valid))
+}
+
+/// A column of texts, each of them `w`.
+fn put_words(t: &mut Table, there: &[bool]) -> Result<(), Error>
+    uses alloc
+    requires ml_table::sound(t)
+    ensures ml_table::sound(t)
+{
+    let mut words = ml_texts::none();
+    for _i in 0..there.len() {
+        ml_texts::append(&mut words, "w")?;
+    }
+    let valid = flags(&there)?;
+    let label = letter("w")?;
+    if words.spans.len() != valid.len() || !ml_texts::checked(&words) {
+        return Err(Error::Shape);
+    }
+    add(&mut t, text_column(label, words, valid))
+}
+
+fn a_table() -> Result<Table, Error>
+    uses alloc
+{
+    let mut t = empty();
+    let v1 = [0.5, 1.5, 2.5, 3.5];
+    let v2 = [true, false, true, true];
+    put_reals(&mut t, "x", &v1, &v2)?;
+    let v3 = [7i64, 6, 5, 4];
+    let v4 = [true, false, true, false];
+    put_integers(&mut t, "n", &v3, &v4)?;
+    let v5 = [false, false, true, false];
+    let v6 = [false, true, true, true];
+    put_booleans(&mut t, "b", &v5, &v6)?;
+    let v7 = [false, false, true, true];
+    put_words(&mut t, &v7)?;
+    Ok(t)
+}
+
+fn cell(d: &Data, i: usize, j: usize) -> f64 {
+    let at = i *% d.x.cols +% j;
+    if at < d.x.data.len() { d.x.data[at] } else { INFINITY }
+}
+
+fn tables(r: &mut Report) -> Result<(), Error>
+    uses io, alloc
+{
+    let t = a_table()?;
+    let h = holes_of_table(&t)?;
+    let wanted = [
+        false,
+        false,
+        true,
+        true,
+        true,
+        true,
+        false,
+        true,
+        false,
+        false,
+        false,
+        false,
+        false,
+        true,
+        false,
+        false,
+    ];
+    let mut same = h.rows == 4 && h.cols == 4 && h.missing.len() == 16;
+    for i in 0..16usize {
+        same = same && i < h.missing.len() && h.missing[i] == wanted[i];
+    }
+    r.expect("the holes of a table", same);
+    let p = patterns(&h)?;
+    r.expect("four different rows", p.count == 4 && p.complete == 1 && p.gaps == 6);
+    let columns = [2usize, 0, 1];
+    let d = from_table(&t, &columns)?;
+    let shape = d.x.rows == 4 && d.x.cols == 3 && d.levels.len() == 3;
+    r.expect(
+        "the levels of a table",
+        shape && d.levels[0] == 2 && d.levels[1] == 0 && d.levels[2] == 0,
+    );
+    let missing = cell(&d, 0, 0) != cell(&d, 0, 0) && cell(&d, 1, 1) != cell(&d, 1, 1);
+    let there = cell(&d, 2, 0) == 1.0 && cell(&d, 3, 0) == 0.0 && cell(&d, 2, 1) == 2.5;
+    r.expect("the values of a table", missing && there && cell(&d, 2, 2) == 5.0);
+    let texts = [3usize];
+    let far = [4usize];
+    let a = match from_table(&t, &texts) {
+        Ok(_) => false,
+        Err(e) => is_domain(e),
+    };
+    let b = match from_table(&t, &far) {
+        Ok(_) => false,
+        Err(e) => is_domain(e),
+    };
+    r.expect("texts and columns that are not there", a && b);
+    Ok(())
+}
+
+// Simulations
+
+/// How the holes come about.
+#[derive(Copy)]
+enum Cause {
+    /// Every number is missing with the probability 1/5.
+    Random,
+    /// The second and the third column are missing more often where the first is large.
+    Observed,
+    /// The second column is missing where it is large itself, and the columns are independent.
+    Itself,
+}
+
+fn chance_of(z: f64) -> f64 {
+    if z > 0.0 { 0.35 } else { 0.05 }
+}
+
+fn draw_related(row: &mut [f64], cause: Cause, g: &mut Rng)
+    ensures row.len() == old(row).len()
+{
+    if row.len() != 3 {
+        return;
+    }
+    match cause {
+        Cause::Observed => {
+            draw_row(&mut row, Shape::Normal, &mut g);
+            let p = chance_of(row[0]);
+            punch(&mut row[1..3], p, &mut g);
+        }
+        _ => {
+            for j in 0..3usize
+                invariant row.len() == 3
+            {
+                row[j] = normal(&mut g);
+            }
+            let p = chance_of(row[1]);
+            punch(&mut row[1..2], p, &mut g);
+        }
+    }
+}
+
+fn draw_caused(out: &mut [f64], rows: usize, cause: Cause, g: &mut Rng)
+    requires out.len() == rows * 3
+    ensures out.len() == old(out).len()
+{
+    for i in 0..rows {
+        draw_related(&mut out[i * 3..i * 3 + 3], cause, &mut g);
+    }
+}
+
+fn caused(rows: usize, cause: Cause, shape: Shape, g: &mut Rng) -> Result<Matrix, Error>
+    uses alloc
+{
+    match cause {
+        Cause::Random => drawn(rows, 3, 0.2, shape, &mut g),
+        _ => {
+            let mut x = zeros(rows, 3)?;
+            fill_caused(&mut x.data, rows, cause, &mut g);
+            Ok(x)
+        }
+    }
+}
+
+fn fill_caused(out: &mut [f64], rows: usize, cause: Cause, g: &mut Rng)
+    ensures out.len() == old(out).len()
+{
+    if rows < 1000000 && out.len() == rows * 3 {
+        draw_caused(&mut out, rows, cause, &mut g);
+    }
+}
+
+#[derive(Copy)]
+struct Share {
+    /// The share of probabilities below 0.05.
+    rejected: f64,
+    /// The samples for which the test is not defined.
+    failed: usize,
+}
+
+fn share_of(rows: usize, cause: Cause, shape: Shape, rounds: usize, g: &mut Rng) -> Result<
+    Share,
+    Error,
+>
+    uses alloc
+{
+    let mut hits: usize = 0;
+    let mut failed: usize = 0;
+    for _k in 0..rounds {
+        let x = caused(rows, cause, shape, &mut g)?;
+        match little(&x) {
+            Ok(t) => {
+                if t.p_value < 0.05 {
+                    hits = hits +% 1;
+                }
+            }
+            Err(_) => {
+                failed = failed +% 1;
+            }
+        }
+    }
+    Ok(Share { rejected: hits as% f64 / rounds as% f64, failed: failed })
+}
+
+/// Print the shares for 50, 200 and 1000 rows. Whether all are from `low` to `high`.
+fn line_of(name: &[u8], cause: Cause, shape: Shape, low: f64, high: f64, g: &mut Rng) -> Result<
+    bool,
+    Error,
+>
+    uses io, alloc
+{
+    let mut b = Buffer::new();
+    b.text("rejected of 5%: ");
+    b.text(&name);
+    let sizes = [50usize, 200, 1000];
+    let mut good = true;
+    for k in 0..3usize {
+        let s = share_of(sizes[k], cause, shape, 2000, &mut g)?;
+        b.text(", ");
+        show_count(&mut b, sizes[k]);
+        b.text(" rows ");
+        b.fixed((s.rejected * 10000.0 + 0.5) as% i64, 4);
+        if s.failed > 0 {
+            b.text(" with ");
+            show_count(&mut b, s.failed);
+            b.text(" undefined");
+        }
+        good = good && s.rejected >= low && s.rejected <= high && s.failed == 0;
+    }
+    print_line(b)?;
+    Ok(good)
+}
+
+fn simulations(r: &mut Report) -> Result<(), Error>
+    uses io, alloc
+{
+    let mut g = seeded(20270);
+    // Four standard errors of a share of 2000 around 0.05 are 0.0195.
+    let a = line_of("normal", Cause::Random, Shape::Normal, 0.03, 0.07, &mut g)?;
+    r.expect("the level for normal data", a);
+    let b = line_of("skewed", Cause::Random, Shape::Skewed, 0.0, 0.2, &mut g)?;
+    r.expect("the level for skewed data", b);
+    let c = line_of("heavy tails", Cause::Random, Shape::Heavy, 0.0, 0.2, &mut g)?;
+    r.expect("the level for heavy tails", c);
+    let d = line_of("holes by another column", Cause::Observed, Shape::Normal, 0.3, 1.0, &mut g)?;
+    r.expect("holes that depend on another column are noticed", d);
+    let e = line_of("holes by the value itself", Cause::Itself, Shape::Normal, 0.03, 0.07, &mut g)?;
+    r.expect("holes that depend on the value alone are not", e);
+    Ok(())
+}

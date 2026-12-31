@@ -1,0 +1,141 @@
+use ml_exp::exp;
+use ml_hyper::{asinh, sinh};
+use ml_log::ln;
+use ml_real::{INFINITY, is_finite, max, min};
+
+pub fn mapping(scale: Scale, from: f64, to: f64) -> Option<Mapping> {
+    if let Scale::SymLog(c) = scale {
+        if !(c > 0.0) || !is_finite(c) {
+            return None;
+        }
+    }
+    if !placed(scale, from) || !placed(scale, to) {
+        return None;
+    }
+    let a = bent(scale, from);
+    let b = bent(scale, to);
+    let shrink: f64 = if is_finite(b - a) { 1.0 } else { 0.5 };
+    let length = shrink * b - shrink * a;
+    if length == 0.0 || !is_finite(length) {
+        return None;
+    }
+    let m = Mapping {
+        scale: scale,
+        from: from,
+        to: to,
+        start: shrink * a,
+        length: length,
+        shrink: shrink,
+    };
+    Some(m)
+}
+
+pub fn place(m: &Mapping, x: f64) -> f64 {
+    (m.shrink * bent(m.scale, x) - m.start) / m.length
+}
+
+pub fn value(m: &Mapping, t: f64) -> f64 {
+    if t == 0.0 {
+        return m.from;
+    }
+    if t == 1.0 {
+        return m.to;
+    }
+    // From the nearer end, so that the error is small beside both ends.
+    let u = if t < 0.5 {
+        m.start + t * m.length
+    } else {
+        m.start + m.length + (t - 1.0) * m.length
+    };
+    straight(m.scale, u / m.shrink)
+}
+
+pub fn bent(scale: Scale, x: f64) -> f64 {
+    match scale {
+        Scale::Linear => x,
+        Scale::Log => if x > 0.0 { ln(x) } else { 0.0 / 0.0 },
+        Scale::SymLog(c) => asinh(x / (2.0 * c)),
+        Scale::Sqrt => if x < 0.0 { 0.0 - f64_sqrt(-x) } else { f64_sqrt(x) },
+        Scale::Category => x,
+        Scale::Date => x,
+    }
+}
+
+pub fn straight(scale: Scale, u: f64) -> f64 {
+    match scale {
+        Scale::Linear => u,
+        Scale::Log => exp(u),
+        Scale::SymLog(c) => 2.0 * c * sinh(u),
+        Scale::Sqrt => u * f64_abs(u),
+        Scale::Category => u,
+        Scale::Date => u,
+    }
+}
+
+pub fn placed(scale: Scale, x: f64) -> bool {
+    if !is_finite(x) {
+        return false;
+    }
+    match scale {
+        Scale::Log => x > 0.0,
+        Scale::SymLog(c) => is_finite(x / (2.0 * c)),
+        _ => true,
+    }
+}
+
+pub fn nothing() -> Range {
+    Range { low: INFINITY, high: -INFINITY }
+}
+
+pub fn is_nothing(r: Range) -> bool {
+    !(r.low <= r.high)
+}
+
+pub fn widened(r: Range, scale: Scale, x: f64) -> Range {
+    if !placed(scale, x) {
+        return r;
+    }
+    Range { low: if x < r.low { x } else { r.low }, high: if x > r.high { x } else { r.high } }
+}
+
+pub fn spanned(r: Range, scale: Scale, xs: &[f64]) -> Range {
+    let mut out = r;
+    for i in 0..xs.len() {
+        out = widened(out, scale, xs[i]);
+    }
+    out
+}
+
+pub fn joined(a: Range, b: Range) -> Range {
+    Range { low: min(a.low, b.low), high: max(a.high, b.high) }
+}
+
+pub fn usable(r: Range, scale: Scale) -> Range {
+    let logarithmic = is_log(scale);
+    if is_nothing(r) {
+        return if logarithmic {
+            Range { low: 1.0, high: 10.0 }
+        } else {
+            Range { low: 0.0, high: 1.0 }
+        };
+    }
+    let most = max(f64_abs(r.low), f64_abs(r.high));
+    if r.high * 0.5 - r.low * 0.5 > most * 5e-13 && r.high - r.low >= 1e-300 {
+        return r;
+    }
+    if logarithmic {
+        return Range { low: max(r.low / 3.0, 1e-300), high: min(r.high * 3.0, 1e300) };
+    }
+    if most < 1e-290 {
+        return Range { low: -1.0, high: 1.0 };
+    }
+    Range { low: r.low - 0.1 * most, high: r.high + 0.1 * most }
+}
+
+/// Whether a scale has no place for zero.
+fn is_log(scale: Scale) -> bool {
+    match scale {
+        Scale::Log => true,
+        _ => false,
+    }
+}

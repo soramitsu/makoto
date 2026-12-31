@@ -1,0 +1,155 @@
+use ml_bounds::bounds;
+use ml_font_face::styled;
+use ml_fontfile::{FontFile, glyph, may_embed, may_subset, measures, open};
+use ml_fontfile_outline::{Outlines, outline, outlines};
+use ml_geometry::Rect;
+use ml_label_fonts::place;
+
+pub fn load(data: Vec<u8>, index: usize) -> Result<Loaded, Error> {
+    if data.len() < 12 {
+        return Err(Error::Format(0));
+    }
+    let file = open(data, index)?;
+    if !may_embed(&file) || !may_subset(&file) {
+        return Err(Error::Domain);
+    }
+    let m = measures(&file)?;
+    let o = outlines(&file)?;
+    let mut ascent = m.ascent as i32;
+    let mut descent = m.descent as i32;
+    let mut cap = m.cap as i32;
+    if let Some(r) = box_of(&file, &o, 100)? {
+        ascent = f64_ceil(r.top) as% i32;
+    }
+    if let Some(r) = box_of(&file, &o, 112)? {
+        descent = f64_floor(r.bottom) as% i32;
+    }
+    if let Some(r) = box_of(&file, &o, 72)? {
+        cap = f64_ceil(r.top) as% i32;
+    }
+    if cap <= 0 {
+        cap = ascent;
+    }
+    Ok(
+        Loaded {
+            file: file,
+            ascent: ascent,
+            descent: descent,
+            cap: cap,
+            family: [0; 4],
+            style: 0,
+            next: 0,
+            instead: [false; 12],
+        },
+    )
+}
+
+/// The box around the ink of a character, or `None` where the font lacks it.
+fn box_of(f: &FontFile, o: &Outlines, character: u32) -> Result<Option<Rect>, Error>
+    uses alloc
+{
+    let g = glyph(&f, character);
+    if g == 0 {
+        return Ok(None);
+    }
+    let path = outline(&f, &o, g)?;
+    Ok(bounds(&path))
+}
+
+/// Whether a font has this number, and 1 more is a number too.
+fn is_font(fonts: &[Loaded], k: u16) -> bool
+    ensures result ==> k < fonts.len() && k < 65535
+{
+    k < 65535 && (k as usize) < fonts.len()
+}
+
+/// The numbers of `font` and its relatives, by style.
+fn relatives(fonts: &[Loaded], font: u16) -> [u16; 4] {
+    let k = font as usize;
+    let mut out: [u16; 4] = [font; 4];
+    if k < fonts.len() {
+        for style in 0..4usize {
+            let n = fonts[k].family[style];
+            if n > 0 {
+                out[style] = n - 1;
+            }
+        }
+    }
+    out
+}
+
+pub fn relate(fonts: &mut [Loaded], family: [u16; 4]) -> Result<(), Error> {
+    if fonts.len() == 0 {
+        return Err(Error::Domain);
+    }
+    let mut entries: [u16; 4] = [0; 4];
+    for i in 0..4usize {
+        if !is_font(&fonts, family[i]) {
+            return Err(Error::Domain);
+        }
+        entries[i] = family[i] +% 1;
+    }
+    // The first entry that names a font says which one of the family it is.
+    for i in 0..4usize {
+        let style: usize = 3 - i;
+        let k = family[style] as usize;
+        if k < fonts.len() {
+            fonts[k].family = entries;
+            fonts[k].style = style as u8;
+        }
+    }
+    Ok(())
+}
+
+pub fn follow(fonts: &mut [Loaded], font: u16, next: u16) -> Result<(), Error> {
+    if fonts.len() == 0 {
+        return Err(Error::Domain);
+    }
+    if !is_font(&fonts, font) || !is_font(&fonts, next) {
+        return Err(Error::Domain);
+    }
+    let family = relatives(&fonts, font);
+    for i in 0..4usize {
+        lengthen(&mut fonts, family[i], next);
+    }
+    Ok(())
+}
+
+/// Put `next` at the end of the chain that begins with `font`, unless it is part of it.
+fn lengthen(fonts: &mut [Loaded], font: u16, next: u16) {
+    let mut k = font;
+    for i in 0..fonts.len() {
+        let at = k as usize;
+        if k == next || at >= fonts.len() {
+            return;
+        }
+        let after = fonts[at].next;
+        if after == 0 {
+            fonts[at].next = next +% 1;
+            return;
+        }
+        k = after - 1;
+    }
+}
+
+pub fn replace_family(fonts: &mut [Loaded], standard: Family, font: u16) -> Result<(), Error> {
+    if fonts.len() == 0 {
+        return Err(Error::Domain);
+    }
+    if !is_font(&fonts, font) {
+        return Err(Error::Domain);
+    }
+    let family = relatives(&fonts, font);
+    for style in 0..4usize {
+        let face = place(styled(standard, style % 2 == 1, style >= 2));
+        let chosen = family[style] as usize;
+        for k in 0..fonts.len() {
+            let mut faces = fonts[k].instead;
+            if face < 12 {
+                faces[face] = k == chosen;
+            }
+            fonts[k].instead = faces;
+        }
+    }
+    Ok(())
+}

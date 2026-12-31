@@ -1,0 +1,139 @@
+use ml_error::Error;
+
+/// A list of byte strings (an INDEX) in the table `CFF `. All positions in this module count from
+/// the beginning of the table.
+#[derive(Copy)]
+pub struct List {
+    pub count: u32,
+    /// The bytes of a position, 1 to 4.
+    pub size: u8,
+    /// Where the `count + 1` positions stand, and the byte that they count from.
+    pub offsets: u32,
+    pub base: u32,
+    /// The first byte behind the list.
+    pub end: u32,
+}
+
+/// The bytes from `from` up to `to`.
+#[derive(Copy)]
+pub struct Cut {
+    pub from: usize,
+    pub to: usize,
+}
+
+/// The outlines of a font in the Compact Font Format.
+pub struct Cff {
+    pub glyphs: List,
+    /// The subroutines for all glyphs.
+    pub common: List,
+    /// The subroutines of each part of the font. A font that is not keyed by characters has one
+    /// part.
+    pub own: Vec<List>,
+    /// Where the list with the part of each glyph is, or 0 for a font of one part.
+    pub select: u32,
+    /// Where the list with the name of each glyph is. 0 means names by the standard order, and 1
+    /// and 2 mean other fixed orders.
+    pub names: u32,
+}
+
+/// The most parts of a font, which one byte numbers.
+pub const MOST_FONTS: u32 = 256;
+
+/// Read the structure of the table `CFF `, given as `t`. The first font of the table is read, and
+/// OpenType allows no other.
+///
+/// `Error::Format` holds the position in the table of a list or a dictionary that leads out of it
+/// or that is malformed. A font with charstrings of another type than 2 is refused in the same
+/// way.
+pub fn structure(t: &[u8]) -> Result<Cff, Error>
+    uses alloc
+    ensures t.len() < 4 ==> is_err(result);
+
+example structure([1, 0]) == Err(Error::Format(0));
+example structure([1, 0]) != Ok(
+    Cff {
+        glyphs: List { count: 0, size: 1, offsets: 0, base: 0, end: 0 },
+        common: List { count: 0, size: 1, offsets: 0, base: 0, end: 0 },
+        own: [],
+        select: 0,
+        names: 0,
+    },
+);
+
+/// The string `i` of a list, or `None` for one that the list lacks or that leads out of the table.
+pub fn item(t: &[u8], list: &List, i: usize) -> Option<Cut>
+    ensures match result {
+        Some(c) => c.from <= c.to && c.to <= t.len(),
+        None => true,
+    };
+
+example item([9], List { count: 0, size: 1, offsets: 0, base: 0, end: 0 }, 0) == None;
+example item([9], List { count: 0, size: 1, offsets: 0, base: 0, end: 0 }, 0) != Some(Cut {
+    from: 0,
+    to: 5,
+});
+
+/// The part of the font that the glyph `g` belongs to.
+pub fn part_of(t: &[u8], f: &Cff, g: u16) -> usize
+    ensures f.select == 0 ==> result == 0;
+
+example part_of(
+    [],
+    Cff {
+        glyphs: List { count: 0, size: 1, offsets: 0, base: 0, end: 0 },
+        common: List { count: 0, size: 1, offsets: 0, base: 0, end: 0 },
+        own: [],
+        select: 0,
+        names: 0,
+    },
+    4,
+) == 0;
+example part_of(
+    [],
+    Cff {
+        glyphs: List { count: 0, size: 1, offsets: 0, base: 0, end: 0 },
+        common: List { count: 0, size: 1, offsets: 0, base: 0, end: 0 },
+        own: [],
+        select: 0,
+        names: 0,
+    },
+    4,
+) != 2;
+
+/// The glyph whose name is the string `name` of the standard strings, or 0 when no glyph has it.
+/// A font that is keyed by characters has no names.
+pub fn named(t: &[u8], f: &Cff, name: u16) -> u16
+    ensures name == 0 ==> result == 0;
+
+example named(
+    [],
+    Cff {
+        glyphs: List { count: 9, size: 1, offsets: 0, base: 0, end: 0 },
+        common: List { count: 0, size: 1, offsets: 0, base: 0, end: 0 },
+        own: [],
+        select: 0,
+        names: 0,
+    },
+    0,
+) == 0;
+example named(
+    [],
+    Cff {
+        glyphs: List { count: 9, size: 1, offsets: 0, base: 0, end: 0 },
+        common: List { count: 0, size: 1, offsets: 0, base: 0, end: 0 },
+        own: [],
+        select: 0,
+        names: 0,
+    },
+    0,
+) != 4;
+
+/// The number of the name that a code has in Adobe's standard encoding, or 0.
+pub fn standard(code: i64) -> u16
+    ensures code < 32 || code > 251 ==> result == 0
+    ensures code >= 32 && code <= 126 ==> result == code - 31;
+
+example standard(65) == 34;
+example standard(65) != 0;
+example standard(31) == 0;
+example standard(31) != 1;

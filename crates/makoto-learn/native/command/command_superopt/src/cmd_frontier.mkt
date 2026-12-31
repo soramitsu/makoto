@@ -1,0 +1,435 @@
+use cmd_bench::measure;
+use cmd_canonical::canonical;
+use cmd_group::{Judged, attempt};
+use cmd_neighbors::{LARGEST, neighbors};
+use cmd_told::tell;
+use cmd_validate::calibrate;
+use ml_buffer::Buffer;
+use ml_text::equal;
+use ml_vec::{copied, push};
+
+/// Changes of one body that are looked at.
+const CHANGES: usize = 16;
+/// Where the first seed goes, and how many there are.
+const BEFORE: usize = 4;
+const SEEDS: usize = 8;
+
+/// The most bodies that are tried at once.
+const WIDTH: usize = 4;
+
+/// A body that holds, with the bodies that were derived from it and not tried yet.
+#[derive(Copy)]
+struct Node {
+    /// Its attempt.
+    parent: usize,
+    /// Its time relative to the original body, as the bits of a float.
+    cost: u64,
+    /// The bodies from `next` to before `end`.
+    next: usize,
+    end: usize,
+}
+
+/// The state of a best-first search with a budget.
+struct Frontier {
+    /// How many bodies may still be tried.
+    remaining: usize,
+    /// The layouts of all bodies that were tried.
+    seen: Vec<Vec<u8>>,
+    /// The nodes with bodies left, the fastest one first.
+    nodes: Vec<Node>,
+    /// The bodies of all nodes.
+    moves: Proposals,
+}
+
+/// A body to try. `parent` is the attempt that it was derived from.
+#[derive(Copy)]
+struct Pick {
+    parent: usize,
+    /// Its place in `moves`.
+    place: usize,
+}
+
+/// Remember a layout. False when it was there.
+fn insert(seen: &mut Vec<Vec<u8>>, layout: Vec<u8>) -> Result<bool, Error>
+    uses alloc
+{
+    for i in 0..seen.len() {
+        if equal(&seen[i], &layout) {
+            return Ok(false);
+        }
+    }
+    push(&mut seen, layout)?;
+    Ok(true)
+}
+
+/// A search that starts from `original`.
+fn start(budget: usize, original: &[u8]) -> Result<Frontier, Error>
+    uses io, alloc
+{
+    let layout = canonical(&original)?;
+    let mut seen: Vec<Vec<u8>> = vec_new();
+    push(&mut seen, layout)?;
+    let none = Proposals { families: vec_new(), bodies: vec_new() };
+    Ok(Frontier { remaining: budget, seen: seen, nodes: vec_new(), moves: none })
+}
+
+/// Append the bodies of `from` with their families, from `at` to before `end`.
+fn collect(to: &mut Proposals, from: &Proposals, at: usize, end: usize) -> Result<(), Error>
+    uses alloc
+{
+    for i in 0..end {
+        if i >= at && i < from.families.len() && i < from.bodies.len() {
+            let family = copied::<u8>(&from.families[i])?;
+            let body = copied::<u8>(&from.bodies[i])?;
+            push(&mut to.families, family)?;
+            push(&mut to.bodies, body)?;
+        }
+    }
+    Ok(())
+}
+
+/// Whether node `a` comes before node `b`.
+fn earlier(a: Node, b: Node) -> bool {
+    let x = f64_from_bits(a.cost);
+    let y = f64_from_bits(b.cost);
+    x < y || (x == y && a.parent < b.parent)
+}
+
+/// Add a node at its place in the order.
+fn enter(nodes: &mut Vec<Node>, n: Node) -> Result<(), Error>
+    uses alloc
+{
+    push(&mut nodes, n)?;
+    let mut k = nodes.len();
+    if k == 0 {
+        return Ok(());
+    }
+    k -= 1;
+    while k > 0 && k < nodes.len()
+        decreases k
+    {
+        if !earlier(nodes[k], nodes[k - 1]) {
+            return Ok(());
+        }
+        let x = nodes[k];
+        nodes[k] = nodes[k - 1];
+        if k <= nodes.len() {
+            nodes[k - 1] = x;
+        }
+        k -= 1;
+    }
+    Ok(())
+}
+
+/// Take the bodies that are one change away from a body that holds. `ratio` holds the bits of its
+/// speed relative to the original body. The original one, attempt 0, also takes some of `seeds`
+/// after its first changes.
+fn admit(f: &mut Frontier, parent: usize, body: &[u8], ratio: u64, seeds: &Proposals) -> Result<
+    (),
+    Error,
+>
+    uses io, alloc
+{
+    if f.remaining == 0 {
+        return Ok(());
+    }
+    let limit = if f.remaining < CHANGES { f.remaining } else { CHANGES };
+    let near = neighbors(&body, limit)?;
+    let at = f.moves.bodies.len();
+    if parent == 0 {
+        let n = near.bodies.len();
+        let cut = if n < BEFORE { n } else { BEFORE };
+        let most = if f.remaining < SEEDS { f.remaining } else { SEEDS };
+        collect(&mut f.moves, &near, 0, cut)?;
+        collect(&mut f.moves, &seeds, 0, most)?;
+        collect(&mut f.moves, &near, cut, n)?;
+    } else {
+        collect(&mut f.moves, &near, 0, near.bodies.len())?;
+    }
+    let end = f.moves.bodies.len();
+    if at < end {
+        let cost = f64_to_bits(1.0 / f64_from_bits(ratio));
+        enter(&mut f.nodes, Node { parent: parent, cost: cost, next: at, end: end })?;
+    }
+    Ok(())
+}
+
+/// The next body of node `k` that was not tried yet.
+fn fresh(f: &mut Frontier, k: usize) -> Result<Option<Pick>, Error>
+    uses io, alloc
+{
+    if k >= f.nodes.len() {
+        return Ok(None);
+    }
+    let n = f.nodes[k];
+    let mut found: Option<Pick> = None;
+    let mut at = n.next;
+    while at < n.end && found == None
+        decreases n.end - at
+    {
+        if at < f.moves.bodies.len() && f.moves.bodies[at].len() <= LARGEST {
+            let layout = canonical(&f.moves.bodies[at])?;
+            let added = insert(&mut f.seen, layout)?;
+            if added {
+                found = Some(Pick { parent: n.parent, place: at });
+            }
+        }
+        at += 1;
+    }
+    if k < f.nodes.len() {
+        f.nodes[k] = Node { parent: n.parent, cost: n.cost, next: at, end: n.end };
+    }
+    Ok(found)
+}
+
+/// The nodes that have bodies left.
+fn left(nodes: &[Node]) -> Result<Vec<Node>, Error>
+    uses alloc
+{
+    let mut out: Vec<Node> = vec_new();
+    for i in 0..nodes.len() {
+        if nodes[i].next < nodes[i].end {
+            push(&mut out, nodes[i])?;
+        }
+    }
+    Ok(out)
+}
+
+/// The next bodies, at most `WIDTH`. Each pass takes one body of every node, the fastest node
+/// first. A body that was tried before does not count.
+fn advance(f: &mut Frontier) -> Result<Vec<Pick>, Error>
+    uses io, alloc
+    ensures match result {
+        Ok(v) => v.len() <= 4,
+        Err(_) => true,
+    }
+{
+    let mut out: Vec<Pick> = vec_new();
+    let width = if f.remaining < WIDTH { f.remaining } else { WIDTH };
+    // Every pass takes at least one body of every node.
+    let passes = f.moves.bodies.len();
+    for _ in 0..passes
+        invariant out.len() <= width && width <= 4
+    {
+        for k in 0..f.nodes.len()
+            invariant out.len() <= width && width <= 4
+        {
+            if out.len() < width {
+                let one = fresh(&mut f, k)?;
+                match one {
+                    Some(p) => {
+                        push(&mut out, p)?;
+                    }
+                    None => {}
+                }
+            }
+        }
+        let rest = left(&f.nodes)?;
+        f.nodes = rest;
+        if out.len() >= width || f.nodes.len() == 0 {
+            f.remaining = if out.len() < f.remaining { f.remaining - out.len() } else { 0 };
+            return Ok(out);
+        }
+    }
+    f.remaining = if out.len() < f.remaining { f.remaining - out.len() } else { 0 };
+    Ok(out)
+}
+
+/// The speed of a library at the screening, as the bits of floats.
+#[derive(Copy)]
+struct Speed {
+    median: u64,
+    pooled: u64,
+}
+
+/// Screen the library of a body that holds. A library with the code of an earlier one takes its
+/// times. The inner error is the reason why there are none.
+fn screen(p: &mut Explored, index: usize, build: u64, first: u64) -> Result<
+    Result<Speed, Vec<u8>>,
+    Error,
+>
+    uses io, alloc
+{
+    for i in 0..p.pool.len() {
+        if p.pool[i].build == first && i < p.pooled.len() {
+            return Ok(Ok(Speed { median: p.pool[i].speedup, pooled: p.pooled[i] }));
+        }
+    }
+    let timed = measure(build)?;
+    match timed {
+        Ok(t) => {
+            let c = Candidate { attempt: index, build: build, score: t.p05, speedup: t.speedup };
+            push(&mut p.pool, c)?;
+            push(&mut p.pooled, t.pooled)?;
+            Ok(Ok(Speed { median: t.speedup, pooled: t.pooled }))
+        }
+        Err(reason) => Ok(Err(reason)),
+    }
+}
+
+/// What became of a body.
+enum Outcome {
+    /// It holds, and this is its speed by all pairs.
+    Proved(u64),
+    Refused,
+    /// The search ends for this reason.
+    Ended(Vec<u8>),
+}
+
+/// Take the answer about the next attempt.
+fn take(p: &mut Explored, family: &[u8], parent: usize, j: &Judged) -> Result<Outcome, Error>
+    uses io, alloc
+{
+    let index = p.families.len();
+    match j {
+        Judged::Rejected(reason) => {
+            if index == 0 {
+                let mut b = Buffer::new();
+                b.text("cannot establish original baseline: ");
+                b.text(&reason);
+                let why = b.finish()?;
+                return Ok(Outcome::Ended(why));
+            }
+            tell(&family, None, &reason)?;
+        }
+        Judged::Fatal(reason) => {
+            return ended(&reason);
+        }
+        Judged::Built(build, first, _) => {
+            let ratio = screen(&mut p, index, build, first)?;
+            match ratio {
+                Ok(x) => {
+                    tell(&family, Some(x.median), "")?;
+                    let name = copied::<u8>(&family)?;
+                    push(&mut p.families, name)?;
+                    push(&mut p.parents, parent)?;
+                    return Ok(Outcome::Proved(x.pooled));
+                }
+                Err(reason) => {
+                    return ended(&reason);
+                }
+            }
+        }
+    }
+    let name = copied::<u8>(&family)?;
+    push(&mut p.families, name)?;
+    push(&mut p.parents, parent)?;
+    Ok(Outcome::Refused)
+}
+
+/// The end of a search without times.
+fn ended(reason: &[u8]) -> Result<Outcome, Error>
+    uses alloc
+{
+    let mut b = Buffer::new();
+    b.text("native selection failed: ");
+    b.text(&reason);
+    let why = b.finish()?;
+    Ok(Outcome::Ended(why))
+}
+
+/// Try the original body and then what follows from it, until the budget is spent. The result is
+/// the reason why the search ends without a selection, if it does.
+fn search(budget: usize, tuned: bool, body: Vec<u8>, seeds: &Proposals, p: &mut Explored) -> Result<
+    Option<Vec<u8>>,
+    Error,
+>
+    uses io, alloc
+{
+    let mut f = start(budget, &body)?;
+    let mut bodies: Vec<Vec<u8>> = vec_new();
+    push(&mut bodies, body)?;
+    let answers = attempt(&bodies, 0)?;
+    for i in 0..answers.len() {
+        if tuned && i < answers.len() {
+            match answers[i] {
+                Judged::Built(_, _, _) => {
+                    let failed = calibrate()?;
+                    match failed {
+                        Some(reason) => {
+                            let mut b = Buffer::new();
+                            b.text("native selection failed: ");
+                            b.text(&reason);
+                            let why = b.finish()?;
+                            return Ok(Some(why));
+                        }
+                        None => {}
+                    }
+                }
+                _ => {}
+            }
+        }
+        if i < answers.len() {
+            let done = take(&mut p, "baseline", 0, &answers[i])?;
+            match done {
+                Outcome::Proved(x) => {
+                    if i < bodies.len() {
+                        admit(&mut f, 0, &bodies[i], x, &seeds)?;
+                    }
+                }
+                Outcome::Refused => {}
+                Outcome::Ended(why) => {
+                    return Ok(Some(why));
+                }
+            }
+        }
+    }
+    // Each round spends at least one unit of the budget.
+    for _ in 0..budget {
+        let picks = advance(&mut f)?;
+        if picks.len() == 0 {
+            return Ok(None);
+        }
+        let mut group: Vec<Vec<u8>> = vec_new();
+        for i in 0..picks.len() {
+            if i < picks.len() && picks[i].place < f.moves.bodies.len() {
+                let k = picks[i].place;
+                let one = copied::<u8>(&f.moves.bodies[k])?;
+                push(&mut group, one)?;
+            }
+        }
+        let results = attempt(&group, 0)?;
+        for i in 0..results.len() {
+            if i < picks.len() && i < group.len() && picks[i].place < f.moves.families.len() {
+                let x = picks[i];
+                let index = p.families.len();
+                if i < results.len() && x.place < f.moves.families.len() {
+                    let done = take(&mut p, &f.moves.families[x.place], x.parent, &results[i])?;
+                    match done {
+                        Outcome::Proved(speed) => {
+                            if i < group.len() {
+                                admit(&mut f, index, &group[i], speed, &seeds)?;
+                            }
+                        }
+                        Outcome::Refused => {}
+                        Outcome::Ended(why) => {
+                            return Ok(Some(why));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    Ok(None)
+}
+
+pub fn explore(budget: usize, tuned: bool, body: Vec<u8>, seeds: &Proposals) -> Result<
+    Explored,
+    Error,
+> {
+    let mut p = Explored {
+        families: vec_new(),
+        parents: vec_new(),
+        pool: vec_new(),
+        pooled: vec_new(),
+        stop: None,
+    };
+    let done = search(budget, tuned, body, &seeds, &mut p);
+    match done {
+        Ok(stop) => {
+            p.stop = stop;
+            Ok(p)
+        }
+        Err(e) => if e == Error::Memory { Err(Error::Memory) } else { Err(Error::Io(-5)) },
+    }
+}

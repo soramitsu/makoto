@@ -1,0 +1,485 @@
+use ml_buffer::Buffer;
+use ml_draw::{exponential, normal, uniform};
+use ml_random::{Rng, below, seeded};
+use ml_select_calibration::{Bins, calibration};
+use ml_select_ranking::{average_precision, cutoffs, precision_recall_curve, roc_area, roc_curve};
+use ml_stats_order::order;
+use ml_vec::{copied, filled, push};
+
+fn at(xs: &[f64], i: usize) -> f64 {
+    if i < xs.len() { xs[i] } else { 0.0 / 0.0 }
+}
+
+fn text(s: &[u8]) -> Result<Vec<u8>, Error>
+    uses alloc
+{
+    copied::<u8>(&s)
+}
+
+/// A name with a number after it.
+fn numbered(s: &[u8], k: usize) -> Result<Vec<u8>, Error>
+    uses alloc
+{
+    let mut b = Buffer::new();
+    b.text(&s);
+    b.uint(k as u64);
+    b.finish()
+}
+
+pub fn answers(n: usize, share: f64, apart: f64, seed: u64) -> Result<Answers, Error> {
+    let mut g: Rng = seeded(seed);
+    let mut out = Answers { truth: vec_new(), scores: vec_new() };
+    for i in 0..n {
+        let u = uniform(&mut g);
+        let z = normal(&mut g);
+        let yes = u < share;
+        let s = z + if yes { apart } else { 0.0 };
+        push(&mut out.truth, yes)?;
+        push(&mut out.scores, 1.0 / (1.0 + ml_exp::exp(apart / 2.0 - s)))?;
+    }
+    Ok(out)
+}
+
+pub fn roc_of(name: &[u8], a: &Answers) -> Result<ScoreCurve, Error> {
+    let c = cutoffs(&a.truth, &a.scores)?;
+    let r = roc_curve(&c)?;
+    let area = roc_area(&a.truth, &a.scores)?;
+    Ok(ScoreCurve { name: text(&name)?, x: copied(&r.x)?, y: copied(&r.y)?, area: area })
+}
+
+pub fn recall_of(name: &[u8], a: &Answers) -> Result<ScoreCurve, Error> {
+    let c = cutoffs(&a.truth, &a.scores)?;
+    let r = precision_recall_curve(&c)?;
+    let area = average_precision(&a.truth, &a.scores)?;
+    Ok(ScoreCurve { name: text(&name)?, x: copied(&r.x)?, y: copied(&r.y)?, area: area })
+}
+
+pub fn bins_of(name: &[u8], a: &Answers) -> Result<Reliability, Error> {
+    let c = calibration(&a.truth, &a.scores, Bins::Width(10))?;
+    Ok(
+        Reliability {
+            name: text(&name)?,
+            predicted: copied(&c.predicted)?,
+            observed: copied(&c.observed)?,
+            rows: copied::<u64>(&c.rows)?,
+        },
+    )
+}
+
+fn tally(counts: &mut [u64], k: usize) {
+    if k < counts.len() {
+        counts[k] = counts[k] +% 1;
+    }
+}
+
+pub fn table(classes: usize, rows: usize, right: f64, seed: u64) -> Result<Vec<u64>, Error> {
+    let mut g: Rng = seeded(seed);
+    let mut out = filled(classes *% classes, 0u64)?;
+    if classes == 0 {
+        return Ok(out);
+    }
+    for i in 0..rows {
+        let a = below(&mut g, classes as u64);
+        let b = below(&mut g, classes as u64);
+        let u = uniform(&mut g);
+        let truth = a as% usize;
+        let guess = if u < right { truth } else { b as% usize };
+        tally(&mut out, truth *% classes +% guess);
+    }
+    Ok(out)
+}
+
+pub fn line(n: usize, seed: u64) -> Result<Fit, Error> {
+    let mut g: Rng = seeded(seed);
+    let mut f = Fit {
+        x_name: text("Dose (mg)")?,
+        y_name: text("Response (mV)")?,
+        x: vec_new(),
+        y: vec_new(),
+        grid: vec_new(),
+        fitted: vec_new(),
+        low: vec_new(),
+        high: vec_new(),
+        new_low: vec_new(),
+        new_high: vec_new(),
+    };
+    let mut sx: f64 = 0.0;
+    let mut sy: f64 = 0.0;
+    for i in 0..n {
+        let u = uniform(&mut g);
+        let z = normal(&mut g);
+        push(&mut f.x, 50.0 * u)?;
+        push(&mut f.y, 12.0 + 0.8 * 50.0 * u + 5.0 * z)?;
+        sx += at(&f.x, i);
+        sy += at(&f.y, i);
+    }
+    let mx = sx / n as% f64;
+    let my = sy / n as% f64;
+    let mut sxx: f64 = 0.0;
+    let mut sxy: f64 = 0.0;
+    for i in 0..n {
+        sxx += (at(&f.x, i) - mx) * (at(&f.x, i) - mx);
+        sxy += (at(&f.x, i) - mx) * (at(&f.y, i) - my);
+    }
+    let slope = sxy / sxx;
+    let mut rest: f64 = 0.0;
+    for i in 0..n {
+        let e = at(&f.y, i) - my - slope * (at(&f.x, i) - mx);
+        rest += e * e;
+    }
+    let s = f64_sqrt(rest / (n as% f64 - 2.0));
+    for i in 0..61usize {
+        let x = 50.0 * i as% f64 / 60.0;
+        let y = my + slope * (x - mx);
+        let h = 1.0 / n as% f64 + (x - mx) * (x - mx) / sxx;
+        push(&mut f.grid, x)?;
+        push(&mut f.fitted, y)?;
+        push(&mut f.low, y - 1.98 * s * f64_sqrt(h))?;
+        push(&mut f.high, y + 1.98 * s * f64_sqrt(h))?;
+        push(&mut f.new_low, y - 1.98 * s * f64_sqrt(1.0 + h))?;
+        push(&mut f.new_high, y + 1.98 * s * f64_sqrt(1.0 + h))?;
+    }
+    Ok(f)
+}
+
+pub fn left_over(f: &Fit) -> Result<Residuals, Error> {
+    let n = f.x.len();
+    let mut r = Residuals {
+        fitted: vec_new(),
+        residuals: vec_new(),
+        standardized: vec_new(),
+        leverage: vec_new(),
+        coefficients: 2,
+    };
+    let slope = (at(&f.fitted, 60) - at(&f.fitted, 0)) / 50.0;
+    let start = at(&f.fitted, 0);
+    let mut sx: f64 = 0.0;
+    for i in 0..n {
+        sx += at(&f.x, i);
+    }
+    let mx = sx / n as% f64;
+    let mut sxx: f64 = 0.0;
+    let mut rest: f64 = 0.0;
+    for i in 0..n {
+        let x = at(&f.x, i);
+        let y = start + slope * x;
+        let e = at(&f.y, i) - y;
+        sxx += (x - mx) * (x - mx);
+        rest += e * e;
+        push(&mut r.fitted, y)?;
+        push(&mut r.residuals, e)?;
+    }
+    let s = f64_sqrt(rest / (n as% f64 - 2.0));
+    for i in 0..n {
+        let x = at(&f.x, i);
+        let h = 1.0 / n as% f64 + (x - mx) * (x - mx) / sxx;
+        push(&mut r.leverage, h)?;
+        push(&mut r.standardized, at(&r.residuals, i) / (s * f64_sqrt(1.0 - h)))?;
+    }
+    Ok(r)
+}
+
+fn scores(name: &[u8], sizes: &[f64], end: f64, by_size: f64, wide: f64) -> Result<Scores, Error>
+    uses alloc
+{
+    let mut s = Scores { name: text(&name)?, mean: vec_new(), low: vec_new(), high: vec_new() };
+    for i in 0..sizes.len() {
+        let y = end + by_size / f64_sqrt(sizes[i]);
+        let half = wide / f64_sqrt(sizes[i]);
+        push(&mut s.mean, y)?;
+        push(&mut s.low, y - half)?;
+        push(&mut s.high, y + half)?;
+    }
+    Ok(s)
+}
+
+pub fn growth(sizes: &[f64]) -> Result<Vec<Scores>, Error> {
+    let mut out: Vec<Scores> = vec_new();
+    push(&mut out, scores("Training", &sizes, 0.9, 0.6, 0.06)?)?;
+    push(&mut out, scores("Validation", &sizes, 0.89, -1.9, 0.35)?)?;
+    Ok(out)
+}
+
+pub fn effects(n: usize, positive: bool, seed: u64) -> Result<Effects, Error> {
+    let mut g: Rng = seeded(seed);
+    let nan = 0.0 / 0.0;
+    let mut e = Effects { names: vec_new(), values: vec_new(), low: vec_new(), high: vec_new() };
+    for i in 0..n {
+        let z = normal(&mut g);
+        let w = exponential(&mut g);
+        let y = if positive { 0.09 * w * w } else { 1.2 * z };
+        let half = if positive { 0.012 + 0.1 * y } else { 0.25 + 0.5 * w };
+        let bare = i % 11 == 7;
+        let absent = i % 17 == 12;
+        push(
+            &mut e.names,
+            if positive { numbered("Variable ", i + 1)? } else { numbered("Factor ", i + 1)? },
+        )?;
+        push(&mut e.values, if absent { nan } else { y })?;
+        push(&mut e.low, if bare || absent { nan } else { y - half })?;
+        push(&mut e.high, if bare || absent { nan } else { y + half })?;
+    }
+    Ok(e)
+}
+
+pub fn responses(rows: usize, seed: u64) -> Result<Dependence, Error> {
+    let mut g: Rng = seeded(seed);
+    let k: usize = 41;
+    let mut d = Dependence {
+        name: text("Age (years)")?,
+        prediction: text("Predicted probability")?,
+        grid: vec_new(),
+        mean: vec_new(),
+        curves: vec_new(),
+    };
+    let mut sums = filled(k, 0.0)?;
+    for i in 0..k {
+        push(&mut d.grid, 20.0 + 1.5 * i as% f64)?;
+    }
+    for r in 0..rows {
+        let z = normal(&mut g);
+        let w = normal(&mut g);
+        for i in 0..k {
+            let y = 1.0
+                / (1.0 + ml_exp::exp(0.9 * z - (0.09 + 0.02 * w) * (at(&d.grid, i) - 50.0)));
+            push(&mut d.curves, y)?;
+            add_to(&mut sums, i, y);
+        }
+    }
+    for i in 0..k {
+        push(
+            &mut d.mean,
+            if rows > 0 { at(&sums, i) / rows as% f64 } else { at(&d.grid, i) / 100.0 },
+        )?;
+    }
+    Ok(d)
+}
+
+pub fn heaps(n: usize, count: usize, seed: u64) -> Result<Plane, Error> {
+    let mut g: Rng = seeded(seed);
+    let mut p = Plane {
+        x_name: text("Component 1")?,
+        y_name: text("Component 2")?,
+        x: vec_new(),
+        y: vec_new(),
+        labels: vec_new(),
+        count: count,
+    };
+    if count == 0 {
+        return Ok(p);
+    }
+    for i in 0..n {
+        let u = uniform(&mut g);
+        let z = normal(&mut g);
+        let w = normal(&mut g);
+        // One place more than there are heaps, for the points without one.
+        let places: usize = count +% 1;
+        let k = if places > 0 { i % places } else { 0 };
+        let lost = k == count && u < 0.4;
+        let own = if k == count { 0 } else { k };
+        let turn = 6.283185307179586 * own as% f64 / count as% f64;
+        let wide: f64 = if lost { 3.0 } else { 0.6 };
+        push(&mut p.x, 4.0 * ml_trig::cos(turn) + wide * z)?;
+        push(&mut p.y, 3.0 * ml_trig::sin(turn) + wide * w)?;
+        push(&mut p.labels, if lost { count } else { own })?;
+    }
+    Ok(p)
+}
+
+pub fn silhouettes_of(p: &Plane) -> Result<Vec<f64>, Error> {
+    let mut out: Vec<f64> = vec_new();
+    let n = p.x.len();
+    for i in 0..n {
+        let mut sums = filled(p.count, 0.0)?;
+        let mut sizes = filled(p.count, 0.0)?;
+        for j in 0..n {
+            let dx = at(&p.x, i) - at(&p.x, j);
+            let dy = at(&p.y, i) - at(&p.y, j);
+            if j < p.labels.len() && i != j {
+                add_to(&mut sums, p.labels[j], f64_sqrt(dx * dx + dy * dy));
+                add_to(&mut sizes, p.labels[j], 1.0);
+            }
+        }
+        let own = if i < p.labels.len() { p.labels[i] } else { p.count };
+        push(&mut out, silhouette(&sums, &sizes, own))?;
+    }
+    Ok(out)
+}
+
+fn add_to(xs: &mut [f64], k: usize, v: f64) {
+    if k < xs.len() {
+        xs[k] = xs[k] + v;
+    }
+}
+
+fn silhouette(sums: &[f64], sizes: &[f64], own: usize) -> f64 {
+    if own >= sums.len() || own >= sizes.len() {
+        return 0.0 / 0.0;
+    }
+    if sizes[own] == 0.0 {
+        return 0.0;
+    }
+    let a = sums[own] / sizes[own];
+    let mut b: f64 = 1.0 / 0.0;
+    for k in 0..sums.len() {
+        if k != own && k < sizes.len() && sizes[k] > 0.0 && sums[k] / sizes[k] < b {
+            b = sums[k] / sizes[k];
+        }
+    }
+    (b - a) / if a > b { a } else { b }
+}
+
+pub fn components(rows: usize, variables: usize, seed: u64) -> Result<Biplot, Error> {
+    let mut g: Rng = seeded(seed);
+    let mut b = Biplot {
+        x: vec_new(),
+        y: vec_new(),
+        names: vec_new(),
+        u: vec_new(),
+        v: vec_new(),
+        first: 1,
+        second: 2,
+        first_ratio: 0.4812,
+        second_ratio: 0.2207,
+    };
+    for i in 0..rows {
+        let z = normal(&mut g);
+        let w = normal(&mut g);
+        push(&mut b.x, 2.2 * z)?;
+        push(&mut b.y, 1.3 * w)?;
+    }
+    for j in 0..variables {
+        let z = normal(&mut g);
+        let w = normal(&mut g);
+        push(&mut b.names, numbered("measure ", j + 1)?)?;
+        push(&mut b.u, 0.5 * z)?;
+        push(&mut b.v, 0.4 * w)?;
+    }
+    Ok(b)
+}
+
+/// A cluster of neighbours: its first leaf, where its line starts and how high it is.
+struct Parts {
+    first: Vec<usize>,
+    place: Vec<f64>,
+    height: Vec<f64>,
+}
+
+/// The number of the part that a leaf is in.
+fn part_of(first: &[usize], leaf: usize) -> usize {
+    let mut found: usize = 0;
+    for i in 0..first.len() {
+        if first[i] <= leaf {
+            found = i;
+        }
+    }
+    found
+}
+
+fn number_at(xs: &[usize], i: usize) -> usize {
+    if i < xs.len() { xs[i] } else { 0 }
+}
+
+pub fn joined(xs: &[f64]) -> Result<Tree, Error> {
+    let own = order(&xs)?;
+    let n = own.len();
+    let mut t = Tree {
+        order: vec_new(),
+        left: vec_new(),
+        right: vec_new(),
+        left_base: vec_new(),
+        right_base: vec_new(),
+        heights: vec_new(),
+    };
+    let mut p = Parts { first: vec_new(), place: vec_new(), height: vec_new() };
+    let mut gaps: Vec<f64> = vec_new();
+    for i in 0..n {
+        let here = number_at(&own, i);
+        push(&mut t.order, here)?;
+        push(&mut p.first, i)?;
+        push(&mut p.place, i as% f64)?;
+        push(&mut p.height, 0.0)?;
+        if i > 0 {
+            push(&mut gaps, at(&xs, here) - at(&xs, number_at(&own, i -% 1)))?;
+        }
+    }
+    let steps = order(&gaps)?;
+    for s in 0..steps.len() {
+        let leaf = number_at(&steps, s);
+        let a = part_of(&p.first, leaf);
+        let height = at(&gaps, leaf);
+        push(&mut t.left, at(&p.place, a))?;
+        push(&mut t.right, at(&p.place, a +% 1))?;
+        push(&mut t.left_base, at(&p.height, a))?;
+        push(&mut t.right_base, at(&p.height, a +% 1))?;
+        push(&mut t.heights, height)?;
+        p = merged(&p, a, height)?;
+    }
+    Ok(t)
+}
+
+/// The parts with part `a` and the next one as one.
+fn merged(p: &Parts, a: usize, height: f64) -> Result<Parts, Error>
+    uses alloc
+{
+    let mut out = Parts { first: vec_new(), place: vec_new(), height: vec_new() };
+    for i in 0..p.first.len() {
+        if i == a {
+            push(&mut out.first, p.first[i])?;
+            push(&mut out.place, (at(&p.place, i) + at(&p.place, i +% 1)) / 2.0)?;
+            push(&mut out.height, height)?;
+        } else if i != a +% 1 {
+            push(&mut out.first, p.first[i])?;
+            push(&mut out.place, at(&p.place, i))?;
+            push(&mut out.height, at(&p.height, i))?;
+        }
+    }
+    Ok(out)
+}
+
+pub fn kinds(rows: usize, cols: usize, seed: u64) -> Result<Ordered, Error> {
+    let mut g: Rng = seeded(seed);
+    let mut d = Ordered {
+        row_names: vec_new(),
+        col_names: vec_new(),
+        values: vec_new(),
+        around_zero: true,
+    };
+    for j in 0..cols {
+        push(&mut d.col_names, numbered("gene ", j + 1)?)?;
+    }
+    for i in 0..rows {
+        push(&mut d.row_names, numbered("sample ", i + 1)?)?;
+        for j in 0..cols {
+            let z = normal(&mut g);
+            let up = if i % 3 == j % 3 { 1.6 } else { -0.6 };
+            push(&mut d.values, up + 0.7 * z)?;
+        }
+    }
+    Ok(d)
+}
+
+pub fn pattern(variables: usize, parts: usize, seed: u64) -> Result<Loadings, Error> {
+    let mut g: Rng = seeded(seed);
+    let mut l = Loadings {
+        variables: vec_new(),
+        parts: vec_new(),
+        parts_name: text("Component")?,
+        values: vec_new(),
+    };
+    for j in 0..parts {
+        push(&mut l.parts, numbered("", j +% 1)?)?;
+    }
+    for i in 0..variables {
+        push(&mut l.variables, numbered("Item ", i +% 1)?)?;
+        for j in 0..parts {
+            let z = normal(&mut g);
+            let u = uniform(&mut g);
+            let own = parts > 0 && (i *% 7) % parts == j;
+            let much = if own { 0.4 + 0.5 * u } else { 0.0 };
+            let x = if i % 3 == 1 { 0.0 - much } else { much };
+            push(&mut l.values, if i == 5 && j == 1 { 0.0 / 0.0 } else { x + 0.1 * z })?;
+        }
+    }
+    Ok(l)
+}

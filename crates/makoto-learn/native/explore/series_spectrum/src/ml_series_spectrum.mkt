@@ -1,0 +1,369 @@
+use ml_chi_squared::{quantile, sf_quantile};
+use ml_real::{is_finite, ldexp, max};
+use ml_series_fourier::{Plan, plan, transform};
+use ml_series_tapers::taper;
+use ml_stats_sums::unit;
+use ml_sum::sum;
+use ml_vec::{copied, filled};
+
+/// Subtract the mean, or the line of least squares, from `xs`.
+fn flatten(xs: &mut [f64], trend: Trend)
+    ensures xs.len() == old(xs).len()
+{
+    let n = xs.len();
+    let slope = match trend {
+        Trend::Keep => {
+            return;
+        },
+        Trend::Mean => 0.0,
+        Trend::Line => 1.0,
+    };
+    if n == 0 {
+        return;
+    }
+    // Two observations always lie on one line. Even one bit left from subtracting the
+    // fit can overflow when its squared magnitude returns to the original units.
+    if n == 2 && slope > 0.0 {
+        xs[0] = 0.0;
+        xs[1] = 0.0;
+        return;
+    }
+    let mean = sum(&xs) / n as% f64;
+    let middle = (n -% 1) as% f64 / 2.0;
+    let mut across = 0.0;
+    for j in 0..n
+        invariant xs.len() == n
+    {
+        xs[j] = xs[j] - mean;
+        across = across + xs[j] * (j as% f64 - middle);
+    }
+    // The sum of (j - middle)^2 is n (n^2 - 1) / 12.
+    let squares = n as% f64 * (n as% f64 * n as% f64 - 1.0) / 12.0;
+    let rise = if slope > 0.0 && squares > 0.0 { across / squares } else { 0.0 };
+    for j in 0..n
+        invariant xs.len() == n
+    {
+        xs[j] = xs[j] - rise * (j as% f64 - middle);
+    }
+}
+
+/// `out[j] = xs[start + j] / 2^shift`.
+fn copy_scaled(out: &mut [f64], xs: &[f64], start: usize, shift: i32)
+    ensures out.len() == old(out).len()
+{
+    for j in 0..out.len() {
+        let i = start +% j;
+        if i < xs.len() {
+            out[j] = ldexp(xs[i], 0 -% shift);
+        }
+    }
+}
+
+fn multiply(xs: &mut [f64], w: &[f64])
+    ensures xs.len() == old(xs).len()
+{
+    for j in 0..xs.len() {
+        if j < w.len() {
+            xs[j] = xs[j] * w[j];
+        }
+    }
+}
+
+fn add_powers(out: &mut [f64], re: &[f64], im: &[f64])
+    ensures out.len() == old(out).len()
+{
+    let n = re.len();
+    for k in 0..out.len() {
+        if k < n && k < im.len() {
+            let sides = if k == 0 || 2 *% k == n { 1.0 } else { 2.0 };
+            out[k] = out[k] + sides * (re[k] * re[k] + im[k] * im[k]);
+        }
+    }
+}
+
+/// `|sum v[j] exp(-2 pi i j k / n)|^2 / (sum v[j])^2` for `v = w^2`.
+fn shared_by(p: &Plan, w: &[f64]) -> Result<Vec<f64>, Error>
+    uses alloc
+{
+    let mut v = copied(&w)?;
+    multiply(&mut v, &w);
+    let none = filled(w.len(), 0.0)?;
+    let t = transform(&p, &v, &none)?;
+    let mut out = filled(w.len() / 2 + 1, 0.0)?;
+    add_shares(&mut out, &t.re, &t.im);
+    Ok(out)
+}
+
+fn add_shares(out: &mut [f64], re: &[f64], im: &[f64])
+    ensures out.len() == old(out).len()
+{
+    if re.len() == 0 || im.len() == 0 {
+        return;
+    }
+    let whole = re[0] * re[0];
+    for k in 0..out.len() {
+        if k < re.len() && k < im.len() {
+            let x = (re[k] * re[k] + im[k] * im[k]) / whole;
+            // Below this there is only rounding.
+            out[k] = if x < 1e-28 { 0.0 } else { x };
+        }
+    }
+}
+
+fn set_frequencies(out: &mut [f64], n: usize)
+    ensures out.len() == old(out).len()
+{
+    for k in 0..out.len() {
+        out[k] = k as% f64 / n as% f64;
+    }
+}
+
+fn unscale(xs: &mut [f64], divisor: f64, factor: i32)
+    ensures xs.len() == old(xs).len()
+{
+    for k in 0..xs.len() {
+        xs[k] = ldexp(xs[k] / divisor, factor);
+    }
+}
+
+/// Welch's degrees of freedom for `count` stretches.
+fn freedom(w: &[f64], step: usize, count: usize) -> f64 {
+    let whole = weighted(&w, 0);
+    let mut s = 1.0;
+    for k in 0..count {
+        let i = k +% 1;
+        let at = i *% step;
+        if i >= count || at >= w.len() {
+            break;
+        }
+        let r = weighted(&w, at) / whole;
+        s = s + 2.0 * (1.0 - i as% f64 / count as% f64) * r * r;
+    }
+    2.0 * count as% f64 / s
+}
+
+/// `sum w[j] w[j + lag]`.
+fn weighted(w: &[f64], lag: usize) -> f64 {
+    let mut s = 0.0;
+    for j in 0..w.len() {
+        let i = j +% lag;
+        if i >= w.len() || i < j {
+            break;
+        }
+        s = s + w[j] * w[i];
+    }
+    s
+}
+
+fn largest(xs: &[f64]) -> f64 {
+    let mut m = 0.0;
+    for j in 0..xs.len() {
+        if !is_finite(xs[j]) {
+            return xs[j] - xs[j];
+        }
+        m = max(m, if xs[j] < 0.0 { 0.0 - xs[j] } else { xs[j] });
+    }
+    m
+}
+
+pub fn halves(width: usize) -> Segments {
+    Segments { width: width, step: if width < 2 { 1 } else { width / 2 } }
+}
+
+pub fn averaged(xs: &[f64], s: Segments, kind: Taper, trend: Trend) -> Result<Spectrum, Error> {
+    let n = s.width;
+    if s.step == 0 || n < 2 || n > xs.len() {
+        return Err(Error::Domain);
+    }
+    let size = largest(&xs);
+    if size != size {
+        return Err(Error::Domain);
+    }
+    // Work in a unit near the largest value, so that no square leaves the range.
+    let shift = unit(size);
+    let w = taper(kind, n)?;
+    let p = plan(n)?;
+    let count = (xs.len() - n) / s.step + 1;
+    let none = filled(n, 0.0)?;
+    let mut own = filled(n, 0.0)?;
+    let mut power = filled(n / 2 + 1, 0.0)?;
+    let mut frequencies = filled(n / 2 + 1, 0.0)?;
+    for i in 0..count {
+        copy_scaled(&mut own, &xs, i *% s.step, shift);
+        flatten(&mut own, trend);
+        multiply(&mut own, &w);
+        let t = transform(&p, &own, &none)?;
+        add_powers(&mut power, &t.re, &t.im);
+    }
+    unscale(&mut power, weighted(&w, 0) * count as% f64, 2 *% shift);
+    set_frequencies(&mut frequencies, n);
+    Ok(
+        Spectrum {
+            frequencies: frequencies,
+            power: power,
+            df: freedom(&w, s.step, count),
+            n: n,
+            segments: count,
+            shared: shared_by(&p, &w)?,
+            centred: match trend {
+                Trend::Keep => false,
+                _ => true,
+            },
+        },
+    )
+}
+
+pub fn periodogram(xs: &[f64], kind: Taper, trend: Trend) -> Result<Spectrum, Error> {
+    averaged(&xs, Segments { width: xs.len(), step: 1 }, kind, trend)
+}
+
+/// `out[i + j] += a[i] b[j]` for the window `b` of Daniell with the half width `h`.
+fn spread(out: &mut [f64], a: &[f64], h: usize)
+    ensures out.len() == old(out).len()
+{
+    let share = 1.0 / (2.0 * h as% f64);
+    for i in 0..a.len()
+        invariant out.len() == old(out).len()
+    {
+        for j in 0..2 *% h +% 1
+            invariant out.len() == old(out).len()
+        {
+            let at = i +% j;
+            if at < out.len() {
+                let part = if j == 0 || j == 2 *% h { share / 2.0 } else { share };
+                out[at] = out[at] + a[i] * part;
+            }
+        }
+    }
+}
+
+/// `sum a[i] a[i + d]`, which `weighted` gives for each `d`.
+fn products(a: &[f64], out: &mut [f64]) {
+    for d in 0..out.len() {
+        out[d] = weighted(&a, d);
+    }
+}
+
+/// The place of the frequency `k + d - back` on the circle of `n`, folded to 0 .. n / 2.
+fn folded(k: usize, d: usize, back: usize, n: usize) -> usize
+    requires n > 0
+{
+    // `back` is at most n.
+    let at = (k +% d +% n -% back) % n;
+    if at > n / 2 { n - at } else { at }
+}
+
+fn both_sides(k: usize, n: usize) -> f64 {
+    if k == 0 || 2 *% k == n { 1.0 } else { 2.0 }
+}
+
+/// Weighted means of the two-sided powers around each frequency.
+fn blur(out: &mut [f64], power: &[f64], weights: &[f64], n: usize, skip: bool)
+    requires n > 0
+    ensures out.len() == old(out).len()
+{
+    let back = weights.len() / 2;
+    for k in 0..out.len()
+        invariant n > 0
+        invariant out.len() == old(out).len()
+    {
+        let mut s = 0.0;
+        let mut used = 0.0;
+        for d in 0..weights.len() {
+            let at = folded(k, d, back, n);
+            if at < power.len() && !(skip && at == 0) {
+                s = s + weights[d] * (power[at] / both_sides(at, n));
+                used = used + weights[d];
+            }
+        }
+        out[k] = if used > 0.0 { both_sides(k, n) * (s / used) } else { 0.0 };
+    }
+}
+
+/// The correlation between means at places `d` apart, times the variance of one of them.
+fn blur_shared(out: &mut [f64], shared: &[f64], pairs: &[f64], n: usize)
+    requires n > 0
+    ensures out.len() == old(out).len()
+{
+    for k in 0..out.len()
+        invariant n > 0
+        invariant out.len() == old(out).len()
+    {
+        let mut s = 0.0;
+        for d in 0..pairs.len() {
+            let ahead = folded(k, d, 0, n);
+            let behind = folded(k, 0, d % n, n);
+            if ahead < shared.len() && behind < shared.len() {
+                let both = shared[ahead] + (if d == 0 { 0.0 } else { shared[behind] });
+                s = s + pairs[d] * both;
+            }
+        }
+        out[k] = s;
+    }
+}
+
+fn first(xs: &[f64]) -> f64 {
+    if xs.len() > 0 { xs[0] } else { 0.0 }
+}
+
+fn divide(xs: &mut [f64], divisor: f64) {
+    for i in 0..xs.len() {
+        xs[i] = xs[i] / divisor;
+    }
+}
+
+fn kernel(widths: &[usize], most: usize) -> Result<Vec<f64>, Error>
+    uses alloc
+{
+    let mut whole: usize = 0;
+    let mut out = filled(1, 1.0)?;
+    for i in 0..widths.len() {
+        let h = widths[i];
+        if h > most || whole > most - h {
+            return Err(Error::Domain);
+        }
+        whole = whole + h;
+        if h > 0 {
+            let mut next = filled(2 *% whole +% 1, 0.0)?;
+            spread(&mut next, &out, h);
+            out = next;
+        }
+    }
+    Ok(out)
+}
+
+pub fn smoothed(s: &Spectrum, halves: &[usize]) -> Result<Spectrum, Error> {
+    let q = s.power.len();
+    let n = s.n;
+    if q == 0 || n == 0 || s.shared.len() != q || s.frequencies.len() != q {
+        return Err(Error::Shape);
+    }
+    let weights = kernel(&halves, q - 1)?;
+    let mut power = filled(q, 0.0)?;
+    blur(&mut power, &s.power, &weights, n, s.centred);
+    let mut pairs = filled(weights.len(), 0.0)?;
+    products(&weights, &mut pairs);
+    let mut shared = filled(q, 0.0)?;
+    blur_shared(&mut shared, &s.shared, &pairs, n);
+    let more = first(&shared);
+    divide(&mut shared, more);
+    Ok(
+        Spectrum {
+            frequencies: copied(&s.frequencies)?,
+            power: power,
+            df: s.df / more,
+            n: n,
+            segments: s.segments,
+            shared: shared,
+            centred: s.centred,
+        },
+    )
+}
+
+pub fn interval(s: &Spectrum, level: f64) -> Result<Interval, Error> {
+    if !(level > 0.0 && level < 1.0) {
+        return Err(Error::Domain);
+    }
+    let side = (1.0 - level) / 2.0;
+    Ok(Interval { low: s.df / sf_quantile(side, s.df), high: s.df / quantile(side, s.df) })
+}

@@ -1,0 +1,120 @@
+use cmd_draft::text;
+use cmd_host::entry;
+use cmd_observed::observe;
+use cmd_rename::parameters;
+use cmd_schedules::schedules;
+use cmd_state_fit::propose;
+use cmd_value::{field, tag, unsigned};
+use ml_buffer::Buffer;
+use ml_vec::{copied, push};
+
+const RAW: u8 = 9;
+
+fn number(v: &Value, key: &[u8]) -> u64 {
+    match field(&v, 0, &key) {
+        Some(k) => match unsigned(&v, k) {
+            Some(n) => n,
+            None => 0,
+        },
+        None => 0,
+    }
+}
+
+/// The names of the parameters of the function that is written.
+fn names(s: &Subject) -> Result<Vec<Vec<u8>>, Error>
+    uses alloc
+{
+    let places = parameters(&s.tree, s.student)?;
+    let mut out: Vec<Vec<u8>> = vec_new();
+    for i in 0..places.len() {
+        if i < places.len() {
+            let x = places[i];
+            if x.start <= x.end && x.end <= s.tree.bytes.len() {
+                let name = copied::<u8>(&s.tree.bytes[x.start..x.end])?;
+                push(&mut out, name)?;
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// The body that the rows alone suggest.
+fn updates(types: &Signature, s: &Subject, p: &mut Proposals) -> Result<(), Error>
+    uses io, alloc
+{
+    let raw = match field(&types.answer, 0, "rows") {
+        Some(k) => tag(&types.answer, k) == RAW,
+        None => false,
+    };
+    if !raw {
+        return Ok(());
+    }
+    let rows = entry(&types.answer, "rows")?;
+    let params = names(&s)?;
+    let total = number(&types.answer, "count");
+    let seen = observe(&types, &params, &rows, total as% usize)?;
+    match seen {
+        Some(o) => {
+            let body = propose(&o, &params)?;
+            match body {
+                Some(text) => {
+                    let mut b = Buffer::new();
+                    b.text("observed-updates");
+                    let family = b.finish()?;
+                    push(&mut p.families, family)?;
+                    push(&mut p.bodies, text)?;
+                }
+                None => {}
+            }
+        }
+        None => {}
+    }
+    Ok(())
+}
+
+/// The orders in which the operations of the first function can run.
+fn reordered(s: &Subject, p: &mut Proposals) -> Result<(), Error>
+    uses io, alloc
+{
+    let d = schedules(&s.tree, &s.source, s.base, s.student)?;
+    for i in 0..d.bodies.len() {
+        if i < d.families.len() && i < d.bodies.len() && p.bodies.len() < ATTEMPTS {
+            let name = text(&d, d.families[i]);
+            let family = copied::<u8>(&d.bytes[name.start..name.end])?;
+            let place = text(&d, d.bodies[i]);
+            let body = copied::<u8>(&d.bytes[place.start..place.end])?;
+            push(&mut p.families, family)?;
+            push(&mut p.bodies, body)?;
+        }
+    }
+    Ok(())
+}
+
+fn all(types: &Signature, s: &Subject, p: &mut Proposals) -> Result<(), Error>
+    uses io, alloc
+{
+    updates(&types, &s, &mut p)?;
+    reordered(&s, &mut p)
+}
+
+/// A list with a name for each body.
+fn paired(p: Proposals) -> Result<Proposals, Error>
+    ensures match result {
+        Ok(q) => q.families.len() == q.bodies.len(),
+        Err(_) => true,
+    }
+{
+    if p.families.len() != p.bodies.len() {
+        return Err(Error::Shape);
+    }
+    Ok(p)
+}
+
+pub fn proposals(types: &Signature, s: &Subject) -> Result<Proposals, Error> {
+    let mut p = Proposals { families: vec_new(), bodies: vec_new() };
+    let done = all(&types, &s, &mut p);
+    match done {
+        Ok(_) => paired(p),
+        Err(e) => Err(e),
+    }
+}

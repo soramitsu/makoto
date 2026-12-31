@@ -1,0 +1,646 @@
+use ml_aft_limit::{Search, Summit, maximize};
+use ml_aft_table::{Known, Observation, observations};
+use ml_extended::{exactly, ln_extended};
+use ml_infer::{Effect, Kind, Reference, blank, options};
+use ml_infer_tail::{chi_squared, put};
+use ml_linalg::rank_tolerance;
+use ml_log::ln;
+use ml_matrix::is_valid;
+use ml_model_basis::{is_based, known, place, unscaled, unscaled_factors};
+use ml_model_frame::near_exponent;
+use ml_real::{INFINITY, NAN, power_of_two};
+use ml_sum::{Pair, accumulate, accumulate_product, total};
+use ml_survival_sample::check;
+use ml_survival_term::{chosen_term, term_test};
+use ml_vec::{copied, filled, push, row_fits};
+use ml_vector::all_finite;
+
+const ZERO: Pair = Pair { hi: 0.0, lo: 0.0 };
+
+pub fn spans(s: &Sample) -> Result<Spans, Error> {
+    check(&s)?;
+    if s.entries.len() > 0 {
+        return Err(Error::Domain);
+    }
+    let mut high: Vec<f64> = vec_new();
+    for i in 0..s.times.len() {
+        let known = i < s.seen.len() && s.seen[i];
+        push(&mut high, if known { s.times[i] } else { INFINITY })?;
+    }
+    Ok(Spans { low: copied(&s.times)?, high: high, weights: copied(&s.weights)? })
+}
+
+pub fn parametric_options(life: Life) -> ParametricOptions {
+    ParametricOptions { life: life, tolerance: 1.0e-10, limit: 100, dependence: None }
+}
+
+pub fn is_fitted(f: &Parametric) -> bool {
+    let p = f.coefficients.len();
+    if f.errors.len() != p || f.ratios.len() != p {
+        return false;
+    }
+    if !is_based(&f.basis) || f.basis.coefficients.len() != p {
+        return false;
+    }
+    if !is_valid(&f.root) || f.root.rows == 0 {
+        return false;
+    }
+    f.root.rows - 1 == f.basis.kept.len()
+}
+
+/// The largest magnitude in each column.
+fn widen(a: &[f64], n: usize, p: usize, most: &mut [f64])
+    requires a.len() == n * p
+    ensures most.len() == old(most).len()
+{
+    for i in 0..n
+        invariant most.len() == old(most).len()
+    {
+        proof {
+            row_fits(i as int, n as int, p as int);
+        }
+        widen_row(&a[i * p..i * p + p], &mut most);
+    }
+}
+
+fn widen_row(row: &[f64], most: &mut [f64])
+    ensures most.len() == old(most).len()
+{
+    for j in 0..most.len() {
+        if j < row.len() && f64_abs(row[j]) > most[j] {
+            most[j] = f64_abs(row[j]);
+        }
+    }
+}
+
+fn exponent_of(x: f64) -> i32 {
+    if x > 0.0 { near_exponent(x) } else { 0 }
+}
+
+fn exponents_of(most: &[f64]) -> Result<Vec<i32>, Error>
+    uses alloc
+{
+    let mut out: Vec<i32> = vec_new();
+    for j in 0..most.len() {
+        push(&mut out, exponent_of(most[j]))?;
+    }
+    Ok(out)
+}
+
+/// 2 to minus each exponent.
+fn factors_of(exponents: &[i32]) -> Result<Vec<f64>, Error>
+    uses alloc
+{
+    let mut out: Vec<f64> = vec_new();
+    for j in 0..exponents.len() {
+        push(&mut out, power_of_two(0i32 -% exponents[j]))?;
+    }
+    Ok(out)
+}
+
+/// The design with its columns times powers of 2 that bring them near 1.
+struct Scaled {
+    design: Matrix,
+    exponents: Vec<i32>,
+}
+
+fn scaled(design: &Matrix) -> Result<Scaled, Error>
+    uses alloc
+{
+    if !is_valid(&design) {
+        return Err(Error::Shape);
+    }
+    let mut most = filled(design.cols, 0.0)?;
+    widen(&design.data, design.rows, design.cols, &mut most);
+    let exponents = exponents_of(&most)?;
+    let factors = factors_of(&exponents)?;
+    let mut a = ml_matrix::copied(&design)?;
+    ml_matrix_columns::scale_columns(&mut a, &factors)?;
+    Ok(Scaled { design: a, exponents: exponents })
+}
+
+// The record
+
+#[derive(Copy)]
+struct Counts {
+    exact: usize,
+    after: usize,
+    before: usize,
+    between: usize,
+    /// The sum of the weights.
+    whole: Pair,
+    /// The sum of `w ln t` over the exact times.
+    places: f64,
+}
+
+fn counts_of(o: &[Observation]) -> Counts {
+    let mut c = Counts { exact: 0, after: 0, before: 0, between: 0, whole: ZERO, places: 0.0 };
+    let mut whole = ZERO;
+    let mut places = ZERO;
+    for i in 0..o.len() {
+        accumulate(&mut whole, o[i].weight);
+        match o[i].known {
+            Known::Exact => {
+                c.exact = c.exact +% 1;
+                accumulate_product(&mut places, o[i].weight, o[i].place);
+            }
+            Known::After => {
+                c.after = c.after +% 1;
+            }
+            Known::Before => {
+                c.before = c.before +% 1;
+            }
+            Known::Between => {
+                c.between = c.between +% 1;
+            }
+        }
+    }
+    c.whole = ml_sum::two_sum(whole.hi, whole.lo);
+    c.places = total(places);
+    c
+}
+
+/// Whether the columns give a constant for the observations.
+fn holds_ones(design: &Matrix, o: &[Observation], dependence: f64) -> Result<bool, Error>
+    uses alloc
+{
+    let ones = ml_matrix::constant(design.rows, 1, 1.0)?;
+    let both = ml_matrix_parts::beside(&design, &ones)?;
+    let c = ml_aft_table::choose(&both, &o, dependence)?;
+    let n = c.aliased.len();
+    Ok(n > 0 && c.aliased[n - 1] == design.cols)
+}
+
+/// The likelihood of t with the column of ones alone. The refinement
+/// includes the exact-time Jacobian. The original solver works in ln t.
+fn null_of(design: &Matrix, o: &[Observation], s: Search, spans: &Spans) -> Result<Pair, Error>
+    uses alloc
+{
+    let holds = holds_ones(&design, &o, s.dependence)?;
+    if !holds {
+        return Ok(exactly(NAN));
+    }
+    let ones = ml_matrix::constant(design.rows, 1, 1.0)?;
+    match maximize(&ones, &o, s) {
+        Ok(m) => {
+            if m.limit.converged && m.limit.remaining == o.len() && o.len() > 0 {
+                let mut weight = ZERO;
+                for i in 0..o.len() {
+                    weight = ml_sum::pair_add(weight, exactly(o[i].weight));
+                }
+                let count = if is_fixed(s.life) { 1usize } else { 2usize };
+                match ml_aft_refine::refine(
+                    s.life,
+                    &ones,
+                    &spans,
+                    &o,
+                    &m.limit.kept,
+                    &m.limit.b,
+                    m.scale,
+                    count,
+                    weight,
+                )? {
+                    Some(r) => {
+                        return Ok(r.likelihood);
+                    }
+                    None => {}
+                }
+            }
+            let counts = counts_of(&o);
+            Ok(exactly(-0.5 * m.limit.deviance - counts.places))
+        }
+        Err(e) => if e == Error::Memory { Err(e) } else { Ok(exactly(NAN)) },
+    }
+}
+
+fn linear_at(b: &Basis, row: &[f64], picked: &mut [f64], spare: &mut [f64]) -> f64
+    requires picked.len() == b.kept.len() && spare.len() == b.kept.len()
+    ensures picked.len() == old(picked).len() && spare.len() == old(spare).len()
+{
+    if !is_based(&b) || b.coefficients.len() != row.len() {
+        return NAN;
+    }
+    let x = place(&b, &row, &mut picked, &mut spare);
+    if x.determined { x.u } else { NAN }
+}
+
+fn linear_of(
+    b: &Basis,
+    design: &Matrix,
+    kept: &[usize],
+    dropped: &[usize],
+    aliases: &Matrix,
+) -> Result<Vec<f64>, Error>
+    uses alloc
+{
+    let (n, p) = (design.rows, design.cols);
+    if !is_valid(&design) || !is_based(&b) || b.coefficients.len() != p {
+        return Err(Error::Shape);
+    }
+    let mut picked = filled(b.kept.len(), 0.0)?;
+    let mut spare = filled(b.kept.len(), 0.0)?;
+    let mut out: Vec<f64> = vec_new();
+    for i in 0..n
+        invariant picked.len() == b.kept.len() && spare.len() == b.kept.len()
+    {
+        proof {
+            row_fits(i as int, n as int, p as int);
+        }
+        let u = if b.directions.rows > 0
+            && !ml_aft_refine::in_design(
+                &design.data[i * p..i * p + p],
+                &kept,
+                &dropped,
+                &aliases,
+            ) {
+            NAN
+        } else {
+            linear_at(&b, &design.data[i * p..i * p + p], &mut picked, &mut spare)
+        };
+        push(&mut out, u)?;
+    }
+    Ok(out)
+}
+
+/// The rows of the coefficients in the units of the caller.
+fn unscaled_root(root: &Matrix, kept: &[usize], exponents: &[i32]) -> Result<Matrix, Error>
+    uses alloc
+{
+    let mut factors = filled(root.rows, 1.0)?;
+    for l in 0..kept.len() {
+        if l < factors.len() && kept[l] < exponents.len() {
+            factors[l] = power_of_two(0i32 -% exponents[kept[l]]);
+        }
+    }
+    let mut out = ml_matrix::copied(&root)?;
+    ml_matrix_columns::scale_rows(&mut out, &factors)?;
+    Ok(out)
+}
+
+fn last_norm(root: &Matrix) -> Result<f64, Error>
+    uses alloc
+{
+    if root.rows == 0 {
+        return Ok(NAN);
+    }
+    let x = ml_matrix::row(&root, root.rows - 1)?;
+    Ok(f64_sqrt(ml_sum::sum_squares(&x)))
+}
+
+fn separation_of(m: &Summit) -> Separation {
+    if m.limit.directions.rows == 0 {
+        Separation::Absent
+    } else if m.limit.remaining == 0 {
+        Separation::Complete
+    } else {
+        Separation::Quasi
+    }
+}
+
+fn is_fixed(l: Life) -> bool {
+    match l {
+        Life::Exponential => true,
+        _ => false,
+    }
+}
+
+fn statistics_of(m: &Summit, c: Counts, null: f64, life: Life) -> ParametricStatistics {
+    let rank = m.limit.whole_kept.len();
+    let count = if is_fixed(life) { rank } else { rank +% 1 };
+    let l = -0.5 * m.limit.deviance - c.places;
+    // A completely separated fit has no finite subproblem to refine.
+    // Its likelihood is zero, so the whole BIC is this penalty.
+    let bic = if m.limit.remaining == 0 && c.whole.hi > 0.0 && ml_real::is_finite(c.whole.hi) {
+        let penalty = ml_sum::pair_mul(ln_extended(c.whole), exactly(count as% f64));
+        total(ml_sum::pair_add(penalty, exactly(-2.0 * l)))
+    } else {
+        count as% f64 * ln(total(c.whole)) - 2.0 * l
+    };
+    ParametricStatistics {
+        observations: c.exact +% c.after +% c.before +% c.between,
+        exact: c.exact,
+        after: c.after,
+        before: c.before,
+        between: c.between,
+        rank: rank,
+        parameters: count,
+        likelihood: l,
+        null_likelihood: null,
+        aic: 2.0 * (count as% f64 - l),
+        bic: bic,
+    }
+}
+
+fn divide_each(x: &[f64], y: &[f64], out: &mut [f64])
+    ensures out.len() == old(out).len()
+{
+    for j in 0..out.len() {
+        if j < x.len() && j < y.len() {
+            out[j] = x[j] / y[j];
+        }
+    }
+}
+
+fn record(design: &Matrix, d: &Scaled, m: &Summit, c: Counts, null: Pair, s: Search) -> Result<
+    Parametric,
+    Error,
+>
+    uses alloc
+{
+    let b = unscaled(&m.limit, &d.exponents)?;
+    if !is_based(&b) {
+        return Err(Error::Shape);
+    }
+    let k = known(&b, &m.limit.whole_aliased)?;
+    let mut ratios = filled(design.cols, NAN)?;
+    divide_each(&k.coefficients, &k.errors, &mut ratios);
+    let error = last_norm(&m.root)?;
+    let aliases = unscaled_factors(
+        &m.limit.whole_aliases,
+        &m.limit.whole_kept,
+        &m.limit.whole_aliased,
+        &d.exponents,
+    )?;
+    let linear = linear_of(&b, &design, &m.limit.whole_kept, &m.limit.whole_aliased, &aliases)?;
+    Ok(
+        Parametric {
+            life: s.life,
+            coefficients: copied(&k.coefficients)?,
+            errors: copied(&k.errors)?,
+            ratios: ratios,
+            scale: m.scale,
+            scale_error: if m.limit.remaining == 0 { NAN } else { error },
+            kept: copied(&m.limit.whole_kept)?,
+            aliased: copied(&m.limit.whole_aliased)?,
+            aliases: aliases,
+            rounding: vec_new(),
+            root: unscaled_root(&m.root, &m.limit.kept, &d.exponents)?,
+            linear: linear,
+            basis: b,
+            statistics: statistics_of(&m, c, null.hi, s.life),
+            overall_rounding: -null.lo,
+            dependence: s.dependence,
+            separation: separation_of(&m),
+            converged: m.limit.converged,
+            iterations: m.limit.iterations,
+            halvings: m.limit.halvings,
+        },
+    )
+}
+
+/// Install a rounding correction only on a converged fit. The rank,
+/// determined rows and column selection remain those of the original solver.
+fn install(f: &mut Parametric, d: &Scaled, r: ml_aft_refine::Refined) -> Result<(), Error>
+    uses alloc
+{
+    let full = unscaled_root(&r.root, &f.basis.kept, &d.exponents)?;
+    let basis = unscaled_root(&r.basis_root, &f.basis.kept, &d.exponents)?;
+    if !all_finite(&full.data) || !all_finite(&basis.data) {
+        return Ok(());
+    }
+    let mut rounding = copied(&r.rounding)?;
+    for i in 0..r.b.len() {
+        if i >= r.b.len() || i >= f.basis.kept.len() || i >= r.errors.len() || i >= r.ratios.len() {
+            return Err(Error::Shape);
+        }
+        let j = f.basis.kept[i];
+        if j >= d.exponents.len()
+            || j >= f.coefficients.len()
+            || j >= f.basis.coefficients.len()
+            || j >= f.errors.len()
+            || j >= f.ratios.len() {
+            return Err(Error::Shape);
+        }
+        let shift = 0i32 -% d.exponents[j];
+        if i >= rounding.len() {
+            return Err(Error::Shape);
+        }
+        rounding[i] = ml_real::ldexp(rounding[i], shift);
+        let a = ml_real::ldexp(r.b[i], shift);
+        f.basis.coefficients[j] = a;
+        if ml_real::is_finite(f.coefficients[j]) {
+            f.coefficients[j] = a;
+            f.errors[j] = ml_real::ldexp(r.errors[i], shift);
+            f.ratios[j] = r.ratios[i];
+        }
+    }
+    for i in 0..r.linear.len() {
+        if i < f.linear.len() && ml_real::is_finite(f.linear[i]) {
+            f.linear[i] = r.linear[i];
+        }
+    }
+    f.root = full;
+    f.rounding = rounding;
+    f.basis.root = basis;
+    f.scale = r.scale;
+    f.scale_error = r.scale_error;
+    f.statistics.likelihood = r.likelihood.hi;
+    f.overall_rounding = f.overall_rounding + r.likelihood.lo;
+    f.statistics.aic = r.aic;
+    f.statistics.bic = r.bic;
+    Ok(())
+}
+
+fn assembled(design: &Matrix, s: &Spans, o: &ParametricOptions) -> Result<Parametric, Error>
+    uses alloc
+{
+    if !is_valid(&design) || s.low.len() != design.rows {
+        return Err(Error::Shape);
+    }
+    let dependence = match o.dependence {
+        Some(v) => v,
+        None => rank_tolerance(design.rows, design.cols),
+    };
+    if !(o.tolerance > 0.0) || !(dependence >= 0.0) || !all_finite(&design.data) {
+        return Err(Error::Domain);
+    }
+    let rows = observations(&s)?;
+    if rows.len() == 0 {
+        return Err(Error::Domain);
+    }
+    let q = Search {
+        life: o.life,
+        tolerance: if o.tolerance < 1.0e-13 { 1.0e-13 } else { o.tolerance },
+        limit: o.limit,
+        dependence: dependence,
+    };
+    let d = scaled(&design)?;
+    let m = maximize(&d.design, &rows, q)?;
+    let null = null_of(&d.design, &rows, q, &s)?;
+    let mut f = record(&design, &d, &m, counts_of(&rows), null, q)?;
+    if f.converged && m.limit.remaining > 0 {
+        // The rows whose places diverge contribute zero at the limit.
+        // Refine only the finite subproblem, retaining the original count
+        // of fitted parameters and the total weight when reporting AIC/BIC.
+        let mut active: Vec<Observation> = vec_new();
+        let mut weight = ZERO;
+        for i in 0..rows.len() {
+            if i >= rows.len() {
+                return Err(Error::Shape);
+            }
+            let row = rows[i];
+            weight = ml_sum::pair_add(weight, exactly(row.weight));
+            if row.row < f.linear.len() && ml_real::is_finite(f.linear[row.row]) {
+                push(&mut active, row)?;
+            }
+        }
+        if active.len() != m.limit.remaining {
+            return Ok(f);
+        }
+        match ml_aft_refine::refine(
+            q.life,
+            &d.design,
+            &s,
+            &active,
+            &m.limit.kept,
+            &m.limit.b,
+            m.scale,
+            f.statistics.parameters,
+            weight,
+        )? {
+            Some(r) => {
+                install(&mut f, &d, r)?;
+            }
+            None => {}
+        }
+    }
+    Ok(f)
+}
+
+pub fn parametric(design: &Matrix, s: &Spans, o: &ParametricOptions) -> Result<Parametric, Error> {
+    let f = assembled(&design, &s, &o)?;
+    if !is_fitted(&f) || f.coefficients.len() != design.cols || f.linear.len() != design.rows {
+        return Err(Error::Shape);
+    }
+    Ok(f)
+}
+
+// The tests
+
+fn doubled(rise: f64, size: f64) -> f64 {
+    if rise < 0.0 && rise >= -1.0e-12 * size { 0.0 } else { 2.0 * rise }
+}
+
+fn ratio_test(rise: f64, size: f64, df: usize, observations: usize) -> Result<Test, Error> {
+    let x = doubled(rise, 1.0 + f64_abs(size));
+    if df == 0 || !(x >= 0.0) {
+        return Err(Error::Domain);
+    }
+    let mut r = blank(Kind::LikelihoodRatio, options());
+    r.reference = Reference::ChiSquared;
+    r.statistic = x;
+    r.df = df as% f64;
+    r.first = observations;
+    put(&mut r, chi_squared(exactly(x), df as% f64));
+    Ok(r)
+}
+
+pub fn overall(f: &Parametric) -> Result<Test, Error> {
+    let c = f.statistics;
+    if c.rank == 0 {
+        return Err(Error::Domain);
+    }
+    let mut rise = ml_sum::two_sum(c.likelihood, -c.null_likelihood);
+    // Each low part of a normalized pair is within half a spacing of its
+    // high part. Ignore a nonfinite or inconsistent correction in a changed record.
+    let unit = 1.1102230246251565e-16;
+    let bound = unit * f64_abs(c.likelihood) + unit * f64_abs(c.null_likelihood);
+    if ml_real::is_finite(f.overall_rounding) && f64_abs(f.overall_rounding) <= bound {
+        rise.lo = rise.lo + f.overall_rounding;
+    }
+    ratio_test(total(rise), c.likelihood, c.rank - 1, c.observations)
+}
+
+/// The covariance of the coefficients of the last fit, without that of the scale.
+fn covariance_of(f: &Parametric) -> Result<Matrix, Error>
+    uses alloc
+{
+    let k = f.basis.kept.len();
+    let m = f.root.cols;
+    let mut out: Vec<f64> = vec_new();
+    for i in 0..k {
+        for j in 0..k {
+            let mut sum = ZERO;
+            for l in 0..m {
+                let a = i *% m +% l;
+                let b = j *% m +% l;
+                if a < f.root.data.len() && b < f.root.data.len() {
+                    accumulate_product(&mut sum, f.root.data[a], f.root.data[b]);
+                }
+            }
+            push(&mut out, total(sum))?;
+        }
+    }
+    Ok(Matrix { rows: k, cols: k, data: out })
+}
+
+pub fn term(f: &Parametric, columns: &[usize], level: f64) -> Result<Test, Error> {
+    let v = covariance_of(&f)?;
+    let t = chosen_term(&f.coefficients, &f.basis.kept, &f.aliased, &v, &columns)?;
+    let n = f.statistics.observations;
+    let mut test = term_test(&t, Kind::Wald, Effect::AccelerationFactor, n, level)?;
+    match ml_aft_refine::wald(&f.root, &f.rounding, &t.places, &t.coefficients)? {
+        Some(x) => {
+            test = ml_survival_term::term_report(
+                &t,
+                total(x),
+                Kind::Wald,
+                Effect::AccelerationFactor,
+                n,
+                level,
+            )?;
+        }
+        None => {}
+    }
+    if t.coefficients.len() == 1 && t.covariance.data.len() == 1 {
+        let b = exactly(t.coefficients[0]);
+        let se = ml_sum::pair_sqrt(exactly(t.covariance.data[0]));
+        let z = ml_normal::extended_sf_quantile(0.5 * (1.0 - level));
+        let half = ml_sum::pair_mul(z, se);
+        if ml_real::is_finite(half.hi) {
+            test.low = ml_exp::exp_pair(ml_sum::pair_add(b, ml_extended::negated(half)));
+            test.high = ml_exp::exp_pair(ml_sum::pair_add(b, half));
+        }
+    }
+    Ok(test)
+}
+
+fn same_life(a: Life, b: Life) -> bool {
+    match a {
+        Life::LogNormal => match b {
+            Life::LogNormal => true,
+            _ => false,
+        },
+        Life::LogLogistic => match b {
+            Life::LogLogistic => true,
+            _ => false,
+        },
+        Life::Exponential => match b {
+            Life::Exponential => true,
+            Life::Weibull => true,
+            _ => false,
+        },
+        Life::Weibull => match b {
+            Life::Weibull => true,
+            _ => false,
+        },
+    }
+}
+
+pub fn nested(small: &Parametric, large: &Parametric) -> Result<Test, Error> {
+    let (a, b) = (small.statistics, large.statistics);
+    if !small.converged || !large.converged || b.parameters <= a.parameters {
+        return Err(Error::Domain);
+    }
+    if a.observations != b.observations
+        || a.exact != b.exact
+        || !same_life(small.life, large.life) {
+        return Err(Error::Domain);
+    }
+    ratio_test(
+        b.likelihood - a.likelihood,
+        b.likelihood,
+        b.parameters - a.parameters,
+        b.observations,
+    )
+}

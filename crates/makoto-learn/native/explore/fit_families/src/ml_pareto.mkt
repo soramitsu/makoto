@@ -1,0 +1,99 @@
+use ml_extended::{exactly, ln_extended, log1p_extended, logarithm, negated, over, rounded, whole};
+use ml_family_parts::{arrival, ln_ratio, survival};
+use ml_real::{INFINITY, NAN};
+use ml_sum::{Pair, pair_div, pair_mul, two_sum};
+
+fn valid(shape: f64, scale: f64) -> bool {
+    ml_igamma::shape(shape) && ml_igamma::shape(scale)
+}
+
+/// `shape ln(x / scale)` for finite `x >= scale`.
+fn hazard(x: f64, shape: f64, scale: f64) -> Pair {
+    pair_mul(ln_ratio(exactly(x), scale), exactly(shape))
+}
+
+pub fn density(x: f64, shape: f64, scale: f64) -> Tail {
+    if x < scale || x == INFINITY {
+        return Tail { log: exactly(-INFINITY), factor: exactly(1.0) };
+    }
+    over(Tail { log: negated(hazard(x, shape, scale)), factor: exactly(shape) }, x)
+}
+
+pub fn tail(x: f64, shape: f64, scale: f64, upper: bool) -> Tail {
+    if x <= scale || x == INFINITY {
+        return whole((x <= scale) == upper);
+    }
+    let t = hazard(x, shape, scale);
+    if upper { survival(t) } else { arrival(t, exactly(0.0)) }
+}
+
+pub fn pdf(x: f64, shape: f64, scale: f64) -> f64 {
+    if x != x || !valid(shape, scale) { NAN } else { rounded(density(x, shape, scale)) }
+}
+
+pub fn ln_pdf(x: f64, shape: f64, scale: f64) -> f64 {
+    if x != x || !valid(shape, scale) { NAN } else { logarithm(density(x, shape, scale)) }
+}
+
+pub fn cdf(x: f64, shape: f64, scale: f64) -> f64 {
+    if x != x || !valid(shape, scale) { NAN } else { rounded(tail(x, shape, scale, false)) }
+}
+
+pub fn sf(x: f64, shape: f64, scale: f64) -> f64 {
+    if x != x || !valid(shape, scale) { NAN } else { rounded(tail(x, shape, scale, true)) }
+}
+
+/// `scale e^(t / shape)`.
+fn place(t: Pair, shape: f64, scale: f64) -> f64 {
+    rounded(Tail { log: pair_div(t, exactly(shape)), factor: exactly(scale) })
+}
+
+pub fn quantile(p: f64, shape: f64, scale: f64) -> f64 {
+    if !(valid(shape, scale) && p >= 0.0 && p <= 1.0) {
+        return NAN;
+    }
+    if p == 1.0 {
+        return INFINITY;
+    }
+    if p < 1e-150 {
+        // The quotient `p / shape` may be out of the range of a pair.
+        return rounded(Tail { log: exactly(p / shape), factor: exactly(scale) });
+    }
+    place(negated(log1p_extended(exactly(-p))), shape, scale)
+}
+
+pub fn sf_quantile(q: f64, shape: f64, scale: f64) -> f64 {
+    if !(valid(shape, scale) && q >= 0.0 && q <= 1.0) {
+        return NAN;
+    }
+    if q == 0.0 { INFINITY } else { place(negated(ln_extended(exactly(q))), shape, scale) }
+}
+
+pub fn mean(shape: f64, scale: f64) -> f64 {
+    if !valid(shape, scale) {
+        return NAN;
+    }
+    if shape <= 1.0 {
+        return INFINITY;
+    }
+    let m = pair_div(exactly(shape), two_sum(shape, -1.0));
+    let p = pair_mul(m, exactly(scale));
+    p.hi + p.lo
+}
+
+pub fn variance(shape: f64, scale: f64) -> f64 {
+    if !valid(shape, scale) || shape <= 1.0 {
+        return NAN;
+    }
+    if shape <= 2.0 {
+        return INFINITY;
+    }
+    let less = pair_div(exactly(scale), two_sum(shape, -1.0));
+    let share = pair_div(exactly(shape), two_sum(shape, -2.0));
+    if less.hi < 1e-140 {
+        // The square may be below the range of binary64.
+        return rounded(Tail { log: ml_extended::times(ln_extended(less), 2.0), factor: share });
+    }
+    let p = pair_mul(pair_mul(less, less), share);
+    p.hi + p.lo
+}

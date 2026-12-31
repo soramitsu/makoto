@@ -1,0 +1,185 @@
+use ml_float_bits::{is_finite, less, magnitude, split};
+use ml_float_digits::{Decimal, leading, scaled};
+use ml_float_format::{Style, Words, plain, shifted};
+
+pub fn scale(step: u64, low: u64, high: u64, notation: Notation) -> Scale {
+    let exponent = shared(largest(step, low, high), notation);
+    Scale { exponent: exponent, places: places(step, low, exponent) }
+}
+
+/// The larger magnitude of the ends, or that of the step when both ends are zero.
+fn largest(step: u64, low: u64, high: u64) -> u64 {
+    let a: u64 = if is_finite(low) { magnitude(low) } else { 0 };
+    let b: u64 = if is_finite(high) { magnitude(high) } else { 0 };
+    let most: u64 = if a < b { b } else { a };
+    if most == 0 && is_finite(step) {
+        return magnitude(step);
+    }
+    most
+}
+
+/// The power of ten that an axis with this largest label puts beside itself.
+fn shared(most: u64, notation: Notation) -> i32
+    ensures notation == Notation::Plain ==> result == 0
+{
+    if notation == Notation::Plain || most == 0 {
+        return 0;
+    }
+    let first: i32 = first_place(most, 6);
+    if notation == Notation::Prefix {
+        return thousands(first, 30);
+    }
+    if -3 <= first && first < 5 { 0 } else { first }
+}
+
+/// The power of ten of the first digit of a finite `x`, after rounding to `count` digits.
+fn first_place(x: u64, count: usize) -> i32
+    requires 1 <= count && count <= 17
+{
+    let p = split(x);
+    let d = leading(p.significand, p.exponent, count);
+    if d.digits == 0 { 0 } else { d.exponent +% ((count - 1) as i32) }
+}
+
+/// The multiple of three at or below `n`, at most `limit` from zero.
+fn thousands(n: i32, limit: i32) -> i32
+    requires 0 <= limit && limit <= 400
+{
+    if n < -limit {
+        return -limit;
+    }
+    if n > limit {
+        return limit;
+    }
+    let up: i32 = n + 402;
+    up - up % 3 - 402
+}
+
+pub fn places(step: u64, low: u64, exponent: i32) -> usize {
+    if !is_finite(step) || magnitude(step) == 0 {
+        return 0;
+    }
+    let p = split(magnitude(step));
+    // Six digits absorb the error of a step such as 0.1 + 0.2.
+    let d = leading(p.significand, p.exponent, 6);
+    let shift: i32 = if exponent < -400 {
+        -400
+    } else {
+        if exponent > 400 { 400 } else { exponent }
+    };
+    let fewest: i32 = shift -% d.exponent -% 5;
+    let own: i32 = 5 -% zeros(d.digits as u128);
+    // Three more digits than the step's first, for a start that is no multiple of the step.
+    let first: i32 = if is_finite(low) { start(magnitude(low), -2 -% d.exponent) } else { 0 };
+    let a: i32 = if own > 3 { 1 } else { own };
+    let b: i32 = if first > 2 { 1 } else { first };
+    let n: i32 = fewest +% (if a < b { b } else { a });
+    if n < 0 {
+        return 0;
+    }
+    if n > 400 { 400 } else { n as usize }
+}
+
+/// How many digits after that of the step's first digit show `x`, which is an integer times
+/// `10^-scale` as far as anyone can see.
+fn start(x: u64, scale: i32) -> i32 {
+    let p = split(x);
+    match scaled(p.significand, p.exponent, scale) {
+        Some(n) => if n == 0 { 0 } else { 3 -% zeros(n) },
+        None => 3,
+    }
+}
+
+/// The number of zeros at the end of `n`, up to 39.
+fn zeros(n: u128) -> i32 {
+    let mut rest: u128 = n;
+    for k in 0..39i32 {
+        if rest % 10 != 0 {
+            return k;
+        }
+        rest = rest / 10;
+    }
+    39
+}
+
+pub fn label(b: &mut Buffer, x: u64, at: &Scale) {
+    let s = Style {
+        low: 0,
+        high: 0,
+        trim: false,
+        point: false,
+        zero_sign: false,
+        wide: false,
+        words: Words::Title,
+    };
+    shifted(&mut b, x, at.exponent, at.places, &s);
+}
+
+/// The letters for `10^-30`, `10^-27` and so on to `10^30`. The `u` stands for `µ` and the
+/// `1` for no prefix.
+const PREFIXES: [u8; 21] = [
+    113,
+    114,
+    121,
+    122,
+    97,
+    102,
+    112,
+    110,
+    117,
+    109,
+    49,
+    107,
+    77,
+    71,
+    84,
+    80,
+    69,
+    90,
+    89,
+    82,
+    81,
+];
+
+pub fn prefix(b: &mut Buffer, exponent: i32) -> bool {
+    if exponent == 0 {
+        return true;
+    }
+    if exponent < -30 || exponent > 30 || exponent % 3 != 0 {
+        return false;
+    }
+    let at: usize = ((exponent + 30) as usize) / 3;
+    let letter: u8 = PREFIXES[at];
+    if letter == 117 {
+        // U+00B5, which the standard fonts of PDF and PostScript have.
+        b.byte(194);
+        b.byte(181);
+    } else {
+        b.byte(letter);
+    }
+    true
+}
+
+pub fn engineering(b: &mut Buffer, x: u64, digits: usize) -> i32 {
+    let s = plain();
+    if !is_finite(x) || magnitude(x) == 0 {
+        shifted(&mut b, x, 0, 0, &s);
+        return 0;
+    }
+    let count: usize = if digits == 0 { 1 } else { if digits > 400 { 400 } else { digits } };
+    let first: i32 = first_place(x, if count > 17 { 17 } else { count });
+    let power: i32 = thousands(first, 399);
+    let before: i64 = (first as i64) - (power as i64);
+    let after: i64 = (count as i64) - 1 - before;
+    shifted(&mut b, x, power, if after < 0 || after > 400 { 0 } else { after as usize }, &s);
+    power
+}
+
+pub fn metric(b: &mut Buffer, x: u64, digits: usize) {
+    let power = engineering(&mut b, x, digits);
+    let found = prefix(&mut b, power);
+    if !found {
+        b.byte(101);
+        b.sint(power as i64);
+    }
+}

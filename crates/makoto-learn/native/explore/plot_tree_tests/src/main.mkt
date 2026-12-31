@@ -1,0 +1,479 @@
+// Checks of `ml_plot_tree`. With an argument the program runs its own checks: how trees are built and what is refused. Without
+// one it answers the requests of `verify.py` with layouts and drawings.
+
+mod ml_buffer;
+mod ml_check;
+mod ml_diagram;
+mod ml_diagram_testing;
+mod ml_error;
+mod ml_geometry;
+mod ml_label_fonts;
+mod ml_plot_theme;
+mod ml_plot_tree;
+mod ml_plot_tree_bubbles;
+mod ml_plot_tree_cells;
+mod ml_plot_tree_enclose;
+mod ml_plot_tree_links;
+mod ml_plot_tree_look;
+mod ml_plot_tree_rings;
+mod ml_plot_tree_round;
+mod ml_plot_tree_tidy;
+mod ml_plot_tree_tiles;
+mod ml_vec;
+
+use ml_buffer::Buffer;
+use ml_check::Report;
+use ml_diagram::Sheet;
+use ml_diagram_testing::{
+    Request,
+    at_end,
+    count_of,
+    counts_of,
+    fonts_of,
+    map_of,
+    number_of,
+    numbers_of,
+    print_line,
+    read_input,
+    show_counts,
+    show_error,
+    show_numbers,
+    show_sheet,
+    take_request,
+    text_of,
+    texts_from,
+    theme_of,
+};
+use ml_error::Error;
+use ml_geometry::Rect;
+use ml_label_fonts::Loaded;
+use ml_plot_tree::{Column, Plan, Sorting, Tree, plan, tree_of};
+use ml_plot_tree_bubbles::{bubbles, packed};
+use ml_plot_tree_cells::{icicle, treemap};
+use ml_plot_tree_enclose::{Circle, enclosing};
+use ml_plot_tree_links::tree_diagram;
+use ml_plot_tree_look::{Form, Strips, TreeOptions, Way, stage, tree_options};
+use ml_plot_tree_rings::{Interval, intervals};
+use ml_plot_tree_round::{circle_packing, sunburst};
+use ml_plot_tree_tidy::tidy;
+use ml_plot_tree_tiles::{Tiling, tiles};
+use ml_vec::push;
+
+fn main() -> u8
+    uses io, alloc, env
+{
+    let mut text = [0u8; 1024];
+    let length = os_arg(1, &mut text);
+    if length == -2 {
+        let done = serve();
+        return match done {
+            Ok(_) => 0,
+            Err(_) => 9,
+        };
+    }
+    let mut r = Report::new();
+    let done = own_checks(&mut r);
+    if let Err(_) = done {
+        r.expect("no error stops the checks", false);
+    }
+    r.finish()
+}
+
+fn serve() -> Result<(), Error>
+    uses io, alloc
+{
+    let mut input = read_input()?;
+    let mut fonts: Vec<Loaded> = vec_new();
+    for _k in 0..u64::MAX {
+        if at_end(&input) {
+            break;
+        }
+        let q = take_request(&mut input)?;
+        let mut b = Buffer::new();
+        if q.which == 9 {
+            // The fonts of all requests from here on.
+            let read = fonts_of(&q);
+            match read {
+                Ok(v) => {
+                    fonts = v;
+                    b.text("fonts:|");
+                }
+                Err(e) => show_error(&mut b, e),
+            }
+        } else {
+            let done = answer(&mut b, &q, &fonts);
+            if let Err(e) = done {
+                show_error(&mut b, e);
+            }
+        }
+        print_line(b)?;
+    }
+    Ok(())
+}
+
+// Requests
+
+fn tree_in(q: &Request) -> Result<Tree, Error>
+    uses alloc
+{
+    Ok(
+        Tree {
+            parents: counts_of(&q, 1)?,
+            names: texts_from(&q, 2)?,
+            sizes: numbers_of(&q, 1)?,
+            values: numbers_of(&q, 2)?,
+        },
+    )
+}
+
+fn answer(b: &mut Buffer, q: &Request, fonts: &[Loaded]) -> Result<(), Error>
+    uses alloc
+{
+    if q.which == 0 {
+        return figure(&mut b, &q, &fonts);
+    }
+    if q.which == 1 {
+        return layouts(&mut b, &q);
+    }
+    if q.which == 2 {
+        return circles(&mut b, &q);
+    }
+    if q.which == 3 {
+        return bare_tidy(&mut b, &q);
+    }
+    Err(Error::Shape)
+}
+
+fn options_in(q: &Request) -> TreeOptions {
+    let mut o = tree_options();
+    o.theme = theme_of(count_of(&q, 2), number_of(&q, 0), number_of(&q, 1));
+    o.markup = count_of(&q, 3) > 0;
+    o.numbers = count_of(&q, 4) > 0;
+    o.digits = 3;
+    o.map = map_of(count_of(&q, 5));
+    o.around = number_of(&q, 2);
+    o.tiling = tiling_of(count_of(&q, 6));
+    let s = count_of(&q, 7);
+    o.strips = if s == 0 {
+        Strips::Auto
+    } else {
+        if s == 1 { Strips::Always } else { Strips::Never }
+    };
+    o.equal = count_of(&q, 8) > 0;
+    let w = count_of(&q, 9);
+    o.way = if w == 0 { Way::Across } else { if w == 1 { Way::Down } else { Way::Around } };
+    let f = count_of(&q, 10);
+    o.form = if f == 0 { Form::Auto } else { if f == 1 { Form::Boxes } else { Form::Dots } };
+    o
+}
+
+fn tiling_of(k: usize) -> Tiling {
+    if k == 0 {
+        Tiling::Squarified
+    } else {
+        if k == 1 { Tiling::Strip } else { Tiling::SliceAndDice }
+    }
+}
+
+fn figure(b: &mut Buffer, q: &Request, fonts: &[Loaded]) -> Result<(), Error>
+    uses alloc
+{
+    let t = tree_in(&q)?;
+    let o = options_in(&q);
+    let title = text_of(&q, 0)?;
+    let what = text_of(&q, 1)?;
+    let s = drawn(&fonts, count_of(&q, 0), &t, &title, &what, &o)?;
+    show_sheet(&mut b, &s, &fonts, count_of(&q, 1) > 0);
+    // Where the diagram stands on the page.
+    let mut page = Sheet::new(&o.theme);
+    let sorting = if count_of(&q, 0) == 3 || count_of(&q, 0) == 0 && count_of(&q, 6) == 0 {
+        Sorting::Largest
+    } else {
+        Sorting::Given
+    };
+    let p = plan(&t, sorting)?;
+    let keyed = count_of(&q, 0) == 3 || count_of(&q, 0) == 0 && count_of(&q, 7) != 1;
+    let st = stage(&mut page, &fonts, &t, &p, &title, &what, &o, keyed)?;
+    let area = [st.area.left, st.area.bottom, st.area.right, st.area.top];
+    show_numbers(&mut b, "area", &area);
+    Ok(())
+}
+
+fn drawn(
+    fonts: &[Loaded],
+    kind: usize,
+    t: &Tree,
+    title: &[u8],
+    what: &[u8],
+    o: &TreeOptions,
+) -> Result<Sheet, Error>
+    uses alloc
+{
+    if kind == 0 {
+        return treemap(&fonts, &t, &title, &what, &o);
+    }
+    if kind == 1 {
+        return icicle(&fonts, &t, &title, &what, &o);
+    }
+    if kind == 2 {
+        return sunburst(&fonts, &t, &title, &what, &o);
+    }
+    if kind == 3 {
+        return circle_packing(&fonts, &t, &title, &what, &o);
+    }
+    tree_diagram(&fonts, &t, &title, &what, &o)
+}
+
+/// The plan and all layouts of a tree in the rectangle `numbers[0][0..4]`, with strips of the height `numbers[0][4]`, circles
+/// `numbers[0][5]` apart, and the tidy layout with the halves `numbers[3]`, the gaps `numbers[4]` and `numbers[5]`.
+fn layouts(b: &mut Buffer, q: &Request) -> Result<(), Error>
+    uses alloc
+{
+    let t = tree_in(&q)?;
+    let p = plan(&t, Sorting::Given)?;
+    show_plan(&mut b, &p);
+    let area = Rect {
+        left: number_of(&q, 0),
+        bottom: number_of(&q, 1),
+        right: number_of(&q, 2),
+        top: number_of(&q, 3),
+    };
+    let head = number_of(&q, 4);
+    let sorted = plan(&t, Sorting::Largest)?;
+    show_counts(&mut b, "sorted", &sorted.kids);
+    let squarified = tiles(&sorted, area, Tiling::Squarified, head)?;
+    show_rects(&mut b, "squarified", &squarified)?;
+    let strip = tiles(&p, area, Tiling::Strip, head)?;
+    show_rects(&mut b, "strip", &strip)?;
+    let slices = tiles(&p, area, Tiling::SliceAndDice, head)?;
+    show_rects(&mut b, "slices", &slices)?;
+    let all = intervals(&p)?;
+    show_intervals(&mut b, &all)?;
+    let round = bubbles(&sorted, number_of(&q, 5))?;
+    show_circles(&mut b, "bubbles", &round)?;
+    let halves = numbers_of(&q, 3)?;
+    let gaps = numbers_of(&q, 4)?;
+    let far = numbers_of(&q, 5)?;
+    let places = tidy(&p, &halves, &gaps, &far)?;
+    show_numbers(&mut b, "tidy", &places);
+    Ok(())
+}
+
+fn show_intervals(b: &mut Buffer, all: &[Interval]) -> Result<(), Error>
+    uses alloc
+{
+    let mut ends: Vec<f64> = vec_new();
+    for i in 0..all.len() {
+        push(&mut ends, all[i].from)?;
+        push(&mut ends, all[i].to)?;
+    }
+    show_numbers(&mut b, "intervals", &ends);
+    Ok(())
+}
+
+/// The tidy layout alone.
+fn bare_tidy(b: &mut Buffer, q: &Request) -> Result<(), Error>
+    uses alloc
+{
+    let t = tree_in(&q)?;
+    let p = plan(&t, Sorting::Given)?;
+    let halves = numbers_of(&q, 3)?;
+    let gaps = numbers_of(&q, 4)?;
+    let far = numbers_of(&q, 5)?;
+    let places = tidy(&p, &halves, &gaps, &far)?;
+    show_numbers(&mut b, "tidy", &places);
+    Ok(())
+}
+
+fn show_plan(b: &mut Buffer, p: &Plan)
+    uses alloc
+{
+    show_counts(&mut b, "starts", &p.starts);
+    show_counts(&mut b, "kids", &p.kids);
+    show_counts(&mut b, "depths", &p.depths);
+    show_counts(&mut b, "branches", &p.branches);
+    show_numbers(&mut b, "totals", &p.totals);
+}
+
+fn show_rects(b: &mut Buffer, name: &[u8], all: &[Rect]) -> Result<(), Error>
+    uses alloc
+{
+    let mut v: Vec<f64> = vec_new();
+    for i in 0..all.len() {
+        push(&mut v, all[i].left)?;
+        push(&mut v, all[i].bottom)?;
+        push(&mut v, all[i].right)?;
+        push(&mut v, all[i].top)?;
+    }
+    show_numbers(&mut b, &name, &v);
+    Ok(())
+}
+
+fn show_circles(b: &mut Buffer, name: &[u8], all: &[Circle]) -> Result<(), Error>
+    uses alloc
+{
+    let mut v: Vec<f64> = vec_new();
+    for i in 0..all.len() {
+        push(&mut v, all[i].x)?;
+        push(&mut v, all[i].y)?;
+        push(&mut v, all[i].r)?;
+    }
+    show_numbers(&mut b, &name, &v);
+    Ok(())
+}
+
+fn circles_of(xs: &[f64], ys: &[f64], rs: &[f64]) -> Result<Vec<Circle>, Error>
+    uses alloc
+{
+    let mut all: Vec<Circle> = vec_new();
+    for i in 0..rs.len() {
+        if i < xs.len() && i < ys.len() {
+            push(&mut all, Circle { x: xs[i], y: ys[i], r: rs[i] })?;
+        }
+    }
+    Ok(all)
+}
+
+/// The circles with the middles `numbers[1]` and `numbers[2]` and the radii `numbers[3]`: the least one around them, and the same
+/// radii packed.
+fn circles(b: &mut Buffer, q: &Request) -> Result<(), Error>
+    uses alloc
+{
+    let xs = numbers_of(&q, 1)?;
+    let ys = numbers_of(&q, 2)?;
+    let rs = numbers_of(&q, 3)?;
+    let mut all = circles_of(&xs, &ys, &rs)?;
+    let e = [enclosing(&all)];
+    show_circles(&mut b, "least", &e)?;
+    packed(&mut all)?;
+    show_circles(&mut b, "packed", &all)?;
+    let f = [enclosing(&all)];
+    show_circles(&mut b, "around", &f)
+}
+
+// Own checks
+
+fn own_checks(r: &mut Report) -> Result<(), Error>
+    uses io, alloc
+{
+    let mut t = Tree::new("whole")?;
+    let a = t.add(0, "a", 0.0)?;
+    let b = t.add(0, "b", 3.0)?;
+    t.add(a, "a1", 1.0)?;
+    t.add(a, "a2", 2.0)?;
+    let p = plan(&t, Sorting::Largest)?;
+    r.expect("the numbers of parts", a == 1 && b == 2);
+    r.expect(
+        "a sum of sizes",
+        ml_plot_tree::at(&p.totals, 0) == 2.0 && ml_plot_tree::at(&p.totals, a) == 1.0,
+    );
+    r.expect("the depth", p.deepest == 2);
+    let lost = t.add(9, "x", 1.0);
+    r.expect("an unknown parent", is_error(&lost, Error::Shape));
+    t.add(0, "bad", -1.0)?;
+    r.expect("a negative size", plan_error(&t) == Some(Error::Domain));
+    let mut none = Tree::new("whole")?;
+    none.add(0, "a", 0.0)?;
+    r.expect("no size at all", plan_error(&none) == Some(Error::Domain));
+    let mut turned = Tree::new("whole")?;
+    turned.add(0, "a", 1.0)?;
+    set_first(&mut turned.parents, 1);
+    r.expect("a part of itself", plan_error(&turned) == Some(Error::Shape));
+    of_table(&mut r)?;
+    small_page(&mut r)
+}
+
+fn set_first(xs: &mut [usize], x: usize) {
+    if xs.len() > 1 {
+        xs[1] = x;
+    }
+}
+
+fn is_error(x: &Result<usize, Error>, e: Error) -> bool {
+    match x {
+        Ok(_) => false,
+        Err(f) => f == e,
+    }
+}
+
+fn plan_error(t: &Tree) -> Option<Error>
+    uses alloc
+{
+    let p = plan(&t, Sorting::Given);
+    match p {
+        Ok(_) => None,
+        Err(e) => Some(e),
+    }
+}
+
+fn word(text: &[u8]) -> Result<Vec<u8>, Error>
+    uses alloc
+{
+    ml_vec::copied(&text)
+}
+
+fn of_table(r: &mut Report) -> Result<(), Error>
+    uses io, alloc
+{
+    let mut columns: Vec<Column> = vec_new();
+    let mut sites = Column { levels: vec_new(), codes: vec_new() };
+    push(&mut sites.levels, word("north")?)?;
+    push(&mut sites.levels, word("south")?)?;
+    push(&mut sites.levels, word("never")?)?;
+    let codes: [usize; 6] = [1, 0, 1, 7, 1, 0];
+    ml_vec::extend(&mut sites.codes, &codes)?;
+    push(&mut columns, sites)?;
+    let mut kinds = Column { levels: vec_new(), codes: vec_new() };
+    push(&mut kinds.levels, word("oak")?)?;
+    push(&mut kinds.levels, word("ash")?)?;
+    let more: [usize; 6] = [0, 0, 1, 1, 0, 0];
+    ml_vec::extend(&mut kinds.codes, &more)?;
+    push(&mut columns, kinds)?;
+    let none: [f64; 0] = [];
+    let t = tree_of("all", &columns, &none)?;
+    let p = plan(&t, Sorting::Given)?;
+    // north: oak 2; south: oak 2, ash 1; missing: ash 1.
+    r.expect("the parts of a table", t.names.len() == 8);
+    r.expect("counts of rows", ml_plot_tree::at(&p.totals, 0) == 3.0);
+    let bad: [f64; 2] = [1.0, 2.0];
+    let refused = tree_of("all", &columns, &bad);
+    let shape = match refused {
+        Ok(_) => false,
+        Err(e) => e == Error::Shape,
+    };
+    r.expect("weights of another length", shape);
+    Ok(())
+}
+
+/// A page without room is refused, and nothing else happens on small ones.
+fn small_page(r: &mut Report) -> Result<(), Error>
+    uses io, alloc
+{
+    let mut t = Tree::new("whole")?;
+    for i in 0..12usize {
+        t.add(if i < 3 { 0 } else { i / 3 }, "a part with a name", i as% f64 + 1.0)?;
+    }
+    let none: [Loaded; 0] = [];
+    for kind in 0..5usize {
+        let mut o = tree_options();
+        o.theme.width = 9.0;
+        o.theme.height = 9.0;
+        let tiny = drawn(&none, kind, &t, "", "", &o);
+        let fine = match tiny {
+            Ok(_) => true,
+            Err(e) => e == Error::Limit,
+        };
+        r.expect("a tiny page is drawn or refused", fine);
+        let own = tree_options();
+        let usual = drawn(&none, kind, &t, "A title", "", &own);
+        r.expect("an ordinary page is drawn", !is_refused(&usual));
+    }
+    Ok(())
+}
+
+fn is_refused(x: &Result<Sheet, Error>) -> bool {
+    match x {
+        Ok(_) => false,
+        Err(_) => true,
+    }
+}

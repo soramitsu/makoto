@@ -1,0 +1,395 @@
+use ml_real::ldexp;
+use ml_stats::{extent, present_pairs};
+use ml_stats_order::order;
+use ml_stats_quantile::{median_in_place, portion};
+use ml_stats_sums::{larger, unit};
+use ml_vec::{filled, push};
+
+/// The sums of a pass over a window.
+struct Sums {
+    first: f64,
+    second: f64,
+    third: f64,
+}
+
+fn folded(s: [f64; 8]) -> f64 {
+    ((s[0] + s[4]) + (s[1] + s[5])) + ((s[2] + s[6]) + (s[3] + s[7]))
+}
+
+fn tricube(d: f64, h: f64) -> f64 {
+    let u = f64_abs(d) / h;
+    let t = 1.0 - u * u * u;
+    if t > 0.0 { t * t * t } else { 0.0 }
+}
+
+/// Fill `w` with the weights around `at`. The sums are those of the weights, and of the weights
+/// times the distances with their sign.
+fn weigh(x: &[f64], robust: &[f64], at: f64, h: f64, w: &mut [f64]) -> Sums
+    ensures w.len() == old(w).len()
+{
+    let n = x.len();
+    let mut a: [f64; 8] = [0.0; 8];
+    let mut b: [f64; 8] = [0.0; 8];
+    if robust.len() == n && w.len() >= n {
+        let mut i: usize = 0;
+        while n - i >= 8
+            invariant i <= n && n == x.len() && n == robust.len() && n <= w.len()
+            invariant w.len() == old(w).len()
+            decreases n - i
+        {
+            for k in 0..8usize
+                invariant i + 8 <= n && n == x.len() && n == robust.len() && n <= w.len()
+                invariant w.len() == old(w).len()
+            {
+                let d = x[i + k] - at;
+                let v = tricube(d, h) * robust[i + k];
+                w[i + k] = v;
+                a[k] = a[k] + v;
+                b[k] = b[k] + v * d;
+            }
+            i = i + 8;
+        }
+        for j in i..n
+            invariant n == x.len() && n == robust.len() && n <= w.len()
+            invariant w.len() == old(w).len()
+        {
+            let d = x[j] - at;
+            let v = tricube(d, h) * robust[j];
+            w[j] = v;
+            a[0] = a[0] + v;
+            b[0] = b[0] + v * d;
+        }
+    }
+    Sums { first: folded(a), second: folded(b), third: 0.0 }
+}
+
+/// With `e = x - at - shift` and `z = y - level`: the sums of `w e e`, `w z` and `w e z`. `at` is an
+/// element of `x`, so that the first difference is more accurate than one from a rounded mean.
+fn moments(x: &[f64], y: &[f64], w: &[f64], at: f64, shift: f64, level: f64) -> Sums {
+    let n = x.len();
+    let mut a: [f64; 8] = [0.0; 8];
+    let mut b: [f64; 8] = [0.0; 8];
+    let mut c: [f64; 8] = [0.0; 8];
+    if y.len() == n && w.len() >= n {
+        let mut i: usize = 0;
+        while n - i >= 8
+            invariant i <= n && n == x.len() && n == y.len() && n <= w.len()
+            decreases n - i
+        {
+            for k in 0..8usize {
+                let e = (x[i + k] - at) - shift;
+                let z = w[i + k] * (y[i + k] - level);
+                a[k] = a[k] + w[i + k] * e * e;
+                b[k] = b[k] + z;
+                c[k] = c[k] + z * e;
+            }
+            i = i + 8;
+        }
+        for j in i..n {
+            let e = (x[j] - at) - shift;
+            let z = w[j] * (y[j] - level);
+            a[0] = a[0] + w[j] * e * e;
+            b[0] = b[0] + z;
+            c[0] = c[0] + z * e;
+        }
+    }
+    Sums { first: folded(a), second: folded(b), third: folded(c) }
+}
+
+/// The mean of the values at `x[i]` with the given weights, or without when all are 0.
+fn mean_at(x: &[f64], y: &[f64], robust: &[f64], i: usize) -> f64 {
+    let n = x.len();
+    if i >= n || y.len() != n || robust.len() != n {
+        return 0.0;
+    }
+    let level = y[i];
+    let mut s = 0.0;
+    let mut t = 0.0;
+    let mut plain = 0.0;
+    let mut count = 0.0;
+    // `i` is the first of its ties.
+    for j in i..n {
+        if x[j] != x[i] {
+            break;
+        }
+        s = s + robust[j];
+        t = t + robust[j] * (y[j] - level);
+        plain = plain + (y[j] - level);
+        count = count + 1.0;
+    }
+    if s > 0.0 { level + t / s } else { level + plain / count }
+}
+
+/// The curve at `x[i]`, the first of its ties, from the window of `q` observations from `left`.
+fn fit(x: &[f64], y: &[f64], robust: &[f64], i: usize, left: usize, q: usize, w: &mut [f64]) -> f64
+    ensures w.len() == old(w).len()
+{
+    let n = x.len();
+    let end = left +% q;
+    if i >= n || y.len() != n || robust.len() != n || left >= end || end > n {
+        return 0.0;
+    }
+    let at = x[i];
+    let h = larger(at - x[left], x[end - 1] - at);
+    if h == 0.0 {
+        return mean_at(&x, &y, &robust, i);
+    }
+    let s = weigh(&x[left..end], &robust[left..end], at, h, &mut w);
+    if !(s.first >= 1e-12) {
+        return mean_at(&x, &y, &robust, i);
+    }
+    let shift = s.second / s.first;
+    let level = y[i];
+    let m = moments(&x[left..end], &y[left..end], &w, at, shift, level);
+    let mean = level + m.second / s.first;
+    if m.first <= 1e-6 * h * h * s.first { mean } else { mean - shift * (m.third / m.first) }
+}
+
+/// One fit of the whole curve.
+fn smooth(x: &[f64], y: &[f64], robust: &[f64], q: usize, gap: f64, w: &mut [f64], out: &mut [f64])
+    ensures w.len() == old(w).len()
+    ensures out.len() == old(out).len()
+{
+    let n = x.len();
+    if out.len() != n || n == 0 {
+        return;
+    }
+    let mut left: usize = 0;
+    let mut i: usize = 0;
+    // The last observation whose value is known, and the value.
+    let mut last: usize = 0;
+    let mut before = 0.0;
+    for _fit in 0..n
+        invariant out.len() == n && n == x.len() && last < n
+        invariant w.len() == old(w).len() && out.len() == old(out).len()
+    {
+        if i >= n {
+            break;
+        }
+        left = slide(&x, i, left, q);
+        let v = fit(&x, &y, &robust, i, left, q, &mut w);
+        if i > last {
+            interpolate(&x, last, i, before, v, &mut out);
+        }
+        out[i] = v;
+        last = i;
+        before = v;
+        // The ties, and the last observation within the gap.
+        let mut near = i;
+        for j in i + 1..n
+            invariant out.len() == n && n == x.len() && last < n
+            invariant w.len() == old(w).len() && out.len() == old(out).len()
+        {
+            if !(x[j] - x[i] <= gap) {
+                break;
+            }
+            if x[j] == x[i] {
+                out[j] = v;
+                last = j;
+            }
+            near = j;
+        }
+        if near < n {
+            near = first_of(&x, near);
+        }
+        i = if near > last { near } else { last + 1 };
+    }
+}
+
+/// The first element equal to `x[i]`.
+fn first_of(x: &[f64], i: usize) -> usize
+    requires i < x.len()
+    ensures result <= i
+{
+    let mut k = i;
+    while k > 0
+        invariant k <= i && i < x.len()
+        decreases k
+    {
+        if x[k - 1] != x[i] {
+            break;
+        }
+        k = k - 1;
+    }
+    k
+}
+
+/// The start of the window of `q` observations nearest to `x[i]`, from that for an earlier one.
+fn slide(x: &[f64], i: usize, left: usize, q: usize) -> usize {
+    let mut l = left;
+    for _step in 0..x.len() {
+        let next = l +% q;
+        if next < l || next >= x.len() || l >= x.len() || i >= x.len() {
+            break;
+        }
+        if !(x[i] - x[l] > x[next] - x[i]) {
+            break;
+        }
+        l = l + 1;
+    }
+    l
+}
+
+/// The values between two known ones on the straight line.
+fn interpolate(x: &[f64], from: usize, end: usize, a: f64, b: f64, out: &mut [f64])
+    ensures out.len() == old(out).len()
+{
+    if from < end && end < x.len() && out.len() == x.len() {
+        let width = x[end] - x[from];
+        for k in from + 1..end {
+            let f = (x[k] - x[from]) / width;
+            out[k] = (1.0 - f) * a + f * b;
+        }
+    }
+}
+
+/// The weights from the residuals. Returns whether another fit is of use.
+/// `noise` is a magnitude below which residuals are rounding errors.
+fn reweigh(y: &[f64], fitted: &[f64], noise: f64, spare: &mut [f64], robust: &mut [f64]) -> bool
+    ensures spare.len() == old(spare).len()
+    ensures robust.len() == old(robust).len()
+{
+    let n = y.len();
+    if n == 0 || fitted.len() != n || spare.len() != n || robust.len() != n {
+        return false;
+    }
+    let mut mean = 0.0;
+    for i in 0..n {
+        spare[i] = f64_abs(y[i] - fitted[i]);
+        mean = mean + spare[i] / (n as% f64);
+    }
+    let middle = middle_of(&mut spare);
+    let far = 6.0 * middle;
+    if !(far > 1e-7 * mean) || far <= noise {
+        return false;
+    }
+    for i in 0..n {
+        let u = (y[i] - fitted[i]) / far;
+        let t = 1.0 - u * u;
+        robust[i] = if t > 0.0 { t * t } else { 0.0 };
+    }
+    true
+}
+
+fn middle_of(v: &mut [f64]) -> f64
+    ensures v.len() == old(v).len()
+{
+    let m = median_in_place(&mut v);
+    match m {
+        Ok(x) => x,
+        Err(_) => 0.0,
+    }
+}
+
+/// `v[rows[i]] 2^-k`.
+fn gathered(v: &[f64], rows: &[usize], k: i32) -> Result<Vec<f64>, Error>
+    uses alloc
+{
+    let mut out: Vec<f64> = vec_new();
+    for i in 0..rows.len() {
+        if rows[i] < v.len() {
+            let x = v[rows[i]] + 0.0;
+            push(&mut out, if k == 0 { x } else { ldexp(x, 0 -% k) })?;
+        }
+    }
+    Ok(out)
+}
+
+fn rescale(v: &mut [f64], k: i32)
+    ensures v.len() == old(v).len()
+{
+    if k != 0 {
+        for i in 0..v.len() {
+            v[i] = ldexp(v[i], k);
+        }
+    }
+}
+
+fn window(n: usize, fraction: f64) -> usize {
+    let q = portion(n, fraction);
+    let w = if q < 2 { 2 } else { q };
+    if w < n { w } else { n }
+}
+
+fn between(x: f64) -> bool {
+    x >= 0.0 && x <= 1.0
+}
+
+pub fn lowess(xs: &[f64], ys: &[f64], fraction: f64, rounds: u32, skip: f64) -> Result<
+    Smooth,
+    Error,
+> {
+    let n = xs.len();
+    if ys.len() != n {
+        return Err(Error::Shape);
+    }
+    let e = extent(&xs)?;
+    let g = extent(&ys)?;
+    if !between(fraction) || fraction == 0.0 || !between(skip) {
+        return Err(Error::Domain);
+    }
+    let rows = order(&xs)?;
+    let by_x = unit(larger(e.low, e.high));
+    let by_y = unit(larger(g.low, g.high));
+    let mut x = gathered(&xs, &rows, by_x)?;
+    let y = gathered(&ys, &rows, by_y)?;
+    let noise = 1e-14 * ldexp(larger(g.low, g.high), 0 -% by_y);
+    let gap = skip * (ldexp(e.high, 0 -% by_x) - ldexp(e.low, 0 -% by_x));
+    let q = window(n, fraction);
+    let mut w = filled(q, 0.0)?;
+    let mut spare = filled(n, 0.0)?;
+    let mut robust = filled(n, 1.0)?;
+    let mut values = filled(n, 0.0)?;
+    smooth(&x, &y, &robust, q, gap, &mut w, &mut values);
+    let mut done: u32 = 0;
+    for _round in 0..rounds {
+        let more = reweigh(&y, &values, noise, &mut spare, &mut robust);
+        if !more {
+            break;
+        }
+        smooth(&x, &y, &robust, q, gap, &mut w, &mut values);
+        done = done +% 1;
+    }
+    rescale(&mut x, by_x);
+    rescale(&mut values, by_y);
+    Ok(
+        Smooth {
+            xs: x,
+            values: values,
+            weights: robust,
+            rows: rows,
+            window: q,
+            rounds: done,
+            used: n,
+            missing: 0,
+        },
+    )
+}
+
+/// `rows[i] = kept[rows[i]]`.
+fn relocate(rows: &mut [usize], kept: &[usize])
+    ensures rows.len() == old(rows).len()
+{
+    for i in 0..rows.len() {
+        if rows[i] < kept.len() {
+            rows[i] = kept[rows[i]];
+        }
+    }
+}
+
+pub fn lowess_present(xs: &[f64], ys: &[f64], fraction: f64, rounds: u32, skip: f64) -> Result<
+    Smooth,
+    Error,
+> {
+    let p = present_pairs(&xs, &ys)?;
+    let mut kept: Vec<usize> = vec_new();
+    for i in 0..xs.len() {
+        if i < ys.len() && xs[i] == xs[i] && ys[i] == ys[i] {
+            push(&mut kept, i)?;
+        }
+    }
+    let mut s = lowess(&p.first, &p.second, fraction, rounds, skip)?;
+    relocate(&mut s.rows, &kept);
+    s.missing = p.missing;
+    Ok(s)
+}

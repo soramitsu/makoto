@@ -1,0 +1,427 @@
+use ml_log::ln;
+use ml_vec::{fill, product, row_fits};
+
+// The loops over the points before `i` run over slices of one length, eight elements at a time
+// where they add up, as `ml_vector` explains.
+
+const LANES: usize = 8;
+
+fn join(s: &[f64]) -> f64
+    requires s.len() == 8
+{
+    ((s[0] + s[4]) + (s[2] + s[6])) + ((s[1] + s[5]) + (s[3] + s[7]))
+}
+
+fn add_squares(h: &mut [f64], y: &[f64], at: f64)
+    ensures h.len() == old(h).len()
+{
+    let n = h.len();
+    if y.len() != n {
+        return;
+    }
+    for j in 0..n
+        invariant h.len() == n && y.len() == n
+    {
+        let d = at - y[j];
+        h[j] = h[j] + d * d;
+    }
+}
+
+fn invert_eight(s: &mut [f64], h: &mut [f64])
+    requires s.len() == 8 && h.len() == 8
+    ensures s.len() == 8
+    ensures h.len() == 8
+{
+    for j in 0..LANES
+        invariant s.len() == 8 && h.len() == 8
+    {
+        let q = 1.0 / h[j];
+        h[j] = q;
+        s[j] = s[j] + q;
+    }
+}
+
+/// Replace the elements by their reciprocals and return the sum of these.
+fn invert(h: &mut [f64]) -> f64
+    ensures h.len() == old(h).len()
+{
+    let n = h.len();
+    let mut lanes: [f64; 8] = [0.0; 8];
+    let steps = n / LANES;
+    for k in 0..steps
+        invariant h.len() == n && lanes.len() == 8
+    {
+        let i = LANES * k;
+        invert_eight(&mut lanes, &mut h[i..i + LANES]);
+    }
+    let mut s = join(&lanes);
+    for i in LANES * steps..n
+        invariant h.len() == n
+    {
+        let q = 1.0 / h[i];
+        h[i] = q;
+        s = s + q;
+    }
+    s
+}
+
+fn push_eight(s: &mut [f64], h: &[f64], y: &[f64], at: f64, f: &mut [f64])
+    requires s.len() == 8 && h.len() == 8 && y.len() == 8 && f.len() == 8
+    ensures s.len() == 8
+    ensures f.len() == 8
+{
+    for j in 0..LANES
+        invariant s.len() == 8 && f.len() == 8
+    {
+        let v = h[j] * h[j] * (at - y[j]);
+        s[j] = s[j] + v;
+        f[j] = f[j] - v;
+    }
+}
+
+/// The repulsion of the point at `at` along one axis: the share of each other point is taken off
+/// `f`, and the sum is returned.
+fn push_away(h: &[f64], y: &[f64], at: f64, f: &mut [f64]) -> f64
+    ensures f.len() == old(f).len()
+{
+    let n = f.len();
+    if h.len() != n || y.len() != n {
+        return 0.0;
+    }
+    let mut lanes: [f64; 8] = [0.0; 8];
+    let steps = n / LANES;
+    for k in 0..steps
+        invariant f.len() == n && h.len() == n && y.len() == n && lanes.len() == 8
+    {
+        let i = LANES * k;
+        push_eight(&mut lanes, &h[i..i + LANES], &y[i..i + LANES], at, &mut f[i..i + LANES]);
+    }
+    let mut s = join(&lanes);
+    for i in LANES * steps..n
+        invariant f.len() == n && h.len() == n && y.len() == n
+    {
+        let v = h[i] * h[i] * (at - y[i]);
+        s = s + v;
+        f[i] = f[i] - v;
+    }
+    s
+}
+
+fn pull_eight(s: &mut [f64], p: &[f64], h: &[f64], y: &[f64], at: f64, f: &mut [f64])
+    requires s.len() == 8 && p.len() == 8 && h.len() == 8 && y.len() == 8 && f.len() == 8
+    ensures s.len() == 8
+    ensures f.len() == 8
+{
+    for j in 0..LANES
+        invariant s.len() == 8 && f.len() == 8
+    {
+        let v = p[j] * h[j] * (at - y[j]);
+        s[j] = s[j] + v;
+        f[j] = f[j] - v;
+    }
+}
+
+/// The attraction, in the way of `push_away`.
+fn pull(p: &[f64], h: &[f64], y: &[f64], at: f64, f: &mut [f64]) -> f64
+    ensures f.len() == old(f).len()
+{
+    let n = f.len();
+    if p.len() != n || h.len() != n || y.len() != n {
+        return 0.0;
+    }
+    let mut lanes: [f64; 8] = [0.0; 8];
+    let steps = n / LANES;
+    for k in 0..steps
+        invariant f.len() == n && p.len() == n && h.len() == n && y.len() == n
+        invariant lanes.len() == 8
+    {
+        let i = LANES * k;
+        pull_eight(
+            &mut lanes,
+            &p[i..i + LANES],
+            &h[i..i + LANES],
+            &y[i..i + LANES],
+            at,
+            &mut f[i..i + LANES],
+        );
+    }
+    let mut s = join(&lanes);
+    for i in LANES * steps..n
+        invariant f.len() == n && p.len() == n && h.len() == n && y.len() == n
+    {
+        let v = p[i] * h[i] * (at - y[i]);
+        s = s + v;
+        f[i] = f[i] - v;
+    }
+    s
+}
+
+/// `sum p[j] ln(1 / h[j])`, without the pairs that do not attract each other.
+fn logs(p: &[f64], h: &[f64]) -> f64 {
+    let mut s = 0.0;
+    if h.len() != p.len() {
+        return s;
+    }
+    for j in 0..p.len() {
+        if p[j] > 0.0 {
+            s = s - p[j] * ln(h[j]);
+        }
+    }
+    s
+}
+
+/// The reciprocals `q` of point `i` with the points before it, into `h`. Returns their sum.
+fn near(y: &[f64], n: usize, dims: usize, i: usize, h: &mut [f64]) -> f64
+    requires y.len() == dims * n && i < n && h.len() == i
+    ensures h.len() == old(h).len()
+{
+    fill(&mut h, 1.0);
+    for a in 0..dims
+        invariant h.len() == i
+    {
+        proof {
+            row_fits(a as int, dims as int, n as int);
+        }
+        add_squares(&mut h, &y[a * n..a * n + i], y[a * n + i]);
+    }
+    invert(&mut h)
+}
+
+fn push_row(y: &[f64], n: usize, dims: usize, i: usize, h: &[f64], rep: &mut [f64])
+    requires y.len() == dims * n && rep.len() == dims * n && i < n && h.len() == i
+    ensures rep.len() == old(rep).len()
+{
+    for a in 0..dims
+        invariant rep.len() == dims * n
+    {
+        proof {
+            row_fits(a as int, dims as int, n as int);
+        }
+        let s = push_away(&h, &y[a * n..a * n + i], y[a * n + i], &mut rep[a * n..a * n + i]);
+        rep[a * n + i] = s;
+    }
+}
+
+fn pull_row(p: &[f64], y: &[f64], n: usize, dims: usize, i: usize, h: &[f64], att: &mut [f64])
+    requires y.len() == dims * n && att.len() == dims * n && i < n && h.len() == i && p.len() == i
+    ensures att.len() == old(att).len()
+{
+    for a in 0..dims
+        invariant att.len() == dims * n
+    {
+        proof {
+            row_fits(a as int, dims as int, n as int);
+        }
+        let s = pull(&p, &h, &y[a * n..a * n + i], y[a * n + i], &mut att[a * n..a * n + i]);
+        att[a * n + i] = s;
+    }
+}
+
+fn fits(all: usize, n: usize, dims: usize) -> bool
+    ensures result ==> all == dims * n
+{
+    product(dims, n) == Some(all)
+}
+
+pub fn repel(y: &[f64], n: usize, dims: usize, rep: &mut [f64], h: &mut [f64]) -> f64 {
+    let mut z = 0.0;
+    if !fits(y.len(), n, dims) || !fits(rep.len(), n, dims) || h.len() != n {
+        return z;
+    }
+    for i in 0..n
+        invariant y.len() == dims * n && rep.len() == dims * n && h.len() == n
+    {
+        let s = near(&y, n, dims, i, &mut h[0..i]);
+        z = z + s;
+        push_row(&y, n, dims, i, &h[0..i], &mut rep);
+    }
+    2.0 * z
+}
+
+pub fn both(
+    p: &[f64],
+    y: &[f64],
+    n: usize,
+    dims: usize,
+    att: &mut [f64],
+    rep: &mut [f64],
+    h: &mut [f64],
+    log: bool,
+) -> Pass {
+    let mut z = 0.0;
+    let mut stretch = 0.0;
+    let fit = fits(y.len(), n, dims) && fits(rep.len(), n, dims) && fits(att.len(), n, dims);
+    if !fit || !fits(p.len(), n, n) || h.len() != n {
+        return Pass { z: z, stretch: stretch };
+    }
+    for i in 0..n
+        invariant y.len() == dims * n && rep.len() == dims * n && att.len() == dims * n
+        invariant p.len() == n * n && h.len() == n
+    {
+        proof {
+            row_fits(i as int, n as int, n as int);
+        }
+        let s = near(&y, n, dims, i, &mut h[0..i]);
+        z = z + s;
+        pull_row(&p[i * n..i * n + i], &y, n, dims, i, &h[0..i], &mut att);
+        push_row(&y, n, dims, i, &h[0..i], &mut rep);
+        if log {
+            stretch = stretch + logs(&p[i * n..i * n + i], &h[0..i]);
+        }
+    }
+    Pass { z: 2.0 * z, stretch: 2.0 * stretch }
+}
+
+/// The attraction on point `i` in the plane.
+fn attract_plane(list: &[usize], ws: &[f64], xs: &[f64], ys: &[f64], i: usize, log: bool) -> (
+    f64,
+    f64,
+    f64,
+) {
+    let mut fx = 0.0;
+    let mut fy = 0.0;
+    let mut s = 0.0;
+    if ws.len() != list.len() || ys.len() != xs.len() || i >= xs.len() {
+        return (fx, fy, s);
+    }
+    let x = xs[i];
+    let y = ys[i];
+    for t in 0..list.len() {
+        let j = list[t];
+        if j < xs.len() {
+            let dx = x - xs[j];
+            let dy = y - ys[j];
+            let g = 1.0 + (dx * dx + dy * dy);
+            let v = ws[t] / g;
+            fx = fx + v * dx;
+            fy = fy + v * dy;
+            if log {
+                s = s + ws[t] * ln(g);
+            }
+        }
+    }
+    (fx, fy, s)
+}
+
+/// `1 + |y_i - y_j|^2` for entry `t` of the list of point `i`, in any number of dimensions.
+fn stretch_row(
+    list: &[usize],
+    ws: &[f64],
+    y: &[f64],
+    n: usize,
+    dims: usize,
+    i: usize,
+    t: usize,
+) -> f64 {
+    let mut g = 1.0;
+    if t >= list.len() || t >= ws.len() {
+        return g;
+    }
+    for a in 0..dims {
+        let own = a *% n +% i;
+        let other = a *% n +% list[t];
+        if own < y.len() && other < y.len() {
+            let d = y[own] - y[other];
+            g = g + d * d;
+        }
+    }
+    g
+}
+
+fn attract_general(
+    list: &[usize],
+    ws: &[f64],
+    y: &[f64],
+    n: usize,
+    dims: usize,
+    i: usize,
+    att: &mut [f64],
+    log: bool,
+) -> f64
+    ensures att.len() == old(att).len()
+{
+    let mut s = 0.0;
+    for t in 0..list.len()
+        invariant att.len() == old(att).len()
+    {
+        let g = stretch_row(&list, &ws, &y, n, dims, i, t);
+        if t < ws.len() {
+            if log {
+                s = s + ws[t] * ln(g);
+            }
+            for a in 0..dims
+                invariant att.len() == old(att).len()
+            {
+                let own = a *% n +% i;
+                let other = a *% n +% list[t];
+                if own < y.len() && own < att.len() && other < y.len() {
+                    att[own] = att[own] + ws[t] / g * (y[own] - y[other]);
+                }
+            }
+        }
+    }
+    s
+}
+
+pub fn attract(
+    offsets: &[usize],
+    indices: &[usize],
+    ws: &[f64],
+    y: &[f64],
+    n: usize,
+    dims: usize,
+    att: &mut [f64],
+    log: bool,
+) -> f64 {
+    let mut s = 0.0;
+    if !fits(y.len(), n, dims) || !fits(att.len(), n, dims) || ws.len() != indices.len() {
+        return s;
+    }
+    if offsets.len() == 0 || offsets.len() - 1 != n {
+        return s;
+    }
+    fill(&mut att, 0.0);
+    for i in 0..n
+        invariant att.len() == dims * n && y.len() == dims * n && offsets.len() == n + 1
+        invariant ws.len() == indices.len()
+    {
+        let from = offsets[i];
+        let end = offsets[i + 1];
+        if from <= end && end <= indices.len() {
+            let part = attract_row(
+                &indices[from..end],
+                &ws[from..end],
+                &y,
+                n,
+                dims,
+                i,
+                &mut att,
+                log,
+            );
+            s = s + part;
+        }
+    }
+    s
+}
+
+fn attract_row(
+    list: &[usize],
+    ws: &[f64],
+    y: &[f64],
+    n: usize,
+    dims: usize,
+    i: usize,
+    att: &mut [f64],
+    log: bool,
+) -> f64
+    requires y.len() == dims * n && att.len() == dims * n && i < n
+    ensures att.len() == old(att).len()
+{
+    if dims != 2 {
+        return attract_general(&list, &ws, &y, n, dims, i, &mut att, log);
+    }
+    let (fx, fy, s) = attract_plane(&list, &ws, &y[0..n], &y[n..2 * n], i, log);
+    att[i] = fx;
+    att[n + i] = fy;
+    s
+}

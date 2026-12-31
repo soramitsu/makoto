@@ -1,0 +1,106 @@
+use data::cloud;
+use ml_exp::exp;
+use ml_paint::hex;
+use ml_plot_theme::{Theme, column};
+use ml_ternary::Ternary;
+use ml_vec::push;
+
+fn sized(width: f64, height: f64) -> Theme {
+    let mut t = column();
+    t.width = width;
+    t.height = height;
+    t
+}
+
+fn number(xs: &[f64], i: usize) -> f64 {
+    if i < xs.len() { xs[i] } else { 0.0 / 0.0 }
+}
+
+fn raised(xs: &[f64]) -> Result<Vec<f64>, Error>
+    uses alloc
+{
+    let mut out: Vec<f64> = vec_new();
+    for i in 0..xs.len() {
+        push(&mut out, exp(xs[i]))?;
+    }
+    Ok(out)
+}
+
+/// Positive amounts whose logarithms are normal.
+fn amounts(seed: u64, n: usize, a: f64, b: f64, c: f64, spread: f64) -> Result<data::Sheet, Error>
+    uses alloc
+{
+    let raw = cloud(seed, n, a, b, c, spread)?;
+    let mut out = data::Sheet { x: vec_new(), y: vec_new(), z: vec_new(), cols: 0 };
+    out.x = raised(&raw.x)?;
+    out.y = raised(&raw.y)?;
+    out.z = raised(&raw.z)?;
+    Ok(out)
+}
+
+pub fn regions(fonts: &[Loaded], width: f64, height: f64) -> Result<Scene, Error> {
+    let mut t = Ternary::new(sized(width, height));
+    t.percent();
+    t.labels("Clay (%)", "Sand (%)", "Silt (%)");
+    let one = [100.0, 60.0, 60.0];
+    let zero = [0.0, 40.0, 0.0];
+    let rest = [0.0, 0.0, 40.0];
+    t.region(&one, &zero, &rest);
+    t.region(&rest, &one, &zero);
+    t.region(&zero, &rest, &one);
+    let a = [60.0, 60.0, 40.0, 0.0, 0.0, 40.0];
+    let b = [40.0, 0.0, 0.0, 40.0, 60.0, 60.0];
+    let c = [0.0, 40.0, 60.0, 60.0, 40.0, 0.0];
+    t.region(&a, &b, &c);
+    t.note("Clayey", 73.0, 13.5, 13.5);
+    t.note("Sandy", 10.0, 78.0, 12.0);
+    t.note("Silty", 10.0, 12.0, 78.0);
+    t.note("Mixed", 5.0, 47.5, 47.5);
+    let s = amounts(21, 40, 0.0, 0.0, 0.0, 0.6)?;
+    t.scatter(&s.x, &s.y, &s.z);
+    t.color(hex(0x222222));
+    t.size(2.5);
+    t.scene_in(&fonts)
+}
+
+pub fn mixtures(fonts: &[Loaded], width: f64, height: f64) -> Result<Scene, Error> {
+    let s = amounts(22, 60, 0.4, 0.0, -0.3, 0.8)?;
+    let mut heat: Vec<f64> = vec_new();
+    for i in 0..s.x.len() {
+        let a = number(&s.x, i);
+        push(&mut heat, 300.0 + 200.0 * a / (a + number(&s.y, i) + number(&s.z, i)))?;
+    }
+    let mut a: Vec<f64> = vec_new();
+    let mut b: Vec<f64> = vec_new();
+    let mut c: Vec<f64> = vec_new();
+    for i in 0..41u32 {
+        let u = i as% f64 / 40.0;
+        push(&mut a, exp(-2.5 * u))?;
+        push(&mut b, 1.6 * u * exp(-2.0 * u))?;
+        push(&mut c, 0.05 + u * u)?;
+    }
+    let mut t = Ternary::new(sized(width, height));
+    t.corners("A", "B", "C");
+    t.labels("Share of A", "Share of B", "Share of C");
+    t.scatter(&s.x, &s.y, &s.z);
+    t.values(&heat);
+    t.line(&a, &b, &c);
+    t.color(hex(0xC0392B));
+    t.width(1.5);
+    t.values_label("Melting point (K)");
+    t.scene_in(&fonts)
+}
+
+pub fn spread(fonts: &[Loaded], width: f64, height: f64) -> Result<Scene, Error> {
+    let s = amounts(23, 200, 0.5, 0.0, 0.2, 0.55)?;
+    let levels = [0.5, 0.8, 0.95];
+    let mut t = Ternary::new(sized(width, height));
+    t.shades(&s.x, &s.y, &s.z, &levels);
+    t.density(&s.x, &s.y, &s.z, &levels);
+    t.width(0.6);
+    t.scatter(&s.x, &s.y, &s.z);
+    t.color(hex(0x222222));
+    t.size(2.0);
+    t.labels("First", "Second", "Third");
+    t.scene_in(&fonts)
+}

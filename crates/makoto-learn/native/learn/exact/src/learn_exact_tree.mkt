@@ -1,0 +1,456 @@
+use learn_exact_compact::fits;
+use learn_exact_directions::{crossing, directions, middle};
+use learn_exact_grid::along;
+use learn_exact_model::{Cut, MAX_LEAVES};
+use learn_exact_order::sorted;
+use learn_failure::{cloned, made, plain, put};
+use ml_error::Error;
+use ml_vec::row_fits;
+
+const MAX_DEPTH: usize = 8;
+
+/// What stays the same while the tree grows. For each row, `masks` has one flag per piece that
+/// says whether the piece explains it. `values` holds `direction . row` for every row, one list
+/// per direction.
+struct Plan {
+    masks: Vec<Vec<bool>>,
+    directions: Vec<Vec<BigInt>>,
+    values: Vec<Vec<BigInt>>,
+}
+
+/// A cut in direction `d` after position `k` of the rows in that direction.
+#[derive(Copy)]
+struct Tie {
+    d: usize,
+    k: usize,
+}
+
+/// The best cut found in one direction, and how many rows it leaves unexplained.
+#[derive(Copy)]
+struct Best {
+    mixed: usize,
+    k: usize,
+}
+
+/// Count the pieces that explain a row.
+fn tally(counts: &mut [usize], flags: &[bool]) {
+    for p in 0..counts.len() {
+        if p < flags.len() && flags[p] {
+            counts[p] = counts[p] +% 1;
+        }
+    }
+}
+
+/// How many of the rows each piece explains.
+fn totals(masks: &[Vec<bool>], rows: &[usize], pieces: usize) -> Result<Vec<usize>, Failure>
+    uses alloc
+{
+    let mut counts = made(pieces, 0usize)?;
+    for k in 0..rows.len() {
+        if rows[k] >= masks.len() {
+            return Err(plain(Error::Shape));
+        }
+        tally(&mut counts, &masks[rows[k]]);
+    }
+    Ok(counts)
+}
+
+fn most(counts: &[usize]) -> usize {
+    let mut best: usize = 0;
+    for p in 0..counts.len() {
+        if counts[p] > best {
+            best = counts[p];
+        }
+    }
+    best
+}
+
+/// The largest count of the rows on the other side.
+fn most_left(total: &[usize], left: &[usize]) -> usize {
+    let mut best: usize = 0;
+    for p in 0..total.len() {
+        if p < left.len() {
+            let rest: usize = total[p] -% left[p];
+            if rest > best {
+                best = rest;
+            }
+        }
+    }
+    best
+}
+
+/// The piece that explains all `n` rows, the smallest one if several do.
+fn whole(planes: &[Formula], total: &[usize], n: usize) -> Option<usize>
+    ensures match result {
+        Some(p) => p < planes.len(),
+        None => true,
+    }
+{
+    let mut best: Option<usize> = None;
+    let mut least: u64 = 0;
+    for p in 0..planes.len()
+        invariant match best {
+            Some(b) => b < p,
+            None => true,
+        }
+    {
+        if p < total.len() && total[p] == n {
+            let size = planes[p].size();
+            if best == None || size < least {
+                best = Some(p);
+                least = size;
+            }
+        }
+    }
+    best
+}
+
+/// The first cut in one direction that leaves the fewest rows which the most common piece on
+/// each side does not explain. `None` when all values are equal.
+fn scan(values: &[BigInt], order: &[usize], masks: &[Vec<bool>], total: &[usize]) -> Result<
+    Option<Best>,
+    Failure,
+>
+    uses alloc
+    ensures match result {
+        Ok(found) => match found {
+            Some(b) => b.k + 1 < order.len(),
+            None => true,
+        },
+        Err(_) => true,
+    }
+{
+    if order.len() < 2 {
+        return Ok(None);
+    }
+    let mut left = made(total.len(), 0usize)?;
+    let mut best: Option<Best> = None;
+    for k in 1..order.len()
+        invariant match best {
+            Some(b) => b.k + 1 < order.len(),
+            None => true,
+        }
+    {
+        let a: usize = order[k - 1];
+        let b: usize = order[k];
+        if a >= masks.len() || a >= values.len() || b >= values.len() {
+            return Err(plain(Error::Shape));
+        }
+        tally(&mut left, &masks[a]);
+        if values[a] == values[b] {
+            continue;
+        }
+        let below: usize = k -% most(&left);
+        let above: usize = (order.len() - k) -% most_left(&total, &left);
+        let mixed: usize = below +% above;
+        let better = match best {
+            Some(b) => mixed < b.mixed,
+            None => true,
+        };
+        if better {
+            best = Some(Best { mixed: mixed, k: k - 1 });
+        }
+    }
+    Ok(best)
+}
+
+/// The positions of the counts that are not 0, the greatest first and the first of equals.
+fn by_count(counts: &[usize]) -> Result<Vec<usize>, Failure>
+    uses alloc
+{
+    let mut present: Vec<usize> = vec_new();
+    let mut keys: Vec<BigInt> = vec_new();
+    for p in 0..counts.len() {
+        put(&mut keys, -(counts[p] as BigInt))?;
+        if counts[p] != 0 {
+            put(&mut present, p)?;
+        }
+    }
+    sorted(&present, &keys)
+}
+
+/// The pieces that explain some of the rows, the most common first.
+fn ranked(masks: &[Vec<bool>], rows: &[usize], pieces: usize) -> Result<Vec<usize>, Failure>
+    uses alloc
+{
+    let counts = totals(&masks, &rows, pieces)?;
+    by_count(&counts)
+}
+
+/// The two values that a cut after position `k` separates.
+fn gap(values: &[BigInt], order: &[usize], k: usize) -> Result<(BigInt, BigInt), Failure>
+    ensures match result {
+        Ok(g) => g.0 < g.1,
+        Err(_) => true,
+    }
+{
+    if k >= order.len() || order.len() - k < 2 {
+        return Err(plain(Error::Shape));
+    }
+    let a: usize = order[k];
+    let b: usize = order[k + 1];
+    if a >= values.len() || b >= values.len() || values[a] >= values[b] {
+        return Err(plain(Error::Shape));
+    }
+    Ok((values[a], values[b]))
+}
+
+/// Where two pieces on the two sides of a cut meet inside its gap. The pairs are tried by how
+/// common the pieces are.
+fn meeting(
+    w: &[BigInt],
+    low: BigInt,
+    high: BigInt,
+    left: &[usize],
+    right: &[usize],
+    planes: &[Formula],
+) -> Result<Option<BigInt>, Failure>
+    uses alloc
+{
+    for i in 0..left.len() {
+        for j in 0..right.len() {
+            let p: usize = left[i];
+            let q: usize = right[j];
+            if p >= planes.len() || q >= planes.len() {
+                return Err(plain(Error::Shape));
+            }
+            if p != q {
+                let x = crossing(&w, low, high, &planes[p], &planes[q])?;
+                if x != None {
+                    return Ok(x);
+                }
+            }
+        }
+    }
+    Ok(None)
+}
+
+/// A cut that separates the rows at a tie. Each side can still hold several pieces. Any pair
+/// that changes places in this direction explains the cut, and `strict` asks for one.
+fn cut(plan: &Plan, planes: &[Formula], order: &[usize], tie: Tie, strict: bool) -> Result<
+    Option<Cut>,
+    Failure,
+>
+    uses alloc
+{
+    if tie.d >= plan.values.len() || tie.d >= plan.directions.len() || tie.k >= order.len() {
+        return Err(plain(Error::Shape));
+    }
+    let g = gap(&plan.values[tie.d], &order, tie.k)?;
+    let w = cloned(&plan.directions[tie.d])?;
+    if strict {
+        let left = ranked(&plan.masks, &order[0..tie.k + 1], planes.len())?;
+        let right = ranked(&plan.masks, &order[tie.k + 1..order.len()], planes.len())?;
+        let found = meeting(&w, g.0, g.1, &left, &right, &planes)?;
+        return match found {
+            Some(limit) => Ok(Some(Cut { weights: w, limit: limit, gap: g })),
+            None => Ok(None),
+        };
+    }
+    Ok(Some(Cut { weights: w, limit: middle(g.0, g.1), gap: g }))
+}
+
+/// The cuts that leave the fewest rows unexplained, at most one per direction, and the rows in
+/// the order of each direction. No cut when none is better than leaving the rows together.
+struct Ties {
+    all: Vec<Tie>,
+    orders: Vec<Vec<usize>>,
+}
+
+fn ties(plan: &Plan, rows: &[usize], total: &[usize]) -> Result<Ties, Failure>
+    uses alloc
+{
+    let together: usize = rows.len() -% most(&total);
+    let mut mixed: usize = together;
+    let mut all: Vec<Tie> = vec_new();
+    let mut orders: Vec<Vec<usize>> = vec_new();
+    for d in 0..plan.values.len() {
+        let order = sorted(&rows, &plan.values[d])?;
+        let found = scan(&plan.values[d], &order, &plan.masks, &total)?;
+        if let Some(b) = found {
+            if b.mixed < mixed {
+                mixed = b.mixed;
+                all = vec_new();
+            }
+            if b.mixed == mixed {
+                put(&mut all, Tie { d: d, k: b.k })?;
+            }
+        }
+        put(&mut orders, order)?;
+    }
+    if mixed == together {
+        all = vec_new();
+    }
+    Ok(Ties { all: all, orders: orders })
+}
+
+/// The chosen cut and its direction. Prefer a cut where two pieces meet among those that
+/// separate the observations equally well.
+struct Choice {
+    cut: Cut,
+    d: usize,
+}
+
+fn choice(plan: &Plan, planes: &[Formula], found: &Ties) -> Result<Option<Choice>, Failure>
+    uses alloc
+{
+    for round in 0..2usize {
+        for t in 0..found.all.len() {
+            let tie: Tie = found.all[t];
+            if tie.d >= found.orders.len() {
+                return Err(plain(Error::Shape));
+            }
+            let c = cut(&plan, &planes, &found.orders[tie.d], tie, round == 0)?;
+            match c {
+                Some(c) => {
+                    return Ok(Some(Choice { cut: c, d: tie.d }));
+                }
+                None => {}
+            }
+        }
+    }
+    Ok(None)
+}
+
+/// The rows on one side of a cut, in the given order.
+fn side(values: &[BigInt], rows: &[usize], low: BigInt, below: bool) -> Result<Vec<usize>, Failure>
+    uses alloc
+{
+    let mut out: Vec<usize> = vec_new();
+    for k in 0..rows.len() {
+        if rows[k] >= values.len() {
+            return Err(plain(Error::Shape));
+        }
+        if (values[rows[k]] <= low) == below {
+            put(&mut out, rows[k])?;
+        }
+    }
+    Ok(out)
+}
+
+/// A tree for the rows, which are in ascending order. `leaves` counts the leaves so far, also
+/// one too many.
+fn grow(
+    plan: &Plan,
+    planes: &[Formula],
+    rows: &[usize],
+    depth: usize,
+    leaves: &mut usize,
+) -> Result<Option<Model>, Failure>
+    uses alloc
+    requires depth <= MAX_DEPTH
+    decreases MAX_DEPTH - depth
+{
+    let total = totals(&plan.masks, &rows, planes.len())?;
+    match whole(&planes, &total, rows.len()) {
+        Some(p) => {
+            leaves = leaves +% 1;
+            if leaves > MAX_LEAVES {
+                return Ok(None);
+            }
+            let f = planes[p].copied()?;
+            let leaf = Model::whole(f)?;
+            return Ok(Some(leaf));
+        }
+        None => {}
+    }
+    if depth == MAX_DEPTH {
+        return Ok(None);
+    }
+    let found = ties(&plan, &rows, &total)?;
+    let chosen = choice(&plan, &planes, &found)?;
+    match chosen {
+        None => Ok(None),
+        Some(given) => {
+            let mut c = given;
+            if c.d >= plan.values.len() {
+                return Err(plain(Error::Shape));
+            }
+            let low: BigInt = c.cut.gap.0;
+            let left = side(&plan.values[c.d], &rows, low, true)?;
+            let right = side(&plan.values[c.d], &rows, low, false)?;
+            let below = grow(&plan, &planes, &left, depth + 1, &mut leaves)?;
+            match below {
+                None => Ok(None),
+                Some(b) => {
+                    let above = grow(&plan, &planes, &right, depth + 1, &mut leaves)?;
+                    match above {
+                        None => Ok(None),
+                        Some(a) => {
+                            let none = Cut { weights: vec_new(), limit: 0, gap: (0, 0) };
+                            let best = mem_replace(&mut c.cut, none);
+                            let t = Model::split(best, b, a)?;
+                            Ok(Some(t))
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Which pieces explain row `i`.
+fn mask(rows: &Grid, label: BigInt, config: &Config, planes: &[Formula], i: usize) -> Result<
+    Vec<bool>,
+    Failure,
+>
+    uses alloc
+    requires full(rows) && i < rows.rows
+{
+    proof {
+        row_fits(i as int, rows.rows as int, rows.cols as int);
+    }
+    let start: usize = i * rows.cols;
+    let mut out: Vec<bool> = vec_new();
+    for p in 0..planes.len() {
+        let x = fits(&planes[p], &rows.data[start..start + rows.cols], label, &config);
+        put(&mut out, x)?;
+    }
+    Ok(out)
+}
+
+/// `w . row` for every row.
+fn projected(rows: &Grid, w: &[BigInt]) -> Result<Vec<BigInt>, Failure>
+    uses alloc
+    requires full(rows)
+{
+    let mut out: Vec<BigInt> = vec_new();
+    for i in 0..rows.rows {
+        put(&mut out, along(&rows, i, &w))?;
+    }
+    Ok(out)
+}
+
+/// `projected` for every direction.
+fn projections(rows: &Grid, ways: &[Vec<BigInt>]) -> Result<Vec<Vec<BigInt>>, Failure>
+    uses alloc
+    requires full(rows)
+{
+    let mut values: Vec<Vec<BigInt>> = vec_new();
+    for d in 0..ways.len() {
+        let v = projected(&rows, &ways[d])?;
+        put(&mut values, v)?;
+    }
+    Ok(values)
+}
+
+pub fn tree(rows: &Grid, labels: &[BigInt], config: &Config, planes: &[Formula]) -> Result<
+    Option<Model>,
+    Failure,
+> {
+    if planes.len() == 0 {
+        return Ok(None);
+    }
+    let mut masks: Vec<Vec<bool>> = vec_new();
+    let mut all: Vec<usize> = vec_new();
+    for i in 0..rows.rows {
+        let flags = mask(&rows, labels[i], &config, &planes, i)?;
+        put(&mut masks, flags)?;
+        put(&mut all, i)?;
+    }
+    let ways = directions(rows.cols, &planes)?;
+    let values = projections(&rows, &ways)?;
+    let plan = Plan { masks: masks, directions: ways, values: values };
+    let mut leaves: usize = 0;
+    grow(&plan, &planes, &all, 0, &mut leaves)
+}

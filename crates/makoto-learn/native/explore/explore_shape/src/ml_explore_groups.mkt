@@ -1,0 +1,296 @@
+use ml_cluster_gap::gap;
+use ml_cluster_hopkins::hopkins;
+use ml_cluster_means::{fit_usual, predict};
+use ml_cluster_silhouette::silhouettes;
+use ml_decompose::{defaults, fit, transform};
+use ml_decompose_rules::{parallel, parallel_defaults};
+use ml_explore_cloud::{chosen, shaken};
+use ml_explore_dip::{dip, dip_chance, rising, standing_for, uniform_dips};
+use ml_explore_values::sampled;
+use ml_matrix::{column, from_vec, zeros};
+use ml_neighbors_metric::Metric;
+use ml_random::{Rng, seeded};
+use ml_sort::argsort;
+use ml_stats_quantile::median;
+use ml_vec::{filled, push};
+
+pub fn search() -> Search {
+    Search {
+        most: 8,
+        rows: 1000,
+        gap_rows: 500,
+        gap_sets: 20,
+        gap_runs: 3,
+        samples: 1999,
+        level: 0.05,
+    }
+}
+
+fn scaled(x: &Matrix) -> Result<Pca, Error>
+    uses alloc
+{
+    let mut c = defaults();
+    c.scale = true;
+    fit(&x, &c)
+}
+
+pub fn components(x: &Matrix, seed: u64) -> Result<Components, Error> {
+    let p = scaled(&x)?;
+    if p.rank == 0 {
+        return Err(Error::Domain);
+    }
+    let mut r = seeded(seed);
+    let c = parallel_defaults();
+    let n = parallel(&x, &c, &mut r)?;
+    Ok(Components { pca: p, noise: n })
+}
+
+pub fn clumps(x: &Matrix, o: Search, seed: u64) -> Result<Clumps, Error> {
+    let p = scaled(&x)?;
+    if p.rank == 0 {
+        return Err(Error::Domain);
+    }
+    let mut r = seeded(seed);
+    let loose = shaken(&x, &mut r)?;
+    let s = transform(&p, &loose)?;
+    let reference = uniform_dips(standing_for(x.rows), o.samples, &mut r)?;
+    let mut c = Clumps {
+        dips: vec_new(),
+        chances: vec_new(),
+        chance: 1.0,
+        hopkins: None,
+        gaps: vec_new(),
+        groups: vec_new(),
+    };
+    for j in 0..s.cols {
+        if j < 3 {
+            let v = column(&s, j)?;
+            let up = rising(&v)?;
+            let d = dip(&up)?;
+            let p = dip_chance(d, &reference);
+            push(&mut c.dips, d)?;
+            push(&mut c.chances, p)?;
+        }
+    }
+    c.chance = least(&c.chances);
+    let mut some = x.rows / 10;
+    if some > 100 {
+        some = 100;
+    }
+    if some < 1 {
+        some = 1;
+    }
+    let h = hopkins(&p.scores, some, &mut r);
+    match h {
+        Ok(v) => {
+            c.hopkins = Some(v);
+        }
+        Err(e) => {
+            if e == Error::Memory {
+                return Err(e);
+            }
+        }
+    }
+    let near = sampled(p.scores.rows, o.gap_rows, seed)?;
+    let few = chosen(&p.scores, &near)?;
+    let g = gap(&few, o.most, o.gap_sets, o.gap_runs, &mut r);
+    match g {
+        Ok(v) => {
+            push(&mut c.gaps, v)?;
+        }
+        Err(e) => {
+            if e == Error::Memory {
+                return Err(e);
+            }
+        }
+    }
+    if c.chance <= o.level {
+        let g = groups(&x, &p.scores, o, seed, &mut r)?;
+        push(&mut c.groups, g)?;
+    }
+    Ok(c)
+}
+
+pub fn voices(c: &Clumps, level: f64) -> Voices {
+    let mut v = Voices { dip: c.chance <= level, hopkins: false, gap: false };
+    if let Some(h) = c.hopkins {
+        v.hopkins = h.p_value <= level;
+    }
+    if c.gaps.len() > 0 {
+        v.gap = c.gaps[0].count > 1;
+    }
+    v
+}
+
+/// The least probability times their number, at most 1.
+fn least(p: &[f64]) -> f64 {
+    let mut x: f64 = 1.0;
+    for i in 0..p.len() {
+        if p[i] < x {
+            x = p[i];
+        }
+    }
+    let all = x * p.len() as% f64;
+    if all < 1.0 { all } else { 1.0 }
+}
+
+/// The groups of points whose distances are those of the scaled columns.
+fn groups(x: &Matrix, points: &Matrix, o: Search, seed: u64, r: &mut Rng) -> Result<Groups, Error>
+    uses alloc
+{
+    let drawn = sampled(points.rows, o.rows, seed)?;
+    let few = chosen(&points, &drawn)?;
+    let mut means: Vec<f64> = vec_new();
+    let mut best: f64 = -2.0;
+    let mut count: usize = 0;
+    let mut centres = zeros(0, 0)?;
+    for k in 0..o.most +% 1 {
+        if k >= 2 && k < few.rows {
+            let mut m = fit_usual(&few, k, &mut r)?;
+            let one = quality(&few, &m.clusters.labels, k)?;
+            push(&mut means, one)?;
+            if one > best {
+                best = one;
+                count = k;
+                centres = mem_replace(&mut m.centres, zeros(0, 0)?);
+            }
+        }
+    }
+    if count == 0 {
+        return Err(Error::Domain);
+    }
+    let near = predict(&centres, &points)?;
+    let sizes = counted(&near, count)?;
+    let place = places(&sizes)?;
+    let mut labels: Vec<usize> = vec_new();
+    for i in 0..near.len() {
+        if i < near.len() {
+            push(&mut labels, if near[i] < place.len() { place[near[i]] } else { 0 })?;
+        }
+    }
+    let ordered = counted(&labels, count)?;
+    let medians = middles(&x, &labels, count)?;
+    let between = shares(&x, &labels, count)?;
+    Ok(
+        Groups {
+            silhouettes: means,
+            count: count,
+            drawn: drawn,
+            labels: labels,
+            sizes: ordered,
+            medians: medians,
+            between: between,
+        },
+    )
+}
+
+/// The mean silhouette, or NaN when fewer than two groups have rows.
+fn quality(x: &Matrix, labels: &[usize], k: usize) -> Result<f64, Error>
+    uses alloc
+{
+    let plain = Metric::Euclidean;
+    let s = silhouettes(&x, &plain, &labels, k);
+    match s {
+        Ok(v) => Ok(v.mean),
+        Err(e) => if e == Error::Memory { Err(e) } else { Ok(0.0 / 0.0) },
+    }
+}
+
+fn counted(labels: &[usize], count: usize) -> Result<Vec<usize>, Error>
+    uses alloc
+{
+    let mut n: Vec<usize> = filled(count, 0usize)?;
+    for i in 0..labels.len() {
+        tally(&mut n, labels[i]);
+    }
+    Ok(n)
+}
+
+fn tally(n: &mut [usize], k: usize) {
+    if k < n.len() {
+        n[k] = n[k] +% 1;
+    }
+}
+
+/// The place of each group when the largest comes first.
+fn places(sizes: &[usize]) -> Result<Vec<usize>, Error>
+    uses alloc
+{
+    let mut keys: Vec<i64> = vec_new();
+    for i in 0..sizes.len() {
+        push(&mut keys, 0i64 -% sizes[i] as% i64)?;
+    }
+    let order = argsort(&keys)?;
+    let mut place: Vec<usize> = filled(sizes.len(), 0usize)?;
+    for k in 0..order.len() {
+        if k < order.len() && order[k] < place.len() {
+            place[order[k]] = k;
+        }
+    }
+    Ok(place)
+}
+
+/// The numbers of the rows with label `k`.
+fn of_group(c: &[f64], labels: &[usize], k: usize) -> Result<Vec<f64>, Error>
+    uses alloc
+{
+    let mut v: Vec<f64> = vec_new();
+    for i in 0..c.len() {
+        if i < labels.len() && labels[i] == k {
+            push(&mut v, c[i])?;
+        }
+    }
+    Ok(v)
+}
+
+fn middles(x: &Matrix, labels: &[usize], count: usize) -> Result<Matrix, Error>
+    uses alloc
+{
+    let mut data: Vec<f64> = filled(count *% x.cols, 0.0 / 0.0)?;
+    for j in 0..x.cols {
+        let c = column(&x, j)?;
+        for k in 0..count {
+            let v = of_group(&c, &labels, k)?;
+            if v.len() > 0 {
+                let m = median(&v)?;
+                let at = k *% x.cols +% j;
+                if at < data.len() {
+                    data[at] = m;
+                }
+            }
+        }
+    }
+    from_vec(data, count, x.cols)
+}
+
+/// The share of the variance of each column between the groups.
+fn shares(x: &Matrix, labels: &[usize], count: usize) -> Result<Vec<f64>, Error>
+    uses alloc
+{
+    let mut out: Vec<f64> = vec_new();
+    for j in 0..x.cols {
+        let c = column(&x, j)?;
+        let mut within: f64 = 0.0;
+        for k in 0..count {
+            let v = of_group(&c, &labels, k)?;
+            within = within + around(&v);
+        }
+        let total = around(&c);
+        push(&mut out, if total > 0.0 { 1.0 - within / total } else { 0.0 })?;
+    }
+    Ok(out)
+}
+
+/// The sum of squares around the mean.
+fn around(v: &[f64]) -> f64 {
+    let mut s: f64 = 0.0;
+    for i in 0..v.len() {
+        s = s + v[i];
+    }
+    let mean = s / v.len() as% f64;
+    let mut q: f64 = 0.0;
+    for i in 0..v.len() {
+        q = q + (v[i] - mean) * (v[i] - mean);
+    }
+    q
+}

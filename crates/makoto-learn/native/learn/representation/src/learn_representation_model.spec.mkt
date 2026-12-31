@@ -1,0 +1,72 @@
+use learn_failure::Failure;
+use learn_representation_terms::{Axis, Term};
+use ml_error::Error;
+
+// A checked integer sum over learned coordinates of anonymous fields.
+
+/// The fitted expansion. There is no output decomposition: all terms contribute to the same
+/// checked integer sum.
+pub struct Model {
+    pub axes: Vec<Axis>,
+    pub terms: Vec<Term>,
+    pub intercept: i128,
+    pub output_width: u32,
+    /// The number of questions to the teacher.
+    pub queries: usize,
+}
+
+impl Model {
+    /// The sum before the check of its range. It is `None` when it exceeds `i128`, or when the
+    /// row has no field for some axis.
+    ///
+    /// Partial fits may have signed residuals or temporarily exceed the result type. The
+    /// declared range is checked only at the prediction boundary, by `predict`.
+    pub fn value(&self, row: &[u64]) -> Option<i128>
+        ensures self.terms.len() == 0 ==> result == Some(self.intercept);
+
+    /// The answer for a full row, or `None` when the sum is not a value of the result type.
+    pub fn predict(&self, row: &[u64]) -> Option<u64>
+        ensures match result {
+            Some(_) => 1 <= self.output_width && self.output_width <= 64,
+            None => true,
+        };
+
+    /// Render typed field paths supplied after fitting. A width of one denotes a Boolean input.
+    /// Scale indices address least places first.
+    ///
+    /// The answer needs 8, 16, 32 or 64 bits, and every field one of these or 1. The text is at
+    /// most 2^18 bytes.
+    pub fn expression(&self, names: &[Vec<u8>], widths: &[u32]) -> Result<Vec<u8>, Failure>
+        uses alloc
+        ensures match result {
+            Ok(_) => self.output_width >= 8 && names.len() == widths.len(),
+            Err(_) => true,
+        };
+}
+
+example Model::value(
+    Model { axes: [], terms: [], intercept: 5, output_width: 8, queries: 1 },
+    [4],
+) == Some(5);
+example Model::value(
+    Model { axes: [], terms: [], intercept: 5, output_width: 8, queries: 1 },
+    [4],
+) != Some(4);
+example Model::predict(
+    Model { axes: [], terms: [], intercept: 5, output_width: 8, queries: 1 },
+    [4],
+) == Some(5);
+example Model::predict(
+    Model { axes: [], terms: [], intercept: 5, output_width: 0, queries: 1 },
+    [4],
+) != Some(5);
+example Model::expression(
+    Model { axes: [], terms: [], intercept: 0, output_width: 8, queries: 1 },
+    [],
+    [],
+) == Ok([48, 117, 56]);
+example Model::expression(
+    Model { axes: [], terms: [], intercept: 0, output_width: 0, queries: 1 },
+    [],
+    [],
+) != Ok([48, 117, 56]);

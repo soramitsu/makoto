@@ -1,0 +1,83 @@
+use learn_failure::{join, plain, put};
+use ml_error::Error;
+
+pub fn leaf(y: i64) -> Node {
+    Node { feature: 0, value: y, right: 0 }
+}
+
+impl Tree {
+    pub fn constant(y: i64) -> Result<Tree, Failure> {
+        let mut nodes: Vec<Node> = vec_new();
+        put(&mut nodes, leaf(y))?;
+        Ok(Tree { nodes: nodes })
+    }
+
+    pub fn split(feature: usize, threshold: i64, left: &Tree, right: &Tree) -> Result<
+        Tree,
+        Failure,
+    > {
+        if left.nodes.len() == usize::MAX {
+            return Err(plain(Error::Limit));
+        }
+        let top = Node { feature: feature, value: threshold, right: left.nodes.len() + 1 };
+        let mut nodes: Vec<Node> = vec_new();
+        put(&mut nodes, top)?;
+        join(&mut nodes, &left.nodes)?;
+        join(&mut nodes, &right.nodes)?;
+        Ok(Tree { nodes: nodes })
+    }
+
+    pub fn child(&self, i: usize, left: bool) -> Option<usize> {
+        if i >= self.nodes.len() {
+            return None;
+        }
+        let right: usize = self.nodes[i].right;
+        if right == 0 {
+            return None;
+        }
+        let step: usize = if left { 1 } else { right };
+        if step >= self.nodes.len() - i {
+            return None;
+        }
+        Some(i + step)
+    }
+
+    pub fn predict(&self, x: &[i64]) -> Option<i64> {
+        let mut i: usize = 0;
+        while i < self.nodes.len()
+            decreases self.nodes.len() - i
+        {
+            let node = self.nodes[i];
+            if node.right == 0 {
+                return Some(node.value);
+            }
+            if node.feature >= x.len() {
+                return None;
+            }
+            let next = self.child(i, x[node.feature] <= node.value)?;
+            i = next;
+        }
+        None
+    }
+
+    pub fn same(&self, other: &Tree) -> bool {
+        if self.nodes.len() != other.nodes.len() {
+            return false;
+        }
+        for i in 0..self.nodes.len() {
+            if self.nodes[i] != other.nodes[i] {
+                return false;
+            }
+        }
+        true
+    }
+
+    pub fn copied(&self) -> Result<Tree, Failure> {
+        let mut nodes: Vec<Node> = vec_new();
+        join(&mut nodes, &self.nodes)?;
+        if nodes.len() != self.nodes.len() {
+            return Err(plain(Error::Limit));
+        }
+        Ok(Tree { nodes: nodes })
+    }
+}

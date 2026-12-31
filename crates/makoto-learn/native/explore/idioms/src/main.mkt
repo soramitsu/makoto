@@ -1,0 +1,691 @@
+// The idioms that `../AGENTS.md` quotes. `run_tests.py` checks that every quoted block is
+// here or in another checked source, so change the guide and this file together.
+
+mod ml_buffer;
+mod ml_check;
+mod ml_error;
+mod ml_random;
+mod ml_set;
+mod ml_sort;
+mod ml_text;
+mod ml_vec;
+
+use ml_buffer::Buffer;
+use ml_check::Report;
+use ml_error::Error;
+use ml_set::{Slot, insert, insert_at};
+use ml_sort::{Key, argsort, run};
+use ml_text::equal;
+use ml_vec::{filled, product, push, row_fits, within};
+
+fn main() -> u8
+    uses io, alloc
+{
+    let mut r = Report::new();
+    scalars(&mut r);
+    let done = checks(&mut r);
+    match done {
+        Ok(_) => {}
+        Err(_) => r.expect("no error", false),
+    }
+    r.finish()
+}
+
+// Scalars
+
+type Percent = u8 where self <= 100;
+
+fn at(v: &[u64], i: usize) -> u64
+    requires i < v.len()
+{
+    v[i]
+}
+
+fn get(v: &[u64], i: usize) -> Option<u64> {
+    if i >= v.len() {
+        return None;
+    }
+    Some(v[i])
+}
+
+fn mean(total: u64, n: u64) -> Option<u64> {
+    if n == 0 {
+        return None;
+    }
+    Some(total / n)
+}
+
+fn plus(a: u64, b: u64) -> Option<u64> {
+    if a > u64::MAX - b {
+        return None;
+    }
+    Some(a + b)
+}
+
+fn narrow(a: u64) -> Option<u32> {
+    if a > u32::MAX as u64 {
+        return None;
+    }
+    Some(a as u32)
+}
+
+fn scaled(a: u64, k: u32) -> Option<u64> {
+    if k >= 64 {
+        return None;
+    }
+    Some(a <<% k)
+}
+
+fn percent(n: u64, of: u64) -> Percent {
+    if of == 0 || n >= of {
+        return 100;
+    }
+    let q: u128 = (n as u128) * 100 / (of as u128);
+    if q > 100 {
+        return 100;
+    }
+    q as u8
+}
+
+fn total(v: &[u32]) -> u64
+    requires v.len() <= 0xffffffff
+{
+    let mut s: u64 = 0;
+    for i in 0..v.len()
+        invariant s <= i * 0xffffffff
+    {
+        s = s + (v[i] as u64);
+    }
+    s
+}
+
+fn halvings(n: u64) -> u32 {
+    let mut x: u64 = n;
+    let mut k: u32 = 0;
+    while x > 1 && k < 64
+        decreases 64 - k
+    {
+        x = x / 2;
+        k = k + 1;
+    }
+    k
+}
+
+fn gcd(a: u64, b: u64) -> u64
+    decreases b
+{
+    if b == 0 {
+        return a;
+    }
+    gcd(b, a % b)
+}
+
+/// Exact products of machine integers up to 2^63 fit an `i128`.
+fn cross(a: i64, b: i64, c: i64, d: i64) -> i128 {
+    (a as i128) * (d as i128) - (b as i128) * (c as i128)
+}
+
+fn scalars(r: &mut Report)
+    uses io
+{
+    let v: [u64; 3] = [4, 5, 6];
+    r.expect("at", at(&v, 2) == 6);
+    r.expect("get", get(&v, 1) == Some(5) && get(&v, 3) == None);
+    r.expect("mean", mean(7, 2) == Some(3) && mean(7, 0) == None);
+    r.expect("plus", plus(1, 2) == Some(3) && plus(u64::MAX, 1) == None);
+    r.expect("narrow", narrow(9) == Some(9) && narrow(4294967296) == None);
+    r.expect("scaled", scaled(3, 4) == Some(48) && scaled(3, 64) == None);
+    r.expect("percent", percent(1, 3) == 33 && percent(5, 0) == 100);
+    let w: [u32; 3] = [4294967295, 1, 2];
+    r.expect("total", total(&w) == 4294967298);
+    r.expect("halvings", halvings(1024) == 10);
+    r.expect("gcd", gcd(12, 18) == 6);
+    r.expect("cross", cross(i64::MIN, 1, 1, i64::MIN) == 85070591730234615865843651857942052863);
+}
+
+// Vectors
+
+struct Series {
+    name: Vec<u8>,
+    ys: Vec<i64>,
+}
+
+/// A row-major table.
+struct Matrix {
+    data: Vec<i64>,
+    rows: usize,
+    cols: usize,
+}
+
+fn series(name: &[u8], n: usize) -> Result<Series, Error>
+    uses alloc
+{
+    let mut ys = filled(n, 0i64)?;
+    ramp(&mut ys);
+    Ok(Series { name: ml_vec::copied(&name)?, ys: ys })
+}
+
+fn ramp(ys: &mut [i64]) {
+    for i in 0..ys.len() {
+        ys[i] = (i % 1000) as i64;
+    }
+}
+
+fn many(n: usize) -> Result<Vec<Series>, Error>
+    uses alloc
+{
+    let mut all: Vec<Series> = vec_new();
+    for i in 0..n {
+        push(&mut all, series("s", i)?)?;
+    }
+    Ok(all)
+}
+
+/// Total length of the columns, read through two indexings.
+fn cells(all: &[Series]) -> usize {
+    let mut n: usize = 0;
+    for i in 0..all.len() {
+        n = n +% all[i].ys.len();
+    }
+    n
+}
+
+fn triangle(n: usize) -> Result<Vec<Vec<u64>>, Error>
+    uses alloc
+{
+    let mut rows: Vec<Vec<u64>> = vec_new();
+    for i in 0..n {
+        let row = filled(i, 1u64)?;
+        push(&mut rows, row)?;
+    }
+    Ok(rows)
+}
+
+/// Take a vector out of a record by leaving an empty one in its place.
+fn take_ys(s: &mut Series) -> Vec<i64> {
+    mem_replace(&mut s.ys, vec_new())
+}
+
+/// Two fields can be lent at once, one of them for writing.
+fn add_bias(s: &mut Series, bias: i64) {
+    shift(&mut s.ys, &s.name, bias);
+}
+
+fn shift(ys: &mut [i64], name: &[u8], bias: i64) {
+    let b: i64 = bias +% (name.len() as% i64);
+    for i in 0..ys.len() {
+        ys[i] = ys[i] +% b;
+    }
+}
+
+// Matrices
+
+fn cell(data: &[i64], rows: usize, cols: usize, i: usize, j: usize) -> i64
+    requires data.len() == rows * cols && i < rows && j < cols
+{
+    data[i * cols + j]
+}
+
+/// `y = a x` over wrapping integers.
+fn apply(a: &[i64], rows: usize, cols: usize, x: &[i64], y: &mut [i64])
+    requires a.len() == rows * cols && x.len() == cols && y.len() == rows
+{
+    for i in 0..rows {
+        proof {
+            row_fits(i as int, rows as int, cols as int);
+        }
+        y[i] = dot(&a[i * cols..i * cols + cols], &x);
+    }
+}
+
+fn dot(a: &[i64], b: &[i64]) -> i64
+    requires a.len() == b.len()
+{
+    let mut s: i64 = 0;
+    for i in 0..a.len() {
+        s = s +% a[i] *% b[i];
+    }
+    s
+}
+
+fn transpose(a: &[i64], rows: usize, cols: usize, out: &mut [i64])
+    requires a.len() == rows * cols && out.len() == cols * rows
+{
+    for i in 0..rows {
+        for j in 0..cols {
+            out[j * rows + i] = a[i * cols + j];
+        }
+    }
+}
+
+fn swap_rows(data: &mut [i64], rows: usize, cols: usize, a: usize, b: usize)
+    requires data.len() == rows * cols && a < rows && b < rows
+{
+    for j in 0..cols {
+        slice_swap(&mut data, a * cols + j, b * cols + j);
+    }
+}
+
+/// Add row `b` to an earlier row `a`. The two loans are disjoint because `a < b`.
+fn add_row(data: &mut [i64], rows: usize, cols: usize, a: usize, b: usize)
+    requires data.len() == rows * cols && a < b && b < rows
+{
+    proof {
+        row_fits(a as int, b as int, cols as int);
+        row_fits(b as int, rows as int, cols as int);
+    }
+    add(&mut data[a * cols..a * cols + cols], &data[b * cols..b * cols + cols]);
+}
+
+fn add(y: &mut [i64], x: &[i64])
+    requires x.len() == y.len()
+{
+    for i in 0..y.len() {
+        y[i] = y[i] +% x[i];
+    }
+}
+
+fn transposed(m: &Matrix) -> Result<Matrix, Error>
+    uses alloc
+{
+    let n = match product(m.rows, m.cols) {
+        Some(n) => n,
+        None => {
+            return Err(Error::Limit);
+        }
+    };
+    if m.data.len() != n {
+        return Err(Error::Shape);
+    }
+    let mut data = filled(n, 0i64)?;
+    transpose(&m.data, m.rows, m.cols, &mut data);
+    Ok(Matrix { data: data, rows: m.cols, cols: m.rows })
+}
+
+// Indices
+
+/// Gather `values` in the order of an index vector whose contract gives `within`.
+fn gather(values: &[i64], order: &[usize], out: &mut [i64])
+    requires within(order@, values.len()) && out.len() == order.len()
+{
+    for i in 0..order.len() {
+        out[i] = values[order[i]];
+    }
+}
+
+fn sorted_by(values: &[i64], keys: &[u64]) -> Result<Vec<i64>, Error>
+    uses alloc
+{
+    if values.len() != keys.len() {
+        return Err(Error::Shape);
+    }
+    let order = argsort(&keys)?;
+    let mut out = filled(order.len(), 0i64)?;
+    gather(&values, &order, &mut out);
+    Ok(out)
+}
+
+// Enums and matches
+
+enum Node {
+    Leaf(i64),
+    Split { column: usize, at: i64 },
+    Table(Vec<i64>),
+}
+
+fn weigh(nodes: &[Node], row: &[i64]) -> i64 {
+    let mut s: i64 = 0;
+    for i in 0..nodes.len() {
+        match nodes[i] {
+            Node::Leaf(v) => {
+                s = s +% v;
+            }
+            Node::Split { column, at } => {
+                if column < row.len() && row[column] < at {
+                    s = s +% 1;
+                }
+            }
+            Node::Table(t) => {
+                s = s +% dot(&t, &t);
+            }
+        }
+    }
+    s
+}
+
+/// Change a payload by taking the whole value out and putting a new one back.
+fn grow(n: &mut Node) {
+    let taken = mem_replace(&mut n, Node::Leaf(0));
+    match taken {
+        Node::Leaf(v) => {
+            n = Node::Leaf(v +% 1);
+        }
+        Node::Split { column, at } => {
+            n = Node::Split { column: column, at: at +% 1 };
+        }
+        Node::Table(t) => {
+            let mut own = t;
+            ramp(&mut own);
+            n = Node::Table(own);
+        }
+    }
+}
+
+struct Tree {
+    left: Option<Box<Tree>>,
+    right: Option<Box<Tree>>,
+    value: u64,
+}
+
+/// `fuel` bounds the depth, which the type does not.
+fn sum(t: &Tree, fuel: u32) -> u64
+    decreases fuel
+{
+    if fuel == 0 {
+        return 0;
+    }
+    let l = match t.left {
+        Some(x) => sum(&*x, fuel - 1),
+        None => 0,
+    };
+    let r = match t.right {
+        Some(x) => sum(&*x, fuel - 1),
+        None => 0,
+    };
+    l +% r +% t.value
+}
+
+fn boxed(t: Tree) -> Result<Option<Box<Tree>>, Error>
+    uses alloc
+{
+    match box_try_new(t) {
+        Some(b) => Ok(Some(b)),
+        None => Err(Error::Memory),
+    }
+}
+
+// Behaviour as a parameter
+
+/// What a Rust `impl FnMut(u64) -> Result<u64, Error>` becomes.
+trait Teacher {
+    fn answer(&mut self, x: u64) -> Result<u64, Error>
+        uses alloc;
+}
+
+struct Recorder {
+    seen: Vec<u64>,
+}
+
+impl Teacher for Recorder {
+    fn answer(&mut self, x: u64) -> Result<u64, Error>
+        uses alloc
+    {
+        push(&mut self.seen, x)?;
+        if x > 1000 {
+            return Err(Error::Domain);
+        }
+        Ok(x * 2)
+    }
+}
+
+fn collect<T: Teacher>(t: &mut T, n: usize) -> Result<Vec<u64>, Error>
+    uses alloc
+{
+    let mut out: Vec<u64> = vec_new();
+    for i in 0..n {
+        let y = t.answer(i as u64)?;
+        push(&mut out, y)?;
+    }
+    Ok(out)
+}
+
+type Shade = fn(x: u64) -> u8
+    ensures result < 16;
+
+fn low(x: u64) -> u8
+    ensures result < 16
+{
+    (x % 16) as u8
+}
+
+fn shades(f: &Shade, xs: &[u64], counts: &mut [u64])
+    requires counts.len() == 16
+{
+    for i in 0..xs.len() {
+        let k: u8 = f(xs[i]);
+        counts[k as usize] = counts[k as usize] +% 1;
+    }
+}
+
+// Errors with a message
+
+struct Failure {
+    kind: Error,
+    text: Vec<u8>,
+}
+
+fn plain(kind: Error) -> Failure {
+    Failure { kind: kind, text: vec_new() }
+}
+
+/// The message `text` followed by a number.
+fn failure(kind: Error, text: &[u8], n: u64) -> Failure
+    uses alloc
+{
+    let mut b = Buffer::new();
+    b.text(&text);
+    b.uint(n);
+    match b.finish() {
+        Ok(v) => Failure { kind: kind, text: v },
+        Err(e) => plain(e),
+    }
+}
+
+fn width(n: u64) -> Result<u64, Failure>
+    uses alloc
+{
+    if n > 64 {
+        return Err(failure(Error::Shape, "width above 64: ", n));
+    }
+    Ok(n)
+}
+
+/// `?` passes a `Failure` on. It cannot make one out of an `Error`, so a match does.
+fn area(w: u64, h: &[u8]) -> Result<u64, Failure>
+    uses alloc
+{
+    let a = width(w)?;
+    let b = match ml_text::parse_uint(&h) {
+        Ok(n) => n,
+        Err(e) => {
+            return Err(plain(e));
+        }
+    };
+    Ok(a *% b)
+}
+
+// Ordered sets and maps
+
+impl Key for Edge {
+    spec fn le(a: Edge, b: Edge) -> bool {
+        a.from < b.from || (a.from == b.from && a.to <= b.to)
+    }
+    fn at_most(&self, other: &Edge) -> bool {
+        self.from < other.from || (self.from == other.from && self.to <= other.to)
+    }
+    lemma le_total(a: Edge, b: Edge) {}
+    lemma le_trans(a: Edge, b: Edge, c: Edge) {}
+}
+
+/// Count each word. `keys` stays sorted and `counts[i]` belongs to `keys[i]`.
+fn tally(words: &[u64], keys: &mut Vec<u64>, counts: &mut Vec<u64>) -> Result<(), Error>
+    uses alloc
+    requires run(keys@, 0, keys.len())
+    ensures run(keys@, 0, keys.len())
+{
+    for i in 0..words.len()
+        invariant run(keys@, 0, keys.len())
+    {
+        let slot = insert(&mut keys, words[i])?;
+        match slot {
+            Slot::Found(k) => {
+                if k < counts.len() {
+                    counts[k] = counts[k] +% 1;
+                }
+            }
+            Slot::Added(k) => {
+                if k <= counts.len() {
+                    insert_at(&mut counts, k, 1u64)?;
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+// Big integers
+
+struct Term {
+    scale: BigInt,
+    parts: Vec<BigInt>,
+}
+
+fn value(terms: &[Term]) -> BigInt {
+    let mut s: BigInt = 0BigInt;
+    for i in 0..terms.len() {
+        for j in 0..terms[i].parts.len() {
+            s = s + terms[i].parts[j] * terms[i].scale;
+        }
+    }
+    s
+}
+
+fn checks(r: &mut Report) -> Result<(), Error>
+    uses io, alloc
+{
+    let all = many(4)?;
+    r.expect("cells", cells(&all) == 6);
+    let rows = triangle(4)?;
+    r.expect("triangle", rows.len() == 4);
+    let mut s = series("abc", 3)?;
+    add_bias(&mut s, 10);
+    let ys = take_ys(&mut s);
+    r.expect("add_bias", ys.len() == 3 && shows(&ys, "13 14 15 ")?);
+    r.expect("take_ys", s.ys.len() == 0);
+
+    let a: [i64; 6] = [1, 2, 3, 4, 5, 6];
+    let x: [i64; 3] = [1, 0, -1];
+    let mut y: [i64; 2] = [0, 0];
+    apply(&a, 2, 3, &x, &mut y);
+    r.expect("apply", y == [-2, -2]);
+    r.expect("cell", cell(&a, 2, 3, 1, 0) == 4);
+    let mut b: [i64; 6] = [1, 2, 3, 4, 5, 6];
+    swap_rows(&mut b, 2, 3, 0, 1);
+    r.expect("swap_rows", b == [4, 5, 6, 1, 2, 3]);
+    add_row(&mut b, 2, 3, 0, 1);
+    r.expect("add_row", b == [5, 7, 9, 1, 2, 3]);
+    let m = Matrix { data: ml_vec::copied(&a)?, rows: 2, cols: 3 };
+    let t = transposed(&m)?;
+    r.expect("transposed", t.rows == 3 && t.cols == 2 && shows(&t.data, "1 4 2 5 3 6 ")?);
+
+    let values: [i64; 4] = [10, 20, 30, 40];
+    let keys: [u64; 4] = [3, 1, 2, 1];
+    let sorted = sorted_by(&values, &keys)?;
+    r.expect("sorted_by", shows(&sorted, "20 40 30 10 ")?);
+
+    let mut nodes: Vec<Node> = vec_new();
+    push(&mut nodes, Node::Leaf(4))?;
+    push(&mut nodes, Node::Split { column: 0, at: 10 })?;
+    push(&mut nodes, Node::Table(ml_vec::copied(&x)?))?;
+    r.expect("weigh", weigh(&nodes, &x) == 7);
+    let mut n = Node::Leaf(4);
+    grow(&mut n);
+    let five = match n {
+        Node::Leaf(v) => v == 5,
+        _ => false,
+    };
+    r.expect("grow", five);
+
+    let leaf = boxed(Tree { left: None, right: None, value: 3 })?;
+    let tree = Tree { left: leaf, right: None, value: 4 };
+    r.expect("sum", sum(&tree, 9) == 7 && sum(&tree, 1) == 4);
+
+    let mut teacher = Recorder { seen: vec_new() };
+    let answers = collect(&mut teacher, 5)?;
+    r.expect("collect", answers.len() == 5 && teacher.seen.len() == 5);
+
+    let mask: u64 = 3;
+    let named: Shade = low;
+    let captured: Shade = move |x: u64| -> u8
+        ensures result < 16
+    {
+        ((x ^ mask) % 16) as u8
+    };
+    let mut counts = filled(16, 0u64)?;
+    let xs: [u64; 3] = [1, 17, 3];
+    if counts.len() == 16 {
+        shades(&named, &xs, &mut counts);
+        shades(&captured, &xs, &mut counts);
+        if counts.len() == 16 {
+            r.expect(
+                "shades",
+                counts[1] == 2 && counts[2] == 2 && counts[3] == 1 && counts[0] == 1,
+            );
+        }
+    }
+
+    match area(65, "2") {
+        Ok(_) => r.expect("failure", false),
+        Err(e) => r.expect("failure", equal(&e.text, "width above 64: 65")),
+    }
+    match area(6, "x") {
+        Ok(_) => r.expect("plain", false),
+        Err(e) => r.expect("plain", e.kind == Error::Format(0) && e.text.len() == 0),
+    }
+
+    let words: [u64; 6] = [7, 3, 7, 9, 3, 7];
+    let mut names: Vec<u64> = vec_new();
+    let mut tallies: Vec<u64> = vec_new();
+    tally(&words, &mut names, &mut tallies)?;
+    let ok = lists(&names, "3 7 9 ")? && lists(&tallies, "2 3 1 ")?;
+    r.expect("tally", ok);
+    let mut edges: Vec<Edge> = vec_new();
+    insert(&mut edges, Edge { from: 2, to: 1 })?;
+    insert(&mut edges, Edge { from: 1, to: 7 })?;
+    let slot = insert(&mut edges, Edge { from: 1, to: 3 })?;
+    r.expect("edges", slot == Slot::Added(0) && edges.len() == 3);
+
+    let mut parts: Vec<BigInt> = vec_new();
+    push(&mut parts, 1000000000000000000000BigInt)?;
+    push(&mut parts, -1BigInt)?;
+    let mut terms: Vec<Term> = vec_new();
+    push(&mut terms, Term { scale: 1000BigInt, parts: parts })?;
+    r.expect("value", value(&terms) == 999999999999999999999000BigInt);
+    r.expect("big from machine", (percent(1, 3) as BigInt) == 33BigInt);
+    Ok(())
+}
+
+/// Whether `v` prints as `text`, with a space after each value.
+fn lists(v: &[u64], text: &[u8]) -> Result<bool, Error>
+    uses alloc
+{
+    let mut b = Buffer::new();
+    for i in 0..v.len() {
+        b.uint(v[i]);
+        b.byte(32);
+    }
+    let bytes = b.finish()?;
+    Ok(equal(&bytes, &text))
+}
+
+fn shows(v: &[i64], text: &[u8]) -> Result<bool, Error>
+    uses alloc
+{
+    let mut b = Buffer::new();
+    for i in 0..v.len() {
+        b.sint(v[i]);
+        b.byte(32);
+    }
+    let bytes = b.finish()?;
+    Ok(equal(&bytes, &text))
+}

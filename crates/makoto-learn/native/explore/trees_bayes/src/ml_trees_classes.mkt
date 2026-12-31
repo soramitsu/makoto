@@ -1,0 +1,164 @@
+use ml_exp::exp;
+use ml_log::ln;
+use ml_matrix::{assemble, is_valid};
+use ml_real::{INFINITY, is_finite};
+use ml_trees_fixed::even_sum;
+use ml_trees_units::whole_weights;
+use ml_vec::{copied, filled, product, push, row_fits};
+
+pub fn all_known(x: &Matrix) -> bool {
+    for i in 0..x.data.len() {
+        if !is_finite(x.data[i]) {
+            return false;
+        }
+    }
+    true
+}
+
+fn labels_below(labels: &[usize], classes: usize) -> bool {
+    for i in 0..labels.len() {
+        if labels[i] >= classes {
+            return false;
+        }
+    }
+    true
+}
+
+pub fn check(x: &Matrix, labels: &[usize], classes: usize, weights: &[f64]) -> Result<(), Error> {
+    if !is_valid(&x) || labels.len() != x.rows {
+        return Err(Error::Shape);
+    }
+    let units = whole_weights(&weights, x.rows)?;
+    if x.cols == 0 || !all_known(&x) || !labels_below(&labels, classes) {
+        return Err(Error::Domain);
+    }
+    Ok(())
+}
+
+pub fn table(rows: usize, cols: usize) -> Result<Vec<f64>, Error> {
+    let Some(n) = product(rows, cols) else {
+        return Err(Error::Limit);
+    };
+    let v = filled(n, 0.0)?;
+    Ok(v)
+}
+
+pub fn members(labels: &[usize], weights: &[f64], k: usize) -> Result<Vec<usize>, Error> {
+    let mut out: Vec<usize> = vec_new();
+    for i in 0..labels.len() {
+        if labels[i] == k && (i >= weights.len() || weights[i] > 0.0) {
+            push(&mut out, i)?;
+        }
+    }
+    Ok(out)
+}
+
+fn put_weights(weights: &[f64], rows: &[usize], out: &mut [f64])
+    ensures out.len() == old(out).len()
+{
+    for i in 0..out.len()
+        invariant out.len() == old(out).len()
+    {
+        if i < rows.len() {
+            out[i] = if rows[i] < weights.len() { weights[rows[i]] } else { 1.0 };
+        }
+    }
+}
+
+pub fn weights_at(weights: &[f64], rows: &[usize]) -> Result<Vec<f64>, Error> {
+    let mut out = filled(rows.len(), 0.0)?;
+    put_weights(&weights, &rows, &mut out);
+    Ok(out)
+}
+
+fn put_values(x: &Matrix, j: usize, rows: &[usize], out: &mut [f64])
+    ensures out.len() == old(out).len()
+{
+    for i in 0..out.len()
+        invariant out.len() == old(out).len()
+    {
+        if i < rows.len() {
+            let at = (rows[i] as u128) * (x.cols as u128) + (j as u128);
+            if at < x.data.len() as u128 {
+                out[i] = x.data[at as usize];
+            }
+        }
+    }
+}
+
+pub fn column_at(x: &Matrix, j: usize, rows: &[usize]) -> Result<Vec<f64>, Error> {
+    let mut out = filled(rows.len(), 0.0)?;
+    put_values(&x, j, &rows, &mut out);
+    Ok(out)
+}
+
+pub fn log_shares(labels: &[usize], classes: usize, weights: &[f64]) -> Result<Vec<f64>, Error> {
+    let mut sums: Vec<f64> = vec_new();
+    for k in 0..classes {
+        let rows = members(&labels, &weights, k)?;
+        let w = weights_at(&weights, &rows)?;
+        push(&mut sums, even_sum(&w))?;
+    }
+    logs_of(&sums)
+}
+
+/// The logarithms of the shares in the sum.
+fn logs_of(sums: &[f64]) -> Result<Vec<f64>, Error>
+    uses alloc
+{
+    let all = even_sum(&sums);
+    let mut out: Vec<f64> = vec_new();
+    for k in 0..sums.len() {
+        push(&mut out, if sums[k] > 0.0 { ln(sums[k] / all) } else { -INFINITY })?;
+    }
+    Ok(out)
+}
+
+/// Turn one row of scores into probabilities.
+fn soften(s: &mut [f64])
+    ensures s.len() == old(s).len()
+{
+    let mut top = -INFINITY;
+    for k in 0..s.len() {
+        if s[k] > top {
+            top = s[k];
+        }
+    }
+    let mut all = 0.0;
+    for k in 0..s.len()
+        invariant s.len() == old(s).len()
+    {
+        let e = exp(s[k] - top);
+        s[k] = e;
+        all = all + e;
+    }
+    for k in 0..s.len()
+        invariant s.len() == old(s).len()
+    {
+        s[k] = s[k] / all;
+    }
+}
+
+fn soften_rows(s: &mut [f64], rows: usize, cols: usize)
+    requires s.len() == rows * cols
+    ensures s.len() == old(s).len()
+{
+    for i in 0..rows
+        invariant s.len() == rows * cols
+        invariant s.len() == old(s).len()
+    {
+        proof {
+            row_fits(i as int, rows as int, cols as int);
+        }
+        soften(&mut s[i * cols..i * cols + cols]);
+    }
+}
+
+pub fn probabilities(scores: &Matrix) -> Result<Matrix, Error> {
+    if !is_valid(&scores) {
+        return Err(Error::Shape);
+    }
+    let mut p = copied(&scores.data)?;
+    soften_rows(&mut p, scores.rows, scores.cols);
+    Ok(assemble(p, scores.rows, scores.cols))
+}

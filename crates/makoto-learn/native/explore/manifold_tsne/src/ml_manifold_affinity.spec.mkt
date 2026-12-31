@@ -1,0 +1,94 @@
+use ml_error::Error;
+use ml_matrix::Matrix;
+use ml_neighbors::{Links, Nearest};
+use ml_neighbors_metric::Metric;
+
+/// The affinities of t-SNE: how strongly the points of the data attract each other.
+///
+/// Point `i` gives point `j` at the distance `d_ij` the probability
+/// `p(j | i) = exp(-b_i d_ij^2) / sum_l exp(-b_i d_il^2)`, where `l` runs over the other points or
+/// over the nearest of them. The number `b_i` is `1 / (2 s_i^2)` for the usual bandwidth `s_i`. It
+/// is chosen so that the perplexity `exp(H_i)` of these probabilities, with the entropy
+/// `H_i = -sum_j p(j | i) ln p(j | i)`, has the value that was asked for. The affinity of a pair is
+/// `p_ij = (p(j | i) + p(i | j)) / (2 n)`. All affinities together add up to 1.
+
+/// The largest difference between the natural logarithms of the perplexity that was reached and
+/// the one asked for. The perplexity then has a relative error below 1.1e-10.
+pub const TOLERANCE: f64 = 1e-10;
+
+/// The bandwidth of one point.
+#[derive(Copy)]
+pub struct Bandwidth {
+    /// `b_i`. Infinite when only the nearest points count, and 0 when all are equally far.
+    pub beta: f64,
+    /// The perplexity that was reached.
+    pub perplexity: f64,
+    /// Whether that is the one asked for, within `TOLERANCE`.
+    pub matched: bool,
+}
+
+/// Find the bandwidth for the distances `ds` to the other points, and write the probabilities.
+///
+/// The squares enter as `(d - m) (d + m)` for the least distance `m`, which cancels in the
+/// quotient. The entropy falls as `b` grows, from the logarithm of the number of points to that
+/// of the number `c` of points at the distance `m`. Newton's method in `ln b` starts from 1 over
+/// the mean of these numbers. A step changes `b` at most by a factor of `e^2`, and one that would
+/// leave the interval known to hold the solution goes to its middle in `ln b`. At most 200 steps.
+///
+/// When `c` is not below the perplexity, no `b` gives it: the `c` nearest points share the
+/// probability equally, `b` is infinite and the perplexity `c`. When all distances are equal, the
+/// probabilities are equal and `b` is 0. The value of `b` is that for which the entropy was
+/// computed last, so the probabilities belong to it exactly.
+///
+/// Computed probabilities differ from those defined by the given `ds` and `beta` by at most
+/// `4 + 4 b (d - m) (d + m)` units in the last place, for results that are normal numbers.
+pub fn conditional(ds: &[f64], perplexity: f64, out: &mut [f64]) -> Bandwidth
+    requires out.len() == ds.len()
+    ensures out.len() == old(out).len();
+
+/// How the bandwidths came out.
+pub struct Bandwidths {
+    pub betas: Vec<f64>,
+    pub perplexities: Vec<f64>,
+    /// The number of points whose perplexity is not the one asked for.
+    pub unmatched: usize,
+}
+
+/// The perplexity that `n` points are given when `asked` is wanted: `asked`, but at most
+/// `(n + 1) / 3`, so that there are about three times as many other points as it says, and at
+/// least 1.
+pub fn usable_perplexity(asked: f64, n: usize) -> f64;
+
+/// Affinities between all pairs.
+pub struct Dense {
+    /// Symmetric to the bit, with zeros on the diagonal.
+    pub p: Matrix,
+    pub widths: Bandwidths,
+}
+
+/// Affinities in which each point sees its nearest others only.
+pub struct Sparse {
+    /// Symmetric to the bit: `(i, j)` is there when either point is among the nearest of the
+    /// other. The weights are the affinities.
+    pub p: Links,
+    pub widths: Bandwidths,
+    /// The number of others that each point sees.
+    pub neighbours: usize,
+}
+
+/// The largest number of points for `dense`, 2^14. The table then takes 2 GiB.
+pub const MOST: usize = 16384;
+
+/// The affinities between all rows of `x`. `Error::Domain` when the metric refuses a row or the
+/// square of a distance overflows, and `Error::Limit` for more than 2^14 rows.
+pub fn dense(x: &Matrix, metric: &Metric, perplexity: f64) -> Result<Dense, Error>
+    uses alloc;
+
+/// The affinities among the nearest points of each row: three times the perplexity, rounded up,
+/// or all others when there are fewer.
+pub fn sparse(x: &Matrix, metric: &Metric, perplexity: f64) -> Result<Sparse, Error>
+    uses alloc;
+
+/// The same from lists of the nearest points of each of `near.rows` points without itself.
+pub fn sparse_from(near: &Nearest, perplexity: f64) -> Result<Sparse, Error>
+    uses alloc;

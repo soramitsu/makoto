@@ -1,0 +1,63 @@
+use ml_error::Error;
+use ml_impute_design::Design;
+use ml_matrix::Matrix;
+
+/// One step of the chain: draw values for the holes of one column, given all other columns.
+
+/// How a column is modelled.
+#[derive(Copy)]
+pub enum Method {
+    /// For numbers. Linear regression with drawn coefficients and a normal error (`ml_impute_linear`). The
+    /// values can lie outside the range of the data.
+    Linear,
+    /// For numbers. The value of one of this many rows with the nearest predictions (`ml_impute_match`). The
+    /// predictions are those of the least squares estimates for the rows that have the column, and those of drawn
+    /// coefficients for the holes.
+    Matching(usize),
+    /// For classes. Multinomial logistic regression with drawn coefficients (`ml_impute_classes`).
+    Logistic,
+    /// For both. A random observed value, which ignores the other columns.
+    Random,
+}
+
+/// The random numbers of a step. Those that its method does not need can have any value.
+pub struct Draws {
+    /// For the variance of `Linear` and `Matching`, above 0 and below 1.
+    pub chance: f64,
+    /// Independent normal numbers for the coefficients: one for each predictor, and for `Logistic` one for
+    /// each predictor and class.
+    pub normals: Vec<f64>,
+    /// For each hole a normal number for `Linear`, and otherwise a uniform one, from 0 up to but not
+    /// including 1. `Random` takes the value `floor(first n)` of the `n` observed ones.
+    pub first: Vec<f64>,
+    /// For each hole a second uniform number, for `Matching`.
+    pub second: Vec<f64>,
+}
+
+/// The rows of a column, by whether they have it.
+pub struct Split {
+    pub present: Vec<usize>,
+    pub absent: Vec<usize>,
+    /// The values in the rows of `present`.
+    pub values: Vec<f64>,
+}
+
+/// The values for the holes of column `j` of the table, in the order of `s.absent`.
+///
+/// `d` has the current values of all columns and `g` its products over all rows. `predictors` are the columns of
+/// the design to use, the first of them 0 for the intercept. `Error::Domain` for a method that does not suit the
+/// column, and for a linear regression with no more rows than independent predictors.
+pub fn step(
+    d: &Design,
+    g: &Matrix,
+    predictors: &[usize],
+    j: usize,
+    s: &Split,
+    method: Method,
+    w: &Draws,
+) -> Result<Vec<f64>, Error>
+    uses alloc
+    ensures match result {
+        Ok(v) => v.len() == s.absent.len(),
+        Err(_) => true,
+    };

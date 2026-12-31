@@ -1,0 +1,94 @@
+// `crowd` repeats how `draw_crowd` of `ml_plot_bars` moves points beside each other, as commit efc626ac left it.
+
+use ml_plot_contour::{Lines, level_lines, level_regions};
+use ml_plot_model::Kind;
+use ml_plot_scale::place;
+use ml_plot_stage::{laid, visible, x_at, y_at};
+use ml_plot_swarm::{scattered, swarmed};
+use ml_real::{INFINITY, max};
+use ml_vec::push;
+
+pub fn crowd(m: &Mark, on: &Stage, size: f64) -> Result<Vec<f64>, Error> {
+    let a = x_at(&on, m.at) + on.shift;
+    let n = m.y.len();
+    let mut heights: Vec<f64> = vec_new();
+    for i in 0..n {
+        let b = y_at(&on, m.y[i]);
+        push(&mut heights, if visible(&on, laid(&on, a, b)) { b } else { 0.0 / 0.0 })?;
+    }
+    let most = max(on.room / 2.0 - size, size / 2.0);
+    match m.kind {
+        Kind::Swarm => swarmed(&heights, 1.05 * size, most),
+        _ => scattered(n, 0.7 * most),
+    }
+}
+
+fn value_at(xs: &[f64], i: usize) -> f64 {
+    if i < xs.len() { xs[i] } else { 0.0 / 0.0 }
+}
+
+/// The value between the elements of `at` at a position with a fraction.
+fn between(at: &[f64], x: f64) -> f64 {
+    let i: usize = x as% usize;
+    let part = x - f64_floor(x);
+    let a = value_at(&at, i);
+    if part == 0.0 { a } else { a + part * (value_at(&at, i +% 1) - a) }
+}
+
+pub fn traces(m: &Mark, on: &Stage) -> Result<Traces, Error> {
+    let mut out = Traces { a: vec_new(), b: vec_new(), ends: vec_new(), levels: vec_new() };
+    if m.cols != m.x.len() || ml_vec::product(m.y.len(), m.x.len()) != Some(m.z.len()) {
+        return Err(Error::Shape);
+    }
+    let mut a: Vec<f64> = vec_new();
+    for i in 0..m.x.len() {
+        push(&mut a, place(&on.x, m.x[i]))?;
+    }
+    let mut b: Vec<f64> = vec_new();
+    for i in 0..m.y.len() {
+        push(&mut b, place(&on.y, m.y[i]))?;
+    }
+    if m.kind == Kind::Regions {
+        let whole = level_regions(&m.z, m.y.len(), m.x.len(), -INFINITY)?;
+        add(&mut out, &whole, &a, &b, 0, false)?;
+        for i in 0..m.u.len() {
+            let some = level_regions(&m.z, m.y.len(), m.x.len(), m.u[i])?;
+            add(&mut out, &some, &a, &b, i +% 1, false)?;
+        }
+        return Ok(out);
+    }
+    for i in 0..m.u.len() {
+        let some = level_lines(&m.z, m.y.len(), m.x.len(), m.u[i])?;
+        add(&mut out, &some, &a, &b, i, true)?;
+    }
+    Ok(out)
+}
+
+/// Add the lines of a level, with the places of the columns and the rows of the grid.
+fn add(t: &mut Traces, lines: &Lines, a: &[f64], b: &[f64], level: usize, joined: bool) -> Result<
+    (),
+    Error,
+>
+    uses alloc
+{
+    let mut from: usize = 0;
+    for i in 0..lines.ends.len() {
+        let to = lines.ends[i];
+        if from > to || to > lines.points.len() {
+            return Err(Error::Shape);
+        }
+        for k in from..to {
+            push(&mut t.a, between(&a, lines.points[k].x))?;
+            push(&mut t.b, between(&b, lines.points[k].y))?;
+        }
+        if joined && from < to && i < lines.closed.len() && lines.closed[i] {
+            push(&mut t.a, between(&a, lines.points[from].x))?;
+            push(&mut t.b, between(&b, lines.points[from].y))?;
+        }
+        let n = t.a.len();
+        push(&mut t.ends, n as% f64)?;
+        push(&mut t.levels, level as% f64)?;
+        from = to;
+    }
+    Ok(())
+}

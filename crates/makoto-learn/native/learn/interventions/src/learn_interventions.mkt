@@ -1,0 +1,354 @@
+use learn_failure::{hushed, made, plain, put, refuse};
+
+pub fn limit(width: u32) -> u64 {
+    if width == 0 || width > 64 {
+        return 0;
+    }
+    if width == 64 {
+        return u64::MAX;
+    }
+    u64::MAX >> (64 - width)
+}
+
+impl Tape {
+    fn next(&mut self) -> Result<u64, Failure>
+        uses alloc
+    {
+        if self.at >= self.answers.len() {
+            return Err(missing(self.learner));
+        }
+        let y: u64 = self.answers[self.at];
+        self.at = self.at + 1;
+        Ok(y)
+    }
+}
+
+impl Teacher for Tape {
+    fn answer(&mut self, row: &[u64]) -> Result<u64, Failure>
+        uses io, alloc
+    {
+        let y = self.next();
+        match y {
+            Ok(v) => Ok(v),
+            Err(f) => Err(hushed(f)),
+        }
+    }
+}
+
+impl Teacher for Always {
+    fn answer(&mut self, row: &[u64]) -> Result<u64, Failure>
+        uses io, alloc
+    {
+        Ok(self.answer)
+    }
+}
+
+impl Monitor for Count {
+    fn before(&mut self) -> Result<(), Failure>
+        uses io, alloc
+    {
+        self.calls = self.calls +% 1;
+        Ok(())
+    }
+
+    fn after(&mut self, row: &[u64], y: u64) -> Result<i128, Failure>
+        uses io, alloc
+    {
+        Ok(y as i128)
+    }
+}
+
+impl Log {
+    fn record(&mut self, y: u64) -> Result<i128, Failure>
+        uses alloc
+    {
+        if y > self.most {
+            return Err(wide(self.learner));
+        }
+        put(&mut self.answers, y)?;
+        Ok(y as i128)
+    }
+}
+
+/// The refusal of a question that has no recorded answer.
+fn missing(learner: Learner) -> Failure
+    uses alloc
+{
+    match learner {
+        Learner::Memory => refuse(Error::Limit, "unexpected field intervention"),
+        _ => refuse(Error::Limit, "unexpected intervention during replay"),
+    }
+}
+
+/// The refusal of a question beyond the budget.
+fn spent(learner: Learner) -> Failure
+    uses alloc
+{
+    match learner {
+        Learner::Program => refuse(
+            Error::Limit,
+            "induction exceeded the additional teacher query budget",
+        ),
+        Learner::Memory => refuse(Error::Limit, "response memory exceeded the field query budget"),
+        Learner::Representation => refuse(
+            Error::Limit,
+            "numeric discovery exceeded the additional teacher query budget",
+        ),
+    }
+}
+
+/// The refusal of an answer that the declared result cannot hold.
+fn wide(learner: Learner) -> Failure
+    uses alloc
+{
+    match learner {
+        Learner::Memory => refuse(Error::Domain, "response exceeds result width"),
+        _ => refuse(Error::Domain, "intervention exceeded the result type"),
+    }
+}
+
+impl Monitor for Log {
+    fn before(&mut self) -> Result<(), Failure>
+        uses io, alloc
+    {
+        if self.answers.len() >= QUERIES {
+            return Err(hushed(spent(self.learner)));
+        }
+        Ok(())
+    }
+
+    fn after(&mut self, row: &[u64], y: u64) -> Result<i128, Failure>
+        uses io, alloc
+    {
+        let x = self.record(y);
+        match x {
+            Ok(v) => Ok(v),
+            Err(f) => Err(hushed(f)),
+        }
+    }
+}
+
+pub fn ask<T: Teacher, M: Monitor>(teacher: &mut T, monitor: &mut M, row: &[u64]) -> Result<
+    i128,
+    Failure,
+> {
+    let ready = monitor.before();
+    match ready {
+        Ok(_) => {}
+        Err(f) => {
+            return Err(hushed(f));
+        }
+    }
+    let answer = teacher.answer(&row);
+    match answer {
+        Ok(y) => monitor.after(&row, y),
+        Err(f) => Err(hushed(f)),
+    }
+}
+
+pub fn sound(rows: &[Vec<u64>], widths: &[u32], labels: &[u64], output: u32) -> bool {
+    if rows.len() < 2 || rows.len() != labels.len() || widths.len() == 0 {
+        return false;
+    }
+    if output < 1 || output > 64 || !below(&labels, limit(output)) {
+        return false;
+    }
+    for j in 0..widths.len() {
+        if widths[j] < 1 || widths[j] > 64 {
+            return false;
+        }
+    }
+    for i in 0..rows.len() {
+        if !holds(&rows[i], &widths) {
+            return false;
+        }
+    }
+    true
+}
+
+fn below(labels: &[u64], most: u64) -> bool {
+    for i in 0..labels.len() {
+        if labels[i] > most {
+            return false;
+        }
+    }
+    true
+}
+
+/// Whether a row has one value of the right width for every field.
+fn holds(row: &[u64], widths: &[u32]) -> bool {
+    if row.len() != widths.len() {
+        return false;
+    }
+    for j in 0..row.len() {
+        if row[j] > limit(widths[j]) {
+            return false;
+        }
+    }
+    true
+}
+
+pub fn support<T: Teacher, M: Monitor>(
+    rows: &[Vec<u64>],
+    labels: &[u64],
+    origin: i128,
+    teacher: &mut T,
+    monitor: &mut M,
+) -> Result<Vec<usize>, Failure> {
+    if rows.len() == 0 || rows.len() != labels.len() {
+        return Err(plain(Error::Shape));
+    }
+    let width: usize = rows[0].len();
+    let mut active = made(width, false)?;
+    let mut probe = made(width, 0u64)?;
+    search(&rows, &labels, origin, &mut active, &mut probe, &mut teacher, &mut monitor)?;
+    marked(&active)
+}
+
+/// The positions of the marks, in increasing order.
+fn marked(active: &[bool]) -> Result<Vec<usize>, Failure>
+    uses alloc
+{
+    let mut fields: Vec<usize> = vec_new();
+    for j in 0..active.len() {
+        if active[j] {
+            put(&mut fields, j)?;
+        }
+    }
+    Ok(fields)
+}
+
+/// Mark the active fields. Adding a coordinate can expose previously cancelling effects, so the
+/// rows are visited again until a visit adds nothing.
+fn search<T: Teacher, M: Monitor>(
+    rows: &[Vec<u64>],
+    labels: &[u64],
+    origin: i128,
+    active: &mut [bool],
+    probe: &mut [u64],
+    teacher: &mut T,
+    monitor: &mut M,
+) -> Result<(), Failure>
+    uses io, alloc
+    requires rows.len() == labels.len() && probe.len() == active.len()
+{
+    let mut count: usize = 0;
+    // Each visit but the last adds a field.
+    for visit in 0..=active.len() {
+        let mut grew = false;
+        for i in 0..rows.len() {
+            if rows[i].len() != active.len() {
+                return Err(plain(Error::Shape));
+            }
+            for tries in 0..=active.len() {
+                let added = isolate(
+                    &rows[i],
+                    labels[i],
+                    origin,
+                    count == 0,
+                    &mut active,
+                    &mut probe,
+                    &mut teacher,
+                    &mut monitor,
+                )?;
+                if !added {
+                    break;
+                }
+                grew = true;
+                count = count +% 1;
+            }
+        }
+        if !grew || count == active.len() {
+            return Ok(());
+        }
+    }
+    Ok(())
+}
+
+/// Find one further field that changes the answer for `row`. The result is false when the row
+/// projected onto the active fields already has the row's label.
+fn isolate<T: Teacher, M: Monitor>(
+    row: &[u64],
+    label: u64,
+    origin: i128,
+    none: bool,
+    active: &mut [bool],
+    probe: &mut [u64],
+    teacher: &mut T,
+    monitor: &mut M,
+) -> Result<bool, Failure>
+    uses io, alloc
+    requires row.len() == active.len() && probe.len() == active.len()
+{
+    project(&row, &active, &mut probe);
+    if same(&probe, &row) {
+        return Ok(false);
+    }
+    let mut left: i128 = origin;
+    if !none {
+        left = ask(&mut teacher, &mut monitor, &probe)?;
+    }
+    if left == label as i128 {
+        return Ok(false);
+    }
+    let mut lo: usize = 0;
+    let mut hi: usize = row.len();
+    while hi - lo > 1
+        invariant lo <= hi && hi <= row.len()
+        invariant probe.len() == row.len() && active.len() == row.len()
+        decreases hi - lo
+    {
+        let mid: usize = lo + (hi - lo) / 2;
+        restore(&row, &mut probe, lo, mid);
+        let value = ask(&mut teacher, &mut monitor, &probe)?;
+        if value == left {
+            lo = mid;
+        } else {
+            erase(&active, &mut probe, lo, mid);
+            hi = mid;
+        }
+    }
+    if lo >= row.len() || active[lo] || row[lo] == 0 {
+        return Err(refuse(Error::Domain, "inconsistent scalar intervention"));
+    }
+    active[lo] = true;
+    Ok(true)
+}
+
+/// The row with zeros outside the active fields.
+fn project(row: &[u64], active: &[bool], probe: &mut [u64])
+    requires row.len() == probe.len() && active.len() == probe.len()
+{
+    for j in 0..probe.len() {
+        probe[j] = if active[j] { row[j] } else { 0 };
+    }
+}
+
+fn same(a: &[u64], b: &[u64]) -> bool
+    requires a.len() == b.len()
+{
+    for j in 0..a.len() {
+        if a[j] != b[j] {
+            return false;
+        }
+    }
+    true
+}
+
+fn restore(row: &[u64], probe: &mut [u64], lo: usize, hi: usize)
+    requires lo <= hi && hi <= row.len() && row.len() == probe.len()
+{
+    for j in lo..hi {
+        probe[j] = row[j];
+    }
+}
+
+fn erase(active: &[bool], probe: &mut [u64], lo: usize, hi: usize)
+    requires lo <= hi && hi <= active.len() && active.len() == probe.len()
+{
+    for j in lo..hi {
+        if !active[j] {
+            probe[j] = 0;
+        }
+    }
+}

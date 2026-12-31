@@ -1,0 +1,126 @@
+use ml_buffer::Buffer;
+use ml_float_format::coordinate;
+use ml_geometry::{Affine, Point, apply, compose, unmoved};
+use ml_label::{Anchor, Glyph, Span};
+use ml_paint::{Rgba, Style};
+use ml_path::Verb;
+use ml_scene::{Device, Group, Image, Page, Text, play};
+use ml_vec::{pop, push};
+
+struct List {
+    out: Buffer,
+    letters: Buffer,
+    size: f64,
+    now: Affine,
+    outer: Vec<Affine>,
+}
+
+pub fn labels(scene: &Scene) -> Result<Vec<u8>, Error> {
+    let mut list = List {
+        out: Buffer::new(),
+        letters: Buffer::new(),
+        size: 0.0,
+        now: unmoved(),
+        outer: vec_new(),
+    };
+    play(&scene, &mut list)?;
+    let lines = mem_replace(&mut list.out, Buffer::new());
+    lines.finish()
+}
+
+impl List {
+    fn put(&mut self, x: f64)
+        uses alloc
+    {
+        coordinate(&mut self.out, f64_to_bits(x), 4);
+        self.out.byte(32);
+    }
+}
+
+impl Device for List {
+    fn start(&mut self, page: &Page, title: &[u8], about: &[u8])
+        uses alloc
+    {}
+
+    fn symbol(&mut self, index: usize, verbs: &[Verb], points: &[Point])
+        uses alloc
+    {}
+
+    fn path(&mut self, item: usize, style: &Style, verbs: &[Verb], points: &[Point])
+        uses alloc
+    {}
+
+    fn marks(
+        &mut self,
+        item: usize,
+        symbol: usize,
+        style: &Style,
+        at: &[Point],
+        sizes: &[f64],
+        colors: &[Rgba],
+    )
+        uses alloc
+    {}
+
+    fn image(&mut self, item: usize, image: &Image, samples: &[u8])
+        uses alloc
+    {}
+
+    fn text(&mut self, item: usize, text: &Text)
+        uses alloc
+    {
+        self.letters = Buffer::new();
+        self.size = 0.0;
+    }
+
+    fn span(&mut self, text: &Text, span: &Span, glyphs: &[Glyph], letters: &[u8])
+        uses alloc
+    {
+        self.letters.text(&letters);
+        if span.size > self.size {
+            self.size = span.size;
+        }
+    }
+
+    fn end_text(&mut self, text: &Text)
+        uses alloc
+    {
+        let at = apply(self.now, text.at);
+        self.put(at.x);
+        self.put(at.y);
+        self.put(
+            match text.anchor {
+                Anchor::Left => 0.0,
+                Anchor::Center => 0.5,
+                Anchor::Right => 1.0,
+            },
+        );
+        self.put(text.turn.cos);
+        self.put(text.turn.sin);
+        self.put(text.width);
+        let size = self.size;
+        self.put(size);
+        self.out.text(&self.letters.data);
+        self.out.byte(10);
+    }
+
+    fn group(&mut self, item: usize, group: &Group, verbs: &[Verb], points: &[Point])
+        uses alloc
+    {
+        let done = push(&mut self.outer, self.now);
+        self.now = compose(group.transform, self.now);
+    }
+
+    fn end_group(&mut self, group: &Group)
+        uses alloc
+    {
+        let last = pop(&mut self.outer);
+        if let Some(m) = last {
+            self.now = m;
+        }
+    }
+
+    fn finish(&mut self, page: &Page)
+        uses alloc
+    {}
+}

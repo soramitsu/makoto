@@ -1,0 +1,90 @@
+use ml_error::Error;
+use ml_matrix::{Matrix, shaped};
+use ml_random::Rng;
+
+/// What the embeddings of this family share: the record of a result, the starting
+/// configurations, and the tests of an argument.
+///
+/// An embedding gives each row of a table a place in a few dimensions. Every routine takes the
+/// observations as rows and returns the places as rows in the same order.
+
+/// The outcome of a method.
+pub struct Embedding {
+    /// A row for each embedded observation and a column for each axis.
+    pub points: Matrix,
+    /// The objective of the method at the iterations in `recorded`. Empty for a method that
+    /// solves an eigenvalue problem.
+    pub objective: Vec<f64>,
+    /// The numbers of the iterations after which `objective` was computed, 0 for the start.
+    pub recorded: Vec<usize>,
+    /// How many iterations were done.
+    pub iterations: usize,
+    /// Whether the test for convergence that the method states was met. When it was not,
+    /// `points` holds the last configuration.
+    pub converged: bool,
+}
+
+/// Where an iterative method begins.
+pub enum Start {
+    /// The principal components of the data, see `principal`.
+    Principal,
+    /// Normal numbers, see `random`.
+    Random,
+    /// These places, a row for each observation. They are taken as they are, without scaling.
+    Given(Matrix),
+}
+
+/// `Error::Shape` when the length of `x.data` does not fit its shape and `Error::Domain` for an
+/// infinity or a NaN.
+pub fn check(x: &Matrix) -> Result<(), Error>;
+
+/// The first `dims` principal components of the rows of `x`, scaled as a whole so that the
+/// standard deviation of the first one, with the divisor `n`, is `spread`.
+///
+/// 1. The column means are subtracted.
+/// 2. `ml_svd::decompose` gives the principal directions, with the sign rule of
+///    `ml_linalg::points_down`: the largest component of each direction is positive. When both
+///    sides of the table are above 500, `ml_svd_top::decompose` gives them instead, with the
+///    tolerance 1e-6 and at most 50 steps. That one draws from `r`.
+/// 3. Component `j` of a row is the product of the centred row with direction `j`. Equal rows
+///    therefore get equal places, to the bit.
+/// 4. A component that the data do not have is filled with normal numbers times `spread / 100`,
+///    row by row from `r`: those after the smaller side of the table, and those whose singular
+///    value is at most `ml_linalg::rank_tolerance` times the first. This lets a method leave a
+///    line. When all rows are equal, the first component is among them.
+///
+/// The errors are those of `check` and of the decomposition. No rows give no places.
+pub fn principal(x: &Matrix, dims: usize, spread: f64, r: &mut Rng) -> Result<Matrix, Error>
+    uses alloc
+    ensures match result {
+        Ok(y) => shaped(y, x.rows as int, dims as int),
+        Err(_) => true,
+    };
+
+/// `rows` places whose coordinates are normal numbers times `spread`, in the order in which
+/// `ml_draw::fill_normal` draws them, row by row.
+pub fn random(rows: usize, dims: usize, spread: f64, r: &mut Rng) -> Result<Matrix, Error>
+    uses alloc
+    ensures match result {
+        Ok(y) => shaped(y, rows as int, dims as int),
+        Err(_) => true,
+    };
+
+/// The configuration that `how` asks for. `Error::Shape` when given places have another shape
+/// than a row for each row of `x` and `dims` columns, and `Error::Domain` when one is not finite.
+pub fn begin(x: &Matrix, how: &Start, dims: usize, spread: f64, r: &mut Rng) -> Result<
+    Matrix,
+    Error,
+>
+    uses alloc
+    ensures match result {
+        Ok(y) => shaped(y, x.rows as int, dims as int),
+        Err(_) => true,
+    };
+
+/// Subtract the column means, `ml_matrix_columns::column_means`. No rows are left as they are.
+pub fn centred(y: &mut Matrix) -> Result<(), Error>
+    uses alloc
+    ensures y.rows == old(y).rows
+    ensures y.cols == old(y).cols
+    ensures y.data.len() == old(y).data.len();

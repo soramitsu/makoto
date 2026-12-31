@@ -1,0 +1,673 @@
+use ml_buffer::Buffer;
+use ml_charts_axis::{Column, Curve, column_of, curve_of, reach};
+use ml_charts_data::{drawn_rows, gathered, occurring};
+use ml_charts_density::{Account, account, flag_density, tell_density};
+use ml_charts_page::{
+    Hold,
+    Plot,
+    all_laid_out,
+    blank,
+    brief,
+    name_within,
+    note_width,
+    panels_that_fit,
+    tell_all,
+    write_at,
+};
+use ml_charts_spread::unfolded;
+use ml_charts_text::{count, counted, decimals};
+use ml_colormap::Map;
+use ml_plot::{Place, Share};
+use ml_plot_scale::Scale;
+use ml_plot_theme::{hue, page};
+use ml_shapes::Marker;
+use ml_real::{clamp, max};
+use ml_stats::present_pairs;
+use ml_stats_histogram::histogram_of_pairs_within;
+use ml_stats_pearson::pearson;
+use ml_vec::push;
+
+pub fn scatters_options() -> ScattersOptions {
+    ScattersOptions { theme: page(), most: 8, most_points: 20000, grow: true, stated: true }
+}
+
+/// All that the panels share.
+struct Grid {
+    columns: Vec<Column>,
+    /// The level of each row, all 0 without levels.
+    codes: Vec<usize>,
+    /// The rows whose points are drawn.
+    keep: Vec<bool>,
+    /// Whether counts take the place of points.
+    dense: bool,
+    levels: usize,
+    others: bool,
+    rows: usize,
+    shown: usize,
+}
+
+fn drawn_columns(xs: &[Numbers], k: usize) -> Result<Vec<Column>, Error>
+    uses alloc
+{
+    let rows = if xs.len() > 0 { xs[0].values.len() } else { 0 };
+    let mut out: Vec<Column> = vec_new();
+    for j in 0..xs.len() {
+        if xs[j].values.len() != rows {
+            return Err(Error::Shape);
+        }
+        if j < k {
+            push(&mut out, column_of(&xs[j])?)?;
+        }
+    }
+    Ok(out)
+}
+
+/// The most points of one panel.
+fn share_of(o: ScattersOptions, k: usize) -> usize {
+    let pairs = max(k as% f64 * (k as% f64 - 1.0) / 2.0, 1.0);
+    clamp(f64_floor(o.most_points as% f64 / pairs), 200.0, 4000.0) as% usize
+}
+
+fn grid_of(
+    xs: &[Numbers],
+    k: usize,
+    o: ScattersOptions,
+    codes: Vec<usize>,
+    levels: usize,
+) -> Result<Grid, Error>
+    uses alloc
+{
+    let columns = drawn_columns(&xs, k)?;
+    let rows = if xs.len() > 0 { xs[0].values.len() } else { 0 };
+    let most = share_of(o, k);
+    let many = rows > most;
+    let keep = drawn_rows(rows, most)?;
+    Ok(
+        Grid {
+            columns: columns,
+            codes: codes,
+            keep: keep,
+            dense: many && levels == 0,
+            levels: levels,
+            others: false,
+            rows: rows,
+            shown: if many { most } else { rows },
+        },
+    )
+}
+
+/// The page of a chart: as high as it is wide if it grows.
+fn page_of(o: ScattersOptions) -> Theme {
+    let mut t = o.theme;
+    if o.grow {
+        t.height = 0.96 * t.width;
+    }
+    t
+}
+
+/// How many of `n` variables are tried: not more than `most`, nor than have room for a panel with an axis.
+fn shown_of(n: usize, o: ScattersOptions) -> usize {
+    let t = page_of(o);
+    let across = panels_that_fit(&t, false);
+    let down = panels_that_fit(&t, true);
+    let mut k = if n > o.most { o.most } else { n };
+    k = if k > across { across } else { k };
+    if k > down { down } else { k }
+}
+
+pub fn scatters(xs: &[Numbers], o: ScattersOptions) -> Result<Figure, Error> {
+    let most = shown_of(xs.len(), o);
+    let names: Vec<Vec<u8>> = vec_new();
+    for less in 0..most {
+        let none: Vec<usize> = vec_new();
+        let g = grid_of(&xs, most -% less, o, none, 0)?;
+        let found = attempt(&xs, &g, &names, "", most -% less, o)?;
+        if let Some(f) = found {
+            return Ok(f);
+        }
+    }
+    let none: Vec<usize> = vec_new();
+    let g = grid_of(&xs, 0, o, none, 0)?;
+    empty(&xs, &g, "", o)
+}
+
+/// The figure of `k` variables, or nothing if the texts of so many panels have no room.
+fn attempt(
+    xs: &[Numbers],
+    g: &Grid,
+    names: &[Vec<u8>],
+    category: &[u8],
+    k: usize,
+    o: ScattersOptions,
+) -> Result<Option<Figure>, Error>
+    uses alloc
+{
+    let done = draw(&xs, &g, &names, &category, k, o);
+    match done {
+        Ok(f) => Ok(Some(f)),
+        Err(e) => if e == Error::Limit && k > 1 { Ok(None) } else { Err(e) },
+    }
+}
+
+fn empty(xs: &[Numbers], g: &Grid, category: &[u8], o: ScattersOptions) -> Result<Figure, Error>
+    uses alloc
+{
+    let mut f = Figure::new(page_of(o));
+    state(&mut f, &xs, &g, &category, 0, account(), o.stated);
+    blank(&mut f, "No variables");
+    Ok(f)
+}
+
+pub fn scatters_by(xs: &[Numbers], l: &Levels, o: ScattersOptions) -> Result<Figure, Error> {
+    let most = shown_of(xs.len(), o);
+    let there = occurring(&l)?;
+    let few = gathered(there, 6)?;
+    if xs.len() > 0 && xs[0].values.len() != few.codes.len() {
+        return Err(Error::Shape);
+    }
+    for less in 0..most {
+        let codes = ml_vec::copied(&few.codes)?;
+        let mut g = grid_of(&xs, most -% less, o, codes, few.names.len())?;
+        g.others = few.others > 0;
+        let found = attempt(&xs, &g, &few.names, &few.name, most -% less, o)?;
+        if let Some(f) = found {
+            return Ok(f);
+        }
+    }
+    let none: Vec<usize> = vec_new();
+    let g = grid_of(&xs, 0, o, none, 0)?;
+    empty(&xs, &g, &few.name, o)
+}
+
+fn draw(
+    xs: &[Numbers],
+    g: &Grid,
+    names: &[Vec<u8>],
+    category: &[u8],
+    k: usize,
+    o: ScattersOptions,
+) -> Result<Figure, Error>
+    uses alloc
+{
+    let mut f = Figure::new(page_of(o));
+    let mut a: Account = account();
+    f.panels(k, k);
+    f.share_x(Share::Grid);
+    f.share_y(Share::Grid);
+    for i in 0..k {
+        for j in 0..k {
+            frame(&mut f, &xs, &g.columns, i, j)?;
+        }
+    }
+    legend(&mut f, &g, &names, k);
+    for i in 0..k {
+        diagonal(&mut f, &g, &names, i, &mut a)?;
+        for j in 0..i {
+            below(&mut f, &g, &names, i, j)?;
+        }
+    }
+    // The heading takes a part of the page, so it comes before the places are read.
+    state(&mut f, &xs, &g, &category, k, a, o.stated);
+    let places = all_laid_out(&f)?;
+    for i in 0..k {
+        for j in 0..k {
+            let n: usize = i *% k +% j;
+            if j > i && n < places.len() {
+                above(&mut f, &g, &names, &places[n], i, j)?;
+            }
+        }
+    }
+    Ok(f)
+}
+
+/// The names of the levels right of the upper right panel, which has no point of its own.
+fn legend(f: &mut Figure, g: &Grid, names: &[Vec<u8>], k: usize)
+    uses alloc
+{
+    f.panel(0, k -% 1);
+    f.legend(Place::Beside);
+    let nowhere = [0.0 / 0.0];
+    for i in 0..names.len() {
+        series(&mut f, &g, &names, i);
+        f.scatter(&nowhere, &nowhere);
+    }
+}
+
+/// The axes of the panel in row `i` and column `j`.
+fn frame(f: &mut Figure, xs: &[Numbers], cs: &[Column], i: usize, j: usize) -> Result<(), Error>
+    uses alloc
+{
+    if i >= xs.len() || j >= xs.len() || i >= cs.len() || j >= cs.len() {
+        return Ok(());
+    }
+    f.panel(i, j);
+    f.legend(Place::Hidden);
+    let t = f.theme;
+    // The room of a panel, with the axes on the left and below, and the heading.
+    let around = 2.0 * t.margin + 4.0 * t.small + 2.0 * t.size;
+    let k = cs.len() as% f64;
+    let across = name_within(&xs[j].name, (t.width - around) / k - t.small, &t)?;
+    let up = name_within(&xs[i].name, (t.height - around - 1.5 * t.size) / k - t.small, &t)?;
+    f.x_label(&across);
+    f.y_label(&up);
+    if xs[j].dates {
+        f.x_scale(Scale::Date);
+    }
+    if xs[i].dates {
+        f.y_scale(Scale::Date);
+    }
+    if cs[j].log {
+        f.x_scale(Scale::Log);
+    }
+    if cs[i].log {
+        f.y_scale(Scale::Log);
+    }
+    let a = reach(&cs[j]);
+    let b = reach(&cs[i]);
+    f.x_range(a.low, a.high);
+    f.y_range(b.low, b.high);
+    Ok(())
+}
+
+/// The numbers of a column in the rows of a level, or in all rows for the level `levels`.
+fn of_level(c: &Column, g: &Grid, level: usize) -> Result<Vec<f64>, Error>
+    uses alloc
+{
+    let mut out: Vec<f64> = vec_new();
+    for i in 0..c.values.len() {
+        let own = level >= g.levels || (i < g.codes.len() && g.codes[i] == level);
+        if own && c.values[i] == c.values[i] {
+            push(&mut out, c.values[i])?;
+        }
+    }
+    Ok(out)
+}
+
+/// The densities of variable `i`, drawn from the lower end of its axis up to nine tenths.
+fn diagonal(f: &mut Figure, g: &Grid, names: &[Vec<u8>], i: usize, a: &mut Account) -> Result<
+    (),
+    Error,
+>
+    uses alloc
+{
+    if i >= g.columns.len() {
+        return Ok(());
+    }
+    f.panel(i, i);
+    let t = f.theme;
+    // An empty map in every row and column gives all panels the same frame, without a line at 0.
+    let ends = reach(&g.columns[i]);
+    let sides = [ends.low, ends.high];
+    let nothing = [0.0 / 0.0];
+    f.heat_on(&sides, &sides, &nothing);
+    f.map_range(0.0, 1.0);
+    f.no_bar();
+    let whole = of_level(&g.columns[i], &g, g.levels)?;
+    if g.levels == 0 {
+        let d = curve_of(&whole, &g.columns[i], whole.len(), &mut a)?;
+        let top = highest(&d.density, 0.0);
+        trace_curve(&mut f, &g.columns[i], &d.grid, &d.density, top)?;
+        if d.density.len() > 0 && top > 0.0 {
+            f.color(hue(&t, 0));
+        }
+        return Ok(());
+    }
+    let mut top: f64 = 0.0;
+    let mut each: Vec<Curve> = vec_new();
+    for k in 0..names.len() {
+        let own = of_level(&g.columns[i], &g, k)?;
+        let d = curve_of(&own, &g.columns[i], whole.len(), &mut a)?;
+        top = highest(&d.density, top);
+        push(&mut each, d)?;
+    }
+    for k in 0..names.len() {
+        if k < each.len() {
+            series(&mut f, &g, &names, k);
+            trace_curve(&mut f, &g.columns[i], &each[k].grid, &each[k].density, top)?;
+        }
+    }
+    Ok(())
+}
+
+fn series(f: &mut Figure, g: &Grid, names: &[Vec<u8>], k: usize)
+    uses alloc
+{
+    if k < names.len() {
+        f.series(&names[k]);
+        if g.others && k + 1 == names.len() {
+            let quiet = f.theme.quiet;
+            f.color(quiet);
+        }
+    }
+}
+
+fn highest(xs: &[f64], least: f64) -> f64 {
+    let mut top = least;
+    for i in 0..xs.len() {
+        top = max(top, xs[i]);
+    }
+    top
+}
+
+/// A density as a line over the lower end of the axis of the variable itself.
+fn trace_curve(f: &mut Figure, c: &Column, grid: &[f64], density: &[f64], top: f64) -> Result<
+    (),
+    Error,
+>
+    uses alloc
+{
+    if density.len() == 0 || !(top > 0.0) {
+        return Ok(());
+    }
+    let mut up: Vec<f64> = vec_new();
+    for i in 0..density.len() {
+        push(&mut up, c.low + 0.9 * (c.high - c.low) * density[i] / top)?;
+    }
+    let x = unfolded(&grid, c.log)?;
+    let y = unfolded(&up, c.log)?;
+    f.line(&x, &y);
+    Ok(())
+}
+
+/// Two columns in the rows of a level that have both numbers.
+struct Points {
+    x: Vec<f64>,
+    y: Vec<f64>,
+}
+
+fn is_kept(keep: &[bool], i: usize) -> bool {
+    i < keep.len() && keep[i]
+}
+
+/// `drawn` takes only the rows whose points are drawn.
+fn points_of(g: &Grid, x: &Column, y: &Column, level: usize, drawn: bool) -> Result<Points, Error>
+    uses alloc
+{
+    let mut p = Points { x: vec_new(), y: vec_new() };
+    for i in 0..x.values.len() {
+        let own = level >= g.levels || (i < g.codes.len() && g.codes[i] == level);
+        if own && i < y.values.len() && (!drawn || is_kept(&g.keep, i)) {
+            let a = x.values[i];
+            let b = y.values[i];
+            if a == a && b == b {
+                push(&mut p.x, a)?;
+                push(&mut p.y, b)?;
+            }
+        }
+    }
+    Ok(p)
+}
+
+/// The diameter and the weight of points where there are `n` in a panel.
+fn looks(f: &mut Figure, n: usize) {
+    let marker = f.theme.marker;
+    let share = f64_sqrt(f64_sqrt(40.0 / max(n as% f64, 40.0)));
+    f.size(max(0.75 * marker * share, 0.9));
+    f.fade(if n <= 150 { 0.9 } else { if n <= 800 { 0.65 } else { 0.45 } });
+}
+
+fn below(f: &mut Figure, g: &Grid, names: &[Vec<u8>], i: usize, j: usize) -> Result<(), Error>
+    uses alloc
+{
+    if i >= g.columns.len() || j >= g.columns.len() {
+        return Ok(());
+    }
+    f.panel(i, j);
+    let t = f.theme;
+    if g.dense {
+        return counts(&mut f, &g, i, j);
+    }
+    let log_x = g.columns[j].log;
+    let log_y = g.columns[i].log;
+    let levels = if g.levels == 0 { 1 } else { g.levels };
+    for k in 0..levels {
+        let p = points_of(&g, &g.columns[j], &g.columns[i], k, true)?;
+        if p.x.len() > 0 {
+            let u = unfolded(&p.x, log_x)?;
+            let v = unfolded(&p.y, log_y)?;
+            series(&mut f, &g, &names, k);
+            f.scatter(&u, &v);
+            looks(&mut f, g.shown);
+            if g.levels == 0 {
+                f.color(hue(&t, 0));
+                f.marker(Marker::Circle);
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Counts in rectangles, with colours in equal steps for equal ratios.
+fn counts(f: &mut Figure, g: &Grid, i: usize, j: usize) -> Result<(), Error>
+    uses alloc
+{
+    if i >= g.columns.len() || j >= g.columns.len() {
+        return Ok(());
+    }
+    let a = g.columns[j].room;
+    let b = g.columns[i].room;
+    let p = points_of(&g, &g.columns[j], &g.columns[i], 0, false)?;
+    if p.x.len() == 0 {
+        return Ok(());
+    }
+    let x = ml_stats_edges::equal_edges(a.low, a.high, 28)?;
+    let y = ml_stats_edges::equal_edges(b.low, b.high, 28)?;
+    let h = histogram_of_pairs_within(&p.x, &p.y, &x, &y)?;
+    let z = turned(&h.counts, 28)?;
+    let u = unfolded(&x, g.columns[j].log)?;
+    let v = unfolded(&y, g.columns[i].log)?;
+    f.heat_on(&u, &v, &z);
+    f.map(Map::Blue);
+    f.map_reversed();
+    f.map_scale(Scale::Log);
+    f.no_bar();
+    Ok(())
+}
+
+/// Counts with a row for each step of `y`, and a NaN for none.
+fn turned(counts: &[usize], n: usize) -> Result<Vec<f64>, Error>
+    uses alloc
+{
+    let mut out: Vec<f64> = vec_new();
+    for j in 0..n {
+        for i in 0..n {
+            let k: usize = i *% n +% j;
+            let c = if k < counts.len() { counts[k] } else { 0 };
+            push(&mut out, if c > 0 { c as% f64 } else { 0.0 / 0.0 })?;
+        }
+    }
+    Ok(out)
+}
+
+fn coefficient(p: &Points) -> f64 {
+    if p.x.len() < 3 {
+        return 0.0 / 0.0;
+    }
+    match pearson(&p.x, &p.y) {
+        Ok(r) => r,
+        Err(_) => 0.0 / 0.0,
+    }
+}
+
+fn say_value(b: &mut Buffer, r: f64, n: usize)
+    uses alloc
+{
+    if r == r {
+        decimals(&mut b, r, if n >= 30 { 2 } else { 1 });
+    } else {
+        b.text("–");
+    }
+}
+
+/// The coefficients in the panel above the diagonal.
+fn above(f: &mut Figure, g: &Grid, names: &[Vec<u8>], p: &Plot, i: usize, j: usize) -> Result<
+    (),
+    Error,
+>
+    uses alloc
+{
+    if i >= g.columns.len() || j >= g.columns.len() {
+        return Ok(());
+    }
+    f.panel(i, j);
+    let t = f.theme;
+    let all = points_of(&g, &g.columns[j], &g.columns[i], g.levels, false)?;
+    let r = coefficient(&all);
+    let a = reach(&g.columns[j]);
+    let b = reach(&g.columns[i]);
+    if r == r {
+        let u = [a.low, a.high];
+        let v = [b.low, b.high];
+        let z = [r];
+        f.heat_on(&u, &v, &z);
+        f.map(Map::BlueRed);
+        f.map_range(-1.9, 1.9);
+        f.no_bar();
+    }
+    let mut lines: Vec<Vec<u8>> = vec_new();
+    let mut first = Buffer::new();
+    say_value(&mut first, r, all.x.len());
+    push(&mut lines, first.finish()?)?;
+    let mut wide: f64 = 0.0;
+    for k in 0..names.len() {
+        let own = points_of(&g, &g.columns[j], &g.columns[i], k, false)?;
+        let mut line = Buffer::new();
+        let name = brief(&names[k], 14)?;
+        line.text(&name);
+        line.byte(32);
+        say_value(&mut line, coefficient(&own), own.x.len());
+        let text = line.finish()?;
+        wide = max(wide, note_width(&t, &text)?);
+        push(&mut lines, text)?;
+    }
+    let step = 1.25 * t.small;
+    let room = wide + 0.5 * t.small <= p.area.right - p.area.left
+        && step * (lines.len() as% f64 + 0.3) <= p.area.top - p.area.bottom;
+    let shown = if room { lines.len() } else { 1 };
+    write_lines(&mut f, &p, &lines, shown, step);
+    Ok(())
+}
+
+/// Lines in the middle of a panel, with a little more room after the first one.
+fn write_lines(f: &mut Figure, p: &Plot, lines: &[Vec<u8>], shown: usize, step: f64)
+    uses alloc
+{
+    let middle = ml_geometry::Point {
+        x: (p.area.left + p.area.right) / 2.0,
+        y: (p.area.bottom + p.area.top) / 2.0,
+    };
+    let at = ml_charts_page::datum_at(&p, middle);
+    let extra = if shown > 1 { 0.3 * step } else { 0.0 };
+    let top = (shown as% f64 - 1.0) / 2.0 * step + extra / 2.0;
+    for i in 0..lines.len() {
+        if i < shown {
+            let up = top - i as% f64 * step - (if i > 0 { extra } else { 0.0 });
+            write_at(&mut f, &p, at.x, at.y, 0.0, up, Hold::Middle, &lines[i]);
+        }
+    }
+}
+
+fn missing_in(cs: &[Column]) -> usize {
+    let mut n: usize = 0;
+    for j in 0..cs.len() {
+        n = n +% cs[j].missing;
+    }
+    n
+}
+
+fn state(
+    f: &mut Figure,
+    xs: &[Numbers],
+    g: &Grid,
+    category: &[u8],
+    k: usize,
+    a: Account,
+    stated: bool,
+)
+    uses alloc
+{
+    if stated {
+        say(&mut f, &g, k, xs.len(), a);
+    }
+    describe(&mut f, &xs, &g, &category, k, a);
+}
+
+fn say(f: &mut Figure, g: &Grid, k: usize, all: usize, a: Account)
+    uses alloc
+{
+    let mut b = Buffer::new();
+    b.text("\\it{n} = ");
+    count(&mut b, g.rows);
+    let gone = missing_in(&g.columns);
+    if gone > 0 {
+        b.text(", ");
+        counted(&mut b, gone, "missing value");
+    }
+    if g.shown < g.rows && !g.dense {
+        b.text(", ");
+        count(&mut b, g.shown);
+        b.text(" points shown");
+    }
+    if g.dense {
+        b.text(", darker cells hold more points");
+    }
+    if k < all {
+        b.text(", the first ");
+        count(&mut b, k);
+        b.text(" of ");
+        counted(&mut b, all, "variable");
+    }
+    flag_density(&mut b, a);
+    match b.finish() {
+        Ok(text) => f.heading(&text),
+        Err(e) => f.failed(e),
+    }
+}
+
+fn describe(f: &mut Figure, xs: &[Numbers], g: &Grid, category: &[u8], k: usize, a: Account)
+    uses alloc
+{
+    let mut b = Buffer::new();
+    b.text("Every pair of ");
+    counted(&mut b, k, "variable");
+    if k < xs.len() {
+        b.text(", the first of ");
+        count(&mut b, xs.len());
+        b.text(",");
+    }
+    b.text(" in ");
+    counted(&mut b, g.rows, "row");
+    b.text(", with density estimates on the diagonal and Pearson's correlation above it.");
+    tell_density(&mut b, a);
+    if g.levels > 0 {
+        b.text(" Colours stand for the levels of ");
+        ml_charts_page::plain_name(&mut b, &category);
+        b.text(".");
+    }
+    let gone = missing_in(&g.columns);
+    if gone > 0 {
+        b.byte(32);
+        counted(&mut b, gone, "value");
+        b.text(" missing. Each panel uses the rows with both numbers.");
+    }
+    if g.dense {
+        b.text(" Darker cells hold more points, with equal steps of colour for equal ratios.");
+    } else if g.shown < g.rows {
+        b.text(" A random sample of ");
+        count(&mut b, g.shown);
+        b.text(" rows is drawn. The densities and coefficients are those of all rows.");
+    }
+    if any_log(&g.columns) {
+        b.text(" Coefficients of variables on logarithmic axes are those of their logarithms.");
+    }
+    tell_all(&mut f, b);
+}
+
+fn any_log(cs: &[Column]) -> bool {
+    for j in 0..cs.len() {
+        if cs[j].log {
+            return true;
+        }
+    }
+    false
+}

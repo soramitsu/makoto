@@ -1,0 +1,197 @@
+use ml_real::{NAN, frexp, ldexp, pair_ldexp, power_of_two};
+use ml_series::magnitude;
+use ml_stats_sums::{collect, difference, plain, settled};
+use ml_sum::{Pair, pair_div, two_sum};
+use ml_vec::filled;
+
+/// Above this magnitude, `2^900`, differences are taken in units of `2^64`.
+const LARGE: f64 = 8.452712498170644e270;
+
+fn unit_for(largest: f64) -> i32 {
+    if largest > LARGE { 64 } else { 0 }
+}
+
+/// `out[i] = xs[i - back]` where both exist.
+fn move_later(xs: &[f64], back: usize, out: &mut [f64])
+    ensures out.len() == old(out).len()
+{
+    for i in 0..out.len() {
+        if i >= back && i - back < xs.len() {
+            out[i] = xs[i - back];
+        }
+    }
+}
+
+/// `out[i] = xs[i + ahead]` where both exist.
+fn move_earlier(xs: &[f64], ahead: usize, out: &mut [f64])
+    ensures out.len() == old(out).len()
+{
+    for i in 0..out.len() {
+        if ahead < xs.len() && i < xs.len() - ahead {
+            out[i] = xs[i + ahead];
+        }
+    }
+}
+
+pub fn lagged(xs: &[f64], lag: i64) -> Result<Vec<f64>, Error> {
+    magnitude(&xs)?;
+    let mut out = filled(xs.len(), NAN)?;
+    if lag >= 0 {
+        move_later(&xs, lag as usize, &mut out);
+    } else {
+        // The magnitude also of the least number, which has no counterpart above 0.
+        let ahead: u64 = 0 -% (lag as% u64);
+        move_earlier(&xs, ahead as usize, &mut out);
+    }
+    Ok(out)
+}
+
+/// Replace each pair by its difference from the one `lag` places before, from the end on.
+fn subtract(high: &mut [f64], low: &mut [f64], lag: usize)
+    requires low.len() == high.len()
+    ensures high.len() == old(high).len()
+    ensures low.len() == old(low).len()
+{
+    let n = high.len();
+    for k in 0..n {
+        let i = n - 1 - k;
+        if i >= lag {
+            let j = i - lag;
+            let d = difference(Pair { hi: high[i], lo: low[i] }, Pair { hi: high[j], lo: low[j] });
+            high[i] = d.hi;
+            low[i] = d.lo;
+        } else {
+            high[i] = NAN;
+        }
+    }
+}
+
+fn times_factor(xs: &[f64], factor: f64, out: &mut [f64])
+    ensures out.len() == old(out).len()
+{
+    for i in 0..out.len() {
+        if i < xs.len() {
+            out[i] = factor * xs[i];
+        }
+    }
+}
+
+/// Round the pairs into `high`.
+fn round_pairs(high: &mut [f64], low: &[f64], k: i32)
+    ensures high.len() == old(high).len()
+{
+    for i in 0..high.len() {
+        if i < low.len() && high[i] == high[i] {
+            high[i] = pair_ldexp(Pair { hi: high[i], lo: low[i] }, k) + 0.0;
+        }
+    }
+}
+
+/// The differences in `high`, with `low` as storage.
+fn differ(xs: &[f64], lag: usize, times: u32, k: i32, high: &mut [f64], low: &mut [f64])
+    requires low.len() == high.len()
+    ensures high.len() == old(high).len()
+{
+    times_factor(&xs, power_of_two(0 -% k), &mut high);
+    for _t in 0..times
+        invariant high.len() == old(high).len()
+        invariant low.len() == old(low).len()
+    {
+        subtract(&mut high, &mut low, lag);
+    }
+    round_pairs(&mut high, &low, k);
+}
+
+pub fn differences(xs: &[f64], lag: usize, times: u32) -> Result<Vec<f64>, Error> {
+    let largest = magnitude(&xs)?;
+    if lag == 0 || times > 32 {
+        return Err(Error::Domain);
+    }
+    let mut low = filled(xs.len(), 0.0)?;
+    let mut high = filled(xs.len(), NAN)?;
+    differ(&xs, lag, times, unit_for(largest), &mut high, &mut low);
+    Ok(high)
+}
+
+fn change(x: f64, before: f64) -> f64 {
+    if before == 0.0 {
+        return NAN;
+    }
+    // In a unit that makes the earlier value about 1. A later value that overflows in it has a
+    // quotient that does so too.
+    let k: i32 = 0 -% frexp(before).exponent;
+    let b = ldexp(before, k);
+    let d = two_sum(ldexp(x, k), -b);
+    let q = pair_div(d, plain(b));
+    if q.lo == q.lo { q.hi + q.lo + 0.0 } else { d.hi / b }
+}
+
+fn change_all(xs: &[f64], lag: usize, out: &mut [f64])
+    ensures out.len() == old(out).len()
+{
+    for i in 0..out.len() {
+        if i >= lag && i < xs.len() && xs[i] == xs[i] && xs[i - lag] == xs[i - lag] {
+            out[i] = change(xs[i], xs[i - lag]);
+        }
+    }
+}
+
+pub fn relative_changes(xs: &[f64], lag: usize) -> Result<Vec<f64>, Error> {
+    magnitude(&xs)?;
+    if lag == 0 {
+        return Err(Error::Domain);
+    }
+    let mut out = filled(xs.len(), NAN)?;
+    change_all(&xs, lag, &mut out);
+    Ok(out)
+}
+
+/// Add up in the pairs `(high, low)`, whose first elements hold `start`.
+fn add_up(ds: &[f64], factor: f64, lag: usize, high: &mut [f64], low: &mut [f64])
+    requires low.len() == high.len()
+    ensures high.len() == old(high).len()
+    ensures low.len() == old(low).len()
+{
+    for i in 0..high.len() {
+        if i >= lag && i < ds.len() {
+            let mut s = Pair { hi: high[i - lag], lo: low[i - lag] };
+            collect(&mut s, plain(factor * ds[i]));
+            high[i] = s.hi;
+            low[i] = s.lo;
+        }
+    }
+}
+
+/// Round the running sums into `high`.
+fn settle_all(high: &mut [f64], low: &[f64], k: i32)
+    ensures high.len() == old(high).len()
+{
+    for i in 0..high.len() {
+        if i < low.len() && high[i] == high[i] {
+            high[i] = pair_ldexp(settled(Pair { hi: high[i], lo: low[i] }), k) + 0.0;
+        }
+    }
+}
+
+/// The sums in `high`, with `low` as storage.
+fn accumulate_all(ds: &[f64], start: &[f64], k: i32, high: &mut [f64], low: &mut [f64])
+    requires low.len() == high.len()
+    ensures high.len() == old(high).len()
+{
+    let factor = power_of_two(0 -% k);
+    times_factor(&start, factor, &mut high);
+    add_up(&ds, factor, start.len(), &mut high, &mut low);
+    settle_all(&mut high, &low, k);
+}
+
+pub fn accumulated(ds: &[f64], start: &[f64]) -> Result<Vec<f64>, Error> {
+    let a = magnitude(&ds)?;
+    let b = magnitude(&start)?;
+    if start.len() == 0 {
+        return Err(Error::Domain);
+    }
+    let mut low = filled(ds.len(), 0.0)?;
+    let mut high = filled(ds.len(), NAN)?;
+    accumulate_all(&ds, &start, unit_for(if a > b { a } else { b }), &mut high, &mut low);
+    Ok(high)
+}

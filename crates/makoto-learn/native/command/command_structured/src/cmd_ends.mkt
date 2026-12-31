@@ -1,0 +1,697 @@
+use cmd_guard_emit::Guard;
+use cmd_sequence_end::End;
+use learn_failure::{cloned, plain, put, refuse};
+use learn_sequence_decoder::{Decoder, Head};
+use learn_sequence_feedback::{fit_graph_runs, fit_tree_runs};
+use learn_sequence_tree::Predicate;
+
+fn no_graphs() -> MultiNetwork {
+    MultiNetwork {
+        node_weights: vec_new(),
+        edge_weights: vec_new(),
+        layers: vec_new(),
+        readout: vec_new(),
+        bias: vec_new(),
+    }
+}
+
+fn no_trees() -> learn_hidden_fold::MultiNetwork {
+    learn_hidden_fold::MultiNetwork {
+        payload: vec_new(),
+        children: vec_new(),
+        bias: vec_new(),
+        readout: vec_new(),
+        output_bias: vec_new(),
+    }
+}
+
+fn no_rows() -> Decoder {
+    let head = Head { weights: vec_new(), bias: 0 };
+    Decoder { length: head, initial: vec_new(), transition: vec_new() }
+}
+
+/// The most rows of result `i`.
+fn limit(e: &Ending, i: usize) -> Option<usize> {
+    match e.limits {
+        Some(v) => if i < v.len() { Some(v[i]) } else { None },
+        None => None,
+    }
+}
+
+/// The parameter with the most rows, if the function has one.
+fn bound(e: &Ending) -> Result<Vec<u8>, Failure>
+    uses alloc
+{
+    match e.limits {
+        Some(_) => cloned::<u8>(&e.limit),
+        None => Ok(vec_new()),
+    }
+}
+
+/// Append the bytes of a result that has to have `size` rows. `wrong` is the text of an error.
+fn add(own: &[u8], size: usize, channels: usize, wrong: &[u8], out: &mut Vec<i64>) -> Result<
+    (),
+    Failure,
+>
+    uses alloc
+{
+    if own.len() != size *% channels {
+        let e = refuse(Error::Domain, &wrong);
+        return Err(e);
+    }
+    for i in 0..own.len() {
+        put(&mut out, own[i] as i64)?;
+    }
+    Ok(())
+}
+
+/// The same for a result that a network may not have.
+fn add_some(own: Option<Vec<u8>>, size: usize, channels: usize, out: &mut Vec<i64>) -> Result<
+    (),
+    Failure,
+>
+    uses alloc
+{
+    match own {
+        Some(x) => add(&x, size, channels, "wrong predicted graph sequence length", &mut out),
+        None => {
+            let e = refuse(Error::Domain, "invalid graph decoder");
+            Err(e)
+        }
+    }
+}
+
+/// The bytes of all trees. `none` is the text of the error without a result.
+fn add_all(
+    own: Option<Vec<Vec<u8>>>,
+    labels: &[Vec<Vec<u8>>],
+    channels: usize,
+    none: &[u8],
+) -> Result<Vec<i64>, Failure>
+    uses alloc
+{
+    let mut out: Vec<i64> = vec_new();
+    match own {
+        Some(all) => {
+            if all.len() != labels.len() {
+                let e = refuse(Error::Domain, "wrong predicted tree sequence length");
+                return Err(e);
+            }
+            for i in 0..all.len() {
+                if i < all.len() && i < labels.len() {
+                    add(
+                        &all[i],
+                        labels[i].len(),
+                        channels,
+                        "wrong predicted tree sequence length",
+                        &mut out,
+                    )?;
+                }
+            }
+            Ok(out)
+        }
+        None => {
+            let e = refuse(Error::Domain, &none);
+            Err(e)
+        }
+    }
+}
+
+fn graph_functions(graphs: &[Graph], labels: &[Vec<Vec<u8>>], z: Sizes, e: &Ending) -> Result<
+    Vec<GraphEnd>,
+    Failure,
+>
+    uses alloc
+{
+    let symbolic = e.length == Length::Generalize;
+    let mut all = if symbolic {
+        learn_sequence_function_fit::fit_graph_generalizing(
+            &graphs,
+            &labels,
+            z.nodes,
+            z.edges,
+            z.hops,
+            z.width,
+            z.channels,
+            &e.limits,
+        )?
+    } else {
+        learn_sequence_function_fit::fit_graph(
+            &graphs,
+            &labels,
+            z.nodes,
+            z.edges,
+            z.hops,
+            z.width,
+            z.channels,
+            &e.limits,
+        )?
+    };
+    let mut out: Vec<GraphEnd> = vec_new();
+    for k in 0..all.len() {
+        if k < all.len() {
+            let mut flat: Vec<i64> = vec_new();
+            for i in 0..graphs.len()
+                invariant k < all.len()
+            {
+                let own = all[k].predict_flat(&graphs[i], limit(&e, i))?;
+                let size = if i < labels.len() { labels[i].len() } else { 0 };
+                add_some(own, size, z.channels, &mut flat)?;
+            }
+            let network = mem_replace(&mut all[k].network, no_graphs());
+            let decoder = mem_replace(&mut all[k].decoder, no_rows());
+            let rule = mem_replace(
+                &mut all[k].function,
+                learn_sequence_program::Function { steps: vec_new(), keys: vec_new() },
+            );
+            let name = bound(&e)?;
+            let r = Readout {
+                decoder: decoder,
+                end: End::Guarded(Guard::Learned(rule)),
+                limit: name,
+                symbolic: symbolic,
+            };
+            put(
+                &mut out,
+                GraphEnd { network: Some(network), readout: Some(r), predictions: flat },
+            )?;
+        }
+    }
+    Ok(out)
+}
+
+fn tree_functions(
+    nodes: &[Node],
+    roots: &[usize],
+    labels: &[Vec<Vec<u8>>],
+    width: usize,
+    channels: usize,
+    e: &Ending,
+) -> Result<Vec<TreeEnd>, Failure>
+    uses alloc
+{
+    let symbolic = e.length == Length::Generalize;
+    let mut all = if symbolic {
+        learn_sequence_function_fit::fit_tree_generalizing(
+            &nodes,
+            &roots,
+            &labels,
+            width,
+            channels,
+            &e.limits,
+        )?
+    } else {
+        learn_sequence_function_fit::fit_tree(&nodes, &roots, &labels, width, channels, &e.limits)?
+    };
+    let mut out: Vec<TreeEnd> = vec_new();
+    for k in 0..all.len() {
+        if k < all.len() {
+            let own = all[k].predict_forest_flat(&nodes, &roots, &e.limits)?;
+            let flat = add_all(own, &labels, channels, "invalid tree function decoder")?;
+            let network = mem_replace(&mut all[k].network, no_trees());
+            let decoder = mem_replace(&mut all[k].decoder, no_rows());
+            let rule = mem_replace(
+                &mut all[k].function,
+                learn_sequence_program::Function { steps: vec_new(), keys: vec_new() },
+            );
+            let name = bound(&e)?;
+            let r = Readout {
+                decoder: decoder,
+                end: End::Guarded(Guard::Learned(rule)),
+                limit: name,
+                symbolic: symbolic,
+            };
+            put(&mut out, TreeEnd { network: Some(network), readout: Some(r), predictions: flat })?;
+        }
+    }
+    Ok(out)
+}
+
+fn graph_predicates(graphs: &[Graph], labels: &[Vec<Vec<u8>>], z: Sizes, e: &Ending) -> Result<
+    Vec<GraphEnd>,
+    Failure,
+>
+    uses alloc
+{
+    let mut all = learn_sequence_predicate_fit::fit_graph(
+        &graphs,
+        &labels,
+        z.nodes,
+        z.edges,
+        z.hops,
+        z.width,
+        z.channels,
+        &e.limits,
+    )?;
+    let mut out: Vec<GraphEnd> = vec_new();
+    for k in 0..all.len() {
+        if k < all.len() {
+            let mut flat: Vec<i64> = vec_new();
+            for i in 0..graphs.len()
+                invariant k < all.len()
+            {
+                let own = all[k].predict_flat(&graphs[i], limit(&e, i))?;
+                let size = if i < labels.len() { labels[i].len() } else { 0 };
+                add_some(own, size, z.channels, &mut flat)?;
+            }
+            let network = mem_replace(&mut all[k].network, no_graphs());
+            let decoder = mem_replace(&mut all[k].decoder, no_rows());
+            let rule = mem_replace(&mut all[k].predicate, Predicate { parts: vec_new() });
+            let name = bound(&e)?;
+            let r = Readout {
+                decoder: decoder,
+                end: End::Guarded(Guard::Decision(rule)),
+                limit: name,
+                symbolic: false,
+            };
+            put(
+                &mut out,
+                GraphEnd { network: Some(network), readout: Some(r), predictions: flat },
+            )?;
+        }
+    }
+    Ok(out)
+}
+
+fn tree_predicates(
+    nodes: &[Node],
+    roots: &[usize],
+    labels: &[Vec<Vec<u8>>],
+    width: usize,
+    channels: usize,
+    e: &Ending,
+) -> Result<Vec<TreeEnd>, Failure>
+    uses alloc
+{
+    let mut all = learn_sequence_predicate_fit::fit_tree(
+        &nodes,
+        &roots,
+        &labels,
+        width,
+        channels,
+        &e.limits,
+    )?;
+    let mut out: Vec<TreeEnd> = vec_new();
+    for k in 0..all.len() {
+        if k < all.len() {
+            let own = all[k].predict_forest_flat(&nodes, &roots, &e.limits)?;
+            let flat = add_all(own, &labels, channels, "invalid tree predicate decoder")?;
+            let network = mem_replace(&mut all[k].network, no_trees());
+            let decoder = mem_replace(&mut all[k].decoder, no_rows());
+            let rule = mem_replace(&mut all[k].predicate, Predicate { parts: vec_new() });
+            let name = bound(&e)?;
+            let r = Readout {
+                decoder: decoder,
+                end: End::Guarded(Guard::Decision(rule)),
+                limit: name,
+                symbolic: false,
+            };
+            put(&mut out, TreeEnd { network: Some(network), readout: Some(r), predictions: flat })?;
+        }
+    }
+    Ok(out)
+}
+
+fn graph_comparisons(graphs: &[Graph], labels: &[Vec<Vec<u8>>], z: Sizes, e: &Ending) -> Result<
+    Vec<GraphEnd>,
+    Failure,
+>
+    uses alloc
+{
+    let mut all = learn_sequence_stop_fit::fit_graph(
+        &graphs,
+        &labels,
+        z.nodes,
+        z.edges,
+        z.hops,
+        z.width,
+        z.channels,
+        &e.limits,
+    )?;
+    let mut out: Vec<GraphEnd> = vec_new();
+    for k in 0..all.len() {
+        if k < all.len() {
+            let mut flat: Vec<i64> = vec_new();
+            for i in 0..graphs.len()
+                invariant k < all.len()
+            {
+                let own = all[k].predict_flat(&graphs[i], limit(&e, i))?;
+                let size = if i < labels.len() { labels[i].len() } else { 0 };
+                add_some(own, size, z.channels, &mut flat)?;
+            }
+            let network = mem_replace(&mut all[k].network, no_graphs());
+            let decoder = mem_replace(&mut all[k].decoder, no_rows());
+            let rule = all[k].stop;
+            let name = bound(&e)?;
+            let r = Readout {
+                decoder: decoder,
+                end: End::Guarded(Guard::Simple(rule)),
+                limit: name,
+                symbolic: false,
+            };
+            put(
+                &mut out,
+                GraphEnd { network: Some(network), readout: Some(r), predictions: flat },
+            )?;
+        }
+    }
+    Ok(out)
+}
+
+fn tree_comparisons(
+    nodes: &[Node],
+    roots: &[usize],
+    labels: &[Vec<Vec<u8>>],
+    width: usize,
+    channels: usize,
+    e: &Ending,
+) -> Result<Vec<TreeEnd>, Failure>
+    uses alloc
+{
+    let mut all = learn_sequence_stop_fit::fit_tree(
+        &nodes,
+        &roots,
+        &labels,
+        width,
+        channels,
+        &e.limits,
+    )?;
+    let mut out: Vec<TreeEnd> = vec_new();
+    for k in 0..all.len() {
+        if k < all.len() {
+            let own = all[k].predict_forest_flat(&nodes, &roots, &e.limits)?;
+            let flat = add_all(own, &labels, channels, "invalid tree stop decoder")?;
+            let network = mem_replace(&mut all[k].network, no_trees());
+            let decoder = mem_replace(&mut all[k].decoder, no_rows());
+            let rule = all[k].stop;
+            let name = bound(&e)?;
+            let r = Readout {
+                decoder: decoder,
+                end: End::Guarded(Guard::Simple(rule)),
+                limit: name,
+                symbolic: false,
+            };
+            put(&mut out, TreeEnd { network: Some(network), readout: Some(r), predictions: flat })?;
+        }
+    }
+    Ok(out)
+}
+
+fn graph_streams(graphs: &[Graph], labels: &[Vec<Vec<u8>>], z: Sizes, e: &Ending) -> Result<
+    Vec<GraphEnd>,
+    Failure,
+>
+    uses alloc
+{
+    let mut all = learn_sequence_stream_fit::fit_graph(
+        &graphs,
+        &labels,
+        z.nodes,
+        z.edges,
+        z.hops,
+        z.width,
+        z.channels,
+        &e.limits,
+    )?;
+    let mut out: Vec<GraphEnd> = vec_new();
+    for k in 0..all.len() {
+        if k < all.len() {
+            let mut flat: Vec<i64> = vec_new();
+            for i in 0..graphs.len()
+                invariant k < all.len()
+            {
+                let own = all[k].predict_flat(&graphs[i], limit(&e, i))?;
+                let size = if i < labels.len() { labels[i].len() } else { 0 };
+                add_some(own, size, z.channels, &mut flat)?;
+            }
+            let network = mem_replace(&mut all[k].network, no_graphs());
+            let decoder = mem_replace(&mut all[k].decoder, no_rows());
+            let rule = all[k].count;
+            let name: Vec<u8> = vec_new();
+            let r = Readout {
+                decoder: decoder,
+                end: End::Count(rule),
+                limit: name,
+                symbolic: false,
+            };
+            put(
+                &mut out,
+                GraphEnd { network: Some(network), readout: Some(r), predictions: flat },
+            )?;
+        }
+    }
+    Ok(out)
+}
+
+fn tree_streams(
+    nodes: &[Node],
+    roots: &[usize],
+    labels: &[Vec<Vec<u8>>],
+    width: usize,
+    channels: usize,
+    e: &Ending,
+) -> Result<Vec<TreeEnd>, Failure>
+    uses alloc
+{
+    let mut all = learn_sequence_stream_fit::fit_tree(
+        &nodes,
+        &roots,
+        &labels,
+        width,
+        channels,
+        &e.limits,
+    )?;
+    let mut out: Vec<TreeEnd> = vec_new();
+    for k in 0..all.len() {
+        if k < all.len() {
+            let own = all[k].predict_forest_flat(&nodes, &roots, &e.limits)?;
+            let flat = add_all(own, &labels, channels, "invalid tree stream")?;
+            let network = mem_replace(&mut all[k].network, no_trees());
+            let decoder = mem_replace(&mut all[k].decoder, no_rows());
+            let rule = all[k].count;
+            let name: Vec<u8> = vec_new();
+            let r = Readout {
+                decoder: decoder,
+                end: End::Count(rule),
+                limit: name,
+                symbolic: false,
+            };
+            put(&mut out, TreeEnd { network: Some(network), readout: Some(r), predictions: flat })?;
+        }
+    }
+    Ok(out)
+}
+
+fn graph_sequences(graphs: &[Graph], labels: &[Vec<Vec<u8>>], z: Sizes, e: &Ending) -> Result<
+    Vec<GraphEnd>,
+    Failure,
+>
+    uses alloc
+{
+    let mut all = learn_sequence_fit::fit_graph(
+        &graphs,
+        &labels,
+        z.nodes,
+        z.edges,
+        z.hops,
+        z.width,
+        z.channels,
+    )?;
+    let mut out: Vec<GraphEnd> = vec_new();
+    for k in 0..all.len() {
+        if k < all.len() {
+            let mut flat: Vec<i64> = vec_new();
+            for i in 0..graphs.len()
+                invariant k < all.len()
+            {
+                let own = all[k].predict_flat(&graphs[i])?;
+                let size = if i < labels.len() { labels[i].len() } else { 0 };
+                add_some(own, size, z.channels, &mut flat)?;
+            }
+            let network = mem_replace(&mut all[k].network, no_graphs());
+            let decoder = mem_replace(&mut all[k].decoder, no_rows());
+            let name: Vec<u8> = vec_new();
+            let r = Readout { decoder: decoder, end: End::Byte, limit: name, symbolic: false };
+            put(
+                &mut out,
+                GraphEnd { network: Some(network), readout: Some(r), predictions: flat },
+            )?;
+        }
+    }
+    Ok(out)
+}
+
+fn tree_sequences(
+    nodes: &[Node],
+    roots: &[usize],
+    labels: &[Vec<Vec<u8>>],
+    width: usize,
+    channels: usize,
+    e: &Ending,
+) -> Result<Vec<TreeEnd>, Failure>
+    uses alloc
+{
+    let mut all = learn_sequence_fit::fit_tree(&nodes, &roots, &labels, width, channels)?;
+    let mut out: Vec<TreeEnd> = vec_new();
+    for k in 0..all.len() {
+        if k < all.len() {
+            let own = all[k].predict_forest_flat(&nodes, &roots)?;
+            let flat = add_all(own, &labels, channels, "invalid tree decoder")?;
+            let network = mem_replace(&mut all[k].network, no_trees());
+            let decoder = mem_replace(&mut all[k].decoder, no_rows());
+            let name: Vec<u8> = vec_new();
+            let r = Readout { decoder: decoder, end: End::Byte, limit: name, symbolic: false };
+            put(&mut out, TreeEnd { network: Some(network), readout: Some(r), predictions: flat })?;
+        }
+    }
+    Ok(out)
+}
+
+fn graph_custom(graphs: &[Graph], labels: &[Vec<Vec<u8>>], z: Sizes, e: &Ending) -> Result<
+    Vec<GraphEnd>,
+    Failure,
+>
+    uses io, alloc
+{
+    let mut stop = cmd_stopper::Function { width: Some(z.width) };
+    let mut all = fit_graph_runs(
+        &graphs,
+        &labels,
+        z.nodes,
+        z.edges,
+        z.hops,
+        z.width,
+        z.channels,
+        &e.limits,
+        &mut stop,
+    )?;
+    let mut out: Vec<GraphEnd> = vec_new();
+    for k in 0..all.len() {
+        if k < all.len() {
+            let mut flat: Vec<i64> = vec_new();
+            let network = mem_replace(&mut all[k].network, no_graphs());
+            let decoder = mem_replace(&mut all[k].decoder, no_rows());
+            let runs = mem_replace(&mut all[k].predictions, vec_new());
+            if runs.len() != labels.len() {
+                let x = refuse(Error::Domain, "wrong predicted graph predicate length");
+                return Err(x);
+            }
+            for i in 0..runs.len() {
+                if i < runs.len() && i < labels.len() {
+                    add(
+                        &runs[i],
+                        labels[i].len(),
+                        z.channels,
+                        "wrong predicted graph predicate length",
+                        &mut flat,
+                    )?;
+                }
+            }
+            let name = cloned::<u8>(&e.stop)?;
+            let most = bound(&e)?;
+            let r = Readout {
+                decoder: decoder,
+                end: End::Guarded(Guard::Custom(name)),
+                limit: most,
+                symbolic: false,
+            };
+            put(
+                &mut out,
+                GraphEnd { network: Some(network), readout: Some(r), predictions: flat },
+            )?;
+        }
+    }
+    Ok(out)
+}
+
+fn tree_custom(
+    nodes: &[Node],
+    roots: &[usize],
+    labels: &[Vec<Vec<u8>>],
+    width: usize,
+    channels: usize,
+    e: &Ending,
+) -> Result<Vec<TreeEnd>, Failure>
+    uses io, alloc
+{
+    let mut stop = cmd_stopper::Function { width: Some(width) };
+    let mut all = fit_tree_runs(&nodes, &roots, &labels, width, channels, &e.limits, &mut stop)?;
+    let mut out: Vec<TreeEnd> = vec_new();
+    for k in 0..all.len() {
+        if k < all.len() {
+            let mut flat: Vec<i64> = vec_new();
+            let network = mem_replace(&mut all[k].network, no_trees());
+            let decoder = mem_replace(&mut all[k].decoder, no_rows());
+            let runs = mem_replace(&mut all[k].predictions, vec_new());
+            if runs.len() != labels.len() {
+                let x = refuse(Error::Domain, "wrong predicted tree sequence length");
+                return Err(x);
+            }
+            for i in 0..runs.len() {
+                if i < runs.len() && i < labels.len() {
+                    add(
+                        &runs[i],
+                        labels[i].len(),
+                        channels,
+                        "wrong predicted tree sequence length",
+                        &mut flat,
+                    )?;
+                }
+            }
+            let name = cloned::<u8>(&e.stop)?;
+            let most = bound(&e)?;
+            let r = Readout {
+                decoder: decoder,
+                end: End::Guarded(Guard::Custom(name)),
+                limit: most,
+                symbolic: false,
+            };
+            put(&mut out, TreeEnd { network: Some(network), readout: Some(r), predictions: flat })?;
+        }
+    }
+    Ok(out)
+}
+
+pub fn graph_ends(graphs: &[Graph], labels: &[Vec<Vec<u8>>], z: Sizes, e: &Ending) -> Result<
+    Vec<GraphEnd>,
+    Failure,
+> {
+    if z.width == 0 {
+        return Err(plain(Error::Shape));
+    }
+    if e.stop.len() > 0 {
+        return graph_custom(&graphs, &labels, z, &e);
+    }
+    match e.length {
+        Length::Function => graph_functions(&graphs, &labels, z, &e),
+        Length::Generalize => graph_functions(&graphs, &labels, z, &e),
+        Length::Predicate => graph_predicates(&graphs, &labels, z, &e),
+        Length::Stop => graph_comparisons(&graphs, &labels, z, &e),
+        Length::Stream => graph_streams(&graphs, &labels, z, &e),
+        _ => graph_sequences(&graphs, &labels, z, &e),
+    }
+}
+
+pub fn tree_ends(
+    nodes: &[Node],
+    roots: &[usize],
+    labels: &[Vec<Vec<u8>>],
+    width: usize,
+    channels: usize,
+    e: &Ending,
+) -> Result<Vec<TreeEnd>, Failure> {
+    if width == 0 {
+        return Err(plain(Error::Shape));
+    }
+    if e.stop.len() > 0 {
+        return tree_custom(&nodes, &roots, &labels, width, channels, &e);
+    }
+    match e.length {
+        Length::Function => tree_functions(&nodes, &roots, &labels, width, channels, &e),
+        Length::Generalize => tree_functions(&nodes, &roots, &labels, width, channels, &e),
+        Length::Predicate => tree_predicates(&nodes, &roots, &labels, width, channels, &e),
+        Length::Stop => tree_comparisons(&nodes, &roots, &labels, width, channels, &e),
+        Length::Stream => tree_streams(&nodes, &roots, &labels, width, channels, &e),
+        _ => tree_sequences(&nodes, &roots, &labels, width, channels, &e),
+    }
+}

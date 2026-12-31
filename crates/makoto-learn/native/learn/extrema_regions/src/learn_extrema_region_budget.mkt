@@ -1,0 +1,173 @@
+use learn_extrema::policy;
+use learn_extrema_calibration::hit_probability;
+use learn_extrema_region::{Candidate, allocation, bin, candidates, same_marks};
+use learn_extrema_types::{Policy, Target, score};
+use learn_failure::refuse;
+use ml_error::Error;
+use ml_real::min;
+
+fn run<T: Reader>(model: &Option<RegionModel>, uniform: Policy, len: usize, read: &mut T) -> Result<
+    Report,
+    Failure,
+>
+    uses io, alloc
+{
+    match model {
+        Some(m) => learn_extrema_region::search(&m, len, uniform.budget, uniform.seed, &mut read),
+        None => learn_extrema::search(uniform, len, &mut read),
+    }
+}
+
+pub fn search<T: Reader>(plan: &RegionPlan, len: usize, seed: Option<u64>, read: &mut T) -> Result<
+    Report,
+    Failure,
+> {
+    let mut uniform = policy(plan.direction, plan.budget, Target::Best);
+    uniform.seed = seed;
+    run(&plan.model, uniform, len, &mut read)
+}
+
+fn total(h: &Histogram) -> usize {
+    let mut n: usize = 0;
+    for i in 0..257usize {
+        n = n +% h[i];
+    }
+    n
+}
+
+fn chance(n: usize, k: usize, draws: usize) -> f64 {
+    if k <= n { hit_probability(n, k, draws) } else { 1.0 }
+}
+
+/// The groups of times: their sizes, and how many of each reach the present score.
+#[derive(Copy)]
+struct Reached {
+    n: usize,
+    m: usize,
+    a: usize,
+    b: usize,
+}
+
+/// The gain in the chance of reaching a score with `draws` of `cap` calls in the first group.
+fn improved(r: Reached, cap: usize, draws: usize, uniform: f64) -> f64 {
+    let p: f64 = chance(r.n, r.a, draws);
+    let q: f64 = chance(r.m, r.b, cap -% draws);
+    p + (1.0 - p) * q - uniform
+}
+
+// The expected best score is the sum over positive thresholds of the chance of reaching that
+// threshold. Compute the difference directly, reusing the probability between consecutive occupied
+// scores.
+pub fn gains(preferred: &Histogram, other: &Histogram, budget: usize) -> [f64; 2] {
+    let n: usize = total(&preferred);
+    let m: usize = total(&other);
+    let all: usize = n +% m;
+    let cap: usize = if budget < all { budget } else { all };
+    let low: usize = allocation(cap, n, m, 3);
+    let high: usize = allocation(cap, n, m, 4);
+    let mut gain = [0.0f64; 2];
+    let mut delta = [0.0f64; 2];
+    let mut r = Reached { n: n, m: m, a: 0, b: 0 };
+    for down in 0..256usize {
+        let s: usize = 256 - down;
+        if preferred[s] > 0 || other[s] > 0 {
+            r.a = r.a +% preferred[s];
+            r.b = r.b +% other[s];
+            let uniform: f64 = chance(all, r.a +% r.b, cap);
+            delta[0] = improved(r, cap, low, uniform);
+            delta[1] = improved(r, cap, high, uniform);
+        }
+        gain[0] = gain[0] + delta[0];
+        gain[1] = gain[1] + delta[1];
+    }
+    gain
+}
+
+fn count(h: &mut Histogram, s: u16) {
+    if s <= 256 {
+        h[s as usize] = h[s as usize] +% 1;
+    }
+}
+
+/// The gains of a candidate on a training recording, with the mask fitted without it.
+fn improvement(c: &Candidate, row: &[u16], k: usize, budget: usize) -> [f64; 2] {
+    let mut inside: Histogram = [0usize; 257];
+    let mut outside: Histogram = [0usize; 257];
+    for t in 0..row.len() {
+        let i: usize = bin(c.model.feature, t, row.len());
+        let s: u16 = if row[t] <= 256 { score(c.model.direction, row[t]) } else { 0 };
+        if k < c.omitted.len() && i < c.omitted[k].len() && c.omitted[k][i] {
+            count(&mut inside, s);
+        } else {
+            count(&mut outside, s);
+        }
+    }
+    gains(&inside, &outside, budget)
+}
+
+/// Keep a candidate that improves the plan by more than a rounding error. The earlier choice wins
+/// numerical ties, including uniform.
+fn consider(plan: &mut RegionPlan, c: &Candidate, gain: f64, eighths: usize) -> Result<(), Failure>
+    uses alloc
+{
+    if gain > plan.validation_gain + 1e-12 {
+        let mask = same_marks(&c.model.preferred)?;
+        plan.validation_gain = gain;
+        plan.model = Some(RegionModel {
+            direction: c.model.direction,
+            feature: c.model.feature,
+            preferred: mask,
+            validation_gain: c.model.validation_gain,
+            preferred_eighths: eighths,
+        });
+    }
+    Ok(())
+}
+
+fn weigh(plan: &mut RegionPlan, c: &Candidate, training: &[Vec<u16>], budget: usize) -> Result<
+    (),
+    Failure,
+>
+    uses alloc
+{
+    let mut worst = [1.0f64 / 0.0, 1.0 / 0.0];
+    for k in 0..training.len() {
+        let gain = improvement(&c, &training[k], k, budget);
+        worst[0] = min(worst[0], gain[0]);
+        worst[1] = min(worst[1], gain[1]);
+    }
+    consider(&mut plan, &c, worst[0], 3)?;
+    consider(&mut plan, &c, worst[1], 4)
+}
+
+fn weigh_all(
+    plan: &mut RegionPlan,
+    all: &[Candidate],
+    training: &[Vec<u16>],
+    budget: usize,
+) -> Result<(), Failure>
+    uses alloc
+{
+    for i in 0..all.len() {
+        weigh(&mut plan, &all[i], &training, budget)?;
+    }
+    Ok(())
+}
+
+pub fn fit_for_budget(direction: Direction, training: &[Vec<u16>], budget: usize) -> Result<
+    RegionPlan,
+    Failure,
+> {
+    if budget == 0 {
+        return Err(refuse(Error::Domain, "region fitting needs a positive query budget"));
+    }
+    let mut plan = RegionPlan {
+        direction: direction,
+        budget: budget,
+        model: None,
+        validation_gain: 0.0,
+    };
+    let all = candidates(direction, &training, usize::MAX)?;
+    weigh_all(&mut plan, &all, &training, budget)?;
+    Ok(plan)
+}

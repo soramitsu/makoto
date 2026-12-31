@@ -1,0 +1,264 @@
+use ml_buffer::Buffer;
+use ml_markup::markup;
+use ml_plot_theme::face;
+use ml_scene_text::put_mended;
+use ml_text::equal;
+use ml_vec::{copied, push};
+
+pub fn axis() -> Axis {
+    Axis {
+        label: vec_new(),
+        scale: Scale::Linear,
+        low: None,
+        high: None,
+        reversed: false,
+        names: vec_new(),
+        chosen: false,
+        ticks: vec_new(),
+    }
+}
+
+fn fresh(row: usize, col: usize) -> Panel {
+    Panel {
+        row: row,
+        col: col,
+        rows: 1,
+        cols: 1,
+        title: vec_new(),
+        x: axis(),
+        y: axis(),
+        values: vec_new(),
+        bar: true,
+        legend: Place::Auto,
+        turned: false,
+        equal: false,
+        lines: true,
+    }
+}
+
+/// A copy of a text, with U+FFFD for bytes that are not UTF-8.
+fn mended(text: &[u8]) -> Result<Vec<u8>, Error>
+    uses alloc
+{
+    let mut b = Buffer::new();
+    put_mended(&mut b, &text);
+    b.finish()
+}
+
+impl Figure {
+    pub fn new(theme: Theme) -> Figure {
+        let mut f = Figure {
+            theme: theme,
+            rows: 1,
+            cols: 1,
+            panels: vec_new(),
+            marks: vec_new(),
+            series: vec_new(),
+            here: 0,
+            open: None,
+            before: 0,
+            share_x: Share::Apart,
+            share_y: Share::Apart,
+            letters: false,
+            heading: vec_new(),
+            title: vec_new(),
+            about: vec_new(),
+            fault: None,
+        };
+        let done = push(&mut f.panels, fresh(0, 0));
+        if let Err(e) = done {
+            f.failed(e);
+        }
+        f
+    }
+
+    pub fn panels(&mut self, rows: usize, cols: usize) {
+        if rows == 0 || cols == 0 || rows > 100 || cols > 100 {
+            self.failed(Error::Limit);
+            return;
+        }
+        self.rows = rows;
+        self.cols = cols;
+    }
+
+    pub fn panel(&mut self, row: usize, col: usize) {
+        self.open = None;
+        if row >= self.rows || col >= self.cols {
+            self.failed(Error::Domain);
+            return;
+        }
+        let known = found(&self.panels, row, col);
+        if known < self.panels.len() {
+            self.here = known;
+            return;
+        }
+        if self.panels.len() == 1 && untouched(&self.panels, &self.marks) {
+            // The panel that a new figure has moves to the first place that is named.
+            relocate(&mut self.panels, row, col);
+            return;
+        }
+        self.here = self.panels.len();
+        let done = push(&mut self.panels, fresh(row, col));
+        if let Err(e) = done {
+            self.failed(e);
+        }
+    }
+
+    pub fn spanning(&mut self, rows: usize, cols: usize) {
+        let n = self.here;
+        if n >= self.panels.len() || rows == 0 || cols == 0 {
+            self.failed(Error::Domain);
+            return;
+        }
+        if self.panels[n].row +% rows > self.rows || self.panels[n].col +% cols > self.cols {
+            self.failed(Error::Domain);
+            return;
+        }
+        widen(&mut self.panels, n, rows, cols);
+    }
+
+    pub fn share_x(&mut self, how: Share) {
+        self.share_x = how;
+    }
+
+    pub fn share_y(&mut self, how: Share) {
+        self.share_y = how;
+    }
+
+    pub fn letters(&mut self) {
+        self.letters = true;
+    }
+
+    pub fn heading(&mut self, text: &[u8]) {
+        let done = checked(&self.theme, &text);
+        match done {
+            Ok(v) => {
+                self.heading = v;
+            }
+            Err(e) => self.failed(e),
+        }
+    }
+
+    pub fn describe(&mut self, title: &[u8], about: &[u8]) {
+        let a = mended(&title);
+        match a {
+            Ok(v) => {
+                self.title = v;
+            }
+            Err(e) => self.failed(e),
+        }
+        let b = mended(&about);
+        match b {
+            Ok(v) => {
+                self.about = v;
+            }
+            Err(e) => self.failed(e),
+        }
+    }
+
+    pub fn series(&mut self, name: &[u8]) {
+        let known = called(&self.series, &name);
+        if known < self.series.len() {
+            self.open = Some(known);
+            self.before = self.marks.len();
+            return;
+        }
+        let done = checked(&self.theme, &name);
+        match done {
+            Ok(v) => {
+                let slot = free_slot(&self.series, &self.marks, self.here, name.len() > 0);
+                self.open = Some(self.series.len());
+                self.before = self.marks.len();
+                let added = push(&mut self.series, unstyled(v, slot));
+                if let Err(e) = added {
+                    self.failed(e);
+                }
+            }
+            Err(e) => self.failed(e),
+        }
+    }
+
+    pub fn failed(&mut self, e: Error) {
+        if self.fault == None {
+            self.fault = Some(e);
+        }
+    }
+}
+
+pub fn unstyled(name: Vec<u8>, slot: usize) -> Series {
+    Series { name: name, slot: slot, color: None, marker: None, pattern: None }
+}
+
+pub fn checked(t: &Theme, text: &[u8]) -> Result<Vec<u8>, Error> {
+    markup(face(&t), 8.0, &text)?;
+    copied(&text)
+}
+
+/// The number of the panel at a place, or the number of panels.
+fn found(panels: &[Panel], row: usize, col: usize) -> usize {
+    for i in 0..panels.len() {
+        if panels[i].row == row && panels[i].col == col {
+            return i;
+        }
+    }
+    panels.len()
+}
+
+/// Whether the first panel has no marks and no texts yet.
+fn untouched(panels: &[Panel], marks: &[Mark]) -> bool {
+    if panels.len() == 0 || marks.len() > 0 {
+        return false;
+    }
+    panels[0].title.len() == 0 && panels[0].x.label.len() == 0 && panels[0].y.label.len() == 0
+}
+
+fn relocate(panels: &mut [Panel], row: usize, col: usize) {
+    if panels.len() > 0 {
+        panels[0].row = row;
+        panels[0].col = col;
+    }
+}
+
+fn widen(panels: &mut [Panel], i: usize, rows: usize, cols: usize) {
+    if i < panels.len() {
+        panels[i].rows = rows;
+        panels[i].cols = cols;
+    }
+}
+
+/// That is a place that no series of the panel has and, for one with a name, no other with a name.
+pub fn free_slot(series: &[Series], marks: &[Mark], panel: usize, named: bool) -> usize {
+    for slot in 0..series.len() {
+        let mut taken = false;
+        for i in 0..series.len() {
+            if series[i].slot == slot
+                && (named && series[i].name.len() > 0 || is_in(&marks, panel, i)) {
+                taken = true;
+            }
+        }
+        if !taken {
+            return slot;
+        }
+    }
+    series.len()
+}
+
+/// The number of the series with a name, or the number of series.
+fn called(series: &[Series], name: &[u8]) -> usize {
+    for i in 0..series.len() {
+        if name.len() > 0 && equal(&series[i].name, &name) {
+            return i;
+        }
+    }
+    series.len()
+}
+
+/// Whether a panel has a mark of a series.
+fn is_in(marks: &[Mark], panel: usize, series: usize) -> bool {
+    for i in 0..marks.len() {
+        if marks[i].panel == panel && marks[i].series == series {
+            return true;
+        }
+    }
+    false
+}

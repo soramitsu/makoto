@@ -1,0 +1,84 @@
+use ml_error::Error;
+use ml_matrix::{Matrix, shaped};
+use ml_model_limit::Limit;
+
+/// The columns, factors and coefficients of a fit in the units of the caller.
+
+/// The fit of the observations that are not separated. It gives the predictions.
+pub struct Basis {
+    /// The columns that these observations tell apart, and the others with their factors: row
+    /// `i` of `aliases` gives column `aliased[i]` from the columns in `kept`.
+    pub kept: Vec<usize>,
+    pub aliased: Vec<usize>,
+    pub aliases: Matrix,
+    /// A coefficient for each column, 0 for those that are not in `kept`.
+    pub coefficients: Vec<f64>,
+    /// `G` with `G G^T = (X^T W X)^-1` for the working weights `W`.
+    pub root: Matrix,
+    /// The directions along which the likelihood rises for ever, a row for each and a column
+    /// for each column of the design. No rows without separation. The largest magnitude in a
+    /// row, over the units of its columns, is of the size of 1.
+    pub directions: Matrix,
+}
+
+/// The parts of `b` belong to `p` columns.
+pub spec fn based(b: Basis, p: int) -> bool {
+    b.coefficients.len() == p
+        && shaped(b.aliases, b.aliased.len(), b.kept.len())
+        && shaped(b.root, b.kept.len(), b.kept.len())
+        && shaped(b.directions, b.directions.rows as int, p)
+}
+
+pub fn is_based(b: &Basis) -> bool
+    ensures result == based(b, b.coefficients.len());
+
+/// The basis of `l` for columns that were multiplied by `2^-exponents[j]`.
+pub fn unscaled(l: &Limit, exponents: &[i32]) -> Result<Basis, Error>
+    uses alloc
+    ensures match result {
+        Ok(b) => based(b, exponents.len()),
+        Err(_) => true,
+    };
+
+/// The factors that give the columns `aliased` from the columns `kept`, in the units of the
+/// caller.
+pub fn unscaled_factors(
+    aliases: &Matrix,
+    kept: &[usize],
+    aliased: &[usize],
+    exponents: &[i32],
+) -> Result<Matrix, Error>
+    uses alloc;
+
+/// What is known of each coefficient of the design.
+pub struct Known {
+    /// The estimate, infinite when the likelihood rises for ever as it grows or falls, NaN when
+    /// the data do not determine it.
+    pub coefficients: Vec<f64>,
+    /// The norm of its row of `root`, NaN where the coefficient is not finite. Times the square
+    /// root of the dispersion it is the standard error.
+    pub errors: Vec<f64>,
+}
+
+/// `whole_aliased` holds the columns that depend on others in the whole design.
+pub fn known(b: &Basis, whole_aliased: &[usize]) -> Result<Known, Error>
+    uses alloc
+    requires based(b, b.coefficients.len());
+
+/// The linear predictor of a row, without an offset.
+#[derive(Copy)]
+pub struct Place {
+    /// Infinite when a direction moves the row.
+    pub u: f64,
+    /// The norm of `G^T x`, 0 for an infinite `u`.
+    pub lever: f64,
+    /// Whether the fit determines `u`.
+    pub determined: bool,
+}
+
+/// `picked` and `spare` are working storage.
+pub fn place(b: &Basis, row: &[f64], picked: &mut [f64], spare: &mut [f64]) -> Place
+    requires based(b, row.len())
+    requires picked.len() == b.kept.len() && spare.len() == b.kept.len()
+    ensures picked.len() == old(picked).len()
+    ensures spare.len() == old(spare).len();

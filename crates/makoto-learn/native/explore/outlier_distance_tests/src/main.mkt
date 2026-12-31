@@ -1,0 +1,696 @@
+// Checks of `ml_outlier_distance` and `ml_outlier_robust`. The program draws tables from seeds
+// and writes them with every result to the directory named by argument 1. `verify.py` computes
+// the distances in exact fractions, and finds the smallest determinant by trying all sets of rows.
+// Properties that need no reference are checked here.
+//
+// Without an argument the program prints a few cases, for the interpreter.
+
+mod ml_buffer;
+mod ml_check;
+mod ml_chi_squared;
+mod ml_cholesky;
+mod ml_condition;
+mod ml_draw;
+mod ml_erf;
+mod ml_error;
+mod ml_exp;
+mod ml_extended;
+mod ml_files;
+mod ml_gamma;
+mod ml_igamma;
+mod ml_linalg;
+mod ml_log;
+mod ml_matrix;
+mod ml_matrix_cells;
+mod ml_matrix_columns;
+mod ml_matrix_gram;
+mod ml_matrix_parts;
+mod ml_matrix_product;
+mod ml_matrix_triangular;
+mod ml_normal;
+mod ml_outlier;
+mod ml_outlier_dependent;
+mod ml_outlier_distance;
+mod ml_outlier_robust;
+mod ml_outlier_samples;
+mod ml_outlier_search;
+mod ml_outlier_subsets;
+mod ml_outlier_units;
+mod ml_outlier_wild;
+mod ml_outlier_tables;
+mod ml_outlier_text;
+mod ml_qr;
+mod ml_qr_pivot;
+mod ml_random;
+mod ml_real;
+mod ml_reflect;
+mod ml_sort;
+mod ml_special_tables;
+mod ml_stats;
+mod ml_stats_moments;
+mod ml_stats_order;
+mod ml_stats_quantile;
+mod ml_stats_robust;
+mod ml_stats_sums;
+mod ml_sum;
+mod ml_transition;
+mod ml_trig;
+mod ml_unfold;
+mod ml_vec;
+mod ml_vector;
+
+use ml_buffer::Buffer;
+use ml_check::Report;
+use ml_error::Error;
+use ml_files::write_file;
+use ml_matrix::Matrix;
+use ml_outlier::{Cut, spread};
+use ml_outlier_dependent::dependent_columns;
+use ml_outlier_distance::{Distances, mahalanobis, mahalanobis_present};
+use ml_outlier_robust::{Robust, robust, robust_present};
+use ml_outlier_samples::pick;
+use ml_outlier_search::{Search, search_default, usual_size};
+use ml_outlier_subsets::{closest, ellipsoid, squared_distances};
+use ml_outlier_tables::{TABLES, pierce, remapped, reordered, table};
+use ml_outlier_units::prepared;
+use ml_outlier_wild::wild_rows;
+use ml_outlier_text::{counts, floats, record, same_counts, same_record};
+use ml_random::{Rng, permutation, seeded};
+use ml_real::NAN;
+use ml_vec::{filled, identity, push};
+
+fn main() -> u8
+    uses io, alloc, env, fs
+{
+    let mut text = [0u8; 1024];
+    let length = os_arg(1, &mut text);
+    let mut r = Report::new();
+    // A missing argument is -2. Any other error would run the small set unseen.
+    if length < 0 && length != -2 {
+        r.expect("argument 1 can be read", false);
+        return r.finish();
+    }
+    let done = if length > 0 { full(&mut r) } else { small(&mut r) };
+    match done {
+        Ok(_) => {}
+        Err(_) => r.expect("no error", false),
+    }
+    r.finish()
+}
+
+fn write(name: &[u8], b: Buffer, r: &mut Report) -> Result<(), Error>
+    uses io, alloc, env, fs
+{
+    let mut own = b;
+    let text = own.finish()?;
+    let mut place = ml_files::argument(1)?;
+    ml_vec::extend(&mut place, &name)?;
+    let n = write_file(&place, &text)?;
+    r.expect("the file is written", n == text.len());
+    Ok(())
+}
+
+fn full(r: &mut Report) -> Result<(), Error>
+    uses io, alloc, env, fs
+{
+    print_bytes("the full set\n");
+    let mut b = Buffer::new();
+    for k in 0..900usize {
+        classical_case(&mut b, k, 2 + (k *% 7) % 29)?;
+    }
+    write("/classical.txt", b, &mut r)?;
+    let mut c = Buffer::new();
+    for k in 0..900usize {
+        let starts: usize = if k < 700 { 500 } else { 3 };
+        robust_case(&mut c, k, starts)?;
+    }
+    write("/robust.txt", c, &mut r)?;
+    let mut d = Buffer::new();
+    for k in 0..12usize {
+        large_case(&mut d, k)?;
+    }
+    write("/large.txt", d, &mut r)?;
+    for k in 0..300usize {
+        properties(&mut r, k)?;
+    }
+    refusals(&mut r)?;
+    dependent_columns(&mut r, 300, 1e-3)?;
+    wild_rows(&mut r, 100, 1e7)?;
+    hidden_group(&mut r)?;
+    rates()
+}
+
+fn small(r: &mut Report) -> Result<(), Error>
+    uses io, alloc
+{
+    print_bytes("the small set\n");
+    let mut b = Buffer::new();
+    for k in 0..9usize {
+        classical_case(&mut b, k, 6 + k)?;
+    }
+    for k in 0..4usize {
+        robust_case_of(&mut b, k, 7, 2, 4, 2)?;
+    }
+    let text = b.finish()?;
+    print_bytes(&text);
+    refusals(&mut r)
+}
+
+// ---- Cases for the script ----
+
+fn chosen_cut(r: &mut Rng) -> Cut {
+    let k = pick(&mut r, 5);
+    if k == 0 {
+        return Cut::Any(0.05);
+    }
+    if k == 1 {
+        return Cut::Share(0.2);
+    }
+    if k == 2 {
+        return Cut::At(1.5);
+    }
+    Cut::Each(0.025)
+}
+
+fn write_cut(b: &mut Buffer, cut: Cut)
+    uses alloc
+{
+    let v = match cut {
+        Cut::At(t) => [0.0, t],
+        Cut::Each(p) => [1.0, p],
+        Cut::Any(p) => [2.0, p],
+        Cut::Share(p) => [3.0, p],
+    };
+    floats(&mut b, "cut", &v);
+}
+
+fn head(b: &mut Buffer, k: usize, kind: usize, x: &Matrix)
+    uses alloc
+{
+    let first = [k, kind, x.rows, x.cols];
+    counts(&mut b, "case", &first);
+    floats(&mut b, "x", &x.data);
+}
+
+fn classical_case(b: &mut Buffer, k: usize, rows: usize) -> Result<(), Error>
+    uses alloc
+{
+    let mut r = seeded(k as u64 +% 1000);
+    let kind = k % TABLES;
+    let cols = 1 + (k / TABLES) % 5;
+    let x = table(kind, rows, cols, &mut r)?;
+    head(&mut b, k, kind, &x);
+    let cut = chosen_cut(&mut r);
+    write_cut(&mut b, cut);
+    let d = mahalanobis(&x, cut);
+    match d {
+        Ok(t) => {
+            let good = [1usize];
+            counts(&mut b, "result", &good);
+            classical_lines(&mut b, &t);
+        }
+        Err(_) => {
+            let bad = [0usize];
+            counts(&mut b, "result", &bad);
+        }
+    }
+    Ok(())
+}
+
+fn classical_lines(b: &mut Buffer, d: &Distances)
+    uses alloc
+{
+    record(&mut b, &d.flagged);
+    floats(&mut b, "centre", &d.centre);
+    floats(&mut b, "covariance", &d.covariance.data);
+}
+
+/// Small enough to try all sets of rows.
+fn robust_case(b: &mut Buffer, k: usize, starts: usize) -> Result<(), Error>
+    uses alloc
+{
+    let cols = 1 + (k / TABLES) % 3;
+    let rows = cols + 3 + (k *% 5) % (11 - cols);
+    robust_case_of(&mut b, k, rows, cols, starts, 10)
+}
+
+fn robust_case_of(
+    b: &mut Buffer,
+    k: usize,
+    rows: usize,
+    cols: usize,
+    starts: usize,
+    kept: usize,
+) -> Result<(), Error>
+    uses alloc
+{
+    let mut r = seeded(k as u64 +% 5000);
+    let kind = k % TABLES;
+    let x = table(kind, rows, cols, &mut r)?;
+    head(&mut b, k, kind, &x);
+    let cut = chosen_cut(&mut r);
+    write_cut(&mut b, cut);
+    let some = pick(&mut r, 3);
+    let usual = usual_size(rows, cols);
+    let h = if some == 0 && usual < rows { usual + 1 } else { usual };
+    let config = Search { size: h, starts: starts, kept: kept, limit: 200 };
+    let sizes = [h, starts, kept];
+    counts(&mut b, "search", &sizes);
+    let d = robust(&x, &config, cut, &mut r);
+    robust_lines(&mut b, &d);
+    trail(&mut b, &x, h, &mut r)
+}
+
+fn robust_lines(b: &mut Buffer, d: &Result<Robust, Error>)
+    uses alloc
+{
+    match d {
+        Ok(t) => {
+            let good = [1usize];
+            counts(&mut b, "result", &good);
+            robust_parts(&mut b, &t);
+        }
+        Err(_) => {
+            let bad = [0usize];
+            counts(&mut b, "result", &bad);
+        }
+    }
+}
+
+fn robust_parts(b: &mut Buffer, d: &Robust)
+    uses alloc
+{
+    record(&mut b, &d.flagged);
+    floats(&mut b, "centre", &d.centre);
+    floats(&mut b, "covariance", &d.covariance.data);
+    floats(&mut b, "raw_scores", &d.raw_scores);
+    floats(&mut b, "raw_centre", &d.raw_centre);
+    floats(&mut b, "raw_covariance", &d.raw_covariance.data);
+    counts(&mut b, "subset", &d.subset);
+    let numbers = [d.log_determinant, d.raw_factor, d.factor];
+    floats(&mut b, "numbers", &numbers);
+    let sizes = [d.kept, d.followed, d.agreeing, d.steps, if d.converged { 1usize } else { 0 }];
+    counts(&mut b, "found", &sizes);
+}
+
+/// Concentration steps from random rows, each set of rows on a line of its own.
+fn trail(b: &mut Buffer, x: &Matrix, h: usize, r: &mut Rng) -> Result<(), Error>
+    uses alloc
+{
+    let p = prepared(&x, true);
+    match p {
+        Ok(t) => trail_of(&mut b, &t.z, h, &mut r),
+        Err(_) => Ok(()),
+    }
+}
+
+fn first_of(order: &[usize], h: usize) -> Result<Vec<usize>, Error>
+    uses alloc
+{
+    let mut rows: Vec<usize> = vec_new();
+    for i in 0..order.len() {
+        if i < h {
+            push(&mut rows, order[i])?;
+        }
+    }
+    Ok(rows)
+}
+
+fn trail_of(b: &mut Buffer, z: &Matrix, h: usize, r: &mut Rng) -> Result<(), Error>
+    uses alloc
+{
+    let order = permutation(z.rows, &mut r)?;
+    let mut rows = first_of(&order, h)?;
+    for _i in 0..6usize {
+        counts(&mut b, "trail", &rows);
+        let e = ellipsoid(&z, &rows)?;
+        match e {
+            Some(f) => {
+                let d = squared_distances(&z, &f.centre, &f.factor)?;
+                rows = closest(&d, h)?;
+            }
+            None => {
+                return Ok(());
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Tables above the size where the search works in groups. A quarter of the rows is moved.
+fn large_case(b: &mut Buffer, k: usize) -> Result<(), Error>
+    uses alloc
+{
+    let mut r = seeded(k as u64 +% 7000);
+    let cols = 2 + k % 4;
+    let rows = 500 +% 170 *% k;
+    let mut x = table(k % 2, rows, cols, &mut r)?;
+    move_rows(&mut x.data, cols, rows / 4, 9.0);
+    head(&mut b, k, k % 2, &x);
+    let cut = Cut::Each(0.001);
+    write_cut(&mut b, cut);
+    let sizes = [usual_size(rows, cols), 500, 10];
+    counts(&mut b, "search", &sizes);
+    let config = search_default();
+    let d = robust(&x, &config, cut, &mut r);
+    robust_lines(&mut b, &d);
+    Ok(())
+}
+
+/// Add `far` to the first column of the first `count` rows, and take it from the last.
+fn move_rows(x: &mut [f64], cols: usize, count: usize, far: f64) {
+    if cols == 0 {
+        return;
+    }
+    for k in 0..x.len() {
+        if k / cols < count {
+            if k % cols == 0 {
+                x[k] = x[k] + far;
+            }
+            if k % cols + 1 == cols {
+                x[k] = x[k] - far;
+            }
+        }
+    }
+}
+
+// ---- Properties ----
+
+/// The largest relative difference of two lists.
+fn gap(a: &[f64], b: &[f64]) -> f64 {
+    if a.len() != b.len() {
+        return ml_real::INFINITY;
+    }
+    let mut most = 0.0;
+    for i in 0..a.len() {
+        let size = f64_abs(a[i]);
+        let d = f64_abs(a[i] - b[i]) / (if size > 0.0 { size } else { 1.0 });
+        if !(d <= most) {
+            most = d;
+        }
+    }
+    most
+}
+
+fn gather(xs: &[f64], order: &[usize], out: &mut [f64]) {
+    for i in 0..out.len() {
+        if i < order.len() && order[i] < xs.len() {
+            out[i] = xs[order[i]];
+        }
+    }
+}
+
+fn properties(r: &mut Report, k: usize) -> Result<(), Error>
+    uses io, alloc
+{
+    let mut g = seeded(k as u64 +% 20000);
+    let kinds = [0usize, 1, 6];
+    let cols = 1 + k % 5;
+    let more = pick(&mut g, 60);
+    let rows = more +% 30;
+    let x = table(kinds[k % 3], rows, cols, &mut g)?;
+    let cut = Cut::Each(0.05);
+    let config = Search { size: 0, starts: 60, kept: 5, limit: 200 };
+    let a = mahalanobis(&x, cut)?;
+    let mut one = seeded(k as u64);
+    let c = robust(&x, &config, cut, &mut one)?;
+    let mut again = seeded(k as u64);
+    let c2 = robust(&x, &config, cut, &mut again)?;
+    r.expect("the same seed gives the same record", same_record(&c.flagged, &c2.flagged));
+    // The numbers move by an invertible linear map and a shift.
+    let y = remapped(&x, &mut g)?;
+    let b = mahalanobis(&y, cut)?;
+    r.expect("distances after a linear map", gap(&a.flagged.scores, &b.flagged.scores) < 1e-12);
+    r.expect("flags after a linear map", same_counts(&a.flagged.rows, &b.flagged.rows));
+    let mut other = seeded(k as u64);
+    let d = robust(&y, &config, cut, &mut other)?;
+    r.expect("the robust subset after a linear map", same_counts(&c.subset, &d.subset));
+    r.expect(
+        "robust distances after a linear map",
+        gap(&c.flagged.scores, &d.flagged.scores) < 1e-11,
+    );
+    r.expect("robust flags after a linear map", same_counts(&c.flagged.rows, &d.flagged.rows));
+    // Rows in another order.
+    let order = permutation(rows, &mut g)?;
+    let mixed = reordered(&x, &order)?;
+    let e = mahalanobis(&mixed, cut)?;
+    let mut wanted = filled(rows, 0.0)?;
+    gather(&a.flagged.scores, &order, &mut wanted);
+    r.expect("distances of rows in another order", gap(&wanted, &e.flagged.scores) < 1e-13);
+    far_units(&mut r, &x, &a, &c, k)?;
+    holes(&mut r, &x, &mut g, k)
+}
+
+fn enlarge(x: &mut [f64], times: f64) {
+    for i in 0..x.len() {
+        x[i] = x[i] * times;
+    }
+}
+
+/// All numbers times a power of two near the ends of the range give the same bits.
+fn far_units(r: &mut Report, x: &Matrix, a: &Distances, c: &Robust, k: usize) -> Result<(), Error>
+    uses io, alloc
+{
+    let powers = [-900i32, 981, 995, 997, 998, 999, 1000, 1001, 1015];
+    let unit = ml_real::power_of_two(powers[k % 9]);
+    let mut y = ml_matrix::copied(&x)?;
+    enlarge(&mut y.data, unit);
+    let cut = Cut::Each(0.05);
+    let b = mahalanobis(&y, cut)?;
+    r.expect("distances in far units", same_record(&a.flagged, &b.flagged));
+    let config = Search { size: 0, starts: 60, kept: 5, limit: 200 };
+    let mut g = seeded(k as u64);
+    let d = robust(&y, &config, cut, &mut g)?;
+    r.expect("robust distances in far units", same_record(&c.flagged, &d.flagged));
+    Ok(())
+}
+
+fn scatter_rows(x: &Matrix, rows: &[usize], n: usize) -> Result<Matrix, Error>
+    uses alloc
+{
+    let mut wide = ml_matrix::constant(n, x.cols, NAN)?;
+    for i in 0..rows.len() {
+        if i < x.rows {
+            let row = ml_matrix::row(&x, i)?;
+            ml_matrix_parts::put_row(&mut wide, rows[i], &row)?;
+        }
+    }
+    Ok(wide)
+}
+
+/// Rows with missing numbers change nothing for the others.
+fn holes(r: &mut Report, x: &Matrix, g: &mut Rng, k: usize) -> Result<(), Error>
+    uses io, alloc
+{
+    // Every third row of a longer table is missing.
+    let n = x.rows +% x.rows / 2;
+    let mut rows: Vec<usize> = vec_new();
+    for i in 0..n {
+        if i % 3 != 1 && rows.len() < x.rows {
+            push(&mut rows, i)?;
+        }
+    }
+    if rows.len() != x.rows {
+        return Ok(());
+    }
+    let wide = scatter_rows(&x, &rows, n)?;
+    let cut = Cut::Any(0.2);
+    let a = mahalanobis(&x, cut)?;
+    let b = mahalanobis_present(&wide, cut)?;
+    let s = spread(&a.flagged, &rows, n)?;
+    r.expect("missing rows", same_record(&s, &b.flagged) && b.flagged.missing == n -% x.rows);
+    let config = Search { size: 0, starts: 20, kept: 3, limit: 200 };
+    let mut one = seeded(k as u64);
+    let c = robust(&x, &config, cut, &mut one)?;
+    let mut two = seeded(k as u64);
+    let d = robust_present(&wide, &config, cut, &mut two)?;
+    let t = spread(&c.flagged, &rows, n)?;
+    r.expect("missing rows of the robust distance", same_record(&t, &d.flagged));
+    // Holes in any place are only counted.
+    let mut torn = ml_matrix::copied(&x)?;
+    pierce(&mut torn, 40, &mut g);
+    let e = mahalanobis_present(&torn, cut)?;
+    r.expect("rows with holes", e.flagged.used +% e.flagged.missing == x.rows);
+    Ok(())
+}
+
+fn refuses(x: &Matrix, r: &mut Rng) -> bool
+    uses alloc
+{
+    let cut = Cut::Each(0.025);
+    let a = match mahalanobis(&x, cut) {
+        Ok(_) => false,
+        Err(_) => true,
+    };
+    let config = Search { size: 0, starts: 5, kept: 2, limit: 50 };
+    let c = robust(&x, &config, cut, &mut r);
+    let b = match c {
+        Ok(_) => false,
+        Err(_) => true,
+    };
+    a && b
+}
+
+fn refusals(r: &mut Report) -> Result<(), Error>
+    uses io, alloc
+{
+    let mut g = seeded(3);
+    let single = table(0, 1, 2, &mut g)?;
+    let done1 = refuses(&single, &mut g);
+    r.expect("a single row", done1);
+    let wide = table(0, 4, 4, &mut g)?;
+    let done2 = refuses(&wide, &mut g);
+    r.expect("as many rows as columns", done2);
+    let flat = ml_matrix::constant(10, 2, 1.5)?;
+    let done3 = refuses(&flat, &mut g);
+    r.expect("all rows equal", done3);
+    let still = table(8, 12, 3, &mut g)?;
+    let done4 = refuses(&still, &mut g);
+    r.expect("a constant column", done4);
+    let bound = table(7, 12, 3, &mut g)?;
+    let done5 = refuses(&bound, &mut g);
+    r.expect("dependent columns", done5);
+    let none = ml_matrix::zeros(5, 0)?;
+    let done6 = refuses(&none, &mut g);
+    r.expect("no columns", done6);
+    let mut torn = table(0, 12, 2, &mut g)?;
+    ml_matrix::put(&mut torn, 3, 1, NAN);
+    let done7 = refuses(&torn, &mut g);
+    r.expect("a missing number", done7);
+    ml_matrix::put(&mut torn, 3, 1, ml_real::INFINITY);
+    let done8 = refuses(&torn, &mut g);
+    r.expect("an infinity", done8);
+    // Seven of twelve rows have the same number in the second column.
+    let mut tied = table(0, 12, 2, &mut g)?;
+    for i in 0..7usize {
+        if ml_matrix::is_valid(&tied) && i < tied.rows && 1 < tied.cols {
+            ml_matrix::put(&mut tied, i, 1, 0.25);
+        }
+    }
+    let fair = mahalanobis(&tied, Cut::Each(0.025));
+    r.expect(
+        "ties in a column do not stop the classical distance",
+        match fair {
+            Ok(_) => true,
+            Err(_) => false,
+        },
+    );
+    let config = Search { size: 0, starts: 60, kept: 3, limit: 50 };
+    let hard = robust(&tied, &config, Cut::Each(0.025), &mut g);
+    r.expect(
+        "half of the rows on a line stop the robust one",
+        match hard {
+            Ok(_) => false,
+            Err(_) => true,
+        },
+    );
+    let d = [3.0, 1.0, 1.0, 1.0, 0.5];
+    let near = closest(&d, 3)?;
+    let wanted = [1usize, 2, 4];
+    r.expect("of equal distances the lowest rows", same_counts(&near, &wanted));
+    Ok(())
+}
+
+/// Whether the flagged rows are the first `count` with at most `more` others.
+fn caught(rows: &[usize], count: usize, more: usize) -> bool {
+    let mut n: usize = 0;
+    for i in 0..rows.len() {
+        if rows[i] < count {
+            n = n +% 1;
+        }
+    }
+    n == count && rows.len() -% n <= more
+}
+
+fn few(rows: &[usize], count: usize) -> usize {
+    let mut n: usize = 0;
+    for i in 0..rows.len() {
+        if rows[i] < count {
+            n = n +% 1;
+        }
+    }
+    n
+}
+
+/// 100 rows of 5 numbers, 30 of them in a group of their own, 100 times.
+fn hidden_group(r: &mut Report) -> Result<(), Error>
+    uses io, alloc
+{
+    let mut classical: usize = 0;
+    let mut sturdy: usize = 0;
+    for k in 0..100usize {
+        let mut g = seeded(k as u64 +% 40000);
+        let mut x = table(0, 100, 5, &mut g)?;
+        move_rows(&mut x.data, 5, 30, 8.0);
+        let a = mahalanobis(&x, Cut::Each(0.001))?;
+        classical = classical +% few(&a.flagged.rows, 30);
+        let config = search_default();
+        let b = robust(&x, &config, Cut::Each(0.001), &mut g)?;
+        sturdy = sturdy +% few(&b.flagged.rows, 30);
+    }
+    let mut b = Buffer::new();
+    b.text("of 3000 outliers in groups of 30 among 100 rows, the classical distance flags ");
+    b.uint(classical as u64);
+    b.text(" and the robust one ");
+    b.uint(sturdy as u64);
+    b.byte(10);
+    let text = b.finish()?;
+    print_bytes(&text);
+    r.expect("the robust distance sees a group", sturdy > 2990 && classical < 100);
+    Ok(())
+}
+
+/// The share of clean normal rows that `Each(0.025)` flags.
+fn rates() -> Result<(), Error>
+    uses io, alloc
+{
+    let sizes = [20usize, 50, 100, 200, 500, 2000];
+    let widths = [2usize, 5, 10];
+    for j in 0..widths.len() {
+        for i in 0..sizes.len() {
+            if sizes[i] > 2 *% widths[j] {
+                let sets = if sizes[i] > 200 { 100usize } else { 400 };
+                rate(sizes[i], widths[j], sets)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// `100 count / total` in hundredths.
+fn hundredths(count: usize, total: usize) -> i64 {
+    if total == 0 {
+        return 0;
+    }
+    (count *% 10000 / total) as% i64
+}
+
+fn rate(rows: usize, cols: usize, sets: usize) -> Result<(), Error>
+    uses io, alloc
+{
+    let mut classical: usize = 0;
+    let mut sturdy: usize = 0;
+    let config = Search { size: 0, starts: 100, kept: 5, limit: 200 };
+    for k in 0..sets {
+        let mut g = seeded(k as u64 +% 600000);
+        let x = table(0, rows, cols, &mut g)?;
+        let a = mahalanobis(&x, Cut::Each(0.025))?;
+        classical = classical +% a.flagged.rows.len();
+        let b = robust(&x, &config, Cut::Each(0.025), &mut g)?;
+        sturdy = sturdy +% b.flagged.rows.len();
+    }
+    let total = rows *% sets;
+    let mut b = Buffer::new();
+    b.text("clean rows flagged at 2.5 %, ");
+    b.uint(rows as u64);
+    b.text(" rows of ");
+    b.uint(cols as u64);
+    b.text(": classical ");
+    b.fixed(hundredths(classical, total), 2);
+    b.text(" %, robust ");
+    b.fixed(hundredths(sturdy, total), 2);
+    b.text(" %\n");
+    let text = b.finish()?;
+    print_bytes(&text);
+    Ok(())
+}

@@ -1,0 +1,154 @@
+use ml_real::{max, min};
+use ml_space_facet::{NOBODY, Place, corner_at, depth, facet_at, part};
+use ml_vec::{extend, push};
+
+/// How far corner `i` of a facet lies before a plane.
+fn ahead(corners: &[Place], a: &Facet, i: usize, blade: &Facet) -> f64 {
+    let p = corner_at(&corners, a.first +% i);
+    p.z - depth(&blade, p.x, p.y)
+}
+
+pub fn side(f: &Facets, k: usize, blade: &Facet) -> Side {
+    let a = facet_at(&f.all, k);
+    let mut low: f64 = 0.0;
+    let mut high: f64 = 0.0;
+    for i in 0..a.count {
+        let d = ahead(&f.corners, &a, i, &blade);
+        low = min(low, d);
+        high = max(high, d);
+    }
+    if low < 0.0 - FINE {
+        return if high > FINE { Side::Both } else { Side::Behind };
+    }
+    if high > FINE { Side::Before } else { Side::Within }
+}
+
+/// The corners of a part under construction, and which sides are those of the given facet.
+struct Outline {
+    corners: Vec<Place>,
+    sides: u32,
+}
+
+/// Add a corner and say whether the side after it is a flagged one.
+fn turn(o: &mut Outline, p: Place, flagged: bool) -> Result<(), Error>
+    uses alloc
+{
+    let n = o.corners.len();
+    if flagged && n < 32 {
+        o.sides = o.sides | (1u32 <<% (n as% u32));
+    }
+    push(&mut o.corners, p)
+}
+
+/// -1 behind, 1 before and 0 in a plane.
+fn sign(d: f64) -> i32 {
+    if d > FINE {
+        return 1;
+    }
+    if d < 0.0 - FINE { -1 } else { 0 }
+}
+
+/// The point between two corners where the depth difference is 0.
+fn crossing(p: Place, q: Place, a: f64, b: f64) -> Place {
+    let t = a / (a - b);
+    Place { x: p.x + t * (q.x - p.x), y: p.y + t * (q.y - p.y), z: p.z + t * (q.z - p.z) }
+}
+
+fn is_flagged(sides: u32, i: usize) -> bool {
+    if i >= 32 {
+        return false;
+    }
+    (sides >> (i as u32)) & 1 == 1
+}
+
+/// The part of a facet on the side `keep` of a plane, -1 for behind and 1 for before.
+fn half(corners: &[Place], a: &Facet, blade: &Facet, keep: i32) -> Result<Outline, Error>
+    uses alloc
+{
+    let mut o = Outline { corners: vec_new(), sides: 0 };
+    for i in 0..a.count {
+        let next: usize = if i +% 1 < a.count { i +% 1 } else { 0 };
+        let p = corner_at(&corners, a.first +% i);
+        let q = corner_at(&corners, a.first +% next);
+        let d = ahead(&corners, &a, i, &blade);
+        let e = ahead(&corners, &a, next, &blade);
+        let here = sign(d);
+        let there = sign(e);
+        let flagged = is_flagged(a.sides, i);
+        if here == keep {
+            turn(&mut o, p, flagged)?;
+            if there != 0 && there != keep {
+                turn(&mut o, crossing(p, q, d, e), false)?;
+            }
+        } else {
+            if here == 0 {
+                turn(&mut o, p, flagged && (there == 0 || there == keep))?;
+            } else {
+                if there == keep {
+                    turn(&mut o, crossing(p, q, d, e), flagged)?;
+                }
+            }
+        }
+    }
+    Ok(o)
+}
+
+/// Append the corners of a part. The result is the part, or an empty facet.
+fn stored(f: &mut Facets, o: &Outline, like: &Facet) -> Result<Facet, Error>
+    uses alloc
+{
+    let first = f.corners.len();
+    let made = part(&o.corners, first, &like, o.sides);
+    match made {
+        Some(p) => {
+            extend(&mut f.corners, &o.corners)?;
+            Ok(p)
+        }
+        None => {
+            let mut none = like;
+            none.count = 0;
+            Ok(none)
+        }
+    }
+}
+
+fn put(all: &mut [Facet], k: usize, x: Facet) {
+    if k < all.len() {
+        all[k] = x;
+    }
+}
+
+/// Part a facet from its mate.
+fn part_mates(all: &mut [Facet], k: usize) {
+    if k < all.len() {
+        let m = all[k].mate;
+        all[k].mate = NOBODY;
+        if m < all.len() {
+            all[m].mate = NOBODY;
+        }
+    }
+}
+
+pub fn cut(f: &mut Facets, k: usize, blade: &Facet) -> Result<bool, Error> {
+    let both = match side(&f, k, &blade) {
+        Side::Both => true,
+        _ => false,
+    };
+    if !both {
+        return Ok(false);
+    }
+    part_mates(&mut f.all, k);
+    let whole = facet_at(&f.all, k);
+    if whole.count >= FULL {
+        return Ok(false);
+    }
+    let far = half(&f.corners, &whole, &blade, -1)?;
+    let near = half(&f.corners, &whole, &blade, 1)?;
+    let one = stored(&mut f, &far, &whole)?;
+    let two = stored(&mut f, &near, &whole)?;
+    put(&mut f.all, k, one);
+    if two.count > 0 {
+        push(&mut f.all, two)?;
+    }
+    Ok(true)
+}

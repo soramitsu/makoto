@@ -1,0 +1,68 @@
+use ml_extended::{Tail, exactly, ln_extended, logarithm, over, rounded, whole};
+use ml_ibeta::{Share, beta_density, beta_density_near_zero, beta_p, beta_p_inv, beta_q, beta_q_inv};
+use ml_igamma::shape;
+use ml_real::{INFINITY, NAN};
+use ml_sum::{pair_div, two_sum};
+
+/// Below it the density is a power.
+const NEAR: f64 = 1e-150;
+
+fn valid(x: f64, a: f64, b: f64) -> bool {
+    x == x && shape(a) && shape(b)
+}
+
+/// The density at the end of the interval that belongs to the exponent `a`.
+fn at_end(a: f64, b: f64) -> Tail {
+    if a == 1.0 {
+        return Tail { log: exactly(0.0), factor: exactly(b) };
+    }
+    Tail { log: exactly(if a < 1.0 { INFINITY } else { -INFINITY }), factor: exactly(1.0) }
+}
+
+fn density(x: f64, a: f64, b: f64) -> Tail {
+    if x < 0.0 || x > 1.0 {
+        return Tail { log: exactly(-INFINITY), factor: exactly(1.0) };
+    }
+    if x == 0.0 {
+        return at_end(a, b);
+    }
+    if x == 1.0 {
+        return at_end(b, a);
+    }
+    if x < NEAR {
+        return over(beta_density_near_zero(a, b, ln_extended(exactly(x))), x);
+    }
+    let y = two_sum(1.0, -x);
+    let t = over(beta_density(a, b, Share { x: exactly(x), y: y }), x);
+    Tail { log: t.log, factor: pair_div(t.factor, y) }
+}
+
+pub fn pdf(x: f64, a: f64, b: f64) -> f64 {
+    if valid(x, a, b) { rounded(density(x, a, b)) } else { NAN }
+}
+
+pub fn ln_pdf(x: f64, a: f64, b: f64) -> f64 {
+    if valid(x, a, b) { logarithm(density(x, a, b)) } else { NAN }
+}
+
+pub fn cdf(x: f64, a: f64, b: f64) -> f64 {
+    if valid(x, a, b) && (x < 0.0 || x > 1.0) {
+        return rounded(whole(x > 1.0));
+    }
+    beta_p(a, b, x)
+}
+
+pub fn sf(x: f64, a: f64, b: f64) -> f64 {
+    if valid(x, a, b) && (x < 0.0 || x > 1.0) {
+        return rounded(whole(x < 0.0));
+    }
+    beta_q(a, b, x)
+}
+
+pub fn quantile(p: f64, a: f64, b: f64) -> f64 {
+    beta_p_inv(a, b, p)
+}
+
+pub fn sf_quantile(q: f64, a: f64, b: f64) -> f64 {
+    beta_q_inv(a, b, q)
+}

@@ -1,0 +1,393 @@
+use ml_matrix_parts::block;
+use ml_neighbors::{Index, Nearest, build, choose, distances, nearest_own};
+use ml_real::order_key;
+use ml_sort::argsort;
+use ml_vec::{filled, row_fits};
+
+/// The queries whose distances are computed together.
+const BLOCK: usize = 128;
+
+/// When a point has more wrong neighbours than this, all its distances are sorted once, instead
+/// of being compared with each of them.
+const FEW: usize = 32;
+
+pub fn largest_k(n: usize) -> usize {
+    if n < 2 {
+        return 0;
+    }
+    (n - 1) / 2
+}
+
+/// How many elements are at most `t`.
+fn count_to(d: &[f64], t: f64) -> usize {
+    let mut c: usize = 0;
+    for l in 0..d.len() {
+        if d[l] <= t {
+            c = c +% 1;
+        }
+    }
+    c
+}
+
+/// How many elements are below `t`.
+fn count_below(d: &[f64], t: f64) -> usize {
+    let mut c: usize = 0;
+    for l in 0..d.len() {
+        if d[l] < t {
+            c = c +% 1;
+        }
+    }
+    c
+}
+
+/// The rank of point `j` among the distances `d` from point `i`, by comparing them all.
+fn rank_of(d: &[f64], i: usize, j: usize) -> usize
+    requires i < d.len() && j < d.len()
+{
+    let t = d[j];
+    // `j` itself is in the first count, which makes the rank begin at 1.
+    let c = count_to(&d[0..j + 1], t) +% count_below(&d[j + 1..d.len()], t);
+    let own = d[i] < t || (d[i] == t && i < j);
+    if own { c -% 1 } else { c }
+}
+
+/// The place of each point in the order of the distances `d`, counted from 0 and with point `i`
+/// in it.
+fn places(d: &[f64], keys: &mut [i64], place: &mut [usize]) -> Result<(), Error>
+    uses alloc
+    ensures keys.len() == old(keys).len()
+    ensures place.len() == old(place).len()
+{
+    for l in 0..keys.len()
+        invariant keys.len() == old(keys).len()
+    {
+        if l < d.len() {
+            keys[l] = order_key(d[l]);
+        }
+    }
+    let order = argsort(&keys)?;
+    invert(&order, &mut place);
+    Ok(())
+}
+
+fn invert(order: &[usize], place: &mut [usize])
+    ensures place.len() == old(place).len()
+{
+    for t in 0..order.len()
+        invariant place.len() == old(place).len()
+    {
+        let j = order[t];
+        if j < place.len() {
+            place[j] = t;
+        }
+    }
+}
+
+/// Tables for the ranks around one point after another.
+struct Work {
+    /// `seen[j] == i + 1` when `j` is among the nearest points of `i` in the space of the ranks.
+    seen: Vec<usize>,
+    keys: Vec<i64>,
+    place: Vec<usize>,
+}
+
+fn mark(list: &[usize], stamp: usize, seen: &mut [usize])
+    ensures seen.len() == old(seen).len()
+{
+    for t in 0..list.len()
+        invariant seen.len() == old(seen).len()
+    {
+        let j = list[t];
+        if j < seen.len() {
+            seen[j] = stamp;
+        }
+    }
+}
+
+/// How many of `list` are not marked.
+fn strangers(list: &[usize], stamp: usize, seen: &[usize]) -> usize {
+    let mut c: usize = 0;
+    for t in 0..list.len() {
+        let j = list[t];
+        if j < seen.len() && seen[j] != stamp {
+            c = c +% 1;
+        }
+    }
+    c
+}
+
+/// The sum of the ranks beyond `k` of those in `list` that are not marked, each by a count.
+fn beyond_few(d: &[f64], i: usize, k: usize, list: &[usize], stamp: usize, seen: &[usize]) -> usize
+    requires i < d.len()
+{
+    let mut s: usize = 0;
+    for t in 0..list.len() {
+        let j = list[t];
+        if j < seen.len() && j < d.len() && seen[j] != stamp {
+            s = s +% (rank_of(&d, i, j) -% k);
+        }
+    }
+    s
+}
+
+/// The same from the places of all points.
+fn beyond_many(
+    place: &[usize],
+    i: usize,
+    k: usize,
+    list: &[usize],
+    stamp: usize,
+    seen: &[usize],
+) -> usize
+    requires i < place.len()
+{
+    let mut s: usize = 0;
+    for t in 0..list.len() {
+        let j = list[t];
+        if j < seen.len() && j < place.len() && seen[j] != stamp {
+            // The place of `j` counts `i` too when that comes first, and then it is the rank.
+            let rank = if place[i] < place[j] { place[j] } else { place[j] +% 1 };
+            s = s +% (rank -% k);
+        }
+    }
+    s
+}
+
+/// What one point adds: the wrong neighbours and the sum of their ranks beyond `k`.
+#[derive(Copy)]
+struct Wrong {
+    count: usize,
+    beyond: usize,
+}
+
+/// Rank the members of `shown`, the nearest points of `i` in one space, by the distances `d` in
+/// the other, where `true_ones` are the nearest.
+fn wrong_at(
+    d: &[f64],
+    i: usize,
+    k: usize,
+    shown: &[usize],
+    true_ones: &[usize],
+    w: &mut Work,
+) -> Result<Wrong, Error>
+    uses alloc
+{
+    let stamp = i +% 1;
+    mark(&true_ones, stamp, &mut w.seen);
+    let count = strangers(&shown, stamp, &w.seen);
+    if count == 0 || i >= d.len() {
+        return Ok(Wrong { count: count, beyond: 0 });
+    }
+    if count <= FEW {
+        return Ok(Wrong { count: count, beyond: beyond_few(&d, i, k, &shown, stamp, &w.seen) });
+    }
+    places(&d, &mut w.keys, &mut w.place)?;
+    if i >= w.place.len() {
+        return Err(Error::Shape);
+    }
+    Ok(Wrong { count: count, beyond: beyond_many(&w.place, i, k, &shown, stamp, &w.seen) })
+}
+
+/// The wrong neighbours of the points from `from` on, whose distances are the rows of `d`.
+fn wrong_in(
+    d: &[f64],
+    n: usize,
+    from: usize,
+    k: usize,
+    shown: &[usize],
+    true_ones: &[usize],
+    w: &mut Work,
+    out: &mut [Wrong],
+) -> Result<(), Error>
+    uses alloc
+    requires shown.len() == out.len() * k && true_ones.len() == out.len() * k
+    ensures out.len() == old(out).len()
+{
+    if n == 0 {
+        return Ok(());
+    }
+    let rows = out.len();
+    for t in 0..d.len() / n
+        invariant shown.len() == rows * k && true_ones.len() == rows * k
+        invariant out.len() == rows && out.len() == old(out).len()
+    {
+        let i = from +% t;
+        if i < rows {
+            proof {
+                row_fits(i as int, rows as int, k as int);
+            }
+            let at = t *% n;
+            if at <= d.len() && d.len() - at >= n {
+                let one = wrong_at(
+                    &d[at..at + n],
+                    i,
+                    k,
+                    &shown[i * k..i * k + k],
+                    &true_ones[i * k..i * k + k],
+                    &mut w,
+                )?;
+                out[i] = one;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The wrong neighbours of all points in blocks: `shown` holds the nearest points in one space,
+/// and `x` with `metric` is the other, where `true_ones` are the nearest.
+fn wrong_of(
+    x: &Matrix,
+    metric: &Metric,
+    k: usize,
+    shown: &[usize],
+    true_ones: &[usize],
+    out: &mut [Wrong],
+) -> Result<(), Error>
+    uses alloc
+    requires shown.len() == out.len() * k && true_ones.len() == out.len() * k
+    ensures out.len() == old(out).len()
+{
+    let n = out.len();
+    let mut w = Work {
+        seen: filled(n, 0usize)?,
+        keys: filled(n, 0i64)?,
+        place: filled(n, 0usize)?,
+    };
+    for b in 0..n / BLOCK + 1
+        invariant n == out.len() && out.len() == old(out).len()
+        invariant shown.len() == out.len() * k && true_ones.len() == out.len() * k
+    {
+        let from = b *% BLOCK;
+        if from < n {
+            let count = if n - from < BLOCK { n - from } else { BLOCK };
+            let some = block(&x, from, 0, count, x.cols)?;
+            let d = distances(&some, &x, &metric)?;
+            wrong_in(&d.data, n, from, k, &shown, &true_ones, &mut w, &mut out)?;
+        }
+    }
+    Ok(())
+}
+
+/// The nearest `k` points of each, without itself.
+fn near(x: &Matrix, metric: &Metric, k: usize) -> Result<Nearest, Error>
+    uses alloc
+{
+    let ix = build(&x, &metric, choose(x.rows, x.cols, &metric))?;
+    nearest_own(&ix, k, false)
+}
+
+/// The sum of the ranks beyond `k`.
+fn total(w: &[Wrong]) -> usize {
+    let mut s: usize = 0;
+    for i in 0..w.len() {
+        s = s +% w[i].beyond;
+    }
+    s
+}
+
+/// `(whole - 2 s) / whole`.
+fn score(whole: usize, s: usize) -> f64 {
+    ((whole -% 2 *% s) as% f64) / (whole as% f64)
+}
+
+fn scores_of(w: &[Wrong], whole: usize, out: &mut [f64])
+    ensures out.len() == old(out).len()
+{
+    for i in 0..w.len()
+        invariant out.len() == old(out).len()
+    {
+        if i < out.len() {
+            out[i] = score(whole, w[i].beyond);
+        }
+    }
+}
+
+/// Fill in the share that each point kept, and return the number of neighbours kept in all.
+fn shares(w: &[Wrong], k: usize, out: &mut [f64]) -> usize
+    ensures out.len() == old(out).len()
+{
+    let mut s: usize = 0;
+    for i in 0..w.len()
+        invariant out.len() == old(out).len()
+    {
+        if i < out.len() {
+            let same = k -% w[i].count;
+            out[i] = (same as% f64) / (k as% f64);
+            s = s +% same;
+        }
+    }
+    s
+}
+
+pub fn faithfulness(x: &Matrix, metric: &Metric, y: &Matrix, k: usize) -> Result<
+    Faithfulness,
+    Error,
+> {
+    let n = x.rows;
+    if y.rows != n {
+        return Err(Error::Shape);
+    }
+    if n > MOST {
+        return Err(Error::Limit);
+    }
+    if k == 0 || k > largest_k(n) {
+        return Err(Error::Domain);
+    }
+    let plain = Metric::Euclidean;
+    let a = near(&x, &metric, k)?;
+    let b = near(&y, &plain, k)?;
+    let mut false_ones = filled(n, Wrong { count: 0, beyond: 0 })?;
+    let mut lost = filled(n, Wrong { count: 0, beyond: 0 })?;
+    compare(&x, &metric, k, &b.indices, &a.indices, &mut false_ones)?;
+    compare(&y, &plain, k, &a.indices, &b.indices, &mut lost)?;
+    summed(&false_ones, &lost, n, k)
+}
+
+/// `wrong_of` after a test of the sizes.
+fn compare(
+    x: &Matrix,
+    metric: &Metric,
+    k: usize,
+    shown: &[usize],
+    true_ones: &[usize],
+    out: &mut [Wrong],
+) -> Result<(), Error>
+    uses alloc
+    ensures out.len() == old(out).len()
+{
+    match ml_vec::product(out.len(), k) {
+        Some(m) => {
+            if shown.len() != m || true_ones.len() != m {
+                return Err(Error::Shape);
+            }
+            wrong_of(&x, &metric, k, &shown, &true_ones, &mut out)
+        }
+        None => Err(Error::Limit),
+    }
+}
+
+/// The scores from the wrong neighbours. The products are below 2^61 for 2^20 points.
+fn summed(false_ones: &[Wrong], lost: &[Wrong], n: usize, k: usize) -> Result<Faithfulness, Error>
+    uses alloc
+{
+    let one = k *% (2 *% n -% 3 *% k -% 1);
+    let whole = n *% one;
+    let mut trust_of = filled(n, 0.0)?;
+    let mut continuity_of = filled(n, 0.0)?;
+    let mut kept_of = filled(n, 0.0)?;
+    scores_of(&false_ones, one, &mut trust_of);
+    scores_of(&lost, one, &mut continuity_of);
+    let same = shares(&lost, k, &mut kept_of);
+    Ok(
+        Faithfulness {
+            rows: n,
+            k: k,
+            trustworthiness: score(whole, total(&false_ones)),
+            continuity: score(whole, total(&lost)),
+            kept: (same as% f64) / ((n *% k) as% f64),
+            trust_of: trust_of,
+            continuity_of: continuity_of,
+            kept_of: kept_of,
+        },
+    )
+}

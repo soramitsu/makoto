@@ -1,0 +1,384 @@
+use cmd_graph_rows::number_of_steps;
+use cmd_items::{keys, listed, put_name, size};
+use cmd_json::member;
+use cmd_outcome::{layout, owned};
+use cmd_records::scalar;
+use cmd_row::put_integer;
+use cmd_type::{after_head, says};
+use cmd_value::{after, count, field, tag};
+use learn_failure::{closed, described, join, plain, put, refuse};
+use ml_buffer::Buffer;
+
+/// The most nodes of a file, and of one tree.
+const NODES: usize = 8192;
+/// The most nodes of all subtrees together.
+const WORK: usize = 131072;
+/// More than the depth of any message.
+const FUEL: usize = 400;
+
+fn some(l: &Option<Layout>) -> bool {
+    match l {
+        Some(_) => true,
+        None => false,
+    }
+}
+
+/// The type of a result of at most 32 bits.
+fn integer(v: &Value, k: usize) -> Option<Type> {
+    if says(&v, k, "u8") {
+        return Some(Type::U8);
+    }
+    if says(&v, k, "u16") {
+        return Some(Type::U16);
+    }
+    if says(&v, k, "u32") {
+        return Some(Type::U32);
+    }
+    if says(&v, k, "i8") {
+        return Some(Type::I8);
+    }
+    if says(&v, k, "i16") {
+        return Some(Type::I16);
+    }
+    if says(&v, k, "i32") {
+        return Some(Type::I32);
+    }
+    None
+}
+
+/// Whether the last parameter of the function at node `f` is a number of steps.
+fn stepped(v: &Value, f: usize) -> bool {
+    match field(&v, f, "params") {
+        Some(list) => {
+            let n = count(&v, list);
+            if n < 2 {
+                return false;
+            }
+            let mut at = after_head(list);
+            for _ in 0..n -% 1 {
+                at = after(&v, at);
+            }
+            let own = match field(&v, at, "type") {
+                Some(k) => k,
+                None => {
+                    return false;
+                }
+            };
+            cmd_type::mode(&v, at, "value") && says(&v, own, "usize")
+        }
+        None => false,
+    }
+}
+
+fn found(v: &Value) -> Result<Option<Form>, Failure>
+    uses alloc
+{
+    let f = match field(&v, 0, "function") {
+        Some(k) => k,
+        None => {
+            return Ok(None);
+        }
+    };
+    let k = match field(&v, f, "result") {
+        Some(k) => k,
+        None => {
+            return Ok(None);
+        }
+    };
+    let rows = match owned(&v) {
+        Some(_) => true,
+        None => false,
+    };
+    let steps = rows && stepped(&v, f);
+    let own = cmd_dynamic::tree(&v, steps)?;
+    match own {
+        Some(t) => {
+            let answer = integer(&v, k);
+            let mut l: Option<Layout> = None;
+            if answer == None {
+                l = layout(&v, !rows)?;
+                if !some(&l) {
+                    return Ok(None);
+                }
+            }
+            Ok(Some(Form { tree: t, steps: steps, answer: answer, layout: l }))
+        }
+        None => Ok(None),
+    }
+}
+
+pub fn form(v: &Value) -> Result<Option<Form>, Failure> {
+    if v.nodes.len() == 0 {
+        return Ok(None);
+    }
+    found(&v)
+}
+
+/// One tree under construction.
+struct Walk {
+    nodes: Vec<Node>,
+    /// The first and the last byte of the value of each node.
+    from: Vec<usize>,
+    to: Vec<usize>,
+    /// The nodes below each node, and the node itself.
+    sizes: Vec<usize>,
+    bytes: Vec<u8>,
+    /// The nodes that were begun.
+    begun: usize,
+}
+
+/// A refusal that names a field.
+fn missing(name: &[u8]) -> Failure
+    uses alloc
+{
+    let mut b = Buffer::new();
+    b.text("missing field ");
+    b.text(&name);
+    described(Error::Shape, b)
+}
+
+/// Read the record at node `k` and those below it. `base` is the number of nodes of the trees
+/// before this one. The result is the index of the new node.
+fn node(
+    v: &Value,
+    k: usize,
+    form: &cmd_encoding::Form,
+    base: usize,
+    fuel: usize,
+    w: &mut Walk,
+) -> Result<usize, Failure>
+    uses alloc
+    decreases fuel
+{
+    if fuel == 0 {
+        return Err(plain(Error::Limit));
+    }
+    if w.begun >= NODES {
+        let e = refuse(Error::Limit, "tree exceeds the 8192-node observation budget");
+        return Err(e);
+    }
+    if tag(&v, k) != 8 {
+        let e = refuse(Error::Shape, "expected a node object");
+        return Err(e);
+    }
+    let n = form.fields.len();
+    let own = if n < 100000 { keys(&v, k, n)? } else { 0 };
+    if own != n {
+        let e = refuse(Error::Shape, "wrong number of node fields");
+        return Err(e);
+    }
+    w.begun = w.begun +% 1;
+    let from = w.bytes.len();
+    let start = w.nodes.len();
+    let mut payload: Vec<i64> = vec_new();
+    let mut children: Vec<Option<usize>> = vec_new();
+    for i in 0..n
+        invariant n == form.fields.len()
+    {
+        let entry: usize = match member(&v, k, &form.fields[i].name) {
+            Some(x) => x,
+            None => {
+                let e = missing(&form.fields[i].name);
+                return Err(e);
+            }
+        };
+        if form.fields[i].link {
+            if tag(&v, entry) == 0 {
+                put(&mut w.bytes, 0)?;
+                put(&mut children, None)?;
+            } else {
+                put(&mut w.bytes, 1)?;
+                let child = node(&v, entry, &form, base, fuel - 1, &mut w)?;
+                put(&mut children, Some(child))?;
+            }
+        } else {
+            match form.fields[i].kind {
+                Some(t) => {
+                    let x = scalar(&v, entry, t, &form.fields[i].name)?;
+                    put(&mut payload, x)?;
+                    let mut b = Buffer::new();
+                    put_integer(&mut b, x, size(t));
+                    let own = closed(b)?;
+                    join(&mut w.bytes, &own)?;
+                }
+                None => {
+                    return Err(plain(Error::Shape));
+                }
+            }
+        }
+    }
+    let index = w.nodes.len();
+    put(&mut w.nodes, Node { payload: payload, children: children })?;
+    put(&mut w.from, from)?;
+    let to = w.bytes.len();
+    put(&mut w.to, to)?;
+    put(&mut w.sizes, index +% 1 -% start)?;
+    Ok(base +% index)
+}
+
+/// A refusal of tree `i`.
+fn refused(i: usize, f: Failure) -> Failure
+    uses alloc
+{
+    if f.kind == Error::Memory {
+        return plain(Error::Memory);
+    }
+    let mut b = Buffer::new();
+    b.text("tree row ");
+    b.uint(i as u64);
+    b.text(": ");
+    b.text(&f.text);
+    described(f.kind, b)
+}
+
+/// Whether the values of the fields fit the learners.
+fn readable(form: &cmd_encoding::Form) -> Result<(), Failure>
+    uses alloc
+{
+    for i in 0..form.fields.len() {
+        if !form.fields[i].link && form.fields[i].kind == None {
+            let e = refuse(Error::Shape, "fold fields must be boolean or 8/16/32-bit integers");
+            return Err(e);
+        }
+    }
+    Ok(())
+}
+
+/// The node of the tree in the row at node `k`.
+fn trunk(v: &Value, k: usize, steps: bool, i: usize) -> Result<usize, Failure>
+    uses alloc
+{
+    if !steps {
+        return Ok(k);
+    }
+    if tag(&v, k) == 8 {
+        let n = keys(&v, k, 8)?;
+        match member(&v, k, "tree") {
+            Some(x) => if n == 2 {
+                return Ok(x);
+            },
+            None => {}
+        }
+    }
+    let own = refuse(Error::Shape, "expected tree and steps");
+    let e = refused(i, own);
+    Err(e)
+}
+
+/// Add the tree of a row to the others.
+fn gather(w: Walk, query: bool, out: &mut Forest, work: &mut usize) -> Result<(), Failure>
+    uses alloc
+{
+    let mut w = w;
+    let n = w.nodes.len();
+    for i in 0..n {
+        if i < w.nodes.len() && i < w.sizes.len() && i < w.from.len() && i < w.to.len() {
+            let own = mem_replace(
+                &mut w.nodes[i],
+                Node { payload: vec_new(), children: vec_new() },
+            );
+            put(&mut out.nodes, own)?;
+            put(&mut out.sizes, w.sizes[i])?;
+            if query {
+                work = work +% w.sizes[i];
+                let mut bytes: Vec<u8> = vec_new();
+                let from = w.from[i];
+                let to = w.to[i];
+                if from <= to && to <= w.bytes.len() {
+                    join(&mut bytes, &w.bytes[from..to])?;
+                }
+                put(&mut out.queries, bytes)?;
+            }
+            if out.nodes.len() > NODES || work > WORK {
+                let e = refuse(
+                    Error::Limit,
+                    "fold training exceeds 8192 nodes or 131072 subtree visits",
+                );
+                return Err(e);
+            }
+        }
+    }
+    Ok(())
+}
+
+fn read(f: &Form, v: &Value) -> Result<Forest, Failure>
+    uses alloc
+{
+    readable(&f.tree.form)?;
+    let query = match f.layout {
+        Some(l) => match l.rows {
+            Some(_) => false,
+            None => true,
+        },
+        None => true,
+    };
+    let mut out = Forest {
+        nodes: vec_new(),
+        roots: vec_new(),
+        queries: vec_new(),
+        sizes: vec_new(),
+        inputs: None,
+    };
+    let mut arguments: Vec<Vec<u8>> = vec_new();
+    let mut nodes: Vec<usize> = vec_new();
+    let mut steps: Vec<usize> = vec_new();
+    let mut work: usize = 0;
+    let mut at: usize = 1;
+    for i in 0..count(&v, 0) {
+        let own = trunk(&v, at, f.steps, i)?;
+        let mut w = Walk {
+            nodes: vec_new(),
+            from: vec_new(),
+            to: vec_new(),
+            sizes: vec_new(),
+            bytes: vec_new(),
+            begun: 0,
+        };
+        let base = out.nodes.len();
+        let done = node(&v, own, &f.tree.form, base, FUEL, &mut w);
+        match done {
+            Ok(root) => {
+                put(&mut out.roots, root)?;
+            }
+            Err(x) => {
+                let e = refused(i, x);
+                return Err(e);
+            }
+        }
+        put(&mut nodes, w.nodes.len())?;
+        let mut row: Vec<u8> = vec_new();
+        join(&mut row, &w.bytes)?;
+        gather(w, query, &mut out, &mut work)?;
+        if f.steps {
+            let n = number_of_steps(&v, at, i)?;
+            let mut b = Buffer::new();
+            put_integer(&mut b, n as% i64, 8);
+            let own = closed(b)?;
+            join(&mut row, &own)?;
+            put(&mut steps, n as usize)?;
+        }
+        put(&mut arguments, row)?;
+        at = after(&v, at);
+    }
+    let mut name = Buffer::new();
+    put_name(&v, &mut name);
+    let name = closed(name)?;
+    out.inputs = Some(Inputs {
+        arguments: arguments,
+        nodes: nodes,
+        limits: if f.steps { Some(steps) } else { None },
+        digest: name,
+        generated: false,
+    });
+    Ok(out)
+}
+
+pub fn trees(f: &Option<Form>, text: &[u8]) -> Result<Forest, Failure> {
+    match f {
+        Some(own) => {
+            let v = listed(&text)?;
+            read(&own, &v)
+        }
+        None => Err(plain(Error::Shape)),
+    }
+}

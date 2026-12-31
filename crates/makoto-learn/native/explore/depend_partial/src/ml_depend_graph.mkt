@@ -1,0 +1,563 @@
+use ml_depend_groups::{Groups, groups, members, part, put_part};
+use ml_matrix::{copied, is_valid, zeros};
+use ml_matrix_cells::cell_fits;
+use ml_model_descent::descend;
+use ml_real::{INFINITY, clamp};
+use ml_sum::{Pair, accumulate, total};
+use ml_vec::{filled, push, row_fits};
+use ml_vector::{add_scaled, all_finite, dot};
+
+pub fn limits_default() -> Limits {
+    Limits { tolerance: 1e-9, passes: 500 }
+}
+
+// ---- One group ----
+
+/// Put `row` in row and column `j`, except on the diagonal. Returns the largest change.
+fn put_cross(w: &mut [f64], m: usize, j: usize, row: &[f64]) -> f64
+    requires w.len() == m * m && row.len() == m && j < m
+    ensures w.len() == old(w).len()
+{
+    let mut most = 0.0;
+    for i in 0..m
+        invariant w.len() == m * m
+    {
+        if i != j {
+            proof {
+                cell_fits(i as int, j as int, m as int, m as int);
+                cell_fits(j as int, i as int, m as int, m as int);
+            }
+            let change = f64_abs(row[i] - w[j * m + i]);
+            if change > most {
+                most = change;
+            }
+            w[j * m + i] = row[i];
+            w[i * m + j] = row[i];
+        }
+    }
+    most
+}
+
+/// `out = W b`, and the element for `j` is not used.
+fn combined(w: &[f64], m: usize, b: &[f64], out: &mut [f64])
+    requires w.len() == m * m
+    requires b.len() == m
+    requires out.len() == m
+    ensures out.len() == old(out).len()
+{
+    for i in 0..m
+        invariant out.len() == m
+    {
+        out[i] = 0.0;
+    }
+    for k in 0..m
+        invariant out.len() == m
+    {
+        proof {
+            row_fits(k as int, m as int, m as int);
+        }
+        if b[k] != 0.0 {
+            add_scaled(b[k], &w[k * m..k * m + m], &mut out);
+        }
+    }
+}
+
+/// Put `W b_j` in row and column `j` of `w`. Returns the largest change.
+fn crossed(w: &mut [f64], b: &[f64], m: usize, j: usize) -> Result<f64, Error>
+    uses alloc
+    requires w.len() == m * m && b.len() == m * m && j < m
+    ensures w.len() == old(w).len()
+{
+    proof {
+        row_fits(j as int, m as int, m as int);
+    }
+    let mut row = filled(m, 0.0)?;
+    combined(&w, m, &b[j * m..j * m + m], &mut row);
+    let most = put_cross(&mut w, m, j, &row);
+    Ok(most)
+}
+
+/// The best values for column `j`. Row `j` of `b` holds its coefficients.
+fn column(
+    s: &Matrix,
+    w: &mut Matrix,
+    b: &mut [f64],
+    m: usize,
+    j: usize,
+    penalty: f64,
+    o: Limits,
+) -> Result<f64, Error>
+    uses alloc
+    requires shaped(s, m as int, m as int) && shaped(w, m as int, m as int)
+    requires b.len() == m * m && j < m
+    ensures shaped(w, m as int, m as int)
+    ensures b.len() == old(b).len()
+{
+    proof {
+        row_fits(j as int, m as int, m as int);
+    }
+    let mut l1 = filled(m, penalty)?;
+    l1[j] = INFINITY;
+    let l2 = filled(m, 0.0)?;
+    let done = descend(
+        &w,
+        &s.data[j * m..j * m + m],
+        &l1,
+        &l2,
+        &mut b[j * m..j * m + m],
+        0.01 * o.tolerance,
+        1000,
+    )?;
+    let most = crossed(&mut w.data, &b, m, j)?;
+    proof {
+        assert shaped(w, m as int, m as int);
+    }
+    Ok(most)
+}
+
+/// Passes over the columns until none changes by more than a tenth of the tolerance.
+fn settle(s: &Matrix, w: &mut Matrix, b: &mut [f64], m: usize, penalty: f64, o: Limits) -> Result<
+    usize,
+    Error,
+>
+    uses alloc
+    requires shaped(s, m as int, m as int) && shaped(w, m as int, m as int)
+    requires b.len() == m * m
+    ensures shaped(w, m as int, m as int)
+    ensures b.len() == old(b).len()
+{
+    for pass in 0..o.passes
+        invariant shaped(w, m as int, m as int) && b.len() == m * m
+    {
+        let mut most = 0.0;
+        for j in 0..m
+            invariant shaped(w, m as int, m as int) && b.len() == m * m
+        {
+            let change = column(&s, &mut w, &mut b, m, j, penalty, o)?;
+            if change > most || change != change {
+                most = change;
+            }
+        }
+        if most <= 0.1 * o.tolerance {
+            return Ok(pass + 1);
+        }
+    }
+    Ok(o.passes)
+}
+
+/// The precision matrix of the group from the coefficients: `t_jj = 1 / (w_jj - w_j b)` and `t_ij = -b_i t_jj`. The two
+/// values for each pair are the same at the solution. Their mean is taken, and 0 when one of them is 0.
+fn precision(w: &[f64], b: &[f64], m: usize, t: &mut [f64]) -> bool
+    requires w.len() == m * m && b.len() == m * m && t.len() == m * m
+    ensures t.len() == old(t).len()
+{
+    let mut good = true;
+    for j in 0..m
+        invariant t.len() == m * m
+    {
+        proof {
+            row_fits(j as int, m as int, m as int);
+            cell_fits(j as int, j as int, m as int, m as int);
+        }
+        let rest = w[j * m + j] - dot(&w[j * m..j * m + m], &b[j * m..j * m + m]);
+        if !(rest > 0.0) {
+            good = false;
+        }
+        t[j * m + j] = 1.0 / rest;
+    }
+    for i in 0..m
+        invariant t.len() == m * m
+    {
+        for j in 0..i
+            invariant t.len() == m * m
+        {
+            proof {
+                cell_fits(i as int, i as int, m as int, m as int);
+                cell_fits(j as int, j as int, m as int, m as int);
+                cell_fits(i as int, j as int, m as int, m as int);
+                cell_fits(j as int, i as int, m as int, m as int);
+            }
+            let u = b[j * m + i] * t[j * m + j];
+            let v = b[i * m + j] * t[i * m + i];
+            let both = if u == 0.0 || v == 0.0 { 0.0 } else { -0.5 * (u + v) };
+            t[i * m + j] = both;
+            t[j * m + i] = both;
+        }
+    }
+    good
+}
+
+/// Solve one group and write its parts of `T` and `W`. Returns the passes.
+fn group(
+    s: &[f64],
+    n: usize,
+    at: &[usize],
+    penalty: f64,
+    o: Limits,
+    w: &mut [f64],
+    t: &mut [f64],
+) -> Result<usize, Error>
+    uses alloc
+    requires s.len() == n * n && w.len() == n * n && t.len() == n * n
+    ensures w.len() == old(w).len()
+    ensures t.len() == old(t).len()
+{
+    let m = at.len();
+    let own = part(&s, n, &at)?;
+    let mut v = part(&w, n, &at)?;
+    let mut b = zeros(m, m)?;
+    let mut u = zeros(m, m)?;
+    let passes = if m > 1 { settle(&own, &mut v, &mut b.data, m, penalty, o)? } else { 0 };
+    let good = precision(&v.data, &b.data, m, &mut u.data);
+    if !good {
+        return Err(Error::Domain);
+    }
+    put_part(&mut w, n, &at, &v.data);
+    put_part(&mut t, n, &at, &u.data);
+    Ok(passes)
+}
+
+// ---- The whole matrix ----
+
+/// The failure of the conditions for one element, in units of the deviations.
+fn failure(i: usize, j: usize, s: f64, w: f64, t: f64, penalty: f64) -> f64 {
+    let d = w - s;
+    if i == j {
+        return f64_abs(d);
+    }
+    if t > 0.0 {
+        return f64_abs(d - penalty);
+    }
+    if t < 0.0 {
+        return f64_abs(d + penalty);
+    }
+    let v = f64_abs(d) - penalty;
+    if v > 0.0 || v != v { v } else { 0.0 }
+}
+
+fn violation(s: &[f64], w: &[f64], t: &[f64], n: usize, penalty: f64) -> f64
+    requires s.len() == n * n && w.len() == n * n && t.len() == n * n
+{
+    let mut most = 0.0;
+    for i in 0..n {
+        for j in 0..n {
+            proof {
+                cell_fits(i as int, j as int, n as int, n as int);
+                cell_fits(i as int, i as int, n as int, n as int);
+                cell_fits(j as int, j as int, n as int, n as int);
+            }
+            let k = i * n + j;
+            let unit = f64_sqrt(s[i * n + i]) * f64_sqrt(s[j * n + j]);
+            let v = failure(i, j, s[k], w[k], t[k], penalty) / unit;
+            if v > most || v != v {
+                most = v;
+            }
+        }
+    }
+    most
+}
+
+/// The sum of the products of the elements of two matrices.
+fn product(a: &[f64], b: &[f64]) -> f64
+    requires a.len() == b.len()
+{
+    let mut s = Pair { hi: 0.0, lo: 0.0 };
+    for k in 0..a.len() {
+        if b[k] != 0.0 {
+            accumulate(&mut s, a[k] * b[k]);
+        }
+    }
+    total(s)
+}
+
+fn count(t: &[f64], n: usize) -> usize
+    requires t.len() == n * n
+{
+    let mut k: usize = 0;
+    for i in 0..n {
+        for j in 0..i {
+            proof {
+                cell_fits(i as int, j as int, n as int, n as int);
+            }
+            if t[i * n + j] != 0.0 {
+                k = k +% 1;
+            }
+        }
+    }
+    k
+}
+
+/// How many groups there were, and the largest number of passes for one of them.
+#[derive(Copy)]
+struct Work {
+    groups: usize,
+    passes: usize,
+}
+
+fn joined(
+    s: &Matrix,
+    t: Matrix,
+    w: Matrix,
+    e: Work,
+    v: Matrix,
+    logarithm: f64,
+    penalty: f64,
+    o: Limits,
+    n: usize,
+) -> Graph
+    requires shaped(s, n as int, n as int) && shaped(v, n as int, n as int)
+    requires shaped(t, n as int, n as int) && shaped(w, n as int, n as int)
+    ensures graph_of(result, n as int)
+{
+    let far = violation(&s.data, &v.data, &t.data, n, penalty);
+    let trace = product(&s.data, &t.data);
+    let edges = count(&t.data, n);
+    Graph {
+        precision: t,
+        covariance: v,
+        penalty: penalty,
+        log_determinant: logarithm,
+        trace: trace,
+        edges: edges,
+        groups: e.groups,
+        passes: e.passes,
+        violation: far,
+        converged: far <= o.tolerance,
+        last: w,
+    }
+}
+
+/// Solve every group. Returns the largest number of passes.
+fn solved(
+    s: &[f64],
+    n: usize,
+    g: &Groups,
+    penalty: f64,
+    o: Limits,
+    w: &mut [f64],
+    t: &mut [f64],
+) -> Result<usize, Error>
+    uses alloc
+    requires s.len() == n * n && w.len() == n * n && t.len() == n * n
+    ensures w.len() == old(w).len()
+    ensures t.len() == old(t).len()
+{
+    let mut passes: usize = 0;
+    for k in 0..g.count
+        invariant w.len() == n * n && t.len() == n * n
+    {
+        let at = members(&g.of, k)?;
+        let done = group(&s, n, &at, penalty, o, &mut w, &mut t)?;
+        if done > passes {
+            passes = done;
+        }
+    }
+    Ok(passes)
+}
+
+/// One search from the matrix `w`, whose passes end at the tolerance `fine`. `before` passes were made already.
+fn searched_once(
+    s: &Matrix,
+    penalty: f64,
+    w: Matrix,
+    o: Limits,
+    fine: f64,
+    before: usize,
+    n: usize,
+) -> Result<Graph, Error>
+    uses alloc
+    requires shaped(s, n as int, n as int) && shaped(w, n as int, n as int)
+    ensures match result {
+        Ok(g) => graph_of(g, n as int),
+        Err(_) => true,
+    }
+{
+    let g = groups(&s.data, n, penalty)?;
+    let mut own = w;
+    let mut t = zeros(n, n)?;
+    let steps = Limits { tolerance: fine, passes: o.passes -% before };
+    let passes = solved(&s.data, n, &g, penalty, steps, &mut own.data, &mut t.data)?;
+    let l = ml_cholesky::factor(&t)?;
+    let v = ml_cholesky::inverse(&l)?;
+    let logarithm = ml_cholesky::log_determinant(&l)?;
+    proof {
+        assert shaped(t, n as int, n as int);
+        assert shaped(own, n as int, n as int);
+    }
+    let e = Work { groups: g.count, passes: before +% passes };
+    Ok(joined(&s, t, own, e, v, logarithm, penalty, o, n))
+}
+
+/// The search from the matrix `w`. The passes end when the steps are small. Where the conditions still fail by more than the tolerance,
+/// which happens for a small penalty and columns that nearly follow from each other, more passes with smaller steps follow.
+fn searched(s: &Matrix, penalty: f64, w: Matrix, o: Limits, n: usize) -> Result<Graph, Error>
+    uses alloc
+    requires shaped(s, n as int, n as int) && shaped(w, n as int, n as int)
+    ensures match result {
+        Ok(g) => graph_of(g, n as int),
+        Err(_) => true,
+    }
+{
+    let g = searched_once(&s, penalty, w, o, o.tolerance, 0, n)?;
+    if g.converged || g.passes >= o.passes {
+        return Ok(g);
+    }
+    let from = copied(&g.last)?;
+    searched_once(&s, penalty, from, o, 0.01 * o.tolerance, g.passes, n)
+}
+
+/// Copy the triangle below the diagonal to the other side.
+fn mirror(a: &mut [f64], n: usize)
+    requires a.len() == n * n
+    ensures a.len() == old(a).len()
+{
+    for i in 0..n
+        invariant a.len() == n * n
+    {
+        for j in 0..i
+            invariant a.len() == n * n
+        {
+            proof {
+                cell_fits(i as int, j as int, n as int, n as int);
+                cell_fits(j as int, i as int, n as int, n as int);
+            }
+            let v = a[i * n + j];
+            a[j * n + i] = v;
+        }
+    }
+}
+
+/// A symmetric copy of the triangle on and below the diagonal.
+fn mirrored(s: &Matrix) -> Result<Matrix, Error>
+    uses alloc
+    ensures match result {
+        Ok(m) => shaped(m, s.rows as int, s.rows as int),
+        Err(_) => true,
+    }
+{
+    let n = s.rows;
+    if !is_valid(&s) || s.cols != n {
+        return Err(Error::Shape);
+    }
+    let mut out = copied(&s)?;
+    mirror(&mut out.data, n);
+    proof {
+        assert shaped(out, n as int, n as int);
+    }
+    Ok(out)
+}
+
+fn largest_beside(s: &[f64], n: usize) -> f64
+    requires s.len() == n * n
+{
+    let mut most = 0.0;
+    for i in 0..n {
+        for j in 0..i {
+            proof {
+                cell_fits(i as int, j as int, n as int, n as int);
+            }
+            if f64_abs(s[i * n + j]) > most {
+                most = f64_abs(s[i * n + j]);
+            }
+        }
+    }
+    most
+}
+
+/// Whether every number on the diagonal is above 0.
+fn varies(s: &[f64], n: usize) -> bool
+    requires s.len() == n * n
+{
+    for i in 0..n {
+        proof {
+            cell_fits(i as int, i as int, n as int, n as int);
+        }
+        if !(s[i * n + i] > 0.0) {
+            return false;
+        }
+    }
+    true
+}
+
+/// `S` with the elements beside the diagonal multiplied by a share, and that of `W - S` added to them.
+fn begun(s: &[f64], from: &[f64], share: f64, n: usize, out: &mut [f64])
+    requires s.len() == n * n && from.len() == n * n && out.len() == n * n
+    ensures out.len() == old(out).len()
+{
+    for i in 0..n
+        invariant out.len() == n * n
+    {
+        for j in 0..n
+            invariant out.len() == n * n
+        {
+            proof {
+                cell_fits(i as int, j as int, n as int, n as int);
+            }
+            let k = i * n + j;
+            out[k] = if i == j { s[k] } else { s[k] + share * (from[k] - s[k]) };
+        }
+    }
+}
+
+fn allowed(s: &Matrix, penalty: f64) -> bool {
+    all_finite(&s.data) && penalty > 0.0 && penalty < INFINITY
+}
+
+pub fn sparse_inverse(s: &Matrix, penalty: f64, o: Limits) -> Result<Graph, Error> {
+    let own = mirrored(&s)?;
+    let n = s.rows;
+    if !allowed(&own, penalty) || !varies(&own.data, n) {
+        return Err(Error::Domain);
+    }
+    let none = zeros(n, n)?;
+    let mut w = zeros(n, n)?;
+    let most = largest_beside(&own.data, n);
+    let share = if most > penalty { penalty / most } else { 1.0 };
+    begun(&own.data, &none.data, share, n, &mut w.data);
+    proof {
+        assert shaped(w, n as int, n as int);
+    }
+    searched(&own, penalty, w, o, n)
+}
+
+pub fn continued(s: &Matrix, penalty: f64, from: &Graph, o: Limits) -> Result<Graph, Error> {
+    let own = mirrored(&s)?;
+    let n = s.rows;
+    if from.last.rows != n || from.last.cols != n || !is_valid(&from.last) {
+        return Err(Error::Shape);
+    }
+    if !allowed(&own, penalty) || !varies(&own.data, n) || !(from.penalty > 0.0) {
+        return Err(Error::Domain);
+    }
+    let mut w = zeros(n, n)?;
+    begun(&own.data, &from.last.data, clamp(penalty / from.penalty, 0.0, 1.0), n, &mut w.data);
+    proof {
+        assert shaped(w, n as int, n as int);
+    }
+    searched(&own, penalty, w, o, n)
+}
+
+pub fn edges(g: &Graph) -> Result<Vec<Edge>, Error> {
+    let n = g.precision.rows;
+    if !is_valid(&g.precision) || g.precision.cols != n {
+        return Err(Error::Shape);
+    }
+    let mut out: Vec<Edge> = vec_new();
+    for i in 0..n {
+        for j in i + 1..n {
+            proof {
+                cell_fits(i as int, i as int, n as int, n as int);
+                cell_fits(j as int, j as int, n as int, n as int);
+                cell_fits(i as int, j as int, n as int, n as int);
+            }
+            let v = g.precision.data[i * n + j];
+            if v != 0.0 {
+                let r = -v
+                    / f64_sqrt(g.precision.data[i * n + i])
+                    / f64_sqrt(g.precision.data[j * n + j]);
+                push(&mut out, Edge { first: i, second: j, coefficient: r })?;
+            }
+        }
+    }
+    Ok(out)
+}

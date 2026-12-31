@@ -1,0 +1,74 @@
+use learn_failure::Failure;
+use learn_feature_graph::Graph;
+use learn_fold_node::Node;
+use learn_sequence_encoder::Forest;
+use ml_error::Error;
+
+// The checks at the start of every sequence learner, with the messages of the Rust library.
+
+/// Whether there are `count` sequences of rows with `channels` bytes, for `width` hidden
+/// channels. Only a stream may have more than 255 rows.
+pub fn check_labels(
+    labels: &[Vec<Vec<u8>>],
+    count: usize,
+    width: usize,
+    channels: usize,
+    streaming: bool,
+) -> Result<(), Failure>
+    uses alloc
+    ensures is_ok(result) ==> 0 < width && width <= 4 && 0 < channels && channels <= 8
+    ensures is_ok(result) ==> labels.len() == count;
+
+example check_labels([[[5], [6]]], 1, 1, 1, false) == Ok(());
+example check_labels([[[5], [6]]], 2, 1, 1, false) != Ok(());
+
+/// Whether there are 1 to 4096 graphs of the given widths with at most 262144 vertices and
+/// edges, and 1 to 8 hops.
+pub fn check_graphs(
+    graphs: &[Graph],
+    node_width: usize,
+    edge_width: usize,
+    max_hops: usize,
+) -> Result<(), Failure>
+    uses alloc
+    ensures is_ok(result) ==> 0 < max_hops && max_hops <= 8 && 0 < graphs.len();
+
+example check_graphs(
+    [Graph { nodes: [[5]], edges: [], edge_features: [], root: 0 }],
+    1,
+    0,
+    1,
+) == Ok(());
+example check_graphs(
+    [Graph { nodes: [[5]], edges: [], edge_features: [], root: 0 }],
+    1,
+    0,
+    9,
+) != Ok(());
+
+/// A forest that a learner accepts, with its dimensions.
+pub struct Trees {
+    pub forest: Forest,
+    /// The payload values of a node, 1 to 16.
+    pub fields: usize,
+    /// The child positions of a node, 1 or 2.
+    pub links: usize,
+}
+
+pub fn check_trees(nodes: &[Node], roots: &[usize], width: usize) -> Result<Trees, Failure>
+    uses alloc
+    ensures nodes.len() == 0 ==> is_err(result)
+    ensures match result {
+        Ok(t) => 0 < t.links && t.links <= 2 && 0 < t.fields && t.fields <= 16,
+        Err(_) => true,
+    };
+
+example check_trees([], [], 1) == Err(
+    Failure {
+        kind: Error::Domain,
+        text: [101, 109, 112, 116, 121, 32, 102, 111, 114, 101, 115, 116],
+    },
+);
+example check_trees([], [], 1) != Ok(
+    Trees { forest: Forest { totals: None }, fields: 1, links: 1 },
+);

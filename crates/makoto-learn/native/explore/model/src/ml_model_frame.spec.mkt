@@ -1,0 +1,69 @@
+use ml_error::Error;
+use ml_matrix::{Matrix, shaped};
+
+/// A design and a response made ready for the solver of this package.
+///
+/// Observations of weight zero are left out. Every column, the response and the weights are
+/// multiplied by a power of two that brings their size near 1. That rounds nothing, so a fit
+/// has the same digits in every unit that differs by a power of two, and squares neither
+/// overflow nor vanish.
+
+pub struct Frame {
+    /// The design, one row for each observation in use and column `j` times
+    /// `2^-exponents[j]`.
+    pub a: Matrix,
+    /// The response of these observations times `2^-response_exponent`.
+    pub b: Vec<f64>,
+    /// Their weights times `4^-weight_exponent`.
+    pub weights: Vec<f64>,
+    /// The square roots of `weights`.
+    pub roots: Vec<f64>,
+    /// The position of each row in the data of the caller.
+    pub rows: Vec<usize>,
+    pub exponents: Vec<i32>,
+    pub response_exponent: i32,
+    pub weight_exponent: i32,
+}
+
+/// The parts of `f` belong to `m` observations and `p` columns.
+pub spec fn framed(f: Frame, m: int, p: int) -> bool {
+    shaped(f.a, m, p)
+        && f.b.len() == m
+        && f.weights.len() == m
+        && f.roots.len() == m
+        && f.rows.len() == m
+        && f.exponents.len() == p
+}
+
+/// Prepare the design `x` and the response `y`. `weights` holds a number that is not negative
+/// for each observation, or nothing, which means that all of them are 1.
+///
+/// `Error::Shape` when the lengths differ. `Error::Domain` for an infinity, a NaN or a negative
+/// weight, and when no observation has a positive weight.
+pub fn frame(x: &Matrix, y: &[f64], weights: &[f64]) -> Result<Frame, Error>
+    uses alloc
+    ensures match result {
+        Ok(f) => framed(f, f.a.rows as int, x.cols as int),
+        Err(_) => true,
+    };
+
+/// The exponent `e` for which `x 2^-e` is at least 1/2 and below 1, and 0 for a zero. It is
+/// kept between -1000 and 1000, so that `2^-e` is a normal number.
+pub fn near_exponent(x: f64) -> i32
+    ensures -1000 <= result && result <= 1000;
+
+/// `x[i] = x[i] * 2^e`.
+pub fn shift(x: &mut [f64], e: i32)
+    ensures x.len() == old(x).len();
+
+/// `x[i] * factors[i]` in place. Nothing happens when the lengths differ.
+pub fn multiply_each(x: &mut [f64], factors: &[f64])
+    ensures x.len() == old(x).len();
+
+/// Whether `m` is valid and has this many rows and columns.
+pub fn is_shaped(m: &Matrix, rows: usize, cols: usize) -> bool
+    ensures result == shaped(m, rows as int, cols as int);
+
+/// Whether the parts of `f` fit together.
+pub fn is_framed(f: &Frame) -> bool
+    ensures result == framed(f, f.a.rows as int, f.a.cols as int);

@@ -1,0 +1,150 @@
+use ml_colormap::Map;
+use ml_diagram::Sheet;
+use ml_diagram_ink::Shades;
+use ml_diagram_text::Type;
+use ml_error::Error;
+use ml_geometry::Rect;
+use ml_label_fonts::Loaded;
+use ml_paint::Rgba;
+use ml_plot_theme::Theme;
+use ml_plot_tree::{Plan, Tree};
+use ml_plot_tree_tiles::Tiling;
+
+/// What the diagrams of trees have in common: their options, their colours and the names in their parts.
+
+/// Where the whole stands in a diagram with levels.
+#[derive(Copy)]
+pub enum Way {
+    /// At the left, with the levels to the right of it.
+    Across,
+    /// At the top.
+    Down,
+    /// In the middle, with the levels in rings. Icicles take it for `Across`.
+    Around,
+}
+
+/// Whether the parts of a treemap that have parts have a strip with their name. Areas are in proportion everywhere only
+/// without strips.
+#[derive(Copy)]
+pub enum Strips {
+    /// If no legend can name the parts of the whole.
+    Auto,
+    Always,
+    Never,
+}
+
+/// How the nodes of a node-link diagram look.
+#[derive(Copy)]
+pub enum Form {
+    /// Boxes if all of them have room, and dots otherwise.
+    Auto,
+    /// Names in boxes.
+    Boxes,
+    /// Discs with the names beside them.
+    Dots,
+}
+
+/// Take `tree_options()` and change fields.
+#[derive(Copy)]
+pub struct TreeOptions {
+    /// The size of the page, its type and its colours.
+    pub theme: Theme,
+    /// Whether the names of the tree are in the markup of `ml_markup`. Otherwise they are plain text.
+    pub markup: bool,
+    /// Whether the size of a node stands with its name where both have room, with this many digits.
+    pub numbers: bool,
+    pub digits: usize,
+    /// How small a name may be set before it is left out, as a share of the small type of the theme. With less than 1 the names of
+    /// a figure can differ in size, by the rule of `ml_diagram_block`. `Sheet` lists the names that are smaller or left out.
+    pub least: f64,
+    /// The colours for `Tree::values`. Large values are dark in the sequential maps, and `around`, if it is a number, is the
+    /// value with the middle colour, for diverging maps.
+    pub map: Map,
+    pub around: f64,
+    /// For treemaps.
+    pub tiling: Tiling,
+    pub strips: Strips,
+    /// For sunbursts: whether all rings have the same area, and not the same width.
+    pub equal: bool,
+    /// For icicles and node-link diagrams.
+    pub way: Way,
+    pub form: Form,
+}
+
+/// A page of one column, names in plain text and no smaller than 0.7 of their size, squarified, from the left to the right.
+pub fn tree_options() -> TreeOptions;
+
+/// The colours of nodes.
+pub struct Paint {
+    /// For values.
+    pub shades: Option<Shades>,
+    /// Whether the parts of the whole have a colour each.
+    pub apart: bool,
+}
+
+pub fn paint(t: &Tree, p: &Plan, o: &TreeOptions) -> Result<Paint, Error>
+    uses alloc;
+
+/// The colour of a node: that of its value or, lighter with its depth, that of its part of the whole. Without parts
+/// of parts all have the first colour of the theme.
+pub fn node_color(c: &Paint, t: &Tree, p: &Plan, theme: &Theme, node: usize) -> Rgba;
+
+/// Whether a legend can explain the colours: they stand for the parts of the whole, at least two of these have parts, and
+/// there are no more than colours in the theme.
+pub fn explained(c: &Paint, p: &Plan, theme: &Theme) -> bool;
+
+/// What `stage` leaves for a diagram: its room and its colours.
+pub struct Stage {
+    pub area: Rect,
+    pub paint: Paint,
+}
+
+/// Draw what stands around a diagram on an empty page: the title and, at the edge, the colour bar with the name `what`
+/// or, if `keyed`, a legend of the parts of the whole.
+pub fn stage(
+    s: &mut Sheet,
+    fonts: &[Loaded],
+    t: &Tree,
+    p: &Plan,
+    heading: &[u8],
+    what: &[u8],
+    o: &TreeOptions,
+    keyed: bool,
+) -> Result<Stage, Error>
+    uses alloc;
+
+/// Where a name stands in its rectangle.
+#[derive(Copy)]
+pub enum Seat {
+    /// At the upper left.
+    Corner,
+    /// At the left in the middle of the height.
+    Side,
+}
+
+/// Write the name of a node into its rectangle by the rule of `ml_diagram_block`, on up to four lines, and `number` below it if it is
+/// one. In a rectangle that is higher than wide the name can also run upward. For `Seat::Corner` it does so if it has no room from left to
+/// right in any size, and ends at the top. For `Seat::Side` it does so if it has none in the same size, and stands in the middle.
+pub fn cell_name(
+    s: &mut Sheet,
+    fonts: &[Loaded],
+    ty: Type,
+    name: &[u8],
+    owner: usize,
+    number: f64,
+    r: Rect,
+    under: Rgba,
+    seat: Seat,
+    o: &TreeOptions,
+) -> Result<(), Error>
+    uses alloc;
+
+/// Whether a node has children.
+pub fn has_kids(p: &Plan, node: usize) -> bool;
+
+/// The unit of `Plan::totals`: the largest size of a node without children.
+pub fn unit_of(t: &Tree, p: &Plan) -> f64;
+
+/// The size of a node for its number, where `unit` is that of `unit_of`: what the tree says for one without children, and
+/// their sum for the others.
+pub fn size_of(t: &Tree, p: &Plan, unit: f64, node: usize) -> f64;

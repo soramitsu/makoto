@@ -23,7 +23,7 @@ proof=$bundle/source.proof
 "$source_tool" prove "$pkg" "$pin" > "$tmp/again"
 cmp "$proof" "$tmp/again"
 "$source_tool" verify "$pkg" "$pin" "$proof" > "$tmp/status"
-grep -qx '75 makoto-seed-affine/7 source obligations verified.' "$tmp/status"
+grep -qx '75 makoto-seed-affine/7-word/15-local/1 source obligations verified.' "$tmp/status"
 "$source_tool" emit "$pkg" "$pin" "$proof" > "$tmp/accepted.c"
 "$package" build-locked "$pkg" "$pin" > "$tmp/ordinary.c"
 cmp "$tmp/accepted.c" "$tmp/ordinary.c"
@@ -167,7 +167,7 @@ sh "$here/release.sh" verify "$pkg" "$pin" "$bundle"
 printf '0 7 7 7 \n0 7 7 7 \n3 3 7 7 \n' | cmp - "$tmp/words.output"
 proof=$bundle/source.proof
 "$source_tool" verify "$pkg" "$pin" "$proof" > "$tmp/status"
-grep -qx '103 makoto-seed-affine/7 source obligations verified.' "$tmp/status"
+grep -qx '103 makoto-seed-affine/7-word/15-local/1 source obligations verified.' "$tmp/status"
 sed '1s/affine\/7/affine\/6/' "$proof" > "$tmp/changed"
 reject_bytes earlier-profile
 mutate buffer.mkt 's/a\[i\] = v/a[i] = 0/'
@@ -196,7 +196,7 @@ sh "$here/release.sh" verify "$pkg" "$pin" "$bundle"
 printf '3\nnone\n0\n5\nnone\nfound at 4\n' | cmp - "$tmp/indices.output"
 proof=$bundle/source.proof
 "$source_tool" verify "$pkg" "$pin" "$proof" > "$tmp/status"
-grep -qx '101 makoto-seed-affine/7 source obligations verified.' "$tmp/status"
+grep -qx '101 makoto-seed-affine/7-word/15-local/1 source obligations verified.' "$tmp/status"
 sed '/\.10\.[0-9]*"/d' "$proof" > "$tmp/changed"
 reject_bytes missing-midpoints
 mutate search.mkt 's/lo < hi/lo <= hi/'
@@ -243,7 +243,7 @@ sh "$here/release.sh" verify "$pkg" "$pin" "$bundle"
 printf '61455\n61680\n' | cmp - "$tmp/mask.output"
 proof=$bundle/source.proof
 "$source_tool" verify "$pkg" "$pin" "$proof" > "$tmp/status"
-grep -qx '17 makoto-seed-affine/7 source obligations verified.' "$tmp/status"
+grep -qx '17 makoto-seed-affine/7-word/15-local/1 source obligations verified.' "$tmp/status"
 sed '$d' "$proof" > "$tmp/changed"
 reject_bytes missing-lemma
 mutate mask.mkt 's/x \^ m/x ^ x/'
@@ -287,7 +287,7 @@ sh "$here/release.sh" verify "$pkg" "$pin" "$bundle"
 printf '48879\n52 18\n' | cmp - "$tmp/encoded.output"
 proof=$bundle/source.proof
 "$source_tool" verify "$pkg" "$pin" "$proof" > "$tmp/status"
-grep -qx '86 makoto-seed-affine/7 source obligations verified.' "$tmp/status"
+grep -qx '86 makoto-seed-affine/7-word/15-local/1 source obligations verified.' "$tmp/status"
 sed '/\.11\.[0-9]*"/d' "$proof" > "$tmp/changed"
 reject_bytes missing-narrowing
 mutate codec.mkt 's/(x \& 0xFF) as u8/x as u8/'
@@ -332,7 +332,7 @@ sh "$here/release.sh" verify "$pkg" "$pin" "$bundle"
 printf '%s\n' -3 -1 -3 1 undefined undefined undefined | cmp - "$tmp/quotients.output"
 proof=$bundle/source.proof
 "$source_tool" verify "$pkg" "$pin" "$proof" > "$tmp/status"
-grep -qx '51 makoto-seed-affine/7 source obligations verified.' "$tmp/status"
+grep -qx '51 makoto-seed-affine/7-word/15-local/1 source obligations verified.' "$tmp/status"
 for class in 12 13; do
     sed "/\\.$class\\.[0-9]*\"/d" "$proof" > "$tmp/changed"
     reject_bytes missing-sign-or-divisor
@@ -384,7 +384,7 @@ sh "$here/release.sh" verify "$pkg" "$pin" "$bundle"
 printf 'true\n70\n50\n30\nfalse\n' | cmp - "$tmp/balances.output"
 proof=$bundle/source.proof
 "$source_tool" verify "$pkg" "$pin" "$proof" > "$tmp/status"
-grep -qx '218 makoto-seed-affine/7 source obligations verified.' "$tmp/status"
+grep -qx '218 makoto-seed-affine/7-word/15-local/1 source obligations verified.' "$tmp/status"
 for class in 14 15 16 17; do
     sed "/\\.$class\\.[0-9]*\"/d" "$proof" > "$tmp/changed"
     reject_bytes missing-index-or-induction
@@ -426,3 +426,629 @@ done
 "$source_tool" prove "$pkg" "$pin" > "$tmp/balances.proof"
 "$source_tool" verify "$pkg" "$pin" "$tmp/balances.proof"
 echo 'Checked updates, frame, prefix induction and balance controls passed.'
+
+# Check restored ranges, false siblings and frontend agreement.
+for case_name in early width32 both wrapping wrap_direct legacy parity bad_parity parity_leak false bad_shift leaked local direct shadow unused; do
+    sample=$tmp/word-$case_name
+    mkdir "$sample"
+    origin=$case_name
+    manifest=$here/word-cases/simdutf8/Kamotsu.toml
+    if test "$case_name" = legacy; then
+        origin=early
+        sed 's/makoto = "0.2.0"/makoto = "0.1.0"/' "$manifest" >"$sample/Kamotsu.toml"
+    else
+        cp "$manifest" "$sample/"
+    fi
+    cp -R "$here/word-cases/regress/$origin" "$sample/src"
+    "$package" freeze "$sample" "$sample.lock"
+    "$package" locked "$sample" "$sample.lock" >"$sample.input"
+    if test "$case_name" = legacy; then
+        test "$(head -1 "$sample.input")" = '#io01'
+    fi
+    translated=0
+    "$package" build-locked "$sample" "$sample.lock" >"$sample.c" 2>"$sample.compiler" || translated=$?
+    proved=0
+    "$source_tool" prove "$sample" "$sample.lock" >"$sample.proof" 2>"$sample.message" || proved=$?
+    case "$case_name" in
+        local|direct|shadow|unused)
+            test "$translated" = 1 && test "$proved" = 1 || exit 1
+            test ! -s "$sample.proof"
+            test -s "$sample.compiler"
+            if test "$case_name" = shadow; then
+                grep -q "^Unsupported source item get$" "$sample.message"
+            else
+                cmp "$sample.compiler" "$sample.message"
+            fi ;;
+        false|bad_shift|leaked|bad_parity|parity_leak)
+            test "$translated" = 0 && test "$proved" = 1 || exit 1
+            test ! -s "$sample.proof"
+            grep -q '^Open source obligation ' "$sample.message" ;;
+        *)
+            test "$translated" = 0 && test "$proved" = 0 || exit 1
+            test ! -s "$sample.message"
+            test ! -s "$sample.compiler"
+            case "$case_name" in
+                early|width32|legacy) count=6 ;;
+                both) count=14 ;;
+                wrapping) count=17 ;;
+                wrap_direct) count=15 ;;
+                parity) count=2 ;;
+                *) exit 1 ;;
+            esac
+            "$source_tool" verify "$sample" "$sample.lock" "$sample.proof" >"$sample.status" 2>"$sample.verify"
+            test ! -s "$sample.verify"
+            printf '%s makoto-seed-affine/7-word/15-local/1 source obligations verified.\n' "$count" | cmp - "$sample.status"
+            "$source_tool" emit "$sample" "$sample.lock" "$sample.proof" >"$sample.emitted" 2>"$sample.emit"
+            test ! -s "$sample.emit"
+            cmp "$sample.c" "$sample.emitted" ;;
+    esac
+    echo "Checked word case $case_name."
+done
+
+# Compare the unmodified declarations with altered postconditions and
+# with an ordinary body sum that overflows on the machine.
+for case_name in fits unicode strict body unchecked unguarded; do
+    sample=$tmp/bounds-$case_name
+    origin=fits
+    if test "$case_name" = unicode; then origin=unicode; fi
+    cp -R "$here/word-cases/$origin" "$sample"
+    src=$sample/src/payload.mkt
+    case "$case_name" in
+        strict) sed 's/at + size <= end/at + size < end/' "$src" >"$sample.edit" ;;
+        body) sed 's/size <= end - at/size < end - at/' "$src" >"$sample.edit" ;;
+        unchecked) sed 's/at <= end \&\& size <= end - at/at + size <= end/' "$src" >"$sample.edit" ;;
+        unguarded) sed 's/at <= end \&\& //' "$src" >"$sample.edit" ;;
+    esac
+    if test -f "$sample.edit"; then
+        if cmp -s "$src" "$sample.edit"; then exit 1; fi
+        mv "$sample.edit" "$src"
+    fi
+    "$package" freeze "$sample" "$sample.lock"
+    "$package" build-locked "$sample" "$sample.lock" >"$sample.c"
+    proved=0
+    "$source_tool" prove "$sample" "$sample.lock" >"$sample.proof" 2>"$sample.message" || proved=$?
+    case "$case_name" in
+        fits|unicode)
+            test "$proved" = 0
+            test ! -s "$sample.message"
+            "$source_tool" verify "$sample" "$sample.lock" "$sample.proof" >"$sample.status"
+            "$source_tool" emit "$sample" "$sample.lock" "$sample.proof" >"$sample.emitted"
+            cmp "$sample.c" "$sample.emitted" ;;
+        *)
+            test "$proved" = 1 && test ! -s "$sample.proof" || exit 1
+            grep -q '^Open source obligation ' "$sample.message" ;;
+    esac
+    echo "Checked bounds case $case_name."
+done
+
+# Recheck integer models against the resolved declaration. Alter the
+# implementation and specification independently before testing a model
+# that the frontend understands but the bounded verifier must reject.
+for case_name in membership trio different_body different_model unsupported_model; do
+    origin=membership
+    if test "$case_name" = trio; then origin=trio; fi
+    sample=$tmp/set-$case_name
+    cp -R "$here/word-cases/$origin" "$sample"
+    src=$sample/src/payload.mkt
+    spec=$sample/src/payload.spec.mkt
+    case "$case_name" in
+        different_body) sed 's/width == 8/width == 9/' "$src" >"$sample.edit" ;;
+        different_model) src=$spec; sed 's/width == 8/width == 9/' "$src" >"$sample.edit" ;;
+        unsupported_model) src=$spec; sed 's/width == 1/1 == width/' "$src" >"$sample.edit" ;;
+    esac
+    if test -f "$sample.edit"; then
+        if cmp -s "$src" "$sample.edit"; then exit 1; fi
+        mv "$sample.edit" "$src"
+    fi
+    "$package" freeze "$sample" "$sample.lock"
+    "$package" build-locked "$sample" "$sample.lock" >"$sample.c"
+    proved=0
+    "$source_tool" prove "$sample" "$sample.lock" >"$sample.proof" 2>"$sample.message" || proved=$?
+    case "$case_name" in
+        membership|trio)
+            test "$proved" = 0
+            test ! -s "$sample.message"
+            "$source_tool" verify "$sample" "$sample.lock" "$sample.proof" >"$sample.status"
+            count=1
+            if test "$case_name" = trio; then count=5; fi
+            printf '%s makoto-seed-affine/7-word/15-local/1 source obligations verified.\n' "$count" | cmp - "$sample.status"
+            "$source_tool" emit "$sample" "$sample.lock" "$sample.proof" >"$sample.emitted"
+            cmp "$sample.c" "$sample.emitted"
+            sed '2s/"weights":\[/"weights":[[],/' "$sample.proof" >"$sample.bad"
+            if cmp -s "$sample.proof" "$sample.bad"; then exit 1; fi
+            for op in verify emit; do
+                rc=0
+                "$source_tool" "$op" "$sample" "$sample.lock" "$sample.bad" >"$sample.rejected" 2>"$sample.diagnostic" || rc=$?
+                test "$rc" = 1
+                test ! -s "$sample.rejected"
+            done ;;
+        *)
+            test "$proved" = 1 && test ! -s "$sample.proof" || exit 1
+            if test "$case_name" = unsupported_model; then
+                grep -q '^Unsupported source item scalar_width$' "$sample.message"
+            else
+                grep -q '^Open source obligation ' "$sample.message"
+            fi ;;
+    esac
+    echo "Checked integer predicate case $case_name."
+done
+
+# The model and executable have different cast positions. Both must
+# extract the same four bits before narrowing or comparing an arm.
+for case_name in digit low_base high_base threshold distance overflow; do
+    sample=$tmp/literal-$case_name
+    cp -R "$here/word-cases/digit" "$sample"
+    src=$sample/src/literal.mkt
+    spec=$sample/src/literal.spec.mkt
+    case "$case_name" in
+        low_base) sed 's/48 +/49 +/' "$src" >"$sample.edit" ;;
+        high_base) src=$spec; sed 's/55 +/56 +/' "$src" >"$sample.edit" ;;
+        threshold) sed 's/< 10/< 11/' "$src" >"$sample.edit" ;;
+        distance) sed 's/\* 4;/\* 5;/' "$src" >"$sample.edit" ;;
+        overflow)
+            sed 's/55 +/255 +/' "$spec" >"$sample.spec"
+            mv "$sample.spec" "$spec"
+            sed 's/55 +/255 +/' "$src" >"$sample.edit" ;;
+    esac
+    if test -f "$sample.edit"; then
+        if cmp -s "$src" "$sample.edit"; then exit 1; fi
+        mv "$sample.edit" "$src"
+    fi
+    "$package" freeze "$sample" "$sample.lock"
+    "$package" build-locked "$sample" "$sample.lock" >"$sample.c"
+    proved=0
+    "$source_tool" prove "$sample" "$sample.lock" >"$sample.proof" 2>"$sample.message" || proved=$?
+    case "$case_name" in
+        digit)
+            test "$proved" = 0
+            test ! -s "$sample.message"
+            "$source_tool" verify "$sample" "$sample.lock" "$sample.proof" >"$sample.status"
+            printf '13 makoto-seed-affine/7-word/15-local/1 source obligations verified.\n' | cmp - "$sample.status"
+            "$source_tool" emit "$sample" "$sample.lock" "$sample.proof" >"$sample.emitted"
+            cmp "$sample.c" "$sample.emitted"
+            sed '2s/"weights":\[/"weights":[[],/' "$sample.proof" >"$sample.bad"
+            if cmp -s "$sample.proof" "$sample.bad"; then exit 1; fi
+            for op in verify emit; do
+                rc=0
+                "$source_tool" "$op" "$sample" "$sample.lock" "$sample.bad" >"$sample.rejected" 2>"$sample.diagnostic" || rc=$?
+                test "$rc" = 1
+                test ! -s "$sample.rejected"
+            done ;;
+        *)
+            test "$proved" = 1 && test ! -s "$sample.proof" || exit 1
+            if test "$case_name" = distance; then
+                grep -q '^Unsupported source item digit$' "$sample.message"
+            else
+                grep -q '^Open source obligation ' "$sample.message"
+            fi ;;
+    esac
+    echo "Checked nibble case $case_name."
+done
+
+# The base-128 loop uses induction over the model's argument domain.
+# Require both proofs and replay the complete ordered output.
+for case_name in varint guard shift recurrence capacity; do
+    sample=$tmp/width-$case_name
+    cp -R "$here/word-cases/varint" "$sample"
+    src=$sample/src/payload.mkt
+    case "$case_name" in
+        guard) sed 's/rest >= 128/rest > 128/' "$src" >"$sample.edit" ;;
+        shift) sed 's/rest >> 7/rest >> 6/' "$src" >"$sample.edit" ;;
+        recurrence)
+            src=$sample/src/payload.spec.mkt
+            sed 's|value / 128|value / 129|' "$src" >"$sample.edit" ;;
+        capacity) sed 's/11 - n/10 - n/' "$src" >"$sample.edit" ;;
+    esac
+    if test -f "$sample.edit"; then
+        if cmp -s "$src" "$sample.edit"; then exit 1; fi
+        mv "$sample.edit" "$src"
+    fi
+    "$package" freeze "$sample" "$sample.lock"
+    "$package" build-locked "$sample" "$sample.lock" >"$sample.c"
+    proved=0
+    "$source_tool" prove "$sample" "$sample.lock" >"$sample.proof" 2>"$sample.message" || proved=$?
+    if test "$case_name" = varint; then
+        test "$proved" = 0
+        test ! -s "$sample.message"
+        "$source_tool" verify "$sample" "$sample.lock" "$sample.proof" >"$sample.status"
+        printf '34 makoto-seed-affine/7-word/15-local/1 source obligations verified.\n' | cmp - "$sample.status"
+        "$source_tool" emit "$sample" "$sample.lock" "$sample.proof" >"$sample.emitted"
+        cmp "$sample.c" "$sample.emitted"
+        for line in 2 14 15 35; do
+            sed "${line}s/\"weights\":\[\[\([0,]*\)[1-8]/\"weights\":[[\10/" "$sample.proof" >"$sample.bad"
+            if cmp -s "$sample.proof" "$sample.bad"; then exit 1; fi
+            for op in verify emit; do
+                rc=0
+                "$source_tool" "$op" "$sample" "$sample.lock" "$sample.bad" >"$sample.rejected" 2>"$sample.diagnostic" || rc=$?
+                test "$rc" = 1
+                test ! -s "$sample.rejected"
+            done
+        done
+    else
+        test "$proved" = 1 && test ! -s "$sample.proof" || exit 1
+        test -s "$sample.message"
+    fi
+    echo "Checked base-128 case $case_name."
+done
+
+# Exported contracts see the imported model. A private declaration in
+# the proof companion is visible to an internal function and to the
+# loop's invariants. Exercise both directions of the name collision.
+for kind in digit membership varint; do
+    base=$here/word-cases/$kind
+    case "$kind" in
+        digit) unit=literal; model=hex_digit ;;
+        membership) unit=payload; model=word_width ;;
+        varint) unit=payload; model=groups ;;
+    esac
+    sed '1s/^spec/pub spec/' "$base/src/$unit.spec.mkt" >"$tmp/$kind.right"
+    case "$kind" in
+        digit) sed 's/48 +/49 +/' "$tmp/$kind.right" >"$tmp/$kind.wrong" ;;
+        membership) sed 's/width == 8/width == 7/' "$tmp/$kind.right" >"$tmp/$kind.wrong" ;;
+        varint) echo 'pub spec fn groups(value: int) -> int { 1 }' >"$tmp/$kind.wrong" ;;
+    esac
+    if cmp -s "$tmp/$kind.right" "$tmp/$kind.wrong"; then exit 1; fi
+    for scope in public private reversed; do
+        sample=$tmp/owner-$kind-$scope
+        mkdir -p "$sample/src"
+        imported=wrong
+        companion=right
+        visibility='pub fn'
+        expected=1
+        case "$scope" in
+            private) visibility=fn; expected=0 ;;
+            reversed)
+                imported=right
+                companion=wrong
+                if test "$kind" != varint; then expected=0; fi ;;
+        esac
+        sed 's/^modules = \[/modules = ["upstream", /' "$base/Kamotsu.toml" >"$sample/Kamotsu.toml"
+        echo 'fn anchor() {}' >"$sample/src/upstream.mkt"
+        cp "$tmp/$kind.$imported" "$sample/src/upstream.spec.mkt"
+        cp "$tmp/$kind.$companion" "$sample/src/$unit.proof.mkt"
+        {
+            echo "use upstream::$model;"
+            sed "1s/^fn/$visibility/" "$base/src/$unit.mkt"
+        } >"$sample/src/$unit.mkt"
+        sed 's/word_width/spare_width/' "$here/word-cases/membership/src/payload.spec.mkt" >"$sample/src/$unit.spec.mkt"
+        "$package" freeze "$sample" "$sample.lock"
+        "$package" build-locked "$sample" "$sample.lock" >"$sample.c"
+        "$package" build-checked-locked "$sample" "$sample.lock" >"$sample.checked"
+        rc=0
+        "$source_tool" prove "$sample" "$sample.lock" >"$sample.proof" 2>"$sample.err" || rc=$?
+        test "$rc" = "$expected"
+        if test "$expected" = 1; then
+            test ! -s "$sample.proof"
+            test -s "$sample.err"
+        else
+            test ! -s "$sample.err"
+            "$source_tool" verify "$sample" "$sample.lock" "$sample.proof"
+            "$source_tool" emit "$sample" "$sample.lock" "$sample.proof" >"$sample.emitted"
+            cmp "$sample.c" "$sample.emitted"
+        fi
+        echo "Checked $kind model binding in $scope case."
+    done
+done
+
+# Prove a call only after checking the exact callee and its model.
+for variant in original selector fixed argument meaning other before; do
+    sample=$tmp/prefix-$variant
+    cp -R "$here/word-cases/prefix" "$sample"
+    src=$sample/src/payload.mkt
+    case "$variant" in
+        selector) sed 's/if varint { varint_width/if !varint { varint_width/' "$src" >"$sample.edit" ;;
+        fixed) sed 's/width(value) } else { 8 }/width(value) } else { 7 }/' "$src" >"$sample.edit" ;;
+        argument) sed 's/varint_width(value)/varint_width(0u64)/' "$src" >"$sample.edit" ;;
+        meaning) sed 's/if varint { groups(value as int)/if varint { groups(0)/' "$src" >"$sample.edit" ;;
+        other)
+            sed 's/if varint { groups(/if varint { different(/' "$src" >"$sample.edit"
+            sed 's/groups/different/g' "$sample/src/payload.spec.mkt" >"$sample.spec"
+            cat "$sample.spec" >>"$sample/src/payload.spec.mkt" ;;
+        before)
+            sed -n '/^fn prefix_width/,$p' "$src" >"$sample.edit"
+            echo >>"$sample.edit"
+            sed '/^fn prefix_width/,$d' "$src" >>"$sample.edit" ;;
+    esac
+    if test "$variant" != original; then
+        if cmp -s "$sample.edit" "$src"; then exit 1; fi
+        mv "$sample.edit" "$src"
+    fi
+    "$package" freeze "$sample" "$sample.lock"
+    "$package" build-locked "$sample" "$sample.lock" >"$sample.c"
+    "$package" build-checked-locked "$sample" "$sample.lock" >"$sample.checked"
+    rc=0
+    "$source_tool" prove "$sample" "$sample.lock" >"$sample.proof" 2>"$sample.err" || rc=$?
+    if test "$variant" = original; then
+        test "$rc" = 0
+        test ! -s "$sample.err"
+        "$source_tool" verify "$sample" "$sample.lock" "$sample.proof" >"$sample.status"
+        grep -Fxq '40 makoto-seed-affine/7-word/15-local/1 source obligations verified.' "$sample.status"
+        "$source_tool" emit "$sample" "$sample.lock" "$sample.proof" >"$sample.emitted"
+        cmp "$sample.c" "$sample.emitted"
+        # The header and 13 loop goals precede the two branches.
+        for line in 15 16 17 18 19 20; do
+            sed "${line}s/\"weights\":\[\[\([0,]*\)[1-9]/\"weights\":[[\10/" "$sample.proof" >"$sample.bad"
+            if cmp -s "$sample.proof" "$sample.bad"; then exit 1; fi
+            for op in verify emit; do
+                rc=0
+                "$source_tool" "$op" "$sample" "$sample.lock" "$sample.bad" >"$sample.out" 2>"$sample.reason" || rc=$?
+                test "$rc" = 1
+                test ! -s "$sample.out"
+                test -s "$sample.reason"
+            done
+        done
+    else
+        test "$rc" = 1
+        test ! -s "$sample.proof"
+        test -s "$sample.err"
+    fi
+    echo "Checked prefix width $variant."
+done
+
+# Match each constructor in the body with its own postcondition.
+for version in original swapped first middle last wrong_order; do
+    sample=$tmp/table-$version
+    cp -R "$here/word-cases/stride" "$sample"
+    body=$sample/src/payload.mkt
+    case "$version" in
+        swapped) sed '12h;12d;14G' "$body" >"$sample.edit" ;;
+        first) sed '6s/=> 9,/=> 3,/' "$body" >"$sample.edit" ;;
+        middle) sed '13s/=> 2,/=> 3,/' "$body" >"$sample.edit" ;;
+        last) sed '14s/=> 1,/=> 3,/' "$body" >"$sample.edit" ;;
+        wrong_order)
+            sed '12s/Fixed/Compact/;13s/Compact/Fixed/' "$body" >"$sample.edit" ;;
+    esac
+    if test "$version" != original; then
+        if cmp -s "$body" "$sample.edit"; then exit 1; fi
+        mv "$sample.edit" "$body"
+    fi
+    "$package" freeze "$sample" "$sample.lock"
+    "$package" build-locked "$sample" "$sample.lock" >"$sample.c"
+    "$package" build-checked-locked "$sample" "$sample.lock" >"$sample.checked"
+    rc=0
+    "$source_tool" prove "$sample" "$sample.lock" >"$sample.proof" 2>"$sample.err" || rc=$?
+    case "$version" in
+        original|swapped)
+            test "$rc" = 0
+            test ! -s "$sample.err"
+            "$source_tool" verify "$sample" "$sample.lock" "$sample.proof" >"$sample.status"
+            grep -Fxq '3 makoto-seed-affine/7-word/15-local/1 source obligations verified.' "$sample.status"
+            "$source_tool" emit "$sample" "$sample.lock" "$sample.proof" >"$sample.emitted"
+            cmp "$sample.c" "$sample.emitted"
+            for row in 2 3 4; do
+                sed "${row}s/\"weights\":\[\[1\]/\"weights\":[[0]/" "$sample.proof" >"$sample.bad"
+                if cmp -s "$sample.proof" "$sample.bad"; then exit 1; fi
+                for op in verify emit; do
+                    rc=0
+                    "$source_tool" "$op" "$sample" "$sample.lock" "$sample.bad" >"$sample.bad.out" 2>"$sample.bad.err" || rc=$?
+                    test "$rc" = 1
+                    test ! -s "$sample.bad.out"
+                    test -s "$sample.bad.err"
+                done
+            done ;;
+        *)
+            test "$rc" = 1
+            test ! -s "$sample.proof"
+            test -s "$sample.err" ;;
+    esac
+    echo "Checked exhaustive match $version."
+done
+for version in exact absent extended; do
+    sample=$tmp/limit-$version
+    cp -R "$here/word-cases/limit" "$sample"
+    case "$version" in
+        absent)
+            sed '10s/=> 15,/=> 14,/' "$sample/src/payload.mkt" >"$sample.edit"
+            mv "$sample.edit" "$sample/src/payload.mkt" ;;
+        extended)
+            sed 's/P, }/P, Q, }/' "$sample/src/payload.spec.mkt" >"$sample.more"
+            sed 's/Code::P => 15,/Code::P => 15, Code::Q => 16,/' "$sample/src/payload.mkt" >"$sample.edit"
+            mv "$sample.more" "$sample/src/payload.spec.mkt"
+            mv "$sample.edit" "$sample/src/payload.mkt" ;;
+    esac
+    "$package" freeze "$sample" "$sample.lock"
+    "$package" build-locked "$sample" "$sample.lock" >"$sample.c"
+    "$package" build-checked-locked "$sample" "$sample.lock" >"$sample.checked"
+    rc=0
+    "$source_tool" prove "$sample" "$sample.lock" >"$sample.proof" 2>"$sample.err" || rc=$?
+    if test "$version" = exact; then
+        test "$rc" = 0
+        "$source_tool" verify "$sample" "$sample.lock" "$sample.proof" >"$sample.status"
+        grep -Fxq '16 makoto-seed-affine/7-word/15-local/1 source obligations verified.' "$sample.status"
+        "$source_tool" emit "$sample" "$sample.lock" "$sample.proof" >"$sample.emitted"
+        cmp "$sample.c" "$sample.emitted"
+    else
+        test "$rc" = 1
+        test ! -s "$sample.proof"
+        test -s "$sample.err"
+    fi
+    echo "Checked constructor limit $version."
+done
+
+# Keep the executable selector, attached contract and callee distinct.
+for version in original last both changed inverted constant forward; do
+    sample=$tmp/layout-$version
+    cp -R "$here/word-cases/length" "$sample"
+    body=$sample/src/payload.mkt
+    post=$sample/src/payload.spec.mkt
+    case "$version" in
+        last) sed '2h;2d;4G' "$post" >"$sample.spec" ;;
+        both)
+            sed '26s/Fixed/Dense/' "$body" >"$sample.body"
+            sed '16s/Fixed/Dense/' "$post" >"$sample.spec" ;;
+        changed) sed '16s/Fixed/Compact/' "$post" >"$sample.spec" ;;
+        inverted) sed '26s/!=/==/' "$body" >"$sample.body" ;;
+        constant) sed '26s/, value)/, 1)/' "$body" >"$sample.body" ;;
+        forward)
+            { head -17 "$body"; tail -4 "$body"; sed -n '18,23p' "$body"; } >"$sample.body" ;;
+    esac
+    if test -f "$sample.body"; then
+        if cmp -s "$body" "$sample.body"; then exit 1; fi
+        mv "$sample.body" "$body"
+    fi
+    if test -f "$sample.spec"; then
+        if cmp -s "$post" "$sample.spec"; then exit 1; fi
+        mv "$sample.spec" "$post"
+    fi
+    "$package" freeze "$sample" "$sample.lock"
+    "$package" build-locked "$sample" "$sample.lock" >"$sample.c"
+    "$package" build-checked-locked "$sample" "$sample.lock" >"$sample.checked"
+    rc=0
+    "$source_tool" prove "$sample" "$sample.lock" >"$sample.proof" 2>"$sample.err" || rc=$?
+    case "$version" in
+        original|last|both)
+            test "$rc" = 0 && test ! -s "$sample.err" || exit 1
+            "$source_tool" verify "$sample" "$sample.lock" "$sample.proof" >"$sample.status"
+            grep -Fxq '51 makoto-seed-affine/7-word/15-local/1 source obligations verified.' "$sample.status"
+            "$source_tool" emit "$sample" "$sample.lock" "$sample.proof" >"$sample.emitted"
+            cmp "$sample.c" "$sample.emitted" ;;
+        *)
+            test "$rc" = 1
+            test ! -s "$sample.proof"
+            test -s "$sample.err" ;;
+    esac
+    echo "Checked layout selector $version."
+done
+
+# Body and model select their own branches, even with different guards.
+for version in original lower only_body only_model wrong_arm other_field; do
+    sample=$tmp/decision-$version
+    cp -R "$here/word-cases/advance" "$sample"
+    body=$sample/src/collections.mkt
+    post=$sample/src/collections.spec.mkt
+    case "$version" in
+        lower)
+            sed 's/it.left == 1/it.left == 0/' "$body" >"$sample.body"
+            sed 's/it.left == 1/it.left <= 0/' "$post" >"$sample.spec" ;;
+        only_body) sed 's/it.left == 1/it.left <= 1/' "$body" >"$sample.body" ;;
+        only_model) sed 's/it.left == 1/it.left <= 1/' "$post" >"$sample.spec" ;;
+        wrong_arm) sed 's/end < it.end/end <= it.end/' "$body" >"$sample.body" ;;
+        other_field) sed 's/it.end/it.pos/g' "$post" >"$sample.spec" ;;
+    esac
+    if test -f "$sample.body"; then
+        if cmp -s "$body" "$sample.body"; then exit 1; fi
+        mv "$sample.body" "$body"
+    fi
+    if test -f "$sample.spec"; then
+        if cmp -s "$post" "$sample.spec"; then exit 1; fi
+        mv "$sample.spec" "$post"
+    fi
+    "$package" freeze "$sample" "$sample.lock"
+    "$package" build-locked "$sample" "$sample.lock" >"$sample.c"
+    "$package" build-checked-locked "$sample" "$sample.lock" >"$sample.checked"
+    rc=0
+    "$source_tool" prove "$sample" "$sample.lock" >"$sample.proof" 2>"$sample.err" || rc=$?
+    case "$version" in
+        original|lower)
+            test "$rc" = 0 && test ! -s "$sample.err" || exit 1
+            "$source_tool" verify "$sample" "$sample.lock" "$sample.proof" >"$sample.status"
+            grep -Fxq '44 makoto-seed-affine/7-word/15-local/1 source obligations verified.' "$sample.status"
+            "$source_tool" emit "$sample" "$sample.lock" "$sample.proof" | cmp - "$sample.c" ;;
+        *)
+            test "$rc" = 1 && test ! -s "$sample.proof" && test -s "$sample.err" || exit 1
+            if test "$version" != other_field; then
+                grep -q '^Open source obligation ' "$sample.err"
+            fi ;;
+    esac
+done
+echo 'Cursor predicates passed two guard pairs and refused four changes.'
+
+# A usize field is independent of the size of the adjacent array.
+for version in original other_name nonnegative one_field capped empty different wrong_body wrong_name sum; do
+    sample=$tmp/read-$version
+    cp -R "$here/word-cases/read" "$sample"
+    body=$sample/src/text.mkt
+    post=$sample/src/text.spec.mkt
+    case "$version" in
+        other_name) sed 's/value/arg/g' "$body" >"$sample.body"
+                    sed 's/value/arg/g' "$post" >"$sample.spec" ;;
+        nonnegative) sed 's/== value.used/>= 0/' "$post" >"$sample.spec" ;;
+        one_field) sed '/bytes: \[u8; 65535\],/d' "$post" >"$sample.spec" ;;
+        capped) sed 's/== value.used/<= 65535/' "$post" >"$sample.spec" ;;
+        empty) sed 's/== value.used/> 0/' "$post" >"$sample.spec" ;;
+        different) sed 's/== value.used/!= value.used/' "$post" >"$sample.spec" ;;
+        wrong_body) sed 's/value.used/1/' "$body" >"$sample.body" ;;
+        wrong_name) sed 's/used: usize,/spare: usize, used: usize,/;s/value.used;/value.spare;/' "$post" >"$sample.spec" ;;
+        sum) sed 's/value.used/value.used + 0/' "$body" >"$sample.body" ;;
+    esac
+    if test -f "$sample.body"; then
+        if cmp -s "$body" "$sample.body"; then exit 1; fi
+        mv "$sample.body" "$body"
+    fi
+    if test -f "$sample.spec"; then
+        if cmp -s "$post" "$sample.spec"; then exit 1; fi
+        mv "$sample.spec" "$post"
+    fi
+    "$package" freeze "$sample" "$sample.lock"
+    "$package" build-locked "$sample" "$sample.lock" >"$sample.c"
+    "$package" build-checked-locked "$sample" "$sample.lock" >"$sample.checked"
+    rc=0
+    "$source_tool" prove "$sample" "$sample.lock" >"$sample.proof" 2>"$sample.err" || rc=$?
+    case "$version" in
+        original|other_name|nonnegative|one_field)
+            test "$rc" = 0 && test ! -s "$sample.err" || exit 1
+            "$source_tool" verify "$sample" "$sample.lock" "$sample.proof" >"$sample.status"
+            grep -Fxq '1 makoto-seed-affine/7-word/15-local/1 source obligations verified.' "$sample.status"
+            "$source_tool" emit "$sample" "$sample.lock" "$sample.proof" | cmp - "$sample.c" ;;
+        *)
+            test "$rc" = 1 && test ! -s "$sample.proof" && test -s "$sample.err" || exit 1
+            if test "$version" != sum; then
+                grep -q '^Open source obligation ' "$sample.err"
+            fi ;;
+    esac
+done
+echo 'Shared reads passed four cases, left five false claims open and refused a sum.'
+
+# A collision between public projections has a unique owner only when
+# each implementation and its companion refer to the same local record.
+for version in forward reversed false_second wrong_first import alias; do
+    sample=$tmp/owner-$version
+    cp -R "$here/word-cases/read" "$sample"
+    order='"text", "other"'
+    if test "$version" = reversed; then order='"other", "text"'; fi
+    if test "$version" = import; then order='"text", "other", "caller"'; fi
+    sed "s/^modules = .*/modules = [$order]/" "$here/word-cases/read/Kamotsu.toml" >"$sample/Kamotsu.toml"
+    cat >"$sample/src/other.mkt" <<'MKT'
+pub fn length(value: &Text) -> usize { value.rest }
+MKT
+    cat >"$sample/src/other.spec.mkt" <<'MKT'
+pub struct Text { rest: usize, bytes: [u8; 8], used: usize, }
+pub fn length(value: &Text) -> usize ensures result == value.rest;
+MKT
+    case "$version" in
+        false_second)
+            sed 's/value.rest/value.used/' "$sample/src/other.spec.mkt" >"$sample.tmp"
+            mv "$sample.tmp" "$sample/src/other.spec.mkt" ;;
+        wrong_first)
+            sed 's/value.used/0/' "$here/word-cases/read/src/text.mkt" >"$sample/src/text.mkt" ;;
+        import)
+            printf '%s\n' 'use text::length;' 'pub fn size(value: &Text) -> usize { value.used }' >"$sample/src/caller.mkt"
+            printf '%s\n' 'pub struct Text { used: usize, }' 'pub fn size(value: &Text) -> usize ensures result == value.used;' >"$sample/src/caller.spec.mkt" ;;
+        alias)
+            echo 'type Pair = (u64, u64);' >>"$sample/src/other.spec.mkt" ;;
+    esac
+    "$package" freeze "$sample" "$sample.lock"
+    "$package" build-locked "$sample" "$sample.lock" >"$sample.c"
+    "$package" build-checked-locked "$sample" "$sample.lock" >"$sample.checked"
+    rc=0
+    "$source_tool" prove "$sample" "$sample.lock" >"$sample.proof" 2>"$sample.err" || rc=$?
+    case "$version" in
+        forward|reversed)
+            test "$rc" = 0 && test ! -s "$sample.err" || exit 1
+            "$source_tool" verify "$sample" "$sample.lock" "$sample.proof" >"$sample.status"
+            grep -Fxq '2 makoto-seed-affine/7-word/15-local/1 source obligations verified.' "$sample.status"
+            "$source_tool" emit "$sample" "$sample.lock" "$sample.proof" | cmp - "$sample.c"
+            sed -n '1p;3p' "$sample.proof" >"$sample.swap"
+            sed -n '2p' "$sample.proof" >>"$sample.swap"
+            if cmp -s "$sample.proof" "$sample.swap"; then exit 1; fi
+            reject "exchanged $version owners" verify "$sample" "$sample.lock" "$sample.swap"
+            reject "exchanged $version owners" emit "$sample" "$sample.lock" "$sample.swap" ;;
+        *)
+            test "$rc" = 1 && test ! -s "$sample.proof" && test -s "$sample.err" || exit 1
+            case "$version" in
+                false_second) grep -Eq '^Open source obligation seed[.][0-9]+[.][0-9]+[.]2[.]1$' "$sample.err" ;;
+                wrong_first) grep -Eq '^Open source obligation seed[.][0-9]+[.][0-9]+[.]2[.]0$' "$sample.err" ;;
+            esac ;;
+    esac
+done
+echo 'Repeated projections resolved in both orders. False claims, exchanged owners, imports and aliases were refused.'

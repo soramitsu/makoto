@@ -1,0 +1,641 @@
+// Checks of `ml_trees_boost`. The program boosts models on generated data and writes data,
+// configuration, trees and losses to `boosts.txt` in the directory named by argument 1.
+// `verify.py` follows every model round by round and computes bins, draws, derivatives, gains,
+// steps and losses from their definitions.
+//
+// Without an argument the program prints a few cases, for the interpreter.
+
+mod ml_buffer;
+mod ml_check;
+mod ml_draw;
+mod ml_error;
+mod ml_exp;
+mod ml_files;
+mod ml_log;
+mod ml_matrix;
+mod ml_matrix_cells;
+mod ml_matrix_parts;
+mod ml_pow;
+mod ml_random;
+mod ml_real;
+mod ml_sort;
+mod ml_sum;
+mod ml_trees;
+mod ml_trees_bins;
+mod ml_trees_boost;
+mod ml_trees_cells;
+mod ml_trees_columns;
+mod ml_trees_config;
+mod ml_trees_cut;
+mod ml_trees_fixed;
+mod ml_trees_grow;
+mod ml_trees_leaves;
+mod ml_trees_loss;
+mod ml_trees_rounds;
+mod ml_trees_samples;
+mod ml_trees_scan;
+mod ml_trees_table;
+mod ml_trees_tally;
+mod ml_trees_text;
+mod ml_trees_units;
+mod ml_trees_wide;
+mod ml_trig;
+mod ml_vec;
+
+use ml_buffer::Buffer;
+use ml_check::Report;
+use ml_draw::uniform;
+use ml_error::Error;
+use ml_files::{argument, write_file};
+use ml_matrix::{Matrix, zeros};
+use ml_random::{Rng, permutation, seeded};
+use ml_real::INFINITY;
+use ml_trees_boost::{Boost, fit_classes, fit_values, importance, predict, scores};
+use ml_trees_config::{BoostConfig, boost_default};
+use ml_trees_grow::NO_LIMIT;
+use ml_trees_loss::Loss;
+use ml_trees_samples::{fill_labels, fill_levels, fill_normals, fill_small, fill_uniform, pick};
+use ml_trees_text::{counts, floats, same_floats, same_tree, tree};
+use ml_vec::{filled, push};
+
+fn main() -> u8
+    uses io, alloc, env, fs
+{
+    let mut r = Report::new();
+    let done = run(&mut r);
+    match done {
+        Ok(_) => {}
+        Err(_) => r.expect("no error", false),
+    }
+    r.finish()
+}
+
+fn run(r: &mut Report) -> Result<(), Error>
+    uses io, alloc, env, fs
+{
+    let mut b = Buffer::new();
+    let directory = argument(1);
+    match directory {
+        Ok(d) => {
+            for k in 0..400usize {
+                let c = case_of(k as u64)?;
+                write_case(&mut b, &c, k)?;
+            }
+            let text = b.finish()?;
+            let mut place = d;
+            ml_vec::extend(&mut place, "/boosts.txt")?;
+            let n = write_file(&place, &text)?;
+            descends(&mut r, 300)?;
+            turned(&mut r, 60)?;
+            steps(&mut r)?;
+            apart(&mut r)?;
+            learns(&mut r)?;
+            refusals(&mut r)
+        }
+        Err(_) => {
+            // Every node has 256 sums for each column, so a case takes the interpreter long.
+            for k in 0..3usize {
+                let mut c = case_of(k as u64)?;
+                if c.config.rounds > 2 {
+                    c.config.rounds = 2;
+                }
+                write_case(&mut b, &c, k)?;
+            }
+            let text = b.finish()?;
+            print_bytes(&text);
+            refusals(&mut r)
+        }
+    }
+}
+
+// ---- Data ----
+
+struct Case {
+    x: Matrix,
+    /// The labels when `classes` is not zero, and the targets otherwise.
+    classes: usize,
+    labels: Vec<usize>,
+    y: Vec<f64>,
+    weights: Vec<f64>,
+    valid: Vec<usize>,
+    config: BoostConfig,
+    seed: u64,
+}
+
+fn chosen_config(r: &mut Rng) -> BoostConfig {
+    let mut c = boost_default();
+    let kinds = [Loss::Squared, Loss::Squared, Loss::Absolute, Loss::Huber];
+    let k = pick(&mut r, 4);
+    c.loss = kinds[(k % 4) as usize];
+    let deltas = [0.25, 1.0, 1.5, 100.0];
+    let d = pick(&mut r, 4);
+    c.delta = deltas[(d % 4) as usize];
+    let t = pick(&mut r, 6);
+    c.rounds = (t % 6) as usize;
+    let rates = [0.1, 0.5, 1.0];
+    let a = pick(&mut r, 3);
+    c.rate = rates[(a % 3) as usize];
+    let leaves = [1usize, 2, 4, 6, 31];
+    let l = pick(&mut r, 5);
+    c.max_leaves = leaves[(l % 5) as usize];
+    let depths = [NO_LIMIT, NO_LIMIT, NO_LIMIT, 1, 2, 3];
+    let e = pick(&mut r, 6);
+    c.max_depth = depths[(e % 6) as usize];
+    let rows = [0usize, 1, 1, 2, 5];
+    let m = pick(&mut r, 5);
+    c.min_leaf = rows[(m % 5) as usize];
+    let bends = [0.0, 0.001, 1.0];
+    let u = pick(&mut r, 3);
+    c.min_curvature = bends[(u % 3) as usize];
+    let shrinks = [0.0, 1.0, 0.5];
+    let s = pick(&mut r, 3);
+    c.l2 = shrinks[(s % 3) as usize];
+    let gains = [0.0, 0.0, 0.0, 0.25];
+    let g = pick(&mut r, 4);
+    c.min_gain = gains[(g % 4) as usize];
+    let bins = [255usize, 2, 3, 5, 16];
+    let b = pick(&mut r, 5);
+    c.bins = bins[(b % 5) as usize];
+    let shares = [1.0, 1.0, 0.7, 0.4];
+    let v = pick(&mut r, 4);
+    c.rows_share = shares[(v % 4) as usize];
+    let w = pick(&mut r, 4);
+    c.cols_share = shares[(w % 4) as usize];
+    let p = pick(&mut r, 3);
+    c.patience = (p % 3) as usize;
+    c
+}
+
+/// Every second case has few levels and whole targets, so that splits tie. The others have
+/// real numbers.
+fn case_of(seed: u64) -> Result<Case, Error>
+    uses alloc
+{
+    let mut r = seeded(seed +% 30000);
+    let a = pick(&mut r, 40);
+    let rows = 2 + (a % 40) as usize;
+    let b = pick(&mut r, 5);
+    let cols = 1 + (b % 5) as usize;
+    let mut x = zeros(rows, cols)?;
+    let g = pick(&mut r, 3);
+    if seed % 2 == 0 {
+        fill_levels(&mut x.data, cols, &mut r, if g == 0 { 1 } else { 0 });
+    } else {
+        fill_normals(&mut x.data, &mut r, g == 0);
+    }
+    let k = pick(&mut r, 6);
+    let kinds = [0usize, 0, 2, 2, 3, 4];
+    let classes = kinds[(k % 6) as usize];
+    let mut labels = filled(rows, 0usize)?;
+    let mut y = filled(rows, 0.0)?;
+    if classes > 0 {
+        fill_labels(&mut labels, classes, &mut r);
+    }
+    if seed % 2 == 0 {
+        fill_small(&mut y, &mut r, 6);
+    } else {
+        respond(&mut y, &mut labels, classes, &x.data, cols, &mut r);
+    }
+    let mut weights: Vec<f64> = vec_new();
+    let v = pick(&mut r, 3);
+    if v == 0 {
+        weights = filled(rows, 0.0)?;
+        fill_uniform(&mut weights, &mut r);
+        if rows > 1 {
+            // The first row stays with some weight, and the second one has none.
+            drop_second(&mut weights);
+        }
+    }
+    let mut valid: Vec<usize> = vec_new();
+    let h = pick(&mut r, 2);
+    if h == 0 {
+        for i in 1..rows {
+            let u = pick(&mut r, 4);
+            if u == 0 {
+                push(&mut valid, i)?;
+            }
+        }
+    }
+    let mut config = chosen_config(&mut r);
+    if classes > 0 && config.l2 == 0.0 && config.min_curvature == 0.0 {
+        // `ml_trees_config` advises against this.
+        config.min_curvature = 0.001;
+    }
+    Ok(
+        Case {
+            x: x,
+            classes: classes,
+            labels: labels,
+            y: y,
+            weights: weights,
+            valid: valid,
+            config: config,
+            seed: seed *% 0x9e3779b97f4a7c15,
+        },
+    )
+}
+
+fn drop_second(w: &mut [f64]) {
+    if w.len() >= 2 {
+        w[0] = 0.75;
+        w[1] = 0.0;
+    }
+}
+
+/// A step in the first column with noise.
+fn respond(
+    y: &mut [f64],
+    labels: &mut [usize],
+    classes: usize,
+    x: &[f64],
+    cols: usize,
+    r: &mut Rng,
+) {
+    for i in 0..y.len() {
+        let u = uniform(&mut r);
+        let at = (i as u128) * (cols as u128);
+        let mut v = u;
+        if at < x.len() as u128 && x[at as usize] > 0.0 {
+            v = v + 3.0;
+        }
+        y[i] = v;
+        if i < labels.len() && classes > 0 {
+            labels[i] = ((v * 1.4) as% usize) % classes;
+        }
+    }
+}
+
+fn boosted(c: &Case) -> Result<Boost, Error>
+    uses alloc
+{
+    let mut r = seeded(c.seed);
+    if c.classes > 0 {
+        return fit_classes(&c.x, &c.labels, c.classes, &c.weights, &c.valid, &c.config, &mut r);
+    }
+    fit_values(&c.x, &c.y, &c.weights, &c.valid, &c.config, &mut r)
+}
+
+// ---- Cases as text ----
+
+fn loss_number(loss: Loss) -> usize {
+    match loss {
+        Loss::Squared => 0,
+        Loss::Absolute => 1,
+        Loss::Huber => 2,
+        Loss::Logistic => 3,
+        Loss::Softmax => 4,
+    }
+}
+
+fn write_case(b: &mut Buffer, c: &Case, k: usize) -> Result<(), Error>
+    uses alloc
+{
+    b.text("case ");
+    b.uint(k as u64);
+    b.byte(10);
+    let m = boosted(&c)?;
+    let sizes = [c.x.rows, c.x.cols, c.classes, loss_number(m.loss)];
+    counts(&mut b, "sizes", &sizes);
+    let g = c.config;
+    let limits = [g.rounds, g.max_leaves, g.max_depth, g.min_leaf, g.bins, g.patience];
+    counts(&mut b, "limits", &limits);
+    let amounts = [g.delta, g.rate, g.min_curvature, g.l2, g.min_gain, g.rows_share, g.cols_share];
+    floats(&mut b, "amounts", &amounts);
+    b.text("seed ");
+    b.uint(c.seed);
+    b.byte(10);
+    floats(&mut b, "x", &c.x.data);
+    counts(&mut b, "labels", &c.labels);
+    floats(&mut b, "y", &c.y);
+    floats(&mut b, "weights", &c.weights);
+    counts(&mut b, "valid", &c.valid);
+    floats(&mut b, "start", &m.start);
+    let kept = [m.rounds, m.outputs];
+    counts(&mut b, "kept", &kept);
+    floats(&mut b, "train_loss", &m.train_loss);
+    floats(&mut b, "valid_loss", &m.valid_loss);
+    let shares = importance(&m)?;
+    floats(&mut b, "importance", &shares);
+    let s = scores(&m, &c.x)?;
+    floats(&mut b, "scores", &s.data);
+    let p = predict(&m, &c.x)?;
+    floats(&mut b, "predicted", &p.data);
+    for i in 0..m.trees.len() {
+        b.text("tree\n");
+        tree(&mut b, &m.trees[i]);
+    }
+    b.text("end\n");
+    Ok(())
+}
+
+// ---- Properties ----
+
+/// Whether no element is above the one before it by more than rounding.
+fn falls(v: &[f64]) -> bool {
+    if v.len() == 0 {
+        return true;
+    }
+    for i in 1..v.len() {
+        if v[i] > v[i - 1] * 1.000000000001 + 1e-300 {
+            return false;
+        }
+    }
+    true
+}
+
+/// The training loss never rises for numbers when all rows are used.
+fn descends(r: &mut Report, count: u64) -> Result<(), Error>
+    uses io, alloc
+{
+    let mut good: bool = true;
+    let losses = [Loss::Squared, Loss::Absolute, Loss::Huber];
+    for k in 0..count {
+        let mut c = case_of(k +% 50000)?;
+        c.classes = 0;
+        c.config.loss = losses[(k % 3) as usize];
+        c.config.rounds = 20;
+        c.config.rows_share = 1.0;
+        c.config.patience = 0;
+        let m = boosted(&c)?;
+        good = good && m.train_loss.len() == 21 && falls(&m.train_loss);
+    }
+    r.expect("the training loss never rises", good);
+    Ok(())
+}
+
+fn same_model(a: &Boost, b: &Boost) -> bool {
+    if a.trees.len() != b.trees.len() || a.rounds != b.rounds {
+        return false;
+    }
+    let mut good = same_floats(&a.train_loss, &b.train_loss) && same_floats(&a.start, &b.start);
+    good = good && same_floats(&a.valid_loss, &b.valid_loss);
+    for i in 0..a.trees.len() {
+        if i < b.trees.len() {
+            good = good && same_tree(&a.trees[i], &b.trees[i]);
+        }
+    }
+    good
+}
+
+fn gather(v: &[usize], order: &[usize], out: &mut [usize]) {
+    for i in 0..out.len() {
+        if i < order.len() && order[i] < v.len() {
+            out[i] = v[order[i]];
+        }
+    }
+}
+
+fn gather_floats(v: &[f64], order: &[usize], out: &mut [f64]) {
+    for i in 0..out.len() {
+        if i < order.len() && order[i] < v.len() {
+            out[i] = v[order[i]];
+        }
+    }
+}
+
+/// Where each element of `valid` is after the change of order.
+fn moved(valid: &[usize], order: &[usize]) -> Result<Vec<usize>, Error>
+    uses alloc
+{
+    let mut out: Vec<usize> = vec_new();
+    for i in 0..order.len() {
+        for k in 0..valid.len() {
+            if valid[k] == order[i] {
+                push(&mut out, i)?;
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// Another order of the rows gives the same model when all rows are used.
+fn turned(r: &mut Report, count: u64) -> Result<(), Error>
+    uses io, alloc
+{
+    let mut same: bool = true;
+    for k in 0..count {
+        let mut c = case_of(k +% 60000)?;
+        c.config.rows_share = 1.0;
+        c.config.rounds = 8;
+        let m = boosted(&c)?;
+        let mut g = seeded(k);
+        let order = permutation(c.x.rows, &mut g)?;
+        let mut labels = filled(order.len(), 0usize)?;
+        gather(&c.labels, &order, &mut labels);
+        let mut y = filled(order.len(), 0.0)?;
+        gather_floats(&c.y, &order, &mut y);
+        let mut weights = filled(if c.weights.len() > 0 { order.len() } else { 0 }, 0.0)?;
+        gather_floats(&c.weights, &order, &mut weights);
+        let d = Case {
+            x: ml_matrix_parts::take_rows(&c.x, &order)?,
+            classes: c.classes,
+            labels: labels,
+            y: y,
+            weights: weights,
+            valid: moved(&c.valid, &order)?,
+            config: c.config,
+            seed: c.seed,
+        };
+        let n = boosted(&d)?;
+        same = same && same_model(&m, &n);
+    }
+    r.expect("another order of the rows gives the same model", same);
+    Ok(())
+}
+
+fn put_steps(x: &mut [f64], y: &mut [f64]) {
+    let levels = [2.0, -1.0, 7.5, 0.25, 3.0];
+    for i in 0..x.len() {
+        x[i] = i as% f64;
+        if i < y.len() {
+            y[i] = levels[(i / 20) % 5];
+        }
+    }
+}
+
+/// `v[t] = v[0] ratio^t` up to a relative error of 1e-9.
+fn shrinks(v: &[f64], ratio: f64) -> bool {
+    if v.len() == 0 {
+        return false;
+    }
+    let mut want = v[0];
+    for i in 0..v.len() {
+        if f64_abs(v[i] - want) > want * 1e-9 {
+            return false;
+        }
+        want = want * ratio;
+    }
+    true
+}
+
+/// Five steps need one tree of five leaves. With a rate below 1 every round leaves the same
+/// share of the distance.
+fn steps(r: &mut Report) -> Result<(), Error>
+    uses io, alloc
+{
+    let mut x = zeros(100, 1)?;
+    let mut y = filled(100, 0.0)?;
+    put_steps(&mut x.data, &mut y);
+    let none: [f64; 0] = [];
+    let all: [usize; 0] = [];
+    let mut config = boost_default();
+    config.l2 = 0.0;
+    config.max_leaves = 5;
+    config.rate = 1.0;
+    config.rounds = 1;
+    let mut g = seeded(1);
+    let m = fit_values(&x, &y, &none, &all, &config, &mut g)?;
+    let last = if m.train_loss.len() == 2 { m.train_loss[1] } else { 1.0 };
+    r.expect("one round with a rate of 1 finds five steps", last < 1e-24);
+    config.rate = 0.1;
+    config.rounds = 100;
+    let n = fit_values(&x, &y, &none, &all, &config, &mut g)?;
+    r.expect("a rate of 0.1 leaves 0.81 of the loss", shrinks(&n.train_loss, 0.81));
+    Ok(())
+}
+
+/// Validation rows have no influence on the trees.
+fn apart(r: &mut Report) -> Result<(), Error>
+    uses io, alloc
+{
+    let mut same: bool = true;
+    for k in 0..40u64 {
+        let mut c = case_of(k +% 70000)?;
+        c.classes = 0;
+        c.config.patience = 0;
+        let m = boosted(&c)?;
+        spoil(&mut c.y, &c.valid);
+        let n = boosted(&c)?;
+        same = same && m.trees.len() == n.trees.len() && same_floats(&m.train_loss, &n.train_loss);
+        for i in 0..m.trees.len() {
+            if i < n.trees.len() {
+                same = same && same_tree(&m.trees[i], &n.trees[i]);
+            }
+        }
+    }
+    r.expect("validation rows do not change the trees", same);
+    Ok(())
+}
+
+fn spoil(y: &mut [f64], valid: &[usize]) {
+    for k in 0..valid.len() {
+        if valid[k] < y.len() {
+            y[valid[k]] = 1000.0 - y[valid[k]];
+        }
+    }
+}
+
+/// `10 a b + 20 (c - 1/2)^2 + 10 d`.
+fn smooth(row: &[f64]) -> f64 {
+    if row.len() < 4 {
+        return 0.0;
+    }
+    10.0 * row[0] * row[1] + 20.0 * (row[2] - 0.5) * (row[2] - 0.5) + 10.0 * row[3]
+}
+
+/// That, and noise with a variance of 1/12.
+fn put_smooth(x: &[f64], y: &mut [f64], r: &mut Rng) {
+    for i in 0..y.len() {
+        let at = (i as u128) * 6;
+        let u = uniform(&mut r);
+        if at + 6 <= x.len() as u128 {
+            y[i] = smooth(&x[at as usize..at as usize + 6]) + u;
+        }
+    }
+}
+
+fn learns(r: &mut Report) -> Result<(), Error>
+    uses io, alloc
+{
+    let mut g = seeded(5);
+    let mut x = zeros(3000, 6)?;
+    fill_uniform(&mut x.data, &mut g);
+    let mut y = filled(3000, 0.0)?;
+    put_smooth(&x.data, &mut y, &mut g);
+    let mut valid: Vec<usize> = vec_new();
+    for i in 2000..3000usize {
+        push(&mut valid, i)?;
+    }
+    let none: [f64; 0] = [];
+    let mut config = boost_default();
+    config.rounds = 2000;
+    config.patience = 20;
+    let m = fit_values(&x, &y, &none, &valid, &config, &mut g)?;
+    let mut t = Buffer::new();
+    t.text("half the mean squared error on 1000 other rows in millionths, before and after ");
+    t.uint(m.rounds as u64);
+    t.text(" of ");
+    t.uint(m.train_loss.len() as u64 -% 1);
+    t.text(" rounds:");
+    let first = if m.valid_loss.len() > 0 { m.valid_loss[0] } else { INFINITY };
+    let least = if m.rounds < m.valid_loss.len() { m.valid_loss[m.rounds] } else { INFINITY };
+    t.byte(32);
+    t.uint((first * 1e6) as% u64);
+    t.byte(32);
+    t.uint((least * 1e6) as% u64);
+    t.byte(10);
+    let text = t.finish()?;
+    print_bytes(&text);
+    r.expect("the validation loss falls to a small part", least < 0.03 * first);
+    r.expect("it stops early", m.rounds < 2000 && m.train_loss.len() == m.rounds +% 21);
+    let shares = importance(&m)?;
+    let mut good: bool = shares.len() == 6;
+    for j in 0..shares.len() {
+        // The last two columns are idle.
+        if j < 4 && shares.len() >= 6 {
+            good = good && shares[j] > 20.0 * shares[4] && shares[j] > 20.0 * shares[5];
+        }
+    }
+    r.expect("idle columns gain little", good);
+    Ok(())
+}
+
+fn refused(m: Result<Boost, Error>) -> bool {
+    match m {
+        Ok(_) => false,
+        Err(_) => true,
+    }
+}
+
+fn refusals(r: &mut Report) -> Result<(), Error>
+    uses io, alloc
+{
+    let x = ml_matrix::constant(3, 2, 1.0)?;
+    let y = [0.0, 1.0, 1.0];
+    let labels = [0usize, 1, 1];
+    let none: [f64; 0] = [];
+    let all: [usize; 0] = [];
+    let some = [0usize, 1, 2];
+    let far = [3usize];
+    let mut g = seeded(1);
+    let config = boost_default();
+    let a = fit_values(&x, &y, &none, &some, &config, &mut g);
+    r.expect("no training rows", refused(a));
+    let b = fit_values(&x, &y, &none, &far, &config, &mut g);
+    r.expect("a validation row that is not there", refused(b));
+    let c = fit_classes(&x, &labels, 1, &none, &all, &config, &mut g);
+    r.expect("a label too large", refused(c));
+    let mut d = config;
+    d.rate = 0.0;
+    let e = fit_values(&x, &y, &none, &all, &d, &mut g);
+    r.expect("a rate of 0", refused(e));
+    d = config;
+    d.bins = 256;
+    let f = fit_values(&x, &y, &none, &all, &d, &mut g);
+    r.expect("too many bins", refused(f));
+    d = config;
+    d.loss = Loss::Logistic;
+    let h = fit_values(&x, &y, &none, &all, &d, &mut g);
+    r.expect("a loss for classes with numbers", refused(h));
+    let endless = ml_matrix::constant(3, 2, INFINITY)?;
+    let i = fit_values(&endless, &y, &none, &all, &config, &mut g);
+    r.expect("an infinity", refused(i));
+    let one = fit_values(&x, &y, &none, &all, &config, &mut g)?;
+    let wide = zeros(3, 3)?;
+    let bad = match predict(&one, &wide) {
+        Ok(_) => false,
+        Err(_) => true,
+    };
+    r.expect("a matrix of another width", bad);
+    Ok(())
+}

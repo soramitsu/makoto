@@ -1,0 +1,143 @@
+use learn_extrema_packed::{Allocation, PackedModel, PackedRun, Readings};
+use learn_extrema_phase::{Phases, Weight};
+use learn_extrema_series::Found;
+use learn_extrema_types::Direction;
+use learn_failure::Failure;
+
+// Choose the pilot, the regional bonus and the phases on omitted training recordings.
+
+/// A budget-specific packed search fitted without the recording to be queried. Stores the refitted
+/// models and allocation, never the training readings.
+pub struct TunedPlan {
+    pub model: PackedModel,
+    /// Phases of a cycle of 1024, for `Pilot::Phased`.
+    pub phases: Option<Phases>,
+    /// Phases of a fitted cycle, for `Pilot::Learned` and `Pilot::Weighted`.
+    pub learned_phases: Option<Phases>,
+    /// Total query cap requested at fitting time.
+    pub budget: usize,
+    /// `allocation.bonus` is the extra weight for positive lift in a preferred source section, in
+    /// eighths. For example, 2 multiplies positive lift by 1.25.
+    pub allocation: Allocation,
+    /// Relative excess tail mass over the fixed allocation in the training approximation. This is
+    /// a selection score, not a predicted value gain.
+    pub score: f64,
+}
+
+/// How a tuned search begins. Rust has a method for each.
+#[derive(Copy)]
+pub enum Pilot {
+    /// `search`: uniform over the recording.
+    Uniform,
+    /// `search_phased`: half the pilot (rounded down) in learned phases of a 1024-step cycle. Use
+    /// aligned recordings. Without enough tail support this is `Uniform`. Only the uniform prefix
+    /// counts toward the report's uniform calls.
+    Phased,
+    /// `search_learned_phases`: the period, preferred count and pilot split fitted for this cap.
+    /// Align time zero and sampling cadence across recordings.
+    Learned,
+    /// `search_weighted_phases`: as `Learned`, with the pilot calls after the uniform prefix
+    /// reweighted by the cross-recording consistency of the budget-specific tail scores.
+    Weighted,
+}
+
+/// The period of the learned phases, their number and the regularized validation score. All zero
+/// means a wholly uniform pilot.
+#[derive(Copy)]
+pub struct PhaseSettings {
+    pub period: usize,
+    pub preferred: usize,
+    pub score: f64,
+}
+
+impl TunedPlan {
+    /// Uniform calls after capping the total at the available length.
+    pub fn pilot_calls(&self, len: usize) -> usize;
+
+    /// Number of globally uniform draws with `Pilot::Phased`.
+    pub fn phased_uniform_calls(&self, len: usize) -> usize;
+
+    /// Global uniform prefix with `Pilot::Learned` and `Pilot::Weighted`. The other pilot calls
+    /// draw from the fitted positions, with overflow reassigned.
+    pub fn learned_uniform_calls(&self, len: usize) -> usize;
+
+    pub fn phase_settings(&self) -> PhaseSettings;
+
+    /// Fitted phases with normalized per-time weights, in phase order. Empty for an all-uniform
+    /// pilot. Realized shares depend on how many times remain available in each phase.
+    pub fn phase_weights(&self) -> Result<Vec<Weight>, Failure>
+        uses alloc;
+
+    /// Begin a search. Continue with `next`, `tell` and `report` of `learn_extrema_packed` and
+    /// `plan.model`.
+    pub fn begin(&self, pilot: Pilot, len: usize, seed: Option<u64>) -> Result<PackedRun, Failure>
+        uses alloc;
+}
+
+/// Use the frozen budget. First observation wins ties in the original 256-bit readings. Supply the
+/// seed from the report to replay.
+pub fn search<T: Readings>(
+    plan: &TunedPlan,
+    pilot: Pilot,
+    len: usize,
+    seed: Option<u64>,
+    read: &mut T,
+) -> Result<Found, Failure>
+    uses io, alloc;
+
+/// `search` in a recording that is in memory.
+pub fn search_readings(
+    plan: &TunedPlan,
+    pilot: Pilot,
+    row: &[[u8; 32]],
+    seed: Option<u64>,
+) -> Result<Found, Failure>
+    uses alloc;
+
+/// Learn an exploration share and bonus for one budget. See `fit_for_budgets` to share the
+/// validation work across budgets.
+pub fn fit_for_budget(direction: Direction, training: &[Vec<[u8; 32]>], budget: usize) -> Result<
+    TunedPlan,
+    Failure,
+>
+    uses alloc;
+
+/// Select the exploration fraction and positive lag bonus independently for each budget. Fit lag
+/// ranks and section preferences without each training recording in turn. Score their proposals on
+/// the omitted row using a budget-dependent tail utility. Test uniform shares 6/16, 7/16 and 8/16
+/// with bonuses 1/8, 2/8 and 3/8. Maximize mean lift subject to clearing a heuristic margin of
+/// 2 * budget / shortest training length on every validation row. Otherwise keep
+/// `Strategy::Weighted`. Refit on all training rows after selection. Also fit the phases of
+/// `Pilot::Learned`. Returned plans follow the order of the supplied positive budgets. Keep the
+/// recording to be searched entirely out of training.
+pub fn fit_for_budgets(
+    direction: Direction,
+    training: &[Vec<[u8; 32]>],
+    budgets: &[usize],
+) -> Result<Vec<TunedPlan>, Failure>
+    uses alloc;
+
+/// A class of lag proposals: a source bin, a preference flag and a signed offset fix it.
+#[derive(Copy)]
+pub struct Class {
+    pub rate: i64,
+    pub preferred: bool,
+    /// Proposals in this class per time.
+    pub frequency: f64,
+}
+
+/// The classes that occur in a row, with their excess tail mass for each budget.
+pub struct Classes {
+    pub all: Vec<Class>,
+    /// One row for each budget and one number for each class.
+    pub reward: Vec<Vec<f64>>,
+}
+
+/// The tail mass that an allocation reaches in a held-out row. Each measurement, including a
+/// follow-up, generates one set of proposals. Approximate the frontier after B measurements by
+/// retaining B-p out of B sources' worth of proposals. Split ties in proportion to their frequency.
+pub fn frontier(classes: &Classes, allocation: Allocation, budget: usize, k: usize) -> Result<
+    f64,
+    Failure,
+>
+    uses alloc;

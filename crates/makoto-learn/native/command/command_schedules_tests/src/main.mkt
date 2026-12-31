@@ -1,0 +1,109 @@
+mod cmd_bridges;
+mod cmd_code;
+mod cmd_draft;
+mod cmd_fault;
+mod cmd_frame;
+mod cmd_hinge;
+mod cmd_host;
+mod cmd_inverted;
+mod cmd_joins;
+mod cmd_node;
+mod cmd_offset;
+mod cmd_operands;
+mod cmd_path;
+mod cmd_paths;
+mod cmd_pivot;
+mod cmd_rename;
+mod cmd_rule;
+mod cmd_schedules;
+mod cmd_shared;
+mod cmd_single;
+mod cmd_site;
+mod cmd_stride;
+mod cmd_tokens;
+mod cmd_tree;
+mod cmd_utf8;
+mod cmd_value;
+mod cmd_weave;
+mod ml_buffer;
+mod ml_error;
+mod ml_text;
+mod ml_vec;
+
+use cmd_draft::text;
+use cmd_host::{Class, finish, hello};
+use cmd_schedules::schedules;
+use cmd_tree::{Tree, item, tree};
+use ml_buffer::Buffer;
+use ml_error::Error;
+
+/// Print the schedules that the rules have for the function `exact` in place of `preview`. The first
+/// argument is the source of both. A test of the Rust rules compares them with its own.
+fn main() -> u8
+    uses io, alloc
+{
+    let done = command();
+    match done {
+        Ok(_) => 0,
+        Err(_) => 3,
+    }
+}
+
+fn shown(t: &Tree, source: &[u8], b: &mut Buffer) -> Result<(), Error>
+    uses io, alloc
+{
+    let teacher = match item(&t, "fn", "exact") {
+        Some(k) => k,
+        None => {
+            return Err(Error::Shape);
+        }
+    };
+    let student = match item(&t, "fn", "preview") {
+        Some(k) => k,
+        None => {
+            return Err(Error::Shape);
+        }
+    };
+    let d = schedules(&t, &source, teacher, student)?;
+    for i in 0..d.bodies.len() {
+        if i < d.families.len() && i < d.bodies.len() {
+            let x = text(&d, d.families[i]);
+            let y = text(&d, d.bodies[i]);
+            b.text(&d.bytes[x.start..x.end]);
+            b.byte(32);
+            b.uint((y.end - y.start) as u64);
+            b.byte(10);
+            b.text(&d.bytes[y.start..y.end]);
+            b.byte(10);
+        }
+    }
+    Ok(())
+}
+
+fn answer(source: &[u8]) -> Result<Vec<u8>, Error>
+    uses io, alloc
+{
+    let mut b = Buffer::new();
+    let parsed = tree(&source, false)?;
+    match parsed {
+        Some(t) => {
+            shown(&t, &source, &mut b)?;
+        }
+        None => {
+            b.text("invalid\n");
+        }
+    }
+    b.finish()
+}
+
+fn command() -> Result<(), Error>
+    uses io, alloc
+{
+    let start = hello()?;
+    if start.arguments.len() == 0 {
+        return finish(Class::Failure);
+    }
+    let all = answer(&start.arguments[0])?;
+    cmd_host::text(&all)?;
+    finish(Class::Success)
+}

@@ -1,0 +1,457 @@
+use ml_arrange::{
+    falling,
+    opposite,
+    ordered_rows,
+    ordered_values,
+    raise,
+    settle_columns,
+    table_exponent,
+};
+use ml_decompose_turn::{normalize, orthogonalize};
+use ml_linalg::least;
+use ml_matrix::{copied, diagonal_of, identity, is_valid, transposed, zeros};
+use ml_matrix_cells::{cell_fits, copy, rows_fit};
+use ml_matrix_columns::{column_norms, divide_columns, scale_columns};
+use ml_matrix_parts::block;
+use ml_matrix_triangular::{Triangle, solve_many};
+use ml_qr::{Qr, factor, factor_pivoted, multiply, upper};
+use ml_real::{frexp, power_of_two};
+use ml_tridiagonal::Progress;
+use ml_vec::{filled, row_fits};
+use ml_vector::{all_finite, norm};
+
+// The factorizations around it
+
+/// `small` with rows of zeros under it, `rows` in all.
+fn padded(small: &Matrix, rows: usize) -> Result<Matrix, Error>
+    uses alloc
+    ensures match result {
+        Ok(m) => shaped(m, rows as int, small.cols as int),
+        Err(_) => true,
+    }
+{
+    if !is_valid(&small) || small.rows > rows {
+        return Err(Error::Shape);
+    }
+    let mut m = zeros(rows, small.cols)?;
+    put_top(&small.data, small.rows, small.cols, &mut m.data, rows);
+    proof {
+        assert shaped(m, rows as int, small.cols as int);
+    }
+    Ok(m)
+}
+
+fn put_top(small: &[f64], k: usize, cols: usize, m: &mut [f64], rows: usize)
+    requires small.len() == k * cols && m.len() == rows * cols && k <= rows
+    ensures m.len() == old(m).len()
+{
+    proof {
+        rows_fit(0, k as int, rows as int, cols as int);
+    }
+    copy(&small, &mut m[0..k * cols]);
+}
+
+/// Row `order[i]` of the result is row `i` of `v`.
+fn scattered(v: &Matrix, order: &[usize]) -> Result<Matrix, Error>
+    uses alloc
+    ensures match result {
+        Ok(m) => shaped(m, v.rows as int, v.cols as int),
+        Err(_) => true,
+    }
+{
+    if !is_valid(&v) || order.len() != v.rows {
+        return Err(Error::Shape);
+    }
+    let mut m = zeros(v.rows, v.cols)?;
+    scatter(&v.data, v.rows, v.cols, &order, &mut m.data);
+    proof {
+        assert shaped(m, v.rows as int, v.cols as int);
+    }
+    Ok(m)
+}
+
+fn scatter(v: &[f64], rows: usize, cols: usize, order: &[usize], out: &mut [f64])
+    requires v.len() == rows * cols && out.len() == rows * cols && order.len() == rows
+    ensures out.len() == old(out).len()
+{
+    for i in 0..rows {
+        let at = order[i];
+        if at < rows {
+            proof {
+                row_fits(i as int, rows as int, cols as int);
+                row_fits(at as int, rows as int, cols as int);
+            }
+            copy(&v[i * cols..i * cols + cols], &mut out[at * cols..at * cols + cols]);
+        }
+    }
+}
+
+/// The power of two just above each norm, and 1 for a norm of 0. `inverse` receives its
+/// inverse.
+fn column_units(norms: &[f64], unit: &mut [f64], inverse: &mut [f64])
+    ensures unit.len() == old(unit).len()
+    ensures inverse.len() == old(inverse).len()
+{
+    let n = norms.len();
+    if unit.len() != n || inverse.len() != n {
+        return;
+    }
+    for j in 0..n {
+        let e = if norms[j] > 0.0 { frexp(norms[j]).exponent } else { 0 };
+        let low = if e < -1000 { -1000 } else { e };
+        unit[j] = power_of_two(low);
+        inverse[j] = power_of_two(0 -% low);
+    }
+}
+
+/// The first `kept` rows of the triangle of `f`, with column `j` multiplied by
+/// `unit[order[j]]`.
+fn restored(f: &Qr, kept: usize, unit: &[f64]) -> Result<Matrix, Error>
+    uses alloc
+{
+    let r = upper(&f)?;
+    let mut top = block(&r, 0, 0, kept, r.cols)?;
+    let mut own = filled(f.order.len(), 1.0)?;
+    gather(&unit, &f.order, &mut own);
+    scale_columns(&mut top, &own)?;
+    Ok(top)
+}
+
+fn gather(x: &[f64], order: &[usize], out: &mut [f64])
+    ensures out.len() == old(out).len()
+{
+    for i in 0..order.len() {
+        if i < out.len() && order[i] < x.len() {
+            out[i] = x[order[i]];
+        }
+    }
+}
+
+/// Replace the elements of the `n` by `r` table `v` whose size is far from 1 by their values from
+/// a formula that keeps their digits. Row `j` belongs to a column of norm `sizes[j]` and column
+/// `k` to the singular value `d[k]`. `weakest` is about the inverse of the condition number of
+/// the columns when they have equal norms.
+///
+/// `v` itself has errors of about `2^-53`. `low` is `R^T U D^-1`, with errors of that times
+/// `sizes[j] / d[k]`, and `high` is `R^-1 U D`, with errors of that times
+/// `d[k] / (sizes[j] weakest)`.
+fn sharpen(
+    v: &mut [f64],
+    low: &[f64],
+    high: &[f64],
+    n: usize,
+    r: usize,
+    sizes: &[f64],
+    d: &[f64],
+    weakest: f64,
+)
+    requires v.len() == n * r && low.len() == n * r && sizes.len() == n && d.len() == r
+    ensures v.len() == old(v).len()
+{
+    for j in 0..n {
+        for k in 0..r {
+            proof {
+                cell_fits(j as int, k as int, n as int, r as int);
+            }
+            let at = j * r + k;
+            if sizes[j] < weakest * d[k] {
+                v[at] = low[at];
+            } else {
+                if at < high.len() && d[k] < weakest * sizes[j] {
+                    v[at] = high[at];
+                }
+            }
+        }
+    }
+}
+
+/// `R^-1 U D` for a square triangle `R`, and no elements for a table that is not square.
+fn solved(r: &Matrix, scaled: &Matrix) -> Result<Matrix, Error>
+    uses alloc
+{
+    if r.rows != r.cols {
+        return zeros(0, 0);
+    }
+    let kind = Triangle { lower: false, transposed: false, unit: false };
+    solve_many(&r, kind, &scaled)
+}
+
+/// `v` with its small elements as accurate as its large ones. `turned` is `R`, whose rows are
+/// independent, `t` its transpose, and `left` and `d` are `U` and `D`.
+fn sharpened(
+    v: Matrix,
+    turned: &Matrix,
+    t: &Matrix,
+    left: &Matrix,
+    d: &[f64],
+    weakest: f64,
+) -> Result<Matrix, Error>
+    uses alloc
+{
+    let mut own = v;
+    let mut low = ml_matrix_product::multiply(&t, &left)?;
+    divide_columns(&mut low, &d)?;
+    let mut scaled = copied(&left)?;
+    scale_columns(&mut scaled, &d)?;
+    let high = solved(&turned, &scaled)?;
+    let mut sizes = filled(t.rows, 0.0)?;
+    row_sizes(&t, &mut sizes)?;
+    sharpen_all(&mut own, &low, &high, &sizes, &d, weakest)?;
+    Ok(own)
+}
+
+fn row_sizes(t: &Matrix, sizes: &mut [f64]) -> Result<(), Error> {
+    if !is_valid(&t) || sizes.len() != t.rows {
+        return Err(Error::Shape);
+    }
+    fill_sizes(&t.data, t.rows, t.cols, &mut sizes);
+    Ok(())
+}
+
+fn fill_sizes(t: &[f64], rows: usize, cols: usize, sizes: &mut [f64])
+    requires t.len() == rows * cols && sizes.len() == rows
+{
+    for i in 0..rows {
+        proof {
+            row_fits(i as int, rows as int, cols as int);
+        }
+        sizes[i] = norm(&t[i * cols..i * cols + cols]);
+    }
+}
+
+fn sharpen_all(
+    v: &mut Matrix,
+    low: &Matrix,
+    high: &Matrix,
+    sizes: &[f64],
+    d: &[f64],
+    weakest: f64,
+) -> Result<(), Error> {
+    let (n, r) = (v.rows, v.cols);
+    if !is_valid(&v) || !is_valid(&low) || low.rows != n || low.cols != r {
+        return Err(Error::Shape);
+    }
+    if sizes.len() != n || d.len() != r {
+        return Err(Error::Shape);
+    }
+    sharpen(&mut v.data, &low.data, &high.data, n, r, &sizes, &d, weakest);
+    Ok(())
+}
+
+/// `R = U D V^T` for a table `R` of `r` independent rows.
+struct Core {
+    u: Matrix,
+    values: Vec<f64>,
+    v: Matrix,
+    progress: Progress,
+}
+
+/// Decompose a table with no more rows than columns whose rows are independent.
+fn core(r: &Matrix, exponent: i32, weakest: f64) -> Result<Core, Error>
+    uses alloc
+{
+    let f = factor_pivoted(&r)?;
+    let turned = upper(&f)?;
+    let t = transposed(&turned)?;
+    let g = factor(&t)?;
+    let last = upper(&g)?;
+    // The columns of the triangle are the rows of `a`.
+    let mut a = transposed(&last)?;
+    let n = a.rows;
+    let mut z = identity(n)?;
+    let mut d = filled(n, 0.0)?;
+    if !is_valid(&a) || a.cols != n || !is_valid(&z) || z.rows != n || z.cols != n {
+        return Err(Error::Shape);
+    }
+    let progress = turned_apart(&mut a.data, &mut z.data, &mut d, n)?;
+    let order = falling(&d)?;
+    let values = ordered_values(&d, &order, exponent)?;
+    let own = ordered_values(&d, &order, 0)?;
+    let right = sorted_columns(&a, &order)?;
+    let left = sorted_columns(&z, &order)?;
+    let wide = padded(&right, r.cols)?;
+    let plain = multiply(&g, &wide)?;
+    let sharp = sharpened(plain, &turned, &t, &left, &own, weakest)?;
+    let v = scattered(&sharp, &f.order)?;
+    let u = multiply(&f, &left)?;
+    Ok(Core { u: u, values: values, v: v, progress: progress })
+}
+
+/// Jacobi's method on the rows of `a`, which are then divided by their norms.
+fn turned_apart(a: &mut [f64], z: &mut [f64], d: &mut [f64], n: usize) -> Result<Progress, Error>
+    ensures d.len() == old(d).len()
+{
+    if d.len() != n {
+        return Err(Error::Shape);
+    }
+    match ml_vec::product(n, n) {
+        Some(size) => {
+            if a.len() != size || z.len() != size {
+                return Err(Error::Shape);
+            }
+            let progress = orthogonalize(&mut a, &mut z, &mut d, n);
+            normalize(&mut a, n, &d);
+            Ok(progress)
+        }
+        None => Err(Error::Limit),
+    }
+}
+
+/// The rows of the square table `a` in the order `order`, as columns.
+fn sorted_columns(a: &Matrix, order: &[usize]) -> Result<Matrix, Error>
+    uses alloc
+{
+    if !is_valid(&a) || order.len() != a.rows {
+        return Err(Error::Shape);
+    }
+    let sorted = ordered_rows(&a.data, a.rows, a.cols, &order)?;
+    transposed(&sorted)
+}
+
+fn empty(m: usize, n: usize) -> Result<Factors, Error>
+    uses alloc
+{
+    let u = zeros(m, 0)?;
+    let v = zeros(n, 0)?;
+    let values = filled(0, 0.0)?;
+    Ok(Factors { u: u, values: values, v: v, iterations: 0, converged: true, off_diagonal: 0.0 })
+}
+
+/// Decompose the scaled matrix `a`, which has no more rows than columns.
+fn flat(a: &Matrix, tolerance: f64, exponent: i32) -> Result<Factors, Error>
+    uses alloc
+{
+    let norms = column_norms(&a)?;
+    let mut unit = filled(a.cols, 1.0)?;
+    let mut inverse = filled(a.cols, 1.0)?;
+    column_units(&norms, &mut unit, &mut inverse);
+    let mut even = copied(&a)?;
+    scale_columns(&mut even, &inverse)?;
+    let f = factor_pivoted(&even)?;
+    let kept = ml_qr::rank(&f, tolerance)?;
+    if kept == 0 {
+        return empty(a.rows, a.cols);
+    }
+    let first = diagonal_of(&f.factors)?;
+    if kept > first.len() {
+        return Err(Error::Shape);
+    }
+    let weakest = first[kept - 1] / first[0];
+    let r = restored(&f, kept, &unit)?;
+    let mut c = core(&r, exponent, weakest)?;
+    let v = scattered(&c.v, &f.order)?;
+    let high = padded(&c.u, a.rows)?;
+    let u = multiply(&f, &high)?;
+    let values = mem_replace(&mut c.values, vec_new());
+    Ok(
+        Factors {
+            u: u,
+            values: values,
+            v: v,
+            iterations: c.progress.sweeps,
+            converged: c.progress.converged,
+            off_diagonal: c.progress.off_diagonal,
+        },
+    )
+}
+
+/// Decompose the scaled matrix `a` of any shape.
+fn whole(a: &Matrix, tolerance: f64, exponent: i32) -> Result<Factors, Error>
+    uses alloc
+{
+    if a.rows <= a.cols {
+        return flat(&a, tolerance, exponent);
+    }
+    let f = factor(&a)?;
+    let r = upper(&f)?;
+    let mut s = flat(&r, tolerance, exponent)?;
+    let high = padded(&s.u, a.rows)?;
+    let u = multiply(&f, &high)?;
+    s.u = u;
+    Ok(s)
+}
+
+/// `f`, if it fits a matrix with `m` rows and `n` columns.
+fn checked(f: Factors, m: usize, n: usize) -> Result<Factors, Error>
+    ensures match result {
+        Ok(g) => factors_for(g, m as int, n as int),
+        Err(_) => true,
+    }
+{
+    let k = f.values.len();
+    if !is_valid(&f.u) || f.u.rows != m || f.u.cols != k {
+        return Err(Error::Shape);
+    }
+    if !is_valid(&f.v) || f.v.rows != n || f.v.cols != k {
+        return Err(Error::Shape);
+    }
+    Ok(f)
+}
+
+fn refused(a: &Matrix, tolerance: f64) -> Result<(), Error> {
+    if !is_valid(&a) {
+        return Err(Error::Shape);
+    }
+    if !(tolerance >= 0.0) || !all_finite(&a.data) {
+        return Err(Error::Domain);
+    }
+    Ok(())
+}
+
+fn accurate_factors(a: &Matrix, tolerance: f64) -> Result<Factors, Error>
+    uses alloc
+{
+    if a.rows == 0 || a.cols == 0 {
+        return empty(a.rows, a.cols);
+    }
+    let exponent = table_exponent(&a.data)?;
+    let mut work = copied(&a)?;
+    raise(&mut work.data, opposite(exponent));
+    let mut s = whole(&work, tolerance, exponent)?;
+    settle_columns(&mut s.v, &mut s.u)?;
+    Ok(s)
+}
+
+pub fn accurate(a: &Matrix, tolerance: f64) -> Result<Factors, Error> {
+    refused(&a, tolerance)?;
+    let s = accurate_factors(&a, tolerance)?;
+    checked(s, a.rows, a.cols)
+}
+
+pub fn head(x: &[f64], kept: usize) -> Result<Vec<f64>, Error> {
+    let v = ml_vec::copied::<f64>(&x[0..kept])?;
+    if v.len() != kept {
+        return Err(Error::Shape);
+    }
+    Ok(v)
+}
+
+fn fast_factors(a: &Matrix, tolerance: f64) -> Result<Factors, Error>
+    uses alloc
+{
+    let s = ml_svd::decompose(&a)?;
+    let kept = least(ml_svd::rank(&s.values, tolerance), s.values.len());
+    let u = block(&s.u, 0, 0, a.rows, kept)?;
+    let v = block(&s.v, 0, 0, a.cols, kept)?;
+    let values = head(&s.values, kept)?;
+    Ok(
+        Factors {
+            u: u,
+            values: values,
+            v: v,
+            iterations: s.iterations,
+            converged: s.converged,
+            off_diagonal: s.off_diagonal,
+        },
+    )
+}
+
+pub fn fast(a: &Matrix, tolerance: f64) -> Result<Factors, Error> {
+    refused(&a, tolerance)?;
+    let s = fast_factors(&a, tolerance)?;
+    checked(s, a.rows, a.cols)
+}
+
+pub fn automatic(a: &Matrix, tolerance: f64) -> Result<Factors, Error> {
+    if least(a.rows, a.cols) <= SMALL { accurate(&a, tolerance) } else { fast(&a, tolerance) }
+}

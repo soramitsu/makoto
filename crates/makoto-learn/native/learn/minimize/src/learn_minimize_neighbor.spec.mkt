@@ -1,0 +1,58 @@
+use learn_failure::Failure;
+use learn_minimize_block_model::Surrogate;
+use ml_error::Error;
+
+// The nearest-neighbor regressor over normalized coordinates: the methods of Rust
+// `minimize::Surrogate` and `minimize::Neighbor`. The record itself is in
+// `learn_minimize_block_model`, where the block search needs it.
+
+/// The value measured nearest to some input, and the distance to it: Rust `minimize::Neighbor`.
+#[derive(Copy)]
+pub struct Neighbor {
+    /// The mean of the squared differences of the normalized coordinates.
+    pub distance: f64,
+    pub value: u128,
+}
+
+impl Neighbor {
+    /// How promising the input is. `low` and `high` are the least and the greatest cost so far.
+    ///
+    /// Prefer a low predicted cost and reward distance from measured points. With `explore`, use
+    /// distance alone.
+    pub fn priority(&self, low: u128, high: u128, explore: bool) -> f64;
+}
+
+/// The mean over all coordinates of the squared difference of `a` and `b`, each as a part of its
+/// span: Rust `Surrogate::distance`. A constant feature has span zero and a nominal denominator
+/// of one.
+pub fn distance(spans: &[u128], a: &[u128], b: &[u128]) -> f64;
+
+/// The first row that `recent` looks at after `count` measurements. Only proposal generation uses
+/// a window. Predictions still see every observation.
+pub fn window(count: usize) -> usize
+    ensures result <= count;
+
+example window(100) == 36;
+example window(10) != 11;
+
+/// The nearest neighbor of `input` among the last 64 measurements and row `best`, which is
+/// included exactly once even if it is older: Rust `nearest_in` over `recent`. Ties prefer the
+/// earlier row.
+pub fn nearest_recent(model: &Surrogate, best: usize, input: &[u128]) -> Neighbor;
+
+/// Estimate the output offset for another point of the same dimension: Rust `Surrogate::predict`.
+/// Ties (including identical feature rows) prefer the earlier observation. There is no estimate
+/// for a point of another dimension, or without a measurement.
+pub fn predict(model: &Surrogate, input: &[u128]) -> Option<u128>
+    ensures input.len() != model.spans.len() ==> result == None;
+
+example predict(Surrogate { spans: [], observations: [], costs: [] }, [1]) == None;
+example predict(Surrogate { spans: [], observations: [], costs: [] }, [1]) != Some(1);
+
+/// A position that no search reaches. The error keeps a mistake here from turning into a wrong
+/// answer.
+pub fn lost() -> Failure
+    ensures result.text.len() == 0;
+
+example lost() == Failure { kind: Error::Limit, text: [] };
+example lost() != Failure { kind: Error::Limit, text: [65] };

@@ -1,0 +1,482 @@
+use ml_pow::pow;
+use ml_real::{INFINITY, LARGEST};
+use ml_vec::row_fits;
+
+// The checked build keeps a test on every index unless the C compiler sees that it holds. All
+// loops here therefore run over slices of the constant length 8 (see `ml_vector`), and sums are
+// kept in arrays of the function itself. The compiler sees the lengths only in a function that
+// it inlines, which it does when there is one caller. This is why the loop over the lanes is
+// there twice for each rule, as `_first` in the blocks and as `_last` after them.
+
+/// The points in a panel, and the coordinates in a block. The array types repeat the number.
+const WIDE: usize = 8;
+
+/// 2^600 and 2^-600.
+const UP: f64 = 4.149515568880993e180;
+const DOWN: f64 = 2.409919865102884e-181;
+
+/// 2^-900 and its square root. A sum of squares below it may have lost digits.
+const SMALL: f64 = 1.1830521861667747e-271;
+const ROOT_SMALL: f64 = 3.4395525670743494e-136;
+
+/// 2^512, the square root of the largest number.
+const ROOT_LARGEST: f64 = 1.3407807929942597e154;
+
+pub fn measure(rule: Rule, p: f64, dims: usize) -> Measure {
+    let n = dims as% f64;
+    let inverse = 1.0 / p;
+    Measure {
+        rule: rule,
+        p: p,
+        inverse: inverse,
+        spread: pow(n, inverse - 1.0),
+        slack: (n + 256.0) * 8.881784197001252e-16,
+    }
+}
+
+fn put_eight(s: &mut [f64], x: &[f64])
+    requires s.len() == 8 && x.len() == 8
+{
+    for b in 0..WIDE {
+        s[b] = x[b];
+    }
+}
+
+fn larger(a: f64, b: f64) -> f64 {
+    if a > b { a } else { b }
+}
+
+fn smaller(a: f64, b: f64) -> f64 {
+    if a < b { a } else { b }
+}
+
+/// The least of eight numbers.
+fn least(s: &[f64]) -> f64
+    requires s.len() == 8
+{
+    let a = smaller(s[0], s[4]);
+    let b = smaller(s[1], s[5]);
+    let c = smaller(s[2], s[6]);
+    let d = smaller(s[3], s[7]);
+    smaller(smaller(a, c), smaller(b, d))
+}
+
+fn square_first(s: &mut [f64], x: &[f64], y: f64)
+    requires s.len() == 8 && x.len() == 8
+{
+    for b in 0..WIDE {
+        let d = x[b] - y;
+        s[b] = s[b] + d * d;
+    }
+}
+
+fn square_block(panel: &[f64], q: &[f64], total: &mut [f64])
+    requires panel.len() == 64 && q.len() == 8 && total.len() == 8
+{
+    let mut s: [f64; 8] = [0.0; 8];
+    for j in 0..WIDE {
+        square_first(&mut s, &panel[8 * j..8 * j + 8], q[j]);
+    }
+    for b in 0..WIDE {
+        total[b] = total[b] + s[b];
+    }
+}
+
+fn square_last(s: &mut [f64], x: &[f64], y: f64)
+    requires s.len() == 8 && x.len() == 8
+{
+    for b in 0..WIDE {
+        let d = x[b] - y;
+        s[b] = s[b] + d * d;
+    }
+}
+
+fn squares(panel: &[f64], q: &[f64], limit: f64, total: &mut [f64]) -> bool
+    requires panel.len() == 8 * q.len() && total.len() == 8
+{
+    let n = q.len();
+    let steps = n / WIDE;
+    let mut sums: [f64; 8] = [0.0; 8];
+    for k in 0..steps {
+        let j = WIDE * k;
+        square_block(&panel[8 * j..8 * j + 64], &q[j..j + 8], &mut sums);
+        // The rest of the sum cannot make a total smaller.
+        if least(&sums) > limit {
+            return false;
+        }
+    }
+    for j in WIDE * steps..n {
+        square_last(&mut sums, &panel[8 * j..8 * j + 8], q[j]);
+    }
+    if least(&sums) > limit {
+        return false;
+    }
+    put_eight(&mut total, &sums);
+    true
+}
+
+fn magnitude_first(s: &mut [f64], x: &[f64], y: f64)
+    requires s.len() == 8 && x.len() == 8
+{
+    for b in 0..WIDE {
+        s[b] = s[b] + f64_abs(x[b] - y);
+    }
+}
+
+fn magnitude_block(panel: &[f64], q: &[f64], total: &mut [f64])
+    requires panel.len() == 64 && q.len() == 8 && total.len() == 8
+{
+    let mut s: [f64; 8] = [0.0; 8];
+    for j in 0..WIDE {
+        magnitude_first(&mut s, &panel[8 * j..8 * j + 8], q[j]);
+    }
+    for b in 0..WIDE {
+        total[b] = total[b] + s[b];
+    }
+}
+
+fn magnitude_last(s: &mut [f64], x: &[f64], y: f64)
+    requires s.len() == 8 && x.len() == 8
+{
+    for b in 0..WIDE {
+        s[b] = s[b] + f64_abs(x[b] - y);
+    }
+}
+
+fn magnitudes(panel: &[f64], q: &[f64], limit: f64, total: &mut [f64]) -> bool
+    requires panel.len() == 8 * q.len() && total.len() == 8
+{
+    let n = q.len();
+    let steps = n / WIDE;
+    let mut sums: [f64; 8] = [0.0; 8];
+    for k in 0..steps {
+        let j = WIDE * k;
+        magnitude_block(&panel[8 * j..8 * j + 64], &q[j..j + 8], &mut sums);
+        if least(&sums) > limit {
+            return false;
+        }
+    }
+    for j in WIDE * steps..n {
+        magnitude_last(&mut sums, &panel[8 * j..8 * j + 8], q[j]);
+    }
+    if least(&sums) > limit {
+        return false;
+    }
+    put_eight(&mut total, &sums);
+    true
+}
+
+fn largest_first(s: &mut [f64], x: &[f64], y: f64)
+    requires s.len() == 8 && x.len() == 8
+{
+    for b in 0..WIDE {
+        s[b] = larger(f64_abs(x[b] - y), s[b]);
+    }
+}
+
+fn largest_block(panel: &[f64], q: &[f64], total: &mut [f64])
+    requires panel.len() == 64 && q.len() == 8 && total.len() == 8
+{
+    for j in 0..WIDE {
+        largest_first(&mut total, &panel[8 * j..8 * j + 8], q[j]);
+    }
+}
+
+fn largest_last(s: &mut [f64], x: &[f64], y: f64)
+    requires s.len() == 8 && x.len() == 8
+{
+    for b in 0..WIDE {
+        s[b] = larger(f64_abs(x[b] - y), s[b]);
+    }
+}
+
+fn largest(panel: &[f64], q: &[f64], limit: f64, total: &mut [f64]) -> bool
+    requires panel.len() == 8 * q.len() && total.len() == 8
+{
+    let n = q.len();
+    let steps = n / WIDE;
+    let mut sums: [f64; 8] = [0.0; 8];
+    for k in 0..steps {
+        let j = WIDE * k;
+        largest_block(&panel[8 * j..8 * j + 64], &q[j..j + 8], &mut sums);
+        if least(&sums) > limit {
+            return false;
+        }
+    }
+    for j in WIDE * steps..n {
+        largest_last(&mut sums, &panel[8 * j..8 * j + 8], q[j]);
+    }
+    if least(&sums) > limit {
+        return false;
+    }
+    put_eight(&mut total, &sums);
+    true
+}
+
+/// `(sum |x[j] - q[j]|^p)^(1/p)` for one lane, where `top` is the largest magnitude. The
+/// magnitudes are divided by it, so that no power overflows and at least one is 1.
+fn power_of(m: Measure, panel: &[f64], lane: usize, q: &[f64], top: f64) -> f64
+    requires panel.len() == 8 * q.len() && lane < 8
+{
+    if top == 0.0 || top == INFINITY {
+        return top;
+    }
+    let mut s = 0.0;
+    for j in 0..q.len() {
+        s = s + pow(f64_abs(panel[8 * j + lane] - q[j]) / top, m.p);
+    }
+    top * pow(s, m.inverse)
+}
+
+/// The largest and the sum of the magnitudes.
+fn keep_both(top: &mut [f64], sum: &mut [f64], x: &[f64], y: f64)
+    requires top.len() == 8 && sum.len() == 8 && x.len() == 8
+{
+    for b in 0..WIDE {
+        let r = f64_abs(x[b] - y);
+        top[b] = larger(r, top[b]);
+        sum[b] = sum[b] + r;
+    }
+}
+
+/// The powers are slow, so a lane is first compared through two numbers that the distance is
+/// not below: the largest magnitude, and the sum of the magnitudes times `m.spread`.
+fn powers(m: Measure, panel: &[f64], q: &[f64], limit: f64, total: &mut [f64]) -> bool
+    requires panel.len() == 8 * q.len() && total.len() == 8
+{
+    let mut top: [f64; 8] = [0.0; 8];
+    let mut sum: [f64; 8] = [0.0; 8];
+    for j in 0..q.len() {
+        keep_both(&mut top, &mut sum, &panel[8 * j..8 * j + 8], q[j]);
+    }
+    let mut any: bool = false;
+    for b in 0..WIDE {
+        if lowered(m, larger(top[b], m.spread * sum[b])) > limit {
+            total[b] = INFINITY;
+        } else {
+            let d = power_of(m, &panel, b, &q, top[b]);
+            total[b] = d;
+            any = any || d <= limit;
+        }
+    }
+    any
+}
+
+// The loop over the panels is inside the choice of the rule, because most panels of a long
+// scan have nothing to offer and a call for each would cost as much as the sums.
+
+fn seek_squares(
+    data: &[f64],
+    panels: usize,
+    size: usize,
+    from: usize,
+    to: usize,
+    q: &[f64],
+    limit: f64,
+    total: &mut [f64],
+) -> usize
+    requires data.len() == panels * size && size == 8 * q.len()
+    requires from <= to && to <= panels && total.len() == 8
+    ensures from <= result && result <= to
+    ensures total.len() == old(total).len()
+{
+    for k in from..to
+        invariant total.len() == old(total).len()
+    {
+        proof {
+            row_fits(k as int, panels as int, size as int);
+        }
+        let any = squares(&data[k * size..k * size + size], &q, limit, &mut total);
+        if any {
+            return k;
+        }
+    }
+    to
+}
+
+fn seek_magnitudes(
+    data: &[f64],
+    panels: usize,
+    size: usize,
+    from: usize,
+    to: usize,
+    q: &[f64],
+    limit: f64,
+    total: &mut [f64],
+) -> usize
+    requires data.len() == panels * size && size == 8 * q.len()
+    requires from <= to && to <= panels && total.len() == 8
+    ensures from <= result && result <= to
+    ensures total.len() == old(total).len()
+{
+    for k in from..to
+        invariant total.len() == old(total).len()
+    {
+        proof {
+            row_fits(k as int, panels as int, size as int);
+        }
+        let any = magnitudes(&data[k * size..k * size + size], &q, limit, &mut total);
+        if any {
+            return k;
+        }
+    }
+    to
+}
+
+fn seek_largest(
+    data: &[f64],
+    panels: usize,
+    size: usize,
+    from: usize,
+    to: usize,
+    q: &[f64],
+    limit: f64,
+    total: &mut [f64],
+) -> usize
+    requires data.len() == panels * size && size == 8 * q.len()
+    requires from <= to && to <= panels && total.len() == 8
+    ensures from <= result && result <= to
+    ensures total.len() == old(total).len()
+{
+    for k in from..to
+        invariant total.len() == old(total).len()
+    {
+        proof {
+            row_fits(k as int, panels as int, size as int);
+        }
+        let any = largest(&data[k * size..k * size + size], &q, limit, &mut total);
+        if any {
+            return k;
+        }
+    }
+    to
+}
+
+fn seek_powers(
+    m: Measure,
+    data: &[f64],
+    panels: usize,
+    size: usize,
+    from: usize,
+    to: usize,
+    q: &[f64],
+    limit: f64,
+    total: &mut [f64],
+) -> usize
+    requires data.len() == panels * size && size == 8 * q.len()
+    requires from <= to && to <= panels && total.len() == 8
+    ensures from <= result && result <= to
+    ensures total.len() == old(total).len()
+{
+    for k in from..to
+        invariant total.len() == old(total).len()
+    {
+        proof {
+            row_fits(k as int, panels as int, size as int);
+        }
+        let any = powers(m, &data[k * size..k * size + size], &q, limit, &mut total);
+        if any {
+            return k;
+        }
+    }
+    to
+}
+
+pub fn seek(
+    m: Measure,
+    data: &[f64],
+    panels: usize,
+    size: usize,
+    from: usize,
+    to: usize,
+    q: &[f64],
+    limit: f64,
+    total: &mut [f64],
+) -> usize {
+    match m.rule {
+        Rule::Root => seek_squares(&data, panels, size, from, to, &q, limit, &mut total),
+        Rule::Half => seek_squares(&data, panels, size, from, to, &q, limit, &mut total),
+        Rule::Sum => seek_magnitudes(&data, panels, size, from, to, &q, limit, &mut total),
+        Rule::Largest => seek_largest(&data, panels, size, from, to, &q, limit, &mut total),
+        Rule::Power => seek_powers(m, &data, panels, size, from, to, &q, limit, &mut total),
+    }
+}
+
+/// The square root of the sum of the squares of one lane, each magnitude times `factor`. The
+/// additions are those of `squares`.
+fn scaled(panel: &[f64], lane: usize, q: &[f64], factor: f64) -> f64
+    requires panel.len() == 8 * q.len() && lane < 8
+{
+    let n = q.len();
+    let steps = n / WIDE;
+    let mut total = 0.0;
+    for k in 0..steps {
+        let mut s = 0.0;
+        for i in 0..WIDE {
+            let j = WIDE * k + i;
+            let d = (panel[8 * j + lane] - q[j]) * factor;
+            s = s + d * d;
+        }
+        total = total + s;
+    }
+    for j in WIDE * steps..n {
+        let d = (panel[8 * j + lane] - q[j]) * factor;
+        total = total + d * d;
+    }
+    f64_sqrt(total)
+}
+
+/// The Euclidean distance where the plain sum of the squares overflowed or is so small that it
+/// may have lost digits.
+///
+/// Below 2^-900 every magnitude is below 2^-450. Its product with 2^600 is exact and has an
+/// exact enough square, because it is zero or at least 2^-474. The result is not allowed above
+/// 2^-450, the least distance for a sum that is not small, so the order of distances holds
+/// across that border too. An overflow is treated in the same way from the other side.
+fn extreme(panel: &[f64], lane: usize, q: &[f64], total: f64) -> f64
+    requires panel.len() == 8 * q.len() && lane < 8
+{
+    if total < SMALL {
+        return smaller(scaled(&panel, lane, &q, UP) * DOWN, ROOT_SMALL);
+    }
+    larger(scaled(&panel, lane, &q, DOWN) * UP, ROOT_LARGEST)
+}
+
+pub fn settle(m: Measure, total: f64, panel: &[f64], lane: usize, q: &[f64]) -> f64 {
+    match m.rule {
+        Rule::Root => {
+            if total >= SMALL && total <= LARGEST {
+                f64_sqrt(total)
+            } else {
+                extreme(&panel, lane, &q, total)
+            }
+        }
+        Rule::Half => smaller(0.5 * total, 2.0),
+        Rule::Sum => total,
+        Rule::Largest => total,
+        Rule::Power => total,
+    }
+}
+
+pub fn lowered(m: Measure, x: f64) -> f64 {
+    if x <= LARGEST { (x - m.slack * x) - 2e-323 } else { 0.0 }
+}
+
+pub fn reach(m: Measure, d: f64) -> f64 {
+    match m.rule {
+        // The square of `d` with a little more, so that a larger total has a larger root. The
+        // least result is 2^-899, where totals have all their digits.
+        Rule::Root => {
+            if d >= 0.5 * ROOT_LARGEST {
+                INFINITY
+            } else {
+                larger(d * d * (1.0 + 8.881784197001252e-16), 2.0 * SMALL)
+            }
+        }
+        // Halving is exact above 2^-899.
+        Rule::Half => if d >= 2.0 { INFINITY } else { larger(2.0 * d, 2.0 * SMALL) },
+        Rule::Sum => d,
+        Rule::Largest => d,
+        Rule::Power => d,
+    }
+}

@@ -1,0 +1,372 @@
+use ml_bounds::bounds_of;
+use ml_font_encoding::decode;
+use ml_font_face::Face;
+use ml_font_tables::width;
+use ml_fontfile::{FontFile, advance, glyph};
+use ml_fontfile_outline::{Outlines, outline, outlines};
+use ml_geometry::Point;
+use ml_label::{Glyph, Span, standard};
+use ml_label_fonts::{Found, find, replacement};
+use ml_paint::{Rgba, Style};
+use ml_path::Verb;
+use ml_scene::{Device, Group, Image, Loss, Lost, Page, Text, play};
+use ml_typeface::{Cast, Named, Run, cast, empty, run_at};
+use ml_vec::{extend, filled, push};
+
+/// A span as the scene has it. Its glyphs are `start..end` of those of the `Reader`.
+#[derive(Copy)]
+struct Piece {
+    item: usize,
+    face: Option<Face>,
+    size: f64,
+    start: usize,
+    end: usize,
+}
+
+/// Copies what a cast does not hold out of a scene.
+struct Reader {
+    title: Vec<u8>,
+    about: Vec<u8>,
+    item: usize,
+    pieces: Vec<Piece>,
+    glyphs: Vec<Glyph>,
+    lost: Vec<Loss>,
+    full: bool,
+}
+
+/// A font: its outlines, and 1 + the place of each glyph among the shapes, or 0.
+struct Outlined {
+    outlines: Outlines,
+    places: Vec<u32>,
+}
+
+pub fn letters(scene: &Scene, fonts: &[Loaded]) -> Result<Letters, Error> {
+    let mut r = Reader {
+        title: vec_new(),
+        about: vec_new(),
+        item: 0,
+        pieces: vec_new(),
+        glyphs: vec_new(),
+        lost: vec_new(),
+        full: false,
+    };
+    play(&scene, &mut r)?;
+    if r.full {
+        return Err(Error::Memory);
+    }
+    let mut c = empty();
+    cast(&mut c, &scene, &fonts)?;
+    let mut drawn: Vec<Outlined> = vec_new();
+    for i in 0..fonts.len() {
+        let o = outlines(&fonts[i].file)?;
+        let places = filled(fonts[i].file.glyphs as usize, 0u32)?;
+        push(&mut drawn, Outlined { outlines: o, places: places })?;
+    }
+    let title = mem_replace(&mut r.title, vec_new());
+    let about = mem_replace(&mut r.about, vec_new());
+    let lost = mem_replace(&mut r.lost, vec_new());
+    let mut out = Letters {
+        title: title,
+        about: about,
+        shapes: vec_new(),
+        puts: vec_new(),
+        ends: vec_new(),
+        outcome: Outcome { lost: lost, named: vec_new() },
+    };
+    spans(&r.pieces, &r.glyphs, &c, &fonts, &mut drawn, &mut out)?;
+    Ok(out)
+}
+
+fn spans(
+    pieces: &[Piece],
+    glyphs: &[Glyph],
+    c: &Cast,
+    fonts: &[Loaded],
+    drawn: &mut [Outlined],
+    out: &mut Letters,
+) -> Result<(), Error>
+    uses alloc
+{
+    for i in 0..pieces.len() {
+        let p = pieces[i];
+        let run = run_at(&c, i);
+        if run.font != 0 {
+            set(p, run, &c, &fonts, &mut drawn, &mut out)?;
+        } else if p.start <= p.end && p.end <= glyphs.len() {
+            let n: usize = p.end - p.start;
+            if run.from < run.to && run.to <= c.letters.len() {
+                gather(
+                    p,
+                    &glyphs[p.start..p.end],
+                    &c.letters[run.from..run.to],
+                    &fonts,
+                    &mut drawn,
+                    &mut out,
+                )?;
+            } else {
+                missed(p, n, 0, &mut out)?;
+            }
+        }
+        let n = out.puts.len();
+        push(&mut out.ends, n)?;
+    }
+    Ok(())
+}
+
+/// The text of a cast. Its places are in units of the font.
+fn set(
+    p: Piece,
+    run: Run,
+    c: &Cast,
+    fonts: &[Loaded],
+    drawn: &mut [Outlined],
+    out: &mut Letters,
+) -> Result<(), Error>
+    uses alloc
+{
+    let f = run.font -% 1;
+    if f >= c.fonts.len() || f >= c.used.len() || run.start > run.end {
+        return Err(Error::Shape);
+    }
+    let k = c.fonts[f] as usize;
+    if k >= fonts.len() || k >= drawn.len() {
+        return Err(Error::Shape);
+    }
+    let unit = p.size / fonts[k].file.units as f64;
+    let mut x = run.shift;
+    for i in run.start..run.end {
+        if i < c.glyphs.len() && i < c.kerns.len() {
+            let g = kept(&c.used[f].kept, c.glyphs[i]);
+            let shape = place(&fonts[k].file, g, &mut drawn[k], &mut out.shapes)?;
+            push(&mut out.puts, Put { shape: shape, x: x * unit, unit: unit })?;
+            x += advance(&fonts[k].file, g) as f64 + c.kerns[i] as f64;
+        }
+    }
+    Ok(())
+}
+
+/// The glyph of the font for a glyph of its subset.
+fn kept(all: &[u16], g: u16) -> u16 {
+    let i = g as usize;
+    if i < all.len() { all[i] } else { 0 }
+}
+
+/// The glyph for a character that a file would show in a standard font, or `None` where no font has
+/// it.
+fn found(fonts: &[Loaded], face: Face, character: u32) -> Option<Found> {
+    let own = replacement(&fonts, face);
+    if let Some(k) = own {
+        let f = find(&fonts, k, character);
+        if f.glyph != 0 {
+            return Some(f);
+        }
+    }
+    for i in 0..fonts.len() {
+        let g = glyph(&fonts[i].file, character);
+        if g != 0 {
+            return Some(Found { font: i as% u16, glyph: g });
+        }
+    }
+    None
+}
+
+/// The text of a standard font, each letter from a font that has it. Its places are in units of
+/// 1/1000 of the size.
+fn gather(
+    p: Piece,
+    glyphs: &[Glyph],
+    text: &[u8],
+    fonts: &[Loaded],
+    drawn: &mut [Outlined],
+    out: &mut Letters,
+) -> Result<(), Error>
+    uses alloc
+{
+    let Some(face) = p.face else {
+        return Err(Error::Domain);
+    };
+    let mut at: usize = 0;
+    let mut x: i64 = 0;
+    let mut lacking: usize = 0;
+    let mut first: u32 = 0;
+    for i in 0..glyphs.len() {
+        if at < text.len() {
+            let d = decode(&text, at)?;
+            at = d.next;
+            let wide = width(face, (glyphs[i].code & 255) as% u8) as i64;
+            // The layout has `?` for a character that the standard fonts lack, and measured that.
+            let character: u32 = if glyphs[i].code == 63 { 63 } else { d.scalar };
+            let has = letter(p, face, character, x, wide, &fonts, &mut drawn, &mut out)?;
+            if !has {
+                lacking = lacking +% 1;
+                first = if first == 0 { character } else { first };
+                let mark = letter(p, face, 63, x, wide, &fonts, &mut drawn, &mut out)?;
+            }
+            x = x +% wide +% glyphs[i].kern as i64;
+        }
+    }
+    if lacking > 0 {
+        missed(p, lacking, first, &mut out)?;
+    }
+    Ok(())
+}
+
+/// Put one letter in the middle of its place, and tell whether a font has it.
+fn letter(
+    p: Piece,
+    face: Face,
+    character: u32,
+    x: i64,
+    wide: i64,
+    fonts: &[Loaded],
+    drawn: &mut [Outlined],
+    out: &mut Letters,
+) -> Result<bool, Error>
+    uses alloc
+{
+    let which = found(&fonts, face, character);
+    let Some(f) = which else {
+        return Ok(false);
+    };
+    let k = f.font as usize;
+    if k >= fonts.len() || k >= drawn.len() {
+        return Ok(false);
+    }
+    let shape = place(&fonts[k].file, f.glyph, &mut drawn[k], &mut out.shapes)?;
+    let units = fonts[k].file.units as f64;
+    let own = advance(&fonts[k].file, f.glyph) as f64 / units;
+    let begin = x as% f64 / 1000.0 + 0.5 * (wide as% f64 / 1000.0 - own);
+    push(&mut out.puts, Put { shape: shape, x: p.size * begin, unit: p.size / units })?;
+    Ok(true)
+}
+
+/// List text that no font has.
+fn missed(p: Piece, characters: usize, lacks: u32, out: &mut Letters) -> Result<(), Error>
+    uses alloc
+{
+    let Some(face) = p.face else {
+        return Err(Error::Domain);
+    };
+    let n = Named { item: p.item, face: face, characters: characters, lacks: lacks };
+    push(&mut out.outcome.named, n)
+}
+
+/// The place of a glyph among the shapes, where it is put at its first use.
+fn place(f: &FontFile, g: u16, drawn: &mut Outlined, shapes: &mut Vec<Shape>) -> Result<
+    usize,
+    Error,
+>
+    uses alloc
+{
+    let k = g as usize;
+    if k < drawn.places.len() && drawn.places[k] != 0 {
+        return Ok(drawn.places[k] as usize -% 1);
+    }
+    let mut p = outline(&f, &drawn.outlines, g)?;
+    if p.full {
+        return Err(Error::Memory);
+    }
+    let around = bounds_of(&p.verbs, &p.points);
+    let verbs = mem_replace(&mut p.verbs, vec_new());
+    let points = mem_replace(&mut p.points, vec_new());
+    let n = shapes.len();
+    push(&mut shapes, Shape { verbs: verbs, points: points, around: around })?;
+    if k < drawn.places.len() {
+        drawn.places[k] = (n +% 1) as% u32;
+    }
+    Ok(n)
+}
+
+impl Reader {
+    fn take(&mut self, span: &Span, glyphs: &[Glyph]) -> Result<(), Error>
+        uses alloc
+    {
+        let start = self.glyphs.len();
+        for i in 0..glyphs.len() {
+            push(&mut self.glyphs, glyphs[i])?;
+        }
+        let end = self.glyphs.len();
+        let p = Piece {
+            item: self.item,
+            face: standard(span.font),
+            size: span.size,
+            start: start,
+            end: end,
+        };
+        push(&mut self.pieces, p)
+    }
+
+    fn note(&mut self, done: Result<(), Error>) {
+        if done != Ok(()) {
+            self.full = true;
+        }
+    }
+}
+
+impl Device for Reader {
+    fn start(&mut self, page: &Page, title: &[u8], about: &[u8])
+        uses alloc
+    {
+        let done = extend(&mut self.title, &title);
+        self.note(done);
+        let done = extend(&mut self.about, &about);
+        self.note(done);
+    }
+
+    fn symbol(&mut self, index: usize, verbs: &[Verb], points: &[Point])
+        uses alloc
+    {}
+
+    fn path(&mut self, item: usize, style: &Style, verbs: &[Verb], points: &[Point])
+        uses alloc
+    {}
+
+    fn marks(
+        &mut self,
+        item: usize,
+        symbol: usize,
+        style: &Style,
+        at: &[Point],
+        sizes: &[f64],
+        colors: &[Rgba],
+    )
+        uses alloc
+    {}
+
+    fn image(&mut self, item: usize, image: &Image, samples: &[u8])
+        uses alloc
+    {}
+
+    fn text(&mut self, item: usize, text: &Text)
+        uses alloc
+    {
+        self.item = item;
+        if text.missing > 0 {
+            let done = push(&mut self.lost, Loss { item: item, what: Lost::Glyph });
+            self.note(done);
+        }
+    }
+
+    fn span(&mut self, text: &Text, span: &Span, glyphs: &[Glyph], letters: &[u8])
+        uses alloc
+    {
+        let done = self.take(&span, &glyphs);
+        self.note(done);
+    }
+
+    fn end_text(&mut self, text: &Text)
+        uses alloc
+    {}
+
+    fn group(&mut self, item: usize, group: &Group, verbs: &[Verb], points: &[Point])
+        uses alloc
+    {}
+
+    fn end_group(&mut self, group: &Group)
+        uses alloc
+    {}
+
+    fn finish(&mut self, page: &Page)
+        uses alloc
+    {}
+}

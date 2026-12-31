@@ -1,0 +1,703 @@
+use learn_extrema_lines::same_claim;
+use learn_extrema_phase::{Phases, Weight, draw_start, fit, phases, starts};
+use learn_extrema_phase_weights::{draw_weighted, weighted_starts};
+use learn_extrema_series::Found;
+use learn_extrema_tape::first;
+use learn_extrema_tune::{Pilot, TunedPlan, fit_for_budget, fit_for_budgets, search};
+use learn_extrema_types::{Claim, Direction, StopReason};
+use learn_failure::{made, put};
+use ml_text::equal;
+use unit_data::{
+    Device,
+    Script,
+    alike,
+    all,
+    drawn,
+    inverse,
+    peak,
+    proper,
+    reading,
+    recording,
+    rows_of,
+    trial,
+};
+
+/// Whether a result is a failure.
+fn failed<T>(r: &Result<T, Failure>) -> bool {
+    match r {
+        Ok(_) => false,
+        Err(_) => true,
+    }
+}
+
+/// Whether a result is a failure with this message.
+fn says<T>(r: &Result<T, Failure>, text: &[u8]) -> bool {
+    match r {
+        Ok(_) => false,
+        Err(f) => equal(&f.text, &text),
+    }
+}
+
+fn way(d: usize) -> Direction {
+    if d == 0 { Direction::Max } else { Direction::Min }
+}
+
+/// The peaks of the first tests.
+fn site(i: usize) -> usize {
+    let peaks: [usize; 8] = [9, 17, 21, 37, 511, 512, 700, 1023];
+    if i < 8 { peaks[i] } else { 0 }
+}
+
+fn is_site(phase: usize) -> bool {
+    for i in 0..8usize {
+        if site(i) == phase {
+            return true;
+        }
+    }
+    false
+}
+
+fn at(v: &[usize], i: usize) -> usize {
+    if i < v.len() { v[i] } else { usize::MAX }
+}
+
+fn holds(v: &[usize], x: usize) -> bool {
+    for i in 0..v.len() {
+        if v[i] == x {
+            return true;
+        }
+    }
+    false
+}
+
+fn at_sites(p: &Option<Phases>) -> bool {
+    match p {
+        None => false,
+        Some(x) => {
+            for i in 0..8usize {
+                if at(&x.preferred, i) != site(i) {
+                    return false;
+                }
+            }
+            x.preferred.len() == 8
+        }
+    }
+}
+
+fn empty(p: &Option<Phases>) -> bool {
+    match p {
+        None => true,
+        Some(_) => false,
+    }
+}
+
+fn set(v: &mut [u16], i: usize, x: u16) {
+    if i < v.len() {
+        v[i] = x;
+    }
+}
+
+/// The phases of a row of codes that is 128 at the first `n` sites and 127 elsewhere.
+fn fitted(n: usize) -> Result<Option<Phases>, Failure>
+    uses alloc
+{
+    let mut codes = made(1024, 127u16)?;
+    for i in 0..n {
+        set(&mut codes, site(i), 128);
+    }
+    let mut rows: Vec<Vec<u16>> = vec_new();
+    put(&mut rows, codes)?;
+    fit(&rows)
+}
+
+/// The first ten times of the phases at the sites.
+fn ten(p: &Option<Phases>) -> Result<Vec<usize>, Failure>
+    uses alloc
+{
+    let mut times: Vec<usize> = vec_new();
+    match p {
+        None => Ok(times),
+        Some(x) => {
+            let mut s = starts(&x, 1024 + 18, 42);
+            for _ in 0..10usize {
+                let t = draw_start(&mut s, &x)?;
+                if let Some(i) = t {
+                    put(&mut times, i)?;
+                }
+            }
+            Ok(times)
+        }
+    }
+}
+
+fn phases_require_enough_support_and_include_only_valid_partial_cycle_times(
+    r: &mut Report,
+) -> Result<(), Failure>
+    uses io, alloc
+{
+    for n in 0..8usize {
+        let few = fitted(n)?;
+        r.expect("not enough support", empty(&few));
+    }
+    let p = fitted(8)?;
+    r.expect("the sites", at_sites(&p));
+    let times = ten(&p)?;
+    r.expect("ten times", times.len() == 10 && proper(&times, 1024 + 18));
+    for i in 0..8usize {
+        r.expect("a site", holds(&times, site(i)));
+    }
+    r.expect("the partial cycle", holds(&times, 1033) && holds(&times, 1041));
+    Ok(())
+}
+
+fn plan(d: Direction) -> Result<TunedPlan, Failure>
+    uses alloc
+{
+    let endpoint: u8 = if d == Direction::Max { 255 } else { 0 };
+    let mut row: Vec<[u8; 32]> = vec_new();
+    let mut short: Vec<[u8; 32]> = vec_new();
+    for t in 0..2066usize {
+        let x = all(if is_site(t % 1024) { endpoint } else { 128 });
+        put(&mut row, x)?;
+        if t < 1024 {
+            put(&mut short, x)?;
+        }
+    }
+    let rows = rows_of(&row, &short)?;
+    fit_for_budget(d, &rows, 33)
+}
+
+/// Whether the times from `from` to `to` are at the sites.
+fn sited(times: &[usize], from: usize, to: usize) -> bool {
+    for i in 0..to {
+        if i >= from && !is_site(at(&times, i) % 1024) {
+            return false;
+        }
+    }
+    true
+}
+
+fn less(a: usize, b: usize) -> usize {
+    if a > b { a - b } else { 0 }
+}
+
+fn seed_of(f: &Found) -> u64 {
+    match f.seed {
+        Some(s) => s,
+        None => 0,
+    }
+}
+
+fn certain(f: &Found, cap: usize, len: usize) -> bool {
+    if cap == len {
+        return f.stop == StopReason::Exhausted
+            && same_claim(f.claim, Claim::Deterministic { gap: 0 });
+    }
+    f.stop == StopReason::BudgetReached && same_claim(f.claim, Claim::Empirical)
+}
+
+/// A search of a plan that appends its times.
+fn run_plan(
+    p: &TunedPlan,
+    pilot: Pilot,
+    len: usize,
+    seed: Option<u64>,
+    script: Script,
+    flip: bool,
+    times: &mut Vec<usize>,
+) -> Result<Found, Failure>
+    uses alloc
+{
+    let mut run = p.begin(pilot, len, seed)?;
+    trial(&mut run, &p.model, script, flip, &mut times)
+}
+
+fn mixed(r: &mut Report, p: &TunedPlan, len: usize, flip: bool) -> Result<(), Failure>
+    uses io, alloc
+{
+    let cap: usize = if len < p.budget { len } else { p.budget };
+    let pilot: usize = p.pilot_calls(len);
+    let prefix: usize = p.phased_uniform_calls(len);
+    r.expect("half the pilot", prefix == pilot - pilot / 2);
+    let mut times: Vec<usize> = vec_new();
+    let script = Script::Late(less(cap, 2));
+    let a = run_plan(&p, Pilot::Phased, len, None, script, flip, &mut times)?;
+    r.expect("times once", proper(&times, len) && times.len() == cap);
+    r.expect("the calls", a.calls == cap && a.uniform_calls == prefix);
+    let uniform = drawn(&times, len, seed_of(&a), prefix)?;
+    r.expect("a uniform prefix", uniform);
+    if len >= 3 * 1024 {
+        r.expect("starts at the sites", sited(&times, prefix, pilot));
+    }
+    r.expect("the first full-width winner", a.index == at(&times, less(cap, 2)));
+    let best = if flip { all(0) } else { all(255) };
+    r.expect("its value", a.key == learn_extrema_key::bytes(&best));
+    r.expect("the claim", certain(&a, cap, len));
+    let mut others: Vec<usize> = vec_new();
+    let b = run_plan(&p, Pilot::Phased, len, a.seed, script, flip, &mut others)?;
+    r.expect("replay", alike(&a, &b) && first(&others, &times, cap));
+    Ok(())
+}
+
+fn mixed_pilot_replays_and_keeps_first_full_width_winner_in_both_directions(
+    r: &mut Report,
+) -> Result<(), Failure>
+    uses io, alloc
+{
+    // Short rows also force fallback after zero or one phase starts.
+    let lens = [1usize, 8, 13, 34, 3090, 18446744073709551615];
+    for d in 0..2usize {
+        let p = plan(way(d))?;
+        r.expect("the sites", at_sites(&p.phases));
+        for i in 0..6usize {
+            mixed(&mut r, &p, lens[i], d == 1)?;
+        }
+    }
+    Ok(())
+}
+
+fn is_peak(t: usize) -> bool {
+    let p: usize = t % 128;
+    p == 9 || p == 30 || p == 53 || p == 99
+}
+
+fn motif_starts(times: &[usize], from: usize, to: usize) -> bool {
+    for i in 0..to {
+        if i >= from && !is_peak(at(&times, i)) {
+            return false;
+        }
+    }
+    true
+}
+
+fn first_peak(times: &[usize]) -> usize {
+    for i in 0..times.len() {
+        if is_peak(times[i]) {
+            return times[i];
+        }
+    }
+    at(&times, 0)
+}
+
+fn followed(r: &mut Report, high: &TunedPlan, low: &TunedPlan, len: usize, period: usize) -> Result<
+    (),
+    Failure,
+>
+    uses io, alloc
+{
+    let cap: usize = if len < high.budget { len } else { high.budget };
+    let pilot: usize = high.pilot_calls(len);
+    let prefix: usize = high.learned_uniform_calls(len);
+    r.expect("the same prefix", low.learned_uniform_calls(len) == prefix);
+    let learned = Pilot::Learned;
+    let motif = Script::Motif;
+    // Inside one saturated bin, the motif wins by one bit.
+    let mut times: Vec<usize> = vec_new();
+    let a = run_plan(&high, learned, len, Some(42), motif, false, &mut times)?;
+    r.expect("the calls", a.calls == cap && a.uniform_calls == prefix);
+    r.expect("times once", proper(&times, len) && times.len() == cap);
+    let mut again: Vec<usize> = vec_new();
+    let same = run_plan(&high, learned, len, a.seed, motif, false, &mut again)?;
+    r.expect("replay", alike(&a, &same) && first(&again, &times, cap));
+    let mut inverted: Vec<usize> = vec_new();
+    let b = run_plan(&low, learned, len, a.seed, motif, true, &mut inverted)?;
+    r.expect("the same times", first(&inverted, &times, cap));
+    let uniform = drawn(&times, len, seed_of(&a), prefix)?;
+    r.expect("a uniform prefix", uniform);
+    if len >= 9 *% period {
+        r.expect("starts at the motif", prefix < pilot && motif_starts(&times, prefix, pilot));
+    }
+    let best: usize = first_peak(&times);
+    r.expect("the first peak", a.index == best && b.index == best);
+    r.expect("the last byte", a.key.low % 256 == (if is_peak(best) { 255 } else { 254 }));
+    r.expect("the complement", b.key.low == a.key.low ^ u128::MAX && b.key.high == 0);
+    Ok(())
+}
+
+fn learned_phases_follow_an_aligned_motif_and_replay_when_inverted(r: &mut Report) -> Result<
+    (),
+    Failure,
+>
+    uses io, alloc
+{
+    // Every candidate period is a multiple of this motif.
+    let row = recording(1, 0, 4096, false)?;
+    let half = recording(1, 0, 2048, false)?;
+    let up = rows_of(&row, &half)?;
+    let high = fit_for_budget(Direction::Max, &up, 33)?;
+    let inverse_row = recording(1, 0, 4096, true)?;
+    let inverse_half = recording(1, 0, 2048, true)?;
+    let down = rows_of(&inverse_row, &inverse_half)?;
+    let low = fit_for_budget(Direction::Min, &down, 33)?;
+    let s = high.phase_settings();
+    let t = low.phase_settings();
+    r.expect("phases", s.period > 0 && s.preferred > 0 && s.score > 0.0);
+    r.expect(
+        "the same phases",
+        s.period == t.period && s.preferred == t.preferred && s.score == t.score,
+    );
+    let lens = [1usize, 8, 13, 34, 9 *% s.period +% 18, 18446744073709551615];
+    for i in 0..6usize {
+        followed(&mut r, &high, &low, lens[i], s.period)?;
+    }
+    Ok(())
+}
+
+fn flat_recording_reverts_to_the_same_tuned_search(r: &mut Report) -> Result<(), Failure>
+    uses io, alloc
+{
+    let row = recording(4, 0, 128, true)?;
+    let rows = rows_of(&row, &row)?;
+    let p = fit_for_budget(Direction::Max, &rows, 23)?;
+    r.expect("no phases", p.phased_uniform_calls(128) == p.pilot_calls(128));
+    let s = p.phase_settings();
+    r.expect("no settings", s.period == 0 && s.preferred == 0 && s.score == 0.0);
+    r.expect("a uniform pilot", p.learned_uniform_calls(128) == p.pilot_calls(128));
+    let full = Script::Level(255);
+    let mut baseline: Vec<usize> = vec_new();
+    let mut phased: Vec<usize> = vec_new();
+    let mut learned: Vec<usize> = vec_new();
+    let a = run_plan(&p, Pilot::Uniform, 128, Some(11), full, false, &mut baseline)?;
+    let b = run_plan(&p, Pilot::Phased, 128, Some(11), full, false, &mut phased)?;
+    let c = run_plan(&p, Pilot::Learned, 128, Some(11), full, false, &mut learned)?;
+    r.expect("phased", alike(&a, &b) && first(&phased, &baseline, 23));
+    r.expect("learned", alike(&a, &c) && first(&learned, &baseline, 23));
+    Ok(())
+}
+
+fn stops_at(r: &mut Report, p: &TunedPlan, pilot: Pilot, n: usize, fail: usize) -> Result<
+    (),
+    Failure,
+>
+    uses io, alloc
+{
+    let mut device = Device { failing: fail, calls: 0, level: 128.0 };
+    let got = search(&p, pilot, n, Some(13), &mut device);
+    r.expect("the message", says(&got, "device"));
+    r.expect("the failed read", device.calls == fail);
+    Ok(())
+}
+
+fn no_time(r: &mut Report, p: &TunedPlan, pilot: Pilot) -> Result<(), Failure>
+    uses io, alloc
+{
+    let mut device = Device { failing: 0, calls: 0, level: 128.0 };
+    let got = search(&p, pilot, 0, None, &mut device);
+    r.expect("nothing to read", failed(&got) && device.calls == 0);
+    Ok(())
+}
+
+fn each_stage_propagates_the_first_failed_read(r: &mut Report) -> Result<(), Failure>
+    uses io, alloc
+{
+    let p = plan(Direction::Max)?;
+    no_time(&mut r, &p, Pilot::Phased)?;
+    no_time(&mut r, &p, Pilot::Learned)?;
+    let n: usize = 3 * 1024;
+    let last: usize = p.pilot_calls(n) +% 1;
+    stops_at(&mut r, &p, Pilot::Phased, n, 1)?;
+    stops_at(&mut r, &p, Pilot::Phased, n, p.phased_uniform_calls(n) +% 1)?;
+    stops_at(&mut r, &p, Pilot::Phased, n, last)?;
+    stops_at(&mut r, &p, Pilot::Learned, n, 1)?;
+    stops_at(&mut r, &p, Pilot::Learned, n, p.learned_uniform_calls(n) +% 1)?;
+    stops_at(&mut r, &p, Pilot::Learned, n, last)
+}
+
+/// A plan of a batch against the one fitted for its budget alone.
+fn alone(r: &mut Report, rows: &[Vec<[u8; 32]>], p: &TunedPlan, preferred: usize) -> Result<
+    (),
+    Failure,
+>
+    uses io, alloc
+{
+    let s = p.phase_settings();
+    r.expect("the set", s.period == 2048 && s.preferred == preferred);
+    let single = fit_for_budget(Direction::Max, &rows, p.budget)?;
+    let t = single.phase_settings();
+    r.expect("the same period", s.period == t.period && s.preferred == t.preferred);
+    r.expect("the same score", s.score == t.score);
+    let split: usize = p.learned_uniform_calls(8192);
+    r.expect("the same split", split == single.learned_uniform_calls(8192));
+    if preferred == 4 {
+        r.expect("a larger share", split < p.phased_uniform_calls(8192));
+    }
+    Ok(())
+}
+
+fn validation_changes_period_count_and_split_when_the_signal_supports_it(r: &mut Report) -> Result<
+    (),
+    Failure,
+>
+    uses io, alloc
+{
+    // Eight equally frequent peaks per 2048 steps. The first four are
+    // closer to the endpoint, making them more valuable for a long search.
+    let row = recording(3, 0, 8192, false)?;
+    let rows = rows_of(&row, &row)?;
+    let budgets = [1024usize, 2];
+    let batch = fit_for_budgets(Direction::Max, &rows, &budgets)?;
+    if batch.len() != 2 {
+        r.expect("two plans", false);
+        return Ok(());
+    }
+    alone(&mut r, &rows, &batch[0], 4)?;
+    alone(&mut r, &rows, &batch[1], 8)
+}
+
+/// Two recordings with readings that flank the 11-bit threshold: they have identical
+/// floating-point gaps but different prefixes. If `sparse`, the second one has none above it.
+fn deep_plans(d: Direction, sparse: bool, budgets: &[usize]) -> Result<Vec<TunedPlan>, Failure>
+    uses alloc
+{
+    let flip: bool = d == Direction::Min;
+    let one = recording(8, 1, 3072, flip)?;
+    let mut two: Vec<[u8; 32]> = vec_new();
+    for t in 0..3072usize {
+        // Phase 9 is below the threshold.
+        let x = if sparse && peak(t % 1024) {
+            reading(8, 0, 9, flip)
+        } else {
+            reading(8, 0, t, flip)
+        };
+        put(&mut two, x)?;
+    }
+    let rows = rows_of(&one, &two)?;
+    fit_for_budgets(d, &rows, &budgets)
+}
+
+fn weight_at(w: &[Weight], phase: usize) -> f64 {
+    for i in 0..w.len() {
+        if w[i].phase == phase {
+            return w[i].weight;
+        }
+    }
+    0.0 / 0.0
+}
+
+/// The weight of phase 700 over that of phase 1003.
+fn ratio(r: &mut Report, p: &TunedPlan) -> Result<f64, Failure>
+    uses io, alloc
+{
+    let w = p.phase_weights()?;
+    r.expect("eight phases", w.len() == 8);
+    let mut sum: f64 = 0.0;
+    for i in 0..w.len() {
+        r.expect("a peak", peak(w[i].phase) && w[i].weight > 0.0);
+        sum = sum + w[i].weight;
+    }
+    r.expect("normalized", f64_abs(sum - 1.0) < 0.000000000001);
+    let best: f64 = weight_at(&w, 700);
+    let good: f64 = weight_at(&w, 1003);
+    r.expect("the persistent peak", best > good);
+    r.expect("the others", good > weight_at(&w, 511) && good > weight_at(&w, 9));
+    Ok(best / good)
+}
+
+fn persistent_peaks_beat_one_recording_spikes_and_depend_on_budget(r: &mut Report) -> Result<
+    (),
+    Failure,
+>
+    uses io, alloc
+{
+    let budgets = [64usize, 512];
+    let plans = deep_plans(Direction::Max, false, &budgets)?;
+    if plans.len() != 2 {
+        r.expect("two plans", false);
+        return Ok(());
+    }
+    let short: f64 = ratio(&mut r, &plans[0])?;
+    let long: f64 = ratio(&mut r, &plans[1])?;
+    r.expect("a larger ratio", long > short);
+    Ok(())
+}
+
+/// Whether a search from this seed takes 1, 5 and 8 first, and then every time. The result says
+/// whether 5 is not the first.
+fn cycles(r: &mut Report, p: &Phases, seed: u64) -> Result<bool, Failure>
+    uses io, alloc
+{
+    let mut s = weighted_starts(&p, 9, seed)?;
+    let mut chosen: Vec<usize> = vec_new();
+    let mut rest: Vec<usize> = vec_new();
+    for i in 0..13usize {
+        let t = draw_weighted(&mut s)?;
+        if let Some(x) = t {
+            if i < 3 {
+                put(&mut chosen, x)?;
+            } else {
+                put(&mut rest, x)?;
+            }
+        }
+    }
+    r.expect("the pools", holds(&chosen, 1) && holds(&chosen, 5) && holds(&chosen, 8));
+    r.expect("all times", rest.len() == 9 && proper(&rest, 9));
+    Ok(at(&chosen, 0) != 5)
+}
+
+fn partial_cycles_weight_each_remaining_time_then_fall_back(r: &mut Report) -> Result<(), Failure>
+    uses io, alloc
+{
+    let positions = [1usize, 5];
+    let mut p = phases(7, &positions, 8, 1.0)?;
+    let mut weights: Vec<Weight> = vec_new();
+    put(&mut weights, Weight { phase: 1, weight: 0.75 })?;
+    put(&mut weights, Weight { phase: 5, weight: 0.25 })?;
+    p.weights = weights;
+    let mut hits: usize = 0;
+    for seed in 0..2048u64 {
+        let other = cycles(&mut r, &p, seed)?;
+        if other {
+            hits = hits +% 1;
+        }
+    }
+    // Phase 1 occurs twice, so its initial probability is 6/7.
+    r.expect("the first draw", f64_abs((hits as% f64) / 2048.0 - 6.0 / 7.0) < 0.04);
+    Ok(())
+}
+
+fn one_deep_plan(d: Direction, sparse: bool) -> Result<Vec<TunedPlan>, Failure>
+    uses alloc
+{
+    let budgets = [64usize];
+    deep_plans(d, sparse, &budgets)
+}
+
+fn last_byte(times: &[usize]) -> usize {
+    let mut most: usize = 0;
+    for i in 0..times.len() {
+        if times[i] % 256 > most {
+            most = times[i] % 256;
+        }
+    }
+    most
+}
+
+fn at_peaks(times: &[usize], from: usize, to: usize) -> bool {
+    for i in 0..to {
+        if i >= from && !peak(at(&times, i) % 1024) {
+            return false;
+        }
+    }
+    true
+}
+
+fn same_until(a: &[usize], b: &[usize], from: usize, to: usize) -> bool {
+    for i in 0..to {
+        if i >= from && at(&a, i) != at(&b, i) {
+            return false;
+        }
+    }
+    true
+}
+
+fn weighed(r: &mut Report, high: &TunedPlan, low: &TunedPlan, len: usize) -> Result<(), Failure>
+    uses io, alloc
+{
+    let cap: usize = if len < high.budget { len } else { high.budget };
+    let prefix: usize = high.learned_uniform_calls(len);
+    let weighted = Pilot::Weighted;
+    let clock = Script::Clock;
+    let mut times: Vec<usize> = vec_new();
+    let a = run_plan(&high, weighted, len, Some(41), clock, false, &mut times)?;
+    r.expect("the calls", a.calls == cap && a.uniform_calls == prefix);
+    r.expect("times once", proper(&times, len) && times.len() == cap);
+    let mut again: Vec<usize> = vec_new();
+    let same = run_plan(&high, weighted, len, a.seed, clock, false, &mut again)?;
+    r.expect("replay", alike(&a, &same) && first(&again, &times, cap));
+    let mut inverted: Vec<usize> = vec_new();
+    let b = run_plan(&low, weighted, len, a.seed, clock, true, &mut inverted)?;
+    r.expect("the same times", first(&inverted, &times, cap) && a.index == b.index);
+    r.expect("the complement", b.key.low == a.key.low ^ u128::MAX);
+    r.expect("the last byte", (a.key.low % 256) as usize == last_byte(&times));
+    let mut even: Vec<usize> = vec_new();
+    let c = run_plan(&high, Pilot::Learned, len, a.seed, Script::Level(0), false, &mut even)?;
+    r.expect("the same prefix", same_until(&times, &even, 0, prefix));
+    if len >= 8192 {
+        let pilot: usize = high.pilot_calls(len);
+        r.expect("other starts", !same_until(&times, &even, prefix, pilot));
+        r.expect("starts at the peaks", at_peaks(&times, prefix, pilot));
+    }
+    Ok(())
+}
+
+fn weighted_search_replays_in_both_directions_and_obeys_the_cap(r: &mut Report) -> Result<
+    (),
+    Failure,
+>
+    uses io, alloc
+{
+    let high = one_deep_plan(Direction::Max, false)?;
+    let low = one_deep_plan(Direction::Min, false)?;
+    if high.len() != 1 || low.len() != 1 {
+        r.expect("one plan", false);
+        return Ok(());
+    }
+    let a = high[0].phase_weights()?;
+    let b = low[0].phase_weights()?;
+    for i in 0..a.len() {
+        r.expect("the same weights", weight_at(&b, a[i].phase) == a[i].weight);
+    }
+    let lens = [1usize, 8, 10, 67, 8202, 18446744073709551615];
+    for i in 0..6usize {
+        if high.len() == 1 && low.len() == 1 {
+            weighed(&mut r, &high[0], &low[0], lens[i])?;
+        }
+    }
+    Ok(())
+}
+
+fn missing_deep_tail_on_one_row_replays_equal_phases_exactly(r: &mut Report) -> Result<(), Failure>
+    uses io, alloc
+{
+    let plans = one_deep_plan(Direction::Max, true)?;
+    if plans.len() != 1 {
+        r.expect("one plan", false);
+        return Ok(());
+    }
+    let w = plans[0].phase_weights()?;
+    r.expect("eight phases", w.len() == 8);
+    for i in 0..w.len() {
+        r.expect("an equal weight", w[i].weight == 0.125);
+    }
+    let half = Script::Level(128);
+    let mut a: Vec<usize> = vec_new();
+    let mut b: Vec<usize> = vec_new();
+    let x = run_plan(&plans[0], Pilot::Weighted, 8192, Some(13), half, false, &mut a)?;
+    let y = run_plan(&plans[0], Pilot::Learned, 8192, Some(13), half, false, &mut b)?;
+    r.expect("the same search", alike(&x, &y) && first(&a, &b, b.len()));
+    Ok(())
+}
+
+fn weighted_search_stops_at_the_first_failed_read(r: &mut Report) -> Result<(), Failure>
+    uses io, alloc
+{
+    let plans = one_deep_plan(Direction::Max, false)?;
+    if plans.len() != 1 {
+        r.expect("one plan", false);
+        return Ok(());
+    }
+    no_time(&mut r, &plans[0], Pilot::Weighted)?;
+    let n: usize = 8192;
+    let second: usize = plans[0].learned_uniform_calls(n) +% 1;
+    let third: usize = plans[0].pilot_calls(n) +% 1;
+    stops_at(&mut r, &plans[0], Pilot::Weighted, n, 1)?;
+    stops_at(&mut r, &plans[0], Pilot::Weighted, n, second)?;
+    stops_at(&mut r, &plans[0], Pilot::Weighted, n, third)
+}
+
+pub fn phase_tests(r: &mut Report, run: bool) -> Result<(), Failure> {
+    if !run {
+        return Ok(());
+    }
+    phases_require_enough_support_and_include_only_valid_partial_cycle_times(&mut r)?;
+    mixed_pilot_replays_and_keeps_first_full_width_winner_in_both_directions(&mut r)?;
+    learned_phases_follow_an_aligned_motif_and_replay_when_inverted(&mut r)?;
+    flat_recording_reverts_to_the_same_tuned_search(&mut r)?;
+    each_stage_propagates_the_first_failed_read(&mut r)?;
+    validation_changes_period_count_and_split_when_the_signal_supports_it(&mut r)?;
+    persistent_peaks_beat_one_recording_spikes_and_depend_on_budget(&mut r)?;
+    partial_cycles_weight_each_remaining_time_then_fall_back(&mut r)?;
+    weighted_search_replays_in_both_directions_and_obeys_the_cap(&mut r)?;
+    missing_deep_tail_on_one_row_replays_equal_phases_exactly(&mut r)?;
+    weighted_search_stops_at_the_first_failed_read(&mut r)
+}

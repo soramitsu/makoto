@@ -1,0 +1,293 @@
+use ml_arrange::{opposite, raise, table_exponent};
+use ml_eigen::decompose;
+use ml_linalg::least;
+use ml_matrix::{is_valid, zeros};
+use ml_matrix_cells::cell_fits;
+use ml_matrix_columns::scale_columns;
+use ml_matrix_parts::block;
+use ml_sum::{Pair, accumulate, sum, total};
+use ml_vec::{filled, row_fits};
+use ml_vector::{all_finite, distance_squared};
+
+/// The unit roundoff times 8.
+const LEVEL: f64 = 8.881784197001252e-16;
+
+/// Whether every number is finite and not negative.
+fn usable(x: &[f64]) -> bool {
+    for i in 0..x.len() {
+        if !(x[i] >= 0.0 && x[i] < ml_real::INFINITY) {
+            return false;
+        }
+    }
+    true
+}
+
+/// The number of pairs of `n` points.
+fn pairs(n: usize) -> Result<usize, Error> {
+    if n == 0 {
+        return Err(Error::Domain);
+    }
+    let (half, other) = if n & 1 == 0 { (n / 2, n - 1) } else { (n, (n - 1) / 2) };
+    match ml_vec::product(half, other) {
+        Some(p) => Ok(p),
+        None => Err(Error::Limit),
+    }
+}
+
+/// Row `i` of the table from the diagonal on, and the same numbers down column `i`. They are
+/// `-1/2` times the squares of the numbers in `row`.
+fn unfold(row: &[f64], b: &mut [f64], n: usize, i: usize)
+    requires b.len() == n * n && i < n && row.len() == n - i - 1
+    ensures b.len() == old(b).len()
+{
+    for j in i + 1..n {
+        let d = row[j - i - 1];
+        let v = -0.5 * (d * d);
+        proof {
+            cell_fits(i as int, j as int, n as int, n as int);
+            cell_fits(j as int, i as int, n as int, n as int);
+        }
+        b[i * n + j] = v;
+        b[j * n + i] = v;
+    }
+}
+
+/// Fill the square table `b`, whose diagonal is 0. False if `distances` has too few numbers.
+fn unfold_all(distances: &[f64], b: &mut [f64], n: usize) -> bool
+    requires b.len() == n * n
+    ensures b.len() == old(b).len()
+{
+    let mut at = 0usize;
+    for i in 0..n
+        invariant at <= distances.len()
+    {
+        let wide = n - i - 1;
+        if distances.len() - at < wide {
+            return false;
+        }
+        unfold(&distances[at..at + wide], &mut b, n, i);
+        at = at + wide;
+    }
+    true
+}
+
+/// The mean of each row of `b`.
+fn row_means(b: &[f64], n: usize, means: &mut [f64])
+    requires b.len() == n * n && means.len() == n
+    ensures means.len() == old(means).len()
+{
+    for i in 0..n {
+        proof {
+            row_fits(i as int, n as int, n as int);
+        }
+        means[i] = sum(&b[i * n..i * n + n]) / (n as% f64);
+    }
+}
+
+/// `row[j] = (row[j] - own) - (means[j] - all)`.
+fn centre_row(row: &mut [f64], means: &[f64], own: f64, all: f64)
+    ensures row.len() == old(row).len()
+{
+    let n = row.len();
+    if means.len() != n {
+        return;
+    }
+    for j in 0..n {
+        row[j] = (row[j] - own) - (means[j] - all);
+    }
+}
+
+/// Subtract the mean of each row and column of a symmetric table and add that of all.
+fn centre_both(b: &mut [f64], n: usize, means: &[f64])
+    requires b.len() == n * n && means.len() == n
+    ensures b.len() == old(b).len()
+{
+    let all = sum(&means) / (n as% f64);
+    for i in 0..n {
+        proof {
+            row_fits(i as int, n as int, n as int);
+        }
+        centre_row(&mut b[i * n..i * n + n], &means, means[i], all);
+    }
+}
+
+/// `-1/2 J D2 J`.
+fn product_table(distances: &[f64], n: usize) -> Result<Matrix, Error>
+    uses alloc
+{
+    let mut b = zeros(n, n)?;
+    let mut means = filled(n, 0.0)?;
+    if !is_valid(&b) || b.rows != n || b.cols != n {
+        return Err(Error::Shape);
+    }
+    let whole = unfold_all(&distances, &mut b.data, n);
+    if !whole {
+        return Err(Error::Shape);
+    }
+    row_means(&b.data, n, &mut means);
+    centre_both(&mut b.data, n, &means);
+    Ok(b)
+}
+
+/// What the eigenvalues say about the distances.
+#[derive(Copy)]
+struct Shares {
+    positive: usize,
+    negative: usize,
+    /// The sums of the eigenvalues above the level, and of the magnitudes below minus it.
+    up: f64,
+    down: f64,
+    /// The sum of the magnitudes of all.
+    all: f64,
+}
+
+fn count_signs(values: &[f64]) -> Shares {
+    let n = values.len();
+    let most = ml_vector::largest_abs(&values);
+    let level = LEVEL * (n as% f64) * most;
+    let mut up = Pair { hi: 0.0, lo: 0.0 };
+    let mut down = Pair { hi: 0.0, lo: 0.0 };
+    let mut all = Pair { hi: 0.0, lo: 0.0 };
+    let mut positive = 0usize;
+    let mut negative = 0usize;
+    for i in 0..n {
+        let v = values[i];
+        accumulate(&mut all, f64_abs(v));
+        if v > level {
+            positive = positive +% 1;
+            accumulate(&mut up, v);
+        }
+        if v < -level {
+            negative = negative +% 1;
+            accumulate(&mut down, -v);
+        }
+    }
+    Shares {
+        positive: positive,
+        negative: negative,
+        up: total(up),
+        down: total(down),
+        all: total(all),
+    }
+}
+
+/// `out[k] = sqrt(values[k])`.
+fn lengths(values: &[f64], count: usize) -> Result<Vec<f64>, Error>
+    uses alloc
+{
+    let mut out = filled(count, 0.0)?;
+    for k in 0..count {
+        if k < values.len() && k < out.len() {
+            out[k] = f64_sqrt(values[k]);
+        }
+    }
+    Ok(out)
+}
+
+/// The share `part / all`, and 0 when there is nothing.
+fn share(part: f64, all: f64) -> f64 {
+    if all > 0.0 { part / all } else { 0.0 }
+}
+
+fn scaled(distances: &[f64], n: usize, axes: usize) -> Result<Classical, Error>
+    uses alloc
+{
+    // The largest distance becomes about 1, so that its square can be formed.
+    let exponent = table_exponent(&distances)?;
+    let mut d = ml_vec::copied::<f64>(&distances)?;
+    raise(&mut d, opposite(exponent));
+    let b = product_table(&d, n)?;
+    let mut e = decompose(&b)?;
+    let s = count_signs(&e.values);
+    let some = if axes == 0 { s.positive } else { least(axes, s.positive) };
+    let count = least(some, e.values.len());
+    let sizes = lengths(&e.values, count)?;
+    let mut points = block(&e.vectors, 0, 0, n, count)?;
+    scale_columns(&mut points, &sizes)?;
+    raise(&mut points.data, exponent);
+    let kept = sum(&e.values[0..count]);
+    raise(&mut e.values, exponent);
+    raise(&mut e.values, exponent);
+    if !all_finite(&e.values) {
+        return Err(Error::Domain);
+    }
+    let values = mem_replace(&mut e.values, vec_new());
+    Ok(
+        Classical {
+            points: points,
+            values: values,
+            positive: s.positive,
+            negative: s.negative,
+            negative_share: share(s.down, s.all),
+            fit: share(kept, s.all),
+            fit_positive: share(kept, s.up),
+            iterations: e.iterations,
+            converged: e.converged,
+        },
+    )
+}
+
+pub fn classical(distances: &[f64], n: usize, axes: usize) -> Result<Classical, Error> {
+    if distances.len() != pairs(n)? {
+        return Err(Error::Shape);
+    }
+    if !usable(&distances) {
+        return Err(Error::Domain);
+    }
+    let c = scaled(&distances, n, axes)?;
+    if c.values.len() != n || !is_valid(&c.points) || c.points.rows != n {
+        return Err(Error::Shape);
+    }
+    Ok(c)
+}
+
+/// The distances from row `i` to the rows after it.
+fn distances_from(x: &[f64], n: usize, cols: usize, i: usize, out: &mut [f64])
+    requires x.len() == n * cols && i < n && out.len() == n - i - 1
+    ensures out.len() == old(out).len()
+{
+    proof {
+        row_fits(i as int, n as int, cols as int);
+    }
+    for j in i + 1..n {
+        proof {
+            row_fits(j as int, n as int, cols as int);
+        }
+        out[j - i - 1] = f64_sqrt(
+            distance_squared(&x[i * cols..i * cols + cols], &x[j * cols..j * cols + cols]),
+        );
+    }
+}
+
+fn distances_all(x: &[f64], n: usize, cols: usize, out: &mut [f64])
+    requires x.len() == n * cols
+    ensures out.len() == old(out).len()
+{
+    let mut at = 0usize;
+    for i in 0..n
+        invariant at <= out.len()
+    {
+        let wide = n - i - 1;
+        if out.len() - at < wide {
+            return;
+        }
+        distances_from(&x, n, cols, i, &mut out[at..at + wide]);
+        at = at + wide;
+    }
+}
+
+pub fn distances_of(points: &Matrix) -> Result<Vec<f64>, Error> {
+    if !is_valid(&points) {
+        return Err(Error::Shape);
+    }
+    let exponent = table_exponent(&points.data)?;
+    let mut x = ml_vec::copied::<f64>(&points.data)?;
+    raise(&mut x, opposite(exponent));
+    let mut out = filled(pairs(points.rows)?, 0.0)?;
+    if x.len() != points.data.len() {
+        return Err(Error::Shape);
+    }
+    distances_all(&x, points.rows, points.cols, &mut out);
+    raise(&mut out, exponent);
+    Ok(out)
+}

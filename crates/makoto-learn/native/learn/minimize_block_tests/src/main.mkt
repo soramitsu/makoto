@@ -1,0 +1,425 @@
+mod cases_rules;
+mod cases_search;
+mod cases_units;
+mod learn_failure;
+mod learn_minimize_big_curve;
+mod learn_minimize_big_envelope;
+mod learn_minimize_big_int;
+mod learn_minimize_big_knots;
+mod learn_minimize_big_line;
+mod learn_minimize_big_shared;
+mod learn_minimize_big_solve;
+mod learn_minimize_big_system;
+mod learn_minimize_block;
+mod learn_minimize_block_consider;
+mod learn_minimize_block_costs;
+mod learn_minimize_block_cycles;
+mod learn_minimize_block_delayed;
+mod learn_minimize_block_early;
+mod learn_minimize_block_model;
+mod learn_minimize_block_number;
+mod learn_minimize_block_order;
+mod learn_minimize_block_projection;
+mod learn_minimize_block_regroup;
+mod learn_minimize_block_strategy;
+mod learn_minimize_block_table;
+mod learn_minimize_block_visited;
+mod learn_minimize_block_walsh;
+mod ml_atrig;
+mod ml_buffer;
+mod ml_check;
+mod ml_draw;
+mod ml_error;
+mod ml_exp;
+mod ml_files;
+mod ml_hyper;
+mod ml_log;
+mod ml_pow;
+mod ml_random;
+mod ml_real;
+mod ml_set;
+mod ml_sort;
+mod ml_sum;
+mod ml_text;
+mod ml_trig;
+mod ml_vec;
+
+use cases_rules::{ask, plan, sweep};
+use cases_search::{Found, chain, search, workload};
+use cases_units::{UNITS, unit};
+use learn_failure::{Failure, join, plain, put};
+use learn_minimize_big_shared::word;
+use learn_minimize_block::Blocks;
+use learn_minimize_block_number::{delta, magnitude, shifted, step_size};
+use learn_minimize_block_visited::{key, step_key};
+use ml_buffer::Buffer;
+use ml_check::Report;
+use ml_error::{Error, status};
+use ml_files::{argument, read_file};
+use ml_text::{Span, equal, inside, split};
+
+/// Run the ported unit tests. With a directory as argument 1, which `run_tests.py` puts at
+/// `target/test-output` of this package, also run the cases that the Rust harness recorded. With
+/// `--time` there and a count as argument 2, only run the workload of the speed comparison. With
+/// `--trace` there and the fields of a search as argument 2, print the digest after every
+/// measurement, for a comparison with `trace` of the harness.
+fn main() -> u8
+    uses io, env, fs, alloc
+{
+    let mut r = Report::new();
+    let first = argument(1);
+    let place: Vec<u8> = match first {
+        Ok(v) => v,
+        Err(_) => vec_new(),
+    };
+    let done = if equal(&place, "--time") {
+        timed()
+    } else if equal(&place, "--trace") {
+        traced()
+    } else {
+        all(&mut r, &place)
+    };
+    match done {
+        Ok(_) => r.finish(),
+        Err(f) => {
+            print_str("stopped by an error: ");
+            print_bytes(&f.text);
+            println();
+            status(f.kind)
+        }
+    }
+}
+
+fn all(r: &mut Report, place: &[u8]) -> Result<(), Failure>
+    uses io, fs, alloc
+{
+    for i in 0..UNITS {
+        let ran = unit(&mut r, i)?;
+        r.expect("the test exists", ran);
+    }
+    if place.len() > 0 {
+        let mut path: Vec<u8> = vec_new();
+        join(&mut path, &place)?;
+        join(&mut path, "/../../cases/cases.txt")?;
+        let file = read_file(&path);
+        match file {
+            Ok(text) => {
+                replay(&mut r, &text)?;
+            }
+            Err(e) => {
+                return Err(plain(e));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn second() -> Vec<u8>
+    uses env, alloc
+{
+    let given = argument(2);
+    match given {
+        Ok(v) => v,
+        Err(_) => vec_new(),
+    }
+}
+
+fn timed() -> Result<(), Failure>
+    uses io, env, alloc
+{
+    let text = second();
+    let n: u128 = number(&text);
+    let d: u64 = workload(n as% usize)?;
+    let mut b = Buffer::new();
+    b.hex(d, 16);
+    b.text("\n");
+    print_bytes(&b.data);
+    Ok(())
+}
+
+fn traced() -> Result<(), Failure>
+    uses io, env, alloc
+{
+    let text = second();
+    let f = fields(&text)?;
+    let _found = search(&f, true)?;
+    Ok(())
+}
+
+/// A hexadecimal number.
+fn number(s: &[u8]) -> u128 {
+    let mut n: u128 = 0;
+    for i in 0..s.len() {
+        let b: u8 = s[i];
+        let digit: u8 = if 48 <= b && b <= 57 {
+            b - 48
+        } else if 97 <= b && b <= 102 {
+            b - 87
+        } else {
+            0
+        };
+        n = n *% 16 +% (digit as u128);
+    }
+    n
+}
+
+/// Span `i`, or an empty one after the last.
+fn spot(s: &[u8], spans: &[Span], i: usize) -> Span
+    requires inside(spans@, s.len())
+    ensures result.start <= result.end && result.end <= s.len()
+{
+    if i < spans.len() { spans[i] } else { Span { start: 0, end: 0 } }
+}
+
+/// The numbers of a line that are separated by single spaces.
+fn fields(s: &[u8]) -> Result<Vec<u128>, Failure>
+    uses alloc
+{
+    let parts = split(&s, 32);
+    let spans: Vec<Span> = match parts {
+        Ok(v) => v,
+        Err(e) => {
+            return Err(plain(e));
+        }
+    };
+    let mut out: Vec<u128> = vec_new();
+    for i in 0..spans.len()
+        invariant inside(spans@, s.len())
+    {
+        let at: Span = spot(&s, &spans, i);
+        put(&mut out, number(&s[at.start..at.end]))?;
+    }
+    Ok(out)
+}
+
+fn nth(f: &[u128], i: usize) -> u128 {
+    if i < f.len() { f[i] } else { 0 }
+}
+
+/// How many cases of each kind there were, and how many agree.
+struct Tally {
+    seen: [usize; 7],
+    agreed: [usize; 7],
+    points: usize,
+}
+
+fn replay(r: &mut Report, text: &[u8]) -> Result<(), Failure>
+    uses io, alloc
+{
+    let lines = split(&text, 10);
+    let spans: Vec<Span> = match lines {
+        Ok(v) => v,
+        Err(e) => {
+            return Err(plain(e));
+        }
+    };
+    let mut t = Tally { seen: [0; 7], agreed: [0; 7], points: 0 };
+    for i in 0..spans.len()
+        invariant inside(spans@, text.len())
+    {
+        let at: Span = spot(&text, &spans, i);
+        if at.start < at.end {
+            judge(&mut t, &text[at.start..at.end])?;
+        }
+    }
+    let mut b = Buffer::new();
+    b.text("recorded cases that agree with Rust:\n");
+    let mut same: bool = true;
+    for k in 0..7usize {
+        name(&mut b, k);
+        b.uint(t.agreed[k] as u64);
+        b.text(" of ");
+        b.uint(t.seen[k] as u64);
+        b.text("\n");
+        if t.agreed[k] != t.seen[k] || t.seen[k] == 0 {
+            same = false;
+        }
+    }
+    b.text("measured points: ");
+    b.uint(t.points as u64);
+    b.text("\n");
+    print_bytes(&b.data);
+    r.expect("every recorded case agrees", same);
+    Ok(())
+}
+
+fn name(b: &mut Buffer, k: usize)
+    uses alloc
+{
+    if k == 0 {
+        b.text("  number ");
+    } else if k == 1 {
+        b.text("  grouped ");
+    } else if k == 2 {
+        b.text("  order ");
+    } else if k == 3 {
+        b.text("  rule ");
+    } else if k == 4 {
+        b.text("  bulk ");
+    } else if k == 5 {
+        b.text("  plan ");
+    } else {
+        b.text("  search ");
+    }
+}
+
+/// Read one line and compute its result again.
+fn judge(t: &mut Tally, s: &[u8]) -> Result<(), Failure>
+    uses io, alloc
+{
+    let f = fields(&s)?;
+    let first: u8 = if s.len() > 0 { s[0] } else { 0 };
+    let mut k: usize = 6;
+    let mut ok: bool = false;
+    if first == 110 {
+        k = 0;
+        ok = same_numbers(&f);
+    } else if first == 103 {
+        k = 1;
+        ok = same_key(&f)?;
+    } else if first == 111 {
+        k = 2;
+        ok = same_order(&f)?;
+    } else if first == 114 {
+        k = 3;
+        ok = same_rule(&f)?;
+    } else if first == 98 {
+        k = 4;
+        ok = same_bulk(&f)?;
+    } else if first == 112 {
+        k = 5;
+        ok = same_plan(&f)?;
+    } else {
+        let found = same_search(&f)?;
+        ok = found.keyed;
+        t.points = t.points +% found.evaluations;
+    }
+    if k < 7 {
+        t.seen[k] = t.seen[k] +% 1;
+        if ok {
+            t.agreed[k] = t.agreed[k] +% 1;
+        } else {
+            print_str("differs: ");
+            print_bytes(&s);
+            println();
+        }
+    }
+    Ok(())
+}
+
+/// `x y step`, then the bits of `magnitude(x)` and `delta(x, y)`, `shifted` up and down from the
+/// lesser number in a span as wide as the greater, and `step_size`. Every NaN has the same bits.
+fn same_numbers(f: &[u128]) -> bool {
+    let x: u128 = nth(&f, 1);
+    let y: u128 = nth(&f, 2);
+    let step = f64_from_bits(nth(&f, 3) as% u64);
+    let less: u128 = if x < y { x } else { y };
+    let more: u128 = if x < y { y } else { x };
+    f64_to_bits(magnitude(x)) as u128 == nth(&f, 4)
+        && f64_to_bits(delta(x, y)) as u128 == nth(&f, 5)
+        && shifted(less, more, step) == nth(&f, 6)
+        && shifted(less, more, -step) == nth(&f, 7)
+        && step_size(step) == nth(&f, 8)
+}
+
+/// `d max key`: the key of a center with every third coordinate at the span.
+fn same_key(f: &[u128]) -> Result<bool, Failure>
+    uses alloc
+{
+    let d: usize = nth(&f, 1) as% usize;
+    let m: u128 = nth(&f, 2);
+    let mut state: u64 = d as u64;
+    let mut x: Vec<u128> = vec_new();
+    for j in 0..d {
+        let v: u128 = word(&mut state);
+        put(&mut x, if j % 3 == 0 || v > m { m } else { v })?;
+    }
+    let bound: Option<u128> = if m == u128::MAX { None } else { Some(m) };
+    Ok(step_key(&x, bound) == nth(&f, 3) && key(&x) == nth(&f, 3))
+}
+
+/// `d state`, then the digest of the first order and the state after it.
+fn same_order(f: &[u128]) -> Result<bool, Failure>
+    uses alloc
+{
+    let d: usize = nth(&f, 1) as% usize;
+    let mut state: u64 = nth(&f, 2) as% u64;
+    let mut none: Vec<usize> = vec_new();
+    let made_up = Blocks::new(&mut none, d, true);
+    match made_up {
+        None => Ok(false),
+        Some(b) => {
+            let mut blocks: Blocks = b;
+            blocks.begin(0, 3, &mut state, d)?;
+            let mut digest: u64 = 0;
+            for i in 0..blocks.axes.len() {
+                digest = chain(digest, blocks.axes[i] as u64);
+            }
+            Ok(digest as u128 == nth(&f, 3) && state as u128 == nth(&f, 4))
+        }
+    }
+}
+
+fn same_rule(f: &[u128]) -> Result<bool, Failure>
+    uses alloc
+{
+    let a = ask(nth(&f, 1) as% usize, nth(&f, 2) as% u64)?;
+    let mut same: bool = true;
+    for i in 0..7usize {
+        if a[i] as u128 != nth(&f, i + 3) {
+            same = false;
+        }
+    }
+    Ok(same)
+}
+
+/// The seven answers, the digest of the sweep, and then the fields of the plan.
+fn same_plan(f: &[u128]) -> Result<bool, Failure>
+    uses alloc
+{
+    let mut p: Vec<u64> = vec_new();
+    for i in 0..f.len() {
+        if i >= 9 {
+            put(&mut p, f[i] as% u64)?;
+        }
+    }
+    let a = plan(&p)?;
+    let mut same: bool = true;
+    for i in 0..7usize {
+        if a[i] as u128 != nth(&f, i + 1) {
+            same = false;
+        }
+    }
+    let d: u64 = sweep(&p)?;
+    Ok(same && d as u128 == nth(&f, 8))
+}
+
+/// `rule count digest`: the answers for the seeds below `count`.
+fn same_bulk(f: &[u128]) -> Result<bool, Failure>
+    uses alloc
+{
+    let mut d: u64 = 0;
+    for seed in 0..(nth(&f, 2) as% u64) {
+        let a = ask(nth(&f, 1) as% usize, seed)?;
+        for i in 0..7usize {
+            d = chain(d, a[i]);
+        }
+    }
+    Ok(d as u128 == nth(&f, 3))
+}
+
+/// Eleven fields, then the number of measurements, the least cost and the digest. In the answer,
+/// `keyed` tells whether everything agrees.
+fn same_search(f: &[u128]) -> Result<Found, Failure>
+    uses io, alloc
+{
+    if f.len() < 15 {
+        return Err(plain(Error::Domain));
+    }
+    let mut found: Found = search(&f[1..12], false)?;
+    found.keyed = found.keyed
+        && found.evaluations as u128 == f[12]
+        && found.value == f[13]
+        && found.digest as u128 == f[14];
+    Ok(found)
+}

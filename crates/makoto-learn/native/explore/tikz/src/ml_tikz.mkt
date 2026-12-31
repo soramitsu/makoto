@@ -1,0 +1,183 @@
+use ml_buffer::Buffer;
+use ml_float_format::coordinate;
+use ml_scene::{Page, play};
+use ml_text::{is_digit, is_letter};
+use ml_tikz_fonts::{Shelf, put_definitions, put_families, shelf};
+use ml_tikz_prolog::{put_opening, put_prolog};
+use ml_tikz_room::rooms;
+use ml_tikz_writer::{Choice, Writer, blank};
+use ml_vec::copied;
+
+/// The words above which the shapes of a figure go into batches. Below, the file stays simpler.
+const PLAIN: u64 = 1000000;
+
+pub fn options() -> Result<Options, Error> {
+    let name = copied::<u8>("figure")?;
+    Ok(
+        Options {
+            places: 3,
+            name: name,
+            folder: vec_new(),
+            fit: true,
+            document_sizes: false,
+            raw: false,
+            postscript: false,
+            heavy: false,
+            level: Level::Default,
+        },
+    )
+}
+
+pub fn write(scene: &Scene, options: &Options) -> Result<Files, Error> {
+    let none: Vec<Loaded> = vec_new();
+    write_in(&scene, &none, &options)
+}
+
+pub fn write_in(scene: &Scene, fonts: &[Loaded], options: &Options) -> Result<Files, Error> {
+    let none: [u8; 0] = [];
+    made(&scene, &fonts, &none, false, &options)
+}
+
+pub fn document(scene: &Scene, preamble: &[u8], options: &Options) -> Result<Files, Error> {
+    let none: Vec<Loaded> = vec_new();
+    document_in(&scene, &none, &preamble, &options)
+}
+
+pub fn document_in(scene: &Scene, fonts: &[Loaded], preamble: &[u8], options: &Options) -> Result<
+    Files,
+    Error,
+> {
+    made(&scene, &fonts, &preamble, true, &options)
+}
+
+pub fn font_lines(fonts: &[Loaded]) -> Result<Vec<u8>, Error> {
+    if fonts.len() == 0 {
+        return Ok(vec_new());
+    }
+    definitions(&fonts)
+}
+
+fn definitions(fonts: &[Loaded]) -> Result<Vec<u8>, Error>
+    uses alloc
+{
+    let s = shelf(&fonts)?;
+    let mut b = Buffer::new();
+    put_definitions(&mut b, &fonts, &s);
+    b.finish()
+}
+
+fn made(scene: &Scene, fonts: &[Loaded], preamble: &[u8], alone: bool, options: &Options) -> Result<
+    Files,
+    Error,
+>
+    uses alloc
+{
+    check_folder(&options.folder)?;
+    let mut w = drawn(&scene, shelf(&fonts)?, &options, false)?;
+    if w.strange {
+        return Err(Error::Domain);
+    }
+    if w.canvas.parts.words > PLAIN {
+        w = drawn(&scene, shelf(&fonts)?, &options, true)?;
+    }
+    let mut families = Buffer::new();
+    let known = shelf(&fonts)?;
+    put_families(&mut families, &fonts, &known, &w.used);
+    if families.full {
+        return Err(Error::Memory);
+    }
+    if w.far {
+        return Err(Error::Limit);
+    }
+    if w.canvas.parts.most > MEMORY && !options.heavy {
+        return Err(Error::Limit);
+    }
+    let page = scene.page();
+    let mut b = Buffer::new();
+    if alone {
+        put_opening(&mut b, &preamble, page.width, page.height);
+    }
+    put_prolog(
+        &mut b,
+        &w.canvas.parts,
+        page.width,
+        page.height,
+        &w.title,
+        &w.about,
+        &families.data,
+        &options.folder,
+    );
+    b.text("\\begin{pgfpicture}\\pgfpathrectangle{\\pgfpointorigin}{\\pgfqpoint{");
+    coordinate(&mut b, f64_to_bits(page.width), 5);
+    b.text("bp}{");
+    coordinate(&mut b, f64_to_bits(page.height), 5);
+    b.text("bp}}\n\\pgfusepath{use as bounding box}\n");
+    b.text(&w.canvas.out.data);
+    b.text("\\end{pgfpicture}\\endgroup");
+    if alone {
+        b.text("\n\\end{document}\n");
+    } else {
+        // The end of this line must not become a space behind the figure.
+        b.text("\\endinput\n");
+    }
+    if w.canvas.out.full {
+        return Err(Error::Memory);
+    }
+    let text = b.finish()?;
+    let pictures = mem_replace(&mut w.pictures, vec_new());
+    let lost = mem_replace(&mut w.lost, vec_new());
+    let named = mem_replace(&mut w.named, vec_new());
+    Ok(
+        Files {
+            text: text,
+            pictures: pictures,
+            lost: lost,
+            named: named,
+            pdftex: w.canvas.parts.most,
+            xetex: w.canvas.parts.words,
+        },
+    )
+}
+
+fn drawn(scene: &Scene, fonts: Shelf, options: &Options, batches: bool) -> Result<Writer, Error>
+    uses alloc
+{
+    let choice = Choice {
+        places: options.places,
+        level: options.level,
+        fit: options.fit,
+        document_sizes: options.document_sizes,
+        raw: options.raw,
+        postscript: options.postscript,
+        batches: batches,
+    };
+    let room = rooms(&scene)?;
+    let name = plain_name(&options.name)?;
+    let mut w = blank(&choice, name, room, fonts);
+    play(&scene, &mut w)?;
+    Ok(w)
+}
+
+/// A name of characters that every system and LaTeX take as they are.
+fn plain_name(name: &[u8]) -> Result<Vec<u8>, Error>
+    uses alloc
+{
+    let mut b = Buffer::new();
+    for i in 0..name.len() {
+        let c = name[i];
+        b.byte(if is_letter(c) || is_digit(c) { c } else { 45 });
+    }
+    b.finish()
+}
+
+/// LaTeX would read some characters in the name of a directory as commands.
+fn check_folder(folder: &[u8]) -> Result<(), Error> {
+    for i in 0..folder.len() {
+        let c = folder[i];
+        let special = c == 34 || c == 35 || c == 36 || c == 37 || c == 38 || c == 92 || c == 94;
+        if c < 32 || c > 122 || special {
+            return Err(Error::Format(i));
+        }
+    }
+    Ok(())
+}

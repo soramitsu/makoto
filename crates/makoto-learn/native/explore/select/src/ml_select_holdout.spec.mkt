@@ -1,0 +1,73 @@
+use ml_error::Error;
+use ml_random::Rng;
+use ml_select::{Split, clean};
+
+/// One division into training and test rows.
+
+/// The number of rows closest to the share `share` of `rows`, with halves up, but at least 1 and
+/// at most `rows - 1`, so that both sides of a division get a row. 0 when that is impossible or
+/// the share is a NaN.
+pub fn share_of(rows: usize, share: f64) -> usize
+    ensures rows >= 2 ==> result < rows
+    ensures rows < 2 ==> result == 0;
+
+/// `test` rows chosen at random to test on, and all others to learn from. Every choice is equally
+/// likely. `Error::Domain` when one of the lists would be empty.
+pub fn holdout(rows: usize, test: usize, r: &mut Rng) -> Result<Split, Error>
+    uses alloc
+    ensures match result {
+        Ok(s) => clean(s, rows as int),
+        Err(_) => true,
+    }
+    ensures match result {
+        Ok(s) => s.test.len() == test,
+        Err(_) => true,
+    }
+    ensures match result {
+        Ok(s) => s.train.len() + s.test.len() == rows,
+        Err(_) => true,
+    };
+
+example holdout(
+    2,
+    1,
+    Rng { a: 2, b: 2, c: 3, d: 4 } => Rng { a: 4, b: 3, c: 262145, d: 211106232532992 },
+) == Ok(Split { train: [0], test: [1] });
+example holdout(
+    2,
+    1,
+    Rng { a: 2, b: 2, c: 3, d: 4 } => Rng { a: 4, b: 3, c: 262145, d: 211106232532992 },
+) != Ok(Split { train: [0], test: [0] });
+
+/// `test` rows to test on with nearly the same share of every class. A class with `m` of `n` rows
+/// gets `m test / n` test rows, rounded down or up. Within a class every choice is equally likely.
+/// `classes[i]` is the class of row `i`, any number. `Error::Domain` when one of the lists would be
+/// empty.
+///
+/// The rows are put into random order and sorted by class without changing the order within one.
+/// The row at place `j` is a test row when `floor((j + 1) test / n) > floor(j test / n)`.
+pub fn stratified_holdout(classes: &[usize], test: usize, r: &mut Rng) -> Result<Split, Error>
+    uses alloc
+    ensures match result {
+        Ok(s) => clean(s, classes.len()),
+        Err(_) => true,
+    }
+    ensures match result {
+        Ok(s) => s.test.len() == test,
+        Err(_) => true,
+    }
+    ensures match result {
+        Ok(s) => s.train.len() + s.test.len() == classes.len(),
+        Err(_) => true,
+    };
+
+example stratified_holdout(
+    [7, 7],
+    1,
+    Rng { a: 2, b: 2, c: 3, d: 4 } => Rng { a: 4, b: 3, c: 262145, d: 211106232532992 },
+) == Ok(Split { train: [1], test: [0] });
+example stratified_holdout(
+    [7, 7],
+    1,
+    Rng { a: 2, b: 2, c: 3, d: 4 } => Rng { a: 4, b: 3, c: 262145, d: 211106232532992 },
+) != Ok(Split { train: [1], test: [1] });

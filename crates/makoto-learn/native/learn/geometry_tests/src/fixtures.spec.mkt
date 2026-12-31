@@ -1,0 +1,152 @@
+use learn_emit::Expression;
+use learn_failure::{Failure, silent};
+use learn_model::Model;
+use learn_sample::{Bounds, Sample};
+use ml_error::Error;
+
+/// A teacher that reads its answers from a table with `width` values per row, and keeps the
+/// positions it was asked for.
+pub struct Table {
+    pub width: usize,
+    pub cells: Vec<i64>,
+    pub called: Vec<usize>,
+}
+
+example Table::measure(
+    Table { width: 1, cells: [5, 6], called: [] } => Table { width: 1, cells: [5, 6], called: [1] },
+    1,
+) == Ok([6]);
+example Table::measure(
+    Table { width: 1, cells: [5, 6], called: [] } => Table { width: 1, cells: [5, 6], called: [1] },
+    1,
+) != Err(Failure { kind: Error::Memory, text: [65] });
+
+/// A table with one value per row.
+pub fn table(values: &[i64]) -> Result<Table, Failure>
+    uses alloc
+    ensures match result {
+        Ok(t) => t.called.len() == 0,
+        Err(_) => true,
+    };
+
+example table([5, 6]) == Ok(Table { width: 1, cells: [5, 6], called: [] });
+example table([5, 6]) != Ok(Table { width: 1, cells: [5, 6], called: [0] });
+
+/// Whether no position comes twice.
+pub fn distinct(called: &[usize]) -> bool
+    ensures called.len() == 0 ==> result;
+
+example distinct([3, 1, 2]) == true;
+example distinct([]) != false;
+
+/// The range of a byte.
+pub fn byte() -> Bounds
+    ensures result.min == 0 && result.max == 255;
+
+example byte() == Bounds { min: 0, max: 255 };
+example byte() != Bounds { min: 0, max: 256 };
+
+/// The magnitude of a number.
+pub fn magnitude(n: i64) -> i64
+    ensures n == 0 ==> result == 0;
+
+example magnitude(-3) == 3;
+example magnitude(0) != 1;
+
+/// A row of two cells.
+pub fn point(a: i64, b: i64) -> Result<Vec<i64>, Failure>
+    uses alloc
+    ensures match result {
+        Ok(_) => true,
+        Err(e) => silent(e),
+    };
+
+example point(1, 2) == Ok([1, 2]);
+example point(1, 2) != Err(Failure { kind: Error::Memory, text: [65] });
+
+/// The points of a square with `side` values from 0 up in each direction, row by row.
+pub fn grid(side: i64) -> Result<Vec<Vec<i64>>, Failure>
+    uses alloc
+    ensures match result {
+        Ok(_) => true,
+        Err(e) => silent(e),
+    };
+
+example grid(2) == Ok([[0, 0], [0, 1], [1, 0], [1, 1]]);
+example grid(2) != Err(Failure { kind: Error::Memory, text: [65] });
+
+/// The names `a` and `b`.
+pub fn names() -> Result<Vec<Vec<u8>>, Failure>
+    uses alloc
+    ensures match result {
+        Ok(_) => true,
+        Err(e) => silent(e),
+    };
+
+example names() == Ok([[97], [98]]);
+example names() != Err(Failure { kind: Error::Memory, text: [65] });
+
+/// Whether `part` occurs in `source`. False for an empty source.
+pub fn contains(source: &[u8], part: &[u8]) -> bool
+    ensures source.len() == 0 ==> !result;
+
+example contains("abc", "bc") == true;
+example contains("", "a") != true;
+
+/// The queried rows with the labels that came back.
+pub fn answered(pool: &[Vec<i64>], t: &learn_geometry::Trace) -> Result<Vec<Sample>, Failure>
+    uses alloc
+    ensures match result {
+        Ok(_) => true,
+        Err(e) => silent(e),
+    };
+
+example answered([[1], [2]], learn_geometry::Trace { indices: [1], labels: [[7]] }) == Ok(
+    [Sample { x: [2], y: 7 }],
+);
+example answered([], learn_geometry::Trace { indices: [], labels: [] }) != Err(
+    Failure { kind: Error::Memory, text: [65] },
+);
+
+/// Whether the model gives every row of a pool its value.
+pub fn covers(m: &Model, pool: &[Vec<i64>], labels: &[i64], output: Bounds) -> Result<bool, Failure>
+    uses alloc
+    ensures labels.len() != pool.len()
+        ==> match result {
+            Ok(y) => !y,
+            Err(_) => false,
+        };
+
+example covers(Model::Constant(3), [[1], [2]], [3, 3], Bounds { min: 0, max: 9 }) == Ok(true);
+example covers(Model::Constant(3), [], [3], Bounds { min: 0, max: 9 }) != Ok(true);
+
+/// Whether two lists of positions are equal.
+pub fn same_calls(a: &[usize], b: &[usize]) -> bool
+    ensures result ==> a.len() == b.len();
+
+example same_calls([1, 2], [1, 2]) == true;
+example same_calls([1], []) != true;
+
+/// Whether the first queries of `b` are those of `a`, with the same labels.
+pub fn prefix(a: &learn_geometry::Trace, b: &learn_geometry::Trace) -> bool
+    ensures result ==> a.indices.len() <= b.indices.len();
+
+example prefix(
+    learn_geometry::Trace { indices: [1], labels: [[7]] },
+    learn_geometry::Trace { indices: [1, 2], labels: [[7], [8]] },
+) == true;
+example prefix(
+    learn_geometry::Trace { indices: [1], labels: [] },
+    learn_geometry::Trace { indices: [], labels: [] },
+) != true;
+
+/// Whether a model has no source.
+pub fn is_none(code: &Option<Expression>) -> bool
+    ensures result
+        == match code {
+            Some(_) => false,
+            None => true,
+        };
+
+example is_none(None) == true;
+example is_none(Some(Expression { statements: [], value: [], cost: 0 })) != true;

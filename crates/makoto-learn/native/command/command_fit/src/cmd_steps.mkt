@@ -1,0 +1,162 @@
+use cmd_host::{broken, built, finish, format, refuse};
+use cmd_numeric::source;
+use cmd_value::{put_key, put_text, put_uint};
+use learn_failure::described;
+use ml_text::{find, is_space};
+use ml_vec::copied;
+
+pub fn fail(message: &[u8]) -> Result<(), Error> {
+    let told = refuse(&message);
+    match told {
+        Ok(_) => {
+            return finish(Class::Failure);
+        }
+        Err(e) => {
+            if e == Error::Memory {
+                return Err(Error::Memory);
+            }
+            return Err(Error::Io(-5));
+        }
+    }
+}
+
+pub fn say(message: Buffer) -> Result<(), Error> {
+    let done = built(message);
+    match done {
+        Ok(s) => fail(&s),
+        Err(e) => Err(broken(e)),
+    }
+}
+
+pub fn stop(f: Failure) -> Result<(), Error> {
+    if f.kind == Error::Memory {
+        return Err(Error::Memory);
+    }
+    if f.text.len() == 0 {
+        refuse("the fit met data that it cannot have")?;
+        return finish(Class::Infrastructure);
+    }
+    fail(&f.text)
+}
+
+pub fn reason(why: Buffer) -> Failure {
+    let kind = if why.full { Error::Memory } else { Error::Domain };
+    described(kind, why)
+}
+
+pub fn own_name(target: &[u8]) -> usize {
+    let mut i: usize = target.len();
+    while i > 0
+        invariant i <= target.len()
+        decreases i
+    {
+        if target[i - 1] == 58 {
+            return i;
+        }
+        i -= 1;
+    }
+    0
+}
+
+/// The part of `s` from the first brace to the last character that is no space.
+fn cut(s: &[u8]) -> Result<Vec<u8>, Error>
+    uses alloc
+{
+    let from = find(&s, 123, 0);
+    let mut to: usize = s.len();
+    while to > from
+        invariant from <= to && to <= s.len()
+        decreases to
+    {
+        if !is_space(s[to - 1]) {
+            break;
+        }
+        to -= 1;
+    }
+    copied::<u8>(&s[from..to])
+}
+
+pub fn body(s: &Shape, searches: &[Search], ranks: &[usize], lead: &Option<Lead>) -> Result<
+    Body,
+    Error,
+> {
+    let mut why = Buffer::new();
+    let made = source(&s, &searches, &ranks, &lead, &mut why);
+    let mut code = match made {
+        Some(x) => x,
+        None => {
+            return Ok(Body::Bad(reason(why)));
+        }
+    };
+    if code.done {
+        let text = mem_replace(&mut code.text, vec_new());
+        return Ok(Body::Text(text));
+    }
+    return formatted(&code.text, "could not format the model");
+}
+
+pub fn formatted(code: &[u8], fault: &[u8]) -> Result<Body, Error> {
+    let made = format(&code);
+    let usual = match made {
+        Ok(x) => x,
+        Err(e) => {
+            if e == Error::Memory {
+                return Err(Error::Memory);
+            }
+            return Err(Error::Io(-5));
+        }
+    };
+    match usual {
+        Some(x) => {
+            let own = cut(&x);
+            match own {
+                Ok(v) => {
+                    return Ok(Body::Text(v));
+                }
+                Err(e) => {
+                    if e == Error::Memory {
+                        return Err(Error::Memory);
+                    }
+                    return Err(Error::Io(-5));
+                }
+            }
+        }
+        None => {
+            let mut b = Buffer::new();
+            b.text(&fault);
+            return Ok(Body::Bad(described(Error::Domain, b)));
+        }
+    }
+}
+
+pub fn window(cells: &[i64], from: usize, to: usize, width: usize) -> Result<Vec<i64>, Error> {
+    let start = from *% width;
+    let end = to *% width;
+    if start > end || end > cells.len() {
+        return Ok(vec_new());
+    }
+    let made = copied::<i64>(&cells[start..end]);
+    match made {
+        Ok(v) => {
+            if v.len() <= cells.len() {
+                return Ok(v);
+            }
+            return Ok(vec_new());
+        }
+        Err(_) => {
+            return Err(Error::Memory);
+        }
+    }
+}
+
+pub fn put_count(b: &mut Buffer, key: &[u8], n: u64) {
+    put_key(&mut b, &key);
+    put_uint(&mut b, n);
+}
+
+pub fn put_built(from: &Buffer, b: &mut Buffer) {
+    put_text(&mut b, &from.data);
+    if from.full {
+        b.full = true;
+    }
+}

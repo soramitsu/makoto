@@ -1,0 +1,1349 @@
+use cases_machine::{Listed, Machine, Task, low_word, machine, mixed, summary};
+use learn_failure::{closed, join, plain, put};
+use learn_minimize_big::Search;
+use learn_minimize_big_int::{bits, equal, nth, pow2};
+use learn_minimize_big_pool::{Candidates, Distance, compare};
+use learn_minimize_big_run::inside;
+use learn_minimize_big_shared::Stop;
+use learn_minimize_big_types::{Bound, Minimum, Observation};
+use ml_buffer::Buffer;
+
+pub fn unit(r: &mut Report, i: usize) -> Result<bool, Failure> {
+    if i >= UNITS {
+        return Ok(false);
+    }
+    if i < 14 {
+        early(&mut r, i)?;
+    } else {
+        late(&mut r, i)?;
+    }
+    Ok(true)
+}
+
+fn early(r: &mut Report, i: usize) -> Result<(), Failure>
+    uses io, alloc
+{
+    if i == 0 {
+        exact_costs(&mut r)
+    } else if i == 1 {
+        open_intervals(&mut r)
+    } else if i == 2 {
+        negative_outputs(&mut r)
+    } else if i == 3 {
+        mixed_domains(&mut r)
+    } else if i == 4 {
+        finite_products(&mut r)
+    } else if i == 5 {
+        colliding_features(&mut r)
+    } else if i == 6 {
+        invalid_domains(&mut r)
+    } else if i == 7 {
+        exhausted_slices(&mut r)
+    } else if i == 8 {
+        flat_slices(&mut r)
+    } else if i == 9 {
+        mixed_widths(&mut r)
+    } else if i == 10 {
+        small_boxes(&mut r)
+    } else if i == 11 {
+        unknown_floors(&mut r)
+    } else if i == 12 {
+        cross_terms(&mut r)
+    } else {
+        sharp_ridges(&mut r)
+    }
+}
+
+fn late(r: &mut Report, i: usize) -> Result<(), Failure>
+    uses io, alloc
+{
+    if i == 14 {
+        bounds_hold(&mut r)
+    } else if i == 15 {
+        endless_descents(&mut r)
+    } else if i == 16 {
+        growing_scales(&mut r)
+    } else if i == 17 {
+        resumed_search(&mut r)
+    } else if i == 18 {
+        changed_domain(&mut r)
+    } else if i == 19 {
+        bad_prior(&mut r)
+    } else if i == 20 {
+        guides(&mut r)
+    } else if i == 21 {
+        single_feature(&mut r)
+    } else if i == 22 {
+        resumed_pool(&mut r)
+    } else if i == 23 {
+        new_question(&mut r)
+    } else if i == 24 {
+        followed_ridge(&mut r)
+    } else if i == 25 {
+        kinks(&mut r)
+    } else if i == 26 {
+        rounded_costs(&mut r)
+    } else {
+        fine_texture(&mut r)
+    }
+}
+
+// Running a search.
+
+fn sides(s: &[Bound]) -> Result<Vec<Bound>, Failure>
+    uses alloc
+{
+    let mut out: Vec<Bound> = vec_new();
+    for i in 0..s.len() {
+        put(&mut out, s[i])?;
+    }
+    Ok(out)
+}
+
+/// `n` equal intervals.
+fn cube(n: usize, side: Bound) -> Result<Vec<Bound>, Failure>
+    uses alloc
+{
+    let mut out: Vec<Bound> = vec_new();
+    for i in 0..n {
+        put(&mut out, side)?;
+    }
+    Ok(out)
+}
+
+/// A search over these bounds.
+fn over(bounds: &[Bound], budget: usize) -> Result<Search, Failure>
+    uses alloc
+{
+    let own = sides(&bounds)?;
+    Ok(Search::new(own, budget))
+}
+
+fn list(s: &[BigInt]) -> Result<Vec<BigInt>, Failure>
+    uses alloc
+{
+    let mut out: Vec<BigInt> = vec_new();
+    join(&mut out, &s)?;
+    Ok(out)
+}
+
+fn text(s: &[u8]) -> Result<Vec<u8>, Failure>
+    uses alloc
+{
+    let mut out: Vec<u8> = vec_new();
+    join(&mut out, &s)?;
+    Ok(out)
+}
+
+fn one(x: BigInt) -> Result<Vec<BigInt>, Failure>
+    uses alloc
+{
+    let mut out: Vec<BigInt> = vec_new();
+    put(&mut out, x)?;
+    Ok(out)
+}
+
+/// The measurements of a machine that a search leaves behind.
+fn measurements(m: Option<Machine>) -> usize {
+    match m {
+        Some(v) => v.trace.len(),
+        None => 0,
+    }
+}
+
+/// Run a search on programs. An empty guide is none.
+fn go(s: Search, code: &[u8], guide: &[u8], consts: &[BigInt], calls: &mut usize) -> Result<
+    Minimum,
+    Failure,
+>
+    uses io, alloc
+{
+    let mut plan: Search = s;
+    plan.guide = guide.len() > 0;
+    let own = list(&consts)?;
+    let m = machine(&code, &guide, own)?;
+    let mut o: Task = Task { m: Some(m) };
+    let end = learn_minimize_big::run(plan, &mut o);
+    let after = mem_replace(&mut o.m, None);
+    calls = measurements(after);
+    end
+}
+
+/// `go` for a list of rows.
+fn pick(
+    s: Candidates,
+    rows: &[Vec<BigInt>],
+    code: &[u8],
+    guide: &[u8],
+    consts: &[BigInt],
+    calls: &mut usize,
+) -> Result<Minimum, Failure>
+    uses io, alloc
+{
+    let mut plan: Candidates = s;
+    plan.guide = guide.len() > 0;
+    let own = list(&consts)?;
+    let mut m = machine(&code, &guide, own)?;
+    for i in 0..rows.len() {
+        let row = list(&rows[i])?;
+        put(&mut m.rows, row)?;
+    }
+    let mut o: Listed = Listed { m: Some(m) };
+    let end = learn_minimize_big_pool::run(plan, &rows, &mut o);
+    let after = mem_replace(&mut o.m, None);
+    calls = measurements(after);
+    end
+}
+
+// Looking at a result.
+
+/// The lowest value measured.
+fn low(m: &Minimum) -> BigInt {
+    if m.best < m.observations.len() { m.observations[m.best].value } else { 0 }
+}
+
+/// Whether `x` is the input of the lowest value.
+fn won(m: &Minimum, x: &[BigInt]) -> bool {
+    m.best < m.observations.len() && equal(&m.observations[m.best].input, &x)
+}
+
+fn won_at(m: &Minimum, x: BigInt) -> bool {
+    m.best < m.observations.len()
+        && m.observations[m.best].input.len() == 1
+        && nth(&m.observations[m.best].input, 0) == x
+}
+
+fn is_stop(m: &Minimum, s: Stop) -> bool {
+    m.stop == s
+}
+
+/// No input twice, none outside the bounds, and one call for each new observation.
+fn clean(m: &Minimum, bounds: &[Bound], calls: usize) -> bool {
+    if calls +% m.reused != m.observations.len() {
+        return false;
+    }
+    for i in 0..m.observations.len() {
+        if !inside(&bounds, &m.observations[i].input) {
+            return false;
+        }
+        for j in 0..i {
+            if equal(&m.observations[i].input, &m.observations[j].input) {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+/// No candidate twice, none outside the list, and one call for each new observation.
+fn chosen_once(m: &Minimum, rows: usize, calls: usize) -> bool {
+    if calls +% m.reused != m.observations.len() {
+        return false;
+    }
+    for i in 0..m.observations.len() {
+        let known: bool = match m.observations[i].index {
+            Some(k) => k < rows,
+            None => false,
+        };
+        if !known {
+            return false;
+        }
+        for j in 0..i {
+            if m.observations[i].index == m.observations[j].index {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+/// Whether the first `n` observations are equal.
+fn same_start(a: &[Observation], b: &[Observation], n: usize) -> bool {
+    if a.len() < n || b.len() < n {
+        return false;
+    }
+    for i in 0..n {
+        if i >= a.len() || i >= b.len() {
+            return false;
+        }
+        let equal: bool = equal(&a[i].input, &b[i].input) && a[i].value == b[i].value;
+        if !equal || a[i].index != b[i].index {
+            return false;
+        }
+    }
+    true
+}
+
+fn same_observations(a: &Minimum, b: &Minimum) -> bool {
+    a.observations.len() == b.observations.len()
+        && same_start(&a.observations, &b.observations, a.observations.len())
+}
+
+/// The steps and the coordinates of the evidence for an endless descent, empty without any.
+fn descent(m: &Minimum) -> Result<Vec<usize>, Failure>
+    uses alloc
+{
+    let mut out: Vec<usize> = vec_new();
+    match m.descent {
+        Some(d) => {
+            put(&mut out, d.steps)?;
+            for i in 0..d.axes.len() {
+                put(&mut out, d.axes[i])?;
+            }
+        }
+        None => {}
+    }
+    Ok(out)
+}
+
+fn same_descent(a: &Minimum, b: &Minimum) -> Result<bool, Failure>
+    uses alloc
+{
+    let x = descent(&a)?;
+    let y = descent(&b)?;
+    if x.len() != y.len() {
+        return Ok(false);
+    }
+    for i in 0..x.len() {
+        if i < x.len() && i < y.len() && x[i] != y[i] {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+/// The first `n` observations as earlier measurements.
+fn saved(m: &Minimum, n: usize) -> Result<Vec<(Vec<BigInt>, BigInt)>, Failure>
+    uses alloc
+{
+    let mut out: Vec<(Vec<BigInt>, BigInt)> = vec_new();
+    for i in 0..m.observations.len() {
+        if i < n {
+            let x = list(&m.observations[i].input)?;
+            put(&mut out, (x, m.observations[i].value))?;
+        }
+    }
+    Ok(out)
+}
+
+// Building programs.
+
+/// `x[j]` minus its center, which is `c0` for even `j` and `-c0` for odd ones.
+fn part(b: &mut Buffer, j: usize)
+    uses alloc
+{
+    b.text("x");
+    b.uint(j as u64);
+    b.text(" c0 ");
+    if j % 2 == 0 {
+        b.byte(45);
+    } else {
+        b.byte(43);
+    }
+}
+
+/// The sum of the squares and the square of the sum of `d` parts, and then `rest`.
+fn tilted(d: usize, rest: &[u8]) -> Result<Vec<u8>, Failure>
+    uses alloc
+{
+    let mut b = Buffer::new();
+    for j in 0..d {
+        part(&mut b, j);
+        b.text(" dup * ");
+        if j > 0 {
+            b.text("+ ");
+        }
+    }
+    for j in 0..d {
+        part(&mut b, j);
+        b.text(" ");
+        if j > 0 {
+            b.text("+ ");
+        }
+    }
+    b.text("dup * +");
+    b.text(&rest);
+    closed(b)
+}
+
+// The tests.
+
+fn exact_costs(r: &mut Report) -> Result<(), Failure>
+    uses io, alloc
+{
+    let offset: BigInt = pow2(2048);
+    let lo: BigInt = -pow2(512);
+    let hi: BigInt = pow2(640);
+    let centers: [BigInt; 4] = [lo + 1, -pow2(255) + 7, pow2(621) - 89, hi - 1];
+    let bounds: [Bound; 1] = [(Some(lo), Some(hi))];
+    let mut good: bool = true;
+    for i in 0..4usize {
+        let consts: [BigInt; 2] = [centers[i], offset];
+        let mut s = over(&bounds, 4)?;
+        s.target = Some(offset);
+        let mut calls: usize = 0;
+        let m = go(s, "c1 x0 c0 - abs k7 * +", "", &consts, &mut calls)?;
+        good = good && is_stop(&m, Stop::Target) && won_at(&m, centers[i]) && low(&m) == offset;
+    }
+    r.expect("exact_costs_and_locations_across_wide_boxes", good);
+    Ok(())
+}
+
+fn open_intervals(r: &mut Report) -> Result<(), Failure>
+    uses io, alloc
+{
+    let center: BigInt = pow2(301) + 123;
+    let domains: [Bound; 3] = [(None, None), (Some(0), None), (None, Some(0))];
+    let goals: [BigInt; 3] = [-center, center, -center];
+    let mut good: bool = true;
+    for i in 0..3usize {
+        for square in 0..2usize {
+            let bounds: [Bound; 1] = [domains[i]];
+            let consts: [BigInt; 1] = [goals[i]];
+            let mut s = over(&bounds, 5)?;
+            s.floor = Some(0);
+            let mut calls: usize = 0;
+            let code = if square == 0 { text("x0 c0 - abs")? } else { text("x0 c0 - dup *")? };
+            let m = go(s, &code, "", &consts, &mut calls)?;
+            good = good && is_stop(&m, Stop::LowerBound) && won_at(&m, goals[i]);
+        }
+    }
+    r.expect("open_intervals_extrapolate_then_check_the_suggestion", good);
+    Ok(())
+}
+
+fn negative_run(budget: usize, c: BigInt, floor: BigInt) -> Result<Minimum, Failure>
+    uses io, alloc
+{
+    let bounds: [Bound; 1] = [(None, None)];
+    let consts: [BigInt; 2] = [c, floor];
+    let mut s = over(&bounds, budget)?;
+    s.target = Some(floor);
+    let mut calls: usize = 0;
+    go(s, "c1 x0 c0 - abs +", "", &consts, &mut calls)
+}
+
+fn negative_outputs(r: &mut Report) -> Result<(), Failure>
+    uses io, alloc
+{
+    let none: Vec<BigInt> = vec_new();
+    let c: BigInt = pow2(285) + 37;
+    let floor: BigInt = -pow2(490);
+    let full = negative_run(64, c, floor)?;
+    let brief = negative_run(2, c, floor)?;
+    let again = negative_run(64, c, floor)?;
+    let alike = same_descent(&full, &again)?;
+    let good: bool = is_stop(&full, Stop::Target)
+        && won_at(&full, c)
+        && brief.observations.len() == 2
+        && same_start(&full.observations, &brief.observations, 2)
+        && same_observations(&again, &full)
+        && again.best == full.best
+        && alike;
+    r.expect("negative_outputs_work_without_a_type_floor", good);
+    let bounds: [Bound; 1] = [(None, None)];
+    let s = over(&bounds, 8)?;
+    let mut calls: usize = 0;
+    let line = go(s, "x0 neg", "", &none, &mut calls)?;
+    r.expect(
+        "negative_outputs_work_without_a_type_floor: a falling line",
+        is_stop(&line, Stop::Budget) && low(&line) < 0,
+    );
+    Ok(())
+}
+
+fn mixed_domains(r: &mut Report) -> Result<(), Failure>
+    uses io, alloc
+{
+    let point: [BigInt; 3] = [pow2(305) + 1, -pow2(704), -13];
+    let bounds: [Bound; 3] = [
+        (Some(0), None),
+        (Some(point[1]), Some(point[1])),
+        (Some(-20), Some(3)),
+    ];
+    let mut s = over(&bounds, 16)?;
+    s.target = Some(0);
+    let mut calls: usize = 0;
+    let m = go(s, "x0 c0 - abs x2 c2 - abs +", "", &point, &mut calls)?;
+    let good: bool = is_stop(&m, Stop::Target) && won(&m, &point) && clean(&m, &bounds, calls);
+    r.expect("mixed_domains_and_pinned_fields", good);
+    Ok(())
+}
+
+fn finite_products(r: &mut Report) -> Result<(), Failure>
+    uses io, alloc
+{
+    let none: Vec<BigInt> = vec_new();
+    let x: BigInt = -pow2(360);
+    let y: BigInt = pow2(202);
+    let mut good: bool = true;
+    for w in 0..5usize {
+        for h in 0..6usize {
+            let bounds: [Bound; 2] = [
+                (Some(x), Some(x + (w as BigInt))),
+                (Some(y), Some(y + (h as BigInt))),
+            ];
+            let s = over(&bounds, 100)?;
+            let mut calls: usize = 0;
+            let m = go(s, "k0", "", &none, &mut calls)?;
+            good = good
+                && is_stop(&m, Stop::Exhausted)
+                && m.best == 0
+                && calls == (w + 1) * (h + 1)
+                && clean(&m, &bounds, calls);
+        }
+    }
+    r.expect("finite_products_exhaust_exactly_even_with_ties", good);
+    Ok(())
+}
+
+fn colliding_features(r: &mut Report) -> Result<(), Failure>
+    uses io, alloc
+{
+    let big: BigInt = pow2(2000);
+    let xs: [BigInt; 4] = [-big, -big, big - 1, big];
+    let mut rows: Vec<Vec<BigInt>> = vec_new();
+    for i in 0..4usize {
+        let row = one(xs[i])?;
+        put(&mut rows, row)?;
+    }
+    let consts: [BigInt; 1] = [big];
+    let mut calls: usize = 0;
+    // The added cost of row i is 2, 0, 1 or 3.
+    let code = text("c0 i i k1 - * k2 / + k2 i k2 * - k0 max +")?;
+    let m = pick(Candidates::new(10), &rows, &code, "", &consts, &mut calls)?;
+    let place: bool = m.best < m.observations.len() && m.observations[m.best].index == Some(1);
+    let good: bool = is_stop(&m, Stop::Exhausted)
+        && m.observations.len() == 4
+        && place
+        && low(&m) == big
+        && chosen_once(&m, 4, calls);
+    r.expect("pool_keeps_indices_even_when_features_collide", good);
+    Ok(())
+}
+
+/// Whether a search is refused with this text after `want` calls.
+fn refused(end: &Result<Minimum, Failure>, text: &[u8], calls: usize, want: usize) -> bool {
+    match end {
+        Ok(_) => false,
+        Err(f) => ml_text::equal(&f.text, &text) && calls == want,
+    }
+}
+
+fn invalid_domains(r: &mut Report) -> Result<(), Failure>
+    uses io, alloc
+{
+    let none: Vec<BigInt> = vec_new();
+    let open: [Bound; 1] = [(None, None)];
+    let crossed: [Bound; 1] = [(Some(4), Some(3))];
+    let need = text("minimization needs a positive budget and at least one coordinate")?;
+    let mut calls: usize = 0;
+    let nowhere: Vec<Bound> = vec_new();
+    let s = over(&nowhere, 2)?;
+    let a = go(s, "k0", "", &none, &mut calls);
+    let no_axes: bool = refused(&a, &need, calls, 0);
+    let s = over(&open, 0)?;
+    let b = go(s, "k0", "", &none, &mut calls);
+    let no_budget: bool = refused(&b, &need, calls, 0);
+    let s = over(&crossed, 1)?;
+    let c = go(s, "k0", "", &none, &mut calls);
+    let no_values: bool = refused(&c, "minimum exceeds maximum", calls, 0);
+    let mut rows: Vec<Vec<BigInt>> = vec_new();
+    put(&mut rows, vec_new())?;
+    let row = one(2)?;
+    put(&mut rows, row)?;
+    let d = pick(Candidates::new(2), &rows, "k0", "", &none, &mut calls);
+    let uneven: bool = refused(&d, "inconsistent feature dimensions", calls, 0);
+    let s = over(&open, 2)?;
+    let e = go(s, "k1 no k0", "", &none, &mut calls);
+    let failed: bool = refused(&e, "rejected call 1", calls, 1);
+    r.expect(
+        "invalid_domains_and_failed_measurements_abort",
+        no_axes && no_budget && no_values && uneven && failed,
+    );
+    Ok(())
+}
+
+fn exhausted_slices(r: &mut Report) -> Result<(), Failure>
+    uses io, alloc
+{
+    let none: Vec<BigInt> = vec_new();
+    // -1 where the first two coordinates are 1 and all others are 0, and 0 elsewhere.
+    let mut b = Buffer::new();
+    b.text("x0 x1 min k1");
+    for j in 2..48usize {
+        b.text(" x");
+        b.uint(j as u64);
+        if j > 2 {
+            b.text(" +");
+        }
+    }
+    b.text(" - min neg k0 min");
+    let code = closed(b)?;
+    let bounds = cube(48, (Some(0), Some(1)))?;
+    let s = over(&bounds, 300)?;
+    let mut calls: usize = 0;
+    let m = go(s, &code, "", &none, &mut calls)?;
+    let mut changed: usize = 0;
+    if m.best +% 1 < m.observations.len() && m.best < m.observations.len() {
+        for j in 0..48usize {
+            let next: BigInt = nth(&m.observations[m.best +% 1].input, j);
+            if next != nth(&m.observations[m.best].input, j) {
+                changed = changed +% 1;
+            }
+        }
+    }
+    let good: bool = is_stop(&m, Stop::Budget)
+        && m.observations.len() == 300
+        && low(&m) == -1
+        && changed == 1
+        && clean(&m, &bounds, calls);
+    r.expect("exhausted_slices_use_the_cursor_until_a_new_best_reopens_search", good);
+    Ok(())
+}
+
+fn flat_slices(r: &mut Report) -> Result<(), Failure>
+    uses io, alloc
+{
+    let none: Vec<BigInt> = vec_new();
+    let bounds: [Bound; 2] = [(Some(0), None), (Some(0), None)];
+    let code = text("x0 x1 min k0 k1 if")?;
+    let mut s = over(&bounds, 32)?;
+    s.target = Some(0);
+    let mut calls: usize = 0;
+    let winner = go(s, &code, "", &none, &mut calls)?;
+    let mut s = over(&bounds, 3)?;
+    s.target = Some(0);
+    let brief = go(s, &code, "", &none, &mut calls)?;
+    let ones: [BigInt; 2] = [1, 1];
+    let good: bool = is_stop(&winner, Stop::Target)
+        && won(&winner, &ones)
+        && brief.observations.len() == 3
+        && same_start(&winner.observations, &brief.observations, 3);
+    r.expect("open_queries_can_leave_flat_coordinate_slices", good);
+    Ok(())
+}
+
+fn mixed_widths(r: &mut Report) -> Result<(), Failure>
+    uses io, alloc
+{
+    let none: Vec<BigInt> = vec_new();
+    let high: BigInt = pow2(131072);
+    let firsts: [BigInt; 4] = [0, high, high + 1, 0];
+    let mut rows: Vec<Vec<BigInt>> = vec_new();
+    for i in 0..4usize {
+        let row: [BigInt; 2] = [firsts[i], if i == 3 { 1 } else { 0 }];
+        let own = list(&row)?;
+        put(&mut rows, own)?;
+    }
+    let mut calls: usize = 0;
+    let m = pick(Candidates::new(5), &rows, "k0", "", &none, &mut calls)?;
+    let want: [usize; 4] = [0, 2, 3, 1];
+    let mut good: bool = m.observations.len() == 4;
+    for i in 0..4usize {
+        good = good && i < m.observations.len() && m.observations[i].index == Some(want[i]);
+    }
+    r.expect("mixed_width_pool_compares_normalized_distances_exactly: the order", good);
+    let tiny: Distance = Distance { delta: 1, scale: u64::MAX };
+    let half: Distance = Distance { delta: 1, scale: 1 };
+    let wide: Distance = Distance { delta: high, scale: 131073 };
+    r.expect(
+        "mixed_width_pool_compares_normalized_distances_exactly: the distances",
+        compare(tiny, half) == -1 && compare(wide, half) == 0 && compare(half, wide) == 0,
+    );
+    Ok(())
+}
+
+/// The arbitrary value of a small box at `x`, computed without a program.
+fn arbitrary(seed: u64, x: &[BigInt]) -> BigInt {
+    let mut h: u64 = seed;
+    for j in 0..x.len() {
+        h = mixed(h ^ low_word(x[j]));
+    }
+    ((h % 97) as BigInt) - 40
+}
+
+fn small_boxes(r: &mut Report) -> Result<(), Failure>
+    uses io, alloc
+{
+    let none: Vec<BigInt> = vec_new();
+    let mut good: bool = true;
+    for seed in 0..60u64 {
+        let d: usize = 1 + (seed % 3) as usize;
+        let mut hs: Vec<BigInt> = vec_new();
+        let mut bounds: Vec<Bound> = vec_new();
+        let mut size: usize = 1;
+        let mut b = Buffer::new();
+        b.text("k");
+        b.uint(seed);
+        for j in 0..d {
+            let h: u64 = mixed(seed *% 7 +% (j as u64)) & 7;
+            put(&mut hs, h as BigInt)?;
+            put(&mut bounds, (Some(-2), Some((h as BigInt) - 2)))?;
+            size = size *% ((h & 7) as usize +% 1);
+            b.text(" x");
+            b.uint(j as u64);
+            b.text(" mix");
+        }
+        b.text(" k97 % k40 -");
+        let code = closed(b)?;
+        let mut least: BigInt = 1000;
+        for i in 0..size {
+            let mut rest: BigInt = i as BigInt;
+            let mut x: Vec<BigInt> = vec_new();
+            for j in 0..d {
+                let n: BigInt = nth(&hs, j) + 1;
+                if n != 0 {
+                    put(&mut x, rest % n - 2)?;
+                    rest = rest / n;
+                }
+            }
+            let y: BigInt = arbitrary(seed, &x);
+            if y < least {
+                least = y;
+            }
+        }
+        for extra in 0..2usize {
+            let s = over(&bounds, size +% extra *% 9)?;
+            let mut calls: usize = 0;
+            let m = go(s, &code, "", &none, &mut calls)?;
+            good = good
+                && is_stop(&m, Stop::Exhausted)
+                && m.observations.len() == size
+                && low(&m) == least
+                && clean(&m, &bounds, calls);
+        }
+    }
+    r.expect("small_boxes_match_brute_force", good);
+    Ok(())
+}
+
+fn unknown_floors(r: &mut Report) -> Result<(), Failure>
+    uses io, alloc
+{
+    let widths: [u64; 4] = [8, 64, 1024, 16384];
+    let bounds: [Bound; 1] = [(None, None)];
+    let mut good: bool = true;
+    for w in 0..4usize {
+        let width: u64 = widths[w];
+        let center: BigInt = pow2(width) * 5 / 7 + 3;
+        let floors: [BigInt; 3] = [0, pow2(width *% 2) + 5, -pow2(width / 2)];
+        for f in 0..3usize {
+            for power in 0..3usize {
+                if power < 2 || width <= 1024 {
+                    let code = if power == 0 {
+                        text("x0 c0 - abs k3 * c1 +")?
+                    } else if power == 1 {
+                        text("x0 c0 - dup * k3 * c1 +")?
+                    } else {
+                        text("x0 c0 - dup * dup * k3 * c1 +")?
+                    };
+                    for side in 0..2usize {
+                        let goal: BigInt = if side == 0 { center } else { -center };
+                        let consts: [BigInt; 2] = [goal, floors[f]];
+                        let s = over(&bounds, 12)?;
+                        let mut calls: usize = 0;
+                        let m = go(s, &code, "", &consts, &mut calls)?;
+                        good = good
+                            && low(&m) == floors[f]
+                            && m.best < 8
+                            && clean(&m, &bounds, calls);
+                    }
+                }
+            }
+        }
+    }
+    r.expect("unknown_floors_cost_a_few_calls_at_any_width", good);
+    Ok(())
+}
+
+fn cross_terms(r: &mut Report) -> Result<(), Failure>
+    uses io, alloc
+{
+    let consts: [BigInt; 5] = [
+        pow2(300) - 11,
+        pow2(309) - 11,
+        pow2(318) - 11,
+        pow2(327) - 11,
+        pow2(900),
+    ];
+    let mut b = Buffer::new();
+    b.text("c4");
+    for j in 0..4u64 {
+        for k in j..4u64 {
+            b.text(" x");
+            b.uint(j);
+            b.text(" c");
+            b.uint(j);
+            b.text(" - x");
+            b.uint(k);
+            b.text(" c");
+            b.uint(k);
+            b.text(" - * k");
+            b.sint(if j == k { 10 } else { (j as i64) - 2 * (k as i64) + 1 });
+            b.text(" * +");
+        }
+    }
+    let code = closed(b)?;
+    let bounds = cube(4, (None, None))?;
+    let mut s = over(&bounds, 64)?;
+    s.target = Some(consts[4]);
+    let mut calls: usize = 0;
+    let m = go(s, &code, "", &consts, &mut calls)?;
+    // The surface has 15 coefficients.
+    r.expect(
+        "cross_terms_need_one_call_per_pair",
+        is_stop(&m, Stop::Target) && m.observations.len() <= 22,
+    );
+    Ok(())
+}
+
+fn sharp_ridges(r: &mut Report) -> Result<(), Failure>
+    uses io, alloc
+{
+    let consts: [BigInt; 2] = [pow2(200) + 1, -pow2(150)];
+    let bounds = cube(2, (None, None))?;
+    let mut s = over(&bounds, 40)?;
+    s.target = Some(0);
+    let mut calls: usize = 0;
+    let code = text("x0 x1 + c0 - abs k9 * x0 x1 - c1 - k1 + abs +")?;
+    let m = go(s, &code, "", &consts, &mut calls)?;
+    r.expect("sharp_ridges_need_joint_moves", is_stop(&m, Stop::Target));
+    Ok(())
+}
+
+fn bounds_hold(r: &mut Report) -> Result<(), Failure>
+    uses io, alloc
+{
+    let none: Vec<BigInt> = vec_new();
+    let far: BigInt = pow2(16384);
+    let mut good: bool = true;
+    for i in 0..2usize {
+        let bounds: [Bound; 2] = if i == 0 {
+            [(Some(far), None), (None, Some(-far))]
+        } else {
+            [(Some(-far), Some(far)), (Some(far - 5), Some(far))]
+        };
+        // The minimum of this slope lies on the finite sides, if any.
+        let s = over(&bounds, 60)?;
+        let mut calls: usize = 0;
+        let m = go(s, "x0 k3 * x1 -", "", &none, &mut calls)?;
+        let corner: [BigInt; 2] = if i == 0 { [far, -far] } else { [-far, far] };
+        let falling = descent(&m)?;
+        good = good && won(&m, &corner) && falling.len() == 0 && clean(&m, &bounds, calls);
+    }
+    r.expect("bounds_hold_at_any_width", good);
+    Ok(())
+}
+
+fn less(a: u64, b: u64) -> u64 {
+    if a < b { a } else { b }
+}
+
+/// Whether no input is much wider than the ones before it allow.
+fn grows_slowly(m: &Minimum) -> bool {
+    let mut widest: u64 = 64;
+    let mut loudest: u64 = 0;
+    for i in 0..m.observations.len() {
+        let wide: u64 = bits(nth(&m.observations[i].input, 0));
+        let free: u64 = if widest < 65536 { widest +% less(widest, 4096) } else { widest +% 256 };
+        let loud: u64 = less(loudest +% 64, 65536);
+        let limit: u64 = (if free < loud { loud } else { free }) +% 1;
+        if wide > limit {
+            return false;
+        }
+        let high: u64 = bits(m.observations[i].value);
+        if wide > widest {
+            widest = wide;
+        }
+        if high > loudest {
+            loudest = high;
+        }
+    }
+    true
+}
+
+fn endless_descents(r: &mut Report) -> Result<(), Failure>
+    uses io, alloc
+{
+    let none: Vec<BigInt> = vec_new();
+    let bounds: [Bound; 1] = [(None, None)];
+    let mut good: bool = true;
+    for i in 0..2usize {
+        let s = over(&bounds, 80)?;
+        let mut calls: usize = 0;
+        let code = if i == 0 { text("x0 x0 * x0 *")? } else { text("x0 neg k7 -")? };
+        let m = go(s, &code, "", &none, &mut calls)?;
+        let falling = descent(&m)?;
+        good = good
+            && is_stop(&m, Stop::Budget)
+            && grows_slowly(&m)
+            && falling.len() == 2
+            && falling[0] >= 4
+            && falling[1] == 0;
+    }
+    r.expect("endless_descents_stop_at_the_budget_with_bounded_growth", good);
+    // A minimum far away is no such evidence.
+    let consts: [BigInt; 1] = [pow2(9000)];
+    let s = over(&bounds, 80)?;
+    let mut calls: usize = 0;
+    let m = go(s, "x0 c0 - abs", "", &consts, &mut calls)?;
+    let falling = descent(&m)?;
+    r.expect(
+        "endless_descents_stop_at_the_budget_with_bounded_growth: a far minimum",
+        won_at(&m, consts[0]) && falling.len() == 0,
+    );
+    Ok(())
+}
+
+fn farthest(budget: usize, good: &mut bool) -> Result<u64, Failure>
+    uses io, alloc
+{
+    let none: Vec<BigInt> = vec_new();
+    let bounds: [Bound; 1] = [(Some(0), None)];
+    let s = over(&bounds, budget)?;
+    let mut calls: usize = 0;
+    let m = go(s, "k0", "", &none, &mut calls)?;
+    let falling = descent(&m)?;
+    good = good && is_stop(&m, Stop::Budget) && falling.len() == 0;
+    let mut most: u64 = 0;
+    for i in 0..m.observations.len() {
+        let wide: u64 = bits(nth(&m.observations[i].input, 0));
+        if wide > most {
+            most = wide;
+        }
+    }
+    Ok(most)
+}
+
+fn growing_scales(r: &mut Report) -> Result<(), Failure>
+    uses io, alloc
+{
+    let mut good: bool = true;
+    let near = farthest(100, &mut good)?;
+    let far = farthest(400, &mut good)?;
+    r.expect("exploration_scales_keep_growing_on_open_sides", good && near < far);
+    Ok(())
+}
+
+/// A bumpy objective whose search uses every phase, over `d` of its two coordinates.
+fn bump(d: usize) -> Result<Vec<u8>, Failure>
+    uses alloc
+{
+    let mut b = Buffer::new();
+    b.text("x0 c0 - dup dup * k9 shr swap k30 low k24 shl +");
+    if d == 2 {
+        b.text(" x1 c1 - dup dup * k9 shr swap k30 low k24 shl + +");
+    }
+    closed(b)
+}
+
+fn resumed_search(r: &mut Report) -> Result<(), Failure>
+    uses io, alloc
+{
+    let code = bump(2)?;
+    let consts: [BigInt; 2] = [pow2(70), -pow2(41)];
+    let bounds: [Bound; 2] = [(None, None), (Some(-pow2(50)), None)];
+    let s = over(&bounds, 150)?;
+    let mut calls: usize = 0;
+    let full = go(s, &code, "", &consts, &mut calls)?;
+    let counts: [usize; 6] = [1, 2, 7, 33, 90, 149];
+    let mut good: bool = full.observations.len() == 150;
+    for i in 0..6usize {
+        let n: usize = counts[i];
+        let mut s = over(&bounds, 150 -% n)?;
+        s.prior = saved(&full, n)?;
+        let m = go(s, &code, "", &consts, &mut calls)?;
+        let alike = same_descent(&m, &full)?;
+        good = good
+            && m.reused == n
+            && same_observations(&m, &full)
+            && m.best == full.best
+            && alike
+            && clean(&m, &bounds, calls);
+    }
+    r.expect("a_resumed_search_continues_the_same_sequence", good);
+    Ok(())
+}
+
+fn changed_domain(r: &mut Report) -> Result<(), Failure>
+    uses io, alloc
+{
+    let code = bump(2)?;
+    let consts: [BigInt; 2] = [pow2(70), -pow2(41)];
+    let open = cube(2, (None, None))?;
+    let s = over(&open, 60)?;
+    let mut calls: usize = 0;
+    let first = go(s, &code, "", &consts, &mut calls)?;
+    let bounds: [Bound; 2] = [(Some(pow2(69)), None), (None, None)];
+    let mut prior: Vec<(Vec<BigInt>, BigInt)> = vec_new();
+    let mut least: Option<BigInt> = None;
+    for i in 0..first.observations.len() {
+        if i < first.observations.len() && inside(&bounds, &first.observations[i].input) {
+            let x = list(&first.observations[i].input)?;
+            let y: BigInt = first.observations[i].value;
+            put(&mut prior, (x, y))?;
+            least = match least {
+                Some(l) => Some(if y < l { y } else { l }),
+                None => Some(y),
+            };
+        }
+    }
+    let reused: usize = prior.len();
+    let mut s = over(&bounds, 25)?;
+    s.prior = prior;
+    let m = go(s, &code, "", &consts, &mut calls)?;
+    let better: bool = match least {
+        Some(l) => low(&m) <= l,
+        None => false,
+    };
+    let good: bool = reused > 10
+        && reused < 60
+        && m.reused == reused
+        && m.observations.len() == reused +% 25
+        && better
+        && clean(&m, &bounds, calls);
+    r.expect("a_changed_domain_still_learns_from_prior_measurements", good);
+    Ok(())
+}
+
+fn bad_prior(r: &mut Report) -> Result<(), Failure>
+    uses io, alloc
+{
+    let none: Vec<BigInt> = vec_new();
+    let bounds: [Bound; 1] = [(Some(0), Some(9))];
+    let mut good: bool = true;
+    for i in 0..3usize {
+        let mut prior: Vec<(Vec<BigInt>, BigInt)> = vec_new();
+        if i == 0 {
+            let x = one(1)?;
+            put(&mut prior, (x, 0))?;
+            let again = one(1)?;
+            put(&mut prior, (again, 0))?;
+        } else if i == 1 {
+            let x = one(-1)?;
+            put(&mut prior, (x, 0))?;
+        } else {
+            put(&mut prior, (vec_new(), 0))?;
+        }
+        let mut s = over(&bounds, 3)?;
+        s.prior = prior;
+        let mut calls: usize = 0;
+        let end = go(s, "x0", "", &none, &mut calls);
+        let text = if i == 0 {
+            text("a prior measurement is repeated")?
+        } else {
+            text("a prior measurement is outside the bounds")?
+        };
+        good = good && refused(&end, &text, calls, 0);
+    }
+    r.expect("bad_prior_measurements_are_rejected", good);
+    Ok(())
+}
+
+/// The run on a bowl with a triangle wave that leaves several wells.
+fn wells(guide: &[u8], good: &mut bool) -> Result<Minimum, Failure>
+    uses io, alloc
+{
+    let consts: [BigInt; 3] = [pow2(100) + 99, pow2(50), pow2(3000)];
+    let bounds: [Bound; 1] = [(None, None)];
+    let mut s = over(&bounds, 400)?;
+    s.target = Some(0);
+    let mut calls: usize = 0;
+    let code = text("x0 c0 - dup dup * swap k50 low dup c1 swap - min k53 shl +")?;
+    let m = go(s, &code, &guide, &consts, &mut calls)?;
+    good = good && is_stop(&m, Stop::Target) && won_at(&m, consts[0]);
+    Ok(m)
+}
+
+fn guides(r: &mut Report) -> Result<(), Failure>
+    uses io, alloc
+{
+    let mut good: bool = true;
+    let first = wells("", &mut good)?;
+    let alone: usize = first.observations.len();
+    let unguided: bool = match first.guidance {
+        Some(_) => false,
+        None => true,
+    };
+    let exact = wells(
+        "x0 c0 - dup dup * swap k50 low dup c1 swap - min k53 shl + k7 shr",
+        &mut good,
+    )?;
+    let useful: bool = match exact.guidance {
+        Some(g) => g.evaluations >= g.proposals && g.improvements > 0,
+        None => false,
+    };
+    good = good && unguided && useful && exact.observations.len() < alone;
+    // These know nothing useful, point away or apply nowhere.
+    for i in 0..4usize {
+        let guide = if i == 0 {
+            text("k7")?
+        } else if i == 1 {
+            text("x0 c0 - dup dup * swap k50 low dup c1 swap - min k53 shl + neg")?
+        } else if i == 2 {
+            text("x0 c2 + abs")?
+        } else {
+            text("k1 no k0")?
+        };
+        let m = wells(&guide, &mut good)?;
+        let n: usize = m.observations.len();
+        let few: bool = match m.guidance {
+            Some(g) => g.proposals <= n / 2 +% 1,
+            None => false,
+        };
+        good = good && few && n <= alone *% 2 +% 8;
+    }
+    r.expect("guides_suggest_but_never_decide", good);
+    Ok(())
+}
+
+fn single_feature(r: &mut Report) -> Result<(), Failure>
+    uses io, alloc
+{
+    let mut rows: Vec<Vec<BigInt>> = vec_new();
+    let mut center: BigInt = 0;
+    for i in 0..3000u64 {
+        let x: BigInt = ((mixed(i) as BigInt) << 400) + (i as BigInt);
+        let row = one(x)?;
+        put(&mut rows, row)?;
+        if i == 1234 {
+            center = x;
+        }
+    }
+    let consts: [BigInt; 1] = [center];
+    let mut s: Candidates = Candidates::new(12);
+    s.target = Some(0);
+    let mut calls: usize = 0;
+    let m = pick(s, &rows, "x0 c0 - abs", "", &consts, &mut calls)?;
+    let place: bool = m.best < m.observations.len() && m.observations[m.best].index == Some(1234);
+    r.expect(
+        "a_single_feature_guides_the_choice_of_candidates",
+        is_stop(&m, Stop::Target) && place && chosen_once(&m, 3000, calls),
+    );
+    Ok(())
+}
+
+/// The first `n` observations of a pool, in order or reversed.
+fn chosen(m: &Minimum, n: usize, reversed: bool) -> Result<Vec<(usize, BigInt)>, Failure>
+    uses alloc
+{
+    let mut out: Vec<(usize, BigInt)> = vec_new();
+    for i in 0..n {
+        let at: usize = if reversed { n - 1 - i } else { i };
+        if at < m.observations.len() {
+            match m.observations[at].index {
+                Some(k) => {
+                    put(&mut out, (k, m.observations[at].value))?;
+                }
+                None => {}
+            }
+        }
+    }
+    Ok(out)
+}
+
+fn resumed_pool(r: &mut Report) -> Result<(), Failure>
+    uses io, alloc
+{
+    let none: Vec<BigInt> = vec_new();
+    let consts: [BigInt; 2] = [pow2(70), -pow2(41)];
+    let counts: [usize; 3] = [1, 13, 59];
+    let mut good: bool = true;
+    let mut calls: usize = 0;
+    for d in 1..3usize {
+        let mut rows: Vec<Vec<BigInt>> = vec_new();
+        for i in 0..200u64 {
+            let mut row = one(mixed(i) as BigInt)?;
+            if d == 2 {
+                put(&mut row, (mixed(i + 999) >> 20) as BigInt)?;
+            }
+            put(&mut rows, row)?;
+        }
+        let code = bump(d)?;
+        for guided in 0..2usize {
+            // The guide does not apply to every fifth candidate.
+            let mut b = Buffer::new();
+            if guided == 1 {
+                b.text("k1 i k5 % - no ");
+                b.text(&code);
+                b.text(" k90 shr");
+            }
+            let guide = closed(b)?;
+            let full = pick(Candidates::new(60), &rows, &code, &guide, &consts, &mut calls)?;
+            good = good && is_stop(&full, Stop::Budget) && full.observations.len() == 60;
+            for i in 0..3usize {
+                let n: usize = counts[i];
+                let mut s: Candidates = Candidates::new(60 -% n);
+                s.prior = chosen(&full, n, false)?;
+                let m = pick(s, &rows, &code, &guide, &consts, &mut calls)?;
+                good = good
+                    && m.reused == n
+                    && same_observations(&m, &full)
+                    && chosen_once(&m, 200, calls);
+                // Another order is not a replay but loses nothing.
+                let mut s: Candidates = Candidates::new(60 -% n);
+                s.prior = chosen(&full, n, true)?;
+                let m = pick(s, &rows, &code, &guide, &consts, &mut calls)?;
+                good = good
+                    && m.reused == n
+                    && m.observations.len() == 60
+                    && chosen_once(&m, 200, calls);
+            }
+            let all = pick(Candidates::new(999), &rows, &code, &guide, &consts, &mut calls)?;
+            good = good && is_stop(&all, Stop::Exhausted) && chosen_once(&all, 200, calls);
+        }
+        if d == 2 {
+            let mut s: Candidates = Candidates::new(1);
+            put(&mut s.prior, (0, 1))?;
+            put(&mut s.prior, (0, 1))?;
+            let a = pick(s, &rows, "k0", "", &none, &mut calls);
+            good = good && refused(&a, "a prior measurement is repeated", calls, 0);
+            let mut s: Candidates = Candidates::new(1);
+            put(&mut s.prior, (200, 1))?;
+            let b = pick(s, &rows, "k0", "", &none, &mut calls);
+            good = good && refused(&b, "a prior measurement is not in the pool", calls, 0);
+        }
+    }
+    r.expect("a_resumed_pool_continues_the_same_sequence", good);
+    Ok(())
+}
+
+fn new_question(r: &mut Report) -> Result<(), Failure>
+    uses io, alloc
+{
+    let none: Vec<BigInt> = vec_new();
+    let ys: [BigInt; 4] = [9, 7, 2, 8];
+    let bounds: [Bound; 1] = [(None, None)];
+    let mut s = over(&bounds, 5)?;
+    s.target = Some(8);
+    let mut c: Candidates = Candidates::new(5);
+    c.target = Some(8);
+    for i in 0..4usize {
+        let x = one((i as BigInt) + 3)?;
+        put(&mut s.prior, (x, ys[i]))?;
+        put(&mut c.prior, (i + 3, ys[i]))?;
+    }
+    let mut calls: usize = 0;
+    let m = go(s, "x0", "", &none, &mut calls)?;
+    let boxed: bool = m.best == 2 && m.reused == 4 && is_stop(&m, Stop::Target) && calls == 0;
+    let mut rows: Vec<Vec<BigInt>> = vec_new();
+    for i in 0..9usize {
+        let row = one(i as BigInt)?;
+        put(&mut rows, row)?;
+    }
+    let m = pick(c, &rows, "x0", "", &none, &mut calls)?;
+    let listed: bool = low(&m) == 2 && m.reused == 4 && is_stop(&m, Stop::Target) && calls == 0;
+    r.expect("prior_measurements_can_answer_a_new_question", boxed && listed);
+    Ok(())
+}
+
+fn followed_ridge(r: &mut Report) -> Result<(), Failure>
+    uses io, alloc
+{
+    // The ridge x = 3y - 40 descends along (3, 1) only. A guide with a nearby minimum puts the
+    // first good measurement right beside it.
+    let consts: [BigInt; 1] = [pow2(200)];
+    let bounds = cube(2, (None, None))?;
+    let mut good: bool = true;
+    for i in 0..3usize {
+        let guide = if i == 0 {
+            text("x0 x1 + c0 - k1000 - abs x0 x1 k3 * - k40 + abs k5 * +")?
+        } else if i == 1 {
+            text("x0 x1 + c0 - k1000 - abs x0 x1 k3 * - abs k5 * +")?
+        } else {
+            text("x0 x1 + c0 - k17 - abs x0 x1 k3 * - k44 + abs k5 * +")?
+        };
+        let mut s = over(&bounds, 64)?;
+        s.target = Some(0);
+        let mut calls: usize = 0;
+        let code = text("x0 x1 + c0 - abs x0 x1 k3 * - k40 + abs k5 * +")?;
+        let m = go(s, &code, &guide, &consts, &mut calls)?;
+        good = good && is_stop(&m, Stop::Target);
+    }
+    r.expect("a_ridge_is_followed_when_unit_moves_and_diagonals_fail", good);
+    Ok(())
+}
+
+fn kinks(r: &mut Report) -> Result<(), Failure>
+    uses io, alloc
+{
+    // Next to x + y = 0 the coordinates look separate on either side of it.
+    let offsets: [BigInt; 5] = [2, 5, 13, 100, -7];
+    let bounds = cube(2, (None, None))?;
+    let mut good: bool = true;
+    for i in 0..5usize {
+        let consts: [BigInt; 2] = [pow2(200) + 12345, offsets[i]];
+        let mut s = over(&bounds, 64)?;
+        s.target = Some(0);
+        let mut calls: usize = 0;
+        let m = go(
+            s,
+            "x0 c0 - abs x0 x1 + k3 * abs +",
+            "x0 c0 - c1 - abs x0 x1 + abs +",
+            &consts,
+            &mut calls,
+        )?;
+        good = good && is_stop(&m, Stop::Target);
+    }
+    r.expect("a_kink_between_two_coordinates_is_not_mistaken_for_independence", good);
+    Ok(())
+}
+
+fn rounded_costs(r: &mut Report) -> Result<(), Failure>
+    uses io, alloc
+{
+    let widths: [u64; 2] = [200, 4096];
+    let axes: [usize; 3] = [2, 3, 5];
+    let budgets: [usize; 3] = [25, 45, 85];
+    let mut good: bool = true;
+    for w in 0..2usize {
+        let divisors: [BigInt; 3] = [1000, pow2(30) + 7, pow2(widths[w] -% 20)];
+        for i in 0..3usize {
+            let code = tilted(axes[i], " c1 /")?;
+            let bounds = cube(axes[i], (None, None))?;
+            for k in 0..3usize {
+                let consts: [BigInt; 2] = [pow2(widths[w]) + 17, divisors[k]];
+                let mut s = over(&bounds, budgets[i])?;
+                s.floor = Some(0);
+                let mut calls: usize = 0;
+                let m = go(s, &code, "", &consts, &mut calls)?;
+                good = good && is_stop(&m, Stop::LowerBound);
+            }
+        }
+    }
+    r.expect("rounded_costs_need_few_more_calls_than_exact_ones", good);
+    Ok(())
+}
+
+fn fine_texture(r: &mut Report) -> Result<(), Failure>
+    uses io, alloc
+{
+    let texture: BigInt = pow2(40);
+    let consts: [BigInt; 2] = [pow2(220) + 17, texture - 87];
+    let code = tilted(2, " x0 k1000003 * x1 k7919 * + dup * c1 % +")?;
+    let bounds = cube(2, (None, None))?;
+    let mut s = over(&bounds, 40)?;
+    s.target = Some(texture);
+    let mut calls: usize = 0;
+    let m = go(s, &code, "", &consts, &mut calls)?;
+    r.expect("a_fine_texture_does_not_hide_a_bowl", is_stop(&m, Stop::Target));
+    Ok(())
+}
+
+pub fn workload(n: usize) -> Result<u64, Failure> {
+    if n == 0 {
+        return Ok(0);
+    }
+    let mut last: u64 = 0;
+    for i in 0..n {
+        let consts: [BigInt; 2] = [pow2(400) + 17, pow2(30) + 7];
+        let code = tilted(6, " c1 /")?;
+        let bounds = cube(6, (None, None))?;
+        let s = over(&bounds, 2000)?;
+        let mut calls: usize = 0;
+        let m = go(s, &code, "", &consts, &mut calls)?;
+        last = summary(&m.observations);
+    }
+    Ok(last)
+}

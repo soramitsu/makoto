@@ -1,0 +1,221 @@
+use learn_failure::{plain, put};
+use learn_feature_graph::same;
+use learn_graph_examples::spaced;
+use learn_hidden_readout::MAX_OUTPUTS;
+use ml_sort::argsort;
+
+pub fn copies(task: Task, graph: &Graph, i: usize) -> usize {
+    match task.gate {
+        Some(g) => {
+            if i >= graph.nodes.len() {
+                return 0;
+            }
+            if g.feature >= graph.nodes[i].len() {
+                return 0;
+            }
+            g.count(graph.nodes[i][g.feature] as i64)
+        }
+        None => if task.scope == Scope::Nodes || i == graph.root { 1 } else { 0 },
+    }
+}
+
+fn same_rows(a: &[Vec<u8>], b: &[Vec<u8>]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    for i in 0..a.len() {
+        if a[i].len() != b[i].len() {
+            return false;
+        }
+        for c in 0..a[i].len() {
+            if c < b[i].len() {
+                if a[i][c] != b[i][c] {
+                    return false;
+                }
+            }
+        }
+    }
+    true
+}
+
+fn equals(graphs: &[Graph], graph: &Graph, other: &Example) -> bool {
+    match other.near {
+        Some(g) => same(&graph, &g),
+        None => {
+            if other.origin >= graphs.len() {
+                return false;
+            }
+            same(&graph, &graphs[other.origin])
+        }
+    }
+}
+
+fn alike(graphs: &[Graph], one: &Example, other: &Example) -> bool {
+    match one.near {
+        Some(g) => equals(&graphs, &g, &other),
+        None => {
+            if one.origin >= graphs.len() {
+                return false;
+            }
+            equals(&graphs, &graphs[one.origin], &other)
+        }
+    }
+}
+
+pub fn conflicting(graphs: &[Graph], labels: &[Vec<Vec<u8>>], examples: &[Example]) -> bool {
+    if examples.len() == 0 {
+        return false;
+    }
+    for i in 0..examples.len() {
+        for j in 0..i {
+            let p: usize = examples[i].origin;
+            let q: usize = examples[j].origin;
+            if p < labels.len() && q < labels.len() {
+                if !same_rows(&labels[p], &labels[q]) {
+                    if alike(&graphs, &examples[i], &examples[j]) {
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
+/// The number of rows that a graph needs for this task.
+fn expected(task: Task, graph: &Graph) -> usize {
+    let mut n: usize = 0;
+    for i in 0..graph.nodes.len() {
+        n = n +% copies(task, &graph, i);
+    }
+    n
+}
+
+fn wide(rows: &[Vec<u8>], width: usize) -> bool {
+    for i in 0..rows.len() {
+        if rows[i].len() != width {
+            return false;
+        }
+    }
+    true
+}
+
+pub fn valid(
+    graphs: &[Graph],
+    labels: &[Vec<Vec<u8>>],
+    node_width: usize,
+    edge_width: usize,
+    task: Task,
+    outputs: usize,
+) -> bool {
+    if graphs.len() == 0 || graphs.len() > 4096 || labels.len() != graphs.len() {
+        return false;
+    }
+    if outputs == 0 || outputs > MAX_OUTPUTS {
+        return false;
+    }
+    match task.gate {
+        Some(g) => {
+            if !g.valid(node_width) {
+                return false;
+            }
+        }
+        None => {}
+    }
+    for i in 0..graphs.len() {
+        if !graphs[i].valid(node_width, edge_width) {
+            return false;
+        }
+        if i < labels.len() {
+            if labels[i].len() != expected(task, &graphs[i]) || !wide(&labels[i], outputs) {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+/// The examples at `origins`, in the given order of their positions there.
+fn listed(origins: &[usize], order: &[usize]) -> Result<Vec<Example>, Failure>
+    uses alloc
+{
+    let mut out: Vec<Example> = vec_new();
+    for k in 0..order.len() {
+        let p: usize = order[k];
+        if p < origins.len() {
+            put(&mut out, Example { origin: origins[p], near: None })?;
+        }
+    }
+    Ok(out)
+}
+
+pub fn ranked(labels: &[Vec<Vec<u8>>]) -> Result<Vec<Example>, Failure> {
+    if labels.len() == 0 {
+        return Ok(vec_new());
+    }
+    let mut origins: Vec<usize> = vec_new();
+    let mut keys: Vec<u64> = vec_new();
+    for i in 0..labels.len() {
+        if labels[i].len() > 0 {
+            if labels[i][0].len() > 0 {
+                put(&mut origins, i)?;
+                put(&mut keys, labels[i][0][0] as u64)?;
+            }
+        }
+    }
+    let order = match argsort(&keys) {
+        Ok(v) => v,
+        Err(e) => {
+            return Err(plain(e));
+        }
+    };
+    listed(&origins, &order)
+}
+
+/// The compact form of a graph for some hops, or a copy of the compact form that it has.
+fn reduced(graphs: &[Graph], one: &Example, hops: usize) -> Result<Option<Graph>, Failure>
+    uses alloc
+{
+    match one.near {
+        Some(g) => {
+            let smaller = g.compact(hops)?;
+            match smaller {
+                Some(own) => Ok(Some(own)),
+                None => {
+                    let copy = g.copied()?;
+                    Ok(Some(copy))
+                }
+            }
+        }
+        None => {
+            if one.origin >= graphs.len() {
+                return Ok(None);
+            }
+            graphs[one.origin].compact(hops)
+        }
+    }
+}
+
+pub fn observed(
+    graphs: &[Graph],
+    examples: &[Example],
+    count: usize,
+    hops: usize,
+    scope: Scope,
+) -> Result<Vec<Example>, Failure> {
+    let mut out: Vec<Example> = vec_new();
+    if count == 0 {
+        return Ok(out);
+    }
+    for i in 0..count {
+        let p: usize = spaced(examples.len(), count, i);
+        if p < examples.len() {
+            let mut near: Option<Graph> = None;
+            if scope == Scope::Root {
+                near = reduced(&graphs, &examples[p], hops)?;
+            }
+            put(&mut out, Example { origin: examples[p].origin, near: near })?;
+        }
+    }
+    Ok(out)
+}

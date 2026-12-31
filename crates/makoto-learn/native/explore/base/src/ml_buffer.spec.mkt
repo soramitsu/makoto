@@ -1,0 +1,180 @@
+use ml_error::Error;
+
+/// Bytes under construction. An append never fails at the call. The first refused
+/// reservation sets `full`, and `finish` then reports `Error::Memory`. A writer therefore
+/// appends in plain statements and checks once at the end.
+pub struct Buffer {
+    pub data: Vec<u8>,
+    pub full: bool,
+}
+
+impl Buffer {
+    /// An empty buffer with no storage.
+    pub fn new() -> Buffer
+        ensures result.data.len() == 0 && !result.full;
+
+    /// Append a string literal or any other bytes.
+    pub fn text(&mut self, s: &[u8])
+        uses alloc
+        ensures self.data.len() >= old(self).data.len()
+        ensures !self.full ==> self.data.len() == old(self).data.len() + s.len()
+        ensures !self.full ==> !old(self).full && self.data@ == old(self).data@.concat(s@);
+
+    /// Append one byte.
+    pub fn byte(&mut self, b: u8)
+        uses alloc
+        ensures self.data.len() >= old(self).data.len()
+        ensures !self.full ==> self.data.len() == old(self).data.len() + 1
+        ensures !self.full ==> !old(self).full && self.data@ == old(self).data@.push(b);
+
+    /// Append `count` copies of one byte.
+    pub fn repeat(&mut self, b: u8, count: usize)
+        uses alloc
+        ensures self.data.len() >= old(self).data.len();
+
+    /// Append `n` in decimal.
+    pub fn uint(&mut self, n: u64)
+        uses alloc
+        ensures self.data.len() >= old(self).data.len()
+        ensures !self.full ==> self.data.len() > old(self).data.len();
+
+    /// Append `n` in decimal, with a leading `-` when it is negative.
+    pub fn sint(&mut self, n: i64)
+        uses alloc
+        ensures self.data.len() >= old(self).data.len()
+        ensures !self.full ==> self.data.len() > old(self).data.len();
+
+    /// Append `n` in decimal.
+    pub fn wide(&mut self, n: u128)
+        uses alloc
+        ensures self.data.len() >= old(self).data.len()
+        ensures !self.full ==> self.data.len() > old(self).data.len();
+
+    /// Append `n` in decimal with leading zeros up to `width` digits, as in `0000000042`.
+    pub fn padded(&mut self, n: u64, width: usize)
+        uses alloc
+        ensures self.data.len() >= old(self).data.len()
+        ensures !self.full ==> self.data.len() > old(self).data.len();
+
+    /// Append `n` in decimal with leading spaces up to `width` bytes.
+    pub fn aligned(&mut self, n: u64, width: usize)
+        uses alloc
+        ensures self.data.len() >= old(self).data.len()
+        ensures !self.full ==> self.data.len() > old(self).data.len();
+
+    /// Append `n / 10^places` exactly, with `places` digits after the point. `fixed(-1205, 2)`
+    /// appends `-12.05`.
+    pub fn fixed(&mut self, n: i64, places: usize)
+        uses alloc
+        requires places <= 18
+        ensures self.data.len() >= old(self).data.len()
+        ensures !self.full ==> self.data.len() > old(self).data.len();
+
+    /// Append `n` in lower-case hexadecimal with leading zeros up to `width` digits.
+    pub fn hex(&mut self, n: u64, width: usize)
+        uses alloc
+        ensures self.data.len() >= old(self).data.len()
+        ensures !self.full ==> self.data.len() > old(self).data.len();
+
+    /// The bytes, or `Error::Memory` when an append was refused.
+    pub fn finish(self) -> Result<Vec<u8>, Error>
+        ensures match result {
+            Ok(v) => v@ == self.data@ && !self.full,
+            Err(_) => self.full,
+        };
+}
+
+example Buffer::new() == Buffer { data: [], full: false };
+example Buffer::new() != Buffer { data: [], full: true };
+example Buffer::text(
+    Buffer { data: [65], full: false } => Buffer { data: [65, 66], full: false },
+    "B",
+);
+example Buffer::text(
+    Buffer { data: [65], full: false } => Buffer { data: [65], full: false },
+    "B",
+) forbids ();
+example Buffer::byte(
+    Buffer { data: [65], full: false } => Buffer { data: [65, 66], full: false },
+    66,
+);
+example Buffer::byte(
+    Buffer { data: [65], full: false } => Buffer { data: [65], full: false },
+    66,
+) forbids ();
+example Buffer::finish(Buffer { data: [65], full: false }) == Ok([65]);
+example Buffer::finish(Buffer { data: [65], full: true }) != Ok([65]);
+example Buffer::repeat(
+    Buffer { data: [65], full: false } => Buffer { data: [65, 45, 45], full: false },
+    45,
+    2,
+);
+example Buffer::repeat(
+    Buffer { data: [65], full: false } => Buffer { data: [], full: false },
+    45,
+    2,
+) forbids ();
+example Buffer::uint(
+    Buffer { data: [65], full: false } => Buffer { data: [65, 52, 50], full: false },
+    42,
+);
+example Buffer::uint(
+    Buffer { data: [65], full: false } => Buffer { data: [], full: false },
+    42,
+) forbids ();
+example Buffer::sint(
+    Buffer { data: [65], full: false } => Buffer { data: [65, 45, 55], full: false },
+    -7,
+);
+example Buffer::sint(
+    Buffer { data: [65], full: false } => Buffer { data: [], full: false },
+    -7,
+) forbids ();
+example Buffer::wide(
+    Buffer { data: [65], full: false } => Buffer { data: [65, 52, 50], full: false },
+    42,
+);
+example Buffer::wide(
+    Buffer { data: [65], full: false } => Buffer { data: [], full: false },
+    42,
+) forbids ();
+example Buffer::padded(
+    Buffer { data: [65], full: false } => Buffer { data: [65, 48, 55], full: false },
+    7,
+    2,
+);
+example Buffer::padded(
+    Buffer { data: [65], full: false } => Buffer { data: [], full: false },
+    7,
+    2,
+) forbids ();
+example Buffer::aligned(
+    Buffer { data: [65], full: false } => Buffer { data: [65, 32, 55], full: false },
+    7,
+    2,
+);
+example Buffer::aligned(
+    Buffer { data: [65], full: false } => Buffer { data: [], full: false },
+    7,
+    2,
+) forbids ();
+example Buffer::fixed(
+    Buffer { data: [65], full: false } => Buffer { data: [65, 48, 46, 55], full: false },
+    7,
+    1,
+);
+example Buffer::fixed(
+    Buffer { data: [65], full: false } => Buffer { data: [], full: false },
+    7,
+    1,
+) forbids ();
+example Buffer::hex(
+    Buffer { data: [65], full: false } => Buffer { data: [65, 102, 102], full: false },
+    255,
+    2,
+);
+example Buffer::hex(
+    Buffer { data: [65], full: false } => Buffer { data: [], full: false },
+    255,
+    2,
+) forbids ();

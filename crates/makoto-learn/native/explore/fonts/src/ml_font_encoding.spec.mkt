@@ -1,0 +1,145 @@
+use ml_buffer::Buffer;
+use ml_error::Error;
+use ml_font_face::Face;
+
+/// One character of a UTF-8 text and the position of the next.
+#[derive(Copy)]
+pub struct Decoded {
+    pub scalar: u32,
+    pub next: usize,
+}
+
+/// `s[i]` is a continuation byte.
+pub spec fn continues(s: Seq<u8>, i: int) -> bool {
+    0 <= i && i < s.len() && 128 <= s[i] && s[i] < 192
+}
+
+/// `s[at..next]` is the UTF-8 encoding of the Unicode scalar value `c`. The encoding is the
+/// shortest one, and surrogates and values above U+10FFFF have none.
+pub spec fn encodes(s: Seq<u8>, at: int, next: int, c: int) -> bool
+    requires 0 <= at && at < s.len()
+{
+    if s[at] < 128 {
+        next == at + 1 && c == s[at]
+    } else {
+        if s[at] < 224 {
+            next == at + 2
+                && continues(s, at + 1)
+                && c == (s[at] - 192) * 64 + (s[at + 1] - 128)
+                && 0x80 <= c
+        } else {
+            if s[at] < 240 {
+                next == at + 3
+                    && continues(s, at + 1)
+                    && continues(s, at + 2)
+                    && c == (s[at] - 224) * 4096 + (s[at + 1] - 128) * 64 + (s[at + 2] - 128)
+                    && 0x800 <= c
+                    && (c < 0xD800 || 0xDFFF < c)
+            } else {
+                next == at + 4
+                    && continues(s, at + 1)
+                    && continues(s, at + 2)
+                    && continues(s, at + 3)
+                    && c
+                        == (s[at] - 240) * 262144
+                            + (s[at + 1] - 128) * 4096
+                            + (s[at + 2] - 128) * 64
+                            + (s[at + 3] - 128)
+                    && 0x10000 <= c
+                    && c <= 0x10FFFF
+            }
+        }
+    }
+}
+
+/// Decode the character that starts at `at`. Bytes that are not strict UTF-8 give
+/// `Error::Format(at)`: a stray or missing continuation byte, a longer encoding than needed, a
+/// surrogate, a value above U+10FFFF.
+pub fn decode(s: &[u8], at: usize) -> Result<Decoded, Error>
+    requires at < s.len()
+    ensures match result {
+        Ok(d) => at < d.next && d.next <= s.len() && d.next <= at + 4,
+        Err(_) => true,
+    }
+    ensures match result {
+        Ok(d) => d.scalar <= 0x10FFFF && (d.scalar < 0xD800 || 0xDFFF < d.scalar),
+        Err(_) => true,
+    }
+    ensures match result {
+        Ok(d) => encodes(s@, at as int, d.next as int, d.scalar as int),
+        Err(_) => true,
+    };
+
+example decode([206, 177], 0) == Ok(Decoded { scalar: 945, next: 2 });
+example decode([206, 177], 0) != Ok(Decoded { scalar: 945, next: 3 });
+
+/// How a character is drawn.
+#[derive(Copy)]
+pub enum Glyph {
+    /// By this code of the text face under WinAnsiEncoding.
+    Text(u8),
+    /// By this code of the Symbol font under its own encoding.
+    Symbol(u8),
+    /// Not at all.
+    Missing,
+}
+
+/// How a Unicode character is drawn when the text is set in `face`. A text face draws what
+/// WinAnsiEncoding has, and Symbol draws the rest that it has. In `Face::Symbol` only that
+/// font is used. `CHARACTERS.md` lists all of them.
+///
+/// A few characters share the glyph of another, such as the kelvin sign with `K`. No-break and
+/// thin spaces are drawn as the ordinary space. Control characters are missing.
+pub fn glyph(face: Face, scalar: u32) -> Glyph
+    ensures scalar < 32 || 0xFFFF < scalar ==> result == Glyph::Missing
+    ensures match result {
+        Glyph::Text(code) => code >= 32 && face != Face::Symbol,
+        Glyph::Symbol(code) => code >= 32,
+        Glyph::Missing => true,
+    };
+
+example glyph(Face::Helvetica, 0x2212) == Glyph::Symbol(45);
+example glyph(Face::Helvetica, 0x2212) != Glyph::Text(3);
+
+/// A glyph to draw: a font and a code in its encoding.
+#[derive(Copy)]
+pub struct Drawn {
+    pub face: Face,
+    pub code: u8,
+    /// Whether the character has no glyph and `?` stands in for it.
+    pub missing: bool,
+}
+
+/// The glyph that is drawn for a character of a text in `face`. A missing character is drawn
+/// as `?` of `face`, and takes its width.
+pub fn drawn(face: Face, scalar: u32) -> Drawn
+    ensures result.code >= 32
+    ensures result.face == face || result.face == Face::Symbol
+    ensures result.missing ==> result.face == face && result.code == 63;
+
+example drawn(Face::Helvetica, 0x4E00) == Drawn { face: Face::Helvetica, code: 63, missing: true };
+example drawn(Face::Helvetica, 0x4E00) != Drawn { face: Face::Symbol, code: 63, missing: true };
+
+/// Append the glyph names of the WinAnsiEncoding codes `from..to` in PostScript, as in `/A /B `.
+/// Eight codes make a line. A code without a glyph is `/.notdef`.
+///
+/// PDF has this encoding built in. An EPS file gives it to a text face as an encoding vector,
+/// which is `[`, the codes `0..256` and `]`. Symbol keeps its own.
+pub fn put_win_ansi(b: &mut Buffer, from: usize, to: usize)
+    uses alloc
+    requires from <= to && to <= 256
+    ensures b.data.len() >= old(b).data.len();
+
+example put_win_ansi(
+    Buffer { data: [91], full: false } => Buffer {
+        data: [91, 47, 65, 32, 47, 66, 32],
+        full: false,
+    },
+    65,
+    67,
+);
+example put_win_ansi(
+    Buffer { data: [91], full: false } => Buffer { data: [], full: false },
+    65,
+    67,
+) forbids ();

@@ -1,0 +1,36 @@
+use ml_real::{frexp, is_finite, pair_ldexp, power_of_two};
+use ml_stats_sums::{larger, plain};
+use ml_sum::{pair_add, pair_mul, two_sum};
+
+pub fn magnitude(xs: &[f64]) -> Result<f64, Error> {
+    let mut largest = 0.0;
+    for i in 0..xs.len() {
+        // A NaN is not above anything.
+        let size = f64_abs(xs[i]);
+        largest = if size > largest { size } else { largest };
+    }
+    if !is_finite(largest) {
+        return Err(Error::Domain);
+    }
+    Ok(largest)
+}
+
+/// The exponent of a unit in which differences do not overflow and products lose no bits.
+fn scale(largest: f64) -> i32 {
+    let k: i32 = frexp(largest).exponent;
+    if k > 1000 || k < -800 { if k < -1023 { -1023 } else { k } } else { 0 }
+}
+
+pub fn between(a: f64, b: f64, w: Pair) -> f64 {
+    if a == b || w.hi == 0.0 {
+        return a + 0.0;
+    }
+    if w.hi == 1.0 && w.lo == 0.0 {
+        return b + 0.0;
+    }
+    let shift = scale(larger(a, b));
+    let factor = power_of_two(0 -% shift);
+    let from = a * factor;
+    let step = two_sum(b * factor, -from);
+    pair_ldexp(pair_add(plain(from), pair_mul(w, step)), shift) + 0.0
+}

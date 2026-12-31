@@ -1,0 +1,88 @@
+use ml_delimited_cells::Notes;
+use ml_delimited_look::Look;
+use ml_error::Error;
+use ml_table::{Column, Table, sound};
+use ml_text::{Span, inside};
+use ml_texts::Texts;
+
+/// Columns that grow cell by cell and find their kind on the way, by the rules of
+/// `ml_delimited_read`: integers, reals, truth values, and texts or a category for all else.
+///
+/// Numbers are kept without their digits. When a word follows them the column has to be text and
+/// needs the digits after all: `again` is then set, and the reader goes over its input once more
+/// and hands every cell to `put_text`.
+
+/// The kind that the cells agree on so far.
+#[derive(Copy)]
+pub enum Agreed {
+    Nothing,
+    Boolean,
+    Integer,
+    Real,
+    Text,
+}
+
+pub struct Growing {
+    /// How many cells were seen in the first pass.
+    pub rows: usize,
+    pub agreed: Agreed,
+    /// The cells of a column of integers, and truth values as 0 or 1.
+    pub integers: Vec<i64>,
+    /// The cells of a column of reals.
+    pub reals: Vec<f64>,
+    pub valid: Vec<bool>,
+    pub texts: Texts,
+    pub again: bool,
+    pub notes: Notes,
+}
+
+/// A column without cells. With `infer` false it is text from the start.
+pub fn growing(infer: bool) -> Growing
+    ensures result.valid.len() == 0 && !result.again;
+
+/// Add the cell of row `row`, counted from 1, that looks like `seen` and is written as `s`.
+pub fn put(c: &mut Growing, seen: Look, s: &[u8], row: usize) -> Result<(), Error>
+    uses alloc
+    ensures old(c).again ==> c.valid.len() == old(c).valid.len();
+
+/// Add missing cells until there are `rows`.
+pub fn pad(c: &mut Growing, rows: usize) -> Result<(), Error>
+    uses alloc
+    ensures old(c).again ==> c.valid.len() == old(c).valid.len();
+
+/// Decide about integers beyond an `i64`: a column of integers with one of them is text. Call it
+/// for every column after the last row and before a second pass.
+pub fn settled(c: &mut Growing) -> Result<(), Error>
+    uses alloc
+    ensures old(c).notes.large == 0 ==> c.valid.len() == old(c).valid.len();
+
+/// Add a cell in the second pass. It does nothing unless `again` is set.
+pub fn put_text(c: &mut Growing, s: &[u8], present: bool) -> Result<(), Error>
+    uses alloc
+    ensures !old(c).again ==> c.valid.len() == old(c).valid.len();
+
+/// Add missing cells until there are `rows`, in the second pass.
+pub fn pad_text(c: &mut Growing, rows: usize) -> Result<(), Error>
+    uses alloc
+    ensures !old(c).again ==> c.valid.len() == old(c).valid.len();
+
+/// Take the cells out of `c` and make a column of them. A text column becomes a category when at
+/// most half as many different texts as present ones are in it, and at most `categories`.
+/// `Error::Shape` when it has not `rows` cells.
+pub fn finished(c: &mut Growing, name: Vec<u8>, rows: usize, categories: usize) -> Result<
+    Column,
+    Error,
+>
+    uses alloc;
+
+/// A table of finished columns with these names. Names are made different as in
+/// `ml_delimited_layout::distinct_names`.
+pub fn assembled(columns: &mut [Growing], names: &Texts, rows: usize, categories: usize) -> Result<
+    Table,
+    Error,
+>
+    uses alloc
+    ensures match result {
+        Ok(t) => sound(t),
+        Err(_) => true,
+    };

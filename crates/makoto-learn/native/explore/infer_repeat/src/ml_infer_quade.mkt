@@ -1,0 +1,172 @@
+use ml_infer::{Caution, Effect, Kind, Reference, blank, options};
+use ml_infer_blocks::{Blocks, blocks};
+use ml_infer_counts::wide;
+use ml_infer_tail::{fisher, next_to_one, put, put_rest};
+use ml_real::{INFINITY, NAN};
+use ml_sort::argsort;
+use ml_sum::{fast_two_sum, pair_div, total};
+use ml_vec::{filled, push};
+
+/// Sort exact differences by their rounded value and then their residual.
+/// Opposite finite endpoints can be more than MAX apart. Only in this
+/// case halve both endpoints before subtracting. Both halves are exact
+/// since each magnitude is then at least half the spacing below MAX.
+fn range_key(lo: f64, hi: f64) -> u128 {
+    let cut = hi - lo == INFINITY;
+    let a = if cut { 0.5 * hi } else { hi };
+    let b = if cut { -0.5 * lo } else { -lo };
+    let d = if f64_abs(a) >= f64_abs(b) { fast_two_sum(a, b) } else { fast_two_sum(b, a) };
+    let sign: u64 = 0x8000000000000000;
+    let upper = f64_to_bits(f64_abs(d.hi)) | (if cut { sign } else { 0 });
+    let tail: u64 = f64_to_bits(f64_abs(d.lo));
+    let lower = if d.lo < 0.0 { sign -% tail } else { sign +% tail };
+    ((upper as% u128) <<% 64) | (lower as% u128)
+}
+
+fn span(xs: &[f64]) -> Option<u128> {
+    let mut lo = INFINITY;
+    let mut hi = -INFINITY;
+    for i in 0..xs.len() {
+        let x = xs[i];
+        if x != x {
+            return None;
+        }
+        if x < lo {
+            lo = x;
+        }
+        if x > hi {
+            hi = x;
+        }
+    }
+    Some(range_key(lo, hi))
+}
+
+fn key(keys: &[u128], order: &[usize], i: usize) -> u128 {
+    if i < order.len() && order[i] < keys.len() { keys[order[i]] } else { 0 }
+}
+
+/// Twice the mean rank of the range of each complete row.
+fn weights(ys: &[f64], k: usize) -> Result<Vec<u64>, Error>
+    uses alloc
+{
+    if k == 0 {
+        return Err(Error::Domain);
+    }
+    let mut keys: Vec<u128> = vec_new();
+    for i in 0..ys.len() / k {
+        let from = i *% k;
+        let end = from +% k;
+        if from <= end && end <= ys.len() {
+            match span(&ys[from..end]) {
+                Some(v) => push(&mut keys, v)?,
+                None => {}
+            }
+        }
+    }
+    let order = argsort(&keys)?;
+    let n = order.len();
+    let mut out = filled(n, 0u64)?;
+    let mut lo: usize = 0;
+    for _group in 0..n {
+        if lo >= n {
+            break;
+        }
+        let v = key(&keys, &order, lo);
+        let mut hi = lo + 1;
+        for h in lo + 1..n
+            invariant hi <= n
+            invariant lo < hi
+        {
+            if key(&keys, &order, h) != v {
+                break;
+            }
+            hi = h + 1;
+        }
+        for h in lo..hi {
+            if h < order.len() && order[h] < out.len() {
+                out[order[h]] = (lo +% hi +% 1) as% u64;
+            }
+        }
+        lo = hi;
+    }
+    Ok(out)
+}
+
+fn square(a: u128, b: u128) -> u128 {
+    let x = if a > b { a -% b } else { b -% a };
+    x *% x
+}
+
+/// Each term is four times a signed score. Keep positive and negative
+/// sums separate. With nk < 2^24 each absolute term is below 2^25.
+/// The sum of all squares is below 2^74. After two factors no greater
+/// than n < 2^23 the numerator still fits in 120 bits.
+fn test(b: &Blocks, w: &[u64]) -> Result<Test, Error>
+    uses alloc
+{
+    if b.rows < 2 || b.columns < 2 {
+        return Err(Error::Domain);
+    }
+    if b.rows != w.len() {
+        return Err(Error::Shape);
+    }
+    let n = b.rows as% u128;
+    let k = b.columns as% u128;
+    let mut all: u128 = 0;
+    let mut between: u128 = 0;
+    for j in 0..b.columns {
+        let mut plus: u128 = 0;
+        let mut minus: u128 = 0;
+        for i in 0..w.len() {
+            let idx = i *% b.columns +% j;
+            if idx >= b.ranks.len() {
+                return Err(Error::Shape);
+            }
+            let p = (w[i] as% u128) *% (b.ranks[idx] as% u128);
+            let q = (w[i] as% u128) *% (k +% 1);
+            plus = plus +% p;
+            minus = minus +% q;
+            all = all +% square(p, q);
+        }
+        between = between +% square(plus, minus);
+    }
+    let scaled = n *% all;
+    if between >= scaled {
+        return Err(Error::Domain);
+    }
+    let within = scaled -% between;
+    let mut r = blank(Kind::Quade, options());
+    r.reference = Reference::Fisher;
+    r.level = NAN;
+    r.df = (b.columns -% 1) as% f64;
+    let residual = wide((n -% 1) *% (k -% 1));
+    r.df_within = residual.hi;
+    r.first = b.rows;
+    r.groups = b.columns;
+    r.tied = b.tied;
+    r.missing = b.missing;
+    r.effect_kind = Effect::EtaSquared;
+    r.effect = total(pair_div(wide(between), wide(scaled)));
+    r.statistic = total(pair_div(wide((n -% 1) *% between), wide(within)));
+    let df = r.df;
+    put(&mut r, fisher(wide(between), wide(within), df, residual, true));
+    if next_to_one(&r) {
+        put_rest(&mut r, fisher(wide(between), wide(within), df, residual, false));
+    }
+    if b.rows < 10 {
+        r.caution = Caution::SmallSample;
+    }
+    Ok(r)
+}
+
+pub fn quade(ys: &[f64], columns: usize) -> Result<Test, Error> {
+    let b = blocks(&ys, columns, false)?;
+    let w = weights(&ys, columns)?;
+    test(&b, &w)
+}
+
+pub fn quade_present(ys: &[f64], columns: usize) -> Result<Test, Error> {
+    let b = blocks(&ys, columns, true)?;
+    let w = weights(&ys, columns)?;
+    test(&b, &w)
+}

@@ -1,0 +1,97 @@
+use ml_infer::{Alternative, Caution, Effect, Kind, Method, Reference, blank, options};
+use ml_infer_arrangements::{countable, split};
+use ml_infer_blocks::{Blocks, blocks, sums};
+use ml_infer_counts::{put_exact, wide};
+use ml_infer_tail::{chi_squared, put};
+use ml_real::NAN;
+use ml_sum::{Pair, pair_div, pair_mul};
+use ml_vec::push;
+
+fn sum_of(p: Pair) -> f64 {
+    p.hi + p.lo
+}
+
+/// Whether to count. `Error::Limit` when that is wanted and not possible.
+fn counts(b: &Blocks, m: Method) -> Result<bool, Error> {
+    let fits = countable(b.mixed, b.columns);
+    match m {
+        Method::Asymptotic => Ok(false),
+        Method::Automatic => Ok(fits),
+        Method::Exact => if fits { Ok(true) } else { Err(Error::Limit) },
+    }
+}
+
+fn judged(kind: Kind, b: &Blocks, o: Options) -> Result<Test, Error>
+    uses alloc
+{
+    let mut s = [0u128; 2];
+    sums(&mut s, &b.ranks, b.columns)?;
+    if s[1] == 0 {
+        return Err(Error::Domain);
+    }
+    let exact = counts(&b, o.method)?;
+    let k = b.columns as% u128;
+    let mut r = blank(kind, options());
+    r.level = NAN;
+    let q = pair_div(wide((k -% 1) *% s[0]), wide(s[1]));
+    r.statistic = sum_of(q);
+    r.effect = sum_of(pair_div(wide(s[0]), wide((b.rows as% u128) *% s[1])));
+    r.effect_kind = Effect::KendallW;
+    r.first = b.rows;
+    r.groups = b.columns;
+    r.missing = b.missing;
+    r.tied = b.tied;
+    if exact {
+        r.reference = Reference::Exact;
+        let mut n = [0u128; 2];
+        split(&mut n, &b.ranks, b.columns, s[0])?;
+        put_exact(&mut r, &n, 1, Alternative::Greater);
+        return Ok(r);
+    }
+    let df = (b.columns -% 1) as% f64;
+    r.reference = Reference::ChiSquared;
+    r.df = df;
+    put(&mut r, chi_squared(q, df));
+    if b.rows < 10 {
+        r.caution = Caution::SmallSample;
+    }
+    Ok(r)
+}
+
+pub fn friedman(ys: &[f64], columns: usize, o: Options) -> Result<Test, Error> {
+    let b = blocks(&ys, columns, false)?;
+    judged(Kind::Friedman, &b, o)
+}
+
+pub fn friedman_present(ys: &[f64], columns: usize, o: Options) -> Result<Test, Error> {
+    let b = blocks(&ys, columns, true)?;
+    judged(Kind::Friedman, &b, o)
+}
+
+/// The codes as numbers, with a NaN for each above 1.
+fn as_numbers(codes: &[usize]) -> Result<Vec<f64>, Error>
+    uses alloc
+{
+    let mut v: Vec<f64> = vec_new();
+    for i in 0..codes.len() {
+        let x = match codes[i] {
+            0 => 0.0,
+            1 => 1.0,
+            _ => NAN,
+        };
+        push(&mut v, x)?;
+    }
+    Ok(v)
+}
+
+pub fn cochran_q(codes: &[usize], columns: usize, o: Options) -> Result<Test, Error> {
+    let v = as_numbers(&codes)?;
+    let b = blocks(&v, columns, false)?;
+    judged(Kind::CochranQ, &b, o)
+}
+
+pub fn cochran_q_present(codes: &[usize], columns: usize, o: Options) -> Result<Test, Error> {
+    let v = as_numbers(&codes)?;
+    let b = blocks(&v, columns, true)?;
+    judged(Kind::CochranQ, &b, o)
+}

@@ -1,0 +1,370 @@
+use ml_cluster_lanes::{all_squared, packed, squared};
+use ml_draw::uniform;
+use ml_matrix::is_valid;
+use ml_random::below;
+use ml_real::INFINITY;
+use ml_vec::{fill, filled, product, row_fits};
+
+pub fn usual_trials(count: usize) -> usize {
+    let x = ml_log::ln(count as% f64) as% usize;
+    if x < 64 { 2 + x } else { 2 }
+}
+
+fn sum_of(near: &[f64]) -> f64 {
+    let mut s: f64 = 0.0;
+    for i in 0..near.len() {
+        s = s + near[i];
+    }
+    s
+}
+
+/// The first place at which the running sum exceeds `target`.
+fn place(near: &[f64], target: f64) -> Option<usize>
+    ensures match result {
+        Some(i) => i < near.len(),
+        None => true,
+    }
+{
+    let mut s: f64 = 0.0;
+    for i in 0..near.len() {
+        s = s + near[i];
+        if s > target {
+            return Some(i);
+        }
+    }
+    None
+}
+
+/// The first row that is not among the first `count` chosen ones. There are more rows than
+/// chosen ones, so one of the rows up to `count` is free.
+fn lowest_free(chosen: &[usize], count: usize, rows: usize) -> usize
+    requires rows > 0
+    ensures result < rows
+{
+    for i in 0..rows {
+        let mut taken: bool = false;
+        for c in 0..chosen.len() {
+            taken = taken || (c < count && chosen[c] == i);
+        }
+        if !taken {
+            return i;
+        }
+    }
+    0
+}
+
+/// Lower each distance to that from the row `at` where this is smaller.
+fn renew(data: &[f64], rows: usize, cols: usize, at: usize, near: &mut [f64])
+    requires data.len() == rows * cols && at < rows && near.len() == rows
+    ensures near.len() == old(near).len()
+{
+    for i in 0..rows
+        invariant near.len() == rows
+    {
+        proof {
+            row_fits(i as int, rows as int, cols as int);
+            row_fits(at as int, rows as int, cols as int);
+        }
+        let d = squared(&data[at * cols..at * cols + cols], &data[i * cols..i * cols + cols]);
+        if d < near[i] {
+            near[i] = d;
+        }
+    }
+}
+
+/// Copy the rows `drawn` into the table `out`.
+fn copy_rows(data: &[f64], rows: usize, cols: usize, drawn: &[usize], count: usize, out: &mut [f64])
+    requires data.len() == rows * cols && out.len() == count * cols && drawn.len() == count
+    ensures out.len() == old(out).len()
+{
+    for t in 0..count
+        invariant out.len() == count * cols
+    {
+        let i = drawn[t];
+        if i < rows {
+            proof {
+                row_fits(i as int, rows as int, cols as int);
+                row_fits(t as int, count as int, cols as int);
+            }
+            ml_matrix_cells::copy(
+                &data[i * cols..i * cols + cols],
+                &mut out[t * cols..t * cols + cols],
+            );
+        }
+    }
+}
+
+/// Add to each trial what a row at the squared distances `d` leaves with it.
+fn add_least(sums: &mut [f64], d: &[f64], own: f64)
+    requires sums.len() == d.len()
+    ensures sums.len() == old(sums).len()
+{
+    for t in 0..d.len()
+        invariant sums.len() == d.len()
+    {
+        sums[t] = sums[t] + (if d[t] < own { d[t] } else { own });
+    }
+}
+
+/// For each trial the sum that remains when its row becomes a centre.
+fn remaining(
+    data: &[f64],
+    rows: usize,
+    cols: usize,
+    panels: &[f64],
+    near: &[f64],
+    spare: &mut [f64],
+    sums: &mut [f64],
+)
+    requires data.len() == rows * cols && near.len() == rows && spare.len() == sums.len()
+    ensures spare.len() == old(spare).len()
+    ensures sums.len() == old(sums).len()
+{
+    fill(&mut sums, 0.0);
+    for i in 0..rows
+        invariant spare.len() == old(spare).len()
+        invariant sums.len() == spare.len()
+    {
+        proof {
+            row_fits(i as int, rows as int, cols as int);
+        }
+        all_squared(&panels, &data[i * cols..i * cols + cols], &mut spare);
+        add_least(&mut sums, &spare, near[i]);
+    }
+}
+
+fn least_place(sums: &[f64]) -> usize {
+    let mut at: usize = 0;
+    let mut least: f64 = INFINITY;
+    for t in 0..sums.len() {
+        if sums[t] < least {
+            least = sums[t];
+            at = t;
+        }
+    }
+    at
+}
+
+/// Draw a row for each trial. `free` is the row to take when every row lies on a centre.
+fn draw_rows(near: &[f64], free: usize, drawn: &mut [usize], r: &mut Rng)
+    ensures drawn.len() == old(drawn).len()
+{
+    let whole = sum_of(&near);
+    for t in 0..drawn.len()
+        invariant drawn.len() == old(drawn).len()
+    {
+        let u = uniform(&mut r);
+        drawn[t] = match place(&near, u * whole) {
+            Some(i) => i,
+            None => free,
+        };
+    }
+}
+
+/// The row of trial `t`, or `free` when there is none.
+fn row_of(drawn: &[usize], t: usize, rows: usize, free: usize) -> usize
+    requires free < rows
+    ensures result < rows
+{
+    if t < drawn.len() && drawn[t] < rows { drawn[t] } else { free }
+}
+
+/// The best of `trials` drawn rows.
+fn next_seed(
+    data: &[f64],
+    rows: usize,
+    cols: usize,
+    near: &[f64],
+    free: usize,
+    trials: usize,
+    r: &mut Rng,
+) -> Result<usize, Error>
+    uses alloc
+    requires data.len() == rows * cols && near.len() == rows && free < rows
+    ensures match result {
+        Ok(i) => i < rows,
+        Err(_) => true,
+    }
+{
+    let mut drawn = filled(trials, 0usize)?;
+    draw_rows(&near, free, &mut drawn, &mut r);
+    let best = best_trial(&data, rows, cols, &near, &drawn, trials)?;
+    let at = row_of(&drawn, best, rows, free);
+    Ok(at)
+}
+
+/// The number of the trial that leaves the smallest sum. One trial needs no comparison.
+fn best_trial(
+    data: &[f64],
+    rows: usize,
+    cols: usize,
+    near: &[f64],
+    drawn: &[usize],
+    trials: usize,
+) -> Result<usize, Error>
+    uses alloc
+    requires data.len() == rows * cols && near.len() == rows && drawn.len() == trials
+{
+    if trials < 2 {
+        return Ok(0);
+    }
+    let mut own = room(trials, cols)?;
+    copy_rows(&data, rows, cols, &drawn, trials, &mut own);
+    let panels = packed(&own, trials, cols)?;
+    let mut spare = filled(trials, 0.0)?;
+    let mut sums = filled(trials, 0.0)?;
+    remaining(&data, rows, cols, &panels, &near, &mut spare, &mut sums);
+    Ok(least_place(&sums))
+}
+
+fn zeros_for(n: usize, ghost size: int) -> Result<Vec<f64>, Error>
+    uses alloc
+    requires n == size
+    ensures match result {
+        Ok(v) => v.len() == size,
+        Err(_) => true,
+    }
+{
+    let v = filled(n, 0.0)?;
+    Ok(v)
+}
+
+fn room(rows: usize, cols: usize) -> Result<Vec<f64>, Error>
+    uses alloc
+    ensures match result {
+        Ok(v) => v.len() == rows * cols,
+        Err(_) => true,
+    }
+{
+    match product(rows, cols) {
+        Some(n) => zeros_for(n, rows * cols),
+        None => Err(Error::Limit),
+    }
+}
+
+fn set_row(chosen: &mut [usize], c: usize, at: usize, rows: usize)
+    requires within(chosen@, rows as int) && at < rows
+    ensures chosen.len() == old(chosen).len()
+    ensures within(chosen@, rows as int)
+{
+    if c < chosen.len() {
+        chosen[c] = at;
+    }
+}
+
+/// Choose the row for place `c`, unless it is place 0, and renew the distances.
+fn choose_one(
+    data: &[f64],
+    rows: usize,
+    cols: usize,
+    trials: usize,
+    c: usize,
+    chosen: &mut [usize],
+    near: &mut [f64],
+    r: &mut Rng,
+) -> Result<(), Error>
+    uses alloc
+    requires data.len() == rows * cols && near.len() == rows && rows > 0
+    requires within(chosen@, rows as int)
+    ensures chosen.len() == old(chosen).len()
+    ensures near.len() == old(near).len()
+    ensures within(chosen@, rows as int)
+{
+    if c > 0 {
+        let whole = sum_of(&near);
+        let free = if whole > 0.0 { 0 } else { lowest_free(&chosen, c, rows) };
+        let at = next_seed(&data, rows, cols, &near, free, trials, &mut r)?;
+        set_row(&mut chosen, c, at, rows);
+    }
+    let last = row_of(&chosen, c, rows, 0);
+    renew(&data, rows, cols, last, &mut near);
+    Ok(())
+}
+
+/// Choose the rows for the places from 1 on, after that for place 0 is chosen.
+fn choose_rest(
+    data: &[f64],
+    rows: usize,
+    cols: usize,
+    trials: usize,
+    chosen: &mut [usize],
+    near: &mut [f64],
+    r: &mut Rng,
+) -> Result<(), Error>
+    uses alloc
+    requires data.len() == rows * cols && near.len() == rows && rows > 0
+    requires within(chosen@, rows as int)
+    ensures chosen.len() == old(chosen).len()
+    ensures within(chosen@, rows as int)
+{
+    for c in 0..chosen.len()
+        invariant chosen.len() == old(chosen).len()
+        invariant near.len() == rows
+        invariant within(chosen@, rows as int)
+    {
+        choose_one(&data, rows, cols, trials, c, &mut chosen, &mut near, &mut r)?;
+    }
+    Ok(())
+}
+
+pub fn seeds(points: &Matrix, count: usize, trials: usize, r: &mut Rng) -> Result<
+    Vec<usize>,
+    Error,
+> {
+    if !is_valid(&points) {
+        return Err(Error::Shape);
+    }
+    let rows = points.rows;
+    if count == 0 || count > rows || trials == 0 {
+        return Err(Error::Domain);
+    }
+    let first = below(&mut r, rows as u64);
+    let near = filled(rows, INFINITY)?;
+    grown(&points.data, rows, points.cols, count, trials, first as usize, near, &mut r)
+}
+
+/// The seeds that begin with the row `first`.
+fn grown(
+    data: &[f64],
+    rows: usize,
+    cols: usize,
+    count: usize,
+    trials: usize,
+    first: usize,
+    near: Vec<f64>,
+    r: &mut Rng,
+) -> Result<Vec<usize>, Error>
+    uses alloc
+    requires data.len() == rows * cols && near.len() == rows && first < rows
+    ensures match result {
+        Ok(v) => v.len() == count,
+        Err(_) => true,
+    }
+    ensures match result {
+        Ok(v) => within(v@, rows as int),
+        Err(_) => true,
+    }
+{
+    let mut distances = near;
+    let mut chosen = start(count, first, rows)?;
+    choose_rest(&data, rows, cols, trials, &mut chosen, &mut distances, &mut r)?;
+    Ok(chosen)
+}
+
+/// `count` copies of the row `first`.
+fn start(count: usize, first: usize, rows: usize) -> Result<Vec<usize>, Error>
+    uses alloc
+    requires first < rows
+    ensures match result {
+        Ok(v) => v.len() == count,
+        Err(_) => true,
+    }
+    ensures match result {
+        Ok(v) => within(v@, rows as int),
+        Err(_) => true,
+    }
+{
+    let mut v = filled(count, first)?;
+    fill(&mut v, first);
+    Ok(v)
+}

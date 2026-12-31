@@ -1,0 +1,393 @@
+use ml_buffer::Buffer;
+use ml_charts_data::{Split, gathered, occurring, part, reordered, split};
+use ml_charts_density::{Account, account, density_of, flag_density, tell_density};
+use ml_charts_page::{
+    blank,
+    height_for_rows,
+    plain_name,
+    row_name,
+    say_counts,
+    sparse,
+    tell_all,
+    title_from,
+    upright_name,
+};
+use ml_charts_spread::{folded, is_log, unfold, unfolded};
+use ml_charts_text::{count, counted, decimals};
+use ml_plot_scale::Scale;
+use ml_plot_theme::{column, hue};
+use ml_shapes::Marker;
+use ml_stats_box::{BoxSummary, REACH, box_summary};
+use ml_stats_order::{order, sorted};
+use ml_stats_quantile::{Method, median};
+use ml_vec::{copied, push};
+
+pub fn group_options() -> GroupOptions {
+    GroupOptions {
+        theme: column(),
+        style: Style::Automatic,
+        axis: Spread::Automatic,
+        most: 12,
+        ordered: false,
+        empty: false,
+        lying: None,
+        grow: true,
+        stated: true,
+    }
+}
+
+/// The levels that are drawn, with their values on the scale of the axis.
+struct Groups {
+    levels: Levels,
+    parts: Split,
+    log: bool,
+}
+
+fn present_values(s: &Split, log: bool) -> Result<Split, Error>
+    uses alloc
+{
+    Ok(
+        Split {
+            values: folded(&s.values, log)?,
+            starts: copied(&s.starts)?,
+            without_level: s.without_level,
+            without_number: s.without_number,
+            without_both: s.without_both,
+        },
+    )
+}
+
+/// The levels as they are, for a function that takes them.
+fn all_of(l: &Levels) -> Result<Levels, Error>
+    uses alloc
+{
+    let mut own: Vec<usize> = vec_new();
+    for i in 0..l.names.len() {
+        push(&mut own, i)?;
+    }
+    reordered(&l, &own)
+}
+
+fn prepared(y: &Numbers, l: &Levels, o: GroupOptions) -> Result<Groups, Error>
+    uses alloc
+{
+    let there = if o.empty { all_of(&l)? } else { occurring(&l)? };
+    let mut few = gathered(there, if o.most < 2 { 2 } else { o.most })?;
+    if o.ordered {
+        let first = split(&y, &few)?;
+        let own = by_median(&first, few.names.len(), few.others > 0)?;
+        few = reordered(&few, &own)?;
+    }
+    let s = split(&y, &few)?;
+    let log = !y.dates && is_log(&s.values, o.axis)?;
+    let parts = present_values(&s, log)?;
+    Ok(Groups { levels: few, parts: parts, log: log })
+}
+
+/// The levels from the one with the greatest median on. Those without a value come last but for the others.
+fn by_median(s: &Split, n: usize, others: bool) -> Result<Vec<usize>, Error>
+    uses alloc
+{
+    let mut keys: Vec<f64> = vec_new();
+    for k in 0..n {
+        let xs = part(&s, k)?;
+        let m = if xs.len() > 0 { 0.0 - median(&xs)? } else { 1e308 };
+        push(&mut keys, if others && k + 1 == n { 1.7e308 } else { m })?;
+    }
+    order(&keys)
+}
+
+/// The largest number of values of a level.
+fn largest(s: &Split) -> usize {
+    let mut most: usize = 0;
+    for k in 0..s.starts.len() {
+        if k > 0 {
+            let n = s.starts[k] -% s.starts[k - 1];
+            if n > most {
+                most = n;
+            }
+        }
+    }
+    most
+}
+
+fn size_of(s: &Split, k: usize) -> usize {
+    if k < s.starts.len() && k +% 1 < s.starts.len() {
+        return s.starts[k +% 1] -% s.starts[k];
+    }
+    0
+}
+
+/// The number of characters of a name in markup, about.
+fn length_of(name: &[u8]) -> usize {
+    let mut n: usize = 0;
+    for i in 0..name.len() {
+        if name[i] / 64 != 2 && name[i] != 92 {
+            n = n +% 1;
+        }
+    }
+    n
+}
+
+fn lies(l: &Levels, o: GroupOptions) -> bool {
+    if let Some(b) = o.lying {
+        return b;
+    }
+    if l.names.len() > 6 {
+        return true;
+    }
+    for i in 0..l.names.len() {
+        if length_of(&l.names[i]) > 14 {
+            return true;
+        }
+    }
+    false
+}
+
+pub fn grouped(y: &Numbers, l: &Levels, o: GroupOptions) -> Result<Figure, Error> {
+    let mut f = Figure::new(o.theme);
+    let g = prepared(&y, &l, o)?;
+    if o.grow && lies(&g.levels, o) {
+        f.theme.height = height_for_rows(&o.theme, g.levels.names.len(), 2.4);
+    }
+    draw(&mut f, &y, &g, o)?;
+    Ok(f)
+}
+
+pub fn grouped_on(f: &mut Figure, y: &Numbers, l: &Levels, o: GroupOptions) -> Result<(), Error> {
+    let g = prepared(&y, &l, o)?;
+    draw(&mut f, &y, &g, o)
+}
+
+fn draw(f: &mut Figure, y: &Numbers, g: &Groups, o: GroupOptions) -> Result<(), Error>
+    uses alloc
+{
+    let t = f.theme;
+    if lies(&g.levels, o) {
+        let name = upright_name(&g.levels.name, &t)?;
+        f.x_label(&name);
+    } else {
+        f.x_label(&g.levels.name);
+    }
+    f.y_label(&y.name);
+    let n = g.parts.values.len();
+    let style = settled(o.style, &g.parts);
+    let mut a: Account = account();
+    draw_all(&mut f, &y, &g, o, style, &mut a)?;
+    if o.stated {
+        let mut b = Buffer::new();
+        let gone = g.parts.without_level +% g.parts.without_number +% g.parts.without_both;
+        say_counts(&mut b, n, gone, 0);
+        flag_density(&mut b, a);
+        title_from(&mut f, b);
+    }
+    describe(&mut f, &y, &g, style, a)
+}
+
+fn draw_all(
+    f: &mut Figure,
+    y: &Numbers,
+    g: &Groups,
+    o: GroupOptions,
+    style: Style,
+    a: &mut Account,
+) -> Result<(), Error>
+    uses alloc
+{
+    let n = g.parts.values.len();
+    if n == 0 {
+        blank(&mut f, "No values");
+        return Ok(());
+    }
+    if y.dates {
+        f.y_scale(Scale::Date);
+    }
+    if g.log {
+        f.y_scale(Scale::Log);
+    }
+    if lies(&g.levels, o) {
+        f.sideways();
+    }
+    row_names(&mut f, &g.levels.names, &g.parts, !o.empty)?;
+    for k in 0..g.levels.names.len() {
+        let xs = part(&g.parts, k)?;
+        if xs.len() > 0 {
+            one(&mut f, k as% f64, &xs, g.log, style, &mut a)?;
+        }
+    }
+    Ok(())
+}
+
+/// Each level with its number of values.
+fn row_names(f: &mut Figure, names: &[Vec<u8>], parts: &Split, sized: bool) -> Result<(), Error>
+    uses alloc
+{
+    let t = f.theme;
+    for k in 0..names.len() {
+        let mut b = Buffer::new();
+        let own = row_name(&names[k], &t)?;
+        b.text(&own);
+        if sized {
+            b.text(" (");
+            count(&mut b, size_of(&parts, k));
+            b.text(")");
+        }
+        let name = b.finish()?;
+        f.x_name(&name);
+    }
+    Ok(())
+}
+
+fn settled(s: Style, p: &Split) -> Style {
+    match s {
+        Style::Automatic => if largest(&p) <= 60 { Style::Points } else { Style::Boxes },
+        _ => s,
+    }
+}
+
+fn one(f: &mut Figure, at: f64, xs: &[f64], log: bool, style: Style, a: &mut Account) -> Result<
+    (),
+    Error,
+>
+    uses alloc
+{
+    match style {
+        Style::Violins => violin(&mut f, at, &xs, log, &mut a),
+        Style::Points => points(&mut f, at, &xs, log),
+        _ => box_of(&mut f, at, &xs, log),
+    }
+}
+
+fn span(xs: &[f64]) -> Result<f64, Error> {
+    let e = ml_stats::extent(&xs)?;
+    Ok(e.high - e.low)
+}
+
+fn box_of(f: &mut Figure, at: f64, xs: &[f64], log: bool) -> Result<(), Error>
+    uses alloc
+{
+    let t = f.theme;
+    let s: BoxSummary = box_summary(&xs, Method::Linear, REACH)?;
+    let five = [s.lower_whisker, s.lower_quartile, s.median, s.upper_quartile, s.upper_whisker];
+    let u = unfolded(&five, log)?;
+    let mut far: Vec<f64> = vec_new();
+    if s.outliers.len() > 0 {
+        let rings = sorted(&s.outliers)?;
+        let few = sparse(&rings, span(&xs)? / 400.0)?;
+        far = unfolded(&few, log)?;
+    }
+    f.box_plot(at, &u, &far);
+    f.color(hue(&t, 0));
+    f.marker(Marker::Circle);
+    Ok(())
+}
+
+fn points(f: &mut Figure, at: f64, xs: &[f64], log: bool) -> Result<(), Error>
+    uses alloc
+{
+    let t = f.theme;
+    let u = unfolded(&xs, log)?;
+    f.swarm(at, &u);
+    f.color(hue(&t, 0));
+    f.marker(Marker::Circle);
+    let m = unfold(median(&xs)?, log);
+    let from = [at - 0.32];
+    let to = [at + 0.32];
+    let level = [m];
+    f.segments(&from, &level, &to, &level);
+    f.color(t.ink);
+    f.width(1.2 * t.line);
+    Ok(())
+}
+
+fn violin(f: &mut Figure, at: f64, xs: &[f64], log: bool, a: &mut Account) -> Result<(), Error>
+    uses alloc
+{
+    let t = f.theme;
+    let own = sorted(&xs)?;
+    let low = if own.len() > 0 { own[0] } else { 0.0 };
+    let high = if own.len() > 0 { own[own.len() - 1] } else { 0.0 };
+    let shape = density_of(&own, None, low, high, 121, !log, &mut a)?;
+    let Some(d) = shape else {
+        // Too few different values for a density.
+        return points(&mut f, at, &xs, log);
+    };
+    let u = unfolded(&d.grid, log)?;
+    f.violin(at, &u, &d.values);
+    f.color(hue(&t, 0));
+    let s = box_summary(&own, Method::Linear, REACH)?;
+    let where_at = [at];
+    let from = [unfold(s.lower_quartile, log)];
+    let to = [unfold(s.upper_quartile, log)];
+    let middle = [unfold(s.median, log)];
+    f.segments(&where_at, &from, &where_at, &to);
+    f.color(hue(&t, 0));
+    f.width(3.0 * t.line);
+    f.scatter(&where_at, &middle);
+    f.color(t.paper);
+    f.marker(Marker::Circle);
+    f.size(0.5 * t.marker);
+    Ok(())
+}
+
+fn describe(f: &mut Figure, y: &Numbers, g: &Groups, style: Style, a: Account) -> Result<(), Error>
+    uses alloc
+{
+    let mut b = Buffer::new();
+    plain_name(&mut b, &y.name);
+    b.text(" by ");
+    plain_name(&mut b, &g.levels.name);
+    b.text(": ");
+    counted(&mut b, g.parts.values.len(), "value");
+    if g.parts.without_number > 0 {
+        b.text(", ");
+        count(&mut b, g.parts.without_number);
+        b.text(" missing numbers");
+    }
+    if g.parts.without_level > 0 {
+        b.text(", ");
+        count(&mut b, g.parts.without_level);
+        b.text(" numbers without a level");
+    }
+    if g.parts.without_both > 0 {
+        b.text(", ");
+        count(&mut b, g.parts.without_both);
+        b.text(" rows without either");
+    }
+    b.text(".");
+    match style {
+        Style::Violins => {
+            b.text(" Outlines are density estimates of equal area, cut off at the least and the");
+            b.text(
+                " largest value, bars reach from the lower to the upper quartile, and points are medians.",
+            );
+        }
+        Style::Points => b.text(" Each point is a value, and lines are medians."),
+        _ => {
+            b.text(
+                " Boxes reach from the lower to the upper quartile with a line at the median, whiskers",
+            );
+            b.text(
+                " to the last values within 1.5 interquartile ranges, and rings are values beyond.",
+            );
+        }
+    }
+    tell_density(&mut b, a);
+    if g.levels.others > 0 {
+        b.text(" The last group holds the ");
+        count(&mut b, g.levels.others);
+        b.text(" levels with the fewest rows.");
+    }
+    let r = ml_stats_groups::correlation_ratio_present(
+        &g.levels.codes,
+        g.levels.names.len(),
+        &y.values,
+    );
+    if let Ok(e) = r {
+        b.text(" Between the groups lies ");
+        decimals(&mut b, 100.0 * e.squared, 0);
+        b.text("% of the variance.");
+    }
+    tell_all(&mut f, b);
+    Ok(())
+}

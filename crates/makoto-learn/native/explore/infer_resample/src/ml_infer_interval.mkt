@@ -1,0 +1,119 @@
+use ml_erf::normal_quantile_middle;
+use ml_normal::{cdf, quantile, sf_quantile};
+use ml_real::{INFINITY, NAN, is_finite};
+use ml_stats_quantile::{Method, quantile_of_sorted};
+use ml_stats_sums::number;
+use ml_sum::pair_div;
+
+struct Sums {
+    squares: f64,
+    cubes: f64,
+}
+
+/// The sums over the values `from..to`, divided by the powers of their number.
+fn sums(values: &[f64], from: usize, to: usize) -> Sums {
+    let mut s = Sums { squares: 0.0, cubes: 0.0 };
+    if from >= to {
+        return s;
+    }
+    let n = (to -% from) as% f64;
+    let mut m = 0.0;
+    for i in from..to {
+        if i < values.len() {
+            // From the first value, so that equal values give exact zeros.
+            m = m + (values[i] - values[from]);
+        }
+    }
+    m = m / n;
+    for i in from..to {
+        if i < values.len() {
+            let u = m - (values[i] - values[from]);
+            s.squares = s.squares + u * u;
+            s.cubes = s.cubes + u * u * u;
+        }
+    }
+    let f = (n - 1.0) / n;
+    s.squares = s.squares * f * f;
+    s.cubes = s.cubes * f * f * f;
+    s
+}
+
+pub fn acceleration(values: &[f64], first: usize) -> f64 {
+    let n = values.len();
+    let k = if first < n { first } else { n };
+    let a = sums(&values, 0, k);
+    let b = sums(&values, k, n);
+    let squares = a.squares + b.squares;
+    if squares == 0.0 {
+        return 0.0;
+    }
+    (a.cubes + b.cubes) / (6.0 * squares * f64_sqrt(squares))
+}
+
+pub fn correction(values: &[f64], estimate: f64) -> f64 {
+    let mut twice: usize = 0;
+    for i in 0..values.len() {
+        if values[i] < estimate {
+            twice = twice +% 2;
+        } else {
+            if values[i] == estimate {
+                twice = twice +% 1;
+            }
+        }
+    }
+    let n = values.len();
+    if n == 0 {
+        return NAN;
+    }
+    // Near the middle the distance of the share from one half decides.
+    let above = twice > n;
+    let far = pair_div(number(if above { twice -% n } else { n -% twice }), number(2 *% n));
+    let least = if above { 2 *% n -% twice } else { twice };
+    let z = if far.hi > 0.4 {
+        sf_quantile(least as% f64 / (2.0 * (n as% f64)))
+    } else {
+        let middle = normal_quantile_middle(far);
+        middle.hi + middle.lo
+    };
+    if above { z } else { 0.0 - z }
+}
+
+pub fn position(sorted: &[f64], p: f64) -> f64 {
+    match quantile_of_sorted(&sorted, p, Method::Weibull) {
+        Ok(x) => x,
+        Err(_) => NAN,
+    }
+}
+
+pub fn corrected(p: f64, z0: f64, a: f64) -> f64 {
+    let z = z0 + quantile(p);
+    cdf(z0 + z / (1.0 - a * z))
+}
+
+/// Remove the end that a one-sided interval does not have.
+fn kept(i: Interval, side: Alternative) -> Interval {
+    match side {
+        Alternative::TwoSided => i,
+        Alternative::Less => Interval { low: -INFINITY, high: i.high },
+        Alternative::Greater => Interval { low: i.low, high: INFINITY },
+    }
+}
+
+pub fn percentile(sorted: &[f64], q: f64, side: Alternative) -> Interval {
+    kept(Interval { low: position(&sorted, q), high: position(&sorted, 1.0 - q) }, side)
+}
+
+pub fn basic(sorted: &[f64], q: f64, side: Alternative, estimate: f64) -> Interval {
+    let low = estimate + (estimate - position(&sorted, 1.0 - q));
+    let high = estimate + (estimate - position(&sorted, q));
+    kept(Interval { low: low, high: high }, side)
+}
+
+pub fn accelerated(sorted: &[f64], q: f64, side: Alternative, z0: f64, a: f64) -> Interval {
+    if !is_finite(z0) || !is_finite(a) {
+        return Interval { low: NAN, high: NAN };
+    }
+    let low = position(&sorted, corrected(q, z0, a));
+    let high = position(&sorted, corrected(1.0 - q, z0, a));
+    kept(Interval { low: low, high: high }, side)
+}

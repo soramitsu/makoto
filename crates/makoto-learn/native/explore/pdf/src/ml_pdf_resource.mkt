@@ -1,0 +1,67 @@
+use ml_pdf_file::put_reference;
+use ml_sort::sort;
+
+pub fn put_resource_name(d: &mut Buffer, kind: u64, n: usize) {
+    d.byte(47);
+    if kind == FONT {
+        d.byte(70);
+    } else if kind == STATE {
+        d.byte(71);
+    } else {
+        d.byte(88);
+    }
+    d.uint(n as u64);
+}
+
+pub fn put_blending(d: &mut Buffer) {
+    d.text("/Group << /Type /Group /S /Transparency /I true /CS /DeviceRGB >> ");
+}
+
+pub fn put_resources(d: &mut Buffer, used: Vec<u64>) {
+    let mut all = used;
+    let sorted = sort(&mut all);
+    if let Err(_) = sorted {
+        d.full = true;
+    }
+    d.text("/Resources <<");
+    for kind in 0..3u64
+        invariant d.data.len() >= old(d).data.len()
+    {
+        put_kind(&mut d, kind, &all);
+    }
+    d.text(" >>");
+}
+
+/// The resources of one kind, each once.
+fn put_kind(d: &mut Buffer, kind: u64, all: &[u64])
+    uses alloc
+    ensures d.data.len() >= old(d).data.len()
+{
+    let mut some = false;
+    for i in 0..all.len()
+        invariant d.data.len() >= old(d).data.len()
+    {
+        let x = all[i];
+        let again: bool = if i > 0 { all[i - 1] == x } else { false };
+        if x >> 48 == kind && !again {
+            if !some {
+                if kind == FONT {
+                    d.text(" /Font <<");
+                } else if kind == STATE {
+                    d.text(" /ExtGState <<");
+                } else {
+                    d.text(" /XObject <<");
+                }
+                some = true;
+            }
+            let n: usize = (x & 0xffffffffffff) as usize;
+            d.byte(32);
+            put_resource_name(&mut d, kind, n);
+            d.byte(32);
+            put_reference(&mut d, n);
+        }
+    }
+    if some {
+        d.text(" >>");
+    }
+}

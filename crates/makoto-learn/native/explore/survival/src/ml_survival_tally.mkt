@@ -1,0 +1,704 @@
+use ml_extended::{Power, exactly, exp_extended, times};
+use ml_real::{INFINITY, pair_ldexp, power_of_two};
+use ml_stats_order::order;
+use ml_stats_sums::{ZERO, difference};
+use ml_sum::{pair_add, pair_div, pair_mul, two_sum};
+use ml_survival_order::{arranged, arrivals, stratum_end};
+use ml_survival_sample::{check, entry, weight};
+use ml_survival_weighting::{Common, VANISHED, at_first, is_allowed, passed, weight_of, with_events};
+use ml_vec::{filled, identity, product};
+
+/// Times with less weight than 2 to this power are left out.
+const FAINT: i32 = -400;
+
+/// Levels that a time without weight links must also be linked by times of at least this weight. The
+/// others could be too light to outweigh what is left out.
+const FIRM: i32 = -300;
+
+/// When the greatest weight is below 2 to this power, the scores are in its unit.
+const LOW: i32 = -200;
+
+const NOTHING: i32 = -2000000000;
+
+/// What one pass over the times finds out about the weights.
+struct Reach {
+    /// Greatest binary order among positive weights at times that count, or NOTHING.
+    /// Mark peaks at or below the log limit by a number below VANISHED.
+    top: i32,
+    /// A redundant link may still have a representable covariance.
+    refine: bool,
+    /// The parts of the levels as in `Tally::part`, with the links of the times of the weight `FIRM`
+    /// and more alone.
+    firm: Vec<usize>,
+    /// The same with those of the times that are left out.
+    part: Vec<usize>,
+}
+
+/// 2^53.
+const WHOLE: u64 = 0x20000000000000;
+
+pub fn is_tallied(t: &Tally) -> bool {
+    let k = t.levels;
+    if t.sizes.len() != k || t.events.len() != k || t.expected.len() != k {
+        return false;
+    }
+    if t.score.len() != k || t.part.len() != k {
+        return false;
+    }
+    match product(k, k) {
+        Some(m) => t.covariance.len() == m,
+        None => false,
+    }
+}
+
+/// A whole number as a pair, exact below 2^106.
+fn wide(v: u128) -> Pair {
+    let high = (v / 0x20000000000000) as% f64;
+    let low = (v % 0x20000000000000) as% f64;
+    two_sum(high * 9007199254740992.0, low)
+}
+
+fn wide_product(a: u64, b: u64) -> Pair {
+    wide((a as% u128) *% (b as% u128))
+}
+
+/// The weight of a row as a whole number, and `None` when it is none.
+fn count(s: &Sample, i: usize) -> Option<u64> {
+    let w = weight(&s, i);
+    if w > 9007199254740991.0 || f64_floor(w) != w {
+        return None;
+    }
+    Some(w as% u64)
+}
+
+/// The number that stands for the part of `k`.
+fn root(part: &[usize], k: usize) -> usize {
+    let mut at = k;
+    for _hop in 0..part.len() {
+        if at >= part.len() || part[at] == at {
+            break;
+        }
+        at = part[at];
+    }
+    at
+}
+
+/// Join the parts of all levels at risk.
+fn join(part: &mut [usize], here: &[u64])
+    ensures part.len() == old(part).len()
+{
+    let mut first = part.len();
+    for k in 0..here.len() {
+        if k < part.len() && here[k] > 0 {
+            let r = root(&part, k);
+            if first >= part.len() {
+                first = r;
+            } else {
+                if r < part.len() && r != first {
+                    // The least number stands for a part.
+                    if r < first {
+                        part[first] = r;
+                        first = r;
+                    } else {
+                        part[r] = first;
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn settle(part: &mut [usize])
+    ensures part.len() == old(part).len()
+{
+    for k in 0..part.len() {
+        let r = root(&part, k);
+        part[k] = r;
+    }
+}
+
+fn sum(v: &[u64]) -> u64 {
+    let mut t: u64 = 0;
+    for k in 0..v.len() {
+        t = t +% v[k];
+    }
+    t
+}
+
+/// Add the time to a row of the covariance: `c m ([j = k] n - m') / n^2` with `c` divided already.
+fn add_row(row: &mut [Pair], here: &[u64], k: usize, n: u64, c: Pair)
+    ensures row.len() == old(row).len()
+{
+    if k >= here.len() {
+        return;
+    }
+    let m = here[k];
+    for j in 0..row.len() {
+        if j < here.len() && here[j] > 0 {
+            let p = pair_mul(c, wide_product(m, if j == k { n -% m } else { here[j] }));
+            row[j] = pair_add(row[j], if j == k { p } else { difference(ZERO, p) });
+        }
+    }
+}
+
+fn add_table(table: &mut [Pair], levels: usize, here: &[u64], n: u64, c: Pair)
+    requires table.len() == levels * levels
+    ensures table.len() == old(table).len()
+{
+    for k in 0..levels {
+        if k < here.len() && here[k] > 0 {
+            proof {
+                ml_vec::row_fits(k as int, levels as int, levels as int);
+            }
+            add_row(&mut table[k * levels..k * levels + levels], &here, k, n, c);
+        }
+    }
+}
+
+fn add_scores(
+    expected: &mut [Pair],
+    score: &mut [Pair],
+    here: &[u64],
+    ended: &[u64],
+    d: u64,
+    n: u64,
+    rate: Pair,
+)
+    ensures expected.len() == old(expected).len()
+    ensures score.len() == old(score).len()
+{
+    let all = exactly(n as% f64);
+    for k in 0..here.len() {
+        if here[k] > 0 && k < ended.len() && k < expected.len() && k < score.len() {
+            let e = wide_product(d, here[k]);
+            let o = wide_product(ended[k], n);
+            expected[k] = pair_add(expected[k], pair_div(e, all));
+            score[k] = pair_add(score[k], pair_mul(rate, difference(o, e)));
+        }
+    }
+}
+
+/// How many levels have someone at risk, counted up to 2.
+fn present(here: &[u64]) -> usize {
+    let mut count: usize = 0;
+    for k in 0..here.len() {
+        if here[k] > 0 && count < 2 {
+            count = count + 1;
+        }
+    }
+    count
+}
+
+/// Integer part rounded down of the base-two logarithm of a positive
+/// weight. The high part is normal by the bounds of weight_of. The low
+/// part can take it below a power of two even when the rounded high part
+/// lands exactly on that power. The sign bit alone would include -0.
+fn weight_order(exponent: i32, high: u64, low: u64) -> i32 {
+    let field = ((high >> 52) & 0x7ff) as i32;
+    let rank = exponent +% field -% 1023;
+    if (high & 0xfffffffffffff) == 0 && low > 0x8000000000000000 {
+        return rank -% 1;
+    }
+    rank
+}
+
+/// The two graph tests use the same binary unit as the scores.
+fn retain_weight(rank: i32, unit: i32) -> bool {
+    rank -% unit >= FAINT
+}
+
+fn firm_weight(rank: i32, unit: i32) -> bool {
+    rank -% unit >= FIRM
+}
+
+fn small_peak(rank: i32) -> bool {
+    rank != NOTHING && rank < LOW
+}
+
+/// A positive omitted weight can give a representable covariance.
+/// If its order is below -600 then all such times together contribute
+/// less than 2^-1200 times the number of events, itself below 2^53.
+/// After rescaling, omitted weights are already below that bound.
+fn refine_time(rank: i32, unit: i32) -> bool {
+    unit == 0 && rank < FAINT && rank >= FAINT +% LOW
+}
+
+/// The binary order of a weight, or NOTHING for zero.
+fn size_of(w: Power) -> i32 {
+    if w.value.hi > 0.0 {
+        weight_order(w.exponent, f64_to_bits(w.value.hi), f64_to_bits(w.value.lo))
+    } else {
+        NOTHING
+    }
+}
+
+/// exp(-693147) lies strictly between 2^-1000000 and 2^-999999.
+/// Check the mantissa only in that bin. This test applies to the peak,
+/// independently of the relative cutoffs used to accumulate each term.
+fn peak_order(w: Power, rank: i32) -> i32 {
+    if rank == VANISHED {
+        let edge = exp_extended(exactly(-693147.0));
+        let here = times(w.value, power_of_two(w.exponent -% edge.exponent));
+        if here.hi < edge.value.hi || (here.hi == edge.value.hi && here.lo <= edge.value.lo) {
+            return VANISHED -% 1;
+        }
+    }
+    rank
+}
+
+/// The weight in the unit `2^unit`, and 0 when it is too small to count.
+fn in_unit(w: Power, rank: i32, unit: i32) -> Pair {
+    if w.value.hi == 0.0 || !retain_weight(rank, unit) {
+        return ZERO;
+    }
+    times(w.value, power_of_two(w.exponent -% unit))
+}
+
+/// One time with `d` events among `n` at risk.
+fn add_time(
+    t: &mut Tally,
+    reach: &mut Reach,
+    here: &[u64],
+    ended: &[u64],
+    d: u64,
+    n: u64,
+    weight: Power,
+    shared: Pair,
+) -> Pair
+    requires tallied(t)
+    ensures tallied(t)
+    ensures t.levels == old(t).levels
+{
+    // Otherwise the events are exactly those expected, whatever the weight, which can be beyond all
+    // numbers in this unit.
+    let counts = n > 1 && d < n && present(&here) > 1;
+    let own = if counts { size_of(weight) } else { NOTHING };
+    let w = if counts { in_unit(weight, own, t.unit) } else { ZERO };
+    let rate = if w.hi > 0.0 && shared.hi > 0.0 { shared } else { pair_div(w, exactly(n as% f64)) };
+    add_scores(&mut t.expected, &mut t.score, &here, &ended, d, n, rate);
+    if counts && weight.value.hi > 0.0 {
+        if refine_time(own, t.unit) {
+            reach.refine = true;
+        }
+        if own > reach.top {
+            reach.top = peak_order(weight, own);
+        }
+        let firm = firm_weight(own, t.unit);
+        if firm {
+            join(&mut reach.firm, &here);
+        }
+        if firm || w.hi == 0.0 {
+            join(&mut reach.part, &here);
+        }
+        if w.hi > 0.0 {
+            let all = exactly(n as% f64);
+            let share = pair_div(
+                wide_product(d, n -% d),
+                pair_mul(pair_mul(all, all), exactly((n -% 1) as% f64)),
+            );
+            add_table(&mut t.covariance, t.levels, &here, n, pair_mul(pair_mul(w, w), share));
+            join(&mut t.part, &here);
+        }
+    }
+    rate
+}
+
+/// Add or take away the weights of rows by their codes.
+fn shift(s: &Sample, codes: &[usize], rows: &[usize], seen_only: bool, away: bool, v: &mut [u64])
+    ensures v.len() == old(v).len()
+{
+    for k in 0..rows.len() {
+        let i = rows[k];
+        if i < codes.len() && i < s.seen.len() && codes[i] < v.len() {
+            if !seen_only || s.seen[i] {
+                let w = weight(&s, i) as% u64;
+                let g = codes[i];
+                v[g] = if away { v[g] -% w } else { v[g] +% w };
+            }
+        }
+    }
+}
+
+fn clear(v: &mut [u64])
+    ensures v.len() == old(v).len()
+{
+    for k in 0..v.len() {
+        v[k] = 0;
+    }
+}
+
+fn time(s: &Sample, i: usize) -> f64 {
+    if i < s.times.len() { s.times[i] } else { INFINITY }
+}
+
+/// The end of the run of rows from `from` on that have the same time.
+fn run_end(s: &Sample, rows: &[usize], from: usize) -> usize
+    requires from < rows.len()
+    ensures from < result && result <= rows.len()
+{
+    let t = time(&s, rows[from]);
+    let mut end = from + 1;
+    while end < rows.len() && time(&s, rows[end]) == t
+        invariant from < end && end <= rows.len()
+        decreases rows.len() - end
+    {
+        end = end + 1;
+    }
+    end
+}
+
+/// The end of the run of rows from `from` on that entered before `t`.
+fn entered(s: &Sample, arrivals: &[usize], from: usize, t: f64) -> usize
+    requires from <= arrivals.len()
+    ensures from <= result && result <= arrivals.len()
+{
+    let mut end = from;
+    while end < arrivals.len() && entry(&s, arrivals[end]) < t
+        invariant from <= end && end <= arrivals.len()
+        decreases arrivals.len() - end
+    {
+        end = end + 1;
+    }
+    end
+}
+
+/// The times of one stratum. `rows` are in the order of the times and `arrivals` in the order of the
+/// entries.
+fn stratum(
+    s: &Sample,
+    codes: &[usize],
+    rows: &[usize],
+    arrivals: &[usize],
+    weighting: Weighting,
+    t: &mut Tally,
+    reach: &mut Reach,
+    here: &mut [u64],
+    ended: &mut [u64],
+)
+    requires tallied(t)
+    ensures tallied(t)
+    ensures t.levels == old(t).levels
+    ensures here.len() == old(here).len()
+    ensures ended.len() == old(ended).len()
+{
+    clear(&mut here);
+    let mut c: Common = at_first();
+    // With weight S, the rate S / n is unchanged at the next event if its risk set has
+    // size n - d. Use the same pair again so that opposite whole products cancel exactly.
+    let survival_weight = match weighting {
+        Weighting::FlemingHarrington(a, b) => a == 1.0 && b == 0.0,
+        _ => false,
+    };
+    let mut remaining: u64 = 0;
+    let mut rate = ZERO;
+    let mut first: usize = 0;
+    let mut in_place: usize = 0;
+    while first < rows.len()
+        invariant tallied(t)
+        invariant t.levels == old(t).levels
+        invariant here.len() == old(here).len()
+        invariant ended.len() == old(ended).len()
+        invariant first <= rows.len()
+        invariant in_place <= arrivals.len()
+        decreases rows.len() - first
+    {
+        let x = time(&s, rows[first]);
+        let end = run_end(&s, &rows, first);
+        let next = entered(&s, &arrivals, in_place, x);
+        shift(&s, &codes, &arrivals[in_place..next], false, false, &mut here);
+        in_place = next;
+        clear(&mut ended);
+        shift(&s, &codes, &rows[first..end], true, false, &mut ended);
+        let d = sum(&ended);
+        let n = sum(&here);
+        if d > 0 && n >= d {
+            c = with_events(c, n, d);
+            let previous = if survival_weight && n == remaining { rate } else { ZERO };
+            rate = add_time(
+                &mut t,
+                &mut reach,
+                &here,
+                &ended,
+                d,
+                n,
+                weight_of(weighting, c, n),
+                previous,
+            );
+            remaining = n -% d;
+            c = passed(c, n, d);
+        }
+        shift(&s, &codes, &rows[first..end], false, true, &mut here);
+        first = end;
+    }
+}
+
+/// Whether every row has a code below `levels` and a whole weight. Their sum is in `total`.
+fn whole(s: &Sample, codes: &[usize], levels: usize, total: &mut u64) -> bool {
+    let mut ok = true;
+    let mut all: u64 = 0;
+    for i in 0..codes.len() {
+        if codes[i] >= levels {
+            ok = false;
+        }
+        match count(&s, i) {
+            Some(w) => {
+                // Beyond the limit the sum stays there, so that it cannot wrap.
+                all = if all >= WHOLE { WHOLE } else { all +% w };
+            }
+            None => {
+                ok = false;
+            }
+        }
+    }
+    total = all;
+    ok
+}
+
+fn blank(levels: usize, unit: i32) -> Result<Tally, Error>
+    uses alloc
+{
+    match product(levels, levels) {
+        Some(m) => {
+            let sizes = filled(levels, 0u64)?;
+            let events = filled(levels, 0u64)?;
+            let expected = filled(levels, ZERO)?;
+            let score = filled(levels, ZERO)?;
+            let covariance = filled(m, ZERO)?;
+            let part = identity(levels)?;
+            Ok(
+                Tally {
+                    levels: levels,
+                    sizes: sizes,
+                    events: events,
+                    expected: expected,
+                    unit: unit,
+                    score: score,
+                    covariance: covariance,
+                    part: part,
+                },
+            )
+        }
+        None => Err(Error::Limit),
+    }
+}
+
+/// Go through all strata.
+fn gather(
+    s: &Sample,
+    codes: &[usize],
+    strata: &[usize],
+    rows: &[usize],
+    arrivals: &[usize],
+    weighting: Weighting,
+    t: &mut Tally,
+    reach: &mut Reach,
+    here: &mut [u64],
+    ended: &mut [u64],
+)
+    requires tallied(t) && rows.len() == arrivals.len()
+    ensures tallied(t)
+    ensures t.levels == old(t).levels
+{
+    let mut first: usize = 0;
+    while first < rows.len()
+        invariant tallied(t)
+        invariant t.levels == old(t).levels
+        invariant first <= rows.len()
+        invariant rows.len() == arrivals.len()
+        decreases rows.len() - first
+    {
+        let end = stratum_end(&strata, &rows, first);
+        stratum(
+            &s,
+            &codes,
+            &rows[first..end],
+            &arrivals[first..end],
+            weighting,
+            &mut t,
+            &mut reach,
+            &mut here,
+            &mut ended,
+        );
+        first = end;
+    }
+}
+
+/// Public comparison statistics and fields use the same moments.
+/// A second accumulation can recover a representable cell even if
+/// its direct link was unnecessary for the graph. First verify the
+/// original graph and all domain cutoffs.
+pub fn comparison_tally(
+    s: &Sample,
+    codes: &[usize],
+    levels: usize,
+    strata: &[usize],
+    weighting: Weighting,
+) -> Result<Tally, Error> {
+    let t = counted(&s, &codes, levels, &strata, weighting, true)?;
+    if t.levels != levels {
+        return Err(Error::Shape);
+    }
+    Ok(t)
+}
+
+/// Return each moment to its original unit. If scaling a limb could
+/// underflow, use a single correctly rounded conversion of the pair.
+fn physical(v: &mut [Pair], shift: i32)
+    ensures v.len() == old(v).len()
+{
+    let ordinary = power_of_two(-1022 -% shift);
+    let factor = power_of_two(shift);
+    for i in 0..v.len() {
+        let p = v[i];
+        let small = f64_abs(p.hi) < ordinary || (p.lo != 0.0 && f64_abs(p.lo) < ordinary);
+        v[i] = if small { exactly(pair_ldexp(p, shift)) } else { times(p, factor) };
+    }
+}
+
+pub fn tally(
+    s: &Sample,
+    codes: &[usize],
+    levels: usize,
+    strata: &[usize],
+    weighting: Weighting,
+) -> Result<Tally, Error> {
+    let t = counted(&s, &codes, levels, &strata, weighting, false)?;
+    if t.levels != levels {
+        return Err(Error::Shape);
+    }
+    Ok(t)
+}
+
+/// Whether both lists put the levels into the same parts.
+fn is_same(a: &[usize], b: &[usize]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    for k in 0..a.len() {
+        if a[k] != b[k] {
+            return false;
+        }
+    }
+    true
+}
+
+/// All strata with the scores in the unit `2^unit`. `rows` are in the order of the strata and times.
+fn passage(
+    s: &Sample,
+    codes: &[usize],
+    levels: usize,
+    strata: &[usize],
+    rows: &[usize],
+    weighting: Weighting,
+    unit: i32,
+    reach: &mut Reach,
+) -> Result<Tally, Error>
+    uses alloc
+{
+    let mut t = blank(levels, unit)?;
+    if !is_tallied(&t) {
+        return Err(Error::Shape);
+    }
+    let mut here = filled(levels, 0u64)?;
+    let mut ended = filled(levels, 0u64)?;
+    shift(&s, &codes, &rows, false, false, &mut t.sizes);
+    shift(&s, &codes, &rows, true, false, &mut t.events);
+    if s.entries.len() == 0 {
+        gather(
+            &s,
+            &codes,
+            &strata,
+            &rows,
+            &rows,
+            weighting,
+            &mut t,
+            &mut reach,
+            &mut here,
+            &mut ended,
+        );
+    } else {
+        let entering = arrivals(&s, &strata)?;
+        if entering.len() != rows.len() {
+            return Err(Error::Shape);
+        }
+        gather(
+            &s,
+            &codes,
+            &strata,
+            &rows,
+            &entering,
+            weighting,
+            &mut t,
+            &mut reach,
+            &mut here,
+            &mut ended,
+        );
+    }
+    settle(&mut t.part);
+    settle(&mut reach.firm);
+    settle(&mut reach.part);
+    Ok(t)
+}
+
+fn unknown(levels: usize) -> Result<Reach, Error>
+    uses alloc
+{
+    let firm = identity(levels)?;
+    let part = identity(levels)?;
+    Ok(Reach { top: NOTHING, refine: false, firm: firm, part: part })
+}
+
+fn counted(
+    s: &Sample,
+    codes: &[usize],
+    levels: usize,
+    strata: &[usize],
+    weighting: Weighting,
+    reports: bool,
+) -> Result<Tally, Error>
+    uses alloc
+{
+    check(&s)?;
+    let n = s.times.len();
+    if codes.len() != n || (strata.len() != n && strata.len() != 0) {
+        return Err(Error::Shape);
+    }
+    let mut total: u64 = 0;
+    let good = whole(&s, &codes, levels, &mut total);
+    if !good || !is_allowed(weighting) {
+        return Err(Error::Domain);
+    }
+    if total >= WHOLE {
+        return Err(Error::Limit);
+    }
+    let places = order(&s.times)?;
+    let rows = arranged(&s, &strata, &places)?;
+    let mut reach = unknown(levels)?;
+    let mut t = passage(&s, &codes, levels, &strata, &rows, weighting, 0, &mut reach)?;
+    if small_peak(reach.top) {
+        if reach.top < VANISHED {
+            return Err(Error::Domain);
+        }
+        let unit = reach.top;
+        reach = unknown(levels)?;
+        t = passage(&s, &codes, levels, &strata, &rows, weighting, unit, &mut reach)?;
+    }
+    if !is_same(&reach.firm, &reach.part) {
+        return Err(Error::Domain);
+    }
+    if reports && reach.refine {
+        // LOW gives another 200 bits for the raw moments. This pass
+        // follows the original refusal test. Every added link must
+        // stay within the already accepted components.
+        let mut fresh = unknown(levels)?;
+        let mut extra = passage(&s, &codes, levels, &strata, &rows, weighting, LOW, &mut fresh)?;
+        if !is_same(&t.part, &extra.part) {
+            return Err(Error::Domain);
+        }
+        physical(&mut extra.score, LOW);
+        physical(&mut extra.covariance, LOW +% LOW);
+        extra.unit = 0;
+        return Ok(extra);
+    }
+    Ok(t)
+}

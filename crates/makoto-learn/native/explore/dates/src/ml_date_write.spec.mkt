@@ -1,0 +1,195 @@
+use ml_buffer::Buffer;
+use ml_date_moment::Unit;
+use ml_date_steps::{Every, Step};
+use ml_date_text::Order;
+use ml_error::Error;
+
+/// Writing dates and times. What is written here `ml_date_text` reads back in the same order.
+
+/// What stands behind a time.
+#[derive(Copy)]
+pub enum Zone {
+    /// Nothing, for a clock whose place is not known.
+    Unknown,
+    /// `Z`, for UTC.
+    Utc,
+    /// The moments are in UTC, and are written as a clock shows them that is this many minutes
+    /// ahead, with `+02:00` behind them. From -1439 to 1439.
+    Ahead(i64),
+}
+
+/// How to write. Start from `iso()`.
+#[derive(Copy)]
+pub struct Style {
+    pub order: Order,
+    /// The byte between day, month and year: 45, 47, 46 or, with the month by name, also 32.
+    pub separator: u8,
+    /// Whether the month is written as `Mar`.
+    pub named: bool,
+    /// The byte between date and time: 84 for a `T`, or 32.
+    pub gap: u8,
+    /// Whether to write seconds, and the digits of their fraction, up to 9. What is cut off is
+    /// rounded down.
+    pub seconds: bool,
+    pub places: usize,
+    pub zone: Zone,
+}
+
+/// ISO 8601: `2024-03-31T18:30:05`.
+pub fn iso() -> Style
+    ensures result.separator == 45 && !result.named && result.gap == 84;
+
+example iso() == Style {
+    order: Order::YearFirst,
+    separator: 45,
+    named: false,
+    gap: 84,
+    seconds: true,
+    places: 0,
+    zone: Zone::Unknown,
+};
+example iso() != Style {
+    order: Order::YearFirst,
+    separator: 47,
+    named: false,
+    gap: 84,
+    seconds: true,
+    places: 0,
+    zone: Zone::Unknown,
+};
+
+/// Append a day as `2024-03-31`. A year before 0 or after 9999 has a sign: `-0044-03-15`. The year
+/// before 1 is 0. `Error::Domain`, with nothing written, for a number that is no day.
+pub fn put_day(b: &mut Buffer, day: i64) -> Result<(), Error>
+    uses alloc
+    ensures b.data.len() >= old(b).data.len()
+    ensures day > 784351576776 ==> is_err(result);
+
+example put_day(
+    Buffer { data: [], full: false } => Buffer {
+        data: [49, 57, 55, 48, 45, 48, 49, 45, 48, 49],
+        full: false,
+    },
+    0,
+) == Ok(());
+example put_day(
+    Buffer { data: [], full: false } => Buffer { data: [], full: false },
+    784351576777,
+) != Ok(());
+
+/// Append the date of a day in a style. `Error::Domain`, with nothing written, for a number that
+/// is no day, for a separator beyond those that `Style` names, for `ClockOnly`, and for a year
+/// beyond 0 to 9999 in any style but that of ISO 8601.
+pub fn put_date(b: &mut Buffer, day: i64, s: &Style) -> Result<(), Error>
+    uses alloc
+    ensures b.data.len() >= old(b).data.len()
+    ensures day > 784351576776 ==> is_err(result);
+
+example put_date(
+    Buffer { data: [], full: false } => Buffer {
+        data: [49, 57, 55, 48, 45, 48, 49, 45, 48, 49],
+        full: false,
+    },
+    0,
+    Style {
+        order: Order::YearFirst,
+        separator: 45,
+        named: false,
+        gap: 84,
+        seconds: true,
+        places: 0,
+        zone: Zone::Unknown,
+    },
+) == Ok(());
+example put_date(
+    Buffer { data: [], full: false } => Buffer { data: [], full: false },
+    784351576777,
+    Style {
+        order: Order::YearFirst,
+        separator: 45,
+        named: false,
+        gap: 84,
+        seconds: true,
+        places: 0,
+        zone: Zone::Unknown,
+    },
+) != Ok(());
+
+/// Append a time of day, given in billionths of a second since midnight, as `18:30:05.250` with
+/// `places` digits of the fraction, up to 9, or as `18:30` without `seconds`. What is cut off is
+/// rounded down. `Error::Domain`, with nothing written, for a number that is no time of a day.
+pub fn put_clock(b: &mut Buffer, nano: i64, seconds: bool, places: usize) -> Result<(), Error>
+    uses alloc
+    ensures b.data.len() >= old(b).data.len()
+    ensures nano < 0 ==> is_err(result);
+
+example put_clock(
+    Buffer { data: [], full: false } => Buffer { data: [48, 48, 58, 48, 49], full: false },
+    60000000000,
+    false,
+    0,
+) == Ok(());
+example put_clock(
+    Buffer { data: [], full: false } => Buffer { data: [], full: false },
+    -1,
+    false,
+    0,
+) != Ok(());
+
+/// Append the moment `count` units after the beginning of 1970 in a style, without a time when the
+/// unit is a day. `ClockOnly` writes the time of day alone. The errors are those of `put_date`.
+pub fn put_moment(b: &mut Buffer, count: i64, u: Unit, s: &Style) -> Result<(), Error>
+    uses alloc
+    ensures b.data.len() >= old(b).data.len();
+
+example put_moment(
+    Buffer { data: [], full: false } => Buffer {
+        data: [49, 57, 55, 48, 45, 48, 49, 45, 48, 49],
+        full: false,
+    },
+    0,
+    Unit::Day,
+    Style {
+        order: Order::YearFirst,
+        separator: 45,
+        named: false,
+        gap: 84,
+        seconds: true,
+        places: 0,
+        zone: Zone::Unknown,
+    },
+) == Ok(());
+example put_moment(
+    Buffer { data: [65], full: false } => Buffer { data: [], full: false },
+    0,
+    Unit::Day,
+    Style {
+        order: Order::YearFirst,
+        separator: 45,
+        named: false,
+        gap: 84,
+        seconds: true,
+        places: 0,
+        zone: Zone::Unknown,
+    },
+) != Ok(());
+
+/// Append the name of period `n` of `ml_date_steps`: `2024`, `2024-Q1`, `2024-03`, `2024-W13`,
+/// `2024-03-31`, or `2024-03-31T18:30`. A period of several of them, or with a shift, has the name
+/// of its beginning: a year for years without a shift, a month for other periods of months, and a
+/// day for weeks. The errors are those of `ml_date_steps::begins`.
+pub fn put_period(b: &mut Buffer, n: i64, s: Step) -> Result<(), Error>
+    uses alloc
+    ensures b.data.len() >= old(b).data.len()
+    ensures s.count < 1 ==> is_err(result);
+
+example put_period(
+    Buffer { data: [], full: false } => Buffer { data: [50, 48, 50, 52], full: false },
+    2024,
+    Step { count: 1, every: Every::Year, shift: 0 },
+) == Ok(());
+example put_period(
+    Buffer { data: [], full: false } => Buffer { data: [], full: false },
+    2024,
+    Step { count: 0, every: Every::Year, shift: 0 },
+) != Ok(());

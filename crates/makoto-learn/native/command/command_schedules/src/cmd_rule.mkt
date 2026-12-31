@@ -1,0 +1,155 @@
+use cmd_draft::{block, cut, join, put, text};
+
+/// Add the text that consists of `parts`.
+fn cat<const N: usize>(d: &mut Draft, parts: [usize; N]) -> usize
+    uses alloc
+    ensures d.bodies.len() == old(d).bodies.len()
+{
+    join(&mut d, &parts)
+}
+
+/// Add the block with the lines of one text.
+fn boxed(d: &mut Draft, body: usize) -> usize
+    uses alloc
+    ensures d.bodies.len() == old(d).bodies.len()
+{
+    let parts = [body];
+    block(&mut d, &parts)
+}
+
+pub fn bind(d: &mut Draft, name: &[u8], value: usize) -> usize {
+    let name = put(&mut d, &name);
+    named(&mut d, name, value)
+}
+
+pub fn named(d: &mut Draft, name: usize, value: usize) -> usize {
+    let start = put(&mut d, "let ");
+    let is = put(&mut d, " = ");
+    let end = put(&mut d, ";\n");
+    cat(&mut d, [start, name, is, value, end])
+}
+
+pub fn give(d: &mut Draft, value: usize) -> usize {
+    let start = put(&mut d, "return ");
+    let end = put(&mut d, ";\n");
+    cat(&mut d, [start, value, end])
+}
+
+pub fn negated(d: &mut Draft, condition: usize) -> usize {
+    let start = put(&mut d, "!(");
+    let end = put(&mut d, ")");
+    cat(&mut d, [start, condition, end])
+}
+
+pub fn when(d: &mut Draft, condition: usize, body: usize) -> usize {
+    let start = put(&mut d, "if ");
+    let space = put(&mut d, " ");
+    let inner = boxed(&mut d, body);
+    let end = put(&mut d, "\n");
+    cat(&mut d, [start, condition, space, inner, end])
+}
+
+pub fn branch(d: &mut Draft, condition: usize, yes: usize, no: usize) -> usize {
+    let start = put(&mut d, "if ");
+    let space = put(&mut d, " ");
+    let taken = boxed(&mut d, yes);
+    let otherwise = put(&mut d, " else ");
+    let left = boxed(&mut d, no);
+    let end = put(&mut d, "\n");
+    cat(&mut d, [start, condition, space, taken, otherwise, left, end])
+}
+
+pub fn finish(
+    d: &mut Draft,
+    write: Write,
+    condition: usize,
+    store: usize,
+    yes: usize,
+    miss: usize,
+) -> usize {
+    match write {
+        Write::Branches => {
+            let taken = cat(&mut d, [store, yes]);
+            let left = cat(&mut d, [store, miss]);
+            branch(&mut d, condition, taken, left)
+        }
+        Write::Before => {
+            let end = branch(&mut d, condition, yes, miss);
+            cat(&mut d, [store, end])
+        }
+        Write::After => {
+            let test = bind(&mut d, "learn_test", condition);
+            let name = put(&mut d, "learn_test");
+            let end = branch(&mut d, name, yes, miss);
+            cat(&mut d, [test, store, end])
+        }
+    }
+}
+
+/// The number of a pick, of which there are at most three.
+fn digit(d: &mut Draft, i: usize) -> usize
+    uses alloc
+    ensures d.bodies.len() == old(d).bodies.len()
+{
+    if i > 2 {
+        return 0;
+    }
+    let digits = put(&mut d, "012");
+    cut(&mut d, digits, Span { start: i, end: i + 1 })
+}
+
+/// The name of the variable for the pick `i` in one arm. An arm that reads again what stands
+/// before the match needs a name of its own.
+fn name(d: &mut Draft, pick: Pick, i: usize, second: bool, prefix: &[u8]) -> usize
+    uses alloc
+    ensures d.bodies.len() == old(d).bodies.len()
+{
+    let again = second
+        && pick.first == At::Match
+        && (pick.second == At::Before || pick.second == At::After);
+    let start = if again { put(&mut d, "learn_local") } else { put(&mut d, &prefix) };
+    let number = digit(&mut d, i);
+    cat(&mut d, [start, number])
+}
+
+pub fn capture(d: &mut Draft, value: usize, picks: &[Pick], prefix: &[u8]) -> Reads {
+    let mut reads = Reads { shared: 0, before: [0, 0], after: [0, 0], returns: [0, 0] };
+    for arm in 0usize..2
+        invariant d.bodies.len() == old(d).bodies.len()
+    {
+        let mut from: usize = 0;
+        let mut made: usize = 0;
+        for i in 0..picks.len()
+            invariant d.bodies.len() == old(d).bodies.len()
+        {
+            let pick = picks[i];
+            let point = if arm == 0 { pick.first } else { pick.second };
+            if point != At::Return {
+                let local = name(&mut d, pick, i, arm == 1, &prefix);
+                let part = cut(&mut d, value, pick.at);
+                let line = named(&mut d, local, part);
+                match point {
+                    At::Match => {
+                        if arm == 0 {
+                            reads.shared = cat(&mut d, [reads.shared, line]);
+                        }
+                    }
+                    At::Before => {
+                        reads.before[arm] = cat(&mut d, [reads.before[arm], line]);
+                    }
+                    At::After => {
+                        reads.after[arm] = cat(&mut d, [reads.after[arm], line]);
+                    }
+                    At::Return => {}
+                }
+                let kept = cut(&mut d, value, Span { start: from, end: pick.at.start });
+                made = cat(&mut d, [made, kept, local]);
+                from = pick.at.end;
+            }
+        }
+        let x = text(&d, value);
+        let rest = cut(&mut d, value, Span { start: from, end: x.end - x.start });
+        reads.returns[arm] = cat(&mut d, [made, rest]);
+    }
+    reads
+}

@@ -1,0 +1,97 @@
+use learn_failure::Failure;
+use learn_minimize_block_cycles::Cycle;
+use learn_minimize_block_model::{Point, Surrogate};
+use learn_minimize_block_visited::Visited;
+
+/// The first radius and stride of a cycle of balanced directions, as parts of a span, and the
+/// number of batches before the signs repeat: Rust `Directions::Balanced`.
+#[derive(Copy)]
+pub struct Schedule {
+    pub radius: f64,
+    pub stride: f64,
+    pub period: usize,
+}
+
+/// Rust `block::Directions`.
+#[derive(Copy)]
+pub enum Directions {
+    Random,
+    AfterPreview,
+    AfterReview,
+    Balanced(Schedule),
+}
+
+/// The radius of the probes and the stride of the fitted step in a batch, as parts of a span.
+#[derive(Copy)]
+pub struct Scales {
+    pub radius: f64,
+    pub stride: f64,
+}
+
+/// Randomly project the box onto balanced directions: Rust `block::Projection`. The early search
+/// and the recovery search use the same cost contrasts and distinct rows.
+///
+/// `center` always holds the coordinates that the present batch is sampled around. Rust's
+/// `Center::Measured(i)` is `measured == Some(i)`, and `Center::Proposed` is `None` there. The
+/// vectors from `signs` to `low` are the tables of `learn_minimize_block_table`, where the signs
+/// are part of `upper` when `packed` is set.
+pub struct Projection {
+    pub start: usize,
+    pub keys: [u128; 16],
+    pub columns: Vec<u8>,
+    pub signs: Vec<u16>,
+    pub upper: Vec<u64>,
+    pub lower: Vec<u64>,
+    pub high: Vec<u128>,
+    pub low: Vec<u128>,
+    pub packed: bool,
+    pub cycle_seed: u64,
+    pub batch: usize,
+    pub rows: usize,
+    /// The log rows of the probes of the present batch.
+    pub probes: [usize; 16],
+    pub center: Vec<u128>,
+    pub measured: Option<usize>,
+    pub uniform_word: bool,
+    pub preview: bool,
+    pub extend_review: bool,
+    pub blend_after: Option<usize>,
+    pub directions: Directions,
+}
+
+/// The directions that a review asked for.
+pub fn balanced(cycle: Cycle) -> Directions;
+
+/// The scales of batch `batch` in a box with `dimension` movable axes: Rust `scales_at`.
+///
+/// Balanced directions take longer steps at first, then shrink twice as fast after roughly one
+/// measurement per axis.
+pub fn scales_at(directions: Directions, batch: usize, dimension: usize) -> Scales;
+
+impl Projection {
+    /// Start a projection search if the costs so far call for one: Rust `Projection::consider`.
+    /// `uniform_word` says that all spans are equal and fit in a word.
+    pub fn consider(model: &Surrogate, dimension: usize, uniform_word: bool) -> Result<
+        Option<Projection>,
+        Failure,
+    >
+        uses alloc;
+
+    /// Move a planned start from 384 to 256 measurements if the search went quiet: Rust
+    /// `Projection::review_wait`.
+    pub fn review_wait(&mut self, model: &Surrogate, best: usize) -> Result<(), Failure>
+        uses alloc;
+
+    /// The next input to measure, or none when the costs of a batch show no direction: Rust
+    /// `Projection::next`. `best` is the row of the incumbent and `axes` the movable axes in
+    /// their random order.
+    pub fn next(
+        &mut self,
+        model: &Surrogate,
+        best: usize,
+        axes: &[usize],
+        rng: &mut u64,
+        seen: &Visited,
+    ) -> Result<Option<Point>, Failure>
+        uses alloc;
+}

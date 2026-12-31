@@ -1,0 +1,323 @@
+use ml_draw::{chance, uniform_between};
+use ml_geometry::point;
+use ml_paint::rgb;
+use ml_plot_plan::{Role, Written, quad};
+use ml_random::seeded;
+use ml_space_camera::{Camera, Solid, moved, seen, solid, view};
+use ml_space_frame::corner;
+use ml_space_levels::{chosen, flat_levels};
+use ml_space_light::{lamp, lit};
+use ml_space_room::settled;
+use ml_vec::push;
+
+fn bits(b: &mut Buffer, x: f64)
+    uses alloc
+{
+    b.hex(f64_to_bits(x), 16);
+    b.byte(32);
+}
+
+pub fn cameras(b: &mut Buffer, seed: u64, n: usize, far: f64) -> Result<(), Error> {
+    let mut r = seeded(seed);
+    for i in 0..n {
+        // Some of them look along an axis or straight down.
+        let straight = chance(&mut r, 0.2);
+        let mut azimuth = uniform_between(&mut r, -720.0, 720.0);
+        let mut elevation = uniform_between(&mut r, -90.0, 90.0);
+        if straight {
+            azimuth = 90.0 * f64_floor(azimuth / 90.0);
+            elevation = 90.0 * f64_floor(elevation / 90.0 + 0.5);
+        }
+        let near = chance(&mut r, 0.5);
+        let eye = uniform_between(&mut r, 1.5, 10.0);
+        let x = uniform_between(&mut r, 0.0 - far, far);
+        let y = uniform_between(&mut r, 0.0 - far, far);
+        let z = uniform_between(&mut r, 0.0 - far, far);
+        let scale = uniform_between(&mut r, 50.0, 300.0);
+        let c = Camera {
+            azimuth: azimuth,
+            elevation: elevation,
+            distance: if near { Some(eye) } else { None },
+        };
+        let plain = view(c)?;
+        let v = moved(&plain, scale, point(100.0, 80.0));
+        let p = seen(&v, solid(x, y, z));
+        b.text("camera ");
+        bits(&mut b, azimuth);
+        bits(&mut b, elevation);
+        bits(&mut b, if near { eye } else { 0.0 });
+        bits(&mut b, x);
+        bits(&mut b, y);
+        bits(&mut b, z);
+        bits(&mut b, scale);
+        bits(&mut b, p.x);
+        bits(&mut b, p.y);
+        bits(&mut b, p.z);
+        b.byte(10);
+    }
+    Ok(())
+}
+
+fn number_of(r: Role) -> u64 {
+    match r {
+        Role::Below => 0,
+        Role::Beside => 1,
+        Role::Bar => 2,
+        Role::NameBelow => 3,
+        Role::NameBeside => 4,
+        Role::NameBar => 5,
+        Role::Power => 6,
+        Role::Title => 7,
+        Role::Letter => 8,
+        Role::Heading => 9,
+        Role::Key => 10,
+        Role::Note => 11,
+    }
+}
+
+/// The boxes around texts. `mine` says whether they belong to the box in space.
+fn write_texts(b: &mut Buffer, texts: &[Written], mine: bool)
+    uses alloc
+{
+    for i in 0..texts.len() {
+        let q = quad(&texts[i].label, texts[i].spot);
+        if mine {
+            b.text("text ");
+        } else {
+            b.text("side ");
+        }
+        b.uint(number_of(texts[i].role));
+        b.byte(32);
+        bits(&mut b, q.corner.x);
+        bits(&mut b, q.corner.y);
+        bits(&mut b, q.width);
+        bits(&mut b, q.height);
+        bits(&mut b, q.turn.cos);
+        bits(&mut b, q.turn.sin);
+        b.byte(10);
+    }
+}
+
+pub fn labels(
+    b: &mut Buffer,
+    fonts: &[Loaded],
+    s: &Space,
+    kind: usize,
+    azimuth: f64,
+    elevation: f64,
+    eye: f64,
+) -> Result<(), Error> {
+    let d = s.drawn_in(&fonts)?;
+    b.text("frame ");
+    b.uint(kind as u64);
+    b.byte(32);
+    bits(&mut b, azimuth);
+    bits(&mut b, elevation);
+    bits(&mut b, eye);
+    b.uint(d.report.omitted as u64);
+    b.byte(10);
+    b.text("box ");
+    for i in 0..8usize {
+        let x = if i % 2 == 0 { -1.0 } else { 1.0 };
+        let y = if i / 2 % 2 == 0 { -1.0 } else { 1.0 };
+        let z = if i / 4 == 0 { -1.0 } else { 1.0 };
+        let p = seen(&d.frame.view, corner(&d.frame.room, x, y, z));
+        bits(&mut b, p.x);
+        bits(&mut b, p.y);
+    }
+    b.byte(10);
+    for axis in 0..3usize {
+        let e = d.frame.edges[axis];
+        let p = seen(&d.frame.view, e.from);
+        let q = seen(&d.frame.view, e.to);
+        b.text("axis ");
+        b.uint(if e.shown { 1 } else { 0 });
+        b.byte(32);
+        bits(&mut b, p.x);
+        bits(&mut b, p.y);
+        bits(&mut b, q.x);
+        bits(&mut b, q.y);
+        b.byte(10);
+    }
+    write_texts(&mut b, &d.frame.texts, true);
+    write_texts(&mut b, &d.cell.texts, false);
+    Ok(())
+}
+
+fn number(xs: &[f64], i: usize) -> f64 {
+    if i < xs.len() { xs[i] } else { 0.0 / 0.0 }
+}
+
+pub fn places(b: &mut Buffer, s: &Space) -> Result<(), Error> {
+    let d = s.drawn()?;
+    for k in 0..s.bodies.len() {
+        b.text("grid ");
+        b.uint(s.bodies[k].cols as u64);
+        b.byte(10);
+        for i in 0..s.bodies[k].z.len() {
+            let x = number(&s.bodies[k].x, i);
+            let y = number(&s.bodies[k].y, i);
+            let q = settled(&d.frame.room, x, y, s.bodies[k].z[i]);
+            let p = seen(&d.frame.view, q);
+            bits(&mut b, q.x);
+            bits(&mut b, q.y);
+            bits(&mut b, q.z);
+            bits(&mut b, p.x);
+            bits(&mut b, p.y);
+            bits(&mut b, p.z);
+            b.byte(10);
+        }
+    }
+    Ok(())
+}
+
+pub fn counts(b: &mut Buffer, name: &[u8], s: &Space) -> Result<(), Error> {
+    let d = s.drawn()?;
+    let r = d.report;
+    b.text("report ");
+    b.text(&name);
+    b.byte(32);
+    let all = [
+        r.cells,
+        r.missing_cells,
+        r.reduced,
+        r.points,
+        r.missing,
+        r.hidden,
+        r.covered,
+        r.pieces,
+        r.crossings,
+        r.circles,
+        r.line_cuts,
+        r.wrong,
+        r.omitted,
+        r.flat_levels,
+    ];
+    for i in 0..14usize {
+        b.uint(all[i] as u64);
+        b.byte(32);
+    }
+    bits(&mut b, r.departure);
+    b.byte(10);
+    Ok(())
+}
+
+pub fn shadows(b: &mut Buffer, s: &Space) -> Result<(), Error> {
+    let d = s.drawn()?;
+    let v = d.frame.view;
+    b.text("view ");
+    bits(&mut b, s.camera.azimuth);
+    bits(&mut b, s.camera.elevation);
+    bits(&mut b, v.far);
+    bits(&mut b, v.scale);
+    bits(&mut b, v.at.x);
+    bits(&mut b, v.at.y);
+    bits(&mut b, d.frame.room.half.x);
+    bits(&mut b, d.frame.room.half.y);
+    bits(&mut b, d.frame.room.half.z);
+    b.byte(10);
+    for k in 0..s.bodies.len() {
+        b.text("across ");
+        numbers(&mut b, &s.bodies[k].shadows.across);
+        b.text("along ");
+        numbers(&mut b, &s.bodies[k].shadows.along);
+        for i in 0..s.bodies[k].z.len() {
+            b.text("height ");
+            bits(&mut b, number(&s.bodies[k].x, i));
+            bits(&mut b, number(&s.bodies[k].y, i));
+            bits(&mut b, s.bodies[k].z[i]);
+            b.byte(10);
+        }
+    }
+    places(&mut b, &s)
+}
+
+fn numbers(b: &mut Buffer, xs: &[f64])
+    uses alloc
+{
+    for i in 0..xs.len() {
+        bits(&mut b, xs[i]);
+    }
+    b.byte(10);
+}
+
+pub fn level_rules(b: &mut Buffer, seed: u64, n: usize, far: f64) -> Result<(), Error> {
+    let mut r = seeded(seed);
+    for i in 0..n {
+        // A surface with up to three flat parts, whose points lie a little off their height.
+        let cols = 4 + i % 13;
+        let rows = 3 + i % 11;
+        let size = uniform_between(&mut r, 0.0 - far, far);
+        let unit = ml_pow::pow(10.0, size);
+        let middle = uniform_between(&mut r, -1.5, 1.5);
+        let one = uniform_between(&mut r, -1.0, 1.0);
+        let two = uniform_between(&mut r, -1.0, 1.0);
+        let mut z: Vec<f64> = vec_new();
+        for j in 0..rows *% cols {
+            let u = uniform_between(&mut r, -1.0, 1.0);
+            let flat = if i % 4 == 0 { 0.0 - middle } else { if j % 5 < 2 { one } else { two } };
+            let rough = if j < rows *% cols / 2 && i % 5 > 0 { flat + 1e-9 * u } else { u };
+            push(&mut z, unit * (middle + rough))?;
+        }
+        if i % 7 == 6 {
+            push(&mut z, 0.0 / 0.0)?;
+            for j in 1..cols {
+                push(&mut z, unit * middle)?;
+            }
+        }
+        let about = 1 + i % 17;
+        let levels = chosen(&z, cols, about)?;
+        b.text("surface ");
+        b.uint(cols as u64);
+        b.byte(32);
+        b.uint(about as u64);
+        b.byte(32);
+        b.uint(flat_levels(&z, cols, &levels) as u64);
+        b.byte(32);
+        numbers(&mut b, &z);
+        b.text("levels ");
+        numbers(&mut b, &levels);
+        // Levels that somebody else has chosen, the first of them often in a flat part.
+        let first = number(&z, 0);
+        let own = [first, first + 0.3 * unit, first + 0.9 * unit];
+        let most = 1 + i % 3;
+        b.text("given ");
+        b.uint(flat_levels(&z, cols, &own[0..most]) as u64);
+        b.byte(32);
+        numbers(&mut b, &own[0..most]);
+    }
+    Ok(())
+}
+
+pub fn lights(b: &mut Buffer, seed: u64, n: usize, most: f64) -> Result<(), Error> {
+    let mut r = seeded(seed);
+    for i in 0..n {
+        let azimuth = uniform_between(&mut r, 0.0, 360.0);
+        let elevation = uniform_between(&mut r, -90.0, 90.0);
+        let v = view(Camera { azimuth: azimuth, elevation: elevation, distance: None })?;
+        let x = uniform_between(&mut r, -1.0, 1.0);
+        let y = uniform_between(&mut r, -1.0, 1.0);
+        let z = uniform_between(&mut r, -1.0, 1.0);
+        let red = uniform_between(&mut r, 0.0, 1.0);
+        let green = uniform_between(&mut r, 0.0, 1.0);
+        let blue = uniform_between(&mut r, 0.0, 1.0);
+        let power = uniform_between(&mut r, 0.0, most);
+        let strength = if i % 10 == 0 { 0.0 } else { power };
+        let c = lit(rgb(red, green, blue), solid(x, y, z), &v, lamp(&v), strength);
+        b.text("light ");
+        bits(&mut b, azimuth);
+        bits(&mut b, elevation);
+        bits(&mut b, x);
+        bits(&mut b, y);
+        bits(&mut b, z);
+        bits(&mut b, red);
+        bits(&mut b, green);
+        bits(&mut b, blue);
+        bits(&mut b, strength);
+        bits(&mut b, c.r);
+        bits(&mut b, c.g);
+        bits(&mut b, c.b);
+        b.byte(10);
+    }
+    Ok(())
+}

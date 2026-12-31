@@ -1,0 +1,225 @@
+use ml_vec::pop;
+use learn_extrema_phase::{Weight, population};
+use learn_extrema_types::lost;
+use learn_extrema_uniform::{draw, times};
+use learn_failure::{made, put};
+use ml_exp::exp;
+use ml_random::split_mix;
+use ml_real::{clamp, max};
+
+/// The least code with eleven bits like the endpoint.
+const DEEP: u16 = 176;
+
+/// Weighted tail events of a row.
+#[derive(Copy)]
+struct Mass {
+    total: f64,
+    squares: f64,
+    count: f64,
+}
+
+/// Add the weights of the deep hits of a row to the phases of `mass`.
+fn weigh(mass: &mut [f64], budget: usize, codes: &[u16], hits: &[Hit]) -> Mass {
+    let mut m = Mass { total: 0.0, squares: 0.0, count: 0.0 };
+    for i in 0..hits.len() {
+        let t: usize = hits[i].time;
+        // Use the exact prefix, even if converting the gap to f64 rounded it up to the cutoff.
+        if t < codes.len() && codes[t] >= DEEP && mass.len() > 0 {
+            let weight: f64 = 1.0 + exp(-(budget as% f64) * hits[i].gap);
+            let at: usize = t % mass.len();
+            mass[at] = mass[at] + weight;
+            m.total = m.total + weight;
+            m.squares = m.squares + weight * weight;
+            m.count = m.count + 1.0;
+        }
+    }
+    m
+}
+
+fn at(v: &[f64], i: usize) -> f64 {
+    if i < v.len() { v[i] } else { 0.0 }
+}
+
+/// The excess of each preferred phase of a row, in units of its approximate Poisson deviation,
+/// floored at the weight of one average event for sparse bins.
+fn profile(p: &Phases, mass: &[f64], m: Mass, len: usize) -> Result<Vec<f64>, Failure>
+    uses alloc
+{
+    let mut out: Vec<f64> = vec_new();
+    for i in 0..p.preferred.len() {
+        let phase: usize = p.preferred[i];
+        let exposure: f64 = (population(len, phase, p.period) as% f64) / (len as% f64);
+        let scale: f64 = max(f64_sqrt(m.squares * exposure), m.total / m.count);
+        put(&mut out, (at(&mass, phase) - m.total * exposure) / scale)?;
+    }
+    Ok(out)
+}
+
+/// The profiles of all rows, or none unless every recording has evidence.
+fn profiles(p: &Phases, budget: usize, codes: &[Vec<u16>], hits: &[Vec<Hit>]) -> Result<
+    Vec<Vec<f64>>,
+    Failure,
+>
+    uses alloc
+{
+    let mut all: Vec<Vec<f64>> = vec_new();
+    for i in 0..codes.len() {
+        if i < hits.len() {
+            let mut mass = made(p.period, 0.0f64)?;
+            let m = weigh(&mut mass, budget, &codes[i], &hits[i]);
+            if m.count == 0.0 {
+                return Ok(vec_new());
+            }
+            let row = profile(&p, &mass, m, codes[i].len())?;
+            put(&mut all, row)?;
+        }
+    }
+    Ok(all)
+}
+
+/// The weight of preferred phase `i` before normalization: the mean over the recordings less two
+/// deviations.
+fn consistency(all: &[Vec<f64>], i: usize) -> f64 {
+    let n: f64 = (if all.len() > 1 { all.len() } else { 1 }) as% f64;
+    let mut sum: f64 = -0.0;
+    for k in 0..all.len() {
+        sum = sum + at(&all[k], i);
+    }
+    let mean: f64 = sum / n;
+    let mut squares: f64 = -0.0;
+    for k in 0..all.len() {
+        let d: f64 = at(&all[k], i) - mean;
+        squares = squares + d * d;
+    }
+    let variance: f64 = squares / n;
+    let score: f64 = mean - 2.0 * f64_sqrt(variance);
+    exp(clamp(score, -4.0, 4.0))
+}
+
+pub fn fit_weights(p: &mut Phases, budget: usize, codes: &[Vec<u16>], hits: &[Vec<Hit>]) -> Result<
+    (),
+    Failure,
+> {
+    let all = profiles(&p, budget, &codes, &hits)?;
+    let mut raw: Vec<f64> = vec_new();
+    let mut sum: f64 = -0.0;
+    for i in 0..p.preferred.len() {
+        let w: f64 = consistency(&all, i);
+        put(&mut raw, w)?;
+        sum = sum + w;
+    }
+    let mut weights: Vec<Weight> = vec_new();
+    for i in 0..p.preferred.len() {
+        put(&mut weights, Weight { phase: p.preferred[i], weight: at(&raw, i) / sum })?;
+    }
+    p.weights = weights;
+    Ok(())
+}
+
+pub fn uneven(p: &Phases) -> bool {
+    for i in 0..p.weights.len() {
+        if i > 0 && p.weights[i - 1].weight != p.weights[i].weight {
+            return true;
+        }
+    }
+    false
+}
+
+pub fn weighted_starts(p: &Phases, len: usize, seed: u64) -> Result<WeightedStarts, Failure> {
+    // Split a fresh stream from the uniform prefix. Each within-phase permutation and the
+    // categorical draws use distinct child seeds.
+    let mut parent: u64 = seed;
+    let mut state: u64 = split_mix(&mut parent);
+    let mut pools: Vec<Pool> = vec_new();
+    let mut open: Vec<usize> = vec_new();
+    for i in 0..p.weights.len() {
+        let w = p.weights[i];
+        let n: usize = population(len, w.phase, p.period);
+        if n > 0 {
+            let child: u64 = split_mix(&mut state);
+            let pool = Pool { phase: w.phase, weight: w.weight, left: n, times: times(n, child) };
+            put(&mut open, pools.len())?;
+            put(&mut pools, pool)?;
+        }
+    }
+    let rest: u64 = split_mix(&mut state);
+    let selector: u64 = split_mix(&mut state);
+    Ok(
+        WeightedStarts {
+            period: p.period,
+            pools: pools,
+            open: open,
+            rest: times(len, rest),
+            selector: selector,
+        },
+    )
+}
+
+/// The weight of all times left in an open pool.
+fn share(pools: &[Pool], i: usize) -> f64 {
+    if i < pools.len() { pools[i].weight * (pools[i].left as% f64) } else { 0.0 }
+}
+
+/// The position in `open` that a number `u` in `0..1` selects.
+fn select(pools: &[Pool], open: &[usize], u: f64) -> usize {
+    let mut total: f64 = -0.0;
+    for i in 0..open.len() {
+        total = total + share(&pools, open[i]);
+    }
+    let mut target: f64 = u * total;
+    for i in 0..open.len() {
+        if i +% 1 >= open.len() {
+            return i;
+        }
+        target = target - share(&pools, open[i]);
+        if target < 0.0 {
+            return i;
+        }
+    }
+    0
+}
+
+/// Remove entry `i` and put the last one in its place.
+fn close(open: &mut Vec<usize>, i: usize) {
+    let last = pop(&mut open);
+    if let Some(x) = last {
+        if i < open.len() {
+            open[i] = x;
+        }
+    }
+}
+
+/// The next time of a pool.
+fn take(pool: &mut Pool, period: usize) -> Result<usize, Failure>
+    uses alloc
+{
+    let r = draw(&mut pool.times)?;
+    match r {
+        None => Err(lost()),
+        Some(k) => {
+            pool.left = pool.left -% 1;
+            Ok(pool.phase +% k *% period)
+        }
+    }
+}
+
+pub fn draw_weighted(s: &mut WeightedStarts) -> Result<Option<usize>, Failure> {
+    if s.open.len() == 0 {
+        return draw(&mut s.rest);
+    }
+    let word: u64 = split_mix(&mut s.selector);
+    let u: f64 = ((word >> 11) as% f64) / 9007199254740992.0;
+    let at: usize = select(&s.pools, &s.open, u);
+    if at >= s.open.len() {
+        return Err(lost());
+    }
+    let i: usize = s.open[at];
+    if i >= s.pools.len() {
+        return Err(lost());
+    }
+    let t = take(&mut s.pools[i], s.period)?;
+    if i < s.pools.len() && s.pools[i].left == 0 {
+        close(&mut s.open, at);
+    }
+    Ok(Some(t))
+}

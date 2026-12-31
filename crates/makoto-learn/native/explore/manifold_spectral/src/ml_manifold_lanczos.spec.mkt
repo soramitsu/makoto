@@ -1,0 +1,83 @@
+use ml_error::Error;
+use ml_random::Rng;
+
+/// The largest eigenvalues of a symmetric matrix that is known only by its products with
+/// vectors, by the method of Lanczos with full orthogonalization.
+///
+/// `ml_eigen` finds all eigenvalues of a matrix of `n` rows in a time that grows as `n^3`. This
+/// takes a few hundred products and a table of as many vectors of length `n`.
+
+/// A symmetric matrix.
+pub trait Operator {
+    /// `y = A x`. `y` holds nothing useful before.
+    fn apply(&self, x: &[f64], y: &mut [f64]) -> Result<(), Error>
+        uses alloc
+        requires x.len() == y.len()
+        ensures y.len() == old(y).len();
+}
+
+/// How far to go.
+#[derive(Copy)]
+pub struct Effort {
+    /// A pair counts as found when its residual, the norm of `A v - s v`, is at most this times
+    /// the largest magnitude of an approximate eigenvalue. `1e-10` is a good value, and about
+    /// `1e-14` is the least that can be reached.
+    pub tolerance: f64,
+    /// The largest number of products in one pass, and so the number of vectors in memory.
+    pub limit: usize,
+    /// Whether to look again for eigenvalues that the first pass missed.
+    pub again: bool,
+}
+
+/// Eigenvalues with their eigenvectors.
+pub struct Extreme {
+    /// The eigenvalues, the largest first.
+    pub values: Vec<f64>,
+    /// Their vectors one after the other, each of length `n` and of norm 1. Their signs are not
+    /// settled.
+    pub vectors: Vec<f64>,
+    /// The largest residual relative to the largest magnitude.
+    pub residual: f64,
+    /// The number of products in all passes.
+    pub products: usize,
+    /// Whether every pass met the tolerance and, with `again`, the last one found nothing larger.
+    pub converged: bool,
+}
+
+/// `e` holds as many vectors of length `n` as values, at most `count`.
+pub spec fn holds(e: Extreme, n: int, count: int) -> bool {
+    e.vectors.len() == e.values.len() * n && e.values.len() <= count
+}
+
+/// The `count` largest eigenvalues of `a`, a matrix of `n` rows, among the eigenvectors that are
+/// orthogonal to `known`. That table holds orthonormal eigenvectors of `a` one after the other,
+/// and may be empty. When fewer than `count` directions are left, the result has as many values
+/// as there are.
+///
+/// A pass starts from `n` normal numbers of `ml_draw::fill_normal`, made orthogonal to the known
+/// vectors. Step `j` multiplies the last vector of the basis by `a` and takes away its components
+/// along the known vectors and the whole basis, twice. The coefficients form a tridiagonal
+/// matrix, whose eigenvalues approximate those of `a`. Every fifth step tests their residuals.
+/// The pass ends when those of the largest `count` meet the tolerance, when no new direction is
+/// left, or at the limit.
+///
+/// A pass finds one vector for each different eigenvalue, however often the eigenvalue occurs.
+/// With `again`, further passes therefore look for the largest eigenvalue among the directions
+/// orthogonal to those found. When it is above the least of them by more than the tolerance, it
+/// takes its place, and another pass follows, at most `2 count + 2` in all.
+///
+/// `Error::Shape` when the length of `known` is not a multiple of `n` and `Error::Domain` when a
+/// product is not finite.
+pub fn largest<T: Operator>(
+    a: &T,
+    n: usize,
+    count: usize,
+    known: &[f64],
+    effort: Effort,
+    r: &mut Rng,
+) -> Result<Extreme, Error>
+    uses alloc
+    ensures match result {
+        Ok(e) => holds(e, n as int, count as int),
+        Err(_) => true,
+    };

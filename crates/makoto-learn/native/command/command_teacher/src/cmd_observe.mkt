@@ -1,0 +1,592 @@
+use cmd_pool::Mode;
+use cmd_batch::{BATCH, encode, label, put_digest};
+use cmd_entries::{Entries, add, add_text, add_uint, none, put_entries};
+use cmd_teach::teach;
+use cmd_value::{put_float, put_int, put_key, put_list, put_map, put_null, put_text, put_uint};
+use learn_failure::{cloned, hushed, join, plain, put};
+use learn_geometry::Teacher;
+use learn_geometry_blend::Geometry;
+use learn_radial_bands::BandStep;
+use learn_radial_queries::Check;
+use learn_radial_subunit::{MAX_BAND_PROBES, MAX_CLIPPED_PROBES, clipped_order, subunit_order};
+use ml_buffer::Buffer;
+
+/// What the teacher needs to know about the rows of a pool.
+struct Question {
+    cells: Vec<i64>,
+    /// The encoded arguments of each row, or nothing when they are the cells.
+    arguments: Vec<Vec<u8>>,
+    shape: Shape,
+    name: Vec<u8>,
+}
+
+/// Answers for single rows of a pool. A search of the library asks it.
+struct Asked {
+    question: Option<Question>,
+    steps: u64,
+}
+
+fn single(a: &Question, index: usize, steps: &mut u64) -> Result<Vec<i64>, Failure>
+    uses io, alloc
+{
+    let width = a.shape.inputs.len();
+    let start = index *% width;
+    let end = start +% width;
+    if start > end || end > a.cells.len() {
+        return Err(plain(Error::Shape));
+    }
+    let mut rows: Vec<u8> = vec_new();
+    if index < a.arguments.len() {
+        join(&mut rows, &a.arguments[index])?;
+    } else {
+        encode(&a.cells[start..end], &a.shape, &mut rows)?;
+    }
+    let done = teach(1, &rows);
+    let results = match done {
+        Ok(v) => v,
+        Err(e) => {
+            return Err(plain(e));
+        }
+    };
+    let mut labels: Vec<i64> = vec_new();
+    label(&results, 1, &a.shape, index, &a.name, &mut labels, &mut steps)?;
+    Ok(labels)
+}
+
+fn answer(a: &mut Asked, index: usize) -> Result<Vec<i64>, Failure>
+    uses io, alloc
+{
+    let mut steps = a.steps;
+    let labels = match a.question {
+        Some(q) => single(&q, index, &mut steps)?,
+        None => {
+            return Err(plain(Error::Shape));
+        }
+    };
+    a.steps = steps;
+    Ok(labels)
+}
+
+impl Teacher for Asked {
+    fn measure(&mut self, index: usize) -> Result<Vec<i64>, Failure>
+        uses io, alloc
+    {
+        let done = answer(&mut self, index);
+        match done {
+            Ok(v) => Ok(v),
+            Err(e) => Err(hushed(e)),
+        }
+    }
+}
+
+example Asked::measure(
+    Asked { question: None, steps: 0 } => Asked { question: None, steps: 0 },
+    0,
+) == Ok([4]);
+example Asked::measure(
+    Asked { question: None, steps: 0 } => Asked { question: None, steps: 0 },
+    0,
+) != Err(Failure { kind: Error::Memory, text: [7] });
+
+/// Measure every row.
+fn all(r: Rows, name: &[u8]) -> Result<Observed, Failure>
+    uses io, alloc
+{
+    let width = r.shape.inputs.len();
+    let mut labels: Vec<i64> = vec_new();
+    let mut steps: u64 = 0;
+    let count = r.pool.count;
+    let mut from: usize = 0;
+    while from < count
+        decreases count - from
+    {
+        let left: usize = count - from;
+        let to: usize = if left > BATCH { from + BATCH } else { count };
+        let start = from *% width;
+        let end = to *% width;
+        if start > end || end > r.pool.cells.len() {
+            return Err(plain(Error::Shape));
+        }
+        let mut rows: Vec<u8> = vec_new();
+        if r.arguments.len() >= count {
+            for i in from..to
+                invariant to <= r.arguments.len()
+            {
+                join(&mut rows, &r.arguments[i])?;
+            }
+        } else {
+            encode(&r.pool.cells[start..end], &r.shape, &mut rows)?;
+        }
+        let done = teach((to - from) as u64, &rows);
+        let results = match done {
+            Ok(v) => v,
+            Err(e) => {
+                return Err(plain(e));
+            }
+        };
+        label(&results, to - from, &r.shape, from, &name, &mut labels, &mut steps)?;
+        from = to;
+    }
+    Ok(Observed { rows: r, labels: labels, steps: steps, probes: vec_new() })
+}
+
+/// What every search leaves behind.
+struct Found {
+    indices: Vec<usize>,
+    labels: Vec<Vec<i64>>,
+    views: Vec<(Geometry, f64)>,
+}
+
+/// `add` for a failure of the library.
+fn entry(e: &mut Entries, key: &[u8], value: Buffer) -> Result<(), Failure>
+    uses alloc
+{
+    let done = add(&mut e, &key, value);
+    match done {
+        Ok(_) => Ok(()),
+        Err(x) => Err(plain(x)),
+    }
+}
+
+fn number(e: &mut Entries, key: &[u8], n: u64) -> Result<(), Failure>
+    uses alloc
+{
+    let done = add_uint(&mut e, &key, n);
+    match done {
+        Ok(_) => Ok(()),
+        Err(x) => Err(plain(x)),
+    }
+}
+
+fn word(e: &mut Entries, key: &[u8], s: &[u8]) -> Result<(), Failure>
+    uses alloc
+{
+    let done = add_text(&mut e, &key, &s);
+    match done {
+        Ok(_) => Ok(()),
+        Err(x) => Err(plain(x)),
+    }
+}
+
+/// `word` for a name that was built in a buffer.
+fn named(e: &mut Entries, key: &[u8], name: Buffer) -> Result<(), Failure>
+    uses alloc
+{
+    let done = name.finish();
+    match done {
+        Ok(s) => word(&mut e, &key, &s),
+        Err(x) => Err(plain(x)),
+    }
+}
+
+fn counts(e: &mut Entries, key: &[u8], v: &[usize]) -> Result<(), Failure>
+    uses alloc
+{
+    let mut out: Vec<u8> = vec_new();
+    let mut head = Buffer::new();
+    put_list(&mut head, v.len());
+    join(&mut out, &head.data)?;
+    // The interpreter copies a buffer for each addition, so a long list grows in a vector.
+    for i in 0..v.len() {
+        let mut b = Buffer::new();
+        put_uint(&mut b, v[i] as u64);
+        join(&mut out, &b.data)?;
+    }
+    entry(&mut e, &key, Buffer { data: out, full: false })
+}
+
+fn put_name(b: &mut Buffer, name: Buffer)
+    uses alloc
+{
+    put_text(&mut b, &name.data);
+    if name.full {
+        b.full = true;
+    }
+}
+
+fn put_check(c: Check, observed: i64, b: &mut Buffer)
+    uses alloc
+{
+    put_map(&mut b, 6);
+    put_key(&mut b, "alternatives");
+    put_uint(&mut b, c.alternatives as u64);
+    put_key(&mut b, "index");
+    put_uint(&mut b, c.index as u64);
+    put_key(&mut b, "kind");
+    let mut name = Buffer::new();
+    c.kind.name(&mut name);
+    put_name(&mut b, name);
+    put_key(&mut b, "observed");
+    put_int(&mut b, observed);
+    put_key(&mut b, "predicted");
+    put_int(&mut b, c.predicted);
+    put_key(&mut b, "query");
+    put_uint(&mut b, c.query as u64);
+}
+
+fn put_step(x: BandStep, b: &mut Buffer)
+    uses alloc
+{
+    put_map(&mut b, 4);
+    put_key(&mut b, "candidates");
+    put_uint(&mut b, x.candidates as u64);
+    put_key(&mut b, "kind");
+    let mut name = Buffer::new();
+    x.kind.name(&mut name);
+    put_name(&mut b, name);
+    put_key(&mut b, "scale");
+    put_uint(&mut b, x.scale as u64);
+    put_key(&mut b, "votes");
+    put_uint(&mut b, x.votes as u64);
+}
+
+fn put_view(g: &Geometry, weight: f64, b: &mut Buffer)
+    uses alloc
+{
+    match g {
+        Geometry::Joint => {
+            put_map(&mut b, 2);
+            put_key(&mut b, "kind");
+            put_text(&mut b, "joint");
+        }
+        Geometry::Axis(j) => {
+            put_map(&mut b, 3);
+            put_key(&mut b, "column");
+            put_uint(&mut b, j as u64);
+            put_key(&mut b, "kind");
+            put_text(&mut b, "axis");
+        }
+        Geometry::Projection(v) => {
+            put_map(&mut b, 3);
+            put_key(&mut b, "direction");
+            put_list(&mut b, v.len());
+            for i in 0..v.len() {
+                put_float(&mut b, f64_to_bits(v[i]));
+            }
+            put_key(&mut b, "kind");
+            put_text(&mut b, "projection");
+        }
+    }
+    put_key(&mut b, "weight");
+    put_float(&mut b, f64_to_bits(weight));
+}
+
+/// The first label of a row.
+fn first(labels: &[Vec<i64>], i: usize) -> i64 {
+    if i < labels.len() && labels[i].len() > 0 { labels[i][0] } else { 0 }
+}
+
+/// The number of the first measurement with other labels than the one before all.
+fn difference(labels: &[Vec<i64>]) -> Option<usize> {
+    for i in 0..labels.len() {
+        for k in 0..labels[i].len()
+            invariant i < labels.len()
+        {
+            if k >= labels[0].len() || labels[i][k] != labels[0][k] {
+                return Some(i +% 1);
+            }
+        }
+    }
+    None
+}
+
+/// Search for thin radial bands with a trained order.
+fn bands(
+    rows: &[Vec<i64>],
+    inputs: &[Bounds],
+    p: Probing,
+    prior: Prior,
+    asked: &mut Asked,
+    e: &mut Entries,
+) -> Result<Found, Failure>
+    uses io, alloc
+{
+    let budget = p.budget as usize;
+    let clipped = prior == Prior::Clipped;
+    let order = if clipped {
+        let n: usize = if budget < MAX_CLIPPED_PROBES { budget } else { MAX_CLIPPED_PROBES };
+        clipped_order(n)?
+    } else {
+        let n: usize = if budget < MAX_BAND_PROBES { budget } else { MAX_BAND_PROBES };
+        subunit_order(p.shift, n)?
+    };
+    let mut t = learn_radial_subunit::probe_subunit_with_order(
+        &rows,
+        &inputs,
+        budget,
+        &order,
+        &mut asked,
+    )?;
+    let mut shift = Buffer::new();
+    if clipped {
+        word(&mut e, "policy", "radial-clipped-v1")?;
+        put_null(&mut shift);
+    } else {
+        word(&mut e, "policy", "radial-subunit-v1")?;
+        put_list(&mut shift, 2);
+        put_uint(&mut shift, p.shift[0] as u64);
+        put_uint(&mut shift, p.shift[1] as u64);
+    }
+    entry(&mut e, "shift", shift)?;
+    let mut changed = Buffer::new();
+    match difference(&t.samples.labels) {
+        Some(n) => put_uint(&mut changed, n as u64),
+        None => put_null(&mut changed),
+    }
+    entry(&mut e, "first_difference", changed)?;
+    let mut stop = Buffer::new();
+    t.stop.name(&mut stop);
+    named(&mut e, "stop", stop)?;
+    let mut steps: Vec<u8> = vec_new();
+    let mut head = Buffer::new();
+    put_list(&mut head, t.steps.len());
+    join(&mut steps, &head.data)?;
+    let count = t.steps.len();
+    for i in 0..count
+        invariant count == t.steps.len()
+    {
+        let mut b = Buffer::new();
+        put_step(t.steps[i], &mut b);
+        join(&mut steps, &b.data)?;
+    }
+    entry(&mut e, "steps", Buffer { data: steps, full: false })?;
+    let indices = mem_replace(&mut t.samples.indices, vec_new());
+    let labels = mem_replace(&mut t.samples.labels, vec_new());
+    Ok(Found { indices: indices, labels: labels, views: vec_new() })
+}
+
+fn radial(
+    rows: &[Vec<i64>],
+    inputs: &[Bounds],
+    budget: usize,
+    asked: &mut Asked,
+    e: &mut Entries,
+) -> Result<Found, Failure>
+    uses io, alloc
+{
+    let mut t = learn_radial_queries::probe(&rows, &inputs, budget, &mut asked)?;
+    word(&mut e, "policy", "radial-v3")?;
+    let mut stop = Buffer::new();
+    t.stop.name(&mut stop);
+    named(&mut e, "stop", stop)?;
+    counts(&mut e, "minimum_cuts", &t.cuts)?;
+    counts(&mut e, "remaining", &t.remaining)?;
+    let mut checks: Vec<u8> = vec_new();
+    let mut head = Buffer::new();
+    put_list(&mut head, t.checks.len());
+    join(&mut checks, &head.data)?;
+    let count = t.checks.len();
+    for i in 0..count
+        invariant count == t.checks.len()
+    {
+        let c = t.checks[i];
+        let mut b = Buffer::new();
+        put_check(c, first(&t.samples.labels, c.query -% 1), &mut b);
+        join(&mut checks, &b.data)?;
+    }
+    entry(&mut e, "checks", Buffer { data: checks, full: false })?;
+    let indices = mem_replace(&mut t.samples.indices, vec_new());
+    let labels = mem_replace(&mut t.samples.labels, vec_new());
+    Ok(Found { indices: indices, labels: labels, views: vec_new() })
+}
+
+fn conic(
+    rows: &[Vec<i64>],
+    inputs: &[Bounds],
+    budget: usize,
+    asked: &mut Asked,
+    e: &mut Entries,
+) -> Result<Found, Failure>
+    uses io, alloc
+{
+    let mut t = learn_conic_queries::probe(&rows, &inputs, budget, &mut asked)?;
+    word(&mut e, "policy", "conic-v1")?;
+    let mut stop = Buffer::new();
+    t.stop.name(&mut stop);
+    named(&mut e, "stop", stop)?;
+    counts(&mut e, "remaining", &t.remaining)?;
+    let indices = mem_replace(&mut t.samples.indices, vec_new());
+    let labels = mem_replace(&mut t.samples.labels, vec_new());
+    Ok(Found { indices: indices, labels: labels, views: vec_new() })
+}
+
+/// Search for cuts along a projection.
+fn projected(rows: &[Vec<i64>], budget: usize, asked: &mut Asked, e: &mut Entries) -> Result<
+    Found,
+    Failure,
+>
+    uses io, alloc
+{
+    let mut t = learn_oblique_views::probe(&rows, budget, &mut asked)?;
+    word(&mut e, "policy", "projected-cuts-v1")?;
+    let mut stop = Buffer::new();
+    t.cuts.stop.name(&mut stop);
+    named(&mut e, "stop", stop)?;
+    counts(&mut e, "remaining", &t.cuts.remaining)?;
+    number(&mut e, "refinements", t.cuts.refinements as u64)?;
+    let views = mem_replace(&mut t.views, vec_new());
+    let indices = mem_replace(&mut t.cuts.samples.indices, vec_new());
+    let labels = mem_replace(&mut t.cuts.samples.labels, vec_new());
+    Ok(Found { indices: indices, labels: labels, views: views })
+}
+
+fn search(
+    rows: &[Vec<i64>],
+    inputs: &[Bounds],
+    p: Probing,
+    asked: &mut Asked,
+    e: &mut Entries,
+) -> Result<Found, Failure>
+    uses io, alloc
+{
+    let budget = p.budget as usize;
+    match p.prior {
+        Some(prior) => {
+            number(&mut e, "budget", p.budget)?;
+            return bands(&rows, &inputs, p, prior, &mut asked, &mut e);
+        }
+        None => {}
+    }
+    if p.family == Architecture::Radial {
+        number(&mut e, "budget", p.budget)?;
+        return radial(&rows, &inputs, budget, &mut asked, &mut e);
+    }
+    if p.family == Architecture::Conic {
+        number(&mut e, "budget", p.budget)?;
+        return conic(&rows, &inputs, budget, &mut asked, &mut e);
+    }
+    if p.family == Architecture::Geometry {
+        number(&mut e, "budget", p.budget)?;
+        return projected(&rows, budget, &mut asked, &mut e);
+    }
+    let mut t = learn_geometry_views::probe(&rows, budget, &mut asked)?;
+    word(&mut e, "policy", "geometry-v1")?;
+    let views = mem_replace(&mut t.views, vec_new());
+    let indices = mem_replace(&mut t.samples.indices, vec_new());
+    let labels = mem_replace(&mut t.samples.labels, vec_new());
+    Ok(Found { indices: indices, labels: labels, views: views })
+}
+
+/// The rows of a table as vectors.
+fn split(cells: &[i64], width: usize) -> Result<Vec<Vec<i64>>, Failure>
+    uses alloc
+{
+    let mut out: Vec<Vec<i64>> = vec_new();
+    let mut at: usize = 0;
+    while width > 0 && cells.len() - at >= width
+        invariant at <= cells.len()
+        decreases cells.len() - at
+    {
+        let row = cloned::<i64>(&cells[at..at + width])?;
+        put(&mut out, row)?;
+        at += width;
+    }
+    Ok(out)
+}
+
+fn put_mode(m: Mode, b: &mut Buffer)
+    uses alloc
+{
+    match m {
+        Mode::Exhaustive => b.text("exhaustive"),
+        Mode::Generated => b.text("generated"),
+        Mode::Provided => b.text("provided"),
+    }
+}
+
+/// The entries about the pool, which every policy has.
+fn describe(pool: &Pool, width: usize, found: &Found, e: &mut Entries) -> Result<(), Failure>
+    uses alloc
+{
+    number(&mut e, "pool_size", pool.count as u64)?;
+    let mut mode = Buffer::new();
+    put_mode(pool.mode, &mut mode);
+    named(&mut e, "pool_sampling", mode)?;
+    let mut digest = Buffer::new();
+    put_digest(&pool.cells, width, &mut digest);
+    entry(&mut e, "pool_rows_digest", digest)?;
+    counts(&mut e, "indices", &found.indices)?;
+    let mut b = Buffer::new();
+    put_list(&mut b, found.views.len());
+    for i in 0..found.views.len() {
+        put_view(&found.views[i].0, found.views[i].1, &mut b);
+    }
+    entry(&mut e, "views", b)
+}
+
+fn chosen(r: Rows, name: &[u8], p: Probing) -> Result<Observed, Failure>
+    uses io, alloc
+{
+    let mut r = r;
+    let width = r.shape.inputs.len();
+    let rows = split(&r.pool.cells, width)?;
+    let shape = cmd_shape::twin(&r.shape)?;
+    let cells = cloned(&r.pool.cells)?;
+    let name = cloned(&name)?;
+    let encoded = r.arguments.len() > 0;
+    let arguments = mem_replace(&mut r.arguments, vec_new());
+    let question = Question { cells: cells, arguments: arguments, shape: shape, name: name };
+    let mut asked = Asked { question: Some(question), steps: 0 };
+    let mut e = none();
+    let found = search(&rows, &r.bounds, p, &mut asked, &mut e)?;
+    describe(&r.pool, width, &found, &mut e)?;
+    let mut cells: Vec<i64> = vec_new();
+    let mut labels: Vec<i64> = vec_new();
+    let mut measured: Vec<Vec<u8>> = vec_new();
+    let count = found.indices.len();
+    for i in 0..count
+        invariant count == found.indices.len()
+    {
+        let k = found.indices[i];
+        if k >= rows.len() || i >= found.labels.len() {
+            return Err(plain(Error::Shape));
+        }
+        join(&mut cells, &rows[k])?;
+        join(&mut labels, &found.labels[i])?;
+        if encoded {
+            match asked.question {
+                Some(q) => {
+                    if k < q.arguments.len() {
+                        let row = cloned(&q.arguments[k])?;
+                        put(&mut measured, row)?;
+                    }
+                }
+                None => {}
+            }
+        }
+    }
+    r.arguments = measured;
+    r.pool = Pool {
+        cells: cells,
+        count: count,
+        mode: r.pool.mode,
+        exhaustive: r.pool.exhaustive && count == r.pool.count,
+    };
+    let mut b = Buffer::new();
+    put_entries(&e, &mut b);
+    let done = b.finish();
+    match done {
+        Ok(probes) => Ok(Observed { rows: r, labels: labels, steps: asked.steps, probes: probes }),
+        Err(x) => Err(plain(x)),
+    }
+}
+
+/// `observe` with rows.
+fn measured(r: Rows, name: &[u8], probing: Option<Probing>) -> Result<Observed, Failure>
+    uses io, alloc
+{
+    match probing {
+        Some(p) => chosen(r, &name, p),
+        None => all(r, &name),
+    }
+}
+
+pub fn observe(rows: Option<Rows>, name: &[u8], probing: Option<Probing>) -> Result<
+    Observed,
+    Failure,
+> {
+    match rows {
+        Some(r) => measured(r, &name, probing),
+        None => Err(Failure { kind: Error::Shape, text: vec_new() }),
+    }
+}

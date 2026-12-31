@@ -1,0 +1,692 @@
+use learn_failure::{cloned, hushed, join, made, plain, put, refuse};
+use learn_interventions::{Learner, Log, Monitor, QUERIES, Tape, ask, limit, sound, support};
+use learn_interventions_index::Index;
+use learn_memory_model::{Axis, Block};
+use ml_vec::product;
+
+/// The largest box whose points are all observed.
+const PAGE: usize = 256;
+/// The most cells of all remembered points.
+const CELLS: usize = 8388608;
+
+struct Builder {
+    model: Model,
+    /// The row to ask about. Fields that are not axes stay 0.
+    full: Vec<u64>,
+    /// Every point asked about, and its answer.
+    points: Index,
+    answers: Vec<u64>,
+    /// The shape and the sampled differences of block `i` are sequence `i`.
+    dictionary: Index,
+}
+
+/// The answer at a point, from the cache or from the teacher.
+fn query<T: Teacher>(b: &mut Builder, teacher: &mut T, point: &[u64]) -> Result<i128, Failure>
+    uses io, alloc
+    ensures match result {
+        Ok(y) => 0 <= y && y <= 18446744073709551615,
+        Err(_) => true,
+    }
+{
+    match b.points.find(&point) {
+        Some(i) => {
+            if i < b.answers.len() {
+                return Ok(b.answers[i] as i128);
+            }
+        }
+        None => {}
+    }
+    let y = fresh(&mut b, &mut teacher, &point)?;
+    Ok(y as i128)
+}
+
+fn fresh<T: Teacher>(b: &mut Builder, teacher: &mut T, point: &[u64]) -> Result<u64, Failure>
+    uses io, alloc
+{
+    if b.model.queries >= QUERIES || crowded(b.answers.len(), point.len()) {
+        return Err(refuse(Error::Limit, "response memory exhausted its query or storage budget"));
+    }
+    place(&b.model.axes, &point, &mut b.full);
+    let y = teacher.answer(&b.full)?;
+    if y > limit(b.model.output) {
+        return Err(refuse(Error::Domain, "response exceeds result width"));
+    }
+    b.model.queries = b.model.queries +% 1;
+    b.points.insert(&point)?;
+    put(&mut b.answers, y)?;
+    Ok(y)
+}
+
+fn crowded(points: usize, axes: usize) -> bool {
+    match product(points, axes) {
+        Some(n) => n >= CELLS,
+        None => true,
+    }
+}
+
+fn place(axes: &[Axis], point: &[u64], full: &mut [u64]) {
+    for i in 0..axes.len() {
+        if i < point.len() && axes[i].column < full.len() {
+            full[axes[i].column] = point[i];
+        }
+    }
+}
+
+fn set(v: &mut [u64], i: usize, x: u64)
+    ensures v.len() == old(v).len()
+{
+    if i < v.len() {
+        v[i] = x;
+    }
+}
+
+fn get(v: &[u64], i: usize) -> u64 {
+    if i < v.len() { v[i] } else { 0 }
+}
+
+/// The distance between two answers.
+fn apart(a: i128, b: i128) -> i128
+    requires 0 <= a && a <= 18446744073709551615
+    requires 0 <= b && b <= 18446744073709551615
+    ensures 0 <= result && result <= 18446744073709551615
+{
+    if a > b { a - b } else { b - a }
+}
+
+/// An answer less the answer at the corner. Both are words, so the difference never wraps.
+fn beyond(y: i128, base: i128) -> i128 {
+    y -% base
+}
+
+/// Pick a slice with a strong response. Locate a crossing of the halfway *answer*, which need
+/// not be near the middle of the input interval.
+fn boundary<T: Teacher>(
+    b: &mut Builder,
+    teacher: &mut T,
+    axis: usize,
+    lo: &[u64],
+    hi: &[u64],
+    context: &[u64],
+) -> Result<u64, Failure>
+    uses io, alloc
+{
+    let first: u64 = get(&lo, axis);
+    let last: u64 = get(&hi, axis);
+    if last <= first || last - first == 1 {
+        return Ok(last);
+    }
+    let mut chosen = cloned(&context)?;
+    let mut best: i128 = 0;
+    let mut start: i128 = 0;
+    for k in 0..3u8
+        invariant 0 <= best && best <= 18446744073709551615
+        invariant 0 <= start && start <= 18446744073709551615
+    {
+        let mut row = background(k, &context, &b.model.axes)?;
+        set(&mut row, axis, first);
+        let left = query(&mut b, &mut teacher, &row)?;
+        set(&mut row, axis, last);
+        let right = query(&mut b, &mut teacher, &row)?;
+        let change: i128 = apart(right, left);
+        if change > best {
+            best = change;
+            start = left;
+            chosen = row;
+        }
+    }
+    let mut low: u64 = first;
+    let mut high: u64 = last;
+    while high - low > 1
+        invariant low < high
+        invariant 0 <= best && best <= 18446744073709551615
+        invariant 0 <= start && start <= 18446744073709551615
+        decreases high - low
+    {
+        let mid: u64 = low + (high - low) / 2;
+        set(&mut chosen, axis, mid);
+        let y = query(&mut b, &mut teacher, &chosen)?;
+        if apart(y, start) * 2 >= best {
+            high = mid;
+        } else {
+            low = mid;
+        }
+    }
+    Ok(high)
+}
+
+/// The slices to compare: the one found by sampling, and the two extreme ones.
+fn background(k: u8, context: &[u64], axes: &[Axis]) -> Result<Vec<u64>, Failure>
+    uses alloc
+{
+    if k == 0 {
+        return cloned(&context);
+    }
+    if k == 1 {
+        return made(context.len(), 0u64);
+    }
+    let mut row: Vec<u64> = vec_new();
+    for i in 0..axes.len() {
+        put(&mut row, limit(axes[i].width))?;
+    }
+    Ok(row)
+}
+
+/// The number of points in a box, or `PAGE + 1` when it has more than `PAGE`.
+fn volume(shape: &[u64]) -> usize
+    ensures result <= 257
+{
+    let mut n: usize = 1;
+    for i in 0..shape.len()
+        invariant n <= 256
+    {
+        if shape[i] >= 256 {
+            return PAGE + 1;
+        }
+        let m: usize = n * (shape[i] as usize + 1);
+        if m > 256 {
+            return PAGE + 1;
+        }
+        n = m;
+    }
+    n
+}
+
+fn extent(lo: &[u64], hi: &[u64]) -> Result<Vec<u64>, Failure>
+    uses alloc
+{
+    let mut shape: Vec<u64> = vec_new();
+    for i in 0..lo.len() {
+        put(&mut shape, get(&hi, i) -% lo[i])?;
+    }
+    Ok(shape)
+}
+
+/// The next point of a box, last axis first.
+fn advance(point: &mut [u64], lo: &[u64], hi: &[u64])
+    requires lo.len() == point.len() && hi.len() == point.len()
+{
+    let n: usize = point.len();
+    for k in 0..n
+        invariant point.len() == n && lo.len() == n && hi.len() == n
+    {
+        let j: usize = n - 1 - k;
+        if point[j] < hi[j] {
+            point[j] = point[j] + 1;
+            return;
+        }
+        point[j] = lo[j];
+    }
+}
+
+/// Small regions are observed exhaustively, including irregular maps for which essentially
+/// every answer needs its own slot.
+fn enumerate<T: Teacher>(
+    b: &mut Builder,
+    teacher: &mut T,
+    lo: &[u64],
+    hi: &[u64],
+    size: usize,
+    base: i128,
+) -> Result<Vec<i128>, Failure>
+    uses io, alloc
+    requires 0 <= base && base <= 18446744073709551615
+{
+    let mut signature: Vec<i128> = vec_new();
+    let mut point = cloned(&lo)?;
+    for i in 0..size {
+        let y = query(&mut b, &mut teacher, &point)?;
+        put(&mut signature, beyond(y, base))?;
+        if hi.len() == lo.len() && point.len() == lo.len() {
+            advance(&mut point, &lo, &hi);
+        }
+    }
+    Ok(signature)
+}
+
+/// The differences seen in a large region, and the axis with the largest one.
+struct Sample {
+    signature: Vec<i128>,
+    found: bool,
+    /// The order of the axes: the contrast, then whether two points remain, then the length.
+    contrast: i128,
+    pair: bool,
+    span: u64,
+    axis: usize,
+    context: Vec<u64>,
+}
+
+/// Sample opposing edges and interiors at identical relative locations across regions. Order by
+/// scalar response contrast.
+fn sample<T: Teacher>(
+    b: &mut Builder,
+    teacher: &mut T,
+    lo: &[u64],
+    hi: &[u64],
+    shape: &[u64],
+    base: i128,
+) -> Result<Sample, Failure>
+    uses io, alloc
+    requires 0 <= base && base <= 18446744073709551615
+{
+    let mut s = Sample {
+        signature: vec_new(),
+        found: false,
+        contrast: 0,
+        pair: false,
+        span: 0,
+        axis: 0,
+        context: vec_new(),
+    };
+    let mut state: u64 = 37;
+    for k in 0..6u8 {
+        let mut row = location(k, &lo, &hi, &shape, &mut state)?;
+        let y = query(&mut b, &mut teacher, &row)?;
+        put(&mut s.signature, beyond(y, base))?;
+        for j in 0..shape.len() {
+            if shape[j] != 0 {
+                edges(&mut b, &mut teacher, &lo, &hi, j, shape[j], base, &mut row, &mut s)?;
+            }
+        }
+    }
+    Ok(s)
+}
+
+/// A corner for `k` 0 and 1, and otherwise a point at pseudorandom places.
+fn location(k: u8, lo: &[u64], hi: &[u64], shape: &[u64], state: &mut u64) -> Result<
+    Vec<u64>,
+    Failure,
+>
+    uses alloc
+{
+    let mut row: Vec<u64> = vec_new();
+    for j in 0..shape.len() {
+        state = state *% 6364136223846793005 +% 1;
+        let mut x: u64 = get(&lo, j);
+        if k == 1 {
+            x = get(&hi, j);
+        }
+        if k > 1 {
+            x = x +% remainder(state, shape[j]);
+        }
+        put(&mut row, x)?;
+    }
+    Ok(row)
+}
+
+/// The remainder modulo `s + 1`.
+fn remainder(state: u64, s: u64) -> u64 {
+    if s == u64::MAX { state } else { state % (s + 1) }
+}
+
+/// Compare the two ends of axis `j` through one point.
+fn edges<T: Teacher>(
+    b: &mut Builder,
+    teacher: &mut T,
+    lo: &[u64],
+    hi: &[u64],
+    j: usize,
+    span: u64,
+    base: i128,
+    row: &mut [u64],
+    s: &mut Sample,
+) -> Result<(), Failure>
+    uses io, alloc
+    requires 0 <= base && base <= 18446744073709551615
+{
+    let x: u64 = get(&row, j);
+    set(&mut row, j, get(&lo, j));
+    let first = query(&mut b, &mut teacher, &row)?;
+    set(&mut row, j, get(&hi, j));
+    let last = query(&mut b, &mut teacher, &row)?;
+    set(&mut row, j, x);
+    put(&mut s.signature, beyond(first, base))?;
+    put(&mut s.signature, beyond(last, base))?;
+    let contrast: i128 = apart(last, first);
+    if !s.found || stronger(contrast, span, &s) {
+        s.found = true;
+        s.contrast = contrast;
+        s.pair = span == 1;
+        s.span = span;
+        s.axis = j;
+        s.context = cloned(&row)?;
+    }
+    Ok(())
+}
+
+fn stronger(contrast: i128, span: u64, s: &Sample) -> bool {
+    if contrast != s.contrast {
+        return contrast > s.contrast;
+    }
+    let pair: bool = span == 1;
+    if pair != s.pair {
+        return pair;
+    }
+    span > s.span
+}
+
+/// The shape and the differences as one sequence of words.
+fn keyed(shape: &[u64], signature: &[i128]) -> Result<Vec<u64>, Failure>
+    uses alloc
+{
+    let mut key = cloned(&shape)?;
+    for i in 0..signature.len() {
+        put(&mut key, signature[i] as% u64)?;
+        put(&mut key, (signature[i] >> 64) as% u64)?;
+    }
+    Ok(key)
+}
+
+fn still(signature: &[i128]) -> bool {
+    for i in 0..signature.len() {
+        if signature[i] != 0 {
+            return false;
+        }
+    }
+    true
+}
+
+/// The block for the box from `lo` to `hi`, both included.
+fn build<T: Teacher>(
+    b: &mut Builder,
+    teacher: &mut T,
+    lo: &[u64],
+    hi: &[u64],
+    depth: usize,
+) -> Result<usize, Failure>
+    uses io, alloc
+    decreases 257 - depth
+{
+    if depth > 256 {
+        return Err(refuse(Error::Limit, "response memory exceeded the subdivision budget"));
+    }
+    let shape = extent(&lo, &hi)?;
+    let size: usize = volume(&shape);
+    let base = query(&mut b, &mut teacher, &lo)?;
+    let mut s = observe(&mut b, &mut teacher, &lo, &hi, &shape, size, base)?;
+    let key = keyed(&shape, &s.signature)?;
+    match b.dictionary.find(&key) {
+        Some(id) => {
+            b.model.reused = b.model.reused +% 1;
+            return Ok(id);
+        }
+        None => {}
+    }
+    if still(&s.signature) {
+        return store(&mut b, &key, Block::Flat);
+    }
+    if size <= PAGE {
+        let table = mem_replace(&mut s.signature, vec_new());
+        return store(&mut b, &key, Block::Table(table));
+    }
+    if !s.found {
+        return Err(refuse(Error::Domain, "no varying response axis"));
+    }
+    let axis: usize = s.axis;
+    let pivot = boundary(&mut b, &mut teacher, axis, &lo, &hi, &s.context)?;
+    let mut left = cloned(&hi)?;
+    set(&mut left, axis, pivot -% 1);
+    let mut right = cloned(&lo)?;
+    set(&mut right, axis, pivot);
+    let level = query(&mut b, &mut teacher, &right)?;
+    let low = build(&mut b, &mut teacher, &lo, &left, depth + 1)?;
+    let high = build(&mut b, &mut teacher, &right, &hi, depth + 1)?;
+    let cut: u64 = pivot -% get(&lo, axis);
+    store(
+        &mut b,
+        &key,
+        Block::Split { axis: axis, cut: cut, low: low, high: high, delta: beyond(level, base) },
+    )
+}
+
+fn observe<T: Teacher>(
+    b: &mut Builder,
+    teacher: &mut T,
+    lo: &[u64],
+    hi: &[u64],
+    shape: &[u64],
+    size: usize,
+    base: i128,
+) -> Result<Sample, Failure>
+    uses io, alloc
+    requires 0 <= base && base <= 18446744073709551615
+{
+    if size > PAGE {
+        return sample(&mut b, &mut teacher, &lo, &hi, &shape, base);
+    }
+    let signature = enumerate(&mut b, &mut teacher, &lo, &hi, size, base)?;
+    Ok(
+        Sample {
+            signature: signature,
+            found: false,
+            contrast: 0,
+            pair: false,
+            span: 0,
+            axis: 0,
+            context: vec_new(),
+        },
+    )
+}
+
+/// Append a block. A block has smaller parts than every block that refers to it, so its key is
+/// new, and the dictionary gives it the number of the block.
+fn store(b: &mut Builder, key: &[u64], block: Block) -> Result<usize, Failure>
+    uses alloc
+{
+    let id: usize = b.model.blocks.len();
+    put(&mut b.model.blocks, block)?;
+    b.dictionary.insert(&key)?;
+    Ok(id)
+}
+
+pub fn learn<T: Teacher>(
+    rows: &[Vec<u64>],
+    widths: &[u32],
+    labels: &[u64],
+    output: u32,
+    teacher: &mut T,
+) -> Result<Model, Failure> {
+    if !sound(&rows, &widths, &labels, output) {
+        return Err(refuse(Error::Domain, "invalid response memory observations"));
+    }
+    let mut log = Log { answers: vec_new(), most: limit(output), learner: Learner::Memory };
+    let zero = made(widths.len(), 0u64)?;
+    let base = ask(&mut teacher, &mut log, &zero)?;
+    let columns = support(&rows, &labels, base, &mut teacher, &mut log)?;
+    let model = fit(
+        &widths,
+        &columns,
+        output,
+        base,
+        log.answers.len(),
+        &rows,
+        &labels,
+        &mut teacher,
+    )?;
+    replay(model, &rows, &labels, base, &columns, &log.answers)
+}
+
+fn fit<T: Teacher>(
+    widths: &[u32],
+    columns: &[usize],
+    output: u32,
+    base: i128,
+    queries: usize,
+    rows: &[Vec<u64>],
+    labels: &[u64],
+    teacher: &mut T,
+) -> Result<Model, Failure>
+    uses io, alloc
+{
+    let axes = declared(&widths, &columns)?;
+    let lo = made(axes.len(), 0u64)?;
+    let hi = background(2, &lo, &axes)?;
+    let mut b = Builder {
+        model: blank(output),
+        full: made(widths.len(), 0u64)?,
+        points: Index::new(),
+        answers: vec_new(),
+        dictionary: Index::new(),
+    };
+    b.model.axes = axes;
+    b.model.base = base;
+    b.model.queries = queries;
+    b.points.insert(&lo)?;
+    if base < 0 || base > u64::MAX as i128 {
+        return Err(plain(Error::Domain));
+    }
+    put(&mut b.answers, base as u64)?;
+    let root = build(&mut b, &mut teacher, &lo, &hi, 0)?;
+    b.model.root = root;
+    let agreed = verified(&b, &rows, &labels)?;
+    if !agreed {
+        return Err(refuse(Error::Domain, "response memory disagrees with a training observation"));
+    }
+    let model = mem_replace(&mut b.model, blank(output));
+    Ok(model)
+}
+
+/// A memory without axes or blocks.
+fn blank(output: u32) -> Model {
+    Model {
+        axes: vec_new(),
+        output: output,
+        blocks: vec_new(),
+        root: 0,
+        base: 0,
+        queries: 0,
+        reused: 0,
+    }
+}
+
+fn declared(widths: &[u32], columns: &[usize]) -> Result<Vec<Axis>, Failure>
+    uses alloc
+{
+    let mut axes: Vec<Axis> = vec_new();
+    for i in 0..columns.len() {
+        if columns[i] >= widths.len() {
+            return Err(plain(Error::Shape));
+        }
+        put(&mut axes, Axis { column: columns[i], width: widths[columns[i]] })?;
+    }
+    Ok(axes)
+}
+
+/// Verify every merge using all the evidence, including queries made while deciding which
+/// fields mattered.
+fn verified(b: &Builder, rows: &[Vec<u64>], labels: &[u64]) -> Result<bool, Failure>
+    uses alloc
+{
+    for i in 0..rows.len() {
+        let y = b.model.predict(&rows[i])?;
+        if i >= labels.len() || y != Some(labels[i]) {
+            return Ok(false);
+        }
+    }
+    let n: usize = b.model.axes.len();
+    for i in 0..b.answers.len() {
+        let lo: usize = n *% i;
+        let hi: usize = lo +% n;
+        if lo > hi || hi > b.points.words.len() {
+            return Err(plain(Error::Shape));
+        }
+        let y = b.model.lookup(&b.points.words[lo..hi])?;
+        if y != Some(b.answers[i]) {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+/// Compares every answer with the memory. An owner holds the memory, because a record cannot
+/// keep a reference to it.
+struct Check {
+    model: Option<Model>,
+}
+
+impl Check {
+    fn compare(&self, row: &[u64], y: u64) -> Result<i128, Failure>
+        uses alloc
+    {
+        match self.model {
+            Some(m) => {
+                let z = m.predict(&row)?;
+                if z != Some(y) {
+                    return Err(
+                        refuse(
+                            Error::Domain,
+                            "response memory disagrees with a field intervention",
+                        ),
+                    );
+                }
+            }
+            None => {}
+        }
+        Ok(y as i128)
+    }
+}
+
+impl Monitor for Check {
+    fn before(&mut self) -> Result<(), Failure>
+        uses io, alloc
+    {
+        Ok(())
+    }
+
+    fn after(&mut self, row: &[u64], y: u64) -> Result<i128, Failure>
+        uses io, alloc
+    {
+        let x = self.compare(&row, y);
+        match x {
+            Ok(v) => Ok(v),
+            Err(f) => Err(hushed(f)),
+        }
+    }
+}
+
+example Check::before(Check { model: None } => Check { model: None }) == Ok(());
+example Check::before(Check { model: None } => Check { model: None }) != Err(
+    Failure { kind: Error::Memory, text: [65] },
+);
+example Check::after(Check { model: None } => Check { model: None }, [1], 5) == Ok(5);
+example Check::after(Check { model: None } => Check { model: None }, [1], 5) != Err(
+    Failure { kind: Error::Memory, text: [65] },
+);
+
+/// Ask the questions of the field interventions again, of the recorded answers and of the
+/// memory. No new teacher calls.
+fn replay(
+    model: Model,
+    rows: &[Vec<u64>],
+    labels: &[u64],
+    base: i128,
+    columns: &[usize],
+    answers: &[u64],
+) -> Result<Model, Failure>
+    uses io, alloc
+{
+    // Answer 0 is that of the zero row.
+    let mut tape = Tape { answers: vec_new(), at: 1, learner: Learner::Memory };
+    join(&mut tape.answers, &answers)?;
+    let mut check = Check { model: Some(model) };
+    let again = support(&rows, &labels, base, &mut tape, &mut check)?;
+    if tape.at < answers.len() || !alike(&columns, &again) {
+        return Err(refuse(Error::Domain, "field intervention replay changed"));
+    }
+    let kept = mem_replace(&mut check.model, None);
+    match kept {
+        Some(m) => Ok(m),
+        None => Err(plain(Error::Shape)),
+    }
+}
+
+fn alike(a: &[usize], b: &[usize]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    for i in 0..a.len() {
+        if a[i] != b[i] {
+            return false;
+        }
+    }
+    true
+}

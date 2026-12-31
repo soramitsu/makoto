@@ -1,0 +1,400 @@
+use cmd_axes::{axes, suitable};
+use cmd_end::reason;
+use cmd_features::{encode, form};
+use cmd_host::{Contents, read};
+use cmd_integer::decimal;
+use cmd_kind::{put_kind, range};
+use cmd_set::{insert, none, position};
+use cmd_space::{Bound, Form, blank, identify, listed};
+use cmd_types::head;
+use cmd_value::{after, contents, count, signed, tag, unsigned};
+use learn_failure::{plain, put, refuse};
+use ml_buffer::Buffer;
+
+/// The largest file of rows.
+const LIMIT: u64 = 16777216;
+/// The values in the text of `--bounds`.
+const VALUES: usize = 1048576;
+
+pub fn unbounded(kinds: &[Kind]) -> bool {
+    for j in 0..kinds.len() {
+        if kinds[j] == Kind::BigInt || kinds[j] == Kind::BigUint {
+            return true;
+        }
+    }
+    false
+}
+
+/// The integer at node `k`, whatever its size is.
+fn integer(v: &Value, k: usize, kind: Kind) -> Option<BigInt> {
+    let t = tag(&v, k);
+    if kind == Kind::Bool && (t == 1 || t == 2) {
+        return Some(if t == 2 { 1 } else { 0 });
+    }
+    if t == 3 || t == 4 {
+        match unsigned(&v, k) {
+            Some(n) => {
+                return Some(n as BigInt);
+            }
+            None => {}
+        }
+        return match signed(&v, k) {
+            Some(n) => Some(n as BigInt),
+            None => None,
+        };
+    }
+    if t != 6 {
+        return None;
+    }
+    match contents(&v, k) {
+        Some(x) => decimal(&v.bytes[x.start..x.end]),
+        None => None,
+    }
+}
+
+/// Whether the text at node `k` starts with a minus sign. The type `u128` alone reads no such
+/// text, not even for zero.
+fn negative(v: &Value, k: usize) -> bool {
+    if tag(&v, k) != 6 {
+        return false;
+    }
+    match contents(&v, k) {
+        Some(x) => x.start < x.end && v.bytes[x.start] == 45,
+        None => false,
+    }
+}
+
+fn within(b: Bound, n: BigInt) -> bool {
+    let above = match b.0 {
+        Some(low) => low <= n,
+        None => true,
+    };
+    let below = match b.1 {
+        Some(high) => n <= high,
+        None => true,
+    };
+    above && below
+}
+
+/// The values of a type.
+fn full(kind: Kind) -> Bound {
+    let r = range(kind);
+    (r.min, r.max)
+}
+
+/// Coordinate `i`, which stands at node `k`. `before` comes first in a message.
+fn coordinate(v: &Value, k: usize, kind: Kind, i: usize, exact: bool, before: &[u8]) -> Result<
+    BigInt,
+    Failure,
+>
+    uses alloc
+{
+    let n = integer(&v, k, kind);
+    let mut read = n != None;
+    let mut fits = false;
+    match n {
+        Some(n) => if within(full(kind), n) {
+            fits = true;
+            if exact || kind != Kind::U128 || !negative(&v, k) {
+                return Ok(n);
+            }
+        },
+        None => {}
+    }
+    let mut b = Buffer::new();
+    b.text(&before);
+    b.text("coordinate ");
+    b.uint(i as u64 +% 1);
+    if exact && read && !fits {
+        b.text(" is outside the range of ");
+        put_kind(kind, &mut b);
+    } else {
+        b.text(" needs an exact ");
+        put_kind(kind, &mut b);
+        b.text(" value, use decimal strings for large integers");
+    }
+    let e = reason(b);
+    Err(e)
+}
+
+/// The message for a row or a side of the bounds with `n` coordinates.
+fn unequal(expected: usize, n: usize) -> Failure
+    uses alloc
+{
+    let mut b = Buffer::new();
+    b.text("expected ");
+    b.uint(expected as u64);
+    b.text(" input coordinates, got ");
+    b.uint(n as u64);
+    reason(b)
+}
+
+/// The coordinates in the list at node `k`.
+fn row(v: &Value, k: usize, kinds: &[Kind], exact: bool) -> Result<Vec<BigInt>, Failure>
+    uses alloc
+{
+    let n = count(&v, k);
+    if n != kinds.len() {
+        let e = unequal(kinds.len(), n);
+        return Err(e);
+    }
+    let mut out: Vec<BigInt> = vec_new();
+    let mut at = head(k);
+    for i in 0..kinds.len() {
+        let x = coordinate(&v, at, kinds[i], i, exact, "")?;
+        put(&mut out, x)?;
+        at = after(&v, at);
+    }
+    Ok(out)
+}
+
+/// Put the number of a row before a reason.
+fn on_row(i: usize, f: Failure) -> Failure
+    uses alloc
+{
+    if f.kind != Error::Domain {
+        return f;
+    }
+    let mut b = Buffer::new();
+    b.text("input row ");
+    b.uint(i as u64);
+    b.text(": ");
+    b.text(&f.text);
+    reason(b)
+}
+
+fn numbered(text: &[u8], i: usize) -> Failure
+    uses alloc
+{
+    let mut b = Buffer::new();
+    b.text(&text);
+    b.uint(i as u64);
+    reason(b)
+}
+
+/// Refuse a row that is there twice.
+fn distinct(rows: &[Vec<BigInt>]) -> Result<(), Failure>
+    uses alloc
+{
+    let mut seen = none();
+    for i in 0..rows.len() {
+        if position(&seen, &rows, &rows[i]) != None {
+            let e = numbered("duplicate --inputs row ", i);
+            return Err(e);
+        }
+        insert(&mut seen, &rows, i)?;
+    }
+    Ok(())
+}
+
+/// The bytes of the file of `--inputs`.
+fn file(args: &[Vec<u8>], i: usize) -> Result<Vec<u8>, Failure>
+    uses io, alloc
+{
+    if i >= args.len() {
+        return Err(plain(Error::Shape));
+    }
+    let found = match read(&args[i], LIMIT) {
+        Ok(c) => c,
+        Err(e) => {
+            return Err(plain(e));
+        }
+    };
+    match found {
+        Contents::Bytes(s) => Ok(s),
+        Contents::Failed(e) => {
+            let mut b = Buffer::new();
+            b.text("cannot read ");
+            b.text(&args[i]);
+            b.text(": ");
+            b.text(&e);
+            let f = reason(b);
+            Err(f)
+        }
+        Contents::Over => {
+            let e = refuse(Error::Domain, "--inputs exceeds 16 MiB");
+            Err(e)
+        }
+    }
+}
+
+/// The rows of numbers in the text of a file.
+fn numeric(text: &[u8], kinds: Vec<Kind>, exact: bool) -> Result<Space, Failure>
+    uses alloc
+{
+    let j = listed(&text)?;
+    let mut s = blank(Form::Numeric);
+    let mut at: usize = 1;
+    for i in 0..count(&j, 0) {
+        if tag(&j, at) != 7 {
+            let e = numbered("expected an array at input row ", i);
+            return Err(e);
+        }
+        match row(&j, at, &kinds, exact) {
+            Ok(x) => put(&mut s.rows, x)?,
+            Err(f) => {
+                let e = on_row(i, f);
+                return Err(e);
+            }
+        }
+        at = after(&j, at);
+    }
+    distinct(&s.rows)?;
+    let name = identify(&j)?;
+    let gone = mem_replace(&mut s.digest, name);
+    let blanks = mem_replace(&mut s.kinds, kinds);
+    Ok(s)
+}
+
+fn crossed() -> Failure
+    uses alloc
+{
+    refuse(Error::Domain, "--bounds minimum exceeds maximum")
+}
+
+/// One side of the interval in the pair at node `k`. An absent end is that of the type.
+fn end(v: &Value, k: usize, kind: Kind, i: usize, absent: Option<BigInt>) -> Result<
+    Option<BigInt>,
+    Failure,
+>
+    uses alloc
+{
+    if tag(&v, k) == 0 {
+        return Ok(absent);
+    }
+    let n = coordinate(&v, k, kind, i, true, "--bounds ")?;
+    Ok(Some(n))
+}
+
+/// The intervals of any size.
+fn open_box(v: &Value, kinds: &[Kind]) -> Result<Vec<Bound>, Failure>
+    uses alloc
+{
+    if count(&v, 0) != kinds.len() {
+        let mut b = Buffer::new();
+        b.text("expected ");
+        b.uint(kinds.len() as u64);
+        b.text(" pairs in --bounds");
+        let e = reason(b);
+        return Err(e);
+    }
+    let mut out: Vec<Bound> = vec_new();
+    let mut at: usize = 1;
+    for i in 0..kinds.len() {
+        let whole = full(kinds[i]);
+        let low = end(&v, head(at), kinds[i], i, whole.0)?;
+        let high = end(&v, after(&v, head(at)), kinds[i], i, whole.1)?;
+        match low {
+            Some(a) => match high {
+                Some(b) => if a > b {
+                    let e = crossed();
+                    return Err(e);
+                },
+                None => {}
+            },
+            None => {}
+        }
+        put(&mut out, (low, high))?;
+        at = after(&v, at);
+    }
+    Ok(out)
+}
+
+/// One side of the intervals of machine integers.
+fn side(v: &Value, kinds: &[Kind], upper: bool) -> Result<Vec<BigInt>, Failure>
+    uses alloc
+{
+    if count(&v, 0) != kinds.len() {
+        let e = unequal(kinds.len(), count(&v, 0));
+        return Err(e);
+    }
+    let mut out: Vec<BigInt> = vec_new();
+    let mut at: usize = 1;
+    for i in 0..kinds.len() {
+        let first = head(at);
+        let k = if upper { after(&v, first) } else { first };
+        let x = coordinate(&v, k, kinds[i], i, false, "")?;
+        put(&mut out, x)?;
+        at = after(&v, at);
+    }
+    Ok(out)
+}
+
+fn closed_box(v: &Value, kinds: &[Kind]) -> Result<Vec<Bound>, Failure>
+    uses alloc
+{
+    let low = side(&v, &kinds, false)?;
+    let high = side(&v, &kinds, true)?;
+    let mut out: Vec<Bound> = vec_new();
+    for i in 0..kinds.len() {
+        if i < low.len() && i < high.len() {
+            if low[i] > high[i] {
+                let e = crossed();
+                return Err(e);
+            }
+            put(&mut out, (Some(low[i]), Some(high[i])))?;
+        }
+    }
+    Ok(out)
+}
+
+/// Every value of the types.
+fn whole(kinds: &[Kind]) -> Result<Vec<Bound>, Failure>
+    uses alloc
+{
+    let mut out: Vec<Bound> = vec_new();
+    for i in 0..kinds.len() {
+        put(&mut out, full(kinds[i]))?;
+    }
+    Ok(out)
+}
+
+/// The intervals in the text of `--bounds`, or those of the types.
+fn boxed(args: &[Vec<u8>], bounds: usize, kinds: Vec<Kind>, exact: bool) -> Result<Space, Failure>
+    uses alloc
+{
+    let mut s = blank(Form::Box);
+    if bounds != 0 && bounds < args.len() {
+        let v = match cmd_json::parse(&args[bounds], VALUES) {
+            Ok(v) => v,
+            Err(_) => {
+                return Err(plain(Error::Shape));
+            }
+        };
+        let found = if exact { open_box(&v, &kinds) } else { closed_box(&v, &kinds) };
+        let gone = mem_replace(&mut s.bounds, found?);
+    } else {
+        let all = whole(&kinds)?;
+        let gone = mem_replace(&mut s.bounds, all);
+    }
+    let blanks = mem_replace(&mut s.kinds, kinds);
+    Ok(s)
+}
+
+pub fn load(
+    args: &[Vec<u8>],
+    inputs: usize,
+    bounds: usize,
+    exact: bool,
+    v: &Value,
+    f: usize,
+) -> Result<Space, Failure> {
+    if f >= v.nodes.len() {
+        return Err(plain(Error::Shape));
+    }
+    if inputs != 0 {
+        suitable(&v, f)?;
+        let kind = form(&v, f)?;
+        if kind != Form::Box {
+            let text = file(&args, inputs)?;
+            return encode(&v, f, kind, &text);
+        }
+    }
+    let kinds = axes(&v, f)?;
+    let exact = exact || unbounded(&kinds);
+    if inputs != 0 {
+        let text = file(&args, inputs)?;
+        return numeric(&text, kinds, exact);
+    }
+    boxed(&args, bounds, kinds, exact)
+}

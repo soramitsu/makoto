@@ -1,0 +1,234 @@
+// The cost of the `decompose` packages at the sizes that their tables state.
+//
+// `decompose_timing CASE` makes the data of a case and fits them. `decompose_timing CASE data`
+// only makes the data, so that the difference of the two CPU times is the cost of the fit.
+// `measure.py` runs all of them. Without an argument, or with one that is not a digit, as the
+// directory that `run_tests.py` gives, every case runs at a small size.
+
+mod ml_arrange;
+mod ml_bidiagonal;
+mod ml_check;
+mod ml_cholesky;
+mod ml_condition;
+mod ml_decompose;
+mod ml_decompose_centre;
+mod ml_decompose_kernel;
+mod ml_decompose_nonnegative;
+mod ml_decompose_samples;
+mod ml_decompose_scaling;
+mod ml_decompose_sketch;
+mod ml_decompose_stress;
+mod ml_decompose_stress_pairs;
+mod ml_decompose_svd;
+mod ml_decompose_turn;
+mod ml_draw;
+mod ml_eigen;
+mod ml_error;
+mod ml_exp;
+mod ml_files;
+mod ml_linalg;
+mod ml_log;
+mod ml_matrix;
+mod ml_matrix_cells;
+mod ml_matrix_columns;
+mod ml_matrix_gram;
+mod ml_matrix_parts;
+mod ml_matrix_product;
+mod ml_matrix_triangular;
+mod ml_pow;
+mod ml_qr;
+mod ml_qr_pivot;
+mod ml_random;
+mod ml_real;
+mod ml_reflect;
+mod ml_rotate;
+mod ml_sort;
+mod ml_sum;
+mod ml_svd;
+mod ml_tridiagonal;
+mod ml_trig;
+mod ml_unfold;
+mod ml_vec;
+mod ml_vector;
+
+use ml_check::Report;
+use ml_decompose_kernel::Kernel;
+use ml_decompose_samples::normals;
+use ml_error::Error;
+use ml_files::argument;
+use ml_matrix::{Matrix, zeros};
+use ml_matrix_product::multiply;
+use ml_random::{Rng, seeded};
+
+const CASES: usize = 10;
+
+fn main() -> u8
+    uses io, alloc, env
+{
+    let mut r = Report::new();
+    let path = argument(1);
+    let done = match path {
+        Ok(p) => if digit(&p) < CASES { run_one(&mut r, &p) } else { run_small(&mut r) },
+        Err(e) => match e {
+            Error::Io(code) => if code == -2 { run_small(&mut r) } else { Err(e) },
+            _ => Err(e),
+        },
+    };
+    match done {
+        Ok(_) => {}
+        Err(_) => r.expect("no error", false),
+    }
+    r.finish()
+}
+
+/// The number that a single digit stands for.
+fn digit(text: &[u8]) -> usize {
+    if text.len() == 1 && text[0] >= 48 && text[0] <= 57 { (text[0] - 48) as usize } else { 99 }
+}
+
+fn run_one(r: &mut Report, name: &[u8]) -> Result<(), Error>
+    uses io, alloc, env
+{
+    let which = digit(&name);
+    let more = argument(2);
+    let whole = match more {
+        Ok(_) => false,
+        Err(_) => true,
+    };
+    let done = run_case(which, 1, whole)?;
+    r.expect("the fit converged or stopped where it should", done);
+    Ok(())
+}
+
+fn run_small(r: &mut Report) -> Result<(), Error>
+    uses io, alloc
+{
+    print_str("cases: all at a small size, because no case is given");
+    println();
+    for which in 0..CASES {
+        let done = run_case(which, 100, true)?;
+        r.expect("the fit converged or stopped where it should", done);
+    }
+    Ok(())
+}
+
+/// A table with five strong components and noise.
+fn table(rows: usize, cols: usize) -> Result<Matrix, Error>
+    uses alloc
+{
+    let mut g = seeded(1);
+    let s = normals(rows, 5, &mut g)?;
+    let l = normals(5, cols, &mut g)?;
+    let e = normals(rows, cols, &mut g)?;
+    let mut x = multiply(&s, &l)?;
+    if x.data.len() == e.data.len() {
+        ml_vector::add_scaled(1.0, &e.data, &mut x.data);
+    }
+    Ok(x)
+}
+
+fn magnitudes(x: &mut [f64]) {
+    for i in 0..x.len() {
+        x[i] = f64_abs(x[i]);
+    }
+}
+
+/// `size / part`, but at least 12.
+fn part_of(size: usize, part: usize) -> usize {
+    if part <= 1 {
+        return size;
+    }
+    let s = size / part;
+    if s < 12 { 12 } else { s }
+}
+
+/// Run a case with its rows and columns divided by `part`. Without `whole`, only make the data.
+fn run_case(which: usize, part: usize, whole: bool) -> Result<bool, Error>
+    uses alloc
+{
+    let rows = [100000usize, 1000, 200000, 2000, 10000, 2000, 1000, 1000, 200000, 1000];
+    let cols = [50usize, 10000, 100, 5, 100, 5, 5, 5, 100, 10000];
+    if which >= CASES {
+        return Err(Error::Domain);
+    }
+    let mut x = table(part_of(rows[which], part), part_of(cols[which], part))?;
+    if which == 4 {
+        magnitudes(&mut x.data);
+    }
+    if !whole {
+        return Ok(x.rows > 0);
+    }
+    if which < 2 || which == 8 {
+        return components(&x);
+    }
+    if which == 2 || which == 9 {
+        return sketch(&x);
+    }
+    if which == 3 {
+        return kernel(&x);
+    }
+    if which == 4 {
+        return nonnegative(&x);
+    }
+    if which == 5 {
+        return classical(&x);
+    }
+    // Case 6 has 100 iterations of metric scaling, and case 7 goes on to its end.
+    stress(&x, if which == 6 { 100 } else { 3000 })
+}
+
+fn components(x: &Matrix) -> Result<bool, Error>
+    uses alloc
+{
+    let o = ml_decompose::defaults();
+    let p = ml_decompose::fit(&x, &o)?;
+    Ok(p.converged)
+}
+
+fn sketch(x: &Matrix) -> Result<bool, Error>
+    uses alloc
+{
+    let mut g = seeded(2);
+    let o = ml_decompose_sketch::defaults(10);
+    let p = ml_decompose_sketch::fit(&x, false, &o, &mut g)?;
+    Ok(p.converged)
+}
+
+fn kernel(x: &Matrix) -> Result<bool, Error>
+    uses alloc
+{
+    let p = ml_decompose_kernel::fit(&x, Kernel::Gaussian(0.1), 10)?;
+    Ok(p.converged)
+}
+
+fn nonnegative(x: &Matrix) -> Result<bool, Error>
+    uses alloc
+{
+    let mut g = seeded(2);
+    let mut o = ml_decompose_nonnegative::defaults(10);
+    // Exactly 100 iterations.
+    o.tolerance = 0.0;
+    o.limit = 100;
+    let p = ml_decompose_nonnegative::fit(&x, &o, &mut g)?;
+    Ok(p.iterations == 100 || p.converged)
+}
+
+fn classical(x: &Matrix) -> Result<bool, Error>
+    uses alloc
+{
+    let d = ml_decompose_scaling::distances_of(&x)?;
+    let p = ml_decompose_scaling::classical(&d, x.rows, 2)?;
+    Ok(p.converged)
+}
+
+fn stress(x: &Matrix, limit: usize) -> Result<bool, Error>
+    uses alloc
+{
+    let mut g = seeded(2);
+    let d = ml_decompose_scaling::distances_of(&x)?;
+    let none = zeros(0, 0)?;
+    let mut o = ml_decompose_stress::defaults(2);
+    o.limit = limit;
+    let p = ml_decompose_stress::fit(&d, &none.data, x.rows, &o, &mut g)?;
+    Ok(p.converged || (limit == 100 && p.iterations == limit))
+}

@@ -1,0 +1,195 @@
+use ml_buffer::Buffer;
+use ml_charts_page::{Hold, height_for_rows, laid_out, tell_all, title_from, write_at};
+use ml_charts_text::{decimals, number};
+use ml_fit_charts::{densities_on, functions_on, probabilities_on, quantiles_on};
+use ml_fit_names::family_name;
+use ml_fit_result::{Fit, Outcome, Reason};
+use ml_plot_scale::Scale;
+use ml_plot_theme::hue;
+use ml_shapes::Marker;
+use ml_vec::push;
+
+/// The distance of the rows of candidates in units of the small type.
+const PITCH: f64 = 1.6;
+
+/// Where the axis turns from even to logarithmic.
+const TURN: f64 = 2.0;
+
+pub fn candidates(r: &Ranking, o: FitChartOptions) -> Result<Figure, Error> {
+    let mut t = o.theme;
+    t.height = height_for_rows(&t, r.candidates.len(), PITCH);
+    let mut f = Figure::new(t);
+    candidates_on(&mut f, &r, o)?;
+    Ok(f)
+}
+
+fn why(b: &mut Buffer, o: Outcome)
+    uses alloc
+{
+    match o {
+        Outcome::Without(reason) => match reason {
+            Reason::Impossible => b.text("cannot have these numbers"),
+            Reason::NotOffered => b.text("not offered for such data"),
+            _ => b.text("no maximum of the likelihood"),
+        },
+        _ => b.text("no estimates"),
+    }
+}
+
+/// The best family and whether the next is about as good.
+fn headline(f: &mut Figure, r: &Ranking)
+    uses alloc
+{
+    if r.ranked == 0 || r.candidates.len() == 0 {
+        f.title("No family has estimates");
+        return;
+    }
+    let mut b = Buffer::new();
+    b.text("Best by AIC: ");
+    family_name(&mut b, r.candidates[0].fit.family);
+    if r.hardly_better && r.candidates.len() > 1 {
+        b.text(", hardly better than ");
+        family_name(&mut b, r.candidates[1].fit.family);
+    }
+    title_from(&mut f, b);
+}
+
+fn say_difference(d: f64) -> Result<Vec<u8>, Error>
+    uses alloc
+{
+    let mut b = Buffer::new();
+    if d < 100.0 {
+        decimals(&mut b, d, 1);
+    } else {
+        number(&mut b, d, 3);
+    }
+    b.finish()
+}
+
+pub fn candidates_on(f: &mut Figure, r: &Ranking, o: FitChartOptions) -> Result<(), Error> {
+    if o.stated {
+        headline(&mut f, &r);
+    }
+    let t = f.theme;
+    let mut at: Vec<f64> = vec_new();
+    let mut ds: Vec<f64> = vec_new();
+    let mut most = 4.0;
+    for i in 0..r.candidates.len() {
+        let c = r.candidates[i];
+        let mut b = Buffer::new();
+        family_name(&mut b, c.fit.family);
+        let name = b.finish()?;
+        f.x_name(&name);
+        if c.difference == c.difference {
+            push(&mut at, i as% f64)?;
+            push(&mut ds, c.difference)?;
+            if c.difference > most {
+                most = c.difference;
+            }
+        }
+    }
+    f.sideways();
+    f.y_label("AIC above the least");
+    f.y_scale(Scale::SymLog(TURN));
+    f.level_span(0.0, TURN);
+    f.color(t.quiet);
+    f.fade(0.2);
+    f.stems(&at, &ds);
+    f.color(hue(&t, 0));
+    f.marker(Marker::Circle);
+    // The numbers beside the points need room.
+    f.y_range(0.0, 4.0 * most);
+    let here = f.here;
+    let p = laid_out(&f, here)?;
+    for i in 0..r.candidates.len() {
+        let c = r.candidates[i];
+        if c.difference == c.difference {
+            let text = say_difference(c.difference)?;
+            write_at(&mut f, &p, i as% f64, c.difference, 0.8 * t.small, 0.0, Hold::Left, &text);
+        } else {
+            let mut b = Buffer::new();
+            why(&mut b, c.fit.outcome);
+            let text = b.finish()?;
+            write_at(&mut f, &p, i as% f64, 0.0, 0.8 * t.small, 0.0, Hold::Left, &text);
+            f.color(t.quiet);
+        }
+    }
+    let mut b = Buffer::new();
+    b.text("Families in the order of AIC, with the difference from the least.");
+    b.text(" An end of a range that is an observation counts as two parameters.");
+    tell_all(&mut f, b);
+    Ok(())
+}
+
+/// The most candidates for which the last panel of a sheet is as high as the others.
+const FEW: usize = 8;
+
+/// The sheet on a page of the size that `o` has. The last panel, which stays the current one, covers
+/// `tall` rows of the grid.
+fn on_page(x: &Numbers, r: &Ranking, shown: usize, tall: usize, o: FitChartOptions) -> Result<
+    Figure,
+    Error,
+>
+    uses alloc
+{
+    let mut f = Figure::new(o.theme);
+    f.panels(2 +% tall, 2);
+    f.letters();
+    let mut best: Vec<Fit> = vec_new();
+    for i in 0..r.candidates.len() {
+        if i < shown && i < r.ranked && i < 6 {
+            push(&mut best, r.candidates[i].fit)?;
+        }
+    }
+    f.panel(0, 0);
+    densities_on(&mut f, &x, &best, o)?;
+    f.panel(0, 1);
+    functions_on(&mut f, &x, &best, o)?;
+    if r.candidates.len() > 0 {
+        let first = r.candidates[0].fit;
+        f.panel(1, 0);
+        quantiles_on(&mut f, &x, &first, o)?;
+        f.panel(1, 1);
+        probabilities_on(&mut f, &x, &first, o)?;
+    }
+    f.panel(2, 0);
+    f.spanning(tall, 2);
+    candidates_on(&mut f, &r, o)?;
+    Ok(f)
+}
+
+pub fn sheet(x: &Numbers, r: &Ranking, shown: usize, o: FitChartOptions) -> Result<Figure, Error> {
+    let rows = r.candidates.len();
+    let tall: usize = if rows > FEW { 2 } else { 1 };
+    let mut on = o;
+    let first = on_page(&x, &r, shown, tall, on);
+    let mut made = match first {
+        Ok(f) => f,
+        Err(e) => {
+            if e != Error::Limit {
+                return Err(e);
+            }
+            // The first layout may have too little height even to measure the
+            // candidate panel. Give its share of the grid the space of a
+            // separate ranking before measuring the rows below.
+            let share = ((2 +% tall) as% f64) / (tall as% f64);
+            let height = share * height_for_rows(&on.theme, rows, PITCH);
+            if !(height > on.theme.height) {
+                return Err(Error::Limit);
+            }
+            on.theme.height = height;
+            on_page(&x, &r, shown, tall, on)?
+        }
+    };
+    // The page becomes higher until each candidate has room for its name.
+    for _i in 0..4usize {
+        let area = laid_out(&made, made.here)?.area;
+        let short = on.theme.small * PITCH * (rows as% f64) - f64_abs(area.top - area.bottom);
+        if !(short > 0.01) {
+            break;
+        }
+        on.theme.height = on.theme.height + short / (tall as% f64) * ((2 +% tall) as% f64);
+        made = on_page(&x, &r, shown, tall, on)?;
+    }
+    Ok(made)
+}

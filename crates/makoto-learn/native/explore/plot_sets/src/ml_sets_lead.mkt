@@ -1,0 +1,129 @@
+use ml_diagram::{Role, around, touches};
+use ml_geometry::{Rect, point, swing};
+use ml_real::{INFINITY, TAU, max, min};
+use ml_sets_room::clearance;
+use ml_trig::sin_cos;
+
+const POINTS: usize = 360;
+
+pub fn lead(all: &[Oval], i: usize, words: &[Word], owner: usize, gap: f64) -> Option<Lead> {
+    if i >= all.len() {
+        return None;
+    }
+    let o = all[i];
+    let mut own: f64 = INFINITY;
+    let mut other: f64 = INFINITY;
+    for w in 0..words.len() {
+        if is_name(&words[w], owner) {
+            let r = around(words[w].quad);
+            for j in 0..all.len() {
+                let d = nearest(&all[j], r);
+                if j == i {
+                    own = min(own, d);
+                } else {
+                    other = min(other, d);
+                }
+            }
+        }
+    }
+    if own <= 3.0 * gap && other >= own + gap {
+        return None;
+    }
+    let mut best: f64 = INFINITY;
+    let mut found: Option<Lead> = None;
+    for w in 0..words.len() {
+        if is_name(&words[w], owner) {
+            let r = around(words[w].quad);
+            for k in 0..POINTS {
+                let q = edge(&o, k);
+                let p = held(q, r);
+                let long = distance(p, q);
+                if long > 0.0 && long < best && stands_alone(&all, i, q, 0.7 * gap) {
+                    let from = point(
+                        p.x + 0.3 * gap * ((q.x - p.x) / long),
+                        p.y + 0.3 * gap * ((q.y - p.y) / long),
+                    );
+                    if is_clear(&words, from, q, 0.25 * gap) {
+                        best = long;
+                        found = Some(Lead { from: from, to: q });
+                    }
+                }
+            }
+        }
+    }
+    found
+}
+
+/// Whether a text is a part of the name of a set, or its size.
+fn is_name(w: &Word, owner: usize) -> bool {
+    match w.role {
+        Role::Name => w.owner == owner,
+        Role::Value => w.owner == owner,
+        _ => false,
+    }
+}
+
+/// Point `k` of `POINTS` on the edge of an ellipse.
+fn edge(o: &Oval, k: usize) -> Point {
+    let t = sin_cos(TAU * (k as% f64) / (POINTS as% f64));
+    let d = swing(o.turn, o.a * t.cos, o.b * t.sin);
+    point(o.x + d.x, o.y + d.y)
+}
+
+fn distance(p: Point, q: Point) -> f64 {
+    let x = q.x - p.x;
+    let y = q.y - p.y;
+    f64_sqrt(x * x + y * y)
+}
+
+/// The point of a rectangle that is nearest to `p`.
+fn held(p: Point, r: Rect) -> Point {
+    point(min(max(p.x, r.left), r.right), min(max(p.y, r.bottom), r.top))
+}
+
+/// How near the edge of an ellipse comes to a rectangle.
+fn nearest(o: &Oval, r: Rect) -> f64 {
+    let mut least: f64 = INFINITY;
+    for k in 0..POINTS {
+        let q = edge(&o, k);
+        least = min(least, distance(held(q, r), q));
+    }
+    least
+}
+
+/// Whether the edges of all other ellipses are `gap` away from a point.
+fn stands_alone(all: &[Oval], i: usize, q: Point, gap: f64) -> bool {
+    for j in 0..all.len() {
+        if j != i {
+            let off = max(
+                clearance(&all[j], q, 0.0, 0.0, true),
+                clearance(&all[j], q, 0.0, 0.0, false),
+            );
+            if off < gap {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+/// Whether a line keeps `room` off all texts.
+fn is_clear(words: &[Word], p: Point, q: Point, room: f64) -> bool {
+    let long = distance(p, q);
+    let steps = 2.0 + long / max(room, 0.001 * long);
+    let mut t: f64 = 0.0;
+    for k in 0..1100u32 {
+        if t > 1.0 {
+            break;
+        }
+        let x = p.x + t * (q.x - p.x);
+        let y = p.y + t * (q.y - p.y);
+        for w in 0..words.len() {
+            if touches(words[w].quad, x, y, room) {
+                return false;
+            }
+        }
+        t += 1.0 / steps;
+    }
+    true
+}

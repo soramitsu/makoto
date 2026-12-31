@@ -1,0 +1,212 @@
+use ml_vec::{copied, filled};
+
+pub fn is_labelling(labels: &[usize], count: usize) -> bool {
+    for i in 0..labels.len()
+        invariant forall |j in 0..i| labels[j] < count + 1
+    {
+        if labels[i] > count {
+            return false;
+        }
+    }
+    true
+}
+
+/// Count each label. A label that has no place is left out.
+fn tally(labels: &[usize], counts: &mut [usize])
+    ensures counts.len() == old(counts).len()
+{
+    for i in 0..labels.len()
+        invariant counts.len() == old(counts).len()
+    {
+        let k = labels[i];
+        if k < counts.len() {
+            counts[k] = counts[k] +% 1;
+        }
+    }
+}
+
+pub fn sizes(labels: &[usize], count: usize) -> Result<Vec<usize>, Error> {
+    if count == usize::MAX {
+        return Err(Error::Limit);
+    }
+    if !is_labelling(&labels, count) {
+        return Err(Error::Domain);
+    }
+    let mut counts = filled(count + 1, 0usize)?;
+    tally(&labels, &mut counts);
+    Ok(counts)
+}
+
+/// Turn counts at `1..` into the starts of the groups: element `j` becomes the sum of those
+/// before it.
+fn add_up(offsets: &mut [usize])
+    ensures offsets.len() == old(offsets).len()
+{
+    let mut s: usize = 0;
+    for j in 0..offsets.len()
+        invariant offsets.len() == old(offsets).len()
+    {
+        let c = offsets[j];
+        offsets[j] = s;
+        s = s +% c;
+    }
+}
+
+/// Put each row at the next free place of its group. `next[j]` begins as the start of group `j`
+/// and ends as its end.
+fn deal(labels: &[usize], next: &mut [usize], rows: &mut [usize])
+    requires labels.len() == rows.len() && within(rows@, rows.len())
+    ensures next.len() == old(next).len()
+    ensures rows.len() == old(rows).len()
+    ensures within(rows@, rows.len())
+{
+    for i in 0..labels.len()
+        invariant next.len() == old(next).len()
+        invariant rows.len() == labels.len()
+        invariant within(rows@, rows.len())
+    {
+        let k = labels[i];
+        if k < next.len() {
+            let at = next[k];
+            if at < rows.len() {
+                rows[at] = i;
+            }
+            next[k] = at +% 1;
+        }
+    }
+}
+
+/// The lists for labels that are known to be good.
+fn group(labels: &[usize], count: usize) -> Result<Members, Error>
+    uses alloc
+    requires count < usize::MAX - 1
+    ensures match result {
+        Ok(m) => listed(m, labels.len(), count as int),
+        Err(_) => true,
+    }
+{
+    let mut offsets = filled(count + 2, 0usize)?;
+    tally(&labels, &mut offsets);
+    add_up(&mut offsets);
+    let mut next = copied(&offsets)?;
+    let mut rows = ml_vec::identity(labels.len())?;
+    deal(&labels, &mut next, &mut rows);
+    let m = Members { offsets: offsets, rows: rows };
+    proof {
+        assert listed(m, labels.len(), count as int);
+    }
+    Ok(m)
+}
+
+pub fn members(labels: &[usize], count: usize) -> Result<Members, Error> {
+    if count >= usize::MAX - 1 {
+        return Err(Error::Limit);
+    }
+    if !is_labelling(&labels, count) {
+        return Err(Error::Domain);
+    }
+    group(&labels, count)
+}
+
+/// Give the clusters new numbers in the order in which they appear, and return how many there
+/// are. `names[k]` is the new number of cluster `k` plus 1, and 0 before it has one.
+fn rename(labels: &mut [usize], names: &mut [usize]) -> usize
+    requires within(labels@, names.len() + 1)
+    ensures labels.len() == old(labels).len()
+    ensures result <= labels.len()
+{
+    let mut found: usize = 0;
+    for i in 0..labels.len()
+        invariant labels.len() == old(labels).len()
+        invariant found <= i
+    {
+        let k = labels[i];
+        if k < names.len() {
+            if names[k] == 0 {
+                found = found + 1;
+                names[k] = found;
+            }
+            labels[i] = names[k] -% 1;
+        } else {
+            labels[i] = usize::MAX;
+        }
+    }
+    found
+}
+
+/// Turn every label from `count` on into `count`.
+fn cap(labels: &mut [usize], count: usize)
+    ensures labels.len() == old(labels).len()
+    ensures within(labels@, count + 1)
+{
+    for i in 0..labels.len()
+        invariant labels.len() == old(labels).len()
+        invariant forall |j in 0..i| labels[j] < count + 1
+    {
+        if labels[i] > count {
+            labels[i] = count;
+        }
+    }
+}
+
+/// A clustering from labels of which those above `count` stand for noise too.
+fn capped(labels: Vec<usize>, count: usize) -> Clusters
+    ensures labelled(result, labels.len())
+    ensures result.count == count
+{
+    let mut own = labels;
+    cap(&mut own, count);
+    Clusters { labels: own, count: count }
+}
+
+pub fn renumbered(labels: &[usize], count: usize) -> Result<Clusters, Error> {
+    if !is_labelling(&labels, count) {
+        return Err(Error::Domain);
+    }
+    let mut own = copied(&labels)?;
+    let mut names = filled(count, 0usize)?;
+    let found = rename(&mut own, &mut names);
+    Ok(capped(own, found))
+}
+
+pub fn noise_together(labels: &[usize], count: usize) -> Result<Clusters, Error> {
+    if count == usize::MAX {
+        return Err(Error::Limit);
+    }
+    if !is_labelling(&labels, count) {
+        return Err(Error::Domain);
+    }
+    let own = copied(&labels)?;
+    Ok(capped(own, count + 1))
+}
+
+/// Give the labels `count` the numbers `count`, `count + 1`, .. and return the next one.
+fn number_noise(labels: &mut [usize], count: usize) -> usize
+    requires count <= usize::MAX - labels.len()
+    ensures labels.len() == old(labels).len()
+    ensures result >= count
+{
+    let mut next: usize = count;
+    for i in 0..labels.len()
+        invariant labels.len() == old(labels).len()
+        invariant count <= next && next <= count + i
+    {
+        if labels[i] == count {
+            labels[i] = next;
+            next = next + 1;
+        }
+    }
+    next
+}
+
+pub fn noise_apart(labels: &[usize], count: usize) -> Result<Clusters, Error> {
+    if count > usize::MAX - labels.len() {
+        return Err(Error::Limit);
+    }
+    if !is_labelling(&labels, count) {
+        return Err(Error::Domain);
+    }
+    let mut own = copied(&labels)?;
+    let next = number_noise(&mut own, count);
+    Ok(capped(own, next))
+}

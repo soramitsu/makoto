@@ -1,0 +1,103 @@
+use ml_real::{pair_ldexp, power_of_two};
+use ml_stats::{extent, present};
+use ml_stats_moments::mean;
+use ml_stats_quantile::quantiles;
+use ml_stats_sums::{larger, plain, unit};
+use ml_sum::{Pair, pair_add, two_product, two_sum};
+use ml_vec::push;
+
+/// `q + t (b - a)` rounded once. The numbers are scaled first, as their difference can be too
+/// large for a number when the result is not.
+fn beyond(q: f64, t: f64, a: f64, b: f64) -> f64 {
+    let k = unit(larger(q, larger(a, b)));
+    let f = power_of_two(0 -% k);
+    let d = two_sum(b * f, -(a * f));
+    let p = two_product(t, d.hi);
+    let s = pair_add(plain(q * f), Pair { hi: p.hi, lo: p.lo + t * d.lo });
+    let r = pair_ldexp(s, k);
+    // Only a very large `t` spoils the pair.
+    if r == r { r + 0.0 } else { q + t * (b - a) }
+}
+
+pub fn box_summary(xs: &[f64], method: Method, reach: f64) -> Result<BoxSummary, Error> {
+    if !(reach >= 0.0) || reach - reach != 0.0 {
+        return Err(Error::Domain);
+    }
+    let e = extent(&xs)?;
+    let quarters = [0.25, 0.5, 0.75];
+    let q = quantiles(&xs, &quarters, method)?;
+    if q.len() < 3 {
+        return Err(Error::Limit);
+    }
+    let centre = mean(&xs)?;
+    let low = beyond(q[0], -reach, q[0], q[2]);
+    let high = beyond(q[2], reach, q[0], q[2]);
+    let notch = 1.57 / f64_sqrt(xs.len() as% f64);
+    let mut s = BoxSummary {
+        minimum: e.low,
+        lower_quartile: q[0],
+        median: q[1],
+        upper_quartile: q[2],
+        maximum: e.high,
+        mean: centre,
+        lower_fence: low,
+        upper_fence: high,
+        lower_whisker: e.high,
+        upper_whisker: e.low,
+        lower_notch: beyond(q[1], -notch, q[0], q[2]),
+        upper_notch: beyond(q[1], notch, q[0], q[2]),
+        outliers: vec_new(),
+        rows: vec_new(),
+        used: xs.len(),
+        missing: 0,
+    };
+    for i in 0..xs.len() {
+        let x = xs[i];
+        if x < low || x > high {
+            push(&mut s.outliers, x)?;
+            push(&mut s.rows, i)?;
+        } else {
+            if x < s.lower_whisker {
+                s.lower_whisker = x + 0.0;
+            }
+            if x > s.upper_whisker {
+                s.upper_whisker = x + 0.0;
+            }
+        }
+    }
+    Ok(s)
+}
+
+/// The indices of the values that are not NaN.
+fn places(xs: &[f64]) -> Result<Vec<usize>, Error>
+    uses alloc
+{
+    let mut v: Vec<usize> = vec_new();
+    for i in 0..xs.len() {
+        if xs[i] == xs[i] {
+            push(&mut v, i)?;
+        }
+    }
+    Ok(v)
+}
+
+fn rename(rows: &mut [usize], places: &[usize])
+    ensures rows.len() == old(rows).len()
+{
+    for i in 0..rows.len() {
+        if rows[i] < places.len() {
+            rows[i] = places[rows[i]];
+        }
+    }
+}
+
+pub fn box_summary_present(xs: &[f64], method: Method, reach: f64) -> Result<BoxSummary, Error> {
+    let p = present(&xs)?;
+    let mut s = box_summary(&p.values, method, reach)?;
+    if p.missing > 0 {
+        let v = places(&xs)?;
+        rename(&mut s.rows, &v);
+        s.missing = p.missing;
+    }
+    Ok(s)
+}

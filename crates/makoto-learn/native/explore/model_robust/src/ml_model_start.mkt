@@ -1,0 +1,68 @@
+use ml_vec::{product, push, row_fits};
+use ml_vector::{add_scaled, dot, norm};
+
+/// The part of `row` that is not in the span of the rows `q`, which are orthonormal.
+fn reduce(row: &mut [f64], q: &[f64], count: usize, k: usize)
+    requires q.len() == count * k && row.len() == k
+    ensures row.len() == old(row).len()
+{
+    for pass in 0..2usize
+        invariant row.len() == k
+    {
+        for s in 0..count
+            invariant row.len() == k
+        {
+            proof {
+                row_fits(s as int, count as int, k as int);
+            }
+            let c = dot(&q[s * k..s * k + k], &row);
+            add_scaled(-c, &q[s * k..s * k + k], &mut row);
+        }
+    }
+}
+
+/// The rows in order whose part outside of the span of those before is more than `share` of
+/// them, up to `k` in all.
+fn picked_rows(a: &Matrix, order: &[usize], share: f64) -> Result<Vec<usize>, Error>
+    uses alloc
+{
+    let k = a.cols;
+    let mut out: Vec<usize> = vec_new();
+    let mut q: Vec<f64> = vec_new();
+    for i in 0..order.len() {
+        let at = order[i];
+        if out.len() < k && at < a.rows {
+            let mut row = ml_matrix::row(&a, at)?;
+            let whole = norm(&row);
+            let count = out.len();
+            match product(count, k) {
+                Some(size) => {
+                    if q.len() != size || row.len() != k {
+                        return Err(Error::Shape);
+                    }
+                    reduce(&mut row, &q, count, k);
+                }
+                None => {
+                    return Err(Error::Limit);
+                }
+            }
+            let left = norm(&row);
+            if left > share * whole {
+                ml_vector::scale(1.0 / left, &mut row);
+                ml_vec::extend(&mut q, &row)?;
+                push(&mut out, at)?;
+            }
+        }
+    }
+    Ok(out)
+}
+
+pub fn independent_rows(a: &Matrix, order: &[usize]) -> Result<Vec<usize>, Error> {
+    // Rows that are clearly independent, or else any that are up to rounding.
+    let first = picked_rows(&a, &order, 0.0009765625)?;
+    if first.len() == a.cols {
+        return Ok(first);
+    }
+    let any = picked_rows(&a, &order, 1.0e-12)?;
+    if any.len() == a.cols { Ok(any) } else { Err(Error::Domain) }
+}

@@ -1,0 +1,60 @@
+use ml_error::Error;
+use ml_matrix::{Matrix, shaped};
+
+/// Classical scaling (principal coordinates, Torgerson and Gower): points whose distances are
+/// close to given ones, from an eigenvalue decomposition.
+///
+/// With `D2` for the table of squared distances and `J = I - 1 1^T / n`, it decomposes
+/// `B = -1/2 J D2 J = V L V^T`. Column `k` of the points is `sqrt(l_k)` times column `k` of `V`.
+/// For distances between points in space the eigenvalues are not negative, and all axes together
+/// give the distances back. The points are then the scores of `ml_decompose` without scaling, up
+/// to the sign of each axis, and `l_k` is the square of the singular value.
+///
+/// Distances of another kind can give negative eigenvalues. `negative_share` says how much of
+/// `B` they hold, which no set of points shows. The leading coordinate of every axis is positive,
+/// by the rule of `ml_decompose`.
+///
+/// Distances are in condensed form, as in `ml_neighbors_pairs`: one number for each pair of
+/// points, in the order (0, 1), (0, 2), .., (0, n - 1), (1, 2), ...
+
+pub struct Classical {
+    /// A row for each point and a column for each axis.
+    pub points: Matrix,
+    /// All `n` eigenvalues of `B`, the largest first. Their errors are a small multiple of
+    /// `n 2^-53` relative to the largest magnitude, so small ones have few digits.
+    pub values: Vec<f64>,
+    /// The number of eigenvalues above the level of rounding, which is `n 2^-50` times the
+    /// largest magnitude of an eigenvalue. There are never more axes than these.
+    pub positive: usize,
+    /// The number of eigenvalues below minus that level.
+    pub negative: usize,
+    /// The sum of the magnitudes of the `negative` eigenvalues over that of all.
+    pub negative_share: f64,
+    /// The sum of the eigenvalues of the axes over the sum of the magnitudes of all eigenvalues,
+    /// the first criterion of Mardia.
+    pub fit: f64,
+    /// The sum of the eigenvalues of the axes over the sum of the positive eigenvalues.
+    pub fit_positive: f64,
+    /// The sweeps of the iteration for the eigenvalues.
+    pub iterations: usize,
+    /// False when that iteration stopped at its limit. Then the result is an approximation.
+    pub converged: bool,
+}
+
+/// Classical scaling of `n` points to at most `axes` axes, or to all that there are for 0.
+///
+/// `Error::Shape` when `distances` does not hold `n (n - 1) / 2` numbers. `Error::Domain` for a
+/// negative distance, an infinity or a NaN, for no points, and when an eigenvalue overflows.
+/// Eigenvalues are squares of distances. For distances below about 1e-154 they become 0 or lose
+/// digits in `values`, but the points and the shares are right.
+/// Points that all coincide have no axes, shares of 0 and `positive == 0`.
+pub fn classical(distances: &[f64], n: usize, axes: usize) -> Result<Classical, Error>
+    uses alloc
+    ensures match result {
+        Ok(c) => c.values.len() == n && shaped(c.points, n as int, c.points.cols as int),
+        Err(_) => true,
+    };
+
+/// The Euclidean distances between the rows of `points` in condensed form.
+pub fn distances_of(points: &Matrix) -> Result<Vec<f64>, Error>
+    uses alloc;

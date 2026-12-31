@@ -1,0 +1,228 @@
+use ml_matrix::assemble;
+use ml_neighbors::{Nearest, nearest, nearest_own};
+use ml_real::is_finite;
+use ml_sum::{Pair, accumulate, accumulate_product, total};
+use ml_vec::{filled, product, row_fits};
+
+fn labels_below(labels: &[usize], classes: usize) -> bool {
+    for i in 0..labels.len() {
+        if labels[i] >= classes {
+            return false;
+        }
+    }
+    true
+}
+
+fn all_finite(y: &[f64]) -> bool {
+    for i in 0..y.len() {
+        if !is_finite(y[i]) {
+            return false;
+        }
+    }
+    true
+}
+
+/// The vote of a neighbour at `distance`, in units of the vote of the nearest one, which is at
+/// `first`. These cannot overflow.
+fn vote(distance: f64, first: f64, votes: Votes) -> f64 {
+    match votes {
+        Votes::Equal => 1.0,
+        Votes::Inverse => if distance == first { 1.0 } else { first / distance },
+    }
+}
+
+/// The shares of the classes among some neighbours.
+fn put_shares(rows: &[usize], distances: &[f64], labels: &[usize], votes: Votes, out: &mut [f64])
+    ensures out.len() == old(out).len()
+{
+    if distances.len() == 0 {
+        return;
+    }
+    let first = distances[0];
+    let mut all = 0.0;
+    for a in 0..rows.len()
+        invariant out.len() == old(out).len()
+        invariant distances.len() > 0
+    {
+        if a < distances.len() && rows[a] < labels.len() {
+            let v = vote(distances[a], first, votes);
+            let k = labels[rows[a]];
+            all = all + v;
+            if k < out.len() {
+                out[k] = out[k] + v;
+            }
+        }
+    }
+    for k in 0..out.len()
+        invariant out.len() == old(out).len()
+    {
+        out[k] = out[k] / all;
+    }
+}
+
+fn mean_target(rows: &[usize], distances: &[f64], y: &[f64], votes: Votes) -> f64 {
+    let mut top = Pair { hi: 0.0, lo: 0.0 };
+    let mut all = Pair { hi: 0.0, lo: 0.0 };
+    for a in 0..rows.len() {
+        if a < distances.len() && rows[a] < y.len() {
+            let v = vote(distances[a], distances[0], votes);
+            accumulate_product(&mut top, v, y[rows[a]]);
+            accumulate(&mut all, v);
+        }
+    }
+    total(top) / total(all)
+}
+
+fn put_all_shares(
+    indices: &[usize],
+    distances: &[f64],
+    rows: usize,
+    k: usize,
+    labels: &[usize],
+    classes: usize,
+    votes: Votes,
+    out: &mut [f64],
+)
+    requires indices.len() == rows * k && distances.len() == rows * k
+    requires out.len() == rows * classes
+    ensures out.len() == old(out).len()
+{
+    for i in 0..rows
+        invariant out.len() == rows * classes && out.len() == old(out).len()
+    {
+        proof {
+            row_fits(i as int, rows as int, k as int);
+            row_fits(i as int, rows as int, classes as int);
+        }
+        put_shares(
+            &indices[i * k..i * k + k],
+            &distances[i * k..i * k + k],
+            &labels,
+            votes,
+            &mut out[i * classes..i * classes + classes],
+        );
+    }
+}
+
+fn put_all_means(
+    indices: &[usize],
+    distances: &[f64],
+    k: usize,
+    y: &[f64],
+    votes: Votes,
+    out: &mut [f64],
+)
+    requires indices.len() == out.len() * k && distances.len() == out.len() * k
+    ensures out.len() == old(out).len()
+{
+    let rows = out.len();
+    for i in 0..rows
+        invariant out.len() == rows && out.len() == old(out).len()
+        invariant indices.len() == rows * k && distances.len() == rows * k
+    {
+        proof {
+            row_fits(i as int, rows as int, k as int);
+        }
+        out[i] = mean_target(&indices[i * k..i * k + k], &distances[i * k..i * k + k], &y, votes);
+    }
+}
+
+fn shares_of(near: &Nearest, labels: &[usize], classes: usize, votes: Votes) -> Result<
+    Matrix,
+    Error,
+>
+    uses alloc
+    requires near.indices.len() == near.rows * near.k && near.distances.len() == near.rows * near.k
+    ensures match result {
+        Ok(p) => shaped(p, near.rows as int, classes as int),
+        Err(_) => true,
+    }
+{
+    let Some(size) = product(near.rows, classes) else {
+        return Err(Error::Limit);
+    };
+    let mut out = filled(size, 0.0)?;
+    put_all_shares(
+        &near.indices,
+        &near.distances,
+        near.rows,
+        near.k,
+        &labels,
+        classes,
+        votes,
+        &mut out,
+    );
+    Ok(assemble(out, near.rows, classes))
+}
+
+fn means_of(near: &Nearest, y: &[f64], votes: Votes) -> Result<Vec<f64>, Error>
+    uses alloc
+    requires near.indices.len() == near.rows * near.k && near.distances.len() == near.rows * near.k
+{
+    let mut out = filled(near.rows, 0.0)?;
+    put_all_means(&near.indices, &near.distances, near.k, &y, votes, &mut out);
+    Ok(out)
+}
+
+fn check_classes(ix: &Index, labels: &[usize], classes: usize, k: usize) -> Result<(), Error> {
+    if labels.len() != ix.store.count {
+        return Err(Error::Shape);
+    }
+    if k == 0 || labels.len() == 0 || !labels_below(&labels, classes) {
+        return Err(Error::Domain);
+    }
+    Ok(())
+}
+
+fn check_values(ix: &Index, y: &[f64], k: usize) -> Result<(), Error> {
+    if y.len() != ix.store.count {
+        return Err(Error::Shape);
+    }
+    if k == 0 || y.len() == 0 || !all_finite(&y) {
+        return Err(Error::Domain);
+    }
+    Ok(())
+}
+
+pub fn near_classes(
+    ix: &Index,
+    labels: &[usize],
+    classes: usize,
+    queries: &Matrix,
+    k: usize,
+    votes: Votes,
+) -> Result<Matrix, Error> {
+    check_classes(&ix, &labels, classes, k)?;
+    let near = nearest(&ix, &queries, k)?;
+    shares_of(&near, &labels, classes, votes)
+}
+
+pub fn near_values(ix: &Index, y: &[f64], queries: &Matrix, k: usize, votes: Votes) -> Result<
+    Vec<f64>,
+    Error,
+> {
+    check_values(&ix, &y, k)?;
+    let near = nearest(&ix, &queries, k)?;
+    means_of(&near, &y, votes)
+}
+
+pub fn own_classes(ix: &Index, labels: &[usize], classes: usize, k: usize, votes: Votes) -> Result<
+    Matrix,
+    Error,
+> {
+    check_classes(&ix, &labels, classes, k)?;
+    if labels.len() < 2 {
+        return Err(Error::Domain);
+    }
+    let near = nearest_own(&ix, k, false)?;
+    shares_of(&near, &labels, classes, votes)
+}
+
+pub fn own_values(ix: &Index, y: &[f64], k: usize, votes: Votes) -> Result<Vec<f64>, Error> {
+    check_values(&ix, &y, k)?;
+    if y.len() < 2 {
+        return Err(Error::Domain);
+    }
+    let near = nearest_own(&ix, k, false)?;
+    means_of(&near, &y, votes)
+}

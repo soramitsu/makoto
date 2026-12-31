@@ -1,0 +1,135 @@
+use learn_extrema_series::Found;
+use learn_extrema_packed::{PackedModel, PackedRun, Readings};
+use learn_failure::Failure;
+use ml_error::Error;
+
+// The 256-bit recordings that the Rust harness computes from a kind, a seed and a time.
+
+/// The reading at time `t`, complemented if `flip`.
+pub fn reading(kind: u64, seed: u64, t: usize, flip: bool) -> [u8; 32]
+    ensures kind == 4 && !flip ==> result[0] == 0;
+
+example reading(4, 0, 0, false) == [0u8; 32];
+example reading(4, 0, 0, false) != [1u8; 32];
+
+pub fn recording(kind: u64, seed: u64, len: usize, flip: bool) -> Result<Vec<[u8; 32]>, Failure>
+    uses alloc
+    ensures len == 0
+        ==> match result {
+            Ok(v) => v.len() == 0,
+            Err(_) => false,
+        };
+
+example recording(4, 0, 0, false) == Ok([]);
+example recording(4, 0, 0, false) != Err(Failure { kind: Error::Memory, text: [] });
+
+/// 32 copies of a byte.
+pub fn all(b: u8) -> [u8; 32]
+    ensures result[0] == b;
+
+example all(3) == [3u8; 32];
+example all(3) != [4u8; 32];
+
+/// The complement of each byte.
+pub fn inverse(x: [u8; 32]) -> [u8; 32]
+    ensures result[0] == x[0] ^ 255;
+
+example inverse([0u8; 32]) == [255u8; 32];
+example inverse([0u8; 32]) != [0u8; 32];
+
+/// Finish a search of such a recording. The result holds the digest of the times it reads.
+#[derive(Copy)]
+pub struct Walk {
+    pub digest: u64,
+    pub found: Found,
+}
+
+pub fn walk(run: &mut PackedRun, model: &PackedModel, kind: u64, seed: u64, flip: bool) -> Result<
+    Walk,
+    Failure,
+>
+    uses alloc;
+
+/// The readings of a unit test. They may depend on the number of the read, counted from 1.
+#[derive(Copy)]
+pub enum Script {
+    /// 32 copies of a byte.
+    Level(u8),
+    /// `reads` readings of all ones except for the last bit, then all ones.
+    Late(usize),
+    /// All ones where the motif of kind 1 has its peaks, and one less elsewhere.
+    Motif,
+    /// All ones, then the time in the last byte.
+    Clock,
+    /// Five times `ff ff 7f`, once `ff ff 80 00 ..`, then the same with the last bit set.
+    Saturated,
+    /// `0x10`, `0xf0` and `0xff` at this time, 8 and 24 later, and `0x50` elsewhere.
+    Marker(usize),
+    /// `0x10` at 202, `0x40` at 59 and `0x60` elsewhere.
+    Sources,
+}
+
+/// The value of read number `n` at time `t`, complemented if `flip`.
+pub fn scripted(script: Script, n: usize, t: usize, flip: bool) -> [u8; 32]
+    ensures script == Script::Clock && !flip ==> result[0] == 255;
+
+example scripted(Script::Clock, 1, 255, false) == [255u8; 32];
+example scripted(Script::Clock, 1, 255, false) != [0u8; 32];
+
+/// Finish a search of such readings and append the times it reads.
+pub fn trial(
+    run: &mut PackedRun,
+    model: &PackedModel,
+    script: Script,
+    flip: bool,
+    times: &mut Vec<usize>,
+) -> Result<Found, Failure>
+    uses alloc;
+
+/// Whether the first `n` times are uniform draws from `0..len` with this seed.
+pub fn drawn(rows: &[usize], len: usize, seed: u64, n: usize) -> Result<bool, Failure>
+    uses alloc
+    ensures n == 0
+        ==> match result {
+            Ok(all) => all,
+            Err(_) => false,
+        };
+
+example drawn([], 3, 7, 0) == Ok(true);
+example drawn([], 3, 7, 0) != Ok(false);
+
+/// Whether all times are different and below `len`.
+pub fn proper(times: &[usize], len: usize) -> bool
+    ensures times.len() == 0 ==> result;
+
+example proper([], 3) == true;
+example proper([], 3) != false;
+
+/// Whether two searches ended alike.
+pub fn alike(a: &Found, b: &Found) -> bool;
+
+/// Rows for a fit.
+pub fn rows_of(a: &[[u8; 32]], b: &[[u8; 32]]) -> Result<Vec<Vec<[u8; 32]>>, Failure>
+    uses alloc
+    ensures match result {
+        Ok(v) => v.len() == 2,
+        Err(_) => true,
+    };
+
+example rows_of([], []) == Ok([[], []]);
+example rows_of([], []) != Ok([]);
+
+/// A device that gives one byte 32 times until read number `failing`, which fails with the message
+/// `device`.
+pub struct Device {
+    pub failing: usize,
+    pub calls: usize,
+    pub level: f64,
+}
+
+/// Whether the phase `p` of a time is one of the eight peaks of kind 8.
+pub fn peak(p: usize) -> bool
+    ensures p == 9 ==> result;
+
+example peak(9) == true;
+example peak(9) != false;

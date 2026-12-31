@@ -1,0 +1,286 @@
+use ml_draw::normal;
+use ml_manifold::{Start, begin, centred, check, principal, random};
+use ml_manifold_curve::curve;
+use ml_manifold_fuzzy::fuzzy;
+use ml_manifold_lanczos::Effort;
+use ml_manifold_laplacian::harmonics;
+use ml_manifold_links::parts;
+use ml_manifold_spectrum::as_columns;
+use ml_manifold_umap_steps::{Plan, descend, sampled_loss};
+use ml_matrix::{copied, zeros};
+use ml_neighbors::{Links, build, choose, nearest_own};
+use ml_vec::push;
+use ml_vector::{all_finite, largest_abs, scale};
+
+/// The largest number of points for which the loss is computed.
+const FEW: usize = 2048;
+
+/// The largest coordinate of the start.
+const REACH: f64 = 10.0;
+
+/// `moved` below which the map counts as settled.
+const SETTLED: f64 = 0.2;
+
+pub fn umap_default() -> UmapConfig {
+    UmapConfig {
+        dims: 2,
+        neighbours: 15,
+        metric: Metric::Euclidean,
+        closest: 0.1,
+        spread: 1.0,
+        connectivity: 1,
+        epochs: 0,
+        rate: 1.0,
+        negatives: 5,
+        strength: 1.0,
+        start: Begin::Spectral,
+        every: 50,
+    }
+}
+
+fn usable(c: &UmapConfig) -> bool {
+    c.dims > 0
+        && c.neighbours >= 2
+        && c.connectivity > 0
+        && c.rate > 0.0
+        && c.rate < 1e100
+        && c.strength >= 0.0
+        && c.strength < 1e100
+}
+
+/// Scale the places and shake them.
+fn shaken(y: &mut [f64], r: &mut Rng)
+    ensures y.len() == old(y).len()
+{
+    let most = largest_abs(&y);
+    if most > 0.0 {
+        scale(REACH / most, &mut y);
+    }
+    for t in 0..y.len()
+        invariant y.len() == old(y).len()
+    {
+        let e = normal(&mut r);
+        y[t] = y[t] + 1e-4 * e;
+    }
+}
+
+/// The start, and whether it came from the spectrum.
+struct Placed {
+    y: Matrix,
+    spectral: bool,
+}
+
+fn from_spectrum(g: &Links, n: usize, dims: usize, r: &mut Rng) -> Result<Matrix, Error>
+    uses alloc
+{
+    let effort = Effort { tolerance: 1e-4, limit: 200, again: false };
+    let h = harmonics(&g, dims, effort, &mut r)?;
+    as_columns(&h.vectors, n, dims)
+}
+
+fn placed(x: &Matrix, c: &UmapConfig, g: &Links, pieces: usize, r: &mut Rng) -> Result<
+    Placed,
+    Error,
+>
+    uses alloc
+{
+    let n = x.rows;
+    match c.start {
+        Begin::Given(y) => {
+            // The shape and the numbers are tested by `begin`.
+            let how = Start::Given(copied(&y)?);
+            let y = begin(&x, &how, c.dims, 1.0, &mut r)?;
+            Ok(Placed { y: y, spectral: false })
+        }
+        Begin::Random => {
+            let mut y = random(n, c.dims, 1.0, &mut r)?;
+            shaken(&mut y.data, &mut r);
+            Ok(Placed { y: y, spectral: false })
+        }
+        Begin::Principal => {
+            let mut y = principal(&x, c.dims, 1.0, &mut r)?;
+            shaken(&mut y.data, &mut r);
+            Ok(Placed { y: y, spectral: false })
+        }
+        Begin::Spectral => {
+            let whole = pieces == 1 && n > c.dims +% 1;
+            let mut y = if whole {
+                from_spectrum(&g, n, c.dims, &mut r)?
+            } else {
+                principal(&x, c.dims, 1.0, &mut r)?
+            };
+            shaken(&mut y.data, &mut r);
+            Ok(Placed { y: y, spectral: whole })
+        }
+    }
+}
+
+/// The course of the descent.
+struct Course {
+    objective: Vec<f64>,
+    recorded: Vec<usize>,
+    /// The places after three quarters of the epochs.
+    before: Vec<f64>,
+}
+
+/// The next epoch at which the descent stops for a look.
+fn stop(done: usize, every: usize, quarter: usize, epochs: usize) -> usize {
+    let mut next = epochs;
+    if every > 0 {
+        let step = (done / every +% 1) *% every;
+        if step > done && step < next {
+            next = step;
+        }
+    }
+    if quarter > done && quarter < next {
+        next = quarter;
+    }
+    next
+}
+
+fn follow(y: &mut Matrix, g: &Links, plan: Plan, every: usize, r: &mut Rng) -> Result<Course, Error>
+    uses alloc
+{
+    let n = y.rows;
+    let dims = y.cols;
+    let quarter = plan.epochs -% plan.epochs / 4;
+    let mut h = Course { objective: vec_new(), recorded: vec_new(), before: vec_new() };
+    let mut done: usize = 0;
+    for _look in 0..plan.epochs +% 1 {
+        if every > 0 && (done % every == 0 || done >= plan.epochs) {
+            let value = sampled_loss(&y.data, n, dims, &g, plan)?;
+            push(&mut h.objective, value)?;
+            push(&mut h.recorded, done)?;
+        }
+        if done == quarter {
+            h.before = ml_vec::copied::<f64>(&y.data)?;
+        }
+        if done >= plan.epochs {
+            break;
+        }
+        let next = stop(done, every, quarter, plan.epochs);
+        descend(&mut y.data, n, dims, &g, plan, done, next, &mut r);
+        done = next;
+    }
+    Ok(h)
+}
+
+/// The mean of column `a` of the differences between two tables, or of the first alone.
+fn mean_of(y: &[f64], dims: usize, a: usize) -> f64 {
+    let mut s = 0.0;
+    let mut count = 0.0;
+    for t in 0..y.len() {
+        if dims > 0 && t % dims == a {
+            s = s + y[t];
+            count = count + 1.0;
+        }
+    }
+    s / count
+}
+
+/// How far the places moved, both tables taken about their own centres.
+fn moved(before: &[f64], after: &[f64], dims: usize) -> f64 {
+    let mut steps = 0.0;
+    let mut size = 0.0;
+    if before.len() != after.len() || dims == 0 {
+        return 0.0;
+    }
+    for a in 0..dims {
+        let ma = mean_of(&before, dims, a);
+        let mb = mean_of(&after, dims, a);
+        for t in 0..after.len() {
+            if t % dims == a && t < before.len() {
+                let u = before[t] - ma;
+                let v = after[t] - mb;
+                steps = steps + (v - u) * (v - u);
+                size = size + v * v;
+            }
+        }
+    }
+    if size > 0.0 { f64_sqrt(steps / size) } else { 0.0 }
+}
+
+fn epochs_of(c: &UmapConfig, n: usize) -> usize {
+    if c.epochs > 0 { c.epochs } else if n <= 10000 { 500 } else { 200 }
+}
+
+/// The outcome for no row or one.
+fn alone(n: usize, dims: usize, fit: Curve) -> Result<Umap, Error>
+    uses alloc
+{
+    Ok(
+        Umap {
+            embedding: Embedding {
+                points: zeros(n, dims)?,
+                objective: vec_new(),
+                recorded: vec_new(),
+                iterations: 0,
+                converged: true,
+            },
+            curve: fit,
+            rho: vec_new(),
+            sigma: vec_new(),
+            unmatched: 0,
+            entries: 0,
+            parts: n,
+            spectral: false,
+            moved: 0.0,
+        },
+    )
+}
+
+pub fn umap(x: &Matrix, c: &UmapConfig, r: &mut Rng) -> Result<Umap, Error> {
+    check(&x)?;
+    if !usable(&c) {
+        return Err(Error::Domain);
+    }
+    let fit = curve(c.closest, c.spread)?;
+    let n = x.rows;
+    if n < 2 {
+        return alone(n, c.dims, fit);
+    }
+    let ix = build(&x, &c.metric, choose(n, x.cols, &c.metric))?;
+    let near = nearest_own(&ix, c.neighbours, false)?;
+    let mut f = fuzzy(&near, c.connectivity)?;
+    let p = parts(&f.graph)?;
+    let mut start = placed(&x, &c, &f.graph, p.count, &mut r)?;
+    let plan = Plan {
+        a: fit.a,
+        b: fit.b,
+        rate: c.rate,
+        strength: c.strength,
+        negatives: c.negatives,
+        epochs: epochs_of(&c, n),
+    };
+    let every = if n <= FEW { c.every } else { 0 };
+    let mut h = follow(&mut start.y, &f.graph, plan, every, &mut r)?;
+    if !all_finite(&start.y.data) {
+        return Err(Error::Domain);
+    }
+    let change = moved(&h.before, &start.y.data, c.dims);
+    centred(&mut start.y)?;
+    let y = copied(&start.y)?;
+    let objective = mem_replace(&mut h.objective, vec_new());
+    let recorded = mem_replace(&mut h.recorded, vec_new());
+    let rho = mem_replace(&mut f.rho, vec_new());
+    let sigma = mem_replace(&mut f.sigma, vec_new());
+    Ok(
+        Umap {
+            embedding: Embedding {
+                points: y,
+                objective: objective,
+                recorded: recorded,
+                iterations: plan.epochs,
+                converged: change <= SETTLED,
+            },
+            curve: fit,
+            rho: rho,
+            sigma: sigma,
+            unmatched: f.unmatched,
+            entries: f.graph.indices.len(),
+            parts: p.count,
+            spectral: start.spectral,
+            moved: change,
+        },
+    )
+}

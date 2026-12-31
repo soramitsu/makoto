@@ -1,0 +1,546 @@
+// Checks of `ml_select_prepare`.
+//
+//     select_prepare_tests DIRECTORY    check a few cases with known answers
+//     select_prepare_tests < REQUESTS   answer requests, which `verify.py` compares
+//
+// A request is its number, the count of its words and the words, each word a big-endian number of
+// eight bytes. The answer is the count of its words and the words.
+
+mod ml_check;
+mod ml_draw;
+mod ml_error;
+mod ml_matrix;
+mod ml_random;
+mod ml_select_impute;
+mod ml_select_likelihood;
+mod ml_select_polynomial;
+mod ml_select_power;
+mod ml_select_scaling;
+mod ml_select_transform;
+mod ml_vec;
+
+use ml_check::Report;
+use ml_error::Error;
+use ml_matrix::{Matrix, from_vec};
+use ml_random::{Rng, seeded};
+use ml_select_impute::{Fill, filling, missing_marks};
+use ml_select_likelihood::{Family, log_likelihood, sample, slope};
+use ml_select_polynomial::{Polynomial, Terms, polynomial, term_name};
+use ml_select_power::{Power, backward, forward, power, with_lambda};
+use ml_select_scaling::{Divisor, Scaling, robust, standard, unit_range};
+use ml_select_transform::Transform;
+use ml_vec::{filled, identity, push};
+
+fn main() -> u8
+    uses io, env, alloc
+{
+    let mut text: [u8; 8] = [0; 8];
+    let given: i64 = os_arg(1, &mut text);
+    if given < 0 && serve() {
+        return 0;
+    }
+    let mut r = Report::new();
+    let done = checks(&mut r);
+    match done {
+        Ok(_) => {}
+        Err(_) => r.expect("no error", false),
+    }
+    r.finish()
+}
+
+/// The next word of the input, or `None` at its end.
+fn next_word() -> Option<u64>
+    uses io
+{
+    let mut b: u64 = 0;
+    for _i in 0..8u32 {
+        match read_byte() {
+            Some(d) => {
+                b = (b <<% 8) | (d as u64);
+            }
+            None => {
+                return None;
+            }
+        }
+    }
+    Some(b)
+}
+
+fn show_word(x: u64)
+    uses io
+{
+    let mut out: [u8; 8] = [0; 8];
+    for i in 0..8usize {
+        out[i] = ((x >> (56 - 8 * (i as u32))) & 0xff) as u8;
+    }
+    print_bytes(&out);
+}
+
+/// Answer requests until the input ends. False when there was none.
+fn serve() -> bool
+    uses io, alloc
+{
+    let mut any: bool = false;
+    for _request in 0..u64::MAX {
+        match next_word() {
+            None => {
+                return any;
+            }
+            Some(op) => {
+                any = true;
+                let words = arguments();
+                match words {
+                    Ok(w) => respond(op, &w),
+                    Err(_) => show_word(0),
+                }
+            }
+        }
+    }
+    any
+}
+
+fn arguments() -> Result<Vec<u64>, Error>
+    uses io, alloc
+{
+    let mut w: Vec<u64> = vec_new();
+    match next_word() {
+        None => {}
+        Some(n) => {
+            for _i in 0..n {
+                match next_word() {
+                    Some(x) => push(&mut w, x)?,
+                    None => {
+                        return Ok(w);
+                    }
+                }
+            }
+        }
+    }
+    Ok(w)
+}
+
+fn respond(op: u64, w: &[u64])
+    uses io, alloc
+{
+    let mut out: Vec<u64> = vec_new();
+    let done = answer(op, &w, &mut out);
+    match done {
+        Ok(_) => {
+            show_word(out.len() as u64);
+            for i in 0..out.len() {
+                show_word(out[i]);
+            }
+        }
+        Err(_) => show_word(0),
+    }
+}
+
+fn answer(op: u64, w: &[u64], out: &mut Vec<u64>) -> Result<(), Error>
+    uses alloc
+{
+    if op == 1 {
+        return of_scaling(&w, &mut out);
+    }
+    if op == 2 {
+        return of_power(&w, &mut out);
+    }
+    if op == 3 {
+        return of_numbers(&w, &mut out);
+    }
+    if op == 4 {
+        return of_likelihood(&w, &mut out);
+    }
+    if op == 5 {
+        return of_polynomial(&w, &mut out);
+    }
+    if op == 6 {
+        return of_filling(&w, &mut out);
+    }
+    if op == 7 {
+        return timed(&w, &mut out);
+    }
+    Err(Error::Domain)
+}
+
+/// Word `i`, or 0 past the end.
+fn at(w: &[u64], i: usize) -> u64 {
+    if i < w.len() { w[i] } else { 0 }
+}
+
+/// Words `from` to `from + n` as numbers below 2^64.
+fn sizes(w: &[u64], from: usize, n: usize) -> Result<Vec<usize>, Error>
+    uses alloc
+{
+    let mut out: Vec<usize> = vec_new();
+    for i in 0..n {
+        push(&mut out, at(&w, from +% i) as usize)?;
+    }
+    Ok(out)
+}
+
+fn floats(w: &[u64], from: usize, n: usize) -> Result<Vec<f64>, Error>
+    uses alloc
+{
+    let mut out: Vec<f64> = vec_new();
+    for i in 0..n {
+        push(&mut out, f64_from_bits(at(&w, from +% i)))?;
+    }
+    Ok(out)
+}
+
+fn put(out: &mut Vec<u64>, x: f64) -> Result<(), Error>
+    uses alloc
+{
+    push(&mut out, f64_to_bits(x))
+}
+
+fn put_all(out: &mut Vec<u64>, x: &[f64]) -> Result<(), Error>
+    uses alloc
+{
+    push(&mut out, x.len() as u64)?;
+    for i in 0..x.len() {
+        put(&mut out, x[i])?;
+    }
+    Ok(())
+}
+
+fn put_counts(out: &mut Vec<u64>, x: &[u64]) -> Result<(), Error>
+    uses alloc
+{
+    push(&mut out, x.len() as u64)?;
+    for i in 0..x.len() {
+        push(&mut out, x[i])?;
+    }
+    Ok(())
+}
+
+fn code(e: Error) -> u64 {
+    match e {
+        Error::Shape => 1,
+        Error::Domain => 2,
+        Error::Limit => 3,
+        _ => 4,
+    }
+}
+
+/// A status, and the elements when there is a matrix.
+fn put_matrix(out: &mut Vec<u64>, made: Result<Matrix, Error>) -> Result<(), Error>
+    uses alloc
+{
+    match made {
+        Ok(m) => {
+            push(&mut out, 0)?;
+            put_all(&mut out, &m.data)
+        }
+        Err(e) => push(&mut out, code(e)),
+    }
+}
+
+/// The rows to learn from and a matrix.
+struct Case {
+    rows: Vec<usize>,
+    x: Matrix,
+}
+
+/// Words from `from` on: rows, columns, the number of rows to learn from, these rows, elements.
+fn case_from(w: &[u64], from: usize) -> Result<Case, Error>
+    uses alloc
+{
+    let rows = at(&w, from) as usize;
+    let cols = at(&w, from +% 1) as usize;
+    let learn = at(&w, from +% 2) as usize;
+    let list = sizes(&w, from +% 3, learn)?;
+    let data = floats(&w, from +% 3 +% learn, rows *% cols)?;
+    let x = from_vec(data, rows, cols)?;
+    Ok(Case { rows: list, x: x })
+}
+
+fn scaling_of(kind: u64, c: &Case) -> Result<Scaling, Error>
+    uses alloc
+{
+    if kind == 0 {
+        return standard(&c.x, &c.rows, Divisor::Count);
+    }
+    if kind == 1 {
+        return standard(&c.x, &c.rows, Divisor::CountLessOne);
+    }
+    if kind == 2 {
+        return robust(&c.x, &c.rows);
+    }
+    unit_range(&c.x, &c.rows)
+}
+
+/// Words: kind, case.
+fn of_scaling(w: &[u64], out: &mut Vec<u64>) -> Result<(), Error>
+    uses alloc
+{
+    let c = case_from(&w, 1)?;
+    let made = scaling_of(at(&w, 0), &c);
+    match made {
+        Err(e) => push(&mut out, code(e)),
+        Ok(s) => {
+            push(&mut out, 0)?;
+            put_all(&mut out, &s.centre)?;
+            put_all(&mut out, &s.scale)?;
+            put_flags(&mut out, &s.flat)?;
+            there_and_back(&s, &c.x, &mut out)
+        }
+    }
+}
+
+fn put_flags(out: &mut Vec<u64>, x: &[bool]) -> Result<(), Error>
+    uses alloc
+{
+    for j in 0..x.len() {
+        push(&mut out, if x[j] { 1 } else { 0 })?;
+    }
+    Ok(())
+}
+
+fn there_and_back(s: &Scaling, x: &Matrix, out: &mut Vec<u64>) -> Result<(), Error>
+    uses alloc
+{
+    let z = s.transform(&x)?;
+    let back = s.invert(&z);
+    put_all(&mut out, &z.data)?;
+    put_matrix(&mut out, back)
+}
+
+fn family_of(kind: u64) -> Family {
+    if kind == 0 { Family::BoxCox } else { Family::YeoJohnson }
+}
+
+/// Words: family, case.
+fn of_power(w: &[u64], out: &mut Vec<u64>) -> Result<(), Error>
+    uses alloc
+{
+    let c = case_from(&w, 1)?;
+    let made = power(&c.x, &c.rows, family_of(at(&w, 0)));
+    match made {
+        Err(e) => push(&mut out, code(e)),
+        Ok(p) => {
+            push(&mut out, 0)?;
+            put_all(&mut out, &p.lambda)?;
+            put_search(&p, &mut out)?;
+            powered(&p, &c.x, &mut out)
+        }
+    }
+}
+
+fn put_search(p: &Power, out: &mut Vec<u64>) -> Result<(), Error>
+    uses alloc
+{
+    for j in 0..p.search.len() {
+        push(&mut out, if p.search[j].converged { 1 } else { 0 })?;
+        push(&mut out, p.search[j].steps as u64)?;
+        put(&mut out, p.search[j].slope)?;
+    }
+    Ok(())
+}
+
+fn powered(p: &Power, x: &Matrix, out: &mut Vec<u64>) -> Result<(), Error>
+    uses alloc
+{
+    let made = p.transform(&x);
+    match made {
+        Err(e) => push(&mut out, code(e)),
+        Ok(y) => {
+            push(&mut out, 0)?;
+            put_all(&mut out, &y.data)?;
+            let back = p.invert(&y);
+            put_matrix(&mut out, back)
+        }
+    }
+}
+
+/// Words: family, lambda, count, numbers. The answer is for each number its transformed value,
+/// the number for that, and the number whose transformed value it is itself.
+fn of_numbers(w: &[u64], out: &mut Vec<u64>) -> Result<(), Error>
+    uses alloc
+{
+    let family = family_of(at(&w, 0));
+    let lambda = f64_from_bits(at(&w, 1));
+    let xs = floats(&w, 3, at(&w, 2) as usize)?;
+    changed(family, lambda, &xs, &mut out)
+}
+
+fn changed(family: Family, lambda: f64, xs: &[f64], out: &mut Vec<u64>) -> Result<(), Error>
+    uses alloc
+{
+    for i in 0..xs.len() {
+        let y = forward(family, lambda, xs[i]);
+        put(&mut out, y)?;
+        put(&mut out, backward(family, lambda, y))?;
+        put(&mut out, backward(family, lambda, xs[i]))?;
+    }
+    Ok(())
+}
+
+/// Words: family, lambda, count, ascending numbers.
+fn of_likelihood(w: &[u64], out: &mut Vec<u64>) -> Result<(), Error>
+    uses alloc
+{
+    let lambda = f64_from_bits(at(&w, 1));
+    let xs = floats(&w, 3, at(&w, 2) as usize)?;
+    let s = sample(&xs, family_of(at(&w, 0)))?;
+    let l = log_likelihood(&s, lambda)?;
+    let g = slope(&s, lambda)?;
+    put(&mut out, l)?;
+    put(&mut out, g)
+}
+
+/// Words: columns, degree, distinct, ones, rows, elements.
+fn of_polynomial(w: &[u64], out: &mut Vec<u64>) -> Result<(), Error>
+    uses alloc
+{
+    let columns = at(&w, 0) as usize;
+    let rows = at(&w, 4) as usize;
+    let which = Terms {
+        degree: at(&w, 1) as usize,
+        distinct: at(&w, 2) == 1,
+        ones: at(&w, 3) == 1,
+    };
+    let made = polynomial(columns, which);
+    match made {
+        Err(e) => push(&mut out, code(e)),
+        Ok(p) => {
+            let data = floats(&w, 5, rows *% columns)?;
+            let x = from_vec(data, rows, columns)?;
+            push(&mut out, 0)?;
+            put_polynomial(&p, &x, &mut out)
+        }
+    }
+}
+
+fn put_text(out: &mut Vec<u64>, x: &[u8]) -> Result<(), Error>
+    uses alloc
+{
+    push(&mut out, x.len() as u64)?;
+    for i in 0..x.len() {
+        push(&mut out, x[i] as u64)?;
+    }
+    Ok(())
+}
+
+fn put_polynomial(p: &Polynomial, x: &Matrix, out: &mut Vec<u64>) -> Result<(), Error>
+    uses alloc
+{
+    push(&mut out, p.terms as u64)?;
+    push(&mut out, p.exponents.len() as u64)?;
+    for i in 0..p.exponents.len() {
+        push(&mut out, p.exponents[i] as u64)?;
+    }
+    let mut names: Vec<Vec<u8>> = vec_new();
+    for j in 0..p.columns {
+        let mut name: Vec<u8> = vec_new();
+        push(&mut name, (97 + j % 26) as u8)?;
+        push(&mut names, name)?;
+    }
+    for t in 0..p.terms {
+        let name = term_name(&p, t, &names)?;
+        put_text(&mut out, &name)?;
+    }
+    let y = p.transform(&x);
+    put_matrix(&mut out, y)
+}
+
+/// Words: kind, constant, case.
+fn of_filling(w: &[u64], out: &mut Vec<u64>) -> Result<(), Error>
+    uses alloc
+{
+    let c = case_from(&w, 2)?;
+    let kind = at(&w, 0);
+    let how = if kind == 0 { Fill::Constant(f64_from_bits(at(&w, 1))) } else { learned_fill(kind) };
+    let made = filling(&c.x, &c.rows, how);
+    match made {
+        Err(e) => push(&mut out, code(e)),
+        Ok(f) => {
+            push(&mut out, 0)?;
+            put_all(&mut out, &f.fill)?;
+            put_counts(&mut out, &f.missing)?;
+            let full = f.transform(&c.x);
+            put_matrix(&mut out, full)?;
+            let every = identity(c.x.cols)?;
+            let marks = missing_marks(&c.x, &every);
+            put_matrix(&mut out, marks)
+        }
+    }
+}
+
+fn learned_fill(kind: u64) -> Fill {
+    if kind == 1 {
+        return Fill::Mean;
+    }
+    if kind == 2 { Fill::Median } else { Fill::MostFrequent }
+}
+
+/// Words: what to time, rows, columns.
+fn timed(w: &[u64], out: &mut Vec<u64>) -> Result<(), Error>
+    uses alloc
+{
+    let what = at(&w, 0);
+    let rows = at(&w, 1) as usize;
+    let cols = at(&w, 2) as usize;
+    let mut r = seeded(3);
+    let mut data = filled(rows *% cols, 0.0)?;
+    ml_draw::fill_normal(&mut data, &mut r);
+    let x = from_vec(data, rows, cols)?;
+    let every = identity(rows)?;
+    let c = Case { rows: every, x: x };
+    if what == 0 {
+        return put(&mut out, 0.0);
+    }
+    if what == 5 || what == 6 {
+        let p = power(&c.x, &c.rows, Family::YeoJohnson)?;
+        if what == 5 {
+            return put_all(&mut out, &p.lambda);
+        }
+        let y = p.transform(&c.x)?;
+        return first_of(&y, &mut out);
+    }
+    if what == 7 {
+        let p = polynomial(cols, Terms { degree: 2, distinct: false, ones: false })?;
+        let y = p.transform(&c.x)?;
+        return first_of(&y, &mut out);
+    }
+    let s = scaling_of(if what == 2 { 0 } else { what - 1 }, &c)?;
+    if what == 2 {
+        let z = s.transform(&c.x)?;
+        return first_of(&z, &mut out);
+    }
+    put_all(&mut out, &s.scale)
+}
+
+fn first_of(m: &Matrix, out: &mut Vec<u64>) -> Result<(), Error>
+    uses alloc
+{
+    if m.data.len() == 0 {
+        return Err(Error::Domain);
+    }
+    put(&mut out, m.data[0])
+}
+
+fn checks(r: &mut Report) -> Result<(), Error>
+    uses io, alloc
+{
+    let nan = 0.0 / 0.0;
+    let mut data: Vec<f64> = vec_new();
+    let numbers = [1.0, 10.0, 3.0, nan, 5.0, 20.0, 100.0, 40.0];
+    for i in 0..numbers.len() {
+        push(&mut data, numbers[i])?;
+    }
+    let x = from_vec(data, 4, 2)?;
+    let learn = [0usize, 1, 2];
+    let s = unit_range(&x, &learn)?;
+    r.expect("the last row is not learned from", s.scale[0] == 4.0);
+    let z = s.transform(&x)?;
+    r.expect("it can fall outside", z.data[6] == 24.75);
+    let f = filling(&x, &learn, Fill::Mean)?;
+    r.expect("a mean without the missing cell", f.fill[1] == 15.0);
+    let squares = [2.0, 0.0];
+    let p = with_lambda(Family::BoxCox, &squares)?;
+    let y = p.transform(&x)?;
+    r.expect("half of a square less one", y.data[4] == 12.0);
+    r.expect("a square root is one of the powers", forward(Family::BoxCox, 0.5, 9.0) == 4.0);
+    Ok(())
+}

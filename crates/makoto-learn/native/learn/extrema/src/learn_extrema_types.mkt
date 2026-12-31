@@ -1,0 +1,62 @@
+use learn_failure::{described, plain, refuse};
+use ml_buffer::Buffer;
+
+impl Reader for Level {
+    fn read(&mut self, time: usize) -> Result<u16, Failure>
+        uses io, alloc
+    {
+        Ok(self.count)
+    }
+}
+
+pub fn score(direction: Direction, count: u16) -> u16 {
+    match direction {
+        Direction::Max => count,
+        Direction::Min => MAX_COUNT - count,
+    }
+}
+
+fn beyond(count: u16, time: usize) -> Failure
+    uses alloc
+    ensures silent(result)
+{
+    let mut b = Buffer::new();
+    b.text("invalid firing count ");
+    b.uint(count as u64);
+    b.text(" at time ");
+    b.uint(time as u64);
+    described(Error::Domain, b)
+}
+
+pub fn checked(count: u16, time: usize) -> Result<u16, Failure> {
+    if count > MAX_COUNT {
+        return Err(beyond(count, time));
+    }
+    Ok(count)
+}
+
+pub fn checked_read<T: Reader>(read: &mut T, time: usize) -> Result<u16, Failure> {
+    let got = read.read(time);
+    match got {
+        Ok(c) => checked(c, time),
+        Err(e) => Err(e),
+    }
+}
+
+pub fn validate_probability(p: f64) -> Result<(), Failure> {
+    if p > 0.0 && p <= 1.0 {
+        return Ok(());
+    }
+    Err(refuse(Error::Domain, "probability must be in (0, 1]"))
+}
+
+pub fn lost() -> Failure {
+    plain(Error::Limit)
+}
+
+pub fn seed_or(seed: Option<u64>) -> u64 {
+    match seed {
+        Some(s) => s,
+        None => DEFAULT_SEED,
+    }
+}

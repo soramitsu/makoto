@@ -1,0 +1,1257 @@
+// Checks of `ml_neighbors`.
+//
+// The answers are defined by the distances alone, so each search is compared with a plain one
+// written here: sort all points by the distance that `distance` gives and then by row. The
+// program also writes the answers for inputs that come from a seed, and `verify.py` computes
+// them again in exact arithmetic.
+
+mod ml_atrig;
+mod ml_buffer;
+mod ml_check;
+mod ml_error;
+mod ml_exp;
+mod ml_files;
+mod ml_log;
+mod ml_matrix;
+mod ml_matrix_cells;
+mod ml_matrix_columns;
+mod ml_matrix_parts;
+mod ml_matrix_product;
+mod ml_matrix_triangular;
+mod ml_neighbors;
+mod ml_neighbors_ball;
+mod ml_neighbors_box;
+mod ml_neighbors_graph;
+mod ml_neighbors_grow;
+mod ml_neighbors_heap;
+mod ml_neighbors_kernel;
+mod ml_neighbors_metric;
+mod ml_neighbors_pairs;
+mod ml_neighbors_scan;
+mod ml_neighbors_search;
+mod ml_neighbors_select;
+mod ml_neighbors_store;
+mod ml_neighbors_tree;
+mod ml_neighbors_walk;
+mod ml_pow;
+mod ml_random;
+mod ml_real;
+mod ml_sort;
+mod ml_sum;
+mod ml_text;
+mod ml_vec;
+mod ml_vector;
+mod neighbors_cases;
+mod neighbors_plain;
+
+use ml_buffer::Buffer;
+use ml_check::Report;
+use ml_error::{Error, status};
+use ml_files::{argument, write_file};
+use ml_matrix::{Matrix, assemble, from_vec, zeros};
+use ml_neighbors::{
+    Links,
+    Method,
+    Nearest,
+    around,
+    around_own,
+    build,
+    choose,
+    distance,
+    distances,
+    link,
+    nearest,
+    nearest_own,
+};
+use ml_neighbors_graph::{Join, graph, sorted, symmetric};
+use ml_neighbors_metric::{Metric, unusable};
+use ml_neighbors_pairs::{pair_at, pair_count, pair_index, pairwise, square};
+use ml_neighbors_store::table;
+use ml_random::{Rng, next, seeded};
+use ml_real::{INFINITY, NAN, ldexp};
+use ml_text::parse_uint;
+use ml_vec::{filled, row_fits};
+use neighbors_cases::{METRICS, SHAPES, Sets, UNIFORM, draw, metric, noise, points, sets};
+use neighbors_plain::{
+    plain,
+    refuses,
+    same_bits,
+    same_indices,
+    same_links,
+    same_nearest,
+    some_radius,
+};
+
+/// `run_tests.py` gives the native program an output directory as argument 1. Then the full
+/// tables go to a file there. Without it, the small ones are printed, which `verify.py` asks of
+/// the interpreter. With more arguments the program is the one that `bench.py` times.
+fn main() -> u8
+    uses io, env, fs, alloc
+{
+    let mut r = Report::new();
+    let done = match argument(2) {
+        Ok(_) => bench(),
+        Err(_) => all(&mut r),
+    };
+    match done {
+        Ok(_) => r.finish(),
+        Err(e) => {
+            print_str("stopped by an error, status ");
+            print_uint(status(e) as u64);
+            println();
+            status(e)
+        }
+    }
+}
+
+fn all(r: &mut Report) -> Result<(), Error>
+    uses io, env, fs, alloc
+{
+    let mut b = Buffer::new();
+    small_tables(&mut b)?;
+    match argument(1) {
+        Ok(directory) => {
+            distance_checks(&mut r)?;
+            order_checks(&mut r)?;
+            metric_checks(&mut r)?;
+            edge_checks(&mut r)?;
+            refusals(&mut r)?;
+            pair_checks(&mut r)?;
+            plain_checks(&mut r)?;
+            tree_checks(&mut r, Method::KdTree, "k-d tree")?;
+            border_checks(&mut r, Method::KdTree, "k-d tree")?;
+            large_checks(&mut r, Method::KdTree, "k-d tree")?;
+            tree_checks(&mut r, Method::BallTree, "ball tree")?;
+            border_checks(&mut r, Method::BallTree, "ball tree")?;
+            large_checks(&mut r, Method::BallTree, "ball tree")?;
+            graph_checks(&mut r)?;
+            large_tables(&mut b)?;
+            let text = b.finish()?;
+            let mut path = ml_vec::copied(&directory)?;
+            ml_vec::extend(&mut path, "/tables.txt")?;
+            let _n = write_file(&path, &text)?;
+        }
+        Err(_) => {
+            let text = b.finish()?;
+            print_bytes(&text);
+        }
+    }
+    Ok(())
+}
+
+/// 2^-53.
+const UNIT: f64 = 1.1102230246251565e-16;
+
+// Single distances
+
+/// Whether `a` is within `units` representable numbers of `b`.
+fn near(a: f64, b: f64, units: i64) -> bool {
+    let d = ml_real::order_key(a) -% ml_real::order_key(b);
+    d <= units && d >= 0 -% units
+}
+
+fn is_distance(x: &[f64], y: &[f64], how: Metric, wanted: f64, units: i64) -> bool
+    uses alloc
+{
+    let one = match distance(&x, &y, &how) {
+        Ok(d) => d,
+        Err(_) => NAN,
+    };
+    let other = match distance(&y, &x, &how) {
+        Ok(d) => d,
+        Err(_) => NAN,
+    };
+    near(one, wanted, units) && f64_to_bits(one) == f64_to_bits(other)
+}
+
+fn distance_checks(r: &mut Report) -> Result<(), Error>
+    uses io, alloc
+{
+    let zero = [0.0, 0.0];
+    let x = [3.0, -4.0];
+    r.expect("Euclidean", is_distance(&x, &zero, Metric::Euclidean, 5.0, 0));
+    r.expect("Manhattan", is_distance(&x, &zero, Metric::Manhattan, 7.0, 0));
+    r.expect("Chebyshev", is_distance(&x, &zero, Metric::Chebyshev, 4.0, 0));
+    r.expect("Minkowski 1", is_distance(&x, &zero, Metric::Minkowski(1.0), 7.0, 0));
+    r.expect("Minkowski 2", is_distance(&x, &zero, Metric::Minkowski(2.0), 5.0, 0));
+    r.expect("Minkowski infinity", is_distance(&x, &zero, Metric::Minkowski(INFINITY), 4.0, 0));
+    r.expect("Minkowski large", is_distance(&x, &zero, Metric::Minkowski(1e300), 4.0, 0));
+    let ones = [1.0; 27];
+    let none = [0.0; 27];
+    r.expect("Minkowski 3", is_distance(&ones, &none, Metric::Minkowski(3.0), 3.0, 1));
+
+    let x = [3e-200, 4e-200];
+    r.expect(
+        "Euclidean, squares below the range",
+        is_distance(&x, &zero, Metric::Euclidean, 5e-200, 1),
+    );
+    r.expect(
+        "Minkowski, powers below the range",
+        is_distance(&x, &zero, Metric::Minkowski(2.0), 5e-200, 1),
+    );
+    let x = [3e200, 4e200];
+    r.expect(
+        "Euclidean, squares above the range",
+        is_distance(&x, &zero, Metric::Euclidean, 5e200, 1),
+    );
+    let x = [3e-323, 4e-323];
+    r.expect("Euclidean, subnormal", is_distance(&x, &zero, Metric::Euclidean, 5e-323, 0));
+    let x = [1e308, 1e308];
+    let y = [-1e308, 0.0];
+    r.expect(
+        "Euclidean, near the largest",
+        is_distance(&x, &zero, Metric::Euclidean, 1.4142135623730951e308, 2),
+    );
+    r.expect("Euclidean, too large", is_distance(&x, &y, Metric::Euclidean, INFINITY, 0));
+    r.expect("Manhattan, too large", is_distance(&x, &zero, Metric::Manhattan, INFINITY, 0));
+    r.expect("Minkowski, too large", is_distance(&x, &y, Metric::Minkowski(3.0), INFINITY, 0));
+
+    let x = [1.0, 0.0];
+    let y = [0.0, 7.0];
+    r.expect("cosine, right angle", is_distance(&x, &y, Metric::Cosine, 1.0, 0));
+    let y = [-2.0, 0.0];
+    r.expect("cosine, opposite", is_distance(&x, &y, Metric::Cosine, 2.0, 0));
+    let y = [1e300, 1e291];
+    r.expect("cosine, small angle", is_distance(&x, &y, Metric::Cosine, 5e-19, 8));
+    let y = [5e-324, 0.0];
+    r.expect("cosine, subnormal vector", is_distance(&x, &y, Metric::Cosine, 0.0, 0));
+    let x = [1.0, 2.0, 3.0];
+    let y = [30.0, 20.0, 10.0];
+    r.expect("correlation, opposite", is_distance(&x, &y, Metric::Correlation, 2.0, 2));
+    let y = [1.0, 0.0, 1.0];
+    r.expect("correlation, none", is_distance(&x, &y, Metric::Correlation, 1.0, 2));
+
+    let cells = [2.0, 99.0, 1.0, 3.0];
+    let l = from_vec(ml_vec::copied(&cells)?, 2, 2)?;
+    let x = [2.0, 4.0];
+    let how = Metric::Mahalanobis(l);
+    r.expect("Mahalanobis", is_distance(&x, &zero, how, 1.4142135623730951, 0));
+    Ok(())
+}
+
+/// Rows whose elements are at most those of row 0 in magnitude, which is `largest`: the same
+/// number, the next one toward 0, a little less, a part, or 0.
+fn draw_below(rows: &mut [f64], n: usize, d: usize, largest: &[f64], g: &mut Rng)
+    requires rows.len() == n * d && largest.len() == d
+    ensures rows.len() == old(rows).len()
+{
+    for i in 0..n
+        invariant rows.len() == n * d
+    {
+        for j in 0..d
+            invariant rows.len() == n * d
+        {
+            let bits = next(&mut g);
+            let pick = bits % 8;
+            let x = largest[j];
+            let less = if x > 0.0 { ml_real::next_down(x) } else { ml_real::next_up(x) };
+            let y = if i == 0 || pick < 3 || x == 0.0 {
+                x
+            } else if pick < 5 {
+                less
+            } else if pick == 5 {
+                x * 0.999999999
+            } else if pick == 6 {
+                x * 0.5
+            } else {
+                0.0
+            };
+            rows[i * d + j] = y;
+        }
+    }
+}
+
+/// Whether no distance is above the first.
+fn first_is_largest(ds: &[f64]) -> bool {
+    for i in 0..ds.len() {
+        if !(ds[i] <= ds[0]) {
+            return false;
+        }
+    }
+    true
+}
+
+/// Distances never decrease when a coordinate moves away, also where the sum of the squares
+/// leaves the range of numbers and is scaled.
+fn order_checks(r: &mut Report) -> Result<(), Error>
+    uses io, alloc
+{
+    // The lengths of the vectors: powers of two near both borders of the scaled sums, near the
+    // ends of the range, and in the middle.
+    let exponents = [-1073i32, -1040, -700, -450, 0, 1, 511, 512, 700, 1019];
+    let mut g = seeded(77);
+    let mut t = Tally { good: 0, bad: 0 };
+    for turn in 0..40000usize {
+        let d = 1 + turn % 21;
+        let mut a = filled(d, 0.0)?;
+        draw(&mut a, &mut g);
+        let length = ml_vector::norm(&a);
+        ml_vector::scale(1.0 / length, &mut a);
+        ml_vector::scale(ldexp(1.0, exponents[turn % 10]), &mut a);
+        let mut rows = table(24, d, 0.0)?;
+        draw_below(&mut rows, 24, d, &a, &mut g);
+        let m = assemble(rows, 24, d);
+        let origin = zeros(1, d)?;
+        let how = if turn % 7 == 0 { Metric::Manhattan } else { Metric::Euclidean };
+        let ds = distances(&origin, &m, &how)?;
+        count(&mut t, first_is_largest(&ds.data));
+    }
+    r.expect("no distance decreases when a coordinate moves away", t.bad == 0 && t.good == 40000);
+    Ok(())
+}
+
+/// Whether a table of the distances between three rows is symmetric with zeros in the diagonal.
+fn is_even(m: &Matrix) -> bool {
+    if m.data.len() != 9 {
+        return false;
+    }
+    for i in 0..3usize {
+        if m.data[4 * i] != 0.0 {
+            return false;
+        }
+        for j in 0..3usize {
+            if f64_to_bits(m.data[3 * i + j]) != f64_to_bits(m.data[3 * j + i])
+                || m.data[3 * i + j] < 0.0 {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+/// Whether the way over the third row is not shorter, but for rounding.
+fn is_triangle(m: &Matrix, d: usize) -> bool {
+    if m.data.len() != 9 {
+        return false;
+    }
+    let slack = 1.0 + ((2 *% d +% 40) as% f64) * UNIT;
+    m.data[1] <= (m.data[2] + m.data[5]) * slack
+        && m.data[2] <= (m.data[1] + m.data[5]) * slack
+        && m.data[5] <= (m.data[1] + m.data[2]) * slack
+}
+
+/// What makes a distance a metric. The cosine and the correlation distance are symmetric and 0
+/// for equal rows, but the triangle inequality fails.
+fn metric_checks(r: &mut Report) -> Result<(), Error>
+    uses io, alloc
+{
+    let mut t = Tally { good: 0, bad: 0 };
+    let mut even = Tally { good: 0, bad: 0 };
+    for turn in 0..8000usize {
+        let kind = turn % METRICS;
+        let d = 1 + turn / 10 % 23;
+        let mut g = seeded(30000 +% turn as u64);
+        let how = metric(kind, d, &mut g)?;
+        let p = points(turn / 230 % SHAPES, 3, d, &mut g)?;
+        let usable = match unusable(&p, &how) {
+            Some(_) => false,
+            None => true,
+        };
+        if usable {
+            let m = distances(&p, &p, &how)?;
+            count(&mut even, is_even(&m));
+            if kind != 5 && kind != 6 {
+                count(&mut t, is_triangle(&m, d));
+            }
+        }
+    }
+    r.expect(
+        "distances are symmetric and 0 for a row and itself",
+        even.bad == 0 && even.good > 7000,
+    );
+    r.expect("the triangle inequality", t.bad == 0 && t.good == 6400);
+    let cells = [1.0, 0.0, 1.0, 1.0, 0.0, 1.0];
+    let p = from_vec(ml_vec::copied(&cells)?, 3, 2)?;
+    let cosine = Metric::Cosine;
+    let m = distances(&p, &p, &cosine)?;
+    r.expect("the cosine distance is not a metric", is_even(&m) && !is_triangle(&m, 2));
+    Ok(())
+}
+
+// Answers at the edges, refusals, and condensed distances
+
+fn list(xs: &[usize], wanted: &[usize]) -> bool {
+    same_indices(&xs, &wanted)
+}
+
+fn all_zero(ds: &[f64]) -> bool {
+    for i in 0..ds.len() {
+        if ds[i] != 0.0 {
+            return false;
+        }
+    }
+    true
+}
+
+fn edge_checks(r: &mut Report) -> Result<(), Error>
+    uses io, alloc
+{
+    let euclidean = Metric::Euclidean;
+    let manhattan = Metric::Manhattan;
+    let cells = [0.0, 1.0, 1.0, 3.0, 1.0];
+    let line = from_vec(ml_vec::copied(&cells)?, 5, 1)?;
+    let ix = build(&line, &euclidean, Method::Brute)?;
+
+    let few = match choose(999, 3, &euclidean) {
+        Method::Brute => true,
+        _ => false,
+    };
+    let many = match choose(1000, 3, &manhattan) {
+        Method::KdTree => true,
+        _ => false,
+    };
+    r.expect("the choice between the methods", few && many);
+
+    let a = nearest_own(&ix, 2, true)?;
+    let wanted = [0usize, 1, 1, 2, 1, 2, 3, 1, 1, 2];
+    r.expect("copies come before a point with a higher row", list(&a.indices, &wanted));
+    let a = nearest_own(&ix, 2, false)?;
+    let wanted = [1usize, 2, 2, 4, 1, 4, 1, 2, 1, 2];
+    r.expect("without the point itself", list(&a.indices, &wanted));
+    let a = nearest_own(&ix, 100, false)?;
+    r.expect("more neighbours than points", a.k == 4 && a.rows == 5 && a.indices.len() == 20);
+    let a = nearest(&ix, &line, 100)?;
+    r.expect("more neighbours than points, from outside", a.k == 5 && a.indices.len() == 25);
+    let a = nearest_own(&ix, 0, true)?;
+    r.expect("no neighbours", a.k == 0 && a.rows == 5 && a.indices.len() == 0);
+
+    let l = around_own(&ix, 1.0, false)?;
+    let ends = [0usize, 3, 6, 9, 9, 12];
+    let wanted = [1usize, 2, 4, 2, 4, 0, 1, 4, 0, 1, 2, 0];
+    r.expect("around: ends", list(&l.offsets, &ends));
+    r.expect("around: the border counts", list(&l.indices, &wanted));
+    let l = around_own(&ix, 0.0, true)?;
+    let ends = [0usize, 1, 4, 7, 8, 11];
+    r.expect("around: radius 0 finds copies", list(&l.offsets, &ends));
+    let l = around_own(&ix, INFINITY, true)?;
+    r.expect("around: every point", l.indices.len() == 25);
+
+    let none = zeros(0, 3)?;
+    let some = zeros(2, 3)?;
+    let ix = build(&none, &manhattan, Method::Brute)?;
+    let a = nearest(&ix, &some, 3)?;
+    r.expect("no points", a.k == 0 && a.rows == 2);
+    let a = nearest_own(&ix, 3, false)?;
+    r.expect("no points, own", a.k == 0 && a.rows == 0);
+    let l = around(&ix, &some, 1.0)?;
+    r.expect("around: no points", l.offsets.len() == 3 && l.indices.len() == 0);
+    let ix = build(&some, &manhattan, Method::Brute)?;
+    let a = nearest(&ix, &none, 3)?;
+    r.expect("no queries", a.rows == 0 && a.k == 2 && a.indices.len() == 0);
+
+    let thin = zeros(3, 0)?;
+    let ix = build(&thin, &euclidean, Method::Brute)?;
+    let a = nearest_own(&ix, 2, false)?;
+    let wanted = [1usize, 2, 0, 2, 0, 1];
+    r.expect(
+        "no columns: every distance is 0",
+        list(&a.indices, &wanted) && all_zero(&a.distances),
+    );
+    let how = Metric::Minkowski(3.0);
+    let ix = build(&thin, &how, Method::Brute)?;
+    let a = nearest_own(&ix, 1, true)?;
+    let wanted = [0usize, 0, 0];
+    r.expect("no columns, Minkowski", list(&a.indices, &wanted));
+    Ok(())
+}
+
+fn refused(m: &Matrix, how: Metric, wanted: Error) -> bool
+    uses alloc
+{
+    match build(&m, &how, Method::Brute) {
+        Ok(_) => false,
+        Err(e) => e == wanted,
+    }
+}
+
+fn row_is(found: Option<usize>, wanted: usize) -> bool {
+    match found {
+        Some(i) => i == wanted,
+        None => false,
+    }
+}
+
+fn no_links(found: Result<Links, Error>, wanted: Error) -> bool {
+    match found {
+        Ok(_) => false,
+        Err(e) => e == wanted,
+    }
+}
+
+fn refusals(r: &mut Report) -> Result<(), Error>
+    uses io, alloc
+{
+    let euclidean = Metric::Euclidean;
+    let chebyshev = Metric::Chebyshev;
+    let cosine = Metric::Cosine;
+    let cells = [1.0, 2.0, 0.0, 0.0, 5.0, 5.0];
+    let good = from_vec(ml_vec::copied(&cells)?, 3, 2)?;
+    let cells = [1.0, 2.0, 0.0, NAN, 5.0, 5.0];
+    let missing = from_vec(ml_vec::copied(&cells)?, 3, 2)?;
+    let cells = [1.0, 2.0, 0.0, 1.0, 5.0, INFINITY];
+    let infinite = from_vec(ml_vec::copied(&cells)?, 3, 2)?;
+    r.expect("a NaN", refused(&missing, Metric::Chebyshev, Error::Domain));
+    r.expect("the row of a NaN", row_is(unusable(&missing, &chebyshev), 1));
+    r.expect("an infinity", refused(&infinite, Metric::Manhattan, Error::Domain));
+    r.expect("the row of an infinity", row_is(unusable(&infinite, &cosine), 2));
+    r.expect("cosine of zeros", refused(&good, Metric::Cosine, Error::Domain));
+    r.expect("the row of zeros", row_is(unusable(&good, &cosine), 1));
+    r.expect("correlation of a constant", refused(&good, Metric::Correlation, Error::Domain));
+    r.expect("an exponent below 1", refused(&good, Metric::Minkowski(0.5), Error::Domain));
+    r.expect("an exponent NaN", refused(&good, Metric::Minkowski(NAN), Error::Domain));
+    let l = zeros(2, 2)?;
+    r.expect("a singular factor", refused(&good, Metric::Mahalanobis(l), Error::Domain));
+    let l = zeros(3, 3)?;
+    r.expect("a factor of another size", refused(&good, Metric::Mahalanobis(l), Error::Shape));
+    let broken = Matrix { rows: 2, cols: 2, data: vec_new() };
+    r.expect("an invalid matrix", refused(&broken, Metric::Euclidean, Error::Shape));
+
+    let ix = build(&good, &euclidean, Method::Brute)?;
+    let wide = zeros(1, 3)?;
+    r.expect("queries of another width", no_links(around(&ix, &wide, 1.0), Error::Shape));
+    r.expect("a NaN in a query", no_links(around(&ix, &missing, 1.0), Error::Domain));
+    r.expect("a negative radius", no_links(around(&ix, &good, -1.0), Error::Domain));
+    r.expect("a NaN for a radius", no_links(around(&ix, &good, NAN), Error::Domain));
+    Ok(())
+}
+
+fn pair_checks(r: &mut Report) -> Result<(), Error>
+    uses io, alloc
+{
+    // Every pair of small tables, and the last pairs of the largest table.
+    let mut good: bool = true;
+    for n in 0..40usize {
+        let mut at: usize = 0;
+        for i in 0..n {
+            for j in i + 1..n {
+                let p = pair_at_checked(n, at);
+                if p.0 != i || p.1 != j || pair_index(n, i, j) != at {
+                    good = false;
+                }
+                at = at +% 1;
+            }
+        }
+        let total = match pair_count(n) {
+            Some(c) => c,
+            None => usize::MAX,
+        };
+        good = good && total == at;
+    }
+    r.expect("positions of pairs", good);
+    let n: usize = 0x100000000;
+    let last = pair_index(n, n - 2, n - 1);
+    let p = pair_at_checked(n, last);
+    r.expect(
+        "the last pair of 2^32 rows",
+        last == 0x7fffffff7fffffff && p.0 == n - 2 && p.1 == n - 1,
+    );
+
+    let mut t = Tally { good: 0, bad: 0 };
+    for shape in 0..SHAPES {
+        for kind in 0..METRICS {
+            for n in 0..28usize {
+                let mut g = seeded((shape * 1000 + kind * 100 + n) as u64);
+                let how = metric(kind, 5, &mut g)?;
+                let m = points(shape, n, 5, &mut g)?;
+                match unusable(&m, &how) {
+                    Some(_) => {}
+                    None => {
+                        let ok = condensed_agrees(&m, &how)?;
+                        count(&mut t, ok);
+                    }
+                }
+            }
+        }
+    }
+    r.expect("condensed distances are those of the square table", t.bad == 0 && t.good > 1500);
+    Ok(())
+}
+
+fn pair_at_checked(n: usize, k: usize) -> (usize, usize) {
+    match pair_count(n) {
+        Some(c) => {
+            if n <= 0x100000000 && k < c {
+                let p = pair_at(n, k);
+                return (p.first, p.second);
+            }
+        }
+        None => {}
+    }
+    (0, 0)
+}
+
+fn condensed_agrees(m: &Matrix, how: &Metric) -> Result<bool, Error>
+    uses alloc
+{
+    let table = distances(&m, &m, &how)?;
+    let short = pairwise(&m, &how)?;
+    let whole = square(&short, m.rows)?;
+    Ok(same_bits(&table.data, &whole.data))
+}
+
+// Searches against the definition
+
+/// How many searches agreed with the plain one, and how many did not.
+struct Tally {
+    good: u64,
+    bad: u64,
+}
+
+fn count(t: &mut Tally, ok: bool) {
+    if ok {
+        t.good = t.good +% 1;
+    } else {
+        t.bad = t.bad +% 1;
+    }
+}
+
+/// Every search of one method on one data set against the plain search.
+fn compare(
+    t: &mut Tally,
+    data: &Matrix,
+    queries: &Matrix,
+    how: &Metric,
+    method: Method,
+    k: usize,
+) -> Result<(), Error>
+    uses alloc
+{
+    let ix = build(&data, &how, method)?;
+    let near = nearest(&ix, &queries, k)?;
+    let wanted = plain(&data, &queries, &how, k, INFINITY, true)?;
+    count(&mut t, same_nearest(&near, &wanted));
+    let near = nearest_own(&ix, k, false)?;
+    let wanted = plain(&data, &data, &how, k, INFINITY, false)?;
+    count(&mut t, same_nearest(&near, &wanted));
+    let radius = some_radius(&wanted.distances);
+    let near = nearest_own(&ix, k, true)?;
+    let wanted = plain(&data, &data, &how, k, INFINITY, true)?;
+    count(&mut t, same_nearest(&near, &wanted));
+    let close = around(&ix, &queries, radius)?;
+    let wanted = plain(&data, &queries, &how, usize::MAX, radius, true)?;
+    count(&mut t, same_links(&close, &wanted));
+    let close = around_own(&ix, radius, false)?;
+    let wanted = plain(&data, &data, &how, usize::MAX, radius, false)?;
+    count(&mut t, same_links(&close, &wanted));
+    Ok(())
+}
+
+fn plain_checks(r: &mut Report) -> Result<(), Error>
+    uses io, alloc
+{
+    let mut t = Tally { good: 0, bad: 0 };
+    let mut refused: u64 = 0;
+    let ns = [1usize, 7, 8, 9, 60, 200];
+    let ds = [1usize, 2, 3, 8, 17];
+    for a in 0..6usize {
+        for c in 0..5usize {
+            for shape in 0..SHAPES {
+                for kind in 0..METRICS {
+                    let seed = 1000 * a + 100 * c + 10 * shape + kind;
+                    let mut g = seeded(seed as u64);
+                    let how = metric(kind, ds[c], &mut g)?;
+                    let s = sets(shape, ns[a], 5, ds[c], &mut g)?;
+                    if refuses(&s, &how) {
+                        refused = refused +% 1;
+                    } else {
+                        compare(&mut t, &s.data, &s.queries, &how, Method::Brute, 1 + seed % 13)?;
+                    }
+                }
+            }
+        }
+    }
+    report_tally(&t, refused);
+    r.expect("brute force finds what a plain search finds", t.bad == 0 && t.good > 5000);
+    Ok(())
+}
+
+fn report_tally(t: &Tally, refused: u64)
+    uses io
+{
+    print_uint(t.good);
+    print_str(" searches equal to the plain ones, ");
+    print_uint(t.bad);
+    print_str(" not, ");
+    print_uint(refused);
+    print_str(" data sets with an unusable row");
+    println();
+}
+
+// The trees against brute force. Rows and the bits of distances must be equal.
+
+fn same_near(a: &Nearest, b: &Nearest) -> bool {
+    same_indices(&a.indices, &b.indices) && same_bits(&a.distances, &b.distances)
+}
+
+fn same_around(a: &Links, b: &Links) -> bool {
+    same_indices(&a.offsets, &b.offsets)
+        && same_indices(&a.indices, &b.indices)
+        && same_bits(&a.distances, &b.distances)
+}
+
+/// Five searches by the method and by brute force.
+fn against(t: &mut Tally, s: &Sets, how: &Metric, method: Method, k: usize) -> Result<(), Error>
+    uses alloc
+{
+    let flat = build(&s.data, &how, Method::Brute)?;
+    let ix = build(&s.data, &how, method)?;
+    let a = nearest(&ix, &s.queries, k)?;
+    let b = nearest(&flat, &s.queries, k)?;
+    count(&mut t, same_near(&a, &b));
+    let radius = some_radius(&b.distances);
+    let a = around(&ix, &s.queries, radius)?;
+    let b = around(&flat, &s.queries, radius)?;
+    count(&mut t, same_around(&a, &b));
+    let a = nearest_own(&ix, k, true)?;
+    let b = nearest_own(&flat, k, true)?;
+    count(&mut t, same_near(&a, &b));
+    let a = nearest_own(&ix, k, false)?;
+    let b = nearest_own(&flat, k, false)?;
+    count(&mut t, same_near(&a, &b));
+    let radius = some_radius(&b.distances);
+    let a = around_own(&ix, radius, false)?;
+    let b = around_own(&flat, radius, false)?;
+    count(&mut t, same_around(&a, &b));
+    Ok(())
+}
+
+fn report(r: &mut Report, t: &Tally, refused: u64, least: u64, name: &[u8], what: &[u8])
+    uses io
+{
+    print_bytes(&name);
+    print_bytes(&what);
+    print_uint(t.good);
+    print_str(" searches equal to brute force, ");
+    print_uint(t.bad);
+    print_str(" not, ");
+    print_uint(refused);
+    print_str(" data sets with an unusable row");
+    println();
+    r.expect("a tree finds what brute force finds", t.bad == 0 && t.good >= least);
+}
+
+/// Whether searches among `n` points take too long for a test because of the powers.
+fn is_slow(kind: usize, n: usize, d: usize) -> bool {
+    (kind == 3 || kind == 4 || kind == 9) && n *% n *% d > 500000
+}
+
+/// Every search of a method on ordinary data: all shapes, all metrics, 1 to 64 dimensions, and
+/// `k` from 1 to more than there are points.
+fn tree_checks(r: &mut Report, method: Method, name: &[u8]) -> Result<(), Error>
+    uses io, alloc
+{
+    let mut t = Tally { good: 0, bad: 0 };
+    let mut refused: u64 = 0;
+    let ns = [0usize, 1, 8, 9, 40, 130, 500];
+    let ds = [1usize, 2, 3, 5, 8, 11, 16, 25, 64];
+    // More than `n` is the last.
+    let ks = [1usize, 2, 10, 45, 501];
+    let mut seed: u64 = 50000;
+    for a in 0..7usize {
+        for c in 0..9usize {
+            for shape in 0..SHAPES {
+                for kind in 0..METRICS {
+                    seed = seed +% 1;
+                    let mut g = seeded(seed);
+                    let how = metric(kind, ds[c], &mut g)?;
+                    let s = sets(shape, ns[a], 7, ds[c], &mut g)?;
+                    if refuses(&s, &how) {
+                        refused = refused +% 1;
+                    } else if !is_slow(kind, ns[a], ds[c]) {
+                        against(&mut t, &s, &how, method, ks[(seed % 5) as usize])?;
+                    }
+                }
+            }
+        }
+    }
+    report(&mut r, &t, refused, 20000, &name, ", all kinds of data: ");
+    Ok(())
+}
+
+/// `x` moved by up to three representable numbers.
+fn moved(x: f64, bits: u64) -> f64 {
+    let mut y = x;
+    for _i in 0..(bits % 4) as usize {
+        y = if bits & 8 == 0 { ml_real::next_up(y) } else { ml_real::next_down(y) };
+    }
+    if ml_real::is_finite(y) { y } else { x }
+}
+
+/// The largest whole number in the data of `border`.
+const SPAN: u64 = 7;
+
+/// Rows with whole numbers from -3 to 3 times `unit` as coordinates.
+fn lattice_row(row: &mut [f64], unit: f64, g: &mut Rng)
+    ensures row.len() == old(row).len()
+{
+    for j in 0..row.len()
+        invariant row.len() == old(row).len()
+    {
+        let bits = next(&mut g);
+        let whole = (bits % SPAN) as% f64 - 3.0;
+        row[j] = moved(whole * unit, bits >> 32);
+    }
+}
+
+/// Rows at the same distance from one of three centres: the offsets are the same numbers in
+/// another order and with other signs.
+fn shell_row(row: &mut [f64], unit: f64, g: &mut Rng)
+    ensures row.len() == old(row).len()
+{
+    let d = row.len();
+    if d == 0 {
+        return;
+    }
+    let pick = next(&mut g);
+    let centre = (pick % 3) as% f64 - 1.0;
+    let shift = (pick >> 8) as% usize % d;
+    for j in 0..d
+        invariant row.len() == old(row).len()
+    {
+        let bits = next(&mut g);
+        // The offsets are 1/8, 2/8, .. up to 5/8 in turn.
+        let part = ((j +% shift) % d % 5) as% f64 * 0.125 + 0.125;
+        let side = if bits & 1 == 0 { part } else { -part };
+        row[j] = moved((2.0 * centre + side) * unit, bits >> 32);
+    }
+}
+
+fn border_rows(shell: bool, rows: &mut [f64], n: usize, d: usize, unit: f64, g: &mut Rng)
+    requires rows.len() == n * d
+    ensures rows.len() == old(rows).len()
+{
+    for i in 0..n
+        invariant rows.len() == n * d
+    {
+        proof {
+            row_fits(i as int, n as int, d as int);
+        }
+        if shell {
+            shell_row(&mut rows[i * d..i * d + d], unit, &mut g);
+        } else {
+            lattice_row(&mut rows[i * d..i * d + d], unit, &mut g);
+        }
+    }
+}
+
+fn border(shell: bool, n: usize, d: usize, unit: f64, g: &mut Rng) -> Result<Matrix, Error>
+    uses alloc
+{
+    let mut rows = table(n, d, 0.0)?;
+    border_rows(shell, &mut rows, n, d, unit, &mut g);
+    Ok(assemble(rows, n, d))
+}
+
+/// The same where a bound can be wrong by a rounding error and lose a neighbour: distances that
+/// differ in their last digits, or are equal, on both sides of the borders of the nodes, at
+/// magnitudes from the least to the largest numbers.
+fn border_checks(r: &mut Report, method: Method, name: &[u8]) -> Result<(), Error>
+    uses io, alloc
+{
+    let mut t = Tally { good: 0, bad: 0 };
+    let mut refused: u64 = 0;
+    // The sums of squares are lost below 2^-537, are scaled below 2^-450 and above 2^511, and
+    // the differences overflow at the end.
+    let exponents = [-1074i32, -1072, -1022, -540, -451, -450, -200, 0, 200, 509, 511, 800, 1021];
+    let ds = [1usize, 2, 3, 6, 8, 9, 17, 40];
+    let kinds = [0usize, 0, 1, 2, 3, 5, 6, 7];
+    let mut seed: u64 = 90000;
+    for e in 0..13usize {
+        for c in 0..8usize {
+            for turn in 0..48usize {
+                seed = seed +% 1;
+                let kind = kinds[turn % 8];
+                let mut g = seeded(seed);
+                // A Mahalanobis row that overflows is refused, so the largest are left out.
+                let unit = ldexp(1.0, if kind == 7 && e > 10 { 0i32 } else { exponents[e] });
+                let how = metric(kind, ds[c], &mut g)?;
+                let shell = turn % 16 >= 8;
+                let data = border(shell, 150, ds[c], unit, &mut g)?;
+                let queries = border(turn % 32 >= 16, 40, ds[c], unit, &mut g)?;
+                let s = Sets { data: data, queries: queries };
+                if refuses(&s, &how) {
+                    refused = refused +% 1;
+                } else {
+                    against(&mut t, &s, &how, method, 1 + turn % 7)?;
+                }
+            }
+        }
+    }
+    report(&mut r, &t, refused, 20000, &name, ", at the borders: ");
+    Ok(())
+}
+
+/// Trees with several levels, for the metrics that are fast enough.
+fn large_checks(r: &mut Report, method: Method, name: &[u8]) -> Result<(), Error>
+    uses io, alloc
+{
+    let mut t = Tally { good: 0, bad: 0 };
+    let mut refused: u64 = 0;
+    let ds = [1usize, 2, 3, 10, 20];
+    let kinds = [0usize, 1, 2, 5, 7];
+    for c in 0..5usize {
+        for shape in 0..SHAPES {
+            let mut g = seeded((70000 + 100 * c + 10 * shape) as u64);
+            let how = metric(kinds[(c + shape) % 5], ds[c], &mut g)?;
+            let s = sets(shape, 2500, 100, ds[c], &mut g)?;
+            if refuses(&s, &how) {
+                refused = refused +% 1;
+            } else {
+                against(&mut t, &s, &how, method, 10)?;
+            }
+        }
+    }
+    report(&mut r, &t, refused, 180, &name, ", 2500 points: ");
+    Ok(())
+}
+
+// Graphs
+
+/// The weight of `(i, j)` in a graph, or -1. The lists are short, so a plain search will do.
+fn weight_of(g: &Links, i: usize, j: usize) -> f64 {
+    if i >= g.offsets.len() || g.offsets.len() - i < 2 {
+        return -1.0;
+    }
+    let mut found = -1.0;
+    let from = g.offsets[i];
+    let end = g.offsets[i + 1];
+    if from <= end {
+        for t in from..end {
+            if t < g.indices.len() && t < g.distances.len() && g.indices[t] == j {
+                found = g.distances[t];
+            }
+        }
+    }
+    found
+}
+
+/// Whether the lists of `g` go up and hold what `wanted` says of every pair of `n` points.
+fn is_joined(g: &Links, own: &Links, n: usize, how: Join) -> bool {
+    if g.offsets.len() == 0 || g.offsets.len() - 1 != n || g.indices.len() != g.distances.len() {
+        return false;
+    }
+    let mut entries: usize = 0;
+    for i in 0..n {
+        for j in 0..n {
+            let a = weight_of(&own, i, j);
+            let b = weight_of(&own, j, i);
+            let wanted = match how {
+                Join::Union => if a < 0.0 { b } else { a },
+                Join::Mutual => if b < 0.0 { b } else { a },
+            };
+            if f64_to_bits(weight_of(&g, i, j)) != f64_to_bits(wanted) {
+                return false;
+            }
+            if wanted >= 0.0 {
+                entries = entries +% 1;
+            }
+        }
+    }
+    for i in 0..n {
+        if i + 1 < g.offsets.len() {
+            let from = g.offsets[i];
+            let end = g.offsets[i + 1];
+            if from > end {
+                return false;
+            }
+            for t in from..end {
+                if t > from && t < g.indices.len() && g.indices[t - 1] >= g.indices[t] {
+                    return false;
+                }
+            }
+        }
+    }
+    entries == g.indices.len()
+}
+
+fn graph_checks(r: &mut Report) -> Result<(), Error>
+    uses io, alloc
+{
+    let mut t = Tally { good: 0, bad: 0 };
+    for turn in 0..400usize {
+        let n = turn % 31;
+        let mut g = seeded(40000 +% turn as u64);
+        let p = points(turn / 31 % SHAPES, n, 1 + turn % 4, &mut g)?;
+        let euclidean = Metric::Euclidean;
+        let ix = build(&p, &euclidean, Method::KdTree)?;
+        let own = turn % 3 == 0;
+        let near = nearest_own(&ix, 1 + turn % 9, own)?;
+        let k = near.k;
+        let a = graph(&near, n)?;
+        let either = symmetric(&a, Join::Union)?;
+        count(&mut t, is_joined(&either, &a, n, Join::Union));
+        let both = symmetric(&a, Join::Mutual)?;
+        count(&mut t, is_joined(&both, &a, n, Join::Mutual));
+        // The graph itself has the entries of the search.
+        let mut same: bool = a.indices.len() == near.indices.len() && a.offsets.len() == n + 1;
+        for i in 0..near.indices.len() {
+            if k > 0 && i < near.distances.len() {
+                let d = weight_of(&a, i / k, near.indices[i]);
+                same = same && f64_to_bits(d) == f64_to_bits(near.distances[i]);
+            }
+        }
+        count(&mut t, same);
+        // A radius graph is symmetric already.
+        let l = around_own(&ix, 0.3, own)?;
+        let b = sorted(&l, n)?;
+        let c = symmetric(&b, Join::Mutual)?;
+        let same = same_indices(&b.offsets, &c.offsets) && same_indices(&b.indices, &c.indices);
+        count(&mut t, same && same_bits(&b.distances, &c.distances));
+    }
+    r.expect("graphs and their symmetric forms", t.bad == 0 && t.good == 1600);
+    // Weights that differ, and lists that are not in order.
+    let offsets = [0usize, 1, 2, 2];
+    let up = [1usize, 0];
+    let ds = [2.0, 3.0];
+    let g = link(ml_vec::copied(&offsets)?, ml_vec::copied(&up)?, ml_vec::copied(&ds)?, 3, 3)?;
+    let least = symmetric(&g, Join::Union)?;
+    let most = symmetric(&g, Join::Mutual)?;
+    r.expect(
+        "the smaller of two weights",
+        weight_of(&least, 0, 1) == 2.0 && weight_of(&least, 1, 0) == 2.0,
+    );
+    r.expect(
+        "the larger of two weights",
+        weight_of(&most, 0, 1) == 3.0 && weight_of(&most, 1, 0) == 3.0,
+    );
+    let offsets = [0usize, 2, 2, 2];
+    let down = [2usize, 1];
+    let g = link(ml_vec::copied(&offsets)?, ml_vec::copied(&down)?, ml_vec::copied(&ds)?, 3, 3)?;
+    r.expect("lists out of order", no_links(symmetric(&g, Join::Union), Error::Shape));
+    let g = Links { offsets: vec_new(), indices: vec_new(), distances: vec_new() };
+    r.expect("no offsets", no_links(symmetric(&g, Join::Mutual), Error::Shape));
+    r.expect("an index beyond the points", no_links(sorted(&g, 2), Error::Shape));
+    Ok(())
+}
+
+// Tables for `verify.py`
+
+fn put_list(b: &mut Buffer, xs: &[usize])
+    uses alloc
+{
+    b.text(" ");
+    for i in 0..xs.len() {
+        if i > 0 {
+            b.byte(44);
+        }
+        b.uint(xs[i] as u64);
+    }
+    if xs.len() == 0 {
+        b.text("-");
+    }
+}
+
+fn put_bits(b: &mut Buffer, xs: &[f64])
+    uses alloc
+{
+    b.text(" ");
+    for i in 0..xs.len() {
+        if i > 0 {
+            b.byte(44);
+        }
+        b.hex(f64_to_bits(xs[i]), 16);
+    }
+    if xs.len() == 0 {
+        b.text("-");
+    }
+}
+
+fn put_row(b: &mut Buffer, row: Option<usize>)
+    uses alloc
+{
+    match row {
+        Some(i) => b.uint(i as u64),
+        None => b.text("-"),
+    }
+}
+
+fn put_graph(b: &mut Buffer, g: &Links)
+    uses alloc
+{
+    put_list(&mut b, &g.offsets);
+    put_list(&mut b, &g.indices);
+    put_bits(&mut b, &g.distances);
+}
+
+/// One data set: the number of the metric and of the shape, the seed and the sizes, and then
+/// the answers of the searches.
+fn answers_table(
+    b: &mut Buffer,
+    kind: usize,
+    shape: usize,
+    seed: usize,
+    n: usize,
+    q: usize,
+    d: usize,
+    k: usize,
+) -> Result<(), Error>
+    uses alloc
+{
+    let mut g = seeded(seed as u64);
+    let how = metric(kind, d, &mut g)?;
+    let s = sets(shape, n, q, d, &mut g)?;
+    let head = [kind, shape, seed, n, q, d, k];
+    b.text("table");
+    put_list(&mut b, &head);
+    if refuses(&s, &how) {
+        b.text(" refused ");
+        put_row(&mut b, unusable(&s.data, &how));
+        b.text(" ");
+        put_row(&mut b, unusable(&s.queries, &how));
+        b.byte(10);
+        return Ok(());
+    }
+    let ix = build(&s.data, &how, Method::Brute)?;
+    let a = nearest(&ix, &s.queries, k)?;
+    put_list(&mut b, &a.indices);
+    put_bits(&mut b, &a.distances);
+    let own = nearest_own(&ix, k, false)?;
+    put_list(&mut b, &own.indices);
+    put_bits(&mut b, &own.distances);
+    let radius = some_radius(&a.distances);
+    b.text(" ");
+    b.hex(f64_to_bits(radius), 16);
+    let l = around(&ix, &s.queries, radius)?;
+    put_list(&mut b, &l.offsets);
+    put_list(&mut b, &l.indices);
+    let c = pairwise(&s.data, &how)?;
+    put_bits(&mut b, &c);
+    let g = graph(&own, n)?;
+    let either = symmetric(&g, Join::Union)?;
+    put_graph(&mut b, &either);
+    let both = symmetric(&g, Join::Mutual)?;
+    put_graph(&mut b, &both);
+    b.byte(10);
+    Ok(())
+}
+
+fn small_tables(b: &mut Buffer) -> Result<(), Error>
+    uses alloc
+{
+    for kind in 0..METRICS {
+        answers_table(&mut b, kind, kind % SHAPES, 7 + kind, 10, 2, 3, 3)?;
+    }
+    Ok(())
+}
+
+fn large_tables(b: &mut Buffer) -> Result<(), Error>
+    uses alloc
+{
+    let ns = [40usize, 60, 33, 25];
+    let qs = [6usize, 5, 4, 3];
+    let ds = [2usize, 5, 20, 64];
+    let ks = [5usize, 9, 40, 7];
+    for kind in 0..METRICS {
+        for shape in 0..SHAPES {
+            for c in 0..4usize {
+                let seed = 100 * kind + 10 * shape + c;
+                answers_table(&mut b, kind, shape, seed, ns[c], qs[c], ds[c], ks[c])?;
+            }
+        }
+    }
+    Ok(())
+}
+
+// What `bench.py` times
+
+/// A number near 0, roughly normal, with a standard deviation of 1/40.
+fn bump(g: &mut Rng) -> f64 {
+    let mut s = 0.0;
+    for _i in 0..12usize {
+        let x = noise(&mut g);
+        s = s + x;
+    }
+    s * 0.025
+}
+
+/// Points around 100 centres in the unit cube.
+fn clusters(n: usize, d: usize, g: &mut Rng) -> Result<Matrix, Error>
+    uses alloc
+{
+    let centres = points(UNIFORM, 100, d, &mut g)?;
+    let mut rows = table(n, d, 0.0)?;
+    spread(&centres.data, 100, &mut rows, n, d, &mut g);
+    Ok(assemble(rows, n, d))
+}
+
+fn spread(centres: &[f64], c: usize, rows: &mut [f64], n: usize, d: usize, g: &mut Rng)
+    requires centres.len() == c * d && rows.len() == n * d && c == 100
+    ensures rows.len() == old(rows).len()
+{
+    for i in 0..n
+        invariant rows.len() == n * d
+    {
+        let bits = next(&mut g);
+        let pick = bits as% usize % 100;
+        proof {
+            row_fits(pick as int, c as int, d as int);
+            row_fits(i as int, n as int, d as int);
+        }
+        for j in 0..d
+            invariant rows.len() == n * d
+        {
+            let x = bump(&mut g);
+            rows[i * d + j] = centres[pick * d + j] + x;
+        }
+    }
+}
+
+fn number(i: usize) -> Result<usize, Error>
+    uses env, alloc
+{
+    let text = argument(i)?;
+    let x = parse_uint(&text)?;
+    if x > 100000000 {
+        return Err(Error::Limit);
+    }
+    Ok(x as usize)
+}
+
+/// A number that depends on all indices and bits and on their places.
+fn checksum(r: &Nearest) -> u64 {
+    let mut h: u64 = 14695981039346656037;
+    for i in 0..r.indices.len() {
+        h = (h ^ r.indices[i] as u64) *% 1099511628211;
+    }
+    for i in 0..r.distances.len() {
+        h = (h ^ f64_to_bits(r.distances[i])) *% 1099511628211;
+    }
+    h
+}
+
+/// Read whole numbers from argument 2 on: the method, the number of points, of dimensions, the
+/// kind of data, `k`, the metric, and the stage. Stage 0 only makes the points, stage 1 also
+/// builds the index, and stage 2 also searches the `k` nearest of every point. It then prints a
+/// checksum of all rows and bits, which must not depend on the method.
+fn method_of(number: usize) -> Method {
+    if number == 0 {
+        return Method::Brute;
+    }
+    if number == 1 { Method::KdTree } else { Method::BallTree }
+}
+
+fn bench() -> Result<(), Error>
+    uses io, env, alloc
+{
+    let method = number(2)?;
+    let n = number(3)?;
+    let d = number(4)?;
+    let shape = number(5)?;
+    let k = number(6)?;
+    let kind = number(7)?;
+    let stage = number(8)?;
+    let mut g = seeded(1);
+    let how = metric(kind, d, &mut g)?;
+    let data = if shape == 0 { points(UNIFORM, n, d, &mut g)? } else { clusters(n, d, &mut g)? };
+    if stage == 0 {
+        return Ok(());
+    }
+    let ix = build(&data, &how, method_of(method))?;
+    if stage == 1 {
+        return Ok(());
+    }
+    let r = nearest_own(&ix, k, false)?;
+    print_uint(checksum(&r));
+    println();
+    Ok(())
+}

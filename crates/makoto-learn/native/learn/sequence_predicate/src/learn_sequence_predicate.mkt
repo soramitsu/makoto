@@ -1,0 +1,321 @@
+use learn_failure::put;
+use learn_sequence_decoder::Context;
+use learn_sequence_encoder::{Forest, forest, graph_encoder, pool, tree_context, tree_encoder};
+use learn_sequence_guard::{Guard, collect, guarded};
+use learn_sequence_limit::{budget, entry, matched, separate};
+use learn_sequence_rows::{Row, rows};
+
+/// The number of rows until an independent channel hits a test, `usize::MAX` for never, and `None`
+/// if this does not apply. A channel that moves one step toward a target hits it exactly after the
+/// unsigned gap. A channel moving away never crosses it. Saturation cannot introduce a hit beyond
+/// this range.
+fn first_hit(tree: &Predicate, decoder: &Decoder, context: &[u8]) -> Option<usize> {
+    let mut first: usize = 18446744073709551615;
+    let mut at: usize = 0;
+    for k in 0..tree.parts.len() {
+        if at >= tree.parts.len() {
+            return None;
+        }
+        let part: Part = tree.parts[at];
+        if part.kind != 2 {
+            break;
+        }
+        if !tree.closes(at +% 1, true) || part.test.kind > 1 {
+            return None;
+        }
+        // One operand must be a channel and the other one a constant.
+        let left = part.test.a.kind == 1 && part.test.b.kind == 0;
+        let right = part.test.a.kind == 0 && part.test.b.kind == 1;
+        if !left && !right {
+            return None;
+        }
+        let c: usize = if left { part.test.a.value } else { part.test.b.value };
+        let target: u8 = (if left { part.test.b.value } else { part.test.a.value }) as% u8;
+        if c >= decoder.initial.len() || c >= decoder.transition.len() {
+            return None;
+        }
+        let x = decoder.initial[c].value(&context);
+        let hit = if left { part.test.holds(x, target) } else { part.test.holds(target, x) };
+        if hit {
+            return Some(0);
+        }
+        let step: i32 = decoder.transition[c].bias;
+        if step < -1 || step > 1 {
+            return None;
+        }
+        if x < target && step == 1 || x > target && step == -1 {
+            let gap: usize = (if x < target { target - x } else { x - target }) as usize;
+            if gap < first {
+                first = gap;
+            }
+        }
+        at = part.no;
+    }
+    if tree.closes(at, false) { Some(first) } else { None }
+}
+
+/// The byte after adding `step`.
+fn shifted(x: u8, step: i32) -> u8 {
+    let y: i64 = (x as i64) + (step as i64);
+    if y < 0 {
+        return 0;
+    }
+    if y > 255 { 255 } else { y as% u8 }
+}
+
+/// The number of rows of a decoder that only translates bytes. After 255 independent integer
+/// translations every nonconstant byte has saturated. The only remaining variable is the low
+/// position byte, so 256 additional checks cover all possible future decisions.
+fn translated_count(
+    tree: &Predicate,
+    decoder: &Decoder,
+    context: Context,
+    width: usize,
+    limit: usize,
+) -> usize {
+    if width > 4 {
+        return 0;
+    }
+    match first_hit(&tree, &decoder, &context[0..width]) {
+        Some(n) => {
+            return if limit < n { limit } else { n };
+        }
+        None => {}
+    }
+    let mut row: Row = NONE;
+    row.width = decoder.initial.len();
+    for c in 0..decoder.initial.len() {
+        if c < 8 {
+            row.bytes[c] = decoder.initial[c].value(&context[0..width]);
+        }
+    }
+    for i in 0..511usize {
+        if i >= limit {
+            return limit;
+        }
+        if tree.stops(row, context, i) {
+            return i;
+        }
+        for c in 0..decoder.transition.len() {
+            if c < 8 {
+                row.bytes[c] = shifted(row.bytes[c], decoder.transition[c].bias);
+            }
+        }
+    }
+    limit
+}
+
+/// The accepted rows of a valid model for the first `width` channels of a context.
+fn generated(
+    tree: &Predicate,
+    decoder: &Decoder,
+    context: Context,
+    width: usize,
+    limit: usize,
+) -> Result<Option<Vec<u8>>, Failure>
+    uses alloc
+{
+    if limit == 0 || tree.is_leaf(true) {
+        return Ok(Some(vec_new()));
+    }
+    if width > 4 {
+        return Ok(None);
+    }
+    if decoder.translations(width) {
+        let n = translated_count(&tree, &decoder, context, width, limit);
+        if n <= 255 {
+            let out = decoder.generate_count(&context[0..width], n as% u8)?;
+            return Ok(Some(out));
+        }
+        let mut all = rows(&decoder, &context[0..width], n);
+        let out = all.try_collect_flat(&decoder);
+        return Ok(out);
+    }
+    let mut some = guarded(&decoder, &context[0..width], limit);
+    let out = collect(&mut some, &decoder, &tree);
+    Ok(out)
+}
+
+fn started(decoder: &Decoder, context: Context, width: usize, n: usize) -> Option<GuardedRows> {
+    if width > 4 {
+        return None;
+    }
+    Some(guarded(&decoder, &context[0..width], n))
+}
+
+impl GraphModel {
+    pub fn valid(&self) -> bool {
+        let width: usize = self.network.node_weights.len();
+        graph_encoder(&self.network)
+            && self.decoder.valid_readouts(width)
+            && self.predicate.valid(width, self.decoder.initial.len())
+    }
+
+    /// Whether the model and the input can be used.
+    fn accepts(&self, graph: &Graph) -> bool
+        ensures graph.root >= graph.nodes.len() ==> !result
+    {
+        if graph.root >= graph.nodes.len() {
+            return false;
+        }
+        self.valid() && graph.valid(self.network.node_width(), self.network.edge_width())
+    }
+
+    pub fn stream(&self, graph: &Graph, limit: Option<usize>) -> Result<
+        Option<GuardedRows>,
+        Failure,
+    > {
+        if !self.accepts(&graph) {
+            return Ok(None);
+        }
+        let context = pool(&self.network, &graph)?;
+        Ok(started(&self.decoder, context, self.network.node_weights.len(), budget(limit)))
+    }
+
+    pub fn predict_flat(&self, graph: &Graph, limit: Option<usize>) -> Result<
+        Option<Vec<u8>>,
+        Failure,
+    > {
+        if !self.accepts(&graph) {
+            return Ok(None);
+        }
+        let context = pool(&self.network, &graph)?;
+        let width: usize = self.network.node_weights.len();
+        generated(&self.predicate, &self.decoder, context, width, budget(limit))
+    }
+
+    pub fn predict(&self, graph: &Graph, limit: Option<usize>) -> Result<
+        Option<Vec<Vec<u8>>>,
+        Failure,
+    > {
+        if !self.accepts(&graph) {
+            return Ok(None);
+        }
+        let flat = self.predict_flat(&graph, limit)?;
+        separate(flat, self.decoder.initial.len())
+    }
+
+    pub fn same(&self, other: &GraphModel) -> bool {
+        self.predicate.same(&other.predicate)
+            && self.decoder.same(&other.decoder)
+            && self.network.same(&other.network)
+    }
+}
+
+impl TreeModel {
+    pub fn valid(&self) -> bool {
+        let width: usize = self.network.payload.len();
+        tree_encoder(&self.network)
+            && self.decoder.valid_readouts(width)
+            && self.predicate.valid(width, self.decoder.initial.len())
+    }
+
+    pub fn stream(&self, nodes: &[Node], limit: Option<usize>) -> Result<
+        Option<GuardedRows>,
+        Failure,
+    > {
+        if nodes.len() == 0 || !self.valid() {
+            return Ok(None);
+        }
+        match tree_context(&self.network, &nodes)? {
+            Some(context) => {
+                Ok(started(&self.decoder, context, self.network.payload.len(), budget(limit)))
+            }
+            None => Ok(None),
+        }
+    }
+
+    pub fn predict_flat(&self, nodes: &[Node], limit: Option<usize>) -> Result<
+        Option<Vec<u8>>,
+        Failure,
+    > {
+        if nodes.len() == 0 || !self.valid() {
+            return Ok(None);
+        }
+        let width: usize = self.network.payload.len();
+        match tree_context(&self.network, &nodes)? {
+            Some(context) => generated(
+                &self.predicate,
+                &self.decoder,
+                context,
+                width,
+                budget(limit),
+            ),
+            None => Ok(None),
+        }
+    }
+
+    pub fn predict(&self, nodes: &[Node], limit: Option<usize>) -> Result<
+        Option<Vec<Vec<u8>>>,
+        Failure,
+    > {
+        if nodes.len() == 0 {
+            return Ok(None);
+        }
+        let flat = self.predict_flat(&nodes, limit)?;
+        separate(flat, self.decoder.initial.len())
+    }
+
+    /// The rows for every context.
+    fn each(&self, contexts: &[Context], limits: &Option<Vec<usize>>) -> Result<
+        Option<Vec<Vec<u8>>>,
+        Failure,
+    >
+        uses alloc
+    {
+        let width: usize = self.network.payload.len();
+        let mut out: Vec<Vec<u8>> = vec_new();
+        for i in 0..contexts.len() {
+            let n = entry(&limits, i);
+            match generated(&self.predicate, &self.decoder, contexts[i], width, n)? {
+                Some(ys) => {
+                    put(&mut out, ys)?;
+                }
+                None => {
+                    return Ok(None);
+                }
+            }
+        }
+        Ok(Some(out))
+    }
+
+    fn from_forest(
+        &self,
+        nodes: &[Node],
+        roots: &[usize],
+        limits: &Option<Vec<usize>>,
+        checked: Option<Forest>,
+    ) -> Result<Option<Vec<Vec<u8>>>, Failure>
+        uses alloc
+    {
+        match checked {
+            Some(f) => {
+                let mut own = f;
+                let contexts = own.contexts(&self.network, &nodes, &roots)?;
+                self.each(&contexts, &limits)
+            }
+            None => Ok(None),
+        }
+    }
+
+    pub fn predict_forest_flat(
+        &self,
+        nodes: &[Node],
+        roots: &[usize],
+        limits: &Option<Vec<usize>>,
+    ) -> Result<Option<Vec<Vec<u8>>>, Failure> {
+        if nodes.len() == 0 || !self.valid() || !matched(&limits, roots.len()) {
+            return Ok(None);
+        }
+        let width: usize = self.network.payload.len();
+        let links: usize = self.network.children.len();
+        let checked = forest(&nodes, &roots, self.network.fields(), links, width)?;
+        self.from_forest(&nodes, &roots, &limits, checked)
+    }
+
+    pub fn same(&self, other: &TreeModel) -> bool {
+        self.predicate.same(&other.predicate)
+            && self.decoder.same(&other.decoder)
+            && self.network.same(&other.network)
+    }
+}

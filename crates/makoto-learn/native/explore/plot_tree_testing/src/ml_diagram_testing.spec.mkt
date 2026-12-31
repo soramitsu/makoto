@@ -1,0 +1,126 @@
+use ml_buffer::Buffer;
+use ml_colormap::Map;
+use ml_diagram::Sheet;
+use ml_error::Error;
+use ml_label_fonts::Loaded;
+use ml_plot_theme::Theme;
+
+/// Requests and answers of the test programs of the packages with diagrams.
+///
+/// `requests.py` writes requests to the standard input. A request is a byte for the function, and then lists of counts, lists of
+/// numbers and texts, each of the three with its length before it, and each list and text too. Lengths, counts and the
+/// bits of numbers take eight bytes, the highest first. The program answers every request with a line of fields: a name, a
+/// colon, the contents and a bar. An error is a field `error`.
+
+/// The bytes of all requests and the place of the next one.
+pub struct Input {
+    pub data: Vec<u8>,
+    pub at: usize,
+}
+
+/// Read the standard input to its end.
+pub fn read_input() -> Result<Input, Error>
+    uses io, alloc
+    ensures match result {
+        Ok(i) => i.at == 0,
+        Err(_) => true,
+    };
+
+example read_input() == Ok(Input { data: [], at: 0 });
+example read_input() != Ok(Input { data: [65], at: 1 });
+
+/// Whether every byte was taken.
+pub fn at_end(i: &Input) -> bool
+    ensures result == (i.at >= i.data.len());
+
+example at_end(Input { data: [], at: 0 }) == true;
+example at_end(Input { data: [1], at: 0 }) != true;
+
+pub struct Request {
+    pub which: usize,
+    pub counts: Vec<Vec<usize>>,
+    pub numbers: Vec<Vec<f64>>,
+    pub texts: Vec<Vec<u8>>,
+}
+
+/// The next request. Bytes beyond the end count as 0.
+pub fn take_request(i: &mut Input) -> Result<Request, Error>
+    uses alloc;
+
+/// A count or a number of the first list of a request, 0 for one that it does not have.
+pub fn count_of(r: &Request, i: usize) -> usize;
+pub fn number_of(r: &Request, i: usize) -> f64;
+
+/// A list or a text of a request, empty for one that it does not have.
+pub fn counts_of(r: &Request, i: usize) -> Result<Vec<usize>, Error>
+    uses alloc;
+pub fn numbers_of(r: &Request, i: usize) -> Result<Vec<f64>, Error>
+    uses alloc;
+pub fn text_of(r: &Request, i: usize) -> Result<Vec<u8>, Error>
+    uses alloc;
+
+/// The texts from `first` on.
+pub fn texts_from(r: &Request, first: usize) -> Result<Vec<Vec<u8>>, Error>
+    uses alloc;
+
+/// The theme by its number: a column, a page, a talk, and the same in greys from 3 on. Sides that are positive numbers
+/// replace its own.
+pub fn theme_of(k: usize, width: f64, height: f64) -> Theme;
+
+/// A colour map by its place in the list of `Map`.
+pub fn map_of(k: usize) -> Map
+    ensures k % 7 == 0 ==> result == Map::Lagoon;
+
+example map_of(7) == Map::Lagoon;
+example map_of(0) != Map::Ember;
+
+/// The fonts in the texts of a request, as one family that takes the place of Helvetica.
+pub fn fonts_of(r: &Request) -> Result<Vec<Loaded>, Error>
+    uses alloc;
+
+/// One field each.
+pub fn show_error(b: &mut Buffer, e: Error)
+    uses alloc
+    ensures b.data.len() >= old(b).data.len();
+
+example show_error(
+    Buffer { data: [], full: false } => Buffer {
+        data: [101, 114, 114, 111, 114, 58, 115, 104, 97, 112, 101, 124],
+        full: false,
+    },
+    Error::Shape,
+);
+example show_error(
+    Buffer { data: [65], full: false } => Buffer { data: [], full: false },
+    Error::Shape,
+) forbids ();
+
+pub fn show_numbers(b: &mut Buffer, name: &[u8], v: &[f64])
+    uses alloc;
+pub fn show_counts(b: &mut Buffer, name: &[u8], v: &[usize])
+    uses alloc
+    ensures b.data.len() >= old(b).data.len();
+
+example show_counts(
+    Buffer { data: [], full: false } => Buffer { data: [110, 58, 53, 44, 124], full: false },
+    "n",
+    [5],
+);
+example show_counts(
+    Buffer { data: [65], full: false } => Buffer { data: [], full: false },
+    "n",
+    [5],
+) forbids ();
+
+/// The size of the page, the lists of names that are missing, cut or smaller, whether an axis has no name for want of room, and the role, the owner and the box of every text. If `files`, also
+/// the diagram as SVG, PDF and EPS in hexadecimal digits, each after the number of losses that its writer names.
+pub fn show_sheet(b: &mut Buffer, s: &Sheet, fonts: &[Loaded], files: bool)
+    uses alloc;
+
+/// Print the text with a line break.
+pub fn print_line(b: Buffer) -> Result<(), Error>
+    uses io, alloc
+    ensures b.full ==> is_err(result);
+
+example print_line(Buffer { data: [65], full: false }) == Ok(());
+example print_line(Buffer { data: [65], full: true }) != Ok(());

@@ -1,0 +1,103 @@
+use learn_minimize_big_int::shl;
+use learn_minimize_big_shared::{lost, many};
+use learn_minimize_big_solve::{damped, nearest, positive};
+
+pub fn system(n: usize) -> Result<System, Halt> {
+    if n > 0xffff {
+        return Err(lost());
+    }
+    let cells = many(n * n, 0BigInt)?;
+    let right = many(n, 0BigInt)?;
+    Ok(System { size: n, cells: cells, right: right })
+}
+
+fn put(v: &mut [BigInt], i: usize, x: BigInt)
+    ensures v.len() == old(v).len()
+{
+    if i < v.len() {
+        v[i] = x;
+    }
+}
+
+pub fn cell(s: &System, i: usize, j: usize) -> BigInt {
+    if i >= s.size || j >= s.size {
+        return 0;
+    }
+    let k: usize = i *% s.size +% j;
+    if k < s.cells.len() { s.cells[k] } else { 0 }
+}
+
+pub fn place_cell(s: &mut System, i: usize, j: usize, x: BigInt) {
+    if i < s.size && j < s.size {
+        put(&mut s.cells, i *% s.size +% j, x);
+    }
+}
+
+pub fn couple(s: &mut System, i: usize, j: usize, x: BigInt) {
+    place_cell(&mut s, i, j, x);
+    place_cell(&mut s, j, i, x);
+}
+
+pub fn stretch(s: &mut System, i: usize, factor: BigInt) {
+    for j in 0..s.size
+        invariant s.size == old(s).size && s.right@ == old(s).right@
+    {
+        let x: BigInt = cell(&s, i, j) * factor;
+        place_cell(&mut s, i, j, x);
+    }
+}
+
+pub fn demand(s: &mut System, i: usize, x: BigInt) {
+    put(&mut s.right, i, x);
+}
+
+fn grow(v: &mut [BigInt], k: u64)
+    ensures v.len() == old(v).len()
+{
+    for i in 0..v.len()
+        invariant v.len() == old(v).len()
+    {
+        v[i] = shl(v[i], k);
+    }
+}
+
+pub fn refine(s: &mut System, k: u64) {
+    grow(&mut s.right, k);
+}
+
+/// The product, for numbers of equations that a system can have.
+fn square(n: usize) -> Option<usize>
+    ensures match result {
+        Some(p) => p == n * n,
+        None => true,
+    }
+{
+    if n <= 0xffff { Some(n * n) } else { None }
+}
+
+pub fn exact(s: &System) -> Result<Option<Solution>, Halt> {
+    if let Some(p) = square(s.right.len()) {
+        if s.cells.len() == p {
+            return positive(&s.cells, &s.right);
+        }
+    }
+    Err(lost())
+}
+
+pub fn near(s: &System, definite: bool) -> Result<Option<Vec<BigInt>>, Halt> {
+    if let Some(p) = square(s.right.len()) {
+        if s.cells.len() == p {
+            return nearest(&s.cells, &s.right, definite);
+        }
+    }
+    Err(lost())
+}
+
+pub fn soften(s: &System) -> Result<Option<Vec<BigInt>>, Halt> {
+    if let Some(p) = square(s.right.len()) {
+        if s.cells.len() == p {
+            return damped(&s.cells, &s.right);
+        }
+    }
+    Err(lost())
+}

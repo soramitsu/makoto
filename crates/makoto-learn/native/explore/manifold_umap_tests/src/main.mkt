@@ -1,0 +1,532 @@
+// Checks of `ml_manifold_umap`: the curve, the memberships, the descent and whole maps.
+//
+// With a directory as argument 1 the program runs all checks and writes tables to `tables.txt`
+// there, which `verify.py` computes again. Without an argument it prints the small tables only,
+// which `verify.py` asks of the interpreter. `bench.py` passes `-` and a task.
+
+mod ml_arrange;
+mod ml_atrig;
+mod ml_bidiagonal;
+mod ml_buffer;
+mod ml_check;
+mod ml_cholesky;
+mod ml_cholesky_pivoted;
+mod ml_condition;
+mod ml_draw;
+mod ml_eigen;
+mod ml_error;
+mod ml_exp;
+mod ml_files;
+mod ml_hyper;
+mod ml_jacobi;
+mod ml_least_squares;
+mod ml_linalg;
+mod ml_log;
+mod ml_lu;
+mod ml_manifold;
+mod ml_manifold_curve;
+mod ml_manifold_fuzzy;
+mod ml_manifold_graph;
+mod ml_manifold_isomap;
+mod ml_manifold_judge;
+mod ml_manifold_lanczos;
+mod ml_manifold_laplacian;
+mod ml_manifold_links;
+mod ml_manifold_paths;
+mod ml_manifold_samples;
+mod ml_manifold_scores;
+mod ml_manifold_shepard;
+mod ml_manifold_spectrum;
+mod ml_manifold_text;
+mod ml_manifold_umap;
+mod ml_manifold_umap_steps;
+mod ml_matrix;
+mod ml_matrix_cells;
+mod ml_matrix_columns;
+mod ml_matrix_gram;
+mod ml_matrix_parts;
+mod ml_matrix_product;
+mod ml_matrix_triangular;
+mod ml_neighbors;
+mod ml_neighbors_ball;
+mod ml_neighbors_box;
+mod ml_neighbors_graph;
+mod ml_neighbors_grow;
+mod ml_neighbors_heap;
+mod ml_neighbors_kernel;
+mod ml_neighbors_metric;
+mod ml_neighbors_pairs;
+mod ml_neighbors_scan;
+mod ml_neighbors_search;
+mod ml_neighbors_select;
+mod ml_neighbors_store;
+mod ml_neighbors_tree;
+mod ml_neighbors_walk;
+mod ml_pow;
+mod ml_qr;
+mod ml_qr_pivot;
+mod ml_random;
+mod ml_real;
+mod ml_reflect;
+mod ml_rotate;
+mod ml_set;
+mod ml_sort;
+mod ml_stats;
+mod ml_stats_columns;
+mod ml_stats_means;
+mod ml_stats_moments;
+mod ml_stats_order;
+mod ml_stats_quantile;
+mod ml_stats_rank;
+mod ml_stats_robust;
+mod ml_stats_sums;
+mod ml_stats_weighted;
+mod ml_sum;
+mod ml_svd;
+mod ml_svd_top;
+mod ml_text;
+mod ml_tridiagonal;
+mod ml_trig;
+mod ml_unfold;
+mod ml_vec;
+mod ml_vector;
+
+use ml_buffer::Buffer;
+use ml_check::Report;
+use ml_error::{Error, status};
+use ml_files::{argument, write_file};
+use ml_manifold::random;
+use ml_manifold_curve::curve;
+use ml_manifold_fuzzy::fuzzy;
+use ml_manifold_judge::{alike, eighths};
+use ml_manifold_samples::{circle, clusters, roll};
+use ml_manifold_scores::faithfulness;
+use ml_manifold_text::{counts, floats, same};
+use ml_manifold_umap::{Begin, Umap, UmapConfig, umap, umap_default};
+use ml_manifold_umap_steps::{Plan, cross_entropy, descend, sampled_loss};
+use ml_matrix::{Matrix, constant, copied, zeros};
+use ml_neighbors::{Links, Method, build, nearest_own};
+use ml_neighbors_metric::Metric;
+use ml_random::{Rng, seeded};
+use ml_real::NAN;
+use ml_text::parse_uint;
+
+fn main() -> u8
+    uses io, env, fs, alloc
+{
+    let mut r = Report::new();
+    let done = match argument(1) {
+        Ok(a) => { if ml_text::equal(&a, "-") { bench() } else { all(&mut r, &a) } }
+        Err(e) => match e {
+            Error::Io(code) => if code == -2 { small() } else { Err(e) },
+            _ => Err(e),
+        },
+    };
+    match done {
+        Ok(_) => r.finish(),
+        Err(e) => {
+            print_str("stopped by an error, status ");
+            print_uint(status(e) as u64);
+            println();
+            status(e)
+        }
+    }
+}
+
+/// The small tables, for the interpreter.
+fn small() -> Result<(), Error>
+    uses io, alloc
+{
+    let mut b = Buffer::new();
+    small_tables(&mut b)?;
+    let text = b.finish()?;
+    print_bytes(&text);
+    Ok(())
+}
+
+fn all(r: &mut Report, directory: &[u8]) -> Result<(), Error>
+    uses io, fs, alloc
+{
+    print_str("all checks and tables");
+    println();
+    edges(&mut r)?;
+    refusals(&mut r)?;
+    clouds(&mut r)?;
+    surfaces(&mut r)?;
+    repeats(&mut r)?;
+    let mut b = Buffer::new();
+    small_tables(&mut b)?;
+    large_tables(&mut b)?;
+    let text = b.finish()?;
+    let mut path = ml_vec::copied(&directory)?;
+    ml_vec::extend(&mut path, "/tables.txt")?;
+    let _n = write_file(&path, &text)?;
+    Ok(())
+}
+
+// Tables
+
+fn curve_case(b: &mut Buffer, closest: f64, spread: f64) -> Result<(), Error>
+    uses alloc
+{
+    let c = curve(closest, spread)?;
+    let shape = [if c.converged { 1usize } else { 0 }];
+    counts(&mut b, "curve", &shape);
+    let whole = [closest, spread, c.a, c.b, c.misfit];
+    floats(&mut b, "fit", &whole);
+    Ok(())
+}
+
+/// Memberships of rows of multiples of 1/8. `repeat` gives all rows twice.
+fn fuzzy_case(
+    b: &mut Buffer,
+    seed: u64,
+    n: usize,
+    d: usize,
+    k: usize,
+    connectivity: usize,
+    repeat: bool,
+) -> Result<(), Error>
+    uses alloc
+{
+    let mut g = seeded(seed);
+    let first = eighths(n, d, &mut g)?;
+    let x = if repeat { ml_matrix_parts::stack(&first, &first) } else { copied(&first) }?;
+    let plain = Metric::Euclidean;
+    let ix = build(&x, &plain, Method::Brute)?;
+    let near = nearest_own(&ix, k, false)?;
+    let f = fuzzy(&near, connectivity)?;
+    let shape = [x.rows, d, near.k, connectivity, f.unmatched];
+    counts(&mut b, "fuzzy", &shape);
+    floats(&mut b, "x", &x.data);
+    floats(&mut b, "rho", &f.rho);
+    floats(&mut b, "sigma", &f.sigma);
+    write_graph(&mut b, &f.graph);
+    Ok(())
+}
+
+fn write_graph(b: &mut Buffer, g: &Links)
+    uses alloc
+{
+    counts(&mut b, "offsets", &g.offsets);
+    counts(&mut b, "indices", &g.indices);
+    floats(&mut b, "weights", &g.distances);
+}
+
+/// The places after some numbers of epochs, of 200 in all, and the next number of the generator.
+fn course_case(b: &mut Buffer, seed: u64, n: usize, dims: usize, ends: &[usize]) -> Result<
+    (),
+    Error,
+>
+    uses alloc
+{
+    let mut g = seeded(seed);
+    let s = clusters(n, 3, 4, 4.0, &mut g)?;
+    let y = random(n, dims, 3.0, &mut g)?;
+    let plain = Metric::Euclidean;
+    let ix = build(&s.x, &plain, Method::Brute)?;
+    let near = nearest_own(&ix, 6, false)?;
+    let f = fuzzy(&near, 1)?;
+    let c = curve(0.1, 1.0)?;
+    let plan = Plan { a: c.a, b: c.b, rate: 1.0, strength: 1.0, negatives: 5, epochs: 200 };
+    let shape = [n, dims, seed as usize, ends.len()];
+    counts(&mut b, "course", &shape);
+    let settings = [
+        c.a,
+        c.b,
+        sampled_loss(&y.data, n, dims, &f.graph, plan)?,
+        cross_entropy(&y.data, n, dims, &f.graph, plan)?,
+    ];
+    floats(&mut b, "settings", &settings);
+    write_graph(&mut b, &f.graph);
+    floats(&mut b, "y", &y.data);
+    counts(&mut b, "ends", &ends);
+    for t in 0..ends.len() {
+        let mut places = copied(&y)?;
+        let mut h = seeded(seed +% 1);
+        descend(&mut places.data, n, dims, &f.graph, plan, 0, ends[t], &mut h);
+        floats(&mut b, "places", &places.data);
+        let next = ml_random::next(&mut h);
+        let after = [(next >> 32) as usize, (next & 0xffffffff) as usize];
+        counts(&mut b, "next", &after);
+        let losses = [
+            sampled_loss(&places.data, n, dims, &f.graph, plan)?,
+            cross_entropy(&places.data, n, dims, &f.graph, plan)?,
+        ];
+        floats(&mut b, "losses", &losses);
+    }
+    Ok(())
+}
+
+fn small_tables(b: &mut Buffer) -> Result<(), Error>
+    uses alloc
+{
+    curve_case(&mut b, 0.1, 1.0)?;
+    fuzzy_case(&mut b, 1, 9, 3, 4, 1, false)?;
+    let few = [1usize, 4];
+    course_case(&mut b, 2, 9, 2, &few)
+}
+
+fn large_tables(b: &mut Buffer) -> Result<(), Error>
+    uses alloc
+{
+    curve_case(&mut b, 0.0, 1.0)?;
+    curve_case(&mut b, 0.001, 1.0)?;
+    curve_case(&mut b, 0.25, 1.0)?;
+    curve_case(&mut b, 0.5, 1.0)?;
+    curve_case(&mut b, 0.99, 1.0)?;
+    curve_case(&mut b, 0.1, 2.0)?;
+    curve_case(&mut b, 0.5, 0.25)?;
+    for t in 0..12usize {
+        fuzzy_case(
+            &mut b,
+            100 +% (t as u64),
+            2 +% 5 *% t,
+            1 +% t % 4,
+            2 +% t % 9,
+            1 +% t % 3,
+            t % 5 == 4,
+        )?;
+    }
+    let ends = [1usize, 2, 3, 5, 10, 20, 50, 100, 200];
+    course_case(&mut b, 200, 60, 2, &ends)?;
+    let few = [1usize, 5];
+    course_case(&mut b, 201, 31, 1, &few)?;
+    course_case(&mut b, 202, 31, 3, &few)
+}
+
+// Checks
+
+fn failed<T>(outcome: &Result<T, Error>, code: u8) -> bool {
+    match outcome {
+        Ok(_) => false,
+        Err(e) => status(e) == code,
+    }
+}
+
+/// Check that `value` is at most `bound`, and print it when it is not.
+fn at_most(r: &mut Report, name: &[u8], value: f64, bound: f64)
+    uses io
+{
+    if !(value <= bound) {
+        print_str("value in 10^-12: ");
+        print_uint((value * 1000000000000.0) as% u64);
+        println();
+    }
+    r.expect(&name, value <= bound);
+}
+
+fn millionths(v: f64)
+    uses io
+{
+    print_str(" ");
+    print_uint((v * 1000000.0 + 0.5) as% u64);
+}
+
+fn edges(r: &mut Report) -> Result<(), Error>
+    uses io, alloc
+{
+    let mut g = seeded(20);
+    let c = umap_default();
+    let none = zeros(0, 3)?;
+    let m = umap(&none, &c, &mut g)?;
+    r.expect("no rows", m.embedding.points.rows == 0 && m.embedding.points.cols == 2);
+    let one = eighths(1, 3, &mut g)?;
+    let m = umap(&one, &c, &mut g)?;
+    let y = copied(&m.embedding.points)?;
+    r.expect("one row", y.data.len() == 2 && y.data[0] == 0.0 && y.data[1] == 0.0);
+    for n in 2..8usize {
+        let few = eighths(n, 3, &mut g)?;
+        let m = umap(&few, &c, &mut g)?;
+        // With all others as neighbours the graph is connected.
+        r.expect("few rows", m.embedding.points.rows == n && m.parts == 1);
+        r.expect("the start for few rows", m.spectral == (n > 3));
+    }
+    let equal = constant(40, 3, 0.5)?;
+    let m = umap(&equal, &c, &mut g)?;
+    r.expect("equal rows", m.embedding.points.rows == 40 && m.unmatched == 40);
+    let s = eighths(40, 3, &mut g)?;
+    let twice = ml_matrix_parts::stack(&s, &s)?;
+    let m = umap(&twice, &c, &mut g)?;
+    // A twin, two nearest rows and another one at their distance are more than log2 15.
+    r.expect("repeated rows", m.embedding.points.rows == 80 && m.unmatched < 40);
+    Ok(())
+}
+
+fn refusals(r: &mut Report) -> Result<(), Error>
+    uses io, alloc
+{
+    let mut g = seeded(21);
+    let x = eighths(9, 3, &mut g)?;
+    let mut bad = copied(&x)?;
+    poke(&mut bad.data, 4, NAN);
+    let c = umap_default();
+    let outcome = umap(&bad, &c, &mut g);
+    let refused = failed(&outcome, 6);
+    r.expect("a NaN", refused);
+    let mut c = umap_default();
+    c.neighbours = 1;
+    let outcome = umap(&x, &c, &mut g);
+    let refused = failed(&outcome, 6);
+    r.expect("one neighbour", refused);
+    let mut c = umap_default();
+    c.closest = -0.1;
+    let outcome = umap(&x, &c, &mut g);
+    let refused = failed(&outcome, 6);
+    r.expect("a negative distance", refused);
+    let mut c = umap_default();
+    c.spread = 0.0;
+    let outcome = umap(&x, &c, &mut g);
+    let refused = failed(&outcome, 6);
+    r.expect("no spread", refused);
+    let mut c = umap_default();
+    c.dims = 0;
+    let outcome = umap(&x, &c, &mut g);
+    let refused = failed(&outcome, 6);
+    r.expect("no axes", refused);
+    let mut c = umap_default();
+    c.start = Begin::Given(zeros(4, 2)?);
+    let outcome = umap(&x, &c, &mut g);
+    let refused = failed(&outcome, 5);
+    r.expect("a start of another size", refused);
+    Ok(())
+}
+
+fn poke(v: &mut [f64], i: usize, x: f64)
+    ensures v.len() == old(v).len()
+{
+    if i < v.len() {
+        v[i] = x;
+    }
+}
+
+/// Print a line for the README: trustworthiness, continuity and the share of neighbours kept in
+/// millionths, for 10 neighbours.
+fn judge(name: &[u8], x: &Matrix, m: &Umap) -> Result<f64, Error>
+    uses io, alloc
+{
+    let plain = Metric::Euclidean;
+    let f = faithfulness(&x, &plain, &m.embedding.points, 10)?;
+    print_str("scores ");
+    print_bytes(&name);
+    millionths(f.trustworthiness);
+    millionths(f.continuity);
+    millionths(f.kept);
+    print_str(" moved");
+    millionths(m.moved);
+    print_str(" parts ");
+    print_uint(m.parts as u64);
+    print_str(" loss");
+    if m.embedding.objective.len() > 0 {
+        millionths(m.embedding.objective[0]);
+    }
+    if m.embedding.objective.len() > 1 {
+        millionths(m.embedding.objective[m.embedding.objective.len() - 1]);
+    }
+    println();
+    Ok(f.trustworthiness)
+}
+
+fn clouds(r: &mut Report) -> Result<(), Error>
+    uses io, alloc
+{
+    let mut g = seeded(23);
+    let s = clusters(1000, 5, 10, 6.0, &mut g)?;
+    let mut c = umap_default();
+    let m = umap(&s.x, &c, &mut g)?;
+    let share = alike(&m.embedding.points, &s.label, 10)?;
+    let t = judge("clusters", &s.x, &m)?;
+    at_most(&mut r, "clusters", 1.0 - share, 0.02);
+    r.expect("the scores of the clusters", t > 0.85 && m.unmatched == 0);
+    c.start = Begin::Random;
+    let m = umap(&s.x, &c, &mut g)?;
+    let share = alike(&m.embedding.points, &s.label, 10)?;
+    let _t = judge("clusters from a random start", &s.x, &m)?;
+    at_most(&mut r, "clusters from a random start", 1.0 - share, 0.02);
+    // Without an edge between them the start is another one.
+    let s = clusters(300, 3, 5, 40.0, &mut g)?;
+    let c = umap_default();
+    let m = umap(&s.x, &c, &mut g)?;
+    let share = alike(&m.embedding.points, &s.label, 10)?;
+    let _t = judge("clusters far apart", &s.x, &m)?;
+    r.expect("three parts", m.parts == 3 && !m.spectral && share == 1.0);
+    let steps = m.embedding.objective.len();
+    r.expect("the recorded epochs", steps == 11 && m.embedding.recorded.len() == 11);
+    if steps == 11 {
+        r.expect("a lower loss", m.embedding.objective[10] < m.embedding.objective[0]);
+    }
+    Ok(())
+}
+
+fn surfaces(r: &mut Report) -> Result<(), Error>
+    uses io, alloc
+{
+    let mut g = seeded(24);
+    let s = roll(1000, &mut g)?;
+    let c = umap_default();
+    let m = umap(&s.x, &c, &mut g)?;
+    let t = judge("roll", &s.x, &m)?;
+    r.expect("a roll", t > 0.97 && m.spectral);
+    let s = circle(300, &mut g)?;
+    let m = umap(&s.x, &c, &mut g)?;
+    let t = judge("circle", &s.x, &m)?;
+    r.expect("a circle", t > 0.99);
+    Ok(())
+}
+
+fn repeats(r: &mut Report) -> Result<(), Error>
+    uses io, alloc
+{
+    let mut g = seeded(25);
+    let s = clusters(300, 3, 6, 5.0, &mut g)?;
+    let c = umap_default();
+    let mut g1 = seeded(26);
+    let mut g2 = seeded(26);
+    let mut g3 = seeded(27);
+    let a = umap(&s.x, &c, &mut g1)?;
+    let b = umap(&s.x, &c, &mut g2)?;
+    let other = umap(&s.x, &c, &mut g3)?;
+    r.expect("the same seed", same(&a.embedding.points.data, &b.embedding.points.data));
+    let level = in_step(&mut g1, &mut g2);
+    r.expect("the same generator", level);
+    r.expect("another seed", !same(&a.embedding.points.data, &other.embedding.points.data));
+    Ok(())
+}
+
+fn in_step(a: &mut Rng, b: &mut Rng) -> bool {
+    let x = ml_random::next(&mut a);
+    let y = ml_random::next(&mut b);
+    x == y
+}
+
+// Timing
+
+fn number(i: usize) -> Result<usize, Error>
+    uses env, alloc
+{
+    let a = argument(i)?;
+    let n = parse_uint(&a)?;
+    Ok(n as usize)
+}
+
+/// `- WORK ROWS EPOCHS`: 5 clusters in 10 dimensions, and with 1 their map.
+fn bench() -> Result<(), Error>
+    uses io, env, alloc
+{
+    let work = number(2)?;
+    let n = number(3)?;
+    let mut g = seeded(1);
+    let s = clusters(n, 5, 10, 6.0, &mut g)?;
+    let mut c = umap_default();
+    c.epochs = number(4)?;
+    c.every = 0;
+    if work == 0 {
+        print_uint(s.x.rows as u64);
+    } else {
+        let m = umap(&s.x, &c, &mut g)?;
+        print_uint(m.entries as u64);
+        millionths(m.moved);
+    }
+    println();
+    Ok(())
+}

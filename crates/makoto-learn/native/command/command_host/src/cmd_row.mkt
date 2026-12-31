@@ -1,0 +1,65 @@
+pub fn put_integer(b: &mut Buffer, x: i64, size: usize) {
+    let mut left = x as% u64;
+    for i in 0..size
+        invariant b.data.len() >= old(b).data.len()
+    {
+        b.byte((left & 255) as u8);
+        left = left >> 8;
+    }
+}
+
+/// The unsigned number in `size` bytes from `at` on.
+fn word(s: &[u8], at: usize, size: usize) -> u64
+    ensures at >= s.len() ==> result == 0
+{
+    let n: usize = s.len();
+    if at >= n || size > n - at {
+        return 0;
+    }
+    let mut value: u64 = 0;
+    for i in 0..size
+        invariant at < n && size <= n - at && n == s.len()
+    {
+        value = (value <<% 8) | (s[at + (size - 1 - i)] as u64);
+    }
+    value
+}
+
+pub fn integer(s: &[u8], at: usize, size: usize, signed: bool) -> i64 {
+    let value = word(&s, at, size);
+    if at >= s.len() || !signed || size == 0 || size >= 8 {
+        return value as% i64;
+    }
+    // Move the sign to the top and back.
+    let unused = (64 - 8 * size) as u32;
+    ((value <<% unused) as% i64) >> unused
+}
+
+pub fn outcome(s: &[u8], from: usize, size: usize) -> Option<Outcome> {
+    let n: usize = s.len();
+    if from >= n {
+        return None;
+    }
+    let left = n - from;
+    if s[from] == 0 && left >= 9 && size <= left - 9 {
+        let start = from + 9;
+        let steps = word(&s, from + 1, 8);
+        return Some(Outcome {
+            clean: true,
+            steps: steps,
+            at: Span { start: start, end: start + size },
+        });
+    }
+    if s[from] == 2 && left >= 5 {
+        let length = word(&s, from + 1, 4) as usize;
+        if length <= left - 5 {
+            let start = from + 5;
+            return Some(Outcome {
+                clean: false,
+                steps: 0,
+                at: Span { start: start, end: start + length },
+            });
+        }
+    }
+    None
+}

@@ -1,0 +1,293 @@
+use ml_error::Error;
+use ml_plot_model::{Kind, Mark};
+use ml_vec::copied;
+
+impl Figure {
+    /// Whether the open series has no mark yet.
+    fn begins(&self) -> Option<usize> {
+        if self.before == self.marks.len() { self.open } else { None }
+    }
+
+    /// The number of the last mark. Without one that is a failure.
+    fn last(&mut self) -> usize {
+        let n = self.marks.len();
+        if n == 0 {
+            self.failed(Error::Domain);
+            return 0;
+        }
+        n - 1
+    }
+
+    pub fn color(&mut self, color: Rgba) {
+        let whole = self.begins();
+        if let Some(i) = whole {
+            if i < self.series.len() {
+                self.series[i].color = Some(color);
+            }
+            return;
+        }
+        let i = self.last();
+        if i < self.marks.len() {
+            self.marks[i].look.color = Some(color);
+        }
+    }
+
+    pub fn marker(&mut self, marker: Marker) {
+        let whole = self.begins();
+        if let Some(i) = whole {
+            if i < self.series.len() {
+                self.series[i].marker = Some(marker);
+            }
+            return;
+        }
+        let i = self.last();
+        if i < self.marks.len() {
+            self.marks[i].look.marker = Some(marker);
+        }
+    }
+
+    pub fn dash(&mut self, pattern: Pattern) {
+        let whole = self.begins();
+        if let Some(i) = whole {
+            if i < self.series.len() {
+                self.series[i].pattern = Some(pattern);
+            }
+            return;
+        }
+        let i = self.last();
+        if i < self.marks.len() {
+            self.marks[i].look.pattern = Some(pattern);
+        }
+    }
+
+    pub fn fade(&mut self, weight: f64) {
+        if !(weight >= 0.0 && weight <= 1e4) {
+            self.failed(Error::Domain);
+            return;
+        }
+        let i = self.last();
+        if i < self.marks.len() {
+            self.marks[i].look.weight = Some(weight);
+        }
+    }
+
+    pub fn width(&mut self, points: f64) {
+        if !(points >= 0.0 && points <= 1e4) {
+            self.failed(Error::Domain);
+            return;
+        }
+        let i = self.last();
+        if i < self.marks.len() {
+            self.marks[i].look.width = Some(points);
+        }
+    }
+
+    pub fn size(&mut self, points: f64) {
+        if !(points >= 0.0 && points <= 1e4) {
+            self.failed(Error::Domain);
+            return;
+        }
+        let i = self.last();
+        if i < self.marks.len() {
+            self.marks[i].look.size = Some(points);
+        }
+    }
+
+    pub fn hollow(&mut self) {
+        let i = self.last();
+        if i < self.marks.len() {
+            self.marks[i].look.hollow = true;
+        }
+    }
+
+    pub fn front(&mut self) {
+        let i = self.last();
+        if i < self.marks.len() {
+            self.marks[i].look.front = true;
+        }
+    }
+
+    pub fn mapped(&mut self) {
+        let i = self.last();
+        if i < self.marks.len() {
+            self.marks[i].look.mapped = true;
+        }
+    }
+
+    pub fn map_reversed(&mut self) {
+        let i = self.last();
+        if i < self.marks.len() {
+            self.marks[i].look.backwards = true;
+        }
+    }
+
+    pub fn sizes(&mut self, sizes: &[f64]) {
+        let i = self.last();
+        if i >= self.marks.len() {
+            return;
+        }
+        if self.marks[i].kind != Kind::Scatter || self.marks[i].x.len() != sizes.len() {
+            self.failed(Error::Shape);
+            return;
+        }
+        let done = copied(&sizes);
+        match done {
+            Ok(v) => {
+                self.marks[i].u = v;
+            }
+            Err(e) => self.failed(e),
+        }
+    }
+
+    pub fn values(&mut self, values: &[f64]) {
+        let i = self.last();
+        if i >= self.marks.len() {
+            return;
+        }
+        if self.marks[i].kind != Kind::Scatter || self.marks[i].x.len() != values.len() {
+            self.failed(Error::Shape);
+            return;
+        }
+        let done = copied(&values);
+        match done {
+            Ok(v) => {
+                self.marks[i].z = v;
+            }
+            Err(e) => self.failed(e),
+        }
+    }
+
+    pub fn map(&mut self, map: Map) {
+        let i = self.last();
+        if i < self.marks.len() {
+            self.marks[i].look.map = map;
+        }
+    }
+
+    pub fn map_scale(&mut self, scale: Scale) {
+        let i = self.last();
+        if i < self.marks.len() {
+            self.marks[i].look.scale = scale;
+        }
+    }
+
+    pub fn map_range(&mut self, low: f64, high: f64) {
+        if !(low < high) {
+            self.failed(Error::Domain);
+            return;
+        }
+        let i = self.last();
+        if i < self.marks.len() {
+            self.marks[i].look.low = Some(low);
+            self.marks[i].look.high = Some(high);
+        }
+    }
+
+    pub fn stack(&mut self) {
+        let i = self.last();
+        if i >= self.marks.len() || self.marks[i].kind != Kind::Bars {
+            self.failed(Error::Domain);
+            return;
+        }
+        let done = piled(&mut self.marks, i);
+        if !done {
+            self.failed(Error::Domain);
+        }
+    }
+}
+
+/// Raise the bars of mark `i` onto those below. False if there are none, or no memory.
+fn piled(marks: &mut [Mark], i: usize) -> bool
+    uses alloc
+{
+    if i >= marks.len() || marks[i].stacked {
+        return false;
+    }
+    let below = beneath(&marks, i);
+    if below >= i {
+        return false;
+    }
+    let mut from: Vec<f64> = vec_new();
+    let mut to: Vec<f64> = vec_new();
+    let n = marks[i].x.len();
+    for k in 0..n {
+        let x = number(&marks[i].x, k);
+        let y = number(&marks[i].y, k);
+        let base = top(&marks, i, x, y < 0.0);
+        let a = ml_vec::push(&mut from, base);
+        let b = ml_vec::push(&mut to, base + y);
+        if let Err(_) = a {
+            return false;
+        }
+        if let Err(_) = b {
+            return false;
+        }
+    }
+    lift(&mut marks, i, from, to);
+    if below < marks.len() {
+        let first = marks[below].stacked;
+        if !first {
+            marks[below].stacked = true;
+            marks[below].cols = 1;
+        }
+    }
+    true
+}
+
+fn lift(marks: &mut [Mark], i: usize, from: Vec<f64>, to: Vec<f64>) {
+    if i < marks.len() {
+        marks[i].u = from;
+        marks[i].y = to;
+        marks[i].stacked = true;
+    }
+}
+
+fn number(xs: &[f64], i: usize) -> f64 {
+    if i < xs.len() { xs[i] } else { 0.0 / 0.0 }
+}
+
+/// The last mark of bars before mark `i` in its panel, or `i`.
+fn beneath(marks: &[Mark], i: usize) -> usize {
+    if i >= marks.len() {
+        return i;
+    }
+    for back in 0..i {
+        let k: usize = i - 1 - back;
+        if marks[k].kind == Kind::Bars && marks[k].panel == marks[i].panel {
+            return k;
+        }
+    }
+    i
+}
+
+/// The end of the stack at the position `x` that mark `i` stands on: its top, or its lower end for
+/// bars that hang.
+fn top(marks: &[Mark], i: usize, x: f64, hanging: bool) -> f64 {
+    let mut end: f64 = 0.0;
+    if i >= marks.len() {
+        return end;
+    }
+    let mut going = true;
+    for back in 0..i {
+        let k: usize = i - 1 - back;
+        if going && marks[k].kind == Kind::Bars && marks[k].panel == marks[i].panel {
+            let y = reached(&marks[k].x, &marks[k].y, x);
+            if hanging && y < end || !hanging && y > end {
+                end = y;
+            }
+            // The first of a stack is marked by its `cols`, and stands on nothing.
+            going = marks[k].stacked && marks[k].cols == 0;
+        }
+    }
+    end
+}
+
+/// The end of the bar at `x`.
+fn reached(xs: &[f64], ys: &[f64], x: f64) -> f64 {
+    for i in 0..xs.len() {
+        if xs[i] == x && i < ys.len() {
+            return ys[i];
+        }
+    }
+    0.0
+}

@@ -1,0 +1,264 @@
+use ml_buffer::Buffer;
+use ml_category::{Category, encode};
+use ml_charts_calendar::time_of;
+use ml_charts_data::{levels, numbers};
+use ml_charts_text::{LONGEST, RUN, number, shown};
+use ml_stats_order::sorted;
+use ml_table::Values;
+use ml_texts::{Texts, span};
+use ml_vec::{copied, push};
+
+fn holds(valid: &[bool], i: usize) -> bool {
+    i < valid.len() && valid[i]
+}
+
+/// The time that text `i` names, or a NaN.
+fn time_at(t: &Texts, i: usize) -> f64 {
+    let s = span(&t, i);
+    time_of(&t.bytes[s.start..s.end])
+}
+
+/// Whether the texts of all present rows name times, and there is one.
+fn all_times(t: &Texts, valid: &[bool]) -> bool {
+    let mut any = false;
+    for i in 0..valid.len() {
+        if valid[i] {
+            let x = time_at(&t, i);
+            if x != x {
+                return false;
+            }
+            any = true;
+        }
+    }
+    any
+}
+
+/// Whether all labels that a row has name times, and there is one.
+fn all_labels(k: &Category, valid: &[bool]) -> bool {
+    let mut any = false;
+    for i in 0..k.codes.len() {
+        if holds(&valid, i) {
+            let x = time_at(&k.labels, k.codes[i] as usize);
+            if x != x {
+                return false;
+            }
+            any = true;
+        }
+    }
+    any
+}
+
+pub fn role_of(c: &Column) -> Role {
+    match c.values {
+        Values::Real(_) => Role::Number,
+        Values::Integer(_) => Role::Number,
+        Values::Boolean(_) => Role::Category,
+        Values::Category(k) => if all_labels(&k, &c.valid) { Role::Date } else { Role::Category },
+        Values::Text(t) => if all_times(&t, &c.valid) { Role::Date } else { Role::Category },
+    }
+}
+
+const NONE: f64 = 0.0 / 0.0;
+
+fn real_values(x: &[f64], valid: &[bool]) -> Result<Vec<f64>, Error>
+    uses alloc
+{
+    let mut out: Vec<f64> = vec_new();
+    for i in 0..x.len() {
+        push(&mut out, if holds(&valid, i) { x[i] } else { NONE })?;
+    }
+    Ok(out)
+}
+
+fn integer_values(x: &[i64], valid: &[bool]) -> Result<Vec<f64>, Error>
+    uses alloc
+{
+    let mut out: Vec<f64> = vec_new();
+    for i in 0..x.len() {
+        push(&mut out, if holds(&valid, i) { x[i] as% f64 } else { NONE })?;
+    }
+    Ok(out)
+}
+
+fn truth_values(x: &[bool], valid: &[bool]) -> Result<Vec<f64>, Error>
+    uses alloc
+{
+    let mut out: Vec<f64> = vec_new();
+    for i in 0..x.len() {
+        let own: f64 = if x[i] { 1.0 } else { 0.0 };
+        push(&mut out, if holds(&valid, i) { own } else { NONE })?;
+    }
+    Ok(out)
+}
+
+fn text_times(t: &Texts, valid: &[bool]) -> Result<Vec<f64>, Error>
+    uses alloc
+{
+    let mut out: Vec<f64> = vec_new();
+    for i in 0..valid.len() {
+        push(&mut out, if valid[i] { time_at(&t, i) } else { NONE })?;
+    }
+    Ok(out)
+}
+
+fn label_times(k: &Category, valid: &[bool]) -> Result<Vec<f64>, Error>
+    uses alloc
+{
+    let mut out: Vec<f64> = vec_new();
+    for i in 0..k.codes.len() {
+        let own = if holds(&valid, i) { time_at(&k.labels, k.codes[i] as usize) } else { NONE };
+        push(&mut out, own)?;
+    }
+    Ok(out)
+}
+
+fn values_of(c: &Column) -> Result<Vec<f64>, Error>
+    uses alloc
+{
+    match c.values {
+        Values::Real(x) => real_values(&x, &c.valid),
+        Values::Integer(x) => integer_values(&x, &c.valid),
+        Values::Boolean(x) => truth_values(&x, &c.valid),
+        Values::Category(k) => {
+            if !all_labels(&k, &c.valid) {
+                return Err(Error::Domain);
+            }
+            label_times(&k, &c.valid)
+        }
+        Values::Text(t) => {
+            if !all_times(&t, &c.valid) {
+                return Err(Error::Domain);
+            }
+            text_times(&t, &c.valid)
+        }
+    }
+}
+
+pub fn numbers_of(c: &Column) -> Result<Numbers, Error> {
+    let xs = values_of(&c)?;
+    let name = shown(&c.name, LONGEST, RUN)?;
+    let mut out = numbers(&name, &xs)?;
+    out.dates = match role_of(&c) {
+        Role::Date => true,
+        _ => false,
+    };
+    Ok(out)
+}
+
+/// The levels of a category. A row without a label gets a code that stands for none.
+fn from_category(name: &[u8], k: &Category, valid: &[bool]) -> Result<Levels, Error>
+    uses alloc
+{
+    let n = k.labels.spans.len();
+    let mut names: Vec<Vec<u8>> = vec_new();
+    for j in 0..n {
+        let s = span(&k.labels, j);
+        push(&mut names, shown(&k.labels.bytes[s.start..s.end], LONGEST, RUN)?)?;
+    }
+    let mut codes: Vec<usize> = vec_new();
+    for i in 0..k.codes.len() {
+        push(&mut codes, if holds(&valid, i) { k.codes[i] as usize } else { n })?;
+    }
+    levels(&name, names, &codes)
+}
+
+fn from_truth(name: &[u8], x: &[bool], valid: &[bool]) -> Result<Levels, Error>
+    uses alloc
+{
+    let mut names: Vec<Vec<u8>> = vec_new();
+    push(&mut names, copied::<u8>("false")?)?;
+    push(&mut names, copied::<u8>("true")?)?;
+    let mut codes: Vec<usize> = vec_new();
+    for i in 0..x.len() {
+        let own: usize = if x[i] { 1 } else { 0 };
+        push(&mut codes, if holds(&valid, i) { own } else { 2 })?;
+    }
+    levels(&name, names, &codes)
+}
+
+/// The place of `x` in a rising list that has it.
+fn place_in(xs: &[f64], x: f64) -> usize {
+    let mut low: usize = 0;
+    let mut high = xs.len();
+    for step in 0..64u32 {
+        if low < high {
+            let middle = low + (high - low) / 2;
+            if middle < xs.len() && xs[middle] < x {
+                low = middle +% 1;
+            } else {
+                high = middle;
+            }
+        }
+    }
+    low
+}
+
+fn different(xs: &[f64]) -> Result<Vec<f64>, Error>
+    uses alloc
+{
+    let mut out: Vec<f64> = vec_new();
+    for i in 0..xs.len() {
+        if i == 0 || xs[i] != xs[i - 1] {
+            push(&mut out, xs[i])?;
+        }
+    }
+    Ok(out)
+}
+
+/// Each number as the name of a level.
+fn written(xs: &[f64]) -> Result<Vec<Vec<u8>>, Error>
+    uses alloc
+{
+    let mut names: Vec<Vec<u8>> = vec_new();
+    for j in 0..xs.len() {
+        let mut b = Buffer::new();
+        number(&mut b, xs[j], 6);
+        push(&mut names, b.finish()?)?;
+    }
+    Ok(names)
+}
+
+fn from_numbers(name: &[u8], xs: &[f64]) -> Result<Levels, Error>
+    uses alloc
+{
+    let mut there: Vec<f64> = vec_new();
+    for i in 0..xs.len() {
+        if xs[i] == xs[i] {
+            push(&mut there, xs[i])?;
+        }
+    }
+    let rising = sorted(&there)?;
+    let own = different(&rising)?;
+    let names = written(&own)?;
+    let mut codes: Vec<usize> = vec_new();
+    for i in 0..xs.len() {
+        push(&mut codes, if xs[i] == xs[i] { place_in(&own, xs[i]) } else { own.len() })?;
+    }
+    levels(&name, names, &codes)
+}
+
+pub fn levels_of(c: &Column) -> Result<Levels, Error> {
+    let name = shown(&c.name, LONGEST, RUN)?;
+    match c.values {
+        Values::Category(k) => from_category(&name, &k, &c.valid),
+        Values::Text(t) => {
+            let k = encode(&t, &c.valid)?;
+            from_category(&name, &k, &c.valid)
+        }
+        Values::Boolean(x) => from_truth(&name, &x, &c.valid),
+        _ => {
+            let xs = values_of(&c)?;
+            from_numbers(&name, &xs)
+        }
+    }
+}
+
+pub fn number_columns(t: &Table) -> Result<Vec<Numbers>, Error> {
+    let mut out: Vec<Numbers> = vec_new();
+    for j in 0..t.columns.len() {
+        if let Role::Number = role_of(&t.columns[j]) {
+            push(&mut out, numbers_of(&t.columns[j])?)?;
+        }
+    }
+    Ok(out)
+}

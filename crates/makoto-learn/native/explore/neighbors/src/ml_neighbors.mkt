@@ -1,0 +1,393 @@
+use ml_matrix::{assemble, is_valid};
+use ml_neighbors_grow::grow;
+use ml_neighbors_metric::{copied, prepared, rule_of};
+use ml_neighbors_scan::measure_row;
+use ml_neighbors_search::{Asked, around_all, asked, nearest_all};
+use ml_neighbors_store::{is_stored, pack, unpack};
+use ml_neighbors_tree::{grown, is_grown, no_tree, width_of};
+use ml_real::INFINITY;
+use ml_vec::{filled, identity, product, row_fits};
+
+pub fn choose(points: usize, dims: usize, metric: &Metric) -> Method {
+    if points < 1000 || dims == 0 { Method::Brute } else { Method::KdTree }
+}
+
+/// Whether every index is below `bound`. The searches write rows of the store, which are, and
+/// this pass over the answers gives callers the fact.
+fn all_below(indices: &[usize], bound: usize) -> bool
+    ensures result ==> within(indices@, bound as int)
+{
+    for i in 0..indices.len()
+        invariant forall |j in 0..i| indices[j] < bound
+    {
+        if indices[i] >= bound {
+            return false;
+        }
+    }
+    true
+}
+
+/// Whether an index that arrives without a proof has the sizes of `built`.
+fn is_built(ix: &Index) -> bool
+    ensures result ==> built(ix)
+{
+    is_stored(&ix.store)
+        && is_grown(&ix.tree)
+        && ix.store.dims <= 0x1fffffffffffffff
+        && (ix.tree.nodes == 0 || ix.tree.width == width_of(ix.tree.round, ix.store.dims))
+}
+
+/// Store prepared rows.
+fn stored_rows(points: &Matrix, metric: &Metric) -> Result<Store, Error>
+    uses alloc
+    ensures match result {
+        Ok(s) => stored(s),
+        Err(_) => true,
+    }
+    ensures match result {
+        Ok(s) => s.count == points.rows && s.dims == points.cols,
+        Err(_) => true,
+    }
+{
+    let m = rule_of(&metric, points.cols)?;
+    let rows = prepared(&points, &metric)?;
+    let as_given: [usize; 0] = [];
+    pack(&rows.data, points.rows, points.cols, &as_given, m)
+}
+
+fn measure_table(s: &Store, rows: &[f64], count: usize, dims: usize, out: &mut [f64], width: usize)
+    requires stored(s) && dims == s.dims && rows.len() == count * dims
+    requires out.len() == count * width
+    ensures out.len() == old(out).len()
+{
+    for i in 0..count
+        invariant out.len() == count * width
+    {
+        proof {
+            row_fits(i as int, count as int, dims as int);
+            row_fits(i as int, count as int, width as int);
+        }
+        measure_row(
+            &s,
+            &rows[i * dims..i * dims + dims],
+            0,
+            &mut out[i * width..i * width + width],
+        );
+    }
+}
+
+fn table_of(s: &Store, rows: &[f64], count: usize, dims: usize, width: usize) -> Result<
+    Matrix,
+    Error,
+>
+    uses alloc
+    requires stored(s) && dims == s.dims && rows.len() == count * dims
+    ensures match result {
+        Ok(d) => shaped(d, count as int, width as int),
+        Err(_) => true,
+    }
+{
+    match product(count, width) {
+        Some(n) => {
+            let mut out = filled(n, 0.0)?;
+            measure_table(&s, &rows, count, dims, &mut out, width);
+            Ok(assemble(out, count, width))
+        }
+        None => Err(Error::Limit),
+    }
+}
+
+pub fn distances(x: &Matrix, y: &Matrix, metric: &Metric) -> Result<Matrix, Error> {
+    if x.cols != y.cols {
+        return Err(Error::Shape);
+    }
+    let s = stored_rows(&y, &metric)?;
+    let rows = prepared(&x, &metric)?;
+    table_of(&s, &rows.data, x.rows, x.cols, y.rows)
+}
+
+pub fn distance(x: &[f64], y: &[f64], metric: &Metric) -> Result<f64, Error> {
+    if x.len() != y.len() {
+        return Err(Error::Shape);
+    }
+    let one = assemble(ml_vec::copied(&x)?, 1, x.len());
+    let other = assemble(ml_vec::copied(&y)?, 1, y.len());
+    let d = distances(&one, &other, &metric)?;
+    match ml_matrix::get(&d, 0, 0) {
+        Some(value) => Ok(value),
+        None => Err(Error::Shape),
+    }
+}
+
+pub fn build(points: &Matrix, metric: &Metric, method: Method) -> Result<Index, Error> {
+    match method {
+        Method::Brute => build_flat(&points, &metric),
+        Method::KdTree => build_tree(&points, &metric, method, false),
+        Method::BallTree => build_tree(&points, &metric, method, true),
+    }
+}
+
+/// An index from its parts.
+fn joined(metric: Metric, method: Method, store: Store, tree: Tree) -> Index
+    requires stored(store) && fits(tree, store.dims as int)
+    ensures built(result)
+    ensures result.store.count == store.count && result.store.dims == store.dims
+{
+    Index { metric: metric, method: method, store: store, tree: tree }
+}
+
+fn build_flat(points: &Matrix, metric: &Metric) -> Result<Index, Error>
+    uses alloc
+    ensures match result {
+        Ok(ix) => built(ix),
+        Err(_) => true,
+    }
+    ensures match result {
+        Ok(ix) => ix.store.count == points.rows && ix.store.dims == points.cols,
+        Err(_) => true,
+    }
+{
+    let own = copied(&metric)?;
+    let s = stored_rows(&points, &metric)?;
+    Ok(joined(own, Method::Brute, s, no_tree()))
+}
+
+fn build_tree(points: &Matrix, metric: &Metric, method: Method, round: bool) -> Result<Index, Error>
+    uses alloc
+    ensures match result {
+        Ok(ix) => built(ix),
+        Err(_) => true,
+    }
+    ensures match result {
+        Ok(ix) => ix.store.count == points.rows && ix.store.dims == points.cols,
+        Err(_) => true,
+    }
+{
+    let own = copied(&metric)?;
+    let m = rule_of(&metric, points.cols)?;
+    let rows = prepared(&points, &metric)?;
+    let mut order = identity(points.rows)?;
+    let tree = grow(m, &rows.data, points.rows, points.cols, round, &mut order)?;
+    let s = pack(&rows.data, points.rows, points.cols, &order, m)?;
+    let ix = joined(own, method, s, tree);
+    proof {
+        assert ix.store.count == points.rows && ix.store.dims == points.cols;
+    }
+    Ok(ix)
+}
+
+fn ask(count: usize, rows: Vec<f64>, owner: Vec<usize>, ghost dims: int) -> Asked
+    requires rows.len() == count * dims && owner.len() == count
+    ensures asked(result, count as int, dims)
+{
+    Asked { count: count, rows: rows, owner: owner }
+}
+
+/// The rows of a matrix as queries.
+fn from_outside(ix: &Index, queries: &Matrix) -> Result<Asked, Error>
+    uses alloc
+    ensures match result {
+        Ok(a) => asked(a, queries.rows as int, ix.store.dims as int),
+        Err(_) => true,
+    }
+{
+    if queries.cols != ix.store.dims {
+        return Err(Error::Shape);
+    }
+    let m = prepared(&queries, &ix.metric)?;
+    rows_as_given(m, ix.store.dims)
+}
+
+fn rows_as_given(m: Matrix, dims: usize) -> Result<Asked, Error>
+    uses alloc
+    requires shaped(m, m.rows as int, dims as int)
+    ensures match result {
+        Ok(a) => asked(a, m.rows as int, dims as int),
+        Err(_) => true,
+    }
+{
+    let count = m.rows;
+    let owner = identity(count)?;
+    let mut own = m;
+    let rows = ml_matrix::take(&mut own);
+    Ok(ask(count, rows, owner, dims as int))
+}
+
+fn copy_front(from: &[usize], to: &mut [usize])
+    ensures to.len() == old(to).len()
+{
+    for i in 0..to.len()
+        invariant to.len() == old(to).len()
+    {
+        if i < from.len() {
+            to[i] = from[i];
+        }
+    }
+}
+
+/// The points themselves as queries, in the order in which they are stored. Queries that
+/// follow each other are then close to each other.
+fn from_inside(ix: &Index) -> Result<Asked, Error>
+    uses alloc
+    requires built(ix)
+    ensures match result {
+        Ok(a) => asked(a, ix.store.count as int, ix.store.dims as int),
+        Err(_) => true,
+    }
+{
+    let rows = unpack(&ix.store)?;
+    let mut owner = filled(ix.store.count, 0usize)?;
+    copy_front(&ix.store.order, &mut owner);
+    Ok(ask(ix.store.count, rows, owner, ix.store.dims as int))
+}
+
+/// The answers of a finished search.
+fn answer(rows: usize, k: usize, indices: Vec<usize>, ds: Vec<f64>, points: usize) -> Result<
+    Nearest,
+    Error,
+>
+    requires indices.len() == rows * k && ds.len() == rows * k
+    ensures match result {
+        Ok(r) => answers(r, rows as int, points as int),
+        Err(_) => true,
+    }
+{
+    if !all_below(&indices, points) {
+        return Err(Error::Limit);
+    }
+    let r = Nearest { rows: rows, k: k, indices: indices, distances: ds };
+    proof {
+        assert answers(r, rows as int, points as int);
+    }
+    Ok(r)
+}
+
+/// Answer for the `k` nearest, where every query has at least `k` candidates.
+fn nearest_to(ix: &Index, a: &Asked, k: usize, own: bool) -> Result<Nearest, Error>
+    uses alloc
+    requires built(ix) && asked(a, a.count as int, ix.store.dims as int)
+    ensures match result {
+        Ok(r) => answers(r, a.count as int, ix.store.count as int),
+        Err(_) => true,
+    }
+{
+    match product(a.count, k) {
+        Some(n) => {
+            let mut ds = filled(n, INFINITY)?;
+            let mut rows = filled(n, usize::MAX)?;
+            if k > 0 {
+                let whole = nearest_all(&ix.store, &ix.tree, &a, own, &mut ds, &mut rows, k);
+                if !whole {
+                    return Err(Error::Limit);
+                }
+            }
+            answer(a.count, k, rows, ds, ix.store.count)
+        }
+        None => Err(Error::Limit),
+    }
+}
+
+fn at_most(k: usize, n: usize) -> usize
+    ensures result <= n
+{
+    if k < n { k } else { n }
+}
+
+pub fn nearest(ix: &Index, queries: &Matrix, k: usize) -> Result<Nearest, Error> {
+    if !is_built(&ix) {
+        return Err(Error::Shape);
+    }
+    let a = from_outside(&ix, &queries)?;
+    nearest_to(&ix, &a, at_most(k, ix.store.count), true)
+}
+
+pub fn nearest_own(ix: &Index, k: usize, own: bool) -> Result<Nearest, Error> {
+    if !is_built(&ix) {
+        return Err(Error::Shape);
+    }
+    let a = from_inside(&ix)?;
+    let n = a.count;
+    let most: usize = if own || n == 0 { n } else { n - 1 };
+    nearest_to(&ix, &a, at_most(k, most), own)
+}
+
+/// Whether the offsets of `linked` go up and end within `n` entries.
+fn climbing(offsets: &[usize], n: usize) -> bool
+    ensures result ==> (forall |i in 0..offsets.len() - 1| offsets[i] <= offsets[i + 1])
+    ensures result ==> (forall |i in 0..offsets.len()| offsets[i] <= n)
+{
+    let count = offsets.len();
+    for i in 0..count
+        invariant forall |j in 0..i| offsets[j] <= n
+        invariant forall |j in 0..i - 1| offsets[j] <= offsets[j + 1]
+    {
+        if offsets[i] > n || (i > 0 && offsets[i - 1] > offsets[i]) {
+            return false;
+        }
+    }
+    true
+}
+
+pub fn is_linked(l: &Links, points: usize) -> bool {
+    l.offsets.len() > 0
+        && l.distances.len() == l.indices.len()
+        && all_below(&l.indices, points)
+        && climbing(&l.offsets, l.indices.len())
+}
+
+pub fn link(
+    offsets: Vec<usize>,
+    indices: Vec<usize>,
+    distances: Vec<f64>,
+    rows: usize,
+    points: usize,
+) -> Result<Links, Error> {
+    if offsets.len() == 0 || offsets.len() - 1 != rows || distances.len() != indices.len() {
+        return Err(Error::Shape);
+    }
+    if !all_below(&indices, points) {
+        return Err(Error::Limit);
+    }
+    if !climbing(&offsets, indices.len()) {
+        return Err(Error::Limit);
+    }
+    Ok(Links { offsets: offsets, indices: indices, distances: distances })
+}
+
+fn around_each(ix: &Index, a: &Asked, radius: f64, own: bool) -> Result<Links, Error>
+    uses alloc
+    requires built(ix) && asked(a, a.count as int, ix.store.dims as int)
+    ensures match result {
+        Ok(l) => linked(l, a.count as int, ix.store.count as int),
+        Err(_) => true,
+    }
+{
+    // A NaN fails the comparison.
+    if !(radius >= 0.0) {
+        return Err(Error::Domain);
+    }
+    if a.count == usize::MAX {
+        return Err(Error::Limit);
+    }
+    let mut offsets = filled(a.count + 1, 0usize)?;
+    let mut ds: Vec<f64> = vec_new();
+    let mut rows: Vec<usize> = vec_new();
+    around_all(&ix.store, &ix.tree, &a, own, radius, &mut offsets, &mut ds, &mut rows)?;
+    link(offsets, rows, ds, a.count, ix.store.count)
+}
+
+pub fn around(ix: &Index, queries: &Matrix, radius: f64) -> Result<Links, Error> {
+    if !is_built(&ix) {
+        return Err(Error::Shape);
+    }
+    let a = from_outside(&ix, &queries)?;
+    around_each(&ix, &a, radius, true)
+}
+
+pub fn around_own(ix: &Index, radius: f64, own: bool) -> Result<Links, Error> {
+    if !is_built(&ix) {
+        return Err(Error::Shape);
+    }
+    let a = from_inside(&ix)?;
+    around_each(&ix, &a, radius, own)
+}

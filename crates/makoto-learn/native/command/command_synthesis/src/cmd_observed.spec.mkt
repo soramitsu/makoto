@@ -1,0 +1,67 @@
+use cmd_expression::Signature;
+use cmd_value::Value;
+use ml_error::Error;
+
+// The rows that a function was observed on, as one column for each number and truth value in its
+// parameters. A type that holds anything else has no columns.
+
+/// Columns in one search.
+pub const COLUMNS: usize = 16;
+
+/// One number or truth value inside a parameter.
+pub struct Column {
+    /// How a body names it.
+    pub path: Vec<u8>,
+    /// The name of its type.
+    pub word: Vec<u8>,
+    /// The bits of its type, which is 1 for a truth value.
+    pub bits: u32,
+    /// Its value in every row before the call, as the low bits of a word.
+    pub before: Vec<u64>,
+    /// The same after the call. Empty when the function cannot change it.
+    pub after: Vec<u64>,
+}
+
+pub struct Observed {
+    pub columns: Vec<Column>,
+    /// The results as a column without a path. `None` for a function without a result.
+    pub answer: Option<Column>,
+}
+
+/// The bits of a type with this name, and 0 for a type that is not a number of at most 64 bits or
+/// a truth value.
+pub fn bits(word: &[u8]) -> u32
+    ensures result <= 64;
+
+example bits("i16") == 16;
+example bits("bigint") != 65;
+
+/// Whether a type with this name has negative numbers.
+pub fn negative(word: &[u8]) -> bool
+    ensures word.len() == 0 ==> !result;
+
+example negative("i8") == true;
+example negative("") != true;
+
+/// Read `total` rows. Each has the arguments, then the final values of the parameters that the
+/// function can change, then its result, in the encoding of the host's `rows.rs`. `names` are the
+/// parameters of the body that is written. `None` when a type has no columns, there are more than
+/// `COLUMNS` of them, or the bytes do not fit.
+pub fn observe(s: &Signature, names: &[Vec<u8>], rows: &[u8], total: usize) -> Result<
+    Option<Observed>,
+    Error,
+>
+    uses alloc
+    ensures total == 0
+        ==> match result {
+            Ok(o) => match o {
+                Some(_) => false,
+                None => true,
+            },
+            Err(_) => true,
+        };
+
+example observe(Signature { answer: Value { bytes: [], nodes: [] }, at: 0 }, [], [], 0) == Ok(None);
+example observe(Signature { answer: Value { bytes: [], nodes: [] }, at: 0 }, [], [], 0) != Ok(
+    Some(Observed { columns: [], answer: None }),
+);

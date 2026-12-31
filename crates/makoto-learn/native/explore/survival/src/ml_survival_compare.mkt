@@ -1,0 +1,260 @@
+use ml_exp::exp;
+use ml_infer::{Alternative, Caution, Effect, Reference, blank, check_options, left_out, options};
+use ml_infer_tail::{chi_squared, normal, put};
+use ml_matrix::{from_vec, is_valid};
+use ml_normal::sf_quantile;
+use ml_real::{INFINITY, is_finite, pair_ldexp};
+use ml_sum::{Pair, pair_div, pair_sqrt};
+use ml_survival_quadratic::{along, quadratic};
+use ml_survival_tally::comparison_tally;
+use ml_vec::filled;
+
+fn is_plain(w: Weighting) -> bool {
+    match w {
+        Weighting::LogRank => true,
+        _ => false,
+    }
+}
+
+fn fill_counts(v: &[u64], out: &mut [f64])
+    ensures out.len() == old(out).len()
+{
+    for k in 0..out.len() {
+        if k < v.len() {
+            out[k] = v[k] as% f64;
+        }
+    }
+}
+
+/// The pairs times `2^unit`.
+fn fill_pairs(v: &[Pair], unit: i32, out: &mut [f64])
+    ensures out.len() == old(out).len()
+{
+    for k in 0..out.len() {
+        if k < v.len() {
+            out[k] = if unit == 0 { v[k].hi + v[k].lo } else { pair_ldexp(v[k], unit) };
+        }
+    }
+}
+
+fn is_compared(c: &Comparison, levels: usize) -> bool
+    ensures result == compared(c, levels as int)
+{
+    if c.sizes.len() != levels || c.observed.len() != levels || c.expected.len() != levels {
+        return false;
+    }
+    c.score.len() == levels && is_shaped(&c.covariance, levels)
+}
+
+fn is_shaped(m: &Matrix, levels: usize) -> bool
+    ensures result == shaped(m, levels as int, levels as int)
+{
+    m.rows == levels && m.cols == levels && is_valid(&m)
+}
+
+/// `c` when its lists have a number for each level. This proves in one step what would otherwise
+/// follow from the contracts of everything that made them.
+fn sealed(c: Comparison, levels: usize) -> Result<Comparison, Error>
+    ensures match result {
+        Ok(r) => compared(r, levels as int),
+        Err(_) => true,
+    }
+{
+    if !is_compared(&c, levels) {
+        return Err(Error::Shape);
+    }
+    Ok(c)
+}
+
+fn result_of(t: &Tally, test: Test) -> Result<Comparison, Error>
+    uses alloc
+{
+    let k = t.levels;
+    let mut sizes = filled(k, 0.0)?;
+    let mut observed = filled(k, 0.0)?;
+    let mut expected = filled(k, 0.0)?;
+    let mut score = filled(k, 0.0)?;
+    let mut table = filled(t.covariance.len(), 0.0)?;
+    fill_counts(&t.sizes, &mut sizes);
+    fill_counts(&t.events, &mut observed);
+    fill_pairs(&t.expected, 0, &mut expected);
+    fill_pairs(&t.score, t.unit, &mut score);
+    fill_pairs(&t.covariance, t.unit *% 2, &mut table);
+    let covariance = from_vec(table, k, k)?;
+    Ok(
+        Comparison {
+            test: test,
+            sizes: sizes,
+            observed: observed,
+            expected: expected,
+            score: score,
+            covariance: covariance,
+        },
+    )
+}
+
+/// Cochran's rule for the expected numbers of the levels with observations.
+fn caution(t: &Tally) -> Caution {
+    let mut least = INFINITY;
+    let mut few: usize = 0;
+    let mut all: usize = 0;
+    for k in 0..t.sizes.len() {
+        if t.sizes[k] > 0 && k < t.expected.len() {
+            let e = t.expected[k].hi;
+            all = all +% 1;
+            if e < 5.0 {
+                few = few +% 1;
+            }
+            if e < least {
+                least = e;
+            }
+        }
+    }
+    if least < 1.0 || few > all / 5 { Caution::SmallExpected } else { Caution::Clear }
+}
+
+/// How many levels have observations.
+fn occupied(sizes: &[u64]) -> usize {
+    let mut n: usize = 0;
+    for k in 0..sizes.len() {
+        if sizes[k] > 0 {
+            n = n +% 1;
+        }
+    }
+    n
+}
+
+/// How many rows have a positive weight.
+fn used(s: &Sample) -> usize {
+    if s.weights.len() == 0 {
+        return s.times.len();
+    }
+    let mut n: usize = 0;
+    for i in 0..s.weights.len() {
+        if s.weights[i] > 0.0 {
+            n = n +% 1;
+        }
+    }
+    n
+}
+
+fn common(kind: Kind, o: Options, s: &Sample, t: &Tally) -> Test {
+    let mut r = blank(kind, o);
+    r.first = used(&s);
+    r.groups = occupied(&t.sizes);
+    r.caution = caution(&t);
+    r
+}
+
+/// The estimate `exp(score / variance)` with its interval, for the probability `q` left out in each
+/// tail.
+fn put_ratio(r: &mut Test, score: Pair, variance: Pair, o: Options) {
+    let b = pair_div(score, variance);
+    let middle = b.hi + b.lo;
+    let root = pair_sqrt(variance);
+    let half = sf_quantile(left_out(o)) / (root.hi + root.lo);
+    r.estimate = exp(middle);
+    r.effect = r.estimate;
+    r.effect_kind = Effect::HazardRatio;
+    r.low = match o.alternative {
+        Alternative::Less => 0.0,
+        _ => exp(middle - half),
+    };
+    r.high = match o.alternative {
+        Alternative::Greater => INFINITY,
+        _ => exp(middle + half),
+    };
+}
+
+/// The first level with observations.
+fn leading(sizes: &[u64]) -> usize {
+    for k in 0..sizes.len() {
+        if sizes[k] > 0 {
+            return k;
+        }
+    }
+    sizes.len()
+}
+
+fn first_against_second(r: &mut Test, t: &Tally, o: Options) {
+    let k = leading(&t.sizes);
+    let at = k *% t.levels +% k;
+    if k < t.score.len() && at < t.covariance.len() {
+        put_ratio(&mut r, t.score[k], t.covariance[at], o);
+    }
+}
+
+fn tested(kind: Kind, t: &Tally, s: &Sample, o: Options) -> Result<Test, Error>
+    uses alloc
+{
+    let q = quadratic(&t)?;
+    let mut r = common(kind, o, &s, &t);
+    r.reference = Reference::ChiSquared;
+    r.statistic = q.value.hi + q.value.lo;
+    r.df = q.df as% f64;
+    put(&mut r, chi_squared(q.value, q.df as% f64));
+    Ok(r)
+}
+
+pub fn reported(kind: Kind, t: &Tally, s: &Sample, o: Options) -> Result<Comparison, Error> {
+    check_options(o)?;
+    let r = tested(kind, &t, &s, o)?;
+    result_of(&t, r)
+}
+
+pub fn compare(
+    s: &Sample,
+    codes: &[usize],
+    levels: usize,
+    strata: &[usize],
+    weighting: Weighting,
+    level: f64,
+) -> Result<Comparison, Error> {
+    let mut o = options();
+    o.level = level;
+    check_options(o)?;
+    let t = comparison_tally(&s, &codes, levels, &strata, weighting)?;
+    let plain = is_plain(weighting);
+    let mut r = tested(if plain { Kind::LogRank } else { Kind::WeightedLogRank }, &t, &s, o)?;
+    if plain && r.groups == 2 {
+        first_against_second(&mut r, &t, o);
+    }
+    let c = result_of(&t, r)?;
+    sealed(c, levels)
+}
+
+fn all_finite(xs: &[f64]) -> bool {
+    let mut ok = true;
+    for i in 0..xs.len() {
+        if !is_finite(xs[i]) {
+            ok = false;
+        }
+    }
+    ok
+}
+
+pub fn trend(
+    s: &Sample,
+    codes: &[usize],
+    scores: &[f64],
+    strata: &[usize],
+    weighting: Weighting,
+    o: Options,
+) -> Result<Comparison, Error> {
+    check_options(o)?;
+    if !all_finite(&scores) {
+        return Err(Error::Domain);
+    }
+    let t = comparison_tally(&s, &codes, scores.len(), &strata, weighting)?;
+    let a = along(&t, &scores)?;
+    let mut r = common(Kind::LogRankTrend, o, &s, &t);
+    r.reference = Reference::Normal;
+    let z = pair_div(a.score, pair_sqrt(a.variance));
+    r.statistic = z.hi + z.lo;
+    put(&mut r, normal(z, o.alternative));
+    if is_plain(weighting) {
+        put_ratio(&mut r, a.score, a.variance, o);
+    }
+    let c = result_of(&t, r)?;
+    sealed(c, scores.len())
+}

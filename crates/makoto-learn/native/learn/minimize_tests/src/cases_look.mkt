@@ -1,0 +1,428 @@
+use cases_machine::{Machine, Task, chained, machine};
+use cases_script::{Piece, Script, Table, script};
+use learn_failure::{cloned, join, made, put};
+use learn_minimize::minimize;
+use learn_minimize_block_model::Observation;
+use learn_minimize_block_number::{magnitude, step_size};
+use learn_minimize_neighbor::lost;
+use ml_real::round;
+
+pub fn seen(m: Minimum) -> Look {
+    let span: u128 = if m.model.spans.len() > 0 { m.model.spans[0] } else { 0 };
+    Look { end: m, span: magnitude(span) }
+}
+
+pub fn play(
+    r: &mut Report,
+    spans: &[u128],
+    budget: usize,
+    at_most: Option<u128>,
+    code: &[u8],
+    p: &[u128],
+) -> Result<Look, Failure> {
+    let mut o: Script = script(&code, &p)?;
+    let end = minimize(&spans, budget, at_most, &mut o)?;
+    let m = seen(end);
+    if budget == 0 {
+        return Err(lost());
+    }
+    confirm(&mut r, &m, &spans, budget, o.calls);
+    Ok(m)
+}
+
+fn calls_of(m: &Option<Machine>) -> usize {
+    match m {
+        Some(v) => v.calls,
+        None => 0,
+    }
+}
+
+pub fn compute(
+    r: &mut Report,
+    spans: &[u128],
+    budget: usize,
+    at_most: Option<u128>,
+    code: &[u8],
+    consts: &[u128],
+) -> Result<Look, Failure> {
+    let mut machine = machine(&code)?;
+    machine.consts = cloned(&consts)?;
+    machine.spans = cloned(&spans)?;
+    let mut o: Task = Task { m: Some(machine) };
+    let end = minimize(&spans, budget, at_most, &mut o)?;
+    let m = seen(end);
+    if budget == 0 {
+        return Err(lost());
+    }
+    confirm(&mut r, &m, &spans, budget, calls_of(&o.m));
+    Ok(m)
+}
+
+fn within(x: &[u128], spans: &[u128]) -> bool {
+    if x.len() != spans.len() {
+        return false;
+    }
+    for j in 0..x.len() {
+        if j < spans.len() && x[j] > spans[j] {
+            return false;
+        }
+    }
+    true
+}
+
+/// Whether no two points are equal. Equal digests need a closer look, other ones do not.
+fn distinct(rows: &[Observation]) -> bool {
+    let mut seen = [0u64; 1024];
+    for i in 0..rows.len() {
+        let h: u64 = chained(0, &rows[i].input);
+        for k in 0..i {
+            let known: u64 = if k < 1024 { seen[k] } else { chained(0, &rows[k].input) };
+            if known == h && equal_points(&rows[k].input, &rows[i].input) {
+                return false;
+            }
+        }
+        if i < 1024 {
+            seen[i] = h;
+        }
+    }
+    true
+}
+
+fn sound(m: &Look, spans: &[u128], budget: usize, calls: usize) -> bool {
+    let n: usize = m.end.model.observations.len();
+    if n == 0 || n > budget || m.end.evaluations != n || calls != n {
+        return false;
+    }
+    if !equal_points(&m.end.model.spans, &spans) {
+        return false;
+    }
+    for i in 0..m.end.model.observations.len() {
+        if !within(&m.end.model.observations[i].input, &spans) {
+            return false;
+        }
+    }
+    let best: usize = best_of(&m, n);
+    let first: bool = m.end.value == cost_at(&m, best) && row_is(&m, best, &m.end.input);
+    first && m.end.index == None && distinct(&m.end.model.observations)
+}
+
+pub fn confirm(r: &mut Report, m: &Look, spans: &[u128], budget: usize, calls: usize) {
+    let ok: bool = sound(&m, &spans, budget, calls);
+    if !ok {
+        print_str("a search broke a rule that holds for every search\n");
+        r.failed = true;
+    }
+    r.checks = r.checks +% 1;
+}
+
+pub fn at(m: &Look, i: usize, j: usize) -> u128 {
+    if i < m.end.model.observations.len() && j < m.end.model.observations[i].input.len() {
+        return m.end.model.observations[i].input[j];
+    }
+    0
+}
+
+pub fn cost_at(m: &Look, i: usize) -> u128 {
+    if i < m.end.model.observations.len() { m.end.model.observations[i].value } else { 0 }
+}
+
+pub fn row(m: &Look, i: usize) -> Result<Vec<u128>, Failure> {
+    let mut out: Vec<u128> = vec_new();
+    if i < m.end.model.observations.len() {
+        join(&mut out, &m.end.model.observations[i].input)?;
+    }
+    Ok(out)
+}
+
+pub fn best_of(m: &Look, n: usize) -> usize {
+    let mut best: usize = 0;
+    for i in 0..n
+        invariant n == 0 ==> best == 0
+    {
+        if i < m.end.model.observations.len() && cost_at(&m, i) < cost_at(&m, best) {
+            best = i;
+        }
+    }
+    best
+}
+
+pub fn count(m: &Look) -> usize {
+    m.end.model.observations.len()
+}
+
+pub fn equal_points(a: &[u128], b: &[u128]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    for j in 0..a.len() {
+        if j < b.len() && a[j] != b[j] {
+            return false;
+        }
+    }
+    true
+}
+
+pub fn row_is(m: &Look, i: usize, x: &[u128]) -> bool {
+    if i >= m.end.model.observations.len() {
+        return false;
+    }
+    equal_points(&m.end.model.observations[i].input, &x)
+}
+
+pub fn begins(short: &Look, long: &Look, n: usize) -> bool {
+    if short.end.model.observations.len() != n || !same_points(&short, &long, 0, n) {
+        return false;
+    }
+    for i in 0..n {
+        if cost_at(&short, i) != cost_at(&long, i) {
+            return false;
+        }
+    }
+    true
+}
+
+pub fn same_points(a: &Look, b: &Look, from: usize, to: usize) -> bool {
+    if a.end.model.observations.len() < to || b.end.model.observations.len() < to {
+        return false;
+    }
+    for i in 0..to {
+        if i >= from && i < b.end.model.observations.len() {
+            if !row_is(&a, i, &b.end.model.observations[i].input) {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+pub fn repeated(x: &[u128], n: usize) -> Result<Vec<u128>, Failure> {
+    let mut out: Vec<u128> = vec_new();
+    for i in 0..n
+        invariant n == 0 ==> out.len() == 0
+    {
+        join(&mut out, &x)?;
+    }
+    Ok(out)
+}
+
+pub fn middle(a: u128, b: u128) -> u128 {
+    if a <= b { a + (b - a) / 2 } else { b + (a - b) / 2 }
+}
+
+pub fn midpoints(a: &[u128], b: &[u128]) -> Result<Vec<u128>, Failure> {
+    let mut out: Vec<u128> = vec_new();
+    for j in 0..a.len()
+        invariant a.len() == 0 ==> out.len() == 0
+    {
+        if j < b.len() {
+            put(&mut out, middle(a[j], b[j]))?;
+        }
+    }
+    Ok(out)
+}
+
+/// The span of axis `j`, or 0.
+fn span_of(m: &Look, j: usize) -> u128 {
+    if j < m.end.model.spans.len() { m.end.model.spans[j] } else { 0 }
+}
+
+pub fn halfway(m: &Look) -> Result<Vec<u128>, Failure> {
+    let mut out: Vec<u128> = vec_new();
+    for j in 0..m.end.input.len()
+        invariant m.end.input.len() == 0 ==> out.len() == 0
+    {
+        put(&mut out, middle(span_of(&m, j) / 2, m.end.input[j]))?;
+    }
+    Ok(out)
+}
+
+pub fn moved(m: &Look, i: usize, x: &[u128]) -> usize {
+    let mut n: usize = 0;
+    for j in 0..x.len()
+        invariant x.len() == 0 ==> n == 0
+    {
+        if at(&m, i, j) != x[j] {
+            n = n +% 1;
+        }
+    }
+    n
+}
+
+fn apart(a: u128, b: u128) -> u128 {
+    if a < b { b - a } else { a - b }
+}
+
+pub fn travel(m: &Look, i: usize, x: &[u128]) -> u128 {
+    let mut n: u128 = 0;
+    for j in 0..x.len()
+        invariant x.len() == 0 ==> n == 0
+    {
+        n = n +% apart(at(&m, i, j), x[j]);
+    }
+    n
+}
+
+pub fn whole(x: f64) -> u128 {
+    step_size(round(x))
+}
+
+pub fn part(span: f64, scale: f64) -> u128 {
+    whole(span * scale)
+}
+
+pub fn faded(span: f64, scale: f64, decay: f64, calls: usize, d: usize) -> u128 {
+    let t = (calls as% f64) / (d as% f64);
+    part(span, scale / (1.0 + decay * t))
+}
+
+pub fn faded_late(span: f64, scale: f64, decay: f64, calls: usize, d: usize) -> u128 {
+    whole(span * scale / (1.0 + decay * (calls as% f64) / (d as% f64)))
+}
+
+fn lower(x: u128, step: u128) -> u128 {
+    if x < step { 0 } else { x - step }
+}
+
+fn upper(x: u128, step: u128, span: u128) -> u128 {
+    if x > span || step > span - x { span } else { x + step }
+}
+
+pub fn ring(m: &Look, from: usize, to: usize, center: &[u128], step: u128) -> bool {
+    if m.end.model.observations.len() < to {
+        return false;
+    }
+    for i in 0..to {
+        if i >= from {
+            for j in 0..center.len() {
+                let x: u128 = at(&m, i, j);
+                let span: u128 = span_of(&m, j);
+                if x != lower(center[j], step) && x != upper(center[j], step, span) {
+                    return false;
+                }
+            }
+        }
+    }
+    true
+}
+
+pub fn batch(m: &Look, from: usize, center: &[u128], step: u128) -> bool {
+    if m.end.model.observations.len() < 16 || from > 1024 {
+        return false;
+    }
+    if from <= 127 && 127 < from + 16 {
+        return ring(&m, from, 127, &center, step) && ring(&m, 128, from + 17, &center, step);
+    }
+    ring(&m, from, from + 16, &center, step)
+}
+
+pub fn exact(m: &Look, from: usize, to: usize, center: &[u128], step: u128) -> bool {
+    if m.end.model.observations.len() < to {
+        return false;
+    }
+    for i in 0..to {
+        if i >= from {
+            for j in 0..center.len() {
+                if span_of(&m, j) > 0 && apart(at(&m, i, j), center[j]) != step {
+                    return false;
+                }
+            }
+        }
+    }
+    true
+}
+
+/// How many of the rows from `from` up to `to` have the coordinate `x`.
+fn hits(m: &Look, from: usize, to: usize, j: usize, x: u128) -> usize {
+    let mut n: usize = 0;
+    for i in 0..to {
+        if i >= from && at(&m, i, j) == x {
+            n = n +% 1;
+        }
+    }
+    n
+}
+
+pub fn even(m: &Look, from: usize, to: usize, center: &[u128], step: u128) -> bool {
+    if m.end.model.observations.len() < to {
+        return false;
+    }
+    for j in 0..center.len() {
+        let span: u128 = span_of(&m, j);
+        if span > 0 {
+            let below: usize = hits(&m, from, to, j, lower(center[j], step));
+            let above: usize = hits(&m, from, to, j, upper(center[j], step, span));
+            if below != 8 || above != 8 {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+pub fn delayed(m: &Look, quarters: usize, scale: f64) -> Result<bool, Failure> {
+    let mut center = halfway(&m)?;
+    if quarters == 3 {
+        center = midpoints(&center, &m.end.input)?;
+    }
+    if quarters == 0 {
+        let origin = repeated(&m.end.input, 0)?;
+        center = origin;
+        for j in 0..m.end.input.len() {
+            put(&mut center, span_of(&m, j) / 2)?;
+        }
+    }
+    let radius: u128 = part(m.span, scale);
+    Ok(count(&m) > 384 && exact(&m, 384, count(&m), &center, radius))
+}
+
+pub fn between(m: &Look, i: usize, k: usize) -> Result<Vec<u128>, Failure> {
+    let a = row(&m, i)?;
+    let b = row(&m, k)?;
+    midpoints(&a, &b)
+}
+
+/// The script of `windows` without the calls after the last window.
+fn staircase(w: &[u128]) -> Result<Table, Failure>
+    uses alloc
+{
+    let mut t: Table = Table { pieces: vec_new(), offset: 0 };
+    let mut low: u128 = 930;
+    let mut from: u128 = 65;
+    for k in 0..w.len() / 2 {
+        if 2 * k + 1 < w.len() {
+            let records: u128 = w[2 * k];
+            let gain: u128 = w[2 * k + 1];
+            if records > 0 {
+                let first: u128 = low +% records -% gain -% 1;
+                put(&mut t.pieces, piece(from, from +% records -% 1, first, 1))?;
+                low = low -% gain;
+            }
+            put(&mut t.pieces, piece(from, from +% 63, low, 0))?;
+        }
+        from = from +% 64;
+    }
+    Ok(t)
+}
+
+fn piece(from: u128, to: u128, base: u128, fall: u128) -> Piece {
+    Piece { from: from, to: to, base: base, factor: 0, modulus: 1, fall: fall, fails: false }
+}
+
+pub fn windows(r: &mut Report, w: &[u128]) -> Result<Look, Failure> {
+    let spans = made(545, 1u128 <<% 48)?;
+    let mut t = staircase(&w)?;
+    put(&mut t.pieces, piece(1, 1, 1000, 0))?;
+    put(&mut t.pieces, piece(2, 11, 1005, 0))?;
+    put(&mut t.pieces, piece(12, 13, 989, 0))?;
+    let mut start: Piece = piece(14, 64, 930, 0);
+    start.factor = 1;
+    start.modulus = 25;
+    put(&mut t.pieces, start)?;
+    put(&mut t.pieces, piece(0, u128::MAX, 1000, 0))?;
+    let budget: usize = w.len() / 2 *% 64 +% 80;
+    let mut o: Script = Script { table: Some(t), calls: 0 };
+    let end = minimize(&spans, budget, None, &mut o)?;
+    let m = seen(end);
+    confirm(&mut r, &m, &spans, budget, o.calls);
+    Ok(m)
+}

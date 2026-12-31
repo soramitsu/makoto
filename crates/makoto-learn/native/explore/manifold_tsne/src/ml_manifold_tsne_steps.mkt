@@ -1,0 +1,258 @@
+use ml_log::ln;
+use ml_manifold_quadtree::{plant, repulsion};
+use ml_manifold_repulsion::{attract, both};
+use ml_matrix::from_vec;
+use ml_sum::{Pair, accumulate, pairwise_sum, total};
+use ml_vec::{filled, product, row_fits};
+
+/// Exchange rows and columns: element `(i, a)` of `from` with `n` rows goes to `(a, i)`.
+fn turn(from: &[f64], n: usize, dims: usize, to: &mut [f64])
+    ensures to.len() == old(to).len()
+{
+    if to.len() != from.len() || product(dims, n) != Some(to.len()) {
+        return;
+    }
+    for a in 0..dims
+        invariant to.len() == dims * n && from.len() == to.len()
+    {
+        proof {
+            row_fits(a as int, dims as int, n as int);
+        }
+        take_column(&from, dims, a, &mut to[a * n..a * n + n]);
+    }
+}
+
+fn take_column(from: &[f64], dims: usize, a: usize, to: &mut [f64])
+    ensures to.len() == old(to).len()
+{
+    for i in 0..to.len()
+        invariant to.len() == old(to).len()
+    {
+        let at = i *% dims +% a;
+        if at < from.len() {
+            to[i] = from[at];
+        }
+    }
+}
+
+fn give_column(from: &[f64], dims: usize, a: usize, to: &mut [f64])
+    ensures to.len() == old(to).len()
+{
+    for i in 0..from.len()
+        invariant to.len() == old(to).len()
+    {
+        let at = i *% dims +% a;
+        if at < to.len() {
+            to[at] = from[i];
+        }
+    }
+}
+
+fn turn_back(from: &[f64], n: usize, dims: usize, to: &mut [f64])
+    ensures to.len() == old(to).len()
+{
+    if to.len() != from.len() || product(dims, n) != Some(to.len()) {
+        return;
+    }
+    for a in 0..dims
+        invariant to.len() == dims * n && from.len() == to.len()
+    {
+        proof {
+            row_fits(a as int, dims as int, n as int);
+        }
+        give_column(&from[a * n..a * n + n], dims, a, &mut to);
+    }
+}
+
+pub fn state(y: &Matrix) -> Result<State, Error> {
+    let size = y.data.len();
+    let mut columns = filled(size, 0.0)?;
+    turn(&y.data, y.rows, y.cols, &mut columns);
+    Ok(
+        State {
+            n: y.rows,
+            dims: y.cols,
+            y: columns,
+            step: filled(size, 0.0)?,
+            gain: filled(size, 1.0)?,
+            att: filled(size, 0.0)?,
+            rep: filled(size, 0.0)?,
+            h: filled(y.rows, 0.0)?,
+            z: 1.0,
+        },
+    )
+}
+
+/// `Z` divides, so without pairs it counts as 1.
+fn divisor(z: f64) -> f64 {
+    if z > 0.0 { z } else { 1.0 }
+}
+
+/// The repulsion by the tree into the two columns of `rep`.
+fn push_plane(y: &[f64], n: usize, angle: f64, rep: &mut [f64]) -> Result<f64, Error>
+    uses alloc
+    ensures rep.len() == old(rep).len()
+{
+    if product(2, n) != Some(y.len()) || rep.len() != y.len() {
+        return Err(Error::Shape);
+    }
+    let t = plant(&y[0..n], &y[n..2 * n])?;
+    let mut fy = filled(n, 0.0)?;
+    let z = repulsion(&t, angle, &mut rep[0..n], &mut fy);
+    place(&fy, n, &mut rep);
+    Ok(z)
+}
+
+/// Copy `from` into `to` from the position `at` on.
+fn place(from: &[f64], at: usize, to: &mut [f64])
+    ensures to.len() == old(to).len()
+{
+    for i in 0..from.len()
+        invariant to.len() == old(to).len()
+    {
+        let spot = at +% i;
+        if spot < to.len() {
+            to[spot] = from[i];
+        }
+    }
+}
+
+pub fn forces(s: &mut State, f: &Forces, log: bool) -> Result<f64, Error> {
+    match f {
+        Forces::Pairs(d) => {
+            let pass = both(&d.p.data, &s.y, s.n, s.dims, &mut s.att, &mut s.rep, &mut s.h, log);
+            s.z = divisor(pass.z);
+            Ok(pass.stretch)
+        }
+        Forces::Tree(g, angle) => {
+            let stretch = attract(
+                &g.p.offsets,
+                &g.p.indices,
+                &g.p.distances,
+                &s.y,
+                s.n,
+                s.dims,
+                &mut s.att,
+                log,
+            );
+            let z = push_plane(&s.y, s.n, angle, &mut s.rep)?;
+            s.z = divisor(z);
+            Ok(stretch)
+        }
+    }
+}
+
+/// The least gain.
+const LEAST: f64 = 0.01;
+
+fn move_all(
+    y: &mut [f64],
+    step: &mut [f64],
+    gain: &mut [f64],
+    att: &[f64],
+    rep: &[f64],
+    z: f64,
+    pace: Pace,
+)
+    ensures y.len() == old(y).len()
+    ensures step.len() == old(step).len()
+    ensures gain.len() == old(gain).len()
+{
+    let n = y.len();
+    if step.len() != n || gain.len() != n || att.len() != n || rep.len() != n {
+        return;
+    }
+    for i in 0..n
+        invariant y.len() == n && step.len() == n && gain.len() == n
+        invariant att.len() == n && rep.len() == n
+    {
+        let g = 4.0 * (pace.exaggeration * att[i] - rep[i] / z);
+        let last = step[i];
+        let grown = gain[i] + 0.2;
+        let shrunk = gain[i] * 0.8;
+        let held = if shrunk < LEAST { LEAST } else { shrunk };
+        let factor = if g * last < 0.0 { grown } else { held };
+        gain[i] = factor;
+        let move_by = pace.momentum * last - pace.rate * factor * g;
+        step[i] = move_by;
+        y[i] = y[i] + move_by;
+    }
+}
+
+fn centre(y: &mut [f64])
+    ensures y.len() == old(y).len()
+{
+    if y.len() == 0 {
+        return;
+    }
+    let mean = pairwise_sum(&y) / (y.len() as% f64);
+    for i in 0..y.len()
+        invariant y.len() == old(y).len()
+    {
+        y[i] = y[i] - mean;
+    }
+}
+
+fn centre_all(y: &mut [f64], n: usize, dims: usize)
+    ensures y.len() == old(y).len()
+{
+    if product(dims, n) != Some(y.len()) {
+        return;
+    }
+    for a in 0..dims
+        invariant y.len() == dims * n
+    {
+        proof {
+            row_fits(a as int, dims as int, n as int);
+        }
+        centre(&mut y[a * n..a * n + n]);
+    }
+}
+
+pub fn advance(s: &mut State, pace: Pace) {
+    move_all(&mut s.y, &mut s.step, &mut s.gain, &s.att, &s.rep, s.z, pace);
+    centre_all(&mut s.y, s.n, s.dims);
+}
+
+fn rows_from(columns: &[f64], n: usize, dims: usize) -> Result<Matrix, Error>
+    uses alloc
+{
+    let mut out = filled(columns.len(), 0.0)?;
+    turn_back(&columns, n, dims, &mut out);
+    from_vec(out, n, dims)
+}
+
+pub fn places(s: &State) -> Result<Matrix, Error> {
+    rows_from(&s.y, s.n, s.dims)
+}
+
+fn write_gradient(att: &[f64], rep: &[f64], z: f64, out: &mut [f64])
+    ensures out.len() == old(out).len()
+{
+    for i in 0..out.len()
+        invariant out.len() == old(out).len()
+    {
+        if i < att.len() && i < rep.len() {
+            out[i] = 4.0 * (att[i] - rep[i] / z);
+        }
+    }
+}
+
+pub fn gradient(s: &State) -> Result<Matrix, Error> {
+    let mut g = filled(s.y.len(), 0.0)?;
+    write_gradient(&s.att, &s.rep, s.z, &mut g);
+    rows_from(&g, s.n, s.dims)
+}
+
+pub fn entropy(ps: &[f64]) -> (f64, f64) {
+    let mut s = Pair { hi: 0.0, lo: 0.0 };
+    let mut all = Pair { hi: 0.0, lo: 0.0 };
+    for t in 0..ps.len() {
+        let p = ps[t];
+        if p > 0.0 {
+            accumulate(&mut s, p * ln(p));
+            accumulate(&mut all, p);
+        }
+    }
+    (total(s), total(all))
+}

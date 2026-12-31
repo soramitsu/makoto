@@ -1,0 +1,85 @@
+use ml_real::INFINITY;
+use ml_trees_bins::GAP;
+
+const EMPTY: Cell = Cell { first: 0, second: 0, rows: 0 };
+
+pub fn no_split() -> Split {
+    Split { score: -INFINITY, feature: 0, bin: 0, missing_left: false, gaps: false, left: EMPTY }
+}
+
+fn add(a: Cell, b: Cell) -> Cell {
+    Cell { first: a.first +% b.first, second: a.second +% b.second, rows: a.rows +% b.rows }
+}
+
+fn less(a: Cell, b: Cell) -> Cell {
+    Cell { first: a.first -% b.first, second: a.second -% b.second, rows: a.rows -% b.rows }
+}
+
+pub fn worth(c: Cell, rules: &Rules) -> f64 {
+    let g = c.first as% f64 * rules.first_unit;
+    let h = c.second as% f64 * rules.second_unit + rules.l2;
+    if h > 0.0 { g * g / h } else { 0.0 }
+}
+
+fn allowed(c: Cell, rules: &Rules) -> bool {
+    c.rows > 0
+        && c.rows >= rules.min_leaf as u64
+        && c.second as% f64 * rules.second_unit >= rules.min_curvature
+}
+
+/// Compare one split with the best one. `to` holds its place.
+fn try_one(left: Cell, whole: Cell, rules: &Rules, to: Split, best: &mut Split) {
+    let right = less(whole, left);
+    if !allowed(left, &rules) || !allowed(right, &rules) {
+        return;
+    }
+    let score = worth(left, &rules) + worth(right, &rules);
+    if score > best.score {
+        best = to;
+        best.score = score;
+        best.left = left;
+    }
+}
+
+pub fn try_cells(
+    cells: &[Cell],
+    bins: usize,
+    feature: usize,
+    whole: Cell,
+    rules: &Rules,
+    best: &mut Split,
+) {
+    let gone = cells[GAP as usize];
+    let mut to = no_split();
+    to.feature = feature;
+    to.gaps = gone.rows > 0;
+    let mut left = EMPTY;
+    for k in 0..bins {
+        left = add(left, cells[k]);
+        if cells[k].rows > 0 {
+            // When only missing rows are left, this is the split of known and missing rows.
+            to.bin = if left.rows +% gone.rows == whole.rows { bins - 1 } else { k };
+            try_one(left, whole, &rules, to, &mut best);
+        }
+    }
+    if gone.rows == 0 {
+        return;
+    }
+    left = gone;
+    to.missing_left = true;
+    for k in 0..bins {
+        left = add(left, cells[k]);
+        if cells[k].rows > 0 {
+            to.bin = k;
+            try_one(left, whole, &rules, to, &mut best);
+        }
+    }
+}
+
+pub fn gain_of(s: &Split, whole: Cell, rules: &Rules) -> f64 {
+    if s.left.rows == 0 {
+        return 0.0;
+    }
+    let more = s.score - worth(whole, &rules);
+    if more > s.score * 9.094947017729282e-13 { more / 2.0 } else { 0.0 }
+}

@@ -1,0 +1,85 @@
+use learn_failure::Failure;
+
+// The records of `minimize.rs` that the block search reads. They are here, below both, because
+// the module graph has no cycles.
+
+/// One measurement of the function to minimize: Rust `minimize::Observation`.
+pub struct Observation {
+    pub input: Vec<u128>,
+    pub value: u128,
+    /// Original row number for a finite pool, even if feature vectors coincide.
+    pub index: Option<usize>,
+}
+
+/// The measurements of a search, in order: Rust `minimize::Surrogate`. A constant feature has
+/// the span zero.
+///
+/// `costs[i]` repeats `observations[i].value`. The reviews of the block search read long runs of
+/// values and nothing else. Append with `record`, which keeps the two together.
+pub struct Surrogate {
+    pub spans: Vec<u128>,
+    pub observations: Vec<Observation>,
+    pub costs: Vec<u128>,
+}
+
+/// An input to measure and its key in `learn_minimize_block_visited::Visited`.
+pub struct Point {
+    pub input: Vec<u128>,
+    pub key: u128,
+}
+
+/// The point reached from observation `from` by going `halvings` times halfway to observation
+/// `to`. With no halvings it is the measured point `from` itself.
+#[derive(Copy)]
+pub struct Place {
+    pub from: usize,
+    pub to: usize,
+    pub halvings: u32,
+}
+
+impl Surrogate {
+    /// A model without measurements.
+    pub fn new(spans: Vec<u128>) -> Surrogate
+        ensures result.costs.len() == 0;
+}
+
+example Surrogate::new([]) == Surrogate { spans: [], observations: [], costs: [] };
+example Surrogate::new([]) != Surrogate { spans: [], observations: [], costs: [1] };
+
+/// Append a measurement and its cost to the two parallel vectors of a model.
+pub fn record<T>(rows: &mut Vec<T>, costs: &mut Vec<u128>, row: T, cost: u128) -> Result<
+    (),
+    Failure,
+>
+    uses alloc
+    ensures is_ok(result) ==> rows.len() == old(rows).len() + 1
+    ensures is_ok(result) ==> costs.len() == old(costs).len() + 1;
+
+example record([] => [7], [] => [1], 7u64, 1) == Ok(());
+example record([] => [], [] => [], 7u64, 1) != Ok(());
+
+/// The middle of two numbers, rounded down.
+pub fn midpoint(x: u128, y: u128) -> u128
+    ensures x <= y ==> x <= result && result <= y
+    ensures y <= x ==> y <= result && result <= x;
+
+example midpoint(3, 8) == 5;
+example midpoint(3, 8) != 9;
+
+/// The coordinates of a place. A row outside the log gives no coordinates.
+pub fn located(model: &Surrogate, place: Place) -> Result<Vec<u128>, Failure>
+    uses alloc
+    ensures model.observations.len() == 0
+        ==> match result {
+            Ok(v) => v.len() == 0,
+            Err(_) => true,
+        };
+
+example located(
+    Surrogate { spans: [], observations: [], costs: [] },
+    Place { from: 0, to: 0, halvings: 0 },
+) == Ok([]);
+example located(
+    Surrogate { spans: [], observations: [], costs: [] },
+    Place { from: 0, to: 0, halvings: 0 },
+) != Ok([1]);

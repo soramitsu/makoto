@@ -1,0 +1,380 @@
+use ml_font_encoding::decode;
+use ml_font_tables::width;
+use ml_fontfile::{FontFile, advance, glyph};
+use ml_fontfile_outline::outlines;
+use ml_fontfile_subset::subset;
+use ml_fontfile_used::{number, used};
+use ml_label::{Glyph, Span, lent, standard};
+use ml_label_fonts::replacement;
+use ml_paint::{Rgba, Style};
+use ml_path::Verb;
+use ml_geometry::Point;
+use ml_scene::{Device, Group, Image, Page, Text, play};
+use ml_vec::{extend, push};
+
+pub fn empty() -> Cast {
+    Cast {
+        fonts: vec_new(),
+        seals: vec_new(),
+        units: vec_new(),
+        used: vec_new(),
+        glyphs: vec_new(),
+        kerns: vec_new(),
+        letters: vec_new(),
+        runs: vec_new(),
+    }
+}
+
+/// A span, and where its glyphs and its letters are among those of the `Reader`.
+#[derive(Copy)]
+struct Piece {
+    span: Span,
+    start: usize,
+    end: usize,
+    from: usize,
+    to: usize,
+}
+
+/// Copies the text of a scene.
+struct Reader {
+    pieces: Vec<Piece>,
+    glyphs: Vec<Glyph>,
+    letters: Vec<u8>,
+    full: bool,
+}
+
+impl Reader {
+    fn take(&mut self, span: &Span, glyphs: &[Glyph], letters: &[u8]) -> Result<(), Error>
+        uses alloc
+    {
+        let start = self.glyphs.len();
+        let from = self.letters.len();
+        for i in 0..glyphs.len() {
+            push(&mut self.glyphs, glyphs[i])?;
+        }
+        extend(&mut self.letters, &letters)?;
+        let end = self.glyphs.len();
+        let to = self.letters.len();
+        push(&mut self.pieces, Piece { span: span, start: start, end: end, from: from, to: to })
+    }
+}
+
+impl Device for Reader {
+    fn start(&mut self, page: &Page, title: &[u8], about: &[u8])
+        uses alloc
+    {}
+
+    fn symbol(&mut self, index: usize, verbs: &[Verb], points: &[Point])
+        uses alloc
+    {}
+
+    fn path(&mut self, item: usize, style: &Style, verbs: &[Verb], points: &[Point])
+        uses alloc
+    {}
+
+    fn marks(
+        &mut self,
+        item: usize,
+        symbol: usize,
+        style: &Style,
+        at: &[Point],
+        sizes: &[f64],
+        colors: &[Rgba],
+    )
+        uses alloc
+    {}
+
+    fn image(&mut self, item: usize, image: &Image, samples: &[u8])
+        uses alloc
+    {}
+
+    fn text(&mut self, item: usize, text: &Text)
+        uses alloc
+    {}
+
+    fn span(&mut self, text: &Text, span: &Span, glyphs: &[Glyph], letters: &[u8])
+        uses alloc
+    {
+        let done = self.take(&span, &glyphs, &letters);
+        if let Err(_) = done {
+            self.full = true;
+        }
+    }
+
+    fn end_text(&mut self, text: &Text)
+        uses alloc
+    {}
+
+    fn group(&mut self, item: usize, group: &Group, verbs: &[Verb], points: &[Point])
+        uses alloc
+    {}
+
+    fn end_group(&mut self, group: &Group)
+        uses alloc
+    {}
+
+    fn finish(&mut self, page: &Page)
+        uses alloc
+    {}
+}
+
+/// A run in a standard font.
+fn named(lacks: u32) -> Run {
+    Run { font: 0, start: 0, end: 0, from: 0, to: 0, shift: 0.0, known: true, lacks: lacks }
+}
+
+pub fn run_at(c: &Cast, k: usize) -> Run {
+    if k < c.runs.len() { c.runs[k] } else { named(0) }
+}
+
+pub fn cast(c: &mut Cast, scene: &Scene, fonts: &[Loaded]) -> Result<(), Error> {
+    if fonts.len() == 0 {
+        // Nothing takes the place of a standard font then.
+        return if scene.needs_fonts() { Err(Error::Domain) } else { Ok(()) };
+    }
+    let mut r = Reader { pieces: vec_new(), glyphs: vec_new(), letters: vec_new(), full: false };
+    play(&scene, &mut r)?;
+    if r.full {
+        return Err(Error::Memory);
+    }
+    fill(&mut c, &fonts, &r.pieces, &r.glyphs, &r.letters)
+}
+
+fn fill(
+    c: &mut Cast,
+    fonts: &[Loaded],
+    pieces: &[Piece],
+    glyphs: &[Glyph],
+    letters: &[u8],
+) -> Result<(), Error>
+    uses alloc
+{
+    for i in 0..pieces.len() {
+        let p = pieces[i];
+        if p.start <= p.end && p.end <= glyphs.len() && p.from <= p.to && p.to <= letters.len() {
+            let mut run = set(
+                &mut c,
+                &fonts,
+                &p.span,
+                &glyphs[p.start..p.end],
+                &letters[p.from..p.to],
+            )?;
+            run.from = c.letters.len();
+            extend(&mut c.letters, &letters[p.from..p.to])?;
+            run.to = c.letters.len();
+            push(&mut c.runs, run)?;
+        }
+    }
+    Ok(())
+}
+
+fn set(c: &mut Cast, fonts: &[Loaded], span: &Span, glyphs: &[Glyph], letters: &[u8]) -> Result<
+    Run,
+    Error,
+>
+    uses alloc
+{
+    if let Some(k) = lent(&span, &fonts)? {
+        return direct(&mut c, &fonts, k, &glyphs, &letters);
+    }
+    if let Some(face) = standard(span.font) {
+        if let Some(k) = replacement(&fonts, face) {
+            return fit(&mut c, &fonts, k, face, &glyphs, &letters);
+        }
+    }
+    Ok(named(0))
+}
+
+/// Take over a run that was laid out in the font `k`.
+fn direct(c: &mut Cast, fonts: &[Loaded], k: u16, glyphs: &[Glyph], letters: &[u8]) -> Result<
+    Run,
+    Error,
+>
+    uses alloc
+{
+    let n = k as usize;
+    if n >= fonts.len() {
+        return Err(Error::Domain);
+    }
+    let m = member(&mut c, k, &fonts[n].file)?;
+    let start = c.glyphs.len();
+    let mut known = true;
+    let mut at: usize = 0;
+    for i in 0..glyphs.len() {
+        let mut character: u32 = 0;
+        if at < letters.len() {
+            let d = decode(&letters, at)?;
+            character = d.scalar;
+            at = d.next;
+        }
+        // Another font than the one of the layout would show other letters.
+        if glyph(&fonts[n].file, character) != glyphs[i].code || m >= c.used.len() {
+            return Err(Error::Domain);
+        }
+        let g = number(&mut c.used[m], glyphs[i].code, character)?;
+        known = known && g != 0 && m < c.used.len() && shows(&c.used[m], g, character);
+        push(&mut c.glyphs, g)?;
+        push(&mut c.kerns, glyphs[i].kern)?;
+    }
+    Ok(
+        Run {
+            font: m +% 1,
+            start: start,
+            end: c.glyphs.len(),
+            from: 0,
+            to: 0,
+            shift: 0.0,
+            known: known,
+            lacks: 0,
+        },
+    )
+}
+
+/// The place of the font `k` in `fonts`, which it gets with its first use.
+fn member(c: &mut Cast, k: u16, f: &FontFile) -> Result<usize, Error>
+    uses alloc
+{
+    for i in 0..c.fonts.len() {
+        if c.fonts[i] == k {
+            // The pages of a document must all be lent the same fonts.
+            if i >= c.seals.len() || c.seals[i] != f.seal {
+                return Err(Error::Domain);
+            }
+            return Ok(i);
+        }
+    }
+    let i = c.fonts.len();
+    let u = used(f.glyphs)?;
+    push(&mut c.fonts, k)?;
+    push(&mut c.seals, f.seal)?;
+    push(&mut c.units, f.units)?;
+    push(&mut c.used, u)?;
+    Ok(i)
+}
+
+/// Whether glyph `g` of a subset stands for this character.
+fn shows(u: &Used, g: u16, character: u32) -> bool {
+    let i = g as usize;
+    i < u.characters.len() && u.characters[i] == character
+}
+
+/// A letter in the glyph of a font: what the subset is to show it for, and where the glyph begins,
+/// in font units from the beginning of the run.
+#[derive(Copy)]
+struct Letter {
+    character: u32,
+    glyph: u16,
+    at: f64,
+}
+
+/// Show a run of a standard face in the font `k`.
+fn fit(
+    c: &mut Cast,
+    fonts: &[Loaded],
+    k: u16,
+    face: Face,
+    glyphs: &[Glyph],
+    letters: &[u8],
+) -> Result<Run, Error>
+    uses alloc
+{
+    let n = k as usize;
+    if n >= fonts.len() {
+        return Err(Error::Domain);
+    }
+    let per = fonts[n].file.units as% f64 / 1000.0;
+    let mut out: Vec<Letter> = vec_new();
+    // Where the place of the next glyph begins, in thousandths of the font size.
+    let mut x: f64 = 0.0;
+    let mut asked = true;
+    let mut at: usize = 0;
+    for i in 0..glyphs.len() {
+        let mut character: u32 = 0;
+        if at < letters.len() {
+            let d = decode(&letters, at)?;
+            character = d.scalar;
+            at = d.next;
+        }
+        let code = (glyphs[i].code % 256) as u8;
+        // A character that the standard font lacks was laid out as a question mark.
+        let shown: u32 = if code == 63 { 63 } else { character };
+        asked = asked && shown == character;
+        let g = glyph(&fonts[n].file, shown);
+        if g == 0 {
+            return Ok(named(shown));
+        }
+        let place = width(face, code) as% f64;
+        let own = advance(&fonts[n].file, g) as% f64;
+        let begin = f64_floor(x * per + (place * per - own) / 2.0 + 0.5);
+        push(&mut out, Letter { character: shown, glyph: g, at: begin })?;
+        x += place + glyphs[i].kern as% f64;
+    }
+    let mut run = add(&mut c, &fonts, k, &out)?;
+    run.known = run.known && asked;
+    Ok(run)
+}
+
+/// Add letters at their places.
+fn add(c: &mut Cast, fonts: &[Loaded], k: u16, letters: &[Letter]) -> Result<Run, Error>
+    uses alloc
+{
+    let n = k as usize;
+    if n >= fonts.len() {
+        return Err(Error::Domain);
+    }
+    let mut kerns: Vec<i16> = vec_new();
+    for i in 0..letters.len() {
+        let mut kern: f64 = 0.0;
+        if i + 1 < letters.len() {
+            let own = advance(&fonts[n].file, letters[i].glyph) as% f64;
+            kern = letters[i + 1].at - letters[i].at - own;
+        }
+        if !(f64_abs(kern) < 32768.0) {
+            return Ok(named(letters[i].character));
+        }
+        push(&mut kerns, kern as% i16)?;
+    }
+    let m = member(&mut c, k, &fonts[n].file)?;
+    let start = c.glyphs.len();
+    let mut known = true;
+    for i in 0..letters.len() {
+        let l = letters[i];
+        if m >= c.used.len() {
+            return Err(Error::Domain);
+        }
+        let g = number(&mut c.used[m], l.glyph, l.character)?;
+        known = known && g != 0 && m < c.used.len() && shows(&c.used[m], g, l.character);
+        push(&mut c.glyphs, g)?;
+    }
+    extend(&mut c.kerns, &kerns)?;
+    let shift: f64 = if letters.len() > 0 { letters[0].at } else { 0.0 };
+    Ok(
+        Run {
+            font: m +% 1,
+            start: start,
+            end: c.glyphs.len(),
+            from: 0,
+            to: 0,
+            shift: shift,
+            known: known,
+            lacks: 0,
+        },
+    )
+}
+
+pub fn subsets(c: &Cast, fonts: &[Loaded]) -> Result<Vec<Subset>, Error> {
+    let mut out: Vec<Subset> = vec_new();
+    for i in 0..c.fonts.len() {
+        let k = c.fonts[i] as usize;
+        if k >= fonts.len() || i >= c.used.len() || i >= c.seals.len() {
+            return Err(Error::Domain);
+        }
+        if c.seals[i] != fonts[k].file.seal {
+            return Err(Error::Domain);
+        }
+        let o = outlines(&fonts[k].file)?;
+        let s = subset(&fonts[k].file, &o, &c.used[i].kept)?;
+        push(&mut out, s)?;
+    }
+    Ok(out)
+}

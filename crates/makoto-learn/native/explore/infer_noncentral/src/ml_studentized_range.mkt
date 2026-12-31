@@ -1,0 +1,310 @@
+use ml_exp::exp;
+use ml_extended::{
+    complement,
+    exactly,
+    exp_extended,
+    ln_extended,
+    negated,
+    over,
+    rounded,
+    times,
+    value,
+    whole,
+};
+use ml_log::{ln, log1p};
+use ml_noncentral_root::{Curve, Reading, score, sides, solved};
+use ml_noncentral_scale::{Node, Rule, middle, node, rule};
+use ml_range_normal::{Table, above, growth, table, up_to};
+use ml_real::{INFINITY, NAN, power_of_two};
+use ml_sum::{pair_add, pair_mul};
+
+const MOST: usize = 1000;
+
+/// `2^-70`.
+const ENOUGH: f64 = 8.470329472543003e-22;
+
+/// Beyond `e^LARGE` the upper tail is a power of `q`, and below `e^-LARGE` the lower one.
+const LARGE: f64 = 230.0;
+
+const ROOT_HALF: f64 = 0.7071067811865476;
+
+/// The number of groups, and a NaN when it is out of range.
+fn groups(k: usize) -> f64 {
+    if k >= 2 && k <= MOST { k as f64 } else { NAN }
+}
+
+fn valid(k: f64, df: f64) -> bool {
+    k >= 2.0 && (df >= 1.0 && df <= 1e15 || df == INFINITY)
+}
+
+/// What is integrated over `s`.
+#[derive(Copy)]
+enum Part {
+    Upper,
+    Lower,
+    /// The density of the range times its argument.
+    Density,
+}
+
+/// The integrand without the density of `s`, for the range `w`.
+fn inner(t: &Table, w: Pair, part: Part, fineness: f64) -> Tail {
+    match part {
+        Part::Upper => above(&t, w),
+        Part::Lower => up_to(t.k, w, fineness),
+        Part::Density => {
+            let d = ml_range_normal::density(t.k, w, fineness);
+            Tail { log: d.log, factor: pair_mul(d.factor, w) }
+        }
+    }
+}
+
+fn product(n: Node, f: Tail) -> Tail {
+    Tail { log: pair_add(n.weight.log, f.log), factor: pair_mul(n.weight.factor, f.factor) }
+}
+
+/// The derivative by `ln w` of the logarithm of about the lower tail of the range at `w`, or of
+/// about `w` times its density.
+fn slope(w: f64, k: f64, part: Part) -> f64 {
+    let g = growth(0.5 * w);
+    match part {
+        Part::Density => 1.0 + (k - 2.0) * g - 0.5 * w * w,
+        _ => (k - 1.0) * g,
+    }
+}
+
+/// Half the second derivative of the logarithm of the integrand by `ln s`, with the sign changed,
+/// at its largest value. For the density of `s` alone it is `df`. `own` is the part of that density.
+fn alike(w: f64, k: f64, own: f64, df: f64, part: Part) -> f64 {
+    let h = 0.5 * w;
+    let g = growth(h);
+    let steep = 0.5 * (k - 1.0) * g * (h * h + g - 1.0);
+    let sum = match part {
+        Part::Upper => df,
+        Part::Lower => own + steep,
+        Part::Density => own + steep + 2.0 * h * h,
+    };
+    if sum > df { sum } else { df }
+}
+
+/// The `ln s` near which the integrand is largest.
+fn centre(q: f64, k: f64, df: f64, part: Part) -> f64 {
+    let mut low = -(3.0 + log1p(q));
+    match part {
+        Part::Upper => {
+            return middle(df, q * ROOT_HALF, 0.0);
+        }
+        Part::Lower => {
+            low = 0.0;
+        }
+        Part::Density => {}
+    }
+    let mut high = 0.5 * log1p((k - 1.0) / df);
+    for _k in 0..40u32 {
+        let u = 0.5 * (low + high);
+        let s = exp(u);
+        if slope(q * s, k, part) > df * (s * s - 1.0) {
+            low = u;
+        } else {
+            high = u;
+        }
+    }
+    low
+}
+
+/// The terms on one side of the centre.
+fn half_line(
+    t: &Table,
+    r: &Rule,
+    q: Pair,
+    part: Part,
+    sign: f64,
+    fineness: f64,
+    first: Tail,
+) -> Pair {
+    let mut sum = first.factor;
+    let mut last = first.factor.hi;
+    for i in 0..4000u32 {
+        let n = node(&r, sign * ((i as f64) + 1.0));
+        let x = product(n, inner(&t, pair_mul(q, n.s), part, fineness));
+        let v = value(Tail { log: pair_add(x.log, negated(first.log)), factor: x.factor });
+        sum = pair_add(sum, v);
+        // A NaN ends it too.
+        if !(v.hi >= ENOUGH * sum.hi || v.hi > last) {
+            break;
+        }
+        last = v.hi;
+    }
+    sum
+}
+
+fn integral(q: Pair, k: f64, df: f64, part: Part, fineness: f64) -> Tail {
+    if df == INFINITY {
+        let t = table(k, q.hi, fineness);
+        return inner(&t, q, part, fineness);
+    }
+    let c = centre(q.hi, k, df, part);
+    let r = rule(
+        df,
+        alike(q.hi * exp(c), k, df * exp(2.0 * c), df, part),
+        c,
+        0.32 / ln(k) - 0.016,
+        fineness,
+    );
+    // Ranges above 64 have a probability below e^-800.
+    let t = table(k, 64.0, fineness);
+    let n = node(&r, 0.0);
+    let first = product(n, inner(&t, pair_mul(q, n.s), part, fineness));
+    let left = half_line(&t, &r, q, part, -1.0, fineness, first);
+    let half = Tail { log: first.log, factor: left };
+    Tail { log: first.log, factor: half_line(&t, &r, q, part, 1.0, fineness, half) }
+}
+
+/// `t` times `e^l`.
+fn raised(t: Tail, l: Pair) -> Tail {
+    Tail { log: pair_add(t.log, l), factor: t.factor }
+}
+
+/// `e^x` as a pair.
+fn power(x: Pair) -> Pair {
+    let p = exp_extended(x);
+    times(p.value, power_of_two(p.exponent))
+}
+
+pub fn tail(q: Pair, k: f64, df: f64, upper: bool, fineness: f64) -> Tail {
+    let l = ln_extended(q);
+    if l.hi > LARGE {
+        if df == INFINITY {
+            return whole(!upper);
+        }
+        let edge = integral(power(exactly(LARGE)), k, df, Part::Upper, fineness);
+        let t = raised(edge, pair_mul(exactly(-df), pair_add(l, exactly(-LARGE))));
+        return if upper { t } else { complement(t) };
+    }
+    if l.hi < -LARGE {
+        let edge = integral(power(exactly(-LARGE)), k, df, Part::Lower, fineness);
+        let t = raised(edge, pair_mul(exactly(k - 1.0), pair_add(l, exactly(LARGE))));
+        return if upper { complement(t) } else { t };
+    }
+    integral(q, k, df, if upper { Part::Upper } else { Part::Lower }, fineness)
+}
+
+pub fn density(q: Pair, k: f64, df: f64, fineness: f64) -> Tail {
+    let l = ln_extended(q);
+    if l.hi > LARGE {
+        if df == INFINITY {
+            return whole(false);
+        }
+        let edge = integral(power(exactly(LARGE)), k, df, Part::Density, fineness);
+        return raised(edge, pair_mul(exactly(-df), pair_add(l, exactly(-LARGE))));
+    }
+    if l.hi < -LARGE {
+        let edge = integral(power(exactly(-LARGE)), k, df, Part::Density, fineness);
+        return raised(edge, pair_mul(exactly(k - 1.0), pair_add(l, exactly(LARGE))));
+    }
+    integral(q, k, df, Part::Density, fineness)
+}
+
+pub fn smaller(q: Pair, k: f64, df: f64) -> Smaller {
+    let up = tail(q, k, df, true, 1.0);
+    if rounded(up) > 0.6 {
+        Smaller { tail: tail(q, k, df, false, 1.0), upper: false }
+    } else {
+        Smaller { tail: up, upper: true }
+    }
+}
+
+fn probability(q: f64, k: usize, df: f64, upper: bool) -> f64 {
+    let n = groups(k);
+    if q != q || !valid(n, df) {
+        return NAN;
+    }
+    if q <= 0.0 || q == INFINITY {
+        return if (q <= 0.0) == upper { 1.0 } else { 0.0 };
+    }
+    let s = smaller(exactly(q), n, df);
+    rounded(if s.upper == upper { s.tail } else { complement(s.tail) })
+}
+
+pub fn cdf(q: f64, k: usize, df: f64) -> f64 {
+    probability(q, k, df, false)
+}
+
+pub fn sf(q: f64, k: usize, df: f64) -> f64 {
+    probability(q, k, df, true)
+}
+
+pub fn pdf(q: f64, k: usize, df: f64) -> f64 {
+    let n = groups(k);
+    if q != q || !valid(n, df) {
+        return NAN;
+    }
+    if q < 0.0 || q == INFINITY {
+        return 0.0;
+    }
+    if q == 0.0 {
+        if n > 2.0 {
+            return 0.0;
+        }
+        // The density at a small number, which is the one at 0 to every digit.
+        return rounded(over(density(exactly(1e-30), n, df, 1.0), 1e-30));
+    }
+    rounded(over(density(exactly(q), n, df, 1.0), q))
+}
+
+/// The probability as a function of `ln q`, of which both tails are log-concave.
+struct Logarithmic {
+    k: f64,
+    df: f64,
+    upper: bool,
+}
+
+impl Curve for Logarithmic {
+    fn read(&self, place: f64) -> Reading {
+        let q = power(exactly(place));
+        Reading {
+            tail: tail(q, self.k, self.df, self.upper, 1.0),
+            slope: density(q, self.k, self.df, 1.0),
+        }
+    }
+}
+
+/// `ln q` from the sum of the probabilities of all pairs.
+fn start(p: f64, k: f64, df: f64) -> f64 {
+    let each = p / (k * (k - 1.0));
+    let t = if df == INFINITY {
+        ml_normal::sf_quantile(each)
+    } else {
+        ml_student::sf_quantile(each, df)
+    };
+    if t > 0.0 && t < INFINITY { ln(t) + 0.3465735902799727 } else { 0.0 }
+}
+
+fn inverse(p: f64, k: usize, df: f64, upper: bool) -> Pair {
+    let n = groups(k);
+    if !(p >= 0.0 && p <= 1.0) || !valid(n, df) {
+        return exactly(NAN);
+    }
+    if p == 0.0 || p == 1.0 {
+        return exactly(if (p == 0.0) == upper { INFINITY } else { 0.0 });
+    }
+    let s = sides(exactly(p));
+    let side: bool = upper == s.first;
+    let above_it = if upper { p } else { 1.0 - p };
+    let c = Logarithmic { k: n, df: df, upper: side };
+    let l = solved(&c, s.small, start(above_it, n, df), !side, -740.0, 700.0);
+    if l.hi != l.hi { l } else { power(l) }
+}
+
+pub fn quantile(p: f64, k: usize, df: f64) -> f64 {
+    let q = inverse(p, k, df, false);
+    q.hi + q.lo
+}
+
+pub fn sf_quantile(p: f64, k: usize, df: f64) -> f64 {
+    let q = inverse(p, k, df, true);
+    q.hi + q.lo
+}
+
+pub fn sf_quantile_pair(p: f64, k: usize, df: f64) -> Pair {
+    inverse(p, k, df, true)
+}

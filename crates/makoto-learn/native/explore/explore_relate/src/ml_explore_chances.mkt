@@ -1,0 +1,140 @@
+use ml_exp::exp;
+use ml_gamma::ln_gamma;
+use ml_hyper::{atanh, tanh};
+use ml_infer::options;
+use ml_infer_adjust::{Adjustment, adjusted_present};
+use ml_infer_chi::independence;
+use ml_infer_correlation::pearson_test;
+use ml_infer_kruskal::kruskal_wallis_present;
+use ml_infer_spearman::spearman_test;
+use ml_real::is_nan;
+use ml_sort::sort;
+
+fn missing() -> f64 {
+    f64_from_bits(0x7ff8000000000000)
+}
+
+pub fn of_spearman(x: &[f64], y: &[f64]) -> Result<Test, Error> {
+    if x.len() <= 12 {
+        return spearman_test(&x, &y, options());
+    }
+    let mut t = pearson_test(&x, &y, options())?;
+    t.kind = Kind::Spearman;
+    Ok(t)
+}
+
+pub fn of_groups(codes: &[usize], levels: usize, ys: &[f64]) -> Result<Test, Error> {
+    kruskal_wallis_present(&codes, levels, &ys)
+}
+
+pub fn of_counts(t: &Contingency) -> Result<Test, Error> {
+    independence(&t, false)
+}
+
+pub fn of_distance(c: f64, n: usize) -> f64 {
+    if is_nan(c) {
+        return missing();
+    }
+    let x = n as% f64 * c + 1.0;
+    if x <= 0.0 {
+        return 1.0;
+    }
+    ml_chi_squared::sf(x, 1.0)
+}
+
+pub fn either(p: f64, q: f64) -> f64 {
+    if is_nan(p) {
+        return q;
+    }
+    if is_nan(q) {
+        return p;
+    }
+    let least = 2.0 * (if p < q { p } else { q });
+    if least < 1.0 { least } else { 1.0 }
+}
+
+pub fn around(rho: f64, n: usize) -> Interval {
+    if n < 4 || is_nan(rho) {
+        return Interval { low: missing(), high: missing() };
+    }
+    if f64_abs(rho) >= 1.0 {
+        return Interval { low: rho, high: rho };
+    }
+    let z = atanh(rho);
+    // The 97.5th percentile of the normal distribution.
+    let far = 1.959963984540054 * f64_sqrt((1.0 + rho * rho / 2.0) / (n -% 3) as% f64);
+    Interval { low: tanh(z - far), high: tanh(z + far) }
+}
+
+pub fn adjusted(ps: &[f64]) -> Result<Vec<f64>, Error> {
+    adjusted_present(&ps, Adjustment::BenjaminiHochberg)
+}
+
+/// `ln n!`
+fn ln_factorial(n: usize) -> f64 {
+    ln_gamma(n as% f64 + 1.0)
+}
+
+/// The sum of `ln n!` over the lengths `n` of the runs of equal elements.
+fn of_runs(v: &[u64]) -> f64 {
+    let mut sum: f64 = 0.0;
+    let mut run: usize = 0;
+    for i in 0..v.len() {
+        if i > 0 && v[i] != v[i - 1] {
+            sum += ln_factorial(run);
+            run = 0;
+        }
+        run = run +% 1;
+    }
+    sum + ln_factorial(run)
+}
+
+fn firsts(v: &mut [u64], width: u64) {
+    for i in 0..v.len() {
+        v[i] = if width == 0 { 0 } else { v[i] / width };
+    }
+}
+
+/// Turn `first * width + second` into `second`.
+fn seconds(v: &mut [u64], width: u64) {
+    for i in 0..v.len() {
+        v[i] = if width == 0 { 0 } else { v[i] % width };
+    }
+}
+
+pub fn of_table(j: &mut Joint) -> Result<f64, Error> {
+    let n = j.keys.len();
+    if n == 0 {
+        return Ok(1.0);
+    }
+    let mut second = ml_vec::copied(&j.keys)?;
+    seconds(&mut second, j.width);
+    sort(&mut second)?;
+    let ln_second = of_runs(&second);
+    sort(&mut j.keys)?;
+    let ln_cells = of_runs(&j.keys);
+    // The keys are in the order of the first codes too.
+    firsts(&mut j.keys, j.width);
+    let ln_first = of_runs(&j.keys);
+    let p = exp(ln_first + ln_second - ln_factorial(n) - ln_cells);
+    Ok(if p < 1.0 { p } else { 1.0 })
+}
+
+pub fn name_test(b: &mut Buffer, k: Kind) {
+    ml_infer_names::kind(&mut b, k);
+}
+
+pub fn name_reference(b: &mut Buffer, r: Reference) {
+    ml_infer_names::reference(&mut b, r);
+}
+
+pub fn name_caution(b: &mut Buffer, c: Caution) {
+    ml_infer_names::caution(&mut b, c);
+}
+
+pub fn careful(c: Caution) -> bool {
+    match c {
+        Caution::Clear => false,
+        _ => true,
+    }
+}

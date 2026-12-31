@@ -1,0 +1,51 @@
+use ml_error::Error;
+
+/// Isotonic regression: the numbers `f`, one for each different predictor, that never fall (or
+/// never rise) as the predictor grows and have the least `sum w (y - f(x))^2`.
+///
+/// There is exactly one such curve. It is made of blocks of neighbouring predictors, and on a
+/// block it is the weighted mean of the responses there. The blocks are found by pooling
+/// neighbours that are in the wrong order (Ayer and others), in one pass after sorting. The sums
+/// of a block and the comparisons of two means have twice the precision of a number, so the
+/// values are the exact ones rounded, except in rare cases where the exact mean lies next to the
+/// middle between two numbers. README.md says how often that was seen.
+///
+/// No assumption is made about the shape of the curve but the order, and there are no standard
+/// errors.
+
+#[derive(Copy)]
+pub enum Direction {
+    /// The curve never falls.
+    Rising,
+    /// The curve never rises.
+    Falling,
+}
+
+pub struct Isotonic {
+    /// The different predictors in increasing order. Only equal numbers count as equal.
+    pub xs: Vec<f64>,
+    /// The curve at each of them.
+    pub values: Vec<f64>,
+    /// The position in `xs` where each block begins. A block is all neighbours with one value.
+    pub blocks: Vec<usize>,
+    /// The curve at each row of the data.
+    pub fitted: Vec<f64>,
+    /// `sum w (y - f(x))^2`.
+    pub residual_squares: f64,
+}
+
+/// Fit the curve. An empty list of `weights` stands for weights of 1. A row of weight 0 takes no
+/// part, and the curve at its predictor is that of the block before, or of the first block.
+///
+/// `Error::Shape` when the lengths differ. `Error::Domain` for an infinity or a NaN, for a
+/// negative weight, and without a positive weight.
+pub fn fit(xs: &[f64], ys: &[f64], weights: &[f64], direction: Direction) -> Result<Isotonic, Error>
+    uses alloc
+    ensures match result {
+        Ok(c) => c.fitted.len() == xs.len() && c.values.len() == c.xs.len(),
+        Err(_) => true,
+    };
+
+/// The curve at `x`: on the straight line between the values at the two predictors next to it,
+/// and the first or last value outside of them. NaN for a NaN.
+pub fn at(c: &Isotonic, x: f64) -> f64;

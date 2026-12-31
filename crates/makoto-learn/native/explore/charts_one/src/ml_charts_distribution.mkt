@@ -1,0 +1,444 @@
+use ml_buffer::Buffer;
+use ml_charts_data::{as_numbers, present};
+use ml_charts_density::{Account, account, density_of, flag_density, tell_density};
+use ml_charts_page::{
+    blank,
+    count_ticks,
+    laid_out,
+    plain_name,
+    say_counts,
+    sparse,
+    tell_all,
+    title_from,
+    whole_ticks,
+    x_axis,
+};
+use ml_charts_spread::{folded, is_log, unfold, unfolded};
+use ml_charts_text::{count, counted, number};
+use ml_plot_scale::Scale;
+use ml_plot_theme::{column, hue};
+use ml_real::{max, min};
+use ml_shapes::Marker;
+use ml_stats_box::{BoxSummary, REACH, box_summary};
+use ml_stats_density::Density;
+use ml_stats_histogram::{Histogram, histogram_within};
+use ml_stats_order::sorted;
+use ml_stats_quantile::{Method, quantile_of_sorted};
+use ml_vec::push;
+
+pub fn distribution_options() -> DistributionOptions {
+    DistributionOptions {
+        theme: column(),
+        axis: Spread::Automatic,
+        bins: Rule::Automatic,
+        most_bins: 80,
+        density: true,
+        bandwidth: None,
+        boxed: true,
+        cut: true,
+        rug: 150,
+        stated: true,
+    }
+}
+
+pub fn distribution(x: &Numbers, o: DistributionOptions) -> Result<Figure, Error> {
+    let mut f = Figure::new(o.theme);
+    distribution_on(&mut f, &x, o)?;
+    Ok(f)
+}
+
+/// The numbers as they are drawn: sorted, and their logarithms if the axis is logarithmic.
+struct Drawn {
+    values: Vec<f64>,
+    log: bool,
+    /// Those within the axis, and how many are below and above it.
+    inside: Vec<f64>,
+    below: usize,
+    above: usize,
+}
+
+fn at(xs: &[f64], i: usize) -> f64 {
+    if i < xs.len() { xs[i] } else { 0.0 / 0.0 }
+}
+
+fn last(xs: &[f64]) -> f64 {
+    let n = xs.len();
+    if n > 0 { xs[n - 1] } else { 0.0 / 0.0 }
+}
+
+fn prepared(x: &Numbers, o: DistributionOptions) -> Result<Drawn, Error>
+    uses alloc
+{
+    let all = present(&x)?;
+    let log = is_log(&all, o.axis)?;
+    let own = folded(&all, log)?;
+    within(sorted(&own)?, log, o.cut)
+}
+
+/// Choose the ends of the axis.
+fn within(xs: Vec<f64>, log: bool, cut: bool) -> Result<Drawn, Error>
+    uses alloc
+{
+    let mut low = at(&xs, 0);
+    let mut high = last(&xs);
+    if cut && xs.len() > 0 {
+        let first = quantile_of_sorted(&xs, 0.25, Method::Linear)?;
+        let third = quantile_of_sorted(&xs, 0.75, Method::Linear)?;
+        let wide = third - first;
+        if wide > 0.0 && high - low > 100.0 * wide {
+            low = max(low, first - 5.0 * wide);
+            high = min(high, third + 5.0 * wide);
+        }
+    }
+    let mut d = Drawn { values: vec_new(), log: log, inside: vec_new(), below: 0, above: 0 };
+    for i in 0..xs.len() {
+        let x = at(&xs, i);
+        if x < low {
+            d.below = d.below +% 1;
+        } else if x > high {
+            d.above = d.above +% 1;
+        } else {
+            push(&mut d.inside, x)?;
+        }
+    }
+    d.values = xs;
+    Ok(d)
+}
+
+/// Bins, and why there are as many.
+struct Bins {
+    edges: Vec<f64>,
+    /// The number that the rule asked for, if there are fewer, and whether it asked for even more than
+    /// `ml_stats_edges::MOST_BINS`.
+    asked: usize,
+    capped: bool,
+    whole: bool,
+}
+
+fn all_whole(xs: &[f64]) -> bool {
+    for i in 0..xs.len() {
+        if xs[i] != f64_floor(xs[i]) || f64_abs(xs[i]) > 1e15 {
+            return false;
+        }
+    }
+    true
+}
+
+/// Take a vector out of a record.
+fn taken(v: &mut Vec<f64>) -> Vec<f64> {
+    mem_replace(&mut v, vec_new())
+}
+
+fn bins_for(d: &Drawn, o: DistributionOptions) -> Result<Bins, Error>
+    uses alloc
+{
+    let most: usize = if o.most_bins > 0 { o.most_bins } else { 1 };
+    let mut first = ml_stats_edges::bin_edges(&d.inside, o.bins)?;
+    let asked = first.edges.len() -% 1;
+    let capped = first.capped;
+    let told = if asked > most || capped { asked } else { 0 };
+    let low = at(&d.inside, 0);
+    let high = last(&d.inside);
+    if !d.log && all_whole(&d.inside) && high - low < 1e15 {
+        let span = high - low + 1.0;
+        let count = if asked < most { asked } else { most };
+        let mut wide = f64_ceil(span / count as% f64);
+        if span <= most as% f64 {
+            wide = 1.0;
+        }
+        let bins: usize = f64_ceil(span / wide) as% usize;
+        if bins > 1000000 {
+            return Err(Error::Limit);
+        }
+        let mut edges: Vec<f64> = vec_new();
+        for i in 0..bins + 1 {
+            push(&mut edges, low - 0.5 + i as% f64 * wide)?;
+        }
+        return Ok(Bins { edges: edges, asked: told, capped: capped, whole: true });
+    }
+    if asked > most {
+        let mut fewer = ml_stats_edges::bin_edges(&d.inside, Rule::Count(most))?;
+        let few = taken(&mut fewer.edges);
+        return Ok(Bins { edges: few, asked: told, capped: capped || fewer.capped, whole: false });
+    }
+    let all = taken(&mut first.edges);
+    Ok(Bins { edges: all, asked: told, capped: capped, whole: false })
+}
+
+/// The number of different values of a sorted list.
+fn different(xs: &[f64]) -> usize {
+    let mut n: usize = 0;
+    for i in 0..xs.len() {
+        if i == 0 || xs[i] != xs[i - 1] {
+            n = n +% 1;
+        }
+    }
+    n
+}
+
+/// The density over the bins, or none for few different whole numbers.
+fn estimate(d: &Drawn, b: &Bins, o: DistributionOptions, a: &mut Account) -> Result<
+    Option<Density>,
+    Error,
+>
+    uses alloc
+{
+    if !o.density || b.whole && different(&d.values) < 12 {
+        return Ok(None);
+    }
+    let low = at(&b.edges, 0);
+    let high = last(&b.edges);
+    density_of(&d.values, o.bandwidth, low, high, POINTS, !d.log, &mut a)
+}
+
+/// Points of the curve of a density.
+const POINTS: usize = 241;
+
+fn highest(xs: &[f64]) -> f64 {
+    let mut top: f64 = 0.0;
+    for i in 0..xs.len() {
+        top = max(top, xs[i]);
+    }
+    top
+}
+
+fn scaled(xs: &[f64], factor: f64) -> Result<Vec<f64>, Error>
+    uses alloc
+{
+    let mut out: Vec<f64> = vec_new();
+    for i in 0..xs.len() {
+        push(&mut out, xs[i] * factor)?;
+    }
+    Ok(out)
+}
+
+pub fn distribution_on(f: &mut Figure, x: &Numbers, o: DistributionOptions) -> Result<(), Error> {
+    x_axis(&mut f, &x);
+    let d = prepared(&x, o)?;
+    let n = d.values.len();
+    if n == 0 {
+        if o.stated {
+            let mut b = Buffer::new();
+            say_counts(&mut b, x.used, x.missing, x.infinite);
+            title_from(&mut f, b);
+        }
+        blank(&mut f, "No values");
+        return Ok(());
+    }
+    if d.log {
+        f.x_scale(Scale::Log);
+    }
+    let bins = bins_for(&d, o)?;
+    let h = histogram_within(&d.inside, &bins.edges)?;
+    let mut a: Account = account();
+    let curve = estimate(&d, &bins, o, &mut a)?;
+    if o.stated {
+        let mut b = Buffer::new();
+        say_counts(&mut b, x.used, x.missing, x.infinite);
+        say_beyond(&mut b, &d);
+        say_bins(&mut b, &bins);
+        flag_density(&mut b, a);
+        title_from(&mut f, b);
+    }
+    let heights = as_numbers(&h.counts)?;
+    let mut top = highest(&heights);
+    let c = hue(&f.theme, 0);
+    let edges = unfolded(&bins.edges, d.log)?;
+    f.histogram(&edges, &heights);
+    f.color(c);
+    f.fade(0.45);
+    if let Some(e) = curve {
+        let wide = at(&bins.edges, 1) - at(&bins.edges, 0);
+        let ys = scaled(&e.values, n as% f64 * wide)?;
+        let xs = unfolded(&e.grid, d.log)?;
+        f.line(&xs, &ys);
+        f.color(c);
+        top = max(top, highest(&ys));
+        describe(&mut f, &x, &d, &bins, Some(e.bandwidth), a);
+    } else {
+        describe(&mut f, &x, &d, &bins, None, a);
+    }
+    f.y_label("Count");
+    if n <= o.rug {
+        let xs = unfolded(&d.inside, d.log)?;
+        f.rug(&xs);
+        f.color(c);
+    }
+    if o.boxed {
+        let s = box_summary(&d.values, Method::Linear, REACH)?;
+        let room = [at(&bins.edges, 0), last(&bins.edges)];
+        draw_box(&mut f, &s, d.log, 1.14 * top, 0.055 * top, &room)?;
+        f.y_range(0.0, 1.24 * top);
+        let ticks = count_ticks(top, true)?;
+        f.y_ticks(&ticks);
+    } else {
+        f.y_range(0.0, 1.05 * top);
+        if top < 30.0 {
+            let place = laid_out(&f, f.here)?;
+            whole_ticks(&mut f, 1.05 * top, place.area.top - place.area.bottom);
+        }
+    }
+    Ok(())
+}
+
+/// The sorted numbers from `low` to `high`.
+fn between(xs: &[f64], low: f64, high: f64) -> Result<Vec<f64>, Error>
+    uses alloc
+{
+    let mut out: Vec<f64> = vec_new();
+    for i in 0..xs.len() {
+        if xs[i] >= low && xs[i] <= high {
+            push(&mut out, xs[i])?;
+        }
+    }
+    Ok(out)
+}
+
+/// Say above the panel how many values the axis leaves out.
+fn say_beyond(b: &mut Buffer, d: &Drawn)
+    uses alloc
+{
+    if d.below +% d.above > 0 {
+        b.text(", ");
+        count(&mut b, d.below +% d.above);
+        b.text(" beyond the axis");
+    }
+}
+
+/// Say in the description where those are.
+fn tell_beyond(b: &mut Buffer, d: &Drawn)
+    uses alloc
+{
+    if d.below > 0 {
+        b.byte(32);
+        counted(&mut b, d.below, "value");
+        b.text(" below the axis, down to ");
+        number(&mut b, unfold(at(&d.values, 0), d.log), 4);
+        b.text(".");
+    }
+    if d.above > 0 {
+        b.byte(32);
+        counted(&mut b, d.above, "value");
+        b.text(" above the axis, up to ");
+        number(&mut b, unfold(last(&d.values), d.log), 4);
+        b.text(".");
+    }
+    if d.below +% d.above > 0 {
+        b.text(" The box and the density count all values.");
+    }
+}
+
+/// Draw a lying box around the height `y`, which reaches `half` up and down.
+fn draw_box(f: &mut Figure, s: &BoxSummary, log: bool, y: f64, half: f64, room: &[f64]) -> Result<
+    (),
+    Error,
+>
+    uses alloc
+{
+    let c = hue(&f.theme, 0);
+    let five = [s.lower_whisker, s.lower_quartile, s.median, s.upper_quartile, s.upper_whisker];
+    let u = unfolded(&five, log)?;
+    let line = f.theme.line;
+    let ring = 0.55 * f.theme.marker;
+    let x0 = [at(&u, 0), at(&u, 3)];
+    let x1 = [at(&u, 1), at(&u, 4)];
+    let level = [y, y];
+    f.segments(&x0, &level, &x1, &level);
+    f.color(c);
+    f.width(0.75 * line);
+    let xs = [at(&u, 1), at(&u, 3), at(&u, 3), at(&u, 1)];
+    let ys = [y - half, y - half, y + half, y + half];
+    f.polygon(&xs, &ys);
+    f.color(c);
+    f.width(0.75 * line);
+    let middle = [at(&u, 2)];
+    let from = [y - half];
+    let to = [y + half];
+    f.segments(&middle, &from, &middle, &to);
+    f.color(c);
+    f.width(1.65 * line);
+    if s.outliers.len() > 0 {
+        // Rings closer than a quarter of a percent of the axis are drawn once.
+        let low = at(&room, 0);
+        let high = at(&room, 1);
+        let all = sorted(&s.outliers)?;
+        let far = between(&all, low, high)?;
+        let few = sparse(&far, (high - low) / 400.0)?;
+        let at_x = unfolded(&few, log)?;
+        let at_y = ml_vec::filled(at_x.len(), y)?;
+        f.scatter(&at_x, &at_y);
+        f.color(c);
+        f.marker(Marker::Circle);
+        f.hollow();
+        f.size(ring);
+    }
+    Ok(())
+}
+
+/// Say above the panel when there are fewer bins than the rule asked for.
+fn say_bins(b: &mut Buffer, bins: &Bins)
+    uses alloc
+{
+    if bins.asked > 0 {
+        b.text(", ");
+        count(&mut b, bins.edges.len() -% 1);
+        b.text(" bins instead of ");
+        if bins.capped {
+            b.text("over ");
+        }
+        count(&mut b, bins.asked);
+    }
+}
+
+/// Say in the description what was drawn.
+fn describe(f: &mut Figure, x: &Numbers, d: &Drawn, bins: &Bins, width: Option<f64>, a: Account)
+    uses alloc
+{
+    let log = d.log;
+    let mut b = Buffer::new();
+    b.text("Distribution of ");
+    plain_name(&mut b, &x.name);
+    b.text(": ");
+    counted(&mut b, x.used, "value");
+    if x.missing > 0 {
+        b.text(", ");
+        count(&mut b, x.missing);
+        b.text(" missing");
+    }
+    if x.infinite > 0 {
+        b.text(", ");
+        count(&mut b, x.infinite);
+        b.text(" infinite and not shown");
+    }
+    b.text(".");
+    tell_beyond(&mut b, &d);
+    b.text(" The histogram has ");
+    let n = bins.edges.len() -% 1;
+    counted(&mut b, n, "bin");
+    if bins.asked > 0 {
+        b.text(" (the rule asked for ");
+        if bins.capped {
+            b.text("more than ");
+        }
+        count(&mut b, bins.asked);
+        b.text(")");
+    }
+    if n > 0 {
+        b.text(" of width ");
+        number(&mut b, at(&bins.edges, 1) - at(&bins.edges, 0), 3);
+        if log {
+            b.text(" in the decimal logarithm");
+        }
+    }
+    b.text(".");
+    if let Some(w) = width {
+        b.text(" The curve is a density estimate of bandwidth ");
+        number(&mut b, w, 2);
+        if log {
+            b.text(" in the decimal logarithm");
+        }
+        b.text(", scaled to the counts.");
+    }
+    tell_density(&mut b, a);
+    tell_all(&mut f, b);
+}

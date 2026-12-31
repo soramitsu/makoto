@@ -1,0 +1,639 @@
+use learn_failure::{made, put, refuse};
+use learn_graph_layer::{Layer, MAX_HOPS, copied};
+use learn_graph_seeds::{before, bias, cost, seeds};
+use learn_graph_walk::Neighborhood;
+use learn_model::Model;
+use learn_regression::{Incremental, affine, incremental_loss};
+use learn_sample::{Linear, Sample};
+use ml_error::Error;
+use ml_real::order_key;
+
+/// The number of layer lists that survive each depth.
+const BEAM: usize = 12;
+
+const MESSAGES: [i32; 4] = [-2, -1, 1, 2];
+
+const STEPS: [i32; 5] = [16, 8, 4, 2, 1];
+
+/// The final state of a root and the sum of the states of its senders.
+#[derive(Copy)]
+struct Root {
+    own: u8,
+    incoming: i32,
+}
+
+/// The observations under some layers.
+///
+/// A candidate next layer needs only the final root state and its incoming
+/// sum. Reuse those values over all the shared weights and thresholds being
+/// compared. Only surviving prefixes require updates over an entire graph.
+struct Prefix {
+    rows: Vec<Sample>,
+    /// Keep the inputs to the inner search contiguous, independent of the
+    /// number of columns accumulated in each sample by previous layers.
+    roots: Vec<Root>,
+}
+
+/// The states of the largest graph, twice, and one value per graph.
+struct Space {
+    state: Vec<u8>,
+    next: Vec<u8>,
+    column: Vec<f64>,
+}
+
+fn prefix(graphs: &[Neighborhood], labels: &[i64], layers: &[Layer], store: &mut Space) -> Result<
+    Prefix,
+    Failure,
+>
+    uses alloc
+{
+    let mut rows: Vec<Sample> = vec_new();
+    let mut roots: Vec<Root> = vec_new();
+    for i in 0..graphs.len() {
+        if i < labels.len() {
+            let mut walk = graphs[i].evaluate(&layers, &mut store.state, &mut store.next)?;
+            put(&mut roots, Root { own: walk.own, incoming: walk.incoming })?;
+            let x = mem_replace(&mut walk.roots, vec_new());
+            put(&mut rows, Sample { x: x, y: labels[i] })?;
+        }
+    }
+    Ok(Prefix { rows: rows, roots: roots })
+}
+
+/// The root states after one more layer.
+fn project(roots: &[Root], layer: Layer, column: &mut [f64]) {
+    for i in 0..column.len() {
+        if i < roots.len() {
+            column[i] = layer.activate(roots[i].own, roots[i].incoming) as f64;
+        }
+    }
+}
+
+struct Path {
+    layers: Vec<Layer>,
+    loss: f64,
+}
+
+/// Whether a path comes before another. Prefer inexpensive arithmetic among indistinguishable
+/// fits.
+fn precedes(a: &Path, b: &Path) -> bool {
+    let x: i64 = order_key(a.loss);
+    let y: i64 = order_key(b.loss);
+    if x != y {
+        return x < y;
+    }
+    let p: i32 = cost(&a.layers);
+    let q: i32 = cost(&b.layers);
+    if p != q {
+        return p < q;
+    }
+    before(&a.layers, &b.layers)
+}
+
+/// Insert a path at its place among the best, and drop the last one of too many.
+fn insert(beam: &mut Vec<Path>, path: Path) -> Result<(), Failure>
+    uses alloc
+{
+    let mut at: usize = beam.len();
+    for i in 0..beam.len() {
+        if !precedes(&beam[i], &path) {
+            at = i;
+            break;
+        }
+    }
+    if at >= BEAM {
+        return Ok(());
+    }
+    put(&mut beam, path)?;
+    let mut k: usize = beam.len();
+    while k > at + 1
+        invariant k <= beam.len()
+        decreases k
+    {
+        swap(&mut beam, k - 1);
+        k = k - 1;
+    }
+    if beam.len() > BEAM {
+        let end: usize = beam.len() - 1;
+        let last = vec_remove(&mut beam, end);
+    }
+    Ok(())
+}
+
+fn nothing() -> Path {
+    Path { layers: vec_new(), loss: 0.0 }
+}
+
+/// Swap the paths `k - 1` and `k`.
+fn swap(beam: &mut [Path], k: usize)
+    ensures beam.len() == old(beam).len()
+{
+    if k > 0 && k < beam.len() {
+        let moved = mem_replace(&mut beam[k], nothing());
+        let other = mem_replace(&mut beam[k - 1], moved);
+        let empty = mem_replace(&mut beam[k], other);
+    }
+}
+
+/// The loss of the last path when the beam is full.
+fn worst(beam: &[Path]) -> Option<f64> {
+    if beam.len() == BEAM { Some(beam[11].loss) } else { None }
+}
+
+/// Score all next layers with one weight of the old state.
+fn extend_own(
+    inputs: &Prefix,
+    score: &Incremental,
+    layers: &[Layer],
+    own: i32,
+    column: &mut [f64],
+    next: &mut Vec<Path>,
+) -> Result<(), Failure>
+    uses alloc
+{
+    for m in 0..4usize {
+        for j in 0..17usize {
+            let layer = Layer { own: own, incoming: MESSAGES[m], bias: bias(j) };
+            project(&inputs.roots, layer, &mut column);
+            match score.loss(&column) {
+                Some(loss) => {
+                    let mut skip = false;
+                    match worst(&next) {
+                        Some(least) => {
+                            skip = least < loss;
+                        }
+                        None => {}
+                    }
+                    if !skip {
+                        let mut longer = copied(&layers)?;
+                        put(&mut longer, layer)?;
+                        insert(&mut next, Path { layers: longer, loss: loss })?;
+                    }
+                }
+                None => {}
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The best lists of `depth` layers.
+fn extend(
+    graphs: &[Neighborhood],
+    labels: &[i64],
+    output: Bounds,
+    previous: &[Vec<Layer>],
+    depth: usize,
+    store: &mut Space,
+) -> Result<Vec<Path>, Failure>
+    uses alloc
+{
+    let mut next: Vec<Path> = vec_new();
+    let starts = seeds(&previous, depth)?;
+    for s in 0..starts.len() {
+        if s < starts.len() {
+            extend_one(&graphs, &labels, output, &starts[s], &mut store, &mut next)?;
+        }
+    }
+    Ok(next)
+}
+
+/// Score all next layers after `layers`.
+fn extend_one(
+    graphs: &[Neighborhood],
+    labels: &[i64],
+    output: Bounds,
+    layers: &[Layer],
+    store: &mut Space,
+    next: &mut Vec<Path>,
+) -> Result<(), Failure>
+    uses alloc
+{
+    let inputs = prefix(&graphs, &labels, &layers, &mut store)?;
+    match incremental_loss(&inputs.rows, output)? {
+        Some(score) => {
+            for w in 0..5i32 {
+                extend_own(&inputs, &score, &layers, w - 2, &mut store.column, &mut next)?;
+            }
+        }
+        None => {}
+    }
+    Ok(())
+}
+
+/// Score a path whose last layer is replaced. `rows` are the inputs without that layer.
+fn rescored(
+    inputs: &Prefix,
+    score: &Option<Incremental>,
+    layer: Layer,
+    column: &mut [f64],
+) -> Option<f64> {
+    match score {
+        Some(s) => {
+            project(&inputs.roots, layer, &mut column);
+            s.loss(&column)
+        }
+        None => None,
+    }
+}
+
+/// The best bias of layer `i` so far.
+#[derive(Copy)]
+struct Bend {
+    bias: i32,
+    loss: f64,
+}
+
+fn with_bias(layer: Layer, bias: i32) -> Layer {
+    Layer { own: layer.own, incoming: layer.incoming, bias: bias }
+}
+
+/// Keep a bias when its loss is a strict improvement.
+fn kept(present: Bend, bias: i32, loss: Option<f64>) -> Bend {
+    match loss {
+        Some(better) => if better < present.loss {
+            Bend { bias: bias, loss: better }
+        } else {
+            present
+        },
+        None => present,
+    }
+}
+
+/// Refine the last bias, which leaves the prefix and its QR basis intact.
+fn refine_last(
+    graphs: &[Neighborhood],
+    labels: &[i64],
+    output: Bounds,
+    path: &mut Path,
+    store: &mut Space,
+) -> Result<(), Failure>
+    uses alloc
+{
+    if path.layers.len() == 0 {
+        return Ok(());
+    }
+    let last: usize = path.layers.len() - 1;
+    let inputs = prefix(&graphs, &labels, &path.layers[0..last], &mut store)?;
+    let score = incremental_loss(&inputs.rows, output)?;
+    let layer: Layer = path.layers[last];
+    let mut best = Bend { bias: layer.bias, loss: path.loss };
+    for s in 0..5usize {
+        let initial: i32 = best.bias;
+        for side in 0..2usize {
+            let b: i32 = if side == 0 { initial -% STEPS[s] } else { initial +% STEPS[s] };
+            if -255 <= b && b <= 255 && best.loss != 0.0 {
+                let loss = rescored(&inputs, &score, with_bias(layer, b), &mut store.column);
+                best = kept(best, b, loss);
+            }
+        }
+    }
+    path.loss = best.loss;
+    path.layers[last] = with_bias(layer, best.bias);
+    Ok(())
+}
+
+/// The loss of some layers from the start.
+fn scored(
+    graphs: &[Neighborhood],
+    labels: &[i64],
+    output: Bounds,
+    layers: &[Layer],
+    store: &mut Space,
+) -> Result<Option<f64>, Failure>
+    uses alloc
+{
+    if layers.len() == 0 {
+        return Ok(None);
+    }
+    let last: usize = layers.len() - 1;
+    let inputs = prefix(&graphs, &labels, &layers[0..last], &mut store)?;
+    let score = incremental_loss(&inputs.rows, output)?;
+    let loss = rescored(&inputs, &score, layers[last], &mut store.column);
+    Ok(loss)
+}
+
+/// Refine the bias of layer `i`, which reruns all its descendants and refits the output
+/// projection.
+fn refine_inner(
+    graphs: &[Neighborhood],
+    labels: &[i64],
+    output: Bounds,
+    path: &mut Path,
+    i: usize,
+    store: &mut Space,
+) -> Result<(), Failure>
+    uses alloc
+{
+    if i >= path.layers.len() {
+        return Ok(());
+    }
+    let layer: Layer = path.layers[i];
+    let mut best = Bend { bias: layer.bias, loss: path.loss };
+    for s in 0..5usize {
+        let initial: i32 = best.bias;
+        for side in 0..2usize {
+            let b: i32 = if side == 0 { initial -% STEPS[s] } else { initial +% STEPS[s] };
+            if -255 <= b && b <= 255 && best.loss != 0.0 {
+                if i < path.layers.len() {
+                    path.layers[i] = with_bias(layer, b);
+                }
+                let loss = scored(&graphs, &labels, output, &path.layers, &mut store)?;
+                best = kept(best, b, loss);
+            }
+        }
+    }
+    path.loss = best.loss;
+    if i < path.layers.len() {
+        path.layers[i] = with_bias(layer, best.bias);
+    }
+    Ok(())
+}
+
+/// Refine every hidden bias down to single-value resolution.
+fn refine(
+    graphs: &[Neighborhood],
+    labels: &[i64],
+    output: Bounds,
+    path: &mut Path,
+    store: &mut Space,
+) -> Result<(), Failure>
+    uses alloc
+{
+    let count: usize = path.layers.len();
+    for i in 0..count {
+        if path.loss == 0.0 {
+            return Ok(());
+        }
+        if i +% 1 < count {
+            refine_inner(&graphs, &labels, output, &mut path, i, &mut store)?;
+        } else {
+            refine_last(&graphs, &labels, output, &mut path, &mut store)?;
+        }
+    }
+    Ok(())
+}
+
+fn same_layers(a: &[Layer], b: &[Layer]) -> bool {
+    !before(&a, &b) && !before(&b, &a)
+}
+
+/// The layers of all paths in their order. A path that equals the one before it is left out.
+fn ordered(beam: Vec<Path>) -> Result<Vec<Vec<Layer>>, Failure>
+    uses alloc
+{
+    let mut own = beam;
+    for i in 0..own.len() {
+        settle(&mut own, i);
+    }
+    distinct(&own)
+}
+
+fn distinct(beam: &[Path]) -> Result<Vec<Vec<Layer>>, Failure>
+    uses alloc
+{
+    let mut out: Vec<Vec<Layer>> = vec_new();
+    for i in 0..beam.len() {
+        let mut repeated = false;
+        if out.len() > 0 {
+            repeated = same_layers(&out[out.len() - 1], &beam[i].layers);
+        }
+        if !repeated {
+            put(&mut out, copied(&beam[i].layers)?)?;
+        }
+    }
+    Ok(out)
+}
+
+/// Move the path at `i` down to its place among those before it. Equal ones keep their order.
+fn settle(beam: &mut [Path], i: usize) {
+    if i >= beam.len() {
+        return;
+    }
+    let mut k: usize = i;
+    while k > 0
+        invariant k < beam.len()
+        decreases k
+    {
+        if !precedes(&beam[k], &beam[k - 1]) {
+            break;
+        }
+        swap(&mut beam, k);
+        k = k - 1;
+    }
+}
+
+/// A network with the greatest and the total error of its integer readout.
+struct Fitted {
+    max: u64,
+    total: u64,
+    network: Network,
+}
+
+fn apart(a: i64, b: i64) -> u64 {
+    if a > b { (a -% b) as% u64 } else { (b -% a) as% u64 }
+}
+
+/// The errors of a readout, or `None` when it has no value on some row.
+fn errors(model: &Model, rows: &[Sample], output: Bounds) -> Result<Option<(u64, u64)>, Failure>
+    uses alloc
+{
+    let mut max: u64 = 0;
+    let mut total: u64 = 0;
+    for i in 0..rows.len() {
+        match model.predict(&rows[i].x, output)? {
+            Some(y) => {
+                let error: u64 = apart(rows[i].y, y);
+                if error > max {
+                    max = error;
+                }
+                total = total +% error;
+            }
+            None => {
+                return Ok(None);
+            }
+        }
+    }
+    Ok(Some((max, total)))
+}
+
+/// The network with a quantized affine readout. `None` without a readout that uses the last
+/// layer.
+fn readout(
+    graphs: &[Neighborhood],
+    labels: &[i64],
+    output: Bounds,
+    layers: &[Layer],
+    store: &mut Space,
+) -> Result<Option<Fitted>, Failure>
+    uses alloc
+{
+    let inputs = prefix(&graphs, &labels, &layers, &mut store)?;
+    let model = match affine(&inputs.rows, output)? {
+        Some(m) => m,
+        None => {
+            return Ok(None);
+        }
+    };
+    let loss = match errors(&model, &inputs.rows, output)? {
+        Some(l) => l,
+        None => {
+            return Ok(None);
+        }
+    };
+    match model {
+        Model::Affine { linear, divisor } => {
+            let count: usize = linear.weights.len();
+            if count == 0 {
+                return Ok(None);
+            }
+            if linear.weights[count - 1] == 0 {
+                return Ok(None);
+            }
+            let own = copied(&layers)?;
+            let network = Network { layers: own, readout: linear, divisor: divisor };
+            Ok(Some(Fitted { max: loss.0, total: loss.1, network: network }))
+        }
+        _ => Ok(None),
+    }
+}
+
+fn better(a: &Fitted, b: &Option<Fitted>) -> bool {
+    match b {
+        Some(other) => a.max < other.max || a.max == other.max && a.total < other.total,
+        None => true,
+    }
+}
+
+/// The best network over some paths, or the first exact one.
+fn best_of(
+    graphs: &[Neighborhood],
+    labels: &[i64],
+    output: Bounds,
+    beam: &[Vec<Layer>],
+    store: &mut Space,
+) -> Result<Option<Fitted>, Failure>
+    uses alloc
+{
+    let mut best: Option<Fitted> = None;
+    for i in 0..beam.len() {
+        let one = readout(&graphs, &labels, output, &beam[i], &mut store)?;
+        match one {
+            Some(found) => {
+                if found.max == 0 {
+                    return Ok(Some(found));
+                }
+                if better(&found, &best) {
+                    best = Some(found);
+                }
+            }
+            None => {}
+        }
+    }
+    Ok(best)
+}
+
+fn supported(graphs: &[Graph], labels: &[i64], output: Bounds) -> bool
+    ensures result ==> graphs.len() > 0
+{
+    if graphs.len() == 0 || graphs.len() > 4096 || graphs.len() != labels.len() {
+        return false;
+    }
+    if output.min < -2147483648 || output.max > 4294967295 {
+        return false;
+    }
+    for i in 0..labels.len() {
+        if labels[i] < output.min || labels[i] > output.max {
+            return false;
+        }
+    }
+    for i in 0..graphs.len() {
+        if !graphs[i].valid() {
+            return false;
+        }
+    }
+    true
+}
+
+fn neighborhoods(graphs: &[Graph], max_hops: usize) -> Result<Vec<Neighborhood>, Failure>
+    uses alloc
+{
+    let mut out: Vec<Neighborhood> = vec_new();
+    for i in 0..graphs.len() {
+        let one = Neighborhood::new(&graphs[i], max_hops)?;
+        put(&mut out, one)?;
+    }
+    Ok(out)
+}
+
+fn largest(graphs: &[Neighborhood]) -> usize {
+    let mut n: usize = 0;
+    for i in 0..graphs.len() {
+        if graphs[i].initial.len() > n {
+            n = graphs[i].initial.len();
+        }
+    }
+    n
+}
+
+fn blank() -> Network {
+    Network { layers: vec_new(), readout: Linear { bias: 0, weights: vec_new() }, divisor: 1 }
+}
+
+/// One network for each depth that has one, for validated arguments.
+fn searched(graphs: &[Neighborhood], labels: &[i64], output: Bounds, max_hops: usize) -> Result<
+    Vec<Network>,
+    Failure,
+>
+    uses alloc
+{
+    let n: usize = largest(&graphs);
+    let state = made(n, 0u8)?;
+    let next = made(n, 0u8)?;
+    let column = made(graphs.len(), 0.0f64)?;
+    let mut store = Space { state: state, next: next, column: column };
+    let mut previous: Vec<Vec<Layer>> = vec_new();
+    let mut models: Vec<Network> = vec_new();
+    for d in 0..max_hops {
+        let mut beam = extend(&graphs, &labels, output, &previous, d +% 1, &mut store)?;
+        for i in 0..beam.len() {
+            if i < beam.len() {
+                refine(&graphs, &labels, output, &mut beam[i], &mut store)?;
+            }
+        }
+        previous = ordered(beam)?;
+        let best = best_of(&graphs, &labels, output, &previous, &mut store)?;
+        match best {
+            Some(found) => {
+                let mut own = found;
+                let exact: bool = own.max == 0;
+                let network = mem_replace(&mut own.network, blank());
+                put(&mut models, network)?;
+                if exact {
+                    return Ok(models);
+                }
+            }
+            None => {}
+        }
+    }
+    Ok(models)
+}
+
+pub fn fit(graphs: &[Graph], labels: &[i64], output: Bounds, max_hops: usize) -> Result<
+    Vec<Network>,
+    Failure,
+> {
+    if max_hops == 0 || max_hops > MAX_HOPS {
+        return Err(refuse(Error::Domain, "graph fitting needs 1..=8 hops"));
+    }
+    if !supported(&graphs, &labels, output) {
+        return Err(
+            refuse(
+                Error::Domain,
+                "expected 1..=4096 valid rooted graphs with one bounded label each",
+            ),
+        );
+    }
+    let near = neighborhoods(&graphs, max_hops)?;
+    searched(&near, &labels, output, max_hops)
+}

@@ -1,0 +1,353 @@
+// Checks of `ml_plot_flow` and `ml_plot_flow_order`. With an argument the program runs its own checks: what is refused and the smallest
+// cases. Without one it answers the requests of `verify.py` with orders and drawings.
+
+mod ml_buffer;
+mod ml_check;
+mod ml_diagram;
+mod ml_diagram_testing;
+mod ml_error;
+mod ml_label_fonts;
+mod ml_order_circle;
+mod ml_order_layers;
+mod ml_order_links;
+mod ml_order_places;
+mod ml_order_sweeps;
+mod ml_plot_flow;
+mod ml_plot_flow_ports;
+mod ml_plot_flow_round;
+mod ml_plot_flow_sankey;
+mod ml_plot_theme;
+mod ml_vec;
+
+use ml_buffer::Buffer;
+use ml_check::Report;
+use ml_diagram::Sheet;
+use ml_diagram_testing::{
+    Request,
+    at_end,
+    count_of,
+    counts_of,
+    fonts_of,
+    number_of,
+    numbers_of,
+    print_line,
+    read_input,
+    show_counts,
+    show_error,
+    show_numbers,
+    show_sheet,
+    take_request,
+    text_of,
+    texts_from,
+    theme_of,
+};
+use ml_error::Error;
+use ml_label_fonts::Loaded;
+use ml_order_circle::{ring_crossings, rounded};
+use ml_order_layers::{cut, longest};
+use ml_order_places::settled;
+use ml_order_sweeps::{as_numbered, crossings, untangled};
+use ml_plot_flow::{Arrange, Category, FlowOptions, Flows, Tint, flow_options};
+use ml_plot_flow_ports::{ports, ties};
+use ml_plot_flow_round::{arcs, chord};
+use ml_plot_flow_sankey::{alluvial, sankey};
+use ml_vec::{copied, push};
+
+fn main() -> u8
+    uses io, alloc, env
+{
+    let mut text = [0u8; 1024];
+    let length = os_arg(1, &mut text);
+    if length == -2 {
+        let done = serve();
+        return match done {
+            Ok(_) => 0,
+            Err(_) => 9,
+        };
+    }
+    let mut r = Report::new();
+    let done = own_checks(&mut r);
+    if let Err(_) = done {
+        r.expect("no error stops the checks", false);
+    }
+    r.finish()
+}
+
+fn serve() -> Result<(), Error>
+    uses io, alloc
+{
+    let mut input = read_input()?;
+    let mut fonts: Vec<Loaded> = vec_new();
+    for _k in 0..u64::MAX {
+        if at_end(&input) {
+            break;
+        }
+        let q = take_request(&mut input)?;
+        let mut b = Buffer::new();
+        if q.which == 9 {
+            // The fonts of all requests from here on.
+            let read = fonts_of(&q);
+            match read {
+                Ok(v) => {
+                    fonts = v;
+                    b.text("fonts:|");
+                }
+                Err(e) => show_error(&mut b, e),
+            }
+        } else {
+            let done = answer(&mut b, &q, &fonts);
+            if let Err(e) = done {
+                show_error(&mut b, e);
+            }
+        }
+        print_line(b)?;
+    }
+    Ok(())
+}
+
+fn answer(b: &mut Buffer, q: &Request, fonts: &[Loaded]) -> Result<(), Error>
+    uses alloc
+{
+    if q.which == 0 {
+        return figure(&mut b, &q, &fonts);
+    }
+    if q.which == 1 {
+        return layers(&mut b, &q);
+    }
+    if q.which == 2 {
+        return circle(&mut b, &q);
+    }
+    if q.which == 3 {
+        return places(&mut b, &q);
+    }
+    Err(Error::Shape)
+}
+
+fn options_in(q: &Request) -> FlowOptions {
+    let mut o = flow_options();
+    o.theme = theme_of(count_of(&q, 2), number_of(&q, 0), number_of(&q, 1));
+    o.markup = count_of(&q, 3) > 0;
+    o.numbers = count_of(&q, 4) > 0;
+    let t = count_of(&q, 5);
+    o.tint = if t == 0 { Tint::From } else { if t == 1 { Tint::To } else { Tint::Quiet } };
+    o.arrange = if count_of(&q, 6) == 0 { Arrange::Untangled } else { Arrange::Given };
+    o.pulled = count_of(&q, 7) > 0;
+    o.directed = count_of(&q, 8) > 0;
+    o
+}
+
+/// Kinds 0 to 2 take flows `counts[1]` to `counts[2]` of the sizes `numbers[1]`, with the title and the names as texts. Kind 3 takes a table with
+/// `counts[1][c]` levels in column `c`, the codes `counts[2 + c]`, the weights `numbers[1]`, and as texts the title and for each column its name
+/// and those of its levels.
+fn figure(b: &mut Buffer, q: &Request, fonts: &[Loaded]) -> Result<(), Error>
+    uses alloc
+{
+    let o = options_in(&q);
+    let title = text_of(&q, 0)?;
+    let kind = count_of(&q, 0);
+    let s = if kind == 3 {
+        table(&q, &fonts, &title, &o)?
+    } else {
+        flows(&q, &fonts, kind, &title, &o)?
+    };
+    show_sheet(&mut b, &s, &fonts, count_of(&q, 1) > 0);
+    Ok(())
+}
+
+fn flows(q: &Request, fonts: &[Loaded], kind: usize, title: &[u8], o: &FlowOptions) -> Result<
+    Sheet,
+    Error,
+>
+    uses alloc
+{
+    let f = Flows {
+        names: texts_from(&q, 1)?,
+        from: counts_of(&q, 1)?,
+        to: counts_of(&q, 2)?,
+        sizes: numbers_of(&q, 1)?,
+    };
+    drawn(&fonts, kind, &f, &title, &o)
+}
+
+fn drawn(fonts: &[Loaded], kind: usize, f: &Flows, title: &[u8], o: &FlowOptions) -> Result<
+    Sheet,
+    Error,
+>
+    uses alloc
+{
+    if kind == 0 {
+        return sankey(&fonts, &f, &title, &o);
+    }
+    if kind == 1 {
+        return chord(&fonts, &f, &title, &o);
+    }
+    arcs(&fonts, &f, &title, &o)
+}
+
+fn table(q: &Request, fonts: &[Loaded], title: &[u8], o: &FlowOptions) -> Result<Sheet, Error>
+    uses alloc
+{
+    let sizes = counts_of(&q, 1)?;
+    let mut columns: Vec<Category> = vec_new();
+    let mut at: usize = 1;
+    for c in 0..sizes.len() {
+        let count = ml_order_links::nth(&sizes, c);
+        let mut levels: Vec<Vec<u8>> = vec_new();
+        for i in 0..count {
+            push(&mut levels, text_of(&q, at +% 1 +% i)?)?;
+        }
+        push(
+            &mut columns,
+            Category { name: text_of(&q, at)?, levels: levels, codes: counts_of(&q, 2 +% c)? },
+        )?;
+        at = at +% 1 +% count;
+    }
+    let weights = numbers_of(&q, 1)?;
+    alluvial(&fonts, &columns, &weights, count_of(&q, 9), &title, &o)
+}
+
+/// The layers of `counts[0][0]` things with the links `counts[1]` to `counts[2]`, and the order in them with its crossings. `counts[0][1]` says
+/// whether things are pulled, and `counts[0][2]` from how many orders the search starts.
+fn layers(b: &mut Buffer, q: &Request) -> Result<(), Error>
+    uses alloc
+{
+    let from = counts_of(&q, 1)?;
+    let to = counts_of(&q, 2)?;
+    let layer = longest(count_of(&q, 0), &from, &to, count_of(&q, 1) > 0)?;
+    show_counts(&mut b, "layers", &layer);
+    let g = cut(&layer, &from, &to)?;
+    show_counts(&mut b, "all_layers", &g.layers);
+    show_counts(&mut b, "from", &g.from);
+    show_counts(&mut b, "to", &g.to);
+    show_counts(&mut b, "whole", &g.whole);
+    let first = as_numbered(&g)?;
+    let best = untangled(&g, count_of(&q, 2))?;
+    let found = [crossings(&g, &first)?, best.crossings, crossings(&g, &best.rows)?];
+    show_numbers(&mut b, "crossings", &found);
+    show_counts(&mut b, "row", &best.rows.row);
+    show_counts(&mut b, "places", &best.rows.places);
+    Ok(())
+}
+
+/// The order of `counts[0][0]` things on a circle for the links `counts[1]` to `counts[2]` with the weights `numbers[1]`.
+fn circle(b: &mut Buffer, q: &Request) -> Result<(), Error>
+    uses alloc
+{
+    let from = counts_of(&q, 1)?;
+    let to = counts_of(&q, 2)?;
+    let weights = numbers_of(&q, 1)?;
+    let n = count_of(&q, 0);
+    let order = rounded(n, &from, &to, &weights, 1e9)?;
+    show_counts(&mut b, "row", &order);
+    let given = ml_vec::identity(n)?;
+    let found = [ring_crossings(&given, &from, &to)?, ring_crossings(&order, &from, &to)?];
+    show_numbers(&mut b, "crossings", &found);
+    Ok(())
+}
+
+fn places(b: &mut Buffer, q: &Request) -> Result<(), Error>
+    uses alloc
+{
+    let wanted = numbers_of(&q, 1)?;
+    let weights = numbers_of(&q, 2)?;
+    let gaps = numbers_of(&q, 3)?;
+    let found = settled(&wanted, &weights, &gaps, number_of(&q, 0), number_of(&q, 1))?;
+    show_numbers(&mut b, "settled", &found);
+    Ok(())
+}
+
+// Own checks
+
+fn own_checks(r: &mut Report) -> Result<(), Error>
+    uses io, alloc
+{
+    let mut f = Flows::new();
+    let a = f.node("a")?;
+    let c = f.node("c")?;
+    r.expect("the numbers of things", a == 0 && c == 1);
+    r.expect("no flow at all", refusal(&f, 0) == Some(Error::Domain));
+    let lost = f.flow(a, 7, 1.0);
+    r.expect("an unknown thing", is_shape(&lost));
+    f.flow(a, c, 2.0)?;
+    for kind in 0..3usize {
+        r.expect("one flow is drawn", refusal(&f, kind) == None);
+    }
+    f.flow(c, a, 1.0)?;
+    r.expect("a circle of flows in a Sankey diagram", refusal(&f, 0) == Some(Error::Domain));
+    r.expect("a circle of flows in a chord diagram", refusal(&f, 1) == None);
+    r.expect("a circle of flows in an arc diagram", refusal(&f, 2) == None);
+    f.flow(a, c, -1.0)?;
+    for kind in 0..3usize {
+        r.expect("a negative flow", refusal(&f, kind) == Some(Error::Domain));
+    }
+    small_page(&mut r)?;
+    of_ports(&mut r)
+}
+
+fn is_shape(x: &Result<(), Error>) -> bool {
+    match x {
+        Ok(_) => false,
+        Err(e) => e == Error::Shape,
+    }
+}
+
+fn refusal(f: &Flows, kind: usize) -> Option<Error>
+    uses alloc
+{
+    let none: [Loaded; 0] = [];
+    let o = flow_options();
+    let done = drawn(&none, kind, &f, "", &o);
+    match done {
+        Ok(_) => None,
+        Err(e) => Some(e),
+    }
+}
+
+/// A tiny page is drawn or refused for want of room.
+fn small_page(r: &mut Report) -> Result<(), Error>
+    uses io, alloc
+{
+    let mut f = Flows::new();
+    for i in 0..6usize {
+        f.node("a thing with a name")?;
+    }
+    for i in 0..5usize {
+        f.flow(i, i + 1, i as% f64 + 1.0)?;
+    }
+    let none: [Loaded; 0] = [];
+    for kind in 0..3usize {
+        let mut o = flow_options();
+        o.theme.width = 11.0;
+        o.theme.height = 9.0;
+        let done = drawn(&none, kind, &f, "", &o);
+        let fine = match done {
+            Ok(_) => true,
+            Err(e) => e == Error::Limit,
+        };
+        r.expect("a tiny page is drawn or refused", fine);
+    }
+    Ok(())
+}
+
+/// Two flows between a pair share a band only if they are not directed.
+fn of_ports(r: &mut Report) -> Result<(), Error>
+    uses io, alloc
+{
+    let mut f = Flows::new();
+    f.node("a")?;
+    f.node("c")?;
+    f.flow(0, 1, 2.0)?;
+    f.flow(1, 0, 4.0)?;
+    f.flow(1, 1, 1.0)?;
+    let own = ties(&f, true)?;
+    let shared = ties(&f, false)?;
+    r.expect("a band for each flow", own.from.len() == 3 && own.unit == 4.0);
+    r.expect("a band for each pair", shared.from.len() == 2);
+    let p = ports(2, &own, true)?;
+    let q = ports(2, &shared, true)?;
+    let real = ml_order_links::real(&p.totals, 1) + ml_order_links::real(&p.totals, 0);
+    r.expect("both ends of every flow", real == 3.5);
+    let less = ml_order_links::real(&q.totals, 1) + ml_order_links::real(&q.totals, 0);
+    r.expect("every flow once", less == 1.75);
+    Ok(())
+}

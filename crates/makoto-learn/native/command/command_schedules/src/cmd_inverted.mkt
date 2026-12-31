@@ -1,0 +1,439 @@
+use cmd_draft::{join, propose, put};
+use cmd_path::{Part, operands, pick, saved};
+use cmd_rule::{At, Reads, bind, give, named, negated, when};
+use cmd_site::{Ends, Pair, inverted, scheduled};
+
+/// Add the text that consists of `parts`.
+fn cat<const N: usize>(d: &mut Draft, parts: [usize; N]) -> usize
+    uses alloc
+{
+    join(&mut d, &parts)
+}
+
+/// Propose the body that consists of `parts`.
+fn add<const N: usize>(d: &mut Draft, family: &[u8], parts: [usize; N])
+    uses alloc
+{
+    propose(&mut d, &family, &parts);
+}
+
+/// Bind the input of the call to the match, whose arms start with `checks`.
+fn chosen(d: &mut Draft, s: Site, checks: usize, reverse: bool) -> usize
+    uses alloc
+{
+    let headers = Pair { first: checks, second: checks };
+    let none = Ends { first: None, second: None };
+    let done = scheduled(&mut d, Some(s), none, reverse, headers, None);
+    match done {
+        Some(k) => { named(&mut d, s.key, k) }
+        None => 0,
+    }
+}
+
+/// Save the first argument of the returned value over the match.
+fn argument(d: &mut Draft, s: Site) -> Reads
+    uses alloc
+{
+    let list = [pick(Some(s), Part::First, At::Match, At::Match)];
+    saved(&mut d, Some(s), &list, "learn_payload")
+}
+
+/// Propose `code` inside the last exit turned around.
+fn within(d: &mut Draft, s: Site, family: &[u8], code: usize)
+    uses alloc
+{
+    let inside = inverted(&mut d, s.last, code);
+    add(&mut d, &family, [s.prior, inside]);
+}
+
+/// Whether the rules of this module apply.
+fn applies(s: Site) -> bool {
+    s.joined
+        && s.step.plain
+        && s.step.binary
+        && s.depth > 0
+        && s.last.leaves
+        && s.copies
+        && s.count > 0
+}
+
+/// Four ends that go on with `yes` when `test` holds: test after the write, bind the test on either
+/// side of the next value, or write at both exits.
+fn four(d: &mut Draft, s: Site, test: usize, next: usize, yes: usize) -> [usize; 4]
+    uses alloc
+{
+    let commit = s.step.commit;
+    let held = bind(&mut d, "learn_test", test);
+    let missed = put(&mut d, "!learn_test");
+    let away = when(&mut d, missed, s.no);
+    let not = negated(&mut d, test);
+    let leave = when(&mut d, not, s.no);
+    let written = cat(&mut d, [commit, s.no]);
+    let store = when(&mut d, not, written);
+    let mut ends: [usize; 4] = [0; 4];
+    ends[0] = cat(&mut d, [next, commit, leave, yes]);
+    ends[1] = cat(&mut d, [next, held, commit, away, yes]);
+    ends[2] = cat(&mut d, [held, next, commit, away, yes]);
+    ends[3] = cat(&mut d, [next, store, commit, yes]);
+    ends
+}
+
+/// The match in one order of its arms.
+fn select(d: &mut Draft, s: Site, reverse: bool) -> usize
+    uses alloc
+{
+    if reverse { chosen(&mut d, s, 0, true) } else { s.selected }
+}
+
+pub fn inverted_input(d: &mut Draft, site: Option<Site>) {
+    let s = match site {
+        Some(s) => s,
+        None => {
+            return;
+        }
+    };
+    if !applies(s) {
+        return;
+    }
+    let reads = argument(&mut d, s);
+    let early = reads.shared;
+    let yes = give(&mut d, reads.returns[0]);
+    let copied = four(&mut d, s, s.guard, s.step.next, yes);
+    let borrowed = four(&mut d, s, s.condition, s.step.next, yes);
+    for turn in 0usize..2 {
+        if turn == 0 || s.reversible {
+            let own = select(&mut d, s, turn == 1);
+            let mut starts: [usize; 8] = [0; 8];
+            starts[0] = cat(&mut d, [early, own, s.read, s.copy, s.call]);
+            starts[1] = cat(&mut d, [early, own, s.copy, s.read, s.call]);
+            starts[2] = cat(&mut d, [early, s.copy, own, s.read, s.call]);
+            starts[3] = cat(&mut d, [early, s.read, own, s.copy, s.call]);
+            starts[4] = cat(&mut d, [s.read, early, own, s.copy, s.call]);
+            starts[5] = cat(&mut d, [early, own, s.read, s.call, s.copy]);
+            starts[6] = cat(&mut d, [early, own, s.read, s.call]);
+            starts[7] = cat(&mut d, [s.read, early, own, s.call]);
+            for i in 0usize..8 {
+                for k in 0usize..4 {
+                    let end = if i < 6 { copied[k] } else { borrowed[k] };
+                    let code = cat(&mut d, [starts[i], end]);
+                    within(&mut d, s, "inverted-input", code);
+                }
+            }
+            if s.count == 2 {
+                stagger(&mut d, s, "inverted-field", own, Part::First, Part::Second, false);
+            }
+            if s.fields[0].binary {
+                stagger(&mut d, s, "inverted-operand", own, Part::Left, Part::Right, false);
+                stagger(&mut d, s, "inverted-operand", own, Part::Left, Part::Right, true);
+            }
+            joined(&mut d, s, turn == 1, early, copied, borrowed);
+        }
+    }
+}
+
+/// Read one part before the match and the other at each of seven places after it. `exchange` reads
+/// the second part first.
+fn stagger(d: &mut Draft, s: Site, family: &[u8], own: usize, a: Part, z: Part, exchange: bool)
+    uses alloc
+{
+    let site = Some(s);
+    let first = if exchange { At::After } else { At::Match };
+    let second = if exchange { At::Match } else { At::After };
+    let list = [pick(site, a, first, first), pick(site, z, second, second)];
+    let reads = saved(&mut d, site, &list, "learn_payload");
+    let value = give(&mut d, reads.returns[0]);
+    let not = negated(&mut d, s.guard);
+    let leave = when(&mut d, not, s.no);
+    let held = bind(&mut d, "learn_test", s.guard);
+    let missed = put(&mut d, "!learn_test");
+    let away = when(&mut d, missed, s.no);
+    let commit = s.step.commit;
+    for at in 0usize..7 {
+        let mut x: [usize; 7] = [0; 7];
+        x[at] = reads.after[0];
+        let head = cat(&mut d, [reads.shared, x[0], own, x[1], s.read, x[2], s.copy, s.call]);
+        let start = cat(&mut d, [head, x[3], s.step.next, x[4]]);
+        let yes = cat(&mut d, [x[6], value]);
+        let one = cat(&mut d, [start, commit, x[5], leave, yes]);
+        within(&mut d, s, &family, one);
+        let two = cat(&mut d, [start, held, commit, x[5], away, yes]);
+        within(&mut d, s, &family, two);
+    }
+}
+
+/// Call in both arms, and go on with the result.
+fn joined(
+    d: &mut Draft,
+    s: Site,
+    reverse: bool,
+    early: usize,
+    copied: [usize; 4],
+    borrowed: [usize; 4],
+)
+    uses alloc
+{
+    let ends = Ends { first: Some(s.produced), second: Some(s.produced) };
+    let none = Pair { first: 0, second: 0 };
+    let made = scheduled(&mut d, Some(s), ends, reverse, none, None);
+    let whole = match made {
+        Some(k) => k,
+        None => {
+            return;
+        }
+    };
+    let line = named(&mut d, s.name, whole);
+    let mut starts: [usize; 3] = [0; 3];
+    starts[0] = cat(&mut d, [early, s.read, s.copy, line]);
+    starts[1] = cat(&mut d, [s.read, early, line, s.copy]);
+    starts[2] = cat(&mut d, [early, s.read, line]);
+    for i in 0usize..3 {
+        for k in 0usize..4 {
+            let end = if i < 2 { copied[k] } else { borrowed[k] };
+            let code = cat(&mut d, [starts[i], end]);
+            within(&mut d, s, "inverted-join", code);
+        }
+    }
+}
+
+/// The operands of the first argument, one read before the match and the other after it.
+fn halves(d: &mut Draft, s: Site, exchange: bool, inside: bool) -> Reads
+    uses alloc
+{
+    let site = Some(s);
+    let first = if exchange { At::After } else { At::Match };
+    let second = if exchange { At::Match } else { At::After };
+    let list = [pick(site, Part::Left, first, first), pick(site, Part::Right, second, second)];
+    if inside {
+        operands(&mut d, site, &list, "learn_operand")
+    } else {
+        saved(&mut d, site, &list, "learn_payload")
+    }
+}
+
+pub fn inverted_results(d: &mut Draft, site: Option<Site>) {
+    let s = match site {
+        Some(s) => s,
+        None => {
+            return;
+        }
+    };
+    if !applies(s) || !s.fields[0].binary {
+        return;
+    }
+    let reads = argument(&mut d, s);
+    let yes = give(&mut d, reads.returns[0]);
+    for turn in 0usize..2 {
+        if turn == 0 || s.reversible {
+            let own = select(&mut d, s, turn == 1);
+            lift(&mut d, s, own, reads.shared, 0, reads.returns[0]);
+            for i in 0usize..2 {
+                let parts = halves(&mut d, s, i == 1, false);
+                lift(&mut d, s, own, parts.shared, parts.after[0], parts.returns[0]);
+                let both = cat(&mut d, [parts.shared, parts.after[0]]);
+                lift(&mut d, s, own, both, 0, parts.returns[0]);
+            }
+            for i in 0usize..2 {
+                recombine(&mut d, s, own, i == 1, yes);
+            }
+        }
+    }
+}
+
+/// Read `before` in front of the last exit and `inside` within it, and return `value`.
+fn lift(d: &mut Draft, s: Site, own: usize, before: usize, inside: usize, value: usize)
+    uses alloc
+{
+    let end = give(&mut d, value);
+    let gap = put(&mut d, "\n");
+    let mut starts: [usize; 2] = [0; 2];
+    starts[0] = cat(&mut d, [inside, own, s.read, s.copy, s.call]);
+    starts[1] = cat(&mut d, [inside, own, s.read, s.call]);
+    for i in 0usize..2 {
+        let tails = four(&mut d, s, if i == 0 { s.guard } else { s.condition }, s.step.next, 0);
+        for k in 0usize..4 {
+            // The end with two writes leaves an empty line, as in the Rust rule.
+            let line = if k == 3 { gap } else { 0 };
+            let code = cat(&mut d, [starts[i], tails[k], line, end]);
+            let turned = inverted(&mut d, s.last, code);
+            add(&mut d, "lift-result", [s.prior, before, turned]);
+        }
+    }
+}
+
+/// Compute the argument at each of nine places after its operands are read.
+fn recombine(d: &mut Draft, s: Site, own: usize, exchange: bool, yes: usize)
+    uses alloc
+{
+    let parts = halves(&mut d, s, exchange, true);
+    let calc = bind(&mut d, "learn_payload0", parts.returns[0]);
+    let held = bind(&mut d, "learn_test", s.guard);
+    let missed = put(&mut d, "!learn_test");
+    let away = when(&mut d, missed, s.no);
+    let not = negated(&mut d, s.guard);
+    let leave = when(&mut d, not, s.no);
+    let next = s.step.next;
+    let commit = s.step.commit;
+    for split in 0usize..2 {
+        let before = if split == 1 { 0 } else { parts.after[0] };
+        let after = if split == 1 { parts.after[0] } else { 0 };
+        for binds in 0usize..2 {
+            let test = if binds == 1 { held } else { 0 };
+            let exit = if binds == 1 { away } else { leave };
+            for at in 0usize..9 {
+                if at >= split && (binds == 1 || at != 6) {
+                    let mut x: [usize; 9] = [0; 9];
+                    x[at] = calc;
+                    let head = cat(&mut d, [parts.shared, before, x[0], own, after, x[1], s.read]);
+                    let start = cat(&mut d, [head, x[2], s.copy, x[3], s.call, x[4]]);
+                    let tail = cat(&mut d, [next, x[5], test, x[6], commit, x[7], exit, x[8], yes]);
+                    let code = cat(&mut d, [start, tail]);
+                    within(&mut d, s, "recombine-result", code);
+                }
+            }
+        }
+    }
+}
+
+/// What the rules for the window between the match and the call share.
+#[derive(Copy)]
+struct Window {
+    /// The match, and the match whose arms start with the last exit, or 0.
+    own: usize,
+    guarded: usize,
+    copied: [usize; 4],
+    borrowed: [usize; 4],
+    /// The ends without the next value.
+    pending: [usize; 4],
+    /// The read of the second argument, or 0, and the ends that use it.
+    other: usize,
+    extra: [usize; 4],
+}
+
+pub fn inverted_window(d: &mut Draft, site: Option<Site>) {
+    let s = match site {
+        Some(s) => s,
+        None => {
+            return;
+        }
+    };
+    if !applies(s) || !s.fields[0].binary {
+        return;
+    }
+    let reads = argument(&mut d, s);
+    let yes = give(&mut d, reads.returns[0]);
+    let copied = four(&mut d, s, s.guard, s.step.next, yes);
+    let borrowed = four(&mut d, s, s.condition, s.step.next, yes);
+    let pending = four(&mut d, s, s.guard, 0, yes);
+    let mut other: usize = 0;
+    let mut extra: [usize; 4] = [0; 4];
+    if s.count == 2 {
+        let list = [
+            pick(site, Part::First, At::Match, At::Match),
+            pick(site, Part::Second, At::After, At::After),
+        ];
+        let pair = saved(&mut d, site, &list, "learn_payload");
+        let value = give(&mut d, pair.returns[0]);
+        other = pair.after[0];
+        extra = four(&mut d, s, s.guard, s.step.next, value);
+    }
+    for turn in 0usize..2 {
+        if turn == 0 || s.reversible {
+            let own = select(&mut d, s, turn == 1);
+            let mut guarded: usize = 0;
+            if s.place {
+                guarded = chosen(&mut d, s, s.last.lines, turn == 1);
+            }
+            let w = Window {
+                own: own,
+                guarded: guarded,
+                copied: copied,
+                borrowed: borrowed,
+                pending: pending,
+                other: other,
+                extra: extra,
+            };
+            for i in 0usize..2 {
+                moved(&mut d, s, w, i == 1);
+            }
+            if guarded != 0 {
+                checked(&mut d, s, w, reads.shared, 0);
+                for i in 0usize..2 {
+                    let parts = halves(&mut d, s, i == 1, true);
+                    let calc = bind(&mut d, "learn_payload0", parts.returns[0]);
+                    let ready = cat(&mut d, [parts.after[0], calc]);
+                    checked(&mut d, s, w, parts.shared, ready);
+                }
+            }
+        }
+    }
+}
+
+/// Read `before` in front of the match with the last exit in its arms, and `after` behind it.
+fn checked(d: &mut Draft, s: Site, w: Window, before: usize, after: usize)
+    uses alloc
+{
+    let mut starts: [usize; 4] = [0; 4];
+    starts[0] = cat(&mut d, [before, w.guarded, after, s.read, s.copy, s.call]);
+    starts[1] = cat(&mut d, [before, w.guarded, s.read, after, s.copy, s.call]);
+    starts[2] = cat(&mut d, [before, s.copy, w.guarded, after, s.read, s.call]);
+    starts[3] = cat(&mut d, [before, s.read, w.guarded, after, s.copy, s.call]);
+    for i in 0usize..4 {
+        add(&mut d, "window-guard", [s.prior, starts[i], w.copied[0]]);
+        add(&mut d, "window-guard", [s.prior, starts[i], w.copied[1]]);
+    }
+}
+
+/// Compute the argument right after the match, and move the other reads and the next value.
+fn moved(d: &mut Draft, s: Site, w: Window, exchange: bool)
+    uses alloc
+{
+    let parts = halves(&mut d, s, exchange, true);
+    let first = parts.shared;
+    let last = parts.after[0];
+    let calc = bind(&mut d, "learn_payload0", parts.returns[0]);
+    let done = cat(&mut d, [last, calc]);
+    let own = w.own;
+    let mut starts: [usize; 8] = [0; 8];
+    starts[0] = cat(&mut d, [first, own, s.read, done, s.copy, s.call]);
+    starts[1] = cat(&mut d, [first, own, s.copy, done, s.read, s.call]);
+    starts[2] = cat(&mut d, [first, own, s.read, s.copy, done, s.call]);
+    starts[3] = cat(&mut d, [first, s.read, own, done, s.copy, s.call]);
+    starts[4] = cat(&mut d, [first, s.copy, own, done, s.read, s.call]);
+    starts[5] = cat(&mut d, [first, own, done, s.read, s.call, s.copy]);
+    starts[6] = cat(&mut d, [first, own, done, s.read, s.call]);
+    starts[7] = cat(&mut d, [first, s.read, own, done, s.call]);
+    for i in 0usize..8 {
+        for k in 0usize..4 {
+            let end = if i < 6 { w.copied[k] } else { w.borrowed[k] };
+            let code = cat(&mut d, [starts[i], end]);
+            within(&mut d, s, "window-input", code);
+        }
+    }
+    let next = s.step.next;
+    let mut early: [usize; 5] = [0; 5];
+    early[0] = cat(&mut d, [first, s.read, next, own, done, s.copy, s.call]);
+    early[1] = cat(&mut d, [first, own, s.read, next, done, s.copy, s.call]);
+    early[2] = cat(&mut d, [first, own, last, s.read, next, calc, s.copy, s.call]);
+    early[3] = cat(&mut d, [first, own, done, s.read, next, s.copy, s.call]);
+    early[4] = cat(&mut d, [first, own, done, s.read, s.copy, next, s.call]);
+    for i in 0usize..5 {
+        for k in 0usize..2 {
+            let code = cat(&mut d, [early[i], w.pending[k]]);
+            within(&mut d, s, "window-next", code);
+        }
+    }
+    if s.count != 2 {
+        return;
+    }
+    let mut fields: [usize; 4] = [0; 4];
+    fields[0] = cat(&mut d, [w.other, first, own, done]);
+    fields[1] = cat(&mut d, [first, w.other, own, done]);
+    fields[2] = cat(&mut d, [first, own, w.other, done]);
+    fields[3] = cat(&mut d, [first, own, last, w.other, calc]);
+    for i in 0usize..4 {
+        for k in 0usize..2 {
+            let code = cat(&mut d, [fields[i], s.read, s.copy, s.call, w.extra[k]]);
+            within(&mut d, s, "window-field", code);
+        }
+    }
+}

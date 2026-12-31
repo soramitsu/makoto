@@ -1,0 +1,255 @@
+use ml_font_face::Face;
+use ml_label::{Font, Label, font_for};
+use ml_markup::markup_in;
+use ml_plot_ticks::{LEADING, Tick, apart, apart_turned, unmarked};
+use ml_vec::push;
+
+pub fn named(names: &[Vec<u8>], range: Range, most: f64, ruler: &Ruler) -> Result<Ticks, Error> {
+    let none: Vec<Loaded> = vec_new();
+    named_in(&none, &names, range, most, &ruler)
+}
+
+pub fn named_in(
+    fonts: &[Loaded],
+    names: &[Vec<u8>],
+    range: Range,
+    most: f64,
+    ruler: &Ruler,
+) -> Result<Ticks, Error> {
+    // The room of one category.
+    let wide = ruler.length / (range.high - range.low);
+    let line = ruler.size * LEADING;
+    if !ruler.across {
+        let room = f64_floor((wide - ruler.gap - 0.72 * ruler.size) / line) + 1.0;
+        let lines: usize = if room >= 3.0 { 3 } else { if room >= 2.0 { 2 } else { 1 } };
+        let every = skipping(wide, &ruler);
+        for more in 0..20usize {
+            for fewer in 0..lines {
+                let t = set(&names, range, most, lines - fewer, every +% more, &fonts, &ruler)?;
+                if apart(&t, &ruler) {
+                    return Ok(t);
+                }
+            }
+        }
+        return set(&names, range, most, 1, names.len() +% 1, &fonts, &ruler);
+    }
+    for lines in 1..4usize {
+        let t = set(&names, range, wide - ruler.gap, lines, 1, &fonts, &ruler)?;
+        if apart(&t, &ruler) {
+            return Ok(t);
+        }
+    }
+    for fewer in 0..2usize {
+        let t = turned(&names, range, most, 2 - fewer, 1, 45.0, &fonts, &ruler)?;
+        if apart_turned(&t, &ruler, HALF_RIGHT) {
+            return Ok(t);
+        }
+    }
+    let every = skipping(wide, &ruler);
+    for more in 0..20usize {
+        let t = turned(&names, range, most, 1, every +% more, 90.0, &fonts, &ruler)?;
+        if apart_turned(&t, &ruler, 1.0) {
+            return Ok(t);
+        }
+    }
+    turned(&names, range, most, 1, names.len() +% 1, 90.0, &fonts, &ruler)
+}
+
+/// The sine of 45 degrees.
+const HALF_RIGHT: f64 = 0.7071067811865476;
+
+/// Which names have room above each other, when they are lines beside an axis or upright below it: 1
+/// for all of them, 2 for every second one and so on.
+fn skipping(wide: f64, ruler: &Ruler) -> usize {
+    let high = 0.72 * ruler.size + 1.0;
+    let n = f64_ceil(high / wide) as% usize;
+    if wide >= high || n < 1 { 1 } else { n }
+}
+
+/// The marking with every `every`-th name, turned.
+fn turned(
+    names: &[Vec<u8>],
+    range: Range,
+    most: f64,
+    lines: usize,
+    every: usize,
+    degrees: f64,
+    fonts: &[Loaded],
+    ruler: &Ruler,
+) -> Result<Ticks, Error>
+    uses alloc
+{
+    let mut t = set(&names, range, most, lines, every, &fonts, &ruler)?;
+    t.degrees = degrees;
+    Ok(t)
+}
+
+/// Every `every`-th name, broken into lines of `most` points.
+fn set(
+    names: &[Vec<u8>],
+    range: Range,
+    most: f64,
+    lines: usize,
+    every: usize,
+    fonts: &[Loaded],
+    ruler: &Ruler,
+) -> Result<Ticks, Error>
+    uses alloc
+{
+    let mut t = unmarked(range);
+    let font = font_for(&fonts, ruler.face);
+    let step: usize = if every == 0 { 1 } else { every };
+    for i in 0..names.len() {
+        let x = i as% f64;
+        if i % step == 0 && x >= range.low && x <= range.high {
+            let first = t.labels.len();
+            broken_onto(&mut t.labels, &fonts, &names[i], font, ruler.size, most, lines)?;
+            let count = t.labels.len() -% first;
+            push(&mut t.ticks, Tick { value: x, first: first, lines: count })?;
+        }
+    }
+    Ok(t)
+}
+
+pub fn broken(text: &[u8], face: Face, size: f64, most: f64, lines: usize) -> Result<
+    Vec<Label>,
+    Error,
+> {
+    let none: Vec<Loaded> = vec_new();
+    broken_in(&none, &text, face, size, most, lines)
+}
+
+pub fn broken_in(
+    fonts: &[Loaded],
+    text: &[u8],
+    face: Face,
+    size: f64,
+    most: f64,
+    lines: usize,
+) -> Result<Vec<Label>, Error> {
+    let mut out: Vec<Label> = vec_new();
+    broken_onto(&mut out, &fonts, &text, font_for(&fonts, face), size, most, lines)?;
+    Ok(out)
+}
+
+/// `broken` that adds the lines to `out`.
+fn broken_onto(
+    out: &mut Vec<Label>,
+    fonts: &[Loaded],
+    text: &[u8],
+    font: Font,
+    size: f64,
+    most: f64,
+    lines: usize,
+) -> Result<(), Error>
+    uses alloc
+{
+    let mut from: usize = 0;
+    // Each turn sets one line.
+    for line in 0..lines {
+        if from > text.len() {
+            break;
+        }
+        let whole = markup_in(&fonts, font, size, &text[from..text.len()])?;
+        if line + 1 >= lines || whole.width <= most {
+            push(&mut out, whole)?;
+            return Ok(());
+        }
+        let cut = longest(&fonts, &text, from, font, size, most)?;
+        if cut >= text.len() {
+            push(&mut out, whole)?;
+            return Ok(());
+        }
+        if from <= cut {
+            push(&mut out, markup_in(&fonts, font, size, &text[from..cut])?)?;
+        }
+        from = cut + 1;
+    }
+    Ok(())
+}
+
+/// The state after a byte of markup: 1 for a backslash, 2 for a letter of a command, and otherwise 0.
+fn following(command: u8, b: u8) -> u8 {
+    let letter = b >= 65 && b <= 90 || b >= 97 && b <= 122;
+    if command != 0 && letter {
+        return 2;
+    }
+    if b == 92 && command != 1 { 1 } else { 0 }
+}
+
+/// Whether an equals sign stands before or behind place `i`.
+fn is_beside_equals(text: &[u8], i: usize) -> bool {
+    i > 0 && i <= text.len() && text[i - 1] == 61 || i +% 1 < text.len() && text[i +% 1] == 61
+}
+
+/// The spaces at which a text may be broken: those outside braces that do not just end a command and that
+/// are not beside an equals sign.
+fn spaces(text: &[u8]) -> Result<Vec<usize>, Error>
+    uses alloc
+{
+    let mut out: Vec<usize> = vec_new();
+    let mut deep: i64 = 0;
+    let mut command: u8 = 0;
+    for i in 0..text.len() {
+        let b = text[i];
+        if b == 123 && command != 1 {
+            deep = deep +% 1;
+        }
+        if b == 125 && command != 1 {
+            deep = deep -% 1;
+        }
+        if b == 32 && deep == 0 && command == 0 && !is_beside_equals(&text, i) {
+            push(&mut out, i)?;
+        }
+        command = following(command, b);
+    }
+    Ok(out)
+}
+
+/// The last space after `from` that ends a line of at most `most` points, or else the first one.
+/// The length of the text when there is none.
+fn longest(fonts: &[Loaded], text: &[u8], from: usize, font: Font, size: f64, most: f64) -> Result<
+    usize,
+    Error,
+>
+    uses alloc
+    ensures match result {
+        Ok(n) => n <= text.len(),
+        Err(_) => true,
+    }
+{
+    let all = spaces(&text)?;
+    last_fit(&fonts, &text, from, &all, font, size, most)
+}
+
+/// `longest` among the spaces `all`.
+fn last_fit(
+    fonts: &[Loaded],
+    text: &[u8],
+    from: usize,
+    all: &[usize],
+    font: Font,
+    size: f64,
+    most: f64,
+) -> Result<usize, Error>
+    uses alloc
+    ensures match result {
+        Ok(n) => n <= text.len(),
+        Err(_) => true,
+    }
+{
+    let mut best: usize = text.len();
+    for k in 0..all.len()
+        invariant best <= text.len()
+    {
+        let i = all[k];
+        if from < i && i < text.len() {
+            let l = markup_in(&fonts, font, size, &text[from..i])?;
+            if l.width > most {
+                return Ok(if best == text.len() { i } else { best });
+            }
+            best = i;
+        }
+    }
+    Ok(best)
+}

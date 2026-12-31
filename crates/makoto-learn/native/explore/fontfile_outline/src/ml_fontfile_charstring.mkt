@@ -1,0 +1,473 @@
+use ml_fontfile_bytes::u8_at;
+use ml_fontfile_cff::{Cut, List, item, named, part_of, standard};
+use ml_fontfile_stack::{MOST_WAITING, Stack};
+
+/// What stopped a charstring.
+#[derive(Copy)]
+enum End {
+    /// Nothing yet.
+    Running,
+    Done,
+    /// The glyph is an accent on a letter.
+    Accented,
+}
+
+/// The state of the interpreter.
+struct Machine {
+    stack: Stack,
+    stems: usize,
+    x: f64,
+    y: f64,
+    /// Whether the present contour has a line or a curve.
+    drawn: bool,
+    end: End,
+}
+
+pub fn add_glyph(t: &[u8], f: &Cff, g: u16, out: &mut Path) -> Result<(), Error> {
+    let mut mark: [f64; 4] = [0.0; 4];
+    let accented = add_at(&t, &f, g, 0.0, 0.0, &mut mark, &mut out)?;
+    if !accented {
+        return Ok(());
+    }
+    let mut rest: [f64; 4] = [0.0; 4];
+    let letter = named(&t, &f, standard(mark[2] as% i64));
+    let accent = named(&t, &f, standard(mark[3] as% i64));
+    if letter != 0 && accent != 0 {
+        let deep = add_at(&t, &f, letter, 0.0, 0.0, &mut rest, &mut out)?;
+        let deeper = add_at(&t, &f, accent, mark[0], mark[1], &mut rest, &mut out)?;
+        if !deep && !deeper {
+            return Ok(());
+        }
+    }
+    Err(Error::Format(f.glyphs.offsets as usize))
+}
+
+/// Add a glyph with its origin at (`x`, `y`). The result is true, and nothing is drawn, for an
+/// accent on a letter. Then `mark` has the place of the accent and the codes of both.
+fn add_at(t: &[u8], f: &Cff, g: u16, x: f64, y: f64, mark: &mut [f64; 4], out: &mut Path) -> Result<
+    bool,
+    Error,
+>
+    uses alloc
+{
+    let Some(start) = item(&t, &f.glyphs, g as usize) else {
+        return Err(Error::Format(f.glyphs.offsets as usize));
+    };
+    let mut m = Machine {
+        stack: Stack::new(),
+        stems: 0,
+        x: x,
+        y: y,
+        drawn: false,
+        end: End::Running,
+    };
+    let part = part_of(&t, &f, g);
+    let own: List = if part < f.own.len() { f.own[part] } else { f.common };
+    // The places to return to.
+    let mut returns: [Cut; DEEPEST_CALL] = [Cut { from: 0, to: 0 }; DEEPEST_CALL];
+    let mut depth: usize = 0;
+    let mut now = start;
+    for steps in 0..MOST_STEPS {
+        if now.from >= now.to || now.to > t.len() {
+            // A string may end without saying so.
+            if depth == 0 || depth > DEEPEST_CALL {
+                m.end = End::Done;
+            } else {
+                depth = depth - 1;
+                now = returns[depth];
+            }
+        } else {
+            let b = u8_at(&t, now.from);
+            if b >= 32 || b == 28 {
+                let size = m.stack.number(&t, now.from);
+                now.from = now.from +% size;
+            } else if b == 11 {
+                now.from = now.to;
+            } else if b == 10 || b == 29 {
+                let k = m.stack.pop();
+                let list: List = if b == 10 { own } else { f.common };
+                let called = subroutine(&t, &list, k);
+                match called {
+                    Some(c) => {
+                        if depth < DEEPEST_CALL {
+                            returns[depth] = Cut { from: now.from +% 1, to: now.to };
+                            depth = depth + 1;
+                            now = c;
+                        } else {
+                            m.stack.fail();
+                        }
+                    }
+                    None => {
+                        m.stack.fail();
+                    }
+                }
+            } else if b == 19 || b == 20 {
+                m.stem();
+                now.from = now.from +% 1 +% (m.stems +% 7) / 8;
+            } else if b == 12 {
+                m.long(u8_at(&t, now.from +% 1), &mut out);
+                now.from = now.from +% 2;
+            } else {
+                m.short(b, &mut out);
+                now.from = now.from +% 1;
+            }
+        }
+        if !m.stack.is_good() {
+            return Err(Error::Format(start.from));
+        }
+        match m.end {
+            End::Running => {}
+            End::Done => {
+                m.finish(&mut out);
+                return Ok(false);
+            }
+            End::Accented => {
+                m.finish(&mut out);
+                for i in 0..4usize {
+                    mark[i] = m.stack.at(i);
+                }
+                return Ok(true);
+            }
+        }
+    }
+    Err(Error::Limit)
+}
+
+/// The subroutine `k` of a list. The numbers in charstrings count from a place in the middle of
+/// the list, so that more of them are short.
+fn subroutine(t: &[u8], list: &List, k: f64) -> Option<Cut> {
+    let middle: f64 = if list.count < 1240 {
+        107.0
+    } else {
+        if list.count < 33900 { 1131.0 } else { 32768.0 }
+    };
+    let i = f64_floor(k) + middle;
+    if i < 0.0 {
+        return None;
+    }
+    item(&t, &list, i as% usize)
+}
+
+impl Machine {
+    fn fail(&mut self) {
+        self.stack.fail();
+    }
+
+    /// Hints come in pairs of numbers. Only their count matters here, because a mask has a bit
+    /// for each.
+    fn stem(&mut self) {
+        let before = self.stack.waits() % 2 == 1;
+        self.stack.width(before);
+        self.stems = self.stems +% self.stack.operands() / 2;
+        self.stack.clear();
+    }
+
+    /// End the present contour.
+    fn finish(&mut self, out: &mut Path)
+        uses alloc
+    {
+        if self.drawn {
+            out.close();
+        }
+        self.drawn = false;
+    }
+
+    fn move_by(&mut self, dx: f64, dy: f64, out: &mut Path)
+        uses alloc
+    {
+        self.finish(&mut out);
+        self.step(dx, dy);
+    }
+
+    fn step(&mut self, dx: f64, dy: f64) {
+        self.x = self.x + dx;
+        self.y = self.y + dy;
+        if !(f64_abs(self.x) <= 65536.0) || !(f64_abs(self.y) <= 65536.0) {
+            self.fail();
+        }
+    }
+
+    /// Begin a contour at the present point unless one is under way.
+    fn begin(&mut self, out: &mut Path)
+        uses alloc
+    {
+        if !self.drawn {
+            out.move_to(self.x, self.y);
+            self.drawn = true;
+        }
+    }
+
+    fn line(&mut self, dx: f64, dy: f64, out: &mut Path)
+        uses alloc
+    {
+        self.begin(&mut out);
+        self.step(dx, dy);
+        out.line_to(self.x, self.y);
+    }
+
+    /// A curve by the steps from each of its points to the next.
+    fn curve(&mut self, a: f64, b: f64, c: f64, d: f64, e: f64, f: f64, out: &mut Path)
+        uses alloc
+    {
+        self.begin(&mut out);
+        self.step(a, b);
+        let x1 = self.x;
+        let y1 = self.y;
+        self.step(c, d);
+        let x2 = self.x;
+        let y2 = self.y;
+        self.step(e, f);
+        out.curve_to(x1, y1, x2, y2, self.x, self.y);
+    }
+
+    /// `n` curves of six numbers each, from operand `from` on. The bound on `n` keeps an operator
+    /// without its numbers from drawing for ever.
+    fn curves(&mut self, from: usize, n: usize, out: &mut Path)
+        uses alloc
+        requires n <= MOST_WAITING
+    {
+        for i in 0..n {
+            let k = from +% 6 *% i;
+            let p = self.stack.at(k);
+            let q = self.stack.at(k +% 1);
+            let r = self.stack.at(k +% 2);
+            let s = self.stack.at(k +% 3);
+            let t = self.stack.at(k +% 4);
+            let u = self.stack.at(k +% 5);
+            self.curve(p, q, r, s, t, u, &mut out);
+        }
+    }
+
+    fn lines(&mut self, n: usize, out: &mut Path)
+        uses alloc
+        requires n <= MOST_WAITING
+    {
+        for i in 0..n {
+            let p = self.stack.at(2 *% i);
+            let q = self.stack.at(2 *% i +% 1);
+            self.line(p, q, &mut out);
+        }
+    }
+
+    /// The operators of one byte that are not calls or hints.
+    fn short(&mut self, b: u8, out: &mut Path)
+        uses alloc
+    {
+        match b {
+            1 => self.stem(),
+            3 => self.stem(),
+            18 => self.stem(),
+            23 => self.stem(),
+            21 => {
+                let before = self.stack.waits() > 2;
+                self.stack.width(before);
+                self.need(2);
+                let n = self.stack.operands();
+                let p = self.stack.at(n -% 2);
+                let q = self.stack.at(n -% 1);
+                self.move_by(p, q, &mut out);
+            }
+            22 => {
+                let before = self.stack.waits() > 1;
+                self.stack.width(before);
+                self.need(1);
+                let p = self.stack.at(self.stack.operands() -% 1);
+                self.move_by(p, 0.0, &mut out);
+            }
+            4 => {
+                let before = self.stack.waits() > 1;
+                self.stack.width(before);
+                self.need(1);
+                let p = self.stack.at(self.stack.operands() -% 1);
+                self.move_by(0.0, p, &mut out);
+            }
+            14 => {
+                let before = self.stack.waits() == 1 || self.stack.waits() == 5;
+                self.stack.width(before);
+                // Four operands put an accent on a letter. They stay for the caller.
+                if self.stack.operands() == 4 {
+                    self.end = End::Accented;
+                    return;
+                }
+                self.end = End::Done;
+            }
+            5 => {
+                let n = self.stack.operands();
+                self.lines(n / 2, &mut out);
+            }
+            6 => self.steps(true, &mut out),
+            7 => self.steps(false, &mut out),
+            8 => {
+                let n = self.stack.operands();
+                self.curves(0, n / 6, &mut out);
+            }
+            24 => {
+                let n = self.stack.operands();
+                if n < 8 {
+                    self.fail();
+                    return;
+                }
+                self.curves(0, (n - 2) / 6, &mut out);
+                let p = self.stack.at(n - 2);
+                let q = self.stack.at(n - 1);
+                self.line(p, q, &mut out);
+            }
+            25 => {
+                let n = self.stack.operands();
+                if n < 8 {
+                    self.fail();
+                    return;
+                }
+                self.lines((n - 6) / 2, &mut out);
+                self.curves(n - 6, 1, &mut out);
+            }
+            26 => self.bends(false, &mut out),
+            27 => self.bends(true, &mut out),
+            30 => self.waves(false, &mut out),
+            31 => self.waves(true, &mut out),
+            _ => self.fail(),
+        }
+        self.stack.clear();
+    }
+
+    fn need(&mut self, n: usize) {
+        if self.stack.operands() < n {
+            self.fail();
+        }
+    }
+
+    /// Lines that are level and upright by turns.
+    fn steps(&mut self, level: bool, out: &mut Path)
+        uses alloc
+    {
+        for i in 0..self.stack.operands() {
+            if (i % 2 == 0) == level {
+                let p = self.stack.at(i);
+                self.line(p, 0.0, &mut out);
+            } else {
+                let p = self.stack.at(i);
+                self.line(0.0, p, &mut out);
+            }
+        }
+    }
+
+    /// Curves that begin and end level, or upright. The first may begin a little aslant, by an
+    /// extra number in front.
+    fn bends(&mut self, level: bool, out: &mut Path)
+        uses alloc
+    {
+        let n = self.stack.operands();
+        let extra: usize = if n % 4 == 0 { 0 } else { 1 };
+        for i in 0..n / 4 {
+            let k = extra +% 4 *% i;
+            let aslant: f64 = if i == 0 && extra == 1 { self.stack.at(0) } else { 0.0 };
+            let a = self.stack.at(k);
+            let c = self.stack.at(k +% 1);
+            let d = self.stack.at(k +% 2);
+            let e = self.stack.at(k +% 3);
+            if level {
+                self.curve(a, aslant, c, d, e, 0.0, &mut out);
+            } else {
+                self.curve(aslant, a, c, d, 0.0, e, &mut out);
+            }
+        }
+    }
+
+    /// Curves that begin level and end upright, and the other way round, by turns. The last may
+    /// end a little aslant, by an extra number at the end.
+    fn waves(&mut self, level: bool, out: &mut Path)
+        uses alloc
+    {
+        let n = self.stack.operands();
+        for i in 0..n / 4 {
+            let k = 4 *% i;
+            let a = self.stack.at(k);
+            let c = self.stack.at(k +% 1);
+            let d = self.stack.at(k +% 2);
+            let e = self.stack.at(k +% 3);
+            let aslant: f64 = if n % 4 != 0 && i +% 1 == n / 4 {
+                self.stack.at(n -% 1)
+            } else {
+                0.0
+            };
+            if (i % 2 == 0) == level {
+                self.curve(a, 0.0, c, d, aslant, e, &mut out);
+            } else {
+                self.curve(0.0, a, c, d, e, aslant, &mut out);
+            }
+        }
+    }
+
+    /// The operators of two bytes.
+    fn long(&mut self, b: u8, out: &mut Path)
+        uses alloc
+    {
+        if b < 34 {
+            self.stack.reckon(b);
+            return;
+        }
+        // Two flat curves that a small size would show as a line. They are drawn as curves.
+        match b {
+            35 => {
+                self.need(12);
+                self.curves(0, 2, &mut out);
+            }
+            34 => {
+                self.need(7);
+                let d = self.stack.at(2);
+                let p = self.stack.at(0);
+                let q = self.stack.at(1);
+                let r = self.stack.at(3);
+                self.curve(p, 0.0, q, d, r, 0.0, &mut out);
+                let p = self.stack.at(4);
+                let q = self.stack.at(5);
+                let r = self.stack.at(6);
+                self.curve(p, 0.0, q, -d, r, 0.0, &mut out);
+            }
+            36 => {
+                self.need(9);
+                let rise = self.stack.at(1) + self.stack.at(3) + self.stack.at(7);
+                let p = self.stack.at(0);
+                let q = self.stack.at(1);
+                let r = self.stack.at(2);
+                let s = self.stack.at(3);
+                let t = self.stack.at(4);
+                self.curve(p, q, r, s, t, 0.0, &mut out);
+                let p = self.stack.at(5);
+                let q = self.stack.at(6);
+                let r = self.stack.at(7);
+                let s = self.stack.at(8);
+                self.curve(p, 0.0, q, r, s, -rise, &mut out);
+            }
+            37 => {
+                self.need(11);
+                self.flex(&mut out);
+            }
+            _ => self.fail(),
+        }
+        self.stack.clear();
+    }
+
+    /// Two curves of which the last returns to the level, or the upright, where the first began.
+    fn flex(&mut self, out: &mut Path)
+        uses alloc
+    {
+        let mut dx: f64 = 0.0;
+        let mut dy: f64 = 0.0;
+        for i in 0..5usize {
+            dx = dx + self.stack.at(2 *% i);
+            dy = dy + self.stack.at(2 *% i +% 1);
+        }
+        let last = self.stack.at(10);
+        self.curves(0, 1, &mut out);
+        let a = self.stack.at(6);
+        let b = self.stack.at(7);
+        let c = self.stack.at(8);
+        let d = self.stack.at(9);
+        if f64_abs(dx) > f64_abs(dy) {
+            self.curve(a, b, c, d, last, -dy, &mut out);
+        } else {
+            self.curve(a, b, c, d, -dx, last, &mut out);
+        }
+    }
+}

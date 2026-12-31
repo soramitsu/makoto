@@ -1,0 +1,243 @@
+use ml_png::Color;
+use ml_raster_band::Block;
+use ml_raster_blend::{put_bytes, put_words};
+use ml_raster_page::{Painter, painter};
+use ml_raster_type::{Letters, letters};
+use ml_scene::{Loss, Lost, play};
+use ml_vec::{filled, product, push};
+
+/// How many pixels are worked on at a time.
+const TILE: usize = 2097152;
+
+pub fn options() -> Options {
+    Options { ppi: 150.0, ground: Ground::Scene, level: Level::Default }
+}
+
+/// The number of pixels along a side, or 0 if there is no such number.
+fn side(points: f64, ppi: f64) -> usize {
+    // The length of a page is the result of a calculation. What it has too much does not show.
+    let x = f64_ceil(points * ppi / 72.0 - 0.000001);
+    if !(x <= 2147483647.0) {
+        return 0;
+    }
+    if x < 1.0 { 1 } else { x as% usize }
+}
+
+/// What lies beneath, opaque, or nothing.
+fn ground_of(scene: &Scene, options: &Options) -> Option<Rgba> {
+    let page = scene.page();
+    match options.ground {
+        Ground::Scene => page.background,
+        Ground::Clear => None,
+        Ground::Paint(c) => Some(Rgba { r: unit(c.r), g: unit(c.g), b: unit(c.b), a: 1.0 }),
+    }
+}
+
+fn unit(x: f64) -> f64 {
+    if x > 0.0 { if x < 1.0 { x } else { 1.0 } } else { 0.0 }
+}
+
+/// The size of a picture in pixels, and how many of its rows are drawn at a time.
+#[derive(Copy)]
+struct Size {
+    width: usize,
+    height: usize,
+    count: usize,
+    rows: usize,
+}
+
+fn size_of(scene: &Scene, options: &Options) -> Result<Size, Error> {
+    if let Some(e) = scene.fault() {
+        return Err(e);
+    }
+    if !(options.ppi > 0.0) || !(options.ppi <= 1000000000.0) {
+        return Err(Error::Domain);
+    }
+    let page = scene.page();
+    let width = side(page.width, options.ppi);
+    let height = side(page.height, options.ppi);
+    if width == 0 || height == 0 {
+        return Err(Error::Limit);
+    }
+    let Some(count) = product(width, height) else {
+        return Err(Error::Limit);
+    };
+    if count > MOST {
+        return Err(Error::Limit);
+    }
+    let fits: usize = TILE / width;
+    let rows: usize = if fits < 16 { 16 } else { fits };
+    Ok(
+        Size {
+            width: width,
+            height: height,
+            count: count,
+            rows: if rows < height { rows } else { height },
+        },
+    )
+}
+
+/// Draw the rows from `row` on, and return them.
+fn tile(scene: &Scene, size: Size, row: usize, painter: &mut Painter) -> Result<Vec<u64>, Error>
+    uses alloc
+{
+    let left: usize = size.height -% row;
+    let rows: usize = if left < size.rows { left } else { size.rows };
+    painter.turn_to(Block { col: 0, row: row, cols: size.width, rows: rows });
+    play(&scene, &mut painter)?;
+    let mut layer = painter.drawn()?;
+    let pixels = mem_replace(&mut layer.pixels, vec_new());
+    Ok(pixels)
+}
+
+/// The picture with 3 or 4 bytes for each pixel.
+fn bytes(scene: &Scene, letters: Letters, options: &Options, size: Size, channels: usize) -> Result<
+    Vec<u8>,
+    Error,
+>
+    uses alloc
+{
+    let Some(n) = product(size.count, channels) else {
+        return Err(Error::Limit);
+    };
+    let mut out = filled(n, 0u8)?;
+    let ground = ground_of(&scene, &options);
+    let mut p = painter(size.width, size.height, size.rows, options.ppi / 72.0, ground, letters)?;
+    let mut at: usize = 0;
+    let mut row: usize = 0;
+    while row < size.height && size.rows > 0
+        decreases size.height - row
+    {
+        let done = tile(&scene, size, row, &mut p)?;
+        let end = at +% done.len() *% channels;
+        if !(at <= end && end <= out.len()) {
+            return Err(Error::Shape);
+        }
+        let fits = put_bytes(&done, channels, &mut out[at..end]);
+        if !fits {
+            return Err(Error::Shape);
+        }
+        at = end;
+        row = if size.height - row > size.rows { row + size.rows } else { size.height };
+    }
+    Ok(out)
+}
+
+/// Take the account of the text out.
+fn taken(l: &mut Letters) -> Outcome {
+    let none = Outcome { lost: vec_new(), named: vec_new() };
+    let outcome = mem_replace(&mut l.outcome, none);
+    outcome
+}
+
+/// The losses of a picture without fonts: every label.
+fn labels(outcome: &Outcome) -> Result<Vec<Loss>, Error>
+    uses alloc
+{
+    let mut lost: Vec<Loss> = vec_new();
+    let mut last: Option<usize> = None;
+    for i in 0..outcome.named.len() {
+        let item = outcome.named[i].item;
+        if last != Some(item) {
+            push(&mut lost, Loss { item: item, what: Lost::Glyph })?;
+        }
+        last = Some(item);
+    }
+    Ok(lost)
+}
+
+pub fn render(scene: &Scene, options: &Options) -> Result<Picture, Error> {
+    let none: [Loaded; 0] = [];
+    let mut p = render_in(&scene, &none, &options)?;
+    let lost = labels(&p.outcome)?;
+    p.outcome.lost = lost;
+    p.outcome.named = vec_new();
+    Ok(p)
+}
+
+pub fn render_in(scene: &Scene, fonts: &[Loaded], options: &Options) -> Result<Picture, Error> {
+    let size = size_of(&scene, &options)?;
+    let mut l = letters(&scene, &fonts)?;
+    let outcome = taken(&mut l);
+    let pixels = bytes(&scene, l, &options, size, 4)?;
+    Ok(Picture { width: size.width, height: size.height, pixels: pixels, outcome: outcome })
+}
+
+pub fn render_deep(scene: &Scene, options: &Options) -> Result<Deep, Error> {
+    let none: [Loaded; 0] = [];
+    let mut p = render_deep_in(&scene, &none, &options)?;
+    let lost = labels(&p.outcome)?;
+    p.outcome.lost = lost;
+    p.outcome.named = vec_new();
+    Ok(p)
+}
+
+pub fn render_deep_in(scene: &Scene, fonts: &[Loaded], options: &Options) -> Result<Deep, Error> {
+    let size = size_of(&scene, &options)?;
+    let mut letters = letters(&scene, &fonts)?;
+    let outcome = taken(&mut letters);
+    let Some(n) = product(size.count, 4) else {
+        return Err(Error::Limit);
+    };
+    let mut out = filled(n, 0u16)?;
+    let ground = ground_of(&scene, &options);
+    let mut p = painter(size.width, size.height, size.rows, options.ppi / 72.0, ground, letters)?;
+    let mut at: usize = 0;
+    let mut row: usize = 0;
+    while row < size.height && size.rows > 0
+        decreases size.height - row
+    {
+        let done = tile(&scene, size, row, &mut p)?;
+        let end = at +% done.len() *% 4;
+        if !(at <= end && end <= out.len()) {
+            return Err(Error::Shape);
+        }
+        let fits = put_words(&done, &mut out[at..end]);
+        if !fits {
+            return Err(Error::Shape);
+        }
+        at = end;
+        row = if size.height - row > size.rows { row + size.rows } else { size.height };
+    }
+    Ok(Deep { width: size.width, height: size.height, pixels: out, outcome: outcome })
+}
+
+pub fn png(scene: &Scene, options: &Options) -> Result<Drawing, Error> {
+    let none: [Loaded; 0] = [];
+    let mut e = png_in(&scene, &none, &options)?;
+    let lost = labels(&e.outcome)?;
+    let bytes = mem_replace(&mut e.bytes, vec_new());
+    Ok(Drawing { bytes: bytes, lost: lost })
+}
+
+pub fn png_in(scene: &Scene, fonts: &[Loaded], options: &Options) -> Result<Edition, Error> {
+    let size = size_of(&scene, &options)?;
+    let mut l = letters(&scene, &fonts)?;
+    let outcome = taken(&mut l);
+    let ground = ground_of(&scene, &options);
+    let title = mem_replace(&mut l.title, vec_new());
+    let about = mem_replace(&mut l.about, vec_new());
+    let opaque: bool = match ground {
+        Some(_) => true,
+        None => false,
+    };
+    let channels: usize = if opaque { 3 } else { 4 };
+    let pixels = bytes(&scene, l, &options, size, channels)?;
+    let per_metre = options.ppi / 0.0254 + 0.5;
+    let own = ml_png::Options {
+        level: options.level,
+        density: if per_metre < 2147483647.0 { per_metre as% u32 } else { 2147483647 },
+        palette: true,
+    };
+    let color = if opaque { Color::Rgb } else { Color::Rgba };
+    let file = ml_png::encode_titled(
+        &pixels,
+        size.width,
+        size.height,
+        color,
+        &own,
+        &title,
+        &about,
+    )?;
+    Ok(Edition { bytes: file, outcome: outcome })
+}

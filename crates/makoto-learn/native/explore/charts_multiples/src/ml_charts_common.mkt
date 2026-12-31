@@ -1,0 +1,204 @@
+use ml_charts_calendar::period_for;
+use ml_charts_data::present;
+use ml_charts_spread::{folded, is_log, unfolded};
+use ml_plot::Panel;
+use ml_plot_model::{Kind, Mark};
+use ml_real::{max, min};
+use ml_stats_edges::bin_edges;
+use ml_vec::{copied, push};
+
+pub fn pair_ranges(f: &mut Figure, all: &[Numbers], o: PairOptions, apart: bool) -> Result<
+    (),
+    Error,
+> {
+    if all.len() < 2 || all[0].used <= o.most_points {
+        return Ok(());
+    }
+    let across = room_of(&all[0], is_logarithmic(o.x_axis))?;
+    if across.len() > 1 {
+        f.x_range(across[0], across[1]);
+    }
+    let up = room_of(&all[1], is_logarithmic(o.y_axis))?;
+    if up.len() > 1 && !apart {
+        f.y_range(up[0], up[1]);
+    }
+    Ok(())
+}
+
+pub fn logs(all: &[Numbers], i: usize, how: Spread) -> Result<Spread, Error> {
+    if i >= all.len() {
+        return Err(Error::Shape);
+    }
+    if all[i].dates {
+        return Ok(Spread::Linear);
+    }
+    let xs = present(&all[i])?;
+    Ok(if is_log(&xs, how)? { Spread::Log } else { Spread::Linear })
+}
+
+pub fn width_of(all: &[Numbers], o: DistributionOptions, log: bool) -> Result<Rule, Error> {
+    if all.len() == 0 {
+        return Err(Error::Shape);
+    }
+    let own = present(&all[0])?;
+    let xs = folded(&own, log)?;
+    if xs.len() == 0 {
+        return Ok(o.bins);
+    }
+    let e = bin_edges(&xs, o.bins)?;
+    if e.edges.len() < 2 || e.capped || e.edges.len() > o.most_bins {
+        return Ok(o.bins);
+    }
+    let wide = e.edges[1] - e.edges[0];
+    Ok(if wide > 0.0 { Rule::Width(wide) } else { o.bins })
+}
+
+pub fn period_of(all: &[Numbers], o: PeriodOptions, panels: usize) -> Result<
+    Option<Period>,
+    Error,
+> {
+    if all.len() == 0 {
+        return Err(Error::Shape);
+    }
+    let xs = present(&all[0])?;
+    let own = o.period;
+    match own {
+        Some(_) => {
+            return Ok(own);
+        }
+        None => {}
+    }
+    if xs.len() == 0 {
+        return Ok(own);
+    }
+    let e = ml_stats::extent(&xs)?;
+    let mean = xs.len() as% f64 / max(panels as% f64, 1.0);
+    let bars = max(12.0, min(2.0 * f64_sqrt(mean), o.most as% f64)) as% usize;
+    let mut whole = true;
+    for i in 0..xs.len() {
+        whole = whole && xs[i] == f64_floor(xs[i]);
+    }
+    Ok(Some(period_for(e.low, e.high, bars, whole)))
+}
+
+fn is_logarithmic(s: Spread) -> bool {
+    match s {
+        Spread::Log => true,
+        _ => false,
+    }
+}
+
+/// The least and the greatest number with a little room, or nothing if they are the same.
+fn room_of(x: &Numbers, log: bool) -> Result<Vec<f64>, Error>
+    uses alloc
+{
+    let own = present(&x)?;
+    let xs = folded(&own, log)?;
+    let mut ends: Vec<f64> = vec_new();
+    if xs.len() == 0 {
+        return Ok(ends);
+    }
+    let e = ml_stats::extent(&xs)?;
+    let d = e.high - e.low;
+    if d > 0.0 {
+        push(&mut ends, e.low - 0.03 * d)?;
+        push(&mut ends, e.high + 0.03 * d)?;
+    }
+    unfolded(&ends, log)
+}
+
+/// Give all panels the ticks that one of them has on its `y` axis.
+fn same_ticks(panels: &mut [Panel], one: usize) -> Result<(), Error>
+    uses alloc
+{
+    if one >= panels.len() {
+        return Ok(());
+    }
+    let own = panels[one].y.chosen;
+    let ticks = copied::<f64>(&panels[one].y.ticks)?;
+    for i in 0..panels.len() {
+        panels[i].y.chosen = own;
+        panels[i].y.ticks = copied::<f64>(&ticks)?;
+    }
+    Ok(())
+}
+
+pub fn one_range(f: &mut Figure, y: bool) {
+    let mut low: f64 = 0.0 / 0.0;
+    let mut high: f64 = 0.0 / 0.0;
+    let mut widest: usize = 0;
+    for i in 0..f.panels.len() {
+        let a = if y { f.panels[i].y.low } else { f.panels[i].x.low };
+        let b = if y { f.panels[i].y.high } else { f.panels[i].x.high };
+        if let Some(v) = a {
+            if !(low <= v) {
+                low = v;
+            }
+        }
+        if let Some(v) = b {
+            if !(high >= v) {
+                high = v;
+                widest = i;
+            }
+        }
+    }
+    if y && high == high {
+        // Ticks for the counts of one panel suit all when they are those of the highest one.
+        let done = same_ticks(&mut f.panels, widest);
+        if let Err(e) = done {
+            f.failed(e);
+        }
+    }
+    let n = f.panels.len();
+    for i in 0..n {
+        if i < f.panels.len() {
+            if low == low {
+                if y {
+                    f.panels[i].y.low = Some(low);
+                } else {
+                    f.panels[i].x.low = Some(low);
+                }
+            }
+            if high == high {
+                if y {
+                    f.panels[i].y.high = Some(high);
+                } else {
+                    f.panels[i].x.high = Some(high);
+                }
+            }
+        }
+    }
+}
+
+pub fn one_colouring(f: &mut Figure) {
+    let mut most: f64 = 0.0;
+    for i in 0..f.marks.len() {
+        if is_count(&f.marks[i]) {
+            most = max(most, greatest(&f.marks[i].z));
+        }
+    }
+    if !(most > 1.0) {
+        return;
+    }
+    let n = f.marks.len();
+    for i in 0..n {
+        if i < f.marks.len() && is_count(&f.marks[i]) {
+            f.marks[i].look.low = Some(1.0);
+            f.marks[i].look.high = Some(most);
+        }
+    }
+}
+
+fn is_count(m: &Mark) -> bool {
+    m.kind == Kind::Hexagons || m.kind == Kind::Heat
+}
+
+fn greatest(xs: &[f64]) -> f64 {
+    let mut most: f64 = 0.0;
+    for i in 0..xs.len() {
+        if xs[i] > most {
+            most = xs[i];
+        }
+    }
+    most
+}

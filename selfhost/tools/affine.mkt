@@ -249,6 +249,9 @@ pub fn sa_input(w: &mut [u64; 65535], ty: usize) -> usize {
     let lower_ok: bool = sa_assume(&mut w, lower);
     let upper_ok: bool = sa_assume(&mut w, upper);
     if !lower_ok || !upper_ok { return 0; }
+    // Record the path after introducing the two word bounds.
+    // Input and XOR columns share slots 42001 through 42512.
+    if ty == 4 || ty == 5 { w[42000 + x] = w[2]; }
     if ty == 2 { return sa_ge(&mut w, x, hi); }
     return x;
 }
@@ -478,6 +481,8 @@ pub fn sa_xor(w: &mut [u64; 65535], a: usize, b: usize) -> usize {
     {
         let base: usize = 4096 + 64 * j;
         if w[base + 1] == 4 && w[base + 57] == 1 && w[base + 55] == atoms && w[base + 56] == mask {
+            let bounded: bool = word_range(&mut w, j, 4);
+            if !bounded { return 0; }
             return j;
         }
         j -= 1;
@@ -750,4 +755,104 @@ pub fn sa_total(w: &mut [u64; 65535], id: usize) -> usize {
     }
     let base: usize = w[node + 60] as usize;
     return sa_sum(&mut w, base, delta, false, 90);
+}
+
+// Congruence for total word operations on a proved domain. Numeric values
+// are signed affine rows, including the exact constant and all 16 columns.
+// No equality derived from path assumptions is used as a cache key.
+fn same_row(w: &[u64], a: usize, b: usize) -> bool {
+    let ty: usize = sa_kind(&w, a);
+    if (ty != 4 && ty != 5) || sa_kind(&w, b) != ty { return false; }
+    let p: usize = 4096 + 64 * a;
+    let q: usize = 4096 + 64 * b;
+    if w[p] != 6 || w[q] != 6 { return false; }
+    for i in 4..55 {
+        if w[p + i] != w[q + i] { return false; }
+    }
+    return true;
+}
+
+pub fn word_domain(w: &mut [u64; 65535], x: usize, hi: u64, site: usize) -> bool {
+    let ty: usize = sa_kind(&w, x);
+    if ty != 4 && ty != 5 { return false; }
+    let low: usize = sa_literal(&mut w, 0, ty);
+    let high: usize = sa_literal(&mut w, hi, ty);
+    let lower: usize = sa_ge(&mut w, x, low);
+    let upper: usize = sa_ge(&mut w, high, x);
+    let both: usize = sa_gate(&mut w, 3, lower, upper);
+    return sa_claim(&mut w, site, 24, both);
+}
+
+// A saved path points at the conjunction after introducing both bounds.
+// Only the left spine consists of previously extended paths. If a sibling
+// was restored, repeat the range of the arbitrary output, never its guard,
+// unrelated hypotheses, or the proposition being checked.
+fn word_range(w: &mut [u64; 65535], value: usize, ty: usize) -> bool {
+    let prior: usize = w[42000 + value] as usize;
+    if prior == 0 || sa_kind(&w, value) != ty { return false; }
+    let mut path: usize = w[2] as usize;
+    while path > 0
+        decreases path
+    {
+        if path == prior { return true; }
+        let node: usize = 4096 + 64 * path;
+        if w[node] != 3 { break; }
+        let parent: usize = w[node + 2] as usize;
+        if parent >= path { return false; }
+        path = parent;
+    }
+    let zero: usize = sa_literal(&mut w, 0, ty);
+    let limit: usize = sa_literal(&mut w, sa_bound(ty), ty);
+    let lower: usize = sa_ge(&mut w, value, zero);
+    let upper: usize = sa_ge(&mut w, limit, value);
+    let low_ok: bool = sa_assume(&mut w, lower);
+    let high_ok: bool = sa_assume(&mut w, upper);
+    if !low_ok || !high_ok { return false; }
+    w[42000 + value] = w[2];
+    return true;
+}
+
+// Tags 1, 2 and 3 mean unsigned right shift, wrapping left shift and
+// bitwise OR. Tags 4 to 7 mean AND, XOR, wrapping sum and complement
+// at u64. For a complement pass the same operand twice.
+// Each computation discharges its domains, including a
+// repeated use on a different path. A new value is a universally
+// quantified word. Distinct terms have no assumed relation.
+pub fn word_operation(w: &mut [u64; 65535], tag: u64, a: usize, b: usize, site: usize) -> usize {
+    let ty: usize = sa_kind(&w, a);
+    if (ty != 4 && ty != 5) || tag == 0 || tag > 7 { return 0; }
+    if (tag > 3 && ty != 5) || (tag == 7 && a != b) { return 0; }
+    let mut limit: u64 = sa_bound(ty);
+    if tag >= 3 {
+        if sa_kind(&w, b) != ty { return 0; }
+    } else {
+        if sa_kind(&w, b) != 4 { return 0; }
+        limit = 31;
+        if ty == 5 { limit = 63; }
+    }
+    let left_ok: bool = word_domain(&mut w, a, sa_bound(ty), site);
+    let right_ok: bool = word_domain(&mut w, b, limit, site);
+    if !left_ok || !right_ok { return 0; }
+    // Nodes end before 36928. Each of the 512 possible result nodes
+    // owns three separate metadata slots above the node region.
+    let mut id: usize = w[0] as usize;
+    while id > 0
+        decreases id
+    {
+        let meta: usize = 40000 + 3 * id;
+        if w[meta] == tag && same_row(&w, a, w[meta + 1] as usize)
+            && same_row(&w, b, w[meta + 2] as usize) {
+            let bounded: bool = word_range(&mut w, id, ty);
+            if !bounded { return 0; }
+            return id;
+        }
+        id -= 1;
+    }
+    let value: usize = sa_input(&mut w, ty);
+    if value == 0 { return 0; }
+    let slot: usize = 40000 + 3 * value;
+    w[slot] = tag;
+    w[slot + 1] = a as u64;
+    w[slot + 2] = b as u64;
+    return value;
 }

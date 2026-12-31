@@ -1,0 +1,261 @@
+use ml_sort::sort_with;
+
+/// The most entries of one package-merge list, below twice the number of symbols.
+const WIDTH: usize = 576;
+
+pub fn lengths(freq: &[u32], limit: usize, lens: &mut [u8]) {
+    let n: usize = freq.len();
+    let mut keys: [u64; 288] = [0; 288];
+    let used = occurring(&freq, &mut keys[0..n]);
+    let mut spare: [u64; 288] = [0; 288];
+    sort_with::<u64>(&mut keys[0..used], &mut spare[0..used]);
+    // `taken[k]` symbols of list `k` lie in the solution. They are the lightest ones, and each
+    // list that takes a symbol makes its code one bit longer.
+    let mut taken: [usize; 15] = [0; 15];
+    package(&keys[0..used], &mut taken[0..limit]);
+    ml_vec::fill(&mut lens, 0);
+    assign(&keys[0..used], &taken[0..limit], &mut lens);
+}
+
+/// Collect `frequency * 512 + symbol` for the symbols that occur, and for the first others
+/// until there are two. The result is their number.
+fn occurring(freq: &[u32], keys: &mut [u64]) -> usize
+    requires 2 <= freq.len() && freq.len() <= SYMBOLS && keys.len() == freq.len()
+    ensures 2 <= result && result <= keys.len()
+{
+    let mut seen: usize = 0;
+    for i in 0..freq.len()
+        invariant seen <= i
+    {
+        if freq[i] > 0 {
+            seen = seen + 1;
+        }
+    }
+    let mut missing: usize = if seen < 2 { 2 - seen } else { 0 };
+    let mut n: usize = 0;
+    for i in 0..freq.len()
+        invariant n <= i
+    {
+        let mut f: u64 = freq[i] as u64;
+        if f == 0 && missing > 0 {
+            f = 1;
+            missing = missing - 1;
+        }
+        if f > 0 {
+            keys[n] = f * 512 + (i as u64);
+            n = n + 1;
+        }
+    }
+    // At least two were kept. The checker does not follow the count, so this restates it.
+    if n < 2 { 2 } else { n }
+}
+
+/// For each list of the package-merge algorithm, count the symbols in the solution. `keys`
+/// holds the symbols by ascending frequency, and `taken` gets one count for each bit of the
+/// length limit.
+fn package(keys: &[u64], taken: &mut [usize])
+    requires 2 <= keys.len() && keys.len() <= SYMBOLS
+    requires 1 <= taken.len() && taken.len() <= LONGEST
+{
+    // `ranks[k * WIDTH + j]` counts the symbols among the first `j + 1` entries of list `k`.
+    let mut ranks: [u16; 8640] = [0; 8640];
+    let mut last: [u64; 576] = [0; 576];
+    let mut next: [u64; 576] = [0; 576];
+    let mut len: usize = 0;
+    for k in 0..taken.len()
+        invariant len < 2 * keys.len()
+    {
+        len = merge(&keys, &last, len, &mut next, &mut ranks[k * WIDTH..k * WIDTH + WIDTH]);
+        last = next;
+    }
+    // The solution is the lightest `2 n - 2` entries of the last list. A pair among them
+    // stands for two entries of the list before.
+    let mut take: usize = 2 * keys.len() - 2;
+    for back in 0..taken.len()
+        invariant take <= WIDTH
+    {
+        let k: usize = taken.len() - 1 - back;
+        if take == 0 {
+            break;
+        }
+        let symbols: usize = ranks[k * WIDTH + take - 1] as usize;
+        taken[k] = symbols;
+        if symbols > take {
+            break;
+        }
+        take = 2 * (take - symbols);
+        if take > WIDTH {
+            break;
+        }
+    }
+}
+
+/// Merge the symbol weights with the sums of neighbouring pairs of the first `len` entries of
+/// `last`. The result is the number of entries.
+fn merge(keys: &[u64], last: &[u64], len: usize, next: &mut [u64], ranks: &mut [u16]) -> usize
+    requires 2 <= keys.len() && keys.len() <= SYMBOLS && len < 2 * keys.len()
+    requires last.len() == WIDTH && next.len() == WIDTH && ranks.len() == WIDTH
+    ensures result < 2 * keys.len()
+{
+    let n: usize = keys.len();
+    let pairs: usize = len / 2;
+    let mut a: usize = 0;
+    let mut b: usize = 0;
+    for j in 0..n + pairs
+        invariant a <= n && b <= pairs && a + b == j
+    {
+        let mut heavier: u64 = u64::MAX;
+        if b < pairs {
+            heavier = last[2 * b] +% last[2 * b + 1];
+        }
+        if a < n && (b >= pairs || keys[a] / 512 <= heavier) {
+            next[j] = keys[a] / 512;
+            a = a + 1;
+        } else {
+            next[j] = heavier;
+            b = b + 1;
+        }
+        ranks[j] = a as u16;
+    }
+    n + pairs
+}
+
+/// Give each symbol one bit for every list whose lightest `taken[k]` symbols include it.
+fn assign(keys: &[u64], taken: &[usize], lens: &mut [u8])
+    requires taken.len() <= LONGEST
+    requires capped(lens@, taken.len())
+    ensures lens.len() == old(lens).len()
+    ensures capped(lens@, taken.len())
+{
+    for i in 0..keys.len()
+        invariant lens.len() == old(lens).len()
+        invariant capped(lens@, taken.len())
+    {
+        let bits = depth(&taken, i);
+        let symbol: usize = (keys[i] % 512) as usize;
+        if symbol < lens.len() {
+            set(&mut lens, symbol, bits, taken.len() as int);
+        }
+    }
+}
+
+fn set(lens: &mut [u8], i: usize, bits: u8, ghost limit: int)
+    requires i < lens.len() && bits <= limit && capped(lens@, limit)
+    ensures lens.len() == old(lens).len()
+    ensures capped(lens@, limit)
+{
+    lens[i] = bits;
+}
+
+fn depth(taken: &[usize], i: usize) -> u8
+    requires taken.len() <= LONGEST
+    ensures result <= taken.len()
+{
+    let mut bits: u8 = 0;
+    for k in 0..taken.len()
+        invariant bits <= k
+    {
+        if taken[k] > i {
+            bits = bits + 1;
+        }
+    }
+    bits
+}
+
+pub fn codes(lens: &[u8], table: &mut [u32]) {
+    let mut first: [u32; 16] = [0; 16];
+    starts(&lens, &mut first);
+    for i in 0..lens.len()
+        invariant table.len() == lens.len()
+        invariant forall |k in 0..i| table[k] / 65536 == lens[k]
+    {
+        let bits: usize = lens[i] as usize;
+        table[i] = (bits as u32) * 65536 + reversed(first[bits], bits);
+        first[bits] = first[bits] +% 1;
+    }
+}
+
+/// The first code of each length: codes of one length are consecutive, and shorter codes come
+/// before longer ones.
+fn starts(lens: &[u8], first: &mut [u32])
+    requires first.len() == 16 && capped(lens@, LONGEST as int)
+{
+    let mut count: [u32; 16] = [0; 16];
+    for i in 0..lens.len() {
+        let bits: usize = lens[i] as usize;
+        count[bits] = count[bits] +% 1;
+    }
+    count[0] = 0;
+    let mut code: u32 = 0;
+    for bits in 1..16usize {
+        code = (code +% count[bits - 1]) *% 2;
+        first[bits] = code;
+    }
+}
+
+/// The lowest `bits` bits of `code` in the opposite order.
+fn reversed(code: u32, bits: usize) -> u32
+    requires bits <= LONGEST
+    ensures result < 65536
+{
+    let mut rest: u32 = code;
+    let mut out: u32 = 0;
+    for k in 0..bits {
+        out = (out *% 2) | (rest & 1);
+        rest = rest >> 1;
+    }
+    out & 65535
+}
+
+pub fn shorten(lens: &[u8], runs: &mut [u16]) -> usize {
+    let mut i: usize = 0;
+    let mut n: usize = 0;
+    while i < lens.len()
+        invariant n <= i && i <= lens.len() && runs.len() == lens.len()
+        decreases lens.len() - i
+    {
+        let v: u8 = lens[i];
+        let same = repeats(&lens, i, if v == 0 { 138 } else { 6 });
+        let mut entry: u16 = (v & 15) as u16;
+        let mut step: usize = 1;
+        if v == 0 && same >= 11 {
+            entry = 18 + 32 * ((same - 11) as u16);
+            step = same;
+        } else if v == 0 && same >= 3 {
+            entry = 17 + 32 * ((same - 3) as u16);
+            step = same;
+        } else if v > 0 && same >= 3 && i > 0 && lens[i - 1] == v {
+            entry = 16 + 32 * ((same - 3) as u16);
+            step = same;
+        }
+        runs[n] = entry;
+        n = n + 1;
+        i = i + step;
+    }
+    n
+}
+
+/// How many entries from `i` on equal `lens[i]`, up to `most`.
+fn repeats(lens: &[u8], i: usize, most: usize) -> usize
+    requires i < lens.len() && 1 <= most
+    ensures 1 <= result && result <= most && i + result <= lens.len()
+{
+    let mut n: usize = 1;
+    while n < most && i + n < lens.len() && lens[i + n] == lens[i]
+        invariant 1 <= n && n <= most && i + n <= lens.len()
+        decreases most - n
+    {
+        n = n + 1;
+    }
+    n
+}
+
+pub fn run_extra(s: u32) -> u32 {
+    if s == 16 {
+        return 2;
+    }
+    if s == 17 {
+        return 3;
+    }
+    if s == 18 { 7 } else { 0 }
+}

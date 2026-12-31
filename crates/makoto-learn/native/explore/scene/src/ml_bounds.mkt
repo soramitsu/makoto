@@ -1,0 +1,122 @@
+use ml_geometry::{apply, point, rect};
+
+pub fn bounds(path: &Path) -> Option<Rect> {
+    bounds_of(&path.verbs, &path.points)
+}
+
+pub fn bounds_of(verbs: &[Verb], points: &[Point]) -> Option<Rect> {
+    if points.len() == 0 {
+        return None;
+    }
+    let mut r = around(points[0]);
+    // The current point.
+    let mut from = points[0];
+    let mut p: usize = 0;
+    for i in 0..verbs.len()
+        invariant p <= points.len()
+    {
+        match verbs[i] {
+            Verb::Close => {}
+            Verb::Curve => {
+                if points.len() - p >= 3 {
+                    r = union(r, curve(from, points[p], points[p + 1], points[p + 2]));
+                    from = points[p + 2];
+                    p = p + 3;
+                }
+            }
+            _ => {
+                if points.len() - p >= 1 {
+                    from = points[p];
+                    r = union(r, around(from));
+                    p = p + 1;
+                }
+            }
+        }
+    }
+    Some(r)
+}
+
+fn around(p: Point) -> Rect {
+    Rect { left: p.x, bottom: p.y, right: p.x, top: p.y }
+}
+
+/// The two ends of an interval.
+#[derive(Copy)]
+struct Reach {
+    low: f64,
+    high: f64,
+}
+
+fn curve(a: Point, b: Point, c: Point, d: Point) -> Rect {
+    let x = extremes(a.x, b.x, c.x, d.x);
+    let y = extremes(a.y, b.y, c.y, d.y);
+    Rect { left: x.low, bottom: y.low, right: x.high, top: y.high }
+}
+
+/// The least and the greatest value of a cubic Bézier polynomial for `t` from 0 to 1.
+fn extremes(a: f64, b: f64, c: f64, d: f64) -> Reach {
+    let mut r = with(Reach { low: a, high: a }, d);
+    if r.low <= b && b <= r.high && r.low <= c && c <= r.high {
+        return r;
+    }
+    // A third of the derivative is u t^2 + 2 v t + w.
+    let u = d - a + 3.0 * (b - c);
+    let v = a - 2.0 * b + c;
+    let w = b - a;
+    let disc = v * v - u * w;
+    if disc >= 0.0 {
+        let root = f64_sqrt(disc);
+        // The sum of two numbers with one sign loses no digits, and w / q is the other root.
+        let q = if v < 0.0 { root - v } else { -v - root };
+        r = visit(r, a, b, c, d, q / u);
+        r = visit(r, a, b, c, d, w / q);
+    }
+    r
+}
+
+fn with(r: Reach, x: f64) -> Reach {
+    Reach { low: if x < r.low { x } else { r.low }, high: if x > r.high { x } else { r.high } }
+}
+
+/// `r` with the value at `t`, unless `t` lies outside the curve or is NaN.
+fn visit(r: Reach, a: f64, b: f64, c: f64, d: f64, t: f64) -> Reach {
+    if !(t > 0.0) || !(t < 1.0) {
+        return r;
+    }
+    let s = 1.0 - t;
+    let ab = s * a + t * b;
+    let bc = s * b + t * c;
+    let cd = s * c + t * d;
+    with(r, s * (s * ab + t * bc) + t * (s * bc + t * cd))
+}
+
+pub fn union(a: Rect, b: Rect) -> Rect {
+    Rect {
+        left: if b.left < a.left { b.left } else { a.left },
+        bottom: if b.bottom < a.bottom { b.bottom } else { a.bottom },
+        right: if b.right > a.right { b.right } else { a.right },
+        top: if b.top > a.top { b.top } else { a.top },
+    }
+}
+
+pub fn common(a: Rect, b: Rect) -> Option<Rect> {
+    let r = Rect {
+        left: if b.left > a.left { b.left } else { a.left },
+        bottom: if b.bottom > a.bottom { b.bottom } else { a.bottom },
+        right: if b.right < a.right { b.right } else { a.right },
+        top: if b.top < a.top { b.top } else { a.top },
+    };
+    if r.left <= r.right && r.bottom <= r.top { Some(r) } else { None }
+}
+
+pub fn grown(r: Rect, d: f64) -> Rect {
+    Rect { left: r.left - d, bottom: r.bottom - d, right: r.right + d, top: r.top + d }
+}
+
+pub fn mapped(r: Rect, m: Affine) -> Rect {
+    let a = apply(m, point(r.left, r.bottom));
+    let b = apply(m, point(r.right, r.bottom));
+    let c = apply(m, point(r.left, r.top));
+    let d = apply(m, point(r.right, r.top));
+    union(rect(a.x, a.y, d.x, d.y), rect(b.x, b.y, c.x, c.y))
+}

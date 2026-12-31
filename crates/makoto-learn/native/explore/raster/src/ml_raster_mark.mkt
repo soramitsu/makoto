@@ -1,0 +1,277 @@
+use ml_bounds::mapped;
+use ml_geometry::apply;
+use ml_paint::Rule;
+use ml_raster_band::{Block, Window};
+use ml_raster_blend::{Ink, ink};
+use ml_raster_fill::Place;
+use ml_raster_line::nib;
+use ml_raster_stroke::density;
+use ml_raster_trace::{Cover, Job, trace};
+use ml_vec::{filled, push};
+
+/// One of the two ways in which a mark is painted, and the masks for it.
+struct Pass {
+    job: Job,
+    /// Whether there is something to paint, and whether the colours of the marks are for it.
+    active: bool,
+    varied: bool,
+    ink: Ink,
+    /// What an opacity is multiplied by.
+    weight: f64,
+    /// What a mark of size 1 at the origin covers, in pixels, and how far its line reaches beyond.
+    around: Rect,
+    reach: f64,
+    /// Whether masks are used. A mask has `cols` by `rows` pixels, and its first one lies `left`
+    /// and `top` from the pixel of the mark.
+    masks: bool,
+    left: f64,
+    top: f64,
+    cols: usize,
+    rows: usize,
+    /// For each phase, 1 + the place of its mask in the cover, or 0.
+    places: Vec<u32>,
+    /// The masks are the first `used` cells.
+    cover: Cover,
+    used: usize,
+}
+
+pub fn draw_marks(
+    shape: &Shape,
+    style: &Style,
+    map: &Affine,
+    at: &[Point],
+    sizes: &[f64],
+    colors: &[Rgba],
+    frame: &Frame,
+    band: &mut Band,
+    brush: &mut Brush,
+) -> Result<(), Error> {
+    let Some(around) = shape.around else {
+        return Ok(());
+    };
+    let many = at.len() >= MANY && sizes.len() == 0;
+    let mut inside = idle();
+    let mut line = idle();
+    if many {
+        inside.cover.cells = mem_replace(&mut brush.inner, vec_new());
+        line.cover.cells = mem_replace(&mut brush.outer, vec_new());
+    }
+    if let Some(f) = style.fill {
+        inside.job = Job::Inside(f.rule == Rule::EvenOdd);
+        inside.varied = true;
+        ready(&mut inside, &map, around, f.color, many)?;
+    }
+    if let Some(s) = style.stroke {
+        line.job = Job::Line(s);
+        line.varied = !inside.active;
+        line.reach = nib(&s, &map).reach;
+        let origin = placed(&map, 1.0, 0.0, 0.0);
+        line.weight = density(&origin, &s);
+        ready(&mut line, &map, around, s.color, many)?;
+    }
+    for i in 0..at.len() {
+        let p = apply(map, at[i]);
+        let size: f64 = if i < sizes.len() { sizes[i] } else { 1.0 };
+        if i < colors.len() {
+            let own = ink(colors[i]);
+            if inside.varied {
+                inside.ink = own;
+            }
+            if line.varied {
+                line.ink = Ink { color: own.color, opacity: own.opacity * line.weight };
+            }
+        }
+        if inside.active {
+            one(&shape, &mut inside, &map, at[i], p, size, &frame, &mut band, &mut brush)?;
+        }
+        if line.active {
+            one(&shape, &mut line, &map, at[i], p, size, &frame, &mut band, &mut brush)?;
+        }
+    }
+    if many {
+        brush.inner = mem_replace(&mut inside.cover.cells, vec_new());
+        brush.outer = mem_replace(&mut line.cover.cells, vec_new());
+    }
+    Ok(())
+}
+
+fn placed(map: &Affine, size: f64, x: f64, y: f64) -> Place {
+    Place { map: map, size: size, at: Point { x: x, y: y } }
+}
+
+fn idle() -> Pass {
+    Pass {
+        job: Job::Inside(false),
+        active: false,
+        varied: false,
+        ink: Ink { color: 0, opacity: 0.0 },
+        weight: 1.0,
+        around: Rect { left: 0.0, bottom: 0.0, right: 0.0, top: 0.0 },
+        reach: 0.0,
+        masks: false,
+        left: 0.0,
+        top: 0.0,
+        cols: 0,
+        rows: 0,
+        places: vec_new(),
+        cover: Cover { cols: 0, cells: vec_new(), at: 0 },
+        used: 0,
+    }
+}
+
+/// Work out the extent of a pass, and make a table for masks if `many` marks follow and the masks are
+/// small.
+fn ready(p: &mut Pass, map: &Affine, around: Rect, color: Rgba, many: bool) -> Result<(), Error>
+    uses alloc
+{
+    let own = ink(color);
+    p.active = true;
+    p.ink = Ink { color: own.color, opacity: own.opacity * p.weight };
+    let mut still = map;
+    still.e = 0.0;
+    still.f = 0.0;
+    p.around = mapped(around, still);
+    if !many {
+        return Ok(());
+    }
+    let r = p.around;
+    let left = f64_floor(r.left - p.reach);
+    let top = f64_floor(r.bottom - p.reach);
+    // A mark lies up to one pixel to the right of the corner of its pixel.
+    let cols = f64_ceil(r.right + p.reach) + 1.0 - left;
+    let rows = f64_ceil(r.top + p.reach) + 1.0 - top;
+    if cols <= 64.0 && rows <= 64.0 {
+        p.places = filled(PHASES * PHASES, 0u32)?;
+        p.masks = true;
+        p.left = left;
+        p.top = top;
+        p.cols = cols as% usize;
+        p.rows = rows as% usize;
+        p.cover.cols = p.cols;
+    }
+    Ok(())
+}
+
+/// Draw one way of painting a mark, whose origin `user` lies at `p` in pixels.
+fn one(
+    shape: &Shape,
+    pass: &mut Pass,
+    map: &Affine,
+    user: Point,
+    p: Point,
+    size: f64,
+    frame: &Frame,
+    band: &mut Band,
+    brush: &mut Brush,
+) -> Result<(), Error>
+    uses alloc
+{
+    let r = pass.around;
+    let w = frame.window;
+    let left = p.x + size * r.left - pass.reach;
+    let right = p.x + size * r.right + pass.reach;
+    let top = p.y + size * r.bottom - pass.reach;
+    let bottom = p.y + size * r.top + pass.reach;
+    if right <= w.left || left >= w.right || bottom <= w.top || top >= w.bottom {
+        return Ok(());
+    }
+    if pass.masks && whole(left, right, top, bottom, &frame) {
+        return press(&shape, &mut pass, &map, p, &mut band, &mut brush);
+    }
+    brush.ink = pass.ink;
+    let place = placed(&map, size, user.x, user.y);
+    trace(&shape.verbs, &shape.points, &place, &pass.job, &frame, &mut band, &mut brush);
+    Ok(())
+}
+
+/// Whether the window cuts nothing off but at the border of the block, where a mask is cut at whole
+/// pixels.
+fn whole(left: f64, right: f64, top: f64, bottom: f64, frame: &Frame) -> bool {
+    let w = frame.window;
+    let b = frame.block;
+    (left >= w.left || w.left <= b.col as% f64)
+        && (top >= w.top || w.top <= b.row as% f64)
+        && (right <= w.right || w.right >= (b.col +% b.cols) as% f64)
+        && (bottom <= w.bottom || w.bottom >= (b.row +% b.rows) as% f64)
+}
+
+/// The number of a phase from 0 to 64 for the part of a coordinate behind the point.
+fn phase(x: f64) -> usize {
+    (x * 64.0 + 0.5) as% usize
+}
+
+fn press(
+    shape: &Shape,
+    pass: &mut Pass,
+    map: &Affine,
+    p: Point,
+    band: &mut Band,
+    brush: &mut Brush,
+) -> Result<(), Error>
+    uses alloc
+{
+    let mut col = f64_floor(p.x);
+    let mut row = f64_floor(p.y);
+    let mut fx = phase(p.x - col);
+    let mut fy = phase(p.y - row);
+    if fx >= PHASES {
+        fx = 0;
+        col += 1.0;
+    }
+    if fy >= PHASES {
+        fy = 0;
+        row += 1.0;
+    }
+    let k = fy *% PHASES +% fx;
+    let mut at: u32 = if k < pass.places.len() { pass.places[k] } else { 0 };
+    if at == 0 {
+        at = make(&shape, &mut pass, &map, fx as% f64 / 64.0, fy as% f64 / 64.0, &mut band)?;
+        set(&mut pass.places, k, at);
+    }
+    brush.layer.stamp(
+        &pass.cover.cells,
+        (at as usize) -% 1,
+        pass.cols,
+        pass.rows,
+        (col + pass.left) as% i64,
+        (row + pass.top) as% i64,
+        pass.ink,
+    );
+    Ok(())
+}
+
+fn set(v: &mut [u32], i: usize, x: u32) {
+    if i < v.len() {
+        v[i] = x;
+    }
+}
+
+/// Make the mask of a mark that lies `x` and `y` from the corner of its pixel, and return 1 + its
+/// place.
+fn make(shape: &Shape, pass: &mut Pass, map: &Affine, x: f64, y: f64, band: &mut Band) -> Result<
+    u32,
+    Error,
+>
+    uses alloc
+{
+    let at = pass.used;
+    for i in 0..pass.cols *% pass.rows {
+        let k = at +% i;
+        if k < pass.cover.cells.len() {
+            pass.cover.cells[k] = 0;
+        } else {
+            push(&mut pass.cover.cells, 0u16)?;
+        }
+    }
+    pass.used = at +% pass.cols *% pass.rows;
+    pass.cover.at = at;
+    let mut own = map;
+    own.e = x - pass.left;
+    own.f = y - pass.top;
+    let sheet = Window { left: 0.0, top: 0.0, right: pass.cols as% f64, bottom: pass.rows as% f64 };
+    let block = Block { col: 0, row: 0, cols: pass.cols, rows: pass.rows };
+    let frame = Frame { sheet: sheet, block: block, window: sheet };
+    let place = placed(&own, 1.0, 0.0, 0.0);
+    trace(&shape.verbs, &shape.points, &place, &pass.job, &frame, &mut band, &mut pass.cover);
+    Ok((at +% 1) as% u32)
+}

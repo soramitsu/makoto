@@ -1,0 +1,323 @@
+use ml_buffer::Buffer;
+use ml_draw::{normal, uniform};
+use ml_html_data::Rows;
+use ml_markup::escape;
+use ml_plot::{Place, Share};
+use ml_plot_gallery::{COUNT, figure};
+use ml_plot_html::options;
+use ml_plot_scale::Scale;
+use ml_plot_theme::{Grid, Theme, column, page};
+use ml_random::{below, seeded};
+use ml_vec::{extend, push};
+
+/// The number of the figure with a million points.
+const HUGE: usize = 29;
+
+pub fn gallery() -> Result<Page, Error> {
+    let o = options();
+    let mut p = Page::new("Gallery of interactive figures", &o);
+    p.text(
+        "Each figure stands here as the library draws it. Point at a mark, turn the wheel, or press ? for the keys.",
+    );
+    for i in 0..COUNT {
+        if i != HUGE {
+            let f = figure(i)?;
+            let mut b = Buffer::new();
+            b.text("Figure ");
+            b.uint(i as u64);
+            p.heading(&b.data);
+            p.figure(&f);
+        }
+    }
+    Ok(p)
+}
+
+/// The table of `linked`: three columns of numbers and a group for each row.
+struct Sample {
+    a: Vec<f64>,
+    b: Vec<f64>,
+    c: Vec<f64>,
+    group: Vec<usize>,
+}
+
+fn sample(n: usize) -> Result<Sample, Error>
+    uses alloc
+{
+    let mut g = seeded(7);
+    let mut s = Sample { a: vec_new(), b: vec_new(), c: vec_new(), group: vec_new() };
+    for i in 0..n {
+        let k = below(&mut g, 3);
+        let shift = k as f64;
+        let u = normal(&mut g);
+        let v = normal(&mut g);
+        let w = normal(&mut g);
+        push(&mut s.a, 2.0 * shift + u)?;
+        push(&mut s.b, 10.0 + shift * shift + 0.6 * u + 0.8 * v)?;
+        push(&mut s.c, 100.0 * f64_abs(w + shift) + 1.0)?;
+        push(&mut s.group, k as% usize)?;
+    }
+    Ok(s)
+}
+
+fn small(width: f64, height: f64) -> Theme {
+    let mut t = column();
+    t.width = width;
+    t.height = height;
+    t
+}
+
+pub fn linked() -> Result<Page, Error> {
+    let s = sample(150)?;
+    let o = options();
+    let mut p = Page::new("Linked figures", &o);
+    p.text("Choose Select and drag a rectangle over points. Every figure marks the same rows.");
+    let mut f = Figure::new(small(420.0, 200.0));
+    f.describe("Two pairs of columns", "Column b against a, and column c against a.");
+    f.panels(1, 2);
+    f.panel(0, 0);
+    f.scatter(&s.a, &s.b);
+    f.x_label("a (cm)");
+    f.y_label("b (kg)");
+    f.panel(0, 1);
+    f.scatter(&s.a, &s.c);
+    f.y_scale(Scale::Log);
+    f.x_label("a (cm)");
+    f.y_label("c (s)");
+    p.figure(&f);
+    let mut h = Figure::new(small(220.0, 200.0));
+    h.describe("Column c by group", "");
+    let mut rows: Vec<Rows> = vec_new();
+    for k in 0..3usize {
+        let mut own: Vec<f64> = vec_new();
+        let mut at: Vec<usize> = vec_new();
+        for i in 0..s.group.len() {
+            if i < s.group.len() && i < s.c.len() && s.group[i] == k {
+                push(&mut own, s.c[i])?;
+                push(&mut at, i)?;
+            }
+        }
+        h.strip(k as f64, &own);
+        push(&mut rows, Rows { mark: k, table: 1, rows: at })?;
+    }
+    h.x_names("first|second|third");
+    h.y_label("c (s)");
+    p.figure_of(&h, &rows);
+    let mut q = Figure::new(small(220.0, 200.0));
+    q.describe(
+        "Column c against b",
+        "This figure tells its rows as well, so that the strips follow it.",
+    );
+    q.scatter(&s.b, &s.c);
+    q.x_label("b (kg)");
+    q.y_label("c (s)");
+    let mut every: Vec<usize> = vec_new();
+    for i in 0..s.group.len() {
+        push(&mut every, i)?;
+    }
+    let mut all: Vec<Rows> = vec_new();
+    push(&mut all, Rows { mark: 0, table: 1, rows: every })?;
+    p.figure_of(&q, &all);
+    Ok(p)
+}
+
+/// Append hostile text `k`.
+fn nasty(b: &mut Buffer, k: u64)
+    uses alloc
+{
+    match k {
+        0 => b.text("</script><script>window.broken=1</script>"),
+        1 => b.text("\"><img src=x onerror=window.broken=2>"),
+        2 => b.text("'; window.broken=3; //"),
+        3 => b.text("<!--<script>"),
+        4 => b.text("]]></style></svg><b>bold</b>"),
+        5 => b.text("&lt;b&gt; & &#x41; &unknown;"),
+        6 => {
+            b.text("control ");
+            for i in 0..32u8 {
+                b.byte(i);
+            }
+            b.byte(127);
+            b.text(" end");
+        }
+        7 => {
+            // An override that turns the direction of writing around, and marks of both directions.
+            b.text("abc\xe2\x80\xaedef\xe2\x81\xa6ghi\xe2\x80\x8f\xe2\x80\xa8\xe2\x80\xa9");
+        }
+        8 => b.text("=HYPERLINK(\"javascript:window.broken=4\")"),
+        9 => b.text("${window.broken=5} {{7*7}} `x` \\n\\u003c"),
+        _ => b.text("<a href=\"javascript:window.broken=6\">link</a>"),
+    }
+}
+
+fn nasty_markup(k: u64) -> Result<Vec<u8>, Error>
+    uses alloc
+{
+    let mut b = Buffer::new();
+    nasty(&mut b, k);
+    let mut c = Buffer::new();
+    escape(&mut c, &b.data);
+    c.finish()
+}
+
+pub fn hostile() -> Result<Page, Error> {
+    let o = options();
+    let mut title = Buffer::new();
+    nasty(&mut title, 0);
+    nasty(&mut title, 7);
+    let mut p = Page::new(&title.data, &o);
+    for k in 0..11u64 {
+        let mut b = Buffer::new();
+        nasty(&mut b, k);
+        p.heading(&b.data);
+        p.text(&b.data);
+    }
+    let mut f = Figure::new(page());
+    f.panels(1, 2);
+    f.panel(0, 0);
+    let mut about = Buffer::new();
+    for k in 0..11u64 {
+        nasty(&mut about, k);
+    }
+    // Bytes that are not UTF-8.
+    about.byte(255);
+    about.byte(192);
+    about.byte(128);
+    f.describe(&title.data, &about.data);
+    let x = [1.0, 2.0, 3.0];
+    for k in 0..4u64 {
+        let name = nasty_markup(k)?;
+        f.series(&name);
+        let u = k as f64;
+        let y = [u, u + 1.0, u * 2.0];
+        f.line(&x, &y);
+    }
+    f.legend(Place::Above);
+    let across = nasty_markup(4)?;
+    f.x_label(&across);
+    let up = nasty_markup(5)?;
+    f.y_label(&up);
+    let note = nasty_markup(8)?;
+    f.note(2.0, 3.0, &note);
+    f.panel(0, 1);
+    let heights = [1.0, 2.0, 3.0, 4.0];
+    f.bars(&heights);
+    let ones: [u64; 4] = [1, 6, 7, 10];
+    for i in 0..4usize {
+        let name = nasty_markup(ones[i])?;
+        f.x_name(&name);
+    }
+    let head = nasty_markup(9)?;
+    f.title(&head);
+    p.figure(&f);
+    let mut long = Buffer::new();
+    long.repeat(87, 3000);
+    let mut h = Figure::new(page());
+    let some = [1.0, 2.0, 3.0];
+    h.describe(&long.data, &long.data);
+    h.scatter(&some, &some);
+    p.heading(&long.data);
+    p.figure(&h);
+    Ok(p)
+}
+
+pub fn scales() -> Result<Page, Error> {
+    let o = options();
+    let mut p = Page::new("Scales", &o);
+    let mut g = seeded(11);
+    let mut x: Vec<f64> = vec_new();
+    let mut y: Vec<f64> = vec_new();
+    let mut days: Vec<f64> = vec_new();
+    let mut signed: Vec<f64> = vec_new();
+    for i in 0..60usize {
+        let u = uniform(&mut g);
+        let z = normal(&mut g);
+        push(&mut x, i as f64 / 4.0 + u / 8.0)?;
+        push(&mut y, ml_exp::exp(z * 2.0))?;
+        push(&mut days, 19000.0 + 30.0 * i as f64 + u)?;
+        push(&mut signed, z * z * z * 50.0)?;
+    }
+    let mut t = small(420.0, 340.0);
+    t.grid = Grid::Both;
+    let mut f = Figure::new(t);
+    f.describe(
+        "Scales",
+        "Linear, logarithmic, dates, symmetric logarithmic, roots and categories.",
+    );
+    f.panels(2, 2);
+    f.panel(0, 0);
+    f.scatter(&x, &y);
+    f.y_scale(Scale::Log);
+    f.x_label("linear");
+    f.y_label("logarithmic");
+    f.panel(0, 1);
+    f.line(&days, &x);
+    f.x_scale(Scale::Date);
+    f.x_label("date");
+    f.y_label("linear");
+    f.panel(1, 0);
+    f.scatter(&y, &signed);
+    f.x_scale(Scale::Sqrt);
+    f.y_scale(Scale::SymLog(1.0));
+    f.x_label("root");
+    f.y_label("symmetric");
+    f.panel(1, 1);
+    let heights = [3.0, 5.0, 2.0, 4.0, 1.0, 6.0];
+    f.bars(&heights);
+    f.x_names("alpha|beta|gamma|delta|epsilon|zeta");
+    f.y_label("count");
+    p.figure(&f);
+    let mut e = small(420.0, 200.0);
+    e.grid = Grid::Level;
+    let mut h = Figure::new(e);
+    h.describe("Shared axes and equal units", "");
+    h.panels(1, 2);
+    h.share_y(Share::All);
+    h.panel(0, 0);
+    h.scatter(&x, &signed);
+    h.x_label("one");
+    h.panel(0, 1);
+    h.scatter(&y, &signed);
+    h.x_label("two");
+    p.figure(&h);
+    let mut q = Figure::new(small(200.0, 200.0));
+    q.describe("Equal units", "");
+    q.equal();
+    q.scatter(&x, &x);
+    p.figure(&q);
+    let mut c = Figure::new(small(200.0, 200.0));
+    c.describe("Ticks of the author", "");
+    c.line(&x, &x);
+    let at = [0.0, 1.0, 3.0, 7.0, 15.0];
+    c.x_ticks(&at);
+    p.figure(&c);
+    Ok(p)
+}
+
+pub fn cloud(n: usize) -> Result<Figure, Error> {
+    let mut g = seeded(3);
+    let mut a: Vec<f64> = vec_new();
+    let mut b: Vec<f64> = vec_new();
+    let mut c: Vec<f64> = vec_new();
+    let mut d: Vec<f64> = vec_new();
+    let half = n / 2;
+    for i in 0..n {
+        let u = normal(&mut g);
+        let v = normal(&mut g);
+        if i < half {
+            push(&mut a, u)?;
+            push(&mut b, u * 0.5 + v)?;
+        } else {
+            push(&mut c, u + 2.0)?;
+            push(&mut d, v - 1.0)?;
+        }
+    }
+    let mut f = Figure::new(page());
+    f.describe("Many points", "Two crowds of points.");
+    f.series("first");
+    f.scatter(&a, &b);
+    f.series("second");
+    f.scatter(&c, &d);
+    f.x_label("x");
+    f.y_label("y");
+    Ok(f)
+}

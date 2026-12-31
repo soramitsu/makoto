@@ -1,0 +1,267 @@
+use ml_matrix::{copied, is_valid, valid, zeros};
+use ml_matrix_cells::{cell_fits, copy, rows_fit};
+use ml_matrix_triangular::{Triangle, upper_many};
+use ml_qr::{Qr, factors_of};
+use ml_real::{frexp, power_of_two};
+use ml_vec::{filled, row_fits};
+use ml_vector::{all_finite, norm};
+
+/// Replace the norm of each column by the factor that brings it between 1/2 and 1. A norm
+/// beyond 2^1000 or below 2^-1000 is brought part of the way, so that the factor stays normal.
+fn choose_scales(norms: &mut [f64]) {
+    for j in 0..norms.len() {
+        let e = frexp(norms[j]).exponent;
+        let near = if e > 1000 { 1000 } else if e < -1000 { -1000 } else { e };
+        norms[j] = power_of_two(-near);
+    }
+}
+
+/// Multiply the rows of `y` by the scales, and put them in the order of the columns.
+fn scatter_scaled(y: &[f64], n: usize, p: usize, order: &[usize], scales: &[f64], x: &mut [f64])
+    requires y.len() == n * p && x.len() == n * p && order.len() == n && scales.len() == n
+{
+    for i in 0..n {
+        let at = order[i];
+        if at < n {
+            for q in 0..p {
+                proof {
+                    cell_fits(i as int, q as int, n as int, p as int);
+                    cell_fits(at as int, q as int, n as int, p as int);
+                }
+                x[at * p + q] = scales[at] * y[i * p + q];
+            }
+        }
+    }
+}
+
+/// The norms of the columns of `c` from row `top` on.
+fn lower_norms(c: &[f64], m: usize, p: usize, top: usize, column: &mut [f64], out: &mut [f64])
+    requires c.len() == m * p && top <= m && column.len() == m && out.len() == p
+{
+    for q in 0..p {
+        for i in top..m {
+            proof {
+                cell_fits(i as int, q as int, m as int, p as int);
+            }
+            column[i] = c[i * p + q];
+        }
+        out[q] = norm(&column[top..m]);
+    }
+}
+
+/// Solve with the whole triangle.
+fn solve_full(
+    r: &[f64],
+    m: usize,
+    n: usize,
+    c: &mut [f64],
+    p: usize,
+    order: &[usize],
+    scales: &[f64],
+    x: &mut [f64],
+)
+    requires r.len() == m * n && n <= m && c.len() == m * p && order.len() == n
+    requires scales.len() == n && x.len() == n * p
+{
+    proof {
+        rows_fit(0, n as int, m as int, p as int);
+    }
+    upper_many(&r, m, n, false, &mut c[0..n * p], n, p);
+    scatter_scaled(&c[0..n * p], n, p, &order, &scales, &mut x);
+}
+
+/// The first `rank` rows of `R`, transposed and without the scales.
+fn turn_rows(
+    r: &[f64],
+    m: usize,
+    n: usize,
+    rank: usize,
+    order: &[usize],
+    scales: &[f64],
+    s: &mut [f64],
+)
+    requires r.len() == m * n && rank <= m && rank <= n && order.len() == n && scales.len() == n
+    requires s.len() == n * rank
+{
+    for i in 0..rank {
+        for j in i..n {
+            let at = order[j];
+            if at < n {
+                proof {
+                    cell_fits(i as int, j as int, m as int, n as int);
+                    cell_fits(j as int, i as int, n as int, rank as int);
+                }
+                s[j * rank + i] = r[i * n + j] / scales[at];
+            }
+        }
+    }
+}
+
+/// The first `rows` rows of `c` in `out`.
+fn copy_rows(c: &[f64], m: usize, p: usize, rows: usize, out: &mut [f64], n: usize)
+    requires c.len() == m * p && rows <= m && rows <= n && out.len() == n * p
+{
+    proof {
+        rows_fit(0, rows as int, m as int, p as int);
+        rows_fit(0, rows as int, n as int, p as int);
+    }
+    copy(&c[0..rows * p], &mut out[0..rows * p]);
+}
+
+/// The solution of smallest norm for the first `rank` rows of the triangle.
+fn solve_short(f: &Qr, c: &Matrix, rank: usize, scales: &[f64]) -> Result<Matrix, Error>
+    uses alloc
+    requires factors_of(f, f.factors.rows as int, f.factors.cols as int)
+    requires shaped(c, f.factors.rows as int, c.cols as int)
+    requires rank <= f.factors.rows && rank <= f.factors.cols && scales.len() == f.factors.cols
+    ensures match result {
+        Ok(y) => shaped(y, f.factors.cols as int, c.cols as int),
+        Err(_) => true,
+    }
+{
+    let (m, n, p) = (f.factors.rows, f.factors.cols, c.cols);
+    let mut s = zeros(n, rank)?;
+    turn_rows(&f.factors.data, m, n, rank, &f.order, &scales, &mut s.data);
+    let g = ml_qr::factor(&s)?;
+    let r = ml_qr::upper(&g)?;
+    let mut top = zeros(rank, p)?;
+    copy_rows(&c.data, m, p, rank, &mut top.data, rank);
+    let kind = Triangle { lower: false, transposed: true, unit: false };
+    let z = ml_matrix_triangular::solve_many(&r, kind, &top)?;
+    let mut y = zeros(n, p)?;
+    copy_rows(&z.data, rank, p, rank, &mut y.data, n);
+    ml_qr::multiply(&g, &y)
+}
+
+/// Whether `x` is finite, with its row `i` moved to row `order[i]`.
+fn placed(y: &Matrix, order: &[usize], n: usize, p: usize) -> Result<Matrix, Error>
+    uses alloc
+    requires shaped(y, n as int, p as int) && order.len() == n
+    ensures match result {
+        Ok(x) => shaped(x, n as int, p as int),
+        Err(_) => true,
+    }
+{
+    let one = filled(n, 1.0)?;
+    let mut x = zeros(n, p)?;
+    scatter_scaled(&y.data, n, p, &order, &one, &mut x.data);
+    proof {
+        assert shaped(x, n as int, p as int);
+    }
+    Ok(x)
+}
+
+/// The solution from the factors and `c = Q^T b`.
+fn solution(f: &Qr, c: Matrix, rank: usize, scales: &[f64]) -> Result<Matrix, Error>
+    uses alloc
+    requires factors_of(f, f.factors.rows as int, f.factors.cols as int)
+    requires shaped(c, f.factors.rows as int, c.cols as int)
+    requires rank <= f.factors.rows && rank <= f.factors.cols && scales.len() == f.factors.cols
+    ensures match result {
+        Ok(x) => shaped(x, f.factors.cols as int, c.cols as int),
+        Err(_) => true,
+    }
+{
+    let (m, n, p) = (f.factors.rows, f.factors.cols, c.cols);
+    if rank == 0 {
+        return zeros(n, p);
+    }
+    if rank < n {
+        let y = solve_short(&f, &c, rank, &scales)?;
+        return placed(&y, &f.order, n, p);
+    }
+    let mut right = c;
+    let mut x = zeros(n, p)?;
+    solve_full(&f.factors.data, m, n, &mut right.data, p, &f.order, &scales, &mut x.data);
+    proof {
+        assert shaped(x, n as int, p as int);
+    }
+    Ok(x)
+}
+
+/// Diagonal element `i` of `R` relative to the first, 0 past the end.
+fn relative_pivot(r: &[f64], m: usize, n: usize, i: usize) -> f64
+    requires r.len() == m * n
+{
+    if i >= m || i >= n {
+        return 0.0;
+    }
+    proof {
+        cell_fits(i as int, i as int, m as int, n as int);
+        row_fits(0, m as int, n as int);
+    }
+    if r[0] == 0.0 {
+        return 0.0;
+    }
+    r[i * n + i] / r[0]
+}
+
+/// Put the result together.
+fn finished(f: Qr, x: Matrix, rank: usize, residuals: Vec<f64>) -> Result<Fit, Error>
+    requires factors_of(f, f.factors.rows as int, f.factors.cols as int)
+    requires shaped(x, f.factors.cols as int, x.cols as int) && rank <= f.factors.cols
+    ensures match result {
+        Ok(r) => shaped(r.x, f.factors.cols as int, x.cols as int) && r.rank <= f.factors.cols,
+        Err(_) => true,
+    }
+    ensures match result {
+        Ok(r) => r.order.len() == f.factors.cols && r.residuals.len() == residuals.len(),
+        Err(_) => true,
+    }
+{
+    if !all_finite(&x.data) || !all_finite(&residuals) {
+        return Err(Error::Domain);
+    }
+    let (m, n) = (f.factors.rows, f.factors.cols);
+    let kept = if rank > 0 { relative_pivot(&f.factors.data, m, n, rank - 1) } else { 0.0 };
+    let dropped = relative_pivot(&f.factors.data, m, n, rank);
+    let mut g = f;
+    let order = mem_replace(&mut g.order, vec_new());
+    Ok(Fit { x: x, rank: rank, order: order, residuals: residuals, kept: kept, dropped: dropped })
+}
+
+/// Fit with the scaled matrix.
+fn fitted(f: Qr, b: &Matrix, scales: &[f64], tolerance: f64) -> Result<Fit, Error>
+    uses alloc
+    requires factors_of(f, b.rows as int, f.factors.cols as int) && valid(b)
+    requires scales.len() == f.factors.cols
+    ensures match result {
+        Ok(r) => shaped(r.x, f.factors.cols as int, b.cols as int) && r.rank <= f.factors.cols,
+        Err(_) => true,
+    }
+    ensures match result {
+        Ok(r) => r.order.len() == f.factors.cols && r.residuals.len() == b.cols,
+        Err(_) => true,
+    }
+{
+    let rank = ml_qr::rank(&f, tolerance)?;
+    if rank > f.factors.rows || rank > f.factors.cols {
+        return Err(Error::Limit);
+    }
+    let c = ml_qr::multiply_transposed(&f, &b)?;
+    let mut column = filled(b.rows, 0.0)?;
+    let mut residuals = filled(b.cols, 0.0)?;
+    lower_norms(&c.data, b.rows, b.cols, rank, &mut column, &mut residuals);
+    let x = solution(&f, c, rank, &scales)?;
+    finished(f, x, rank, residuals)
+}
+
+pub fn fit(a: &Matrix, b: &Matrix, tolerance: f64) -> Result<Fit, Error> {
+    if !is_valid(&a) || !is_valid(&b) || a.rows != b.rows {
+        return Err(Error::Shape);
+    }
+    if !all_finite(&a.data) || !all_finite(&b.data) || !(tolerance >= 0.0) {
+        return Err(Error::Domain);
+    }
+    let mut scales = ml_matrix_columns::column_norms(&a)?;
+    choose_scales(&mut scales);
+    let mut scaled = copied(&a)?;
+    ml_matrix_columns::scale_columns(&mut scaled, &scales)?;
+    let f = ml_qr::factor_pivoted(&scaled)?;
+    fitted(f, &b, &scales, tolerance)
+}
+
+pub fn fit_vector(a: &Matrix, b: &[f64], tolerance: f64) -> Result<Fit, Error> {
+    let right = ml_matrix::from_vec(ml_vec::copied(&b)?, b.len(), 1)?;
+    fit(&a, &right, tolerance)
+}

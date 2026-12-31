@@ -1,0 +1,215 @@
+use learn_extrema_key::Key;
+use learn_extrema_neighbors::Neighbors;
+use learn_extrema_types::{Claim, Direction, StopReason};
+use learn_extrema_uniform::Times;
+use learn_failure::{Failure, silent};
+
+// Search arbitrary records by a scalar projection without quantizing the data. Row order defines
+// adjacency, even when timestamps are irregular. Every measured row must have a valid value.
+// Filter missing data before searching.
+//
+// A search is a value of type `Run`. Ask `next` for a row, measure it, and give its key to `tell`:
+//
+//     let mut run = begin(plan, len)?;
+//     ... let row = next(&mut run)?; ... let better = tell(&mut run, number(x))?; ...
+//     let found = finish(run)?;
+//
+// `tell` says whether the row is the best so far, which is when a caller keeps its record. `search`
+// does this for a type that implements `Rows`.
+
+/// What a search looks for.
+#[derive(Copy)]
+pub enum Goal {
+    Best,
+    /// Stop at the first value that is at least as good as this one. `None` is an invalid
+    /// threshold, which `begin` refuses: `Goal::Threshold(number(x))` passes a bad number on.
+    Threshold(Option<Key>),
+    /// Seek the top or bottom fraction, counting ties favorably. Both parameters must be in
+    /// (0, 1]. Requires uniform or refined sampling.
+    Rank { fraction: f64, confidence: f64 },
+}
+
+/// Where a search measures.
+#[derive(Copy)]
+pub enum Strategy {
+    /// Uniform draws without replacement.
+    Uniform,
+    /// Reserve up to `uniform_budget` draws from the total for exploration. A rank target may stop
+    /// the uniform phase sooner. Spend remaining reads on neighbors of the best rows. Only uniform
+    /// draws count toward the rank confidence.
+    Refined { uniform_budget: usize },
+    /// One random row per contiguous, nearly equal-sized block, in order.
+    Stratified,
+    /// Visit rows from the start. Set the budget to the length for a scan.
+    Sequential,
+}
+
+/// A read budget and stopping rule on a fixed recording. A partial search can report a sampling
+/// claim or an empirical winner. Only reading all rows certifies a global optimum for arbitrary
+/// data.
+#[derive(Copy)]
+pub struct Plan {
+    pub direction: Direction,
+    pub budget: usize,
+    pub goal: Goal,
+    pub strategy: Strategy,
+    /// Supply a previous report's seed to replay random probes. `None` uses
+    /// `learn_extrema_types::DEFAULT_SEED`.
+    pub seed: Option<u64>,
+}
+
+/// The outcome of a search: Rust `Report<Sample<R, V>>` with the key of the winning value. The
+/// value and the record stay with the caller, who measured them.
+#[derive(Copy)]
+pub struct Found {
+    /// Zero-based position of the winning row. Equal values retain the first measured row.
+    pub index: usize,
+    /// The key of its value. `learn_extrema_key` reads a number or an integer back from it.
+    pub key: Key,
+    pub calls: usize,
+    /// Draws uniform over the recording without replacement. Excludes all other probes.
+    pub uniform_calls: usize,
+    pub stop: StopReason,
+    /// Present for threshold searches, even when a stronger stop reason wins.
+    pub threshold_hit: Option<bool>,
+    pub claim: Claim,
+    /// Replay seed for randomized searches, absent for a sequential scan.
+    pub seed: Option<u64>,
+}
+
+/// Start with uniform sampling without replacement.
+pub fn plan(direction: Direction, budget: usize, goal: Goal) -> Plan;
+
+/// A search in progress. Its fields are for the packages of the port, which refine it.
+pub struct Run {
+    pub direction: Direction,
+    pub strategy: Strategy,
+    pub len: usize,
+    /// The number of rows to measure if nothing stops the search.
+    pub cap: usize,
+    /// The number of rows in the prefix, and how many of those are uniform draws.
+    pub pilot: usize,
+    pub anchors: usize,
+    /// The prefix: `listed` when it is not empty, and otherwise the draws of `times`.
+    pub times: Times,
+    pub listed: Vec<usize>,
+    /// The threshold and the physical limit, as `oriented` keys.
+    pub threshold: Option<Key>,
+    pub limit: Option<Key>,
+    pub stop: StopReason,
+    pub claim: Claim,
+    pub seed: Option<u64>,
+    pub state: u64,
+    /// Whether rows remain for the neighbors of the best ones after the prefix.
+    pub refined: bool,
+    /// The stride after the prefix.
+    pub stride: usize,
+    pub neighbors: Neighbors,
+    /// The best row so far with its `oriented` key.
+    pub best: usize,
+    pub score: Key,
+    pub calls: usize,
+    /// The row that `next` gave out and `tell` has not received.
+    pub current: Option<usize>,
+    /// Whether something other than the budget ended the search.
+    pub halted: bool,
+}
+
+/// Begin a search of `len` rows. Invalid settings fail here, before anything is read. No physical
+/// limits are inferred from the type of the values.
+pub fn begin(plan: Plan, len: usize) -> Result<Run, Failure>
+    uses alloc;
+
+/// `begin` with a value that no other can pass, whose measurement ends the search, and with the
+/// distance at which refinement starts. Only the validated count searches supply a limit.
+pub fn begin_with(plan: Plan, len: usize, limit: Option<Key>, stride: usize) -> Result<Run, Failure>
+    uses alloc;
+
+/// Measure these rows before any refinement in place of the uniform prefix, `anchors` of them drawn
+/// uniformly. There must be `run.pilot` rows, all different and within the recording. A rank
+/// target needs a wholly uniform prefix. Supply it before the first call to
+/// next so that a pending row cannot replace the first draw of a new plan.
+/// Invalid rows, repetitions and excess anchors fail without replacing the
+/// previous prefix. This checks membership and uniqueness. The caller must
+/// still supply uniform draws for all rows counted as anchors.
+pub fn follow(run: &mut Run, listed: Vec<usize>, anchors: usize) -> Result<(), Failure>
+    uses alloc;
+
+/// The row to measure now, or `None` when the search is over. Asking twice gives the same row.
+pub fn next(run: &mut Run) -> Result<Option<usize>, Failure>
+    uses alloc;
+
+/// Whether the row to measure comes from the neighbors of earlier ones, so that `run.neighbors`
+/// decides it. `next` does that with the nominal strides. `begin_row` sets the row.
+pub fn local(run: &Run) -> bool;
+
+/// Name an unread row in bounds for a local refinement step. Ignore requests
+/// outside that phase, while a measurement is pending, or for an invalid row.
+pub fn begin_row(run: &mut Run, row: usize);
+
+/// Take the key of the row that `next` gave out. The result says whether it is the best so far.
+/// `None` is an invalid value, which ends the search with a failure.
+pub fn tell(run: &mut Run, key: Option<Key>) -> Result<bool, Failure>
+    uses alloc;
+
+/// The report of a search. The best row so far counts when the search is not over.
+/// A partial report uses only completed uniform observations for its sampling claim.
+/// The probability applies to a fixed prefix length. It need not hold conditional
+/// on stopping after seeing a particular score. An unfinished rank pilot reports
+/// BudgetReached for the caller's current budget. Reading the report leaves the
+/// search and any pending measurement unchanged.
+pub fn finish(run: &Run) -> Result<Found, Failure>;
+
+/// A recording of any values: the closure `read` of the Rust series searches.
+pub trait Rows {
+    /// The key of the value at `index`, or `None` for an invalid value. An implementation keeps
+    /// what it wants of the record. A failure ends the search.
+    fn read(&mut self, index: usize) -> Result<Option<Key>, Failure>
+        uses io, alloc
+        ensures match result {
+            Ok(_) => true,
+            Err(e) => silent(e),
+        };
+}
+
+/// Measure rows one at a time as the plan directs. Invalid settings fail before reading. A read
+/// error or invalid value aborts immediately.
+pub fn search<T: Rows>(plan: Plan, len: usize, rows: &mut T) -> Result<Found, Failure>
+    uses io, alloc;
+
+/// Finish a search that `begin_with` or a refinement prepared.
+pub fn complete<T: Rows>(run: &mut Run, rows: &mut T) -> Result<Found, Failure>
+    uses io, alloc;
+
+/// `complete` over numbers in memory.
+pub fn complete_numbers(run: &mut Run, values: &[f64]) -> Result<Found, Failure>
+    uses alloc;
+
+/// `search` over numbers in memory. An infinity or a NaN is an invalid value if it is measured.
+pub fn search_numbers(plan: Plan, values: &[f64]) -> Result<Found, Failure>
+    uses alloc;
+
+/// `search` over keys in memory.
+pub fn search_keys(plan: Plan, keys: &[Key]) -> Result<Found, Failure>
+    uses alloc;
+
+/// Fit the strictest inclusive threshold that attains `probability` within `budget` uniform draws
+/// without replacement on a complete training series, and return the position of a value equal to
+/// it. The guarantee is for the training values only. Uses linear scratch space to select an
+/// observed value without rounding or binning.
+pub fn fit_threshold(
+    direction: Direction,
+    training: &[Key],
+    budget: usize,
+    probability: f64,
+) -> Result<usize, Failure>
+    uses alloc;
+
+/// `fit_threshold` for numbers, which returns the threshold itself.
+pub fn fit_number(
+    direction: Direction,
+    training: &[f64],
+    budget: usize,
+    probability: f64,
+) -> Result<f64, Failure>
+    uses alloc;

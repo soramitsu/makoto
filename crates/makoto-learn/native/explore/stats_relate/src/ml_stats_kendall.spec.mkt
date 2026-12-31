@@ -1,0 +1,70 @@
+use ml_error::Error;
+
+/// Kendall's rank correlation tau-b.
+///
+/// Two observations are concordant when both variables order them the same way and discordant
+/// when they order them in opposite ways. With `P` for all pairs of observations, `T` for those
+/// that are tied in the first variable and `U` for those tied in the second,
+/// `tau = (concordant - discordant) / sqrt((P - T) (P - U))`.
+///
+/// The counts are exact integers. They come from a merge sort (Knight, 1966) in
+/// O(n log n) steps, not from the n^2 / 2 pairs, and the result is the exact value rounded once.
+/// `ml_infer` can compute a variance of the statistic from the same counts and the tied groups.
+
+#[derive(Copy)]
+pub struct Kendall {
+    pub tau: f64,
+    pub concordant: u64,
+    pub discordant: u64,
+    /// Pairs tied in the first variable, in the second, and in both. The first two include the
+    /// third.
+    pub tied_first: u64,
+    pub tied_second: u64,
+    pub tied_both: u64,
+    pub used: usize,
+    pub missing: usize,
+}
+
+/// Tau-b of two variables with the same number of finite values. `Error::Domain` when one of
+/// them is constant, and `Error::Limit` from 2^32 observations on.
+pub fn kendall(xs: &[f64], ys: &[f64]) -> Result<Kendall, Error>
+    uses alloc;
+
+/// Tau-b of the observations in which neither value is missing.
+pub fn kendall_present(xs: &[f64], ys: &[f64]) -> Result<Kendall, Error>
+    uses alloc;
+
+/// The dense rank of each value, counted from 1. Equal values have the same rank.
+pub fn dense_ranks(xs: &[f64]) -> Result<Vec<u32>, Error>
+    uses alloc
+    ensures match result {
+        Ok(v) => v.len() == xs.len(),
+        Err(_) => true,
+    };
+
+/// The counts for variables given as dense ranks, where `order` visits the observations to use so
+/// that the first variable increases. Ranks among more observations than these serve as well.
+/// `work` and `spare` are storage as long as `order`. `tau` is NaN when a variable is constant.
+/// Lengths that do not fit give zero counts.
+pub fn kendall_of_ranks(
+    order: &[usize],
+    first: &[u32],
+    second: &[u32],
+    work: &mut [u32],
+    spare: &mut [u32],
+) -> Kendall
+    ensures work.len() == old(work).len()
+    ensures spare.len() == old(spare).len();
+
+/// Sort `a` and return the number of pairs that were out of order, `a[i] > a[j]` for `i < j`.
+/// `spare` must be as long as `a`, or nothing happens and the result is 0.
+pub fn sort_counting(a: &mut [u32], spare: &mut [u32]) -> u64
+    ensures a.len() == old(a).len()
+    ensures spare.len() == old(spare).len()
+    ensures old(a).len() != old(spare).len() ==> result == 0;
+
+example sort_counting([3u32, 1, 2] => [1, 2, 3], [0u32, 0, 0] => [0, 0, 0]) == 2;
+example sort_counting([3u32, 1] => [3, 1], [0u32] => [0]) != 1;
+
+/// An integer as a pair, without a rounding error.
+pub fn exact(v: u64) -> ml_sum::Pair;

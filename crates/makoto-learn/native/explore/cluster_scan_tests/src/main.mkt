@@ -1,0 +1,588 @@
+// Checks of `ml_cluster_gap` and `ml_cluster_scan`.
+//
+// The program records gap statistics with all their data sets and the scans of small data sets in
+// `cases.txt`. `verify.py` works the numbers out again. Without a directory it prints a few cases for the
+// interpreter.
+
+mod ml_arrange;
+mod ml_atrig;
+mod ml_beta_distribution;
+mod ml_bidiagonal;
+mod ml_buffer;
+mod ml_check;
+mod ml_cholesky;
+mod ml_cholesky_pivoted;
+mod ml_cluster;
+mod ml_cluster_bounds;
+mod ml_cluster_centres;
+mod ml_cluster_chain;
+mod ml_cluster_dendrogram;
+mod ml_cluster_expect;
+mod ml_cluster_frame;
+mod ml_cluster_gap;
+mod ml_cluster_hopkins;
+mod ml_cluster_information;
+mod ml_cluster_lanes;
+mod ml_cluster_linkage;
+mod ml_cluster_lloyd;
+mod ml_cluster_means;
+mod ml_cluster_medoids;
+mod ml_cluster_mixture;
+mod ml_cluster_moments;
+mod ml_cluster_normal;
+mod ml_cluster_overlap;
+mod ml_cluster_rand;
+mod ml_cluster_ratio;
+mod ml_cluster_samples;
+mod ml_cluster_scan;
+mod ml_cluster_seeds;
+mod ml_cluster_shift;
+mod ml_cluster_silhouette;
+mod ml_cluster_spanning;
+mod ml_cluster_spectral;
+mod ml_cluster_spread;
+mod ml_cluster_text;
+mod ml_cluster_tree;
+mod ml_condition;
+mod ml_draw;
+mod ml_eigen;
+mod ml_error;
+mod ml_exp;
+mod ml_extended;
+mod ml_files;
+mod ml_gamma;
+mod ml_ibeta;
+mod ml_jacobi;
+mod ml_least_squares;
+mod ml_linalg;
+mod ml_log;
+mod ml_lu;
+mod ml_matrix;
+mod ml_matrix_cells;
+mod ml_matrix_columns;
+mod ml_matrix_parts;
+mod ml_matrix_product;
+mod ml_matrix_triangular;
+mod ml_neighbors;
+mod ml_neighbors_ball;
+mod ml_neighbors_box;
+mod ml_neighbors_graph;
+mod ml_neighbors_grow;
+mod ml_neighbors_heap;
+mod ml_neighbors_kernel;
+mod ml_neighbors_metric;
+mod ml_neighbors_pairs;
+mod ml_neighbors_scan;
+mod ml_neighbors_search;
+mod ml_neighbors_select;
+mod ml_neighbors_store;
+mod ml_neighbors_tree;
+mod ml_neighbors_walk;
+mod ml_normal;
+mod ml_pow;
+mod ml_qr;
+mod ml_qr_pivot;
+mod ml_random;
+mod ml_real;
+mod ml_reflect;
+mod ml_rotate;
+mod ml_sort;
+mod ml_special_tables;
+mod ml_sum;
+mod ml_svd;
+mod ml_svd_top;
+mod ml_text;
+mod ml_transition;
+mod ml_tridiagonal;
+mod ml_trig;
+mod ml_unfold;
+mod ml_vec;
+mod ml_vector;
+
+use ml_buffer::Buffer;
+use ml_check::Report;
+use ml_cluster::Clusters;
+use ml_cluster_gap::{Gap, gap};
+use ml_cluster_normal::Covariance;
+use ml_cluster_samples::{clumps, pick, scattered};
+use ml_cluster_scan::{Entry, Clusterer, Plan, best, scan};
+use ml_cluster_text::{count, counts, floats, same_counts, same_floats};
+use ml_cluster_tree::Merging;
+use ml_error::{Error, status};
+use ml_files::{argument, write_file};
+use ml_matrix::{Matrix, zeros};
+use ml_neighbors_metric::Metric;
+use ml_random::{Rng, seeded};
+use ml_real::NAN;
+use ml_text::parse_uint;
+use ml_vec::{copied, extend, filled, push};
+
+/// With a second argument the program is the one that `bench.py` times.
+fn main() -> u8
+    uses io, env, fs, alloc
+{
+    let mut r = Report::new();
+    let done = match argument(2) {
+        Ok(_) => bench(),
+        Err(_) => all(&mut r),
+    };
+    match done {
+        Ok(_) => r.finish(),
+        Err(e) => {
+            print_str("stopped by an error, status ");
+            print_uint(status(e) as u64);
+            println();
+            status(e)
+        }
+    }
+}
+
+fn all(r: &mut Report) -> Result<(), Error>
+    uses io, env, fs, alloc
+{
+    let mut b = Buffer::new();
+    match argument(1) {
+        Ok(directory) => {
+            print_str("the full set of cases");
+            println();
+            let mut g = seeded(91);
+            gap_cases(&mut b, 60, 40, &mut g)?;
+            scan_cases(&mut b, 160, 40, &mut g)?;
+            refusals(&mut r)?;
+            edges(&mut r)?;
+            counts_found(&mut r)?;
+            same_as_alone(&mut r)?;
+            let text = b.finish()?;
+            let mut path = copied(&directory)?;
+            extend(&mut path, "/cases.txt")?;
+            let _n = write_file(&path, &text)?;
+        }
+        Err(_) => {
+            let mut g = seeded(91);
+            gap_cases(&mut b, 2, 8, &mut g)?;
+            scan_cases(&mut b, 8, 8, &mut g)?;
+            let text = b.finish()?;
+            print_bytes(&text);
+        }
+    }
+    Ok(())
+}
+
+/// The state of the generator is recorded, so that `verify.py` can draw the same numbers.
+fn put_state(b: &mut Buffer, g: &Rng)
+    uses alloc
+{
+    b.text("state");
+    let words = [g.a, g.b, g.c, g.d];
+    for i in 0..4usize {
+        b.byte(32);
+        b.uint(words[i]);
+    }
+    b.byte(10);
+}
+
+/// The logarithms of the inertia for 1, 2, .. `most` clusters.
+fn put_logs(b: &mut Buffer, m: &Matrix, most: usize, g: &mut Rng) -> Result<(), Error>
+    uses alloc
+{
+    for k in 0..most {
+        let how = ml_cluster_means::Plan {
+            count: k +% 1,
+            runs: 2,
+            steps: 300,
+            trials: ml_cluster_seeds::usual_trials(k +% 1),
+            accelerated: false,
+        };
+        let f = ml_cluster_means::fit(&m, how, &mut g)?;
+        b.byte(32);
+        b.uint(f64_to_bits(ml_log::ln(f.inertia)));
+    }
+    Ok(())
+}
+
+/// The same draws in the order that the module states, and the logarithms of every reference set.
+fn put_sets(b: &mut Buffer, m: &Matrix, most: usize, sets: usize, g: &mut Rng) -> Result<(), Error>
+    uses alloc
+{
+    let mut low: Vec<f64> = vec_new();
+    let mut wide: Vec<f64> = vec_new();
+    for j in 0..m.cols {
+        let mut least = ml_real::INFINITY;
+        let mut largest = -ml_real::INFINITY;
+        for i in 0..m.rows {
+            match ml_matrix::get(&m, i, j) {
+                Some(x) => {
+                    least = if x < least { x } else { least };
+                    largest = if x > largest { x } else { largest };
+                }
+                None => {}
+            }
+        }
+        push(&mut low, least)?;
+        push(&mut wide, largest - least)?;
+    }
+    b.text("own");
+    put_logs(&mut b, &m, most, &mut g)?;
+    b.text("\nothers");
+    for _s in 0..sets {
+        let mut data: Vec<f64> = vec_new();
+        for _i in 0..m.rows {
+            for j in 0..low.len() {
+                if j < low.len() && j < wide.len() {
+                    let u = ml_draw::uniform(&mut g);
+                    push(&mut data, low[j] + u * wide[j])?;
+                }
+            }
+        }
+        let x = ml_matrix::from_vec(data, m.rows, m.cols)?;
+        put_logs(&mut b, &x, most, &mut g)?;
+    }
+    b.byte(10);
+    Ok(())
+}
+
+/// Every other statistic has one cluster only. There k-means draws a row for each run and its result does
+/// not depend on it, so `verify.py` can make the reference sets itself.
+fn gap_cases(b: &mut Buffer, sets: usize, most: usize, g: &mut Rng) -> Result<(), Error>
+    uses alloc
+{
+    for i in 0..sets {
+        let extra = pick(&mut g, most);
+        let rows = extra +% 6;
+        let c = pick(&mut g, 3);
+        let cols = c +% 1;
+        let mut owner = filled(rows, 0usize)?;
+        let m = clumps(rows, cols, 1 + i % 4, 1.0, &mut owner, &mut g)?;
+        let references = 3 + i % 5;
+        let k: usize = if i % 2 == 0 { 1 } else { 5 };
+        b.text("case gap\n");
+        count(&mut b, "cols", cols);
+        floats(&mut b, "rows", &m.data);
+        count(&mut b, "most", k);
+        count(&mut b, "sets", references);
+        put_state(&mut b, &g);
+        let mut h = copy_of(&g);
+        let f = gap(&m, k, references, 2, &mut g)?;
+        put_gap(&mut b, &f);
+        put_sets(&mut b, &m, k, references, &mut h)?;
+    }
+    Ok(())
+}
+
+fn copy_of(g: &Rng) -> Rng {
+    Rng { a: g.a, b: g.b, c: g.c, d: g.d }
+}
+
+fn put_gap(b: &mut Buffer, f: &Gap)
+    uses alloc
+{
+    floats(&mut b, "logs", &f.logs);
+    floats(&mut b, "references", &f.references);
+    floats(&mut b, "gaps", &f.gaps);
+    floats(&mut b, "errors", &f.errors);
+    count(&mut b, "count", f.count);
+}
+
+fn method_of(i: usize) -> Clusterer {
+    match i % 8 {
+        0 => Clusterer::Means,
+        1 => Clusterer::Medoids,
+        2 => Clusterer::Linkage(Merging::Single),
+        3 => Clusterer::Linkage(Merging::Complete),
+        4 => Clusterer::Linkage(Merging::Average),
+        5 => Clusterer::Linkage(Merging::Ward),
+        6 => Clusterer::Mixture(Covariance::Full),
+        _ => Clusterer::Mixture(Covariance::Spherical),
+    }
+}
+
+fn scan_cases(b: &mut Buffer, sets: usize, most: usize, g: &mut Rng) -> Result<(), Error>
+    uses alloc
+{
+    for i in 0..sets {
+        let extra = pick(&mut g, most);
+        let rows = extra +% 6;
+        let mut owner = filled(rows, 0usize)?;
+        let m = clumps(rows, 2, 3, 1.0, &mut owner, &mut g)?;
+        let from = 1 + i % 2;
+        let plan = Plan { clusterer: method_of(i), from: from, to: 6, silhouettes: true };
+        let entries = scan(&m, plan, &mut g)?;
+        for t in 0..entries.len() {
+            put_entry(&mut b, &m, i % 8, from +% t, &entries[t]);
+        }
+    }
+    Ok(())
+}
+
+fn put_entry(b: &mut Buffer, m: &Matrix, method: usize, clusters: usize, e: &Entry)
+    uses alloc
+{
+    b.text("case scan\n");
+    count(&mut b, "cols", m.cols);
+    floats(&mut b, "rows", &m.data);
+    count(&mut b, "method", method);
+    count(&mut b, "clusters", clusters);
+    count(&mut b, "count", e.clusters.count);
+    counts(&mut b, "labels", &e.clusters.labels);
+    let scores = [e.silhouette, e.davies_bouldin, e.calinski_harabasz];
+    floats(&mut b, "scores", &scores);
+    let cost = [e.cost];
+    // The program itself compares the criterion of a mixture, see `same_as_alone`.
+    if method < 6 {
+        floats(&mut b, "cost", &cost);
+    } else {
+        floats(&mut b, "criterion", &cost);
+    }
+}
+
+// Refusals and special cases
+
+fn is_domain<T>(x: Result<T, Error>) -> bool {
+    match x {
+        Ok(_) => false,
+        Err(e) => status(e) == status(Error::Domain),
+    }
+}
+
+fn plan_of(clusterer: Clusterer, from: usize, to: usize) -> Plan {
+    Plan { clusterer: clusterer, from: from, to: to, silhouettes: false }
+}
+
+fn refuse_gap(r: &mut Report, name: &[u8], m: &Matrix, most: usize, sets: usize, runs: usize)
+    uses io, alloc
+{
+    let mut g = seeded(7);
+    let x = gap(&m, most, sets, runs, &mut g);
+    r.expect(&name, is_domain(x));
+}
+
+fn refuse_scan(r: &mut Report, name: &[u8], m: &Matrix, plan: Plan)
+    uses io, alloc
+{
+    let mut g = seeded(7);
+    let x = scan(&m, plan, &mut g);
+    r.expect(&name, is_domain(x));
+}
+
+fn refusals(r: &mut Report) -> Result<(), Error>
+    uses io, alloc
+{
+    let mut g = seeded(92);
+    let m = scattered(10, 2, &mut g)?;
+    let flat = zeros(10, 2)?;
+    let mut bad = scattered(10, 2, &mut g)?;
+    if bad.data.len() > 3 {
+        bad.data[3] = NAN;
+    }
+    refuse_gap(&mut r, "a gap for no clusters is refused", &m, 0, 3, 1);
+    refuse_gap(&mut r, "a gap for as many clusters as rows is refused", &m, 10, 3, 1);
+    refuse_gap(&mut r, "a gap without reference sets is refused", &m, 3, 0, 1);
+    refuse_gap(&mut r, "a gap without runs is refused", &m, 3, 3, 0);
+    refuse_gap(&mut r, "a gap for equal rows is refused", &flat, 3, 3, 1);
+    refuse_gap(&mut r, "a gap for a NaN is refused", &bad, 3, 3, 1);
+    for i in 0..8usize {
+        let how = method_of(i);
+        refuse_scan(&mut r, "a scan from 0 is refused", &m, plan_of(how, 0, 3));
+        refuse_scan(&mut r, "a scan that runs down is refused", &m, plan_of(how, 3, 2));
+        refuse_scan(&mut r, "a scan beyond the rows is refused", &m, plan_of(how, 3, 11));
+        refuse_scan(&mut r, "a scan of a NaN is refused", &bad, plan_of(how, 2, 3));
+    }
+    Ok(())
+}
+
+fn edges(r: &mut Report) -> Result<(), Error>
+    uses io, alloc
+{
+    let mut g = seeded(93);
+    let scores = [NAN, 2.0, 5.0, 5.0, 1.0, NAN];
+    r.expect("the first of the largest scores is the best", best(&scores, true) == Some(2));
+    r.expect("the least score is the best", best(&scores, false) == Some(4));
+    let none = [NAN, NAN];
+    r.expect("NaN is no score", best(&none, true) == None);
+    let m = scattered(9, 2, &mut g)?;
+    for i in 0..6usize {
+        let all = scan(&m, plan_of(method_of(i), 1, 9), &mut g)?;
+        r.expect("there is an entry for every number", all.len() == 9);
+        if all.len() == 9 {
+            r.expect("one cluster has no score", all[0].davies_bouldin != all[0].davies_bouldin);
+            r.expect("silhouettes can be left out", all[4].silhouette != all[4].silhouette);
+            r.expect("as many clusters as rows cost nothing", all[8].cost == 0.0);
+        }
+    }
+    let mut h = seeded(5);
+    let mut k = seeded(5);
+    let one = gap(&m, 4, 5, 2, &mut h)?;
+    let two = gap(&m, 4, 5, 2, &mut k)?;
+    r.expect(
+        "the same seed gives the same gaps",
+        same_floats(&one.gaps, &two.gaps) && same_floats(&one.errors, &two.errors),
+    );
+    Ok(())
+}
+
+/// Four clumps on the corners of a square, and data without clumps.
+fn corners(rows: usize, g: &mut Rng) -> Result<Matrix, Error>
+    uses alloc
+{
+    let mut data: Vec<f64> = vec_new();
+    for i in 0..rows {
+        let x = ml_draw::normal(&mut g);
+        let y = ml_draw::normal(&mut g);
+        push(&mut data, x + (if i % 2 == 0 { 0.0 } else { 10.0 }))?;
+        push(&mut data, y + (if i % 4 < 2 { 0.0 } else { 10.0 }))?;
+    }
+    ml_matrix::from_vec(data, rows, 2)
+}
+
+/// The place of the best of the scores.
+fn best_of(entries: &[Entry], score: usize) -> Result<usize, Error>
+    uses alloc
+{
+    let mut some: Vec<f64> = vec_new();
+    for i in 0..entries.len() {
+        push(
+            &mut some,
+            match score {
+                0 => entries[i].silhouette,
+                1 => entries[i].davies_bouldin,
+                2 => entries[i].calinski_harabasz,
+                _ => entries[i].cost,
+            },
+        )?;
+    }
+    let at = best(&some, score % 2 == 0);
+    match at {
+        Some(i) => Ok(i),
+        None => Err(Error::Domain),
+    }
+}
+
+/// The number of clusters in data where it is known.
+fn counts_found(r: &mut Report) -> Result<(), Error>
+    uses io, alloc
+{
+    let mut g = seeded(94);
+    let mut four: usize = 0;
+    let mut one: usize = 0;
+    for _s in 0..20u32 {
+        let m = corners(100, &mut g)?;
+        let f = gap(&m, 7, 20, 3, &mut g)?;
+        if f.count == 4 {
+            four = four +% 1;
+        }
+        let u = scattered(100, 2, &mut g)?;
+        let h = gap(&u, 7, 20, 3, &mut g)?;
+        if h.count == 1 {
+            one = one +% 1;
+        }
+    }
+    count_line("four clumps found by the gap, of 20:", four)?;
+    count_line("no clumps found by the gap, of 20:", one)?;
+    r.expect("the gap statistic finds four clumps", four >= 19);
+    r.expect("the gap statistic finds that there are none", one >= 17);
+    for i in 0..8usize {
+        let m = corners(200, &mut g)?;
+        let plan = Plan { clusterer: method_of(i), from: 1, to: 8, silhouettes: true };
+        let entries = scan(&m, plan, &mut g)?;
+        // Single linkage can leave a row far from its clump alone.
+        if i != 2 {
+            for score in 0..3usize {
+                let at = best_of(&entries, score)?;
+                r.expect("a score finds four clumps", at == 3);
+            }
+        }
+        if i >= 6 {
+            let at = best_of(&entries, 3)?;
+            r.expect("the criterion of a mixture finds four clumps", at == 3);
+        }
+    }
+    Ok(())
+}
+
+/// A scan gives what the methods give one after the other with the same generator.
+fn same_as_alone(r: &mut Report) -> Result<(), Error>
+    uses io, alloc
+{
+    let mut g = seeded(95);
+    let metric = Metric::Euclidean;
+    for i in 0..20usize {
+        let m = scattered(40, 2, &mut g)?;
+        let mut h = copy_of(&g);
+        let means = scan(&m, plan_of(Clusterer::Means, 2, 5), &mut g)?;
+        let form = if i % 2 == 0 { Covariance::Tied } else { Covariance::Diagonal };
+        let mixtures = scan(&m, plan_of(Clusterer::Mixture(form), 1, 3), &mut g)?;
+        let some = scan(&m, plan_of(Clusterer::Medoids, 2, 5), &mut g)?;
+        for t in 0..means.len() {
+            let f = ml_cluster_means::fit_usual(&m, 2 +% t, &mut h)?;
+            r.expect("a scan of k-means", is_entry(&means, t, &f.clusters, f.inertia));
+        }
+        for t in 0..mixtures.len() {
+            let f = ml_cluster_mixture::fit(&m, ml_cluster_mixture::usual(1 +% t, form), &mut h)?;
+            r.expect("a scan of mixtures", is_entry(&mixtures, t, &f.clusters, f.bic));
+        }
+        for t in 0..some.len() {
+            let f = ml_cluster_medoids::medoids(&m, &metric, 2 +% t, 1000)?;
+            r.expect("a scan of medoids", is_entry(&some, t, &f.clusters, f.total));
+        }
+    }
+    Ok(())
+}
+
+fn is_entry(entries: &[Entry], t: usize, c: &Clusters, cost: f64) -> bool {
+    if t >= entries.len() {
+        return false;
+    }
+    entries[t].clusters.count == c.count
+        && same_counts(&entries[t].clusters.labels, &c.labels)
+        && entries[t].cost == cost
+}
+
+fn count_line(name: &[u8], n: usize) -> Result<(), Error>
+    uses io, alloc
+{
+    let mut b = Buffer::new();
+    count(&mut b, &name, n);
+    let text = b.finish()?;
+    print_bytes(&text);
+    Ok(())
+}
+
+fn number(i: usize) -> Result<usize, Error>
+    uses env, alloc
+{
+    let text = argument(i)?;
+    let n = parse_uint(&text)?;
+    Ok(n as% usize)
+}
+
+/// `bench.py` calls the program with an unused first argument, the number of the task and the numbers of
+/// rows and columns.
+fn bench() -> Result<(), Error>
+    uses io, env, fs, alloc
+{
+    let task = number(2)?;
+    let rows = number(3)?;
+    let cols = number(4)?;
+    let mut g = seeded(1);
+    let mut owner = filled(rows, 0usize)?;
+    let m = clumps(rows, cols, 5, 1.0, &mut owner, &mut g)?;
+    let mut b = Buffer::new();
+    if task == 1 {
+        let f = gap(&m, 10, 20, 3, &mut g)?;
+        count(&mut b, "clusters", f.count);
+    }
+    if task >= 2 {
+        let how = method_of(if task == 2 { 0 } else { 5 });
+        let entries = scan(
+            &m,
+            Plan { clusterer: how, from: 2, to: 10, silhouettes: true },
+            &mut g,
+        )?;
+        let at = best_of(&entries, 0)?;
+        count(&mut b, "clusters", at +% 2);
+    }
+    let text = b.finish()?;
+    print_bytes(&text);
+    println();
+    Ok(())
+}

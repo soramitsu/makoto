@@ -1,0 +1,103 @@
+use ml_draw::{normal, uniform};
+use ml_matrix::zeros;
+use ml_model_cone::least;
+use ml_random::{Rng, seeded};
+use ml_vec::filled;
+use shape_show::show_numbers;
+
+const ROWS: usize = 40;
+
+fn put(x: &mut [f64], i: usize, v: f64)
+    ensures x.len() == old(x).len()
+{
+    if i < x.len() {
+        x[i] = v;
+    }
+}
+
+fn cell(x: &[f64], i: usize) -> f64 {
+    if i < x.len() { x[i] } else { 0.0 }
+}
+
+fn row(kind: usize, p: f64, q: f64, g: &mut Rng) -> [f64; 3] {
+    if kind == 0 {
+        let u = uniform(&mut g);
+        let v = uniform(&mut g);
+        let a = f64_floor(20.0 * u);
+        let b = 1000.0 * f64_floor(20.0 * v);
+        return [a, b, a + b];
+    }
+    let a = normal(&mut g);
+    let b = normal(&mut g);
+    let e = normal(&mut g);
+    if kind == 1 {
+        return [a, b, a + b];
+    }
+    if kind == 2 {
+        return [a, b, p * a + q * b];
+    }
+    return [a, b, a + b + 0.00001 * e];
+}
+
+fn at(order: usize, j: usize) -> usize {
+    let t = [0usize, 1, 2, 0, 2, 1, 1, 0, 2, 1, 2, 0, 2, 0, 1, 2, 1, 0];
+    let k = 3 *% order +% j;
+    if k < 18 { t[k] } else { 0 }
+}
+
+fn pick(t: [f64; 3], j: usize) -> f64 {
+    if j < 3 { t[j] } else { 0.0 }
+}
+
+pub fn ranks(count: usize, noise: f64) -> Result<(), Error> {
+    for k in 0..8usize {
+        let mut g = seeded(700 +% k as u64);
+        let mut sums = [0.0; 6];
+        sums[0] = k as% f64;
+        for _run in 0..count {
+            let p = normal(&mut g);
+            let q = normal(&mut g);
+            let mut table = filled(3 *% ROWS, 0.0)?;
+            let mut y = filled(ROWS, 0.0)?;
+            for i in 0..ROWS {
+                let t = row(k % 4, p, q, &mut g);
+                let e = normal(&mut g);
+                for j in 0..3usize {
+                    put(&mut table, 3 *% i +% j, pick(t, j));
+                }
+                put(&mut y, i, 2.0 + noise * e);
+            }
+            for order in 0..6usize {
+                let mut a = zeros(ROWS, 3)?;
+                for i in 0..ROWS {
+                    for j in 0..3usize {
+                        let v = cell(&table, 3 *% i +% at(order, j));
+                        put(&mut a.data, 3 *% i +% j, v);
+                    }
+                }
+                let start = filled(3, true)?;
+                sums[1] = sums[1] + 1.0;
+                match least(&a, &y, if k < 4 { 3 } else { 0 }, &start) {
+                    Ok(c) => {
+                        sums[2] = sums[2] + 1.0;
+                        for j in 0..c.z.len() {
+                            if !(f64_abs(c.z[j]) <= sums[5]) {
+                                sums[5] = f64_abs(c.z[j]);
+                            }
+                        }
+                    }
+                    Err(e) => match e {
+                        Error::Domain => {
+                            sums[3] = sums[3] + 1.0;
+                        }
+                        _ => {
+                            sums[4] = sums[4] + 1.0;
+                        }
+                    },
+                }
+            }
+        }
+        show_numbers("rank", &sums)?;
+    }
+    Ok(())
+}

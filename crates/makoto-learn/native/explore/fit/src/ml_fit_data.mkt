@@ -1,0 +1,165 @@
+use ml_fit_tails::ln_between;
+use ml_fit_terms::{held, moved, terms};
+use ml_log::{ln, log1p};
+use ml_real::INFINITY;
+use ml_sum::{Pair, pair_add, two_sum};
+
+/// The step of the differences, 2^-9.
+const STEP: f64 = 0.001953125;
+
+/// Where a second derivative stands in `Terms::bend`.
+const PLACE: [usize; 9] = [0, 1, 2, 1, 3, 4, 2, 4, 5];
+
+pub fn inner_form(family: Family, x: f64, centre: f64) -> f64 {
+    match family {
+        Family::LogNormal => ln_beside(x, centre),
+        Family::Weibull => ln_beside(x, centre),
+        Family::Normal => x - centre,
+        Family::Student => x - centre,
+        Family::Logistic => x - centre,
+        Family::Gumbel => x - centre,
+        Family::GumbelSmallest => x - centre,
+        Family::Cauchy => x - centre,
+        Family::ExtremeValue => x - centre,
+        _ => x,
+    }
+}
+
+/// `ln(x / centre)`, accurate also for an `x` close to the centre.
+fn ln_beside(x: f64, centre: f64) -> f64 {
+    if x <= 0.0 {
+        return -INFINITY;
+    }
+    let d = (x - centre) / centre;
+    if f64_abs(d) < 0.5 { log1p(d) } else { ln(x) - ln(centre) }
+}
+
+/// Sums whose first four numbers keep the rounding errors of their additions.
+#[derive(Copy)]
+struct Sums {
+    value: Pair,
+    slope: [f64; 3],
+    lost: [f64; 3],
+    bend: [f64; 6],
+}
+
+fn no_sums() -> Sums {
+    Sums { value: Pair { hi: 0.0, lo: 0.0 }, slope: [0.0; 3], lost: [0.0; 3], bend: [0.0; 6] }
+}
+
+fn added(s: Sums, t: Terms, w: f64) -> Sums {
+    let mut r = s;
+    r.value = pair_add(s.value, Pair { hi: w * t.value, lo: 0.0 });
+    for i in 0..3usize {
+        let p = two_sum(s.slope[i], w * t.slope[i]);
+        r.slope[i] = p.hi;
+        r.lost[i] = s.lost[i] + p.lo;
+    }
+    for i in 0..6usize {
+        r.bend[i] = s.bend[i] + w * t.bend[i];
+    }
+    r
+}
+
+fn finished(s: Sums) -> Terms {
+    let mut slope: [f64; 3] = [0.0; 3];
+    for i in 0..3usize {
+        slope[i] = s.slope[i] + s.lost[i];
+    }
+    Terms { value: s.value.hi + s.value.lo, slope: slope, bend: s.bend }
+}
+
+/// The first two derivatives along a line.
+#[derive(Copy)]
+struct Along {
+    first: f64,
+    second: f64,
+}
+
+/// By differences whose error is about the sixth power of the step.
+fn along(family: Family, at: [f64; 3], low: f64, high: f64, middle: Pair, way: [f64; 3]) -> Along {
+    let mut f: [f64; 6] = [0.0; 6];
+    for i in 0..6usize {
+        // The steps -3, -2, -1, 1, 2 and 3.
+        let k = (if i < 3 { (i as f64) - 3.0 } else { (i as f64) - 2.0 }) * STEP;
+        let there = moved(family, at, [k * way[0], k * way[1], k * way[2]]);
+        let d = pair_add(
+            ln_between(family, there, low, high),
+            Pair { hi: -middle.hi, lo: -middle.lo },
+        );
+        f[i] = d.hi + d.lo;
+    }
+    let odd = 45.0 * (f[3] - f[2]) - 9.0 * (f[4] - f[1]) + (f[5] - f[0]);
+    let even = 270.0 * (f[3] + f[2]) - 27.0 * (f[4] + f[1]) + 2.0 * (f[5] + f[0]);
+    Along { first: odd / (60.0 * STEP), second: even / (180.0 * STEP * STEP) }
+}
+
+/// The terms of an observation of which only limits are known.
+fn terms_between(family: Family, n: usize, at: [f64; 3], low: f64, high: f64) -> Terms {
+    let middle = ln_between(family, at, low, high);
+    let mut t = Terms { value: middle.hi + middle.lo, slope: [0.0; 3], bend: [0.0; 6] };
+    if middle.hi == -INFINITY {
+        return t;
+    }
+    for i in 0..3usize {
+        if i < n {
+            let mut way: [f64; 3] = [0.0; 3];
+            way[i] = 1.0;
+            let a = along(family, at, low, high, middle, way);
+            t.slope[i] = a.first;
+            t.bend[PLACE[4 * i]] = a.second;
+        }
+    }
+    for i in 0..3usize {
+        for j in 0..3usize {
+            if i < j && j < n {
+                let mut way: [f64; 3] = [0.0; 3];
+                way[i] = 1.0;
+                way[j] = 1.0;
+                let a = along(family, at, low, high, middle, way);
+                let own = t.bend[PLACE[4 * i]] + t.bend[PLACE[4 * j]];
+                t.bend[PLACE[3 * i + j]] = 0.5 * (a.second - own);
+            }
+        }
+    }
+    t
+}
+
+pub fn likelihood_between(d: &Data, at: [f64; 3]) -> f64 {
+    let mut s = Pair { hi: 0.0, lo: 0.0 };
+    for i in 0..d.low.len() {
+        if i < d.high.len() {
+            let w = if i < d.v.len() { d.v[i] } else { 1.0 };
+            let l = ln_between(d.family, at, d.low[i], d.high[i]);
+            s = pair_add(s, Pair { hi: w * (l.hi + l.lo), lo: 0.0 });
+        }
+    }
+    if d.from > -INFINITY || d.to < INFINITY {
+        let l = ln_between(d.family, at, d.from, d.to);
+        s = pair_add(s, Pair { hi: -d.total * (l.hi + l.lo), lo: 0.0 });
+    }
+    s.hi + s.lo
+}
+
+pub fn likelihood(d: &Data, at: [f64; 3]) -> Terms {
+    let h = held(d.family, at);
+    let mut s = no_sums();
+    for i in 0..d.x.len() {
+        let w = if i < d.w.len() { d.w[i] } else { 1.0 };
+        s = added(s, terms(h, d.x[i]), w);
+    }
+    for i in 0..d.low.len() {
+        if i < d.high.len() {
+            let w = if i < d.v.len() { d.v[i] } else { 1.0 };
+            s = added(s, terms_between(d.family, d.free, at, d.low[i], d.high[i]), w);
+        }
+    }
+    if d.from > -INFINITY || d.to < INFINITY {
+        s = added(s, terms_between(d.family, d.free, at, d.from, d.to), -d.total);
+    }
+    let t = finished(s);
+    if t.value == t.value && t.value < INFINITY {
+        return t;
+    }
+    Terms { value: -INFINITY, slope: t.slope, bend: t.bend }
+}

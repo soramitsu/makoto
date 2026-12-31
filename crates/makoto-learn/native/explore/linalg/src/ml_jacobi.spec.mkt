@@ -1,0 +1,38 @@
+use ml_eigen::Eigen;
+use ml_error::Error;
+use ml_matrix::{Matrix, shaped};
+
+/// The eigenvalues and eigenvectors of a symmetric matrix by Jacobi's method. It takes several
+/// times as long as `ml_eigen` and is the more accurate of the two: for a positive definite
+/// matrix every eigenvalue, also the smallest, has a relative error of a small multiple of
+/// `n 2^-53` times the condition number of the matrix after its rows and columns are scaled to a
+/// diagonal of ones. That number can be small when the condition number of the matrix itself is
+/// huge. For other matrices the errors are those of `ml_eigen`.
+///
+/// The matrix is scaled by a power of two like in `ml_eigen`. A sweep takes the rows `p` in
+/// turn. It exchanges row and column `p` with those of the largest `|a[i][i]|` from `p` on, the
+/// first of equal ones, and then takes the pairs `p < q` in turn. An element `a[p][q]` counts as
+/// zero when its magnitude is at most `2^-53 sqrt(n)` times the square root of `|a[p][p]|` times
+/// that of `|a[q][q]|`, or below the least normal number. This keeps the small eigenvalues of a
+/// positive definite matrix. An element that does not count as zero and is not below the product
+/// of the two roots, or has a diagonal element that is not positive, shows that the matrix is
+/// not positive definite to working precision. Its small eigenvalues are then not certain, and
+/// from the next sweep on an element also counts as zero when it is at most `2^-53` times the
+/// norm of the whole matrix. Without this the method would go on for tens of sweeps among
+/// elements that are nothing but rounding errors.
+///
+/// Any other element is made zero by a rotation: with
+/// `h = (a[q][q] - a[p][p]) / (2 a[p][q])`, `t` is `1 / (|h| + hypot(h, 1))` with the sign of `h` (positive for zero),
+/// `c = 1 / hypot(t, 1)`, `s = t c` and `r = s / (1 + c)`. The diagonal elements change by
+/// `t a[p][q]`, and any other pair `x`, `y` of the rows to `x - s (y + r x)` and
+/// `y + s (x - r y)`. The method ends after the first sweep without a rotation, and stops after
+/// 60 sweeps. At most 14 were seen up to 200 rows.
+///
+/// The order, the signs and the errors are those of `ml_eigen::decompose`. `iterations` counts
+/// the sweeps with a rotation, and `off_diagonal` is what they left.
+pub fn decompose(a: &Matrix) -> Result<Eigen, Error>
+    uses alloc
+    ensures match result {
+        Ok(r) => r.values.len() == a.rows && shaped(r.vectors, a.rows as int, a.rows as int),
+        Err(_) => true,
+    };

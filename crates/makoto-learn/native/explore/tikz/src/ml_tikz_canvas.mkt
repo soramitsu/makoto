@@ -1,0 +1,511 @@
+use ml_float_format::coordinate;
+use ml_geometry::{apply, unmoved};
+use ml_paint::{Cap, Join};
+use ml_path::{Pen, trace};
+
+/// The words of a batch. TeX has millions.
+const BATCH: u64 = 200000;
+
+impl Canvas {
+    pub fn new(places: usize, batches: bool, postscript: bool) -> Canvas {
+        Canvas {
+            out: Buffer::new(),
+            now: unknown(),
+            parts: Parts {
+                letters: false,
+                signs: false,
+                own: false,
+                pairs: false,
+                marks: false,
+                batches: batches,
+                images: false,
+                postscript: postscript,
+                faint: false,
+                words: 0,
+                most: 0,
+            },
+            page: Rect { left: 0.0, bottom: 0.0, right: 0.0, top: 0.0 },
+            places: places,
+            digits: places,
+            inner: unmoved(),
+            begun: 0,
+            batch: false,
+            before: unknown(),
+            held: 0,
+        }
+    }
+
+    pub fn fail(&mut self) {
+        self.out.full = true;
+    }
+
+    pub fn check(&mut self, done: Result<(), Error>) {
+        if let Err(_) = done {
+            self.fail();
+        }
+    }
+
+    pub fn count(&mut self, words: u64) {
+        self.parts.words = self.parts.words +% words;
+        if self.batch {
+            self.held = self.held +% words;
+        } else {
+            self.parts.most = self.parts.most +% words;
+        }
+    }
+
+    pub fn step(&mut self, words: u64) {
+        self.count(words);
+        self.parts.words = self.parts.words +% words *% 3 / 5;
+    }
+
+    pub fn number(&mut self, x: f64, places: usize) {
+        coordinate(&mut self.out, f64_to_bits(x), places);
+    }
+
+    pub fn numbers(&mut self, list: &[f64], places: usize) {
+        for i in 0..list.len() {
+            if i > 0 {
+                self.out.byte(32);
+            }
+            self.number(list[i], places);
+        }
+        self.out.byte(59);
+    }
+
+    pub fn turn_line(&mut self, least: usize) {
+        let n = self.out.data.len();
+        if n >= self.begun +% least {
+            self.out.byte(10);
+            self.begun = n +% 1;
+        }
+    }
+
+    pub fn color(&mut self, c: Rgba, grey: u8, other: u8) {
+        self.out.text("\\ml");
+        if c.r == c.g && c.g == c.b {
+            self.out.byte(grey);
+            self.number(c.r, 4);
+        } else {
+            self.out.byte(other);
+            self.number(c.r, 4);
+            self.out.byte(44);
+            self.number(c.g, 4);
+            self.out.byte(44);
+            self.number(c.b, 4);
+        }
+        self.out.byte(59);
+        self.count(30);
+    }
+
+    pub fn area(&mut self, c: Rgba) {
+        if !same_color(c, self.now.area) {
+            self.now.area = c;
+            self.color(c, 71, 65);
+        }
+    }
+
+    pub fn line(&mut self, c: Rgba) {
+        if !same_color(c, self.now.line) {
+            self.now.line = c;
+            self.color(c, 72, 75);
+        }
+    }
+
+    pub fn ink(&mut self, c: Rgba) {
+        if !same_color(c, self.now.ink) {
+            self.now.ink = c;
+            self.color(c, 74, 73);
+        }
+    }
+
+    pub fn alphas(&mut self, area: usize, line: usize) {
+        if area != self.now.area_alpha || line != self.now.line_alpha {
+            self.end_batch();
+        }
+        if area != self.now.area_alpha {
+            self.now.area_alpha = area;
+            self.out.text("\\mlo");
+            self.number(area as% f64 / 10000.0, 4);
+            self.out.byte(59);
+        }
+        if line != self.now.line_alpha {
+            self.now.line_alpha = line;
+            self.out.text("\\mlO");
+            self.number(line as% f64 / 10000.0, 4);
+            self.out.byte(59);
+        }
+        if area < 10000 || line < 10000 {
+            self.parts.faint = true;
+        }
+    }
+
+    pub fn style_alphas(&mut self, s: &Style) {
+        let mut area = self.now.area_alpha;
+        let mut line = self.now.line_alpha;
+        if let Some(f) = s.fill {
+            area = steps_of(f.color.a);
+        }
+        if let Some(t) = s.stroke {
+            line = steps_of(t.color.a);
+        }
+        self.alphas(area, line);
+    }
+
+    pub fn need(&mut self, words: u64) {
+        if !self.parts.batches {
+            return;
+        }
+        if self.batch && self.held +% words > BATCH {
+            self.end_batch();
+        }
+        if !self.batch {
+            self.turn_line(1);
+            self.out.text("\\mlB");
+            self.batch = true;
+            self.before = self.now;
+            self.held = 0;
+        }
+    }
+
+    pub fn end_batch(&mut self) {
+        if self.batch {
+            self.batch = false;
+            self.now = self.before;
+            self.out.text("\\mlE");
+            self.turn_line(1);
+            if self.held > self.parts.most {
+                self.parts.most = self.held;
+            }
+            self.count(20);
+        }
+    }
+
+    pub fn enter(&mut self) {
+        self.out.text("\\mlq ");
+        self.count(10);
+    }
+
+    pub fn leave(&mut self, before: Paint) {
+        self.out.text("\\mlQ ");
+        self.now = before;
+        self.turn_line(70);
+    }
+
+    pub fn clip_page(&mut self) {
+        self.out.text("\\mlr0 0 ");
+        let far = [self.page.right, self.page.top];
+        self.numbers(&far, 5);
+        self.out.text("\\mlk ");
+        self.count(40);
+    }
+
+    pub fn rule(&mut self, rule: Rule) {
+        let odd = rule == Rule::EvenOdd;
+        if odd != self.now.even_odd {
+            self.now.even_odd = odd;
+            if odd {
+                self.out.text("\\pgfseteorule ");
+            } else {
+                self.out.text("\\pgfsetnonzerorule ");
+            }
+        }
+    }
+
+    pub fn pen(&mut self, t: &Stroke, scale: f64, digits: usize) {
+        let width = t.width * scale;
+        if width != self.now.width {
+            self.now.width = width;
+            self.out.text("\\mlw");
+            self.length(width, digits +% 2);
+            self.out.byte(59);
+            self.count(12);
+        }
+        let cap: u8 = match t.cap {
+            Cap::Butt => 0,
+            Cap::Round => 1,
+            Cap::Square => 2,
+        };
+        if cap != self.now.cap {
+            self.now.cap = cap;
+            match t.cap {
+                Cap::Butt => self.out.text("\\pgfsetbuttcap "),
+                Cap::Round => self.out.text("\\pgfsetroundcap "),
+                Cap::Square => self.out.text("\\pgfsetrectcap "),
+            }
+            self.count(8);
+        }
+        let join: u8 = match t.join {
+            Join::Miter => 0,
+            Join::Round => 1,
+            Join::Bevel => 2,
+        };
+        if join != self.now.join {
+            self.now.join = join;
+            match t.join {
+                Join::Miter => self.out.text("\\pgfsetmiterjoin "),
+                Join::Round => self.out.text("\\pgfsetroundjoin "),
+                Join::Bevel => self.out.text("\\pgfsetbeveljoin "),
+            }
+            self.count(8);
+        }
+        // The limit matters to one kind of corner alone.
+        if join == 0 && t.miter != self.now.miter {
+            self.now.miter = t.miter;
+            self.out.text("\\pgfsys@setmiterlimit{");
+            self.number(t.miter, 3);
+            self.out.byte(125);
+            self.count(8);
+        }
+        let dash = scaled_dash(&t.dash, scale, t.cap != Cap::Butt);
+        if !same_dash(&dash, &self.now.dash) {
+            self.now.dash = dash;
+            self.dash(&dash, digits +% 1);
+        }
+        self.turn_line(70);
+    }
+
+    fn dash(&mut self, d: &Dash, digits: usize)
+        uses alloc
+    {
+        self.out.text("\\pgfsys@setdash{");
+        for i in 0..6usize {
+            if i < d.count {
+                if i > 0 {
+                    self.out.byte(44);
+                }
+                self.number(d.lengths[i], digits);
+                self.out.text("bp");
+            }
+        }
+        self.out.text("}{");
+        self.number(d.phase, digits);
+        self.out.text("bp}");
+        self.count(60);
+    }
+
+    fn length(&mut self, x: f64, digits: usize)
+        uses alloc
+    {
+        self.number(if x < 0.0001 { 0.0001 } else { x }, if digits < 4 { 4 } else { digits });
+    }
+
+    pub fn steps(&mut self, verbs: &[Verb], points: &[Point], inner: Affine, digits: usize) {
+        self.inner = inner;
+        self.digits = digits;
+        let level = inner.b == 0.0 && inner.c == 0.0;
+        if level {
+            let done = self.rectangle(&verbs, &points);
+            if done {
+                return;
+            }
+        }
+        trace(&verbs, &points, &mut self);
+    }
+
+    fn rectangle(&mut self, verbs: &[Verb], points: &[Point]) -> bool
+        uses alloc
+    {
+        if verbs.len() != 5 || points.len() != 4 {
+            return false;
+        }
+        if verbs[4] != Verb::Close || verbs[3] != Verb::Line || verbs[2] != Verb::Line {
+            return false;
+        }
+        let p = apply(self.inner, points[0]);
+        let q = apply(self.inner, points[2]);
+        let r = apply(self.inner, points[1]);
+        let s = apply(self.inner, points[3]);
+        if r.x != q.x || r.y != p.y || s.x != p.x || s.y != q.y || verbs[1] != Verb::Line {
+            return false;
+        }
+        let list = [p.x, p.y, q.x - p.x, q.y - p.y];
+        let digits = self.digits;
+        self.out.text("\\mlr");
+        self.numbers(&list, digits);
+        self.step(45);
+        true
+    }
+
+    pub fn paint(
+        &mut self,
+        verbs: &[Verb],
+        points: &[Point],
+        inner: Affine,
+        digits: usize,
+        mode: u8,
+    ) {
+        self.steps(&verbs, &points, inner, digits);
+        if mode == APART {
+            self.out.text("\\mlf ");
+            self.steps(&verbs, &points, inner, digits);
+        }
+        if mode == AREA {
+            self.out.text("\\mlf ");
+        } else if mode == BOTH {
+            self.out.text("\\mlb ");
+        } else {
+            self.out.text("\\mls ");
+        }
+        self.turn_line(70);
+    }
+
+    pub fn matrix(&mut self, m: &Affine) {
+        let turn = [m.a, m.b, m.c, m.d];
+        let shift = [m.e, m.f];
+        self.out.text("\\mln");
+        for i in 0..4usize {
+            self.number(turn[i], 9);
+            self.out.byte(32);
+        }
+        let places = self.places +% 1;
+        self.numbers(&shift, places);
+        self.count(50);
+    }
+
+    pub fn name_shape(&mut self, n: usize) {
+        if n != self.now.shape {
+            self.now.shape = n;
+            self.out.text("\\def\\mlshape{mlshape");
+            self.out.uint(n as u64);
+            self.out.byte(125);
+        }
+    }
+}
+
+impl Pen for Canvas {
+    fn move_to(&mut self, p: Point)
+        uses alloc
+    {
+        let q = apply(self.inner, p);
+        let list = [q.x, q.y];
+        self.out.text("\\mlm");
+        let digits = self.digits;
+        self.numbers(&list, digits);
+        self.step(24);
+        self.turn_line(70);
+    }
+
+    fn line_to(&mut self, p: Point)
+        uses alloc
+    {
+        let q = apply(self.inner, p);
+        let list = [q.x, q.y];
+        self.out.text("\\mll");
+        let digits = self.digits;
+        self.numbers(&list, digits);
+        self.step(24);
+        self.turn_line(70);
+    }
+
+    fn curve_to(&mut self, a: Point, b: Point, c: Point)
+        uses alloc
+    {
+        let p = apply(self.inner, a);
+        let q = apply(self.inner, b);
+        let r = apply(self.inner, c);
+        let list = [p.x, p.y, q.x, q.y, r.x, r.y];
+        self.out.text("\\mlc");
+        let digits = self.digits;
+        self.numbers(&list, digits);
+        self.step(64);
+        self.turn_line(70);
+    }
+
+    fn close(&mut self, at: Point)
+        uses alloc
+    {
+        self.out.text("\\mlh ");
+        self.count(4);
+    }
+}
+
+pub fn unknown() -> Paint {
+    let nan = 0.0 / 0.0;
+    let color = Rgba { r: nan, g: nan, b: nan, a: nan };
+    Paint {
+        area: color,
+        line: color,
+        ink: color,
+        area_alpha: 10000,
+        line_alpha: 10000,
+        width: nan,
+        cap: 9,
+        join: 9,
+        miter: nan,
+        dash: Dash { lengths: [0.0; 6], count: 0, phase: 0.0 },
+        even_odd: false,
+        shape: 18446744073709551615,
+    }
+}
+
+pub fn steps_of(a: f64) -> usize {
+    let k = (a * 10000.0 + 0.5) as% usize;
+    if k < 10000 { k } else { 10000 }
+}
+
+fn same_color(a: Rgba, b: Rgba) -> bool {
+    a.r == b.r && a.g == b.g && a.b == b.b
+}
+
+fn same_dash(a: &Dash, b: &Dash) -> bool {
+    if a.count != b.count {
+        return false;
+    }
+    if a.count == 0 {
+        return true;
+    }
+    for i in 0..6usize {
+        if i < a.count && a.lengths[i] != b.lengths[i] {
+            return false;
+        }
+    }
+    a.phase == b.phase
+}
+
+pub fn decimals(places: usize, scale: f64) -> usize {
+    let mut n: usize = if places < 9 { places } else { 9 };
+    let mut s = scale;
+    for i in 0..12usize {
+        if s > 1.5 && n < 15 {
+            s = s / 10.0;
+            n = n +% 1;
+        }
+    }
+    n
+}
+
+/// A dash pattern with other lengths. A dash of length 0 shows its caps, which some viewers leave
+/// out, so such a dash gets a length.
+fn scaled_dash(d: &Dash, scale: f64, capped: bool) -> Dash {
+    let mut made = d;
+    for i in 0..6usize {
+        made.lengths[i] = d.lengths[i] * scale;
+        if capped && made.lengths[i] < 0.001 {
+            made.lengths[i] = 0.001;
+        }
+    }
+    made.phase = d.phase * scale;
+    if d.count == 0 {
+        made.phase = 0.0;
+    }
+    made
+}
+
+pub fn words_of(points: &[Point]) -> u64 {
+    (points.len() as u64) *% 24
+}
+
+pub fn mark_words(points: &[Point]) -> u64 {
+    (points.len() as u64) *% 17 +% 60
+}
+
+pub fn mode_of(s: &Style) -> u8 {
+    let Some(f) = s.fill else {
+        return LINE;
+    };
+    let Some(t) = s.stroke else {
+        return AREA;
+    };
+    if steps_of(f.color.a) < 10000 || steps_of(t.color.a) < 10000 { APART } else { BOTH }
+}

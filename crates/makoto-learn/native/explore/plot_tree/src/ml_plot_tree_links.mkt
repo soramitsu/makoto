@@ -1,0 +1,251 @@
+use ml_diagram::{Role, level_spot};
+use ml_diagram_block::STEPS;
+use ml_diagram_curve::wave;
+use ml_diagram_ink::on_color;
+use ml_diagram_text::{Type, is_empty, small_type};
+use ml_geometry::{Point, Rect, point};
+use ml_label::{Anchor, Baseline, Label};
+use ml_paint::stroke;
+use ml_path::Path;
+use ml_plot_tree::{Plan, Sorting, at, index, plan};
+use ml_plot_tree_dots::dotted_tree;
+use ml_plot_tree_names::{names_of, place, sized};
+use ml_plot_tree_look::{Form, Stage, Way, node_color, stage};
+use ml_plot_tree_spread::{Spread, boxes};
+use ml_real::max;
+use ml_shapes::rounded;
+use ml_vec::{extend, filled, push};
+
+pub fn tree_diagram(
+    fonts: &[Loaded],
+    t: &Tree,
+    title: &[u8],
+    what: &[u8],
+    o: &TreeOptions,
+) -> Result<Sheet, Error> {
+    let p = plan(&t, Sorting::Given)?;
+    let mut s = Sheet::new(&o.theme);
+    let st = stage(&mut s, &fonts, &t, &p, &title, &what, &o, false)?;
+    let ty = small_type(&fonts, &o.theme, o.markup);
+    let around = match o.way {
+        Way::Around => true,
+        _ => false,
+    };
+    let may = match o.form {
+        Form::Dots => false,
+        _ => true,
+    };
+    let must = match o.form {
+        Form::Boxes => true,
+        _ => false,
+    };
+    if may && !around {
+        // Smaller names only if boxes are asked for.
+        for k in 0..STEPS {
+            if k == 0 || must {
+                let done = boxed_tree(
+                    &mut s,
+                    &st,
+                    &fonts,
+                    sized(ty, k, o.least),
+                    &t,
+                    &p,
+                    &o,
+                    k > 0,
+                )?;
+                if done {
+                    s.sound()?;
+                    return Ok(s);
+                }
+            }
+        }
+    }
+    if must {
+        return Err(Error::Limit);
+    }
+    dotted_tree(&mut s, &st, &fonts, ty, &t, &p, &o)?;
+    s.sound()?;
+    Ok(s)
+}
+
+/// How many nodes the fullest level has.
+fn fullest(p: &Plan) -> Result<usize, Error>
+    uses alloc
+{
+    let mut counts = filled(p.deepest +% 1, 0usize)?;
+    let mut most: usize = 0;
+    for i in 0..p.depths.len() {
+        let d = p.depths[i];
+        if d < counts.len() {
+            counts[d] = counts[d] +% 1;
+            if counts[d] > most {
+                most = counts[d];
+            }
+        }
+    }
+    Ok(most)
+}
+
+fn box_widths(out: &mut Vec<f64>, labels: &[Label], more: f64, least: f64) -> Result<(), Error>
+    uses alloc
+{
+    for i in 0..labels.len() {
+        push(&mut out, max(labels[i].width + more, least))?;
+    }
+    Ok(())
+}
+
+/// Draw the nodes as boxes if they have room, and tell whether they had.
+fn boxed_tree(
+    s: &mut Sheet,
+    st: &Stage,
+    fonts: &[Loaded],
+    ty: Type,
+    t: &Tree,
+    p: &Plan,
+    o: &TreeOptions,
+    small: bool,
+) -> Result<bool, Error>
+    uses alloc
+{
+    let across = match o.way {
+        Way::Across => true,
+        _ => false,
+    };
+    let high = 1.8 * ty.size;
+    let area = st.area;
+    let room = if across { area.top - area.bottom } else { area.right - area.left };
+    // No box is narrower than it is high, so this many never fit.
+    if (fullest(&p)? as% f64) * high > room {
+        return Ok(false);
+    }
+    let names = names_of(&fonts, ty, &t, 16.0 * ty.size)?;
+    let mut wides: Vec<f64> = vec_new();
+    box_widths(&mut wides, &names.labels, 0.9 * ty.size, high)?;
+    let found = boxes(&p, area, &wides, high, 0.55 * ty.size, across)?;
+    match found {
+        None => Ok(false),
+        Some(m) => {
+            extend(&mut s.cut, &names.cut)?;
+            if small {
+                note_named(&mut s.reduced, &names.labels)?;
+            }
+            box_links(&mut s, &t.parents, &p, &m, &wides, high, across, &o)?;
+            paint_boxes(&mut s, &st, &t, &p, &m.points, &wides, high, &names.labels, &o)?;
+            Ok(true)
+        }
+    }
+}
+
+/// Add the numbers of the nodes with a name.
+fn note_named(out: &mut Vec<usize>, labels: &[Label]) -> Result<(), Error>
+    uses alloc
+{
+    for i in 0..labels.len() {
+        if !is_empty(&labels[i]) {
+            push(&mut out, i)?;
+        }
+    }
+    Ok(())
+}
+
+/// The place where the links to the children of each level begin: behind the widest box of the level.
+fn ends_of(p: &Plan, points: &[Point], wides: &[f64]) -> Result<Vec<f64>, Error>
+    uses alloc
+{
+    let mut out = filled(p.deepest +% 1, 0.0 - 1e9)?;
+    for i in 0..points.len() {
+        let d = index(&p.depths, i);
+        if d < out.len() {
+            out[d] = max(out[d], points[i].x + 0.5 * at(&wides, i));
+        }
+    }
+    Ok(out)
+}
+
+fn box_links(
+    s: &mut Sheet,
+    parents: &[usize],
+    p: &Plan,
+    m: &Spread,
+    wides: &[f64],
+    high: f64,
+    across: bool,
+    o: &TreeOptions,
+) -> Result<(), Error>
+    uses alloc
+{
+    let mut path = Path::new();
+    let ends = ends_of(&p, &m.points, &wides)?;
+    for i in 0..m.points.len() {
+        if i > 0 {
+            box_link(&mut path, &ends, &p, &m.points, &wides, index(&parents, i), i, high, across);
+        }
+    }
+    s.scene.draw(&path, stroke(o.theme.quiet, 1.2 * o.theme.axis));
+    Ok(())
+}
+
+fn box_link(
+    path: &mut Path,
+    ends: &[f64],
+    p: &Plan,
+    points: &[Point],
+    wides: &[f64],
+    parent: usize,
+    i: usize,
+    high: f64,
+    across: bool,
+)
+    uses alloc
+{
+    let a = place(&points, parent);
+    let b = place(&points, i);
+    if across {
+        // Level as far as the widest box of the level reaches.
+        let x = a.x + 0.5 * at(&wides, parent);
+        let turn = max(at(&ends, index(&p.depths, parent)), x);
+        path.move_to(x, a.y);
+        if turn > x {
+            path.line_to(turn, a.y);
+        }
+        wave(&mut path, point(turn, a.y), point(b.x - 0.5 * at(&wides, i), b.y), false);
+    } else {
+        path.move_to(a.x, a.y - 0.5 * high);
+        wave(&mut path, point(a.x, a.y - 0.5 * high), point(b.x, b.y + 0.5 * high), true);
+    }
+}
+
+fn paint_boxes(
+    s: &mut Sheet,
+    st: &Stage,
+    t: &Tree,
+    p: &Plan,
+    points: &[Point],
+    wides: &[f64],
+    high: f64,
+    labels: &[Label],
+    o: &TreeOptions,
+) -> Result<(), Error>
+    uses alloc
+{
+    for i in 0..points.len() {
+        let c = points[i];
+        let w = 0.5 * at(&wides, i);
+        let r = Rect {
+            left: c.x - w,
+            bottom: c.y - 0.5 * high,
+            right: c.x + w,
+            top: c.y + 0.5 * high,
+        };
+        let color = node_color(&st.paint, &t, &p, &o.theme, i);
+        let mut path = Path::new();
+        rounded(&mut path, r, 0.18 * high);
+        s.scene.draw(&path, ml_paint::fill(color));
+        if i < labels.len() {
+            let spot = level_spot(c.x, c.y, Anchor::Center, Baseline::Middle);
+            s.write(Role::Name, i, &labels[i], spot, on_color(&o.theme, color))?;
+        }
+    }
+    Ok(())
+}

@@ -1,0 +1,574 @@
+use ml_buffer::Buffer;
+use ml_error::Error;
+
+/// A writer of JSON (RFC 8259). It puts the commas, the line breaks and the escapes, and the
+/// caller names the parts in order:
+///
+///     let mut j = Json::new();
+///     j.object();
+///     j.name("rows");
+///     j.whole(1000);
+///     j.close();
+///     let bytes = j.finish()?;
+///
+/// Numbers have the shortest digits that read back as the same binary64 number. JSON has no NaN
+/// and no infinity, so both are written as `null`.
+pub struct Json {
+    pub out: Buffer,
+    /// How many objects and arrays are open, at most 60, and one bit for each of them, the lowest
+    /// for the innermost: 1 for an object.
+    pub deep: u32,
+    pub kinds: u64,
+    /// Whether something stands before the next item in what is open.
+    pub follows: bool,
+    /// Whether the last thing written was a name.
+    pub named: bool,
+    /// Whether something was opened too deep.
+    pub lost: bool,
+}
+
+impl Json {
+    pub fn new() -> Json
+        ensures result.out.data.len() == 0 && result.deep == 0;
+
+    /// Open an object, whose items are names with values.
+    pub fn object(&mut self)
+        uses alloc
+        ensures self.out.data.len() >= old(self).out.data.len();
+
+    /// Open an array.
+    pub fn array(&mut self)
+        uses alloc
+        ensures self.out.data.len() >= old(self).out.data.len();
+
+    /// Close the object or array that was opened last. Nothing happens when none is open.
+    pub fn close(&mut self)
+        uses alloc
+        ensures self.out.data.len() >= old(self).out.data.len();
+
+    /// The name of the next value of an object.
+    pub fn name(&mut self, name: &[u8])
+        uses alloc
+        ensures self.out.data.len() >= old(self).out.data.len();
+
+    /// A text. Each byte that is not part of a UTF-8 character becomes U+FFFD.
+    pub fn text(&mut self, s: &[u8])
+        uses alloc
+        ensures self.out.data.len() >= old(self).out.data.len();
+
+    pub fn whole(&mut self, n: usize)
+        uses alloc
+        ensures self.out.data.len() >= old(self).out.data.len();
+
+    pub fn flag(&mut self, yes: bool)
+        uses alloc
+        ensures self.out.data.len() >= old(self).out.data.len();
+
+    pub fn nothing(&mut self)
+        uses alloc
+        ensures self.out.data.len() >= old(self).out.data.len();
+
+    pub fn real(&mut self, x: f64)
+        uses alloc;
+
+    // A name and its value in one call.
+
+    pub fn text_of(&mut self, name: &[u8], s: &[u8])
+        uses alloc
+        ensures self.out.data.len() >= old(self).out.data.len();
+
+    pub fn whole_of(&mut self, name: &[u8], n: usize)
+        uses alloc
+        ensures self.out.data.len() >= old(self).out.data.len();
+
+    pub fn flag_of(&mut self, name: &[u8], yes: bool)
+        uses alloc
+        ensures self.out.data.len() >= old(self).out.data.len();
+
+    pub fn real_of(&mut self, name: &[u8], x: f64)
+        uses alloc;
+
+    /// An array of numbers on one line.
+    pub fn reals_of(&mut self, name: &[u8], xs: &[f64])
+        uses alloc;
+
+    pub fn wholes_of(&mut self, name: &[u8], ns: &[usize])
+        uses alloc
+        ensures self.out.data.len() >= old(self).out.data.len();
+
+    /// The bytes with a line feed at the end. `Error::Shape` when something is still open,
+    /// `Error::Limit` when more than 60 things were open, and `Error::Memory` when an append was
+    /// refused.
+    pub fn finish(self) -> Result<Vec<u8>, Error>
+        uses alloc
+        ensures self.deep > 0 ==> is_err(result);
+}
+
+example Json::new() == Json {
+    out: Buffer { data: [], full: false },
+    deep: 0,
+    kinds: 0,
+    follows: false,
+    named: false,
+    lost: false,
+};
+example Json::new() != Json {
+    out: Buffer { data: [65], full: false },
+    deep: 0,
+    kinds: 0,
+    follows: false,
+    named: false,
+    lost: false,
+};
+example Json::object(
+    Json {
+        out: Buffer { data: [], full: false },
+        deep: 0,
+        kinds: 0,
+        follows: false,
+        named: false,
+        lost: false,
+    } => Json {
+        out: Buffer { data: [123], full: false },
+        deep: 1,
+        kinds: 1,
+        follows: false,
+        named: false,
+        lost: false,
+    },
+);
+example Json::object(
+    Json {
+        out: Buffer { data: [65], full: false },
+        deep: 0,
+        kinds: 0,
+        follows: false,
+        named: false,
+        lost: false,
+    } => Json {
+        out: Buffer { data: [], full: false },
+        deep: 0,
+        kinds: 0,
+        follows: false,
+        named: false,
+        lost: false,
+    },
+) forbids ();
+example Json::array(
+    Json {
+        out: Buffer { data: [], full: false },
+        deep: 0,
+        kinds: 0,
+        follows: false,
+        named: false,
+        lost: false,
+    } => Json {
+        out: Buffer { data: [91], full: false },
+        deep: 1,
+        kinds: 0,
+        follows: false,
+        named: false,
+        lost: false,
+    },
+);
+example Json::array(
+    Json {
+        out: Buffer { data: [65], full: false },
+        deep: 0,
+        kinds: 0,
+        follows: false,
+        named: false,
+        lost: false,
+    } => Json {
+        out: Buffer { data: [], full: false },
+        deep: 0,
+        kinds: 0,
+        follows: false,
+        named: false,
+        lost: false,
+    },
+) forbids ();
+example Json::close(
+    Json {
+        out: Buffer { data: [], full: false },
+        deep: 1,
+        kinds: 1,
+        follows: false,
+        named: false,
+        lost: false,
+    } => Json {
+        out: Buffer { data: [125], full: false },
+        deep: 0,
+        kinds: 0,
+        follows: true,
+        named: false,
+        lost: false,
+    },
+);
+example Json::close(
+    Json {
+        out: Buffer { data: [65], full: false },
+        deep: 0,
+        kinds: 0,
+        follows: false,
+        named: false,
+        lost: false,
+    } => Json {
+        out: Buffer { data: [], full: false },
+        deep: 0,
+        kinds: 0,
+        follows: false,
+        named: false,
+        lost: false,
+    },
+) forbids ();
+example Json::name(
+    Json {
+        out: Buffer { data: [], full: false },
+        deep: 0,
+        kinds: 0,
+        follows: false,
+        named: false,
+        lost: false,
+    } => Json {
+        out: Buffer { data: [34, 65, 34, 58, 32], full: false },
+        deep: 0,
+        kinds: 0,
+        follows: true,
+        named: true,
+        lost: false,
+    },
+    "A",
+);
+example Json::name(
+    Json {
+        out: Buffer { data: [65], full: false },
+        deep: 0,
+        kinds: 0,
+        follows: false,
+        named: false,
+        lost: false,
+    } => Json {
+        out: Buffer { data: [], full: false },
+        deep: 0,
+        kinds: 0,
+        follows: false,
+        named: false,
+        lost: false,
+    },
+    "A",
+) forbids ();
+example Json::text(
+    Json {
+        out: Buffer { data: [], full: false },
+        deep: 0,
+        kinds: 0,
+        follows: false,
+        named: false,
+        lost: false,
+    } => Json {
+        out: Buffer { data: [34, 65, 34], full: false },
+        deep: 0,
+        kinds: 0,
+        follows: true,
+        named: false,
+        lost: false,
+    },
+    "A",
+);
+example Json::text(
+    Json {
+        out: Buffer { data: [65], full: false },
+        deep: 0,
+        kinds: 0,
+        follows: false,
+        named: false,
+        lost: false,
+    } => Json {
+        out: Buffer { data: [], full: false },
+        deep: 0,
+        kinds: 0,
+        follows: false,
+        named: false,
+        lost: false,
+    },
+    "A",
+) forbids ();
+example Json::whole(
+    Json {
+        out: Buffer { data: [], full: false },
+        deep: 0,
+        kinds: 0,
+        follows: false,
+        named: false,
+        lost: false,
+    } => Json {
+        out: Buffer { data: [55], full: false },
+        deep: 0,
+        kinds: 0,
+        follows: true,
+        named: false,
+        lost: false,
+    },
+    7,
+);
+example Json::whole(
+    Json {
+        out: Buffer { data: [65], full: false },
+        deep: 0,
+        kinds: 0,
+        follows: false,
+        named: false,
+        lost: false,
+    } => Json {
+        out: Buffer { data: [], full: false },
+        deep: 0,
+        kinds: 0,
+        follows: false,
+        named: false,
+        lost: false,
+    },
+    7,
+) forbids ();
+example Json::flag(
+    Json {
+        out: Buffer { data: [], full: false },
+        deep: 0,
+        kinds: 0,
+        follows: false,
+        named: false,
+        lost: false,
+    } => Json {
+        out: Buffer { data: [116, 114, 117, 101], full: false },
+        deep: 0,
+        kinds: 0,
+        follows: true,
+        named: false,
+        lost: false,
+    },
+    true,
+);
+example Json::flag(
+    Json {
+        out: Buffer { data: [65], full: false },
+        deep: 0,
+        kinds: 0,
+        follows: false,
+        named: false,
+        lost: false,
+    } => Json {
+        out: Buffer { data: [], full: false },
+        deep: 0,
+        kinds: 0,
+        follows: false,
+        named: false,
+        lost: false,
+    },
+    true,
+) forbids ();
+example Json::nothing(
+    Json {
+        out: Buffer { data: [], full: false },
+        deep: 0,
+        kinds: 0,
+        follows: false,
+        named: false,
+        lost: false,
+    } => Json {
+        out: Buffer { data: [110, 117, 108, 108], full: false },
+        deep: 0,
+        kinds: 0,
+        follows: true,
+        named: false,
+        lost: false,
+    },
+);
+example Json::nothing(
+    Json {
+        out: Buffer { data: [65], full: false },
+        deep: 0,
+        kinds: 0,
+        follows: false,
+        named: false,
+        lost: false,
+    } => Json {
+        out: Buffer { data: [], full: false },
+        deep: 0,
+        kinds: 0,
+        follows: false,
+        named: false,
+        lost: false,
+    },
+) forbids ();
+example Json::text_of(
+    Json {
+        out: Buffer { data: [], full: false },
+        deep: 0,
+        kinds: 0,
+        follows: false,
+        named: false,
+        lost: false,
+    } => Json {
+        out: Buffer { data: [34, 65, 34, 58, 32, 34, 66, 34], full: false },
+        deep: 0,
+        kinds: 0,
+        follows: true,
+        named: false,
+        lost: false,
+    },
+    "A",
+    "B",
+);
+example Json::text_of(
+    Json {
+        out: Buffer { data: [65], full: false },
+        deep: 0,
+        kinds: 0,
+        follows: false,
+        named: false,
+        lost: false,
+    } => Json {
+        out: Buffer { data: [], full: false },
+        deep: 0,
+        kinds: 0,
+        follows: false,
+        named: false,
+        lost: false,
+    },
+    "A",
+    "B",
+) forbids ();
+example Json::whole_of(
+    Json {
+        out: Buffer { data: [], full: false },
+        deep: 0,
+        kinds: 0,
+        follows: false,
+        named: false,
+        lost: false,
+    } => Json {
+        out: Buffer { data: [34, 65, 34, 58, 32, 55], full: false },
+        deep: 0,
+        kinds: 0,
+        follows: true,
+        named: false,
+        lost: false,
+    },
+    "A",
+    7,
+);
+example Json::whole_of(
+    Json {
+        out: Buffer { data: [65], full: false },
+        deep: 0,
+        kinds: 0,
+        follows: false,
+        named: false,
+        lost: false,
+    } => Json {
+        out: Buffer { data: [], full: false },
+        deep: 0,
+        kinds: 0,
+        follows: false,
+        named: false,
+        lost: false,
+    },
+    "A",
+    7,
+) forbids ();
+example Json::flag_of(
+    Json {
+        out: Buffer { data: [], full: false },
+        deep: 0,
+        kinds: 0,
+        follows: false,
+        named: false,
+        lost: false,
+    } => Json {
+        out: Buffer { data: [34, 65, 34, 58, 32, 102, 97, 108, 115, 101], full: false },
+        deep: 0,
+        kinds: 0,
+        follows: true,
+        named: false,
+        lost: false,
+    },
+    "A",
+    false,
+);
+example Json::flag_of(
+    Json {
+        out: Buffer { data: [65], full: false },
+        deep: 0,
+        kinds: 0,
+        follows: false,
+        named: false,
+        lost: false,
+    } => Json {
+        out: Buffer { data: [], full: false },
+        deep: 0,
+        kinds: 0,
+        follows: false,
+        named: false,
+        lost: false,
+    },
+    "A",
+    false,
+) forbids ();
+example Json::wholes_of(
+    Json {
+        out: Buffer { data: [], full: false },
+        deep: 0,
+        kinds: 0,
+        follows: false,
+        named: false,
+        lost: false,
+    } => Json {
+        out: Buffer { data: [34, 65, 34, 58, 32, 91, 55, 93], full: false },
+        deep: 0,
+        kinds: 0,
+        follows: true,
+        named: false,
+        lost: false,
+    },
+    "A",
+    [7],
+);
+example Json::wholes_of(
+    Json {
+        out: Buffer { data: [65], full: false },
+        deep: 0,
+        kinds: 0,
+        follows: false,
+        named: false,
+        lost: false,
+    } => Json {
+        out: Buffer { data: [], full: false },
+        deep: 0,
+        kinds: 0,
+        follows: false,
+        named: false,
+        lost: false,
+    },
+    "A",
+    [7],
+) forbids ();
+example Json::finish(
+    Json {
+        out: Buffer { data: [], full: false },
+        deep: 0,
+        kinds: 0,
+        follows: false,
+        named: false,
+        lost: false,
+    },
+) == Ok([10]);
+example Json::finish(
+    Json {
+        out: Buffer { data: [], full: false },
+        deep: 1,
+        kinds: 1,
+        follows: false,
+        named: false,
+        lost: false,
+    },
+) != Ok([10]);

@@ -1,0 +1,747 @@
+use ml_text::{equal, is_digit, is_letter, lower};
+use ml_unicode::{first_invalid, put, scalar, width};
+
+/// The byte at `i`, or 0.
+fn at(s: &[u8], i: usize) -> u8 {
+    if i < s.len() { s[i] } else { 0 }
+}
+
+/// The bytes at `at`, or none.
+fn inner(s: &[u8], at: Span) -> Span
+    ensures result.start <= result.end && result.end <= s.len()
+{
+    if at.start <= at.end && at.end <= s.len() { at } else { Span { start: 0, end: 0 } }
+}
+
+/// Whether `word` stands at `i`.
+fn stands(s: &[u8], i: usize, word: &[u8]) -> bool {
+    for k in 0..word.len() {
+        if at(&s, i +% k) != word[k] {
+            return false;
+        }
+    }
+    i <= s.len()
+}
+
+/// The first position from `from` on at which `word` stands, or `s.len()`.
+fn seek(s: &[u8], from: usize, word: &[u8]) -> usize
+    ensures from <= s.len() ==> from <= result && result <= s.len()
+{
+    if from > s.len() {
+        return from;
+    }
+    for i in from..s.len() {
+        if word.len() > 0 && s[i] == word[0] && stands(&s, i, &word) {
+            return i;
+        }
+    }
+    s.len()
+}
+
+fn is_blank(b: u8) -> bool {
+    b == 32 || b == 10 || b == 13 || b == 9
+}
+
+/// The first position at or after `from` without a space.
+fn past_blank(s: &[u8], from: usize) -> usize
+    ensures from <= s.len() ==> from <= result && result <= s.len()
+    ensures from > s.len() ==> result == from
+{
+    if from > s.len() {
+        return from;
+    }
+    for i in from..s.len() {
+        if !is_blank(s[i]) {
+            return i;
+        }
+    }
+    s.len()
+}
+
+/// Whether a byte can stand in a name. Characters beyond ASCII are all allowed.
+fn is_name(b: u8) -> bool {
+    is_letter(b) || is_digit(b) || b == 95 || b == 58 || b == 45 || b == 46 || b >= 128
+}
+
+/// The end of the name at `from`, or `from` when none starts there.
+fn past_name(s: &[u8], from: usize) -> usize
+    ensures from <= s.len() ==> from <= result && result <= s.len()
+    ensures from > s.len() ==> result == from
+{
+    if from >= s.len() {
+        return from;
+    }
+    let b: u8 = s[from];
+    if !is_name(b) || is_digit(b) || b == 45 || b == 46 {
+        return from;
+    }
+    for i in from..s.len() {
+        if !is_name(s[i]) {
+            return i;
+        }
+    }
+    s.len()
+}
+
+fn fresh(from: usize) -> Walk
+    ensures result.at == from && !result.stuck
+{
+    Walk {
+        start: from,
+        end: from,
+        name: Span { start: 0, end: 0 },
+        plain: false,
+        literal: false,
+        stuck: false,
+        wrong: Wrong::Nothing,
+        place: 0,
+        at: from,
+        depth: 0,
+        starts: [0; 64],
+        ends: [0; 64],
+        empty: false,
+        begun: false,
+    }
+}
+
+fn fault(w: &mut Walk, wrong: Wrong, place: usize) -> Event {
+    w.stuck = true;
+    w.wrong = wrong;
+    w.place = place;
+    w.at = place;
+    Event::Fault
+}
+
+/// The first control character that XML does not allow, or U+FFFE or U+FFFF, or `s.len()`.
+fn first_control(s: &[u8]) -> usize {
+    for i in 0..s.len() {
+        if s[i] < 32 && !is_blank(s[i]) {
+            return i;
+        }
+        if s[i] == 239 && at(&s, i +% 1) == 191 && at(&s, i +% 2) >= 190 {
+            return i;
+        }
+    }
+    s.len()
+}
+
+pub fn walk(s: &[u8]) -> Walk {
+    if s.len() == 0 {
+        return fresh(0);
+    }
+    let mark: usize = if at(&s, 0) == 239 && at(&s, 1) == 187 && at(&s, 2) == 191 { 3 } else { 0 };
+    let mut w = fresh(mark);
+    if at(&s, 0) >= 254 || at(&s, 0) == 0 || at(&s, 1) == 0 {
+        let _e = fault(&mut w, Wrong::Encoding, 0);
+        return w;
+    }
+    let bad: usize = first_invalid(&s, 0);
+    let control: usize = first_control(&s);
+    let first: usize = if bad < control { bad } else { control };
+    if first < s.len() {
+        let _e = fault(&mut w, Wrong::Character, first);
+        return w;
+    }
+    if stands(&s, mark, "<?xml") && is_blank(at(&s, mark +% 5)) {
+        declared(&mut w, &s, mark +% 5);
+    }
+    w
+}
+
+/// Read the declaration, whose attributes begin at `from`: a version, then perhaps an encoding, and
+/// then perhaps whether the text stands alone.
+fn declared(w: &mut Walk, s: &[u8], from: usize) {
+    let version = attribute_at(&s, from);
+    let value = inner(&s, version.value);
+    if !has_name(&s, &version, "version") || !is_plain(&s[value.start..value.end]) {
+        let _e = fault(
+            &mut w,
+            if version.next == 0 { version.wrong } else { Wrong::Tag },
+            version.place,
+        );
+        return;
+    }
+    let mut a = attribute_at(&s, version.next);
+    if has_name(&s, &a, "encoding") {
+        let name = inner(&s, a.value);
+        if !is_utf8(&s[name.start..name.end]) {
+            let _e = fault(&mut w, Wrong::Encoding, a.place);
+            return;
+        }
+        a = attribute_at(&s, a.next);
+    }
+    if has_name(&s, &a, "standalone") {
+        let alone = inner(&s, a.value);
+        if !equal(&s[alone.start..alone.end], "yes") && !equal(&s[alone.start..alone.end], "no") {
+            let _e = fault(&mut w, Wrong::Tag, a.place);
+            return;
+        }
+        a = attribute_at(&s, a.next);
+    }
+    if a.next == 0 || a.name.start != a.name.end || !stands(&s, a.next, "?>") {
+        let _e = fault(&mut w, if a.next == 0 { a.wrong } else { Wrong::Tag }, a.place);
+        return;
+    }
+    w.at = a.next +% 2;
+}
+
+/// Whether an attribute was found and has this name.
+fn has_name(s: &[u8], a: &Found, name: &[u8]) -> bool {
+    let own = inner(&s, a.name);
+    a.next != 0 && equal(&s[own.start..own.end], &name)
+}
+
+/// Whether a version has only letters, digits, points, hyphens and low lines, and at least one.
+fn is_plain(version: &[u8]) -> bool {
+    for i in 0..version.len() {
+        if version[i] >= 128 || version[i] == 58 || !is_name(version[i]) {
+            return false;
+        }
+    }
+    version.len() > 0
+}
+
+/// Whether the name of an encoding is one whose texts are UTF-8.
+fn is_utf8(name: &[u8]) -> bool {
+    same_letters(&name, "utf-8") || same_letters(&name, "us-ascii")
+}
+
+fn same_letters(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    for i in 0..a.len() {
+        if i < b.len() && lower(a[i]) != b[i] {
+            return false;
+        }
+    }
+    true
+}
+
+/// The end of a comment or a processing instruction at `i`, `i` when none begins there,
+/// `s.len() + 1` for one that never ends and `s.len() + 2` for one that is written wrongly.
+fn past_note(s: &[u8], i: usize) -> usize {
+    if stands(&s, i, "<!--") {
+        // Two hyphens stand only at the end of a comment.
+        let end: usize = seek(&s, i +% 4, "--");
+        if end +% 2 >= s.len() {
+            return s.len() +% 1;
+        }
+        return if s[end +% 2] == 62 { end +% 3 } else { s.len() +% 2 };
+    }
+    if stands(&s, i, "<?") {
+        let name = Span { start: i +% 2, end: past_name(&s, i +% 2) };
+        let own = inner(&s, name);
+        let divided: bool = is_blank(at(&s, name.end)) || stands(&s, name.end, "?>");
+        if own.start == own.end || !divided || same_letters(&s[own.start..own.end], "xml") {
+            return if name.end >= s.len() { s.len() +% 1 } else { s.len() +% 2 };
+        }
+        let end: usize = seek(&s, name.end, "?>");
+        return if end >= s.len() { s.len() +% 1 } else { end +% 2 };
+    }
+    i
+}
+
+pub fn next(w: &mut Walk, s: &[u8]) -> Event {
+    if w.stuck {
+        return Event::Fault;
+    }
+    if w.empty {
+        return closed(&mut w);
+    }
+    for _i in 0..s.len() +% 1 {
+        let i: usize = w.at;
+        if i >= s.len() {
+            break;
+        }
+        if s[i] != 60 {
+            if w.depth > 0 {
+                return text(&mut w, &s, i);
+            }
+            let k: usize = past_blank(&s, i);
+            if k < s.len() && s[k] != 60 {
+                return fault(&mut w, Wrong::Outside, k);
+            }
+            w.at = k;
+        } else {
+            let end: usize = past_note(&s, i);
+            if end > s.len() +% 1 {
+                return fault(&mut w, Wrong::Tag, i);
+            }
+            if end > s.len() {
+                return fault(&mut w, Wrong::Ends, s.len());
+            }
+            if end == i {
+                return tag(&mut w, &s, i);
+            }
+            w.at = end;
+        }
+    }
+    let end: usize = s.len();
+    if w.depth > 0 || !w.begun {
+        return fault(&mut w, Wrong::Ends, end);
+    }
+    w.start = end;
+    w.end = end;
+    Event::End
+}
+
+/// The innermost element ends.
+fn closed(w: &mut Walk) -> Event {
+    w.empty = false;
+    w.depth = if w.depth > 0 { w.depth - 1 } else { 0 };
+    Event::Close
+}
+
+/// Text from `i` to the next tag.
+fn text(w: &mut Walk, s: &[u8], i: usize) -> Event
+    requires i < s.len()
+{
+    let mut plain = true;
+    let mut k: usize = i;
+    while k < s.len()
+        invariant i <= k && k <= s.len()
+        decreases s.len() - k
+    {
+        let b: u8 = s[k];
+        if b == 60 {
+            break;
+        }
+        if b == 38 {
+            if entity(&s, k).width == 0 {
+                return fault(&mut w, Wrong::Entity, k);
+            }
+            plain = false;
+        } else if b == 13 {
+            plain = false;
+        } else if b == 93 && stands(&s, k, "]]>") {
+            return fault(&mut w, Wrong::Tag, k);
+        }
+        k = k + 1;
+    }
+    if k >= s.len() {
+        return fault(&mut w, Wrong::Ends, s.len());
+    }
+    w.start = i;
+    w.end = k;
+    w.at = k;
+    w.plain = plain;
+    w.literal = false;
+    Event::Text
+}
+
+/// The character of an entity and how many bytes it takes, or a width of 0.
+#[derive(Copy)]
+struct Entity {
+    character: u32,
+    width: usize,
+}
+
+fn entity(s: &[u8], i: usize) -> Entity {
+    if stands(&s, i, "&lt;") {
+        return Entity { character: 60, width: 4 };
+    }
+    if stands(&s, i, "&gt;") {
+        return Entity { character: 62, width: 4 };
+    }
+    if stands(&s, i, "&amp;") {
+        return Entity { character: 38, width: 5 };
+    }
+    if stands(&s, i, "&quot;") {
+        return Entity { character: 34, width: 6 };
+    }
+    if stands(&s, i, "&apos;") {
+        return Entity { character: 39, width: 6 };
+    }
+    if stands(&s, i, "&#x") {
+        return numbered(&s, i, 3, 16);
+    }
+    if stands(&s, i, "&#") {
+        return numbered(&s, i, 2, 10);
+    }
+    Entity { character: 0, width: 0 }
+}
+
+/// The value of a digit, or 16.
+fn digit(b: u8) -> u32
+    ensures result <= 16
+{
+    if b >= 48 && b <= 57 {
+        return (b - 48) as u32;
+    }
+    if b >= 97 && b <= 102 {
+        return (b - 87) as u32;
+    }
+    if b >= 65 && b <= 70 { (b - 55) as u32 } else { 16 }
+}
+
+/// Whether XML allows a character.
+fn is_character(c: u32) -> bool {
+    c == 9
+        || c == 10
+        || c == 13
+        || c >= 32 && c < 0xd800
+        || c >= 0xe000 && c < 0xfffe
+        || c >= 0x10000 && c < 0x110000
+}
+
+/// An entity by number, whose digits begin `skip` bytes behind `i`.
+fn numbered(s: &[u8], i: usize, skip: usize, base: u32) -> Entity {
+    let mut c: u32 = 0;
+    for k in 0..12usize {
+        let b: u8 = at(&s, i +% skip +% k);
+        if b == 59 {
+            if k > 0 && is_character(c) {
+                return Entity { character: c, width: skip +% k +% 1 };
+            }
+            break;
+        }
+        let d: u32 = digit(b);
+        if d >= base || c > 0x110000 {
+            break;
+        }
+        c = c *% base +% d;
+    }
+    Entity { character: 0, width: 0 }
+}
+
+/// A tag or a `CDATA` section at `i`.
+fn tag(w: &mut Walk, s: &[u8], i: usize) -> Event {
+    if at(&s, i +% 1) == 47 {
+        return end_tag(&mut w, &s, i);
+    }
+    if at(&s, i +% 1) == 33 {
+        if stands(&s, i, "<!DOCTYPE") {
+            return fault(&mut w, Wrong::Doctype, i);
+        }
+        if !stands(&s, i, "<![CDATA[") || w.depth == 0 {
+            return fault(&mut w, Wrong::Tag, i);
+        }
+        let end: usize = seek(&s, i +% 9, "]]>");
+        if end >= s.len() {
+            return fault(&mut w, Wrong::Ends, s.len());
+        }
+        w.start = i +% 9;
+        w.end = end;
+        w.at = end +% 3;
+        w.plain = seek(&s, i +% 9, "\r") >= end;
+        w.literal = true;
+        return Event::Text;
+    }
+    start_tag(&mut w, &s, i)
+}
+
+fn end_tag(w: &mut Walk, s: &[u8], i: usize) -> Event {
+    let name = Span { start: i +% 2, end: past_name(&s, i +% 2) };
+    let last: usize = past_blank(&s, name.end);
+    if last >= s.len() {
+        return fault(&mut w, Wrong::Ends, s.len());
+    }
+    if name.end == name.start || s[last] != 62 {
+        return fault(&mut w, Wrong::Tag, i);
+    }
+    if w.depth == 0 || w.depth > 64 {
+        return fault(&mut w, Wrong::Close, i);
+    }
+    let k: usize = w.depth - 1;
+    let open = inner(&s, Span { start: w.starts[k], end: w.ends[k] });
+    let own = inner(&s, name);
+    if !equal(&s[open.start..open.end], &s[own.start..own.end]) {
+        return fault(&mut w, Wrong::Close, i);
+    }
+    w.name = name;
+    w.start = i;
+    w.end = last +% 1;
+    w.at = last +% 1;
+    closed(&mut w)
+}
+
+/// Where the attribute behind `from` is. `next` is the position behind it, or 0 for a fault, whose
+/// position is `place` then. There is none when `name` is empty.
+#[derive(Copy)]
+struct Found {
+    name: Span,
+    value: Span,
+    next: usize,
+    wrong: Wrong,
+    place: usize,
+}
+
+fn no_attribute(next: usize, wrong: Wrong, place: usize) -> Found {
+    Found {
+        name: Span { start: 0, end: 0 },
+        value: Span { start: 0, end: 0 },
+        next: next,
+        wrong: wrong,
+        place: place,
+    }
+}
+
+fn attribute_at(s: &[u8], from: usize) -> Found {
+    let i: usize = past_blank(&s, from);
+    let end: usize = past_name(&s, i);
+    if i >= s.len() {
+        return no_attribute(0, Wrong::Ends, s.len());
+    }
+    if end == i {
+        return no_attribute(i, Wrong::Nothing, i);
+    }
+    if i == from {
+        // Nothing divides it from what is before.
+        return no_attribute(0, Wrong::Attribute, i);
+    }
+    let equals: usize = past_blank(&s, end);
+    if at(&s, equals) != 61 {
+        return no_attribute(0, if equals >= s.len() { Wrong::Ends } else { Wrong::Attribute }, i);
+    }
+    let quote: usize = past_blank(&s, equals +% 1);
+    let q: u8 = at(&s, quote);
+    if q != 34 && q != 39 {
+        return no_attribute(0, if quote >= s.len() { Wrong::Ends } else { Wrong::Attribute }, i);
+    }
+    let mut k: usize = quote +% 1;
+    while k < s.len()
+        decreases s.len() - k
+    {
+        let b: u8 = s[k];
+        if b == q {
+            return Found {
+                name: Span { start: i, end: end },
+                value: Span { start: quote +% 1, end: k },
+                next: k + 1,
+                wrong: Wrong::Nothing,
+                place: i,
+            };
+        }
+        if b == 60 {
+            return no_attribute(0, Wrong::Attribute, k);
+        }
+        if b == 38 && entity(&s, k).width == 0 {
+            return no_attribute(0, Wrong::Entity, k);
+        }
+        k = k + 1;
+    }
+    no_attribute(0, Wrong::Ends, s.len())
+}
+
+/// Whether an attribute from `from` to before `to` has the same name as the one at `name`.
+fn has_before(s: &[u8], from: usize, name: Span) -> bool {
+    let own = inner(&s, name);
+    let mut k: usize = from;
+    for _i in 0..s.len() {
+        let a = attribute_at(&s, k);
+        if a.next == 0 || a.name.start >= name.start || a.name.start == a.name.end {
+            return false;
+        }
+        let b = inner(&s, a.name);
+        if equal(&s[b.start..b.end], &s[own.start..own.end]) {
+            return true;
+        }
+        k = a.next;
+    }
+    false
+}
+
+/// The most attributes of an element. Their names are compared with one another.
+const MOST: usize = 256;
+
+fn start_tag(w: &mut Walk, s: &[u8], i: usize) -> Event {
+    let name = Span { start: i +% 1, end: past_name(&s, i +% 1) };
+    if name.start >= s.len() {
+        return fault(&mut w, Wrong::Ends, s.len());
+    }
+    if name.end == name.start {
+        return fault(&mut w, Wrong::Tag, i);
+    }
+    let mut k: usize = name.end;
+    for n in 0..MOST +% 1 {
+        let a = attribute_at(&s, k);
+        if a.next == 0 {
+            return fault(&mut w, a.wrong, a.place);
+        }
+        k = a.next;
+        if a.name.start == a.name.end {
+            break;
+        }
+        if n >= MOST || n > 0 && has_before(&s, name.end, a.name) {
+            return fault(&mut w, Wrong::Attribute, a.name.start);
+        }
+    }
+    let empty = at(&s, k) == 47;
+    let last: usize = if empty { k +% 1 } else { k };
+    if last >= s.len() {
+        return fault(&mut w, Wrong::Ends, s.len());
+    }
+    if s[last] != 62 {
+        return fault(&mut w, Wrong::Tag, i);
+    }
+    opened(&mut w, i, last +% 1, name, empty)
+}
+
+fn opened(w: &mut Walk, i: usize, end: usize, name: Span, empty: bool) -> Event {
+    if w.depth == 0 && w.begun {
+        return fault(&mut w, Wrong::Outside, i);
+    }
+    if w.depth >= 64 {
+        return fault(&mut w, Wrong::Deep, i);
+    }
+    let k: usize = w.depth;
+    w.starts[k] = name.start;
+    w.ends[k] = name.end;
+    w.depth = k + 1;
+    w.begun = true;
+    w.name = name;
+    w.start = i;
+    w.end = end;
+    w.at = end;
+    w.empty = empty;
+    Event::Open
+}
+
+pub fn local(s: &[u8], name: Span) -> Span {
+    let whole = inner(&s, name);
+    for i in whole.start..whole.end {
+        if s[i] == 58 {
+            return Span { start: i + 1, end: whole.end };
+        }
+    }
+    whole
+}
+
+pub fn is_named(w: &Walk, s: &[u8], name: &[u8]) -> bool {
+    let own = local(&s, w.name);
+    equal(&s[own.start..own.end], &name)
+}
+
+pub fn attribute(w: &Walk, s: &[u8], name: &[u8]) -> Option<Span> {
+    let mut k: usize = w.name.end;
+    for _i in 0..MOST {
+        if k >= w.end {
+            return None;
+        }
+        let a = attribute_at(&s, k);
+        if a.next == 0 || a.name.start == a.name.end {
+            return None;
+        }
+        let own = inner(&s, a.name);
+        if equal(&s[own.start..own.end], &name) {
+            let value = inner(&s, a.value);
+            return if value.end < s.len() { Some(value) } else { None };
+        }
+        k = a.next;
+    }
+    None
+}
+
+pub fn put_text(b: &mut Buffer, s: &[u8], at: Span) {
+    put_meaning(&mut b, &s, at, true);
+}
+
+pub fn put_piece(b: &mut Buffer, s: &[u8], w: &Walk) {
+    let at = inner(&s, Span { start: w.start, end: w.end });
+    put_meaning(&mut b, &s, at, !w.literal);
+}
+
+/// Append a text with its line ends replaced, and its entities where there are some.
+fn put_meaning(b: &mut Buffer, s: &[u8], at: Span, entities: bool)
+    uses alloc
+    requires at.start <= at.end && at.end <= s.len()
+    ensures b.data.len() >= old(b).data.len()
+{
+    let mut i: usize = at.start;
+    let mut kept: usize = at.start;
+    while i < at.end
+        invariant kept <= i && i <= at.end && b.data.len() >= old(b).data.len()
+        decreases at.end - i
+    {
+        let c: u8 = s[i];
+        if c == 38 && entities || c == 13 {
+            b.text(&s[kept..i]);
+            let n: usize = put_changed(&mut b, &s, i);
+            i = i + (if n == 0 || n > at.end - i { 1 } else { n });
+            kept = i;
+        } else {
+            i = i + 1;
+        }
+    }
+    b.text(&s[kept..at.end]);
+}
+
+/// Append what the entity or the carriage return at `i` stands for. The result is its width.
+fn put_changed(b: &mut Buffer, s: &[u8], i: usize) -> usize
+    uses alloc
+    ensures b.data.len() >= old(b).data.len()
+{
+    if i < s.len() && s[i] == 13 {
+        b.byte(10);
+        return if i + 1 < s.len() && s[i + 1] == 10 { 2 } else { 1 };
+    }
+    let e = entity(&s, i);
+    if e.width > 0 {
+        put(&mut b, e.character);
+    }
+    e.width
+}
+
+pub fn put_escaped(b: &mut Buffer, s: &[u8]) {
+    let mut i: usize = 0;
+    let mut kept: usize = 0;
+    while i < s.len()
+        invariant kept <= i && i <= s.len() && b.data.len() >= old(b).data.len()
+        decreases s.len() - i
+    {
+        let c: u8 = s[i];
+        if c >= 32 && c < 128 && c != 38 && c != 60 && c != 62 && c != 34 {
+            i = i + 1;
+        } else {
+            let n: usize = width(&s, i);
+            if c >= 128 && n > 0 && is_character(scalar(&s, i)) {
+                i = i + n;
+            } else {
+                b.text(&s[kept..i]);
+                put_entity(&mut b, c);
+                i = i + (if n == 0 { 1 } else { n });
+                kept = i;
+            }
+        }
+    }
+    b.text(&s[kept..s.len()]);
+}
+
+/// Append a byte that cannot stand for itself.
+fn put_entity(b: &mut Buffer, c: u8)
+    uses alloc
+    ensures b.data.len() >= old(b).data.len()
+{
+    if c == 38 {
+        b.text("&amp;");
+    } else if c == 60 {
+        b.text("&lt;");
+    } else if c == 62 {
+        b.text("&gt;");
+    } else if c == 34 {
+        b.text("&quot;");
+    } else if is_blank(c) {
+        b.text("&#");
+        b.uint(c as u64);
+        b.byte(59);
+    } else {
+        put(&mut b, 0xfffd);
+    }
+}
+
+pub fn describe(b: &mut Buffer, wrong: Wrong) {
+    match wrong {
+        Wrong::Nothing => {}
+        Wrong::Ends => b.text("the XML ends too early"),
+        Wrong::Character => b.text("a character that XML cannot hold, or bytes that are not UTF-8"),
+        Wrong::Encoding => b.text("the XML is not in UTF-8"),
+        Wrong::Doctype => b.text("a document type declaration, which is refused"),
+        Wrong::Tag => b.text("a tag that is written wrongly"),
+        Wrong::Attribute => b.text("an attribute that is written wrongly or stands twice"),
+        Wrong::Entity => b.text("an entity that is not known"),
+        Wrong::Close => b.text("an end tag that fits no open element"),
+        Wrong::Deep => b.text("elements are nested too deeply"),
+        Wrong::Outside => b.text("something stands outside of the outermost element"),
+    }
+}

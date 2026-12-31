@@ -1,0 +1,141 @@
+use learn_failure::{closed, join, plain, refuse};
+use ml_files::{argument, read_file, write_file};
+use ml_text::{Span, split};
+
+/// Argument `i` of the program, empty if there is none.
+fn given(i: usize) -> Vec<u8>
+    uses env, alloc
+{
+    match argument(i) {
+        Ok(v) => v,
+        Err(_) => vec_new(),
+    }
+}
+
+impl Answers for NoCases {
+    fn answer(&mut self, line: &[u8], out: &mut Buffer) -> Result<bool, Failure>
+        uses io, alloc
+    {
+        Ok(false)
+    }
+}
+
+/// The file `name` as a path in the directory `d`.
+fn inside(d: &[u8], name: &[u8]) -> Result<Vec<u8>, Failure>
+    uses alloc
+{
+    let mut path: Vec<u8> = vec_new();
+    join(&mut path, &d)?;
+    join(&mut path, &name)?;
+    Ok(path)
+}
+
+/// The position of `=` in a line, or its length.
+fn inputs(line: &[u8]) -> usize
+    ensures result <= line.len()
+{
+    ml_text::find(&line, 61, 0)
+}
+
+/// Append the inputs of a case and what the port computes for them.
+fn case<T: Answers>(r: &mut Report, line: &[u8], answers: &mut T, out: &mut Buffer) -> Result<
+    (),
+    Failure,
+>
+    uses io, alloc
+{
+    if line.len() == 0 {
+        return Ok(());
+    }
+    let n: usize = inputs(&line);
+    out.text(&line[0..n]);
+    out.byte(61);
+    let known = answers.answer(&line, &mut out)?;
+    if !known {
+        r.expect("a known case", false);
+    }
+    out.byte(10);
+    Ok(())
+}
+
+fn nth_case<T: Answers>(
+    r: &mut Report,
+    text: &[u8],
+    lines: &[Span],
+    i: usize,
+    answers: &mut T,
+    out: &mut Buffer,
+) -> Result<(), Failure>
+    uses io, alloc
+{
+    if i < lines.len() && lines[i].start < lines[i].end && lines[i].end <= text.len() {
+        return case(&mut r, &text[lines[i].start..lines[i].end], &mut answers, &mut out);
+    }
+    Ok(())
+}
+
+/// Answer the cases of a file, and write the answers to another one.
+fn replay_file<T: Answers>(r: &mut Report, from: &[u8], to: &[u8], answers: &mut T) -> Result<
+    (),
+    Failure,
+>
+    uses io, fs, alloc
+{
+    let text = match read_file(&from) {
+        Ok(t) => t,
+        Err(e) => {
+            return Err(plain(e));
+        }
+    };
+    let lines = match split(&text, 10) {
+        Ok(v) => v,
+        Err(e) => {
+            return Err(plain(e));
+        }
+    };
+    let mut out = Buffer::new();
+    for i in 0..lines.len() {
+        nth_case(&mut r, &text, &lines, i, &mut answers, &mut out)?;
+    }
+    let made = closed(out)?;
+    let wrote = write_file(&to, &made);
+    match wrote {
+        Ok(_) => Ok(()),
+        Err(e) => Err(plain(e)),
+    }
+}
+
+pub fn without(i: usize) -> bool {
+    if i >= 4096 {
+        return true;
+    }
+    let named = given(i);
+    named.len() == 0
+}
+
+pub fn replay<T: Answers>(r: &mut Report, name: &[u8], answers: &mut T) -> Result<(), Failure> {
+    if name.len() == 0 {
+        return Err(refuse(Error::Domain, "no file name"));
+    }
+    let directory = given(1);
+    if directory.len() == 0 {
+        return Ok(());
+    }
+    let to = inside(&directory, &name)?;
+    let named = given(2);
+    if named.len() > 0 {
+        return replay_file(&mut r, &named, &to, &mut answers);
+    }
+    let recorded = inside(&directory, "/../../cases")?;
+    let from = inside(&recorded, &name)?;
+    replay_file(&mut r, &from, &to, &mut answers)
+}
+
+pub fn conclude(r: &mut Report, done: &Result<(), Failure>) -> u8 {
+    if let Err(f) = done {
+        r.expect("the tests run to their end", false);
+        print_bytes(&f.text);
+        println();
+    }
+    r.finish()
+}

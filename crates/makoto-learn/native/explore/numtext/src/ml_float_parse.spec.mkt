@@ -1,0 +1,65 @@
+use ml_error::Error;
+
+/// A number read from the middle of a text. `end` is the position after its last byte.
+#[derive(Copy)]
+pub struct Parsed {
+    pub bits: u64,
+    pub end: usize,
+}
+
+/// Read the longest number that starts at `from`, and return the binary64 value nearest to
+/// it, ties to even.
+///
+/// A number is an optional `+` or `-`, then digits with at most one point among, before or
+/// after them, then optionally `e` or `E`, an optional sign and digits. An `e` that no
+/// digits follow is not part of the number. The words `inf`, `infinity` and `nan` in any mix
+/// of cases are numbers too, also with a sign. Spaces, separators of thousands and hexadecimal
+/// digits are not read.
+///
+/// The result is correctly rounded for any number of digits and any exponent. Values beyond
+/// the range give an infinity, and values below half of the least subnormal a zero, with the
+/// sign of the text. Without a number at `from` the result is `Error::Format` with the
+/// position where a digit was expected.
+pub fn parse_float_at(s: &[u8], from: usize) -> Result<Parsed, Error>
+    requires from <= s.len()
+    ensures match result {
+        Ok(p) => from < p.end && p.end <= s.len(),
+        Err(_) => true,
+    };
+
+example parse_float_at([120, 49, 46, 53, 44], 1) == Ok(Parsed { bits: 0x3ff8000000000000, end: 4 });
+example parse_float_at([49, 46, 53, 44], 0) != Ok(Parsed { bits: 0x3ff8000000000000, end: 5 });
+
+/// The number that the whole of `s` spells, by the rules of `parse_float_at`. A byte that is
+/// not part of it is `Error::Format` with its position.
+pub fn parse_float(s: &[u8]) -> Result<u64, Error>
+    ensures s.len() == 0 ==> is_err(result);
+
+example parse_float([49, 46, 53]) == Ok(0x3ff8000000000000);
+example parse_float([]) != Ok(0);
+
+/// What a whole text looks like. An `Integer` has a sign and digits only and fits. `Large`
+/// holds the nearest binary64 value of an integer that does not fit, and `Float` that of any
+/// other number, the words included.
+#[derive(Copy)]
+pub enum Token {
+    Integer(i64),
+    Large(u64),
+    Float(u64),
+}
+
+/// Read the whole of `s` as an integer if it is spelled as one, and as a number by the rules
+/// of `parse_float` otherwise. Leading zeros are allowed, so a code such as `007` gives 7.
+pub fn parse_token(s: &[u8]) -> Result<Token, Error>
+    ensures s.len() == 0 ==> is_err(result);
+
+example parse_token([45, 55]) == Ok(Token::Integer(-7));
+example parse_token([]) != Ok(Token::Integer(0));
+
+/// The binary64 number nearest to `digits × 10^exponent`, ties to even.
+pub fn from_decimal(digits: u64, exponent: i64) -> u64
+    ensures digits == 0 ==> result == 0
+    ensures digits > 0 && exponent > 308 ==> result == 0x7ff0000000000000;
+
+example from_decimal(15, -1) == 0x3ff8000000000000;
+example from_decimal(1, 309) != 0;

@@ -1,0 +1,80 @@
+use learn_failure::Failure;
+use learn_graph::Graph;
+use learn_graph_layer::Layer;
+
+/// The part of a graph that can reach its root, for the search.
+///
+/// Training evaluates the same observation thousands of times. Number the
+/// vertices once, in breadth-first order backwards from the queried root.
+/// Each successive layer needs a shorter prefix of that order. In particular
+/// a disconnected component incurs no per-candidate work.
+pub struct Neighborhood {
+    /// The values of the vertices in that order, the root first.
+    pub initial: Vec<u8>,
+    /// The senders of vertex `i` are `senders[offsets[i]..offsets[i + 1]]`. The last ring has
+    /// no entry, since no layer updates it.
+    pub offsets: Vec<usize>,
+    pub senders: Vec<usize>,
+    /// The number of vertices within each distance of the root.
+    pub through: [usize; 9],
+}
+
+/// The states of a root under some layers.
+pub struct Walk {
+    /// The input and the state after each layer.
+    pub roots: Vec<i64>,
+    /// The final state, and the sum of the states of the root's direct senders.
+    pub own: u8,
+    pub incoming: i32,
+}
+
+impl Neighborhood {
+    /// Number the vertices within `max_hops` steps of the root. For an invalid graph the error
+    /// is `Error::Domain`.
+    pub fn new(graph: &Graph, max_hops: usize) -> Result<Neighborhood, Failure>
+        uses alloc
+        ensures graph.root >= graph.nodes.len() ==> is_err(result);
+
+    /// Run some layers, at most the `max_hops` of `new`. The storage must hold a state for each
+    /// vertex, or the error is `Error::Shape`. Its contents are overwritten.
+    pub fn evaluate(&self, layers: &[Layer], state: &mut [u8], next: &mut [u8]) -> Result<
+        Walk,
+        Failure,
+    >
+        uses alloc
+        ensures state.len() < self.initial.len() || self.initial.len() == 0 ==> is_err(result);
+}
+
+example Neighborhood::new(Graph { nodes: [5], edges: [], root: 0 }, 1) == Ok(
+    Neighborhood {
+        initial: [5],
+        offsets: [0, 0],
+        senders: [],
+        through: [1, 1, 0, 0, 0, 0, 0, 0, 0],
+    },
+);
+example Neighborhood::new(Graph { nodes: [5], edges: [], root: 1 }, 1) != Ok(
+    Neighborhood { initial: [], offsets: [], senders: [], through: [0, 0, 0, 0, 0, 0, 0, 0, 0] },
+);
+example Neighborhood::evaluate(
+    Neighborhood {
+        initial: [5],
+        offsets: [0, 0],
+        senders: [],
+        through: [1, 1, 0, 0, 0, 0, 0, 0, 0],
+    },
+    [],
+    [0] => [5],
+    [0] => [0],
+) == Ok(Walk { roots: [5], own: 5, incoming: 0 });
+example Neighborhood::evaluate(
+    Neighborhood {
+        initial: [5],
+        offsets: [0, 0],
+        senders: [],
+        through: [1, 1, 0, 0, 0, 0, 0, 0, 0],
+    },
+    [],
+    [] => [],
+    [0] => [0],
+) != Ok(Walk { roots: [5], own: 5, incoming: 0 });

@@ -1,0 +1,143 @@
+use learn_minimize_big_shared::Halt;
+use learn_minimize_big_solve::Solution;
+
+/// `size` linear equations: second derivatives and the slope to cancel. `cells` holds the
+/// coefficients row by row. An index outside the system reads as 0 and writes nothing.
+pub struct System {
+    pub size: usize,
+    pub cells: Vec<BigInt>,
+    pub right: Vec<BigInt>,
+}
+
+/// `n` equations of zeros.
+pub fn system(n: usize) -> Result<System, Halt>
+    uses alloc
+    ensures match result {
+        Ok(s) => s.size == n && s.right.len() == n,
+        Err(_) => true,
+    };
+
+example system(1) == Ok(System { size: 1, cells: [0], right: [0] });
+example system(1) != Ok(System { size: 1, cells: [0], right: [] });
+
+/// The coefficient of unknown `j` in equation `i`.
+pub fn cell(s: &System, i: usize, j: usize) -> BigInt
+    ensures i >= s.size ==> result == 0;
+
+example cell(System { size: 2, cells: [1, 2, 3, 4], right: [0, 0] }, 1, 0) == 3;
+example cell(System { size: 2, cells: [1, 2, 3, 4], right: [0, 0] }, 2, 0) != 3;
+
+/// Write one coefficient.
+pub fn place_cell(s: &mut System, i: usize, j: usize, x: BigInt)
+    ensures s.size == old(s).size && s.right@ == old(s).right@;
+
+example place_cell(
+    System { size: 1, cells: [1], right: [0] } => System { size: 1, cells: [7], right: [0] },
+    0,
+    0,
+    7,
+);
+example place_cell(
+    System { size: 1, cells: [1], right: [0] } => System { size: 1, cells: [7], right: [7] },
+    0,
+    0,
+    7,
+) forbids ();
+
+/// Write the coefficients of both unknowns in each other's equation.
+pub fn couple(s: &mut System, i: usize, j: usize, x: BigInt)
+    ensures s.size == old(s).size && s.right@ == old(s).right@;
+
+example couple(
+    System { size: 2, cells: [1, 2, 3, 4], right: [0, 0] } => System {
+        size: 2,
+        cells: [1, 9, 9, 4],
+        right: [0, 0],
+    },
+    0,
+    1,
+    9,
+);
+example couple(
+    System { size: 2, cells: [1, 2, 3, 4], right: [0, 0] } => System {
+        size: 2,
+        cells: [1, 9, 9, 4],
+        right: [0, 9],
+    },
+    0,
+    1,
+    9,
+) forbids ();
+
+/// Multiply the coefficients of equation `i` by `factor`.
+pub fn stretch(s: &mut System, i: usize, factor: BigInt)
+    ensures s.size == old(s).size && s.right@ == old(s).right@;
+
+example stretch(
+    System { size: 1, cells: [2], right: [5] } => System { size: 1, cells: [6], right: [5] },
+    0,
+    3,
+);
+example stretch(
+    System { size: 1, cells: [2], right: [5] } => System { size: 1, cells: [6], right: [15] },
+    0,
+    3,
+) forbids ();
+
+/// Write the right side of equation `i`.
+pub fn demand(s: &mut System, i: usize, x: BigInt)
+    ensures s.size == old(s).size && s.cells@ == old(s).cells@;
+
+example demand(
+    System { size: 1, cells: [2], right: [5] } => System { size: 1, cells: [2], right: [8] },
+    0,
+    8,
+);
+example demand(
+    System { size: 1, cells: [2], right: [5] } => System { size: 1, cells: [8], right: [8] },
+    0,
+    8,
+) forbids ();
+
+/// Multiply every right side by `2^k`, so that the solution counts fractions.
+pub fn refine(s: &mut System, k: u64)
+    ensures s.size == old(s).size && s.cells@ == old(s).cells@;
+
+example refine(
+    System { size: 1, cells: [2], right: [5] } => System { size: 1, cells: [2], right: [20] },
+    2,
+);
+example refine(
+    System { size: 1, cells: [2], right: [5] } => System { size: 1, cells: [8], right: [20] },
+    2,
+) forbids ();
+
+/// `solve::positive` for the system. A failure when its parts do not match.
+pub fn exact(s: &System) -> Result<Option<Solution>, Halt>
+    uses alloc
+    ensures s.cells.len() == 0 && s.right.len() > 0 ==> is_err(result);
+
+example exact(System { size: 1, cells: [2], right: [6] }) == Ok(Some(Solution { x: [6], det: 2 }));
+example exact(System { size: 1, cells: [], right: [6] }) != Ok(Some(Solution { x: [6], det: 2 }));
+
+/// `solve::nearest` for the system.
+pub fn near(s: &System, definite: bool) -> Result<Option<Vec<BigInt>>, Halt>
+    uses alloc
+    ensures match result {
+        Ok(Some(x)) => x.len() == s.right.len(),
+        _ => true,
+    };
+
+example near(System { size: 1, cells: [2], right: [6] }, true) == Ok(Some([3]));
+example near(System { size: 1, cells: [2], right: [6] }, true) != Ok(Some([]));
+
+/// `solve::damped` for the system.
+pub fn soften(s: &System) -> Result<Option<Vec<BigInt>>, Halt>
+    uses alloc
+    ensures match result {
+        Ok(Some(x)) => x.len() == s.right.len(),
+        _ => true,
+    };
+
+example soften(System { size: 1, cells: [-1], right: [9] }) == Ok(Some([5]));
+example soften(System { size: 1, cells: [-1], right: [9] }) != Ok(Some([]));

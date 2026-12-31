@@ -1,0 +1,84 @@
+use ml_error::Error;
+use ml_sum::Pair;
+use ml_survival_sample::Sample;
+use ml_survival_weighting::Weighting;
+
+/// Observed and expected events in groups, for `ml_survival_compare`.
+
+/// The sums over all event times and strata. Lists have a number for each level, and tables a row
+/// and a column for each.
+pub struct Tally {
+    pub levels: usize,
+    /// The observations of each level, with their weights as counts.
+    pub sizes: Vec<u64>,
+    /// The events of each level.
+    pub events: Vec<u64>,
+    /// The sum of `d m / n` for the number `m` of the level at risk.
+    pub expected: Vec<Pair>,
+    /// The scores are in the unit `2^unit` and the covariances in its square. The unit is 0 unless
+    /// all weights are below 2^-200.
+    pub unit: i32,
+    /// The sum of `w (e - d m / n)` for the events `e` of the level and the weight `w`.
+    pub score: Vec<Pair>,
+    /// The covariance of the scores by rows, given all numbers at risk:
+    /// the sum of `w^2 d (n - d) / (n - 1) (m / n) ([same level] - m' / n)`.
+    pub covariance: Vec<Pair>,
+    /// Two levels have the same number when they were at risk together at a time that counts, or
+    /// are linked by others that were. Scores add up to 0 within each such part, and only levels
+    /// of one part can be compared.
+    pub part: Vec<usize>,
+}
+
+/// The parts of `t` belong together.
+pub spec fn tallied(t: Tally) -> bool {
+    t.sizes.len() == t.levels
+        && t.events.len() == t.levels
+        && t.expected.len() == t.levels
+        && t.score.len() == t.levels
+        && t.covariance.len() == t.levels * t.levels
+        && t.part.len() == t.levels
+}
+
+pub fn is_tallied(t: &Tally) -> bool
+    ensures result ==> tallied(t);
+
+/// Go through the times of each stratum. `strata` has a number for each row, equal for rows of the
+/// same stratum, or is empty.
+///
+/// `Error::Shape` when the lengths differ. `Error::Domain` for a code beyond `levels`, for a weight
+/// that is not a whole number and for exponents that are negative or above 1000. `Error::Limit`
+/// when the weights add up to 2^53 or more.
+///
+/// A time whose weight is below 2^-400, in the unit of the scores, is left out of the scores and
+/// covariances. `Error::Domain` unless the levels at risk at that time are also linked by times with
+/// weights of at least 2^-300, beside which it does not count. `Error::Domain` also when no weight is
+/// above `e^(-693147)`.
+pub fn tally(
+    s: &Sample,
+    codes: &[usize],
+    levels: usize,
+    strata: &[usize],
+    weighting: Weighting,
+) -> Result<Tally, Error>
+    uses alloc
+    ensures match result {
+        Ok(t) => t.levels == levels,
+        Err(_) => true,
+    };
+
+/// The same graph, cutoffs and units as tally. After admission, include
+/// small redundant links in the public comparison moments when their
+/// covariance can still be represented. Both the reported table and the
+/// test use these moments.
+pub fn comparison_tally(
+    s: &Sample,
+    codes: &[usize],
+    levels: usize,
+    strata: &[usize],
+    weighting: Weighting,
+) -> Result<Tally, Error>
+    uses alloc
+    ensures match result {
+        Ok(t) => t.levels == levels,
+        Err(_) => true,
+    };

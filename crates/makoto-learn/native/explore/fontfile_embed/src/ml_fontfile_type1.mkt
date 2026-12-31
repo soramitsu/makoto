@@ -1,0 +1,437 @@
+use ml_float_format::coordinate;
+use ml_path::Verb;
+use ml_sort::sort;
+use ml_vec::push;
+
+/// Operators of Type 1 charstrings.
+const VERTICAL_MOVE: u8 = 4;
+const LINE: u8 = 5;
+const LEVEL_LINE: u8 = 6;
+const UPRIGHT_LINE: u8 = 7;
+const CURVE: u8 = 8;
+const CLOSE: u8 = 9;
+const WIDTH: u8 = 13;
+const END: u8 = 14;
+const MOVE: u8 = 21;
+const LEVEL_MOVE: u8 = 22;
+
+/// The keys that the format prescribes for programs and for charstrings.
+const PROGRAM_KEY: u16 = 55665;
+const CHARSTRING_KEY: u16 = 4330;
+
+/// Append the bytes in the encryption of Type 1 fonts, behind four more that a reader drops.
+fn put_encrypted(b: &mut Buffer, data: &[u8], key: u16)
+    uses alloc
+{
+    let mut r = key;
+    for i in 0..4usize {
+        let c = (r / 256) as u8;
+        r = ((c as u16) +% r) *% 52845 +% 22719;
+        b.byte(c);
+    }
+    for i in 0..data.len() {
+        let c = data[i] ^ ((r / 256) as u8);
+        r = ((c as u16) +% r) *% 52845 +% 22719;
+        b.byte(c);
+    }
+}
+
+// Charstrings
+
+/// The steps of a unit that hold all coordinates: 1, 3 or 300.
+fn grid(p: &Path) -> i64
+    ensures result > 0
+{
+    let mut thirds = false;
+    for i in 0..p.points.len() {
+        let x = p.points[i].x;
+        let y = p.points[i].y;
+        if !near(x) || !near(y) {
+            if !near(3.0 * x) || !near(3.0 * y) {
+                return 300;
+            }
+            thirds = true;
+        }
+    }
+    if thirds { 3 } else { 1 }
+}
+
+fn near(x: f64) -> bool {
+    f64_abs(x - f64_floor(x + 0.5)) < 0.000001
+}
+
+fn put_whole(b: &mut Buffer, n: i64)
+    uses alloc
+{
+    if n >= -107 && n <= 107 {
+        b.byte((n + 139) as u8);
+    } else if n >= 108 && n <= 1131 {
+        b.byte((247 + (n - 108) / 256) as u8);
+        b.byte(((n - 108) % 256) as u8);
+    } else if n >= -1131 && n <= -108 {
+        b.byte((251 + (-n - 108) / 256) as u8);
+        b.byte(((-n - 108) % 256) as u8);
+    } else {
+        let bits = n as% u32;
+        b.byte(255);
+        b.byte((bits / 0x1000000) as u8);
+        b.byte((bits / 0x10000 % 256) as u8);
+        b.byte((bits / 0x100 % 256) as u8);
+        b.byte((bits % 256) as u8);
+    }
+}
+
+/// `n` steps of `1 / steps`.
+fn put_steps(b: &mut Buffer, n: i64, steps: i64)
+    uses alloc
+    requires steps > 0
+{
+    if n % steps == 0 {
+        put_whole(&mut b, n / steps);
+        return;
+    }
+    put_whole(&mut b, n);
+    put_whole(&mut b, steps);
+    b.byte(12);
+    b.byte(12);
+}
+
+/// A move or a line. The operators for level and upright steps take one number.
+fn put_step(b: &mut Buffer, dx: i64, dy: i64, steps: i64, line: bool)
+    uses alloc
+    requires steps > 0
+{
+    if dy == 0 {
+        put_steps(&mut b, dx, steps);
+        b.byte(if line { LEVEL_LINE } else { LEVEL_MOVE });
+    } else if dx == 0 {
+        put_steps(&mut b, dy, steps);
+        b.byte(if line { UPRIGHT_LINE } else { VERTICAL_MOVE });
+    } else {
+        put_steps(&mut b, dx, steps);
+        put_steps(&mut b, dy, steps);
+        b.byte(if line { LINE } else { MOVE });
+    }
+}
+
+pub fn add_charstring(b: &mut Buffer, p: &Path, width: u16) {
+    put_whole(&mut b, 0);
+    put_whole(&mut b, width as i64);
+    b.byte(WIDTH);
+    let steps = grid(&p);
+    let mut x: i64 = 0;
+    let mut y: i64 = 0;
+    let mut k: usize = 0;
+    for i in 0..p.verbs.len() {
+        let mut n: usize = 1;
+        let verb = p.verbs[i];
+        match verb {
+            Verb::Close => {
+                b.byte(CLOSE);
+                n = 0;
+            }
+            Verb::Curve => {
+                n = 3;
+            }
+            _ => {}
+        }
+        for j in 0..n {
+            if k < p.points.len() {
+                let u = f64_floor(p.points[k].x * (steps as% f64) + 0.5) as% i64;
+                let v = f64_floor(p.points[k].y * (steps as% f64) + 0.5) as% i64;
+                if n == 1 {
+                    put_step(&mut b, u -% x, v -% y, steps, verb == Verb::Line);
+                } else {
+                    put_steps(&mut b, u -% x, steps);
+                    put_steps(&mut b, v -% y, steps);
+                }
+                x = u;
+                y = v;
+            }
+            k = k +% 1;
+        }
+        if n == 3 {
+            b.byte(CURVE);
+        }
+    }
+    b.byte(END);
+}
+
+// Names
+
+/// The name of a glyph after its character, as the Adobe Glyph List prescribes for characters
+/// without a name of their own.
+fn put_glyph_name(b: &mut Buffer, i: usize, characters: &[u32])
+    uses alloc
+{
+    if i == 0 {
+        b.text(".notdef");
+        return;
+    }
+    let c = if i < characters.len() { characters[i] } else { 0 };
+    if c == 0 {
+        b.byte(103);
+        b.uint(i as% u64);
+    } else if c < 0x10000 {
+        b.text("uni");
+        put_hex(&mut b, c, 4);
+    } else {
+        b.byte(117);
+        put_hex(&mut b, c, if c < 0x100000 { 5 } else { 6 });
+    }
+}
+
+fn put_hex(b: &mut Buffer, x: u32, places: usize)
+    uses alloc
+{
+    let digits: [u32; 6] = [
+        x / 0x100000 % 16,
+        x / 0x10000 % 16,
+        x / 0x1000 % 16,
+        x / 0x100 % 16,
+        x / 16 % 16,
+        x % 16,
+    ];
+    for i in 0..6usize {
+        if i +% places >= 6 {
+            let d = (digits[i] % 16) as u8;
+            b.byte(if d < 10 { 48 + d } else { 55 + d });
+        }
+    }
+}
+
+/// Whether no character appears twice.
+fn distinct(characters: &[u32]) -> Result<bool, Error>
+    uses alloc
+{
+    let mut all: Vec<u64> = vec_new();
+    for i in 0..characters.len() {
+        if characters[i] != 0 {
+            push(&mut all, characters[i] as u64)?;
+        }
+    }
+    sort(&mut all)?;
+    Ok(rises(&all))
+}
+
+fn rises(all: &[u64]) -> bool {
+    for i in 0..all.len() {
+        if i > 0 && all[i] == all[i - 1] {
+            return false;
+        }
+    }
+    true
+}
+
+/// The codes 0 to 255 for the glyphs from `from` on.
+fn put_codes(b: &mut Buffer, from: usize, count: usize, characters: &[u32])
+    uses alloc
+{
+    b.text("/Encoding 256 array\n0 1 255 {1 index exch /.notdef put} for\n");
+    for code in 0..256usize {
+        let g = from +% code;
+        if g > 0 && g < count {
+            b.text("dup ");
+            b.uint(code as u64);
+            b.text(" /");
+            put_glyph_name(&mut b, g, &characters);
+            b.text(" put\n");
+        }
+    }
+}
+
+pub fn put_pages(b: &mut Buffer, s: &Subset, characters: &[u32]) -> Result<(), Error> {
+    if characters.len() != s.kept || s.kept > 65536 {
+        return Err(Error::Shape);
+    }
+    for page in 1..257usize {
+        let from = page * 256;
+        if from < s.kept {
+            b.byte(47);
+            b.text(&s.name);
+            b.byte(45);
+            b.uint(page as u64);
+            b.text(" /");
+            b.text(&s.name);
+            b.text(" findfont dup length dict begin\n");
+            b.text("{1 index /FID eq {pop pop} {def} ifelse} forall\n");
+            put_codes(&mut b, from, s.kept, &characters);
+            b.text("def\ncurrentdict end definefont pop\n");
+        }
+    }
+    Ok(())
+}
+
+// The program
+
+pub fn type1(s: &Subset, characters: &[u32]) -> Result<Vec<u8>, Error> {
+    if characters.len() != s.kept || s.kept > s.glyphs.len() {
+        return Err(Error::Shape);
+    }
+    let good = distinct(&characters)?;
+    if s.kept == 0 || !good || s.units == 0 {
+        return Err(Error::Domain);
+    }
+    let mut b = Buffer::new();
+    put_head(&mut b, &s, &characters)?;
+    let secret = private(&s, &characters)?;
+    let mut e = Buffer::new();
+    put_encrypted(&mut e, &secret, PROGRAM_KEY);
+    let bytes = e.finish()?;
+    put_lines(&mut b, &bytes);
+    // The decryption reads ahead. These zeros are for it.
+    for i in 0..8usize {
+        b.repeat(48, 64);
+        b.byte(10);
+    }
+    b.text("cleartomark\n");
+    b.finish()
+}
+
+/// The part in plain text.
+fn put_head(b: &mut Buffer, s: &Subset, characters: &[u32]) -> Result<(), Error>
+    uses alloc
+{
+    let m = s.measures;
+    b.text("%!PS-AdobeFont-1.0: ");
+    b.text(&s.name);
+    b.text(" 001.000\n11 dict begin\n");
+    b.text("/FontInfo 3 dict dup begin\n/version (001.000) readonly def\n/ItalicAngle ");
+    coordinate(&mut b, f64_to_bits((m.angle as f64) / 65536.0), 3);
+    b.text(" def\n/isFixedPitch ");
+    if m.fixed {
+        b.text("true");
+    } else {
+        b.text("false");
+    }
+    b.text(" def\nend readonly def\n/FontName /");
+    b.text(&s.name);
+    b.text(" def\n");
+    put_codes(&mut b, 0, s.kept, &characters);
+    b.text("readonly def\n/PaintType 0 def\n/FontType 1 def\n/FontMatrix [");
+    let scale = f64_to_bits(1.0 / (s.units as f64));
+    coordinate(&mut b, scale, 17);
+    b.text(" 0 0 ");
+    coordinate(&mut b, scale, 17);
+    b.text(" 0 0] readonly def\n/FontBBox {");
+    let sides: [i16; 4] = [m.left, m.bottom, m.right, m.top];
+    for i in 0..4usize {
+        b.sint(sides[i] as i64);
+        b.byte(32);
+    }
+    b.text("} readonly def\ncurrentdict end\ncurrentfile eexec\n");
+    Ok(())
+}
+
+/// The part that is encrypted.
+fn private(s: &Subset, characters: &[u32]) -> Result<Vec<u8>, Error>
+    uses alloc
+{
+    let mut b = Buffer::new();
+    b.text("dup /Private 8 dict dup begin\n");
+    b.text("/RD {string currentfile exch readstring pop} executeonly def\n");
+    b.text("/ND {noaccess def} executeonly def\n/NP {noaccess put} executeonly def\n");
+    b.text("/BlueValues [] def\n/MinFeature {16 16} ND\n/password 5839 def\n");
+    b.text("2 index /CharStrings ");
+    b.uint(s.kept as% u64);
+    b.text(" dict dup begin\n");
+    for i in 0..s.kept {
+        if i < s.shapes.len() && i < s.widths.len() {
+            let mut c = Buffer::new();
+            add_charstring(&mut c, &s.shapes[i], s.widths[i]);
+            let string = c.finish()?;
+            b.byte(47);
+            put_glyph_name(&mut b, i, &characters);
+            b.byte(32);
+            b.uint((string.len() as% u64) +% 4);
+            b.text(" RD ");
+            put_encrypted(&mut b, &string, CHARSTRING_KEY);
+            b.text(" ND\n");
+        }
+    }
+    b.text("end\nend\nreadonly put\nnoaccess put\n");
+    b.text("dup /FontName get exch definefont pop\nmark currentfile closefile\n");
+    b.finish()
+}
+
+/// The bytes as hexadecimal digits in lines.
+fn put_lines(b: &mut Buffer, data: &[u8])
+    uses alloc
+{
+    for i in 0..data.len() {
+        put_byte(&mut b, data[i]);
+        if i % 32 == 31 || i + 1 == data.len() {
+            b.byte(10);
+        }
+    }
+}
+
+fn put_byte(b: &mut Buffer, x: u8)
+    uses alloc
+{
+    let high = x / 16;
+    let low = x % 16;
+    b.byte(if high < 10 { 48 + high } else { 87 + high });
+    b.byte(if low < 10 { 48 + low } else { 87 + low });
+}
+
+pub fn put_line(
+    b: &mut Buffer,
+    s: &Subset,
+    glyphs: &[u16],
+    kerns: &[i16],
+    size: f64,
+    places: usize,
+) -> Result<(), Error> {
+    if glyphs.len() != kerns.len() || s.units == 0 {
+        return Err(Error::Shape);
+    }
+    // Glyphs of one page of codes share an operator.
+    let mut from: usize = 0;
+    for i in 0..glyphs.len() {
+        if (glyphs[i] as usize) >= s.kept {
+            return Err(Error::Domain);
+        }
+        let last = i + 1 == glyphs.len() || glyphs[i + 1] / 256 != glyphs[i] / 256;
+        if last && from <= i {
+            put_part(&mut b, &s, &glyphs[from..i + 1], &kerns[from..i + 1], size, places);
+            from = i + 1;
+        }
+    }
+    Ok(())
+}
+
+fn put_part(b: &mut Buffer, s: &Subset, glyphs: &[u16], kerns: &[i16], size: f64, places: usize)
+    uses alloc
+{
+    if glyphs.len() == 0 {
+        return;
+    }
+    b.byte(47);
+    b.text(&s.name);
+    if glyphs[0] >= 256 {
+        b.byte(45);
+        b.uint((glyphs[0] / 256) as u64);
+    }
+    b.byte(32);
+    coordinate(&mut b, f64_to_bits(size), places);
+    b.text(" selectfont\n<");
+    for i in 0..glyphs.len() {
+        if i > 0 && i % 64 == 0 {
+            b.byte(10);
+        }
+        put_byte(&mut b, (glyphs[i] % 256) as u8);
+    }
+    b.text("> [");
+    for i in 0..glyphs.len() {
+        let g = glyphs[i] as usize;
+        if g < s.widths.len() && i < kerns.len() {
+            let step = (s.widths[g] as i64) + (kerns[i] as i64);
+            if i > 0 {
+                b.byte(if i % 12 == 0 { 10 } else { 32 });
+            }
+            coordinate(&mut b, f64_to_bits((step as% f64) * size / (s.units as f64)), places);
+        }
+    }
+    b.text("] xshow\n");
+}

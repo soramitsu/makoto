@@ -124,6 +124,434 @@ Source obligations, package profiles and release pins are unchanged.
 The older specialized prime profile still relies on its written soundness
 arguments. The independent dependent proofs apply to the particular
 polynomials and products above. Support for general eta products remains open.
+## Self-hosted qualification on 30 December 2026
+
+The earlier development export at 14:37 JST contains 2,899 inputs from
+`cb5809ab0040339c18e39d29f84e77719dbe84097a16d3fa9750083c738659e8`
+with local edits. The SHA-256 of its file checksum list is
+`1ee93e5517b3905edaab433f64c84e98c398bd244ddf069af0450560362dc856`.
+Use this exact export to compare results. An updated checkout needs its
+own inventory and a fresh qualification.
+
+Two generations of the [Makoto compiler](../selfhost/src/compiler.mkt)
+matched in C and executable bytes. The [driver](../selfhost/tools/package.mkt)
+rebuilt itself byte for byte and the locked build reproduced the seed C.
+The executable had SHA-256
+`89fd1aa288c898f57a6731401caca5e4f7491c2f0473b1bf3b4a4970341c4b08`.
+These checks establish bootstrap reproducibility. Source verification,
+the standalone kit and a complete package release are separate gates.
+
+Run from a fresh export, keeping the toolchain fixed throughout the run.
+The bootstrap includes the source tests. The second invocation below
+allows the verifier checks to be repeated independently.
+
+```sh
+set -eu
+export PATH=/usr/bin:/bin
+sh selfhost/bootstrap.sh --snapshot
+gzip -dc selfhost/seed.c.gz | cmp - target/selfhost/makoto-seed.c
+sh selfhost/source-test.sh "$PWD/target/selfhost"
+sh selfhost/kit.sh
+```
+
+### Experimental source replay
+
+All seven acceptance examples were frozen and replayed with the same
+`makoto-seed-affine/7` toolkit. The source verifier executable had SHA-256
+`01df1ca769ebddf0bd7ef7ac6c1ae4be5007936bf412e258f08ab00760b23233`.
+Each proof was serialized and rechecked independently. Production repeated
+the same proof bytes. Verified C matched the ordinary locked build. Each
+local unsigned bundle reproduced its executable. The campaign rejected 77
+alterations to evidence, sources, locks and binaries.
+
+| Fixture | Verified | Open |
+| --- | ---: | ---: |
+| Codec | 86 | 0 |
+| Divrem | 51 | 0 |
+| Fill | 103 | 0 |
+| Ledger | 218 | 0 |
+| Mask | 17 | 0 |
+| Search | 101 | 0 |
+| Transfer | 75 | 0 |
+
+These 651 obligations use the experimental source translation. Compare
+the identity, class and order within a profile. Different translations
+have different proof families and goal counts. A separate Learn scalar
+package verified 53 obligations for the case fold and comparison functions.
+Both compiler modes ran its six boundary tests. Changing a boundary
+assertion trapped in both modes.
+
+The pinned Norito library and its SHA2 and SIMD UTF-8 dependencies came
+from Git archives at the [listed revisions](../libraries/export-sources.toml).
+The package driver verified all three tree digests. Both compiler modes
+ran 31 tests, and the checked build ran all 172 examples. Each source
+proof command returned 1 with no witness. A diagnostic-only build located
+the first failures at the result type of `open_entries`, the body of
+`rotate_right` and the `UTF8_HIGH` declaration. These are the first
+unsupported items. The remaining proof obligations are unmeasured.
+
+To reproduce from the source review archive, set `BIN` to the absolute
+path of the immutable tool directory. Use a new output path each time.
+This command checks every ordered identifier and goal digest and requires
+the current three library refusals. An improvement to a refusal needs
+its own verification.
+
+```sh
+shasum -a 256 -c SHA256SUMS
+sh audit.sh "$BIN" /tmp/makoto-source-replay-fresh
+```
+
+### Ordered compatibility results
+
+The earlier independent Kamotsu reference executable had SHA-256
+`6b4f13a90b49226ec3bb2dd5bc3c70f552c0ee2dd8ac28574fc9cdcd46afbefb`.
+It passed both signed release, verification and locked rebuild regressions
+and 38 other tests. Its ordered comparison rejected 150 changes to reports
+and 80 changes to basis inputs. The four groups include repeated sources.
+Keep the groups separate when comparing by obligation identifier.
+
+| Input | Matched rows | Open rows on that revision |
+| --- | ---: | ---: |
+| Seven acceptance fixtures | 317 | 0 |
+| First signed Norito | 2,747 | 0 |
+| Second signed Norito | 2,804 | 0 |
+| Export-pinned libraries/norito | 2,804 | 0 |
+
+The Learn review archive includes the ordered results and basis identities.
+Run these checks from its extracted directory.
+
+```sh
+shasum -a 256 -c SHA256SUMS
+cut -f1 evidence/ordered.tsv | LC_ALL=C sort | uniq -c
+awk -F '\t' 'NR==FNR {expected[$1]=$2; next}
+  {seen[$1]++; if (used[$1,$2]++ || !($1 in expected)) bad=1}
+  END {for (k in expected) if (seen[k] != expected[k]) bad=1; exit bad}' \
+  evidence/proof-bases.tsv evidence/ordered.tsv
+```
+
+These rows do not qualify a new proof interpretation. Replay each original
+proposition with the new verifier, require an empty assumption ledger and
+check rejected evidence before replacing a profile. The independent S1
+run has replayed SHA2, Norito, Router and Sorted. The remaining combined
+run and review of the twelve proposed audit corrections are still open.
+Keep the original axioms, proposition order and trusted pins.
+
+### Word operations in the separate experimental checker
+
+The earlier `makoto-seed-affine/7-word/10` translation handles typed
+unsigned shifts, OR and XOR, and compares checked subtraction with
+modular subtraction only after proving that underflow is impossible.
+Reusing a result in a sibling branch preserves the word bounds.
+Each use still needs its own operand and shift bounds. The verifier
+also recognizes a comparison of an inline sum of two named `usize`
+values with a third name. The widened temporary ranges from zero to
+twice the maximum word. Executable arithmetic still needs a separate
+machine bound. The checker for arithmetic and proof search remain
+separate. This proposal changes the trusted translation.
+
+The bounded pass precedes validation by the ordinary frontend.
+Neither proof nor C is emitted until both succeed. At depth 70 the
+frontend-first experiment exhausted its stack in an unoptimized build.
+The revised checker rejects the same input with exit 1 and no output.
+The regression suite includes direct and let-bound type mismatches,
+a false assertion across sibling branches and a false width claim.
+
+| Isolated declaration | Verified obligations |
+| --- | ---: |
+| SHA2 32-bit rotation | 43 |
+| SHA2 64-bit rotation | 43 |
+| SIMD UTF-8 byte comparison | 49 |
+| Norito `payload::fits` | 3 |
+| Norito `payload::unicode_scalar` | 1 |
+| Norito `payload::scalar_width` | 1 |
+| Norito `literal::digit` | 13 |
+| Norito `payload::varint_width` | 13 |
+| Norito `payload::groups` | 21 |
+
+The width model compares its integer parameter with one through eight
+word-sized literals. The application widens a named usize directly.
+A change to only the model or only the implementation leaves a goal
+open. A ninth literal exceeds the supported fragment.
+
+The digit rule applies to a pair of complete declarations. In the body
+the cast is before multiplication. In the model it is after. The checker
+requires both shifts to be defined with equal counts. The translator
+uses the fact that shifting the same unsigned 16-bit word by the same
+count and masking with 15 yields the same integer between 0 and 15.
+It checks both arms for any such integer, using the separate guards
+and both additions. This step is part of the trusted translation.
+It does not justify inlining a call to this function elsewhere.
+
+The [recursive group model](../selfhost/word-cases/varint/src/payload.spec.mkt)
+uses division by 128. The [width loop](../selfhost/word-cases/varint/src/payload.mkt)
+uses logical right shift by seven. The interpretation identifies both
+using the exact integer relation 128q ≤ x ≤ 128q + 127 on nonnegative
+inputs. The recursive branch needs a nonnegative quotient and a strict
+decrease on the full integer domain of the specification. The bounded
+result lemma grows the allowed input from 127 through nine successive
+limits up to the maximum unsigned 64-bit word. Each step checks the
+smaller domain before using the induction hypothesis. Loop entry and
+step each need all three original invariants. Exit uses the pre-step
+path with the false guard. This is a specific loop rule. Recurrence,
+induction, source correspondence and the interpretation of quotient
+are trusted. The linear verifier checks the resulting arithmetic.
+
+A combined package verifies 52 claims for the five Norito functions
+and their models. The 18-row package without the new loop and the
+34-row loop package overlap it exactly in scope. In all three packages
+the candidate refused each invalid single-byte numerical edit during
+verification and emission, 104 edits and 208 refusals. Multiplying a
+valid single negative constant row by nine still yields a valid
+contradiction. That edit is a positive control. A proof is accepted
+on its mathematical content, with source identity checked separately.
+
+Earlier private word profiles are unsuitable for release. An exported
+contract could name an imported model with the same spelling as a
+private proof model. The former lookup incorrectly used the call token
+as its own enclosing declaration. Word/9 accepted false exported digit,
+scalar width and base-128 contracts. Word/10 resolves arguments in the
+caller, a model body in its own declaration and the next clause back
+in the caller. A call from an attached contract uses its declaration.
+A loop whose model names resolve differently is unsupported.
+
+Fifteen independently compiled input streams cover exported, private,
+reversed, nested and attached cases. Seven valid programs produced
+65 verified rows in total and unchanged emitted C. The checker refused
+all eight false programs and all twelve attempts to reuse or rebind
+three earlier receipts. Four companion errors trapped only in checked
+mode. The ordinary compiler omits the separate companion checks.
+These counts are separate from the table.
+
+On word/10 all 135 rotation and mask positions
+rejected a changed weight row. Of 24 rotation changes, 20 left open
+claims and four were unsupported. Eleven one-sided mask changes left
+a goal open. Four simultaneous edits to the body and model and one
+unused constant change still proved agreement. An independent runtime
+comparison detected the four changes to behavior. The new checker
+preserved the original 135 identifiers, categories, digests and C.
+
+On the original eight packages all 704 ordered identities, categories,
+goal digests and emitted C matched. The header and proof base changed.
+The word/10 pinned library runs produced no certificate. The
+SHA2 and SIMD UTF-8 diagnostics name `compress` and `utf8_block`.
+The earlier diagnostic for Norito identified `open_entries`. The
+word/10 checker gives a general refusal on the full package.
+Do not add the 187 component claims to library coverage.
+Use the original verifiers for the two signed revisions.
+
+For reproduction, extract the source review with SHA-256
+`c67f57dc0e8d530cf0f566ede21677a1ff94fa2e71111c6de8c86d8717d8afcd`.
+Set REFERENCE to its review directory. Extract the separate word review
+with SHA-256
+`5b92cef6bcf729fca5726ca2384b9f2be08b1e424631ba7198318bbfd932c8eb`.
+Use the recorded tools in BIN and a fresh absolute WORK path. In the
+latter review directory run the following. The optional fourth argument
+for replay selects the recorded checker with SHA-256
+`5249bcc52f2436534f584edd163a9c116cb9cf3d48294f8d4ce6b4a28bf6b9bd`.
+Without that argument the script builds the checker from Makoto.
+
+```sh
+set -eu
+export PATH=/usr/bin:/bin
+shasum -a 256 -c SHA256SUMS
+sh replay.sh "$BIN" "$REFERENCE" "$WORK"
+for suite in exercise lanes norito width digit
+do
+  sh "$suite.sh" "$BIN" "$WORK/stage/selfhost/word-cases" "$WORK-$suite"
+done
+```
+
+Each runtime mode checked 202,748 rotation results including inverses
+and 13,107,264 lane comparisons across 1,638,408 calls. The first two
+Norito functions passed 21 boundary assertions. Each mode then tested
+65,538 widths and all 262,144 digit and position pairs. These comparisons
+check the generated programs separately from the proofs.
+
+
+### Prefix width and earlier obligations
+
+Word/11 first checks the entire loop and the induction on its model.
+The [short wrapper](../selfhost/word-cases/prefix/src/payload.mkt)
+selects either the width of the original argument or eight. The new
+rule checks the private callee in the same module, the binding of the
+model, the argument and the order of the declarations. Its true arm
+checks the two domains and uses the already proved postcondition on
+that argument. Its false arm uses neither call nor any true-arm
+hypotheses. The six claims depend on the translator correctly
+specializing that postcondition. The arithmetic checker alone cannot
+justify the specialization.
+
+The loop, model and wrapper together verified 40 claims. Adding the
+wrapper to the combined Norito example extended it from 52 to 58.
+All 52 previous identifiers matched after accounting for the source
+insertion and six new positions. Their goal digests and weights matched
+exactly. Both unsigned examples built, verified and rebuilt identically.
+In verification and emission, all 98 individual damaged row positions
+were refused. Verification rejected each changed executable. These
+checks cover overlapping examples. The twelve-package comparison uses
+only the 58-row package alongside the three rotation and mask examples
+and eight original packages. The total is 897, of which 193 are
+isolated component obligations. All 891 earlier obligations matched.
+
+The independent runtime comparison uses a threshold table for both
+selector values at 69,660 argument positions. In ordinary and checked
+modes, four valid and four unsupported but executable versions returned
+success. Fourteen deliberately false versions trapped in both modes.
+One incorrect argument list failed validation and both code generators.
+Unsupported syntax must leave its source proof open even when an
+execution agrees.
+
+Extract the source review with SHA-256
+`c67f57dc0e8d530cf0f566ede21677a1ff94fa2e71111c6de8c86d8717d8afcd`.
+Set REFERENCE to its review directory. Extract the separate prefix
+review with SHA-256
+`1fa4c0868f7c73cef8e6b2c36f8cf19ead47aa9effa3de889843c6c9e01e7aa0`.
+Use its review directory, the matching five executables in BIN and a
+fresh absolute WORK path. To rebuild from the locked checker sources
+and repeat the comparisons, run the following commands.
+
+```sh
+set -eu
+export PATH=/usr/bin:/bin
+shasum -a 256 -c SHA256SUMS
+nice -n 19 sh replay.sh "$BIN" "$REFERENCE" "$WORK"
+```
+
+A fourth argument may name the recorded word/11 checker with SHA-256
+`cab7b3682e2a6700788c761e7f9cbf5e3e644b5b02a20e25fbf3917ed39e222e`.
+This skips compilation of the checker. The input lock and the identities
+of the prepared source files are still checked. For a complete frozen
+checkout run the following with the newly built tools as well.
+
+```sh
+PATH=/usr/bin:/bin sh selfhost/source-test.sh "$PWD/target/selfhost"
+```
+
+The standalone checker and the compiler assembled with the Learn changes
+come from different source lists. Require the same source tests, combined
+release comparison and pinned package runs on the integrated build.
+
+### Layout selectors and exhaustive matches
+
+The word/13 development translation extends the same-module call
+check to the length selector in the Norito example. It checks the
+constructor set and every arm independently in the implementation
+and the companion. The model must resolve in its declaring scope.
+The full declaration lookup, enumeration and specialization remain
+trusted. Replaying the normalized equations does not prove that
+the original program selected the right model.
+
+The 11 new length_size obligations cover the prefix_width calls,
+domains and postconditions. The three array_stride equations each
+have a separate identity. The 72-row combined Norito example contains
+all 58 earlier claims. Account for the declaration insertions in
+the mapping between the old and new source positions. Compare each
+identifier, goal digest, translation and witness in order. All 897
+previous rows matched. The new total of 911 includes 704 earlier
+example obligations, 135 isolated rotation and mask obligations and
+the combined 72. The 51-row and 72-row unsigned releases overlap.
+Both rebuilt byte for byte. Verification and C emission each refused
+all 123 damaged row positions. Verification refused both changed
+executables.
+
+Of 22 source variants, nine verified, ten valid programs stayed open
+and three were invalid. Two compiler modes produced 22 successful
+executions and 16 expected traps in the independent runtime checks.
+The selector table covers 69,660 words for each of three layouts.
+A changed module companion may leave ordinary C unchanged. For the
+unknown constructor, validation and checked compilation must refuse
+the input. Keep runtime assertions for changed predicates distinct
+from the source that goes to the verifier.
+
+Reuse the source review, BIN and REFERENCE described above. From the
+layout review directory, with a fresh absolute WORK path, run
+
+```sh
+set -eu
+export PATH=/usr/bin:/bin
+shasum -a 256 -c SHA256SUMS
+nice -n 19 sh replay.sh "$BIN" "$REFERENCE" "$WORK"
+```
+
+A fourth argument accepts the frozen checker with SHA-256
+`cf19f6de98139a154f85d6949c01ab238ca709c8a21830aa63af9ef0062cdbf2`.
+This omits the checker build. The proposed word/13 source patch has
+SHA-256 `0dab535c09600e22477c58b51e722123367dbe5d431fcdc5733d09073747dc88`.
+The standalone experiment and the full compiler integration have
+different source inventories. The combined proof replay, package
+tests, both signed regressions and locked rebuilds still require the
+same integrated executable. The next open families include general
+enum operations, nested calls and the full pinned library proofs.
+
+### Shared cursor decisions in Norito
+
+The separate word/14 experiment verifies the original
+`collections::can_advance` against its local `final_position` model.
+The source translator resolves record types, fields, parameters and
+the declaration that owns the model. It represents the count, limit
+and next position by three independent words over their entire
+ranges. The call widens the position to a mathematical integer.
+The model retains the nonnegative test. Compare both outcomes of
+the body guard with both outcomes of the model guard. Each pair
+must imply the result equality. The replay checker verifies the
+arithmetic consequences. Record and call resolution, translation
+and completeness of this split remain trusted.
+
+The seven acceptance inputs reproduced 651 records. The scalar
+example adds 53. All eight unsigned releases verified and rebuilt
+on one frozen checker. They passed 168 controls, including 64
+cross-profile refusals against the original affine/7 and word/13.
+Including the separate word examples and previous combined fixture,
+all 911 prior rows matched in order. Replacing that fixture increases
+the corpus to 915 obligations with 427 distinct goal digests.
+In the combined example 72 old rows moved and four new ones were
+inserted. The [cursor fixture](../selfhost/word-cases/advance) has
+44 obligations, including those same four. Do not sum the two
+fixtures. Both unsigned bundles rebuilt. At every one of the 120
+row positions, verification and emission refused a malformed weight
+array. Both altered executables failed byte comparison.
+
+For the two cross-branch tests, compare `left == 1` with `left <= 1`
+and then reverse the tests. With zero count and both positions zero,
+exactly one cross-branch claim fails in each version. A third case
+adds a second module with the same model name. The guards in the
+target module are complementary. The first feasible disagreement
+is ordinal 24 because ordinal 23 requires both guards to hold.
+Keep this distinct from a frontend refusal.
+
+For the portable reproduction, extract the cursor archive with
+SHA-256 `bbdcdfa14d2657e54f277cc0845cce63d40ed07821fb14a930f68af6d20bebd0`.
+Enter its review directory. Set BIN to the absolute directory
+containing the seed and package driver identified in compiler.
+Set WORK to a fresh absolute path and CHECKER to the recorded
+word/14 binary with SHA-256
+`74925cd051b6e8bbdbdd8c0c83dbc76488a8f8cf172064b500b4f9769f8eb5dc`.
+
+```sh
+set -eu
+export PATH=/usr/bin:/bin
+shasum -a 256 -c SHA256SUMS
+nice -n 19 sh replay.sh "$BIN" "$WORK" "$CHECKER"
+```
+
+Omit the last argument to regenerate the checker. The portable
+test compares all serialized evidence, both sets of ordered rows,
+locked C outputs and the two unsigned releases. It repeats the
+three named false contracts, eight row mutations focused on the
+cursor and 152,208 runtime inputs per mode. Use the full
+[bootstrap](../selfhost/README.md) and
+[source tests](../selfhost/source-test.sh) on the integrated
+compiler before relying on the translation.
+
+The pinned Norito closure still produces no certificate. The
+diagnostic was general. Inspection of `collections::open_entries`
+shows an unsupported `Option<Entries>` return and a call to
+`read_count`. The failure case also requires reasoning about the
+absence of a valid candidate length. The other two pinned runs
+named `compress` in SHA-2 and `utf8_block` in SIMD UTF-8. Neither
+successful compilation nor the 31 runtime tests on each image and
+172 checked examples close these proofs. The signed Norito gate
+and both complete package correctness theorems remain open.
 
 ## Repository generators in Makoto
 

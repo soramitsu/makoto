@@ -1,0 +1,35 @@
+use ml_error::Error;
+
+/// Decode the raw DEFLATE stream (RFC 1951) that starts at `data[start]`, append the result to
+/// `out`, and return the position behind the stream. `limit` bounds the number of bytes
+/// appended.
+///
+/// `Error::Format` holds the position near which the stream is malformed, or `data.len()` for a
+/// stream that ends too early. `Error::Limit` means that the result is longer than `limit`,
+/// and `Error::Memory` that an allocation was refused. After an error `out` may have grown,
+/// but never by more than `limit`. The decoder works in 64 KiB besides `out`.
+pub fn append(out: &mut Vec<u8>, data: &[u8], start: usize, limit: usize) -> Result<usize, Error>
+    uses alloc
+    requires start <= data.len()
+    ensures out.len() >= old(out).len()
+    ensures out.len() <= old(out).len() + limit
+    ensures match result {
+        Ok(end) => start < end && end <= data.len(),
+        Err(_) => true,
+    };
+
+example append([7] => [7, 65], [115, 4, 0], 0, 1) == Ok(3);
+example append([7] => [7, 65], [115, 4, 0], 0, 1) != Ok(4);
+
+/// Decode a raw DEFLATE stream that fills `data`. Bytes behind it are `Error::Format`. The
+/// other errors are those of `append`.
+pub fn decompress(data: &[u8], limit: usize) -> Result<Vec<u8>, Error>
+    uses alloc
+    ensures match result {
+        Ok(v) => v.len() <= limit,
+        Err(_) => true,
+    }
+    ensures data.len() == 0 ==> is_err(result);
+
+example decompress([115, 4, 0], 10) == Ok([65]);
+example decompress([], 10) != Ok([]);

@@ -1,0 +1,87 @@
+use ml_draw::exponential;
+use ml_infer_names::{alternative, caution, effect, kind, reference};
+use ml_infer_requests::{show_number, take_counts, take_numbers};
+use ml_survival_sample::sample;
+use ml_vec::push;
+
+fn marks(counts: &[usize]) -> Result<Vec<bool>, Error>
+    uses alloc
+{
+    let mut out: Vec<bool> = vec_new();
+    for k in 0..counts.len() {
+        push(&mut out, counts[k] > 0)?;
+    }
+    Ok(out)
+}
+
+pub fn take_sample(i: &mut Input) -> Result<Sample, Error> {
+    let times = take_numbers(&mut i)?;
+    let counts = take_counts(&mut i)?;
+    let entries = take_numbers(&mut i)?;
+    let weights = take_numbers(&mut i)?;
+    let seen = marks(&counts)?;
+    Ok(Sample { times: times, seen: seen, entries: entries, weights: weights })
+}
+
+pub fn field(b: &mut Buffer, x: f64) {
+    b.byte(124);
+    show_number(&mut b, x);
+}
+
+pub fn field_count(b: &mut Buffer, n: usize) {
+    b.byte(124);
+    b.uint(n as% u64);
+}
+
+pub fn fields(b: &mut Buffer, xs: &[f64]) {
+    for k in 0..xs.len() {
+        field(&mut b, xs[k]);
+    }
+}
+
+pub fn fields_of_test(b: &mut Buffer, t: &Test) {
+    kind(&mut b, t.kind);
+    field(&mut b, t.statistic);
+    field(&mut b, t.df);
+    field(&mut b, t.df_within);
+    field(&mut b, t.p_value);
+    field(&mut b, t.ln_p);
+    b.byte(124);
+    alternative(&mut b, t.alternative);
+    b.byte(124);
+    reference(&mut b, t.reference);
+    field(&mut b, t.effect);
+    b.byte(124);
+    effect(&mut b, t.effect_kind);
+    field(&mut b, t.estimate);
+    field(&mut b, t.low);
+    field(&mut b, t.high);
+    field(&mut b, t.level);
+    field_count(&mut b, t.first);
+    field_count(&mut b, t.second);
+    field_count(&mut b, t.groups);
+    field_count(&mut b, t.missing);
+    field_count(&mut b, t.tied);
+    field_count(&mut b, t.zeros);
+    field_count(&mut b, if t.continuity { 1 } else { 0 });
+    b.byte(124);
+    caution(&mut b, t.caution);
+}
+
+pub fn exponential_sample(rates: &[f64], cut: f64, g: &mut Rng) -> Result<Sample, Error> {
+    let mut times: Vec<f64> = vec_new();
+    let mut seen: Vec<bool> = vec_new();
+    for i in 0..rates.len() {
+        let u = exponential(&mut g);
+        let v = exponential(&mut g);
+        let event = u / rates[i];
+        if cut > 0.0 && v / cut < event {
+            push(&mut times, v / cut)?;
+            push(&mut seen, false)?;
+        } else {
+            push(&mut times, event)?;
+            push(&mut seen, true)?;
+        }
+    }
+    Ok(sample(times, seen))
+}

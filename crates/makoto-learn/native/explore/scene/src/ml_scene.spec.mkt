@@ -1,0 +1,359 @@
+use ml_error::Error;
+use ml_geometry::{Affine, Point, Rect, Turn};
+use ml_label::{Anchor, Baseline, Glyph, Label, Span};
+use ml_paint::{Rgba, Rule, Style};
+use ml_path::{Path, Verb};
+
+/// The sheet, `width` by `height` points with the origin at its lower left corner.
+#[derive(Copy)]
+pub struct Page {
+    pub width: f64,
+    pub height: f64,
+    /// The colour of the sheet, always opaque. `None` leaves it to the viewer: transparent in
+    /// SVG and paper in print.
+    pub background: Option<Rgba>,
+}
+
+/// The largest side of a page in points, which is 200 inches. Larger pages are outside the
+/// limits of PDF viewers.
+pub const LARGEST_PAGE: f64 = 14400.0;
+
+/// How deep groups may nest. PostScript and PDF interpreters keep a stack of limited depth.
+pub const DEEPEST: usize = 24;
+
+/// Items that share a coordinate system, a clip and an opacity.
+#[derive(Copy)]
+pub struct Group {
+    /// Takes the coordinates inside the group to those outside.
+    pub transform: Affine,
+    /// The group is drawn as a whole and then blended with what is beneath, by this weight
+    /// from 0 to 1.
+    pub opacity: f64,
+    /// Whether only the inside of a path is drawn, and what counts as inside. The path is in
+    /// the coordinates inside the group.
+    pub clip: Option<Rule>,
+}
+
+/// The samples of an image, one byte each.
+#[derive(Copy)]
+pub enum Pixels {
+    /// Red, green and blue.
+    Rgb,
+    /// Red, green, blue and opacity. Colours are not multiplied by the opacity.
+    Rgba,
+}
+
+/// An image with its top row along the upper side of `place`.
+#[derive(Copy)]
+pub struct Image {
+    pub width: usize,
+    pub height: usize,
+    pub pixels: Pixels,
+    pub place: Rect,
+    /// Whether the viewer may blend neighbouring samples. A heat map wants sharp cells.
+    pub smooth: bool,
+}
+
+/// The position of a label. `at` is on the baseline: at the left end of the text, at its middle
+/// or at its right end, as `anchor` says.
+#[derive(Copy)]
+pub struct Text {
+    pub at: Point,
+    pub anchor: Anchor,
+    pub turn: Turn,
+    pub color: Rgba,
+    /// Advance of the whole label, in points.
+    pub width: f64,
+    /// How many spans follow, at least one.
+    pub spans: usize,
+    /// Characters without a glyph, drawn as `?`.
+    pub missing: usize,
+}
+
+/// A drawing. Its fields are private, so that it holds only what the functions below accept:
+/// every number in it is finite and at most `ml_geometry::LIMIT` in magnitude, every component
+/// of a colour is between 0 and 1, and every path is complete.
+///
+/// Drawing functions return nothing. The first one that fails leaves its item out and records
+/// the reason, and so do all later ones. `fault` tells it, and `play` returns it, so a drawing
+/// with a fault never becomes a file.
+///
+/// * `Error::Domain`: a coordinate, a size or a component of a colour that is NaN, infinite or
+///   out of range. Clip and filter data before drawing them.
+/// * `Error::Shape`: a path that does not begin with a move or lacks points, an unknown symbol,
+///   lengths that disagree, an `end` too many or too few.
+/// * `Error::Limit`: groups nested deeper than `DEEPEST`.
+/// * `Error::Memory`: a refused allocation.
+pub struct Scene {
+    page: Page,
+    title: Vec<u8>,
+    about: Vec<u8>,
+    items: Vec<Item>,
+    verbs: Vec<Verb>,
+    points: Vec<Point>,
+    styles: Vec<Style>,
+    painted: Vec<Painted>,
+    symbols: Vec<Reach>,
+    runs: Vec<Run>,
+    sizes: Vec<f64>,
+    colors: Vec<Rgba>,
+    images: Vec<Picture>,
+    samples: Vec<u8>,
+    texts: Vec<Written>,
+    letters: Vec<u8>,
+    glyphs: Vec<Glyph>,
+    spans: Vec<Span>,
+    groups: Vec<Clipped>,
+    open: Vec<usize>,
+    fault: Option<Error>,
+}
+
+/// One thing to draw: a kind and a row in the table of that kind.
+#[derive(Copy)]
+enum Item {
+    Path(usize),
+    Marks(usize),
+    Image(usize),
+    Text(usize),
+    Group(usize),
+    End(usize),
+}
+
+/// The path `verbs[verb..verb_end]` with `points[point..point_end]`.
+#[derive(Copy)]
+struct Reach {
+    verb: usize,
+    verb_end: usize,
+    point: usize,
+    point_end: usize,
+}
+
+#[derive(Copy)]
+struct Painted {
+    path: Reach,
+    style: usize,
+}
+
+#[derive(Copy)]
+struct Run {
+    symbol: usize,
+    style: usize,
+    point: usize,
+    point_end: usize,
+    size: usize,
+    size_end: usize,
+    color: usize,
+    color_end: usize,
+}
+
+#[derive(Copy)]
+struct Picture {
+    image: Image,
+    sample: usize,
+    sample_end: usize,
+}
+
+#[derive(Copy)]
+struct Written {
+    text: Text,
+    span: usize,
+    span_end: usize,
+    glyph: usize,
+    glyph_end: usize,
+    letter: usize,
+    letter_end: usize,
+}
+
+#[derive(Copy)]
+struct Clipped {
+    group: Group,
+    path: Reach,
+}
+
+impl Scene {
+    /// An empty drawing on a page of `width` by `height` points. A side that is not a positive
+    /// number up to `LARGEST_PAGE` is a fault of kind `Error::Domain`.
+    pub fn new(width: f64, height: f64) -> Scene;
+
+    /// Paint the whole page in `color` before anything else. The opacity of `color` is ignored.
+    pub fn background(&mut self, color: Rgba);
+
+    /// A title and a description for readers of the file, in UTF-8. They are not drawn. A byte that is
+    /// not UTF-8 becomes U+FFFD.
+    pub fn describe(&mut self, title: &[u8], about: &[u8])
+        uses alloc;
+
+    /// Draw a path. An empty path and a style that shows nothing add no item.
+    pub fn draw(&mut self, path: &Path, style: Style)
+        uses alloc;
+
+    /// Register a shape for `marks` and return its number. The shape is drawn around the
+    /// origin, which comes to lie on each position.
+    pub fn symbol(&mut self, path: &Path) -> usize
+        uses alloc;
+
+    /// Draw a registered shape at each of `at`, in order. A million marks are one item and a
+    /// million points.
+    pub fn marks(&mut self, symbol: usize, at: &[Point], style: Style)
+        uses alloc;
+
+    /// `marks` with a size, a colour or both for each mark. `sizes` and `colors` are empty or
+    /// as long as `at`. A size multiplies the shape and not the width of its line. A colour
+    /// replaces that of the fill, or that of the line where `style` has no fill.
+    pub fn varied(
+        &mut self,
+        symbol: usize,
+        at: &[Point],
+        sizes: &[f64],
+        colors: &[Rgba],
+        style: Style,
+    )
+        uses alloc;
+
+    /// Draw a label so that the point of it that `anchor` and `baseline` name comes to lie on
+    /// `at`, turned about that point by `turn`.
+    pub fn label(
+        &mut self,
+        label: &Label,
+        at: Point,
+        anchor: Anchor,
+        baseline: Baseline,
+        turn: Turn,
+        color: Rgba,
+    )
+        uses alloc;
+
+    /// Draw an image. `samples` holds the rows of `image` from top to bottom, each from left
+    /// to right, without padding.
+    pub fn image(&mut self, image: Image, samples: &[u8])
+        uses alloc;
+
+    /// Begin a group with a coordinate system and an opacity.
+    pub fn begin(&mut self, transform: Affine, opacity: f64)
+        uses alloc;
+
+    /// Begin a group that shows only the inside of `clip`. An empty path hides everything.
+    pub fn begin_clip(&mut self, transform: Affine, opacity: f64, clip: &Path, rule: Rule)
+        uses alloc;
+
+    /// End the group that began last.
+    pub fn end(&mut self)
+        uses alloc;
+
+    /// The first failure, or `None`.
+    pub fn fault(&self) -> Option<Error>
+        ensures result == self.fault;
+
+    pub fn page(&self) -> Page
+        ensures result == self.page;
+
+    /// Whether a label has text in a loaded font, so that a writer needs the fonts.
+    pub fn needs_fonts(&self) -> bool;
+
+    /// The number of items, where a group counts as two.
+    pub fn count(&self) -> usize
+        ensures result == self.items.len();
+}
+
+/// Receives a drawing from `play`, item by item in the order of painting. Every writer is a
+/// `Device`. `item` numbers the items from 0, for `Loss`. Paths come as verbs and points, for
+/// `ml_path::trace`.
+///
+/// The methods cannot fail. A device collects its output in an `ml_buffer::Buffer`, which
+/// remembers a refused allocation.
+pub trait Device {
+    /// The first call.
+    fn start(&mut self, page: &Page, title: &[u8], about: &[u8])
+        uses alloc;
+
+    /// One call for each symbol, before all items, with `index` from 0 upward.
+    fn symbol(&mut self, index: usize, verbs: &[Verb], points: &[Point])
+        uses alloc;
+
+    /// `style` has a fill, a line or both.
+    fn path(&mut self, item: usize, style: &Style, verbs: &[Verb], points: &[Point])
+        uses alloc;
+
+    /// Draw the symbol at each of `at`. With `sizes`, the shape of mark `i` is `sizes[i]` times
+    /// as large and its line as wide as `style` says. With `colors`, mark `i` has the colour
+    /// `colors[i]` as `paint_mark` applies it.
+    fn marks(
+        &mut self,
+        item: usize,
+        symbol: usize,
+        style: &Style,
+        at: &[Point],
+        sizes: &[f64],
+        colors: &[Rgba],
+    )
+        uses alloc
+        requires sizes.len() == 0 || sizes.len() == at.len()
+        requires colors.len() == 0 || colors.len() == at.len();
+
+    fn image(&mut self, item: usize, image: &Image, samples: &[u8])
+        uses alloc
+        requires image.width >= 1 && image.height >= 1;
+
+    /// A label begins. Its spans follow, and then `end_text`.
+    fn text(&mut self, item: usize, text: &Text)
+        uses alloc;
+
+    /// One span of a label. `glyphs` and `letters` are those of the span alone, and the fields
+    /// `from`, `to`, `start` and `end` of `span` are of no use here.
+    fn span(&mut self, text: &Text, span: &Span, glyphs: &[Glyph], letters: &[u8])
+        uses alloc;
+
+    fn end_text(&mut self, text: &Text)
+        uses alloc;
+
+    /// A group begins. The path is its clip, and empty where `group.clip` is `None`.
+    fn group(&mut self, item: usize, group: &Group, verbs: &[Verb], points: &[Point])
+        uses alloc;
+
+    /// The group that began last and has not ended ends. It is the same `group`.
+    fn end_group(&mut self, group: &Group)
+        uses alloc;
+
+    /// The last call.
+    fn finish(&mut self, page: &Page)
+        uses alloc;
+}
+
+/// Send the drawing to `d`. Fails with the fault of the scene, and with `Error::Shape` when a
+/// group has not ended, before the first call.
+pub fn play<D: Device>(s: &Scene, d: &mut D) -> Result<(), Error>
+    uses alloc;
+
+/// Where the left end of the baseline of a text lies. A span begins at this point plus
+/// `ml_geometry::swing(text.turn, span.x, span.y)`.
+pub fn origin(text: &Text) -> Point;
+
+/// The style of one mark of a run that has colours.
+pub fn paint_mark(style: &Style, color: Rgba) -> Style;
+
+/// What a file cannot show as the scene has it.
+#[derive(Copy)]
+pub enum Lost {
+    /// An opacity between 0 and 1. The item is drawn opaque or, where the writer knows what
+    /// lies beneath, in the blended colour. The second case is exact and not reported.
+    Opacity,
+    /// Characters that no font of the label has. Where the viewer cannot find another font for
+    /// them, `?` is drawn, and the label is measured with it. In a loaded font it is an empty box.
+    Glyph,
+    /// Sharp or smooth samples, which the format leaves to the viewer.
+    Smoothing,
+}
+
+/// A loss and the number of the item that suffers it.
+#[derive(Copy)]
+pub struct Loss {
+    pub item: usize,
+    pub what: Lost,
+}
+
+/// What every writer returns: a file, and how it differs from the scene. An item has at most
+/// one loss of each kind.
+pub struct Drawing {
+    pub bytes: Vec<u8>,
+    pub lost: Vec<Loss>,
+}

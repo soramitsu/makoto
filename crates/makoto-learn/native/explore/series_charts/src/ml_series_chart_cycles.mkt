@@ -1,0 +1,258 @@
+use ml_buffer::Buffer;
+use ml_charts_page::{plain_name, tell_all, title_from};
+use ml_charts_text::{counted, number};
+use ml_exp::exp;
+use ml_log::ln;
+use ml_plot_scale::Scale;
+use ml_plot_theme::hue;
+use ml_real::{INFINITY, NAN, max, min};
+use ml_series_chart_parts::{check_chart, has_values};
+use ml_series_spectrum::interval;
+use ml_shapes::Marker;
+use ml_vec::push;
+
+pub fn spectrum_on(
+    f: &mut Figure,
+    s: &Spectrum,
+    peaks: &[Cycle],
+    level: f64,
+    o: SeriesChart,
+) -> Result<(), Error> {
+    check_chart(o)?;
+    let wide = interval(&s, level)?;
+    let t = f.theme;
+    let mut x: Vec<f64> = vec_new();
+    let mut y: Vec<f64> = vec_new();
+    let mut low = INFINITY;
+    let mut high = 0.0;
+    let mut end = 0.0;
+    for k in 0..s.power.len() {
+        if k < s.frequencies.len() && !(k == 0 && s.centred) {
+            let there = s.power[k] > 0.0;
+            push(&mut x, s.frequencies[k] / o.step)?;
+            push(&mut y, if there { s.power[k] } else { NAN })?;
+            end = s.frequencies[k] / o.step;
+            if there {
+                low = min(low, s.power[k]);
+                high = max(high, s.power[k]);
+            }
+        }
+    }
+    if !(high > 0.0) || !(high < INFINITY) {
+        return Err(Error::Domain);
+    }
+    if o.step == 1.0 {
+        f.x_label("Frequency (cycles per step)");
+    } else {
+        f.x_label("Frequency (cycles per unit of time)");
+    }
+    f.y_label("Power");
+    f.y_scale(Scale::Log);
+    f.line(&x, &y);
+    f.color(hue(&t, 0));
+    f.width(if x.len() > 200 { 0.6 * t.line } else { 0.8 * t.line });
+    // The interval around the middle of the axis, right of all frequencies.
+    let middle = exp(0.5 * ln(low) + 0.5 * ln(high));
+    let at = [1.05 * end];
+    let below = [middle * wide.low];
+    let above = [middle * wide.high];
+    f.errors_between(&at, &below, &above);
+    f.color(t.ink);
+    f.width(0.8 * t.line);
+    let mut b = Buffer::new();
+    b.text("The bar at the right is an interval of ");
+    number(&mut b, 100.0 * level, 3);
+    b.text("%");
+    title_from(&mut f, b);
+    mark_peaks(&mut f, &x, &y, &peaks, o)
+}
+
+/// The power at the frequency next to `at`.
+fn nearest(x: &[f64], y: &[f64], at: f64) -> f64 {
+    let mut away = INFINITY;
+    let mut found = NAN;
+    for k in 0..x.len() {
+        if k < y.len() && y[k] == y[k] && f64_abs(x[k] - at) < away {
+            away = f64_abs(x[k] - at);
+            found = y[k];
+        }
+    }
+    found
+}
+
+fn mark_peaks(f: &mut Figure, x: &[f64], y: &[f64], peaks: &[Cycle], o: SeriesChart) -> Result<
+    (),
+    Error,
+>
+    uses alloc
+{
+    if peaks.len() == 0 {
+        return Ok(());
+    }
+    let t = f.theme;
+    let mut u: Vec<f64> = vec_new();
+    let mut v: Vec<f64> = vec_new();
+    for k in 0..peaks.len() {
+        let at = peaks[k].frequency / o.step;
+        push(&mut u, at)?;
+        push(&mut v, nearest(&x, &y, at))?;
+    }
+    f.scatter(&u, &v);
+    f.color(hue(&t, 1));
+    f.marker(Marker::Circle);
+    f.size(t.marker);
+    // Two fitted cycles can have the same closest point of the spectrum.
+    // Keep both discs and write their periods together at that point.
+    let mut named = [false; 6];
+    let width = if x.len() > 1 { x[1] - x[0] } else { INFINITY };
+    for k in 0..6usize {
+        if k < u.len() && k < v.len() && k < peaks.len() && !named[k] {
+            let mut b = Buffer::new();
+            b.text("  ");
+            number(&mut b, peaks[k].period * o.step, 3);
+            for j in 0..6usize {
+                if j > k && j < u.len() && j < v.len() && j < peaks.len() && !named[j] {
+                    if v[j] == v[k] && f64_abs(u[j] - u[k]) <= width * 2.0 {
+                        b.text(", ");
+                        number(&mut b, peaks[j].period * o.step, 3);
+                        named[j] = true;
+                    }
+                }
+            }
+            let text = b.finish()?;
+            f.note(u[k], v[k], &text);
+        }
+    }
+    Ok(())
+}
+
+pub fn spectrum_chart(s: &Spectrum, peaks: &[Cycle], level: f64, o: SeriesChart) -> Result<
+    Figure,
+    Error,
+> {
+    let mut f = Figure::new(o.theme);
+    spectrum_on(&mut f, &s, &peaks, level, o)?;
+    let mut b = Buffer::new();
+    b.text("The spectrum of a series, from ");
+    counted(&mut b, s.segments, "piece");
+    b.text(" of ");
+    counted(&mut b, s.n, "step");
+    b.text(".");
+    if peaks.len() > 0 {
+        b.text(" Discs mark ");
+        counted(&mut b, peaks.len(), "cycle");
+        b.text(" with the period of ");
+        for k in 0..peaks.len() {
+            if k > 0 && k < 10 {
+                b.text(", ");
+            }
+            if k < 10 {
+                number(&mut b, peaks[k].period * o.step, 4);
+            }
+        }
+        b.text(".");
+    }
+    tell_all(&mut f, b);
+    Ok(f)
+}
+
+// Places in a period
+
+pub fn season_on(
+    f: &mut Figure,
+    xs: &[f64],
+    period: usize,
+    places: &[Vec<u8>],
+    o: SeriesChart,
+) -> Result<(), Error> {
+    check_chart(o)?;
+    if places.len() > 0 && places.len() != period {
+        return Err(Error::Shape);
+    }
+    let n = xs.len();
+    if period < 2 || period > 60 || n / 2 < period || !has_values(&xs) {
+        return Err(Error::Domain);
+    }
+    let rounds = (n +% period -% 1) / period;
+    let t = f.theme;
+    let mut low = INFINITY;
+    let mut high = 0.0 - INFINITY;
+    let mut x: Vec<f64> = vec_new();
+    let mut y: Vec<f64> = vec_new();
+    let mut from: Vec<f64> = vec_new();
+    let mut to: Vec<f64> = vec_new();
+    let mut mean: Vec<f64> = vec_new();
+    for k in 0..period {
+        let mut sum = 0.0;
+        let mut count = 0.0;
+        for r in 0..rounds {
+            let i = r *% period +% k;
+            if i < n {
+                push(&mut x, k as% f64 - 0.38 + 0.76 * r as% f64 / (rounds -% 1) as% f64)?;
+                push(&mut y, xs[i])?;
+                if xs[i] == xs[i] {
+                    low = min(low, xs[i]);
+                    high = max(high, xs[i]);
+                    count = count + 1.0;
+                    // A running mean stays in range.
+                    sum = sum + (xs[i] - sum) / count;
+                }
+            }
+        }
+        push(&mut x, NAN)?;
+        push(&mut y, NAN)?;
+        push(&mut from, k as% f64 - 0.42)?;
+        push(&mut to, k as% f64 + 0.42)?;
+        push(&mut mean, if count > 0.0 { sum } else { NAN })?;
+    }
+    let margin = 0.03 * high - 0.03 * low;
+    if margin > 0.0 && high + margin < INFINITY && low - margin > 0.0 - INFINITY {
+        f.y_range(low - margin, high + margin);
+    }
+    f.line(&x, &y);
+    f.color(hue(&t, 0));
+    f.width(0.6 * t.line);
+    f.segments(&from, &mean, &to, &mean);
+    f.color(hue(&t, 1));
+    f.width(1.2 * t.line);
+    for k in 0..period {
+        if places.len() > 0 {
+            if k < places.len() {
+                f.x_name(&places[k]);
+            }
+        } else {
+            let mut b = Buffer::new();
+            // Every place has a name only where there is room for all.
+            if period <= 12 || k % 6 == 0 {
+                number(&mut b, (k +% 1) as% f64, 3);
+            } else {
+                b.text(" ");
+            }
+            let text = b.finish()?;
+            f.x_name(&text);
+        }
+    }
+    Ok(())
+}
+
+pub fn season_chart(
+    xs: &[f64],
+    period: usize,
+    places: &[Vec<u8>],
+    name: &[u8],
+    o: SeriesChart,
+) -> Result<Figure, Error> {
+    let mut f = Figure::new(o.theme);
+    if name.len() > 0 {
+        f.y_label(&name);
+    }
+    f.x_label("Place in the period");
+    season_on(&mut f, &xs, period, &places, o)?;
+    let mut b = Buffer::new();
+    plain_name(&mut b, &name);
+    b.text(": for each of the ");
+    counted(&mut b, period, "place");
+    b.text(" in the period its values in the order of time, and their mean.");
+    tell_all(&mut f, b);
+    Ok(f)
+}

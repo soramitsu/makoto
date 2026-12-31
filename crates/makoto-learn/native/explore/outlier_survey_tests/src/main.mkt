@@ -1,0 +1,735 @@
+// Checks of `ml_outlier_survey`. The program draws tables with gaps, infinities, columns that do not
+// vary and columns that depend on others, and writes what the survey says about them to the
+// directory named by argument 1. `verify.py` finds the columns, rows, states, counts and order
+// from their definitions, and the flags of the rules on one column. Here the flags of the rules
+// on whole rows are compared with direct calls on the columns and rows that the survey names.
+//
+// Without an argument the program prints a few cases, for the interpreter.
+
+mod ml_buffer;
+mod ml_check;
+mod ml_chi_squared;
+mod ml_cholesky;
+mod ml_condition;
+mod ml_draw;
+mod ml_erf;
+mod ml_error;
+mod ml_exp;
+mod ml_extended;
+mod ml_files;
+mod ml_gamma;
+mod ml_igamma;
+mod ml_linalg;
+mod ml_log;
+mod ml_matrix;
+mod ml_matrix_cells;
+mod ml_matrix_columns;
+mod ml_matrix_gram;
+mod ml_matrix_parts;
+mod ml_matrix_product;
+mod ml_matrix_triangular;
+mod ml_neighbors;
+mod ml_neighbors_ball;
+mod ml_neighbors_box;
+mod ml_neighbors_grow;
+mod ml_neighbors_heap;
+mod ml_neighbors_kernel;
+mod ml_neighbors_metric;
+mod ml_neighbors_scan;
+mod ml_neighbors_search;
+mod ml_neighbors_select;
+mod ml_neighbors_store;
+mod ml_neighbors_tree;
+mod ml_neighbors_walk;
+mod ml_normal;
+mod ml_outlier;
+mod ml_outlier_book;
+mod ml_outlier_columns;
+mod ml_outlier_deviates;
+mod ml_outlier_distance;
+mod ml_outlier_forest;
+mod ml_outlier_near;
+mod ml_outlier_reach;
+mod ml_outlier_robust;
+mod ml_outlier_samples;
+mod ml_outlier_search;
+mod ml_outlier_single;
+mod ml_outlier_steps;
+mod ml_outlier_subsets;
+mod ml_outlier_units;
+mod ml_outlier_survey;
+mod ml_outlier_tables;
+mod ml_outlier_text;
+mod ml_outlier_tree;
+mod ml_pow;
+mod ml_qr;
+mod ml_qr_pivot;
+mod ml_random;
+mod ml_real;
+mod ml_reflect;
+mod ml_sort;
+mod ml_special_tables;
+mod ml_stats;
+mod ml_stats_moments;
+mod ml_stats_order;
+mod ml_stats_quantile;
+mod ml_stats_robust;
+mod ml_stats_sums;
+mod ml_student;
+mod ml_sum;
+mod ml_transition;
+mod ml_trig;
+mod ml_unfold;
+mod ml_vec;
+mod ml_vector;
+
+use ml_buffer::Buffer;
+use ml_check::Report;
+use ml_draw::normal;
+use ml_error::Error;
+use ml_files::write_file;
+use ml_matrix::{Matrix, column, is_valid, put, zeros};
+use ml_stats::{Estimate, extent};
+use ml_stats_moments::standard_deviation;
+use ml_stats_quantile::median;
+use ml_stats_robust::median_absolute_deviation;
+use ml_matrix_parts::{take_columns, take_rows};
+use ml_neighbors::choose;
+use ml_neighbors_metric::Metric;
+use ml_outlier::{Cut, Flagged, spread};
+use ml_outlier_book::{ALL, State};
+use ml_outlier_columns::comparable;
+use ml_outlier_distance::mahalanobis;
+use ml_outlier_forest::isolation;
+use ml_outlier_near::local_outlier_factor;
+use ml_outlier_robust::robust;
+use ml_outlier_samples::pick;
+use ml_outlier_survey::{Plan, Survey, plan_default, survey};
+use ml_outlier_text::{counts, flags, floats, same_counts};
+use ml_random::{Rng, seeded};
+use ml_real::{INFINITY, NAN};
+use ml_vec::push;
+
+fn main() -> u8
+    uses io, alloc, env, fs
+{
+    let mut text = [0u8; 1024];
+    let length = os_arg(1, &mut text);
+    let mut r = Report::new();
+    // A missing argument is -2. Any other error would run the small set unseen.
+    if length < 0 && length != -2 {
+        r.expect("argument 1 can be read", false);
+        return r.finish();
+    }
+    let done = if length > 0 { full(&mut r) } else { small(&mut r) };
+    match done {
+        Ok(_) => {}
+        Err(_) => r.expect("no error", false),
+    }
+    r.finish()
+}
+
+fn write(name: &[u8], b: Buffer, r: &mut Report) -> Result<(), Error>
+    uses io, alloc, env, fs
+{
+    let mut own = b;
+    let text = own.finish()?;
+    let mut place = ml_files::argument(1)?;
+    ml_vec::extend(&mut place, &name)?;
+    let n = write_file(&place, &text)?;
+    r.expect("the file is written", n == text.len());
+    Ok(())
+}
+
+fn full(r: &mut Report) -> Result<(), Error>
+    uses io, alloc, env, fs
+{
+    print_bytes("the full set\n");
+    let mut b = Buffer::new();
+    for k in 0..600usize {
+        survey_case(&mut r, &mut b, k)?;
+    }
+    write("/survey.txt", b, &mut r)?;
+    refusals(&mut r)?;
+    extremes(&mut r)?;
+    planted()
+}
+
+fn small(r: &mut Report) -> Result<(), Error>
+    uses io, alloc
+{
+    print_bytes("the small set\n");
+    let mut b = Buffer::new();
+    for k in 0..4usize {
+        survey_case(&mut r, &mut b, 8 *% k +% 3)?;
+    }
+    let text = b.finish()?;
+    print_bytes(&text);
+    refusals(&mut r)
+}
+
+/// A number for a cell of a column of a kind. `first` and `second` are the two cells before it.
+fn cell(kind: usize, first: f64, second: f64, r: &mut Rng) -> f64 {
+    let v = normal(&mut r);
+    let c = pick(&mut r, 10);
+    if kind == 0 {
+        return v;
+    }
+    if kind == 1 {
+        return if c == 0 { 50.0 + 9.0 * v } else { 5.0 + v };
+    }
+    if kind == 2 {
+        // Mostly 0.
+        return if c < 7 { 0.0 } else { c as% f64 };
+    }
+    if kind == 3 {
+        return 2.5;
+    }
+    if kind == 4 {
+        return 1000.0 * first;
+    }
+    if kind == 5 {
+        return first + second;
+    }
+    if kind == 6 {
+        // A total with four decimals of a number near 1000.
+        return ml_real::round((1000.0 + first + second) * 1e4) / 1e4;
+    }
+    if kind == 7 {
+        return if c < 4 { NAN } else { v };
+    }
+    if kind == 8 {
+        return first + 0.5 * v;
+    }
+    c as% f64
+}
+
+/// A table whose columns have random kinds.
+fn mixed(rows: usize, cols: usize, r: &mut Rng) -> Result<Matrix, Error>
+    uses alloc
+{
+    let mut kinds: Vec<usize> = vec_new();
+    for j in 0..cols {
+        let one = pick(&mut r, 10);
+        push(&mut kinds, one)?;
+    }
+    let gaps = pick(&mut r, 3);
+    let mut x = zeros(rows, cols)?;
+    for i in 0..rows {
+        let mut first = 1.0;
+        let mut second = 0.0;
+        for j in 0..cols {
+            let kind = if j < kinds.len() { kinds[j] } else { 0 };
+            let mut v = cell(kind, first, second, &mut r);
+            let hole = pick(&mut r, 40);
+            if hole == 0 && gaps > 0 {
+                v = NAN;
+            }
+            if hole == 1 && gaps > 1 {
+                v = INFINITY;
+            }
+            if is_valid(&x) && i < x.rows && j < x.cols {
+                put(&mut x, i, j, v);
+            }
+            second = first;
+            first = v;
+        }
+    }
+    Ok(x)
+}
+
+/// Fill a row with a code for missing values.
+fn blank(x: &mut Matrix, i: usize) {
+    for j in 0..x.cols {
+        if is_valid(&x) && i < x.rows && j < x.cols {
+            put(&mut x, i, j, -999999.0);
+        }
+    }
+}
+
+fn plan_of(r: &mut Rng) -> Plan {
+    let mut p = plan_default();
+    let few = pick(&mut r, 4);
+    if few == 0 {
+        for i in 0..7usize {
+            let c = pick(&mut r, 2);
+            p.run[i] = c == 1;
+        }
+    }
+    let short = pick(&mut r, 5);
+    if short == 0 {
+        p.near_rows = 15;
+    }
+    p.neighbours = 1 +% few +% 3 *% short;
+    p.search.starts = 6;
+    p.search.kept = 2;
+    p.forest.trees = 10;
+    p.forest.sample = 16;
+    p
+}
+
+fn code(s: State) -> usize {
+    match s {
+        State::Ran => 0,
+        State::Constant => 1,
+        State::TooFew => 2,
+        State::NoScale => 3,
+        State::Flat => 4,
+        State::TooMany => 5,
+        State::Overflow => 6,
+    }
+}
+
+fn write_outcomes(b: &mut Buffer, s: &Survey) -> Result<(), Error>
+    uses alloc
+{
+    let mut whole: Vec<usize> = vec_new();
+    let mut real: Vec<f64> = vec_new();
+    for i in 0..s.outcomes.len() {
+        let o = s.outcomes[i];
+        push(&mut whole, o.number)?;
+        push(&mut whole, o.column)?;
+        push(&mut whole, code(o.state))?;
+        push(&mut whole, o.flagged)?;
+        push(&mut whole, o.used)?;
+        push(&mut whole, o.missing)?;
+        push(&mut real, o.threshold)?;
+    }
+    counts(&mut b, "outcomes", &whole);
+    floats(&mut b, "thresholds", &real);
+    Ok(())
+}
+
+fn write_findings(b: &mut Buffer, s: &Survey) -> Result<(), Error>
+    uses alloc
+{
+    let mut whole: Vec<usize> = vec_new();
+    let mut real: Vec<f64> = vec_new();
+    for i in 0..s.findings.len() {
+        let f = s.findings[i];
+        push(&mut whole, f.row)?;
+        push(&mut whole, f.number)?;
+        push(&mut whole, f.column)?;
+        push(&mut real, f.value)?;
+        push(&mut real, f.score)?;
+        push(&mut real, f.threshold)?;
+    }
+    counts(&mut b, "findings", &whole);
+    floats(&mut b, "found", &real);
+    Ok(())
+}
+
+fn write_case(b: &mut Buffer, k: usize, x: &Matrix, plan: &Plan, s: &Survey) -> Result<(), Error>
+    uses alloc
+{
+    let head = [k, x.rows, x.cols, plan.near_rows, plan.neighbours];
+    counts(&mut b, "case", &head);
+    flags(&mut b, "run", &plan.run);
+    floats(&mut b, "x", &x.data);
+    write_outcomes(&mut b, &s)?;
+    write_findings(&mut b, &s)?;
+    flags(&mut b, "marks", &s.marks);
+    counts(&mut b, "counts", &s.counts);
+    counts(&mut b, "order", &s.order);
+    counts(&mut b, "columns", &s.columns);
+    counts(&mut b, "free", &s.free_columns);
+    counts(&mut b, "spread", &s.spread_columns);
+    counts(&mut b, "complete", &s.complete);
+    let infinite = [s.infinite];
+    counts(&mut b, "infinite", &infinite);
+    Ok(())
+}
+
+/// What the survey says about rule `number` on whole rows: a code, or 9 when it was not run.
+fn state_of(s: &Survey, number: usize) -> usize {
+    for i in 0..s.outcomes.len() {
+        if s.outcomes[i].number == number && s.outcomes[i].column == ALL {
+            return code(s.outcomes[i].state);
+        }
+    }
+    9
+}
+
+/// Whether the findings of rule `number` are the flags of `f`, with the same bits.
+fn agrees(s: &Survey, number: usize, f: &Flagged) -> bool {
+    let mut k: usize = 0;
+    let mut same = true;
+    for i in 0..s.findings.len() {
+        let one = s.findings[i];
+        if one.number == number {
+            if k < f.rows.len() && f.rows[k] == one.row && one.row < f.scores.len() {
+                let score = f.scores[one.row];
+                same = same && f64_to_bits(score) == f64_to_bits(one.score);
+                same = same && f64_to_bits(f.threshold) == f64_to_bits(one.threshold);
+            } else {
+                same = false;
+            }
+            k = k +% 1;
+        }
+    }
+    same && k == f.rows.len()
+}
+
+/// Compare a rule on whole rows with the record `f` of a direct call.
+fn matched(r: &mut Report, s: &Survey, number: usize, f: &Flagged) -> Result<(), Error>
+    uses io, alloc
+{
+    let wide = spread(&f, &s.complete, s.rows)?;
+    r.expect("the flags of a direct call", agrees(&s, number, &wide));
+    r.expect("a rule that has an answer ran", state_of(&s, number) == 0);
+    Ok(())
+}
+
+/// Whether the state says that the rule was tried: it ran, found a flat space or overflowed.
+fn tried(state: usize) -> bool {
+    state == 0 || state == 4 || state == 6
+}
+
+fn direct_classical(r: &mut Report, x: &Matrix, plan: &Plan, s: &Survey) -> Result<(), Error>
+    uses io, alloc
+{
+    if !tried(state_of(&s, 3)) {
+        return Ok(());
+    }
+    let some = take_columns(&x, &s.free_columns)?;
+    let z = take_rows(&some, &s.complete)?;
+    match mahalanobis(&z, plan.distance) {
+        Ok(d) => matched(&mut r, &s, 3, &d.flagged),
+        Err(_) => {
+            r.expect("a distance that fails has no vote", state_of(&s, 3) != 0);
+            Ok(())
+        }
+    }
+}
+
+fn direct_robust(r: &mut Report, x: &Matrix, plan: &Plan, s: &Survey, g: &mut Rng) -> Result<
+    (),
+    Error,
+>
+    uses io, alloc
+{
+    if !tried(state_of(&s, 4)) {
+        return Ok(());
+    }
+    let some = take_columns(&x, &s.spread_columns)?;
+    let z = take_rows(&some, &s.complete)?;
+    let e = robust(&z, &plan.search, plan.distance, &mut g);
+    match e {
+        Ok(d) => matched(&mut r, &s, 4, &d.flagged),
+        Err(_) => {
+            r.expect("a robust distance that fails has no vote", state_of(&s, 4) == 4);
+            Ok(())
+        }
+    }
+}
+
+fn near_to(a: f64, b: f64) -> bool {
+    f64_abs(a - b) <= 1e-9
+}
+
+/// Whether each column of `z` has the median 0 and the spread 1, and is a line in that of `x`.
+fn scaled(r: &mut Report, x: &Matrix, z: &Matrix) -> Result<(), Error>
+    uses io, alloc
+{
+    for j in 0..x.cols {
+        let xs = column(&x, j)?;
+        let zs = column(&z, j)?;
+        r.expect("a comparable column has the median 0", near_to(median(&zs)?, 0.0));
+        let d = median_absolute_deviation(&zs)?;
+        let s = standard_deviation(&zs, Estimate::Sample)?;
+        r.expect(
+            "a comparable column has the spread 1",
+            near_to(1.4826 * d, 1.0) || (d == 0.0 && near_to(s, 1.0)),
+        );
+        r.expect("a comparable column is a line in the column", on_line(&xs, &zs)?);
+    }
+    Ok(())
+}
+
+/// Whether `z` is the same increasing line in `x` for all rows.
+fn on_line(x: &[f64], z: &[f64]) -> Result<bool, Error>
+    uses alloc
+{
+    let a = extent(&x)?;
+    let b = extent(&z)?;
+    let slope = (b.high - b.low) / (a.high - a.low);
+    let mut good = slope > 0.0;
+    for i in 0..x.len() {
+        if i < z.len() {
+            let wanted = b.low + slope * (x[i] - a.low);
+            good = good && f64_abs(z[i] - wanted) <= 1e-9 * (b.high - b.low);
+        }
+    }
+    Ok(good)
+}
+
+fn direct_near(r: &mut Report, x: &Matrix, plan: &Plan, s: &Survey) -> Result<(), Error>
+    uses io, alloc
+{
+    if !tried(state_of(&s, 5)) {
+        return Ok(());
+    }
+    let some = take_columns(&x, &s.columns)?;
+    let part = take_rows(&some, &s.complete)?;
+    let z = comparable(&part)?;
+    scaled(&mut r, &part, &z)?;
+    let m = Metric::Euclidean;
+    let k = if plan.neighbours < z.rows { plan.neighbours } else { z.rows -% 1 };
+    match local_outlier_factor(&z, k, &m, choose(z.rows, z.cols, &m), plan.factor) {
+        Ok(d) => matched(&mut r, &s, 5, &d.flagged),
+        Err(_) => {
+            r.expect("a factor that fails has no vote", state_of(&s, 5) != 0);
+            Ok(())
+        }
+    }
+}
+
+fn direct_forest(r: &mut Report, x: &Matrix, plan: &Plan, s: &Survey, g: &mut Rng) -> Result<
+    (),
+    Error,
+>
+    uses io, alloc
+{
+    if !tried(state_of(&s, 6)) {
+        return Ok(());
+    }
+    let some = take_columns(&x, &s.columns)?;
+    let z = take_rows(&some, &s.complete)?;
+    let f = isolation(&z, &plan.forest, plan.isolation, &mut g);
+    match f {
+        Ok(d) => matched(&mut r, &s, 6, &d),
+        Err(_) => {
+            r.expect("a forest that fails has no vote", state_of(&s, 6) != 0);
+            Ok(())
+        }
+    }
+}
+
+fn same_survey(a: &Survey, b: &Survey) -> bool {
+    if a.findings.len() != b.findings.len() || a.outcomes.len() != b.outcomes.len() {
+        return false;
+    }
+    for i in 0..a.findings.len() {
+        let (p, q) = (a.findings[i], b.findings[i]);
+        if p.row != q.row || f64_to_bits(p.score) != f64_to_bits(q.score) {
+            return false;
+        }
+    }
+    same_counts(&a.counts, &b.counts) && same_counts(&a.order, &b.order)
+}
+
+fn survey_case(r: &mut Report, b: &mut Buffer, k: usize) -> Result<(), Error>
+    uses io, alloc
+{
+    let mut g = seeded(500 +% (k as u64));
+    let rows = pick(&mut g, 60);
+    let cols = 1 + k % 8;
+    let mut x = mixed(rows, cols, &mut g)?;
+    if k % 5 == 2 && rows > 0 {
+        blank(&mut x, k % rows);
+    }
+    let plan = plan_of(&mut g);
+    let mut one = seeded(k as u64);
+    let s = survey(&x, &plan, &mut one)?;
+    write_case(&mut b, k, &x, &plan, &s)?;
+    let mut two = seeded(k as u64);
+    let again = survey(&x, &plan, &mut two)?;
+    r.expect("the same seed gives the same survey", same_survey(&s, &again));
+    // The survey draws for the robust distance first and then for the forest.
+    let mut g2 = seeded(k as u64);
+    direct_classical(&mut r, &x, &plan, &s)?;
+    direct_robust(&mut r, &x, &plan, &s, &mut g2)?;
+    direct_near(&mut r, &x, &plan, &s)?;
+    direct_forest(&mut r, &x, &plan, &s, &mut g2)
+}
+
+fn refused(x: &Matrix, plan: &Plan) -> bool
+    uses alloc
+{
+    let mut g = seeded(1);
+    let s = survey(&x, &plan, &mut g);
+    match s {
+        Ok(_) => false,
+        Err(_) => true,
+    }
+}
+
+fn refusals(r: &mut Report) -> Result<(), Error>
+    uses io, alloc
+{
+    let mut g = seeded(77);
+    let x = mixed(30, 3, &mut g)?;
+    let mut p = plan_default();
+    r.expect("the default plan is accepted", !refused(&x, &p));
+    p.level = 0.0;
+    r.expect("a level of 0 is refused", refused(&x, &p));
+    p = plan_default();
+    p.factor = Cut::Any(0.05);
+    r.expect("a probability for the local outlier factor is refused", refused(&x, &p));
+    p = plan_default();
+    p.modified = Cut::At(NAN);
+    r.expect("a threshold that is not a number is refused", refused(&x, &p));
+    p = plan_default();
+    p.neighbours = 0;
+    r.expect("no neighbours are refused", refused(&x, &p));
+    let usual = plan_default();
+    let none = zeros(0, 3)?;
+    r.expect("a table without rows is surveyed", !refused(&none, &usual));
+    let bare = zeros(5, 0)?;
+    r.expect("a table without columns is surveyed", !refused(&bare, &usual));
+    let single = zeros(1, 2)?;
+    r.expect("a single row is surveyed", !refused(&single, &usual));
+    let broken = Matrix { rows: 3, cols: 2, data: vec_new() };
+    r.expect("a table of the wrong size is refused", refused(&broken, &usual));
+    Ok(())
+}
+
+/// 1000 rows of four columns that vary together. In the first ten rows one column has the sign
+/// turned round and two standard deviations added, so that no single column looks strange.
+/// 40 normal rows of 2 columns. The first column is in units of `unit`, and row 7 has `wild` there,
+/// or in both columns.
+fn wild_table(unit: f64, wild: f64, both: bool, r: &mut Rng) -> Result<Matrix, Error>
+    uses alloc
+{
+    let mut x = zeros(40, 2)?;
+    for i in 0..40usize {
+        let a = normal(&mut r);
+        let b = normal(&mut r);
+        if is_valid(&x) && i < x.rows && x.cols == 2 {
+            put(&mut x, i, 0, if i == 7 { wild } else { a * unit });
+            put(&mut x, i, 1, if both && i == 7 { wild } else { b });
+        }
+    }
+    Ok(x)
+}
+
+/// 40 rows of 3 columns, of which 30 have the sum of the first two in the third.
+fn flat_table(r: &mut Rng) -> Result<Matrix, Error>
+    uses alloc
+{
+    let mut x = zeros(40, 3)?;
+    for i in 0..40usize {
+        let a: usize = pick(&mut r, 50);
+        let b: usize = pick(&mut r, 50);
+        let c: usize = pick(&mut r, 100);
+        if is_valid(&x) && i < x.rows && x.cols == 3 {
+            put(&mut x, i, 0, a as f64);
+            put(&mut x, i, 1, b as f64);
+            put(&mut x, i, 2, if i < 30 { a as f64 + b as f64 } else { c as f64 });
+        }
+    }
+    Ok(x)
+}
+
+fn first_row(s: &Survey) -> usize {
+    if s.order.len() > 0 { s.order[0] } else { ALL }
+}
+
+/// Numbers near the ends of the range stop single rules and never the survey.
+fn extremes(r: &mut Report) -> Result<(), Error>
+    uses io, alloc
+{
+    let units = [1.0f64, 1.0, 1.0, 1e-20, 1e-300, 1e300, 1e-310, 1e307];
+    let wilds = [1e100f64, 1e200, 1e300, 1e300, 1.7e308, -1.7e308, 1.0, 1e-300];
+    let mut b = Buffer::new();
+    let plan = plan_default();
+    for k in 0..8usize {
+        let mut g = seeded(k as u64 +% 500);
+        let x = wild_table(units[k], wilds[k], false, &mut g)?;
+        let made = survey(&x, &plan, &mut g);
+        match made {
+            Ok(s) => {
+                r.expect("the classical distance runs beside a wild value", state_of(&s, 3) == 0);
+                r.expect("the robust distance runs beside a wild value", state_of(&s, 4) == 0);
+                r.expect("the forest runs beside a wild value", state_of(&s, 6) == 0);
+                // More than 2^1000 deviations are too many for distances between rows.
+                let wanted: usize = if k == 3 || k == 4 || k == 6 { 6 } else { 0 };
+                r.expect("the factor runs or overflows", state_of(&s, 5) == wanted);
+                r.expect("a wild value comes first", k == 7 || first_row(&s) == 7);
+                b.text("states of the rules on rows for a wild value, table ");
+                b.uint(k as u64);
+                b.text(":");
+                for number in 3..7usize {
+                    b.text(" ");
+                    b.uint(state_of(&s, number) as u64);
+                }
+                b.text(", first row ");
+                b.uint(first_row(&s) as u64);
+                b.text("\n");
+            }
+            Err(_) => r.expect("a table with a wild value is surveyed", false),
+        }
+    }
+    let codes = [-999999.0f64, 1e10, 1e17, -3.4e38, 1e155, 1e300, -1.7976931348623157e308];
+    for k in 0..7usize {
+        let mut g = seeded(k as u64 +% 550);
+        let x = wild_table(1.0, codes[k], true, &mut g)?;
+        let s = survey(&x, &plan, &mut g)?;
+        r.expect("a row of codes costs no column", s.spread_columns.len() == 2);
+        r.expect("a row of codes does not stop the robust distance", state_of(&s, 4) == 0);
+        r.expect("a row of codes comes first", first_row(&s) == 7);
+    }
+    let mut g = seeded(600);
+    let x = flat_table(&mut g)?;
+    let s = survey(&x, &plan, &mut g)?;
+    r.expect("the classical distance runs beside a flat half", state_of(&s, 3) == 0);
+    r.expect("a flat half is found", state_of(&s, 4) == 4);
+    let text = b.finish()?;
+    print_bytes(&text);
+    Ok(())
+}
+
+fn planted_table(r: &mut Rng) -> Result<Matrix, Error>
+    uses alloc
+{
+    let mut x = zeros(1000, 4)?;
+    for i in 0..1000usize {
+        let common = normal(&mut r);
+        for j in 0..4usize {
+            let e = normal(&mut r);
+            let mut v = common + 0.3 * e;
+            if i < 10 && j == 3 {
+                v = -common - (if common > 0.0 { 2.0 } else { -2.0 });
+            }
+            if is_valid(&x) && i < x.rows && j < x.cols {
+                put(&mut x, i, j, v);
+            }
+        }
+    }
+    Ok(x)
+}
+
+fn planted() -> Result<(), Error>
+    uses io, alloc
+{
+    let mut g = seeded(2025);
+    let mut first: usize = 0;
+    let mut clean = [0usize; 8];
+    let usual = plan_default();
+    for _ in 0..20usize {
+        let x = planted_table(&mut g)?;
+        let s = survey(&x, &usual, &mut g)?;
+        for i in 0..s.order.len() {
+            if i < 10 && s.order[i] < 10 {
+                first = first +% 1;
+            }
+        }
+        for i in 0..s.counts.len() {
+            if i >= 10 && s.counts[i] < 8 {
+                clean[s.counts[i]] = clean[s.counts[i]] +% 1;
+            }
+        }
+    }
+    let mut b = Buffer::new();
+    b.text("20 tables of 1000 rows with 10 planted ones: of the first 10 rows in the order ");
+    b.uint(first as u64);
+    b.text(" of 200 are planted; clean rows flagged by 0, 1, .. 7 rules:");
+    for i in 0..8usize {
+        b.text(" ");
+        b.uint(clean[i] as u64);
+    }
+    b.text("\n");
+    let text = b.finish()?;
+    print_bytes(&text);
+    Ok(())
+}
