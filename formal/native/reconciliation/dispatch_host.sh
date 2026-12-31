@@ -35,6 +35,21 @@ dispatch_sound() {
     [ ! -e "$work/broken" ] || proof_die 'an earlier step failed'
 }
 
+# dispatch_stage creates $work/out for the files of a new run and refuses an
+# output folder that exists. dispatch_publish TEXT copies them to $out and
+# prints TEXT. Its argument may hold digests: they are computed before the
+# check, so a run with a silent reader leaves no output folder.
+dispatch_stage() {
+    if [ -e "$out" ] || [ -L "$out" ]; then proof_die "output exists: $out"; fi
+    mkdir "$work/out" || exit 1
+}
+dispatch_publish() {
+    dispatch_sound
+    mkdir "$out" || exit 1
+    cp -R "$work/out/." "$out/" || proof_die 'cannot write the output'
+    printf '%s\n' "$1"
+}
+
 # dispatch_count FILE prints the number of entries. Assign it to a variable.
 dispatch_count() {
     dispatch_number=$(proof_archive count "$1") || exit 1

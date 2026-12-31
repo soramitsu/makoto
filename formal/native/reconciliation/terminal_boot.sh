@@ -133,6 +133,7 @@ if [ -n "$out" ]; then
     [ -z "$object0" ] || object0=$(file_path "$object0")
     [ -z "$object1" ] || object1=$(file_path "$object1")
     [ -z "$object2" ] || object2=$(file_path "$object2")
+    dispatch_stage
 fi
 step_pin "$here/top_probes/abi.json" 094e9296af96fdfb11efa69fa45eb8a9d78c2abb57e45bcd9b5550736dbc6412
 fixed=$arm/compiler/fixed/arm-v9.4-a/c/armv9.c
@@ -310,11 +311,9 @@ edges() {
         echo 'Matched 3,939 decoder bodies and 30 final unit reductions. No Lean execution.'
         return
     fi
-    dispatch_sound
-    mkdir "$out"
-    cp "$work/cases" "$out/DecodeCases.lean"
-    cp "$work/report" "$out/report.json"
-    echo "$(sha "$work/report")"
+    cp "$work/cases" "$work/out/DecodeCases.lean"
+    cp "$work/report" "$work/out/report.json"
+    dispatch_publish "$(sha "$work/report")"
 }
 
 # The modules, logs and identity of the thirty composed terminal decoders.
@@ -423,12 +422,10 @@ proofs() {
         fi
         return
     fi
-    dispatch_sound
-    mkdir "$out"
-    cp "$work/body" "$out/$module.lean"
-    dispatch_pretty "$work/result.json" "$out/report.json"
-    if [ "$mode" = calls ]; then echo "Rebuilt 138 modules. $(sha "$out/report.json")"
-    else echo "$(sha "$out/report.json")"; fi
+    cp "$work/body" "$work/out/$module.lean"
+    dispatch_pretty "$work/result.json" "$work/out/report.json"
+    if [ "$mode" = calls ]; then dispatch_publish "Rebuilt 138 modules. $(sha "$work/out/report.json")"
+    else dispatch_publish "$(sha "$work/out/report.json")"; fi
 }
 
 # Link the terminal driver with a compiled model.
@@ -537,12 +534,10 @@ boot() {
         echo 'Matched 435 reset trials and 48 selections. No program execution.'
         return
     fi
-    dispatch_sound
-    mkdir "$out"
-    cp "$work/observed" "$out/observed.json"
-    cp "$work/body" "$out/TerminalBoot.lean"
-    dispatch_pretty "$work/result.json" "$out/report.json"
-    echo "$(sha "$out/report.json")"
+    cp "$work/observed" "$work/out/observed.json"
+    cp "$work/body" "$work/out/TerminalBoot.lean"
+    dispatch_pretty "$work/result.json" "$work/out/report.json"
+    dispatch_publish "$(sha "$work/out/report.json")"
 }
 
 # Digest of the reset ABI, the parts of the model and its lowered barrier.
@@ -594,8 +589,8 @@ barriers() {
         dispatch_json .logs "$work/stored" >"$work/logs.json"
         dispatch_read "$work/edits.log" "$archive/edits.log" 1048576
     else
-        mkdir "$out" "$out/runs"
-        runs=$out/runs
+        runs=$work/out/runs
+        mkdir "$runs"
         for kind in fixed no-fold; do
             if [ "$kind" = fixed ]; then given=$object0; else given=$object1; fi
             model_at "$arm/compiler/$kind/arm-v9.4-a/c/armv9.c" "$(dispatch_pin "$kind")"
@@ -632,10 +627,11 @@ barriers() {
         echo 'Matched 100 barrier words, 204 proof checks, seven edits and 2,120 reset trials offline.'
         return
     fi
-    dispatch_modules "$work/all.json" "$out"
-    cp "$work/edits.log" "$out/edits.log"
-    cp "$work/report" "$out/report.json"
-    echo "$(dispatch_shown '.native.per_build | {total, assertions, returns, fields}' "$work/report") $(sha "$work/report")"
+    dispatch_modules "$work/all.json" "$work/out"
+    cp "$work/edits.log" "$work/out/edits.log"
+    cp "$work/report" "$work/out/report.json"
+    totals=$(dispatch_shown '.native.per_build | {total, assertions, returns, fields}' "$work/report")
+    dispatch_publish "$totals $(sha "$work/report")"
 }
 
 # The two flag modules and the generated definitions behind them.
@@ -686,11 +682,9 @@ flags() {
         echo 'Matched three A64 flag words, nine proof checks and 48 reset trials offline.'
         return
     fi
-    dispatch_sound
-    mkdir "$out"
-    dispatch_modules "$work/flags.json" "$out"
-    cp "$work/report" "$out/report.json"
-    echo "$count $(sha "$work/report")"
+    dispatch_modules "$work/flags.json" "$work/out"
+    cp "$work/report" "$work/out/report.json"
+    dispatch_publish "$count $(sha "$work/report")"
 }
 flag_trials() {
     object_digest "$object" "$(dispatch_pin objects/fixed)" 'different Arm object'
@@ -772,11 +766,9 @@ feature_bank() {
         echo 'Matched 258 feature slots, 168 wrappers, 21 proof checks and 955 edits offline.'
         return
     fi
-    dispatch_sound
-    mkdir "$out"
-    dispatch_modules "$work/bank.json" "$out"
-    cp "$work/report" "$out/report.json"
-    echo "$count $(sha "$work/report")"
+    dispatch_modules "$work/bank.json" "$work/out"
+    cp "$work/report" "$work/out/report.json"
+    dispatch_publish "$count $(sha "$work/report")"
 }
 
 feature_trials() {
@@ -804,16 +796,18 @@ feature_trials() {
         '{model: $pins[0].fixed, object: $pins[0].objects.fixed, program: $program}' >"$work/meta.json"
     proof_call "$work/report.json" flag_group vector-report "$work/meta.json" "$work/inventory.json" \
         "$work/features.c" "$work/observed.bin"
-    if [ -n "$out" ]; then
-        mkdir -p "$(dirname "$out")"
-        dispatch_sound
-        mkdir "$out"
-    fi
     for name in features.c observed.bin inputs.bin report.json; do
         if [ -n "$archive" ]; then member "$name" 1048576 "$work/$name" "changed $name"
-        else cp "$work/$name" "$out/$name"; fi
+        else cp "$work/$name" "$work/out/$name"; fi
     done
-    echo "Matched 1,040 feature assignments and two default states. $(dispatch_shown .lookups "$work/report.json") $(sha "$work/report.json")"
+    lookups=$(dispatch_shown .lookups "$work/report.json")
+    set -- "Matched 1,040 feature assignments and two default states. $lookups $(sha "$work/report.json")"
+    if [ -n "$archive" ]; then
+        echo "$1"
+    else
+        mkdir -p "$(dirname "$out")"
+        dispatch_publish "$1"
+    fi
 }
 
 registers() {
@@ -851,9 +845,6 @@ registers() {
         dispatch_read "$work/stored" "$archive/report.json" 8388608 "$(dispatch_pin registers)"
         dispatch_json .logs "$work/stored" >"$work/logs.json"
         same_modules "$work/new.json" "$archive" 'changed theorem input'
-    else
-        dispatch_sound
-        mkdir "$out"
     fi
     echo '{}' >"$work/native.json"
     for kind in fixed no-fold stock; do
@@ -871,7 +862,7 @@ registers() {
         jq -c --arg kind "$kind" --slurpfile row "$work/tmp/native" '.[$kind] = $row[0]' "$work/native.json" >"$work/tmp/next"
         mv "$work/tmp/next" "$work/native.json"
         if [ -n "$out" ]; then
-            cp "$work/observed" "$out/$kind.bin"
+            cp "$work/observed" "$work/out/$kind.bin"
             echo "$kind $(jq .trials "$work/tmp/native") matched"
         fi
     done
@@ -891,9 +882,10 @@ registers() {
         echo 'Matched 1,959 distinct helpers, 659,094 native calls and 23 proof checks offline.'
         return
     fi
-    dispatch_modules "$work/new.json" "$out"
-    cp "$work/report" "$out/report.json"
-    echo "$(dispatch_shown .controls "$work/bundle.json") register report $(sha "$work/report")"
+    dispatch_modules "$work/new.json" "$work/out"
+    cp "$work/report" "$work/out/report.json"
+    controls=$(dispatch_shown .controls "$work/bundle.json")
+    dispatch_publish "$controls register report $(sha "$work/report")"
 }
 register_trial() {
     object_digest "$given" "$pin" 'wrong register object'
@@ -914,7 +906,7 @@ register_trial() {
 matrix() {
     condition=$(dispatch_folder "$condition")
     root=$archive folder=$archive/condition
-    if [ -z "$archive" ]; then root=$(dispatch_folder "$native") folder=$out; fi
+    if [ -z "$archive" ]; then root=$(dispatch_folder "$native") folder=$work/out; fi
     dispatch_read "$work/build.json" "$root/build.json" 16777216
     dispatch_json .inputs "$work/build.json" >"$work/inputs.json"
     pin=$(jq -r '."armv9.c"' "$work/inputs.json")
@@ -966,9 +958,6 @@ matrix() {
         jq -c --rawfile abi "$work/header" '.abi = $abi' "$work/actual.json" >"$work/tmp/next"
         step_pin "$folder/report.json" "$(dispatch_pin "matrices/$profile")" "$work/expected"
     else
-        mkdir -p "$(dirname "$out")"
-        dispatch_sound
-        mkdir "$out"
         observe
         jq -c --slurpfile runtime "$work/record.json" '.runtime = $runtime[0]' "$work/actual.json" >"$work/tmp/next"
         printf null >"$work/expected"
@@ -978,8 +967,14 @@ matrix() {
     dispatch_read "$work/recorded-header" "$folder/thumb_abi.h" 1048576
     proof_call "$work/result.json" wrapper_records matrix "$profile" "$work/saved.json" "$work/prior-bindings" \
         "$work/actual.json" "$work/build.json" "$work/rows" "$work/recorded-header" "$work/model.c" "$work/expected"
-    [ -n "$archive" ] || step_control pretty "$work/result.json" >"$out/report.json"
-    echo "$profile matched all 224 condition rows and both predicate tables. $(sha "$folder/report.json")"
+    text="$profile matched all 224 condition rows and both predicate tables."
+    if [ -n "$archive" ]; then
+        echo "$text $(sha "$folder/report.json")"
+        return
+    fi
+    step_control pretty "$work/result.json" >"$folder/report.json" || exit 1
+    mkdir -p "$(dirname "$out")"
+    dispatch_publish "$text $(sha "$folder/report.json")"
 }
 # The statement trees of both setup wrappers in each language, and the
 # instruction wrapper whose fetches are linked. The stock build without
@@ -1009,7 +1004,7 @@ observe() {
     for prototype in 'bool zConditionPassed(unit);' 'bool zConditionHolds(uint64_t);'; do
         grep -Fqx "$prototype" "$work/model.c" || proof_die 'condition prototype'
     done
-    cp "$work/header" "$out/thumb_abi.h"
+    cp "$work/header" "$work/out/thumb_abi.h"
     mkdir "$work/trial"
     cp "$work/header" "$work/trial/thumb_abi.h"
     cp "$here/thumb_condition.c" "$work/trial/"
@@ -1021,7 +1016,7 @@ observe() {
         state=0
         while [ "$state" -lt 16 ]; do
             (cd "$work/trial" && dispatch_timed 60 ./observe "$state" "$((0xd001 + 256 * condition_code))") \
-                </dev/null >>"$out/observations.txt" 2>"$work/tmp/stderr" || proof_die 'reset failed'
+                </dev/null >>"$work/out/observations.txt" 2>"$work/tmp/stderr" || proof_die 'reset failed'
             [ ! -s "$work/tmp/stderr" ] || proof_die 'reset failed'
             state=$((state + 1))
         done

@@ -117,7 +117,7 @@ if [ -n "$packet" ]; then packet=$(dispatch_folder "$packet"); fi
 if [ -n "$archive" ]; then archive=$(dispatch_folder "$archive"); fi
 if [ -n "$lean_bin" ]; then lean_bin=$(dispatch_folder "$lean_bin"); fi
 if [ -n "$gmp" ]; then gmp=$(dispatch_folder "$gmp"); fi
-collect() { dispatch_sound; mkdir "$out" || exit 1; }
+if [ -n "$out" ]; then dispatch_stage; fi
 
 # Pinned decoders of both languages. $sail and $c are the directories.
 model_pin() { # PIN: copy the authenticated model
@@ -228,10 +228,9 @@ full() {
         proof_replay "$work/modules" "$work/proof" "$jobs"
         dispatch_logs "$work/proof" >"$work/logs.json"
         record "$work/logs.json" "$work/c/probe.json"
-        collect
-        cp "$work/modules"/*.lean "$out/"
-        dispatch_pretty "$work/result.json" "$out/report.json"
-        echo 'Fresh Lean, leanchecker and native replay passed.'
+        cp "$work/modules"/*.lean "$work/out/"
+        dispatch_pretty "$work/result.json" "$work/out/report.json"
+        dispatch_publish 'Fresh Lean, leanchecker and native replay passed.'
     else
         dispatch_read "$work/old.json" "$archive/report.json" 1048576 "$(dispatch_pin dispatch)"
         for name in "$work/modules"/*.lean; do echo "${name##*/}"; done | sed 's,\.lean$,,' >"$work/tmp/members"
@@ -255,9 +254,9 @@ finish() {
     text=$2
     shift 2
     if [ -n "$out" ]; then
+        for name do cp "$work/data/$name" "$work/out/$name"; done
         mkdir -p "$(dirname "$out")"
-        collect
-        for name do cp "$work/data/$name" "$out/$name"; done
+        dispatch_publish "$text $(dispatch_sha "$work/data/report.json")"
     else
         for name do
             if [ "$name" = report.json ]; then
@@ -267,8 +266,8 @@ finish() {
             fi
             cmp -s "$work/tmp/old" "$work/data/$name" || proof_die "changed signature audit $name"
         done
+        echo "$text $(dispatch_sha "$work/data/report.json")"
     fi
-    echo "$text $(dispatch_sha "$work/data/report.json")"
 }
 signatures() {
     model_pin fixed
@@ -432,10 +431,9 @@ links() {
             echo 'Matched 87 sources and 42 additional conclusions. No Lean execution.'
         fi
     else
-        collect
-        dispatch_pretty "$work/result.json" "$out/report.json"
-        if [ "$mode" = bindings ]; then echo "Completed 134 modules. $(dispatch_sha "$out/report.json")"
-        else echo "Cold replay passed. $(dispatch_sha "$out/report.json")"; fi
+        dispatch_pretty "$work/result.json" "$work/out/report.json"
+        if [ "$mode" = bindings ]; then text='Completed 134 modules.'; else text='Cold replay passed.'; fi
+        dispatch_publish "$text $(dispatch_sha "$work/out/report.json")"
     fi
 }
 
@@ -495,10 +493,9 @@ retail() {
     printf '%s' "$trusted" >"$work/trusted"
     proof_call "$work/result.json" dispatch_tables retail "$work/all.json" "$work/logs.json" "$work/trusted"
     if [ -n "$out" ]; then
-        collect
-        cp "$work/extra/DispatchHandlers.lean" "$work/extra/DispatchRetail.lean" "$out/"
-        dispatch_pretty "$work/result.json" "$out/report.json"
-        echo 'Replayed Lean and leanchecker.'
+        cp "$work/extra/DispatchHandlers.lean" "$work/extra/DispatchRetail.lean" "$work/out/"
+        dispatch_pretty "$work/result.json" "$work/out/report.json"
+        dispatch_publish 'Replayed Lean and leanchecker.'
     else
         dispatch_same "$work/old.json" "$work/result.json" 'changed integration data'
         echo 'Recomputed sources and checked earlier conclusions. No kernel run.'
@@ -653,11 +650,12 @@ reset_faults() {
         cmp -s "$archive/PendingCases.lean" "$work/body" || proof_die 'wrong pending report'
         echo 'Matched 23 reset paths through unmatched exceptions. No program execution.'
     else
-        collect
-        cp "$before/traces.json" "$before/build.json" "$after/exits.json" "$after/repaired.json" "$out/"
-        cp "$work/body" "$out/PendingCases.lean"
-        dispatch_pretty "$work/result.json" "$out/report.json"
-        echo "$(dispatch_shown .encodings "$work/result.json") $(dispatch_shown .tags "$work/result.json") $(dispatch_sha "$out/report.json")"
+        cp "$before/traces.json" "$before/build.json" "$after/exits.json" "$after/repaired.json" "$work/out/"
+        cp "$work/body" "$work/out/PendingCases.lean"
+        dispatch_pretty "$work/result.json" "$work/out/report.json"
+        encodings=$(dispatch_shown .encodings "$work/result.json")
+        tags=$(dispatch_shown .tags "$work/result.json")
+        dispatch_publish "$encodings $tags $(dispatch_sha "$work/out/report.json")"
     fi
 }
 

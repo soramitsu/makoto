@@ -396,6 +396,48 @@ silenced 'missing digest' <<'END'
 printf '%s' "$(dispatch_pin fixed)" >"$work/argument"
 dispatch_done
 END
+# The files of a new run stay in the private folder until each digest is
+# known. A run with a silent reader leaves no output folder.
+silenced 'missing digest' <<'END'
+out=unpublished
+dispatch_stage
+echo '{}' >"$work/out/report.json"
+dispatch_publish "report $(dispatch_sha "$work/out/report.json")"
+dispatch_done
+END
+silenced 'an earlier step failed' <<'END'
+out=unpublished
+dispatch_stage
+: >"$work/broken"
+dispatch_publish report
+dispatch_done
+END
+[ ! -e unpublished ] || fail 'published a report without its digest'
+operation 0 '' <<'END'
+out=published
+dispatch_stage
+mkdir "$work/out/runs"
+echo '{}' >"$work/out/report.json"
+echo row >"$work/out/runs/rows"
+[ ! -e published ]
+dispatch_publish 'report ready'
+[ "$(cat published/report.json published/runs/rows)" = "$(printf '{}\nrow')" ]
+dispatch_done
+END
+[ "$(cat out)" = 'report ready' ] || fail 'wrong last line of a new run'
+operation 1 'output exists: published' <<'END'
+out=published
+dispatch_stage
+dispatch_done
+END
+rm -r published
+ln -s absent published
+operation 1 'output exists: published' <<'END'
+out=published
+dispatch_stage
+dispatch_done
+END
+rm published
 silenced '' <<'END'
 value=$(dispatch_sha "$work/input")
 dispatch_done
@@ -452,6 +494,6 @@ status=0
 [ "$status" != 0 ] || fail 'accepted an unset variable'
 total=$((total + 1))
 done
-[ "$total" = 218 ] || fail "ran $total cases"
+[ "$total" = 228 ] || fail "ran $total cases"
 echo "$total driver cases"
 test_finished=yes
