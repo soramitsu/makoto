@@ -10,7 +10,8 @@
 set -eu
 root=$(CDPATH='' cd "$(dirname "$0")/.." && pwd -P)
 parts="host syntax certify core image validate interp front obligations nativeproof nativesearch prove stage rejected
-    release recipe cgen harness lint sources wasm lean table speed contract_model"
+    release recipe cgen harness lint sources wasm lean table speed contract_model
+    equivalence_lean"
 compiler=${1:-$root/target/toolchain/makoto-seed}
 [ "$#" -eq 0 ] || shift
 case $compiler in /*) ;; *) compiler=$PWD/$compiler ;; esac
@@ -44,7 +45,7 @@ run() {
 }
 part() {
     if run "$1" > "$logs/$1" 2>&1; then
-        grep -E 'SKIPPED|NOT RUN|not run' "$logs/$1" || :
+        grep -E 'SKIPPED|NOT RUN|NOT COMPARED|not run' "$logs/$1" || :
         echo "$1: passed"
     else
         cat "$logs/$1" >&2
