@@ -63,6 +63,17 @@ cp packet/plain prepared/plain
 check prepared packet prepared
 printf x >>prepared/plain
 reject prepared packet prepared
+# The Python drivers of the step proofs are no longer staged. Another copy
+# of one is refused like every other changed file.
+cp packet/plain prepared/plain
+for name in top_control.py top_variant.py; do
+    printf abc >"packet/$name"
+    printf abc >"prepared/$name"
+    check prepared packet prepared
+    printf x >>"prepared/$name"
+    reject prepared packet prepared
+    rm "packet/$name" "prepared/$name"
+done
 
 # The condition inventory binds short theorem names and the recovered table.
 printf header >packet/thumb_abi.h

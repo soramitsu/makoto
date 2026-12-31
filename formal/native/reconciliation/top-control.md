@@ -44,12 +44,21 @@ verifies all ten ordered axiom reports. The two wrapper readers and the
 standalone checker share [the module hashes and theorem order](top_depth.json).
 The historical archive checks authenticate the original reader bytes,
 compare both lists in order and reconstruct the depth changes in the
-two original imports. The variant check pins that intermediate driver and
-the current launcher of the [classifier reader](exception_classes/README.md)
-separately. The archive checks never execute archived scripts.
+two original imports. The variant check pins that intermediate driver.
+Both checks also pin each file of this checkout that now replays the
+proof: `top_control.sh`, `step_host.sh`, `proof_host.sh` and the
+`step_control` package with its plans. The variant check adds
+`top_variant.sh`. A changed, missing or additional file is refused. The
+Python drivers that these files replaced may be missing, but a changed
+copy is refused as before. The pins are in
+[current.mkt](wrapper_depth/src/current.mkt). The archive checks never
+execute archived scripts.
 
 Run `sh wrapper_depth/test.sh` with Kamotsu and jq for a fixture replay.
 It checks the command log and theorem dependencies without invoking Lean.
+`--archive ISSUED LAST` takes the same two folders as the test of the
+[archive reader](wrapper_records/README.md). It also changes and removes
+each pinned file, adds others and expects a refusal.
 In the full port comparison, the two generated modules were reconstructed
 from the pinned Sail sources and matched the original module digests.
 The Lean 4.30 run matched the original 13-command log and
