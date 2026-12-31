@@ -172,9 +172,12 @@ ask_checker "$SEGMENT_TRIAL" probe 0 >"$work/probe"
 stopped=0
 for i in 1 2 3 4 5; do
     ask_checker "$SEGMENT_TRIAL" probe "$i" >"$work/probe"
-    "$work/host" <"$work/probe" >"$work/banks" 2>"$work/reason" 3>"$work/fault" 4>"$work/after"
-    # Only the state at the start and the one at the stop may appear.
-    if [ -s "$work/reason" ] && [ "$(wc -c <"$work/banks")" -eq 1568 ]; then stopped=$((stopped+1)); fi
+    code=0
+    "$work/host" <"$work/probe" >"$work/banks" 2>"$work/reason" 3>"$work/fault" 4>"$work/after" || code=$?
+    # The host refuses with status 3. Only the state at the start may appear.
+    if [ "$code" = 3 ] && [ -s "$work/reason" ] && [ "$(wc -c <"$work/banks")" -eq 784 ]; then
+        stopped=$((stopped+1))
+    fi
     jq -Rsc 'sub("\\s+$"; "")' "$work/reason" >>"$work/errors"
 done
 # The first segment has five objects and 312 bytes of marks. The eight

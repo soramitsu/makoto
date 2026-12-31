@@ -26,11 +26,12 @@ pub fn publication(prefix: &[u8]) -> Option<Vec<u8>> {
 }
 
 pub fn probe(k: usize) -> Option<Vec<u8>> {
-    if k >= 6 { return None; }
+    if k >= 7 { return None; }
     let single = k > 0;
     let steps = if single { 1u64 } else { 11u64 };
     let segments = if single { 1u64 } else { 2u64 };
-    let stop = BASE+4*steps;
+    // Program 6 returns to its stop address right after the fault.
+    let stop = if k == 6 { BASE+64 } else { BASE+4*steps };
     let mut out = writer();
     // Two boundaries for the first program and one for the others.
     let head = [BASE,stop,steps+1,5,1,segments,0,segments];
@@ -43,6 +44,7 @@ pub fn probe(k: usize) -> Option<Vec<u8>> {
     for j in 0usize..8usize { bank[4+j] = COLUMNS+0x1000000*(j as u64); }
     bank[12] = if k == 1 { STACK+1 } else if k == 2 { CAPTURE } else if k == 3 { RESULT }
         else if k == 4 { BASE } else { HEADER-1 };
+    if k == 6 { bank[31] = stop; }
     words64_le(&mut out,&bank);
     let maps = [BASE,4096,5,STACK,4096,3,CAPTURE,0x3000,3,RESULT-0xfa0,4096,3,COLUMNS,0x8000000,3];
     words64_le(&mut out,&maps);
@@ -66,8 +68,9 @@ pub fn probe(k: usize) -> Option<Vec<u8>> {
     }
     // Two instructions in each word. A nop fills the last one.
     if single {
-        // ldr x2,[x11] or str x2,[x11]
-        let code = [if k == 2 || k == 3 { 0xd503201ff9000162u64 } else { 0xd503201ff9400162u64 }];
+        // ldr x2,[x11] or str x2,[x11], in program 6 with a ret
+        let code = [if k == 2 || k == 3 { 0xd503201ff9000162u64 }
+            else if k == 6 { 0xd65f03c0f9400162u64 } else { 0xd503201ff9400162u64 }];
         words64_le(&mut out,&code);
     } else {
         // strh w1,[x0,#2]; strb w1,[x0,#4]; ldr w2,[x0,#4]; ldr x2,[x3] to [x10]

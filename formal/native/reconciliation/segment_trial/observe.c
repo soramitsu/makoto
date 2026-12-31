@@ -2,7 +2,8 @@
  * memory map, the first state, the boundaries and one table of objects per
  * segment. This adapter runs the code once and records the state at every
  * boundary and the bytes that each segment reads and writes. It makes no
- * claim about either. An access outside the table ends the run early.
+ * claim about either. An access outside the table ends the run with status
+ * 3. No later state is written, whatever Unicorn still executes.
  *
  * Input words: start, stop, instruction limit, then the numbers of maps,
  * installed blocks, boundaries, windows and segments. The register bank
@@ -61,7 +62,7 @@ struct segment {
 struct run {
     struct segment *segments;
     uint64_t total, current, windows, *window;
-    int over;
+    int over, fault;
 };
 
 static void state(uc_engine *cpu, struct run *run) {
@@ -81,6 +82,7 @@ static void boundary(uc_engine *cpu, uint64_t address, uint32_t size, void *cont
     struct run *run = context;
     (void)address;
     (void)size;
+    if (run->fault) return;
     state(cpu, run);
     if (run->current+1 < run->total) ++run->current;
     else {
@@ -95,6 +97,7 @@ static void transfer(uc_engine *cpu, uc_mem_type kind, uint64_t address,
     struct segment *s = run->segments + run->current;
     int write = kind == UC_MEM_WRITE;
     (void)value;
+    if (run->fault) return;
     for (uint64_t i = 0; i < s->count; ++i) {
         uint64_t *span = s->spans + 3*i, at = address - span[0];
         if (address < span[0] || at >= span[1] || (uint64_t)size > span[1]-at) continue;
@@ -106,6 +109,7 @@ static void transfer(uc_engine *cpu, uc_mem_type kind, uint64_t address,
     fprintf(stderr, "out-of-frame Unicorn access in segment %llu: %s of %d bytes at %#llx\n",
             (unsigned long long)run->current, write ? "write" : "read", size,
             (unsigned long long)address);
+    run->fault = 1;
     check(uc_emu_stop(cpu));
 }
 
@@ -159,7 +163,9 @@ int main(void) {
     check(uc_hook_add(cpu, &hook, UC_HOOK_MEM_READ | UC_HOOK_MEM_WRITE, (void *)transfer, &run, 1, 0));
     for (uint64_t i = 0; i < head[5]; ++i)
         check(uc_hook_add(cpu, &hook, UC_HOOK_CODE, (void *)boundary, &run, stops[i], stops[i]));
-    check(uc_emu_start(cpu, head[0], head[1], 0, head[2]));
+    uc_err ended = uc_emu_start(cpu, head[0], head[1], 0, head[2]);
+    if (run.fault) return 3;
+    check(ended);
     if (!run.over) state(cpu, &run);
     for (uint64_t i = 0; i <= run.current; ++i) {
         struct segment *s = run.segments + i;

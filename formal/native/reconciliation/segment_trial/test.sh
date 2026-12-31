@@ -121,7 +121,7 @@ test "$("$bin" slice ledger 7 2 | od -An -tu1 | tr -d ' \n')" = 78
 test -z "$("$bin" slice ledger 96 0)"
 reject 'short file' slice ledger 95 2
 reject 'short file' slice ledger 97 0
-reject '' probe 6
+reject '' probe 7
 
 # The accesses of a chain link of the measured length, 537,384 bytes. The
 # layout is that of the original observer: the segment and the number of its
@@ -206,7 +206,15 @@ if [ -n "${UNICORN_SDK:-}" ] && [ -n "${VECTOR_TRIALS:-}" ]; then
     # The batch of the retail link fixture loads its constants from the
     # image. Code may be fetched, never read.
     gzip -dc "$here/../retail_link/fixtures/install.gz" >image
-    "$bin" setup image | cat - columns | ./host >found 3>accesses 4>after 2>err
+    fault() {
+        code=0
+        ./host <input >found 3>accesses 4>after 2>err || code=$?
+        test "$code" = 3
+        test ! -s accesses
+        test ! -s after
+    }
+    "$bin" setup image | cat - columns >input
+    fault
     test "$(cat err)" = 'out-of-frame Unicorn access in segment 1: read of 8 bytes at 0x1001b8a7c'
     reject 'incomplete retail execution' follow 1 found prefixes
     # Small accesses are counted. Each object ends the run at its limits.
@@ -214,9 +222,11 @@ if [ -n "${UNICORN_SDK:-}" ] && [ -n "${VECTOR_TRIALS:-}" ]; then
     test ! -s err
     test "$(od -An -v -tu8 -j16 -N16 accesses | tr -s ' ')" = ' 4 3'
     test "$(od -An -v -tx1 -j136 -N8 accesses | tr -d ' \n')" = 0000020203010101
-    for i in 1 2 3 4 5; do
-        "$bin" probe "$i" | ./host >found 3>accesses 4>after 2>err
-        test "$(wc -c <found)" -eq 1568
+    # Program 6 returns to its stop address with the instruction after it.
+    for i in 1 2 3 4 5 6; do
+        "$bin" probe "$i" >input
+        fault
+        test "$(wc -c <found)" -eq 784
         cat err
     done >faults
     cat >expected <<'E3'
@@ -224,6 +234,7 @@ out-of-frame Unicorn access in segment 0: read of 8 bytes at 0x30ffff001
 out-of-frame Unicorn access in segment 0: write of 8 bytes at 0x320000000
 out-of-frame Unicorn access in segment 0: write of 8 bytes at 0x330000fa0
 out-of-frame Unicorn access in segment 0: read of 8 bytes at 0x100174000
+out-of-frame Unicorn access in segment 0: read of 8 bytes at 0x320001fff
 out-of-frame Unicorn access in segment 0: read of 8 bytes at 0x320001fff
 E3
     cmp expected faults
