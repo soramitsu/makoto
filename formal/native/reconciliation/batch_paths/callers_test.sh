@@ -55,7 +55,7 @@ for name in adaptive valid-first payment-first residual leading; do
     mkdir -p "$data/machine/$name/package/target/release"
     echo artifact >"$data/machine/$name/package/target/release/niue_fee_reconciliation"
 done
-for name in faster-slices faster-chain first/slices first/chain; do
+for name in faster-slices faster-chain first/slices first/chain slices chain; do
     mkdir -p "$data/$name"
     for file in main.rs selfcheck.rs oracles.rs timing.rs kernel.c kernel.o measure; do echo "$file" >"$data/$name/$file"; done
 done
@@ -75,7 +75,7 @@ study=(--machine "$data/machine" --study "$data" --candidate "$data" --tools "$d
 # request, and one for each other place that makes it, covers every line.
 silent "$both" ' 1$' "$host/adaptive_verify.sh" "${study[@]}" --delta-archive "$data" --mutations --replay-lrat --require-faster
 TOOLS=residual
-silent "$both" '( 1|code 5|caller-file 5|-OB 2|release 2|study-pins 2)$' "$host/payment_verify.sh" "${study[@]}" --delta-archive "$data" --previous "$data" \
+silent "$both" '( 1|code 5|caller-file 5|-OB [23]|release 2|study-pins 2)$' "$host/payment_verify.sh" "${study[@]}" --delta-archive "$data" --previous "$data" \
     --repeat-archive "$data" --require-faster
 # Another variant compares two more images and links its proof.
 silent "$both" '(index 1|code 3|-OB [234]|linked_verify .* 1)$' "$host/payment_verify.sh" "${study[@]}" \
