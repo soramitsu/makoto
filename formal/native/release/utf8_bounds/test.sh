@@ -1,8 +1,10 @@
 #!/bin/sh
 set -eu
+[ -z "${BASH_VERSION:-}" ] || set -o posix
 here=$(CDPATH='' cd -- "$(dirname "$0")" && pwd)
 temp=$(mktemp -d)
-trap 'rm -rf "$temp"' EXIT
+finished=
+trap 'rm -rf "$temp"; [ "$finished" = yes ] || exit 1' EXIT
 trap 'exit 1' HUP INT TERM
 if [ "$#" = 0 ]; then
     cp -R "$here/Kamotsu.toml" "$here/src" "$temp/"
@@ -158,3 +160,4 @@ if [ "${UTF8_BOUNDS_CHECK_LEAN:-0}" = 1 ]; then
         leanchecker "$name"
     done
 fi
+finished=yes

@@ -1,9 +1,11 @@
 #!/bin/sh
 # Compare boot headers, controls, cumulative offsets and packet refusals.
 set -eu
+[ -z "${BASH_VERSION:-}" ] || set -o posix
 here=$(CDPATH='' cd -- "$(dirname "$0")" && pwd)
 dir=$(mktemp -d)
-trap 'rm -rf "$dir"' EXIT
+finished=
+trap 'rm -rf "$dir"; [ "$finished" = yes ] || exit 1' EXIT
 trap 'exit 1' HUP INT TERM
 if [ "$#" = 0 ]; then
     cp -R "$here/src" "$here/Kamotsu.toml" "$dir/"
@@ -22,9 +24,13 @@ cd "$dir"
 reject() {
     reason=$1
     shift
-    if "$bin" "$@" >out 2>err; then exit 1; fi
-    test ! -s out
-    test "$(cat err)" = "$reason"
+    status=0
+    "$bin" "$@" >out 2>err || status=$?
+    # A crash or a missing program is no refusal.
+    if [ "$status" != 1 ] || [ -s out ] || [ "$(cat err)" != "$reason" ]; then
+        echo "expected \"$reason\" from $*, found status $status: $(cat err)" >&2
+        exit 1
+    fi
 }
 
 fixtures=$here/fixtures
@@ -114,9 +120,9 @@ gzip -dc "$fixtures/segments.json.gz" >pieces
 test "$(digest full)" = 9786dbbbdffec2ca5f61712dafb87dc550c26210bf6152107eff095b8be5b8ac
 for change in '.segments |= .[1:]' '.segments[4].index = 5' 'del(.segments[2].request_sha256)'; do
     jq -c "$change" pieces >bad
-    reject '' attach bad meta
+    reject 'incomplete segment record' attach bad meta
 done
-reject '' attach pieces pieces
+reject 'incomplete segment record' attach pieces pieces
 
 printf '[true,true,true,false,true]' >flags
 test "$("$bin" execution flags)" = 'fresh uninterrupted Sail execution'
@@ -141,3 +147,4 @@ for name in arm pcs; do
     reject 'unbound register support' sources "$here/.." "$here/continuous.json" bad support regs graph
 done
 echo 'Checked the boot pair, 89 control edits, 33 checkpoints, register bindings and synthetic archive and transport cases.'
+finished=yes
