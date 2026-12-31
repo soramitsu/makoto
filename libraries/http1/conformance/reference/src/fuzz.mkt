@@ -1,0 +1,265 @@
+// Random and mutated cases. The draws follow Python's random.Random(seed),
+// so a seed gives the cases that the earlier Python fuzzer gave.
+use std::bytes::append;
+
+/// The case being changed.
+pub struct Call {
+    pub op: u8,
+    pub numbers: [u32; 4],
+    pub data: Vec<u8>,
+}
+
+pub struct Random {
+    state: [u32; 624],
+    cursor: [usize; 1],
+}
+
+/// The offsets of the cases that are mutated.
+pub fn small(cases: &[u8]) -> Vec<usize> uses alloc {
+    let mut out: Vec<usize> = vec_new();
+    let mut start: usize = 0;
+    while start < cases.len()
+        decreases cases.len() - start
+    {
+        let c = corpus::at(&cases, start);
+        let room = vec_try_reserve(&mut out, 1);
+        if room && c.end - c.data <= 4096 { vec_push(&mut out, start); }
+        start = c.end;
+    }
+    out
+}
+
+pub fn random(seed: u32) -> Random {
+    let mut r = Random { state: [0u32; 624], cursor: [0usize; 1] };
+    std::mt19937::seed(&mut r.state, seed);
+    r
+}
+
+fn below(r: &mut Random, n: usize) -> usize {
+    let k = std::mt19937::below(&mut r.state, &mut r.cursor, n);
+    k
+}
+
+fn pick(r: &mut Random, choices: &[u32]) -> u32 {
+    let k = below(&mut r, choices.len());
+    choices[k]
+}
+
+/// One of the bytes that matter to a parser.
+fn telling(r: &mut Random) -> u8 {
+    let bytes = b"\r\n \t:,;=&?/%+{}\"\\0123456789abcdefABCDEF\0\x7f\x80\xff-_.~*@[]";
+    let k = below(&mut r, bytes.len());
+    bytes[k]
+}
+
+fn splice(c: &mut Call, at: usize, part: &[u8]) -> bool uses alloc {
+    let mut out: Vec<u8> = vec_new();
+    let a = append(&mut out, &c.data[0..at]);
+    let b = append(&mut out, &part);
+    let d = append(&mut out, &c.data[at..c.data.len()]);
+    let prior = mem_replace(&mut c.data, out);
+    a && b && d
+}
+
+fn cut(c: &mut Call, from: usize, count: usize) -> bool uses alloc {
+    let mut out: Vec<u8> = vec_new();
+    let end = if c.data.len() - from < count { c.data.len() } else { from + count };
+    let a = append(&mut out, &c.data[0..from]);
+    let b = append(&mut out, &c.data[end..c.data.len()]);
+    let prior = mem_replace(&mut c.data, out);
+    a && b
+}
+
+/// Insert one of 34 words at `at`.
+fn word(r: &mut Random, c: &mut Call, at: usize) -> bool uses alloc {
+    let k = below(&mut r, 34);
+    if k < 17 { return first_word(&mut c, at, k); }
+    second_word(&mut c, at, k)
+}
+
+fn first_word(c: &mut Call, at: usize, k: usize) -> bool uses alloc {
+    if k == 0 { return splice(&mut c, at, b"\r\n"); }
+    if k == 1 { return splice(&mut c, at, b"\r\n\r\n"); }
+    if k == 2 { return splice(&mut c, at, b"\n"); }
+    if k == 3 { return splice(&mut c, at, b"\r"); }
+    if k == 4 { return splice(&mut c, at, b" "); }
+    if k == 5 { return splice(&mut c, at, b"\t"); }
+    if k == 6 { return splice(&mut c, at, b"Content-Length: "); }
+    if k == 7 { return splice(&mut c, at, b"Transfer-Encoding: "); }
+    if k == 8 { return splice(&mut c, at, b"chunked"); }
+    if k == 9 { return splice(&mut c, at, b"Host: "); }
+    if k == 10 { return splice(&mut c, at, b"Connection: close"); }
+    if k == 11 { return splice(&mut c, at, b"keep-alive"); }
+    if k == 12 { return splice(&mut c, at, b"0\r\n\r\n"); }
+    if k == 13 { return splice(&mut c, at, b"ffffffffffffffff"); }
+    if k == 14 { return splice(&mut c, at, b"18446744073709551616"); }
+    if k == 15 { return splice(&mut c, at, b"Expect: 100-continue"); }
+    splice(&mut c, at, b"Origin: https://wallet.niue.test")
+}
+
+fn second_word(c: &mut Call, at: usize, k: usize) -> bool uses alloc {
+    if k == 17 { return splice(&mut c, at, b"Access-Control-Request-Method: POST"); }
+    if k == 18 { return splice(&mut c, at, b"Access-Control-Request-Headers: x-a, content-type"); }
+    if k == 19 { return splice(&mut c, at, b"OPTIONS"); }
+    if k == 20 { return splice(&mut c, at, b"HTTP/1.1"); }
+    if k == 21 { return splice(&mut c, at, b"HTTP/1.0"); }
+    if k == 22 { return splice(&mut c, at, b"HTTP/2.0"); }
+    if k == 23 { return splice(&mut c, at, b"%2F"); }
+    if k == 24 { return splice(&mut c, at, b"%00"); }
+    if k == 25 { return splice(&mut c, at, b"%zz"); }
+    if k == 26 { return splice(&mut c, at, b"+"); }
+    if k == 27 { return splice(&mut c, at, b"Bearer "); }
+    if k == 28 { return splice(&mut c, at, b"application/json"); }
+    if k == 29 { return splice(&mut c, at, b";charset=utf-8"); }
+    if k == 30 { return splice(&mut c, at, b"\"q\\\"s\""); }
+    if k == 31 { return splice(&mut c, at, b"[::1]"); }
+    if k == 32 { return splice(&mut c, at, b":65535"); }
+    splice(&mut c, at, b":65536")
+}
+
+/// Insert up to `most` bytes of `from` at `at`.
+fn copy_part(r: &mut Random, c: &mut Call, from: &[u8], most: usize, at: usize) -> bool uses alloc {
+    if from.len() == 0 { return true; }
+    let start = below(&mut r, from.len());
+    let count = 1 + below(&mut r, most);
+    let end = if from.len() - start < count { from.len() } else { start + count };
+    splice(&mut c, at, &from[start..end])
+}
+
+fn change(r: &mut Random, c: &mut Call, cases: &[u8], small: &[usize]) -> bool uses alloc {
+    let kind = below(&mut r, 9);
+    let n = c.data.len();
+    let at = below(&mut r, n + 1);
+    if kind == 1 {
+        let byte = telling(&mut r);
+        let one = [byte];
+        return splice(&mut c, at, &one);
+    }
+    if kind == 3 { return word(&mut r, &mut c, at); }
+    if kind == 5 {
+        let k = below(&mut r, small.len());
+        let other = corpus::at(&cases, small[k]);
+        return copy_part(&mut r, &mut c, &cases[other.data..other.end], 24, at);
+    }
+    if n == 0 { return true; }
+    if kind == 6 {
+        let keep = below(&mut r, n + 1);
+        return cut(&mut c, keep, n);
+    }
+    let i = below(&mut r, n);
+    if kind == 0 {
+        let bit = below(&mut r, 8);
+        c.data[i] = c.data[i] ^ (1u8 << (bit as u32));
+    } else if kind == 2 {
+        let count = 1 + below(&mut r, 4);
+        return cut(&mut c, i, count);
+    } else if kind == 4 {
+        let count = 1 + below(&mut r, 16);
+        let end = if n - i < count { n } else { i + count };
+        let part = std::bytes::copy(&c.data[i..end]);
+        return match part { Some(bytes) => splice(&mut c, at, &bytes), None => false };
+    } else if kind == 7 {
+        let byte = below(&mut r, 256);
+        c.data[i] = byte as u8;
+    } else if grammar::alpha(c.data[i]) {
+        c.data[i] = c.data[i] ^ 32;
+    }
+    true
+}
+
+fn random_bytes(r: &mut Random, c: &mut Call) -> bool uses alloc {
+    let sizes: [u32; 7] = [0, 1, 2, 5, 16, 64, 200];
+    let n = pick(&mut r, &sizes) as usize;
+    let room = vec_try_reserve(&mut c.data, n);
+    if !room { return false; }
+    // random() < 0.5
+    let few = std::mt19937::fraction53(&mut r.state, &mut r.cursor) < 4503599627370496;
+    for i in 0usize..n {
+        if few {
+            let byte = telling(&mut r);
+            vec_push(&mut c.data, byte);
+        } else {
+            let byte = below(&mut r, 256);
+            vec_push(&mut c.data, byte as u8);
+        }
+    }
+    true
+}
+
+fn limits(r: &mut Random, op: u8, p: &mut [u32; 4]) {
+    if op == corpus::REQUEST || op == corpus::RESPONSE {
+        let i = below(&mut r, 3);
+        let sizes: [u32; 9] = [0, 1, 2, 8, 16, 33, 64, 128, 4096];
+        p[i] = pick(&mut r, &sizes);
+    } else if op == corpus::REQUEST_BODY || op == corpus::RESPONSE_BODY {
+        let which: [u32; 3] = [0, 2, 3];
+        let i = pick(&mut r, &which) as usize;
+        if i == 3 {
+            let lines: [u32; 5] = [0, 1, 3, 8, 64];
+            let trailers: [u32; 5] = [0, 1, 4, 16, 4096];
+            let line = pick(&mut r, &lines);
+            let trailer = pick(&mut r, &trailers);
+            p[3] = line + 65536 * trailer;
+        } else {
+            let sizes: [u32; 6] = [0, 1, 5, 16, 64, 1048576];
+            p[i] = pick(&mut r, &sizes);
+        }
+    } else if op == corpus::TARGET {
+        let drawn = below(&mut r, 12) as u32;
+        let i = below(&mut r, 3);
+        p[i] = drawn;
+    } else if op == corpus::CORS {
+        p[0] = below(&mut r, 5) as u32;
+    } else if op == corpus::WRITE {
+        let i = below(&mut r, 4);
+        let codes: [u32; 9] = [99, 100, 200, 204, 304, 404, 600, 0, 7];
+        let rooms: [u32; 5] = [0, 15, 30, 60, 70000];
+        // Draw all four, then use one.
+        let code = pick(&mut r, &codes);
+        let mode = below(&mut r, 8) as u32;
+        let room = pick(&mut r, &rooms);
+        let split = below(&mut r, 8) as u32;
+        let drawn = [code, mode, room, split];
+        p[i] = drawn[i];
+    } else if op == corpus::SPLIT {
+        let i = below(&mut r, 4);
+        let steps: [u32; 5] = [1, 2, 3, 5, 64];
+        let bodies: [u32; 5] = [0, 1, 5, 64, 1048576];
+        let lines: [u32; 5] = [0, 1, 2, 4, 4096];
+        let trailers: [u32; 4] = [0, 1, 4, 4096];
+        let step = pick(&mut r, &steps);
+        let body = pick(&mut r, &bodies);
+        let line = pick(&mut r, &lines);
+        let trailer = pick(&mut r, &trailers);
+        let drawn = [step, body, line, trailer];
+        p[i] = drawn[i];
+    }
+}
+
+/// Change one of the small cases into the next one. Return false without memory.
+pub fn next(r: &mut Random, cases: &[u8], small: &[usize], out: &mut Call) -> bool uses alloc {
+    let k = below(&mut r, small.len());
+    let chosen = corpus::at(&cases, small[k]);
+    out.op = chosen.op;
+    out.numbers = chosen.numbers;
+    let prior = mem_replace(&mut out.data, vec_new());
+    // random() < 0.1
+    if std::mt19937::fraction53(&mut r.state, &mut r.cursor) <= 900719925474099 {
+        let drawn = random_bytes(&mut r, &mut out);
+        if !drawn { return false; }
+    } else {
+        let copied = append(&mut out.data, &cases[chosen.data..chosen.end]);
+        if !copied { return false; }
+        let counts: [u32; 6] = [1, 1, 1, 2, 3, 4];
+        let count = pick(&mut r, &counts);
+        for i in 0u32..count {
+            let changed = change(&mut r, &mut out, &cases, &small);
+            if !changed { return false; }
+        }
+    }
+    // random() < 0.2
+    if std::mt19937::fraction53(&mut r.state, &mut r.cursor) <= 1801439850948198 {
+        limits(&mut r, out.op, &mut out.numbers);
+    }
+    true
+}

@@ -1,0 +1,158 @@
+// Single field values: lists, media types, credentials and hosts.
+use std::byte_writer::Writer;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use std::bytes::equal;
+
+#[derive(Copy)]
+struct Media {
+    found: bool,
+    kind_end: usize,
+    subtype: usize,
+    subtype_end: usize,
+}
+
+fn skip_blank(v: &[u8], from: usize) -> usize {
+    let mut i = from;
+    while i < v.len() && grammar::blank(v[i]) { i += 1; }
+    i
+}
+
+/// The offset after a quoted string, or `from` if there is none.
+fn quoted_end(v: &[u8], from: usize) -> usize {
+    if from >= v.len() || v[from] != 34 { return from; }
+    let mut i = from + 1;
+    while i < v.len() {
+        let b = v[i];
+        if b == 34 { return i + 1; }
+        if b == 92 { i += 1; }
+        if i == v.len() || !grammar::content_byte(v[i]) { return from; }
+        i += 1;
+    }
+    from
+}
+
+/// type "/" subtype and parameters, which may be empty.
+fn media(v: &[u8]) -> Media {
+    let none = Media { found: false, kind_end: 0, subtype: 0, subtype_end: 0 };
+    let kind_end = grammar::token_end(&v, 0);
+    if kind_end == 0 || kind_end == v.len() || v[kind_end] != 47 { return none; }
+    let subtype = kind_end + 1;
+    let subtype_end = grammar::token_end(&v, subtype);
+    if subtype_end == subtype { return none; }
+    let mut at = subtype_end;
+    while at < v.len() {
+        at = skip_blank(&v, at);
+        if at == v.len() || v[at] != 59 { return none; }
+        at = skip_blank(&v, at + 1);
+        let name_end = grammar::token_end(&v, at);
+        if name_end > at {
+            if name_end == v.len() || v[name_end] != 61 { return none; }
+            let value = name_end + 1;
+            let token = grammar::token_end(&v, value);
+            at = if token > value { token } else { quoted_end(&v, value) };
+            if at == value { return none; }
+        }
+    }
+    Media { found: true, kind_end: kind_end, subtype: subtype, subtype_end: subtype_end }
+}
+
+fn ends_in_json(v: &[u8]) -> bool {
+    let n = v.len();
+    n >= 5 && v[n - 5] == 43 && grammar::same_word(&v[n - 4..n], b"json")
+}
+
+fn bearer(v: &[u8]) -> i64 {
+    if v.len() < 8 || !equal(&v[0..7], b"Bearer ") { return -1; }
+    for i in 7usize..v.len() {
+        if !grammar::visible(v[i]) { return -1; }
+    }
+    7
+}
+
+/// The spans of exactly two words, or zeroes.
+fn credentials(v: &[u8]) -> [usize; 4] {
+    let none = [0usize; 4];
+    let mut spans = [0usize; 4];
+    let mut words: usize = 0;
+    let mut inside = false;
+    for i in 0usize..v.len() {
+        let gap = grammar::blank(v[i]);
+        if !gap && !grammar::visible(v[i]) { return none; }
+        if !gap && !inside {
+            if words == 2 { return none; }
+            spans[2 * words] = i;
+            words += 1;
+        }
+        if !gap { spans[2 * words - 1] = i + 1; }
+        inside = !gap;
+    }
+    if words != 2 { return none; }
+    spans
+}
+
+fn name_byte(b: u8) -> bool {
+    grammar::alpha(b) || grammar::digit(b) || grammar::listed(b"-._~!$&'()*+,;=", b)
+}
+
+/// uri-host with an optional port of one to five digits, at most 65535.
+pub fn host(v: &[u8]) -> bool {
+    let mut at: usize = 0;
+    if v.len() > 0 && v[0] == 91 {
+        at = 1;
+        while at < v.len() && (grammar::hex_value(v[at]) < 16 || v[at] == 58 || v[at] == 46) { at += 1; }
+        if at == 1 || at == v.len() || v[at] != 93 { return false; }
+        at += 1;
+    } else {
+        while at < v.len() && v[at] != 58 {
+            if v[at] == 37 {
+                if v.len() - at < 3 || grammar::hex_value(v[at + 1]) > 15
+                    || grammar::hex_value(v[at + 2]) > 15 { return false; }
+                at += 3;
+            } else {
+                if !name_byte(v[at]) { return false; }
+                at += 1;
+            }
+        }
+    }
+    if at == v.len() { return true; }
+    if v[at] != 58 || v.len() - at > 6 { return false; }
+    let port = grammar::decimal(&v[at + 1..v.len()]);
+    match port { Some(n) => n <= 65535, None => false }
+}
+
+pub fn report(out: &mut Writer, v: &[u8]) uses alloc {
+    number(&mut out, if grammar::has_element(&v, b"close", false) { 1 } else { 0 });
+    text::flag(&mut out, grammar::has_element(&v, b"chunked", false));
+    let m = media(&v);
+    text::flag(&mut out, m.found);
+    let mut json = false;
+    let mut named = false;
+    if m.found {
+        text::count(&mut out, 0);
+        text::count(&mut out, m.kind_end);
+        text::count(&mut out, m.subtype);
+        text::count(&mut out, m.subtype_end);
+        json = grammar::same_word(&v[m.subtype..m.subtype_end], b"json");
+        named = json || ends_in_json(&v[m.subtype..m.subtype_end]);
+        json = json && grammar::same_word(&v[0..m.kind_end], b"application");
+    }
+    text::flag(&mut out, json);
+    text::flag(&mut out, named);
+    text::code(&mut out, bearer(&v));
+    let auth = credentials(&v);
+    let two = auth[3] > 0;
+    text::flag(&mut out, two);
+    if two {
+        for i in 0usize..4 { text::count(&mut out, auth[i]); }
+    }
+    text::flag(&mut out, host(&v));
+    let length = grammar::decimal(&v);
+    match length {
+        Some(n) => {
+            put(&mut out, b" 0 ");
+            number(&mut out, n);
+        }
+        None => { put(&mut out, b" -20"); }
+    }
+}

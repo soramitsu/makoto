@@ -1,0 +1,686 @@
+// Well-formed and malformed messages, written by hand. The fuzzer mutates
+// them.
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use std::byte_writer::take;
+use std::little_endian::load32;
+use std::little_endian::store32;
+
+pub const REQUEST: u8 = 1;
+pub const RESPONSE: u8 = 2;
+pub const REQUEST_BODY: u8 = 3;
+pub const RESPONSE_BODY: u8 = 4;
+pub const FIELD: u8 = 5;
+pub const TARGET: u8 = 6;
+pub const WRITE: u8 = 7;
+pub const CORS: u8 = 8;
+pub const SPLIT: u8 = 9;
+
+const MEGABYTE: u32 = 1048576;
+
+/// One call of the harness: an operation, its four numbers and the range of
+/// its bytes. The name comes before them.
+#[derive(Copy)]
+pub struct Case {
+    pub op: u8,
+    pub numbers: [u32; 4],
+    pub name: usize,
+    pub name_end: usize,
+    pub data: usize,
+    pub end: usize,
+}
+
+/// The record that the harness reads.
+pub fn call(out: &mut Writer, op: u8, numbers: [u32; 4], data: &[u8]) uses alloc {
+    let mut head = [0u8; 21];
+    head[0] = op;
+    for i in 0usize..4 { store32(&mut head, 1 + 4 * i, numbers[i]); }
+    store32(&mut head, 17, data.len() as u32);
+    put(&mut out, &head);
+    put(&mut out, &data);
+}
+
+/// A case is the length of its name, the name and the record.
+fn add(out: &mut Writer, name: &[u8], op: u8, numbers: [u32; 4], data: &[u8]) uses alloc {
+    let size = [name.len() as u8];
+    put(&mut out, &size);
+    put(&mut out, &name);
+    call(&mut out, op, numbers, &data);
+}
+
+/// The case at an offset. The next one starts at its end.
+pub fn at(cases: &[u8], start: usize) -> Case {
+    let name = start + 1;
+    let op = name + cases[start] as usize;
+    let mut numbers = [0u32; 4];
+    for i in 0usize..4 { numbers[i] = load32(&cases, op + 1 + 4 * i); }
+    let data = op + 21;
+    let size = load32(&cases, op + 17) as usize;
+    Case { op: cases[op], numbers: numbers, name: name, name_end: op, data: data, end: data + size }
+}
+
+/// The text so far. The writer starts over.
+fn built(text: &mut Writer) -> Vec<u8> uses alloc {
+    let done = take(&mut text);
+    let bytes: Vec<u8> = match done {
+        Some(v) => v,
+        None => { return vec_new(); }
+    };
+    return bytes;
+}
+
+fn repeat(text: &mut Writer, part: &[u8], count: usize) uses alloc {
+    for i in 0usize..count { put(&mut text, &part); }
+}
+
+/// One byte, repeated.
+fn fill(text: &mut Writer, byte: &[u8], count: usize) uses alloc {
+    let made = std::bytes::repeat(byte[0], count);
+    match made { Some(bytes) => { put(&mut text, &bytes); } None => {} }
+}
+
+// ---- Heads ----
+
+fn head_within(out: &mut Writer, name: &[u8], data: &[u8], head: u32, line: u32, fields: u32) uses alloc {
+    add(&mut out, &name, REQUEST, [head, line, fields, 0], &data);
+}
+
+fn head(out: &mut Writer, name: &[u8], data: &[u8]) uses alloc {
+    head_within(&mut out, &name, &data, 8192, 4096, 64);
+}
+
+fn request_heads(out: &mut Writer) uses alloc {
+    head(&mut out, b"minimal", b"GET / HTTP/1.1\r\n\r\n");
+    head(&mut out, b"http10", b"GET / HTTP/1.0\r\n\r\n");
+    head(&mut out, b"host", b"GET /healthz HTTP/1.1\r\nHost: localhost:8080\r\n\r\n");
+    head(&mut out, b"fields", b"POST /v1/x?y=1 HTTP/1.1\r\nHost: a\r\nContent-Type: application/json\r\nContent-Length: 2\r\n\r\n{}");
+    head(&mut out, b"ows", b"GET / HTTP/1.1\r\nX-A:   padded \t \r\nX-B:\r\nX-C: \r\n\r\n");
+    head(&mut out, b"obs-text value", b"GET / HTTP/1.1\r\nX-A: caf\xc3\xa9\r\n\r\n");
+    head(&mut out, b"leading crlf", b"\r\n\r\nGET / HTTP/1.1\r\n\r\n");
+    head(&mut out, b"leading lf", b"\nGET / HTTP/1.1\r\n\r\n");
+    head(&mut out, b"asterisk", b"OPTIONS * HTTP/1.1\r\nHost: a\r\n\r\n");
+    head(&mut out, b"absolute form", b"GET http://example.org/a?b HTTP/1.1\r\n\r\n");
+    head(&mut out, b"authority form", b"CONNECT example.org:443 HTTP/1.1\r\n\r\n");
+    head(&mut out, b"incomplete 1", b"GET / HTTP/1.1\r\n");
+    head(&mut out, b"incomplete 2", b"GET / HTTP/1.1\r\nHost: a\r\n\r");
+    head(&mut out, b"incomplete 3", b"GET / HT");
+    head(&mut out, b"incomplete cr", b"GET / HTTP/1.1\r");
+    head(&mut out, b"empty", b"");
+    head(&mut out, b"only crlf", b"\r\n");
+    head(&mut out, b"bare lf request line", b"GET / HTTP/1.1\nHost: a\r\n\r\n");
+    head(&mut out, b"bare lf field", b"GET / HTTP/1.1\r\nHost: a\n\r\n");
+    head(&mut out, b"bare lf end", b"GET / HTTP/1.1\r\nHost: a\r\n\n");
+    head(&mut out, b"bare cr", b"GET / HTTP/1.1\r\nHost: a\rb\r\n\r\n");
+    head(&mut out, b"nul in value", b"GET / HTTP/1.1\r\nX: a\0b\r\n\r\n");
+    head(&mut out, b"del in value", b"GET / HTTP/1.1\r\nX: a\x7fb\r\n\r\n");
+    head(&mut out, b"ctl in value", b"GET / HTTP/1.1\r\nX: a\x01b\r\n\r\n");
+    head(&mut out, b"vt in value", b"GET / HTTP/1.1\r\nX: a\x0bb\r\n\r\n");
+    head(&mut out, b"obs-fold", b"GET / HTTP/1.1\r\nX: a\r\n b\r\n\r\n");
+    head(&mut out, b"obs-fold tab", b"GET / HTTP/1.1\r\nX: a\r\n\tb\r\n\r\n");
+    head(&mut out, b"ws before first field", b"GET / HTTP/1.1\r\n Host: a\r\n\r\n");
+    head(&mut out, b"ws before colon", b"GET / HTTP/1.1\r\nHost : a\r\n\r\n");
+    head(&mut out, b"tab before colon", b"GET / HTTP/1.1\r\nHost\t: a\r\n\r\n");
+    head(&mut out, b"no colon", b"GET / HTTP/1.1\r\nHost a\r\n\r\n");
+    head(&mut out, b"empty name", b"GET / HTTP/1.1\r\n: a\r\n\r\n");
+    head(&mut out, b"bad name byte", b"GET / HTTP/1.1\r\nHo(st: a\r\n\r\n");
+    head(&mut out, b"utf8 name", b"GET / HTTP/1.1\r\nH\xc3\xb6st: a\r\n\r\n");
+    head(&mut out, b"double space method", b"GET  / HTTP/1.1\r\n\r\n");
+    head(&mut out, b"tab separator", b"GET\t/ HTTP/1.1\r\n\r\n");
+    head(&mut out, b"lowercase version", b"GET / http/1.1\r\n\r\n");
+    head(&mut out, b"http2", b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n");
+    head(&mut out, b"http12", b"GET / HTTP/1.2\r\n\r\n");
+    head(&mut out, b"http09", b"GET /\r\n\r\n");
+    head(&mut out, b"version extra", b"GET / HTTP/1.11\r\n\r\n");
+    head(&mut out, b"version short", b"GET / HTTP/1.\r\n\r\n");
+    head(&mut out, b"trailing space", b"GET / HTTP/1.1 \r\n\r\n");
+    head(&mut out, b"empty method", b" / HTTP/1.1\r\n\r\n");
+    head(&mut out, b"bad method byte", b"G@T / HTTP/1.1\r\n\r\n");
+    head(&mut out, b"fragment", b"GET /a#b HTTP/1.1\r\n\r\n");
+    head(&mut out, b"quote in target", b"GET /a\"b HTTP/1.1\r\n\r\n");
+    head(&mut out, b"space in target", b"GET /a b HTTP/1.1\r\n\r\n");
+    head(&mut out, b"utf8 target", b"GET /caf\xc3\xa9 HTTP/1.1\r\n\r\n");
+    head(&mut out, b"brace target", b"GET /{x} HTTP/1.1\r\n\r\n");
+    head(&mut out, b"backslash target", b"GET /a\\b HTTP/1.1\r\n\r\n");
+    head(&mut out, b"percent target", b"GET /a%20b HTTP/1.1\r\n\r\n");
+    head_within(&mut out, b"head limit exact", b"GET / HTTP/1.1\r\n\r\n", 18, 64, 4);
+    head_within(&mut out, b"head limit minus one", b"GET / HTTP/1.1\r\n\r\n", 17, 64, 4);
+    head_within(&mut out, b"head limit partial", b"GET / HTTP/1.1\r\n", 10, 64, 4);
+    head_within(&mut out, b"line limit exact", b"GET / HTTP/1.1\r\nX: 12345\r\n\r\n", 64, 14, 4);
+    head_within(&mut out, b"line limit over", b"GET / HTTP/1.1\r\nX: 1234567890123\r\n\r\n", 64, 14, 4);
+    head_within(&mut out, b"request line over", b"GET /aaaaaaaaaaaaaa HTTP/1.1\r\n\r\n", 64, 14, 4);
+    head_within(&mut out, b"field count exact", b"GET / HTTP/1.1\r\nA: 1\r\nB: 2\r\n\r\n", 64, 64, 2);
+    head_within(&mut out, b"field count over", b"GET / HTTP/1.1\r\nA: 1\r\nB: 2\r\nC: 3\r\n\r\n", 64, 64, 2);
+    head_within(&mut out, b"zero field limit", b"GET / HTTP/1.1\r\nA: 1\r\n\r\n", 64, 64, 0);
+    head_within(&mut out, b"zero limits", b"GET / HTTP/1.1\r\n\r\n", 0, 0, 0);
+    head(&mut out, b"header injection", b"GET / HTTP/1.1\r\nX: a\r\nContent-Length: 5\r\n\r\n");
+    head(&mut out, b"response line as request", b"HTTP/1.1 200 OK\r\n\r\n");
+    head(&mut out, b"garbage", b"\x16\x03\x01\x02\0\x01\0\x01\xfc\x03\x03");
+    head(&mut out, b"pipelined", b"GET /a HTTP/1.1\r\n\r\nGET /b HTTP/1.1\r\n\r\n");
+}
+
+fn status(out: &mut Writer, name: &[u8], data: &[u8]) uses alloc {
+    add(&mut out, &name, RESPONSE, [8192, 4096, 64, 0], &data);
+}
+
+fn response_heads(out: &mut Writer) uses alloc {
+    status(&mut out, b"ok", b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nhi");
+    status(&mut out, b"empty reason", b"HTTP/1.1 204 \r\n\r\n");
+    status(&mut out, b"no reason space", b"HTTP/1.1 204\r\n\r\n");
+    status(&mut out, b"http 1.0", b"HTTP/1.0 404 Not Found\r\nServer: x\r\n\r\n");
+    status(&mut out, b"http 2.0", b"HTTP/2.0 200 OK\r\n\r\n");
+    status(&mut out, b"lower-case version", b"http/1.1 200 OK\r\n\r\n");
+    status(&mut out, b"status 99", b"HTTP/1.1 099 Low\r\n\r\n");
+    status(&mut out, b"status 600", b"HTTP/1.1 600 High\r\n\r\n");
+    status(&mut out, b"status 100", b"HTTP/1.1 100 Continue\r\n\r\n");
+    status(&mut out, b"status 599", b"HTTP/1.1 599 Edge\r\n\r\n");
+    status(&mut out, b"two-digit status", b"HTTP/1.1 20 OK\r\n\r\n");
+    status(&mut out, b"four-digit status", b"HTTP/1.1 2000 OK\r\n\r\n");
+    status(&mut out, b"letter in status", b"HTTP/1.1 2a0 OK\r\n\r\n");
+    status(&mut out, b"reason with obs-text", b"HTTP/1.1 200 \xe3\x81\x82\r\n\r\n");
+    status(&mut out, b"reason with tab", b"HTTP/1.1 200 O\tK\r\n\r\n");
+    status(&mut out, b"reason with NUL", b"HTTP/1.1 200 O\0K\r\n\r\n");
+    status(&mut out, b"leading CRLF refused", b"\r\nHTTP/1.1 200 OK\r\n\r\n");
+    status(&mut out, b"bare LF", b"HTTP/1.1 200 OK\nA: b\r\n\r\n");
+    status(&mut out, b"bare CR", b"HTTP/1.1 200 OK\rA: b\r\n\r\n");
+    status(&mut out, b"obs-fold", b"HTTP/1.1 200 OK\r\nA: b\r\n c\r\n\r\n");
+    status(&mut out, b"space before colon", b"HTTP/1.1 200 OK\r\nA : b\r\n\r\n");
+    status(&mut out, b"partial", b"HTTP/1.1 200 OK\r\nA: b\r\n");
+    status(&mut out, b"partial status line", b"HTTP/1.1 20");
+    status(&mut out, b"empty", b"");
+    status(&mut out, b"double space", b"HTTP/1.1  200 OK\r\n\r\n");
+    status(&mut out, b"version only", b"HTTP/1.1\r\n\r\n");
+    let mut text = writer();
+    put(&mut text, b"HTTP/1.1 200 OK\r\nF0: v\r\nF1: v\r\nF2: v\r\nF3: v\r\nF4: v\r\n\r\n");
+    let many = built(&mut text);
+    add(&mut out, b"many fields", RESPONSE, [8192, 4096, 4, 0], &many);
+    put(&mut text, b"HTTP/1.1 200 OK\r\nA: ");
+    fill(&mut text, b"x", 100);
+    put(&mut text, b"\r\n\r\n");
+    let long = built(&mut text);
+    add(&mut out, b"head limit", RESPONSE, [64, 4096, 64, 0], &long);
+}
+
+// ---- Whole messages: framing and smuggling ----
+
+fn message(out: &mut Writer, name: &[u8], data: &[u8]) uses alloc {
+    add(&mut out, &name, REQUEST_BODY, [8192, 64, MEGABYTE, 4096 + 65536 * 4096], &data);
+}
+
+/// A POST head with a Host field. The text continues it.
+fn post_within(out: &mut Writer, name: &[u8], text: &[u8], body: u32, line: u32, trailer: u32) uses alloc {
+    let mut whole = writer();
+    put(&mut whole, b"POST /x HTTP/1.1\r\nHost: h\r\n");
+    put(&mut whole, &text);
+    let data = built(&mut whole);
+    add(&mut out, &name, REQUEST_BODY, [8192, 64, body, line + 65536 * trailer], &data);
+}
+
+fn post(out: &mut Writer, name: &[u8], text: &[u8]) uses alloc {
+    post_within(&mut out, &name, &text, MEGABYTE, 4096, 4096);
+}
+
+/// Post the chunks written so far.
+fn coded(out: &mut Writer, name: &[u8], chunks: &mut Writer, body: u32) uses alloc {
+    let mut text = writer();
+    let data = built(&mut chunks);
+    put(&mut text, b"Transfer-Encoding: chunked\r\n\r\n");
+    put(&mut text, &data);
+    let whole = built(&mut text);
+    post_within(&mut out, &name, &whole, body, 4096, 4096);
+}
+
+/// One-byte chunks, each with an extension of `pad` bytes.
+fn extended(text: &mut Writer, byte: &[u8], pad: usize, count: usize) uses alloc {
+    for i in 0usize..count {
+        put(&mut text, b"1;");
+        fill(&mut text, &byte, pad);
+        put(&mut text, b"\r\nA\r\n");
+    }
+}
+
+/// A last chunk with an extension of `pad` bytes.
+fn last_extended(text: &mut Writer, pad: usize) uses alloc {
+    put(&mut text, b"0;");
+    fill(&mut text, b"y", pad);
+    put(&mut text, b"\r\n\r\n");
+}
+
+// Size lines may use 16 + 2 * size bytes for each chunk. What exceeds that is
+// carried from chunk to chunk and may reach 1024.
+fn floods(out: &mut Writer) uses alloc {
+    let mut text = writer();
+    extended(&mut text, b"x", 4080, 15);
+    put(&mut text, b"0\r\n\r\n");
+    coded(&mut out, b"F3 extension flood", &mut text, 16);
+    for i in 0usize..15 {
+        fill(&mut text, b"0", 4080);
+        put(&mut text, b"1\r\nA\r\n");
+    }
+    put(&mut text, b"0\r\n\r\n");
+    coded(&mut out, b"F3 leading-zero flood", &mut text, 16);
+    put(&mut text, b"1\r\nA\r\n");
+    last_extended(&mut text, 3000);
+    coded(&mut out, b"F3 last-chunk extension 3000", &mut text, 16);
+    last_extended(&mut text, 1038);
+    coded(&mut out, b"F3 last-chunk extension at slack", &mut text, MEGABYTE);
+    last_extended(&mut text, 1039);
+    coded(&mut out, b"F3 last-chunk extension over slack", &mut text, MEGABYTE);
+    extended(&mut text, b"e", 116, 10);
+    put(&mut text, b"0\r\n\r\n");
+    coded(&mut out, b"F3 ten 100-byte excesses", &mut text, MEGABYTE);
+    extended(&mut text, b"e", 116, 11);
+    put(&mut text, b"0\r\n\r\n");
+    coded(&mut out, b"F3 eleven 100-byte excesses", &mut text, MEGABYTE);
+    extended(&mut text, b"e", 116, 10);
+    put(&mut text, b"258\r\n");
+    fill(&mut text, b"B", 600);
+    put(&mut text, b"\r\n");
+    extended(&mut text, b"e", 116, 10);
+    put(&mut text, b"0\r\n\r\n");
+    coded(&mut out, b"F3 large chunk pays back the excess", &mut text, MEGABYTE);
+    repeat(&mut text, b"00000001\r\nA\r\n", 300);
+    put(&mut text, b"00000000\r\n\r\n");
+    coded(&mut out, b"F3 fixed-width sizes", &mut text, MEGABYTE);
+    repeat(&mut text, b"1\r\nA\r\n", 2000);
+    put(&mut text, b"0\r\n\r\n");
+    coded(&mut out, b"F3 one-byte chunks", &mut text, MEGABYTE);
+}
+
+fn padded_size(out: &mut Writer) uses alloc {
+    let mut text = writer();
+    fill(&mut text, b"0", 40);
+    put(&mut text, b"1\r\nx\r\n0\r\n\r\n");
+    coded(&mut out, b"chunk-size many leading zeros", &mut text, MEGABYTE);
+}
+
+fn request_bodies(out: &mut Writer) uses alloc {
+    message(&mut out, b"no body", b"GET / HTTP/1.1\r\nHost: h\r\n\r\n");
+    post(&mut out, b"content-length", b"Content-Length: 5\r\n\r\nhello");
+    post(&mut out, b"content-length partial", b"Content-Length: 5\r\n\r\nhel");
+    post(&mut out, b"content-length extra bytes", b"Content-Length: 2\r\n\r\nhello");
+    post(&mut out, b"content-length zero", b"Content-Length: 0\r\n\r\n");
+    post(&mut out, b"leading zeros", b"Content-Length: 0005\r\n\r\nhello");
+    post(&mut out, b"plus sign", b"Content-Length: +5\r\n\r\nhello");
+    post(&mut out, b"minus sign", b"Content-Length: -5\r\n\r\nhello");
+    post(&mut out, b"hex length", b"Content-Length: 0x5\r\n\r\nhello");
+    post(&mut out, b"empty length", b"Content-Length: \r\n\r\nhello");
+    post(&mut out, b"list length", b"Content-Length: 5, 5\r\n\r\nhello");
+    post(&mut out, b"space inside length", b"Content-Length: 5 5\r\n\r\nhello");
+    post(&mut out, b"duplicate equal CL", b"Content-Length: 5\r\nContent-Length: 5\r\n\r\nhello");
+    post(&mut out, b"duplicate different CL", b"Content-Length: 5\r\nContent-Length: 6\r\n\r\nhello!");
+    post(&mut out, b"duplicate CL leading zero", b"Content-Length: 5\r\nContent-Length: 05\r\n\r\nhello");
+    post_within(&mut out, b"CL u64 max", b"Content-Length: 18446744073709551615\r\n\r\n", 2147483647, 4096, 4096);
+    post(&mut out, b"CL u64 overflow", b"Content-Length: 18446744073709551616\r\n\r\n");
+    post(&mut out, b"CL huge", b"Content-Length: 99999999999999999999999999\r\n\r\n");
+    post_within(&mut out, b"CL over limit", b"Content-Length: 11\r\n\r\nhello world", 10, 4096, 4096);
+    post_within(&mut out, b"CL at limit", b"Content-Length: 10\r\n\r\nhelloworld", 10, 4096, 4096);
+    post(&mut out, b"chunked", b"Transfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n0\r\n\r\n");
+    post(&mut out, b"chunked upper-case", b"Transfer-Encoding: CHUNKED\r\n\r\n1\r\nx\r\n0\r\n\r\n");
+    post(&mut out, b"chunked two chunks", b"Transfer-Encoding: chunked\r\n\r\n3\r\nabc\r\n2\r\nde\r\n0\r\n\r\n");
+    post(&mut out, b"chunked hex size", b"Transfer-Encoding: chunked\r\n\r\nA\r\n0123456789\r\n0\r\n\r\n");
+    post(&mut out, b"chunked lower hex", b"Transfer-Encoding: chunked\r\n\r\na\r\n0123456789\r\n0\r\n\r\n");
+    post(&mut out, b"chunked extension", b"Transfer-Encoding: chunked\r\n\r\n5;name=value\r\nhello\r\n0\r\n\r\n");
+    post(&mut out, b"chunked extension ws", b"Transfer-Encoding: chunked\r\n\r\n5 ;a\r\nhello\r\n0\r\n\r\n");
+    post(&mut out, b"chunked ws without ext", b"Transfer-Encoding: chunked\r\n\r\n5 \r\nhello\r\n0\r\n\r\n");
+    post(&mut out, b"chunked trailer", b"Transfer-Encoding: chunked\r\n\r\n1\r\nx\r\n0\r\nX-T: 1\r\n\r\n");
+    post(&mut out, b"chunked trailer bad name", b"Transfer-Encoding: chunked\r\n\r\n1\r\nx\r\n0\r\nX T: 1\r\n\r\n");
+    post_within(&mut out, b"chunked trailer too long", b"Transfer-Encoding: chunked\r\n\r\n1\r\nx\r\n0\r\nX-T: 123456789\r\n\r\n", 1048576, 4096, 8);
+    post_within(&mut out, b"chunked size line too long", b"Transfer-Encoding: chunked\r\n\r\n00000001\r\nx\r\n0\r\n\r\n", 1048576, 4, 64);
+    post(&mut out, b"chunked partial", b"Transfer-Encoding: chunked\r\n\r\n5\r\nhel");
+    floods(&mut out);
+    post(&mut out, b"chunked missing last chunk", b"Transfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n");
+    post(&mut out, b"chunked bare LF after size", b"Transfer-Encoding: chunked\r\n\r\n5\nhello\r\n0\r\n\r\n");
+    post(&mut out, b"chunked bad delimiter", b"Transfer-Encoding: chunked\r\n\r\n5\r\nhelloXX0\r\n\r\n");
+    post(&mut out, b"chunked data longer than size", b"Transfer-Encoding: chunked\r\n\r\n3\r\nhello\r\n0\r\n\r\n");
+    post(&mut out, b"chunked empty size", b"Transfer-Encoding: chunked\r\n\r\n\r\nhello\r\n0\r\n\r\n");
+    post(&mut out, b"chunked negative size", b"Transfer-Encoding: chunked\r\n\r\n-5\r\nhello\r\n0\r\n\r\n");
+    post(&mut out, b"chunked 0x prefix", b"Transfer-Encoding: chunked\r\n\r\n0x5\r\nhello\r\n0\r\n\r\n");
+    post(&mut out, b"chunk-size overflow", b"Transfer-Encoding: chunked\r\n\r\n10000000000000000\r\nx\r\n0\r\n\r\n");
+    post(&mut out, b"chunk-size u64 max", b"Transfer-Encoding: chunked\r\n\r\nffffffffffffffff\r\nx\r\n0\r\n\r\n");
+    padded_size(&mut out);
+    post_within(&mut out, b"chunked over limit", b"Transfer-Encoding: chunked\r\n\r\n6\r\nhello!\r\n0\r\n\r\n", 5, 4096, 4096);
+    post_within(&mut out, b"chunked sum over limit", b"Transfer-Encoding: chunked\r\n\r\n3\r\nabc\r\n3\r\ndef\r\n0\r\n\r\n", 5, 4096, 4096);
+    post(&mut out, b"CL.TE", b"Content-Length: 6\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\nG");
+    post(&mut out, b"TE.CL", b"Transfer-Encoding: chunked\r\nContent-Length: 3\r\n\r\n8\r\nSMUGGLED\r\n0\r\n\r\n");
+    post(&mut out, b"TE.TE duplicate", b"Transfer-Encoding: chunked\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n");
+    post(&mut out, b"TE obfuscated space", b"Transfer-Encoding : chunked\r\n\r\n0\r\n\r\n");
+    post(&mut out, b"TE obfuscated value", b"Transfer-Encoding: xchunked\r\n\r\n0\r\n\r\n");
+    post(&mut out, b"TE list", b"Transfer-Encoding: gzip, chunked\r\n\r\n0\r\n\r\n");
+    post(&mut out, b"TE identity", b"Transfer-Encoding: identity\r\n\r\n");
+    post(&mut out, b"TE chunked with tab", b"Transfer-Encoding:\tchunked\t\r\n\r\n0\r\n\r\n");
+    message(&mut out, b"TE in HTTP/1.0", b"POST /x HTTP/1.0\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n");
+    post(&mut out, b"TE obs-fold", b"Transfer-Encoding:\r\n chunked\r\n\r\n0\r\n\r\n");
+    post(&mut out, b"TE with NUL", b"Transfer-Encoding: chunked\0\r\n\r\n0\r\n\r\n");
+    post(&mut out, b"CL with NUL", b"Content-Length: 5\0\r\n\r\nhello");
+    post(&mut out, b"header injection CR in value", b"X-A: a\rContent-Length: 5\r\n\r\nhello");
+    post(&mut out, b"header injection LF in value", b"X-A: a\nContent-Length: 5\r\n\r\nhello");
+    message(&mut out, b"http 1.0 keep-alive", b"GET / HTTP/1.0\r\nConnection: keep-alive\r\n\r\n");
+    message(&mut out, b"http 1.0 close", b"GET / HTTP/1.0\r\n\r\n");
+    message(&mut out, b"http 1.1 close", b"GET / HTTP/1.1\r\nHost: h\r\nConnection: close\r\n\r\n");
+    message(&mut out, b"connection list", b"GET / HTTP/1.1\r\nHost: h\r\nConnection: Upgrade, CLOSE\r\n\r\n");
+    message(&mut out, b"connection both", b"GET / HTTP/1.0\r\nConnection: keep-alive\r\nConnection: close\r\n\r\n");
+    message(&mut out, b"missing host 1.1", b"GET / HTTP/1.1\r\n\r\n");
+    message(&mut out, b"missing host 1.0", b"GET / HTTP/1.0\r\n\r\n");
+    message(&mut out, b"duplicate host", b"GET / HTTP/1.1\r\nHost: a\r\nHost: a\r\n\r\n");
+    message(&mut out, b"host with port", b"GET / HTTP/1.1\r\nHost: example.test:8080\r\n\r\n");
+    message(&mut out, b"host port too big", b"GET / HTTP/1.1\r\nHost: example.test:65536\r\n\r\n");
+    message(&mut out, b"host ipv6", b"GET / HTTP/1.1\r\nHost: [::1]:443\r\n\r\n");
+    message(&mut out, b"host with path", b"GET / HTTP/1.1\r\nHost: a/b\r\n\r\n");
+    message(&mut out, b"host with userinfo", b"GET / HTTP/1.1\r\nHost: user@a\r\n\r\n");
+    message(&mut out, b"empty host", b"GET / HTTP/1.1\r\nHost:\r\n\r\n");
+    post(&mut out, b"expect continue", b"Expect: 100-continue\r\nContent-Length: 1\r\n\r\n");
+    post(&mut out, b"expect upper", b"Expect: 100-Continue\r\nContent-Length: 1\r\n\r\n");
+}
+
+fn reply_within(out: &mut Writer, name: &[u8], data: &[u8], body: u32) uses alloc {
+    add(&mut out, &name, RESPONSE_BODY, [8192, 0, body, 4096 + 65536 * 4096], &data);
+}
+
+fn reply(out: &mut Writer, name: &[u8], data: &[u8]) uses alloc {
+    reply_within(&mut out, &name, &data, MEGABYTE);
+}
+
+fn reply_to_head(out: &mut Writer, name: &[u8], data: &[u8]) uses alloc {
+    add(&mut out, &name, RESPONSE_BODY, [8192, 1, MEGABYTE, 4096 + 65536 * 4096], &data);
+}
+
+fn response_bodies(out: &mut Writer) uses alloc {
+    reply(&mut out, b"length", b"HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\nabc");
+    reply(&mut out, b"close-delimited", b"HTTP/1.1 200 OK\r\n\r\nabc");
+    reply(&mut out, b"chunked", b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nabc\r\n0\r\n\r\n");
+    reply_to_head(&mut out, b"HEAD with length", b"HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\n");
+    reply_to_head(&mut out, b"HEAD ignores bad CL", b"HTTP/1.1 200 OK\r\nContent-Length: x\r\n\r\n");
+    reply(&mut out, b"204", b"HTTP/1.1 204 No Content\r\nContent-Length: 3\r\n\r\n");
+    reply(&mut out, b"304", b"HTTP/1.1 304 Not Modified\r\nContent-Length: 3\r\n\r\n");
+    reply(&mut out, b"100", b"HTTP/1.1 100 Continue\r\n\r\n");
+    reply(&mut out, b"response CL.TE", b"HTTP/1.1 200 OK\r\nContent-Length: 3\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n");
+    reply(&mut out, b"response duplicate CL", b"HTTP/1.1 200 OK\r\nContent-Length: 3\r\nContent-Length: 4\r\n\r\nabcd");
+    reply(&mut out, b"response 1.0 TE", b"HTTP/1.0 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n");
+    reply(&mut out, b"response 1.0 keep-alive", b"HTTP/1.0 200 OK\r\nConnection: keep-alive\r\nContent-Length: 0\r\n\r\n");
+    reply(&mut out, b"response close", b"HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 0\r\n\r\n");
+    reply_within(&mut out, b"response over limit", b"HTTP/1.1 200 OK\r\nContent-Length: 30\r\n\r\n", 10);
+}
+
+// ---- Single field values ----
+
+fn field(out: &mut Writer, name: &[u8], data: &[u8]) uses alloc {
+    add(&mut out, &name, FIELD, [0u32; 4], &data);
+}
+
+fn field_values(out: &mut Writer) uses alloc {
+    field(&mut out, b"json", b"application/json");
+    field(&mut out, b"json charset", b"application/json; charset=utf-8");
+    field(&mut out, b"json upper", b"Application/JSON");
+    field(&mut out, b"json quoted param", b"application/json; charset=\"utf-8\"");
+    field(&mut out, b"json quoted escape", b"application/json; a=\"x\\\"y\"");
+    field(&mut out, b"json unterminated quote", b"application/json; a=\"x");
+    field(&mut out, b"problem+json", b"application/problem+json");
+    field(&mut out, b"text/json", b"text/json");
+    field(&mut out, b"+json alone", b"application/+json");
+    field(&mut out, b"jsonx", b"application/jsonx");
+    field(&mut out, b"no subtype", b"application");
+    field(&mut out, b"empty subtype", b"application/");
+    field(&mut out, b"space before slash", b"application /json");
+    field(&mut out, b"empty param", b"application/json;");
+    field(&mut out, b"double semicolon", b"application/json;;");
+    field(&mut out, b"param without value", b"application/json; charset");
+    field(&mut out, b"param ws around equals", b"application/json; charset = utf-8");
+    field(&mut out, b"trailing space", b"application/json ");
+    field(&mut out, b"bearer", b"Bearer abc.def-ghi");
+    field(&mut out, b"bearer lower scheme", b"bearer abc");
+    field(&mut out, b"bearer two spaces", b"Bearer  abc");
+    field(&mut out, b"bearer empty token", b"Bearer ");
+    field(&mut out, b"bearer token with space", b"Bearer a b");
+    field(&mut out, b"bearer tab", b"Bearer\tabc");
+    field(&mut out, b"bearer obs-text", b"Bearer ab\xff");
+    field(&mut out, b"bearer only", b"Bearer");
+    field(&mut out, b"dpop", b"DPoP xyz");
+    field(&mut out, b"three parts", b"Bearer a b");
+    field(&mut out, b"auth tabs", b"Bearer\t\tabc");
+    field(&mut out, b"close list", b"keep-alive, Close");
+    field(&mut out, b"close empty elements", b" , ,close,");
+    field(&mut out, b"closed", b"closed");
+    field(&mut out, b"chunked list", b"gzip,chunked");
+    field(&mut out, b"host plain", b"example.test");
+    field(&mut out, b"host port", b"example.test:443");
+    field(&mut out, b"host empty port", b"example.test:");
+    field(&mut out, b"host six-digit port", b"example.test:123456");
+    field(&mut out, b"host pct", b"ex%41mple");
+    field(&mut out, b"host bad pct", b"ex%4");
+    field(&mut out, b"host ipv6", b"[2001:db8::1]");
+    field(&mut out, b"host empty brackets", b"[]");
+    field(&mut out, b"host unclosed bracket", b"[::1");
+    field(&mut out, b"host empty", b"");
+    field(&mut out, b"cl", b"12345");
+    field(&mut out, b"cl max", b"18446744073709551615");
+    field(&mut out, b"cl overflow", b"18446744073709551616");
+    field(&mut out, b"cl empty", b"");
+}
+
+// ---- Targets ----
+
+/// The numbers choose a route pattern, a query name and the output size.
+fn target_within(out: &mut Writer, name: &[u8], data: &[u8], pattern: u32, query: u32, room: u32) uses alloc {
+    add(&mut out, &name, TARGET, [pattern, query, room, 0], &data);
+}
+
+fn target(out: &mut Writer, name: &[u8], data: &[u8], pattern: u32, query: u32) uses alloc {
+    target_within(&mut out, &name, &data, pattern, query, 4096);
+}
+
+fn targets(out: &mut Writer) uses alloc {
+    target(&mut out, b"healthz", b"/healthz", 0, 0);
+    target(&mut out, b"healthz slash", b"/healthz/", 0, 0);
+    target(&mut out, b"maker", b"/redemptions/op-1/maker", 1, 0);
+    target(&mut out, b"maker encoded id", b"/redemptions/op%2D1/maker", 1, 0);
+    target(&mut out, b"maker empty id", b"/redemptions//maker", 1, 0);
+    target(&mut out, b"maker extra", b"/redemptions/a/b/maker", 1, 0);
+    target(&mut out, b"kyc", b"/v1/kyc/submissions/abc?x=1", 2, 0);
+    target(&mut out, b"statement", b"/validation-fee/accounts/acc/statement/head", 3, 0);
+    target(&mut out, b"two caps", b"/a/b", 4, 0);
+    target(&mut out, b"two caps trailing", b"/a/b/", 4, 0);
+    target(&mut out, b"prefix", b"/v1/abc", 5, 0);
+    target(&mut out, b"adjacent caps pattern", b"/ab", 6, 0);
+    target(&mut out, b"unterminated pattern", b"/a/b", 7, 0);
+    target(&mut out, b"too many caps", b"/a/b/c", 8, 0);
+    target(&mut out, b"empty cap name", b"/x/y", 9, 0);
+    target(&mut out, b"query id", b"/x?id=7&page=2", 0, 0);
+    target(&mut out, b"query repeated", b"/x?id=1&id=2&id", 0, 0);
+    target(&mut out, b"query page", b"/x?id=7&page=2", 0, 1);
+    target(&mut out, b"query plus name", b"/x?a+b=1", 0, 2);
+    target(&mut out, b"query pct name", b"/x?a%20b=1", 0, 2);
+    target(&mut out, b"query bad pct name", b"/x?q%zz=1&id=2", 0, 0);
+    target(&mut out, b"query bad pct value", b"/x?id=%zz", 0, 0);
+    target(&mut out, b"query empty pairs", b"/x?&&id=3&", 0, 0);
+    target(&mut out, b"query no value", b"/x?q", 0, 3);
+    target(&mut out, b"query equals in value", b"/x?q=a=b", 0, 3);
+    target(&mut out, b"pct path", b"/a%20b", 0, 0);
+    target(&mut out, b"pct slash", b"/a%2Fb", 0, 0);
+    target(&mut out, b"pct slash in query", b"/a?b=%2F", 0, 0);
+    target(&mut out, b"pct NUL", b"/a%00b", 0, 0);
+    target(&mut out, b"pct DEL", b"/a%7f", 0, 0);
+    target(&mut out, b"pct truncated", b"/a%2", 0, 0);
+    target(&mut out, b"pct bad hex", b"/a%g0", 0, 0);
+    target(&mut out, b"plus in path", b"/a+b", 0, 0);
+    target(&mut out, b"plus in query", b"/a?b=c+d", 0, 0);
+    target(&mut out, b"pct upper", b"/%E3%81%82", 0, 0);
+    target(&mut out, b"asterisk", b"*", 0, 0);
+    target(&mut out, b"absolute", b"http://example.test/x", 0, 0);
+    target(&mut out, b"authority", b"example.test:443", 0, 0);
+    target(&mut out, b"authority with at", b"user@example.test", 0, 0);
+    target(&mut out, b"empty", b"", 0, 0);
+    target_within(&mut out, b"small out buffer", b"/abcdef", 0, 0, 3);
+    target_within(&mut out, b"exact out buffer", b"/abc", 0, 0, 4);
+    target_within(&mut out, b"zero out buffer", b"/", 0, 0, 0);
+}
+
+// ---- Writer ----
+
+/// Mode bits: 1 the growing writer, 2 a request, 4 always a length. The
+/// first `split` bytes are a field value, the rest is the body.
+fn write_within(out: &mut Writer, name: &[u8], code: u32, mode: u32, data: &[u8], split: u32, room: u32) uses alloc {
+    add(&mut out, &name, WRITE, [code, mode, room, split], &data);
+}
+
+fn write(out: &mut Writer, name: &[u8], code: u32, mode: u32, data: &[u8], split: u32) uses alloc {
+    write_within(&mut out, &name, code, mode, &data, split, 70000);
+}
+
+fn numbered(first: &[u8], code: u32, middle: &[u8], mode: u32) -> Vec<u8> uses alloc {
+    let mut text = writer();
+    put(&mut text, &first);
+    number(&mut text, code as u64);
+    put(&mut text, &middle);
+    number(&mut text, mode as u64);
+    built(&mut text)
+}
+
+fn written(out: &mut Writer) uses alloc {
+    let codes: [u32; 17] = [100, 101, 200, 201, 204, 304, 400, 401, 404, 413, 415, 422, 429, 500, 503, 299, 599];
+    for i in 0usize..17 {
+        for mode in 0u32..2 {
+            let name = numbered(b"status ", codes[i], b" mode ", mode);
+            write(&mut out, &name, codes[i], mode, b"abc{}", 3);
+            let empty = numbered(b"status ", codes[i], b" empty body mode ", mode);
+            write(&mut out, &empty, codes[i], mode, b"v", 1);
+        }
+    }
+    write(&mut out, b"status 99", 99, 0, b"", 0);
+    write(&mut out, b"status 600", 600, 0, b"", 0);
+    write(&mut out, b"status 99 vec", 99, 1, b"", 0);
+    write(&mut out, b"header injection CRLF", 200, 0, b"a\r\nX-Evil: 1body", 13);
+    write(&mut out, b"header injection LF vec", 200, 1, b"a\nb", 3);
+    write(&mut out, b"value leading space", 200, 0, b" a", 2);
+    write(&mut out, b"value trailing tab", 200, 0, b"a\t", 2);
+    write(&mut out, b"value obs-text", 200, 0, b"\xe3\x81\x82", 3);
+    write(&mut out, b"value NUL", 200, 0, b"a\0", 2);
+    write(&mut out, b"empty value", 200, 0, b"body", 0);
+    write_within(&mut out, b"tiny buffer", 200, 0, b"body", 0, 10);
+    write_within(&mut out, b"buffer one short", 200, 0, b"ab", 0, 50);
+    write_within(&mut out, b"buffer exact", 200, 0, b"ab", 0, 51);
+    let mut text = writer();
+    fill(&mut text, b"x", 60000);
+    let fixed = built(&mut text);
+    write(&mut out, b"large body", 200, 0, &fixed, 0);
+    fill(&mut text, b"y", 60000);
+    let growing = built(&mut text);
+    write(&mut out, b"large body vec", 200, 1, &growing, 0);
+    write(&mut out, b"request get", 0, 2, b"t", 1);
+    write(&mut out, b"request post body", 1, 2, b"tbody", 1);
+    write(&mut out, b"request put with length", 2, 6, b"t", 1);
+    write(&mut out, b"request delete vec", 3, 3, b"t", 1);
+    write(&mut out, b"request post body vec", 1, 3, b"t{\"a\":1}", 1);
+    write(&mut out, b"request bad method", 4, 2, b"t", 1);
+    write(&mut out, b"request empty method", 5, 2, b"t", 1);
+    write(&mut out, b"request bad method vec", 4, 3, b"t", 1);
+}
+
+// ---- CORS ----
+
+fn optional(text: &mut Writer, name: &[u8], value: &[u8]) uses alloc {
+    if value.len() == 0 { return; }
+    put(&mut text, &name);
+    put(&mut text, &value);
+    put(&mut text, b"\r\n");
+}
+
+/// A request with the three CORS fields that are not empty.
+fn asks(out: &mut Writer, policy: u32, name: &[u8], verb: &[u8], origin: &[u8], method: &[u8], headers: &[u8])
+    uses alloc
+{
+    let mut text = writer();
+    put(&mut text, &verb);
+    put(&mut text, b" /v1/x HTTP/1.1\r\nHost: api.niue.test\r\n");
+    optional(&mut text, b"Origin: ", &origin);
+    optional(&mut text, b"Access-Control-Request-Method: ", &method);
+    optional(&mut text, b"Access-Control-Request-Headers: ", &headers);
+    put(&mut text, b"\r\n");
+    let mut label = writer();
+    put(&mut label, b"cfg");
+    number(&mut label, policy as u64);
+    put(&mut label, b" ");
+    put(&mut label, &name);
+    let data = built(&mut text);
+    let title = built(&mut label);
+    add(&mut out, &title, CORS, [policy, 0, 0, 0], &data);
+}
+
+fn origins(out: &mut Writer) uses alloc {
+    let wallet = b"https://wallet.niue.test";
+    let operator = b"https://operator.niue.test";
+    let ask = b"OPTIONS";
+    for k in 0u32..5 {
+        asks(&mut out, k, b"preflight wallet", &ask, &wallet, b"POST", b"");
+        asks(&mut out, k, b"preflight operator", &ask, &operator, b"PUT", b"authorization, content-type");
+        asks(&mut out, k, b"preflight other origin", &ask, b"https://evil.test", b"POST", b"");
+        asks(&mut out, k, b"preflight no origin", &ask, b"", b"POST", b"");
+        asks(&mut out, k, b"preflight PATCH", &ask, &wallet, b"PATCH", b"");
+        asks(&mut out, k, b"preflight lower method", &ask, &wallet, b"post", b"");
+        asks(&mut out, k, b"preflight bad method token", &ask, &wallet, b"PO ST", b"");
+        asks(&mut out, k, b"preflight headers", &ask, &wallet, b"GET", b"Content-Type, X-Request-Id");
+        asks(&mut out, k, b"preflight empty header element", &ask, &wallet, b"GET", b"content-type,,x");
+        asks(&mut out, k, b"preflight bad header name", &ask, &wallet, b"GET", b"content type");
+        asks(&mut out, k, b"preflight header not allowed", &ask, &operator, b"GET", b"x-evil");
+        asks(&mut out, k, b"options without ACRM", &ask, &wallet, b"", b"");
+        asks(&mut out, k, b"actual wallet", b"GET", &wallet, b"", b"");
+        asks(&mut out, k, b"actual operator", b"POST", &operator, b"", b"");
+        asks(&mut out, k, b"actual other", b"GET", b"https://evil.test", b"", b"");
+        asks(&mut out, k, b"actual no origin", b"GET", b"", b"", b"");
+        asks(&mut out, k, b"actual with ACRM", b"GET", &wallet, b"POST", b"");
+        asks(&mut out, k, b"origin case differs", &ask, b"https://Wallet.niue.test", b"POST", b"");
+        asks(&mut out, k, b"origin trailing slash", &ask, b"https://wallet.niue.test/", b"POST", b"");
+        asks(&mut out, k, b"lower-case options", b"options", &wallet, b"POST", b"");
+    }
+    add(&mut out, b"bad request head", CORS, [0u32; 4], b"OPTIONS /x HTTP/1.1\nHost: a\r\n\r\n");
+}
+
+// ---- Chunked bodies fed in pieces ----
+
+fn split(out: &mut Writer, body: u32, data: &[u8]) uses alloc {
+    let steps: [u32; 5] = [1, 2, 3, 7, 1000];
+    for i in 0usize..5 {
+        let name = numbered(b"body ", body, b" step ", steps[i]);
+        add(&mut out, &name, SPLIT, [steps[i], MEGABYTE, 4096, 4096], &data);
+    }
+}
+
+fn splits(out: &mut Writer) uses alloc {
+    split(&mut out, 0, b"5\r\nhello\r\n0\r\n\r\n");
+    split(&mut out, 1, b"3;a=b\r\nabc\r\n2 ; x\r\nde\r\n0\r\nX-T: 1\r\nY: 2\r\n\r\n");
+    split(&mut out, 2, b"1\r\nx\r\n0\r\n\r\nEXTRA");
+    split(&mut out, 3, b"5\r\nhel");
+    split(&mut out, 4, b"5\r\nhello\n0\r\n\r\n");
+    split(&mut out, 5, b"ffffffffffffffff0\r\n");
+    split(&mut out, 6, b"0\r\nbad trailer\r\n\r\n");
+    split(&mut out, 7, b"10\r\n\0\x01\x02\x03\x04\x05\x06\x07\x08\t\n\x0b\x0c\r\x0e\x0f\r\n0\r\n\r\n");
+    // The carried excess must survive a split anywhere.
+    let mut text = writer();
+    extended(&mut text, b"e", 116, 10);
+    put(&mut text, b"0\r\n\r\n");
+    let within = built(&mut text);
+    split(&mut out, 8, &within);
+    extended(&mut text, b"e", 116, 11);
+    put(&mut text, b"0\r\n\r\n");
+    let over = built(&mut text);
+    split(&mut out, 9, &over);
+    put(&mut text, b"1\r\nA\r\n");
+    last_extended(&mut text, 1039);
+    let last = built(&mut text);
+    split(&mut out, 10, &last);
+}
+
+pub fn all() -> Vec<u8> uses alloc {
+    let mut out = writer();
+    request_heads(&mut out);
+    response_heads(&mut out);
+    request_bodies(&mut out);
+    response_bodies(&mut out);
+    field_values(&mut out);
+    targets(&mut out);
+    written(&mut out);
+    origins(&mut out);
+    splits(&mut out);
+    built(&mut out)
+}

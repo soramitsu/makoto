@@ -1,0 +1,116 @@
+// Character classes and list rules of RFC 9110 and RFC 3986.
+use std::bytes::equal;
+
+pub const CR: u8 = 13;
+pub const LF: u8 = 10;
+pub const SP: u8 = 32;
+
+pub fn listed(set: &[u8], b: u8) -> bool {
+    for i in 0usize..set.len() {
+        if set[i] == b { return true; }
+    }
+    false
+}
+
+pub fn digit(b: u8) -> bool { b >= 48 && b <= 57 }
+
+pub fn alpha(b: u8) -> bool { (b >= 65 && b <= 90) || (b >= 97 && b <= 122) }
+
+/// The value of a hexadecimal digit, or 16.
+pub fn hex_value(b: u8) -> u8 {
+    if digit(b) { return b - 48; }
+    if b >= 65 && b <= 70 { return b - 55; }
+    if b >= 97 && b <= 102 { return b - 87; }
+    16
+}
+
+pub fn token_byte(b: u8) -> bool {
+    alpha(b) || digit(b) || listed(b"!#$%&'*+-.^_`|~", b)
+}
+
+/// unreserved, sub-delims, "%" and gen-delims without "#".
+pub fn target_byte(b: u8) -> bool {
+    alpha(b) || digit(b) || listed(b"-._~!$&'()*+,;=:/?[]@%", b)
+}
+
+pub fn blank(b: u8) -> bool { b == 32 || b == 9 }
+
+pub fn visible(b: u8) -> bool { b >= 33 && b <= 126 }
+
+pub fn content_byte(b: u8) -> bool { visible(b) || b >= 128 || blank(b) }
+
+pub fn token(v: &[u8]) -> bool {
+    for i in 0usize..v.len() {
+        if !token_byte(v[i]) { return false; }
+    }
+    v.len() > 0
+}
+
+/// The end of the token starting at `at`.
+pub fn token_end(v: &[u8], at: usize) -> usize {
+    let mut i = at;
+    while i < v.len() && token_byte(v[i]) { i += 1; }
+    i
+}
+
+pub fn lower(b: u8) -> u8 { if b >= 65 && b <= 90 { b + 32 } else { b } }
+
+/// Equality without regard to ASCII case.
+pub fn same_word(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() { return false; }
+    for i in 0usize..a.len() {
+        if lower(a[i]) != lower(b[i]) { return false; }
+    }
+    true
+}
+
+pub struct Part {
+    pub start: usize,
+    pub end: usize,
+}
+
+/// Remove optional whitespace around v[start..end].
+pub fn trim(v: &[u8], start: usize, end: usize) -> Part {
+    let mut a = start;
+    while a < end && blank(v[a]) { a += 1; }
+    let mut b = end;
+    while b > a && blank(v[b - 1]) { b -= 1; }
+    Part { start: a, end: b }
+}
+
+/// The next element of a comma list. Its end is the comma or the list's end.
+pub fn element_end(v: &[u8], start: usize) -> usize {
+    let mut i = start;
+    while i < v.len() && v[i] != 44 { i += 1; }
+    i
+}
+
+/// Whether a comma list has the word, compared exactly or without case.
+pub fn has_element(v: &[u8], word: &[u8], exact: bool) -> bool {
+    let mut at: usize = 0;
+    while at <= v.len()
+        decreases v.len() + 1 - at
+    {
+        let end = element_end(&v, at);
+        let part = trim(&v, at, end);
+        if part.start < part.end {
+            let same = if exact { equal(&v[part.start..part.end], &word) }
+                else { same_word(&v[part.start..part.end], &word) };
+            if same { return true; }
+        }
+        at = end + 1;
+    }
+    false
+}
+
+/// A run of digits that fits in 64 bits.
+pub fn decimal(v: &[u8]) -> Option<u64> {
+    if v.len() == 0 { return None; }
+    let mut n: u128 = 0;
+    for i in 0usize..v.len() {
+        if !digit(v[i]) { return None; }
+        if n <= 18446744073709551615 { n = 10 * n + (v[i] - 48) as u128; }
+    }
+    if n > 18446744073709551615 { return None; }
+    Some(n as u64)
+}

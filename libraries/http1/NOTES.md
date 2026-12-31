@@ -338,11 +338,19 @@ Commands are run from `/Users/takemiyamakoto/soramitsudev/makoto` with
 - `$K --package libraries/http1 test --native`
 - `$K --package libraries/http1/conformance check` and `build` (checked native harness
   at `conformance/target/debug/http1_conformance`; a fault exits 101..106)
-- `python3.12 libraries/http1/conformance/corpus.py`: hand-written corpus against the
-  independent reference `conformance/reference.py` (stdlib only, written from the RFC
-  grammar and the actix-cors source, not from the Makoto code)
-- `python3.12 libraries/http1/conformance/fuzz.py --seed N --cases M`: mutated and
-  random inputs for every operation; each batch must exit 0 and agree line for line.
+- `sh libraries/http1/conformance/test.sh`: the hand-written corpus and 20000 random calls
+  against the independent Makoto reference in `conformance/reference/` (written from the RFC
+  grammars and the actix-cors source, not from the library), then calls and lines that
+  must be refused. Both programs are built with their contracts checked. `BIN` selects the
+  tools (default `target/toolchain`), and `SANITIZE=1` adds the address and undefined
+  behavior sanitizers.
+- `sh libraries/http1/conformance/test.sh SEED CASES`: random and mutated calls for every
+  operation with another seed; the lines must agree one for one.
+
+The reference, corpus and fuzzer replace `corpus.py`, `fuzz.py`, `harness.py` and
+`reference.py` (last at revision 924fb0a69). Their calls and expected lines were
+byte-identical for the corpus and for 20000 cases with each of the seeds 1, 2 and 3.
+`test.sh` pins the SHA-256 of both for the corpus and for seed 1.
 
 Last run (2026-12-19, frozen compiler head-d5d61bd, after the review F3/F4 fixes; the
 2026-12-18 figures are in brackets):
@@ -352,8 +360,8 @@ Last run (2026-12-19, frozen compiler head-d5d61bd, after the review F3/F4 fixes
 | `$K --package libraries/http1 check` | passed: 2832 obligations, 106 functions, 25 spec functions, 14 lemmas, 146 examples, nothing open [2553, 100, 14, 5, 139] |
 | `$K --package libraries/http1 test --native` | 149 of 149 tests and examples passed in the interpreter; 149 agree natively, 0 disagree [142] |
 | `$K --package libraries/http1/conformance build` | proof replay accepted 3073 obligations; linked `conformance/target/debug/http1_conformance` (checked build) [check: 2794] |
-| `python3.12 conformance/corpus.py` | 530 agree, 0 disagree, harness exit 0 (request heads 66, response heads 28, request messages 85, response messages 14, field values 47, targets 43, writer 91, CORS 101, chunked split 55) [505] |
-| `python3.12 conformance/fuzz.py --seed S --cases 200000 --batch 5000`, S = 1..5 | 1 000 000 cases, 0 disagree, 0 faulting batches (every batch exited 0) |
+| corpus (then `corpus.py`) | 530 agree, 0 disagree, harness exit 0 (request heads 66, response heads 28, request messages 85, response messages 14, field values 47, targets 43, writer 91, CORS 101, chunked split 55) [505] |
+| fuzzer (then `fuzz.py`), 200000 cases with each of the seeds 1 to 5 | 1 000 000 cases, 0 disagree, 0 faulting batches (every batch exited 0) |
 | `python3.12 ../REVIEW/protocols/http1/smuggle.py` | 0 contradicting cases of 84 |
 | `python3.12 ../REVIEW/protocols/http1/chunk_ext.py` | 0 amplified bodies accepted (exit 0) [3 accepted, exit 1] |
 | `python3.12 ../REVIEW/protocols/http1/lane-fixes/chunk_overhead_bound.py` | 784 bodies: 200 accepted within the bound, 584 refused with -35, 0 violations |
@@ -396,7 +404,7 @@ unused before the last chunk; an excess above `CHUNK_OVERHEAD_SLACK` (1024) is
 they keep their own `max_trailer`). Plain one-byte chunks (`1\r\nA\r\n`, 6 wire bytes
 per byte) and fixed-width sizes (`00000001`) stay accepted. Proved: the new clause
 `result >= 0 ==> (st[0] <= 7 ==> st[5] <= CHUNK_OVERHEAD_SLACK)`, memory and arithmetic
-safety of the new code. `conformance/reference.py` applies the same rule, so the corpus
+safety of the new code. The reference applies the same rule, so the corpus
 and fuzz compare the Makoto decoder with an independent implementation of it.
 
 Tested:

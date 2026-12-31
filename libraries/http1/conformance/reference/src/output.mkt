@@ -1,0 +1,186 @@
+// The messages the writer should produce, read back with the reference
+// parser.
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::integer;
+use std::byte_writer::number;
+use std::byte_writer::finish;
+use std::bytes::equal;
+
+const NO_ROOM: i64 = -50;
+const STATUS: i64 = -51;
+const VALUE: i64 = -53;
+const BODY: i64 = -54;
+const METHOD: i64 = -55;
+
+fn reason(out: &mut Writer, status: u32) uses alloc {
+    if status == 100 { put(&mut out, b"Continue"); }
+    else if status == 101 { put(&mut out, b"Switching Protocols"); }
+    else if status == 200 { put(&mut out, b"OK"); }
+    else if status == 201 { put(&mut out, b"Created"); }
+    else if status == 202 { put(&mut out, b"Accepted"); }
+    else if status == 203 { put(&mut out, b"Non Authoritative Information"); }
+    else if status == 204 { put(&mut out, b"No Content"); }
+    else if status == 205 { put(&mut out, b"Reset Content"); }
+    else if status == 206 { put(&mut out, b"Partial Content"); }
+    else if status < 400 { redirection(&mut out, status); }
+    else if status < 500 { client_error(&mut out, status); }
+    else if status == 500 { put(&mut out, b"Internal Server Error"); }
+    else if status == 501 { put(&mut out, b"Not Implemented"); }
+    else if status == 502 { put(&mut out, b"Bad Gateway"); }
+    else if status == 503 { put(&mut out, b"Service Unavailable"); }
+    else if status == 504 { put(&mut out, b"Gateway Timeout"); }
+    else if status == 505 { put(&mut out, b"HTTP Version Not Supported"); }
+}
+
+fn redirection(out: &mut Writer, status: u32) uses alloc {
+    if status == 300 { put(&mut out, b"Multiple Choices"); }
+    else if status == 301 { put(&mut out, b"Moved Permanently"); }
+    else if status == 302 { put(&mut out, b"Found"); }
+    else if status == 303 { put(&mut out, b"See Other"); }
+    else if status == 304 { put(&mut out, b"Not Modified"); }
+    else if status == 307 { put(&mut out, b"Temporary Redirect"); }
+    else if status == 308 { put(&mut out, b"Permanent Redirect"); }
+}
+
+fn client_error(out: &mut Writer, status: u32) uses alloc {
+    if status == 400 { put(&mut out, b"Bad Request"); }
+    else if status == 401 { put(&mut out, b"Unauthorized"); }
+    else if status == 402 { put(&mut out, b"Payment Required"); }
+    else if status == 403 { put(&mut out, b"Forbidden"); }
+    else if status == 404 { put(&mut out, b"Not Found"); }
+    else if status == 405 { put(&mut out, b"Method Not Allowed"); }
+    else if status == 406 { put(&mut out, b"Not Acceptable"); }
+    else if status == 408 { put(&mut out, b"Request Timeout"); }
+    else if status == 409 { put(&mut out, b"Conflict"); }
+    else if status == 410 { put(&mut out, b"Gone"); }
+    else if status == 411 { put(&mut out, b"Length Required"); }
+    else if status == 412 { put(&mut out, b"Precondition Failed"); }
+    else if status == 413 { put(&mut out, b"Payload Too Large"); }
+    else if status == 414 { put(&mut out, b"URI Too Long"); }
+    else if status == 415 { put(&mut out, b"Unsupported Media Type"); }
+    else if status == 416 { put(&mut out, b"Range Not Satisfiable"); }
+    else if status == 417 { put(&mut out, b"Expectation Failed"); }
+    else if status == 421 { put(&mut out, b"Misdirected Request"); }
+    else if status == 422 { put(&mut out, b"Unprocessable Entity"); }
+    else if status == 423 { put(&mut out, b"Locked"); }
+    else if status == 425 { put(&mut out, b"Too Early"); }
+    else if status == 426 { put(&mut out, b"Upgrade Required"); }
+    else if status == 428 { put(&mut out, b"Precondition Required"); }
+    else if status == 429 { put(&mut out, b"Too Many Requests"); }
+    else if status == 431 { put(&mut out, b"Request Header Fields Too Large"); }
+    else if status == 451 { put(&mut out, b"Unavailable For Legal Reasons"); }
+}
+
+/// Mode bits: 1 the growing writer, 2 a request, 4 always a length.
+#[derive(Copy)]
+struct Mode {
+    growing: bool,
+    request: bool,
+    sized: bool,
+}
+
+/// Write the start line. Return 0 or an error.
+fn start(out: &mut Writer, code: u32, request: bool) -> i64 uses alloc {
+    if !request {
+        if code < 100 || code > 599 { return STATUS; }
+        put(&mut out, b"HTTP/1.1 ");
+        number(&mut out, code as u64);
+        put(&mut out, b" ");
+        reason(&mut out, code);
+        put(&mut out, b"\r\n");
+        return 0;
+    }
+    // The other two choices, "BAD METHOD" and an empty one, are not tokens.
+    let k = code % 6;
+    if k > 3 { return METHOD; }
+    if k == 0 { put(&mut out, b"GET"); }
+    else if k == 1 { put(&mut out, b"POST"); }
+    else if k == 2 { put(&mut out, b"PUT"); }
+    else { put(&mut out, b"DELETE"); }
+    put(&mut out, b" /v1/x?y=1 HTTP/1.1\r\n");
+    0
+}
+
+fn value_ok(v: &[u8]) -> bool {
+    if v.len() == 0 { return true; }
+    for i in 0usize..v.len() {
+        if !grammar::content_byte(v[i]) { return false; }
+    }
+    !grammar::blank(v[0]) && !grammar::blank(v[v.len() - 1])
+}
+
+fn fits(out: &Writer, most: usize) -> bool {
+    let size = std::byte_writer::length(&out);
+    match size { Some(n) => n <= most, None => false }
+}
+
+/// Build the message. The fixed-buffer writers check their room after each
+/// part, so an earlier error can hide a later one.
+fn build(out: &mut Writer, code: u32, mode: Mode, value: &[u8], body: &[u8], most: usize) -> i64 uses alloc {
+    let error = start(&mut out, code, mode.request);
+    if error != 0 { return error; }
+    if !fits(&out, most) { return NO_ROOM; }
+    if !value_ok(&value) { return VALUE; }
+    put(&mut out, b"x-trace: ");
+    put(&mut out, &value);
+    put(&mut out, b"\r\n");
+    if !fits(&out, most) { return NO_ROOM; }
+    let mut sized = mode.sized || body.len() > 0;
+    if !mode.request {
+        sized = !framing::bodiless(code as usize);
+        if !sized && body.len() > 0 { return BODY; }
+    }
+    if sized {
+        put(&mut out, b"content-length: ");
+        number(&mut out, body.len() as u64);
+        put(&mut out, b"\r\n");
+    }
+    put(&mut out, b"\r\n");
+    put(&mut out, &body);
+    if !fits(&out, most) { return NO_ROOM; }
+    0
+}
+
+fn read_back(out: &mut Writer, sent: &[u8], request: bool, body: &[u8]) uses alloc {
+    let head = heads::parse(&sent, !request, 70000, 4096, 64);
+    text::code(&mut out, head.used);
+    if head.used <= 0 { return; }
+    let most: u64 = 18446744073709551615;
+    let found = if request { framing::framing(&sent, &head, most) }
+        else { framing::response_framing(&sent, &head, false, most) };
+    text::count(&mut out, if request { 0 } else { head.line[0] });
+    text::code(&mut out, found.kind);
+    text::count(&mut out, found.length as usize);
+    let rest = head.used as usize;
+    let same = if found.kind == 1 {
+        found.length == body.len() as u64 && equal(&sent[rest..sent.len()], &body)
+    } else { rest == sent.len() };
+    if same { put(&mut out, b" same"); } else { put(&mut out, b" diff"); }
+}
+
+/// The first `split` bytes of the data are a field value, the rest the body.
+pub fn report(out: &mut Writer, data: &[u8], code: u32, bits: u32, most: u32, split: u32) uses alloc {
+    let mode = Mode { growing: bits % 2 == 1, request: bits / 2 % 2 == 1, sized: bits / 4 % 2 == 1 };
+    let at = if (split as usize) < data.len() { split as usize } else { data.len() };
+    let mut room: usize = if most < 65535 { most as usize } else { 65535 };
+    if mode.growing { room = 1000000; }
+    let mut message = writer();
+    let error = build(&mut message, code, mode, &data[0..at], &data[at..data.len()], room);
+    if error != 0 {
+        if mode.growing { put(&mut out, b"fail"); } else { integer(&mut out, error); }
+        return;
+    }
+    let done = finish(message);
+    match done {
+        Some(sent) => {
+            put(&mut out, b"ok");
+            text::count(&mut out, sent.len());
+            put(&mut out, b" ");
+            text::hex(&mut out, &sent);
+            read_back(&mut out, &sent, mode.request, &data[at..data.len()]);
+        }
+        None => { put(&mut out, b"out of memory"); }
+    }
+}

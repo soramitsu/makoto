@@ -1,0 +1,199 @@
+// CORS as actix-cors 0.7.2 answers with the configurations of the services.
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::integer;
+use std::byte_writer::number;
+use std::byte_writer::take;
+use std::bytes::equal;
+use std::bytes::copy;
+use heads::Head;
+
+const NO_ORIGIN: i64 = -60;
+const ORIGIN: i64 = -61;
+const METHOD: i64 = -63;
+const BAD_HEADERS: i64 = -64;
+const HEADERS: i64 = -65;
+
+/// Comma lists. An empty list allows nothing.
+struct Policy {
+    origins: Vec<u8>,
+    any_origin: bool,
+    methods: Vec<u8>,
+    any_header: bool,
+    headers: Vec<u8>,
+    age: u64,
+    credentials: bool,
+    expose: Vec<u8>,
+}
+
+fn owned(v: &[u8]) -> Vec<u8> uses alloc {
+    let made = copy(&v);
+    let bytes: Vec<u8> = match made {
+        Some(b) => b,
+        None => { return vec_new(); }
+    };
+    return bytes;
+}
+
+fn origins(k: u32) -> Vec<u8> uses alloc {
+    if k == 0 { return owned(b"https://wallet.niue.test, https://admin.niue.test"); }
+    if k == 1 { return owned(b"https://operator.niue.test"); }
+    if k == 4 { return owned(b"https://wallet.niue.test"); }
+    vec_new()
+}
+
+fn methods(k: u32) -> Vec<u8> uses alloc {
+    if k == 0 || k == 3 { return owned(b"GET, POST, PUT, PATCH, DELETE, OPTIONS"); }
+    if k == 1 { return owned(b"GET, POST, PUT, OPTIONS"); }
+    if k == 4 { return owned(b"GET, POST"); }
+    vec_new()
+}
+
+fn headers(k: u32) -> Vec<u8> uses alloc {
+    if k == 1 { return owned(b"authorization, content-type, x-request-id, x-correlation-id, idempotency-key"); }
+    if k == 4 { return owned(b"content-type"); }
+    vec_new()
+}
+
+fn exposed(k: u32) -> Vec<u8> uses alloc {
+    if k == 0 || k == 3 { return owned(b"content-type"); }
+    if k == 4 { return owned(b"x-request-id"); }
+    vec_new()
+}
+
+fn policy(k: u32) -> Policy uses alloc {
+    let listed = origins(k);
+    let verbs = methods(k);
+    let names = headers(k);
+    let expose = exposed(k);
+    let age: u64 = if k == 1 { 600 } else if k == 0 || k == 3 { 3600 } else { 0 };
+    return Policy {
+        origins: listed, any_origin: k == 3, methods: verbs, any_header: k == 0 || k == 3,
+        headers: names, age: age, credentials: k == 4, expose: expose,
+    };
+}
+
+fn line(out: &mut Writer, name: &[u8], value: &[u8]) uses alloc {
+    put(&mut out, &name);
+    put(&mut out, b": ");
+    put(&mut out, &value);
+    put(&mut out, b"\r\n");
+}
+
+fn vary(out: &mut Writer) uses alloc {
+    line(&mut out, b"vary", b"Origin, Access-Control-Request-Method, Access-Control-Request-Headers");
+}
+
+/// Every element must be a token on the list, compared without case.
+fn headers_allowed(asked: &[u8], allowed: &[u8]) -> i64 {
+    for i in 0usize..asked.len() {
+        if !grammar::visible(asked[i]) && !grammar::blank(asked[i]) { return BAD_HEADERS; }
+    }
+    let mut listed = true;
+    let mut at: usize = 0;
+    while at <= asked.len()
+        decreases asked.len() + 1 - at
+    {
+        let end = grammar::element_end(&asked, at);
+        let part = grammar::trim(&asked, at, end);
+        if !grammar::token(&asked[part.start..part.end]) { return BAD_HEADERS; }
+        if !grammar::has_element(&allowed, &asked[part.start..part.end], false) { listed = false; }
+        at = end + 1;
+    }
+    if listed { 0 } else { HEADERS }
+}
+
+fn origin_allowed(p: &Policy, origin: &[u8]) -> bool {
+    p.any_origin || grammar::has_element(&p.origins, &origin, true)
+}
+
+/// Return 0 or an error. The value of a missing field is empty.
+fn refusal(p: &Policy, has_origin: bool, origin: &[u8], method: &[u8], has_headers: bool, headers: &[u8]) -> i64 {
+    if !p.any_origin && !has_origin { return NO_ORIGIN; }
+    if !origin_allowed(&p, &origin) { return ORIGIN; }
+    if !grammar::has_element(&p.methods, &method, true) { return METHOD; }
+    if p.any_header || !has_headers { return 0; }
+    headers_allowed(&headers, &p.headers)
+}
+
+/// Write the fields in hexadecimal.
+fn encoded(out: &mut Writer, fields: &mut Writer) uses alloc {
+    let done = take(&mut fields);
+    match done {
+        Some(bytes) => { text::hex(&mut out, &bytes); }
+        None => { put(&mut out, b"out of memory"); }
+    }
+}
+
+fn preflight(p: &Policy, has_origin: bool, origin: &[u8], has_headers: bool, headers: &[u8]) -> Writer uses alloc {
+    let mut out = writer();
+    if has_origin { line(&mut out, b"access-control-allow-origin", &origin); }
+    if p.methods.len() > 0 { line(&mut out, b"access-control-allow-methods", &p.methods); }
+    if p.any_header {
+        if has_headers { line(&mut out, b"access-control-allow-headers", &headers); }
+    } else if p.headers.len() > 0 {
+        line(&mut out, b"access-control-allow-headers", &p.headers);
+    }
+    if p.credentials { line(&mut out, b"access-control-allow-credentials", b"true"); }
+    if p.age > 0 {
+        put(&mut out, b"access-control-max-age: ");
+        number(&mut out, p.age);
+        put(&mut out, b"\r\n");
+    }
+    vary(&mut out);
+    out
+}
+
+fn actual(p: &Policy, allowed: bool, origin: &[u8]) -> Writer uses alloc {
+    let mut out = writer();
+    if allowed { line(&mut out, b"access-control-allow-origin", &origin); }
+    if p.expose.len() > 0 { line(&mut out, b"access-control-expose-headers", &p.expose); }
+    if p.credentials { line(&mut out, b"access-control-allow-credentials", b"true"); }
+    vary(&mut out);
+    out
+}
+
+/// The value of the first field with the name, empty if there is none.
+fn first(buf: &[u8], head: &Head, name: &[u8]) -> Vec<u8> uses alloc {
+    let i = heads::find(&buf, &head, &name, 0);
+    if i == head.fields.len() { return vec_new(); }
+    let f = head.fields[i];
+    owned(&buf[f.value..f.value_end])
+}
+
+fn has(buf: &[u8], head: &Head, name: &[u8]) -> bool {
+    heads::find(&buf, &head, &name, 0) < head.fields.len()
+}
+
+pub fn report(out: &mut Writer, buf: &[u8], which: u32) uses alloc {
+    let head = heads::parse(&buf, false, 8192, 4096, 64);
+    if head.used <= 0 {
+        integer(&mut out, head.used);
+        return;
+    }
+    let p = policy(which % 5);
+    let has_origin = has(&buf, &head, b"origin");
+    let origin = first(&buf, &head, b"origin");
+    let method = first(&buf, &head, b"access-control-request-method");
+    if equal(&buf[head.line[0]..head.line[1]], b"OPTIONS") && grammar::token(&method) {
+        let has_headers = has(&buf, &head, b"access-control-request-headers");
+        let headers = first(&buf, &head, b"access-control-request-headers");
+        let error = refusal(&p, has_origin, &origin, &method, has_headers, &headers);
+        if error != 0 {
+            integer(&mut out, error);
+            return;
+        }
+        put(&mut out, b"1 ");
+        let mut fields = preflight(&p, has_origin, &origin, has_headers, &headers);
+        encoded(&mut out, &mut fields);
+        return;
+    }
+    let allowed = has_origin && origin_allowed(&p, &origin);
+    put(&mut out, b"0 ");
+    if allowed { number(&mut out, heads::find(&buf, &head, b"origin", 0) as u64); }
+    else { put(&mut out, b"-1"); }
+    put(&mut out, b" ");
+    let mut fields = actual(&p, allowed, &origin);
+    encoded(&mut out, &mut fields);
+}
