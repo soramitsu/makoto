@@ -40,6 +40,7 @@ use tree::set;
 use tree::slot;
 use tree::stop;
 use tree::tail;
+use tree::unread;
 use tree::zeroes;
 
 const ROUTINES: usize = 11;
@@ -380,15 +381,15 @@ fn lowered(p: &mut Reader, trailing: &[u8]) -> Option<usize> uses alloc {
 fn failed(first: &mut Reader, p: &Reader, why: &mut Reason) -> Option<usize> uses alloc {
     if p.error.len() == 0 { return None; }
     let stop = find(&p.error,b", found [",0);
-    if stop >= p.error.len() || !starts_with(&p.error,b"expected ") || stop < 9 { return no(&mut why,&p.error); }
+    if stop >= p.error.len() || !starts_with(&p.error,b"expected ") || stop < 9 { return unread(&mut why,&p.error); }
     let wanted = copy(&p.error[9..stop])?;
     let place = origin(&first,&p);
     if !place.nested && hollow(&first,place.at) { return no(&mut why,b"unexpected Sail tuple return"); }
     let short = shape(&first,place.at,place.nested)?;
     first.pos = short.at;
     let again = if short.text.len() == 0 { asked(&mut first,&wanted) } else { asked(&mut first,&short.text) };
-    if again != None || first.error.len() == 0 { return no(&mut why,&p.error); }
-    no(&mut why,&first.error)
+    if again != None || first.error.len() == 0 { return unread(&mut why,&p.error); }
+    unread(&mut why,&first.error)
 }
 
 fn asked(p: &mut Reader, wanted: &[u8]) -> Option<usize> uses alloc {
@@ -474,7 +475,7 @@ fn dialect(first: &Reader, c: bool) -> Option<Reader> uses alloc {
 
 fn parse(shared: &mut Reader, key: &[u8], text: &[u8], c: bool, why: &mut Reason) -> Option<usize> uses alloc {
     let mut first = reader(&text,c);
-    if first.error.len() != 0 { return no(&mut why,&first.error); }
+    if first.error.len() != 0 { return unread(&mut why,&first.error); }
     let mut p = dialect(&first,c)?;
     let trailing = concat(b"trailing statements in ",&key)?;
     let parsed = lowered(&mut p,&trailing);
@@ -1408,7 +1409,9 @@ pub fn replies(record: &[u8], edits: &[u8], others: &[u8]) -> Option<Vec<u8>> {
         let mut why = tree::reason();
         let done = answered(&mut out,&doc,equal(&side,b"generated"),&places,&part,&text,&mut why);
         if done == None {
-            if why.text.len() == 0 { return None; }
+            // Only a refusal of the program counts. A missing part or a wrong
+            // kind of value ends the run, as it did in the Python reader.
+            if why.kind != 0 || why.text.len() == 0 { return None; }
             put(&mut out,b"null");
         }
     }

@@ -137,6 +137,8 @@ pub fn extracted(base: &[u8], impdefs: &[u8], model: &[u8], spans: &[u8], writte
                  places: &mut Table, why: &mut Vec<u8>) -> Option<()> {
     let mut names: Vec<Vec<u8>> = vec_new();
     let mut patterns: Vec<Vec<u8>> = vec_new();
+    parts::decoded(&base,&mut why)?;
+    parts::decoded(&impdefs,&mut why)?;
     sail_plan(&mut names,&mut patterns)?;
     collect(&mut written,&base,&names,&patterns,&mut why)?;
     let mut own: Vec<Vec<u8>> = vec_new();
@@ -150,6 +152,7 @@ pub fn extracted(base: &[u8], impdefs: &[u8], model: &[u8], spans: &[u8], writte
     let at = parts::span(&spans,&stop,model.len(),&mut why)?;
     let end = at[0];
     if end > model.len() { return None; }
+    parts::decoded(&model[0..end],&mut why)?;
     let mut heads: Vec<Vec<u8>> = vec_new();
     let mut forms: Vec<Vec<u8>> = vec_new();
     entry(&mut heads,&mut forms,b"ProcState",b"struct zProcState \\{[^{}]+\\};")?;
@@ -197,6 +200,20 @@ fn one(code: &mut Table, model: &[u8], spans: &[u8], name: &[u8], prefix: &[u8],
 
 fn decimal(out: &mut Writer, n: usize) uses alloc { std::byte_writer::number(&mut out,n as u64); }
 
+// The length of the line break at an offset, or zero. The places count
+// the breaks of Unicode text inside a function.
+fn line_break(text: &[u8], at: usize) -> usize
+    ensures result <= 3
+{
+    if at >= text.len() { return 0; }
+    let c = text[at];
+    if c == 13 && text.len()-at > 1 && text[at+1] == 10 { return 2; }
+    if (c >= 10 && c <= 13) || (c >= 28 && c <= 30) { return 1; }
+    if c == 194 && text.len()-at > 1 && text[at+1] == 133 { return 2; }
+    if c == 226 && text.len()-at > 2 && text[at+1] == 128 && (text[at+2] == 168 || text[at+2] == 169) { return 3; }
+    0
+}
+
 // The line of an assertion and its last parenthesis, as in the text that
 // the compiler gives to sail_assert.
 fn place(places: &mut Table, base: &[u8], written: &Table, code: &Table, name: &[u8], value: &[u8], why: &mut Vec<u8>)
@@ -214,15 +231,16 @@ fn place(places: &mut Table, base: &[u8], written: &Table, code: &Table, name: &
     let mut row_number = 0usize;
     let mut column = 0usize;
     for i in 0usize..raw.len()+1 {
-        if i < raw.len() && raw[i] != 10 { continue; }
-        if from > i || i > raw.len() { return None; }
+        let size = if i < raw.len() { line_break(&raw,i) } else { 1 };
+        if size == 0 || size > 3 || i < from { continue; }
+        if i > raw.len() { return None; }
         let line = stripped(&raw[from..i])?;
         if equal(&line,&value) && found < 2 {
             found += 1;
             row_number = number;
             column = shut(&raw,from,i);
         }
-        from = i+1;
+        from = i+size;
         if number < 2000000000 { number += 1; }
     }
     if found != 1 { no_name(&mut why,b"wrong assertion source in ",&name)?; }

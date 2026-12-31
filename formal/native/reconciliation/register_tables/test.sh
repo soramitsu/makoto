@@ -91,6 +91,84 @@ refuse 'wrong C caller sources' security other previous
 jq -c '.registers.sail.enumeration={}' previous >other
 refuse 'different register projections' security decisions other
 
+# Both Sail sources are UTF-8 throughout. So are the model up to its last
+# TLB builder, for the decisions up to the caller, and the 4096 bytes around
+# each function with scratch cells. Later text of the model does not count.
+printf '/* \377 */\n' >bad
+printf '/* \303\251 */\n' >accent
+# insert OFFSET FILE puts a text into the model and moves the spans.
+insert() {
+    { [ "$1" = 0 ] || head -c "$1" model; cat "$2"; tail -c "+$(($1+1))" model; } >other
+    jq -c --argjson at "$1" --argjson size "$(($(wc -c <"$2")))" \
+        'map_values(map(if .>=$at then .+$size else . end))' spans >moved
+}
+place() { jq --arg n "$1" ".[\$n][$2]" spans; }
+for name in base impdefs; do
+    cat "$name" bad >"$name-bad"
+    cat "$name" accent >"$name-accent"
+done
+"$reader" parts base-accent impdefs-accent model spans | cmp - parts
+"$reader" security-parts base-accent impdefs-accent model spans | cmp - decisions
+for kind in parts security-parts; do
+    refuse 'invalid UTF-8 text' "$kind" base-bad impdefs model spans
+    refuse 'invalid UTF-8 text' "$kind" base impdefs-bad model spans
+    insert 0 bad
+    refuse 'invalid UTF-8 text' "$kind" base impdefs other moved
+    insert "$(($(wc -c <model)))" bad
+    "$reader" "$kind" base impdefs other moved >/dev/null
+done
+insert 0 accent
+"$reader" parts base impdefs other moved | cmp - parts
+"$reader" security-parts base impdefs other moved | cmp - decisions
+# The next place follows the last builder and comes before the caller.
+gap=$(($(place zAArch64_TranslateAddress 0)-1))
+test "$gap" -gt "$(jq '[.[][1]]|sort|.[-2]' spans)"
+insert "$gap" bad
+refuse 'invalid UTF-8 text' parts base impdefs other moved
+refuse 'invalid UTF-8 text' security-parts base impdefs other moved
+insert "$gap" accent
+"$reader" parts base impdefs other moved | cmp - parts
+# The 4096 bytes before a function may begin inside a character.
+from=$(($(place zTTBR0_EL1_read 0)))
+line=$(head -c "$((from-200))" model | wc -l)
+at=$(($(head -n "$((line))" model | wc -c)))
+for cut in 0 1; do
+    { cat accent; awk -v n="$((4096-from+at-6+cut))" \
+        'BEGIN { printf "/*"; for (i=5; i<n; i++) printf "."; print "*/" }'; } >long
+    insert "$at" long
+    test "$(tail -c "+$((from+$(wc -c <long)-4096+1))" other | head -c "$((2-cut))" | od -An -tx1 | tr -d ' \n')" \
+        = "$(if [ "$cut" = 0 ]; then echo c3a9; else echo a9; fi)"
+    if [ "$cut" = 0 ]; then
+        "$reader" parts base impdefs other moved >/dev/null
+    else
+        refuse 'invalid UTF-8 text' parts base impdefs other moved
+    fi
+done
+
+# Words of the generated C are ASCII, also in a string.
+builder='.code.zAArch64_TLBContextEL20|=sub("\\{";"{"+$word)'
+jq -c --arg word '"e";' "$builder" parts >other
+"$reader" project other answers runtime >/dev/null
+jq -c --arg word '"é";' "$builder" parts >other
+refuse 'invalid compiler observations' project other answers runtime
+
+# The site of an assertion counts every line break of Unicode text.
+head='function SecurityStateAtEL EL = {'
+test "$(grep -Fxc "$head" base)" = 1
+broken() {
+    printf "$1" >mark
+    LC_ALL=C awk -v head="$head" '$0==head { getline mark <"mark"; print $0 mark; next } { print }' base >other
+    if cmp -s other base; then echo 'the source did not change' >&2; exit 1; fi
+}
+for mark in '\013' '\014' '\034' '\035' '\036' '\302\205' '\342\200\250' '\342\200\251' '\r '; do
+    broken "$mark"
+    refuse 'wrong assertion site in SecurityStateAtEL' security-parts other impdefs model spans
+done
+for mark in '\r' '\t' '\037' '\302\240' '\342\200\247'; do
+    broken "$mark"
+    "$reader" security-parts other impdefs model spans >/dev/null
+done
+
 # A missing answer counts as a refused mode.
 jq -c '.[1:]' answers >other
 refuse 'invalid Arm register path' project parts other runtime
