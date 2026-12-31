@@ -171,7 +171,7 @@ compares them. The library suites require local source packages.
 ### Library test tools in other languages
 
 Python, C and JavaScript under `libraries/` outside `studies/`, `REVIEW/`
-and `kasumi_*`. The count was 95 files at `924fb0a69` and is 41 now.
+and `kasumi_*`. The count was 95 files at `924fb0a69` and is 40 now.
 
 | Library | Removed | Current implementation | Kept, with the reason |
 | --- | --- | --- | --- |
@@ -190,7 +190,7 @@ and `kasumi_*`. The count was 95 files at `924fb0a69` and is 41 now.
 | `toml_v1` | `compare.py`, `corpus.py`, `crate08_model.py`, `crate11_model.py`, `crates.py` | [compare.sh](../libraries/toml_v1/conformance/compare.sh) with archived answers of the Python transcriptions of both crates | |
 | `tonic` | `run.py` | [run.sh](../libraries/tonic/conformance/run.sh) with a [Makoto program](../libraries/tonic/conformance/cases) that writes the calls and checks the answers. The notes give the [certificate size](../libraries/tonic/NOTES.md) at which a self-hosted client stops | `server.js`, because Node's `http2` shares no code with Makoto |
 | `data_encoding` | `compare.py` | [compare.sh](../libraries/data_encoding/conformance/compare.sh) with a [Makoto reference](../libraries/data_encoding/conformance/reference) that transcribes the decoders of the crate and of Python | |
-| `language_tags` | | [compare.sh](../libraries/language_tags/conformance/compare.sh) with a [Makoto reference](../libraries/language_tags/conformance/reference) that has exact `f32` arithmetic | `compare.py`, which the `serde_urlencoded` tool loads |
+| `language_tags` | `compare.py` | [compare.sh](../libraries/language_tags/conformance/compare.sh) with a [Makoto reference](../libraries/language_tags/conformance/reference) that has exact `f32` arithmetic | |
 | `aes_gcm` | `conformance/{compare,reference,vectors,envelope,check_wipes,stack_scan}.py`, `bench/cpu.py` | [compare.sh](../libraries/aes_gcm/conformance/compare.sh) with a [Makoto reference](../libraries/aes_gcm/conformance/reference) and archived OpenSSL answers, [wipes.sh](../libraries/aes_gcm/conformance/wipes.sh) for the wiped buffers and [cpu.sh](../libraries/aes_gcm/bench/cpu.sh) for the time | |
 | `p256` | `bench.py`, `compare.py`, `crate_vectors.py`, `ct_check.py`, `p256_ref.py`, `stack_residue.py` | [compare.sh](../libraries/p256/conformance/compare.sh) with archived answers of OpenSSL, a model and the crate, [bench.sh](../libraries/p256/conformance/bench.sh), and the [machine-code check and stack probe](../libraries/p256/conformance/ct) with archived release C | the stack probe in C, which was inside `stack_residue.py`, because Makoto cannot read memory that it did not write. New release C after a change of `src/p256.mkt` still needs the Rust compiler |
 | `ciborium` | `compare.py`, `reference.py` | [compare.sh](../libraries/ciborium/conformance/compare.sh) with a [Makoto reference](../libraries/ciborium/conformance/reference) on an independent [CBOR model](../libraries/ciborium/conformance/model) | |
