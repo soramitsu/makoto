@@ -1,8 +1,44 @@
 use std::bytes::append;
 use std::bytes::find;
 
+// Search candidate positions in [lo, hi). Split the range so a checked
+// execution only rechecks each skipped prefix once per level.
+fn marker_range(text: &[u8], marker: &[u8], lo: usize, hi: usize) -> usize
+    requires marker.len() > 0 && lo < hi && hi <= text.len()
+    ensures lo <= result && result <= hi
+    ensures result < hi ==> result + marker.len() <= text.len()
+    ensures result < hi ==> forall |k in 0..marker.len()| text[result+k] == marker[k]
+    ensures forall |p in lo..result|
+        p + marker.len() <= text.len() ==> text@.subrange(p, p + marker.len()) != marker@
+    decreases hi - lo
+{
+    if hi - lo == 1 {
+        if marker.len() > text.len() - lo { return hi; }
+        let mut j = 0usize;
+        while j < marker.len()
+            invariant j <= marker.len()
+            invariant forall |k in 0..j| text[lo+k] == marker[k]
+            decreases marker.len() - j
+        {
+            if text[lo+j] != marker[j] {
+                proof {
+                    mismatch(text@, marker@, lo as int, j as int);
+                }
+                return hi;
+            }
+            j += 1;
+        }
+        return lo;
+    }
+    let mid = lo + (hi - lo) / 2;
+    let first = marker_range(&text,&marker,lo,mid);
+    if first < mid { return first; }
+    marker_range(&text,&marker,mid,hi)
+}
+
 pub fn find_marker(text: &[u8], marker: &[u8], start: usize) -> usize {
-    find(&text, &marker, start)
+    if marker.len() == 0 || start >= text.len() { return text.len(); }
+    marker_range(&text,&marker,start,text.len())
 }
 
 fn space(c: u8) -> bool {
