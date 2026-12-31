@@ -20,6 +20,13 @@ fn number(d: &[u8], p: usize) -> Option<Vec<u8>> uses alloc {
     digits(unsigned(&d,p)?)
 }
 
+fn integer(ty: &[u8], n: u64) -> Option<Vec<u8>> uses alloc {
+    if equal(&ty,b"U32") && n <= 4294967295 { return copy(b".shift"); }
+    if equal(&ty,b"Usize") { return copy(b".size"); }
+    if equal(&ty,b"U64") { return copy(b".word"); }
+    None
+}
+
 fn operand(d: &[u8], p: usize, typed: bool) -> Option<Vec<u8>> uses alloc {
     let tagged = only_member(&d,p)?;
     if is_value(&d,tagged.key,b"\"Copy\"") {
@@ -29,7 +36,8 @@ fn operand(d: &[u8], p: usize, typed: bool) -> Option<Vec<u8>> uses alloc {
     if !is_value(&d,tagged.key,b"\"Const\"") { return None; }
     let k = only_member(&d,tagged.value)?;
     if is_value(&d,k.key,b"\"Bool\"") {
-        let value = if boolean(&d,k.value)? { copy(b"true")? } else { copy(b"false")? };
+        let bit = boolean(&d,k.value)?;
+        let value = if bit { copy(b"true")? } else { copy(b"false")? };
         if typed { return render_one(b"(.bool @0@)",&value); }
         return render_one(b"(.const (.flag @0@))",&value);
     }
@@ -37,10 +45,7 @@ fn operand(d: &[u8], p: usize, typed: bool) -> Option<Vec<u8>> uses alloc {
     let ty = string(&d,field(&d,k.value,b"ty"))?;
     let text = string(&d,field(&d,k.value,b"value"))?;
     let n = std::decimal::canonical_u64(&text)?;
-    let tag = if equal(&ty,b"U32") && n <= 4294967295 { copy(b".shift")? }
-        else if equal(&ty,b"Usize") { copy(b".size")? }
-        else if equal(&ty,b"U64") { copy(b".word")? }
-        else { return None; };
+    let tag = integer(&ty,n)?;
     if typed { return render_two(b"(.number @0@ @1@)",&tag,&text); }
     render_one(b"(.const (.word @0@))",&text)
 }
@@ -182,7 +187,11 @@ fn translate(d: &[u8], functions: &[usize], pos: usize, typed: bool, fuel: usize
         let kind = only_member(&d,field(&d,entries[i],b"kind"))?;
         let tag = string(&d,kind.key)?;
         let x = kind.value;
-        let line = if equal(&tag,b"If") && count(&d,x)? == 3 {
+        let branch = if equal(&tag,b"If") {
+            let fields = count(&d,x)?;
+            fields == 3
+        } else { false };
+        let line = if branch {
             let test = operand(&d,field(&d,x,b"cond"),typed)?;
             let yes = translate(&d,&functions,field(&d,x,b"then_block"),typed,fuel-1)?;
             let no = translate(&d,&functions,field(&d,x,b"else_block"),typed,fuel-1)?;
