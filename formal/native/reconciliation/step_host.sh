@@ -13,9 +13,50 @@ step_start() {
     trap 'status=$?; rm -rf "$work"; [ "$status" = 0 ] || exit "$status"; [ "$finished" = yes ] || exit 1' EXIT
 }
 
+# A reader that ends with status 0 and without an answer has not done its
+# work. proof_call and step_read keep an answer in a file and refuse an
+# empty one. step_control does the same for its other callers and looks for
+# the last file of a request that only writes files.
 step_control() {
     proof_reader step_control
-    "$reader" "$@"
+    case $1 in
+        agreement|pinned)
+            answer=$("$reader" "$@") || exit 1
+            [ "$answer" = ok ] || proof_die "no answer to step_control $1"
+            return ;;
+        compare) written=$6/summary.json ;;
+        extract) written=$7/summary.json ;;
+        corrected) if [ "$#" -gt 5 ]; then written=$5/corrected.json; else written=$5/graph.json; fi ;;
+        controls) written=$5/controls.json ;;
+        gate) written=$5/thumb_abi.h ;;
+        setup) written=$3/programs.json ;;
+        split) written=$4 ;;
+        report|collection) written=$2/$1.json ;;
+        *)
+            answer=$(mktemp "$work/tmp/answer.XXXXXX") || exit 1
+            "$reader" "$@" >"$answer" || exit 1
+            [ -s "$answer" ] || proof_die "no answer to step_control $1"
+            cat "$answer" || exit 1
+            rm "$answer"
+            return ;;
+    esac
+    [ ! -e "$written" ] || proof_die "step_control $1 cannot replace ${written##*/}"
+    "$reader" "$@" || exit 1
+    [ -f "$written" ] || proof_die "step_control $1 did not write ${written##*/}"
+}
+
+# step_ask REQUEST FILE [POINTER] prints a short answer of proof_archive and
+# step_count FILE the number of its entries. Assign them to a variable. The
+# shell ignores the failure of a $( ) in most other places.
+step_ask() {
+    asked=$(proof_archive "$@") || exit 1
+    [ -n "$asked" ] || proof_die "no answer to proof_archive $1"
+    printf '%s' "$asked"
+}
+step_count() {
+    number=$(step_ask count "$1") || exit 1
+    case $number in *[!0-9]*) proof_die "no count of ${1##*/}" ;; esac
+    printf '%s' "$number"
 }
 
 # step_read OUTPUT PACKAGE ARGUMENT... keeps the reply of another reader.
@@ -23,16 +64,19 @@ step_read() {
     reply=$1
     proof_reader "$2"
     shift 2
-    if ! "$reader" "$@" >"$reply" 2>"$work/reason"; then
+    if ! "$reader" "$@" >"$reply" 2>"$work/reason" || [ ! -s "$reply" ]; then
         [ -s "$work/reason" ] || proof_die 'invalid Arm probe'
-        cat "$work/reason" >&2
+        # Read the reason to its end first. The caller may have sent stderr
+        # to the same file, and cat would then append the file to itself.
+        told=$(cat "$work/reason") || exit 1
+        printf '%s\n' "$told" >&2
         exit 1
     fi
 }
 
 # step_emission MODEL PATCH DERIVED applies both wrapper edits to a copy.
 step_emission() {
-    entry=$(step_control entry "$1")
+    entry=$(step_control entry "$1") || exit 1
     # The two offsets are decimal numbers.
     # shellcheck disable=SC2086
     step_read "$work/tmp/packet" wrapper_repair emission "$here/wrapper_repair/plan.json" "$1" $entry
@@ -55,7 +99,7 @@ step_digest() { proof_archive digest "$1"; }
 step_sum() {
     sum=$(step_digest "$2") || exit 1
     [ -n "$sum" ] || proof_die "unreadable file $2"
-    step_quote_at "$1" "$sum"
+    step_quote "$1" "$sum"
 }
 
 # step_match FILE SHA256 REASON. An empty digest comes from a failed reader
@@ -104,7 +148,9 @@ step_differ() {
 step_judged() {
     [ -s "$1" ] || proof_die 'refusal without a reason'
     lost=0
-    grep -Eq 'invalid (request or input|Core inputs)|(reader|helper) storage|(nested [a-z]+|wrapper step) limit|missing (binding|definition) |[.]sh: (line )?[0-9]+: ' \
+    grep -Eq -e 'invalid (request or input|Core inputs)|(reader|helper) storage|(nested [a-z]+|wrapper step) limit' \
+        -e 'missing (binding|definition) |step_control [a-z]+ did not write |[.]sh: (line )?[0-9]+: ' \
+        -e 'no answer (to|from) |gave no answer' \
         "$1" || lost=$?
     [ "$lost" = 1 ] || proof_die "reader failure in ${1##*/}"
 }
@@ -120,13 +166,12 @@ step_list() {
     printf ']'
 }
 
-# step_quote_at OUTPUT TEXT writes a JSON string, step_quote TEXT prints it.
-step_quote_at() {
+# step_quote OUTPUT TEXT writes a JSON string.
+step_quote() {
     printf '%s' "$2" >"$1.text" || exit 1
-    proof_archive strings "$1.text" >"$1.json" || exit 1
-    proof_json "$1.json" /0 >"$1" || exit 1
+    proof_call "$1.json" proof_archive strings "$1.text"
+    proof_call "$1" proof_archive get "$1.json" /0
 }
-step_quote() { printf '%s' "$1" >"$work/tmp/quoted"; proof_archive strings "$work/tmp/quoted" >"$work/tmp/quoted.json"; proof_json "$work/tmp/quoted.json" /0; }
 
 # step_copy PACKAGE... places the source of each reader in the packet.
 step_copy() {
@@ -142,7 +187,7 @@ step_copy() {
 
 # step_runtime FOLDER checks and copies the Sail runtime of the probes.
 step_runtime() {
-    proof_json "$here/top_probes/abi.json" /runtime >"$work/runtime.json"
+    proof_call "$work/runtime.json" proof_archive get "$here/top_probes/abi.json" /runtime
     for file in cJSON.c cJSON.h sail_config.c sail_config.h elf.c elf.h rts.c rts.h \
                 sail.c sail.h sail_failure.c sail_failure.h; do
         step_pin "$1/$file" "$(proof_value "$work/runtime.json" "/$file")" "$2/$file"
@@ -150,9 +195,13 @@ step_runtime() {
     [ "$(proof_archive count "$work/runtime.json")" = 12 ] || proof_die 'unexpected runtime files'
 }
 
+# step_built FILE... names what Clang must have written.
+step_built() { for file in "$@"; do [ -s "$file" ] || proof_die "Clang did not write ${file##*/}"; done; }
+
 # step_timer builds the launcher that ends a program after 60 seconds.
 step_timer() {
     "$clang" -std=c11 -O2 -Wall -Wextra -Werror "$here/path_controls/enter.c" -o "$work/enter" || exit 1
+    step_built "$work/enter"
 }
 step_limited() { "$work/enter" --seconds 60 "$@"; }
 
@@ -161,7 +210,7 @@ step_compiler() {
     if ! "$clang" --version >"$work/tmp/version" || [ ! -s "$work/tmp/version" ]; then
         proof_die 'no compiler version'
     fi
-    step_quote_at "$1" "$(head -n 1 "$work/tmp/version")"
+    step_quote "$1" "$(head -n 1 "$work/tmp/version")"
 }
 
 # step_flags ARGUMENT... runs Clang as the reset observations do.
@@ -191,7 +240,7 @@ step_run() {
     ) </dev/null >"$log" 2>&1 || status=$?
     printf '%s' "$status" >"$work/trail/$commands.status"
     commands=$((commands + 1))
-    step_control transcript "$work/trail" "$commands" "$transcript_key" >"$work/lean.json"
+    proof_call "$work/lean.json" step_control transcript "$work/trail" "$commands" "$transcript_key"
     cp "$work/lean.json" "$out/lean.json"
     case $wanted in
         pass) [ "$status" = 0 ] || step_failed 'proof failed' "$@" ;;
@@ -215,11 +264,33 @@ step_failed() {
 
 step_lean() { result=$1; shift; step_run "$result" lean -j1 -s262144 -M3000 -DwarningAsError=true "$@"; }
 
+# step_version sets `version` to the answer of lean --version.
+step_version() {
+    step_run pass lean --version
+    version=$(cat "$log")
+    [ -n "$version" ] || proof_die 'no Lean version'
+}
+
+# leanchecker prints nothing about a module that it accepts. It must first
+# refuse one that does not exist. The packet does not record this run.
+step_checker() {
+    refused=0
+    (
+        CDPATH='' cd -- "$out" || exit 0
+        LEAN_PATH=$out LEAN_NUM_THREADS=1 PATH=$lean:$PATH "$lean/leanchecker" NoSuchModule
+    ) </dev/null >"$work/tmp/checker" 2>&1 || refused=$?
+    if [ "$refused" != 1 ] || ! grep -Fq NoSuchModule "$work/tmp/checker"; then
+        proof_die 'leanchecker does not refuse a missing module'
+    fi
+}
+
 # Compile each module from text and pass it to the independent checker.
 step_modules() {
     modules=$*
+    step_checker
     for module in "$@"; do
         step_lean pass -o "$module.olean" "$module.lean"
+        [ -s "$out/$module.olean" ] || proof_die "Lean did not write $module.olean"
         step_run pass leanchecker "$module"
     done
 }

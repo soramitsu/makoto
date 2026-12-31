@@ -78,7 +78,7 @@ observe() {
     decoded=$2
     streams=$decoded.streams
     mkdir "$streams"
-    step_control cases "$plan" >"$streams.cases"
+    proof_call "$streams.cases" step_control cases "$plan"
     n=100
     while read -r args; do
         status=0
@@ -94,10 +94,10 @@ observe() {
         n=$((n + 1))
     done <"$streams.cases"
     set +f
-    proof_archive strings "$streams"/* >"$streams.json"
+    proof_call "$streams.json" proof_archive strings "$streams"/*
     set -f
     step_read "$streams.rows" thumb_trials observations "$plan" "$streams.json"
-    step_control pretty "$streams.rows" >"$decoded"
+    proof_call "$decoded" step_control pretty "$streams.rows"
 }
 
 # Derive both repaired models from the pinned one. Set `original`,
@@ -123,21 +123,24 @@ if [ -n "$object" ]; then
     mkdir "$probe"
     step_runtime "$runtime" "$probe"
     cp "$model" "$data/model.c"
-    step_control abi "$data/model.c" >"$probe/thumb_abi.h"
+    proof_call "$probe/thumb_abi.h" step_control abi "$data/model.c"
     cp "$here/thumb_machine.c" "$probe/"
     cp "$object" "$probe/model.o"
     # shellcheck disable=SC2086
     (CDPATH='' cd -- "$probe" && step_flags thumb_machine.c $step_support model.o \
         -L "$gmp/lib" -lgmp -lz -o machine)
+    step_built "$probe/machine"
     observe "$probe/machine" "$data/observations.json"
     cp "$data/observations.json" "$out/observations.json"
     step_sum "$data/hash1" "$data/model.c"
     step_sum "$data/hash2" "$probe/model.o"
     step_sum "$data/hash3" "$out/observations.json"
-    proof_archive array "$data/hash1" "$data/hash2" "$data/hash3" >"$data/hashes"
+    proof_call "$data/hashes" proof_archive array "$data/hash1" "$data/hash2" "$data/hash3"
     step_read "$data/profile" thumb_trials profile "$plan" "$data/hashes"
-    step_control pretty "$data/profile" >"$out/report.json"
-    step_control spaced "$data/profile" | tr '"' "'"
+    proof_call "$data/report" step_control pretty "$data/profile"
+    proof_call "$data/line" step_control spaced "$data/profile"
+    cp "$data/report" "$out/report.json"
+    tr '"' "'" <"$data/line"
     finished=yes
     exit 0
 fi
@@ -147,15 +150,16 @@ if [ -z "$collection" ]; then
     step_new "$output"
     versions
     cp "$data/wrapper.patch" "$data/width.patch" "$out/"
-    step_control pretty "$data/sites" >"$out/sites.json"
-    step_control abi "$original" >"$out/thumb_abi.h"
+    proof_call "$out/sites.json" step_control pretty "$data/sites"
+    proof_call "$out/thumb_abi.h" step_control abi "$original"
     cp "$here/thumb_machine.c" "$out/"
     probe=$data/probe
     mkdir "$probe"
     step_runtime "$runtime" "$probe"
     cp "$out/thumb_abi.h" "$out/thumb_machine.c" "$probe/"
     # shellcheck disable=SC2086
-    (CDPATH='' cd -- "$probe" && step_flags -I "$probe" -c thumb_machine.c $step_support)
+    (CDPATH='' cd -- "$probe" && step_flags -I "$probe" -c thumb_machine.c $step_support &&
+        for file in thumb_machine.c $step_support; do step_built "${file%.c}.o"; done)
     build() {
         folder=$data/build-$1
         mkdir "$folder"
@@ -163,19 +167,30 @@ if [ -z "$collection" ]; then
         (
             CDPATH='' cd -- "$folder" || exit 1
             step_flags -I "$probe" -w -Dmain=armv9main -c armv9.c || exit 1
+            step_built armv9.o
             set --
             for file in thumb_machine.c $step_support; do set -- "$@" "$probe/${file%.c}.o"; done
-            "$clang" "$@" armv9.o -L "$gmp/lib" -lgmp -lz -o machine
+            "$clang" "$@" armv9.o -L "$gmp/lib" -lgmp -lz -o machine || exit 1
+            step_built machine
         ) || exit 1
         observe "$folder/machine" "$folder/observations"
         step_match "$folder/observations" "$(proof_value "$plan" "/profiles/$1")" "wrong input $1.json"
         cp "$folder/observations" "$out/$1.json"
-        printf '%s %s complete reset trials\n' "$1" "$(proof_archive count "$out/$1.json")"
+        trials=$(step_count "$out/$1.json")
+        printf '%s %s complete reset trials\n' "$1" "$trials"
         step_sum "$folder/digest" "$folder/armv9.o"
     }
+    # The shared functions keep their last answer and reason in $work. Two
+    # builds that run side by side must not share it.
+    apart() {
+        mkdir "$data/apart-$1" "$data/apart-$1/tmp" || exit 1
+        ln -s "$work/readers" "$work/enter" "$data/apart-$1/" || exit 1
+        work=$data/apart-$1
+        build "$1"
+    }
     if [ "$jobs" = 2 ]; then
-        (build original) & first=$!
-        (build wrapper) & second=$!
+        (apart original) & first=$!
+        (apart wrapper) & second=$!
         failed=0
         wait "$first" || failed=1
         wait "$second" || failed=1
@@ -184,14 +199,17 @@ if [ -z "$collection" ]; then
     else
         for name in original wrapper extended; do build "$name"; done
     fi
-    proof_archive object original "$data/build-original/digest" wrapper "$data/build-wrapper/digest" \
-        extended "$data/build-extended/digest" >"$data/objects"
-    proof_json "$reset" /models >"$data/models"
-    for key in cases fields profiles; do proof_json "$plan" "/$key" >"$data/$key"; done
+    proof_call "$data/objects" proof_archive object original "$data/build-original/digest" \
+        wrapper "$data/build-wrapper/digest" extended "$data/build-extended/digest"
+    proof_call "$data/models" proof_archive get "$reset" /models
+    for key in cases fields profiles; do
+        proof_call "$data/$key" proof_archive get "$plan" "/$key"
+    done
     step_compiler "$data/compiler"
-    proof_archive object model "$data/models" objects "$data/objects" runtime "$work/runtime.json" \
+    proof_call "$data/collected" proof_archive object model "$data/models" objects "$data/objects" \
+        runtime "$work/runtime.json" \
         observations "$data/profiles" compiler "$data/compiler" cases "$data/cases" \
-        fields "$data/fields" >"$data/collected"
+        fields "$data/fields"
     step_control collection "$out" "$data/collected"
     finished=yes
     exit 0
@@ -202,13 +220,13 @@ arm=$(step_folder "$arm")
 lean=$(step_folder "$bin")
 collection=$(step_folder "$collection")
 step_new "$output"
-proof_json "$reset" /models >"$data/models"
-proof_json "$here/top_probes/abi.json" /runtime >"$data/runtime"
-proof_archive object model "$data/models" runtime "$data/runtime" >"$data/config"
+proof_call "$data/models" proof_archive get "$reset" /models
+proof_call "$data/runtime" proof_archive get "$here/top_probes/abi.json" /runtime
+proof_call "$data/config" proof_archive object model "$data/models" runtime "$data/runtime"
 cp "$collection/collection.json" "$data/collection.json"
 step_read "$data/manifest" thumb_width manifest "$plan" "$data/config" "$data/collection.json"
 step_control pinned "$collection" "$data/manifest"
-proof_json "$reset" /sources >"$data/sources"
+proof_call "$data/sources" proof_archive get "$reset" /sources
 [ "$(proof_archive count "$data/sources")" = 7 ] || proof_die 'Sail source inventory'
 mkdir "$data/arm"
 set --
@@ -220,10 +238,10 @@ step_read "$data/uses" thumb_width sail "$@"
 versions
 if ! cmp -s "$collection/wrapper.patch" "$data/wrapper.patch" ||
     ! cmp -s "$collection/width.patch" "$data/width.patch"; then proof_die 'wrong patch'; fi
-step_control pretty "$data/sites" >"$data/sites.json"
-step_control pretty "$collection/sites.json" >"$data/recorded-sites"
+proof_call "$data/sites.json" step_control pretty "$data/sites"
+proof_call "$data/recorded-sites" step_control pretty "$collection/sites.json"
 cmp -s "$data/sites.json" "$data/recorded-sites" || proof_die 'width span identity'
-step_control abi "$original" >"$data/thumb_abi.h"
+proof_call "$data/thumb_abi.h" step_control abi "$original"
 cmp -s "$collection/thumb_abi.h" "$data/thumb_abi.h" || proof_die 'changed ABI'
 cmp -s "$collection/thumb_machine.c" "$here/thumb_machine.c" || proof_die 'changed controller'
 
@@ -238,24 +256,23 @@ for name in original wrapper extended; do
     step_pin "$collection/$name.json" "$(proof_value "$plan" "/profiles/$name")" "$data/$name.json"
     set -- "$@" "$name" "$data/$name.choices"
 done
-proof_archive object "$@" >"$data/choices"
-proof_archive object original "$data/original.json" wrapper "$data/wrapper.json" \
-    extended "$data/extended.json" >"$data/traces"
+proof_call "$data/choices" proof_archive object "$@"
+proof_call "$data/traces" proof_archive object original "$data/original.json" wrapper "$data/wrapper.json" \
+    extended "$data/extended.json"
 step_read "$data/inputs" thumb_width emit "$plan" "$data/choices" "$data/traces"
-proof_json "$data/inputs" /differences >"$data/differences"
-step_control pretty "$data/differences" >"$out/differences.json"
-proof_value "$data/inputs" /cases >"$out/ThumbCases.lean"
+proof_call "$data/differences" proof_archive get "$data/inputs" /differences
+proof_call "$out/differences.json" step_control pretty "$data/differences"
+proof_call "$out/ThumbCases.lean" proof_archive text "$data/inputs" /cases
 cp "$here/ThumbWidth.lean" "$out/ThumbWidth.lean"
 step_transcript output
-step_run pass lean --version
-version=$(cat "$log")
+step_version
 step_modules ThumbWidth ThumbCases
-proof_value "$data/inputs" /axioms >"$out/ThumbAxioms.lean"
+proof_call "$out/ThumbAxioms.lean" proof_archive text "$data/inputs" /axioms
 step_lean pass ThumbAxioms.lean
 cp "$log" "$data/reports"
-proof_value "$data/inputs" /negative >"$out/ThumbWrong.lean"
+proof_call "$out/ThumbWrong.lean" proof_archive text "$data/inputs" /negative
 step_lean fail ThumbWrong.lean
-proof_json "$data/inputs" /targets >"$data/targets"
+proof_call "$data/targets" proof_archive get "$data/inputs" /targets
 step_read "$data/ledger" thumb_width review "$out/ThumbAxioms.lean" "$data/targets" "$data/reports" "$log"
 # The false statements and compiled modules are not part of the packet.
 mv "$out/ThumbWrong.lean" "$work/tmp/"
@@ -263,17 +280,22 @@ step_objects
 
 step_copy step_control top_probes wrapper_repair thumb_trials thumb_width
 for file in thumb_reset.sh thumb_machine.c step_host.sh proof_host.sh; do cp "$here/$file" "$out/$file"; done
-step_quote "$version" >"$data/version"
-for key in edits distinct summary; do proof_json "$data/inputs" "/$key" >"$data/$key"; done
-proof_archive object lean "$data/version" axioms "$data/ledger" false_observations "$data/edits" >"$data/proof"
+step_quote "$data/version" "$version"
+for key in edits distinct summary; do proof_call "$data/$key" proof_archive get "$data/inputs" "/$key"; done
+proof_call "$data/proof" proof_archive object lean "$data/version" axioms "$data/ledger" \
+    false_observations "$data/edits"
 step_sum "$data/collected" "$data/collection.json"
-proof_json "$plan" /profiles >"$data/profiles"
-proof_archive object collection "$data/collected" model "$data/models" sources "$data/sources" \
+proof_call "$data/profiles" proof_archive get "$plan" /profiles
+proof_call "$data/more" proof_archive object collection "$data/collected" model "$data/models" \
+    sources "$data/sources" \
     choices "$data/choices" source_width_uses "$data/uses" trace "$data/profiles" \
-    distinct_rows "$data/distinct" proof "$data/proof" >"$data/more"
-proof_archive overlay "$data/summary" "$data/more" >"$data/report"
+    distinct_rows "$data/distinct" proof "$data/proof"
+proof_call "$data/report" proof_archive overlay "$data/summary" "$data/more"
+checks=$(step_count "$data/ledger")
+trials=$(step_ask get "$data/summary" /trials)
+states=$(step_ask get "$data/summary" /states)
+wrong=$(step_count "$data/edits")
 step_control report "$out" "$data/report"
 printf '%s proof checks, %s complete reset trials, %s rows, %s false observations rejected\n' \
-    "$(proof_archive count "$data/ledger")" "$(proof_json "$data/summary" /trials)" \
-    "$(proof_json "$data/summary" /states)" "$(proof_archive count "$data/edits")"
+    "$checks" "$trials" "$states" "$wrong"
 finished=yes
