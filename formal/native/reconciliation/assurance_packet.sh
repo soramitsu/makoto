@@ -38,7 +38,7 @@ trap 'status=$?; rm -rf "$work"; [ "$status" = 0 ] || exit "$status"; [ "$finish
 trap 'exit 1' HUP INT TERM
 . "$here/packet_host.sh"
 archive=$(packet_reader sail_archive)
-"$archive" files "$folder" "$root"
+packet_record "$archive" files "$folder" "$root"
 packets=$(packet_reader packets)
 rows=$(packet_reader packet_records)
 
@@ -46,13 +46,13 @@ rows=$(packet_reader packet_records)
 evidence=$work/evidence
 before=$(packet_unpack "$folder/semantics.zip" "$semantics" "$evidence")
 packet_record "$rows" current "$sources" "$folder" "$before" "$root"
-"$packets" parents semantics "$here/packets/manifest.json" >"$work/parents"
+packet_record "$packets" parents semantics "$here/packets/manifest.json" >"$work/parents"
 jq -r '.[] | .[0] + " " + .[1]' "$work/parents" >"$work/chain"
 at=$before
 while read -r name digest; do
     at=$(packet_unpack "$at/$name.zip" "$digest" "$evidence")
 done <"$work/chain"
-packet_record "$rows" reports "$pins" "$folder"
+packet_checked "$rows" reports "$pins" "$folder"
 
 # The build products that the runtime repair compares with recorded hashes.
 sail=$evidence/qualification-sail-20261221

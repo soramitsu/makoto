@@ -36,7 +36,7 @@ read_records() {
 }
 for mode in release folder current restored reports assurance real; do read_records $mode; done >out
 diff "$here/expected.txt" out >&2
-"$reader" folder folder "$pin" 16777216 targets.json
+[ "$("$reader" folder folder "$pin" 16777216 targets.json)" = ok ]
 "$reader" file folder sites.json 64 "$(jq -r '.files["sites.json"]' folder/report.json)" | cmp - folder/sites.json
 refuse() { # TEXT COMMAND
     text=$1

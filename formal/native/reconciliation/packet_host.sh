@@ -25,18 +25,30 @@ packet_reader() {
     printf '%s\n' "$reader"
 }
 
-# packet_record READER ARGUMENTS: run a native reader. Its refusal is on
-# standard error. A record without the expected shape has no other text.
+# packet_record READER ARGUMENTS: run a native reader and print its answer.
+# Its refusal is on standard error. A record without the expected shape has
+# no other text. A reader that ends without an answer has not read the
+# record, whatever its status is.
 packet_record() {
     packet_code=0
     packet_text=$(mktemp "$work/refusal.XXXXXXXX")
-    "$@" 2>"$packet_text" || packet_code=$?
+    packet_said=$(mktemp "$work/answer.XXXXXXXX")
+    "$@" >"$packet_said" 2>"$packet_text" || packet_code=$?
+    cat "$packet_said"
     cat "$packet_text" >&2
     if [ "$packet_code" != 0 ]; then
         [ -s "$packet_text" ] || printf 'malformed record for %s %s\n' "${1##*/}" "$2" >&2
         exit 1
     fi
-    rm "$packet_text"
+    [ -s "$packet_said" ] || packet_die "no answer from ${1##*/} $2"
+    rm "$packet_text" "$packet_said"
+}
+
+# packet_checked READER ARGUMENTS: the same for a request that has nothing
+# to print. Its answer is the word ok.
+packet_checked() {
+    packet_answer=$(packet_record "$@") || exit 1
+    [ "$packet_answer" = ok ] || packet_die "no answer from ${1##*/} $2"
 }
 
 packet_digest() {
@@ -51,7 +63,7 @@ packet_digest() {
 # packet_unpack ZIP SHA256 FOLDER: authenticate one archive before reading
 # its directory. Print the path of its only top folder.
 packet_unpack() {
-    [ -f "$1" ] && [ "$(packet_digest "$1")" = "$2" ] || packet_die 'wrong parent archive'
+    [ -f "$1" ] && [ -n "$2" ] && [ "$(packet_digest "$1")" = "$2" ] || packet_die 'wrong parent archive'
     mkdir -p "$3"
     packet_new=$(mktemp -d "$work/unpack.XXXXXXXX") || exit 1
     unzip -q "$1" -d "$packet_new" >&2 </dev/null || exit 1
@@ -129,6 +141,7 @@ packet_jobs() {
     packet_call=$3
     packet_phase=0
     packet_phases=$(jq length "$packet_plan")
+    case $packet_phases in '' | *[!0-9]*) packet_die 'missing schedule' ;; esac
     packet_state=$(mktemp -d "$work/jobs.XXXXXXXX")
     while [ "$packet_phase" -lt "$packet_phases" ]; do
         packet_groups=$(jq --argjson p "$packet_phase" '.[$p] | length' "$packet_plan")

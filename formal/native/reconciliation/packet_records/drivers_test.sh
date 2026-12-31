@@ -74,6 +74,25 @@ refuse() { # STATUS TEXT DRIVER ARGUMENTS: the same refusal in sh and in bash
     refused=$((refused + 1))
 }
 refused=0
+# silent READER REQUEST TEXT DRIVER ARGUMENTS: the reader ends with status 0
+# and prints nothing for this request, or for every one if REQUEST is empty.
+silent() {
+    reader=$1
+    request=$2
+    text=$3
+    shift 3
+    mv "$work/readers/$reader" "$work/speaking"
+    cat >"$work/readers/$reader" <<END
+#!/bin/sh
+case \$1 in ${request:-*}) exit 0 ;; esac
+exec "$work/speaking" "\$@"
+END
+    chmod +x "$work/readers/$reader"
+    refuse 1 "$text" "$@"
+    mv "$work/speaking" "$work/readers/$reader"
+    replaced=$((replaced + 1))
+}
+replaced=0
 at() { printf '%s\n' "$model/packets/qualification-$1-20261222"; }
 for stage in retry operands inner; do drive $stage semantics_packet.sh --stage $stage "$(at $stage)"; done
 drive effects semantics_packet.sh --stage=effects "$model/packets/own/qualification-effects-20261222"
@@ -163,10 +182,29 @@ back "$own/targets.csv"
 cp "$work/sums" "$own/SHA256SUMS"
 [ -z "$(ls -A "$TMPDIR")" ] || { echo 'a refusal left temporary files' >&2; exit 1; }
 
+# No reader may be silent.
+packet=$(at retry)
+own=$model/packets/own/qualification-effects-20261222
+for request in parents sources schedule; do
+    silent packets $request "no answer from packets $request" $semantics --stage retry "$packet"
+done
+silent sail_archive files 'no answer from sail_archive files' $semantics --stage retry "$packet"
+silent effect_index '' 'missing effect inventory' $semantics --stage effects "$own"
+silent packet_records folder 'no answer from packet_records folder' $semantics --stage effects "$own"
+silent packets inventory 'no answer from packets inventory' $semantics --stage integrated "$(at integrated)"
+for request in file inputs release; do
+    silent packet_records $request "no answer from packet_records $request" $semantics "$(at semantics)"
+done
+
 packet=$model/packets/qualification-assurance-20261224
 refuse 1 'invalid Sail archive or source binding' $assurance "$packet"
 cp "$model/x5" "$model/repo/src/x5"
 drive assurance $assurance "$packet" --jobs 1
+silent sail_archive files 'no answer from sail_archive files' $assurance "$packet"
+silent packets parents 'no answer from packets parents' $assurance "$packet"
+for request in current reports assurance real restored; do
+    silent packet_records $request "no answer from packet_records $request" $assurance "$packet"
+done
 cp "$packet/SHA256SUMS" "$work/sums"
 hold "$packet/superseded/src/x5"
 echo y >"$packet/superseded/src/x5"
@@ -176,5 +214,5 @@ back "$packet/superseded/src/x5"
 cp "$work/sums" "$packet/SHA256SUMS"
 diff "$here/calls.txt" "$work/calls.txt" >&2
 diff "$here/output.txt" "$work/output.txt" >&2
-echo "Replayed eight modeled packets with $(grep -vc '^==' "$work/calls.txt") calls and refused $refused requests or changes."
+echo "Replayed eight modeled packets with $(grep -vc '^==' "$work/calls.txt") calls and refused $refused requests or changes, $replaced of them with a silent reader."
 finished=yes
