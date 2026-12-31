@@ -1,496 +1,400 @@
-// Modules: ed25519_dalek resource_names? canonical_get? itoa?
-// Request builders and readers on both sides of buffer boundaries. Rows of
-// independent vectors arrive on standard input. The peer has only digests.
+// Check decimal output, canonical requests and split resource responses on
+// both sides of their buffer boundaries. Only the client links these modules.
+// packages: itoa iroha_torii_shared norito
+mod probe;
+use probe::Calls;
+use probe::Cases;
+use std::bytes::equal;
+use std::bytes::repeat;
+use std::hex::decode;
+use std::decimal::canonical_u64;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::finish;
 use payload::Span;
-use blake3::Stream;
+use resource_names::Cut;
 
-#[derive(Copy)]
-struct Counts {
-    feed: usize,
-    number: usize,
-    absorb: usize,
-    word: usize,
-    challenge: usize,
-    decimals: [usize; 4],
-    requests: [usize; 4],
-    open: usize,
-    joined: usize,
-    framed: usize,
-    split: usize,
-    copied: usize,
+struct Totals {
+    i64s: Calls,
+    u64s: Calls,
+    i128s: Calls,
+    u128s: Calls,
+    message: Calls,
+    headers: Calls,
+    post_message: Calls,
+    post_headers: Calls,
+    open: Calls,
+    open_split: Calls,
+    world: Calls,
+    world_split: Calls,
+    copied: Calls,
 }
 
-fn feed(state: &Stream, start: usize, end: usize, fits: bool, want: &Stream, n: &mut Counts) uses io {
-    let mut next: Stream = state;
-    let ok: bool = keyed_lookup::trial_feed(&mut next, b"ab", start, end);
-    trial::agree(ok == fits && blake3::trial_same(&next, &want), b"keyed_lookup::feed", n.feed);
-    n.feed += 1;
+const LIMIT: usize = 18446744073709551615;
+
+fn joined(first: &[u8], second: &[u8]) -> Vec<u8> uses alloc {
+    let mut out = writer();
+    put(&mut out, &first);
+    put(&mut out, &second);
+    let done = finish(out);
+    let bytes: Vec<u8> = match done {
+        Some(v) => v,
+        None => { return vec_new(); }
+    };
+    return bytes;
 }
 
-fn absorb(state: &Stream, start: usize, end: usize, fits: bool, want: &Stream, n: &mut Counts) uses io {
-    let mut next: Stream = state;
-    let ok: bool = keyed_schema::trial_absorb(&mut next, b"ab", Span { start: start, end: end });
-    trial::agree(ok == fits && blake3::trial_same(&next, &want), b"keyed_schema::absorb", n.absorb);
-    n.absorb += 1;
-}
-
-fn number(state: &Stream, value: u64, bytes: usize, fits: bool, want: &Stream, n: &mut Counts) uses io {
-    let mut next: Stream = state;
-    let ok: bool = keyed_lookup::trial_number(&mut next, value, bytes);
-    trial::agree(ok == fits && blake3::trial_same(&next, &want), b"keyed_lookup::number", n.number);
-    n.number += 1;
-}
-
-fn word(state: &Stream, value: usize, want: &Stream, n: &mut Counts) uses io {
-    let mut next: Stream = state;
-    let ok: bool = keyed_schema::trial_word(&mut next, value);
-    trial::agree(!ok && blake3::trial_same(&next, &want), b"keyed_schema::hash_word", n.word);
-    n.word += 1;
-}
-
-fn exhaustion(n: &mut Counts) uses io {
-    let fresh: Stream = blake3::start();
-    let full: Stream = blake3::trial_full(fresh, 64, 0);
-    let starts: [usize; 4] = [0, 0, 1, 2];
-    let ends: [usize; 4] = [0, 2, 0, 2];
-    for i in 0usize..4 {
-        feed(&full, starts[i], ends[i], starts[i] == ends[i], &full, &mut n);
-        absorb(&full, starts[i], ends[i], starts[i] == ends[i], &full, &mut n);
-    }
-    number(&full, 42, 0, true, &full, &mut n);
-    number(&full, 42, 1, false, &full, &mut n);
-    number(&full, 42, 8, false, &full, &mut n);
-    word(&full, 0, &full, &mut n);
-    word(&full, 4294967295, &full, &mut n);
-    // With one byte left, the first byte fits. A second push must fail and
-    // leave only that prefix in the local stream discarded by the caller.
-    let last: Stream = blake3::trial_full(fresh, 63, 0);
-    let prefix: Stream = blake3::trial_full(fresh, 64, 1627389952);
-    for end in 1usize..3 {
-        feed(&last, 0, end, end == 1, &prefix, &mut n);
-        absorb(&last, 0, end, end == 1, &prefix, &mut n);
-        // 0x6261 also begins with 'a' in little-endian order.
-        number(&last, 0x6261, end, end == 1, &prefix, &mut n);
-    }
-    word(&last, 0x64636261, &prefix, &mut n);
-}
-
-fn challenge(data: &[u8], row: &trial::Row, n: &mut Counts) uses io, alloc {
-    assert row.count == 5;
-    let r: [u8; 32] = trial::decode32(&data[row.start[1]..row.stop[1]]);
-    let key: [u8; 32] = trial::decode32(&data[row.start[2]..row.stop[2]]);
-    for start in 0usize..8 {
-        if start == 0 || start == 7 {
-            let mut input: Vec<u8> = vec_new();
-            trial::fill(&mut input, start, 0x55);
-            trial::decode(&data[row.start[3]..row.stop[3]], &mut input);
-            let end: usize = input.len();
-            trial::fill(&mut input, 2, 0xaa);
-            let mut good: bool = false;
-            match ed25519_dalek::trial_challenge(&r, &key, &input, start, end) {
-                Some(digest) => { good = trial::shows(&data[row.start[4]..row.stop[4]], &digest); }
-                None => {}
-            }
-            trial::agree(good, b"ed25519_dalek::challenge_range", n.challenge);
-            n.challenge += 1;
-        }
-    }
-}
-
-// With itoa
-// Read one hexadecimal integer of up to 32 digits as two words.
-fn limbs(text: &[u8]) -> [u64; 2] {
-    assert text.len() > 0 && text.len() <= 32;
-    let mut out: [u64; 2] = [0; 2];
-    for i in 0usize..text.len() {
-        let place: usize = text.len() - 1 - i;
-        let value: u64 = trial::nibble(text[i]) as u64;
-        let mut shift: usize = place % 16;
-        let mut scaled: u64 = value;
-        while shift > 0
-            decreases shift
-        {
-            scaled = scaled * 16;
-            shift -= 1;
-        }
-        if place >= 16 { out[0] = out[0] + scaled; } else { out[1] = out[1] + scaled; }
-    }
+// The complement of the expected bytes, then a sentinel, so that every
+// missed write shows.
+fn blank(expected: &[u8], size: usize) -> Vec<u8> uses alloc {
+    let start = repeat(0xa5, size);
+    let mut out: Vec<u8> = match start {
+        Some(v) => v,
+        None => { return vec_new(); }
+    };
+    for i in 0usize..size { if i < expected.len() { out[i] = 255 - expected[i]; } }
     return out;
 }
 
-fn signed(bits: u64) -> i64 {
-    if bits < 9223372036854775808 { return bits as i64; }
-    return -((18446744073709551615 - bits) as i64) - 1;
+// The bits of a value in at most 32 hexadecimal digits.
+fn wide(text: &[u8], high: &mut u64, low: &mut u64) -> bool {
+    if text.len() == 0 || text.len() > 32 { return false; }
+    let mut top: u64 = 0;
+    let mut bottom: u64 = 0;
+    for i in 0usize..text.len() {
+        let b = text[i];
+        let mut digit: u64 = 16;
+        if b >= 48 && b <= 57 { digit = (b - 48) as u64; }
+        if b >= 97 && b <= 102 { digit = (b - 87) as u64; }
+        if digit == 16 { return false; }
+        top = (top <<% 4) | (bottom >> 60);
+        bottom = (bottom <<% 4) | digit;
+    }
+    high = top;
+    low = bottom;
+    true
 }
 
-fn format(kind: usize, out: &mut [u8], at: usize, bits: [u64; 2]) -> Option<usize> {
-    if kind == 0 { return itoa::format_i64(&mut out, at, signed(bits[1])); }
-    if kind == 1 { return itoa::format_u64(&mut out, at, bits[1]); }
-    if kind == 2 { return itoa::format_i128(&mut out, at, signed(bits[0]), bits[1]); }
-    return itoa::format_u128(&mut out, at, bits[0], bits[1]);
+fn signed(n: u64) -> i64 {
+    n as% i64
 }
 
-fn decimal(data: &[u8], row: &trial::Row, n: &mut Counts) uses io, alloc {
-    assert row.count == 4;
-    let mut kind: usize = 3;
-    if trial::same(&data[row.start[1]..row.stop[1]], b"i64") { kind = 0; }
-    if trial::same(&data[row.start[1]..row.stop[1]], b"u64") { kind = 1; }
-    if trial::same(&data[row.start[1]..row.stop[1]], b"i128") { kind = 2; }
-    assert kind < 3 || trial::same(&data[row.start[1]..row.stop[1]], b"u128");
-    let bits: [u64; 2] = limbs(&data[row.start[2]..row.stop[2]]);
-    let mut want: Vec<u8> = vec_new();
-    trial::fill(&mut want, 2, 0xa5);
-    trial::decode(&data[row.start[3]..row.stop[3]], &mut want);
-    let end: usize = want.len();
-    for form in 0usize..4 {
-        let mut capacity: usize = end;
-        if form == 0 { capacity = end - 1; }
-        if form == 2 { capacity = end + 3; }
-        let mut at: usize = 2;
-        if form == 3 { at = 18446744073709551615; }
-        let some: bool = form == 1 || form == 2;
-        let mut out: [u8; 48] = [0xa5; 48];
-        let mut good: bool = false;
-        match format(kind, &mut out[0..capacity], at, bits) {
-            Some(size) => { good = some && size == end; }
-            None => { good = !some; }
-        }
-        if some { good = good && trial::starts(&out, &want, 0xa5); }
-        else { good = good && trial::starts(&out, b"", 0xa5); }
-        trial::agree(good, b"itoa::format", n.decimals[kind]);
-        n.decimals[kind] += 1;
+fn decimal(t: &mut Totals, c: &mut Cases) uses alloc {
+    let kind = probe::token(&mut c);
+    let bits = probe::token(&mut c);
+    let want = probe::octets(&mut c);
+    let mut high: u64 = 0;
+    let mut low: u64 = 0;
+    let read = wide(&bits, &mut high, &mut low);
+    let mut form: usize = 4;
+    if equal(&kind, b"i64") { form = 0; }
+    if equal(&kind, b"u64") { form = 1; }
+    if equal(&kind, b"i128") { form = 2; }
+    if equal(&kind, b"u128") { form = 3; }
+    if !read || form == 4 || (form < 2 && high != 0) || want.len() == 0 || want.len() > 40 {
+        probe::refuse(&mut c);
+        return;
     }
-}
-// End
-
-// With canonical_get
-// A destination that already holds the inverse of the expected text shows a
-// missed write even when the correct byte equals the usual filler.
-fn compare(kind: usize, data: &[u8], row: &trial::Row, capacity: usize, want: &[u8], n: &mut Counts) uses io, alloc {
-    let time: u64 = trial::number(&data[row.start[1]..row.stop[1]]);
-    let mut out: Vec<u8> = vec_new();
-    let room: bool = vec_try_reserve(&mut out, capacity);
-    assert room;
-    for i in 0..capacity {
-        if i < want.len() { vec_push(&mut out, want[i] ^ 255); } else { vec_push(&mut out, 0xa5); }
-    }
-    // These bytes are deliberately invalid outside the initialized prefix.
-    let mut head: Vec<u8> = vec_new();
-    let mut field: usize = 3;
-    if kind % 2 == 1 { field = 4; }
-    trial::decode(&data[row.start[field]..row.stop[field]], &mut head);
-    let used: usize = head.len();
-    trial::fill(&mut head, 1, 255);
-    let nonce: [u8; 32] = trial::decode32(&data[row.start[5]..row.stop[5]]);
-    let mut short: [u8; 12] = [0; 12];
-    for i in 0usize..12 { short[i] = nonce[i]; }
-    let mut written: usize = 0;
-    let mut some: bool = false;
-    if kind % 2 == 0 {
-        let network: [u8; 32] = trial::decode32(&data[row.start[2]..row.stop[2]]);
-        if kind == 0 {
-            match canonical_get::message(&network, &head, used, time, &nonce, &mut out) {
-                Some(size) => { some = true; written = size; }
-                None => {}
-            }
-        } else {
-            let digest: [u8; 32] = trial::decode32(&data[row.start[7]..row.stop[7]]);
-            match canonical_get::post_message(&network, &head, used, &digest, time, &short, &mut out) {
-                Some(size) => { some = true; written = size; }
-                None => {}
-            }
-        }
-    } else {
-        let mut raw: Vec<u8> = vec_new();
-        trial::decode(&data[row.start[6]..row.stop[6]], &mut raw);
-        assert raw.len() == 64;
-        let mut signature: [u8; 64] = [0; 64];
-        for i in 0usize..64 { signature[i] = raw[i]; }
-        if kind == 1 {
-            match canonical_get::headers(&head, used, &signature, time, &nonce, &mut out) {
-                Some(size) => { some = true; written = size; }
-                None => {}
-            }
-        } else {
-            match canonical_get::post_headers(&head, used, &signature, time, &short, &mut out) {
-                Some(size) => { some = true; written = size; }
-                None => {}
-            }
-        }
-    }
-    // A short destination may contain a partial request.
-    let mut good: bool = !some && capacity < want.len();
-    if some { good = written == want.len() && trial::starts(&out, &want, 0xa5); }
-    trial::agree(good, b"canonical_get", n.requests[kind]);
-    n.requests[kind] += 1;
-}
-
-fn request(post: bool, data: &[u8], row: &trial::Row, n: &mut Counts) uses io, alloc {
-    assert row.count == 10;
-    for part in 0usize..2 {
-        let mut want: Vec<u8> = vec_new();
-        trial::decode(&data[row.start[8 + part]..row.stop[8 + part]], &mut want);
-        let mut kind: usize = part;
-        if post { kind = part + 2; }
-        compare(kind, &data, &row, want.len() - 1, &want, &mut n);
-        compare(kind, &data, &row, want.len(), &want, &mut n);
-        compare(kind, &data, &row, want.len() + 3, &want, &mut n);
-    }
-}
-// End
-
-// With resource_names
-fn cut(answer: Option<resource_names::Cut>, some: bool, want: &[usize; 6]) -> bool {
-    match answer {
-        Some(c) => {
-            return some && c.block.start == want[0] && c.block.end == want[1]
-                && c.world.start == want[2] && c.world.end == want[3]
-                && c.contract_keys.start == want[4] && c.contract_keys.end == want[5];
-        }
-        None => { return !some; }
-    }
-}
-
-fn carrier(data: &[u8], row: &trial::Row, n: &mut Counts) uses io, alloc {
-    assert row.count == 7;
-    let mut input: Vec<u8> = vec_new();
-    trial::decode(&data[row.start[1]..row.stop[1]], &mut input);
-    let used: usize = input.len();
-    let network: [u8; 32] = trial::decode32(&data[row.start[2]..row.stop[2]]);
-    let nonce: [u8; 32] = trial::decode32(&data[row.start[3]..row.stop[3]]);
-    let height: u64 = trial::number(&data[row.start[4]..row.stop[4]]);
-    let some: bool = !trial::same(&data[row.start[6]..row.stop[6]], b"-");
-    let mut want: [usize; 6] = [0; 6];
-    if some {
-        let mut at: usize = row.start[6];
-        for i in 0usize..6 {
-            let next: usize = trial::find(&data, at, row.stop[6], 44);
-            want[i] = trial::number(&data[at..next]) as usize;
-            assert (next == row.stop[6]) == (i == 5);
-            at = next + 1;
-        }
-    }
-    trial::agree(cut(resource_names::open(&input, used, &network, &nonce, height), some, &want),
-        b"resource_names::open", n.open);
-    n.open += 1;
-    let mut at: usize = row.start[5];
-    while at < row.stop[5]
-        decreases row.stop[5] - at
-    {
-        let next: usize = trial::find(&data, at, row.stop[5], 44);
-        let join: usize = trial::number(&data[at..next]) as usize;
-        let mut first: Vec<u8> = vec_new();
-        trial::append(&mut first, &input[0..join]);
-        trial::append(&mut first, b"\xfe\xff");
-        let mut tail: Vec<u8> = vec_new();
-        trial::append(&mut tail, &input[join..used]);
-        trial::append(&mut tail, b"\xfa");
-        trial::agree(cut(resource_names::open_split(&first, &tail, join, used, &network, &nonce, height), some, &want),
-            b"resource_names::open_split", n.joined);
-        n.joined += 1;
-        at = next + 1;
-    }
-}
-
-fn framed(answer: Option<usize>, some: bool, size: usize) -> bool {
-    match answer {
-        Some(count) => { return some && count == size; }
-        None => { return !some; }
-    }
-}
-
-fn world(data: &[u8], row: &trial::Row, n: &mut Counts) uses io, alloc {
-    assert row.count == 3;
-    let mut body: Vec<u8> = vec_new();
-    trial::decode(&data[row.start[1]..row.stop[1]], &mut body);
-    let mut frame: Vec<u8> = vec_new();
-    trial::decode(&data[row.start[2]..row.stop[2]], &mut frame);
-    let size: usize = body.len();
-    let joins: [usize; 4] = [0, 1, size - 1, size];
+    let end = want.len() + 2;
+    let offsets: [usize; 4] = [2, 2, 2, LIMIT];
+    let sizes: [usize; 4] = [end - 1, end, end + 3, end];
     for i in 0usize..4 {
-        for more in 0usize..2 {
-            let mut out: Vec<u8> = vec_new();
-            trial::fill(&mut out, frame.len() - 1 + 2 * more, 0xa5);
-            let answer: Option<usize> = resource_names::frame_world_split(&body[0..joins[i]], &body[joins[i]..size],
-                joins[i], Span { start: 0, end: size }, &mut out);
-            let mut good: bool = framed(answer, more == 1, frame.len());
-            if more == 1 { good = good && trial::starts(&out, &frame, 0xa5); }
-            else { good = good && trial::starts(&out, b"", 0xa5); }
-            trial::agree(good, b"resource_names::frame_world_split", n.split);
-            n.split += 1;
-        }
+        let at = offsets[i];
+        let size = sizes[i];
+        let mut out = [0xa5u8; 48];
+        let mut expected = [0xa5u8; 48];
+        let ok = i == 1 || i == 2;
+        if ok { for j in 0usize..want.len() { expected[2 + j] = want[j]; } }
+        let answer = if form == 0 { itoa::format_i64(&mut out[0..size], at, signed(low)) }
+            else if form == 1 { itoa::format_u64(&mut out[0..size], at, low) }
+            else if form == 2 { itoa::format_i128(&mut out[0..size], at, signed(high), low) }
+            else { itoa::format_u128(&mut out[0..size], at, high, low) };
+        let right = match answer { Some(n) => ok && n == end, None => !ok };
+        let same = right && equal(&out, &expected);
+        if form == 0 { probe::record(&mut t.i64s, same); }
+        else if form == 1 { probe::record(&mut t.u64s, same); }
+        else if form == 2 { probe::record(&mut t.i128s, same); }
+        else { probe::record(&mut t.u128s, same); }
     }
 }
 
-// The destination of one attempt and its state after a refusal or a frame.
-fn prepared(frame: &[u8], capacity: usize, written: bool, out: &mut Vec<u8>) uses alloc {
-    let room: bool = vec_try_reserve(&mut out, capacity);
-    assert room;
-    for i in 0..capacity {
-        let mut b: u8 = 0xa5;
-        if i < frame.len() {
-            b = frame[i];
-            if !written { b = b ^ 255; }
-        }
-        vec_push(&mut out, b);
-    }
+struct Request {
+    get: bool,
+    time: u64,
+    network: [u8; 32],
+    challenge: [u8; 32],
+    nonce: [u8; 12],
+    signature: [u8; 64],
+    digest: [u8; 32],
 }
 
-fn window(data: &[u8], row: &trial::Row, n: &mut Counts) uses io, alloc {
-    assert row.count == 6;
-    let mut input: Vec<u8> = vec_new();
-    trial::decode(&data[row.start[1]..row.stop[1]], &mut input);
-    let start: usize = trial::number(&data[row.start[2]..row.stop[2]]) as usize;
-    let end: usize = trial::number(&data[row.start[3]..row.stop[3]]) as usize;
-    let mut frame: Vec<u8> = vec_new();
-    trial::decode(&data[row.start[5]..row.stop[5]], &mut frame);
-    let valid: bool = start <= end && end <= input.len();
-    assert valid == (frame.len() > 0);
-    if valid { assert frame.len() == 40 + end - start && trial::same(&frame[40..frame.len()], &input[start..end]); }
-    for form in 0usize..3 {
-        // For an invalid window the output would hold any valid one.
-        let mut capacity: usize = 40 + input.len() + 3;
-        if valid {
-            capacity = frame.len() - 1 + form;
-            if form == 2 { capacity = frame.len() + 3; }
-        }
-        let some: bool = valid && form > 0;
-        if valid || form == 0 {
-            let mut want: Vec<u8> = vec_new();
-            prepared(&frame, capacity, some, &mut want);
-            let mut out: Vec<u8> = vec_new();
-            prepared(&frame, capacity, false, &mut out);
-            let whole: Option<usize> = resource_names::frame_world(&input, Span { start: start, end: end }, &mut out);
-            trial::agree(framed(whole, some, frame.len()) && trial::same(&out, &want),
-                b"resource_names::frame_world", n.framed);
-            n.framed += 1;
-            let mut at: usize = row.start[4];
-            while at < row.stop[4]
-                decreases row.stop[4] - at
-            {
-                let next: usize = trial::find(&data, at, row.stop[4], 44);
-                let join: usize = trial::number(&data[at..next]) as usize;
-                let mut first: Vec<u8> = vec_new();
-                trial::append(&mut first, &input[0..join]);
-                // The first buffer has spare bytes excluded by the logical join.
-                trial::append(&mut first, b"\xfe\xfd");
-                let mut other: Vec<u8> = vec_new();
-                prepared(&frame, capacity, false, &mut other);
-                let answer: Option<usize> = resource_names::frame_world_split(&first, &input[join..input.len()], join,
-                    Span { start: start, end: end }, &mut other);
-                trial::agree(framed(answer, some, frame.len()) && trial::same(&other, &want),
-                    b"resource_names::frame_world_split", n.split);
-                n.split += 1;
-                at = next + 1;
+// The path and account carry one invalid byte past the used prefix. A short
+// destination may contain a partial request.
+fn requested(calls: &mut Calls, r: &Request, body: bool, text: &[u8], expected: &[u8]) uses alloc {
+    let input = joined(&text, b"\xff");
+    let used = text.len();
+    let n = expected.len();
+    if input.len() != used + 1 || n == 0 { probe::record(&mut calls, false); return; }
+    let sizes: [usize; 3] = [n - 1, n, n + 3];
+    for i in 0usize..3 {
+        let mut out = blank(&expected, sizes[i]);
+        if out.len() != sizes[i] { probe::record(&mut calls, false); return; }
+        let answer = if r.get {
+            if body { canonical_get::message(&r.network, &input, used, r.time, &r.challenge, &mut out) }
+            else { canonical_get::headers(&input, used, &r.signature, r.time, &r.challenge, &mut out) }
+        } else {
+            if body { canonical_get::post_message(&r.network, &input, used, &r.digest, r.time, &r.nonce, &mut out) }
+            else { canonical_get::post_headers(&input, used, &r.signature, r.time, &r.nonce, &mut out) }
+        };
+        let mut same = match answer { Some(m) => i > 0 && m == n, None => i == 0 };
+        if i > 0 {
+            for j in 0usize..sizes[i] {
+                let want = if j < n { expected[j] } else { 0xa5 };
+                if out[j] != want { same = false; }
             }
         }
+        probe::record(&mut calls, same);
     }
 }
 
-fn joins(n: &mut Counts) uses io {
+fn request(t: &mut Totals, c: &mut Cases, get: bool) uses alloc {
+    let time = probe::number(&mut c);
+    let network = probe::octets(&mut c);
+    let path = probe::octets(&mut c);
+    let account = probe::octets(&mut c);
+    let challenge = probe::octets(&mut c);
+    let signature = probe::octets(&mut c);
+    let digest = probe::octets(&mut c);
+    let message = probe::octets(&mut c);
+    let headers = probe::octets(&mut c);
+    if network.len() != 32 || challenge.len() != 32 || signature.len() != 64 || digest.len() != 32 {
+        probe::refuse(&mut c);
+        return;
+    }
+    let mut r = Request {
+        get: get, time: time, network: [0u8; 32], challenge: [0u8; 32], nonce: [0u8; 12],
+        signature: [0u8; 64], digest: [0u8; 32],
+    };
+    for i in 0usize..32 {
+        r.network[i] = network[i];
+        r.challenge[i] = challenge[i];
+        r.digest[i] = digest[i];
+    }
+    for i in 0usize..12 { r.nonce[i] = challenge[i]; }
+    for i in 0usize..64 { r.signature[i] = signature[i]; }
+    if get {
+        requested(&mut t.message, &r, true, &path, &message);
+        requested(&mut t.headers, &r, false, &account, &headers);
+    } else {
+        requested(&mut t.post_message, &r, true, &path, &message);
+        requested(&mut t.post_headers, &r, false, &account, &headers);
+    }
+}
+
+// Read comma-separated decimal numbers. The result is the count, or more
+// than the capacity where the text is malformed.
+fn list(text: &[u8], out: &mut [usize; 32]) -> usize {
+    let mut count: usize = 0;
+    let mut start: usize = 0;
+    for i in 0usize..text.len() + 1 {
+        if i == text.len() || text[i] == 44 {
+            if count == 32 { return 33; }
+            let n = canonical_u64(&text[start..i]);
+            match n {
+                Some(v) => { out[count] = v as usize; },
+                None => { return 33; },
+            }
+            count += 1;
+            start = i + 1;
+        }
+    }
+    count
+}
+
+fn cut_is(found: Option<Cut>, ok: bool, s: &[usize; 32]) -> bool {
+    match found {
+        Some(k) => ok && k.block.start == s[0] && k.block.end == s[1] && k.world.start == s[2]
+            && k.world.end == s[3] && k.contract_keys.start == s[4] && k.contract_keys.end == s[5],
+        None => !ok,
+    }
+}
+
+fn carrier(t: &mut Totals, c: &mut Cases) uses alloc {
+    let input = probe::octets(&mut c);
+    let first = probe::octets(&mut c);
+    let second = probe::octets(&mut c);
+    let height = probe::number(&mut c);
+    let joins = probe::token(&mut c);
+    let spans = probe::token(&mut c);
+    let mut splits = [0usize; 32];
+    let mut want = [0usize; 32];
+    let count = list(&joins, &mut splits);
+    let ok = !equal(&spans, b"-");
+    if ok { if list(&spans, &mut want) != 6 { probe::refuse(&mut c); return; } }
+    if count > 32 || first.len() != 32 || second.len() != 32 { probe::refuse(&mut c); return; }
+    let mut network = [0u8; 32];
+    let mut nonce = [0u8; 32];
+    for i in 0usize..32 {
+        network[i] = first[i];
+        nonce[i] = second[i];
+    }
+    let used = input.len();
+    let whole = resource_names::open(&input, used, &network, &nonce, height);
+    probe::record(&mut t.open, cut_is(whole, ok, &want));
+    for i in 0usize..count {
+        let join = splits[i];
+        if join > used { probe::refuse(&mut c); return; }
+        let data = joined(&input[0..join], b"\xfe\xff");
+        let tail = joined(&input[join..used], b"\xfa");
+        let split = resource_names::open_split(&data, &tail, join, used, &network, &nonce, height);
+        probe::record(&mut t.open_split, cut_is(split, ok, &want));
+    }
+}
+
+fn written(out: &[u8], before: &[u8], frame: &[u8], ok: bool, answer: Option<usize>) -> bool {
+    let mut same = match answer { Some(n) => ok && n == frame.len(), None => !ok };
+    if out.len() != before.len() { return false; }
+    for i in 0usize..out.len() {
+        let want = if ok && i < frame.len() { frame[i] } else { before[i] };
+        if out[i] != want { same = false; }
+    }
+    same
+}
+
+fn world(t: &mut Totals, c: &mut Cases) uses alloc {
+    let body = probe::octets(&mut c);
+    let frame = probe::octets(&mut c);
+    let n = body.len();
+    if n < 2 || frame.len() != n + 40 { probe::refuse(&mut c); return; }
+    let joins: [usize; 4] = [0, 1, n - 1, n];
+    for i in 0usize..4 {
+        for j in 0usize..2 {
+            let size = frame.len() - 1 + 2 * j;
+            let before = blank(b"", size);
+            let mut out = blank(b"", size);
+            let cut = joins[i];
+            let answer = resource_names::frame_world_split(
+                &body[0..cut], &body[cut..n], cut, Span { start: 0, end: n }, &mut out,
+            );
+            probe::record(&mut t.world_split, written(&out, &before, &frame, j == 1, answer));
+        }
+    }
+}
+
+fn window(t: &mut Totals, c: &mut Cases) uses alloc {
+    let data = probe::octets(&mut c);
+    let start = probe::number(&mut c) as usize;
+    let end = probe::number(&mut c) as usize;
+    let text = probe::token(&mut c);
+    let frame = probe::octets(&mut c);
+    let valid = start <= end && end <= data.len();
+    let mut joins = [0usize; 32];
+    let count = list(&text, &mut joins);
+    if count > 32 || valid != (frame.len() >= 40) { probe::refuse(&mut c); return; }
+    // Without a valid window, the output would hold any window of this carrier.
+    let mut sizes: [usize; 3] = [43 + data.len(), 0, 0];
+    let mut forms: usize = 1;
+    if valid {
+        if !equal(&frame[40..frame.len()], &data[start..end]) { probe::refuse(&mut c); return; }
+        sizes[0] = frame.len() - 1;
+        sizes[1] = frame.len();
+        sizes[2] = frame.len() + 3;
+        forms = 3;
+    }
+    for i in 0usize..forms {
+        let size = sizes[i];
+        let ok = valid && size >= frame.len();
+        let before = blank(&frame, size);
+        let mut out = blank(&frame, size);
+        let answer = resource_names::frame_world(&data, Span { start: start, end: end }, &mut out);
+        probe::record(&mut t.world, written(&out, &before, &frame, ok, answer));
+        for j in 0usize..count {
+            let join = joins[j];
+            if join > data.len() { probe::refuse(&mut c); return; }
+            // The first buffer has spare bytes excluded by the logical join.
+            let first = joined(&data[0..join], b"\xfe\xfd");
+            let mut copy = blank(&frame, size);
+            let split = resource_names::frame_world_split(
+                &first, &data[join..data.len()], join, Span { start: start, end: end }, &mut copy,
+            );
+            probe::record(&mut t.world_split, written(&copy, &before, &frame, ok, split));
+        }
+    }
+}
+
+fn malformed_joins(calls: &mut Calls) {
+    let joins: [usize; 2] = [4, LIMIT];
     let starts: [usize; 3] = [0, 1, 0];
     let ends: [usize; 3] = [0, 3, 5];
-    for k in 0usize..2 {
-        let mut join: usize = 4;
-        if k == 1 { join = 18446744073709551615; }
-        // Even an empty span or one entirely before the join must be refused.
-        for i in 0usize..3 {
-            let mut out: [u8; 48] = [0xa5; 48];
-            let answer: Option<usize> = resource_names::frame_world_split(b"abc", b"def", join,
-                Span { start: starts[i], end: ends[i] }, &mut out);
-            trial::agree(framed(answer, false, 0) && trial::starts(&out, b"", 0xa5),
-                b"resource_names::frame_world_split", n.split);
-            n.split += 1;
+    // Even an empty span or one entirely before the join must be refused.
+    for i in 0usize..2 {
+        for j in 0usize..3 {
+            let mut out = [0xa5u8; 48];
+            let before = [0xa5u8; 48];
+            let answer = resource_names::frame_world_split(
+                b"abc", b"def", joins[i], Span { start: starts[j], end: ends[j] }, &mut out,
+            );
+            let none = match answer { Some(_) => false, None => true };
+            probe::record(&mut calls, none && equal(&out, &before));
         }
     }
 }
 
-fn copies(n: &mut Counts) uses io {
-    let data: [u8; 7] = [97, 98, 99, 100, 101, 102, 103];
+fn copies(calls: &mut Calls) {
+    let data = b"abcdefg";
     let starts: [usize; 8] = [0, 0, 1, 2, 0, 3, 0, 2];
     let ends: [usize; 8] = [0, 7, 6, 3, 7, 2, 8, 3];
-    let offsets: [usize; 8] = [7, 0, 2, 4, 1, 0, 0, 18446744073709551615];
+    let offsets: [usize; 8] = [7, 0, 2, 4, 1, 0, 0, LIMIT];
     for join in 0usize..8 {
         for i in 0usize..8 {
-            let start: usize = starts[i];
-            let end: usize = ends[i];
-            let offset: usize = offsets[i];
-            let fits: bool = start <= end && end <= 7 && offset <= 7 && end - start <= 7 - offset;
-            let mut out: [u8; 7] = [0xa5; 7];
-            let ok: bool = resource_names::copy_range(&data[0..join], &data[join..7], join,
-                Span { start: start, end: end }, &mut out, offset);
-            let mut good: bool = ok == fits;
-            for k in 0usize..7 {
-                let mut want: u8 = 0xa5;
-                if fits && k >= offset && k - offset < end - start { want = data[start + k - offset]; }
-                if out[k] != want { good = false; }
-            }
-            trial::agree(good, b"resource_names::copy_range", n.copied);
-            n.copied += 1;
+            let a = starts[i];
+            let b = ends[i];
+            let at = offsets[i];
+            let ok = a <= b && b <= 7 && at <= 7 && b - a <= 7 - at;
+            let mut out = [0xa5u8; 7];
+            let mut want = [0xa5u8; 7];
+            if ok { for j in 0usize..b - a { want[at + j] = data[a + j]; } }
+            let answer = resource_names::copy_range(
+                &data[0..join], &data[join..7], join, Span { start: a, end: b }, &mut out, at,
+            );
+            probe::record(&mut calls, answer == ok && equal(&out, &want));
         }
     }
 }
-// End
 
-pub fn run() uses io, alloc {
-    let mut data: Vec<u8> = vec_new();
-    trial::read_all(&mut data);
-    let mut n: Counts = Counts {
-        feed: 0, number: 0, absorb: 0, word: 0, challenge: 0, decimals: [0usize; 4],
-        requests: [0usize; 4], open: 0, joined: 0, framed: 0, split: 0, copied: 0,
+fn main() -> u8 uses io, alloc {
+    let mut t = Totals {
+        i64s: probe::calls(), u64s: probe::calls(), i128s: probe::calls(), u128s: probe::calls(),
+        message: probe::calls(), headers: probe::calls(), post_message: probe::calls(),
+        post_headers: probe::calls(), open: probe::calls(), open_split: probe::calls(),
+        world: probe::calls(), world_split: probe::calls(), copied: probe::calls(),
     };
-    exhaustion(&mut n);
-    // With resource_names
-    copies(&mut n);
-    joins(&mut n);
-    // End
-    let mut at: usize = 0;
-    while at < data.len()
-        decreases data.len() - at
-    {
-        let stop: usize = trial::find(&data, at, data.len(), 10);
-        let row: trial::Row = trial::row(&data, at, stop);
-        let first: usize = row.start[0];
-        let last: usize = row.stop[0];
-        let mut known: bool = false;
-        if trial::same(&data[first..last], b"challenge") { challenge(&data, &row, &mut n); known = true; }
-        // With itoa
-        if trial::same(&data[first..last], b"decimal") { decimal(&data, &row, &mut n); known = true; }
-        // End
-        // With canonical_get
-        if trial::same(&data[first..last], b"GET") { request(false, &data, &row, &mut n); known = true; }
-        if trial::same(&data[first..last], b"POST") { request(true, &data, &row, &mut n); known = true; }
-        // End
-        // With resource_names
-        if trial::same(&data[first..last], b"packet") { carrier(&data, &row, &mut n); known = true; }
-        if trial::same(&data[first..last], b"world") { world(&data, &row, &mut n); known = true; }
-        if trial::same(&data[first..last], b"window") { window(&data, &row, &mut n); known = true; }
-        // End
-        assert known;
-        at = stop + 1;
+    copies(&mut t.copied);
+    malformed_joins(&mut t.world_split);
+    let mut cases = probe::cases(524288);
+    while probe::more(&cases) {
+        let kind = probe::token(&mut cases);
+        if equal(&kind, b"decimal") { decimal(&mut t, &mut cases); }
+        else if equal(&kind, b"GET") { request(&mut t, &mut cases, true); }
+        else if equal(&kind, b"POST") { request(&mut t, &mut cases, false); }
+        else if equal(&kind, b"packet") { carrier(&mut t, &mut cases); }
+        else if equal(&kind, b"world") { world(&mut t, &mut cases); }
+        else if equal(&kind, b"window") { window(&mut t, &mut cases); }
+        else { probe::refuse(&mut cases); }
+        if !probe::complete(&cases) { probe::refuse(&mut cases); }
     }
-    trial::matched(b"ed25519_dalek::challenge_range", n.challenge);
-    trial::matched(b"keyed_lookup::feed", n.feed);
-    trial::matched(b"keyed_lookup::number", n.number);
-    trial::matched(b"keyed_schema::absorb", n.absorb);
-    trial::matched(b"keyed_schema::hash_word", n.word);
-    // With itoa
-    trial::matched(b"itoa::format_i64", n.decimals[0]);
-    trial::matched(b"itoa::format_u64", n.decimals[1]);
-    trial::matched(b"itoa::format_i128", n.decimals[2]);
-    trial::matched(b"itoa::format_u128", n.decimals[3]);
-    // End
-    // With canonical_get
-    trial::matched(b"canonical_get::message", n.requests[0]);
-    trial::matched(b"canonical_get::headers", n.requests[1]);
-    trial::matched(b"canonical_get::post_message", n.requests[2]);
-    trial::matched(b"canonical_get::post_headers", n.requests[3]);
-    // End
-    // With resource_names
-    trial::matched(b"resource_names::open", n.open);
-    trial::matched(b"resource_names::open_split", n.joined);
-    trial::matched(b"resource_names::frame_world", n.framed);
-    trial::matched(b"resource_names::frame_world_split", n.split);
-    trial::matched(b"resource_names::copy_range", n.copied);
-    // End
+    let a = probe::report(&t.headers, b"canonical_get::headers");
+    let b = probe::report(&t.message, b"canonical_get::message");
+    let c = probe::report(&t.post_headers, b"canonical_get::post_headers");
+    let d = probe::report(&t.post_message, b"canonical_get::post_message");
+    let e = probe::report(&t.i128s, b"itoa::format_i128");
+    let f = probe::report(&t.i64s, b"itoa::format_i64");
+    let g = probe::report(&t.u128s, b"itoa::format_u128");
+    let h = probe::report(&t.u64s, b"itoa::format_u64");
+    let i = probe::report(&t.copied, b"resource_names::copy_range");
+    let j = probe::report(&t.world, b"resource_names::frame_world");
+    let k = probe::report(&t.world_split, b"resource_names::frame_world_split");
+    let l = probe::report(&t.open, b"resource_names::open");
+    let m = probe::report(&t.open_split, b"resource_names::open_split");
+    probe::status(&cases, a && b && c && d && e && f && g && h && i && j && k && l && m)
 }

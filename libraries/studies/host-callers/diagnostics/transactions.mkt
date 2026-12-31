@@ -1,95 +1,104 @@
-// Modules: transfer_rejection proof_attachment proof_input fee_receipt certified_outputs signed_payload transaction
-// Complete receipt and executed-wire hashes against rows of a kind, a
-// length, a digest and the hashed bytes. The private hash paths receive
-// opaque fields. They do not check a block or a signature.
+// Compare receipt and executed-wire hashes with transactions_cases.mkt. The
+// private hash paths receive opaque fields. No block or signature is checked.
+// packages: iroha_data_model norito
+// public: fee_receipt::source_matches
+// append: certified_outputs transactions_access
+mod probe;
+use probe::Calls;
 use payload::Span;
+use std::bytes::equal;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::finish;
 
-#[derive(Copy)]
-struct Counts {
-    fees: usize,
-    wires: usize,
+fn joined(first: &[u8], second: &[u8], third: &[u8]) -> Vec<u8> uses alloc {
+    let mut out = writer();
+    put(&mut out, &first);
+    put(&mut out, &second);
+    put(&mut out, &third);
+    let done = finish(out);
+    let bytes: Vec<u8> = match done {
+        Some(v) => v,
+        None => { return vec_new(); }
+    };
+    return bytes;
 }
 
-fn fee(digest: &[u8; 32], start: usize, end: usize, input: &[u8], stop: usize, some: bool, want: u64, n: &mut Counts) uses io {
-    let mut wire: [u8; 35] = [0; 35];
-    wire[0] = 9;
-    wire[1] = 8;
-    for i in 0usize..32 { wire[2 + i] = digest[i]; }
-    wire[34] = 6;
-    let mut good: bool = false;
-    match fee_receipt::trial_source(&wire, Span { start: start, end: end }, &input, Span { start: 3, end: stop }) {
-        Some(v) => { good = some && v == want; }
-        None => { good = !some; }
+fn receipt(calls: &mut Calls, wire: &[u8], from: usize, to: usize, input: &[u8], stop: usize, want: Option<u64>) {
+    let source = Span { start: from, end: to };
+    let envelope = Span { start: 3, end: stop };
+    let answer = fee_receipt::source_matches(&wire, source, &input, envelope);
+    probe::record(&mut calls, answer == want);
+}
+
+// Two nonzero offsets, a one-byte signature and unrelated trailing data.
+fn fee(calls: &mut Calls, size: u64, digest: &[u8; 32], wrong: &[u8; 32], data: &[u8]) uses alloc {
+    let mut input = joined(b"\xff\xff\xff\x01\x07", &data, b"\x01\0\xee");
+    let end = 5 + data.len();
+    let good = joined(b"\x09\x08", &digest[0..32], b"\x06");
+    let bad = joined(b"\x09\x08", &wrong[0..32], b"\x06");
+    if input.len() != end + 3 || good.len() != 35 || bad.len() != 35 {
+        probe::record(&mut calls, false);
+        return;
     }
-    trial::agree(good, b"fee_receipt::source_matches", n.fees);
-    n.fees += 1;
-}
-
-fn wire(input: &[u8], end: usize, size: u64, digest: &[u8; 32], want: bool, n: &mut Counts) uses io {
-    let answer: bool = certified_outputs::trial_executed(&input, end, size, digest);
-    trial::agree(answer == want, b"certified_outputs::same_executed_wire", n.wires);
-    n.wires += 1;
-}
-
-fn fees(length: u64, digest: &[u8; 32], wrong: &[u8; 32], text: &[u8], n: &mut Counts) uses io, alloc {
-    // Two nonzero offsets, a one-byte signature and unrelated trailing data.
-    let mut input: Vec<u8> = vec_new();
-    trial::append(&mut input, b"\xff\xff\xff\x01\x07");
-    trial::decode(&text, &mut input);
-    let end: usize = input.len();
-    trial::append(&mut input, b"\x01\x00\xee");
-    fee(&digest, 2, 34, &input, end + 2, true, length, &mut n);
-    fee(&wrong, 2, 34, &input, end + 2, false, 0, &mut n);
-    fee(&digest, 2, 34, &input, end - 1, false, 0, &mut n);
-    fee(&digest, 2, 33, &input, end, false, 0, &mut n);
-    fee(&digest, 4, 36, &input, end, false, 0, &mut n);
-    fee(&digest, 34, 2, &input, end, false, 0, &mut n);
+    receipt(&mut calls, &good, 2, 34, &input, end + 2, Some(size));
+    receipt(&mut calls, &bad, 2, 34, &input, end + 2, None);
+    receipt(&mut calls, &good, 2, 34, &input, end - 1, None);
+    receipt(&mut calls, &good, 2, 33, &input, end, None);
+    receipt(&mut calls, &good, 4, 36, &input, end, None);
+    receipt(&mut calls, &good, 34, 2, &input, end, None);
+    // The signature is outside the hashed payload.
     input[4] = input[4] ^ 1;
-    fee(&digest, 2, 34, &input, end, true, length, &mut n);
+    receipt(&mut calls, &good, 2, 34, &input, end, Some(size));
 }
 
-fn certificates(length: u64, digest: &[u8; 32], wrong: &[u8; 32], text: &[u8], n: &mut Counts) uses io, alloc {
-    let mut data: Vec<u8> = vec_new();
-    trial::decode(&text, &mut data);
-    let end: usize = data.len();
-    assert length == end as u64 + 2;
-    wire(&data, end, length, &digest, true, &mut n);
-    wire(&data, end, length, &wrong, false, &mut n);
-    wire(&data, end, length - 1, &digest, false, &mut n);
-    wire(&data, end + 1, length + 1, &digest, false, &mut n);
-    wire(&data, 40, 42, &digest, false, &mut n);
-    let mut altered: Vec<u8> = vec_new();
-    trial::append(&mut altered, &data);
-    trial::append(&mut altered, b"\x02\x01\x00");
-    for i in 24usize..40 { altered[i] = 0; }
-    wire(&altered, end, length, &digest, true, &mut n);
-    altered[end - 1] = altered[end - 1] ^ 1;
-    wire(&altered, end, length, &digest, false, &mut n);
+fn executed(calls: &mut Calls, data: &[u8], end: usize, size: u64, digest: &[u8; 32], want: bool) {
+    let mut expected = [0u8; 32];
+    for i in 0usize..32 { expected[i] = digest[i]; }
+    let answer = certified_outputs::executed_wire_matches(&data, end, size, expected);
+    probe::record(&mut calls, answer == want);
 }
 
-pub fn run() uses io, alloc {
-    let mut data: Vec<u8> = vec_new();
-    trial::read_all(&mut data);
-    let mut n: Counts = Counts { fees: 0, wires: 0 };
-    let mut at: usize = 0;
-    while at < data.len()
-        decreases data.len() - at
-    {
-        let stop: usize = trial::find(&data, at, data.len(), 10);
-        let row: trial::Row = trial::row(&data, at, stop);
-        assert row.count == 4;
-        let length: u64 = trial::number(&data[row.start[1]..row.stop[1]]);
-        let digest: [u8; 32] = trial::decode32(&data[row.start[2]..row.stop[2]]);
-        let mut wrong: [u8; 32] = digest;
-        wrong[0] = wrong[0] ^ 1;
-        if trial::same(&data[row.start[0]..row.stop[0]], b"fee") {
-            fees(length, &digest, &wrong, &data[row.start[3]..row.stop[3]], &mut n);
-        } else {
-            assert trial::same(&data[row.start[0]..row.stop[0]], b"certificate");
-            certificates(length, &digest, &wrong, &data[row.start[3]..row.stop[3]], &mut n);
-        }
-        at = stop + 1;
+fn certificate(calls: &mut Calls, size: u64, digest: &[u8; 32], wrong: &[u8; 32], data: &[u8]) uses alloc {
+    let end = data.len();
+    let mut altered = joined(&data, b"\x02\x01\0", b"");
+    if end < 41 || size != end as u64 + 2 || altered.len() != end + 3 {
+        probe::record(&mut calls, false);
+        return;
     }
-    trial::matched(b"fee_receipt::source_matches", n.fees);
-    trial::matched(b"certified_outputs::same_executed_wire", n.wires);
+    executed(&mut calls, &data, end, size, &digest, true);
+    executed(&mut calls, &data, end, size, &wrong, false);
+    executed(&mut calls, &data, end, size - 1, &digest, false);
+    executed(&mut calls, &data, end + 1, size + 1, &digest, false);
+    executed(&mut calls, &data, 40, 42, &digest, false);
+    // The old length and checksum do not matter. The last body byte does.
+    for i in 24usize..40 { altered[i] = 0; }
+    executed(&mut calls, &altered, end, size, &digest, true);
+    altered[end - 1] = altered[end - 1] ^ 1;
+    executed(&mut calls, &altered, end, size, &digest, false);
+}
+
+fn main() -> u8 uses io, alloc {
+    let mut cases = probe::cases(1048576);
+    let mut fees = probe::calls();
+    let mut certificates = probe::calls();
+    while probe::more(&cases) {
+        let kind = probe::token(&mut cases);
+        let size = probe::number(&mut cases);
+        let hashed = probe::octets(&mut cases);
+        let data = probe::octets(&mut cases);
+        if hashed.len() != 32 { probe::refuse(&mut cases); }
+        if probe::complete(&cases) {
+            let mut digest = [0u8; 32];
+            for i in 0usize..32 { if i < hashed.len() { digest[i] = hashed[i]; } }
+            let mut wrong = digest;
+            wrong[0] = wrong[0] ^ 1;
+            if equal(&kind, b"fee") { fee(&mut fees, size, &digest, &wrong, &data); }
+            else if equal(&kind, b"certificate") { certificate(&mut certificates, size, &digest, &wrong, &data); }
+            else { probe::refuse(&mut cases); }
+        }
+    }
+    let first = probe::report(&fees, b"fee_receipt::source_matches");
+    let second = probe::report(&certificates, b"certified_outputs::same_executed_wire");
+    probe::status(&cases, first && second)
 }

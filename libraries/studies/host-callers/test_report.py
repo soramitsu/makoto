@@ -2,11 +2,13 @@
 import base64
 from contextlib import redirect_stdout
 import csv
+import gzip
 import hashlib
 from io import StringIO
 import json
 import lzma
 from pathlib import Path
+import re
 import subprocess
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
@@ -16,26 +18,27 @@ from unittest.mock import patch
 if __package__:
     from . import export, report
     from .diagnostics import blake3, check
-    from .diagnostics import blocks, boundaries, ciphers, formation, indices, lattice, shared, streams, transactions
-    from .diagnostics import arithmetic, authority, controls, domain, field_hash, interface_cases, numeric_frame
-    from .diagnostics import block_compare, peer_bytes, peer_compare, signature, signer_compare
-    from .diagnostics import row_compare, selection, subscription, version_compare, wire_compare
+    from .diagnostics import arithmetic, authority, ciphers, controls, shared
+    from .diagnostics import block_compare, peer_bytes, peer_compare, signer_compare
+    from .diagnostics import row_compare, version_compare, wire_compare
     from .diagnostics.check import (check_baseline, check_comparisons, check_linked, check_record_comparisons,
                                     compile_driver, open_inventory, regression_files)
 else:
     import export
     import report
     from diagnostics import blake3, check
-    from diagnostics import blocks, boundaries, ciphers, formation, indices, lattice, shared, streams, transactions
-    from diagnostics import arithmetic, authority, controls, domain, field_hash, interface_cases, numeric_frame
-    from diagnostics import block_compare, peer_bytes, peer_compare, signature, signer_compare
-    from diagnostics import row_compare, selection, subscription, version_compare, wire_compare
+    from diagnostics import arithmetic, authority, ciphers, controls, shared
+    from diagnostics import block_compare, peer_bytes, peer_compare, signer_compare
+    from diagnostics import row_compare, version_compare, wire_compare
     from diagnostics.check import (check_baseline, check_comparisons, check_linked, check_record_comparisons,
                                     compile_driver, open_inventory, regression_files)
 
 from libraries.studies import qualification
 
 
+NUMERIC_SCHEMAS = ("07c039457363b9e1d36bbd31d93dec4a", "ba2ffed52e4d8ee16f17efefe1828524",
+                   "e4769984c81ce0e8b678f2eb06274ee3")
+DIAGNOSTICS = Path(__file__).parent / "diagnostics"
 TREE = "sha256:ae313fcfaaf698f9e01c04b8690c2f229f5e188edc077b563752401ab47fa7e3"
 
 
@@ -52,6 +55,30 @@ def xz_checksum(data):
     index_size = 4 * (1 + int.from_bytes(stream[-8:-4], "little"))
     end = len(stream) - 12 - index_size
     return stream[end - 8:end]
+
+
+def table(name, key):
+    """Read one program's rows from the table that compare.sh uses."""
+    rows = (line.split("\t") for line in (DIAGNOSTICS / "comparisons.tsv").read_text().splitlines())
+    return [value for program, kind, value in rows if (program, kind) == (name, key)]
+
+
+def comparisons(name):
+    """Return the exact number of calls required for each operation."""
+    found = {}
+    for value in table(name, "output"):
+        operation, count = re.fullmatch(r"(.+) matched (\d+) calls? with contracts checked", value).groups()
+        found[operation] = int(count)
+    return found
+
+
+def archived(name, *labels):
+    """Read the recorded cases of an independent generator, bound to their digest."""
+    data = gzip.decompress((DIAGNOSTICS / "cases" / f"{name}.txt.gz").read_bytes())
+    if [hashlib.sha256(data).hexdigest()] != table(name, "cases"):
+        raise ValueError(f"Changed cases for {name}")
+    lines = data.decode().splitlines()
+    return [line for line in lines if not labels or line.split(" ", 1)[0] in labels]
 
 
 class InterfaceCases(unittest.TestCase):
@@ -192,16 +219,6 @@ class InterfaceCases(unittest.TestCase):
             self.assertEqual(before, qualification.snapshot(package))
             self.assertEqual(list(Path(tmp).iterdir()), [package])
 
-    def test_field_vectors_bind_both_generators_to_the_original_outputs(self):
-        rows = field_hash.vector_data().splitlines()
-        self.assertEqual(len(rows), 384)
-        for row in rows:
-            ghash, polyval = row.split()
-            self.assertEqual((len(ghash), len(polyval)), (32, 64))
-        for key in ("GHASH", "POLYVAL"):
-            with patch.object(field_hash, key, "0" * 64), self.assertRaisesRegex(RuntimeError, "RustCrypto"):
-                field_hash.vector_data()
-
     def test_only_the_one_shot_bound_can_change(self):
         old = "requires data.len() <= 2305843009213693951"
         new = "requires data.len() <= 2305843009213693952"
@@ -277,30 +294,13 @@ class InterfaceCases(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, name):
                     arithmetic.validate(data | {name: data[name] + b" edit"})
 
-    def test_interface_probes_reject_partial_or_undecided_runs(self):
-        queries = "12 tests, 60 examples\n"
-        signed = "5 tests, 12 examples\n" + "".join(
-            f"ed25519_dalek::{method} matched 1 calls\n"
-            for method in ("public_key", "sign", "verify_strict", "verify_prime_order_range"))
-        interface_cases.validate("queries", queries)
-        interface_cases.validate("ed_rfc", signed)
-        for bad in ("", signed.splitlines()[0], signed.replace("1 calls", "0 calls"),
-                    signed.replace("matched", "failed"), signed.replace("verify_prime_order_range", "verify_strict"),
-                    signed.replace("12 examples", "0 examples"), "\n".join(signed.splitlines()[1:]),
-                    "\n".join(signed.splitlines()[2:])):
-            with self.assertRaises(RuntimeError):
-                interface_cases.validate("ed_rfc", bad)
-        for bad in ("", queries.replace("60", "59"), queries.replace("12", "0"), queries * 2):
-            with self.assertRaises(RuntimeError):
-                interface_cases.validate("queries", bad)
-
 
 class BoundaryCases(unittest.TestCase):
     def test_world_windows_have_independent_headers_and_cover_every_small_split(self):
         schema = hashlib.sha256(b"norito:v1:type-name\0iroha.sumeragi.world-state-snapshot.v1").digest()[:16]
         endpoints, invalid = set(), set()
         contiguous, split = 0, 0
-        for row in boundaries.world_windows():
+        for row in archived("boundaries", "window"):
             label, raw, lo, hi, cuts, encoded = row.split()
             self.assertEqual(label, "window")
             data = bytes.fromhex(raw) if raw != "-" else b""
@@ -333,7 +333,7 @@ class BoundaryCases(unittest.TestCase):
 
     def test_decimal_width_transitions_and_twos_complement_extremes(self):
         actual = {}
-        for line in boundaries.decimal_cases():
+        for line in archived("boundaries", "decimal"):
             tag, kind, raw, text = line.split()
             self.assertEqual(tag, "decimal")
             width = int(kind[1:]) // 8
@@ -357,7 +357,7 @@ class BoundaryCases(unittest.TestCase):
 
     def test_timestamps_and_nonces_agree_in_signed_bytes_and_headers(self):
         stamps = {"GET": [], "POST": []}
-        for line in boundaries.requests():
+        for line in archived("boundaries", "GET", "POST"):
             method, stamp, *fields = line.split()
             network, path, account, challenge, signature, digest, message, headers = map(bytes.fromhex, fields)
             stamps[method].append(int(stamp))
@@ -380,53 +380,29 @@ class BoundaryCases(unittest.TestCase):
         for values in stamps.values():
             self.assertCountEqual(values, [1, 2**64 - 1] + [n for k in range(1, 20) for n in (10**k - 1, 10**k)])
 
-    def test_compact_lengths_change_at_inner_and_outer_boundaries(self):
-        for field in (boundaries.field, formation.field):
-            for n, prefix in [(0, b"\0"), (127, b"\x7f"), (128, b"\x80\x01"),
-                              (16383, b"\xff\x7f"), (16384, b"\x80\x80\x01")]:
-                self.assertEqual(field(b"A" * n), prefix + b"A" * n)
-            for n, prefix in [(126, b"\x7f\x7e"), (127, b"\x80\x01\x7f"), (128, b"\x82\x01\x80\x01")]:
-                self.assertEqual(field(field(b"A" * n)), prefix + b"A" * n)
-
     def test_block_driver_counts_each_length_octet_and_peer_truncation(self):
-        # The Rust driver flips each length octet separately, including the outer
+        # The driver flips each length octet separately, including the outer
         # length that grows one label before the inner length does.
         length_octets = 126 * 2 + 3 + 4
         peer_size = 1 + 8 + 2 * 33
-        expected = {"chain_id::encode": 128 * 2 + 5, "chain_id::decode": 128 * 4 + length_octets,
-                    "peer_id::write_ed25519": 4 * 2, "peer_id::ed25519_key": 4 * (2 + peer_size + 11 + 32)}
-        for name in ("iroha", "iroha_p2p"):
-            with (
-                patch("sys.argv", ["blocks.py", "."]),
-                patch.object(blocks, "inventory", return_value=(name, {}, TREE)),
-                patch.object(blocks, "run_comparisons") as run,
-                redirect_stdout(StringIO()),
-            ):
-                blocks.main()
-            run.assert_called_once_with("blocks", None, Path.cwd() / name, TREE, b"", expected, cases=(17, 40))
+        self.assertEqual(comparisons("blocks"), {
+            "chain_id::encode": 128 * 2 + 5, "chain_id::decode": 128 * 4 + length_octets,
+            "peer_id::write_ed25519": 4 * 2, "peer_id::ed25519_key": 4 * (2 + peer_size + 11 + 32),
+        })
 
     def test_domain_driver_checks_each_prefix_and_retries_every_refusal(self):
         # A terminating byte works only for genesis width 4 or odd-tag network width 37.
         retries = 127 + 128 + 127
         batches = 3 * 3 * 3  # data, cursor ranges, remaining counts
-        expected = {"signed_payload::start": 3, "signed_payload::push": 768 + retries,
-                    "payload::read_length": 256, "asset_amount_isi::next": batches,
-                    "asset_amount_isi::batch_gas": batches}
-        with (
-            patch("sys.argv", ["domain.py", "."]),
-            patch.object(domain, "inventory", return_value=("iroha", {}, TREE)),
-            patch.object(domain, "run_comparisons") as run,
-            redirect_stdout(StringIO()),
-        ):
-            domain.main()
-        run.assert_called_once_with("domain", None, Path.cwd() / "iroha", TREE, b"", expected)
+        self.assertEqual(comparisons("domain"), {
+            "signed_payload::start": 3, "signed_payload::push": 768 + retries, "payload::read_length": 256,
+            "asset_amount_isi::next": batches, "asset_amount_isi::batch_gas": batches,
+        })
 
     def test_split_response_ranges_and_resealed_mutations(self):
         self.assertEqual(xz_checksum(b"123456789"), bytes.fromhex("fa3919dfbbc95d99"))
         accepted, rejected = [], []
-        for line in boundaries.carriers():
-            if not line.startswith("packet "):
-                continue
+        for line in archived("boundaries", "packet"):
             _, raw, _, _, _, cuts, spans = line.split()
             wire = bytes.fromhex(raw)
             valid = (len(wire) == 40 + int.from_bytes(wire[23:31], "little")
@@ -445,33 +421,9 @@ class BoundaryCases(unittest.TestCase):
         self.assertCountEqual(accepted, [42, 47])
         self.assertCountEqual(rejected, [False] * 2 + [True] * 7)
 
-    def test_fee_and_executed_wire_hashes_cross_two_blake_blocks(self):
-        lengths = {"fee": [], "certificate": []}
-        for line in transactions.cases():
-            kind, size, digest, raw = line.split()
-            wire = bytes.fromhex(raw)
-            if kind == "fee":
-                n = int(size) - 40
-                width = 1 if n < 128 else 2
-                self.assertEqual(len(wire), n + width)
-                self.assertEqual(wire[0] >= 128, width == 2)
-                self.assertEqual((wire[0] & 127) + (wire[1] << 7 if width == 2 else 0), n)
-                preimage = bytes(4) + wire
-            else:
-                self.assertEqual(wire[24:40], b"\xa5" * 16)
-                body = wire[41:] + b"\x01\x00"
-                preimage = wire[:24] + len(body).to_bytes(8, "little") + xz_checksum(body) + wire[40:41] + body
-                self.assertEqual(len(preimage), int(size))
-            lengths[kind].append(len(preimage))
-            h = hashlib.blake2b(preimage, digest_size=32).digest()
-            self.assertEqual(bytes.fromhex(digest), h[:-1] + bytes([h[-1] | 1]))
-        for sizes in lengths.values():
-            self.assertEqual(len(set(sizes)), 12)
-            self.assertTrue({127, 128, 129, 255, 256, 257} <= set(sizes))
-
     def test_epoch_generation_binds_ordered_keys_and_frame_binds_proofs(self):
         seen = []
-        for line in formation.epoch_cases():
+        for line in archived("formation", "epoch"):
             _, count, mode, last, *columns = line.split()
             n = int(count)
             seen.append((n, int(mode)))
@@ -495,35 +447,6 @@ class BoundaryCases(unittest.TestCase):
 
 
 class ReferenceCases(unittest.TestCase):
-    def test_consensus_driver_must_run_all_comparisons_and_both_vote_outcomes(self):
-        if __package__:
-            from .diagnostics import consensus
-        else:
-            from diagnostics import consensus
-
-        lines = [
-            "10 tests, 58 examples",
-            "sumeragi::exact_signers_prefix matched 2275 cases (99 accepted)",
-            "sumeragi::global_authority_prefix matched 261 cases (10 accepted)",
-            "sumeragi::qc_shape matched 615 cases (21 accepted)",
-            "sumeragi::timeout_shape matched 1131 cases (100 accepted)",
-            "qc_wire::decode matched 354 cases (8 accepted)",
-            "epoch_boundary::authenticated_body matched 55 cases (6 accepted)",
-            "Matched 24 vote digests and rejected 10 malformed frames",
-        ]
-        output = "\n".join(lines) + "\n"
-        consensus.check_transcript(output)
-        for broken in ("", output + lines[-1], "\n".join(lines[:-1]), output.replace(lines[1], lines[2]),
-                       output.replace("58 examples", "44 examples"), output.replace("2275 cases", "2274 cases"),
-                       output.replace("10 accepted", "9 accepted"), output.replace("(8 accepted)", "(7 accepted)"),
-                       output.replace("(6 accepted)", "(5 accepted)"), output.replace("354 cases", "353 cases"),
-                       output.replace("615 cases", "614 cases"), output.replace("21 accepted", "20 accepted"),
-                       output.replace("1131 cases", "1130 cases"), output.replace("100 accepted", "99 accepted"),
-                       output.replace("55 cases", "54 cases"), output.replace("24 vote", "23 vote"),
-                       output.replace("10 malformed", "0 malformed")):
-            with self.subTest(transcript=broken), self.assertRaisesRegex(ValueError, "consensus"):
-                consensus.check_transcript(broken)
-
     def test_peer_authority_frames_match_the_two_rust_commitments(self):
         sender = bytes.fromhex("b425c1f66c96a8b9425833a023ad8fbd96747f2c37c169fc"
                                "9db3e730f5bc1945170999ba2ee2455f993fc642b117f13b")
@@ -583,21 +506,6 @@ class ReferenceCases(unittest.TestCase):
         self.assertEqual(len(row_compare.expected(table, 256, key, 4096)), 8484)
         self.assertIsNone(row_compare.expected(table, 257, key, 0))
         self.assertIsNone(row_compare.expected(table, 1, key, 4097))
-
-    def test_client_probes_require_direct_rows_and_both_subscription_calls(self):
-        for cases, expected, operation in [
-            ((5, 16), selection.comparisons(False), "state_rows_query::selection"),
-            ((6, 30), subscription.EXPECTED, "torii_http::block_subscription"),
-            ((6, 30), subscription.EXPECTED, "torii_http::height_path"),
-        ]:
-            summary = f"{cases[0]} tests, {cases[1]} examples"
-            rows = {op: f"{op} matched {n} calls" for op, n in expected.items()}
-            check_comparisons("\n".join([summary, *rows.values()]), expected, cases=cases)
-            del rows[operation]
-            with self.assertRaises(ValueError):
-                check_comparisons("\n".join([summary, *rows.values()]), expected, cases=cases)
-        self.assertEqual(selection.comparisons(True),
-                         {"keyed_lookup::right": 4739, "keyed_lookup::valid_requests": 604})
 
     def test_shared_comparisons_reject_the_previous_short_header_suite(self):
         for peer, cases in ((True, (20, 68)), (False, (15, 48))):
@@ -666,29 +574,34 @@ class ReferenceCases(unittest.TestCase):
             self.assertEqual(expected, wire[11::2] if valid else None)
         self.assertEqual(len(changes), 138 * 255)
 
-    def test_signature_reference_exercises_every_length_and_payload_byte(self):
-        cases = list(signature.vectors())
-        self.assertEqual(len(cases), 491)
-        self.assertEqual(len({wire for wire, _ in cases}), 491)
-        self.assertEqual(sum(sig is not None for _, sig in cases), 68)
-        for wire, result in cases:
-            valid = (len(wire) == 138 and wire[:10] == bytes.fromhex("88014000000000000000")
-                     and wire[10::2] == bytes([1]) * 64)
-            self.assertEqual(result, wire[11::2] if valid else None)
-
     def test_numeric_frame_signed_limits_and_noncanonical_decimals(self):
+        rows = [line.split() for line in archived("numeric_frame")]
+        verdicts = {}
+        for kind, start, end, data, valid in rows:
+            lo, hi = int(start), int(end)
+            if lo <= hi <= len(data) // 2:
+                verdicts.setdefault((int(kind), data[2 * lo:2 * hi]), valid == "1")
         minimum = bytes.fromhex(
             "4e525430000007c039457363b9e1d36bbd31d93dec4a000c00000000000000"
             "5bc414dbaaf80bde00080000000000000000000080")
-        self.assertEqual(numeric_frame.frame(0, (-2**63).to_bytes(8, "little", signed=True), 0), minimum)
-        vectors = set(numeric_frame.vectors())
+        self.assertIs(verdicts[0, minimum.hex()], True)
+
+        def frame(kind, raw, scale):
+            body = len(raw).to_bytes(4, "little") + raw
+            if kind:
+                body += bytes([scale])
+            schema = bytes.fromhex(NUMERIC_SCHEMAS[kind])
+            return (b"NRT0\0\0" + schema + b"\0" + len(body).to_bytes(8, "little")
+                    + xz_checksum(body) + b"\0" + body).hex()
+
+        self.assertEqual(frame(0, (-2**63).to_bytes(8, "little", signed=True), 0), minimum.hex())
         for kind, raw, scale, valid in ((1, b"\xf6", 1, False), (1, b"\xff", 28, True),
-                                       (2, b"\xff", 0, False), (2, b"\x01", 29, False)):
-            self.assertIn((kind, numeric_frame.frame(kind, raw, scale), valid), vectors)
-        self.assertIn((1, numeric_frame.frame(0, b"\x01", 0), False), vectors)
+                                        (2, b"\xff", 0, False), (2, b"\x01", 29, False)):
+            self.assertIs(verdicts[kind, frame(kind, raw, scale)], valid)
+        self.assertIs(verdicts[1, frame(0, b"\x01", 0)], False)
 
     def test_numeric_frame_reference_windows(self):
-        cases = list(numeric_frame.cases())
+        cases = archived("numeric_frame")
         self.assertEqual(len(cases), 3288)
         windows = set()
         for case in cases:
@@ -697,20 +610,13 @@ class ReferenceCases(unittest.TestCase):
             if valid == "1":
                 self.assertTrue(0 <= lo < hi <= len(buf))
                 self.assertEqual(buf[lo:lo + 4], b"NRT0")
-                self.assertEqual(buf[lo + 6:lo + 22], numeric_frame.SCHEMAS[int(kind)])
+                self.assertEqual(buf[lo + 6:lo + 22].hex(), NUMERIC_SCHEMAS[int(kind)])
                 self.assertEqual(hi - lo - 40, int.from_bytes(buf[lo + 23:lo + 31], "little"))
                 windows.add((kind, lo > 0))
         self.assertEqual(windows, {(kind, offset) for kind in "012" for offset in (True, False)})
 
-    def test_keccak_domain_and_padding_at_the_rate_boundary(self):
-        self.assertEqual(streams.keccak256(b"").hex(),
-                         "c5d2460186f7233c927e7db2dcc703c0e500b653ca82273b7bfad8045d85a470")
-        for size in (0, 1, 135, 136, 137, 271, 272):
-            data = bytes(i % 256 for i in range(size))
-            self.assertEqual(streams.keccak256(data, 6), hashlib.sha3_256(data).digest())
-
     def test_merkle_model_includes_full_and_empty_blocks(self):
-        leaves = list(streams.merkle_cases())
+        leaves = archived("streams", "leaf")
         self.assertEqual(len(leaves), 68)
         for line, size in zip(leaves[-3:], [0, 128, 256]):
             _, data, digest, _ = line.split()
@@ -720,7 +626,7 @@ class ReferenceCases(unittest.TestCase):
             self.assertEqual(bytes.fromhex(digest), h[:-1] + bytes([h[-1] | 1]))
 
     def test_noncanonical_encodings_keep_consistent_embedded_hashes(self):
-        rows = list(streams.kem_cases())
+        rows = archived("kem", "kem")
         self.assertEqual(len(rows), 3)
         for size, row in zip([800, 1184, 1568], rows):
             _, _, public, expanded, low, high = row.split()
@@ -757,25 +663,6 @@ class ReferenceCases(unittest.TestCase):
         key = bytes.fromhex("85d6be7857556d337f4452fe42d506a80103808afb0db2fd4abff6af4149f51b")
         self.assertEqual(ciphers.poly1305(key, b"Cryptographic Forum Research Group").hex(),
                          "a8061dc1305136c6c22b8baf0c0127a9")
-
-    def test_argon_rank_extremes_and_lane_restrictions(self):
-        self.assertEqual(indices.relative(indices.LIMIT, 0), indices.LIMIT - 1)
-        self.assertEqual(indices.relative(indices.LIMIT, indices.LIMIT), 1)
-        self.assertEqual(indices.reference(2, 4, 0, 0, 1, 2, 0), 16)
-        self.assertEqual(indices.reference(2, 4, 0, 1, 1, 0, 0), 2)
-        with self.assertRaisesRegex(RuntimeError, "reference window"):
-            indices.reference(2, 4, 0, 0, 1, 1, 0)
-
-    def test_lattice_fixtures_require_the_reviewed_bytes(self):
-        with TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            for rel, read, kind in [("ml_dsa/conformance/known-answers.bin", lattice.signatures, "ML-DSA"),
-                                    ("ml_kem/conformance/known_answers.json", lattice.known_answers, "ML-KEM")]:
-                path = root / rel
-                path.parent.mkdir(parents=True)
-                path.write_bytes(b"changed")
-                with self.assertRaisesRegex(RuntimeError, kind):
-                    list(read(root))
 
     def test_record_driver_must_check_contracts_on_every_case(self):
         checked = expected = "1172 single and 60 batch replies matched (6 accepted, 1232 with contracts)"

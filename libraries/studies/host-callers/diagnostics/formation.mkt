@@ -1,286 +1,274 @@
-// Modules: genesis_roster genesis_epoch genesis_fees
-// Depth: 8192
-// Peer genesis readers and complete initial epoch frames against rows of
-// independent digests, a wire frame and closed boundary cases.
-use da_manifest::DaLayout;
-use genesis_consensus::Election;
+// Check the peer's genesis roster, original SHA-256 pins, fee cursors and
+// epoch frames. Every refused call must also leave its cursor or output as
+// it was.
+// packages: iroha_genesis iroha_data_model iroha_sumeragi norito iroha_primitives
+// append: genesis_roster genesis_roster_access
+// append: genesis_fees genesis_fees_access
+// append: genesis_epoch genesis_epoch_access
+mod probe;
+use probe::Calls;
+use probe::Cases;
+use std::bytes::equal;
+use genesis_roster::Roster;
 use genesis_consensus::Initial;
 use genesis_consensus::Metadata;
-use genesis_epoch::EncodedGlobal;
-use genesis_epoch::GlobalEpoch;
-use genesis_fees::TrialRead;
-use genesis_roster::Roster;
-use payload::Span;
+use genesis_consensus::Election;
+use da_manifest::DaLayout;
 use quantity::Quantity;
 
-#[derive(Copy)]
-struct Counts {
-    place: usize,
-    insert: usize,
-    pinned: usize,
-    take: usize,
-    text: usize,
-    exempt: usize,
-    generation: usize,
-    encode: usize,
-    global: usize,
-    framed: usize,
+struct Totals {
+    point: Calls,
+    insert: Calls,
+    pinned: Calls,
+    take: Calls,
+    string: Calls,
+    exemptions: Calls,
+    generation: Calls,
+    encode: Calls,
+    global: Calls,
+    digest: Calls,
 }
 
-fn counting() -> [u8; 32] {
-    let mut out: [u8; 32] = [0; 32];
-    for i in 0usize..32 { out[i] = i as u8; }
-    return out;
-}
-
-// Unused storage holds bytes that no digest may include.
-fn roster(count: usize, keys: &[u8], proofs: &[u8]) -> Roster {
-    let mut k: [u8; 1488] = [0xdd; 1488];
-    let mut p: [u8; 2976] = [0xee; 2976];
-    for i in 0usize..keys.len() { k[i] = keys[i]; }
-    for i in 0usize..proofs.len() { p[i] = proofs[i]; }
-    return Roster { header_hash: counting(), count: count, keys: k, proofs: p };
-}
-
-fn same(a: &Roster, b: &Roster) -> bool {
-    return a.header_hash == b.header_hash && a.count == b.count && a.keys == b.keys && a.proofs == b.proofs;
-}
-
-fn ordering(n: &mut Counts) uses io {
+fn ordering(t: &mut Totals) {
     // The final octet alone distinguishes these strictly increasing keys.
-    let mut keys: [u8; 1440] = [0x50; 1440];
+    let mut keys = [0x50u8; 1440];
     for i in 0usize..30 { keys[48 * i + 47] = (2 * i + 1) as u8; }
-    let sizes: [usize; 4] = [0, 1, 4, 30];
-    for k in 0usize..4 {
-        let held: Roster = roster(sizes[k], &keys[0..48 * sizes[k]], b"");
-        for tail in 0..2 * sizes[k] + 1 {
-            let mut candidate: [u8; 48] = [0x50; 48];
+    let header = [0u8; 32];
+    let counts: [usize; 4] = [0, 1, 4, 30];
+    for i in 0usize..4 {
+        let n = counts[i];
+        let roster = genesis_roster::roster_of(&header, n, &keys[0..48 * n], b"");
+        for tail in 0usize..2 * n + 1 {
+            let mut candidate = [0x50u8; 48];
             candidate[47] = tail as u8;
-            let mut good: bool = false;
-            match genesis_roster::trial_place(&held, &candidate) {
-                Some(at) => { good = tail % 2 == 0 && at == tail / 2; }
-                None => { good = tail % 2 == 1; }
-            }
-            trial::agree(good, b"genesis_roster::insertion_point", n.place);
-            n.place += 1;
+            let found = genesis_roster::point_of(&roster, &candidate);
+            let same = match found {
+                Some(at) => tail % 2 == 0 && at == tail / 2,
+                None => tail % 2 == 1,
+            };
+            probe::record(&mut t.point, same);
         }
     }
-    let pop: [u8; 96] = [0; 96];
-    let zero: [u8; 48] = [0; 48];
-    let before: Roster = roster(31, &keys, b"");
-    let mut full: Roster = before;
-    let one: bool = genesis_roster::trial_insert(&mut full, &zero, &pop);
-    trial::agree(!one && same(&full, &before), b"genesis_roster::insert", n.insert);
-    let mut first: [u8; 48] = [0x50; 48];
-    first[47] = 1;
-    let known: Roster = roster(30, &keys, b"");
-    let mut repeated: Roster = known;
-    let two: bool = genesis_roster::trial_insert(&mut repeated, &first, &pop);
-    trial::agree(!two && same(&repeated, &known), b"genesis_roster::insert", n.insert + 1);
-    n.insert += 2;
+    let zero = [0u8; 48];
+    let full = genesis_roster::roster_of(&header, 31, &keys, b"");
+    probe::record(&mut t.insert, genesis_roster::insert_refused(full, &zero));
+    let mut first = [0u8; 48];
+    for i in 0usize..48 { first[i] = keys[i]; }
+    let duplicate = genesis_roster::roster_of(&header, 30, &keys, b"");
+    probe::record(&mut t.insert, genesis_roster::insert_refused(duplicate, &first));
 }
 
-fn taken(at: usize, end: usize, pattern: &[u8], n: &mut Counts) uses io {
-    let data: [u8; 8] = [46, 34, 97, 98, 99, 34, 46, 59];
-    let mut ok: bool = at <= end && end <= 8 && pattern.len() <= end - at;
-    if ok { ok = trial::same(&data[at..at + pattern.len()], &pattern); }
-    let mut next: usize = at;
-    if ok { next = at + pattern.len(); }
-    let after: TrialRead = genesis_fees::trial_take(&data, at, end, &pattern);
-    trial::agree(after.ok == ok && after.at == next && after.end == end, b"genesis_fees::take", n.take);
-    n.take += 1;
+fn starts(data: &[u8], a: usize, b: usize, pattern: &[u8]) -> bool {
+    if a > b || b > data.len() || pattern.len() > b - a { return false; }
+    equal(&data[a..a + pattern.len()], &pattern)
 }
 
-fn quoted(token: &[u8], n: &mut Counts) uses io {
-    let mut ok: bool = true;
-    for i in 1..token.len() - 1 {
-        if token[i] < 32 || token[i] == 92 { ok = false; }
-    }
-    let after: TrialRead = genesis_fees::trial_string(&token, 0, token.len());
-    let mut good: bool = after.ok == ok;
-    if ok { good = good && after.text.start == 1 && after.text.end == token.len() - 1; }
-    trial::agree(good, b"genesis_fees::string", n.text);
-    n.text += 1;
+fn taking(calls: &mut Calls, data: &[u8], a: usize, b: usize, pattern: &[u8]) {
+    let ok = starts(&data, a, b, &pattern);
+    let moved = genesis_fees::take_from(&data, a, b, &pattern);
+    let at = if ok { a + pattern.len() } else { a };
+    probe::record(&mut calls, moved.ok == ok && moved.at == at && moved.end == b);
 }
 
-fn exempted(tail: &[u8], ok: bool, n: &mut Counts) uses io, alloc {
-    let mut input: Vec<u8> = vec_new();
-    trial::append(&mut input, b"..");
-    trial::append(&mut input, &tail);
-    trial::append(&mut input, b"..");
-    let after: TrialRead = genesis_fees::trial_exemptions(&input, Span { start: 2, end: input.len() - 2 }, 753);
-    let mut good: bool = after.ok == ok;
-    if ok { good = good && after.at == 0 && after.text.start == 2 && after.text.end == 2; }
-    trial::agree(good, b"genesis_fees::exemptions", n.exempt);
-    n.exempt += 1;
+fn quoted(calls: &mut Calls, text: &[u8]) {
+    let n = text.len();
+    let mut ok = n >= 2;
+    if ok { for i in 1usize..n - 1 { if text[i] < 32 || text[i] == 92 { ok = false; } } }
+    let moved = genesis_fees::string_from(&text, 0, n);
+    let same = moved.ok == ok && (!ok || (moved.start == 1 && moved.stop == n - 1));
+    probe::record(&mut calls, same);
 }
 
-fn cursors(n: &mut Counts) uses io, alloc {
-    let data: [u8; 8] = [46, 34, 97, 98, 99, 34, 46, 59];
+fn tail_is(calls: &mut Calls, tail: &[u8], ok: bool) {
+    let mut input = [46u8; 16];
+    let n = tail.len();
+    if n > 12 { probe::record(&mut calls, false); return; }
+    for i in 0usize..n { input[2 + i] = tail[i]; }
+    let found = genesis_fees::exemptions_in(&input[0..n + 4], 2, 2 + n, 753);
+    let same = found.ok == ok && (!ok || (found.start == 2 && found.stop == 2 && found.at == 0));
+    probe::record(&mut calls, same);
+}
+
+fn cursors(t: &mut Totals) {
+    let data = b".\"abc\".;";
+    let past: [usize; 11] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 18446744073709551615];
     for i in 0usize..11 {
         for j in 0usize..11 {
-            let mut at: usize = i;
-            if i == 10 { at = 18446744073709551615; }
-            let mut end: usize = j;
-            if j == 10 { end = 18446744073709551615; }
-            taken(at, end, b"", &mut n);
-            taken(at, end, b"ab", &mut n);
-            taken(at, end, b"abc", &mut n);
-            taken(at, end, b".", &mut n);
-            taken(at, end, b"\"", &mut n);
-            let ok: bool = at == 1 && end >= 6 && end <= 8;
-            let after: TrialRead = genesis_fees::trial_string(&data, at, end);
-            let mut good: bool = after.ok == ok;
-            if ok { good = good && after.at == 6 && after.end == end && after.text.start == 2 && after.text.end == 5; }
-            trial::agree(good, b"genesis_fees::string", n.text);
-            n.text += 1;
+            let a = past[i];
+            let b = past[j];
+            taking(&mut t.take, &data, a, b, b"");
+            taking(&mut t.take, &data, a, b, b"ab");
+            taking(&mut t.take, &data, a, b, b"abc");
+            taking(&mut t.take, &data, a, b, b".");
+            taking(&mut t.take, &data, a, b, b"\"");
+            let ok = a == 1 && b >= 6 && b <= 8;
+            let moved = genesis_fees::string_from(&data, a, b);
+            let same = moved.ok == ok
+                && (!ok || (moved.start == 2 && moved.stop == 5 && moved.at == 6 && moved.end == b));
+            probe::record(&mut t.string, same);
         }
     }
-    quoted(b"\"\"", &mut n);
-    quoted(b"\"ab\\cd\"", &mut n);
-    quoted(b"\"\x00\"", &mut n);
-    quoted(b"\"\x09\"", &mut n);
-    quoted(b"\" \"", &mut n);
-    quoted(b"\"\x1f\"", &mut n);
-    quoted(b"\"\x7f\"", &mut n);
-    exempted(b"]}", true, &mut n);
-    exempted(b"]", false, &mut n);
-    exempted(b"]}}", false, &mut n);
-    exempted(b",]}", false, &mut n);
-    exempted(b"\"bad\"]}", false, &mut n);
-    exempted(b"\"]}", false, &mut n);
-    exempted(b"", false, &mut n);
-    exempted(b"]} ", false, &mut n);
+    quoted(&mut t.string, b"\"\"");
+    quoted(&mut t.string, b"\"ab\\cd\"");
+    quoted(&mut t.string, b"\"\0\"");
+    quoted(&mut t.string, b"\"\t\"");
+    quoted(&mut t.string, b"\" \"");
+    quoted(&mut t.string, b"\"\x1f\"");
+    quoted(&mut t.string, b"\"\x7f\"");
+    tail_is(&mut t.exemptions, b"]}", true);
+    tail_is(&mut t.exemptions, b"]", false);
+    tail_is(&mut t.exemptions, b"]}}", false);
+    tail_is(&mut t.exemptions, b",]}", false);
+    tail_is(&mut t.exemptions, b"\"bad\"]}", false);
+    tail_is(&mut t.exemptions, b"\"]}", false);
+    tail_is(&mut t.exemptions, b"", false);
+    tail_is(&mut t.exemptions, b"]} ", false);
 }
 
-fn initial(npos: bool, last: u64) -> Initial {
-    let zero: [u8; 32] = [0; 32];
-    let none: [u8; 64] = [0; 64];
-    let asset: [u8; 16] = [0; 16];
-    let layout: DaLayout = DaLayout { chunk_size: 262144, data_shards: 4, parity_shards: 2, max_payload: 16777216, max_chunks: 1024 };
-    let handshake: Metadata = Metadata {
-        npos: npos, block_cadence_ms: 1, wire_protocol_version: 1, consensus_fingerprint: zero, layout: layout,
-        nexus_amx_context_hash: zero, execution_policy_hash: zero, dataspace_id: 0, parent_network: zero,
+fn policy(npos: bool, last: u64) -> Initial {
+    let layout = DaLayout {
+        chunk_size: 262144, data_shards: 4, parity_shards: 2, max_payload: 16777216, max_chunks: 1024,
     };
-    let amount: Quantity = Quantity { magnitude: none, scale: 0 };
-    let election: Election = Election {
-        epoch_seed: counting(), epoch_length_blocks: last, xor_asset_definition_id: asset, max_validators: 31,
-        min_self_bond: amount, min_nomination_bond: amount, finality_margin_blocks: 0,
-        evidence_horizon_blocks: 0, activation_lag_blocks: 0, slashing_delay_blocks: 0,
+    let handshake = Metadata {
+        npos: npos,
+        block_cadence_ms: 1,
+        wire_protocol_version: 1,
+        consensus_fingerprint: [0u8; 32],
+        layout: layout,
+        nexus_amx_context_hash: [0u8; 32],
+        execution_policy_hash: [0u8; 32],
+        dataspace_id: 0,
+        parent_network: [0u8; 32],
     };
-    return Initial { handshake: handshake, election: election };
+    let mut seed = [0u8; 32];
+    for i in 0usize..32 { seed[i] = i as u8; }
+    let amount = Quantity { magnitude: [0u8; 64], scale: 0 };
+    let election = Election {
+        epoch_seed: seed,
+        epoch_length_blocks: last,
+        xor_asset_definition_id: [0u8; 16],
+        max_validators: 31,
+        min_self_bond: amount,
+        min_nomination_bond: amount,
+        finality_margin_blocks: 0,
+        evidence_horizon_blocks: 0,
+        activation_lag_blocks: 0,
+        slashing_delay_blocks: 0,
+    };
+    Initial { handshake: handshake, election: election }
 }
 
-fn epoch(data: &[u8], row: &trial::Row, n: &mut Counts) uses io, alloc {
-    assert row.count == 9;
-    let count: usize = trial::number(&data[row.start[1]..row.stop[1]]) as usize;
-    let npos: bool = trial::same(&data[row.start[2]..row.stop[2]], b"1");
-    assert npos || trial::same(&data[row.start[2]..row.stop[2]], b"0");
-    let last: u64 = trial::number(&data[row.start[3]..row.stop[3]]);
-    let mut keys: Vec<u8> = vec_new();
-    trial::decode(&data[row.start[4]..row.stop[4]], &mut keys);
-    let mut proofs: Vec<u8> = vec_new();
-    trial::decode(&data[row.start[5]..row.stop[5]], &mut proofs);
-    let made: [u8; 32] = trial::decode32(&data[row.start[6]..row.stop[6]]);
-    let mut frame: Vec<u8> = vec_new();
-    trial::decode(&data[row.start[7]..row.stop[7]], &mut frame);
-    let digest: [u8; 32] = trial::decode32(&data[row.start[8]..row.stop[8]]);
-    let held: Roster = roster(count, &keys, &proofs);
-    let policy: Initial = initial(npos, last);
-    trial::agree(genesis_epoch::trial_generation(&held) == made, b"genesis_epoch::generation", n.generation);
-    n.generation += 1;
-    if count == 31 {
-        for k in 0usize..2 {
-            let mut many: usize = 32;
-            if k == 1 { many = 18446744073709551615; }
-            let bad: Roster = roster(many, &keys, &proofs);
-            let mut kept: [u8; 64] = [0x5a; 64];
-            let mut refused: bool = false;
-            match genesis_epoch::encode_global(&bad, &policy, &mut kept) {
-                Some(written) => { let _w: EncodedGlobal = written; }
-                None => { refused = true; }
-            }
-            trial::agree(refused && trial::starts(&kept, b"", 0x5a), b"genesis_epoch::encode_global", n.encode);
-            n.encode += 1;
-        }
-    }
-    let mut out: Vec<u8> = vec_new();
-    trial::fill(&mut out, frame.len(), 0);
-    let mut good: bool = false;
-    match genesis_epoch::encode_global(&held, &policy, &mut out) {
-        Some(written) => {
-            good = written.payload.start == 40 && written.payload.end == frame.len() && written.last_height == last;
-        }
-        None => {}
-    }
-    trial::agree(good && trial::same(&out, &frame), b"genesis_epoch::encode_global", n.encode);
-    let mut short: Vec<u8> = vec_new();
-    trial::fill(&mut short, frame.len() - 1, 0);
-    let mut refused: bool = false;
-    match genesis_epoch::encode_global(&held, &policy, &mut short) {
-        Some(written) => { let _w: EncodedGlobal = written; }
-        None => { refused = true; }
-    }
-    trial::agree(refused, b"genesis_epoch::encode_global", n.encode + 1);
-    n.encode += 2;
-    if count != 4 {
-        let mut hashed: bool = false;
-        match genesis_epoch::trial_framed(&frame, frame.len()) {
-            Some(found) => { hashed = found == digest; }
-            None => {}
-        }
-        trial::agree(hashed, b"genesis_epoch::framed_digest", n.framed);
-        n.framed += 1;
-    }
-    let mut settled: bool = false;
-    match genesis_epoch::global(&held, &policy) {
-        Some(found) => { settled = found.context == digest && found.last_height == last; }
-        None => {}
-    }
-    trial::agree(settled, b"genesis_epoch::global", n.global);
-    n.global += 1;
+fn refused(t: &mut Totals, roster: &Roster, initial: &Initial) {
+    let mut out = [0x5au8; 64];
+    let before = [0x5au8; 64];
+    let answer = genesis_epoch::encode_global(&roster, &initial, &mut out);
+    let same = match answer { Some(_) => false, None => equal(&out, &before) };
+    probe::record(&mut t.encode, same);
 }
 
-pub fn run() uses io, alloc {
-    let mut data: Vec<u8> = vec_new();
-    trial::read_all(&mut data);
-    let mut n: Counts = Counts {
-        place: 0, insert: 0, pinned: 0, take: 0, text: 0, exempt: 0, generation: 0, encode: 0, global: 0, framed: 0,
+fn epoch(t: &mut Totals, c: &mut Cases) uses alloc {
+    let n = probe::number(&mut c) as usize;
+    let npos = probe::flag(&mut c);
+    let last = probe::number(&mut c);
+    let keys = probe::octets(&mut c);
+    let proofs = probe::octets(&mut c);
+    let generation = probe::octets(&mut c);
+    let frame = probe::octets(&mut c);
+    let digest = probe::octets(&mut c);
+    let size = frame.len();
+    let shaped = n <= 31 && keys.len() == 48 * n && proofs.len() == 96 * n
+        && generation.len() == 32 && digest.len() == 32 && size > 40 && size < 8192;
+    if !shaped || !probe::complete(&c) {
+        probe::refuse(&mut c);
+        return;
+    }
+    let mut header = [0u8; 32];
+    for i in 0usize..32 { header[i] = i as u8; }
+    let roster = genesis_roster::roster_of(&header, n, &keys, &proofs);
+    let made = genesis_epoch::generation_of(&roster);
+    probe::record(&mut t.generation, equal(&made, &generation));
+    let initial = policy(npos, last);
+    if n == 31 {
+        let above = genesis_roster::roster_of(&header, 32, &keys, &proofs);
+        refused(&mut t, &above, &initial);
+        let most = genesis_roster::roster_of(&header, 18446744073709551615, &keys, &proofs);
+        refused(&mut t, &most, &initial);
+    }
+    let mut out = [0u8; 8192];
+    let answer = genesis_epoch::encode_global(&roster, &initial, &mut out[0..size]);
+    let same = match answer {
+        Some(e) => e.payload.start == 40 && e.payload.end == size && e.last_height == last
+            && equal(&out[0..size], &frame),
+        None => false,
     };
-    ordering(&mut n);
-    cursors(&mut n);
-    let mut at: usize = 0;
-    while at < data.len()
-        decreases data.len() - at
-    {
-        let stop: usize = trial::find(&data, at, data.len(), 10);
-        let row: trial::Row = trial::row(&data, at, stop);
-        if trial::same(&data[row.start[0]..row.stop[0]], b"pin") {
-            assert row.count == 4;
-            let mut input: Vec<u8> = vec_new();
-            trial::decode(&data[row.start[1]..row.stop[1]], &mut input);
-            let used: usize = trial::number(&data[row.start[2]..row.stop[2]]) as usize;
-            let mut want: [u8; 32] = trial::decode32(&data[row.start[3]..row.stop[3]]);
-            for altered in 0usize..2 {
-                want[0] = want[0] ^ altered as u8;
-                let ok: bool = genesis_roster::trial_pinned(&input, used, want);
-                trial::agree(ok == (altered == 0), b"genesis_roster::pinned", n.pinned);
-                n.pinned += 1;
-            }
+    probe::record(&mut t.encode, same);
+    // One byte less leaves no room for the frame.
+    let mut short = [0u8; 8192];
+    let small = genesis_epoch::encode_global(&roster, &initial, &mut short[0..size - 1]);
+    let none = match small { Some(_) => false, None => true };
+    probe::record(&mut t.encode, none);
+    if n != 4 {
+        let found = genesis_epoch::digest_of(&frame, size);
+        let right = match found { Some(d) => equal(&d, &digest), None => false };
+        probe::record(&mut t.digest, right);
+    }
+    let whole = genesis_epoch::global(&roster, &initial);
+    let ends = match whole {
+        Some(g) => equal(&g.context, &digest) && g.last_height == last,
+        None => false,
+    };
+    probe::record(&mut t.global, ends);
+}
+
+fn pin(t: &mut Totals, c: &mut Cases) uses alloc {
+    let data = probe::octets(&mut c);
+    let n = probe::number(&mut c) as usize;
+    let digest = probe::octets(&mut c);
+    if n > data.len() || digest.len() != 32 || !probe::complete(&c) {
+        probe::refuse(&mut c);
+        return;
+    }
+    let mut expected = [0u8; 32];
+    for i in 0usize..32 { expected[i] = digest[i]; }
+    probe::record(&mut t.pinned, genesis_roster::pin_is(&data, n, expected, true));
+    expected[0] = expected[0] ^ 1;
+    probe::record(&mut t.pinned, genesis_roster::pin_is(&data, n, expected, false));
+}
+
+fn main() -> u8 uses io, alloc {
+    let mut t = Totals {
+        point: probe::calls(), insert: probe::calls(), pinned: probe::calls(),
+        take: probe::calls(), string: probe::calls(), exemptions: probe::calls(),
+        generation: probe::calls(), encode: probe::calls(), global: probe::calls(),
+        digest: probe::calls(),
+    };
+    ordering(&mut t);
+    cursors(&mut t);
+    let mut cases = probe::cases(131072);
+    let mut pins: usize = 0;
+    let mut epochs: usize = 0;
+    while probe::more(&cases) {
+        let kind = probe::token(&mut cases);
+        if equal(&kind, b"pin") {
+            pins += 1;
+            pin(&mut t, &mut cases);
+        } else if equal(&kind, b"epoch") {
+            epochs += 1;
+            epoch(&mut t, &mut cases);
         } else {
-            assert trial::same(&data[row.start[0]..row.stop[0]], b"epoch");
-            epoch(&data, &row, &mut n);
+            probe::refuse(&mut cases);
         }
-        at = stop + 1;
     }
-    trial::matched(b"genesis_epoch::encode_global", n.encode);
-    trial::matched(b"genesis_epoch::framed_digest", n.framed);
-    trial::matched(b"genesis_epoch::generation", n.generation);
-    trial::matched(b"genesis_epoch::global", n.global);
-    trial::matched(b"genesis_fees::exemptions", n.exempt);
-    trial::matched(b"genesis_fees::string", n.text);
-    trial::matched(b"genesis_fees::take", n.take);
-    trial::matched(b"genesis_roster::insert", n.insert);
-    trial::matched(b"genesis_roster::insertion_point", n.place);
-    trial::matched(b"genesis_roster::pinned", n.pinned);
+    if pins != 13 || epochs != 3 { probe::refuse(&mut cases); }
+    let a = probe::report(&t.encode, b"genesis_epoch::encode_global");
+    let b = probe::report(&t.digest, b"genesis_epoch::framed_digest");
+    let c = probe::report(&t.generation, b"genesis_epoch::generation");
+    let d = probe::report(&t.global, b"genesis_epoch::global");
+    let e = probe::report(&t.exemptions, b"genesis_fees::exemptions");
+    let f = probe::report(&t.string, b"genesis_fees::string");
+    let g = probe::report(&t.take, b"genesis_fees::take");
+    let h = probe::report(&t.insert, b"genesis_roster::insert");
+    let i = probe::report(&t.point, b"genesis_roster::insertion_point");
+    let j = probe::report(&t.pinned, b"genesis_roster::pinned");
+    probe::status(&cases, a && b && c && d && e && f && g && h && i && j)
 }

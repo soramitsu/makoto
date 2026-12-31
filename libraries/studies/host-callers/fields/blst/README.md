@@ -50,36 +50,21 @@ These are finite execution checks. They do not prove the cryptographic
 implementation or extend the native proof coverage. Committee authentication
 and proof-of-possession admission belong to the caller.
 
-## Rebuild the reference fixtures
+## Reference fixtures
 
-Use `conformance` from the [pinned blst source](../../../../export-sources.toml)
-at `3a267e71109ef71233c265c1866b9a0476d32690`. The consensus vectors in
-`fixtures.json` come from ethereum/bls12-381-tests v0.1.2,
-`89ff3a86f1a9b89a555495f7535c853cda589320`, under CC0-1.0 as recorded in
-`conformance/vectors/NOTICE`. Generated signatures use deterministic public
-test inputs. The 31 roster keys, nine single signatures and ten group
-signatures are archived in `fixtures.json`. They came from `blst` 0.3.17
-through a generator that revision `7d15a0616` still holds as
-`libraries/studies/host-callers/fields/blst/extra.rs`. The generator below
-takes them from the archive after checking its SHA-256. It recomputes all
-the key and aggregate decisions with the pinned external reference. The
-included Cargo lock keeps `blst` at 0.3.17 and differs
-from the pinned lock only in the build tools `cc` (1.13.0) and
-`find-msvc-tools` (0.1.17), which were available offline.
+[fixtures.json](fixtures.json) holds the reference vectors. Its SHA-256 is
+`168d6d7bdeb87d3b91c4887dbb5e62d8bbdffbe58a43f87307bfc5f4a1d4c6a8`. They
+come from two sources, neither of which uses the Makoto code.
 
-With those crates cached, run
+* The consensus vectors are from ethereum/bls12-381-tests v0.1.2,
+  `89ff3a86f1a9b89a555495f7535c853cda589320`, under CC0-1.0 as recorded in
+  `conformance/vectors/NOTICE` of the [pinned blst source](../../../../export-sources.toml)
+  at `3a267e71109ef71233c265c1866b9a0476d32690`.
+* The generated signatures use deterministic public test inputs. The `blst`
+  crate 0.3.17 produced and verified them, through `conformance/reference.rs`
+  of the same source and `extra.rs` in this directory.
 
-```sh
-set -eu
-ref=$(mktemp -d)
-src="$BLST/conformance"
-cp "$src/Cargo.toml" "$src/reference.rs" Cargo.lock "$ref/"
-cargo build --manifest-path "$ref/Cargo.toml" --target-dir "$ref/target" \
-    --release --offline --locked
-python3 -B generate.py --conformance "$src" \
-    --reference "$ref/target/release/bls-reference" \
-    --archive fixtures.json --output "$ref/fixtures.json"
-cmp fixtures.json "$ref/fixtures.json"
-```
+`extra.rs`, `generate.py` and their Cargo lock are in the history at
+revision `924fb0a69`.
 
 `check.py` verifies the fixture SHA-256 before loading any vectors.

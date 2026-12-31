@@ -1,0 +1,139 @@
+// Check the published examples that pass or return a fixed array through a
+// reference. A test build cannot run that form, so call each function here.
+// These are the 22 examples that a test build of examples.mkt omits.
+// packages: iroha_data_model ctr polyval sm4 ed25519_dalek curve25519_dalek
+mod probe;
+use probe::Calls;
+use std::bytes::equal;
+use fee_receipt::Schedule;
+use payload::Span;
+use quantity::Quantity;
+
+const ORDER: [u8; 32] = [
+    237, 211, 245, 92, 26, 99, 18, 88, 214, 156, 247, 162, 222, 249, 222, 20,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 16,
+];
+const PLAIN: [u8; 16] = [
+    0x01, 0x23, 0x45, 0x67, 0x89, 0xab, 0xcd, 0xef,
+    0xfe, 0xdc, 0xba, 0x98, 0x76, 0x54, 0x32, 0x10,
+];
+const CIPHER: [u8; 16] = [
+    0x68, 0x1e, 0xdf, 0x34, 0xd2, 0x06, 0x96, 0x5e,
+    0x86, 0xb3, 0xe9, 0x4f, 0x53, 0x6e, 0x42, 0x46,
+];
+const KEYS: [u32; 32] = [
+    0xf12186f9, 0x41662b61, 0x5a6ab19a, 0x7ba92077,
+    0x367360f4, 0x776a0c61, 0xb6bb89b3, 0x24763151,
+    0xa520307c, 0xb7584dbd, 0xc30753ed, 0x7ee55b57,
+    0x6988608c, 0x30d895b7, 0x44ba14af, 0x104495a1,
+    0xd120b428, 0x73b55fa3, 0xcc874966, 0x92244439,
+    0xe89e641f, 0x98ca015a, 0xc7159060, 0x99e1fd2e,
+    0xb79bd80c, 0x1d2115b0, 0x0e228aeb, 0xf1780c81,
+    0x428d3654, 0x62293496, 0x01cf72e5, 0x9124a012,
+];
+const SEED: [u8; 32] = [
+    157, 97, 177, 157, 239, 253, 90, 96, 186, 132, 74, 244, 146, 236, 44, 196,
+    68, 73, 197, 105, 123, 50, 105, 25, 112, 59, 172, 3, 28, 174, 127, 96,
+];
+const PUBLIC: [u8; 32] = [
+    215, 90, 152, 1, 130, 177, 10, 183, 213, 75, 254, 211, 201, 100, 7, 58,
+    14, 225, 114, 243, 218, 166, 35, 37, 175, 2, 26, 104, 247, 7, 81, 26,
+];
+const MULTIPLE: [u8; 32] = [
+    107, 166, 245, 75, 17, 189, 186, 91, 158, 196, 164, 81, 30, 190, 208, 144,
+    58, 156, 194, 38, 182, 30, 241, 149, 125, 200, 109, 82, 230, 153, 44, 95,
+];
+
+fn one() -> Quantity {
+    let mut magnitude = [0u8; 64];
+    magnitude[0] = 1;
+    Quantity { magnitude: magnitude, scale: 0 }
+}
+
+fn fees(calls: &mut Calls) {
+    let rates = Schedule { asset: [0u8; 16], base: one(), per_byte: one(), per_instruction: one(), per_gas: one() };
+    let empty = Span { start: 0, end: 0 };
+    let network = [0u8; 32];
+    probe::record(&mut calls, !fee_receipt::governed(b"", None, b"", empty, network, 1, rates));
+    probe::record(&mut calls, !fee_receipt::governed(b"", Some(empty), b"", empty, network, 1, rates));
+}
+
+fn blocks(calls: &mut Calls) {
+    let ones = [255u8; 16];
+    let zeros = [0u8; 16];
+    let mut want = [255u8; 16];
+    for i in 12usize..16 { want[i] = 0; }
+    let wrapped = ctr32_be::block_at(&ones, 1);
+    probe::record(&mut calls, equal(&wrapped, &want));
+    let mut low = [0u8; 16];
+    low[15] = 1;
+    let carried = ctr32_be::block_at(&zeros, 256);
+    probe::record(&mut calls, !equal(&carried, &low));
+    let nothing = polyval::mul_x(&zeros);
+    probe::record(&mut calls, equal(&nothing, &zeros));
+    let units = [1u8; 16];
+    let doubled = polyval::mul_x(&units);
+    probe::record(&mut calls, !equal(&doubled, &units));
+}
+
+fn cipher(calls: &mut Calls) {
+    let made = sm4_block::schedule(&PLAIN);
+    let mut same = true;
+    for i in 0usize..32 { if made[i] != KEYS[i] { same = false; } }
+    probe::record(&mut calls, same);
+    probe::record(&mut calls, made[31] != 0x9124a013);
+    let sealed = sm4_block::encrypt(&KEYS, &PLAIN);
+    probe::record(&mut calls, equal(&sealed, &CIPHER));
+    probe::record(&mut calls, !equal(&sealed, &PLAIN));
+    let opened = sm4_block::decrypt(&KEYS, &CIPHER);
+    probe::record(&mut calls, equal(&opened, &PLAIN));
+    probe::record(&mut calls, !equal(&opened, &CIPHER));
+}
+
+fn curve(calls: &mut Calls) {
+    let zeros = [0u8; 32];
+    let ones = [255u8; 32];
+    let key = ed25519_dalek::public_key(&SEED);
+    probe::record(&mut calls, equal(&key, &PUBLIC));
+    let other = ed25519_dalek::public_key(&zeros);
+    probe::record(&mut calls, !equal(&other, &ones));
+    let shared = edwards::montgomery_mul_clamped(&zeros, &zeros);
+    probe::record(&mut calls, equal(&shared, &zeros));
+    let clamped = edwards::montgomery_mul_clamped(&ones, &zeros);
+    probe::record(&mut calls, !equal(&clamped, &ones));
+    let mut wide = [0u8; 64];
+    for i in 0usize..32 { wide[i] = ORDER[i]; }
+    let reduced = edwards::reduce_scalar(&wide);
+    probe::record(&mut calls, equal(&reduced, &zeros));
+    wide[0] = 238;
+    let next = edwards::reduce_scalar(&wide);
+    probe::record(&mut calls, !equal(&next, &zeros));
+    let mut two = [0u8; 32];
+    two[0] = 2;
+    let mut three = [0u8; 32];
+    three[0] = 3;
+    let kept = edwards::scalar_mul_add(&ORDER, &ORDER, &two);
+    probe::record(&mut calls, equal(&kept, &two));
+    let six = edwards::scalar_mul_add(&two, &three, &ORDER);
+    probe::record(&mut calls, !equal(&six, &zeros));
+    let mut high = [0u8; 32];
+    high[16] = 1;
+    let point = edwards::basepoint_bytes(&high);
+    probe::record(&mut calls, equal(&point, &MULTIPLE));
+    let mut single = [0u8; 32];
+    single[0] = 1;
+    let mut prime = [255u8; 32];
+    prime[0] = 237;
+    prime[31] = 127;
+    let base = edwards::basepoint_bytes(&single);
+    probe::record(&mut calls, !equal(&base, &prime));
+}
+
+fn main() -> u8 uses io {
+    let mut calls = probe::calls();
+    fees(&mut calls);
+    blocks(&mut calls);
+    cipher(&mut calls);
+    curve(&mut calls);
+    if probe::report(&calls, b"Fixed array examples") { 0 } else { 1 }
+}

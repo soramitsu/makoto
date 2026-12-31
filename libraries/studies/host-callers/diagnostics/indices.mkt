@@ -1,70 +1,70 @@
-// Modules: argon2id
-// Argon2id reference indices against rows of independent integer results,
-// and little-endian word access at several offsets.
-fn references(data: &[u8]) uses io {
-    let mut ranks: usize = 0;
-    let mut windows: usize = 0;
-    let mut at: usize = 0;
-    while at < data.len()
-        decreases data.len() - at
-    {
-        let stop: usize = trial::find(&data, at, data.len(), 10);
-        let row: trial::Row = trial::row(&data, at, stop);
-        let mut v: [u64; 8] = [0; 8];
-        assert row.count == 3 || row.count == 8;
-        for i in 0..row.count { v[i] = trial::number(&data[row.start[i]..row.stop[i]]); }
-        if row.count == 3 {
-            let answer: usize = argon2id::trial_position(v[0] as usize, v[1]);
-            trial::check(answer as u64 == v[2], b"argon2id::relative_position", &mut ranks);
+// Check Argon2id reference indices against indices_cases.mkt, and word
+// access against bytes computed by division.
+// packages: argon2
+// public: argon2id::Settings argon2id::relative_position argon2id::ref_index
+// public: argon2id::write_u32 argon2id::write_word argon2id::word
+// append: argon2id argon2id_access
+mod probe;
+use probe::Calls;
+use std::bytes::equal;
+
+fn access(calls: &mut Calls, n: u64, at: usize) {
+    let mut raw = [0u8; 8];
+    let mut left: u64 = n;
+    for i in 0usize..8 {
+        raw[i] = (left % 256) as u8;
+        left = left / 256;
+    }
+    // Start from the complement so that every written byte must change.
+    let mut short = [0xa5u8; 32];
+    let mut long = [0xa5u8; 32];
+    let mut want_short = [0xa5u8; 32];
+    let mut want_long = [0xa5u8; 32];
+    for i in 0usize..8 {
+        if i < 4 { short[at + i] = 255 - raw[i]; want_short[at + i] = raw[i]; }
+        long[at + i] = 255 - raw[i];
+        want_long[at + i] = raw[i];
+    }
+    argon2id::write_u32(&mut short, at, (n % 4294967296) as u32);
+    probe::record(&mut calls, equal(&short, &want_short));
+    argon2id::write_word(&mut long, at, n);
+    probe::record(&mut calls, equal(&long, &want_long));
+    probe::record(&mut calls, argon2id::word(&want_long, at) == n);
+}
+
+fn main() -> u8 uses io, alloc {
+    let mut cases = probe::cases(4194304);
+    let mut ranks = probe::calls();
+    let mut references = probe::calls();
+    while probe::more(&cases) {
+        let first = probe::number(&mut cases) as usize;
+        let second = probe::number(&mut cases);
+        let third = probe::number(&mut cases);
+        if probe::complete(&cases) {
+            let answer = argon2id::relative_position(first, second);
+            probe::record(&mut ranks, answer as u64 == third);
         } else {
-            assert v[2] < 4294967296;
-            let answer: usize = argon2id::trial_reference(v[0] as usize, v[1] as usize, v[2] as u32,
-                v[3] as usize, v[4] as usize, v[5] as usize, v[6]);
-            trial::check(answer as u64 == v[7], b"argon2id::ref_index", &mut windows);
-        }
-        at = stop + 1;
-    }
-    trial::matched(b"argon2id::relative_position", ranks);
-    trial::matched(b"argon2id::ref_index", windows);
-}
-
-fn words() uses io {
-    let values: [u64; 11] = [0, 1, 255, 256, 65535, 65536, 0x12345678, 0xffffffff, 4294967296, 0x123456789abcdef0, 18446744073709551615];
-    let offsets: [usize; 5] = [0, 1, 4, 9, 24];
-    let mut n: usize = 0;
-    for k in 0usize..11 {
-        let mut raw: [u8; 8] = [0; 8];
-        let mut rest: u64 = values[k];
-        for i in 0usize..8 {
-            raw[i] = (rest % 256) as u8;
-            rest = rest / 256;
-        }
-        for j in 0usize..5 {
-            let at: usize = offsets[j];
-            for wide in 0usize..2 {
-                let width: usize = 4 + 4 * wide;
-                // The inverse of each expected byte shows a missed write.
-                let mut data: [u8; 32] = [0xa5; 32];
-                let mut want: [u8; 32] = [0xa5; 32];
-                for i in 0..width {
-                    data[at + i] = raw[i] ^ 255;
-                    want[at + i] = raw[i];
-                }
-                if wide == 0 { argon2id::trial_write_u32(&mut data, at, (values[k] % 4294967296) as u32); }
-                else { argon2id::trial_write_word(&mut data, at, values[k]); }
-                trial::check(data == want, b"Argon2id word access", &mut n);
+            let part = probe::number(&mut cases) as usize;
+            let lane = probe::number(&mut cases) as usize;
+            let index = probe::number(&mut cases) as usize;
+            let random = probe::number(&mut cases);
+            let expected = probe::number(&mut cases);
+            if third > 1 { probe::refuse(&mut cases); }
+            if probe::complete(&cases) {
+                let p = argon2id::settings_of(first, second as usize, 2);
+                let answer = argon2id::ref_index(p, third as u32, part, lane, index, random);
+                probe::record(&mut references, answer as u64 == expected);
             }
-            let mut data: [u8; 32] = [0xa5; 32];
-            for i in 0usize..8 { data[at + i] = raw[i]; }
-            trial::check(argon2id::trial_word(&data, at) == values[k], b"Argon2id word access", &mut n);
         }
     }
-    trial::matched(b"Argon2id word access", n);
-}
-
-pub fn run() uses io, alloc {
-    let mut data: Vec<u8> = vec_new();
-    trial::read_all(&mut data);
-    references(&data);
-    words();
+    let mut words = probe::calls();
+    let values: [u64; 11] = [
+        0, 1, 255, 256, 65535, 65536, 0x12345678, 0xffffffff, 0x100000000, 0x123456789abcdef0, u64::MAX,
+    ];
+    let offsets: [usize; 5] = [0, 1, 4, 9, 24];
+    for i in 0usize..11 { for j in 0usize..5 { access(&mut words, values[i], offsets[j]); } }
+    let a = probe::report(&ranks, b"argon2id::relative_position");
+    let b = probe::report(&references, b"argon2id::ref_index");
+    let c = probe::report(&words, b"Argon2id word access");
+    probe::status(&cases, a && b && c)
 }

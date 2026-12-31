@@ -1,150 +1,156 @@
-// Modules: block_header block_wire block_entries stream_block asset_amount_isi asset_literal chain_id peer_id
-// Compact ChainId and PeerId framing. The wires are built here from the
-// published layout and never by the library encoders.
-use chain_id::Label;
+// Compare compact ChainId and PeerId framing with an encoder that does not
+// use the Makoto codecs.
+// packages: iroha_model_base
+mod probe;
+mod reference;
+use probe::Calls;
+use std::bytes::equal;
+use std::byte_writer::writer;
+use std::byte_writer::Writer;
+use std::byte_writer::put;
+use std::byte_writer::take;
 
-// Standard minimal unsigned LEB128 bytes. Return the position after them.
-fn compact(value: usize, out: &mut [u8; 160], start: usize) -> usize {
-    let mut rest: usize = value;
-    let mut at: usize = start;
-    while rest >= 128
-        decreases rest
-    {
-        out[at] = (rest % 128) as u8 + 128;
-        rest = rest / 128;
-        at += 1;
-    }
-    out[at] = rest as u8;
-    return at + 1;
+fn taken(out: &mut Writer) -> Vec<u8> uses alloc {
+    let done = take(&mut out);
+    let bytes: Vec<u8> = match done {
+        Some(v) => v,
+        None => { return vec_new(); }
+    };
+    return bytes;
 }
 
-// Everything outside [start, end) must keep its initial byte. A refusal
-// writes nothing at all.
-fn placed(out: &[u8], wire: &[u8; 160], start: usize, end: usize, written: bool) -> bool {
-    for i in 0usize..out.len() {
-        let mut want: u8 = 0x93;
-        if written && i >= start && i < end { want = wire[i]; }
-        if out[i] != want { return false; }
-    }
-    return true;
+// The outer length covers the inner length and the label.
+fn chain_wire(label: &[u8]) -> Vec<u8> uses alloc {
+    let mut out = writer();
+    reference::compact(&mut out, label.len() as u64);
+    put(&mut out, &label);
+    let inner = taken(&mut out);
+    reference::compact(&mut out, inner.len() as u64);
+    put(&mut out, &inner);
+    return taken(&mut out);
 }
 
-fn encodes(label: &[u8], wire: &[u8; 160], start: usize, end: usize, size: usize, some: bool, n: &mut usize) uses io {
-    let mut out: [u8; 160] = [0x93; 160];
-    let mut good: bool = false;
-    match chain_id::encode(&mut out[0..size], start, &label) {
-        Some(at) => { good = some && at == end; }
-        None => { good = !some; }
-    }
-    trial::check(good && placed(&out, &wire, start, end, some), b"chain_id::encode", &mut n);
+// The destination holds a sentinel around the record. One byte too few must
+// leave every byte alone.
+fn chain_write(calls: &mut Calls, label: &[u8], wire: &[u8], start: usize, fits: bool) {
+    let mut out = [0x93u8; 160];
+    let mut want = [0x93u8; 160];
+    let end = start + wire.len();
+    if end + 2 > 160 { probe::record(&mut calls, false); return; }
+    let capacity = if fits { end + 2 } else { end - 1 };
+    if fits { for i in 0usize..wire.len() { want[start + i] = wire[i]; } }
+    let answer = chain_id::encode(&mut out[0..capacity], start, &label);
+    let sized = match answer { Some(n) => fits && n == end, None => !fits };
+    probe::record(&mut calls, sized && equal(&out, &want));
 }
 
-fn decodes(input: &[u8], start: usize, end: usize, some: bool, text: usize, n: &mut usize) uses io {
-    let mut good: bool = false;
-    match chain_id::decode(&input, start, end) {
-        Some(label) => { good = some && label.start == text && label.end == end; }
-        None => { good = !some; }
-    }
-    trial::check(good, b"chain_id::decode", &mut n);
+fn chain_read(calls: &mut Calls, input: &[u8], start: usize, end: usize, text: usize, accept: bool) {
+    let answer = chain_id::decode(&input, start, end);
+    let same = match answer {
+        Some(label) => accept && label.start == text && label.end == end,
+        None => !accept,
+    };
+    probe::record(&mut calls, same);
 }
 
-fn chain() uses io {
-    let mut writes: usize = 0;
-    let mut reads: usize = 0;
-    for size in 1usize..129 {
-        let mut label: [u8; 128] = [0; 128];
-        for i in 0..size { label[i] = 65 + (i % 26) as u8; }
-        let start: usize = size % 7;
-        let mut wire: [u8; 160] = [0x93; 160];
-        let mut inner: usize = 1;
-        if size >= 128 { inner = 2; }
-        let body: usize = compact(size + inner, &mut wire, start);
-        let text: usize = compact(size, &mut wire, body);
-        assert text == body + inner;
-        let end: usize = text + size;
-        for i in 0..size { wire[text + i] = label[i]; }
-        encodes(&label[0..size], &wire, start, end, end + 2, true, &mut writes);
-        encodes(&label[0..size], &wire, start, end, end - 1, false, &mut writes);
-        decodes(&wire[0..end + 1], start, end, true, text, &mut reads);
-        decodes(&wire[0..end + 1], start, end - 1, false, text, &mut reads);
-        decodes(&wire[0..end + 1], start, end + 1, false, text, &mut reads);
+fn chain(writes: &mut Calls, reads: &mut Calls) uses alloc {
+    let mut letters = [0u8; 129];
+    for i in 0usize..129 { letters[i] = (65 + i % 26) as u8; }
+    for n in 1usize..129 {
+        let wire = chain_wire(&letters[0..n]);
+        let start = n % 7;
+        let end = start + wire.len();
+        if wire.len() <= n || end >= 160 { probe::record(&mut writes, false); return; }
+        let text = end - n;
+        chain_write(&mut writes, &letters[0..n], &wire, start, true);
+        chain_write(&mut writes, &letters[0..n], &wire, start, false);
+        let mut input = [0x93u8; 160];
+        for i in 0usize..wire.len() { input[start + i] = wire[i]; }
+        let size = end + 1;
+        chain_read(&mut reads, &input[0..size], start, end, text, true);
+        chain_read(&mut reads, &input[0..size], start, end - 1, text, false);
+        chain_read(&mut reads, &input[0..size], start, end + 1, text, false);
         for k in start..text {
-            wire[k] = wire[k] ^ 1;
-            decodes(&wire[0..end + 1], start, end, false, text, &mut reads);
-            wire[k] = wire[k] ^ 1;
+            input[k] = input[k] ^ 1;
+            chain_read(&mut reads, &input[0..size], start, end, text, false);
+            input[k] = input[k] ^ 1;
         }
-        wire[text] = 45;
-        decodes(&wire[0..end + 1], start, end, false, text, &mut reads);
+        input[text] = 45;
+        chain_read(&mut reads, &input[0..size], start, end, text, false);
     }
-    let none: [u8; 160] = [0; 160];
-    let long: [u8; 129] = [65; 129];
-    encodes(b"", &none, 3, 3, 140, false, &mut writes);
-    encodes(&long, &none, 3, 3, 140, false, &mut writes);
-    encodes(b"A-", &none, 3, 3, 140, false, &mut writes);
-    encodes(b"a/b", &none, 3, 3, 140, false, &mut writes);
-    encodes(b"\xff", &none, 3, 3, 140, false, &mut writes);
-    trial::matched(b"chain_id::encode", writes);
-    trial::matched(b"chain_id::decode", reads);
 }
 
-fn keys(input: &[u8], start: usize, end: usize, some: bool, key: &[u8; 32], n: &mut usize) uses io {
-    let mut good: bool = false;
-    match peer_id::ed25519_key(&input, start, end) {
-        Some(found) => { good = some && found == key; }
-        None => { good = !some; }
-    }
-    trial::check(good, b"peer_id::ed25519_key", &mut n);
+fn refused(calls: &mut Calls, label: &[u8]) {
+    let mut out = [0x93u8; 140];
+    let want = [0x93u8; 140];
+    let answer = chain_id::encode(&mut out, 3, &label);
+    probe::record(&mut calls, answer == None && equal(&out, &want));
 }
 
-fn peer() uses io {
-    let mut writes: usize = 0;
-    let mut reads: usize = 0;
+fn peer_read(calls: &mut Calls, input: &[u8], start: usize, end: usize, key: &[u8; 32], accept: bool) {
+    let answer = peer_id::ed25519_key(&input, start, end);
+    let same = match answer {
+        Some(found) => accept && equal(&found, &key),
+        None => !accept,
+    };
+    probe::record(&mut calls, same);
+}
+
+fn peer(writes: &mut Calls, reads: &mut Calls, seed: usize) {
+    let mut key = [0u8; 32];
+    for i in 0usize..32 { key[i] = ((seed + 13 * i) % 256) as u8; }
+    // One length byte, a fixed count of 33, then a marker before the
+    // algorithm and before each key byte.
+    let start = seed % 7;
+    let end = start + 75;
+    let mut input = [0x93u8; 84];
+    input[start] = 74;
+    input[start + 1] = 33;
+    for i in 2usize..9 { input[start + i] = 0; }
+    for i in 0usize..33 {
+        input[start + 9 + 2 * i] = 1;
+        input[start + 10 + 2 * i] = if i == 0 { 0 } else { key[i - 1] };
+    }
+    let mut out = [0x93u8; 84];
+    let mut want = [0x93u8; 84];
+    let short = peer_id::write_ed25519(&mut out[0..end - 1], start, &key);
+    let kept = equal(&out, &want);
+    for i in start..end { want[i] = input[i]; }
+    let wrote = peer_id::write_ed25519(&mut out[0..end + 2], start, &key);
+    probe::record(&mut writes, wrote == Some(end) && equal(&out, &want));
+    probe::record(&mut writes, short == None && kept);
+    input[end] = 0;
+    let size = end + 1;
+    peer_read(&mut reads, &input[0..size], start, end, &key, true);
+    peer_read(&mut reads, &input[0..size], start, end + 1, &key, false);
+    for n in 0usize..75 { peer_read(&mut reads, &input[0..size], start, start + n, &key, false); }
+    for k in 0usize..75 {
+        if k < 11 || k % 2 == 1 {
+            input[start + k] = input[start + k] ^ 1;
+            peer_read(&mut reads, &input[0..size], start, end, &key, false);
+            input[start + k] = input[start + k] ^ 1;
+        }
+    }
+}
+
+fn main() -> u8 uses io, alloc {
+    let mut encode = probe::calls();
+    let mut decode = probe::calls();
+    chain(&mut encode, &mut decode);
+    let long = [65u8; 129];
+    refused(&mut encode, b"");
+    refused(&mut encode, &long);
+    refused(&mut encode, b"A-");
+    refused(&mut encode, b"a/b");
+    let high = [255u8; 1];
+    refused(&mut encode, &high);
+    let mut write = probe::calls();
+    let mut read = probe::calls();
     let seeds: [usize; 4] = [0, 1, 127, 255];
-    for s in 0usize..4 {
-        let mut key: [u8; 32] = [0; 32];
-        for i in 0usize..32 { key[i] = ((seeds[s] + i * 13) % 256) as u8; }
-        let start: usize = seeds[s] % 7;
-        let end: usize = start + 75;
-        // One length octet, the count of 33 framed bytes as a u64, the
-        // algorithm octet and the key, each behind its own length of one.
-        let mut wire: [u8; 160] = [0x93; 160];
-        wire[start] = 74;
-        wire[start + 1] = 33;
-        for i in 2usize..9 { wire[start + i] = 0; }
-        wire[start + 9] = 1;
-        wire[start + 10] = 0;
-        for i in 0usize..32 {
-            wire[start + 11 + 2 * i] = 1;
-            wire[start + 12 + 2 * i] = key[i];
-        }
-        for fits in 0usize..2 {
-            let mut size: usize = end - 1;
-            if fits == 1 { size = end + 2; }
-            let mut out: [u8; 160] = [0x93; 160];
-            let mut good: bool = false;
-            match peer_id::write_ed25519(&mut out[0..size], start, &key) {
-                Some(at) => { good = fits == 1 && at == end; }
-                None => { good = fits == 0; }
-            }
-            trial::check(good && placed(&out, &wire, start, end, fits == 1), b"peer_id::write_ed25519", &mut writes);
-        }
-        wire[end] = 0;
-        keys(&wire[0..end + 1], start, end, true, &key, &mut reads);
-        keys(&wire[0..end + 1], start, end + 1, false, &key, &mut reads);
-        for n in 0usize..75 { keys(&wire[0..end + 1], start, start + n, false, &key, &mut reads); }
-        for k in 0usize..75 {
-            if k < 11 || k % 2 == 1 {
-                wire[start + k] = wire[start + k] ^ 1;
-                keys(&wire[0..end + 1], start, end, false, &key, &mut reads);
-                wire[start + k] = wire[start + k] ^ 1;
-            }
-        }
-    }
-    trial::matched(b"peer_id::write_ed25519", writes);
-    trial::matched(b"peer_id::ed25519_key", reads);
-}
-
-pub fn run() uses io {
-    chain();
-    peer();
+    for i in 0usize..4 { peer(&mut write, &mut read, seeds[i]); }
+    let a = probe::report(&encode, b"chain_id::encode");
+    let b = probe::report(&decode, b"chain_id::decode");
+    let c = probe::report(&write, b"peer_id::write_ed25519");
+    let d = probe::report(&read, b"peer_id::ed25519_key");
+    if a && b && c && d { 0 } else { 1 }
 }

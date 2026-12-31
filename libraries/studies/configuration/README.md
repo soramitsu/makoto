@@ -73,6 +73,24 @@ and Python 3.11 or newer for the export. Set `PYTHON` when the default
 bash libraries/studies/configuration/diagnostics.sh
 ```
 
+## Run the tests with contracts checked
+
+Compiled programs run the same tests and examples with every contract
+checked, 227 for the TOML reader and 248 for the configuration library.
+A third program calls the two functions whose examples pass fixed arrays.
+They need the [self-hosted tools](../host-callers/diagnostics/README.md#comparison-programs)
+and a C11 compiler, but no Rust. A compiled run has no step limit, so the
+interpreter check above still measures the budget.
+
+```sh
+work=$(mktemp -d)
+python3 -B libraries/checkout.py --export-services iroha_config_base "$work/sources"
+for name in toml_examples config_examples config_array_examples
+do
+    sh libraries/studies/host-callers/diagnostics/compare.sh "$name" "$work/sources"
+done
+```
+
 ## Compare the native reader with Rust
 
 With the conformance driver's locked Rust dependencies in the Cargo

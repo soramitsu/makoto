@@ -8,13 +8,17 @@ import struct
 
 if __package__:
     from .check import run_comparisons
-    from .consensus import compact_frame
 else:
     from check import run_comparisons
-    from consensus import compact_frame
 from libraries.studies.qualification import require
 from report import inventory
 from writers.compare import crc64
+
+
+def compact_frame(name, payload):
+    schema = hashlib.sha256(b"norito:v1:type-name\0" + name).digest()[:16]
+    header = b"NRT0\0\0" + schema + struct.pack("<BQQB", 0, len(payload), crc64(payload), 2)
+    return header + payload
 
 
 def arithmetic():

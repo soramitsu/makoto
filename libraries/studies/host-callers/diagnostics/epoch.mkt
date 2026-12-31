@@ -1,118 +1,72 @@
-// Modules: epoch_boundary
-// Depth: 1400
-// Epoch, authorization, context digest and roster readers against rows of a
-// mode, a label, the preimage and the current and upcoming descriptors.
-use epoch_boundary::TrialAnswer;
-use payload::Span;
+// Check all private epoch, context digest, roster and relationship results.
+// No pairing operation or cryptographic proof verification runs here.
+// packages: iroha_data_model
+// append: epoch_boundary epoch_boundary_access
+mod probe;
+use probe::Calls;
+use std::bytes::equal;
 
-#[derive(Copy)]
-struct Expected {
-    extent: Span,
-    flat: [u8; 242],
-    hash: [u8; 32],
-    members: [u8; 620],
-}
-
-fn offset(raw: &[u8], at: usize) -> usize {
-    return raw[at] as usize + 256 * raw[at + 1] as usize + 65536 * raw[at + 2] as usize + 16777216 * raw[at + 3] as usize;
-}
-
-// Three extents, the authorization, the digest, the counted keys, the
-// ordered proofs and the committee root.
-fn expected(text: &[u8]) -> Expected uses alloc {
-    let mut raw: Vec<u8> = vec_new();
-    trial::decode(&text, &mut raw);
-    assert raw.len() == 902;
-    let mut flat: [u8; 242] = [0; 242];
-    for i in 0usize..242 { flat[i] = raw[8 + i]; }
-    let mut hash: [u8; 32] = [0; 32];
-    for i in 0usize..32 { hash[i] = raw[250 + i]; }
-    let mut members: [u8; 620] = [0; 620];
-    for i in 0usize..620 { members[i] = raw[282 + i]; }
-    return Expected { extent: Span { start: offset(&raw, 0), end: offset(&raw, 4) }, flat: flat, hash: hash, members: members };
-}
-
-fn epoch(data: &[u8], want: &Expected, some: bool, label: &[u8], calls: &mut usize) uses io {
-    let answer: TrialAnswer = epoch_boundary::trial_epoch(&data, want.extent, &want.flat);
-    trial::check((some && answer.equal) || (!some && answer.none), &label, &mut calls);
-}
-
-fn digest(data: &[u8], extent: Span, some: bool, want: &[u8; 32], label: &[u8], calls: &mut usize) uses io {
-    let mut good: bool = false;
-    match epoch_boundary::trial_context(&data, extent) {
-        Some(found) => { good = some && found == want; }
-        None => { good = !some; }
-    }
-    trial::check(good, &label, &mut calls);
-}
-
-fn roster(data: &[u8], want: &Expected, some: bool, label: &[u8], calls: &mut usize) uses io {
-    let answer: TrialAnswer = epoch_boundary::trial_roster(&data, &want.flat, &want.members);
-    trial::check((some && answer.equal) || (!some && answer.none), &label, &mut calls);
-}
-
-pub fn run() uses io, alloc {
-    let mut input: Vec<u8> = vec_new();
-    trial::read_all(&mut input);
-    // Accepted transitions, refused epochs, refused rosters, unrelated epochs
-    // and altered proofs.
-    let mut counts: [usize; 5] = [0; 5];
-    let mut calls: usize = 0;
-    let mut at: usize = 0;
-    while at < input.len()
-        decreases input.len() - at
-    {
-        let stop: usize = trial::find(&input, at, input.len(), 10);
-        let row: trial::Row = trial::row(&input, at, stop);
-        assert row.count == 5;
-        let from: usize = row.start[1];
-        let to: usize = row.stop[1];
-        let mut data: Vec<u8> = vec_new();
-        trial::decode(&input[row.start[2]..row.stop[2]], &mut data);
-        assert data.len() >= 11772 && data.len() <= 11774;
-        let current: Expected = expected(&input[row.start[3]..row.stop[3]]);
-        let upcoming: Expected = expected(&input[row.start[4]..row.stop[4]]);
-        let valid: bool = trial::same(&input[row.start[0]..row.stop[0]], b"valid");
-        let linked: bool = trial::same(&input[row.start[0]..row.stop[0]], b"related");
-        let seats: bool = trial::same(&input[row.start[0]..row.stop[0]], b"roster");
-        let altered: bool = trial::same(&input[row.start[0]..row.stop[0]], b"proof");
-        if valid && trial::same(&input[from..to], b"activate") {
-            digest(&data, Span { start: 1, end: 8154 }, false, &current.hash, &input[from..to], &mut calls);
-        }
-        if trial::same(&input[row.start[0]..row.stop[0]], b"epoch") {
-            counts[1] += 1;
-            epoch(&data, &upcoming, false, &input[from..to], &mut calls);
-        } else {
-            assert valid || linked || seats || altered;
-            if valid || linked { epoch(&data, &current, true, &input[from..to], &mut calls); }
-            epoch(&data, &upcoming, true, &input[from..to], &mut calls);
-            if valid || linked {
-                let answer: bool = epoch_boundary::trial_related(&data, &current.flat, &upcoming.flat);
-                trial::check(answer == valid, &input[from..to], &mut calls);
-            }
-            if linked { counts[3] += 1; }
-            if seats {
-                counts[2] += 1;
-                roster(&data, &upcoming, false, &input[from..to], &mut calls);
-            }
-            if valid {
-                counts[0] += 1;
-                digest(&data, current.extent, true, &current.hash, &input[from..to], &mut calls);
-                roster(&data, &current, true, &input[from..to], &mut calls);
-            }
-            if altered { counts[4] += 1; }
-            if valid || altered {
-                digest(&data, upcoming.extent, true, &upcoming.hash, &input[from..to], &mut calls);
-                roster(&data, &upcoming, true, &input[from..to], &mut calls);
-                print_str("Matched ");
-                print_bytes(&input[from..to]);
-                print_str("\n");
+fn main() -> u8 uses io, alloc {
+    let mut epoch = probe::calls();
+    let mut related = probe::calls();
+    let mut hash = probe::calls();
+    let mut roster = probe::calls();
+    let mut valid: usize = 0;
+    let mut bad_epoch: usize = 0;
+    let mut bad_roster: usize = 0;
+    let mut unrelated: usize = 0;
+    let mut proofs: usize = 0;
+    let mut cases = probe::cases(2097152);
+    while probe::more(&cases) {
+        let mode = probe::token(&mut cases);
+        let label = probe::token(&mut cases);
+        let data = probe::octets(&mut cases);
+        let current = probe::octets(&mut cases);
+        let upcoming = probe::octets(&mut cases);
+        if data.len() < 11772 || data.len() > 11774 { probe::refuse(&mut cases); }
+        if current.len() != 902 || upcoming.len() != 902 { probe::refuse(&mut cases); }
+        if probe::complete(&cases) {
+            if equal(&mode, b"epoch") {
+                bad_epoch += 1;
+                probe::record(&mut epoch, epoch_boundary::epoch_is(&data, &upcoming, false));
+            } else if equal(&mode, b"roster") {
+                bad_roster += 1;
+                probe::record(&mut epoch, epoch_boundary::epoch_is(&data, &upcoming, true));
+                probe::record(&mut roster, epoch_boundary::roster_is(&data, &upcoming, false));
+            } else if equal(&mode, b"related") {
+                unrelated += 1;
+                probe::record(&mut epoch, epoch_boundary::epoch_is(&data, &current, true));
+                probe::record(&mut epoch, epoch_boundary::epoch_is(&data, &upcoming, true));
+                probe::record(&mut related, epoch_boundary::related_is(&data, &current, &upcoming, false));
+            } else if equal(&mode, b"valid") {
+                valid += 1;
+                // One span is a byte too long for the fixed context buffer.
+                if equal(&label, b"activate") {
+                    probe::record(&mut hash, epoch_boundary::context_refused(&data, 1, 8154));
+                }
+                probe::record(&mut epoch, epoch_boundary::epoch_is(&data, &current, true));
+                probe::record(&mut epoch, epoch_boundary::epoch_is(&data, &upcoming, true));
+                probe::record(&mut related, epoch_boundary::related_is(&data, &current, &upcoming, true));
+                probe::record(&mut hash, epoch_boundary::context_is(&data, &current));
+                probe::record(&mut roster, epoch_boundary::roster_is(&data, &current, true));
+                probe::record(&mut hash, epoch_boundary::context_is(&data, &upcoming));
+                probe::record(&mut roster, epoch_boundary::roster_is(&data, &upcoming, true));
+            } else if equal(&mode, b"proof") {
+                proofs += 1;
+                probe::record(&mut epoch, epoch_boundary::epoch_is(&data, &upcoming, true));
+                probe::record(&mut hash, epoch_boundary::context_is(&data, &upcoming));
+                probe::record(&mut roster, epoch_boundary::roster_is(&data, &upcoming, true));
+            } else {
+                probe::refuse(&mut cases);
             }
         }
-        at = stop + 1;
     }
-    let want: [usize; 5] = [3, 11, 10, 2, 1];
-    assert counts == want && calls == 62;
-    print_str("Matched 3 epoch transitions, 23 malformed or unrelated inputs, one oversized span and one altered proof payload\n");
-    print_str("Checked 62 linked calls\n");
+    if valid != 3 || bad_epoch != 11 || bad_roster != 10 || unrelated != 2 || proofs != 1 {
+        probe::refuse(&mut cases);
+    }
+    let a = probe::report(&hash, b"epoch_boundary::context_hash");
+    let b = probe::report(&epoch, b"epoch_boundary::epoch");
+    let c = probe::report(&related, b"epoch_boundary::related");
+    let d = probe::report(&roster, b"epoch_boundary::roster");
+    probe::status(&cases, a && b && c && d)
 }

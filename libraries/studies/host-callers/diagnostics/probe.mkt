@@ -1,0 +1,208 @@
+// Shared input and reporting for the host caller drivers. The original
+// package functions run with their contracts checked. A failed contract
+// stops the driver with status 101.
+use std::bytes::copy;
+use std::decimal::canonical_u64;
+use std::hex::decode;
+
+/// Cases from standard input. Each line holds fields separated by one space.
+/// The first malformed field clears ok, and later reads return empty values.
+pub struct Cases {
+    data: Vec<u8>,
+    at: usize,
+    ended: bool,
+    ok: bool,
+}
+
+/// Read at most limit bytes. A longer input gives no cases.
+pub fn cases(limit: usize) -> Cases uses io, alloc {
+    let mut data: Vec<u8> = vec_new();
+    let mut left: usize = limit;
+    let mut ok = true;
+    let mut open = true;
+    while open && ok {
+        match read_byte() {
+            Some(b) => {
+                let room = left > 0 && vec_try_reserve(&mut data, 1);
+                if room {
+                    vec_push(&mut data, b);
+                    left -= 1;
+                } else {
+                    ok = false;
+                }
+            }
+            None => { open = false; }
+        }
+    }
+    return Cases { data: data, at: 0, ended: true, ok: ok };
+}
+
+/// True at the start of another complete line.
+pub fn more(c: &Cases) -> bool {
+    c.ok && c.ended && c.at < c.data.len()
+}
+
+/// True once a whole line has been read without an error.
+pub fn complete(c: &Cases) -> bool {
+    c.ok && c.ended
+}
+
+// Take one field and the space or line feed after it.
+fn field(c: &mut Cases) -> usize {
+    let start: usize = c.at;
+    let mut end: usize = start;
+    while end < c.data.len() && c.data[end] != 32 && c.data[end] != 10
+        decreases c.data.len() - end
+    {
+        end += 1;
+    }
+    if !c.ok || end == start || end >= c.data.len() {
+        c.ok = false;
+        return start;
+    }
+    c.ended = c.data[end] == 10;
+    c.at = end + 1;
+    end
+}
+
+/// A decimal number without leading zeroes.
+pub fn number(c: &mut Cases) -> u64 {
+    let start: usize = c.at;
+    let end = field(&mut c);
+    let value = canonical_u64(&c.data[start..end]);
+    match value {
+        Some(n) => n,
+        None => {
+            c.ok = false;
+            0
+        }
+    }
+}
+
+/// The bytes of one field as written.
+pub fn token(c: &mut Cases) -> Vec<u8> uses alloc {
+    let start: usize = c.at;
+    let end = field(&mut c);
+    let value = copy(&c.data[start..end]);
+    let bytes: Vec<u8> = match value {
+        Some(v) => v,
+        None => {
+            c.ok = false;
+            return vec_new();
+        }
+    };
+    return bytes;
+}
+
+/// Bytes in hexadecimal. A single minus sign stands for no bytes.
+pub fn octets(c: &mut Cases) -> Vec<u8> uses alloc {
+    let start: usize = c.at;
+    let end = field(&mut c);
+    if end == start + 1 && c.data[start] == 45 { return vec_new(); }
+    let value = decode(&c.data[start..end]);
+    let bytes: Vec<u8> = match value {
+        Some(v) => v,
+        None => {
+            c.ok = false;
+            return vec_new();
+        }
+    };
+    return bytes;
+}
+
+/// A decimal number, or None for a single minus sign.
+pub fn optional(c: &mut Cases) -> Option<u64> {
+    if c.at < c.data.len() && c.data[c.at] == 45 {
+        let start: usize = c.at;
+        let end = field(&mut c);
+        if end != start + 1 { c.ok = false; }
+        return None;
+    }
+    let n = number(&mut c);
+    Some(n)
+}
+
+/// The digit 0 or 1.
+pub fn flag(c: &mut Cases) -> bool {
+    let n = number(&mut c);
+    if n > 1 { c.ok = false; }
+    n == 1
+}
+
+/// Mark the current line as malformed.
+pub fn refuse(c: &mut Cases) {
+    c.ok = false;
+}
+
+/// A running comparison of one operation.
+pub struct Calls {
+    count: u64,
+    wrong: u64,
+    first: u64,
+}
+
+pub fn calls() -> Calls {
+    Calls { count: 0, wrong: 0, first: 0 }
+}
+
+/// Count one call and whether its complete result was the expected one.
+pub fn record(c: &mut Calls, same: bool) {
+    if !same {
+        if c.wrong == 0 { c.first = c.count; }
+        c.wrong += 1;
+    }
+    c.count += 1;
+}
+
+/// The number of calls so far, matching or not.
+pub fn count(c: &Calls) -> u64 {
+    c.count
+}
+
+/// Print the number of matching calls, or the first wrong one. An empty
+/// comparison is an error.
+pub fn report(c: &Calls, name: &[u8]) -> bool uses io {
+    if c.wrong != 0 {
+        differs(&name, c.first);
+        return false;
+    }
+    if c.count == 0 {
+        eprint_bytes(&name);
+        eprint_bytes(b" was never called\n");
+        return false;
+    }
+    print_bytes(&name);
+    print_bytes(b" matched ");
+    print_uint(c.count);
+    print_bytes(b" calls with contracts checked\n");
+    true
+}
+
+/// Exit status: 0 for a match, 1 for a wrong answer, 2 for malformed input.
+pub fn status(c: &Cases, same: bool) -> u8 uses io {
+    if !c.ok || !c.ended {
+        eprint_bytes(b"Malformed cases\n");
+        return 2;
+    }
+    if same { 0 } else { 1 }
+}
+
+// Report a wrong answer by its call number, counting from zero.
+fn differs(name: &[u8], call: u64) uses io {
+    let mut digits = [0u8; 20];
+    let mut n: u64 = call;
+    let mut at: usize = 20;
+    let mut more_digits = true;
+    while more_digits && at > 0
+        decreases at
+    {
+        at -= 1;
+        digits[at] = (48 + n % 10) as u8;
+        n = n / 10;
+        more_digits = n > 0;
+    }
+    eprint_bytes(&name);
+    eprint_bytes(b" differs at call ");
+    eprint_bytes(&digits[at..20]);
+    eprint_bytes(b"\n");
+}

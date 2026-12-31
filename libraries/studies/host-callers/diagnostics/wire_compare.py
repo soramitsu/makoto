@@ -11,6 +11,8 @@ import subprocess
 import sys
 import tempfile
 
+HERE = Path(__file__).resolve().parent
+sys.path[:0] = [str(HERE.parents[3]), str(HERE.parent)]
 if __package__:
     from .signature import compact, encode, vectors
 else:

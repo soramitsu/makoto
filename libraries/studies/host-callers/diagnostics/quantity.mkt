@@ -1,105 +1,101 @@
-// Modules: quantity
-// Exact Quantity arithmetic and the largest canonical decimal. Expected
-// magnitudes are written byte by byte and the decimal is formed by doubling.
+// Check exact Quantity arithmetic at the limits and the largest canonical
+// decimal, formed by doubling decimal digits.
+// packages: iroha_primitives
+mod probe;
+use probe::Calls;
 use quantity::Quantity;
+use std::bytes::equal;
 
-fn amount(magnitude: &[u8; 64], scale: u32) -> Quantity {
-    return Quantity { magnitude: magnitude, scale: scale };
+fn amount(magnitude: [u8; 64], scale: u32) -> Quantity {
+    Quantity { magnitude: magnitude, scale: scale }
 }
 
-fn is(answer: Option<Quantity>, some: bool, magnitude: &[u8; 64], scale: u32) -> bool {
-    match answer {
-        Some(q) => { return some && q.magnitude == magnitude && q.scale == scale; }
-        None => { return !some; }
+fn is_amount(found: Option<Quantity>, magnitude: &[u8; 64], scale: u32) -> bool {
+    match found {
+        Some(q) => q.scale == scale && equal(&q.magnitude, &magnitude),
+        None => false,
     }
+}
+
+fn is_none(found: Option<Quantity>) -> bool {
+    match found { Some(_) => false, None => true }
 }
 
 // Form 2^511 - 1 by doubling a decimal integer and adding one 511 times.
-// The Quantity writer divides little-endian binary bytes instead.
-fn largest(out: &mut [u8; 155]) {
-    let mut digits: [u8; 154] = [0; 154];
-    for round in 0usize..511 {
+// The library divides little-endian binary bytes instead.
+fn largest(text: &mut [u8; 155]) -> bool {
+    let mut digits = [0u8; 160];
+    let mut count: usize = 1;
+    for i in 0usize..511 {
         let mut carry: u8 = 1;
-        for i in 0usize..154 {
-            let v: u8 = 2 * digits[i] + carry;
-            digits[i] = v % 10;
+        for j in 0usize..count {
+            let v = 2 * digits[j] + carry;
+            digits[j] = v % 10;
             carry = v / 10;
         }
-        assert carry == 0;
+        if carry != 0 {
+            if count >= 160 { return false; }
+            digits[count] = carry;
+            count += 1;
+        }
     }
-    assert digits[153] != 0;
-    for i in 0usize..154 {
-        let mut at: usize = i;
-        if i >= 126 { at = i + 1; }
-        out[at] = 48 + digits[153 - i];
-    }
-    out[126] = 46;
+    if count != 154 { return false; }
+    for i in 0usize..126 { text[i] = 48 + digits[153 - i]; }
+    text[126] = 46;
+    for i in 126usize..154 { text[i + 1] = 48 + digits[153 - i]; }
+    true
 }
 
-pub fn run() uses io {
-    let mut high: [u8; 64] = [255; 64];
+fn main() -> u8 uses io, alloc {
+    let zero = [0u8; 64];
+    let mut high = [255u8; 64];
     high[63] = 127;
-    let mut one: [u8; 64] = [0; 64];
+    let mut one = [0u8; 64];
     one[0] = 1;
-    let nothing: [u8; 64] = [0; 64];
-    let mut added: usize = 0;
-    let mut taken: usize = 0;
-    let mut scaled: usize = 0;
-    let mut ordered: usize = 0;
-    let mut written: usize = 0;
-    let mut parsed: usize = 0;
-    // Cancel at both ends of the mantissa range, requiring all 28 reductions.
-    trial::check(is(quantity::checked_sub(amount(&one, 28), amount(&one, 28)), true, &nothing, 0),
-        b"quantity::checked_sub", &mut taken);
-    trial::check(is(quantity::checked_sub(amount(&high, 28), amount(&high, 28)), true, &nothing, 0),
-        b"quantity::checked_sub", &mut taken);
-    // Force a borrow across 63 bytes and a carry into the sign bit.
-    let mut power: [u8; 64] = [0; 64];
+    let mut power = [0u8; 64];
     power[63] = 1;
-    let mut below: [u8; 64] = [255; 64];
+    let mut below = [255u8; 64];
     below[63] = 0;
-    trial::check(is(quantity::checked_sub(amount(&power, 0), amount(&one, 0)), true, &below, 0),
-        b"quantity::checked_sub", &mut taken);
-    trial::check(is(quantity::checked_add(amount(&high, 0), amount(&one, 0)), false, &nothing, 0),
-        b"quantity::checked_add", &mut added);
-    // The largest u64 power of ten removes 19 places. With all count bits
-    // set the product has no decimal zero to cancel and cannot be narrowed.
-    trial::check(is(quantity::checked_mul_count(amount(&high, 28), 0), true, &nothing, 0),
-        b"quantity::checked_mul_count", &mut scaled);
-    trial::check(is(quantity::checked_mul_count(amount(&high, 28), 10000000000000000000), true, &high, 9),
-        b"quantity::checked_mul_count", &mut scaled);
-    trial::check(is(quantity::checked_mul_count(amount(&high, 28), 18446744073709551615), false, &nothing, 0),
-        b"quantity::checked_mul_count", &mut scaled);
-    trial::check(is(quantity::checked_add(amount(&high, 0), amount(&one, 28)), false, &nothing, 0),
-        b"quantity::checked_add", &mut added);
-    trial::check(quantity::at_most(amount(&one, 28), amount(&high, 0)), b"quantity::at_most", &mut ordered);
+    let scaled = amount(high, 28);
+    let tiny = amount(one, 28);
+    let max = amount(high, 0);
 
-    let mut text: [u8; 155] = [0; 155];
-    largest(&mut text);
-    let mut out: [u8; 156] = [0xa5; 156];
-    let mut good: bool = false;
-    match quantity::write_decimal(amount(&high, 28), &mut out) {
-        Some(n) => { good = n == 155; }
-        None => {}
-    }
-    for i in 0usize..155 {
-        if out[i] != text[i] { good = false; }
-    }
-    trial::check(good && out[155] == 0xa5, b"quantity::write_decimal", &mut written);
-    let mut small: [u8; 154] = [0xa5; 154];
-    let untouched: [u8; 154] = [0xa5; 154];
-    let mut refused: bool = false;
-    match quantity::write_decimal(amount(&high, 28), &mut small) {
-        Some(n) => {}
-        None => { refused = true; }
-    }
-    trial::check(refused && small == untouched, b"quantity::write_decimal", &mut written);
-    trial::check(is(quantity::parse_decimal(&text, 0, 155), true, &high, 28),
-        b"quantity::parse_decimal", &mut parsed);
-    trial::matched(b"quantity::at_most", ordered);
-    trial::matched(b"quantity::checked_add", added);
-    trial::matched(b"quantity::checked_mul_count", scaled);
-    trial::matched(b"quantity::checked_sub", taken);
-    trial::matched(b"quantity::parse_decimal", parsed);
-    trial::matched(b"quantity::write_decimal", written);
+    // Cancel at both ends of the mantissa range, which takes all 28
+    // reductions. Then borrow across 63 bytes and carry into the sign bit.
+    let mut sub = probe::calls();
+    probe::record(&mut sub, is_amount(quantity::checked_sub(tiny, tiny), &zero, 0));
+    probe::record(&mut sub, is_amount(quantity::checked_sub(scaled, scaled), &zero, 0));
+    probe::record(&mut sub, is_amount(quantity::checked_sub(amount(power, 0), amount(one, 0)), &below, 0));
+    let mut add = probe::calls();
+    probe::record(&mut add, is_none(quantity::checked_add(max, amount(one, 0))));
+    probe::record(&mut add, is_none(quantity::checked_add(max, tiny)));
+    // The largest u64 power of ten removes 19 places. With every count bit
+    // set the product has no decimal zero to cancel and does not fit.
+    let mut mul = probe::calls();
+    probe::record(&mut mul, is_amount(quantity::checked_mul_count(scaled, 0), &zero, 0));
+    probe::record(&mut mul, is_amount(quantity::checked_mul_count(scaled, 10000000000000000000), &high, 9));
+    probe::record(&mut mul, is_none(quantity::checked_mul_count(scaled, u64::MAX)));
+    let mut most = probe::calls();
+    probe::record(&mut most, quantity::at_most(tiny, max));
+
+    let mut text = [0u8; 155];
+    if !largest(&mut text) { return 1; }
+    let mut write = probe::calls();
+    let mut out = [0xa5u8; 156];
+    let wrote = quantity::write_decimal(scaled, &mut out);
+    probe::record(&mut write, wrote == Some(155) && equal(&out[0..155], &text) && out[155] == 0xa5);
+    let mut short = [0xa5u8; 154];
+    let kept = [0xa5u8; 154];
+    let refused = quantity::write_decimal(scaled, &mut short);
+    probe::record(&mut write, refused == None && equal(&short, &kept));
+    let mut parse = probe::calls();
+    probe::record(&mut parse, is_amount(quantity::parse_decimal(&text, 0, 155), &high, 28));
+
+    let a = probe::report(&most, b"quantity::at_most");
+    let b = probe::report(&add, b"quantity::checked_add");
+    let c = probe::report(&mul, b"quantity::checked_mul_count");
+    let d = probe::report(&sub, b"quantity::checked_sub");
+    let e = probe::report(&parse, b"quantity::parse_decimal");
+    let f = probe::report(&write, b"quantity::write_decimal");
+    if a && b && c && d && e && f { 0 } else { 1 }
 }

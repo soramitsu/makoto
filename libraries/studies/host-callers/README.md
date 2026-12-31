@@ -495,8 +495,8 @@ Two further probes check Quantity and numeric frames with every contract enabled
 study=libraries/studies/host-callers/diagnostics
 python3 -B "$study/decimal.py" "$work/iroha_config" --kamotsu target/release/kamotsu
 python3 -B "$study/signed_residue.py" "$work/iroha_config" --kamotsu target/release/kamotsu
-python3 -B "$study/quantity.py" "$work/iroha_config"
-python3 -B "$study/numeric_frame.py" "$work/iroha_config"
+sh "$study/compare.sh" quantity "$work/iroha"
+sh "$study/compare.sh" numeric_frame "$work/iroha"
 ```
 
 The quantity parser consumes at most 155 bytes. Its specification folds
@@ -514,8 +514,8 @@ both the earlier magnitude algorithm and signed integer arithmetic. The
 numeric writer preserves the unused suffix and records a four-byte
 little-endian length.
 
-The [numeric frame probe](diagnostics/numeric_frame.py) supplies 3,288
-cases to each full program. It selects the original input directly at
+The [numeric frame probe](diagnostics/numeric_frame.mkt) supplies 3,288
+cases to the linked reader. It selects the original input directly at
 offset zero and tests nonzero offsets with unrelated surrounding bytes.
 The trial makes `frame::declared` and `frame::valid` visible to other
 specifications. The pinned Norito catalog export remains unchanged.
@@ -529,10 +529,9 @@ on the linked package, including a carry into the sign bit, a borrow across
 63 bytes, multiplication by the maximum 64-bit count and a 155-byte decimal
 spelling. Subtracting equal amounts at scale 28 forces all 28 reductions.
 The wide quotient model keeps each column's remainder for the next column.
-Computing every quotient byte from scratch previously exhausted the
-two-million-step budget for a single contract check. The probe rejects
-any unknown verdict, even when the returned amount is correct. All
-919,663 checks held in the configuration export.
+Run it with `sh diagnostics/compare.sh quantity EXPORT`, where EXPORT is the
+client or peer export. The earlier interpreter run recorded 919,663 held
+checks in the configuration export.
 
 ## Field and digest checks
 

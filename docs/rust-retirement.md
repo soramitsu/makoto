@@ -16,6 +16,8 @@ independent reference before deleting the implementation that supplied it.
 | Codecs `reference.rs` | [Independent Makoto reference](../toolchain/maintainer/codecs.mkt) and [consumer](../libraries/conformance/codecs/src/main.mkt) | All six records match the original 6,026 bytes |
 | Hashes `reference.rs` | [Makoto drivers](../toolchain/maintainer/hashes) and [independent vectors](../libraries/conformance/hashes/reference.txt) | All 88 records match the original 28,814 bytes |
 | Host study `blake3_reference.rs` | [Independent Makoto generator](../libraries/studies/host-callers/diagnostics/blake3_reference.mkt) and [runner](../libraries/studies/host-callers/diagnostics/blake3-reference.sh) | All 48 prefixes matched the [pinned 18,867 bytes](../libraries/studies/host-callers/diagnostics/blake3_vectors.txt) and the independent [streaming equations](../libraries/studies/host-callers/contracts/stream_blake3.py). Runs in both compiler modes agreed, also under sanitizers and with a rebuilt seed. A changed message and changed, missing, duplicate and relabeled records failed before output. The separate interpreter study remains open. |
+| 23 host study drivers, `blocks.rs` through `transfer.rs`, with 21 Python launchers and `test_transfer.py` | [Comparison programs](../libraries/studies/host-callers/diagnostics/README.md#comparison-programs) with [pinned call counts](../libraries/studies/host-callers/diagnostics/comparisons.tsv) | Every function matched the same number of calls as before, with contracts checked. Generated cases match the Python output byte for byte. Damaged cases and changed answers were refused. |
+| BLS study `generate.py` | [Archived vectors](../libraries/studies/host-callers/fields/blst/fixtures.json) with their [sources](../libraries/studies/host-callers/fields/blst/README.md#reference-fixtures) | The vectors are unchanged. `check.py` verifies their SHA-256 before use. |
 | Benchmark `wide_division.rs` | [Makoto driver](../crates/makoto-cgen/benchmarks/wide_division.mkt) and [launcher](../crates/makoto-cgen/benchmarks/wide_division.py) | 28,672 operand pairs, both result sums, 378 timed samples, 5,652,480 signed and unsigned sanitizer cases |
 | Windows `byte_order.rs` | [Makoto control](../formal/native/windows/byte_order.mkt) and [instruction shim](../formal/native/windows/byte_order.c) | 196,608 cases per architecture, high-bit clearing and refusal of the unbound identity function |
 | Service JSON `reference.rs` | [Generic reference](../scripts/services-json/reference.mkt) and [client](../scripts/services-json/client.mkt) | 1,259 documents, 806 parser acceptances and 453 refusals, all 266 historical writer differences preserved |
@@ -192,7 +194,8 @@ Start at the repository root with a [bootstrapped seed](../toolchain/README.md#s
 Clang and Python 3.12. The scalar instruction audit needs ARM64 macOS and
 the Xcode command line tools. The [codec](../libraries/conformance/codecs/README.md)
 and [hash](../libraries/conformance/hashes/README.md) instructions list the
-library sources needed for the last two commands.
+library sources needed for the last two commands. `EXPORT` is the directory of
+[linked client and peer sources](../libraries/studies/host-callers/README.md#reproduce-the-trials).
 
 ```sh
 py=$(command -v python3.12)
@@ -232,6 +235,7 @@ python3 -IB examples/norito/conformance/public_frame_reader.py
 python3 -IB examples/norito/conformance/public_frame_reader.py --check
 sh toolchain/maintainer/kernel-test.sh
 sh libraries/studies/host-callers/diagnostics/blake3-reference.sh target/toolchain/makoto-seed > /dev/null
+sh libraries/studies/host-callers/diagnostics/compare.sh signature "$EXPORT/iroha"
 sh formal/native/windows/byte_order.sh
 bench=crates/makoto-cgen/benchmarks/wide_division.py
 python3 -B "$bench" --check
@@ -1018,7 +1022,7 @@ untracked files and exclude deleted paths and ignored build artifacts.
 | --- | ---: | ---: | --- |
 | `crates/` | 951 | 2 | Compiler, package commands, proof tools, tests, benchmarks (including Learn flag selection) and emitters |
 | `formal/` | 68 | 47 | Lean observers, search tools and platform qualification |
-| `libraries/` | 36 | 0 | Host caller and configuration studies |
+| `libraries/` | 13 | 0 | Host caller and configuration studies |
 | `examples/` | 0 | 0 | Archived policy patches and separate Kamotsu report launchers remain |
 
 Run `sh libraries/studies/host-callers/diagnostics/blake3-reference.sh target/toolchain/makoto-seed`

@@ -1,14 +1,5 @@
-"""Check compact signature framing and the decoded bytes, before any cryptographic verification."""
-import argparse
-from pathlib import Path
+"""Compact signature frames for the compiled comparisons of wire readers."""
 import struct
-
-if __package__:
-    from .check import run_comparisons
-else:
-    from check import run_comparisons
-from libraries.studies.qualification import require
-from report import inventory
 
 
 def compact(n):
@@ -51,23 +42,3 @@ def vectors():
         changed = bytearray(original)
         changed[i] ^= 128
         yield encode(changed), bytes(changed)
-
-
-def main():
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("export", type=Path)
-    parser.add_argument("--driver", type=Path, help="program built by driver.sh with signature.mkt")
-    args = parser.parse_args()
-    source = args.export.resolve()
-    name, _, tree = inventory(source)
-    require(name in ("iroha", "iroha_p2p"), "Expected a linked client or peer trial")
-    print(f"Source tree {tree}", flush=True)
-    data = "".join(f"{wire.hex() or '-'} {result.hex() if result is not None else '-'}\n"
-                   for wire, result in vectors()).encode()
-    require(data.count(b"\n") == 491, "Review the compact signature comparison inventory")
-    run_comparisons("signature", args.driver, source / name, tree, data,
-                    {"signed_payload::decode_signature": 491})
-
-
-if __name__ == "__main__":
-    main()
