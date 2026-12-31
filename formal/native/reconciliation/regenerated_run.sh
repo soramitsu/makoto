@@ -1,17 +1,192 @@
 #!/bin/sh
-# Check the readers of the native retail recordings on small inputs that
-# regenerated_branches supplies. This does not open a retained recording.
+# Compare native runs of the pinned Arm emulator C from two Sail revisions
+# with the reference recording of the retail call. The inputs of the model
+# are computed from the pinned link and seed. An archive is read as data.
+# --controls checks the readers on the small inputs of regenerated_branches
+# and opens no recording.
 set -eu
+[ -z "${BASH_VERSION:-}" ] || set -o posix
 here=$(CDPATH='' cd -- "$(dirname "$0")" && pwd -P)
-usage() { echo 'usage: regenerated_run.sh --controls'; }
+usage() {
+    echo 'usage: regenerated_run.sh --controls'
+    echo '       regenerated_run.sh --evidence DIR --profile snapshot|regenerated'
+    echo '           --mode callers|tail|segments|continuous [--jobs N] [--unicorn-sdk DIR]'
+    echo '           (--archive DIR | --out NEW-DIR --model FILE --runtime DIR --gmp DIR)'
+    echo '       regenerated_run.sh --compare --evidence DIR --archive DIR (--out NEW-FILE | --check FILE)'
+    echo '           [--unicorn-sdk DIR]'
+    echo '       regenerated_run.sh --observe-continuous EVIDENCE ROOT WORK measured|saved'
+    echo 'The Unicorn folder holds include and lib. It can also be set in UNICORN_SDK.'
+}
+refuse() { usage >&2; echo "regenerated_run.sh: error: $1" >&2; exit 2; }
+absolute() { case $1 in /*) echo "$1" ;; *) echo "$PWD/$1" ;; esac; }
 case ${1:-} in --help|-h) usage; exit 0 ;; esac
-if [ "$#" -ne 1 ] || [ "$1" != --controls ]; then usage >&2; exit 2; fi
+task=run sdk=${UNICORN_SDK:-}
+evidence='' archive='' out='' check='' mode='' profile='' jobs=1 model='' runtime='' gmp=''
+case ${1:-} in
+--controls)
+    [ "$#" = 1 ] || refuse '--controls takes no other option'
+    task=controls
+    shift ;;
+--compare) task=compare; shift ;;
+--observe-continuous)
+    task=observe
+    [ "$#" = 5 ] || { echo 'bad observation request' >&2; exit 1; }
+    case $5 in measured|saved) ;; *) echo 'bad observation request' >&2; exit 1 ;; esac
+    evidence=$(absolute "$2")
+    root=$(absolute "$3")
+    folder=$(absolute "$4")
+    mode=$5
+    shift 5 ;;
+esac
+while [ "$#" -gt 0 ]; do
+    case $1 in
+    --help|-h) usage; exit 0 ;;
+    --*=*) name=${1%%=*} value=${1#*=}; shift ;;
+    --*) [ "$#" -gt 1 ] || refuse "expected a value for $1"; name=$1 value=$2; shift 2 ;;
+    *) refuse "unexpected argument $1" ;;
+    esac
+    [ -n "$value" ] || refuse "expected a value for $name"
+    case $task$name in
+    *--evidence) evidence=$(absolute "$value") ;;
+    *--archive) archive=$(absolute "$value") ;;
+    *--out) out=$(absolute "$value") ;;
+    *--unicorn-sdk) sdk=$(absolute "$value") ;;
+    compare--check) check=$(absolute "$value") ;;
+    run--mode) mode=$value ;;
+    run--profile) profile=$value ;;
+    run--jobs) jobs=$value ;;
+    run--model) model=$(absolute "$value") ;;
+    run--runtime) runtime=$(absolute "$value") ;;
+    run--gmp) gmp=$(absolute "$value") ;;
+    *) refuse "unexpected argument $name" ;;
+    esac
+done
+case $task in
+compare)
+    if [ -z "$evidence" ] || [ -z "$archive" ]; then refuse '--evidence and --archive are required'; fi
+    if [ -n "$out" ] && [ -n "$check" ]; then refuse 'choose --out or --check'; fi
+    [ -n "$out$check" ] || refuse 'choose --out or --check'
+    if [ -n "$out" ] && { [ -e "$out" ] || [ -L "$out" ]; }; then refuse 'choose a new output file'; fi ;;
+run)
+    [ -n "$evidence" ] || refuse '--evidence is required'
+    case $mode in callers|tail|segments|continuous) ;; *) refuse 'choose a --mode' ;; esac
+    case $profile in snapshot|regenerated) ;; *) refuse 'choose a --profile' ;; esac
+    if [ -n "$archive" ] && [ -n "$out" ]; then refuse 'choose --archive or --out'; fi
+    [ -n "$archive$out" ] || refuse 'choose --archive or --out'
+    if [ -n "$archive" ] && [ -n "$model$runtime$gmp" ]; then refuse 'archive mode takes no build inputs'; fi
+    if [ -n "$out" ]; then
+        for value in "$model" "$runtime" "$gmp"; do
+            [ -n "$value" ] || refuse 'a fresh run requires --model --runtime --gmp'
+        done
+        [ ! -e "$out" ] || refuse '--out must be a new directory'
+    fi
+    case $jobs in ''|*[!0-9]*|0*) jobs=0 ;; esac
+    if [ "$jobs" -lt 1 ] || { [ "$mode" = continuous ] && [ "$jobs" != 1 ]; }; then
+        refuse 'use positive --jobs for segmented runs and one for continuous'
+    fi ;;
+esac
+if [ "$task" != controls ] && [ -z "$sdk" ]; then refuse 'supply --unicorn-sdk or UNICORN_SDK'; fi
 . "$here/proof_host.sh"
+. "$here/branch_host.sh"
 . "$here/model_probe.sh"
 proof_start
 # macOS sh can end early with status 0. Only a finished run may succeed.
 finished=
 trap 'status=$?; rm -rf "$work"; [ "$status" = 0 ] || exit "$status"; [ "$finished" = yes ] || exit 1' EXIT
+
+if [ "$task" != controls ]; then
+    . "$here/segment_host.sh"
+    . "$here/retail_host.sh"
+fi
+# measured compiles the model with its observer and runs it.
+measured() {
+    native=$work/native
+    mkdir "$native" "$out"
+    gmp=$(CDPATH='' cd -- "$gmp" && pwd -P)
+    probe_model "$model" "$native/armv9.c" "$profile"
+    kind=segmented
+    [ "$mode" != continuous ] || kind=continuous
+    probe_observer "$native" "$runtime" "$profile" "$kind"
+    probe_digests "$native" "$work/files"
+    probe_object "$native" "$native/armv9.c" "$gmp"
+    probe_steps "$native" "$gmp" "$kind"
+    object=$(probe_digest "$native/armv9.o")
+    program=$(probe_digest "$native/sail-steps")
+    jq -acS --arg object "$object" --arg program "$program" \
+        '{inputs: ., object_sha256: $object, executable_sha256: $program}' "$work/files" >"$work/build"
+    branch_answer "$work/pretty" proof_archive pretty "$work/build"
+    cp "$work/pretty" "$out/build.json"
+    retail_execute "$native/sail-steps" "$out/run" "$mode" "$jobs"
+}
+case $task in
+observe)
+    retail_trial "$evidence"
+    if [ "$mode" = measured ]; then
+        echo 'Starting integrated continuous run'
+        retail_execute "$folder/input/sail-steps" "$root/run" continuous 1
+    fi
+    echo '{}' >"$work/none"
+    retail_verify "$root/run" continuous regenerated "$work/none" "$work/report"
+    retail_versions regenerated "$work/versions"
+    branch_answer "$work/first" proof_archive pretty "$work/versions"
+    branch_answer "$work/second" proof_archive pretty "$work/report"
+    set -C
+    cat "$work/first" >"$folder/versions"
+    cat "$work/second" >"$folder/stats"
+    set +C
+    finished=yes
+    exit 0 ;;
+compare)
+    retail_trial "$evidence"
+    retail_hashes segmented "$work/hashes0"
+    retail_hashes continuous "$work/hashes1"
+    jq -c .sha256 "$work/trial/plan" >"$work/list"
+    cat "$work/hashes0" "$work/hashes1" >>"$work/list"
+    for profile in snapshot regenerated; do
+        retail_versions "$profile" "$work/versions"
+        for mode in segments continuous; do
+            name=$mode
+            [ "$profile" = regenerated ] || name=snapshot-$mode
+            echo "Checking $name"
+            retail_verify "$archive/$name/run" "$mode" "$profile" "$work/versions" "$work/report"
+            cat "$work/report" >>"$work/list"
+        done
+    done
+    jq -acjs . "$work/list" >"$work/recordings"
+    if [ -n "$out" ]; then set -- --out "$out"; else set -- --check "$check"; fi
+    proof_call "$work/answer" regenerated_branches compare "$archive" "$@" "$work/recordings"
+    cat "$work/answer"
+    finished=yes
+    exit 0 ;;
+run)
+    echo 'Replaying schedule, source ledger, Unicorn and pinned reference'
+    retail_trial "$evidence"
+    if [ -n "$out" ]; then
+        measured
+        note='Fresh native execution.'
+    else
+        note='Recording consistency only.'
+    fi
+    retail_versions "$profile" "$work/versions"
+    retail_verify "$out$archive/run" "$mode" "$profile" "$work/versions" "$work/report"
+    branch_answer "$work/pretty" proof_archive pretty "$work/report"
+    if [ -n "$out" ]; then cp "$work/pretty" "$out/report.json"
+    else
+        branch_file "$work/saved" "$archive/report.json" 1048576 'invalid report'
+        cmp -s "$work/saved" "$work/pretty" || proof_die 'unexpected recorded result'
+    fi
+    echo "$note"
+    steps=$(jq .steps "$work/report")
+    starts=$(jq '.observations | length' "$work/report")
+    last=$(jq -r '.observations[-1].final' "$work/report")
+    bytes=$(jq .packet_bytes "$work/report")
+    runs=runs
+    [ "$starts" != 1 ] || runs=run
+    echo "Checked $(retail_grouped "$steps") steps in $starts independently initialized $runs. Last kind $last."
+    echo "Matched $(retail_grouped "$bytes") bytes of original instruction records."
+    finished=yes
+    exit 0 ;;
+esac
 # Find every reader first. A missing tool must not pass for a refusal.
 for name in proof_archive path_controls regenerated_branches run_records sail_snapshot; do proof_reader "$name"; done
 data=$work/data
@@ -26,7 +201,8 @@ records() { reply=$1; shift; proof_call "$reply" run_records "$@"; }
 octets() {
     file=$1 filter=$2
     shift 2
-    printf '%b' "$(jq -j "$@" "$filter | .[] | \"\\\\0\\(. / 64 | floor)\\(. / 8 | floor % 8)\\(. % 8)\"" "$work/stimuli")" >"$file"
+    octal=$(jq -j "$@" "$filter | .[] | \"\\\\0\\(. / 64 | floor)\\(. / 8 | floor % 8)\\(. % 8)\"" "$work/stimuli")
+    printf '%b' "$octal" >"$file"
 }
 # words FILE FILTER [JQ-ARGUMENT...] writes little-endian 32-bit words.
 words() {
@@ -35,11 +211,12 @@ words() {
     octets "$file" "[$filter | .[] | (., . / 256, . / 65536, . / 16777216) | floor % 256]" "$@"
 }
 listed() { od -An -v -tu1 "$1" | jq -sc .; }
-digest() { proof_archive digest "$1"; }
+digest() { probe_digest "$1"; }
+pretty() { branch_answer "$2" proof_archive pretty "$1"; }
 size() { wc -c <"$1" | tr -d ' '; }
 # flip FILE OFFSET MASK changes one byte.
 flip() {
-    old=$(od -An -tu1 -j"$2" -N1 "$1" | tr -d ' ')
+    old=$(od -An -tu1 -j"$2" -N1 "$1")
     printf '%b' "$(printf '\\0%03o' $((old ^ $3)))" | dd of="$1" bs=1 seek="$2" conv=notrunc 2>/dev/null
 }
 # sizes FILE PIECE... writes 64-bit lengths.
@@ -58,7 +235,8 @@ echo '[]' >"$work/replies"
 fact() { jq -c --argjson v "$1" '. + [$v]' "$work/facts" >"$work/next"; mv "$work/next" "$work/facts"; }
 # refusal COMMAND... keeps the reason, or null if the command succeeds.
 refusal() {
-    if ("$@") >"$work/tmp/ignored" 2>"$work/tmp/why"; then echo null >"$work/tmp/reason"
+    branch_attempt "$@" >"$work/tmp/ignored" 2>"$work/tmp/why"
+    if [ "$outcome" = 0 ]; then echo null >"$work/tmp/reason"
     else jq -Rsc 'rtrimstr("\n")' "$work/tmp/why" >"$work/tmp/reason"; fi
     jq -c --slurpfile v "$work/tmp/reason" '. + $v' "$work/replies" >"$work/next"
     mv "$work/next" "$work/replies"
@@ -67,7 +245,10 @@ refusal() {
 # instrument FILE wraps the two byte accessors of the Sail runtime.
 instrument() {
     for site in 'uint64_t read_mem(uint64_t address)' 'void write_mem(uint64_t address, uint64_t byte)'; do
-        [ "$(grep -Fo "$site" "$1" | wc -l | tr -d ' ')" = 1 ] || proof_die "changed observation site $site"
+        # Status 1 of grep means no match. Every other failure ends the run.
+        LC_ALL=C grep -Fo "$site" "$1" >"$work/tmp/sites" || [ "$?" = 1 ] || exit 1
+        count=$(wc -l <"$work/tmp/sites") || exit 1
+        [ "$((count))" = 1 ] || proof_die "changed observation site $site"
     done
     proof_call "$work/tmp/instrumented" sail_snapshot instrument "$1"
 }
@@ -180,7 +361,9 @@ refusal align regenerated "$data/changed" "$data/changed"
 # Read branch captures and a build record again as data.
 cp "$data/first" "$root/0/branches.bin"
 cp "$data/second" "$root/32/branches.bin"
-jq -nc --arg a "$(digest "$data/first")" --arg b "$(digest "$data/second")" \
+first=$(digest "$data/first")
+second=$(digest "$data/second")
+jq -nc --arg a "$first" --arg b "$second" \
     '{uninterrupted: false, observations: [{segments: [0], steps: 3, branch_sha256: $a},
       {segments: [32], steps: 2, branch_sha256: $b}]}' >"$data/recorded"
 call "$work/tmp/recording" recordings "$root" "$data/recorded"
@@ -189,29 +372,29 @@ printf '\013\004\010' >"$root/32/branches.bin"
 refusal call "$work/tmp/recording" recordings "$root" "$data/recorded"
 
 mkdir "$data/observer"
-proof_reader sail_snapshot
-"$reader" segmented "$here" "$data/observer" || proof_die 'changed observation site'
+probe_sites segmented "$data/observer"
 echo '{}' >"$data/hashes"
 for file in "$data/observer"/*; do
-    jq -cS --arg k "${file##*/}" --arg v "$(digest "$file")" '.[$k] = $v' "$data/hashes" >"$work/next"
+    pin=$(digest "$file")
+    jq -cS --arg k "${file##*/}" --arg v "$pin" '.[$k] = $v' "$data/hashes" >"$work/next"
     mv "$work/next" "$data/hashes"
 done
 build=$here/regenerated_branches/fixtures/snapshot-build.json
 jq -cS '{profile: "snapshot", model_sha256: "d65d3d2747bfc627b2b20051b6383aa250cdf836fc1eda3b45113348c001fefa",
     runtime_sources: .snapshot, uninterrupted: false}' "$here/regenerated_branches/runtime.json" >"$data/report"
 provenance() { call "$work/tmp/build" provenance "$root" "$data/report" "$data/hashes"; }
-proof_archive pretty "$build" >"$root/build.json"
+pretty "$build" "$root/build.json"
 provenance
 fact "$(jq -n --slurpfile a "$work/tmp/build" --slurpfile b "$build" '$a == $b')"
-{ proof_archive pretty "$build"; printf ' '; } >"$root/build.json"
+printf ' ' >>"$root/build.json"
 refusal provenance
 for key in $(get -r '.build[]'); do
     jq --arg k "$key" '.inputs[$k] = "0" * 64' "$build" >"$data/changed"
-    proof_archive pretty "$data/changed" >"$root/build.json"
+    pretty "$data/changed" "$root/build.json"
     refusal provenance
 done
 jq '.object_sha256 = "invalid"' "$build" >"$data/changed"
-proof_archive pretty "$data/changed" >"$root/build.json"
+pretty "$data/changed" "$root/build.json"
 refusal provenance
 
 # Check the branch, control and register files of one short run.
@@ -227,7 +410,9 @@ refusal observed snapshot
 i=0
 while [ "$i" -lt "$(get '.hints | length')" ]; do
     cp "$work/recent" "$root/branches.bin"
-    flip "$root/branches.bin" "$(get ".hints[$i][0]")" "$(get ".hints[$i][1]")"
+    place=$(get ".hints[$i][0]")
+    mask=$(get ".hints[$i][1]")
+    flip "$root/branches.bin" "$place" "$mask"
     refusal observed regenerated
     i=$((i+1))
 done
@@ -239,8 +424,11 @@ records "$root/control.bin" controls 5
 refusal observed regenerated
 
 # Split a packet stream. The first packet has one tag and three values.
-pins() { jq -nc --arg h "$(digest "$1")" --argjson n "$(size "$1")" --argjson s "$2" --argjson t "$3" \
-    '{bytes: $n, sha256: $h, segments: $s, steps: $t}' >"$data/pins"; }
+pins() {
+    pin=$(digest "$1")
+    jq -nc --arg h "$pin" --argjson n "$(size "$1")" --argjson s "$2" --argjson t "$3" \
+        '{bytes: $n, sha256: $h, segments: $s, steps: $t}' >"$data/pins"
+}
 { printf '\004\000\000\000\000\000\000\000'; head -c 4 "$data/code"; printf '\001\001\001\002'
     head -c 28 /dev/zero; } >"$data/head"
 head -c 16 /dev/zero >"$data/tail"
@@ -296,7 +484,8 @@ refusal packets "$work/tmp/packets" "$data/reversed" segments
 i=0
 while [ "$i" -lt "$(get '.events | length')" ]; do
     cp "$data/last" "$root/1/instructions.bin"
-    flip "$root/1/instructions.bin" "$(get ".events[$i]")" 1
+    place=$(get ".events[$i]")
+    flip "$root/1/instructions.bin" "$place" 1
     refusal packets "$work/tmp/packets" "$data/one" segments
     i=$((i+1))
 done
@@ -312,8 +501,10 @@ refusal instrument "$data/source"
 printf data >"$data/original"
 printf changed >"$data/changed"
 ln -s "$data/original" "$data/symlink"
-refusal probe_pinned "$work/tmp/pinned" "$data/symlink" 20 "$(digest "$data/original")"
-refusal probe_pinned "$work/tmp/pinned" "$data/original" 20 "$(digest "$data/changed")"
+first=$(digest "$data/original")
+last=$(digest "$data/changed")
+refusal probe_pinned "$work/tmp/pinned" "$data/symlink" 20 "$first"
+refusal probe_pinned "$work/tmp/pinned" "$data/original" 20 "$last"
 call "$work/tmp/callers" cases callers
 call "$work/tmp/last" cases tail
 call "$work/tmp/every" cases segments

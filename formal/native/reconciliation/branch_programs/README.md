@@ -6,7 +6,7 @@ The fixture compares both translations, the standalone renderer and the
 complete witness with digests from the previous implementation. Its small
 trees exercise the transport. They do not assert the branch semantics.
 
-The [projection](../regenerated_projection.py) supplies the parsed
+The [projection](../regenerated_projection.sh) supplies the parsed
 parameters and flattened steps. The [translator](src/statements.mkt)
 checks every local, scratch reference and forward edge. A declaration
 introduces a new slot. A Sail binding can refer only to earlier slots on

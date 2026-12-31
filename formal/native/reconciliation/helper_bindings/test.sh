@@ -3,6 +3,7 @@
 # fixtures are synthetic. With HELPER_ARCHIVE, HELPER_OLD_BASE and
 # HELPER_NEW_BASE, read the pinned C model and Sail sources as well.
 set -eu
+[ -z "${BASH_VERSION:-}" ] || set -o posix
 here=$(CDPATH='' cd -- "$(dirname "$0")" && pwd -P)
 work=$(mktemp -d)
 # macOS sh can end early with status 0. Only a finished run may succeed.
@@ -80,6 +81,17 @@ reject 'reachable cleanup tail' pair zBranchRecordAllowed changed new
 printf 'x' >new
 printf 'unit zf(void) { { bool zgaz31; } return zgaz31; }' >changed
 reject "out-of-scope name b'zgaz31'" pair zIsZero changed new
+# Each parameter ends with a comma or a parenthesis, also near the start.
+for text in 'unit zgaz31 { }' 'zf unit zgaz31 { bool }' 'lbits * zgaz31 { }' 'struct zk * zgaz31 { }' \
+    'bool zgaz31 , { }' '{ unit zgaz31 , }'; do
+    printf '%s' "$text" >changed
+    reject "out-of-scope name b'zgaz31'" pair zIsZero changed changed
+done
+for text in 'unit zgaz31 ) { zgaz31 ; }' 'lbits * zgaz31 ) { zgaz31 ; }' 'struct zk * zgaz31 , { zgaz31 ; }' \
+    '{ unit zgaz31 ; }' '{ enum zk zgaz31 = zgaz31 ; }'; do
+    printf '%s' "$text" >changed
+    accept '{}' pair zIsZero changed changed
+done
 printf 'unit zf(void) { return zgaz31(); }' >changed
 reject 'generated field or callee' pair zIsZero changed new
 printf 'unit zf(void) { __label__ case_1; }' >changed

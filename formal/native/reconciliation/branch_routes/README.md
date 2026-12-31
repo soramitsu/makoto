@@ -36,7 +36,7 @@ the branch-type register. The profiling digest covers the three reviewed
 recording bodies. These summaries assume recording and sampling are disabled.
 The host supplies the parsed procedure rows in signature order. `generated`
 checks the 75 C declarations of the archived and aligned models. For
-`rebound` the [regenerated reader](../regenerated_projection.py) checks
+`rebound` the [regenerated reader](../regenerated_projection.sh) checks
 its own declaration digest before calling the interpreter.
 
 The interpreter preserves low slices and signed or unsigned extensions

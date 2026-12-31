@@ -63,7 +63,7 @@ if [ -n "$(get retail)" ]; then
     else
         "$reader" check-build "$profile" "$dest/build.json" >"$work/build"
     fi
-    "${PYTHON:-python3.12}" -B "$here/regenerated_run.py" --observe-continuous "$(get evidence)" \
+    sh "$here/regenerated_run.sh" --observe-continuous "$(get evidence)" \
         "$dest" "$work" "$mode"
     "$reader" observed "$profile" "$work/profiles" "$work/build" "$work/versions" "$work/stats" >"$work/report"
     "$reader" "$mode" "$dest" "$work/report"

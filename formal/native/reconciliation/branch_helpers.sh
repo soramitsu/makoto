@@ -3,6 +3,7 @@
 # With --portable, check the source readers on generated inputs. Set
 # MAKOTO_TEST_CORRESPONDENCE to include an archived correspondence.
 set -eu
+[ -z "${BASH_VERSION:-}" ] || set -o posix
 here=$(CDPATH='' cd -- "$(dirname "$0")" && pwd -P)
 usage() {
     echo 'usage: branch_helpers.sh --portable'
@@ -38,7 +39,10 @@ done
 . "$here/model_probe.sh"
 
 # rejected COMMAND... holds when a reader refuses its input.
-rejected() { if ("$@") >/dev/null 2>&1; then echo false; else echo true; fi; }
+rejected() {
+    branch_refused "$@"
+    if [ "$outcome" = 0 ]; then echo false; else echo true; fi
+}
 
 # native MODE FILE... writes nothing and passes a refusal on.
 native() {
@@ -70,7 +74,8 @@ observe_portable() {
     while [ "$i" -lt "$count" ]; do
         jq -j "\"function Hint_Branch hint = { \" + .[2][$i] + \" }\"" "$work/plan" >"$work/body"
         echo null >"$work/event"
-        if (hint_event) >/dev/null 2>&1; then cp "$work/hint" "$work/event"; fi
+        branch_refused hint_event
+        if [ "$outcome" = 0 ]; then cp "$work/hint" "$work/event"; fi
         jq -ac --slurpfile v "$work/event" '. + $v' "$work/events" >"$work/next"
         mv "$work/next" "$work/events"
         i=$((i+1))
@@ -80,7 +85,7 @@ observe_portable() {
     jq -j '.[4]' "$work/plan" >"$work/short"
     truncated=$(rejected proof_call "$work/reply" branch_trials aligned "$work/short")
     echo null >"$work/archive"
-    [ -z "${MAKOTO_TEST_CORRESPONDENCE:-}" ] || observe_archive "$MAKOTO_TEST_CORRESPONDENCE"
+    if [ -n "${MAKOTO_TEST_CORRESPONDENCE:-}" ]; then observe_archive "$MAKOTO_TEST_CORRESPONDENCE"; fi
     jq -acSn --slurpfile tops "$work/tops" --slurpfile outcomes "$work/outcomes" --slurpfile events "$work/events" \
         --argjson missing "$missing" --argjson truncated "$truncated" --slurpfile archive "$work/archive" \
         '[$tops[0], $outcomes[0], $events[0], $missing, $truncated, $archive[0]]' >"$work/facts"
@@ -176,7 +181,7 @@ qualify() {
     fi
     branch_select "$work/logs" "$1" "$2"
     branch_extension "$2" "$work/memory-logs"
-    [ -z "$controls" ] || false_identity "$folder" "$cache"
+    if [ -n "$controls" ]; then false_identity "$folder" "$cache"; fi
 }
 
 # Read the four machines and the digests of their disabled recording paths.
@@ -220,7 +225,8 @@ negative() {
             >"$work/changed"
         kind=sail mode=sail
         case $key in original|candidate) kind=c mode=generated ;; esac
-        if (branch_project "$work/changed" "$kind" "$mode" "$work/answer") 2>/dev/null; then
+        branch_refused branch_project "$work/changed" "$kind" "$mode" "$work/answer"
+        if [ "$outcome" = 0 ]; then
             jq -en --arg k "$key" --slurpfile m "$work/models" --slurpfile a "$work/answer" '$m[0][$k] != $a[0]' \
                 >/dev/null || proof_die "undetected mutation $before"
         fi
@@ -254,6 +260,9 @@ observe_probes() {
     "$reader" runtime "$runtime" "$work/adapter" >/dev/null || exit 1
     branch_file "$work/adapter/vector_sail.c" "$here/vector_sail.c" 1048576 'invalid Sail adapter'
     probe_sources snapshot
+    while read -r _ name; do
+        probe_written "missing Sail runtime $name" "$work/adapter/$name"
+    done <"$work/tmp/runtime" || exit 1
     gmp=$(CDPATH='' cd -- "$gmp" && pwd -P)
     proof_call "$work/aligned.c" branch_trials aligned "$work/armv9.c"
     probe_entry "$work/adapter" "$work/armv9.c" "$work/requests" snapshot "$gmp" "$work/first-probe"
@@ -289,7 +298,7 @@ if [ -z "$sources$tools" ]; then refuse 'supply --lean-bin for replay'; fi
 proof_start
 finished=
 trap 'status=$?; rm -rf "$work"; [ "$status" = 0 ] || exit "$status"; [ "$finished" = yes ] || exit 1' EXIT
-[ -n "$sources" ] || proof_lean "$tools"
+if [ -z "$sources" ]; then proof_lean "$tools"; fi
 if [ -n "$replay" ]; then
     branch_prior "$bundle"
     echo 'Authenticated 827 source modules and their reports.'
@@ -310,7 +319,7 @@ branch_inputs "$bundle"
 observe_models
 branch_models "$work/models" "$work/branch"
 echo '[]' >"$work/controls"
-[ -z "$controls" ] || negative
+if [ -n "$controls" ]; then negative; fi
 branch_file "$work/tmp/calls" "$memory" 2097152 'bad memory extension'
 branch_memory "$work/tmp/calls" "$work/prior/full" "$work/prior/memory"
 observe_probes

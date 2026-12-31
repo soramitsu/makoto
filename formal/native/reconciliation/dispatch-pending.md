@@ -65,7 +65,7 @@ the continuous execution. Use fresh paths for `pending-work`,
 ~~~sh
 d="$PWD/formal/native/reconciliation"
 c="$packet/arm64/compiler"
-python3.12 -OBS "$d/dispatch_audit.py" --reset-faults --packet "$prior" \
+sh "$d/dispatch_audit.sh" --reset-faults --packet "$prior" \
   --reference "$packet/arm64/thumb/collection" \
   --model "$work/fixed/arm-v9.4-a/c/armv9.c" \
   --build "$work/variant-fixed/build.json" \
@@ -82,12 +82,12 @@ runs leanchecker on every module. Its `--archive "$c/linked"` mode in
 place of `--lean-bin` and `--out` compares recorded inputs offline.
 
 ~~~sh
-python3.12 -OBS "$d/dispatch_audit.py" --reset-faults --packet "$prior" \
+sh "$d/dispatch_audit.sh" --reset-faults --packet "$prior" \
   --reference "$packet/arm64/thumb/collection" \
   --model "$c/fixed/arm-v9.4-a/c/armv9.c" --build "$c/fixed/build.json" \
   --archive "$c/pending"
 if [ "$(uname)" = Darwin ]; then ulimit -S -s 65520; fi
-python3.12 -OBS "$d/dispatch_audit.py" --linked --dispatch "$packet/arm64/dispatch" \
+sh "$d/dispatch_audit.sh" --linked --dispatch "$packet/arm64/dispatch" \
   --wrappers "$c/variant" --selection "$c/fixed/dispatch.json" \
   --pending "$c/pending" --lean-bin "$lean_bin" --out "$work/linked"
 cmp "$work/linked/report.json" "$c/linked/report.json"
@@ -99,6 +99,6 @@ the retained collection without building a model.
 
 ~~~sh
 sh "$d/pending_faults/test.sh"
-python3.12 -OBS "$d/dispatch_audit.py" --reset-faults --controls --packet "$prior" \
+sh "$d/dispatch_audit.sh" --reset-faults --controls --packet "$prior" \
   --reference "$packet/arm64/thumb/collection" --archive "$c/pending"
 ~~~
