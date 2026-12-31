@@ -77,6 +77,14 @@ checks the replacement source, templates, plans, build script and
 control fixtures against the driver digest before comparing those
 fields. A change to the replacement closure requires a fresh comparison.
 
+The current driver pin includes the switch in [loan_counter.sh](../loan_counter.sh)
+to the Makoto [execution observer](../observers/runs.mkt). Only that script
+changed among the 17 files in the digest. The `producers` and
+`prior-controls` outputs for boxes, loans and combined matched the
+previous driver byte for byte. The shared check with `--live` compares
+the three fresh traces and their proof sources against the 24-, 27- and
+29-goal inventories.
+
 For the archived proofs or live compiler checks, use the separate
 pinned tools and packets described in [LoanCounter](../LOAN-COUNTER.md),
 [OpenLoans](../OPEN-LOANS.md#reproduction),
